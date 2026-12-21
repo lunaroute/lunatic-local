@@ -10,6 +10,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
+use kernels::inkling::{pipe_kq_contig_m_spec_rows, PcQ8};
 use kernels::qwen4::*;
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
@@ -550,11 +551,19 @@ impl Qwen4DFlash2Gpu {
         dg.advise_dontneed();
         dsc.advise_dontneed_all();
 
-        // Build target `lm_head` shortlist (`49,152` default, or full vocab when small)
+        // Build target `lm_head` shortlist (`98,304` default on >=32 GiB heap Macs like M5 Max, `49,152` on <=24 GiB,
+        // ranked across ALL 248,320 vocab tokens by trained `selector_predecessor`/`selector_successor` L2 norm!)
+        // `98,304` ranked shortlist + prompt/history `observe_tokens` gives ~100% prose/Rust/Python recall
+        // while keeping DFlash2's 7-step LM head at ~5.0 ms (vs 7.8 ms on 248K); >=64 GiB Macs use full 248K zero-copy.
+        let default_sl = if gpu.device_local_heap_bytes() >= (64u64 << 30) {
+            full_vocab
+        } else {
+            98_304usize
+        };
         let req_sl: usize = std::env::var("LUNATIC_DFLASH2_VOCAB")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(49_152);
+            .unwrap_or(default_sl);
         let codes_row = (lm_ent.codes_len / lm_ent.rows) as usize;
         let params_row = (lm_ent.params_len / lm_ent.rows) as usize;
         let lm_fmt = mm_fmt_df2(lm_ent.canonical)?;
@@ -583,29 +592,87 @@ impl Qwen4DFlash2Gpu {
             for tid in full_vocab.saturating_sub(512)..full_vocab {
                 push_tok(tid, &mut d2t, &mut t2d, static_len);
             }
-            for tid in 0..8192.min(full_vocab) {
+            for tid in 0..4096.min(full_vocab) {
                 push_tok(tid, &mut d2t, &mut t2d, static_len);
             }
-            if let Some(tok_strs) = g_tgt.meta.get_str_array("tokenizer.ggml.tokens") {
-                let is_ascii_or_math = |s: &str| -> bool {
-                    s.chars().all(|ch| {
+
+            // Score all remaining vocab tokens by trained Markov selector L2 norm (`pred_book` + `succ_book`)
+            // weighted by ASCII/code/math + BPE frequency priors (matching CUDA `Qwen4DFlash2`!).
+            let tok_strs = g_tgt.meta.get_str_array("tokenizer.ggml.tokens");
+            let mut ascii_mask = vec![false; full_vocab];
+            if let Some(ref strs) = tok_strs {
+                for (tid, s) in strs.iter().enumerate().take(full_vocab) {
+                    ascii_mask[tid] = s.chars().all(|ch| {
                         let u = ch as u32;
                         u < 128
                             || u == 0x0120
                             || u == 0x010A
                             || u == 0x0109
                             || (0x0391..=0x03C9).contains(&u)
-                            || (0x2010..=0x2027).contains(&u)
+                            || (0x2010..=0x203A).contains(&u)
                             || (0x2190..=0x22FF).contains(&u)
-                    })
-                };
-                for (tid, s) in tok_strs.iter().enumerate() {
-                    if d2t.len() >= static_len {
-                        break;
-                    }
-                    if is_ascii_or_math(s) {
-                        push_tok(tid, &mut d2t, &mut t2d, static_len);
-                    }
+                            || (0x2500..=0x259F).contains(&u)
+                    });
+                }
+            }
+            let mut scores = vec![0.0f32; full_vocab];
+            let n_thr = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8);
+            let chunk_v = full_vocab.div_ceil(n_thr).max(1);
+            let pb_ref = &pred_book;
+            let sb_ref = &succ_book;
+            let am_ref = &ascii_mask;
+            std::thread::scope(|scope| {
+                let mut rest = scores.as_mut_slice();
+                let mut v0 = 0usize;
+                while v0 < full_vocab {
+                    let cnt = chunk_v.min(full_vocab - v0);
+                    let (sl_out, next) = rest.split_at_mut(cnt);
+                    rest = next;
+                    let start_v = v0;
+                    v0 += cnt;
+                    scope.spawn(move || {
+                        let mut pr = vec![0.0f32; rank];
+                        let mut sr = vec![0.0f32; rank];
+                        for i in 0..cnt {
+                            let v = start_v + i;
+                            pb_ref.decode_row(v as u32, &mut pr);
+                            sb_ref.decode_row(v as u32, &mut sr);
+                            let mut ss = 0.0f32;
+                            for d in (0..rank).step_by(2) {
+                                ss += pr[d] * pr[d] + sr[d] * sr[d];
+                            }
+                            let mut bonus = if v < 40_000 {
+                                1.35f32
+                            } else if v < 100_000 {
+                                1.15f32
+                            } else {
+                                1.0f32
+                            };
+                            if am_ref[v] {
+                                bonus *= 1.20f32;
+                            }
+                            sl_out[i] = ss.sqrt() * bonus;
+                        }
+                    });
+                }
+            });
+            let mut cands: Vec<(u32, u32)> = (0..full_vocab)
+                .filter(|&v| t2d[v] == u32::MAX)
+                .map(|v| (scores[v].max(0.0).to_bits(), v as u32))
+                .collect();
+            let need_more = short_cap.saturating_sub(d2t.len());
+            if need_more > 0 && !cands.is_empty() {
+                let cmp = |a: &(u32, u32), b: &(u32, u32)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+                if cands.len() > need_more {
+                    cands.select_nth_unstable_by(need_more, cmp);
+                    cands.truncate(need_more);
+                }
+                cands.sort_unstable_by(cmp);
+                for &(_, tid) in &cands {
+                    push_tok(tid as usize, &mut d2t, &mut t2d, short_cap);
                 }
             }
             for tid in 0..full_vocab {
@@ -722,13 +789,36 @@ impl Qwen4DFlash2Gpu {
         let i_sel_h_out = alloc_f32(&mut keep, gpu, bs * rank)?;
         let i_top_vals = alloc_f32(&mut keep, gpu, steps * top_k)?;
         let i_top_ids = alloc_f32(&mut keep, gpu, steps * top_k)?;
+        let topk_parts: u32 = if sl_len >= 4096 {
+            ((sl_len.div_ceil(2048)) as u32).clamp(16, 128)
+        } else {
+            0
+        };
+        let (i_topk_pvals, i_topk_pids) = if topk_parts > 0 {
+            let n_cand = steps * (topk_parts as usize) * top_k;
+            (alloc_f32(&mut keep, gpu, n_cand)?, alloc_f32(&mut keep, gpu, n_cand)?)
+        } else {
+            (i_dummy, i_dummy)
+        };
 
-        // ---- 1. Context Commit Pipelines (`BN=16` for verify `1..=8`, `BN=64` for prefill chunks) ----
+        let kq_canon = |fmt: u32| -> Option<Canonical> {
+            match fmt {
+                Q4_MM_Q2K => Some(Canonical::Q2K),
+                Q4_MM_Q3K => Some(Canonical::Q3K),
+                Q4_MM_Q4K => Some(Canonical::Q4K),
+                Q4_MM_Q5K => Some(Canonical::Q5K),
+                Q4_MM_Q6K => Some(Canonical::Q6K),
+                _ => None,
+            }
+        };
+
+        // ---- 1. Context Commit Pipelines (`BN=8` Metal / `BN=16` Vulkan for verify `1..=8`, `BN=64` for prefill chunks) ----
         let d = &keep[i_dummy];
         let tab_b = &keep[i_tab];
+        let bn_commit_sm: u32 = if cfg!(target_os = "macos") { 8 } else { 16 };
         let p_fc_sm = push_pipe(
             &mut pipes,
-            pipe_q4_mm(gpu, w_fc.fmt, true, 0, 64, 16, &keep[w_fc.ci], &keep[w_fc.pi], &keep[i_taps_f16], &keep[i_ctx_f32], tab_b, d)?,
+            pipe_q4_mm(gpu, w_fc.fmt, true, 0, 64, bn_commit_sm, &keep[w_fc.ci], &keep[w_fc.pi], &keep[i_taps_f16], &keep[i_ctx_f32], tab_b, d)?,
         );
         let p_fc_lg = push_pipe(
             &mut pipes,
@@ -742,7 +832,7 @@ impl Qwen4DFlash2Gpu {
         for (il, lw) in lws.iter().enumerate() {
             let p_k_sm = push_pipe(
                 &mut pipes,
-                pipe_q4_mm(gpu, lw.w_k.fmt, true, 0, 64, 16, &keep[lw.w_k.ci], &keep[lw.w_k.pi], &keep[i_ctx_f16], &keep[i_ctx_k], tab_b, d)?,
+                pipe_q4_mm(gpu, lw.w_k.fmt, true, 0, 64, bn_commit_sm, &keep[lw.w_k.ci], &keep[lw.w_k.pi], &keep[i_ctx_f16], &keep[i_ctx_k], tab_b, d)?,
             );
             let p_k_lg = push_pipe(
                 &mut pipes,
@@ -750,7 +840,7 @@ impl Qwen4DFlash2Gpu {
             );
             let p_v_sm = push_pipe(
                 &mut pipes,
-                pipe_q4_mm(gpu, lw.w_v.fmt, true, 0, 64, 16, &keep[lw.w_v.ci], &keep[lw.w_v.pi], &keep[i_ctx_f16], &keep[i_ctx_v], tab_b, d)?,
+                pipe_q4_mm(gpu, lw.w_v.fmt, true, 0, 64, bn_commit_sm, &keep[lw.w_v.ci], &keep[lw.w_v.pi], &keep[i_ctx_f16], &keep[i_ctx_v], tab_b, d)?,
             );
             let p_v_lg = push_pipe(
                 &mut pipes,
@@ -799,7 +889,24 @@ impl Qwen4DFlash2Gpu {
             let mut pushes: Vec<Vec<u8>> = Vec::new();
             let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::new();
 
-            if gpu.coop_mat_i8_rdna3 && kq_layout_c(w_fc.fmt).is_some() && w_fc.k % 256 == 0 {
+            if cfg!(target_os = "macos") && n <= 4 && kq_canon(w_fc.fmt).is_some() && w_fc.k % 256 == 0 {
+                let canon = kq_canon(w_fc.fmt).unwrap();
+                let pq = push_pipe(
+                    &mut pipes,
+                    pipe_q4_op(gpu, Q4_OP_F16_TO_Q8, 1, &keep[i_taps_f16], &keep[i_blk_q8], &keep[i_blk_sa], d, d, d)?,
+                );
+                pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, w_fc.k, 0, 0, 0, 0, 0.0, 0.0));
+                meta.push((pq, w_fc.k / 256, n32, 1, false));
+                let nb = w_fc.k / 256;
+                let two = matches!(canon, Canonical::Q4K | Canonical::Q5K | Canonical::Q6K) && w_fc.rows >= 1024;
+                let p = push_pipe(
+                    &mut pipes,
+                    pipe_kq_contig_m_spec_rows(gpu, canon, n32, nb, two, &keep[w_fc.ci], &keep[w_fc.pi], &keep[i_blk_q8], &keep[i_blk_sa], &keep[i_ctx_f32])?,
+                );
+                let rows_per_wg = if two { 16 } else { 8 };
+                pushes.push(bytemuck::bytes_of(&kernels::PcL4t { n_rows: w_fc.rows, n_blocks: nb }).to_vec());
+                meta.push((p, w_fc.rows.div_ceil(rows_per_wg), 1, 1, true));
+            } else if gpu.coop_mat_i8_rdna3 && kq_layout_c(w_fc.fmt).is_some() && w_fc.k % 256 == 0 {
                 let (kq_fmt, cb, pb) = kq_layout_c(w_fc.fmt).unwrap();
                 let has_asum = u32::from(w_fc.fmt == Q4_MM_Q4K);
                 let pq = push_pipe(
@@ -823,18 +930,23 @@ impl Qwen4DFlash2Gpu {
             } else {
                 let pc_fc = PcQ4Mm { m: w_fc.rows, n: n32, k: w_fc.k, split_k: 1, hc: 1 };
                 pushes.push(bytemuck::bytes_of(&pc_fc).to_vec());
-                meta.push((p_fc_sm, w_fc.rows.div_ceil(64), n32.div_ceil(16), 1, false));
+                meta.push((p_fc_sm, w_fc.rows.div_ceil(64), n32.div_ceil(bn_commit_sm), 1, false));
             }
 
             pushes.push(q4_op_push(PF_OP_RMS_NORM_F16, h as u32, 0, 0, 0, 0, cfg.rms_eps, 0.0));
             meta.push((p_enc_norm, 1, n32, 1, true));
 
+            let use_metal_kq_kv = cfg!(target_os = "macos")
+                && n <= 8
+                && !lws.is_empty()
+                && lws.iter().all(|lw| kq_canon(lw.w_k.fmt).is_some() && kq_canon(lw.w_v.fmt).is_some())
+                && lws[0].w_k.k % 256 == 0;
             let use_kq_kv = gpu.coop_mat_i8_rdna3
                 && !lws.is_empty()
                 && kq_layout_c(lws[0].w_k.fmt).is_some()
                 && lws[0].w_k.k % 256 == 0;
-            if use_kq_kv {
-                let has_asum = u32::from(lws[0].w_k.fmt == Q4_MM_Q4K);
+            if use_metal_kq_kv || use_kq_kv {
+                let has_asum = if use_metal_kq_kv { 0 } else { u32::from(lws[0].w_k.fmt == Q4_MM_Q4K) };
                 let pq = push_pipe(
                     &mut pipes,
                     pipe_q4_op(gpu, Q4_OP_F16_TO_Q8, 1, &keep[i_ctx_f16], &keep[i_blk_q8], &keep[i_blk_sa], d, d, d)?,
@@ -844,7 +956,25 @@ impl Qwen4DFlash2Gpu {
             }
 
             for (il, cl) in commit_layers.iter().enumerate() {
-                if use_kq_kv {
+                if use_metal_kq_kv {
+                    let lw = &lws[il];
+                    let ck = kq_canon(lw.w_k.fmt).unwrap();
+                    let cv = kq_canon(lw.w_v.fmt).unwrap();
+                    let nb = lw.w_k.k / 256;
+                    let pk = push_pipe(
+                        &mut pipes,
+                        pipe_kq_contig_m_spec_rows(gpu, ck, n32, nb, false, &keep[lw.w_k.ci], &keep[lw.w_k.pi], &keep[i_blk_q8], &keep[i_blk_sa], &keep[i_ctx_k])?,
+                    );
+                    let pv = push_pipe(
+                        &mut pipes,
+                        pipe_kq_contig_m_spec_rows(gpu, cv, n32, nb, false, &keep[lw.w_v.ci], &keep[lw.w_v.pi], &keep[i_blk_q8], &keep[i_blk_sa], &keep[i_ctx_v])?,
+                    );
+                    let pc_kv = bytemuck::bytes_of(&kernels::PcL4t { n_rows: cl.k_rows, n_blocks: nb }).to_vec();
+                    pushes.push(pc_kv.clone());
+                    meta.push((pk, cl.k_rows.div_ceil(8), 1, 1, true));
+                    pushes.push(pc_kv);
+                    meta.push((pv, cl.k_rows.div_ceil(8), 1, 1, false));
+                } else if use_kq_kv {
                     let lw = &lws[il];
                     let (kq_fmt, cb, pb) = kq_layout_c(lw.w_k.fmt).unwrap();
                     let has_asum = u32::from(lw.w_k.fmt == Q4_MM_Q4K);
@@ -875,9 +1005,9 @@ impl Qwen4DFlash2Gpu {
                 } else {
                     let pc_kv = PcQ4Mm { m: cl.k_rows, n: n32, k: cl.k_k, split_k: 1, hc: 1 };
                     pushes.push(bytemuck::bytes_of(&pc_kv).to_vec());
-                    meta.push((cl.p_k_sm, cl.k_rows.div_ceil(64), n32.div_ceil(16), 1, true));
+                    meta.push((cl.p_k_sm, cl.k_rows.div_ceil(64), n32.div_ceil(bn_commit_sm), 1, true));
                     pushes.push(bytemuck::bytes_of(&pc_kv).to_vec());
-                    meta.push((cl.p_v_sm, cl.k_rows.div_ceil(64), n32.div_ceil(16), 1, false));
+                    meta.push((cl.p_v_sm, cl.k_rows.div_ceil(64), n32.div_ceil(bn_commit_sm), 1, false));
                 }
                 pushes.push(q4_op_push(
                     Q4_OP_DF2_KV_COMMIT,
@@ -904,7 +1034,9 @@ impl Qwen4DFlash2Gpu {
             let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(96);
             let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(96);
             let bn = bs.next_power_of_two().max(if cfg!(target_os = "macos") { 8 } else { 16 }) as u32;
-            let bm_prop = if cfg!(target_os = "macos") { 32u32 } else { 64u32 };
+            // Apple7..9 (M1-M4): `32x8` (`BK=64`) hits the 4-WG/core software-pipelined register-prefetch kernel;
+            // Apple10+  (M5+):   `64x8` (`SUB_M=16`) unlocks hardware NAX `matmul2d` cooperative tensors!
+            let bm_prop = if cfg!(target_os = "macos") && !gpu.has_nax() { 32u32 } else { 64u32 };
             let bs32 = bs as u32;
 
             let mut last_q8_src: Option<(usize, u32)> = None;
@@ -927,6 +1059,55 @@ impl Qwen4DFlash2Gpu {
                                y_idx: usize,
                                bar: bool|
              -> Result<()> {
+                // On Apple Silicon Metal, small-row K-quant projections (`rows <= 1024`: `w_k 256`, `w_v 256`,
+                // `conv_proj 512`, `selector_hidden 256`) only launch 4..8 threadgroups with `BM=64`, leaving
+                // 60% of M4 and 80..90% of M5 Max idle; `gemv_kq` (`8` rows/WG) launches 32..64 threadgroups!
+                if cfg!(target_os = "macos") && bs32 <= 8 && w.rows <= 1024 && w.k % 256 == 0 {
+                    if let Some(canon) = kq_canon(w.fmt) {
+                        let need_q8 = bar || last_q8_src != Some((x_idx, w.k));
+                        let mm_bar = if need_q8 {
+                            let pq = push_pipe(
+                                pipes,
+                                pipe_q4_op(
+                                    gpu,
+                                    Q4_OP_F16_TO_Q8,
+                                    1,
+                                    &keep[x_idx],
+                                    &keep[i_blk_q8],
+                                    &keep[i_blk_sa],
+                                    &keep[i_dummy],
+                                    &keep[i_dummy],
+                                    &keep[i_dummy],
+                                )?,
+                            );
+                            pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, w.k, 0, 0, 0, 0, 0.0, 0.0));
+                            meta.push((pq, w.k / 256, bs32, 1, bar));
+                            last_q8_src = Some((x_idx, w.k));
+                            true
+                        } else {
+                            false
+                        };
+                        let nb = w.k / 256;
+                        let p = push_pipe(
+                            pipes,
+                            pipe_kq_contig_m_spec_rows(
+                                gpu,
+                                canon,
+                                bs32,
+                                nb,
+                                false,
+                                &keep[w.ci],
+                                &keep[w.pi],
+                                &keep[i_blk_q8],
+                                &keep[i_blk_sa],
+                                &keep[y_idx],
+                            )?,
+                        );
+                        pushes.push(bytemuck::bytes_of(&kernels::PcL4t { n_rows: w.rows, n_blocks: nb }).to_vec());
+                        meta.push((p, w.rows.div_ceil(8), 1, 1, mm_bar));
+                        return Ok(());
+                    }
+                }
                 // On AMD RDNA 3 / 3.5, coalesced Wave32 dp4a `gemv_kq` (M=bs, CONTIG=1) is 3-4x faster
                 // than FP16 `qwen4_mm_wmma` for K-quant (Q4_K etc.) weights!
                 if gpu.coop_mat_i8_rdna3 {
@@ -1091,7 +1272,8 @@ impl Qwen4DFlash2Gpu {
                 ));
                 meta.push((p_ap, (nh + nkv) as u32, bs32, 1, true));
 
-                let split_ring = (flint || xe_glimmer) && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
+                let split_ring = cfg!(target_os = "macos")
+                    || ((flint || xe_glimmer) && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8);
                 let p_ar = push_pipe(
                     &mut pipes,
                     pipe_q4_op(
@@ -1222,9 +1404,34 @@ impl Qwen4DFlash2Gpu {
                 meta.push((p_mc1, bs32, 1, 1, true));
             }
 
-            // 3. Shortlist LM head + selector_hidden in parallel -> TOPK16 on proposal rows `1..bs`!
-            // Target `lm_head` (shortlist or full vocab) + `selector_hidden`
-            if gpu.coop_mat_i8_rdna3 && kq_layout(lm_fmt).is_some() && h % 256 == 0 {
+            // 3. `selector_hidden` + Shortlist LM head in parallel -> TOPK16 on proposal rows `1..bs`!
+            let metal_q8_lm = cfg!(target_os = "macos")
+                && lm_fmt == Q4_MM_Q8
+                && bs32 == 8
+                && h % 32 == 0
+                && sl_len >= 64;
+            if metal_q8_lm {
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &w_sel_h, i_blk_norm_f16, i_sel_h_out, true)?;
+                let p_lm = push_pipe(
+                    &mut pipes,
+                    pipe_q8_m_mma(
+                        gpu,
+                        bs32,
+                        &keep[i_lm_codes],
+                        &keep[i_lm_params],
+                        &keep[i_blk_q8],
+                        &keep[i_blk_sa],
+                        &keep[i_logits],
+                    )?,
+                );
+                let pc_lm = PcQ8 {
+                    n_rows: sl_len as u32,
+                    n_blocks: (h / 32) as u32,
+                    mode: 0,
+                };
+                pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
+                meta.push((p_lm, (sl_len as u32).div_ceil(64), 1, 1, false));
+            } else if gpu.coop_mat_i8_rdna3 && kq_layout(lm_fmt).is_some() && h % 256 == 0 {
                 let (kq_fmt, cb, pb) = kq_layout(lm_fmt).unwrap();
                 let has_asum = u32::from(lm_fmt == Q4_MM_Q4K);
                 let pq = push_pipe(
@@ -1287,7 +1494,9 @@ impl Qwen4DFlash2Gpu {
                 meta.push((p_lm, (sl_len as u32).div_ceil(bm_prop), bs32.div_ceil(bn), 1, true));
             }
 
-            add_mm8(&mut pipes, &mut pushes, &mut meta, &w_sel_h, i_blk_norm_f16, i_sel_h_out, false)?;
+            if !metal_q8_lm {
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &w_sel_h, i_blk_norm_f16, i_sel_h_out, false)?;
+            }
 
             let has_sl = u32::from(shortlist.is_some());
             let p_tk = push_pipe(
@@ -1300,21 +1509,46 @@ impl Qwen4DFlash2Gpu {
                     &keep[i_sl_ids],
                     &keep[i_top_vals],
                     &keep[i_top_ids],
-                    &keep[i_dummy],
-                    &keep[i_dummy],
+                    &keep[i_topk_pvals],
+                    &keep[i_topk_pids],
                 )?,
             );
-            pushes.push(q4_op_push(
-                Q4_OP_DF2_TOPK16,
-                sl_len as u32,
-                top_k as u32,
-                has_sl,
-                1,
-                0,
-                cfg.logit_scale,
-                0.0,
-            ));
-            meta.push((p_tk, steps as u32, 1, 1, true));
+            if topk_parts > 0 {
+                pushes.push(q4_op_push(
+                    Q4_OP_DF2_TOPK16,
+                    sl_len as u32,
+                    top_k as u32,
+                    has_sl,
+                    1,
+                    topk_parts,
+                    cfg.logit_scale,
+                    0.0,
+                ));
+                meta.push((p_tk, steps as u32, topk_parts, 1, true));
+                pushes.push(q4_op_push(
+                    Q4_OP_DF2_TOPK16,
+                    sl_len as u32,
+                    top_k as u32,
+                    has_sl,
+                    1,
+                    0x8000_0000 | topk_parts,
+                    cfg.logit_scale,
+                    0.0,
+                ));
+                meta.push((p_tk, steps as u32, 1, 1, true));
+            } else {
+                pushes.push(q4_op_push(
+                    Q4_OP_DF2_TOPK16,
+                    sl_len as u32,
+                    top_k as u32,
+                    has_sl,
+                    1,
+                    0,
+                    cfg.logit_scale,
+                    0.0,
+                ));
+                meta.push((p_tk, steps as u32, 1, 1, true));
+            }
 
             let items: Vec<Item> = meta
                 .iter()
@@ -1523,16 +1757,43 @@ impl Qwen4DFlash2Gpu {
         ctx_pos: u32,
         out_block: &mut Vec<u32>,
     ) -> Result<f64> {
+        let mut dummy_probs = Vec::new();
+        self.propose_block_probs(gpu, anchor_tok, anchor_emb_f32, ctx_pos, out_block, &mut dummy_probs)
+    }
+
+    /// Propose `[anchor_tok, d1, ..., d_{block_size - 1}]` plus calibrated per-step reranked top-16
+    /// conditional probabilities `out_probs[0..steps]` (`0.0..=1.0`) for `--verify-rows auto` cost-line gating.
+    pub fn propose_block_probs(
+        &mut self,
+        gpu: &Gpu,
+        anchor_tok: u32,
+        anchor_emb_f32: &[f32],
+        ctx_pos: u32,
+        out_block: &mut Vec<u32>,
+        out_probs: &mut Vec<f32>,
+    ) -> Result<f64> {
         gpu.write_buf(self.anchor_buf(), bytemuck::cast_slice(anchor_emb_f32))?;
-        self.propose_staged(gpu, anchor_tok, ctx_pos, out_block)
+        self.propose_staged_probs(gpu, anchor_tok, ctx_pos, out_block, Some(out_probs))
             .map(|(secs, _)| secs)
     }
 
     pub(crate) fn anchor_buf(&self) -> &Buf { &self.keep[self.i_anchor_emb] }
 
     /// Return GPU seconds and the smallest reranked top-two gap in the first four proposals.
+    #[allow(dead_code)]
     pub(crate) fn propose_staged(
         &mut self, gpu: &Gpu, anchor_tok: u32, ctx_pos: u32, out_block: &mut Vec<u32>,
+    ) -> Result<(f64, f32)> {
+        self.propose_staged_probs(gpu, anchor_tok, ctx_pos, out_block, None)
+    }
+
+    fn propose_staged_probs(
+        &mut self,
+        gpu: &Gpu,
+        anchor_tok: u32,
+        ctx_pos: u32,
+        out_block: &mut Vec<u32>,
+        mut out_probs: Option<&mut Vec<f32>>,
     ) -> Result<(f64, f32)> {
         let bs = self.cfg.block_size;
         let steps = bs - 1;
@@ -1549,47 +1810,149 @@ impl Qwen4DFlash2Gpu {
         out_block.clear();
         out_block.reserve(bs);
         out_block.push(anchor_tok);
+        if let Some(ref mut op) = out_probs {
+            op.clear();
+            op.reserve(steps);
+        }
+
+        const MAX_TK: usize = 32;
+        const MAX_STEPS: usize = 16;
+        let eff_tk = top_k.min(MAX_TK);
+        let eff_steps = steps.min(MAX_STEPS);
 
         let mut pred_vec = vec![0.0f32; rank];
+        let mut q_mat = vec![0.0f32; eff_tk * rank];
         let mut succ_vec = vec![0.0f32; rank];
-        let mut q_vec = vec![0.0f32; rank];
-        let mut pred_tok = anchor_tok;
-        let mut margin = f32::INFINITY;
+        let mut dp = [[f32::NEG_INFINITY; MAX_TK]; MAX_STEPS];
+        let mut back = [[0u8; MAX_TK]; MAX_STEPS];
+        let mut trans_best = [[f32::NEG_INFINITY; MAX_TK]; MAX_STEPS];
 
-        for step in 0..steps {
-            self.pred_book.decode_row(pred_tok, &mut pred_vec);
-            // Row zero is the anchor; proposals start at row one.
-            let h_row = &self.sel_h_host[(1 + step) * rank..(2 + step) * rank];
+        if eff_steps > 0 && eff_tk > 0 {
+            // Step 0: exact transition from committed `anchor_tok` -> `cand[0, k]`
+            self.pred_book.decode_row(anchor_tok, &mut pred_vec);
+            let h0 = &self.sel_h_host[rank..2 * rank];
             for r in 0..rank {
-                q_vec[r] = pred_vec[r] * h_row[r];
+                q_mat[r] = pred_vec[r] * h0[r];
             }
-
-            let mut best_score = f32::NEG_INFINITY;
-            let mut second = f32::NEG_INFINITY;
-            let mut best_tok = self.top_ids_host[step * top_k];
-            for k in 0..top_k {
-                let cand = self.top_ids_host[step * top_k + k];
-                let unary = self.top_vals_host[step * top_k + k];
+            for k in 0..eff_tk {
+                let cand = self.top_ids_host[k];
+                let unary = self.top_vals_host[k];
                 self.succ_book.decode_row(cand, &mut succ_vec);
                 let mut dot = 0.0f32;
                 for r in 0..rank {
-                    dot += q_vec[r] * succ_vec[r];
+                    dot += q_mat[r] * succ_vec[r];
                 }
-                let score = unary + dot;
-                if score > best_score {
-                    second = best_score;
-                    best_score = score;
-                    best_tok = cand;
-                } else if score > second {
-                    second = score;
+                let sc = unary + dot;
+                dp[0][k] = sc;
+                trans_best[0][k] = sc;
+            }
+
+            // Steps 1..eff_steps: exact Viterbi DP over all `eff_tk x eff_tk` Markov transitions!
+            for step in 1..eff_steps {
+                let h_row = &self.sel_h_host[(1 + step) * rank..(2 + step) * rank];
+                for p in 0..eff_tk {
+                    let p_tok = self.top_ids_host[(step - 1) * top_k + p];
+                    self.pred_book.decode_row(p_tok, &mut pred_vec);
+                    let q_dst = &mut q_mat[p * rank..(p + 1) * rank];
+                    for r in 0..rank {
+                        q_dst[r] = pred_vec[r] * h_row[r];
+                    }
+                }
+                for k in 0..eff_tk {
+                    let cand = self.top_ids_host[step * top_k + k];
+                    let unary = self.top_vals_host[step * top_k + k];
+                    self.succ_book.decode_row(cand, &mut succ_vec);
+                    let mut best_prev_total = f32::NEG_INFINITY;
+                    let mut best_p = 0u8;
+                    for p in 0..eff_tk {
+                        let q_src = &q_mat[p * rank..(p + 1) * rank];
+                        let mut dot = 0.0f32;
+                        for r in 0..rank {
+                            dot += q_src[r] * succ_vec[r];
+                        }
+                        let tot = dp[step - 1][p] + unary + dot;
+                        if tot > best_prev_total {
+                            best_prev_total = tot;
+                            best_p = p as u8;
+                        }
+                    }
+                    dp[step][k] = best_prev_total;
+                    back[step][k] = best_p;
                 }
             }
-            if step < 4 {
-                margin = margin.min(best_score - second);
+
+            // Backtrack globally optimal Viterbi token chain!
+            let mut chosen_idx = [0usize; MAX_STEPS];
+            let last_s = eff_steps - 1;
+            let mut best_final = f32::NEG_INFINITY;
+            let mut best_k_last = 0usize;
+            for k in 0..eff_tk {
+                if dp[last_s][k] > best_final {
+                    best_final = dp[last_s][k];
+                    best_k_last = k;
+                }
             }
-            out_block.push(best_tok);
-            pred_tok = best_tok;
+            chosen_idx[last_s] = best_k_last;
+            for step in (1..eff_steps).rev() {
+                chosen_idx[step - 1] = back[step][chosen_idx[step]] as usize;
+            }
+
+            let mut margin = f32::INFINITY;
+            let mut prev_tok = anchor_tok;
+            for step in 0..eff_steps {
+                let win_k = chosen_idx[step];
+                let win_tok = self.top_ids_host[step * top_k + win_k];
+                out_block.push(win_tok);
+
+                // Compute conditional step margin & softmax probability given `prev_tok` along the Viterbi path
+                self.pred_book.decode_row(prev_tok, &mut pred_vec);
+                let h_row = &self.sel_h_host[(1 + step) * rank..(2 + step) * rank];
+                let q_row = &mut q_mat[..rank];
+                for r in 0..rank {
+                    q_row[r] = pred_vec[r] * h_row[r];
+                }
+                let mut step_scores = [0.0f32; MAX_TK];
+                let mut s_best = f32::NEG_INFINITY;
+                let mut s_second = f32::NEG_INFINITY;
+                for k in 0..eff_tk {
+                    let cand = self.top_ids_host[step * top_k + k];
+                    let unary = self.top_vals_host[step * top_k + k];
+                    self.succ_book.decode_row(cand, &mut succ_vec);
+                    let mut dot = 0.0f32;
+                    for r in 0..rank {
+                        dot += q_row[r] * succ_vec[r];
+                    }
+                    let sc = unary + dot;
+                    step_scores[k] = sc;
+                    if sc > s_best {
+                        s_second = s_best;
+                        s_best = sc;
+                    } else if sc > s_second {
+                        s_second = sc;
+                    }
+                }
+                if step < 4 {
+                    margin = margin.min(s_best - s_second);
+                }
+                if let Some(ref mut op) = out_probs {
+                    let win_sc = step_scores[win_k];
+                    let p_win = if s_best.is_finite() {
+                        let mut sum_exp = 0.0f32;
+                        for &sc in &step_scores[..eff_tk] {
+                            sum_exp += ((sc - s_best) * 1.25).max(-40.0).exp();
+                        }
+                        let num = ((win_sc - s_best) * 1.25).max(-40.0).exp();
+                        if sum_exp > 0.0 { (num / sum_exp).clamp(0.0, 1.0) } else { 0.0 }
+                    } else {
+                        0.0
+                    };
+                    op.push(p_win);
+                }
+                prev_tok = win_tok;
+            }
+            let _ = trans_best;
+            return Ok((secs, margin));
         }
-        Ok((secs, margin))
+        Ok((secs, 0.0))
     }
 }

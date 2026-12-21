@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 #include <cstdlib>
 #include <cstring>
@@ -105,6 +107,13 @@ struct LmtlPipeline {
     bool icb_supported;
 };
 
+struct CachedPso {
+    id<MTLComputePipelineState> pso;
+    uint32_t max_threads;
+    uint32_t simd_width;
+    bool icb_supported;
+};
+
 struct RecordedStep {
     uint8_t kind;
     uint8_t barrier_before;
@@ -175,6 +184,7 @@ struct LmtlDevice {
     dispatch_queue_t event_dq;
     uint64_t event_seq;
 
+    std::unordered_map<std::string, CachedPso> pso_cache;
     std::mutex mu;
 };
 
@@ -390,7 +400,7 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
         dev->need_device_vis_on_compute = is_ultra;
 
         uint32_t fam = 0;
-        for (uint32_t f = 11; f >= 7; --f) {
+        for (uint32_t f = 15; f >= 7; --f) {
             MTLGPUFamily gf = (MTLGPUFamily)(1000 + f);
             if ([mtl supportsFamily:gf]) {
                 fam = f;
@@ -411,10 +421,11 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
         }
         dev->info.apple_family = fam;
         dev->info.has_bfloat = (fam >= 8) ? 1u : 0u;
-        // On Apple10+ (M5+), `simdgroup_matrix` runs out-of-the-box on every macOS 15+ / 26+ build;
-        // `LUNATIC_ENABLE_NAX=1` opts into the explicit Metal 4 `mpp::tensor_ops::matmul2d` NAX path.
+        // On Apple10+ (M5+) with Metal 4 (macOS 26+), enable GPU Neural Accelerators (`mpp::tensor_ops::matmul2d`)
+        // by default (`LUNATIC_ENABLE_NAX=0` opts out to `simdgroup_matrix`).
         const char* en_nax = std::getenv("LUNATIC_ENABLE_NAX");
-        dev->info.has_nax = (fam >= 10 && en_nax && std::strcmp(en_nax, "1") == 0) ? 1u : 0u;
+        const bool nax_disabled = (en_nax && (std::strcmp(en_nax, "0") == 0 || std::strcmp(en_nax, "false") == 0));
+        dev->info.has_nax = (fam >= 10 && macos_at_least(26) && !nax_disabled) ? 1u : 0u;
         dev->info.max_threads_per_tg = (uint32_t)mtl.maxThreadsPerThreadgroup.width;
         dev->info.max_tg_mem_bytes = (uint32_t)mtl.maxThreadgroupMemoryLength;
         dev->info.recommended_ws = (uint64_t)mtl.recommendedMaxWorkingSetSize;
@@ -749,6 +760,63 @@ extern "C" LmtlPipeline* lmtl_pipeline_create(
     size_t err_cap
 ) {
     @autoreleasepool {
+        const char* eff_entry = entry_name ? entry_name : "main0";
+        const char* mm_env = std::getenv("LUNATIC_MTL_MATH");
+        uint8_t math_tag = 0;
+        if (mm_env && std::strcmp(mm_env, "safe") == 0) { math_tag = 1; }
+        else if (mm_env && std::strcmp(mm_env, "relaxed") == 0) { math_tag = 2; }
+        const char* icb_env = std::getenv("LUNATIC_ICB");
+        bool want_icb = (icb_env && std::strcmp(icb_env, "1") == 0);
+
+        // Build deterministic 128-bit content hash + specialization key so 40 identical transformer layers
+        // share ONE `id<MTLComputePipelineState>` in `MTLResidencySet` & GPU instruction cache instead of 40x!
+        uint64_t h1 = 14695981039346656037ull;
+        uint64_t h2 = 0x9E3779B97F4A7C15ull ^ (uint64_t)msl_len;
+        const uint8_t* sb = reinterpret_cast<const uint8_t*>(msl_src);
+        size_t i_b = 0;
+        for (; i_b + 8 <= msl_len; i_b += 8) {
+            uint64_t w = 0;
+            std::memcpy(&w, sb + i_b, 8);
+            h1 = (h1 ^ w) * 1099511628211ull;
+            h2 = ((h2 << 13) | (h2 >> 51)) ^ (w * 0xBF58476D1CE4E5B9ull);
+        }
+        for (; i_b < msl_len; ++i_b) {
+            h1 = (h1 ^ sb[i_b]) * 1099511628211ull;
+            h2 = (h2 ^ sb[i_b]) * 0x94D049BB133111EBull;
+        }
+        std::string pso_key;
+        pso_key.reserve(48 + std::strlen(eff_entry) + (size_t)n_specs * 8);
+        pso_key.append(reinterpret_cast<const char*>(&h1), sizeof(h1));
+        pso_key.append(reinterpret_cast<const char*>(&h2), sizeof(h2));
+        pso_key.append(reinterpret_cast<const char*>(&msl_len), sizeof(msl_len));
+        uint8_t flags_hdr[4] = {
+            math_tag,
+            (uint8_t)(want_icb ? 1 : 0),
+            (uint8_t)dev->info.apple_family,
+            (uint8_t)dev->info.has_nax
+        };
+        pso_key.append(reinterpret_cast<const char*>(flags_hdr), sizeof(flags_hdr));
+        pso_key.append(eff_entry);
+        pso_key.push_back('\0');
+        pso_key.append(reinterpret_cast<const char*>(&n_specs), sizeof(n_specs));
+        if (n_specs > 0) {
+            pso_key.append(reinterpret_cast<const char*>(spec_ids), (size_t)n_specs * sizeof(uint32_t));
+            pso_key.append(reinterpret_cast<const char*>(spec_vals), (size_t)n_specs * sizeof(uint32_t));
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(dev->mu);
+            auto it = dev->pso_cache.find(pso_key);
+            if (it != dev->pso_cache.end()) {
+                auto* p = new LmtlPipeline();
+                p->pso = it->second.pso;
+                p->max_threads = it->second.max_threads;
+                p->simd_width = it->second.simd_width;
+                p->icb_supported = it->second.icb_supported;
+                return p;
+            }
+        }
+
         NSString* src = [[NSString alloc] initWithBytes:msl_src
                                                  length:msl_len
                                                encoding:NSUTF8StringEncoding];
@@ -783,13 +851,8 @@ extern "C" LmtlPipeline* lmtl_pipeline_create(
             [fcv setConstantValue:&val type:MTLDataTypeUInt atIndex:cid];
         }
         opts.preprocessorMacros = macros;
-        {
-            // LUNATIC_MTL_MATH=safe|relaxed compiles every kernel in that math mode (default: fast). Exact MTP verify
-            // needs safe: fast math lets M=1 and M=2 kernels reassociate differently.
-            const char* mm = getenv("LUNATIC_MTL_MATH");
-            if (mm && strcmp(mm, "safe") == 0) { opts.mathMode = MTLMathModeSafe; }
-            else if (mm && strcmp(mm, "relaxed") == 0) { opts.mathMode = MTLMathModeRelaxed; }
-        }
+        if (math_tag == 1) { opts.mathMode = MTLMathModeSafe; }
+        else if (math_tag == 2) { opts.mathMode = MTLMathModeRelaxed; }
 
         NSError* err = nil;
         id<MTLLibrary> lib = [dev->device newLibraryWithSource:src options:opts error:&err];
@@ -797,14 +860,12 @@ extern "C" LmtlPipeline* lmtl_pipeline_create(
             set_err(err_out, err_cap, err ? [[err localizedDescription] UTF8String] : "MSL compile failed");
             return nullptr;
         }
-        NSString* fn_name = [NSString stringWithUTF8String:entry_name ? entry_name : "main0"];
+        NSString* fn_name = [NSString stringWithUTF8String:eff_entry];
         id<MTLFunction> fn = [lib newFunctionWithName:fn_name constantValues:fcv error:&err];
         if (!fn) {
             set_err(err_out, err_cap, err ? [[err localizedDescription] UTF8String] : "MSL entry function not found");
             return nullptr;
         }
-        const char* icb_env = std::getenv("LUNATIC_ICB");
-        bool want_icb = (icb_env && std::strcmp(icb_env, "1") == 0);
         id<MTLComputePipelineState> pso = nil;
         bool icb_ok = false;
         if (want_icb) {
@@ -826,15 +887,25 @@ extern "C" LmtlPipeline* lmtl_pipeline_create(
             set_err(err_out, err_cap, err ? [[err localizedDescription] UTF8String] : "newComputePipelineState failed");
             return nullptr;
         }
+        CachedPso entry;
+        entry.pso = pso;
+        entry.max_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
+        entry.simd_width = (uint32_t)pso.threadExecutionWidth;
+        entry.icb_supported = icb_ok;
         {
             std::lock_guard<std::mutex> lk(dev->mu);
-            register_residency_alloc(dev, (id<MTLAllocation>)pso);
+            auto [it, inserted] = dev->pso_cache.emplace(std::move(pso_key), entry);
+            if (inserted) {
+                register_residency_alloc(dev, (id<MTLAllocation>)pso);
+            } else {
+                entry = it->second;
+            }
         }
         auto* p = new LmtlPipeline();
-        p->pso = pso;
-        p->max_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
-        p->simd_width = (uint32_t)pso.threadExecutionWidth;
-        p->icb_supported = icb_ok;
+        p->pso = entry.pso;
+        p->max_threads = entry.max_threads;
+        p->simd_width = entry.simd_width;
+        p->icb_supported = entry.icb_supported;
         return p;
     }
 }

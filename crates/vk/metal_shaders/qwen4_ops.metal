@@ -970,22 +970,24 @@ kernel void main0(
         return;
     }
 
-    // 20: DFlash2 causal sliding-window ring attention (`[ctx_ring | noise_0..t]` -> `attn_out_f16 [8, nh*hd]`).
-    // Dispatch: (nkv, 8, 1), 256 threads (8 simdgroups = GQA-8 query heads per KV head!).
-    // b0=q_prep [8, nh*hd] F32, b1=k_ring [win, nkv*hd] F16, b2=v_ring [win, nkv*hd] F16,
-    // b3=kv_noise [2, 8, nkv*hd] F16, b4=attn_out_f16 [8, nh*hd] F16, b5=frame ([ctx_len, anchor]).
-    // Push: a0=nh(16), a1=nkv(2), a2=hd(128), a3=win(2048), a4=bs(8).
+    // 20: DFlash2 sliding-window ring attention (`[ctx_ring | noise]` -> `attn_out_f16 [bs, nh*hd]`).
+    // - `BATCH_M == 1`: `(nkv, bs, 1)`, 256 threads (GQA warps per KV head).
+    // - `BATCH_M == 8` (`SPLIT_RING`): `(nh, bs, 1)`, 256 threads (8 KV-stripe warps per query head -> 8x core occupancy!).
     if (op == Q4_OP_DF2_ATTN_RING) {
-        uint kh = wg_id.x;
-        uint row = wg_id.y;
+        constexpr bool SPLIT_RING = (BATCH_M == 8u);
+        threadgroup float4 ring_acc[SPLIT_RING ? 256u : 1u];
         uint nh = pc.a0, nkv = pc.a1, hd = pc.a2, win = pc.a3, bs = pc.a4;
         uint gqa = nh / nkv;
-        if (warp >= gqa) return;
-        uint qh = kh * gqa + warp;
+        if (!SPLIT_RING && warp >= gqa) return;
+        uint qh = SPLIT_RING ? wg_id.x : (wg_id.x * gqa + warp);
+        uint kh = SPLIT_RING ? (qh / gqa) : wg_id.x;
+        uint stripe = SPLIT_RING ? warp : 0u;
+        uint step_p = SPLIT_RING ? 8u : 1u;
+        uint row = wg_id.y;
         uint ctx_len = b5u[0];
         uint q_pos = ctx_len + row;
         uint win_lo = (q_pos + 1u > win) ? (q_pos + 1u - win) : 0u;
-        float scale = rsqrt(float(hd));
+        float scale = rsqrt(float(hd)) * M_LOG2E_F;
 
         device const float4* qp = reinterpret_cast<device const float4*>(b0f + (row * nh + qh) * hd);
         float4 qr = qp[lane] * scale; // 32 lanes * 4 = 128 dims!
@@ -996,15 +998,15 @@ kernel void main0(
         device const half4* kr_all = reinterpret_cast<device const half4*>(b1f);
         device const half4* vr_all = reinterpret_cast<device const half4*>(b2f);
         uint hd4 = hd >> 2u;
-        for (uint p = win_lo; p < ctx_len; ++p) {
+        for (uint p = win_lo + stripe; p < ctx_len; p += step_p) {
             uint sl = p % win;
             uint off4 = (sl * nkv + kh) * hd4 + lane;
             float4 kv = float4(kr_all[off4]);
             float4 vv = float4(vr_all[off4]);
             float dp = simd_sum(dot(qr, kv));
             float nm = max(rmax, dp);
-            float al = (rmax > -1e30f) ? exp(rmax - nm) : 0.0f;
-            float w  = exp(dp - nm);
+            float al = (rmax > -1e30f) ? exp2(rmax - nm) : 0.0f;
+            float w  = exp2(dp - nm);
             rsum = fma(rsum, al, w);
             rmax = nm;
             acc = fma(acc, al, vv * w);
@@ -1013,17 +1015,35 @@ kernel void main0(
         uint noise_stride4 = (bs * nkv * hd) >> 2u;
         device const half4* kn_all = reinterpret_cast<device const half4*>(b3f);
         device const half4* vn_all = kn_all + noise_stride4;
-        for (uint jn = 0u; jn <= row; ++jn) {
+        uint visible = (pc.f0 != 0.0f) ? bs : (row + 1u);
+        for (uint jn = stripe; jn < visible; jn += step_p) {
             uint off4 = (jn * nkv + kh) * hd4 + lane;
             float4 kv = float4(kn_all[off4]);
             float4 vv = float4(vn_all[off4]);
             float dp = simd_sum(dot(qr, kv));
             float nm = max(rmax, dp);
-            float al = (rmax > -1e30f) ? exp(rmax - nm) : 0.0f;
-            float w  = exp(dp - nm);
+            float al = (rmax > -1e30f) ? exp2(rmax - nm) : 0.0f;
+            float w  = exp2(dp - nm);
             rsum = fma(rsum, al, w);
             rmax = nm;
             acc = fma(acc, al, vv * w);
+        }
+
+        if (SPLIT_RING) {
+            ring_acc[t] = acc;
+            if (lane == 0u) { sm0[warp] = rmax; sm1[warp] = rsum; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (warp != 0u) return;
+            float peak = max(max(max(sm0[0], sm0[1]), max(sm0[2], sm0[3])),
+                             max(max(sm0[4], sm0[5]), max(sm0[6], sm0[7])));
+            float4 total = float4(0.0f);
+            rsum = 0.0f;
+            for (uint w = 0u; w < 8u; ++w) {
+                float wt = (sm0[w] > -1e30f) ? exp2(sm0[w] - peak) : 0.0f;
+                total = fma(ring_acc[w * 32u + lane], wt, total);
+                rsum  = fma(sm1[w], wt, rsum);
+            }
+            acc = total;
         }
 
         float inv = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
@@ -1033,15 +1053,114 @@ kernel void main0(
     }
 
     // 21: DFlash2 parallel Top-16 extraction per proposal step (`logits [steps, sl_len]` -> `top_vals [steps, 16]`, `top_ids [steps, 16]`).
-    // Dispatch: (steps, 1, 1), 256 threads.
-    // b0=logits_f32 [steps, sl_len], b1=sl_ids [sl_len] u32 (if pc.a2 != 0), b2=top_vals [steps, top_k] F32, b3=top_ids [steps, top_k] u32.
-    // Push: a0=sl_len, a1=top_k(16), a2=has_sl_ids(0|1), a3=row_offset(1 for [8, sl_len] skipping row 0, or 0), f0=out_mult.
+    // - `pc.a4 == 0`: Legacy 1-stage `(steps, 1, 1)`.
+    // - `pc.a4 > 1 && (pc.a4 & 0x80000000) == 0`: Stage 0 single-DRAM-pass register-cached partition Top-K `(steps, n_parts, 1)` -> `b4f`, `b5u`.
+    // - `(pc.a4 & 0x80000000) != 0`: Stage 1 register-cached merge `(steps, 1, 1)` from `b4f`, `b5u` -> `b2f`, `b3u`.
     if (op == Q4_OP_DF2_TOPK16) {
         threadgroup float s_val[8];
         threadgroup uint  s_idx[8];
         threadgroup uint  s_picked[16];
         uint step = wg_id.x;
-        uint n = pc.a0, K = pc.a1, has_sl = pc.a2, row_off = pc.a3;
+        uint n = pc.a0, K = pc.a1, has_sl = pc.a2, row_off = pc.a3, mode_a4 = pc.a4;
+
+        if (mode_a4 != 0u) {
+            bool is_reduce = (mode_a4 & 0x80000000u) != 0u;
+            uint n_parts   = mode_a4 & 0x7FFFFFFFu;
+            float rv[8];
+            uint  ri[8];
+            if (!is_reduce) {
+                uint part = wg_id.y;
+                uint p_stride = n_parts * 256u;
+                device const float* row = b0f + (step + row_off) * n;
+                #pragma unroll
+                for (uint s = 0u; s < 8u; ++s) {
+                    uint idx = part * 256u + t + s * p_stride;
+                    rv[s] = (idx < n) ? row[idx] : -3.4e38f;
+                    ri[s] = idx;
+                }
+                uint pout_base = (step * n_parts + part) * K;
+                for (uint k = 0u; k < K; ++k) {
+                    float best_v = -3.4e38f;
+                    uint  best_i = 0xFFFFFFFFu;
+                    #pragma unroll
+                    for (uint s = 0u; s < 8u; ++s) {
+                        if (rv[s] > best_v || (rv[s] == best_v && ri[s] < best_i)) {
+                            best_v = rv[s];
+                            best_i = ri[s];
+                        }
+                    }
+                    float wm = simd_max(best_v);
+                    uint  wi = simd_min((best_v == wm) ? best_i : 0xFFFFFFFFu);
+                    if (lane == 0u) { s_val[warp] = wm; s_idx[warp] = wi; }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (t == 0u) {
+                        float gv = -3.4e38f;
+                        uint  gi = 0u;
+                        for (uint w = 0u; w < 8u; ++w) {
+                            if (s_val[w] > gv || (s_val[w] == gv && s_idx[w] < gi)) {
+                                gv = s_val[w];
+                                gi = s_idx[w];
+                            }
+                        }
+                        s_picked[0] = gi;
+                        b4f[pout_base + k] = gv;
+                        b5u[pout_base + k] = gi;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint win_gi = s_picked[0];
+                    #pragma unroll
+                    for (uint s = 0u; s < 8u; ++s) {
+                        if (ri[s] == win_gi) { rv[s] = -3.4e38f; }
+                    }
+                }
+                return;
+            } else {
+                uint m_cand = n_parts * K;
+                uint c_base = step * m_cand;
+                #pragma unroll
+                for (uint s = 0u; s < 8u; ++s) {
+                    uint c = t + s * 256u;
+                    rv[s] = (c < m_cand) ? b4f[c_base + c] : -3.4e38f;
+                    ri[s] = (c < m_cand) ? b5u[c_base + c] : 0xFFFFFFFFu;
+                }
+                for (uint k = 0u; k < K; ++k) {
+                    float best_v = -3.4e38f;
+                    uint  best_i = 0xFFFFFFFFu;
+                    #pragma unroll
+                    for (uint s = 0u; s < 8u; ++s) {
+                        if (rv[s] > best_v || (rv[s] == best_v && ri[s] < best_i)) {
+                            best_v = rv[s];
+                            best_i = ri[s];
+                        }
+                    }
+                    float wm = simd_max(best_v);
+                    uint  wi = simd_min((best_v == wm) ? best_i : 0xFFFFFFFFu);
+                    if (lane == 0u) { s_val[warp] = wm; s_idx[warp] = wi; }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (t == 0u) {
+                        float gv = -3.4e38f;
+                        uint  gi = 0u;
+                        for (uint w = 0u; w < 8u; ++w) {
+                            if (s_val[w] > gv || (s_val[w] == gv && s_idx[w] < gi)) {
+                                gv = s_val[w];
+                                gi = s_idx[w];
+                            }
+                        }
+                        s_picked[0] = gi;
+                        b2f[step * K + k] = gv * pc.f0;
+                        b3u[step * K + k] = (has_sl != 0u && gi < n) ? b1u[gi] : gi;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint win_gi = s_picked[0];
+                    #pragma unroll
+                    for (uint s = 0u; s < 8u; ++s) {
+                        if (ri[s] == win_gi) { rv[s] = -3.4e38f; }
+                    }
+                }
+                return;
+            }
+        }
+
         device const float* row = b0f + (step + row_off) * n;
 
         for (uint k = 0u; k < K; ++k) {
