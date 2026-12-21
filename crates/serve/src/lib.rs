@@ -1204,7 +1204,7 @@ impl Engine {
                     let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
-                        let df_cand = if n_draft > 0 && tp_size == 1 && pp_size == 1 {
+                        let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2) && pp_size == 1 {
                             cuda::dflash::discover_dflash_gguf(model, draft_path)
                         } else {
                             None

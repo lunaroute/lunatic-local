@@ -307,6 +307,16 @@ enum Q4Rank1Cmd {
         gate: Arc<TpSinkGate>,
         draft_sync: Arc<TpDraftSync>,
     },
+    AttachDFlashWorker {
+        max_b: usize,
+        model_path: std::path::PathBuf,
+    },
+    GenerateDFlash {
+        ids: Vec<u32>,
+        max_new: usize,
+        gate: Arc<TpSinkGate>,
+        draft_sync: Arc<TpDraftSync>,
+    },
     VramUsed,
     EvalLogitsMm {
         segs: Vec<OwnedSegment>,
@@ -444,6 +454,21 @@ impl Tp2Qwen4 {
                                 })
                                 .map(|_| Q4Rank1Ack::Ok)
                         }
+                        Q4Rank1Cmd::AttachDFlashWorker { max_b, model_path } => (|| {
+                            let g1 = gguf::Gguf::open(&model_path)?;
+                            let sc1 = sidecar::Sidecar::open(&model_path.with_extension("qsc"))?;
+                            rank1.attach_dflash_tp2_worker(max_b, &g1, &sc1)?;
+                            Ok(Q4Rank1Ack::Ok)
+                        })(),
+                        Q4Rank1Cmd::GenerateDFlash { ids, max_new, gate, draft_sync } => {
+                            let mut seq = 0u64;
+                            rank1
+                                .generate_stream_dflash_synced(&ids, max_new, Some((&draft_sync, false)), &mut |_t| {
+                                    seq += 1;
+                                    gate.wait(seq)
+                                })
+                                .map(|_| Q4Rank1Ack::Ok)
+                        }
                         Q4Rank1Cmd::VramUsed => Ok(Q4Rank1Ack::Vram(rank1.vram_used_bytes())),
                     };
                     let msg = match res {
@@ -478,6 +503,16 @@ impl Tp2Qwen4 {
             Q4Rank1Ack::Vram(_) => bail!("unexpected Qwen4 TP rank 1 ack (expected ok)"),
             Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank 1 error: {e}"),
         }
+    }
+
+    pub fn attach_dflash(&mut self, draft_path: &Path, g: &gguf::Gguf, sc: &sidecar::Sidecar) -> Result<()> {
+        self.rank0.attach_dflash(draft_path, g, sc)?;
+        let max_b = self.rank0.dflash_max_b();
+        self.cmd_tx.send(Q4Rank1Cmd::AttachDFlashWorker {
+            max_b,
+            model_path: g.path.clone(),
+        })?;
+        self.wait_ok()
     }
 
     fn wait_logits(&self) -> Result<Vec<f32>> {
@@ -1727,7 +1762,7 @@ impl CudaEngine {
         if arch == "qwen4exp" {
             let ple_pref = PleModePref::from_env();
             let pp_size = pp_size_from_env();
-            let df_cand = if opts.load_mtp && tp_size == 1 && pp_size == 1 {
+            let df_cand = if opts.load_mtp && matches!(tp_size, 1 | 2) && pp_size == 1 {
                 crate::dflash::discover_dflash_gguf(model_path, draft_path)
             } else {
                 None
@@ -2201,7 +2236,13 @@ impl CudaEngine {
             Self::Qwen4Tp2(tp) => format!(
                 "cuda {}, qwen4exp {}, ple={}, kv={}",
                 self.device_summary(),
-                if tp.rank0.has_mtp && tp.n_draft > 0 { format!("mtp n_draft={}", tp.n_draft) } else { "plain m=1".into() },
+                if let Some(ds) = tp.rank0.dflash_summary() {
+                    ds
+                } else if tp.rank0.has_mtp && tp.n_draft > 0 {
+                    format!("mtp n_draft={}", tp.n_draft)
+                } else {
+                    "plain m=1".into()
+                },
                 tp.rank0.ple_mode_label(),
                 if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
             ),
@@ -2337,6 +2378,10 @@ impl CudaEngine {
                 runner.attach_dflash(draft_path, g, sc)?;
                 Ok(true)
             }
+            Self::Qwen4Tp2(tp) => {
+                tp.attach_dflash(draft_path, g, sc)?;
+                Ok(true)
+            }
             Self::GlimmerTp1(r) => {
                 r.attach_dflash(draft_path)?;
                 Ok(true)
@@ -2353,6 +2398,7 @@ impl CudaEngine {
         match self {
             Self::Qwen35Tp1 { runner, .. } => runner.has_dflash(),
             Self::Qwen4Tp1 { runner, .. } => runner.has_dflash(),
+            Self::Qwen4Tp2(tp) => tp.rank0.has_dflash(),
             Self::GlimmerTp1(r) => r.has_dflash(),
             Self::GlimmerTpN(g) => g.has_dflash(),
             _ => false,
@@ -3259,6 +3305,36 @@ impl CudaEngine {
                     return Ok((out, stats));
                 }
                 let gate = Arc::new(TpSinkGate::new());
+                if tp.rank0.has_dflash() {
+                    let draft_sync = Arc::new(TpDraftSync::new());
+                    if let Ok(mut g) = tp.active_draft_sync.lock() {
+                        *g = Some(Arc::clone(&draft_sync));
+                    }
+                    tp.cmd_tx.send(Q4Rank1Cmd::GenerateDFlash {
+                        ids: ids.to_vec(),
+                        max_new,
+                        gate: Arc::clone(&gate),
+                        draft_sync: Arc::clone(&draft_sync),
+                    })?;
+                    let mut seq = 0u64;
+                    let r0 = tp.rank0.generate_stream_dflash_synced(ids, max_new, Some((&draft_sync, true)), &mut |t| {
+                        out.push(t);
+                        let ok = sink(t);
+                        seq += 1;
+                        gate.publish(seq, ok);
+                        ok
+                    });
+                    draft_sync.abort();
+                    if let Ok(mut g) = tp.active_draft_sync.lock() {
+                        *g = None;
+                    }
+                    if r0.is_err() {
+                        gate.publish(u64::MAX >> 1, false);
+                    }
+                    let r1 = tp.wait_ok();
+                    r1?;
+                    return Ok((out, r0?));
+                }
                 let use_mtp = tp.rank0.has_mtp && tp.n_draft > 0;
                 if use_mtp {
                     let draft_sync = Arc::new(TpDraftSync::new());
