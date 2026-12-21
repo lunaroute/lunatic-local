@@ -128,6 +128,27 @@ After a 24-token warmup, this streams sampled code and prose (128 tokens each) a
 
 For a separate cold + cached long test, save the input **once** with `git show 5b31552:crates/model/src/sample.rs > target/context.txt` and `git show 5b31552:crates/vk/shaders/gemv_q8.comp >> target/context.txt`. Add `--context-file target/context.txt` to both runs above, using separate result files. Repeat on the unchanged baseline first: long seeded outputs can diverge even without a code change. Do not report speedups for unmatched generations.
 
+### Sampled decode on the B390 (2026-12-20)
+
+The production build uses a device-local, host-visible, coherent **cached** allocation for Qwen4 logits on Intel UMA when available. Uploads retain their old memory policy. Reading two GPU-written rows (1,986,560 bytes, 21-copy medians) took 0.112 ms vs 6.666 ms on the ordinary allocation. This avoided an AVX2-specific copy loop. Verification reads only live rows and reuses the caller's vector. For sampled M=2 with a planar Q6_K head it computes the full scores once and reduces them to the winning token in the same submission. Greedy still uses screening.
+
+Using the suite above on AC, code and prose sampled with seed 42, temperature/top-p 1/.95 and .7/.8 respectively, top-k 20 and reasoning off. Short output hashes and usage counts matched on both models across all arms. Final A/B/B/A comparison: `25b2d80` vs `7fdf19f`, two fresh processes per arm per GGUF. Means, not peak rates; parentheses show the decode range.
+
+|Model and case|Baseline decode tok/s|Candidate decode tok/s|Wall tok/s before → after|TTFT ms before → after|
+|---|---:|---:|---:|---:|
+|Mix-33G code|25.45 (24.58–26.32)|33.21 (33.00–33.42)|24.54 → 31.68|221 → 214|
+|Mix-33G prose|22.21 (22.01–22.40)|30.43 (30.17–30.70)|21.59 → 29.23|207 → 205|
+|Mix-33G greedy|37.90 (37.05–38.76)|36.75 (36.34–37.17)|35.52 → 34.59|195 → 190|
+|IQ4_XS code|28.27 (27.66–28.87)|38.25 (38.08–38.42)|27.25 → 36.25|201 → 209|
+|IQ4_XS prose|24.99 (24.96–25.02)|35.00 (34.57–35.43)|24.10 → 33.42|225 → 199|
+|IQ4_XS greedy|43.15 (42.72–43.57)|41.80 (41.32–42.28)|39.94 → 39.07|200 → 183|
+
+Greedy was ~3% slower in this pair of trials, but not consistently across all runs of the identical binaries (four baseline and six candidate processes per GGUF: Mix 37.28 → 37.39, IQ4_XS 42.24 → 42.30 tok/s). Treat greedy performance as unresolved at that scale.
+
+In the incremental comparison (two runs each), adding the single-pass head to cached readback raised mean code/prose tok/s from 31.24/28.80 to 33.18/30.44 on Mix and 34.63/31.24 to 38.41/34.48 on IQ4_XS. A separate 8192×256 Q8 SIMD16 trial matched the SIMD32 results on signed test vectors but gave inconsistent end-to-end changes: Mix code 34.27 → 34.67, IQ4_XS 40.19 → 39.74, prose within 0.11 tok/s. It was not retained. `perf_qwen4 --ctx 32768 --parity --profile --gen 128` matched greedy vs MTP on both builds and both models.
+
+The 9,440-token review case diverged between unchanged servers for each GGUF, including the follow-up with 8,192 cached tokens. No long-context speed claim. A diagnostic build replayed the standalone full projection into the original memory type on the same activations. All 231,434,240 scores across 466 sampled M=2 rounds matched bit-for-bit (176 Mix, 290 IQ4_XS). This isolates the new head and readback, not the entire model. See the [native Xe3 comparison](../../docs/superpowers/specs/2026-12-20-qwen4-b390-sampling-design.md#follow-up-native-xe3-resident-projections) for the separate Level Zero experiment.
+
 ## Quick Start
 
 ```bash

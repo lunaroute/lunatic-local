@@ -43,6 +43,19 @@ For the long case concatenate the baseline `crates/model/src/sample.rs` and `cra
 2. **Compare specialized Vulkan and direct Intel compute.** Try SIMD16 only for the short Q8 shape on supported Xe devices; never force a 16-wide subgroup on a 32-lane reduction. Keep only independently measured changes that improve end-to-end latency with parity. Treat a repeatable native benchmark as a separate research deliverable. Before integrating a native backend, measure a complete layer with its dependencies, including any cross-runtime synchronization. No per-GEMV runtime crossing, raw DRM command generator or duplicate resident weights on this 30.9 GiB machine.
 3. **Defer speculative offloads until justified.** CPU VNNI and XMX/DPAS do not remove the need to read weights; CPU and GPU share bandwidth and package power. The small draft depends on target states, so an NPU port needs evidence that its latency, data conversion and synchronization beat the in-place draft. Likewise CPU top-k selection is small next to the readback. Don't change its tie-breaking, nonfinite handling, or RNG progression for a microbenchmark win.
 
+## Follow-up: native Xe3 resident projections
+
+The direct Level Zero experiment now includes a dependency between two full linear layers: Q8 HC up (8192×256, SIMD16), four-stream sigmoid gate mix with Q8 activation quantization (SIMD32), and Q8 QKVZ (12288×2048, SIMD32). This tests the projection chain, **not a whole transformer block**: no recurrence, attention, experts, sampling or runtime interop. The production graph stays on Vulkan.
+
+Six distinct resident weight pairs, synthetic signed codes and scales, shared Gaussian normalized-stream inputs. One pre-recorded list per M, 18 dispatches with barriers between kernels, one host submit and completion wait per list. Requested buffer bytes: 174,976,576 Level Zero shared vs 174,976,580 Vulkan (4-byte dummy binding). Exclude setup, compilation and correctness reads. Four alternating runs, each with 10 warmups and 100 timed lists. Median of run medians, synchronized µs per chain:
+
+|M|Vulkan SIMD32|Vulkan SIMD16 up only|Level Zero SIMD16 up only|
+|---|---:|---:|---:|
+|1|302.46|300.35|283.78|
+|2|309.92|302.99|288.70|
+
+The first OpenCL implementation using division and `native_exp` produced the same packed activations but different scales and up to 7.63e-6 absolute output error. Matching ANV with `native_recip(1 + native_exp2(-gate * log2(e)))`, explicit FMA accumulation and multiply by the rounded reciprocal of 127 matched all five outputs (up, mixed, codes, scales, QKVZ) bit-for-bit for both M on this fixture. This is not a guarantee for other inputs or compiler versions. The 4.7–5.5% latency reduction over tuned Vulkan does not include crossing APIs. No per-layer handoff or native runtime dependency was added.
+
 ## Acceptance
 
 Use alternating baseline/candidate processes one at a time, identical model, prompt, seed, sampler, context and draft depth. Compare generated text and token counts, cold prompt latency, cached prefix length, decode and wall throughput separately. Report variability, not just peak rates. Exercise Q6KP and fallback M=1/2/4/8, padded and rejected batches, repeated calls, and exact CPU readback including non-vector tails. Reject a default change that alters outputs or causes a reproducible greedy regression. Keep the pre-existing HTTP edit out of performance commits. No automatic deployment of research builds.
