@@ -35,6 +35,7 @@ fn usage() -> ! {
   lunatic-local catalog [--hardware <id>] [--type llm|asr|tts] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--task transcribe|translate] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
+  lunatic-local diarize <diar_dir> <audio> [--format rttm|json] [--threshold 0.5] [--min-speaker-s 5] [--probs-out file.npy]
   lunatic-local speak <tts_model_dir> [<text>] [--out out.wav] [--voice <name>] [--ref-audio <wav>] [--lang auto|english|...] [--quant q8_0|f16] [--seed N] [--stdin-jsonl]
   lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
@@ -577,6 +578,26 @@ fn main() -> Result<()> {
                 );
                 println!("{text}");
             }
+        }
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        Some("diarize") => {
+            let model_dir = Path::new(positional.get(1).context("diarizer model directory required")?);
+            let audio = Path::new(positional.get(2).context("audio path required")?);
+            let format = flag_str("--format").unwrap_or_else(|| "rttm".into());
+            let mut opts = lunatic_asr::DiarOptions::default();
+            if let Some(v) = flag_str("--threshold") {
+                opts.threshold = v.parse().with_context(|| format!("invalid --threshold '{v}'"))?;
+            }
+            if let Some(v) = flag_str("--min-speaker-s") {
+                opts.min_speaker_s = v.parse().with_context(|| format!("invalid --min-speaker-s '{v}'"))?;
+            }
+            let probs_out = flag_str("--probs-out");
+            lunatic_local::diar::run(model_dir, audio, &format, &opts, probs_out.as_deref().map(Path::new))?;
+        }
+        #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+        Some("diarize") => {
+            eprintln!("diarize needs Apple Silicon Metal");
+            std::process::exit(2);
         }
         #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
         Some("speak") => {
