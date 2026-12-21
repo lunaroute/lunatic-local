@@ -70,7 +70,7 @@ Expected: FAIL (`missing kernel qsc_gemv_nvfp4_2r_m2_pf`).
 2. In `crates/cuda/cu/nemotron_h.cu` and `crates/cuda/src/nemotron_h.rs`:
    - Add `FMT == QSC_FMT_NVFP4` to the `b32` branch of `nt_moe_up_relu2_batch_impl` using `qsc_nvfp4_sub32` + `acc_ref += fmaf(dl0 * ds0.x, (float)id0, dl1 * ds1.x * (float)id1)` (matching `nh_moe_up_relu2_m1_32_impl<QSC_FMT_NVFP4>` bit-for-bit), export `nt_moe_up_relu2_nvfp4_batch`, and dispatch `Canonical::Nvfp4 => "nt_moe_up_relu2_nvfp4_batch"` in `NemotronHCuda::launch_moe_ffn`.
 3. In `crates/cuda/cu/flint_ops.cu` and `crates/cuda/src/qsc_cuda.rs`:
-   - In `fl_router_topk`, write `a.expert_offsets[ne + 1 + r] = safe_e` when `a.m == 1` (already done via `s_counts` / `out_ids`? Verify and keep `a.m == 1` exact!) and add the Warp-1 `a.m > 1` LPT active-expert compaction into `a.expert_offsets[ne + 1] = n_act` and `a.expert_offsets[ne + 2 + pos] = ex` (`pos < 128`), matching `q4_router_top8_softmax`.
+   - In `fl_router_topk` (`flint_ops.cu`), keep `if (a.m == 1) a.expert_offsets[ne + 1 + r] = best_e;` intact and add an `else if (wid == 1 && a.m > 1)` LPT descending-count (`cnt >= 4, 3, 2, 1`) active-expert compaction into `a.expert_offsets[ne + 1] = n_act` and `a.expert_offsets[ne + 2 + pos] = ex` (`pos < 128`), matching `q4_router_top8_softmax`.
    - In `QscMoeScratch::allocate`, grow `offsets` to `alloc((n_exp + 2 + 128.max(top_k)) * 4)?;`; in `QscMoeScratch::launch_routed`, pass `if m == 1 { 1 | 0x100 } else if m <= 8 { 1 | 0x200 } else { 1 }`.
    - In `QscMoeExperts::launch_prequant` (`total_pairs <= 128`), add `(self.hidden & 63) == 0 && self.w13_canonical == Canonical::Nvfp4` to `use_w13_16_spec` (`"qsc_moe_w13_nvfp4_o1_16_lpt"`) and `(self.inter & 63) == 0 && self.w2_canonical == Canonical::Nvfp4` to `use_w2_8l_lpt` (`"qsc_moe_w2_nvfp4_o1_8l_lpt"`).
    - In `QscLinear::launch_prequant_w4a4`, wire `Canonical::Nvfp4 if (self.cols & 63) == 0` into `qsc_gemv_nvfp4_m8_coal` / `qsc_gemv_nvfp4_m16_coal` (`5 <= m <= 16`), `qsc_gemv_nvfp4_2r_m{2,3,4}_pf` (`m in 2..=4`), and force `rows_per_cta = 4` (32-lane warp) when `self.canonical == Canonical::Nvfp4`.
@@ -113,9 +113,10 @@ git commit -m "fix,perf(cuda): align NVFP4 M=1..8 dense & MoE FMA accumulation f
 
 - [ ] **Step 1: Write CLI flag & validation tests for `perf_flint --dflash`**
 
-Create `crates/cli/tests/flint_dflash_cli.rs` (unconditional on `--features cuda` / `--features vulkan` so it runs in host CI!) testing:
+Create `crates/cli/tests/flint_dflash_cli.rs` (unconditional on `--features cuda` / `--features vulkan` so it runs in host CI!) and unit-test `FlintCuda::validate_dflash_cfg` in `crates/cuda/src/flint.rs`:
 - `perf_flint --model nonexistent.gguf --dflash` (missing path argument) exits non-zero with `"--dflash requires"`.
-- `perf_flint --model nonexistent.gguf --dflash nonexistent_draft.gguf --tp 2` exits non-zero with `"TP=1"` / `"single-slot"`.
+- `perf_flint --model nonexistent.gguf --dflash nonexistent_draft.gguf --tp 2` exits non-zero with `"TP=1"`.
+- `validate_dflash_cfg(n_embd, n_layer, draft_embd, block_size, &target_layers)` rejects mismatched `n_embd`, `block_size > 8`, or any `tl >= n_layer` with `Err`, and accepts `(2048, 49, 2048, 8, &[6, 16, 27, 37, 47])`.
 
 - [ ] **Step 2: Run the CLI test to verify it fails on `--features cuda`**
 
