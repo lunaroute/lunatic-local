@@ -2028,7 +2028,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f32_m4(const __gri
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f32_1r_m4(const __grid_constant__ QscLinearArgs a) {
     // Scalar GEMVs can launch under PDL before producer RMSNorm finishes writing a.x.
     lf_pdl_wait();
-    if (a.m <= 0 || a.m > 4 || a.k <= 0) return;
+    if (a.m <= 0 || a.m > 8 || a.k <= 0) return;
     int row = (int)blockIdx.x;
     if (row >= a.n) return;
     int tid = (int)threadIdx.x;
@@ -2040,12 +2040,12 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f32_1r_m4(const __
     const float4* wrow = ((const float4*)a.codes) + (int64_t)row * (k8 * 2);
     const uint4* xall = (const uint4*)a.x;
 
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int i8 = tid; i8 < k8; i8 += 128) {
         float4 w0 = __ldg(wrow + i8 * 2);
         float4 w1 = __ldg(wrow + i8 * 2 + 1);
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 8; ++m) {
             if (m < a.m) {
                 uint4 xv = __ldg(xall + (int64_t)m * k8 + i8);
                 const bf16_t* xp = (const bf16_t*)&xv;
@@ -2063,9 +2063,9 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f32_1r_m4(const __
         }
     }
 
-    __shared__ float s_red[4][4];
+    __shared__ float s_red[8][4];
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 8; ++m) {
         if (m < a.m) {
             float ws = lf_warp_sum(acc[m]);
             if (lane == 0) s_red[m][wid] = ws;
@@ -2074,7 +2074,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f32_1r_m4(const __
     __syncthreads();
     if (wid == 0 && lane < 4) {
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 8; ++m) {
             if (m < a.m) {
                 float v = s_red[m][lane];
                 v += __shfl_xor_sync(0x0000000fu, v, 2);
@@ -2087,11 +2087,11 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f32_1r_m4(const __
     }
 }
 
-// R4-6: Saturated 1-row/CTA vectorized FP16 GEMV (`grid = [n, 1, 1], block = [128, 1, 1]`, `m <= 4, k % 8 == 0`).
+// R4-6: Saturated 1-row/CTA vectorized FP16 GEMV (`grid = [n, 1, 1], block = [128, 1, 1]`, `m <= 8, k % 8 == 0`).
 // Halves Qwen4 `w_router [256, 2048]` DRAM traffic (`83.9 -> 41.9 MB/pass`) while keeping 10-bit mantissa (> BF16 input).
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f16_1r_m4(const __grid_constant__ QscLinearArgs a) {
     lf_pdl_wait();
-    if (a.m <= 0 || a.m > 4 || a.k <= 0) return;
+    if (a.m <= 0 || a.m > 8 || a.k <= 0) return;
     int row = (int)blockIdx.x;
     if (row >= a.n) return;
     int tid = (int)threadIdx.x;
@@ -2103,7 +2103,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f16_1r_m4(const __
     const uint4* wrow = ((const uint4*)a.codes) + (int64_t)row * k8;
     const uint4* xall = (const uint4*)a.x;
 
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int i8 = tid; i8 < k8; i8 += 128) {
         uint4 wv = qsc_ldcs_l2_256_u4(wrow + i8);
         const uint16_t* wp = (const uint16_t*)&wv;
@@ -2116,7 +2116,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f16_1r_m4(const __
         float w6 = __half2float(__ushort_as_half(wp[6]));
         float w7 = __half2float(__ushort_as_half(wp[7]));
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 8; ++m) {
             if (m < a.m) {
                 uint4 xv = __ldg(xall + (int64_t)m * k8 + i8);
                 const bf16_t* xp = (const bf16_t*)&xv;
@@ -2134,9 +2134,9 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f16_1r_m4(const __
         }
     }
 
-    __shared__ float s_red[4][4];
+    __shared__ float s_red[8][4];
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 8; ++m) {
         if (m < a.m) {
             float ws = lf_warp_sum(acc[m]);
             if (lane == 0) s_red[m][wid] = ws;
@@ -2145,7 +2145,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f16_1r_m4(const __
     __syncthreads();
     if (wid == 0 && lane < 4) {
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 8; ++m) {
             if (m < a.m) {
                 float v = s_red[m][lane];
                 v += __shfl_xor_sync(0x0000000fu, v, 2);
@@ -2213,7 +2213,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_f16_m4(const __gri
 // R2-5: Saturated 1-row/CTA vectorized BF16 GEMV (`grid = [n, 1, 1], block = [128, 1, 1]`, `m <= 4, k % 8 == 0`).
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_bf16_1r_m4(const __grid_constant__ QscLinearArgs a) {
     lf_pdl_wait();
-    if (a.m <= 0 || a.m > 4 || a.k <= 0) return;
+    if (a.m <= 0 || a.m > 8 || a.k <= 0) return;
     int row = (int)blockIdx.x;
     if (row >= a.n) return;
     int tid = (int)threadIdx.x;
@@ -2225,7 +2225,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_bf16_1r_m4(const _
     const uint4* wrow = ((const uint4*)a.codes) + (int64_t)row * k8;
     const uint4* xall = (const uint4*)a.x;
 
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int i8 = tid; i8 < k8; i8 += 128) {
         uint4 wv = __ldg(wrow + i8);
         const bf16_t* wp = (const bf16_t*)&wv;
@@ -2233,7 +2233,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_bf16_1r_m4(const _
 #pragma unroll
         for (int j = 0; j < 8; ++j) wf[j] = lf_bf(wp[j]);
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 8; ++m) {
             if (m < a.m) {
                 uint4 xv = __ldg(xall + (int64_t)m * k8 + i8);
                 const bf16_t* xp = (const bf16_t*)&xv;
@@ -2245,9 +2245,9 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_bf16_1r_m4(const _
         }
     }
 
-    __shared__ float s_red[4][4];
+    __shared__ float s_red[8][4];
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 8; ++m) {
         if (m < a.m) {
             float ws = lf_warp_sum(acc[m]);
             if (lane == 0) s_red[m][wid] = ws;
@@ -2256,7 +2256,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_bf16_1r_m4(const _
     __syncthreads();
     if (wid == 0 && lane < 4) {
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 8; ++m) {
             if (m < a.m) {
                 float v = s_red[m][lane];
                 v += __shfl_xor_sync(0x0000000fu, v, 2);
@@ -3839,8 +3839,8 @@ LF_DEV void qsc_moe_w13_o1_16_spec_impl(const QscMoeArgs& a) {
                     uint32_t w8[8];
                     float dl0, dl1, ml;
 
+                    qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc0, rp0, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
                     if (valid) {
-                        qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc0, rp0, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
                         xlo = __ldg((const int4*)(xq4_tok + b32 * 8));
                         xhi = __ldg((const int4*)(xq4_tok + b32 * 8 + 4));
                         ds0 = __ldg(xds_tok + b32 * 2);
@@ -3860,8 +3860,10 @@ LF_DEV void qsc_moe_w13_o1_16_spec_impl(const QscMoeArgs& a) {
                             acc0 = fmaf(dl0 * ds0.x, (float)id, acc0);
                             if constexpr (HAS_MIN) acc0 = fmaf(-ml, sx, acc0);
                         }
+                    }
 
-                        qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc1, rp1, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
+                    qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc1, rp1, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
+                    if (valid) {
                         if constexpr (FMT == QSC_FMT_NVFP4) {
                             int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
                             int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
@@ -3932,8 +3934,8 @@ LF_DEV void qsc_moe_w13_o1_16_spec_impl(const QscMoeArgs& a) {
                 bool valid = (b32 < n_b32);
                 uint32_t w8[8];
                 float dl0, dl1, ml;
+                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc, rp, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
                 if (valid) {
-                    qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc, rp, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr, valid);
 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
                     if (p < n_p) {

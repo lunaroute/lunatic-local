@@ -1900,6 +1900,10 @@ impl FlintCuda {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(cfg_bs)
                 .clamp(2, cfg_bs);
+            let p_min: f32 = std::env::var("LUNATIC_DFLASH_PMIN")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.45);
             let mut batch_logits = if sampling.is_some() {
                 vec![0.0f32; req_bs * lv]
             } else {
@@ -1943,7 +1947,11 @@ impl FlintCuda {
                 )?;
                 stats.draft_secs += td.elapsed().as_secs_f64();
 
-                let d_use = prop.tokens.len();
+                let d_use = if sampling.is_none() && p_min > 0.0 {
+                    prop.p1.iter().take_while(|&&p| p >= p_min).count().max(1)
+                } else {
+                    prop.tokens.len()
+                };
                 let mut batch = Vec::with_capacity(1 + d_use);
                 batch.push(next_tok);
                 batch.extend_from_slice(&prop.tokens[..d_use]);

@@ -2087,8 +2087,7 @@ impl QscLinear {
         if m <= 8 {
             let use_pdl = m <= 4;
             if is_scalar && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
-                let rtr_fast = m <= 4
-                    && self.rows <= 512
+                let rtr_fast = self.rows <= 512
                     && self.cols >= 1024
                     && std::env::var("LUNATIC_ROUTER_FAST").ok().as_deref() != Some("0");
                 let k_sc = match self.canonical {

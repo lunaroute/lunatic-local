@@ -2871,9 +2871,13 @@ fn nvfp4_m1_vs_m2_to_m8_bit_exact_dense_and_moe() -> Result<()> {
     let d_d2s = DeviceBuffer::alloc(&ctx, max_m * top_k * 4)?;
     let d_mid_q8 = DeviceBuffer::alloc(&ctx, max_m * top_k * inter)?;
     let d_mid_ds = DeviceBuffer::alloc(&ctx, max_m * top_k * (inter / 16) * 8)?;
+    let d_mid_q8_ref = DeviceBuffer::alloc(&ctx, max_m * top_k * inter)?;
+    let d_mid_ds_ref = DeviceBuffer::alloc(&ctx, max_m * top_k * (inter / 16) * 8)?;
     let d_part_ref = DeviceBuffer::alloc(&ctx, max_m * top_k * hidden * 4)?;
+    let mut ref_ids = vec![0i32; max_m * top_k];
     for t in 0..max_m {
         d_off.zero()?;
+        stream.synchronize()?;
         let mut fma = FlintMoeArgs {
             router_logits: d_rtr.ptr() + (t * n_exp * 4) as u64,
             out_ids: d_ids.ptr(),
@@ -2899,8 +2903,8 @@ fn nvfp4_m1_vs_m2_to_m8_bit_exact_dense_and_moe() -> Result<()> {
             d_d2s.ptr(),
             d_off.ptr(),
             d_wts.ptr(),
-            d_mid_q8.ptr(),
-            d_mid_ds.ptr(),
+            d_mid_q8_ref.ptr() + (t * top_k * inter) as u64,
+            d_mid_ds_ref.ptr() + (t * top_k * (inter / 16) * 8) as u64,
             d_part_ref.ptr() + (t * top_k * hidden * 4) as u64,
             1,
             top_k,
@@ -2908,15 +2912,20 @@ fn nvfp4_m1_vs_m2_to_m8_bit_exact_dense_and_moe() -> Result<()> {
             0.0,
             0.0,
         )?;
+        stream.synchronize()?;
+        d_ids.read(0, bytemuck::cast_slice_mut(&mut ref_ids[t * top_k..(t + 1) * top_k]))?;
     }
-    stream.synchronize()?;
+    let mut ref_mid = vec![0i8; max_m * top_k * inter];
+    d_mid_q8_ref.read(0, bytemuck::cast_slice_mut(&mut ref_mid))?;
     let mut ref_moe = vec![0.0f32; max_m * top_k * hidden];
     d_part_ref.read(0, bytemuck::cast_slice_mut(&mut ref_moe))?;
 
     let d_part_got = DeviceBuffer::alloc(&ctx, max_m * top_k * hidden * 4)?;
     for &m in &[2usize, 4, 8] {
         d_off.zero()?;
+        d_mid_q8.zero()?;
         d_part_got.zero()?;
+        stream.synchronize()?;
         let mut fma = FlintMoeArgs {
             router_logits: d_rtr.ptr(),
             out_ids: d_ids.ptr(),
@@ -2952,16 +2961,36 @@ fn nvfp4_m1_vs_m2_to_m8_bit_exact_dense_and_moe() -> Result<()> {
             0.0,
         )?;
         stream.synchronize()?;
+        let mut got_ids = vec![0i32; m * top_k];
+        d_ids.read(0, bytemuck::cast_slice_mut(&mut got_ids))?;
+        assert_eq!(&got_ids[..], &ref_ids[..m * top_k], "router topk ids mismatch at m={m}");
+        let mut got_mid = vec![0i8; m * top_k * inter];
+        d_mid_q8.read(0, bytemuck::cast_slice_mut(&mut got_mid))?;
+        if got_mid[..] != ref_mid[..m * top_k * inter] {
+            let bi = got_mid.iter().zip(&ref_mid[..m * top_k * inter]).position(|(a, b)| a != b).unwrap();
+            let mut h_off = vec![0i32; n_exp + 2 + 16];
+            d_off.read(0, bytemuck::cast_slice_mut(&mut h_off))?;
+            panic!(
+                "w13 mid_q8 mismatch at m={m} bi={bi} (pid={}, col={}, exp={}): ref={} got={} eoff={:?}",
+                bi / inter, bi % inter, got_ids[bi / inter], ref_mid[bi], got_mid[bi], h_off
+            );
+        }
         let mut got_moe = vec![0.0f32; m * top_k * hidden];
         d_part_got.read(0, bytemuck::cast_slice_mut(&mut got_moe))?;
-        let max_diff = got_moe
+        let rms = (ref_moe[..m * top_k * hidden].iter().map(|&v| (v as f64).powi(2)).sum::<f64>()
+            / (m * top_k * hidden) as f64)
+            .sqrt() as f32;
+        let (bad_i, max_diff) = got_moe
             .iter()
             .zip(&ref_moe[..m * top_k * hidden])
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+            .enumerate()
+            .map(|(i, (a, b))| (i, (a - b).abs()))
+            .max_by(|x, y| x.1.total_cmp(&y.1))
+            .unwrap();
         assert_eq!(
             max_diff, 0.0,
-            "Flint routed NVFP4 MoE M=1 vs M={m} drift: max_diff={max_diff:e}"
+            "Flint routed NVFP4 MoE M=1 vs M={m} drift at idx={bad_i}: ref={} got={} max_diff={max_diff:e} rms={rms:e}",
+            ref_moe[bad_i], got_moe[bad_i]
         );
     }
 
@@ -3010,9 +3039,11 @@ fn nvfp4_m1_vs_m2_to_m8_bit_exact_dense_and_moe() -> Result<()> {
                 &mut ma,
             )?;
         }
+        stream.synchronize()?;
     }
 
     d_off.zero()?;
+    stream.synchronize()?;
     let mut csr = AsrOpArgs {
         b0: d_top_ids.ptr(),
         b1: d_off.ptr(),
@@ -3062,5 +3093,36 @@ fn nvfp4_m1_vs_m2_to_m8_bit_exact_dense_and_moe() -> Result<()> {
     d_nh_ds_got.read(0, bytemuck::cast_slice_mut(&mut ds_got))?;
     assert_eq!(q_ref, q_got, "Nemotron-H NVFP4 MoE ReLU^2 mid_q8 M=1 vs M=2 mismatch");
     assert_eq!(ds_ref, ds_got, "Nemotron-H NVFP4 MoE ReLU^2 mid_ds M=1 vs M=2 mismatch");
+
+    // 4. Scalar F32 router `[256, 2048]` M=1 vs M=2..8 bit-exact parity (`qsc_gemv_f32_1r_m4` across M=1..8!)
+    let (rn, rk) = (256usize, 2048usize);
+    let r_w: Vec<f32> = (0..rn * rk).map(|i| (((i * 37 + 11) % 997) as f32 - 498.0) * 1e-3).collect();
+    let gp = tmp.path().join("f32_router_256x2048.gguf");
+    let sp = tmp.path().join("f32_router_256x2048.qsc");
+    make_gguf(&gp, &[("w.weight", &[rk as u64, rn as u64], 0u32, bytemuck::cast_slice(&r_w).to_vec())]);
+    let g_r = gguf::Gguf::open(&gp)?;
+    sidecar::build(&g_r, &sp, 4096)?;
+    let sc_r = sidecar::Sidecar::open(&sp)?;
+    let lin_r = QscLinear::upload_full(&ctx, &sc_r, "w.weight", None, false)?;
+    let x_bf: Vec<u16> = (0..8 * rk).map(|i| bf16::from_f32((((i * 23 + 7) % 509) as f32 - 254.0) * 0.01).to_bits()).collect();
+    let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+    d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+    let d_rref = DeviceBuffer::alloc(&ctx, 8 * rn * 4)?;
+    let d_rgot = DeviceBuffer::alloc(&ctx, 8 * rn * 4)?;
+    for t in 0..8usize {
+        lin_r.launch_prequant(&kernels, &stream, d_xbf.ptr() + (t * rk * 2) as u64, 0, 0, d_rref.ptr() + (t * rn * 4) as u64, 1, 1, 0.0, 0)?;
+    }
+    stream.synchronize()?;
+    let mut r_ref = vec![0.0f32; 8 * rn];
+    d_rref.read(0, bytemuck::cast_slice_mut(&mut r_ref))?;
+    for &m in &[2usize, 4, 5, 8] {
+        d_rgot.zero()?;
+        stream.synchronize()?;
+        lin_r.launch_prequant(&kernels, &stream, d_xbf.ptr(), 0, 0, d_rgot.ptr(), m, 1, 0.0, 0)?;
+        stream.synchronize()?;
+        let mut r_got = vec![0.0f32; m * rn];
+        d_rgot.read(0, bytemuck::cast_slice_mut(&mut r_got))?;
+        assert_eq!(&r_got[..], &r_ref[..m * rn], "F32 router [256, 2048] M=1 vs M={m} drift");
+    }
     Ok(())
 }
