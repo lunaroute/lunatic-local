@@ -371,10 +371,16 @@ impl Nemotron3DiarGpu {
         let n_mel = n + 1;
         let n_enc = n_mel.div_ceil(SUBSAMPLE);
         let n_enc_valid = n.div_ceil(SUBSAMPLE);
+        // The previous file's embeddings are being replaced: until this call succeeds there is no
+        // file to step over, whatever fails below.
+        self.n_enc = 0;
+        self.n_enc_valid = 0;
         if n_enc > self.embeds_cap {
             // Grow by whole chunks; the gather pipeline binds the buffer, so it and every recorded
-            // step are rebuilt.
+            // step are rebuilt. Capacity 0 until the new buffer and pipeline both exist, so a failure
+            // here makes the next call grow again.
             let cap = n_enc.next_multiple_of(self.cfg.chunk_len);
+            self.embeds_cap = 0;
             self.cmds.clear();
             self.gather = None;
             if let Some(old) = self.embeds.take() {
@@ -399,7 +405,7 @@ impl Nemotron3DiarGpu {
             self.embeds = Some(buf);
             self.embeds_cap = cap;
         }
-        let embeds = self.embeds.as_ref().unwrap();
+        let embeds = self.embeds.as_ref().context("diariser embeddings buffer missing")?;
         let chunk_mel = self.cfg.chunk_len * SUBSAMPLE;
         let (mut mel_ms, mut embed_ms) = (0.0, 0.0);
         let mut stage = Vec::with_capacity(chunk_mel * N_MELS);
@@ -436,7 +442,7 @@ impl Nemotron3DiarGpu {
     pub fn run_step(&mut self, gpu: &Gpu, sources: &[i32], n_valid: usize) -> Result<StepOut> {
         let l = sources.len();
         let max_l = self.cfg.max_step_frames();
-        ensure!(self.gather.is_some(), "run_step before embed");
+        ensure!(self.gather.is_some() && self.n_enc > 0, "run_step without a successful embed");
         ensure!((1..=max_l).contains(&l), "step of {l} rows (1..={max_l} supported)");
         ensure!((1..=l).contains(&n_valid), "{n_valid} valid rows of a {l}-row step");
         for (i, &s) in sources.iter().enumerate() {

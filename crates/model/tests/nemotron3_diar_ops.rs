@@ -387,6 +387,9 @@ fn enc_attn_key_count() {
 
     let all0 = out_bits(0);
     let all_t = out_bits(t as u32);
+    // Regression guard on the shader's key-count select: a2 = 0 and a2 = T take the same path. That
+    // Whisper (which passes 0) is unchanged rests on the a2 = 0 loop bound being T and on the
+    // all-keys check against the CPU attention below, not on this equality.
     assert_eq!(all0, all_t, "a2 = 0 and a2 = T must give bit-identical output");
     let e_all = max_abs(&to_f32(&all0), &cpu(t));
     for nk in [t - 1, 64, 33] {

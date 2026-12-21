@@ -100,3 +100,17 @@ fn teacher_forced_steps_match_reference() {
     }
     assert!(failures.is_empty(), "teacher-forced parity over {BOUND}: {failures:?}");
 }
+
+#[test]
+fn run_step_without_embed_is_an_error() {
+    let Some((model_dir, _)) = env_dirs() else { return };
+    let gpu = Gpu::new().unwrap();
+    let mut eng = Nemotron3DiarGpu::load(&gpu, &model_dir).unwrap();
+    let err = eng.run_step(&gpu, &[-1, -1], 2).err().expect("run_step before embed must fail");
+    assert!(format!("{err:#}").contains("embed"), "{err:#}");
+    // After an embed, a step over the silence row runs; an out-of-range source is refused.
+    let info = eng.embed(&gpu, &vec![0.0f32; 16_000]).unwrap();
+    assert_eq!((info.n_mel, info.n_enc, info.n_enc_valid), (101, 13, 13));
+    assert_eq!(eng.run_step(&gpu, &[-1, 0, 12], 3).unwrap().logits10.len(), 24);
+    assert!(eng.run_step(&gpu, &[0, 13], 2).is_err());
+}
