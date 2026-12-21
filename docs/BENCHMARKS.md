@@ -309,6 +309,26 @@ Measured on both `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB
 
 ---
 
+## Benchmarks (NVIDIA RTX PRO 6000 — 96 GB GDDR7, `sm_120a` CUDA: Qwen 4 & All-Model Sweep)
+
+Measured on one `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB`, `188` SMs, `600 W`, driver `595.112.13`, CUDA `13.2`) with `lunatic-local` 0.5.11 CUDA-only binaries, `temperature = 0`, one model loaded at a time. Full tables, HTTP probes, ASR and caveats: [`docs/superpowers/specs/2026-12-21-rtxpro6000-allmodels-benchmarks.md`](./superpowers/specs/2026-12-21-rtxpro6000-allmodels-benchmarks.md); Qwen 4 commands: [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtxpro6000.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtxpro6000.md).
+
+| Model (checkpoint / quant) | Decode tok/s | Prefill tok/s | HTTP E2E code / struct / prose | VRAM / notes |
+|---|---:|---:|---|---|
+| **Qwen4-35B-A3B** (`RadixArk` NVFP4 + `DFlash2`) | **469.8** code · **738.6** JSON · **248.9** prose (`perf_qwen4_cuda`, 128 tok) | `pp4096` **13,584.6** · `pp131072` **9,325.5** · NIAH 128K **PASS** | **433–505 / 521–583 / 248–259** (512 tok) | 22.73 GiB @32K · parity 3/3 exact |
+| **Qwen4-35B-A3B GGUF** (`UD-IQ4_XS` + `DFlash-2 Q8_0`) | **510** math · **651** Python · **742** JSON (`260` plain) | `pp4096` **14,492.6** · 125K NIAH **PASS** (13,181) | **435–443 / 518–581 / 195–197** (F16 KV) | 32.17 GiB @32K · Turn-2 prefix hit 1648/1669 (26.8 ms) · BurstEdit 569 |
+| **Qwen3.5-27B** (`IQ4_XS`) | **98.35** (plain `m=1`) | `pp4096` **4,371.2** | **86.5 / 114.8 / 83.2** | 19.52 GiB @32K · prefix 99.0% (7.4×) |
+| **Qwen3.6-35B-A3B** (`UD-Q4_K_M`) | **290.74** | `pp4096` **13,693.0** | **263.6 / 331.3 / 270.7** | 22.53 GiB @32K · prefix 98.1% (5.2×) |
+| **Qwen3.5-9B** (`Q8_0`) | **164.68** (plain `m=1`) | `pp4096` **13,364.4** | **148.3 / 208.3 / 146.7** | 11.51 GiB @32K · prefix 99.0% |
+| **Flint v1.1** (`NVFP4`) | **347.41** | `pp4096` **18,063.0** | **290–306 / 323 / 292** | 22.76 GiB @32K · prefix 99.2% (5.2×) · BurstEdit 326 |
+| **Inkling-2-Mini** (HF `NVFP4`+DSpark) | **486.27** DSpark (**181.24** plain) | `pp4096` **18,646.1** · 128K NIAH **PASS** (10,605) | **442–447 / 404–415 / 219–220** | 20.27 GiB @32K · DSpark parity 1/5 (open) |
+| **Nemotron-3.5-Lightning-30B-A3B** (`Q4_0`+MTP) | **632.51** MTP (**307–311** plain) | `pp512` **13,639.6** · `pp4096` **14,343.0** | **340–355 / 406–408 / 327–337** | 19.43 GiB @8K · MTP parity 128/128 ×3 |
+| **Nemotron-3-Nano-4B** (`Q8_0`) | **275.23** | `pp512` **17,940.5** · `pp4096` **17,886.7** | **285–294 / 358–376 / 280–281** | 5.34 GiB @8K |
+| **Nemotron-3.5-Decision-8B** (`Q4_K_M`) | decision-only | — | `/v1/decisions` **38.7 ms** · `/v1/systemone` **42.0 ms** | `surfaces=["decisions","systemone"]` |
+| **ASR** (Cohere Nano/Full `q4_1`, Whisper Turbo `q8_0`, Nemotron ASR `q4_1`) | — | 25.68 s clip: **30.4 / 53.8 / 50.1 / 27.7 ms** | **844× / 477× / 512× / 928× RTFx** | 446 MiB / 1.48 / 1.06 / 0.52 GiB |
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
 Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).
