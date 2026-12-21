@@ -88,9 +88,19 @@ struct GpuInner;
 impl Gpu {
     /// Allocate a buffer in device-local memory, host-visible when possible (UMA iGPU).
     pub fn alloc(&self, size: u64) -> Result<Buf> {
+        self.alloc_mapped(size, false)
+    }
+
+    /// GPU-written storage only: CPU reads from Intel UMA write-combined mappings are slow.
+    pub fn alloc_readback(&self, size: u64) -> Result<Buf> {
+        let intel_uma = self.props.vendor_id == 0x8086 && self.props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        self.alloc_mapped(size, intel_uma)
+    }
+
+    fn alloc_mapped(&self, size: u64, readback: bool) -> Result<Buf> {
         self.allocated.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
         unsafe {
-            let (buffer, mem, host_visible) = self.alloc_raw(size)?;
+            let (buffer, mem, host_visible) = self.alloc_raw(size, readback)?;
             let ptr = if host_visible {
                 let p = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())?;
                 p as *mut u8
@@ -101,7 +111,7 @@ impl Gpu {
         }
     }
 
-    unsafe fn alloc_raw(&self, size: u64) -> Result<(vk::Buffer, vk::DeviceMemory, bool)> {
+    unsafe fn alloc_raw(&self, size: u64, readback: bool) -> Result<(vk::Buffer, vk::DeviceMemory, bool)> {
         let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
@@ -115,7 +125,16 @@ impl Gpu {
         // write-through-visible. GPU->CPU visibility is handled by the
         // publish kernel's scalar stores, not the memory type.
         let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
-        let (idx, host_visible) = match self.find_memory_type(req.memory_type_bits, want, vk::MemoryPropertyFlags::HOST_CACHED) {
+        let cached = vk::MemoryPropertyFlags::HOST_CACHED;
+        let coherent = vk::MemoryPropertyFlags::HOST_COHERENT;
+        let normal = || self.find_memory_type(req.memory_type_bits, want, cached);
+        let preferred = if readback {
+            self.find_memory_type(req.memory_type_bits, want | coherent | cached, vk::MemoryPropertyFlags::empty())
+                .or_else(|_| normal())
+        } else {
+            normal()
+        };
+        let (idx, host_visible) = match preferred {
             Ok(i) => (i, true),
             Err(_) => (
                 self.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())?,

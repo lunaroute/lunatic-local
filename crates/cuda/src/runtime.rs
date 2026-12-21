@@ -675,20 +675,14 @@ pub fn host_prefix_cache_budget_bytes(tp_size: usize) -> usize {
     host_prefix_cache_budget_bytes_net(tp_size, 0)
 }
 
-/// Same as [`host_prefix_cache_budget_bytes`], minus `pinned_bytes` that the calling rank already
-/// keeps in pinned host RAM (a host-mapped `token_embd` table on a < 40 GiB card, say) — the
-/// mlocked embedding pages are charged to the same cgroup, so they must come out of the
-/// allowance instead of sitting on top of it. `LUNATIC_HOST_CACHE_MB` stays exact.
-pub fn host_prefix_cache_budget_bytes_net(tp_size: usize, pinned_bytes: usize) -> usize {
-    let div = tp_size.max(1);
-    if let Ok(v) = std::env::var("LUNATIC_HOST_CACHE_MB") {
-        if let Ok(mb) = v.trim().parse::<usize>() {
-            return (mb << 20) / div;
-        }
-    }
-    // Pinned pages count against the container's cgroup limit, not only the host's RAM: a
-    // 256 GiB host under a 4 GiB `memory.max` must not hand out an 8 GiB pinned allowance.
-    // A `0` reading means "unknown / no limit", so it is dropped from the min.
+/// Same as [`host_prefix_cache_budget_bytes`], minus `unique_pinned_bytes` already mlocked once
+/// at process level (e.g. a shared host-mapped `token_embd` table) BEFORE dividing across `world_size`
+/// ranks. Call once in `open` / `open_tp2` / `open_pp_tp` and pass the identical per-rank budget to
+/// every rank so live `MemAvailable` / cgroup changes cannot desynchronize `CacheConfig` across ranks.
+pub fn host_prefix_cache_budget_bytes_net(world_size: usize, unique_pinned_bytes: usize) -> usize {
+    let explicit_mb = std::env::var("LUNATIC_HOST_CACHE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
     let envelope = [
         read_linux_mem_total_bytes(),
         read_linux_mem_available_bytes(),
@@ -696,14 +690,25 @@ pub fn host_prefix_cache_budget_bytes_net(tp_size: usize, pinned_bytes: usize) -
     ]
     .into_iter()
     .filter(|&b| b > 0)
-    .min()
-    .unwrap_or(0);
-    let proc_budget = if envelope > 0 {
-        (envelope / 6).clamp(512 << 20, 8192 << 20)
-    } else {
-        1024 << 20
+    .min();
+    compute_host_prefix_cache_budget_from_envelope(envelope, explicit_mb, world_size, unique_pinned_bytes)
+}
+
+pub(crate) fn compute_host_prefix_cache_budget_from_envelope(
+    envelope: Option<usize>,
+    explicit_mb: Option<usize>,
+    world_size: usize,
+    unique_pinned_bytes: usize,
+) -> usize {
+    let div = world_size.max(1);
+    if let Some(mb) = explicit_mb {
+        return (mb << 20) / div;
+    }
+    let proc_budget = match envelope {
+        Some(e) if e > 0 => (e / 6).clamp(512 << 20, 8192 << 20).min(e / 2),
+        _ => 1024 << 20,
     };
-    (proc_budget / div).saturating_sub(pinned_bytes)
+    proc_budget.saturating_sub(unique_pinned_bytes) / div
 }
 
 fn read_linux_mem_total_bytes() -> usize {
@@ -1366,3 +1371,28 @@ impl Drop for GraphExec {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_budget_subtracts_unique_pinned_once_before_world_division_and_bounds_tight_envelope() {
+        // 4 GiB envelope -> proc_budget = 682 MiB. With 400 MiB shared pinned embed across TP=2,
+        // process net is 282 MiB -> 141 MiB/rank (not 341 - 400 = 0 MiB double-charged!).
+        assert_eq!(
+            compute_host_prefix_cache_budget_from_envelope(Some(4096 << 20), None, 2, 400 << 20),
+            (((4096usize << 20) / 6).saturating_sub(400 << 20)) / 2
+        );
+        // Tight 256 MiB cgroup envelope must not clamp UP to 512 MiB!
+        assert!(
+            compute_host_prefix_cache_budget_from_envelope(Some(256 << 20), None, 1, 0) <= (128 << 20)
+        );
+        // Explicit LUNATIC_HOST_CACHE_MB overrides envelope cleanly and divides evenly across ranks.
+        assert_eq!(
+            compute_host_prefix_cache_budget_from_envelope(Some(256 << 20), Some(1024), 4, 500 << 20),
+            (1024 << 20) / 4
+        );
+    }
+}
+

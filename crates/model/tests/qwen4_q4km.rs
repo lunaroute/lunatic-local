@@ -204,11 +204,15 @@ fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Resu
 }
 
 fn build_single_file_qwen4_q4km(dir: &Path) -> Result<std::path::PathBuf> {
+    build_q4km_with_output(dir, false)
+}
+
+fn build_q4km_with_output(dir: &Path, tied_q6kp: bool) -> Result<std::path::PathBuf> {
     let n_embd = 256usize;
     let hc = 4usize;
     let hc_dim = hc * n_embd; // 1024
     let lr = 256usize;
-    let vocab = 256usize;
+    let vocab = if tied_q6kp { 16_384usize } else { 256 };
     let n_trunk = 3usize;
     let block_count = 4usize; // 3 trunk + 1 MTP
     let nk = 2usize;
@@ -322,6 +326,13 @@ fn build_single_file_qwen4_q4km(dir: &Path) -> Result<std::path::PathBuf> {
     add_bf16!("output_hc_down.weight".into(), vec![hc_dim as u64, lr as u64], 0.05);
     add_bf16!("output_hc_up.weight".into(), vec![lr as u64, hc_dim as u64], 0.05);
     add_q6k!("output.weight".into(), vec![n_embd as u64, vocab as u64], 0.15);
+
+    if tied_q6kp {
+        // Every score ties across the two vocabulary halves, including the maximum.
+        let bytes = &mut tensors.last_mut().unwrap().bytes;
+        let half = bytes.len() / 2;
+        bytes.copy_within(..half, half);
+    }
 
     // Embedded Q5_0 PLE table inside the same single GGUF file!
     let ple_vals = gen_f32(ple_total_rows * ple_hd, 9999, 0.25);
@@ -3544,6 +3555,80 @@ fn toy_branch_engine(tmp_name: &str) -> Result<Option<(Gpu, std::path::PathBuf, 
     let g = Gguf::open(&build_single_file_qwen4_q4km(&tmp)?)?;
     sidecar::build(&g, &tmp.join("toy.qsc"), 16384)?;
     Ok(Some((gpu, tmp, g)))
+}
+
+#[test]
+fn sampled_m2_matches_screened_and_standalone_q6kp() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.2 >= 32 => g,
+        _ => return Ok(()),
+    };
+    let tmp = std::env::temp_dir().join(format!("lunatic_sampled_m2_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let g = Gguf::open(&build_q4km_with_output(&tmp, true)?)?;
+    let path = tmp.join("toy.qsc");
+    sidecar::build(&g, &path, 16384)?;
+    let sc = Sidecar::open(&path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let run = |cap, dump| -> Result<Vec<u32>> {
+        let _env = EnvRestore::set(&[("QWEN4_DEBUG_LAYER_DUMP", dump), ("LUNATIC_Q6KP", Some("1")), ("LUNATIC_NO_Q6KP", None)]);
+        let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 256, cap, None, true)?;
+        let mut logits = Vec::new();
+        eng.reset_state(&gpu)?;
+        let turn: Vec<u32> = (1..=16).chain([31, 47]).collect();
+        assert_eq!(eng.prime_prefix(&gpu, &turn[..16])?, 0);
+        let (sampled, _) = eng.step_verify_slice(&gpu, &turn[16..], 16, Some(&mut logits))?;
+        assert_eq!(logits.len(), 2 * 16_384);
+        for (row, &arg) in logits.chunks_exact(16_384).zip(&sampled) {
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(max.is_finite() && max > 0.0);
+            assert_eq!(row.iter().position(|&v| v == max), Some(arg as usize));
+            assert!(arg < 8192);
+            assert_eq!(row[arg as usize + 8192], max);
+        }
+        eng.commit_state(&gpu, 1)?; // reject the draft, then step the replacement
+        let (_, next, _) = eng.step_logits(&gpu, 49, 17)?;
+        assert_eq!(eng.restore_prefix_or_reset(&gpu, &turn, false)?, 16);
+        let (greedy, _) = eng.step_verify_slice(&gpu, &turn[16..], 16, None)?;
+        assert_eq!(greedy, sampled);
+        eng.commit_state(&gpu, 1)?;
+        assert_eq!(eng.step_logits(&gpu, 49, 17)?.1, next);
+        Ok(logits.into_iter().map(f32::to_bits).collect())
+    };
+    // Dump mode retains the independent screened + standalone full-head schedule.
+    let reference = run(2, Some("1"))?;
+    for cap in [2, 8] {
+        let got = run(cap, None)?;
+        assert!(got == reference, "sampled M=2 logits differ with batch cap {cap}");
+    }
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn qwen4_verify_reuses_only_live_logit_rows() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_verify_logits")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 256, 8, None, true)?;
+    let mut logits = Vec::new();
+    for n in [8, 3, 2, 1] {
+        let tokens: Vec<_> = (0..n as u32).map(|i| i + n as u32).collect();
+        eng.reset_state(&gpu)?;
+        let (preds, _) = eng.step_verify_slice(&gpu, &tokens, 0, Some(&mut logits))?;
+        assert_eq!(logits.len(), n * cfg.vocab_size as usize);
+        assert_eq!(preds.len(), n);
+        eng.reset_state(&gpu)?;
+        for (i, row) in logits.chunks_exact(cfg.vocab_size as usize).enumerate() {
+            let (arg, reference, _) = eng.step_logits(&gpu, tokens[i], i as u32)?;
+            assert_eq!(preds[i], arg);
+            assert!(cosine(row, &reference) > 0.99999, "n={n}, row={i}");
+        }
+    }
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
 }
 
 /// Exact verify: row 0 of an M=2 verify batch must leave every block's residual bit-identical to M=1 decode of the

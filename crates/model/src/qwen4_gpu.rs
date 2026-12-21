@@ -913,6 +913,7 @@ pub struct Qwen4Gpu {
     cmd_out_logits_m1: RecordedCmd,
     cmd_lm_full_m1: Option<RecordedCmd>,
     cmd_lm_full_batch: Vec<Option<RecordedCmd>>,
+    cmd_m2_logits: Option<RecordedCmd>,
     cmd_batch: Option<RecordedCmd>,
     cmd_m2: Option<RecordedCmd>,
     cmd_m4: Option<RecordedCmd>,
@@ -1555,7 +1556,8 @@ impl Qwen4Gpu {
         let i_sh_sa = alloc_f32(&mut keep, gpu, m_cap * n_ff_sh / 32)?;
         let i_sh_down = alloc_f32(&mut keep, gpu, m_cap * e)?;
 
-        let i_logits = alloc_f32(&mut keep, gpu, m_cap * vocab)?;
+        let i_logits = keep.len();
+        keep.push(gpu.alloc_readback(((m_cap * vocab).max(1) * 4) as u64)?);
         let i_am_vals = alloc_f32(&mut keep, gpu, m_cap * 64)?;
         let i_am_idxs = alloc_f32(&mut keep, gpu, m_cap * 64)?;
         let i_argmax = alloc_f32(&mut keep, gpu, m_cap)?;
@@ -1992,8 +1994,8 @@ impl Qwen4Gpu {
             Ok(())
         };
 
-        // Helper: append LM head + argmax (uses bit-exact screened Q6KP for M<=2, single-pass Q6KP FULL_LOGITS for M>=4, else GEMV + 2-stage argmax!)
-        let append_lm_argmax = |steps: &mut Vec<Q4Step>, pipes: &mut Vec<Pipe>, m: u32, dst_argmax: usize| -> Result<()> {
+        // Screen small greedy batches; sampled verification needs every score anyway.
+        let append_lm_argmax = |steps: &mut Vec<Q4Step>, pipes: &mut Vec<Pipe>, m: u32, dst_argmax: usize, full_logits: bool| -> Result<()> {
             if let Some(lo2_u32) = q6kp_lo2_u32 {
                 let pc = PcQ6kp { n_rows: vocab as u32, k: e as u32, lo2_off_u32: lo2_u32, pad: 0 };
                 let pcb = bytemuck::bytes_of(&pc).to_vec();
@@ -2001,7 +2003,7 @@ impl Qwen4Gpu {
                     &keep[w_output.ci], &keep[w_output.pi], &keep[i_cur_q8], &keep[i_cur_sa],
                     &keep[i_q6kp_xm], &keep[i_q6kp_up], &keep[i_q6kp_met], &keep[dst_argmax],
                 );
-                if m >= 4 {
+                if m >= 4 || full_logits {
                     let lg = &keep[i_logits];
                     let pxm = push_pipe(pipes, pipe_q6kp_op(gpu, Q6KP_OP_XMETA, m, c, p, q8, sa, xm, up, met, lg)?);
                     let pfl = push_pipe(pipes, pipe_q6kp_op(gpu, Q6KP_OP_FULL_LOGITS, m, c, p, q8, sa, xm, up, met, lg)?);
@@ -2060,23 +2062,9 @@ impl Qwen4Gpu {
         let build_out_head = |m: u32, first_bar: bool, pipes: &mut Vec<Pipe>| -> Result<Vec<Q4Step>> {
             let mut oh_steps = Vec::new();
             append_hc_mix(&mut oh_steps, pipes, m, i_res_hc, i_out_hc_norm, &w_out_hc_down, &w_out_hc_up, false, first_bar)?;
-            append_lm_argmax(&mut oh_steps, pipes, m, i_argmax)?;
+            append_lm_argmax(&mut oh_steps, pipes, m, i_argmax, false)?;
             Ok(oh_steps)
         };
-
-        // ---- Build trunk schedule (M=1 and optional M in {2, 4, 8, batch_m}) ----
-        let build_trunk = |m: u32, pipes: &mut Vec<Pipe>| -> Result<Vec<Q4Step>> {
-            let mut steps = Vec::new();
-            for (il, blk) in blocks.iter().enumerate() {
-                append_block(&mut steps, pipes, m, Some(il), blk, i_res_hc, i_frame, false, false, il > 0)?;
-            }
-            let oh = build_out_head(m, true, pipes)?;
-            steps.extend(oh);
-            Ok(steps)
-        };
-
-        let steps_m1 = build_trunk(1, &mut pipes)?;
-        let steps_batch = if m_cap > 1 { Some(build_trunk(m_cap as u32, &mut pipes)?) } else { None };
 
         let record_steps = |steps: &[Q4Step], pipes: &[Pipe]| -> Result<RecordedCmd> {
             let items: Vec<Item> = steps
@@ -2085,6 +2073,28 @@ impl Qwen4Gpu {
                 .collect();
             gpu.record_items(&items)
         };
+
+        let dump = dbg_layers.is_some();
+        let mut cmd_m2_logits = None;
+        let mut build_trunk = |m: u32, pipes: &mut Vec<Pipe>| -> Result<Vec<Q4Step>> {
+            let mut steps = Vec::new();
+            for (il, blk) in blocks.iter().enumerate() {
+                append_block(&mut steps, pipes, m, Some(il), blk, i_res_hc, i_frame, false, false, il > 0)?;
+            }
+            append_hc_mix(&mut steps, pipes, m, i_res_hc, i_out_hc_norm, &w_out_hc_down, &w_out_hc_up, false, true)?;
+            if m == 2 && q6kp_lo2_u32.is_some() && !dump {
+                // Record both endings against the same trunk, including its final HC mix.
+                let head = steps.len();
+                append_lm_argmax(&mut steps, pipes, m, i_argmax, true)?;
+                cmd_m2_logits = Some(record_steps(&steps, pipes)?);
+                steps.truncate(head);
+            }
+            append_lm_argmax(&mut steps, pipes, m, i_argmax, false)?;
+            Ok(steps)
+        };
+
+        let steps_m1 = build_trunk(1, &mut pipes)?;
+        let steps_batch = if m_cap > 1 { Some(build_trunk(m_cap as u32, &mut pipes)?) } else { None };
 
         // Debug: the same trunk, with the residual copied out after every block (M=1 at 0, M=2 after it).
         let record_dump = |m: u32, pipes: &mut Vec<Pipe>| -> Result<RecordedCmd> {
@@ -2109,7 +2119,6 @@ impl Qwen4Gpu {
             }
             gpu.record_items(&items)
         };
-        let dump = dbg_layers.is_some();
         let cmd_m1 = if dump { record_dump(1, &mut pipes)? } else { record_steps(&steps_m1, &pipes)? };
         let cmd_batch = if let Some(ref sb) = steps_batch {
             Some(if dump && m_cap == 2 { record_dump(2, &mut pipes)? } else { record_steps(sb, &pipes)? })
@@ -2166,7 +2175,7 @@ impl Qwen4Gpu {
             }
             record_steps(&oh_steps, &pipes)?
         };
-        // Full-logits Q6KP command buffers (only submitted by step_logits / eval_logits / temp > 0!)
+        // Q6KP scalar steps, M=2 dumps and Metal Q8 argmax-only batches need a separate full projection.
         let mut cmd_lm_full_batch: Vec<Option<RecordedCmd>> = (0..=m_cap.max(8)).map(|_| None).collect();
         let cmd_lm_full_m1 = if let Some(lo2_u32) = q6kp_lo2_u32 {
             let pc = PcQ6kp { n_rows: vocab as u32, k: e as u32, lo2_off_u32: lo2_u32, pad: 0 };
@@ -2175,27 +2184,19 @@ impl Qwen4Gpu {
                 &keep[w_output.ci], &keep[w_output.pi], &keep[i_cur_q8], &keep[i_cur_sa],
                 &keep[i_q6kp_xm], &keep[i_q6kp_up], &keep[i_q6kp_met], &keep[i_logits],
             );
-            for &fm in &[1usize, 2, 4, 8] {
-                if fm >= 4 {
-                    continue; // M>=4 trunk already ran Q6KP_OP_FULL_LOGITS into `i_logits`!
-                }
-                if fm <= m_cap && (fm == 1 || fm == m_cap || fm == 2 || fm == 4) {
-                    let pxm = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_XMETA, fm as u32, c, p, q8, sa, xm, up, met, lg)?);
-                    let pfl = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_FULL_LOGITS, fm as u32, c, p, q8, sa, xm, up, met, lg)?);
-                    let fl_steps = [
-                        Q4Step(pxm, pcb.clone(), fm as u32, 1, false),
-                        Q4Step(pfl, pcb.clone(), (vocab as u32).div_ceil(4), 1, true),
-                    ];
-                    cmd_lm_full_batch[fm] = Some(record_steps(&fl_steps, &pipes)?);
-                }
+            let mut record_full = |m| -> Result<RecordedCmd> {
+                let pxm = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_XMETA, m, c, p, q8, sa, xm, up, met, lg)?);
+                let pfl = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_FULL_LOGITS, m, c, p, q8, sa, xm, up, met, lg)?);
+                let steps = [
+                    Q4Step(pxm, pcb.clone(), m, 1, false),
+                    Q4Step(pfl, pcb.clone(), (vocab as u32).div_ceil(4), 1, true),
+                ];
+                record_steps(&steps, &pipes)
+            };
+            if dump && m_cap >= 2 {
+                cmd_lm_full_batch[2] = Some(record_full(2)?);
             }
-            let pxm = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_XMETA, 1, c, p, q8, sa, xm, up, met, lg)?);
-            let pfl = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_FULL_LOGITS, 1, c, p, q8, sa, xm, up, met, lg)?);
-            let fl_steps = [
-                Q4Step(pxm, pcb.clone(), 1, 1, false),
-                Q4Step(pfl, pcb, (vocab as u32).div_ceil(4), 1, true),
-            ];
-            Some(record_steps(&fl_steps, &pipes)?)
+            Some(record_full(1)?)
         } else {
             if cfg!(target_os = "macos")
                 && w_output.canon == Canonical::Q8
@@ -2349,7 +2350,7 @@ impl Qwen4Gpu {
                         steps.push(Q4Step(p_am1, ink_op_push(OP_SOFTCAP_ARGMAX, d_vocab, 0, d_vocab, 0, 0, 0.0, 0.0), 64, 1, true));
                         steps.push(Q4Step(p_am2, ink_op_push(OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0), 1, 1, true));
                     } else {
-                        append_lm_argmax(&mut steps, pipes, 1, i_mtp_argmax)?;
+                        append_lm_argmax(&mut steps, pipes, 1, i_mtp_argmax, false)?;
                     }
                 }
                 Ok(steps)
@@ -2419,7 +2420,7 @@ impl Qwen4Gpu {
                         post1.push(Q4Step(p_am1, ink_op_push(OP_SOFTCAP_ARGMAX, d_vocab, 0, d_vocab, 0, 0, 0.0, 0.0), 64, 1, true));
                         post1.push(Q4Step(p_am2, ink_op_push(OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0), 1, 1, true));
                     } else {
-                        append_lm_argmax(&mut post1, &mut pipes, 1, i_mtp_argmax)?;
+                        append_lm_argmax(&mut post1, &mut pipes, 1, i_mtp_argmax, false)?;
                     }
 
                     let e_f32_bytes = (e * 4) as u64;
@@ -2599,6 +2600,7 @@ impl Qwen4Gpu {
             cmd_out_logits_m1,
             cmd_lm_full_m1,
             cmd_lm_full_batch,
+            cmd_m2_logits,
             cmd_batch,
             cmd_m2,
             cmd_m4,
@@ -4224,7 +4226,9 @@ impl Qwen4Gpu {
         let rmode = if self.replay_ssm { 0x2000_0000u32 | (n as u32) } else { 0u32 };
         self.write_inputs_m_flags(gpu, &padded, pos0, rmode)?;
 
-        let cmd = if b_m == 2 && self.cmd_m2.is_some() {
+        let cmd = if let Some(cmd) = self.cmd_m2_logits.as_ref().filter(|_| b_m == 2 && logits_out.is_some()) {
+            cmd
+        } else if b_m == 2 && self.cmd_m2.is_some() {
             self.cmd_m2.as_ref().unwrap()
         } else if b_m == 4 && self.cmd_m4.is_some() {
             self.cmd_m4.as_ref().unwrap()
@@ -4243,10 +4247,8 @@ impl Qwen4Gpu {
                 secs += gpu.submit_recorded(fl_cmd)?;
             }
             let vocab = self.cfg.vocab_size as usize;
-            let mut full_b = vec![0.0f32; b_m * vocab];
-            gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut full_b))?;
-            lo.clear();
-            lo.extend_from_slice(&full_b[..n * vocab]);
+            lo.resize(n * vocab, 0.0);
+            gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(lo))?;
         }
         Ok((all_out, secs))
     }

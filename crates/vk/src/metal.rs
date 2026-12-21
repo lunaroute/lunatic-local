@@ -748,6 +748,10 @@ impl Gpu {
         Ok(())
     }
 
+    pub fn alloc_readback(&self, size: u64) -> Result<Buf> {
+        self.alloc(size)
+    }
+
     pub fn read_buf(&self, buf: &Buf, out: &mut [u8]) -> Result<()> {
         self.read_buf_at(buf, 0, out)
     }

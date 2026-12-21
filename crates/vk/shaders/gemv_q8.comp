@@ -32,7 +32,7 @@ shared float sm0[8];
 shared float sm1[8];
 shared float sm2[8];
 shared float sm3[8];
-shared float sm_m[8][8];
+shared float sm_m[16][8];
 
 float h16_idx(uint idx) {
     vec2 hp = unpackHalf2x16(p.params[idx >> 1u]);

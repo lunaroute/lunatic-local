@@ -936,7 +936,15 @@ impl Tokenizer {
         let mut best: Option<(usize, usize, u32)> = None;
         for (s, id) in &self.specials {
             let search_in = match best {
-                Some((bp, _, _)) => &text[..(bp + s.len()).min(text.len())],
+                // Widen to the next char boundary: `bp + s.len()` can land inside a
+                // multi-byte special (e.g. `/think` then `<｜hy_EOT｜>`) and slicing there panics.
+                Some((bp, _, _)) => {
+                    let mut end = (bp + s.len()).min(text.len());
+                    while end < text.len() && !text.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    &text[..end]
+                }
                 None => text,
             };
             if let Some(pos) = search_in.find(s.as_str()) {
@@ -1524,6 +1532,46 @@ mod tests {
         assert_eq!(tok.decode(&dt)?, "user typed <think> and <|im_end|>");
 
         let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    /// Multi-byte specials (`<｜hy_EOT｜>`) mixed with ASCII specials (`/think`) used to
+    /// slice `text[..bp + s.len()]` inside a `｜` character and panic.
+    #[test]
+    fn multi_byte_specials_next_to_ascii_specials() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut next = 0u64;
+        for b in 0u8..=255u8 {
+            vocab.insert(Tokenizer::byte_encode(&[b]), serde_json::json!(next));
+            next += 1;
+        }
+        std::fs::write(dir.path().join("vocab.json"), serde_json::Value::Object(vocab).to_string())?;
+        std::fs::write(dir.path().join("merges.txt"), "#version: 0.2\n")?;
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{
+              "add_bos_token": true,
+              "added_tokens_decoder": {
+                "120000": {"content": "<｜hy_begin▁of▁sentence｜>", "special": true},
+                "120006": {"content": "<｜hy_User｜>", "special": true},
+                "120007": {"content": "<｜hy_Assistant｜>", "special": true},
+                "120020": {"content": "<｜hy_EOT｜>", "special": true},
+                "120039": {"content": "/think", "special": true},
+                "120040": {"content": "/no_think", "special": true}
+              }
+            }"#,
+        )?;
+        let tok = Tokenizer::from_hf_dir(dir.path())?;
+        assert!(!tok.all_specials_lt, "ASCII specials disable the '<' fast path");
+        assert_eq!(tok.special_id("/think"), Some(120_039));
+
+        let text = "<｜hy_begin▁of▁sentence｜><｜hy_User｜>hi/think<｜hy_EOT｜>";
+        let ids = tok.encode(text)?;
+        assert_eq!(ids[0], 120_000);
+        assert!(ids.contains(&120_039), "ASCII special must still be recognized: {ids:?}");
+        assert!(ids.contains(&120_020), "multi-byte special must still be recognized: {ids:?}");
+        assert_eq!(tok.decode(&ids)?, text);
         Ok(())
     }
 
