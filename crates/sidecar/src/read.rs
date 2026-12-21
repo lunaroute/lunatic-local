@@ -39,6 +39,21 @@ impl Sidecar {
         // Use MAP_SHARED read-only (`map_raw_read_only`) so macOS Metal `newBufferWithBytesNoCopy`
         // wires file-backed unified memory pages directly in-place without MAP_PRIVATE COW duplication.
         let mmap = memmap2::MmapOptions::new().map_raw_read_only(&f)?;
+        #[cfg(unix)]
+        if mmap.len() >= (64 << 20)
+            && !matches!(
+                std::env::var("LUNATIC_QSC_WILLNEED").ok().as_deref(),
+                Some("0" | "false")
+            )
+        {
+            unsafe {
+                let _ = libc::madvise(
+                    mmap.as_ptr() as *mut libc::c_void,
+                    mmap.len(),
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
         let bytes = unsafe { std::slice::from_raw_parts(mmap.as_ptr(), mmap.len()) };
         let header = SidecarHeader::from_bytes(bytes)?;
 

@@ -1447,6 +1447,9 @@ impl Engine {
                 if chunk.is_some() {
                     q4.set_prefill_chunk_cap(chunk);
                 }
+                if slots == 1 {
+                    q4.enable_auto_history_banks(&gpu, 6)?;
+                }
                 let final_nd = if q4.dflash2.is_some() {
                     q4.dflash2.as_ref().unwrap().cfg.block_size - 1
                 } else if n_draft == usize::MAX {

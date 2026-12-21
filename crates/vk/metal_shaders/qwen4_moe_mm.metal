@@ -5,6 +5,13 @@
 // 14.56 KiB SLM @ BN=64 = 1,024 threads/core 100% occupancy!).
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#if defined(LUNATIC_HAS_NAX) && LUNATIC_HAS_NAX && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define USE_M5_NAX 1
+#else
+#define USE_M5_NAX 0
+#endif
 using namespace metal;
 
 #ifndef SPEC_0
@@ -623,6 +630,80 @@ kernel void main0(
     uint n_blk256 = pc.K >> 8u;
     bool sg_active = (n_off < cnt);
     bool sg_has_c1 = (CN8 > 1u) && (n_off + 8u < cnt);
+
+#if USE_M5_NAX && SPEC_4 == 0u
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(SUB_M), int(SUB_N), int(BK), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    auto tA_proto = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sh_ah, dextents<int32_t, 2>(int(BK), int(SUB_M)), array<int32_t, 2>{1, int(STRIDE_H)}
+    );
+    auto tB_proto = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sh_bh, dextents<int32_t, 2>(int(BK), int(SUB_N)), array<int32_t, 2>{1, int(STRIDE_H)}
+    );
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA_proto), decltype(tB_proto), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) { cT[i] = 0.0f; }
+    }
+    for (uint b256 = 0u; b256 < n_blk256; ++b256) {
+        if (FMT <= 3u || FMT == 5u) {
+            load_b256_params(tid, eid, r_base, b256, pc.M, n_blk256, params, sh_p);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            uint k0 = b256 * 256u + ib * 32u;
+            load_w32(tid, eid, r_base, b256, ib, pc.M, n_blk256, codes, params, tab, sh_p, sh_ksigns, iq4_lut, sh_a);
+            load_x32(tid, start_idx, cnt, cnt_pad8, k0, pc.K, pc.k_exp, xu, sh_tok_or_slot, sh_inv_xsc, sh_b);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_active) {
+                auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+                    sh_ah + m_off * STRIDE_H, dextents<int32_t, 2>(int(BK), int(SUB_M)), array<int32_t, 2>{1, int(STRIDE_H)}
+                );
+                auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+                    sh_bh + n_off * STRIDE_H, dextents<int32_t, 2>(int(BK), int(SUB_N)), array<int32_t, 2>{1, int(STRIDE_H)}
+                );
+                op.run(tA, tB, cT);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (!sg_active) { return; }
+    float e_ws_nax = (FMT == 3u) ? ws[eid] : 1.0f;
+    device half*       oh_nax = reinterpret_cast<device half*>(out_raw);
+    device ushort*     ob_nax = reinterpret_cast<device ushort*>(out_raw);
+    device const half* ah_nax = reinterpret_cast<device const half*>(aux_raw);
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto coords = cT.get_multidimensional_index(i);
+            uint n_loc = n_off + uint(coords[0]);
+            uint row   = r_base + m_off + uint(coords[1]);
+            if (n_loc < cnt && row < pc.M) {
+                uint sidx = start_idx + n_loc;
+                float val = cT[i] * e_ws_nax;
+                if (MODE == 0u) {
+                    oh_nax[sidx * pc.M + row] = half(clamp(val, -65504.0f, 65504.0f));
+                } else if (MODE == 1u) {
+                    float g_v = float(ah_nax[sidx * pc.M + row]);
+                    float mv = (g_v / (1.0f + exp(-g_v))) * val;
+                    uint u0 = as_type<uint>(mv);
+                    ob_nax[sidx * pc.M + row] = ushort((u0 + 0x7FFFu + ((u0 >> 16u) & 1u)) >> 16u);
+                } else {
+                    float w_r = af[sh_tok_or_slot[n_loc]] * sh_xsc[n_loc];
+                    if (OUT_F16 == 0u) {
+                        of[sidx * pc.M + row] = val * w_r;
+                    } else {
+                        oh_nax[sidx * pc.M + row] = half(clamp(val * w_r, -65504.0f, 65504.0f));
+                    }
+                }
+            }
+        }
+    }
+    return;
+#endif
 
     simdgroup_float8x8 acc[RM8][CN8];
     #pragma unroll

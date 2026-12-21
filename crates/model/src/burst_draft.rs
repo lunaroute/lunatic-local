@@ -20,7 +20,7 @@ const BUCKET_MASK: usize = N_BUCKETS - 1;
 const FWD_WIN: usize = 512;
 const CURSOR_BONUS: usize = 16;
 const MAX_CURSOR_AGE: u32 = 512;
-const MAX_CHAIN_SCAN: usize = 24;
+const MAX_CHAIN_SCAN: usize = 64;
 
 #[inline]
 fn hash3(a: u32, b: u32, c: u32) -> usize {
@@ -71,10 +71,11 @@ pub struct BurstProposal {
     pub consistency: f32,
     pub locked_cursor: bool,
     pub from_prediction: bool,
+    pub from_prompt: bool,
     source_end_idx: usize,
 }
 
-/// Unified intrusive 3-gram index over `[prediction | SENTINEL | shadow_views | SENTINEL | live_history]`.
+/// Unified intrusive 3-gram index over `[prediction | SENTINEL | shadow_views | SENTINEL | prompt | live_gen]`.
 pub struct ShadowBurstDrafter {
     buf: Vec<u32>,
     head: Vec<u32>, // u32::MAX = empty
@@ -82,6 +83,7 @@ pub struct ShadowBurstDrafter {
     indexed_up_to: usize,
     pred_end: usize,
     hist_start: usize,
+    prompt_end: usize,
     // Warm forward cursor tracking the end index in `buf` of the last accepted burst
     cursor_idx: Option<usize>,
     cursor_age: u32,
@@ -112,6 +114,7 @@ impl ShadowBurstDrafter {
         }
         let hist_start = buf.len();
         buf.extend_from_slice(prompt_tokens);
+        let prompt_end = buf.len();
 
         let mut s = Self {
             buf,
@@ -120,6 +123,7 @@ impl ShadowBurstDrafter {
             indexed_up_to: 0,
             pred_end,
             hist_start,
+            prompt_end,
             cursor_idx: if pred_end > 0 { Some(0) } else { None },
             cursor_age: 0,
         };
@@ -165,10 +169,22 @@ impl ShadowBurstDrafter {
     /// Notify drafter how many draft tokens (`accepted_drafts`) were accepted from `proposal`, plus `bonus_tok`.
     pub fn record_outcome(&mut self, proposal: &BurstProposal, accepted_drafts: usize, bonus_tok: u32) {
         let min_lock = if proposal.from_prediction { 3 } else { 4 };
-        if accepted_drafts >= min_lock || (proposal.locked_cursor && accepted_drafts >= 2) {
-            // `proposal.source_end_idx` was the start of drafted continuation `proposal.tokens[0]`.
+        if accepted_drafts >= min_lock || proposal.locked_cursor {
+            // Anti-hijack guard: don't let an unlocked distant duplicate boilerplate match overwrite a fresh prompt cursor!
+            if !proposal.locked_cursor {
+                if let Some(prev_c) = self.cursor_idx {
+                    if prev_c < self.prompt_end
+                        && self.cursor_age <= 12
+                        && proposal.source_end_idx.abs_diff(prev_c) > 32
+                    {
+                        return;
+                    }
+                }
+            }
             let next_src = proposal.source_end_idx + accepted_drafts;
-            let after_bonus = if next_src < self.buf.len() && self.buf[next_src] == bonus_tok {
+            let after_bonus = if next_src < self.buf.len()
+                && (self.buf[next_src] == bonus_tok || next_src < self.prompt_end)
+            {
                 next_src + 1
             } else {
                 next_src
@@ -195,8 +211,10 @@ impl ShadowBurstDrafter {
             return None;
         }
 
-        // 1. O(1) Locked Forward Cursor Fast Path:
-        // If `cursor_idx` points directly after `(t_prev2, t_prev1, pending)`, continue streaming in O(1)!
+        // 1. O(1) Locked Forward Cursor + Local Post-Edit Resync (`< prompt_end`):
+        //    a) Exact O(1) continuation at `cidx` (`distance = 0`)
+        //    b) Immediate 1-token in-place substitution bridge at `cidx` (`distance = 0`, e.g. `3 -> 5`, `< -> <=`)
+        //    c) Local 16-token 3-gram / 2-gram resync past short edits/insertions without jumping to distant duplicate functions!
         if let Some(cidx) = self.cursor_idx {
             if cidx >= 3
                 && cidx < self.buf.len()
@@ -212,8 +230,80 @@ impl ShadowBurstDrafter {
                         consistency: 1.0,
                         locked_cursor: true,
                         from_prediction: cidx <= self.pred_end,
+                        from_prompt: cidx <= self.prompt_end,
                         source_end_idx: cidx,
                     });
+                }
+            }
+            if cidx < self.prompt_end {
+                // 1b. Immediate 1-token substitution bridge at `distance = 0` (`buf[cidx-3..cidx-1] == [t_prev2, t_prev1]`)!
+                if self.cursor_age == 0
+                    && cidx >= 3
+                    && self.buf[cidx - 2] == t_prev1
+                    && self.buf[cidx - 3] == t_prev2
+                {
+                    let toks = self.collect_slice(cidx, max_draft.min(7));
+                    if toks.len() >= 3 {
+                        return Some(BurstProposal {
+                            tokens: toks,
+                            match_len: 8,
+                            consistency: 1.0,
+                            locked_cursor: true,
+                            from_prediction: cidx <= self.pred_end,
+                            from_prompt: true,
+                            source_end_idx: cidx,
+                        });
+                    }
+                }
+                // 1c. Local 3-gram resync (`cidx + 1 .. cidx + 16`)
+                let max_scan = (cidx + 16).min(self.prompt_end);
+                for r in (cidx + 1).max(3)..max_scan {
+                    if self.buf[r - 1] == pending
+                        && self.buf[r - 2] == t_prev1
+                        && self.buf[r - 3] == t_prev2
+                    {
+                        let toks = self.collect_slice(r, max_draft.min(7));
+                        if toks.len() >= 3 {
+                            return Some(BurstProposal {
+                                tokens: toks,
+                                match_len: 8,
+                                consistency: 1.0,
+                                locked_cursor: true,
+                                from_prediction: r <= self.pred_end,
+                                from_prompt: true,
+                                source_end_idx: r,
+                            });
+                        }
+                        break;
+                    }
+                    if self.buf[r] == SENTINEL {
+                        break;
+                    }
+                }
+                // 1d. Local 2-gram resync (`cidx - 2 .. cidx + 16`) right after a 1..8-token edit/insertion (`cursor_age <= 12`)
+                if self.cursor_age <= 12 {
+                    let start2 = cidx.saturating_sub(2).max(2);
+                    let scan2 = (cidx + 16).min(self.prompt_end);
+                    for r in start2..scan2 {
+                        if self.buf[r - 1] == pending && self.buf[r - 2] == t_prev1 {
+                            let toks = self.collect_slice(r, max_draft.min(7));
+                            if toks.len() >= 3 {
+                                return Some(BurstProposal {
+                                    tokens: toks,
+                                    match_len: 7,
+                                    consistency: 1.0,
+                                    locked_cursor: true,
+                                    from_prediction: r <= self.pred_end,
+                                    from_prompt: true,
+                                    source_end_idx: r,
+                                });
+                            }
+                            break;
+                        }
+                        if self.buf[r] == SENTINEL {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -342,6 +432,7 @@ impl ShadowBurstDrafter {
             consistency,
             locked_cursor: in_cursor_win && best_raw_match >= 4,
             from_prediction: from_pred,
+            from_prompt: best_cont_start <= self.prompt_end,
             source_end_idx: best_cont_start,
         })
     }
@@ -520,6 +611,7 @@ mod tests {
             consistency: 0.8,
             locked_cursor: false,
             from_prediction: false,
+            from_prompt: false,
             source_end_idx: 0,
         };
         let mut gov = SpecGovernor::new();

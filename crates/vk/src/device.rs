@@ -395,6 +395,11 @@ impl Gpu {
     }
 
     /// Total GPU-addressable memory across all Vulkan heaps in bytes.
+    /// Non-Metal backends do not have Apple M5+ Metal 4 `matmul2d` Neural Accelerators.
+    pub fn has_nax(&self) -> bool {
+        false
+    }
+
     /// Non-Metal backends have no MTLResidencySet eviction path.
     pub fn ensure_imports_resident(&self, _owner: &str) -> Result<()> {
         Ok(())

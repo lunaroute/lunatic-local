@@ -87,8 +87,8 @@ kernel void main0(
 ) {
 #if SPEC_0 == 5u || SPEC_0 == 6u || SPEC_0 == 7u
     constexpr uint SB_STRIDE = 17u;
-    constexpr uint TILE_K    = (M == 1u) ? 16u : ((M <= 4u) ? 8u : ((M <= 8u) ? 4u : 2u));
-    constexpr uint SH_SB     = M * ((SPEC_5 != 0u && SPEC_5 < TILE_K) ? SPEC_5 : TILE_K) * 8u; // Exact tile sub-blocks for all M and SPEC_5!
+    constexpr uint TILE_K    = (M == 1u) ? 16u : ((M == 2u) ? 8u : ((M <= 4u) ? 4u : 2u));
+    constexpr uint SH_SB     = M * ((SPEC_5 != 0u && SPEC_5 < TILE_K) ? SPEC_5 : TILE_K) * 8u; // <= 128 sub-blocks (9.5 KiB -> 3 WGs/core across all M=1..8!)
     threadgroup half2 sh_af[SH_SB * SB_STRIDE];
     threadgroup float sh_sa[SH_SB];
     #if SPEC_0 == 5u || SPEC_0 == 6u

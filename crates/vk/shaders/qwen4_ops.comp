@@ -1174,9 +1174,109 @@ void main() {
         uint vocab = pc.a0;
         uint top_k = pc.a1;
         bool has_sl = (pc.a2 != 0u);
+        uint mode_a4 = pc.a4;
         float lscale = pc.f0;
         uint rbase = row * vocab;
         uint obase = step * top_k;
+
+        if (mode_a4 != 0u) {
+            bool is_reduce = (mode_a4 & 0x80000000u) != 0u;
+            uint n_parts = mode_a4 & 0x7FFFFFFFu;
+            float rv[8];
+            uint ri[8];
+            if (!is_reduce) {
+                uint part = gl_WorkGroupID.y;
+                uint p_stride = n_parts * 256u;
+                for (uint s = 0u; s < 8u; ++s) {
+                    uint idx = part * 256u + t + s * p_stride;
+                    rv[s] = (idx < vocab) ? b0f.f[rbase + idx] : -3.4e38;
+                    ri[s] = idx;
+                }
+                uint pout_base = (step * n_parts + part) * top_k;
+                for (uint r = 0u; r < top_k; ++r) {
+                    float best_v = -3.4e38;
+                    uint best_i = 0xFFFFFFFFu;
+                    for (uint s = 0u; s < 8u; ++s) {
+                        if (rv[s] > best_v || (rv[s] == best_v && ri[s] < best_i)) {
+                            best_v = rv[s];
+                            best_i = ri[s];
+                        }
+                    }
+                    float wm = warp_max(best_v);
+                    uint wi = (best_v == wm) ? best_i : 0xFFFFFFFFu;
+                    wi = min(wi, subgroupShuffleXor(wi, 16u));
+                    wi = min(wi, subgroupShuffleXor(wi, 8u));
+                    wi = min(wi, subgroupShuffleXor(wi, 4u));
+                    wi = min(wi, subgroupShuffleXor(wi, 2u));
+                    wi = min(wi, subgroupShuffleXor(wi, 1u));
+                    if (lane == 0u) { sm0[warp] = wm; sm_eid[warp] = int(wi); }
+                    barrier();
+                    if (t == 0u) {
+                        float gm = -3.4e38;
+                        uint gi = 0u;
+                        for (uint w = 0u; w < 8u; ++w) {
+                            float vw = sm0[w];
+                            uint iw = uint(sm_eid[w]);
+                            if (vw > gm || (vw == gm && iw < gi)) { gm = vw; gi = iw; }
+                        }
+                        sm_eid[8] = int(gi);
+                        b4f.f[pout_base + r] = gm;
+                        b5u.u[pout_base + r] = gi;
+                    }
+                    barrier();
+                    uint win_gi = uint(sm_eid[8]);
+                    for (uint s = 0u; s < 8u; ++s) {
+                        if (ri[s] == win_gi) { rv[s] = -3.4e38; }
+                    }
+                }
+                return;
+            } else {
+                uint m_cand = n_parts * top_k;
+                uint c_base = step * m_cand;
+                for (uint s = 0u; s < 8u; ++s) {
+                    uint c = t + s * 256u;
+                    rv[s] = (c < m_cand) ? b4f.f[c_base + c] : -3.4e38;
+                    ri[s] = (c < m_cand) ? b5u.u[c_base + c] : 0xFFFFFFFFu;
+                }
+                for (uint r = 0u; r < top_k; ++r) {
+                    float best_v = -3.4e38;
+                    uint best_i = 0xFFFFFFFFu;
+                    for (uint s = 0u; s < 8u; ++s) {
+                        if (rv[s] > best_v || (rv[s] == best_v && ri[s] < best_i)) {
+                            best_v = rv[s];
+                            best_i = ri[s];
+                        }
+                    }
+                    float wm = warp_max(best_v);
+                    uint wi = (best_v == wm) ? best_i : 0xFFFFFFFFu;
+                    wi = min(wi, subgroupShuffleXor(wi, 16u));
+                    wi = min(wi, subgroupShuffleXor(wi, 8u));
+                    wi = min(wi, subgroupShuffleXor(wi, 4u));
+                    wi = min(wi, subgroupShuffleXor(wi, 2u));
+                    wi = min(wi, subgroupShuffleXor(wi, 1u));
+                    if (lane == 0u) { sm0[warp] = wm; sm_eid[warp] = int(wi); }
+                    barrier();
+                    if (t == 0u) {
+                        float gm = -3.4e38;
+                        uint gi = 0u;
+                        for (uint w = 0u; w < 8u; ++w) {
+                            float vw = sm0[w];
+                            uint iw = uint(sm_eid[w]);
+                            if (vw > gm || (vw == gm && iw < gi)) { gm = vw; gi = iw; }
+                        }
+                        sm_eid[8] = int(gi);
+                        b2f.f[obase + r] = gm * lscale;
+                        b3u.u[obase + r] = (has_sl && gi < vocab) ? b1u.u[gi] : gi;
+                    }
+                    barrier();
+                    uint win_gi = uint(sm_eid[8]);
+                    for (uint s = 0u; s < 8u; ++s) {
+                        if (ri[s] == win_gi) { rv[s] = -3.4e38; }
+                    }
+                }
+                return;
+            }
+        }
 
         for (uint r = 0u; r < top_k; ++r) {
             float best_v = -1.0e30;
