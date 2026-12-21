@@ -22,6 +22,7 @@ use kernels::whisper::{
 };
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
@@ -109,7 +110,7 @@ pub struct Nemotron3DiarGpu {
     cfg: Nemotron3DiarConfig,
     /// Bytes of every resident buffer: weights, step scratch and the file's embeddings.
     pub gpu_mem_bytes: u64,
-    mel: MelFrontend,
+    mel: Arc<MelFrontend>,
     // Recorded steps before the pipelines and buffers they use, so they drop first.
     cmds: HashMap<(usize, usize), RecordedCmd>,
     gather: Option<Pipe>,
@@ -170,6 +171,14 @@ fn read(st: &Safetensors, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
 fn gemm((m, k): (u32, u32), n: u32) -> (Vec<u8>, (u32, u32, u32)) {
     let push = bytemuck::bytes_of(&PcQ4Mm { m, n, k, split_k: 1, hc: 1 }).to_vec();
     (push, (m.div_ceil(MM_TILE), n.div_ceil(MM_TILE), 1))
+}
+
+/// `rows` log-mel rows of `pcm` from row `f0` (`rows` a multiple of 8): the extractor's extra last
+/// row and the padding of the file's last group of 8 are zero.
+fn mel_chunk(mel: &MelFrontend, pcm: &[f32], f0: usize, rows: usize) -> Vec<f32> {
+    let mut stage = mel.extract_raw_frames(pcm, f0, rows);
+    stage.resize(rows * N_MELS, 0.0);
+    stage
 }
 
 impl Nemotron3DiarGpu {
@@ -317,7 +326,7 @@ impl Nemotron3DiarGpu {
         Ok(Self {
             cfg,
             gpu_mem_bytes,
-            mel: MelFrontend::new(None, None),
+            mel: Arc::new(MelFrontend::new(None, None)),
             cmds: HashMap::new(),
             gather: None,
             embed_pipe,
@@ -367,8 +376,26 @@ impl Nemotron3DiarGpu {
     /// `chunk_len * 8` log-mel rows at a time (the feature-stacking projection on the GPU, f32 in and
     /// out). Replaces the previous file's embeddings.
     pub fn embed(&mut self, gpu: &Gpu, pcm: &[f32]) -> Result<EmbedInfo> {
+        let mut info = self.begin_embed(gpu, pcm.len())?;
+        let chunk_mel = self.cfg.chunk_len * SUBSAMPLE;
+        for c in 0..info.n_enc.div_ceil(self.cfg.chunk_len) {
+            let t = Instant::now();
+            let stage = mel_chunk(&self.mel, pcm, c * chunk_mel, chunk_mel.min(info.n_enc * SUBSAMPLE - c * chunk_mel));
+            info.mel_ms += t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            self.embed_chunk(gpu, &stage, c)?;
+            info.embed_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+        self.n_enc = info.n_enc;
+        self.n_enc_valid = info.n_enc_valid;
+        Ok(info)
+    }
+
+    /// Frame counts of a recording of `samples` samples, and an embeddings buffer that holds them
+    /// (grown if needed). Leaves no file to step over (`n_enc` 0) until its chunks are embedded.
+    fn begin_embed(&mut self, gpu: &Gpu, samples: usize) -> Result<EmbedInfo> {
         let d = self.cfg.hidden;
-        let n = mel_frame_count(pcm.len());
+        let n = mel_frame_count(samples);
         let n_mel = n + 1;
         let n_enc = n_mel.div_ceil(SUBSAMPLE);
         let n_enc_valid = n.div_ceil(SUBSAMPLE);
@@ -406,35 +433,26 @@ impl Nemotron3DiarGpu {
             self.embeds = Some(buf);
             self.embeds_cap = cap;
         }
+        Ok(EmbedInfo { n_mel, n_mel_valid: n, n_enc, n_enc_valid, mel_ms: 0.0, embed_ms: 0.0 })
+    }
+
+    /// Projects chunk `c`'s log-mel rows (`stage`, from `mel_chunk`) into encoder frames
+    /// `c * chunk_len ..` of the embeddings buffer.
+    fn embed_chunk(&self, gpu: &Gpu, stage: &[f32], c: usize) -> Result<()> {
+        let d = self.cfg.hidden;
         let embeds = self.embeds.as_ref().context("diariser embeddings buffer missing")?;
-        let chunk_mel = self.cfg.chunk_len * SUBSAMPLE;
-        let (mut mel_ms, mut embed_ms) = (0.0, 0.0);
-        let mut stage = Vec::with_capacity(chunk_mel * N_MELS);
-        for f0 in (0..n_enc * SUBSAMPLE).step_by(chunk_mel) {
-            let rows = chunk_mel.min(n_enc * SUBSAMPLE - f0);
-            let t = Instant::now();
-            stage.clear();
-            stage.extend(self.mel.extract_raw_frames(pcm, f0, rows));
-            // The extractor's extra last row and the padding of the last group of 8 are zero.
-            stage.resize(rows * N_MELS, 0.0);
-            mel_ms += t.elapsed().as_secs_f64() * 1e3;
-            let t = Instant::now();
-            gpu.write_buf(&self.keep[self.i_mel], bytemuck::cast_slice(&stage))?;
-            let frames = (rows / SUBSAMPLE) as u32;
-            let (push, (gx, gy, gz)) = gemm((self.embed_w.rows, self.embed_w.k), frames);
-            let bytes = frames as u64 * (d * 4) as u64;
-            gpu.run_items(
-                &[
-                    Item::Dispatch3(&self.embed_pipe, &push, gx, gy, gz, false),
-                    Item::Copy(&self.keep[self.i_chunk_out], 0, embeds, (f0 / SUBSAMPLE * d * 4) as u64, bytes),
-                ],
-                1,
-            )?;
-            embed_ms += t.elapsed().as_secs_f64() * 1e3;
-        }
-        self.n_enc = n_enc;
-        self.n_enc_valid = n_enc_valid;
-        Ok(EmbedInfo { n_mel, n_mel_valid: n, n_enc, n_enc_valid, mel_ms, embed_ms })
+        gpu.write_buf(&self.keep[self.i_mel], bytemuck::cast_slice(stage))?;
+        let frames = (stage.len() / (SUBSAMPLE * N_MELS)) as u32;
+        let (push, (gx, gy, gz)) = gemm((self.embed_w.rows, self.embed_w.k), frames);
+        let bytes = frames as u64 * (d * 4) as u64;
+        gpu.run_items(
+            &[
+                Item::Dispatch3(&self.embed_pipe, &push, gx, gy, gz, false),
+                Item::Copy(&self.keep[self.i_chunk_out], 0, embeds, (c * self.cfg.chunk_len * d * 4) as u64, bytes),
+            ],
+            1,
+        )?;
+        Ok(())
     }
 
     /// One step over `sources` (encoder frame ids of the file last embedded, or `SILENCE` for the
@@ -603,15 +621,42 @@ impl Nemotron3DiarGpu {
             timing.total_ms = t0.elapsed().as_secs_f64() * 1e3;
             return Ok(finalize(Vec::new(), opts, timing));
         }
-        let info = self.embed(gpu, pcm)?;
-        (timing.mel_ms, timing.embed_ms) = (info.mel_ms, info.embed_ms);
+        let info = self.begin_embed(gpu, pcm.len())?;
         let (n_enc, chunk, right) = (info.n_enc, self.cfg.chunk_len, self.cfg.right_ctx);
         let last_is_pad = info.n_enc_valid < n_enc;
+        // Embedding chunks are step chunks: step s reads embedding chunks up to s + 1 (its look-ahead).
+        // Each chunk is embedded just before the first step that reads it, and its log-mel rows are
+        // computed on a CPU thread while the GPU runs the step before, so `mel_ms` (CPU time) mostly
+        // overlaps `steps_ms` and the stage times add up to more than `total_ms`.
+        let chunk_mel = chunk * SUBSAMPLE;
+        let n_chunks = n_enc.div_ceil(chunk);
+        let mel_span = |c: usize| (c * chunk_mel, chunk_mel.min(n_enc * SUBSAMPLE - c * chunk_mel));
+        let mel = Arc::clone(&self.mel);
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+        let mut next_mel: Option<(Vec<f32>, f64)> = None;
+        let mut embedded = 0;
         let mut cache = SpeakerCache::new(&self.cfg);
         let mut probs: Vec<[f32; N_SPK]> = Vec::with_capacity(SUBSAMPLE * n_enc);
         for start in (0..n_enc).step_by(chunk) {
             let end = (start + chunk).min(n_enc);
             let ctx_end = (end + right).min(n_enc);
+            while embedded < ctx_end.div_ceil(chunk) {
+                let (stage, mel_ms) = match next_mel.take() {
+                    Some(m) => m,
+                    None => {
+                        let (t, (f0, rows)) = (Instant::now(), mel_span(embedded));
+                        (mel_chunk(&mel, pcm, f0, rows), ms(t))
+                    }
+                };
+                timing.mel_ms += mel_ms;
+                let t = Instant::now();
+                self.embed_chunk(gpu, &stage, embedded)?;
+                timing.embed_ms += ms(t);
+                embedded += 1;
+            }
+            // Frames embedded so far bound the step's sources (`run_step` checks them).
+            self.n_enc = (embedded * chunk).min(n_enc);
+            self.n_enc_valid = if self.n_enc == n_enc { info.n_enc_valid } else { self.n_enc };
             let mut sources = cache.step_sources();
             let cached = sources.len();
             sources.extend((start..ctx_end).map(|k| k as i32));
@@ -619,8 +664,24 @@ impl Nemotron3DiarGpu {
             // The file's padding frame is the step's last row whenever the step reaches the end.
             let n_valid = if last_is_pad && ctx_end == n_enc { l - 1 } else { l };
             let t = Instant::now();
-            let mut out = self.run_step(gpu, &sources, n_valid)?;
-            timing.steps_ms += t.elapsed().as_secs_f64() * 1e3;
+            let (out, pre) = std::thread::scope(|s| {
+                let pre = (embedded < n_chunks).then(|| {
+                    let (mel, (f0, rows)) = (&mel, mel_span(embedded));
+                    s.spawn(move || {
+                        let t = Instant::now();
+                        (mel_chunk(mel, pcm, f0, rows), ms(t))
+                    })
+                });
+                let out = self.run_step(gpu, &sources, n_valid);
+                timing.steps_ms += ms(t);
+                (out, pre.map(|h| h.join()))
+            });
+            next_mel = match pre {
+                Some(Ok(m)) => Some(m),
+                Some(Err(_)) => bail!("log-mel thread panicked"),
+                None => None,
+            };
+            let mut out = out?;
             // The reference zeroes the pooled probabilities of masked frames before the cache sees them.
             for row in &mut out.probs80[n_valid..] {
                 *row = [0.0; N_SPK];
