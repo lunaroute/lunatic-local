@@ -476,10 +476,10 @@ LF_KERNEL(fl_attn_splitk_part, FlintAttnArgs) {
     }
 }
 
-// 4b. High-throughput GQA-8 Shared-KV Split-K Decode (`m == 1`, `gqa_rep <= 8`):
+// 4b. High-throughput GQA-8 Shared-KV Split-K Decode / Verify (`1 <= m <= 8`, `gqa_rep <= 8`):
 // 8 warps = up to 8 Q-heads sharing 1 KV head; streams 8-token KV tiles ONCE (8x less VRAM BW!),
 // zero barriers per token, warp-coalesced Q8_0 / F16 loads!
-// `grid = [n_kv, split_k, 1], block = [256, 1, 1]`.
+// `grid = [n_kv, split_k, m], block = [256, 1, 1]`.
 extern "C" __global__ __launch_bounds__(256, 6) void fl_attn_decode_gqa8_part(const __grid_constant__ FlintAttnArgs a) {
     lf_pdl_wait();
     __shared__ __align__(16) uint2 s_k[8][33]; // [8 tokens][32 lanes x 4 f16s = 128 dims] (bank-conflict-free!)
@@ -487,8 +487,9 @@ extern "C" __global__ __launch_bounds__(256, 6) void fl_attn_decode_gqa8_part(co
 
     int kvh = (int)blockIdx.x;
     int sk = (int)blockIdx.y;
+    int m_idx = (int)blockIdx.z;
     int split_k = a.split_k_and_flags & 0xFFFF;
-    if (kvh >= a.n_kv || sk >= split_k || a.m <= 0) { lf_pdl_launch(); return; }
+    if (kvh >= a.n_kv || sk >= split_k || m_idx >= a.m || a.m <= 0) { lf_pdl_launch(); return; }
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;   // 0..7
@@ -497,7 +498,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void fl_attn_decode_gqa8_part(co
     int h = kvh * gqa_rep + wid;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
 
-    uint32_t q_pos = a.frame[0];
+    uint32_t q_pos = a.frame[0] + (uint32_t)m_idx;
     uint32_t k_min = (a.n_swa > 0 && q_pos + 1u > (uint32_t)a.n_swa) ? (q_pos + 1u - (uint32_t)a.n_swa) : 0u;
     uint32_t total_k = q_pos + 1u - k_min;
     uint32_t per = (total_k + (uint32_t)split_k - 1u) / (uint32_t)split_k;
@@ -506,7 +507,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void fl_attn_decode_gqa8_part(co
 
     float q0 = 0.f, q1 = 0.f, q2 = 0.f, q3 = 0.f;
     if (wid < gqa_rep && p_lo < p_hi) {
-        float4 q4 = __ldg((const float4*)(a.q + (int64_t)h * 128 + lane * 4));
+        float4 q4 = __ldg((const float4*)(a.q + ((int64_t)m_idx * a.n_head + h) * 128 + lane * 4));
         q0 = q4.x * a.kq_scale;
         q1 = q4.y * a.kq_scale;
         q2 = q4.z * a.kq_scale;
@@ -566,7 +567,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void fl_attn_decode_gqa8_part(co
     }
 
     if (wid < gqa_rep) {
-        int64_t pidx = (int64_t)sk * a.n_head + h;
+        int64_t pidx = ((int64_t)m_idx * split_k + sk) * a.n_head + h;
         *(float4*)(a.part_o + pidx * 128 + lane * 4) = make_float4(a0, a1, a2, a3);
         if (lane == 0) {
             a.part_ml[pidx] = make_float2(m_max, l_sum);
