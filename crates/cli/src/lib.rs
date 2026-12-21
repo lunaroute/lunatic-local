@@ -7,6 +7,8 @@ pub mod asr_http;
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 pub mod diar;
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+pub mod diar_format;
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 pub mod tts_http;
 pub mod budget;
 pub mod catalog;
