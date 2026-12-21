@@ -4272,6 +4272,9 @@ impl Qwen4Cuda {
         for bank in &mut self.host_kv_banks {
             bank.pages.clear();
         }
+        if let Some(df) = &mut self.dflash {
+            df.dflash.reset();
+        }
         for ps in &mut self.prefix_slots {
             ps.df_kv_copy = None;
         }
@@ -5335,13 +5338,6 @@ impl Qwen4Cuda {
                     unsafe {
                         self.kernels.launch("q4_gdn_prep_m1", &self.lcfg([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream, 1), &mut ga)?;
                         self.kernels.launch("q4_gdn_state_norm_gate_m1", &self.lcfg([nv as u32, 1, 1], [512, 1, 1], &self.stream, 1), &mut ga)?;
-                    }
-                } else if use_gdn_fast && m <= 8 && ds == 128 {
-                    ga.flags = 1; // pre-exponentiated `dec` in `gb`
-                    unsafe {
-                        self.kernels.launch("q4_gdn_prep_m4", &LaunchConfig::new([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut ga)?;
-                        self.kernels.launch("q4_gdn_state_step_256", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
-                        self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                     }
                 } else if use_gdn_fast && m <= 8 && ds == 128 {
                     ga.flags = 1; // pre-exponentiated `dec` in `gb`

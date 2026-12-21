@@ -137,6 +137,7 @@ impl HybridPrefixCache {
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| {
+                        // PinnedBase stays protected from non-PinnedBase saves.
                         if e.kind == prefix_cache::AnchorKind::PinnedBase
                             && entry.kind != prefix_cache::AnchorKind::PinnedBase
                         {
@@ -149,7 +150,17 @@ impl HybridPrefixCache {
                         }
                         true
                     })
-                    .min_by_key(|(_, e)| (e.kind, e.last_used_tick))
+                    .min_by_key(|(_, e)| {
+                        // Evict interior periodic/structural anchors before turn boundaries
+                        // (PromptEnd and GenEnd share the boundary tier); PinnedBase is last.
+                        let tier = match e.kind {
+                            prefix_cache::AnchorKind::Periodic => 0u8,
+                            prefix_cache::AnchorKind::Structural => 1u8,
+                            prefix_cache::AnchorKind::PromptEnd | prefix_cache::AnchorKind::GenEnd => 2u8,
+                            prefix_cache::AnchorKind::PinnedBase => 3u8,
+                        };
+                        (tier, e.last_used_tick)
+                    })
                     .map(|(i, _)| i);
                 let Some(victim) = victim else {
                     return;
@@ -406,7 +417,7 @@ impl Qwen35MetalEngine {
 
         let mut targets = self
             .prompt_hints
-            .plan_prefill_anchors(ids.len(), start_pos, 1, ANCHOR_STRIDE, 6);
+            .plan_prefill_anchors(ids.len(), start_pos, ANCHOR_STRIDE, ANCHOR_STRIDE, 0);
         if let Some(sp) = think_split {
             if sp > start_pos && sp < ids.len() && !targets.iter().any(|&(p, _)| p == sp) {
                 targets.push((sp, prefix_cache::AnchorKind::Structural));

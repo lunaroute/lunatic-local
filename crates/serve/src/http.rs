@@ -1392,14 +1392,11 @@ pub fn prepare_prompt(
         }
     };
     let base_end = if mm.is_none() && !base_text.is_empty() {
-        tok.encode(&base_text)
-            .ok()
-            .map(|v| v.len())
-            .filter(|&l| {
-                l >= prefix_cache::MIN_ANCHOR_LEN
-                    && l < ids.len()
-                    && ids[..l] == tok.encode(&base_text).unwrap_or_default()[..]
-            })
+        tok.encode(&base_text).ok().and_then(|base_ids| {
+            let l = base_ids.len();
+            (l >= prefix_cache::MIN_ANCHOR_LEN && l < ids.len() && ids[..l] == base_ids[..])
+                .then_some(l)
+        })
     } else {
         None
     };
@@ -1418,11 +1415,12 @@ pub fn prepare_prompt(
     } else {
         None
     };
-    let mut prompt_hints = prefix_cache::PromptHints {
+    let explicit_session = explicit_session_key(raw_body, None);
+    let prompt_hints = prefix_cache::PromptHints {
         base_end: base_end.filter(|&b| b >= 64),
         pre_gen_end,
         breakpoints: Vec::new(),
-        session_key: explicit_session_key(raw_body, None).or_else(|| {
+        session_key: explicit_session.or_else(|| {
             // The generic renderer emits no turn marks, so the region runs from the end of the
             // constant base to the prompt tail and the capped window is anchored at that start:
             // a shared base of any length stays out of the key, and the window settles once the
@@ -1430,9 +1428,6 @@ pub fn prepare_prompt(
             session_key_from_region(&ids, base_end.unwrap_or(0), ids.len())
         }),
     };
-    if let Some(sk) = explicit_session_key(raw_body, None) {
-        prompt_hints.session_key = Some(sk);
-    }
     let mut stops = vec![tok.eos()];
     if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::Hunyuan) {
         let skip_eom = glimmer_recipient_open.then(|| tok.special_id("<|eom|>")).flatten();

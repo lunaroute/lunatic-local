@@ -218,9 +218,9 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
             tp2_st_release_sys_u64(rem_flag, seq);
         }
     } else {
-        if constexpr (!FAST_RELEASE) {
-            __threadfence_system();
-        }
+        // Multi-CTA release has no upstream precedent for the fast-release path; keep the
+        // system fence covering all participating CTAs' payload writes.
+        __threadfence_system();
         if (tid == 0) {
             uint32_t prev;
 #if LF_ARCH >= 700
@@ -406,6 +406,17 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
     uint4* out_u4 = (uint4*)a.sum_out;
     if (use_reg_cache) {
         auto add_bf16_u4 = [](uint4 lv, uint4 pv) -> uint4 {
+#if LF_ARCH >= 800
+            __nv_bfloat162 a0 = *(__nv_bfloat162*)&lv.x, b0 = *(__nv_bfloat162*)&pv.x;
+            __nv_bfloat162 a1 = *(__nv_bfloat162*)&lv.y, b1 = *(__nv_bfloat162*)&pv.y;
+            __nv_bfloat162 a2 = *(__nv_bfloat162*)&lv.z, b2 = *(__nv_bfloat162*)&pv.z;
+            __nv_bfloat162 a3 = *(__nv_bfloat162*)&lv.w, b3 = *(__nv_bfloat162*)&pv.w;
+            __nv_bfloat162 r0 = __hadd2(a0, b0);
+            __nv_bfloat162 r1 = __hadd2(a1, b1);
+            __nv_bfloat162 r2 = __hadd2(a2, b2);
+            __nv_bfloat162 r3 = __hadd2(a3, b3);
+            return make_uint4(*(uint32_t*)&r0, *(uint32_t*)&r1, *(uint32_t*)&r2, *(uint32_t*)&r3);
+#else
             const bf16_t* lp = (const bf16_t*)&lv;
             const bf16_t* pp = (const bf16_t*)&pv;
             uint4 ov;
@@ -413,6 +424,7 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
 #pragma unroll
             for (int k = 0; k < 8; ++k) op[k] = lf_tobf(lf_bf(lp[k]) + lf_bf(pp[k]));
             return ov;
+#endif
         };
         const int i0 = base_u4 + tid;
         const int i1 = base_u4 + 256 + tid;
@@ -854,9 +866,8 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
                     best_i = dt;
                 }
             }
-            if (best_i < 0 || (a.unpadded_vocab > 0 && best_i >= a.unpadded_vocab)) best_i = 0;
-            a.out_toks[r] = best_i;
         }
+        if (best_i < 0 || (a.unpadded_vocab > 0 && best_i >= a.unpadded_vocab)) best_i = 0;
         a.out_toks[r] = best_i;
     }
 }

@@ -837,12 +837,14 @@ fn parameter_close(val: &str) -> Option<usize> {
     while let Some(rel) = val[from..].find(CLOSE) {
         let i = from + rel;
         let after = &val[i + CLOSE.len()..];
-        // The block ends the body, or the next block starts on a fresh line.
-        if after.trim_start().is_empty() {
+        // The block ends the body, or the next block starts after the closing newline (and any
+        // blank lines). A literal `</parameter>` immediately followed by `<parameter=` (no
+        // newline) is value text, not a block boundary.
+        if after.trim().is_empty() {
             return Some(i);
         }
         if let Some(rest) = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n')) {
-            if rest.starts_with("<parameter=") {
+            if rest.trim_start().starts_with("<parameter=") {
                 return Some(i);
             }
         }

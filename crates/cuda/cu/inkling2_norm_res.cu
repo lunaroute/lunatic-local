@@ -3019,7 +3019,7 @@ __device__ __forceinline__ void ink2_unpack_e4m3x4(uint32_t u, float& f0, float&
 }
 
 // Cluster-free parallel-token FP8 MessageGate down-projection (`grid = [tokens, ceil(rank/nwarps), n_mods], block = [128|256, 1, 1]`).
-extern "C" __global__ __launch_bounds__(256, 4) void ink2_ctrl_down_rows8_fp8(const __grid_constant__ Ink2CtrlClusterFp8Args a) {
+LF_KERNEL(ink2_ctrl_down_rows8_fp8, Ink2CtrlClusterFp8Args) {
     const int tok = (int)blockIdx.x;
     const int mi = (int)blockIdx.z;
     const int tid = (int)threadIdx.x;
@@ -3031,28 +3031,42 @@ extern "C" __global__ __launch_bounds__(256, 4) void ink2_ctrl_down_rows8_fp8(co
     const int r = a.rank;
     const int ri0 = (int)blockIdx.y * nwarps + wid;
 
-    if (h == 2304 && r == 64 && gridDim.x == 1 && (int)gridDim.y * nwarps == 64 && T >= 2 && T <= 16) {
-        lf_pdl_wait();
+    if (h == 2304 && r == 64 && gridDim.x == 1 && (int)gridDim.y * nwarps == 64 && T >= 1 && T <= 16) {
+        // Preload FP8 down_codes (9 x uint2 per half = 36 regs/thread at h=2304) BEFORE
+        // lf_pdl_wait(), saturating all SMs across (tok, row, mod) while reading half the
+        // bytes of BF16 from L2.
+        uint2 wd_reg[9];
+        uint2 wm_reg[9];
+        float d_sc = 0.f;
         if (mi < a.n_mods && ri0 < 64) {
             const uint2* wd8 = (const uint2*)(a.down_codes[mi] + (int64_t)ri0 * 4608);
             const uint2* wm8 = (const uint2*)(a.down_codes[mi] + (int64_t)ri0 * 4608 + 2304);
-            const float d_sc = (lane == 0) ? __ldg(a.down_scales[mi] + ri0) : 0.f;
+#pragma unroll
+            for (int u = 0; u < 9; ++u) {
+                int idx = u * 32 + lane;
+                wd_reg[u] = __ldg(wd8 + idx);
+                wm_reg[u] = __ldg(wm8 + idx);
+            }
+            if (lane == 0) {
+                d_sc = __ldg(a.down_scales[mi] + ri0);
+            }
+        }
+        lf_pdl_wait();
+        if (mi < a.n_mods && ri0 < 64) {
             for (int t = 0; t < T; ++t) {
                 const uint4* xd8 = (const uint4*)(a.dest_norms[mi] + (int64_t)t * a.dest_norm_stride);
                 const uint4* xm8 = (const uint4*)(a.msg_norms[mi] + (int64_t)t * a.msg_norm_stride);
                 float part = 0.f;
-#pragma unroll 1
+#pragma unroll
                 for (int u = 0; u < 9; ++u) {
                     int idx = u * 32 + lane;
-                    uint2 wdu = __ldg(wd8 + idx);
-                    uint2 wmu = __ldg(wm8 + idx);
-                    uint4 xdu = __ldg(xd8 + idx);
-                    uint4 xmu = __ldg(xm8 + idx);
+                    uint4 xdu = xd8[idx];
+                    uint4 xmu = xm8[idx];
                     float wd_f[8], wm_f[8];
-                    ink2_unpack_e4m3x4(wdu.x, wd_f[0], wd_f[1], wd_f[2], wd_f[3]);
-                    ink2_unpack_e4m3x4(wdu.y, wd_f[4], wd_f[5], wd_f[6], wd_f[7]);
-                    ink2_unpack_e4m3x4(wmu.x, wm_f[0], wm_f[1], wm_f[2], wm_f[3]);
-                    ink2_unpack_e4m3x4(wmu.y, wm_f[4], wm_f[5], wm_f[6], wm_f[7]);
+                    ink2_unpack_e4m3x4(wd_reg[u].x, wd_f[0], wd_f[1], wd_f[2], wd_f[3]);
+                    ink2_unpack_e4m3x4(wd_reg[u].y, wd_f[4], wd_f[5], wd_f[6], wd_f[7]);
+                    ink2_unpack_e4m3x4(wm_reg[u].x, wm_f[0], wm_f[1], wm_f[2], wm_f[3]);
+                    ink2_unpack_e4m3x4(wm_reg[u].y, wm_f[4], wm_f[5], wm_f[6], wm_f[7]);
                     const bf16_t* xdp = (const bf16_t*)&xdu;
                     const bf16_t* xmp = (const bf16_t*)&xmu;
 #pragma unroll
@@ -3433,7 +3447,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void ink2_ctrl_up_rows8_fp8(cons
         const float mix = (1.f - tanhf(my_f * f_sc9)) * d_val + tanhf(my_g * g_sc9) * m_val;
         out_row[c] = mix;
 
-        // Exact IEEE-754 float32 reduction tree matching old 256-thread CTA `ink2_block_sum` over 16 channels:
+        // Sum the 16 channel squares owned by this sub-group (shuffle order 1,8,4,2). This is a
+        // different FP32 association order from the old per-block `ink2_block_sum` tree, so rstd
+        // can differ by ~1 ulp before BF16 rounding on write.
         float sq = mix * mix;
         sq += __shfl_xor_sync(0xffffffffu, sq, 1);
         sq += __shfl_xor_sync(0xffffffffu, sq, 8);

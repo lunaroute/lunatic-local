@@ -3791,7 +3791,6 @@ impl InklingCuda {
         self.slot.propose_warmed = false;
         self.slot.round_w_warmed = [false; MAX_SPEC_WIDTH];
         self.slot.round_w_sample_warmed = [false; MAX_SPEC_WIDTH];
-        self.slot.graph_round_w_sample = std::array::from_fn(|_| None);
         self.clear_prefix_cache();
         if let Some(InklingDraft::DSpark(mtp)) = self.mtp.as_mut() {
             mtp.perturb_for_test(&self.ctx, favored)?;
@@ -4588,7 +4587,7 @@ impl InklingCuda {
                     emitted = e;
                     n_acc = e - 1;
                     self.slot.pos += emitted;
-                    if !self.slot.mtp_layers.is_empty() {
+                    if self.tracks_draft_position() {
                         self.slot.mtp_len += emitted;
                     }
                 } else {
@@ -4606,18 +4605,22 @@ impl InklingCuda {
                         // Host-side exact rejection sampling over the full softcapped logits.
                         let unpad = self.cfg.text.unpadded_vocab_size;
                         let v = self.cfg.text.vocab_size;
-                        let row_bytes = unpad * 4;
-                        let mut raw = vec![0u8; row_bytes];
+                        // One contiguous DtoH copy of the w verify rows (row stride = v floats),
+                        // instead of up to w separate blocking full-vocab DeviceBuffer::read calls.
+                        let mut rows_raw = vec![0u8; w * v * 4];
+                        self.scratch.d_transient.read(self.scratch.logits_byte_off, &mut rows_raw)?;
                         let mut logits = vec![0.0f32; unpad];
+                        let copy_row = |row: usize, logits: &mut Vec<f32>| {
+                            let off = row * v * 4;
+                            for (i, c) in rows_raw[off..off + unpad * 4].chunks_exact(4).enumerate() {
+                                logits[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                            }
+                        };
                         let mut e = 0usize;
                         let mut acc = 0usize;
                         let mut rejected = false;
                         for j in 1..w {
-                            let row = j - 1;
-                            self.scratch.d_transient.read(self.scratch.logits_byte_off + row * v * 4, &mut raw)?;
-                            for (i, c) in raw.chunks_exact(4).enumerate() {
-                                logits[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                            }
+                            copy_row(j - 1, &mut logits);
                             let (ok, tok) = accept_or_resample_host(&logits, draft_toks[j], sample.unwrap().0, &mut rng);
                             emitted_toks[e] = tok;
                             e += 1;
@@ -4629,11 +4632,7 @@ impl InklingCuda {
                             }
                         }
                         if !rejected {
-                            let row = w - 1;
-                            self.scratch.d_transient.read(self.scratch.logits_byte_off + row * v * 4, &mut raw)?;
-                            for (i, c) in raw.chunks_exact(4).enumerate() {
-                                logits[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                            }
+                            copy_row(w - 1, &mut logits);
                             emitted_toks[e] = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
                             e += 1;
                         }
@@ -6015,7 +6014,8 @@ impl InklingCuda {
                 0
             };
             gqa._pad = (num_splits as i32)
-                | if per_row || fast_global_verify { 0x40000 } else { 0 }
+                | if per_row { 0x40000 } else { 0 }
+                | if fast_global_verify { 0x200000 } else { 0 }
                 | if !per_row && fast_swa_verify { 0x80000 } else { 0 }
                 | if env_default_on("LUNATIC_INK_VERIFY_SKIP_UNIT_RESCALE") { 0x100000 } else { 0 };
             let swa_wo_pf = is_local
@@ -6039,7 +6039,6 @@ impl InklingCuda {
                     unsafe { self.kernels.launch("ink2_l2_prefetch_paced", &cfg, &mut pa)? };
                 }
             }
-            gqa._pad = num_splits as i32 | if per_row { 0x40000 } else { 0 };
             let slices = if per_row { n_rows as u32 } else { 1 };
             self.launch_pdl("ink2_gqa_verify_tc_splitk", [t_cfg.num_key_value_heads as u32, num_splits, slices], [gqa_blk, 1, 1], &mut gqa)?;
             if !inline_gqa {

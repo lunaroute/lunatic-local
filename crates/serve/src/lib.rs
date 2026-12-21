@@ -3596,10 +3596,6 @@ pub fn drain_generation_queue(
                         gone,
                     )
                 );
-                #[cfg(feature = "vulkan")]
-                if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                    q4.set_cancel_flag(None);
-                }
                 if let Err(e) = res {
                     let msg = format!("{e:#}");
                     if !gone {

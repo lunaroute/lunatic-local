@@ -1955,7 +1955,7 @@ extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(c
 
     __shared__ __align__(128) bf16_t s_k[2][INK2_FA_KT][INK2_FA_LD];
     __shared__ __align__(128) bf16_t s_v[2][INK2_FA_KT][INK2_FA_LD];
-    __shared__ __align__(16) uint4 s_rp4[96][2];
+    __shared__ __align__(16) uint4 s_rp4[128][2];
 
     float sm_scale = rsqrtf(128.f);
     float M[2] = {-FLT_MAX, -FLT_MAX};
@@ -1972,13 +1972,15 @@ extern "C" __global__ __launch_bounds__(192, 1) void ink2_gqa_verify_tc_splitk(c
         uint8_t (*s_k_raw)[128] = (uint8_t (*)[128])&s_k[1][0][0];
         uint8_t (*s_v_raw)[128] = (uint8_t (*)[128])&s_v[1][0][0];
 #if LF_ARCH >= 800
-        const bool async_fp8 = kv_fp8 && ((a._pad & 0x40000) != 0);
+        const bool fast_global = ((a._pad & 0x200000) != 0);
+        const bool async_fp8 = kv_fp8 && fast_global;
         const bool async_swa = !kv_fp8 && ((a._pad & 0x80000) != 0);
 #else
+        const bool fast_global = false;
         const bool async_fp8 = false;
         const bool async_swa = false;
 #endif
-        const bool use_fast_far = ((a._pad & (0x40000 | 0x80000)) != 0);
+        const bool use_fast_far = fast_global || ((a._pad & 0x80000) != 0);
         const bool va = (q_idx_a < total_q);
         const bool vb = (q_idx_b < total_q);
         const int q_pos_a = base_pos + (q_idx_a / group);

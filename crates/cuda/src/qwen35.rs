@@ -1444,7 +1444,7 @@ impl Qwen35Cuda {
         self.mtp_kv_len = if self.prefix_slots[si].mtp_primed {
             l.saturating_sub(1)
         } else {
-            self.mtp_kv_len.min(l)
+            0
         };
         self.last_prefix_hit = l;
         Ok(l)

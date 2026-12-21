@@ -2914,12 +2914,20 @@ impl Qwen4Gpu {
             .enumerate()
             .filter(|(_, s)| eligible(s))
             .min_by_key(|&(i, s)| {
+                // Turn boundaries (PromptEnd and GenEnd) share the top unprotected tier;
+                // interior periodic/structural anchors are evicted before them.
+                let tier = match s.kind {
+                    AnchorKind::Periodic => 0u8,
+                    AnchorKind::Structural => 1u8,
+                    AnchorKind::PinnedBase => 3u8,
+                    AnchorKind::PromptEnd | AnchorKind::GenEnd => 2u8,
+                };
                 (
                     s.bank != AnchorBank::Ephemeral,
                     thin != Some(i),
                     is_sole_bank(s),
                     is_session_tip(i, s),
-                    s.kind,
+                    tier,
                     s.last_used_tick,
                 )
             })
@@ -3468,7 +3476,12 @@ impl Qwen4Gpu {
     }
 
     pub fn reusable_prefix_len_with_mtp(&self, prompt: &[u32], need_mtp: bool) -> usize {
-        self.best_prefix_with_report(prompt, need_mtp, false).0.map(|(_, l, _)| l).unwrap_or(0)
+        // Length-only: skip the full-bank LCP attribution pass (`build_simple_report`) that
+        // the scheduling probe discards.
+        self.best_prefix_with_report(prompt, need_mtp, false, false)
+            .0
+            .map(|(_, l, _)| l)
+            .unwrap_or(0)
     }
 
     /// Restore the longest valid cached prefix of `prompt` (`<= prompt.len()`, allowing `l == prompt.len()`
@@ -3485,7 +3498,7 @@ impl Qwen4Gpu {
         allow_exact_state_only: bool,
     ) -> Result<usize> {
         self.clear_restored_exact();
-        let (best, report) = self.best_prefix_with_report(prompt, need_mtp, allow_exact_state_only);
+        let (best, report) = self.best_prefix_with_report(prompt, need_mtp, allow_exact_state_only, true);
         self.last_prefix_report = report;
         self.restore_best(gpu, prompt, best)
     }
@@ -3497,6 +3510,7 @@ impl Qwen4Gpu {
         prompt: &[u32],
         need_mtp: bool,
         allow_exact_state_only: bool,
+        build_report: bool,
     ) -> (Option<(usize, usize, bool)>, prefix_cache::PrefixReport) {
         let need_df2 = self.dflash2.is_some();
         let mut best_aux: Option<(usize, usize)> = None; // (slot_idx, len)
@@ -3583,6 +3597,9 @@ impl Qwen4Gpu {
         };
 
         let restored = chosen.map(|(_, l, _)| l).unwrap_or(0);
+        if !build_report {
+            return (chosen, prefix_cache::PrefixReport::default());
+        }
         let report = prefix_cache::build_simple_report(
             prompt,
             restored,

@@ -1,8 +1,8 @@
 const OWNED: &[&str] = &[
-    "gemv", "gemv_sc", "gemv_l4t", "gemv_iq3", "elementwise", "deltarule", "attn", "gemv_kq",
-    "gemv_q8", "gemv_nvfp4_id", "gemv_id_misc", "ink_ops", "ink_ops_sc", "ink_attn", "ink_attn_sc", "ink_attn_prefill", "ink_attn_prefill_sc",
-    "ink_attn_prefill_wmma", "ink_kv_prep", "ink_kv_prep_sc", "dspark_ops", "dspark_ops_sc", "gemm_f32", "gemm_f32_sc", "gemm_q8", "gemm_q8_wmma",
-    "gemm_kq", "gemm_kq_wmma", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_sc", "gemm_misc_moe_wmma",
+    "gemv", "gemv_l4t", "gemv_iq3", "elementwise", "deltarule", "attn", "gemv_kq",
+    "gemv_q8", "gemv_nvfp4_id", "gemv_id_misc", "ink_ops", "ink_attn", "ink_attn_prefill",
+    "ink_attn_prefill_wmma", "ink_kv_prep", "dspark_ops", "gemm_f32", "gemm_q8", "gemm_q8_wmma",
+    "gemm_kq", "gemm_kq_wmma", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_wmma",
     "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
     "qwen4_gdn_chunk", "qwen4_gdn_chunk_wmma", "qwen4_qsa_fa", "qwen4_qsa_fa_wmma", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
     "flint_ops", "flint_attn", "flint_attn_wmma", "glimmer_ops", "vit_ops", "vit_fa_xmx", "q6kp_screen",
