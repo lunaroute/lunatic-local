@@ -113,6 +113,21 @@ Measured on **Intel Core Ultra X7 358H / Arc B390 iGPU** (35 W PL1 / 60 W PL2 la
 
 ---
 
+## Seeded Responses benchmark
+
+Use a fresh server per run with the **same GGUF**, `--ctx 32768 --no-mmproj --n-draft 1 --port 8099`. Run one server at a time on AC. From the repo root:
+
+```sh
+python3 scripts/bench_qwen4_b390.py --self-test
+python3 scripts/bench_qwen4_b390.py > target/baseline.json
+# Restart with the candidate, keeping the same settings.
+python3 scripts/bench_qwen4_b390.py --compare target/baseline.json > target/candidate.json
+```
+
+After a 24-token warmup, this streams sampled code and prose (128 tokens each) and greedy code (96). `decode_tps` uses (output tokens − 1) / time from first to last text delta; `wall_tps` includes prompt processing through the terminal event. Token counts come from usage, not delta counts. Repeat in reverse order and compare only when model, input, cached count, token count and text hash match.
+
+For a separate cold + cached long test, save the input **once** with `git show 5b31552:crates/model/src/sample.rs > target/context.txt` and `git show 5b31552:crates/vk/shaders/gemv_q8.comp >> target/context.txt`. Add `--context-file target/context.txt` to both runs above, using separate result files. Repeat on the unchanged baseline first: long seeded outputs can diverge even without a code change. Do not report speedups for unmatched generations.
+
 ## Quick Start
 
 ```bash
