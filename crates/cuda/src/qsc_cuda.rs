@@ -851,24 +851,52 @@ impl QscLinear {
             && (la.x_is_q8 == 0 || allow_w4a4_sm120 || crate::runner::env_flag("LUNATIC_NVFP4_DENSE_W4A4"))
             && !crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4");
         if la.x_is_q8 != 0 && !force_nvfp4_w4a4 {
-            let kimma32 = match self.canonical {
-                Canonical::Iq4Xs if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq4xs_128x128", 128u32, 128u32)),
-                Canonical::Q4K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q4k_128x128", 128u32, 128u32)),
-                Canonical::Q5K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q5k_128x128", 128u32, 128u32)),
-                Canonical::Q6K if m >= 32 && (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q6k_128x128", 128u32, 128u32)),
-                Canonical::Q8 if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q8_128x128", 128u32, 128u32)),
-                Canonical::Iq3S if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3s_128x128", 128u32, 128u32)),
-                Canonical::Iq3Xxs if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3xxs_128x128", 128u32, 128u32)),
-                Canonical::Iq4Nl if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_iq4nl_128x128", 128u32, 128u32)),
-                Canonical::Q5_0 if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_0_128x128", 128u32, 128u32)),
-                Canonical::Iq2Xxs if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xxs_128x128", 128u32, 128u32)),
-                Canonical::Iq1S if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1s_128x128", 128u32, 128u32)),
-                Canonical::Iq2S if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2s_128x128", 128u32, 128u32)),
-                Canonical::Iq2Xs if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xs_128x128", 128u32, 128u32)),
-                Canonical::Iq1M if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1m_128x128", 128u32, 128u32)),
-                Canonical::Q3K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q3k_128x128", 128u32, 128u32)),
-                Canonical::Q2K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q2k_128x128", 128u32, 128u32)),
-                Canonical::Nvfp4 if (self.cols & 63) == 0 && !crate::runner::env_flag("LUNATIC_NVFP4_HMMA") => {
+            let gn128 = (self.rows as u32).div_ceil(128);
+            let gm128 = (m as u32).div_ceil(128);
+            let use_bm64 = m >= 17
+                && (m <= 64 || (m <= 256 && kernels.sm_count <= 48 && gn128.saturating_mul(gm128) < kernels.sm_count))
+                && !crate::runner::env_flag("LUNATIC_NO_PF_64X128");
+            let kimma32 = match (self.canonical, use_bm64) {
+                (Canonical::Iq4Xs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq4xs_64x128", 128u32, 64u32)),
+                (Canonical::Iq4Xs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq4xs_128x128", 128u32, 128u32)),
+                (Canonical::Q4K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q4k_64x128", 128u32, 64u32)),
+                (Canonical::Q4K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q4k_128x128", 128u32, 128u32)),
+                (Canonical::Q5K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q5k_64x128", 128u32, 64u32)),
+                (Canonical::Q5K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q5k_128x128", 128u32, 128u32)),
+                (Canonical::Q6K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q6k_64x128", 128u32, 64u32)),
+                (Canonical::Q6K, false) if m >= 32 && (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q6k_128x128", 128u32, 128u32)),
+                (Canonical::Q8, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q8_64x128", 128u32, 64u32)),
+                (Canonical::Q8, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q8_128x128", 128u32, 128u32)),
+                (Canonical::Iq3S, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3s_64x128", 128u32, 64u32)),
+                (Canonical::Iq3S, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3s_128x128", 128u32, 128u32)),
+                (Canonical::Iq3Xxs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3xxs_64x128", 128u32, 64u32)),
+                (Canonical::Iq3Xxs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3xxs_128x128", 128u32, 128u32)),
+                (Canonical::Iq4Nl, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_iq4nl_64x128", 128u32, 64u32)),
+                (Canonical::Iq4Nl, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_iq4nl_128x128", 128u32, 128u32)),
+                (Canonical::Q5_0, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_0_64x128", 128u32, 64u32)),
+                (Canonical::Q5_0, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_0_128x128", 128u32, 128u32)),
+                (Canonical::Q4_0, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_0_64x128", 128u32, 64u32)),
+                (Canonical::Q4_0, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_0_128x128", 128u32, 128u32)),
+                (Canonical::Q5_1, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_1_64x128", 128u32, 64u32)),
+                (Canonical::Q5_1, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_1_128x128", 128u32, 128u32)),
+                (Canonical::Iq2Xxs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xxs_64x128", 128u32, 64u32)),
+                (Canonical::Iq2Xxs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xxs_128x128", 128u32, 128u32)),
+                (Canonical::Iq1S, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1s_64x128", 128u32, 64u32)),
+                (Canonical::Iq1S, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1s_128x128", 128u32, 128u32)),
+                (Canonical::Iq2S, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2s_64x128", 128u32, 64u32)),
+                (Canonical::Iq2S, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2s_128x128", 128u32, 128u32)),
+                (Canonical::Iq2Xs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xs_64x128", 128u32, 64u32)),
+                (Canonical::Iq2Xs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xs_128x128", 128u32, 128u32)),
+                (Canonical::Iq1M, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1m_64x128", 128u32, 64u32)),
+                (Canonical::Iq1M, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1m_128x128", 128u32, 128u32)),
+                (Canonical::Q3K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q3k_64x128", 128u32, 64u32)),
+                (Canonical::Q3K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q3k_128x128", 128u32, 128u32)),
+                (Canonical::Q2K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q2k_64x128", 128u32, 64u32)),
+                (Canonical::Q2K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q2k_128x128", 128u32, 128u32)),
+                (Canonical::Nvfp4, true) if (self.cols & 63) == 0 && !crate::runner::env_flag("LUNATIC_NVFP4_HMMA") => {
+                    Some(("qsc_gemm_imma32_nvfp4_64x128", 128u32, 64u32))
+                }
+                (Canonical::Nvfp4, false) if (self.cols & 63) == 0 && !crate::runner::env_flag("LUNATIC_NVFP4_HMMA") => {
                     Some(("qsc_gemm_imma32_nvfp4_128x128", 128u32, 128u32))
                 }
                 _ => None,
@@ -877,7 +905,8 @@ impl QscLinear {
                 let gn = (self.rows as u32).div_ceil(bn);
                 let gm = (m as u32).div_ceil(bm);
                 let max_sk = ((self.cols / 128).max(1) / 2).clamp(1, 8) as u32;
-                let raw_sk = compute_prefill_split_k(gn, gm, max_sk, kernels.sm_count, mode);
+                // Keep Split-K based on 128-token M-tiles (`gm128`) so `64x128` is 100% bit-identical to `128x128`!
+                let raw_sk = compute_prefill_split_k(gn, gm128, max_sk, kernels.sm_count, mode);
                 let (split_k, gemm_out) = clamp_sk(raw_sk);
                 la.out = gemm_out;
                 la.mode = (if split_k > 1 { 1 } else { mode }) | ((split_k as i32) << 8);
