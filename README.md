@@ -2,7 +2,7 @@
   <img src="assets/lunatic-local.jpg" width="360" alt="lunatic-local" />
 </p>
 
-<h1 align="center">Local AI on the hardware you already own</h1>
+<h1 align="center">Run AI agents locally</h1>
 
 <p align="center">
   <strong>lunatic-local</strong> · Developed by <a href="https://www.lunaroute.com/"><strong>LunaRoute</strong></a><br />
@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/lunaroute/lunatic-local/releases/latest">Download</a> ·
-  <a href="#quick-start">Quick start</a> ·
+  <a href="#quick-start">Connect your agent</a> ·
   <a href="#everyday-performance">Performance</a> ·
   <a href="#supported-models">Models</a> ·
   <a href="#one-model-two-inference-modes">Decisions</a> ·
@@ -19,16 +19,18 @@
   <a href="recipes/">Recipes</a>
 </p>
 
-Run chat and vision models, translate text, transcribe audio, and generate speech with one local binary. No Python environment or cloud account required.
+`lunatic-local` runs the model behind your agent on your own hardware. Connect **Claude Code**, **Codex**, **Pi**, or an agent you build. Your agent reads files, edits code, and runs tests with the permissions you grant.
 
-- **Find a model that fits.** `lunatic-local probe` estimates memory use on your machine.
-- **Keep your tools.** Use OpenAI and Anthropic clients for local chat, streaming, and tool calls.
-- **Chat and make decisions with one model.** Even a 4B model can do both without loading a second copy. Supported backends can also reuse cached prompts.
-- **Run on native GPU kernels.** Metal, CUDA, and Vulkan backends support speculative decoding on selected models.
+- **Use your agent's tools.** Stream tool calls and send results back through the OpenAI Responses or Anthropic Messages API.
+- **Reuse context between steps.** Prefix caching lets supported models skip work on instructions, code, and tool results they’ve already processed.
+- **Make decisions with the same model.** Route a failed test or score a proposed fix without loading a second model.
+- **Find a model that fits.** `lunatic-local probe` estimates memory use for your hardware. Native Metal, CUDA, and Vulkan kernels handle inference.
 
 ## Everyday performance
 
-Here's how fast **Qwen4-35B-A3B** generated text on laptops, Macs, and single graphics cards. Select a machine for the benchmark settings and commands.
+**How quickly does an agent pick up where it left off?** In an [eight-agent test on a 128 GB M4 Max](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-max.md), Swift-Qwen4-35B-A3B with `--slots 8` reused cached context on all 16 return turns. Median time to the first token on those turns was **140 ms**.
+
+**How fast does it generate code?** The table shows generation rates for **Qwen4-35B-A3B**, not the time to complete an entire task. Select a machine for the settings and commands.
 
 | Hardware | Tokens/s | Workload | Quantization |
 | :--- | ---: | :--- | :--- |
@@ -42,7 +44,7 @@ Here's how fast **Qwen4-35B-A3B** generated text on laptops, Macs, and single gr
 RTX results show plain decoding first, then multi-token prediction (MTP). Prompts, quantization, and sampling vary across machines, so these figures aren't a head-to-head comparison.
 
 <details>
-<summary><strong>Beyond chat:</strong> code edits, decisions, translation, transcription, and speech</summary>
+<summary><strong>More workloads:</strong> code edits, decisions, translation, transcription, and speech</summary>
 
 | Task | Hardware | Measured result |
 | :--- | :--- | :--- |
@@ -66,9 +68,10 @@ RTX results show plain decoding first, then multi-token prediction (MTP). Prompt
 
 | Task | Model families |
 | :--- | :--- |
-| **Chat, code, and reasoning** | [Qwen 3.5 / 3.6](recipes/qwen35-qwen36/), [Qwen 3.8](recipes/qwen38-flash-next/), [Qwen4 and Swift-Qwen4](recipes/qwen4-35b-a3b/), [Nemotron 3 / 3.5](recipes/nemotron-3.5/), [Mistral 5 Nano](recipes/nemochonk-95b-a7b/), [Inkling-2-Mini](recipes/inkling-2-mini/), [Flint v1.1](recipes/flint-v1.1/), [Muse Glimmer 1.5](recipes/muse-glimmer-1.5/) |
+| **Native tool calling** | [Qwen4 and Swift-Qwen4](recipes/qwen4-35b-a3b/), [Inkling-2-Mini](recipes/inkling-2-mini/), [Mistral 5 Nano](recipes/nemochonk-95b-a7b/) |
+| **Code generation, reasoning, and summaries** | The models above, plus [Qwen 3.5 / 3.6](recipes/qwen35-qwen36/), [Qwen 3.8](recipes/qwen38-flash-next/), [Nemotron 3 / 3.5](recipes/nemotron-3.5/), [Flint v1.1](recipes/flint-v1.1/), [Muse Glimmer 1.5](recipes/muse-glimmer-1.5/) |
 | **Vision** | [Vision-capable Qwen and Inkling-2-Mini checkpoints](recipes/vision-mmproj-rtx3090.md) with a matching `mmproj` projector |
-| **Calibrated decisions** | Every supported chat model, or the dedicated **Nemotron-3.5-Decision-8B** encoder |
+| **Calibrated decisions** | Every general-purpose language model above, or the dedicated **Nemotron-3.5-Decision-8B** encoder |
 | **Text translation** | [Tencent Hy-MT3-1.8B](recipes/hy-mt3-1.8b/) |
 | **Speech to text** | [Cohere Transcribe 2.0 Nano and Full](recipes/cohere-transcribe-2.0/), [Whisper Large v3 and Turbo](recipes/whisper-v3/), [Nemotron 3.5 ASR Streaming](recipes/nemotron-3.5-asr/), [Nemotron 3.5 Transcribe 30B](recipes/nemotron-3.5-transcribe/) |
 | **Text to speech** | [Qwen3-TTS-12Hz](docs/SPEECH.md#text-to-speech) 0.6B and 1.7B, with preset voices (CustomVoice) or a reference recording (Base) |
@@ -77,11 +80,11 @@ Use `./lunatic-local catalog` to browse model and quantization presets by hardwa
 
 ## One model, two inference modes
 
-A support app can ask **Qwen3.5-4B** or **Nemotron-3-Nano-4B** to draft a customer reply, then use that same running model to decide whether the ticket is urgent and which team should handle it.
+An agent can give a test log to **Qwen3.5-4B** or **Nemotron-3-Nano-4B** and ask for a diagnosis. The same small model can also estimate whether a retry will help and choose which component to inspect. The agent gets those decisions as structured data.
 
 | Mode | What you get | Local endpoints |
 | :--- | :--- | :--- |
-| Generation | Text, code, or tool calls | `/v1/chat/completions` · `/v1/responses` · `/v1/messages` |
+| Generation | Code, explanations, or tool calls on supported models | `/v1/responses` · `/v1/messages` · `/v1/chat/completions` |
 | Decisions | Yes/no probabilities, choices, or scores without parsing prose | `/v1/decisions` · `/v1/systemone` |
 
 Both modes **share the same model weights** on one server. On supported model and backend combinations, they also **share a GPU prefix cache**. Only matching opening tokens can be reused, so different prompt templates can limit reuse even for the same document.
@@ -92,13 +95,16 @@ The dedicated Decision-8B encoder is optional and supports decisions only. Check
 
 ## Architecture
 
-`serve` selects an engine from the model you load. Chat and decision requests can use one language engine. Transcription and synthesis use their own checkpoints and can also run directly from the CLI.
+Your agent sends the task and tool definitions to `lunatic-local`. When the model requests a tool, the agent checks permissions, runs the tool, and sends the result back for the next step. The server handles inference, not command execution. Voice agents can call separate speech models for transcription and synthesis.
 
 ```mermaid
 flowchart TB
-    gen("Generation<br/>Chat · Code · Vision") --> llm("One language model<br/>Shared weights")
-    dec("Decisions<br/>Classify · Score") --> llm
-    audio("Speech<br/>Transcribe · Speak") --> speech("Speech engines<br/>ASR or TTS checkpoint")
+    agent("Local agent<br/>Files · Commands · Tests") <--> gen("Generation<br/>Code · Tool calls")
+    agent <--> dec("Decisions<br/>Route · Score")
+    gen --> llm("One language model<br/>Shared weights")
+    dec --> llm
+    agent <--> audio("Speech<br/>Transcribe · Speak")
+    audio --> speech("Speech engines<br/>ASR or TTS checkpoint")
     llm --> gpu("Native GPU kernels<br/>Metal · CUDA · Vulkan")
     speech --> gpu
     speech --> cpu("CPU kernels<br/>Selected speech models")
@@ -106,7 +112,7 @@ flowchart TB
     classDef engine fill:#4c1d95,stroke:#a78bfa,color:#fff
     classDef device fill:#191432,stroke:#a78bfa,color:#f5f3ff
     class gen,dec,audio entry
-    class llm,speech engine
+    class agent,llm,speech engine
     class gpu,cpu device
 ```
 
@@ -147,59 +153,67 @@ Support varies by model. For example, Qwen3-TTS GPU acceleration requires Apple 
 **1. Download and extract the [latest release](https://github.com/lunaroute/lunatic-local/releases/latest)** for Apple Silicon (macOS 15+) or x86-64 Linux (CUDA and Vulkan). Open a terminal in the extracted directory and check what fits:
 
 ```bash
-./lunatic-local probe --ctx 8192
+./lunatic-local probe --ctx 32768
 ```
 
 If macOS blocks a browser download, verify the archive against its published checksum before following the [first-launch instructions](AGENTS.md#the-qsc-sidecar-cache-invariant).
 
-**2. Choose a model.** On a CPU-only x86-64 machine, try [Cohere speech recognition](AGENTS.md#speech-recognition-asr). On a supported GPU, try [Qwen3.5-4B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/main/Qwen3.5-4B-Q4_K_M.gguf). Save the GGUF file alongside the binary and check the memory estimate before starting the server:
+**2. Start a model that supports tool calls.** This example uses [Qwen4-35B-A3B (UD-IQ4_XS)](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS). Save **both GGUF shards** (about 32 GB total) next to the binary. Leave space for the `.qsc` weight cache. Check that the model fits before starting the server:
 
 ```bash
-./lunatic-local info Qwen3.5-4B-Q4_K_M.gguf --ctx 8192
-./lunatic-local serve Qwen3.5-4B-Q4_K_M.gguf --ctx 8192 --host 127.0.0.1 --port 8080
+model=./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+./lunatic-local info "$model" --ctx 32768
+./lunatic-local serve "$model" --ctx 32768 --host 127.0.0.1 --port 8080
 ```
 
-**3. Send a request** from another terminal once the server is ready. The first start can take longer while the model cache is built.
+For a smaller memory budget, see the [16 GB Mac](https://github.com/lunaroute/lunatic-local/blob/main/recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) or [16 GB RTX 5060 Ti](https://github.com/lunaroute/lunatic-local/blob/main/recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md) recipe. Match the agent’s context limit to the server’s `--ctx`.
+
+**3. Run a read-only task with Claude Code.** With the `claude` CLI installed, open a second terminal in a trusted project that has a `README.md`. Check that the server lists your model, then start the agent:
 
 ```bash
 curl -fsS http://127.0.0.1:8080/v1/models
 
-curl -fsS http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "default",
-    "reasoning_effort": "none",
-    "messages": [{
-      "role": "user",
-      "content": "Draft a reply to: I was charged twice for one order."
-    }]
-  }'
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local \
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 \
+  claude --bare --model Qwen4-35B-A3B --tools Read \
+  -p 'Read README.md. List the setup commands and flag any missing prerequisites.'
 ```
 
+`local` is a placeholder, not a real API key. Only the `Read` tool is enabled for this task. The model requests a file, Claude Code reads it, and the model uses the contents to report its findings.
+
+**Using a different agent?** Configure its model provider with the model ID from `/v1/models` and the appropriate base URL:
+
+| API | Base URL |
+| :--- | :--- |
+| OpenAI Responses | `http://127.0.0.1:8080/v1` |
+| Anthropic Messages | `http://127.0.0.1:8080` |
+
 <details>
-<summary><strong>Try two decisions on the same server</strong></summary>
+<summary><strong>Route a failing test with the same model</strong></summary>
+
+An agent can send test output to the decision API and use the response to choose its next step:
 
 ```bash
 curl -fsS http://127.0.0.1:8080/v1/systemone \
   -H 'Content-Type: application/json' \
   -d '{
     "model": "default",
-    "state": {"ticket": "I was charged twice for one order."},
+    "state": {"test": "GET /v1/models", "expected": 200, "actual": 404},
     "questions": {
-      "duplicate": {
+      "retry": {
         "type": "noul",
-        "instructions": "Does the customer report a duplicate charge?"
+        "instructions": "Is this likely to pass if retried without changes?"
       },
-      "team": {
+      "inspect": {
         "type": "choice",
-        "instructions": "Who should respond?",
-        "criteria": {"billing": "Charges and refunds", "sales": "New orders"}
+        "instructions": "What should the agent inspect first?",
+        "criteria": {"routes": "HTTP routing", "weights": "Model loading"}
       }
     }
   }'
 ```
 
-`duplicate` returns a probability between 0 and 1. `team` returns a choice and the probability of each option. See [decision request and response examples](AGENTS.md#complete-v1systemone-example).
+`retry` returns a probability between 0 and 1. `inspect` returns a choice and the probability of each option. See the [decision API examples](AGENTS.md#complete-v1systemone-example).
 
 </details>
 
@@ -222,12 +236,6 @@ cargo build --release --locked --no-default-features --features cuda --bin lunat
 Use `./target/release/lunatic-local` instead of `./lunatic-local` in the examples.
 
 </details>
-
-### For AI agents
-
-Set `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` or `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` in your client. For Claude Code, Codex, Cursor, or Pi, try this setup prompt:
-
-> Read `AGENTS.md`, run `./lunatic-local probe --json`, check my model's memory budget with `info`, and start a local server with `serve`. Verify it with `GET /v1/models`.
 
 ## Guides and reference
 
