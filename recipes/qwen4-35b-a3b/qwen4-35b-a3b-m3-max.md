@@ -23,6 +23,10 @@ batching.
   `--ctx` silently.
 - **Full speculative decoding compatibility:** `--slots N` works with `--no-draft`, `ShadowBurstDrafter` (`BurstEdit`),
   `blk.40` MTP, and `DFlash 2` speculative drafters.
+- **Decode slices (`LUNATIC_DECODE_SLICE=<tokens>`, opt-in, `--slots >= 3`):** a request that has written a slice
+  steps aside for a queued request whose prompt is already cached (`<= 1,024` uncached tokens) and resumes through
+  its pinned history bank, so cached conversations write by turns instead of waiting for each other's whole answer.
+  A request that has not produced a token yet is served after a quarter slice. Unset or `0` leaves scheduling as it was.
 
 ---
 
@@ -112,6 +116,7 @@ Synthetic regressions (no real weights):
 ```bash
 cargo test -p model --test qwen4_q4km interleaved_metal_slots_restore_logits -- --nocapture
 cargo test -p model --test qwen4_q4km qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity -- --nocapture
+cargo test -p model --test qwen4_q4km qwen4_parked_generation_resumes_in_segments_identically_to_one_run -- --nocapture
 ```
 
 ---
@@ -121,6 +126,12 @@ cargo test -p model --test qwen4_q4km qwen4_multislot_branching_periodic_anchors
 - **Sequential execution:** requests still prefill and decode one at a time on a single Metal command stream;
   `--slots N` retains `N` GPU-resident attention banks + up to `3N` recurrent branch/turn anchors rather than
   running continuous multi-sequence batch decode.
+- **Decode slices are turn-taking, not batching:** with `LUNATIC_DECODE_SLICE=16`, total throughput is unchanged;
+  what changes is that every cached request starts and keeps streaming. A paused answer holds one history bank until
+  it resumes, and at most `slots - 2` answers are paused at once (one more request then runs to completion). A
+  request still reading a long uncached prompt is not preempted and nobody steps aside for it or for an image
+  request. Each request still logs one `done` line (preceded by `sliced ... slices=N`), and
+  `LUNATIC_QUEUE_MAX_WAIT_SECS` still promotes a request that has waited too long to start.
 - **Branching & periodic checkpoints:** branches at turn/prompt boundaries hit in `O(1)` (`0` prefix tokens
   re-prefilled); mid-prompt branches snap to the nearest `8,192`-token periodic prefill anchor (`< 8K` delta),
   forking into a separate free/LRU bank without invalidating the parent conversation.

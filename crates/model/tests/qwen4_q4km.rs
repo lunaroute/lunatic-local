@@ -648,6 +648,97 @@ fn qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity() -> Re
 
 /// Eight busy agents must not strip each other's branch anchors: after 4 interleaved rounds each, forking agent 0
 /// back to its round-1 prompt still resumes at (at least) that prompt, with output equal to a cold run.
+/// Decode slices: a generation stopped mid-answer and parked (`park_turn_end`) resumes through the prefix cache as
+/// `prompt + tokens written so far`, and the segments together are the tokens one uninterrupted run writes, even
+/// when enough other prompts run in between to take every unpinned history bank.
+#[test]
+fn qwen4_parked_generation_resumes_in_segments_identically_to_one_run() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.2 >= 32 => g,
+        _ => return Ok(()),
+    };
+    let tmp = std::env::temp_dir().join(format!("lunatic_q4_park_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir(&tmp)?;
+    let g = Gguf::open(&build_single_file_qwen4_q4km(&tmp)?)?;
+    let path = tmp.join("toy.qsc");
+    sidecar::build(&g, &path, 16384)?;
+    let sc = Sidecar::open(&path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    const TOTAL: usize = 24;
+    const SLICE: usize = 6;
+    let prompt: Vec<u32> = (0..140).map(|i| ((i * 17 + 5) % 120) as u32).collect();
+    let other = |k: usize| -> Vec<u32> { (0..90).map(|i| ((i * (29 + 2 * k) + 7 * k + 11) % 120) as u32).collect() };
+
+    // One uninterrupted run on a cold single-slot engine without drafting: the reference.
+    let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 1, None, false, None, 1)?;
+    let mut straight = Vec::new();
+    oracle.generate_stream(&gpu, &prompt, TOTAL, None, &mut |t| {
+        straight.push(t);
+        true
+    })?;
+    assert_eq!(straight.len(), TOTAL);
+
+    for use_mtp in [true, false] {
+        let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, if use_mtp { 8 } else { 1 }, None, use_mtp, None, 4)?;
+        eng.set_prefill_chunk_cap(Some(16));
+        assert!(eng.can_park(), "4 banks: room for the parked answer, the running one and a free bank");
+
+        let mut ids = prompt.clone();
+        let mut written: Vec<u32> = Vec::new();
+        let mut round = 0usize;
+        while written.len() < TOTAL {
+            eng.release_park(&ids);
+            let hit = eng.restore_prefix_or_reset(&gpu, &ids, use_mtp)?;
+            if round > 0 {
+                assert!(hit + 1 >= ids.len(), "segment {round} should resume from the parked point, hit {hit} of {}", ids.len());
+            }
+            let left = TOTAL - written.len();
+            let mut seg: Vec<u32> = Vec::new();
+            let mut sink = |t: u32| {
+                seg.push(t);
+                seg.len() < SLICE.min(left)
+            };
+            if use_mtp {
+                eng.generate_stream_spec(&gpu, Some(&sc), &ids[hit..], left, 1, None, None, &[], &mut sink)?;
+            } else {
+                eng.generate_stream(&gpu, &ids[hit..], left, None, &mut sink)?;
+            }
+            assert_eq!(seg.len(), SLICE.min(left));
+            written.extend_from_slice(&seg);
+            ids.extend_from_slice(&seg);
+            if written.len() == TOTAL {
+                break;
+            }
+            assert!(eng.park_turn_end().is_some(), "segment {round}: the turn-end point should be in a bank");
+            // Four other prompts run to completion before the parked answer resumes: more than the three banks
+            // it does not hold, so an unpinned answer would have been evicted.
+            for k in 0..4 {
+                let p = other(round * 4 + k);
+                let h = eng.restore_prefix_or_reset(&gpu, &p, use_mtp)?;
+                let mut n = 0usize;
+                let mut sink = |_t: u32| {
+                    n += 1;
+                    n < 5
+                };
+                if use_mtp {
+                    eng.generate_stream_spec(&gpu, Some(&sc), &p[h..], 5, 1, None, None, &[], &mut sink)?;
+                } else {
+                    eng.generate_stream(&gpu, &p[h..], 5, None, &mut sink)?;
+                }
+            }
+            round += 1;
+        }
+        assert_eq!(written, straight, "segments (mtp={use_mtp}) differ from one uninterrupted run");
+        // Every pin was released by the resume: all four banks can be parked against again.
+        eng.release_park(&ids);
+        assert!(eng.can_park());
+    }
+    Ok(())
+}
+
 #[test]
 fn qwen4_eight_agents_keep_branch_anchors_through_interleaved_rounds() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
