@@ -2,9 +2,12 @@
 
 Run Meta Muse Glimmer 1.5 30B (`muse-glimmer`, 30B dense, SWA-2048 + Global NoPE + DFlash-2) on:
 
-- **1× RTX 5060 Ti 16GB (`TP=1`)**: low-bit GGUF (`IQ2_XS` / `Q3_K_XL`) via the generic `GlimmerCuda` `.qsc` engine, optionally with the Q4_K_M DFlash-2 drafter.
-- **2× RTX 5060 Ti 16GB (`TP=2`, PCIe, zero NVLink / NCCL / cuBLAS)**: official Meta **`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`** via `TpNGlimmer` (FP16 KV). Mixed K-quant **`UD-Q5_K_M`** also works at TP=2 (12.15 / 9.10 GiB/card) via the generic `.qsc` fallback, but is slower than tiled Q4_K.
-- NVFP4 does **not** fit 1× 16 GiB (15.24 GiB weights + 1.75 GiB DFlash-2 + scratch/KV > usable VRAM). NVFP4 `TP=2` is single-GPU only (the generic `TpNGlimmer` path rejects NVFP4); Q4_K + DFlash-2 is the recommended 2×16 GiB path.
+- **1× RTX 5060 Ti 16GB (`TP=1`)**: low-bit GGUF (`IQ2_XS` / `Q3_K_XL`) via `GlimmerCuda`, accelerated by 4-CTA/SM `BM=8/16, BN=64` `IMMA32` verify tiles (`_m8_tc`/`_m16_tc`) and `64×128` short-prefill tiles (`71.2–71.5 tok/s` DFlash-2 on `UD-IQ2_XS`).
+- **2× RTX 5060 Ti 16GB (`TP=2`, PCIe, zero NVLink / NCCL / cuBLAS)**:
+  - **Official Meta `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`** via `TpNGlimmer` (`64×128` compact Q4_K prefill + 102,400-row DFlash-2 best-first tree verify: **`1,707.3 tok/s` `pp512`, `55.1 ms` 40-tok TTFT, `302.5–303.5 tok/s` decode**).
+  - **Official QAT `Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`** via native Blackwell `GlimmerCuda` `TP=2` (`W4A4` `OMMA.SF.16864` FFN + `W4A16` Attention + FP16 KV + 16-node DFlash-2 tree verify: **`2,504.6 tok/s` `pp512` (`2,037 tok/s @ 32K`), `204.3 tok/s` prose/code decode, `760.0 tok/s` Burst/code continuation**, `10.72 / 7.71 GiB` VRAM, `16/16` exact `--gpu-parity`).
+  - Mixed K-quant **`UD-Q5_K_M`** also runs at `TP=2` (`12.15 / 9.10 GiB/card`).
+- NVFP4 does **not** fit 1× 16 GiB (`15.24 GiB` weights + `1.75 GiB` DFlash-2 > 16 GiB), so use `TP=2` for `NVFP4` / `Q4_K` and `TP=1` `UD-IQ2_XS` for single-card 16 GiB.
 
 Verified on `2× NVIDIA GeForce RTX 5060 Ti 16GB` (`16,311 MiB` each, `sm_120a`, 36 SMs, 32 MiB L2, 448 GB/s GDDR7/card, driver `615.71.09`, CUDA `13.2`), cross-socket PCIe x8 (`HostMappedPush`).
 
@@ -18,10 +21,15 @@ CUDA_ARCHS=sm_120a,sm_86 cargo build --release --locked --no-default-features --
 ## 2. Download Models
 
 ```bash
-# 2× 16 GiB TP=2 (official Meta Q4_K + DFlash-2)
+# 2× 16 GiB TP=2 (official Meta Q4_K + DFlash-2: fastest prose/code decode)
 hf download meta-models/Muse-Glimmer-1.5-30B-GGUF \
   Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --local-dir models/glimmer-q4k
+
+# 2× 16 GiB TP=2 (QAT Blackwell NVFP4 + NVFP4 DFlash-2: fastest prefill & BurstEdit)
+hf download unsloth/Muse-Glimmer-1.5-30B-GGUF \
+  Muse-Glimmer-1.5-30B-NVFP4.gguf dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf \
+  --local-dir models/glimmer-nvfp4
 
 # 1× 16 GiB TP=1 (unsloth low-bit + compatible Q4_K_M DFlash-2)
 hf download unsloth/Muse-Glimmer-1.5-30B-GGUF \
@@ -40,9 +48,14 @@ The first load builds a sibling `.qsc` sidecar (`~1–3 min` for these sizes); k
   --draft models/glimmer-iq/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
   --host 127.0.0.1 --port 8080 --ctx 8192 --tp 1 --devices 0
 
-# 2× RTX 5060 Ti 16GB PCIe: Q4_K + DFlash-2 TP=2 (11.5 / 7.4 GiB VRAM @ ctx 8192)
+# 2× RTX 5060 Ti 16GB PCIe: Q4_K + DFlash-2 TP=2 (11.7 / 7.4 GiB VRAM @ ctx 8192)
 ./target/release/lunatic-local serve models/glimmer-q4k/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --draft models/glimmer-q4k/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --host 127.0.0.1 --port 8080 --ctx 8192 --tp 2 --devices 0,1
+
+# 2× RTX 5060 Ti 16GB PCIe: NVFP4 + NVFP4 DFlash-2 TP=2 (10.7 / 7.7 GiB VRAM @ ctx 8192)
+./target/release/lunatic-local serve models/glimmer-nvfp4/Muse-Glimmer-1.5-30B-NVFP4.gguf \
+  --draft models/glimmer-nvfp4/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf \
   --host 127.0.0.1 --port 8080 --ctx 8192 --tp 2 --devices 0,1
 ```
 
@@ -50,9 +63,10 @@ The first load builds a sibling `.qsc` sidecar (`~1–3 min` for these sizes); k
 
 | Config | Checkpoint | `pp512` (t/s) | Plain `M=1` (t/s) | DFlash-2 (t/s) | VRAM (GiB) |
 |---|---|---:|---:|---:|---|
-| **1× RTX 5060 Ti** | `UD-IQ2_XS` | 1,068.3 | 33.2 | **51.3** (`7.10 tok/rnd`) | 11.51 (plain) / 13.74 (draft) |
+| **1× RTX 5060 Ti** | `UD-IQ2_XS` | 1,068.3 (`640.4` @ 93t) | 33.2 | **71.2–71.5** (`6.31 tok/rnd`) | 11.51 (plain) / 13.75 (draft) |
 | **1× RTX 5060 Ti** | `UD-Q3_K_XL` | 1,156.4 | 28.0* | — | 13.82 (plain) |
-| **2× RTX 5060 Ti TP=2** | `INT4-Q4_K` | **1,349.3** | 52.6 | **256.6** (`8.68 tok/rnd`) | 7.37 / 7.37 (plain) · 11.48 / 7.37 (draft) |
+| **2× RTX 5060 Ti TP=2** | `INT4-Q4_K` | **1,707.3** (`726.1` @ 40t) | 50.1–52.6 | **302.5–303.5** (`9.29 tok/rnd`) | 7.37 / 7.37 (plain) · 11.74 / 7.37 (draft) |
+| **2× RTX 5060 Ti TP=2** | `NVFP4` | **2,504.6** (`2,037.3` @ 32K) | 45.4 | **204.3** prose/code (`7.20 tok/rnd`) · **760.0** burst | 7.74 / 7.71 (plain) · 10.72 / 7.71 (draft) |
 | **2× RTX 5060 Ti TP=2** | `UD-Q5_K_M` (mixed K-quant) | — | — | 134.4 (`7.88 tok/rnd`) | 12.15 / 9.10 (draft) |
 
 \* 7-token generation sample on the default prompt; use IQ2_XS + DFlash-2 for interactive 1×16 GiB decode.
@@ -74,9 +88,15 @@ Direct benchmark commands:
 ./target/release/perf_glimmer --model models/glimmer-q4k/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --dflash models/glimmer-q4k/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --tp 2 --devices 0,1 --ctx 8192 --chunk 512 --n-gen 512
+# 2×16 GiB TP=2 (NVFP4 + NVFP4 DFlash-2)
+./target/release/perf_glimmer --model models/glimmer-nvfp4/Muse-Glimmer-1.5-30B-NVFP4.gguf \
+  --tp 2 --devices 0,1 --ctx 8192 --chunk 512 --no-draft --gpu-parity
+./target/release/perf_glimmer --model models/glimmer-nvfp4/Muse-Glimmer-1.5-30B-NVFP4.gguf \
+  --dflash models/glimmer-nvfp4/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf \
+  --tp 2 --devices 0,1 --ctx 36864 --chunk 512 --n-gen 128 --context-sweep 128,512,2048,8192,32768
 ```
 
 Notes:
-- **2× TP=2:** `--bench-verify` measured verify block-16 at `24.70 ms/step` and `M=1` at `19.0 ms/tok` (`52.6 tok/s`); `--gpu-parity` reported `15/16` exact argmax matches for TP=2 (multi-GPU floating-point reduction differences), while `--no-draft` and DFlash greedy runs are repeatable. On `1×`, `UD-IQ2_XS` plain decode reaches ~85% of the 448 GB/s GDDR7 ceiling.
+- **2× TP=2 (`Q4_K` vs `NVFP4`):** `Q4_K` uses compact 4-byte Q4_K tiles + 102,400-row best-first tree verification for the highest single-stream prose/code decode (`302.5–303.5 tok/s`, `24.52 ms` `verify_block16`, `55.1 ms` 40-token TTFT). `NVFP4` uses Blackwell `W4A4` `OMMA.SF.16864` Tensor Cores on FFN + `W4A16` on Attention + Copy-Engine FP8 DMA prefill for `+46.7%` faster prefill (`2,504.6 tok/s`, `2,037.3 tok/s @ 32K`), `16/16` exact `--gpu-parity`, `204.3 tok/s` 16-node tree decode, and up to `760.0 tok/s` Burst/code continuation.
+- **1× TP=1 (`UD-IQ2_XS`):** 4-CTA/SM `BM=8/16, BN=64` `IMMA32` verify tiles (`_m8_tc`/`_m16_tc`) eliminate 87.5% M-padding on `IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/Q2_K/Q3_K/Q6_K`, lifting DFlash-2 decode from `51.3 -> 71.5 tok/s` (`+39.5%`), while `64×128` short-prefill tiles speed up short chat turns by `+16.1%`.
 - Low-bit checkpoints can store `token_embd.weight` with trailing singleton GGUF dims (`[H, V, 1, 1]`); `GlimmerCuda` and `GlimmerDFlash2Cuda` accept these.
-- `--kv-q8` forces Q8_0 global KV on 2× TP=2 only if you also drop `--draft`/use Q4_K? TP=2 requires FP16 KV (`LUNATIC_GLIMMER_KV_Q8` is not supported with the Q4_K TP engine).
