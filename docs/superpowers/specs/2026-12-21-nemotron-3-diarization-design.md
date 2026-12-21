@@ -127,6 +127,20 @@ optimisation is part of the deliverable.
 - **Machine:** M4 Max, 64 GB, 51.8 GiB Metal budget, shared with Qwen4 on lunatic-local
   (28.5 GiB). The diariser's weights are about 200 MB at f16.
 
+- **Validation spike** (2026-12-21, the Transformers model run on the four talks, the
+  memo and 6 AMI meetings; report kept outside the repo, tooling in `tools/diar_reference/`).
+  "Spike A1" and so on below refer to its measurements:
+  - A1, speaker identity over 44–103 minute files: held (word agreement with AssemblyAI
+    98.89–99.79%, constant speaker mapping).
+  - A2, f16 run free against f32: at least 98.90% frame agreement on all 11 files; q8_0
+    weights failed one.
+  - A3, per-step error with the reference's cache fed in: f16 at most 0.0181; q8_0 0.107.
+  - A5, AMI accuracy: 8.46% DER pooled over 6 of 16 test meetings.
+  - A6, Cohere word timing at speaker changes: median 110–200 ms, p90 312–522 ms per
+    meeting, no early or late bias.
+  - A7, single speaker: the memo and the 62-minute talk each gave exactly one speaker.
+  - A17, reference speed: 1,064× real time (PyTorch f16, Apple GPU).
+
 ## Approaches considered
 
 **Model.** Nemotron-3-Diarization vs Streaming Sortformer 4spk-v2 vs pyannote community-1
@@ -149,12 +163,18 @@ description of the speech engines; this choice replaces it.
 ### Engine (`lunatic-asr`, `crates/model`)
 
 - `Nemotron3DiarConfig` parses `config.json` (`model_type` "nemotron3_diarization"). The
-  safetensors loader reads the 417 tensors, converts them to f16 (default) or q8_0 for the
-  matrix weights (`--quant`, as the ASR engines do), and keeps the norms, biases,
-  `silence_embeds` and head in f32 where precision needs it. The model directory is
+  safetensors loader reads the 417 tensors, converts the matrix weights to f16 (about 200 MB), and keeps the norms, biases,
+  `silence_embeds` and head in f32. There is no q8_0 option: with q8_0-rounded weights,
+  one of the 11 spike files split its host across two speakers from minute 39.5 (spike
+  A2), and per-step error reached 0.107 against a 0.05 bound (spike A3). Activations are
+  f16 (largest measured 1,151, well inside f16's range), but LayerNorm sums in f32:
+  squares over 512 channels reach about 6.8e8 (estimated from that activation). The model directory is
   detected by `model_type`, as the ASR checkpoints are.
 - Frontend: `MelFrontend::extract_raw`, if the reference check (below) shows it matches
   `NemotronAsrStreamingFeatureExtractor` on the same audio. Otherwise a variant is added.
+  The mel is computed one chunk at a time (with the window overlap a centred STFT needs),
+  not for the whole file: the Python reference peaks at 7.8–8.2 GB on a 100-minute file,
+  and 6.2 GB of that is its whole-file feature extraction (spike A17).
 - GPU encoder: one step per chunk over a sequence of at most 264 + 40 + 340 + 40 = 684
   frames. It runs the embedding projection, the 31 layers and the head in one recorded
   command buffer per step, if the GPU layer allows. Kernels from the existing ASR shaders
@@ -171,9 +191,13 @@ description of the speech engines; this choice replaces it.
   the indices the CPU picks.
 - Output: `DiarResult { frame_s: 0.01, probs: Vec<[f32; 8]>, segments: Vec<Segment
   { speaker, start, end }> , timing }`. Segments use the reference post-processing
-  (`extract_speaker_dict`, threshold 0.5). Unused speaker slots are dropped and the rest
-  are renumbered 0..n in order of first appearance.
-- Public API: `lunatic_asr::Diarizer::load(dir, device, fmt)` and
+  (`extract_speaker_dict`, threshold 0.5). Slots with under 5 s of speech in the whole
+  file are then dropped (`--min-speaker-s`, default 5). In the spike, multi-speaker files
+  produced spurious slots of at most 3.5 s (2 of 11 files) and the smallest real speaker
+  had 8.2 s; dropping them moved pooled AMI DER from 8.46% to 8.44%. Two cases are thin
+  evidence, so 5 s is a starting value. The remaining slots are lettered A, B, … in order
+  of first appearance.
+- Public API: `lunatic_asr::Diarizer::load(dir, device)` and
   `Diarizer::diarize(&mut self, pcm_16k: &[f32]) -> Result<DiarResult>`.
 
 ### Words to speakers
@@ -183,6 +207,11 @@ description of the speech engines; this choice replaces it.
   threshold in its span takes the nearest speech segment's speaker within 0.5 s, otherwise
   none.
 - Speaker turns are consecutive words with the same speaker.
+- Measured with this rule (spike A1, A6): Cohere's word starts fall a median 110–200 ms
+  from the reference speaker change, p90 312–522 ms, with no bias either way, and word
+  agreement with AssemblyAI is 98.89–99.79%. Some Cohere words stretch across pauses (up
+  to 27.5 s); summing probability over the span still picks the right speaker in the
+  spike, so the rule stays as is.
 - This needs real word times, so it is decided by model family before any work starts:
   Cohere and Nemotron ASR qualify, Whisper does not (its word times are estimated). A
   diarised request to a Whisper server gets HTTP 400 saying why, and the CLI exits with
@@ -192,8 +221,8 @@ description of the speech engines; this choice replaces it.
 
 ### CLI and server
 
-- `lunatic-local diarize <diar_dir> <audio> [--format rttm|json] [--quant f16|q8_0]
-  [--threshold 0.5]`. It decodes audio the same way `transcribe` does, prints timing to
+- `lunatic-local diarize <diar_dir> <audio> [--format rttm|json]
+  [--threshold 0.5] [--min-speaker-s 5]`. It decodes audio the same way `transcribe` does, prints timing to
   stderr, and writes RTTM (`SPEAKER <file> 1 <start> <dur> <NA> <NA> spk<N> <NA> <NA>`) or
   JSON.
 - `lunatic-local transcribe <asr_dir> --diarizer <diar_dir> <audio>`: the transcript with
@@ -236,25 +265,31 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
    - **Per step, teacher-forced.** The dump saves each step's inputs (cache and FIFO
      contents, kept indices) and outputs. The Rust run is fed the reference's cache and
      FIFO at every step. Its 10 ms probabilities must be within 0.02 of the reference
-     everywhere at f16, and within 0.05 at q8_0. The mel must be within 1e-4.
+     everywhere. PyTorch's own f16 on Apple's GPU measured 0.0154–0.0181 against f32
+     (spike A3), so the bound is achievable but tight. The mel must be within 1e-4.
    - **Speaker cache.** A CPU unit test replays the reference's step probabilities
      through the Rust compression and must keep the same frames, since the inputs are
      identical. Where scores tie exactly (saturated probabilities score exactly ln 2), any
      selection with the same multiset of scores counts as a match, because the reference's
      `torch.topk(sorted=False)` does not define an order among ties.
    - **End to end, free-running.** On the clips that never compress (10 s, silence), the
-     same 0.02/0.05 bounds hold. On the 2-minute and AMI clips, frames are binarised at
+     same 0.02 bound holds. On the 2-minute and AMI clips, frames are binarised at
      0.5 and speakers mapped to the reference's by best match. At least 98% of speech
-     frames must agree, and DER against the reference labels must be under 2%.
-   The venv and the dump script live in `tools/diar_reference/`. The dumped arrays are
-   not committed.
+     frames must agree, and DER against the reference labels must be under 2%. PyTorch
+     f16 against f32 measured at least 98.90% and at most 0.98% on all 11 spike files
+     (spike A2).
+   The reference tooling is in `tools/diar_reference/` (commit `571f8a5`):
+   `run_reference.py` (runs the model; f32/f16, CPU or Apple GPU; per-step dumps for
+   teacher-forcing), `segments.py`, `score.py` and `compare_words.py`. The venv and the
+   dumped arrays are not committed.
 2. **Accuracy.** Score DER (0 s collar, overlap included) on the AMI Mix-Headset test set
    with the forced-alignment references from `nttcslab-sp/diar-forced-alignment`. The
    scorer is `pyannote.metrics` in the same venv. The gate is fidelity: on the same files
    and scorer, the port's DER is within 0.5 points of the Transformers model's. The card's
-   9.25% is reported next to both, not gated on. If Transformers lands more than 1.5 points
-   from 9.25%, the scoring setup gets one attempt at matching NVIDIA's (their UEM and
-   meeting list), and the outcome is recorded as is (Claude's call).
+   9.25% is reported next to both, not gated on. The Transformers model measured 8.46%
+   pooled on 6 of the 16 test meetings (spike A5). The audio comes from the Hugging Face
+   copy of the AMI test set (`diarizers-community/ami`, `ihm` = Mix-Headset, CC-BY-4.0),
+   because the Edinburgh mirror's audio path returned HTTP 503.
 3. **Nat's recordings.** The references are AssemblyAI's speaker turns, already stored
    by `ytx` in `~/Obsidian/Wiki/raw/`. Nothing is re-sent to AssemblyAI. The audio is
    downloaded again from the YouTube link in each file. The episodes are:
@@ -265,7 +300,11 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
 
    Each is transcribed with Cohere and diarised. The local words are aligned to
    AssemblyAI's words by text, then speakers are mapped by best match. The score is the
-   share of aligned words with the same speaker. Two files must come back as one
+   share of aligned words with the same speaker, overall and per 10-minute window. The
+   Transformers model measured 99.79% (Lisp), 98.89% (Agentics) and 99.19% (Distributed
+   Databases, where AssemblyAI labels the host as two speakers, B and C, so B and C
+   both map to the host), with every window at least 98.5% and no change of mapping
+   within a file (spike A1). The port must stay within 0.5 points of these. Two files must come back as one
    speaker: `~/Source/local-inference/nat-reference.wav` (Nat's voice memo, 31 s) and one
    long single-speaker talk that `ytx` transcribed without speaker labels.
 4. **Server.** A live test sends a two-speaker clip to `serve --diarizer` and checks that
@@ -273,23 +312,26 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
    `diarize` must give the same output as today's, with the per-run timing fields in
    `usage` masked out. A Whisper server must refuse a
    diarised request with 400.
-5. **Long audio.** A 60+ minute file finishes and returns output covering the whole
-   file. Memory grows with length (whole-file mel, embeddings and probabilities, roughly
-   300 MB per hour by estimate); the test records peak memory for a 100-minute file.
+5. **Long audio.** A 100-minute file finishes and returns output covering the whole
+   file. With the mel computed per chunk, what grows with length is the embeddings and
+   probabilities, roughly 60–100 MB per hour by estimate; the test records peak memory
+   for the 100-minute file and fails above 1 GB.
 
 ### Performance
 
-- Baseline: `perf_diar` on a 60-minute file, with and without Qwen4 loaded, at f16 and
-  q8_0. Cohere Transcribe Full on the same file is the yardstick, since diarising must not
-  cost more than the transcription it labels. The Transformers model on MPS is a second
-  point of comparison.
+- Measured yardsticks on the 99.7-minute Lisp episode (spike A17):
+  - PyTorch on Apple's GPU, f16: 5.63 s (1,064× real time); f32: 6.64 s (901×); CPU f32:
+    27.3 s (219×).
+  - Cohere Transcribe Full on lunatic-local Metal, same file: 79.7 s (75× real time), so
+    the diariser costs about 7% of transcription even in Python.
+- Baseline: `perf_diar` on the same file, with and without Qwen4 loaded.
 - Tuning loop: profile → port the top kernel to native Metal (or fuse kernels, or cut
   readbacks) → re-run parity → re-measure → keep only if faster. Likely candidates are
   attention over 684 frames, the GEMMs, and fused LayerNorm/GELU/residual. Each kept change
   records its before/after in the run log.
-- Done: no remaining candidate is worth more than about 5% of diarisation time, or
-  diarisation runs at under 10% of Cohere Full's time on the same file, whichever comes
-  first.
+- Done: the port is faster than PyTorch f16 on Apple's GPU on the same file (under
+  5.63 s per 100 minutes), and no profiled candidate remains worth more than about 5% of
+  diarisation time.
 
 ### Documentation and contribution
 
@@ -302,17 +344,17 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
 
 ### Downloads
 
-Approving this design approves these downloads:
+Downloads used by the work:
 
 - `nvidia/nemotron-3-diarization`: `config.json`, `model.safetensors` (397 MB) and the
   preprocessor config, from Hugging Face, into `~/Models/asr/nemotron-3-diarization/`.
-- Python packages for the reference venv: `torch`, Transformers from source,
-  `pyannote.metrics`.
-- AMI Mix-Headset test-set audio from the University of Edinburgh AMI corpus site
-  (about 1 GB, estimated), plus the forced-alignment RTTMs from
-  `nttcslab-sp/diar-forced-alignment` on GitHub.
-- The audio of the four YouTube talks above, through `yt-dlp` as `ytx` does (about
-  50-100 MB each).
+- `CohereLabs/cohere-transcribe-2.0` (4.3 GB) into `~/Models/asr/cohere-transcribe-2.0/`.
+- Python packages for the reference venv (Python 3.13): torch 2.16.0, transformers
+  5.27.1, numpy, safetensors, soundfile, pyannote.metrics, pyarrow (968 MB installed).
+- One shard of the AMI test set from `diarizers-community/ami` (295 MB, 6 meetings), plus
+  the forced-alignment RTTMs from `nttcslab-sp/diar-forced-alignment` on GitHub.
+- The audio of the four YouTube talks above, through `yt-dlp` (593 MB as 16 kHz WAV).
+All of these were downloaded for the validation spike on 2026-12-21 with Nat's approval.
 
 ## Left to the builder
 
