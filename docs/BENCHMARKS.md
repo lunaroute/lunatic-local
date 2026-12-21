@@ -700,6 +700,8 @@ On a `36.3 GiB` `DEVICE_LOCAL` UMA heap, `lunatic-local` holds up to **53 simult
 
 Use `lunatic-local catalog --hardware intel-arc --type asr` for the static checkpoint and preset list. `lunatic-local probe --type asr --json` checks this machine, not the contents of `models/`. Catalog sizes are approximate weights; probe estimates include runtime overhead, not current free RAM. `--all` includes oversized presets, not unsupported hardware. Both report `supports_translate` separately for each checkpoint. See the [Arc B390 recipe](../recipes/asr-arc-b390.md) for all five checkpoint IDs, HTTP examples and streaming results.
 
+**B390 direct inference, `18d09c8` → `e0fc536`:** In the [five-checkpoint sweep](../recipes/asr-arc-b390.md#b390-sweep), warm CLI Q4_1 latency fell 5.0% for Cohere Nano, 3.3% for Nemotron ASR and 4.5% for Whisper Large v3. No claim for Full or Turbo. Both Whisper streams previously dropped reference words; the corrected streams matched with and without pending tail audio. These are distinct from the earlier HTTP measurements below.
+
 **Arc B390, Q4_1:** [11 s English sample](https://github.com/ggml-org/whisper.cpp/blob/master/samples/jfk.wav), one server at a time. Load times are engine logs for initial packing vs `.asrc` reuse, not cold disk timings. HTTP is median loopback latency of five sequential multipart requests after one warmup (`file=jfk.wav`, `language=en`). All five matched the reference words ignoring case and punctuation. This is a short-clip check, not a corpus WER or streaming latency benchmark.
 
 | Checkpoint | GPU MiB | First / cached load (ms) | Warm HTTP (ms) | Audio seconds per second |
