@@ -56,6 +56,10 @@ name = "perf_nemotron"
 path = "src/bin/perf_nemotron.rs"
 
 [[bin]]
+name = "perf_hy"
+path = "src/bin/perf_hy.rs"
+
+[[bin]]
 name = "perf_qwen35"
 path = "src/bin/perf_qwen35.rs"
 

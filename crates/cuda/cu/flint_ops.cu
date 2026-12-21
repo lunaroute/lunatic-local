@@ -877,6 +877,161 @@ LF_KERNEL(fl_attn_reduce_sink_q8, FlintAttnArgs) {
     lf_pdl_launch();
 }
 
+
+// 5b. Hy-MT3 (`hunyuan-dense`) single-pass fused residual-add + RMSNorm + `Q8_1_16` quantize.
+// One CTA per row, 8 contiguous elements per thread (`dim == blockDim.x * 8`, dim % 32 == 0):
+// loads `h` and `sub_in` once into registers, writes `h`, and derives bf16 + `Q8_1_16`
+// (`32`-element amax per 4 threads, `16`-element sum per 2 threads) with no second global read.
+// `grid = [M, 1, 1], block = [dim / 8, 1, 1]`.
+LF_KERNEL(hy_res_add_rmsnorm_q8, FlintElemArgs) {
+    lf_pdl_wait();
+    __shared__ float sm[32];
+    int m = (int)blockIdx.x;
+    if (m >= a.m || a.dim <= 0) { lf_pdl_launch(); return; }
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int n_warps = (int)blockDim.x >> 5;
+    int n = a.dim;
+    int64_t base = (int64_t)m * n;
+    int off = tid * 8;
+    bool sub_bf16 = (a.flags & 1) != 0;
+    bool skip_add = (a.flags & 2) != 0 || a.sub_in == nullptr;
+
+    float4 h0 = *(const float4*)(a.h + base + off);
+    float4 h1 = *(const float4*)(a.h + base + off + 4);
+    if (!skip_add) {
+        if (!sub_bf16) {
+            const float4* s4 = (const float4*)(((const float*)a.sub_in) + base + off);
+            float4 s0 = __ldg(s4);
+            float4 s1 = __ldg(s4 + 1);
+            h0.x += s0.x; h0.y += s0.y; h0.z += s0.z; h0.w += s0.w;
+            h1.x += s1.x; h1.y += s1.y; h1.z += s1.z; h1.w += s1.w;
+        } else {
+            const uint2* sb = (const uint2*)(((const bf16_t*)a.sub_in) + base + off);
+            uint2 u0 = __ldg(sb);
+            uint2 u1 = __ldg(sb + 1);
+            const bf16_t* bp0 = (const bf16_t*)&u0;
+            const bf16_t* bp1 = (const bf16_t*)&u1;
+            h0.x += lf_bf(bp0[0]); h0.y += lf_bf(bp0[1]); h0.z += lf_bf(bp0[2]); h0.w += lf_bf(bp0[3]);
+            h1.x += lf_bf(bp1[0]); h1.y += lf_bf(bp1[1]); h1.z += lf_bf(bp1[2]); h1.w += lf_bf(bp1[3]);
+        }
+        *(float4*)(a.h + base + off) = h0;
+        *(float4*)(a.h + base + off + 4) = h1;
+    }
+
+    // Issue the `norm_w` loads before the reduction barrier so their latency overlaps the warp sums.
+    if (a.norm_w == nullptr) { lf_pdl_launch(); return; }
+    float4 w0 = __ldg((const float4*)(a.norm_w + off));
+    float4 w1 = __ldg((const float4*)(a.norm_w + off + 4));
+
+    float ss = 0.f;
+    ss = fmaf(h0.x, h0.x, fmaf(h0.y, h0.y, fmaf(h0.z, h0.z, fmaf(h0.w, h0.w, ss))));
+    ss = fmaf(h1.x, h1.x, fmaf(h1.y, h1.y, fmaf(h1.z, h1.z, fmaf(h1.w, h1.w, ss))));
+    ss = lf_warp_sum(ss);
+    if (lane == 0) sm[wid] = ss;
+    __syncthreads();
+    float tot = (lane < n_warps) ? sm[lane] : 0.f;
+    float sc = rsqrtf(lf_warp_sum(tot) / (float)n + a.eps);
+    float y[8] = {
+        h0.x * sc * w0.x, h0.y * sc * w0.y, h0.z * sc * w0.z, h0.w * sc * w0.w,
+        h1.x * sc * w1.x, h1.y * sc * w1.y, h1.z * sc * w1.z, h1.w * sc * w1.w,
+    };
+    bf16_t b[8];
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        b[i] = lf_tobf(y[i]);
+        v[i] = lf_bf(b[i]);
+    }
+    if (a.out_bf16) {
+        uint4 p;
+        p.x = (uint32_t)__bfloat16_as_ushort(b[0]) | ((uint32_t)__bfloat16_as_ushort(b[1]) << 16);
+        p.y = (uint32_t)__bfloat16_as_ushort(b[2]) | ((uint32_t)__bfloat16_as_ushort(b[3]) << 16);
+        p.z = (uint32_t)__bfloat16_as_ushort(b[4]) | ((uint32_t)__bfloat16_as_ushort(b[5]) << 16);
+        p.w = (uint32_t)__bfloat16_as_ushort(b[6]) | ((uint32_t)__bfloat16_as_ushort(b[7]) << 16);
+        *(uint4*)(a.out_bf16 + base + off) = p;
+    }
+    if (!a.out_q8 || !a.out_ds) { lf_pdl_launch(); return; }
+
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    float d = amax / 127.f;
+    float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
+    int q[8];
+    int s16 = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        q[i] = max(-127, min(127, __float2int_rn(v[i] * inv)));
+        s16 += q[i];
+    }
+    s16 += __shfl_xor_sync(0xffffffffu, s16, 1);
+    uint32_t p0 = ((uint32_t)(uint8_t)q[0]) | ((uint32_t)(uint8_t)q[1] << 8)
+                | ((uint32_t)(uint8_t)q[2] << 16) | ((uint32_t)(uint8_t)q[3] << 24);
+    uint32_t p1 = ((uint32_t)(uint8_t)q[4]) | ((uint32_t)(uint8_t)q[5] << 8)
+                | ((uint32_t)(uint8_t)q[6] << 16) | ((uint32_t)(uint8_t)q[7] << 24);
+    *(uint2*)(a.out_q8 + base + off) = make_uint2(p0, p1);
+    if ((tid & 1) == 0) {
+        int64_t ds16 = (int64_t)m * (n >> 4) + (tid >> 1);
+        a.out_ds[ds16] = make_float2(d, d * (float)s16);
+    }
+    lf_pdl_launch();
+}
+
+// 5c. Hy-MT3 split-parallel Split-K attention reduce: `grid = [n_head * 4, M, 1], block = [128, 1, 1]`
+// (4 groups x 32-dim chunk). Block `(h, chunk)` owns 32 dims of head h; each of its 4 warps merges
+// 1/4 of the partials, then combines in shared memory and writes bf16 + `Q8_1_16` for that 32-dim block.
+LF_KERNEL(hy_attn_reduce_sink_q8, FlintAttnArgs) {
+    lf_pdl_wait();
+    __shared__ float2 s_ml[64];
+    __shared__ float s_o[4][32];
+    __shared__ float s_l[4];
+    int h = (int)blockIdx.x >> 2;
+    int chunk = (int)blockIdx.x & 3;
+    int m = (int)blockIdx.y;
+    int split_k = a.split_k_and_flags & 0xFFFF;
+    if (h >= a.n_head || m >= a.m || split_k <= 0 || split_k > 64) { lf_pdl_launch(); return; }
+
+    int tid = (int)threadIdx.x;
+    if (tid < split_k) s_ml[tid] = a.part_ml[((int64_t)m * split_k + tid) * a.n_head + h];
+    __syncthreads();
+
+    float sink = a.sinks[h];
+    float m_tot = sink;
+    for (int sk = 0; sk < split_k; ++sk) {
+        float2 ml = s_ml[sk];
+        if (ml.y > 0.f) m_tot = fmaxf(m_tot, ml.x);
+    }
+    int grp = tid >> 5;
+    int lane = tid & 31;
+    int dim = chunk * 32 + lane;
+    float o = 0.f;
+    float l = 0.f;
+    for (int sk = grp; sk < split_k; sk += 4) {
+        float2 ml = s_ml[sk];
+        if (ml.y > 0.f) {
+            float w = expf(ml.x - m_tot);
+            l += ml.y * w;
+            o += a.part_o[(((int64_t)m * split_k + sk) * a.n_head + h) * 128 + dim] * w;
+        }
+    }
+    s_o[grp][lane] = o;
+    if (lane == 0) s_l[grp] = l;
+    __syncthreads();
+    if (grp == 0) {
+        float o_tot = s_o[0][lane] + s_o[1][lane] + s_o[2][lane] + s_o[3][lane];
+        float l_tot = expf(sink - m_tot) + s_l[0] + s_l[1] + s_l[2] + s_l[3];
+        float out_v = o_tot / l_tot;
+        int64_t h_off = ((int64_t)m * a.n_head + h) * 128;
+        fl_warp_store_bf16_q8(out_v, h_off + chunk * 32, ((int64_t)m * a.n_head + h) * 8 + chunk * 2, a.out_bf16, a.out_q8, a.out_ds);
+    }
+    lf_pdl_launch();
+}
+
 // 6a. Single-CTA 256-expert Sigmoid / Softmax top-K router + `expert_offsets` & `dst2src` (optimal for `M <= 8`).
 // `grid = [1, 1, 1], block = [256, 1, 1]`.
 LF_KERNEL(fl_router_topk, FlintMoeArgs) {

@@ -319,6 +319,7 @@ fn qwen38_flash_next_kernels_exact_shapes_parity() -> Result<()> {
             q6kp_lo2_off: 0,
             q4kp_lo2_off: 0,
             nvfp4_rep_sm120: false,
+            q8p_hi4: None,
         };
         let x_f32 = gen_f32(m * inter, 999 + inter as u64, 0.5);
         let x_bf16: Vec<u16> = x_f32.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();

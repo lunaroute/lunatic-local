@@ -1408,13 +1408,17 @@ mod tests {
         assert_eq!(hy.len(), 2);
         assert!(hy.iter().all(|e| {
             e.status.runnable()
-                && e.quant.hardware_ids == ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc"]
+                && e.quant
+                    .hardware_ids
+                    .contains(&"apple-silicon")
+                && e.quant.hardware_ids.contains(&"intel-arc")
+                && e.quant.hardware_ids.contains(&"nvidia-ampere")
         }));
         let cuda_host = mock_cuda_pair("Ampere", 24.0, (8, 6), "nvidia-ampere", 1);
         let cuda_entries = evaluate_fit(&cuda_host, &ProbeOptions::default());
         assert!(
-            !cuda_entries.iter().any(|e| e.model.arch == "hunyuan-dense"),
-            "Hy-MT3 has no CUDA backend and must not be advertised as runnable on CUDA"
+            cuda_entries.iter().any(|e| e.model.arch == "hunyuan-dense" && e.status.runnable()),
+            "Hy-MT3 CUDA engine must be advertised as runnable on Ampere"
         );
         assert!(entries.iter().any(|e| e.model.id == "flint-v1.1" && e.quant.name == "IQ4_XS" && e.status.runnable()));
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Asr && e.status.runnable()));
