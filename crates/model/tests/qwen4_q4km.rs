@@ -3704,6 +3704,7 @@ fn qwen4_verify_reuses_only_live_logit_rows() -> Result<()> {
     let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
     let cfg = Qwen4Config::from_gguf(&g)?;
     let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 256, 8, None, true)?;
+    let exact = std::env::var("QWEN4_EXACT_VERIFY").as_deref() == Ok("1");
     let mut logits = Vec::new();
     for n in [8, 3, 2, 1] {
         let tokens: Vec<_> = (0..n as u32).map(|i| i + n as u32).collect();
@@ -3712,10 +3713,16 @@ fn qwen4_verify_reuses_only_live_logit_rows() -> Result<()> {
         assert_eq!(logits.len(), n * cfg.vocab_size as usize);
         assert_eq!(preds.len(), n);
         eng.reset_state(&gpu)?;
+        // Metal's `M = 4` / `M = 8` hardware-matrix dense kernels (`qwen4_mm.metal`) multiply FP16 operands while
+        // `M = 1/2` use the K-quant GEMV, so cumulative logit drift across blocks stays around `cos ~ 0.99996`.
+        // Rows must still identify the same token (argmax equality); `qwen4_exact_verify_rows_match_m1_bit_for_bit`
+        // enforces bitwise `M = 1` parity under `QWEN4_EXACT_VERIFY=1`.
+        let min_cos = if cfg!(target_os = "macos") && n >= 3 && !exact { 0.9999 } else { 0.99999 };
         for (i, row) in logits.chunks_exact(cfg.vocab_size as usize).enumerate() {
             let (arg, reference, _) = eng.step_logits(&gpu, tokens[i], i as u32)?;
             assert_eq!(preds[i], arg);
-            assert!(cosine(row, &reference) > 0.99999, "n={n}, row={i}");
+            let cos = cosine(row, &reference);
+            assert!(cos > min_cos, "n={n}, row={i}, cos={cos}");
         }
     }
     std::fs::remove_dir_all(tmp)?;
