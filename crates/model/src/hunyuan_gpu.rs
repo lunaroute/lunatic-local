@@ -949,7 +949,9 @@ impl HunyuanGpu {
         let i_mid_f32 = alloc_f32(&mut keep, gpu, n_ff)?;
         let i_mid_q8 = alloc_f32(&mut keep, gpu, n_ff / 4)?;
         let i_mid_sa = alloc_f32(&mut keep, gpu, n_ff / 32)?;
-        let i_logits = alloc_f32(&mut keep, gpu, 4 * vocab)?;
+        // Sampling reads one full row; the greedy batch head still needs four.
+        let i_logits = keep.len();
+        keep.push(gpu.alloc_readback(((4 * vocab).max(1) * 4) as u64)?);
         let i_argmax = alloc_f32(&mut keep, gpu, 16)?;
         let i_frame = alloc_f32(&mut keep, gpu, 16)?;
         let i_q6kp_xm = alloc_f32(&mut keep, gpu, if q6kp_lo2_u32.is_some() { 4 * (e / 16) * 4 } else { 4 })?;
