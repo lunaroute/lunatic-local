@@ -639,7 +639,10 @@ impl Drop for HostMappedBuffer {
 /// for ~0.4–0.7 GiB scratch; dense `Qwen3.5` clamps to `1024`), `1024` on `TP >= 2` sub-20 GiB GPUs,
 /// and `512` on `TP=1` sub-20 GiB GPUs. The final `finish_open` clamp still requires >= 4 GiB free VRAM after upload.
 pub fn default_prefill_chunk(tp_size: usize, total_vram_bytes: usize) -> usize {
-    if total_vram_bytes >= 20 * (1usize << 30) {
+    const GIB: usize = 1usize << 30;
+    if total_vram_bytes >= 80 * GIB {
+        4096
+    } else if total_vram_bytes >= 20 * GIB {
         2048
     } else if tp_size > 1 {
         1024

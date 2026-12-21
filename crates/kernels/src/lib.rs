@@ -748,6 +748,14 @@ pub fn matvec_with_metal_tiles(
     gpu: &Gpu, sc: &Sidecar, plan: &Plan, x: &Buf, q8: &Buf, sa: &Buf, out: &Buf,
     hy_mt3: bool,
 ) -> Result<(Pipe, MatvecMeta)> {
+    matvec_with_metal_tiles_opts(gpu, sc, plan, x, q8, sa, out, hy_mt3, hy_mt3)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_with_metal_tiles_opts(
+    gpu: &Gpu, sc: &Sidecar, plan: &Plan, x: &Buf, q8: &Buf, sa: &Buf, out: &Buf,
+    hy_mt3: bool, allow_metal_2row: bool,
+) -> Result<(Pipe, MatvecMeta)> {
     let e = sc
         .tensor(&plan.name)
         .ok_or_else(|| anyhow!("no tensor {} in sidecar", plan.name))?
@@ -779,18 +787,32 @@ pub fn matvec_with_metal_tiles(
             Canonical::Q5K => 6,
             _ => 7,
         };
-        // Q4_K reuses each SIMD group's activation loads across two rows.
-        // Q6_K uses a larger group to amortize the shared activation tile.
-        let fixed = cfg!(target_os = "macos") && hy_mt3 && matches!(k, 2048 | 6144) && matches!(fmt, 5 | 7);
-        let two_rows = fixed && fmt == 5;
-        let wg = if fixed && fmt == 7 { 512 } else { 256 };
-        let specs = [(0, fmt), (1, plan.cb), (2, plan.pb), (5, k / 256), (6, two_rows as u32)];
-        if fixed {
-            groups = plan.rows.div_ceil((wg / 32) * if two_rows { 2 } else { 1 });
+        // Q4_K / Q5_K reuse each SIMD group's activation loads across two rows (`KQ_TWO = 1`).
+        // Hy-MT3 Q6_K uses a larger 512-thread group; single-block (K=256) Q6_K uses 16 half-warps/WG.
+        let hy_q6_512 = cfg!(target_os = "macos") && hy_mt3 && matches!(k, 2048 | 6144) && fmt == 7;
+        let nb1_q6 = cfg!(target_os = "macos") && allow_metal_2row && fmt == 7 && k == 256;
+        let two_rows = cfg!(target_os = "macos")
+            && ((hy_mt3 && matches!(k, 2048 | 6144) && fmt == 5)
+                || (allow_metal_2row && matches!(fmt, 5 | 6) && plan.rows >= 512 && k % 256 == 0));
+        let spec5 = if nb1_q6 {
+            1
+        } else if cfg!(target_os = "macos")
+            && (hy_q6_512 || two_rows || (allow_metal_2row && matches!(fmt, 5 | 6 | 7) && k % 256 == 0))
+            && (k / 256) <= 16
+        {
+            k / 256
+        } else {
+            0
+        };
+        let wg = if hy_q6_512 { 512 } else { 256 };
+        let use_specs = hy_q6_512 || nb1_q6 || two_rows || spec5 > 0;
+        let specs = [(0, fmt), (1, plan.cb), (2, plan.pb), (5, spec5), (6, two_rows as u32)];
+        if hy_q6_512 || nb1_q6 || two_rows {
+            groups = plan.rows.div_ceil(16);
         }
         let p = gpu.new_pipe(
             KQ_SPV, &[&codes, &params, q8, sa, out], 8, wg,
-            if fixed { &specs } else { &specs[..3] },
+            if use_specs { &specs } else { &specs[..3] },
         )?;
         let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
         (p, bytemuck::bytes_of(&pc).to_vec())
@@ -816,12 +838,35 @@ pub fn matvec_with_metal_tiles(
                 Canonical::Q5K => (6, 160, 16),
                 _ => (7, 192, 18),
             };
+            let nb1_q6 = cfg!(target_os = "macos") && allow_metal_2row && fmt == 7 && k == 256;
+            let two_rows = cfg!(target_os = "macos")
+                && allow_metal_2row
+                && matches!(fmt, 5 | 6)
+                && plan.rows >= 512
+                && k % 256 == 0;
+            let spec5 = if nb1_q6 {
+                1
+            } else if cfg!(target_os = "macos")
+                && allow_metal_2row
+                && matches!(fmt, 5 | 6 | 7)
+                && k % 256 == 0
+                && (k / 256) <= 16
+            {
+                k / 256
+            } else {
+                0
+            };
+            if nb1_q6 || two_rows {
+                groups = plan.rows.div_ceil(16);
+            }
+            let specs = [(0, fmt), (1, cb), (2, pb), (5, spec5), (6, two_rows as u32)];
+            let use_specs = nb1_q6 || two_rows || spec5 > 0;
             let p = gpu.new_pipe(
                 KQ_SPV,
                 &[&codes, &params, q8, sa, out],
                 8,
                 256,
-                &[(0, fmt), (1, cb), (2, pb)],
+                if use_specs { &specs } else { &specs[..3] },
             )?;
             let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
             (p, bytemuck::bytes_of(&pc).to_vec())
@@ -910,8 +955,23 @@ pub fn matvec_with_metal_tiles(
             gpu.write_buf(&z_ids, bytemuck::bytes_of(&0u32))?;
             let o_rw = gpu.alloc(4)?;
             gpu.write_buf(&o_rw, bytemuck::bytes_of(&1.0f32))?;
-            let p = crate::inkling::pipe_id_misc_m_tab(
-                gpu, misc_fmt, 1, &codes, &params, q8, sa, &z_ids, &o_rw, out, &tab,
+            let two_rows = cfg!(target_os = "macos")
+                && allow_metal_2row
+                && plan.rows >= 128
+                && matches!(
+                    other,
+                    Canonical::Iq4Xs
+                        | Canonical::Iq2S
+                        | Canonical::Iq2Xs
+                        | Canonical::Iq2Xxs
+                        | Canonical::Iq1S
+                        | Canonical::Iq1M
+                );
+            if two_rows {
+                groups = plan.rows.div_ceil(16);
+            }
+            let p = crate::inkling::pipe_id_misc_m_tab_rows(
+                gpu, misc_fmt, 1, two_rows, &codes, &params, q8, sa, &z_ids, &o_rw, out, &tab,
             )?;
             let nb = if matches!(other, Canonical::Bf16 | Canonical::F16) {
                 k / 32

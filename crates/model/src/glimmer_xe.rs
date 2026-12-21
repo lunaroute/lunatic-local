@@ -306,7 +306,7 @@ impl GlimmerGpu {
             sc.advise_dontneed(e);
         }
         let frame = gpu.alloc(u64::from(CHUNK + 2) * 4)?;
-        let logits = gpu.alloc(u64::from(VOCAB * Q8_PREFILL) * 4)?;
+        let logits = gpu.alloc_readback(u64::from(VOCAB * Q8_PREFILL) * 4)?;
         let alloc = |n: u32| gpu.alloc(u64::from(n) * 4 * u64::from(CHUNK));
         let h = alloc(H)?;
         let x = alloc(H)?;

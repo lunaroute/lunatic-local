@@ -430,7 +430,8 @@ impl GlimmerGpu {
         let i_attn_f16 = alloc_bytes(&mut keep, gpu, (q_dim * 2) as u64)?;
         let i_ff_gate = alloc_f32(&mut keep, gpu, n_ff)?;
         let i_ff_up = alloc_f32(&mut keep, gpu, n_ff)?;
-        let i_logits = alloc_f32(&mut keep, gpu, vocab)?;
+        let i_logits = keep.len();
+        keep.push(gpu.alloc_readback((vocab.max(1) * 4) as u64)?);
         let i_argmax = alloc_bytes(&mut keep, gpu, 16)?;
         let i_frame = alloc_bytes(&mut keep, gpu, 64 * 4)?;
         let i_dec_tap_f16 = alloc_bytes(&mut keep, gpu, (n_taps * h * 2) as u64)?;

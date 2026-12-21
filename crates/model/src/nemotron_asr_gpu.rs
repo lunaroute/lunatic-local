@@ -416,7 +416,13 @@ impl NemotronAsrGpu {
         // On RDNA a partial final tile costs less than streaming the weights
         // twice as often for all preceding frames.
         let short_tail = (1..=32).contains(&(t_enc % 64));
-        let bn = if t_enc <= 32 || (cfg!(target_os = "macos") && short_tail) { 32u32 } else { 64u32 };
+        let use_small_tile = t_enc <= 32 || (cfg!(target_os = "macos") && short_tail);
+        // B390: save a half tile on short clips; longer clips favor weight reuse.
+        #[cfg(target_os = "linux")]
+        let use_small_tile = use_small_tile || (short_tail && t_enc <= 160
+            && self.enc_fmt == WeightFmt::Q4_1
+            && (gpu.props.vendor_id, gpu.props.device_id) == (0x8086, 0xb082));
+        let bn = if use_small_tile { 32u32 } else { 64u32 };
         let d = &self.keep[self.i_dummy];
         let mut lp: Vec<Pipe> = Vec::new();
         let mut meta: Vec<(usize, Vec<u8>, u32, u32, u32, bool)> = Vec::new();

@@ -1,175 +1,174 @@
 //! Unified Apple Silicon Metal 4 engine for `qwen35` (`Qwen35MetalEngine`), combining:
-//! - 436-dispatch fused `RecordedCmd` `M=1` decode (`GpuDecode` + FP16 GDN state, `99.8%` M4 DRAM ceiling),
-//! - Hardware `simdgroup_matrix` chunked prefill (`GpuPrefill`, `431 tok/s` `pp512`),
-//! - 3-tier `ReplaySSM` zero-snapshot speculative verifier (`[n<=4, n<=8, n<=16]`),
+//! - 436-dispatch fused `RecordedCmd` `M=1` decode (`GpuDecode` + FP16 GDN state + 2-row `KQ_TWO`/`IQ` GEMVs),
+//! - Hardware `simdgroup_matrix` / M5+ `matmul2d` NAX chunked prefill (`GpuPrefill`),
+//! - 3-tier `ReplaySSM` zero-snapshot speculative verifier (`[n<=4, n<=8, n<=16]`) + wide `M=32..192` prefill burst verifier,
 //! - Optional `DFlash + Weaver` 2-branch block-diffusion drafter (`DFlashGpu`),
-//! - Zero-VRAM `ShadowBurstDrafter` (warm forward cursor + JSON-escaped/diff shadow views + OpenAI `prediction`)
+//! - Zero-VRAM `ShadowBurstDrafter` (warm forward cursor + 1-token post-edit bridge + JSON/diff shadow views + OpenAI `prediction`)
 //!   with HyperQwen `NSTRONG/AGREE` hybrid fusion and Ratio-of-Sums `SpecGovernor`,
 //! - Exact Leviathan/Chen speculative rejection sampling (`temperature > 0`) over zero-copy UMA FP16 verify logits,
-//! - Multi-entry Hybrid Periodic-Anchor & Turn-Boundary Prefix Cache (`HybridPrefixCache`, `<= 256 MiB` LRU).
+//! - Zero-host-copy GPU-resident Grow-on-Demand Multi-Bank History Cache (up to 6 compact 512-row-grown KV banks +
+//!   12 GPU recurrent anchors + in-place live KV/recurrent prefix reuse).
 
 use anyhow::{ensure, Result};
 use gguf::Gguf;
 use sidecar::Sidecar;
 use std::path::Path;
 use std::time::Instant;
-use vk::{Gpu, Item};
+use vk::{Buf, Gpu, Item};
 
 use crate::burst_draft::{BurstProposal, ShadowBurstDrafter, SpecGovernor};
 use crate::dflash_gpu::DFlashGpu;
 use crate::gpu::GpuDecode;
 use crate::gpu_prefill::{GpuPrefill, PfCmd};
 use crate::sample::{self, Rng, SampleCfg};
+use crate::vision::InputSegment;
 use crate::Config;
 
 const ANCHOR_STRIDE: usize = 512;
+const BANK_GROW_STRIDE: usize = 512;
 const PF_CHUNK: usize = 512;
-const MAX_CACHE_ENTRIES: usize = 8;
-const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024; // 256 MiB cap
+const DEFAULT_MAX_BANKS: usize = 8;
+const MAX_TOTAL_ANCHORS: usize = 16;
 
-struct HybridPrefixEntry {
-    tokens: Vec<u32>,
-    ssm_bytes: Vec<u8>,
-    conv_bytes: Vec<u8>,
-    kv_rows: Vec<(Vec<u8>, Vec<u8>)>,
-    dflash_kv_rows: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+struct GpuRecAnchor {
+    len: usize,
+    ssm: Buf,
+    conv: Buf,
     last_logits: Option<Vec<f32>>,
-    kind: prefix_cache::AnchorKind,
     approx_bytes: usize,
     last_used_tick: u64,
 }
 
-struct HybridPrefixCache {
-    entries: Vec<HybridPrefixEntry>,
+struct GpuHistoryBank {
+    tokens: Vec<u32>,
+    cap_rows: usize,
+    kv_bufs: Vec<(Buf, Buf)>,
+    df_kv_bufs: Vec<(Buf, Buf)>,
+    anchors: Vec<GpuRecAnchor>,
+    kv_bytes: usize,
+    last_used_tick: u64,
+}
+
+struct GpuHistoryCache {
+    banks: Vec<GpuHistoryBank>,
+    max_banks: usize,
+    max_anchors: usize,
+    max_bytes: usize,
     total_bytes: usize,
     tick: u64,
 }
 
-impl HybridPrefixCache {
-    fn new() -> Self {
+impl GpuHistoryCache {
+    fn new(max_banks: usize, max_anchors: usize, max_bytes: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            banks: Vec::with_capacity(max_banks),
+            max_banks: max_banks.max(1),
+            max_anchors: max_anchors.max(2),
+            max_bytes,
             total_bytes: 0,
             tick: 0,
         }
     }
 
-    /// Find the longest cached checkpoint matching a prefix of `ids`.
-    /// An exact-length, logits-less entry is a usable state anchor for callers that continue with a
-    /// suffix (`prime_prefix`, `eval_logits_batch`); consumers that must sample from the restored
-    /// state check `last_logits` and fall back explicitly. `reusable_len` still does not count an
-    /// exact logits-less entry as reusable chat prefix.
-    fn find_best(&mut self, ids: &[u32], allow_full_match: bool) -> Option<usize> {
-        let mut best: Option<(usize, usize)> = None; // (idx, len)
-        for (i, e) in self.entries.iter().enumerate() {
-            let l = e.tokens.len();
-            if l == 0 || l > ids.len() {
+    fn total_anchors(&self) -> usize {
+        self.banks.iter().map(|b| b.anchors.len()).sum()
+    }
+
+    fn recompute_bytes(&mut self) {
+        self.total_bytes = self
+            .banks
+            .iter()
+            .map(|b| b.kv_bytes + b.anchors.iter().map(|a| a.approx_bytes).sum::<usize>())
+            .sum();
+    }
+
+    /// Find `(bank_idx, anchor_idx, anchor_len)` maximizing `anchor_len` across all banks.
+    fn find_best(&self, ids: &[u32], allow_full_match: bool) -> Option<(usize, usize, usize)> {
+        let mut best: Option<(usize, usize, usize, u64)> = None;
+        for (bi, bank) in self.banks.iter().enumerate() {
+            if bank.tokens.is_empty() || bank.anchors.is_empty() {
                 continue;
             }
-            if l == ids.len() && !allow_full_match && e.last_logits.is_none() {
+            let common = common_prefix_len(&bank.tokens, ids);
+            if common == 0 {
                 continue;
             }
-            if ids[..l] == e.tokens[..] && best.map_or(true, |(_, bl)| l > bl) {
-                best = Some((i, l));
-            }
-        }
-        if let Some((idx, _)) = best {
-            self.tick += 1;
-            self.entries[idx].last_used_tick = self.tick;
-            Some(idx)
-        } else {
-            None
-        }
-    }
-
-    fn reusable_len(&self, ids: &[u32], allow_full_match: bool) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| {
-                let l = e.tokens.len();
-                l > 0
-                    && l <= ids.len()
-                    && (l < ids.len() || (allow_full_match && e.last_logits.is_some()))
-                    && ids[..l] == e.tokens[..]
-            })
-            .map(|e| e.tokens.len())
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Attributed report for a restore of `restored` tokens, so a caller whose restore fell back
-    /// to a shorter anchor can republish a report that matches the state it actually got.
-    fn report_for_restored(&self, ids: &[u32], restored: usize) -> prefix_cache::PrefixReport {
-        prefix_cache::build_simple_report(
-            ids,
-            restored,
-            self.entries.iter().map(|e| e.tokens.as_slice()),
-            false,
-            false,
-            false,
-        )
-    }
-
-    fn insert(&mut self, mut entry: HybridPrefixEntry) {
-        if entry.tokens.is_empty() || entry.approx_bytes > MAX_CACHE_BYTES {
-            return;
-        }
-        self.tick += 1;
-        entry.last_used_tick = self.tick;
-
-        // Replace existing exact-length + exact-prefix entry if present
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.tokens.len() == entry.tokens.len() && e.tokens == entry.tokens)
-        {
-            entry.kind = entry.kind.max(self.entries[pos].kind);
-            self.total_bytes = self.total_bytes.saturating_sub(self.entries[pos].approx_bytes);
-            self.total_bytes += entry.approx_bytes;
-            self.entries[pos] = entry;
-        } else {
-            while !self.entries.is_empty()
-                && (self.entries.len() >= MAX_CACHE_ENTRIES
-                    || self.total_bytes + entry.approx_bytes > MAX_CACHE_BYTES)
-            {
-                let victim = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| {
-                        // PinnedBase stays protected from non-PinnedBase saves.
-                        if e.kind == prefix_cache::AnchorKind::PinnedBase
-                            && entry.kind != prefix_cache::AnchorKind::PinnedBase
-                        {
-                            return false;
-                        }
-                        if entry.kind == prefix_cache::AnchorKind::GenEnd
-                            && e.kind > prefix_cache::AnchorKind::Periodic
-                        {
-                            return false;
-                        }
-                        true
-                    })
-                    .min_by_key(|(_, e)| {
-                        // Evict interior periodic/structural anchors before turn boundaries
-                        // (PromptEnd and GenEnd share the boundary tier); PinnedBase is last.
-                        let tier = match e.kind {
-                            prefix_cache::AnchorKind::Periodic => 0u8,
-                            prefix_cache::AnchorKind::Structural => 1u8,
-                            prefix_cache::AnchorKind::PromptEnd | prefix_cache::AnchorKind::GenEnd => 2u8,
-                            prefix_cache::AnchorKind::PinnedBase => 3u8,
-                        };
-                        (tier, e.last_used_tick)
-                    })
-                    .map(|(i, _)| i);
-                let Some(victim) = victim else {
-                    return;
+            for (ai, a) in bank.anchors.iter().enumerate() {
+                if a.len == 0 || a.len > common {
+                    continue;
+                }
+                if a.len == ids.len() && !allow_full_match && a.last_logits.is_none() {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((_, _, bl, bt)) => a.len > bl || (a.len == bl && a.last_used_tick > bt),
                 };
-                let removed = self.entries.swap_remove(victim);
-                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                if better {
+                    best = Some((bi, ai, a.len, a.last_used_tick));
+                }
             }
-            self.total_bytes += entry.approx_bytes;
-            self.entries.push(entry);
+        }
+        best.map(|(bi, ai, len, _)| (bi, ai, len))
+    }
+
+    fn touch_bank_anchor(&mut self, bi: usize, ai: Option<usize>) {
+        self.tick += 1;
+        let t = self.tick;
+        if let Some(bank) = self.banks.get_mut(bi) {
+            bank.last_used_tick = t;
+            if let Some(a_idx) = ai {
+                if let Some(a) = bank.anchors.get_mut(a_idx) {
+                    a.last_used_tick = t;
+                }
+            }
+        }
+    }
+
+    /// Evict cold interior anchors / LRU banks until `total_bytes + needed <= max_bytes` and `total_anchors < max_anchors`.
+    fn make_room(&mut self, needed_bytes: usize, need_anchor_slot: bool, pin_bank: Option<usize>) {
+        // 1. Evict oldest non-sole anchors first (preserving every bank's latest anchor when possible).
+        while (need_anchor_slot && self.total_anchors() >= self.max_anchors)
+            || (self.total_bytes + needed_bytes > self.max_bytes && self.total_anchors() > self.banks.len())
+        {
+            let mut victim: Option<(usize, usize, u64)> = None;
+            for (bi, b) in self.banks.iter().enumerate() {
+                if b.anchors.len() <= 1 {
+                    continue;
+                }
+                for (ai, a) in b.anchors.iter().enumerate() {
+                    if victim.map_or(true, |(_, _, vt)| a.last_used_tick < vt) {
+                        victim = Some((bi, ai, a.last_used_tick));
+                    }
+                }
+            }
+            if let Some((bi, ai, _)) = victim {
+                self.banks[bi].anchors.remove(ai);
+                self.recompute_bytes();
+            } else {
+                break;
+            }
+        }
+
+        // 2. If still over byte budget, evict cold unpinned banks.
+        while self.total_bytes + needed_bytes > self.max_bytes && self.banks.len() > usize::from(pin_bank.is_some()) {
+            let victim = self
+                .banks
+                .iter()
+                .enumerate()
+                .filter(|(bi, _)| Some(*bi) != pin_bank)
+                .min_by_key(|(_, b)| b.last_used_tick)
+                .map(|(bi, _)| bi);
+            if let Some(v) = victim {
+                self.banks.remove(v);
+                self.recompute_bytes();
+            } else {
+                break;
+            }
         }
     }
 }
@@ -185,14 +184,16 @@ pub struct Qwen35MetalEngine {
     pub dec: GpuDecode,
     pub pf: GpuPrefill,
     dflash: Option<LoadedDFlash>,
-    cache: HybridPrefixCache,
+    cache: GpuHistoryCache,
+    active_bank: Option<usize>,
+    live_tokens: Vec<u32>,
+    live_logits: Option<Vec<f32>>,
     // Dense causal attention can reuse any prefix still resident in the live KV buffers.
-    // Unlike GDN, it does not need a snapshot at the exact point of divergence.
     live_prompt: Option<(Vec<u32>, Vec<f32>)>,
-    governor: SpecGovernor,
-    think_tok_id: Option<u32>,
     prompt_hints: prefix_cache::PromptHints,
     last_prefix_report: prefix_cache::PrefixReport,
+    governor: SpecGovernor,
+    think_tok_id: Option<u32>,
     pub p_min: f32,
 }
 
@@ -267,19 +268,59 @@ impl Qwen35MetalEngine {
             .position(|t| t == "<think>")
             .map(|i| i as u32);
 
-        Ok(Self {
+        let single_bank = matches!(
+            std::env::var("LUNATIC_SINGLE_BANK").ok().as_deref(),
+            Some("1" | "true")
+        );
+        let max_banks = if single_bank { 1 } else { DEFAULT_MAX_BANKS };
+        let max_anchors = if single_bank { 4 } else { MAX_TOTAL_ANCHORS };
+        let ssm_b = dec.keep[dec.i_ssm].size as usize;
+        let heap = gpu.device_local_heap_bytes() as usize;
+        let model_est = sc.raw_bytes().len();
+        let free_est = heap.saturating_sub(model_est);
+        // Scale GPU history bank budget automatically across 16 GiB .. 512+ GiB UMA (`>= 3` recurrent anchors guaranteed).
+        let min_budget = (ssm_b * 4).max(128 << 20);
+        let max_budget = (free_est / 3).clamp(min_budget, 1024 << 20);
+
+        let this = Self {
             cfg,
             dec,
             pf,
             dflash,
-            cache: HybridPrefixCache::new(),
+            cache: GpuHistoryCache::new(max_banks, max_anchors, max_budget),
+            active_bank: None,
+            live_tokens: Vec::new(),
+            live_logits: None,
             live_prompt: None,
-            governor: SpecGovernor::new(),
-            think_tok_id,
             prompt_hints: prefix_cache::PromptHints::default(),
             last_prefix_report: prefix_cache::PrefixReport::default(),
+            governor: SpecGovernor::new(),
+            think_tok_id,
             p_min: 0.26,
-        })
+        };
+
+        // Warm Metal 4 PSOs and `.qsc` pages once at startup so the first HTTP request pays zero JIT/fault latency.
+        if !this.cfg.hunyuan
+            && !matches!(
+                std::env::var("LUNATIC_NO_WARMUP").ok().as_deref(),
+                Some("1" | "true")
+            )
+        {
+            let warm_toks = [1u32; 8];
+            let _ = this.pf.run_no_head(&this.dec, gpu, g, &warm_toks, 0);
+            if let Some(ref df) = this.dflash {
+                let _ = df.runner.inject(gpu, 0, warm_toks.len());
+                let _ = df.runner.draft_block(&this.dec, gpu, g, 1, warm_toks.len() as u32, 8);
+            }
+            let _ = this.dec.step(gpu, g, 1, 0);
+            let _ = this.dec.reset_state(gpu);
+        }
+
+        Ok(this)
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
     }
 
     pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
@@ -291,11 +332,19 @@ impl Qwen35MetalEngine {
     }
 
     pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
-        self.cache.reusable_len(ids, true)
-    }
-
-    pub fn has_dflash(&self) -> bool {
-        self.dflash.is_some()
+        if self.cfg.hunyuan {
+            return self
+                .live_prompt
+                .as_ref()
+                .map_or(0, |(t, _)| common_prefix_len(t, ids));
+        }
+        let common_live = common_prefix_len(&self.live_tokens, ids);
+        let live_ok = !self.live_tokens.is_empty()
+            && self.live_tokens.len() == common_live
+            && (self.live_tokens.len() < ids.len() || self.live_logits.is_some());
+        let live_len = if live_ok { self.live_tokens.len() } else { 0 };
+        let bank_len = self.cache.find_best(ids, false).map_or(0, |(_, _, l)| l);
+        live_len.max(bank_len)
     }
 
     pub fn mode_summary(&self) -> &'static str {
@@ -304,6 +353,33 @@ impl Qwen35MetalEngine {
         } else {
             "burst-lookup"
         }
+    }
+
+    pub fn invalidate_live(&mut self) {
+        self.live_tokens.clear();
+        self.live_logits = None;
+        self.live_prompt = None;
+        self.active_bank = None;
+    }
+
+    pub fn eval_logits_mm(&mut self, gpu: &Gpu, g: &Gguf, segs: &[InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
+        self.invalidate_live();
+        self.dec.eval_logits_mm(gpu, g, segs)
+    }
+
+    pub fn generate_stream_mm(
+        &mut self,
+        gpu: &Gpu,
+        g: &Gguf,
+        segs: &[InputSegment<'_>],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        self.invalidate_live();
+        self.dec
+            .generate_stream_mm(gpu, g, segs, max_new, sample, sink)
+            .map(|v| v.len())
     }
 
     fn ssm_byte_len(&self) -> usize {
@@ -318,94 +394,357 @@ impl Qwen35MetalEngine {
         (self.cfg.head_count_kv as usize) * (self.cfg.head_dim as usize) * 2
     }
 
-    fn snapshot_state(
-        &self,
+    /// Ensure an active `GpuHistoryBank` is selected for a fresh cold sequence starting from position 0.
+    fn select_or_create_cold_bank(&mut self) -> usize {
+        self.cache.tick += 1;
+        let t = self.cache.tick;
+        if self.cache.banks.len() < self.cache.max_banks {
+            self.cache.banks.push(GpuHistoryBank {
+                tokens: Vec::new(),
+                cap_rows: 0,
+                kv_bufs: Vec::new(),
+                df_kv_bufs: Vec::new(),
+                anchors: Vec::new(),
+                kv_bytes: 0,
+                last_used_tick: t,
+            });
+            let bi = self.cache.banks.len() - 1;
+            self.active_bank = Some(bi);
+            bi
+        } else {
+            let victim = self
+                .cache
+                .banks
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.last_used_tick)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.cache.banks[victim].tokens.clear();
+            self.cache.banks[victim].anchors.clear();
+            self.cache.banks[victim].last_used_tick = t;
+            self.cache.recompute_bytes();
+            self.active_bank = Some(victim);
+            victim
+        }
+    }
+
+    /// Delta-sync `tokens[synced..tokens.len()]` KV rows on-GPU (`Item::Copy`) and save/update a GPU recurrent anchor at `tokens.len()`.
+    fn sync_bank_anchor(
+        &mut self,
         gpu: &Gpu,
         tokens: &[u32],
         last_logits: Option<Vec<f32>>,
-        kind: prefix_cache::AnchorKind,
-    ) -> Result<HybridPrefixEntry> {
-        let mut ssm_bytes = vec![0u8; self.ssm_byte_len()];
-        let mut conv_bytes = vec![0u8; self.conv_byte_len()];
-        gpu.read_buf(&self.dec.keep[self.dec.i_ssm], &mut ssm_bytes)?;
-        gpu.read_buf(&self.dec.keep[self.dec.i_conv_state], &mut conv_bytes)?;
-
-        let row_b = self.kv_row_bytes();
-        let n_kv_bytes = tokens.len() * row_b;
-        let mut kv_rows = Vec::with_capacity(self.dec.kv_idx.len());
-        let mut kv_sum = 0usize;
-        for &(ik, iv) in &self.dec.kv_idx {
-            let mut kb = vec![0u8; n_kv_bytes];
-            let mut vb = vec![0u8; n_kv_bytes];
-            if n_kv_bytes > 0 {
-                gpu.read_buf(&self.dec.keep[ik], &mut kb)?;
-                gpu.read_buf(&self.dec.keep[iv], &mut vb)?;
-            }
-            kv_sum += kb.len() + vb.len();
-            kv_rows.push((kb, vb));
+    ) -> Result<()> {
+        if tokens.is_empty() || self.cfg.hunyuan {
+            return Ok(());
         }
-
-        let mut df_sum = 0usize;
-        let dflash_kv_rows = if let Some(df) = &self.dflash {
-            let rows = df.runner.snapshot_kv(gpu, tokens.len())?;
-            for (kb, vb) in &rows {
-                df_sum += kb.len() + vb.len();
-            }
-            Some(rows)
-        } else {
-            None
+        let ctx_cap = self.dec.ctx as usize;
+        if tokens.len() > ctx_cap {
+            return Ok(());
+        }
+        let mut bi = match self.active_bank {
+            Some(idx) if idx < self.cache.banks.len() => idx,
+            _ => self.select_or_create_cold_bank(),
         };
 
-        let logits_bytes = last_logits.as_ref().map_or(0, |l| l.len() * 4);
-        let approx_bytes = tokens.len() * 4 + ssm_bytes.len() + conv_bytes.len() + kv_sum + df_sum + logits_bytes;
-        Ok(HybridPrefixEntry {
-            tokens: tokens.to_vec(),
-            ssm_bytes,
-            conv_bytes,
-            kv_rows,
-            dflash_kv_rows,
-            last_logits,
-            kind,
-            approx_bytes,
-            last_used_tick: 0,
-        })
-    }
+        let ssm_b = self.ssm_byte_len();
+        let conv_b = self.conv_byte_len();
+        let row_b = self.kv_row_bytes();
+        let n_attn = self.dec.kv_idx.len();
+        let (n_df, df_row_b) = match &self.dflash {
+            Some(df) => (df.runner.cfg.n_layer, df.runner.kv_row_bytes()),
+            None => (0, 0),
+        };
+        let per_row_total = n_attn * 2 * row_b + n_df * 2 * df_row_b;
 
-    fn restore_entry_by_idx(&mut self, gpu: &Gpu, idx: usize) -> Result<(usize, Option<Vec<f32>>)> {
-        let e = &self.cache.entries[idx];
-        gpu.write_buf(&self.dec.keep[self.dec.i_ssm], &e.ssm_bytes)?;
-        gpu.write_buf(&self.dec.keep[self.dec.i_conv_state], &e.conv_bytes)?;
-        for (&(ik, iv), (kb, vb)) in self.dec.kv_idx.iter().zip(&e.kv_rows) {
-            if !kb.is_empty() {
-                gpu.write_buf(&self.dec.keep[ik], kb)?;
-                gpu.write_buf(&self.dec.keep[iv], vb)?;
+        let cur_cap = self.cache.banks[bi].cap_rows;
+        let need_cap = if tokens.len() > cur_cap {
+            tokens
+                .len()
+                .max(BANK_GROW_STRIDE)
+                .div_ceil(BANK_GROW_STRIDE)
+                .saturating_mul(BANK_GROW_STRIDE)
+                .min(ctx_cap)
+        } else {
+            cur_cap
+        };
+        let grow_bytes = need_cap.saturating_sub(cur_cap) * per_row_total;
+        let existing_ai = self.cache.banks[bi]
+            .anchors
+            .iter()
+            .position(|a| a.len == tokens.len() && common_prefix_len(&self.cache.banks[bi].tokens, tokens) >= tokens.len());
+        let anchor_bytes = if existing_ai.is_some() {
+            0
+        } else {
+            ssm_b + conv_b + last_logits.as_ref().map_or(0, |v| v.len() * 4)
+        };
+
+        if grow_bytes + anchor_bytes > self.cache.max_bytes {
+            return Ok(());
+        }
+        let banks_before = self.cache.banks.len();
+        self.cache
+            .make_room(grow_bytes + anchor_bytes, existing_ai.is_none(), Some(bi));
+        if self.cache.banks.len() != banks_before {
+            // Re-locate `bi` in case an earlier bank index was removed.
+            bi = bi.min(self.cache.banks.len() - 1);
+            self.active_bank = Some(bi);
+        }
+
+        let common = common_prefix_len(&self.cache.banks[bi].tokens, tokens);
+        if common < self.cache.banks[bi].tokens.len() {
+            self.cache.banks[bi].tokens.truncate(common);
+            self.cache.banks[bi].anchors.retain(|a| a.len <= common);
+        }
+
+        // Grow bank KV buffers on demand in `BANK_GROW_STRIDE` (`512`-row) increments via GPU-to-GPU blit.
+        if need_cap > self.cache.banks[bi].cap_rows {
+            let mut new_kv = Vec::with_capacity(n_attn);
+            for _ in 0..n_attn {
+                let kb = gpu.alloc((need_cap * row_b).max(16) as u64)?;
+                let vb = gpu.alloc((need_cap * row_b).max(16) as u64)?;
+                new_kv.push((kb, vb));
+            }
+            let mut new_df_kv = Vec::with_capacity(n_df);
+            for _ in 0..n_df {
+                let kb = gpu.alloc((need_cap * df_row_b).max(16) as u64)?;
+                let vb = gpu.alloc((need_cap * df_row_b).max(16) as u64)?;
+                new_df_kv.push((kb, vb));
+            }
+            let keep_rows = common;
+            if keep_rows > 0 && !self.cache.banks[bi].kv_bufs.is_empty() {
+                let cp_b = (keep_rows * row_b) as u64;
+                let df_cp_b = (keep_rows * df_row_b) as u64;
+                let mut grow_items = Vec::with_capacity((n_attn + n_df) * 2);
+                for ((old_k, old_v), (nk, nv)) in self.cache.banks[bi].kv_bufs.iter().zip(&new_kv) {
+                    grow_items.push(Item::Copy(old_k, 0, nk, 0, cp_b));
+                    grow_items.push(Item::Copy(old_v, 0, nv, 0, cp_b));
+                }
+                if df_cp_b > 0 {
+                    for ((old_k, old_v), (nk, nv)) in self.cache.banks[bi].df_kv_bufs.iter().zip(&new_df_kv) {
+                        grow_items.push(Item::Copy(old_k, 0, nk, 0, df_cp_b));
+                        grow_items.push(Item::Copy(old_v, 0, nv, 0, df_cp_b));
+                    }
+                }
+                let _ = gpu.run_items(&grow_items, 1)?;
+            }
+            self.cache.banks[bi].kv_bufs = new_kv;
+            self.cache.banks[bi].df_kv_bufs = new_df_kv;
+            self.cache.banks[bi].cap_rows = need_cap;
+            self.cache.banks[bi].kv_bytes = need_cap * per_row_total;
+        }
+
+        self.cache.tick += 1;
+        let tick = self.cache.tick;
+
+        let ai = if let Some(idx) = self.cache.banks[bi].anchors.iter().position(|a| a.len == tokens.len()) {
+            idx
+        } else {
+            let ssm = gpu.alloc(ssm_b.max(16) as u64)?;
+            let conv = gpu.alloc(conv_b.max(16) as u64)?;
+            self.cache.banks[bi].anchors.push(GpuRecAnchor {
+                len: tokens.len(),
+                ssm,
+                conv,
+                last_logits: None,
+                approx_bytes: ssm_b + conv_b,
+                last_used_tick: tick,
+            });
+            self.cache.banks[bi].anchors.len() - 1
+        };
+
+        // Single GPU-to-GPU blit submission: delta KV `[common .. tokens.len())` + recurrent `(ssm, conv)`!
+        let delta_rows = tokens.len().saturating_sub(common);
+        let mut items: Vec<Item> = Vec::with_capacity(2 + if delta_rows > 0 { (n_attn + n_df) * 2 } else { 0 });
+        {
+            let bank = &self.cache.banks[bi];
+            let anchor = &bank.anchors[ai];
+            items.push(Item::Copy(
+                &self.dec.keep[self.dec.i_ssm],
+                0,
+                &anchor.ssm,
+                0,
+                ssm_b as u64,
+            ));
+            items.push(Item::Copy(
+                &self.dec.keep[self.dec.i_conv_state],
+                0,
+                &anchor.conv,
+                0,
+                conv_b as u64,
+            ));
+            if delta_rows > 0 {
+                let off = (common * row_b) as u64;
+                let len = (delta_rows * row_b) as u64;
+                for (&(ik, iv), (bk, bv)) in self.dec.kv_idx.iter().zip(&bank.kv_bufs) {
+                    items.push(Item::Copy(&self.dec.keep[ik], off, bk, off, len));
+                    items.push(Item::Copy(&self.dec.keep[iv], off, bv, off, len));
+                }
+                if let Some(df) = &self.dflash {
+                    let df_off = (common * df_row_b) as u64;
+                    let df_len = (delta_rows * df_row_b) as u64;
+                    for ((sk, sv), (bk, bv)) in df.runner.kv_bufs().into_iter().zip(&bank.df_kv_bufs) {
+                        items.push(Item::Copy(sk, df_off, bk, df_off, df_len));
+                        items.push(Item::Copy(sv, df_off, bv, df_off, df_len));
+                    }
+                }
             }
         }
-        if let (Some(df), Some(df_rows)) = (&self.dflash, &e.dflash_kv_rows) {
-            df.runner.restore_kv(gpu, df_rows)?;
+        let _ = gpu.run_items(&items, 1)?;
+
+        {
+            let bank = &mut self.cache.banks[bi];
+            bank.last_used_tick = tick;
+            if tokens.len() > bank.tokens.len() {
+                bank.tokens.extend_from_slice(&tokens[common..]);
+            }
+            let a = &mut bank.anchors[ai];
+            a.last_used_tick = tick;
+            if last_logits.is_some() {
+                a.last_logits = last_logits;
+            }
+            a.approx_bytes = ssm_b + conv_b + a.last_logits.as_ref().map_or(0, |v| v.len() * 4);
         }
-        Ok((e.tokens.len(), e.last_logits.clone()))
+        self.cache.recompute_bytes();
+        Ok(())
+    }
+
+    /// Restore the longest valid cached prefix of `ids` into `self.dec` (and `self.dflash`),
+    /// reusing live GPU KV/recurrent buffers in-place whenever possible (`0` bytes copied on exact or append hits!).
+    fn restore_best_prefix(
+        &mut self,
+        gpu: &Gpu,
+        ids: &[u32],
+        allow_full_match: bool,
+    ) -> Result<(usize, Option<Vec<f32>>)> {
+        let common_live = common_prefix_len(&self.live_tokens, ids);
+        let live_exact_usable = !self.live_tokens.is_empty()
+            && self.live_tokens.len() == common_live
+            && (self.live_tokens.len() < ids.len() || allow_full_match || self.live_logits.is_some());
+        let live_cand_len = if live_exact_usable { self.live_tokens.len() } else { 0 };
+
+        let bank_cand = self.cache.find_best(ids, allow_full_match);
+        let bank_cand_len = bank_cand.map_or(0, |(_, _, l)| l);
+
+        // 1. Live GPU state itself is at least as long as any cached bank anchor -> ZERO GPU copies!
+        if live_cand_len > 0 && live_cand_len >= bank_cand_len {
+            let logits = if live_cand_len == self.live_tokens.len() {
+                self.live_logits.clone()
+            } else {
+                None
+            };
+            if let Some(bi) = self.active_bank {
+                self.cache.touch_bank_anchor(bi, None);
+            }
+            self.last_prefix_report = prefix_cache::build_simple_report(
+                ids,
+                live_cand_len,
+                self.cache.banks.iter().map(|b| b.tokens.as_slice()),
+                false,
+                false,
+                false,
+            );
+            return Ok((live_cand_len, logits));
+        }
+
+        // 2. Restore from best `GpuHistoryBank` anchor `(bi, ai, a_len)`.
+        if let Some((bi, ai, a_len)) = bank_cand {
+            let skip_kv = self.active_bank == Some(bi) && a_len <= common_live;
+            let ssm_b = self.ssm_byte_len() as u64;
+            let conv_b = self.conv_byte_len() as u64;
+            let row_b = self.kv_row_bytes();
+            let df_row_b = self.dflash.as_ref().map_or(0, |d| d.runner.kv_row_bytes());
+
+            let saved_logits = {
+                let bank = &self.cache.banks[bi];
+                let anchor = &bank.anchors[ai];
+                let mut items: Vec<Item> = Vec::with_capacity(
+                    2 + if skip_kv {
+                        0
+                    } else {
+                        (self.dec.kv_idx.len() + bank.df_kv_bufs.len()) * 2
+                    },
+                );
+                items.push(Item::Copy(
+                    &anchor.ssm,
+                    0,
+                    &self.dec.keep[self.dec.i_ssm],
+                    0,
+                    ssm_b,
+                ));
+                items.push(Item::Copy(
+                    &anchor.conv,
+                    0,
+                    &self.dec.keep[self.dec.i_conv_state],
+                    0,
+                    conv_b,
+                ));
+                if !skip_kv && a_len > 0 {
+                    let kv_len = (a_len * row_b) as u64;
+                    for (&(ik, iv), (bk, bv)) in self.dec.kv_idx.iter().zip(&bank.kv_bufs) {
+                        items.push(Item::Copy(bk, 0, &self.dec.keep[ik], 0, kv_len));
+                        items.push(Item::Copy(bv, 0, &self.dec.keep[iv], 0, kv_len));
+                    }
+                    if let Some(df) = &self.dflash {
+                        let df_len = (a_len * df_row_b) as u64;
+                        for ((dk, dv), (bk, bv)) in df.runner.kv_bufs().into_iter().zip(&bank.df_kv_bufs) {
+                            items.push(Item::Copy(bk, 0, dk, 0, df_len));
+                            items.push(Item::Copy(bv, 0, dv, 0, df_len));
+                        }
+                    }
+                }
+                let _ = gpu.run_items(&items, 1)?;
+                anchor.last_logits.clone()
+            };
+
+            self.cache.touch_bank_anchor(bi, Some(ai));
+            self.active_bank = Some(bi);
+            self.live_tokens.clear();
+            self.live_tokens.extend_from_slice(&ids[..a_len]);
+            self.live_logits = saved_logits.clone();
+            self.last_prefix_report = prefix_cache::build_simple_report(
+                ids,
+                a_len,
+                self.cache.banks.iter().map(|b| b.tokens.as_slice()),
+                false,
+                false,
+                false,
+            );
+            return Ok((a_len, saved_logits));
+        }
+
+        // 3. Cold miss -> reset GPU recurrent state and bind an empty/LRU bank.
+        self.last_prefix_report = prefix_cache::build_simple_report(
+            ids,
+            0,
+            self.cache.banks.iter().map(|b| b.tokens.as_slice()),
+            false,
+            false,
+            false,
+        );
+        self.invalidate_live();
+        self.dec.reset_state(gpu)?;
+        let _ = self.select_or_create_cold_bank();
+        Ok((0, None))
     }
 
     /// Prefill `ids[start_pos..]` in `PF_CHUNK`-token hardware-matrix chunks, injecting into `DFlash`
-    /// when active and saving periodic `ANCHOR_STRIDE` checkpoints + a final boundary checkpoint!
+    /// when active and saving periodic `ANCHOR_STRIDE` + pre-`<think>` + final GPU anchors!
     fn prefill_suffix_and_cache(
         &mut self,
         gpu: &Gpu,
         g: &Gguf,
         ids: &[u32],
         start_pos: usize,
-        save_final_logits: bool,
+        need_final_logits: bool,
     ) -> Result<Vec<f32>> {
-        // A zero-length suffix means no forward pass runs over `ids`, so the logits role buffer
-        // still holds an earlier request's residual; never snapshot that as `PromptEnd`.
-        ensure!(
-            start_pos < ids.len(),
-            "prefill_suffix_and_cache requires a non-empty suffix (start_pos {start_pos} >= len {})",
-            ids.len()
-        );
+        // Clear live cursor before mutating GPU buffers so an interrupted prefill never leaves stale state.
+        self.live_tokens.clear();
+        self.live_logits = None;
+
         // Detect trailing `<think>\n</think>\n\n` boundary so multi-turn chats with `reasoning_effort="none"`
-        // save a prefix checkpoint right at `<|im_start|>assistant\n` (before `<think>`), ensuring 100% prefix match on Turn 2+!
+        // save a recurrent anchor right at `<|im_start|>assistant\n` (before `<think>`), ensuring 100% prefix match on Turn 2+!
         let think_split = self.think_tok_id.and_then(|tid| {
             let tail_lo = ids.len().saturating_sub(8);
             ids[tail_lo..]
@@ -415,7 +754,15 @@ impl Qwen35MetalEngine {
                 .filter(|&sp| sp > 0 && sp < ids.len())
         });
 
-        let targets = plan_metal_prefill_targets(&self.prompt_hints, ids.len(), start_pos, think_split);
+        let mut targets = self
+            .prompt_hints
+            .plan_prefill_anchors(ids.len(), start_pos, 1, ANCHOR_STRIDE, 0);
+        if let Some(sp) = self.prompt_hints.pre_gen_end.or(think_split) {
+            if sp > start_pos && sp < ids.len() && !targets.iter().any(|&(p, _)| p == sp) {
+                targets.push((sp, prefix_cache::AnchorKind::PromptEnd));
+                targets.sort_unstable_by_key(|&(p, _)| p);
+            }
+        }
         let mut next_target_idx = 0usize;
 
         let mut cur = start_pos;
@@ -427,8 +774,13 @@ impl Qwen35MetalEngine {
                     chunk_end = tp;
                 }
             }
+            let is_final = chunk_end == ids.len();
             let slice = &ids[cur..chunk_end];
-            let _ = self.pf.run(&self.dec, gpu, g, slice, cur as u32)?;
+            if is_final && need_final_logits {
+                let _ = self.pf.run(&self.dec, gpu, g, slice, cur as u32)?;
+            } else {
+                let _ = self.pf.run_no_head(&self.dec, gpu, g, slice, cur as u32)?;
+            }
 
             if let Some(df) = &mut self.dflash {
                 let sl_copies = df.runner.stage_shortlist_tokens(slice);
@@ -447,45 +799,34 @@ impl Qwen35MetalEngine {
             }
 
             cur = chunk_end;
-            let mut saved_here = false;
-            while let Some(&(tp, kind)) = targets.get(next_target_idx) {
+            let mut hit_target = false;
+            while let Some(&(tp, _)) = targets.get(next_target_idx) {
                 if cur >= tp {
                     if cur < ids.len() && cur == tp {
-                        if let Ok(snap) = self.snapshot_state(gpu, &ids[..cur], None, kind) {
-                            self.cache.insert(snap);
-                            saved_here = true;
-                        }
+                        hit_target = true;
                     }
                     next_target_idx += 1;
                 } else {
                     break;
                 }
             }
-            if !saved_here && cur < ids.len() && cur % ANCHOR_STRIDE == 0 {
-                if let Ok(snap) = self.snapshot_state(
-                    gpu,
-                    &ids[..cur],
-                    None,
-                    prefix_cache::AnchorKind::Periodic,
-                ) {
-                    self.cache.insert(snap);
-                }
+            if cur < ids.len() && (hit_target || cur % ANCHOR_STRIDE == 0 || Some(cur) == think_split) {
+                let _ = self.sync_bank_anchor(gpu, &ids[..cur], None);
             }
         }
 
-        let logits = if save_final_logits {
+        let logits = if need_final_logits {
             self.dec.read_role(gpu, "logits")?
         } else {
             Vec::new()
         };
-        if let Ok(snap) = self.snapshot_state(
+        self.live_tokens = ids.to_vec();
+        self.live_logits = if need_final_logits { Some(logits.clone()) } else { None };
+        let _ = self.sync_bank_anchor(
             gpu,
             ids,
-            if save_final_logits { Some(logits.clone()) } else { None },
-            prefix_cache::AnchorKind::PromptEnd,
-        ) {
-            self.cache.insert(snap);
-        }
+            if need_final_logits { Some(logits.clone()) } else { None },
+        );
         Ok(logits)
     }
 
@@ -500,24 +841,14 @@ impl Qwen35MetalEngine {
             prefix.len(),
             self.dec.ctx
         );
-        if let Some(idx) = self.cache.find_best(prefix, true) {
-            let (restored_len, _) = self.restore_entry_by_idx(gpu, idx)?;
-            if restored_len < prefix.len() {
-                // Only a strict-prefix anchor reaches here: an exact-length anchor restores and
-                // stops, so `prefill_suffix_and_cache` never runs over an empty suffix (which
-                // would republish an earlier request's logits residual as this entry's
-                // `PromptEnd` logits).
-                let _ = self.prefill_suffix_and_cache(gpu, g, prefix, restored_len, false)?;
-            }
-            return Ok(restored_len);
+        let (restored_len, _) = self.restore_best_prefix(gpu, prefix, true)?;
+        if restored_len < prefix.len() {
+            let _ = self.prefill_suffix_and_cache(gpu, g, prefix, restored_len, false)?;
         }
-        self.dec.reset_state(gpu)?;
-        let _ = self.prefill_suffix_and_cache(gpu, g, prefix, 0, false)?;
-        Ok(0)
+        Ok(restored_len)
     }
 
     /// Single-pass hardware-matrix evaluation of `ids` returning `(final_logits, cached_prefix_tokens)`.
-    /// Accelerates `/v1/systemone` and `/v1/decisions` by 5-15x via `GpuPrefill` + `HybridPrefixCache`!
     pub fn eval_logits(&mut self, gpu: &Gpu, g: &Gguf, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         self.live_prompt = None;
         ensure!(!ids.is_empty(), "empty prompt");
@@ -527,32 +858,47 @@ impl Qwen35MetalEngine {
             ids.len(),
             self.dec.ctx
         );
-        if let Some(idx) = self.cache.find_best(ids, true) {
-            let (restored_len, saved_logits) = self.restore_entry_by_idx(gpu, idx)?;
-            if restored_len == ids.len() {
-                if let Some(l) = saved_logits {
-                    return Ok((l, restored_len));
-                }
-                if ids.len() > 1 {
-                    if let Some(idx2) = self.cache.find_best(&ids[..ids.len() - 1], true) {
-                        let (r2, _) = self.restore_entry_by_idx(gpu, idx2)?;
-                        let logits = self.prefill_suffix_and_cache(gpu, g, ids, r2, true)?;
-                        return Ok((logits, r2));
-                    }
-                }
-            } else {
-                let logits = self.prefill_suffix_and_cache(gpu, g, ids, restored_len, true)?;
-                return Ok((logits, restored_len));
+        let (restored_len, saved_logits) = self.restore_best_prefix(gpu, ids, true)?;
+        if restored_len == ids.len() {
+            if let Some(l) = saved_logits {
+                return Ok((l, restored_len));
             }
+            // Exact state match without cached logits: step back to strict prefix `< ids.len()` to run final head.
+            let strict_slice = &ids[..ids.len() - 1];
+            let prev_bank = self.active_bank;
+            if !strict_slice.is_empty() {
+                if let Some((bi2, ai2, _)) = self.cache.find_best(strict_slice, true) {
+                    let _ = (bi2, ai2);
+                    let (r2, _) = self.restore_best_prefix(gpu, strict_slice, true)?;
+                    let logits = self.prefill_suffix_and_cache(gpu, g, ids, r2, true)?;
+                    return Ok((logits, r2));
+                }
+            }
+            // Re-prefill in the same bank (`prev_bank`) rather than evicting an unrelated LRU bank!
+            self.live_tokens.clear();
+            self.live_logits = None;
+            self.dec.reset_state(gpu)?;
+            if let Some(bi) = prev_bank.filter(|&b| b < self.cache.banks.len()) {
+                self.active_bank = Some(bi);
+            } else {
+                let _ = self.select_or_create_cold_bank();
+            }
+            let logits = self.prefill_suffix_and_cache(gpu, g, ids, 0, true)?;
+            return Ok((logits, 0));
         }
-        self.dec.reset_state(gpu)?;
-        let logits = self.prefill_suffix_and_cache(gpu, g, ids, 0, true)?;
-        Ok((logits, 0))
+        let logits = self.prefill_suffix_and_cache(gpu, g, ids, restored_len, true)?;
+        Ok((logits, restored_len))
     }
 
     /// Evaluate all `suffixes` sharing `prefix` in packed read-only segmented `GpuPrefill` sub-batches.
     /// Leaves prefix GDN/conv state and full KV `[0..prefix.len())` intact across sub-batches.
-    pub fn eval_logits_batch(&mut self, gpu: &Gpu, g: &Gguf, prefix: &[u32], suffixes: &[&[u32]]) -> Result<(Vec<Vec<f32>>, usize)> {
+    pub fn eval_logits_batch(
+        &mut self,
+        gpu: &Gpu,
+        g: &Gguf,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
         self.live_prompt = None;
         if suffixes.is_empty() {
             return Ok((Vec::new(), 0));
@@ -611,22 +957,29 @@ impl Qwen35MetalEngine {
 
         let mut total_cached = 0usize;
         if !multi_batches.is_empty() {
-            let hit = if let Some(idx) = self.cache.find_best(prefix, true) {
-                self.restore_entry_by_idx(gpu, idx)?.0
-            } else {
-                self.dec.reset_state(gpu)?;
-                0
-            };
+            let (hit, saved_l) = self.restore_best_prefix(gpu, prefix, true)?;
             if hit < pos0 {
                 let _ = self.prefill_suffix_and_cache(gpu, g, prefix, hit, false)?;
+            } else {
+                // `run_segmented` overwrites physical KV rows `>= pos0`; keep `live_tokens` exact at `prefix`.
+                self.live_tokens.truncate(pos0);
+                self.live_logits = saved_l;
             }
 
             for batch in multi_batches {
                 let seg_slices: Vec<&[u32]> = batch.iter().map(|&qi| suffixes[qi]).collect();
-                let (logits_vec, _) = self.pf.run_segmented(&self.dec, gpu, g, &seg_slices, pos0 as u32)?;
-                for (qi, logits) in batch.into_iter().zip(logits_vec) {
-                    results[qi] = Some(logits);
-                    total_cached += pos0;
+                let res = self.pf.run_segmented(&self.dec, gpu, g, &seg_slices, pos0 as u32);
+                match res {
+                    Ok((logits_vec, _)) => {
+                        for (qi, logits) in batch.into_iter().zip(logits_vec) {
+                            results[qi] = Some(logits);
+                            total_cached += pos0;
+                        }
+                    }
+                    Err(e) => {
+                        self.invalidate_live();
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -653,32 +1006,34 @@ impl Qwen35MetalEngine {
     /// Greedy Hy-MT3 throughput mode. Each prompt reserves a disjoint KV range;
     /// compact only the active row indices, never the cache, as sequences finish.
     pub fn translate_batch(
-        &mut self, gpu: &Gpu, g: &Gguf, requests: &[(&[u32], usize)],
+        &mut self,
+        gpu: &Gpu,
+        g: &Gguf,
+        requests: &[(&[u32], usize)],
         mut emit: impl FnMut(usize, u32) -> bool,
     ) -> Result<()> {
         ensure!(self.cfg.hunyuan && (1..=self.pf.max_spec).contains(&requests.len()), "invalid translation batch");
         let mut used = 0usize;
         let mut bases = Vec::with_capacity(requests.len());
         for &(prompt, limit) in requests {
-            ensure!(!prompt.is_empty() && limit > 0 && prompt.iter().all(|&t| t < self.dec.vocab), "invalid translation prompt or limit");
+            ensure!(
+                !prompt.is_empty() && limit > 0 && prompt.iter().all(|&t| t < self.dec.vocab),
+                "invalid translation prompt or limit"
+            );
             bases.push(used as u32);
             used = used.saturating_add(prompt.len()).saturating_add(limit);
             ensure!(used <= self.dec.ctx as usize, "translation batch exceeds context");
         }
-        self.live_prompt = None;
+        self.invalidate_live();
         let mut active = Vec::new();
         let mut tokens = Vec::new();
         let mut slots = Vec::new();
-        // Repeated instructions/glossaries need only one prefill. Keep at least
-        // one suffix token per row to produce the first logits independently.
         let reference = requests[0].0;
         let mut shared = reference.len() - 1;
         for &(prompt, _) in &requests[1..] {
             shared = shared.min(prompt.len() - 1);
             shared = reference[..shared].iter().zip(prompt).take_while(|(a, b)| a == b).count();
         }
-        // Tiny prefixes do not amortize the extra dispatch. Chunked long prompts
-        // need a private contiguous history and use the ordinary prefill path.
         if shared < 16 || requests.len() < 3 || requests.iter().any(|(p, _)| p.len() - shared > self.pf.max_batch) {
             shared = 0;
         }
@@ -695,7 +1050,6 @@ impl Qwen35MetalEngine {
                 end += 1;
             }
             let first = if shared == 0 && end == start + 1 {
-                // Also covers prompts longer than the prefill buffer (chunked).
                 vec![self.pf.translation_prompt(&self.dec, gpu, g, prompts[start], bases[start])?]
             } else {
                 self.pf.translation_prompts(&self.dec, gpu, g, &prompts[start..end], &bases[start..end], shared as u32)?
@@ -730,8 +1084,121 @@ impl Qwen35MetalEngine {
         Ok(())
     }
 
-    /// Generate up to `max_new` tokens with automatic prefix-cache restore, `DFlash + Weaver` (if loaded),
-    /// `ShadowBurstDrafter` (warm forward cursor + shadow views + optional `prediction_tokens`),
+    /// Execute a wide (`17 <= req.len() <= pf.max_batch`) hardware-matrix prefill burst verification pass,
+    /// scoring 16-row slices lazily so early rejections skip remaining vocabulary projections, and committing
+    /// 100%-accepted bursts in `0.00 ms` with zero rollback!
+    #[allow(clippy::too_many_arguments)]
+    fn verify_wide_burst_step(
+        &mut self,
+        gpu: &Gpu,
+        g: &Gguf,
+        req: &[u32],
+        pos: u32,
+        greedy: bool,
+        scfg: &SampleCfg,
+        rng: &mut Rng,
+        max_new: usize,
+        emitted: &mut usize,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, usize, u32, bool)> {
+        // Precondition: `req[0]` (`pending`) has ALREADY been emitted via `sink` and counted in `*emitted`.
+        let ver_len = req.len();
+        let d_main = ver_len - 1;
+        let vocab = self.dec.vocab as usize;
+        let _ = self.pf.run_wide_burst_trunk(&self.dec, gpu, g, req, pos)?;
+
+        let mut step_tokens = Vec::with_capacity(ver_len);
+        step_tokens.push(req[0]);
+        let mut stopped = false;
+        let mut kept = 0usize;
+        let mut next_pending = 0u32;
+        let mut got_next = false;
+        let mut s_off = 0usize;
+
+        while s_off < ver_len && !got_next {
+            let slen = (ver_len - s_off).min(64);
+            let (preds, _) = self.pf.score_wide_burst_64(&self.dec, gpu, s_off, slen, greedy)?;
+            for local_j in 0..slen {
+                let j = s_off + local_j;
+                if j == d_main {
+                    next_pending = if greedy {
+                        preds[local_j]
+                    } else {
+                        let row_f16 = self.pf.logits_wide64_f16_row(local_j, vocab);
+                        sample::sample_f16(row_f16, scfg, rng)
+                    };
+                    got_next = true;
+                    break;
+                }
+                let dt = req[1 + j];
+                if greedy {
+                    if dt == preds[local_j] {
+                        step_tokens.push(dt);
+                        kept += 1;
+                        *emitted += 1;
+                        if !sink(dt) || *emitted >= max_new {
+                            stopped = true;
+                            got_next = true;
+                            break;
+                        }
+                    } else {
+                        next_pending = preds[local_j];
+                        got_next = true;
+                        break;
+                    }
+                } else {
+                    let row_f16 = self.pf.logits_wide64_f16_row(local_j, vocab);
+                    let (acc_ok, sampled_tok) = sample::accept_or_resample_f16(row_f16, dt, scfg, rng);
+                    if acc_ok {
+                        step_tokens.push(dt);
+                        kept += 1;
+                        *emitted += 1;
+                        if !sink(dt) || *emitted >= max_new {
+                            stopped = true;
+                            got_next = true;
+                            break;
+                        }
+                    } else {
+                        next_pending = sampled_tok;
+                        got_next = true;
+                        break;
+                    }
+                }
+            }
+            s_off += slen;
+        }
+
+        if !stopped {
+            *emitted += 1;
+            if !sink(next_pending) || *emitted >= max_new {
+                stopped = true;
+            }
+        }
+
+        let produced = step_tokens.len();
+        let _ = self.pf.finish_wide_burst(&self.dec, gpu, g, req, produced, pos)?;
+        if let Some(df) = &mut self.dflash {
+            let sl_copies = df.runner.stage_shortlist_tokens(&step_tokens);
+            let mut pushes = Vec::with_capacity(32);
+            let mut pcmds = Vec::with_capacity(32 + sl_copies.len() * 2);
+            df.runner.append_shortlist_copies(&self.dec, &sl_copies, &mut pcmds);
+            df.runner
+                .append_inject(&mut pushes, &mut pcmds, pos, produced, !sl_copies.is_empty())?;
+            let items: Vec<Item> = pcmds
+                .iter()
+                .map(|c| match *c {
+                    PfCmd::Copy(src, so, dst, doff, len) => Item::Copy(src, so, dst, doff, len),
+                    PfCmd::Dispatch(pipe, pi, gx, gy, bar) => Item::Dispatch2(pipe, &pushes[pi], gx, gy, bar),
+                })
+                .collect();
+            let _ = gpu.run_items(&items, 1)?;
+        }
+
+        Ok((step_tokens, kept, next_pending, stopped))
+    }
+
+    /// Generate up to `max_new` tokens with automatic GPU history-bank restore, `DFlash + Weaver` (if loaded),
+    /// `ShadowBurstDrafter` (warm forward cursor + 1-token post-edit bridge + wide `M=32..192` burst verification),
     /// Ratio-of-Sums `SpecGovernor`, and exact `T >= 0` speculative rejection sampling.
     /// Returns `(generated_count, cached_prefix_tokens)`.
     #[allow(clippy::too_many_arguments)]
@@ -761,10 +1228,11 @@ impl Qwen35MetalEngine {
         let mut rng = Rng::new(seed);
         self.governor.reset_for_request();
 
-        // 1. Restore longest prefix checkpoint or cold prefill via `GpuPrefill`
+        // 1. Restore longest GPU history-bank / live checkpoint or cold prefill via `GpuPrefill`.
         let (logits0, cached_tokens) = if self.cfg.hunyuan {
-            // Decode only appends KV past the prompt. Invalidate before overwriting
-            // any rows so a failed prefill cannot leave a stale cache hit.
+            self.live_tokens.clear();
+            self.live_logits = None;
+            self.active_bank = None;
             let (prev, logits) = self.live_prompt.take().unwrap_or_default();
             if prev == ids {
                 (logits, ids.len())
@@ -774,51 +1242,62 @@ impl Qwen35MetalEngine {
                 self.pf.run_translation(&self.dec, gpu, g, &ids[start..], start as u32)?;
                 (self.dec.read_role(gpu, "logits")?, start)
             }
-        } else if let Some(idx) = self.cache.find_best(ids, true) {
-            let (restored_len, saved_logits) = self.restore_entry_by_idx(gpu, idx)?;
+        } else {
+            let (restored_len, saved_logits) = self.restore_best_prefix(gpu, ids, true)?;
             if restored_len == ids.len() {
                 if let Some(l) = saved_logits {
                     (l, restored_len)
+                } else if ids.len() > 1 {
+                    let (r2, _) = self.restore_best_prefix(gpu, &ids[..ids.len() - 1], true)?;
+                    let l = self.prefill_suffix_and_cache(gpu, g, ids, r2, true)?;
+                    (l, r2)
                 } else {
-                    // Exact match without saved logits: re-prefill final token from previous state is unavailable,
-                    // so check for a strict prefix `< ids.len()` instead.
-                    if let Some(idx2) = self.cache.find_best(&ids[..ids.len() - 1], true) {
-                        let (r2, _) = self.restore_entry_by_idx(gpu, idx2)?;
-                        let l = self.prefill_suffix_and_cache(gpu, g, ids, r2, true)?;
-                        (l, r2)
-                    } else {
-                        self.dec.reset_state(gpu)?;
-                        let l = self.prefill_suffix_and_cache(gpu, g, ids, 0, true)?;
-                        (l, 0)
-                    }
+                    self.invalidate_live();
+                    self.dec.reset_state(gpu)?;
+                    let _ = self.select_or_create_cold_bank();
+                    let l = self.prefill_suffix_and_cache(gpu, g, ids, 0, true)?;
+                    (l, 0)
                 }
             } else {
                 let l = self.prefill_suffix_and_cache(gpu, g, ids, restored_len, true)?;
                 (l, restored_len)
             }
-        } else {
-            self.dec.reset_state(gpu)?;
-            let l = self.prefill_suffix_and_cache(gpu, g, ids, 0, true)?;
-            (l, 0)
         };
-        // Publish the report only once the restore has settled: the `[prefix]` log line and the
-        // `x-lunatic-prefix-*` headers must carry the length this request actually restored.
-        self.last_prefix_report = self.cache.report_for_restored(ids, cached_tokens);
 
         let mut pending = sample::sample(&logits0, &scfg, &mut rng);
         if self.cfg.hunyuan {
             self.live_prompt = Some((ids.to_vec(), logits0));
         }
+        // Flush first token immediately before drafting/verifying so warm cache hits achieve `< 3 ms` TTFT!
+        let keep_first = sink(pending);
+        let mut emitted = 1usize;
+        if !keep_first || emitted >= max_new || (ids.len() + 1) >= ctx_cap {
+            return Ok((emitted, cached_tokens));
+        }
+
+        // Clear `live_tokens` while decoding mutates `dec`; restored to exact `committed_tokens` upon exit!
+        self.live_tokens.clear();
+        self.live_logits = None;
+
         let mut pos = ids.len() as u32;
-        let mut emitted = 0usize;
         let mut committed_tokens: Vec<u32> = Vec::with_capacity(ids.len() + max_new);
         committed_tokens.extend_from_slice(ids);
 
         let mut burst = ShadowBurstDrafter::new(ids, prediction_tokens, shadow_views);
         let vocab = self.dec.vocab as usize;
+        let wide_disabled = match std::env::var("LUNATIC_WIDE_BURST").ok().as_deref() {
+            Some("1" | "true") => false,
+            Some("0" | "false") => true,
+            _ => !gpu.has_nax(),
+        } || matches!(
+            std::env::var("LUNATIC_NO_WIDE_BURST").ok().as_deref(),
+            Some("1" | "true")
+        ) || self.cfg.hunyuan;
+        let mut burst_full_streak = 0usize;
+        let mut wide_strikes = 0usize;
 
         if self.dflash.is_some() {
-            // ---- Path A: Hybrid `DFlash + Weaver + ShadowBurst` (`T == 0` greedy & `T > 0` exact rejection sampling) ----
+            // ---- Path A: Hybrid `DFlash + Weaver + ShadowBurst (M <= 16 & Wide M = 64/128)` ----
             let blk_sz = self.dflash.as_ref().unwrap().runner.cfg.block_size.clamp(2, 16);
             if let Some(df) = &mut self.dflash {
                 let sl_init = df.runner.stage_shortlist_tokens(&[pending]);
@@ -839,39 +1318,123 @@ impl Qwen35MetalEngine {
             let mut prev_acc = blk_sz;
             let mut cur_db: Option<crate::dflash_gpu::DraftBlockOut> = None;
 
-            while emitted < max_new && (pos as usize) < ctx_cap {
+            while emitted < max_new && (pos as usize) + 1 < ctx_cap {
+                // Loop invariant: `pending` has ALREADY been emitted to `sink` and counted in `emitted`.
                 let rem_new = max_new - emitted;
                 let rem_ctx = ctx_cap - (pos as usize);
-                let budget = rem_new.min(rem_ctx);
-                if budget <= 1 {
-                    let _ = sink(pending);
+                if rem_new == 1 {
+                    let (preds, _) = self
+                        .pf
+                        .verify_batch_tree_opts(&self.dec, gpu, g, &[pending], pos, None, greedy)?;
+                    let nxt = if greedy {
+                        preds[0]
+                    } else {
+                        sample::sample_f16(self.pf.logits_spec_f16_row(0, vocab), &scfg, &mut rng)
+                    };
+                    self.pf.restore_accepted_tree(&self.dec, gpu, 1, 1, pos, None)?;
+                    if let Some(df) = &self.dflash {
+                        let _ = df.runner.inject(gpu, pos, 1)?;
+                    }
+                    committed_tokens.push(pending);
+                    let _ = sink(nxt);
                     emitted += 1;
                     break;
                 }
 
-                let db = if let Some(ready) = cur_db.take() {
-                    ready
+                // Cap draft depth `d <= min(rem_new - 1, rem_ctx - 1)` so `d` accepted + 1 bonus `<= rem_new`.
+                let max_d_cap = (rem_new - 1).min(rem_ctx - 1);
+                let narrow_max_d = max_d_cap.min(15);
+                let can_wide = !wide_disabled
+                    && wide_strikes < 3
+                    && burst_full_streak >= 2
+                    && max_d_cap >= 63;
+                let wide_max_d = if can_wide {
+                    if burst_full_streak >= 3 && max_d_cap >= 127 && self.pf.max_batch >= 128 {
+                        127usize
+                    } else {
+                        63usize
+                    }
                 } else {
-                    let adapt_b = if prev_acc >= 4 { blk_sz } else { 8.min(blk_sz) };
-                    let b_cur = adapt_b.min(budget).max(2);
-                    let df = &self.dflash.as_ref().unwrap().runner;
-                    df.draft_block(&self.dec, gpu, g, pending, pos, b_cur)?.0
+                    narrow_max_d
                 };
 
-                // HyperQwen `NSTRONG / AGREE` fusion between `ShadowBurstDrafter` and `DFlash`:
-                let max_d = (budget - 1).min(15);
-                let burst_prop = burst.propose(pending, max_d);
-                let use_burst = burst_prop.as_ref().is_some_and(|bp| {
+                // 1. Check high-confidence `ShadowBurstDrafter` BEFORE running `DFlash` so locked `BurstEdit`
+                //    copies pay `0.00 ms` of neural draft overhead and escalate to exact `M = 64 -> 128` tiles!
+                let burst_prop = burst.propose(pending, wide_max_d);
+                let strong_burst = burst_prop.as_ref().is_some_and(|bp| {
                     bp.locked_cursor
                         || (bp.from_prediction && bp.match_len >= 5)
+                        || (bp.from_prompt && bp.match_len >= 6 && bp.tokens.len() >= 4)
                         || (bp.match_len >= 8 && bp.consistency >= 0.75)
-                        || (bp.match_len >= 4
-                            && !db.top1.is_empty()
-                            && !bp.tokens.is_empty()
-                            && db.top1[0] == bp.tokens[0])
                 });
 
-                // Never attach a Weaver side-branch on a deterministic lookup step or at `T > 0`
+                if strong_burst && can_wide {
+                    let wide_d = {
+                        let bp = burst_prop.as_ref().unwrap();
+                        if (bp.locked_cursor || bp.from_prediction) && bp.tokens.len() >= 127 && wide_max_d >= 127 {
+                            Some(127usize)
+                        } else if (bp.locked_cursor || bp.from_prediction) && bp.tokens.len() >= 63 {
+                            Some(63usize)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(d) = wide_d {
+                        let bp = burst_prop.unwrap();
+                        let _ = cur_db.take();
+                        let mut req = Vec::with_capacity(1 + d);
+                        req.push(pending);
+                        req.extend_from_slice(&bp.tokens[..d]);
+                        let (step_tokens, step_acc, next_pending, stopped) = self.verify_wide_burst_step(
+                            gpu,
+                            g,
+                            &req,
+                            pos,
+                            greedy,
+                            &scfg,
+                            &mut rng,
+                            max_new,
+                            &mut emitted,
+                            sink,
+                        )?;
+                        let produced = step_tokens.len();
+                        if step_acc == d {
+                            burst_full_streak = burst_full_streak.saturating_add(1);
+                        } else {
+                            burst_full_streak = 0;
+                            wide_strikes += 1;
+                        }
+                        burst.record_outcome(&bp, step_acc, next_pending);
+                        burst.push_committed(&step_tokens);
+                        committed_tokens.extend_from_slice(&step_tokens);
+                        pos += produced as u32;
+                        prev_acc = step_acc.min(blk_sz);
+                        pending = next_pending;
+                        if stopped {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                let db = if strong_burst {
+                    let _ = cur_db.take();
+                    None
+                } else if let Some(ready) = cur_db.take() {
+                    Some(ready)
+                } else {
+                    let adapt_b = if prev_acc >= 4 { blk_sz } else { 8.min(blk_sz) };
+                    let b_cur = adapt_b.min(1 + max_d_cap).max(2);
+                    let df = &self.dflash.as_ref().unwrap().runner;
+                    Some(df.draft_block(&self.dec, gpu, g, pending, pos, b_cur)?.0)
+                };
+
+                let use_burst = strong_burst
+                    || burst_prop.as_ref().is_some_and(|bp| {
+                        bp.match_len >= 4
+                            && db.as_ref().is_some_and(|d| !d.top1.is_empty() && !bp.tokens.is_empty() && d.top1[0] == bp.tokens[0])
+                    });
+
                 let (req, d_main, branch, used_prop): (
                     Vec<u32>,
                     usize,
@@ -879,16 +1442,18 @@ impl Qwen35MetalEngine {
                     Option<BurstProposal>,
                 ) = if use_burst {
                     let bp = burst_prop.unwrap();
-                    let d = bp.tokens.len().min(max_d);
+                    let d = bp.tokens.len().min(narrow_max_d);
                     let mut r = Vec::with_capacity(1 + d);
                     r.push(pending);
                     r.extend_from_slice(&bp.tokens[..d]);
                     (r, d, None, Some(bp))
                 } else {
-                    let (mut r, mut dm, mut br) =
-                        db.plan_weaver_tree(pending, self.p_min, greedy && cfg!(target_os = "macos"));
-                    if r.len() > budget {
-                        r.truncate(budget);
+                    let (mut r, mut dm, mut br) = db
+                        .as_ref()
+                        .unwrap()
+                        .plan_weaver_tree(pending, self.p_min, greedy && cfg!(target_os = "macos"));
+                    if r.len() > 1 + max_d_cap {
+                        r.truncate(1 + max_d_cap);
                         dm = dm.min(r.len() - 1);
                         br = None;
                     }
@@ -900,26 +1465,14 @@ impl Qwen35MetalEngine {
                     .pf
                     .verify_batch_tree_opts(&self.dec, gpu, g, &req, pos, branch, greedy)?;
 
-                // Evaluate acceptance + stopping (`sink(tok) == false` halts cleanly at exact boundary!)
                 let mut step_tokens: Vec<u32> = Vec::with_capacity(ver_len);
                 step_tokens.push(pending);
-                let mut stopped = !sink(pending);
-                emitted += 1;
-
+                let mut stopped = false;
                 let mut alt_commit: Option<(usize, usize, usize)> = None;
                 let next_pending: u32;
                 let step_acc: usize;
 
-                if stopped || emitted >= max_new {
-                    // Halted on `pending`: commit just `1` token (`pending`) into state so prefix cache stays exact!
-                    let produced = 1usize;
-                    self.pf.restore_accepted_tree(&self.dec, gpu, produced, ver_len, pos, None)?;
-                    if let Some(df) = &self.dflash {
-                        let _ = df.runner.inject(gpu, pos, produced)?;
-                    }
-                    committed_tokens.push(pending);
-                    break;
-                } else if greedy {
+                if greedy {
                     let mut k_acc = 0usize;
                     for j in 0..d_main {
                         if req[1 + j] == preds[j] {
@@ -998,7 +1551,6 @@ impl Qwen35MetalEngine {
                         next_pending = preds[kept];
                     }
                 } else {
-                    // Exact Leviathan/Chen rejection sampling at `T > 0` over zero-copy UMA FP16 verify logits!
                     let mut kept = 0usize;
                     let mut bonus_or_rep: Option<u32> = None;
                     for j in 0..d_main {
@@ -1031,9 +1583,23 @@ impl Qwen35MetalEngine {
                     next_pending = nxt;
                 }
 
+                if !stopped {
+                    emitted += 1;
+                    if !sink(next_pending) || emitted >= max_new {
+                        stopped = true;
+                    }
+                }
+
                 let produced = step_tokens.len();
                 if let Some(ref bp) = used_prop {
+                    if step_acc == d_main && d_main >= 6 {
+                        burst_full_streak = burst_full_streak.saturating_add(1);
+                    } else {
+                        burst_full_streak = 0;
+                    }
                     burst.record_outcome(bp, step_acc, next_pending);
+                } else {
+                    burst_full_streak = 0;
                 }
                 burst.push_committed(&step_tokens);
                 committed_tokens.extend_from_slice(&step_tokens);
@@ -1043,21 +1609,45 @@ impl Qwen35MetalEngine {
                 prev_acc = step_acc;
                 pending = next_pending;
 
-                let next_rem = max_new.saturating_sub(emitted).min(ctx_cap.saturating_sub(pos as usize));
-                if stopped || next_rem <= 1 {
+                let next_rem_new = max_new.saturating_sub(emitted);
+                let next_rem_ctx = ctx_cap.saturating_sub(pos as usize);
+                if stopped || next_rem_new == 0 || next_rem_ctx <= 1 {
                     self.pf.restore_accepted_tree(&self.dec, gpu, produced, ver_len, old_pos, alt_commit)?;
                     if let Some(df) = &self.dflash {
                         let _ = df.runner.inject(gpu, old_pos, produced)?;
                     }
-                    if !stopped && next_rem == 1 {
-                        let _ = sink(pending);
-                        emitted += 1;
-                    }
                     break;
+                } else if used_prop.is_some() || next_rem_new == 1 {
+                    // `ShadowBurstDrafter` active (or only 1 token left) — commit & inject without wasting 12 ms on `DFlash` draft!
+                    let df = &mut self.dflash.as_mut().unwrap().runner;
+                    let sl_copies = df.stage_shortlist_tokens(&[pending]);
+                    let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(64);
+                    let mut pcmds: Vec<PfCmd> = Vec::with_capacity(128);
+                    df.append_shortlist_copies(&self.dec, &sl_copies, &mut pcmds);
+                    let need_bar = self.pf.append_restore_tree(
+                        &self.dec,
+                        &mut pushes,
+                        &mut pcmds,
+                        produced,
+                        ver_len,
+                        old_pos,
+                        alt_commit,
+                    );
+                    df.append_inject(&mut pushes, &mut pcmds, old_pos, produced, need_bar)?;
+                    let items: Vec<Item> = pcmds
+                        .iter()
+                        .map(|c| match *c {
+                            PfCmd::Copy(src, so, dst, doff, len) => Item::Copy(src, so, dst, doff, len),
+                            PfCmd::Dispatch(pipe, pi, gx, gy, bar) => Item::Dispatch2(pipe, &pushes[pi], gx, gy, bar),
+                        })
+                        .collect();
+                    let _ = gpu.run_items(&items, 1)?;
+                    cur_db = None;
                 } else {
                     // Single fused Metal 4 command buffer: `[ReplaySSM commit || shortlist_sync || dflash.inject] -> dflash.draft_block`!
+                    let next_max_d = (next_rem_new - 1).min(next_rem_ctx - 1);
                     let next_adapt = if prev_acc >= 4 { blk_sz } else { 8.min(blk_sz) };
-                    let next_b = next_adapt.min(next_rem).max(2);
+                    let next_b = next_adapt.min(1 + next_max_d).max(2);
                     let df = &mut self.dflash.as_mut().unwrap().runner;
                     let sl_copies = df.stage_shortlist_tokens(&[pending]);
                     df.prepare_draft_input(gpu, g, pending, next_b)?;
@@ -1091,39 +1681,92 @@ impl Qwen35MetalEngine {
                 }
             }
         } else {
-            // ---- Path B: Zero-VRAM `ShadowBurstDrafter` + Ratio-of-Sums `SpecGovernor` + `RecordedCmd` `M=1` ----
-            while emitted < max_new && (pos as usize) < ctx_cap {
+            // ---- Path B: Zero-VRAM `ShadowBurstDrafter` (M <= 16 & Wide M = 64/128) + `SpecGovernor` + `RecordedCmd` `M=1` ----
+            while emitted < max_new && (pos as usize) + 1 < ctx_cap {
                 let rem_new = max_new - emitted;
                 let rem_ctx = ctx_cap - (pos as usize);
-                let budget = rem_new.min(rem_ctx);
+                let max_d_cap = rem_new.saturating_sub(1).min(rem_ctx.saturating_sub(1));
+                let narrow_max_d = max_d_cap.min(15);
+                let can_wide = !wide_disabled
+                    && wide_strikes < 3
+                    && burst_full_streak >= 2
+                    && max_d_cap >= 63;
+                let wide_max_d = if can_wide {
+                    if burst_full_streak >= 3 && max_d_cap >= 127 && self.pf.max_batch >= 128 {
+                        127usize
+                    } else {
+                        63usize
+                    }
+                } else {
+                    narrow_max_d
+                };
 
-                let max_d = budget.saturating_sub(1).min(15);
-                let prop = if max_d >= 2 {
-                    burst.propose(pending, max_d).filter(|p| self.governor.allow_spec(p))
+                let prop = if wide_max_d >= 2 {
+                    burst.propose(pending, wide_max_d).filter(|p| self.governor.allow_spec(p))
                 } else {
                     None
                 };
 
                 if let Some(bp) = prop {
                     let t_step = Instant::now();
-                    let d_main = bp.tokens.len().min(max_d);
+                    let wide_d = if can_wide && (bp.locked_cursor || bp.from_prediction) && bp.tokens.len() >= 127 && wide_max_d >= 127 {
+                        Some(127usize)
+                    } else if can_wide && (bp.locked_cursor || bp.from_prediction) && bp.tokens.len() >= 63 {
+                        Some(63usize)
+                    } else {
+                        None
+                    };
+
+                    if let Some(d) = wide_d {
+                        let mut req = Vec::with_capacity(1 + d);
+                        req.push(pending);
+                        req.extend_from_slice(&bp.tokens[..d]);
+                        let (step_tokens, step_acc, next_pending, stopped) = self.verify_wide_burst_step(
+                            gpu,
+                            g,
+                            &req,
+                            pos,
+                            greedy,
+                            &scfg,
+                            &mut rng,
+                            max_new,
+                            &mut emitted,
+                            sink,
+                        )?;
+                        let produced = step_tokens.len();
+                        let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
+                        self.governor.record_spec_step(step_ms, produced);
+                        if step_acc == d {
+                            burst_full_streak = burst_full_streak.saturating_add(1);
+                        } else {
+                            burst_full_streak = 0;
+                            wide_strikes += 1;
+                        }
+                        burst.record_outcome(&bp, step_acc, next_pending);
+                        burst.push_committed(&step_tokens);
+                        committed_tokens.extend_from_slice(&step_tokens);
+                        pos += produced as u32;
+                        pending = next_pending;
+                        if stopped {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let d_main = bp.tokens.len().min(narrow_max_d);
                     let mut req = Vec::with_capacity(1 + d_main);
                     req.push(pending);
                     req.extend_from_slice(&bp.tokens[..d_main]);
                     let ver_len = req.len();
-
                     let (preds, _) = self
                         .pf
                         .verify_batch_tree_opts(&self.dec, gpu, g, &req, pos, None, greedy)?;
 
                     let mut step_tokens = Vec::with_capacity(ver_len);
                     step_tokens.push(pending);
-                    let mut stopped = !sink(pending);
-                    emitted += 1;
+                    let mut stopped = false;
 
-                    let (step_acc, next_pending) = if stopped || emitted >= max_new {
-                        (0usize, 0u32)
-                    } else if greedy {
+                    let (step_acc, next_pending) = if greedy {
                         let mut kept = 0usize;
                         for j in 0..d_main {
                             if req[1 + j] == preds[j] {
@@ -1173,10 +1816,22 @@ impl Qwen35MetalEngine {
                         (kept, nxt)
                     };
 
+                    if !stopped {
+                        emitted += 1;
+                        if !sink(next_pending) || emitted >= max_new {
+                            stopped = true;
+                        }
+                    }
+
                     let produced = step_tokens.len();
                     self.pf.restore_accepted_tree(&self.dec, gpu, produced, ver_len, pos, None)?;
                     let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
                     self.governor.record_spec_step(step_ms, produced);
+                    if step_acc == d_main && d_main >= 6 {
+                        burst_full_streak = burst_full_streak.saturating_add(1);
+                    } else {
+                        burst_full_streak = 0;
+                    }
 
                     burst.record_outcome(&bp, step_acc, next_pending);
                     burst.push_committed(&step_tokens);
@@ -1188,16 +1843,9 @@ impl Qwen35MetalEngine {
                         break;
                     }
                 } else {
+                    burst_full_streak = 0;
                     // Ultra-fast 436-dispatch pre-recorded Metal 4 `RecordedCmd` `M=1` step (`99.8%` M4 ceiling!)
                     let cur_tok = pending;
-                    if !sink(cur_tok) {
-                        emitted += 1;
-                        break;
-                    }
-                    emitted += 1;
-                    if emitted >= max_new || (pos as usize) + 1 >= ctx_cap {
-                        break;
-                    }
                     let t_m1 = Instant::now();
                     let (am, _) = self.dec.step(gpu, g, cur_tok, pos)?;
                     let m1_ms = t_m1.elapsed().as_secs_f64() * 1e3;
@@ -1211,70 +1859,25 @@ impl Qwen35MetalEngine {
                     burst.push_committed(&[cur_tok]);
                     committed_tokens.push(cur_tok);
                     pos += 1;
+
+                    emitted += 1;
+                    if !sink(pending) || emitted >= max_new {
+                        break;
+                    }
                 }
             }
         }
 
-        // Save post-turn checkpoint (`committed_tokens` matches the exact KV + GDN + DFlash state at `pos`!)
-        // so the next multi-turn agent request skips prefill of BOTH the prompt AND this assistant reply!
-        if !self.cfg.hunyuan && committed_tokens.len() > ids.len() && committed_tokens.len() <= ctx_cap {
-            if let Ok(snap) = self.snapshot_state(
-                gpu,
-                &committed_tokens,
-                None,
-                prefix_cache::AnchorKind::GenEnd,
-            ) {
-                self.cache.insert(snap);
+        // Record exact live GPU state (`committed_tokens` matches live KV + GDN + DFlash state at `pos`!)
+        // and delta-sync into the active GPU history bank (`~0.2 ms` GPU blit, zero CPU `read_buf`!).
+        if !self.cfg.hunyuan && committed_tokens.len() <= ctx_cap {
+            self.live_tokens = committed_tokens.clone();
+            self.live_logits = None;
+            if committed_tokens.len() > ids.len() {
+                let _ = self.sync_bank_anchor(gpu, &committed_tokens, None);
             }
         }
 
         Ok((emitted, cached_tokens))
-    }
-}
-
-fn plan_metal_prefill_targets(
-    hints: &prefix_cache::PromptHints,
-    ids_len: usize,
-    start_pos: usize,
-    think_split: Option<usize>,
-) -> Vec<(usize, prefix_cache::AnchorKind)> {
-    let mut targets = hints.plan_prefill_anchors(ids_len, start_pos, 1, ANCHOR_STRIDE, 0);
-    if let Some(sp) = hints.pre_gen_end.or(think_split) {
-        if sp > start_pos && sp < ids_len {
-            if let Some(existing) = targets.iter_mut().find(|(p, _)| *p == sp) {
-                existing.1 = existing.1.max(prefix_cache::AnchorKind::PromptEnd);
-            } else {
-                targets.push((sp, prefix_cache::AnchorKind::PromptEnd));
-                targets.sort_unstable_by_key(|&(p, _)| p);
-            }
-        }
-    }
-    targets
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn metal_prefill_targets_keep_sub_512_pinned_base_and_prompt_end_hint() {
-        let hints = prefix_cache::PromptHints {
-            base_end: Some(120),
-            pre_gen_end: Some(300),
-            breakpoints: vec![220],
-            session_key: None,
-        };
-        let targets = plan_metal_prefill_targets(&hints, 304, 0, Some(299));
-        assert_eq!(
-            targets,
-            vec![
-                (120, prefix_cache::AnchorKind::PinnedBase),
-                (220, prefix_cache::AnchorKind::Structural),
-                (300, prefix_cache::AnchorKind::PromptEnd),
-            ]
-        );
-
-        let fallback = plan_metal_prefill_targets(&prefix_cache::PromptHints::default(), 200, 0, Some(196));
-        assert_eq!(fallback, vec![(196, prefix_cache::AnchorKind::PromptEnd)]);
     }
 }

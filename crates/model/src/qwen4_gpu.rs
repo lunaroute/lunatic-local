@@ -372,9 +372,13 @@ impl DenseW {
                     let pc = PcQ8 { n_rows: self.rows, n_blocks: self.k / 32, mode: 0 };
                     return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(64), 1));
                 }
-                // Keep `one_row = true` at `m == 1` (and when `qctx.exact` requests bit-for-bit M=1 reduction shape);
-                // for `m >= 2` (`!qctx.exact`), `one_row = false` enables activation SLM caching across 8..16 rows/WG!
-                let one_row = (m == 1 || qctx.exact) && self.rows <= 512 && self.k >= 2048;
+                // Keep `one_row = true` on Vulkan across all `m` (preserving exact M=1 vs M>=2
+                // reduction-tree parity on `Q8_0` K=8192 Hyper-Connections and 8x occupancy on small rows);
+                // on macOS Metal for `m >= 2` (`!qctx.exact`), `one_row = false` enables `gemv_q8.metal`
+                // activation SLM caching across 8..16 rows/WG.
+                let one_row = (!cfg!(target_os = "macos") || m == 1 || qctx.exact)
+                    && self.rows <= 512
+                    && self.k >= 2048;
                 let two_rows = cfg!(target_os = "macos") && !one_row && !qctx.exact && m >= 2 && self.rows >= 256;
                 let p = pipe_q8_m_opt_rows(gpu, m, one_row, two_rows, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 let pc = PcQ8 { n_rows: self.rows, n_blocks: self.k / 32, mode: 0 };
@@ -444,6 +448,11 @@ impl DenseW {
                 }
                 let nb1_q6k = self.canon == Canonical::Q6K && self.k == 256;
                 let xe = nb1_q6k && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
+                let rdna_nb1 = nb1_q6k
+                    && cfg!(target_os = "linux")
+                    && gpu.coop_mat_i8_rdna3
+                    && gpu.subgroup.1 <= 32
+                    && gpu.subgroup.2 >= 32;
                 let metal_nb1 = nb1_q6k && cfg!(target_os = "macos");
                 let metal_two = cfg!(target_os = "macos")
                     && !nb1_q6k
@@ -456,6 +465,20 @@ impl DenseW {
                 } else {
                     0
                 };
+                let kq_contig_binds = [
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[out],
+                    &keep[out],
+                    &keep[out],
+                    &keep[out],
+                    &keep[out],
+                    &keep[out],
+                    &keep[out],
+                    &keep[out],
+                ];
                 let p = if xe {
                     gpu.new_pipe(
                         kernels::KQ_SPV,
@@ -464,6 +487,27 @@ impl DenseW {
                         256,
                         &[(0, 7), (1, 192), (2, 18), (3, m), (4, 1), (5, 0), (6, 1)],
                     )?
+                } else if rdna_nb1 {
+                    // Pack 4 independent K=256 Q6_K rows per 32 lanes (`SINGLE_BLOCK=true`, 32 rows/WG).
+                    // Use Wave32 for M <= 4 and RADV's native Wave64 for M > 4 to avoid VGPR pressure.
+                    if m <= 4 {
+                        gpu.new_pipe_sg(
+                            kernels::KQ_SPV,
+                            &kq_contig_binds,
+                            8,
+                            256,
+                            &[(0, 7), (1, 192), (2, 18), (3, m), (4, 1), (5, 0), (6, 1)],
+                            32,
+                        )?
+                    } else {
+                        gpu.new_pipe(
+                            kernels::KQ_SPV,
+                            &kq_contig_binds,
+                            8,
+                            256,
+                            &[(0, 7), (1, 192), (2, 18), (3, m), (4, 1), (5, 0), (6, 1)],
+                        )?
+                    }
                 } else if metal_nb1 {
                     pipe_kq_contig_m_spec(gpu, self.canon, m, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 } else if metal_two {
@@ -475,7 +519,7 @@ impl DenseW {
                     pipe_kq_contig_m(gpu, self.canon, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 };
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
-                let gx = self.rows.div_ceil(if xe { 32 } else if metal_nb1 || metal_two { 16 } else { 8 });
+                let gx = self.rows.div_ceil(if xe || rdna_nb1 { 32 } else if metal_nb1 || metal_two { 16 } else { 8 });
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Bf16 | Canonical::F16 if x_f32 != qctx.i_dummy => {
@@ -1644,9 +1688,11 @@ impl Qwen4Gpu {
         let i_am_vals = alloc_f32(&mut keep, gpu, m_cap * 64)?;
         let i_am_idxs = alloc_f32(&mut keep, gpu, m_cap * 64)?;
         let i_argmax = alloc_f32(&mut keep, gpu, m_cap)?;
-        // Tiny Q6KP scratch buffers (~33 KiB total: `i_q6kp_up` aliases `i_logits` with 0 extra bytes!)
+        // Tiny Q6KP scratch buffers: give `i_q6kp_up` its own `DEVICE_LOCAL` buffer instead of aliasing
+        // `i_logits` (`HOST_CACHED` GTT on AMD RADV), so screened greedy `Q6KP_OP_SCREEN`/`RESCORE` never
+        // write/read intermediate u8 bounds across non-`DEVICE_LOCAL` host-cached memory!
         let i_q6kp_xm = alloc_f32(&mut keep, gpu, if q6kp_lo2_u32.is_some() { m_cap * (e / 16) * 4 } else { 4 })?;
-        let i_q6kp_up = i_logits;
+        let i_q6kp_up = alloc_bytes(&mut keep, gpu, if q6kp_lo2_u32.is_some() { (m_cap * vocab).max(4) as u64 } else { 16 })?;
         let q6kp_met_words = if m_cap > 4 { 4200 } else { 2100 };
         let i_q6kp_met = alloc_f32(&mut keep, gpu, if q6kp_lo2_u32.is_some() { q6kp_met_words } else { 4 })?;
 

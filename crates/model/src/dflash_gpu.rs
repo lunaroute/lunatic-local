@@ -85,11 +85,15 @@ impl DFlashConfig {
         let block_size = m.get_u32("dflash.block_size").unwrap_or(16) as usize;
         let target_layers: Vec<usize> = m
             .get_u32_array("dflash.target_layers")
+            .or_else(|| m.get_u32_array("dflash.target_layer_ids"))
             .context("dflash.target_layers")?
             .into_iter()
             .map(|x| x as usize)
             .collect();
-        let mask_token_id = m.get_u32("tokenizer.ggml.mask_token_id").unwrap_or(248077);
+        let mask_token_id = m
+            .get_u32("tokenizer.ggml.mask_token_id")
+            .or_else(|| m.get_u32("dflash.mask_token_id"))
+            .unwrap_or(248077);
         Ok(Self {
             n_layer,
             n_embd,
@@ -237,6 +241,8 @@ struct MmPipes {
     p64: usize, // BN=64 (prefill inject)
     p16: usize, // BN=16 (draft B=9..16 & step inject)
     p8: usize,  // BN=8  (draft B=2..8  & step inject)
+    bm_16: u32,
+    bm_8: u32,
     rows: u32,
     k: u32,
 }
@@ -411,7 +417,7 @@ impl DFlashGpu {
         let i_k = alloc_bytes(&mut keep, gpu, (bmax * nkv * hd * 4) as u64)?;
         let i_v = alloc_bytes(&mut keep, gpu, (bmax * nkv * hd * 4) as u64)?;
         let i_mid16 = alloc_bytes(&mut keep, gpu, (bmax * ffn.max(nh * hd) * 2) as u64)?;
-        let i_gate = alloc_bytes(&mut keep, gpu, (bmax * ffn * 2) as u64)?;
+        let i_gate = alloc_bytes(&mut keep, gpu, (bmax * 2 * ffn * 2) as u64)?;
         let i_up = alloc_bytes(&mut keep, gpu, (bmax * ffn * 2) as u64)?;
         let i_logits = alloc_bytes(&mut keep, gpu, (bmax * vocab * 4) as u64)?;
         let i_am_vals = alloc_bytes(&mut keep, gpu, (bmax * 128 * 4) as u64)?;
@@ -451,7 +457,9 @@ impl DFlashGpu {
                           need_p64: bool|
          -> Result<MmPipes> {
             let bm_16 = if cfg!(target_os = "macos") { 32 } else { 64 };
-            let bm_8 = if cfg!(target_os = "macos") { 32 } else { 64 };
+            // Apple7..9 (M1-M4): `32x8` (`BK=64`) hits the 4-WG/core software-pipelined kernel;
+            // Apple10+  (M5+):   `64x8` (`SUB_M=16`) on `rows >= 2048` unlocks hardware NAX `matmul2d`!
+            let bm_8 = if cfg!(target_os = "macos") && (!gpu.has_nax() || rows < 2048) { 32 } else { 64 };
             let p16 = push_pipe(
                 pipes,
                 pipe_q4_mm_acc(
@@ -514,7 +522,7 @@ impl DFlashGpu {
             } else {
                 p16
             };
-            Ok(MmPipes { p64, p16, p8, rows, k })
+            Ok(MmPipes { p64, p16, p8, bm_16, bm_8, rows, k })
         };
 
         // 1. Target feature fusion encoder: `fc.weight` (`[n_taps * E -> E]`) + `enc.output_norm.weight`
@@ -522,7 +530,12 @@ impl DFlashGpu {
         ensure!(fc_rows as usize == e && fc_k as usize == cfg.target_layers.len() * e,
             "DFlash fc.weight does not match target tap geometry");
         let mm_fc = make_pipes(&mut pipes, &keep, fc_c, fc_p, fc_fmt, fc_rows, fc_k, taps_f16, &keep[i_ctx_f32], false, true)?;
-        let enc_nw = upload_f32(&mut keep, gpu, &dequant_1d(g_dft, "enc.output_norm.weight")?)?;
+        let enc_nw = upload_f32(
+            &mut keep,
+            gpu,
+            &dequant_1d(g_dft, "enc.output_norm.weight")
+                .or_else(|_| dequant_1d(g_dft, "hidden_norm.weight"))?,
+        )?;
         let p_enc_norm = push_pipe(
             &mut pipes,
             Elem::new_ext(
@@ -597,8 +610,45 @@ impl DFlashGpu {
                 &mut pipes,
                 Elem::new_ext(gpu, &keep[i_h], &keep[i_dummy], &keep[fnw], &keep[i_dummy], &keep[i_x_f16], &keep[i_y], &keep[i_dummy])?.pipe,
             );
-            let mm_ffn_gate = make_pipes(&mut pipes, &keep, gc, gp, gfmt, grows, gk, &keep[i_x_f16], &keep[i_gate], true, false)?;
-            let mm_ffn_up = make_pipes(&mut pipes, &keep, uc, up, ufmt, urows, uk, &keep[i_x_f16], &keep[i_up], true, false)?;
+            let g_name = format!("blk.{il}.ffn_gate.weight");
+            let u_name = format!("blk.{il}.ffn_up.weight");
+            let (mm_ffn_gate, mm_ffn_up) = match (sc_dft.tensor(&g_name), sc_dft.tensor(&u_name)) {
+                (Some(eg), Some(eu))
+                    if cfg!(target_os = "macos")
+                        && eg.canonical == eu.canonical
+                        && eu.codes_off == eg.codes_off + eg.codes_len
+                        && eu.params_off == eg.params_off + eg.params_len =>
+                {
+                    let raw = sc_dft.raw_bytes();
+                    let cb = upload_sidecar_stream(
+                        gpu,
+                        sc_dft,
+                        eg.codes_off,
+                        &raw[eg.codes_off as usize..(eu.codes_off + eu.codes_len) as usize],
+                    )?;
+                    keep.push(cb);
+                    let fci = keep.len() - 1;
+                    let pb = if eg.params_len + eu.params_len > 0 {
+                        upload_sidecar_stream(
+                            gpu,
+                            sc_dft,
+                            eg.params_off,
+                            &raw[eg.params_off as usize..(eu.params_off + eu.params_len) as usize],
+                        )?
+                    } else {
+                        gpu.alloc(4)?
+                    };
+                    keep.push(pb);
+                    let fpi = keep.len() - 1;
+                    let fused = make_pipes(&mut pipes, &keep, fci, fpi, gfmt, grows + urows, gk, &keep[i_x_f16], &keep[i_gate], true, false)?;
+                    let empty = MmPipes { p64: 0, p16: 0, p8: 0, bm_16: 32, bm_8: 32, rows: 0, k: uk };
+                    (fused, empty)
+                }
+                _ => (
+                    make_pipes(&mut pipes, &keep, gc, gp, gfmt, grows, gk, &keep[i_x_f16], &keep[i_gate], true, false)?,
+                    make_pipes(&mut pipes, &keep, uc, up, ufmt, urows, uk, &keep[i_x_f16], &keep[i_up], true, false)?,
+                ),
+            };
             let p_swiglu = push_pipe(
                 &mut pipes,
                 Elem::new(gpu, &keep[i_gate], &keep[i_up], &keep[i_dummy], &keep[i_dummy], &keep[i_mid16])?.pipe,
@@ -656,10 +706,17 @@ impl DFlashGpu {
         let lm_k = lm_t.dims[0] as u32;
         let full_vocab = lm_t.dims[1] as usize;
 
+        let default_shortlist = if cfg!(target_os = "macos")
+            && gpu.device_local_heap_bytes() >= (48u64 << 30)
+        {
+            0usize
+        } else {
+            57_344usize
+        };
         let req_shortlist: usize = std::env::var("LUNATIC_DFLASH_VOCAB")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(57_344);
+            .unwrap_or(default_shortlist);
         let lm_ent = sc_tgt.tensor(lm_name);
         ensure!(full_vocab == vocab && lm_k as usize == e, "DFlash target output shape mismatch");
         let can_shortlist = req_shortlist >= 4096
@@ -671,7 +728,7 @@ impl DFlashGpu {
             });
 
         let bm_16 = if cfg!(target_os = "macos") { 32 } else { 64 };
-        let bm_8 = if cfg!(target_os = "macos") { 32 } else { 64 };
+        let bm_8 = if cfg!(target_os = "macos") && !gpu.has_nax() { 32 } else { 64 };
         let lm_out_mode = u32::from(cfg!(target_os = "macos"));
 
         let (draft_vocab, lm_p16, lm_p8, shortlist) = if can_shortlist {
@@ -818,8 +875,7 @@ impl DFlashGpu {
                     t2d,
                 }),
             )
-        } else {
-            let (_, lm_meta) = lm.context("Wave32 DFlash requires a compatible LM shortlist (LUNATIC_DFLASH_VOCAB=57344)")?;
+        } else if let Some((_, lm_meta)) = lm {
             let p16 = push_pipe(
                 &mut pipes,
                 pipe_q4_mm_acc(
@@ -861,11 +917,66 @@ impl DFlashGpu {
                 p16
             };
             (full_vocab as u32, p16, p8, None)
+        } else {
+            let ent = lm_ent.context("missing target LM head sidecar tensor")?;
+            let cb = upload_sidecar_stream(gpu, sc_tgt, ent.codes_off, sc_tgt.codes(ent))?;
+            keep.push(cb);
+            let ci = keep.len() - 1;
+            let pb = if ent.params_len > 0 {
+                upload_sidecar_stream(gpu, sc_tgt, ent.params_off, sc_tgt.params(ent))?
+            } else {
+                gpu.alloc(4)?
+            };
+            keep.push(pb);
+            let pi = keep.len() - 1;
+            let p16 = push_pipe(
+                &mut pipes,
+                pipe_q4_mm_acc(
+                    gpu,
+                    lm_fmt,
+                    true,
+                    lm_out_mode,
+                    bm_16,
+                    16,
+                    false,
+                    &keep[ci],
+                    &keep[pi],
+                    &keep[i_x_f16],
+                    &keep[i_logits],
+                    &keep[i_tab],
+                    &keep[i_dummy],
+                )?,
+            );
+            let p8 = if cfg!(target_os = "macos") {
+                push_pipe(
+                    &mut pipes,
+                    pipe_q4_mm_acc(
+                        gpu,
+                        lm_fmt,
+                        true,
+                        lm_out_mode,
+                        bm_8,
+                        8,
+                        false,
+                        &keep[ci],
+                        &keep[pi],
+                        &keep[i_x_f16],
+                        &keep[i_logits],
+                        &keep[i_tab],
+                        &keep[i_dummy],
+                    )?,
+                )
+            } else {
+                p16
+            };
+            (full_vocab as u32, p16, p8, None)
         };
         let mm_lm = MmPipes {
             p64: lm_p16,
             p16: lm_p16,
             p8: lm_p8,
+            bm_16,
+            bm_8,
             rows: draft_vocab,
             k: lm_k,
         };
@@ -989,13 +1100,11 @@ impl DFlashGpu {
         let eps = self.cfg.rms_eps;
         let rbase = self.cfg.rope_base;
 
-        let bm_16 = if cfg!(target_os = "macos") { 32u32 } else { 64u32 };
-        let bm_8 = if cfg!(target_os = "macos") { 32u32 } else { 64u32 };
         let pick_mm = |m: &MmPipes| -> (usize, u32, u32) {
             if n_tok <= 8 {
-                (m.p8, m.rows.div_ceil(bm_8), 1)
+                (m.p8, m.rows.div_ceil(m.bm_8), 1)
             } else if n_tok <= 16 {
-                (m.p16, m.rows.div_ceil(bm_16), 1)
+                (m.p16, m.rows.div_ceil(m.bm_16), 1)
             } else {
                 (m.p64, m.rows.div_ceil(64), nt.div_ceil(64))
             }
@@ -1049,7 +1158,6 @@ impl DFlashGpu {
         let scale = 1.0f32 / (hd as f32).sqrt();
         let nt = block_len as u32;
         let use_p8 = block_len <= 8;
-        let bm_cur = if cfg!(target_os = "macos") { 32u32 } else { 64u32 };
 
         let mut add = |pi: usize, p: Vec<u8>, gx: u32, gy: u32, bar: bool| {
             let idx = pushes.len();
@@ -1057,9 +1165,9 @@ impl DFlashGpu {
             out_cmds.push(PfCmd::Dispatch(&self.pipes[pi], idx, gx, gy, bar));
         };
         let add_mm = |add: &mut dyn FnMut(usize, Vec<u8>, u32, u32, bool), m: &MmPipes, bar: bool| {
-            let pi = if use_p8 { m.p8 } else { m.p16 };
+            let (pi, bm) = if use_p8 { (m.p8, m.bm_8) } else { (m.p16, m.bm_16) };
             let pc = PcQ4Mm { m: m.rows, n: nt, k: m.k, split_k: 1, hc: 0 };
-            add(pi, bytemuck::bytes_of(&pc).to_vec(), m.rows.div_ceil(bm_cur), 1, bar);
+            add(pi, bytemuck::bytes_of(&pc).to_vec(), m.rows.div_ceil(bm), 1, bar);
         };
 
         for (li, l) in self.layers.iter().enumerate() {
@@ -1087,8 +1195,13 @@ impl DFlashGpu {
 
             add(l.p_ffn_norm, elem_push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), nt, 1, true);
             add_mm(&mut add, &l.mm_ffn_gate, true);
-            add_mm(&mut add, &l.mm_ffn_up, false);
-            add(l.p_swiglu, elem_push(elementwise::PF_SWIGLU_F16, nt * ffn, 0.0, 0.0, 1, 0, 0), (nt * ffn).div_ceil(256), 1, true);
+            let swiglu_a1 = if l.mm_ffn_up.rows > 0 {
+                add_mm(&mut add, &l.mm_ffn_up, false);
+                0
+            } else {
+                ffn
+            };
+            add(l.p_swiglu, elem_push(elementwise::PF_SWIGLU_F16, nt * ffn, 0.0, 0.0, 1, swiglu_a1, 0), (nt * ffn).div_ceil(256), 1, true);
             add_mm(&mut add, &l.mm_ffn_down, true);
         }
 
@@ -1164,6 +1277,18 @@ impl DFlashGpu {
             .collect();
         let secs = gpu.run_items(&items, 1)?;
         Ok((self.read_draft_out(gpu, block_len)?, secs))
+    }
+
+    /// Borrow DFlash's 6-layer `(kv_k, kv_v)` GPU buffers for zero-host-copy `Item::Copy` history banks.
+    pub fn kv_bufs(&self) -> Vec<(&Buf, &Buf)> {
+        self.layers
+            .iter()
+            .map(|l| (&self.keep[l.i_kv_k], &self.keep[l.i_kv_v]))
+            .collect()
+    }
+
+    pub fn kv_row_bytes(&self) -> usize {
+        self.cfg.n_head_kv * self.cfg.head_dim * 2
     }
 
     /// Snapshot the first `pos` tokens of DFlash's 6-layer FP16 KV cache for lossless multi-turn prefix caching.

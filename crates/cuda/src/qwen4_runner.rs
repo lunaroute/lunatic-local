@@ -10,7 +10,7 @@ use crate::qwen4_dflash2::Qwen4DFlash2;
 use crate::qwen4_weights::{Qwen4LayerWeights, Qwen4MixerWeights, Qwen4Weights};
 use crate::runner::{align256, env_flag, CudaOpts, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    Context, Device, DeviceBuffer, Graph, GraphExec, HostMappedBuffer, Kernels, LaunchConfig, Sm, Stream,
+    Context, Device, DeviceBuffer, Event, Graph, GraphExec, HostMappedBuffer, Kernels, LaunchConfig, Sm, Stream,
 };
 use crate::tp::{Tp2Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::DevExperts;
@@ -378,6 +378,9 @@ pub struct Qwen4Cuda {
     sm: Sm,
     ctx: Context,
     stream: Stream,
+    shexp_stream: Stream,
+    ev_shexp_fork: Event,
+    ev_shexp_join: Event,
     kernels: Kernels,
     weights: Qwen4Weights,
     dflash2: Option<Qwen4DFlash2>,
@@ -721,12 +724,17 @@ impl Qwen4Cuda {
         if let Some(ple) = weights.ple_table.as_mut() {
             let avail_after_slots = ctx.memory_for_slots().unwrap_or(0);
             let tp_w = if tp_ep.is_some() { 2 } else { 1 };
+            let ple_enabled = crate::host::device_ple_enabled(
+                dev.is_integrated().unwrap_or(false),
+                env_flag("LUNATIC_DEVICE_PLE"),
+                env_flag("LUNATIC_NO_DEVICE_PLE"),
+            );
             let upload_ok = crate::host::should_upload_device_ple(
                 avail_after_slots,
                 ple.total_bytes(),
                 n_slots,
                 tp_w,
-                env_flag("LUNATIC_DEVICE_PLE") && !env_flag("LUNATIC_NO_DEVICE_PLE"),
+                ple_enabled,
             );
             if upload_ok {
                 if let Ok(Some(dev_ple)) = ple.try_upload_device(&ctx) {
@@ -899,6 +907,9 @@ impl Qwen4Cuda {
         };
 
         let persistent_grid = kernels.persistent_cta_grid("ink2_nvfp4_mlp_persistent", 128, 2).unwrap_or(kernels.sm_count);
+        let shexp_stream = Stream::new(&ctx, 0)?;
+        let ev_shexp_fork = Event::new_disable_timing(&ctx)?;
+        let ev_shexp_join = Event::new_disable_timing(&ctx)?;
         let (free_end, _) = ctx.mem_info()?;
         let vram_used = total_vram.saturating_sub(free_end);
         let _ = free_before;
@@ -916,6 +927,9 @@ impl Qwen4Cuda {
             sm,
             ctx,
             stream,
+            shexp_stream,
+            ev_shexp_fork,
+            ev_shexp_join,
             kernels,
             weights,
             dflash2,
@@ -1047,6 +1061,16 @@ impl Qwen4Cuda {
     }
 
     fn fill_ple_host_batched(&mut self, slot_ids: &[usize], toks: &[u32]) {
+        if self.weights.device_ple.is_some() {
+            let dst_i32: &mut [i32] = bytemuck::cast_slice_mut(self.scratch.ple_emb_host.host_slice_mut());
+            for (b, (&sl, &tok)) in slot_ids.iter().zip(toks.iter()).enumerate() {
+                let prev = self.slots[sl].ple_prev;
+                dst_i32[b * 2] = prev[0].map_or(-1, |v| v as i32);
+                dst_i32[b * 2 + 1] = prev[1].map_or(-1, |v| v as i32);
+                self.slots[sl].ple_prev = [Some(tok), prev[0]];
+            }
+            return;
+        }
         let Some(ple) = &self.weights.ple_table else {
             return;
         };
@@ -1095,9 +1119,14 @@ impl Qwen4Cuda {
                 has_inject: i32::from(hc_w.has_inject),
                 ..Default::default()
             };
-            let tiled = rowwise && self.sm == Sm::Sm121a && matches!(m, 8 | 16) && matches!(down_rows, 256 | 260);
-            let (kernel, grid) = if tiled {
+            let use_hc_tiled = rowwise
+                && matches!(self.sm, Sm::Sm120a | Sm::Sm121a)
+                && matches!(down_rows, 256 | 260)
+                && !env_flag("Q4_NO_HC_TILED");
+            let (kernel, grid) = if use_hc_tiled && matches!(m, 4 | 8 | 12 | 16) {
                 ("q4_hc_down_4x2_fp8", [(down_rows as u32).div_ceil(8), 2, (m / 4) as u32])
+            } else if use_hc_tiled && m == 2 {
+                ("q4_hc_down_2x2_fp8", [(down_rows as u32).div_ceil(8), 2, 1])
             } else if rowwise {
                 ("q4_hc_down_m1_fp8", [(down_rows as u32).div_ceil(4), 2, m as u32])
             } else {
@@ -1240,10 +1269,19 @@ impl Qwen4Cuda {
         let inter_sh = self.cfg.shared_expert_intermediate_size;
         let use_pdl = !env_flag("INK_NO_PDL");
 
-        // 1. Shared Expert (`w13 -> swiglu_gated -> down`)
+        let use_shexp_aux = m <= 16 && mxfp8_sc.is_none() && !env_flag("Q4_NO_SHEXP_AUX");
+        let sh_stream = if use_shexp_aux {
+            self.ev_shexp_fork.record(&self.stream)?;
+            self.ev_shexp_fork.wait_on(&self.shexp_stream)?;
+            &self.shexp_stream
+        } else {
+            &self.stream
+        };
+
+        // 1. Shared Expert (`w13 -> swiglu_gated -> down`), overlapped on `shexp_stream` when `m <= 16`!
         lw.shexp_w13.as_ref().gemm_bf16_ex(
             &self.kernels,
-            &self.stream,
+            sh_stream,
             self.scratch.mixed_bf16.ptr(),
             self.scratch.shexp_w13.ptr(),
             m,
@@ -1262,12 +1300,12 @@ impl Qwen4Cuda {
             top_k: top_k as i32,
             ..Default::default()
         };
-        let mut lcfg_sh = LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream);
+        let mut lcfg_sh = LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], sh_stream);
         lcfg_sh.pdl = use_pdl;
         unsafe { self.kernels.launch("q4_shexp_swiglu_gated", &lcfg_sh, &mut sh_a)? };
         lw.shexp_down.as_ref().gemm_bf16_ex(
             &self.kernels,
-            &self.stream,
+            sh_stream,
             self.scratch.shexp_mid.ptr(),
             self.scratch.shexp_out.ptr(),
             m,
@@ -1396,6 +1434,10 @@ impl Qwen4Cuda {
                 unsafe { self.kernels.launch("ink2_mxfp8_quant_mid", &lcfg_qm, &mut mx)? };
                 unsafe { self.kernels.launch("ink2_mxfp8_w2", &lcfg_w2, &mut mx)? };
             }
+            if use_shexp_aux {
+                self.ev_shexp_join.record(&self.shexp_stream)?;
+                self.ev_shexp_join.wait_on(&self.stream)?;
+            }
             return Ok(());
         }
 
@@ -1470,6 +1512,10 @@ impl Qwen4Cuda {
 
             unsafe { self.kernels.launch("ink2_nvfp4_w2", &lcfg_w13, &mut ma)? };
         }
+        if use_shexp_aux {
+            self.ev_shexp_join.record(&self.shexp_stream)?;
+            self.ev_shexp_join.wait_on(&self.stream)?;
+        }
         Ok(())
     }
 
@@ -1535,12 +1581,15 @@ impl Qwen4Cuda {
         for (l, lw) in self.weights.layers.iter().enumerate() {
             // Optional PLE at Layer 1 (before attn_hc!)
             if let Some(ple_w) = &lw.ple {
-                if !batched && self.weights.device_ple.is_some() {
-                    let mut dga = self.make_dev_ple_args(slot, tok_ids_ptr, m, 0).unwrap();
+                if self.weights.device_ple.is_some() {
+                    let mut dga = self.make_dev_ple_args(slot, tok_ids_ptr, m, usize::from(batched) as u64).unwrap();
+                    if batched {
+                        dga.d_prev = self.scratch.ple_emb_host.ptr();
+                    }
                     let mut lcfg_dg = LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream);
                     lcfg_dg.pdl = use_pdl;
                     unsafe { self.kernels.launch("q4_ple_ngram_gather_dev", &lcfg_dg, &mut dga)? };
-                    if !spec_verify {
+                    if !batched && !spec_verify {
                         let mut lcfg_ap = LaunchConfig::new([1, 1, 1], [1, 1, 1], &self.stream);
                         lcfg_ap.pdl = use_pdl;
                         unsafe { self.kernels.launch("q4_ple_advance_prev", &lcfg_ap, &mut dga)? };
@@ -1973,8 +2022,12 @@ impl Qwen4Cuda {
 
                         if !force_dense_qsa && (max_pools_vis > top_pools || d_pos != 0 || batched) {
                             let grid_p = (max_pools_vis.max(1) as u32).div_ceil(8);
-                            let small = self.sm == Sm::Sm121a && !batched && self.tp_ep.is_none() && sub_m <= 16
-                                && (inh, ihd, kp, self.cfg.indexer_budget) == (4, 128, 4, 2048);
+                            let small = matches!(self.sm, Sm::Sm120a | Sm::Sm121a)
+                                && !batched
+                                && self.tp_ep.is_none()
+                                && sub_m <= 16
+                                && (inh, ihd, kp, self.cfg.indexer_budget) == (4, 128, 4, 2048)
+                                && !env_flag("Q4_NO_IDX_DEC");
                             let (score, select, grid_p) = if small {
                                 let cap = (self.kernels.sm_count * 6).div_ceil(sub_m as u32);
                                 ("q4_qsa_indexer_score_decode", "q4_qsa_indexer_topk_decode", grid_p.min(cap))
@@ -2757,10 +2810,13 @@ impl Qwen4Cuda {
             return Ok(stats);
         }
         let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0);
-        let single_spark = self.sm == Sm::Sm121a && self.n_slots == 1 && self.tp_ep.is_none();
+        let single_gpu_df2_sample = matches!(self.sm, Sm::Sm120a | Sm::Sm121a)
+            && self.n_slots == 1
+            && self.tp_ep.is_none()
+            && !env_flag("Q4_NO_DF2_SAMPLE");
         let dyn_shortlist = self.n_slots == 1 && !env_flag("Q4_NO_DYN_SHORTLIST");
         let is_df2_worker = matches!(draft_sync, Some((_, false))) && self.has_peer_df2;
-        let use_df2 = (self.dflash2.is_some() || is_df2_worker) && (greedy || single_spark);
+        let use_df2 = (self.dflash2.is_some() || is_df2_worker) && (greedy || single_gpu_df2_sample);
 
         let t_pf = std::time::Instant::now();
         let tok0 = self.prefill_first(0, prompt, sample, use_df2, cache)?;
@@ -2986,6 +3042,12 @@ impl Qwen4Cuda {
             self.slots[dst].ple_hist.ptr(),
             self.slots[src].ple_hist.ptr(),
             self.slots[src].ple_hist.len(),
+            &self.stream,
+        )?;
+        crate::runtime::copy_dtod_async(
+            self.slots[dst].d_ple_prev.ptr(),
+            self.slots[src].d_ple_prev.ptr(),
+            self.slots[src].d_ple_prev.len(),
             &self.stream,
         )?;
         for l in 0..self.slots[src].gdn.len() {
@@ -3501,7 +3563,20 @@ impl Qwen4Cuda {
             }
         }
         // Fill `ple_emb_host` for all `B * W` tokens without mutating `ple_prev` yet
-        if let Some(ple) = &self.weights.ple_table {
+        if self.weights.device_ple.is_some() {
+            let dst_i32: &mut [i32] = bytemuck::cast_slice_mut(self.scratch.ple_emb_host.host_slice_mut());
+            for bi in 0..b {
+                let sl = slot_ids[bi];
+                let mut prev = self.slots[sl].ple_prev;
+                for t in 0..w {
+                    let row = bi * w + t;
+                    let tok = all_toks[row];
+                    dst_i32[row * 2] = prev[0].map_or(-1, |v| v as i32);
+                    dst_i32[row * 2 + 1] = prev[1].map_or(-1, |v| v as i32);
+                    prev = [Some(tok), prev[0]];
+                }
+            }
+        } else if let Some(ple) = &self.weights.ple_table {
             let ple_dim = self.cfg.ple_embed_dim;
             let dst_all: &mut [u16] = bytemuck::cast_slice_mut(self.scratch.ple_emb_host.host_slice_mut());
             for bi in 0..b {

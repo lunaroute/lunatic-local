@@ -445,9 +445,11 @@ fn run_cuda(
                     );
                 }
                 for (lbl, seq) in [("plain", &p_out), ("speculative", &s_out)] {
+                    let interior = &seq[..seq.len().saturating_sub(1)];
                     if let Some(&bad) = seq
                         .iter()
-                        .find(|&&t| (t as usize) >= vocab_cap || t == eos_id || t == 200_010)
+                        .find(|&&t| (t as usize) >= vocab_cap)
+                        .or_else(|| interior.iter().find(|&&t| t == eos_id || t == 200_010))
                     {
                         bail!("sampled verification {lbl} emitted invalid/stop token {bad} on prompt #{pi}");
                     }

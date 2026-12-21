@@ -134,7 +134,7 @@ fn lane_consumes(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_matvec<const HY_MT3: bool>(
+fn add_matvec<const HY_MT3: bool, const TWO_ROWS: bool>(
     gpu: &Gpu,
     sc: &Sidecar,
     keep: &[Buf],
@@ -148,8 +148,8 @@ fn add_matvec<const HY_MT3: bool>(
     out: usize,
 ) -> Result<()> {
     let plan = kernels::Resident::plan(sc, name)?;
-    let (pipe, meta) = kernels::matvec_with_metal_tiles(
-        gpu, sc, &plan, &keep[x], &keep[xq], &keep[xsa], &keep[out], HY_MT3,
+    let (pipe, meta) = kernels::matvec_with_metal_tiles_opts(
+        gpu, sc, &plan, &keep[x], &keep[xq], &keep[xsa], &keep[out], HY_MT3, TWO_ROWS,
     )?;
     mv_idx.insert(name.to_string(), push_pipe(pipes, pipe));
     metas.push(meta);
@@ -309,7 +309,12 @@ impl GpuDecode {
         let mut knorm_idx = HashMap::new();
         let mut attn_prep_idx = HashMap::new();
         let mut attend_fused_idx = HashMap::new();
-        let add_matvec = if cfg.hunyuan { add_matvec::<true> } else { add_matvec::<false> };
+        let allow_2row = cfg!(target_os = "macos") && share == 0.0;
+        let add_matvec = match (cfg.hunyuan, allow_2row) {
+            (true, _) => add_matvec::<true, true>,
+            (false, true) => add_matvec::<false, true>,
+            (false, false) => add_matvec::<false, false>,
+        };
         let mut conv_ab_idx = HashMap::new();
         let mut append_idx = HashMap::new();
         let mut attend_idx = HashMap::new();

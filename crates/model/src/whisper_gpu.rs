@@ -640,13 +640,24 @@ impl WhisperGpu {
         })
     }
 
+    fn encoder_bn(&self, _gpu: &Gpu, _t_enc: usize) -> u32 {
+        // B390: reuse weights across more frames on full Large v3, not Turbo.
+        #[cfg(target_os = "linux")]
+        if (_gpu.props.vendor_id, _gpu.props.device_id) == (0x8086, 0xb082)
+            && self.quant.enc == WeightFmt::Q4_1 && self.cfg.dec_layers == 32 && _t_enc == 1500
+        {
+            return 256;
+        }
+        MM_TILE
+    }
+
     fn build_encoder_cmd(&self, gpu: &Gpu, t_enc: usize) -> Result<(RecordedCmd, Vec<Pipe>)> {
         let mut lp: Vec<Pipe> = Vec::new();
         let push_p = |ps: &mut Vec<Pipe>, p: Pipe| -> usize { ps.push(p); ps.len() - 1 };
         let d = &self.keep[self.i_dummy];
         let mut enc_meta: Vec<(usize, Vec<u8>, u32, u32, u32, bool)> = Vec::new();
 
-        let (bm, bn) = (MM_TILE, MM_TILE);
+        let (bm, bn) = (MM_TILE, self.encoder_bn(gpu, t_enc));
         let push_mm = |ps: &mut Vec<Pipe>,
                        meta: &mut Vec<(usize, Vec<u8>, u32, u32, u32, bool)>,
                        w: &EncW,
@@ -883,10 +894,11 @@ impl WhisperGpu {
             for _ in 0..5 { let _ = gpu.submit_recorded(&cmd)?; }
             Ok(t0.elapsed().as_secs_f64() * 1e3 / 5.0)
         };
+        let bn = self.encoder_bn(gpu, t_enc);
         let time_mm = |w: &EncW, xb: usize, yb: usize| -> Result<f64> {
-            let p = pipe_q4_mm_acc(gpu, w.fmt, true, 1, MM_TILE, MM_TILE, false, &self.keep[w.ci], &self.keep[w.pi], &self.keep[xb], &self.keep[yb], d, d)?;
+            let p = pipe_q4_mm_acc(gpu, w.fmt, true, 1, MM_TILE, bn, false, &self.keep[w.ci], &self.keep[w.pi], &self.keep[xb], &self.keep[yb], d, d)?;
             let pc_s = PcQ4Mm { m: w.rows, n: t32, k: w.k, split_k: 1, hc: 1 };
-            time_op(&p, bytemuck::bytes_of(&pc_s), w.rows.div_ceil(MM_TILE), t32.div_ceil(MM_TILE))
+            time_op(&p, bytemuck::bytes_of(&pc_s), w.rows.div_ceil(MM_TILE), t32.div_ceil(bn))
         };
 
         let t_qkv = time_mm(&el.qkv, self.i_enc_norm, self.i_enc_big1)?;

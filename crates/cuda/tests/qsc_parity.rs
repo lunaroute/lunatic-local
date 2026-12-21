@@ -2054,6 +2054,8 @@ fn qsc_nvfp4_m16_and_scale_oracle_cubins_embedded() -> Result<()> {
         }
         for req in [
             "qsc_gemv_nvfp4_m1_4row",
+            "qsc_moe_w2_nvfp4_m1_8l",
+            "qsc_moe_w2_nvfp4_o1_8l_lpt",
             "qsc_gemm_imma32_nvfp4_m8",
             "qsc_gemm_imma32_nvfp4_m16",
             "qsc_gemm_imma32_q4k_m16",

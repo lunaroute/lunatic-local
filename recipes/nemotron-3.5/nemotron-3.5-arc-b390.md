@@ -1,0 +1,71 @@
+# Nemotron on Intel Arc B390
+
+Core Ultra X7 358H, 32 GB UMA, Mesa ANV 26.3.1 on AC. One Vulkan process at a time, context 32,768, one slot. [Raw Responses observations, Decision payloads and latencies](nemotron-3.5-arc-b390-2026-12-21.json). Both targets are Q4_K_M; these results do not cover Lightning, Super or other quants.
+
+| Hugging Face checkpoint | Revision | File SHA-256 | `info` estimate |
+|---|---|---|---:|
+| `lmstudio-community/NVIDIA-Nemotron-3-Nano-4B-GGUF` | `f4732c3cd1c961777138b226030e6c17f6f7db84` | `083af225449463dd7c38bebc888f9dcad187b834d8b15e08c297dda37c968b50` | 3.75 GiB |
+| `ggml-org/NVIDIA-Nemotron-3.5-Decision-8B-GGUF` | `be8a762f2ec4572a4e1498fd080c122e4cdbda04` | `70d8ea741be0d1a896dac4b4dc57c750ac62a994dc919e5c47e6c72e8c0a0768` | 5.21 GiB |
+
+## Nano generation
+
+Mean Responses decode tok/s over two fresh processes per build in A/B/B/A order (`2faa256` → `b352cbf`). Same prompts, seed 42, text hashes, token counts and zero cached tokens across runs. Each paired gain exceeded both within-build spreads. No external draft. The standard greedy coding prompt stopped at 30/96 in two baseline runs; the greedy control uses the essay instead, without changing the length check.
+
+| Request | Base | Candidate | Change |
+|---|---:|---:|---:|
+| Sampled code, 128 tokens | 32.82 | 35.56 | +8.3% |
+| Sampled prose, 128 tokens | 32.27 | 35.51 | +10.0% |
+| Greedy prose, 96 tokens | 32.85 | 36.63 | +11.5% |
+
+A separate final rerun after the long-prompt fix (`nano_final` in the archive, F1/F4 `2faa256`, F2/F3 `430074c`) matched all short fingerprints. Sampled code 32.80 → 35.36 (+7.8%) and prose 31.53 → 34.81 (+10.4%) cleared repeat noise again. Greedy 33.86 → 36.50 did **not** clear the 2.48 tok/s base spread in both pairs; treat its gain as inconclusive. The earlier B1/B4 base and B2/B3 candidate measurements above are not pooled with this run.
+
+The scalar decoder already computes the next ID. The profiled greedy request discarded 90 full 512 KiB reads before the change and needed none afterwards. For sampled code/prose the median transfer took 1,771/3,540 µs before and 26/24 µs after (127 rows per case). Only decode logits prefer coherent cached Intel UMA memory. The shared prefill scratch, bank updates, verification and sampling arithmetic are unchanged.
+
+Two inherited parity failures were not quantization errors. On first use the Mamba scan saw nonzero values in 16,384/16,384 dense Q5_0 and 728/16,384 MoE Q8 synthetic state entries. Initializing the engine like a reset raised CPU/prefill cosine from 0.997363 to 0.999999 and 0.024605 to 1.000000 respectively. The real Nano CPU check gave the same top ID (1050) in both builds: prefill cosine 1.000000, max error 0.006479; scalar 0.999837, max error 0.191158. This is not bit-exact CPU/GPU parity. In a separate base/candidate GPU comparison, all 8,650,752 f32 scores matched bit-for-bit (33- and 512-token prompts using `(193*i + 997) % 30000`, one prefill and 32 scalar steps each). The next full row after greedy generation matched replay with public `step` calls.
+
+### Long prompts
+
+Both the original base and `b352cbf` lost the Vulkan device on the first long request. Linux `xe` reported a timed-out job; the local compute limit was 5 s. `430074c` splits Intel Linux prefills above 512 tokens into submissions of at most 64 dispatches with continuation barriers. This preserves the 2,048-token chunks, matrix shapes and recurrent state. With the split, processing a late chunk took 6.3 s in total across four submissions, without a reset.
+
+In the archive, `SL` is the base with only the split and `FL` is `430074c`. Both matched on the 9,129- and 9,130-token inputs (256 outputs, zero cached each). This is a functional check, not a long speed comparison or a guarantee at 32K. Reproduce on the fixed revision after the short requests:
+
+```sh
+(git show 2faa256:crates/model/src/sample.rs; git show 2faa256:crates/vk/shaders/gemv_q8.comp) > /tmp/nano-prefix.txt
+python3 scripts/bench_qwen4_b390.py --port 18099 --context-file /tmp/nano-prefix.txt
+```
+
+## Decision inference
+
+No generation or performance change for Decision. The default `state_sees_own_question` layout was used. In separate profiling, four 4,096-element readouts took a median 0.49 ms to transfer and 2.42 ms to score against 256 labels, a small fraction of end-to-end latency. We did not change the layout or arithmetic for a speed claim.
+
+Mean HTTP wall ms across four fresh processes (same code path). Each served `/v1/decisions` then `/v1/systemone`; only the very first request per process is cold. Warm means the engine and workspace are reused, not a prefix-cache hit. Every probability matched by question name across ordering and repeats within its own endpoint. The two APIs serialize state differently.
+
+| Endpoint | First single | Four | Reversed four | Warm single | Warm four |
+|---|---:|---:|---:|---:|---:|
+| `/v1/decisions` | 503 | 1,421 | 1,512 | 444 | 1,543 |
+| `/v1/systemone` | 401 | 1,336 | 1,337 | 397 | 1,324 |
+
+## Reproduction
+
+Set `NANO` and `NEMOTRON_DECISION_GGUF` to the respective absolute GGUF paths. Build each revision separately and reuse its checkpoint's `.qsc`. Do not run the server concurrently with the tests.
+
+```sh
+export NEMOTRON_DECISION_GGUF
+cargo build --release --locked --features vulkan -p lunatic-local --bin lunatic-local --bin perf_nemotron
+cargo test --release --locked -p model --test nemotron_h --test nemotron_decision -- --include-ignored --test-threads=1 --nocapture
+target/release/perf_nemotron --vulkan --model "$NANO" --ctx 32768 --pp 512 --n-gen 128 --check-cpu-parity
+target/release/lunatic-local serve "$NANO" --host 127.0.0.1 --port 18099 --ctx 32768 --slots 1 --no-mmproj
+```
+
+In another terminal, run these calls from the checkout with the [strict SSE checker](../../scripts/bench_qwen4_b390.py). Decode is `(tokens - 1) / (last_delta - first_delta)`; wall rate includes the prompt.
+
+```sh
+PYTHONPATH=scripts python3 - <<'PY'
+import bench_qwen4_b390 as b
+b.run(18099, 'warmup', 'List all US states in alphabetical order.', 0, 24)
+for case in [('code', b.CODE, 1, 128), ('prose', b.PROSE, .7, 128), ('greedy', b.PROSE, 0, 96)]:
+    print(b.run(18099, *case))
+PY
+```
+
+For Decision, substitute `"$NEMOTRON_DECISION_GGUF"` in the serve command. POST each archived `four_question_request` as JSON to the named endpoint, taking first just `duplicate`, then all four, reversed, `duplicate` and all four again. Check `answers` by name including each option's probability, not just the winner. The ignored real-model parity test prints a hardcoded Q8_0 label; the path supplied here was Q4_K_M (four candidate scores, cosine 1.000000, max error 0.029469).

@@ -428,7 +428,11 @@ pub fn pipe_q8_m(gpu: &Gpu, m: u32, codes: &Buf, params: &Buf, q8: &Buf, sa: &Bu
 }
 
 pub fn pipe_q8_m_rows(gpu: &Gpu, m: u32, two_rows: bool, codes: &Buf, params: &Buf, q8: &Buf, sa: &Buf, out: &Buf) -> Result<Pipe> {
-    gpu.new_pipe(GEMV_Q8_SPV, &[codes, params, q8, sa, out], 12, 256, &[(0, m), (2, two_rows as u32)])
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(GEMV_Q8_SPV, &[codes, params, q8, sa, out], 12, 256, &[(0, m), (2, two_rows as u32)], 32)
+    } else {
+        gpu.new_pipe(GEMV_Q8_SPV, &[codes, params, q8, sa, out], 12, 256, &[(0, m), (2, two_rows as u32)])
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

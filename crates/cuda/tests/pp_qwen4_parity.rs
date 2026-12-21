@@ -672,9 +672,15 @@ fn qwen38_flash_next_pp_tp_end_to_end_parity() -> Result<()> {
         (2, 1, PleModePref::GpuVram),
         (2, 1, PleModePref::CpuPread),
     ];
-    // Integrated Tegra/GB10 (`sm_121a`) exposes 2 hardware compute queues, so simulating >2
-    // mutually spin-waiting GPU ranks on a single integrated GPU aliases odd stages onto one queue.
-    if n_gpus >= 4 || !dev0.is_integrated().unwrap_or(false) {
+    // Integrated Tegra/GB10 (`sm_121a`) exposes 2 hardware compute queues, and default CUDA
+    // `CUDA_DEVICE_MAX_CONNECTIONS=8` aliases 4-rank PPxTP (`12` streams) onto shared queues when
+    // simulated on a single GPU (`n_gpus < 4`). Require either >= 4 physical GPUs or explicit
+    // `CUDA_DEVICE_MAX_CONNECTIONS >= 16` before simulating 4 mutually spin-waiting ranks on 1 GPU.
+    let max_conns = std::env::var("CUDA_DEVICE_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(8);
+    if n_gpus >= 4 || (!dev0.is_integrated().unwrap_or(false) && max_conns >= 16) {
         configs.push((4, 1, PleModePref::GpuVram));
         configs.push((2, 2, PleModePref::GpuVram));
     }

@@ -2346,6 +2346,59 @@ LF_DEV void qsc_moe_w13_m1_impl(const QscMoeArgs& a) {
                     }
                 }
             }
+        } else if constexpr (FMT == QSC_FMT_NVFP4) {
+            // Fused 2-row `NVFP4` inner loop: loads `x_q8`/`x_ds` ONCE per pair, shares 4-byte `pw`
+            // block scales across lane pairs, and streams codes with `__ldcs` (`L2::evict_first`)!
+            auto pack4 = [](uint32_t nibs) -> uint32_t {
+                uint32_t p = (nibs & 0x000F000Fu) | ((nibs >> 4) & 0x00F000F0u);
+                return (p & 0xFFu) | ((p >> 8) & 0xFF00u);
+            };
+            int n_b32_round = (n_b32 + 31) & ~31;
+            int src_l2 = lane & ~1;
+            int half32 = lane & 1;
+            int sh0 = half32 * 16;
+            for (int b32 = lane; b32 < n_b32_round; b32 += 32) {
+                int blk = b32 >> 1;
+                uint32_t pw0 = (half32 == 0 && b32 < n_b32 && v0) ? __ldg((const uint32_t*)(rp0 + (int64_t)blk * 4)) : 0u;
+                uint32_t pw1 = (half32 == 0 && b32 < n_b32 && v1) ? __ldg((const uint32_t*)(rp1 + (int64_t)blk * 4)) : 0u;
+                pw0 = __shfl_sync(0xffffffffu, pw0, src_l2);
+                pw1 = __shfl_sync(0xffffffffu, pw1, src_l2);
+                if (b32 < n_b32) {
+                    int4 xlo = __ldg((const int4*)(xq4 + b32 * 8));
+                    int4 xhi = __ldg((const int4*)(xq4 + b32 * 8 + 4));
+                    float dx0 = __ldg(a.x_ds + b32 * 2).x * exp_sc;
+                    float dx1 = __ldg(a.x_ds + b32 * 2 + 1).x * exp_sc;
+                    int64_t coff = (int64_t)blk * 32 + half32 * 16;
+                    if (v0) {
+                        uint4 raw0 = __ldcs((const uint4*)(rc0 + coff));
+                        float d0 = qsc_ue4m3_half((uint8_t)((pw0 >> sh0) & 0xFFu)) * dx0;
+                        float d1 = qsc_ue4m3_half((uint8_t)((pw0 >> (sh0 + 8)) & 0xFFu)) * dx1;
+                        int id0 = __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw0.x & 0x0F0F0F0Fu)), xlo.x,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw0.y & 0x0F0F0F0Fu)), xlo.y,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw0.x >> 4) & 0x0F0F0F0Fu)), xlo.z,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw0.y >> 4) & 0x0F0F0F0Fu)), xlo.w, 0))));
+                        int id1 = __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw0.z & 0x0F0F0F0Fu)), xhi.x,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw0.w & 0x0F0F0F0Fu)), xhi.y,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw0.z >> 4) & 0x0F0F0F0Fu)), xhi.z,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw0.w >> 4) & 0x0F0F0F0Fu)), xhi.w, 0))));
+                        a0[0] = fmaf(d0, (float)id0, fmaf(d1, (float)id1, a0[0]));
+                    }
+                    if (v1) {
+                        uint4 raw1 = __ldcs((const uint4*)(rc1 + coff));
+                        float d0 = qsc_ue4m3_half((uint8_t)((pw1 >> sh0) & 0xFFu)) * dx0;
+                        float d1 = qsc_ue4m3_half((uint8_t)((pw1 >> (sh0 + 8)) & 0xFFu)) * dx1;
+                        int id0 = __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw1.x & 0x0F0F0F0Fu)), xlo.x,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw1.y & 0x0F0F0F0Fu)), xlo.y,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw1.x >> 4) & 0x0F0F0F0Fu)), xlo.z,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw1.y >> 4) & 0x0F0F0F0Fu)), xlo.w, 0))));
+                        int id1 = __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw1.z & 0x0F0F0F0Fu)), xhi.x,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4(raw1.w & 0x0F0F0F0Fu)), xhi.y,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw1.z >> 4) & 0x0F0F0F0Fu)), xhi.z,
+                                  __dp4a((int)lf_unpack_e2m1x4_to_s8x4(pack4((raw1.w >> 4) & 0x0F0F0F0Fu)), xhi.w, 0))));
+                        a1[0] = fmaf(d0, (float)id0, fmaf(d1, (float)id1, a1[0]));
+                    }
+                }
+            }
         } else {
             for (int b32 = lane; b32 < n_b32; b32 += 32) {
                 if (v0) qsc_accum_b32_spec<FMT, 1>(FMT, rc0, rp0, b32, exp_sc, xq4, a.x_ds, k4, n_sub16, &tok0, 1, a0);
@@ -3565,6 +3618,27 @@ LF_DEV void qsc_unpack_b32_dp4a(
         uint4 v1 = L2_PF ? qsc_ldcs_l2_256_u4((const uint4*)(cp + 16)) : __ldg((const uint4*)(cp + 16));
         w8[0] = v0.x; w8[1] = v0.y; w8[2] = v0.z; w8[3] = v0.w;
         w8[4] = v1.x; w8[5] = v1.y; w8[6] = v1.z; w8[7] = v1.w;
+    } else if constexpr (FMT == QSC_FMT_NVFP4) {
+        auto pack4 = [](uint32_t nibs) -> uint32_t {
+            uint32_t p = (nibs & 0x000F000Fu) | ((nibs >> 4) & 0x00F000F0u);
+            return (p & 0xFFu) | ((p >> 8) & 0xFF00u);
+        };
+        int blk = b32 >> 1;
+        int half32 = b32 & 1;
+        const uint16_t* rp16 = (const uint16_t*)(rp + (int64_t)blk * 4 + half32 * 2);
+        uint16_t sp = L2_PF ? __ldcs(rp16) : __ldg(rp16);
+        dl0 = qsc_ue4m3_half((uint8_t)(sp & 0xFFu)) * tsc;
+        dl1 = qsc_ue4m3_half((uint8_t)(sp >> 8)) * tsc;
+        const uint4* cp4 = (const uint4*)(rc + (int64_t)blk * 32 + half32 * 16);
+        uint4 raw = L2_PF ? qsc_ldcs_l2_256_u4(cp4) : __ldg(cp4);
+        w8[0] = lf_unpack_e2m1x4_to_s8x4(pack4(raw.x & 0x0F0F0F0Fu));
+        w8[1] = lf_unpack_e2m1x4_to_s8x4(pack4(raw.y & 0x0F0F0F0Fu));
+        w8[2] = lf_unpack_e2m1x4_to_s8x4(pack4((raw.x >> 4) & 0x0F0F0F0Fu));
+        w8[3] = lf_unpack_e2m1x4_to_s8x4(pack4((raw.y >> 4) & 0x0F0F0F0Fu));
+        w8[4] = lf_unpack_e2m1x4_to_s8x4(pack4(raw.z & 0x0F0F0F0Fu));
+        w8[5] = lf_unpack_e2m1x4_to_s8x4(pack4(raw.w & 0x0F0F0F0Fu));
+        w8[6] = lf_unpack_e2m1x4_to_s8x4(pack4((raw.z >> 4) & 0x0F0F0F0Fu));
+        w8[7] = lf_unpack_e2m1x4_to_s8x4(pack4((raw.w >> 4) & 0x0F0F0F0Fu));
     } else if constexpr (FMT == QSC_FMT_IQ4XS) {
         int blk = b32 >> 3;
         int ib = b32 & 7;
@@ -4112,6 +4186,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_q5k_m1_8l(const 
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq1s_m1_8l(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ1S, true, false>(a); }
 extern "C" __global__ __launch_bounds__(256, 3) void qsc_moe_w2_q8_m1_8l(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_Q8, true, false>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq1m_m1_8l(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ1M, true, false>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_nvfp4_m1_8l(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_NVFP4, true, false>(a); }
 
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq3s_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ3S, false, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq3xxs_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ3XXS, false, true>(a); }
@@ -4124,6 +4199,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_q5k_o1_8l_lpt(co
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq1s_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ1S, false, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 3) void qsc_moe_w2_q8_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_Q8, false, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq1m_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ1M, false, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_nvfp4_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_NVFP4, false, true>(a); }
 
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_q4k_o1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_o1_impl<QSC_FMT_Q4K, 4>(a); }
 

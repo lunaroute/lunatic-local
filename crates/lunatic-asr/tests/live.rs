@@ -56,16 +56,23 @@ fn speech_and_stream() -> Result<()> {
                 "{name} {quant:?} load={load:?} first={:.1}ms warm={:.1}ms",
                 warm[0], warm[2]
             );
-            if quant.is_some() {
+            if quant.is_none() {
+                engine.release();
+                continue;
+            }
+            // The full clip ends on a decode boundary. Cut 10 ms so the last
+            // 990 ms (including the final word) must be decoded by finalize().
+            for audio in [&pcm[..], &pcm[..pcm.len() - SAMPLE_RATE as usize / 100]] {
                 let mut stream = engine.stream(StreamConfig {
                     transcribe: opts.clone(),
                     ..Default::default()
                 });
                 let mut deltas = String::new();
+                let mut committed = Vec::new();
                 let mut first = None;
                 let mut stable = None;
                 let start = Instant::now();
-                for chunk in pcm.chunks(SAMPLE_RATE as usize / 2) {
+                for chunk in audio.chunks(SAMPLE_RATE as usize / 2) {
                     let step = Instant::now();
                     let u = stream.push_pcm(chunk)?;
                     let latency = (stream.total_audio_s(), step.elapsed());
@@ -76,18 +83,33 @@ fn speech_and_stream() -> Result<()> {
                         stable.get_or_insert(latency);
                     }
                     deltas.push_str(&u.committed_delta);
+                    assert_eq!(deltas, u.committed);
+                    committed.extend(u.committed_words);
                 }
+                let seconds = stream.total_audio_s();
                 let u = stream.finalize()?;
                 deltas.push_str(&u.committed_delta);
+                committed.extend(u.committed_words);
                 eprintln!(
-                    "{name} stream first={first:?} stable={stable:?} wall={:?} {}",
+                    "{name} stream seconds={seconds} first={first:?} stable={stable:?} wall={:?} {}",
                     start.elapsed(),
                     u.committed
                 );
                 assert_eq!(deltas, u.committed);
-                assert!(first.is_some() && stable.is_some() && u.partial.is_empty());
+                assert_eq!(join_words(&committed, false), u.committed);
+                assert!(committed
+                    .iter()
+                    .all(|w| w.start >= 0. && w.start <= w.end && w.end <= seconds + 0.1));
+                assert!(committed
+                    .windows(2)
+                    .all(|w| w[0].start <= w[1].start && w[0].end <= w[1].end));
+                assert!(first.is_some() && stable.is_some());
+                assert!(u.partial.is_empty() && u.partial_words.is_empty());
+                if audio.len() < pcm.len() {
+                    assert!(words(&u.committed_delta).ends_with("country"), "{name}");
+                }
                 if words(&u.committed) != expected {
-                    mismatches.push(name);
+                    mismatches.push((name, seconds));
                 }
             }
             engine.release();

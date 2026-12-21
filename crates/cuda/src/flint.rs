@@ -709,7 +709,13 @@ impl FlintCuda {
         let full_cfg = FlintCudaConfig::from_gguf(g)?;
         let weights = FlintWeights::load(&ctx, g, sc, &full_cfg, &full_cfg, None, 0, 1)?;
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        let max_ch = if total_vram >= 40 * (1usize << 30) { 2048 } else { FLINT_DEFAULT_CHUNK_TP2 };
+        let max_ch = if total_vram >= 80 * (1usize << 30) {
+            4096
+        } else if total_vram >= 40 * (1usize << 30) {
+            2048
+        } else {
+            FLINT_DEFAULT_CHUNK_TP2
+        };
         Self::finish_open(
             dev,
             sm,

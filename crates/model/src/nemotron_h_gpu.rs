@@ -1230,7 +1230,8 @@ impl NemotronHGpu {
         let i_lat_q8 = alloc_u32(&mut keep, gpu, m_max * (moe_inp.max(4) / 4))?;
         let i_lat_sa = alloc_f32(&mut keep, gpu, m_max * (moe_inp.max(32) / 32))?;
         let i_moe_sum = alloc_f32(&mut keep, gpu, m_max * e)?;
-        let i_logits = alloc_f32(&mut keep, gpu, m_max * vocab)?;
+        let i_logits = keep.len();
+        keep.push(gpu.alloc_readback(((m_max * vocab).max(1) * 4) as u64)?);
         let i_argmax = alloc_u32(&mut keep, gpu, m_max)?;
         // MTP scratch buffers (M <= m_max attention catch-up + M=1 last-token FFN/draft head)
         let i_mtp_emb = alloc_f32(&mut keep, gpu, m_max * e)?;
@@ -2380,7 +2381,7 @@ impl NemotronHGpu {
             None
         };
 
-        Ok(Self {
+        let mut rt = Self {
             cfg: cfg.clone(),
             ctx,
             keep,
@@ -2429,7 +2430,10 @@ impl NemotronHGpu {
             mtp_kv_prefill,
             last_mtp_accepted: 0,
             last_mtp_drafted: 0,
-        })
+        };
+        // A first prefill or step can read recycled Mamba banks before any prefix lookup.
+        rt.reset_state(gpu)?;
+        Ok(rt)
     }
 
     fn embed_token(&self, tok: u32, out: &mut [f32]) {
@@ -2732,7 +2736,15 @@ impl NemotronHGpu {
                 OwItem::D3(pi, p, gx, gy, gz, b) => Item::Dispatch3(&self.pipes[*pi], p, *gx, *gy, *gz, *b),
             })
             .collect();
-        let _ = gpu.run_items(&items, 1)?;
+        // A 2K prefill past 6K context exceeds Xe's 5s job timeout. Split submissions, not tokens.
+        #[cfg(target_os = "linux")]
+        if gpu.props.vendor_id == 0x8086 && n > 512 {
+            gpu.submit_chain(&gpu.record_chain(&items, 64)?)?;
+        } else {
+            gpu.run_items(&items, 1)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        gpu.run_items(&items, 1)?;
 
         let mut all_logits = vec![0.0f32; q * vocab];
         gpu.read_buf_at(&self.keep[self.i_pf_big0], 0, bytemuck::cast_slice_mut(&mut all_logits))?;
@@ -2866,11 +2878,9 @@ impl NemotronHGpu {
         Ok((logits, hit))
     }
 
-    /// Single-token autoregressive decode step at `pos`. Mutates state cleanly and returns `(next_tok, logits)`.
-    pub fn step(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<(u32, Vec<f32>)> {
+    fn step_argmax(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<u32> {
         anyhow::ensure!(pos < self.ctx, "pos {pos} >= ctx {}", self.ctx);
         let e = self.cfg.n_embd as usize;
-        let vocab = self.cfg.vocab_size as usize;
         let mut emb = vec![0.0f32; e];
         self.embed_token(tok, &mut emb);
         gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&emb))?;
@@ -2883,9 +2893,15 @@ impl NemotronHGpu {
         }
         let mut am = [0u32; 1];
         gpu.read_buf_at(&self.keep[self.i_argmax], 0, bytemuck::cast_slice_mut(&mut am))?;
-        let mut logits = vec![0.0f32; vocab];
+        Ok(am[0])
+    }
+
+    /// Single-token autoregressive decode step at `pos`. Returns `(next_tok, logits)`.
+    pub fn step(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<(u32, Vec<f32>)> {
+        let next = self.step_argmax(gpu, tok, pos)?;
+        let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
         gpu.read_buf_at(&self.keep[self.i_logits], 0, bytemuck::cast_slice_mut(&mut logits))?;
-        Ok((am[0], logits))
+        Ok((next, logits))
     }
 
     /// Batched `M <= m_max` speculative verify at `pos` (`toks = [cur_tok, drafts..]`),
@@ -3217,17 +3233,20 @@ impl NemotronHGpu {
             }
 
             let t_step = std::time::Instant::now();
-            let (next_t, step_logits) = self.step(gpu, cur_tok, pos)?;
+            let next_t = match (sample, rng.as_mut()) {
+                (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => {
+                    let (_, logits) = self.step(gpu, cur_tok, pos)?;
+                    sample_tok(&logits, cfg, r)
+                }
+                _ => self.step_argmax(gpu, cur_tok, pos)?,
+            };
             if burst.is_some() {
                 gov.record_plain_step(t_step.elapsed().as_secs_f64() * 1e3);
             }
             if let Some(ref mut b) = burst {
                 b.push_committed(&[cur_tok]);
             }
-            cur_tok = match (sample, rng.as_mut()) {
-                (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => sample_tok(&step_logits, cfg, r),
-                _ => next_t,
-            };
+            cur_tok = next_t;
             emitted += 1;
             if !sink(cur_tok) {
                 break;

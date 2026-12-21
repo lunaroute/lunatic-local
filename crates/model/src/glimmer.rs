@@ -1,8 +1,10 @@
 //! Muse Glimmer 1.5 text decoder. Metal reads mixed quantized and floating-point matrices directly from GGUF.
+use crate::burst_draft::{ShadowBurstDrafter, SpecGovernor};
 use crate::sample::{self, Rng, SampleCfg};
 use anyhow::{ensure, Context, Result};
 use gguf::Gguf;
 use std::sync::Arc;
+use std::time::Instant;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 pub const CHUNK: u32 = 64;
@@ -10,6 +12,33 @@ const MAX_CHUNK: u32 = 256;
 const MAX_SEGS: u32 = 32;
 const FRAME_WORDS: u32 = 8 + 2 * MAX_CHUNK + MAX_SEGS;
 const WINDOW: u32 = 2048;
+const GLIMMER_BANK_STRIDE: usize = 512;
+
+fn common_prefix_len_gl(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+fn advise_gguf_willneed(g: &Gguf, budget: u64) {
+    #[cfg(unix)]
+    {
+        let (map, _) = g.primary_mapping();
+        if map.len() >= (64 << 20)
+            && (map.len() as u64) <= budget
+            && !matches!(
+                std::env::var("LUNATIC_QSC_WILLNEED").ok().as_deref(),
+                Some("0" | "false")
+            )
+        {
+            unsafe {
+                let _ = libc::madvise(
+                    map.as_ptr() as *mut libc::c_void,
+                    map.len(),
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
+    }
+}
 
 pub fn kv_q8_enabled() -> bool {
     std::env::var("LUNATIC_GLIMMER_KV_Q8")
@@ -648,14 +677,13 @@ fn check_tensor(g: &Gguf, name: &str, shape: &[u64]) -> Result<(usize, u32)> {
         .find(|t| t.name == name)
         .with_context(|| format!("missing {name}"))?;
     let supported = if g.meta.get_str("general.architecture") == Some("dflash") {
-        t.ty_raw
-            == if shape.len() != 2 {
-                0
-            } else if name.contains("conv_proj") || name.starts_with("selector_") {
-                30
-            } else {
-                12
-            }
+        if shape.len() != 2 {
+            t.ty_raw == 0
+        } else if name.starts_with("selector_predecessor") || name.starts_with("selector_successor") {
+            t.ty_raw == 30
+        } else {
+            matches!(t.ty_raw, 0..=3 | 6..=8 | 10..=14 | 16..=18 | 20..=23 | 30)
+        }
     } else if shape.len() == 1 {
         t.ty_raw == 0
     } else {
@@ -685,12 +713,44 @@ fn check_tensor(g: &Gguf, name: &str, shape: &[u64]) -> Result<(usize, u32)> {
     Ok((offset as usize, t.ty_raw))
 }
 
+struct GlimmerKvBank {
+    tokens: Vec<u32>,
+    oldest: usize,
+    cap_global_rows: usize,
+    cap_swa_rows: usize,
+    target_bufs: Vec<Buf>,
+    draft_bufs: Vec<Buf>,
+    prompt_logits: Option<(usize, usize, Vec<f32>)>, // (prompt_len, oldest_at_prompt, logits)
+    last_used_tick: u64,
+}
+
+struct GlimmerHistoryCache {
+    banks: Vec<GlimmerKvBank>,
+    max_banks: usize,
+    tick: u64,
+}
+
+impl GlimmerHistoryCache {
+    fn new(max_banks: usize) -> Self {
+        Self {
+            banks: Vec::with_capacity(max_banks),
+            max_banks,
+            tick: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.banks.clear();
+    }
+}
+
 pub struct Glimmer {
     decode: Vec<RecordedCmd>,
     decode_long: Option<RecordedCmd>,
     decode_greedy: Option<(RecordedCmd, RecordedCmd, Buf)>,
     prefill_chunk: Option<RecordedCmd>,
     verify_cmds: Option<[RecordedCmd; 4]>,
+    burst_verify: Option<(Step, Step, usize)>,
     submission_steps: usize,
     steps: Vec<Step>,
     buffers: Vec<Buf>,
@@ -711,9 +771,14 @@ pub struct Glimmer {
     head_ty: u32,
     head_params: [u32; 8],
     batch_head: Option<(Pipe, Buf)>,
+    target_kv_specs: Vec<(usize, bool, usize)>, // (buf_idx, is_local_swa, row_bytes)
     history: Vec<u32>,
     // Earliest live local KV entry. A rewind cannot resurrect evicted keys.
     oldest: usize,
+    live_saved_logits: Option<(Vec<u32>, usize, Vec<f32>)>,
+    bank_cache: GlimmerHistoryCache,
+    active_bank: Option<usize>,
+    governor: SpecGovernor,
 }
 
 impl Glimmer {
@@ -805,6 +870,9 @@ impl Glimmer {
             .context("invalid embedding type")?;
         let streaming =
             !gpu.has_metal4() && g.primary_mapping().0.len() as u64 > gpu.device_local_heap_bytes();
+        if !streaming {
+            advise_gguf_willneed(g, gpu.device_local_heap_bytes());
+        }
         let kv_q8 = kv_q8_enabled();
         let draft_bytes = draft
             .map(|(dg, n)| dg.primary_mapping().0.len() as u64 + ((if n == usize::MAX { 136 } else { 96 }) << 20))
@@ -819,14 +887,16 @@ impl Glimmer {
         };
         p.alloc(FRAME_WORDS)?; // frame + segmented batch metadata
         let x = p.alloc(h * chunk)?;
-        let logits = p.alloc(
-            vocab
-                * match draft {
-                    Some((_, usize::MAX)) => CHUNK, // adaptive prompt-copy verification
-                    Some(_) => 16,
-                    None => 1,
-                },
-        )?;
+        let logits_rows = if streaming {
+            match draft {
+                Some((_, usize::MAX)) => CHUNK,
+                Some(_) => 16,
+                None => 1,
+            }
+        } else {
+            CHUNK
+        };
+        let logits = p.alloc(vocab * logits_rows)?;
         let taps = if draft.is_some() {
             Some(p.alloc(h * 5 * chunk)?)
         } else {
@@ -851,12 +921,14 @@ impl Glimmer {
         let a = p.alloc(ff * chunk)?;
         let b = p.alloc(ff * chunk)?;
         let rope_inv = p.inv_freq(theta)?;
+        let (head_offset, _) = check_tensor(g, "output.weight", &[h as u64, vocab as u64])?;
         let (head, ty) = p.weight("output.weight", &[h as u64, vocab as u64])?;
         ensure!(
             !matches!(ty, 11 | 16..=18 | 21..=22) || vocab % 4 == 0,
             "Q3_K/IQ2/IQ3 head requires four-row alignment"
         );
         let mut blocks = Vec::new();
+        let mut target_kv_specs = Vec::with_capacity(layers as usize);
         let mut order: Vec<_> = pattern.into_iter().enumerate().collect();
         if streaming {
             // Keep the 1 GiB head resident as KV allocations grow. Bit-reversed
@@ -874,6 +946,7 @@ impl Glimmer {
             let ring = if local { ctx.min(window + chunk) } else { ctx };
             let cache_words = if kv_q8 { kv * 68 } else { kv * 128 };
             let cache = p.alloc(ring * cache_words)?; // FP16 or Q8_0 K+V
+            target_kv_specs.push((cache, local, (cache_words * 4) as usize));
             let params = [heads, kv, ring, win, eps.to_bits(), theta.to_bits(), 0, 0];
             p.linear(&name("attn_q"), norm, q, h, qd, true)?;
             p.linear(&name("attn_k"), norm, k, h, kd, false)?;
@@ -926,7 +999,22 @@ impl Glimmer {
         let swa_ring = ctx.min(window + chunk);
         let head_params = [h, vocab, 1, ty, 0, 0, scale.to_bits(), cap.to_bits()];
         p.add_head(&[head, norm, logits], head_params, true)?;
+        let burst_verify = if draft.is_none() && !streaming && logits_rows >= 8 {
+            let saved_steps = std::mem::take(&mut p.steps);
+            p.add(0, &[head, norm, logits], [h, vocab, 0, ty, 0, 0, 0, 0], true)?;
+            let v_head = p.steps.pop().unwrap();
+            let b_winners = p.alloc(logits_rows)?;
+            p.add(11, &[logits, b_winners], [vocab, 0, 0, 0, 0, 0, scale.to_bits(), cap.to_bits()], true)?;
+            let v_am = p.steps.pop().unwrap();
+            p.steps = saved_steps;
+            Some((v_head, v_am, b_winners))
+        } else {
+            None
+        };
         let mut draft = if let Some((dg, n)) = draft {
+            if !streaming {
+                advise_gguf_willneed(dg, gpu.device_local_heap_bytes());
+            }
             ensure!(
                 h == 6656 && vocab == 202048,
                 "DFlash requires Glimmer 1.5 30B"
@@ -936,6 +1024,8 @@ impl Glimmer {
             p.weights_1d.clear();
             let d = Draft::build(
                 &mut p,
+                g,
+                head_offset,
                 ctx,
                 chunk,
                 n,
@@ -1058,6 +1148,7 @@ impl Glimmer {
             decode_greedy,
             prefill_chunk,
             verify_cmds,
+            burst_verify,
             submission_steps,
             steps: p.steps,
             buffers: p.buffers,
@@ -1076,9 +1167,34 @@ impl Glimmer {
             head_ty: ty,
             head_params,
             batch_head: None,
+            target_kv_specs,
             history: vec![],
             oldest: 0,
+            live_saved_logits: None,
+            bank_cache: GlimmerHistoryCache::new(0),
+            active_bank: None,
+            governor: SpecGovernor::new(),
         })
+    }
+
+    /// Enable up to 4–6 compact grow-on-demand GPU KV history banks for multi-conversation HTTP serving
+    /// (`LUNATIC_SINGLE_BANK=1` opts out).
+    pub fn enable_auto_history_banks(&mut self, gpu: &Gpu) {
+        let single_bank = matches!(
+            std::env::var("LUNATIC_SINGLE_BANK").ok().as_deref(),
+            Some("1" | "true")
+        );
+        if single_bank || self.decode.len() > 1 {
+            return;
+        }
+        if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
+            return;
+        }
+        self.bank_cache.max_banks = if gpu.device_local_heap_bytes() >= (24u64 << 30) {
+            6
+        } else {
+            4
+        };
     }
 
     fn embed_tokens(&self, ids: &[u32]) -> Result<Vec<f32>> {
@@ -1202,10 +1318,333 @@ impl Glimmer {
     pub fn reset(&mut self) {
         self.history.clear();
         self.oldest = 0;
+        self.live_saved_logits = None;
+        self.active_bank = None;
+        self.bank_cache.clear();
+        if let Some(ref mut d) = self.draft {
+            d.mark_reset_shortlist();
+        }
+    }
+
+    fn reset_live_only(&mut self) {
+        self.history.clear();
+        self.oldest = 0;
+        self.live_saved_logits = None;
     }
 
     pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
-        reusable(&self.history, ids, self.oldest, true)
+        let mut best = reusable(&self.history, ids, self.oldest, true);
+        if let Some((ref saved_ids, saved_oldest, _)) = self.live_saved_logits {
+            if saved_ids == ids && ids.len().saturating_sub(WINDOW as usize - 1) >= saved_oldest {
+                best = ids.len();
+            }
+        }
+        for b in &self.bank_cache.banks {
+            if let Some((plen, p_oldest, _)) = b.prompt_logits.as_ref() {
+                if *plen == ids.len()
+                    && b.tokens.len() >= *plen
+                    && b.tokens[..*plen] == *ids
+                    && ids.len().saturating_sub(WINDOW as usize - 1) >= *p_oldest
+                    && (*plen <= self.swa_ring as usize || b.tokens.len() == *plen)
+                {
+                    best = best.max(*plen);
+                }
+            }
+            best = best.max(reusable(&b.tokens, ids, b.oldest, true));
+        }
+        best
+    }
+
+    /// Delta-sync `self.history` KV into the active `GlimmerKvBank` (GPU-to-GPU `Item::Copy`, residency-checked).
+    fn sync_kv_bank(&mut self, gpu: &Gpu, save_prompt_logits: bool) -> Result<()> {
+        if self.bank_cache.max_banks == 0 || self.history.is_empty() || self.decode.len() > 1 {
+            return Ok(());
+        }
+        let len = self.history.len();
+        if len > self.ctx {
+            return Ok(());
+        }
+        self.bank_cache.tick += 1;
+        let tick = self.bank_cache.tick;
+
+        let bi = match self.active_bank {
+            Some(idx) if idx < self.bank_cache.banks.len() => idx,
+            _ => {
+                if self.bank_cache.banks.len() < self.bank_cache.max_banks {
+                    self.bank_cache.banks.push(GlimmerKvBank {
+                        tokens: Vec::new(),
+                        oldest: 0,
+                        cap_global_rows: 0,
+                        cap_swa_rows: 0,
+                        target_bufs: Vec::new(),
+                        draft_bufs: Vec::new(),
+                        prompt_logits: None,
+                        last_used_tick: tick,
+                    });
+                    let idx = self.bank_cache.banks.len() - 1;
+                    self.active_bank = Some(idx);
+                    idx
+                } else {
+                    let victim = self
+                        .bank_cache
+                        .banks
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, b)| b.last_used_tick)
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    let b = &mut self.bank_cache.banks[victim];
+                    b.tokens.clear();
+                    b.oldest = 0;
+                    b.prompt_logits = None;
+                    b.last_used_tick = tick;
+                    self.active_bank = Some(victim);
+                    victim
+                }
+            }
+        };
+
+        let swa_cap_max = self.swa_ring as usize;
+        let common = common_prefix_len_gl(&self.bank_cache.banks[bi].tokens, &self.history);
+        if common < self.bank_cache.banks[bi].tokens.len() {
+            let b = &mut self.bank_cache.banks[bi];
+            b.tokens.truncate(common);
+            if b.prompt_logits.as_ref().is_some_and(|(pl, _, _)| *pl > common) {
+                b.prompt_logits = None;
+            }
+        }
+
+        let need_glob = len
+            .max(GLIMMER_BANK_STRIDE)
+            .div_ceil(GLIMMER_BANK_STRIDE)
+            .saturating_mul(GLIMMER_BANK_STRIDE)
+            .min(self.ctx);
+        let need_swa = need_glob.min(swa_cap_max);
+        let draft_specs = self.draft.as_ref().map(|d| d.kv_specs()).unwrap_or(&[]);
+
+        if need_glob > self.bank_cache.banks[bi].cap_global_rows
+            || need_swa > self.bank_cache.banks[bi].cap_swa_rows
+            || self.bank_cache.banks[bi].target_bufs.len() != self.target_kv_specs.len()
+            || self.bank_cache.banks[bi].draft_bufs.len() != draft_specs.len()
+        {
+            let mut new_tgt = Vec::with_capacity(self.target_kv_specs.len());
+            for &(_, is_local, row_b) in &self.target_kv_specs {
+                let rows = if is_local { need_swa } else { need_glob };
+                new_tgt.push(gpu.alloc((rows * row_b).max(16) as u64)?);
+            }
+            let mut new_dft = Vec::with_capacity(draft_specs.len());
+            for &(_, row_b) in draft_specs {
+                new_dft.push(gpu.alloc((need_swa * row_b).max(16) as u64)?);
+            }
+            if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
+                drop(new_tgt);
+                drop(new_dft);
+                let _ = gpu.nonresident_import_bytes();
+                return Ok(());
+            }
+            // Preserve previously synced `[0..common)` global rows when growing an existing bank!
+            if common > 0 && self.bank_cache.banks[bi].target_bufs.len() == new_tgt.len() {
+                let mut grow_items = Vec::with_capacity(new_tgt.len() + new_dft.len());
+                for ((&(_, is_local, row_b), old_b), new_b) in self
+                    .target_kv_specs
+                    .iter()
+                    .zip(&self.bank_cache.banks[bi].target_bufs)
+                    .zip(&new_tgt)
+                {
+                    if !is_local {
+                        grow_items.push(Item::Copy(old_b, 0, new_b, 0, (common * row_b) as u64));
+                    } else if len <= swa_cap_max && common <= self.bank_cache.banks[bi].cap_swa_rows {
+                        grow_items.push(Item::Copy(old_b, 0, new_b, 0, (common * row_b) as u64));
+                    }
+                }
+                if len <= swa_cap_max
+                    && common <= self.bank_cache.banks[bi].cap_swa_rows
+                    && self.bank_cache.banks[bi].draft_bufs.len() == new_dft.len()
+                {
+                    for ((&(_, row_b), old_b), new_b) in draft_specs
+                        .iter()
+                        .zip(&self.bank_cache.banks[bi].draft_bufs)
+                        .zip(&new_dft)
+                    {
+                        grow_items.push(Item::Copy(old_b, 0, new_b, 0, (common * row_b) as u64));
+                    }
+                }
+                if !grow_items.is_empty() {
+                    gpu.run_items(&grow_items, 1)?;
+                }
+            }
+            let b = &mut self.bank_cache.banks[bi];
+            b.target_bufs = new_tgt;
+            b.draft_bufs = new_dft;
+            b.cap_global_rows = need_glob;
+            b.cap_swa_rows = need_swa;
+        }
+
+        let delta = len.saturating_sub(common);
+        let full_swa_snap = len > swa_cap_max;
+        if delta > 0 || full_swa_snap {
+            let b = &self.bank_cache.banks[bi];
+            let mut items = Vec::with_capacity(self.target_kv_specs.len() + draft_specs.len());
+            for (&(buf_idx, is_local, row_b), dst) in self.target_kv_specs.iter().zip(&b.target_bufs) {
+                if !is_local {
+                    if delta > 0 {
+                        let off = (common * row_b) as u64;
+                        items.push(Item::Copy(&self.buffers[buf_idx], off, dst, off, (delta * row_b) as u64));
+                    }
+                } else if full_swa_snap {
+                    items.push(Item::Copy(&self.buffers[buf_idx], 0, dst, 0, (swa_cap_max * row_b) as u64));
+                } else if delta > 0 {
+                    let off = (common * row_b) as u64;
+                    items.push(Item::Copy(&self.buffers[buf_idx], off, dst, off, (delta * row_b) as u64));
+                }
+            }
+            for (&(buf_idx, row_b), dst) in draft_specs.iter().zip(&b.draft_bufs) {
+                if full_swa_snap {
+                    items.push(Item::Copy(&self.buffers[buf_idx], 0, dst, 0, (swa_cap_max * row_b) as u64));
+                } else if delta > 0 {
+                    let off = (common * row_b) as u64;
+                    items.push(Item::Copy(&self.buffers[buf_idx], off, dst, off, (delta * row_b) as u64));
+                }
+            }
+            if !items.is_empty() {
+                gpu.run_items(&items, 1)?;
+            }
+        }
+
+        let b = &mut self.bank_cache.banks[bi];
+        b.last_used_tick = tick;
+        b.oldest = self.oldest;
+        if len > b.tokens.len() {
+            b.tokens.extend_from_slice(&self.history[common..]);
+        }
+        if save_prompt_logits {
+            b.prompt_logits = Some((len, self.oldest, self.logits.clone()));
+        }
+        Ok(())
+    }
+
+    /// Restore the longest valid prefix (or exact `head` match with `saved_logits`!) across live buffers + all KV banks.
+    fn restore_best_bank(&mut self, gpu: &Gpu, ids: &[u32], head: bool) -> Result<(usize, bool)> {
+        // 0. Exact live prompt hit (`0` GPU dispatches, `0` copies!)
+        if head {
+            if let Some((ref saved_ids, saved_oldest, ref saved_l)) = self.live_saved_logits {
+                if saved_ids == ids
+                    && self.history.len() >= ids.len()
+                    && self.history[..ids.len()] == *ids
+                    && ids.len().saturating_sub(WINDOW as usize - 1) >= self.oldest.max(saved_oldest)
+                {
+                    self.history.truncate(ids.len());
+                    self.logits.copy_from_slice(saved_l);
+                    return Ok((ids.len(), true));
+                }
+            }
+        }
+
+        let live_hit = reusable(&self.history, ids, self.oldest, head);
+
+        // 1. Search `bank_cache` for a longer match (including exact `prompt_logits` matches when `head == true`!).
+        let swa_cap_max = self.swa_ring as usize;
+        let mut best_bank: Option<(usize, usize, bool, u64)> = None; // (bi, hit_len, has_exact_logits, tick)
+        for (bi, b) in self.bank_cache.banks.iter().enumerate() {
+            if b.tokens.is_empty() || b.target_bufs.len() != self.target_kv_specs.len() {
+                continue;
+            }
+            if head {
+                if let Some((plen, p_oldest, _)) = b.prompt_logits.as_ref() {
+                    if *plen == ids.len()
+                        && b.tokens.len() >= *plen
+                        && b.tokens[..*plen] == *ids
+                        && ids.len().saturating_sub(WINDOW as usize - 1) >= (*p_oldest).max(b.oldest)
+                        && (*plen <= swa_cap_max || b.tokens.len() == *plen)
+                    {
+                        let better = best_bank.map_or(true, |(_, bl, bex, bt)| {
+                            *plen > bl || (*plen == bl && (!bex || b.last_used_tick > bt))
+                        });
+                        if better {
+                            best_bank = Some((bi, *plen, true, b.last_used_tick));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let h = reusable(&b.tokens, ids, b.oldest, head);
+            if h > 0 && (h <= swa_cap_max || h == b.tokens.len()) {
+                let better = best_bank.map_or(true, |(_, bl, bex, bt)| {
+                    h > bl || (h == bl && !bex && b.last_used_tick > bt)
+                });
+                if better {
+                    best_bank = Some((bi, h, false, b.last_used_tick));
+                }
+            }
+        }
+
+        if let Some((bi, b_hit, exact_logits, _)) = best_bank {
+            if b_hit > live_hit || exact_logits {
+                let live_same = self.active_bank == Some(bi)
+                    && self.history.len() >= b_hit
+                    && self.history[..b_hit] == ids[..b_hit]
+                    && b_hit.saturating_sub(WINDOW as usize - 1) >= self.oldest;
+                let draft_specs = self.draft.as_ref().map(|d| d.kv_specs()).unwrap_or(&[]);
+                let saved_l = {
+                    let b = &self.bank_cache.banks[bi];
+                    if !live_same && b_hit > 0 {
+                        let full_swa = b_hit > swa_cap_max;
+                        let mut items = Vec::with_capacity(self.target_kv_specs.len() + draft_specs.len());
+                        for (&(buf_idx, is_local, row_b), src) in self.target_kv_specs.iter().zip(&b.target_bufs) {
+                            let rows = if is_local && full_swa { swa_cap_max } else { b_hit };
+                            items.push(Item::Copy(src, 0, &self.buffers[buf_idx], 0, (rows * row_b) as u64));
+                        }
+                        for (&(buf_idx, row_b), src) in draft_specs.iter().zip(&b.draft_bufs) {
+                            let rows = if full_swa { swa_cap_max } else { b_hit };
+                            items.push(Item::Copy(src, 0, &self.buffers[buf_idx], 0, (rows * row_b) as u64));
+                        }
+                        gpu.run_items(&items, 1)?;
+                    }
+                    let oldest_restored = if exact_logits {
+                        let (_, po, l) = b.prompt_logits.as_ref().unwrap();
+                        Some((*po, l.clone()))
+                    } else {
+                        None
+                    };
+                    (b.oldest, oldest_restored)
+                };
+                self.bank_cache.tick += 1;
+                self.bank_cache.banks[bi].last_used_tick = self.bank_cache.tick;
+                // Keep `active_bank = Some(bi)` only when continuing at the tip of `banks[bi]` (or exact prompt hit);
+                // branching from an interior prefix forks into a new bank on `sync_kv_bank` so `banks[bi]` stays intact!
+                if exact_logits || b_hit == self.bank_cache.banks[bi].tokens.len() {
+                    self.active_bank = Some(bi);
+                } else {
+                    self.active_bank = None;
+                }
+                self.history.clear();
+                self.history.extend_from_slice(&ids[..b_hit]);
+                self.oldest = saved_l.0;
+                if let Some((po, l)) = saved_l.1 {
+                    self.oldest = self.oldest.max(po);
+                    self.logits.copy_from_slice(&l);
+                    self.live_saved_logits = Some((ids.to_vec(), self.oldest, l));
+                    return Ok((b_hit, true));
+                }
+                self.live_saved_logits = None;
+                return Ok((b_hit, false));
+            }
+        }
+
+        if live_hit == 0 {
+            self.reset_live_only();
+            self.active_bank = None;
+        } else {
+            if let Some(bi) = self.active_bank {
+                if bi < self.bank_cache.banks.len() && live_hit < self.bank_cache.banks[bi].tokens.len() {
+                    // Diverging from `banks[bi]` (e.g. shared system prompt): fork into a new bank instead of truncating `banks[bi]`!
+                    self.active_bank = None;
+                }
+            }
+            self.history.truncate(live_hit);
+            self.live_saved_logits = None;
+        }
+        Ok((live_hit, false))
     }
 
     fn prefill(&mut self, gpu: &Gpu, ids: &[u32], head: bool) -> Result<usize> {
@@ -1213,11 +1652,9 @@ impl Glimmer {
             !ids.is_empty() && ids.len() <= self.ctx,
             "invalid Glimmer prompt length"
         );
-        let hit = reusable(&self.history, ids, self.oldest, head);
-        if hit == 0 {
-            self.reset();
-        } else {
-            self.history.truncate(hit);
+        let (hit, exact_ready) = self.restore_best_bank(gpu, ids, head)?;
+        if exact_ready {
+            return Ok(hit);
         }
         while self.history.len() < ids.len() {
             let remaining = &ids[self.history.len()..];
@@ -1230,6 +1667,12 @@ impl Glimmer {
             };
             self.run_projected(gpu, &remaining[..n], head && n == remaining.len(), VerifyMode::None, projection, false)?;
         }
+        if head {
+            self.live_saved_logits = Some((ids.to_vec(), self.oldest, self.logits.clone()));
+        } else {
+            self.live_saved_logits = None;
+        }
+        let _ = self.sync_kv_bank(gpu, head);
         Ok(hit)
     }
     pub fn prime_prefix(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<usize> {
@@ -1396,6 +1839,7 @@ impl Glimmer {
             self.oldest = self
                 .oldest
                 .max((prefix.len() + max_sub_n).saturating_sub(self.swa_ring as usize));
+            self.live_saved_logits = None;
             // Invariant 1: clear segmented frame flags right after use.
             if let Err(err) = gpu.write_buf(
                 &self.buffers[0],
@@ -1442,35 +1886,171 @@ impl Glimmer {
         let hit = self.prefill(gpu, ids, true)?;
         let mut rng = Rng::new(sampling.map_or(1, |s| s.1));
         let count = max.min(self.ctx - ids.len() + 1);
-        if self.draft.is_some() && count > 0 {
+        if count == 0 {
+            return Ok(hit);
+        }
+        if self.draft.is_some() {
+            self.observe_draft_tokens(gpu, ids)?;
             if let Err(err) = self.speculate(gpu, count, sampling, prediction, views, sink) {
                 self.reset();
                 return Err(err);
             }
+            self.live_saved_logits = None;
+            let _ = self.sync_kv_bank(gpu, false);
             return Ok(hit);
         }
-        for i in 0..count {
-            let token = if let Some((cfg, _)) = sampling {
-                sample::sample(&self.logits, cfg, &mut rng)
-            } else {
-                sample::argmax(&self.logits)
-            };
-            if !sink(token) || i + 1 == count {
-                break;
-            }
-            if sampling.is_none() && self.decode_greedy.is_some() {
-                let mut cur = token;
-                for j in (i + 1)..count {
-                    let next = self.run_greedy_step(gpu, cur)?;
-                    if !sink(next) || j + 1 == count {
+
+        // Draft-free generation with zero-VRAM `ShadowBurstDrafter` (`BurstEdit` / `"prediction"` up to `N = 64`!).
+        let sampled_cfg = sampling.and_then(|(cfg, _)| (cfg.temp > 0.0).then_some(cfg));
+        let mut cur = if let Some((cfg, _)) = sampling {
+            sample::sample(&self.logits, cfg, &mut rng)
+        } else {
+            sample::argmax(&self.logits)
+        };
+        let mut left = count - 1;
+        if !sink(cur) || left == 0 {
+            return Ok(hit);
+        }
+
+        if self.burst_verify.is_some() && self.decode.len() == 1 {
+            self.governor.reset_for_request();
+            let mut burst = ShadowBurstDrafter::new(&self.history, prediction, views);
+            let vocab = self.logits.len();
+            let max_ver_rows = ((self.buffers[2].size as usize) / (vocab * 4)).min(self.chunk as usize);
+            let mut copy_width = 16usize.min(max_ver_rows);
+            let mut raw_logits = Vec::new();
+            let scale = f32::from_bits(self.head_params[6]);
+            let cap = f32::from_bits(self.head_params[7]);
+
+            while left > 0 {
+                let start = self.history.len();
+                let max_d = left.min(copy_width.saturating_sub(1));
+                let prop = if max_d >= 2 {
+                    burst.propose(cur, max_d).filter(|bp| {
+                        self.governor.allow_spec(bp)
+                            && (bp.from_prediction
+                                || bp.locked_cursor
+                                || (bp.from_prompt && bp.match_len >= 5 && bp.tokens.len() >= 3)
+                                || (bp.match_len >= 10 && bp.consistency >= 0.8))
+                    })
+                } else {
+                    None
+                };
+
+                if let Some(bp) = prop {
+                    let t_step = Instant::now();
+                    let d = bp.tokens.len().min(max_d);
+                    let n = 1 + d;
+                    let mut block = Vec::with_capacity(n);
+                    block.push(cur);
+                    block.extend_from_slice(&bp.tokens[..d]);
+
+                    let res: Result<(usize, usize, u32, bool)> = (|| {
+                        let inputs = self.embed_tokens(&block)?;
+                        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&[start as u32, n as u32, 0, 0]))?;
+                        gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
+                        let proj = Projection::for_rows(n as u32);
+                        let mode = if sampled_cfg.is_some() {
+                            VerifyMode::sampled(self.kv_q8)
+                        } else {
+                            VerifyMode::Greedy
+                        };
+                        let trunk_end = self.steps.len() - 1;
+                        let (ref v_head, ref v_am, winners_buf) = *self.burst_verify.as_ref().unwrap();
+                        let mut items = Vec::with_capacity(trunk_end + 2);
+                        for s in &self.steps[..trunk_end] {
+                            mode.push_target_items(s, n as u32, proj, &mut items);
+                        }
+                        if mode == VerifyMode::SampledDecode {
+                            mode.push_target_items(&self.steps[trunk_end], n as u32, proj, &mut items);
+                        } else {
+                            items.push(v_head.item(n as u32));
+                            if sampled_cfg.is_none() {
+                                items.push(v_am.item(n as u32));
+                            }
+                        }
+                        gpu.run_items(&items, 1)?;
+                        if let Some(cfg) = sampled_cfg {
+                            let (s_eff, c_eff) = if mode == VerifyMode::SampledDecode { (1.0, 0.0) } else { (scale, cap) };
+                            raw_logits.resize(n * vocab, 0.0);
+                            gpu.read_buf(&self.buffers[2], bytemuck::cast_slice_mut(&mut raw_logits))?;
+                            dflash::verify_prefix_sampled_pub(&block, &mut raw_logits, vocab, s_eff, c_eff, cfg, &mut rng, sink)
+                        } else {
+                            let mut winners = [0u32; MAX_CHUNK as usize];
+                            gpu.read_buf(&self.buffers[winners_buf], bytemuck::cast_slice_mut(&mut winners[..n]))?;
+                            dflash::verify_prefix_pub(&block, |i| Ok(winners[i]), sink)
+                        }
+                    })();
+                    let (emitted, accepted, last, stop) = match res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.reset();
+                            return Err(err);
+                        }
+                    };
+                    self.history.extend_from_slice(&block[..emitted]);
+                    self.oldest = self
+                        .oldest
+                        .max((start + n).saturating_sub((WINDOW + self.chunk) as usize));
+                    self.governor.record_spec_step(t_step.elapsed().as_secs_f64() * 1e3, emitted);
+                    burst.record_outcome(&bp, accepted, last);
+                    burst.push_committed(&block[..emitted]);
+                    copy_width = if accepted == n - 1 {
+                        max_ver_rows
+                    } else {
+                        16usize.min(max_ver_rows)
+                    };
+                    left -= emitted;
+                    cur = last;
+                    if stop {
                         break;
                     }
-                    cur = next;
+                    continue;
                 }
+
+                let t_m1 = Instant::now();
+                let next = if sampling.is_none() && self.decode_greedy.is_some() {
+                    self.run_greedy_step(gpu, cur)?
+                } else {
+                    self.run_token(gpu, cur, sampled_cfg.is_some())?;
+                    if let Some((cfg, _)) = sampling {
+                        sample::sample(&self.logits, cfg, &mut rng)
+                    } else {
+                        sample::argmax(&self.logits)
+                    }
+                };
+                self.governor.record_plain_step(t_m1.elapsed().as_secs_f64() * 1e3);
+                burst.push_committed(&[cur]);
+                left -= 1;
+                cur = next;
+                if !sink(cur) {
+                    break;
+                }
+            }
+            self.live_saved_logits = None;
+            let _ = self.sync_kv_bank(gpu, false);
+            return Ok(hit);
+        }
+
+        while left > 0 {
+            let next = if sampling.is_none() && self.decode_greedy.is_some() {
+                self.run_greedy_step(gpu, cur)?
+            } else {
+                self.run_token(gpu, cur, sampled_cfg.is_some())?;
+                if let Some((cfg, _)) = sampling {
+                    sample::sample(&self.logits, cfg, &mut rng)
+                } else {
+                    sample::argmax(&self.logits)
+                }
+            };
+            left -= 1;
+            cur = next;
+            if !sink(cur) {
                 break;
             }
-            self.run_token(gpu, token, sampling.is_some_and(|(cfg, _)| cfg.temp > 0.0))?;
         }
+        self.live_saved_logits = None;
+        let _ = self.sync_kv_bank(gpu, false);
         Ok(hit)
     }
 }

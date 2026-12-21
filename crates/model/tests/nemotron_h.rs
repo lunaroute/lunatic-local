@@ -643,6 +643,9 @@ fn nemotron_h_dense_multi_quant_parity() -> Result<()> {
 
         let mut rt = NemotronHGpu::new(&g, &cfg, &sc, &gpu, 256, None)?;
         let pf_logits = rt.prefill_range(&gpu, &prompt, 0, true)?.unwrap();
+        rt.reset_state(&gpu)?;
+        let reset_logits = rt.prefill_range(&gpu, &prompt, 0, true)?.unwrap();
+        assert!(pf_logits == reset_logits, "dense {q:?}: fresh Mamba state differs from reset");
         let (cos_pf, mad_pf) = cos_and_mad(&cpu_logits, &pf_logits);
         println!("dense {q:?} prefill vs cpu: cos={cos_pf:.6} mad={mad_pf:.6}");
 
@@ -995,6 +998,23 @@ fn nemotron_h_multi_bank_m4_and_burst_parity() -> Result<()> {
         let prompt = vec![4u32, 9, 17, 42, 77, 108];
         let (plain, acc0, dr0) = rt.generate_greedy(&gpu, &prompt, 24, false)?;
         assert_eq!((acc0, dr0), (0, 0));
+
+        // Greedy skips the full score read; the next sampled step must still see the same bank.
+        let last = (prompt.len() + plain.len() - 1) as u32;
+        let after_greedy = rt.step(&gpu, *plain.last().unwrap(), last)?;
+        let history = rt.tok_hist.clone();
+        let (first, _, _) = rt.generate_greedy(&gpu, &prompt, 1, false)?;
+        assert_eq!(first, plain[..1]);
+        for (i, &tok) in plain.iter().enumerate() {
+            let step = rt.step(&gpu, tok, (prompt.len() + i) as u32)?;
+            if let Some(&next) = plain.get(i + 1) {
+                assert_eq!(step.0, next);
+            } else {
+                assert_eq!(step, after_greedy);
+            }
+        }
+        assert_eq!(rt.tok_hist, history);
+        assert_eq!(history, [prompt.as_slice(), &plain].concat());
 
         // Craft a prediction buffer hitting a=3 (M=4 full accept), a=1, a=0, a=2, exercising ring-bank rollback.
         let mut pred = vec![prompt[4], prompt[5], plain[0], plain[1], plain[2], plain[3]];

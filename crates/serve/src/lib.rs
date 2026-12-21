@@ -1035,7 +1035,10 @@ impl Engine {
                     let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size.max(1), devices_spec);
                     let eff_chunk = chunk.unwrap_or(if vram0 > 0 && vram0 < 20 * (1usize << 30) {
                         1024
-                    } else if tp_size <= 1 && vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536 {
+                    } else if tp_size <= 1
+                        && (vram0 >= 80 * (1usize << 30)
+                            || (vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536))
+                    {
                         4096
                     } else {
                         2048
@@ -1082,7 +1085,7 @@ impl Engine {
                         extra_stops,
                     });
                 }
-                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
+                let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 4096 });
                 let runner = cuda::CudaEngine::open_auto(
                     model,
                     draft_path,
@@ -1246,7 +1249,8 @@ impl Engine {
                     } else {
                         None
                     };
-                    let eff_chunk = chunk.unwrap_or(512);
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size.max(1), devices_spec);
+                    let eff_chunk = chunk.unwrap_or(if vram0 >= 40 * (1usize << 30) { 2048 } else { 512 });
                     let nh = if tp_size > 1 {
                         anyhow::ensure!(tp_size == 2, "Nemotron-H CUDA supports --tp 1 or --tp 2, got --tp {tp_size}");
                         let devs = cuda::tp::resolve_tp_devices(2, devices_spec)?;
@@ -1551,7 +1555,24 @@ impl Engine {
             if g.meta.get_str("general.architecture") == Some("muse-glimmer") {
                 {
                     anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "native Glimmer is single-GPU text only");
-                    let (gpu,glimmer) = model::glimmer::Glimmer::open(&g, ctx, draft_path, n_draft)?;
+                    let auto_df = if draft_path.is_none() && n_draft > 0 {
+                        model::qwen4_dflash2_gpu::discover_qwen4_dflash2(model, None)
+                    } else {
+                        None
+                    };
+                    let eff_draft = draft_path.or(auto_df.as_deref());
+                    let (gpu, mut glimmer) = match model::glimmer::Glimmer::open_opts(&g, ctx, eff_draft, n_draft, draft_path.is_none()) {
+                        Ok(pair) => pair,
+                        Err(err) if draft_path.is_none() && eff_draft.is_some() => {
+                            eprintln!(
+                                "lunatic-local: skipping auto-discovered Glimmer DFlash-2 {}: {err:#}",
+                                eff_draft.unwrap().display()
+                            );
+                            model::glimmer::Glimmer::open(&g, ctx, None, 0)?
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    glimmer.enable_auto_history_banks(&gpu);
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let extra_stops = ["<|eot|>", "<|eom|>"].iter().filter_map(|s| tok.special_id(s)).collect();
                     let graph = ModelGraph::Glimmer(Box::new(glimmer));
@@ -1777,27 +1798,47 @@ impl Engine {
                 (ModelGraph::Qwen35Metal(Box::new(qm)), stops)
             } else if arch == "qwen35moe" || (arch == "qwen35" && model::qwen35_gpu::Qwen35Gpu::supports_prefill(&gpu)) {
                 let cfg = model::qwen35::Qwen35Config::from_gguf(&g)?;
-                // Enable MTP (n_draft=1, M=2) by default on MoE and non-IQ4_XS dense; dense UD-IQ4_XS defaults to M=1 decode
-                // Explicit --draft selects the Wave32 block drafter instead of embedded MTP.
-                let df = draft_path.filter(|_| gpu.coopmat.f16_m == 16 && n_draft > 0);
+                // Enable MTP (n_draft=1, M=2) by default on MoE and non-IQ4_XS dense; dense UD-IQ4_XS defaults to M=1 decode.
+                // Explicit `--draft` selects DFlash (external Qwen3.x DFlash v1 is opt-in on MoE/Vulkan).
+                let allow_df = (cfg!(target_os = "macos") || gpu.coopmat.f16_m == 16) && n_draft > 0;
+                let df = draft_path.filter(|_| allow_df);
                 let dense_iq4xs = !cfg.is_moe()
                     && sc.tensor("blk.0.ffn_gate.weight").is_some_and(|e| e.canonical.name().starts_with("IQ"));
-                let eff_nd = if n_draft == usize::MAX {
-                    if df.is_some() {
-                        // Amortize the large dense target sweep over a full draft block.
-                        if cfg.n_embd >= 4096 || std::env::var("LUNATIC_WEAVER").as_deref() == Ok("parallel") { 15 } else { 7 }
-                    } else if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
+                let mtp_nd = if n_draft == usize::MAX {
+                    if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
                 } else {
                     n_draft
                 };
-                let load_mtp = df.is_none() && eff_nd > 0 && cfg.has_mtp_block();
-                let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
-                let q35 = if let Some(path) = df {
-                    let model = model::qwen35_gpu::Qwen35Gpu::with_dflash(&g, &cfg, &sc, &gpu, ctx, path)?;
-                    eprintln!("lunatic-local: loaded Wave32 DFlash {}", path.display());
-                    model
+                let (q35, eff_nd) = if let Some(path) = df {
+                    let df_nd = if n_draft == usize::MAX {
+                        if cfg!(target_os = "macos") && cfg.is_moe() {
+                            7
+                        } else if cfg!(target_os = "macos") || cfg.n_embd >= 4096 || std::env::var("LUNATIC_WEAVER").as_deref() == Ok("parallel") {
+                            15
+                        } else {
+                            7
+                        }
+                    } else {
+                        n_draft
+                    };
+                    match model::qwen35_gpu::Qwen35Gpu::with_dflash(&g, &cfg, &sc, &gpu, ctx, path) {
+                        Ok(m) => {
+                            let tag = if cfg!(target_os = "macos") { "Metal 4" } else { "Wave32" };
+                            eprintln!("lunatic-local: loaded {tag} DFlash {}", path.display());
+                            (m, df_nd)
+                        }
+                        Err(err) if draft_path.is_none() => {
+                            eprintln!("lunatic-local: skipping auto-discovered DFlash {}: {err:#}", path.display());
+                            let load_mtp = mtp_nd > 0 && cfg.has_mtp_block();
+                            let batch_m = if load_mtp { mtp_nd + 1 } else { 1 };
+                            (model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?, mtp_nd)
+                        }
+                        Err(err) => return Err(err),
+                    }
                 } else {
-                    model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?
+                    let load_mtp = mtp_nd > 0 && cfg.has_mtp_block();
+                    let batch_m = if load_mtp { mtp_nd + 1 } else { 1 };
+                    (model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?, mtp_nd)
                 };
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
@@ -2338,7 +2379,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
                 ModelGraph::Qwen(_, qg) => qg.eval_logits_mm(gpu, g.as_ref().expect("gguf"), &segs),
-                ModelGraph::Qwen35Metal(qm) => qm.dec.eval_logits_mm(gpu, g.as_ref().expect("gguf"), &segs),
+                ModelGraph::Qwen35Metal(qm) => qm.eval_logits_mm(gpu, g.as_ref().expect("gguf"), &segs),
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                 #[cfg(target_os = "macos")]
@@ -2391,7 +2432,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
                 ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
-                ModelGraph::Qwen35Metal(qm) => qm.dec.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
+                ModelGraph::Qwen35Metal(qm) => qm.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink),
                 ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                 ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                 #[cfg(target_os = "macos")]
@@ -2786,34 +2827,33 @@ impl Engine {
                         }
                         ModelGraph::Qwen35(q35, nd) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if greedy && !q35.has_dflash() && model::suffix::suffix_enabled() {
-                                q35.set_prediction_tokens(prediction_tokens);
-                                if !shadow_views.is_empty() {
-                                    q35.set_shadow_views(shadow_views.to_vec());
-                                } else if ids.len() >= 32 {
-                                    if let Ok(txt) = self.tok.decode(ids) {
-                                        let views: Vec<Vec<u32>> = model::suffix::build_shadow_texts(&txt)
-                                            .into_iter()
-                                            .filter_map(|s| self.tok.encode(&s).ok())
-                                            .collect();
-                                        q35.set_shadow_views(views);
-                                    }
+                            q35.set_prediction_tokens(prediction_tokens);
+                            if !shadow_views.is_empty() {
+                                q35.set_shadow_views(shadow_views.to_vec());
+                            } else if model::suffix::suffix_enabled() && ids.len() >= 32 {
+                                if let Ok(txt) = self.tok.decode(ids) {
+                                    let views: Vec<Vec<u32>> = model::suffix::build_shadow_texts(&txt)
+                                        .into_iter()
+                                        .filter_map(|s| self.tok.encode(&s).ok())
+                                        .collect();
+                                    q35.set_shadow_views(views);
                                 }
                             }
-                            let sample_draft = std::env::var("LUNATIC_SPEC_SAMPLE").as_deref() == Ok("1");
+                            let sample_draft = cfg!(target_os = "macos")
+                                || std::env::var("LUNATIC_SPEC_SAMPLE").as_deref() == Ok("1");
                             if *nd > 0 && (q35.has_dflash() || (greedy && q35.has_mtp))
                                 && (greedy || sample_draft) && !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16
                                 && std::env::var("LUNATIC_SPEC_AUTO").as_deref() == Ok("1") {
                                 publish_cached_out(cached_out, q35.reusable_prefix_len(ids, greedy && q35.has_mtp));
                                 q35.generate_adaptive(gpu, g.as_ref().expect("gguf"), ids, max_new, *nd, sample, &mut s)?;
                                 cached = q35.last_prefix_hit;
-                            } else if q35.has_dflash() && (greedy || sample_draft) {
+                            } else if q35.has_dflash() && *nd > 0 && (greedy || sample_draft) {
                                 publish_cached_out(cached_out, q35.reusable_prefix_len(ids, false));
                                 q35.generate_dflash(gpu, g.as_ref().expect("gguf"), ids, max_new, *nd, sample, &mut s)?;
                                 cached = q35.last_prefix_hit;
                             } else {
                                 let use_mtp = greedy && q35.has_mtp && *nd > 0;
-                                cached = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                                cached = q35.restore_prefix_for_chat(gpu, ids, use_mtp)?;
                                 publish_cached_out(cached_out, cached);
                                 let suffix = &ids[cached..];
                                 if use_mtp {
@@ -2858,7 +2898,22 @@ impl Engine {
                         }
                         #[cfg(target_os = "macos")]
                         ModelGraph::Glimmer(gl) => {
-                            cached = gl.generate_with_views(gpu, ids, max_new, sample, prediction_tokens, shadow_views, &mut s)?;
+                            let mut auto_views: Vec<Vec<u32>> = Vec::new();
+                            let eff_views: &[Vec<u32>] = if shadow_views.is_empty()
+                                && model::suffix::suffix_enabled()
+                                && ids.len() >= 32
+                            {
+                                if let Ok(txt) = self.tok.decode(ids) {
+                                    auto_views = model::suffix::build_shadow_texts(&txt)
+                                        .into_iter()
+                                        .filter_map(|s| self.tok.encode(&s).ok())
+                                        .collect();
+                                }
+                                &auto_views
+                            } else {
+                                shadow_views
+                            };
+                            cached = gl.generate_with_views(gpu, ids, max_new, sample, prediction_tokens, eff_views, &mut s)?;
                         }
                         #[cfg(target_os = "macos")]
                         ModelGraph::NemoChonk(nc) => {
@@ -3536,6 +3591,23 @@ fn hunyuan_vulkan_translation() -> Result<()> {
     assert!(eng.tok.decode(&changed)?.to_lowercase().contains("apple"), "unexpected translation: {:?}", eng.tok.decode(&changed)?);
     assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), shared));
 
+    // Greedy caches an ID, not scores. Sampling must replay the last prompt row
+    // once, then reuse its full scores even after decoding the generated suffix.
+    let cfg = SampleCfg { temp: 0.7, top_k: 20, top_p: 0.8, min_p: 0.0 };
+    let sampled = |eng: &mut Engine| -> Result<(Vec<u32>, usize)> {
+        let mut out = Vec::new();
+        let (_, hit) = eng.chat_tokens_with_opts(&ids, 8, Some((&cfg, 42)), None, &[], &mut |id| {
+            out.push(id);
+            true
+        })?;
+        Ok((out, hit))
+    };
+    let (tokens, hit) = sampled(&mut eng)?;
+    assert_eq!(hit, ids.len() - 1);
+    assert!(tokens.len() > 1);
+    assert_eq!(sampled(&mut eng)?, (tokens, ids.len()));
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), ids.len()));
+
     // 3. All 5 segmented `eval_logits_batch` invariants (matching `hunyuan_metal_translation`).
     let (prefix, end) = ids.split_at(12);
     eng.prime_prefix(prefix)?;
@@ -3596,6 +3668,7 @@ fn hunyuan_vulkan_translation() -> Result<()> {
         assert_eq!(expected, reversed);
         let separate = run(&[(&ids, 5), (&other, 5), (&[1; 513], 1)])?;
         assert_eq!(separate[..2], expected[..2]);
+        assert_eq!(separate[2].len(), 1);
         assert!(run(&[(&ids, 1024)]).is_err());
         assert!(run(&[(&[], 1)]).is_err());
     }

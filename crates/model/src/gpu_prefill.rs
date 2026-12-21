@@ -18,12 +18,29 @@ pub enum PfCmd<'a> {
 
 struct MmOp {
     pipe: usize,
+    bm: u32,
     rows: u32,
     k: u32,
 }
 
 const MAX_SPEC_ROWS: usize = 16;
-type SpecTiers = [usize; 3]; // [n<=4 (4x4 superblock GEMV), n<=8 (32x8 MMA), n<=16 (32x16 MMA)]
+type SpecTiers = [(usize, u32); 3]; // [(pipe_idx, bm) for n<=4 (4x4 GEMV), n<=8 (32x8 M1-M4 / 64x8 M5+ NAX), n<=16 (32x16 MMA)]
+
+enum PfTail<'a> {
+    DecodeHead,
+    None,
+    AllNormF16 { bak_ssm: &'a Buf },
+}
+
+struct WideBurstHead64 {
+    p_lm_64: Pipe,
+    p_am1_64: Pipe,
+    p_am2_64: Pipe,
+    logits_64: Buf,
+    _am_val_64: Buf,
+    _am_idx_64: Buf,
+    out_64: Buf,
+}
 
 struct SpecGdnLayer {
     mm_qkv_s: SpecTiers,
@@ -95,6 +112,7 @@ pub struct GpuPrefill {
     keep: Vec<Buf>,
     layers: Vec<PfLayer>,
     i_h: usize,
+    i_x_f16: usize,
     i_frame: usize,
     p_copy_last: usize,
     // Speculative `M <= 16` batch verify resources
@@ -102,12 +120,19 @@ pub struct GpuPrefill {
     mm_lm_spec: SpecTiers,
     mm_lm_rows: u32,
     mm_lm_k: u32,
+    lm_fmt: u32,
+    lm_is_nvfp4: bool,
+    lm_meta_idx: usize,
+    i_dummy: usize,
+    i_ones_ws: usize,
     p_am1_spec: usize,
     p_am2_spec: usize,
     i_logits_spec: usize,
     i_spec_out: usize,
     i_bak_ssm: usize,
     i_bak_conv: usize,
+    wb_bak_ssm: Option<Buf>,
+    wb_head64: Option<WideBurstHead64>,
     ssm_bytes: u64,
     conv_bytes: u64,
     qkv_spec_bufs: Vec<usize>,
@@ -236,14 +261,16 @@ impl GpuPrefill {
             let meta = dec.matvecs.iter().find(|m| m.name == name).with_context(|| format!("missing trunk matvec {name}"))?;
             let (codes, params, tab) = (&meta.keep[0], &meta.keep[1], &meta.keep[2]);
             let aux_in = if plan.canonical == Canonical::Nvfp4 { &keep[i_ones_ws] } else { tab };
-            let bm = if cfg!(target_os = "macos") && bn == 4 && plan.canonical != Canonical::Nvfp4 {
+            let eff_bn = if cfg!(target_os = "macos") && bn == 4 && plan.canonical == Canonical::Nvfp4 { 8 } else { bn };
+            let bm = if cfg!(target_os = "macos") && eff_bn == 4 {
                 4
-            } else if cfg!(target_os = "macos") && bn <= 16 {
+            } else if cfg!(target_os = "macos") && eff_bn == 8 {
+                if gpu.has_nax() && plan.rows >= 2048 { 64 } else { 32 }
+            } else if cfg!(target_os = "macos") && eff_bn <= 16 {
                 32
             } else {
                 64
             };
-            let eff_bn = if cfg!(target_os = "macos") && bn == 4 && plan.canonical == Canonical::Nvfp4 { 8 } else { bn };
             let p = pipe_q4_mm_acc(
                 gpu,
                 fmt,
@@ -262,6 +289,7 @@ impl GpuPrefill {
             let pi = push_pipe(pipes, p);
             Ok(MmOp {
                 pipe: pi,
+                bm,
                 rows: plan.rows,
                 k: plan.weights_per_row,
             })
@@ -271,9 +299,19 @@ impl GpuPrefill {
         };
         let make_mm_tiers = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool| -> Result<(SpecTiers, u32, u32)> {
             let p16 = make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 16)?;
-            let p8  = if cfg!(target_os = "macos") { make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 8)?.pipe } else { p16.pipe };
-            let p4  = if cfg!(target_os = "macos") { make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 4)?.pipe } else { p16.pipe };
-            Ok(([p4, p8, p16.pipe], p16.rows, p16.k))
+            let p8 = if cfg!(target_os = "macos") {
+                let op = make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 8)?;
+                (op.pipe, op.bm)
+            } else {
+                (p16.pipe, p16.bm)
+            };
+            let p4 = if cfg!(target_os = "macos") {
+                let op = make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 4)?;
+                (op.pipe, op.bm)
+            } else {
+                (p16.pipe, p16.bm)
+            };
+            Ok(([p4, p8, (p16.pipe, p16.bm)], p16.rows, p16.k))
         };
 
         let mut layers: Vec<PfLayer> = Vec::with_capacity(cfg.n_layer() as usize);
@@ -338,25 +376,29 @@ impl GpuPrefill {
                         &mut pipes,
                         pipe_q4_mm_acc(gpu, fmt, true, 1, 32, 16, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
                     );
+                    let bm8 = if gpu.has_nax() && tot_rows >= 2048 { 64 } else { 32 };
                     let p8 = push_pipe(
                         &mut pipes,
-                        pipe_q4_mm_acc(gpu, fmt, true, 1, 32, 8, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                        pipe_q4_mm_acc(gpu, fmt, true, 1, bm8, 8, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
                     );
-                    let p4 = if eg.canonical == Canonical::Nvfp4 {
-                        p8
+                    let (p4, bm4) = if eg.canonical == Canonical::Nvfp4 {
+                        (p8, bm8)
                     } else {
-                        push_pipe(
-                            &mut pipes,
-                            pipe_q4_mm_acc(gpu, fmt, true, 1, 4, 4, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                        (
+                            push_pipe(
+                                &mut pipes,
+                                pipe_q4_mm_acc(gpu, fmt, true, 1, 4, 4, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                            ),
+                            4,
                         )
                     };
-                    Some((MmOp { pipe: p64, rows: tot_rows, k }, [p4, p8, p16]))
+                    Some((MmOp { pipe: p64, bm: 64, rows: tot_rows, k }, [(p4, bm4), (p8, bm8), (p16, 32)]))
                 }
                 _ => None,
             };
 
             let (mm_ffn_gate, mm_ffn_up, fused_fg_tiers) = if let Some((gu_op, gu_tiers)) = fused_gu {
-                (gu_op, MmOp { pipe: 0, rows: 0, k: 0 }, Some(gu_tiers))
+                (gu_op, MmOp { pipe: 0, bm: 64, rows: 0, k: 0 }, Some(gu_tiers))
             } else {
                 (
                     make_mm_opt(&mut pipes, &keep, &g_name, i_x_f16, i_gate, true, false)?,
@@ -409,7 +451,7 @@ impl GpuPrefill {
                     let mm_alpha_s = make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ssm_alpha.weight"), i_x_f16, i_alpha, false)?.0;
                     let mm_out_s   = make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ssm_out.weight"), i_mid16, i_y, true)?.0;
                     let (mm_fg_s, mm_fu_s) = if let Some(gu_t) = fused_fg_tiers {
-                        (gu_t, [0usize; 3])
+                        (gu_t, [(0usize, 32u32); 3])
                     } else {
                         (
                             make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ffn_gate.weight"), i_x_f16, i_gate, true)?.0,
@@ -510,7 +552,7 @@ impl GpuPrefill {
                     let mm_out = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_output.weight"), i_mid16, i_y, true, false)?;
 
                     let (mm_fg_s, mm_fu_s) = if let Some(gu_t) = fused_fg_tiers {
-                        (gu_t, [0usize; 3])
+                        (gu_t, [(0usize, 32u32); 3])
                     } else {
                         (
                             make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.ffn_gate.weight"), i_x_f16, i_gate, true)?.0,
@@ -558,6 +600,10 @@ impl GpuPrefill {
             Elem::new_ext(gpu, &keep[i_h], &keep[i_dummy], &keep[onw], &keep[i_dummy], &keep[i_x_f16], &keep[i_y], &keep[i_dummy])?.pipe,
         );
         let out_w_name = if sc.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
+        let lm_plan = Resident::plan(sc, out_w_name)?;
+        let lm_fmt = mm_fmt(lm_plan.canonical)?;
+        let lm_is_nvfp4 = lm_plan.canonical == Canonical::Nvfp4;
+        let lm_meta_idx = dec.matvecs.iter().position(|m| m.name == out_w_name).context("missing trunk lm_head")?;
         let (mm_lm_spec, mm_lm_rows, mm_lm_k) = make_mm_tiers(&mut pipes, &keep, out_w_name, i_x_f16, i_logits_spec, cfg!(target_os = "macos"))?;
         let p_am1_spec = push_pipe(
             &mut pipes,
@@ -575,18 +621,26 @@ impl GpuPrefill {
             keep,
             layers,
             i_h,
+            i_x_f16,
             i_frame,
             p_copy_last,
             p_out_norm_spec,
             mm_lm_spec,
             mm_lm_rows,
             mm_lm_k,
+            lm_fmt,
+            lm_is_nvfp4,
+            lm_meta_idx,
+            i_dummy,
+            i_ones_ws,
             p_am1_spec,
             p_am2_spec,
             i_logits_spec,
             i_spec_out,
             i_bak_ssm,
             i_bak_conv,
+            wb_bak_ssm: None,
+            wb_head64: None,
             ssm_bytes,
             conv_bytes,
             qkv_spec_bufs,
@@ -618,20 +672,36 @@ impl GpuPrefill {
     }
 
     pub fn run(&self, dec: &GpuDecode, gpu: &Gpu, g: &Gguf, tokens: &[u32], pos0: u32) -> Result<(u32, f64)> {
-        self.run_inner(dec, gpu, g, tokens, pos0, false, 0)
+        self.run_inner(dec, gpu, g, tokens, pos0, false, 0, PfTail::DecodeHead)
+    }
+
+    /// Run hardware-matrix prefill trunk without evaluating the final vocabulary projection (`248K` LM head).
+    pub fn run_no_head(&self, dec: &GpuDecode, gpu: &Gpu, g: &Gguf, tokens: &[u32], pos0: u32) -> Result<f64> {
+        Ok(self.run_inner(dec, gpu, g, tokens, pos0, false, 0, PfTail::None)?.1)
     }
 
     pub(crate) fn run_translation(&self, dec: &GpuDecode, gpu: &Gpu, g: &Gguf, tokens: &[u32], pos0: u32) -> Result<(u32, f64)> {
         debug_assert!(dec.cfg.hunyuan);
-        self.run_inner(dec, gpu, g, tokens, pos0, true, 0)
+        self.run_inner(dec, gpu, g, tokens, pos0, true, 0, PfTail::DecodeHead)
     }
 
     pub(crate) fn translation_prompt(&self, dec: &GpuDecode, gpu: &Gpu, g: &Gguf, tokens: &[u32], base: u32) -> Result<u32> {
         ensure!(dec.cfg.hunyuan && base as usize + tokens.len() <= dec.ctx as usize, "invalid translation slot");
-        Ok(self.run_inner(dec, gpu, g, tokens, 0, true, base)?.0)
+        Ok(self.run_inner(dec, gpu, g, tokens, 0, true, base, PfTail::DecodeHead)?.0)
     }
 
-    fn run_inner(&self, dec: &GpuDecode, gpu: &Gpu, g: &Gguf, tokens: &[u32], pos0: u32, narrow: bool, base: u32) -> Result<(u32, f64)> {
+    #[allow(clippy::too_many_arguments)]
+    fn run_inner(
+        &self,
+        dec: &GpuDecode,
+        gpu: &Gpu,
+        g: &Gguf,
+        tokens: &[u32],
+        pos0: u32,
+        narrow: bool,
+        base: u32,
+        tail: PfTail<'_>,
+    ) -> Result<(u32, f64)> {
         ensure!(!tokens.is_empty(), "prefill tokens must be non-empty");
         let cfg = &dec.cfg;
         let e = cfg.n_embd as usize;
@@ -773,13 +843,14 @@ impl GpuPrefill {
                         let project = |mm: &MmOp, tiers: SpecTiers, bar, add: &mut dyn FnMut(usize, Vec<u8>, u32, u32, bool)| {
                             // Avoid a mostly empty 64-column tile at the first two boundaries.
                             if narrow && (n_tok <= 48 || (65..=96).contains(&n_tok)) {
-                                let (tier, bm, bn) = match n_tok {
-                                    1..=4 => (0, 4, 4),
-                                    5..=8 => (1, 32, 8),
-                                    _ => (2, 32, 16),
+                                let (tier, bn) = match n_tok {
+                                    1..=4 => (0, 4),
+                                    5..=8 => (1, 8),
+                                    _ => (2, 16),
                                 };
+                                let (pi_t, bm) = tiers[tier];
                                 let pc = PcQ4Mm { m: mm.rows, n: n_tok, k: mm.k, split_k: 1, hc: 0 };
-                                add(tiers[tier], bytemuck::bytes_of(&pc).to_vec(), mm.rows.div_ceil(bm), n_tok.div_ceil(bn), bar);
+                                add(pi_t, bytemuck::bytes_of(&pc).to_vec(), mm.rows.div_ceil(bm), n_tok.div_ceil(bn), bar);
                             } else {
                                 add_mm(add, mm, bar);
                             }
@@ -831,38 +902,54 @@ impl GpuPrefill {
             }
 
             if is_last_chunk {
-                add_pf(self.p_copy_last, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 2, 1, n_tok - 1), 1, 1, true);
-                let n_st = dec.steps.len();
-                if let Step::Fixed(pi_on, _, g_on) = &dec.steps[n_st - 4] {
-                    let idx = pushes.len();
-                    pushes.push(elementwise::push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0));
-                    cmds.push((true, *pi_on, idx, *g_on, 1, true));
-                }
-                for st in &dec.steps[n_st - 3..] {
-                    if let Step::Fixed(pi, pb, gx) = st {
-                        let idx = pushes.len();
-                        pushes.push(pb.clone());
-                        cmds.push((true, *pi, idx, *gx, 1, true));
+                match tail {
+                    PfTail::DecodeHead => {
+                        add_pf(self.p_copy_last, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 2, 1, n_tok - 1), 1, 1, true);
+                        let n_st = dec.steps.len();
+                        if let Step::Fixed(pi_on, _, g_on) = &dec.steps[n_st - 4] {
+                            let idx = pushes.len();
+                            pushes.push(elementwise::push(elementwise::RMS_NORM_QUANT, e as u32, eps, 0.0, 0, 0, 0));
+                            cmds.push((true, *pi_on, idx, *g_on, 1, true));
+                        }
+                        for st in &dec.steps[n_st - 3..] {
+                            if let Step::Fixed(pi, pb, gx) = st {
+                                let idx = pushes.len();
+                                pushes.push(pb.clone());
+                                cmds.push((true, *pi, idx, *gx, 1, true));
+                            }
+                        }
+                    }
+                    PfTail::None => {}
+                    PfTail::AllNormF16 { .. } => {
+                        add_pf(self.p_out_norm_spec, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), n_tok, 1, true);
                     }
                 }
             }
 
-            let items: Vec<Item> = cmds
-                .iter()
-                .map(|&(is_dec, pi, push_i, gx, gy, bar)| {
-                    let pipe = if is_dec { &dec.pipes[pi] } else { &self.pipes[pi] };
-                    Item::Dispatch2(pipe, &pushes[push_i], gx, gy, bar)
-                })
-                .collect();
+            let mut items: Vec<Item> = Vec::with_capacity(2 + cmds.len());
+            if offset == 0 {
+                if let PfTail::AllNormF16 { bak_ssm } = tail {
+                    items.push(Item::Copy(&dec.keep[dec.i_ssm], 0, bak_ssm, 0, self.ssm_bytes));
+                    items.push(Item::Copy(&dec.keep[dec.i_conv_state], 0, &self.keep[self.i_bak_conv], 0, self.conv_bytes));
+                }
+            }
+            items.extend(cmds.iter().map(|&(is_dec, pi, push_i, gx, gy, bar)| {
+                let pipe = if is_dec { &dec.pipes[pi] } else { &self.pipes[pi] };
+                Item::Dispatch2(pipe, &pushes[push_i], gx, gy, bar)
+            }));
             total_gpu += gpu.run_items(&items, 1)?;
 
             cur_pos += n_tok;
             offset += chunk_len;
         }
 
-        let mut am = [0u32; 1];
-        gpu.read_buf(&dec.keep[dec.i_argmax], bytemuck::cast_slice_mut(&mut am))?;
-        Ok((am[0], total_gpu))
+        if matches!(tail, PfTail::DecodeHead) {
+            let mut am = [0u32; 1];
+            gpu.read_buf(&dec.keep[dec.i_argmax], bytemuck::cast_slice_mut(&mut am))?;
+            Ok((am[0], total_gpu))
+        } else {
+            Ok((0, total_gpu))
+        }
     }
 
     /// Run hardware-matrix prefill on `tokens` starting at `pos0` and return `(final_logits_f32, gpu_secs)`.
@@ -1230,14 +1317,10 @@ impl GpuPrefill {
             cmds.push((pi, idx, gx, gy, bar));
         };
         let tier = if n <= 4 { 0usize } else if n <= 8 { 1usize } else { 2usize };
-        let spec_bm = if cfg!(target_os = "macos") {
-            if tier == 0 { 4u32 } else { 32u32 }
-        } else {
-            64u32
-        };
         let add_mm_pipe = |add_pf: &mut dyn FnMut(usize, Vec<u8>, u32, u32, bool), pipes_t: SpecTiers, rows: u32, k: u32, bar: bool| {
+            let (pi_t, bm_t) = pipes_t[tier];
             let pc = PcQ4Mm { m: rows, n: n_tok, k, split_k: 1, hc: 0 };
-            add_pf(pipes_t[tier], bytemuck::bytes_of(&pc).to_vec(), rows.div_ceil(spec_bm), 1, bar);
+            add_pf(pi_t, bytemuck::bytes_of(&pc).to_vec(), rows.div_ceil(bm_t), 1, bar);
         };
 
         for (li, layer) in self.layers.iter().enumerate() {
@@ -1562,5 +1645,163 @@ impl GpuPrefill {
             .collect();
         let _ = gpu.run_items(&items, 1)?;
         Ok(())
+    }
+
+    /// Wide (`17..=max_batch` tokens) hardware-matrix prefill burst verification trunk:
+    /// snapshots GDN & conv state to GPU backup buffers, runs the 64x64 / NAX chunked prefill trunk
+    /// across `tokens`, and writes post-RMSNorm FP16 activations `[tokens.len(), n_embd]` into `i_x_f16`.
+    pub fn run_wide_burst_trunk(
+        &mut self,
+        dec: &GpuDecode,
+        gpu: &Gpu,
+        g: &Gguf,
+        tokens: &[u32],
+        pos0: u32,
+    ) -> Result<f64> {
+        ensure!(
+            !tokens.is_empty() && tokens.len() <= self.max_batch,
+            "wide burst len {} out of 1..={}",
+            tokens.len(),
+            self.max_batch
+        );
+        if self.wb_bak_ssm.is_none() {
+            self.wb_bak_ssm = Some(gpu.alloc(self.ssm_bytes.max(16))?);
+        }
+        let bak = self.wb_bak_ssm.as_ref().unwrap();
+        Ok(self
+            .run_inner(dec, gpu, g, tokens, pos0, false, 0, PfTail::AllNormF16 { bak_ssm: bak })?
+            .1)
+    }
+
+    /// Score a `1..=64` token slice `[s_off .. s_off + slen)` of `i_x_f16` produced by `run_wide_burst_trunk`
+    /// in a SINGLE `64x64` hardware-matrix LM-head pass (streaming `output.weight` once instead of 4x!).
+    pub fn score_wide_burst_64(
+        &mut self,
+        dec: &GpuDecode,
+        gpu: &Gpu,
+        s_off: usize,
+        slen: usize,
+        want_argmax: bool,
+    ) -> Result<(Vec<u32>, f64)> {
+        ensure!(slen >= 1 && slen <= 64, "wide 64-slice len {slen} out of 1..=64");
+        if self.wb_head64.is_none() {
+            let elem_b = if cfg!(target_os = "macos") { 2u64 } else { 4u64 };
+            let logits_64 = gpu.alloc(64 * (dec.vocab as u64) * elem_b)?;
+            let am_val_64 = gpu.alloc(64 * 32 * 4)?;
+            let am_idx_64 = gpu.alloc(64 * 32 * 4)?;
+            let out_64 = gpu.alloc(64 * 4)?;
+            let meta = &dec.matvecs[self.lm_meta_idx];
+            let aux_in = if self.lm_is_nvfp4 { &self.keep[self.i_ones_ws] } else { &meta.keep[2] };
+            let p_lm_64 = pipe_q4_mm_acc(
+                gpu,
+                self.lm_fmt,
+                true,
+                u32::from(cfg!(target_os = "macos")),
+                64,
+                64,
+                false,
+                &meta.keep[0],
+                &meta.keep[1],
+                &self.keep[self.i_x_f16],
+                &logits_64,
+                aux_in,
+                &self.keep[self.i_dummy],
+            )?;
+            let p_am1_64 = Elem::new(gpu, &logits_64, &am_val_64, &self.keep[self.i_dummy], &self.keep[self.i_dummy], &am_idx_64)?.pipe;
+            let p_am2_64 = Elem::new(gpu, &am_val_64, &am_idx_64, &self.keep[self.i_dummy], &self.keep[self.i_dummy], &out_64)?.pipe;
+            self.wb_head64 = Some(WideBurstHead64 {
+                p_lm_64,
+                p_am1_64,
+                p_am2_64,
+                logits_64,
+                _am_val_64: am_val_64,
+                _am_idx_64: am_idx_64,
+                out_64,
+            });
+        }
+        let h64 = self.wb_head64.as_ref().unwrap();
+        let row_bytes = (dec.cfg.n_embd as u64) * 2;
+        let n_tok = slen as u32;
+        let pc_lm = PcQ4Mm {
+            m: self.mm_lm_rows,
+            n: n_tok,
+            k: self.mm_lm_k,
+            split_k: 1,
+            hc: 0,
+        };
+        let lm_f16 = u32::from(cfg!(target_os = "macos"));
+        let p_am1 = elementwise::push(elementwise::PF_BATCH_ARGMAX, dec.vocab, 0.0, 0.0, 0, lm_f16, 0);
+        let p_am2 = elementwise::push(elementwise::PF_BATCH_ARGMAX, dec.vocab, 0.0, 0.0, 1, 0, 0);
+
+        let mut items: Vec<Item> = Vec::with_capacity(4);
+        if s_off > 0 {
+            ensure!(s_off >= slen, "overlapping wide 64-slice copy s_off={s_off} slen={slen}");
+            items.push(Item::Copy(
+                &self.keep[self.i_x_f16],
+                (s_off as u64) * row_bytes,
+                &self.keep[self.i_x_f16],
+                0,
+                (slen as u64) * row_bytes,
+            ));
+        }
+        items.push(Item::Dispatch2(
+            &h64.p_lm_64,
+            bytemuck::bytes_of(&pc_lm),
+            self.mm_lm_rows.div_ceil(64),
+            1,
+            s_off > 0,
+        ));
+        if want_argmax {
+            items.push(Item::Dispatch2(&h64.p_am1_64, &p_am1, n_tok * 32, 1, true));
+            items.push(Item::Dispatch2(&h64.p_am2_64, &p_am2, n_tok, 1, true));
+        }
+        let secs = gpu.run_items(&items, 1)?;
+        let mut preds = vec![0u32; if want_argmax { slen } else { 0 }];
+        if want_argmax {
+            gpu.read_buf(&h64.out_64, bytemuck::cast_slice_mut(&mut preds))?;
+        }
+        Ok((preds, secs))
+    }
+
+    pub fn logits_wide64_f16_row(&self, row: usize, vocab: usize) -> &[u16] {
+        assert!(row < 64);
+        let h64 = self.wb_head64.as_ref().expect("wb_head64 initialized");
+        let ptr = h64.logits_64.ptr as *const u16;
+        assert!(!ptr.is_null(), "logits_64 must be host-visible on UMA");
+        unsafe { std::slice::from_raw_parts(ptr.add(row * vocab), vocab) }
+    }
+
+    /// Commit or roll back a `run_wide_burst_trunk` round:
+    /// - 100% accept (`produced >= tokens.len()`): `i_ssm`, `i_conv_state`, `KV`, and `taps` are ALREADY committed (`0` GPU work!).
+    /// - Partial accept (`1 <= produced < tokens.len()`): restores `(wb_bak_ssm, i_bak_conv)` and prefills `tokens[..produced]`.
+    pub fn finish_wide_burst(
+        &self,
+        dec: &GpuDecode,
+        gpu: &Gpu,
+        g: &Gguf,
+        tokens: &[u32],
+        produced: usize,
+        pos0: u32,
+    ) -> Result<f64> {
+        if produced >= tokens.len() {
+            return Ok(0.0);
+        }
+        let bak = self.wb_bak_ssm.as_ref().context("wb_bak_ssm missing")?;
+        let mut secs = gpu.run_items(
+            &[
+                Item::Copy(bak, 0, &dec.keep[dec.i_ssm], 0, self.ssm_bytes),
+                Item::Copy(&self.keep[self.i_bak_conv], 0, &dec.keep[dec.i_conv_state], 0, self.conv_bytes),
+            ],
+            1,
+        )?;
+        if produced > 0 {
+            if produced <= self.max_spec {
+                let _ = self.verify_batch_tree_opts(dec, gpu, g, &tokens[..produced], pos0, None, false)?;
+                self.restore_accepted_tree(dec, gpu, produced, produced, pos0, None)?;
+            } else {
+                secs += self.run_no_head(dec, gpu, g, &tokens[..produced], pos0)?;
+            }
+        }
+        Ok(secs)
     }
 }

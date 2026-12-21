@@ -3134,6 +3134,8 @@ LF_DEV float q4_load_kv_elem(const uint32_t* head_src, int tid, int wid, bool kv
 // `grid = [n_head + n_kv, M, 1], block = [256, 1, 1]` (`hd == 256`).
 LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
     __shared__ float sm[8];
+    // Separate from `sm` (RMSNorm reduction) so warps cannot race into Q8 KV scale staging.
+    __shared__ float sm_kv[8];
     __shared__ float sm_rope[64];
     lf_pdl_wait();
     int wg = (int)blockIdx.x;
@@ -3193,8 +3195,8 @@ LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
         } else {
             int64_t slot_stride = 2LL * a.n_kv * 68;
             int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride;
-            q4_store_kv_q8(a.kv_cache + base + (int64_t)h * 68, kv, tid, wid, lane, sm);
-            q4_store_kv_q8(a.kv_cache + base + (int64_t)(a.n_kv + h) * 68, vv, tid, wid, lane, sm);
+            q4_store_kv_q8(a.kv_cache + base + (int64_t)h * 68, kv, tid, wid, lane, sm_kv);
+            q4_store_kv_q8(a.kv_cache + base + (int64_t)(a.n_kv + h) * 68, vv, tid, wid, lane, sm_kv);
         }
     }
     lf_pdl_launch();

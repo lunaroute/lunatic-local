@@ -178,6 +178,10 @@ pub fn integrated_host_memory() -> Option<usize> {
     integrated_available_memory(host_avail, &groups, Path::new("/sys/fs/cgroup"))
 }
 
+pub fn device_ple_enabled(is_integrated: bool, force_on: bool, force_off: bool) -> bool {
+    !force_off && (!is_integrated || force_on)
+}
+
 pub fn should_upload_device_ple(
     available_bytes: usize,
     ple_bytes: usize,
@@ -186,7 +190,7 @@ pub fn should_upload_device_ple(
     enabled_by_env: bool,
 ) -> bool {
     enabled_by_env
-        && n_slots == 1
+        && n_slots >= 1
         && tp_size == 1
         && ple_bytes > 0
         && available_bytes >= ple_bytes.saturating_add(16usize << 30)

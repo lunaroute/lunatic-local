@@ -20,6 +20,17 @@ p='Write Python code for a stable merge sort and include examples and unit tests
 - `--dflash FILE`: the official 16-token DFlash-2 drafter, not MTP. Verify up to four or eight inputs with the target's Q8 arithmetic. Use the smallest gap between the two best reranked scores across the first four proposals. Verify wide for gaps ≥0.8, or ≥0.35 when recent acceptance or a long context favors widening. These are empirical thresholds, not calibrated probabilities. The target still decides each token. Only consumed inputs advance draft state. Target and draft transformer projections run on GPU; the shared DFlash-2 selector reranks shortlisted candidates on the host.
 - Each JSON line includes prompt IDs, generated IDs, text, time to first token, prefill rate and decode rate. Decode counts tokens after the first and includes proposal, verification and state commits. It excludes model loading, tokenization and printing.
 
+## Xe greedy readback — 2026-12-20
+
+Only the **standalone Xe harness** changed. With the same official INT4 checkpoint, plain greedy decoding measured **6.44 → 6.73 tok/s** (+4.4%). All 64 IDs matched in each warmup and measured run. Four fresh processes, `9ad0f03` / candidate / candidate / `9ad0f03`, one warmup and one measured repetition per process:
+
+```sh
+"$b" --model "$GLIMMER" --ctx 8192 --gen 64 --repeat 2 \
+  --prompt 'Write Python code for a stable merge sort and include examples and unit tests.'
+```
+
+The [raw rows](arc-b390-readback-2026-12-20.csv) labelled `gl-xe` hash compact JSON arrays of input and output IDs, not decoded text. See the [comparison protocol](../docs/BENCHMARKS.md#inkling-and-flint-sampled-readback-on-arc-b390). The separate `GlimmerVk` server loaded the sibling DFlash-2 draft at 32K, but the two baseline processes produced different seeded text for **both** sampled cases. All `gl` HTTP observations are excluded. Greedy used a different verifier and only read full scores at prefill; its timing variation does not justify a sampled optimization. The server allocation stays unchanged.
+
 ## B390 benchmark — 2026-12-19
 
 [Inputs and all 60 measurements](glimmer-1.5-arc-b390-2026-12-19.json) · Lunatic `b8af11f` vs llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` on Intel Arc B390 Xe3 UMA, Linux 7.3.6-17-omarchy. Official target and draft, context 8192, one user, greedy, three sequential requests per cell in a fresh process, no prompt reuse. Each engine ran separately, llama.cpp first. The first request is included in each median; model load is not. Native here means the Xe harness at `b8af11f`, not an HTTP server. DFlash-2 is opt-in in both engines.

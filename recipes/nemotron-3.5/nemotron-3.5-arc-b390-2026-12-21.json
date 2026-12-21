@@ -1,0 +1,667 @@
+{
+  "order": [
+    "B1",
+    "B2",
+    "B3",
+    "B4"
+  ],
+  "nano": {
+    "B1": [
+      {
+        "case": "code",
+        "prompt_sha256": "128b997bb9d8b9d8fccedf99d9ba0a152ea928cb9a068a19fae6d11729ea36d4",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 40,
+        "cached": 0,
+        "sha256": "95c5f3ef092761c21153ac92770e8c441a75ae0be356b1380c01a2f544dd9ff8",
+        "ttft_ms": 167.4,
+        "decode_tps": 32.326,
+        "wall_tps": 31.248
+      },
+      {
+        "case": "prose",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "91f8b76c25628a9f0ef829062ea0a2637f5768dcc810d6249e998128ce01378d",
+        "ttft_ms": 127.13,
+        "decode_tps": 32.008,
+        "wall_tps": 31.258
+      },
+      {
+        "case": "greedy",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 96,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "b5a9b6ef275480837bb3ceeef3e08c9311a84db95d4db7c414cacbe79c7f18f6",
+        "ttft_ms": 121.13,
+        "decode_tps": 32.839,
+        "wall_tps": 31.85
+      }
+    ],
+    "B2": [
+      {
+        "case": "code",
+        "prompt_sha256": "128b997bb9d8b9d8fccedf99d9ba0a152ea928cb9a068a19fae6d11729ea36d4",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 40,
+        "cached": 0,
+        "sha256": "95c5f3ef092761c21153ac92770e8c441a75ae0be356b1380c01a2f544dd9ff8",
+        "ttft_ms": 126.4,
+        "decode_tps": 35.595,
+        "wall_tps": 34.647
+      },
+      {
+        "case": "prose",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "91f8b76c25628a9f0ef829062ea0a2637f5768dcc810d6249e998128ce01378d",
+        "ttft_ms": 127.35,
+        "decode_tps": 35.564,
+        "wall_tps": 34.609
+      },
+      {
+        "case": "greedy",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 96,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "b5a9b6ef275480837bb3ceeef3e08c9311a84db95d4db7c414cacbe79c7f18f6",
+        "ttft_ms": 127.09,
+        "decode_tps": 36.638,
+        "wall_tps": 35.292
+      }
+    ],
+    "B3": [
+      {
+        "case": "code",
+        "prompt_sha256": "128b997bb9d8b9d8fccedf99d9ba0a152ea928cb9a068a19fae6d11729ea36d4",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 40,
+        "cached": 0,
+        "sha256": "95c5f3ef092761c21153ac92770e8c441a75ae0be356b1380c01a2f544dd9ff8",
+        "ttft_ms": 127.46,
+        "decode_tps": 35.521,
+        "wall_tps": 34.568
+      },
+      {
+        "case": "prose",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "91f8b76c25628a9f0ef829062ea0a2637f5768dcc810d6249e998128ce01378d",
+        "ttft_ms": 131.08,
+        "decode_tps": 35.449,
+        "wall_tps": 34.467
+      },
+      {
+        "case": "greedy",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 96,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "b5a9b6ef275480837bb3ceeef3e08c9311a84db95d4db7c414cacbe79c7f18f6",
+        "ttft_ms": 131.36,
+        "decode_tps": 36.629,
+        "wall_tps": 35.23
+      }
+    ],
+    "B4": [
+      {
+        "case": "code",
+        "prompt_sha256": "128b997bb9d8b9d8fccedf99d9ba0a152ea928cb9a068a19fae6d11729ea36d4",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 40,
+        "cached": 0,
+        "sha256": "95c5f3ef092761c21153ac92770e8c441a75ae0be356b1380c01a2f544dd9ff8",
+        "ttft_ms": 163.79,
+        "decode_tps": 33.313,
+        "wall_tps": 32.192
+      },
+      {
+        "case": "prose",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "91f8b76c25628a9f0ef829062ea0a2637f5768dcc810d6249e998128ce01378d",
+        "ttft_ms": 120.69,
+        "decode_tps": 32.528,
+        "wall_tps": 31.801
+      },
+      {
+        "case": "greedy",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 96,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "b5a9b6ef275480837bb3ceeef3e08c9311a84db95d4db7c414cacbe79c7f18f6",
+        "ttft_ms": 127.74,
+        "decode_tps": 32.852,
+        "wall_tps": 31.792
+      }
+    ]
+  },
+  "nano_final": {
+    "F1": [
+      {
+        "case": "code",
+        "prompt_sha256": "128b997bb9d8b9d8fccedf99d9ba0a152ea928cb9a068a19fae6d11729ea36d4",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 40,
+        "cached": 0,
+        "sha256": "95c5f3ef092761c21153ac92770e8c441a75ae0be356b1380c01a2f544dd9ff8",
+        "ttft_ms": 149.29,
+        "decode_tps": 33.044,
+        "wall_tps": 32.059
+      },
+      {
+        "case": "prose",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "91f8b76c25628a9f0ef829062ea0a2637f5768dcc810d6249e998128ce01378d",
+        "ttft_ms": 126.59,
+        "decode_tps": 31.578,
+        "wall_tps": 30.855
+      },
+      {
+        "case": "greedy",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 96,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "b5a9b6ef275480837bb3ceeef3e08c9311a84db95d4db7c414cacbe79c7f18f6",
+        "ttft_ms": 128.07,
+        "decode_tps": 32.621,
+        "wall_tps": 31.575
+      }
+    ],
+    "F2": [
+      {
+        "case": "code",
+        "prompt_sha256": "128b997bb9d8b9d8fccedf99d9ba0a152ea928cb9a068a19fae6d11729ea36d4",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 40,
+        "cached": 0,
+        "sha256": "95c5f3ef092761c21153ac92770e8c441a75ae0be356b1380c01a2f544dd9ff8",
+        "ttft_ms": 128.03,
+        "decode_tps": 35.351,
+        "wall_tps": 34.401
+      },
+      {
+        "case": "prose",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "91f8b76c25628a9f0ef829062ea0a2637f5768dcc810d6249e998128ce01378d",
+        "ttft_ms": 127.9,
+        "decode_tps": 34.292,
+        "wall_tps": 33.407
+      },
+      {
+        "case": "greedy",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 96,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "b5a9b6ef275480837bb3ceeef3e08c9311a84db95d4db7c414cacbe79c7f18f6",
+        "ttft_ms": 133.7,
+        "decode_tps": 36.474,
+        "wall_tps": 35.058
+      }
+    ],
+    "F3": [
+      {
+        "case": "code",
+        "prompt_sha256": "128b997bb9d8b9d8fccedf99d9ba0a152ea928cb9a068a19fae6d11729ea36d4",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 40,
+        "cached": 0,
+        "sha256": "95c5f3ef092761c21153ac92770e8c441a75ae0be356b1380c01a2f544dd9ff8",
+        "ttft_ms": 123.66,
+        "decode_tps": 35.363,
+        "wall_tps": 34.455
+      },
+      {
+        "case": "prose",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "91f8b76c25628a9f0ef829062ea0a2637f5768dcc810d6249e998128ce01378d",
+        "ttft_ms": 123.5,
+        "decode_tps": 35.32,
+        "wall_tps": 34.415
+      },
+      {
+        "case": "greedy",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 96,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "b5a9b6ef275480837bb3ceeef3e08c9311a84db95d4db7c414cacbe79c7f18f6",
+        "ttft_ms": 128.05,
+        "decode_tps": 36.519,
+        "wall_tps": 35.171
+      }
+    ],
+    "F4": [
+      {
+        "case": "code",
+        "prompt_sha256": "128b997bb9d8b9d8fccedf99d9ba0a152ea928cb9a068a19fae6d11729ea36d4",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 40,
+        "cached": 0,
+        "sha256": "95c5f3ef092761c21153ac92770e8c441a75ae0be356b1380c01a2f544dd9ff8",
+        "ttft_ms": 119.04,
+        "decode_tps": 32.546,
+        "wall_tps": 31.831
+      },
+      {
+        "case": "prose",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 128,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "91f8b76c25628a9f0ef829062ea0a2637f5768dcc810d6249e998128ce01378d",
+        "ttft_ms": 127.35,
+        "decode_tps": 31.478,
+        "wall_tps": 30.754
+      },
+      {
+        "case": "greedy",
+        "prompt_sha256": "ed844a6e8d13ed5f0e7c3bf98760fa9985266c7515e9ab42d0ef2a70dc2dd632",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 96,
+        "prompt": 44,
+        "cached": 0,
+        "sha256": "b5a9b6ef275480837bb3ceeef3e08c9311a84db95d4db7c414cacbe79c7f18f6",
+        "ttft_ms": 127.12,
+        "decode_tps": 35.105,
+        "wall_tps": 33.882
+      }
+    ]
+  },
+  "nano_long": {
+    "SL": [
+      {
+        "case": "correctness",
+        "prompt_sha256": "164fa0dcfe509b833b56c4de5308acfc8bef8f1781e0256203981141e2cb051f",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 256,
+        "prompt": 9129,
+        "cached": 0,
+        "sha256": "bde2a0db8c01df37e25f26334bf7cbec9901fa44043816eb38c2f9fa96a70d0a",
+        "ttft_ms": 21605.97,
+        "decode_tps": 26.213,
+        "wall_tps": 8.17
+      },
+      {
+        "case": "optimizations",
+        "prompt_sha256": "9ee3e3f4b2da44db85bc80df3fa2e91aa4e766c3710cdba09cd61f408ca29d02",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 256,
+        "prompt": 9130,
+        "cached": 0,
+        "sha256": "0e04f1f9c87ad505878d83c7a05bad94738022aa9e4c64e48cc86817612d25a8",
+        "ttft_ms": 22329.72,
+        "decode_tps": 26.07,
+        "wall_tps": 7.972
+      }
+    ],
+    "FL": [
+      {
+        "case": "correctness",
+        "prompt_sha256": "164fa0dcfe509b833b56c4de5308acfc8bef8f1781e0256203981141e2cb051f",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 256,
+        "prompt": 9129,
+        "cached": 0,
+        "sha256": "bde2a0db8c01df37e25f26334bf7cbec9901fa44043816eb38c2f9fa96a70d0a",
+        "ttft_ms": 21259.83,
+        "decode_tps": 28.21,
+        "wall_tps": 8.449
+      },
+      {
+        "case": "optimizations",
+        "prompt_sha256": "9ee3e3f4b2da44db85bc80df3fa2e91aa4e766c3710cdba09cd61f408ca29d02",
+        "model": "Lmstudio Community_Nn",
+        "tokens": 256,
+        "prompt": 9130,
+        "cached": 0,
+        "sha256": "0e04f1f9c87ad505878d83c7a05bad94738022aa9e4c64e48cc86817612d25a8",
+        "ttft_ms": 21990.16,
+        "decode_tps": 28.16,
+        "wall_tps": 8.246
+      }
+    ]
+  },
+  "decision_fixtures": {
+    "decisions": {
+      "four_question_request": {
+        "model": "default",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Invoice 428 was charged twice. Our account is locked and production is down."
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "name": "duplicate",
+            "instructions": "Was there a duplicate charge?",
+            "type": "predicate"
+          },
+          {
+            "name": "owner",
+            "instructions": "Which team should handle the refund?",
+            "type": "choice",
+            "choices": [
+              {
+                "value": "billing"
+              },
+              {
+                "value": "engineering"
+              },
+              {
+                "value": "sales"
+              }
+            ]
+          },
+          {
+            "name": "outage",
+            "instructions": "Is production down?",
+            "type": "predicate"
+          },
+          {
+            "name": "urgency",
+            "instructions": "How urgent is the issue?",
+            "type": "choice",
+            "choices": [
+              {
+                "value": "low"
+              },
+              {
+                "value": "medium"
+              },
+              {
+                "value": "high"
+              }
+            ]
+          }
+        ]
+      },
+      "four_question_response": {
+        "answers": [
+          {
+            "name": "duplicate",
+            "probability": 0.998931,
+            "type": "predicate"
+          },
+          {
+            "choice": "billing",
+            "confidence": 0.990476,
+            "name": "owner",
+            "probabilities": [
+              {
+                "probability": 0.998747,
+                "value": "billing"
+              },
+              {
+                "probability": 0.000483,
+                "value": "engineering"
+              },
+              {
+                "probability": 0.000771,
+                "value": "sales"
+              }
+            ],
+            "type": "choice"
+          },
+          {
+            "name": "outage",
+            "probability": 0.999137,
+            "type": "predicate"
+          },
+          {
+            "choice": "high",
+            "confidence": 0.837412,
+            "name": "urgency",
+            "probabilities": [
+              {
+                "probability": 0.004622,
+                "value": "low"
+              },
+              {
+                "probability": 0.03428,
+                "value": "medium"
+              },
+              {
+                "probability": 0.961098,
+                "value": "high"
+              }
+            ],
+            "type": "choice"
+          }
+        ],
+        "model": "default",
+        "usage": {
+          "input_tokens": 679,
+          "input_tokens_details": {
+            "cache_write_tokens": 679,
+            "cached_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 679
+        }
+      },
+      "single_response": {
+        "answers": [
+          {
+            "name": "duplicate",
+            "probability": 0.998931,
+            "type": "predicate"
+          }
+        ],
+        "model": "default",
+        "usage": {
+          "input_tokens": 168,
+          "input_tokens_details": {
+            "cache_write_tokens": 168,
+            "cached_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 168
+        }
+      }
+    },
+    "systemone": {
+      "four_question_request": {
+        "model": "default",
+        "state": "Invoice 428 was charged twice. Our account is locked and production is down.",
+        "questions": {
+          "duplicate": {
+            "instructions": "Was there a duplicate charge?",
+            "type": "noul"
+          },
+          "owner": {
+            "instructions": "Which team should handle the refund?",
+            "type": "choice",
+            "criteria": {
+              "billing": null,
+              "engineering": null,
+              "sales": null
+            }
+          },
+          "outage": {
+            "instructions": "Is production down?",
+            "type": "noul"
+          },
+          "urgency": {
+            "instructions": "How urgent is the issue?",
+            "type": "choice",
+            "criteria": {
+              "low": null,
+              "medium": null,
+              "high": null
+            }
+          }
+        }
+      },
+      "four_question_response": {
+        "answers": {
+          "duplicate": {
+            "noul": 0.998801,
+            "type": "noul"
+          },
+          "outage": {
+            "noul": 0.999136,
+            "type": "noul"
+          },
+          "owner": {
+            "choice": "billing",
+            "confidence": 0.989636,
+            "probabilities": {
+              "billing": 0.99862,
+              "engineering": 0.000534,
+              "sales": 0.000846
+            },
+            "type": "choice"
+          },
+          "urgency": {
+            "choice": "high",
+            "confidence": 0.913488,
+            "probabilities": {
+              "high": 0.982658,
+              "low": 0.002723,
+              "medium": 0.014619
+            },
+            "type": "choice"
+          }
+        },
+        "model": "NVIDIA-Nemotron-3.5-Decision-8B",
+        "usage": {
+          "input_tokens": 587,
+          "output_tokens": 4
+        }
+      },
+      "single_response": {
+        "answers": {
+          "duplicate": {
+            "noul": 0.998801,
+            "type": "noul"
+          }
+        },
+        "model": "NVIDIA-Nemotron-3.5-Decision-8B",
+        "usage": {
+          "input_tokens": 145,
+          "output_tokens": 1
+        }
+      }
+    }
+  },
+  "decision_wall_ms": {
+    "decisions-first": [
+      456.072,
+      525.644,
+      510.278,
+      518.16
+    ],
+    "decisions-four": [
+      1502.17,
+      1457.776,
+      1362.908,
+      1362.446
+    ],
+    "decisions-reverse": [
+      1661.557,
+      1557.204,
+      1468.295,
+      1359.256
+    ],
+    "decisions-one": [
+      480.214,
+      442.551,
+      437.918,
+      414.379
+    ],
+    "decisions-warm": [
+      1677.116,
+      1633.402,
+      1465.602,
+      1394.375
+    ],
+    "systemone-first": [
+      442.898,
+      399.498,
+      385.146,
+      377.638
+    ],
+    "systemone-four": [
+      1451.549,
+      1407.673,
+      1252.718,
+      1231.937
+    ],
+    "systemone-reverse": [
+      1450.31,
+      1409.303,
+      1247.88,
+      1242.234
+    ],
+    "systemone-one": [
+      440.031,
+      395.339,
+      372.14,
+      378.675
+    ],
+    "systemone-warm": [
+      1431.229,
+      1402.137,
+      1225.72,
+      1236.03
+    ]
+  }
+}

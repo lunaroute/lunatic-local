@@ -783,7 +783,13 @@ impl FlintGpu {
         let i_sh_sa = alloc_f32(&mut keep, gpu, n_ff_sh / 32)?;
         let i_sh_down = alloc_f32(&mut keep, gpu, e)?;
 
-        let i_logits = alloc_f32(&mut keep, gpu, vocab)?;
+        // The diagnostic pair/four verifiers need width-scaled GPU scratch, not scalar readback.
+        let i_logits = if batched {
+            alloc_f32(&mut keep, gpu, vocab)?
+        } else {
+            keep.push(gpu.alloc_readback((vocab.max(1) * 4) as u64)?);
+            keep.len() - 1
+        };
         let i_am_vals = alloc_f32(&mut keep, gpu, 64)?;
         let i_am_idxs = alloc_f32(&mut keep, gpu, 64)?;
         let i_argmax = alloc_f32(&mut keep, gpu, 4)?;

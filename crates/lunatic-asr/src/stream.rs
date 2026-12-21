@@ -74,6 +74,31 @@ impl AgreementState {
         }
     }
 
+    fn estimate_window(&self, text: &str, duration: f64) -> Vec<WordTimestamp> {
+        let words = estimate_word_timestamps(text, self.buffer_offset_s, duration);
+        let Some(last) = self.committed_words.last() else {
+            return words;
+        };
+        // Character-proportional estimates slide earlier as words arrive. Only
+        // re-anchor at an unambiguous boundary in the overlap, never a repeat.
+        let key = normalize_word(&last.word);
+        let end = self.buffer_offset_s + duration;
+        let mut matches = words.iter().enumerate().filter(|(_, w)| {
+            (w.end - last.end).abs() <= 1.0 && normalize_word(&w.word) == key
+        });
+        if let Some((i, boundary)) = matches.next() {
+            if !key.is_empty()
+                && matches.next().is_none()
+                && boundary.end <= last.end - 0.10
+                && end > last.end
+            {
+                let tail = text.split_whitespace().skip(i + 1).collect::<Vec<_>>().join(" ");
+                return estimate_word_timestamps(&tail, last.end, end - last.end);
+            }
+        }
+        words
+    }
+
     pub fn current_update(&self) -> StreamUpdate {
         let partial_words = self.history.last().cloned().unwrap_or_default();
         let partial = join_words(&partial_words, !self.committed_text.is_empty());
@@ -352,15 +377,15 @@ impl<'a> AsrStream<'a> {
     fn run_step(&mut self, is_final: bool) -> Result<StreamUpdate> {
         let (text, tm) = self.engine.transcribe(&self.pcm_buf, &self.cfg.transcribe)?;
         self.pending_samples = 0;
-        let offset = self.state.buffer_offset_s;
-        let mut words = if !tm.words.is_empty() {
-            tm.words
+        let mut words = tm.words;
+        if words.is_empty() {
+            words = self.state.estimate_window(&text, tm.audio_s);
         } else {
-            estimate_word_timestamps(&text, 0.0, tm.audio_s)
-        };
-        for w in &mut words {
-            w.start = ((w.start + offset) * 100.0).round() / 100.0;
-            w.end = ((w.end + offset) * 100.0).round() / 100.0;
+            let offset = self.state.buffer_offset_s;
+            for w in &mut words {
+                w.start = ((w.start + offset) * 100.0).round() / 100.0;
+                w.end = ((w.end + offset) * 100.0).round() / 100.0;
+            }
         }
         let buffered_s = self.pcm_buf.len() as f64 / SAMPLE_RATE as f64;
         let (update, trim_samples) = self.state.ingest_hypothesis(words, buffered_s, is_final);
@@ -477,6 +502,31 @@ mod tests {
         for _ in 0..2 { state.ingest_hypothesis(words.clone(), 12., false); }
         let (u, _) = state.ingest_hypothesis(words, 12., true);
         assert!(u.committed_delta.is_empty());
+    }
+
+    #[test]
+    fn estimated_overlap_keeps_new_words_when_the_boundary_moves_earlier() {
+        let mut state = AgreementState::new(2, 2.0, 20.0);
+        state.buffer_offset_s = 1.54;
+        state.committed_words = vec![wt("Americans,", 2.0, 3.54), wt("Ask", 3.58, 4.19)];
+        state.committed_text = "Americans, Ask".into();
+        let words = state.estimate_window("Americans, ask not what your country", 4.46);
+        let (u, _) = state.ingest_hypothesis(words, 4.46, true);
+        assert_eq!(u.committed_delta, " not what your country");
+        assert_eq!(u.committed_words[0].start, 4.19);
+        assert_eq!(u.committed_words.last().unwrap().end, 6.0);
+        assert!(u.committed_words.iter().all(|w| w.start < w.end));
+    }
+
+    #[test]
+    fn ambiguous_estimated_boundary_does_not_retime_a_repetition() {
+        let mut state = AgreementState::new(2, 2.0, 20.0);
+        state.committed_words = vec![wt("go", 0., 1.), wt("go", 1., 2.)];
+        state.committed_text = "go go".into();
+        let words = state.estimate_window("go go now", 3.5);
+        let (u, _) = state.ingest_hypothesis(words, 3.5, true);
+        assert_eq!(u.committed_delta, " now");
+        assert_eq!(u.committed_words[0].start, 2.0);
     }
 
     #[test]
