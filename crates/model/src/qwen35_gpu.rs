@@ -90,6 +90,7 @@ fn xe_sample_matches_standalone() -> Result<()> {
         assert_eq!(model.step(&gpu, 999, pos + 1)?.0, follow);
     }
     assert!(model.cmd_sample.is_some(), "sampling fell back to greedy + full projection");
+    assert!(model.cmd_out_logits_prep.is_some());
     Ok(())
 }
 
@@ -1688,7 +1689,10 @@ impl Qwen35Gpu {
         };
 
         // Both Xe XMX and Wave32 can skip the greedy head when sampling.
-        let direct_sample = use_qsa_wave32(gpu) || (cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8);
+        let direct_sample = use_qsa_wave32(gpu);
+        #[cfg(target_os = "linux")]
+        let direct_sample = direct_sample || (gpu.props.vendor_id == 0x8086 && gpu.coopmat.f16_m == 8
+            && gpu.coopmat.supported && gpu.required_subgroup_size == Some(32));
 
         // Standalone output head command buffer (runs after batched XMX prefill, which already wrote `i_h`!)
         let (cmd_out_head, cmd_out_logits_prep) = {
