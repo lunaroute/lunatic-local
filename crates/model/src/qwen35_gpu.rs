@@ -54,6 +54,45 @@ fn burst_norm_rejects_dummy_and_short_outputs() {
     assert!(check_burst_norm_output(32768, 2048).is_ok());
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires Arc B390 and QWEN35_TEST_MODEL with sidecar"]
+fn xe_sample_matches_standalone() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var("QWEN35_TEST_MODEL")?);
+    let g = Gguf::open(&path)?;
+    let sc = Sidecar::open(&path.with_extension("qsc"))?;
+    let gpu = Gpu::new()?;
+    let cfg = Qwen35Config::from_gguf(&g)?;
+    let mut model = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 512, 1, false)?;
+    let ids: Vec<u32> = (100..124).collect();
+    model.prime_prefix(&gpu, &ids[..16])?;
+    let mut got = vec![0.0; cfg.vocab_size as usize];
+    for n in [1, 7, 8] {
+        let prompt = &ids[..16 + n];
+        let (expected, hit) = model.eval_logits(&gpu, prompt)?;
+        assert_eq!(hit, 16);
+        let pos = prompt.len() as u32;
+        let (_, next, _) = model.step_logits(&gpu, 777, pos)?;
+        let follow = model.step(&gpu, 999, pos + 1)?.0;
+
+        assert_eq!(model.restore_prefix_or_reset(&gpu, prompt, false)?, hit);
+        if n >= 8 {
+            model.prefill_fast(&gpu, &prompt[hit..], false, true)?;
+            model.read_full_logits(&gpu, &mut got)?;
+        } else {
+            for (i, &t) in prompt.iter().enumerate().skip(hit) {
+                model.step_sample(&gpu, t, i as u32, &mut got)?;
+            }
+        }
+        assert!(expected.iter().map(|x| x.to_bits()).eq(got.iter().map(|x| x.to_bits())));
+        model.step_sample(&gpu, 777, pos, &mut got)?;
+        assert!(next.iter().map(|x| x.to_bits()).eq(got.iter().map(|x| x.to_bits())));
+        assert_eq!(model.step(&gpu, 999, pos + 1)?.0, follow);
+    }
+    assert!(model.cmd_sample.is_some(), "sampling fell back to greedy + full projection");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires QWEN35_TEST_MODEL and matching QWEN35_TEST_DFLASH"]
 fn dflash_partial_commit_matches_prefill() -> Result<()> {
@@ -1336,7 +1375,8 @@ impl Qwen35Gpu {
         let i_sh_sa = alloc_f32(&mut keep, gpu, m_cap * n_ff_sh.max(32) / 32)?;
         let i_sh_down = alloc_f32(&mut keep, gpu, m_cap * e)?;
 
-        let i_logits = alloc_f32(&mut keep, gpu, m_cap * vocab)?;
+        let i_logits = keep.len();
+        keep.push(gpu.alloc_readback(((m_cap * vocab).max(1) * 4) as u64)?);
         let am_rows = if dflash { 4 } else { m_cap };
         let i_am_vals = alloc_f32(&mut keep, gpu, am_rows * 64)?;
         let i_am_idxs = alloc_f32(&mut keep, gpu, am_rows * 64)?;
@@ -1647,6 +1687,9 @@ impl Qwen35Gpu {
             None
         };
 
+        // Both Xe XMX and Wave32 can skip the greedy head when sampling.
+        let direct_sample = use_qsa_wave32(gpu) || (cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8);
+
         // Standalone output head command buffer (runs after batched XMX prefill, which already wrote `i_h`!)
         let (cmd_out_head, cmd_out_logits_prep) = {
             let mut st = Vec::new();
@@ -1656,7 +1699,7 @@ impl Qwen35Gpu {
             append_lm_argmax(&mut st, &mut pipes, 1, i_h_norm, i_argmax)?;
             // Q6KP needs just the norm before read_full_logits; other heads
             // need norm + GEMV but neither argmax reduction.
-            let prep = if use_qsa_wave32(gpu) {
+            let prep = if direct_sample {
                 Some(record(&st[..if q6kp_lo2_u32.is_some() { 1 } else { 2 }], &pipes)?)
             } else { None };
             (record(&st, &pipes)?, prep)
@@ -1703,7 +1746,7 @@ impl Qwen35Gpu {
                 Q35Step(pfl, pcb, (vocab as u32).div_ceil(4), 1, true),
             ];
             let head = record(&st, &pipes)?;
-            if use_qsa_wave32(gpu) {
+            if direct_sample {
                 // Sampling needs all logits. Avoid reading the high planes of
                 // the vocabulary twice (screened argmax followed by FULL).
                 steps_m1.truncate(trunk_len);
@@ -1712,7 +1755,7 @@ impl Qwen35Gpu {
             }
             Some(head)
         } else {
-            if use_qsa_wave32(gpu) {
+            if direct_sample {
                 // Ordinary heads write logits in the first GEMV after norm.
                 cmd_sample = Some(record(&steps_m1[..=trunk_len], &pipes)?);
             }
