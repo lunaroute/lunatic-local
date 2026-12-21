@@ -1880,6 +1880,7 @@ fn rtx5060ti_16gib_and_36sm_policies() {
 
 
 
+#[cfg(feature = "cuda")]
 #[test]
 fn glimmer_q4k_enables_64x128_prefill_and_tree_verify_on_blackwell_sm120a() {
     use cuda::runtime::Sm;
