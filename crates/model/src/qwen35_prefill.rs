@@ -15,6 +15,7 @@ use vk::{Buf, Gpu, Item, Pipe};
 use crate::qwen35::{Qwen35Config, Qwen35Ffn};
 use crate::qwen35_gpu::{DenseW, Q35BlockW, Q35FfnW, Q35MixerW, Q35MtpW};
 
+const PF_MOE_BN_TINY: u32 = 16;
 const PF_MOE_BN_SMALL: u32 = 32;
 const PF_MOE_BN_LARGE: u32 = 64;
 pub(crate) const PF_MAX_SEGS: usize = 256;
@@ -100,6 +101,7 @@ enum PfStep {
         bar: bool,
     },
     MoeMm {
+        pi_tiny: usize,
         pi_sm: usize,
         pi_lg: usize,
         m: u32,
@@ -219,7 +221,7 @@ impl Qwen35Prefill {
         let i_med0_f32 = alloc_f32(&mut bufs, gpu, n_cap * val_dim.max(nh * hd).max(n_ff_dense))?;
         let i_sub_out = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_z_f16 = alloc_bytes(&mut bufs, gpu, (n_cap * val_dim * 2) as u64)?;
-        let i_k_in = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(n_ff_sh))?;
+        let i_k_in = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(2 * n_ff_sh))?;
         let i_v_in = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(n_ff_sh))?;
         let i_ba = alloc_f32(&mut bufs, gpu, n_cap * 2 * nv)?;
         let i_gb = alloc_f32(&mut bufs, gpu, n_cap * 2 * nv)?;
@@ -237,7 +239,8 @@ impl Qwen35Prefill {
         let i_exp_ids = alloc_f32(&mut bufs, gpu, if is_moe { n_cap * k_exp } else { 4 })?;
         let i_exp_rw = alloc_f32(&mut bufs, gpu, if is_moe { n_cap * k_exp } else { 4 })?;
         let i_sslots = alloc_f32(&mut bufs, gpu, if is_moe { n_cap * k_exp } else { 4 })?;
-        let max_tiles_cap = if is_moe { n_exp + (n_cap * k_exp) / PF_MOE_BN_SMALL as usize + 1 } else { 1 };
+        let min_bn = if cfg!(target_os = "macos") { PF_MOE_BN_TINY as usize } else { PF_MOE_BN_SMALL as usize };
+        let max_tiles_cap = if is_moe { n_exp + (n_cap * k_exp) / min_bn + 1 } else { 1 };
         let i_ttab = alloc_f32(&mut bufs, gpu, 1 + max_tiles_cap * 3)?;
 
         let i_ones_ws = {
@@ -265,8 +268,14 @@ impl Qwen35Prefill {
                          bar: bool|
          -> Result<()> {
             if let Some(fmt) = mm_fmt(w.canon) {
-                // Avoid computing 128 columns for a short prompt or a 5..16-token burst.
-                let (bm_sm, bn_sm) = if gpu.coopmat.f16_m == 16 { (64, 64) } else { (bm_sm, bn_sm) };
+                let (bm_sm, bn_sm, bm_lg, bn_lg) = if cfg!(target_os = "macos") {
+                    (bm_sm.min(64), bn_sm.min(64), bm_lg.min(64), bn_lg.min(64))
+                } else if gpu.coopmat.f16_m == 16 {
+                    // Avoid computing 128 columns for a short prompt or a 5..16-token burst.
+                    (64, 64, bm_lg, bn_lg)
+                } else {
+                    (bm_sm, bn_sm, bm_lg, bn_lg)
+                };
                 let om = if out_f16 { 1 } else { 0 };
                 let aux_in = if w.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
                 let p_sm = push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, bm_sm, bn_sm, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?);
@@ -337,8 +346,12 @@ impl Qwen35Prefill {
                     };
                     add_dense(steps, pipes, w_router, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_router], &bufs[i_router], false, 64, 64, 64, 128, true)?;
                     if let Some(sh) = shexp {
-                        add_dense(steps, pipes, &sh.w_gate, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
-                        add_dense(steps, pipes, &sh.w_up, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_v_in], &bufs[i_v_in], false, 64, 64, 64, 128, false)?;
+                        if let Some(ref w_gu) = sh.w_gate_up {
+                            add_dense(steps, pipes, w_gu, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
+                        } else {
+                            add_dense(steps, pipes, &sh.w_gate, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
+                            add_dense(steps, pipes, &sh.w_up, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_v_in], &bufs[i_v_in], false, 64, 64, 64, 128, false)?;
+                        }
                     }
                     let p_top = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_ROUTER_TOP8, 1, &bufs[i_router], dummy, dummy, &bufs[i_exp_ids], &bufs[i_exp_rw], dummy)?);
                     steps.push(PfStep::Op {
@@ -348,11 +361,13 @@ impl Qwen35Prefill {
                         gy_is_n: true,
                         bar: true,
                     });
-                    if shexp.is_some() {
-                        let p_shsw = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_SWIGLU_F16, &bufs[i_k_in], &bufs[i_v_in], &bufs[i_sh_mid_f16], dummy, dummy, dummy)?);
+                    if let Some(sh) = shexp {
+                        let fused_sh = sh.w_gate_up.is_some();
+                        let up_b = if fused_sh { dummy } else { &bufs[i_v_in] };
+                        let p_shsw = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_SWIGLU_F16, &bufs[i_k_in], up_b, &bufs[i_sh_mid_f16], dummy, dummy, dummy)?);
                         steps.push(PfStep::Op {
                             pi: p_shsw,
-                            push: q4_op_push(PF_OP_SWIGLU_F16, n_ff_sh as u32, 0, 0, 0, 0, 0.0, 0.0),
+                            push: q4_op_push(PF_OP_SWIGLU_F16, n_ff_sh as u32, 0, if fused_sh { 1 } else { 0 }, 0, 0, 0.0, 0.0),
                             gx: ((n_ff_sh / 2) as u32).div_ceil(256),
                             gy_is_n: true,
                             bar: false,
@@ -364,13 +379,18 @@ impl Qwen35Prefill {
                         add_dense(steps, pipes, &sh.w_down, &bufs[i_sh_mid_f16], &bufs[i_med0_f32], true, &bufs[i_sub_out], &bufs[i_sub_out], false, 64, 64, 64, 128, false)?;
                     }
 
-                    // Grouped MoE XMX CoopMat: either fused gate_up (`MODE=0` -> `PF_OP_SWIGLU_F16(a2=2)`) or split (`MODE=0` + `MODE=1`)!
+                    // Grouped MoE XMX/Metal CoopMat: 3 tiers on Metal (`BN = 16 / 32 / 64`), 2 tiers on Vulkan (`BN = 32 / 64`)!
                     if let Some(gu) = w_gate_up_exps {
                         let fmt_gu = moe_fmt(gu.canon)?;
                         let ws_gu = if gu.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
                         let p32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_SMALL, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_gu)?);
+                        let p16 = if cfg!(target_os = "macos") {
+                            push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_TINY, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_gu)?)
+                        } else {
+                            p32
+                        };
                         let p64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_LARGE, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_gu)?);
-                        steps.push(PfStep::MoeMm { pi_sm: p32, pi_lg: p64, m: 2 * n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
+                        steps.push(PfStep::MoeMm { pi_tiny: p16, pi_sm: p32, pi_lg: p64, m: 2 * n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                         let p_sw = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_SWIGLU_F16, &bufs[i_big2], dummy, &bufs[i_med0_f16], dummy, dummy, dummy)?);
                         steps.push(PfStep::OpScaled {
                             pi: p_sw,
@@ -387,17 +407,32 @@ impl Qwen35Prefill {
                         let ws_g = if ge.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
                         let ws_u = if ue.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
                         let pg32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_SMALL, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_g)?);
+                        let pg16 = if cfg!(target_os = "macos") {
+                            push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_TINY, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_g)?)
+                        } else {
+                            pg32
+                        };
                         let pg64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_LARGE, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_g)?);
                         let pu32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_SMALL, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], ws_u)?);
+                        let pu16 = if cfg!(target_os = "macos") {
+                            push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_TINY, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], ws_u)?)
+                        } else {
+                            pu32
+                        };
                         let pu64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_LARGE, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], ws_u)?);
-                        steps.push(PfStep::MoeMm { pi_sm: pg32, pi_lg: pg64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
-                        steps.push(PfStep::MoeMm { pi_sm: pu32, pi_lg: pu64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
+                        steps.push(PfStep::MoeMm { pi_tiny: pg16, pi_sm: pg32, pi_lg: pg64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
+                        steps.push(PfStep::MoeMm { pi_tiny: pu16, pi_sm: pu32, pi_lg: pu64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                     }
                     let fd = moe_fmt(w_down_exps.canon)?;
                     let ws_d = if w_down_exps.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
                     let pd32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_SMALL, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], ws_d)?);
+                    let pd16 = if cfg!(target_os = "macos") {
+                        push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_TINY, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], ws_d)?)
+                    } else {
+                        pd32
+                    };
                     let pd64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_LARGE, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], ws_d)?);
-                    steps.push(PfStep::MoeMm { pi_sm: pd32, pi_lg: pd64, m: e as u32, k: n_ff_exp as u32, k_exp: k_exp as u32, bar: true });
+                    steps.push(PfStep::MoeMm { pi_tiny: pd16, pi_sm: pd32, pi_lg: pd64, m: e as u32, k: n_ff_exp as u32, k_exp: k_exp as u32, bar: true });
 
                     // Combine routed MoE + sigmoid-gated shared expert directly onto `h_buf` (hc=1)!
                     let sh_gate_w = shexp.as_ref().map(|s| &keep[s.i_gate_inp]).unwrap_or(dummy);
@@ -699,6 +734,10 @@ impl Qwen35Prefill {
         Ok(taps)
     }
 
+    pub fn tap_buf_and_stride(&self) -> Option<(&Buf, u64)> {
+        self.tap_rows.map(|(idx, stride)| (&self.bufs[idx], stride))
+    }
+
     pub fn chunk_cap(&self) -> usize {
         self.chunk_override.map(|c| c.clamp(8, self.n_cap)).unwrap_or(self.n_cap)
     }
@@ -798,7 +837,13 @@ impl Qwen35Prefill {
         } else { None };
         let n32 = n as u32;
         let use_lg = n >= self.large_tile_threshold;
-        let bn_moe = if n >= 512 { PF_MOE_BN_LARGE } else { PF_MOE_BN_SMALL };
+        let bn_moe = if !is_seg && cfg!(target_os = "macos") && n <= 64 {
+            PF_MOE_BN_TINY
+        } else if n >= 512 {
+            PF_MOE_BN_LARGE
+        } else {
+            PF_MOE_BN_SMALL
+        };
         let steps_iter = self
             .trunk_steps
             .iter()
@@ -875,8 +920,14 @@ impl Qwen35Prefill {
                     pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, n32 * *k_exp, *n_exp, bn_moe, *inv_off, 0, 0.0, 0.0));
                     meta.push((*pi, 1, 1, 1, *bar));
                 }
-                PfStep::MoeMm { pi_sm, pi_lg, m, k, k_exp, bar } => {
-                    let pi = if bn_moe == PF_MOE_BN_LARGE { *pi_lg } else { *pi_sm };
+                PfStep::MoeMm { pi_tiny, pi_sm, pi_lg, m, k, k_exp, bar } => {
+                    let pi = if bn_moe == PF_MOE_BN_LARGE {
+                        *pi_lg
+                    } else if bn_moe == PF_MOE_BN_TINY {
+                        *pi_tiny
+                    } else {
+                        *pi_sm
+                    };
                     let n_exp = match self.cfg.ffn {
                         Qwen35Ffn::Moe { n_expert, .. } => n_expert,
                         _ => 1,
