@@ -37,9 +37,12 @@ pub fn prefer_q4k(g: &Gguf, tp: usize, devices: Option<&str>) -> Result<bool> {
     let q8 = std::env::var("LUNATIC_GLIMMER_KV_Q8")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if tp != 1 {
-        ensure!(matches!(tp, 2 | 4) && !q8, "Glimmer TP=2/4 requires FP16 KV (unset LUNATIC_GLIMMER_KV_Q8)");
         let has_nvfp4 = g.tensors.iter().any(|t| matches!(t.ty, Some(gguf::GgufType::Nvfp4 | gguf::GgufType::Mxfp4)));
-        ensure!(!has_nvfp4, "Glimmer TP=2/4 requires Q4_K or K-quant GGUF weights (NVFP4 is single-GPU only)");
+        if has_nvfp4 {
+            ensure!(tp == 2, "Glimmer NVFP4 multi-GPU supports TP=2 (got TP={tp})");
+            return Ok(false);
+        }
+        ensure!(matches!(tp, 2 | 4) && !q8, "Glimmer TP=2/4 requires FP16 KV (unset LUNATIC_GLIMMER_KV_Q8)");
         return Ok(true);
     }
     Ok(q4k && !q8 && crate::tp::resolve_tp_devices(1, devices)?[0].sm()?.cc_num() == 86)

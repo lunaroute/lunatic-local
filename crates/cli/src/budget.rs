@@ -420,7 +420,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let mut weights_bytes = 0u64;
         for t in &g.tensors {
             if t.name == "token_embd.weight" {
-                if !q4k && embed_in_vram {
+                if !q4k && tp == 1 && embed_in_vram {
                     weights_bytes += t.dims.iter().product::<u64>() * 2;
                 }
                 continue;
@@ -675,10 +675,13 @@ fn nemotron_h_and_decision_budgets_use_architecture_specific_paths() {
     let mut g_gl = Gguf::open(&gl_path).unwrap();
     let hp_gl = Hparams::from_model(&g_gl).unwrap();
     assert_eq!(hp_gl.full_attn, 13, "muse-glimmer full_attn should be 13 global layers, got {}", hp_gl.full_attn);
-    // Only the Q4_K engine supports sharding. Simulate its metadata without
-    // mapping a full checkpoint or requiring a CUDA device in this budget test.
+    // NVFP4 supports TP=1|2 (not TP=4); Q4_K/K-quant supports TP=1|2|4.
+    for t in &mut g_gl.tensors {
+        t.ty = Some(gguf::GgufType::Nvfp4);
+    }
     #[cfg(feature = "cuda")]
-    assert!(report_gguf_tp_backend(&g_gl, 8192, 1, 2, 24.0, true).is_err());
+    assert!(report_gguf_tp_backend(&g_gl, 8192, 1, 4, 24.0, true).is_err());
+    assert!(report_gguf_tp_backend(&g_gl, 8192, 1, 2, 16.0, true).is_ok());
     for t in &mut g_gl.tensors {
         t.ty = Some(gguf::GgufType::Q4K);
         t.ty_raw = 12;

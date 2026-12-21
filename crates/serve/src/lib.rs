@@ -1166,7 +1166,7 @@ impl Engine {
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
                     };
-                    let gl = cuda::GlimmerCuda::open_default(
+                    let gl = cuda::GlimmerCuda::open_with_tp(
                         &g,
                         &sc,
                         ctx as usize,
@@ -1174,7 +1174,8 @@ impl Engine {
                         kv_bf16,
                         df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
                         n_draft,
-                        first_cuda_device_ordinal(devices_spec),
+                        tp_size,
+                        devices_spec,
                     )?;
                     let extra_stops = ["<|eot|>", "<|eom|>"]
                         .iter()

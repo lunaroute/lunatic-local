@@ -91,7 +91,7 @@ fn main() -> anyhow::Result<()> {
         None
     };
 
-    let mut eng = GlimmerCuda::open_default(
+    let mut eng = GlimmerCuda::open_with_tp(
         &g,
         &sc,
         ctx,
@@ -99,7 +99,8 @@ fn main() -> anyhow::Result<()> {
         kv_bf16,
         df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
         n_draft,
-        None,
+        tp,
+        get("--devices").as_deref(),
     )?;
     eprintln!(
         "Loaded {} in {:.2}s | ctx={} chunk={} VRAM={:.2} GiB",

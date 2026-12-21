@@ -274,6 +274,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                             tp == 1
                                 || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
                                 || (quant.name == "Q5_K_M" && target_id == "nvidia-blackwell" && matches!(tp, 2 | 4))
+                                || (quant.name == "NVFP4" && target_id == "nvidia-blackwell" && tp == 2)
                         } else {
                             tp == 1 || (model.supports_tp && tp != 4)
                         };
@@ -1363,8 +1364,8 @@ mod tests {
         let host = mock_cuda_pair("RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 2);
         let entries = evaluate_fit(&host, &opts);
         let nv = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "NVFP4").unwrap();
-        assert_eq!(nv.tp, 1);
-        assert_eq!(nv.status, FitStatus::TooLarge);
+        assert_eq!(nv.tp, 2);
+        assert!(nv.status.runnable());
         let q4k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q4_K").unwrap();
         assert_eq!(q4k.tp, 2);
         assert!(q4k.status.runnable());
