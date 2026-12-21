@@ -103,3 +103,37 @@ fn cli_json_matches_library_and_resampled_input() {
     assert_eq!(&b[..6], b"\x93NUMPY");
     assert_eq!(b.len() % 4, 0);
 }
+
+/// Refusals exit 2 with the reason, as `transcribe` and `serve` do; nothing is loaded first.
+#[test]
+fn refusals_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_diar = dir.path().join("cohere");
+    std::fs::create_dir(&not_diar).unwrap();
+    std::fs::write(not_diar.join("config.json"), r#"{"model_type": "cohere_asr_v2"}"#).unwrap();
+    let diar = dir.path().join("diar");
+    std::fs::create_dir(&diar).unwrap();
+    std::fs::write(diar.join("config.json"), r#"{"model_type": "nemotron3_diarization"}"#).unwrap();
+    let audio = dir.path().join("a.wav");
+    std::fs::write(&audio, b"not audio").unwrap();
+
+    let cases: [(&Path, &[&str], &str); 4] = [
+        (&not_diar, &[], "is not a Nemotron-3-Diarization checkpoint"),
+        (&diar, &["--format", "xml"], "--format must be rttm or json"),
+        (&diar, &["--threshold", "abc"], "invalid --threshold 'abc'"),
+        (&diar, &["--min-speaker-s", "abc"], "invalid --min-speaker-s 'abc'"),
+    ];
+    for (model, extra, want) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_lunatic-local"))
+            .arg("diarize")
+            .arg(model)
+            .arg(&audio)
+            .args(extra)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{extra:?}: {err}");
+        assert!(err.contains(want), "{extra:?}: {err}");
+        assert!(!err.contains("Error:"), "a refusal is a plain message, not an error chain: {err}");
+    }
+}

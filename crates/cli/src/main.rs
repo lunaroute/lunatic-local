@@ -660,13 +660,16 @@ fn main() -> Result<()> {
             let model_dir = Path::new(positional.get(1).context("diarizer model directory required")?);
             let audio = Path::new(positional.get(2).context("audio path required")?);
             let format = flag_str("--format").unwrap_or_else(|| "rttm".into());
-            let mut opts = lunatic_asr::DiarOptions::default();
-            if let Some(v) = flag_str("--threshold") {
-                opts.threshold = v.parse().with_context(|| format!("invalid --threshold '{v}'"))?;
-            }
-            if let Some(v) = flag_str("--min-speaker-s") {
-                opts.min_speaker_s = v.parse().with_context(|| format!("invalid --min-speaker-s '{v}'"))?;
-            }
+            let opts = lunatic_local::diar::check_args(
+                model_dir,
+                &format,
+                flag_str("--threshold").as_deref(),
+                flag_str("--min-speaker-s").as_deref(),
+            )
+            .unwrap_or_else(|msg| {
+                eprintln!("{msg}");
+                std::process::exit(2)
+            });
             let probs_out = flag_str("--probs-out");
             lunatic_local::diar::run(model_dir, audio, &format, &opts, probs_out.as_deref().map(Path::new))?;
         }

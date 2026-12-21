@@ -219,9 +219,13 @@ description of the speech engines; this choice replaces it.
 - This needs real word times, so it is decided by model family before any work starts:
   Cohere and Nemotron ASR qualify, Whisper does not (its word times are estimated). A
   diarised request to a Whisper server gets HTTP 400 saying why, and the CLI exits with
-  the same message. Each refusal is logged with the model name. A Cohere chunk that
-  produced text but no aligned words gets estimated word times for that chunk only, and
-  the response's `timestamps_exact` stays false, as today.
+  the same message. Each refusal is logged with the model name.
+- Labelling matches the engine's words to the transcript text in order. Text with no
+  aligned words (a Cohere chunk whose alignment failed, or the whole transcript when there
+  are no word times) gets times interpolated, in proportion to characters, between the
+  neighbouring aligned words or the start and end of the audio. So every token of the text
+  appears in exactly one turn. `timestamps_exact` is what the engine reports, and responses
+  without diarisation are unchanged.
 
 ### CLI and server
 

@@ -19,10 +19,107 @@ pub struct Labelled {
     pub diar_ms: f64,
 }
 
-/// Label each word of `text` with a speaker. Uses `tm.words`, or character-proportional estimates over the
-/// whole clip when there are none.
+/// Where `w` sits if `text` continues with it at `pos`, after any whitespace: its byte range.
+fn match_at(text: &str, pos: usize, w: &str) -> Option<(usize, usize)> {
+    let rest = &text[pos..];
+    let start = pos + rest.len() - rest.trim_start().len();
+    text[start..].starts_with(w).then(|| (start, start + w.len()))
+}
+
+/// How many of `words` follow one another in `text` from `pos`, counting at most `cap`.
+fn run_len(text: &str, mut pos: usize, words: &[WordTimestamp], cap: usize) -> usize {
+    let mut n = 0;
+    for w in words.iter().take(cap) {
+        match match_at(text, pos, w.word.trim()) {
+            Some((_, end)) => {
+                pos = end;
+                n += 1;
+            }
+            None => break,
+        }
+    }
+    n
+}
+
+/// The byte range of each of `words` in `text`, in order; `None` for a word not found after the previous one.
+/// A word is taken where it follows the previous one when the next few words follow it too. Otherwise text
+/// with no word times may lie between, so the word goes at the occurrence after which the most following
+/// words still match (the earliest on a tie), and a repeated word inside the untimed text is not mistaken
+/// for it.
+fn locate_words(text: &str, words: &[WordTimestamp]) -> Vec<Option<(usize, usize)>> {
+    const RUN_CAP: usize = 8;
+    let mut cur = 0;
+    let mut out = Vec::with_capacity(words.len());
+    for (i, w) in words.iter().enumerate() {
+        let needle = w.word.trim();
+        let cap = RUN_CAP.min(words.len() - i);
+        let found = if needle.is_empty() {
+            None
+        } else if let Some(r) = match_at(text, cur, needle).filter(|r| run_len(text, r.0, &words[i..], cap) == cap) {
+            Some(r)
+        } else {
+            let at_boundary = |p: usize| {
+                p == 0 || text[..p].ends_with(char::is_whitespace) || needle.chars().next().is_some_and(is_cjk_char)
+            };
+            let mut best: Option<(usize, usize)> = None;
+            for (off, _) in text[cur..].match_indices(needle) {
+                let p = cur + off;
+                if !at_boundary(p) {
+                    continue;
+                }
+                let run = run_len(text, p, &words[i..], cap);
+                if best.is_none_or(|(_, b)| run > b) {
+                    best = Some((p, run));
+                }
+                if run == cap {
+                    break;
+                }
+            }
+            best.map(|(p, _)| (p, p + needle.len()))
+        };
+        if let Some((_, end)) = found {
+            cur = end;
+        }
+        out.push(found);
+    }
+    out
+}
+
+/// Character-proportional times for the whitespace tokens of `gap` between `lo` and `hi` seconds.
+fn interpolate(gap: &str, lo: f64, hi: f64, out: &mut Vec<WordTimestamp>) {
+    if gap.trim().is_empty() {
+        return;
+    }
+    if hi > lo {
+        out.extend(estimate_word_timestamps(gap, lo, hi - lo));
+    } else {
+        out.extend(gap.split_whitespace().map(|w| WordTimestamp { word: w.to_string(), start: lo, end: lo }));
+    }
+}
+
+/// Every token of `text` with a time: `tm.words` where the engine aligned them, and times interpolated between
+/// the neighbouring aligned words (or the start and end of the audio) for text without word times, such as
+/// a chunk whose alignment failed. So every token of the text lands in exactly one turn.
+fn timed_words(text: &str, tm: &CohereTiming) -> Vec<WordTimestamp> {
+    let spans = locate_words(text, &tm.words);
+    let mut out = Vec::with_capacity(tm.words.len());
+    let (mut cur, mut prev_t) = (0usize, 0.0f64);
+    for (w, span) in tm.words.iter().zip(spans) {
+        if let Some((start, end)) = span {
+            interpolate(&text[cur..start], prev_t, w.start, &mut out);
+            cur = end;
+        }
+        out.push(w.clone());
+        prev_t = prev_t.max(w.end);
+    }
+    interpolate(&text[cur..], prev_t, tm.audio_s, &mut out);
+    out
+}
+
+/// Label each word of `text` with a speaker. Uses `tm.words`, with interpolated times for any text they
+/// don't cover (all of it when there are none).
 pub fn label_words(text: &str, tm: &CohereTiming, diar: &DiarResult) -> Labelled {
-    let words = if tm.words.is_empty() { estimate_word_timestamps(text, 0.0, tm.audio_s) } else { tm.words.clone() };
+    let words = timed_words(text, tm);
     let mut speakers = assign_speakers(&words, diar, LABEL_THRESHOLD);
     let mut n_speakers = diar.n_speakers;
     // Words but nobody found to attribute them to (a short or odd clip): one speaker, A.
@@ -324,6 +421,64 @@ mod tests {
         let segs = v["segments"].as_array().unwrap();
         assert_eq!(segs[0]["text"], "hello there");
         assert_eq!(segs[0]["speaker"], "A");
+    }
+
+    fn turns_text(l: &Labelled) -> Vec<String> {
+        l.turns.iter().map(|t| turn_text(l, t)).collect()
+    }
+
+    fn assert_monotonic(l: &Labelled) {
+        for w in l.words.windows(2) {
+            assert!(w[0].start <= w[0].end && w[0].end <= w[1].start, "{:?} then {:?}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn unaligned_chunk_text_is_kept() {
+        // A multi-chunk file whose middle chunk ("c d") decoded text but no aligned word times.
+        let text = "a b c d e f";
+        let tm = tm_words(&[("a", 0.0, 0.5), ("b", 0.5, 1.0), ("e", 2.0, 2.5), ("f", 2.5, 3.0)], 3.0, false);
+        let l = label_words(text, &tm, &diar(150, 150, 2));
+        let got: Vec<&str> = l.words.iter().map(|w| w.word.as_str()).collect();
+        assert_eq!(got, ["a", "b", "c", "d", "e", "f"]);
+        assert_eq!(turns_text(&l).join(" "), text, "every token in exactly one turn");
+        assert_monotonic(&l);
+        // c and d sit between b's end and e's start.
+        assert!(l.words[2].start >= 1.0 && l.words[3].end <= 2.0, "{:?}", &l.words[2..4]);
+        // Aligned words keep the engine's times.
+        assert_eq!((l.words[4].start, l.words[4].end), (2.0, 2.5));
+        let v: Value =
+            serde_json::from_str(&format_verbose_json_diarized(text, &tm, None, Task::Transcribe, false, &l)).unwrap();
+        assert_eq!(v["timestamps_exact"], false);
+    }
+
+    #[test]
+    fn unaligned_text_at_edges_and_repeated_words() {
+        // "the dog then" has no times; the aligned "the" is the second one, not the first.
+        let text = "um we saw the dog then the cat ran away";
+        let tm = tm_words(
+            &[("we", 1.0, 1.2), ("saw", 1.2, 1.5), ("the", 3.0, 3.2), ("cat", 3.2, 3.5), ("ran", 3.5, 4.0)],
+            5.0,
+            true,
+        );
+        let l = label_words(text, &tm, &diar(250, 250, 2));
+        let got: Vec<(&str, f64)> = l.words.iter().map(|w| (w.word.as_str(), w.start)).collect();
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), text.split(' ').collect::<Vec<_>>());
+        assert_eq!(turns_text(&l).join(" "), text);
+        assert_monotonic(&l);
+        assert!(l.words[0].start >= 0.0 && l.words[0].end <= 1.0, "um before we: {:?}", l.words[0]);
+        assert!(l.words[3].start >= 1.5 && l.words[5].end <= 3.0, "gap between saw and the: {:?}", &l.words[3..6]);
+        assert_eq!((l.words[6].start, l.words[6].end), (3.0, 3.2), "second 'the' keeps its time");
+        assert!(l.words[9].start >= 4.0 && l.words[9].end <= 5.0, "away after ran: {:?}", l.words[9]);
+    }
+
+    #[test]
+    fn cjk_words_align_without_spaces() {
+        let text = "你好世界";
+        let tm = tm_words(&[("你", 0.0, 0.2), ("好", 0.2, 0.4), ("世", 0.4, 0.6), ("界", 0.6, 0.8)], 1.0, true);
+        let l = label_words(text, &tm, &diar(100, 0, 1));
+        assert_eq!(l.words.len(), 4, "{:?}", l.words);
+        assert_eq!(l.words[3].start, 0.6);
     }
 
     #[test]

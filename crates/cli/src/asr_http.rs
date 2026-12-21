@@ -39,16 +39,17 @@ pub fn diar_request(response_format: &str, diarize_field: Option<&str>) -> DiarR
 
 pub const NO_DIARIZER: &str = "this server was started without --diarizer";
 
-/// Why a diarised request must be refused, decided before any work: no diariser loaded, or an ASR model
-/// without model-aligned word times. `None` when the request can be served.
+/// Why a diarised request must be refused, decided before any work: an ASR model without model-aligned
+/// word times (checked first, because restarting with `--diarizer` can't help it), or no diariser loaded.
+/// `None` when the request can be served.
 pub fn diar_refusal(req: DiarRequest, info: &ModelInfo, have_diarizer: bool) -> Option<String> {
     if req == DiarRequest::Off {
         return None;
     }
-    if !have_diarizer {
-        return Some(NO_DIARIZER.to_string());
+    if let Err(why) = diarization_support(info) {
+        return Some(why);
     }
-    diarization_support(info).err()
+    (!have_diarizer).then(|| NO_DIARIZER.to_string())
 }
 
 /// The loaded diariser, if any. Diarisation runs only on Apple Silicon Metal.
@@ -810,9 +811,16 @@ mod tests {
         use lunatic_asr::ModelFamily;
         let whisper = info(ModelFamily::Whisper);
         let cohere = info(ModelFamily::CohereTranscribe);
-        let msg = diar_refusal(DiarRequest::DiarizedJson, &whisper, true).unwrap();
-        assert!(msg.contains("estimated"), "{msg}");
+        // A Whisper server never has a diariser (`serve` refuses `--diarizer` for it at startup), so the
+        // reachable Whisper case is no diariser: it must say why Whisper can't, not suggest --diarizer.
+        for req in [DiarRequest::DiarizedJson, DiarRequest::Verbose] {
+            let msg = diar_refusal(req, &whisper, false).unwrap();
+            assert!(msg.contains("estimated"), "{msg}");
+            assert!(!msg.contains("--diarizer"), "{msg}");
+        }
         let msg = diar_refusal(DiarRequest::Verbose, &cohere, false).unwrap();
+        assert!(msg.contains("--diarizer"), "{msg}");
+        let msg = diar_refusal(DiarRequest::DiarizedJson, &cohere, false).unwrap();
         assert!(msg.contains("--diarizer"), "{msg}");
         assert_eq!(diar_refusal(DiarRequest::DiarizedJson, &cohere, true), None);
         assert_eq!(diar_refusal(DiarRequest::Verbose, &info(ModelFamily::NemotronAsr), true), None);

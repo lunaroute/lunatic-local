@@ -71,7 +71,32 @@ pub fn timing_line(r: &DiarResult) -> String {
     )
 }
 
+/// Check `diarize`'s checkpoint and flags before anything is loaded. `Err` is the refusal message, which
+/// the command prints before exiting 2, as `transcribe` and `serve` do for theirs.
+pub fn check_args(
+    model_dir: &Path,
+    format: &str,
+    threshold: Option<&str>,
+    min_speaker_s: Option<&str>,
+) -> std::result::Result<lunatic_asr::DiarOptions, String> {
+    if !lunatic_asr::is_diarizer_dir(model_dir) {
+        return Err(format!("{} is not a Nemotron-3-Diarization checkpoint", model_dir.display()));
+    }
+    if format != "rttm" && format != "json" {
+        return Err(format!("--format must be rttm or json, got '{format}'"));
+    }
+    let mut opts = lunatic_asr::DiarOptions::default();
+    if let Some(v) = threshold {
+        opts.threshold = v.parse().map_err(|_| format!("invalid --threshold '{v}'"))?;
+    }
+    if let Some(v) = min_speaker_s {
+        opts.min_speaker_s = v.parse().map_err(|_| format!("invalid --min-speaker-s '{v}'"))?;
+    }
+    Ok(opts)
+}
+
 /// The `diarize` command body: decode `audio` (any format `transcribe` accepts), diarise, print.
+/// `format` and `opts` come from [`check_args`].
 #[cfg(all(feature = "vulkan", target_os = "macos"))]
 pub fn run(
     model_dir: &Path,
@@ -81,9 +106,6 @@ pub fn run(
     probs_out: Option<&Path>,
 ) -> Result<()> {
     use anyhow::Context;
-    if format != "rttm" && format != "json" {
-        anyhow::bail!("--format must be rttm or json, got '{format}'");
-    }
     let bytes = std::fs::read(audio).with_context(|| format!("read {}", audio.display()))?;
     let (pcm, _) = lunatic_asr::decode_audio_16k_mono(&bytes)?;
     let mut diarizer = lunatic_asr::Diarizer::load(model_dir, None)?;

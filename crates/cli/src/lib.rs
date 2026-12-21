@@ -52,6 +52,7 @@ pub enum HelpTopic {
     Info,
     Bench,
     Transcribe,
+    Diarize,
     Speak,
     Sidecar,
 }
@@ -64,6 +65,7 @@ fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
         "info" => Some(HelpTopic::Info),
         "bench" => Some(HelpTopic::Bench),
         "transcribe" => Some(HelpTopic::Transcribe),
+        "diarize" => Some(HelpTopic::Diarize),
         "speak" => Some(HelpTopic::Speak),
         "sidecar" => Some(HelpTopic::Sidecar),
         _ => None,
@@ -102,6 +104,8 @@ COMMANDS:
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
+                                  --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal)
+  diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Apple Silicon Metal)
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal + CPU oracle)
   help [command]                  Show general help or detailed help for a specific command
 
@@ -377,6 +381,28 @@ OPTIONS:
                       verbose_json or diarized_json
 "
         ),
+        HelpTopic::Diarize => format!(
+            "{ver} — `diarize` command
+
+USAGE:
+  lunatic-local diarize <diar_dir> <audio> [OPTIONS]
+
+DESCRIPTION:
+  Finds who spoke when with Nemotron-3-Diarization (up to 8 speakers, lettered A, B, ...) on
+  Apple Silicon Metal. Decodes audio the same way `transcribe` does (WAV at any rate or channel
+  count; MP3, M4A, OGG, Opus and WebM through ffmpeg). Prints timing to stderr and the
+  speaker segments to stdout. For a transcript with speakers, use
+  `lunatic-local transcribe <asr_dir> --diarizer <diar_dir> <audio>`.
+
+OPTIONS:
+  --format <rttm|json>            Output: RTTM `SPEAKER` lines, or JSON segments and timing [default: rttm]
+  --threshold <F>                 Speaker probability threshold [default: 0.5]
+  --min-speaker-s <S>             Drop speakers with less than S seconds of speech in total; a clip where
+                                  nobody reaches S keeps its main speaker [default: 5]
+  --probs-out <FILE>              Also write per-frame speaker probabilities as NPY (`<f4`, shape (n, 8))
+  --threshold and --min-speaker-s apply to `diarize` only; `transcribe` and `serve` use the defaults.
+"
+        ),
         HelpTopic::Bench => format!(
             "{ver} — `bench` command
 
@@ -530,5 +556,23 @@ mod tests {
         assert!(overview.contains("/v1/chat/completions"));
         assert!(render_help(HelpTopic::Serve).contains("--reasoning-effort"));
         assert!(render_help(HelpTopic::Transcribe).contains("--device <N|cpu>"));
+    }
+
+    #[test]
+    fn diarisation_is_in_help() {
+        use super::{detect_help_topic, render_help, HelpTopic};
+        let v = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
+        assert_eq!(detect_help_topic(&v(&["diarize", "--help"])), Some(HelpTopic::Diarize));
+        assert_eq!(detect_help_topic(&v(&["help", "diarize"])), Some(HelpTopic::Diarize));
+        let d = render_help(HelpTopic::Diarize);
+        for opt in ["--format <rttm|json>", "--threshold <F>", "--min-speaker-s <S>", "--probs-out <FILE>"] {
+            assert!(d.contains(opt), "diarize help lacks {opt}");
+        }
+        let overview = render_help(HelpTopic::Overview);
+        assert!(overview.contains("  diarize <diar_dir> <audio>"), "overview command list lacks diarize");
+        assert!(overview.contains("--diarizer"), "overview lacks --diarizer");
+        let t = render_help(HelpTopic::Transcribe);
+        assert!(t.contains("--diarizer <dir>") && t.contains("--response-format"));
+        assert!(render_help(HelpTopic::Serve).contains("--diarizer <diar_dir>"));
     }
 }
