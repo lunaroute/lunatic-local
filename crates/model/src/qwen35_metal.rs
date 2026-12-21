@@ -415,15 +415,7 @@ impl Qwen35MetalEngine {
                 .filter(|&sp| sp > 0 && sp < ids.len())
         });
 
-        let mut targets = self
-            .prompt_hints
-            .plan_prefill_anchors(ids.len(), start_pos, ANCHOR_STRIDE, ANCHOR_STRIDE, 0);
-        if let Some(sp) = think_split {
-            if sp > start_pos && sp < ids.len() && !targets.iter().any(|&(p, _)| p == sp) {
-                targets.push((sp, prefix_cache::AnchorKind::Structural));
-                targets.sort_unstable_by_key(|&(p, _)| p);
-            }
-        }
+        let targets = plan_metal_prefill_targets(&self.prompt_hints, ids.len(), start_pos, think_split);
         let mut next_target_idx = 0usize;
 
         let mut cur = start_pos;
@@ -1237,5 +1229,52 @@ impl Qwen35MetalEngine {
         }
 
         Ok((emitted, cached_tokens))
+    }
+}
+
+fn plan_metal_prefill_targets(
+    hints: &prefix_cache::PromptHints,
+    ids_len: usize,
+    start_pos: usize,
+    think_split: Option<usize>,
+) -> Vec<(usize, prefix_cache::AnchorKind)> {
+    let mut targets = hints.plan_prefill_anchors(ids_len, start_pos, 1, ANCHOR_STRIDE, 0);
+    if let Some(sp) = hints.pre_gen_end.or(think_split) {
+        if sp > start_pos && sp < ids_len {
+            if let Some(existing) = targets.iter_mut().find(|(p, _)| *p == sp) {
+                existing.1 = existing.1.max(prefix_cache::AnchorKind::PromptEnd);
+            } else {
+                targets.push((sp, prefix_cache::AnchorKind::PromptEnd));
+                targets.sort_unstable_by_key(|&(p, _)| p);
+            }
+        }
+    }
+    targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_prefill_targets_keep_sub_512_pinned_base_and_prompt_end_hint() {
+        let hints = prefix_cache::PromptHints {
+            base_end: Some(120),
+            pre_gen_end: Some(300),
+            breakpoints: vec![220],
+            session_key: None,
+        };
+        let targets = plan_metal_prefill_targets(&hints, 304, 0, Some(299));
+        assert_eq!(
+            targets,
+            vec![
+                (120, prefix_cache::AnchorKind::PinnedBase),
+                (220, prefix_cache::AnchorKind::Structural),
+                (300, prefix_cache::AnchorKind::PromptEnd),
+            ]
+        );
+
+        let fallback = plan_metal_prefill_targets(&prefix_cache::PromptHints::default(), 200, 0, Some(196));
+        assert_eq!(fallback, vec![(196, prefix_cache::AnchorKind::PromptEnd)]);
     }
 }

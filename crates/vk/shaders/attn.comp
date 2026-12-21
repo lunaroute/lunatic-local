@@ -8,7 +8,7 @@
 //           1 K cache [ctx][kv*hd], 2 V cache [ctx][kv*hd],
 //           3 OUT (APPEND: unused; ATTEND: attn out [n_head*hd]),
 //           4 scratch scores [n_head*ctx].
-// Push: {op, pos, ctx, n_heads, n_kv, hd, scale}
+// Push: {op, pos, ctx, n_heads, n_kv, hd, scale, meta}
 layout(local_size_x = 256) in;
 
 layout(binding = 0) readonly buffer Ao { float A[]; };   // APPEND: new K; ATTEND: q
@@ -28,6 +28,7 @@ layout(push_constant) uniform PC {
     uint n_kv;
     uint hd;      // head dim (256)
     float scale;  // 1/sqrt(hd)
+    uint meta;
 } pc;
 
 const uint APPEND = 0u;

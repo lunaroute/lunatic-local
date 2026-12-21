@@ -1015,6 +1015,89 @@ fn metal_slot_budget_reserves_working_set_headroom() {
     assert!(check_metal_slots(usize::MAX, 0, 1000, 100).is_err());
 }
 
+fn clear_ephemeral_slots(slots: &mut [PrefixSlot]) {
+    for ps in slots {
+        if ps.bank == AnchorBank::Ephemeral {
+            ps.tokens.clear();
+            ps.bank = AnchorBank::Unbanked;
+            ps.has_res_end = false;
+            ps.exact_pred = None;
+            ps.exact_logits = None;
+        }
+    }
+}
+
+fn evict_oldest_exact_logits_slot(slots: &mut [PrefixSlot]) {
+    let n_with_logits = slots.iter().filter(|a| a.exact_logits.is_some()).count();
+    if n_with_logits >= 16 {
+        if let Some((old_i, _)) = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.exact_logits.is_some())
+            .min_by_key(|(_, a)| a.last_used_tick)
+        {
+            if !slots[old_i].has_res_end {
+                slots[old_i].exact_pred = None;
+            }
+            slots[old_i].exact_logits = None;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prefix_slot_res_end_survives_logits_eviction_and_clears_on_ephemeral_reset() {
+    let mk_slot = |bank: AnchorBank, tick: u64, has_res_end: bool| PrefixSlot {
+        bank,
+        tokens: vec![1, 2, 3],
+        has_mtp: false,
+        has_df2: false,
+        kind: prefix_cache::AnchorKind::PromptEnd,
+        session_key: None,
+        last_used_tick: tick,
+        i_gdn: 0,
+        i_gconv: 0,
+        i_pconv: 0,
+        i_mtp_h: 0,
+        i_res_end: 0,
+        i_idx_tail: 0,
+        i_df2_kv: None,
+        tail_base_slot: 0,
+        has_res_end,
+        exact_pred: Some(42),
+        exact_logits: Some(vec![0.5; 4]),
+    };
+
+    // Slot 0 is oldest and has GPU `i_res_end` (`has_res_end == true`): evicting CPU `exact_logits`
+    // must keep `exact_pred` so exact prompt retries can still rematerialize logits from `i_res_end`.
+    let mut slots: Vec<PrefixSlot> = (0..16)
+        .map(|i| mk_slot(AnchorBank::Bank(0), 10 + i as u64, i == 0))
+        .collect();
+    evict_oldest_exact_logits_slot(&mut slots);
+    assert!(slots[0].exact_logits.is_none());
+    assert_eq!(slots[0].exact_pred, Some(42));
+    assert!(slots[0].has_res_end);
+
+    // Slot 1 becomes the oldest with `exact_logits.is_some()` and `has_res_end == false`:
+    // evicting its CPU logits leaves no way to rematerialize, so `exact_pred` must clear too.
+    slots.push(mk_slot(AnchorBank::Bank(0), 99, true));
+    evict_oldest_exact_logits_slot(&mut slots);
+    assert!(slots[1].exact_logits.is_none());
+    assert_eq!(slots[1].exact_pred, None);
+
+    // Clearing ephemeral anchors must also reset `has_res_end`.
+    let mut eph = vec![
+        mk_slot(AnchorBank::Ephemeral, 1, true),
+        mk_slot(AnchorBank::Bank(0), 2, true),
+    ];
+    clear_ephemeral_slots(&mut eph);
+    assert!(!eph[0].has_res_end);
+    assert!(eph[0].tokens.is_empty());
+    assert_eq!(eph[0].exact_pred, None);
+    assert!(eph[1].has_res_end);
+    assert_eq!(eph[1].exact_pred, Some(42));
+}
+
 impl Qwen4Gpu {
     pub fn new(
         g: &Gguf,
@@ -3039,14 +3122,7 @@ impl Qwen4Gpu {
     /// Drop ephemeral (live-only, one-off) anchors when the live arena they were validated
     /// against is reset, so a decision state never outlives its request.
     fn clear_ephemeral_anchors(&mut self) {
-        for ps in &mut self.prefix_slots {
-            if ps.bank == AnchorBank::Ephemeral {
-                ps.tokens.clear();
-                ps.bank = AnchorBank::Unbanked;
-                ps.exact_pred = None;
-                ps.exact_logits = None;
-            }
-        }
+        clear_ephemeral_slots(&mut self.prefix_slots);
     }
 
     fn record_df2_kv_written(&mut self, pos0: usize, toks: &[u32]) {
@@ -3410,6 +3486,7 @@ impl Qwen4Gpu {
         tail_base: u64,
         copy_recurrent: bool,
         copy_mtp_head: bool,
+        copy_res_end: bool,
         copy_df2: bool,
     ) {
         let hc_bytes = (self.cfg.hc_dim() as u64) * 4;
@@ -3451,6 +3528,9 @@ impl Qwen4Gpu {
         }
         if copy_mtp_head {
             items.push(Item::Copy(&self.keep[self.i_mtp_h_in], 0, &self.keep[ps.i_mtp_h], 0, hc_bytes));
+        }
+        if copy_res_end {
+            items.push(Item::Copy(&self.keep[self.i_res_hc], 0, &self.keep[ps.i_res_end], 0, hc_bytes));
         }
         if copy_df2 {
             if let (Some(df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
@@ -3506,6 +3586,7 @@ impl Qwen4Gpu {
         let final_has_df2 = prev_has_df2 || df2_ok;
         if !prev_same {
             self.prefix_slots[slot_idx].tokens.clear();
+            self.prefix_slots[slot_idx].has_res_end = false;
             self.prefix_slots[slot_idx].exact_pred = None;
             self.prefix_slots[slot_idx].exact_logits = None;
         }
@@ -3519,6 +3600,7 @@ impl Qwen4Gpu {
                 tail_base,
                 !prev_same,
                 mtp_ok && !prev_has_mtp,
+                false,
                 df2_ok && !prev_has_df2,
             );
             if !items.is_empty() {
@@ -3679,6 +3761,7 @@ impl Qwen4Gpu {
 
         if !prev_same {
             self.prefix_slots[slot_idx].tokens.clear();
+            self.prefix_slots[slot_idx].has_res_end = false;
             self.prefix_slots[slot_idx].exact_pred = None;
             self.prefix_slots[slot_idx].exact_logits = None;
         }
@@ -3701,6 +3784,7 @@ impl Qwen4Gpu {
                 tail_base,
                 !prev_same,
                 mtp_ok && !prev_has_mtp,
+                exact_pred.is_some(),
                 df2_ok && !prev_has_df2,
             );
             if !items.is_empty() {
@@ -3748,19 +3832,7 @@ impl Qwen4Gpu {
 
         // Bound CPU `exact_logits` retention to <= 16 anchors (~15.5 MiB max for 248K vocab).
         if exact_logits.is_some() {
-            let n_with_logits = self.prefix_slots.iter().filter(|a| a.exact_logits.is_some()).count();
-            if n_with_logits >= 16 {
-                if let Some((old_i, _)) = self
-                    .prefix_slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, a)| a.exact_logits.is_some())
-                    .min_by_key(|(_, a)| a.last_used_tick)
-                {
-                    self.prefix_slots[old_i].exact_pred = None;
-                    self.prefix_slots[old_i].exact_logits = None;
-                }
-            }
+            evict_oldest_exact_logits_slot(&mut self.prefix_slots);
         }
 
         let ps = &mut self.prefix_slots[slot_idx];
@@ -3779,6 +3851,7 @@ impl Qwen4Gpu {
         ps.last_used_tick = tick;
         ps.tail_base_slot = tail_base as u32;
         if exact_pred.is_some() {
+            ps.has_res_end = true;
             ps.exact_pred = exact_pred;
         }
         if exact_logits.is_some() {
@@ -4489,10 +4562,17 @@ impl Qwen4Gpu {
     /// returning `(predicted_next_token, gpu_secs)`. Uses dense FA2 while `pos0+n <= 2050` and
     /// XMX Sparse QSA (Lightning Indexer + 3-pass radix top-512 + sparse FA2) for all longer contexts!
     pub fn prefill_fast(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool) -> Result<(u32, f64)> {
-        self.prefill_fast_ex(gpu, prompt, with_mtp, true)
+        self.prefill_fast_ex(gpu, prompt, with_mtp, true, true)
     }
 
-    fn prefill_fast_ex(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool, run_out_head: bool) -> Result<(u32, f64)> {
+    fn prefill_fast_ex(
+        &mut self,
+        gpu: &Gpu,
+        prompt: &[u32],
+        with_mtp: bool,
+        run_out_head: bool,
+        save_mid_anchors: bool,
+    ) -> Result<(u32, f64)> {
         if prompt.is_empty() {
             bail!("empty prompt");
         }
@@ -4520,13 +4600,17 @@ impl Qwen4Gpu {
         // Structural hints only (`max_periodic = 0`): upstream's chunk-end periodic cadence
         // (`anchor_stride(chunk_cap)`) owns the periodic anchors so prefill never splits a chunk
         // at an arbitrary offset (which would change the floating-point path vs a cold run).
-        let anchor_targets = self.prompt_hints.plan_prefill_anchors(
-            total_end,
-            pos,
-            1,
-            periodic_stride.min(2048),
-            0,
-        );
+        let anchor_targets = if save_mid_anchors {
+            self.prompt_hints.plan_prefill_anchors(
+                total_end,
+                pos,
+                1,
+                periodic_stride.min(2048),
+                0,
+            )
+        } else {
+            Vec::new()
+        };
         let mut next_anchor_idx = 0usize;
 
         while off < prompt.len() {
@@ -4667,7 +4751,7 @@ impl Qwen4Gpu {
                     break;
                 }
             }
-            if !saved_here && is_middle_chunk && pos.saturating_sub(last_periodic_pos) >= periodic_stride {
+            if save_mid_anchors && !saved_here && is_middle_chunk && pos.saturating_sub(last_periodic_pos) >= periodic_stride {
                 if with_mtp && self.has_mtp {
                     self.mtp_kv_len = pos as u32;
                 }
@@ -4855,7 +4939,7 @@ impl Qwen4Gpu {
             let pos0 = self.tok_hist.len() as u32;
             if self.prefill.is_some() && suffix.len() >= 8 {
                 // `run_out_head == false`: a prime only needs the state, not logits.
-                let _ = self.prefill_fast_ex(gpu, suffix, keep_mtp, false)?;
+                let _ = self.prefill_fast_ex(gpu, suffix, keep_mtp, false, !ephemeral)?;
             } else {
                 for (i, &tok) in suffix.iter().enumerate() {
                     let p = pos0 + i as u32;
@@ -4900,7 +4984,7 @@ impl Qwen4Gpu {
         self.clear_restored_exact();
         let pos0 = self.tok_hist.len() as u32;
         if self.prefill.is_some() && suffix.len() >= 8 {
-            let _ = self.prefill_fast_ex(gpu, suffix, false, false)?;
+            let _ = self.prefill_fast_ex(gpu, suffix, false, false, false)?;
         } else {
             for (i, &tok) in suffix.iter().enumerate() {
                 let p = pos0 + i as u32;
@@ -4964,7 +5048,7 @@ impl Qwen4Gpu {
                 || this.gpu_kv_tokens.as_slice() != prefix
                 || this.mrope_delta != 0
             {
-                let _ = this.prime_prefix(gpu, prefix)?;
+                let _ = this.prime_prefix_ephemeral(gpu, prefix)?;
             }
             if this.tok_hist.as_slice() != prefix {
                 bail!(

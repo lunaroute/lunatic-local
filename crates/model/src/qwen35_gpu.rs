@@ -771,6 +771,8 @@ struct Q35Step(usize, Vec<u8>, u32, u32, bool);
 struct PrefixSlot {
     tokens: Vec<u32>,
     has_mtp_h: bool,
+    kind: prefix_cache::AnchorKind,
+    last_used_tick: u64,
     i_gdn_state: usize,
     i_gdn_conv: usize,
     i_mtp_h: usize,
@@ -830,7 +832,7 @@ pub struct Qwen35Gpu {
     i_mtp_argmax: usize,
     // Prefix cache
     prefix_slots: Vec<PrefixSlot>,
-    next_prefix_evict: usize,
+    prefix_tick: u64,
     gpu_kv_tokens: Vec<u32>,
     gpu_mtp_kv_tokens: Vec<u32>,
     // Host-side embedding lookup
@@ -1286,6 +1288,8 @@ impl Qwen35Gpu {
             prefix_slots.push(PrefixSlot {
                 tokens: Vec::new(),
                 has_mtp_h: false,
+                kind: prefix_cache::AnchorKind::GenEnd,
+                last_used_tick: 0,
                 i_gdn_state: ps_gdn,
                 i_gdn_conv: ps_conv,
                 i_mtp_h: ps_mtp,
@@ -1919,7 +1923,7 @@ impl Qwen35Gpu {
             i_mtp_frame,
             i_mtp_argmax,
             prefix_slots,
-            next_prefix_evict: 0,
+            prefix_tick: 0,
             gpu_kv_tokens: Vec::new(),
             gpu_mtp_kv_tokens: Vec::new(),
             emb_bytes,
@@ -2020,18 +2024,49 @@ impl Qwen35Gpu {
         let common = df.injected.iter().zip(ids).take_while(|(a, b)| a == b).count();
         let hit = self.restore_prefix_bounded(gpu, ids, false, common)?;
         self.dflash.as_mut().unwrap().injected.truncate(hit);
+        let targets = plan_q35_prefill_targets(&self.prompt_hints, ids.len(), hit);
+        let mut next_target_idx = 0usize;
+        let has_pre_gen = self.has_valid_pre_gen_end(ids.len());
         let mut pos = hit as u32;
-        for chunk in ids[hit..].chunks(cap) {
+        while (pos as usize) < ids.len() {
+            let cur = pos as usize;
+            let mut chunk_n = (ids.len() - cur).min(cap);
+            if let Some(&(tp, _)) = targets.get(next_target_idx) {
+                let d = tp.saturating_sub(cur);
+                if d > 0 && d < chunk_n {
+                    chunk_n = d;
+                }
+            }
+            let chunk = &ids[cur..cur + chunk_n];
             self.run_pf_slice(gpu, chunk, pos, false)?;
             let df = self.dflash.as_mut().unwrap();
             df.runner.inject(gpu, pos, chunk.len())?;
             df.injected.extend_from_slice(chunk);
             self.tok_hist.extend_from_slice(chunk);
-            self.record_kv_written(pos as usize, chunk, false);
+            self.record_kv_written(cur, chunk, false);
             pos += chunk.len() as u32;
-            let remaining = ids.len() - pos as usize;
-            if remaining == 0 || (64..64 + cap).contains(&remaining) {
-                self.save_prefix_ckpt(gpu, false)?;
+            let cur_after = pos as usize;
+            let mut saved_here = false;
+            while let Some(&(tp, kind)) = targets.get(next_target_idx) {
+                if cur_after >= tp {
+                    if cur_after == tp {
+                        self.save_prefix_ckpt_with_kind(gpu, false, kind)?;
+                        saved_here = true;
+                    }
+                    next_target_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let remaining = ids.len() - cur_after;
+            if !saved_here {
+                if remaining == 0 {
+                    if !has_pre_gen {
+                        self.save_prefix_ckpt_with_kind(gpu, false, prefix_cache::AnchorKind::PromptEnd)?;
+                    }
+                } else if (64..64 + cap).contains(&remaining) {
+                    self.save_prefix_ckpt_with_kind(gpu, false, prefix_cache::AnchorKind::Periodic)?;
+                }
             }
         }
         let (first, _) = self.prefill_head(gpu, sampler.is_some())?;
@@ -2142,6 +2177,8 @@ impl Qwen35Gpu {
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
             ps.has_mtp_h = false;
+            ps.kind = prefix_cache::AnchorKind::GenEnd;
+            ps.last_used_tick = 0;
         }
         Ok(())
     }
@@ -2205,24 +2242,29 @@ impl Qwen35Gpu {
             .unwrap_or(0)
     }
 
+    fn has_valid_pre_gen_end(&self, total_end: usize) -> bool {
+        self.prompt_hints
+            .pre_gen_end
+            .is_some_and(|p| p >= prefix_cache::MIN_ANCHOR_LEN && p < total_end)
+    }
+
     fn save_prefix_ckpt(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<()> {
-        if self.tok_hist.len() < 16 || self.gpu_kv_tokens.len() < self.tok_hist.len() {
+        self.save_prefix_ckpt_with_kind(gpu, with_mtp, prefix_cache::AnchorKind::PromptEnd)
+    }
+
+    fn save_prefix_ckpt_with_kind(
+        &mut self,
+        gpu: &Gpu,
+        with_mtp: bool,
+        kind: prefix_cache::AnchorKind,
+    ) -> Result<()> {
+        let Some(slot_idx) = choose_q35_prefix_slot(
+            &self.prefix_slots,
+            &self.gpu_kv_tokens,
+            &self.tok_hist,
+            kind,
+        ) else {
             return Ok(());
-        }
-        let slot_idx = if let Some(idx) = self.prefix_slots.iter().position(|s| s.tokens == self.tok_hist) {
-            idx
-        } else if let Some(idx) = self.prefix_slots.iter().position(|s| {
-            // Evict a slot whose snapshot is no longer reproducible, before rotating onto a live anchor.
-            let l = s.tokens.len();
-            l > 0 && !(self.gpu_kv_tokens.len() >= l && self.gpu_kv_tokens[..l] == s.tokens[..])
-        }) {
-            idx
-        } else if let Some(idx) = self.prefix_slots.iter().position(|s| s.tokens.is_empty()) {
-            idx
-        } else {
-            let idx = self.next_prefix_evict % self.prefix_slots.len();
-            self.next_prefix_evict += 1;
-            idx
         };
         let ps = &mut self.prefix_slots[slot_idx];
         let exact_same = ps.tokens == self.tok_hist;
@@ -2241,10 +2283,16 @@ impl Qwen35Gpu {
         if !items.is_empty() {
             gpu.run_items(&items, 1)?;
         }
+        self.prefix_tick = self.prefix_tick.wrapping_add(1);
+        let ps = &mut self.prefix_slots[slot_idx];
         if !exact_same {
             ps.tokens.clear();
             ps.tokens.extend_from_slice(&self.tok_hist);
+            ps.kind = kind;
+        } else {
+            ps.kind = ps.kind.max(kind);
         }
+        ps.last_used_tick = self.prefix_tick;
         ps.has_mtp_h = prev_has_mtp || (with_mtp && self.has_mtp);
         Ok(())
     }
@@ -2325,6 +2373,8 @@ impl Qwen35Gpu {
             items.push(Item::Copy(&self.keep[ps.i_mtp_h], 0, &self.keep[self.i_mtp_h_in], 0, e_bytes));
         }
         gpu.run_items(&items, 1)?;
+        self.prefix_tick = self.prefix_tick.wrapping_add(1);
+        self.prefix_slots[idx].last_used_tick = self.prefix_tick;
         self.live_slot = 0;
         self.mrope_delta.set(0);
         self.tok_hist.clear();
@@ -2422,21 +2472,42 @@ impl Qwen35Gpu {
     }
 
     fn prefill_fast(&mut self, gpu: &Gpu, tokens: &[u32], with_mtp: bool, logits: bool) -> Result<(u32, f64)> {
-        self.prefill_fast_ex(gpu, tokens, with_mtp, true, logits)
+        self.prefill_fast_ex(gpu, tokens, with_mtp, true, logits, true)
     }
 
-    fn prefill_fast_ex(&mut self, gpu: &Gpu, tokens: &[u32], with_mtp: bool, run_out_head: bool, logits: bool) -> Result<(u32, f64)> {
+    fn prefill_fast_ex(
+        &mut self,
+        gpu: &Gpu,
+        tokens: &[u32],
+        with_mtp: bool,
+        run_out_head: bool,
+        logits: bool,
+        save_anchors: bool,
+    ) -> Result<(u32, f64)> {
         let e = self.cfg.n_embd as usize;
         let mut pos = self.tok_hist.len();
-        if pos + tokens.len() > self.ctx as usize {
-            bail!("prompt length {} exceeds ctx {}", pos + tokens.len(), self.ctx);
+        let total_end = pos + tokens.len();
+        if total_end > self.ctx as usize {
+            bail!("prompt length {} exceeds ctx {}", total_end, self.ctx);
         }
         let chunk_cap = self.prefill.as_ref().unwrap().chunk_cap();
+        let targets = if save_anchors {
+            plan_q35_prefill_targets(&self.prompt_hints, total_end, pos)
+        } else {
+            Vec::new()
+        };
+        let mut next_target_idx = 0usize;
         let mut off = 0usize;
         let mut total_secs = 0.0;
         while off < tokens.len() {
             cancel::check()?;
-            let chunk_n = (tokens.len() - off).min(chunk_cap);
+            let mut chunk_n = (tokens.len() - off).min(chunk_cap);
+            if let Some(&(tp, _)) = targets.get(next_target_idx) {
+                let d = tp.saturating_sub(pos);
+                if d > 0 && d < chunk_n {
+                    chunk_n = d;
+                }
+            }
             let slice = &tokens[off..off + chunk_n];
             let mut embs = vec![0.0f32; chunk_n * e];
             for (mi, &tok) in slice.iter().enumerate() {
@@ -2456,10 +2527,22 @@ impl Qwen35Gpu {
             self.record_kv_written(pos, slice, with_mtp && self.has_mtp);
             pos += chunk_n;
             off += chunk_n;
+            let mut saved_here = false;
+            while let Some(&(tp, kind)) = targets.get(next_target_idx) {
+                if pos >= tp {
+                    if pos == tp {
+                        self.save_prefix_ckpt_with_kind(gpu, with_mtp, kind)?;
+                        saved_here = true;
+                    }
+                    next_target_idx += 1;
+                } else {
+                    break;
+                }
+            }
             // Retain one chunk boundary before the prompt tail. A changed
             // question invalidates the full-prompt recurrent snapshot.
-            if use_qsa_wave32(gpu) && (64..64 + chunk_cap).contains(&(tokens.len() - off)) {
-                self.save_prefix_ckpt(gpu, with_mtp)?;
+            if save_anchors && !saved_here && use_qsa_wave32(gpu) && (64..64 + chunk_cap).contains(&(tokens.len() - off)) {
+                self.save_prefix_ckpt_with_kind(gpu, with_mtp, prefix_cache::AnchorKind::Periodic)?;
             }
         }
         if !run_out_head {
@@ -2478,7 +2561,7 @@ impl Qwen35Gpu {
         if !suffix.is_empty() {
             let pos0 = self.tok_hist.len() as u32;
             if self.prefill.is_some() && suffix.len() >= 8 {
-                let _ = self.prefill_fast_ex(gpu, suffix, false, false, false)?;
+                let _ = self.prefill_fast_ex(gpu, suffix, false, false, false, false)?;
             } else {
                 for (i, &tok) in suffix.iter().enumerate() {
                     let _ = self.step(gpu, tok, pos0 + i as u32)?;
@@ -2497,7 +2580,7 @@ impl Qwen35Gpu {
         let suffix = &ids[hit..];
         let pos0 = self.tok_hist.len() as u32;
         if self.prefill.is_some() && suffix.len() >= 8 {
-            let _ = self.prefill_fast_ex(gpu, suffix, false, false, false)?;
+            let _ = self.prefill_fast_ex(gpu, suffix, false, false, false, false)?;
             let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
         } else if !suffix.is_empty() {
             for (i, &tok) in suffix.iter().enumerate() {
@@ -2559,7 +2642,7 @@ impl Qwen35Gpu {
                     if !tail.is_empty() {
                         let p0 = this.tok_hist.len() as u32;
                         if tail.len() >= 8 {
-                            let _ = this.prefill_fast_ex(gpu, tail, false, false, false)?;
+                            let _ = this.prefill_fast_ex(gpu, tail, false, false, false, false)?;
                         } else {
                             for (i, &tok) in tail.iter().enumerate() {
                                 let _ = this.step(gpu, tok, p0 + i as u32)?;
@@ -2895,18 +2978,36 @@ impl Qwen35Gpu {
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
         let pos0 = self.tok_hist.len() as u32;
+        let total_end = pos0 as usize + suffix.len();
+        let has_pre_gen = self.has_valid_pre_gen_end(total_end);
         let mut next_tok = if self.prefill.is_some() && suffix.len() >= 8 {
             let (p, _) = self.prefill_fast(gpu, suffix, false, !greedy)?;
             p
         } else {
+            let targets = plan_q35_prefill_targets(&self.prompt_hints, total_end, pos0 as usize);
+            let mut next_target_idx = 0usize;
             let mut p = 0u32;
             for (i, &tok) in suffix.iter().enumerate() {
-                let (arg, _) = self.step(gpu, tok, pos0 + i as u32)?;
+                let cur_pos = pos0 + i as u32;
+                let (arg, _) = self.step(gpu, tok, cur_pos)?;
+                let after = cur_pos as usize + 1;
+                while let Some(&(tp, kind)) = targets.get(next_target_idx) {
+                    if after >= tp {
+                        if after == tp {
+                            let _ = self.save_prefix_ckpt_with_kind(gpu, false, kind);
+                        }
+                        next_target_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
                 p = arg;
             }
             p
         };
-        let _ = self.save_prefix_ckpt(gpu, false);
+        if !has_pre_gen {
+            let _ = self.save_prefix_ckpt(gpu, false);
+        }
         if !greedy {
             let (sc, _) = sample.unwrap();
             self.read_full_logits(gpu, &mut logits_buf)?;
@@ -2995,10 +3096,14 @@ impl Qwen35Gpu {
         let e = self.cfg.n_embd as usize;
         let e_bytes = (e * 4) as u64;
         let pos0 = self.tok_hist.len() as u32;
+        let total_end = pos0 as usize + suffix.len();
+        let has_pre_gen = self.has_valid_pre_gen_end(total_end);
         let mut next_tok = if self.prefill.is_some() && suffix.len() >= 8 {
             let (p, _) = self.prefill_fast(gpu, suffix, true, false)?;
             p
         } else {
+            let targets = plan_q35_prefill_targets(&self.prompt_hints, total_end, pos0 as usize);
+            let mut next_target_idx = 0usize;
             let mut p = 0u32;
             for (i, &tok) in suffix.iter().enumerate() {
                 let cur_pos = pos0 + i as u32;
@@ -3010,12 +3115,29 @@ impl Qwen35Gpu {
                 let _ = gpu.submit_recorded(self.cmd_mtp_kv_only.as_ref().unwrap())?;
                 let (arg, _) = self.step(gpu, tok, cur_pos)?;
                 gpu.run_items(&[Item::Copy(&self.keep[self.i_h_norm], 0, &self.keep[self.i_mtp_h_in], 0, e_bytes)], 1)?;
+                self.gpu_mtp_kv_tokens.truncate(cur_pos as usize);
+                if self.gpu_mtp_kv_tokens.len() == cur_pos as usize {
+                    self.gpu_mtp_kv_tokens.push(tok);
+                }
+                let after = cur_pos as usize + 1;
+                while let Some(&(tp, kind)) = targets.get(next_target_idx) {
+                    if after >= tp {
+                        if after == tp {
+                            let _ = self.save_prefix_ckpt_with_kind(gpu, true, kind);
+                        }
+                        next_target_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
                 p = arg;
             }
             self.gpu_mtp_kv_tokens = self.tok_hist.clone();
             p
         };
-        let _ = self.save_prefix_ckpt(gpu, true);
+        if !has_pre_gen {
+            let _ = self.save_prefix_ckpt(gpu, true);
+        }
 
         let mut pos = self.tok_hist.len() as u32;
         let mut emitted = 0usize;
@@ -3248,4 +3370,111 @@ impl Qwen35Gpu {
         }
         Ok(emitted)
     }
+}
+
+fn plan_q35_prefill_targets(
+    hints: &prefix_cache::PromptHints,
+    total_end: usize,
+    start_pos: usize,
+) -> Vec<(usize, prefix_cache::AnchorKind)> {
+    let mut targets = hints.plan_prefill_anchors(total_end, start_pos, 1, 64, 0);
+    if let Some(sp) = hints.pre_gen_end {
+        if sp >= prefix_cache::MIN_ANCHOR_LEN && sp > start_pos && sp < total_end {
+            if let Some(existing) = targets.iter_mut().find(|(p, _)| *p == sp) {
+                existing.1 = existing.1.max(prefix_cache::AnchorKind::PromptEnd);
+            } else {
+                targets.push((sp, prefix_cache::AnchorKind::PromptEnd));
+                targets.sort_unstable_by_key(|&(p, _)| p);
+            }
+        }
+    }
+    targets
+}
+
+fn choose_q35_prefix_slot(
+    slots: &[PrefixSlot],
+    gpu_kv_tokens: &[u32],
+    tok_hist: &[u32],
+    kind: prefix_cache::AnchorKind,
+) -> Option<usize> {
+    let len = tok_hist.len();
+    if len < prefix_cache::MIN_ANCHOR_LEN
+        || slots.is_empty()
+        || gpu_kv_tokens.len() < len
+        || gpu_kv_tokens[..len] != tok_hist[..]
+    {
+        return None;
+    }
+    if let Some(idx) = slots.iter().position(|s| s.tokens == tok_hist) {
+        return Some(idx);
+    }
+    if let Some(idx) = slots.iter().position(|s| {
+        let l = s.tokens.len();
+        l > 0 && !(gpu_kv_tokens.len() >= l && gpu_kv_tokens[..l] == s.tokens[..])
+    }) {
+        return Some(idx);
+    }
+    if let Some(idx) = slots.iter().position(|s| s.tokens.is_empty()) {
+        return Some(idx);
+    }
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            slots.len() == 1
+                || s.kind != prefix_cache::AnchorKind::PinnedBase
+                || kind == prefix_cache::AnchorKind::PinnedBase
+        })
+        .min_by_key(|(_, s)| (s.kind, s.last_used_tick))
+        .map(|(i, _)| i)
+}
+
+#[cfg(test)]
+#[test]
+fn q35_prompt_hints_targets_and_pinned_slot_retention() {
+    let hints = prefix_cache::PromptHints {
+        base_end: Some(80),
+        pre_gen_end: Some(240),
+        breakpoints: vec![160],
+        session_key: None,
+    };
+    assert_eq!(
+        plan_q35_prefill_targets(&hints, 244, 0),
+        vec![
+            (80, prefix_cache::AnchorKind::PinnedBase),
+            (160, prefix_cache::AnchorKind::Structural),
+            (240, prefix_cache::AnchorKind::PromptEnd),
+        ]
+    );
+
+    let kv: Vec<u32> = (0..100).collect();
+    let mk = |len: usize, kind: prefix_cache::AnchorKind, tick: u64| PrefixSlot {
+        tokens: (0..len as u32).collect(),
+        has_mtp_h: false,
+        kind,
+        last_used_tick: tick,
+        i_gdn_state: 0,
+        i_gdn_conv: 0,
+        i_mtp_h: 0,
+    };
+    let slots = vec![
+        mk(20, prefix_cache::AnchorKind::PinnedBase, 1),
+        mk(40, prefix_cache::AnchorKind::PromptEnd, 2),
+        mk(60, prefix_cache::AnchorKind::Periodic, 3),
+        mk(80, prefix_cache::AnchorKind::PromptEnd, 4),
+    ];
+    // Lower-kind Periodic slot (index 2) is evicted before older PinnedBase (index 0) or PromptEnd.
+    assert_eq!(
+        choose_q35_prefix_slot(&slots, &kv, &kv[..90], prefix_cache::AnchorKind::PromptEnd),
+        Some(2)
+    );
+    // When all slots are PinnedBase, a PromptEnd save refuses to evict PinnedBase.
+    let all_pinned = vec![
+        mk(20, prefix_cache::AnchorKind::PinnedBase, 1),
+        mk(40, prefix_cache::AnchorKind::PinnedBase, 2),
+    ];
+    assert_eq!(
+        choose_q35_prefix_slot(&all_pinned, &kv, &kv[..90], prefix_cache::AnchorKind::PromptEnd),
+        None
+    );
 }

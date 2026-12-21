@@ -22,7 +22,7 @@ mod wave32 {
     pub struct Elem { pub pipe: Pipe }
     pub fn attn_pipe(gpu: &Gpu, a: &Buf, b: &Buf, w: &Buf, v: &Buf, out: &Buf, y: &Buf) -> Result<Pipe> {
         // The push block covers `AttnPush` (32 B: `pos` full width + appended `meta` word) so
-        // `op == 4` can read `n_tok` from `meta`; the elementwise ops pushing 28 B still fit.
+        // `op == 4` can read `n_tok` from `meta`; elementwise dispatches pad `meta = 0` to 32 B.
         gpu.new_pipe_sg(kernels::DFLASH35_SPV, &[a, b, w, v, out, y], std::mem::size_of::<AttnPush>() as u32, 256, &[], 32)
     }
     impl Elem {
@@ -33,6 +33,14 @@ mod wave32 {
             Ok(Self { pipe: attn_pipe(gpu, a, b, w, v, out, y)? })
         }
     }
+}
+
+fn elem_push(op: u32, n: u32, p0: f32, p1: f32, a0: u32, a1: u32, a2: u32) -> Vec<u8> {
+    let mut p = elementwise::push(op, n, p0, p1, a0, a1, a2);
+    if cfg!(not(target_os = "macos")) {
+        p.extend_from_slice(&0u32.to_ne_bytes());
+    }
+    p
 }
 use quant::Canonical;
 use sidecar::Sidecar;
@@ -1001,7 +1009,7 @@ impl DFlashGpu {
         let (fc_pi, fc_gx, fc_gy) = pick_mm(&self.mm_fc);
         let pc_fc = PcQ4Mm { m: self.mm_fc.rows, n: nt, k: self.mm_fc.k, split_k: 1, hc: 0 };
         add(fc_pi, bytemuck::bytes_of(&pc_fc).to_vec(), fc_gx, fc_gy, bar_before_fc);
-        add(self.p_enc_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e, eps, 0.0, 0, 0, 0), nt, 1, true);
+        add(self.p_enc_norm, elem_push(elementwise::PF_RMS_NORM_F16, e, eps, 0.0, 0, 0, 0), nt, 1, true);
 
         for l in &self.layers {
             let (kpi, kgx, kgy) = pick_mm(&l.mm_k_inj);
@@ -1012,7 +1020,7 @@ impl DFlashGpu {
             add(vpi, bytemuck::bytes_of(&pc_v).to_vec(), vgx, vgy, false);
             add(
                 l.p_k_inj_prep,
-                elementwise::push(elementwise::PF_ATTN_PREP_KV, hd, eps, rbase, nkv, rd, pos0 | 0x8000_0000),
+                elem_push(elementwise::PF_ATTN_PREP_KV, hd, eps, rbase, nkv, rd, pos0 | 0x8000_0000),
                 nt * nkv,
                 1,
                 true,
@@ -1057,12 +1065,12 @@ impl DFlashGpu {
         for (li, l) in self.layers.iter().enumerate() {
             let fuse_prev = u32::from(li > 0);
             let bar0 = if li == 0 { bar_first } else { true };
-            add(l.p_attn_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, fuse_prev, 1, 0), nt, 1, bar0);
+            add(l.p_attn_norm, elem_push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, fuse_prev, 1, 0), nt, 1, bar0);
             add_mm(&mut add, &l.mm_q, true);
             add_mm(&mut add, &l.mm_k, false);
             add_mm(&mut add, &l.mm_v, false);
-            add(l.p_q_prep, elementwise::push(elementwise::PF_ATTN_PREP_KV, hd, eps, rbase, nh, rd, pos0 | 0x4000_0000), nt * nh, 1, true);
-            add(l.p_k_prep, elementwise::push(elementwise::PF_ATTN_PREP_KV, hd, eps, rbase, nkv, rd, pos0 | 0x8000_0000), nt * nkv, 1, false);
+            add(l.p_q_prep, elem_push(elementwise::PF_ATTN_PREP_KV, hd, eps, rbase, nh, rd, pos0 | 0x4000_0000), nt * nh, 1, true);
+            add(l.p_k_prep, elem_push(elementwise::PF_ATTN_PREP_KV, hd, eps, rbase, nkv, rd, pos0 | 0x8000_0000), nt * nkv, 1, false);
 
             let ap = AttnPush {
                 op: 4,
@@ -1077,20 +1085,20 @@ impl DFlashGpu {
             add(l.p_attend, bytemuck::bytes_of(&ap).to_vec(), nt * nh, 1, true);
             add_mm(&mut add, &l.mm_out, true);
 
-            add(l.p_ffn_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), nt, 1, true);
+            add(l.p_ffn_norm, elem_push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), nt, 1, true);
             add_mm(&mut add, &l.mm_ffn_gate, true);
             add_mm(&mut add, &l.mm_ffn_up, false);
-            add(l.p_swiglu, elementwise::push(elementwise::PF_SWIGLU_F16, nt * ffn, 0.0, 0.0, 1, 0, 0), (nt * ffn).div_ceil(256), 1, true);
+            add(l.p_swiglu, elem_push(elementwise::PF_SWIGLU_F16, nt * ffn, 0.0, 0.0, 1, 0, 0), (nt * ffn).div_ceil(256), 1, true);
             add_mm(&mut add, &l.mm_ffn_down, true);
         }
 
-        add(self.p_out_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), nt, 1, true);
+        add(self.p_out_norm, elem_push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), nt, 1, true);
         add_mm(&mut add, &self.mm_lm, true);
         let lm_f16 = u32::from(cfg!(target_os = "macos"));
-        add(self.p_am1, elementwise::push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 0, lm_f16, nt), nt * 32, 1, true);
-        add(self.p_am2, elementwise::push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 1, 0, nt), nt, 1, true);
+        add(self.p_am1, elem_push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 0, lm_f16, nt), nt * 32, 1, true);
+        add(self.p_am2, elem_push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 1, 0, nt), nt, 1, true);
         if let Some(pi) = self.p_weaver {
-            add(pi, elementwise::push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 2, 0, nt), nt, 1, true);
+            add(pi, elem_push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 2, 0, nt), nt, 1, true);
         }
         Ok(())
     }
@@ -1185,5 +1193,21 @@ impl DFlashGpu {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dflash_elem_push_matches_pipeline_push_block_size() {
+        let p = elem_push(elementwise::PF_RMS_NORM_F16, 2048, 1e-6, 0.0, 0, 1, 0);
+        if cfg!(target_os = "macos") {
+            assert_eq!(p.len(), std::mem::size_of::<elementwise::Push>());
+        } else {
+            assert_eq!(p.len(), std::mem::size_of::<AttnPush>());
+            assert_eq!(&p[28..32], &0u32.to_ne_bytes());
+        }
     }
 }

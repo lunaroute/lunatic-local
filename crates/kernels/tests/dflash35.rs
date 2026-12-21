@@ -125,7 +125,11 @@ fn wave32_dflash_matches_cpu() -> Result<()> {
         &[],
         32,
     )?;
-    let push = |stage| elementwise::push(elementwise::PF_BATCH_ARGMAX, 9000, 0., 0., stage, 0, 2);
+    let push = |stage| {
+        let mut p = elementwise::push(elementwise::PF_BATCH_ARGMAX, 9000, 0., 0., stage, 0, 2);
+        p.extend_from_slice(&0u32.to_ne_bytes());
+        p
+    };
     gpu.run_items(
         &[
             Item::Dispatch2(&a, &push(0), 64, 1, false),

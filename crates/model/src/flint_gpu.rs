@@ -435,6 +435,8 @@ struct FlPrefill {
 
 struct FlPrefixSlot {
     tokens: Vec<u32>,
+    kind: prefix_cache::AnchorKind,
+    last_used_tick: u64,
     i_swa_kv_copy: usize,
 }
 
@@ -517,7 +519,7 @@ pub struct FlintGpu {
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
     prefix_slots: Vec<FlPrefixSlot>,
-    next_prefix_evict: usize,
+    prefix_tick: u64,
     prediction_tokens: Option<Vec<u32>>,
     shadow_views: Vec<Vec<u32>>,
     // Must drop after every buffer importing the overlay's mapped weights.
@@ -730,7 +732,12 @@ impl FlintGpu {
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             let i_swa_kv_copy = alloc_bytes(&mut keep, gpu, swa_kv_bytes as u64)?;
-            prefix_slots.push(FlPrefixSlot { tokens: Vec::new(), i_swa_kv_copy });
+            prefix_slots.push(FlPrefixSlot {
+                tokens: Vec::new(),
+                kind: prefix_cache::AnchorKind::GenEnd,
+                last_used_tick: 0,
+                i_swa_kv_copy,
+            });
         }
 
         // A rejected second input must not evict a live sliding-window entry.
@@ -988,7 +995,7 @@ impl FlintGpu {
             tok_hist: Vec::new(),
             gpu_kv_tokens: Vec::new(),
             prefix_slots,
-            next_prefix_evict: 0,
+            prefix_tick: 0,
             prediction_tokens: None,
             shadow_views: Vec::new(),
             _dense_sc: overlay.map(|(_, sc)| sc),
@@ -1244,6 +1251,8 @@ impl FlintGpu {
         self.clear_live_state();
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
+            ps.kind = prefix_cache::AnchorKind::GenEnd;
+            ps.last_used_tick = 0;
         }
     }
 
@@ -1264,36 +1273,41 @@ impl FlintGpu {
         }
     }
 
+    fn has_valid_pre_gen_end(&self, total_end: usize) -> bool {
+        self.prompt_hints
+            .pre_gen_end
+            .is_some_and(|p| p >= prefix_cache::MIN_ANCHOR_LEN && p < total_end)
+    }
+
     /// Snapshot the 18.6 MiB SWA-513 ring (~0.2 ms GPU->GPU copy) so multi-turn prefix reuse is 100% exact.
     pub fn save_prefix_ckpt(&mut self, gpu: &Gpu) -> Result<()> {
-        let len = self.tok_hist.len();
-        if len < 16 || self.prefix_slots.is_empty() {
+        self.save_prefix_ckpt_with_kind(gpu, prefix_cache::AnchorKind::PromptEnd)
+    }
+
+    fn save_prefix_ckpt_with_kind(&mut self, gpu: &Gpu, kind: prefix_cache::AnchorKind) -> Result<()> {
+        let Some(slot_idx) = choose_flint_prefix_slot(
+            &self.prefix_slots,
+            &self.gpu_kv_tokens,
+            &self.tok_hist,
+            kind,
+        ) else {
             return Ok(());
+        };
+        let exact_same = self.prefix_slots[slot_idx].tokens == self.tok_hist;
+        if !exact_same {
+            let dst_buf = self.prefix_slots[slot_idx].i_swa_kv_copy;
+            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_swa], 0, &self.keep[dst_buf], 0, self.swa_kv_bytes as u64)], 1)?;
         }
-        if self.gpu_kv_tokens.len() < len || self.gpu_kv_tokens[..len] != self.tok_hist[..len] {
-            return Ok(());
-        }
-        let slot_idx = self
-            .prefix_slots
-            .iter()
-            .position(|s| s.tokens.len() == len && s.tokens == self.tok_hist)
-            .or_else(|| {
-                // Evict a slot whose snapshot is no longer reproducible, before rotating onto a live anchor.
-                self.prefix_slots.iter().position(|s| {
-                    let l = s.tokens.len();
-                    l > 0 && !(self.gpu_kv_tokens.len() >= l && self.gpu_kv_tokens[..l] == s.tokens[..])
-                })
-            })
-            .unwrap_or_else(|| {
-                let s = self.next_prefix_evict % self.prefix_slots.len();
-                self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
-                s
-            });
-        let dst_buf = self.prefix_slots[slot_idx].i_swa_kv_copy;
-        gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_swa], 0, &self.keep[dst_buf], 0, self.swa_kv_bytes as u64)], 1)?;
+        self.prefix_tick = self.prefix_tick.wrapping_add(1);
         let ps = &mut self.prefix_slots[slot_idx];
-        ps.tokens.clear();
-        ps.tokens.extend_from_slice(&self.tok_hist);
+        if !exact_same {
+            ps.tokens.clear();
+            ps.tokens.extend_from_slice(&self.tok_hist);
+            ps.kind = kind;
+        } else {
+            ps.kind = ps.kind.max(kind);
+        }
+        ps.last_used_tick = self.prefix_tick;
         Ok(())
     }
 
@@ -1356,6 +1370,8 @@ impl FlintGpu {
         };
         let src_buf = self.prefix_slots[si].i_swa_kv_copy;
         gpu.run_items(&[Item::Copy(&self.keep[src_buf], 0, &self.keep[self.i_kv_swa], 0, self.swa_kv_bytes as u64)], 1)?;
+        self.prefix_tick = self.prefix_tick.wrapping_add(1);
+        self.prefix_slots[si].last_used_tick = self.prefix_tick;
         self.tok_hist.clear();
         self.tok_hist.extend_from_slice(&prompt[..l]);
         self.gpu_kv_tokens.truncate(l);
@@ -1567,19 +1583,36 @@ impl FlintGpu {
 
     /// Batched XMX Cooperative Matrix prefill returning `(predicted_next_token, gpu_secs)`.
     pub fn prefill_fast(&mut self, gpu: &Gpu, prompt: &[u32]) -> Result<(u32, f64)> {
-        self.prefill_fast_ex(gpu, prompt, true)
+        self.prefill_fast_inner(gpu, prompt, true, true)
     }
 
     pub fn prefill_fast_ex(&mut self, gpu: &Gpu, prompt: &[u32], run_out_head: bool) -> Result<(u32, f64)> {
+        self.prefill_fast_inner(gpu, prompt, run_out_head, false)
+    }
+
+    fn prefill_fast_inner(
+        &mut self,
+        gpu: &Gpu,
+        prompt: &[u32],
+        run_out_head: bool,
+        save_anchors: bool,
+    ) -> Result<(u32, f64)> {
         if prompt.is_empty() {
             bail!("empty prompt");
         }
         let e = self.cfg.n_embd as usize;
         let mut pos = self.tok_hist.len();
-        if pos + prompt.len() > self.ctx as usize {
+        let total_end = pos + prompt.len();
+        if total_end > self.ctx as usize {
             bail!("prompt len {} at pos {pos} exceeds ctx {}", prompt.len(), self.ctx);
         }
         let chunk_cap = self.prefill.as_ref().map(|p| p.chunk_override.unwrap_or(p.n_cap).min(p.n_cap)).unwrap_or(1024);
+        let targets = if save_anchors {
+            plan_flint_prefill_targets(&self.prompt_hints, total_end, pos)
+        } else {
+            Vec::new()
+        };
+        let mut next_target_idx = 0usize;
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
         // Reuse expert weights across the full allocated tile on Metal. Keep
@@ -1591,18 +1624,30 @@ impl FlintGpu {
         while off < prompt.len() {
             cancel::check()?;
             let rem = prompt.len() - off;
-            if self.prefill.is_none() || rem < 8 {
+            let next_target = targets.get(next_target_idx).copied();
+            let step_to_target = next_target.map(|(tp, _)| tp.saturating_sub(pos));
+            let eff_rem = match step_to_target {
+                Some(d) if d > 0 && d < rem => d,
+                _ => rem,
+            };
+            if self.prefill.is_none() || eff_rem < 8 {
                 let (pred, s) = self.step(gpu, prompt[off], pos as u32)?;
                 total_gpu_secs += s;
                 pos += 1;
                 off += 1;
+                if let Some((tp, kind)) = next_target {
+                    if pos == tp && off < prompt.len() {
+                        let _ = self.save_prefix_ckpt_with_kind(gpu, kind);
+                        next_anchor_idx_advance(&targets, pos, &mut next_target_idx);
+                    }
+                }
                 if off == prompt.len() {
                     return Ok((pred, total_gpu_secs));
                 }
                 continue;
             }
             let safe_cap = if pos >= 49152 { env_cap.min(512) } else if pos >= 16384 { env_cap.min(1024) } else { env_cap };
-            let chunk_n = rem.min(chunk_cap).min(safe_cap).max(1);
+            let chunk_n = eff_rem.min(chunk_cap).min(safe_cap).max(1);
             let slice = &prompt[off..off + chunk_n];
             let mut h_in = vec![0.0f32; chunk_n * e];
             for (mi, &tok) in slice.iter().enumerate() {
@@ -1619,6 +1664,16 @@ impl FlintGpu {
             self.record_kv_written(pos, slice);
             pos += chunk_n;
             off += chunk_n;
+            while let Some(&(tp, kind)) = targets.get(next_target_idx) {
+                if pos >= tp {
+                    if off < prompt.len() && pos == tp {
+                        let _ = self.save_prefix_ckpt_with_kind(gpu, kind);
+                    }
+                    next_target_idx += 1;
+                } else {
+                    break;
+                }
+            }
         }
 
         if !run_out_head {
@@ -1868,12 +1923,28 @@ impl FlintGpu {
 
         let t0 = std::time::Instant::now();
         let pos0 = self.tok_hist.len() as u32;
+        let total_end = pos0 as usize + prompt.len();
+        let has_pre_gen = self.has_valid_pre_gen_end(total_end);
         let mut next_tok = if self.prefill.is_some() && prompt.len() >= 8 && std::env::var("FLINT_NO_PREFILL").is_err() {
             self.prefill_fast(gpu, prompt)?.0
         } else {
+            let targets = plan_flint_prefill_targets(&self.prompt_hints, total_end, pos0 as usize);
+            let mut next_target_idx = 0usize;
             let mut nt = 0u32;
             for (i, &tok) in prompt.iter().enumerate() {
-                nt = self.step(gpu, tok, pos0 + i as u32)?.0;
+                let cur_pos = pos0 + i as u32;
+                nt = self.step(gpu, tok, cur_pos)?.0;
+                let after = cur_pos as usize + 1;
+                while let Some(&(tp, kind)) = targets.get(next_target_idx) {
+                    if after >= tp {
+                        if after == tp {
+                            let _ = self.save_prefix_ckpt_with_kind(gpu, kind);
+                        }
+                        next_target_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
             }
             nt
         };
@@ -1883,7 +1954,9 @@ impl FlintGpu {
             gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits_buf))?;
             next_tok = sample_logits(&logits_buf, sc, rng.as_mut().unwrap());
         }
-        let _ = self.save_prefix_ckpt(gpu);
+        if !has_pre_gen {
+            let _ = self.save_prefix_ckpt(gpu);
+        }
         let prefill_secs = t0.elapsed().as_secs_f64();
 
         let mut dec_gpu_secs = 0.0f64;
@@ -1988,7 +2061,9 @@ impl FlintGpu {
                 pos += 1;
             }
         }
-        let _ = self.save_prefix_ckpt(gpu);
+        if !has_pre_gen {
+            let _ = self.save_prefix_ckpt(gpu);
+        }
         Ok((prefill_secs, dec_gpu_secs, emitted))
     }
 
@@ -2417,9 +2492,114 @@ impl FlPrefill {
     }
 }
 
+fn next_anchor_idx_advance(
+    targets: &[(usize, prefix_cache::AnchorKind)],
+    pos: usize,
+    next_idx: &mut usize,
+) {
+    while targets.get(*next_idx).is_some_and(|&(tp, _)| pos >= tp) {
+        *next_idx += 1;
+    }
+}
+
+fn plan_flint_prefill_targets(
+    hints: &prefix_cache::PromptHints,
+    total_end: usize,
+    start_pos: usize,
+) -> Vec<(usize, prefix_cache::AnchorKind)> {
+    let mut targets = hints.plan_prefill_anchors(total_end, start_pos, 1, 64, 0);
+    if let Some(sp) = hints.pre_gen_end {
+        if sp >= prefix_cache::MIN_ANCHOR_LEN && sp > start_pos && sp < total_end {
+            if let Some(existing) = targets.iter_mut().find(|(p, _)| *p == sp) {
+                existing.1 = existing.1.max(prefix_cache::AnchorKind::PromptEnd);
+            } else {
+                targets.push((sp, prefix_cache::AnchorKind::PromptEnd));
+                targets.sort_unstable_by_key(|&(p, _)| p);
+            }
+        }
+    }
+    targets
+}
+
+fn choose_flint_prefix_slot(
+    slots: &[FlPrefixSlot],
+    gpu_kv_tokens: &[u32],
+    tok_hist: &[u32],
+    kind: prefix_cache::AnchorKind,
+) -> Option<usize> {
+    let len = tok_hist.len();
+    if len < prefix_cache::MIN_ANCHOR_LEN
+        || slots.is_empty()
+        || gpu_kv_tokens.len() < len
+        || gpu_kv_tokens[..len] != tok_hist[..]
+    {
+        return None;
+    }
+    if let Some(idx) = slots.iter().position(|s| s.tokens.len() == len && s.tokens == tok_hist) {
+        return Some(idx);
+    }
+    if let Some(idx) = slots.iter().position(|s| {
+        let l = s.tokens.len();
+        l > 0 && !(gpu_kv_tokens.len() >= l && gpu_kv_tokens[..l] == s.tokens[..])
+    }) {
+        return Some(idx);
+    }
+    if let Some(idx) = slots.iter().position(|s| s.tokens.is_empty()) {
+        return Some(idx);
+    }
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            slots.len() == 1
+                || s.kind != prefix_cache::AnchorKind::PinnedBase
+                || kind == prefix_cache::AnchorKind::PinnedBase
+        })
+        .min_by_key(|(_, s)| (s.kind, s.last_used_tick))
+        .map(|(i, _)| i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flint_prompt_hints_targets_and_pinned_slot_retention() {
+        let hints = prefix_cache::PromptHints {
+            base_end: Some(96),
+            pre_gen_end: Some(200),
+            breakpoints: vec![],
+            session_key: None,
+        };
+        assert_eq!(
+            plan_flint_prefill_targets(&hints, 204, 0),
+            vec![
+                (96, prefix_cache::AnchorKind::PinnedBase),
+                (200, prefix_cache::AnchorKind::PromptEnd),
+            ]
+        );
+
+        let kv: Vec<u32> = (0..120).collect();
+        let slots = vec![
+            FlPrefixSlot {
+                tokens: (0..40).collect(),
+                kind: prefix_cache::AnchorKind::PinnedBase,
+                last_used_tick: 1,
+                i_swa_kv_copy: 0,
+            },
+            FlPrefixSlot {
+                tokens: (0..80).collect(),
+                kind: prefix_cache::AnchorKind::PromptEnd,
+                last_used_tick: 2,
+                i_swa_kv_copy: 1,
+            },
+        ];
+        // Post-decode PromptEnd save updates slot 1 while preserving PinnedBase in slot 0.
+        assert_eq!(
+            choose_flint_prefix_slot(&slots, &kv, &kv[..100], prefix_cache::AnchorKind::PromptEnd),
+            Some(1)
+        );
+    }
 
     #[test]
     fn step_batch_bounds_reject_oob_slot_position_and_token() {

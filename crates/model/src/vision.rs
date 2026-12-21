@@ -133,6 +133,9 @@ impl VisionConfig {
     /// this before advertising `vision: true` so an unopenable projector is rejected up front
     /// while keeping the intentional 0 MB UMA residency until the first image request.
     pub fn validate_contract(&self, g: &Gguf) -> Result<()> {
+        if self.n_layer == 0 {
+            bail!("clip.vision.block_count is 0");
+        }
         let e = self.n_embd;
         if e == 0 {
             bail!("clip.vision.embedding_length is 0");
@@ -141,6 +144,12 @@ impl VisionConfig {
             bail!(
                 "clip.vision.attention head_count {} leaves zero head dim for embedding_length {e}",
                 self.n_head
+            );
+        }
+        if self.d_head > 80 || self.d_head % 4 != 0 {
+            bail!(
+                "unsupported vision head_dim {} (expected 4..=80 and multiple of 4)",
+                self.d_head
             );
         }
         if self.n_ff == 0 {
@@ -184,7 +193,7 @@ impl VisionConfig {
             require_numel(g, &pfx("ln1.bias"), e)?;
             require_numel(g, &pfx("ln2.weight"), e)?;
             require_numel(g, &pfx("ln2.bias"), e)?;
-            if has_tensor(g, &pfx("attn_qkv.weight")) {
+            if self.arch == VisionArch::Qwen3Vl || has_tensor(g, &pfx("attn_qkv.weight")) {
                 require_matrix(g, &pfx("attn_qkv.weight"), e, 3 * e)?;
                 require_numel(g, &pfx("attn_qkv.bias"), 3 * e)?;
             } else {
@@ -205,22 +214,22 @@ impl VisionConfig {
             require_optional_numel(g, &pfx("ls2.weight"), e)?;
         }
 
-        if has_tensor(g, "v.post_ln.weight") {
+        if self.arch == VisionArch::Qwen3Vl || has_tensor(g, "v.post_ln.weight") {
             require_numel(g, "v.post_ln.weight", e)?;
             require_numel(g, "v.post_ln.bias", e)?;
         }
 
-        let (mm0, mm0_b, mm1, mm1_b) = match self.arch {
-            VisionArch::Qwen3Vl => ("mm.0.weight", Some("mm.0.bias"), "mm.2.weight", Some("mm.2.bias")),
-            VisionArch::Inkling2v => ("mm.1.weight", None, "mm.2.weight", None),
-        };
-        require_matrix(g, mm0, m_dim, m_dim)?;
-        if let Some(b) = mm0_b {
-            require_optional_numel(g, b, m_dim)?;
-        }
-        require_matrix(g, mm1, m_dim, self.proj_dim)?;
-        if let Some(b) = mm1_b {
-            require_optional_numel(g, b, self.proj_dim)?;
+        match self.arch {
+            VisionArch::Qwen3Vl => {
+                require_matrix(g, "mm.0.weight", m_dim, m_dim)?;
+                require_numel(g, "mm.0.bias", m_dim)?;
+                require_matrix(g, "mm.2.weight", m_dim, self.proj_dim)?;
+                require_optional_numel(g, "mm.2.bias", self.proj_dim)?;
+            }
+            VisionArch::Inkling2v => {
+                require_matrix(g, "mm.1.weight", m_dim, m_dim)?;
+                require_matrix(g, "mm.2.weight", m_dim, self.proj_dim)?;
+            }
         }
         Ok(())
     }
@@ -1420,28 +1429,35 @@ mod contract_tests {
         ]
     }
 
-    fn qwen3vl_tensors() -> Vec<(&'static str, Vec<u64>, u32)> {
-        // n_embd=32, n_head=2, n_ff=16, n_merge=2 (m_dim=128), patch_size=2 (k_patch=12).
+    fn qwen3vl_tensors_for(e: u64) -> Vec<(&'static str, Vec<u64>, u32)> {
+        // n_ff=16, n_merge=2 (m_dim=4*e), patch_size=2 (k_patch=12).
+        let m_dim = 4 * e;
         vec![
-            ("v.patch_embd.weight", vec![12, 32], 0),
-            ("v.position_embd.weight", vec![16, 32], 0),
-            ("v.blk.0.ln1.weight", vec![32], 0),
-            ("v.blk.0.ln1.bias", vec![32], 0),
-            ("v.blk.0.ln2.weight", vec![32], 0),
-            ("v.blk.0.ln2.bias", vec![32], 0),
-            ("v.blk.0.attn_qkv.weight", vec![32, 96], 0),
-            ("v.blk.0.attn_qkv.bias", vec![96], 0),
-            ("v.blk.0.attn_out.weight", vec![32, 32], 0),
-            ("v.blk.0.attn_out.bias", vec![32], 0),
-            ("v.blk.0.ffn_up.weight", vec![32, 16], 0),
+            ("v.patch_embd.weight", vec![12, e], 0),
+            ("v.position_embd.weight", vec![16, e], 0),
+            ("v.blk.0.ln1.weight", vec![e], 0),
+            ("v.blk.0.ln1.bias", vec![e], 0),
+            ("v.blk.0.ln2.weight", vec![e], 0),
+            ("v.blk.0.ln2.bias", vec![e], 0),
+            ("v.blk.0.attn_qkv.weight", vec![e, 3 * e], 0),
+            ("v.blk.0.attn_qkv.bias", vec![3 * e], 0),
+            ("v.blk.0.attn_out.weight", vec![e, e], 0),
+            ("v.blk.0.attn_out.bias", vec![e], 0),
+            ("v.blk.0.ffn_up.weight", vec![e, 16], 0),
             ("v.blk.0.ffn_up.bias", vec![16], 0),
-            ("v.blk.0.ffn_down.weight", vec![16, 32], 0),
-            ("v.blk.0.ffn_down.bias", vec![32], 0),
-            ("mm.0.weight", vec![128, 128], 0),
-            ("mm.0.bias", vec![128], 0),
-            ("mm.2.weight", vec![128, 8], 0),
+            ("v.blk.0.ffn_down.weight", vec![16, e], 0),
+            ("v.blk.0.ffn_down.bias", vec![e], 0),
+            ("v.post_ln.weight", vec![e], 0),
+            ("v.post_ln.bias", vec![e], 0),
+            ("mm.0.weight", vec![m_dim, m_dim], 0),
+            ("mm.0.bias", vec![m_dim], 0),
+            ("mm.2.weight", vec![m_dim, 8], 0),
             ("mm.2.bias", vec![8], 0),
         ]
+    }
+
+    fn qwen3vl_tensors() -> Vec<(&'static str, Vec<u64>, u32)> {
+        qwen3vl_tensors_for(32)
     }
 
     fn validate(kvs: &[(&str, Kv)], tensors: &[(&str, Vec<u64>, u32)]) -> Result<()> {
@@ -1504,5 +1520,79 @@ mod contract_tests {
         }
         let err = validate(&base_kvs(), &tensors).unwrap_err().to_string();
         assert!(err.contains("unknown ggml type 999"), "{err}");
+    }
+
+    #[test]
+    fn zero_block_count_is_rejected() {
+        let mut kvs = base_kvs();
+        for (k, v) in &mut kvs {
+            if *k == "clip.vision.block_count" {
+                *v = Kv::U32(0);
+            }
+        }
+        let mut tensors = qwen3vl_tensors();
+        tensors.retain(|(n, _, _)| !n.starts_with("v.blk.0."));
+        assert!(validate(&kvs, &tensors).is_err());
+    }
+
+    #[test]
+    fn invalid_d_head_bounds_or_alignment_is_rejected() {
+        // d_head = 96 > 80 (vit_fa_xmx D_PAD = 80)
+        let mut kvs_wide = base_kvs();
+        for (k, v) in &mut kvs_wide {
+            if *k == "clip.vision.embedding_length" {
+                *v = Kv::U32(96);
+            } else if *k == "clip.vision.attention.head_count" {
+                *v = Kv::U32(1);
+            }
+        }
+        assert!(validate(&kvs_wide, &qwen3vl_tensors_for(96)).is_err());
+
+        // d_head = 18 (not divisible by 4 for 2D RoPE 4-tuples)
+        let mut kvs_unaligned = base_kvs();
+        for (k, v) in &mut kvs_unaligned {
+            if *k == "clip.vision.embedding_length" {
+                *v = Kv::U32(36);
+            } else if *k == "clip.vision.attention.head_count" {
+                *v = Kv::U32(2);
+            }
+        }
+        assert!(validate(&kvs_unaligned, &qwen3vl_tensors_for(36)).is_err());
+    }
+
+    #[test]
+    fn qwen3vl_requires_fused_qkv_post_ln_and_mm0_bias() {
+        // Split attn_q/k/v must be rejected on Qwen3Vl (i_v_in is bound to i_dummy).
+        let mut split_tensors = qwen3vl_tensors();
+        split_tensors.retain(|(n, _, _)| !n.starts_with("v.blk.0.attn_qkv."));
+        for name in ["v.blk.0.attn_q", "v.blk.0.attn_k", "v.blk.0.attn_v"] {
+            split_tensors.push((Box::leak(format!("{name}.weight").into_boxed_str()), vec![32, 32], 0));
+            split_tensors.push((Box::leak(format!("{name}.bias").into_boxed_str()), vec![32], 0));
+        }
+        assert!(validate(&base_kvs(), &split_tensors).is_err());
+
+        // Missing v.post_ln.weight or v.post_ln.bias must be rejected on Qwen3Vl.
+        for missing in ["v.post_ln.weight", "v.post_ln.bias", "mm.0.bias"] {
+            let mut tensors = qwen3vl_tensors();
+            tensors.retain(|(n, _, _)| *n != missing);
+            assert!(
+                validate(&base_kvs(), &tensors).is_err(),
+                "expected missing {missing} on Qwen3Vl to fail contract validation"
+            );
+        }
+
+        // Inkling2v still accepts split attn_q/k/v without v.post_ln or mm.0.bias.
+        let mut ink_kvs = base_kvs();
+        for (k, v) in &mut ink_kvs {
+            if *k == "clip.projector_type" {
+                *v = Kv::Str("inkling2v".into());
+            }
+        }
+        let mut ink_tensors = split_tensors;
+        ink_tensors.retain(|(n, _, _)| {
+            !matches!(*n, "v.post_ln.weight" | "v.post_ln.bias" | "mm.0.weight" | "mm.0.bias" | "mm.2.bias")
+        });
+        ink_tensors.push(("mm.1.weight", vec![128, 128], 0));
+        validate(&ink_kvs, &ink_tensors).unwrap();
     }
 }

@@ -224,19 +224,41 @@ impl InklingPrefixCache {
                 return;
             }
         }
+        if e.kind != prefix_cache::AnchorKind::PinnedBase {
+            let pinned_count = self
+                .entries
+                .iter()
+                .filter(|x| x.kind == prefix_cache::AnchorKind::PinnedBase)
+                .count();
+            let pinned_bytes: usize = self
+                .entries
+                .iter()
+                .filter(|x| x.kind == prefix_cache::AnchorKind::PinnedBase)
+                .map(|x| x.approx_bytes)
+                .sum();
+            if pinned_count >= PREFIX_CACHE_MAX_ENTRIES
+                || pinned_bytes.saturating_add(e.approx_bytes) > self.max_bytes
+            {
+                return;
+            }
+        }
         while !self.entries.is_empty()
             && (self.entries.len() >= PREFIX_CACHE_MAX_ENTRIES
                 || self.total_bytes.saturating_add(e.approx_bytes) > self.max_bytes)
         {
-            let victim = self
+            let Some(victim) = self
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, x)| x.kind != prefix_cache::AnchorKind::PinnedBase || e.kind == prefix_cache::AnchorKind::PinnedBase)
+                .filter(|(_, x)| {
+                    x.kind != prefix_cache::AnchorKind::PinnedBase
+                        || e.kind == prefix_cache::AnchorKind::PinnedBase
+                })
                 .min_by_key(|(_, x)| (x.kind, x.last_used_tick))
-                .or_else(|| self.entries.iter().enumerate().min_by_key(|(_, x)| (x.kind, x.last_used_tick)))
                 .map(|(i, _)| i)
-                .unwrap();
+            else {
+                return;
+            };
             let removed = self.entries.swap_remove(victim);
             self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
         }
@@ -3848,7 +3870,12 @@ impl InklingGpu {
                     } else if Some(boundary) == gen_target && fits {
                         snaps.push(self.snapshot_prefix(gpu, None, &prompt[..boundary])?);
                     } else if boundary < p_len && fits {
-                        grid_snap = Some(self.snapshot_prefix(gpu, None, &prompt[..boundary])?);
+                        grid_snap = Some(self.snapshot_prefix_with_kind(
+                            gpu,
+                            None,
+                            &prompt[..boundary],
+                            prefix_cache::AnchorKind::Periodic,
+                        )?);
                     }
                     Ok(())
                 }),
@@ -3991,7 +4018,12 @@ impl InklingGpu {
                     } else if Some(boundary) == gen_target && fits {
                         snaps.push(self.snapshot_prefix(gpu, Some(&*draft), &prompt[..boundary])?);
                     } else if boundary < p_len && fits {
-                        grid_snap = Some(self.snapshot_prefix(gpu, Some(&*draft), &prompt[..boundary])?);
+                        grid_snap = Some(self.snapshot_prefix_with_kind(
+                            gpu,
+                            Some(&*draft),
+                            &prompt[..boundary],
+                            prefix_cache::AnchorKind::Periodic,
+                        )?);
                     }
                     Ok(())
                 }),
@@ -4405,5 +4437,42 @@ mod tests {
         let mut zero_cache = InklingPrefixCache::new(0);
         zero_cache.insert(dummy_entry(&[1], 16));
         assert!(zero_cache.entries.is_empty());
+    }
+
+    fn dummy_entry_with_kind(
+        tokens: &[u32],
+        approx_bytes: usize,
+        kind: prefix_cache::AnchorKind,
+    ) -> InklingPrefixEntry {
+        let mut e = dummy_entry(tokens, approx_bytes);
+        e.kind = kind;
+        e
+    }
+
+    #[test]
+    fn pinned_base_is_not_evicted_by_lower_kind_entries() {
+        let mut cache = InklingPrefixCache::new(1000);
+        cache.insert(dummy_entry_with_kind(&[1, 2], 600, prefix_cache::AnchorKind::PinnedBase));
+        cache.insert(dummy_entry_with_kind(&[3, 4], 400, prefix_cache::AnchorKind::PinnedBase));
+        assert_eq!(cache.total_bytes, 1000);
+
+        // Cache is full of PinnedBase: lower-kind inserts must be dropped rather than evicting PinnedBase.
+        cache.insert(dummy_entry_with_kind(&[5, 6], 400, prefix_cache::AnchorKind::PromptEnd));
+        cache.insert(dummy_entry_with_kind(&[7, 8], 200, prefix_cache::AnchorKind::Periodic));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes, 1000);
+        assert!(cache.find_best(&[1, 2, 9]).is_some());
+        assert!(cache.find_best(&[3, 4, 9]).is_some());
+        assert!(cache.find_best(&[5, 6, 9]).is_none());
+        assert!(cache.find_best(&[7, 8, 9]).is_none());
+
+        // Even when a Periodic entry exists alongside PinnedBase, an oversized PromptEnd that
+        // cannot fit without evicting PinnedBase must leave PinnedBase intact.
+        let mut mixed = InklingPrefixCache::new(1000);
+        mixed.insert(dummy_entry_with_kind(&[1, 2], 800, prefix_cache::AnchorKind::PinnedBase));
+        mixed.insert(dummy_entry_with_kind(&[3, 4], 200, prefix_cache::AnchorKind::Periodic));
+        mixed.insert(dummy_entry_with_kind(&[5, 6], 500, prefix_cache::AnchorKind::PromptEnd));
+        assert!(mixed.find_best(&[1, 2, 9]).is_some());
+        assert!(mixed.find_best(&[5, 6, 9]).is_none());
     }
 }
