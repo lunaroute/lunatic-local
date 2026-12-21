@@ -2380,7 +2380,7 @@ impl NemotronHGpu {
             None
         };
 
-        Ok(Self {
+        let mut rt = Self {
             cfg: cfg.clone(),
             ctx,
             keep,
@@ -2429,7 +2429,10 @@ impl NemotronHGpu {
             mtp_kv_prefill,
             last_mtp_accepted: 0,
             last_mtp_drafted: 0,
-        })
+        };
+        // A first prefill or step can read recycled Mamba banks before any prefix lookup.
+        rt.reset_state(gpu)?;
+        Ok(rt)
     }
 
     fn embed_token(&self, tok: u32, out: &mut [f32]) {

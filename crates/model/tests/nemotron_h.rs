@@ -643,6 +643,9 @@ fn nemotron_h_dense_multi_quant_parity() -> Result<()> {
 
         let mut rt = NemotronHGpu::new(&g, &cfg, &sc, &gpu, 256, None)?;
         let pf_logits = rt.prefill_range(&gpu, &prompt, 0, true)?.unwrap();
+        rt.reset_state(&gpu)?;
+        let reset_logits = rt.prefill_range(&gpu, &prompt, 0, true)?.unwrap();
+        assert!(pf_logits == reset_logits, "dense {q:?}: fresh Mamba state differs from reset");
         let (cos_pf, mad_pf) = cos_and_mad(&cpu_logits, &pf_logits);
         println!("dense {q:?} prefill vs cpu: cos={cos_pf:.6} mad={mad_pf:.6}");
 
