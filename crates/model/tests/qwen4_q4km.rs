@@ -3541,6 +3541,31 @@ fn toy_branch_engine(tmp_name: &str) -> Result<Option<(Gpu, std::path::PathBuf, 
     Ok(Some((gpu, tmp, g)))
 }
 
+#[test]
+fn qwen4_verify_reuses_only_live_logit_rows() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_verify_logits")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 256, 8, None, true)?;
+    let mut logits = Vec::new();
+    for n in [8, 3, 2, 1] {
+        let tokens: Vec<_> = (0..n as u32).map(|i| i + n as u32).collect();
+        eng.reset_state(&gpu)?;
+        let (preds, _) = eng.step_verify_slice(&gpu, &tokens, 0, Some(&mut logits))?;
+        assert_eq!(logits.len(), n * cfg.vocab_size as usize);
+        assert_eq!(preds.len(), n);
+        eng.reset_state(&gpu)?;
+        for (i, row) in logits.chunks_exact(cfg.vocab_size as usize).enumerate() {
+            let (arg, reference, _) = eng.step_logits(&gpu, tokens[i], i as u32)?;
+            assert_eq!(preds[i], arg);
+            assert!(cosine(row, &reference) > 0.99999, "n={n}, row={i}");
+        }
+    }
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
 /// Exact verify: row 0 of an M=2 verify batch must leave every block's residual bit-identical to M=1 decode of the
 /// same token from the same state, so MTP under greedy emits plain decoding's tokens exactly. With QWEN4_EXACT_VERIFY
 /// and LUNATIC_MTL_MATH=safe unset, the batched kernels change reduction order and this fails.

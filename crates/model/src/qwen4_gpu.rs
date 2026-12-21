@@ -1431,7 +1431,8 @@ impl Qwen4Gpu {
         let i_sh_sa = alloc_f32(&mut keep, gpu, m_cap * n_ff_sh / 32)?;
         let i_sh_down = alloc_f32(&mut keep, gpu, m_cap * e)?;
 
-        let i_logits = alloc_f32(&mut keep, gpu, m_cap * vocab)?;
+        let i_logits = keep.len();
+        keep.push(gpu.alloc_readback(((m_cap * vocab).max(1) * 4) as u64)?);
         let i_am_vals = alloc_f32(&mut keep, gpu, m_cap * 64)?;
         let i_am_idxs = alloc_f32(&mut keep, gpu, m_cap * 64)?;
         let i_argmax = alloc_f32(&mut keep, gpu, m_cap)?;
@@ -3520,10 +3521,8 @@ impl Qwen4Gpu {
                 secs += gpu.submit_recorded(fl_cmd)?;
             }
             let vocab = self.cfg.vocab_size as usize;
-            let mut full_b = vec![0.0f32; b_m * vocab];
-            gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut full_b))?;
-            lo.clear();
-            lo.extend_from_slice(&full_b[..n * vocab]);
+            lo.resize(n * vocab, 0.0);
+            gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(lo))?;
         }
         Ok((all_out, secs))
     }
