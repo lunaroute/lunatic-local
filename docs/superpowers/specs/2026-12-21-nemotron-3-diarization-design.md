@@ -34,10 +34,11 @@ optimisation is part of the deliverable.
   one speaker.
 - Naming speakers, or matching speakers across files.
 - More than 8 speakers (the model's limit).
-- Running or tuning on CUDA or Vulkan. The GLSL kernels must compile for Vulkan, which is
-  checked by building the Linux CI job's Vulkan target in an OrbStack Linux container on
-  this Mac. Diarisation is not run on Vulkan, so the catalog and `probe` list it for Metal
-  only, and the PR says Vulkan is compiled but untested (Claude's call).
+- Running or tuning on CUDA or Vulkan. No Linux GPU is available to test on, so the
+  catalog and `probe` list diarisation for Metal only. Whether GLSL kernels ship at all
+  depends on the build decision below; if they do, they are compile-checked only (by
+  `build.rs`'s in-process `validate_vulkan_glsl` and the Linux CI job) and the PR says
+  so (Claude's call).
 - Changing `ytx`. Its `--local` work (local-inference plan, Task 11) will call the server
   this adds.
 - A separate diarisation-only HTTP endpoint. The CLI covers diarisation on its own; the
@@ -95,10 +96,25 @@ optimisation is part of the deliverable.
   0.25 s collar. AMI references are the forced-alignment RTTMs from
   `nttcslab-sp/diar-forced-alignment`.
 - **lunatic-local today** (`main` at `0628c0f`):
-  - Speech engines live in `crates/model/src/*_gpu.rs` on the `vk` GPU layer. Their kernels
-    are GLSL compute shaders in `crates/vk/shaders/*.comp`, compiled to SPIR-V for Vulkan
-    and translated for Metal by `crates/kernels/build.rs`. The hot ones get native Metal
-    ports in `crates/vk/metal_shaders/` (for example `whisper_ops.metal`).
+  - Speech engines live in `crates/model/src/*_gpu.rs` on the `vk` GPU layer. On macOS
+    their kernels are native Metal only (`crates/vk/metal_shaders/{cohere_asr,nemotron_asr,
+    whisper}_ops.metal`, built as "macOS-only native Metal shaders" at
+    `crates/kernels/build.rs:187`). Separate, smaller GLSL files in `crates/vk/shaders/`
+    serve Vulkan (Cohere: 1,121 lines of Metal against 333 of GLSL). `AGENTS.md` invariant 6
+    requires the Metal and GLSL shader sets to stay in lockstep. Text-to-speech shipped
+    Metal-only with "Linux Vulkan/CUDA TTS GPU kernels … deferred to follow-up PRs"
+    (`AGENTS.md`).
+  - A GLSL→Metal translation path (`compile_glsl_to_lmtl`) exists. Every kernel that went
+    through it has since been ported to native Metal except `glimmer_ops`, f16 arithmetic
+    has never gone through it, its macOS glslang call has no `#include` handler, and
+    cooperative-matrix GLSL becomes an empty kernel on Mac (`build.rs:147-152`, ~334, ~370).
+  - Two GPU engines can live in one process: on Metal every `vk::Gpu::new()` shares one
+    process-wide device (`crates/vk/src/metal.rs:351-366`), and `perf_tts` already runs the
+    TTS and ASR engines side by side. `serve_asr_http` takes a single engine behind one
+    mutex (`crates/cli/src/asr_http.rs:171-178`).
+  - The Rust toolchain on this Mac does not start: Homebrew's `rustc` 1.98.1 links LLVM
+    22.1.8, which needs `libz3.4.16.dylib`, but `z3` was upgraded to 5.1.0. `brew outdated`
+    lists `rust`, `llvm` and `z3`. The repo pins no toolchain; CI uses rustup stable.
   - `MelFrontend::extract_raw` (`crates/model/src/cohere_audio.rs`) already computes raw
     128-bin log-mel for Nemotron ASR, with the same parameters (512 FFT, 400 window,
     160 hop, 0.97 pre-emphasis, 2^-24 guard).
@@ -121,10 +137,10 @@ both report. pyannote is gated, needs three network types and a clustering stage
 repo lacks, and reports worse accuracy. Transcribe-30B is about 20 GiB and cannot sit beside
 Qwen4. **Nat chose Nemotron-3-Diarization.**
 
-**Build.** (A) the speech engines' pattern: GLSL kernels on the shared GPU layer, then
-native Metal ports for the hot kernels; (B) a Metal-only engine; (C) CPU only. **Nat chose
-(A).** It matches how the repo builds every other speech engine, and it gets Vulkan
-cheaply.
+**Build.** (1) native Metal kernels plus GLSL kernels for Vulkan, kept in lockstep as
+`AGENTS.md` requires; (2) native Metal only, Vulkan deferred to a follow-up as
+text-to-speech did; (3) GLSL written once and translated for Metal, with native ports for
+the hot kernels; (4) CPU only. **To be decided by Nat.**
 
 ## Design
 
@@ -140,9 +156,11 @@ cheaply.
 - GPU encoder: one step per chunk over a sequence of at most 264 + 40 + 340 + 40 = 684
   frames. It runs the embedding projection, the 31 layers and the head in one recorded
   command buffer per step, if the GPU layer allows. Kernels from the existing ASR shaders
-  are reused where their maths is the same (LayerNorm, GEMM, GELU, bias and residual,
-  attention). New kernels go in one `nemotron_diar_ops.comp`, covering RoPE on q/k, the
-  sub-pixel upsampler and the head.
+  are reused where their maths is the same (LayerNorm, GEMM, bias and residual,
+  attention). The model's GELU is the exact erf form; Whisper's Metal GELU is the tanh
+  approximation, so it is not reused (the only erf GELU in the repo is in `vit_ops`).
+  New kernels go in one diariser ops file, covering RoPE on q/k, erf GELU, the sub-pixel
+  upsampler and the head. Where those kernels are written follows the build decision.
 - Speaker cache, FIFO and compression run on the CPU in Rust, following the reference
   line for line. Per step this is at most about 650 × 8 scores and a top-k, which is small
   next to the encoder. Only the speaker probabilities pooled to 80 ms come back from the
@@ -162,9 +180,12 @@ cheaply.
   threshold in its span takes the nearest speech segment's speaker within 0.5 s, otherwise
   none.
 - Speaker turns are consecutive words with the same speaker.
-- This needs exact word times. With Whisper (`timestamps_exact` false), the server
-  refuses a diarised request with HTTP 400 and says why, and the CLI exits with the same
-  message. Each refusal is logged with the model name.
+- This needs real word times, so it is decided by model family before any work starts:
+  Cohere and Nemotron ASR qualify, Whisper does not (its word times are estimated). A
+  diarised request to a Whisper server gets HTTP 400 saying why, and the CLI exits with
+  the same message. Each refusal is logged with the model name. A Cohere chunk that
+  produced text but no aligned words gets estimated word times for that chunk only, and
+  the response's `timestamps_exact` stays false, as today.
 
 ### CLI and server
 
@@ -174,12 +195,23 @@ cheaply.
   JSON.
 - `lunatic-local transcribe <asr_dir> --diarizer <diar_dir> <audio>`: the transcript with
   `Speaker N:` turns (text), or verbose JSON as below.
-- `lunatic-local serve <asr_dir> --diarizer <diar_dir>`: both models stay loaded in one
-  process. A transcription request with form field `diarize=true` (or
-  `response_format=diarized_json`) returns verbose JSON. In it each word gets `speaker`
-  (an integer) and `segments` becomes one entry per speaker turn (`id, start, end, speaker,
-  text`). `usage` gains `diar_ms`, and the top level gains `speakers` (a count). Requests
-  without it are unchanged. Without `--diarizer`, a diarised request returns 400.
+- `lunatic-local serve <asr_dir> --diarizer <diar_dir>`: both engines stay loaded in one
+  process, behind the server's one lock, so requests run one at a time. Speakers are
+  letters (`A`, `B`, … in order of first appearance) everywhere, matching OpenAI and the
+  `Speaker A:` turns `ytx` writes.
+  - `response_format=diarized_json` returns OpenAI's schema exactly (openai-python
+    `types/audio/transcription_diarized*.py`): top-level `task: "transcribe"`, `duration`,
+    `text`, `segments` and `usage: {type: "duration", seconds}`. Each segment is one
+    speaker turn: `{type: "transcript.text.segment", id: "seg_<n>", start, end, speaker,
+    text}`. The extra top-level fields `words` (each with `speaker`) and `speakers` (a
+    count) are added; OpenAI clients ignore them.
+  - `response_format=verbose_json` with form field `diarize=true` returns today's verbose
+    JSON with `speaker` on each word, `segments` as one entry per speaker turn (`id, start,
+    end, speaker, text`), a top-level `speakers` count and `usage.diar_ms`.
+  - Requests without either are unchanged. Without `--diarizer`, a diarised request
+    returns 400, logged with the request's model name.
+  - OpenAI's `chunking_strategy`, `known_speaker_names` and `known_speaker_references`
+    are accepted and ignored (no speaker naming in this version).
 - `perf_diar` (macOS): times mel, embedding, encoder per step, head and cache, plus the
   total, for a given file. It reports RTFx and peak GPU memory. With `--parity <npz>` it
   compares the 10 ms probabilities against reference output.
@@ -189,7 +221,9 @@ cheaply.
 All live tests read model and data paths from environment variables and skip with a clear
 message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
 
-1. **Reference parity.** In a Python venv, run the Transformers implementation on CPU in
+1. **Reference parity.** In a Python 3.13 venv with transformers 5.27.1 (whose
+   integration test checks these speaker probabilities against NVIDIA's NeMo output to
+   within 0.001 on a 97.6 s clip), run the Transformers implementation on CPU in
    f32 on four clips: 10 s single speaker, 2 minutes with two speakers, one AMI meeting
    (~35 min), and 5 s of silence. Any clip over one chunk (27.2 s) compresses the speaker
    cache at its first step, and later steps compress again. Compression is a top-k over
@@ -201,8 +235,10 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
      FIFO at every step. Its 10 ms probabilities must be within 0.02 of the reference
      everywhere at f16, and within 0.05 at q8_0. The mel must be within 1e-4.
    - **Speaker cache.** A CPU unit test replays the reference's step probabilities
-     through the Rust compression and must get the same kept indices exactly, since the
-     inputs are identical.
+     through the Rust compression and must keep the same frames, since the inputs are
+     identical. Where scores tie exactly (saturated probabilities score exactly ln 2), any
+     selection with the same multiset of scores counts as a match, because the reference's
+     `torch.topk(sorted=False)` does not define an order among ties.
    - **End to end, free-running.** On the clips that never compress (10 s, silence), the
      same 0.02/0.05 bounds hold. On the 2-minute and AMI clips, frames are binarised at
      0.5 and speakers mapped to the reference's by best match. At least 98% of speech
@@ -231,10 +267,12 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
    long single-speaker talk that `ytx` transcribed without speaker labels.
 4. **Server.** A live test sends a two-speaker clip to `serve --diarizer` and checks that
    the words carry speakers and that the speaker turns alternate. A request without
-   `diarize` must give byte-identical output to today's. A Whisper server must refuse a
+   `diarize` must give the same output as today's, with the per-run timing fields in
+   `usage` masked out. A Whisper server must refuse a
    diarised request with 400.
-5. **Long audio.** A 60+ minute file finishes, uses bounded memory, and returns output
-   covering the whole file.
+5. **Long audio.** A 60+ minute file finishes and returns output covering the whole
+   file. Memory grows with length (whole-file mel, embeddings and probabilities, roughly
+   300 MB per hour by estimate); the test records peak memory for a 100-minute file.
 
 ### Performance
 
@@ -255,8 +293,7 @@ message when they are unset, like `crates/lunatic-asr/tests/live.rs`.
 - README speech row, a `recipes/nemotron-3-diarization/` Apple Silicon recipe (setup,
   commands, measured numbers), a BENCHMARKS entry, and a CONTRIBUTORS line for Nat.
 - Work stays on `feat/nemotron-3-diarization` in `~/Source/lunatic-local`. Before the PR,
-  the macOS CI steps are run locally and the Linux Vulkan build runs in an OrbStack
-  container. Nothing public happens until the end: in one step Nat approves the PR text,
+  the macOS CI steps are run locally. Nothing public happens until the end: in one step Nat approves the PR text,
   the fork is created under his GitHub account (`njt`, which has no push access
   upstream), the branch is pushed, and the PR is opened (Claude's call).
 
