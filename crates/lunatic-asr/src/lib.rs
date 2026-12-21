@@ -15,7 +15,14 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
+pub mod diar;
 pub mod stream;
+pub use diar::{
+    assign_speakers, diarization_support, is_diarizer_dir, speaker_letter, speaker_turns, DiarOptions, DiarResult, DiarTiming,
+    Segment, Turn,
+};
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+pub use diar::Diarizer;
 pub use stream::{join_words, AsrStream, StreamConfig, StreamUpdate};
 
 pub use model::cohere_asr::{
