@@ -1,0 +1,115 @@
+# Local speech recognition and synthesis
+
+[Back to lunatic-local](../README.md) · [Audio API reference](../AGENTS.md) · [Benchmarks](BENCHMARKS.md)
+
+Use the CLI for one recording, `serve` for an HTTP API, or the [embedded libraries](#embed-speech-in-an-application) to process audio in your own app. Each server loads one checkpoint. The examples use different ports so you can run both at once.
+
+## Speech to text
+
+For Cohere Transcribe 2.0, Nemotron 3.5 ASR Streaming, and Whisper Large v3 or Turbo, download the full checkpoint directory with its config, tokenizer, and safetensors. Keep Nemotron's `processor_config.json`. The separate [Nemotron 3.5 Transcribe 30B CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md) uses a pair of GGUF files instead.
+
+```bash
+./lunatic-local probe --type asr
+./lunatic-local transcribe /path/to/cohere-transcribe-2.0-nano audio.wav --lang en
+./lunatic-local serve /path/to/cohere-transcribe-2.0-nano --port 18080
+```
+
+In a second terminal, send a recording to the running server:
+
+```bash
+curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions \
+  -F file=@audio.wav -F response_format=verbose_json
+```
+
+For translation into English through `/v1/audio/translations`, use the full Whisper Large v3 checkpoint, not Turbo. See the [Whisper recipes](../recipes/whisper-v3/).
+
+### CPU-only transcription
+
+Cohere Transcribe 2.0 Nano and Full run on x86-64 without a GPU. Add `--device cpu` to `transcribe` or `serve` to select the CPU explicitly. For a CPU-only build, run these commands from the repository root:
+
+```bash
+cargo build --release --locked --no-default-features --features cpu --bin lunatic-local
+./target/release/lunatic-local catalog --hardware x86-cpu --type asr
+./target/release/lunatic-local transcribe /path/to/cohere-transcribe-2.0-nano audio.wav \
+  --lang en --device cpu --quant q4_1
+```
+
+The runtime selects AVX-512, AVX2, or scalar kernels. The [CPU guide](../recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) covers VNNI, thread counts, quantization, and measured speed and accuracy.
+
+## Text to speech
+
+Use a standard Qwen3-TTS-12Hz 0.6B or 1.7B checkpoint directory (BF16, F16, or F32 safetensors). **CustomVoice** uses preset speakers; the 1.7B version also accepts style instructions. **Base** uses a reference WAV. Use a voice you have permission to reproduce.
+
+These examples use Apple Silicon Metal. Add `--cpu` to `speak` or `serve` to use the FP32 reference implementation instead. GPU synthesis is not available on CUDA or Vulkan.
+
+```bash
+./lunatic-local probe --type tts
+./lunatic-local speak /path/to/Qwen3-TTS-12Hz-0.6B-CustomVoice "Welcome to LunaRoute." \
+  --voice ryan --lang english --out welcome.wav
+./lunatic-local speak /path/to/Qwen3-TTS-12Hz-1.7B-Base "Hello from my local model." \
+  --ref-audio ref.wav --lang english --out speech.wav
+./lunatic-local serve /path/to/Qwen3-TTS-12Hz-0.6B-CustomVoice --port 18081
+```
+
+From a second terminal, request a 24 kHz WAV:
+
+```bash
+curl -fsS http://127.0.0.1:18081/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Hello from lunatic-local.","voice":"ryan","language":"english","response_format":"wav"}' \
+  --output welcome-http.wav
+```
+
+For streaming, request `"stream": true` with `"response_format": "pcm"` instead of WAV. See the [speech API examples](../AGENTS.md#36-openai-text-to-speech-post-v1audiospeech) for streaming and reference audio. For a persistent CLI worker, use `--stdin-jsonl`.
+
+## Embed speech in an application
+
+Use `lunatic-asr` or `lunatic-tts` without the HTTP server. Add the dependency you need to `Cargo.toml`. These examples select Apple Silicon Metal:
+
+```toml
+[dependencies]
+lunatic-asr = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.6.1", default-features = false, features = ["metal"] }
+lunatic-tts = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.6.1", default-features = false, features = ["metal"] }
+```
+
+On Linux, select `"vulkan"` or `"cuda"` for GPU transcription. For a CPU-only dependency, omit the `features` array, keep `default-features = false`, and use `AsrEngine::load_cpu(model_dir, None)` for Cohere or `TtsEngine::load_cpu(model_dir)` for synthesis.
+
+### Stream a transcript
+
+Pass 16 kHz mono samples. `push_pcm` reports committed text, a tentative tail, and word timestamps. `finalize` flushes the remaining audio.
+
+```rust
+use lunatic_asr::{AsrEngine, StreamConfig};
+use std::{error::Error, path::Path};
+
+fn transcribe(model_dir: &Path, pcm: &[f32]) -> Result<String, Box<dyn Error>> {
+    let mut engine = AsrEngine::load(model_dir, None, None)?;
+    let mut stream = engine.stream(StreamConfig::default());
+    for chunk in pcm.chunks(16_000) {
+        let update = stream.push_pcm(chunk)?;
+        println!("{}{}", update.committed, update.partial);
+    }
+    Ok(stream.finalize()?.committed)
+}
+```
+
+### Synthesize with a reference voice
+
+Load a Base checkpoint. The speaker embedding can be reused for more sentences without reprocessing the recording.
+
+```rust
+use lunatic_tts::{encode_wav_pcm16_24k, prepare_reference_wav_24k, SynthesizeOptions, TtsEngine};
+use std::{error::Error, path::Path};
+
+fn speak(model_dir: &Path, reference: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut engine = TtsEngine::load(model_dir, Some("q8_0"), None)?;
+    let (audio, _) = prepare_reference_wav_24k(reference)?;
+    let speaker = engine.encode_speaker(&audio)?;
+    let (pcm, _) = engine.synthesize("Hello from lunatic-local.", &SynthesizeOptions {
+        language: "english",
+        speaker: Some(&speaker),
+        ..Default::default()
+    })?;
+    Ok(encode_wav_pcm16_24k(&pcm))
+}
+```
