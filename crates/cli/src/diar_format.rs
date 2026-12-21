@@ -41,44 +41,59 @@ fn run_len(text: &str, mut pos: usize, words: &[WordTimestamp], cap: usize) -> u
     n
 }
 
-/// The byte range of each of `words` in `text`, in order; `None` for a word not found after the previous one.
+/// The byte range of each of `words` in `text`, in order; `None` for a word not found.
 /// A word is taken where it follows the previous one when the next few words follow it too. Otherwise text
-/// with no word times may lie between, so the word goes at the occurrence after which the most following
-/// words still match (the earliest on a tie), and a repeated word inside the untimed text is not mistaken
-/// for it.
+/// with no word times may lie between, so the word may go at a later occurrence after which more of the
+/// following words match (the earliest on a tie). A later occurrence counts only if at least
+/// `min(remaining, 3)` words, the word included, match from it, and only inside a window after the
+/// previous word sized to the speech time between them. So a word that differs from its text (`don't`
+/// against `don’t`, `the` against `The`) is `None` rather than a jump to some later `the`.
 fn locate_words(text: &str, words: &[WordTimestamp]) -> Vec<Option<(usize, usize)>> {
     const RUN_CAP: usize = 8;
-    let mut cur = 0;
+    const MIN_AWAY_RUN: usize = 3;
+    // Speech is about 15 characters a second; four times that, and at least 1 KB, covers untimed text.
+    const WINDOW_BYTES_PER_S: f64 = 64.0;
+    const MIN_WINDOW: usize = 1024;
+    let (mut cur, mut prev_end) = (0usize, 0.0f64);
     let mut out = Vec::with_capacity(words.len());
     for (i, w) in words.iter().enumerate() {
         let needle = w.word.trim();
         let cap = RUN_CAP.min(words.len() - i);
-        let found = if needle.is_empty() {
-            None
-        } else if let Some(r) = match_at(text, cur, needle).filter(|r| run_len(text, r.0, &words[i..], cap) == cap) {
-            Some(r)
-        } else {
-            let at_boundary = |p: usize| {
-                p == 0 || text[..p].ends_with(char::is_whitespace) || needle.chars().next().is_some_and(is_cjk_char)
-            };
-            let mut best: Option<(usize, usize)> = None;
-            for (off, _) in text[cur..].match_indices(needle) {
-                let p = cur + off;
-                if !at_boundary(p) {
-                    continue;
+        let direct = (!needle.is_empty())
+            .then(|| match_at(text, cur, needle))
+            .flatten()
+            .map(|r| (r, run_len(text, r.0, &words[i..], cap)));
+        let found = match direct {
+            _ if needle.is_empty() => None,
+            Some((r, run)) if run == cap => Some(r),
+            _ => {
+                let window = MIN_WINDOW.max((WINDOW_BYTES_PER_S * (w.start - prev_end).max(0.0)) as usize);
+                let at_boundary = |p: usize| {
+                    p == 0 || text[..p].ends_with(char::is_whitespace) || needle.chars().next().is_some_and(is_cjk_char)
+                };
+                let mut best = direct.map(|((p, _), run)| (p, run));
+                for (off, _) in text[cur..].match_indices(needle) {
+                    if off > window {
+                        break;
+                    }
+                    let p = cur + off;
+                    if Some(p) == direct.map(|(r, _)| r.0) || !at_boundary(p) {
+                        continue;
+                    }
+                    let run = run_len(text, p, &words[i..], cap);
+                    if run >= MIN_AWAY_RUN.min(cap) && best.is_none_or(|(_, b)| run > b) {
+                        best = Some((p, run));
+                    }
+                    if run == cap {
+                        break;
+                    }
                 }
-                let run = run_len(text, p, &words[i..], cap);
-                if best.is_none_or(|(_, b)| run > b) {
-                    best = Some((p, run));
-                }
-                if run == cap {
-                    break;
-                }
+                best.map(|(p, _)| (p, p + needle.len()))
             }
-            best.map(|(p, _)| (p, p + needle.len()))
         };
         if let Some((_, end)) = found {
             cur = end;
+            prev_end = prev_end.max(w.end);
         }
         out.push(found);
     }
@@ -99,16 +114,16 @@ fn interpolate(gap: &str, lo: f64, hi: f64, out: &mut Vec<WordTimestamp>) {
 
 /// Every token of `text` with a time: `tm.words` where the engine aligned them, and times interpolated between
 /// the neighbouring aligned words (or the start and end of the audio) for text without word times, such as
-/// a chunk whose alignment failed. So every token of the text lands in exactly one turn.
+/// a chunk whose alignment failed. A word not found in the text is left out: its text is covered by the
+/// interpolated tokens. So every token of the text lands in exactly one turn.
 fn timed_words(text: &str, tm: &CohereTiming) -> Vec<WordTimestamp> {
     let spans = locate_words(text, &tm.words);
     let mut out = Vec::with_capacity(tm.words.len());
     let (mut cur, mut prev_t) = (0usize, 0.0f64);
     for (w, span) in tm.words.iter().zip(spans) {
-        if let Some((start, end)) = span {
-            interpolate(&text[cur..start], prev_t, w.start, &mut out);
-            cur = end;
-        }
+        let Some((start, end)) = span else { continue };
+        interpolate(&text[cur..start], prev_t, w.start, &mut out);
+        cur = end;
         out.push(w.clone());
         prev_t = prev_t.max(w.end);
     }
@@ -470,6 +485,41 @@ mod tests {
         assert!(l.words[3].start >= 1.5 && l.words[5].end <= 3.0, "gap between saw and the: {:?}", &l.words[3..6]);
         assert_eq!((l.words[6].start, l.words[6].end), (3.0, 3.2), "second 'the' keeps its time");
         assert!(l.words[9].start >= 4.0 && l.words[9].end <= 5.0, "away after ran: {:?}", l.words[9]);
+    }
+
+    #[test]
+    fn word_differing_from_its_text_is_not_duplicated() {
+        // The engine's word has a straight apostrophe, the text a curly one.
+        let text = "we said don’t go there";
+        let tm = tm_words(
+            &[("we", 0.0, 0.3), ("said", 0.3, 0.6), ("don't", 0.6, 1.0), ("go", 1.0, 1.3), ("there", 1.3, 1.8)],
+            2.0,
+            true,
+        );
+        let l = label_words(text, &tm, &diar(100, 100, 2));
+        assert_eq!(turns_text(&l).join(" "), text, "no duplicate, no loss");
+        assert_eq!(l.words.len(), 5);
+        assert_monotonic(&l);
+        assert!(l.words[2].start >= 0.6 && l.words[2].end <= 1.0, "don’t between said and go: {:?}", l.words[2]);
+    }
+
+    #[test]
+    fn case_mismatch_does_not_jump_ahead() {
+        // The first word's case differs from the text; a later "the" must not take its place.
+        let text = "The cat sat on the mat and the dog ran off";
+        let words: Vec<(&str, f64, f64)> = ["the", "cat", "sat", "on", "the", "mat", "and", "the", "dog", "ran", "off"]
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (*w, i as f64 * 0.5, i as f64 * 0.5 + 0.4))
+            .collect();
+        let tm = tm_words(&words, 6.0, true);
+        let l = label_words(text, &tm, &diar(300, 300, 2));
+        assert_eq!(turns_text(&l).join(" "), text, "no duplicate, no loss");
+        assert_eq!(l.words.len(), 11);
+        assert_monotonic(&l);
+        for (i, w) in l.words.iter().enumerate().skip(1) {
+            assert_eq!(w.start, i as f64 * 0.5, "{} keeps its time", w.word);
+        }
     }
 
     #[test]
