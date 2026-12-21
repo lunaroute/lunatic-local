@@ -10,6 +10,11 @@ pub const WHISP_OP_BIAS_GELU_F16: u32 = 1;
 pub const WHISP_OP_CONV2_POS_INIT: u32 = 2;
 pub const WHISP_OP_ENC_LAYERNORM_F16: u32 = 3;
 pub const WHISP_OP_ENC_QKV_BIAS_SPLIT: u32 = 4;
+/// Encoder FlashAttention, Dh = 64. Push: a0 = T, a1 = H, f0 = softmax scale. a3 is an optional key
+/// count (0 = all T keys; otherwise keys at index >= a3 are masked) and works on Metal only. Off
+/// macOS this op runs as Cohere's `COHERE_OP_ENC_ATTN`, which ignores a3 and reads a2 as the per-head
+/// output stride (0 = the head size), so callers pass a2 = 0; a GLSL port of a caller that masks keys
+/// must first add the key count to `encoderAttention` and `shortAttention` in `cohere_asr_ops.comp`.
 pub const WHISP_OP_ENC_ATTN_D64: u32 = 5;
 pub const WHISP_OP_CROSS_KV_SPLIT: u32 = 6;
 pub const WHISP_OP_DEC_EMBED: u32 = 7;

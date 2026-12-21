@@ -495,7 +495,7 @@ impl Nemotron3DiarGpu {
             op(
                 format!("l{li}.attn"),
                 Some(self.p_attn),
-                (whisp_push(l32, h32, keys, 0, 0, 0, scale, 0.0), (l32.div_ceil(ATTN_ROWS), h32, 1)),
+                (whisp_push(l32, h32, 0, keys, 0, 0, scale, 0.0), (l32.div_ceil(ATTN_ROWS), h32, 1)),
             );
             op(format!("l{li}.o"), Some(lp.o), gemm(sh.o, l32));
             op(format!("l{li}.ln2"), Some(lp.ln2), (whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));

@@ -328,8 +328,8 @@ fn head_out_matches_cpu() {
     assert!(ep_ref <= 1e-4, "probs80 vs cpu err {ep_ref}");
 }
 
-/// Whisper's encoder FlashAttention with the optional key count in push a2 (0 = all T keys,
-/// otherwise keys at index >= a2 are excluded), as the diariser uses it for the padded last frame.
+/// Whisper's encoder FlashAttention with the optional key count in push a3 (0 = all T keys,
+/// otherwise keys at index >= a3 are excluded; Metal only), as the diariser uses it for the padded last frame.
 /// Q, K, V f16 `[H, T, 64]`, output f16 `[T, H*64]`.
 #[test]
 fn enc_attn_key_count() {
@@ -357,9 +357,9 @@ fn enc_attn_key_count() {
     let b_o = buf_zero(&gpu, t * H * DH * 2);
     let dummy = buf_zero(&gpu, 4);
     let pipe = pipe_whisp_op(&gpu, WHISP_OP_ENC_ATTN_D64, 256, &b_q, &b_k, &b_v, &b_o, &dummy, &dummy, &dummy).unwrap();
-    let out_bits = |a2: u32| -> Vec<u16> {
+    let out_bits = |a3: u32| -> Vec<u16> {
         gpu.write_buf(&b_o, &vec![0u8; t * H * DH * 2]).unwrap();
-        run(&gpu, &pipe, &whisp_push(t as u32, H as u32, a2, 0, 0, 0, scale, 0.0), ((t as u32).div_ceil(64), H as u32, 1));
+        run(&gpu, &pipe, &whisp_push(t as u32, H as u32, 0, a3, 0, 0, scale, 0.0), ((t as u32).div_ceil(64), H as u32, 1));
         let mut bits = vec![0u16; t * H * DH];
         gpu.read_buf(&b_o, bytemuck::cast_slice_mut(&mut bits)).unwrap();
         bits
@@ -387,10 +387,10 @@ fn enc_attn_key_count() {
 
     let all0 = out_bits(0);
     let all_t = out_bits(t as u32);
-    // Regression guard on the shader's key-count select: a2 = 0 and a2 = T take the same path. That
-    // Whisper (which passes 0) is unchanged rests on the a2 = 0 loop bound being T and on the
+    // Regression guard on the shader's key-count select: a3 = 0 and a3 = T take the same path. That
+    // Whisper (which passes 0) is unchanged rests on the a3 = 0 loop bound being T and on the
     // all-keys check against the CPU attention below, not on this equality.
-    assert_eq!(all0, all_t, "a2 = 0 and a2 = T must give bit-identical output");
+    assert_eq!(all0, all_t, "a3 = 0 and a3 = T must give bit-identical output");
     let e_all = max_abs(&to_f32(&all0), &cpu(t));
     for nk in [t - 1, 64, 33] {
         let got = to_f32(&out_bits(nk as u32));
