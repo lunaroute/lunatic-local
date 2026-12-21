@@ -293,7 +293,7 @@ All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,71
 | commit | change | total | RTFx |
 |---|---|---:|---:|
 | `decb771` | first complete engine (mel, embed, 220 encoder steps, speaker cache) | 5.21 s | 1149 |
-| `3672333` | each chunk's log-mel is computed during the previous step | 5.98 s (6.22 s before; 10 of 10 alternating pairs faster) | |
+| `3672333` | each chunk's log-mel is computed during the previous step | 5.98 s (6.22 s before, medians of the 10 pairs outside two contention spikes; faster in 11 of all 12 alternating pairs, the slower one being a spike pair, 6.05 s vs 9.22 s) | |
 | `fcfccdf` | split-K `o_proj` and `fc2`, partials added by the next LayerNorm | 4.55 s (4.93 s before; 13 of 14 gated pairs faster, median 7 %) | |
 | `fcfccdf` | final, alternated with `decb771` in one pair with the GPU otherwise idle | **4.39 s** (5.27 s for `decb771` in that pair) | **1364** (1134) |
 
@@ -309,9 +309,9 @@ All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,71
 | measure | value |
 |---|---:|
 | maximum resident set size (`/usr/bin/time -l`) | 869,285,888 B (about 869 MB) |
-| macOS peak memory footprint (counts GPU-mapped memory) | 1,252,427,120 B (about 1.24 GB) |
+| macOS peak memory footprint (counts GPU-mapped memory) | 1,252,427,120 B (about 1.25 GB) |
 
-Weights are 189.7 MiB resident on the GPU (202.9 MiB with step scratch), plus 2 KiB of embeddings per 80 ms encoder frame (about 92 MiB per hour of audio). With Cohere Transcribe 2.0 Full loaded beside it for `transcribe --diarizer`, the ASR engine holds 4117.8 MiB and the diariser 202.9 MiB.
+Weights are 189.7 MiB resident on the GPU (202.9 MiB with step scratch), plus 2 KiB of embeddings per 80 ms encoder frame (about 88 MiB, 92 MB, per hour of audio). With Cohere Transcribe 2.0 Full loaded beside it for `transcribe --diarizer`, the ASR engine holds 4117.8 MiB and the diariser 202.9 MiB.
 
 **Accuracy** (measured on `fcfccdf` unless noted):
 

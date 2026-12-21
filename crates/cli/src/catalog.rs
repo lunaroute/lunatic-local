@@ -1161,7 +1161,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: true,
             min_tp: 1,
             hardware_ids: APPLE_ONLY_HW,
-            notes: "f16 matrix weights; Metal only (no Vulkan or Linux engine yet)",
+            notes: "diariser only, use with --diarizer; f16 matrix weights; Metal only (no Vulkan or Linux engine yet)",
         }],
     },
     ModelSpec {

@@ -72,7 +72,7 @@ All **measured** on an Apple M4 Max (64 GB), `--release --features metal`, `fcfc
 | `lunatic-local diarize`, same file | 4.36 s (1371x real time) |
 | Reference: PyTorch f16, same GPU and file | 5.63 s |
 | Peak memory, same file: maximum resident set size | 869 MB |
-| Peak memory, same file: macOS peak memory footprint (counts GPU-mapped memory) | 1.24 GB |
+| Peak memory, same file: macOS peak memory footprint (counts GPU-mapped memory) | 1.25 GB |
 | AMI DER, 6 meetings, 0 s collar, overlap scored | **8.44 %** (Transformers reference on the same meetings: 8.46 %) |
 | Step parity vs f32 CPU reference (bound 0.02) | worst 0.0128 |
 

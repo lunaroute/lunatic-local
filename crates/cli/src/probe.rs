@@ -1347,6 +1347,10 @@ mod tests {
         assert!(row.status.runnable());
         let text = render_probe(&mock_mac(16.0, 11.5), &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
         assert!(text.contains("Nemotron-3-Diarization"));
+        let marked = |name: &str| text.lines().any(|l| l.contains(name) && l.contains("diariser only"));
+        assert!(marked("Nemotron-3-Diarization"), "diariser row must say it only diarises:\n{text}");
+        assert!(!marked("Cohere Transcribe 2.0"), "a transcribing row must not carry the marker");
+        assert!(text.contains("Cohere Transcribe 2.0"));
 
         let mut host = mock_mac(32.0, 23.0);
         host.matched_target_id = Some("intel-arc");
