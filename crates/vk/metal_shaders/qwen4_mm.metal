@@ -744,6 +744,7 @@ inline void load_x_tile(
     uint N,
     uint K,
     device const void* x_raw,
+    device const float* x_sa,
     threadgroup half2* sh_b
 ) {
     if (BK == 64u) {
@@ -757,11 +758,21 @@ inline void load_x_tile(
             if (tok >= N || k_cur >= K) {
                 sh_b[dst + 0u] = half2(0.0h); sh_b[dst + 1u] = half2(0.0h);
                 sh_b[dst + 2u] = half2(0.0h); sh_b[dst + 3u] = half2(0.0h);
-            } else if (X_F16 != 0u) {
+            } else if (X_F16 == 1u) {
                 device const uint* xu = static_cast<device const uint*>(x_raw);
                 uint4 u4 = *reinterpret_cast<device const uint4*>(xu + ((tok * K + k_cur) >> 1u));
                 sh_b[dst + 0u] = as_type<half2>(u4.x); sh_b[dst + 1u] = as_type<half2>(u4.y);
                 sh_b[dst + 2u] = as_type<half2>(u4.z); sh_b[dst + 3u] = as_type<half2>(u4.w);
+            } else if (X_F16 == 2u) {
+                device const int* xi = static_cast<device const int*>(x_raw);
+                uint off = tok * K + k_cur;
+                int2 q2 = *reinterpret_cast<device const int2*>(xi + (off >> 2u));
+                char4 c0 = as_type<char4>(q2.x), c1 = as_type<char4>(q2.y);
+                half sc = half(x_sa[tok * (K >> 5u) + (k_cur >> 5u)]);
+                sh_b[dst + 0u] = half2(half(c0.x), half(c0.y)) * sc;
+                sh_b[dst + 1u] = half2(half(c0.z), half(c0.w)) * sc;
+                sh_b[dst + 2u] = half2(half(c1.x), half(c1.y)) * sc;
+                sh_b[dst + 3u] = half2(half(c1.z), half(c1.w)) * sc;
             } else {
                 device const float* xf = static_cast<device const float*>(x_raw);
                 uint off = tok * K + k_cur;
@@ -790,7 +801,7 @@ inline void load_x_tile(
             sh_b[dst + 3u] = half2(0.0h);
             continue;
         }
-        if (X_F16 != 0u) {
+        if (X_F16 == 1u) {
             device const uint* xu = static_cast<device const uint*>(x_raw);
             uint off = ((tok * K + k_cur) >> 1u) + sub * 4u;
             uint4 u4 = *reinterpret_cast<device const uint4*>(xu + off);
@@ -798,6 +809,16 @@ inline void load_x_tile(
             sh_b[dst + 1u] = as_type<half2>(u4.y);
             sh_b[dst + 2u] = as_type<half2>(u4.z);
             sh_b[dst + 3u] = as_type<half2>(u4.w);
+        } else if (X_F16 == 2u) {
+            device const int* xi = static_cast<device const int*>(x_raw);
+            uint off = tok * K + k_cur + sub * 8u;
+            int2 q2 = *reinterpret_cast<device const int2*>(xi + (off >> 2u));
+            char4 c0 = as_type<char4>(q2.x), c1 = as_type<char4>(q2.y);
+            half sc = half(x_sa[tok * (K >> 5u) + ((k_cur + sub * 8u) >> 5u)]);
+            sh_b[dst + 0u] = half2(half(c0.x), half(c0.y)) * sc;
+            sh_b[dst + 1u] = half2(half(c0.z), half(c0.w)) * sc;
+            sh_b[dst + 2u] = half2(half(c1.x), half(c1.y)) * sc;
+            sh_b[dst + 3u] = half2(half(c1.z), half(c1.w)) * sc;
         } else {
             device const float* xf = static_cast<device const float*>(x_raw);
             uint off = tok * K + k_cur + sub * 8u;
@@ -826,6 +847,7 @@ kernel void main0(
     device uint*  yu = static_cast<device uint*>(y_raw);
     device const uint*  aux_in_u = static_cast<device const uint*>(aux_in_raw);
     device const float* aux_in_f = static_cast<device const float*>(aux_in_raw);
+    device const float* x_sa_f   = reinterpret_cast<device const float*>(aux_out);
 
 #if SPEC_3 == 4u && SPEC_4 <= 16u && SPEC_2 != 2u && SPEC_0 != 7u
     // Superblock-coalesced (`256`-weight = 128B cache line per 32-lane simdgroup!) `N = 1..BN` (`BN=4` -> 2.0 KiB SLM, 15 WGs/core!) GEMV!
@@ -958,7 +980,7 @@ kernel void main0(
         uint total_rows = (s + 1u) * n_embd;
         for (uint k0 = k_start; k0 < k_end; k0 += BK) {
             load_w_tile(tid, lane, s_r_base, k0, total_rows, pc.K, codes, params, aux_in_f, sh_a);
-            load_x_tile(tid, n_base, k0, pc.N, pc.K, x_raw, sh_b);
+            load_x_tile(tid, n_base, k0, pc.N, pc.K, x_raw, x_sa_f, sh_b);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
@@ -1054,7 +1076,7 @@ kernel void main0(
     }
     for (uint k0 = k_start; k0 < k_end; k0 += BK) {
         load_w_tile(tid, lane, r_base, k0, pc.M, pc.K, codes, params, aux_in_f, sh_a);
-        load_x_tile(tid, n_base, k0, pc.N, pc.K, x_raw, sh_b);
+        load_x_tile(tid, n_base, k0, pc.N, pc.K, x_raw, x_sa_f, sh_b);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
             sh_ah + m_off * STRIDE_H, dextents<int32_t, 2>(int(BK), int(SUB_M)), array<int32_t, 2>{1, int(STRIDE_H)}
@@ -1100,7 +1122,7 @@ kernel void main0(
     }
     for (uint k0 = k_start; k0 < k_end; k0 += BK) {
         load_w_tile(tid, lane, r_base, k0, pc.M, pc.K, codes, params, aux_in_f, sh_a);
-        load_x_tile(tid, n_base, k0, pc.N, pc.K, x_raw, sh_b);
+        load_x_tile(tid, n_base, k0, pc.N, pc.K, x_raw, x_sa_f, sh_b);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
@@ -1184,7 +1206,7 @@ kernel void main0(
     // software-pipelined register prefetch for `BK = 64` (`BM = 32, BN = 8/16`): overlaps global DRAM loads of `k_next` with 8 K-steps of `simdgroup_multiply_accumulate`!
     if (k_start < k_end) {
         load_w_tile(tid, lane, r_base, k_start, pc.M, pc.K, codes, params, aux_in_f, sh_a);
-        load_x_tile(tid, n_base, k_start, pc.N, pc.K, x_raw, sh_b);
+        load_x_tile(tid, n_base, k_start, pc.N, pc.K, x_raw, x_sa_f, sh_b);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         uint sub4  = tid & 3u;
@@ -1390,7 +1412,7 @@ kernel void main0(
 #else
     for (uint k0 = k_start; k0 < k_end; k0 += BK) {
         load_w_tile(tid, lane, r_base, k0, pc.M, pc.K, codes, params, aux_in_f, sh_a);
-        load_x_tile(tid, n_base, k0, pc.N, pc.K, x_raw, sh_b);
+        load_x_tile(tid, n_base, k0, pc.N, pc.K, x_raw, x_sa_f, sh_b);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll

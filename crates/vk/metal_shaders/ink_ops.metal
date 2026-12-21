@@ -991,12 +991,13 @@ kernel void main0(
         if (warp != 0u) { return; }
         uint tok_m = wg_id.y;
         uint n = pc.a0;
+        uint idx_off = pc.a1;
         uint base = tok_m * n;
         float best = -3.4e38;
         uint bi = 0xFFFFFFFFu;
         for (uint i = lane; i < n; i += 32u) {
             float v = b0f[base + i];
-            uint idx = b3u[base + i];
+            uint idx = b3u[idx_off + base + i];
             if (v > best || (v == best && idx < bi)) { best = v; bi = idx; }
         }
         float gm = warp_max(best);

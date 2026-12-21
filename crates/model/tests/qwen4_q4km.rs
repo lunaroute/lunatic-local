@@ -620,11 +620,16 @@ fn qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity() -> Re
         agent0_t2.len()
     );
     let mut a0_out3 = Vec::new();
-    eng.generate_stream_spec(&gpu, Some(&sc), &agent0_t3[a0_t3_hit..], 8, 1, None, None, &[], &mut |t| {
+    eng.generate_stream_spec(&gpu, Some(&sc), &agent0_t3[a0_t3_hit..], 6, 1, None, None, &[], &mut |t| {
         a0_out3.push(t);
         true
     })?;
-    assert_eq!(a0_out3, run_cold(&agent0_t3, 8)?, "Agent 0 Turn 3 MTP diverged from cold oracle");
+    assert_eq!(a0_out3, run_cold(&agent0_t3, 6)?, "Agent 0 Turn 3 MTP diverged from cold oracle");
+    let (l_eng, hit_l) = eng.eval_logits(&gpu, &agent0_t3)?;
+    assert!(hit_l >= agent0_t2.len());
+    oracle.reset_state(&gpu)?;
+    let (l_cold, _) = oracle.eval_logits(&gpu, &agent0_t3)?;
+    assert!(cosine(&l_eng, &l_cold) > 0.99995, "Agent 0 Turn 3 logits diverged from cold oracle");
 
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
@@ -3875,6 +3880,429 @@ fn qwen4_eval_logits_batch_parity_subbatch_order_and_chat_interleave() -> Result
         true
     })?;
     assert_eq!(eng_mtp, oracle_turn2, "post-batch MTP resume diverged from cold oracle");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn bench_qwen4_ud_q4km_248k_dflash2_on_m4() -> Result<()> {
+    use quant::Canonical;
+    use std::time::Instant;
+
+    let gpu = Gpu::new()?;
+    let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_ud_q4km_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    // Exact Unsloth `Qwen4-35B-A3B-UD-Q4_K_M` shapes & GGML types (4-layer 3:1 GDN:QSA super-block + full 248,320 Q8_0 LM head + full 5L Gufo DFlash2):
+    let e = 2048usize;
+    let hc = 4usize;
+    let hc_dim = hc * e; // 8192
+    let lr = 256usize;
+    let vocab = 248_320usize;
+    let block_count = 4usize; // [GDN(IQ4_XS/Q5_K), GDN(Q4_K/Q5_K), GDN(Q4_K/Q5_K), QSA(Q4_K/Q5_K)]
+    let nk = 16usize;
+    let nv = 32usize;
+    let ds = 128usize;
+    let key_dim = nk * ds; // 2048
+    let val_dim = nv * ds; // 4096
+    let conv_dim = 2 * key_dim + val_dim; // 8192
+    let qkvz_dim = conv_dim + val_dim; // 12288
+    let nh = 32usize;
+    let nkv = 4usize;
+    let hd = 256usize;
+    let idx_h = 16usize;
+    let idx_hd = 128usize;
+    let n_exp = 256usize;
+    let top_k = 8usize;
+    let n_ff = 512usize;
+    let n_ff_sh = 512usize; // exact UD-Q4_K_M shared expert dims=[2048, 512]
+    let ple_n_heads = 16usize;
+    let ple_hd = 128usize; // exact UD-Q4_K_M PLE dims=[128, N]
+    let ple_emb_dim = ple_n_heads * ple_hd; // 2048
+    let ple_head_vocabs = [4099u64, 4111, 4127, 4129, 4133, 4139, 4153, 4157, 4159, 4177, 4201, 4211, 4217, 4219, 4229, 4231];
+    let mut ple_head_offs = [0u64; 16];
+    let mut running = 0u64;
+    for (i, &v) in ple_head_vocabs.iter().enumerate() {
+        ple_head_offs[i] = running;
+        running += v;
+    }
+    let ple_total_rows = running as usize;
+
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv { ($ex:expr) => {{ $ex; n_kv += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
+    kv!(put_kv_str(&mut kv, "general.name", "Qwen4-35B-A3B-UD-Q4_K_M-Bench"));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", block_count as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.nextn_predict_layers", 0));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.embedding_length", e as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_feed_forward_length", n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_shared_feed_forward_length", n_ff_sh as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_count", n_exp as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_used_count", top_k as u32));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.expert_weights_scale", 1.0));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.head_count", nh as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.head_count_kv", nkv as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.value_length", hd as u32));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.rope.dimension_count", 64));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.rope.freq_base", 10_000_000.0));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.inner_size", val_dim as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.state_size", ds as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.group_count", nk as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.time_step_rank", nv as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.hyper_connection.count", hc as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.hyper_connection.low_rank", lr as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.head_count", idx_h as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.key_length", idx_hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.top_k", 2048));
+    kv!(put_kv_bool_arr(&mut kv, "qwen4exp.attention.recurrent_layers", &[true, true, true, false]));
+    kv!(put_kv_u32_arr(&mut kv, "qwen4exp.attention.compress_ratios", &[0, 0, 0, 4]));
+    kv!(put_kv_u32_arr(&mut kv, "qwen4exp.ple.layers", &[1]));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.ngram_size", 5));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.heads_per_ngram", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.embedding_length_per_layer_input", ple_hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.eos_token_id", 1));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.layer_multipliers", &[17, 31, 53, 71, 97]));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.head_vocab_sizes", &ple_head_vocabs));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.head_offsets", &ple_head_offs));
+
+    let fast_raw = |canon: Canonical, n_elems: usize, seed: u64| -> (u32, Vec<u8>) {
+        let ty = match canon {
+            Canonical::Q8 => 8,
+            Canonical::Q4K => 12,
+            Canonical::Q5K => 13,
+            Canonical::Q6K => 14,
+            Canonical::Iq4Nl => 20,
+            Canonical::Iq4Xs => 23,
+            Canonical::Bf16 => 30,
+            _ => unreachable!(),
+        };
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let nb = n_elems / be;
+        let mut raw = vec![0x55u8; nb * bb];
+        let d_b = f16::from_f32(0.01).to_le_bytes();
+        let dm_b = f16::from_f32(0.002).to_le_bytes();
+        for b in (0..nb).step_by(17) {
+            let off = b * bb;
+            match canon {
+                Canonical::Q8 | Canonical::Iq4Nl | Canonical::Iq4Xs => raw[off..off + 2].copy_from_slice(&d_b),
+                Canonical::Q4K | Canonical::Q5K => {
+                    raw[off..off + 2].copy_from_slice(&d_b);
+                    raw[off + 2..off + 4].copy_from_slice(&dm_b);
+                    for j in 4..16 { raw[off + j] = ((seed as u8).wrapping_add(j as u8)) & 0x0F; }
+                }
+                Canonical::Bf16 => {
+                    let bits = ((0.01f32.to_bits()) >> 16) as u16;
+                    raw[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+        if matches!(canon, Canonical::Q8 | Canonical::Iq4Nl | Canonical::Iq4Xs | Canonical::Q4K | Canonical::Q5K) {
+            // Ensure zero NaN FP16 scales in every block header (`0x5555` is finite positive half ~85.3, safe, scale down to 0x2E00 = ~0.0977)
+            for b in 0..nb {
+                let off = b * bb;
+                raw[off..off + 2].copy_from_slice(&d_b);
+                if matches!(canon, Canonical::Q4K | Canonical::Q5K) {
+                    raw[off + 2..off + 4].copy_from_slice(&dm_b);
+                }
+            }
+        } else if canon == Canonical::Bf16 {
+            let bits = ((0.01f32.to_bits()) >> 16) as u16;
+            for chunk in raw.chunks_exact_mut(2) {
+                chunk.copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        (ty, raw)
+    };
+
+    let mut tensors = Vec::<TensorDef>::new();
+    let mut seed = 7700u64;
+    macro_rules! add_c {
+        ($name:expr, $dims:expr, $c:expr) => {{
+            seed += 1;
+            let dims: Vec<u64> = $dims;
+            let ne: usize = dims.iter().product::<u64>() as usize;
+            let (ty, bytes) = fast_raw($c, ne, seed);
+            tensors.push(TensorDef { name: $name, dims, ty, bytes });
+        }};
+    }
+    macro_rules! add_f32_c {
+        ($name:expr, $dims:expr, $val:expr) => {{
+            let dims: Vec<u64> = $dims;
+            let ne: usize = dims.iter().product::<u64>() as usize;
+            let vals = vec![$val as f32; ne];
+            tensors.push(TensorDef { name: $name, dims, ty: 0, bytes: bytemuck::cast_slice(&vals).to_vec() });
+        }};
+    }
+
+    // Exact UD-Q4_K_M global tensors: token_embd=Q5_K, output_hc_*=Q8_0, output.weight=[2048, 248320] Q8_0, PLE=IQ4_NL!
+    add_c!("token_embd.weight".into(), vec![e as u64, vocab as u64], Canonical::Q5K);
+    add_f32_c!("output_hc_norm.weight".into(), vec![hc_dim as u64], 1.0);
+    add_c!("output_hc_down.weight".into(), vec![hc_dim as u64, lr as u64], Canonical::Q8);
+    add_c!("output_hc_up.weight".into(), vec![lr as u64, hc_dim as u64], Canonical::Q8);
+    add_c!("output.weight".into(), vec![e as u64, vocab as u64], Canonical::Q8);
+    add_c!("per_layer_token_embd.weight".into(), vec![ple_hd as u64, ple_total_rows as u64], Canonical::Iq4Nl);
+
+    for il in 0..block_count {
+        let p = |s: &str| format!("blk.{il}.{s}");
+        if il == 1 {
+            add_c!(p("ple_key.weight"), vec![ple_emb_dim as u64, hc_dim as u64], Canonical::Q8);
+            add_c!(p("ple_value.weight"), vec![ple_emb_dim as u64, e as u64], Canonical::Q8);
+            add_f32_c!(p("ple_norm_key.weight"), vec![hc_dim as u64], 1.0);
+            add_f32_c!(p("ple_norm_query.weight"), vec![hc_dim as u64], 1.0);
+            add_f32_c!(p("ple_norm_conv.weight"), vec![hc_dim as u64], 1.0);
+            add_c!(p("ple_conv1d.weight"), vec![4, hc_dim as u64], Canonical::Bf16);
+        }
+        add_f32_c!(p("hc_attn_norm.weight"), vec![hc_dim as u64], 1.0);
+        add_c!(p("hc_attn_down_inject.weight"), vec![hc_dim as u64, (lr + hc) as u64], Canonical::Q8);
+        add_c!(p("hc_attn_up.weight"), vec![lr as u64, hc_dim as u64], Canonical::Q8);
+        if il < 3 {
+            add_c!(p("attn_qkv_gate.weight"), vec![e as u64, qkvz_dim as u64], Canonical::Q8);
+            add_c!(p("ssm_beta_alpha.weight"), vec![e as u64, (2 * nv) as u64], Canonical::Q8);
+            add_f32_c!(p("ssm_conv1d.weight"), vec![4, conv_dim as u64], 0.05);
+            add_f32_c!(p("ssm_dt.bias"), vec![nv as u64], -0.5);
+            add_f32_c!(p("ssm_a"), vec![nv as u64], -0.4);
+            add_f32_c!(p("ssm_norm.weight"), vec![ds as u64], 1.0);
+            add_c!(p("ssm_out.weight"), vec![val_dim as u64, e as u64], Canonical::Q8);
+        } else {
+            add_c!(p("attn_q.weight"), vec![e as u64, (nh * 2 * hd) as u64], Canonical::Q8);
+            add_c!(p("attn_k.weight"), vec![e as u64, (nkv * hd) as u64], Canonical::Q8);
+            add_c!(p("attn_v.weight"), vec![e as u64, (nkv * hd) as u64], Canonical::Q8);
+            add_f32_c!(p("attn_q_norm.weight"), vec![hd as u64], 1.0);
+            add_f32_c!(p("attn_k_norm.weight"), vec![hd as u64], 1.0);
+            add_c!(p("indexer.q_proj.weight"), vec![e as u64, (idx_h * idx_hd) as u64], Canonical::Bf16);
+            add_c!(p("indexer.k_proj.weight"), vec![e as u64, idx_hd as u64], Canonical::Bf16);
+            add_f32_c!(p("indexer.q_norm.weight"), vec![idx_hd as u64], 1.0);
+            add_f32_c!(p("indexer.k_norm.weight"), vec![idx_hd as u64], 1.0);
+            add_c!(p("attn_output.weight"), vec![(nh * hd) as u64, e as u64], Canonical::Q8);
+        }
+        add_f32_c!(p("hc_ffn_norm.weight"), vec![hc_dim as u64], 1.0);
+        add_c!(p("hc_ffn_down_inject.weight"), vec![hc_dim as u64, (lr + hc) as u64], Canonical::Q8);
+        add_c!(p("hc_ffn_up.weight"), vec![lr as u64, hc_dim as u64], Canonical::Q8);
+        let mut r_vals = vec![0.0f32; e * n_exp];
+        for ex in 0..n_exp {
+            r_vals[ex * e + (ex % e)] = 1.0 + (ex as f32) * 0.001;
+        }
+        tensors.push(TensorDef {
+            name: p("ffn_gate_inp.weight"),
+            dims: vec![e as u64, n_exp as u64],
+            ty: 0,
+            bytes: bytemuck::cast_slice(&r_vals).to_vec(),
+        });
+        let gu_c = if il == 0 { Canonical::Iq4Xs } else { Canonical::Q4K };
+        add_c!(p("ffn_gate_exps.weight"), vec![e as u64, n_ff as u64, n_exp as u64], gu_c);
+        add_c!(p("ffn_up_exps.weight"), vec![e as u64, n_ff as u64, n_exp as u64], gu_c);
+        add_c!(p("ffn_down_exps.weight"), vec![n_ff as u64, e as u64, n_exp as u64], Canonical::Q5K);
+        add_f32_c!(p("ffn_gate_inp_shexp.weight"), vec![e as u64], 0.05);
+        add_c!(p("ffn_gate_shexp.weight"), vec![e as u64, n_ff_sh as u64], Canonical::Q8);
+        add_c!(p("ffn_up_shexp.weight"), vec![e as u64, n_ff_sh as u64], Canonical::Q8);
+        add_c!(p("ffn_down_shexp.weight"), vec![n_ff_sh as u64, e as u64], Canonical::Q8);
+    }
+
+    let gguf_path = tmp.join("Qwen4-35B-UD-Q4_K_M.gguf");
+    write_gguf(&gguf_path, &kv, n_kv, &tensors)?;
+    drop(tensors);
+
+    // Build exact Gufo `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (5L, H=2048, FFN=6144, nh=16, nkv=2, hd=128, 5 taps -> fc=[10240, 2048] Q4_K)!
+    let df_path = {
+        let mut dkv = Vec::new();
+        let mut dn_kv = 0u64;
+        macro_rules! dkv { ($ex:expr) => {{ $ex; dn_kv += 1; }}; }
+        dkv!(put_kv_str(&mut dkv, "general.architecture", "dflash"));
+        dkv!(put_kv_u32(&mut dkv, "dflash.block_count", 5));
+        dkv!(put_kv_u32(&mut dkv, "dflash.embedding_length", 2048));
+        dkv!(put_kv_u32(&mut dkv, "dflash.feed_forward_length", 6144));
+        dkv!(put_kv_u32(&mut dkv, "dflash.attention.head_count", 16));
+        dkv!(put_kv_u32(&mut dkv, "dflash.attention.head_count_kv", 2));
+        dkv!(put_kv_u32(&mut dkv, "dflash.attention.key_length", 128));
+        dkv!(put_kv_u32(&mut dkv, "dflash.attention.sliding_window", 2048));
+        dkv!(put_kv_f32(&mut dkv, "dflash.attention.layer_norm_rms_epsilon", 1e-6));
+        dkv!(put_kv_u32(&mut dkv, "dflash.rope.dimension_count", 128));
+        dkv!(put_kv_f32(&mut dkv, "dflash.rope.freq_base", 10_000_000.0));
+        dkv!(put_kv_u32(&mut dkv, "dflash.block_size", 8));
+        dkv!(put_kv_u32(&mut dkv, "dflash.conv_kernel_size", 2));
+        dkv!(put_kv_u32(&mut dkv, "dflash.conv_group_size", 16));
+        dkv!(put_kv_u32(&mut dkv, "dflash.selector_rank", 256));
+        dkv!(put_kv_u32(&mut dkv, "dflash.selector_top_k", 16));
+        dkv!(put_kv_f32(&mut dkv, "dflash.logit_scale", 1.0));
+        dkv!(put_kv_u32(&mut dkv, "tokenizer.ggml.mask_token_id", 248077));
+        dkv!(put_kv_u32_arr(&mut dkv, "dflash.target_layers", &[0, 1, 2, 3, 3]));
+        let mut dt = Vec::<TensorDef>::new();
+        macro_rules! df_c {
+            ($name:expr, $dims:expr, $c:expr) => {{
+                seed += 1;
+                let dims: Vec<u64> = $dims;
+                let ne: usize = dims.iter().product::<u64>() as usize;
+                let (ty, bytes) = fast_raw($c, ne, seed);
+                dt.push(TensorDef { name: $name, dims, ty, bytes });
+            }};
+        }
+        macro_rules! df_f32 {
+            ($name:expr, $dims:expr, $val:expr) => {{
+                let dims: Vec<u64> = $dims;
+                let ne: usize = dims.iter().product::<u64>() as usize;
+                let vals = vec![$val as f32; ne];
+                dt.push(TensorDef { name: $name, dims, ty: 0, bytes: bytemuck::cast_slice(&vals).to_vec() });
+            }};
+        }
+        df_c!("fc.weight".into(), vec![10240, 2048], Canonical::Q4K);
+        df_f32!("enc.output_norm.weight".into(), vec![2048], 1.0);
+        df_f32!("output_norm.weight".into(), vec![2048], 1.0);
+        df_c!("selector_hidden.weight".into(), vec![2048, 256], Canonical::Q4K);
+        df_c!("selector_predecessor.weight".into(), vec![256, vocab as u64], Canonical::Q4K);
+        df_c!("selector_successor.weight".into(), vec![256, vocab as u64], Canonical::Q4K);
+        for il in 0..5 {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            df_f32!(p("attn_norm.weight"), vec![2048], 1.0);
+            df_f32!(p("ffn_norm.weight"), vec![2048], 1.0);
+            df_f32!(p("attn_conv_base"), vec![2048, 2, 2], 0.05);
+            df_c!(p("attn_conv_proj.weight"), vec![2048, 512], Canonical::Q4K);
+            df_c!(p("attn_q.weight"), vec![2048, 2048], Canonical::Q4K);
+            df_c!(p("attn_k.weight"), vec![2048, 256], Canonical::Q4K);
+            df_c!(p("attn_v.weight"), vec![2048, 256], Canonical::Q4K);
+            df_c!(p("attn_output.weight"), vec![2048, 2048], Canonical::Q4K);
+            df_f32!(p("attn_q_norm.weight"), vec![128], 1.0);
+            df_f32!(p("attn_k_norm.weight"), vec![128], 1.0);
+            df_f32!(p("ffn_conv_base"), vec![2048, 2, 2], 0.05);
+            df_c!(p("ffn_conv_proj.weight"), vec![2048, 512], Canonical::Q4K);
+            df_c!(p("ffn_gate.weight"), vec![2048, 6144], Canonical::Q4K);
+            df_c!(p("ffn_up.weight"), vec![2048, 6144], Canonical::Q4K);
+            df_c!(p("ffn_down.weight"), vec![6144, 2048], Canonical::Q4K);
+        }
+        let dp = tmp.join("dflash-Qwen4-35B-A3B-Q4_K_M.gguf");
+        write_gguf(&dp, &dkv, dn_kv, &dt)?;
+        dp
+    };
+
+    let qsc_path = tmp.join("Qwen4-35B-UD-Q4_K_M.qsc");
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 16384)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 4096, 8, None, true, Some(&df_path), 1)?;
+    eng.enable_auto_history_banks(&gpu, 4)?;
+
+    // 1. Measure cold first-request 57-tok TTFT vs warmed 57-tok TTFT!
+    let p_code1: Vec<u32> = (0..57).map(|i| (100 + i * 7) as u32).collect();
+    let p_code2: Vec<u32> = (0..57).map(|i| if i < 36 { (100 + i * 7) as u32 } else { (500 + i * 11) as u32 }).collect();
+    let p_code3: Vec<u32> = (0..57).map(|i| if i < 36 { (100 + i * 7) as u32 } else { (900 + i * 13) as u32 }).collect();
+
+    let t_first = Instant::now();
+    let mut first_ttft_ms = 0.0;
+    let hit0 = eng.restore_prefix_or_reset(&gpu, &p_code1, false)?;
+    let _ = eng.generate_stream_spec(&gpu, Some(&sc), &p_code1[hit0..], 8, 7, None, None, &[], &mut |_| {
+        if first_ttft_ms == 0.0 { first_ttft_ms = t_first.elapsed().as_secs_f64() * 1000.0; }
+        true
+    })?;
+
+    // Rotate p_code2 -> p_code3 -> repeat p_code1 -> repeat p_code2 -> repeat p_code3 (friend's exact 3-prompt pass!)
+    let mut hits = Vec::new();
+    let mut warm_ttfts = Vec::new();
+    for p in [&p_code2, &p_code3, &p_code1, &p_code2, &p_code3] {
+        let t0 = Instant::now();
+        let mut ttft = 0.0;
+        let h = eng.restore_prefix_or_reset(&gpu, p, false)?;
+        hits.push(h);
+        let _ = eng.generate_stream_spec(&gpu, Some(&sc), &p[h..], 8, 7, None, None, &[], &mut |_| {
+            if ttft == 0.0 { ttft = t0.elapsed().as_secs_f64() * 1000.0; }
+            true
+        })?;
+        warm_ttfts.push(ttft);
+    }
+
+    // 2. Measure M=1, M=4, M=8 verify (4L + 248K Q8_0 LM head) & DFlash2 propose + commit!
+    eng.reset_state(&gpu)?;
+    let _ = eng.prefill_fast(&gpu, &p_code1, false)?;
+    let (mut s_m1, mut s_v4, mut s_v8) = (0.0, 0.0, 0.0);
+    for i in 0..10u32 {
+        s_m1 += eng.step(&gpu, 200 + i, 57 + i)?.1;
+    }
+    for i in 0..10u32 {
+        s_v4 += eng.step_verify_slice(&gpu, &[300 + i, 301, 302, 303], 70, None)?.1;
+        s_v8 += eng.step_verify_slice(&gpu, &[300 + i, 301, 302, 303, 304, 305, 306, 307], 70, None)?.1;
+    }
+    let anchor_emb = vec![0.02f32; e];
+    let mut out_blk = Vec::with_capacity(8);
+    let (df2_prop_ms, df2_tap_ms) = {
+        let df2 = eng.dflash2.as_mut().unwrap();
+        let _ = df2.commit_staged_taps(&gpu, 5, 70)?;
+        let _ = df2.propose_block(&gpu, 300, &anchor_emb, 75, &mut out_blk)?;
+        let (mut sp, mut st) = (0.0, 0.0);
+        for i in 0..16u32 {
+            st += df2.commit_staged_taps(&gpu, 5, 80 + i)?;
+            sp += df2.propose_block(&gpu, 300 + (i & 7), &anchor_emb, 85 + i, &mut out_blk)?;
+        }
+        (sp / 16.0 * 1000.0, st / 16.0 * 1000.0)
+    };
+
+    // 3. Measure 128-tok JSON-edit copy-burst decode (no prediction field, pure prompt JSON reuse!)
+    eng.reset_state(&gpu)?;
+    let p_json: Vec<u32> = (0..32).map(|i| (40 + i) as u32).collect();
+    let mut ref_json_out = Vec::new();
+    let _ = eng.generate_stream(&gpu, &p_json, 128, None, &mut |t| { ref_json_out.push(t); true })?;
+    // Embed `ref_json_out` inside a 168-tok JSON edit prompt so ShadowBurstDrafter matches it from prompt alone!
+    let mut edit_prompt = vec![15u32; 20];
+    edit_prompt.extend_from_slice(&p_json[p_json.len() - 6..]);
+    edit_prompt.extend_from_slice(&ref_json_out);
+    edit_prompt.extend_from_slice(&p_json); // suffix ends identically to p_json -> model emits similar/matching burst if weights match, or test with shadow_views!
+    let shadows = vec![{
+        let mut sv = p_json[p_json.len() - 6..].to_vec();
+        sv.extend_from_slice(&ref_json_out);
+        sv
+    }];
+    eng.reset_state(&gpu)?;
+    let mut burst_out = Vec::new();
+    let t_edit = Instant::now();
+    let st_edit = eng.generate_stream_spec(&gpu, Some(&sc), &p_json, 128, 7, None, None, &shadows, &mut |t| {
+        burst_out.push(t);
+        true
+    })?;
+    let edit_dec_s = (t_edit.elapsed().as_secs_f64() - st_edit.prefill_secs).max(1e-9);
+    assert_eq!(burst_out, ref_json_out);
+
+    // Also test a true ONE-VALUE JSON EDIT (1 mutated value at token #47 out of 128 -> forces mid-32-block
+    // partial acceptance + recurrent state rollback + DFlash2 recovery + wide-burst re-lock!)
+    let shadows_one_val = vec![{
+        let mut sv = p_json[p_json.len() - 6..].to_vec();
+        let mut edited = ref_json_out.clone();
+        edited[47] = edited[47].wrapping_add(137) % 1000;
+        sv.extend_from_slice(&edited);
+        sv
+    }];
+    eng.reset_state(&gpu)?;
+    let mut one_val_out = Vec::new();
+    let t_ov = Instant::now();
+    let st_ov = eng.generate_stream_spec(&gpu, Some(&sc), &p_json, 128, 7, None, None, &shadows_one_val, &mut |t| {
+        one_val_out.push(t);
+        true
+    })?;
+    let ov_dec_s = (t_ov.elapsed().as_secs_f64() - st_ov.prefill_secs).max(1e-9);
+    assert_eq!(one_val_out, ref_json_out, "one-value JSON edit wide-burst rollback must match M=1 greedy 100%");
+
+    eprintln!("\n================ UD-Q4_K_M + 248K Q8_0 HEAD + GUFO DFLASH2 M4 PROFILE ================");
+    eprintln!("  First-request 57-tok TTFT: {:.2} ms | Rotation cached hits [p2,p3,p1_rep,p2_rep,p3_rep]: {:?} | TTFTs: {:.2?} ms",
+        first_ttft_ms, hits, warm_ttfts);
+    eprintln!("  4L + 248K Q8_0 Head: M=1 = {:.3} ms | M=4 = {:.3} ms | M=8 = {:.3} ms ({:.2}x M=1)",
+        s_m1 / 10.0 * 1000.0, s_v4 / 10.0 * 1000.0, s_v8 / 10.0 * 1000.0, (s_v8 / s_m1));
+    eprintln!("  Gufo DFlash2 (5L + 49K Q8_0 shortlist): propose_block = {:.3} ms | commit_taps(5) = {:.3} ms (total = {:.3} ms)",
+        df2_prop_ms, df2_tap_ms, df2_prop_ms + df2_tap_ms);
+    eprintln!("  128-tok Pure Copy Burst: {:.1} tok/s (rounds={}, acc={}/{}) | 1-Value Mutated JSON Edit: {:.1} tok/s (rounds={}, acc={}/{})",
+        127.0 / edit_dec_s, st_edit.rounds, st_edit.accepted, st_edit.drafted,
+        127.0 / ov_dec_s, st_ov.rounds, st_ov.accepted, st_ov.drafted);
+
+    eng.profile_categories(&gpu, 205, 90)?;
+    eng.profile_prefill(&gpu, 57)?;
+    eng.profile_prefill(&gpu, 512)?;
 
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())

@@ -704,6 +704,38 @@ pub struct PcQ4Mm {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_mm_q8(
+    gpu: &Gpu,
+    fmt: u32,
+    out_mode: u32,
+    bm: u32,
+    bn: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    y: &Buf,
+    aux_in: &Buf,
+    sa: &Buf,
+) -> Result<Pipe> {
+    anyhow::ensure!(cfg!(target_os = "macos") && out_mode != 2, "pipe_q4_mm_q8 requires macOS Metal and out_mode != 2");
+    let wg = match (bm, bn) {
+        (128, 256) | (64, 256) => 1024u32,
+        (128, 128) => 512u32,
+        (64, 128) | (128, 64) => 256u32,
+        _ => 128u32,
+    };
+    let sg_m = if bm == 128 || (bm == 64 && (bn == 64 || bn == 256)) { 4u32 } else { 2u32 };
+    gpu.new_pipe_sg(
+        QWEN4_MM_SPV,
+        &[codes, params, q8, y, aux_in, sa],
+        20,
+        wg,
+        &[(0, fmt), (1, 2u32), (2, out_mode), (3, bm), (4, bn), (5, wg), (6, 0u32), (7, sg_m)],
+        16,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_mm(
     gpu: &Gpu,
     fmt: u32,
@@ -1008,6 +1040,28 @@ pub fn pipe_q8_m_opt(
     out: &Buf,
 ) -> Result<Pipe> {
     pipe_q8_m_opt_rows(gpu, m, one_row, false, codes, params, q8, sa, out)
+}
+
+/// Hardware-Matrix (`simdgroup_matrix` on M1–M4, `matmul2d` NAX on M5+) batched `Q8_0` kernel
+/// (`BM = 64` rows/WG, `WG = 128`, `SPEC_3 = 1`; `gx = rows.div_ceil(64)`) for `m in 1..=8` on macOS Metal.
+pub fn pipe_q8_m_mma(
+    gpu: &Gpu,
+    m: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    anyhow::ensure!(cfg!(target_os = "macos") && (1..=8).contains(&m), "pipe_q8_m_mma requires macOS Metal and m in 1..=8");
+    gpu.new_pipe_sg(
+        crate::inkling::GEMV_Q8_SPV,
+        &[codes, params, q8, sa, out],
+        12,
+        128,
+        &[(0, m), (1, 0), (2, 0), (3, 1)],
+        32,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

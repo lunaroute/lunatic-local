@@ -468,9 +468,38 @@ impl Drop for PleActiveGuard {
 ///   (0 syscalls, 0 mutexes, 0 background threads at rest, ~20x faster prefill PLE staging!).
 /// - Fallback (`LUNATIC_PLE_PREAD=1` or if `mmap` fails): 16-worker parallel `pread` pool +
 ///   bounded raw-row cache.
+fn host_physical_ram_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut mem: u64 = 0;
+        let mut sz = std::mem::size_of::<u64>();
+        if libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut mem).cast::<libc::c_void>(),
+            &raw mut sz,
+            std::ptr::null_mut(),
+            0,
+        ) == 0
+            && mem > 0
+        {
+            return mem;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let psize = libc::sysconf(libc::_SC_PAGESIZE);
+        if pages > 0 && psize > 0 {
+            return (pages as u64).saturating_mul(psize as u64);
+        }
+    }
+    0
+}
+
 pub struct PleTable {
     file: std::sync::Arc<File>,
-    mmap: Option<memmap2::Mmap>,
+    mmap: Option<std::sync::Arc<memmap2::Mmap>>,
+    prewarm_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     data_offset: u64,
     row_bytes: usize,
     row_elems: usize,
@@ -505,17 +534,58 @@ impl PleTable {
     }
 
     pub fn open(path: &Path, cache_mib: usize) -> Result<Self> {
-        let force_pread = matches!(
+        Self::open_for_trunk(path, cache_mib, 0)
+    }
+
+    pub fn open_for_trunk(path: &Path, cache_mib: usize, gpu_trunk_bytes: u64) -> Result<Self> {
+        let mode_env = std::env::var("LUNATIC_PLE_MODE").ok();
+        let explicit_mmap = matches!(mode_env.as_deref(), Some("mmap"));
+        let explicit_pread = matches!(
             std::env::var("LUNATIC_PLE_PREAD").ok().as_deref(),
             Some("1" | "true")
-        ) || matches!(
-            std::env::var("LUNATIC_PLE_MODE").ok().as_deref(),
-            Some("pread")
-        );
-        Self::open_with_mode(path, cache_mib, force_pread)
+        ) || matches!(mode_env.as_deref(), Some("pread"));
+        // Dynamic RAM-headroom PLE mode across all Apple Silicon / UMA tiers (16 GiB Base .. 512+ GiB Ultra):
+        // - Tight headroom (`ram_after_gpu < ple_len + 10 GiB`, e.g. 16..36 GiB Base/Pro/Max, or 48 GiB Max with Q5_K_M/Q6_K):
+        //   uncached 32-reader `pread` (`F_NOCACHE`) + 168 MiB (2.1M-row) 2-way cache (`0 B` OS file-cache pressure, zero swap).
+        // - Medium headroom (`ple_len + 10 GiB <= ram_after_gpu < 2*ple_len + 12 GiB`, e.g. 48 GiB Max with 21 GiB Q4_K_M):
+        //   zero-copy demand-paged `mmap` (`MADV_RANDOM`, no background 11 GiB prewarm spike) + `f32` cache.
+        // - Abundant headroom (`ram_after_gpu >= 2*ple_len + 12 GiB`, e.g. 64..512+ GiB Max & Ultra):
+        //   zero-copy `mmap` + 4-thread background `MADV_WILLNEED` full prewarmer + 2 GiB `f32` cache.
+        let host_ram = host_physical_ram_bytes();
+        let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let est_gpu = if gpu_trunk_bytes > 0 {
+            gpu_trunk_bytes.saturating_add(2u64 << 30)
+        } else {
+            12u64 << 30
+        };
+        let ram_after_gpu = host_ram.saturating_sub(est_gpu);
+        let tight_ram = host_ram > 0
+            && file_len >= (4u64 << 30)
+            && ram_after_gpu < file_len.saturating_add(10u64 << 30);
+        let auto_low_ram_pread = !explicit_mmap && tight_ram;
+        let eff_cache_mib = if auto_low_ram_pread {
+            cache_mib.min(168).max(160)
+        } else {
+            cache_mib
+        };
+        Self::open_with_mode_and_trunk(
+            path,
+            eff_cache_mib,
+            explicit_pread || auto_low_ram_pread,
+            gpu_trunk_bytes,
+        )
     }
 
     pub fn open_with_mode(path: &Path, cache_mib: usize, force_pread: bool) -> Result<Self> {
+        Self::open_with_mode_and_trunk(path, cache_mib, force_pread, 0)
+    }
+
+    fn open_with_mode_and_trunk(
+        path: &Path,
+        cache_mib: usize,
+        force_pread: bool,
+        gpu_trunk_bytes: u64,
+    ) -> Result<Self> {
         let (_meta, tensors, data_start) = Gguf::open_header_only(path)?;
         let t = tensors
             .iter()
@@ -550,6 +620,16 @@ impl PleTable {
             #[cfg(target_os = "macos")]
             unsafe {
                 libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
+                let host_ram = host_physical_ram_bytes();
+                let est_gpu = if gpu_trunk_bytes > 0 {
+                    gpu_trunk_bytes.saturating_add(2u64 << 30)
+                } else {
+                    12u64 << 30
+                };
+                let ple_est = n_rows.saturating_mul(row_bytes as u64);
+                if force_pread && host_ram > 0 && host_ram.saturating_sub(est_gpu) < ple_est.saturating_add(10u64 << 30) {
+                    libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+                }
                 let mut sfs: libc::statfs = std::mem::zeroed();
                 if libc::fstatfs(file.as_raw_fd(), &mut sfs) == 0 {
                     let fstype = std::ffi::CStr::from_ptr(sfs.f_fstypename.as_ptr()).to_string_lossy();
@@ -582,12 +662,27 @@ impl PleTable {
         };
 
         if let Some(mmap) = mmap_opt {
+            let mmap = std::sync::Arc::new(mmap);
+            let host_ram = host_physical_ram_bytes();
+            let est_gpu = if gpu_trunk_bytes > 0 {
+                gpu_trunk_bytes.saturating_add(2u64 << 30)
+            } else {
+                0
+            };
+            let ram_after_gpu = host_ram.saturating_sub(est_gpu);
+            let can_prewarm = ple_total_bytes >= (64 << 20)
+                && host_ram >= ple_total_bytes.saturating_mul(4)
+                && ram_after_gpu >= ple_total_bytes.saturating_mul(2).saturating_add(12u64 << 30)
+                && !matches!(
+                    std::env::var("LUNATIC_PLE_PREWARM").ok().as_deref(),
+                    Some("0" | "false")
+                );
             #[cfg(unix)]
             unsafe {
                 let ps = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
                 let aligned_off = (data_offset as usize) & !(ps - 1);
                 let map_len = (mmap.len()).saturating_sub(aligned_off);
-                if map_len > 0 {
+                if map_len > 0 && !can_prewarm {
                     let _ = libc::madvise(
                         mmap.as_ptr().add(aligned_off) as *mut libc::c_void,
                         map_len,
@@ -595,10 +690,62 @@ impl PleTable {
                     );
                 }
             }
+            let prewarm_stop = if can_prewarm {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let n_workers = 4usize;
+                let start_off = (data_offset as usize).min(mmap.len());
+                let total_span = mmap.len().saturating_sub(start_off);
+                let span_per_w = total_span.div_ceil(n_workers);
+                for wi in 0..n_workers {
+                    let w_lo = start_off + wi * span_per_w;
+                    let w_hi = (w_lo + span_per_w).min(mmap.len());
+                    if w_lo >= w_hi {
+                        continue;
+                    }
+                    let mm_c = std::sync::Arc::clone(&mmap);
+                    let st_c = std::sync::Arc::clone(&stop);
+                    let _ = std::thread::Builder::new()
+                        .name(format!("lunatic-ple-warm-{wi}"))
+                        .spawn(move || {
+                            #[cfg(unix)]
+                            let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize };
+                            #[cfg(not(unix))]
+                            let ps = 4096usize;
+                            let bytes: &[u8] = &mm_c;
+                            let mut acc = 0u8;
+                            let win = 32usize << 20;
+                            let mut cur = w_lo & !(ps - 1);
+                            while cur < w_hi && !st_c.load(std::sync::atomic::Ordering::Relaxed) {
+                                let end = (cur + win).min(w_hi);
+                                #[cfg(unix)]
+                                unsafe {
+                                    let _ = libc::madvise(
+                                        bytes.as_ptr().add(cur) as *mut libc::c_void,
+                                        end - cur,
+                                        libc::MADV_WILLNEED,
+                                    );
+                                }
+                                let mut p = cur;
+                                while p < end {
+                                    acc ^= unsafe { std::ptr::read_volatile(bytes.as_ptr().add(p)) };
+                                    p += ps;
+                                }
+                                cur = end;
+                            }
+                            std::hint::black_box(acc);
+                        });
+                }
+                Some(stop)
+            } else {
+                None
+            };
             // Cap hot-row f32 cache at 4 MiB for tiny synthetic test tables (< 64 MiB PLE)
-            // so unit tests allocate almost zero RAM, while real 20.5B tables get `cache_mib`.
+            // so unit tests allocate almost zero RAM, while real 20.5M-row tables get `cache_mib`
+            // (auto-boosted to >= 2 GiB on >= 96 GiB unified-memory hosts like 128 GiB M5 Max!).
             let eff_mib = if ple_total_bytes < (64 << 20) {
                 cache_mib.clamp(1, 4)
+            } else if host_ram >= (96u64 << 30) {
+                cache_mib.max(2048)
             } else {
                 cache_mib.max(16)
             };
@@ -609,6 +756,7 @@ impl PleTable {
             return Ok(Self {
                 file,
                 mmap: Some(mmap),
+                prewarm_stop,
                 data_offset,
                 row_bytes,
                 row_elems,
@@ -628,13 +776,19 @@ impl PleTable {
             });
         }
 
-        // Fallback: Power-of-two direct-mapped raw-row cache + 16-worker `pread` pool.
+        // Fallback: Power-of-two 2-way set-associative raw-row cache (up to 2,097,152 rows in ~160 MiB) + 32-worker `pread` pool.
         let budget = cache_mib.max(1) * (1024 * 1024);
         let slot_cost = row_bytes + 8;
         let raw_slots = (budget / slot_cost).max(1024);
-        let n_slots = (raw_slots.next_power_of_two() >> 1).max(1024);
+        let p2 = raw_slots.next_power_of_two();
+        let n_slots = (if p2 * slot_cost <= budget.saturating_add(budget / 16) {
+            p2
+        } else {
+            p2 >> 1
+        })
+        .max(1024);
 
-        let pool = PreadPool::new(std::sync::Arc::clone(&file), data_offset, row_bytes, 16);
+        let pool = PreadPool::new(std::sync::Arc::clone(&file), data_offset, row_bytes, 32);
 
         // Lightweight Linux NVMe PS0 keepalive thread (only needed on Linux NVMe APST in pread mode).
         let keepalive = if cfg!(target_os = "linux") {
@@ -677,6 +831,7 @@ impl PleTable {
         Ok(Self {
             file,
             mmap: None,
+            prewarm_stop: None,
             data_offset,
             row_bytes,
             row_elems,
@@ -788,7 +943,8 @@ impl PleTable {
                     let base_ptr = mmap.as_ptr();
                     let mlen = mmap.len();
                     let mut prev_page = usize::MAX;
-                    for &r_u32 in rows.iter().step_by(4) {
+                    let step = if rows.len() <= 256 { 1 } else { 4 };
+                    for &r_u32 in rows.iter().step_by(step) {
                         let r = r_u32 as u64;
                         if r >= self.n_rows {
                             continue;
@@ -819,9 +975,17 @@ impl PleTable {
         for &r_u32 in rows {
             let r = r_u32 as u64;
             if r >= self.n_rows { continue; }
-            let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
-            if self.tags[slot] != r && !pool.bg_rows.iter().any(|&(mr, _)| mr == r) {
-                pool.bg_rows.push((r, slot));
+            let s0 = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (self.cache_mask & !1usize);
+            let s1 = s0 | 1;
+            if self.tags[s0] != r && self.tags[s1] != r && !pool.bg_rows.iter().any(|&(mr, _)| mr == r) {
+                let dst_slot = if self.tags[s0] == u64::MAX {
+                    s0
+                } else if self.tags[s1] == u64::MAX {
+                    s1
+                } else {
+                    s0 | (((r >> 17) as usize) & 1)
+                };
+                pool.bg_rows.push((r, dst_slot));
             }
         }
         if pool.bg_rows.is_empty() {
@@ -853,7 +1017,7 @@ impl PleTable {
             let mask = self.cache_mask;
             let n_rows = self.n_rows;
 
-            if rows.len() <= 64 {
+            if rows.len() <= 16 {
                 for (i, &r_u32) in rows.iter().enumerate() {
                     let r = r_u32 as u64;
                     if r >= n_rows {
@@ -903,7 +1067,7 @@ impl PleTable {
 
             if !uniq_misses.is_empty() {
                 let n_miss = uniq_misses.len();
-                if n_miss < 32 {
+                if n_miss < 12 {
                     for &(i, r, slot) in &uniq_misses {
                         let dst = &mut out[i * re..(i + 1) * re];
                         Self::dequant_mmap_row(mmap_bytes, doff, rb, canon, scale, r, dst);
@@ -917,7 +1081,7 @@ impl PleTable {
                         .map(|n| n.get())
                         .unwrap_or(8)
                         .clamp(1, 16)
-                        .min(n_miss.div_ceil(16));
+                        .min(n_miss.div_ceil(8));
                     let chunk_r = n_miss.div_ceil(n_thr).max(1);
                     std::thread::scope(|scope| {
                         let mut dst_rest = miss_buf.as_mut_slice();
@@ -966,12 +1130,20 @@ impl PleTable {
             if r >= self.n_rows {
                 bail!("PLE row {r} out of range (n_rows={})", self.n_rows);
             }
-            let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
-            if self.tags[slot] == r {
+            let s0 = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (self.cache_mask & !1usize);
+            let s1 = s0 | 1;
+            if self.tags[s0] == r || self.tags[s1] == r {
                 self.hits += 1;
             } else {
                 self.misses += 1;
-                misses.push((r, slot));
+                let dst_slot = if self.tags[s0] == u64::MAX {
+                    s0
+                } else if self.tags[s1] == u64::MAX {
+                    s1
+                } else {
+                    s0 | (((r >> 17) as usize) & 1)
+                };
+                misses.push((r, dst_slot));
             }
         }
         // O(N log N) sorted dedup (replaces O(N^2) linear scan AND sorts SSD pread offsets sequentially!)
@@ -1002,7 +1174,7 @@ impl PleTable {
 
         let mut scratch = [0u8; 512];
         let re = self.row_elems;
-        if rows.len() >= 64 {
+        if rows.len() >= 32 {
             // Per-chunk n-gram row deduplication: dequantize each unique row once and memcpy duplicates in L1!
             self.dedup_first.clear();
             self.dedup_first.reserve(rows.len() / 2);
@@ -1013,10 +1185,14 @@ impl PleTable {
                 }
                 self.dedup_first.insert(r_u32, i);
                 let r = r_u32 as u64;
-                let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
+                let s0 = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (self.cache_mask & !1usize);
+                let s1 = s0 | 1;
                 let dst = &mut out[i * re..(i + 1) * re];
-                if self.tags[slot] == r {
-                    let off = slot * rb;
+                if self.tags[s0] == r {
+                    let off = s0 * rb;
+                    dequant_row(self.canon, &self.vals[off..off + rb], dst);
+                } else if self.tags[s1] == r {
+                    let off = s1 * rb;
                     dequant_row(self.canon, &self.vals[off..off + rb], dst);
                 } else {
                     self.file.read_exact_at(&mut scratch[..rb], self.data_offset + r * rb as u64)?;
@@ -1031,10 +1207,14 @@ impl PleTable {
         } else {
             for (i, &r_u32) in rows.iter().enumerate() {
                 let r = r_u32 as u64;
-                let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
+                let s0 = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (self.cache_mask & !1usize);
+                let s1 = s0 | 1;
                 let dst = &mut out[i * re..(i + 1) * re];
-                if self.tags[slot] == r {
-                    let off = slot * rb;
+                if self.tags[s0] == r {
+                    let off = s0 * rb;
+                    dequant_row(self.canon, &self.vals[off..off + rb], dst);
+                } else if self.tags[s1] == r {
+                    let off = s1 * rb;
                     dequant_row(self.canon, &self.vals[off..off + rb], dst);
                 } else {
                     self.file.read_exact_at(&mut scratch[..rb], self.data_offset + r * rb as u64)?;
@@ -1048,6 +1228,14 @@ impl PleTable {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for PleTable {
+    fn drop(&mut self) {
+        if let Some(ref st) = self.prewarm_stop {
+            st.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
