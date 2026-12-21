@@ -223,7 +223,7 @@ description of the speech engines; this choice replaces it.
 
 - `lunatic-local diarize <diar_dir> <audio> [--format rttm|json]
   [--threshold 0.5] [--min-speaker-s 5]`. It decodes audio the same way `transcribe` does, prints timing to
-  stderr, and writes RTTM (`SPEAKER <file> 1 <start> <dur> <NA> <NA> spk<N> <NA> <NA>`) or
+  stderr, and writes RTTM (`SPEAKER <file> 1 <start> <dur> <NA> <NA> A <NA> <NA>`, speakers lettered `A`, `B`, ... as everywhere else; whitespace in the file id becomes `_`) or
   JSON.
 - `lunatic-local transcribe <asr_dir> --diarizer <diar_dir> <audio>`: the transcript with
   `Speaker N:` turns (text), or verbose JSON as below.

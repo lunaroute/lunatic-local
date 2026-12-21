@@ -6,6 +6,8 @@ use std::path::Path;
 
 /// One RTTM `SPEAKER` line per segment, speakers lettered `A`, `B`, ...
 pub fn format_rttm(file_id: &str, d: &DiarResult) -> String {
+    // RTTM is whitespace-delimited, so a file id with spaces would shift every later field.
+    let file_id: String = file_id.chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
     let mut out = String::new();
     for s in &d.segments {
         out.push_str(&format!(
@@ -120,6 +122,15 @@ mod tests {
             s,
             "SPEAKER rec 1 1.000 1.500 <NA> <NA> A <NA> <NA>\nSPEAKER rec 1 2.250 0.750 <NA> <NA> B <NA> <NA>\n"
         );
+    }
+
+    #[test]
+    fn rttm_spaced_file_id_keeps_fields_aligned() {
+        let s = format_rttm("New Recording 3", &sample());
+        let f: Vec<&str> = s.lines().nth(1).unwrap().split_whitespace().collect();
+        assert_eq!(f.len(), 10);
+        assert_eq!(f[1], "New_Recording_3");
+        assert_eq!((f[3], f[4], f[7]), ("2.250", "0.750", "B"));
     }
 
     #[test]
