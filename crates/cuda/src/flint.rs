@@ -694,6 +694,16 @@ pub fn validate_flint_dflash_cfg(
     Ok(())
 }
 
+pub fn check_flint_dflash_vram_headroom(free_bytes: usize, force: bool) -> Result<()> {
+    const MIN_FREE: usize = 1usize << 30;
+    ensure!(
+        force || free_bytes >= MIN_FREE,
+        "insufficient free VRAM ({:.2} GiB < 1.00 GiB) to attach Flint DFlash drafter",
+        free_bytes as f64 / (1u64 << 30) as f64
+    );
+    Ok(())
+}
+
 pub struct FlintCuda {
     pub dev: Device,
     pub sm: Sm,
@@ -937,7 +947,10 @@ impl FlintCuda {
     pub fn attach_dflash(&mut self, draft_path: &std::path::Path, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
         ensure!(self.tp_ep.is_none(), "FlintCuda DFlash requires TP=1");
         self.ctx.bind()?;
-        if self.weights.w_output.is_q6kp() {
+        let (free_b, _) = self.ctx.mem_info().unwrap_or((0, 0));
+        check_flint_dflash_vram_headroom(free_b, env_flag("LUNATIC_FORCE_DFLASH"))?;
+        let was_q6kp = self.weights.w_output.is_q6kp();
+        if was_q6kp {
             let lm_name = if sc_tgt.tensor("output.weight").is_some() {
                 "output.weight"
             } else {
@@ -953,7 +966,7 @@ impl FlintCuda {
             self.m1_warmed = [false, false];
             self.verify_warmed = [false; 7];
         }
-        let dflash = crate::dflash::DFlashCuda::open_from_path(
+        let dflash = match crate::dflash::DFlashCuda::open_from_path(
             &self.ctx,
             draft_path,
             g_tgt,
@@ -961,14 +974,28 @@ impl FlintCuda {
             self.full_cfg.vocab_size as usize,
             self.ctx_cap,
             self.chunk,
-        )?;
-        validate_flint_dflash_cfg(
+        ) {
+            Ok(df) => df,
+            Err(e) => {
+                if was_q6kp {
+                    let _ = self.weights.w_output.enable_q6kp_screen(&self.ctx, &self.kernels, &self.stream);
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = validate_flint_dflash_cfg(
             self.full_cfg.n_embd as usize,
             self.full_cfg.n_layer as usize,
             dflash.cfg.n_embd,
             dflash.cfg.block_size,
             &dflash.cfg.target_layers,
-        )?;
+        ) {
+            drop(dflash);
+            if was_q6kp {
+                let _ = self.weights.w_output.enable_q6kp_screen(&self.ctx, &self.kernels, &self.stream);
+            }
+            return Err(e);
+        }
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
             ps.df_kv_copy = None;
@@ -2124,7 +2151,7 @@ impl FlintCuda {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_flint_dflash_cfg;
+    use super::{check_flint_dflash_vram_headroom, validate_flint_dflash_cfg};
 
     #[test]
     fn flint_dflash_cfg_validation_rejects_mismatched_geometry() {
@@ -2133,5 +2160,13 @@ mod tests {
         assert!(validate_flint_dflash_cfg(2048, 49, 2048, 16, &[6, 16, 27, 37, 47]).is_err());
         assert!(validate_flint_dflash_cfg(2048, 49, 2048, 8, &[]).is_err());
         assert!(validate_flint_dflash_cfg(2048, 49, 2048, 8, &[6, 16, 27, 37, 49]).is_err());
+    }
+
+    #[test]
+    fn flint_dflash_vram_guard_rejects_under_1gib_headroom() {
+        assert!(check_flint_dflash_vram_headroom(512 << 20, false).is_err());
+        assert!(check_flint_dflash_vram_headroom((1usize << 30) - 1, false).is_err());
+        assert!(check_flint_dflash_vram_headroom(1usize << 30, false).is_ok());
+        assert!(check_flint_dflash_vram_headroom(256 << 20, true).is_ok());
     }
 }
