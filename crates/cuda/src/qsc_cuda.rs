@@ -2848,8 +2848,10 @@ impl QscMoeExperts {
                         | Canonical::Iq1S
                         | Canonical::Iq1M
                 ))
-                || ((self.inter & 31) == 0 && self.w2_canonical == Canonical::Q8));
+                || ((self.inter & 31) == 0 && self.w2_canonical == Canonical::Q8)
+                || ((self.inter & 63) == 0 && self.w2_canonical == Canonical::Nvfp4));
         let m1_k2 = match self.w2_canonical {
+            Canonical::Nvfp4 if is_m1_w2_8l => Some("qsc_moe_w2_nvfp4_m1_8l"),
             Canonical::Nvfp4 => Some("qsc_moe_w2_nvfp4_m1"),
             Canonical::Iq4Xs => Some("qsc_moe_w2_iq4xs_m1"),
             Canonical::Iq4Nl if is_m1_w2_8l => Some("qsc_moe_w2_iq4nl_m1_8l"),

@@ -1189,7 +1189,10 @@ impl InklingCuda {
             let embed = st.get("model.llm.embed.weight", crate::safetensors::Dtype::Bf16, &[t.vocab_size, t.hidden_size])?;
             let keep = max_rows.min(draft.sliding_window);
             let packed_taps = DeviceBuffer::alloc(&ctx, keep * t.hidden_size * draft.target_layer_ids.len() * 2)?;
-            let shortlist = if sm == Sm::Sm121a && opts.fp8_mtp && weights.unembed_w.fp8_ptrs().is_some() {
+            let shortlist = if matches!(sm, Sm::Sm120a | Sm::Sm121a)
+                && opts.fp8_mtp
+                && weights.unembed_w.fp8_ptrs().is_some()
+            {
                 crate::mtp::df2_static_ids(ckpt_dir, &cfg)?
             } else {
                 None
@@ -1645,7 +1648,7 @@ impl InklingCuda {
             host_buf: pf_host_buf,
         };
         let mut runner = Self {
-            match_decode_gqa: sm == Sm::Sm121a && n_slots == 1 && tp_ep.is_none(),
+            match_decode_gqa: !env_flag("INK_FAST_VERIFY_GQA") && n_slots == 1 && tp_ep.is_none(),
             ctx,
             dev,
             sm,

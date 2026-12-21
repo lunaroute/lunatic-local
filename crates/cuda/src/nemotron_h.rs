@@ -1263,9 +1263,10 @@ impl NemotronHCuda {
                 Canonical::Iq2Xxs if (n_ff_exp & 255) == 0 => Some(("qsc_moe_w2_iq2xxs_m1_8l", 32u32)),
                 Canonical::Iq1S if (n_ff_exp & 255) == 0 => Some(("qsc_moe_w2_iq1s_m1_8l", 32u32)),
                 Canonical::Iq1M if (n_ff_exp & 255) == 0 => Some(("qsc_moe_w2_iq1m_m1_8l", 32u32)),
-                Canonical::Nvfp4 => Some(("qsc_moe_w2_nvfp4_m1", 64u32)),
-                Canonical::Q4K if (n_ff_exp & 255) == 0 => Some(("qsc_moe_w2_q4k_m1", 64u32)),
-                Canonical::Q6K if (n_ff_exp & 255) == 0 => Some(("qsc_moe_w2_q6k_m1", 64u32)),
+                Canonical::Nvfp4 if (n_ff_exp & 63) == 0 => Some(("qsc_moe_w2_nvfp4_m1_8l", 32u32)),
+                Canonical::Nvfp4 => Some(("qsc_moe_w2_nvfp4_m1", 8u32)),
+                Canonical::Q4K if (n_ff_exp & 255) == 0 => Some(("qsc_moe_w2_q4k_m1", 8u32)),
+                Canonical::Q6K if (n_ff_exp & 255) == 0 => Some(("qsc_moe_w2_q6k_m1", 8u32)),
                 _ => None,
             };
             if let Some((k_dn, rows_per_cta)) = m1_dn {
@@ -1346,6 +1347,7 @@ impl NemotronHCuda {
                     Canonical::Iq2Xxs if (n_ff_exp & 255) == 0 => Some("qsc_moe_w2_iq2xxs_o1_8l_lpt"),
                     Canonical::Iq1S if (n_ff_exp & 255) == 0 => Some("qsc_moe_w2_iq1s_o1_8l_lpt"),
                     Canonical::Iq1M if (n_ff_exp & 255) == 0 => Some("qsc_moe_w2_iq1m_o1_8l_lpt"),
+                    Canonical::Nvfp4 if (n_ff_exp & 63) == 0 => Some("qsc_moe_w2_nvfp4_o1_8l_lpt"),
                     _ => None,
                 };
                 if let Some(k) = k_lpt {

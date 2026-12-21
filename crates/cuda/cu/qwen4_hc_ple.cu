@@ -1250,7 +1250,9 @@ LF_KERNEL(q4_ple_ngram_gather_dev, Q4PleDevGatherArgs) {
         const int hist_cap = a.ngram_size - 1;
         for (int s = 1; s < a.ngram_size && s < 8; ++s) {
             int32_t prev_t = -1;
-            if (row >= s) {
+            if (a.d_accepted != nullptr) {
+                if (s <= 2) prev_t = a.d_prev[row * 2 + (s - 1)];
+            } else if (row >= s) {
                 prev_t = a.tok_ids[row - s];
             } else {
                 const int pidx = (s - 1) - row;

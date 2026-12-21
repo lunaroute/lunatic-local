@@ -101,4 +101,6 @@ python3 scripts/compare_glimmer.py record /tmp/lunatic_glimmer.json --port 8080 
 | **Cold `128K` Long-Context Decode** | **`162.9 tok/s`** *(best `194.5`)* | `123.0 tok/s` | **`+32.4%` faster decode** |
 | **Warm `32K` Multi-Turn (`33,448` cached)** | **`43.0 ms` TTFT** · **`475.2 tok/s` decode** *(WS: `37.0 ms` / `524.2`)* | `184.1 ms` TTFT · `382.4 tok/s` decode | **`4.28×` lower TTFT · `+24.3%` decode** |
 | **`BurstEdit` (`"prediction"`, `1,600` tok)** | **`1,571.8–1,624.3 tok/s`** | *Unsupported* | Dual-view `SuffixDrafter` |
-| **Full `1M` (`1,048,576`) Active Context** | **`29.54 GiB` (`--kv-q8`) / `38.14 GiB` (`FP16`) · `274.1 tok/s`** | Hard-capped at `876,544` | **Full `1M` context on 1 GPU** |
+| **`Full 1M` (`1,048,576`) Active Context** | **`29.54 GiB` (`--kv-q8`) / `38.14 GiB` (`FP16`) · `274.1 tok/s`** | Hard-capped at `876,544` | **Full `1M` context on 1 GPU** |
+
+*(With the default 16-node `DFlash-2` tree enabled on a `600 W` `RTX PRO 6000 Workstation Edition`, `compare_glimmer.py` 5-trial median reaches **`506.34 tok/s` `code` [best `529.09`], `255.83 tok/s` `prose` [best `262.27`], and `763.38 tok/s` `copy` [best `900.61`]**, and direct `perf_glimmer --n-gen 512` reaches **`484.90 tok/s`**; set `LUNATIC_GLIMMER_TREE=0` for the linear chain above.)*

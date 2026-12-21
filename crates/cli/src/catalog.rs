@@ -370,7 +370,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: CUDA_HW,
-                notes: "native FP4 MMA on Blackwell; HMMA on Ampere",
+                notes: "native FP4 MMA on Blackwell (auto GPU 20.5B PLE on 96 GB RTX PRO 6000); HMMA on Ampere",
             },
             QuantEntry {
                 name: "MXFP8",

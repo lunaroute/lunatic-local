@@ -27,11 +27,16 @@ pub const QWEN35_DEFAULT_CHUNK: usize = 512;
 const Q35_SPLIT_K: usize = 16;
 const Q35_STATE_SLOTS: usize = 5;
 
-/// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB)
-/// while keeping `ctx > 8192` on 24+ GiB cards.
+/// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB),
+/// keep FP16 KV up to `128K` on `>= 80 GiB` cards (e.g. 96 GiB RTX PRO 6000),
+/// and keep `ctx > 8192` on 20–80 GiB cards.
 pub fn default_qwen35_kv_q8(total_vram_bytes: usize, ctx_len: usize) -> bool {
     const GIB: usize = 1usize << 30;
-    (total_vram_bytes > 0 && total_vram_bytes < 20 * GIB && ctx_len > 2_048) || ctx_len > 8_192
+    if total_vram_bytes >= 80 * GIB {
+        ctx_len > 131_072
+    } else {
+        (total_vram_bytes > 0 && total_vram_bytes < 20 * GIB && ctx_len > 2_048) || ctx_len > 8_192
+    }
 }
 
 /// Enable FP16 GDN recurrent state automatically on tight `< 20 GiB` single-card setups (e.g. 27B on 1× 16 GiB)
