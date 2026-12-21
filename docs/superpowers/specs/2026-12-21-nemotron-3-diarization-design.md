@@ -35,10 +35,9 @@ optimisation is part of the deliverable.
 - Naming speakers, or matching speakers across files.
 - More than 8 speakers (the model's limit).
 - Running or tuning on CUDA or Vulkan. No Linux GPU is available to test on, so the
-  catalog and `probe` list diarisation for Metal only. Whether GLSL kernels ship at all
-  depends on the build decision below; if they do, they are compile-checked only (by
-  `build.rs`'s in-process `validate_vulkan_glsl` and the Linux CI job) and the PR says
-  so (Claude's call).
+  catalog and `probe` list diarisation for Metal only. No GLSL kernels are written: the
+  diariser's kernels are native Metal only, and the engine and its CLI/server options are
+  compiled only for macOS, as text-to-speech is. Vulkan is a follow-up.
 - Changing `ytx`. Its `--local` work (local-inference plan, Task 11) will call the server
   this adds.
 - A separate diarisation-only HTTP endpoint. The CLI covers diarisation on its own; the
@@ -140,7 +139,10 @@ Qwen4. **Nat chose Nemotron-3-Diarization.**
 **Build.** (1) native Metal kernels plus GLSL kernels for Vulkan, kept in lockstep as
 `AGENTS.md` requires; (2) native Metal only, Vulkan deferred to a follow-up as
 text-to-speech did; (3) GLSL written once and translated for Metal, with native ports for
-the hot kernels; (4) CPU only. **To be decided by Nat.**
+the hot kernels; (4) CPU only. **Nat chose (2).** Every kernel in the PR runs on real
+hardware, it is the precedent `AGENTS.md` records for text-to-speech, and the Metal kernels
+are the ones being tuned. Nat had first chosen a "write once in GLSL" approach on a wrong
+description of the speech engines; this choice replaces it.
 
 ## Design
 
@@ -160,7 +162,8 @@ the hot kernels; (4) CPU only. **To be decided by Nat.**
   attention). The model's GELU is the exact erf form; Whisper's Metal GELU is the tanh
   approximation, so it is not reused (the only erf GELU in the repo is in `vit_ops`).
   New kernels go in one diariser ops file, covering RoPE on q/k, erf GELU, the sub-pixel
-  upsampler and the head. Where those kernels are written follows the build decision.
+  upsampler and the head. The new kernels are native Metal in `crates/vk/metal_shaders/`, built like the
+  speech engines' macOS-only shaders (`build.rs:187`).
 - Speaker cache, FIFO and compression run on the CPU in Rust, following the reference
   line for line. Per step this is at most about 650 × 8 scores and a top-k, which is small
   next to the encoder. Only the speaker probabilities pooled to 80 ms come back from the
