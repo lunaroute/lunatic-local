@@ -512,6 +512,36 @@ impl SpecGovernor {
         if self.plain_since_pause >= self.probe_interval {
             self.plain_since_pause = 0;
             self.probe_left = 3;
+            self.spec_ms_sum = 0.0;
+            self.spec_tok_sum = 0.0;
+            return true;
+        }
+        false
+    }
+
+    /// Whether to run a neural speculative step (DFlash-2 / MTP).
+    /// When acceptance is healthy (`>= 2.2` produced tokens/step), stays active with zero
+    /// calibration overhead; when acceptance drops and `plain_samples < 2`, takes 2 plain
+    /// `M=1` steps to measure `plain_ms_ewma` so the governor can pause losing speculation
+    /// and periodically probe to re-engage once acceptance recovers.
+    pub fn allow_neural_spec(&mut self) -> bool {
+        if !self.paused {
+            if self.plain_samples < 2
+                && self.spec_steps >= 4
+                && (self.spec_tok_sum / (self.spec_steps as f64)) < 2.2
+            {
+                return false;
+            }
+            return true;
+        }
+        if self.probe_left > 0 {
+            return true;
+        }
+        if self.plain_since_pause >= self.probe_interval {
+            self.plain_since_pause = 0;
+            self.probe_left = 3;
+            self.spec_ms_sum = 0.0;
+            self.spec_tok_sum = 0.0;
             return true;
         }
         false
@@ -632,5 +662,46 @@ mod tests {
             gov_bad.record_spec_step(45.0, 1);
         }
         assert!(!gov_bad.allow_spec(&dummy));
+    }
+
+    #[test]
+    fn neural_spec_governor_calibrates_and_pauses_only_when_losing() {
+        // High-acceptance DFlash-2 (>= 2.2 produced tok/step) never interrupts for plain calibration:
+        let mut gov_good = SpecGovernor::new();
+        for _ in 0..10 {
+            assert!(gov_good.allow_neural_spec());
+            gov_good.record_spec_step(30.0, 3);
+        }
+        assert!(gov_good.allow_neural_spec());
+
+        // Low-acceptance DFlash-2 (e.g. T=1.0 thinking: 40 ms for 1.25 tok = 32 ms/tok vs 18 ms plain)
+        // triggers 2 plain M=1 calibration steps after 4 losing steps, then pauses and probes later:
+        let mut gov_bad = SpecGovernor::new();
+        for _ in 0..4 {
+            assert!(gov_bad.allow_neural_spec());
+            gov_bad.record_spec_step(40.0, 1);
+        }
+        // Calibration: 2 plain M=1 steps
+        assert!(!gov_bad.allow_neural_spec());
+        gov_bad.record_plain_step(18.0);
+        assert!(!gov_bad.allow_neural_spec());
+        gov_bad.record_plain_step(18.0);
+        // 2 more spec steps reach spec_steps >= 6 and trip pause
+        assert!(gov_bad.allow_neural_spec());
+        gov_bad.record_spec_step(40.0, 1);
+        assert!(gov_bad.allow_neural_spec());
+        gov_bad.record_spec_step(40.0, 1);
+        assert!(!gov_bad.allow_neural_spec());
+
+        // After 32 plain steps, governor probes and unpauses if acceptance recovers (25 ms / 3 tok):
+        for _ in 0..32 {
+            assert!(!gov_bad.allow_neural_spec());
+            gov_bad.record_plain_step(18.0);
+        }
+        for _ in 0..3 {
+            assert!(gov_bad.allow_neural_spec());
+            gov_bad.record_spec_step(25.0, 3);
+        }
+        assert!(gov_bad.allow_neural_spec());
     }
 }

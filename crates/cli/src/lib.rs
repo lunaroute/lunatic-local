@@ -116,6 +116,7 @@ KEY `serve` OPTIONS:
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
   --reasoning-effort <LEVEL>      Default reasoning effort: none | minimal | low | medium | high | xhigh | max
+  --served-model-name <NAME>      Override advertised model ID in /v1/models and API responses
   --mmproj <MMPROJ.gguf>          Explicit multimodal ViT projector GGUF (auto-discovered if sibling exists)
   --no-mmproj                     Disable automatic sibling mmproj vision loading
   --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
@@ -229,6 +230,7 @@ OPTIONS:
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
+  --served-model-name <NAME>      Override advertised model ID in `/v1/models` and API responses
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
   --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),

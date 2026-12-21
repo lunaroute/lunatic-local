@@ -412,6 +412,9 @@ fn main() -> Result<()> {
                 .with_context(|| format!("invalid --host IP address '{host_str}'"))?;
             let port = flag("--port", 8080);
             let bind_addr = std::net::SocketAddr::new(host_ip, port as u16);
+            let served_model_name = flag_str("--served-model-name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
             {
                 let quant_opt = flag_str("--quant");
@@ -420,7 +423,8 @@ fn main() -> Result<()> {
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
                     let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
-                    return lunatic_local::asr_http::serve_asr_http(bind_addr, info.name, engine, mode, max_tokens);
+                    let name = served_model_name.unwrap_or(info.name);
+                    return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, mode, max_tokens);
                 }
             }
             #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
@@ -439,7 +443,8 @@ fn main() -> Result<()> {
                             .transpose()?;
                         lunatic_tts::TtsEngine::load(model_path, quant_opt.as_deref(), device)?
                     };
-                    return lunatic_local::tts_http::serve_tts_http(bind_addr, info.name, engine);
+                    let name = served_model_name.unwrap_or(info.name);
+                    return lunatic_local::tts_http::serve_tts_http(bind_addr, name, engine);
                 }
             }
             let default_effort = flag_str("--reasoning-effort");
@@ -468,7 +473,7 @@ fn main() -> Result<()> {
             let no_mmproj = args.iter().any(|a| a == "--no-mmproj");
             let n_draft_opt = flag_opt("--n-draft").map(|v| v as usize);
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
-            let engine = {
+            let mut engine = {
                 if !model_path.is_dir() {
                     let g = gguf::Gguf::open(model_path)?;
                     if glimmer::matches(&g) {
@@ -494,6 +499,9 @@ fn main() -> Result<()> {
                     no_mmproj,
                 )?
             };
+            if let Some(name) = served_model_name {
+                engine.model_name = name;
+            }
             let summary = engine.backend_summary();
             let has_vision = engine.supports_vision();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));

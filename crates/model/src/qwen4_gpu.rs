@@ -1309,7 +1309,16 @@ impl Qwen4Gpu {
                 .filter(|e| !e.name.starts_with("per_layer_token_embd"))
                 .map(|e| e.codes_len + e.params_len)
                 .sum();
-            let pt = PleTable::open_for_trunk(&p, 512, gpu_trunk_bytes)?;
+            let est_kv_tok_bytes = (n_qsa_total as u64)
+                .saturating_mul((2 * nkv * hd * 2) as u64);
+            let est_kv_bank_bytes = (ctx_aligned as u64).saturating_mul(est_kv_tok_bytes);
+            let est_kv_total_bytes = est_kv_bank_bytes
+                .saturating_mul(if slots > 1 { slots as u64 + 1 } else { 2 });
+            let pt = PleTable::open_for_trunk(
+                &p,
+                512,
+                gpu_trunk_bytes.saturating_add(est_kv_total_bytes),
+            )?;
             let req_rows = cfg
                 .ple_head_offsets
                 .iter()
@@ -6183,6 +6192,11 @@ impl Qwen4Gpu {
             std::env::var("LUNATIC_VERIFY_ROWS").ok().as_deref(),
             Some("all")
         );
+        let dflash_always = verify_all_rows
+            || matches!(
+                std::env::var("LUNATIC_DFLASH_ALWAYS").ok().as_deref(),
+                Some("1" | "true")
+            );
         let df2_costs: [f32; 8] = if gpu.device_local_heap_bytes() >= (48u64 << 30) {
             [1.05, 1.00, 1.12, 1.17, 1.30, 1.35, 1.40, 1.45]
         } else {
@@ -6329,6 +6343,7 @@ impl Qwen4Gpu {
                 false
             };
 
+            let t_round = std::time::Instant::now();
             let mut used_wide_burst = false;
             let mut used_df2_draft = false;
             let mut df2_pred_acc_round: f32 = 0.0;
@@ -6347,7 +6362,7 @@ impl Qwen4Gpu {
                 drafts.extend_from_slice(&bp.tokens);
                 drafts.truncate(eff_k_lim);
                 used_wide_burst = drafts.len() > max_fit_k;
-            } else if self.dflash2.is_some() {
+            } else if self.dflash2.is_some() && (dflash_always || self.spec_gov.allow_neural_spec()) {
                 if let Some(ref mut ple) = self.ple_table {
                     let base_len = (cur_pos as usize).min(self.tok_hist.len());
                     let rows = self.cfg.ple_row_indices(cur_tok, &self.tok_hist[base_len.saturating_sub(2)..base_len]);
@@ -6362,10 +6377,10 @@ impl Qwen4Gpu {
                 stats.draft_secs += d_s;
                 let df_toks = if df_block.len() > 1 { &df_block[1..] } else { &[] };
                 let avail_k = df_toks.len().min(max_fit_k);
-                let take = if verify_all_rows || !greedy || df_probs.len() < avail_k || avail_k == 0 {
+                let take = if verify_all_rows || df_probs.len() < avail_k || avail_k == 0 {
                     avail_k
                 } else {
-                    let alpha = (ewma_emp_acc / ewma_pred_acc.max(0.25)).clamp(0.65, 2.25);
+                    let alpha = (ewma_emp_acc / ewma_pred_acc.max(0.25)).clamp(0.15, 2.25);
                     let mut best_k = 1usize;
                     let p0 = (df_probs[0] * alpha).clamp(0.02, 0.995);
                     let mut survive = p0;
@@ -6612,7 +6627,10 @@ impl Qwen4Gpu {
                     burst_full_streak = 0;
                 }
             }
-            if self.dflash2.is_none() && !use_mtp {
+            if used_df2_draft {
+                self.spec_gov
+                    .record_spec_step(t_round.elapsed().as_secs_f64() * 1000.0, n_kept);
+            } else if self.dflash2.is_none() && !use_mtp {
                 self.spec_gov
                     .record_spec_step(t_spec.elapsed().as_secs_f64() * 1000.0, n_kept);
             }

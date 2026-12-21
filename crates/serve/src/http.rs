@@ -1926,7 +1926,7 @@ pub async fn drive_openai_chat_stream(
     rx: mpsc::UnboundedReceiver<u32>,
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
 ) -> (usize, &'static str) {
-    let (n, finish, _matched_stop) = drive_openai_chat_stream_inner(
+    let (n, _rn, finish, _matched_stop) = drive_openai_chat_stream_inner(
         tok,
         split_reasoning,
         qwen4_thinking_open,
@@ -1950,7 +1950,7 @@ pub async fn drive_openai_chat_stream_mistral(
     rx: mpsc::UnboundedReceiver<u32>,
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
 ) -> (usize, &'static str) {
-    let (n, finish, _matched_stop) = drive_openai_chat_stream_inner(
+    let (n, _rn, finish, _matched_stop) = drive_openai_chat_stream_inner(
         tok,
         false,
         thinking_open,
@@ -1977,7 +1977,7 @@ async fn drive_openai_chat_stream_inner(
     mut rx: mpsc::UnboundedReceiver<u32>,
     sx_opt: Option<&SseSender>,
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
-) -> (usize, &'static str, Option<String>) {
+) -> (usize, usize, &'static str, Option<String>) {
     use crate::inkling_chat::{InklingBlock, InklingPhase, InklingStep};
     use crate::mistral_chat::{MistralBlock, MistralPhase, MistralStep};
     let is_mistral = tok.is_tekken();
@@ -2004,6 +2004,7 @@ async fn drive_openai_chat_stream_inner(
     let mut tc_count = 0usize;
     let mut matcher = StopMatcher::new(stop_seqs);
     let mut count = 0usize;
+    let mut reasoning_count = 0usize;
     let mut matched: Option<String> = None;
     let mut closed = false;
 
@@ -2040,10 +2041,14 @@ async fn drive_openai_chat_stream_inner(
             } else if let Some(d) = c_dec.push_token(tok, t) {
                 chunks.push(d);
             }
+            let mut emitted_gl_reasoning = false;
             for ch in chunks {
                 for delta in gp.push_chunk(&ch) {
                     match delta {
                         OpenAiDelta::Reasoning(r) => {
+                            if !r.is_empty() {
+                                emitted_gl_reasoning = true;
+                            }
                             if !emit(OpenAiDelta::Reasoning(r)) {
                                 closed = true;
                                 break;
@@ -2074,6 +2079,9 @@ async fn drive_openai_chat_stream_inner(
                     break;
                 }
             }
+            if emitted_gl_reasoning {
+                reasoning_count += 1;
+            }
             if closed || matched.is_some() || gp.is_done() {
                 break;
             }
@@ -2084,6 +2092,7 @@ async fn drive_openai_chat_stream_inner(
                 MistralStep::Skip => continue,
                 MistralStep::Done => break,
                 MistralStep::Reasoning => {
+                    reasoning_count += 1;
                     if let Some(d) = r_dec.push_token(tok, t) {
                         if !emit(OpenAiDelta::Reasoning(d)) {
                             closed = true;
@@ -2191,6 +2200,7 @@ async fn drive_openai_chat_stream_inner(
                 InklingStep::Skip => continue,
                 InklingStep::Done => break,
                 InklingStep::Reasoning => {
+                    reasoning_count += 1;
                     if let Some(d) = r_dec.push_token(tok, t) {
                         if !emit(OpenAiDelta::Reasoning(d)) {
                             closed = true;
@@ -2375,6 +2385,7 @@ async fn drive_openai_chat_stream_inner(
                     continue;
                 }
                 ChatAction::Reasoning => {
+                    reasoning_count += 1;
                     if let Some(d) = r_dec.push_token(tok, t) {
                         if !emit(OpenAiDelta::Reasoning(d)) {
                             closed = true;
@@ -2642,7 +2653,7 @@ async fn drive_openai_chat_stream_inner(
     } else {
         "stop"
     };
-    (count, finish, matched)
+    (count, reasoning_count, finish, matched)
 }
 
 
@@ -2792,10 +2803,10 @@ async fn collect_chat_text(
     job: &Job,
     stop_seqs: Vec<String>,
     rx: mpsc::UnboundedReceiver<u32>,
-) -> (usize, &'static str, Option<String>, String, String) {
+) -> (usize, usize, &'static str, Option<String>, String, String) {
     let mut text = String::new();
     let mut reasoning = String::new();
-    let (n, finish, matched) = drive_openai_chat_stream_inner(
+    let (n, rn, finish, matched) = drive_openai_chat_stream_inner(
         &job.tok,
         job.split_reasoning,
         job.qwen4_thinking_open,
@@ -2815,7 +2826,7 @@ async fn collect_chat_text(
         },
     )
     .await;
-    (n, finish, matched, reasoning, text)
+    (n, rn, finish, matched, reasoning, text)
 }
 
 pub async fn collect_anthropic_text_message(
@@ -2828,7 +2839,7 @@ pub async fn collect_anthropic_text_message(
 ) -> Value {
     let mut text = String::new();
     let mut reasoning = String::new();
-    let (n, finish, matched) = drive_openai_chat_stream_inner(
+    let (n, _rn, finish, matched) = drive_openai_chat_stream_inner(
         tok,
         split_reasoning,
         thinking_open,
@@ -2951,16 +2962,21 @@ async fn chat_completions(
         let mut c_dec = Utf8Decoder::new();
         let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
+        let mut reasoning_tokens = 0usize;
         let mut matched_stop = false;
         while let Some(t) = rx.recv().await {
             ids.push(t);
-            if matches!(phase.step(t), ChatAction::Content) && !matcher.is_empty() {
-                if let Some(d) = c_dec.push_token(&job.tok, t) {
-                    if matches!(matcher.push(&d), StopStep::Matched { .. }) {
-                        matched_stop = true;
-                        break;
+            match phase.step(t) {
+                ChatAction::Reasoning => reasoning_tokens += 1,
+                ChatAction::Content if !matcher.is_empty() => {
+                    if let Some(d) = c_dec.push_token(&job.tok, t) {
+                        if matches!(matcher.push(&d), StopStep::Matched { .. }) {
+                            matched_stop = true;
+                            break;
+                        }
                     }
                 }
+                _ => {}
             }
         }
         guard.disarm();
@@ -3024,7 +3040,8 @@ async fn chat_completions(
             "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
             "usage": {"prompt_tokens": job.prompt_tokens(), "completion_tokens": ids.len(),
                       "total_tokens": job.prompt_tokens() + ids.len(),
-                      "prompt_tokens_details": {"cached_tokens": cached}}
+                      "prompt_tokens_details": {"cached_tokens": cached},
+                      "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}
         }), rep.as_ref()))
     } else if job.is_inkling || job.is_mistral {
         use crate::inkling_chat::{InklingPhase, InklingStep};
@@ -3035,6 +3052,7 @@ async fn chat_completions(
         let mut c_dec = Utf8Decoder::new();
         let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
+        let mut reasoning_tokens = 0usize;
         let mut matched_stop = false;
         // Mirror the streaming driver: stop matching runs over content blocks only (reasoning is
         // never stop-matched), the content decoder flushes at a block end, and the loop breaks at
@@ -3044,6 +3062,7 @@ async fn chat_completions(
             let (is_content, is_end) = if let Some(ref mut ik) = ip {
                 match ik.step(t) {
                     InklingStep::Done => break,
+                    InklingStep::Reasoning => { reasoning_tokens += 1; (false, false) }
                     InklingStep::Content => (true, false),
                     InklingStep::ContentEnd => (false, true),
                     _ => (false, false),
@@ -3051,6 +3070,7 @@ async fn chat_completions(
             } else if let Some(ref mut mk) = mp {
                 match mk.step(t) {
                     MistralStep::Done => break,
+                    MistralStep::Reasoning => { reasoning_tokens += 1; (false, false) }
                     MistralStep::Content => (true, false),
                     _ => (false, false),
                 }
@@ -3145,11 +3165,12 @@ async fn chat_completions(
             "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
             "usage": {"prompt_tokens": job.prompt_tokens(), "completion_tokens": ids.len(),
                       "total_tokens": job.prompt_tokens() + ids.len(),
-                      "prompt_tokens_details": {"cached_tokens": cached}}
+                      "prompt_tokens_details": {"cached_tokens": cached},
+                      "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}
         }), rep.as_ref()))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let (n, finish, _matched, reasoning, text) = collect_chat_text(&job, stop_seqs, rx).await;
+        let (n, reasoning_tokens, finish, _matched, reasoning, text) = collect_chat_text(&job, stop_seqs, rx).await;
         guard.disarm();
         if let Some(msg) = take_gen_error(&job) {
             return Ok(gen_error_resp(&msg));
@@ -3169,7 +3190,8 @@ async fn chat_completions(
                          "finish_reason": finish}],
             "usage": {"prompt_tokens": job.prompt_tokens(), "completion_tokens": n,
                       "total_tokens": job.prompt_tokens() + n,
-                      "prompt_tokens_details": {"cached_tokens": cached}}
+                      "prompt_tokens_details": {"cached_tokens": cached},
+                      "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}
         }), rep.as_ref()))
     }
 }
@@ -3194,7 +3216,7 @@ async fn sse_openai(
         return;
     }
     let sx_emit = sx.clone();
-    let (n, finish, _matched_stop) = drive_openai_chat_stream_inner(
+    let (n, reasoning_tokens, finish, _matched_stop) = drive_openai_chat_stream_inner(
         &job.tok,
         job.split_reasoning,
         job.qwen4_thinking_open,
@@ -3241,7 +3263,8 @@ async fn sse_openai(
                            "model": model, "choices": [],
                            "usage": {"prompt_tokens": job.prompt_tokens(), "completion_tokens": n,
                                      "total_tokens": job.prompt_tokens() + n,
-                                     "prompt_tokens_details": {"cached_tokens": cached}}});
+                                     "prompt_tokens_details": {"cached_tokens": cached},
+                                     "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}});
         let _ = sx.send_now(format!("data: {usage}\n\n")).await;
     }
     let _ = sx.send_now("data: [DONE]\n\n".to_string()).await;
@@ -3402,7 +3425,7 @@ async fn responses_openai(
             }
             true
         };
-        let (n, _finish, matched_stop) = drive_openai_chat_stream_inner(
+        let (n, reasoning_tokens, _finish, matched_stop) = drive_openai_chat_stream_inner(
             &job.tok,
             job.split_reasoning,
             job.qwen4_thinking_open,
@@ -3443,7 +3466,7 @@ async fn responses_openai(
                 "input_tokens_details": {"cached_tokens": cached},
                 "output_tokens": n,
                 "total_tokens": job.prompt_tokens() + n,
-                "output_tokens_details": {},
+                "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
             },
             "incomplete_details": if incomplete { json!({"reason": "max_output_tokens"}) } else { Value::Null },
             "error": Value::Null,
@@ -3536,7 +3559,7 @@ async fn sse_responses(
     let mut done_items: Vec<Value> = Vec::new();
     let sx_emit = sx.clone();
 
-    let (n, _finish, matched_stop) = drive_openai_chat_stream_inner(
+    let (n, reasoning_tokens, _finish, matched_stop) = drive_openai_chat_stream_inner(
         &job.tok,
         job.split_reasoning,
         job.qwen4_thinking_open,
@@ -3639,7 +3662,7 @@ async fn sse_responses(
             "input_tokens_details": {"cached_tokens": cached},
             "output_tokens": n,
             "total_tokens": job.prompt_tokens() + n,
-            "output_tokens_details": {},
+            "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
         },
     });
     if incomplete {
@@ -3972,7 +3995,7 @@ async fn sse_anthropic(
         let mut cur_kind: u8 = 0;
         let mut next_idx: usize = 0;
         let sx_emit = sx.clone();
-        let (n, finish, matched_stop) = drive_openai_chat_stream_inner(
+        let (n, _rn, finish, matched_stop) = drive_openai_chat_stream_inner(
             &job.tok,
             job.split_reasoning,
             job.qwen4_thinking_open,
