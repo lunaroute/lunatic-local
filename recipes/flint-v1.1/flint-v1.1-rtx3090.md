@@ -58,3 +58,10 @@ All runs measured on GPUs `2` (`TP=1`) and `2,3` (`TP=2`) with `Q8_0` KV cache (
 - **2-Row ILP Direct-Indexed `M=1` NVFP4 MoE (`qsc_moe_w13_nvfp4_m1`, `qsc_moe_w2_nvfp4_m1`) + Pure `HMMA.16816.F32.BF16` `BK=64` Dense & MoE Prefill (`100 KiB` SMEM carveout = 2 CTAs/SM)**: Eliminates inner-loop per-subblock FP32 scaling, achieves 100% 32-byte HBM sector utilization with zero `cuBLAS`, and keeps `LOCAL:0` across every cubin.
 - **GQA-8 Shared-KV Split-K Decode (`fl_attn_decode_gqa8_part`) + 8-Warp `exp2f` `HMMA.16816` FA2 Prefill (`fl_attn_prefill_tc`, `128` Q-rows = `16` tokens/CTA)**: `16×` KV reuse, hoisted div/mod, branchless unmasked interior tiles, learned `attn_sinks[h]` epilogue, fused `Q8_1_16` output quant, and `0` hazards under `compute-sanitizer --tool racecheck`.
 - **Fused `tp2_push_sum_bf16` F32-Residual + RMSNorm + `Q8_1_16` (`TP=2`) & Two-Stage Vocab Argmax**: Vectorized 128-bit `tp2_ld_cv_u4` PCIe reads + fused F32 residual/RMSNorm eliminate `98` launches/token, pushing `2× RTX 3090` (`239.25 t/s` short, `223.24 t/s` @ `512`, `202.18 t/s` @ `4K`) well ahead of single-card RTX 3090 at half the VRAM per GPU.
+
+## Block-8 `Flint-DFlash2` Speculative Decoding (`TP=1` CUDA & 600 W RTX PRO 6000)
+
+On `TP=1` CUDA (`>= 24.1 GiB` VRAM, e.g. RTX 5090 / RTX PRO 6000), drop `incoai/Flint-DFlash2-GGUF` (`Flint-DFlash2-Q8_0.gguf`) next to `Flint-v1.1-NVFP4.gguf` (or in `./dflash/` or pass `--draft` / `perf_flint --dflash`). `lunatic-local serve` auto-discovers it (`--n-draft 0` disables) with single-pass `m = 2..=8` CUDA-graphed verification, confidence gating (`LUNATIC_DFLASH_PMIN=0.45`), `FlintPrefixSlot` drafter snapshots, and `T >= 0` exact speculative rejection sampling.
+
+- **600 W `RTX PRO 6000` (`sm_120a`, `24.03 GiB` @ `32K`, zero env flags):** **`871.9 tok/s`** `tg128` (`18,628.2 tok/s` `pp4096` w/ taps, `22,444.5 tok/s` pure `M=1` `pp4096`), **`782.2 tok/s` JSON / `698.5–707.3 tok/s` Python / `370.5 tok/s` prose** end-to-end HTTP (`458.0 tok/s` CLI prose, **`385.9–447.2 tok/s`** `T=0.6` sampled), **`256/256 × 3` exact greedy parity** (`--verify-dflash-parity`) and **`100%` exact `T=0.6` seeded parity** vs `--n-draft 0`.
+
