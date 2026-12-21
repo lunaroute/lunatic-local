@@ -1113,6 +1113,7 @@ fn prefix_slot_res_end_survives_logits_eviction_and_clears_on_ephemeral_reset() 
         has_res_end,
         exact_pred: Some(42),
         exact_logits: Some(vec![0.5; 4]),
+        pinned: false,
     };
 
     // Slot 0 is oldest and has GPU `i_res_end` (`has_res_end == true`): evicting CPU `exact_logits`
