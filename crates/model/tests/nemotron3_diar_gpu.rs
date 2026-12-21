@@ -1,10 +1,14 @@
-//! Live parity test for the Nemotron-3-Diarization Metal encoder step: every step of the reference
-//! run is replayed with the reference's own speaker-cache and FIFO rows (teacher forcing), and the
-//! step's 10 ms speaker probabilities must match the f32 Transformers reference within 0.02.
+//! Live tests of the Nemotron-3-Diarization Metal engine against the f32 Transformers reference.
+//! Teacher forcing: every step of the reference run is replayed with the reference's own speaker-cache
+//! and FIFO rows, and the step's 10 ms probabilities must match within 0.02. Free running: `diarize`
+//! over whole clips must match within 0.02 on the short clips and agree on at least 98% of speech
+//! frames on the long ones (the speaker cache can diverge over a long file).
 //! Skips unless `NEMOTRON_DIAR_DIR` (model) and `NEMOTRON_DIAR_REF` (reference data) are set.
 #![cfg(all(feature = "vulkan", target_os = "macos"))]
 
-use model::cohere_audio::load_wav_16k_mono;
+use model::cohere_audio::{load_wav_16k_mono, mel_frame_count};
+use model::nemotron3_diar::parity::{frame_agreement, max_abs_diff};
+use model::nemotron3_diar::post::DiarOptions;
 use model::nemotron3_diar::refdata::RefDir;
 use model::nemotron3_diar_gpu::Nemotron3DiarGpu;
 use std::path::{Path, PathBuf};
@@ -113,4 +117,145 @@ fn run_step_without_embed_is_an_error() {
     assert_eq!((info.n_mel, info.n_enc, info.n_enc_valid), (101, 13, 13));
     assert_eq!(eng.run_step(&gpu, &[-1, 0, 12], 3).unwrap().logits10.len(), 24);
     assert!(eng.run_step(&gpu, &[0, 13], 2).is_err());
+}
+
+/// The reference's 10 ms probabilities, cut to the `n = samples / 160` rows `diarize` returns: the
+/// reference has one more row, the centred STFT's extra frame, which `extract_speaker_dict` drops
+/// with the attention mask.
+fn ref_probs(r: &RefDir, n: usize) -> Vec<[f32; 8]> {
+    let (p, shape) = r.f32("probs").unwrap();
+    assert_eq!(shape, vec![n + 1, 8], "reference probs shape");
+    p.chunks_exact(8).take(n).map(|c| c.try_into().unwrap()).collect()
+}
+
+/// Writes `[T, 8]` float32 as a version 1.0 `.npy` (C order, little-endian).
+fn write_npy(path: &Path, probs: &[[f32; 8]]) {
+    let mut header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({}, 8), }}", probs.len());
+    while (10 + header.len() + 1) % 64 != 0 {
+        header.push(' ');
+    }
+    header.push('\n');
+    let mut out = b"\x93NUMPY\x01\x00".to_vec();
+    out.extend((header.len() as u16).to_le_bytes());
+    out.extend(header.as_bytes());
+    out.extend(probs.iter().flatten().flat_map(|x| x.to_le_bytes()));
+    std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn short_clips_match_reference_within_bound() {
+    let Some((model_dir, ref_root)) = env_dirs() else { return };
+    let gpu = Gpu::new().unwrap();
+    let mut eng = Nemotron3DiarGpu::load(&gpu, &model_dir).unwrap();
+    let mut failures = Vec::new();
+    for clip in ["memo10s", "silence5s", "odd27_21s", "odd27_2s1"] {
+        let dir = Path::new(&ref_root).join(clip);
+        let r = RefDir::open(&dir).unwrap();
+        let (pcm, _) = load_wav_16k_mono(&dir.join("audio.wav")).unwrap();
+        let n = pcm.len() / 160;
+        assert_eq!(n, mel_frame_count(pcm.len()));
+        let want = ref_probs(&r, n);
+        let got = eng.diarize(&gpu, &pcm, &DiarOptions::default()).unwrap();
+        assert_eq!(got.probs.len(), n, "{clip}: probability rows");
+        let d = max_abs_diff(&want, &got.probs).unwrap();
+        let t = &got.timing;
+        println!(
+            "{clip}: {n} rows, {} steps, max |dp| {d:.4}, {} speakers; {:.1} ms (mel {:.1}, embed {:.1}, steps {:.1}, cache {:.2})",
+            t.n_steps, got.n_speakers, t.total_ms, t.mel_ms, t.embed_ms, t.steps_ms, t.cache_ms
+        );
+        if !(d <= BOUND) {
+            failures.push(format!("{clip}: max |dp| {d}"));
+        }
+    }
+    assert!(failures.is_empty(), "free-running parity over {BOUND}: {failures:?}");
+}
+
+#[test]
+fn long_clips_agree_with_reference() {
+    let Some((model_dir, ref_root)) = env_dirs() else { return };
+    let gpu = Gpu::new().unwrap();
+    let mut eng = Nemotron3DiarGpu::load(&gpu, &model_dir).unwrap();
+    let out_dir = tempfile::Builder::new().prefix("nemotron3-diar-").tempdir().unwrap().keep();
+    let mut failures = Vec::new();
+    for clip in ["lisp2m", "en2002b"] {
+        let dir = Path::new(&ref_root).join(clip);
+        let r = RefDir::open(&dir).unwrap();
+        let (pcm, _) = load_wav_16k_mono(&dir.join("audio.wav")).unwrap();
+        let n = mel_frame_count(pcm.len());
+        let want = ref_probs(&r, n);
+        let got = eng.diarize(&gpu, &pcm, &DiarOptions::default()).unwrap();
+        assert_eq!(got.probs.len(), n, "{clip}: probability rows");
+        assert_eq!(got.timing.n_steps, r.n_steps(), "{clip}: steps");
+        let (agree, map) = frame_agreement(&want, &got.probs, 0.5).unwrap();
+        let d = max_abs_diff(&want, &got.probs).unwrap();
+        let (port, refp) = (out_dir.join(format!("{clip}.port.npy")), out_dir.join(format!("{clip}.ref.npy")));
+        write_npy(&port, &got.probs);
+        write_npy(&refp, &want);
+        let t = &got.timing;
+        println!(
+            "{clip}: {n} rows, {} steps, agreement {agree:.5} (map {map:?}), max |dp| {d:.4}, {} speakers; \
+             {:.1} ms (mel {:.1}, embed {:.1}, steps {:.1}, cache {:.2}), {:.0}x real time",
+            t.n_steps,
+            got.n_speakers,
+            t.total_ms,
+            t.mel_ms,
+            t.embed_ms,
+            t.steps_ms,
+            t.cache_ms,
+            t.rtfx()
+        );
+        println!("{clip}: port probs {} ; reference probs {}", port.display(), refp.display());
+        if !(agree >= 0.98) {
+            failures.push(format!("{clip}: agreement {agree}"));
+        }
+    }
+    assert!(failures.is_empty(), "frame agreement under 0.98: {failures:?}");
+}
+
+#[test]
+fn degenerate_audio_returns_empty() {
+    let Some((model_dir, _)) = env_dirs() else { return };
+    let gpu = Gpu::new().unwrap();
+    let mut eng = Nemotron3DiarGpu::load(&gpu, &model_dir).unwrap();
+    let opts = DiarOptions::default();
+    // Under one mel frame: nothing to score, an empty result.
+    for len in [0usize, 1, 159] {
+        let res = eng.diarize(&gpu, &vec![0.1f32; len], &opts).unwrap();
+        assert!(res.probs.is_empty() && res.segments.is_empty(), "{len} samples: {} rows", res.probs.len());
+        assert_eq!((res.n_speakers, res.timing.n_steps), (0, 0), "{len} samples");
+    }
+    // 1279 samples: 7 mel frames, one real encoder frame, one step.
+    let tone: Vec<f32> = (0..1279).map(|i| 0.3 * (i as f32 * 0.07).sin()).collect();
+    let res = eng.diarize(&gpu, &tone, &opts).unwrap();
+    assert_eq!((res.probs.len(), res.timing.n_steps), (7, 1));
+    assert!(res.probs.iter().flatten().all(|p| p.is_finite()));
+    // 1280 samples: 8 mel frames, so the second encoder frame is padding (masked).
+    let res = eng.diarize(&gpu, &vec![0.0f32; 1280], &opts).unwrap();
+    assert_eq!(res.probs.len(), 8);
+    // 5 s of zeros: no speech.
+    let res = eng.diarize(&gpu, &vec![0.0f32; 80_000], &opts).unwrap();
+    assert_eq!(res.probs.len(), mel_frame_count(80_000));
+    assert!(res.segments.is_empty(), "{:?}", res.segments);
+    assert_eq!(res.n_speakers, 0);
+    // An empty result after a real one leaves the engine usable.
+    assert!(eng.diarize(&gpu, &[], &opts).unwrap().probs.is_empty());
+    assert_eq!(eng.diarize(&gpu, &tone, &opts).unwrap().probs.len(), 7);
+}
+
+#[test]
+fn profile_step_times_every_dispatch() {
+    let Some((model_dir, _)) = env_dirs() else { return };
+    let gpu = Gpu::new().unwrap();
+    let mut eng = Nemotron3DiarGpu::load(&gpu, &model_dir).unwrap();
+    assert!(eng.profile_step(&gpu, 684).is_err(), "profile_step needs an embedded file");
+    eng.embed(&gpu, &vec![0.0f32; 16_000]).unwrap();
+    let layers = eng.config().layers;
+    for l in [684usize, 380] {
+        let ops = eng.profile_step(&gpu, l).unwrap();
+        // gather + 9 dispatches per layer + final LN, proj, bias, im2col, conv, bias+ReLU, dense, head.
+        assert_eq!(ops.len(), 1 + 9 * layers + 8, "L {l}");
+        assert!(ops.iter().all(|(_, ms)| ms.is_finite() && *ms > 0.0), "{ops:?}");
+        let total: f64 = ops.iter().map(|o| o.1).sum();
+        println!("profile L={l}: {} dispatches, {total:.2} ms summed; first {:?}, last {:?}", ops.len(), ops[0], ops.last().unwrap());
+    }
 }

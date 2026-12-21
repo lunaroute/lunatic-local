@@ -27,7 +27,8 @@ use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 use crate::cohere_asr::WeightFmt;
 use crate::cohere_audio::{mel_frame_count, MelFrontend, N_MELS};
-use crate::nemotron3_diar::{Nemotron3DiarConfig, N_SPK, SILENCE, SUBSAMPLE};
+use crate::nemotron3_diar::post::{finalize, DiarOptions, DiarResult, DiarTiming};
+use crate::nemotron3_diar::{Nemotron3DiarConfig, SpeakerCache, N_SPK, SILENCE, SUBSAMPLE};
 use crate::safetensors::Safetensors;
 use crate::whisper_gpu::reorder_conv1d_k3;
 
@@ -471,7 +472,9 @@ impl Nemotron3DiarGpu {
         Ok(StepOut { probs80: probs, logits10: logits })
     }
 
-    fn build_cmd(&self, gpu: &Gpu, l: usize, n_valid: usize) -> Result<RecordedCmd> {
+    /// The dispatches of one step, in order: (name, pipeline index or `None` for the gather
+    /// pipeline, push constants, grid).
+    fn step_ops(&self, l: usize, n_valid: usize) -> Vec<StepOp> {
         let c = &self.cfg;
         let (l32, d32) = (l as u32, c.hidden as u32);
         let (h32, dh32, hh32) = (c.heads as u32, c.head_dim as u32, c.head_hidden as u32);
@@ -479,48 +482,143 @@ impl Nemotron3DiarGpu {
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let elem_gx = |cols: u32| (cols / 4).div_ceil(DIAR_WG_ELEMENTWISE);
         let sh = &self.sh;
-        let mm = gemm;
-        // (pipeline, push, grid); `None` is the gather pipeline.
-        let mut ops: Vec<(Option<usize>, Vec<u8>, (u32, u32, u32))> = Vec::new();
-        ops.push((None, diar_push(l32, d32, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+        let mut ops: Vec<StepOp> = Vec::new();
+        let mut op = |name: String, pipe: Option<usize>, (push, grid): (Vec<u8>, (u32, u32, u32))| {
+            ops.push(StepOp { name, pipe, push, grid })
+        };
+        op("gather_ln".into(), None, (diar_push(l32, d32, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
         for (li, lp) in self.layer_pipes.iter().enumerate() {
             let add = u32::from(li > 0);
-            ops.push((Some(lp.ln1), whisp_push(d32, add, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
-            let (p, g) = mm(sh.qkv, l32);
-            ops.push((Some(lp.qkv), p, g));
-            ops.push((Some(self.p_rope), diar_push(l32, h32, dh32, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
-            ops.push((Some(self.p_attn), whisp_push(l32, h32, keys, 0, 0, 0, scale, 0.0), (l32.div_ceil(ATTN_ROWS), h32, 1)));
-            let (p, g) = mm(sh.o, l32);
-            ops.push((Some(lp.o), p, g));
-            ops.push((Some(lp.ln2), whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
-            let (p, g) = mm(sh.fc1, l32);
-            ops.push((Some(lp.fc1), p, g));
-            ops.push((Some(lp.gelu), diar_push(sh.fc1.0, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(sh.fc1.0), l32, 1)));
-            let (p, g) = mm(sh.fc2, l32);
-            ops.push((Some(lp.fc2), p, g));
+            op(format!("l{li}.ln1"), Some(lp.ln1), (whisp_push(d32, add, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+            op(format!("l{li}.qkv"), Some(lp.qkv), gemm(sh.qkv, l32));
+            op(format!("l{li}.rope_split"), Some(self.p_rope), (diar_push(l32, h32, dh32, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
+            op(
+                format!("l{li}.attn"),
+                Some(self.p_attn),
+                (whisp_push(l32, h32, keys, 0, 0, 0, scale, 0.0), (l32.div_ceil(ATTN_ROWS), h32, 1)),
+            );
+            op(format!("l{li}.o"), Some(lp.o), gemm(sh.o, l32));
+            op(format!("l{li}.ln2"), Some(lp.ln2), (whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+            op(format!("l{li}.fc1"), Some(lp.fc1), gemm(sh.fc1, l32));
+            op(
+                format!("l{li}.gelu"),
+                Some(lp.gelu),
+                (diar_push(sh.fc1.0, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(sh.fc1.0), l32, 1)),
+            );
+            op(format!("l{li}.fc2"), Some(lp.fc2), gemm(sh.fc2, l32));
         }
         let t = &self.tail;
-        ops.push((Some(t.final_ln), whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
-        let (p, g) = mm(sh.proj, l32);
-        ops.push((Some(t.proj), p, g));
-        ops.push((Some(t.proj_bias), diar_push(hh32, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(hh32), l32, 1)));
-        ops.push((Some(t.im2col), whisp_push(l32, hh32, 1, 1, 0, 0, 0.0, 0.0), (hh32.div_ceil(IM2COL_WG), l32, 1)));
-        let (p, g) = mm(sh.conv, l32);
-        ops.push((Some(t.conv), p, g));
-        ops.push((Some(t.conv_bias_relu), diar_push(sh.conv.0, l32, 1, 0, 0, 0, 0.0, 0.0), (elem_gx(sh.conv.0), l32, 1)));
-        let (p, g) = mm(sh.dense, SUBSAMPLE as u32 * l32);
-        ops.push((Some(t.dense), p, g));
-        ops.push((Some(t.head_out), diar_push(l32, hh32, 0, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
+        op("final_ln".into(), Some(t.final_ln), (whisp_push(d32, 1, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
+        op("proj".into(), Some(t.proj), gemm(sh.proj, l32));
+        op("proj_bias".into(), Some(t.proj_bias), (diar_push(hh32, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(hh32), l32, 1)));
+        op("im2col".into(), Some(t.im2col), (whisp_push(l32, hh32, 1, 1, 0, 0, 0.0, 0.0), (hh32.div_ceil(IM2COL_WG), l32, 1)));
+        op("conv".into(), Some(t.conv), gemm(sh.conv, l32));
+        op(
+            "conv_bias_relu".into(),
+            Some(t.conv_bias_relu),
+            (diar_push(sh.conv.0, l32, 1, 0, 0, 0, 0.0, 0.0), (elem_gx(sh.conv.0), l32, 1)),
+        );
+        op("dense".into(), Some(t.dense), gemm(sh.dense, SUBSAMPLE as u32 * l32));
+        op("head_out".into(), Some(t.head_out), (diar_push(l32, hh32, 0, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
+        ops
+    }
 
-        let gather = self.gather.as_ref().unwrap();
+    fn op_pipe<'a>(&'a self, gather: &'a Pipe, op: &StepOp) -> &'a Pipe {
+        op.pipe.map_or(gather, |pi| &self.pipes[pi])
+    }
+
+    fn build_cmd(&self, gpu: &Gpu, l: usize, n_valid: usize) -> Result<RecordedCmd> {
+        let gather = self.gather.as_ref().context("step command without the gather pipeline")?;
+        let ops = self.step_ops(l, n_valid);
         let items: Vec<Item> = ops
             .iter()
             .enumerate()
-            .map(|(i, (pi, push, (gx, gy, gz)))| {
-                let pipe = pi.map_or(gather, |pi| &self.pipes[pi]);
-                Item::Dispatch3(pipe, push.as_slice(), *gx, *gy, *gz, i > 0)
+            .map(|(i, op)| {
+                let (gx, gy, gz) = op.grid;
+                Item::Dispatch3(self.op_pipe(gather, op), op.push.as_slice(), gx, gy, gz, i > 0)
             })
             .collect();
         gpu.record_items(&items)
     }
+
+    /// Times each dispatch of one step of `l` rows on its own (one warm-up submit, then the mean of
+    /// 5), with every row the silence embedding and no row masked. Needs a prior `embed` (the gather
+    /// pipeline binds the file's embeddings). Returns `(op name, ms)` in dispatch order; the step's
+    /// scratch is left overwritten.
+    pub fn profile_step(&mut self, gpu: &Gpu, l: usize) -> Result<Vec<(String, f64)>> {
+        const REPS: usize = 5;
+        let max_l = self.cfg.max_step_frames();
+        ensure!((1..=max_l).contains(&l), "step of {l} rows (1..={max_l} supported)");
+        let gather = self.gather.as_ref().filter(|_| self.n_enc > 0).context("profile_step without a successful embed")?;
+        gpu.write_buf(&self.keep[self.i_src], bytemuck::cast_slice(&vec![SILENCE; l]))?;
+        let mut out = Vec::new();
+        for op in self.step_ops(l, l) {
+            let (gx, gy, gz) = op.grid;
+            let cmd = gpu.record_items(&[Item::Dispatch3(self.op_pipe(gather, &op), &op.push, gx, gy, gz, false)])?;
+            gpu.submit_recorded(&cmd)?;
+            let t = Instant::now();
+            for _ in 0..REPS {
+                gpu.submit_recorded(&cmd)?;
+            }
+            out.push((op.name, t.elapsed().as_secs_f64() * 1e3 / REPS as f64));
+        }
+        Ok(out)
+    }
+
+    /// Offline diarisation of a whole 16 kHz mono recording, as the reference's offline forward:
+    /// embed the file, then for each chunk of `chunk_len` encoder frames run one step over the speaker
+    /// cache and FIFO rows, the chunk and up to `right_ctx` look-ahead frames, keep the chunk's 10 ms
+    /// rows of `sigmoid(logits)` and push the step into the speaker cache. The probabilities are cut
+    /// to the `samples / 160` real mel frames (the reference's extra masked row is dropped), then
+    /// segmented by `finalize`. Under 160 samples there is nothing to score: an empty result.
+    pub fn diarize(&mut self, gpu: &Gpu, pcm: &[f32], opts: &DiarOptions) -> Result<DiarResult> {
+        let t0 = Instant::now();
+        let mut timing = DiarTiming { audio_s: pcm.len() as f64 / 16_000.0, ..Default::default() };
+        let n = mel_frame_count(pcm.len());
+        if n == 0 {
+            // The only encoder frame would be padding: a step with no key to attend to.
+            timing.total_ms = t0.elapsed().as_secs_f64() * 1e3;
+            return Ok(finalize(Vec::new(), opts, timing));
+        }
+        let info = self.embed(gpu, pcm)?;
+        (timing.mel_ms, timing.embed_ms) = (info.mel_ms, info.embed_ms);
+        let (n_enc, chunk, right) = (info.n_enc, self.cfg.chunk_len, self.cfg.right_ctx);
+        let last_is_pad = info.n_enc_valid < n_enc;
+        let mut cache = SpeakerCache::new(&self.cfg);
+        let mut probs: Vec<[f32; N_SPK]> = Vec::with_capacity(SUBSAMPLE * n_enc);
+        for start in (0..n_enc).step_by(chunk) {
+            let end = (start + chunk).min(n_enc);
+            let ctx_end = (end + right).min(n_enc);
+            let mut sources = cache.step_sources();
+            let cached = sources.len();
+            sources.extend((start..ctx_end).map(|k| k as i32));
+            let l = sources.len();
+            // The file's padding frame is the step's last row whenever the step reaches the end.
+            let n_valid = if last_is_pad && ctx_end == n_enc { l - 1 } else { l };
+            let t = Instant::now();
+            let mut out = self.run_step(gpu, &sources, n_valid)?;
+            timing.steps_ms += t.elapsed().as_secs_f64() * 1e3;
+            // The reference zeroes the pooled probabilities of masked frames before the cache sees them.
+            for row in &mut out.probs80[n_valid..] {
+                *row = [0.0; N_SPK];
+            }
+            let t = Instant::now();
+            cache.update(&out.probs80, start as i32, end - start);
+            timing.cache_ms += t.elapsed().as_secs_f64() * 1e3;
+            let rows = &out.logits10[SUBSAMPLE * cached..SUBSAMPLE * (cached + end - start)];
+            probs.extend(rows.iter().map(|r| r.map(|x| 1.0 / (1.0 + (-x).exp()))));
+            timing.n_steps += 1;
+        }
+        // 8 * n_enc >= n + 1 rows; the reference keeps n + 1 and its mask drops the last.
+        probs.truncate(n);
+        timing.total_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(finalize(probs, opts, timing))
+    }
+}
+
+struct StepOp {
+    name: String,
+    pipe: Option<usize>,
+    push: Vec<u8>,
+    grid: (u32, u32, u32),
 }
