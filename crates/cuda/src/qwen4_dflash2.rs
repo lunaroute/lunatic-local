@@ -9,7 +9,7 @@ use crate::params::{
     Q4Df2SelectArgs,
 };
 use crate::qwen4_config::DFlash2Config;
-use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, MemBuffer, Stream};
+use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, MemBuffer, Sm, Stream};
 use crate::safetensors::{Dtype, Safetensors};
 use crate::weights::{upload_bytes, LinearWeight};
 use anyhow::{ensure, Result};
@@ -17,8 +17,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const SL_STATIC: usize = 36_864;
+const SL_STATIC_GB10: usize = 57_344;
 const SL_DYNAMIC: usize = 4_096;
-const SL_TOTAL: usize = SL_STATIC + SL_DYNAMIC;
 const TOPK_CHUNKS: usize = 32;
 
 pub struct Df2LayerWeights {
@@ -52,6 +52,7 @@ pub struct Df2Shortlist {
 
 pub struct Qwen4DFlash2 {
     pub cfg: DFlash2Config,
+    valid_vocab: usize,
     pub fc: LinearWeight,              // [H, num_taps * H]
     pub hidden_norm: DeviceBuffer,     // bf16 [H]
     pub norm: DeviceBuffer,            // bf16 [H]
@@ -120,6 +121,49 @@ fn load_ascii_code_mask(model_dir: &Path, vocab_size: usize) -> Vec<bool> {
     mask
 }
 
+fn qwen_initial_ids(
+    model_dir: &Path,
+    vocab_size: usize,
+    rank: usize,
+    pred_bytes: &[u8],
+    succ_bytes: &[u8],
+    static_len: usize,
+) -> Vec<u32> {
+    let ascii_mask = load_ascii_code_mask(model_dir, vocab_size);
+    let mut pinned: HashSet<u32> = HashSet::with_capacity(2048);
+    let mut static_ids: Vec<u32> = Vec::with_capacity(static_len + SL_DYNAMIC);
+    for id in 0..1024u32.min(vocab_size as u32) {
+        pinned.insert(id);
+        static_ids.push(id);
+    }
+    for sid in 248_044..248_078u32 {
+        if (sid as usize) < vocab_size && pinned.insert(sid) {
+            static_ids.push(sid);
+        }
+    }
+    let mut scored: Vec<(f32, u32)> = Vec::with_capacity(vocab_size - static_ids.len());
+    for v in 0..vocab_size {
+        let vu = v as u32;
+        if pinned.contains(&vu) {
+            continue;
+        }
+        let p_row = &pred_bytes[v * rank * 2..(v + 1) * rank * 2];
+        let s_row = &succ_bytes[v * rank * 2..(v + 1) * rank * 2];
+        let mut ss = 0.0f32;
+        for d in (0..rank).step_by(4) {
+            let pv = half::bf16::from_le_bytes([p_row[d * 2], p_row[d * 2 + 1]]).to_f32();
+            let sv = half::bf16::from_le_bytes([s_row[d * 2], s_row[d * 2 + 1]]).to_f32();
+            ss += pv * pv + sv * sv;
+        }
+        let mut bonus = if v < 40_000 { 1.35f32 } else if v < 100_000 { 1.15f32 } else { 1.0f32 };
+        if ascii_mask[v] {
+            bonus *= 2.5;
+        }
+        scored.push((ss.sqrt() * bonus, vu));
+    }
+    crate::host::finish_qwen_prior(static_ids, &mut scored, static_len, SL_DYNAMIC)
+}
+
 impl Qwen4DFlash2 {
     #[allow(clippy::too_many_arguments)]
     pub fn load(
@@ -128,14 +172,16 @@ impl Qwen4DFlash2 {
         kernels: &Kernels,
         model_dir: &Path,
         draft_dir: &Path,
+        cfg: DFlash2Config,
         embed_bytes: &[u8],
         lm_head: &LinearWeight,
         vocab_size: usize,
         max_commit: usize,
         max_slots: usize,
         use_fp8: bool,
+        fixed_ids: Option<Vec<u32>>,
     ) -> Result<Self> {
-        Self::load_ex(ctx, stream, kernels, model_dir, draft_dir, embed_bytes, lm_head, vocab_size, max_commit, max_slots, use_fp8, false)
+        Self::load_ex(ctx, stream, kernels, model_dir, draft_dir, cfg, embed_bytes, lm_head, vocab_size, max_commit, max_slots, use_fp8, fixed_ids, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -145,16 +191,27 @@ impl Qwen4DFlash2 {
         kernels: &Kernels,
         model_dir: &Path,
         draft_dir: &Path,
+        cfg: DFlash2Config,
         embed_bytes: &[u8],
         lm_head: &LinearWeight,
         vocab_size: usize,
         max_commit: usize,
         max_slots: usize,
         use_fp8: bool,
+        fixed_ids: Option<Vec<u32>>,
         lm_head_sharded: bool,
     ) -> Result<Self> {
         let max_slots = max_slots.clamp(1, 64);
-        let cfg = DFlash2Config::load(draft_dir)?;
+        ensure!(
+            cfg.vocab_size >= vocab_size && cfg.hidden_size > 0
+                && embed_bytes.len() / 2 / cfg.hidden_size == cfg.vocab_size,
+            "DFlash2 embedding shape does not match the target"
+        );
+        ensure!(
+            cfg.num_attention_heads.is_multiple_of(cfg.num_key_value_heads)
+                && matches!(cfg.num_attention_heads / cfg.num_key_value_heads, 4 | 8),
+            "unsupported DFlash2 query to KV head ratio"
+        );
         let st = Safetensors::open_dir(draft_dir)?;
         let h = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -246,8 +303,8 @@ impl Qwen4DFlash2 {
         } else {
             "candidate_selector.successor_codebook.weight"
         };
-        let pred_bytes = st.get(pred_name, Dtype::Bf16, &[vocab_size, cfg.selector_rank])?;
-        let succ_bytes = st.get(succ_name, Dtype::Bf16, &[vocab_size, cfg.selector_rank])?;
+        let pred_bytes = st.get(pred_name, Dtype::Bf16, &[cfg.vocab_size, cfg.selector_rank])?;
+        let succ_bytes = st.get(succ_name, Dtype::Bf16, &[cfg.vocab_size, cfg.selector_rank])?;
         let (free_cb, _) = ctx.mem_info()?;
         let (pred_book, succ_book) = if free_cb > 1_200_000_000 && !crate::runner::env_flag("Q4_HOST_CODEBOOKS") {
             (
@@ -261,66 +318,40 @@ impl Qwen4DFlash2 {
             )
         };
 
-        // Build 40,960-row FP8 shortlist (36,864 static ASCII/code/English + codebook-norm + 4,096 dynamic context).
-        // Cuts DFlash2 draft LM head + topk16 from ~470 us -> ~105 us (-0.37 ms/round) while preserving ~99.7% recall!
-        let shortlist = if !crate::runner::env_flag("Q4_NO_SHORTLIST") && vocab_size > SL_TOTAL {
+        let use_qwen_prior = vocab_size == cfg.vocab_size
+            && vocab_size > SL_STATIC + SL_DYNAMIC
+            && !crate::runner::env_flag("Q4_NO_SHORTLIST");
+        let shortlist = if fixed_ids.is_some() || use_qwen_prior {
             if lm_head_sharded || lm_head.fp8_ptrs().is_some() {
-                let rank = cfg.selector_rank;
-                let ascii_mask = load_ascii_code_mask(model_dir, vocab_size);
-                let mut pinned: HashSet<u32> = HashSet::with_capacity(2048);
-                let mut static_ids: Vec<u32> = Vec::with_capacity(SL_STATIC);
-                for id in 0..1024u32.min(vocab_size as u32) {
-                    pinned.insert(id);
-                    static_ids.push(id);
-                }
-                for sid in 248_044..248_078u32 {
-                    if (sid as usize) < vocab_size && pinned.insert(sid) {
-                        static_ids.push(sid);
-                    }
-                }
-                let mut scored: Vec<(f32, u32)> = Vec::with_capacity(vocab_size - static_ids.len());
-                for v in 0..vocab_size {
-                    let vu = v as u32;
-                    if pinned.contains(&vu) {
-                        continue;
-                    }
-                    let p_row = &pred_bytes[v * rank * 2..(v + 1) * rank * 2];
-                    let s_row = &succ_bytes[v * rank * 2..(v + 1) * rank * 2];
-                    let mut ss = 0.0f32;
-                    for d in (0..rank).step_by(4) {
-                        let pv = half::bf16::from_le_bytes([p_row[d * 2], p_row[d * 2 + 1]]).to_f32();
-                        let sv = half::bf16::from_le_bytes([s_row[d * 2], s_row[d * 2 + 1]]).to_f32();
-                        ss += pv * pv + sv * sv;
-                    }
-                    let mut bonus = if v < 40_000 { 1.35f32 } else if v < 100_000 { 1.15f32 } else { 1.0f32 };
-                    if ascii_mask[v] {
-                        bonus *= 2.5;
-                    }
-                    scored.push((ss.sqrt() * bonus, vu));
-                }
-                let need = SL_STATIC.saturating_sub(static_ids.len());
-                if need < scored.len() {
-                    scored.select_nth_unstable_by(need, |a, b| b.0.total_cmp(&a.0));
-                    for &(_, id) in &scored[..need] {
-                        static_ids.push(id);
-                    }
+                let (full_ids, dynamic_len) = if let Some(ids) = fixed_ids {
+                    ensure!(
+                        !ids.is_empty() && ids.iter().all(|&id| (id as usize) < vocab_size),
+                        "invalid DFlash2 draft vocabulary"
+                    );
+                    (ids, 0)
                 } else {
-                    for &(_, id) in &scored {
-                        static_ids.push(id);
-                    }
-                }
-                static_ids.sort_unstable();
-                let static_set: HashSet<u32> = static_ids.iter().copied().collect();
-                let mut full_ids = vec![0i32; SL_TOTAL];
-                for (i, &id) in static_ids.iter().enumerate() {
-                    full_ids[i] = id as i32;
-                }
-                let sl_ids = upload_bytes(ctx, bytemuck::cast_slice(&full_ids))?;
-                let sl_codes = DeviceBuffer::alloc(ctx, SL_TOTAL * h)?;
-                let sl_scales = DeviceBuffer::alloc(ctx, SL_TOTAL * 4)?;
+                    let static_len = if kernels.sm == Sm::Sm121a
+                        && max_slots == 1
+                        && vocab_size > SL_STATIC_GB10 + SL_DYNAMIC
+                    {
+                        SL_STATIC_GB10
+                    } else {
+                        SL_STATIC
+                    };
+                    (qwen_initial_ids(model_dir, vocab_size, cfg.selector_rank, pred_bytes, succ_bytes, static_len), SL_DYNAMIC)
+                };
+                let total_len = full_ids.len();
+                let static_len = total_len - dynamic_len;
+                let static_set = full_ids[..static_len].iter().copied().collect();
+                let dyn_ring = full_ids[static_len..].to_vec();
+                let dyn_map = dyn_ring.iter().enumerate().map(|(i, &id)| (id, static_len + i)).collect();
+                let sl_ids = DeviceBuffer::alloc(ctx, total_len * 4)?;
+                let sl_codes = DeviceBuffer::alloc(ctx, total_len * h)?;
+                let sl_scales = DeviceBuffer::alloc(ctx, total_len * 4)?;
                 let gather_pairs = DeviceBuffer::alloc(ctx, 4096 * 8)?;
 
                 let lm_head_st = if lm_head_sharded {
+                    sl_ids.write_async(0, bytemuck::cast_slice(&full_ids), stream)?;
                     let st_m = Safetensors::open_dir(model_dir)?;
                     let lm_name = if st_m.has("lm_head.weight") {
                         "lm_head.weight".to_string()
@@ -331,8 +362,8 @@ impl Qwen4DFlash2 {
                     };
                     let raw_lm = st_m.get(&lm_name, Dtype::Bf16, &[vocab_size, h])?;
                     let row_b = h * 2;
-                    for chunk_start in (0..SL_STATIC).step_by(4096) {
-                        let cnt = (SL_STATIC - chunk_start).min(4096);
+                    for chunk_start in (0..total_len).step_by(4096) {
+                        let cnt = (total_len - chunk_start).min(4096);
                         let mut bf_rows = Vec::with_capacity(cnt * row_b);
                         for j in 0..cnt {
                             let tok = full_ids[chunk_start + j] as usize;
@@ -358,13 +389,13 @@ impl Qwen4DFlash2 {
                     Some((st_m, lm_name))
                 } else {
                     let (lm_codes_ptr, lm_scales_ptr) = lm_head.fp8_ptrs().unwrap();
-                    for chunk_start in (0..SL_STATIC).step_by(4096) {
-                        let cnt = (SL_STATIC - chunk_start).min(4096);
+                    for chunk_start in (0..total_len).step_by(4096) {
+                        let cnt = (total_len - chunk_start).min(4096);
                         let mut pairs = Vec::with_capacity(cnt * 2);
                         for j in 0..cnt {
                             let slot = (chunk_start + j) as i32;
                             pairs.push(slot);
-                            pairs.push(full_ids[chunk_start + j]);
+                            pairs.push(full_ids[chunk_start + j] as i32);
                         }
                         gather_pairs.write_async(0, bytemuck::cast_slice(&pairs), stream)?;
                         let mut ga = Ink2ShortlistGatherArgs {
@@ -398,10 +429,10 @@ impl Qwen4DFlash2 {
                     sl_ids,
                     gather_pairs,
                     static_set,
-                    dyn_map: HashMap::with_capacity(SL_DYNAMIC),
-                    dyn_ring: vec![0u32; SL_DYNAMIC],
+                    dyn_map,
+                    dyn_ring,
                     dyn_cursor: 0,
-                    total_len: SL_TOTAL,
+                    total_len,
                     lm_head_st,
                 })
             } else {
@@ -411,7 +442,7 @@ impl Qwen4DFlash2 {
             None
         };
 
-        let sl_len = shortlist.as_ref().map_or(vocab_size, |s| s.total_len);
+        let sl_len = shortlist.as_ref().map_or(cfg.vocab_size, |s| s.total_len);
         let max_rows = if max_slots > 1 { max_slots * cfg.block_size } else { cfg.block_size - 1 };
         let logits_f32 = DeviceBuffer::alloc(ctx, max_rows * sl_len * 4)?;
         // Layout: `[rows * top_k]` final output followed by `[rows * TOPK_CHUNKS * top_k]` stage-1 partials!
@@ -423,6 +454,7 @@ impl Qwen4DFlash2 {
         let mb_bs = max_slots * cfg.block_size;
         Ok(Self {
             cfg,
+            valid_vocab: vocab_size,
             fc,
             hidden_norm,
             norm,
@@ -478,6 +510,9 @@ impl Qwen4DFlash2 {
         let Some(sl) = self.shortlist.as_mut() else {
             return Ok(());
         };
+        if sl.dyn_ring.is_empty() {
+            return Ok(());
+        }
         let mut pairs: Vec<i32> = Vec::new();
         for &tok in tokens {
             if (tok as usize) >= self.cfg.vocab_size || sl.static_set.contains(&tok) || sl.dyn_map.contains_key(&tok) {
@@ -486,11 +521,9 @@ impl Qwen4DFlash2 {
             let ring_idx = sl.dyn_cursor;
             sl.dyn_cursor = (sl.dyn_cursor + 1) % SL_DYNAMIC;
             let old = sl.dyn_ring[ring_idx];
-            if old != 0 {
-                sl.dyn_map.remove(&old);
-            }
+            sl.dyn_map.remove(&old);
             sl.dyn_ring[ring_idx] = tok;
-            let slot = SL_STATIC + ring_idx;
+            let slot = sl.total_len - sl.dyn_ring.len() + ring_idx;
             sl.dyn_map.insert(tok, slot);
             pairs.push(slot as i32);
             pairs.push(tok as i32);
@@ -629,6 +662,8 @@ impl Qwen4DFlash2 {
                 win: self.cfg.sliding_window as i32,
                 rope_theta: self.cfg.rope_theta,
                 eps: self.cfg.rms_norm_eps,
+                causal: self.cfg.is_causal as i32,
+                _pad: 0,
             };
             let mut lcfg = LaunchConfig::new([self.cfg.num_key_value_heads as u32, count as u32, batch_b as u32], [128, 1, 1], stream);
             lcfg.pdl = use_pdl;
@@ -665,6 +700,8 @@ impl Qwen4DFlash2 {
         d_anchor: u64,
         d_slot_ids: u64,
         d_verify_toks: u64,
+        confidences: u64,
+        embed_norm: Option<(u64, f32)>,
         mxfp8_scratch: Option<(u64, u64)>,
     ) -> Result<()> {
         ensure!(batch_b >= 1 && batch_b <= self.max_slots, "DFlash2 batch_b {batch_b} > max_slots {}", self.max_slots);
@@ -690,6 +727,21 @@ impl Qwen4DFlash2 {
         let mut lcfg_init = LaunchConfig::new([bs as u32, batch_b as u32, 1], [256, 1, 1], stream);
         lcfg_init.pdl = use_pdl;
         unsafe { kernels.launch("q4_df2_init_block8", &lcfg_init, &mut init_a)? };
+
+        if let Some((weight, eps)) = embed_norm {
+            let mut norm = Ink2RmsNormArgs {
+                x: self.block_res.ptr(),
+                weight,
+                out: self.block_res.ptr(),
+                rows: total_bs as i32,
+                dim: h as i32,
+                eps,
+                input_is_f32: 0,
+            };
+            let mut launch = LaunchConfig::new([total_bs as u32, 1, 1], [256, 1, 1], stream);
+            launch.pdl = use_pdl;
+            unsafe { kernels.launch("ink2_rms_norm_bf16", &launch, &mut norm)? };
+        }
 
         // 2. 5 causal GQA + Grouped Dynamic Conv layers
         for (l, lw) in self.layers.iter().enumerate() {
@@ -771,14 +823,21 @@ impl Qwen4DFlash2 {
                 win: self.cfg.sliding_window as i32,
                 rope_theta: self.cfg.rope_theta,
                 eps: self.cfg.rms_norm_eps,
+                causal: self.cfg.is_causal as i32,
+                _pad: 0,
             };
             let mut lcfg_ap = LaunchConfig::new([(self.cfg.num_attention_heads + self.cfg.num_key_value_heads) as u32, bs as u32, batch_b as u32], [128, 1, 1], stream);
             lcfg_ap.pdl = use_pdl;
             unsafe { kernels.launch("q4_df2_attn_prep", &lcfg_ap, &mut aa)? };
 
-            let mut lcfg_ar = LaunchConfig::new([self.cfg.num_key_value_heads as u32, bs as u32, batch_b as u32], [256, 1, 1], stream);
+            let (name, blocks, threads) = match (kernels.sm, aa.nh, aa.nkv, aa.hd, aa.win, aa.causal) {
+                (Sm::Sm121a, 16, 2, 128, 2048, 1) => ("q4_df2_attn_ring_g8", aa.nh / 2, 256),
+                (Sm::Sm121a, 32, 8, 128, 2048, 0) => ("q4_df2_attn_ring_g4", aa.nh / 2, 256),
+                _ => ("q4_df2_attn_ring", aa.nkv, 32 * (aa.nh / aa.nkv)),
+            };
+            let mut lcfg_ar = LaunchConfig::new([blocks as u32, bs as u32, batch_b as u32], [threads as u32, 1, 1], stream);
             lcfg_ar.pdl = use_pdl;
-            unsafe { kernels.launch("q4_df2_attn_ring", &lcfg_ar, &mut aa)? };
+            unsafe { kernels.launch(name, &lcfg_ar, &mut aa)? };
 
             // o_proj -> attention conv finish + residual add + fused post_attention_layernorm!
             lw.o_proj.as_ref().gemm_bf16_ex(kernels, stream, self.block_attn_out.ptr(), self.block_sub_out.ptr(), total_bs, h, q_dim, mxfp8_scratch)?;
@@ -890,6 +949,9 @@ impl Qwen4DFlash2 {
             top_k: self.cfg.selector_top_k as i32,
             hidden: h as i32,
             out_mult: self.cfg.output_multiplier,
+            valid_vocab: self.valid_vocab as i32,
+            post_softcap: if self.cfg.softcap_after_correction { self.cfg.final_logit_softcapping } else { 0.0 },
+            confidences,
         };
         let mut lcfg_tk1 = LaunchConfig::new([TOPK_CHUNKS as u32, lm_rows as u32, 1], [256, 1, 1], stream);
         lcfg_tk1.pdl = use_pdl;
@@ -922,6 +984,6 @@ impl Qwen4DFlash2 {
         d_anchor: u64,
         d_verify_toks: u64,
     ) -> Result<()> {
-        self.propose_block8_batch_async(stream, kernels, target_embed_ptr, lm_head, 1, d_pos, d_anchor, 0, d_verify_toks, None)
+        self.propose_block8_batch_async(stream, kernels, target_embed_ptr, lm_head, 1, d_pos, d_anchor, 0, d_verify_toks, 0, None, None)
     }
 }

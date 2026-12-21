@@ -66,18 +66,489 @@ fn safetensors_rejects_truncated_and_oob_offsets() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn sm121a_capabilities_and_cgroup_budget_guards() {
+    use cuda::host::{
+        cgroup_v2_available_memory, integrated_available_memory, parse_unbounded_cgroup_v2, Sm,
+    };
+
+    let sm86 = Sm::from_cc((8, 6));
+    assert_eq!(sm86, Sm::Sm86);
+    assert_eq!(sm86.arch_name(), "sm_86");
+    assert!(sm86.has_cp_async() && sm86.has_imma_s8());
+    assert!(!sm86.has_fp8_hw() && !sm86.has_pdl() && !sm86.has_clusters() && !sm86.has_nvfp4_hw());
+
+    let sm120 = Sm::from_cc((12, 0));
+    assert!(sm120.has_fp8_hw() && sm120.has_pdl() && sm120.has_clusters() && sm120.has_nvfp4_hw());
+
+    let gb10 = Sm::from_cc((12, 1));
+    assert_eq!(gb10, Sm::Sm121a);
+    assert_eq!(gb10.cc_num(), 121);
+    assert_eq!(gb10.arch_name(), "sm_121a");
+    assert!(gb10.has_cp_async() && gb10.has_imma_s8() && gb10.has_fp8_hw()
+        && gb10.has_pdl() && gb10.has_clusters() && gb10.has_nvfp4_hw());
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("cgroup.controllers"), "cpu memory\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("user.slice/sub")).unwrap();
+    std::fs::write(tmp.path().join("memory.max"), "max\n").unwrap();
+    std::fs::write(tmp.path().join("user.slice/memory.max"), "max\n").unwrap();
+    std::fs::write(tmp.path().join("user.slice/sub/memory.max"), "max\n").unwrap();
+    assert!(parse_unbounded_cgroup_v2("0::/user.slice/sub\n", tmp.path()));
+
+    // Numeric container limit anywhere in the chain rejects unbounded check,
+    // and fails closed (`None`) when `memory.current` is absent.
+    std::fs::write(tmp.path().join("user.slice/memory.max"), "125433806848\n").unwrap();
+    assert!(!parse_unbounded_cgroup_v2("0::/user.slice/sub\n", tmp.path()));
+    assert!(!parse_unbounded_cgroup_v2("1:name=systemd:/\n", tmp.path()));
+    assert_eq!(cgroup_v2_available_memory("0::/user.slice/sub\n", tmp.path()), None);
+
+    // Full-machine Docker/Vast.ai container (`125.4 GB` cap, `90 GB` current, `89 GB` reclaimable file+slab)
+    // reclaims page cache (`125.4 - (90 - 89) = 124.4 GB`), bounded by host `MemAvailable` (`122.7 GB`).
+    std::fs::write(tmp.path().join("user.slice/memory.current"), "90000000000\n").unwrap();
+    std::fs::write(
+        tmp.path().join("user.slice/memory.stat"),
+        "anon 1000000000\nfile 88500000000\ninactive_file 88000000000\nslab_reclaimable 1000000000\n",
+    )
+    .unwrap();
+    assert_eq!(
+        cgroup_v2_available_memory("0::/user.slice/sub\n", tmp.path()),
+        Some(124_433_806_848),
+    );
+    assert_eq!(
+        integrated_available_memory(122_756_388_000, "0::/user.slice/sub\n", tmp.path()),
+        Some(122_756_388_000),
+    );
+
+    // Tighter nested container (`16 GiB` cap, `6 GB` current, `2 GB` inactive_file -> `16 GiB - 4 GB`)
+    // strictly caps integrated headroom below host `MemAvailable`.
+    std::fs::write(tmp.path().join("user.slice/sub/memory.max"), "17179869184\n").unwrap();
+    std::fs::write(tmp.path().join("user.slice/sub/memory.current"), "6000000000\n").unwrap();
+    std::fs::write(tmp.path().join("user.slice/sub/memory.stat"), "inactive_file 2000000000\n").unwrap();
+    assert_eq!(
+        integrated_available_memory(122_756_388_000, "0::/user.slice/sub\n", tmp.path()),
+        Some(13_179_869_184),
+    );
+}
+
+#[test]
+fn qwen4_device_ple_headroom_policy_requires_16gib_reserve() {
+    use cuda::host::should_upload_device_ple;
+    let ple_20g = 21usize << 30;
+    // Default (opt-in unset) stays on instant zero-copy mmap startup.
+    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 1, 1, false));
+    // 32 GiB RTX 5090 (~13 GiB free after trunk): stays on mmap PLE even when requested.
+    assert!(!should_upload_device_ple(13usize << 30, ple_20g, 1, 1, true));
+    // 128 GiB GB10 (~95 GiB reclaimable UMA free after trunk) with LUNATIC_DEVICE_PLE=1: uploads PLE!
+    assert!(should_upload_device_ple(95usize << 30, ple_20g, 1, 1, true));
+    // Exact boundary: ple_bytes + 16 GiB passes, 1 byte less rejects.
+    assert!(should_upload_device_ple(ple_20g + (16usize << 30), ple_20g, 1, 1, true));
+    assert!(!should_upload_device_ple(ple_20g + (16usize << 30) - 1, ple_20g, 1, 1, true));
+    // Multi-slot, TP>1, or empty table stays on mmap PLE.
+    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 4, 1, true));
+    assert!(!should_upload_device_ple(95usize << 30, ple_20g, 1, 2, true));
+    assert!(!should_upload_device_ple(95usize << 30, 0, 1, 1, true));
+}
+
+#[test]
+fn inkling_sample_seed_is_bijective_across_positions() {
+    use cuda::host::inkling_sample_seed;
+    use std::collections::HashSet;
+    let seeds: HashSet<u64> = (0..1024).map(|pos| inkling_sample_seed(42, pos)).collect();
+    assert_eq!(seeds.len(), 1024);
+    assert_ne!(inkling_sample_seed(42, 0), 42);
+    assert_ne!(inkling_sample_seed(42, 7), inkling_sample_seed(43, 7));
+}
+
+#[test]
+fn burst_cap_never_commits_past_max_new_or_ctx() {
+    use cuda::host::max_burst_draft_tokens;
+    // Emitted 1 of max_new=1 -> 0 draft tokens allowed (must stop immediately).
+    assert_eq!(max_burst_draft_tokens(1, 1, 10, 128), 0);
+    // Emitted 10 of max_new=12 -> at most 1 draft token (`batch = [cur, d0]`, m=2 -> emits d0 + bonus = 12).
+    assert_eq!(max_burst_draft_tokens(10, 12, 10, 128), 1);
+    // Plenary room -> caps at 3 (`m = 4`).
+    assert_eq!(max_burst_draft_tokens(1, 64, 10, 128), 3);
+    // Near ctx_cap (`pos = 125`, `ctx_cap = 128`) -> `ctx_cap - pos - 1 = 2` -> at most 2 draft tokens (`pos0 + 3 <= 128`).
+    assert_eq!(max_burst_draft_tokens(1, 64, 125, 128), 2);
+    assert_eq!(max_burst_draft_tokens(1, 64, 127, 128), 0);
+}
+
+#[test]
+fn nemochonk_params_parses_72_sublayers_into_40_blocks_and_mtp() -> Result<()> {
+    use cuda::nemochonk_config::{NemoChonkConfig, NemoFfnKind, NemoMixerKind};
+
+    let raw_params = r#"{
+      "dim": 3072,
+      "n_layers": 72,
+      "head_dim": 256,
+      "hidden_dim": 12288,
+      "n_heads": 16,
+      "n_kv_heads": 1,
+      "rope_theta": 10000.0,
+      "norm_eps": 1e-05,
+      "vocab_size": 262144,
+      "tied_embeddings": false,
+      "max_position_embeddings": 1048576,
+      "nope": "nope",
+      "dsa": {
+        "topk": 2048,
+        "n_heads": 4,
+        "head_dim": 128,
+        "rope_head_dim": 0,
+        "match_nope": true,
+        "norm_eps": 1e-06,
+        "sharing": "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off",
+        "fp8_indexer": true,
+        "fp8_kv_cache": true
+      },
+      "moe": {
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+        "routed_scale": 3.16,
+        "expert_hidden_dim": 4096,
+        "num_shared_experts": 1,
+        "expert_latent_dim": 768,
+        "expert_latent_rms_norm": true,
+        "shortcut_moe_pos1": true,
+        "experts_fake_quant": "mxfp4",
+        "renorm_strategy": "NORMALIZED_SIGMOID",
+        "use_load_balancing_bias": true,
+        "router_bias_space": "score"
+      },
+      "mtp": {
+        "n_layers": 1,
+        "depth": 3,
+        "norm_strategy": "megatron",
+        "is_moe": true,
+        "nope": "nope",
+        "shortcut_moe": true,
+        "dsa": {
+          "topk": 2048,
+          "n_heads": 4,
+          "head_dim": 128,
+          "norm_eps": 1e-06,
+          "fp8_indexer": true,
+          "fp8_kv_cache": false
+        }
+      },
+      "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+      "ffn_type": "squared_relu",
+      "squared_relu_tanh_clamp_scale": 16.0,
+      "gdp": {
+        "n_qk_heads": 24,
+        "n_v_heads": 24,
+        "qk_head_dim": 128,
+        "v_head_dim": 64,
+        "conv_kernel_size": 4,
+        "output_gate": "mamba2",
+        "num_householder": 3
+      },
+      "residual": {
+        "wide_residual": {
+          "num_residuals": 3,
+          "retention": {
+            "init": 0.999,
+            "max_forget": 0.1
+          }
+        }
+      }
+    }"#;
+
+    let cfg = NemoChonkConfig::from_params_json_str(raw_params)?;
+    assert_eq!(cfg.blocks.len(), 40);
+    assert_eq!(cfg.num_gdp_blocks(), 32);
+    assert_eq!(cfg.num_dsa_blocks(), 8);
+    assert_eq!(cfg.blocks[0].mixer, NemoMixerKind::Gdp);
+    assert_eq!(cfg.blocks[0].ffn, NemoFfnKind::Dense);
+    assert_eq!(cfg.blocks[0].mixer_sublayer, 0);
+    assert_eq!(cfg.blocks[0].ffn_sublayer, Some(1));
+    assert_eq!(cfg.blocks[2].mixer, NemoMixerKind::Gdp);
+    assert_eq!(cfg.blocks[2].ffn, NemoFfnKind::None);
+    assert_eq!(cfg.blocks[2].ffn_sublayer, None);
+    assert_eq!(cfg.blocks[3].mixer, NemoMixerKind::Dsa { has_indexer: true });
+    assert_eq!(cfg.blocks[3].ffn, NemoFfnKind::LatentMoE);
+    assert_eq!(cfg.blocks[3].mixer_sublayer, 5);
+    assert_eq!(cfg.blocks[3].ffn_sublayer, Some(6));
+    assert_eq!(cfg.blocks[39].mixer_sublayer, 70);
+    assert_eq!(cfg.blocks[39].ffn_sublayer, Some(71));
+    assert_eq!(cfg.mtp_depth, 3);
+    assert_eq!(cfg.gdp_conv_dim(), 3072 + 3 * (3072 + 1536));
+    Ok(())
+}
+
+#[test]
+fn nemochonk_mxfp8_conversion_and_cpu_reference_oracles_match_spec() -> Result<()> {
+    use cuda::nemochonk_config::{
+        cpu_clamped_relu2, cpu_gdp_h3_step_and_gated_norm, cpu_sigmoid_bias_topk,
+        cpu_wide_write_read_rmsnorm, quantize_bf16_qscale_to_mxfp8_cpu,
+    };
+    use half::bf16;
+
+    // 1. BF16 + power-of-two F32 qscale_weight [1, 2] -> MXFP8 E4M3 [1, 64] + UE8M0 [1, 2]
+    let mut bf16_row = vec![0u8; 64 * 2];
+    for i in 0..32 {
+        let b = bf16::from_f32(1.5).to_le_bytes();
+        bf16_row[2 * i..2 * i + 2].copy_from_slice(&b);
+    }
+    for i in 32..64 {
+        let b = bf16::from_f32(-6.0).to_le_bytes();
+        bf16_row[2 * i..2 * i + 2].copy_from_slice(&b);
+    }
+    let scales_f32 = [0.5f32, 2.0f32]; // 2^-1 (exp=126), 2^1 (exp=128) -> scaled values +3.0 and -3.0
+    let (codes, e8m0) = quantize_bf16_qscale_to_mxfp8_cpu(&bf16_row, bytemuck::cast_slice(&scales_f32), 1, 64)?;
+    assert_eq!(e8m0, vec![126u8, 128u8]);
+    assert_eq!(codes.len(), 64);
+
+    // 2. Clamped squared ReLU: negative -> 0, huge positive -> saturates at 16^2 = 256
+    assert_eq!(cpu_clamped_relu2(-5.0, 16.0), 0.0);
+    assert!((cpu_clamped_relu2(1000.0, 16.0) - 256.0).abs() < 1e-3);
+
+    // 3. Score-space sigmoid router with load-balancing bias & routed_scale = 3.16
+    let logits = [0.0f32, -2.0, 2.0, 0.1]; // sigmoids: [0.5, 0.1192, 0.8808, 0.5250]
+    let bias = [0.5f32, 0.0, -0.5, 0.0];   // keys:     [1.0, 0.1192, 0.3808, 0.5250] -> top-2 ids = [0, 3]!
+    let (ids, wts) = cpu_sigmoid_bias_topk(&logits, &bias, 2, 3.16);
+    assert_eq!(ids, vec![0, 3]);
+    assert!((wts.iter().sum::<f32>() - 3.16).abs() < 1e-5);
+
+    // 4. WideResidual BF16 read-factor rounding & dual update
+    let mut streams = vec![bf16::from_f32(1.0); 3 * 4];
+    let update = vec![bf16::from_f32(0.5); 4];
+    let extra = vec![bf16::from_f32(0.5); 4];
+    let norm_w = vec![bf16::from_f32(1.0); 4];
+    let w_l = [bf16::from_f32(0.0); 3];
+    let r_l = [bf16::from_f32(0.0); 3];
+    let rd_l = [bf16::from_f32(0.0); 3];
+    let out = cpu_wide_write_read_rmsnorm(
+        &mut streams,
+        Some(&update),
+        Some(&extra),
+        Some(&w_l),
+        Some(&r_l),
+        0.1,
+        &rd_l,
+        &norm_w,
+        1e-5,
+        1,
+        4,
+    );
+    assert_eq!(out.len(), 4);
+
+    // 5. 3-Householder GDP single-decay + post-gate RMSNorm (`norm_before_gate = False`)
+    let mut state = vec![0.0f32; 2 * 4 * 8]; // 2 heads, V=4, K=8
+    let q = vec![1.0f32; 2 * 8];
+    let k = vec![0.5f32; 2 * 3 * 8];
+    let v = vec![2.0f32; 2 * 3 * 4];
+    let gate = vec![1.0f32; 2 * 4];
+    let o_norm_w = vec![1.0f32; 2 * 4];
+    let out_gdp = cpu_gdp_h3_step_and_gated_norm(
+        &mut state,
+        &q,
+        &k,
+        &v,
+        &[0.1, -0.2],
+        &[0.0; 6],
+        &[0.0, 0.0],
+        &[0.0, 0.0],
+        &gate,
+        &o_norm_w,
+        1e-5,
+        2,
+        3,
+        8,
+        4,
+    );
+    assert_eq!(out_gdp.len(), 8);
+    assert!(out_gdp.iter().all(|x| x.is_finite() && x.abs() > 0.0));
+    Ok(())
+}
+
+#[test]
+fn nemochonk_toy_checkpoint_roundtrips_consolidated_safetensors_and_tekken() -> Result<()> {
+    use cuda::nemochonk_config::{cpu_nemochonk_forward_logits, write_toy_nemochonk_checkpoint, NemoChonkConfig};
+
+    let dir = tempfile::tempdir()?;
+    let cfg = write_toy_nemochonk_checkpoint(dir.path())?;
+    assert!(NemoChonkConfig::is_nemochonk_dir(dir.path()));
+    let loaded = NemoChonkConfig::from_dir(dir.path())?;
+    assert_eq!(loaded.blocks.len(), cfg.blocks.len());
+
+    let tok = tokenizer::Tokenizer::from_hf_dir(dir.path())?;
+    assert!(tok.is_tekken());
+    let st = cuda::safetensors::Safetensors::open_dir(dir.path())?;
+    assert!(st.has("tok_embeddings.weight"));
+    assert!(st.has("mtp_linear.weight"));
+
+    let logits = cpu_nemochonk_forward_logits(dir.path(), &[1, 1001, 1002, 1003])?;
+    assert_eq!(logits.len(), cfg.vocab_size);
+    assert!(logits.iter().all(|v| v.is_finite()));
+    Ok(())
+}
+
+#[test]
+fn df2_candidate_prior_excludes_padding_and_orders_equal_norms_by_id() {
+    use half::bf16;
+    let values = [3.0f32, 4.0, 0.0, 5.0, 6.0, 0.0, 100.0, 100.0];
+    let bytes: Vec<_> = values.iter().flat_map(|&v| bf16::from_f32(v).to_le_bytes()).collect();
+    assert_eq!(cuda::host::markov_top_ids(&bytes, 2, 3, 2), [0, 2]);
+    assert_eq!(cuda::host::markov_top_ids(&bytes, 2, 3, 3), [0, 1, 2]);
+}
+
+#[test]
+fn qwen_prior_populates_every_projection_row() {
+    use std::collections::HashSet;
+    for static_len in [36_864usize, 57_344usize] {
+        let dyn_len = 4_096usize;
+        let total_len = static_len + dyn_len;
+        let mut scored: Vec<_> = (1..=total_len as u32).map(|id| (id as f32, id)).collect();
+        let ids = cuda::host::finish_qwen_prior(vec![0], &mut scored, static_len, dyn_len);
+        assert_eq!(ids.len(), total_len);
+        assert_eq!(ids[0], 0);
+        assert!(ids[1..static_len].iter().copied().eq(dyn_len as u32 + 2..=total_len as u32));
+        assert!(ids[static_len..].iter().copied().eq(2..=dyn_len as u32 + 1));
+
+        for row in &mut scored {
+            row.0 = 1.0;
+        }
+        let ids = cuda::host::finish_qwen_prior(vec![0], &mut scored, static_len, dyn_len);
+        assert_eq!(ids.len(), total_len);
+        assert_eq!(ids.iter().copied().collect::<HashSet<_>>().len(), total_len);
+    }
+}
+
+#[test]
+fn native_qwen4_batch_hc_preserves_default_reduction_and_covers_active_slots() {
+    use cuda::host::{hc_down_splits, hc_split_limit, verification_rows};
+    for slots in 1..=64usize {
+        assert_eq!(verification_rows(slots, false), 64);
+        let capacity = verification_rows(slots, true);
+        assert_eq!(capacity, 64.max(slots * 16));
+        for active in 1..=slots {
+            for width in [8, 16] {
+                assert!(active * width <= capacity);
+            }
+        }
+    }
+    for slots in 2..=64usize {
+        for draft in [false, true] {
+            let rows = verification_rows(slots, draft);
+            let widths: &[usize] = if draft { &[1, 8, 16] } else { &[1] };
+            for chunk in [64, 65, 2048, 4096] {
+                assert_eq!(hc_split_limit(chunk, rows, false), chunk);
+                let limit = hc_split_limit(chunk, rows, true);
+                for m in 1..=chunk {
+                    let splits = hc_down_splits(m, limit);
+                    assert_eq!(splits, hc_down_splits(m, 2048), "prefill m={m}, chunk={chunk}");
+                    assert!(m * splits as usize <= chunk.max(rows).max(limit));
+                }
+                for active in 1..=slots {
+                    for &width in widths {
+                        let m = active * width;
+                        let splits = hc_down_splits(m, limit);
+                        assert_eq!(splits, hc_down_splits(m, 2048), "m={m}, chunk={chunk}");
+                        assert!(m * splits as usize <= chunk.max(rows).max(limit));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn verification_never_crosses_the_dense_attention_boundary() {
+    use cuda::host::verify_span;
+    let budget = 2048usize;
+    for width in [4, 8, 12, 16] {
+        for left in 0..=width {
+            let pos = budget - left;
+            let (w, dense) = verify_span(pos, width, budget);
+            assert!((1..=width).contains(&w));
+            assert!((pos..pos + w).all(|row| (row < budget) == dense));
+            assert!(w == width || pos + w == budget);
+        }
+    }
+}
+
+#[test]
+fn qwen4_periodic_proposals_keep_anchor_and_stay_in_vocabulary() {
+    use cuda::host::propose_periodic_history;
+    let mut hist = Vec::new();
+    let mut block = [99u32; 32];
+    for n in 0..3u32 {
+        let mut record = std::array::from_fn::<_, 16, _>(|i| i as u32);
+        record[1] = 40 + n;
+        record[7] = 50 + n % 2;
+        record[8] = 60 + 2 * n;
+        record[9] = 70 - 3 * n;
+        hist.extend_from_slice(&record);
+        if n < 2 {
+            assert!(!propose_periodic_history(&hist, &mut block, 100));
+        }
+    }
+    block[0] = 15;
+    assert!(propose_periodic_history(&hist, &mut block, 100));
+    assert_eq!(&block[..16], &[15, 0, 99, 2, 3, 4, 5, 6, 51, 66, 61, 10, 11, 12, 13, 14]);
+    assert!(block[16..].iter().all(|&v| v == 99));
+
+    let mut hist2 = Vec::new();
+    for n in 0..3u32 {
+        let mut record = [1u32; 16];
+        record[7] = 2 - n;
+        record[8] = 13 + n;
+        hist2.extend_from_slice(&record);
+    }
+    let mut block2 = [1u32; 32];
+    assert!(propose_periodic_history(&hist2, &mut block2, 16));
+    assert_eq!(&block2[8..10], &[0, 15]);
+}
+
+#[test]
+fn native_qwen4_prefix_tracks_only_live_tokens() {
+    use cuda::host::PromptCacheKeys;
+    let mut cache = PromptCacheKeys::default();
+    let ids = [1u32, 2, 3, 4];
+    assert_eq!(cache.lookup(&ids, false, true), None);
+    cache.boundary.extend_from_slice(&ids[..3]);
+    cache.end.extend_from_slice(&ids);
+    assert_eq!(cache.lookup(&ids, false, true), Some((false, 4)));
+    assert_eq!(cache.lookup(&[1, 2, 3, 4, 5], false, true), Some((true, 3)));
+    assert_eq!(cache.lookup(&ids, false, true), Some((true, 3)));
+    assert_eq!(cache.lookup(&[1, 2, 9], false, true), None);
+    assert_eq!(cache.lookup(&ids, false, true), None);
+    cache.boundary.extend_from_slice(&ids);
+    assert_eq!(cache.lookup(&ids, true, false), None);
+    cache.boundary.extend_from_slice(&ids);
+    assert_eq!(cache.lookup(&ids, true, true), None);
+}
+
 #[cfg(feature = "cuda")]
 #[test]
-fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> Result<()> {
-    assert_eq!(cuda::BUILD_SM, "sm_120a");
-    assert!(cuda::CUBINS.len() >= 9, "expected >= 9 compiled sm_120a cubin modules");
-    let mut all_names = std::collections::HashSet::new();
-    for &(stem, bytes) in cuda::CUBINS {
-        let names = cuda::runtime::cubin_kernel_names(bytes)?;
-        assert!(!names.is_empty(), "cubin {stem} had no .text.* kernels");
-        all_names.extend(names);
+fn embedded_cubins_match_the_build_targets() {
+    use cuda::runtime::cubins_for_arch;
+
+    let archs: Vec<_> = cuda::CUBIN_TABLES.iter().map(|&(name, _)| name).collect();
+    if let Some(list) = option_env!("CUDA_ARCHS").filter(|s| s.split(',').any(|v| !v.trim().is_empty())) {
+        assert_eq!(archs, list.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>());
+    } else if option_env!("CUDA_SM").is_none() && option_env!("CUDA_EXTRA_ARCH").is_none() {
+        if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+            assert_eq!(archs, ["sm_121a"]);
+        } else {
+            assert_eq!(archs, ["sm_120a", "sm_86"]);
+        }
     }
-    for req in [
+    assert_eq!(cuda::BUILD_SM, archs[0]);
+    for (arch, table) in cuda::CUBIN_TABLES {
+        assert_eq!(cubins_for_arch(arch).unwrap().0, *arch);
+        assert_eq!(table.len(), cuda::CUBINS.len());
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn embedded_cubins_expose_all_required_elf_entrypoints_without_gpu() -> Result<()> {
+    assert!(cuda::CUBINS.len() >= 9, "expected >= 9 compiled cubin modules");
+    let mut all_names = std::collections::HashSet::new();
+    let required = [
         "ink2_rms_norm_bf16",
         "ink2_ctrl_fused_cluster8",
         "ink2_moe_prep_fused",
@@ -90,6 +561,7 @@ fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> R
         "ink2_gqa_verify_tc_splitk",
         "ink2_sconv_2d_fwd",
         "ink2_sconv_commit_batched",
+        "ink2_df2_pack_taps",
         "ink2_mtp_mix_rmsnorm",
         "ink2_mtp_rnn_fused_step",
         "ink2_mtp_base_max",
@@ -115,53 +587,17 @@ fn embedded_sm120a_cubins_expose_all_required_elf_entrypoints_without_gpu() -> R
         "ink2_gather_rows_bf16",
         "ink2_sconv_commit_ragged",
         "ink2_sample_rows_f32",
-    ] {
-        assert!(all_names.contains(req), "sm_120a ELF cubins missing {req}");
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn embedded_sm86_cubins_compile_by_default_and_match_capability_matrix() -> Result<()> {
-    use cuda::runtime::{cubins_for_arch, Sm};
-
-    let sm86 = Sm::from_cc((8, 6));
-    assert_eq!(sm86, Sm::Sm86);
-    assert_eq!(sm86.arch_name(), "sm_86");
-    assert!(sm86.has_cp_async());
-    assert!(sm86.has_imma_s8());
-    assert!(!sm86.has_fp8_hw());
-    assert!(!sm86.has_pdl());
-    assert!(!sm86.has_clusters());
-    assert!(!sm86.has_nvfp4_hw());
-
-    let sm120 = Sm::from_cc((12, 0));
-    assert!(sm120.has_fp8_hw() && sm120.has_pdl() && sm120.has_clusters() && sm120.has_nvfp4_hw());
-
-    let (matched, sm86_tbl) = cubins_for_arch("sm_86").expect("sm_86 cubin table must be embedded by default");
-    assert_eq!(matched, "sm_86");
-    assert_eq!(sm86_tbl.len(), cuda::CUBINS.len());
-    let mut all_names = std::collections::HashSet::new();
-    for &(stem, bytes) in sm86_tbl {
-        let names = cuda::runtime::cubin_kernel_names(bytes)?;
-        assert!(!names.is_empty(), "sm_86 cubin {stem} had no .text.* kernels");
-        all_names.extend(names);
-    }
-    for req in [
-        "ink2_rms_norm_bf16",
-        "ink2_moe_prep_fused",
-        "ink2_nvfp4_w13_swiglu",
-        "ink2_nvfp4_w2",
-        "ink2_mxfp8_w13_swiglu",
-        "ink2_mxfp8_w2",
-        "ink2_gqa_prefill_tc",
-        "ink2_gqa_verify_tc_splitk",
-        "ink2_sconv_2d_fwd",
-        "ink2_bf16_tc_gemm_64x64",
-        "ink2_sample_rows_f32",
-    ] {
-        assert!(all_names.contains(req), "sm_86 ELF cubins missing {req}");
+    ];
+    for &(arch, table) in cuda::CUBIN_TABLES {
+        all_names.clear();
+        for &(stem, bytes) in table {
+            let names = cuda::runtime::cubin_kernel_names(bytes)?;
+            assert!(!names.is_empty(), "{arch} cubin {stem} had no .text.* kernels");
+            all_names.extend(names);
+        }
+        for req in required {
+            assert!(all_names.contains(req), "{arch} ELF cubins missing {req}");
+        }
     }
     Ok(())
 }
@@ -273,13 +709,12 @@ fn sm86_simd_e4m3x2_and_e2m1x4_bit_formulas_are_exhaustive_exact() {
 
 #[cfg(feature = "cuda")]
 #[test]
-fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()> {
+fn cubins_load_all_ink2_kernels_on_device() -> Result<()> {
     use cuda::params::{Ink2MoeMxfp8Args, Ink2MoeNvfp4Args, Ink2MoePrepFusedArgs, Ink2RmsNormArgs};
     use cuda::runtime::{Context, Device, DeviceBuffer, Graph, Kernels, LaunchConfig, Sm, Stream};
     use half::bf16;
 
-    assert_eq!(cuda::BUILD_SM, "sm_120a");
-    assert!(!cuda::CUBINS.is_empty(), "sm_120a cubins must be embedded");
+    assert!(!cuda::CUBINS.is_empty(), "primary cubins must be embedded");
     if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skipping CUDA device launch in kernels_smoke: no CUDA GPU");
         return Ok(());
@@ -302,6 +737,7 @@ fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()>
         "ink2_gqa_prefill_tc",
         "ink2_gqa_decode_g3_splitk",
         "ink2_sconv_2d_fwd",
+        "ink2_df2_pack_taps",
         "ink2_mtp_mix_rmsnorm",
     ] {
         assert!(kernels.has(req), "missing kernel {req}");
@@ -480,6 +916,107 @@ fn cubins_compile_for_sm120a_and_load_all_ink2_kernels_on_device() -> Result<()>
 
 #[cfg(feature = "cuda")]
 #[test]
+fn inkling_clips_scaled_queries_and_relative_vectors() -> Result<()> {
+    use cuda::params::{Ink2AttnPrepArgs, Ink2QkClipArgs};
+    use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
+    use half::bf16;
+
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
+    let upload = |v: &[f32]| -> Result<DeviceBuffer> {
+        let buf = DeviceBuffer::alloc(&ctx, v.len() * 2)?;
+        let bits: Vec<_> = v.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
+        buf.write(0, bytemuck::cast_slice(&bits))?;
+        Ok(buf)
+    };
+    let vectors = |dim: usize| {
+        let mut x = vec![0.; 2 * dim];
+        let mut scale = vec![1.; 2 * dim];
+        x[0] = 1.5;
+        x[dim - 1] = 2.;
+        x[dim] = 6.;
+        x[2 * dim - 1] = 8.;
+        scale[0] = -4.;
+        scale[dim - 1] = 4.;
+        scale[dim] = 0.5;
+        scale[2 * dim - 1] = 0.25;
+        (x, scale)
+    };
+    let hd = 128;
+    let (q, qs) = vectors(hd);
+    let q_scale = upload(&qs)?;
+    for dr in [16, 64] {
+        let (r, rs) = vectors(dr);
+        let r_scale = upload(&rs)?;
+        let mut row = [q.as_slice(), &r].concat();
+        row.resize(2 * q.len() + r.len() + 2, 0.);
+        let packed = upload(&row.repeat(2))?;
+        let gate = DeviceBuffer::alloc(&ctx, q.len() * 4)?;
+        let sink = DeviceBuffer::alloc(&ctx, 2 * 2 * 2)?;
+        let qo = DeviceBuffer::alloc(&ctx, q.len() * 4)?;
+        let ro = DeviceBuffer::alloc(&ctx, r.len() * 4)?;
+        let mut prep = Ink2AttnPrepArgs {
+            qpack: packed.ptr(),
+            q_scale: q_scale.ptr(),
+            rel_scale: r_scale.ptr(),
+            q_clipped: qo.ptr(),
+            r_clipped: ro.ptr(),
+            gate_out: gate.ptr(),
+            sink_out: sink.ptr(),
+            tokens: 2,
+            n_heads: 2,
+            head_dim: hd as i32,
+            d_rel: dr as i32,
+            log_floor: 1,
+            log_alpha: 1.,
+            qk_clip: 5.,
+            rel_clip: 5.,
+            clip_eps: 1e-6,
+            ..Default::default()
+        };
+        let cfg = LaunchConfig::new([2, 2, 1], [128, 1, 1], &stream);
+        unsafe { kernels.launch("ink2_attn_prep_fused", &cfg, &mut prep)? };
+        stream.synchronize()?;
+        for (x, scale, sc, out, dim) in [(&q, &qs, &q_scale, &qo, hd), (&r, &rs, &r_scale, &ro, dr)] {
+            let check = |name: &str| -> Result<()> {
+                let mut actual = vec![0u16; 2 * x.len()];
+                out.read(0, bytemuck::cast_slice_mut(&mut actual))?;
+                for (t, tau) in [1., 1. + 2.0f32.ln()].into_iter().enumerate() {
+                    for h in 0..2 {
+                        let range = h * dim..(h + 1) * dim;
+                        let want = model::inkling::l2_clip(&x[range.clone()], Some(&scale[range]), 5.);
+                        for (j, y) in want.into_iter().enumerate() {
+                            let got = bf16::from_bits(actual[(2 * t + h) * dim + j]).to_f32();
+                            assert_eq!(got, bf16::from_f32(y * tau).to_f32(), "{name} dim={dim} t={t} head={h} j={j}");
+                        }
+                    }
+                }
+                Ok(())
+            };
+            check("fused")?;
+            let raw = upload(&x.repeat(2))?;
+            let mut args = Ink2QkClipArgs {
+                x: raw.ptr(), scale: sc.ptr(), out: out.ptr(),
+                tokens: 2, n_heads: 2, dim: dim as i32,
+                log_floor: 1, log_alpha: 1., threshold: 5., eps: 1e-6,
+                ..Default::default()
+            };
+            let cfg = LaunchConfig::new([4, 1, 1], [128, 1, 1], &stream);
+            unsafe { kernels.launch("ink2_qk_l2_clip", &cfg, &mut args)? };
+            stream.synchronize()?;
+            check("standalone")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
 fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
     use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, Sm, Stream};
     use cuda::weights::LinearWeight;
@@ -497,7 +1034,7 @@ fn w8a16_gemv_m16_and_fp8_tc_128x128_match_cpu_reference() -> Result<()> {
         "ink2_fp8_tc_gemm_128x128",
         "ink2_gqa_prefill_fp8_tc",
     ] {
-        assert!(all_names.contains(req), "sm_120a cubins missing {req}");
+        assert!(all_names.contains(req), "{} cubins missing {req}", cuda::BUILD_SM);
     }
     if !cuda::runtime::has_cuda_gpu() {
         return Ok(());

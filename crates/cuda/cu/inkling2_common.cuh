@@ -895,6 +895,29 @@ LF_DEV float ink2_block_sum(float v, float* smem) {
     return sum;
 }
 
+// Learned Q and relative scales belong to the vector whose L2 norm is clipped.
+template<bool Warp>
+LF_DEV void ink2_clip_head(const bf16_t* src, const bf16_t* scale, bf16_t* dst,
+                           int dim, float limit, float eps, float tau, float* scratch) {
+    const int lane = threadIdx.x;
+    const int stride = Warp ? 32 : blockDim.x;
+    auto scaled = [&](int d) {
+        return lf_bf(src[d]) * (scale ? lf_bf(scale[d]) : 1.f);
+    };
+    const float first = lane < dim ? scaled(lane) : 0.f;
+    float sq = first * first;
+    for (int d = lane + stride; d < dim; d += stride) {
+        float x = scaled(d);
+        sq += x * x;
+    }
+    sq = Warp ? lf_warp_sum(sq) : ink2_block_sum(sq, scratch);
+    const float factor = fminf(1.f, limit / (sqrtf(sq) + eps)) * tau;
+    if (lane < dim) dst[lane] = lf_tobf(first * factor);
+    for (int d = lane + stride; d < dim; d += stride) {
+        dst[d] = lf_tobf(scaled(d) * factor);
+    }
+}
+
 // Block-wide max reduction over up to 32 warps.
 LF_DEV float ink2_block_max(float v, float* smem) {
     v = lf_warp_max(v);

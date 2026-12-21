@@ -27,6 +27,11 @@ pub fn pipe_vit_op(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
+    #[cfg(not(target_os = "macos"))]
+    if spec_op == VIT_OP_BIAS_ROPE_QKV && use_vit_wmma(gpu) {
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/vit_rope_wmma.spv"));
+        return gpu.new_pipe_sg(shader, &[b0, b1, b2, b3, b4, b5, b6, b7], 32, 64, &[], Some(32));
+    }
     // `LUNATIC_VIT_OPS_NATIVE` (default ON): native Metal port of `vit_ops.comp`.
     // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
     static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -43,6 +48,10 @@ pub fn pipe_vit_op(
         &[(0, spec_op)],
         Some(32),
     )
+}
+
+pub fn use_vit_wmma(gpu: &Gpu) -> bool {
+    !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16
 }
 
 /// Hardware Xe2/Xe3 8x16x16 XMX Cooperative Matrix bidirectional FlashAttention-2 (`d_head <= 80`).

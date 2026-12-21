@@ -29,6 +29,50 @@ Measured on Intel Core Ultra X7 358H / Arc B390 (`30 GiB` RAM, `ttm.pages_limit=
 
 ---
 
+## Short Q6_K projections on Xe3 (2026-12-15)
+
+The 80 hyper-connection up projections per token each have 8,192 rows of 256 weights. Each row uses eight lanes, so four independent rows fit in a SIMD32 subgroup. This skips two reductions against zero without changing the reduction order within a row. Keeping the block count runtime-supplied matters: specializing it to a literal `1` changed the test outputs by up to 0.000488 on this driver.
+
+Five alternating pairs on the X7 358H, `UD-IQ4_XS`, `ctx=8192`, compared the same harness (`19e92dc`) before and after the shader change. Median [range], including laptop power variation:
+
+| Measurement | Original | Four rows per subgroup |
+|---|---:|---:|
+| Plain wall tok/s | 25.53 [24.15–28.32] | 26.45 [25.17–28.92] |
+| MTP wall tok/s | 42.95 [37.92–48.34] | 45.27 [43.88–49.66] |
+| M=1 full GPU step, ms | 34.34 [30.70–39.09] | 34.85 [30.11–38.14] |
+| M=8 full GPU step, ms | 82.37 [73.01–92.98] | 75.04 [66.84–83.43] |
+| M=8 dense K-quant dispatches, ms | 19.90 [17.26–22.45] | 12.07 [11.00–14.03] |
+
+Both wall rates improved in all five pairs; isolated M=1 GPU time did not show a consistent gain. The benchmark prompt (`The capital of France is`) is repetitive: 61/66 drafts accepted on every run. All 128-token plain/spec comparisons passed, and all ten runs decoded to the same text. This acceptance rate is not a general chat estimate. README perplexity (512 tokens) was 7.4080 on both builds. Separate 512-token prefill samples were 883 and 873 tok/s; the prefill shaders did not change.
+
+The streaming probe measured 94.7 GB/s median (90.9–97.8). A short-context estimate from the sidecar is 2.49 GB of weights per step (8/256 experts, FP16 router, screened 146/210 of Q6_K head, no embedding table scan or MTP) plus 63 MB for FP16 GDN reads and writes. That gives about 37 tok/s for plain decode before launch overhead, activation traffic, PLE, rescoring and context-dependent KV reads (20,480 bytes per attended position across ten layers at FP16, excluding the index). This is a bandwidth estimate, not a measured hard limit on generation or speculation.
+
+```sh
+cargo test --release -p vk --test probe -- --ignored --nocapture
+cargo build --release -p lunatic-local --bin perf_qwen4
+m=$(echo models/Qwen4*/*00001*.gguf)
+target/release/perf_qwen4 --model "$m" --ctx 8192 --profile --parity --gen 128
+target/release/perf_qwen4 --model "$m" --ctx 8192 --pp 512
+target/release/perf_qwen4 --model "$m" --ctx 8192 --ppl README.md --max-tokens 512
+```
+
+### Draft-depth check on the tuned build
+
+`perf_qwen4 --model "$m" --ctx 8192 --parity --gen 257 --n-draft N`, one run per depth, same synthetic prompt. Every output matched its plain reference, including after rejections. No DFlash weights were installed.
+
+| N | Accepted | Tokens/round | Draft GPU s | Verify GPU s | Wall tok/s |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 122/134 | 1.92 | 0.236 | 4.608 | 48.22 |
+| 2 | 146/220 | 2.34 | 0.336 | 5.248 | 38.60 |
+| 3 | 162/282 | 2.73 | 0.519 | 4.444 | 41.39 |
+| 7 | 173/581 | 3.10 | 0.955 | 5.794 | 32.47 |
+
+Keep `--n-draft 1` for this MTP head. Verification dominates. Separate `--profile` measurements of state replay averaged 1.66 ms for one committed token and 1.89 ms for two. Disabling replay gave 49.71 tok/s once but used 19.84 rather than 19.59 GiB; that single sample does not justify a default change.
+
+Loopback streaming, temperature zero, no reasoning, 64 generated tokens, zero cached prompt tokens, measured from first to last content delta (63 intervals): plain **27.55/27.74**, one draft **40.13/42.51**, three drafts **35.63/38.01** tok/s for a tides explanation and Python merge sort respectively. All returned the same text per prompt. The original one-draft build measured **39.62/40.88**. Single samples, not a sustained speed claim.
+
+At `--ctx 131072 --pos 125000`, full GPU steps took 33.51 ms (M=1) and 83.97 ms (M=8). The separate `--long-test 125000` retrieved `582139` correctly with 1,131.5 prompt tok/s and 20.93 GiB allocated.
+
 ## Verified Benchmarks Across Context Lengths (`main @ 99a6532`)
 
 Measured on **Intel Core Ultra X7 358H / Arc B390 iGPU** (35 W PL1 / 60 W PL2 laptop, Mesa 26.2.5 ANV Vulkan 1.4, `Qwen4-35B-A3B-UD-IQ4_XS`, `gdn=f16`, `replay_ssm=true`, `batch_m=8`, explicit SIMD32).

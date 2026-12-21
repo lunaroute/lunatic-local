@@ -76,9 +76,15 @@ float erf_approx(float x) {
     return s * (1.0 - poly * exp(-ax * ax));
 }
 
+float safe_tanh(float v) {
+    if (v > 15.0) { return 1.0; }
+    if (v < -15.0) { return -1.0; }
+    return tanh(v);
+}
+
 float gelu_tanh(float x) {
     const float K = 0.7978845608028654; // sqrt(2 / pi)
-    return 0.5 * x * (1.0 + tanh(K * x * (1.0 + 0.044715 * x * x)));
+    return 0.5 * x * (1.0 + safe_tanh(K * x * (1.0 + 0.044715 * x * x)));
 }
 
 float gelu_erf(float x) {

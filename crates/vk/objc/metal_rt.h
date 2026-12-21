@@ -55,6 +55,7 @@ typedef struct {
 } LmtlOp;
 
 LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap);
+LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char* err_out, size_t err_cap);
 void lmtl_device_destroy(LmtlDevice* dev);
 void lmtl_device_get_info(LmtlDevice* dev, LmtlDeviceInfo* out_info);
 
@@ -65,6 +66,7 @@ void lmtl_buf_destroy(LmtlDevice* dev, LmtlBuf* buf);
 void* lmtl_buf_host_ptr(LmtlBuf* buf);
 uint64_t lmtl_buf_gpu_addr(LmtlBuf* buf);
 uint64_t lmtl_buf_size(LmtlBuf* buf);
+uint64_t lmtl_nonresident_import_bytes(LmtlDevice* dev);
 void lmtl_buf_note_hotness(
     LmtlDevice* dev,
     LmtlBuf* const* bufs,
@@ -105,6 +107,7 @@ LmtlRecorded* lmtl_record_ops(
     char* err_out,
     size_t err_cap
 );
+int lmtl_submit_streaming(LmtlDevice* dev, LmtlRecorded* const* recs, size_t count, char* err_out, size_t err_cap);
 int lmtl_submit_recorded(
     LmtlDevice* dev,
     LmtlRecorded* rec,

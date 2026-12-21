@@ -65,8 +65,9 @@ struct LmtlOp {
     fill_val: u32,
 }
 
-extern "C" {
+unsafe extern "C" {
     fn lmtl_device_create(err_out: *mut c_char, err_cap: usize) -> *mut LmtlDevice;
+    fn lmtl_device_create_streaming(cap: u64, err_out: *mut c_char, err_cap: usize) -> *mut LmtlDevice;
     fn lmtl_device_destroy(dev: *mut LmtlDevice);
     fn lmtl_device_get_info(dev: *mut LmtlDevice, out_info: *mut LmtlDeviceInfo);
 
@@ -82,6 +83,7 @@ extern "C" {
     fn lmtl_buf_destroy(dev: *mut LmtlDevice, buf: *mut LmtlBuf);
     fn lmtl_buf_host_ptr(buf: *mut LmtlBuf) -> *mut u8;
     fn lmtl_buf_gpu_addr(buf: *mut LmtlBuf) -> u64;
+    fn lmtl_nonresident_import_bytes(dev: *mut LmtlDevice) -> u64;
     fn lmtl_buf_note_hotness(
         dev: *mut LmtlDevice,
         bufs: *const *mut LmtlBuf,
@@ -125,6 +127,13 @@ extern "C" {
         err_out: *mut c_char,
         err_cap: usize,
     ) -> *mut LmtlRecorded;
+    fn lmtl_submit_streaming(
+        dev: *mut LmtlDevice,
+        recs: *const *mut LmtlRecorded,
+        count: usize,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
     fn lmtl_submit_recorded(
         dev: *mut LmtlDevice,
         rec: *mut LmtlRecorded,
@@ -215,6 +224,7 @@ pub struct Gpu {
     pub coopmat: CoopMatCaps,
     pub coopmat_modes: Vec<String>,
     pub allocated: AtomicU64,
+    residency_checked: AtomicU64,
 }
 
 unsafe impl Send for Gpu {}
@@ -275,9 +285,9 @@ impl Buf {
 
     /// # Safety
     /// caller must ensure no GPU work is in flight on this buffer
-    pub unsafe fn as_slice_mut<'a>(&self, len: usize) -> &'a mut [u8] {
+    pub unsafe fn as_slice_mut<'a>(&self, len: usize) -> &'a mut [u8] { unsafe {
         std::slice::from_raw_parts_mut(self.ptr, len)
-    }
+    }}
 }
 
 pub struct Pipe {
@@ -342,9 +352,9 @@ impl Gpu {
             let mut guard = SHARED_METAL_DEV.lock().unwrap();
             if let Some((cached_m4, ref weak)) = *guard {
                 if cached_m4 == want_m4 {
-                    if let Some(existing) = weak.upgrade() {
+                    match weak.upgrade() { Some(existing) => {
                         existing
-                    } else {
+                    } _ => {
                         let mut err = [0 as c_char; 1024];
                         let raw_dev = unsafe { lmtl_device_create(err.as_mut_ptr(), err.len()) };
                         if raw_dev.is_null() {
@@ -357,7 +367,7 @@ impl Gpu {
                         });
                         *guard = Some((want_m4, Arc::downgrade(&created)));
                         created
-                    }
+                    }}
                 } else {
                     let mut err = [0 as c_char; 1024];
                     let raw_dev = unsafe { lmtl_device_create(err.as_mut_ptr(), err.len()) };
@@ -387,6 +397,24 @@ impl Gpu {
                 created
             }
         };
+        Self::from_device(dev)
+    }
+
+    /// Isolated Metal 3 queue: leave room outside the persistent residency
+    /// set for transient setBuffer bindings without changing other engines.
+    pub fn new_streaming(residency_cap: u64) -> Result<Self> {
+        if residency_cap == 0 { bail!("streaming requires a nonzero residency cap"); }
+        let mut err = [0 as c_char; 1024];
+        let raw = unsafe { lmtl_device_create_streaming(residency_cap, err.as_mut_ptr(), err.len()) };
+        if raw.is_null() { bail!("Metal streaming device init failed: {}", err_from_buf(&err)); }
+        Self::from_device(Arc::new(DevHandle {
+            raw,
+            pipe_cache: Mutex::new(HashMap::new()),
+            region_cache: Mutex::new(Vec::new()),
+        }))
+    }
+
+    fn from_device(dev: Arc<DevHandle>) -> Result<Self> {
         let mut info: LmtlDeviceInfo = unsafe { std::mem::zeroed() };
         unsafe { lmtl_device_get_info(dev.raw, &mut info) };
 
@@ -435,6 +463,7 @@ impl Gpu {
             coopmat,
             coopmat_modes,
             allocated: AtomicU64::new(0),
+            residency_checked: AtomicU64::new(0),
         })
     }
 
@@ -553,9 +582,9 @@ impl Gpu {
             bail!("mmap base is not page-aligned");
         }
         // POSIX mmap maps whole hardware pages through the end of the file's final page.
-        // When the sidecar exceeds 75% of `recommendedMaxWorkingSetSize` (e.g. 22 GB MoE on 24–32 GB Macs),
-        // slice into 256 MiB page-aligned windows so `ds4`-style decayed-hotness residency pinning keeps
-        // 99% of `recommendedMaxWorkingSetSize` wired instead of dropping the whole set!
+        // Near the working-set limit use exact page spans. A tensor crossing a fixed
+        // window otherwise gets counted twice (its own span plus adjacent windows),
+        // which can push an otherwise fitting MoE model out of Metal residency.
         let total_aligned_len = (mmap_bytes.len() as u64).next_multiple_of(ps);
         if total_aligned_len < (4u64 << 20)
             && std::env::var("LUNATIC_FORCE_NOCOPY").ok().as_deref() != Some("1")
@@ -570,8 +599,11 @@ impl Gpu {
         }
         let max_buf_aligned = (self.info.max_buf_len.max(ps)) & !(ps - 1);
         let ws_thresh = (self.info.recommended_ws / 4).saturating_mul(3);
-        let win_target = if ws_thresh > 0 && total_aligned_len > ws_thresh {
+        let win_target = if total_aligned_len > self.info.recommended_ws {
+            // Preserve hotness-based windowing for oversubscribed models.
             256u64 << 20
+        } else if ws_thresh > 0 && total_aligned_len > ws_thresh {
+            ps
         } else {
             4u64 << 30
         };
@@ -588,7 +620,7 @@ impl Gpu {
                 let wl = grid_win.min(total_aligned_len - wo);
                 (wo, wl)
             } else {
-                // Tensor straddles a 4 GiB window boundary: map its exact page-aligned span!
+                // Tensor straddles a window boundary: map its exact page-aligned span.
                 let wo = sub_off & !(ps - 1);
                 let we = sub_end.next_multiple_of(ps).min(total_aligned_len);
                 if we - wo > max_buf_aligned {
@@ -605,13 +637,13 @@ impl Gpu {
         let region = {
             let mut cache = self.dev.region_cache.lock().unwrap();
             cache.retain(|w| w.strong_count() > 0);
-            if let Some(existing) = cache
+            match cache
                 .iter()
                 .filter_map(|w| w.upgrade())
                 .find(|r| r.base == base && r.aligned_len == aligned_len)
-            {
+            { Some(existing) => {
                 existing
-            } else {
+            } _ => {
                 let mut err = [0 as c_char; 512];
                 let raw_parent = unsafe {
                     lmtl_buf_import(
@@ -633,7 +665,7 @@ impl Gpu {
                 });
                 cache.push(Arc::downgrade(&reg));
                 reg
-            }
+            }}
         };
         let sub_raw = unsafe { lmtl_buf_subview(region.raw_buf, rel_off, sub_len) };
         if sub_raw.is_null() {
@@ -651,6 +683,33 @@ impl Gpu {
             dev: Arc::clone(&self.dev),
             _parent_region: Some(region),
         })
+    }
+
+    /// Check after allocating scratch: pinned allocations reduce the import budget.
+    pub fn nonresident_import_bytes(&self) -> u64 {
+        unsafe { lmtl_nonresident_import_bytes(self.dev.raw) }
+    }
+
+    /// Metal 4 accesses imported buffers by raw address, so a model whose
+    /// weights do not fit in the residency working set silently reads zeros.
+    pub fn ensure_imports_resident(&self, owner: &str) -> Result<()> {
+        if !self.has_metal4() {
+            return Ok(());
+        }
+        let used = self.allocated.load(std::sync::atomic::Ordering::Relaxed);
+        if self.residency_checked.load(std::sync::atomic::Ordering::Relaxed) == used {
+            return Ok(());
+        }
+        let missing = self.nonresident_import_bytes();
+        if missing != 0 {
+            bail!(
+                "{owner}: {:.0} MiB of model weights are outside the Metal working set ({:.2} GiB available); refusing to run with silently unreadable weights. Reduce --ctx or --slots, choose a smaller quantization, or increase the wired memory limit.",
+                missing as f64 / (1u64 << 20) as f64,
+                self.device_local_heap_bytes() as f64 / (1u64 << 30) as f64,
+            );
+        }
+        self.residency_checked.store(used, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Feed `ds4`-style decayed routing/miss hotness updates to `MTLResidencySet` window pinning.
@@ -723,7 +782,19 @@ impl Gpu {
         spec: &[(u32, u32)],
         _req_sg_override: impl Into<Option<u32>>,
     ) -> Result<Pipe> {
-        let parsed = parse_lmtl(spv)?;
+        self.compile_pipe(parse_lmtl(spv)?, bufs, push_size, local_size, spec)
+    }
+
+    /// Native MSL with contiguous buffer indices and push constants after the last binding.
+    pub fn native_pipe(&self, src: &str, bufs: &[&Buf], push_size: u32, local_size: u32) -> Result<Pipe> {
+        if bufs.len() > 30 { bail!("too many Metal bindings"); }
+        self.compile_pipe(ParsedLmtl {
+            n_slots: bufs.len(), push_slot: bufs.len() as u32, flags: 0,
+            slot_to_vk: std::array::from_fn(|i| i as u8), msl_src: src.as_bytes(),
+        }, bufs, push_size, local_size, &[])
+    }
+
+    fn compile_pipe(&self, parsed: ParsedLmtl<'_>, bufs: &[&Buf], push_size: u32, local_size: u32, spec: &[(u32, u32)]) -> Result<Pipe> {
         let key: PipeCacheKey = (fnv64(parsed.msl_src), parsed.msl_src.len(), spec.to_vec(), math_mode_tag());
         let raw_pipe = {
             let mut cache = self.dev.pipe_cache.lock().unwrap();
@@ -901,6 +972,7 @@ impl Gpu {
     }
 
     pub fn run_items(&self, items: &[Item], iters: u32) -> Result<f64> {
+        self.ensure_imports_resident("Metal")?;
         let ops: Vec<LmtlOp> = items.iter().map(|it| Self::item_to_op(it, true)).collect();
         let mut mean_secs = 0.0f64;
         let mut err = [0 as c_char; 1024];
@@ -936,7 +1008,22 @@ impl Gpu {
         })
     }
 
+    /// Submit a bounded Metal 3 chain and drain the queue before returning.
+    pub fn submit_streaming(&self, commands: &[RecordedCmd]) -> Result<()> {
+        if self.has_metal4() || commands.iter().any(|c| !Arc::ptr_eq(&self.dev, &c.dev)) {
+            bail!("streaming requires a single Metal 3 device");
+        }
+        let raw: Vec<_> = commands.iter().map(|c| c.raw).collect();
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_submit_streaming(self.dev.raw, raw.as_ptr(), raw.len(), err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 { bail!("Metal streaming failed: {}", err_from_buf(&err)); }
+        Ok(())
+    }
+
     pub fn submit_recorded(&self, rec: &RecordedCmd) -> Result<f64> {
+        self.ensure_imports_resident("Metal")?;
         let mut secs = 0.0f64;
         let mut err = [0 as c_char; 1024];
         let rc = unsafe {

@@ -291,6 +291,24 @@ fn qwen4_gdn_chunk_parity_and_speed() {
         let b_dq8 = gpu.alloc((2 * n_head * hd) as u64).unwrap();
         let b_dsa = gpu.alloc((2 * n_head * 8 * 4) as u64).unwrap();
 
+        if use_qsa_wave32(&gpu) {
+            // Exercise dense Q8 (including the opt-in INT8 QK shader) over
+            // the same keys and every causal boundary, including tail rows.
+            let pc = PcQ4QsaFa { layer: 0, ctx: ctx as u32, n_head: n_head as u32,
+                n_kv: n_kv as u32, n_tokens: n_tok as u32, scale: sc, mask_stride: 0, tmask_stride: 0 };
+            let dense = |q8, kv: &vk::Buf| {
+                let pipe = pipe_q4_qsa_fa_opt(&gpu, q8, false, &b_q, &b_g, kv, &b_out, &b_fr, &b_fr, &b_fr).unwrap();
+                gpu.run_items(&[Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), n_qblks as u32, n_head as u32, false)], 1).unwrap();
+                let mut bits = vec![0u16; n_tok * n_head * hd];
+                gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut bits)).unwrap();
+                bits.into_iter().map(|x| half::f16::from_bits(x).to_f32()).collect::<Vec<_>>()
+            };
+            let reference = dense(false, &b_kv_f16);
+            let packed = dense(true, &b_kv_q8);
+            for (i, (x, y)) in reference.iter().zip(packed).enumerate() {
+                assert!((x - y).abs() < 0.002, "dense Q8 index={i}: {x} vs {y}");
+            }
+        }
         for (kv_q8_flag, b_kv_ref, tol) in [(false, &b_kv_f16, 3e-3f32), (true, &b_kv_q8, 1.5e-2f32)] {
             let p_fa_sp = pipe_q4_qsa_fa_sparse(&gpu, kv_q8_flag, &b_q, &b_g, b_kv_ref, &b_out, &b_fr, &b_sc).unwrap();
             let p_dec0 = pipe_q4_qsa_dec_xmx(&gpu, 0, kv_q8_flag, &b_q, b_kv_ref, &b_sel, &b_po, &b_pml, &b_fr).unwrap();
@@ -371,6 +389,7 @@ fn qwen4_gdn_chunk_parity_and_speed() {
                         let gv = gate[(t * n_head + h) * hd + d];
                         let exp_v = av / (1.0 + (-gv).exp());
                         let got_v = half::f16::from_bits(got_u16[(t * n_head + h) * hd + d]).to_f32();
+                        assert!(got_v.is_finite() && exp_v.is_finite());
                         max_d = max_d.max((got_v - exp_v).abs());
                     }
                 }

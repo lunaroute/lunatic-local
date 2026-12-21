@@ -18,13 +18,12 @@ use std::path::Path;
 use std::time::Instant;
 use vk::Gpu;
 
+mod common;
+
 #[test]
-#[ignore]
+#[ignore = "requires Qwen3.8-27B UD-IQ4_XS, its sidecar and a GPU"]
 fn qwen35_dense_27b_parity_and_xmx_prefill() {
-    let mp = Path::new("/home/eran/work/lunatic-qwen-intel/models/Qwen3.8-27B-UD-IQ4_XS.gguf");
-    if !mp.exists() {
-        return;
-    }
+    let mp = common::qwen38_27b();
     let g = Gguf::open(mp).unwrap();
     let sc = Sidecar::open(&mp.with_extension("qsc")).unwrap();
     let gpu = Gpu::new().unwrap();

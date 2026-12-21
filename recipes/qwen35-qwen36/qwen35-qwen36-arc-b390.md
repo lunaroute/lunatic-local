@@ -21,6 +21,29 @@ Measured on Intel Core Ultra X7 358H / Arc B390 iGPU (35 W PL1 laptop, 30 GiB RA
 | **Qwen3.6-27B** (`qwen35`, `IQ4_XS` + `mmproj`, 64L, `nextn=0`) | `4,096`–`32,768` | XMX *(7.8× vs legacy)* | **5.7 t/s** *(plain M=1)* | **3.52 s** *(1.17 s/q)* | **5.57 s** *(exact OCR)* | **7.95 s** (`0.999`, NYT) | **16.43 s** (`noul=1.000`, `moon_landing`, `box=[0.53..0.96]`) |
 | **Qwen3.8-27B** (`qwen35`, `UD-IQ4_XS` + `mmproj`, 64L, 13 UD quants) | `4,096`–`32,768` | XMX *(3.4× vs legacy)* | **6.89 t/s** *(24/24 exact vs `GpuDecode`)* | **8.04 s** *(was 27.55 s)* | exact | **28.13 s** *(was 50.37 s)* | **34.46 s** *(was 62.55 s, `box=[0.465..0.952]`)* |
 
+### Qwen3.8-27B two-token verification on Arc B390 (2026-12-15)
+
+Use `--n-draft 1` for the local `UD-IQ4_XS` file with an embedded MTP head. The dense IQ default is still plain decoding. This flag does not add a draft head to checkpoints without one.
+
+```sh
+m=models/Qwen3.8-27B-UD-IQ4_XS.gguf
+target/release/lunatic-local info "$m" --ctx 8192 --slots 1
+target/release/lunatic-local serve "$m" --host 127.0.0.1 --ctx 8192 --no-mmproj --n-draft 1
+```
+
+The previous two-token verifier dispatched independent reads for each dense IQ matrix. The Xe path now processes both activation vectors in the same weight sweep. The local sidecar contains about 8.06 GB of dense IQ4_XS and 1.91 GB of IQ3_S / IQ3_XXS matrices. These are stored sizes, not measured DRAM traffic.
+
+| Path | Prose tok/s | Python tok/s |
+|---|---:|---:|
+| Plain (no suffix or MTP) | 7.32 | 7.32 |
+| Previous MTP | 7.63–7.75 | 7.95–7.97 |
+| Shared IQ4_XS only | 10.91–10.94 | 11.23–11.26 |
+| Shared IQ4_XS + IQ3 | 12.29–12.30 | 12.64–12.68 |
+
+Two runs per MTP path, one plain reference. Loopback SSE, temperature 0, reasoning disabled, 64 tokens after a warmup request. Rates use 63 intervals from first to last content delta. All decoded texts matched per prompt. Prompts: `Write a detailed 300 word explanation of tides and the lunar cycle for a science class.` and `Write Python code for a stable merge sort and include examples and unit tests.`
+
+The live `qwen35_dense_27b_parity_and_xmx_prefill` test reported MTP vs plain **24/24** on both builds. Its separate XMX vs legacy GpuDecode assertion fails at **22/24** on both the unmodified checkout and this build. Do not treat these measurements as cross-engine bit parity.
+
 ### Interleaved A-B-B-A Decode Optimization Results (Arc B390)
 
 | Model & Workload | Baseline (`A` avg) | Optimized (`B` avg) | Speedup | Parity |

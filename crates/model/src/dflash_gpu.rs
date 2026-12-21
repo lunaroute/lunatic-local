@@ -7,9 +7,33 @@ use crate::gpu::GpuDecode;
 use crate::gpu_prefill::PfCmd;
 use anyhow::{ensure, Context, Result};
 use gguf::Gguf;
-use kernels::elementwise::{self, Elem};
+use kernels::elementwise;
+#[cfg(target_os = "macos")]
+use kernels::{attn_pipe, elementwise::Elem};
+#[cfg(not(target_os = "macos"))]
+use wave32::{attn_pipe, Elem};
 use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc, PcQ4Mm};
-use kernels::{attn_pipe, tables_u32, upload_sidecar_stream, AttnPush, Resident};
+use kernels::{tables_u32, upload_sidecar_stream, AttnPush, Resident};
+
+// Only DFlash uses the six-buffer block diffusion ABI on Vulkan.
+#[cfg(not(target_os = "macos"))]
+mod wave32 {
+    use super::*;
+    pub struct Elem { pub pipe: Pipe }
+    pub fn attn_pipe(gpu: &Gpu, a: &Buf, b: &Buf, w: &Buf, v: &Buf, out: &Buf, y: &Buf) -> Result<Pipe> {
+        // The push block covers `AttnPush` (32 B: `pos` full width + appended `meta` word) so
+        // `op == 4` can read `n_tok` from `meta`; the elementwise ops pushing 28 B still fit.
+        gpu.new_pipe_sg(kernels::DFLASH35_SPV, &[a, b, w, v, out, y], std::mem::size_of::<AttnPush>() as u32, 256, &[], 32)
+    }
+    impl Elem {
+        pub fn new(gpu: &Gpu, a: &Buf, b: &Buf, w: &Buf, v: &Buf, out: &Buf) -> Result<Self> {
+            Ok(Self { pipe: attn_pipe(gpu, a, b, w, v, out, b)? })
+        }
+        pub fn new_ext(gpu: &Gpu, a: &Buf, b: &Buf, w: &Buf, v: &Buf, out: &Buf, y: &Buf, _: &Buf) -> Result<Self> {
+            Ok(Self { pipe: attn_pipe(gpu, a, b, w, v, out, y)? })
+        }
+    }
+}
 use quant::Canonical;
 use sidecar::Sidecar;
 use vk::{Buf, Gpu, Item, Pipe};
@@ -85,6 +109,23 @@ pub struct DraftBlockOut {
 }
 
 impl DraftBlockOut {
+    /// Wave32 verifies the alternative lazily, so it needs a useful tail
+    /// rather than spare rows in a fixed Metal verification tier.
+    pub(crate) fn wave_fork(&self) -> Option<(usize, u32)> {
+        let mut reach = 1.0;
+        let mut best = 0.0;
+        let mut fork = None;
+        for i in 0..self.top1.len().saturating_sub(1) {
+            let gain = reach * self.p2[i] * self.p1[i + 1];
+            if self.p2[i] >= 0.08 && self.top1[i] != self.top2[i] && gain > best {
+                best = gain;
+                fork = Some((i, self.top2[i]));
+            }
+            reach *= self.p1[i];
+        }
+        fork
+    }
+
     /// Closed-form survival-weighted expected-gain 2-branch `Weaver` tree planner
     /// (`zero-extra-row-in-row-branch-verify`):
     /// Never steps up above `1 + d_raw`'s verify tier (`4`, `8`, or `16`).
@@ -229,6 +270,7 @@ pub struct DFlashGpu {
     mm_lm: MmPipes,
     p_am1: usize,
     p_am2: usize,
+    p_weaver: Option<usize>,
     i_h: usize,
     i_draft_out: usize,
     mask_embd: Vec<f32>,
@@ -312,13 +354,22 @@ impl DFlashGpu {
         gpu: &Gpu,
         max_inject: usize,
     ) -> Result<Self> {
+        Self::build(Some(dec), dec.ctx as usize, dec.cfg.n_embd as usize, dec.vocab as usize,
+            taps_f16, g_tgt, sc_tgt, g_dft, sc_dft, gpu, max_inject)
+    }
+
+    pub(crate) fn build(
+        dec: Option<&GpuDecode>, ctx: usize, width: usize, vocab: usize,
+        taps_f16: &Buf, g_tgt: &Gguf, sc_tgt: &Sidecar, g_dft: &Gguf,
+        sc_dft: &Sidecar, gpu: &Gpu, max_inject: usize,
+    ) -> Result<Self> {
         let cfg = DFlashConfig::from_gguf(g_dft)?;
-        ensure!(
-            cfg.n_embd == dec.cfg.n_embd as usize,
-            "DFlash n_embd {} != target n_embd {}",
-            cfg.n_embd,
-            dec.cfg.n_embd
-        );
+        ensure!(cfg.n_embd == width, "DFlash n_embd {} != target {width}", cfg.n_embd);
+        #[cfg(not(target_os = "macos"))]
+        ensure!(gpu.coopmat.f16_m == 16 && cfg.head_dim == 128 && cfg.rope_dim <= 128
+            && cfg.rope_dim % 4 == 0 && cfg.n_head_kv > 0 && cfg.n_head % cfg.n_head_kv == 0
+            && (2..=16).contains(&cfg.block_size) && ctx <= 65536,
+            "DFlash Wave32 requires 128-wide GQA, block <=16 and ctx <=65536");
         let e = cfg.n_embd;
         let ffn = cfg.n_ff;
         let nh = cfg.n_head;
@@ -326,7 +377,7 @@ impl DFlashGpu {
         let hd = cfg.head_dim;
         let bmax = cfg.block_size.max(16);
         let inj_cap = max_inject.max(bmax);
-        let ctx = dec.ctx as usize;
+        ensure!((cfg.mask_token_id as usize) < vocab, "DFlash mask token outside target vocabulary");
 
         let mask_embd = dequant_tok_embd(g_tgt, cfg.mask_token_id, e)?;
 
@@ -354,7 +405,7 @@ impl DFlashGpu {
         let i_mid16 = alloc_bytes(&mut keep, gpu, (bmax * ffn.max(nh * hd) * 2) as u64)?;
         let i_gate = alloc_bytes(&mut keep, gpu, (bmax * ffn * 2) as u64)?;
         let i_up = alloc_bytes(&mut keep, gpu, (bmax * ffn * 2) as u64)?;
-        let i_logits = alloc_bytes(&mut keep, gpu, (bmax * dec.vocab as usize * 4) as u64)?;
+        let i_logits = alloc_bytes(&mut keep, gpu, (bmax * vocab * 4) as u64)?;
         let i_am_vals = alloc_bytes(&mut keep, gpu, (bmax * 128 * 4) as u64)?;
         let i_am_idxs = alloc_bytes(&mut keep, gpu, (bmax * 64 * 4) as u64)?;
         let i_draft_out = alloc_bytes(&mut keep, gpu, (bmax * 4 * 4) as u64)?;
@@ -460,6 +511,8 @@ impl DFlashGpu {
 
         // 1. Target feature fusion encoder: `fc.weight` (`[n_taps * E -> E]`) + `enc.output_norm.weight`
         let (fc_c, fc_p, fc_fmt, fc_rows, fc_k) = upload_dft_w(&mut keep, "fc.weight")?;
+        ensure!(fc_rows as usize == e && fc_k as usize == cfg.target_layers.len() * e,
+            "DFlash fc.weight does not match target tap geometry");
         let mm_fc = make_pipes(&mut pipes, &keep, fc_c, fc_p, fc_fmt, fc_rows, fc_k, taps_f16, &keep[i_ctx_f32], false, true)?;
         let enc_nw = upload_f32(&mut keep, gpu, &dequant_1d(g_dft, "enc.output_norm.weight")?)?;
         let p_enc_norm = push_pipe(
@@ -497,6 +550,11 @@ impl DFlashGpu {
             let (uc, up, ufmt, urows, uk) = upload_dft_w(&mut keep, &format!("blk.{il}.ffn_up.weight"))?;
             let (dc, dp, dfmt, drows, dk) = upload_dft_w(&mut keep, &format!("blk.{il}.ffn_down.weight"))?;
 
+            ensure!(qrows as usize == nh * hd && krows as usize == nkv * hd && vrows == krows
+                && orows as usize == e && ok == qrows && grows as usize == ffn && urows == grows
+                && drows as usize == e && dk == grows
+                && [qk, kk, vk, gk, uk].iter().all(|&k| k as usize == e),
+                "DFlash layer {il} projection dimensions disagree with metadata");
             let mm_k_inj = make_pipes(&mut pipes, &keep, kc, kp, kfmt, krows, kk, &keep[i_ctx_f16], &keep[i_k_inj], false, true)?;
             let mm_v_inj = make_pipes(&mut pipes, &keep, vc, vp, vfmt, vrows, vk, &keep[i_ctx_f16], &keep[i_v_inj], false, true)?;
             let p_k_inj_prep = push_pipe(
@@ -575,16 +633,16 @@ impl DFlashGpu {
             Elem::new_ext(gpu, &keep[i_h], &keep[i_dummy], &keep[onw], &keep[i_dummy], &keep[i_x_f16], &keep[i_y], &keep[i_dummy])?.pipe,
         );
 
-        let (lm_meta_idx, lm_meta) = dec
-            .matvecs
-            .iter()
-            .enumerate()
-            .find(|(_, m)| m.name == "output.weight" || m.name == "token_embd.weight")
-            .context("target GpuDecode missing output.weight / token_embd.weight")?;
+        let lm = dec.and_then(|d| d.matvecs.iter().enumerate()
+            .find(|(_, m)| m.name == "output.weight" || m.name == "token_embd.weight"));
+        let lm_meta_idx = lm.map_or(0, |(i, _)| i);
+        let lm_name = lm.map_or_else(|| if sc_tgt.tensor("output.weight").is_some() {
+            "output.weight"
+        } else { "token_embd.weight" }, |(_, m)| m.name.as_str());
         let lm_t = g_tgt
             .tensors
             .iter()
-            .find(|t| t.name == lm_meta.name)
+            .find(|t| t.name == lm_name)
             .context("target GGUF missing LM head tensor")?;
         let lm_fmt = mm_fmt(Canonical::from_ggml(lm_t.ty.unwrap()).unwrap())?;
         let lm_k = lm_t.dims[0] as u32;
@@ -594,9 +652,10 @@ impl DFlashGpu {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(57_344);
-        let lm_ent = sc_tgt.tensor(&lm_meta.name);
+        let lm_ent = sc_tgt.tensor(lm_name);
+        ensure!(full_vocab == vocab && lm_k as usize == e, "DFlash target output shape mismatch");
         let can_shortlist = req_shortlist >= 4096
-            && req_shortlist + 1024 < full_vocab
+            && req_shortlist.saturating_add(1024) < full_vocab
             && lm_ent.map_or(false, |ent| {
                 let cr = ent.codes_len / ent.rows;
                 let pr = ent.params_len / ent.rows;
@@ -610,7 +669,7 @@ impl DFlashGpu {
         let (draft_vocab, lm_p16, lm_p8, shortlist) = if can_shortlist {
             let ent = lm_ent.unwrap();
             let short_cap = (req_shortlist & !63usize).min(full_vocab);
-            let dyn_cap = 512usize.min(short_cap / 8);
+            let dyn_cap = if dec.is_some() { 512usize.min(short_cap / 8) } else { 0 };
             let static_len = short_cap - dyn_cap;
             let codes_row = (ent.codes_len / ent.rows) as usize;
             let params_row = (ent.params_len / ent.rows) as usize;
@@ -708,7 +767,7 @@ impl DFlashGpu {
                     &keep[i_params],
                     &keep[i_x_f16],
                     &keep[i_logits],
-                    &lm_meta.keep[2],
+                    &keep[i_tab],
                     &keep[i_dummy],
                 )?,
             );
@@ -727,7 +786,7 @@ impl DFlashGpu {
                         &keep[i_params],
                         &keep[i_x_f16],
                         &keep[i_logits],
-                        &lm_meta.keep[2],
+                        &keep[i_tab],
                         &keep[i_dummy],
                     )?,
                 )
@@ -752,6 +811,7 @@ impl DFlashGpu {
                 }),
             )
         } else {
+            let (_, lm_meta) = lm.context("Wave32 DFlash requires a compatible LM shortlist (LUNATIC_DFLASH_VOCAB=57344)")?;
             let p16 = push_pipe(
                 &mut pipes,
                 pipe_q4_mm_acc(
@@ -811,6 +871,10 @@ impl DFlashGpu {
             Elem::new(gpu, &keep[i_am_vals], &keep[i_am_idxs], &keep[i_dummy], &keep[i_dummy], &keep[i_draft_out])?.pipe,
         );
 
+        let p_weaver = if !cfg!(target_os = "macos") && matches!(std::env::var("LUNATIC_WEAVER").as_deref(), Ok("1" | "parallel")) {
+            Some(push_pipe(&mut pipes, Elem::new(gpu, &keep[i_logits], &keep[i_dummy],
+                &keep[i_dummy], &keep[i_dummy], &keep[i_draft_out])?.pipe))
+        } else { None };
         Ok(Self {
             cfg,
             max_inject: inj_cap,
@@ -824,6 +888,7 @@ impl DFlashGpu {
             mm_lm,
             p_am1,
             p_am2,
+            p_weaver,
             i_h,
             i_draft_out,
             mask_embd,
@@ -1024,12 +1089,17 @@ impl DFlashGpu {
         let lm_f16 = u32::from(cfg!(target_os = "macos"));
         add(self.p_am1, elementwise::push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 0, lm_f16, nt), nt * 32, 1, true);
         add(self.p_am2, elementwise::push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 1, 0, nt), nt, 1, true);
+        if let Some(pi) = self.p_weaver {
+            add(pi, elementwise::push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 2, 0, nt), nt, 1, true);
+        }
         Ok(())
     }
 
     pub fn read_draft_out(&self, gpu: &Gpu, block_len: usize) -> Result<DraftBlockOut> {
         let mut raw = vec![0u32; block_len * 4];
-        gpu.read_buf(&self.keep[self.i_draft_out], bytemuck::cast_slice_mut(&mut raw))?;
+        // The greedy-only shader leaves probability and runner-up rows unwritten.
+        let rows = if cfg!(target_os = "macos") || self.p_weaver.is_some() { 4 } else { 1 };
+        gpu.read_buf(&self.keep[self.i_draft_out], bytemuck::cast_slice_mut(&mut raw[..rows * block_len]))?;
         let top1 = raw[1..block_len].iter().map(|&id| self.map_tok(id)).collect();
         let p1 = raw[block_len + 1..block_len * 2].iter().map(|&u| f32::from_bits(u)).collect();
         let top2 = raw[block_len * 2 + 1..block_len * 3].iter().map(|&id| self.map_tok(id)).collect();
@@ -1053,7 +1123,7 @@ impl DFlashGpu {
         gpu.run_items(&items, 1)
     }
 
-    /// Propose `block_len - 1` (`1..=15`) draft tokens + exact shortlist/full-vocab `(top1, p1, top2, p2)`
+    /// Propose `block_len - 1` (`1..=15`) draft tokens (Metal also returns probabilities and top2)
     /// in parallel in a single 6-layer block-diffusion forward pass!
     pub fn draft_block(
         &self,
@@ -1064,10 +1134,19 @@ impl DFlashGpu {
         pos0: u32,
         block_len: usize,
     ) -> Result<(DraftBlockOut, f64)> {
+        self.propose(gpu, g_tgt, anchor_tok, pos0, block_len, 0)
+    }
+
+    pub(crate) fn propose(&self, gpu: &Gpu, g_tgt: &Gguf, anchor_tok: u32, pos0: u32, block_len: usize, inject: usize) -> Result<(DraftBlockOut, f64)> {
         self.prepare_draft_input(gpu, g_tgt, anchor_tok, block_len)?;
         let mut pushes = Vec::with_capacity(96);
         let mut pcmds = Vec::with_capacity(96);
-        self.append_draft(&mut pushes, &mut pcmds, pos0, block_len, false)?;
+        // Reuse the preceding verifier's accepted taps in the same submission
+        // as the next proposal. Never inject a rejected row.
+        if inject != 0 {
+            self.append_inject(&mut pushes, &mut pcmds, pos0 - inject as u32, inject, false)?;
+        }
+        self.append_draft(&mut pushes, &mut pcmds, pos0, block_len, inject != 0)?;
         let items: Vec<Item> = pcmds
             .iter()
             .map(|c| match *c {

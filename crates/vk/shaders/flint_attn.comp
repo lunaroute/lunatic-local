@@ -114,13 +114,14 @@ void main() {
     if (SPEC_OP == 1u) {
         uint h = gl_WorkGroupID.x;
         uint sk = pc.split_k;
+        uint split_base = gl_WorkGroupID.y * sk;
         const float LOG2E = 1.4426950408889634;
         float sink = b0f.f[h] * LOG2E;
         float m_tot = sink;
         float ms[8];
         float ls[8];
         for (uint s = 0u; s < sk; ++s) {
-            uint ml_off = (s * pc.n_head + h) * 2u;
+            uint ml_off = ((split_base + s) * pc.n_head + h) * 2u;
             ms[s] = b2f.f[ml_off];
             ls[s] = b2f.f[ml_off + 1u];
             if (ls[s] > 0.0) { m_tot = max(m_tot, ms[s]); }
@@ -131,7 +132,7 @@ void main() {
             if (ls[s] > 0.0) {
                 float w = exp2(ms[s] - m_tot);
                 l_tot += ls[s] * w;
-                o_tot += b1f.f[(s * pc.n_head + h) * HD + tid] * w;
+                o_tot += b1f.f[((split_base + s) * pc.n_head + h) * HD + tid] * w;
             }
         }
         float out_v = o_tot / l_tot;
@@ -149,7 +150,7 @@ void main() {
         int q1 = subgroupShuffleXor(q, 1u);
         int q2 = subgroupShuffleXor(q, 2u);
         int q3 = subgroupShuffleXor(q1, 2u);
-        uint qblk = h * 4u + grp32;
+        uint qblk = (gl_WorkGroupID.y * pc.n_head + h) * 4u + grp32;
         if ((tid & 3u) == 0u) {
             uint packed = (uint(q) & 0xFFu)
                         | ((uint(q1) & 0xFFu) << 8u)
@@ -169,8 +170,9 @@ void main() {
     // ---- OP 0: Split-K GQA-8 XMX Decode Attention (128 threads = 8 sgs, 1 WG = 8 GQA heads x 1/SK keys!) ----
     if (SPEC_OP == 0u) {
         uint sk_id = gl_WorkGroupID.x;
-        uint kvh = gl_WorkGroupID.y;
-        uint q_pos = pos0;
+        uint tok = gl_WorkGroupID.y / pc.n_kv;
+        uint kvh = gl_WorkGroupID.y % pc.n_kv;
+        uint q_pos = pos0 + tok;
         uint k_min = (pc.n_swa > 0u && q_pos + 1u > pc.n_swa) ? (q_pos + 1u - pc.n_swa) : 0u;
         uint total_k = q_pos + 1u - k_min;
         uint total_tiles = (total_k + 31u) >> 5u;
@@ -178,6 +180,8 @@ void main() {
         uint t_start = sk_id * per_sk;
         uint t_end = min((sk_id + 1u) * per_sk, total_tiles);
 
+        // Keep the split boundaries identical to scalar attention; offset only the output.
+        sk_id += tok * pc.split_k;
         uint h0 = kvh * 8u;
         if (t_start >= t_end) {
             if (tid < 8u) {
@@ -190,7 +194,7 @@ void main() {
 
         // Load all 8 GQA Q-heads (sg 0..7 owns head h0+sg!) pre-scaled by 1/sqrt(128)
         {
-            uint qb_base = (h0 + sg) * HD;
+            uint qb_base = (tok * pc.n_head + h0 + sg) * HD;
             uint dst = sg * SD;
             [[unroll]] for (uint p = 0u; p < 4u; ++p) {
                 uint k2 = p * 16u + lane;
@@ -310,10 +314,22 @@ void main() {
     // ---- OP 2: Causal FlashAttention-2 Prefill (BR=32, BC=32, HD=128, learned attn_sinks, SWA-513 skip!) ----
     uint q_blk = gl_WorkGroupID.x;
     uint h = gl_WorkGroupID.y;
-    uint N = (pc.split_k > 0u) ? pc.split_k : b4u.u[3];
-    uint q_start = q_blk * 32u;
-    if (q_start >= N) { return; }
-    uint q_len = min(32u, N - q_start);
+    uint n_segs = ((b4u.u[3] & 0x40000000u) != 0u) ? b4u.u[5] : 0u;
+    uint N = (pc.split_k > 0u) ? pc.split_k : (b4u.u[3] & 0x0FFFFFFFu);
+    uint seg_off = 0u;
+    uint seg_len = N;
+    if (n_segs > 0u) {
+        uint seg_idx = gl_WorkGroupID.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = b4u.u[6] + seg_idx * 4u;
+        seg_off = b4u.u[stab];
+        seg_len = b4u.u[stab + 1u];
+    }
+    uint q_local = q_blk * 32u;
+    if (q_local >= seg_len) { return; }
+    uint q_len = min(32u, seg_len - q_local);
+    uint q_start = seg_off + q_local;
+    uint log_q_pos0 = pos0 + q_local;
     uint kvh = h / (pc.n_head / pc.n_kv);
 
     for (uint r = sg; r < 32u; r += 16u) {
@@ -353,8 +369,8 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
 
-    uint max_k_pos = pos0 + q_start + q_len;
-    uint min_k_pos = (pc.n_swa > 0u && pos0 + q_start + 1u > pc.n_swa) ? (pos0 + q_start + 1u - pc.n_swa) : 0u;
+    uint max_k_pos = log_q_pos0 + q_len;
+    uint min_k_pos = (pc.n_swa > 0u && log_q_pos0 + 1u > pc.n_swa) ? (log_q_pos0 + 1u - pc.n_swa) : 0u;
     uint k_begin = min_k_pos & ~31u;
 
     for (uint k_start = k_begin; k_start < max_k_pos; k_start += 32u) {
@@ -363,7 +379,9 @@ void main() {
         for (uint c = sg; c < 32u; c += 16u) {
             uint dst = c * SD;
             if (c < k_len) {
-                uint kp = (pc.n_swa > 0u) ? ((k_start + c) % pc.kv_len) : (k_start + c);
+                uint k_log = k_start + c;
+                uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+                uint kp = (pc.n_swa > 0u) ? (k_phys % pc.kv_len) : k_phys;
                 load_kv128_sg(kv_layer_base + kp * slot_stride + kvh * head_u32, dst, lane);
             } else {
                 sh_kv[dst + 0u  + lane] = f16vec2(0.0);
@@ -397,7 +415,7 @@ void main() {
                 uint k_pos = k_start + col;
                 [[unroll]] for (uint e = 0u; e < 8u; ++e) {
                     uint r = r0 + e;
-                    uint q_pos = pos0 + q_start + r;
+                    uint q_pos = log_q_pos0 + r;
                     bool keep = (r < q_len) && (col < k_len) && (k_pos <= q_pos);
                     if (pc.n_swa > 0u && keep) {
                         keep = (k_pos + pc.n_swa > q_pos);
@@ -439,7 +457,9 @@ void main() {
         for (uint c = sg; c < 32u; c += 16u) {
             uint dst = c * SD;
             if (c < k_len) {
-                uint kp = (pc.n_swa > 0u) ? ((k_start + c) % pc.kv_len) : (k_start + c);
+                uint k_log = k_start + c;
+                uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+                uint kp = (pc.n_swa > 0u) ? (k_phys % pc.kv_len) : k_phys;
                 load_kv128_sg(kv_layer_base + kp * slot_stride + (pc.n_kv + kvh) * head_u32, dst, lane);
             } else {
                 sh_kv[dst + 0u  + lane] = f16vec2(0.0);

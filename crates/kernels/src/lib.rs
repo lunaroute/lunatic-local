@@ -6,8 +6,16 @@
 //!   format, which is 56% of this model's bytes.
 //! - `gemv` — the generic decode-then-dot kernel for every other format.
 
+pub mod cohere_asr;
+pub mod nemotron_asr;
+pub mod whisper;
+pub mod nemotron_decision;
+pub mod nemotron_h;
 pub mod elementwise;
+#[cfg(not(target_os = "macos"))]
+pub const DFLASH35_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dflash35.spv"));
 pub mod flint;
+pub mod glimmer;
 pub mod inkling;
 pub mod qwen4;
 pub mod vision;
@@ -34,6 +42,10 @@ fn gemv_spv() -> &'static [u8] {
 }
 pub const L4T_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_l4t.spv"));
 pub const IQ3_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_iq3.spv"));
+#[cfg(target_os = "linux")]
+pub const GLIMMER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glimmer.spv"));
+#[cfg(target_os = "linux")]
+pub const GLIMMER_VERIFY_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glimmer_verify.spv"));
 pub const KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_kq.spv"));
 
 /// (FORMAT id, codes bytes per block, params bytes per block, weights per block)
@@ -653,13 +665,18 @@ pub const ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn.spv")
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct AttnPush {
     pub op: u32,
+    /// Full-width `pos0`, plus the shader's sentinels: `0xFFFFFFFF` reads `pos_buf[0]`,
+    /// `0xFFFFFFFE` selects segmented prefill (segment geometry lives in the scratch
+    /// frame), and bit `29` marks a plain (`hd != 256`) prefill placed at a frame slot
+    /// (`scr[8]`), which the shader strips before using the position.
     pub pos: u32,
     pub ctx: u32,
     pub n_heads: u32,
     pub n_kv: u32,
     pub hd: u32,
     pub scale: f32,
-    /// `ATTEND_PREFILL`/`ATTEND_DFLASH` only: `n_tok | (l_main << 16) | (parent_b << 24)`.
+    /// `ATTEND_PREFILL`/`ATTEND_PLAIN_PREFILL`/`ATTEND_DFLASH` only:
+    /// `n_tok | (l_main << 16) | (parent_b << 24)`.
     ///
     /// `pos` carries the full-width `pos0`, so token count and Weaver tree bits must
     /// live outside it; sharing the 16 bits above `pos0` capped the position at 65535
@@ -719,6 +736,16 @@ pub fn matvec_auto(
     sa: &Buf,
     out: &Buf,
 ) -> Result<(Pipe, MatvecMeta)> {
+    matvec_with_metal_tiles(gpu, sc, plan, x, q8, sa, out, false)
+}
+
+/// Fixed-width Hy-MT3 decode tiles require a graph that consumes `groups`
+/// directly (no CPU row partition or verify packing).
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_with_metal_tiles(
+    gpu: &Gpu, sc: &Sidecar, plan: &Plan, x: &Buf, q8: &Buf, sa: &Buf, out: &Buf,
+    hy_mt3: bool,
+) -> Result<(Pipe, MatvecMeta)> {
     let e = sc
         .tensor(&plan.name)
         .ok_or_else(|| anyhow!("no tensor {} in sidecar", plan.name))?
@@ -750,12 +777,18 @@ pub fn matvec_auto(
             Canonical::Q5K => 6,
             _ => 7,
         };
+        // Q4_K reuses each SIMD group's activation loads across two rows.
+        // Q6_K uses a larger group to amortize the shared activation tile.
+        let fixed = cfg!(target_os = "macos") && hy_mt3 && matches!(k, 2048 | 6144) && matches!(fmt, 5 | 7);
+        let two_rows = fixed && fmt == 5;
+        let wg = if fixed && fmt == 7 { 512 } else { 256 };
+        let specs = [(0, fmt), (1, plan.cb), (2, plan.pb), (5, k / 256), (6, two_rows as u32)];
+        if fixed {
+            groups = plan.rows.div_ceil((wg / 32) * if two_rows { 2 } else { 1 });
+        }
         let p = gpu.new_pipe(
-            KQ_SPV,
-            &[&codes, &params, q8, sa, out],
-            8,
-            256,
-            &[(0, fmt), (1, plan.cb), (2, plan.pb)],
+            KQ_SPV, &[&codes, &params, q8, sa, out], 8, wg,
+            if fixed { &specs } else { &specs[..3] },
         )?;
         let pc = PcL4t { n_rows: plan.rows, n_blocks: (k / 256) as u32 };
         (p, bytemuck::bytes_of(&pc).to_vec())

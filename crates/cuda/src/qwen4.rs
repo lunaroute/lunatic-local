@@ -74,6 +74,11 @@ impl TpDraftSync {
                 break;
             }
             if self.aborted.load(Ordering::Acquire) {
+                // An abort published after this round's publish must not drop an
+                // already-published round; re-check under the acquired abort store.
+                if self.post_seq.load(Ordering::Acquire) >= round1 {
+                    break;
+                }
                 return None;
             }
             std::hint::spin_loop();
@@ -104,6 +109,11 @@ impl TpDraftSync {
                 break;
             }
             if self.aborted.load(Ordering::Acquire) {
+                // An abort published after this round's publish must not drop an
+                // already-published round; re-check under the acquired abort store.
+                if self.seq.load(Ordering::Acquire) >= round1 {
+                    break;
+                }
                 return None;
             }
             std::hint::spin_loop();
@@ -121,6 +131,8 @@ impl TpDraftSync {
         Some((vm, nd))
     }
 
+    /// Rank 0 calls this on its error path so a Rank 1 parked in `wait_batch`/`wait_post`
+    /// (rank-0-only draft work, `skip_r1`) bails out and sends its ack instead of spinning.
     #[inline]
     pub fn abort(&self) {
         self.aborted.store(true, Ordering::Release);
@@ -552,6 +564,7 @@ pub struct Qwen4CudaConfig {
     pub ple_head_dim: u32,
     pub ple_conv_kernel: u32,
     pub ple_eos_token_id: u32,
+    pub ple_image_token_id: u32,
     pub ple_layer_multipliers: Vec<u64>,
     pub ple_head_offsets: Vec<u32>,
     pub ple_head_vocab_sizes: Vec<u32>,
@@ -611,6 +624,7 @@ impl Qwen4CudaConfig {
             ple_head_dim,
             ple_conv_kernel,
             ple_eos_token_id,
+            ple_image_token_id,
             ple_layer_multipliers,
             ple_head_offsets,
             ple_head_vocab_sizes,
@@ -621,6 +635,7 @@ impl Qwen4CudaConfig {
             let hdim = req("embedding_length_per_layer_input")?;
             let ck = req("ple.conv_kernel")?;
             let eos = req("ple.eos_token_id")?;
+            let img_tok = m.get_u32("qwen4exp.ple.image_token_id").filter(|&v| v != 0).unwrap_or(eos);
             let mults = m.get_u64_array("qwen4exp.ple.layer_multipliers").context("missing ple.layer_multipliers")?;
             let offs: Vec<u32> = m
                 .get_u64_array("qwen4exp.ple.head_offsets")
@@ -634,9 +649,9 @@ impl Qwen4CudaConfig {
                 .into_iter()
                 .map(|x| x as u32)
                 .collect();
-            (ngram, hpn, n_heads, hdim, ck, eos, mults, offs, vocabs)
+            (ngram, hpn, n_heads, hdim, ck, eos, img_tok, mults, offs, vocabs)
         } else {
-            (0, 0, 0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new())
+            (0, 0, 0, 0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new())
         };
 
         let vocab_size = g
@@ -682,6 +697,7 @@ impl Qwen4CudaConfig {
             ple_head_dim,
             ple_conv_kernel,
             ple_eos_token_id,
+            ple_image_token_id,
             ple_layer_multipliers,
             ple_head_offsets,
             ple_head_vocab_sizes,
@@ -936,9 +952,7 @@ impl PlePreadTable {
         let file = Arc::new(File::open(path)?);
         {
             use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
-            }
+            crate::host::fadvise::random(file.as_raw_fd());
         }
         let mut scale = 1.0f32;
         if let Some(st) = tensors.iter().find(|t| t.name == "per_layer_token_embd.scale") {
@@ -1155,15 +1169,8 @@ impl PleMmapTable {
         // the OS page cache asynchronously in the background so cold request #1 runs at full RAM speed!
         let ple_bytes = (n_rows as usize).saturating_mul(row_bytes);
         if ple_bytes >= (64 << 20) && !env_flag("LUNATIC_NO_PLE_WARM") {
-            let mem_avail = std::fs::read_to_string("/proc/meminfo")
-                .ok()
-                .and_then(|s| {
-                    s.lines()
-                        .find(|l| l.starts_with("MemAvailable:"))
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .map(|kb| kb * 1024)
-                })
+            let mem_avail = crate::host::integrated_host_memory()
+                .or_else(crate::runtime::available_host_memory)
                 .unwrap_or(0);
             if mem_avail >= ple_bytes.saturating_mul(2) {
                 let warm_path = path.to_path_buf();
@@ -1177,14 +1184,7 @@ impl PleMmapTable {
                         let mut done = 0usize;
                         while done < warm_len {
                             let take = (warm_len - done).min(step);
-                            unsafe {
-                                libc::posix_fadvise(
-                                    fd,
-                                    (warm_off + done as u64) as libc::off_t,
-                                    take as libc::off_t,
-                                    libc::POSIX_FADV_WILLNEED,
-                                );
-                            }
+                            crate::host::fadvise::will_need(fd, warm_off + done as u64, take as u64);
                             done += take;
                         }
                     }
@@ -1434,9 +1434,7 @@ impl CudaPleStore {
             let file_off = base_off + ((row_start + done) * src_row_bytes) as u64;
             let raw_sl = &mut raw_buf[..take * src_row_bytes];
             file.read_exact_at(raw_sl, file_off)?;
-            unsafe {
-                libc::posix_fadvise(fd, file_off as libc::off_t, raw_sl.len() as libc::off_t, libc::POSIX_FADV_DONTNEED);
-            }
+            crate::host::fadvise::dont_need(fd, file_off, raw_sl.len() as u64);
             let c_sl = &mut c_buf[..take * c_row_bytes];
             let p_sl = &mut p_buf[..take * p_row_bytes];
             let (mut co, mut po) = (0usize, 0usize);
@@ -2642,7 +2640,7 @@ impl Q4Scratch {
 
         Ok(Self {
             h_tokens: PinnedStage::alloc(ctx, align256(max_rows * 4)),
-            h_frame: PinnedStage::alloc(ctx, 64),
+            h_frame: PinnedStage::alloc(ctx, align256((8 + max_rows * 3) * 4)),
             h_ple_rows: PinnedStage::alloc(ctx, align256(max_rows * ple_heads * 4)),
             h_ple_bf16: PinnedStage::alloc(ctx, align256(max_rows * pe_dim * 2)),
             h_mtp_stage: PinnedStage::alloc(ctx, 64),
@@ -2650,7 +2648,7 @@ impl Q4Scratch {
             _d_phase_pool: d_phase_pool,
             _d_idx_exp_pool: d_idx_exp_pool,
             d_tokens: alloc(max_rows * 4)?,
-            d_frame: alloc(16)?,
+            d_frame: alloc((8 + max_rows * 3) * 4)?,
             d_res_hc: alloc(max_rows * hc_dim * 4)?,
             d_ple_rows: alloc(max_rows * ple_heads * 4)?,
             d_ple_emb_bf16: alloc(max_rows * pe_dim * 2)?,
@@ -2749,6 +2747,22 @@ enum Q4AnchorStorage {
 struct Q4PrefixSlot {
     storage: Q4AnchorStorage,
     tail_base_slot: u32,
+    df_kv_copy: Option<crate::dflash::DFlashKvSnapshot>,
+}
+
+struct Q4DFlashState {
+    dflash: crate::dflash::DFlashCuda,
+    max_b: usize,
+    d_logits: DeviceBuffer,
+    d_am_vals: DeviceBuffer,
+    d_am_idxs: DeviceBuffer,
+    d_argmax: DeviceBuffer,
+    d_replay_qkvz: DeviceBuffer,
+    d_replay_ba: DeviceBuffer,
+    d_replay_ple_norm: DeviceBuffer,
+    qkvz_row_bytes: usize,
+    ba_row_bytes: usize,
+    verify_graphs: std::collections::HashMap<usize, GraphExec>,
 }
 
 /// 4096-token grow-on-demand pinned host KV bank (`trunk_kv | mtp_kv | idx_pool`).
@@ -2793,6 +2807,7 @@ pub struct Qwen4Cuda {
     gdn_fp16: bool,
     n_state_slots: usize,
     live_slot: usize,
+    mrope_delta: i32,
     d_gdn_state: DeviceBuffer,
     gdn_state_bytes: usize,
     d_gdn_conv: DeviceBuffer,
@@ -2820,9 +2835,11 @@ pub struct Qwen4Cuda {
     last_prefix_report: prefix_cache::PrefixReport,
     tok_hist: Vec<u32>,
     mtp_kv_len: usize,
+    // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
+    dflash: Option<Q4DFlashState>,
     // Captured CUDA Graphs
     graph_m1: Option<GraphExec>,
-    graph_m1_sample: Option<GraphExec>,
+    graph_m1_sample: [Option<GraphExec>; 2],
     graph_batch: Option<GraphExec>,
     graph_batch_m2: Option<GraphExec>,
     graph_batch_m3: Option<GraphExec>,
@@ -2837,7 +2854,7 @@ pub struct Qwen4Cuda {
     graph_mtp_post: [[[Option<GraphExec>; 4]; 5]; 2],
     graph_mtp_kv: Option<GraphExec>,
     m1_warmed: bool,
-    m1_sample_warmed: bool,
+    m1_sample_warmed: [bool; 2],
     batch_warmed: bool,
     batch_m2_warmed: bool,
     batch_m3_warmed: bool,
@@ -3627,7 +3644,10 @@ impl Qwen4Cuda {
         if let Some(ref mut mtp) = weights.mtp {
             let _ = mtp.w_mtp_output.enable_q4kp_screen(&ctx, &kernels, &stream)?;
         }
-        let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
+        // `ctx_cap % 32 == 0` (so kernel `max_pool = ctx_cap >> 2` is a multiple of 8) is required by
+        // the QSA indexer kernels: `q4_qsa_idx_topk_fp16` loads 16-byte rows and
+        // `q4_qsa_idx_score_tc_fp16` stores 4-byte packed scores at stride `max_pool`.
+        let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
         let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
         // Only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload.
         // For multi-stage PP (`pp_stages > 1`), EVERY stage MUST use the identical `chunk` chosen
@@ -3657,6 +3677,7 @@ impl Qwen4Cuda {
                 || std::env::var("LUNATIC_ADAPTIVE_K3").ok().as_deref() != Some("0"));
         let allow_ext8 = (has_mtp || pp.pp_stages > 1)
             && m_cap > 1
+            && !weights.head.as_ref().is_some_and(|h| h.w_output.is_q6kp())
             && std::env::var("LUNATIC_Q4_SUFFIX_EXT").ok().as_deref() == Some("1")
             && free_now > (1500usize << 20);
         let ext_m = if allow_ext8 { 8usize.max(m_cap) } else { m_cap };
@@ -3787,12 +3808,14 @@ impl Qwen4Cuda {
                     d_idx_tail: DeviceBuffer::alloc(&ctx, idx_tail_bytes)?,
                 },
                 tail_base_slot: 0,
+                df_kv_copy: None,
             });
         }
         for _ in 0..n_host_slots {
             prefix_slots.push(Q4PrefixSlot {
                 storage: Q4AnchorStorage::Host { buf: None },
                 tail_base_slot: 0,
+                df_kv_copy: None,
             });
         }
         let n_total_banks = n_conv_banks + usize::from(has_base_bank);
@@ -3909,9 +3932,11 @@ impl Qwen4Cuda {
             suppress_interior_anchors: AtomicBool::new(false),
             last_prefix_report: prefix_cache::PrefixReport::default(),
             tok_hist: Vec::new(),
+            mrope_delta: 0,
             mtp_kv_len: 0,
+            dflash: None,
             graph_m1: None,
-            graph_m1_sample: None,
+            graph_m1_sample: [None, None],
             graph_batch: None,
             graph_batch_m2: None,
             graph_batch_m3: None,
@@ -3941,7 +3966,7 @@ impl Qwen4Cuda {
             ],
             graph_mtp_kv: None,
             m1_warmed: false,
-            m1_sample_warmed: false,
+            m1_sample_warmed: [false; 2],
             batch_warmed: false,
             batch_m2_warmed: false,
             batch_m3_warmed: false,
@@ -4140,6 +4165,7 @@ impl Qwen4Cuda {
         self.stage_dma_pending = false;
         self.mtp_dma_pending = false;
         self.live_slot = 0;
+        self.mrope_delta = 0;
         self.tok_hist.clear();
         self.suffix.clear();
         self.mtp_kv_len = 0;
@@ -4149,17 +4175,123 @@ impl Qwen4Cuda {
         Ok(())
     }
 
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    pub fn dflash_summary(&self) -> Option<String> {
+        self.dflash.as_ref().map(|d| {
+            format!(
+                "{} bs={}",
+                if d.dflash.cfg.is_dflash2 { "dflash2" } else { "dflash" },
+                d.dflash.cfg.block_size
+            )
+        })
+    }
+
+    pub fn attach_dflash(&mut self, draft_path: &Path, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
+        ensure!(self.tp_ep.is_none() && self.pp.pp_stages == 1, "Qwen4Cuda DFlash requires single-GPU TP=1 PP=1");
+        self.ctx.bind()?;
+        if self.n_state_slots < 2 {
+            self.n_state_slots = 2;
+            self.d_gdn_state = DeviceBuffer::alloc(&self.ctx, 2 * self.gdn_state_bytes)?;
+            self.d_gdn_conv = DeviceBuffer::alloc(&self.ctx, 2 * self.gdn_conv_bytes)?;
+            self.d_ple_conv = DeviceBuffer::alloc(&self.ctx, 2 * self.ple_conv_bytes)?;
+            self.d_gdn_state.zero()?;
+            self.d_gdn_conv.zero()?;
+            self.d_ple_conv.zero()?;
+        }
+        if let Some(head) = &mut self.weights.head {
+            if head.w_output.is_q6kp() {
+                let lm_name = if sc_tgt.tensor("output.weight").is_some() {
+                    "output.weight"
+                } else {
+                    "token_embd.weight"
+                };
+                let sc_f = g_tgt
+                    .tensor_bytes(&format!("{lm_name}.scale"))
+                    .ok()
+                    .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+                head.w_output = QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?;
+                self.graph_m1 = None;
+                self.graph_m1_sample = [None, None];
+                self.graph_batch = None;
+                self.graph_batch_m2 = None;
+                self.graph_batch_m3 = None;
+                self.graph_batch_m4 = None;
+                self.graph_batch_ext = None;
+                self.m1_warmed = false;
+                self.batch_warmed = false;
+            }
+        }
+        let dflash = crate::dflash::DFlashCuda::open_from_path(
+            &self.ctx,
+            draft_path,
+            g_tgt,
+            sc_tgt,
+            self.full_cfg.vocab_size as usize,
+            self.ctx_cap,
+            self.chunk,
+        )?;
+        ensure!(
+            dflash.cfg.n_embd == self.full_cfg.n_embd as usize,
+            "DFlash H={} != Qwen4 H={}",
+            dflash.cfg.n_embd,
+            self.full_cfg.n_embd
+        );
+        let max_b = dflash.cfg.block_size.max(8);
+        let nv = self.local_cfg.dt_rank as usize;
+        let ds = self.local_cfg.d_state as usize;
+        let qkvz_row_bytes = (self.local_cfg.conv_dim() as usize + nv * ds) * 4;
+        let ba_row_bytes = 2 * nv * 4;
+        let hc_dim = self.full_cfg.hc_dim() as usize;
+        let n_gdn = self.n_gdn_local.max(1);
+        let lv = self.weights.local_vocab;
+        let align = |n: usize| (n.max(1) + 255) & !255;
+        self.dflash = Some(Q4DFlashState {
+            dflash,
+            max_b,
+            d_logits: DeviceBuffer::alloc(&self.ctx, align(max_b * lv * 4))?,
+            d_am_vals: DeviceBuffer::alloc(&self.ctx, align(max_b * 64 * 4))?,
+            d_am_idxs: DeviceBuffer::alloc(&self.ctx, align(max_b * 64 * 4))?,
+            d_argmax: DeviceBuffer::alloc(&self.ctx, align(max_b * 4))?,
+            d_replay_qkvz: DeviceBuffer::alloc(&self.ctx, align(n_gdn * max_b * qkvz_row_bytes))?,
+            d_replay_ba: DeviceBuffer::alloc(&self.ctx, align(n_gdn * max_b * ba_row_bytes))?,
+            d_replay_ple_norm: DeviceBuffer::alloc(&self.ctx, align(max_b * hc_dim * 4))?,
+            qkvz_row_bytes,
+            ba_row_bytes,
+            verify_graphs: std::collections::HashMap::new(),
+        });
+        Ok(())
+    }
+
+
     pub fn reset(&mut self) -> Result<()> {
         self.reset_live()?;
         self.prefix_index.clear_all();
         for bank in &mut self.host_kv_banks {
             bank.pages.clear();
         }
+        for ps in &mut self.prefix_slots {
+            ps.df_kv_copy = None;
+        }
         Ok(())
     }
 
     fn record_kv_written(&mut self, pos0: usize, toks: &[u32], with_mtp: bool) {
         self.prefix_index.record_live_written(pos0, toks, with_mtp);
+    }
+
+    fn checkpoint_before_tail(&mut self, remaining: usize, with_mtp: bool) -> Result<()> {
+        if remaining == 0 || remaining > self.chunk || self.prefix_slots.len() < 3
+            || env_flag("QWEN4_NO_INTERIOR_CHECKPOINT")
+        {
+            return Ok(());
+        }
+        if with_mtp && self.has_mtp {
+            self.mtp_kv_len = self.tok_hist.len();
+        }
+        self.save_prefix_ckpt(with_mtp)
     }
 
     pub fn save_prefix_ckpt(&mut self, with_mtp: bool) -> Result<()> {
@@ -4308,6 +4440,15 @@ impl Qwen4Cuda {
             is_prompt_end,
             false,
         );
+        // A DFlash drafter's KV snapshot rides with its anchor; a drafter that has not committed
+        // `len` tokens has none to bind, and the slot keeps `None` so a later restore will not
+        // hand the drafter a foreign request's KV.
+        let df_snap = match &self.dflash {
+            Some(df) if df.dflash.committed_len >= len => Some(df.dflash.snapshot_kv(&self.stream, len)?),
+            _ => None,
+        };
+        let slot = plan.anchor_slot;
+        self.prefix_slots[slot].df_kv_copy = df_snap;
         Ok(())
     }
 
@@ -4331,6 +4472,12 @@ impl Qwen4Cuda {
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
         self.mtp_dma_pending = false;
+        let df_snap = match &self.dflash {
+            Some(df) if df.dflash.committed_len >= len => Some(df.dflash.snapshot_kv(&self.stream, len)?),
+            _ => None,
+        };
+        let slot = plan.anchor_slot;
+        self.prefix_slots[slot].df_kv_copy = df_snap;
         self.prefix_index.commit_save(
             &plan,
             &self.tok_hist,
@@ -4343,8 +4490,22 @@ impl Qwen4Cuda {
     }
 
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32], need_mtp: bool) -> Result<usize> {
-        let (plan_opt, report) = self.prefix_index.plan_restore(prompt, need_mtp, true, false);
+        let (mut plan_opt, report) = self.prefix_index.plan_restore(prompt, need_mtp, true, false);
         self.last_prefix_report = report;
+        // A DFlash drafter reads its own KV: an anchor saved without a snapshot covering `len`
+        // would hand it a foreign request's rows, so that anchor is unusable here and the request
+        // starts cold (the trunk state alone is not enough to draft from).
+        if self.dflash.is_some() {
+            if let Some(p) = &plan_opt {
+                let ok = self.prefix_slots[p.anchor_slot]
+                    .df_kv_copy
+                    .as_ref()
+                    .is_some_and(|s| s.pos >= p.len);
+                if !ok {
+                    plan_opt = None;
+                }
+            }
+        }
 
         let Some(plan) = plan_opt else {
             if self.prefix_index.banked() || self.prefix_index.base_bank_id().is_some() {
@@ -4416,6 +4577,14 @@ impl Qwen4Cuda {
                 tail_layer_bytes,
             )?;
         }
+        // DFlash KV rides with the anchor: the gate above guaranteed a snapshot covering `l`.
+        let df_restore = self.prefix_slots[si].df_kv_copy.as_ref().map(|s| crate::dflash::DFlashKvSnapshot {
+            pos: s.pos,
+            layers: s.layers.clone(),
+        });
+        if let (Some(df), Some(snap)) = (&mut self.dflash, df_restore.as_ref()) {
+            df.dflash.restore_kv(&self.stream, snap)?;
+        }
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
         self.mtp_dma_pending = false;
@@ -4466,6 +4635,23 @@ impl Qwen4Cuda {
         cfg
     }
 
+    #[inline]
+    fn hc_xn_bf16_prefill(&self, m: usize) -> bool {
+        let e = self.full_cfg.n_embd;
+        m >= 64
+            && (e & 127) == 0
+            && e > 0
+            && e <= 4096
+            && std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0")
+            && std::env::var("LUNATIC_HC_GATE_FP32").ok().as_deref() != Some("1")
+    }
+
+    #[inline]
+    fn linear_needs_bf16_x(w: &QscLinear) -> bool {
+        matches!(w.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16 | Canonical::Nvfp4)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn launch_hc_mix(
         &self,
         m: usize,
@@ -4475,11 +4661,15 @@ impl Qwen4Cuda {
         w_up: &QscLinear,
         has_inject: bool,
         skip_norm: bool,
+        need_cur_f32: bool,
+        need_cur_bf16: bool,
     ) -> Result<()> {
         let e = self.full_cfg.n_embd as i32;
         let hc = self.full_cfg.hc_mult as i32;
         let lr = self.full_cfg.hc_low_rank as i32;
         let inv_hc = 1.0f32 / hc as f32;
+        let cur_f32_ptr = if need_cur_f32 { self.scratch.d_cur_f32.ptr() } else { 0 };
+        let cur_bf16_ptr = if need_cur_bf16 { self.scratch.d_cur_bf16.ptr() } else { 0 };
 
         // E9-HC fast path: saturated 1-CTA/row `w_down` + fused `SiLU + w_up + gate_mix + Q8_1_16` for `Q8_0` (`m <= 8`),
         // and R3-B1 `Q5_K` twin for `blk.40` (`m <= 2`, eliminating 42 unfused launches/round!).
@@ -4491,7 +4681,7 @@ impl Qwen4Cuda {
         let is_q4k_hc = blk40_fast && w_down.canonical == Canonical::Q4K && w_up.canonical == Canonical::Q4K;
         let use_fused_hc = std::env::var("LUNATIC_FUSED_HC_Q8").ok().as_deref() != Some("0")
             && m <= 8
-            && (lr == 256 || (lr == 320 && is_q8_hc))
+            && (lr == 256 || (lr == 320 && hc == 4 && is_q8_hc))
             && (e & 31) == 0
             && (is_q8_hc || is_q5k_hc || is_q4k_hc)
             && w_down.params.is_some()
@@ -4499,6 +4689,7 @@ impl Qwen4Cuda {
             && w_down.cols == (hc * e) as usize
             && w_up.cols == lr as usize;
         let skip_xn_bf16_norm = use_fused_hc || w_down.canonical == Canonical::Q8;
+        let xn_bf16_pf = !use_fused_hc && self.hc_xn_bf16_prefill(m);
 
         if !skip_norm {
             let mut hn = Q4HcArgs {
@@ -4511,6 +4702,7 @@ impl Qwen4Cuda {
                 m: m as i32,
                 n_embd: e,
                 hc,
+                flags: if xn_bf16_pf { 2 } else { 0 },
                 eps: self.full_cfg.rms_eps,
                 ..Default::default()
             };
@@ -4562,8 +4754,8 @@ impl Qwen4Cuda {
                     res_hc: self.scratch.d_xn_f32.ptr(),
                     sub_in: self.scratch.d_lo_inj.ptr(),
                     norm_w: w_up.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
-                    out_f32: self.scratch.d_cur_f32.ptr(),
-                    out_bf16: self.scratch.d_cur_bf16.ptr(),
+                    out_f32: cur_f32_ptr,
+                    out_bf16: cur_bf16_ptr,
                     out_q8: self.scratch.d_cur_q8.ptr(),
                     out_ds: self.scratch.d_cur_ds.ptr(),
                     m: m as i32,
@@ -4611,8 +4803,8 @@ impl Qwen4Cuda {
                     res_hc: self.scratch.d_xn_f32.ptr(),
                     sub_in: self.scratch.d_lo_inj.ptr(),
                     norm_w: w_up.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
-                    out_f32: self.scratch.d_cur_f32.ptr(),
-                    out_bf16: self.scratch.d_cur_bf16.ptr(),
+                    out_f32: cur_f32_ptr,
+                    out_bf16: cur_bf16_ptr,
                     out_q8: self.scratch.d_cur_q8.ptr(),
                     out_ds: self.scratch.d_cur_ds.ptr(),
                     m: m as i32,
@@ -4653,8 +4845,8 @@ impl Qwen4Cuda {
                 res_hc: self.scratch.d_xn_f32.ptr(),
                 sub_in: self.scratch.d_lo_inj.ptr(),
                 norm_w: w_up.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
-                out_f32: self.scratch.d_cur_f32.ptr(),
-                out_bf16: self.scratch.d_cur_bf16.ptr(),
+                out_f32: cur_f32_ptr,
+                out_bf16: cur_bf16_ptr,
                 out_q8: self.scratch.d_cur_q8.ptr(),
                 out_ds: self.scratch.d_cur_ds.ptr(),
                 m: m as i32,
@@ -4665,8 +4857,8 @@ impl Qwen4Cuda {
                 inv_hc,
                 ..Default::default()
             };
-            let up_k = if lr == 320 {
-                if m == 1 {
+            let (up_k, up_tpb) = if lr == 320 {
+                let k = if m == 1 {
                     "q4_hc_up_mix_q8_lr320_m1"
                 } else if hc_fast && m == 2 {
                     "q4_hc_up_mix_q8_lr320_m2"
@@ -4676,20 +4868,24 @@ impl Qwen4Cuda {
                     "q4_hc_up_mix_q8_lr320_m4"
                 } else {
                     "q4_hc_up_mix_q8_lr320_m8"
-                }
-            } else if m == 1 {
-                "q4_hc_up_mix_q8_m1"
-            } else if hc_fast && m == 2 {
-                "q4_hc_up_mix_q8_m2"
-            } else if hc_fast && m == 3 {
-                "q4_hc_up_mix_q8_m3"
-            } else if m <= 4 {
-                "q4_hc_up_mix_q8_m4"
+                };
+                (k, 512u32)
             } else {
-                "q4_hc_up_mix_q8_m8"
+                let k = if m == 1 {
+                    "q4_hc_up_mix_q8_m1"
+                } else if hc_fast && m == 2 {
+                    "q4_hc_up_mix_q8_m2"
+                } else if hc_fast && m == 3 {
+                    "q4_hc_up_mix_q8_m3"
+                } else if m <= 4 {
+                    "q4_hc_up_mix_q8_m4"
+                } else {
+                    "q4_hc_up_mix_q8_m8"
+                };
+                (k, 256u32)
             };
             return unsafe {
-                self.kernels.launch(up_k, &LaunchConfig::new([(e as u32) / 32, 1, 1], [256, 1, 1], &self.stream), &mut hu)
+                self.kernels.launch(up_k, &LaunchConfig::new([(e as u32) / 32, 1, 1], [up_tpb, 1, 1], &self.stream), &mut hu)
             };
         }
 
@@ -4762,19 +4958,23 @@ impl Qwen4Cuda {
         let mut hgm = Q4HcArgs {
             res_hc: self.scratch.d_xn_f32.ptr(),
             sub_in: self.scratch.d_hc_gate.ptr(),
-            out_f32: self.scratch.d_cur_f32.ptr(),
-            out_bf16: self.scratch.d_cur_bf16.ptr(),
+            out_f32: cur_f32_ptr,
+            out_bf16: cur_bf16_ptr,
             out_q8: self.scratch.d_cur_q8.ptr(),
             out_ds: self.scratch.d_cur_ds.ptr(),
             m: m as i32,
             n_embd: e,
             hc,
-            flags: i32::from(hc_gate_bf16),
+            flags: i32::from(hc_gate_bf16) | (if xn_bf16_pf { 2 } else { 0 }),
             inv_hc,
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("q4_hc_gate_mix_q8", &self.lcfg([(e as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream, m), &mut hgm)
+            if (e & 127) == 0 && e > 0 && e <= 4096 && std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0") {
+                self.kernels.launch("q4_hc_gate_mix_q8_v4", &LaunchConfig::new([1, m as u32, 1], [(e / 4) as u32, 1, 1], &self.stream), &mut hgm)
+            } else {
+                self.kernels.launch("q4_hc_gate_mix_q8", &self.lcfg([(e as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream, m), &mut hgm)
+            }
         }
     }
 
@@ -4793,7 +4993,7 @@ impl Qwen4Cuda {
         kv_only: bool,
         use_tp: bool,
     ) -> Result<()> {
-        self.launch_block_timed(il, blk, m, res_ptr, frame_ptr, b_cfg, kv_cache_ptr, kv_layer_idx, kv_only, use_tp, false, 0, None)
+        self.launch_block_timed(il, blk, m, res_ptr, frame_ptr, b_cfg, kv_cache_ptr, kv_layer_idx, kv_only, use_tp, false, 0, None, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4812,6 +5012,8 @@ impl Qwen4Cuda {
         skip_attn_norm: bool,
         next_norm_w: u64,
         mut prof: Option<&mut Vec<(&'static str, Event, Event)>>,
+        capture_taps: bool,
+        save_replay: bool,
     ) -> Result<()> {
         let e = self.full_cfg.n_embd as usize;
         let hc = self.full_cfg.hc_mult as usize;
@@ -4984,14 +5186,54 @@ impl Qwen4Cuda {
             };
             unsafe {
                 self.kernels.launch("q4_qsc_ple_gate_norm", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut pa)?;
+            }
+            if save_replay {
+                if let Some(df) = &self.dflash {
+                    copy_dtod_async(df.d_replay_ple_norm.ptr(), self.scratch.d_ple_normed.ptr(), m * hc_dim * 4, &self.stream)?;
+                }
+            }
+            unsafe {
                 self.kernels.launch("q4_qsc_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut pa)?;
             }
         }
         end_mark(&mut prof, "ple", t_ple)?;
 
-        // 2. HC Pre-Mix (Attn / GDN)
+        // 2. HC Pre-Mix (Attn / GDN) + optional DFlash 2 tap capture (`attn_hc` mixed hidden state at `target_layers`!)
         let t_hc1 = mark(&mut prof)?;
-        self.launch_hc_mix(m, res_ptr, blk.hc_attn_norm.ptr(), &blk.w_hc_attn_down, &blk.w_hc_attn_up, !kv_only, skip_attn_norm)?;
+        let global_il = self.pp.layer_start + il;
+        let df_tap_slot = if capture_taps && !kv_only {
+            self.dflash
+                .as_ref()
+                .and_then(|df| df.dflash.cfg.target_layers.iter().position(|&tl| tl == global_il))
+        } else {
+            None
+        };
+        let need_mixer_bf16 = df_tap_slot.is_some() || match &blk.mixer {
+            DevMixer::Gdn { w_qkvz, w_ba, .. } => Self::linear_needs_bf16_x(w_qkvz) || Self::linear_needs_bf16_x(w_ba),
+            DevMixer::Qsa { w_q, w_kv, w_idx_q, w_idx_k, .. } => {
+                Self::linear_needs_bf16_x(w_q)
+                    || match w_kv {
+                        QscPair::Merged(w) => Self::linear_needs_bf16_x(w),
+                        QscPair::Split(wk, wv) => Self::linear_needs_bf16_x(wk) || Self::linear_needs_bf16_x(wv),
+                    }
+                    || Self::linear_needs_bf16_x(w_idx_q)
+                    || Self::linear_needs_bf16_x(w_idx_k)
+            }
+        };
+        self.launch_hc_mix(
+            m,
+            res_ptr,
+            blk.hc_attn_norm.ptr(),
+            &blk.w_hc_attn_down,
+            &blk.w_hc_attn_up,
+            !kv_only,
+            skip_attn_norm,
+            false,
+            need_mixer_bf16,
+        )?;
+        if let (Some(ti), Some(df)) = (df_tap_slot, &self.dflash) {
+            df.dflash.tap_pack_async(&self.kernels, &self.stream, self.scratch.d_cur_bf16.ptr(), true, m, ti)?;
+        }
         end_mark(&mut prof, "hc_pre", t_hc1)?;
 
         // 3. Token Mixer (GDN or Sparse QSA)
@@ -5040,6 +5282,23 @@ impl Qwen4Cuda {
                 if use_mixer_aux {
                     self.ev_join.record(&self.stream_aux)?;
                     self.ev_join.wait_on(&self.stream)?;
+                }
+                if save_replay {
+                    if let Some(df) = &self.dflash {
+                        let gi = *gdn_idx as usize;
+                        copy_dtod_async(
+                            df.d_replay_qkvz.ptr() + (gi * df.max_b * df.qkvz_row_bytes) as u64,
+                            self.scratch.d_qkvz.ptr(),
+                            m * df.qkvz_row_bytes,
+                            &self.stream,
+                        )?;
+                        copy_dtod_async(
+                            df.d_replay_ba.ptr() + (gi * df.max_b * df.ba_row_bytes) as u64,
+                            self.scratch.d_ba.ptr(),
+                            m * df.ba_row_bytes,
+                            &self.stream,
+                        )?;
+                    }
                 }
                 let nk = b_cfg.n_group as i32;
                 let nv = b_cfg.dt_rank as i32;
@@ -5345,14 +5604,14 @@ impl Qwen4Cuda {
                 }
                 if max_pool as i32 > top_blk {
                     let use_idx_tc_fp16 = !use_par_topk
-                        && m > 4
+                        && m > 16
                         && idx_hd == 128
                         && idx_h == 4
                         && self.kernels.sm.has_imma_s8()
                         && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0");
                     let use_idx_tc_det = !use_par_topk
                         && !use_idx_tc_fp16
-                        && m > 4
+                        && m > 16
                         && idx_hd == 128
                         && self.kernels.sm.has_imma_s8()
                         && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0");
@@ -5360,13 +5619,23 @@ impl Qwen4Cuda {
                     let t_is = mark(&mut prof)?;
                     unsafe {
                         if use_par_topk {
-                            let idx_cap = if use_idx_fast { 328u32 } else { u32::MAX };
-                            let idx_grid = max_pool.div_ceil(8).min(idx_cap);
-                            self.kernels.launch("q4_qsa_idx_score_fast", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                            if self.kernels.sm.has_imma_s8()
+                                && idx_hd == 128
+                                && idx_h <= 4
+                                && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0")
+                            {
+                                let cap_ctas = (self.kernels.sm_count as u32 * 4).max(128);
+                                let idx_grid = max_pool.div_ceil(32).min(cap_ctas);
+                                self.kernels.launch("q4_qsa_idx_score_fast_tc", &LaunchConfig::new([idx_grid, 1, 1], [128, 1, 1], &self.stream), &mut qa_idx)?;
+                            } else {
+                                let idx_cap = if use_idx_fast { 328u32 } else { u32::MAX };
+                                let idx_grid = max_pool.div_ceil(8).min(idx_cap);
+                                self.kernels.launch("q4_qsa_idx_score_fast", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                            }
                         } else if use_idx_tc_fp16 {
                             if n_pool_max_host > top_blk as usize {
                                 let gx = (m as u32).div_ceil(16);
-                                let gy = (n_pool_max_host as u32).div_ceil(256);
+                                let gy = (n_pool_max_host as u32).div_ceil(1024);
                                 self.kernels.launch("q4_qsa_idx_score_tc_fp16", &LaunchConfig::new([gx, gy, 1], [128, 1, 1], &self.stream), &mut qa_idx)?;
                             }
                         } else if use_idx_tc_det {
@@ -5398,9 +5667,9 @@ impl Qwen4Cuda {
                     end_mark(&mut prof, "qsa_idx_tk", t_tk)?;
                 }
                 let gqa_rep = nh / nkv;
-                let dense_tc = m > 4 && self.kernels.sm.has_imma_s8() && (self.tok_hist.len() + m) <= (top_blk as usize) * 4;
+                let dense_tc = m > 16 && self.kernels.sm.has_imma_s8() && (self.tok_hist.len() + m) <= (top_blk as usize) * 4;
                 let sparse_tc = !dense_tc
-                    && m > 4
+                    && m > 16
                     && hd == 256
                     && gqa_rep <= 16
                     && self.kernels.sm.has_imma_s8()
@@ -5513,7 +5782,7 @@ impl Qwen4Cuda {
             m: m as i32,
             n_embd: e as i32,
             hc: hc as i32,
-            flags: i32::from(tp_ep.is_some()),
+            flags: i32::from(tp_ep.is_some()) | (if self.hc_xn_bf16_prefill(m) { 2 } else { 0 }),
             eps,
             ..Default::default()
         };
@@ -5525,7 +5794,23 @@ impl Qwen4Cuda {
                 self.kernels.launch("q4_hc_combine_norm_q8", &self.lcfg([hc as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut cn)?;
             }
         }
-        self.launch_hc_mix(m, res_ptr, blk.hc_ffn_norm.ptr(), &blk.w_hc_ffn_down, &blk.w_hc_ffn_up, true, true)?;
+        let need_moe_bf16 = Self::linear_needs_bf16_x(&blk.w_router)
+            || match &blk.w_sh_gu {
+                QscPair::Merged(w) => Self::linear_needs_bf16_x(w),
+                QscPair::Split(wg, wu) => Self::linear_needs_bf16_x(wg) || Self::linear_needs_bf16_x(wu),
+            }
+            || matches!(blk.experts.w13_canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16 | Canonical::Nvfp4);
+        self.launch_hc_mix(
+            m,
+            res_ptr,
+            blk.hc_ffn_norm.ptr(),
+            &blk.w_hc_ffn_down,
+            &blk.w_hc_ffn_up,
+            true,
+            true,
+            true,
+            need_moe_bf16,
+        )?;
         end_mark(&mut prof, "hc_mid", t_hc2)?;
 
         // 5. MoE Router + Experts overlapped with Shared Expert (`stream_aux` parallel DAG inside CUDA Graph!)
@@ -5736,7 +6021,7 @@ impl Qwen4Cuda {
                     m: m as i32,
                     n_embd: e as i32,
                     hc: hc as i32,
-                    flags: 1, // BF16 sub_in
+                    flags: 1 | (if self.hc_xn_bf16_prefill(m) { 2 } else { 0 }), // BF16 sub_in (+ BF16 d_xn in prefill)
                     eps,
                     ..Default::default()
                 };
@@ -5862,6 +6147,10 @@ impl Qwen4Cuda {
 
     /// Stage entry: optional distributed all-GPU PLE gather+scatter, then embed (Stage 0) or `pp_in` pull (Stage > 0).
     fn launch_stage_entry(&self, m: usize, allow_dma: bool, skip_ple_scatter: bool) -> Result<()> {
+        self.launch_stage_entry_ex(m, allow_dma, skip_ple_scatter, false)
+    }
+
+    fn launch_stage_entry_ex(&self, m: usize, allow_dma: bool, skip_ple_scatter: bool, skip_embed: bool) -> Result<()> {
         if !skip_ple_scatter {
             if let Some(ref pp_ple) = self.pp.pp_ple {
                 if let Some(CudaPleStore::VramSharded {
@@ -5898,17 +6187,19 @@ impl Qwen4Cuda {
             }
         }
         if self.pp.is_first() {
-            let mut emb = Q4HcArgs {
-                tokens: self.scratch.d_tokens.ptr(),
-                embed_w: self.weights.embed_w.ptr(),
-                res_hc: self.scratch.d_res_hc.ptr(),
-                m: m as i32,
-                n_embd: self.full_cfg.n_embd as i32,
-                hc: self.full_cfg.hc_mult as i32,
-                ..Default::default()
-            };
-            unsafe {
-                self.kernels.launch("q4_embed_broadcast_hc", &self.lcfg([m as u32, 1, 1], [256, 1, 1], &self.stream, m), &mut emb)?;
+            if !skip_embed {
+                let mut emb = Q4HcArgs {
+                    tokens: self.scratch.d_tokens.ptr(),
+                    embed_w: self.weights.embed_w.ptr(),
+                    res_hc: self.scratch.d_res_hc.ptr(),
+                    m: m as i32,
+                    n_embd: self.full_cfg.n_embd as i32,
+                    hc: self.full_cfg.hc_mult as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("q4_embed_broadcast_hc", &self.lcfg([m as u32, 1, 1], [256, 1, 1], &self.stream, m), &mut emb)?;
+                }
             }
         } else if let Some(ref pp_in) = self.pp.pp_in {
             pp_in.launch_pull_f32(
@@ -5964,6 +6255,8 @@ impl Qwen4Cuda {
                 prev_chained,
                 next_norm,
                 Some(&mut prof),
+                self.dflash.is_some(),
+                false,
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
@@ -6003,10 +6296,28 @@ impl Qwen4Cuda {
     }
 
     fn launch_trunk_body_ex(&self, m: usize, compute_head_tail_rows: usize, allow_dma: bool, skip_ple_scatter: bool) -> Result<()> {
+        self.launch_trunk_body_inner(m, compute_head_tail_rows, allow_dma, skip_ple_scatter, false)
+    }
+
+    fn launch_trunk_body_inner(&self, m: usize, compute_head_tail_rows: usize, allow_dma: bool, skip_ple_scatter: bool, skip_embed: bool) -> Result<()> {
+        self.launch_trunk_body_dflash(m, compute_head_tail_rows, allow_dma, skip_ple_scatter, skip_embed, self.dflash.is_some(), false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_trunk_body_dflash(
+        &self,
+        m: usize,
+        compute_head_tail_rows: usize,
+        allow_dma: bool,
+        skip_ple_scatter: bool,
+        skip_embed: bool,
+        capture_taps: bool,
+        save_replay: bool,
+    ) -> Result<()> {
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
-        self.launch_stage_entry(m, allow_dma, skip_ple_scatter)?;
+        self.launch_stage_entry_ex(m, allow_dma, skip_ple_scatter, skip_embed)?;
 
         let chain_hc = self.tp_ep.is_some() && std::env::var("LUNATIC_HC_CHAIN").ok().as_deref() != Some("0");
         let n_blk = self.weights.blocks.len();
@@ -6035,6 +6346,8 @@ impl Qwen4Cuda {
                 prev_chained,
                 next_norm,
                 None,
+                capture_taps,
+                save_replay,
             )?;
         }
 
@@ -6085,6 +6398,8 @@ impl Qwen4Cuda {
                 prev_chained,
                 next_norm,
                 None,
+                false,
+                false,
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
@@ -6129,6 +6444,8 @@ impl Qwen4Cuda {
                 prev_chained,
                 next_norm,
                 None,
+                false,
+                false,
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
@@ -6143,6 +6460,8 @@ impl Qwen4Cuda {
             &head.w_out_hc_up,
             false,
             false,
+            false,
+            Self::linear_needs_bf16_x(&head.w_output),
         )?;
         head.w_output.launch_prequant(
             &self.kernels,
@@ -6197,7 +6516,7 @@ impl Qwen4Cuda {
         }
     }
 
-    fn launch_output_head_sampled(&self, res_ptr: u64) -> Result<()> {
+    fn launch_output_logits(&self, res_ptr: u64) -> Result<()> {
         let head = self.weights.head.as_ref().context("output head missing on last stage")?;
         self.launch_hc_mix(
             1,
@@ -6207,6 +6526,8 @@ impl Qwen4Cuda {
             &head.w_out_hc_up,
             false,
             false,
+            false,
+            Self::linear_needs_bf16_x(&head.w_output),
         )?;
         head.w_output.launch_prequant(
             &self.kernels,
@@ -6219,7 +6540,11 @@ impl Qwen4Cuda {
             1,
             0.0,
             0,
-        )?;
+        )
+    }
+
+    fn launch_output_head_sampled(&self, res_ptr: u64) -> Result<()> {
+        self.launch_output_logits(res_ptr)?;
         if let Some(ep) = &self.tp_ep {
             ep.launch_vocab_sample(
                 &self.kernels,
@@ -6270,6 +6595,8 @@ impl Qwen4Cuda {
             &head.w_out_hc_up,
             false,
             false,
+            false,
+            Self::linear_needs_bf16_x(&head.w_output),
         )?;
         if head.w_output.is_q6kp() && tail_rows <= 4 {
             if let Some(ep) = &self.tp_ep {
@@ -6316,13 +6643,25 @@ impl Qwen4Cuda {
                 );
             }
         }
+        let use_df_head = self.dflash.is_some() && (tail_rows > self.ext_m.max(4) || (tail_rows > 1 && self.batch_m <= 1));
+        let (logits_ptr, am_vals_ptr, am_idxs_ptr, argmax_ptr) = if use_df_head {
+            let df = self.dflash.as_ref().unwrap();
+            (df.d_logits.ptr(), df.d_am_vals.ptr(), df.d_am_idxs.ptr(), df.d_argmax.ptr())
+        } else {
+            (
+                self.scratch.d_logits.ptr(),
+                self.scratch.d_am_vals.ptr(),
+                self.scratch.d_am_idxs.ptr(),
+                self.scratch.d_argmax.ptr(),
+            )
+        };
         head.w_output.launch_prequant(
             &self.kernels,
             &self.stream,
             self.scratch.d_cur_bf16.ptr(),
             self.scratch.d_cur_q8.ptr(),
             self.scratch.d_cur_ds.ptr(),
-            self.scratch.d_logits.ptr(),
+            logits_ptr,
             tail_rows,
             1,
             0.0,
@@ -6331,10 +6670,10 @@ impl Qwen4Cuda {
         if let Some(ep) = &self.tp_ep {
             let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
             let mut aa = Q4ArgmaxArgs {
-                logits: self.scratch.d_logits.ptr(),
-                part_vals: self.scratch.d_am_vals.ptr(),
-                part_idxs: self.scratch.d_am_idxs.ptr(),
-                out_toks: self.scratch.d_argmax.ptr(),
+                logits: logits_ptr,
+                part_vals: am_vals_ptr,
+                part_idxs: am_idxs_ptr,
+                out_toks: argmax_ptr,
                 m: tail_rows as i32,
                 vocab: self.weights.local_vocab as i32,
                 num_parts,
@@ -6347,9 +6686,9 @@ impl Qwen4Cuda {
                 &self.kernels,
                 &self.stream,
                 (2 + 2 * self.weights.blocks.len()) as i32,
-                self.scratch.d_am_vals.ptr(),
-                self.scratch.d_am_idxs.ptr(),
-                self.scratch.d_argmax.ptr(),
+                am_vals_ptr,
+                am_idxs_ptr,
+                argmax_ptr,
                 tail_rows,
                 num_parts as usize,
                 self.weights.vocab_offset,
@@ -6360,10 +6699,10 @@ impl Qwen4Cuda {
         } else {
             let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
             let mut aa = Q4ArgmaxArgs {
-                logits: self.scratch.d_logits.ptr(),
-                part_vals: self.scratch.d_am_vals.ptr(),
-                part_idxs: self.scratch.d_am_idxs.ptr(),
-                out_toks: self.scratch.d_argmax.ptr(),
+                logits: logits_ptr,
+                part_vals: am_vals_ptr,
+                part_idxs: am_idxs_ptr,
+                out_toks: argmax_ptr,
                 m: tail_rows as i32,
                 vocab: self.weights.local_vocab as i32,
                 num_parts,
@@ -6485,6 +6824,8 @@ impl Qwen4Cuda {
             false,
             0,
             prof.as_deref_mut(),
+            false,
+            false,
         )?;
 
         if !kv_only {
@@ -6497,6 +6838,8 @@ impl Qwen4Cuda {
                 &mtp.w_hc_head_up,
                 false,
                 false,
+                false,
+                true,
             )?;
             end_mark(&mut prof, "mtp_hc_head", t_hd)?;
             let t_mo = mark(&mut prof)?;
@@ -6941,10 +7284,24 @@ impl Qwen4Cuda {
             }
         }
         {
-            let frame = [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, u32::from(ring_commit)];
-            self.scratch.h_frame.as_mut_slice()[..16].copy_from_slice(bytemuck::cast_slice(&frame));
+            let frame = if self.mrope_delta == 0 {
+                [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, u32::from(ring_commit), 0u32, 0u32, 0u32, 0u32]
+            } else {
+                let rpos = (pos0 as i32 - self.mrope_delta).max(0) as u32;
+                [
+                    pos0 as u32,
+                    self.live_slot as u32,
+                    self.n_state_slots as u32,
+                    u32::from(ring_commit) | 0x8000_0000u32,
+                    1u32,
+                    rpos,
+                    0u32,
+                    0u32,
+                ]
+            };
+            self.scratch.h_frame.as_mut_slice()[..32].copy_from_slice(bytemuck::cast_slice(&frame));
             unsafe {
-                self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 16, &self.stream)?;
+                self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 32, &self.stream)?;
             }
         }
 
@@ -7084,10 +7441,14 @@ impl Qwen4Cuda {
     }
 
     pub fn can_gpu_sample(cfg: &CudaSampleCfg) -> bool {
+        // The GPU sampler's candidate set is the union of the top-4 of 64 contiguous vocab
+        // chunks (`tp2_sample_topk_stage1`), which provably contains the exact global top-k
+        // only for `1 <= top_k <= 4` (with `top_k == 0` the nucleus is truncated to an
+        // arbitrary 64/128-candidate subset). Everything else falls back to host sampling.
         std::env::var("LUNATIC_GPU_TP_SAMPLE").ok().as_deref() != Some("0")
             && cfg.temp > 0.0
             && cfg.temp <= 1.5
-            && (cfg.top_k == 0 || cfg.top_k <= 64)
+            && (1..=4).contains(&cfg.top_k)
     }
 
     pub fn can_stochastic_mtp(cfg: &CudaSampleCfg) -> bool {
@@ -7317,7 +7678,7 @@ impl Qwen4Cuda {
         max_new: usize,
         n_draft: usize,
         cfg: &CudaSampleCfg,
-        mut rng: u64,
+        rng: u64,
         draft_sync: Option<(&TpDraftSync, bool)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
@@ -7327,14 +7688,21 @@ impl Qwen4Cuda {
             return self.generate_stream_sampled_gpu(prompt, max_new, cfg, rng, sink);
         }
 
-        let next_seed = |r: &mut u64| -> u64 {
-            *r = r.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            *r
+        // Sampling RNG index partition: `tp2_sample_verify_reduce` consumes `fmix(rng + k*G)` for
+        // `k = 1..=2*rows` (`u1(r)` at `2r+1`, `u2(r)` at `2r+2`, `rows <= 4`) while every M=1
+        // sampler consumes `fmix(rng + G)`. A verify round therefore owns a disjoint `8*G` window
+        // and each prefill/tail M=1 draw owns a single `G` stride, so no draw is consumed twice.
+        const SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut seed_base = rng;
+        let mut take_seed = |width: u64| -> u64 {
+            let s = seed_base;
+            seed_base = seed_base.wrapping_add(width.wrapping_mul(SEED_STRIDE));
+            s
         };
 
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let s0 = next_seed(&mut rng);
+        let s0 = take_seed(1);
         let mut next_tok = self.prefill_sampled_with_mtp(prompt, true, cfg, s0)?;
         let prompt_end_len = self.tok_hist.len();
         let _ = self.save_prefix_ckpt_kind(true, prefix_cache::AnchorKind::PromptEnd, true);
@@ -7401,9 +7769,9 @@ impl Qwen4Cuda {
                 if is_rank0 {
                     sync.publish_batch(round_seq, verify_m, n_verify_drafts, &block[..verify_m]);
                 } else {
-                    let Some((vm, nd)) = sync.wait_batch(round_seq, &mut block) else {
-                        return Ok(stats);
-                    };
+                    let (vm, nd) = sync
+                        .wait_batch(round_seq, &mut block)
+                        .ok_or_else(|| anyhow!("TP rank 0 aborted MTP draft sync"))?;
                     verify_m = vm;
                     n_verify_drafts = nd;
                 }
@@ -7412,7 +7780,7 @@ impl Qwen4Cuda {
             stats.drafted += n_verify_drafts;
 
             let tv = std::time::Instant::now();
-            let sr = next_seed(&mut rng);
+            let sr = take_seed(8);
             let (n_acc, out_toks) = self.step_batch_sampled(&block[..verify_m], pos, cfg, sr)?;
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
@@ -7500,10 +7868,8 @@ impl Qwen4Cuda {
                             (0usize, 0usize, false)
                         }
                     } else {
-                        let Some(post) = sync.wait_post(round_seq) else {
-                            return Ok(stats);
-                        };
-                        post
+                        sync.wait_post(round_seq)
+                            .ok_or_else(|| anyhow!("TP rank 0 aborted MTP draft sync"))?
                     }
                 } else if can_post {
                     let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);
@@ -7575,7 +7941,7 @@ impl Qwen4Cuda {
         }
         while !stopped && emitted < max_new && pos < self.ctx_cap {
             let tv = std::time::Instant::now();
-            let si = next_seed(&mut rng);
+            let si = take_seed(1);
             let pred = self.step_m1_sampled(next_tok, pos, cfg, si)?;
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
@@ -7597,28 +7963,7 @@ impl Qwen4Cuda {
 
     /// Single-token trunk step with in-graph GPU `TP=1`/`TP=2` top-k/top-p/min-p sampling (E5).
     pub fn step_m1_sampled(&mut self, tok: u32, pos: usize, cfg: &CudaSampleCfg, rng_seed: u64) -> Result<u32> {
-        ensure!(pos < self.ctx_cap, "pos {pos} exceeds ctx {}", self.ctx_cap);
-        self.ctx.bind()?;
-        self.stage_trunk_inputs(&[tok], pos, false)?;
-        self.write_sample_cfg(cfg, rng_seed)?;
-
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
-        if use_graph {
-            if let Some(exec) = self.graph_m1_sample.as_ref() {
-                exec.launch(&self.stream)?;
-            } else if !self.m1_sample_warmed {
-                self.launch_trunk_body_sampled(1, true)?;
-                self.m1_sample_warmed = true;
-            } else {
-                self.graph_m1_sample = try_capture_graph(&self.stream, || self.launch_trunk_body_sampled(1, true))?;
-            }
-        } else {
-            self.launch_trunk_body_sampled(1, true)?;
-        }
-
-        self.stream.synchronize()?;
-        self.stage_dma_pending = false;
-        self.mtp_dma_pending = false;
+        self.advance_sampled(tok, pos, Some((cfg, rng_seed)))?;
         let out_tok = if self.pp.is_last() {
             let mut id_bytes = [0u8; 4];
             self.scratch.d_argmax.read(0, &mut id_bytes)?;
@@ -7626,72 +7971,54 @@ impl Qwen4Cuda {
         } else {
             0
         };
+        Ok(out_tok)
+    }
+
+    fn launch_sample_step(&self, on_device: bool) -> Result<()> {
+        self.launch_trunk_body_sampled(1, on_device)?;
+        if !on_device && self.pp.is_last() {
+            self.launch_output_logits(self.scratch.d_res_hc.ptr())?;
+        }
+        Ok(())
+    }
+
+    fn advance_sampled(&mut self, tok: u32, pos: usize, device_sample: Option<(&CudaSampleCfg, u64)>) -> Result<()> {
+        ensure!(pos < self.ctx_cap, "pos {pos} exceeds ctx {}", self.ctx_cap);
+        self.ctx.bind()?;
+        self.stage_trunk_inputs(&[tok], pos, false)?;
+        if let Some((cfg, seed)) = device_sample {
+            self.write_sample_cfg(cfg, seed)?;
+        }
+        let slot = usize::from(device_sample.is_some());
+
+        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        if use_graph {
+            if let Some(exec) = self.graph_m1_sample[slot].as_ref() {
+                exec.launch(&self.stream)?;
+            } else if !self.m1_sample_warmed[slot] {
+                self.launch_sample_step(device_sample.is_some())?;
+                self.m1_sample_warmed[slot] = true;
+            } else {
+                self.graph_m1_sample[slot] = try_capture_graph(&self.stream, || self.launch_sample_step(device_sample.is_some()))?;
+            }
+        } else {
+            self.launch_sample_step(device_sample.is_some())?;
+        }
+
+        self.stream.synchronize()?;
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
         if self.tok_hist.len() <= pos {
             self.tok_hist.resize(pos + 1, 0);
         }
         self.tok_hist[pos] = tok;
         self.record_kv_written(pos, &[tok], false);
-        Ok(out_tok)
+        Ok(())
     }
 
     /// Chunked prefill ending with on-GPU `TP=1`/`TP=2` sampling (E5, zero logit DtoH!).
     pub fn prefill_sampled(&mut self, prompt: &[u32], cfg: &CudaSampleCfg, rng_seed: u64) -> Result<u32> {
-        ensure!(!prompt.is_empty(), "empty prompt");
-        let mut pos = self.tok_hist.len();
-        ensure!(pos + prompt.len() <= self.ctx_cap, "prompt len {} at pos {pos} exceeds ctx {}", prompt.len(), self.ctx_cap);
-        self.ctx.bind()?;
-        self.write_sample_cfg(cfg, rng_seed)?;
-
-        let _ple_bulk = self.launch_async_ple_prefill(prompt, pos)?;
-        let skip_ple = _ple_bulk.is_some();
-        let anchor_targets = self.plan_mid_prefill_anchors(pos, prompt.len());
-        let mut next_anchor_idx = 0usize;
-        let mut off = 0usize;
-        let mut last_tok = 0u32;
-        while off < prompt.len() {
-            cancel::check_single_rank(self.tp_ep.is_some() || self.pp.pp_stages > 1)?;
-            let rem = prompt.len() - off;
-            let mut take = rem.min(self.chunk);
-            if let Some(&(tp, _)) = anchor_targets.get(next_anchor_idx) {
-                let d = tp.saturating_sub(pos);
-                if d > 0 && d < take {
-                    take = d;
-                }
-            }
-            let slice = &prompt[off..off + take];
-            let is_last = off + take == prompt.len();
-            self.stage_trunk_inputs_ex(slice, pos, false, skip_ple)?;
-            self.launch_trunk_body_sampled_ex(take, is_last, self.pp.pp_stages > 1, skip_ple)?;
-            self.record_kv_written(pos, slice, false);
-            self.tok_hist.extend_from_slice(slice);
-            self.suffix.push_tokens(slice);
-            pos += take;
-            off += take;
-            while let Some(&(tp, kind)) = anchor_targets.get(next_anchor_idx) {
-                if pos >= tp {
-                    if !is_last && pos == tp {
-                        let _ = self.save_prefix_ckpt_kind(false, kind, false);
-                    }
-                    next_anchor_idx += 1;
-                } else {
-                    break;
-                }
-            }
-            if is_last {
-                self.stream.synchronize()?;
-                if skip_ple {
-                    self.ple_stream.synchronize()?;
-                }
-                self.stage_dma_pending = false;
-                self.mtp_dma_pending = false;
-                if self.pp.is_last() {
-                    let mut id_bytes = [0u8; 4];
-                    self.scratch.d_argmax.read(0, &mut id_bytes)?;
-                    last_tok = i32::from_le_bytes(id_bytes) as u32;
-                }
-            }
-        }
-        Ok(last_tok)
+        self.prefill_sampled_with_mtp(prompt, false, cfg, rng_seed)
     }
 
     /// Streaming decode using in-graph GPU `TP=1`/`TP=2` sampling (E5).
@@ -8156,6 +8483,12 @@ impl Qwen4Cuda {
             } else {
                 self.record_kv_written(pos, slice, false);
             }
+            if let Some(df) = &mut self.dflash {
+                if let Some(head) = &self.weights.head {
+                    df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &head.w_output, slice)?;
+                }
+                df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, take)?;
+            }
             self.tok_hist.extend_from_slice(slice);
             self.suffix.push_tokens(slice);
             pos += take;
@@ -8194,6 +8527,16 @@ impl Qwen4Cuda {
     }
 
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        self.prime_prefix_mode(prefix, false)
+    }
+
+    /// One-off shared prefix (`/v1/decisions`, `/v1/systemone`): snapshot it as an ephemeral
+    /// live-only anchor so priming a decision state never selects or evicts a conversation bank.
+    pub fn prime_prefix_ephemeral(&mut self, prefix: &[u32]) -> Result<usize> {
+        self.prime_prefix_mode(prefix, true)
+    }
+
+    fn prime_prefix_mode(&mut self, prefix: &[u32], ephemeral: bool) -> Result<usize> {
         if prefix.len() < prefix_cache::MIN_ANCHOR_LEN {
             return Ok(0);
         }
@@ -8204,15 +8547,17 @@ impl Qwen4Cuda {
         let suffix = &prefix[hit..];
         let keep_mtp = want_mtp && self.mtp_is_synced();
         if !suffix.is_empty() {
-            // The trailing ephemeral `PromptEnd` save below is the point of priming; interior
-            // (periodic) anchors on a shared decision prefix would only evict chat anchors from
-            // the bounded pool.
+            // Interior (periodic) anchors on a shared decision prefix would only evict chat
+            // anchors from the bounded pool.
             let prev = self.suppress_interior_anchors.swap(true, Ordering::Relaxed);
             let res = self.prefill(suffix, keep_mtp);
             self.suppress_interior_anchors.store(prev, Ordering::Relaxed);
             let _ = res?;
-            // Ephemeral: a one-off decision state must never occupy a conversation KV bank.
-            let _ = self.save_prefix_ckpt_ephemeral(keep_mtp);
+            if ephemeral {
+                let _ = self.save_prefix_ckpt_ephemeral(keep_mtp);
+            } else {
+                let _ = self.save_prefix_ckpt_kind(keep_mtp, prefix_cache::AnchorKind::PromptEnd, true);
+            }
         }
         Ok(hit)
     }
@@ -8238,6 +8583,199 @@ impl Qwen4Cuda {
         Ok((logits, hit))
     }
 
+    /// Multimodal chunked prefill for Qwen4-35B-A3B / Qwen3.8-Flash-Next with spliced HC embeddings,
+    /// `ple_image_token_id` PLE lookups, and exact 3D interleaved M-RoPE (`sections = [11, 11, 10, 0]`).
+    pub fn prefill_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(u32, usize)> {
+        let e = self.full_cfg.n_embd as usize;
+        let hc = self.full_cfg.hc_mult as i32;
+        let img_ple_tok = self.full_cfg.ple_image_token_id;
+
+        let mut all_ple_toks: Vec<u32> = Vec::new();
+        let mut all_mrope: Vec<(u32, u32, u32)> = Vec::new();
+        let mut img_spans: Vec<(usize, &model::vision::EncodedImage)> = Vec::new();
+        let mut rpos = 0u32;
+        for seg in segs {
+            match seg {
+                model::vision::InputSegment::Text(ids) => {
+                    for &tok in *ids {
+                        all_ple_toks.push(tok);
+                        all_mrope.push((rpos, rpos, rpos));
+                        rpos += 1;
+                    }
+                }
+                model::vision::InputSegment::Image(img) => {
+                    ensure!(
+                        img.embds.len() == img.n_tokens * e,
+                        "qwen4 image embd dim mismatch: {} vs {}*{e}",
+                        img.embds.len(),
+                        img.n_tokens
+                    );
+                    let start = all_ple_toks.len();
+                    img_spans.push((start, *img));
+                    let base = rpos;
+                    for i in 0..img.n_tokens {
+                        let iy = (i / img.nx) as u32;
+                        let ix = (i % img.nx) as u32;
+                        all_ple_toks.push(img_ple_tok);
+                        all_mrope.push((base, base + iy, base + ix));
+                    }
+                    rpos += img.nx.max(img.ny) as u32;
+                }
+            }
+        }
+        let total = all_ple_toks.len();
+        ensure!(total > 0, "empty multimodal prompt");
+        ensure!(total <= self.ctx_cap, "multimodal prompt len {total} exceeds ctx {}", self.ctx_cap);
+
+        self.reset()?;
+        self.ctx.bind()?;
+        let _ple_bulk = self.launch_async_ple_prefill(&all_ple_toks, 0)?;
+        let skip_ple = _ple_bulk.is_some();
+
+        let mut off = 0usize;
+        let mut last_pred = 0u32;
+        while off < total {
+            let take = (total - off).min(self.chunk);
+            let slice = &all_ple_toks[off..off + take];
+            let is_last = off + take == total;
+
+            // 1. Stage PLE + tokens (sets d_tokens = slice with ple_image_token_id at image positions)
+            self.stage_trunk_inputs_ex(slice, off, false, skip_ple)?;
+
+            // 2. Overwrite d_frame with per-token 3D M-RoPE table `[pos0, live, n_slots, 0x80000000, 2, 0, 0, 0, t0, y0, x0, ...]`
+            if self.stage_dma_pending {
+                self.ev_stage_dma.synchronize()?;
+                self.stage_dma_pending = false;
+            }
+            let n_u32 = 8 + take * 3;
+            {
+                let dst = bytemuck::cast_slice_mut::<u8, u32>(&mut self.scratch.h_frame.as_mut_slice()[..n_u32 * 4]);
+                dst[0] = off as u32;
+                dst[1] = self.live_slot as u32;
+                dst[2] = self.n_state_slots as u32;
+                dst[3] = 0x8000_0000u32;
+                dst[4] = 2u32;
+                dst[5] = 0u32;
+                dst[6] = 0u32;
+                dst[7] = 0u32;
+                for mi in 0..take {
+                    let (pt, py, px) = all_mrope[off + mi];
+                    dst[8 + mi * 3] = pt;
+                    dst[8 + mi * 3 + 1] = py;
+                    dst[8 + mi * 3 + 2] = px;
+                }
+                unsafe {
+                    self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), n_u32 * 4, &self.stream)?;
+                }
+            }
+
+            // 3. On Stage 0: embed text rows into res_hc, then splice image rows via d_cur_f32 + q4_embed_broadcast_hc(flags=1)!
+            if self.pp.is_first() {
+                let mut emb = Q4HcArgs {
+                    tokens: self.scratch.d_tokens.ptr(),
+                    embed_w: self.weights.embed_w.ptr(),
+                    res_hc: self.scratch.d_res_hc.ptr(),
+                    m: take as i32,
+                    n_embd: e as i32,
+                    hc,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("q4_embed_broadcast_hc", &self.lcfg([take as u32, 1, 1], [256, 1, 1], &self.stream, take), &mut emb)?;
+                }
+                for &(s0, img) in &img_spans {
+                    let s1 = s0 + img.n_tokens;
+                    let lo = s0.max(off);
+                    let hi = s1.min(off + take);
+                    if lo < hi {
+                        let n_img = hi - lo;
+                        let src_lo = (lo - s0) * e;
+                        let src_hi = (hi - s0) * e;
+                        self.stream.synchronize()?;
+                        self.scratch.d_cur_f32.write(0, bytemuck::cast_slice(&img.embds[src_lo..src_hi]))?;
+                        let mut ov = Q4HcArgs {
+                            res_hc: self.scratch.d_res_hc.ptr(),
+                            out_f32: self.scratch.d_cur_f32.ptr(),
+                            m: n_img as i32,
+                            n_embd: e as i32,
+                            hc,
+                            stride: (lo - off) as i32,
+                            flags: 1,
+                            ..Default::default()
+                        };
+                        unsafe {
+                            self.kernels.launch("q4_embed_broadcast_hc", &LaunchConfig::new([n_img as u32, 1, 1], [256, 1, 1], &self.stream), &mut ov)?;
+                        }
+                    }
+                }
+            }
+
+            // 4. Run full trunk (skipping duplicate embed on Stage 0)
+            self.launch_trunk_body_inner(take, usize::from(is_last), self.pp.pp_stages > 1, skip_ple, true)?;
+            self.stream.synchronize()?;
+            if is_last && skip_ple {
+                self.ple_stream.synchronize()?;
+            }
+            self.stage_dma_pending = false;
+            self.tok_hist.extend_from_slice(slice);
+            off += take;
+            if is_last && self.pp.is_last() {
+                let mut id_bytes = [0u8; 4];
+                self.scratch.d_argmax.read(0, &mut id_bytes)?;
+                last_pred = i32::from_le_bytes(id_bytes) as u32;
+            }
+        }
+        self.prefix_index.on_live_reset();
+        self.mrope_delta = total as i32 - rpos as i32;
+        Ok((last_pred, total))
+    }
+
+    pub fn eval_local_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
+        let _ = self.prefill_mm(segs)?;
+        let logits = self.read_local_logits()?;
+        Ok((logits, 0))
+    }
+
+    pub fn generate_stream_mm(
+        &mut self,
+        segs: &[model::vision::InputSegment<'_>],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let mut stats = CudaSpecStats::default();
+        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
+
+        let t0 = std::time::Instant::now();
+        let (mut next_tok, _total) = self.prefill_mm(segs)?;
+        let mut logits = Vec::new();
+        if !greedy {
+            logits = self.read_local_logits()?;
+            next_tok = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+        }
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        let mut pos = self.tok_hist.len();
+        for i in 0..max_new {
+            if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx_cap {
+                break;
+            }
+            let tv = std::time::Instant::now();
+            next_tok = if greedy {
+                self.step_m1(next_tok, pos)?
+            } else {
+                self.advance_sampled(next_tok, pos, None)?;
+                self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+                sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+            };
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            pos += 1;
+        }
+        Ok(stats)
+    }
+
     /// Plain autoregressive streaming decode (greedy or sampled on `TP=1`; greedy on `TP=2` or coordinated externally).
     pub fn generate_stream(
         &mut self,
@@ -8259,8 +8797,9 @@ impl Qwen4Cuda {
         let t0 = std::time::Instant::now();
         let with_mtp = self.has_mtp && self.mtp_is_synced();
         let mut next_tok = self.prefill(prompt, with_mtp)?;
+        let mut logits = Vec::new();
         if !greedy {
-            let logits = self.read_local_logits()?;
+            logits = self.read_local_logits()?;
             next_tok = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
         }
         let prompt_end_len = self.tok_hist.len();
@@ -8273,20 +8812,273 @@ impl Qwen4Cuda {
                 break;
             }
             let tv = std::time::Instant::now();
-            let arg = self.step_m1(next_tok, pos)?;
-            stats.verify_secs += tv.elapsed().as_secs_f64();
-            stats.rounds += 1;
             next_tok = if greedy {
-                arg
+                self.step_m1(next_tok, pos)?
             } else {
-                let logits = self.read_local_logits()?;
+                self.advance_sampled(next_tok, pos, None)?;
+                self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
                 sample_host_logits(&logits, sample.unwrap().0, &mut rng)
             };
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
             pos += 1;
         }
         if self.tok_hist.len() > prompt_end_len {
             let _ = self.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::GenEnd, true);
         }
+        Ok(stats)
+    }
+
+    fn verify_dflash(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
+        let m = toks.len();
+        let max_b = self.dflash.as_ref().context("DFlash not attached")?.max_b;
+        ensure!((2..=max_b).contains(&m), "verify_dflash m={m} out of 2..={max_b}");
+        ensure!(pos0 + m <= self.ctx_cap, "verify_dflash exceeds ctx_cap");
+        self.ctx.bind()?;
+        self.stage_trunk_inputs_ex(toks, pos0, false, false)?;
+        {
+            let flag = if self.mrope_delta == 0 { 2u32 } else { 2u32 | 0x8000_0000u32 };
+            let rpos = (pos0 as i32 - self.mrope_delta).max(0) as u32;
+            let frame = if self.mrope_delta == 0 {
+                [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, flag, 0u32, 0u32, 0u32, 0u32]
+            } else {
+                [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, flag, 1u32, rpos, 0u32, 0u32]
+            };
+            self.scratch.h_frame.as_mut_slice()[..32].copy_from_slice(bytemuck::cast_slice(&frame));
+            unsafe {
+                self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 32, &self.stream)?;
+            }
+        }
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.tp_ep.is_none() && self.pp.pp_stages == 1;
+        if use_graph {
+            if !self.dflash.as_ref().unwrap().verify_graphs.contains_key(&m) {
+                let cap = crate::runtime::Graph::begin_capture_relaxed(&self.stream)?;
+                self.launch_trunk_body_dflash(m, m, false, false, false, true, true)?;
+                let ge = cap.end()?.instantiate(0)?;
+                ge.upload(&self.stream)?;
+                self.dflash.as_mut().unwrap().verify_graphs.insert(m, ge);
+            }
+            self.dflash.as_ref().unwrap().verify_graphs.get(&m).unwrap().launch(&self.stream)?;
+        } else {
+            self.launch_trunk_body_dflash(m, m, false, false, false, true, true)?;
+        }
+        self.stream.synchronize()?;
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
+        let use_df_head = m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1);
+        let mut out_i32 = vec![0i32; m];
+        if use_df_head {
+            let df = self.dflash.as_ref().unwrap();
+            df.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        } else {
+            self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        }
+        Ok(out_i32.into_iter().map(|x| x as u32).collect())
+    }
+
+    fn replay_state_accepted(&mut self, pos0: usize, n_keep: usize) -> Result<()> {
+        if n_keep == 0 {
+            return Ok(());
+        }
+        let df = self.dflash.as_ref().context("DFlash not attached")?;
+        let max_b = df.max_b;
+        let qkvz_rb = df.qkvz_row_bytes;
+        let ba_rb = df.ba_row_bytes;
+        let rqkvz_ptr = df.d_replay_qkvz.ptr();
+        let rba_ptr = df.d_replay_ba.ptr();
+        let rple_ptr = df.d_replay_ple_norm.ptr();
+        let e = self.full_cfg.n_embd as usize;
+        let hc = self.full_cfg.hc_mult as usize;
+        let hc_dim = self.full_cfg.hc_dim() as usize;
+        let eps = self.full_cfg.rms_eps;
+        let fp16_flag = if self.gdn_fp16 { 0x20000 } else { 0 };
+        let frame = [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+
+        for blk in &self.weights.blocks {
+            if let Some(ple_w) = &blk.ple {
+                let mut pa = Q4QscPleArgs {
+                    ple_key: 0,
+                    ple_val: 0,
+                    res_hc: 0,
+                    norms_cat: ple_w.norms_cat.ptr(),
+                    conv_w: ple_w.conv_w.ptr(),
+                    conv_state: self.d_ple_conv.ptr(),
+                    gated: 0,
+                    normed: rple_ptr,
+                    frame: self.scratch.d_frame.ptr(),
+                    m: n_keep as i32,
+                    n_embd: e as i32,
+                    hc: hc as i32,
+                    fmt_and_flags: 0,
+                    eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("q4_qsc_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut pa)?;
+                }
+            }
+            if let DevMixer::Gdn { gdn_idx, conv_w, ssm_dt, ssm_a, ssm_norm, .. } = &blk.mixer {
+                let gi = *gdn_idx as usize;
+                let nk = self.local_cfg.n_group as i32;
+                let nv = self.local_cfg.dt_rank as i32;
+                let ds = self.local_cfg.d_state as i32;
+                let mut ga = Q4GdnArgs {
+                    qkvz: rqkvz_ptr + (gi * max_b * qkvz_rb) as u64,
+                    ba: rba_ptr + (gi * max_b * ba_rb) as u64,
+                    conv_w: conv_w.ptr(),
+                    conv_state: self.d_gdn_conv.ptr(),
+                    ssm_dt: ssm_dt.ptr(),
+                    ssm_a: ssm_a.ptr(),
+                    ssm_norm: ssm_norm.ptr(),
+                    qkv_silu: self.scratch.d_qkv_silu.ptr(),
+                    gb: self.scratch.d_gb.ptr(),
+                    gdn_state: self.d_gdn_state.ptr(),
+                    delta_out: self.scratch.d_delta_out.ptr(),
+                    out_bf16: self.scratch.d_attn_bf16.ptr(),
+                    out_q8: self.scratch.d_attn_q8.ptr(),
+                    out_ds: self.scratch.d_attn_ds.ptr(),
+                    frame: self.scratch.d_frame.ptr(),
+                    m: n_keep as i32,
+                    gdn_idx: *gdn_idx as i32,
+                    n_gdn: self.n_gdn_local as i32,
+                    n_k_heads: nk,
+                    n_v_heads: nv,
+                    d_state: ds | fp16_flag,
+                    flags: 1,
+                    eps,
+                };
+                unsafe {
+                    self.kernels.launch("q4_gdn_prep_m4", &LaunchConfig::new([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                    self.kernels.launch("q4_gdn_state_step_256", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn generate_stream_dflash(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        if self.dflash.is_none() {
+            return self.generate_stream(prompt, max_new, None, sink);
+        }
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        let mut next_tok = self.prefill(prompt, false)?;
+        let _ = self.save_prefix_ckpt(false);
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        if max_new == 0 || !sink(next_tok) {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        let mut pos = self.tok_hist.len();
+        let e = self.full_cfg.n_embd as usize;
+        let cfg_bs = self.dflash.as_ref().unwrap().dflash.cfg.block_size;
+        let req_bs: usize = std::env::var("LUNATIC_DFLASH_BLOCK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(cfg_bs)
+            .clamp(2, cfg_bs);
+
+        while emitted < max_new && pos < self.ctx_cap {
+            let rem_ctx = self.ctx_cap - pos;
+            let rem_gen = max_new - emitted;
+            let block_len = req_bs.min(rem_ctx).min(rem_gen + 1);
+            if block_len < 2 {
+                let tv = std::time::Instant::now();
+                let pred = self.step_m1(next_tok, pos)?;
+                stats.verify_secs += tv.elapsed().as_secs_f64();
+                stats.rounds += 1;
+                pos += 1;
+                emitted += 1;
+                next_tok = pred;
+                if !sink(pred) {
+                    break;
+                }
+                continue;
+            }
+
+            let td = std::time::Instant::now();
+            let anc_ptr = self.weights.embed_w.ptr() + (next_tok as u64) * (e as u64) * 2;
+            let w_out = &self.weights.head.as_ref().context("missing head")?.w_output;
+            let prop = self.dflash.as_mut().unwrap().dflash.propose_block(
+                &self.kernels,
+                &self.stream,
+                None,
+                w_out,
+                next_tok,
+                Some((anc_ptr, true)),
+                pos,
+                block_len,
+            )?;
+            let d_use = prop.tokens.len();
+            stats.draft_secs += td.elapsed().as_secs_f64();
+
+            let mut batch = Vec::with_capacity(1 + d_use);
+            batch.push(next_tok);
+            batch.extend_from_slice(&prop.tokens[..d_use]);
+
+            let tv = std::time::Instant::now();
+            let preds = self.verify_dflash(&batch, pos)?;
+            let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+            let bonus = preds[n_acc];
+
+            let mut stopped_at: Option<usize> = None;
+            for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                emitted += 1;
+                if !sink(dt) || emitted >= max_new {
+                    stopped_at = Some(j + 1);
+                    break;
+                }
+            }
+            let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+            if eff_keep == batch.len() {
+                self.live_slot = (self.live_slot + 1) % self.n_state_slots;
+            } else {
+                self.replay_state_accepted(pos, eff_keep)?;
+            }
+            if let Some(df) = &mut self.dflash {
+                if let Some(head) = &self.weights.head {
+                    df.dflash.ensure_shortlist_tokens_async(
+                        &self.kernels,
+                        &self.stream,
+                        &head.w_output,
+                        &batch[..eff_keep],
+                    )?;
+                }
+                df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, eff_keep)?;
+            }
+            self.record_kv_written(pos, &batch[..eff_keep], false);
+            for (j, &t) in batch[..eff_keep].iter().enumerate() {
+                let p = pos + j;
+                if self.tok_hist.len() <= p {
+                    self.tok_hist.resize(p + 1, 0);
+                }
+                self.tok_hist[p] = t;
+            }
+            self.suffix.push_tokens(&batch[..eff_keep]);
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            stats.drafted += d_use;
+            stats.accepted += n_acc;
+            pos += eff_keep;
+
+            if stopped_at.is_some() || emitted >= max_new {
+                break;
+            }
+            emitted += 1;
+            next_tok = bonus;
+            if !sink(bonus) {
+                break;
+            }
+        }
+        let _ = self.save_prefix_ckpt(false);
         Ok(stats)
     }
 
@@ -8402,9 +9194,9 @@ impl Qwen4Cuda {
                 if is_rank0 {
                     sync.publish_batch(round_seq, verify_m, n_verify_drafts, &block[..verify_m]);
                 } else {
-                    let Some((vm, nd)) = sync.wait_batch(round_seq, &mut block) else {
-                        return Ok(stats);
-                    };
+                    let (vm, nd) = sync
+                        .wait_batch(round_seq, &mut block)
+                        .ok_or_else(|| anyhow!("TP rank 0 aborted MTP draft sync"))?;
                     verify_m = vm;
                     n_verify_drafts = nd;
                 }
@@ -8509,10 +9301,8 @@ impl Qwen4Cuda {
                             (0usize, 0usize, false)
                         }
                     } else {
-                        let Some(post) = sync.wait_post(round_seq) else {
-                            return Ok(stats);
-                        };
-                        post
+                        sync.wait_post(round_seq)
+                            .ok_or_else(|| anyhow!("TP rank 0 aborted MTP draft sync"))?
                     }
                 } else if can_post {
                     let (sh, nk) = choose_next(&self.suffix, &mut pending_drafts);

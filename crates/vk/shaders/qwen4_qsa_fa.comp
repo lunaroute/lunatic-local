@@ -108,10 +108,22 @@ void main() {
     uint lane = tid & 15u;  // 0..15
 
     uint pos0 = fr.u[0];
-    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr.u[3] & 0x7FFFFFFFu);
-    uint q_start = q_blk * BR;
-    if (q_start >= N) { return; }
-    uint q_len = min(BR, N - q_start);
+    uint n_segs = ((fr.u[3] & 0x40000000u) != 0u) ? fr.u[5] : 0u;
+    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr.u[3] & 0x0FFFFFFFu);
+    uint seg_off = 0u;
+    uint seg_len = N;
+    if (n_segs > 0u) {
+        uint seg_idx = gl_WorkGroupID.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = fr.u[6] + seg_idx * 4u;
+        seg_off = fr.u[stab];
+        seg_len = fr.u[stab + 1u];
+    }
+    uint q_local = q_blk * BR;
+    if (q_local >= seg_len) { return; }
+    uint q_len = min(BR, seg_len - q_local);
+    uint q_start = seg_off + q_local;
+    uint log_q_pos0 = pos0 + q_local;
 
     uint gqa_rep = pc.n_head / pc.n_kv;
     uint kvh = h / gqa_rep;
@@ -155,8 +167,8 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
 
-    uint max_k_pos = pos0 + q_start + q_len;
-    uint tail_safe_limit = (pos0 + q_start) & ~3u; // tiles strictly before this have zero incomplete-tail keys!
+    uint max_k_pos = log_q_pos0 + q_len;
+    uint tail_safe_limit = log_q_pos0 & ~3u; // tiles strictly before this have zero incomplete-tail keys!
 
     for (uint k_start = 0u; k_start < max_k_pos; k_start += BC) {
         if (SPARSE != 0u && (k_start + BC) <= tail_safe_limit) {
@@ -171,7 +183,9 @@ void main() {
         for (uint c = sg; c < BC; c += 16u) {
             uint dst = c * SD;
             if (c < k_len) {
-                uint kb = kv_layer_base + (k_start + c) * slot_stride + kvh * head_u32;
+                uint k_log = k_start + c;
+                uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+                uint kb = kv_layer_base + k_phys * slot_stride + kvh * head_u32;
                 load_kv_row_sg(kb, dst, lane);
             } else {
                 [[unroll]] for (uint p = 0u; p < 8u; ++p) {
@@ -198,7 +212,7 @@ void main() {
             uint bbit = 1u << (blk & 31u);
             [[unroll]] for (uint e = 0u; e < 8u; ++e) {
                 uint r = r0 + e;
-                uint q_pos = pos0 + q_start + r;
+                uint q_pos = log_q_pos0 + r;
                 bool keep = (r < q_len && col < k_len && k_pos <= q_pos);
                 if (SPARSE != 0u && keep) {
                     uint n_pool = (q_pos + 1u) >> 2u;
@@ -249,7 +263,9 @@ void main() {
         for (uint c = sg; c < BC; c += 16u) {
             uint dst = c * SD;
             if (c < k_len) {
-                uint vb = kv_layer_base + (k_start + c) * slot_stride + (pc.n_kv + kvh) * head_u32;
+                uint k_log = k_start + c;
+                uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+                uint vb = kv_layer_base + k_phys * slot_stride + (pc.n_kv + kvh) * head_u32;
                 load_kv_row_sg(vb, dst, lane);
             } else {
                 [[unroll]] for (uint p = 0u; p < 8u; ++p) {

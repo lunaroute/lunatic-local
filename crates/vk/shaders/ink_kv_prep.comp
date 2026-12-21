@@ -85,15 +85,19 @@ void main() {
     uint seq_kv_u32 = (pc.n_kv >> 8u) << 16u;
     bool has_dyn = (pc.has_dyn & 1u) != 0u;
     bool multi_seq = (pc.has_dyn & 2u) != 0u;
+    bool is_seg = (pc.has_dyn & 4u) != 0u;
 
     bool is_v = wg >= n_kv;
     uint h = is_v ? (wg - n_kv) : wg;
     uint c = h * 128u + t;
 
     uint so = (is_v ? pc.v_st_off : pc.k_st_off) + c * 3u;
-    float x0 = multi_seq ? 0.0 : st[so];
-    float x1 = multi_seq ? 0.0 : st[so + 1u];
-    float x2 = multi_seq ? 0.0 : st[so + 2u];
+    float p0 = multi_seq ? 0.0 : st[so];
+    float p1 = multi_seq ? 0.0 : st[so + 1u];
+    float p2 = multi_seq ? 0.0 : st[so + 2u];
+    float x0 = p0;
+    float x1 = p1;
+    float x2 = p2;
     uint kv_dim = n_kv * 128u;
     uint wo = c * 4u;
     uint kvw2 = n_kv * 64u;
@@ -109,6 +113,10 @@ void main() {
             x0 = st[st_m];
             x1 = st[st_m + 1u];
             x2 = st[st_m + 2u];
+        } else if (is_seg && fu[2048u + m] == 0u) {
+            x0 = p0;
+            x1 = p1;
+            x2 = p2;
         }
         uint cm = m * kv_dim + c;
         float x3 = is_v ? v_raw[cm] : k_raw[cm];
@@ -133,7 +141,7 @@ void main() {
             st[st_m]      = x0;
             st[st_m + 1u] = x1;
             st[st_m + 2u] = x2;
-        } else if (dyn_snap != 0u) {
+        } else if (!is_seg && dyn_snap != 0u) {
             uint dst_so = (m + 1u) * dyn_snap + so;
             st[dst_so]      = x0;
             st[dst_so + 1u] = x1;
@@ -166,7 +174,7 @@ void main() {
         }
         if (BATCH_M != 1u) { barrier(); }
     }
-    if (!multi_seq && dyn_snap == 0u) {
+    if (!multi_seq && !is_seg && dyn_snap == 0u) {
         st[so]      = x0;
         st[so + 1u] = x1;
         st[so + 2u] = x2;

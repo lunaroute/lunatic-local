@@ -1,0 +1,108 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint OP=0;
+layout(push_constant) uniform Args { uint width; uint ring; uint local_layer; } pc;
+layout(binding=0) buffer A { float a[]; };
+layout(binding=1) buffer B { float b[]; };
+layout(binding=2) buffer C { float c[]; };
+layout(binding=3) buffer D { float d[]; };
+layout(binding=4) buffer E { float e[]; };
+layout(binding=5) buffer F { float f[]; };
+layout(binding=6) readonly buffer Frame { uint start; uint count; uint tokens[]; };
+layout(binding=0) readonly buffer Codes { uint codes[]; };
+layout(binding=1) readonly buffer Params { uint params[]; };
+layout(binding=1) buffer Bytes { uint packed_q[]; };
+layout(binding=4) buffer Cache { uint kv[]; };
+shared float partial[4];
+float rms(float sum, uint n, float eps) {
+    float value=subgroupAdd(sum);
+    if(gl_SubgroupInvocationID==0) partial[gl_SubgroupID]=value;
+    barrier();
+    return inversesqrt((partial[0]+partial[1]+partial[2]+partial[3])/float(n)+eps);
+}
+uint byte_at(uint i) { return (params[i/4] >> ((i%4)*8)) & 255; }
+void main() {
+    uint t=gl_LocalInvocationIndex, i=gl_GlobalInvocationID.x, row=gl_WorkGroupID.y;
+    uint lane=gl_SubgroupInvocationID, pos=start+row, base=row*pc.width;
+    if(OP==0) { // Q4_K lookup, one row per token
+        if(i>=pc.width) return;
+        uint block=(tokens[row]*pc.width+i)/256, j=(i/32)%8, p=block*16+4;
+        vec2 dm=unpackHalf2x16(params[block*4]);
+        uint sc=j<4 ? byte_at(p+j)&63 : (byte_at(p+j+4)&15)|((byte_at(p+j-4)>>6)<<4);
+        uint mn=j<4 ? byte_at(p+j+4)&63 : (byte_at(p+j+4)>>4)|((byte_at(p+j)>>6)<<4);
+        uint w=codes[block*32+(j/2)*8+(i%32)/4];
+        uint q=(w>>((i%4)*8+(j%2)*4))&15;
+        c[base+i]=dm.x*float(sc*q)-dm.y*float(mn);
+    } else if(OP==1 || OP==2 || OP==3 || OP==9) { // embedding, weighted pre-norm, post-norm + residual, last row
+        uint src=OP==9 && gl_NumWorkGroups.y==1 ? (count-1)*pc.width : base;
+        float sum=0;
+        for(uint j=t;j<pc.width;j+=128) sum+=a[src+j]*a[src+j];
+        float inv=rms(sum,pc.width,OP==3 ? 1e-8 : 1e-5);
+        for(uint j=t;j<pc.width;j+=128) {
+            float x=a[src+j]*inv;
+            if(OP!=1) x*=b[j];
+            if(OP==3) x+=c[base+j];
+            c[base+j]=x;
+        }
+    } else if(OP==4) { // one scale per 32 activations
+        if(i>=pc.width) return;
+        float x=a[base+i], scale=subgroupMax(abs(x))/127.;
+        uint v=uint(int(roundEven(scale>0 ? x/scale : 0.)))&255;
+        uint word=v|(subgroupShuffleXor(v,1)<<8);
+        word|=subgroupShuffleXor(word,2)<<16;
+        if(lane%4==0) packed_q[(base+i)/4]=word;
+        if(lane==0) c[(base+i)/32]=scale;
+    } else if(OP==5) { // 32 query heads, then 2 KV heads
+        uint head=gl_WorkGroupID.x;
+        bool key=head>=32;
+        uint off=key ? row*256+(head-32)*128 : row*4096+head*128;
+        float x=key ? b[off+t] : a[off+t];
+        x*=rms(x*x,128,1e-5);
+        x*=key ? f[t] : d[t];
+        float other=subgroupShuffleXor(x,1);
+        if(pc.local_layer!=0) {
+            float theta=float(pos)*pow(500000.,-float(t/2)/64.);
+            x=x*cos(theta)+((t&1)==0 ? -other : other)*sin(theta);
+        }
+        if(!key) a[off+t]=x;
+        else {
+            float y=subgroupShuffleXor(x,1);
+            if((t&1)==0) {
+                uint idx=(pos%pc.ring)*256+(head-32)*64+t/2;
+                kv[idx]=packHalf2x16(vec2(x,y));
+                kv[idx+128]=packHalf2x16(vec2(c[off+t],c[off+t+1]));
+            }
+        }
+    } else if(OP==6 || OP==11) { // online softmax, one SIMD32 per query head
+        uint head=i/32, off=row*4096+head*128+lane*4;
+        vec4 q=vec4(a[off],a[off+1],a[off+2],a[off+3]);
+        vec4 acc=vec4(0); float den=0, peak=-3.4e38;
+        uint first=pc.local_layer!=0 && pos>=2048 ? pos+1-2048 : 0;
+        const uint P = OP==11 ? 4u : 1u;
+        for(uint j=first;j<=pos;j+=P) {
+            vec4 values[P]; float scores[P];
+            [[unroll]] for(uint r=0;r<P;r++) {
+                uint idx=((j+r)%pc.ring)*256+(head/16)*64+lane*2;
+                vec4 k=vec4(unpackHalf2x16(kv[idx]),unpackHalf2x16(kv[idx+1]));
+                values[r]=vec4(unpackHalf2x16(kv[idx+128]),unpackHalf2x16(kv[idx+129]));
+                scores[r]=subgroupAdd(dot(q,k))*0.0883883476483;
+            }
+            [[unroll]] for(uint r=0;r<P;r++) {
+                if(j+r<=pos) {
+                    float next=max(peak,scores[r]), old=exp(peak-next), weight=exp(scores[r]-next);
+                    acc=acc*old+values[r]*weight; den=den*old+weight; peak=next;
+                }
+            }
+        }
+        for(uint j=0;j<4;j++) c[off+j]=acc[j]/den/(1.+exp(-b[off+j]));
+    } else if(OP==7) {
+        if(i<pc.width) c[base+i]=a[base+i]/(1.+exp(-a[base+i]))*b[base+i];
+    } else if(OP==10) {
+        if(i<pc.width/2) packed_q[base/2+i]=packHalf2x16(vec2(a[base+2*i],a[base+2*i+1]));
+    } else if(OP==8) {
+        if(i<pc.width) a[base+i]=20.*tanh(a[base+i]*0.1961161345243454/20.);
+    }
+}

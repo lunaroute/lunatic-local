@@ -1,8 +1,8 @@
 //! hyper wiring: routing, the two dialects, SSE bodies.
 
 use crate::decisions::{
-    evaluate_decisions, format_openai_response, format_systemone_response, parse_openai_decision,
-    parse_systemone_request, DecisionErr,
+    evaluate_decisions, format_openai_response, format_systemone_response,
+    parse_openai_decision_gated, parse_systemone_request, DecisionErr,
 };
 use crate::{drain_generation_queue, GenReq, ModelDialect, QueuedGenReq, SharedEngine};
 use bytes::Bytes;
@@ -25,7 +25,12 @@ fn full_body(b: Bytes) -> Body {
 }
 
 fn full_json(v: Value) -> Response<Body> {
+    json_resp(v, StatusCode::OK)
+}
+
+fn json_resp(v: Value, status: StatusCode) -> Response<Body> {
     Response::builder()
+        .status(status)
         .header("content-type", "application/json")
         .body(full_body(Bytes::from(v.to_string())))
         .unwrap()
@@ -186,23 +191,30 @@ struct SrvCtx {
     max_model_len: u32,
     dialect: ModelDialect,
     supports_vision: bool,
+    decision_only: bool,
     is_qwen4: bool,
     extra_stops: Vec<u32>,
     default_effort: Option<String>,
     queue: Mutex<VecDeque<QueuedGenReq>>,
     worker_active: AtomicBool,
+    /// Set if the generation worker unwinds. The engine mutex is poisoned by then and
+    /// the server can never recover without a restart, so `/health` must report failure.
+    worker_panicked: AtomicBool,
+    /// When this server started serving (unix ms), reported by `/health`.
+    started_ms: u128,
 }
 
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
-        let (tok, model_name, max_model_len, dialect, supports_vision, is_qwen4, extra_stops) = {
-            let eng = engine.lock().unwrap();
+        let (tok, model_name, max_model_len, dialect, supports_vision, decision_only, is_qwen4, extra_stops) = {
+            let eng = engine.lock().unwrap_or_else(|p| p.into_inner());
             (
                 eng.tok.clone(),
                 eng.model_name.clone(),
                 eng.max_model_len,
                 eng.model_dialect(),
                 eng.supports_vision(),
+                eng.is_decision_only(),
                 eng.is_qwen4(),
                 eng.extra_stops.clone(),
             )
@@ -215,13 +227,43 @@ impl SrvCtx {
             max_model_len,
             dialect,
             supports_vision,
+            decision_only,
             is_qwen4,
             extra_stops,
             default_effort,
             queue: Mutex::new(VecDeque::new()),
             worker_active: AtomicBool::new(false),
+            worker_panicked: AtomicBool::new(false),
+            started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
         })
     }
+
+    fn is_unhealthy(&self) -> bool {
+        self.worker_panicked.load(Ordering::Acquire) || self.engine.is_poisoned()
+    }
+}
+
+const UNHEALTHY_MSG: &str =
+    "server unavailable: a previous request panicked while holding the engine lock; restart required";
+
+/// Resets `worker_active` if the generation worker unwinds while holding the flag, so a
+/// panicking request cannot wedge the queue with no worker ever spawned again.
+struct WorkerActiveGuard<'a> {
+    ctx: &'a SrvCtx,
+    armed: &'a std::cell::Cell<bool>,
+}
+
+impl Drop for WorkerActiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed.get() {
+            self.ctx.worker_active.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Cap client `max_tokens` at the model context window; `0` stays "generate nothing".
+fn clamp_max_tokens(raw: u64, max_model_len: u32) -> usize {
+    raw.min(max_model_len as u64) as usize
 }
 
 pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
@@ -261,6 +303,21 @@ pub fn format_models_list(
     max_model_len: u32,
     supports_vision: bool,
 ) -> Value {
+    format_models_list_with_surfaces(model_name, created, max_model_len, supports_vision, false)
+}
+
+pub fn format_models_list_with_surfaces(
+    model_name: &str,
+    created: u64,
+    max_model_len: u32,
+    supports_vision: bool,
+    decision_only: bool,
+) -> Value {
+    let surfaces = if decision_only {
+        json!(["decisions", "systemone"])
+    } else {
+        json!(["chat", "decisions", "systemone"])
+    };
     json!({
         "object": "list",
         "data": [{
@@ -269,13 +326,70 @@ pub fn format_models_list(
             "created": created,
             "owned_by": "lunatic-local",
             "max_model_len": max_model_len,
-            "surfaces": ["chat", "decisions", "systemone"],
+            "surfaces": surfaces,
             "vision": supports_vision,
         }]
     })
 }
 
+/// One stderr line per POST, so an operator can tell who used the server and when (no request content).
+fn access_line(unix_ms: u128, path: &str, caller: &str) -> String {
+    format!("lunatic: request {unix_ms} {path} agent={caller}")
+}
+
+/// The caller's name: the header named by `LUNATIC_AGENT_HEADER` if set and present, else its user-agent. Whitespace
+/// and control characters (incl. ANSI escapes) become `_`, capped at 128 chars, so a name can't forge or corrupt logs.
+fn caller_name(named: Option<&str>, user_agent: Option<&str>) -> String {
+    named
+        .or(user_agent)
+        .unwrap_or("-")
+        .chars()
+        .take(128)
+        .map(|c| if c.is_whitespace() || c.is_control() { '_' } else { c })
+        .collect()
+}
+
+fn agent_header_from(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+}
+
+fn agent_header() -> &'static Option<String> {
+    static H: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    H.get_or_init(|| agent_header_from(std::env::var("LUNATIC_AGENT_HEADER").ok()))
+}
+
+tokio::task_local! {
+    /// The caller of the request being handled, for the queue's per-request `done` line.
+    static REQUEST_AGENT: String;
+}
+
+/// `/health`: `started_ms` changes on every restart (prompt caches empty), so a client can tell it restarted.
+fn health_body(model: &str, vision: bool, started_ms: u128) -> Value {
+    json!({ "status": "ok", "model": model, "vision": vision, "started_ms": started_ms })
+}
+
+fn unhealthy_health_body(model: &str, vision: bool, started_ms: u128) -> Value {
+    json!({
+        "status": "unhealthy",
+        "model": model,
+        "vision": vision,
+        "started_ms": started_ms,
+        "error": UNHEALTHY_MSG,
+    })
+}
+
 async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    let h = req.headers();
+    let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+    let caller = caller_name(agent_header().as_deref().and_then(get), get("user-agent"));
+    if req.method() == hyper::Method::POST {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        eprintln!("{}", access_line(now, req.uri().path(), &caller));
+    }
+    REQUEST_AGENT.scope(caller, handle_request(ctx, req)).await
+}
+
+async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let content_type = req
@@ -298,21 +412,39 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let body = match req.into_body().collect().await {
+    let body = match http_body_util::Limited::new(req.into_body(), crate::decisions::MAX_BODY_BYTES).collect().await {
         Ok(b) => b.to_bytes(),
-        Err(_) => Bytes::new(),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+            if matches!(path.as_str(), "/v1/systemone" | "/systemone") {
+                return Ok(decision_err_resp(DecisionErr::systemone_bad(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds 32 MiB",
+                )));
+            }
+            return Ok(err_resp("request body exceeds 32 MiB", StatusCode::PAYLOAD_TOO_LARGE));
+        }
+        Err(_) => return Ok(err_resp("invalid request body", StatusCode::BAD_REQUEST)),
     };
+    if path != "/health" && ctx.is_unhealthy() {
+        return Ok(err_resp(UNHEALTHY_MSG, StatusCode::SERVICE_UNAVAILABLE));
+    }
     let res = match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => Ok(full_json(json!({
-            "status": "ok",
-            "model": ctx.model_name,
-            "vision": ctx.supports_vision,
-        }))),
-        ("GET", "/v1/models") => Ok(full_json(format_models_list(
+        ("GET", "/health") => {
+            if ctx.is_unhealthy() {
+                Ok(json_resp(
+                    unhealthy_health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ))
+            } else {
+                Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms)))
+            }
+        }
+        ("GET", "/v1/models") => Ok(full_json(format_models_list_with_surfaces(
             &ctx.model_name,
             ctx.created,
             ctx.max_model_len,
             ctx.supports_vision,
+            ctx.decision_only,
         ))),
         ("POST", "/v1/completions") => completions(ctx, &body).await,
         ("POST", "/v1/chat/completions") => chat_completions(ctx, &body, session_hdr.as_deref()).await,
@@ -321,7 +453,9 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
         }
         ("POST", "/v1/messages") => messages(ctx, &body, session_hdr.as_deref()).await,
         ("POST", "/v1/messages/count_tokens") => messages_count_tokens(ctx, &body).await,
-        ("POST", "/v1/decisions") | ("POST", "/decisions") => decisions_openai(ctx, &body).await,
+        ("POST", "/v1/decisions") | ("POST", "/decisions") => {
+            decisions_openai(ctx, danger_zone_images, &body).await
+        }
         ("POST", "/v1/systemone") | ("POST", "/systemone") => {
             decisions_systemone(ctx, &content_type, danger_zone_images, &body).await
         }
@@ -719,7 +853,7 @@ impl StopMatcher {
     }
 }
 
-enum Qwen4Action {
+enum ChatAction {
     Skip,
     EndThinking,
     Reasoning,
@@ -730,7 +864,7 @@ enum Qwen4Action {
     PostToolCallGap,
 }
 
-struct Qwen4Phase {
+struct ChatPhase {
     id_think_o: Option<u32>,
     id_think_c: Option<u32>,
     id_tc_o: Option<u32>,
@@ -741,13 +875,18 @@ struct Qwen4Phase {
     first_token: bool,
 }
 
-impl Qwen4Phase {
+impl ChatPhase {
     fn new(tok: &tokenizer::Tokenizer, thinking_open: bool) -> Self {
+        let (id_tc_o, id_tc_c) = if tok.is_qwen4() {
+            (tok.special_id(crate::qwen4_chat::TOOL_CALL_O), tok.special_id(crate::qwen4_chat::TOOL_CALL_C))
+        } else {
+            (None, None)
+        };
         Self {
             id_think_o: tok.special_id(crate::qwen4_chat::THINK_O),
             id_think_c: tok.special_id(crate::qwen4_chat::THINK_C),
-            id_tc_o: tok.special_id(crate::qwen4_chat::TOOL_CALL_O),
-            id_tc_c: tok.special_id(crate::qwen4_chat::TOOL_CALL_C),
+            id_tc_o,
+            id_tc_c,
             in_thinking: thinking_open,
             in_tool_call: false,
             saw_tool_call: false,
@@ -755,40 +894,40 @@ impl Qwen4Phase {
         }
     }
 
-    fn step(&mut self, t: u32) -> Qwen4Action {
+    fn step(&mut self, t: u32) -> ChatAction {
         let first = self.first_token;
         self.first_token = false;
         if first && !self.in_thinking && Some(t) == self.id_think_o {
             self.in_thinking = true;
-            return Qwen4Action::Skip;
+            return ChatAction::Skip;
         }
         if first && !self.in_thinking && Some(t) == self.id_think_c {
             // Strip stray leading `</think>` if an abliterated/fine-tuned model emits one after `<think></think>`.
-            return Qwen4Action::Skip;
+            return ChatAction::Skip;
         }
         if self.in_thinking {
             if Some(t) == self.id_think_c {
                 self.in_thinking = false;
-                return Qwen4Action::EndThinking;
+                return ChatAction::EndThinking;
             }
-            return Qwen4Action::Reasoning;
+            return ChatAction::Reasoning;
         }
         if self.in_tool_call {
             if Some(t) == self.id_tc_c {
                 self.in_tool_call = false;
-                return Qwen4Action::EndToolCall;
+                return ChatAction::EndToolCall;
             }
-            return Qwen4Action::ToolCallBody;
+            return ChatAction::ToolCallBody;
         }
         if Some(t) == self.id_tc_o {
             self.in_tool_call = true;
             self.saw_tool_call = true;
-            return Qwen4Action::StartToolCall;
+            return ChatAction::StartToolCall;
         }
         if self.saw_tool_call {
-            Qwen4Action::PostToolCallGap
+            ChatAction::PostToolCallGap
         } else {
-            Qwen4Action::Content
+            ChatAction::Content
         }
     }
 }
@@ -815,6 +954,14 @@ fn parse_prediction_text(v: Option<&Value>) -> Option<String> {
     None
 }
 
+fn automatic_shadow_source(messages: &[(String, String)]) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .find(|(role, content)| role != "assistant" && content.len() >= 96 && content.contains('\n'))
+        .map(|(_, content)| content.as_str())
+}
+
 /// Build lazy JSON-escaped and unified-diff shadow tokenizations for code/tool-edit prompts.
 fn build_shadow_views(
     tok: &tokenizer::Tokenizer,
@@ -833,32 +980,32 @@ fn build_shadow_views(
             }
         }
     }
-    // Check last multi-line user/tool message (capped at 16 KiB so shadow tokenization takes < 0.3 ms)
-    if let Some((_, last_txt)) = messages
-        .iter()
-        .rev()
-        .find(|(r, c)| r != "assistant" && c.len() >= 96 && c.contains('\n'))
-    {
-        let start = if last_txt.len() > 16384 {
-            let mut idx = last_txt.len() - 16384;
-            while idx < last_txt.len() && !last_txt.is_char_boundary(idx) {
-                idx += 1;
+    // Automatic prompt-derived views are lookup drafting and follow
+    // `LUNATIC_SUFFIX=0`. An explicit OpenAI `prediction` remains active.
+    if model::suffix::suffix_enabled() {
+        // Check last multi-line user/tool message (capped at 16 KiB so shadow tokenization takes < 0.3 ms)
+        if let Some(last_txt) = automatic_shadow_source(messages) {
+            let start = if last_txt.len() > 16384 {
+                let mut idx = last_txt.len() - 16384;
+                while idx < last_txt.len() && !last_txt.is_char_boundary(idx) {
+                    idx += 1;
+                }
+                idx
+            } else {
+                0
+            };
+            let slice = &last_txt[start..];
+            let esc = model::burst_draft::json_escape_shadow(slice);
+            if let Ok(t) = tok.encode(&esc) {
+                if !t.is_empty() {
+                    shadows.push(t);
+                }
             }
-            idx
-        } else {
-            0
-        };
-        let slice = &last_txt[start..];
-        let esc = model::burst_draft::json_escape_shadow(slice);
-        if let Ok(t) = tok.encode(&esc) {
-            if !t.is_empty() {
-                shadows.push(t);
-            }
-        }
-        let (plus, _) = model::burst_draft::diff_shadow_views(slice);
-        if let Ok(t) = tok.encode(&plus) {
-            if !t.is_empty() {
-                shadows.push(t);
+            let (plus, _) = model::burst_draft::diff_shadow_views(slice);
+            if let Ok(t) = tok.encode(&plus) {
+                if !t.is_empty() {
+                    shadows.push(t);
+                }
             }
         }
     }
@@ -962,15 +1109,15 @@ pub fn prepare_prompt(
         _ => false,
     };
     let tools_val = raw_body.and_then(|v| v.get("tools")).filter(|_| !tools_disabled);
+    let enable_thinking = raw_body
+        .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
+        .and_then(|b| b.as_bool())
+        .or_else(|| match anth_thinking_ty {
+            Some("disabled") => Some(false),
+            Some("enabled") => Some(true),
+            _ => None,
+        });
     if is_qwen4 {
-        let enable_thinking = raw_body
-            .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
-            .and_then(|b| b.as_bool())
-            .or_else(|| match anth_thinking_ty {
-                Some("disabled") => Some(false),
-                Some("enabled") => Some(true),
-                _ => None,
-            });
         let preserve_thinking = raw_body
             .and_then(|v| {
                 v.get("preserve_thinking")
@@ -990,9 +1137,22 @@ pub fn prepare_prompt(
                 });
             }
             for (role, content) in &req.messages {
+                let mut parts = Vec::new();
+                if content.contains(crate::IMAGE_SENTINEL) {
+                    for (idx, chunk) in content.split(crate::IMAGE_SENTINEL).enumerate() {
+                        if idx > 0 {
+                            parts.push(crate::qwen4_chat::Qwen4ContentPart::Image);
+                        }
+                        if !chunk.is_empty() {
+                            parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(chunk.to_string()));
+                        }
+                    }
+                } else if !content.is_empty() {
+                    parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(content.clone()));
+                }
                 r.push(crate::qwen4_chat::Qwen4Message {
                     role: role.clone(),
-                    content: vec![crate::qwen4_chat::Qwen4ContentPart::Text(content.clone())],
+                    content: parts,
                     ..Default::default()
                 });
             }
@@ -1018,7 +1178,16 @@ pub fn prepare_prompt(
                 eff,
                 preserve_thinking,
             );
-            let est_ids = tok.encode(&crate::strip_data_guards(&prompt).replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
+            let n_sentinels = prompt.matches(crate::IMAGE_SENTINEL).count();
+            if n_sentinels != images.len() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("multimodal image count mismatch ({n_sentinels} placeholders vs {} images)", images.len()),
+                ));
+            }
+            let est_ids = tok
+                .encode(&crate::strip_data_guards(&prompt).replace(crate::IMAGE_SENTINEL, ""))
+                .unwrap_or_default();
             (est_ids, Some((prompt, images)), norm_eff, prefix_cache::PromptHints::default())
         };
         if let Some(sk) = explicit_session_key(raw_body, None) {
@@ -1074,7 +1243,16 @@ pub fn prepare_prompt(
             (ids, None, hints)
         } else {
             let prompt = crate::inkling_chat::render_inkling_string(&rich, tools, eff);
-            let est_ids = tok.encode(&crate::strip_data_guards(&prompt).replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
+            let n_sentinels = prompt.matches(crate::IMAGE_SENTINEL).count();
+            if n_sentinels != images.len() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("multimodal image count mismatch ({n_sentinels} placeholders vs {} images)", images.len()),
+                ));
+            }
+            let est_ids = tok
+                .encode(&crate::strip_data_guards(&prompt).replace(crate::IMAGE_SENTINEL, ""))
+                .unwrap_or_default();
             (est_ids, Some((prompt, images)), prefix_cache::PromptHints::default())
         };
         if let Some(sk) = explicit_session_key(raw_body, None) {
@@ -1100,9 +1278,55 @@ pub fn prepare_prompt(
         });
     }
 
-    // The generic Qwen3.5/3.8 and Flint renderers take no `tools` argument: admitting a tool
-    // schema here would accept the request and silently drop it, so fail fast the way
-    // /v1/responses does for tool shapes it cannot serve.
+    if dialect == ModelDialect::Mistral {
+        let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
+        let tools = tools_val;
+        let rich = if let Some(v) = raw_body {
+            crate::inkling_chat::parse_rich_messages(req.system.as_deref(), &v["messages"])
+        } else {
+            let mut msgs = Vec::new();
+            if let Some(sys) = req.system.as_deref() {
+                msgs.push(crate::inkling_chat::InklingMessage {
+                    role: "system".to_string(),
+                    content: Some(sys.to_string()),
+                    ..Default::default()
+                });
+            }
+            for (role, content) in &req.messages {
+                msgs.push(crate::inkling_chat::InklingMessage {
+                    role: role.clone(),
+                    content: Some(content.clone()),
+                    ..Default::default()
+                });
+            }
+            msgs
+        };
+        let ids = crate::mistral_chat::render_mistral_v15_tokens(tok, &rich, tools, effort)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+        let prompt_hints = prefix_cache::PromptHints {
+            session_key: explicit_session_key(raw_body, None)
+                .or_else(|| session_key_from_region(&ids, 0, ids.len())),
+            ..Default::default()
+        };
+        let pred_text = parse_prediction_text(raw_body);
+        let (prediction_tokens, shadow_views) = build_shadow_views(tok, &req.messages, pred_text.as_deref());
+        let mut stops = vec![tok.eos()];
+        stops.extend_from_slice(extra_stops);
+        return Ok(PreparedPrompt {
+            ids,
+            mm: None,
+            stops,
+            qwen4_thinking_open: false,
+            inkling_thinking_open: false,
+            prediction_tokens,
+            shadow_views,
+            prompt_hints,
+        });
+    }
+
+    // The generic Qwen3.5/3.8, Flint, Hunyuan and Glimmer renderers take no `tools` argument:
+    // admitting a tool schema here would accept the request and silently drop it, so fail fast
+    // the way /v1/responses does for tool shapes it cannot serve.
     if tools_val
         .and_then(|t| t.as_array())
         .is_some_and(|a| !a.is_empty())
@@ -1112,12 +1336,30 @@ pub fn prepare_prompt(
             "tools are not supported for this model architecture; use a Qwen4 or Inkling model for tool calling".to_string(),
         ));
     }
+    let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
+    let effort_off = matches!(
+        effort.map(str::trim),
+        Some("none") | Some("off") | Some("0") | Some("0.0")
+    );
+    let glimmer_recipient_open = dialect == ModelDialect::Glimmer
+        && matches!(
+            effort.map(str::trim),
+            Some("low" | "medium" | "high" | "xhigh" | "max")
+        );
     let prompt = match dialect {
-        ModelDialect::Inkling => unreachable!(),
-        ModelDialect::Flint => {
-            crate::Engine::render_chat_flint(req.system.as_deref(), &req.messages, eff)
+        ModelDialect::Inkling | ModelDialect::Mistral => unreachable!(),
+        ModelDialect::NemotronDecision => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "this model is a decision-only model; use /v1/decisions or /v1/systemone".into(),
+            ));
         }
-        ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, eff),
+        ModelDialect::Hunyuan => crate::Engine::render_chat_hunyuan(req.system.as_deref(), &req.messages),
+        ModelDialect::Glimmer => {
+            crate::Engine::render_chat_glimmer_effort(req.system.as_deref(), &req.messages, effort)
+        }
+        ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
+        ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
     };
     let (ids, mm) = if images.is_empty() {
         let ids = tok
@@ -1131,8 +1373,9 @@ pub fn prepare_prompt(
     // The PinnedBase anchor is the constant leading system/tools block. Anthropic carries it in
     // the top-level `system`; /v1/chat/completions and /v1/responses carry it as the leading
     // `system` messages of history (`instructions` becomes `messages[0]` for /v1/responses), so
-    // both shapes must derive it or those two surfaces never arm a pin. `mm.is_some()` keeps
-    // `None`: the vision `ids` are a sentinel-stripped estimate, so no offset into them is valid.
+    // each surface's leading block has to be derived here or those surfaces never arm a pin.
+    // `mm.is_some()` keeps `None`: the vision `ids` are a sentinel-stripped estimate, so no
+    // offset into them is valid.
     let base_text: String = {
         let sys_block = |sys: &str| match dialect {
             ModelDialect::Flint => format!("<|system|>{sys}"),
@@ -1160,12 +1403,11 @@ pub fn prepare_prompt(
     } else {
         None
     };
-    // The generic Qwen3.5/3.8 renderer appends a non-echoed `<think>\n</think>\n\n` scaffold
-    // when thinking is off while history assistant turns render without it, so a tail anchor
-    // at `prompt_len` (or after the scaffold) mismatches every Turn N+1 restore. Point the
-    // PromptEnd anchor at the scaffold start instead.
+    // The generic Qwen3.5/3.8 renderer appends a scaffold after `<|im_start|>assistant\n` that no
+    // history assistant turn echoes, so a tail anchor at `prompt_len` (or after the scaffold)
+    // mismatches every Turn N+1 restore. Point the PromptEnd anchor at the scaffold start instead.
     let pre_gen_end = if mm.is_none() && dialect == ModelDialect::Qwen {
-        match crate::Engine::chat_effort_scaffold(eff) {
+        match crate::Engine::chat_effort_scaffold(effort) {
             "" => None,
             scaffold => tok
                 .encode(scaffold)
@@ -1192,8 +1434,13 @@ pub fn prepare_prompt(
         prompt_hints.session_key = Some(sk);
     }
     let mut stops = vec![tok.eos()];
-    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint) {
-        stops.extend_from_slice(extra_stops);
+    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::Hunyuan) {
+        let skip_eom = glimmer_recipient_open.then(|| tok.special_id("<|eom|>")).flatten();
+        for &st in extra_stops {
+            if Some(st) != skip_eom {
+                stops.push(st);
+            }
+        }
     }
     let pred_text = parse_prediction_text(raw_body);
     let (prediction_tokens, shadow_views) = if mm.is_none() {
@@ -1205,7 +1452,7 @@ pub fn prepare_prompt(
         ids,
         mm,
         stops,
-        qwen4_thinking_open: false,
+        qwen4_thinking_open: (dialect == ModelDialect::Qwen && !effort_off) || glimmer_recipient_open,
         inkling_thinking_open: false,
         prediction_tokens,
         shadow_views,
@@ -1229,9 +1476,12 @@ struct Job {
     tok: Arc<tokenizer::Tokenizer>,
     model: String,
     is_qwen4: bool,
+    split_reasoning: bool,
     qwen4_thinking_open: bool,
     is_inkling: bool,
     inkling_thinking_open: bool,
+    is_mistral: bool,
+    is_glimmer_recipient: bool,
 }
 
 fn take_gen_error(job: &Job) -> Option<String> {
@@ -1262,6 +1512,16 @@ fn context_budget_max_new(requested: usize, prompt_len: usize, max_model_len: us
     requested.min(max_model_len.saturating_sub(prompt_len))
 }
 
+fn check_prompt_len(prompt_tokens: usize, max_model_len: u32) -> Result<(), (StatusCode, String)> {
+    if prompt_tokens > max_model_len as usize {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("prompt length {prompt_tokens} exceeds context window {max_model_len}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Enqueue a prepared prompt without touching the GPU mutex; spawn scheduler worker if idle.
 fn enqueue_prepared(
     ctx: Arc<SrvCtx>,
@@ -1273,6 +1533,7 @@ fn enqueue_prepared(
     // with empty output: the engines refuse `prompt.len() > ctx`, and a prompt filling ctx leaves
     // no room for even one generated token.
     let prompt_len = prepared.ids.len();
+    check_prompt_len(prompt_len, ctx.max_model_len)?;
     if prompt_len >= ctx.max_model_len as usize {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1308,9 +1569,12 @@ fn enqueue_prepared(
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
         is_qwen4: ctx.is_qwen4,
+        split_reasoning: matches!(ctx.dialect, ModelDialect::Qwen | ModelDialect::Flint),
         qwen4_thinking_open: prepared.qwen4_thinking_open,
         is_inkling: ctx.dialect == ModelDialect::Inkling,
         inkling_thinking_open: prepared.inkling_thinking_open,
+        is_mistral: ctx.dialect == ModelDialect::Mistral,
+        is_glimmer_recipient: ctx.dialect == ModelDialect::Glimmer && prepared.qwen4_thinking_open,
     });
     if max_new == 0 {
         drop(tx);
@@ -1332,6 +1596,7 @@ fn enqueue_prepared(
         sample,
         stops: prepared.stops,
         tx,
+        agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
     });
     if ctx
         .worker_active
@@ -1340,19 +1605,30 @@ fn enqueue_prepared(
     {
         let ctx_w = ctx.clone();
         tokio::task::spawn_blocking(move || {
-            loop {
-                drain_generation_queue(&ctx_w.engine, &ctx_w.queue);
-                ctx_w.worker_active.store(false, Ordering::Release);
-                if ctx_w.queue.lock().unwrap().is_empty() {
-                    break;
+            let armed = std::cell::Cell::new(true);
+            let _guard = WorkerActiveGuard { ctx: &ctx_w, armed: &armed };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loop {
+                    drain_generation_queue(&ctx_w.engine, &ctx_w.queue);
+                    ctx_w.worker_active.store(false, Ordering::Release);
+                    armed.set(false);
+                    if ctx_w.queue.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+                        break;
+                    }
+                    if ctx_w
+                        .worker_active
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    armed.set(true);
                 }
-                if ctx_w
-                    .worker_active
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    break;
-                }
+            }));
+            if outcome.is_err() {
+                ctx_w.worker_panicked.store(true, Ordering::Release);
+                ctx_w.queue.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                eprintln!("lunatic: generation worker panicked; marking server unhealthy so /health fails");
             }
         });
     }
@@ -1476,10 +1752,173 @@ pub enum OpenAiDelta {
     },
 }
 
-/// OpenAI chat SSE token driver separating Qwen4 `reasoning_content`, `content`, and structured `tool_calls` with stop matching.
+/// Streaming multi-recipient parser for Muse Glimmer 1.5 (`to=self` -> `Reasoning`,
+/// `to=commentary` / `to=user` -> `Content`, continuing across `<|eom|>` and terminating on `<|eot|>`).
+pub struct GlimmerStreamParser {
+    in_header: bool,
+    is_reasoning: bool,
+    emitted_visible_msg: bool,
+    emitted_in_cur_visible: bool,
+    done: bool,
+    buf: String,
+}
+
+impl Default for GlimmerStreamParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlimmerStreamParser {
+    pub fn new() -> Self {
+        Self {
+            in_header: true,
+            is_reasoning: false,
+            emitted_visible_msg: false,
+            emitted_in_cur_visible: false,
+            done: false,
+            buf: String::new(),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    pub fn push_chunk(&mut self, text: &str) -> Vec<OpenAiDelta> {
+        if self.done || text.is_empty() {
+            return Vec::new();
+        }
+        self.buf.push_str(text);
+        let mut out = Vec::new();
+        self.drain(&mut out, false);
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<OpenAiDelta> {
+        if self.done {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.drain(&mut out, true);
+        self.done = true;
+        out
+    }
+
+    fn hold_back_tag_prefix(s: &str) -> usize {
+        const TAGS: &[&str] = &["<|eom|>", "<|eot|>", "<|end_of_text|>"];
+        if let Some(lt) = s.rfind('<') {
+            let tail = &s[lt..];
+            if TAGS.iter().any(|tag| tag.starts_with(tail)) {
+                return lt;
+            }
+        }
+        s.len()
+    }
+
+    fn emit_body(&mut self, seg: &str, out: &mut Vec<OpenAiDelta>) {
+        if seg.is_empty() {
+            return;
+        }
+        if self.is_reasoning {
+            out.push(OpenAiDelta::Reasoning(seg.to_string()));
+        } else {
+            if self.emitted_visible_msg && !self.emitted_in_cur_visible {
+                out.push(OpenAiDelta::Content("\n\n".to_string()));
+            }
+            self.emitted_in_cur_visible = true;
+            out.push(OpenAiDelta::Content(seg.to_string()));
+        }
+    }
+
+    fn drain(&mut self, out: &mut Vec<OpenAiDelta>, flushing: bool) {
+        while !self.done && !self.buf.is_empty() {
+            if self.in_header {
+                let eot_pos = self
+                    .buf
+                    .find("<|eot|>")
+                    .into_iter()
+                    .chain(self.buf.find("<|end_of_text|>"))
+                    .min();
+                let msg_pos = self.buf.find("<|message|>");
+                if let Some(ep) = eot_pos {
+                    if msg_pos.is_none_or(|mp| ep < mp) {
+                        self.buf.clear();
+                        self.done = true;
+                        break;
+                    }
+                }
+                if let Some(mp) = msg_pos {
+                    let hdr = self.buf[..mp].to_string();
+                    self.buf.drain(..mp + "<|message|>".len());
+                    let recip = hdr
+                        .find("to=")
+                        .map(|idx| hdr[idx + 3..].trim())
+                        .unwrap_or("user");
+                    self.is_reasoning = recip == "self";
+                    self.emitted_in_cur_visible = false;
+                    self.in_header = false;
+                    continue;
+                }
+                if flushing {
+                    self.buf.clear();
+                }
+                break;
+            } else {
+                let mut earliest: Option<(usize, &str, bool)> = None;
+                for &(tag, ends_turn) in &[
+                    ("<|eom|>", false),
+                    ("<|eot|>", true),
+                    ("<|end_of_text|>", true),
+                ] {
+                    if let Some(pos) = self.buf.find(tag) {
+                        if earliest.is_none_or(|(ep, _, _)| pos < ep) {
+                            earliest = Some((pos, tag, ends_turn));
+                        }
+                    }
+                }
+                if let Some((pos, tag, ends_turn)) = earliest {
+                    let seg = self.buf[..pos].to_string();
+                    self.buf.drain(..pos + tag.len());
+                    self.emit_body(&seg, out);
+                    if !self.is_reasoning && self.emitted_in_cur_visible {
+                        self.emitted_visible_msg = true;
+                    }
+                    if ends_turn {
+                        self.buf.clear();
+                        self.done = true;
+                        break;
+                    } else {
+                        self.in_header = true;
+                        continue;
+                    }
+                }
+                let safe_end = if flushing {
+                    self.buf.len()
+                } else {
+                    Self::hold_back_tag_prefix(&self.buf)
+                };
+                if safe_end == 0 {
+                    break;
+                }
+                let seg = self.buf[..safe_end].to_string();
+                self.buf.drain(..safe_end);
+                self.emit_body(&seg, out);
+                if flushing && !self.is_reasoning && self.emitted_in_cur_visible {
+                    self.emitted_visible_msg = true;
+                }
+                if !flushing {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Decode OpenAI chat deltas with content-only stops across Qwen, Flint, and Inkling.
 pub async fn drive_openai_chat_stream(
     tok: &tokenizer::Tokenizer,
-    is_qwen4: bool,
+    split_reasoning: bool,
     qwen4_thinking_open: bool,
     is_inkling: bool,
     inkling_thinking_open: bool,
@@ -1490,7 +1929,7 @@ pub async fn drive_openai_chat_stream(
 ) -> (usize, &'static str) {
     let (n, finish, _matched_stop) = drive_openai_chat_stream_inner(
         tok,
-        is_qwen4,
+        split_reasoning,
         qwen4_thinking_open,
         is_inkling,
         inkling_thinking_open,
@@ -1504,10 +1943,33 @@ pub async fn drive_openai_chat_stream(
     (n, finish)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub async fn drive_openai_chat_stream_mistral(
+    tok: &tokenizer::Tokenizer,
+    thinking_open: bool,
+    max_new: usize,
+    stop_seqs: Vec<String>,
+    rx: mpsc::UnboundedReceiver<u32>,
+    emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
+) -> (usize, &'static str) {
+    let (n, finish, _matched_stop) = drive_openai_chat_stream_inner(
+        tok,
+        false,
+        thinking_open,
+        false,
+        false,
+        max_new,
+        stop_seqs,
+        rx,
+        None,
+        emit,
+    )
+    .await;
+    (n, finish)
+}
+
 async fn drive_openai_chat_stream_inner(
     tok: &tokenizer::Tokenizer,
-    is_qwen4: bool,
+    split_reasoning: bool,
     qwen4_thinking_open: bool,
     is_inkling: bool,
     inkling_thinking_open: bool,
@@ -1518,8 +1980,22 @@ async fn drive_openai_chat_stream_inner(
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
 ) -> (usize, &'static str, Option<String>) {
     use crate::inkling_chat::{InklingBlock, InklingPhase, InklingStep};
-    let mut phase = is_qwen4.then(|| Qwen4Phase::new(tok, qwen4_thinking_open));
+    use crate::mistral_chat::{MistralBlock, MistralPhase, MistralStep};
+    let is_mistral = tok.is_tekken();
+    let is_glimmer_recip = qwen4_thinking_open
+        && !split_reasoning
+        && !is_inkling
+        && !is_mistral
+        && tok.special_id("<|eom|>").is_some()
+        && tok.special_id("<|message|>").is_some();
+    let gl_id_start = is_glimmer_recip.then(|| tok.special_id("<|start|>")).flatten();
+    let gl_id_msg = is_glimmer_recip.then(|| tok.special_id("<|message|>")).flatten();
+    let gl_id_eom = is_glimmer_recip.then(|| tok.special_id("<|eom|>")).flatten();
+    let gl_id_eot = is_glimmer_recip.then(|| tok.special_id("<|eot|>")).flatten();
+    let mut gl_parser = is_glimmer_recip.then(GlimmerStreamParser::new);
+    let mut phase = (split_reasoning && !is_mistral).then(|| ChatPhase::new(tok, qwen4_thinking_open));
     let mut ink = is_inkling.then(|| InklingPhase::new(tok, inkling_thinking_open));
+    let mut mis = is_mistral.then(|| MistralPhase::new(tok, qwen4_thinking_open));
     let mut r_dec = Utf8Decoder::new();
     let mut c_dec = Utf8Decoder::new();
     let mut tc_dec = Utf8Decoder::new();
@@ -1548,6 +2024,169 @@ async fn drive_openai_chat_stream_inner(
         };
         let Some(t) = maybe_t else { break };
         count += 1;
+        if let Some(gp) = gl_parser.as_mut() {
+            let mut chunks: Vec<String> = Vec::new();
+            if Some(t) == gl_id_start {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|start|>".into());
+            } else if Some(t) == gl_id_msg {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|message|>".into());
+            } else if Some(t) == gl_id_eom {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|eom|>".into());
+            } else if Some(t) == gl_id_eot || t == tok.eos() {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|eot|>".into());
+            } else if let Some(d) = c_dec.push_token(tok, t) {
+                chunks.push(d);
+            }
+            for ch in chunks {
+                for delta in gp.push_chunk(&ch) {
+                    match delta {
+                        OpenAiDelta::Reasoning(r) => {
+                            if !emit(OpenAiDelta::Reasoning(r)) {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        OpenAiDelta::Content(c) => {
+                            let (keep_going, hit) =
+                                apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
+                            if let Some(s) = hit {
+                                matched = Some(s);
+                                break;
+                            }
+                            if !keep_going {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        OpenAiDelta::ToolCall { .. } => {}
+                    }
+                    if let Some(sx) = sx_opt {
+                        if !sx.flush().await {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed || matched.is_some() || gp.is_done() {
+                    break;
+                }
+            }
+            if closed || matched.is_some() || gp.is_done() {
+                break;
+            }
+            continue;
+        }
+        if let Some(mp) = mis.as_mut() {
+            match mp.step(t) {
+                MistralStep::Skip => continue,
+                MistralStep::Done => break,
+                MistralStep::Reasoning => {
+                    if let Some(d) = r_dec.push_token(tok, t) {
+                        if !emit(OpenAiDelta::Reasoning(d)) {
+                            closed = true;
+                            break;
+                        }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                MistralStep::ReasoningEnd => {
+                    if let Some(rem) = r_dec.flush() {
+                        if !emit(OpenAiDelta::Reasoning(rem)) {
+                            closed = true;
+                            break;
+                        }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                MistralStep::Content => {
+                    if let Some(d) = c_dec.push_token(tok, t) {
+                        let (keep_going, hit) =
+                            apply_stop_step(&mut matcher, &d, &mut |s| emit(OpenAiDelta::Content(s)));
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        if let Some(s) = hit {
+                            matched = Some(s);
+                            break;
+                        }
+                        if !keep_going {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                MistralStep::ToolName => {
+                    if let Some(d) = name_dec.push_token(tok, t) {
+                        name_buf.push_str(&d);
+                    }
+                    continue;
+                }
+                MistralStep::ToolStart => {
+                    if let Some(rem) = name_dec.flush() {
+                        name_buf.push_str(&rem);
+                    }
+                    tc_buf.clear();
+                    tc_dec = Utf8Decoder::new();
+                    continue;
+                }
+                MistralStep::ToolBody => {
+                    if let Some(d) = tc_dec.push_token(tok, t) {
+                        tc_buf.push_str(&d);
+                    }
+                    continue;
+                }
+                MistralStep::ToolEndAndNext => {
+                    if let Some(rem) = tc_dec.flush() {
+                        tc_buf.push_str(&rem);
+                    }
+                    let call_name = name_buf.trim().to_string();
+                    if !call_name.is_empty() {
+                        let args = crate::mistral_chat::parse_mistral_tool_args(&tc_buf);
+                        let ok = emit(OpenAiDelta::ToolCall {
+                            index: tc_count,
+                            name: call_name,
+                            arguments: Value::Object(args).to_string(),
+                        });
+                        tc_count += 1;
+                        if !ok {
+                            closed = true;
+                            break;
+                        }
+                        if let Some(sx) = sx_opt {
+                            if !sx.flush().await {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    name_buf.clear();
+                    tc_buf.clear();
+                    name_dec = Utf8Decoder::new();
+                    tc_dec = Utf8Decoder::new();
+                    continue;
+                }
+            }
+        }
         if let Some(ip) = ink.as_mut() {
             match ip.step(t) {
                 InklingStep::Skip => continue,
@@ -1720,8 +2359,8 @@ async fn drive_openai_chat_stream_inner(
         }
         if let Some(p) = phase.as_mut() {
             match p.step(t) {
-                Qwen4Action::Skip | Qwen4Action::PostToolCallGap => continue,
-                Qwen4Action::EndThinking => {
+                ChatAction::Skip | ChatAction::PostToolCallGap => continue,
+                ChatAction::EndThinking => {
                     if let Some(rem) = r_dec.flush() {
                         if !emit(OpenAiDelta::Reasoning(rem)) {
                             closed = true;
@@ -1736,7 +2375,7 @@ async fn drive_openai_chat_stream_inner(
                     }
                     continue;
                 }
-                Qwen4Action::Reasoning => {
+                ChatAction::Reasoning => {
                     if let Some(d) = r_dec.push_token(tok, t) {
                         if !emit(OpenAiDelta::Reasoning(d)) {
                             closed = true;
@@ -1751,7 +2390,7 @@ async fn drive_openai_chat_stream_inner(
                     }
                     continue;
                 }
-                Qwen4Action::StartToolCall => {
+                ChatAction::StartToolCall => {
                     // Flush any buffered pre-tool content before entering tool-call capture.
                     if let Some(rem) = c_dec.flush() {
                         let (keep_going, hit) = apply_stop_step(&mut matcher, &rem, &mut |s| {
@@ -1789,13 +2428,13 @@ async fn drive_openai_chat_stream_inner(
                     tc_dec = Utf8Decoder::new();
                     continue;
                 }
-                Qwen4Action::ToolCallBody => {
+                ChatAction::ToolCallBody => {
                     if let Some(d) = tc_dec.push_token(tok, t) {
                         tc_buf.push_str(&d);
                     }
                     continue;
                 }
-                Qwen4Action::EndToolCall => {
+                ChatAction::EndToolCall => {
                     if let Some(rem) = tc_dec.flush() {
                         tc_buf.push_str(&rem);
                     }
@@ -1825,7 +2464,7 @@ async fn drive_openai_chat_stream_inner(
                     tc_buf.clear();
                     continue;
                 }
-                Qwen4Action::Content => {}
+                ChatAction::Content => {}
             }
         }
         if let Some(delta) = c_dec.push_token(tok, t) {
@@ -1848,7 +2487,32 @@ async fn drive_openai_chat_stream_inner(
         }
     }
     if !closed && matched.is_none() {
-        if phase.as_ref().is_some_and(|p| p.in_tool_call) {
+        if let Some(gp) = gl_parser.as_mut() {
+            if let Some(rem) = c_dec.flush() {
+                for delta in gp.push_chunk(&rem) {
+                    match delta {
+                        OpenAiDelta::Reasoning(r) => { let _ = emit(OpenAiDelta::Reasoning(r)); }
+                        OpenAiDelta::Content(c) => {
+                            let (_, hit) = apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
+                            if hit.is_some() { matched = hit; break; }
+                        }
+                        OpenAiDelta::ToolCall { .. } => {}
+                    }
+                }
+            }
+            if matched.is_none() {
+                for delta in gp.finish() {
+                    match delta {
+                        OpenAiDelta::Reasoning(r) => { let _ = emit(OpenAiDelta::Reasoning(r)); }
+                        OpenAiDelta::Content(c) => {
+                            let (_, hit) = apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
+                            if hit.is_some() { matched = hit; break; }
+                        }
+                        OpenAiDelta::ToolCall { .. } => {}
+                    }
+                }
+            }
+        } else if phase.as_ref().is_some_and(|p| p.in_tool_call) {
             if let Some(rem) = tc_dec.flush() {
                 tc_buf.push_str(&rem);
             }
@@ -1863,6 +2527,46 @@ async fn drive_openai_chat_stream_inner(
         } else if phase.as_ref().is_some_and(|p| p.in_thinking) {
             if let Some(rem) = r_dec.flush() {
                 let _ = emit(OpenAiDelta::Reasoning(rem));
+            }
+        } else if let Some(mp) = mis.as_ref() {
+            match mp.state() {
+                MistralBlock::Reasoning => {
+                    if let Some(rem) = r_dec.flush() {
+                        let _ = emit(OpenAiDelta::Reasoning(rem));
+                    }
+                }
+                MistralBlock::Content => {
+                    if let Some(rem) = c_dec.flush() {
+                        let (_, hit) = apply_stop_step(&mut matcher, &rem, &mut |s| {
+                            emit(OpenAiDelta::Content(s))
+                        });
+                        matched = hit;
+                    }
+                }
+                MistralBlock::ToolName | MistralBlock::ToolCallId | MistralBlock::ToolArgs => {
+                    if let Some(rem) = name_dec.flush() {
+                        name_buf.push_str(&rem);
+                    }
+                    if let Some(rem) = tc_dec.flush() {
+                        tc_buf.push_str(&rem);
+                    }
+                    let call_name = name_buf.trim().to_string();
+                    if !call_name.is_empty() && mp.state() == MistralBlock::ToolArgs {
+                        let args = crate::mistral_chat::parse_mistral_tool_args(&tc_buf);
+                        let _ = emit(OpenAiDelta::ToolCall {
+                            index: tc_count,
+                            name: call_name,
+                            arguments: Value::Object(args).to_string(),
+                        });
+                        tc_count += 1;
+                    }
+                }
+            }
+            if matched.is_none() {
+                let tail = matcher.finish();
+                if !tail.is_empty() {
+                    let _ = emit(OpenAiDelta::Content(tail));
+                }
             }
         } else if let Some(ip) = ink.as_ref() {
             match ip.state() {
@@ -1942,9 +2646,16 @@ async fn drive_openai_chat_stream_inner(
     (count, finish, matched)
 }
 
+
 // ---- OpenAI /v1/completions ----
 
 async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+    if ctx.decision_only {
+        return Ok(err_resp(
+            "this model is a decision-only model; use /v1/decisions or /v1/systemone",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -1957,7 +2668,10 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         Ok(s) => s,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let max_new = v.get("max_tokens").and_then(|m| m.as_u64()).map(|m| m as usize).unwrap_or(16);
+    let max_new = clamp_max_tokens(
+        v.get("max_tokens").and_then(|m| m.as_u64()).unwrap_or(16),
+        ctx.max_model_len,
+    );
     let echo = v.get("echo").and_then(|b| b.as_bool()).unwrap_or(false);
     let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let include_usage = v
@@ -2075,11 +2789,97 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
 
 // ---- OpenAI /v1/chat/completions ----
 
+async fn collect_chat_text(
+    job: &Job,
+    stop_seqs: Vec<String>,
+    rx: mpsc::UnboundedReceiver<u32>,
+) -> (usize, &'static str, Option<String>, String, String) {
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let (n, finish, matched) = drive_openai_chat_stream_inner(
+        &job.tok,
+        job.split_reasoning,
+        job.qwen4_thinking_open,
+        job.is_inkling,
+        job.inkling_thinking_open,
+        job.max_new,
+        stop_seqs,
+        rx,
+        None,
+        &mut |delta| {
+            match delta {
+                OpenAiDelta::Content(s) => text.push_str(&s),
+                OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                OpenAiDelta::ToolCall { .. } => unreachable!("Qwen4/Inkling tools handled separately"),
+            }
+            true
+        },
+    )
+    .await;
+    (n, finish, matched, reasoning, text)
+}
+
+pub async fn collect_anthropic_text_message(
+    tok: &tokenizer::Tokenizer,
+    split_reasoning: bool,
+    thinking_open: bool,
+    max_new: usize,
+    stop_seqs: Vec<String>,
+    rx: mpsc::UnboundedReceiver<u32>,
+) -> Value {
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let (n, finish, matched) = drive_openai_chat_stream_inner(
+        tok,
+        split_reasoning,
+        thinking_open,
+        false,
+        false,
+        max_new,
+        stop_seqs,
+        rx,
+        None,
+        &mut |delta| {
+            match delta {
+                OpenAiDelta::Content(s) => text.push_str(&s),
+                OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                OpenAiDelta::ToolCall { .. } => unreachable!(),
+            }
+            true
+        },
+    )
+    .await;
+    let mut blocks = Vec::new();
+    if !reasoning.is_empty() {
+        blocks.push(json!({"type": "thinking", "thinking": reasoning, "signature": ""}));
+    }
+    if !text.is_empty() || blocks.is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    let (stop_reason, stop_seq_val) = match matched {
+        Some(s) => ("stop_sequence", Value::String(s)),
+        None if finish == "length" => ("max_tokens", Value::Null),
+        None => ("end_turn", Value::Null),
+    };
+    json!({
+        "content": blocks,
+        "stop_reason": stop_reason,
+        "stop_sequence": stop_seq_val,
+        "output_tokens": n,
+    })
+}
+
 async fn chat_completions(
     ctx: Arc<SrvCtx>,
     body: &Bytes,
     session_hdr: Option<&str>,
 ) -> anyhow::Result<Response<Body>> {
+    if ctx.decision_only {
+        return Ok(err_resp(
+            "this model is a decision-only model; use /v1/decisions or /v1/systemone",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -2148,14 +2948,14 @@ async fn chat_completions(
         Ok(resp)
     } else if job.is_qwen4 {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut phase = Qwen4Phase::new(&job.tok, job.qwen4_thinking_open);
+        let mut phase = ChatPhase::new(&job.tok, job.qwen4_thinking_open);
         let mut c_dec = Utf8Decoder::new();
         let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
         let mut matched_stop = false;
         while let Some(t) = rx.recv().await {
             ids.push(t);
-            if matches!(phase.step(t), Qwen4Action::Content) && !matcher.is_empty() {
+            if matches!(phase.step(t), ChatAction::Content) && !matcher.is_empty() {
                 if let Some(d) = c_dec.push_token(&job.tok, t) {
                     if matches!(matcher.push(&d), StopStep::Matched { .. }) {
                         matched_stop = true;
@@ -2227,49 +3027,64 @@ async fn chat_completions(
                       "total_tokens": job.prompt_tokens() + ids.len(),
                       "prompt_tokens_details": {"cached_tokens": cached}}
         }), rep.as_ref()))
-    } else if job.is_inkling {
-        use crate::inkling_chat::InklingStep;
+    } else if job.is_inkling || job.is_mistral {
+        use crate::inkling_chat::{InklingPhase, InklingStep};
+        use crate::mistral_chat::{MistralPhase, MistralStep};
         let mut guard = CancelOnDrop::new(job.cancel.clone());
+        let mut ip = job.is_inkling.then(|| InklingPhase::new(&job.tok, job.inkling_thinking_open));
+        let mut mp = job.is_mistral.then(|| MistralPhase::new(&job.tok, false));
+        let mut c_dec = Utf8Decoder::new();
+        let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
         let mut matched_stop = false;
         // Mirror the streaming driver: stop matching runs over content blocks only (reasoning is
-        // never stop-matched) and breaks at the first match, so `usage.completion_tokens` agrees
-        // between stream and non-stream.
-        let mut phase = crate::inkling_chat::InklingPhase::new(&job.tok, job.inkling_thinking_open);
-        let mut c_dec = Utf8Decoder::new();
-        let mut matcher = StopMatcher::new(stop_seqs.clone());
+        // never stop-matched), the content decoder flushes at a block end, and the loop breaks at
+        // the first match, so `usage.completion_tokens` agrees between stream and non-stream.
         while let Some(t) = rx.recv().await {
             ids.push(t);
-            match phase.step(t) {
-                InklingStep::Content => {
-                    if let Some(d) = c_dec.push_token(&job.tok, t) {
-                        if matches!(matcher.push(&d), StopStep::Matched { .. }) {
-                            matched_stop = true;
-                            break;
-                        }
+            let (is_content, is_end) = if let Some(ref mut ik) = ip {
+                match ik.step(t) {
+                    InklingStep::Done => break,
+                    InklingStep::Content => (true, false),
+                    InklingStep::ContentEnd => (false, true),
+                    _ => (false, false),
+                }
+            } else if let Some(ref mut mk) = mp {
+                match mk.step(t) {
+                    MistralStep::Done => break,
+                    MistralStep::Content => (true, false),
+                    _ => (false, false),
+                }
+            } else {
+                (false, false)
+            };
+            if is_content && !matcher.is_empty() {
+                if let Some(d) = c_dec.push_token(&job.tok, t) {
+                    if matches!(matcher.push(&d), StopStep::Matched { .. }) {
+                        matched_stop = true;
+                        break;
                     }
                 }
-                InklingStep::ContentEnd => {
-                    if let Some(d) = c_dec.flush() {
-                        if matches!(matcher.push(&d), StopStep::Matched { .. }) {
-                            matched_stop = true;
-                            break;
-                        }
+            }
+            if is_end {
+                if let Some(d) = c_dec.flush() {
+                    if matches!(matcher.push(&d), StopStep::Matched { .. }) {
+                        matched_stop = true;
+                        break;
                     }
-                    let _ = matcher.finish();
                 }
-                _ => {}
+                let _ = matcher.finish();
             }
         }
         guard.disarm();
         if let Some(msg) = take_gen_error(&job) {
             return Ok(gen_error_resp(&msg));
         }
-        let mut parsed = crate::inkling_chat::parse_inkling_generated_ids(
-            &job.tok,
-            &ids,
-            job.inkling_thinking_open,
-        );
+        let mut parsed = if job.is_mistral {
+            crate::mistral_chat::parse_mistral_generated_ids(&job.tok, &ids, false)
+        } else {
+            crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open)
+        };
         if !stop_seqs.is_empty() {
             if let Some(c) = parsed.content.take() {
                 if let Some((pos, _)) = find_earliest_stop(&c, &stop_seqs) {
@@ -2335,17 +3150,15 @@ async fn chat_completions(
         }), rep.as_ref()))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut text = String::new();
-        let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
-            text.push_str(&d);
-            true
-        })
-        .await;
+        let (n, finish, _matched, reasoning, text) = collect_chat_text(&job, stop_seqs, rx).await;
         guard.disarm();
         if let Some(msg) = take_gen_error(&job) {
             return Ok(gen_error_resp(&msg));
         }
-        let finish = if matched.is_some() { "stop" } else if n >= job.max_new { "length" } else { "stop" };
+        let mut msg = json!({"role": "assistant", "content": text});
+        if !reasoning.is_empty() {
+            msg["reasoning_content"] = Value::String(reasoning);
+        }
         let cached = job.cached_tokens.load(Ordering::Acquire);
         let rep = job.prefix_report.lock().unwrap().clone();
         Ok(full_json_with_prefix(json!({
@@ -2353,7 +3166,7 @@ async fn chat_completions(
             "object": "chat.completion",
             "created": unix_now(),
             "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+            "choices": [{"index": 0, "message": msg,
                          "finish_reason": finish}],
             "usage": {"prompt_tokens": job.prompt_tokens(), "completion_tokens": n,
                       "total_tokens": job.prompt_tokens() + n,
@@ -2384,7 +3197,7 @@ async fn sse_openai(
     let sx_emit = sx.clone();
     let (n, finish, _matched_stop) = drive_openai_chat_stream_inner(
         &job.tok,
-        job.is_qwen4,
+        job.split_reasoning,
         job.qwen4_thinking_open,
         job.is_inkling,
         job.inkling_thinking_open,
@@ -2465,6 +3278,12 @@ async fn responses_openai(
     body: &Bytes,
     session_hdr: Option<&str>,
 ) -> anyhow::Result<Response<Body>> {
+    if ctx.decision_only {
+        return Ok(err_resp(
+            "this model is a decision-only model; use /v1/decisions or /v1/systemone",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -2548,7 +3367,7 @@ async fn responses_openai(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -2585,7 +3404,7 @@ async fn responses_openai(
         };
         let (n, _finish, matched_stop) = drive_openai_chat_stream_inner(
             &job.tok,
-            job.is_qwen4,
+            job.split_reasoning,
             job.qwen4_thinking_open,
             job.is_inkling,
             job.inkling_thinking_open,
@@ -2719,7 +3538,7 @@ async fn sse_responses(
 
     let (n, _finish, matched_stop) = drive_openai_chat_stream_inner(
         &job.tok,
-        job.is_qwen4,
+        job.split_reasoning,
         job.qwen4_thinking_open,
         job.is_inkling,
         job.inkling_thinking_open,
@@ -2884,12 +3703,18 @@ async fn messages(
     body: &Bytes,
     session_hdr: Option<&str>,
 ) -> anyhow::Result<Response<Body>> {
+    if ctx.decision_only {
+        return Ok(err_resp(
+            "this model is a decision-only model; use /v1/decisions or /v1/systemone",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
     let max_new = match v.get("max_tokens").and_then(|m| m.as_u64()) {
-        Some(m) => m as usize,
+        Some(m) => clamp_max_tokens(m, ctx.max_model_len),
         None => return Ok(err_resp("max_tokens required", StatusCode::BAD_REQUEST)),
     };
     let system = match parse_anthropic_system(v.get("system")) {
@@ -2953,53 +3778,56 @@ async fn messages(
             sse_anthropic(j, rx, stop_seqs, &sx, &id2, &model2).await;
         });
         Ok(resp)
-    } else if job.is_qwen4 || job.is_inkling {
+    } else if job.is_qwen4 || job.is_inkling || job.is_mistral {
+        use crate::inkling_chat::{InklingPhase, InklingStep};
+        use crate::mistral_chat::{MistralPhase, MistralStep};
         let mut guard = CancelOnDrop::new(job.cancel.clone());
+        let mut phase = job.is_qwen4.then(|| ChatPhase::new(&job.tok, job.qwen4_thinking_open));
+        let mut ip = job.is_inkling.then(|| InklingPhase::new(&job.tok, job.inkling_thinking_open));
+        let mut mp = job.is_mistral.then(|| MistralPhase::new(&job.tok, false));
+        let mut c_dec = Utf8Decoder::new();
+        let mut matcher = StopMatcher::new(stop_seqs.clone());
         let mut ids: Vec<u32> = Vec::new();
         let mut matched_seq: Option<String> = None;
-        if job.is_qwen4 {
-            let mut phase = Qwen4Phase::new(&job.tok, job.qwen4_thinking_open);
-            let mut c_dec = Utf8Decoder::new();
-            let mut matcher = StopMatcher::new(stop_seqs.clone());
-            while let Some(t) = rx.recv().await {
-                ids.push(t);
-                if matches!(phase.step(t), Qwen4Action::Content) && !matcher.is_empty() {
-                    if let Some(d) = c_dec.push_token(&job.tok, t) {
-                        if let StopStep::Matched { stop, .. } = matcher.push(&d) {
-                            matched_seq = Some(stop);
-                            break;
-                        }
+        while let Some(t) = rx.recv().await {
+            ids.push(t);
+            let (in_content, at_end) = if let Some(ref mut p) = phase {
+                match p.step(t) {
+                    ChatAction::Content => (true, false),
+                    _ => (false, false),
+                }
+            } else if let Some(ref mut ik) = ip {
+                match ik.step(t) {
+                    InklingStep::Done => break,
+                    InklingStep::Content => (true, false),
+                    InklingStep::ContentEnd => (false, true),
+                    _ => (false, false),
+                }
+            } else if let Some(ref mut mk) = mp {
+                match mk.step(t) {
+                    MistralStep::Done => break,
+                    MistralStep::Content => (true, false),
+                    _ => (false, false),
+                }
+            } else {
+                (false, false)
+            };
+            if in_content && !matcher.is_empty() {
+                if let Some(d) = c_dec.push_token(&job.tok, t) {
+                    if let StopStep::Matched { stop, .. } = matcher.push(&d) {
+                        matched_seq = Some(stop);
+                        break;
                     }
                 }
             }
-        } else {
-            use crate::inkling_chat::InklingStep;
-            let mut phase =
-                crate::inkling_chat::InklingPhase::new(&job.tok, job.inkling_thinking_open);
-            let mut c_dec = Utf8Decoder::new();
-            let mut matcher = StopMatcher::new(stop_seqs.clone());
-            while let Some(t) = rx.recv().await {
-                ids.push(t);
-                match phase.step(t) {
-                    InklingStep::Content => {
-                        if let Some(d) = c_dec.push_token(&job.tok, t) {
-                            if let StopStep::Matched { stop, .. } = matcher.push(&d) {
-                                matched_seq = Some(stop);
-                                break;
-                            }
-                        }
+            if at_end {
+                if let Some(d) = c_dec.flush() {
+                    if let StopStep::Matched { stop, .. } = matcher.push(&d) {
+                        matched_seq = Some(stop);
+                        break;
                     }
-                    InklingStep::ContentEnd => {
-                        if let Some(d) = c_dec.flush() {
-                            if let StopStep::Matched { stop, .. } = matcher.push(&d) {
-                                matched_seq = Some(stop);
-                                break;
-                            }
-                        }
-                        let _ = matcher.finish();
-                    }
-                    _ => {}
                 }
+                let _ = matcher.finish();
             }
         }
         guard.disarm();
@@ -3008,6 +3836,9 @@ async fn messages(
         }
         let (reasoning_content, mut content, tool_calls) = if job.is_qwen4 {
             let p = crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+            (p.reasoning_content, p.content, p.tool_calls)
+        } else if job.is_mistral {
+            let p = crate::mistral_chat::parse_mistral_generated_ids(&job.tok, &ids, false);
             (p.reasoning_content, p.content, p.tool_calls)
         } else {
             let p = crate::inkling_chat::parse_inkling_generated_ids(&job.tok, &ids, job.inkling_thinking_open);
@@ -3072,21 +3903,20 @@ async fn messages(
         }), rep.as_ref()))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let mut text = String::new();
-        let (n, matched) = drive_text_stream(&job.tok, stop_seqs, rx, &mut |d| {
-            text.push_str(&d);
-            true
-        })
+        let parsed = collect_anthropic_text_message(
+            &job.tok,
+            job.split_reasoning,
+            job.qwen4_thinking_open,
+            job.max_new,
+            stop_seqs,
+            rx,
+        )
         .await;
         guard.disarm();
         if let Some(msg) = take_gen_error(&job) {
             return Ok(gen_error_resp(&msg));
         }
-        let (stop_reason, stop_seq_val) = match matched {
-            Some(s) => ("stop_sequence", Value::String(s)),
-            None if n >= job.max_new => ("max_tokens", Value::Null),
-            None => ("end_turn", Value::Null),
-        };
+        let n = parsed["output_tokens"].as_u64().unwrap_or(0);
         let cached = job.cached_tokens.load(Ordering::Acquire);
         let rep = job.prefix_report.lock().unwrap().clone();
         Ok(full_json_with_prefix(json!({
@@ -3094,9 +3924,9 @@ async fn messages(
             "type": "message",
             "role": "assistant",
             "model": model,
-            "content": [{"type": "text", "text": text}],
-            "stop_reason": stop_reason,
-            "stop_sequence": stop_seq_val,
+            "content": parsed["content"],
+            "stop_reason": parsed["stop_reason"],
+            "stop_sequence": parsed["stop_sequence"],
             "usage": {
                 "input_tokens": job.prompt_tokens().saturating_sub(cached),
                 "cache_read_input_tokens": cached,
@@ -3137,14 +3967,14 @@ async fn sse_anthropic(
         return;
     }
 
-    if job.is_qwen4 || job.is_inkling {
+    if job.split_reasoning || job.is_inkling || job.is_mistral || job.is_glimmer_recipient {
         // Track current open Anthropic block: 0 = none, 1 = thinking, 2 = text
         let mut cur_kind: u8 = 0;
         let mut next_idx: usize = 0;
         let sx_emit = sx.clone();
         let (n, finish, matched_stop) = drive_openai_chat_stream_inner(
             &job.tok,
-            job.is_qwen4,
+            job.split_reasoning,
             job.qwen4_thinking_open,
             job.is_inkling,
             job.inkling_thinking_open,
@@ -3342,8 +4172,12 @@ fn decision_err_resp(e: DecisionErr) -> Response<Body> {
         .unwrap()
 }
 
-async fn decisions_openai(ctx: Arc<SrvCtx>, body: &[u8]) -> anyhow::Result<Response<Body>> {
-    let parsed = match parse_openai_decision(body) {
+async fn decisions_openai(
+    ctx: Arc<SrvCtx>,
+    danger_zone_images: bool,
+    body: &[u8],
+) -> anyhow::Result<Response<Body>> {
+    let parsed = match parse_openai_decision_gated(body, danger_zone_images) {
         Ok(p) => p,
         Err(e) => return Ok(decision_err_resp(e)),
     };
@@ -3487,19 +4321,25 @@ mod tests {
     #[test]
     fn generic_qwen_pre_gen_end_excludes_the_think_scaffold() {
         let tok = test_tokenizer("qwen35");
-        let scaffold_ids = tok.encode("<think>\n</think>\n\n").unwrap();
-        assert!(!scaffold_ids.is_empty());
-
         let raw = json!({"messages": [{"role": "user", "content": "hi"}]});
+
+        // Reasoning off: the Qwen3.5/3.6 template appends the whole empty `<think>` pair.
+        let off_scaffold = tok.encode("<think>\n\n</think>\n\n").unwrap();
+        assert!(!off_scaffold.is_empty());
         let off = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], Some("none"), &gen_req(None), vec![], Some(&raw))
             .unwrap();
         let p = off.prompt_hints.pre_gen_end.expect("scaffold boundary must be hinted");
-        assert_eq!(p, off.ids.len() - scaffold_ids.len());
-        assert_eq!(off.ids[p..], scaffold_ids[..]);
+        assert_eq!(p, off.ids.len() - off_scaffold.len());
+        assert_eq!(off.ids[p..], off_scaffold[..]);
 
+        // Reasoning on: the template opens `<think>\n` for the turn to fill, and no history
+        // assistant turn echoes it either, so it is the same boundary.
+        let on_scaffold = tok.encode("<think>\n").unwrap();
         let hi = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], Some("high"), &gen_req(None), vec![], Some(&raw))
             .unwrap();
-        assert_eq!(hi.prompt_hints.pre_gen_end, None);
+        let p_hi = hi.prompt_hints.pre_gen_end.expect("open think scaffold must be hinted");
+        assert_eq!(p_hi, hi.ids.len() - on_scaffold.len());
+        assert_eq!(hi.ids[p_hi..], on_scaffold[..]);
     }
 
     #[test]
@@ -3859,11 +4699,11 @@ mod tests {
     fn flint_renderer_honors_reasoning_effort() {
         let msgs = vec![("user".to_string(), "hi".to_string())];
         for off in [Some("none"), Some("off"), Some("0"), Some("0.0")] {
-            let rendered = crate::Engine::render_chat_flint(None, &msgs, off);
+            let rendered = crate::Engine::render_chat_flint_effort(None, &msgs, off);
             assert_eq!(rendered, "<|user|>hi<|assistant|><think></think>", "{off:?}");
         }
         for on in [None, Some("high"), Some("low")] {
-            let rendered = crate::Engine::render_chat_flint(None, &msgs, on);
+            let rendered = crate::Engine::render_chat_flint_effort(None, &msgs, on);
             assert_eq!(rendered, "<|user|>hi<|assistant|>", "{on:?}");
         }
     }
@@ -4166,5 +5006,156 @@ mod tests {
             2,
             "one placeholder per counted image: {prompt}"
         );
+    }
+}
+
+#[cfg(test)]
+mod access_log_tests {
+    use super::{
+        access_line, agent_header_from, automatic_shadow_source, caller_name, check_prompt_len,
+        health_body, unhealthy_health_body, UNHEALTHY_MSG,
+    };
+
+    #[test]
+    fn names_the_caller_by_the_configured_header_then_user_agent() {
+        assert_eq!(caller_name(Some("summarizer"), Some("node")), "summarizer");
+        assert_eq!(caller_name(None, Some("curl/8.7")), "curl/8.7");
+        assert_eq!(caller_name(None, None), "-");
+        assert_eq!(access_line(1_700, "/v1/chat/completions", "chat-a"), "lunatic: request 1700 /v1/chat/completions agent=chat-a");
+    }
+
+    #[test]
+    fn a_caller_name_cannot_break_the_line() {
+        assert_eq!(caller_name(Some("a b\nlunatic: request 9 /y agent=z"), None), "a_b_lunatic:_request_9_/y_agent=z");
+        assert_eq!(caller_name(Some("agent\x1b[31mred"), None), "agent_[31mred");
+        assert_eq!(caller_name(Some(&"x".repeat(200)), None).len(), 128);
+    }
+
+    #[test]
+    fn the_caller_header_is_opt_in() {
+        assert_eq!(agent_header_from(None), None);
+        assert_eq!(agent_header_from(Some(" ".into())), None);
+        assert_eq!(agent_header_from(Some("X-Agent".into())), Some("x-agent".into()));
+    }
+
+    #[test]
+    fn automatic_shadow_views_require_multiline_user_text() {
+        let short = vec![("user".into(), "line 1\nline 2".into())];
+        assert!(automatic_shadow_source(&short).is_none());
+        let oneline = vec![("user".into(), "a".repeat(120))];
+        assert!(automatic_shadow_source(&oneline).is_none());
+        let multiline = vec![("user".into(), format!("first line\n{}", "x".repeat(100)))];
+        assert_eq!(automatic_shadow_source(&multiline), Some(multiline[0].1.as_str()));
+        let mut with_reply = multiline;
+        with_reply.push(("assistant".into(), "reply\n".repeat(40)));
+        assert_eq!(automatic_shadow_source(&with_reply), Some(with_reply[0].1.as_str()));
+    }
+
+    #[test]
+    fn health_carries_the_start_time_so_a_restart_is_visible() {
+        let h = health_body("m", false, 1_797_350_000_123);
+        assert_eq!(h["status"], "ok");
+        assert_eq!(h["started_ms"], 1_797_350_000_123u64);
+        let bad = unhealthy_health_body("m", false, 1_797_350_000_123);
+        assert_eq!(bad["status"], "unhealthy");
+        assert_eq!(bad["error"], UNHEALTHY_MSG);
+    }
+
+    #[test]
+    fn prompt_length_guard_rejects_only_over_context() {
+        assert!(check_prompt_len(0, 2048).is_ok());
+        assert!(check_prompt_len(2048, 2048).is_ok());
+        let (st, msg) = check_prompt_len(2049, 2048).unwrap_err();
+        assert_eq!(st, hyper::StatusCode::BAD_REQUEST);
+        assert!(msg.contains("exceeds context window 2048"), "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod shadow_view_tests {
+    use super::build_shadow_views;
+    use std::sync::Mutex;
+
+    /// Serializes the `LUNATIC_SUFFIX` env mutations below; other tests in this binary do not read it.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_suffix<T>(val: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("LUNATIC_SUFFIX").ok();
+        match val {
+            // SAFETY: guarded by `ENV_LOCK`; `build_shadow_views` reads the variable synchronously.
+            Some(v) => unsafe { std::env::set_var("LUNATIC_SUFFIX", v) },
+            None => unsafe { std::env::remove_var("LUNATIC_SUFFIX") },
+        }
+        let out = f();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("LUNATIC_SUFFIX", v) },
+            None => unsafe { std::env::remove_var("LUNATIC_SUFFIX") },
+        }
+        out
+    }
+
+    /// Real byte-level `Tokenizer` (all 256 bytes + Qwen4 specials) built via `from_hf_dir`.
+    fn byte_tokenizer() -> tokenizer::Tokenizer {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), serde_json::json!(b as u32));
+        }
+        let added: Vec<serde_json::Value> = [
+            (256u32, "<|im_start|>"),
+            (257, "<|im_end|>"),
+            (258, "<|endoftext|>"),
+            (259, "<think>"),
+            (260, "</think>"),
+        ]
+        .iter()
+        .map(|(id, content)| serde_json::json!({"id": id, "content": content, "special": true}))
+        .collect();
+        let tok_json = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": added
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+        std::fs::write(dir.path().join("config.json"), serde_json::json!({"model_type": "qwen4"}).to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({"eos_token": "<|im_end|>"}).to_string(),
+        )
+        .unwrap();
+        tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn lunatic_suffix_zero_suppresses_automatic_shadow_views_but_keeps_explicit_prediction() {
+        let tok = byte_tokenizer();
+        let prompt = format!(
+            "def f(x):\n    return x + 1\nfor i in range(4):\n    print(f(i))\n{}",
+            "# padding line so the message clears the 96-byte floor\n".repeat(3)
+        );
+        let msgs = vec![("user".to_string(), prompt)];
+        let pred = "def f(x):\n    return x + 2\n";
+
+        // `LUNATIC_SUFFIX=0`: no prompt-derived (lookup) views at all.
+        let (pred_none, off) = with_suffix(Some("0"), || build_shadow_views(&tok, &msgs, None));
+        assert!(pred_none.is_none());
+        assert!(off.is_empty(), "LUNATIC_SUFFIX=0 must not derive shadow views from the prompt, got {}", off.len());
+
+        // Explicit OpenAI `prediction` is opt-in, so its own escaped view survives the gate.
+        let (pred_tokens, off_pred) = with_suffix(Some("0"), || build_shadow_views(&tok, &msgs, Some(pred)));
+        assert!(pred_tokens.is_some_and(|t| !t.is_empty()), "explicit prediction tokens must still be drafted");
+        assert_eq!(off_pred.len(), 1, "only the explicit-prediction escaped view should remain under LUNATIC_SUFFIX=0");
+
+        // Default: the multiline prompt contributes the JSON-escaped + unified-diff pair again.
+        let (_, on) = with_suffix(None, || build_shadow_views(&tok, &msgs, None));
+        assert_eq!(on.len(), 2, "default build derives 2 automatic views from a multiline prompt");
     }
 }

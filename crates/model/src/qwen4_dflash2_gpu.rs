@@ -257,13 +257,21 @@ struct Df2W {
 }
 
 impl Df2W {
-    fn upload(gpu: &Gpu, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str) -> Result<Self> {
+    fn upload(gpu: &Gpu, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str, glimmer: bool) -> Result<Self> {
         let e = sc.tensor(name).with_context(|| format!("DFlash2 sidecar missing {name}"))?;
         let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
         keep.push(cb);
         let ci = keep.len() - 1;
         let pi = if e.params_len > 0 {
-            let pb = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+            let pb = if glimmer && e.canonical == Canonical::Q4K {
+                #[cfg(target_os = "linux")]
+                let params = crate::glimmer_xe::upload_params(gpu, sc, e)?;
+                #[cfg(not(target_os = "linux"))]
+                let params = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+                params
+            } else {
+                kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?
+            };
             keep.push(pb);
             keep.len() - 1
         } else {
@@ -273,7 +281,9 @@ impl Df2W {
         Ok(Self {
             ci,
             pi,
-            fmt: mm_fmt_df2(e.canonical)?,
+            fmt: if glimmer && e.canonical == Canonical::Q4K && keep[pi].size * 2 == e.params_len {
+                Q4_MM_Q4K_UNIFORM
+            } else { mm_fmt_df2(e.canonical)? },
             k: e.dims[0] as u32,
             rows: e.dims[1] as u32,
         })
@@ -336,6 +346,7 @@ pub struct Qwen4DFlash2Gpu {
     pub cfg: Qwen4DFlash2Config,
     pub max_commit: usize,
     pub sl_len: usize,
+    pub normal_rope: bool,
     _sc: Sidecar,
     pipes: Vec<Pipe>,
     keep: Vec<Buf>,
@@ -378,6 +389,12 @@ impl Qwen4DFlash2Gpu {
         gpu: &Gpu,
         max_commit: usize,
     ) -> Result<Self> {
+        Self::open_impl(draft_path, g_tgt, sc_tgt, gpu, max_commit, false)
+    }
+
+    pub(crate) fn open_impl(
+        draft_path: &Path, g_tgt: &Gguf, sc_tgt: &Sidecar, gpu: &Gpu, max_commit: usize, xe_glimmer: bool,
+    ) -> Result<Self> {
         ensure!(
             gpu.coopmat.supported,
             "Qwen4 DFlash2 GPU engine requires hardware simdgroup_matrix / cooperative matrix support"
@@ -399,7 +416,37 @@ impl Qwen4DFlash2Gpu {
             .or_else(|| sc_tgt.tensor("token_embd.weight"))
             .context("target sidecar missing output.weight")?;
         let full_vocab = lm_ent.rows as usize;
-        let cfg = Qwen4DFlash2Config::from_gguf(&dg, full_vocab)?;
+        let mut cfg = Qwen4DFlash2Config::from_gguf(&dg, full_vocab)?;
+        let flint = g_tgt.meta.get_u32("flint.block_count").is_some();
+        // The official assistant uses split-half RoPE, unlike its target (see glimmer/dflash.metal).
+        let normal_rope = !xe_glimmer && g_tgt.meta.get_str("general.architecture") == Some("muse-glimmer");
+        if xe_glimmer {
+            ensure!(cfg.h == 6656 && cfg.inter == 19968 && cfg.n_layer == 5 && cfg.nh == 32 && cfg.nkv == 8
+                && cfg.hd == 128 && cfg.block_size == 16 && cfg.target_layers == [2, 14, 26, 38, 50]
+                && cfg.mask_token_id == 201818 && cfg.selector_rank == 256 && cfg.selector_top_k == 16
+                && cfg.conv_kernel == 2 && cfg.conv_group_size == 16 && cfg.sliding_window == 2048
+                && full_vocab == 202048 && dg.vocab.tokens == g_tgt.vocab.tokens
+                && dg.meta.get_bool("dflash.attention.causal") == Some(false),
+                "expected a matching Glimmer 1.5 DFlash2 draft and target vocabulary");
+        } else if let Some(bs_ov) = std::env::var("LUNATIC_DFLASH2_BS").ok().and_then(|s| s.parse::<usize>().ok()) {
+            if bs_ov >= 2 && bs_ov <= cfg.block_size {
+                cfg.block_size = bs_ov;
+            }
+        } else if normal_rope && gpu.coop_mat_i8_rdna3 && cfg.block_size > 8 {
+            // On AMD RDNA 3/3.5 UMA, block_size=8 matches Meta's native-int4 `dflash_n_draft=7`
+            // (cuts propose from 34.6ms -> 27.6ms AND raises acceptance by avoiding noisy tail positions).
+            cfg.block_size = 8;
+        }
+        let kv_commit_flags = 1u32 | if normal_rope { 2u32 } else { 0u32 };
+        let noncausal = dg.meta.get_bool("dflash.attention.causal") == Some(false);
+        if flint {
+            ensure!(cfg.h == 2048 && cfg.inter == 6144 && cfg.n_layer == 5 && cfg.nh == 32 && cfg.nkv == 8
+                && cfg.hd == 128 && cfg.block_size == 8 && cfg.target_layers == [6, 16, 27, 37, 47]
+                && cfg.mask_token_id == 150019 && cfg.selector_rank == 256 && cfg.selector_top_k == 16
+                && cfg.conv_kernel == 2 && cfg.conv_group_size == 16 && cfg.sliding_window == 2048
+                && full_vocab == 150144 && dg.vocab.tokens == g_tgt.vocab.tokens,
+                "expected a matching Flint-DFlash2 draft and target vocabulary");
+        }
         let h = cfg.h;
         let inter = cfg.inter;
         let nh = cfg.nh;
@@ -428,7 +475,8 @@ impl Qwen4DFlash2Gpu {
         };
 
         // Upload DFlash2 weights
-        let w_fc = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, "fc.weight")?;
+        let upload = |keep: &mut Vec<Buf>, name: &str| Df2W::upload(gpu, &dsc, keep, i_dummy, name, xe_glimmer);
+        let w_fc = upload(&mut keep, "fc.weight")?;
         let enc_norm_name = if dg.tensors.iter().any(|t| t.name == "enc.output_norm.weight") {
             "enc.output_norm.weight"
         } else {
@@ -436,7 +484,7 @@ impl Qwen4DFlash2Gpu {
         };
         let i_enc_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, enc_norm_name)?)?;
         let i_out_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, "output_norm.weight")?)?;
-        let w_sel_h = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, "selector_hidden.weight")?;
+        let w_sel_h = upload(&mut keep, "selector_hidden.weight")?;
 
         struct LayerW {
             i_attn_norm: usize,
@@ -461,11 +509,11 @@ impl Qwen4DFlash2Gpu {
             let i_attn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("attn_norm.weight"))?)?;
             let i_ffn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("ffn_norm.weight"))?)?;
             let i_attn_conv_base = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("attn_conv_base"))?)?;
-            let w_attn_conv_proj = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_conv_proj.weight"))?;
-            let w_q = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_q.weight"))?;
-            let w_k = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_k.weight"))?;
-            let w_v = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_v.weight"))?;
-            let w_out = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("attn_output.weight"))?;
+            let w_attn_conv_proj = upload(&mut keep, &p("attn_conv_proj.weight"))?;
+            let w_q = upload(&mut keep, &p("attn_q.weight"))?;
+            let w_k = upload(&mut keep, &p("attn_k.weight"))?;
+            let w_v = upload(&mut keep, &p("attn_v.weight"))?;
+            let w_out = upload(&mut keep, &p("attn_output.weight"))?;
             let qn = dequant_gguf_f32(&dg, &p("attn_q_norm.weight"))?;
             let kn = dequant_gguf_f32(&dg, &p("attn_k_norm.weight"))?;
             let mut qkn = qn;
@@ -473,10 +521,10 @@ impl Qwen4DFlash2Gpu {
             let i_qk_norms = upload_f32(&mut keep, gpu, &qkn)?;
             let i_k_norm = upload_f32(&mut keep, gpu, &kn)?;
             let i_ffn_conv_base = upload_f32(&mut keep, gpu, &dequant_gguf_f32(&dg, &p("ffn_conv_base"))?)?;
-            let w_ffn_conv_proj = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_conv_proj.weight"))?;
-            let w_gate = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_gate.weight"))?;
-            let w_up = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_up.weight"))?;
-            let w_down = Df2W::upload(gpu, &dsc, &mut keep, i_dummy, &p("ffn_down.weight"))?;
+            let w_ffn_conv_proj = upload(&mut keep, &p("ffn_conv_proj.weight"))?;
+            let w_gate = upload(&mut keep, &p("ffn_gate.weight"))?;
+            let w_up = upload(&mut keep, &p("ffn_up.weight"))?;
+            let w_down = upload(&mut keep, &p("ffn_down.weight"))?;
             lws.push(LayerW {
                 i_attn_norm,
                 i_ffn_norm,
@@ -510,6 +558,11 @@ impl Qwen4DFlash2Gpu {
         let codes_row = (lm_ent.codes_len / lm_ent.rows) as usize;
         let params_row = (lm_ent.params_len / lm_ent.rows) as usize;
         let lm_fmt = mm_fmt_df2(lm_ent.canonical)?;
+        // NVFP4 uses the auxiliary binding for the target's global scale, not the IQ lookup table.
+        let lm_aux = if flint && lm_ent.canonical == Canonical::Nvfp4 {
+            let scale = crate::flint::read_weight_scale_scalar(g_tgt, "output.weight")?;
+            upload_f32(&mut keep, gpu, &[scale])?
+        } else { i_tab };
         let can_sl = req_sl >= 4096 && req_sl + 1024 < full_vocab && (codes_row & 3) == 0 && (params_row & 3) == 0;
 
         let (sl_len, i_lm_codes, i_lm_params, i_sl_ids, shortlist) = if can_sl {
@@ -662,6 +715,9 @@ impl Qwen4DFlash2Gpu {
         let i_blk_gate = alloc_f32(&mut keep, gpu, bs * inter)?;
         let i_blk_up = alloc_f32(&mut keep, gpu, bs * inter)?;
         let i_blk_mid_f16 = alloc_bytes(&mut keep, gpu, (bs * inter * 2) as u64)?;
+        let max_blk_k = h.max(inter).max(q_dim).max(n_taps * h);
+        let i_blk_q8 = alloc_bytes(&mut keep, gpu, (bs * max_blk_k) as u64)?;
+        let i_blk_sa = alloc_f32(&mut keep, gpu, bs * (max_blk_k / 32) * 2)?;
         let i_logits = alloc_f32(&mut keep, gpu, bs * sl_len)?;
         let i_sel_h_out = alloc_f32(&mut keep, gpu, bs * rank)?;
         let i_top_vals = alloc_f32(&mut keep, gpu, steps * top_k)?;
@@ -725,29 +781,107 @@ impl Qwen4DFlash2Gpu {
             });
         }
 
-        // Pre-record `cmd_commit_small` for `n = 1..=8` (reads `start_pos` from `i_commit_frame[0]`)!
+        // Pre-record `cmd_commit_small` for `n = 1..=bs` (reads `start_pos` from `i_commit_frame[0]`)!
+        let kq_layout_c = |fmt: u32| -> Option<(u32, u32, u32)> {
+            match fmt {
+                Q4_MM_Q2K => Some((3, 64, 20)),
+                Q4_MM_Q3K => Some((4, 96, 14)),
+                Q4_MM_Q4K => Some((5, 128, 16)),
+                Q4_MM_Q5K => Some((6, 160, 16)),
+                Q4_MM_Q6K => Some((7, 192, 18)),
+                _ => None,
+            }
+        };
         let mut cmd_commit_small = Vec::with_capacity(bs + 1);
         cmd_commit_small.push(None);
         for n in 1..=bs {
             let n32 = n as u32;
             let mut pushes: Vec<Vec<u8>> = Vec::new();
             let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::new();
-            let pc_fc = PcQ4Mm { m: w_fc.rows, n: n32, k: w_fc.k, split_k: 1, hc: 1 };
-            pushes.push(bytemuck::bytes_of(&pc_fc).to_vec());
-            meta.push((p_fc_sm, w_fc.rows.div_ceil(64), n32.div_ceil(16), 1, false));
+
+            if gpu.coop_mat_i8_rdna3 && kq_layout_c(w_fc.fmt).is_some() && w_fc.k % 256 == 0 {
+                let (kq_fmt, cb, pb) = kq_layout_c(w_fc.fmt).unwrap();
+                let has_asum = u32::from(w_fc.fmt == Q4_MM_Q4K);
+                let pq = push_pipe(
+                    &mut pipes,
+                    pipe_q4_op(gpu, Q4_OP_F16_TO_Q8, 1, &keep[i_taps_f16], &keep[i_blk_q8], &keep[i_blk_sa], d, d, d)?,
+                );
+                pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, w_fc.k, has_asum, 0, 0, 0, 0.0, 0.0));
+                meta.push((pq, w_fc.k / 256, n32, 1, false));
+                let nb = w_fc.k / 256;
+                let bufs = [
+                    &keep[w_fc.ci], &keep[w_fc.pi], &keep[i_blk_q8], &keep[i_blk_sa],
+                    &keep[i_ctx_f32], &keep[i_ctx_f32], &keep[i_ctx_f32], &keep[i_ctx_f32],
+                    &keep[i_ctx_f32], &keep[i_ctx_f32], &keep[i_ctx_f32], &keep[i_ctx_f32],
+                ];
+                let p = push_pipe(
+                    &mut pipes,
+                    gpu.new_pipe_sg(kernels::KQ_SPV, &bufs, 8, 256, &[(0, kq_fmt), (1, cb), (2, pb), (3, n32), (4, 1u32), (5, nb), (7, has_asum)], 32)?,
+                );
+                pushes.push(bytemuck::bytes_of(&kernels::PcL4t { n_rows: w_fc.rows, n_blocks: nb }).to_vec());
+                meta.push((p, w_fc.rows.div_ceil(8), 1, 1, true));
+            } else {
+                let pc_fc = PcQ4Mm { m: w_fc.rows, n: n32, k: w_fc.k, split_k: 1, hc: 1 };
+                pushes.push(bytemuck::bytes_of(&pc_fc).to_vec());
+                meta.push((p_fc_sm, w_fc.rows.div_ceil(64), n32.div_ceil(16), 1, false));
+            }
 
             pushes.push(q4_op_push(PF_OP_RMS_NORM_F16, h as u32, 0, 0, 0, 0, cfg.rms_eps, 0.0));
             meta.push((p_enc_norm, 1, n32, 1, true));
 
-            for cl in &commit_layers {
-                let pc_kv = PcQ4Mm { m: cl.k_rows, n: n32, k: cl.k_k, split_k: 1, hc: 1 };
-                pushes.push(bytemuck::bytes_of(&pc_kv).to_vec());
-                meta.push((cl.p_k_sm, cl.k_rows.div_ceil(64), n32.div_ceil(16), 1, true));
-                pushes.push(bytemuck::bytes_of(&pc_kv).to_vec());
-                meta.push((cl.p_v_sm, cl.k_rows.div_ceil(64), n32.div_ceil(16), 1, false));
+            let use_kq_kv = gpu.coop_mat_i8_rdna3
+                && !lws.is_empty()
+                && kq_layout_c(lws[0].w_k.fmt).is_some()
+                && lws[0].w_k.k % 256 == 0;
+            if use_kq_kv {
+                let has_asum = u32::from(lws[0].w_k.fmt == Q4_MM_Q4K);
+                let pq = push_pipe(
+                    &mut pipes,
+                    pipe_q4_op(gpu, Q4_OP_F16_TO_Q8, 1, &keep[i_ctx_f16], &keep[i_blk_q8], &keep[i_blk_sa], d, d, d)?,
+                );
+                pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, h as u32, has_asum, 0, 0, 0, 0.0, 0.0));
+                meta.push((pq, (h / 256) as u32, n32, 1, true));
+            }
+
+            for (il, cl) in commit_layers.iter().enumerate() {
+                if use_kq_kv {
+                    let lw = &lws[il];
+                    let (kq_fmt, cb, pb) = kq_layout_c(lw.w_k.fmt).unwrap();
+                    let has_asum = u32::from(lw.w_k.fmt == Q4_MM_Q4K);
+                    let nb = lw.w_k.k / 256;
+                    let bufs_k = [
+                        &keep[lw.w_k.ci], &keep[lw.w_k.pi], &keep[i_blk_q8], &keep[i_blk_sa],
+                        &keep[i_ctx_k], &keep[i_ctx_k], &keep[i_ctx_k], &keep[i_ctx_k],
+                        &keep[i_ctx_k], &keep[i_ctx_k], &keep[i_ctx_k], &keep[i_ctx_k],
+                    ];
+                    let pk = push_pipe(
+                        &mut pipes,
+                        gpu.new_pipe_sg(kernels::KQ_SPV, &bufs_k, 8, 256, &[(0, kq_fmt), (1, cb), (2, pb), (3, n32), (4, 1u32), (5, nb), (7, has_asum)], 32)?,
+                    );
+                    let bufs_v = [
+                        &keep[lw.w_v.ci], &keep[lw.w_v.pi], &keep[i_blk_q8], &keep[i_blk_sa],
+                        &keep[i_ctx_v], &keep[i_ctx_v], &keep[i_ctx_v], &keep[i_ctx_v],
+                        &keep[i_ctx_v], &keep[i_ctx_v], &keep[i_ctx_v], &keep[i_ctx_v],
+                    ];
+                    let pv = push_pipe(
+                        &mut pipes,
+                        gpu.new_pipe_sg(kernels::KQ_SPV, &bufs_v, 8, 256, &[(0, kq_fmt), (1, cb), (2, pb), (3, n32), (4, 1u32), (5, nb), (7, has_asum)], 32)?,
+                    );
+                    let pc_kv = bytemuck::bytes_of(&kernels::PcL4t { n_rows: cl.k_rows, n_blocks: nb }).to_vec();
+                    pushes.push(pc_kv.clone());
+                    meta.push((pk, cl.k_rows.div_ceil(8), 1, 1, true));
+                    pushes.push(pc_kv);
+                    meta.push((pv, cl.k_rows.div_ceil(8), 1, 1, false));
+                } else {
+                    let pc_kv = PcQ4Mm { m: cl.k_rows, n: n32, k: cl.k_k, split_k: 1, hc: 1 };
+                    pushes.push(bytemuck::bytes_of(&pc_kv).to_vec());
+                    meta.push((cl.p_k_sm, cl.k_rows.div_ceil(64), n32.div_ceil(16), 1, true));
+                    pushes.push(bytemuck::bytes_of(&pc_kv).to_vec());
+                    meta.push((cl.p_v_sm, cl.k_rows.div_ceil(64), n32.div_ceil(16), 1, false));
+                }
                 pushes.push(q4_op_push(
                     Q4_OP_DF2_KV_COMMIT,
-                    1,
+                    kv_commit_flags,
                     nkv as u32,
                     hd as u32,
                     win as u32,
@@ -773,14 +907,102 @@ impl Qwen4DFlash2Gpu {
             let bm_prop = if cfg!(target_os = "macos") { 32u32 } else { 64u32 };
             let bs32 = bs as u32;
 
-            let add_mm8 = |pipes: &mut Vec<Pipe>,
-                           pushes: &mut Vec<Vec<u8>>,
-                           meta: &mut Vec<(usize, u32, u32, u32, bool)>,
-                           w: &Df2W,
-                           x_idx: usize,
-                           y_idx: usize,
-                           bar: bool|
+            let mut last_q8_src: Option<(usize, u32)> = None;
+            let kq_layout = |fmt: u32| -> Option<(u32, u32, u32)> {
+                match fmt {
+                    Q4_MM_Q2K => Some((3, 64, 20)),
+                    Q4_MM_Q3K => Some((4, 96, 14)),
+                    Q4_MM_Q4K => Some((5, 128, 16)),
+                    Q4_MM_Q5K => Some((6, 160, 16)),
+                    Q4_MM_Q6K => Some((7, 192, 18)),
+                    _ => None,
+                }
+            };
+
+            let mut add_mm8 = |pipes: &mut Vec<Pipe>,
+                               pushes: &mut Vec<Vec<u8>>,
+                               meta: &mut Vec<(usize, u32, u32, u32, bool)>,
+                               w: &Df2W,
+                               x_idx: usize,
+                               y_idx: usize,
+                               bar: bool|
              -> Result<()> {
+                // On AMD RDNA 3 / 3.5, coalesced Wave32 dp4a `gemv_kq` (M=bs, CONTIG=1) is 3-4x faster
+                // than FP16 `qwen4_mm_wmma` for K-quant (Q4_K etc.) weights!
+                if gpu.coop_mat_i8_rdna3 {
+                    if let Some((kq_fmt, cb, pb)) = kq_layout(w.fmt) {
+                        if w.k % 256 == 0 {
+                            let has_asum = u32::from(w.fmt == Q4_MM_Q4K);
+                            let need_q8 = bar || last_q8_src != Some((x_idx, w.k));
+                            let mm_bar = if need_q8 {
+                                let pq = push_pipe(
+                                    pipes,
+                                    pipe_q4_op(
+                                        gpu,
+                                        Q4_OP_F16_TO_Q8,
+                                        1,
+                                        &keep[x_idx],
+                                        &keep[i_blk_q8],
+                                        &keep[i_blk_sa],
+                                        &keep[i_dummy],
+                                        &keep[i_dummy],
+                                        &keep[i_dummy],
+                                    )?,
+                                );
+                                pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, w.k, has_asum, 0, 0, 0, 0.0, 0.0));
+                                meta.push((pq, w.k / 256, bs32, 1, bar));
+                                last_q8_src = Some((x_idx, w.k));
+                                true
+                            } else {
+                                false
+                            };
+                            let nb = w.k / 256;
+                            let nr = if has_asum == 1 && bs32 <= 8 && w.rows >= 1024 { 2u32 } else { 1u32 };
+                            let bufs = [
+                                &keep[w.ci], &keep[w.pi], &keep[i_blk_q8], &keep[i_blk_sa],
+                                &keep[y_idx], &keep[y_idx], &keep[y_idx], &keep[y_idx],
+                                &keep[y_idx], &keep[y_idx], &keep[y_idx], &keep[y_idx],
+                            ];
+                            let p = push_pipe(
+                                pipes,
+                                gpu.new_pipe_sg(
+                                    kernels::KQ_SPV,
+                                    &bufs,
+                                    8,
+                                    256,
+                                    &[(0, kq_fmt), (1, cb), (2, pb), (3, bs32), (4, 1u32), (5, nb), (7, has_asum), (8, nr)],
+                                    32,
+                                )?,
+                            );
+                            let pc = kernels::PcL4t { n_rows: w.rows, n_blocks: nb };
+                            pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                            meta.push((p, w.rows.div_ceil(8 * nr), 1, 1, mm_bar));
+                            return Ok(());
+                        }
+                    }
+                }
+                // On AMD RDNA 3 / 3.5, coalesced Wave32 BF16/F16 GEMV (`Q4_OP_GEMV_BF16`, TWO_ROWS)
+                // is ~3x faster than FP16 `qwen4_mm_wmma` for `conv_proj` & `selector_hidden`!
+                if gpu.coop_mat_i8_rdna3 && (w.fmt == Q4_MM_BF16 || w.fmt == Q4_MM_F16) && w.k % 4 == 0 && bs32 <= 16 {
+                    let is_f16 = u32::from(w.fmt == Q4_MM_F16);
+                    let p = push_pipe(
+                        pipes,
+                        pipe_q4_op(
+                            gpu,
+                            Q4_OP_GEMV_BF16,
+                            bs32,
+                            &keep[w.ci],
+                            &keep[x_idx],
+                            &keep[y_idx],
+                            &keep[i_dummy],
+                            &keep[i_dummy],
+                            &keep[i_dummy],
+                        )?,
+                    );
+                    pushes.push(q4_op_push(Q4_OP_GEMV_BF16, w.rows, w.k, 0, is_f16, 1, 0.0, 0.0));
+                    meta.push((p, w.rows.div_ceil(16), 1, 1, bar));
+                    return Ok(());
+                }
                 let p = push_pipe(
                     pipes,
                     pipe_q4_mm(gpu, w.fmt, true, 0, bm_prop, bn, &keep[w.ci], &keep[w.pi], &keep[x_idx], &keep[y_idx], &keep[i_tab], &keep[i_dummy])?,
@@ -862,19 +1084,20 @@ impl Qwen4DFlash2Gpu {
                     nh as u32,
                     nkv as u32,
                     hd as u32,
-                    0,
-                    0,
+                    normal_rope as u32,
+                    bs32,
                     cfg.rms_eps,
                     cfg.rope_base,
                 ));
                 meta.push((p_ap, (nh + nkv) as u32, bs32, 1, true));
 
+                let split_ring = (flint || xe_glimmer) && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
                 let p_ar = push_pipe(
                     &mut pipes,
                     pipe_q4_op(
                         gpu,
                         Q4_OP_DF2_ATTN_RING,
-                        1,
+                        if split_ring { 8 } else { 1 },
                         &keep[i_blk_q],
                         &keep[k_ring_idxs[il]],
                         &keep[v_ring_idxs[il]],
@@ -890,10 +1113,10 @@ impl Qwen4DFlash2Gpu {
                     hd as u32,
                     win as u32,
                     bs32,
-                    0.0,
+                    if noncausal { 1.0 } else { 0.0 },
                     0.0,
                 ));
-                meta.push((p_ar, nkv as u32, bs32, 1, true));
+                meta.push((p_ar, (if split_ring { nh } else { nkv }) as u32, bs32, 1, true));
 
                 add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_out, i_blk_attn_f16, i_blk_sub_f32, true)?;
                 let p_ac1 = push_pipe(
@@ -1000,26 +1223,69 @@ impl Qwen4DFlash2Gpu {
             }
 
             // 3. Shortlist LM head + selector_hidden in parallel -> TOPK16 on proposal rows `1..bs`!
-            let p_lm = push_pipe(
-                &mut pipes,
-                pipe_q4_mm(
-                    gpu,
-                    lm_fmt,
-                    true,
-                    0,
-                    bm_prop,
-                    bn,
-                    &keep[i_lm_codes],
-                    &keep[i_lm_params],
-                    &keep[i_blk_norm_f16],
-                    &keep[i_logits],
-                    &keep[i_tab],
-                    &keep[i_dummy],
-                )?,
-            );
-            let pc_lm = PcQ4Mm { m: sl_len as u32, n: bs32, k: h as u32, split_k: 1, hc: 1 };
-            pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
-            meta.push((p_lm, (sl_len as u32).div_ceil(bm_prop), bs32.div_ceil(bn), 1, true));
+            // Target `lm_head` (shortlist or full vocab) + `selector_hidden`
+            if gpu.coop_mat_i8_rdna3 && kq_layout(lm_fmt).is_some() && h % 256 == 0 {
+                let (kq_fmt, cb, pb) = kq_layout(lm_fmt).unwrap();
+                let has_asum = u32::from(lm_fmt == Q4_MM_Q4K);
+                let pq = push_pipe(
+                    &mut pipes,
+                    pipe_q4_op(
+                        gpu,
+                        Q4_OP_F16_TO_Q8,
+                        1,
+                        &keep[i_blk_norm_f16],
+                        &keep[i_blk_q8],
+                        &keep[i_blk_sa],
+                        &keep[i_dummy],
+                        &keep[i_dummy],
+                        &keep[i_dummy],
+                    )?,
+                );
+                pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, h as u32, has_asum, 0, 0, 0, 0.0, 0.0));
+                meta.push((pq, (h / 256) as u32, bs32, 1, true));
+                let nb = (h / 256) as u32;
+                let nr = if has_asum == 1 && bs32 <= 8 && sl_len >= 1024 { 2u32 } else { 1u32 };
+                let bufs = [
+                    &keep[i_lm_codes], &keep[i_lm_params], &keep[i_blk_q8], &keep[i_blk_sa],
+                    &keep[i_logits], &keep[i_logits], &keep[i_logits], &keep[i_logits],
+                    &keep[i_logits], &keep[i_logits], &keep[i_logits], &keep[i_logits],
+                ];
+                let p_lm = push_pipe(
+                    &mut pipes,
+                    gpu.new_pipe_sg(
+                        kernels::KQ_SPV,
+                        &bufs,
+                        8,
+                        256,
+                        &[(0, kq_fmt), (1, cb), (2, pb), (3, bs32), (4, 1u32), (5, nb), (7, has_asum), (8, nr)],
+                        32,
+                    )?,
+                );
+                let pc_lm = kernels::PcL4t { n_rows: sl_len as u32, n_blocks: nb };
+                pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
+                meta.push((p_lm, (sl_len as u32).div_ceil(8 * nr), 1, 1, true));
+            } else {
+                let p_lm = push_pipe(
+                    &mut pipes,
+                    pipe_q4_mm(
+                        gpu,
+                        lm_fmt,
+                        true,
+                        0,
+                        bm_prop,
+                        bn,
+                        &keep[i_lm_codes],
+                        &keep[i_lm_params],
+                        &keep[i_blk_norm_f16],
+                        &keep[i_logits],
+                        &keep[lm_aux],
+                        &keep[i_dummy],
+                    )?,
+                );
+                let pc_lm = PcQ4Mm { m: sl_len as u32, n: bs32, k: h as u32, split_k: 1, hc: 1 };
+                pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
+                meta.push((p_lm, (sl_len as u32).div_ceil(bm_prop), bs32.div_ceil(bn), 1, true));
+            }
 
             add_mm8(&mut pipes, &mut pushes, &mut meta, &w_sel_h, i_blk_norm_f16, i_sel_h_out, false)?;
 
@@ -1062,6 +1328,7 @@ impl Qwen4DFlash2Gpu {
             cfg,
             max_commit,
             sl_len,
+            normal_rope,
             _sc: dsc,
             pipes,
             keep,
@@ -1225,9 +1492,10 @@ impl Qwen4DFlash2Gpu {
                 1,
                 false,
             ));
+            let kv_commit_flags = 1u32 | if self.normal_rope { 2u32 } else { 0u32 };
             pushes.push(q4_op_push(
                 Q4_OP_DF2_KV_COMMIT,
-                1,
+                kv_commit_flags,
                 self.cfg.nkv as u32,
                 self.cfg.hd as u32,
                 self.cfg.sliding_window as u32,
@@ -1255,12 +1523,21 @@ impl Qwen4DFlash2Gpu {
         ctx_pos: u32,
         out_block: &mut Vec<u32>,
     ) -> Result<f64> {
+        gpu.write_buf(self.anchor_buf(), bytemuck::cast_slice(anchor_emb_f32))?;
+        self.propose_staged(gpu, anchor_tok, ctx_pos, out_block)
+            .map(|(secs, _)| secs)
+    }
+
+    pub(crate) fn anchor_buf(&self) -> &Buf { &self.keep[self.i_anchor_emb] }
+
+    /// Return GPU seconds and the smallest reranked top-two gap in the first four proposals.
+    pub(crate) fn propose_staged(
+        &mut self, gpu: &Gpu, anchor_tok: u32, ctx_pos: u32, out_block: &mut Vec<u32>,
+    ) -> Result<(f64, f32)> {
         let bs = self.cfg.block_size;
         let steps = bs - 1;
         let rank = self.cfg.selector_rank;
         let top_k = self.cfg.selector_top_k;
-
-        gpu.write_buf(&self.keep[self.i_anchor_emb], bytemuck::cast_slice(anchor_emb_f32))?;
         let frame = [ctx_pos, anchor_tok, 0, 0];
         gpu.write_buf(&self.keep[self.i_propose_frame], bytemuck::cast_slice(&frame))?;
         let secs = gpu.submit_recorded(&self.cmd_propose)?;
@@ -1277,16 +1554,18 @@ impl Qwen4DFlash2Gpu {
         let mut succ_vec = vec![0.0f32; rank];
         let mut q_vec = vec![0.0f32; rank];
         let mut pred_tok = anchor_tok;
+        let mut margin = f32::INFINITY;
 
         for step in 0..steps {
             self.pred_book.decode_row(pred_tok, &mut pred_vec);
-            // `sel_h_out` was computed for all `bs = 8` rows; proposal step `0..steps` corresponds to row `1 + step`!
+            // Row zero is the anchor; proposals start at row one.
             let h_row = &self.sel_h_host[(1 + step) * rank..(2 + step) * rank];
             for r in 0..rank {
                 q_vec[r] = pred_vec[r] * h_row[r];
             }
 
             let mut best_score = f32::NEG_INFINITY;
+            let mut second = f32::NEG_INFINITY;
             let mut best_tok = self.top_ids_host[step * top_k];
             for k in 0..top_k {
                 let cand = self.top_ids_host[step * top_k + k];
@@ -1298,13 +1577,19 @@ impl Qwen4DFlash2Gpu {
                 }
                 let score = unary + dot;
                 if score > best_score {
+                    second = best_score;
                     best_score = score;
                     best_tok = cand;
+                } else if score > second {
+                    second = score;
                 }
+            }
+            if step < 4 {
+                margin = margin.min(best_score - second);
             }
             out_block.push(best_tok);
             pred_tok = best_tok;
         }
-        Ok(secs)
+        Ok((secs, margin))
     }
 }

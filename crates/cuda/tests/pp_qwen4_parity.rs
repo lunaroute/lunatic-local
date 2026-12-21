@@ -178,9 +178,8 @@ fn argmax(v: &[f32]) -> usize {
 
 #[test]
 fn qwen4_pp_kernels_and_topology_unit() {
-    for arch in ["sm_86", "sm_120a"] {
-        let (_, cubins) = cuda::runtime::cubins_for_arch(arch)
-            .unwrap_or_else(|| panic!("missing cubins for {arch}"));
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, cubins) in cuda::CUBIN_TABLES {
         let map: std::collections::HashMap<&str, &[u8]> = cubins.iter().copied().collect();
         for (mod_name, sym) in [
             ("tp_comm", "pp_push_f32"),
@@ -319,6 +318,7 @@ fn qwen38_flash_next_kernels_exact_shapes_parity() -> Result<()> {
             cols: inter,
             q6kp_lo2_off: 0,
             q4kp_lo2_off: 0,
+            nvfp4_rep_sm120: false,
         };
         let x_f32 = gen_f32(m * inter, 999 + inter as u64, 0.5);
         let x_bf16: Vec<u16> = x_f32.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
@@ -624,7 +624,7 @@ fn qwen38_flash_next_pp_tp_end_to_end_parity() -> Result<()> {
     let sc = sidecar::Sidecar::open(&sc_path)?;
 
     // Lower PP DMA threshold so even chunk=64 exercises the Copy-Engine DMA 2-slot ring!
-    std::env::set_var("LUNATIC_PP_DMA_MIN_ELEMS", "16384");
+    unsafe { std::env::set_var("LUNATIC_PP_DMA_MIN_ELEMS", "16384"); }
 
     // 96-token prompt (> 16 * 4 = 64 -> triggers `q4_qsa_prefill_sparse_tc_gqa12` across 2 chunks of 48!)
     let prompt: Vec<u32> = (0..96u32).map(|i| 2 + (i * 7 + 3) % 120).collect();
@@ -670,9 +670,13 @@ fn qwen38_flash_next_pp_tp_end_to_end_parity() -> Result<()> {
     let mut configs: Vec<(usize, usize, PleModePref)> = vec![
         (2, 1, PleModePref::GpuVram),
         (2, 1, PleModePref::CpuPread),
-        (4, 1, PleModePref::GpuVram),
-        (2, 2, PleModePref::GpuVram),
     ];
+    // Integrated Tegra/GB10 (`sm_121a`) exposes 2 hardware compute queues, so simulating >2
+    // mutually spin-waiting GPU ranks on a single integrated GPU aliases odd stages onto one queue.
+    if n_gpus >= 4 || !dev0.is_integrated().unwrap_or(false) {
+        configs.push((4, 1, PleModePref::GpuVram));
+        configs.push((2, 2, PleModePref::GpuVram));
+    }
     if n_gpus >= 6 {
         // Test 6-GPU topology (`PP=3 x TP=2`) on multi-GPU hosts (`infer1` has 7 RTX 3090s)!
         configs.push((3, 2, PleModePref::GpuVram));
@@ -1025,21 +1029,25 @@ fn bench_qwen38_exact_stage_256k_profile() -> Result<()> {
 
     // 1. Short prefill `pp1024` (dense QSA + Q8_0 IMMA32 MoE @ K=320 + 512-exp top-10 router)
     let p1024: Vec<u32> = (0..1024u32).map(|i| 10 + (i * 13) % 240_000).collect();
-    std::env::set_var("LUNATIC_PREFILL_PROFILE", "1");
-    std::env::set_var("LUNATIC_PREFILL_PROFILE_OFF", "0");
+    unsafe {
+        std::env::set_var("LUNATIC_PREFILL_PROFILE", "1");
+        std::env::set_var("LUNATIC_PREFILL_PROFILE_OFF", "0");
+    }
     eng.reset()?;
     let t_pp0 = std::time::Instant::now();
     let _ = eng.prefill(&p1024, false)?;
     eprintln!("[exact-prof pp1024 @pos=0] 4-layer wall={:.2} ms", t_pp0.elapsed().as_secs_f64() * 1e3);
-    std::env::remove_var("LUNATIC_PREFILL_PROFILE");
+    unsafe { std::env::remove_var("LUNATIC_PREFILL_PROFILE"); }
 
     // 2. Decode `m=1` at pos=1024 (warmed + profiled)
-    std::env::set_var("LUNATIC_STAGE_PROFILE", "1");
-    std::env::set_var("LUNATIC_STAGE_PROFILE_POS", "1030");
+    unsafe {
+        std::env::set_var("LUNATIC_STAGE_PROFILE", "1");
+        std::env::set_var("LUNATIC_STAGE_PROFILE_POS", "1030");
+    }
     for i in 0..8usize {
         let _ = eng.step_m1(42 + (i as u32), 1024 + i)?;
     }
-    std::env::remove_var("LUNATIC_STAGE_PROFILE");
+    unsafe { std::env::remove_var("LUNATIC_STAGE_PROFILE"); }
 
     // 3. Steady-state `m=1` graphed wall timing (32 tokens)
     let t_d0 = std::time::Instant::now();
@@ -1064,20 +1072,24 @@ fn bench_qwen38_exact_stage_256k_profile() -> Result<()> {
 
     // Profile 1 chunk of 1024 at pos=131K (`top_k=2048` sparse TC `gqa_rep=12` + 32K-pool indexer!)
     eprintln!("[exact-prof] starting p1024 @pos={}", eng.pos());
-    std::env::set_var("LUNATIC_PREFILL_PROFILE", "1");
-    std::env::set_var("LUNATIC_PREFILL_PROFILE_OFF", "0");
+    unsafe {
+        std::env::set_var("LUNATIC_PREFILL_PROFILE", "1");
+        std::env::set_var("LUNATIC_PREFILL_PROFILE_OFF", "0");
+    }
     let _ = eng.prefill(&p1024, false)?;
-    std::env::remove_var("LUNATIC_PREFILL_PROFILE");
+    unsafe { std::env::remove_var("LUNATIC_PREFILL_PROFILE"); }
 
     // Profile `m=1` decode at pos=132K (sparse QSA `top_k=2048` + 33K-pool indexer!)
     let pos_now = eng.pos();
     eprintln!("[exact-prof] starting step_m1 @pos={pos_now}");
-    std::env::set_var("LUNATIC_STAGE_PROFILE", "1");
-    std::env::set_var("LUNATIC_STAGE_PROFILE_POS", format!("{}", pos_now + 2));
+    unsafe {
+        std::env::set_var("LUNATIC_STAGE_PROFILE", "1");
+        std::env::set_var("LUNATIC_STAGE_PROFILE_POS", format!("{}", pos_now + 2));
+    }
     for i in 0..4usize {
         let _ = eng.step_m1(200 + (i as u32), pos_now + i)?;
     }
-    std::env::remove_var("LUNATIC_STAGE_PROFILE");
+    unsafe { std::env::remove_var("LUNATIC_STAGE_PROFILE"); }
     let t_dl = std::time::Instant::now();
     for i in 0..16usize {
         let _ = eng.step_m1(300 + (i as u32), pos_now + 4 + i)?;
@@ -1090,18 +1102,22 @@ fn bench_qwen38_exact_stage_256k_profile() -> Result<()> {
     let _ = eng.prefill(&p_fill2, false)?;
     eprintln!("[exact-prof pp124928 @132K..257K (4 layers)] {:.2}s ({:.1} tok/s for 4 layers)", t_256k.elapsed().as_secs_f64(), 124_928.0 / t_256k.elapsed().as_secs_f64());
 
-    std::env::set_var("LUNATIC_PREFILL_PROFILE", "1");
-    std::env::set_var("LUNATIC_PREFILL_PROFILE_OFF", "0");
+    unsafe {
+        std::env::set_var("LUNATIC_PREFILL_PROFILE", "1");
+        std::env::set_var("LUNATIC_PREFILL_PROFILE_OFF", "0");
+    }
     let _ = eng.prefill(&p1024, false)?;
-    std::env::remove_var("LUNATIC_PREFILL_PROFILE");
+    unsafe { std::env::remove_var("LUNATIC_PREFILL_PROFILE"); }
 
     let pos_256 = eng.pos();
-    std::env::set_var("LUNATIC_STAGE_PROFILE", "1");
-    std::env::set_var("LUNATIC_STAGE_PROFILE_POS", format!("{}", pos_256 + 2));
+    unsafe {
+        std::env::set_var("LUNATIC_STAGE_PROFILE", "1");
+        std::env::set_var("LUNATIC_STAGE_PROFILE_POS", format!("{}", pos_256 + 2));
+    }
     for i in 0..4usize {
         let _ = eng.step_m1(400 + (i as u32), pos_256 + i)?;
     }
-    std::env::remove_var("LUNATIC_STAGE_PROFILE");
+    unsafe { std::env::remove_var("LUNATIC_STAGE_PROFILE"); }
     let t_d256 = std::time::Instant::now();
     for i in 0..16usize {
         let _ = eng.step_m1(500 + (i as u32), pos_256 + 4 + i)?;

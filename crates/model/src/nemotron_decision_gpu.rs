@@ -1,0 +1,769 @@
+//! GPU forward-pass engine for NVIDIA Nemotron 3.5 Decision 8B (`mistral3` bidirectional Ministral-3).
+//!
+//! Uses quantized `.qsc` sidecar matmuls (`qwen4_mm` with F32 accumulation), YaRN RoPE +
+//! Llama-4 per-position query temperature scaling (`nemotron_decision_ops`), and arbitrary
+//! multi-segment bidirectional FlashAttention-2 (`nemotron_decision_attn`).
+
+use crate::flint::read_weight_scale_scalar;
+use crate::nemotron_decision::{yarn_inv_freqs, DecisionSegment, NemotronDecisionConfig};
+use anyhow::{bail, Context, Result};
+use gguf::Gguf;
+use kernels::nemotron_decision::{
+    attn_br, nd_op_push, pipe_nd_attn, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
+    ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
+};
+use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc, PcQ4Mm};
+use kernels::tables_u32;
+use quant::{dequant_row, Canonical};
+use sidecar::Sidecar;
+use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
+
+fn alloc_bytes(bufs: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
+    let b = gpu.alloc(bytes.max(4))?;
+    bufs.push(b);
+    Ok(bufs.len() - 1)
+}
+
+fn alloc_f32(bufs: &mut Vec<Buf>, gpu: &Gpu, len: usize) -> Result<usize> {
+    alloc_bytes(bufs, gpu, (len.max(1) * 4) as u64)
+}
+
+fn alloc_u32(bufs: &mut Vec<Buf>, gpu: &Gpu, len: usize) -> Result<usize> {
+    alloc_bytes(bufs, gpu, (len.max(1) * 4) as u64)
+}
+
+fn upload_f32(bufs: &mut Vec<Buf>, gpu: &Gpu, data: &[f32]) -> Result<usize> {
+    let idx = alloc_f32(bufs, gpu, data.len())?;
+    if !data.is_empty() {
+        gpu.write_buf(&bufs[idx], bytemuck::cast_slice(data))?;
+    }
+    Ok(idx)
+}
+
+fn dequant_gguf_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = g
+        .tensors
+        .iter()
+        .find(|t| t.name == name)
+        .with_context(|| format!("missing GGUF tensor {name}"))?;
+    let ne: usize = t.dims.iter().product::<u64>() as usize;
+    let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
+    let mut out = vec![0.0f32; ne];
+    dequant_row(canon, g.tensor_bytes(name)?, &mut out);
+    Ok(out)
+}
+
+fn upload_sidecar_tensor(
+    gpu: &Gpu,
+    sc: &Sidecar,
+    keep: &mut Vec<Buf>,
+    i_dummy: usize,
+    name: &str,
+) -> Result<(usize, usize, Canonical, Vec<u64>)> {
+    let e = sc
+        .tensor(name)
+        .with_context(|| format!("missing sidecar tensor {name}"))?;
+    let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
+    keep.push(cb);
+    let ci = keep.len() - 1;
+    let pi = if e.params_len > 0 {
+        let pb = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+        keep.push(pb);
+        keep.len() - 1
+    } else {
+        i_dummy
+    };
+    sc.advise_dontneed(e);
+    Ok((ci, pi, e.canonical, e.dims.clone()))
+}
+
+struct NdDenseW {
+    ci: usize,
+    pi: usize,
+    i_ws: usize,
+    canon: Canonical,
+    k: u32,
+    rows: u32,
+}
+
+impl NdDenseW {
+    fn upload(
+        gpu: &Gpu,
+        g: &Gguf,
+        sc: &Sidecar,
+        keep: &mut Vec<Buf>,
+        i_dummy: usize,
+        name: &str,
+    ) -> Result<Self> {
+        let (ci, pi, canon, dims) = upload_sidecar_tensor(gpu, sc, keep, i_dummy, name)?;
+        let k = dims[0] as u32;
+        let rows = dims.get(1).copied().unwrap_or(1) as u32;
+        let scale = read_weight_scale_scalar(g, name)?;
+        let i_ws = upload_f32(keep, gpu, &[scale])?;
+        Ok(Self { ci, pi, i_ws, canon, k, rows })
+    }
+
+    fn pipe(
+        &self,
+        gpu: &Gpu,
+        keep: &[Buf],
+        i_tab: usize,
+        i_dummy: usize,
+        pipes: &mut Vec<Pipe>,
+        x_buf: &Buf,
+        y_buf: &Buf,
+    ) -> Result<(usize, u32, u32)> {
+        let fmt = canonical_mm_fmt(self.canon);
+        let aux = if self.canon == Canonical::Nvfp4 {
+            &keep[self.i_ws]
+        } else {
+            &keep[i_tab]
+        };
+        let dummy = &keep[i_dummy];
+        // Lock a single consistent (64x64) tile across all batch sizes so Q=1 and Q=N
+        // share identical FP16 accumulation trees (0.000000 JevBench BAT invariance).
+        let (bm, bn) = (64u32, 64u32);
+        let p = pipe_q4_mm_acc(
+            gpu, fmt, true, 0, bm, bn, false, &keep[self.ci], &keep[self.pi], x_buf, y_buf,
+            aux, dummy,
+        )?;
+        pipes.push(p);
+        Ok((pipes.len() - 1, bm, bn))
+    }
+}
+
+struct NdLayerW {
+    i_attn_norm: usize,
+    i_ffn_norm: usize,
+    w_q: NdDenseW,
+    w_k: NdDenseW,
+    w_v: NdDenseW,
+    w_o: NdDenseW,
+    w_gate: NdDenseW,
+    w_up: NdDenseW,
+    w_down: NdDenseW,
+}
+
+enum OpTemplate {
+    Mm {
+        pi: usize,
+        bm: u32,
+        bn: u32,
+        m: u32,
+        k: u32,
+        bar: bool,
+    },
+    Op {
+        pi: usize,
+        push: Vec<u8>,
+        gx: u32,
+        gy_mode: GyMode,
+        bar: bool,
+    },
+    Attn {
+        pi: usize,
+        bar: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum GyMode {
+    Tokens,
+    Readouts,
+}
+
+struct NdWorkspace {
+    cap_n: usize,
+    cap_segs: usize,
+    cap_b: usize,
+    bufs: Vec<Buf>,
+    i_h: usize,
+    i_pos: usize,
+    i_segs: usize,
+    i_ro_pos: usize,
+    i_ro_f32: usize,
+    pipes: Vec<Pipe>,
+    steps: Vec<OpTemplate>,
+    cached_key: Option<(u32, u32, u32, u32)>,
+    cached_cmd: Option<RecordedCmd>,
+}
+
+impl NdWorkspace {
+    fn build(
+        gpu: &Gpu,
+        cfg: &NemotronDecisionConfig,
+        keep: &[Buf],
+        layers: &[NdLayerW],
+        i_dummy: usize,
+        i_tab: usize,
+        i_inv_freq: usize,
+        i_out_norm: usize,
+        yarn_attn_factor: f32,
+        cap_n: usize,
+        cap_segs: usize,
+        cap_b: usize,
+    ) -> Result<Self> {
+        let e = cfg.n_embd as usize;
+        let qd = cfg.q_dim() as usize;
+        let kvd = cfg.kv_dim() as usize;
+        let ff = cfg.n_ff as usize;
+
+        let mut bufs = Vec::with_capacity(20);
+        let i_h = alloc_f32(&mut bufs, gpu, cap_n * e)?;
+        let i_sub = alloc_f32(&mut bufs, gpu, cap_n * e)?;
+        let i_xn = alloc_u32(&mut bufs, gpu, cap_n * (e / 2))?;
+        let i_q32 = alloc_f32(&mut bufs, gpu, cap_n * qd)?;
+        let i_k32 = alloc_f32(&mut bufs, gpu, cap_n * kvd)?;
+        let i_v32 = alloc_f32(&mut bufs, gpu, cap_n * kvd)?;
+        let i_q16 = alloc_u32(&mut bufs, gpu, cap_n * (qd / 2))?;
+        let i_k16 = alloc_u32(&mut bufs, gpu, cap_n * (kvd / 2))?;
+        let i_v16 = alloc_u32(&mut bufs, gpu, cap_n * (kvd / 2))?;
+        let i_attn16 = alloc_u32(&mut bufs, gpu, cap_n * (qd / 2))?;
+        let i_ff0 = alloc_f32(&mut bufs, gpu, cap_n * ff)?;
+        let i_ff1 = alloc_f32(&mut bufs, gpu, cap_n * ff)?;
+        let i_ff16 = alloc_u32(&mut bufs, gpu, cap_n * (ff / 2))?;
+        let i_pos = alloc_u32(&mut bufs, gpu, cap_n)?;
+        let i_segs = alloc_bytes(&mut bufs, gpu, (cap_segs * std::mem::size_of::<DecisionSegment>()) as u64)?;
+        let i_ro_pos = alloc_u32(&mut bufs, gpu, cap_b)?;
+        let i_ro_f16 = alloc_u32(&mut bufs, gpu, cap_b * (e / 2))?;
+        let i_ro_f32 = alloc_f32(&mut bufs, gpu, cap_b * e)?;
+
+        let mut pipes = Vec::with_capacity(layers.len() * 20 + 8);
+        let mut steps = Vec::with_capacity(layers.len() * 14 + 4);
+        let d = &keep[i_dummy];
+        let nh = cfg.n_head;
+        let nkv = cfg.n_kv;
+        let hd = cfg.head_dim;
+        let rope_pairs = cfg.rope_dims / 2;
+
+        // Initial layer 0 RMSNorm
+        {
+            let p = pipe_nd_op(
+                gpu,
+                ND_OP_RMSNORM_F16,
+                &bufs[i_h],
+                &keep[layers[0].i_attn_norm],
+                &bufs[i_xn],
+                d,
+                d,
+                d,
+                d,
+                d,
+            )?;
+            pipes.push(p);
+            steps.push(OpTemplate::Op {
+                pi: pipes.len() - 1,
+                push: nd_op_push(ND_OP_RMSNORM_F16, cfg.n_embd, 0, 0, 0, 0, cfg.rms_eps, 0.0),
+                gx: 1,
+                gy_mode: GyMode::Tokens,
+                bar: false,
+            });
+        }
+
+        let push_mm = |steps: &mut Vec<OpTemplate>,
+                       pipes: &mut Vec<Pipe>,
+                       w: &NdDenseW,
+                       x_buf: &Buf,
+                       y_buf: &Buf,
+                       bar: bool|
+         -> Result<()> {
+            let (pi, bm, bn) = w.pipe(gpu, keep, i_tab, i_dummy, pipes, x_buf, y_buf)?;
+            steps.push(OpTemplate::Mm {
+                pi,
+                bm,
+                bn,
+                m: w.rows,
+                k: w.k,
+                bar,
+            });
+            Ok(())
+        };
+
+        for (il, lyr) in layers.iter().enumerate() {
+            push_mm(&mut steps, &mut pipes, &lyr.w_q, &bufs[i_xn], &bufs[i_q32], true)?;
+            push_mm(&mut steps, &mut pipes, &lyr.w_k, &bufs[i_xn], &bufs[i_k32], false)?;
+            push_mm(&mut steps, &mut pipes, &lyr.w_v, &bufs[i_xn], &bufs[i_v32], false)?;
+
+            {
+                let p = pipe_nd_op(
+                    gpu,
+                    ND_OP_ROPE_QK_F16,
+                    &bufs[i_q32],
+                    &bufs[i_k32],
+                    &bufs[i_v32],
+                    &bufs[i_q16],
+                    &bufs[i_k16],
+                    &bufs[i_v16],
+                    &bufs[i_pos],
+                    &keep[i_inv_freq],
+                )?;
+                pipes.push(p);
+                steps.push(OpTemplate::Op {
+                    pi: pipes.len() - 1,
+                    push: nd_op_push(
+                        ND_OP_ROPE_QK_F16,
+                        nh,
+                        nkv,
+                        hd,
+                        rope_pairs,
+                        cfg.rope_orig_ctx,
+                        cfg.attn_temp_scale,
+                        yarn_attn_factor,
+                    ),
+                    gx: nh + 2 * nkv,
+                    gy_mode: GyMode::Tokens,
+                    bar: true,
+                });
+            }
+
+            {
+                let p = pipe_nd_attn(
+                    gpu,
+                    hd,
+                    &bufs[i_q16],
+                    &bufs[i_k16],
+                    &bufs[i_v16],
+                    &bufs[i_attn16],
+                    &bufs[i_segs],
+                )?;
+                pipes.push(p);
+                steps.push(OpTemplate::Attn {
+                    pi: pipes.len() - 1,
+                    bar: true,
+                });
+            }
+
+            push_mm(&mut steps, &mut pipes, &lyr.w_o, &bufs[i_attn16], &bufs[i_sub], true)?;
+
+            {
+                let p = pipe_nd_op(
+                    gpu,
+                    ND_OP_RES_ADD_RMSNORM_F16,
+                    &bufs[i_h],
+                    &bufs[i_sub],
+                    &keep[lyr.i_ffn_norm],
+                    &bufs[i_xn],
+                    d,
+                    d,
+                    d,
+                    d,
+                )?;
+                pipes.push(p);
+                steps.push(OpTemplate::Op {
+                    pi: pipes.len() - 1,
+                    push: nd_op_push(ND_OP_RES_ADD_RMSNORM_F16, cfg.n_embd, 0, 0, 0, 0, cfg.rms_eps, 0.0),
+                    gx: 1,
+                    gy_mode: GyMode::Tokens,
+                    bar: true,
+                });
+            }
+
+            push_mm(&mut steps, &mut pipes, &lyr.w_gate, &bufs[i_xn], &bufs[i_ff0], true)?;
+            push_mm(&mut steps, &mut pipes, &lyr.w_up, &bufs[i_xn], &bufs[i_ff1], false)?;
+
+            {
+                let p = pipe_nd_op(
+                    gpu,
+                    ND_OP_SWIGLU_F16,
+                    &bufs[i_ff0],
+                    &bufs[i_ff1],
+                    &bufs[i_ff16],
+                    d,
+                    d,
+                    d,
+                    d,
+                    d,
+                )?;
+                pipes.push(p);
+                steps.push(OpTemplate::Op {
+                    pi: pipes.len() - 1,
+                    push: nd_op_push(ND_OP_SWIGLU_F16, cfg.n_ff, 0, 0, 0, 0, 0.0, 0.0),
+                    gx: (cfg.n_ff / 2).div_ceil(256),
+                    gy_mode: GyMode::Tokens,
+                    bar: true,
+                });
+            }
+
+            push_mm(&mut steps, &mut pipes, &lyr.w_down, &bufs[i_ff16], &bufs[i_sub], true)?;
+
+            let next_norm = if il + 1 < layers.len() {
+                &keep[layers[il + 1].i_attn_norm]
+            } else {
+                &keep[i_out_norm]
+            };
+            let p = pipe_nd_op(
+                gpu,
+                ND_OP_RES_ADD_RMSNORM_F16,
+                &bufs[i_h],
+                &bufs[i_sub],
+                next_norm,
+                &bufs[i_xn],
+                d,
+                d,
+                d,
+                d,
+            )?;
+            pipes.push(p);
+            steps.push(OpTemplate::Op {
+                pi: pipes.len() - 1,
+                push: nd_op_push(ND_OP_RES_ADD_RMSNORM_F16, cfg.n_embd, 0, 0, 0, 0, cfg.rms_eps, 0.0),
+                gx: 1,
+                gy_mode: GyMode::Tokens,
+                bar: true,
+            });
+        }
+
+        // Gather & RMSNorm final hidden states at readout positions into `[B, n_embd] f32`.
+        {
+            let p = pipe_nd_op(
+                gpu,
+                ND_OP_GATHER_NORM_F16,
+                &bufs[i_h],
+                &keep[i_out_norm],
+                &bufs[i_ro_pos],
+                &bufs[i_ro_f16],
+                &bufs[i_ro_f32],
+                d,
+                d,
+                d,
+            )?;
+            pipes.push(p);
+            steps.push(OpTemplate::Op {
+                pi: pipes.len() - 1,
+                push: nd_op_push(ND_OP_GATHER_NORM_F16, cfg.n_embd, 0, 0, 0, 0, cfg.rms_eps, 0.0),
+                gx: 1,
+                gy_mode: GyMode::Readouts,
+                bar: true,
+            });
+        }
+
+        Ok(Self {
+            cap_n,
+            cap_segs,
+            cap_b,
+            bufs,
+            i_h,
+            i_pos,
+            i_segs,
+            i_ro_pos,
+            i_ro_f32,
+            pipes,
+            steps,
+            cached_key: None,
+            cached_cmd: None,
+        })
+    }
+
+    fn submit(
+        &mut self,
+        gpu: &Gpu,
+        cfg: &NemotronDecisionConfig,
+        n_tok: u32,
+        max_q_tiles: u32,
+        n_segs: u32,
+        n_ro: u32,
+    ) -> Result<()> {
+        let key = (n_tok, max_q_tiles, n_segs, n_ro);
+        if self.cached_key != Some(key) {
+            let mut pushes = Vec::with_capacity(self.steps.len());
+            let mut meta = Vec::with_capacity(self.steps.len());
+            let attn_scale = 1.0 / (cfg.head_dim as f32).sqrt();
+
+            for st in &self.steps {
+                match st {
+                    OpTemplate::Mm { pi, bm, bn, m, k, bar } => {
+                        let pc = PcQ4Mm {
+                            m: *m,
+                            n: n_tok,
+                            k: *k,
+                            split_k: 1,
+                            hc: 1,
+                        };
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((*pi, m.div_ceil(*bm), n_tok.div_ceil(*bn), 1u32, *bar));
+                    }
+                    OpTemplate::Op {
+                        pi,
+                        push,
+                        gx,
+                        gy_mode,
+                        bar,
+                    } => {
+                        pushes.push(push.clone());
+                        let gy = match gy_mode {
+                            GyMode::Tokens => n_tok,
+                            GyMode::Readouts => n_ro,
+                        };
+                        meta.push((*pi, *gx, gy, 1u32, *bar));
+                    }
+                    OpTemplate::Attn { pi, bar } => {
+                        let pc = PcNdAttn {
+                            n_head: cfg.n_head,
+                            n_kv: cfg.n_kv,
+                            n_segs,
+                            pad: 0,
+                            scale: attn_scale,
+                        };
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((*pi, max_q_tiles.max(1), cfg.n_head, n_segs, *bar));
+                    }
+                }
+            }
+
+            let items: Vec<Item> = meta
+                .iter()
+                .zip(pushes.iter())
+                .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
+                .collect();
+            self.cached_cmd = Some(gpu.record_items(&items)?);
+            self.cached_key = Some(key);
+        }
+
+        let _ = gpu.submit_recorded(self.cached_cmd.as_ref().unwrap())?;
+        Ok(())
+    }
+}
+
+/// GPU inference engine for `Nemotron-3.5-Decision-8B`.
+pub struct NemotronDecisionGpu {
+    pub cfg: NemotronDecisionConfig,
+    keep: Vec<Buf>,
+    layers: Vec<NdLayerW>,
+    i_dummy: usize,
+    i_tab: usize,
+    i_inv_freq: usize,
+    i_out_norm: usize,
+    yarn_attn_factor: f32,
+    emb_bytes: Vec<u8>,
+    emb_canon: Canonical,
+    emb_row_bytes: usize,
+    emb_scale: f32,
+    ws: NdWorkspace,
+}
+
+pub use crate::nemotron_decision::read_decision_output_rows;
+
+impl NemotronDecisionGpu {
+    pub fn new(g: &Gguf, cfg: &NemotronDecisionConfig, sc: &Sidecar, gpu: &Gpu) -> Result<Self> {
+        let mut keep = Vec::with_capacity(cfg.n_layer as usize * 16 + 16);
+        let i_dummy = alloc_bytes(&mut keep, gpu, 64)?;
+        let tab_u32 = tables_u32();
+        let b_tab = gpu.alloc((tab_u32.len() * 4) as u64)?;
+        gpu.write_buf(&b_tab, bytemuck::cast_slice(&tab_u32))?;
+        keep.push(b_tab);
+        let i_tab = keep.len() - 1;
+
+        let (inv_freqs, yarn_attn_factor) = yarn_inv_freqs(cfg);
+        let i_inv_freq = upload_f32(&mut keep, gpu, &inv_freqs)?;
+
+        let out_norm_f32 = dequant_gguf_f32(g, "output_norm.weight")?;
+        let i_out_norm = upload_f32(&mut keep, gpu, &out_norm_f32)?;
+
+        let emb_t = g
+            .tensors
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .context("missing token_embd.weight")?;
+        let emb_canon =
+            Canonical::from_ggml(emb_t.ty.context("unknown token_embd type")?).context("unmapped token_embd type")?;
+        let n_embd = cfg.n_embd as usize;
+        let emb_row_bytes = (n_embd / emb_canon.block_elems() as usize) * emb_canon.block_bytes() as usize;
+        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+        let emb_scale = read_weight_scale_scalar(g, "token_embd.weight")?;
+
+        let mut layers = Vec::with_capacity(cfg.n_layer as usize);
+        for il in 0..cfg.n_layer {
+            let attn_norm = dequant_gguf_f32(g, &format!("blk.{il}.attn_norm.weight"))?;
+            let ffn_norm = dequant_gguf_f32(g, &format!("blk.{il}.ffn_norm.weight"))?;
+            let i_attn_norm = upload_f32(&mut keep, gpu, &attn_norm)?;
+            let i_ffn_norm = upload_f32(&mut keep, gpu, &ffn_norm)?;
+            layers.push(NdLayerW {
+                i_attn_norm,
+                i_ffn_norm,
+                w_q: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.attn_q.weight"))?,
+                w_k: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.attn_k.weight"))?,
+                w_v: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.attn_v.weight"))?,
+                w_o: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.attn_output.weight"))?,
+                w_gate: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.ffn_gate.weight"))?,
+                w_up: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.ffn_up.weight"))?,
+                w_down: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.ffn_down.weight"))?,
+            });
+        }
+
+        let cap_n = if cfg.n_layer <= 4 {
+            256usize
+        } else {
+            (cfg.ctx_len as usize).min(2048).max(64)
+        };
+        let cap_segs = 32usize;
+        let cap_b = 32usize;
+        let ws = NdWorkspace::build(
+            gpu,
+            cfg,
+            &keep,
+            &layers,
+            i_dummy,
+            i_tab,
+            i_inv_freq,
+            i_out_norm,
+            yarn_attn_factor,
+            cap_n,
+            cap_segs,
+            cap_b,
+        )?;
+
+        Ok(Self {
+            cfg: cfg.clone(),
+            keep,
+            layers,
+            i_dummy,
+            i_tab,
+            i_inv_freq,
+            i_out_norm,
+            yarn_attn_factor,
+            emb_bytes,
+            emb_canon,
+            emb_row_bytes,
+            emb_scale,
+            ws,
+        })
+    }
+
+    /// Run bidirectional transformer forward pass on GPU and return RMS-normalized
+    /// hidden states `[readout_positions.len(), n_embd]` in F32.
+    pub fn eval_readout_hidden(
+        &mut self,
+        gpu: &Gpu,
+        input_ids: &[u32],
+        position_ids: &[u32],
+        segments: &[DecisionSegment],
+        readout_positions: &[u32],
+    ) -> Result<Vec<f32>> {
+        let n_tok = input_ids.len();
+        let n_segs = segments.len();
+        let n_ro = readout_positions.len();
+        anyhow::ensure!(n_tok > 0, "input_ids must not be empty");
+        anyhow::ensure!(position_ids.len() == n_tok, "position_ids length mismatch");
+        anyhow::ensure!(n_segs > 0, "segments must not be empty");
+        anyhow::ensure!(n_ro > 0, "readout_positions must not be empty");
+
+        if n_tok > self.ws.cap_n || n_segs > self.ws.cap_segs || n_ro > self.ws.cap_b {
+            let new_n = n_tok.next_power_of_two().max(self.ws.cap_n);
+            let new_segs = n_segs.next_power_of_two().max(self.ws.cap_segs);
+            let new_b = n_ro.next_power_of_two().max(self.ws.cap_b);
+            self.ws = NdWorkspace::build(
+                gpu,
+                &self.cfg,
+                &self.keep,
+                &self.layers,
+                self.i_dummy,
+                self.i_tab,
+                self.i_inv_freq,
+                self.i_out_norm,
+                self.yarn_attn_factor,
+                new_n,
+                new_segs,
+                new_b,
+            )?;
+        }
+
+        let n_embd = self.cfg.n_embd as usize;
+        let mut h_init = vec![0.0f32; n_tok * n_embd];
+        for (i, &tid) in input_ids.iter().enumerate() {
+            let r = tid as usize;
+            if (r + 1) * self.emb_row_bytes > self.emb_bytes.len() {
+                bail!("input_id {tid} out of vocabulary bounds");
+            }
+            let dst = &mut h_init[i * n_embd..(i + 1) * n_embd];
+            dequant_row(
+                self.emb_canon,
+                &self.emb_bytes[r * self.emb_row_bytes..(r + 1) * self.emb_row_bytes],
+                dst,
+            );
+            if self.emb_scale != 1.0 {
+                for v in dst.iter_mut() {
+                    *v *= self.emb_scale;
+                }
+            }
+        }
+
+        gpu.write_buf(&self.ws.bufs[self.ws.i_h], bytemuck::cast_slice(&h_init))?;
+        gpu.write_buf(&self.ws.bufs[self.ws.i_pos], bytemuck::cast_slice(position_ids))?;
+        gpu.write_buf(&self.ws.bufs[self.ws.i_segs], bytemuck::cast_slice(segments))?;
+        gpu.write_buf(&self.ws.bufs[self.ws.i_ro_pos], bytemuck::cast_slice(readout_positions))?;
+
+        let br = attn_br();
+        let max_q_tiles = segments
+            .iter()
+            .map(|s| s.q_end.saturating_sub(s.q_start).div_ceil(br))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
+        self.ws
+            .submit(gpu, &self.cfg, n_tok as u32, max_q_tiles, n_segs as u32, n_ro as u32)?;
+
+        let mut ro_f32 = vec![0.0f32; n_ro * n_embd];
+        gpu.read_buf(&self.ws.bufs[self.ws.i_ro_f32], bytemuck::cast_slice_mut(&mut ro_f32))?;
+        Ok(ro_f32)
+    }
+
+    /// Evaluate logits against a preloaded F32 candidate weight matrix `[n_cand, n_embd]`.
+    pub fn eval_readout_candidate_logits(
+        &mut self,
+        gpu: &Gpu,
+        input_ids: &[u32],
+        position_ids: &[u32],
+        segments: &[DecisionSegment],
+        readout_positions: &[u32],
+        candidate_weights_f32: &[f32],
+        n_cand: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let n_embd = self.cfg.n_embd as usize;
+        anyhow::ensure!(
+            candidate_weights_f32.len() == n_cand * n_embd,
+            "candidate_weights_f32 length mismatch"
+        );
+        let hidden = self.eval_readout_hidden(gpu, input_ids, position_ids, segments, readout_positions)?;
+        let n_ro = readout_positions.len();
+        let mut out = Vec::with_capacity(n_ro);
+        for b in 0..n_ro {
+            let x = &hidden[b * n_embd..(b + 1) * n_embd];
+            let mut logits = Vec::with_capacity(n_cand);
+            for c in 0..n_cand {
+                let w = &candidate_weights_f32[c * n_embd..(c + 1) * n_embd];
+                let mut acc = 0.0f32;
+                for k in 0..n_embd {
+                    acc += x[k] * w[k];
+                }
+                logits.push(acc);
+            }
+            out.push(logits);
+        }
+        Ok(out)
+    }
+
+    /// Full-vocabulary F32 logit evaluation (used by parity tests).
+    pub fn eval_readout_full_logits(
+        &mut self,
+        gpu: &Gpu,
+        g: &Gguf,
+        input_ids: &[u32],
+        position_ids: &[u32],
+        segments: &[DecisionSegment],
+        readout_positions: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let n_vocab = self.cfg.vocab_size as usize;
+        let all_ids: Vec<u32> = (0..n_vocab as u32).collect();
+        let weights = read_decision_output_rows(g, &self.cfg, &all_ids)?;
+        self.eval_readout_candidate_logits(
+            gpu,
+            input_ids,
+            position_ids,
+            segments,
+            readout_positions,
+            &weights,
+            n_vocab,
+        )
+    }
+}

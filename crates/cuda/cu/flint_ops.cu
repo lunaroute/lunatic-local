@@ -59,6 +59,8 @@ struct FlintMoeArgs {
     float2* sw_ds;
     const float* exp_partials;
     const float* sh_down;
+    const float* sh_gate_w;
+    const bf16_t* sh_input;
     void* h_or_bf16;
     const float* next_norm_w;
     bf16_t* next_bf16;
@@ -75,7 +77,7 @@ struct FlintMoeArgs {
 
 static_assert(sizeof(FlintElemArgs) == 80, "FlintElemArgs ABI mismatch");
 static_assert(sizeof(FlintAttnArgs) == 136, "FlintAttnArgs ABI mismatch");
-static_assert(sizeof(FlintMoeArgs) == 168, "FlintMoeArgs ABI mismatch");
+static_assert(sizeof(FlintMoeArgs) == 184, "FlintMoeArgs ABI mismatch");
 
 LF_DEV uint32_t fl_pack_bf16x2(float a, float b) {
     __nv_bfloat162 h2 = __floats2bfloat162_rn(a, b);
@@ -1067,6 +1069,7 @@ LF_KERNEL(fl_router_topk_stage1, FlintMoeArgs) {
                 best_e = oe;
             }
         }
+        best_e = min(best_e, ne - 1);
         if ((best_e & 31) == lane) sv[best_e >> 5] = -1.f;
         if (lane == 0) {
             a.out_ids[(int64_t)m * k_sel + r] = best_e;
@@ -1094,6 +1097,7 @@ LF_KERNEL(fl_router_topk_stage2, FlintMoeArgs) {
     if (ne > 256 || total_pairs <= 0) return;
 
     s_counts[tid] = 0;
+    s_cursor[tid] = 0;
     __syncthreads();
     for (int i = tid; i < total_pairs; i += 256) {
         atomicAdd(&s_counts[a.out_ids[i]], 1);
@@ -1172,37 +1176,36 @@ LF_KERNEL(fl_moe_shexp_combine, FlintMoeArgs) {
     int64_t cbase = (int64_t)m * n;
     int64_t dbase = (int64_t)m * a.top_k * n;
     bool write_bf16 = (a.gating_and_flags & 0x200) != 0;
-
-    if (write_bf16) {
-        uint2* dst2 = (uint2*)(((bf16_t*)a.h_or_bf16) + cbase);
-        const float4* sh4 = a.sh_down ? (const float4*)(a.sh_down + cbase) : nullptr;
-        for (int i4 = tid; i4 < n4; i4 += 256) {
-            float4 acc = sh4 ? __ldg(sh4 + i4) : make_float4(0.f, 0.f, 0.f, 0.f);
-            for (int k = 0; k < a.top_k; ++k) {
-                float4 ep = __ldg(((const float4*)(a.exp_partials + dbase + (int64_t)k * n)) + i4);
-                acc.x += ep.x; acc.y += ep.y; acc.z += ep.z; acc.w += ep.w;
-            }
-            dst2[i4] = make_uint2(fl_pack_bf16x2(acc.x, acc.y), fl_pack_bf16x2(acc.z, acc.w));
+    float gate = 1.f;
+    if (a.sh_gate_w) {
+        float dot = 0.f;
+        for (int i = tid; i < n; i += 256) {
+            dot = fmaf(lf_bf(a.sh_input[cbase + i]), a.sh_gate_w[i], dot);
         }
-        lf_pdl_launch();
-        return;
+        gate = lf_sigmoid(lf_block_sum<8>(dot, sm));
     }
 
-    float4* h4 = (float4*)(((float*)a.h_or_bf16) + cbase);
+    float4* h4 = write_bf16 ? nullptr : (float4*)(((float*)a.h_or_bf16) + cbase);
     const float4* sh4 = a.sh_down ? (const float4*)(a.sh_down + cbase) : nullptr;
     float ss = 0.f;
     for (int i4 = tid; i4 < n4; i4 += 256) {
         float4 acc = sh4 ? __ldg(sh4 + i4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        acc.x *= gate; acc.y *= gate; acc.z *= gate; acc.w *= gate;
         for (int k = 0; k < a.top_k; ++k) {
             float4 ep = __ldg(((const float4*)(a.exp_partials + dbase + (int64_t)k * n)) + i4);
             acc.x += ep.x; acc.y += ep.y; acc.z += ep.z; acc.w += ep.w;
+        }
+        if (write_bf16) {
+            uint2* dst2 = (uint2*)(((bf16_t*)a.h_or_bf16) + cbase);
+            dst2[i4] = make_uint2(fl_pack_bf16x2(acc.x, acc.y), fl_pack_bf16x2(acc.z, acc.w));
+            continue;
         }
         float4 v = h4[i4];
         v.x += acc.x; v.y += acc.y; v.z += acc.z; v.w += acc.w;
         h4[i4] = v;
         ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
     }
-    if (a.next_norm_w != nullptr) {
+    if (!write_bf16 && a.next_norm_w != nullptr) {
         ss = lf_warp_sum(ss);
         if (lane == 0) sm[wid] = ss;
         __syncthreads();

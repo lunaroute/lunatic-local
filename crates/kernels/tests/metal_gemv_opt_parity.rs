@@ -1,0 +1,484 @@
+#![cfg(target_os = "macos")]
+//! Targeted GPU-vs-CPU parity and regression tests for Metal 4 decode/verify GEMV optimizations
+//! and bug fixes (`gemv_l4t` odd `n_blocks`, `gemv_kq` Q6_K K=256 half-warp, `gemv_q8` TWO_ROWS
+//! & ONE_ROW SLM scoping, and `gemv_id_misc` Q4_K/Q5_K/IQ4_XS/IQ4_NL M=1..8).
+
+use kernels::inkling::*;
+use kernels::qwen4::pipe_q8_m_opt_rows;
+use kernels::{PcL4t, L4T_SPV};
+use quant::{gemv_ref, quantize_acts, segments, Canonical, STREAM_CODES, STREAM_PARAMS};
+use vk::{Buf, Gpu, Item};
+
+fn try_gpu() -> Option<Gpu> {
+    if std::env::var_os("LUNATIC_FORCE_NO_GPU").is_some() {
+        return None;
+    }
+    match Gpu::new() {
+        Ok(g) => Some(g),
+        Err(e) => {
+            if std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1") {
+                panic!("LUNATIC_REQUIRE_GPU=1 but Gpu::new failed: {e}");
+            }
+            eprintln!("skipping Metal parity test: {e}");
+            None
+        }
+    }
+}
+
+fn buf_bytes(gpu: &Gpu, data: &[u8]) -> Buf {
+    let aligned = data.len().max(4).next_multiple_of(4);
+    let b = gpu.alloc(aligned as u64).unwrap();
+    let mut padded = data.to_vec();
+    padded.resize(aligned, 0);
+    gpu.write_buf(&b, &padded).unwrap();
+    b
+}
+
+fn buf_f32(gpu: &Gpu, data: &[f32]) -> Buf {
+    let b = gpu.alloc((data.len().max(1) * 4) as u64).unwrap();
+    if !data.is_empty() {
+        gpu.write_buf(&b, bytemuck::cast_slice(data)).unwrap();
+    }
+    b
+}
+
+fn buf_u32(gpu: &Gpu, data: &[u32]) -> Buf {
+    let b = gpu.alloc((data.len().max(1) * 4) as u64).unwrap();
+    if !data.is_empty() {
+        gpu.write_buf(&b, bytemuck::cast_slice(data)).unwrap();
+    }
+    b
+}
+
+fn read_f32(gpu: &Gpu, b: &Buf, n: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; n];
+    gpu.read_buf(b, bytemuck::cast_slice_mut(&mut v)).unwrap();
+    v
+}
+
+fn det_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed;
+    let mut out = vec![0u8; len];
+    for b in &mut out {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = (x >> 32) as u8;
+    }
+    out
+}
+
+fn sanitize_halves(raw: &mut [u8]) {
+    for i in (0..raw.len().saturating_sub(1)).step_by(2) {
+        raw[i + 1] = (raw[i + 1] & 0x83) | (6 << 2);
+    }
+}
+
+fn split_streams(c: Canonical, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let bb = c.block_bytes() as usize;
+    let (mut codes, mut params) = (Vec::new(), Vec::new());
+    for blk in raw.chunks_exact(bb) {
+        for (stream, start, len) in segments(c) {
+            let s = &blk[*start as usize..*start as usize + *len as usize];
+            if *stream == STREAM_CODES {
+                codes.extend_from_slice(s);
+            } else {
+                params.extend_from_slice(s);
+            }
+        }
+    }
+    (codes, params)
+}
+
+fn pack_q8_batch(xs: &[Vec<f32>]) -> (Vec<i32>, Vec<f32>) {
+    let mut q8_all = Vec::new();
+    let mut sa_all = Vec::new();
+    for x in xs {
+        let (q, sa) = quantize_acts(x);
+        let mut words = vec![0u32; x.len() / 4];
+        for (i, &v) in q.iter().enumerate() {
+            words[i / 4] |= (v as u8 as u32) << ((i % 4) * 8);
+        }
+        q8_all.extend(words.into_iter().map(|w| w as i32));
+        sa_all.extend(sa);
+    }
+    (q8_all, sa_all)
+}
+
+fn make_acts(m: usize, k: usize, seed_offset: usize) -> Vec<Vec<f32>> {
+    (0..m)
+        .map(|tok| {
+            (0..k)
+                .map(|i| (((i + tok * 37 + seed_offset) as f32) * 0.073).sin())
+                .collect()
+        })
+        .collect()
+}
+
+fn assert_rel_close(got: &[f32], want: &[f32], tol: f32, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    assert!(got.iter().chain(want).all(|v| v.is_finite()), "{label}: non-finite output");
+    let scale = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+    let worst = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs() / scale)
+        .fold(0.0f32, f32::max);
+    assert!(worst <= tol, "{label}: worst rel err {worst:.4e} > tol {tol:.4e}");
+}
+
+#[test]
+fn gemv_l4t_odd_and_even_nblocks_match_cpu() {
+    let Some(gpu) = try_gpu() else { return };
+    let canon = Canonical::Iq4Xs;
+    let be = canon.block_elems() as usize; // 256
+    let bb = canon.block_bytes() as usize;
+    // Includes odd n_blocks (3 -> K=768, 9 -> K=2304) and odd n_rows (65)
+    for (rows, nb) in [(65usize, 3usize), (33usize, 9usize), (64usize, 8usize)] {
+        let k = nb * be;
+        let mut raw = det_bytes(rows * nb * bb, 0x4174_0001 + (rows * 131 + nb) as u64);
+        sanitize_halves(&mut raw);
+        let (codes, params) = split_streams(canon, &raw);
+        let xs = make_acts(1, k, rows + nb);
+        let (q8, sa) = pack_q8_batch(&xs);
+
+        let bc = buf_bytes(&gpu, &codes);
+        let bp = buf_bytes(&gpu, &params);
+        let bq = buf_bytes(&gpu, bytemuck::cast_slice(&q8));
+        let bs = buf_f32(&gpu, &sa);
+        let bo = buf_f32(&gpu, &vec![0.0; rows]);
+
+        let pipe = gpu.new_pipe(L4T_SPV, &[&bc, &bp, &bq, &bs, &bo], 8, 256, &[]).unwrap();
+        let pc = PcL4t { n_rows: rows as u32, n_blocks: nb as u32 };
+        gpu.run_items(
+            &[Item::Dispatch(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8))],
+            1,
+        )
+        .unwrap();
+
+        let got = read_f32(&gpu, &bo, rows);
+        let want = gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xs[0]);
+        assert_rel_close(&got, &want, 1e-4, &format!("gemv_l4t rows={rows} nb={nb}"));
+    }
+}
+
+#[test]
+fn gemv_kq_q6k_halfwarp_and_kquant_batches_match_cpu() {
+    let Some(gpu) = try_gpu() else { return };
+
+    // Single-block K=256 Q6_K half-warp path (SPEC_5 = 1, gx = rows.div_ceil(16))
+    for &rows in &[17usize, 33usize, 257usize] {
+        let canon = Canonical::Q6K;
+        let k = 256usize;
+        let nb = 1usize;
+        let bb = canon.block_bytes() as usize;
+        let mut raw = det_bytes(rows * nb * bb, 0x6625_0000 + rows as u64);
+        sanitize_halves(&mut raw);
+        let (codes, params) = split_streams(canon, &raw);
+        let bc = buf_bytes(&gpu, &codes);
+        let bp = buf_bytes(&gpu, &params);
+
+        for &m in &[1usize, 2usize, 4usize, 8usize] {
+            let xs = make_acts(m, k, rows * m);
+            let (q8, sa) = pack_q8_batch(&xs);
+            let bq = buf_bytes(&gpu, bytemuck::cast_slice(&q8));
+            let bs = buf_f32(&gpu, &sa);
+            let bo = buf_f32(&gpu, &vec![0.0; m * rows]);
+
+            let pipe = pipe_kq_contig_m_spec(&gpu, canon, m as u32, 1, &bc, &bp, &bq, &bs, &bo).unwrap();
+            let pc = PcL4t { n_rows: rows as u32, n_blocks: 1 };
+            gpu.run_items(
+                &[Item::Dispatch(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(16))],
+                1,
+            )
+            .unwrap();
+
+            let got = read_f32(&gpu, &bo, m * rows);
+            for tok in 0..m {
+                let want = gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xs[tok]);
+                assert_rel_close(
+                    &got[tok * rows..(tok + 1) * rows],
+                    &want,
+                    1e-4,
+                    &format!("gemv_kq Q6K nb=1 M={m} rows={rows} tok={tok}"),
+                );
+            }
+        }
+    }
+
+    // Standard multi-block Q4_K and Q5_K at M=1, 4, 8
+    for canon in [Canonical::Q4K, Canonical::Q5K] {
+        let rows = 37usize;
+        let k = 1024usize;
+        let nb = k / 256;
+        let bb = canon.block_bytes() as usize;
+        let mut raw = det_bytes(rows * nb * bb, 0x4500 + bb as u64);
+        sanitize_halves(&mut raw);
+        let (codes, params) = split_streams(canon, &raw);
+        let bc = buf_bytes(&gpu, &codes);
+        let bp = buf_bytes(&gpu, &params);
+
+        for &m in &[1usize, 3usize, 4usize, 8usize] {
+            let xs = make_acts(m, k, m * 17);
+            let (q8, sa) = pack_q8_batch(&xs);
+            let bq = buf_bytes(&gpu, bytemuck::cast_slice(&q8));
+            let bs = buf_f32(&gpu, &sa);
+            let bo = buf_f32(&gpu, &vec![0.0; m * rows]);
+
+            let pipe = pipe_kq_contig_m(&gpu, canon, m as u32, &bc, &bp, &bq, &bs, &bo).unwrap();
+            let pc = PcL4t { n_rows: rows as u32, n_blocks: nb as u32 };
+            gpu.run_items(
+                &[Item::Dispatch(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8))],
+                1,
+            )
+            .unwrap();
+
+            let got = read_f32(&gpu, &bo, m * rows);
+            for tok in 0..m {
+                let want = gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xs[tok]);
+                assert_rel_close(
+                    &got[tok * rows..(tok + 1) * rows],
+                    &want,
+                    1e-4,
+                    &format!("gemv_kq {canon:?} M={m} tok={tok}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gemv_q8_one_row_and_two_rows_parity_and_bit_exactness() {
+    let Some(gpu) = try_gpu() else { return };
+    let canon = Canonical::Q8;
+    let bb = canon.block_bytes() as usize;
+
+    // Cover K=256, 2048, 4096, and 8448 (nb=264 > MAX_SH_BLKS=256 at M=1!) plus odd n_rows
+    for (rows, k) in [(17usize, 256usize), (65usize, 2048usize), (257usize, 4096usize), (33usize, 8448usize)] {
+        let nb = k / 32;
+        let mut raw = det_bytes(rows * nb * bb, 0x9800_0000 + (rows * 7 + nb) as u64);
+        sanitize_halves(&mut raw);
+        let (codes, params) = split_streams(canon, &raw);
+        let bc = buf_bytes(&gpu, &codes);
+        let bp = buf_bytes(&gpu, &params);
+
+        for &m in &[1usize, 2usize, 4usize, 8usize] {
+            let xs = make_acts(m, k, m + rows);
+            let (q8, sa) = pack_q8_batch(&xs);
+            let bq = buf_bytes(&gpu, bytemuck::cast_slice(&q8));
+            let bs = buf_f32(&gpu, &sa);
+
+            // ONE_ROW = 0, TWO_ROWS = 0 vs ONE_ROW = 0, TWO_ROWS = 1 vs ONE_ROW = 1
+            let bo_single = buf_f32(&gpu, &vec![0.0; m * rows]);
+            let bo_two = buf_f32(&gpu, &vec![0.0; m * rows]);
+            let bo_one = buf_f32(&gpu, &vec![0.0; m * rows]);
+
+            let p_single = pipe_q8_m_opt_rows(&gpu, m as u32, false, false, &bc, &bp, &bq, &bs, &bo_single).unwrap();
+            let p_two = pipe_q8_m_opt_rows(&gpu, m as u32, false, true, &bc, &bp, &bq, &bs, &bo_two).unwrap();
+            let p_one = pipe_q8_m_opt_rows(&gpu, m as u32, true, false, &bc, &bp, &bq, &bs, &bo_one).unwrap();
+            let pc = PcQ8 { n_rows: rows as u32, n_blocks: nb as u32, mode: 0 };
+
+            gpu.run_items(
+                &[
+                    Item::Dispatch(&p_single, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8)),
+                    Item::Dispatch(&p_two, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(16)),
+                    Item::Dispatch(&p_one, bytemuck::bytes_of(&pc), rows as u32),
+                ],
+                1,
+            )
+            .unwrap();
+
+            let got_single = read_f32(&gpu, &bo_single, m * rows);
+            let got_two = read_f32(&gpu, &bo_two, m * rows);
+            let got_one = read_f32(&gpu, &bo_one, m * rows);
+
+            // TWO_ROWS=0 and TWO_ROWS=1 must produce bit-identical per-row reduction results
+            for (idx, (a, b)) in got_single.iter().zip(&got_two).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "TWO_ROWS bit mismatch at idx={idx} (M={m}, rows={rows}, K={k}): {a} vs {b}"
+                );
+            }
+
+            for tok in 0..m {
+                let want = gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xs[tok]);
+                assert_rel_close(
+                    &got_single[tok * rows..(tok + 1) * rows],
+                    &want,
+                    5e-4,
+                    &format!("gemv_q8 single M={m} rows={rows} K={k} tok={tok}"),
+                );
+                assert_rel_close(
+                    &got_one[tok * rows..(tok + 1) * rows],
+                    &want,
+                    5e-4,
+                    &format!("gemv_q8 one_row M={m} rows={rows} K={k} tok={tok}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gemv_id_misc_opt_formats_dedup_batches_match_cpu() {
+    let Some(gpu) = try_gpu() else { return };
+    let cases = [
+        (MISC_IQ4_NL, Canonical::Iq4Nl),
+        (MISC_IQ4_XS, Canonical::Iq4Xs),
+        (MISC_Q4_K, Canonical::Q4K),
+        (MISC_Q5_K, Canonical::Q5K),
+    ];
+    let rows = 33usize;
+    let n_exp = 3usize;
+
+    for (fmt_id, canon) in cases {
+        for &k in &[512usize, 2048usize] {
+            let be = canon.block_elems() as usize;
+            let bb = canon.block_bytes() as usize;
+            let nb = k / be;
+            let mut raw = det_bytes(n_exp * rows * nb * bb, 0x1D40 + (fmt_id as u64) * 97 + k as u64);
+            sanitize_halves(&mut raw);
+            let (codes, params) = split_streams(canon, &raw);
+            let bc = buf_bytes(&gpu, &codes);
+            let bp = buf_bytes(&gpu, &params);
+
+            let cpb: usize = segments(canon)
+                .iter()
+                .filter(|(s, _, _)| *s == STREAM_CODES)
+                .map(|(_, _, l)| *l as usize)
+                .sum();
+            let ppb: usize = segments(canon)
+                .iter()
+                .filter(|(s, _, _)| *s == STREAM_PARAMS)
+                .map(|(_, _, l)| *l as usize)
+                .sum();
+            let exp_c = rows * nb * cpb;
+            let exp_p = rows * nb * ppb;
+
+            for &m in &[1usize, 3usize, 4usize, 8usize] {
+                let xs = make_acts(m, k, fmt_id as usize + m * 11);
+                let (q8, sa) = pack_q8_batch(&xs);
+                let bq = buf_bytes(&gpu, bytemuck::cast_slice(&q8));
+                let bs = buf_f32(&gpu, &sa);
+
+                let (ids, expected_eids): (Vec<u32>, Vec<usize>) = match m {
+                    1 => (vec![2u32], vec![2]),
+                    3 => (
+                        vec![
+                            2,
+                            1, 2, 0, 2, 0, // unique 0: eid=1, slots [0,2]
+                            0, 1, 1, 0, 0, // unique 1: eid=0, slot [1]
+                        ],
+                        vec![1, 0, 1],
+                    ),
+                    4 => (
+                        vec![
+                            2,
+                            1, 3, 0, 1, 3, 0, // unique 0: eid=1, slots [0,1,3] (use_sh_multi / K-tiled)
+                            2, 1, 2, 0, 0, 0, // unique 1: eid=2, slot [2]
+                        ],
+                        vec![1, 1, 2, 1],
+                    ),
+                    8 => (
+                        vec![
+                            1,
+                            0, 8, 0, 1, 2, 3, 4, 5, 6, 7, // unique 0: all 8 slots share eid=0 (hits K-tiled + use_sh_i8)
+                        ],
+                        vec![0; 8],
+                    ),
+                    _ => unreachable!(),
+                };
+                let n_unique = if m == 1 { 1 } else { ids[0] };
+                let rw: Vec<f32> = (0..m).map(|i| 0.5 + (i as f32) * 0.25).collect();
+                let bid = buf_u32(&gpu, &ids);
+                let brw = buf_f32(&gpu, &rw);
+                let bo = buf_f32(&gpu, &vec![0.0; m * rows]);
+
+                let pipe = pipe_id_misc_m(&gpu, fmt_id, m as u32, &bc, &bp, &bq, &bs, &bid, &brw, &bo).unwrap();
+                let pc = PcIdMisc {
+                    n_rows: rows as u32,
+                    n_blocks: nb as u32,
+                    act_stride_u32: (k / 4) as u32,
+                    sa_stride: (k / 32) as u32,
+                    apply_rw: 1,
+                };
+                gpu.run_items(
+                    &[Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8), n_unique, true)],
+                    1,
+                )
+                .unwrap();
+
+                let got = read_f32(&gpu, &bo, m * rows);
+                for slot in 0..m {
+                    let e = expected_eids[slot];
+                    let mut want = gemv_ref(
+                        canon,
+                        &codes[e * exp_c..(e + 1) * exp_c],
+                        &params[e * exp_p..(e + 1) * exp_p],
+                        rows as u64,
+                        k as u64,
+                        &xs[slot],
+                    );
+                    for v in &mut want {
+                        *v *= rw[slot];
+                    }
+                    assert_rel_close(
+                        &got[slot * rows..(slot + 1) * rows],
+                        &want,
+                        1e-4,
+                        &format!("gemv_id_misc {canon:?} K={k} M={m} slot={slot}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gemv_kq_two_rows_parity() {
+    use kernels::inkling::pipe_kq_contig_m_spec_rows;
+
+    let Some(gpu) = try_gpu() else { return };
+
+    // gemv_kq Q4_K / Q5_K TWO_ROWS + inline sh_sum (odd rows=513, K=7680, M=1 & M=2)
+    for canon in [Canonical::Q4K, Canonical::Q5K] {
+        let rows = 513usize;
+        let k = 7680usize;
+        let nb = k / 256;
+        let bb = canon.block_bytes() as usize;
+        let mut raw = det_bytes(rows * nb * bb, 0x8888 + (canon as u64) * 31);
+        sanitize_halves(&mut raw);
+        let (codes, params) = split_streams(canon, &raw);
+        let bc = buf_bytes(&gpu, &codes);
+        let bp = buf_bytes(&gpu, &params);
+        for &m in &[1usize, 2usize] {
+            let xs = make_acts(m, k, m + 99);
+            let (q8, sa) = pack_q8_batch(&xs);
+            let bq = buf_bytes(&gpu, bytemuck::cast_slice(&q8));
+            let bs = buf_f32(&gpu, &sa);
+            let bo1 = buf_f32(&gpu, &vec![0.0; m * rows]);
+            let bo2 = buf_f32(&gpu, &vec![0.0; m * rows]);
+
+            let p1 = pipe_kq_contig_m_spec_rows(&gpu, canon, m as u32, 0, false, &bc, &bp, &bq, &bs, &bo1).unwrap();
+            let p2 = pipe_kq_contig_m_spec_rows(&gpu, canon, m as u32, 0, true, &bc, &bp, &bq, &bs, &bo2).unwrap();
+            let pc = PcL4t { n_rows: rows as u32, n_blocks: nb as u32 };
+            gpu.run_items(
+                &[
+                    Item::Dispatch(&p1, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8)),
+                    Item::Dispatch(&p2, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(16)),
+                ],
+                1,
+            )
+            .unwrap();
+            let g1 = read_f32(&gpu, &bo1, m * rows);
+            let g2 = read_f32(&gpu, &bo2, m * rows);
+            for (i, (a, b)) in g1.iter().zip(&g2).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "KQ TWO_ROWS bit mismatch idx={i} {canon:?} M={m}: {a} vs {b}");
+            }
+            for tok in 0..m {
+                let want = gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xs[tok]);
+                assert_rel_close(&g2[tok * rows..(tok + 1) * rows], &want, 1e-4, &format!("gemv_kq TWO_ROWS {canon:?} M={m} tok={tok}"));
+            }
+        }
+    }
+}

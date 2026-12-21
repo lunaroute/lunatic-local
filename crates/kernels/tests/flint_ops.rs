@@ -40,6 +40,36 @@ fn make_nvfp4_tensor(rows: usize, k: usize) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
     (codes, params, w_f32)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn flint_pair_combines_experts_in_scalar_order() {
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coopmat.supported || gpu.coopmat.f16_m != 8 { return; }
+    let n = 2048usize;
+    let input = |size, seed: f32| {
+        let row: Vec<_> = (0..size).map(|i| (seed * (i + 1) as f32).sin()).collect();
+        let buf = gpu.alloc((size * 8) as u64).unwrap();
+        gpu.write_buf(&buf, bytemuck::cast_slice(&row.repeat(2))).unwrap();
+        buf
+    };
+    let experts = input(6 * n, 0.023);
+    let shared = input(n, 0.127);
+    let residual = input(n, 0.039);
+    let norm = input(n, 0.3);
+    let q8 = gpu.alloc((2 * n) as u64).unwrap();
+    let scales = gpu.alloc((2 * n / 8) as u64).unwrap();
+    let op = FL_OP_MOE_SHEXP_ADD_NORM_Q;
+    let pipe = pipe_flint_op(&gpu, op, false, &experts, &shared, &residual, &norm, &norm, &norm, &q8, &scales).unwrap();
+    let pc = q4_op_push(op, n as u32, 6, 1, 0, 0, 1e-6, 0.0);
+    gpu.run_items(&[Item::Dispatch2(&pipe, &pc, 1, 2, true)], 1).unwrap();
+    // Even tiny changes in scale rounding can flip a router decision several layers later.
+    for (buf, size) in [(&residual, 4 * n), (&q8, n), (&scales, n / 8)] {
+        let mut bytes = vec![0u8; 2 * size];
+        gpu.read_buf(buf, &mut bytes).unwrap();
+        assert!(bytes[..size] == bytes[size..]);
+    }
+}
+
 #[test]
 fn flint_nvfp4_xmx_and_attn_parity() {
     let gpu = match Gpu::new() {

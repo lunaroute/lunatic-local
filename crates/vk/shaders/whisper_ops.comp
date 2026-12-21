@@ -1,0 +1,145 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "asr_common.glsl"
+// Op IDs and bindings match kernels::whisper. Encoder attention and decoder
+// GEMVs use the shared Wave32 implementations in cohere_asr_ops.comp.
+float gelu(float x) {
+    float c = clamp(0.7978845608*x*(1.0+0.044715*x*x), -15.0, 15.0);
+    return 0.5*x*(1.0+tanh(c));
+}
+
+void quantize(float v, uint i) {
+    float scale = subgroupMax(abs(v))/127.0;
+    uint q = uint(int(roundEven(scale > 0.0 ? v/scale : 0.0))) & 255u;
+    q |= subgroupShuffleXor(q,1)<<8;
+    q |= subgroupShuffleXor(q,2)<<16;
+    if ((lane & 3) == 0) {
+        if (OP == 8) u4[i/4] = q;
+        else if (OP == 11) u2[i/4] = q;
+        else u1[i/4] = q;
+    }
+    if (lane == 0) {
+        if (OP == 8) b5[i/32] = scale;
+        else if (OP == 11) b3[i/32] = scale;
+        else b2[i/32] = scale;
+    }
+}
+
+void layerNorm(bool decoder) {
+    uint d = pc.a0, base = gx*d;
+    vec2 stats = vec2(0);
+    for (uint i = tid; i < d; i += 256) {
+        float x = b0[base+i];
+        if (pc.a1 != 0) {
+            if (decoder) x += b6[i];
+            else x = x + float(h4[base+i]) + b5[i];
+            b0[base+i] = x;
+        }
+        stats += vec2(x,x*x);
+    }
+    stats = groupSum(stats)/float(d);
+    float inv = inversesqrt(max(0.0, stats.y-stats.x*stats.x)+pc.f0);
+    for (uint i = tid; i < d; i += 256) {
+        float v = (b0[base+i]-stats.x)*inv*b1[i]+b2[i];
+        if (decoder) {
+            b3[i] = v;
+            if (pc.a2 != 0) quantize(v,i);
+        } else h3[base+i] = float16_t(v);
+    }
+}
+
+// Self attention uses one wave. Cross attention stripes the audio timeline
+// over eight waves and merges their online softmax states in the first wave.
+shared vec2 waveOut[8*32];
+void attention(bool causal) {
+    uint pos = u3[1], n = causal ? pos+1 : u3[2];
+    uint i = gx*64 + lane*2, base = gx*(causal ? pc.a0 : n)*32 + lane;
+    vec2 q = vec2(b0[i],b0[i+1])*pc.f0;
+    vec2 k = vec2(0), v = vec2(0);
+    if (causal) {
+        uint d = pc.a1;
+        k = vec2(b0[d+i],b0[d+i+1]);
+        v = vec2(b0[2*d+i],b0[2*d+i+1]);
+        u1[base+pos*32] = packHalf2x16(k);
+        u2[base+pos*32] = packHalf2x16(v);
+    }
+    float peak = -3.402823e38, z = 0.0;
+    vec2 acc = vec2(0);
+    for (uint t = sg; t < n; t += gl_NumSubgroups) {
+        bool current = causal && t == pos;
+        vec2 kt = current ? k : unpackHalf2x16(u1[base+t*32]);
+        vec2 vt = current ? v : unpackHalf2x16(u2[base+t*32]);
+        float score = subgroupAdd(dot(kt,q));
+        float m = max(peak,score), a = exp(peak-m), w = exp(score-m);
+        z = z*a+w;
+        acc = acc*a+w*vt;
+        peak = m;
+    }
+    if (!causal) {
+        waveOut[sg*32+lane] = acc;
+        if (lane == 0) partials[sg] = vec2(peak,z);
+        barrier();
+        if (sg != 0) return;
+        for (uint j=1; j<8; ++j) peak = max(peak,partials[j].x);
+        acc = vec2(0); z = 0;
+        for (uint j=0; j<8; ++j) {
+            float w = exp(partials[j].x-peak);
+            acc += waveOut[j*32+lane]*w;
+            z += partials[j].y*w;
+        }
+    }
+    b4[i] = acc.x/z; b4[i+1] = acc.y/z;
+}
+
+void main() {
+    uint d = pc.a0;
+    if (OP == 0 && idx < pc.a1) {
+        uint c = pc.a1;
+        for (uint j=0; j<3; ++j) {
+            uint t = gy*pc.a2+j-1, i = t*c+idx;
+            float16_t v = float16_t(0);
+            if (t < d) v = pc.a3 == 0 ? float16_t(b0[i]) : h0[i];
+            h1[(gy*3+j)*c+idx] = v;
+        }
+    } else if (OP == 1) {
+        for (uint j=0; j<4; ++j) {
+            uint i = idx*4+j, p = gy*d+i;
+            if (i<d) h0[p] = float16_t(gelu(float(h0[p])+b1[i]));
+        }
+    } else if (OP == 2 && idx < d) {
+        uint p = gy*d+idx;
+        b3[p] = gelu(float(h0[p])+b1[idx])+float(h2[p]);
+    } else if (OP == 3 || OP == 8) layerNorm(OP == 8);
+    else if (OP == 4) {
+        uint width = pc.a1*pc.a2;
+        for (uint i=tid; i<width; i+=256) {
+            uint dst = (i/pc.a2*d+gx)*pc.a2+i%pc.a2, src = gx*3*width+i;
+            h3[dst] = float16_t(float(h0[src])+b1[i]);
+            h4[dst] = h0[src+width];
+            h5[dst] = float16_t(float(h0[src+2*width])+b2[i]);
+        }
+    } else if (OP == 6) {
+        uint width = pc.a1*pc.a2, i = gy*pc.a2+tid;
+        uint dst = (gy*d+gx)*pc.a2+tid, src = gx*2*width+i;
+        h2[dst] = h0[src];
+        h3[dst] = float16_t(float(h0[src+width])+b1[i]);
+    } else if (OP == 7 && idx < d) {
+        bool prompt = pc.a2 != 0;
+        uint pos = prompt ? pc.a1 : u2[1], tok = prompt ? u4[pos] : u2[0];
+        if (prompt && idx == 0) u2[1] = pos;
+        b3[idx] = float(h0[tok*d+idx])+float(h1[pos*d+idx]);
+    } else if (OP == 9 || OP == 10) attention(OP == 9);
+    else if (OP == 11 && idx < d) {
+        float v = gelu(b0[idx]+(pc.a2 != 0 ? b1[idx] : 0.0));
+        b0[idx] = v;
+        if (pc.a1 != 0) quantize(v,idx);
+    } else if (OP == 12 && idx < d) b0[idx] += b1[idx];
+    else if (OP == 13 && idx < d) quantize(b0[idx],idx);
+    else if (OP == 19) {
+        uint winner = argmax(0,d);
+        if (tid == 0) {
+            u2[pc.a2] = winner;
+            if (pc.a1 != 0) { u1[0] = winner; u1[1]++; }
+        }
+    }
+}

@@ -111,6 +111,46 @@ fn repack_canon_rows(canon: Canonical, rows: usize, k: usize, seed: usize) -> (V
 }
 
 #[test]
+fn wave32_fixed_width_gemv_and_iq4_tail() {
+    let Ok(gpu) = Gpu::new() else { return; };
+    if !use_qsa_wave32(&gpu) { return; }
+    let upload = |bytes: &[u8]| {
+        let b = gpu.alloc(bytes.len() as u64).unwrap();
+        gpu.write_buf(&b, bytes).unwrap();
+        b
+    };
+    // Widths include fewer than four blocks and a final half-wave of blocks.
+    for blocks in [2u32, 10, 16] {
+        let k = blocks as usize * 256;
+        let rows = 24usize;
+        let x: Vec<_> = (0..k).map(|i| (i as f32 * 0.037).sin()).collect();
+        let (q, s) = quant::quantize_acts(&x);
+        let bq = upload(bytemuck::cast_slice(&q));
+        let bs = upload(bytemuck::cast_slice(&s));
+        for canon in [Canonical::Iq4Xs, Canonical::Q5K, Canonical::Q6K] {
+            let (codes, params, _) = repack_canon_rows(canon, rows, k, 11);
+            let bc = upload(&codes);
+            let bp = upload(&params);
+            let out = gpu.alloc((rows * 4) as u64).unwrap();
+            let bufs = [&bc, &bp, &bq, &bs, &out];
+            let pipe = if canon == Canonical::Iq4Xs {
+                gpu.new_pipe(kernels::L4T_SPV, &bufs, 8, 256, &[(1, blocks)])
+            } else {
+                kernels::inkling::pipe_kq_single(&gpu, canon, k as u32, bufs)
+            }.unwrap();
+            let pc = kernels::PcL4t { n_rows: rows as u32, n_blocks: blocks };
+            gpu.run_items(&[Item::Dispatch(&pipe, bytemuck::bytes_of(&pc), rows as u32 / 8)], 1).unwrap();
+            let mut got = vec![0.0f32; rows];
+            gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut got)).unwrap();
+            let expected = quant::gemv_ref(canon, &codes, &params, rows as u64, k as u64, &x);
+            for (a, b) in got.iter().zip(expected) {
+                assert!((a-b).abs() < 0.002 + b.abs() * 0.0001, "{canon:?} K={k}: {a} != {b}");
+            }
+        }
+    }
+}
+
+#[test]
 fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
     let Ok(gpu) = Gpu::new() else { return; };
     if !gpu.coopmat.supported {
@@ -294,9 +334,15 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         assert!(max_err < 2e-3, "gemv batched {canon:?} err {max_err}");
     }
 
-    // 4. Dynamic-GQA Split-K XMX dense decode (`qwen4_qsa_dec_xmx.comp`, KV_Q8=1) for 4:1, 6:1, 8:1, 16:1!
-    for &(nh, nkv) in &[(8usize, 2usize), (24usize, 4usize), (16usize, 2usize), (32usize, 2usize)] {
-        let (hd, ctx, seq_len, sk) = (256usize, 128usize, 45usize, 4usize);
+    // 4. Dense split-K decode for 4:1, 6:1, 8:1, 16:1 GQA. Exercise inactive
+    // splits and a non-divisible sequence filling all 32 splits on Wave32.
+    let mut cases = vec![(8usize, 2usize, 45usize), (24, 4, 45), (16, 2, 45), (32, 2, 45)];
+    if use_qsa_wave32(&gpu) {
+        cases.extend([(8, 2, 1), (24, 4, 1027)]);
+    }
+    for (nh, nkv, seq_len) in cases {
+        let sk = if use_qsa_wave32(&gpu) { 32usize } else { 4 };
+        let (hd, ctx) = (256usize, seq_len.max(128));
         let scale = (hd as f32).sqrt().recip();
         let q: Vec<f32> = (0..nh * hd).map(|i| (((i * 13 + 5) % 83) as f32 - 41.0) * 0.03).collect();
         let gate: Vec<f32> = (0..nh * hd).map(|i| (((i * 7 + 2) % 41) as f32 - 20.0) * 0.05).collect();
@@ -366,6 +412,7 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
                 let gsig = 1.0 / (1.0 + (-gate[h * hd + j]).exp());
                 let ref_v = acc as f32 * gsig;
                 let got_v = oq8[h * hd + j] as f32 * osa[h * (hd / 32) + j / 32];
+                assert!(got_v.is_finite(), "non-finite attention output at head {h}, channel {j}");
                 max_err = max_err.max((ref_v - got_v).abs());
             }
         }
@@ -435,6 +482,28 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
             max_err = max_err.max((sum0[i] * inv0 * nw[i] - got_f32[i]).abs());
         }
         assert!(max_err < 1e-4, "Q4_OP_RMS_NORM_Q err {max_err}");
+
+        if use_qsa_wave32(&gpu) {
+            let packed = || {
+                let mut codes = vec![0u8; e];
+                let mut scales = vec![0u8; e / 8];
+                gpu.read_buf(&b_q8, &mut codes).unwrap();
+                gpu.read_buf(&b_sa, &mut scales).unwrap();
+                (codes, scales)
+            };
+            let reference = packed();
+            let sentinel = vec![0xa5; 4 * e];
+            gpu.write_buf(&b_f32, &sentinel).unwrap();
+            gpu.write_buf(&b_h, bytemuck::cast_slice(&h_in)).unwrap();
+            gpu.write_buf(&b_q8, &vec![0; e]).unwrap();
+            gpu.write_buf(&b_sa, &vec![0; e / 8]).unwrap();
+            let only_q8 = q4_op_push(Q4_OP_RMS_NORM_Q, e as u32, 1, 0, 1, 0, 1e-6, 0.0);
+            gpu.run_items(&[Item::Dispatch3(&p_dec, &only_q8, 1, 1, 1, false)], 1).unwrap();
+            assert_eq!(packed(), reference);
+            let mut mirror = vec![0; 4 * e];
+            gpu.read_buf(&b_f32, &mut mirror).unwrap();
+            assert_eq!(mirror, sentinel);
+        }
 
         // Prefill PF_OP_RMS_NORM_F16 (add_sub=1, write_f32=1)
         gpu.write_buf(&b_h, bytemuck::cast_slice(&h_in)).unwrap();

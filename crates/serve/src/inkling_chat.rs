@@ -1044,8 +1044,8 @@ mod tests {
     fn parse_generated_ids_reasoning_content_and_tool_call() {
         let tok = tiny_tok();
         // Simulate generation after `<|message_model|><|content_thinking|>`.
-        let gen = "<|end_message|><|message_model|>durable_memory<|content_invoke_tool_json|>{\"name\":\"durable_memory\",\"args\":{\"op\":\"surface\"}}<|end_message|>";
-        let ids = tok.encode(gen).unwrap();
+        let gen_text = "<|end_message|><|message_model|>durable_memory<|content_invoke_tool_json|>{\"name\":\"durable_memory\",\"args\":{\"op\":\"surface\"}}<|end_message|>";
+        let ids = tok.encode(gen_text).unwrap();
         let parsed = parse_inkling_generated_ids(&tok, &ids, true);
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].0, "durable_memory");

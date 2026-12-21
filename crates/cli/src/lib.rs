@@ -1,6 +1,14 @@
 //! The `lunatic-local` binary's library half, so the budget maths and CLI parser are testable.
 
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+pub mod asr;
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+pub mod asr_http;
 pub mod budget;
+pub mod catalog;
+#[cfg(feature = "cuda")]
+pub mod glimmer_bench_cuda;
+pub mod probe;
 
 pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
@@ -12,28 +20,41 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--version",
     "-V",
     "--no-draft",
+    "--stdin-jsonl",
     "--no-mmproj",
     "--bf16",
+    "--nvfp4-moe",
     "--kv-bf16",
     "--kv-fp8",
+    "--kv-q8",
     "--ple-gpu",
     "--ple-cpu",
+    "--all-quants",
+    "--all",
+    "--json",
+    "--leading-space-words",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelpTopic {
     Overview,
+    Catalog,
+    Probe,
     Serve,
     Info,
     Bench,
+    Transcribe,
     Sidecar,
 }
 
 fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
     match cmd {
+        "catalog" => Some(HelpTopic::Catalog),
+        "probe" => Some(HelpTopic::Probe),
         "serve" => Some(HelpTopic::Serve),
         "info" => Some(HelpTopic::Info),
         "bench" => Some(HelpTopic::Bench),
+        "transcribe" => Some(HelpTopic::Transcribe),
         "sidecar" => Some(HelpTopic::Sidecar),
         _ => None,
     }
@@ -57,17 +78,20 @@ pub fn render_help(topic: HelpTopic) -> String {
     match topic {
         HelpTopic::Overview => format!(
             "{ver} — High-throughput local LLM/VLM inference & calibrated decision server
-Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86 (Linux)
-Architectures: qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, inkling2_loop, flint, mmproj ViT
+Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86/sm_121a (Linux)
+Architectures: nemochonk (Mistral 5 Nano), hunyuan-dense (Hy-MT3-1.8B, Apple Silicon), muse-glimmer (Muse Glimmer 1.5, CUDA, Metal & Vulkan), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, mmproj ViT
 
 USAGE:
   lunatic-local <COMMAND> [OPTIONS]
 
 COMMANDS:
+  probe [OPTIONS]                 Detect this machine's hardware & list runnable models/quantizations (LLM & ASR)
+  catalog [OPTIONS]               List all supported hardware targets, models (LLM & ASR) & quantizations
   serve <model.gguf | ckpt_dir>   Start the local HTTP server (OpenAI, Anthropic & SystemOne APIs)
-  info <model.gguf>               Inspect model architecture & estimate GPU memory budget before loading
+  info <model.gguf | ckpt_dir>    Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
+  transcribe <model_dir> <wav>    Speech to text with Cohere (including x86_64 CPU), Nemotron or Whisper
   help [command]                  Show general help or detailed help for a specific command
 
 GLOBAL OPTIONS:
@@ -80,7 +104,8 @@ KEY `serve` OPTIONS:
   --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
-  --draft <DRAFT.gguf>            Speculative draft GGUF (DSpark / MTP drafter)
+  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),
+                                  or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable automatic speculative decoding / MTP
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
@@ -88,11 +113,13 @@ KEY `serve` OPTIONS:
   --mmproj <MMPROJ.gguf>          Explicit multimodal ViT projector GGUF (auto-discovered if sibling exists)
   --no-mmproj                     Disable automatic sibling mmproj vision loading
   --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
-  --bf16                          Force BF16 compute path where supported
+  --kv-q8                         Use Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
+  --bf16                          Prefer BF16 where supported (not Qwen4 HF routed experts)
+  --nvfp4-moe                     CUDA Qwen4 HF: down-quantize FP8 experts to NVFP4 instead of MXFP8
   --chunk <TOKENS>                Prefill chunk size override
-  --tp <1|2>                      Tensor-parallel GPU count (CUDA TP=1 or PCIe TP=2) [default: 1]
+  --tp <1|2|4>                    CUDA GPU count (model-dependent; Glimmer Q4_K supports TP=1|2|4) [default: 1]
   --pp <1..8>                     Pipeline-parallel stage count for Qwen4 / Qwen3.8-Flash-Next (e.g. --pp 4 --tp 2 on 8x GPU) [default: 1]
-  --devices <d0[,d1]>             CUDA device ordinals (e.g. `0,1` for TP=2)
+  --devices <d0[,d1,...]>         CUDA device ordinals (e.g. `0,1,2,3` for TP=4)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table path (e.g. `ngram/*.gguf_file` or `engram/*.gguf_file`)
   --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM or host pread
 
@@ -104,6 +131,16 @@ HTTP ENDPOINTS (`lunatic-local serve`):
   POST /v1/decisions              OpenAI Decisions API (`predicate`, `choice`, `score`) with shared-prefix caching
 
 EXAMPLES:
+  # Detect this machine's GPU/RAM and see which LLMs & ASR models can run here
+  lunatic-local probe
+  lunatic-local probe --ctx 16384 --json
+
+  # Browse all supported hardware targets, models, and quantizations
+  lunatic-local catalog
+  lunatic-local catalog --hardware apple-silicon --type llm
+  lunatic-local catalog --hardware intel-arc --type asr
+  lunatic-local probe --type asr --json
+
   # Check memory footprint for 8K context before serving
   lunatic-local info Qwen3.5-4B-IQ4_XS.gguf --ctx 8192
 
@@ -113,11 +150,55 @@ EXAMPLES:
   # Serve with reasoning disabled by default for low-latency direct replies
   lunatic-local serve Qwen3.5-4B-IQ4_XS.gguf --port 8080 --ctx 8192 --reasoning-effort none
 
+  # Serve NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) on NVIDIA RTX PRO 6000 (96 GB, up to 1M ctx)
+  lunatic-local serve /path/to/NemoChonk-Nano-95B-A7B-Preview --port 8080 --ctx 131072
+
   # Serve Inkling-2-Mini on NVIDIA CUDA (1x RTX 5090/3090 or 2x RTX 3090 PCIe TP=2)
   lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
+  lunatic-local serve /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --slots 1
   lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --devices 0,1 --port 8080 --ctx 32768
 
 See `AGENTS.md` (included in release archives) for complete HTTP JSON schemas and automation patterns.
+"
+        ),
+        HelpTopic::Catalog => format!(
+            "{ver} — `catalog` command
+
+USAGE:
+  lunatic-local catalog [OPTIONS]
+
+DESCRIPTION:
+  Lists all supported hardware targets (macOS & Linux), all supported models grouped by type
+  (LLM and ASR), and the relevant/recommended quantizations for each (hardware, model) pair.
+
+OPTIONS:
+  --hardware <ID>                 Filter by hardware target ID or name substring
+                                  (e.g. apple-silicon, nvidia-blackwell, nvidia-dgx-spark,
+                                   nvidia-ampere, amd-rdna-apu, amd-rdna-dgpu, intel-arc)
+  --type <llm|asr>                Filter by model type
+  --model <NAME>                  Filter by model ID or name substring
+  --all-quants                    Include the 23-format .qsc summary for LLMs only
+  --json                          Emit machine-readable JSON
+"
+        ),
+        HelpTopic::Probe => format!(
+            "{ver} — `probe` command
+
+USAGE:
+  lunatic-local probe [OPTIONS]
+
+DESCRIPTION:
+  Detects the current machine's OS, CPU, system RAM, GPUs (Apple Silicon Metal, NVIDIA CUDA
+  multi-GPU / DGX Spark UMA, AMD RDNA Vulkan RADV, Intel Arc Vulkan ANV), and effective GPU
+  memory budget, then estimates which catalog presets fit. This is not an installed-model scan.
+  Vulkan ASR also requires compatible subgroup sizes and FP16 cooperative matrix tiles.
+
+OPTIONS:
+  --ctx <TOKENS>                  Context length for LLM fit estimate [default: 8192]
+  --slots <N>                     Concurrent KV slots for fit estimate [default: 1]
+  --type <llm|asr>                Filter output by model type
+  --all                           Also display models/quantizations that exceed memory (with shortfall)
+  --json                          Emit machine-readable JSON (ideal for agents & automation)
 "
         ),
         HelpTopic::Serve => format!(
@@ -130,6 +211,10 @@ DESCRIPTION:
   Loads a GGUF checkpoint (automatically building or reusing a lossless page-aligned `<model>.qsc`
   sidecar) or a HuggingFace safetensors directory (CUDA) and starts an HTTP/1.1 server exposing
   OpenAI, Anthropic, and SystemOne decision endpoints.
+  For a speech checkpoint directory, serves /v1/audio/transcriptions instead. Whisper Large v3
+  (not Turbo) also supports /v1/audio/translations to English. Check GET /v1/models for surfaces.
+  ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>,
+  --device <N|cpu> (CPU Cohere Nano works on x86_64 without a GPU).
 
 OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
@@ -140,16 +225,26 @@ OPTIONS:
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
-  --draft <PATH>                  Path to speculative draft `.gguf` (e.g. DSpark GGUF)
+  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),
+                                  or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable speculative decoding / built-in MTP
+  Muse Glimmer 1.5                One text slot, up to 1M context tokens. CUDA Blackwell TP=1: NVFP4 and all
+                                  23 .qsc quants, auto-discovered block-16 DFlash-2. Native Metal (IQ2–4,
+                                  K-quants, Q4/5/8, F16/BF16/F32) and Vulkan. Greedy or sampled DFlash-2
+                                  where supported; --n-draft 1..15 fixes the proposal limit.
+                                  CUDA RTX 3090 (sm_86) Q4_K TP=1|2|4: FP16 KV, greedy-only DFlash-2.
+                                  TP=2|4 requires Q4_K. Other CUDA formats use the general TP=1 engine.
   --n-draft <N>                   Draft tokens proposed per verification step
   --spec-margin <F>               Logit margin threshold for near-lossless speculative acceptance
   --chunk <TOKENS>                Prefill chunk size override
-  --bf16                          Prefer BF16 execution path
+  --bf16                          Prefer BF16 (Qwen4 HF: dense, lm_head and MTP only)
+  --nvfp4-moe                     CUDA Qwen4 HF: opt into lossy 4-bit RTN for FP8 experts (default MXFP8).
+                                  BF16/F32 experts still use NVFP4 RTN with a warning.
   --kv-bf16 | --kv-fp8            KV cache precision override
-  --tp <1|2>                      CUDA tensor parallelism degree (1 or 2 GPUs) [default: 1]
+  --kv-q8                         Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
+  --tp <1|2|4>                    CUDA tensor parallelism degree (model-dependent) [default: 1]
   --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
-  --devices <d0[,d1]>             Explicit CUDA GPU indices (e.g. `0` or `0,1`)
+  --devices <d0[,d1,...]>         Explicit CUDA GPU indices (e.g. `0`, `0,1` or `0,1,2,3`)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file (`*.gguf` or `*.gguf_file`)
   --ple-gpu | --ple-cpu           Qwen4 PLE table placement override
 
@@ -165,19 +260,20 @@ ENDPOINTS:
             "{ver} — `info` command
 
 USAGE:
-  lunatic-local info <model.gguf> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2>]
+  lunatic-local info <model.gguf | nemochonk_dir> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2|4>]
 
 DESCRIPTION:
-  Reads GGUF metadata without loading full weights onto the GPU, prints layer composition
-  (full-attention vs linear/GDN blocks, hidden size, architecture), and estimates per-GPU
-  memory footprint (weights + KV cache + recurrent state + fixed scratch) against detected
-  GPU memory.
+  Reads GGUF or Mistral 5 (`NemoChonk`) consolidated metadata without loading full weights onto
+  the GPU, prints layer composition (full/sparse-attention vs linear/GDN/GDP blocks, hidden size,
+  architecture), and estimates per-GPU memory footprint (weights + KV cache + recurrent state +
+  fixed scratch) against detected GPU memory.
 
 OPTIONS:
   --ctx <TOKENS>                  Context length to budget for [default: 8192]
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors
-  --tp <1|2>                      Tensor-parallel shard count [default: 1]
+  --tp <1|2|4>                    Tensor-parallel shard count (model-dependent) [default: 1]
+  --kv-q8                         Estimate Q8_0 KV for Muse Glimmer Metal or general CUDA TP=1
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file for budget estimation
 "
         ),
@@ -195,6 +291,28 @@ DESCRIPTION:
 
 OPTIONS:
   --align <BYTES>                 Stream alignment in bytes [default: 16384 on macOS, 4096 on Linux]
+"
+        ),
+        HelpTopic::Transcribe => format!(
+            "{ver} — transcribe WAV audio using a local Hugging Face checkpoint
+
+USAGE:
+  lunatic-local transcribe <model_dir> <audio.wav> [OPTIONS]
+  lunatic-local transcribe <model_dir> --stdin-jsonl [OPTIONS]
+
+MODELS:
+  Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B,
+  and Whisper Large v3 / Turbo on NVIDIA CUDA, Intel Arc XMX, AMD RDNA WMMA
+  or Apple Silicon Metal. Cohere Transcribe 2.0 Nano also runs on x86_64 CPU
+  (AVX2/FMA/AVX-512 when available, scalar fallback).
+
+OPTIONS:
+  --device <N|cpu>    Select a CUDA device, or `cpu` for Cohere on CPU
+  --lang <code>       Language hint, e.g. en or de
+  --quant <format>    q4_1 (default), q4_0, q5_0, q8_0, f16, bf16
+                      Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
+  --mode <mode>       Cohere: verbatim (default) or clean
+  --max-tokens <N>    Cohere / Whisper: maximum generated tokens per chunk (default 448)
 "
         ),
         HelpTopic::Bench => format!(
@@ -250,6 +368,7 @@ mod tests {
             "serve",
             "--no-draft",
             "--bf16",
+            "--nvfp4-moe",
             "--kv-bf16",
             "--kv-fp8",
             "/models/Inkling-2-Mini",
@@ -317,6 +436,7 @@ mod tests {
         assert_eq!(detect_help_topic(&v(&["help", "serve"])), Some(HelpTopic::Serve));
         assert_eq!(detect_help_topic(&v(&["info", "--help"])), Some(HelpTopic::Info));
         assert_eq!(detect_help_topic(&v(&["bench", "--help"])), Some(HelpTopic::Bench));
+        assert_eq!(detect_help_topic(&v(&["transcribe", "--help"])), Some(HelpTopic::Transcribe));
         assert_eq!(detect_help_topic(&v(&["sidecar", "build", "--help"])), Some(HelpTopic::Sidecar));
         assert_eq!(detect_help_topic(&v(&["serve", "m.gguf", "--port", "8080"])), None);
 
@@ -325,5 +445,6 @@ mod tests {
         assert!(overview.contains("/v1/decisions"));
         assert!(overview.contains("/v1/chat/completions"));
         assert!(render_help(HelpTopic::Serve).contains("--reasoning-effort"));
+        assert!(render_help(HelpTopic::Transcribe).contains("--device <N|cpu>"));
     }
 }

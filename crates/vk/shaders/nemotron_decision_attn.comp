@@ -1,0 +1,158 @@
+#version 450
+// Portable Vulkan Bidirectional Segment FlashAttention-2 for Nemotron 3.5 Decision 8B.
+// Grid: (max_q_tiles, n_head, n_segs), WG=256 (8 logical 32-lane warps, BR=16, BC=32).
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint HD = 128u;
+
+layout(binding = 0) readonly buffer B0u { uint u[]; } b0u;
+layout(binding = 1) readonly buffer B1u { uint u[]; } b1u;
+layout(binding = 2) readonly buffer B2u { uint u[]; } b2u;
+layout(binding = 3) writeonly buffer B3u { uint u[]; } b3u;
+layout(binding = 4) readonly buffer B4u { uint u[]; } b4u;
+
+layout(push_constant) uniform PC {
+    uint n_head;
+    uint n_kv;
+    uint n_segs;
+    uint pad;
+    float scale;
+} pc;
+
+const uint BR = 16u;
+const uint BC = 32u;
+
+shared uint sh_K[BC][64];
+shared uint sh_V[BC][64];
+
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float warp_max(float v) {
+    v = max(v, subgroupShuffleXor(v, 16u));
+    v = max(v, subgroupShuffleXor(v, 8u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+
+    uint q_blk = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint seg_idx = gl_WorkGroupID.z;
+    if (seg_idx >= pc.n_segs || h >= pc.n_head) { return; }
+
+    uint seg_off = seg_idx * 8u;
+    uint seg_q_start = b4u.u[seg_off + 0u];
+    uint seg_q_end   = b4u.u[seg_off + 1u];
+    uint q_start = seg_q_start + q_blk * BR;
+    if (q_start >= seg_q_end) { return; }
+
+    uint hd2 = HD >> 1u;
+    uint kvh = h / (pc.n_head / pc.n_kv);
+
+    // Each 32-lane warp owns 2 query tokens (t0, t1); lane owns 2 packed half2 pairs = 4 dims/iter (for HD<=128, up to 2 pairs/lane).
+    uint t0 = q_start + warp * 2u;
+    uint t1 = t0 + 1u;
+    bool v0 = (t0 < seg_q_end);
+    bool v1 = (t1 < seg_q_end);
+
+    vec2 q0[2] = vec2[2](vec2(0.0), vec2(0.0));
+    vec2 q1[2] = vec2[2](vec2(0.0), vec2(0.0));
+    for (uint p = 0u; p < 2u; ++p) {
+        uint col2 = p * 32u + lane;
+        if (col2 < hd2) {
+            if (v0) { q0[p] = unpackHalf2x16(b0u.u[(t0 * pc.n_head + h) * hd2 + col2]) * pc.scale; }
+            if (v1) { q1[p] = unpackHalf2x16(b0u.u[(t1 * pc.n_head + h) * hd2 + col2]) * pc.scale; }
+        }
+    }
+
+    float m0 = -3.4e38, l0 = 0.0;
+    float m1 = -3.4e38, l1 = 0.0;
+    vec2 o0[2] = vec2[2](vec2(0.0), vec2(0.0));
+    vec2 o1[2] = vec2[2](vec2(0.0), vec2(0.0));
+
+    for (uint span = 0u; span < 2u; ++span) {
+        uint ks_beg = b4u.u[seg_off + 2u + span * 2u];
+        uint ks_end = b4u.u[seg_off + 3u + span * 2u];
+        for (uint k_start = ks_beg; k_start < ks_end; k_start += BC) {
+            uint k_len = min(BC, ks_end - k_start);
+
+            for (uint c = warp; c < BC; c += 8u) {
+                if (c < k_len) {
+                    uint kb = ((k_start + c) * pc.n_kv + kvh) * hd2;
+                    for (uint col2 = lane; col2 < hd2; col2 += 32u) {
+                        sh_K[c][col2] = b1u.u[kb + col2];
+                        sh_V[c][col2] = b2u.u[kb + col2];
+                    }
+                }
+            }
+            barrier();
+
+            for (uint c = 0u; c < k_len; ++c) {
+                float d0 = 0.0, d1 = 0.0;
+                for (uint p = 0u; p < 2u; ++p) {
+                    uint col2 = p * 32u + lane;
+                    if (col2 < hd2) {
+                        vec2 kv = unpackHalf2x16(sh_K[c][col2]);
+                        d0 += dot(q0[p], kv);
+                        d1 += dot(q1[p], kv);
+                    }
+                }
+                d0 = warp_sum(d0);
+                d1 = warp_sum(d1);
+
+                if (v0) {
+                    float m_new = max(m0, d0);
+                    float a = (m0 > -1e30) ? exp(m0 - m_new) : 0.0;
+                    float w = exp(d0 - m_new);
+                    l0 = l0 * a + w;
+                    m0 = m_new;
+                    for (uint p = 0u; p < 2u; ++p) {
+                        uint col2 = p * 32u + lane;
+                        if (col2 < hd2) {
+                            o0[p] = o0[p] * a + unpackHalf2x16(sh_V[c][col2]) * w;
+                        }
+                    }
+                }
+                if (v1) {
+                    float m_new = max(m1, d1);
+                    float a = (m1 > -1e30) ? exp(m1 - m_new) : 0.0;
+                    float w = exp(d1 - m_new);
+                    l1 = l1 * a + w;
+                    m1 = m_new;
+                    for (uint p = 0u; p < 2u; ++p) {
+                        uint col2 = p * 32u + lane;
+                        if (col2 < hd2) {
+                            o1[p] = o1[p] * a + unpackHalf2x16(sh_V[c][col2]) * w;
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    float inv0 = (l0 > 0.0) ? (1.0 / l0) : 0.0;
+    float inv1 = (l1 > 0.0) ? (1.0 / l1) : 0.0;
+    for (uint p = 0u; p < 2u; ++p) {
+        uint col2 = p * 32u + lane;
+        if (col2 < hd2) {
+            if (v0) { b3u.u[(t0 * pc.n_head + h) * hd2 + col2] = packHalf2x16(o0[p] * inv0); }
+            if (v1) { b3u.u[(t1 * pc.n_head + h) * hd2 + col2] = packHalf2x16(o1[p] * inv1); }
+        }
+    }
+}

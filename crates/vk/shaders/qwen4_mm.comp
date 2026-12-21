@@ -90,7 +90,7 @@ float ue4m3_half(uint u) {
     return (u == 0x7Fu) ? 0.0 : val;
 }
 
-const float IQ4NL_LUT[16] = float[16](
+const float IQ4NL_VALUES[16] = float[16](
     -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
        1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
 );
@@ -112,6 +112,13 @@ void unpack_iq_scaled(uint g, uint sgn4, float dl, out f16vec2 w0, out f16vec2 w
         float((g >> 24u) & 0xFFu) * (((sgn4 & 8u) != 0u) ? -dl : dl));
 }
 
+// Dynamic indexing of a constant array can expand into a select tree on
+// RADV. Stage the 16 values once per workgroup for the entire K sweep.
+#ifdef RDNA3_WMMA
+shared float IQ4NL_LUT[16];
+#else
+#define IQ4NL_LUT IQ4NL_VALUES
+#endif
 void load_w_tile(uint r_base, uint k0, uint total_rows) {
     uint tid = gl_LocalInvocationID.x;
     uint sub = tid & 3u;           // 4 threads/row -> 4 f16vec2 (8 weights) per thread, 100% coalesced!
@@ -146,22 +153,28 @@ void load_w_tile(uint r_base, uint k0, uint total_rows) {
             sh_a[dst + 1u] = f16vec2(vec2(float(bitfieldExtract(int(w0), 16, 8)), float(bitfieldExtract(int(w0), 24, 8))) * d);
             sh_a[dst + 2u] = f16vec2(vec2(float(bitfieldExtract(int(w1),  0, 8)), float(bitfieldExtract(int(w1),  8, 8))) * d);
             sh_a[dst + 3u] = f16vec2(vec2(float(bitfieldExtract(int(w1), 16, 8)), float(bitfieldExtract(int(w1), 24, 8))) * d);
-        } else if (FMT == 1u) {
+        } else if (FMT == 1u || FMT == 24u) {
             uint n_blk256 = pc.K >> 8u;
             uint b256 = blk32 >> 3u;
             uint ib = blk32 & 7u;
             float ds = 0.0, dm = 0.0;
-            if (sub == 0u) {
-                uint pb = (row * n_blk256 + b256) * 16u;
-                float d = h16_p(pb);
-                float dmin = h16_p(pb + 2u);
-                uint sc, mn;
-                scale_min_k4(ib, pb + 4u, sc, mn);
-                ds = d * float(sc);
-                dm = dmin * float(mn);
+            if (FMT == 24u) { // uniform Q4_K in Glimmer
+                uint pair = (row * n_blk256 + b256) * 2u;
+                ds = uintBitsToFloat(p.params[pair]);
+                dm = uintBitsToFloat(p.params[pair + 1u]);
+            } else {
+                if (sub == 0u) {
+                    uint pb = (row * n_blk256 + b256) * 16u;
+                    float d = h16_p(pb);
+                    float dmin = h16_p(pb + 2u);
+                    uint sc, mn;
+                    scale_min_k4(ib, pb + 4u, sc, mn);
+                    ds = d * float(sc);
+                    dm = dmin * float(mn);
+                }
+                ds = subgroupShuffle(ds, leader);
+                dm = subgroupShuffle(dm, leader);
             }
-            ds = subgroupShuffle(ds, leader);
-            dm = subgroupShuffle(dm, leader);
             uint cb = (row * n_blk256 + b256) * 128u;
             uint qoff = ((cb + (ib >> 1u) * 32u) >> 2u) + sub * 2u;
             uint sh = (ib & 1u) * 4u;
@@ -431,6 +444,18 @@ void load_w_tile(uint r_base, uint k0, uint total_rows) {
             sh_a[dst + 1u] = f16vec2((float(bitfieldExtract(g1, 16, 8)) + dv) * dl, (float(bitfieldExtract(g1, 24, 8)) + dv) * dl);
             sh_a[dst + 2u] = f16vec2((float(bitfieldExtract(g2,  0, 8)) + dv) * dl, (float(bitfieldExtract(g2,  8, 8)) + dv) * dl);
             sh_a[dst + 3u] = f16vec2((float(bitfieldExtract(g2, 16, 8)) + dv) * dl, (float(bitfieldExtract(g2, 24, 8)) + dv) * dl);
+        } else if (FMT == 23u) {
+            // Q4_1 encoder weights use the same 32-row cache tiles on Xe and RDNA.
+            uint block = (row & ~31u) * n_blk32 + blk32 * 32u + (row & 31u);
+            vec2 dm = unpackHalf2x16(p.params[block]);
+            uvec4 bytes = uvec4(c.codes[block * 4u + sub]) >> uvec4(0, 8, 16, 24);
+            vec4 lo = vec4(bytes & 15u) * dm.x + dm.y;
+            vec4 hi = vec4((bytes >> 4u) & 15u) * dm.x + dm.y;
+            uint base = r_loc * STRIDE2 + sub * 2u;
+            sh_a[base] = f16vec2(lo.xy);
+            sh_a[base + 1u] = f16vec2(lo.zw);
+            sh_a[base + 8u] = f16vec2(hi.xy);
+            sh_a[base + 9u] = f16vec2(hi.zw);
         } else if (FMT >= 18u && FMT <= 22u) {
             // 18=Q4_0, 19=Q4_1, 20=Q5_0, 21=Q5_1, 22=IQ4_NL (32-elem blocks)
             uint PB = (FMT == 18u || FMT == 22u) ? 2u : ((FMT == 19u) ? 4u : ((FMT == 20u) ? 6u : 8u));
@@ -509,6 +534,10 @@ void load_x_tile(uint n_base, uint k0) {
 void main() {
     uint tid = gl_LocalInvocationID.x;
 #ifdef RDNA3_WMMA
+    if (FMT == 8u || FMT == 22u) {
+        if (tid < 16u) IQ4NL_LUT[tid] = IQ4NL_VALUES[tid];
+        barrier();
+    }
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
     uint col = lane & 15u;

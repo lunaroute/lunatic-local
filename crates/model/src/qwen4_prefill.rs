@@ -12,6 +12,7 @@ use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 pub const PF_CHUNK: usize = 2048;
 pub const IDX_RAW_RING: usize = 4096;
+pub(crate) const PF_MAX_SEGS: usize = 256;
 const PF_SPLIT_K: u32 = 4;
 const PF_MOE_BN_TINY: u32 = 16;
 const PF_MOE_BN_SMALL: u32 = 32;
@@ -123,11 +124,12 @@ pub(crate) struct Qwen4Prefill {
     bufs: Vec<Buf>,
     trunk_steps: Vec<PfStep>,
     mtp_steps: Option<Vec<PfStep>>,
-    // Cached pre-recorded command buffer keyed by (n, do_mtp, sparse_pool_bucket, mode)
+    // Cached pre-recorded command buffer keyed by (n, do_mtp, sparse_pool_bucket, mode, seg_key)
     cached_n: usize,
     cached_mtp: bool,
-    cached_mode: u8, // 0=full, 1=skip_last_tail, 2=verify_all_rows
+    cached_mode: u8, // 0=full, 1=skip_last_tail, 2=verify_all_rows, 3=segmented_ro
     cached_sparse_key: u32,
+    cached_seg_key: (u32, u32, u32, u32), // (n_segs, max_seg_len, max_seg_pcount, max_seg_grp); all 0 when non-segmented
     allow_sparse: bool,
     cached_cmd: Option<RecordedCmd>,
     last_layer_kv_done_idx: Option<usize>,
@@ -205,14 +207,20 @@ impl Qwen4Prefill {
         let nk = cfg.n_group as usize;
         let d_state = cfg.d_state as usize;
         // QWEN4_PF_NCAP raises the chunk buffer size above PF_CHUNK (tuning; scratch grows linearly).
-        let n_cap = (ctx as usize).min(pf_ncap()).max(64);
+        // Bound the duration of each recorded graph on integrated RDNA GPUs.
+        let wave32 = use_qsa_wave32(gpu);
+        let allow_sparse = gpu.coopmat.f16_m == 8 || (wave32 && nh == nkv * 8 && hd == 256
+            && idx_h == 4 && idx_hd == 128 && top_blk == 512);
+        let cap = if wave32 { pf_ncap().min(512) } else { pf_ncap() };
+        let n_cap = (ctx as usize).min(cap).max(64);
 
         let mut bufs: Vec<Buf> = Vec::new();
         let mut pipes: Vec<Pipe> = Vec::new();
 
         // Core prefill buffers (~420 MiB at n_cap=2048; unioned scratch!)
-        // i_pf_frame holds [pos0, live_slot, n_state_slots, chunk_n | mrope_flag, mode, _, _, _, (t,y,x)*n_cap]!
-        let i_pf_frame = alloc_f32(&mut bufs, gpu, 8 + n_cap * 3)?;
+        // i_pf_frame holds [pos0, live_slot, n_state_slots, chunk_n | flags, mrope_mode, n_segs, seg_table_off, _,
+        //                   (t,y,x)*n_cap, (seg_off, seg_len, seg_pbase, seg_gbase)*PF_MAX_SEGS]!
+        let i_pf_frame = alloc_f32(&mut bufs, gpu, 8 + n_cap * 3 + PF_MAX_SEGS * 4)?;
         let i_pf_res_hc = alloc_f32(&mut bufs, gpu, n_cap * hc_dim)?;
         let i_pf_tok_emb = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_pf_ple_emb = alloc_f32(&mut bufs, gpu, n_cap * cfg.ple_emb_dim().max(1) as usize)?;
@@ -551,7 +559,6 @@ impl Qwen4Prefill {
                         &mut pipes,
                         pipe_q4_qsa_fa_opt(gpu, kv_q8, false, &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_med0], &bufs[i_pf_frame], dummy, dummy)?,
                     );
-                    let allow_sparse = gpu.coopmat.f16_m == 8;
                     let (pi_sparse, pi_iq_mm, pi_iq_mm_lg, pi_iq_prep, pi_idx_sc, pi_idx_top, pi_idx_union) = if allow_sparse {
                         let pi_sparse = push_pipe(
                             &mut pipes,
@@ -776,7 +783,8 @@ impl Qwen4Prefill {
             cached_mtp: false,
             cached_mode: 0,
             cached_sparse_key: 0,
-            allow_sparse: gpu.coopmat.f16_m == 8,
+            cached_seg_key: (0, 0, 0, 0),
+            allow_sparse,
             cached_cmd: None,
             last_layer_kv_done_idx,
             i_res_hc_m1,
@@ -832,8 +840,58 @@ impl Qwen4Prefill {
         self.last_layer_kv_done_idx.is_some()
     }
 
+    pub(crate) fn n_cap(&self) -> usize {
+        self.n_cap
+    }
+
+    pub(crate) fn seg_table_off(&self) -> usize {
+        8 + self.n_cap * 3
+    }
+
+    pub(crate) fn sparse_q_sub(&self) -> usize {
+        let max_pool_even = ((self.ctx / 4).max(1) as usize).next_multiple_of(2);
+        self.big0_bytes / (max_pool_even * 2)
+    }
+
+    pub(crate) fn max_union_groups(&self) -> usize {
+        self.n_cap.div_ceil(4)
+    }
+
+    pub(crate) fn allow_sparse(&self) -> bool {
+        self.allow_sparse
+    }
+
+    pub(crate) fn top_blk(&self) -> usize {
+        self.top_blk as usize
+    }
+
     pub(crate) fn run_chunk(&mut self, gpu: &Gpu, pos0: usize, n: usize, with_mtp: bool) -> Result<f64> {
         self.run_chunk_mode(gpu, None, pos0, n, with_mtp, 0)
+    }
+
+    /// Record (with 1-entry cache) and submit a read-only segmented multi-question prefill batch.
+    /// Each segment `0..n_segs` shares the prefix state at `[0..pos0)` independently without modifying
+    /// recurrent/conv/prefix KV/indexer state. Caller reads final hidden rows from `i_pf_res_hc`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_chunk_segmented(
+        &mut self,
+        gpu: &Gpu,
+        pos0: usize,
+        n: usize,
+        n_segs: usize,
+        max_seg_len: usize,
+        max_seg_pcount: usize,
+        max_seg_grp: usize,
+    ) -> Result<f64> {
+        self.run_chunk_inner(
+            gpu,
+            None,
+            pos0,
+            n,
+            false,
+            3,
+            (n_segs as u32, max_seg_len as u32, max_seg_pcount as u32, max_seg_grp as u32),
+        )
     }
 
     /// Record (with 1-entry cache) and submit the batched prefill/verify chunk starting at `pos0`.
@@ -848,23 +906,43 @@ impl Qwen4Prefill {
         with_mtp: bool,
         mode: u8,
     ) -> Result<f64> {
-        let do_mtp = with_mtp && self.mtp_steps.is_some();
-        let eff_mode = if mode == 1 && !do_mtp && self.last_layer_kv_done_idx.is_some() {
+        self.run_chunk_inner(gpu, keep_opt, pos0, n, with_mtp, mode, (0, 0, 0, 0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_chunk_inner(
+        &mut self,
+        gpu: &Gpu,
+        keep_opt: Option<&[Buf]>,
+        pos0: usize,
+        n: usize,
+        with_mtp: bool,
+        mode: u8,
+        seg_key: (u32, u32, u32, u32),
+    ) -> Result<f64> {
+        let is_seg = seg_key.0 > 0;
+        let do_mtp = !is_seg && with_mtp && self.mtp_steps.is_some();
+        let eff_mode = if is_seg {
+            3
+        } else if mode == 1 && !do_mtp && self.last_layer_kv_done_idx.is_some() {
             1
         } else if mode == 2 && keep_opt.is_some() {
             2
         } else {
             0
         };
-        let use_sparse = self.allow_sparse && (pos0 + n) > (self.top_blk as usize * 4 + 2);
-        let max_valid_pool = ((pos0 + n) / 4) as u32;
+        let eff_log_span = if is_seg { seg_key.1 as usize } else { n };
+        let use_sparse = self.allow_sparse && (pos0 + eff_log_span) > (self.top_blk as usize * 4 + 2);
+        let max_valid_pool = ((pos0 + eff_log_span) / 4) as u32;
         let sparse_key = if use_sparse { max_valid_pool.div_ceil(32) } else { 0 };
         if self.cached_cmd.is_none()
             || self.cached_n != n
             || self.cached_mtp != do_mtp
             || self.cached_mode != eff_mode
             || self.cached_sparse_key != sparse_key
+            || self.cached_seg_key != seg_key
         {
+            let (n_segs, max_seg_len, max_seg_pcount, max_seg_grp) = seg_key;
             let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(self.trunk_steps.len() + 96);
             let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(self.trunk_steps.len() + 96);
             let n32 = n as u32;
@@ -903,10 +981,10 @@ impl Qwen4Prefill {
                                 n_k_heads: self.n_k_heads,
                                 conv_dim: self.conv_dim,
                                 snap_stride: self.gdn_state_elems,
-                                n_tokens: n32,
+                                n_tokens: if is_seg { 0 } else { n32 },
                             };
                             pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                            meta.push((*pi, self.n_v_heads, kernels::Q4_GDN_CHUNK_GY, 1, *bar));
+                            meta.push((*pi, self.n_v_heads, kernels::Q4_GDN_CHUNK_GY, if is_seg { n_segs } else { 1 }, *bar));
                         }
                         PfStep::QsaFa { pi_dense, pi_sparse, pi_iq_mm, pi_iq_mm_lg, iq_m, iq_k, pi_iq_prep, pi_idx_sc, pi_idx_top, pi_idx_union, qsa_idx, bar } => {
                             if !use_sparse {
@@ -915,13 +993,15 @@ impl Qwen4Prefill {
                                     ctx: self.ctx,
                                     n_head: self.n_head,
                                     n_kv: self.n_kv,
-                                    n_tokens: n32,
+                                    n_tokens: if is_seg { 0 } else { n32 },
                                     scale: 1.0 / (self.hd as f32).sqrt(),
                                     mask_stride: 0,
                                     tmask_stride: 0,
                                 };
+                                let gx = if is_seg { max_seg_len.div_ceil(32) } else { n_qblks };
+                                let gz = if is_seg { n_segs } else { 1 };
                                 pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                                meta.push((*pi_dense, n_qblks, self.n_head, 1, *bar));
+                                meta.push((*pi_dense, gx, self.n_head, gz, *bar));
                             } else {
                                 let (p_iq, bm_iq, bn_iq) = if n > 512 { (*pi_iq_mm_lg, 64u32, 128u32) } else { (*pi_iq_mm, 64u32, 64u32) };
                                 let pc_iq = PcQ4Mm { m: *iq_m, n: n32, k: *iq_k, split_k: 1, hc: 1 };
@@ -931,41 +1011,67 @@ impl Qwen4Prefill {
                                 pushes.push(q4_op_push(PF_OP_IDX_Q_PREP_F16, self.idx_h, self.idx_hd, self.rope_dims, 0, 0, self.rms_eps, self.rope_base));
                                 meta.push((*pi_iq_prep, self.idx_h, n32, 1, true));
 
-                                let mut q_off = 0u32;
-                                while q_off < n32 {
-                                    let q_cnt = q_sub.min(n32 - q_off);
-                                    let sub_pool = ((pos0 as u32 + q_off + q_cnt) / 4).min(max_pool);
-                                    let pc_idx = PcQ4QsaIdx { layer: *qsa_idx, max_pool, q_off, q_cnt, top_blk: self.top_blk, scale: idx_sc };
+                                if is_seg {
+                                    let sub_pool = ((pos0 as u32 + max_seg_len) / 4).min(max_pool);
+                                    let pc_idx = PcQ4QsaIdx { layer: *qsa_idx, max_pool, q_off: 0, q_cnt: max_seg_len, top_blk: self.top_blk, scale: idx_sc };
                                     pushes.push(bytemuck::bytes_of(&pc_idx).to_vec());
-                                    meta.push((*pi_idx_sc, q_cnt.div_ceil(32), sub_pool.div_ceil(32).max(1), 1, true));
+                                    meta.push((*pi_idx_sc, max_seg_len.div_ceil(32), sub_pool.div_ceil(32).max(1), n_segs, true));
                                     pushes.push(bytemuck::bytes_of(&pc_idx).to_vec());
-                                    meta.push((*pi_idx_top, q_cnt, 1, 1, true));
-                                    q_off += q_cnt;
+                                    meta.push((*pi_idx_top, max_seg_len, 1, n_segs, true));
+
+                                    let pc_u = PcQ4QsaIdx { layer: *qsa_idx, max_pool, q_off: 0, q_cnt: max_seg_len, top_blk: self.top_blk, scale: idx_sc };
+                                    pushes.push(bytemuck::bytes_of(&pc_u).to_vec());
+                                    meta.push((*pi_idx_union, max_seg_grp, 1, n_segs, true));
+
+                                    let pc_sp = PcQ4QsaFaSparse {
+                                        layer: *qsa_idx,
+                                        ctx: self.ctx,
+                                        n_head: self.n_head,
+                                        n_kv: self.n_kv,
+                                        n_tokens: 0,
+                                        top_blk: self.top_blk,
+                                        scale: 1.0 / (self.hd as f32).sqrt(),
+                                    };
+                                    pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
+                                    meta.push((*pi_sparse, max_seg_grp, self.n_kv, n_segs, true));
+                                } else {
+                                    let mut q_off = 0u32;
+                                    while q_off < n32 {
+                                        let q_cnt = q_sub.min(n32 - q_off);
+                                        let sub_pool = ((pos0 as u32 + q_off + q_cnt) / 4).min(max_pool);
+                                        let pc_idx = PcQ4QsaIdx { layer: *qsa_idx, max_pool, q_off, q_cnt, top_blk: self.top_blk, scale: idx_sc };
+                                        pushes.push(bytemuck::bytes_of(&pc_idx).to_vec());
+                                        meta.push((*pi_idx_sc, q_cnt.div_ceil(32), sub_pool.div_ceil(32).max(1), 1, true));
+                                        pushes.push(bytemuck::bytes_of(&pc_idx).to_vec());
+                                        meta.push((*pi_idx_top, q_cnt, 1, 1, true));
+                                        q_off += q_cnt;
+                                    }
+
+                                    // 4-Query SLM Hash Union: merges sel[4*g..4*g+4] -> i_big0 [ceil(N/4), 2049 u32]!
+                                    let n_grp = n32.div_ceil(4);
+                                    let pc_u = PcQ4QsaIdx { layer: *qsa_idx, max_pool, q_off: 0, q_cnt: n32, top_blk: self.top_blk, scale: idx_sc };
+                                    pushes.push(bytemuck::bytes_of(&pc_u).to_vec());
+                                    meta.push((*pi_idx_union, n_grp, 1, 1, true));
+
+                                    // 4-Query Union (32 Q-rows!) Gather Sparse XMX FlashAttention-2!
+                                    let pc_sp = PcQ4QsaFaSparse {
+                                        layer: *qsa_idx,
+                                        ctx: self.ctx,
+                                        n_head: self.n_head,
+                                        n_kv: self.n_kv,
+                                        n_tokens: n32,
+                                        top_blk: self.top_blk,
+                                        scale: 1.0 / (self.hd as f32).sqrt(),
+                                    };
+                                    pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
+                                    meta.push((*pi_sparse, n_grp, self.n_kv, 1, true));
                                 }
-
-                                // 4-Query SLM Hash Union: merges sel[4*g..4*g+4] -> i_big0 [ceil(N/4), 2049 u32]!
-                                let n_grp = n32.div_ceil(4);
-                                let pc_u = PcQ4QsaIdx { layer: *qsa_idx, max_pool, q_off: 0, q_cnt: n32, top_blk: self.top_blk, scale: idx_sc };
-                                pushes.push(bytemuck::bytes_of(&pc_u).to_vec());
-                                meta.push((*pi_idx_union, n_grp, 1, 1, true));
-
-                                // 4-Query Union (32 Q-rows!) Gather Sparse XMX FlashAttention-2!
-                                let pc_sp = PcQ4QsaFaSparse {
-                                    layer: *qsa_idx,
-                                    ctx: self.ctx,
-                                    n_head: self.n_head,
-                                    n_kv: self.n_kv,
-                                    n_tokens: n32,
-                                    top_blk: self.top_blk,
-                                    scale: 1.0 / (self.hd as f32).sqrt(),
-                                };
-                                pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                                meta.push((*pi_sparse, n_grp, self.n_kv, 1, true));
                             }
                         }
                         PfStep::Op { pi, push, gx, gy_is_n, bar } => {
                             pushes.push(push.clone());
-                            meta.push((*pi, *gx, if *gy_is_n { n32 } else { 1 }, 1, *bar));
+                            let gz = if is_seg && !*gy_is_n { n_segs } else { 1 };
+                            meta.push((*pi, *gx, if *gy_is_n { n32 } else { 1 }, gz, *bar));
                         }
                         PfStep::HcLo { pi, lr, stride, hc, inv_hc, bar } => {
                             pushes.push(q4_op_push(PF_OP_HC_LO_SILU_F16, *lr, *stride, *hc, hc_sk, n32, *inv_hc, 0.0));
@@ -976,9 +1082,17 @@ impl Qwen4Prefill {
                             meta.push((*pi, 1, 1, 1, *bar));
                         }
                         PfStep::IdxPool { pi, layer, pass, bar } => {
-                            pushes.push(q4_op_push(PF_OP_IDX_K_POOL, *layer, self.ctx, self.idx_hd, self.rope_dims, *pass, self.rms_eps, self.rope_base));
-                            let gx = if *pass == 0 { n32 } else { n32.div_ceil(4) + 1 };
-                            meta.push((*pi, gx, 1, 1, *bar));
+                            if is_seg {
+                                // Segmented batch only populates sparse pooled blocks (no i_idx_raw writes!).
+                                if use_sparse && *pass == 1 && max_seg_pcount > 0 {
+                                    pushes.push(q4_op_push(PF_OP_IDX_K_POOL, *layer, self.ctx, self.idx_hd, self.rope_dims, *pass, self.rms_eps, self.rope_base));
+                                    meta.push((*pi, max_seg_pcount, 1, n_segs, *bar));
+                                }
+                            } else {
+                                pushes.push(q4_op_push(PF_OP_IDX_K_POOL, *layer, self.ctx, self.idx_hd, self.rope_dims, *pass, self.rms_eps, self.rope_base));
+                                let gx = if *pass == 0 { n32 } else { n32.div_ceil(4) + 1 };
+                                meta.push((*pi, gx, 1, 1, *bar));
+                            }
                         }
                         PfStep::F32ToF16 { pi, k, bar } => {
                             let pairs = (n32 * *k) / 2;
@@ -994,7 +1108,7 @@ impl Qwen4Prefill {
             };
             let trunk_slice = match eff_mode {
                 1 => &self.trunk_steps[..self.last_layer_kv_done_idx.unwrap()],
-                2 => &self.trunk_steps[..self.trunk_steps.len() - 1], // omit CopyLast; append full n-row Copy below!
+                2 | 3 => &self.trunk_steps[..self.trunk_steps.len() - 1], // omit CopyLast; append full n-row Copy (mode 2) or read i_pf_res_hc directly (mode 3)!
                 _ => &self.trunk_steps[..],
             };
             push_list(trunk_slice, &mut pushes, &mut meta);
@@ -1026,6 +1140,7 @@ impl Qwen4Prefill {
             self.cached_mtp = do_mtp;
             self.cached_mode = eff_mode;
             self.cached_sparse_key = sparse_key;
+            self.cached_seg_key = seg_key;
         }
         gpu.submit_recorded(self.cached_cmd.as_ref().unwrap())
     }

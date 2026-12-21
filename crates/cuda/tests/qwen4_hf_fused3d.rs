@@ -374,9 +374,14 @@ fn swift_qwen4_hf_fused3d_bf16_and_fp8_match_split_experts_bit_exact() -> Result
 
     let tmp = tempfile::tempdir()?;
     let prompt = [3u32, 11, 7, 19, 5, 13, 2, 29, 41, 17, 23, 31];
-    let opts = CudaOpts::fast(false);
-
-    for (label, fp8_experts) in [("BF16", false), ("FP8", true)] {
+    for (label, fp8_experts, force_nvfp4, expected) in [
+        ("BF16", false, false, "nvfp4(requantized:bf16)"),
+        ("FP8", true, false, "mxfp8"),
+        ("FP8-opt-in-4bit", true, true, "nvfp4(requantized:fp8)"),
+    ] {
+        let mut opts = CudaOpts::fast(false);
+        opts.qwen4_nvfp4_moe = force_nvfp4;
+        opts.disable_fp8_weights(); // --bf16 must not force FP8 experts to 4 bits.
         let dir_fused = tmp.path().join(format!("swift-fused-{label}"));
         let dir_split = tmp.path().join(format!("swift-split-{label}"));
         write_toy_swift_qwen4_hf(&dir_fused, true, fp8_experts)?;
@@ -387,6 +392,8 @@ fn swift_qwen4_hf_fused3d_bf16_and_fp8_match_split_experts_bit_exact() -> Result
         let mut eng_fused = Qwen4Cuda::open_with_device(&dir_fused, None, 256, 64, opts, Some("0"))?;
         let mut eng_split = Qwen4Cuda::open_with_device(&dir_split, None, 256, 64, opts, Some("0"))?;
 
+        assert_eq!(eng_fused.experts_precision().label(), expected);
+        assert_eq!(eng_split.experts_precision().label(), expected);
         let mut toks_fused = Vec::new();
         let mut toks_fused_2 = Vec::new();
         let mut toks_split = Vec::new();

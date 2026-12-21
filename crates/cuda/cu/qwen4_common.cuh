@@ -264,8 +264,10 @@ struct Q4Df2AttnArgs {
     int32_t win;
     float rope_theta;
     float eps;
+    int32_t causal;
+    int32_t _pad;
 };
-static_assert(sizeof(Q4Df2AttnArgs) == 128, "Q4Df2AttnArgs size");
+static_assert(sizeof(Q4Df2AttnArgs) == 136, "Q4Df2AttnArgs size");
 
 struct Q4Df2SelectArgs {
     const float* logits_f32;
@@ -289,8 +291,11 @@ struct Q4Df2SelectArgs {
     int32_t top_k;
     int32_t hidden;
     float out_mult;
+    int32_t valid_vocab;
+    float post_softcap;
+    float* confidences;
 };
-static_assert(sizeof(Q4Df2SelectArgs) == 144, "Q4Df2SelectArgs size");
+static_assert(sizeof(Q4Df2SelectArgs) == 160, "Q4Df2SelectArgs size");
 
 struct Q4QuantNvfp4Args {
     const void* src;

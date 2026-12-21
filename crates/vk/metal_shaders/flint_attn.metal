@@ -306,10 +306,22 @@ kernel void main0(
 
     uint q_blk = tgid.x;
     uint h = tgid.y;
-    uint N = (pc.split_k > 0u) ? pc.split_k : b4u[3];
-    uint q_start = q_blk * 32u;
-    if (q_start >= N) { return; }
-    uint q_len = min(32u, N - q_start);
+    uint n_segs = ((b4u[3] & 0x40000000u) != 0u) ? b4u[5] : 0u;
+    uint N = (pc.split_k > 0u) ? pc.split_k : (b4u[3] & 0x0FFFFFFFu);
+    uint seg_off = 0u;
+    uint seg_len = N;
+    if (n_segs > 0u) {
+        uint seg_idx = tgid.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = b4u[6] + seg_idx * 4u;
+        seg_off = b4u[stab];
+        seg_len = b4u[stab + 1u];
+    }
+    uint q_local = q_blk * 32u;
+    if (q_local >= seg_len) { return; }
+    uint q_len = min(32u, seg_len - q_local);
+    uint q_start = seg_off + q_local;
+    uint log_q_pos0 = pos0 + q_local;
     uint kvh = h / (pc.n_head / pc.n_kv);
 
     for (uint r = sg; r < 32u; r += 8u) {
@@ -343,8 +355,8 @@ kernel void main0(
         o_reg[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
-    uint max_k_pos = pos0 + q_start + q_len;
-    uint min_k_pos = (pc.n_swa > 0u && pos0 + q_start + 1u > pc.n_swa) ? (pos0 + q_start + 1u - pc.n_swa) : 0u;
+    uint max_k_pos = log_q_pos0 + q_len;
+    uint min_k_pos = (pc.n_swa > 0u && log_q_pos0 + 1u > pc.n_swa) ? (log_q_pos0 + 1u - pc.n_swa) : 0u;
     uint k_begin = min_k_pos & ~31u;
 
     for (uint k_start = k_begin; k_start < max_k_pos; k_start += 32u) {
@@ -353,7 +365,9 @@ kernel void main0(
         for (uint c = sg; c < 32u; c += 8u) {
             uint dst = c * SD;
             if (c < k_len) {
-                uint kp = (pc.n_swa > 0u) ? ((k_start + c) % pc.kv_len) : (k_start + c);
+                uint k_log = k_start + c;
+                uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+                uint kp = (pc.n_swa > 0u) ? (k_phys % pc.kv_len) : k_phys;
                 load_kv128_sg32(b1u, kv_layer_base + kp * slot_stride + kvh * head_u32, dst, lane, sh_kv);
             } else {
                 sh_kv[dst + lane]       = half2(0.0h);
@@ -385,7 +399,7 @@ kernel void main0(
         #pragma unroll
         for (uint rr = 0u; rr < 4u; ++rr) {
             uint r = sg * 4u + rr;
-            uint q_pos = pos0 + q_start + r;
+            uint q_pos = log_q_pos0 + r;
             uint k_pos = k_start + lane;
             bool keep = (r < q_len) && (lane < k_len) && (k_pos <= q_pos);
             if (pc.n_swa > 0u && keep) {
@@ -417,7 +431,9 @@ kernel void main0(
         for (uint c = sg; c < 32u; c += 8u) {
             uint dst = c * SD;
             if (c < k_len) {
-                uint kp = (pc.n_swa > 0u) ? ((k_start + c) % pc.kv_len) : (k_start + c);
+                uint k_log = k_start + c;
+                uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+                uint kp = (pc.n_swa > 0u) ? (k_phys % pc.kv_len) : k_phys;
                 load_kv128_sg32(b1u, kv_layer_base + kp * slot_stride + (pc.n_kv + kvh) * head_u32, dst, lane, sh_kv);
             } else {
                 sh_kv[dst + lane]       = half2(0.0h);

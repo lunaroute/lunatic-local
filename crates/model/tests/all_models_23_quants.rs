@@ -1,3 +1,5 @@
+#![cfg(feature = "vulkan")]
+
 //! End-to-end Vulkan / Metal 4 parity tests across ALL non-Qwen4 models
 //! (`Qwen3.5 Dense`, `Qwen3.5 MoE`, `Flint v1.1`, `Inkling-2-Mini`) exercising ALL 23 `Canonical` GGUF quantizations
 //! (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`,
@@ -199,7 +201,7 @@ fn qwen35_dense_all_23_quants_decode_and_prefill_parity() -> Result<()> {
 
     let mut kv = Vec::new();
     let mut n_kv_cnt = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv_cnt += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen35"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen35-All23"));
     kv!(put_kv_u32(&mut kv, "qwen35.block_count", n_trunk as u32));
@@ -338,7 +340,7 @@ fn qwen35_moe_all_23_quants_decode_and_prefill_parity() -> Result<()> {
 
     let mut kv = Vec::new();
     let mut n_kv_cnt = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv_cnt += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen35moe"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen35MoE-All23"));
     kv!(put_kv_u32(&mut kv, "qwen35moe.block_count", n_trunk as u32));
@@ -440,6 +442,14 @@ fn qwen35_moe_all_23_quants_decode_and_prefill_parity() -> Result<()> {
 }
 
 #[test]
+fn flint_xe_burst_verification_requires_opt_in() {
+    let Some(gpu) = hardware_gpu() else { return };
+    if cfg!(target_os = "linux") && gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
+        assert_eq!(model::flint_gpu::FlintGpu::suffix_enabled(&gpu), std::env::var("LUNATIC_SUFFIX").as_deref() == Ok("1"));
+    }
+}
+
+#[test]
 fn flint_all_23_quants_decode_and_prefill_parity() -> Result<()> {
     let Some(gpu) = hardware_gpu() else { return Ok(()); };
 
@@ -466,7 +476,7 @@ fn flint_all_23_quants_decode_and_prefill_parity() -> Result<()> {
 
     let mut kv = Vec::new();
     let mut n_kv_cnt = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv_cnt += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "flint"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Flint-All23"));
     kv!(put_kv_u32(&mut kv, "flint.block_count", n_layer as u32));
@@ -594,7 +604,7 @@ fn inkling_all_23_quants_decode_batch_and_prefill_parity() -> Result<()> {
 
     let mut kv = Vec::new();
     let mut n_kv_cnt = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv_cnt += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "inkling2_loop"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Inkling-All23"));
     kv!(put_kv_u32(&mut kv, "inkling2_loop.block_count", n_phys as u32));

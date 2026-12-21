@@ -11,9 +11,10 @@ path = "src/lib.rs"
 
 [features]
 default = ["vulkan"]
-vulkan = ["dep:vk", "dep:kernels", "model/vulkan", "serve/vulkan"]
-metal = ["vulkan", "model/metal", "serve/metal"]
-cuda = ["serve/cuda", "dep:cuda", "cuda/cuda"]
+vulkan = ["dep:vk", "dep:kernels", "model/vulkan", "serve/vulkan", "lunatic-asr/vulkan"]
+metal = ["vulkan", "model/metal", "serve/metal", "lunatic-asr/metal"]
+cuda = ["serve/cuda", "dep:cuda", "cuda/cuda", "lunatic-asr/cuda"]
+cpu = ["lunatic-asr"]
 
 [[bin]]
 name = "m_batch_probe"
@@ -37,8 +38,30 @@ name = "perf_flint"
 path = "src/bin/perf_flint.rs"
 
 [[bin]]
+name = "perf_glimmer_xe"
+path = "src/bin/perf_glimmer_xe.rs"
+required-features = ["vulkan"]
+
+[[bin]]
+name = "perf_glimmer"
+path = "src/bin/perf_glimmer.rs"
+
+[[bin]]
+name = "perf_glimmer_cuda"
+path = "src/bin/perf_glimmer_cuda.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "perf_nemotron"
+path = "src/bin/perf_nemotron.rs"
+
+[[bin]]
 name = "perf_qwen35"
 path = "src/bin/perf_qwen35.rs"
+
+[[bin]]
+name = "perf_nemochonk"
+path = "src/bin/perf_nemochonk.rs"
 
 [[bin]]
 name = "cpu_gemv"
@@ -81,6 +104,7 @@ path = "src/bin/perf_verify.rs"
 required-features = ["vulkan"]
 
 [dependencies]
+lunatic-asr = { path = "../lunatic-asr", default-features = false, optional = true }
 anyhow.workspace = true
 cuda = { path = "../cuda", optional = true }
 gguf = { path = "../gguf" }
@@ -90,6 +114,7 @@ sidecar = { path = "../sidecar" }
 kernels = { path = "../kernels", optional = true }
 vk = { path = "../vk", optional = true }
 serve = { path = "../serve", default-features = false }
+serde_json.workspace = true
 tokenizer = { path = "../tokenizer" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 half.workspace = true

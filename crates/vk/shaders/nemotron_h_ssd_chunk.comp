@@ -1,0 +1,129 @@
+#version 450
+// Vulkan 1.3 Compute Mamba-2 SSM Scan / Chunk Counterpart (`nemotron_h_ssd_chunk.comp`).
+// Matches `nemotron_h_ssd_chunk.metal` bindings & push constants cleanly across all Vulkan devices.
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer B0f { float f[]; } b0;
+layout(binding = 1) readonly buffer B1f { float f[]; } b1;
+layout(binding = 2) readonly buffer B2f { float f[]; } b2;
+layout(binding = 3) buffer          B3f { float f[]; } b3;
+layout(binding = 4) buffer          B4f { float f[]; } b4;
+layout(binding = 5) readonly buffer B5u { uint  u[]; } b5;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint a0;
+    uint a1;
+    uint a2;
+    uint a3;
+    uint a4;
+    float f0;
+    float f1;
+} pc;
+
+float softplus_f(float x) {
+    return (x > 20.0) ? x : log(1.0 + exp(x));
+}
+float silu_f(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+shared float sh_B[128];
+shared float sh_C[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint h = gl_WorkGroupID.x;
+    uint p = gl_WorkGroupID.y * 8u + warp;
+
+    uint d_inner = pc.a0;
+    uint H = pc.a1 & 0xFFFFu;
+    uint P = pc.a1 >> 16u;
+    uint N = pc.a2 & 0xFFFFu;
+    uint G = pc.a2 >> 16u;
+    if (h >= H) { return; }
+
+    uint d_xbc = d_inner + 2u * G * N;
+    uint d_in = d_inner + d_xbc + H;
+    uint t_beg = (pc.a3 != 0u) ? 0u : b5.u[gl_WorkGroupID.z * 2u];
+    uint t_end = (pc.a3 != 0u) ? pc.a3 : b5.u[gl_WorkGroupID.z * 2u + 1u];
+
+    uint meta = pc.a4;
+    uint m_idx = meta & 0xFFu;
+    uint src_bank = (meta >> 8u) & 3u;
+    uint dst_mode = (meta >> 10u) & 7u;
+    uint ring_save = (meta >> 13u) & 1u;
+    uint bank_mask = (((meta >> 14u) & 1u) != 0u) ? 3u : 1u;
+    uint n_mamba = meta >> 15u;
+
+    uint ssm_bank_elems = n_mamba * d_inner * N;
+    uint lyr_elems = m_idx * d_inner * N;
+    bool p_ok = (p < P);
+    uint hp = h * P + p;
+    uint g_idx = h / (H / G);
+
+    float st[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    if (p_ok) {
+        uint s_off = src_bank * ssm_bank_elems + lyr_elems + hp * N;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            uint n = lane * 4u + k;
+            if (n < N) { st[k] = b3.f[s_off + n]; }
+        }
+    }
+
+    float dt_b = b2.f[h];
+    float A = b2.f[H + h];
+    float D_skip = b2.f[2u * H + h];
+
+    for (uint tok = t_beg; tok < t_end; ++tok) {
+        uint xbc_base = tok * d_xbc;
+        if (tid < N) {
+            sh_B[tid] = b1.f[xbc_base + d_inner + g_idx * N + tid];
+            sh_C[tid] = b1.f[xbc_base + d_inner + G * N + g_idx * N + tid];
+        }
+        barrier();
+
+        if (p_ok) {
+            uint z_base = tok * d_in;
+            float dt = softplus_f(b0.f[z_base + d_inner + d_xbc + h] + dt_b);
+            float dA = exp(dt * A);
+            float xp = b1.f[xbc_base + hp];
+            float zv = b0.f[z_base + hp];
+            float acc = 0.0;
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                uint n = lane * 4u + k;
+                if (n < N) {
+                    float ns = fma(dA, st[k], (dt * sh_B[n]) * xp);
+                    st[k] = ns;
+                    acc = fma(ns, sh_C[n], acc);
+                }
+            }
+            float y_ssm = subgroupAdd(acc) + D_skip * xp;
+            if (lane == 0u) {
+                b4.f[tok * d_inner + hp] = silu_f(zv) * y_ssm;
+            }
+            if (ring_save != 0u && dst_mode < 4u) {
+                uint d0_off = ((src_bank + (tok - t_beg)) & bank_mask) * ssm_bank_elems + lyr_elems + hp * N;
+                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                    uint n = lane * 4u + k;
+                    if (n < N) { b3.f[d0_off + n] = st[k]; }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (p_ok && ring_save == 0u && dst_mode < 4u) {
+        uint d_off = dst_mode * ssm_bank_elems + lyr_elems + hp * N;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            uint n = lane * 4u + k;
+            if (n < N) { b3.f[d_off + n] = st[k]; }
+        }
+    }
+}

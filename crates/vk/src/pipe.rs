@@ -22,6 +22,8 @@ pub struct RecordedCmd {
     device: ash::Device,
 }
 
+pub struct RecordedChain(Vec<RecordedCmd>);
+
 impl Drop for RecordedCmd {
     fn drop(&mut self) {
         unsafe {
@@ -246,12 +248,15 @@ impl Gpu {
                         &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                         None,
                     )?;
+                    // spec_data is tightly packed in caller order. Shader IDs can
+                    // be sparse (e.g. ASR uses 0 for the op and 2 for local size).
                     let spec_entries: Vec<vk::SpecializationMapEntry> = spec
                         .iter()
-                        .map(|(id, _)| {
+                        .enumerate()
+                        .map(|(index, (id, _))| {
                             vk::SpecializationMapEntry::default()
                                 .constant_id(*id)
-                                .offset(*id * 4)
+                                .offset(index as u32 * 4)
                                 .size(4)
                         })
                         .collect();
@@ -471,6 +476,40 @@ impl Gpu {
 
     /// Record a static sequence of items into a reusable command buffer once.
     pub fn record_items(&self, items: &[Item]) -> Result<RecordedCmd> {
+        self.record_batch(items, false)
+    }
+
+    /// Preserve separate watchdog-sized submissions while letting the GPU
+    /// execute the next batch without a host round trip. The first barrier of
+    /// each continuation orders both shader writes and transfer copies.
+    pub fn record_chain(&self, items: &[Item], batch: usize) -> Result<RecordedChain> {
+        let commands = items.chunks(batch).enumerate()
+            .map(|(i, chunk)| self.record_batch(chunk, i != 0))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(RecordedChain(commands))
+    }
+
+    pub fn submit_chain(&self, chain: &RecordedChain) -> Result<f64> {
+        let start = std::time::Instant::now();
+        unsafe {
+            // Keep the submission window bounded even at very long contexts.
+            for window in chain.0.chunks(4) {
+                for rec in window {
+                    let cmds = [rec.cmd];
+                    let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+                    if let Err(e) = self.device.queue_submit(self.queue, &[submit], vk::Fence::null()) {
+                        // Earlier batches may still reference the graph's buffers.
+                        let _ = self.device.queue_wait_idle(self.queue);
+                        return Err(e.into());
+                    }
+                }
+                self.device.queue_wait_idle(self.queue)?;
+            }
+        }
+        Ok(start.elapsed().as_secs_f64())
+    }
+
+    fn record_batch(&self, items: &[Item], continuation: bool) -> Result<RecordedCmd> {
         unsafe {
             let alloc_info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.cmd_pool)
@@ -479,6 +518,13 @@ impl Gpu {
             let cmd = self.device.allocate_command_buffers(&alloc_info)?[0];
             self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
             let mut cur_pipe = vk::Pipeline::null();
+            if continuation {
+                let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+                let writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+                let bar = vk::MemoryBarrier::default().src_access_mask(writes)
+                    .dst_access_mask(writes | vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ);
+                self.device.cmd_pipeline_barrier(cmd, stages, stages, vk::DependencyFlags::empty(), &[bar], &[], &[]);
+            }
             let mut has_transfer_pending = false;
             for (n, it) in items.iter().enumerate() {
                 let is_copy = matches!(it, Item::Copy(..) | Item::Fill(..));

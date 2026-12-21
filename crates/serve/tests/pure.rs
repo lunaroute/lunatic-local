@@ -17,11 +17,25 @@ fn chat_render_shape() {
          <|im_start|>user\nhi<|im_end|>\n\
          <|im_start|>assistant\nhello<|im_end|>\n\
          <|im_start|>user\nbye<|im_end|>\n\
-         <|im_start|>assistant\n"
+         <|im_start|>assistant\n<think>\n"
     );
     let s2 = Engine::render_chat(None, &[("user".into(), "hi".into())]);
     assert!(s2.starts_with("<|im_start|>user\n"));
-    assert!(s2.ends_with("<|im_start|>assistant\n"));
+    assert!(s2.ends_with("<|im_start|>assistant\n<think>\n"));
+
+    let s_off = Engine::render_chat_effort(None, &[("user".into(), "hi".into())], Some("none"));
+    assert!(s_off.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    let s_high = Engine::render_chat_effort(None, &[("user".into(), "hi".into())], Some("high"));
+    assert!(s_high.ends_with("<|im_start|>assistant\n<think>\n"));
+
+    assert_eq!(
+        Engine::render_chat_flint_effort(None, &[("user".into(), "hi".into())], None),
+        "<|user|>hi<|assistant|>"
+    );
+    assert_eq!(
+        Engine::render_chat_flint_effort(None, &[("user".into(), "hi".into())], Some("none")),
+        "<|user|>hi<|assistant|><think></think>"
+    );
 }
 
 #[test]
@@ -695,6 +709,134 @@ fn prepare_prompt_matches_system_block_array_token_count() {
 }
 
 #[test]
+fn qwen35_chat_closes_an_empty_reasoning_span_like_the_checkpoint() {
+    use serve::http::prepare_prompt;
+    use serve::{GenReq, ModelDialect};
+
+    let tok = make_test_tokenizer(false);
+    let mut req = GenReq {
+        messages: vec![("user".into(), "hi".into())],
+        system: None,
+        max_new: 0,
+        sample: None,
+        stream: false,
+        reasoning_effort: None,
+    };
+    let head = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    let closed = tok.encode(&format!("{head}<think>\n\n</think>\n\n")).unwrap();
+    let open = tok.encode(&format!("{head}<think>\n")).unwrap();
+    let off = serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}});
+    let disabled = serde_json::json!({"thinking": {"type": "disabled"}});
+    let enabled = serde_json::json!({"thinking": {"type": "enabled"}});
+    for (effort, default, raw, ids, expect_open) in [
+        (Some("none"), None, None, &closed, false),
+        (None, Some("off"), None, &closed, false),
+        (None, None, Some(&off), &closed, false),
+        (None, Some("high"), Some(&disabled), &closed, false),
+        (None, Some("none"), Some(&enabled), &open, true),
+        (Some("low"), Some("none"), None, &open, true),
+        (None, None, None, &open, true),
+    ] {
+        req.reasoning_effort = effort.map(str::to_owned);
+        let p = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], default, &req, vec![], raw).unwrap();
+        assert_eq!(&p.ids, ids);
+        assert_eq!(p.qwen4_thinking_open, expect_open);
+    }
+}
+
+#[test]
+fn qwen35_and_flint_chat_and_messages_route_only_a_leading_reasoning_span() {
+    use serve::http::{collect_anthropic_text_message, drive_openai_chat_stream, OpenAiDelta};
+
+    let tok = make_test_tokenizer(false);
+    assert!(!tok.is_qwen4());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        for (thinking_open, source, reason, answer, finish, anth_stop, anth_seq) in [
+            (false, "<think>未完…", "未完…", "", "length", "max_tokens", None),
+            (false, "<think>STOP before</think>408STOP", "STOP before", "408", "stop", "stop_sequence", Some("STOP")),
+            (true, "STOP before</think>408STOP", "STOP before", "408", "stop", "stop_sequence", Some("STOP")),
+            (false, "<think></think>answer", "", "answer", "stop", "end_turn", None),
+            (false, "</think>answer", "", "answer", "stop", "end_turn", None),
+            (false, "plain", "", "plain", "stop", "end_turn", None),
+            (false, "say <think>x</think>", "", "say <think>x</think>", "stop", "end_turn", None),
+            (false, "<think>a</think><think>b</think>", "a", "<think>b</think>", "stop", "end_turn", None),
+            (false, "<think>a</think><tool_call>x</tool_call>!", "a", "<tool_call>x</tool_call>!", "stop", "end_turn", None),
+        ] {
+            let ids = tok.encode(source).unwrap();
+            let cap = ids.len() + usize::from(finish != "length" && !source.ends_with("STOP"));
+
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            for &t in &ids {
+                tx.send(t).unwrap();
+            }
+            drop(tx);
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            let (n, why) = drive_openai_chat_stream(
+                &tok,
+                true,
+                thinking_open,
+                false,
+                false,
+                cap,
+                vec!["STOP".into()],
+                rx,
+                &mut |delta| {
+                    match delta {
+                        OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                        OpenAiDelta::Content(s) => content.push_str(&s),
+                        OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call for a non-Qwen4 tokenizer"),
+                    }
+                    true
+                },
+            )
+            .await;
+            assert_eq!((n, why), (ids.len(), finish), "{source}");
+            assert_eq!(reasoning, reason, "{source}");
+            assert_eq!(content, answer, "{source}");
+
+            // Anthropic `/v1/messages` buffered collector must split thinking blocks and report stop_sequence identically!
+            let (tx_m, rx_m) = tokio::sync::mpsc::unbounded_channel();
+            for &t in &ids {
+                tx_m.send(t).unwrap();
+            }
+            drop(tx_m);
+            let msg = collect_anthropic_text_message(
+                &tok,
+                true,
+                thinking_open,
+                cap,
+                vec!["STOP".into()],
+                rx_m,
+            )
+            .await;
+            assert_eq!(msg["stop_reason"], anth_stop, "anthropic stop_reason for {source}: {msg}");
+            match anth_seq {
+                Some(s) => assert_eq!(msg["stop_sequence"], s, "{source}"),
+                None => assert!(msg["stop_sequence"].is_null(), "{source}"),
+            }
+            let blocks = msg["content"].as_array().unwrap();
+            if !reason.is_empty() && !answer.is_empty() {
+                assert_eq!(blocks.len(), 2, "{source}: {msg}");
+                assert_eq!(blocks[0]["type"], "thinking");
+                assert_eq!(blocks[0]["thinking"], reason);
+                assert_eq!(blocks[1]["type"], "text");
+                assert_eq!(blocks[1]["text"], answer);
+            } else if !reason.is_empty() {
+                assert_eq!(blocks.len(), 1, "{source}: {msg}");
+                assert_eq!(blocks[0]["type"], "thinking");
+                assert_eq!(blocks[0]["thinking"], reason);
+            } else {
+                assert_eq!(blocks.len(), 1, "{source}: {msg}");
+                assert_eq!(blocks[0]["type"], "text");
+                assert_eq!(blocks[0]["text"], answer);
+            }
+        }
+    });
+}
+
+#[test]
 fn issue27_qwen4_anthropic_thinking_stray_close_and_sse_disconnect() {
     use serve::http::{drive_openai_chat_stream, prepare_prompt, OpenAiDelta};
     use serve::qwen4_chat::parse_qwen4_generated_ids;
@@ -853,7 +995,7 @@ fn issue27_live_http_qwen4_messages_and_tcp_disconnect_cancels_generation() -> a
 
         let mut kv = Vec::new();
         let mut n_kv = 0u64;
-        macro_rules! kv { ($ex:expr) => {{ $ex; n_kv += 1; }}; }
+        macro_rules! kv { ($ex:expr_2021) => {{ $ex; n_kv += 1; }}; }
         kv!(kv_str(&mut kv, "general.architecture", "qwen4exp"));
         kv!(kv_str(&mut kv, "general.name", "Qwen4-HTTP-Test"));
         kv!(kv_str(&mut kv, "tokenizer.ggml.model", "gpt2"));
@@ -1094,10 +1236,169 @@ fn issue27_live_http_qwen4_messages_and_tcp_disconnect_cancels_generation() -> a
             "expected disconnected SSE stream to cancel immediately; follow-up took {follow_ms:.1} ms"
         );
 
+        // 3. Issue #120: once the engine job panics and poisons the mutex, `/health` must fail
+        //    (503) and later requests must return 503 instead of silently succeeding empty 200.
+        let poison = shared.clone();
+        std::thread::spawn(move || {
+            let _g = poison.lock().unwrap();
+            panic!("simulated engine panic for issue #120");
+        })
+        .join()
+        .ok();
+        let (health_status, health_body) = tokio::task::spawn_blocking(move || -> anyhow::Result<(u16, String)> {
+            let mut s = std::net::TcpStream::connect(addr)?;
+            s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+            let mut resp = String::new();
+            s.read_to_string(&mut resp)?;
+            let status = resp.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let body = resp.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
+            Ok((status, body))
+        })
+        .await??;
+        assert_eq!(health_status, 503, "health body: {health_body}");
+        assert!(health_body.contains("\"status\":\"unhealthy\""), "{health_body}");
+        let (req_status, req_body) = tokio::task::spawn_blocking(move || -> anyhow::Result<(u16, String)> {
+            let body_s = serde_json::json!({"prompt":[65],"max_tokens":1,"stream":false}).to_string();
+            let req_s = format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_s}",
+                body_s.len()
+            );
+            let mut s = std::net::TcpStream::connect(addr)?;
+            s.write_all(req_s.as_bytes())?;
+            let mut resp = String::new();
+            s.read_to_string(&mut resp)?;
+            let status = resp.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let body = resp.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
+            Ok((status, body))
+        })
+        .await??;
+        assert_eq!(req_status, 503, "post-poison request body: {req_body}");
+        assert!(req_body.contains("server unavailable"), "{req_body}");
+
         srv_handle.abort();
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
+}
+
+#[test]
+fn qwen4_unclosed_self_opened_think_is_reasoning_only() {
+    use serve::qwen4_chat::parse_qwen4_generated_ids;
+
+    let tok = make_test_tokenizer(true);
+    let id_think_o = tok.special_id("<think>").unwrap();
+    let mut ids = vec![id_think_o];
+    ids.extend(tok.encode_ordinary("thinking...").unwrap());
+    let parsed = parse_qwen4_generated_ids(&tok, &ids, false);
+    assert_eq!(parsed.reasoning_content.as_deref(), Some("thinking..."));
+    assert!(parsed.content.is_none());
+    assert!(parsed.tool_calls.is_empty());
+}
+
+#[test]
+fn qwen4_vision_prepare_prompt_uses_rich_protocol() {
+    use serve::http::prepare_prompt;
+    use serve::{GenReq, ModelDialect};
+
+    let tok = make_test_tokenizer(true);
+    let req = GenReq {
+        messages: vec![("user".into(), "look".into())],
+        system: None,
+        max_new: 16,
+        sample: None,
+        stream: false,
+        reasoning_effort: Some("high".into()),
+    };
+    let raw = serde_json::json!({
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look "},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]
+        }],
+        "tools": [{"type": "function", "function": {
+            "name": "read",
+            "description": "Read",
+            "parameters": {"type": "object"}
+        }}]
+    });
+    let p = prepare_prompt(
+        &tok,
+        ModelDialect::Qwen,
+        true,
+        &[],
+        None,
+        &req,
+        vec![vec![1u8, 2, 3]],
+        Some(&raw),
+    )
+    .unwrap();
+    assert!(p.qwen4_thinking_open);
+    let (prompt, imgs) = p.mm.expect("vision request must carry multimodal chunks");
+    assert_eq!(imgs.len(), 1);
+    assert!(prompt.contains("Reasoning effort is set to high."));
+    assert!(prompt.contains("# Tools"));
+    assert!(prompt.contains(serve::IMAGE_SENTINEL));
+    assert!(!prompt.contains("<|vision_start|>"));
+    assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
+
+    // Also verify `/v1/responses` `input_text` + `input_image` blocks and `raw_body: None` IMAGE_SENTINEL fallback.
+    let raw_resp = serde_json::json!({
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "describe "},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+            ]
+        }]
+    });
+    let p_resp = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &req, vec![vec![1u8]], Some(&raw_resp)).unwrap();
+    assert_eq!(p_resp.mm.as_ref().unwrap().0.matches(serve::IMAGE_SENTINEL).count(), 1);
+
+    let req_no_raw = GenReq {
+        messages: vec![("user".into(), format!("look {}", serve::IMAGE_SENTINEL))],
+        ..req
+    };
+    let p_no_raw = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &req_no_raw, vec![vec![1u8]], None).unwrap();
+    assert_eq!(p_no_raw.mm.as_ref().unwrap().0.matches(serve::IMAGE_SENTINEL).count(), 1);
+}
+
+#[test]
+fn qwen4_prepare_prompt_honors_preserve_thinking_false() {
+    use serve::http::prepare_prompt;
+    use serve::{GenReq, ModelDialect};
+
+    let tok = make_test_tokenizer(true);
+    let req = GenReq {
+        messages: vec![("user".into(), "next".into())],
+        system: None,
+        max_new: 16,
+        sample: None,
+        stream: false,
+        reasoning_effort: Some("high".into()),
+    };
+    let raw = serde_json::json!({
+        "messages": [
+            {"role": "assistant", "content": "old-answer", "reasoning_content": "old-thought"},
+            {"role": "user", "content": "next"}
+        ],
+        "chat_template_kwargs": {"preserve_thinking": false}
+    });
+    let p = prepare_prompt(
+        &tok,
+        ModelDialect::Qwen,
+        true,
+        &[],
+        None,
+        &req,
+        Vec::new(),
+        Some(&raw),
+    )
+    .unwrap();
+    let prompt = tok.decode(&p.ids).unwrap();
+    assert!(!prompt.contains("old-thought"));
+    assert!(prompt.contains("old-answer"));
 }
 
 fn make_inkling_tokenizer() -> tokenizer::Tokenizer {
@@ -1253,106 +1554,6 @@ fn inkling_sse_stream_separates_thinking_and_answer_content() {
         assert_eq!(content, "answer");
         assert_eq!(finish, "stop");
     });
-}
-
-#[test]
-fn qwen4_unclosed_self_opened_think_is_reasoning_only() {
-    use serve::qwen4_chat::parse_qwen4_generated_ids;
-
-    let tok = make_test_tokenizer(true);
-    let id_think_o = tok.special_id("<think>").unwrap();
-    let mut ids = vec![id_think_o];
-    ids.extend(tok.encode_ordinary("thinking...").unwrap());
-    let parsed = parse_qwen4_generated_ids(&tok, &ids, false);
-    assert_eq!(parsed.reasoning_content.as_deref(), Some("thinking..."));
-    assert!(parsed.content.is_none());
-    assert!(parsed.tool_calls.is_empty());
-}
-
-#[test]
-fn qwen4_vision_prepare_prompt_uses_rich_protocol() {
-    use serve::http::prepare_prompt;
-    use serve::{GenReq, ModelDialect};
-
-    let tok = make_test_tokenizer(true);
-    let req = GenReq {
-        messages: vec![("user".into(), "look".into())],
-        system: None,
-        max_new: 16,
-        sample: None,
-        stream: false,
-        reasoning_effort: Some("high".into()),
-    };
-    let raw = serde_json::json!({
-        "messages": [{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "look "},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
-            ]
-        }],
-        "tools": [{"type": "function", "function": {
-            "name": "read",
-            "description": "Read",
-            "parameters": {"type": "object"}
-        }}]
-    });
-    let p = prepare_prompt(
-        &tok,
-        ModelDialect::Qwen,
-        true,
-        &[],
-        None,
-        &req,
-        vec![vec![1u8, 2, 3]],
-        Some(&raw),
-    )
-    .unwrap();
-    assert!(p.qwen4_thinking_open);
-    let (prompt, imgs) = p.mm.expect("vision request must carry multimodal chunks");
-    assert_eq!(imgs.len(), 1);
-    assert!(prompt.contains("Reasoning effort is set to high."));
-    assert!(prompt.contains("# Tools"));
-    assert!(prompt.contains(serve::IMAGE_SENTINEL));
-    assert!(!prompt.contains("<|vision_start|>"));
-    assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
-}
-
-#[test]
-fn qwen4_prepare_prompt_honors_preserve_thinking_false() {
-    use serve::http::prepare_prompt;
-    use serve::{GenReq, ModelDialect};
-
-    let tok = make_test_tokenizer(true);
-    let req = GenReq {
-        messages: vec![("user".into(), "next".into())],
-        system: None,
-        max_new: 16,
-        sample: None,
-        stream: false,
-        reasoning_effort: Some("high".into()),
-    };
-    let raw = serde_json::json!({
-        "messages": [
-            {"role": "assistant", "content": "old-answer", "reasoning_content": "old-thought"},
-            {"role": "user", "content": "next"}
-        ],
-        "chat_template_kwargs": {"preserve_thinking": false}
-    });
-    let p = prepare_prompt(
-        &tok,
-        ModelDialect::Qwen,
-        true,
-        &[],
-        None,
-        &req,
-        Vec::new(),
-        Some(&raw),
-    )
-    .unwrap();
-    let prompt = tok.decode(&p.ids).unwrap();
-    assert!(!prompt.contains("old-thought"));
-    assert!(prompt.contains("old-answer"));
 }
 
 #[test]
@@ -1664,13 +1865,15 @@ fn live_http_prefix_cache_multi_turn_attribution_and_anthropic_usage() -> anyhow
     sidecar::build(&g_open, &gguf_path.with_extension("qsc"), 16384)?;
     drop(g_open);
     let prev_slots = std::env::var("LUNATIC_SLOTS").ok();
-    std::env::set_var("LUNATIC_SLOTS", "2");
+    unsafe { std::env::set_var("LUNATIC_SLOTS", "2"); }
     let eng = serve::Engine::open_with_all_opts(
         &gguf_path, None, 0, 512, Some(64), false, false, false, 1, None, None, true,
     )?;
-    match prev_slots {
-        Some(v) => std::env::set_var("LUNATIC_SLOTS", v),
-        None => std::env::remove_var("LUNATIC_SLOTS"),
+    unsafe {
+        match prev_slots {
+            Some(v) => std::env::set_var("LUNATIC_SLOTS", v),
+            None => std::env::remove_var("LUNATIC_SLOTS"),
+        }
     }
     let shared = std::sync::Arc::new(std::sync::Mutex::new(eng));
 
@@ -1805,4 +2008,235 @@ fn live_http_prefix_cache_multi_turn_attribution_and_anthropic_usage() -> anyhow
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
+}
+
+#[test]
+fn mistral_v15_chat_render_thinking_tool_calls_and_sse_stream() {
+    use serve::http::{drive_openai_chat_stream_mistral, prepare_prompt, OpenAiDelta};
+    use serve::{GenReq, ModelDialect};
+
+    let dir = tempfile::tempdir().unwrap();
+    let b64 = |bytes: &[u8]| -> String {
+        const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let v = (b0 << 16) | (b1 << 8) | b2;
+            out.push(ALPH[((v >> 18) & 63) as usize] as char);
+            out.push(ALPH[((v >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 { ALPH[((v >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { ALPH[(v & 63) as usize] as char } else { '=' });
+        }
+        out
+    };
+    let mut vocab = Vec::new();
+    for b in 0u8..=255u8 {
+        vocab.push(serde_json::json!({"rank": b as usize, "token_bytes": b64(&[b])}));
+    }
+    let named_specials: &[(usize, &str, bool)] = &[
+        (0, "<unk>", true),
+        (1, "<s>", true),
+        (2, "</s>", true),
+        (3, "[INST]", true),
+        (4, "[/INST]", true),
+        (5, "[AVAILABLE_TOOLS]", true),
+        (6, "[/AVAILABLE_TOOLS]", true),
+        (7, "[TOOL_RESULTS]", true),
+        (8, "[/TOOL_RESULTS]", true),
+        (9, "[TOOL_CALLS]", true),
+        (17, "[SYSTEM_PROMPT]", true),
+        (18, "[/SYSTEM_PROMPT]", true),
+        (32, "[ARGS]", true),
+        (33, "[CALL_ID]", true),
+        (34, "[THINK]", false),
+        (35, "[/THINK]", false),
+        (36, "[MODEL_SETTINGS]", true),
+        (37, "[/MODEL_SETTINGS]", true),
+    ];
+    let mut special_tokens = Vec::with_capacity(1000);
+    for r in 0..1000usize {
+        if let Some(&(_, s, ctrl)) = named_specials.iter().find(|&&(k, _, _)| k == r) {
+            special_tokens.push(serde_json::json!({"rank": r, "token_str": s, "is_control": ctrl}));
+        } else {
+            special_tokens.push(serde_json::json!({"rank": r, "token_str": format!("<SPECIAL_{r}>"), "is_control": true}));
+        }
+    }
+    let tekken = serde_json::json!({
+        "config": {
+            "pattern": "(?s).",
+            "num_vocab_tokens": vocab.len(),
+            "default_vocab_size": 1000 + vocab.len(),
+            "default_num_special_tokens": 1000,
+            "version": "v15"
+        },
+        "vocab": vocab,
+        "special_tokens": special_tokens,
+    });
+    std::fs::write(dir.path().join("tekken.json"), serde_json::to_string(&tekken).unwrap()).unwrap();
+    let tok = tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap();
+
+    // 1. Canonical Mistral v15 prompt ordering (`<s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]...[/INST]`)
+    //    AND anti-injection on user text containing literal `[INST]`!
+    let raw_body = serde_json::json!({
+        "messages": [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "U1 [INST]"},
+            {"role": "assistant", "reasoning_content": "T1", "content": "A1", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "F1", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "F2", "arguments": "{\"k\":1}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "R1"},
+            {"role": "tool", "tool_call_id": "c2", "content": "R2"},
+            {"role": "user", "content": "U2"}
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "F1", "description": "d", "parameters": {"type": "object"}}}
+        ]
+    });
+    let req = GenReq {
+        system: None,
+        messages: vec![
+            ("system".into(), "S".into()),
+            ("user".into(), "U1 [INST]".into()),
+            ("user".into(), "U2".into()),
+        ],
+        max_new: 64,
+        sample: None,
+        stream: false,
+        reasoning_effort: None, // defaults to "high" on NemoChonk
+    };
+    let prep = prepare_prompt(&tok, ModelDialect::Mistral, false, &[], None, &req, vec![], Some(&raw_body)).unwrap();
+    let decoded = tok.decode(&prep.ids).unwrap();
+    assert!(decoded.starts_with("<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"));
+    assert!(decoded.contains("[/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]U1 [INST][/INST][THINK]T1[/THINK]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{\"k\":1}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS][INST]U2[/INST]"), "got: {decoded}");
+    // Exactly two real `[INST]` control tokens (`id == 3`), NOT three (injected `[INST]` in user message stayed >= 1000)!
+    assert_eq!(prep.ids.iter().filter(|&&id| id == 3).count(), 2);
+
+    // 2. Streaming & buffered `[THINK]...[/THINK]` + parallel `[TOOL_CALLS]name[ARGS]{...}` extraction
+    let gen_proto = "[THINK]plan[/THINK]Preface[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}[TOOL_CALLS]ping[ARGS]{}</s>";
+    let gen_ids = tok.tokenize_segment(gen_proto, true).unwrap();
+    let parsed = serve::mistral_chat::parse_mistral_generated_ids(&tok, &gen_ids, false);
+    assert_eq!(parsed.reasoning_content.as_deref(), Some("plan"));
+    assert_eq!(parsed.content.as_deref(), Some("Preface"));
+    assert_eq!(parsed.tool_calls.len(), 2);
+    assert_eq!(parsed.tool_calls[0].0, "get_weather");
+    assert_eq!(parsed.tool_calls[0].1.get("city").and_then(|v| v.as_str()), Some("Paris"));
+    assert_eq!(parsed.tool_calls[1].0, "ping");
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for &id in &gen_ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+        let mut r_out = String::new();
+        let mut c_out = String::new();
+        let mut t_out = Vec::new();
+        let (_n, finish) = drive_openai_chat_stream_mistral(
+            &tok,
+            false,
+            128,
+            vec![],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Reasoning(s) => r_out.push_str(&s),
+                    OpenAiDelta::Content(s) => c_out.push_str(&s),
+                    OpenAiDelta::ToolCall { index, name, arguments } => t_out.push((index, name, arguments)),
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(r_out, "plan");
+        assert_eq!(c_out, "Preface");
+        assert_eq!(t_out.len(), 2);
+        assert_eq!(t_out[0], (0, "get_weather".into(), "{\"city\":\"Paris\"}".into()));
+        assert_eq!(t_out[1], (1, "ping".into(), "{}".into()));
+        assert_eq!(finish, "tool_calls");
+    });
+}
+
+#[test]
+fn glimmer_effort_rendering_and_multi_recipient_stream_parser() {
+    use serve::http::{GlimmerStreamParser, OpenAiDelta};
+    use serve::Engine;
+
+    let msgs = vec![("user".to_string(), "Explain quicksort.".to_string())];
+    assert_eq!(
+        Engine::render_chat_glimmer_effort(Some("Be concise"), &msgs, None),
+        Engine::render_chat_glimmer(Some("Be concise"), &msgs)
+    );
+    assert_eq!(
+        Engine::render_chat_glimmer_effort(Some("Be concise"), &msgs, Some("none")),
+        Engine::render_chat_glimmer(Some("Be concise"), &msgs)
+    );
+
+    for (eff, strength) in [("low", 8), ("medium", 32), ("high", 256), ("xhigh", 512)] {
+        let p = Engine::render_chat_glimmer_effort(Some("Be concise"), &msgs, Some(eff));
+        assert!(p.contains(&format!("Reasoning strength: {strength}.")), "{eff}: {p}");
+        assert!(p.contains("# Valid recipients: \"self\", \"commentary\", \"user\"."), "{eff}: {p}");
+        assert!(p.ends_with("<|start|>assistant"), "{eff}: {p}");
+    }
+
+    let raw = " to=self<|message|>plan step<|eom|><|start|>assistant to=commentary<|message|>checking<|eom|><|start|>assistant to=user<|message|>done<|eot|>trailing_ignored";
+
+    // 1. Character-by-character split across every tag boundary
+    let mut p_char = GlimmerStreamParser::new();
+    let mut r1 = String::new();
+    let mut c1 = String::new();
+    for ch in raw.chars() {
+        let mut buf = [0u8; 4];
+        for d in p_char.push_chunk(ch.encode_utf8(&mut buf)) {
+            match d {
+                OpenAiDelta::Reasoning(s) => r1.push_str(&s),
+                OpenAiDelta::Content(s) => c1.push_str(&s),
+                OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
+            }
+        }
+    }
+    for d in p_char.finish() {
+        match d {
+            OpenAiDelta::Reasoning(s) => r1.push_str(&s),
+            OpenAiDelta::Content(s) => c1.push_str(&s),
+            OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
+        }
+    }
+    assert_eq!(r1, "plan step");
+    assert_eq!(c1, "checking\n\ndone");
+
+    // 2. Multi-token chunked splits
+    let mut p_multi = GlimmerStreamParser::new();
+    let mut r2 = String::new();
+    let mut c2 = String::new();
+    for chunk in [
+        " to=se",
+        "lf<|mess",
+        "age|>plan ",
+        "step<|eo",
+        "m|><|start|>assistant to=comm",
+        "entary<|message|>checking<|eom|><|st",
+        "art|>assistant to=user<|message|>done<|e",
+        "ot|>ignored",
+    ] {
+        for d in p_multi.push_chunk(chunk) {
+            match d {
+                OpenAiDelta::Reasoning(s) => r2.push_str(&s),
+                OpenAiDelta::Content(s) => c2.push_str(&s),
+                OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
+            }
+        }
+    }
+    for d in p_multi.finish() {
+        match d {
+            OpenAiDelta::Reasoning(s) => r2.push_str(&s),
+            OpenAiDelta::Content(s) => c2.push_str(&s),
+            OpenAiDelta::ToolCall { .. } => panic!("unexpected tool call"),
+        }
+    }
+    assert_eq!(r2, "plan step");
+    assert_eq!(c2, "checking\n\ndone");
 }

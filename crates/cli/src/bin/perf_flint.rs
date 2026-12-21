@@ -247,7 +247,8 @@ fn main() -> Result<()> {
     let devices_spec = flag_s("--devices");
     let batch_b = flag_u("--batch", 0);
     if batch_b > 1 {
-        std::env::set_var("LUNATIC_SLOTS", batch_b.to_string());
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("LUNATIC_SLOTS", batch_b.to_string()) };
     }
 
     let use_cuda = {
@@ -261,6 +262,18 @@ fn main() -> Result<()> {
         }
     };
 
+    anyhow::ensure!(!(has("--verify-pair") && has("--verify-four")), "choose one verification width");
+    let verify = has("--verify-pair") || has("--verify-four");
+    anyhow::ensure!(!has("--adaptive") || verify, "--adaptive requires --verify-pair or --verify-four");
+    anyhow::ensure!(!verify || has("--dflash"), "--verify-pair/--verify-four require --dflash");
+    if has("--dflash") {
+        anyhow::ensure!(flag_s("--dflash").is_some_and(|s| !s.starts_with("--")), "--dflash requires a draft GGUF path");
+        anyhow::ensure!(!use_cuda && cfg!(target_os = "linux") && batch_b <= 1 && tp_size == 1,
+            "Flint DFlash2 probe requires single-slot Linux Vulkan");
+        anyhow::ensure!(prompt_len == 0 && !do_niah && !do_prefix_test && !do_prefill_parity && ppl_file.is_none()
+            && !has("--dense-override") && std::env::var_os("FLINT_DENSE_OVERRIDE").is_none()
+            && !has("--prediction-file") && !has("--profile-decode"), "--dflash is a standalone probe; use --prompt and --iters");
+    }
     if use_cuda {
         #[cfg(feature = "cuda")]
         {
@@ -289,20 +302,191 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "vulkan")]
     {
-        let _ = (tp_size, devices_spec, ppl_file, max_ppl);
+        let _ = (tp_size, devices_spec);
         let g = gguf::Gguf::open(&model_path)?;
         let sc_path = model_path.with_extension("qsc");
+        let sc_align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
         let sc = match sidecar::Sidecar::open(&sc_path) {
-            Ok(s) if !s.needs_rebuild(&g) => s,
+            Ok(s) if !s.needs_rebuild(&g) && s.header().align >= sc_align => s,
             _ => {
-                sidecar::build(&g, &sc_path, 4096)?;
+                sidecar::build(&g, &sc_path, sc_align)?;
                 sidecar::Sidecar::open(&sc_path)?
             }
         };
+        let dense = flag_s("--dense-override").map(PathBuf::from);
         let cfg = model::flint::FlintConfig::from_gguf(&g)?;
         let tok = tokenizer::Tokenizer::from_gguf(&g)?;
         let gpu = vk::Gpu::new()?;
-        let mut fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+        let mut fl = if verify {
+            let width = if has("--verify-four") { 4 } else { 2 };
+            model::flint_gpu::FlintGpu::new_verify_probe(&g, &cfg, &sc, &gpu, ctx, width, has("--adaptive"))?
+        } else {
+            model::flint_gpu::FlintGpu::new_with_dense(&g, &cfg, &sc, &gpu, ctx, dense.as_deref())?
+        };
+        if let Some(path) = flag_s("--dflash") {
+            let ids = tok.encode(&prompt_text)?;
+            return fl.benchmark_dflash(&gpu, &g, &sc, Path::new(&path), &ids, iters);
+        }
+        if has("--profile-decode") {
+            let ids = tok.encode(&prompt_text)?;
+            return fl.profile_decode(&gpu, *ids.first().context("empty prompt")?, 0);
+        }
+
+        if do_niah {
+            let target_len = prompt_len.max(4096);
+            let needle = " [ARCHIVE RECORD 7741: The secret project passphrase is AMBER-QUARTZ-94812.] ";
+            let hay_unit = "Standard engineering log entry: thermal telemetry nominal, memory channels balanced, compute queues drained cleanly without stalls. ";
+            let prefix = "<|user|>Read the long archive log below and answer the question at the end.\n\n";
+            let suffix = "\n\nWhat is the exact secret project passphrase mentioned in ARCHIVE RECORD 7741? Reply with only the passphrase.<|assistant|><think></think>";
+            let hay_toks = tok.encode(hay_unit)?;
+            let n_hay_half = (target_len / 2) / hay_toks.len().max(1);
+            let mut text = String::from(prefix);
+            for _ in 0..n_hay_half { text.push_str(hay_unit); }
+            text.push_str(needle);
+            for _ in 0..n_hay_half { text.push_str(hay_unit); }
+            text.push_str(suffix);
+            let ids = tok.encode(&text)?;
+            fl.reset_state();
+            let mut out_ids = Vec::new();
+            let (pf_s, dec_s, emitted) = fl.generate_stream(&gpu, &ids, iters.min(32).max(8), None, &mut |t| {
+                out_ids.push(t);
+                true
+            })?;
+            let ans = tok.decode(&out_ids).unwrap_or_default();
+            let ok = ans.contains("AMBER-QUARTZ-94812");
+            println!(
+                "NIAH Metal ({toks} toks): pass={ok} | pf {pf_s:.2}s ({pf_tps:.1} tok/s) | dec {dec_tps:.2} t/s | ans={ans:?}",
+                toks = ids.len(),
+                pf_tps = ids.len() as f64 / pf_s.max(1e-9),
+                dec_tps = emitted.saturating_sub(1) as f64 / dec_s.max(1e-9),
+            );
+            if !ok { anyhow::bail!("NIAH failed: {ans:?}"); }
+            return Ok(());
+        }
+
+        if do_prefill_parity {
+            let base_ids = tok.encode("The quick brown fox jumps over the lazy dog near the sunlit river bank while birds sing softly in the tall oak trees above the quiet valley. ")?;
+            let mut long_ids = Vec::with_capacity(prompt_len.max(64));
+            while long_ids.len() < prompt_len.max(64) { long_ids.extend_from_slice(&base_ids); }
+            long_ids.truncate(prompt_len.max(64));
+            fl.reset_state();
+            let mut s_toks = Vec::new();
+            let mut nt = 0u32;
+            for (i, &t) in long_ids.iter().enumerate() {
+                nt = fl.step(&gpu, t, i as u32)?.0;
+            }
+            for i in 0..16 {
+                s_toks.push(nt);
+                if i + 1 < 16 {
+                    nt = fl.step(&gpu, nt, (long_ids.len() + i) as u32)?.0;
+                }
+            }
+            fl.reset_state();
+            let t_pf = Instant::now();
+            let mut nt2 = fl.prefill_fast(&gpu, &long_ids)?.0;
+            let pf_s = t_pf.elapsed().as_secs_f64();
+            let mut p_toks = Vec::new();
+            for i in 0..16 {
+                p_toks.push(nt2);
+                if i + 1 < 16 {
+                    nt2 = fl.step(&gpu, nt2, (long_ids.len() + i) as u32)?.0;
+                }
+            }
+            let matches = s_toks.iter().zip(&p_toks).filter(|(a, b)| a == b).count();
+            println!(
+                "prefill-vs-step parity (pp{}): {}/16 exact (pf {:.1} t/s)",
+                long_ids.len(),
+                matches,
+                long_ids.len() as f64 / pf_s.max(1e-9)
+            );
+            return Ok(());
+        }
+
+        if do_prefix_test {
+            let filler = tok.encode("In software systems engineering, caching intermediate representations avoids redundant computation across multi-turn sessions. ")?;
+            let plen = prompt_len.max(1024);
+            let mut base = tok.encode("<|user|>Read this technical background carefully.\n")?;
+            while base.len() < plen { base.extend_from_slice(&filler); }
+            base.truncate(plen);
+            let q1 = tok.encode("\nSummarize the topic in five words.<|assistant|><think></think>")?;
+            let q2 = tok.encode("<|user|>Now repeat the single most important technical term from your summary.<|assistant|><think></think>")?;
+            let mut p1 = base.clone();
+            p1.extend_from_slice(&q1);
+            let mut p2 = p1.clone();
+            p2.extend_from_slice(&q2);
+
+            // Turn 1: prime the GPU-resident prefix cache for `p1` and snapshot the SWA ring.
+            fl.reset_state();
+            let t1 = Instant::now();
+            let _ = fl.prime_prefix(&gpu, &p1)?;
+            let t1_pf_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            // Turn 2: restore the longest matching prefix, prefill only the suffix.
+            let hit = fl.restore_prefix_or_reset(&gpu, &p2)?;
+            let mut cached_out = Vec::new();
+            let (pf_hit, _dec_hit, _) = fl.generate_stream(&gpu, &p2[hit..], 16, None, &mut |t| {
+                cached_out.push(t);
+                true
+            })?;
+
+            // Cold reference: full prefill of `p2` from a clean state.
+            fl.reset_state();
+            let mut cold_out = Vec::new();
+            let (pf_cold, _dec_cold, _) = fl.generate_stream(&gpu, &p2, 16, None, &mut |t| {
+                cold_out.push(t);
+                true
+            })?;
+            let eq = cached_out.iter().zip(&cold_out).filter(|(a, b)| a == b).count();
+            println!(
+                "prefix-cache test (len {} -> hit {} [{:.1}%]): cold pf {:.1} ms | cached pf {:.1} ms ({:.1}x faster TTFT) | turn1 pf {:.1} ms | parity {}/16",
+                p2.len(),
+                hit,
+                100.0 * hit as f64 / p2.len() as f64,
+                pf_cold * 1e3,
+                pf_hit * 1e3,
+                pf_cold / pf_hit.max(1e-6),
+                t1_pf_ms,
+                eq
+            );
+            return Ok(());
+        }
+
+        if let Some(ref fpath) = ppl_file {
+            let text = std::fs::read_to_string(Path::new(fpath)).context("read ppl file")?;
+            let mut ids = tok.encode(&text)?;
+            let limit = (ctx as usize - 1).min(max_ppl);
+            ids.truncate(limit + 1);
+            fl.reset_state();
+            let mut nll = 0.0f64;
+            let mut n_tok = 0usize;
+            let mut top1_hits = 0usize;
+            for pos in 0..ids.len() - 1 {
+                let (pred, logits, _) = fl.step_logits(&gpu, ids[pos], pos as u32)?;
+                if pos == 0 && std::env::var("LUNATIC_DEBUG_LOGITS").is_ok() {
+                    let mn = logits.iter().copied().fold(f32::INFINITY, f32::min);
+                    let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let nz = logits.iter().filter(|v| **v != 0.0).count();
+                    let nfin = logits.iter().filter(|v| v.is_finite()).count();
+                    println!("DEBUG logits pos0: min={mn} max={mx} nonzero={nz}/{} finite={nfin} argmax={pred}", logits.len());
+                }
+                let target = ids[pos + 1] as usize;
+                if pred as usize == target {
+                    top1_hits += 1;
+                }
+                let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = max_l as f64 + logits.iter().map(|&v| ((v - max_l) as f64).exp()).sum::<f64>().ln();
+                nll += lse - logits[target] as f64;
+                n_tok += 1;
+            }
+            println!(
+                "PPL Metal ({fpath}, {n_tok} tok): ppl={:.4}, avg_nll={:.4}, top1={:.2}%",
+                (nll / n_tok as f64).exp(),
+                nll / n_tok as f64,
+                100.0 * top1_hits as f64 / n_tok as f64
+            );
+            return Ok(());
+        }
+
         if batch_b > 1 {
             let p_ids = tok.encode(&prompt_text)?;
             let slots: Vec<usize> = (0..batch_b).collect();
@@ -338,14 +522,85 @@ fn main() -> Result<()> {
             );
             return Ok(());
         }
-        let ids = tok.encode(&prompt_text)?;
+        let ids: Vec<u32> = if prompt_len > 0 {
+            let base_ids = tok.encode("The quick brown fox jumps over the lazy dog near the sunlit river bank while birds sing softly in the tall oak trees above the quiet valley. ")?;
+            let mut v = Vec::with_capacity(prompt_len);
+            while v.len() < prompt_len { v.extend_from_slice(&base_ids); }
+            v.truncate(prompt_len);
+            v
+        } else {
+            tok.encode(&prompt_text)?
+        };
+        // Warmup (16-token prefill + 4 decode steps), then timed run.
         fl.reset_state();
+        let _ = fl.generate_stream(&gpu, &ids[..ids.len().min(16)], 4, None, &mut |_| true)?;
+        fl.reset_state();
+        let prediction = flag_s("--prediction-file").map(|path| -> Result<_> {
+            let text = std::fs::read_to_string(&path).context("read prediction file")?;
+            Ok(tok.encode(&text)?)
+        }).transpose()?;
+        fl.set_prediction_tokens(prediction.as_deref());
         let mut out_ids = Vec::new();
+        // Metal 3 reports GPU timestamps, while Metal 4 includes the event wait.
+        // Time first-to-last token delivery separately for comparable throughput.
+        let mut first = None;
+        let mut wall_s = 0.0;
         let (pf_s, dec_s, emitted) = fl.generate_stream(&gpu, &ids, iters, None, &mut |t| {
+            let now = Instant::now();
+            wall_s = now.duration_since(*first.get_or_insert(now)).as_secs_f64();
             out_ids.push(t);
             true
         })?;
-        println!("Flint Vulkan: pf={:.1} t/s | dec={:.2} t/s | text={:?}", ids.len() as f64 / pf_s, emitted.saturating_sub(1) as f64 / dec_s.max(1e-9), tok.decode(&out_ids));
+        let spec = fl.last_spec;
+        if has("--spec-stats") || has("--spec-check") {
+            println!("spec: passes={} accepted={}/{} ({:.1}%) widest={}",
+                spec.passes, spec.accepted, spec.drafted,
+                100.0 * spec.accepted as f64 / spec.drafted.max(1) as f64, spec.widest);
+        }
+        println!(
+            "Flint Metal/Vulkan: pp{} -> pf={:.1} t/s ({:.1} ms) | tg{}={:.2} t/s ({:.2} ms/tok) | wall={:.2} t/s | text={:?}",
+            ids.len(),
+            ids.len() as f64 / pf_s.max(1e-9),
+            pf_s * 1e3,
+            emitted,
+            emitted.saturating_sub(1) as f64 / dec_s.max(1e-9),
+            dec_s * 1e3 / emitted.saturating_sub(1).max(1) as f64,
+            emitted.saturating_sub(1) as f64 / wall_s.max(1e-9),
+            tok.decode(&out_ids)
+        );
+        if has("--spec-check") {
+            anyhow::ensure!(spec.accepted > 0, "no accepted drafts to check");
+            // Same prefill as generate_stream, but no drafting during reference decode.
+            fl.reset_state();
+            let mut next = if ids.len() >= 8 && std::env::var_os("FLINT_NO_PREFILL").is_none() {
+                fl.prefill_fast(&gpu, &ids)?.0
+            } else {
+                let mut next = 0;
+                for (i, &t) in ids.iter().enumerate() { next = fl.step(&gpu, t, i as u32)?.0; }
+                next
+            };
+            for (i, &t) in out_ids.iter().enumerate() {
+                anyhow::ensure!(t == next, "spec divergence at token {i}: got {t}, scalar {next}");
+                if i + 1 < emitted { next = fl.step(&gpu, t, (ids.len() + i) as u32)?.0; }
+            }
+            println!("spec vs scalar: {emitted}/{emitted} exact");
+
+            // Stop the sink during an edit and check that the next request can
+            // restore only the consumed inputs, not the uncommitted draft tail.
+            let stop = emitted.min(40);
+            if ids.len() + stop > 16 {
+                fl.reset_state();
+                fl.set_prediction_tokens(prediction.as_deref());
+                let mut replay = ids.clone();
+                fl.generate_stream(&gpu, &ids, iters, None, &mut |t| {
+                    replay.push(t);
+                    replay.len() < ids.len() + stop
+                })?;
+                let hit = fl.restore_prefix_or_reset(&gpu, &replay)?;
+                anyhow::ensure!(hit + 1 == replay.len(), "unexpected cached prefix: {hit} of {}", replay.len());
+                println!("early-stop prefix: {hit} tokens restored");
+            }
+        }
         return Ok(());
     }
 

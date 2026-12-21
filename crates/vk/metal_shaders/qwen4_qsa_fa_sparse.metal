@@ -85,12 +85,25 @@ kernel void main0(
 
     uint g = tgid.x;
     uint kvh = tgid.y;
-    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : fr[3];
-    uint q0 = g * 4u;
-    if (q0 >= N) { return; }
-    uint q_len = min(4u, N - q0);
-
     uint pos0 = fr[0];
+    uint n_segs = ((fr[3] & 0x40000000u) != 0u) ? fr[5] : 0u;
+    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr[3] & 0x0FFFFFFFu);
+    uint seg_off = 0u;
+    uint seg_len = N;
+    uint seg_gbase = 0u;
+    if (n_segs > 0u) {
+        uint seg_idx = tgid.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = fr[6] + seg_idx * 4u;
+        seg_off = fr[stab];
+        seg_len = fr[stab + 1u];
+        seg_gbase = fr[stab + 3u];
+    }
+    uint q_local = g * 4u;
+    if (q_local >= seg_len) { return; }
+    uint q_len = min(4u, seg_len - q_local);
+    uint q0 = seg_off + q_local;
+    uint q_pos_base = pos0 + q_local;
     uint gqa = max(pc.n_head / max(pc.n_kv, 1u), 1u);
     uint h0 = kvh * gqa;
     uint head_u32 = (KV_Q8 != 0u) ? 68u : HD2;
@@ -129,12 +142,12 @@ kernel void main0(
     #pragma unroll
     for (uint j = 0u; j < 16u; ++j) { o_reg[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); }
 
-    uint ubase = g * UNION_STRIDE;
+    uint ubase = (seg_gbase + g) * UNION_STRIDE;
     uint n_union = min(ublks[ubase], 2048u);
     uint blk_iters = (n_union + 7u) >> 3u;
 
-    uint tail_start = ((pos0 + q0 + 1u) >> 2u) << 2u;
-    uint tail_end = pos0 + q0 + q_len;
+    uint tail_start = ((q_pos_base + 1u) >> 2u) << 2u;
+    uint tail_end = q_pos_base + q_len;
     uint n_tail_span = (tail_end > tail_start) ? (tail_end - tail_start) : 0u;
     uint total_iters = blk_iters + ((n_tail_span > 0u) ? 1u : 0u);
 
@@ -145,22 +158,24 @@ kernel void main0(
                 if (bi < n_union) {
                     uint packed = ublks[ubase + 1u + bi];
                     uint blk = packed >> 4u;
-                    uint kp = (blk << 2u) + (tid & 3u);
-                    sh_kpos[tid] = (kp < pc.ctx) ? kp : 0xFFFFFFFFu;
-                    sh_kmask[tid] = (kp < pc.ctx) ? (packed & 0xFu) : 0u;
+                    uint kp_log = (blk << 2u) + (tid & 3u);
+                    uint kp_phys = (n_segs > 0u && kp_log >= pos0) ? (pos0 + seg_off + (kp_log - pos0)) : kp_log;
+                    sh_kpos[tid] = (kp_phys < pc.ctx) ? kp_phys : 0xFFFFFFFFu;
+                    sh_kmask[tid] = (kp_phys < pc.ctx) ? (packed & 0xFu) : 0u;
                 } else {
                     sh_kpos[tid] = 0xFFFFFFFFu;
                     sh_kmask[tid] = 0u;
                 }
             } else {
                 if (tid < n_tail_span) {
-                    uint kp = tail_start + tid;
-                    sh_kpos[tid] = kp;
+                    uint kp_log = tail_start + tid;
+                    uint kp_phys = (n_segs > 0u && kp_log >= pos0) ? (pos0 + seg_off + (kp_log - pos0)) : kp_log;
+                    sh_kpos[tid] = (kp_phys < pc.ctx) ? kp_phys : 0xFFFFFFFFu;
                     uint m4 = 0u;
                     for (uint ql = 0u; ql < q_len; ++ql) {
-                        uint qp = pos0 + q0 + ql;
+                        uint qp = q_pos_base + ql;
                         uint np_end = ((qp + 1u) >> 2u) << 2u;
-                        if (kp >= np_end && kp <= qp) { m4 |= (1u << ql); }
+                        if (kp_log >= np_end && kp_log <= qp) { m4 |= (1u << ql); }
                     }
                     sh_kmask[tid] = m4;
                 } else {

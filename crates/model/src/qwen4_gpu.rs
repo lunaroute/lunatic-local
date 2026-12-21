@@ -14,7 +14,7 @@ use crate::burst_draft::{BurstProposal, ShadowBurstDrafter, SpecGovernor};
 use crate::inkling_gpu::SpecStats;
 use crate::qwen4::{default_ple_path, PleTable, Qwen4Config};
 use crate::qwen4_dflash2_gpu::{discover_qwen4_dflash2, Qwen4DFlash2Gpu};
-use crate::qwen4_prefill::{pf_ncap, safe_idx_ring_chunk, Qwen4Prefill, PF_CHUNK};
+use crate::qwen4_prefill::{pf_ncap, safe_idx_ring_chunk, Qwen4Prefill, PF_CHUNK, PF_MAX_SEGS};
 use crate::sample::{accept_or_resample_f32, sample as sample_logits, Rng, SampleCfg};
 use anyhow::{anyhow, bail, Context, Result};
 use gguf::Gguf;
@@ -362,39 +362,45 @@ impl DenseW {
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         match self.canon {
             Canonical::Q8 => {
-                // For M >= 2 on Apple Silicon, `one_row = false` caches both K=8192 Hyper-Connection
-                // activation vectors in 18 KiB threadgroup SRAM across 8 rows/WG (8x less activation traffic!).
-                let one_row = if cfg!(target_os = "macos") && m >= 2 && !qctx.exact {
-                    self.rows < 128 && self.k >= 2048
-                } else {
-                    self.rows <= 512 && self.k >= 2048
-                };
-                let p = pipe_q8_m_opt(gpu, m, one_row, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
+                // Keep `one_row = true` for `rows <= 512 && k >= 2048` across all `m`:
+                // `gemv_q8.metal` allocates zero activation SLM when `SPEC_1 != 0`, and
+                // 128..512 WGs saturate 40-core M4 Max far better than 16..64 WGs with K-tiling.
+                let one_row = self.rows <= 512 && self.k >= 2048;
+                let two_rows = cfg!(target_os = "macos") && !one_row && m >= 2 && self.rows >= 1024;
+                let p = pipe_q8_m_opt_rows(gpu, m, one_row, two_rows, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 let pc = PcQ8 { n_rows: self.rows, n_blocks: self.k / 32, mode: 0 };
-                let gx = if one_row { self.rows } else { self.rows.div_ceil(8) };
+                let gx = if one_row {
+                    self.rows
+                } else if two_rows {
+                    self.rows.div_ceil(16)
+                } else {
+                    self.rows.div_ceil(8)
+                };
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
-                let p = if m == 1 {
-                    let (fmt, cb, pb) = match self.canon {
-                        Canonical::Q2K => (2, 64, 20),
-                        Canonical::Q3K => (3, 96, 14),
-                        Canonical::Q4K => (5, 128, 16),
-                        Canonical::Q5K => (6, 160, 16),
-                        _ => (7, 192, 18),
-                    };
+                let nb1_q6k = self.canon == Canonical::Q6K && self.k == 256;
+                let xe = nb1_q6k && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
+                let metal = nb1_q6k && cfg!(target_os = "macos");
+                let p = if xe {
                     gpu.new_pipe(
                         kernels::KQ_SPV,
                         &[&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]],
                         8,
                         256,
-                        &[(0, fmt), (1, cb), (2, pb)],
+                        &[(0, 7), (1, 192), (2, 18), (3, m), (4, 1), (5, 0), (6, 1)],
                     )?
+                } else if metal {
+                    pipe_kq_contig_m_spec(gpu, self.canon, m, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
+                } else if m == 1 {
+                    kernels::inkling::pipe_kq_single(gpu, self.canon, self.k,
+                        [&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]])?
                 } else {
                     pipe_kq_contig_m(gpu, self.canon, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 };
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
-                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
+                let gx = self.rows.div_ceil(if xe { 32 } else if metal { 16 } else { 8 });
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Bf16 | Canonical::F16 if x_f32 != qctx.i_dummy => {
                 let d = &keep[qctx.i_dummy];
@@ -639,6 +645,8 @@ pub(crate) struct MtpW {
 struct AttentionBank {
     kv: Buf,
     pool: Buf,
+    /// Token rows this bank's storage holds (multiple of 4, <= ctx): its layer stride, not its validity.
+    cap: usize,
     tokens: Vec<u32>,
     mtp_kv_len: usize,
     last_prompt_len: usize,
@@ -686,6 +694,52 @@ fn exact_verify() -> bool {
 
 /// Auto-discover an external sibling `mtp-*.gguf` (or `LUNATIC_QWEN4_MTP` / `../MTP/mtp-*.gguf`)
 /// holding `blk.{n_layer}.nextn.eh_proj.weight` (used by `ggml-org`, `unsloth`, and `OpenUncensored`).
+/// History banks start at this many token rows and grow in steps of it (`QWEN4_FULL_BANKS=1`: full ctx up front).
+const BANK_STEP: usize = 4096;
+/// Rows of headroom a growing bank gets beyond what it needs now, so a conversation grows every few turns, not each.
+const BANK_HEADROOM: usize = 8192;
+
+fn full_banks() -> bool {
+    matches!(std::env::var("QWEN4_FULL_BANKS").ok().as_deref(), Some("1") | Some("true"))
+}
+
+fn initial_bank_capacity(ctx: usize) -> usize {
+    if full_banks() { ctx } else { BANK_STEP.min(ctx) & !3 }
+}
+
+fn grown_bank_capacity(need: usize, ctx: usize) -> usize {
+    ((need + BANK_HEADROOM).div_ceil(BANK_STEP) * BANK_STEP).min(ctx).max(need)
+}
+
+/// (kv, pool) bytes for a bank of `cap` rows, scaled from the live caches' full-context sizes.
+fn bank_storage_bytes(full_kv: u64, full_pool: u64, ctx: usize, cap: usize) -> (u64, u64) {
+    if cap >= ctx {
+        return (full_kv, full_pool);
+    }
+    (full_kv / ctx as u64 * cap as u64, full_pool / (ctx as u64 / 4) * (cap as u64 / 4))
+}
+
+/// Bonus recurrent anchors may use up to this much memory (beyond one per bank), still under the 90% heap soft cap.
+const BONUS_ANCHOR_CAP_BYTES: u64 = 6 << 30;
+
+/// Recurrent anchors kept per prompt-history bank (`QWEN4_ANCHORS_PER_SLOT`, default 16): enough for eight busy
+/// agents to keep fork points across a whole multi-turn history.
+fn anchors_per_slot() -> usize {
+    std::env::var("QWEN4_ANCHORS_PER_SLOT").ok().and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 64)
+}
+
+/// Even per-owner anchor thinning (default on; `QWEN4_ANCHOR_THIN=0` restores upstream's periodic-first LRU).
+fn anchor_thinning() -> bool {
+    !matches!(std::env::var("QWEN4_ANCHOR_THIN").ok().as_deref(), Some("0") | Some("false"))
+}
+
+/// Periodic prefill anchors at every chunk end by default (`QWEN4_ANCHOR_STRIDE` overrides): prefill already splits
+/// there, so an anchor costs one recurrent-state copy and never changes the floating-point path. A second agent
+/// sharing a long system prefix then resumes within one chunk of where the prefixes part.
+fn anchor_stride(chunk_cap: usize) -> usize {
+    std::env::var("QWEN4_ANCHOR_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(chunk_cap).clamp(16, 8192)
+}
+
 fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
     let target = format!("blk.{n_layer}.nextn.eh_proj.weight");
     let has_mtp_blk = |p: &Path| -> bool {
@@ -746,6 +800,7 @@ pub struct Qwen4Gpu {
     steps_batch: Option<Vec<Q4Step>>,
     cmd_m1: RecordedCmd,
     cmd_out_head: RecordedCmd,
+    cmd_out_logits_m1: RecordedCmd,
     cmd_lm_full_m1: Option<RecordedCmd>,
     cmd_lm_full_batch: Vec<Option<RecordedCmd>>,
     cmd_batch: Option<RecordedCmd>,
@@ -959,7 +1014,7 @@ impl Qwen4Gpu {
         let n_qsa_total = n_qsa_trunk + if want_mtp { 1 } else { 0 };
         let df2_bs = dflash2.as_ref().map(|d| d.cfg.block_size).unwrap_or(0);
         let m_cap = batch_m.max(1).max(df2_bs);
-        let ctx_aligned = ctx.next_multiple_of(4).max(64);
+        let ctx_aligned = ctx.next_multiple_of(8).max(64);
         if slots == 0 {
             bail!("Qwen4: --slots must be positive");
         }
@@ -1299,7 +1354,7 @@ impl Qwen4Gpu {
         let i_idx_pool = alloc_bytes(&mut keep, gpu, (n_qsa_total * max_pool * idx_hd * 2) as u64)?;
         let i_idx_scores = alloc_f32(&mut keep, gpu, m_cap * max_pool)?;
         let i_idx_sel = alloc_f32(&mut keep, gpu, m_cap * top_blk)?;
-        let qsa_dec_sk = 8usize;
+        let qsa_dec_sk = if use_qsa_wave32(gpu) { 32usize } else { 8 };
         let i_qsa_part_o = alloc_f32(&mut keep, gpu, m_cap * qsa_dec_sk * nh * hd)?;
         let i_qsa_part_ml = alloc_f32(&mut keep, gpu, m_cap * qsa_dec_sk * nh * 2)?;
 
@@ -1523,7 +1578,7 @@ impl Qwen4Gpu {
             }
 
             // Optional DFlash 2 tap capture (`attn_hc` mixed output `i_cur` at `l in [20, 24, 28, 32, 36]` -> F16 `taps_buf`)!
-            if let (Some(il), Some(ref df2)) = (il_opt, &dflash2) {
+            if let (Some(il), Some(df2)) = (il_opt, &dflash2) {
                 if let Some(ti) = df2.cfg.target_layers.iter().position(|&tl| tl == il) {
                     let n_taps = df2.cfg.target_layers.len() as u32;
                     let p_tap = push_pipe(
@@ -1686,7 +1741,7 @@ impl Qwen4Gpu {
                     }
 
                     // Split-K (SK=8) GQA-8 XMX Decode Attention (8x less KV reads + 32x fewer barriers!) + Reduce/Gate/Quant!
-                    if gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
+                    if (gpu.coopmat.supported && gpu.coopmat.f16_m == 8) || (hd == 256 && use_qsa_wave32(gpu)) {
                         let p_dec0 = push_pipe(
                             pipes,
                             pipe_q4_qsa_dec_xmx(gpu, 0, kv_q8, &keep[i_q_buf], &keep[i_kv_cache], &keep[i_idx_sel], &keep[i_qsa_part_o], &keep[i_qsa_part_ml], &keep[frame_buf])?,
@@ -1944,6 +1999,27 @@ impl Qwen4Gpu {
         let cmd_out_head = {
             let oh = build_out_head(1, false, &mut pipes)?;
             record_steps(&oh, &pipes)?
+        };
+        // Standalone M=1 full-logits output head (`output_hc_mix + full lm_head`, NO argmax!)
+        let cmd_out_logits_m1 = {
+            let mut oh_steps = Vec::new();
+            append_hc_mix(&mut oh_steps, &mut pipes, 1, i_res_hc, i_out_hc_norm, &w_out_hc_down, &w_out_hc_up, false, false)?;
+            if let Some(lo2_u32) = q6kp_lo2_u32 {
+                let pc = PcQ6kp { n_rows: vocab as u32, k: e as u32, lo2_off_u32: lo2_u32, pad: 0 };
+                let pcb = bytemuck::bytes_of(&pc).to_vec();
+                let (c, p, q8, sa, xm, up, met, lg) = (
+                    &keep[w_output.ci], &keep[w_output.pi], &keep[i_cur_q8], &keep[i_cur_sa],
+                    &keep[i_q6kp_xm], &keep[i_q6kp_up], &keep[i_q6kp_met], &keep[i_logits],
+                );
+                let pxm = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_XMETA, 1, c, p, q8, sa, xm, up, met, lg)?);
+                let pfl = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_FULL_LOGITS, 1, c, p, q8, sa, xm, up, met, lg)?);
+                oh_steps.push(Q4Step(pxm, pcb.clone(), 1, 1, true));
+                oh_steps.push(Q4Step(pfl, pcb, (vocab as u32).div_ceil(4), 1, true));
+            } else {
+                let (plm, pushlm, glm, glmy) = w_output.pipe_m(gpu, &keep, &mut pipes, 1, i_cur, i_cur_q8, i_cur_sa, i_logits, qctx)?;
+                oh_steps.push(Q4Step(plm, pushlm, glm, glmy, true));
+            }
+            record_steps(&oh_steps, &pipes)?
         };
         // Full-logits Q6KP command buffers (only submitted by step_logits / eval_logits / temp > 0!)
         let mut cmd_lm_full_batch: Vec<Option<RecordedCmd>> = (0..=m_cap.max(8)).map(|_| None).collect();
@@ -2250,10 +2326,14 @@ impl Qwen4Gpu {
             let heap = gpu.device_local_heap_bytes();
             check_metal_slots(slots, used, heap, per_slot)?;
             attn_banks.reserve_exact(slots);
+            let rows = (ctx as usize).next_multiple_of(4).max(64);
+            let cap0 = initial_bank_capacity(rows);
+            let (kv0, pool0) = bank_storage_bytes(keep[i_kv_cache].size, keep[i_idx_pool].size, rows, cap0);
             for _ in 0..slots {
                 attn_banks.push(AttentionBank {
-                    kv: gpu.alloc(keep[i_kv_cache].size)?,
-                    pool: gpu.alloc(keep[i_idx_pool].size)?,
+                    kv: gpu.alloc(kv0)?,
+                    pool: gpu.alloc(pool0)?,
+                    cap: cap0,
                     tokens: Vec::new(),
                     mtp_kv_len: 0,
                     last_prompt_len: 0,
@@ -2264,15 +2344,16 @@ impl Qwen4Gpu {
             // so conversations can branch from earlier turns or periodic 8K boundaries without re-prefilling!
             let used_after_base = used.saturating_add(slots as u64 * per_slot);
             let soft_cap = heap.saturating_sub(heap / 10); // keep >=10% UMA headroom after bonus anchors
-            let bonus_room = soft_cap.saturating_sub(used_after_base).min(2560 << 20); // <= 2.5 GiB bonus cap
+            let bonus_room = soft_cap.saturating_sub(used_after_base).min(BONUS_ANCHOR_CAP_BYTES);
             let bonus_anchors = if anchor_bytes > 0 {
-                ((bonus_room / anchor_bytes) as usize).min(2 * slots).min(24)
+                ((bonus_room / anchor_bytes) as usize).min((anchors_per_slot() - 1) * slots)
             } else {
                 0
             };
             let total_anchors = slots + bonus_anchors;
+            let init_mib = (kv0 + pool0) as f64 / (1u64 << 20) as f64;
             eprintln!(
-                "Qwen4: {slots} prompt history banks ({:.2} GiB/bank) + {total_anchors} recurrent branch anchors ({:.1} MiB/anchor)",
+                "Qwen4: {slots} prompt history banks (up to {:.2} GiB/bank, starting at {init_mib:.1} MiB / {cap0} rows) + {total_anchors} recurrent branch anchors ({:.1} MiB/anchor)",
                 bank_bytes as f64 / (1u64 << 30) as f64,
                 anchor_bytes as f64 / (1u64 << 20) as f64,
             );
@@ -2317,6 +2398,7 @@ impl Qwen4Gpu {
         // Boost Metal `MTLResidencySet` hotness of active trunk weights (`keep`) so expert windows stay prioritized!
         let hot_touches: Vec<(&Buf, u32)> = keep.iter().map(|b| (b, 4u32)).collect();
         gpu.note_buf_hotness(&hot_touches, 0);
+        gpu.ensure_imports_resident("Qwen4")?;
 
         let mut this = Self {
             cfg: cfg.clone(),
@@ -2335,6 +2417,7 @@ impl Qwen4Gpu {
             steps_batch,
             cmd_m1,
             cmd_out_head,
+            cmd_out_logits_m1,
             cmd_lm_full_m1,
             cmd_lm_full_batch,
             cmd_batch,
@@ -2480,6 +2563,68 @@ impl Qwen4Gpu {
         Ok(None)
     }
 
+    /// Token rows per layer in the live KV cache and index pool (the kernels' `ctx_aligned`).
+    fn ctx_rows(&self) -> usize {
+        (self.ctx as usize).next_multiple_of(4).max(64)
+    }
+
+    /// Bytes all history banks would take at full context (upstream's allocation).
+    pub fn full_bank_bytes(&self) -> u64 {
+        self.attn_banks.len() as u64 * (self.keep[self.i_kv_cache].size + self.keep[self.i_idx_pool].size)
+    }
+
+    /// Bytes the history banks hold now.
+    pub fn history_bank_bytes(&self) -> u64 {
+        self.attn_banks.iter().map(|b| b.kv.size + b.pool.size).sum()
+    }
+
+    /// Grow bank `bi` so it can hold `need` rows: allocate fresh storage off to the side, copy the bank's live prefix
+    /// `[0, preserve_rows)` (all QSA layers incl. MTP, completed index-pool blocks; `0` copies when `preserve_rows == 0`
+    /// on an evicted/fresh bank), and publish at the same index only after the GPU copy succeeds.
+    fn grow_bank(&mut self, gpu: &Gpu, bi: usize, need: usize, preserve_rows: usize) -> Result<()> {
+        let old_cap = self.attn_banks[bi].cap;
+        if need <= old_cap {
+            return Ok(());
+        }
+        let ctx = self.ctx_rows();
+        let new_cap = grown_bank_capacity(need, ctx);
+        let (kv_b, pool_b) =
+            bank_storage_bytes(self.keep[self.i_kv_cache].size, self.keep[self.i_idx_pool].size, ctx, new_cap);
+        let kv = gpu.alloc(kv_b)?;
+        let pool = gpu.alloc(pool_b)?;
+        let rows = preserve_rows.min(self.attn_banks[bi].tokens.len()).min(old_cap);
+        if rows > 0 {
+            let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
+            let old = &self.attn_banks[bi];
+            let mut items = Vec::with_capacity(2 * self.n_qsa_total);
+            for layer in 0..self.n_qsa_total as u64 {
+                items.push(Item::Copy(
+                    &old.kv,
+                    layer * old_cap as u64 * self.kv_token_bytes,
+                    &kv,
+                    layer * new_cap as u64 * self.kv_token_bytes,
+                    rows as u64 * self.kv_token_bytes,
+                ));
+                let blocks = (rows / 4) as u64;
+                if blocks > 0 {
+                    items.push(Item::Copy(
+                        &old.pool,
+                        layer * (old_cap as u64 / 4) * idx_bytes,
+                        &pool,
+                        layer * (new_cap as u64 / 4) * idx_bytes,
+                        blocks * idx_bytes,
+                    ));
+                }
+            }
+            gpu.run_items(&items, 1)?;
+        }
+        let b = &mut self.attn_banks[bi];
+        b.kv = kv;
+        b.pool = pool;
+        b.cap = new_cap;
+        Ok(())
+    }
+
     fn copy_attention_range<'a>(
         &'a self,
         bank: &'a AttentionBank,
@@ -2493,35 +2638,36 @@ impl Qwen4Gpu {
         }
         // Layer-major buffers: copy only `[start_tok..end_tok]` KV rows and `[start_tok/4..end_tok/4]`
         // completed 4-token index-pool blocks (incomplete `< 4` tail lives in `i_idx_tail` -> `i_idx_raw`!).
+        debug_assert!(end_tok <= bank.cap, "bank holds {} rows, copy needs {end_tok}", bank.cap);
         let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
-        let kv_stride = self.ctx as u64 * self.kv_token_bytes;
+        let live_stride = self.ctx_rows() as u64 * self.kv_token_bytes;
+        let bank_stride = bank.cap as u64 * self.kv_token_bytes;
         let kv_off0 = start_tok as u64 * self.kv_token_bytes;
         let kv_bytes = (end_tok - start_tok) as u64 * self.kv_token_bytes;
         if kv_bytes > 0 {
-            let (src, dst) = if save {
-                (&self.keep[self.i_kv_cache], &bank.kv)
-            } else {
-                (&bank.kv, &self.keep[self.i_kv_cache])
-            };
             for layer in 0..self.n_qsa_total as u64 {
-                let off = layer * kv_stride + kv_off0;
-                items.push(Item::Copy(src, off, dst, off, kv_bytes));
+                let (live_off, bank_off) = (layer * live_stride + kv_off0, layer * bank_stride + kv_off0);
+                items.push(if save {
+                    Item::Copy(&self.keep[self.i_kv_cache], live_off, &bank.kv, bank_off, kv_bytes)
+                } else {
+                    Item::Copy(&bank.kv, bank_off, &self.keep[self.i_kv_cache], live_off, kv_bytes)
+                });
             }
         }
         let pool_b0 = (start_tok / 4) as u64;
         let pool_b1 = (end_tok / 4) as u64;
         if pool_b1 > pool_b0 {
-            let pool_stride = (self.ctx as u64 / 4) * idx_bytes;
+            let live_pool_stride = (self.ctx_rows() as u64 / 4) * idx_bytes;
+            let bank_pool_stride = (bank.cap as u64 / 4) * idx_bytes;
             let pool_off0 = pool_b0 * idx_bytes;
             let pool_bytes = (pool_b1 - pool_b0) * idx_bytes;
-            let (src, dst) = if save {
-                (&self.keep[self.i_idx_pool], &bank.pool)
-            } else {
-                (&bank.pool, &self.keep[self.i_idx_pool])
-            };
             for layer in 0..self.n_qsa_total as u64 {
-                let off = layer * pool_stride + pool_off0;
-                items.push(Item::Copy(src, off, dst, off, pool_bytes));
+                let (live_off, bank_off) = (layer * live_pool_stride + pool_off0, layer * bank_pool_stride + pool_off0);
+                items.push(if save {
+                    Item::Copy(&self.keep[self.i_idx_pool], live_off, &bank.pool, bank_off, pool_bytes)
+                } else {
+                    Item::Copy(&bank.pool, bank_off, &self.keep[self.i_idx_pool], live_off, pool_bytes)
+                });
             }
         }
     }
@@ -2719,6 +2865,16 @@ impl Qwen4Gpu {
             }
         }
 
+        // Upstream's `anchor_thinning()` + sole-anchor protection returned early here; its thinning
+        // preference is folded into the unified ranking below (`thin != Some(i)`), so the
+        // prefix-cache victim order — `Ephemeral` first, then sole-bank protection, session-tip
+        // protection, `kind`, `tick` — still governs and `PinnedBase` stays protected by `eligible()`.
+        let thin = if self.banked() && anchor_thinning() {
+            self.thinnest_anchor_in_fullest_bank(&bank_counts)
+        } else {
+            None
+        };
+
         let is_session_tip = |idx: usize, s: &PrefixSlot| -> bool {
             let Some(sk) = s.session_key else {
                 return false;
@@ -2760,6 +2916,7 @@ impl Qwen4Gpu {
             .min_by_key(|&(i, s)| {
                 (
                     s.bank != AnchorBank::Ephemeral,
+                    thin != Some(i),
                     is_sole_bank(s),
                     is_session_tip(i, s),
                     s.kind,
@@ -2767,6 +2924,38 @@ impl Qwen4Gpu {
                 )
             })
             .map(|(i, _)| i)
+    }
+
+    /// Evict from the owner (a bank, or all `PendingLive` anchors counted as one provisional owner) holding the most
+    /// anchors. Within it, old periodic anchors go before turn boundaries, and among those the one whose removal
+    /// leaves the smallest span between its neighbours; the owner's latest prompt and latest turn are kept.
+    /// (With many agents, keeping fork points matters more than saving anchors often.)
+    fn thinnest_anchor_in_fullest_bank(&self, bank_counts: &[usize]) -> Option<usize> {
+        let pending = self.prefix_slots.iter().filter(|s| !s.tokens.is_empty() && s.bank == AnchorBank::PendingLive).count();
+        let fullest_bank = (0..bank_counts.len()).filter(|&b| bank_counts[b] >= 2).max_by_key(|&b| bank_counts[b]);
+        let owner = match fullest_bank {
+            Some(bi) if bank_counts[bi] >= pending => AnchorBank::Bank(bi),
+            _ if pending >= 2 => AnchorBank::PendingLive,
+            Some(bi) => AnchorBank::Bank(bi),
+            None => return None,
+        };
+        let mut own: Vec<(usize, usize)> = self
+            .prefix_slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.tokens.is_empty() && s.bank == owner)
+            .map(|(i, s)| (s.tokens.len(), i))
+            .collect();
+        own.sort_unstable();
+        let keep_latest = if own.len() >= 3 { 2 } else { 1 };
+        (0..own.len().saturating_sub(keep_latest))
+            .map(|k| {
+                let prev = if k == 0 { 0 } else { own[k - 1].0 };
+                let s = &self.prefix_slots[own[k].1];
+                ((s.kind != prefix_cache::AnchorKind::Periodic, own[k + 1].0 - prev, s.last_used_tick), own[k].1)
+            })
+            .min_by_key(|&(key, _)| key)
+            .map(|(_, i)| i)
     }
 
     /// Lightweight mid-prefill recurrent anchor (~0.3 ms GPU->GPU copy, zero KV bank copy):
@@ -2848,7 +3037,7 @@ impl Qwen4Gpu {
                 items.push(Item::Copy(&self.keep[self.i_mtp_h_in], 0, &self.keep[ps.i_mtp_h], 0, hc_bytes));
             }
             if df2_ok {
-                if let (Some(ref df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
+                if let (Some(df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
                     df2.append_save_kv_items(&self.keep[i_dkv], &mut items);
                 }
             }
@@ -2938,7 +3127,7 @@ impl Qwen4Gpu {
             items.push(Item::Copy(&self.keep[self.i_mtp_h_in], 0, &self.keep[ps.i_mtp_h], 0, hc_bytes));
         }
         if copy_df2 {
-            if let (Some(ref df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
+            if let (Some(df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
                 df2.append_save_kv_items(&self.keep[i_dkv], items);
             }
         }
@@ -3068,8 +3257,7 @@ impl Qwen4Gpu {
                 let b = &self.attn_banks[bi];
                 r >= prefix_cache::MIN_ANCHOR_LEN
                     && r <= len
-                    && r <= b.last_prompt_len
-                    && b.last_prompt_len.saturating_sub(r) <= 32
+                    && r == b.last_prompt_len
                     && b.tokens.len() >= r
                     && self.tok_hist[..r] == b.tokens[..r]
             }) {
@@ -3107,6 +3295,21 @@ impl Qwen4Gpu {
         } else {
             None
         };
+
+        // Grow the target bank first if it can't hold `len` rows (copying only `[0..eff_from)` so evicted/fresh
+        // banks with `eff_from == 0` do zero dead-row GPU copies); on failure skip this save with every bank,
+        // anchor and live state left as it was.
+        if let Some((bi, sync_from)) = bank_plan {
+            let eff_from = if mtp_ok && self.attn_banks[bi].mtp_kv_len < sync_from {
+                0
+            } else {
+                sync_from
+            };
+            if let Err(e) = self.grow_bank(gpu, bi, len, eff_from) {
+                eprintln!("Qwen4: history bank {bi} could not grow to {len} tokens ({e}); prompt not saved");
+                return Ok(());
+            }
+        }
 
         let target_bank = match bank_plan {
             Some((bi, _)) => AnchorBank::Bank(bi),
@@ -3195,7 +3398,7 @@ impl Qwen4Gpu {
             } else {
                 bank.mtp_kv_len = bank.mtp_kv_len.min(sync_from);
             }
-            if exact_pred.is_some() || kind == prefix_cache::AnchorKind::PromptEnd || sync_from == 0 {
+            if exact_pred.is_some() || sync_from == 0 {
                 bank.last_prompt_len = len;
             }
             bank.last_used_tick = tick;
@@ -3265,22 +3468,35 @@ impl Qwen4Gpu {
     }
 
     pub fn reusable_prefix_len_with_mtp(&self, prompt: &[u32], need_mtp: bool) -> usize {
-        self.best_prefix_with_report(prompt, need_mtp).0.map(|(_, l, _)| l).unwrap_or(0)
+        self.best_prefix_with_report(prompt, need_mtp, false).0.map(|(_, l, _)| l).unwrap_or(0)
     }
 
     /// Restore the longest valid cached prefix of `prompt` (`<= prompt.len()`, allowing `l == prompt.len()`
     /// on exact prompt retries when prompt-end logits are cached), or cold-reset if no prefix matches.
     pub fn restore_prefix_or_reset(&mut self, gpu: &Gpu, prompt: &[u32], need_mtp: bool) -> Result<usize> {
+        self.restore_prefix_or_reset_ex(gpu, prompt, need_mtp, false)
+    }
+
+    fn restore_prefix_or_reset_ex(
+        &mut self,
+        gpu: &Gpu,
+        prompt: &[u32],
+        need_mtp: bool,
+        allow_exact_state_only: bool,
+    ) -> Result<usize> {
         self.clear_restored_exact();
-        let (best, report) = self.best_prefix_with_report(prompt, need_mtp);
+        let (best, report) = self.best_prefix_with_report(prompt, need_mtp, allow_exact_state_only);
         self.last_prefix_report = report;
         self.restore_best(gpu, prompt, best)
     }
 
+    /// `allow_exact_state_only` (upstream): where set, an exact-length anchor is usable without
+    /// cached logits because the caller wants the state, not `PromptEnd` logits.
     fn best_prefix_with_report(
         &self,
         prompt: &[u32],
         need_mtp: bool,
+        allow_exact_state_only: bool,
     ) -> (Option<(usize, usize, bool)>, prefix_cache::PrefixReport) {
         let need_df2 = self.dflash2.is_some();
         let mut best_aux: Option<(usize, usize)> = None; // (slot_idx, len)
@@ -3293,7 +3509,7 @@ impl Qwen4Gpu {
             if l == 0 || l > prompt.len() {
                 continue;
             }
-            if l == prompt.len() && (ps.exact_pred.is_none() || ps.exact_logits.is_none()) {
+            if l == prompt.len() && !allow_exact_state_only && (ps.exact_pred.is_none() || ps.exact_logits.is_none()) {
                 continue;
             }
             if prompt[..l] != ps.tokens[..l] {
@@ -3414,7 +3630,7 @@ impl Qwen4Gpu {
                 items.push(Item::Copy(&self.keep[ps.i_mtp_h], 0, &self.keep[self.i_mtp_h_in], 0, hc_bytes));
             }
             if need_df2 {
-                if let (Some(ref df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
+                if let (Some(df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
                     df2.append_restore_kv_items(&self.keep[i_dkv], &mut items);
                 }
             }
@@ -3482,6 +3698,7 @@ impl Qwen4Gpu {
             self.restored_exact_logits = self.prefix_slots[si].exact_logits.clone();
         }
         self.ple_io_secs = 0.0;
+        self.mrope_delta = 0;
         self.last_prefix_hit = l;
         Ok(l)
     }
@@ -3672,7 +3889,7 @@ impl Qwen4Gpu {
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut all_out))?;
         all_out.truncate(n);
         if let Some(ref mut lo) = logits_out {
-            if let Some(Some(ref fl_cmd)) = self.cmd_lm_full_batch.get(b_m) {
+            if let Some(Some(fl_cmd)) = self.cmd_lm_full_batch.get(b_m) {
                 secs += gpu.submit_recorded(fl_cmd)?;
             }
             let vocab = self.cfg.vocab_size as usize;
@@ -3732,6 +3949,10 @@ impl Qwen4Gpu {
     /// returning `(predicted_next_token, gpu_secs)`. Uses dense FA2 while `pos0+n <= 2050` and
     /// XMX Sparse QSA (Lightning Indexer + 3-pass radix top-512 + sparse FA2) for all longer contexts!
     pub fn prefill_fast(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool) -> Result<(u32, f64)> {
+        self.prefill_fast_ex(gpu, prompt, with_mtp, true)
+    }
+
+    fn prefill_fast_ex(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool, run_out_head: bool) -> Result<(u32, f64)> {
         if prompt.is_empty() {
             bail!("empty prompt");
         }
@@ -3751,17 +3972,22 @@ impl Qwen4Gpu {
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
         let chunk_cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
-        let periodic_stride = (chunk_cap * 4).clamp(64, 8192);
+        // Upstream's `anchor_stride(chunk_cap)` fixes the periodic cadence; our `PromptHints` plan
+        // supplies the structural (`PromptEnd`/`PinnedBase`) anchors and spaces the periodic ones.
+        let periodic_stride = anchor_stride(chunk_cap);
+        let mut last_periodic_pos = pos;
         let total_end = pos + prompt.len();
+        // Structural hints only (`max_periodic = 0`): upstream's chunk-end periodic cadence
+        // (`anchor_stride(chunk_cap)`) owns the periodic anchors so prefill never splits a chunk
+        // at an arbitrary offset (which would change the floating-point path vs a cold run).
         let anchor_targets = self.prompt_hints.plan_prefill_anchors(
             total_end,
             pos,
             1,
             periodic_stride.min(2048),
-            8,
+            0,
         );
         let mut next_anchor_idx = 0usize;
-        let mut last_periodic_pos = pos;
 
         while off < prompt.len() {
             if self.is_cancelled() {
@@ -3866,7 +4092,7 @@ impl Qwen4Gpu {
                 if let Some(ref pb) = ple_buf {
                     gpu.write_buf(pf.buf(pf.i_pf_ple_emb), bytemuck::cast_slice(pb))?;
                 }
-                let frame = [pos as u32, self.live_slot as u32, self.n_state_slots as u32, chunk_n as u32];
+                let frame = [pos as u32, self.live_slot as u32, self.n_state_slots as u32, chunk_n as u32, 0, 0, 0, 0];
                 gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame))?;
                 // Skip unread final-layer (`blk.39`) Q/FA2/MoE tail on middle chunks when MTP is inactive!
                 let pf_mode = if is_middle_chunk && !(with_mtp && self.has_mtp) && pf.can_skip_last_tail() {
@@ -3914,13 +4140,16 @@ impl Qwen4Gpu {
             }
         }
 
+        if with_mtp && self.has_mtp {
+            self.mtp_kv_len = pos as u32;
+        }
+        if !run_out_head {
+            return Ok((0, total_gpu_secs));
+        }
         // Compute logits + argmax ONLY for the final prompt token (already copied to i_res_hc[0]!)
         total_gpu_secs += gpu.submit_recorded(&self.cmd_out_head)?;
         let mut pred = [0u32; 1];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred))?;
-        if with_mtp && self.has_mtp {
-            self.mtp_kv_len = pos as u32;
-        }
         Ok((pred[0], total_gpu_secs))
     }
 
@@ -3947,7 +4176,7 @@ impl Qwen4Gpu {
 
     pub fn profile_prefill_at(&mut self, gpu: &Gpu, pos0: usize, n: usize) -> Result<()> {
         if let Some(ref mut pf) = self.prefill {
-            let frame = [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, n as u32];
+            let frame = [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, n as u32, 0, 0, 0, 0];
             gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame))?;
             pf.profile_categories_at(gpu, pos0, n)?;
         }
@@ -4063,18 +4292,29 @@ impl Qwen4Gpu {
 
     /// Prime the GPU-resident prefix cache with `prefix` (reused across all questions in a multi-question decision request).
     pub fn prime_prefix(&mut self, gpu: &Gpu, prefix: &[u32]) -> Result<usize> {
+        self.prime_prefix_mode(gpu, prefix, false)
+    }
+
+    /// One-off shared prefix (`/v1/decisions`, `/v1/systemone`): snapshot it as an ephemeral
+    /// live-only anchor so priming a decision state never selects or evicts a conversation bank.
+    pub fn prime_prefix_ephemeral(&mut self, gpu: &Gpu, prefix: &[u32]) -> Result<usize> {
+        self.prime_prefix_mode(gpu, prefix, true)
+    }
+
+    fn prime_prefix_mode(&mut self, gpu: &Gpu, prefix: &[u32], ephemeral: bool) -> Result<usize> {
         if prefix.len() < prefix_cache::MIN_ANCHOR_LEN {
             return Ok(0);
         }
         let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
         let want_mtp = self.has_mtp && self.dflash2.is_none();
-        let hit = self.restore_prefix_or_reset(gpu, prefix, want_mtp)?;
+        let hit = self.restore_prefix_or_reset_ex(gpu, prefix, want_mtp, true)?;
         let suffix = &prefix[hit..];
         let keep_mtp = want_mtp && (self.tok_hist.is_empty() || self.mtp_kv_len as usize == self.tok_hist.len());
         if !suffix.is_empty() {
             let pos0 = self.tok_hist.len() as u32;
             if self.prefill.is_some() && suffix.len() >= 8 {
-                let _ = self.prefill_fast(gpu, suffix, keep_mtp)?;
+                // `run_out_head == false`: a prime only needs the state, not logits.
+                let _ = self.prefill_fast_ex(gpu, suffix, keep_mtp, false)?;
             } else {
                 for (i, &tok) in suffix.iter().enumerate() {
                     let p = pos0 + i as u32;
@@ -4093,7 +4333,11 @@ impl Qwen4Gpu {
                     self.mtp_kv_len = pos0 + suffix.len() as u32;
                 }
             }
-            let _ = self.save_prefix_ckpt_ephemeral(gpu, keep_mtp);
+            if ephemeral {
+                let _ = self.save_prefix_ckpt_ephemeral(gpu, keep_mtp);
+            } else {
+                let _ = self.save_prefix_ckpt(gpu, keep_mtp);
+            }
         }
         Ok(hit)
     }
@@ -4114,7 +4358,7 @@ impl Qwen4Gpu {
         self.clear_restored_exact();
         let pos0 = self.tok_hist.len() as u32;
         if self.prefill.is_some() && suffix.len() >= 8 {
-            let _ = self.prefill_fast(gpu, suffix, false)?;
+            let _ = self.prefill_fast_ex(gpu, suffix, false, false)?;
         } else {
             for (i, &tok) in suffix.iter().enumerate() {
                 let p = pos0 + i as u32;
@@ -4125,12 +4369,293 @@ impl Qwen4Gpu {
                 }
             }
         }
+        let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
         // `eval_logits` never syncs a prompt-end anchor, so any mid-prefill `PendingLive` anchors
         // its `prefill_fast` call planted can never be bound; sweep them instead of stranding slots.
         self.clear_pending_live_anchors();
         let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
-        self.read_full_logits(gpu, &mut logits)?;
+        gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
         Ok((logits, hit))
+    }
+
+    /// Single-sweep segmented evaluation of multiple independent `suffixes` sharing a common `prefix`.
+    /// Every suffix attends only to `[0..prefix.len())` plus its own suffix tokens with exact causal masking,
+    /// read-only GDN/conv/PLE state reuse, and zero cross-question leakage.
+    /// Returns `(per_suffix_logits, total_cached_prefix_tokens)`.
+    pub fn eval_logits_batch(
+        &mut self,
+        gpu: &Gpu,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if suffixes.iter().any(|s| s.is_empty()) {
+            bail!("empty suffix in eval_logits_batch");
+        }
+        let pos0 = prefix.len();
+        if pos0 >= self.ctx as usize || suffixes.iter().any(|s| pos0 + s.len() > self.ctx as usize) {
+            bail!("prompt exceeds ctx {}", self.ctx);
+        }
+        let can_seg = prefix.len() >= 16
+            && suffixes.len() > 1
+            && self.prefill.is_some();
+        if !can_seg {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_cached = 0usize;
+            for suf in suffixes {
+                let mut full = Vec::with_capacity(prefix.len() + suf.len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suf);
+                let (logits, hit) = self.eval_logits(gpu, &full)?;
+                total_cached += hit;
+                out.push(logits);
+            }
+            return Ok((out, total_cached));
+        }
+
+        let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
+        let ensure_prefix_live = |this: &mut Self| -> Result<()> {
+            if this.live_slot != 0
+                || this.tok_hist.as_slice() != prefix
+                || this.gpu_kv_tokens.as_slice() != prefix
+                || this.mrope_delta != 0
+            {
+                let _ = this.prime_prefix(gpu, prefix)?;
+            }
+            if this.tok_hist.as_slice() != prefix {
+                bail!(
+                    "prefix state mismatch after prime_prefix (got {} vs {})",
+                    this.tok_hist.len(),
+                    prefix.len()
+                );
+            }
+            Ok(())
+        };
+        ensure_prefix_live(self)?;
+
+        let (chunk_cap, n_cap, seg_table_off, sparse_q_sub, max_union_groups, allow_sparse, top_blk) = {
+            let pf = self.prefill.as_ref().unwrap();
+            (
+                pf.chunk_cap(),
+                pf.n_cap(),
+                pf.seg_table_off(),
+                pf.sparse_q_sub(),
+                pf.max_union_groups(),
+                pf.allow_sparse(),
+                pf.top_blk(),
+            )
+        };
+        // Cap segmented sub-batches at 512 tokens so `qwen4_prefill` keeps the same `hc_sk`/`use_lg`
+        // K-reduction schedule as single-question `eval_logits` (`N <= 512`), giving bit-identical parity
+        // and 100% batch-size invariance while saturating GPU cores.
+        let eff_chunk_cap = chunk_cap.min(n_cap).min(512);
+        let ctx_total = self.ctx as usize;
+        let max_pool = ctx_total / 4;
+        let prefix_pool = pos0 >> 2;
+        let use_sparse_at_span = |max_seg_len: usize| -> bool { allow_sparse && (pos0 + max_seg_len) > (top_blk * 4 + 2) };
+        let fits_alone = |len: usize| -> bool {
+            if len == 0 || pos0 + len > ctx_total {
+                return false;
+            }
+            let sp = use_sparse_at_span(len);
+            let n_limit = if sp { eff_chunk_cap.min(sparse_q_sub) } else { eff_chunk_cap };
+            let pcount = ((pos0 + len) >> 2) - prefix_pool;
+            let grp = len.div_ceil(4);
+            len <= n_limit && grp <= max_union_groups && (!sp || prefix_pool + pcount <= max_pool)
+        };
+
+        let e = self.cfg.n_embd as usize;
+        let hc = self.cfg.hc_mult as usize;
+        let hc_dim = self.cfg.hc_dim() as usize;
+        let pe_dim = self.cfg.ple_emb_dim() as usize;
+        let vocab = self.cfg.vocab_size as usize;
+
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut total_cached = 0usize;
+        let mut idx = 0usize;
+
+        while idx < suffixes.len() {
+            if self.is_cancelled() {
+                bail!("decision evaluation cancelled by client");
+            }
+            if !fits_alone(suffixes[idx].len()) {
+                let mut full = Vec::with_capacity(pos0 + suffixes[idx].len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suffixes[idx]);
+                let (logits, hit) = self.eval_logits(gpu, &full)?;
+                results[idx] = Some(logits);
+                total_cached += hit;
+                idx += 1;
+                continue;
+            }
+
+            let mut sub_indices: Vec<usize> = Vec::new();
+            let mut sub_n = 0usize;
+            let mut sub_max_len = 0usize;
+            let mut sub_pools = 0usize;
+            let mut sub_groups = 0usize;
+            while idx < suffixes.len() && sub_indices.len() < PF_MAX_SEGS {
+                let len_j = suffixes[idx].len();
+                if len_j == 0 {
+                    break;
+                }
+                let new_n = sub_n + len_j;
+                let new_max_len = sub_max_len.max(len_j);
+                let pcount_j = ((pos0 + len_j) >> 2) - prefix_pool;
+                let grp_j = len_j.div_ceil(4);
+                let new_pools = sub_pools + pcount_j;
+                let new_groups = sub_groups + grp_j;
+                let new_sp = use_sparse_at_span(new_max_len);
+                let n_limit = if new_sp { eff_chunk_cap.min(sparse_q_sub) } else { eff_chunk_cap };
+                if pos0 + new_n > ctx_total
+                    || new_n > n_limit
+                    || new_groups > max_union_groups
+                    || (new_sp && prefix_pool + new_pools > max_pool)
+                {
+                    break;
+                }
+                sub_indices.push(idx);
+                sub_n = new_n;
+                sub_max_len = new_max_len;
+                sub_pools = new_pools;
+                sub_groups = new_groups;
+                idx += 1;
+            }
+
+            ensure_prefix_live(self)?;
+            let q_sub = sub_indices.len();
+            let max_seg_pcount = ((pos0 + sub_max_len) >> 2) - prefix_pool;
+            let max_seg_grp = sub_max_len.div_ceil(4);
+
+            // Pack embeddings, isolated PLE histories (restarted at prefix tail per segment), and frame descriptors.
+            let mut res_in = vec![0.0f32; sub_n * hc_dim];
+            let mut tok_emb = vec![0.0f32; e];
+            let mut frame_buf = vec![0u32; seg_table_off + q_sub * 4];
+            frame_buf[0] = pos0 as u32;
+            frame_buf[1] = self.live_slot as u32;
+            frame_buf[2] = self.n_state_slots as u32;
+            frame_buf[3] = (sub_n as u32) | 0x8000_0000 | 0x4000_0000 | 0x2000_0000;
+            frame_buf[4] = 2;
+            frame_buf[5] = q_sub as u32;
+            frame_buf[6] = seg_table_off as u32;
+            frame_buf[7] = 0;
+
+            let mut ple_rows = if self.ple_table.is_some() {
+                Vec::with_capacity(sub_n * self.cfg.ple_n_heads as usize)
+            } else {
+                Vec::new()
+            };
+            let ple_hist_len = self.cfg.ple_ngram_size.saturating_sub(1) as usize;
+            let prefix_ple_hist = &prefix[pos0.saturating_sub(ple_hist_len)..pos0];
+
+            let mut cur_off = 0usize;
+            let mut cur_pbase = prefix_pool;
+            let mut cur_gbase = 0usize;
+            let mut seg_ends = Vec::with_capacity(q_sub);
+
+            for (qi, &orig_idx) in sub_indices.iter().enumerate() {
+                let suf = suffixes[orig_idx];
+                let seg_len = suf.len();
+                let seg_pcount = ((pos0 + seg_len) >> 2) - prefix_pool;
+                let seg_grp = seg_len.div_ceil(4);
+
+                let stab = seg_table_off + qi * 4;
+                frame_buf[stab] = cur_off as u32;
+                frame_buf[stab + 1] = seg_len as u32;
+                frame_buf[stab + 2] = cur_pbase as u32;
+                frame_buf[stab + 3] = cur_gbase as u32;
+
+                let mut tmp_hist: Vec<u32> = if self.ple_table.is_some() {
+                    Vec::with_capacity(ple_hist_len + seg_len)
+                } else {
+                    Vec::new()
+                };
+                if self.ple_table.is_some() {
+                    tmp_hist.extend_from_slice(prefix_ple_hist);
+                }
+
+                for (local_j, &tok) in suf.iter().enumerate() {
+                    let gtok = cur_off + local_j;
+                    self.embed_token(tok, &mut tok_emb);
+                    for s in 0..hc {
+                        let dst = (gtok * hc + s) * e;
+                        res_in[dst..dst + e].copy_from_slice(&tok_emb);
+                    }
+                    if self.ple_table.is_some() {
+                        ple_rows.extend_from_slice(&self.cfg.ple_row_indices(tok, &tmp_hist));
+                        tmp_hist.push(tok);
+                    }
+                    let rp = (pos0 + local_j) as u32;
+                    let mb = 8 + gtok * 3;
+                    frame_buf[mb] = rp;
+                    frame_buf[mb + 1] = rp;
+                    frame_buf[mb + 2] = rp;
+                }
+
+                seg_ends.push(cur_off + seg_len - 1);
+                cur_off += seg_len;
+                cur_pbase += seg_pcount;
+                cur_gbase += seg_grp;
+            }
+
+            let ple_buf = if let Some(ref mut ple) = self.ple_table {
+                let t_ple = std::time::Instant::now();
+                let mut buf = vec![0.0f32; sub_n * pe_dim];
+                ple.gather_into(&ple_rows, &mut buf)?;
+                self.ple_io_secs += t_ple.elapsed().as_secs_f64();
+                Some(buf)
+            } else {
+                None
+            };
+
+            // Mark live KV beyond `pos0` as scratch before running the segmented sweep.
+            self.clear_restored_exact();
+            self.gpu_kv_tokens.truncate(pos0);
+            self.gpu_mtp_kv_tokens.truncate(pos0);
+            self.gpu_df2_kv_tokens.truncate(pos0);
+
+            {
+                let pf = self.prefill.as_mut().unwrap();
+                gpu.write_buf(pf.buf(pf.i_pf_res_hc), bytemuck::cast_slice(&res_in))?;
+                if let Some(ref pb) = ple_buf {
+                    gpu.write_buf(pf.buf(pf.i_pf_ple_emb), bytemuck::cast_slice(pb))?;
+                }
+                gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame_buf))?;
+                let _ = pf.run_chunk_segmented(gpu, pos0, sub_n, q_sub, sub_max_len, max_seg_pcount, max_seg_grp)?;
+            }
+
+            let hc_bytes = (hc_dim * 4) as u64;
+            for (qi, &orig_idx) in sub_indices.iter().enumerate() {
+                let end_tok = seg_ends[qi];
+                {
+                    let pf = self.prefill.as_ref().unwrap();
+                    gpu.run_items(
+                        &[Item::Copy(
+                            pf.buf(pf.i_pf_res_hc),
+                            end_tok as u64 * hc_bytes,
+                            &self.keep[self.i_res_hc],
+                            0,
+                            hc_bytes,
+                        )],
+                        1,
+                    )?;
+                }
+                let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
+                let mut logits = vec![0.0f32; vocab];
+                gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+                results[orig_idx] = Some(logits);
+                total_cached += pos0;
+            }
+        }
+
+        let final_out = results
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| v.ok_or_else(|| anyhow!("missing logits for segment {i}")))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((final_out, total_cached))
     }
 
     /// Multimodal batched XMX prefill with 3D interleaved M-RoPE (`sections=[11,11,10,0]`)
@@ -4807,7 +5332,7 @@ impl Qwen4Gpu {
         let mut mtp_emb_ab = vec![0.0f32; 2 * self.cfg.n_embd as usize];
         let mut mtp_emb_b = vec![0.0f32; self.cfg.n_embd as usize];
 
-        if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
+        if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
             if prompt.is_empty() {
                 df2.observe_tokens(gpu, sc, &self.tok_hist)?;
             } else {
@@ -4899,7 +5424,7 @@ impl Qwen4Gpu {
         }
         let mut gen_tokens = 1usize;
         let mut df_block = Vec::with_capacity(16);
-        if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
+        if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
             df2.observe_tokens(gpu, sc, &[cur_tok])?;
         }
         if !sink(cur_tok) || gen_tokens >= max_new {
@@ -4983,7 +5508,7 @@ impl Qwen4Gpu {
                 cur_pos += 1;
                 cur_tok = next_t;
                 gen_tokens += 1;
-                if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
+                if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
                     df2.observe_tokens(gpu, sc, &[cur_tok])?;
                 }
                 if !sink(cur_tok) {
@@ -5136,7 +5661,7 @@ impl Qwen4Gpu {
                 cur_pos += 1;
                 cur_tok = next_t;
                 gen_tokens += 1;
-                if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
+                if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
                     df2.observe_tokens(gpu, sc, &[cur_tok])?;
                 }
                 if !sink(cur_tok) {
@@ -5238,7 +5763,7 @@ impl Qwen4Gpu {
                     .record_spec_step(t_spec.elapsed().as_secs_f64() * 1000.0, n_kept);
             }
 
-            if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
+            if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
                 df2.observe_tokens(gpu, sc, &verify_in[1..n_kept])?;
                 if !stop && gen_tokens < max_new {
                     df2.observe_tokens(gpu, sc, &[bonus_tok])?;

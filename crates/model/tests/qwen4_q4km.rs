@@ -1,3 +1,5 @@
+#![cfg(feature = "vulkan")]
+
 //! End-to-end GPU parity & regression test for `ggml-org/Qwen4-35B-A3B-Q4_K_M.gguf` mixed quantization:
 //! - Mixed `Q4_K` (`gate_exps`, `up_exps`) + `Q6_K` (`down_exps`, `down_shexp`, `attn_v`, `output.weight`)
 //! - Quantized `Q4_K` Layer-1 `ple_key.weight` & `ple_value.weight`
@@ -240,7 +242,7 @@ fn build_single_file_qwen4_q4km(dir: &Path) -> Result<std::path::PathBuf> {
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
     macro_rules! kv {
-        ($e:expr) => {{
+        ($e:expr_2021) => {{
             $e;
             n_kv += 1;
         }};
@@ -309,10 +311,10 @@ fn build_single_file_qwen4_q4km(dir: &Path) -> Result<std::path::PathBuf> {
         *seed += 1;
         tensors.push(TensorDef { name, dims, ty: 14, bytes: pack_q6_k(ne, *seed, scale) });
     }
-    macro_rules! add_f32 { ($n:expr, $d:expr, $s:expr, $b:expr) => { push_f32(&mut tensors, &mut seed, $n, $d, $s, $b) }; }
-    macro_rules! add_bf16 { ($n:expr, $d:expr, $s:expr) => { push_bf16(&mut tensors, &mut seed, $n, $d, $s) }; }
-    macro_rules! add_q4k { ($n:expr, $d:expr, $s:expr) => { push_q4k(&mut tensors, &mut seed, $n, $d, $s) }; }
-    macro_rules! add_q6k { ($n:expr, $d:expr, $s:expr) => { push_q6k(&mut tensors, &mut seed, $n, $d, $s) }; }
+    macro_rules! add_f32 { ($n:expr_2021, $d:expr_2021, $s:expr_2021, $b:expr_2021) => { push_f32(&mut tensors, &mut seed, $n, $d, $s, $b) }; }
+    macro_rules! add_bf16 { ($n:expr_2021, $d:expr_2021, $s:expr_2021) => { push_bf16(&mut tensors, &mut seed, $n, $d, $s) }; }
+    macro_rules! add_q4k { ($n:expr_2021, $d:expr_2021, $s:expr_2021) => { push_q4k(&mut tensors, &mut seed, $n, $d, $s) }; }
+    macro_rules! add_q6k { ($n:expr_2021, $d:expr_2021, $s:expr_2021) => { push_q6k(&mut tensors, &mut seed, $n, $d, $s) }; }
 
     // Match ggml-org/Qwen4-35B-A3B-Q4_K_M.gguf tensor types 1:1
     add_q4k!("token_embd.weight".into(), vec![n_embd as u64, vocab as u64], 0.35);
@@ -624,6 +626,75 @@ fn qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity() -> Re
     })?;
     assert_eq!(a0_out3, run_cold(&agent0_t3, 8)?, "Agent 0 Turn 3 MTP diverged from cold oracle");
 
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// Eight busy agents must not strip each other's branch anchors: after 4 interleaved rounds each, forking agent 0
+/// back to its round-1 prompt still resumes at (at least) that prompt, with output equal to a cold run.
+#[test]
+fn qwen4_eight_agents_keep_branch_anchors_through_interleaved_rounds() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_eight_agents")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 1)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 8)?;
+    eng.set_prefill_chunk_cap(Some(16));
+    let turn = |eng: &mut Qwen4Gpu, prompt: &[u32]| -> Result<(usize, Vec<u32>)> {
+        let hit = eng.restore_prefix_or_reset(&gpu, prompt, false)?;
+        let mut out = Vec::new();
+        eng.generate_stream(&gpu, &prompt[hit..], 4, None, &mut |t| {
+            out.push(t);
+            true
+        })?;
+        Ok((hit, out))
+    };
+    let mut hist: Vec<Vec<u32>> = (0..8u32).map(|a| (0..70u32).map(|i| (i * 7 + a * 13 + 1) % 120).collect()).collect();
+    let mut round1: Vec<u32> = Vec::new();
+    for r in 0..4u32 {
+        for a in 0..8usize {
+            let (_, out) = turn(&mut eng, &hist[a])?;
+            if a == 0 && r == 1 {
+                round1 = hist[0].clone();
+            }
+            hist[a].extend_from_slice(&out);
+            hist[a].extend((0..10u32).map(|i| (i * 11 + r * 5 + a as u32) % 120));
+        }
+    }
+    let mut branch = round1.clone();
+    branch.extend((0..10u32).map(|i| (i * 29 + 3) % 120));
+    let (hit, out) = turn(&mut eng, &branch)?;
+    assert!(hit >= round1.len(), "branch from agent 0's round-1 prompt resumed at {hit}, expected >= {}", round1.len());
+    oracle.reset_state(&gpu)?;
+    let mut cold = Vec::new();
+    oracle.generate_stream(&gpu, &branch, 4, None, &mut |t| {
+        cold.push(t);
+        true
+    })?;
+    assert_eq!(out, cold, "branched output diverged from a cold run");
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// A second agent sharing a system prefix resumes at the last chunk end inside the shared prefix, not the last
+/// 4-chunk boundary (with chunk 16 and 90 shared tokens: 80, not 64).
+#[test]
+fn qwen4_shared_prefix_resumes_at_last_chunk_end() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_shared_prefix")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 4)?;
+    eng.set_prefill_chunk_cap(Some(16));
+    let shared: Vec<u32> = (0..90u32).map(|i| (i * 7 + 1) % 120).collect();
+    let mut a = shared.clone();
+    a.extend((0..30u32).map(|i| (i * 11 + 2) % 120));
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &a, false)?, 0);
+    eng.generate_stream(&gpu, &a, 4, None, &mut |_| true)?;
+    let mut b = shared.clone();
+    b.extend((0..30u32).map(|i| (i * 23 + 5) % 120));
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &b, false)?, 80);
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
@@ -1076,7 +1147,7 @@ fn qwen4_3shard_split_and_exotic_quants_end_to_end_parity() -> Result<()> {
 
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen4-3Shard-AllQuants"));
     kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", n_trunk as u32));
@@ -1332,7 +1403,7 @@ fn build_toy_dflash2_gguf(dir: &Path) -> Result<std::path::PathBuf> {
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
     macro_rules! kv {
-        ($e:expr) => {{
+        ($e:expr_2021) => {{
             $e;
             n_kv += 1;
         }};
@@ -1361,7 +1432,7 @@ fn build_toy_dflash2_gguf(dir: &Path) -> Result<std::path::PathBuf> {
     let mut tensors = Vec::<TensorDef>::new();
     let mut seed = 1700u64;
     macro_rules! push_f32 {
-        ($name:expr, $dims:expr, $scale:expr, $bias:expr) => {{
+        ($name:expr_2021, $dims:expr_2021, $scale:expr_2021, $bias:expr_2021) => {{
             seed += 1;
             let dims: Vec<u64> = $dims;
             let ne: usize = dims.iter().product::<u64>() as usize;
@@ -1370,7 +1441,7 @@ fn build_toy_dflash2_gguf(dir: &Path) -> Result<std::path::PathBuf> {
         }};
     }
     macro_rules! push_q4k {
-        ($name:expr, $dims:expr) => {{
+        ($name:expr_2021, $dims:expr_2021) => {{
             seed += 1;
             let dims: Vec<u64> = $dims;
             let k = dims[0] as usize;
@@ -1379,7 +1450,7 @@ fn build_toy_dflash2_gguf(dir: &Path) -> Result<std::path::PathBuf> {
         }};
     }
     macro_rules! push_q8 {
-        ($name:expr, $dims:expr) => {{
+        ($name:expr_2021, $dims:expr_2021) => {{
             seed += 1;
             let dims: Vec<u64> = $dims;
             let k = dims[0] as usize;
@@ -1671,7 +1742,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
     macro_rules! kv {
-        ($e:expr) => {{
+        ($e:expr_2021) => {{
             $e;
             n_kv += 1;
         }};
@@ -1718,7 +1789,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
     let mut tensors = Vec::<TensorDef>::new();
     let mut seed = 4200u64;
     macro_rules! t_f32 {
-        ($name:expr, $dims:expr, $val:expr) => {{
+        ($name:expr_2021, $dims:expr_2021, $val:expr_2021) => {{
             let dims: Vec<u64> = $dims;
             let ne: usize = dims.iter().product::<u64>() as usize;
             let vals = vec![$val as f32; ne];
@@ -1726,7 +1797,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
         }};
     }
     macro_rules! t_bf16 {
-        ($name:expr, $dims:expr) => {{
+        ($name:expr_2021, $dims:expr_2021) => {{
             let dims: Vec<u64> = $dims;
             let ne: usize = dims.iter().product::<u64>() as usize;
             let bits = f16::from_f32(0.01).to_bits();
@@ -1735,7 +1806,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
         }};
     }
     macro_rules! t_q4k {
-        ($name:expr, $dims:expr) => {{
+        ($name:expr_2021, $dims:expr_2021) => {{
             seed += 1;
             let dims: Vec<u64> = $dims;
             let ne: usize = dims.iter().product::<u64>() as usize;
@@ -1835,7 +1906,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
         let mut dkv = Vec::new();
         let mut dn_kv = 0u64;
         macro_rules! dkv {
-            ($e:expr) => {{
+            ($e:expr_2021) => {{
                 $e;
                 dn_kv += 1;
             }};
@@ -1863,7 +1934,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
 
         let mut dt = Vec::<TensorDef>::new();
         macro_rules! df_f32 {
-            ($name:expr, $dims:expr, $val:expr) => {{
+            ($name:expr_2021, $dims:expr_2021, $val:expr_2021) => {{
                 let dims: Vec<u64> = $dims;
                 let ne: usize = dims.iter().product::<u64>() as usize;
                 let vals = vec![$val as f32; ne];
@@ -1871,7 +1942,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
             }};
         }
         macro_rules! df_q4k {
-            ($name:expr, $dims:expr) => {{
+            ($name:expr_2021, $dims:expr_2021) => {{
                 seed += 1;
                 let dims: Vec<u64> = $dims;
                 let ne: usize = dims.iter().product::<u64>() as usize;
@@ -2293,7 +2364,7 @@ fn swift_qwen4_gsq_rco_standalone_engram_strata_mtp_burst_and_sparse_qsa_parity(
 
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
-    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    macro_rules! kv { ($e:expr_2021) => {{ $e; n_kv += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
     kv!(put_kv_str(&mut kv, "general.name", "Swift-Qwen4-35B-A3B-GSQ-RCO"));
     kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", n_trunk as u32));
@@ -2763,7 +2834,7 @@ fn bench_swift_qwen4_35b_gsq_rco_iq3s_on_m4() -> Result<()> {
 
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
-    macro_rules! kv { ($ex:expr) => {{ $ex; n_kv += 1; }}; }
+    macro_rules! kv { ($ex:expr_2021) => {{ $ex; n_kv += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
     kv!(put_kv_str(&mut kv, "general.name", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S"));
     kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", block_count as u32));
@@ -3146,7 +3217,7 @@ fn qwen4_issue27_ud_q6k_xl_gt80_gt512_prefill_and_q8_hc_mtp_parity() -> Result<(
 
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
-    macro_rules! kv { ($ex:expr) => {{ $ex; n_kv += 1; }}; }
+    macro_rules! kv { ($ex:expr_2021) => {{ $ex; n_kv += 1; }}; }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
     kv!(put_kv_str(&mut kv, "general.name", "Qwen4-35B-A3B-abliterated-UD-Q6_K_XL"));
     kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", block_count as u32));
@@ -3433,8 +3504,10 @@ impl EnvRestore {
         for &(k, v) in pairs {
             prev.push((k, std::env::var(k).ok()));
             match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                Some(val) => unsafe { std::env::set_var(k, val) },
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                None => unsafe { std::env::remove_var(k) },
             }
         }
         Self { prev }
@@ -3445,8 +3518,10 @@ impl Drop for EnvRestore {
     fn drop(&mut self) {
         for (k, v) in self.prev.drain(..) {
             match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                Some(val) => unsafe { std::env::set_var(k, val) },
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                None => unsafe { std::env::remove_var(k) },
             }
         }
     }
@@ -3578,13 +3653,14 @@ fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
     })?;
     let query: Vec<u32> = prompt.iter().chain(&full).copied().chain([7u32]).collect();
     let mut accepted = 0;
-    for max_new in 1..=12usize {
+    for max_new in (1..=12usize).chain([257]) {
         let mut out_p = Vec::new();
         plain.reset_state(&gpu)?;
         plain.generate_stream(&gpu, &prompt, max_new, None, &mut |t| {
             out_p.push(t);
             true
         })?;
+        assert_eq!(out_p.len(), max_new);
         let hit_p = plain.restore_prefix_or_reset(&gpu, &query, false)?;
         let mut out_s = Vec::new();
         spec.reset_state(&gpu)?;
@@ -3601,16 +3677,205 @@ fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
         for nd in [1usize, 2] {
             let mut out_m = Vec::new();
             spec.reset_state(&gpu)?;
-            spec.generate_stream_mtp(&gpu, &prompt, max_new, nd, &mut |t| {
+            let stats = spec.generate_stream_mtp(&gpu, &prompt, max_new, nd, &mut |t| {
                 out_m.push(t);
                 true
             })?;
+            if max_new == 257 {
+                assert!(stats.drafted - stats.accepted > nd, "need a rejection before the last round");
+            }
             let hit_m = spec.restore_prefix_or_reset(&gpu, &query, false)?;
             assert_eq!(out_m, out_p, "max_new {max_new} mtp(nd={nd}): outputs differ");
             assert_eq!(hit_m, hit_p, "max_new {max_new} mtp(nd={nd}): turn anchor at {hit_m}, plain at {hit_p}");
         }
     }
     assert!(accepted > 0, "no draft was accepted: the test never exercised a stop inside an accepted burst");
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// History banks start small and grow on demand into fresh storage (copy the bank's own valid rows,
+/// publish at the same index, keep logical sync_from), and every restore across a growth gives cold-run output:
+/// growth on a generated turn past the first capacity edge, another agent overwriting live KV, resume, and a true
+/// fork from the older prompt.
+#[test]
+fn qwen4_compact_banks_grow_on_demand_and_restore_exactly() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_compact_banks")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 32768, 2, None, false, None, 1)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 32768, 2, None, false, None, 2)?;
+    eng.set_prefill_chunk_cap(Some(64));
+    let full = eng.full_bank_bytes();
+    assert!(eng.history_bank_bytes() * 4 < full, "banks should start small: {} of {full}", eng.history_bank_bytes());
+    let mut cold = |prompt: &[u32]| -> Result<Vec<u32>> {
+        oracle.reset_state(&gpu)?;
+        let mut out = Vec::new();
+        oracle.generate_stream(&gpu, prompt, 4, None, &mut |t| {
+            out.push(t);
+            true
+        })?;
+        Ok(out)
+    };
+    let turn = |eng: &mut Qwen4Gpu, prompt: &[u32]| -> Result<(usize, Vec<u32>)> {
+        let hit = eng.restore_prefix_or_reset(&gpu, prompt, false)?;
+        let mut out = Vec::new();
+        eng.generate_stream(&gpu, &prompt[hit..], 4, None, &mut |t| {
+            out.push(t);
+            true
+        })?;
+        Ok((hit, out))
+    };
+    let a1: Vec<u32> = (0..4095u32).map(|i| (i * 7 + 1) % 120).collect();
+    let (_, out_a1) = turn(&mut eng, &a1)?;
+    assert_eq!(out_a1, cold(&a1)?);
+    let b1: Vec<u32> = (0..200u32).map(|i| (i * 13 + 4) % 120).collect();
+    let (_, out_b1) = turn(&mut eng, &b1)?;
+    assert_eq!(out_b1, cold(&b1)?);
+    let mut a2 = a1.clone();
+    a2.extend_from_slice(&out_a1);
+    a2.extend((0..10u32).map(|i| (i * 3 + 2) % 120));
+    let (hit, out_a2) = turn(&mut eng, &a2)?;
+    assert!(hit >= a1.len() + out_a1.len() - 1, "A resumed at {hit}, expected its turn end");
+    assert_eq!(out_a2, cold(&a2)?, "A after growth diverged from cold");
+    let mut fork = a1.clone();
+    fork.extend((0..20u32).map(|i| (i * 29 + 3) % 120));
+    let (hit, out_f) = turn(&mut eng, &fork)?;
+    assert!(hit >= a1.len(), "fork from A's first prompt resumed at {hit}, expected >= {}", a1.len());
+    assert_eq!(out_f, cold(&fork)?, "fork diverged from cold");
+    // Interleave A again, then resume `fork` to prove the evicted-and-grown (`eff_from == 0`) bank restores cleanly!
+    let mut a3 = a2.clone();
+    a3.extend_from_slice(&out_a2);
+    a3.extend((0..8u32).map(|i| (i * 5 + 9) % 120));
+    let (hit_a3, out_a3) = turn(&mut eng, &a3)?;
+    assert!(hit_a3 >= a2.len(), "A turn 3 resumed at {hit_a3}, expected >= {}", a2.len());
+    assert_eq!(out_a3, cold(&a3)?, "A turn 3 diverged from cold");
+    let mut fork2 = fork.clone();
+    fork2.extend_from_slice(&out_f);
+    fork2.extend((0..8u32).map(|i| (i * 17 + 6) % 120));
+    let (hit_f2, out_f2) = turn(&mut eng, &fork2)?;
+    assert!(hit_f2 >= fork.len(), "fork turn 2 resumed at {hit_f2}, expected >= {}", fork.len());
+    assert_eq!(out_f2, cold(&fork2)?, "fork turn 2 from grown evicted bank diverged from cold");
+    assert!(eng.history_bank_bytes() < full, "banks grew to full size: {} of {full}", eng.history_bank_bytes());
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// Synthetic CI verification for `eval_logits_batch`: checks sequential `eval_logits` parity across
+/// unaligned `pos0`, forced sub-batch splitting (`set_prefill_chunk_cap(Some(32))`), reversed-order
+/// isolation, prefix immutability, multi-slot checkpoint restore, and interleaving with `generate_stream` + MTP.
+#[test]
+fn qwen4_eval_logits_batch_parity_subbatch_order_and_chat_interleave() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_eval_batch_ci")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 1, None, false, None, 1)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 2)?;
+    assert!(eng.has_mtp, "expected inline MTP block active");
+
+    let prefix: Vec<u32> = (0..37u32).map(|i| (i * 11 + 3) % 120).collect();
+    let suf_lens = [9usize, 12, 8, 15, 11, 10];
+    let suffixes: Vec<Vec<u32>> = suf_lens
+        .iter()
+        .enumerate()
+        .map(|(qi, &len)| (0..len as u32).map(|j| (j * 17 + (qi as u32) * 29 + 7) % 120).collect())
+        .collect();
+    let suf_refs: Vec<&[u32]> = suffixes.iter().map(|s| s.as_slice()).collect();
+
+    // 1. Sequential reference logits for each suffix on clean oracle (priming the exact same prefix with chunk_cap=32)
+    oracle.set_prefill_chunk_cap(Some(32));
+    oracle.reset_state(&gpu)?;
+    assert_eq!(oracle.prime_prefix(&gpu, &prefix)?, 0);
+    let mut seq_logits = Vec::with_capacity(suf_refs.len());
+    for suf in &suf_refs {
+        let mut full = prefix.clone();
+        full.extend_from_slice(suf);
+        let (logits, hit) = oracle.eval_logits(&gpu, &full)?;
+        assert_eq!(hit, prefix.len());
+        seq_logits.push(logits);
+    }
+
+    // 2. Prime + forced sub-batch `eval_logits_batch` (65 suffix tokens across cap=32 -> 3 sub-batches!)
+    eng.set_prefill_chunk_cap(Some(32));
+    eng.reset_state(&gpu)?;
+    assert_eq!(eng.prime_prefix(&gpu, &prefix)?, 0);
+    let (bat_logits, cached) = eng.eval_logits_batch(&gpu, &prefix, &suf_refs)?;
+    assert_eq!(cached, prefix.len() * suf_refs.len());
+    assert_eq!(bat_logits.len(), seq_logits.len());
+
+    for (qi, (s_l, b_l)) in seq_logits.iter().zip(bat_logits.iter()).enumerate() {
+        let max_diff = s_l.iter().zip(b_l.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let s_am = s_l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let b_am = b_l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!(s_am, b_am, "suffix {qi}: argmax mismatch ({s_am} vs {b_am})");
+        assert!(max_diff < 1e-3, "suffix {qi}: max_logit_diff={max_diff} >= 1e-3");
+    }
+
+    // 3. Reversed-order cross-question isolation (exact 0.0 diff)
+    let rev_refs: Vec<&[u32]> = suf_refs.iter().rev().copied().collect();
+    let (rev_logits, _) = eng.eval_logits_batch(&gpu, &prefix, &rev_refs)?;
+    for (qi, b_l) in bat_logits.iter().enumerate() {
+        let r_l = &rev_logits[rev_logits.len() - 1 - qi];
+        let rev_diff = b_l.iter().zip(r_l.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(rev_diff, 0.0, "suffix {qi}: reversed-order diff {rev_diff} != 0");
+    }
+
+    // 4. Prefix immutability: sequential eval_logits reusing `prefix` right after `eval_logits_batch`
+    let mut probe_full = prefix.clone();
+    probe_full.extend_from_slice(&suffixes[0]);
+    let (probe_logits, probe_hit) = eng.eval_logits(&gpu, &probe_full)?;
+    assert_eq!(probe_hit, prefix.len());
+    let imm_diff = seq_logits[0]
+        .iter()
+        .zip(probe_logits.iter())
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(imm_diff < 1e-5, "post-batch prefix probe mutated (diff={imm_diff})");
+
+    // 5. Interleave with normal chat (`generate_stream` + `generate_stream_spec` MTP) & multi-slot restore!
+    eng.set_prefill_chunk_cap(None);
+    oracle.set_prefill_chunk_cap(None);
+    let chat_prompt: Vec<u32> = (0..53u32).map(|i| (i * 19 + 5) % 120).collect();
+    oracle.reset_state(&gpu)?;
+    let mut oracle_plain = Vec::new();
+    oracle.generate_stream(&gpu, &chat_prompt, 8, None, &mut |t| {
+        oracle_plain.push(t);
+        true
+    })?;
+
+    // Run normal chat right after batched decisions without reset_state!
+    let hit_chat1 = eng.restore_prefix_or_reset(&gpu, &chat_prompt, false)?;
+    let mut eng_plain = Vec::new();
+    eng.generate_stream(&gpu, &chat_prompt[hit_chat1..], 8, None, &mut |t| {
+        eng_plain.push(t);
+        true
+    })?;
+    assert_eq!(eng_plain, oracle_plain, "post-batch generate_stream diverged from cold oracle");
+
+    // Run batched decision on another prefix, then resume `chat_prompt` with MTP!
+    let (_, _) = eng.eval_logits_batch(&gpu, &prefix, &suf_refs[..3])?;
+    let mut chat_turn2 = chat_prompt.clone();
+    chat_turn2.extend_from_slice(&oracle_plain);
+    chat_turn2.extend((0..6u32).map(|i| (i * 23 + 11) % 120));
+
+    oracle.reset_state(&gpu)?;
+    let mut oracle_turn2 = Vec::new();
+    oracle.generate_stream(&gpu, &chat_turn2, 8, None, &mut |t| {
+        oracle_turn2.push(t);
+        true
+    })?;
+
+    let hit_chat2 = eng.restore_prefix_or_reset(&gpu, &chat_turn2, true)?;
+    let mut eng_mtp = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &chat_turn2[hit_chat2..], 8, 1, None, None, &[], &mut |t| {
+        eng_mtp.push(t);
+        true
+    })?;
+    assert_eq!(eng_mtp, oracle_turn2, "post-batch MTP resume diverged from cold oracle");
+
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

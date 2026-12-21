@@ -159,6 +159,24 @@ pub fn pick_best_pcie_pair(candidates: &[(usize, String)]) -> Option<[usize; 2]>
 /// Pick the best 2-GPU pair preferring direct NVLink/P2P (`p2p_ranks` lower = faster),
 /// breaking ties with PCIe bus proximity (`pcie_pair_affinity_score`).
 pub fn pick_best_tp2_pair(candidates: &[(usize, String)], p2p_ranks: &[(usize, usize, i32)]) -> Option<[usize; 2]> {
+    pick_tp_pair(candidates, p2p_ranks, &[])
+}
+
+// Host-staged collectives run at the speed of the narrowest link. Use
+// negotiated width but not current_link_speed (GPUs downclock when idle).
+fn link_widths(candidates: &[(usize, String)]) -> Vec<(usize, u32)> {
+    candidates.iter().map(|(ord, bus)| {
+        let path = format!("/sys/bus/pci/devices/{}/current_link_width", bus.to_ascii_lowercase());
+        let width = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
+        Some((*ord, width))
+    }).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+fn pick_tp_pair(
+    candidates: &[(usize, String)],
+    p2p_ranks: &[(usize, usize, i32)],
+    widths: &[(usize, u32)],
+) -> Option<[usize; 2]> {
     if candidates.len() < 2 {
         return None;
     }
@@ -168,16 +186,16 @@ pub fn pick_best_tp2_pair(candidates: &[(usize, String)], p2p_ranks: &[(usize, u
             .find(|&&(x, y, _)| (x == a && y == b) || (x == b && y == a))
             .map(|&(_, _, r)| r)
     };
-    // Score tuple: (has_p2p, inverted_perf_rank, pcie_affinity) — maximize!
-    let mut best: Option<((u8, i32, u32), [usize; 2])> = None;
+    let width = |ord| widths.iter().find(|&&(i, _)| i == ord).map_or(0, |&(_, w)| w);
+    let mut best = None;
     for i in 0..candidates.len() {
         for j in (i + 1)..candidates.len() {
             let (oa, ba) = (&candidates[i].0, &candidates[i].1);
             let (ob, bb) = (&candidates[j].0, &candidates[j].1);
             let pcie = pcie_pair_affinity_score(ba, bb);
             let key = match find_rank(*oa, *ob) {
-                Some(r) => (1u8, i32::MAX.saturating_sub(r), pcie),
-                None => (0u8, 0i32, pcie),
+                Some(r) => (1u8, i32::MAX.saturating_sub(r), 0, pcie),
+                None => (0u8, 0i32, width(*oa).min(width(*ob)), pcie),
             };
             if best.is_none_or(|(bk, _)| key > bk) {
                 best = Some((key, [*oa, *ob]));
@@ -187,9 +205,22 @@ pub fn pick_best_tp2_pair(candidates: &[(usize, String)], p2p_ranks: &[(usize, u
     best.map(|(_, p)| p)
 }
 
-/// Resolve `[ordinal]` (`tp=1`) or `[ord0, ord1]` (`tp=2`) from optional `--devices` / `LUNATIC_DEVICES` or NVLink/PCIe topology.
+#[test]
+fn host_staging_prefers_wide_pairs_but_preserves_p2p_priority() {
+    let cards = [(0, "0000:01:00.0".into()), (1, "0000:02:00.0".into()),
+                 (2, "0000:81:00.0".into()), (3, "0000:82:00.0".into())];
+    let widths = [(0, 16), (1, 8), (2, 16), (3, 16)];
+    assert_eq!(pick_tp_pair(&cards, &[], &widths), Some([2, 3]));
+    assert_eq!(pick_tp_pair(&cards, &[(0, 1, 0)], &widths), Some([0, 1]));
+    assert_eq!(pick_tp_pair(&cards, &[], &[]), Some([0, 1]));
+}
+
+/// Resolve TP=1/2/4 from optional `--devices` / `LUNATIC_DEVICES` or NVLink/PCIe topology.
 pub fn resolve_tp_devices(tp_size: usize, explicit_devices: Option<&str>) -> Result<Vec<Device>> {
-    ensure!(tp_size == 1 || tp_size == 2, "only TP=1 and TP=2 are supported (got TP={tp_size})");
+    ensure!(
+        matches!(tp_size, 1 | 2 | 4),
+        "only TP=1, TP=2 and TP=4 are supported (got TP={tp_size})"
+    );
     let env_devs = std::env::var("LUNATIC_DEVICES").ok();
     let spec = explicit_devices.or(env_devs.as_deref()).map(str::trim).filter(|s| !s.is_empty());
 
@@ -204,8 +235,11 @@ pub fn resolve_tp_devices(tp_size: usize, explicit_devices: Option<&str>) -> Res
             "--devices {s:?} specifies {} device(s), but --tp {tp_size} requires {tp_size}",
             ords.len()
         );
-        if tp_size == 2 && ords[0] == ords[1] {
-            bail!("--tp 2 requires two distinct GPU ordinals, got {:?}", ords);
+        let mut uniq = ords.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        if uniq.len() != ords.len() {
+            bail!("--tp {tp_size} requires distinct GPU ordinals, got {:?}", ords);
         }
         return ords.into_iter().map(Device::get).collect();
     }
@@ -215,7 +249,7 @@ pub fn resolve_tp_devices(tp_size: usize, explicit_devices: Option<&str>) -> Res
     }
 
     let count = Device::count()?;
-    ensure!(count >= 2, "--tp 2 requested, but only {count} CUDA GPU(s) detected");
+    ensure!(count >= tp_size, "--tp {tp_size} requested, but only {count} CUDA GPU(s) detected");
     let mut devs = Vec::with_capacity(count);
     let mut cands = Vec::with_capacity(count);
     for ord in 0..count {
@@ -226,6 +260,11 @@ pub fn resolve_tp_devices(tp_size: usize, explicit_devices: Option<&str>) -> Res
             devs.push(d);
         }
     }
+    ensure!(
+        cands.len() >= tp_size,
+        "--tp {tp_size} requires {tp_size} sm_80+ CUDA GPUs, but only {} found",
+        cands.len()
+    );
     let mut p2p_ranks = Vec::new();
     for i in 0..devs.len() {
         for j in (i + 1)..devs.len() {
@@ -234,8 +273,17 @@ pub fn resolve_tp_devices(tp_size: usize, explicit_devices: Option<&str>) -> Res
             }
         }
     }
-    let pair = pick_best_tp2_pair(&cands, &p2p_ranks).unwrap_or([0, 1]);
-    Ok(vec![Device::get(pair[0])?, Device::get(pair[1])?])
+    // Fall back to proximity alone if sysfs is unavailable for any card.
+    let widths = link_widths(&cands);
+    let mut remaining = cands;
+    let mut chosen: Vec<usize> = Vec::with_capacity(tp_size);
+    while chosen.len() < tp_size {
+        let pair = pick_tp_pair(&remaining, &p2p_ranks, &widths)
+            .ok_or_else(|| anyhow::anyhow!("failed to pair {tp_size} CUDA GPUs for TP"))?;
+        remaining.retain(|(ord, _)| *ord != pair[0] && *ord != pair[1]);
+        chosen.extend_from_slice(&pair);
+    }
+    chosen.into_iter().map(Device::get).collect()
 }
 
 /// Resolve `pp_size` pipeline stages × `tp_size` (`1` or `2`) tensor-parallel devices (`total = pp_size * tp_size`).

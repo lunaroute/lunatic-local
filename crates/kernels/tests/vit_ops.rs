@@ -4,6 +4,16 @@ use kernels::qwen4::q4_op_push;
 use kernels::vision::*;
 use vk::{Gpu, Item};
 
+/// `f32::max` ignores NaN, so a kernel that writes NaN everywhere would score zero
+/// error and pass. This preserves NaN so assertions fail loudly.
+fn nan_max(acc: f32, e: f32) -> f32 {
+    if acc.is_nan() || e.is_nan() {
+        f32::NAN
+    } else {
+        acc.max(e)
+    }
+}
+
 #[test]
 fn vit_ops_qwen3vl_and_inkling2v_parity() {
     let gpu = match Gpu::new() {
@@ -32,13 +42,22 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
         let b_out = gpu.alloc((n * e * 2) as u64).unwrap();
 
         let p_rope = pipe_vit_op(&gpu, VIT_OP_BIAS_ROPE_QKV, &b_qkv, &b_b, &b_pos, &dummy, &b_q, &b_k, &b_v, &dummy).unwrap();
-        let p_attn = pipe_vit_op(&gpu, VIT_OP_ATTN_BIDIR_F16, &b_q, &b_k, &b_v, &b_out, &dummy, &dummy, &dummy, &dummy).unwrap();
         let sc = 1.0 / (d as f32).sqrt();
         let push_r = q4_op_push(VIT_OP_BIAS_ROPE_QKV, n as u32, h as u32, d as u32, e as u32, 0, 10000.0, 0.0);
-        let push_a = q4_op_push(VIT_OP_ATTN_BIDIR_F16, n as u32, h as u32, d as u32, 0, 0, sc, 0.0);
+        // Wave32 RoPE writes padded FP16 heads, not the compact FP32
+        // buffers consumed by the generic attention shader.
+        let (p_attn, push_a, tile) = if use_vit_wmma(&gpu) {
+            use kernels::cohere_asr::{cohere_push, pipe_cohere_op_spec, COHERE_OP_ENC_ATTN};
+            let pipe = pipe_cohere_op_spec(&gpu, COHERE_OP_ENC_ATTN, d.next_multiple_of(32) as u32, 64,
+                &b_q, &b_k, &b_v, &b_out, &dummy, &dummy, &dummy).unwrap();
+            (pipe, cohere_push(n as u32, h as u32, d as u32, 0, 0, 0, sc, 0.0), 32)
+        } else {
+            let pipe = pipe_vit_op(&gpu, VIT_OP_ATTN_BIDIR_F16, &b_q, &b_k, &b_v, &b_out, &dummy, &dummy, &dummy, &dummy).unwrap();
+            (pipe, q4_op_push(VIT_OP_ATTN_BIDIR_F16, n as u32, h as u32, d as u32, 0, 0, sc, 0.0), 8)
+        };
         gpu.run_items(&[
             Item::Dispatch2(&p_rope, &push_r, h as u32, n as u32, false),
-            Item::Dispatch2(&p_attn, &push_a, (n as u32).div_ceil(8), h as u32, true),
+            Item::Dispatch2(&p_attn, &push_a, (n as u32).div_ceil(tile), h as u32, true),
         ], 1).unwrap();
 
         let mut got_u16 = vec![0u16; n * e];
@@ -86,7 +105,7 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
                 for i in 0..d {
                     let exp_v: f32 = (0..n).map(|kt| ((scores[kt] - mx).exp() / sum) * v_ref[(hi * n + kt) * d + i]).sum();
                     let got_v = half::f16::from_bits(got_u16[qt * e + hi * d + i]).to_f32();
-                    max_err = max_err.max((got_v - exp_v).abs());
+                    max_err = nan_max(max_err, (got_v - exp_v).abs());
                 }
             }
         }
@@ -139,7 +158,7 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
             for i in 0..e {
                 let ref_y = (h_ref[tok * e + i] - mean) * inv * lnw[i] + lnb[i];
                 let got_y = half::f16::from_bits(got_xn[tok * e + i]).to_f32();
-                max_ln_err = max_ln_err.max((ref_y - got_y).abs());
+                max_ln_err = nan_max(max_ln_err, (ref_y - got_y).abs());
             }
         }
         let mut max_mrg_err = 0.0f32;
@@ -153,7 +172,7 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
                         for i in 0..e {
                             let ref_v = h_ref[st * e + i];
                             let got_v = half::f16::from_bits(got_mrg[ot * 4 * e + sub_i * e + i]).to_f32();
-                            max_mrg_err = max_mrg_err.max((ref_v - got_v).abs());
+                            max_mrg_err = nan_max(max_mrg_err, (ref_v - got_v).abs());
                         }
                     }
                 }
@@ -165,7 +184,8 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
 
     // 3. Hardware XMX Bidirectional FlashAttention-2 (`vit_fa_xmx.comp`) vs CPU f64 oracle!
     // Tests BOTH D=72 (Qwen3VL, non-multiple of 16!) and D=64 (Inkling2v) with non-multiple N=77!
-    if gpu.coopmat.supported {
+    // Intel XMX / Metal tile shape only (8x16x16); RDNA Wave32 WMMA (f16_m == 16) is tested in `vision_wmma.rs`.
+    if gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
         for &(nh, dh) in &[(4usize, 72usize), (4usize, 64usize)] {
             let n = 77usize;
             let scale = (dh as f32).sqrt().recip();
@@ -209,7 +229,7 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
                             acc += (scores[ki] / denom) * v[(h * n + ki) * dh + j] as f64;
                         }
                         let got = half::f16::from_bits(got_u16[(qi * nh + h) * dh + j]).to_f32();
-                        max_err = max_err.max((acc as f32 - got).abs());
+                        max_err = nan_max(max_err, (acc as f32 - got).abs());
                     }
                 }
             }
@@ -217,4 +237,45 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
             assert!(max_err < 2e-3, "vit_fa_xmx D={dh} err {max_err}");
         }
     }
+}
+
+/// Regression (#59): ViT FFN `gelu_tanh` must stay finite for large activations.
+/// Fast-math `tanh` evaluates (e^2v - 1)/(e^2v + 1) and overflows to inf/inf = NaN above |v| ~ 44
+/// (|x| ~ 10.2), poisoning the entire ViT residual stream on real images.
+#[test]
+fn vit_gelu_tanh_is_finite_for_large_activations() {
+    let gpu = match Gpu::new() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let m = 4320usize;
+    let n = 1usize;
+    let vals: Vec<f32> = vec![
+        -65504.0, -1000.0, -111.5, -50.0, -10.5, -9.0, -1.0, 0.0, 1.0, 9.0, 10.0, 10.5, 50.0, 102.68, 111.2,
+        1000.0, 65504.0,
+    ];
+    let mut x = vec![0f32; n * m];
+    for (i, v) in vals.iter().enumerate() {
+        x[i] = *v;
+    }
+    let dummy = gpu.alloc(16).unwrap();
+    let b_x = gpu.alloc((n * m * 4) as u64).unwrap();
+    let b_out = gpu.alloc((n * m * 2) as u64).unwrap();
+    gpu.write_buf(&b_x, bytemuck::cast_slice(&x)).unwrap();
+    gpu.write_buf(&b_out, &vec![0u8; n * m * 2]).unwrap();
+    let p = pipe_vit_op(&gpu, VIT_OP_BIAS_GELU_F16, &b_x, &dummy, &b_out, &dummy, &dummy, &dummy, &dummy, &dummy).unwrap();
+    let push = q4_op_push(VIT_OP_BIAS_GELU_F16, m as u32, 0, 0, 0, 0, 0.0, 0.0);
+    gpu.run_items(&[Item::Dispatch2(&p, &push, ((m / 2) as u32).div_ceil(256), n as u32, false)], 1).unwrap();
+    let mut got = vec![0u16; n * m];
+    gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut got)).unwrap();
+    let mut worst = 0.0f32;
+    for (i, v) in vals.iter().enumerate() {
+        let g = half::f16::from_bits(got[i]).to_f32();
+        let arg = 0.7978845608028654f32 * v * (1.0 + 0.044715 * v * v);
+        let r = 0.5 * v * (1.0 + arg.tanh());
+        assert!(g.is_finite(), "gelu_tanh({v}) = {g} is not finite");
+        worst = nan_max(worst, (g - r).abs() / r.abs().max(1.0));
+    }
+    eprintln!("vit_ops GELU tanh large-activation worst_rel={worst:.6}");
+    assert!(worst < 2e-3, "worst_rel={worst}");
 }

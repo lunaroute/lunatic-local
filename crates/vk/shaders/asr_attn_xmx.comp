@@ -1,0 +1,91 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#include "asr_common.glsl"
+
+// Two SIMD16 subgroups cover 32 queries. Each XMX accumulator column is
+// one query, so a lane can normalize its 16 keys without a cross-lane sum.
+layout(constant_id=1) const uint HEAD = 64;
+const uint TILES = HEAD / 8;
+shared float16_t prob[2*256];
+
+void main() {
+    uint n = pc.a0, base = gy*n*HEAD;
+    uint first = gx*32 + sg*16;
+    if (first >= n) return;
+    uint d = pc.a2 == 0 ? HEAD : pc.a2;
+    if (n < 16) {
+        // Only one subgroup, no complete cooperative tile.
+        for (uint t = 0; t < n; ++t) {
+            float peak = -3.402823e38, norm = 0.0, acc[HEAD/16];
+            for (uint i = 0; i < HEAD/16; ++i) acc[i] = 0;
+            for (uint k = 0; k < n; ++k) {
+                float s = 0;
+                for (uint i = lane; i < HEAD; i += 16)
+                    s += float(h0[base+t*HEAD+i])*float(h1[base+k*HEAD+i]);
+                s = subgroupAdd(s)*pc.f0;
+                float next = max(peak,s), a = exp(peak-next), w = exp(s-next);
+                for (uint i = 0; i < HEAD/16; ++i)
+                    acc[i] = acc[i]*a + w*float(h2[base+k*HEAD+16*i+lane]);
+                norm = norm*a+w;
+                peak = next;
+            }
+            for (uint i = lane; i < d; i += 16)
+                h3[(t*pc.a1+gy)*d+i] = float16_t(acc[i/16]/norm);
+        }
+        return;
+    }
+
+    uint query = min(first,n-16), col = query+lane;
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc[TILES];
+    [[unroll]] for (uint j = 0; j < TILES; ++j)
+        acc[j] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    float peak = -3.402823e38, norm = 0.0;
+    for (uint p = 0; p < n; p += 16) {
+        // Back up the last tile and mask keys already counted.
+        uint key = min(p,n-16);
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s[2];
+        [[unroll]] for (uint r = 0; r < 2; ++r)
+            s[r] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+        [[unroll]] for (uint j = 0; j < HEAD/16; ++j) {
+            coopMatLoad(b, h0, base+query*HEAD+16*j, HEAD, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint r = 0; r < 2; ++r) {
+                coopMatLoad(a, h1, base+(key+8*r)*HEAD+16*j, HEAD, gl_CooperativeMatrixLayoutRowMajor);
+                s[r] = coopMatMulAdd(a,b,s[r]);
+            }
+        }
+        float next = peak;
+        [[unroll]] for (uint i = 0; i < 16; ++i) {
+            float v = key+i < p ? -3.402823e38 : s[i/8][i%8]*pc.f0;
+            s[i/8][i%8] = v;
+            next = max(next,v);
+        }
+        float rescale = exp(peak-next);
+        norm *= rescale;
+        peak = next;
+        [[unroll]] for (uint i = 0; i < 16; ++i) {
+            float w = exp(s[i/8][i%8]-peak);
+            prob[sg*256+i*16+lane] = float16_t(w);
+            norm += w;
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        coopMatLoad(b, prob, sg*256, 16, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
+        [[unroll]] for (uint j = 0; j < TILES; ++j) {
+            coopMatLoad(a, h2, base+key*HEAD+8*j, HEAD, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0; i < 8; ++i) acc[j][i] *= rescale;
+            acc[j] = coopMatMulAdd(a,b,acc[j]);
+        }
+    }
+    if (col >= first) {
+        uint dst = (col*pc.a1+gy)*d;
+        [[unroll]] for (uint j = 0; j < TILES; ++j)
+            [[unroll]] for (uint i = 0; i < 8; ++i)
+                if (8*j+i < d) h3[dst+8*j+i] = float16_t(acc[j][i]/norm);
+    }
+}

@@ -1,9 +1,9 @@
-//! RTX 5090 (`sm_120a`) benchmark & bit-exact parity harness for Qwen4 (`Qwen4-35B-A3B`).
+//! CUDA benchmark & bit-exact parity harness for Qwen4 (`Qwen4-35B-A3B`).
 //!
 //! Usage:
-//!   ./target/release/perf_qwen4 --model /path/to/Qwen4-35B-A3B-NVFP4 [--draft /path/to/Qwen4-35B-A3B-Dflash2]
-//!       [--iters 128] [--ctx 32768] [--chunk 1024] [--no-draft] [--bf16] [--kv-bf16]
-//!       [--pp 4096] [--verify-parity] [--niah 65536]
+//!   ./target/release/perf_qwen4_cuda --model /path/to/Qwen4-35B-A3B-NVFP4 [--draft /path/to/Qwen4-35B-A3B-Dflash2]
+//!       [--iters 128] [--ctx 32768] [--chunk 1024] [--no-draft] [--bf16] [--kv-bf16] [--nvfp4-moe]
+//!       [--sampled] [--print-ids] [--pp 4096] [--verify-parity | --verify-sampled] [--niah 65536]
 
 use anyhow::Result;
 #[cfg(feature = "cuda")]
@@ -42,13 +42,15 @@ fn main() -> Result<()> {
         let no_draft = has("--no-draft");
         let bf16 = has("--bf16");
         let kv_bf16 = has("--kv-bf16");
-        let verify_parity = has("--verify-parity");
+        let verify_sampled = has("--verify-sampled");
+        let verify_parity = has("--verify-parity") || verify_sampled;
 
         let model_dir = Path::new(&model_str);
         let draft_path = draft_str.as_deref().map(Path::new);
         let tok = tokenizer::Tokenizer::from_hf_dir(model_dir)?;
 
         let mut opts = cuda::CudaOpts::fast(!no_draft);
+        opts.qwen4_nvfp4_moe |= has("--nvfp4-moe");
         if bf16 {
             opts.disable_fp8_weights();
         }
@@ -71,12 +73,12 @@ fn main() -> Result<()> {
             }
             fn summary(&self) -> String {
                 match self {
-                    Self::Tp1(r) => format!("TP=1 ({}, {:?}) | chunk={} dflash2={} kv_fp8={} | VRAM={:.2} GiB",
-                        r.device_name(), r.sm(), r.chunk, r.has_draft(), r.kv_fp8(), r.vram_used_bytes() as f64 / (1u64 << 30) as f64),
+                    Self::Tp1(r) => format!("TP=1 ({}, {:?}) | chunk={} dflash2={} dev_ple={} kv_fp8={} experts={} | VRAM={:.2} GiB",
+                        r.device_name(), r.sm(), r.chunk, r.has_draft(), r.has_device_ple(), r.kv_fp8(), r.experts_precision().label(), r.vram_used_bytes() as f64 / (1u64 << 30) as f64),
                     Self::Tp2(r) => {
                         let [v0, v1] = r.vram_used_bytes_per_rank().unwrap_or([0, 0]);
-                        format!("TP=2 ({} + {}, {:?}) | dflash2={} kv_fp8={} | max_rank_VRAM={:.2} GiB",
-                            r.device_names()[0], r.device_names()[1], r.transport_mode(), r.has_draft(), r.kv_fp8(), v0.max(v1) as f64 / (1u64 << 30) as f64)
+                        format!("TP=2 ({} + {}, {:?}) | dflash2={} kv_fp8={} experts={} | max_rank_VRAM={:.2} GiB",
+                            r.device_names()[0], r.device_names()[1], r.transport_mode(), r.has_draft(), r.kv_fp8(), r.experts_precision().label(), v0.max(v1) as f64 / (1u64 << 30) as f64)
                     }
                 }
             }
@@ -86,10 +88,10 @@ fn main() -> Result<()> {
             fn reset(&mut self) -> Result<()> {
                 match self { Self::Tp1(r) => r.reset(), Self::Tp2(r) => r.reset() }
             }
-            fn generate_stream(&mut self, ids: &[u32], max_new: usize, on_tok: &mut dyn FnMut(u32) -> bool) -> Result<cuda::CudaSpecStats> {
+            fn generate_stream(&mut self, ids: &[u32], max_new: usize, sample: Option<(&cuda::CudaSampleCfg, u64)>, on_tok: &mut dyn FnMut(u32) -> bool) -> Result<cuda::CudaSpecStats> {
                 match self {
-                    Self::Tp1(r) => r.generate_stream(ids, max_new, None, on_tok),
-                    Self::Tp2(r) => r.generate_stream(ids, max_new, None, on_tok),
+                    Self::Tp1(r) => r.generate_stream(ids, max_new, sample, on_tok),
+                    Self::Tp2(r) => r.generate_stream(ids, max_new, sample, on_tok),
                 }
             }
         }
@@ -114,7 +116,11 @@ fn main() -> Result<()> {
             Ok(ids)
         };
 
+        let cfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        let sampled = (&cfg, 7632647173703958409u64);
         if verify_parity {
+            let sample = verify_sampled.then_some(sampled);
+            let mut rounds = 0;
             let prompts = [
                 ("math", "What is 17 * 19? Reply with just the number.", "off"),
                 ("code", "Write a clean Python LRU cache class with get and put in O(1).", "off"),
@@ -125,13 +131,14 @@ fn main() -> Result<()> {
                 let ids = render(p, eff)?;
                 runner.reset()?;
                 let mut out = Vec::new();
-                let st = runner.generate_stream(&ids, 64, &mut |t| {
+                let st = runner.generate_stream(&ids, 64, sample, &mut |t| {
                     if t == tok.eos() || tok.extra_stops().contains(&t) {
                         return false;
                     }
                     out.push(t);
                     true
                 })?;
+                rounds += st.rounds;
                 println!(
                     "[spec]  {name:<6}: {} tok, {:.1} tok/s (acc={}/{}, {:.2} tok/rnd)",
                     out.len(),
@@ -152,7 +159,7 @@ fn main() -> Result<()> {
                 let ids = render(p, eff)?;
                 plain.reset()?;
                 let mut out = Vec::new();
-                let st = plain.generate_stream(&ids, 64, &mut |t| {
+                let st = plain.generate_stream(&ids, 64, sample, &mut |t| {
                     if t == tok.eos() || tok.extra_stops().contains(&t) {
                         return false;
                     }
@@ -175,7 +182,8 @@ fn main() -> Result<()> {
                 }
             }
             println!("Parity summary: {exact}/{} exact", prompts.len());
-            anyhow::ensure!(exact == prompts.len(), "DFlash2 greedy parity mismatch");
+            anyhow::ensure!(rounds > 0, "no DFlash2 rounds ran during verification");
+            anyhow::ensure!(exact == prompts.len(), "DFlash2 token parity mismatch");
             return Ok(());
         }
 
@@ -187,7 +195,7 @@ fn main() -> Result<()> {
                 ids.extend_from_slice(&base[..take]);
             }
             runner.reset()?;
-            let st = runner.generate_stream(&ids, 1, &mut |_| false)?;
+            let st = runner.generate_stream(&ids, 1, None, &mut |_| false)?;
             let dt = st.prefill_secs.max(1e-6);
             println!("pp{pp_len}: {:.2}s -> {:.1} tok/s", dt, pp_len as f64 / dt);
             return Ok(());
@@ -212,7 +220,7 @@ fn main() -> Result<()> {
             ids.extend_from_slice(&suffix);
             runner.reset()?;
             let mut out = Vec::new();
-            let st = runner.generate_stream(&ids, 32, &mut |t| {
+            let st = runner.generate_stream(&ids, 32, None, &mut |t| {
                 if t == tok.eos() || tok.extra_stops().contains(&t) {
                     return false;
                 }
@@ -240,17 +248,18 @@ fn main() -> Result<()> {
             ("struct", "Generate a JSON array of 15 customer records with id, name, email, tier, and balance fields.", "off"),
             ("prose", "Write a thoughtful essay about how local AI inference changes personal computing.", "off"),
         ];
+        let sample = has("--sampled").then_some(sampled);
         // Warmup CUDA graphs
         {
             let warm_ids = render("Count 1 to 10.", "off")?;
             runner.reset()?;
-            let _ = runner.generate_stream(&warm_ids, 24, &mut |_| true)?;
+            let _ = runner.generate_stream(&warm_ids, 24, sample, &mut |_| true)?;
         }
         for (name, prompt, eff) in &workloads {
             let ids = render(prompt, eff)?;
             runner.reset()?;
             let mut out = Vec::new();
-            let st = runner.generate_stream(&ids, iters, &mut |t| {
+            let st = runner.generate_stream(&ids, iters, sample, &mut |t| {
                 if t == tok.eos() || tok.extra_stops().contains(&t) {
                     return false;
                 }
@@ -273,6 +282,9 @@ fn main() -> Result<()> {
                 if st.drafted > 0 { 100.0 * st.accepted as f64 / st.drafted as f64 } else { 0.0 },
                 mean_len
             );
+            if has("--print-ids") {
+                println!("ids {name} rounds={} seconds={:.9} {out:?}", st.rounds, st.verify_secs);
+            }
             let preview = tok.decode(&out[..out.len().min(32)]).unwrap_or_default();
             println!("  preview: {:?}", preview);
         }

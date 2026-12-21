@@ -2,6 +2,47 @@
 // MTP prep, and multi-slot pointer binder kernels.
 #include "qwen4_common.cuh"
 
+struct Q4PackMxfp8Args {
+    const uint8_t* src;
+    const float* scales;
+    uint8_t* codes;
+    uint8_t* dst_scales;
+    int32_t rows, cols, scale_rows, scale_cols;
+    int32_t row_offset, col_offset, projection, repack;
+};
+static_assert(sizeof(Q4PackMxfp8Args) == 64, "Q4PackMxfp8Args size");
+
+// One warp per 32 values. Input matrices are TP-local, but their 128x128
+// scales address the full checkpoint; even shards within a block share it.
+// Write the final Inkling MMA layout directly, without a host round trip.
+LF_KERNEL(q4_pack_mxfp8_experts, Q4PackMxfp8Args) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.rows * a.cols) return;
+    const int e = blockIdx.y, r = i / a.cols, c = i % a.cols;
+    const int sr = (r + a.row_offset) / 128, sc = (c + a.col_offset) / 128;
+    const float scale = a.scales[(e * a.scale_rows + sr) * a.scale_cols + sc];
+    const uint8_t code = a.src[(int64_t)e * a.rows * a.cols + i];
+    const float v = lf_e4m3_to_f32(code) * scale;
+    float mx = fabsf(v);
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+    const float p2 = lf_pow2ceil(fmaxf(__fdiv_rn(mx, 448.f), FLT_MIN));
+    const uint8_t q = lf_e4m3_from_f32(v / p2);
+    const int row = a.projection == 2 ? e * a.rows + r : 2 * (e * a.rows + r) + a.projection;
+    const int k = c / 32, steps = a.cols / 32;
+    int64_t dst = (int64_t)row * a.cols + c;
+    int64_t sdst = (int64_t)row * steps + k;
+    if (a.repack) {
+        // Same permutation as ink2_repack_moe_codes_mma and ink2_repack_mxfp8_scales_mma.
+        const int lane = (row & 7) * 4 + ((c >> 2) & 3);
+        const int word = ((row >> 3) & 1) + 2 * ((c >> 4) & 1);
+        dst = ((int64_t)(row >> 4) * steps + k) * 512 + lane * 16 + word * 4 + (c & 3);
+        sdst = ((int64_t)(row >> 4) * (steps / 2) + k / 2) * 32 + (row & 15) * 2 + (k & 1);
+    }
+    a.codes[dst] = q;
+    if ((c & 31) == 0) a.dst_scales[sdst] = mx == 0.f ? 0 : lf_e8m0_from_pow2(p2);
+}
+
 // 1. Token embedding lookup + broadcast across `hc` (`4`) residual streams:
 //    `res_hc[m, c * H + i] = embed_w[tokens[m], i]`.
 //    grid = [M * (H / 256), 1, 1] or [M, 1, 1], block = [256, 1, 1].
@@ -371,7 +412,7 @@ LF_KERNEL(q4_hc_down_m1_fp8, Q4HcMixArgs) {
     }
     int k_beg = sk * 4096;
     const uint8_t* w_row = ((const uint8_t*)a.w_down_codes) + (int64_t)row * K + k_beg;
-    const bf16_t* x_ptr = a.xn_bf16 + k_beg;
+    const bf16_t* x_ptr = a.xn_bf16 + (int64_t)blockIdx.z * K + k_beg;
     float acc = 0.f;
     for (int s = 0; s < 8; ++s) {
         int c = (s * 32 + lane) * 16;
@@ -399,9 +440,75 @@ LF_KERNEL(q4_hc_down_m1_fp8, Q4HcMixArgs) {
     acc = lf_warp_sum(acc);
     if (lane == 0) {
         const float* w_sc = (const float*)a.w_down_scales;
-        a.part_buf[(int64_t)sk * N + row] = acc * __ldg(w_sc + row);
+        a.part_buf[((int64_t)sk * a.m + blockIdx.z) * N + row] = acc * __ldg(w_sc + row);
     }
     lf_pdl_launch();
+}
+
+template<int T>
+__device__ __forceinline__ void q4_hc_down_tiled(const Q4HcMixArgs& a) {
+    constexpr int R = 2;
+    lf_pdl_wait();
+    const int n = a.lr + (a.has_inject ? a.hc : 0);
+    const int row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
+    const int m = blockIdx.z * T;
+    const int lane = threadIdx.x & 31;
+    const int sk = blockIdx.y;
+    constexpr int K = 8192;
+    if (row + R > n || m + T > a.m || a.hc * a.hidden != K) {
+        lf_pdl_launch();
+        return;
+    }
+    const uint8_t* w = ((const uint8_t*)a.w_down_codes) + (int64_t)row * K + sk * 4096;
+    const bf16_t* x = a.xn_bf16 + (int64_t)m * K + sk * 4096;
+    float sum[R][T] = {};
+#pragma unroll 1
+    for (int stripe = 0; stripe < 8; ++stripe) {
+        int col = (stripe * 32 + lane) * 16;
+        uint4 packed[R], in[T][2];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            packed[r] = __ldg((const uint4*)(w + r * K + col));
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            in[t][0] = __ldg((const uint4*)(x + t * K + col));
+            in[t][1] = __ldg((const uint4*)(x + t * K + col + 8));
+        }
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                uint32_t hv = q4_e4m3x2_to_f16x2(((const uint16_t*)&packed[r])[p]);
+                const __half* pair = (const __half*)&hv;
+                float a0 = __half2float(pair[0]);
+                float a1 = __half2float(pair[1]);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const bf16_t* xi = (const bf16_t*)&in[t][p >> 2] + 2 * (p & 3);
+                    sum[r][t] = fmaf(a0, lf_bf(xi[0]), sum[r][t]);
+                    sum[r][t] = fmaf(a1, lf_bf(xi[1]), sum[r][t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float sc = __ldg((const float*)a.w_down_scales + row + r);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = lf_warp_sum(sum[r][t]);
+            if (lane == 0) a.part_buf[((int64_t)sk * a.m + m + t) * n + row + r] = v * sc;
+        }
+    }
+    lf_pdl_launch();
+}
+
+LF_KERNEL(q4_hc_down_4x2_fp8, Q4HcMixArgs) {
+    q4_hc_down_tiled<4>(a);
+}
+
+LF_KERNEL(q4_hc_down_2x2_fp8, Q4HcMixArgs) {
+    q4_hc_down_tiled<2>(a);
 }
 
 // 4. HC Gate-Mix (prefill or general path when `gate_f32` is already materialized `[M, hc * H]` BF16):
@@ -1089,6 +1196,156 @@ LF_KERNEL(q4_mslot_pos_expand, Q4Df2SelectArgs) {
         int b = idx / W;
         int t = idx % W;
         a.d_verify_toks[idx] = a.d_pos[b] + t;
+    }
+    lf_pdl_launch();
+}
+
+// 14. GPU-Resident Sharded Engram PLE N-Gram Hash & BF16 Gather (`grid = [m, 1, 1]`, `block = [256, 1, 1]`):
+//     Eliminates CPU `mmap` page faults and inter-chunk `stream.synchronize()` stalls on 128 GB UMA (`GB10`).
+struct Q4PleDevGatherArgs {
+    uint64_t multipliers[8];
+    const uint64_t* shard_ptrs;
+    const uint32_t* prefix_rows;
+    const int32_t* tok_ids;
+    int32_t* d_prev;
+    const uint16_t* fp8_lut;
+    uint16_t* out_bf16;
+    const int32_t* d_accepted;
+    uint32_t head_offsets[32];
+    uint32_t head_vocab_sizes[32];
+    int32_t m;
+    int32_t n_shards;
+    int32_t ngram_size;
+    int32_t heads_per_ngram;
+    int32_t n_heads;
+    int32_t head_dim;
+    uint32_t eos_token_id;
+    int32_t is_fp8;
+};
+static_assert(sizeof(Q4PleDevGatherArgs) == 408, "Q4PleDevGatherArgs ABI mismatch");
+
+LF_KERNEL(q4_ple_ngram_gather_dev, Q4PleDevGatherArgs) {
+    __shared__ uint16_t s_lut[256];
+    __shared__ uint64_t s_ptrs[256];
+    __shared__ uint32_t s_prefix[256];
+    __shared__ uint64_t s_ctx[8];
+    __shared__ uint32_t s_rows[32];
+    lf_pdl_wait();
+    const int row = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (row >= a.m) {
+        lf_pdl_launch();
+        return;
+    }
+    if (a.is_fp8) {
+        s_lut[tid] = __ldg(a.fp8_lut + tid);
+    }
+    if (tid < a.n_shards && tid < 256) {
+        s_ptrs[tid] = __ldg(a.shard_ptrs + tid);
+        s_prefix[tid] = __ldg(a.prefix_rows + tid);
+    }
+    if (tid == 0) {
+        s_ctx[0] = (uint64_t)(uint32_t)a.tok_ids[row];
+        bool cut = false;
+        const int hist_cap = a.ngram_size - 1;
+        for (int s = 1; s < a.ngram_size && s < 8; ++s) {
+            int32_t prev_t = -1;
+            if (row >= s) {
+                prev_t = a.tok_ids[row - s];
+            } else {
+                const int pidx = (s - 1) - row;
+                if (pidx < hist_cap) prev_t = a.d_prev[pidx];
+            }
+            if (!cut && prev_t >= 0 && (uint32_t)prev_t != a.eos_token_id) {
+                s_ctx[s] = (uint64_t)(uint32_t)prev_t;
+            } else {
+                cut = true;
+                s_ctx[s] = (uint64_t)a.eos_token_id;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < a.n_heads && tid < 32) {
+        const int n = 2 + (tid / a.heads_per_ngram);
+        uint64_t mixed = s_ctx[0] * a.multipliers[0];
+        for (int j = 1; j < n && j < 8; ++j) {
+            mixed ^= s_ctx[j] * a.multipliers[j];
+        }
+        const uint64_t vsz = (uint64_t)a.head_vocab_sizes[tid];
+        s_rows[tid] = (uint32_t)(mixed % vsz) + a.head_offsets[tid];
+    }
+    __syncthreads();
+
+    const int hd = a.head_dim;
+    const int total = a.n_heads * hd;
+    const int nsh = min(a.n_shards, 256);
+    uint16_t* row_dst = a.out_bf16 + (int64_t)row * total;
+    auto find_shard = [&](uint32_t r) -> int {
+        int lo = 0, hi = nsh - 1;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) >> 1;
+            if (s_prefix[mid] <= r) lo = mid;
+            else hi = mid - 1;
+        }
+        return lo;
+    };
+    if ((hd & 7) == 0) {
+        const int total8 = total >> 3;
+        for (int i8 = tid; i8 < total8; i8 += 256) {
+            const int elem = i8 << 3;
+            const int h = elem / hd;
+            const int d = elem - h * hd;
+            const uint32_t r = s_rows[h];
+            const int si = find_shard(r);
+            const uint32_t local_r = r - s_prefix[si];
+            if (a.is_fp8) {
+                const uint8_t* base = (const uint8_t*)s_ptrs[si];
+                const uint2 raw8 = __ldg((const uint2*)(base + (int64_t)local_r * hd + d));
+                const uint8_t* bytes = (const uint8_t*)&raw8;
+                uint16_t out8[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) out8[k] = s_lut[bytes[k]];
+                *(uint4*)(row_dst + elem) = *(const uint4*)out8;
+            } else {
+                const uint16_t* base = (const uint16_t*)s_ptrs[si];
+                *(uint4*)(row_dst + elem) = __ldg((const uint4*)(base + (int64_t)local_r * hd + d));
+            }
+        }
+    } else {
+        for (int elem = tid; elem < total; elem += 256) {
+            const int h = elem / hd;
+            const int d = elem - h * hd;
+            const uint32_t r = s_rows[h];
+            const int si = find_shard(r);
+            const uint32_t local_r = r - s_prefix[si];
+            if (a.is_fp8) {
+                const uint8_t* base = (const uint8_t*)s_ptrs[si];
+                row_dst[elem] = s_lut[__ldg(base + (int64_t)local_r * hd + d)];
+            } else {
+                const uint16_t* base = (const uint16_t*)s_ptrs[si];
+                row_dst[elem] = __ldg(base + (int64_t)local_r * hd + d);
+            }
+        }
+    }
+    lf_pdl_launch();
+}
+
+LF_KERNEL(q4_ple_advance_prev, Q4PleDevGatherArgs) {
+    lf_pdl_wait();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int hist_len = a.ngram_size - 1;
+        int count = a.d_accepted ? a.d_accepted[0] : a.m;
+        if (count > a.m) count = a.m;
+        if (count < 0) count = 0;
+        int32_t next_prev[8];
+        for (int s = 0; s < hist_len && s < 8; ++s) {
+            const int step_back = s + 1;
+            next_prev[s] = (count >= step_back) ? a.tok_ids[count - step_back] : a.d_prev[s - count];
+        }
+        for (int s = 0; s < hist_len && s < 8; ++s) {
+            a.d_prev[s] = next_prev[s];
+        }
     }
     lf_pdl_launch();
 }

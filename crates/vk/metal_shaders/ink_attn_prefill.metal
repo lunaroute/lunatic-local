@@ -77,7 +77,16 @@ kernel void main0(
 
     uint h = wg_id.x;
     uint nh = tg_per_grid.x;
+    device const uint* fu = reinterpret_cast<device const uint*>(frame);
+    bool is_seg = (pc.use_frame == 4u);
+    uint seg_off = 0u;
     uint n_tok = pc.pos;
+    if (is_seg) {
+        uint seg_idx = wg_id.z;
+        if (seg_idx >= fu[4096u]) { return; }
+        seg_off = fu[4097u + seg_idx * 2u];
+        n_tok   = fu[4097u + seg_idx * 2u + 1u];
+    }
     uint q_blk = wg_id.y * BR;
     if (q_blk >= n_tok) { return; }
 
@@ -87,13 +96,15 @@ kernel void main0(
     uint slot_base4 = pc.slot_base >> 1u;
     uint kvh4 = kvh * 32u;
 
-    // Each logical 32-lane warp owns 2 consecutive query tokens (t0, t1)
-    uint t0 = q_blk + warp * 2u;
-    uint t1 = t0 + 1u;
-    bool v0 = (t0 < n_tok);
-    bool v1 = (t1 < n_tok);
-    uint p0 = base_pos + t0;
-    uint p1 = base_pos + t1;
+    // Each logical 32-lane warp owns 2 consecutive query tokens (t0_loc, t1_loc)
+    uint t0_loc = q_blk + warp * 2u;
+    uint t1_loc = t0_loc + 1u;
+    bool v0 = (t0_loc < n_tok);
+    bool v1 = (t1_loc < n_tok);
+    uint p0 = base_pos + t0_loc;
+    uint p1 = base_pos + t1_loc;
+    uint t0 = seg_off + t0_loc;
+    uint t1 = seg_off + t1_loc;
     uint gh0 = t0 * nh + h;
     uint gh1 = t1 * nh + h;
 
@@ -140,7 +151,9 @@ kernel void main0(
         for (uint rr = 0u; rr < 4u; ++rr) {
             uint j = warp + rr * 8u;
             if (j < k_len) {
-                uint row = (kb + j) & pc.ring_mask;
+                uint k_log = kb + j;
+                uint k_phys = (is_seg && k_log >= base_pos) ? (base_pos + seg_off + (k_log - base_pos)) : k_log;
+                uint row = k_phys & pc.ring_mask;
                 uint kv_off = slot_base4 + row * kvw4 + kvh4 + lane;
                 sh_K[j][lane] = K2[kv_off];
                 sh_V[j][lane] = V2[kv_off];

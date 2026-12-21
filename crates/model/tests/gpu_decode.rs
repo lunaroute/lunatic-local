@@ -6,7 +6,7 @@
 use gguf::Gguf;
 use model::gpu::GpuDecode;
 use model::Config;
-use std::path::Path;
+mod common;
 
 #[derive(serde::Deserialize)]
 struct Fixture {
@@ -19,7 +19,7 @@ struct Fixture {
 #[test]
 #[ignore = "needs the 27B model, sidecar and GPU"]
 fn gpu_graph_reproduces_llama_fixtures() {
-    let model = Path::new("../../models/Qwen3.8-27B-UD-IQ4_XS.gguf");
+    let model = common::qwen38_27b();
     let fixtures: Vec<Fixture> = serde_json::from_str(
         &std::fs::read_to_string("tests/fixtures/llama_parity.json").unwrap(),
     )
@@ -32,7 +32,8 @@ fn gpu_graph_reproduces_llama_fixtures() {
     let gpu = vk::Gpu::new().unwrap();
 
     let t0 = std::time::Instant::now();
-    let graph = GpuDecode::new(&g, &cfg, &sc, &gpu, 512).unwrap();
+    let graph = GpuDecode::with_cpu_share(&g, &cfg, &sc, &gpu, 512, 0.0).unwrap();
+    assert!(!graph.has_cpu_lane());
     println!("graph built in {:?} ({} dispatches/token)", t0.elapsed(), graph.steps());
 
     let mut total_secs = 0f64;
@@ -83,8 +84,7 @@ fn gpu_graph_reproduces_llama_fixtures() {
 #[test]
 #[ignore = "needs the 27B model, sidecar and GPU"]
 fn gpu_graph_reproduces_fixtures_with_cpu_lane() {
-    std::env::set_var("QWEN_CPU_SHARE", "0.315");
-    let model = Path::new("../../models/Qwen3.8-27B-UD-IQ4_XS.gguf");
+    let model = common::qwen38_27b();
     let fixtures: Vec<Fixture> = serde_json::from_str(
         &std::fs::read_to_string("tests/fixtures/llama_parity.json").unwrap(),
     )
@@ -93,8 +93,8 @@ fn gpu_graph_reproduces_fixtures_with_cpu_lane() {
     let cfg = Config::from_gguf(&g).unwrap();
     let sc = sidecar::Sidecar::open(&model.with_extension("qsc")).unwrap();
     let gpu = vk::Gpu::new().unwrap();
-    let graph = GpuDecode::new(&g, &cfg, &sc, &gpu, 512).unwrap();
-    assert!(graph.lane.is_some(), "lane did not spawn (share env?)");
+    let graph = GpuDecode::with_cpu_share(&g, &cfg, &sc, &gpu, 512, 0.315).unwrap();
+    assert!(graph.has_cpu_lane());
 
     for fx in &fixtures {
         graph.reset_state(&gpu).unwrap();

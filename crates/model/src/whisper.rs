@@ -1,0 +1,445 @@
+//! OpenAI Whisper (`whisper`: Large v3, Large v3 Turbo, etc.) config, exact N_FFT=400 log-mel
+//! frontend, and GPT-2 ByteLevel BPE tokenizer.
+
+use anyhow::{bail, Context, Result};
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::PI;
+use std::path::Path;
+
+pub const WHISPER_SAMPLE_RATE: u32 = 16_000;
+pub const WHISPER_N_FFT: usize = 400;
+pub const WHISPER_HOP_LENGTH: usize = 160;
+pub const WHISPER_N_FREQ_BINS: usize = WHISPER_N_FFT / 2 + 1; // 201
+pub const WHISPER_CHUNK_SAMPLES: usize = 30 * WHISPER_SAMPLE_RATE as usize; // 480,000
+pub const WHISPER_CHUNK_FRAMES: usize = 3_000; // 30s @ 100 Hz
+
+#[derive(Debug, Clone)]
+pub struct WhisperConfig {
+    pub d_model: usize,
+    pub enc_layers: usize,
+    pub enc_heads: usize,
+    pub enc_ffn_dim: usize,
+    pub dec_layers: usize,
+    pub dec_heads: usize,
+    pub dec_ffn_dim: usize,
+    pub head_dim: usize,
+    pub num_mel_bins: usize,
+    pub max_source_positions: usize,
+    pub max_target_positions: usize,
+    pub vocab_size: usize,
+    pub decoder_start_token_id: u32,
+    pub eos_token_id: u32,
+}
+
+impl WhisperConfig {
+    pub fn from_dir(dir: &Path) -> Result<Self> {
+        let p = dir.join("config.json");
+        let txt = std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+        let root: serde_json::Value = serde_json::from_str(&txt).context("parse config.json")?;
+        let mt = root.get("model_type").and_then(|v| v.as_str()).unwrap_or("");
+        if mt != "whisper" {
+            bail!("expected model_type=\"whisper\", got \"{mt}\"");
+        }
+        let u = |k: &str, def: usize| {
+            root.get(k).and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(def)
+        };
+        let d_model = u("d_model", 1280);
+        let enc_heads = u("encoder_attention_heads", 20);
+        let dec_heads = u("decoder_attention_heads", enc_heads);
+        anyhow::ensure!(
+            enc_heads != 0 && enc_heads == dec_heads && d_model % enc_heads == 0,
+            "unsupported Whisper head geometry: d_model={d_model}, enc_heads={enc_heads}, dec_heads={dec_heads}"
+        );
+        Ok(Self {
+            d_model,
+            enc_layers: u("encoder_layers", 32),
+            enc_heads,
+            enc_ffn_dim: u("encoder_ffn_dim", d_model * 4),
+            dec_layers: u("decoder_layers", 4),
+            dec_heads,
+            dec_ffn_dim: u("decoder_ffn_dim", d_model * 4),
+            head_dim: d_model / enc_heads,
+            num_mel_bins: u("num_mel_bins", 128),
+            max_source_positions: u("max_source_positions", 1500),
+            max_target_positions: u("max_target_positions", 448),
+            vocab_size: u("vocab_size", 51_866),
+            decoder_start_token_id: u("decoder_start_token_id", 50_258) as u32,
+            eos_token_id: u("eos_token_id", 50_257) as u32,
+        })
+    }
+}
+
+/// Exact Whisper log-mel frontend (`n_fft=400`, `hop=160`, periodic Hann window, Slaney mel bank,
+/// `log10` dynamic-range clamping and `(x + 4) / 4` normalization).
+pub struct WhisperMelFrontend {
+    n_mels: usize,
+    window: [f32; WHISPER_N_FFT],
+    mel_fb: Vec<f32>, // [n_mels, 201]
+    mel_ranges: Vec<(u16, u16)>,
+    // Precomputed 16-pt & 25-pt DFT twiddles for exact Cooley-Tukey 400 = 16 * 25 FFT!
+    tw16_re: [[f32; 16]; 16],
+    tw16_im: [[f32; 16]; 16],
+    tw25_re: [[f32; 25]; 25],
+    tw25_im: [[f32; 25]; 25],
+    tw400_re: [[f32; 16]; 25],
+    tw400_im: [[f32; 16]; 25],
+}
+
+impl WhisperMelFrontend {
+    pub fn new(n_mels: usize) -> Self {
+        // Periodic Hann window (torch.hann_window(400, periodic=True))
+        let mut window = [0.0f32; WHISPER_N_FFT];
+        for i in 0..WHISPER_N_FFT {
+            window[i] = 0.5 * (1.0 - (2.0 * PI * i as f32 / WHISPER_N_FFT as f32).cos());
+        }
+        let mel_fb = build_whisper_slaney_mel_fb(n_mels);
+        let mut mel_ranges = Vec::with_capacity(n_mels);
+        for m in 0..n_mels {
+            let row = &mel_fb[m * WHISPER_N_FREQ_BINS..(m + 1) * WHISPER_N_FREQ_BINS];
+            let mut s = WHISPER_N_FREQ_BINS;
+            let mut e = 0usize;
+            for b in 0..WHISPER_N_FREQ_BINS {
+                if row[b] != 0.0 {
+                    if s == WHISPER_N_FREQ_BINS { s = b; }
+                    e = b + 1;
+                }
+            }
+            mel_ranges.push(if s < e { (s as u16, e as u16) } else { (0, 0) });
+        }
+
+        let mut tw16_re = [[0.0f32; 16]; 16];
+        let mut tw16_im = [[0.0f32; 16]; 16];
+        for k in 0..16 {
+            for n in 0..16 {
+                let a = -2.0 * std::f64::consts::PI * (k * n) as f64 / 16.0;
+                tw16_re[k][n] = a.cos() as f32;
+                tw16_im[k][n] = a.sin() as f32;
+            }
+        }
+        let mut tw25_re = [[0.0f32; 25]; 25];
+        let mut tw25_im = [[0.0f32; 25]; 25];
+        for k in 0..25 {
+            for n in 0..25 {
+                let a = -2.0 * std::f64::consts::PI * (k * n) as f64 / 25.0;
+                tw25_re[k][n] = a.cos() as f32;
+                tw25_im[k][n] = a.sin() as f32;
+            }
+        }
+        let mut tw400_re = [[0.0f32; 16]; 25];
+        let mut tw400_im = [[0.0f32; 16]; 25];
+        for k2 in 0..25 {
+            for n1 in 0..16 {
+                let a = -2.0 * std::f64::consts::PI * (k2 * n1) as f64 / 400.0;
+                tw400_re[k2][n1] = a.cos() as f32;
+                tw400_im[k2][n1] = a.sin() as f32;
+            }
+        }
+        Self { n_mels, window, mel_fb, mel_ranges, tw16_re, tw16_im, tw25_re, tw25_im, tw400_re, tw400_im }
+    }
+
+    /// Compute Whisper log-mel spectrogram `[n_frames, n_mels]` for `n_frames` (must be even, <= 3000).
+    /// Pass `n_frames = 3000` for the classic 30-second window, or a shorter multiple of 128 for dynamic-length encoding.
+    pub fn extract_frames(&self, pcm: &[f32], n_frames: usize) -> Vec<f32> {
+        let n_frames = n_frames.clamp(128, WHISPER_CHUNK_FRAMES);
+        let n_audio = n_frames * WHISPER_HOP_LENGTH;
+        let pad = WHISPER_N_FFT / 2; // 200
+        let mut padded = vec![0.0f32; n_audio + 2 * pad];
+        let copy_n = pcm.len().min(n_audio);
+        padded[pad..pad + copy_n].copy_from_slice(&pcm[..copy_n]);
+        // Reflect padding (`torch.stft(..., center=True, pad_mode="reflect")`)
+        for i in 0..pad {
+            padded[pad - 1 - i] = padded[pad + 1 + i];
+            padded[pad + n_audio + i] = padded[pad + n_audio - 2 - i];
+        }
+
+        let n_mels = self.n_mels;
+        let mut mel = vec![0.0f32; n_frames * n_mels];
+        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+        let chunk = n_frames.div_ceil(n_threads);
+        let mut chunk_maxes = vec![f32::NEG_INFINITY; n_threads];
+
+        std::thread::scope(|s| {
+            let mut rest = mel.as_mut_slice();
+            let mut max_rest = chunk_maxes.as_mut_slice();
+            let padded_ref = padded.as_slice();
+            for tid in 0..n_threads {
+                let f0 = tid * chunk;
+                if f0 >= n_frames { break; }
+                let cnt = chunk.min(n_frames - f0);
+                let (dst, tail) = rest.split_at_mut(cnt * n_mels);
+                rest = tail;
+                let (m_slot, m_tail) = max_rest.split_at_mut(1);
+                max_rest = m_tail;
+                s.spawn(move || {
+                    let mut xw = [0.0f32; WHISPER_N_FFT];
+                    let mut tmp_re = [[0.0f32; 16]; 25];
+                    let mut tmp_im = [[0.0f32; 16]; 25];
+                    let mut power = [0.0f32; WHISPER_N_FREQ_BINS];
+                    let mut local_max = f32::NEG_INFINITY;
+                    for lf in 0..cnt {
+                        let start = (f0 + lf) * WHISPER_HOP_LENGTH;
+                        let frame = &padded_ref[start..start + WHISPER_N_FFT];
+                        for i in 0..WHISPER_N_FFT {
+                            xw[i] = frame[i] * self.window[i];
+                        }
+                        // Exact 400-pt Cooley-Tukey FFT (N = 16 * 25):
+                        // Step 1: 16 DFTs of length 25 (real input) + twiddle W_400^{k2 * n1}
+                        for n1 in 0..16 {
+                            for k2 in 0..25 {
+                                let mut re = 0.0f32;
+                                let mut im = 0.0f32;
+                                let wr = &self.tw25_re[k2];
+                                let wi = &self.tw25_im[k2];
+                                for n2 in 0..25 {
+                                    let v = xw[16 * n2 + n1];
+                                    re += v * wr[n2];
+                                    im += v * wi[n2];
+                                }
+                                let tr = self.tw400_re[k2][n1];
+                                let ti = self.tw400_im[k2][n1];
+                                tmp_re[k2][n1] = re * tr - im * ti;
+                                tmp_im[k2][n1] = re * ti + im * tr;
+                            }
+                        }
+                        // Step 2: Compute bins k = 25*k1 + k2 for k = 0..=200 (only need k1 in 0..=8!)
+                        for b in 0..WHISPER_N_FREQ_BINS {
+                            let k1 = b / 25;
+                            let k2 = b - k1 * 25;
+                            let tr = &tmp_re[k2];
+                            let ti = &tmp_im[k2];
+                            let wr = &self.tw16_re[k1];
+                            let wi = &self.tw16_im[k1];
+                            let mut re = 0.0f32;
+                            let mut im = 0.0f32;
+                            for n1 in 0..16 {
+                                re += tr[n1] * wr[n1] - ti[n1] * wi[n1];
+                                im += tr[n1] * wi[n1] + ti[n1] * wr[n1];
+                            }
+                            power[b] = re * re + im * im;
+                        }
+                        let out_row = &mut dst[lf * n_mels..(lf + 1) * n_mels];
+                        for m in 0..n_mels {
+                            let (sb, eb) = self.mel_ranges[m];
+                            let fb_row = &self.mel_fb[m * WHISPER_N_FREQ_BINS..(m + 1) * WHISPER_N_FREQ_BINS];
+                            let mut acc = 0.0f32;
+                            for b in sb as usize..eb as usize {
+                                acc += fb_row[b] * power[b];
+                            }
+                            let lv = acc.max(1e-10).log10();
+                            if lv > local_max { local_max = lv; }
+                            out_row[m] = lv;
+                        }
+                    }
+                    m_slot[0] = local_max;
+                });
+            }
+        });
+
+        let gmax = chunk_maxes.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        let floor = gmax - 8.0;
+        for v in &mut mel {
+            *v = (v.max(floor) + 4.0) * 0.25;
+        }
+        mel
+    }
+
+    /// Compute exact Whisper 30-second log-mel spectrogram `[3000, n_mels]` (row-major).
+    pub fn extract_30s(&self, pcm: &[f32]) -> Vec<f32> {
+        self.extract_frames(pcm, WHISPER_CHUNK_FRAMES)
+    }
+}
+
+fn hz_to_mel_slaney(f: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0;
+    let min_log_mel = min_log_hz / f_sp;
+    let logstep = (6.4f64).ln() / 27.0;
+    if f >= min_log_hz { min_log_mel + (f / min_log_hz).ln() / logstep } else { f / f_sp }
+}
+
+fn mel_to_hz_slaney(m: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0;
+    let min_log_mel = min_log_hz / f_sp;
+    let logstep = (6.4f64).ln() / 27.0;
+    if m >= min_log_mel { min_log_hz * (logstep * (m - min_log_mel)).exp() } else { f_sp * m }
+}
+
+fn build_whisper_slaney_mel_fb(n_mels: usize) -> Vec<f32> {
+    let f_max = WHISPER_SAMPLE_RATE as f64 / 2.0;
+    let m_min = hz_to_mel_slaney(0.0);
+    let m_max = hz_to_mel_slaney(f_max);
+    let mut mel_pts = Vec::with_capacity(n_mels + 2);
+    for i in 0..n_mels + 2 {
+        let m = m_min + (m_max - m_min) * (i as f64 / (n_mels + 1) as f64);
+        mel_pts.push(mel_to_hz_slaney(m));
+    }
+    let mut fft_freqs = Vec::with_capacity(WHISPER_N_FREQ_BINS);
+    for b in 0..WHISPER_N_FREQ_BINS {
+        fft_freqs.push(b as f64 * (f_max / (WHISPER_N_FREQ_BINS - 1) as f64));
+    }
+    let mut fb = vec![0.0f32; n_mels * WHISPER_N_FREQ_BINS];
+    for m in 0..n_mels {
+        let (f_lo, f_mid, f_hi) = (mel_pts[m], mel_pts[m + 1], mel_pts[m + 2]);
+        let enorm = 2.0 / (f_hi - f_lo);
+        for b in 0..WHISPER_N_FREQ_BINS {
+            let f = fft_freqs[b];
+            let up = (f - f_lo) / (f_mid - f_lo);
+            let dn = (f_hi - f) / (f_hi - f_mid);
+            fb[m * WHISPER_N_FREQ_BINS + b] = (up.min(dn).max(0.0) * enorm) as f32;
+        }
+    }
+    fb
+}
+
+/// GPT-2 ByteLevel BPE decoder + prompt builder for Whisper.
+pub struct WhisperTokenizer {
+    id_to_piece: Vec<String>,
+    piece_to_id: HashMap<String, u32>,
+    special_ids: HashSet<u32>,
+    byte_decoder: HashMap<char, u8>,
+}
+
+fn gpt2_byte_decoder() -> HashMap<char, u8> {
+    let mut bs: Vec<u8> = Vec::with_capacity(256);
+    for b in b'!'..=b'~' { bs.push(b); }
+    for b in 0xA1u8..=0xACu8 { bs.push(b); }
+    for b in 0xAEu8..=0xFFu8 { bs.push(b); }
+    let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+    let mut n = 0u32;
+    for b in 0u8..=255u8 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut map = HashMap::with_capacity(256);
+    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+        if let Some(ch) = char::from_u32(c) {
+            map.insert(ch, b);
+        }
+    }
+    map
+}
+
+impl WhisperTokenizer {
+    pub fn from_dir(dir: &Path) -> Result<Self> {
+        let p = dir.join("tokenizer.json");
+        let txt = std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+        let root: serde_json::Value = serde_json::from_str(&txt).context("parse tokenizer.json")?;
+        let vocab_obj = root
+            .get("model")
+            .and_then(|m| m.get("vocab"))
+            .and_then(|v| v.as_object())
+            .context("tokenizer.json missing model.vocab")?;
+        let mut max_id = vocab_obj.len();
+        if let Some(added) = root.get("added_tokens").and_then(|v| v.as_array()) {
+            for a in added {
+                if let Some(id) = a.get("id").and_then(|x| x.as_u64()) {
+                    max_id = max_id.max(id as usize + 1);
+                }
+            }
+        }
+        let mut id_to_piece = vec![String::new(); max_id];
+        let mut piece_to_id = HashMap::with_capacity(max_id);
+        let mut special_ids = HashSet::new();
+        for (piece, id_v) in vocab_obj {
+            if let Some(id) = id_v.as_u64() {
+                if (id as usize) < id_to_piece.len() {
+                    id_to_piece[id as usize] = piece.clone();
+                }
+                piece_to_id.insert(piece.clone(), id as u32);
+            }
+        }
+        if let Some(added) = root.get("added_tokens").and_then(|v| v.as_array()) {
+            for a in added {
+                if let (Some(id), Some(content)) = (
+                    a.get("id").and_then(|x| x.as_u64()),
+                    a.get("content").and_then(|x| x.as_str()),
+                ) {
+                    if (id as usize) < id_to_piece.len() {
+                        id_to_piece[id as usize] = content.to_string();
+                    }
+                    piece_to_id.insert(content.to_string(), id as u32);
+                    if a.get("special").and_then(|x| x.as_bool()).unwrap_or(false)
+                        || (content.starts_with("<|") && content.ends_with("|>"))
+                    {
+                        special_ids.insert(id as u32);
+                    }
+                }
+            }
+        }
+        Ok(Self { id_to_piece, piece_to_id, special_ids, byte_decoder: gpt2_byte_decoder() })
+    }
+
+    pub fn token_id(&self, piece: &str) -> Result<u32> {
+        self.piece_to_id
+            .get(piece)
+            .copied()
+            .with_context(|| format!("unknown Whisper token '{piece}'"))
+    }
+
+    /// Build the 4-token Whisper prompt: `<|startoftranscript|>`, `<|lang|>`, `<|transcribe|>`, `<|notimestamps|>`.
+    /// Defaults to `"en"` if `lang` is `None` or `"auto"`.
+    pub fn build_prompt(&self, lang: Option<&str>, task: &str) -> Result<Vec<u32>> {
+        let lang_code = match lang {
+            Some(l) if !l.is_empty() && l != "auto" => l.split('-').next().unwrap_or(l).to_ascii_lowercase(),
+            _ => "en".to_string(),
+        };
+        let lang_tok = format!("<|{lang_code}|>");
+        let task_tok = if task == "translate" { "<|translate|>" } else { "<|transcribe|>" };
+        Ok(vec![
+            self.token_id("<|startoftranscript|>")?,
+            self.token_id(&lang_tok)?,
+            self.token_id(task_tok)?,
+            self.token_id("<|notimestamps|>")?,
+        ])
+    }
+
+    pub fn decode(&self, ids: &[u32]) -> String {
+        let mut bytes = Vec::with_capacity(ids.len() * 4);
+        for &id in ids {
+            if self.special_ids.contains(&id) {
+                continue;
+            }
+            let Some(piece) = self.id_to_piece.get(id as usize) else {
+                continue;
+            };
+            for ch in piece.chars() {
+                if let Some(&b) = self.byte_decoder.get(&ch) {
+                    bytes.push(b);
+                } else {
+                    let mut buf = [0u8; 4];
+                    bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+        String::from_utf8_lossy(&bytes).trim().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whisper_mel_30s_shape_and_range() {
+        let fe = WhisperMelFrontend::new(128);
+        let pcm: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+        let mel = fe.extract_30s(&pcm);
+        assert_eq!(mel.len(), WHISPER_CHUNK_FRAMES * 128);
+        assert!(mel.iter().all(|v| v.is_finite() && *v >= -1.5 && *v <= 2.0));
+    }
+
+    #[test]
+    fn whisper_bytelevel_decode_utf8() {
+        let tok = WhisperTokenizer {
+            id_to_piece: vec!["ĠHello".into(), "ĠcafÃ©".into(), "<|endoftext|>".into()],
+            piece_to_id: HashMap::new(),
+            special_ids: [2u32].into_iter().collect(),
+            byte_decoder: gpt2_byte_decoder(),
+        };
+        assert_eq!(tok.decode(&[0, 1, 2]), "Hello café");
+    }
+}

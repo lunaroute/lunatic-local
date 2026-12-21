@@ -45,6 +45,7 @@ kernel void main0(
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     uint pos0 = fr[0];
+    uint n_segs = ((fr[3] & 0x40000000u) != 0u) ? fr[5] : 0u;
 
 #if SPEC_0 == 2u
     // OP 2: Zero-Atomic 4-Query Bitonic Sort-Merge Union (8.1 KiB threadgroup SRAM < 32 KiB, 100% deterministic!)
@@ -55,9 +56,20 @@ kernel void main0(
 
     uint g = tgid.x;
     uint N = pc.q_cnt;
-    uint q0 = g * 4u;
-    if (q0 >= N) { return; }
-    uint q_len = min(4u, N - q0);
+    uint seg_off = 0u;
+    uint seg_gbase = 0u;
+    if (n_segs > 0u) {
+        uint seg_idx = tgid.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = fr[6] + seg_idx * 4u;
+        seg_off = fr[stab];
+        N = fr[stab + 1u];
+        seg_gbase = fr[stab + 3u];
+    }
+    uint q_local = g * 4u;
+    if (q_local >= N) { return; }
+    uint q_len = min(4u, N - q_local);
+    uint q0 = seg_off + q_local;
 
     uint total_in = q_len * pc.top_blk;
     for (uint idx = tid; idx < 2048u; idx += 256u) {
@@ -92,7 +104,7 @@ kernel void main0(
         }
     }
 
-    uint obase = g * UNION_STRIDE;
+    uint obase = (seg_gbase + g) * UNION_STRIDE;
     for (uint base = 0u; base < 2048u; base += 256u) {
         uint i = base + tid;
         uint v = sh_u[i];
@@ -144,19 +156,35 @@ kernel void main0(
 
     uint q_blk = tgid.x;
     uint k_blk = tgid.y;
-    uint q0 = q_blk * 32u;
     uint k0 = k_blk * 32u;
-    if (q0 >= pc.q_cnt) { return; }
-    uint q_len = min(32u, pc.q_cnt - q0);
-    uint max_pool_valid = (pos0 + pc.q_off + q0 + q_len) >> 2u;
+    uint seg_off = 0u;
+    uint seg_len = pc.q_cnt;
+    uint seg_pbase = 0u;
+    if (n_segs > 0u) {
+        uint seg_idx = tgid.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = fr[6] + seg_idx * 4u;
+        seg_off = fr[stab];
+        seg_len = fr[stab + 1u];
+        seg_pbase = fr[stab + 2u];
+    }
+    uint q0 = q_blk * 32u;
+    if (q0 >= seg_len) { return; }
+    uint q_len = min(32u, seg_len - q0);
+    uint max_pool_valid = (pos0 + ((n_segs > 0u) ? 0u : pc.q_off) + q0 + q_len) >> 2u;
     if (k0 >= max_pool_valid) { return; }
     uint k_len = min(32u, max_pool_valid - k0);
+    uint prefix_pool = pos0 >> 2u;
+    uint q_iq0 = (n_segs > 0u) ? (seg_off + q0) : (pc.q_off + q0);
+    uint q_sc0 = (n_segs > 0u) ? (seg_off + q0) : q0;
 
     uint kp_layer_base = pc.layer * pc.max_pool * HD2;
     for (uint c = sg; c < 32u; c += 4u) {
         uint dst = c * HD2;
         if (c < k_len) {
-            uint kb = kp_layer_base + (k0 + c) * HD2;
+            uint log_kb = k0 + c;
+            uint phys_kb = (n_segs > 0u && log_kb >= prefix_pool) ? (seg_pbase + (log_kb - prefix_pool)) : log_kb;
+            uint kb = kp_layer_base + phys_kb * HD2;
             sh_k[dst + lane]       = as_type<half2>(kp[kb + lane]);
             sh_k[dst + 32u + lane] = as_type<half2>(kp[kb + 32u + lane]);
         } else {
@@ -178,7 +206,7 @@ kernel void main0(
         for (uint r = sg; r < 32u; r += 4u) {
             uint dst = r * HD2;
             if (r < q_len) {
-                uint qb = ((pc.q_off + q0 + r) * 4u + h) * HD2;
+                uint qb = ((q_iq0 + r) * 4u + h) * HD2;
                 sh_q[dst + lane]       = as_type<half2>(iq[qb + lane]);
                 sh_q[dst + 32u + lane] = as_type<half2>(iq[qb + 32u + lane]);
             } else {
@@ -229,7 +257,7 @@ kernel void main0(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint sc_stride2 = pc.max_pool >> 1u;
+    uint sc_stride2 = (pc.max_pool + 1u) >> 1u;
     for (uint idx = tid; idx < 32u * 16u; idx += 128u) {
         uint r = idx >> 4u;
         uint p2 = idx & 15u;
@@ -237,7 +265,7 @@ kernel void main0(
         if (r < q_len && col < pc.max_pool) {
             float v0 = sh_s[r * 32u + p2 * 2u + 0u] * pc.scale;
             float v1 = sh_s[r * 32u + p2 * 2u + 1u] * pc.scale;
-            sc[(q0 + r) * sc_stride2 + (col >> 1u)] = as_type<uint>(half2(half(v0), half(v1)));
+            sc[(q_sc0 + r) * sc_stride2 + (col >> 1u)] = as_type<uint>(half2(half(v0), half(v1)));
         }
     }
     return;
@@ -251,9 +279,18 @@ kernel void main0(
     threadgroup atomic_uint sm_wr;
 
     uint q_loc = tgid.x;
-    if (q_loc >= pc.q_cnt) { return; }
-    uint q = pc.q_off + q_loc;
-    uint pos = pos0 + q;
+    uint seg_off = 0u;
+    uint seg_len = pc.q_cnt;
+    if (n_segs > 0u) {
+        uint seg_idx = tgid.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = fr[6] + seg_idx * 4u;
+        seg_off = fr[stab];
+        seg_len = fr[stab + 1u];
+    }
+    if (q_loc >= seg_len) { return; }
+    uint q = (n_segs > 0u) ? (seg_off + q_loc) : (pc.q_off + q_loc);
+    uint pos = pos0 + ((n_segs > 0u) ? q_loc : q);
     uint n_pool = (pos + 1u) >> 2u;
     uint obase = q * pc.top_blk;
 
@@ -264,8 +301,8 @@ kernel void main0(
         return;
     }
 
-    uint sc_stride2 = pc.max_pool >> 1u;
-    uint sc_base = q_loc * sc_stride2;
+    uint sc_stride2 = (pc.max_pool + 1u) >> 1u;
+    uint sc_base = ((n_segs > 0u) ? q : q_loc) * sc_stride2;
     uint n_pairs = n_pool >> 1u;
     bool has_odd = (n_pool & 1u) != 0u;
 

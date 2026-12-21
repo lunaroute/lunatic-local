@@ -12,6 +12,9 @@ using namespace metal;
 #ifndef SPEC_1
 #define SPEC_1 1u
 #endif
+#ifndef SPEC_2
+#define SPEC_2 0u
+#endif
 constexpr constant uint SPEC_OP = SPEC_0;
 constexpr constant uint BATCH_M = SPEC_1;
 
@@ -54,6 +57,15 @@ inline float warp_sum(float v) {
     return v;
 }
 
+inline float ink_tanh(float x) {
+    float a = abs(x), e = exp(-2.0f * a);
+    return (x >= 0.0f) ? ((1.0f - e) / (1.0f + e)) : ((e - 1.0f) / (1.0f + e));
+}
+inline float ink_sigmoid(float x) {
+    float a = abs(x), e = exp(-a);
+    float r = e / (1.0f + e);
+    return (x >= 0.0f) ? (1.0f - r) : r;
+}
 inline float warp_max(float v) {
     v = max(v, simd_shuffle_xor(v, 16u));
     v = max(v, simd_shuffle_xor(v, 8u));
@@ -104,6 +116,7 @@ kernel void main0(
     device const float4* b2v4 = reinterpret_cast<device const float4*>(b2f);
     device uint* b0u = reinterpret_cast<device uint*>(b0f);
     device uint* b1u = reinterpret_cast<device uint*>(b1f);
+    device uint* b2u = reinterpret_cast<device uint*>(b2f);
     device uint* b3u = reinterpret_cast<device uint*>(b3f);
     device uint* b4u = reinterpret_cast<device uint*>(b4f);
     device int* b3i = reinterpret_cast<device int*>(b3f);
@@ -529,8 +542,8 @@ kernel void main0(
                 if (m_base >= n_tok) { break; }
                 for (uint i = 0u; i < 4u; ++i) {
                     uint idx = ty * 65u + tx + i * 16u;
-                    sh_f32_w[idx] = tanh(g[i][sp]);
-                    sh_f32_u[idx] = tanh(f[i][sp]);
+                    sh_f32_w[idx] = ink_tanh(g[i][sp]);
+                    sh_f32_u[idx] = ink_tanh(f[i][sp]);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 uint m_lim = min(16u, n_tok - m_base);
@@ -570,7 +583,7 @@ kernel void main0(
             if (sub_lane == 0u) {
                 float cv = b3f[m * cur_stride + pc.a1 + row];
                 float mv = b4f[m * msg_stride + pc.a2 + row];
-                b5f[m * dst_stride + pc.a3 + row] = (cv - tanh(f_acc) * cv) + tanh(g_acc) * mv;
+                b5f[m * dst_stride + pc.a3 + row] = (cv - ink_tanh(f_acc) * cv) + ink_tanh(g_acc) * mv;
             }
         }
         return;
@@ -618,7 +631,12 @@ kernel void main0(
             return;
         }
 
+#if SPEC_2 != 0u
+        bool is_seg = ((pc.a3 & 32u) != 0u);
+        if (BATCH_M == 0u && !is_seg && (pc.a3 & 8u) != 0u) {
+#else
         if (BATCH_M == 0u && (pc.a3 & 8u) != 0u) {
+#endif
             // Fast state-commit pass for parallel prefill conv (gy=1).
             // When pc.a2 == 0: updates live conv_state[so..so+2] from last 3 tokens.
             // When pc.a2 != 0: writes rollback snapshots (m+1)*pc.a2 + so for m=0..n_tok without touching live state!
@@ -645,6 +663,22 @@ kernel void main0(
             return;
         }
 
+#if SPEC_2 != 0u
+        uint m_begin = (BATCH_M == 0u && !is_seg) ? (wg_id.y * 32u) : 0u;
+        uint m_end = (BATCH_M == 0u) ? (is_seg ? n_tok : min(m_begin + 32u, n_tok)) : BATCH_M;
+        if (m_begin >= n_tok) { return; }
+
+        float p0 = 0.0, p1 = 0.0, p2 = 0.0;
+        float x0, x1, x2;
+        if (m_begin == 0u) {
+            p0 = b3f[so];
+            p1 = b3f[so + 1u];
+            p2 = b3f[so + 2u];
+            x0 = p0;
+            x1 = p1;
+            x2 = p2;
+        } else {
+#else
         uint m_begin = (BATCH_M == 0u) ? (wg_id.y * 32u) : 0u;
         uint m_end = (BATCH_M == 0u) ? min(m_begin + 32u, n_tok) : BATCH_M;
         if (m_begin >= n_tok) { return; }
@@ -655,6 +689,7 @@ kernel void main0(
             x1 = b3f[so + 1u];
             x2 = b3f[so + 2u];
         } else {
+#endif
             uint ma = m_begin - 3u, mb = m_begin - 2u, mc = m_begin - 1u;
             if (sum8) {
                 uint ba = ma * 8u * ch + c, bb = mb * 8u * ch + c, bc = mc * 8u * ch + c;
@@ -673,6 +708,11 @@ kernel void main0(
         uint wo = c * 4u;
         float w0 = b1f[wo], w1 = b1f[wo + 1u], w2 = b1f[wo + 2u], w3 = b1f[wo + 3u];
         for (uint m = m_begin; m < m_end; ++m) {
+#if SPEC_2 != 0u
+            if (is_seg && b3u[pc.a2 + m] == 0u) {
+                x0 = p0; x1 = p1; x2 = p2;
+            }
+#endif
             float x3;
             if (sum8) {
                 uint base = m * 8u * ch + c;
@@ -682,7 +722,11 @@ kernel void main0(
                 x3 = b0f[m * ch + c];
             }
             float y = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
+#if SPEC_2 != 0u
+            if (!is_seg && (pc.a3 & 1u) != 0u) {
+#else
             if ((pc.a3 & 1u) != 0u) {
+#endif
                 uint h = c >> pc.a2;
                 uint d0 = (m * (ch >> pc.a2) + h) * 4u;
                 y += x3 * b2f[d0] + x2 * b2f[d0 + 1u] + x1 * b2f[d0 + 2u] + x0 * b2f[d0 + 3u];
@@ -742,7 +786,7 @@ kernel void main0(
         uint g = wg_id.x * 8u + warp;
         if (g >= pc.a0) { return; }
         uint i = g * 32u + lane;
-        float val = b0f[i] * (1.0 / (1.0 + exp(-b1f[i])));
+        float val = b0f[i] * ink_sigmoid(b1f[i]);
         warp_quant_store_b3_b4(val, g, g, lane, b3i, b4f);
         return;
     }
@@ -755,10 +799,10 @@ kernel void main0(
         uint o_base = tok_m * pc.a2;
         uint i0 = lane, i1 = lane + 32u, i2 = lane + 64u, i3 = lane + 96u;
         bool hb = pc.a1 != 0u;
-        float p0 = (i0 < n_exp) ? 1.0 / (1.0 + exp(-b0f[r_base + i0])) : 0.0;
-        float p1 = (i1 < n_exp) ? 1.0 / (1.0 + exp(-b0f[r_base + i1])) : 0.0;
-        float p2 = (i2 < n_exp) ? 1.0 / (1.0 + exp(-b0f[r_base + i2])) : 0.0;
-        float p3 = (i3 < n_exp) ? 1.0 / (1.0 + exp(-b0f[r_base + i3])) : 0.0;
+        float p0 = (i0 < n_exp) ? ink_sigmoid(b0f[r_base + i0]) : 0.0;
+        float p1 = (i1 < n_exp) ? ink_sigmoid(b0f[r_base + i1]) : 0.0;
+        float p2 = (i2 < n_exp) ? ink_sigmoid(b0f[r_base + i2]) : 0.0;
+        float p3 = (i3 < n_exp) ? ink_sigmoid(b0f[r_base + i3]) : 0.0;
         float s0 = (i0 < n_exp) ? (p0 + (hb ? b1f[i0] : 0.0)) : -3.4e38;
         float s1 = (i1 < n_exp) ? (p1 + (hb ? b1f[i1] : 0.0)) : -3.4e38;
         float s2 = (i2 < n_exp) ? (p2 + (hb ? b1f[i2] : 0.0)) : -3.4e38;
@@ -875,10 +919,11 @@ kernel void main0(
         uint n_ff = pc.a0;
         uint i = g * 32u + lane;
         uint base = slot * (2u * n_ff);
-        float gv = b0f[base + i];
-        float uv = b0f[base + n_ff + i];
-        float act = pc.f0 * tanh(gv / pc.f0) * (1.0 / (1.0 + exp(-gv)));
-        float lin = (pc.f1 > 0.0) ? (pc.f1 * tanh(uv / pc.f1)) : uv;
+        float expert_scale = (pc.a2 != 0u) ? b1f[b2u[slot]] : 1.0f;
+        float gv = b0f[base + i] * expert_scale;
+        float uv = b0f[base + n_ff + i] * expert_scale;
+        float act = pc.f0 * ink_tanh(gv / pc.f0) * ink_sigmoid(gv);
+        float lin = (pc.f1 > 0.0) ? (pc.f1 * ink_tanh(uv / pc.f1)) : uv;
         uint q8_blk = slot * pc.a1 + g;
         warp_quant_store_b3_b4(act * lin, q8_blk, q8_blk, lane, b3i, b4f);
         return;
@@ -914,7 +959,7 @@ kernel void main0(
         for (uint i = wg_id.x * 256u + t; i < n; i += stride) {
             float v = b0f[lbase + i];
             if (pc.a1 != 0u && pc.f0 > 0.0) {
-                v = pc.f0 * tanh(v / pc.f0);
+                v = pc.f0 * ink_tanh(v / pc.f0);
                 b0f[lbase + i] = v;
             }
             if (v > best) { best = v; bi = i; }

@@ -81,9 +81,18 @@ kernel void main0(
     uint key_dim = pc.n_k_heads * D;
     uint val_dim = pc.n_v_heads * D;
 
+    uint n_segs = ((fr[3] & 0x40000000u) != 0u) ? fr[5] : 0u;
     uint raw_n = (pc.n_tokens > 0u) ? pc.n_tokens : fr[3];
-    bool ro_verify = (raw_n & 0x20000000u) != 0u;
-    uint N = raw_n & 0x1FFFFFFFu;
+    bool ro_verify = (n_segs > 0u) || ((raw_n & 0x20000000u) != 0u);
+    uint tok_off = 0u;
+    uint N = raw_n & 0x0FFFFFFFu;
+    if (n_segs > 0u) {
+        uint seg_idx = tgid.z;
+        if (seg_idx >= n_segs) return;
+        uint stab = fr[6] + seg_idx * 4u;
+        tok_off = fr[stab];
+        N = fr[stab + 1u];
+    }
     if (N == 0u) return;
 
     uint live_slot = fr[1];
@@ -125,7 +134,7 @@ kernel void main0(
         uint clen = min(C, N - c0);
 
         if (tid < C) {
-            uint t = c0 + tid;
+            uint t = tok_off + c0 + tid;
             sh_G[tid]    = (tid < clen) ? gb[t * (2u * pc.n_v_heads) + h] : 0.0f;
             sh_beta[tid] = (tid < clen) ? gb[t * (2u * pc.n_v_heads) + pc.n_v_heads + h] : 0.0f;
         }
@@ -133,7 +142,7 @@ kernel void main0(
         for (uint i = sg; i < C; i += 8u) {
             uint dst = i * SD2;
             if (i < clen) {
-                uint qb = (c0 + i) * pc.conv_dim + kh * D;
+                uint qb = (tok_off + c0 + i) * pc.conv_dim + kh * D;
                 uint kb = qb + key_dim;
                 float2 q0, q1, k0, k1;
                 if (QKV_F16 != 0u) {
@@ -259,7 +268,7 @@ kernel void main0(
 
             uint dst_v = i * SV2;
             if (i < clen) {
-                uint vb = (c0 + i) * pc.conv_dim + 2u * key_dim + h * D + v0;
+                uint vb = (tok_off + c0 + i) * pc.conv_dim + 2u * key_dim + h * D + v0;
                 float2 vv = (QKV_F16 != 0u)
                     ? float2(as_type<half2>(qkvu[(vb >> 1u) + lane]))
                     : float2(qkvf[vb + lane * 2u], qkvf[vb + lane * 2u + 1u]);
@@ -373,8 +382,8 @@ kernel void main0(
             for (uint c = 0u; c < 4u; ++c) {
                 uint col0 = v0 + sn * 32u + c * 8u + tc0;
                 uint col1 = v0 + sn * 32u + c * 8u + tc1;
-                if (row0 < clen) ou[(c0 + row0) * val_dim + h * D + col0] = o_mat[c].thread_elements()[0] * inv_sqrt_d;
-                if (row1 < clen) ou[(c0 + row1) * val_dim + h * D + col1] = o_mat[c].thread_elements()[1] * inv_sqrt_d;
+                if (row0 < clen) ou[(tok_off + c0 + row0) * val_dim + h * D + col0] = o_mat[c].thread_elements()[0] * inv_sqrt_d;
+                if (row1 < clen) ou[(tok_off + c0 + row1) * val_dim + h * D + col1] = o_mat[c].thread_elements()[1] * inv_sqrt_d;
             }
         }
 
@@ -383,7 +392,7 @@ kernel void main0(
             uint dst = i * SD2;
             if (i < clen) {
                 float e_end = exp(G_last - sh_G[i]);
-                uint kb = (c0 + i) * pc.conv_dim + key_dim + kh * D;
+                uint kb = (tok_off + c0 + i) * pc.conv_dim + key_dim + kh * D;
                 float2 k0, k1;
                 if (QKV_F16 != 0u) {
                     k0 = float2(as_type<half2>(qkvu[(kb >> 1u) + lane]));

@@ -1,0 +1,211 @@
+{
+  "date": "2026-12-20",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "sm": "sm_120a",
+    "vram_mib": 32607,
+    "power_limit_w": 600,
+    "driver": "595.91.07"
+  },
+  "build": {
+    "container": "nvidia/cuda:13.1.2-devel-ubuntu22.04",
+    "cuda_archs": "sm_120a,sm_86",
+    "benchmark_base": "9dfa9dba12349e694960a96fc5c5ee81f318d4af",
+    "patch_base": "e14d936c6e49cd0be4775e76dd49c4f65415d6d8",
+    "patch_sha256": "2788685e54eae87178235defd1e795fd0f821b5f7d1f26afe3be172b3afd8854"
+  },
+  "checkpoint": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+  "target": "Muse-Glimmer-1.5-30B-NVFP4.gguf",
+  "drafter": "dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf",
+  "lru": {
+    "prompt": "Write a complete Python LRU cache with type hints and unit tests.",
+    "prompt_tokens": 68,
+    "ctx": 8192,
+    "chunk": 4096,
+    "kv": "FP16 SWA + global",
+    "draft_shortlist": 81920,
+    "total_vram_gib_with_drafter": 21.68,
+    "n_draft": 15,
+    "tree_nodes": 32,
+    "tree_inverse_temperature": 0.75,
+    "method": "Each sample is a fresh perf_glimmer process with an 18-token warmup. Decode excludes token one. SHA-256 covers stdout including the final newline.",
+    "controls_16_nodes": {
+      "n_gen": 512,
+      "tree_inverse_temperature": 0.5,
+      "unpatched_three_trial_median_tok_s": 521.7,
+      "unpatched_single_rerun_tok_s": 521.12,
+      "patched_single_run_tok_s": 559.71,
+      "rounds_per_run": 69,
+      "drafted_per_run": 1020,
+      "accepted_per_run": 442,
+      "shared_stdout_sha256_for_single_runs": "93eefba3a2e4c370ff2563a96eb6c78c379449ff99a4537d7e0d1c620870e65d"
+    },
+    "previous_stages_decode_tok_s_512": {
+      "wider_tree": {
+        "fast_1.00": [610.51, 609.32, 610.15],
+        "ordered_1.00": [517.6, 518.18, 517.01]
+      },
+      "packed_attention": {
+        "fast_1.00": [658.89, 658.62, 658.45],
+        "ordered_1.00": [549.82, 548.99, 549.72]
+      },
+      "fused_reductions": {
+        "fast_1.00": [692.53, 692.05, 691.86],
+        "ordered_1.00": [575.08, 575.88, 575.83],
+        "fast_1.02": [704.33, 703.41, 702.7]
+      }
+    },
+    "final": [
+      {
+        "mode": "fast",
+        "predictor_scale": 1.0,
+        "n_gen": 512,
+        "decode_tok_s": [700.43, 701.17, 701.18],
+        "including_prompt_tok_s": [680.7, 681.37, 681.38],
+        "ttft_ms": [22.6, 22.6, 22.6],
+        "rounds": 57,
+        "drafted": 1767,
+        "accepted": 455,
+        "stdout_sha256": "004720da9cf8f979866609ec67818aee06af49723db4935b44a9370b0136b0ed"
+      },
+      {
+        "mode": "fast",
+        "predictor_scale": 1.02,
+        "n_gen": 512,
+        "decode_tok_s": [713.48, 713.43, 713.26],
+        "including_prompt_tok_s": [692.97, 692.93, 692.79],
+        "ttft_ms": [22.6, 22.6, 22.6],
+        "rounds": 56,
+        "drafted": 1736,
+        "accepted": 456,
+        "stdout_sha256": "004720da9cf8f979866609ec67818aee06af49723db4935b44a9370b0136b0ed"
+      },
+      {
+        "mode": "ordered",
+        "predictor_scale": 1.0,
+        "n_gen": 512,
+        "decode_tok_s": [583.1, 582.64, 582.63],
+        "including_prompt_tok_s": [569.56, 569.08, 569.11],
+        "ttft_ms": [22.6, 22.7, 22.6],
+        "rounds": 65,
+        "drafted": 2015,
+        "accepted": 447,
+        "stdout_sha256": "4fcd7f2b4f196f19ad320d0a20c64c189c86694db2279eb205ed7129070904ba"
+      },
+      {
+        "mode": "no-draft, no-suffix",
+        "predictor_scale": null,
+        "n_gen": 512,
+        "decode_tok_s": [90.7],
+        "including_prompt_tok_s": [90.51],
+        "ttft_ms": [22.8],
+        "rounds": 511,
+        "drafted": 0,
+        "accepted": 0,
+        "stdout_sha256": "4fcd7f2b4f196f19ad320d0a20c64c189c86694db2279eb205ed7129070904ba"
+      },
+      {
+        "mode": "fast",
+        "predictor_scale": 1.02,
+        "n_gen": 1024,
+        "decode_tok_s": [762.19, 762.51, 762.32],
+        "including_prompt_tok_s": [750.27, 750.6, 750.4],
+        "ttft_ms": [22.7, 22.6, 22.6],
+        "rounds": 103,
+        "drafted": 3129,
+        "accepted": 921,
+        "stdout_sha256": "0a1dc32b51ea3e5704da27cd48c4cedf45c3e6221724ec07a0ca433fafbaa810"
+      }
+    ],
+    "previous_fused_reductions_fast_1.02_decode_tok_s_1024": [753.8, 753.4, 752.65]
+  },
+  "prefill": {
+    "ctx": 135168,
+    "chunk": 4096,
+    "vram_gib": 23.25,
+    "mode": "fast",
+    "predictor_scale": 1.02,
+    "n_gen": 16,
+    "rows": [
+      {
+        "tokens": 512,
+        "tok_s": 11526.0,
+        "ms": 44.4
+      },
+      {
+        "tokens": 2048,
+        "tok_s": 13490.8,
+        "ms": 151.8
+      },
+      {
+        "tokens": 8192,
+        "tok_s": 12762.6,
+        "ms": 641.9
+      },
+      {
+        "tokens": 32768,
+        "tok_s": 10777.3,
+        "ms": 3040.5
+      },
+      {
+        "tokens": 131072,
+        "tok_s": 6795.0,
+        "ms": 19289.6
+      }
+    ]
+  },
+  "verification": {
+    "gpu_arch": "sm_120a",
+    "tested_modes": ["fast_1.02", "ordered_1.00"],
+    "gpu_tests_passed_per_mode": 5,
+    "gpu_tests_total_per_mode": 5,
+    "prefill_vs_decode_max_abs": 0.0,
+    "verify_block16_argmax_matches_per_mode": 16,
+    "split_k_shapes_matched": 7,
+    "top_16_cases_matched": 12,
+    "trees_matched": 24,
+    "short_quality_cases": 24,
+    "short_correct_per_mode": 20,
+    "short_replies_matching_plain_per_mode": 24
+  },
+  "http": {
+    "ctx": 131072,
+    "max_tokens": 512,
+    "temperature": 0,
+    "reasoning_effort": "low",
+    "trials_per_task": 5,
+    "units": "completion tokens per wall-clock second",
+    "samples": {
+      "unpatched_16": {
+        "code": [486.321, 523.01, 500.333, 498.755, 474.917],
+        "prose": [265.066, 263.631, 243.848, 245.268, 259.722],
+        "copy": [613.602, 603.401, 839.716, 726.593, 821.806],
+        "matches_plain_of_15": 0
+      },
+      "fast_1.00": {
+        "code": [624.352, 606.594, 597.508, 645.319, 655.5],
+        "prose": [309.339, 279.015, 304.517, 292.883, 299.39],
+        "copy": [790.494, 645.203, 912.204, 935.9, 930.831],
+        "matches_plain_of_15": 0
+      },
+      "fast_1.02": {
+        "code": [614.537, 668.568, 598.518, 668.709, 589.103],
+        "prose": [309.592, 296.565, 304.918, 284.992, 287.641],
+        "copy": [791.046, 645.02, 912.864, 935.785, 935.869],
+        "matches_plain_of_15": 0
+      },
+      "ordered_1.00": {
+        "code": [598.061, 599.517, 621.058, 572.885, 573.623],
+        "prose": [280.656, 288.603, 294.803, 275.03, 284.328],
+        "copy": [604.516, 757.076, 756.096, 754.206, 614.541],
+        "matches_plain_of_15": 15
+      },
+      "no_draft_no_suffix": {
+        "code": [89.62, 89.646, 89.516, 89.577, 89.527],
+        "prose": [89.652, 89.64, 89.58, 89.576, 89.569],
+        "copy": [78.928, 78.914, 78.853, 78.856, 78.851],
+        "matches_plain_of_15": 15
+      }
+    }
+  }
+}

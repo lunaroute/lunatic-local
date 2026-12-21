@@ -10,6 +10,7 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint SPEC_OP = 255u;
 layout(constant_id = 1) const uint BATCH_M = 1u;
+layout(constant_id = 2) const uint SEG_MODE = 0u;
 
 layout(binding = 0) buffer B0f { float f[]; } b0f;
 layout(binding = 0) buffer B0v4 { vec4 v4[]; } b0v4;
@@ -19,6 +20,7 @@ layout(binding = 1) buffer B1v4 { vec4 v4[]; } b1v4;
 layout(binding = 1) buffer B1u { uint  u[]; } b1u;
 layout(binding = 2) buffer B2f { float f[]; } b2f;
 layout(binding = 2) buffer B2v4 { vec4 v4[]; } b2v4;
+layout(binding = 2) buffer B2u { uint  u[]; } b2u;
 layout(binding = 3) buffer B3f { float f[]; } b3f;
 layout(binding = 3) buffer B3u { uint  u[]; } b3u;
 layout(binding = 3) buffer B3i { int   i[]; } b3i;
@@ -55,6 +57,7 @@ const uint OP_ARGMAX_REDUCE     = 14u;
 const uint OP_DEPTH_MIX_NORM_Q  = 15u;
 const uint OP_ROUTER_DEDUP      = 16u;
 const uint OP_MOE_GROUP         = 17u;
+const uint OP_GATE_Q8_F32       = 18u;
 
 shared float sm[8];
 shared float sm_mix[8][6];
@@ -75,6 +78,15 @@ float warp_sum(float v) {
     return v;
 }
 
+float ink_tanh(float x) {
+    float a = abs(x), e = exp(-2.0 * a);
+    return (x >= 0.0) ? ((1.0 - e) / (1.0 + e)) : ((e - 1.0) / (1.0 + e));
+}
+float ink_sigmoid(float x) {
+    float a = abs(x), e = exp(-a);
+    float r = e / (1.0 + e);
+    return (x >= 0.0) ? (1.0 - r) : r;
+}
 float warp_max(float v) {
     v = max(v, subgroupShuffleXor(v, 16u));
     v = max(v, subgroupShuffleXor(v, 8u));
@@ -103,6 +115,15 @@ void warp_quant_store_b3_b4(float val, uint q8_blk_idx, uint sa_idx) {
     if (lane == 0u) {
         b4f.f[sa_idx] = d;
     }
+}
+
+// Q8_0 codes and FP16 block scales stay packed in the sidecar. For the
+// attention gate, avoid a second quantization of the normalized activation.
+vec4 dense_weight(uint op, uint i) {
+    if (op != OP_GATE_Q8_F32) return b0v4.v4[i];
+    uint x = b0u.u[i];
+    ivec4 q = bitfieldExtract(ivec4(x, x >> 8u, x >> 16u, x >> 24u), 0, 8);
+    return vec4(q) * unpackHalf2x16(b3u.u[i >> 4u])[(i >> 3u) & 1u];
 }
 
 void main() {
@@ -330,7 +351,7 @@ void main() {
         return;
     }
 
-    if (op == OP_GEMV_F32) {
+    if (op == OP_GEMV_F32 || op == OP_GATE_Q8_F32) {
         uint k4 = pc.a1 >> 2u;
         uint x_stride4 = ((pc.a4 != 0u) ? pc.a4 : pc.a1) >> 2u;
         uint xbase0 = pc.a2 >> 2u;
@@ -366,7 +387,7 @@ void main() {
 
             for (uint kb4 = 0u; kb4 < k4; kb4 += 4u) {
                 bool k_ok = (kb4 + lc4 < k4);
-                vec4 wv = (r_ok && k_ok) ? b0v4.v4[r_load * k4 + kb4 + lc4] : vec4(0.0);
+                vec4 wv = (r_ok && k_ok) ? dense_weight(op, r_load * k4 + kb4 + lc4) : vec4(0.0);
                 vec4 xv = (m_ok && k_ok) ? b1v4.v4[m_load * x_stride4 + xbase0 + kb4 + lc4] : vec4(0.0);
                 uint cbase = lr * 17u + lc4 * 4u;
                 sh_f32_w[cbase]      = wv.x; sh_f32_w[cbase + 1u] = wv.y;
@@ -423,7 +444,7 @@ void main() {
             float acc[BATCH_M];
             for (uint m = 0u; m < BATCH_M; ++m) { acc[m] = 0.0; }
             for (uint i = t; i < k4; i += 256u) {
-                vec4 wv = b0v4.v4[rbase + i];
+                vec4 wv = dense_weight(op, rbase + i);
                 for (uint m = 0u; m < BATCH_M; ++m) {
                     acc[m] += dot(wv, b1v4.v4[m * x_stride4 + xbase0 + i]);
                 }
@@ -445,7 +466,7 @@ void main() {
         float acc[BATCH_M];
         for (uint m = 0u; m < BATCH_M; ++m) { acc[m] = 0.0; }
         for (uint i = lane; i < k4; i += 32u) {
-            vec4 wv = b0v4.v4[rbase + i];
+            vec4 wv = dense_weight(op, rbase + i);
             for (uint m = 0u; m < BATCH_M; ++m) {
                 acc[m] += dot(wv, b1v4.v4[m * x_stride4 + xbase0 + i]);
             }
@@ -518,8 +539,8 @@ void main() {
                 if (m_base >= n_tok) { break; }
                 for (uint i = 0u; i < 4u; ++i) {
                     uint idx = ty * 65u + tx + i * 16u;
-                    sh_f32_w[idx] = tanh(g[i][sp]);
-                    sh_f32_u[idx] = tanh(f[i][sp]);
+                    sh_f32_w[idx] = ink_tanh(g[i][sp]);
+                    sh_f32_u[idx] = ink_tanh(f[i][sp]);
                 }
                 barrier();
                 uint m_lim = min(16u, n_tok - m_base);
@@ -559,7 +580,7 @@ void main() {
             if (sub_lane == 0u) {
                 float cv = b3f.f[m * cur_stride + pc.a1 + row];
                 float mv = b4f.f[m * msg_stride + pc.a2 + row];
-                b5f.f[m * dst_stride + pc.a3 + row] = (cv - tanh(f_acc) * cv) + tanh(g_acc) * mv;
+                b5f.f[m * dst_stride + pc.a3 + row] = (cv - ink_tanh(f_acc) * cv) + ink_tanh(g_acc) * mv;
             }
         }
         return;
@@ -607,7 +628,8 @@ void main() {
             return;
         }
 
-        if (BATCH_M == 0u && (pc.a3 & 8u) != 0u) {
+        bool is_seg = (SEG_MODE != 0u) && ((pc.a3 & 32u) != 0u);
+        if (BATCH_M == 0u && !is_seg && (pc.a3 & 8u) != 0u) {
             // Fast state-commit pass for parallel prefill conv (gy=1).
             // When pc.a2 == 0: updates live conv_state[so..so+2] from last 3 tokens.
             // When pc.a2 != 0: writes rollback snapshots (m+1)*pc.a2 + so for m=0..n_tok without touching live state!
@@ -634,15 +656,19 @@ void main() {
             return;
         }
 
-        uint m_begin = (BATCH_M == 0u) ? (gl_WorkGroupID.y * 32u) : 0u;
-        uint m_end = (BATCH_M == 0u) ? min(m_begin + 32u, n_tok) : BATCH_M;
+        uint m_begin = (BATCH_M == 0u && !is_seg) ? (gl_WorkGroupID.y * 32u) : 0u;
+        uint m_end = (BATCH_M == 0u) ? (is_seg ? n_tok : min(m_begin + 32u, n_tok)) : BATCH_M;
         if (m_begin >= n_tok) { return; }
 
+        float p0 = 0.0, p1 = 0.0, p2 = 0.0;
         float x0, x1, x2;
         if (m_begin == 0u) {
-            x0 = b3f.f[so];
-            x1 = b3f.f[so + 1u];
-            x2 = b3f.f[so + 2u];
+            p0 = b3f.f[so];
+            p1 = b3f.f[so + 1u];
+            p2 = b3f.f[so + 2u];
+            x0 = p0;
+            x1 = p1;
+            x2 = p2;
         } else {
             uint ma = m_begin - 3u, mb = m_begin - 2u, mc = m_begin - 1u;
             if (sum8) {
@@ -662,6 +688,9 @@ void main() {
         uint wo = c * 4u;
         float w0 = b1f.f[wo], w1 = b1f.f[wo + 1u], w2 = b1f.f[wo + 2u], w3 = b1f.f[wo + 3u];
         for (uint m = m_begin; m < m_end; ++m) {
+            if (is_seg && b3u.u[pc.a2 + m] == 0u) {
+                x0 = p0; x1 = p1; x2 = p2;
+            }
             float x3;
             if (sum8) {
                 uint base = m * 8u * ch + c;
@@ -671,7 +700,7 @@ void main() {
                 x3 = b0f.f[m * ch + c];
             }
             float y = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
-            if ((pc.a3 & 1u) != 0u) {
+            if (!is_seg && (pc.a3 & 1u) != 0u) {
                 uint h = c >> pc.a2;
                 uint d0 = (m * (ch >> pc.a2) + h) * 4u;
                 y += x3 * b2f.f[d0] + x2 * b2f.f[d0 + 1u] + x1 * b2f.f[d0 + 2u] + x0 * b2f.f[d0 + 3u];
@@ -731,7 +760,7 @@ void main() {
         uint g = gl_WorkGroupID.x * 8u + warp;
         if (g >= pc.a0) { return; }
         uint i = g * 32u + lane;
-        float val = b0f.f[i] * (1.0 / (1.0 + exp(-b1f.f[i])));
+        float val = b0f.f[i] * ink_sigmoid(b1f.f[i]);
         warp_quant_store_b3_b4(val, g, g);
         return;
     }
@@ -744,10 +773,10 @@ void main() {
         uint o_base = tok_m * pc.a2;
         uint i0 = lane, i1 = lane + 32u, i2 = lane + 64u, i3 = lane + 96u;
         bool hb = pc.a1 != 0u;
-        float p0 = (i0 < n_exp) ? 1.0 / (1.0 + exp(-b0f.f[r_base + i0])) : 0.0;
-        float p1 = (i1 < n_exp) ? 1.0 / (1.0 + exp(-b0f.f[r_base + i1])) : 0.0;
-        float p2 = (i2 < n_exp) ? 1.0 / (1.0 + exp(-b0f.f[r_base + i2])) : 0.0;
-        float p3 = (i3 < n_exp) ? 1.0 / (1.0 + exp(-b0f.f[r_base + i3])) : 0.0;
+        float p0 = (i0 < n_exp) ? ink_sigmoid(b0f.f[r_base + i0]) : 0.0;
+        float p1 = (i1 < n_exp) ? ink_sigmoid(b0f.f[r_base + i1]) : 0.0;
+        float p2 = (i2 < n_exp) ? ink_sigmoid(b0f.f[r_base + i2]) : 0.0;
+        float p3 = (i3 < n_exp) ? ink_sigmoid(b0f.f[r_base + i3]) : 0.0;
         float s0 = (i0 < n_exp) ? (p0 + (hb ? b1f.f[i0] : 0.0)) : -3.4e38;
         float s1 = (i1 < n_exp) ? (p1 + (hb ? b1f.f[i1] : 0.0)) : -3.4e38;
         float s2 = (i2 < n_exp) ? (p2 + (hb ? b1f.f[i2] : 0.0)) : -3.4e38;
@@ -864,10 +893,11 @@ void main() {
         uint n_ff = pc.a0;
         uint i = g * 32u + lane;
         uint base = slot * (2u * n_ff);
-        float gv = b0f.f[base + i];
-        float uv = b0f.f[base + n_ff + i];
-        float act = pc.f0 * tanh(gv / pc.f0) * (1.0 / (1.0 + exp(-gv)));
-        float lin = (pc.f1 > 0.0) ? (pc.f1 * tanh(uv / pc.f1)) : uv;
+        float expert_scale = (pc.a2 != 0u) ? b1f.f[b2u.u[slot]] : 1.0;
+        float gv = b0f.f[base + i] * expert_scale;
+        float uv = b0f.f[base + n_ff + i] * expert_scale;
+        float act = pc.f0 * ink_tanh(gv / pc.f0) * ink_sigmoid(gv);
+        float lin = (pc.f1 > 0.0) ? (pc.f1 * ink_tanh(uv / pc.f1)) : uv;
         uint q8_blk = slot * pc.a1 + g;
         warp_quant_store_b3_b4(act * lin, q8_blk, q8_blk);
         return;
@@ -903,7 +933,7 @@ void main() {
         for (uint i = gl_WorkGroupID.x * 256u + t; i < n; i += stride) {
             float v = b0f.f[lbase + i];
             if (pc.a1 != 0u && pc.f0 > 0.0) {
-                v = pc.f0 * tanh(v / pc.f0);
+                v = pc.f0 * ink_tanh(v / pc.f0);
                 b0f.f[lbase + i] = v;
             }
             if (v > best) { best = v; bi = i; }

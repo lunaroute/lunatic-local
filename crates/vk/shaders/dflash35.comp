@@ -1,0 +1,162 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Qwen3.5 DFlash. Shares the Metal runner's elementwise::Push and AttnPush ABI.
+// `meta` is AttnPush's appended trailing word (`n_tok | (l_main << 16) | (parent_b << 24)`);
+// `n` (`pos`) carries the full-width `pos0`.
+layout(local_size_x=256) in;
+layout(binding=0) buffer A { uint a[]; };
+layout(binding=1) buffer B { uint b[]; };
+layout(binding=2) buffer W { uint w[]; };
+layout(binding=3) buffer V { uint v[]; };
+layout(binding=4) buffer O { uint o[]; };
+layout(binding=5) buffer Y { uint y[]; };
+layout(push_constant) uniform Push { uint op,n,p0,p1,a0,a1,a2,meta; } pc;
+shared float sums[8], maxima[8];
+shared uint ids[8];
+shared vec4 partial[256];
+#define tid gl_LocalInvocationIndex
+#define lane gl_SubgroupInvocationID
+#define wave gl_SubgroupID
+float scaleNorm(float s) {
+    s = subgroupAdd(s);
+    if (lane == 0) sums[wave] = s;
+    barrier();
+    s = 0;
+    for (uint i=0;i<8;i++) s += sums[i];
+    return inversesqrt(s / float(pc.n) + uintBitsToFloat(pc.p0));
+}
+// Eight interleaved online-softmax partitions per query, four channels/lane.
+void attend(uint group) {
+    uint pos = pc.n, nt = pc.meta & 0xFFFFu, window = pc.p0;
+    uint nh = pc.p1, nk = pc.a0, h = group % nh, tok = group / nh;
+    uint end = window == 0 ? pos + nt : pos + tok + 1;
+    uint start = window == 0 ? 0 : end - min(window,end);
+    uint q = group * 128 + 4 * lane;
+    vec4 query = uintBitsToFloat(uvec4(a[q],a[q+1],a[q+2],a[q+3]));
+    vec4 acc = vec4(0);
+    float mx = -1e30, den = 0;
+    for (uint i=start+wave;i<end;i+=8) {
+        uint j = (i * nk + h / (nh/nk)) * 64 + 2 * lane;
+        vec4 key = vec4(unpackHalf2x16(w[j]),unpackHalf2x16(w[j+1]));
+        float score = subgroupAdd(dot(query,key)) * uintBitsToFloat(pc.a2);
+        float m = max(mx,score), old = exp(mx-m), prob = exp(score-m);
+        acc = acc * old + prob * vec4(unpackHalf2x16(v[j]),unpackHalf2x16(v[j+1]));
+        den = den * old + prob;
+        mx = m;
+    }
+    partial[wave*32+lane] = acc;
+    if (lane == 0) { maxima[wave] = mx; sums[wave] = den; }
+    barrier();
+    if (wave == 0) {
+        for (uint i=1;i<8;i++) mx = max(mx,maxima[i]);
+        acc = vec4(0); den = 0;
+        for (uint i=0;i<8;i++) {
+            float s = exp(maxima[i]-mx);
+            den += sums[i]*s;
+            acc += partial[i*32+lane]*s;
+        }
+        o[q/2] = packHalf2x16(acc.xy / den);
+        o[q/2+1] = packHalf2x16(acc.zw / den);
+    }
+}
+void main() {
+    uint g = gl_WorkGroupID.x, n = pc.n;
+    if (pc.op == 4) { attend(g); return; }
+    if (pc.op == 25) { // F32 residual plus optional F16 update -> normalized F16
+        uint base = g * (n/2);
+        float sum = 0;
+        for (uint i=base+tid;i<base+n/2;i+=256) {
+            vec2 x = uintBitsToFloat(uvec2(a[2*i],a[2*i+1]));
+            if (pc.a0 != 0) {
+                x += unpackHalf2x16(y[i]);
+                a[2*i] = floatBitsToUint(x.x); a[2*i+1] = floatBitsToUint(x.y);
+            }
+            sum += dot(x,x);
+        }
+        float sc = scaleNorm(sum);
+        for (uint i=tid;i<n/2;i+=256) {
+            uint j = 2*(base+i);
+            o[base+i] = packHalf2x16(uintBitsToFloat(uvec2(a[j],a[j+1])) * sc * uintBitsToFloat(uvec2(w[2*i],w[2*i+1])));
+        }
+    } else if (pc.op == 28) { // SwiGLU
+        uint j = gl_GlobalInvocationID.x;
+        if (j < n/2) {
+            vec2 x = unpackHalf2x16(a[j]);
+            o[j] = packHalf2x16(x / (1.0+exp(-x)) * unpackHalf2x16(b[j]));
+        }
+    } else if (pc.op == 29) { // head RMSNorm + NeoX RoPE, in-place Q or append KV
+        uint i = 2*tid, j = g*n+i, h = pc.a1/2;
+        vec2 x = vec2(0), other = vec2(0);
+        if (i < n) {
+            x = uintBitsToFloat(uvec2(a[j],a[j+1]));
+            if (i < 2*h) {
+                uint k = i < h ? j+h : j-h;
+                other = uintBitsToFloat(uvec2(a[k],a[k+1])) * uintBitsToFloat(uvec2(w[k-g*n],w[k-g*n+1]));
+            }
+        }
+        memoryBarrierBuffer();
+        float sc = scaleNorm(dot(x,x));
+        if (i >= n) return;
+        uint base = pc.a2 & 0x3fffffffu;
+        x *= uintBitsToFloat(uvec2(w[i],w[i+1]));
+        if (i < 2*h) {
+            vec2 theta = float(base+g/pc.a0) * pow(vec2(uintBitsToFloat(pc.p1)), -vec2(i%h,i%h+1)/float(h));
+            x = x*cos(theta) + (i<h ? -other : other)*sin(theta);
+        }
+        x *= sc;
+        if ((pc.a2 & 0x40000000u) != 0) {
+            o[j] = floatBitsToUint(x.x); o[j+1] = floatBitsToUint(x.y);
+        } else {
+            uint dst = (base*pc.a0*n+j)/2;
+            v[dst] = packHalf2x16(x);
+            o[dst] = packHalf2x16(uintBitsToFloat(uvec2(b[j],b[j+1])));
+        }
+    } else if (pc.op == 30 && pc.a0 == 2u) {
+        // Optional Weaver pass. The previous two passes already selected the
+        // winner. Reduce the runner-up and full shortlist partition together.
+        uint winner = o[g], rows = pc.a2;
+        float mx = uintBitsToFloat(a[g*n+winner]);
+        float second = -3.402823e38, den = 0.0;
+        uint id = 0xffffffffu;
+        for (uint j=tid; j<n; j+=256u) {
+            float z = uintBitsToFloat(a[g*n+j]);
+            den += exp(z-mx);
+            if (j != winner && z > second) { second = z; id = j; }
+        }
+        float best = subgroupMax(second);
+        id = subgroupMin(second == best ? id : 0xffffffffu);
+        den = subgroupAdd(den);
+        if (lane == 0) { maxima[wave] = best; ids[wave] = id; sums[wave] = den; }
+        barrier();
+        if (tid == 0) {
+            uint k = 0;
+            den = sums[0];
+            for (uint i=1; i<8; i++) {
+                if (maxima[i] > maxima[k] || (maxima[i] == maxima[k] && ids[i] < ids[k])) k=i;
+                den += sums[i];
+            }
+            o[g+rows] = floatBitsToUint(1.0/den);
+            o[g+2*rows] = ids[k];
+            o[g+3*rows] = floatBitsToUint(exp(maxima[k]-mx)/den);
+        }
+    } else if (pc.op == 30) { // two-pass greedy shortlist argmax
+        bool first = pc.a0 == 0;
+        uint row = first ? g/32 : g, id = 0xffffffffu;
+        float mx = -3.402823e38;
+        for (uint j=first ? (g%32)*256+tid : tid;j<(first ? n : 32);j+=8192) {
+            uint k = row*(first ? n : 32)+j;
+            float val = uintBitsToFloat(a[k]);
+            if (val > mx) { mx = val; id = first ? j : b[k]; }
+        }
+        float best = subgroupMax(mx);
+        id = subgroupMin(mx == best ? id : 0xffffffffu);
+        if (lane == 0) { maxima[wave] = best; ids[wave] = id; }
+        barrier();
+        if (tid == 0) {
+            uint k = 0;
+            for (uint i=1;i<8;i++) if (maxima[i] > maxima[k] || (maxima[i] == maxima[k] && ids[i] < ids[k])) k=i;
+            o[g] = ids[k];
+            if (first) b[g] = floatBitsToUint(maxima[k]);
+        }
+    }
+}

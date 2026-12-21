@@ -66,7 +66,7 @@ fn gen_nvfp4(rows: usize, cols: usize, seed: &mut u64) -> (Vec<u8>, Vec<u8>, Vec
     (codes, scales, scale2)
 }
 
-fn build_synthetic_qwen4_hf_dir(dir: &Path) -> Result<()> {
+fn build_synthetic_qwen4_hf_dir(dir: &Path, fp8: bool) -> Result<()> {
     let h = 256usize;
     let hc = 4usize;
     let hc_dim = hc * h;
@@ -177,6 +177,17 @@ fn build_synthetic_qwen4_hf_dir(dir: &Path) -> Result<()> {
         for ei in 0..e {
             let ep = format!("{p}.mlp.experts.{ei}");
             for (proj, r, c) in [("gate_proj", inter, h), ("up_proj", inter, h), ("down_proj", h, inter)] {
+                if fp8 {
+                    // TP=2 splits the 128-wide expert in the middle of a scale block.
+                    let codes: Vec<u8> = (0..r*c).map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        ((seed >> 56) as u8 & 0x9f) + 0x40
+                    }).collect();
+                    let scales: Vec<u8> = [0.0013_f32, 0.0021].into_iter().flat_map(f32::to_le_bytes).collect();
+                    owned.push((format!("{ep}.{proj}.weight"), "F8_E4M3", vec![r, c], codes));
+                    owned.push((format!("{ep}.{proj}.weight_scale_inv"), "F32", vec![r/128, c/128], scales));
+                    continue;
+                }
                 let (w_c, w_s, w_s2) = gen_nvfp4(r, c, &mut seed);
                 owned.push((format!("{ep}.{proj}.weight"), "U8", vec![r, c / 2], w_c));
                 owned.push((format!("{ep}.{proj}.weight_scale"), "F8_E4M3", vec![r, c / 16], w_s));
@@ -234,6 +245,15 @@ fn qwen4_hf_config_sharded_checks_divisibility() -> Result<()> {
 
 #[test]
 fn tp2_qwen4_hf_matches_tp1_on_synthetic_ckpt() -> Result<()> {
+    compare_tp(false)
+}
+
+#[test]
+fn tp2_qwen4_hf_mxfp8_matches_tp1() -> Result<()> {
+    compare_tp(true)
+}
+
+fn compare_tp(fp8: bool) -> Result<()> {
     if init().is_err() {
         return Ok(());
     }
@@ -242,19 +262,25 @@ fn tp2_qwen4_hf_matches_tp1_on_synthetic_ckpt() -> Result<()> {
         return Ok(());
     }
     let tmp = tempfile::tempdir()?;
-    build_synthetic_qwen4_hf_dir(tmp.path())?;
+    build_synthetic_qwen4_hf_dir(tmp.path(), fp8)?;
 
-    let opts = CudaOpts::fast(false);
-    let mut tp1 = Qwen4Cuda::open_with_device(tmp.path(), None, 256, 64, opts, Some("0"))?;
+    let mut opts = CudaOpts::fast(false);
+    opts.qwen4_nvfp4_moe = false;
+    let chunk = if fp8 { 128 } else { 64 };
+    let mut tp1 = Qwen4Cuda::open_with_device(tmp.path(), None, 256, chunk, opts, Some("0"))?;
     let mut tp2 = if count >= 2 {
-        Tp2Qwen4Hf::open(tmp.path(), None, 256, 64, opts, None)?
+        Tp2Qwen4Hf::open(tmp.path(), None, 256, chunk, opts, None)?
     } else {
-        Tp2Qwen4Hf::open_simulated_on_single_gpu(tmp.path(), None, Device::get(0)?, 256, 64, opts)?
+        Tp2Qwen4Hf::open_simulated_on_single_gpu(tmp.path(), None, Device::get(0)?, 256, chunk, opts)?
     };
 
-    let prompt: Vec<u32> = (0..19).map(|i| ((i * 7 + 5) % 250 + 1) as u32).collect();
+    let label = if fp8 { "mxfp8" } else { "nvfp4(native)" };
+    assert_eq!(tp1.experts_precision().label(), label);
+    assert_eq!(tp2.experts_precision().label(), label);
+    let len = if fp8 { 81 } else { 19 };
+    let prompt: Vec<u32> = (0..len).map(|i| ((i * 7 + 5) % 250 + 1) as u32).collect();
 
-    // 1. Prefill logits parity (verifies sharded GDN + QSA + NVFP4 MoE + vocab-parallel lm_head with 260-vocab tail!)
+    // 1. Prefill logits parity (sharded GDN + QSA + MoE + vocab-parallel head with 260-vocab tail).
     let l1 = tp1.eval_logits(&prompt)?;
     let l2 = tp2.eval_logits(&prompt)?;
     assert_eq!(l1.len(), 260);
@@ -280,5 +306,57 @@ fn tp2_qwen4_hf_matches_tp1_on_synthetic_ckpt() -> Result<()> {
         true
     })?;
     assert_eq!(out1, out2, "HF Qwen4 TP1 vs TP2 greedy decode sequence mismatch");
+    Ok(())
+}
+
+#[test]
+fn native_prompt_restore() -> Result<()> {
+    check_prompt_restore(false)
+}
+
+#[test]
+fn mxfp8_prompt_restore() -> Result<()> {
+    check_prompt_restore(true)
+}
+
+fn check_prompt_restore(fp8: bool) -> Result<()> {
+    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    build_synthetic_qwen4_hf_dir(tmp.path(), fp8)?;
+    let mut opts = CudaOpts::fast(false);
+    opts.qwen4_nvfp4_moe = false;
+    let mut model = Qwen4Cuda::open_with_device(tmp.path(), None, 256, 64, opts, Some("0"))?;
+    // This fixture routes two experts, not the eight assumed by the fused merge.
+    assert_eq!(model.cfg.num_experts_per_tok, 2);
+    let mut prompt: Vec<u32> = (0..65).map(|i| i + 1).collect();
+    let chat = |runner: &mut Qwen4Cuda, ids: &[u32]| -> Result<_> {
+        let mut tokens = Vec::new();
+        let stats = runner.chat_stream(ids, 3, None, &mut |t| {
+            tokens.push(t);
+            true
+        })?;
+        Ok((tokens, stats.cached_tokens))
+    };
+    let (first, hit) = chat(&mut model, &prompt)?;
+    assert_eq!(hit, 0);
+    assert_eq!(chat(&mut model, &prompt)?, (first, 65));
+    prompt[64] += 1;
+    let (branch, hit) = chat(&mut model, &prompt)?;
+    assert_eq!(hit, 64);
+    model.reset()?;
+    assert_eq!(chat(&mut model, &prompt)?, (branch, 0));
+    let cold = model.eval_logits(&prompt)?;
+    assert_eq!(model.last_prefix_hit(), 0);
+    assert_eq!(model.eval_logits(&prompt)?, cold);
+    assert_eq!(model.last_prefix_hit(), 65);
+    model.reset()?;
+    let reference = model.eval_logits(&prompt)?;
+    assert_eq!(reference, cold, "cold prefill must not depend on stale MoE partials");
+    model.reset()?;
+    model.prime_prefix(&prompt[..64])?;
+    assert_eq!(model.eval_logits(&prompt)?, reference);
+    assert_eq!(model.last_prefix_hit(), 64);
     Ok(())
 }

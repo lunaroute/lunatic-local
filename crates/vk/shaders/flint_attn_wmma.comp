@@ -156,13 +156,13 @@ void main() {
     uint head_u32 = (KV_Q8 != 0u) ? 34u : HD2;
     uint slot_stride = 2u * pc.n_kv * head_u32;
 
-    // ---- OP 0: Split-K GQA-8 Wave32 Decode Partials (wg=256 = 8 Wave32 sgs = all 8 Q heads per KV head!) ----
-    // grid = (SK, n_kv, B)
+    // ---- OP 0: Split-K GQA-8/16 Wave32 Decode Partials (wg=256 = 8 Wave32 sgs = 8 Q heads per WG!) ----
+    // grid = (SK, n_head / 8, B)
     if (SPEC_OP == 0u) {
         uint sp = gl_WorkGroupID.x;
-        uint kh = gl_WorkGroupID.y;
+        uint qh = gl_WorkGroupID.y * 8u + sg;
+        uint kh = qh / (pc.n_head / pc.n_kv);
         uint b  = gl_WorkGroupID.z;
-        uint qh = kh * 8u + sg;
         uint sk = pc.split_k;
         bool is_batched = (gl_NumWorkGroups.z > 1u);
         uint pos0 = is_batched ? b4u.u[b * 2u] : b4u.u[0];
@@ -253,12 +253,23 @@ void main() {
     // grid = (ceil(N / 64), n_head, 1)
     uint h = gl_WorkGroupID.y;
     uint kh = h / (pc.n_head / pc.n_kv);
-    uint n_tok = b4u.u[3];
+    uint n_segs = ((b4u.u[3] & 0x40000000u) != 0u) ? b4u.u[5] : 0u;
+    uint n_tok = (pc.split_k > 0u) ? pc.split_k : (b4u.u[3] & 0x0FFFFFFFu);
+    uint seg_off = 0u;
+    uint seg_len = n_tok;
+    if (n_segs > 0u) {
+        uint seg_idx = gl_WorkGroupID.z;
+        if (seg_idx >= n_segs) return;
+        uint stab = b4u.u[6] + seg_idx * 4u;
+        seg_off = b4u.u[stab];
+        seg_len = b4u.u[stab + 1u];
+    }
     uint q_wg = gl_WorkGroupID.x * 64u;
-    uint q_sg = q_wg + sg * 16u;
-    if (q_wg >= n_tok) return;
-    bool sg_active = (q_sg < n_tok);
-    uint r_lim = sg_active ? min(16u, n_tok - q_sg) : 0u;
+    uint q_sg_loc = q_wg + sg * 16u;
+    uint q_sg = seg_off + q_sg_loc;
+    if (q_wg >= seg_len) return;
+    bool sg_active = (q_sg_loc < seg_len);
+    uint r_lim = sg_active ? min(16u, seg_len - q_sg_loc) : 0u;
 
     // Load Q[q_sg..q_sg+15, 128] pre-scaled by `pc.scale * LOG2E` for single-instruction `exp2` softmax!
     float q_scale_l2 = pc.scale * LOG2E;
@@ -315,18 +326,21 @@ void main() {
         l_row[r] = 1.0; // exp2(sink_val - sink_val) = 1.0!
     }
 
-    uint q_wg_end = min(q_wg + 64u, n_tok);
+    uint q_wg_end = min(q_wg + 64u, seg_len);
     uint k_max = pos0 + q_wg_end; // exclusive
     uint k_min = (pc.n_swa > 0u && pos0 + q_wg + 1u > pc.n_swa) ? (pos0 + q_wg + 1u - pc.n_swa) : 0u;
     uint row_half = lane >> 4u; // RDNA 3 / 3.5 Wave32 coopmat row layout: row_half + 2*e
 
-    for (uint k0 = k_min; k0 < k_max; k0 += 32u) {
+    // Anchor reductions to logical positions across cached and cold prefill.
+    // Zero the leading padding rather than reading expired ring slots.
+    for (uint k0 = k_min & ~31u; k0 < k_max; k0 += 32u) {
         uint k_len = min(32u, k_max - k0);
         // 4 Wave32 subgroups cooperatively load 32 K rows & 32 V rows (8 rows/sg)
         for (uint rep = 0u; rep < 8u; ++rep) {
             uint r = sg * 8u + rep;
-            if (r < k_len) {
-                uint t = k0 + r;
+            if (r < k_len && k0 + r >= k_min) {
+                uint t_log = k0 + r;
+                uint t = (t_log < pos0) ? t_log : (pos0 + seg_off + (t_log - pos0));
                 uint sl = (pc.n_swa > 0u) ? (t % pc.kv_len) : t;
                 uint kb = layer_off + sl * slot_stride + kh * head_u32;
                 uint vb = kb + pc.n_kv * head_u32;
@@ -341,9 +355,9 @@ void main() {
         }
         barrier();
 
-        bool sg_hit = sg_active && (k0 <= pos0 + q_sg + r_lim - 1u);
+        bool sg_hit = sg_active && (k0 <= pos0 + q_sg_loc + r_lim - 1u);
         if (sg_hit && pc.n_swa > 0u) {
-            uint sg_k_lo = (pos0 + q_sg + 1u > pc.n_swa) ? (pos0 + q_sg + 1u - pc.n_swa) : 0u;
+            uint sg_k_lo = (pos0 + q_sg_loc + 1u > pc.n_swa) ? (pos0 + q_sg_loc + 1u - pc.n_swa) : 0u;
             if (k0 + k_len <= sg_k_lo) sg_hit = false;
         }
 
@@ -370,9 +384,9 @@ void main() {
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
             uint kp = k0 + lane;
-            uint last_q_pos = pos0 + q_sg + r_lim - 1u;
+            uint last_q_pos = pos0 + q_sg_loc + r_lim - 1u;
             uint sg_k_lo_last = (pc.n_swa > 0u && last_q_pos + 1u > pc.n_swa) ? (last_q_pos + 1u - pc.n_swa) : 0u;
-            bool is_interior = (k_len == 32u) && (k0 + 31u <= pos0 + q_sg) && (pc.n_swa == 0u || k0 >= sg_k_lo_last);
+            bool is_interior = (k_len == 32u) && (k0 + 31u <= pos0 + q_sg_loc) && (pc.n_swa == 0u || k0 >= sg_k_lo_last);
             bool any_rescale = false;
             for (uint r = 0u; r < 16u; ++r) {
                 float p_val = 0.0;
@@ -391,7 +405,7 @@ void main() {
                         l_row[r] = l_row[r] * alpha + row_sum;
                         m_row[r] = m_new;
                     } else {
-                        uint q_pos = pos0 + q_sg + r;
+                        uint q_pos = pos0 + q_sg_loc + r;
                         uint q_lo = (pc.n_swa > 0u && q_pos + 1u > pc.n_swa) ? (q_pos + 1u - pc.n_swa) : 0u;
                         bool valid = (lane < k_len) && (kp >= q_lo) && (kp <= q_pos);
                         float sc = valid ? sh_s[sg][r * 32u + lane] : -3.4e38;

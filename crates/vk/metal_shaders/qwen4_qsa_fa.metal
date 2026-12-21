@@ -91,10 +91,22 @@ kernel void main0(
     uint q_blk = tgid.x;
     uint h = tgid.y;
     uint pos0 = fr[0];
-    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : fr[3];
-    uint q_start = q_blk * BR;
-    if (q_start >= N) { return; }
-    uint q_len = min(BR, N - q_start);
+    uint n_segs = ((fr[3] & 0x40000000u) != 0u) ? fr[5] : 0u;
+    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr[3] & 0x0FFFFFFFu);
+    uint seg_off = 0u;
+    uint seg_len = N;
+    if (n_segs > 0u) {
+        uint seg_idx = tgid.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = fr[6] + seg_idx * 4u;
+        seg_off = fr[stab];
+        seg_len = fr[stab + 1u];
+    }
+    uint q_local = q_blk * BR;
+    if (q_local >= seg_len) { return; }
+    uint q_len = min(BR, seg_len - q_local);
+    uint q_start = seg_off + q_local;
+    uint log_q_pos0 = pos0 + q_local;
 
     uint kvh = h / (pc.n_head / pc.n_kv);
     uint head_u32 = (KV_Q8 != 0u) ? 68u : HD2;
@@ -132,8 +144,8 @@ kernel void main0(
     #pragma unroll
     for (uint j = 0u; j < 16u; ++j) { o_reg[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); }
 
-    uint max_k_pos = pos0 + q_start + q_len;
-    uint tail_safe_limit = (pos0 + q_start) & ~3u;
+    uint max_k_pos = log_q_pos0 + q_len;
+    uint tail_safe_limit = log_q_pos0 & ~3u;
 
     for (uint k_start = 0u; k_start < max_k_pos; k_start += BC) {
         if (SPARSE != 0u && (k_start + BC) <= tail_safe_limit) {
@@ -150,7 +162,9 @@ kernel void main0(
             for (uint c = sg; c < 16u; c += 8u) {
                 uint dst = c * SD2;
                 if (c_off + c < k_len) {
-                    uint kb = kv_layer_base + (k_start + c_off + c) * slot_stride + kvh * head_u32;
+                    uint k_log = k_start + c_off + c;
+                    uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+                    uint kb = kv_layer_base + k_phys * slot_stride + kvh * head_u32;
                     load_kv256_sg32(kv, kb, dst, lane, sh_kv16);
                 } else {
                     #pragma unroll
@@ -181,7 +195,7 @@ kernel void main0(
         #pragma unroll
         for (uint rr = 0u; rr < 4u; ++rr) {
             uint r = sg * 4u + rr;
-            uint q_pos = pos0 + q_start + r;
+            uint q_pos = log_q_pos0 + r;
             bool keep = (r < q_len && lane < k_len && k_pos <= q_pos);
             if (SPARSE != 0u && keep) {
                 uint n_pool = (q_pos + 1u) >> 2u;
@@ -231,7 +245,9 @@ kernel void main0(
             for (uint c = sg; c < 16u; c += 8u) {
                 uint dst = c * SD2;
                 if (c_off + c < k_len) {
-                    uint vb = kv_layer_base + (k_start + c_off + c) * slot_stride + (pc.n_kv + kvh) * head_u32;
+                    uint k_log = k_start + c_off + c;
+                    uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+                    uint vb = kv_layer_base + k_phys * slot_stride + (pc.n_kv + kvh) * head_u32;
                     load_kv256_sg32(kv, vb, dst, lane, sh_kv16);
                 } else {
                     #pragma unroll

@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["vulkan"]
-vulkan = ["dep:vk", "dep:kernels", "dep:image"]
+vulkan = ["dep:vk", "dep:kernels"]
 metal = ["vulkan"]
 
 [dependencies]
@@ -19,12 +19,14 @@ sidecar = { path = "../sidecar" }
 vk = { path = "../vk", optional = true }
 anyhow = "1"
 half.workspace = true
-image = { workspace = true, optional = true }
+image.workspace = true
 libc.workspace = true
 memmap2.workspace = true
-bytemuck = "1"
+bytemuck = { version = "1", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+crc32fast = "1"
+tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"
-serde = { version = "1", features = ["derive"] }
-serde_json.workspace = true

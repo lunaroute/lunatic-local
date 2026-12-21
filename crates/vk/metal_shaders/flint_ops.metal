@@ -210,6 +210,8 @@ kernel void main0(
         uint use_rope = pc.a4 & 1u;
         uint n_pool = pc.a4 >> 1u;
         uint pos = (n_pool != 0u) ? b5u[tok * 2u] : (b5u[0] + tok);
+        bool is_seg = (n_pool == 0u) && ((b5u[3] & 0x40000000u) != 0u);
+        uint pos_rope = is_seg ? b5u[8u + tok] : pos;
         uint kv_layer_idx = (n_pool != 0u) ? (b5u[tok * 2u + 1u] * n_pool + pc.a0) : pc.a0;
         uint hd = 128u;
         uint half_hd = 64u;
@@ -218,7 +220,7 @@ kernel void main0(
 
         // Compute sin/cos ONCE per WG on threads 0..63 (shared by both heads in this WG!)
         if (use_rope != 0u && t < 64u) {
-            float ang = float(pos) * exp2(-log2(pc.f1) * float(t) * (1.0 / 64.0));
+            float ang = float(pos_rope) * exp2(-log2(pc.f1) * float(t) * (1.0 / 64.0));
             sm_sin[t] = sin(ang);
             sm_cos[t] = cos(ang);
         }

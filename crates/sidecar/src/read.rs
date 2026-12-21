@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub struct Sidecar {
     path: PathBuf,
     header: SidecarHeader,
-    mmap: memmap2::MmapRaw,
+    mmap: std::sync::Arc<memmap2::MmapRaw>,
     /// Set true when the GPU backend imports `mmap` zero-copy in-place (e.g. Metal UMA `newBufferWithBytesNoCopy`),
     /// so `advise_dontneed` does not evict GPU-wired weight pages.
     zero_copy_pinned: std::sync::atomic::AtomicBool,
@@ -58,7 +58,7 @@ impl Sidecar {
         Ok(Sidecar {
             path: path.to_path_buf(),
             header,
-            mmap,
+            mmap: std::sync::Arc::new(mmap),
             zero_copy_pinned: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -69,6 +69,11 @@ impl Sidecar {
 
     pub fn header(&self) -> &SidecarHeader {
         &self.header
+    }
+
+    /// Retain the exact mapping backing raw weight pointers held by a decode graph.
+    pub fn retain_mapping(&self) -> std::sync::Arc<memmap2::MmapRaw> {
+        self.mmap.clone()
     }
 
     pub fn raw_bytes(&self) -> &[u8] {

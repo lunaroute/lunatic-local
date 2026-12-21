@@ -39,6 +39,8 @@ fn main() -> Result<()> {
             "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".into()
         });
         let n_draft = if has("--no-draft") { 0 } else { flag_u("--n-draft", 1) };
+        let dflash_path = flag_s("--dflash").map(PathBuf::from);
+        let verify_dflash = has("--verify-dflash-parity");
         let do_prefix_test = has("--prefix-test");
         let do_niah = has("--niah");
         let ppl_file = flag_s("--ppl");
@@ -59,14 +61,70 @@ fn main() -> Result<()> {
         };
         let tok = tokenizer::Tokenizer::from_gguf(&g)?;
         let mut eng = cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, n_draft, tp_size, devices_spec.as_deref())?;
+        if let Some(ref dp) = dflash_path {
+            if !verify_dflash {
+                eng.attach_dflash(dp, &g, &sc)?;
+            }
+        }
         println!(
-            "loaded qwen35 CUDA ({}) | ctx={} chunk={} | max_rank_VRAM={:.2} GiB in {:.2}s",
+            "loaded {} CUDA ({}) | ctx={} chunk={} | max_rank_VRAM={:.2} GiB in {:.2}s",
+            g.meta.get_str("general.architecture").unwrap_or("qwen35"),
             eng.backend_summary(),
             eng.slot_ctx_cap(),
             eng.chunk(),
             eng.vram_used_bytes() as f64 / (1u64 << 30) as f64,
             t0.elapsed().as_secs_f64()
         );
+
+        if verify_dflash {
+            let dp = dflash_path.as_ref().context("--verify-dflash-parity requires --dflash <path>")?;
+            let prompts = [
+                "<|im_start|>user\nDerive the sum of the first n squares concisely.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                "<|im_start|>user\nWrite a Python function `quicksort(xs)` cleanly.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                "<|im_start|>user\nReturn a JSON array of 10 planets with name, mass_earth, and moons.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            ];
+            let mut plain_outs = Vec::new();
+            let mut plain_tps = Vec::new();
+            for p in &prompts {
+                let ids = tok.encode(p)?;
+                eng.reset()?;
+                let _ = eng.generate_stream(&ids[..ids.len().min(8)], 2, None, &mut |_| true)?;
+                eng.reset()?;
+                let tw0 = Instant::now();
+                let (out_ids, st) = eng.generate_stream(&ids, iters, None, &mut |_| true)?;
+                let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
+                plain_tps.push(out_ids.len().saturating_sub(1) as f64 / wall_dec);
+                plain_outs.push(out_ids);
+            }
+            eng.attach_dflash(dp, &g, &sc)?;
+            println!("Attached DFlash: {} | VRAM={:.2} GiB", eng.backend_summary(), eng.vram_used_bytes() as f64 / (1u64 << 30) as f64);
+            for (pi, p) in prompts.iter().enumerate() {
+                let ids = tok.encode(p)?;
+                eng.reset()?;
+                let _ = eng.generate_stream(&ids[..ids.len().min(8)], 2, None, &mut |_| true)?;
+                eng.reset()?;
+                let tw0 = Instant::now();
+                let (df_ids, st) = eng.generate_stream(&ids, iters, None, &mut |_| true)?;
+                let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
+                let df_tps = df_ids.len().saturating_sub(1) as f64 / wall_dec;
+                let exact = df_ids.iter().zip(&plain_outs[pi]).take_while(|(a, b)| a == b).count();
+                let avg_tok = if st.rounds > 0 { (st.accepted + st.rounds) as f64 / st.rounds as f64 } else { 1.0 };
+                println!(
+                    "DFlash Parity #{pi}: prefix_exact={exact}/{} | plain={:.2} tok/s | dflash={df_tps:.2} tok/s ({:.2}x) | acc={}/{} ({:.1}%, {avg_tok:.2} tok/rnd)",
+                    plain_outs[pi].len(),
+                    plain_tps[pi],
+                    df_tps / plain_tps[pi].max(1e-9),
+                    st.accepted,
+                    st.drafted,
+                    100.0 * st.accepted as f64 / st.drafted.max(1) as f64,
+                );
+                if exact < plain_outs[pi].len() {
+                    println!("  plain[..32] = {:?}", &plain_outs[pi][..plain_outs[pi].len().min(32)]);
+                    println!("  dflash[..32]= {:?}", &df_ids[..df_ids.len().min(32)]);
+                }
+            }
+            return Ok(());
+        }
 
         if do_niah {
             let target_len = prompt_len.max(4096);
@@ -184,8 +242,9 @@ fn main() -> Result<()> {
         let wall_s = tw0.elapsed().as_secs_f64();
         let dec_toks = out_ids.len().saturating_sub(1);
         let wall_dec = (wall_s - st.prefill_secs).max(1e-9);
+        let avg_tok = if st.rounds > 0 { (st.accepted + st.rounds) as f64 / st.rounds as f64 } else { 1.0 };
         println!(
-            "Qwen35 CUDA ({}): prompt={} tok -> pf={:.1} t/s ({:.1} ms) | tg{}={:.2} t/s ({:.2} ms/tok) | VRAM={:.2} GiB",
+            "Qwen35 CUDA ({}): prompt={} tok -> pf={:.1} t/s ({:.1} ms) | tg{}={:.2} t/s ({:.2} ms/tok) | spec={}/{} ({:.1}%, {avg_tok:.2} tok/rnd) | VRAM={:.2} GiB",
             eng.device_summary(),
             ids.len(),
             ids.len() as f64 / st.prefill_secs.max(1e-9),
@@ -193,6 +252,9 @@ fn main() -> Result<()> {
             iters,
             dec_toks as f64 / wall_dec,
             1e3 * wall_dec / dec_toks.max(1) as f64,
+            st.accepted,
+            st.drafted,
+            100.0 * st.accepted as f64 / st.drafted.max(1) as f64,
             eng.vram_used_bytes() as f64 / (1u64 << 30) as f64
         );
         if prompt_len == 0 {

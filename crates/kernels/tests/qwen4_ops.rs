@@ -49,6 +49,134 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_pipelined_attention_matches_serial() {
+    let Ok(gpu) = Gpu::new() else { return };
+    if gpu.props.vendor_id != 0x8086 || gpu.required_subgroup_size != Some(32) { return; }
+    let data = |i: usize| ((i * 37 % 103) as f32 - 51.) / 31.;
+    let q = upload_f32(&gpu, &(0..8 * 4096).map(data).collect::<Vec<_>>());
+    let out = gpu.alloc(8 * 4096 * 4).unwrap();
+    let kv = gpu.alloc(4096 * 256 * 4).unwrap();
+    let values: Vec<_> = (0..4096 * 512).map(|i| half::f16::from_f32(data(i)).to_bits()).collect();
+    gpu.write_buf(&kv, bytemuck::cast_slice(&values)).unwrap();
+    let frame = gpu.alloc(8).unwrap();
+    let op = |id| gpu.new_pipe(kernels::GLIMMER_SPV, &[&q, &q, &out, &q, &kv, &q, &frame], 12, 128, &[(0, id)]).unwrap();
+    let (serial, pipelined) = (op(6), op(11));
+    for (pos, n, ring, local) in [(0u32, 1u32, 4096u32, 0u32), (128, 1, 4096, 0), (509, 4, 4096, 0), (2349, 8, 2303, 1)] {
+        gpu.write_buf(&frame, bytemuck::bytes_of(&[pos, n])).unwrap();
+        let pc = [4096, ring, local];
+        let run = |pipe: &vk::Pipe| {
+            zero_buf(&gpu, &out);
+            gpu.run_items(&[vk::Item::Dispatch2(pipe, bytemuck::bytes_of(&pc), 8, n, true)], 1).unwrap();
+            read_u32(&gpu, &out, 4096 * n as usize)
+        };
+        let expected = run(&serial);
+        assert!(expected.iter().any(|&v| v != 0));
+        let got = run(&pipelined);
+        assert_eq!(got.iter().zip(expected).filter(|(a, b)| **a != *b).count(), 0, "position {pos}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_xmx_input_rounding() {
+    let Ok(gpu) = Gpu::new() else { return };
+    if gpu.props.vendor_id != 0x8086 || gpu.required_subgroup_size != Some(32) { return; }
+    let x: Vec<_> = (0..512).map(|i| ((i%71) as f32 - 22.)/321.).collect();
+    let input = upload_f32(&gpu, &x);
+    let packed = gpu.alloc(1024).unwrap();
+    zero_buf(&gpu, &packed);
+    let dummy = upload_f32(&gpu, &[0.;4]);
+    let pipe = gpu.new_pipe(kernels::GLIMMER_SPV, &[&input, &packed, &dummy, &dummy, &dummy, &dummy, &dummy], 12, 128, &[(0,10)]).unwrap();
+    let pc = [128u32,0,0];
+    gpu.run_items(&[vk::Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), 1, 4, true)], 1).unwrap();
+    for (i,pair) in read_u32(&gpu, &packed, 256).iter().enumerate() {
+        let expected = half::f16::from_f32(x[2*i]).to_bits() as u32 | ((half::f16::from_f32(x[2*i+1]).to_bits() as u32)<<16);
+        assert_eq!(*pair,expected);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn df2_glimmer_noise_planes() {
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coopmat.supported || gpu.coopmat.f16_m != 8 { return; }
+    let zeros = upload_f32(&gpu, &[0.; 16 * 128]);
+    let ones = upload_f32(&gpu, &[1.; 16 * 128]);
+    let noise = gpu.alloc(16 * 128 * 4).unwrap();
+    let query = upload_f32(&gpu, &[0.; 16 * 128]);
+    let pipe = pipe_q4_op(&gpu, Q4_OP_DF2_ATTN_PREP, 1, &query, &zeros, &ones, &ones, &noise, &zeros).unwrap();
+    for n in [8, 16] {
+        let push = q4_op_push(Q4_OP_DF2_ATTN_PREP, 1, 1, 128, 1, n, 1e-5, 500000.);
+        zero_buf(&gpu, &noise);
+        gpu.run_items(&[vk::Item::Dispatch2(&pipe, &push, 2, n, true)], 1).unwrap();
+        let data = read_u32(&gpu, &noise, n as usize * 128);
+        assert!(data[data.len()/2..].iter().all(|&v| v == 0x3c003c00), "missing V rows for block {n}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn df2_split_ring() {
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coopmat.supported || gpu.coopmat.f16_m != 8 { return; }
+    let packed = |n: usize, seed: usize| {
+        let vals: Vec<_> = (0..n).map(|i| {
+            let x = ((i * 7919 + seed) % 65537) as f32 / 32768.0 - 1.0;
+            half::f16::from_f32(x).to_bits()
+        }).collect();
+        let buf = gpu.alloc(2 * n as u64).unwrap();
+        gpu.write_buf(&buf, bytemuck::cast_slice(&vals)).unwrap();
+        buf
+    };
+    let n = 8 * 32 * 128;
+    let q = upload_f32(&gpu, &(0..n).map(|i| (i as f32 * 0.15).sin()).collect::<Vec<_>>());
+    let k = packed(2048 * 8 * 128, 315);
+    let v = packed(2048 * 8 * 128, 41971);
+    let noise = packed(2 * 8 * 8 * 128, 0);
+    let pc = q4_op_push(Q4_OP_DF2_ATTN_RING, 32, 8, 128, 2048, 8, 1.0, 0.0);
+    for ctx in [0u32, 123, 2563] {
+        let frame = upload_f32(&gpu, &[f32::from_bits(ctx), 0.0, 0.0, 0.0]);
+        let run = |split, heads| {
+            let output = upload_f32(&gpu, &vec![f32::NAN; n / 2]);
+            let pipe = pipe_q4_op(&gpu, Q4_OP_DF2_ATTN_RING, split, &q, &k, &v, &noise, &output, &frame).unwrap();
+            let items = [vk::Item::Dispatch2(&pipe, &pc, heads, 8, false)];
+            gpu.run_items(&items, 1).unwrap();
+            read_u32(&gpu, &output, n / 2)
+        };
+        let serial = run(1, 8);
+        // One split workgroup owns just one query head, not a full GQA group.
+        assert_eq!(run(8, 1)[64], f32::NAN.to_bits());
+        let split = run(8, 32);
+        let a = bytemuck::cast_slice::<_, u16>(&serial);
+        let b = bytemuck::cast_slice::<_, u16>(&split);
+        let unpack = |bits| half::f16::from_bits(bits).to_f32();
+        for (&x, &y) in a.iter().zip(b) {
+            assert!((unpack(x) - unpack(y)).abs() <= 0.0005, "ctx={ctx}: {} != {}", unpack(x), unpack(y));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn df2_block_visibility() {
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coopmat.supported || gpu.coopmat.f16_m != 8 { return; }
+    // Zero scores give equal weights. Only the last V row contains 8.0 (packed FP16).
+    let zero = upload_f32(&gpu, &[0.0; 128]);
+    let mut kv = [0.0; 8 * 128];
+    kv[15 * 64..].fill(f32::from_bits(0x48004800));
+    let noise = upload_f32(&gpu, &kv);
+    let output = gpu.alloc(256).unwrap();
+    let pipe = pipe_q4_op(&gpu, Q4_OP_DF2_ATTN_RING, 1, &zero, &zero, &zero, &noise, &output, &zero).unwrap();
+    for (full_block, expected) in [(0.0, 0), (1.0, 0x3c003c00)] {
+        let pc = q4_op_push(Q4_OP_DF2_ATTN_RING, 1, 1, 128, 2048, 8, full_block, 0.0);
+        gpu.run(&pipe, &pc, 1, 1).unwrap();
+        assert_eq!(read_u32(&gpu, &output, 64), vec![expected; 64]);
+    }
+}
+
 #[test]
 fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
     let gpu = match Gpu::new() {
@@ -392,9 +520,12 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
     }
 
     // ---- 7. K-quants (Q4_K, Q5_K, Q6_K) gemv_kq M=1 vs M=4 (k=2048, rows=64) vs CPU gemv_ref ----
-    for canon in [quant::Canonical::Q4K, quant::Canonical::Q5K, quant::Canonical::Q6K] {
-        use quant::{segments, Canonical, STREAM_CODES};
-        let (rows, k, m) = (64usize, 2048usize, 4usize);
+    use quant::{segments, Canonical, STREAM_CODES};
+    let mut cases = vec![(Canonical::Q4K, 64usize, 2048usize, 4usize), (Canonical::Q5K, 64, 2048, 4), (Canonical::Q6K, 64, 2048, 4)];
+    if cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8 {
+        cases.extend([1, 2, 4, 8].map(|m| (Canonical::Q6K, 8192, 256, m)));
+    }
+    for (canon, rows, k, m) in cases {
         let nb = k / 256;
         let bb = canon.block_bytes() as usize;
         let mut raw = vec![0u8; rows * nb * bb];
@@ -451,6 +582,17 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         gpu.run_items(&[vk::Item::Dispatch(&p4, bytemuck::bytes_of(&pc), (rows / 8) as u32)], 1).unwrap();
         let y1 = read_f32(&gpu, &bo1, rows);
         let y4 = read_f32(&gpu, &bo4, m * rows);
+        if k == 256 {
+            let packed = gpu.new_pipe(kernels::KQ_SPV, &[&bc, &bp, &bq, &bs, &bo4], 8, 256,
+                &[(0, fmt), (1, cb), (2, pb), (3, m as u32), (4, 1), (5, 0), (6, 1)]).unwrap();
+            zero_buf(&gpu, &bo4);
+            gpu.run_items(&[vk::Item::Dispatch(&packed, bytemuck::bytes_of(&pc), (rows / 32) as u32)], 1).unwrap();
+            let got = read_f32(&gpu, &bo4, m * rows);
+            if let Some(i) = got.iter().zip(&y4).position(|(a, b)| a != b) {
+                panic!("packed Q6K HC up M={m} at {i}: {} != {}, max diff {}", got[i], y4[i], max_diff(&got, &y4));
+            }
+            continue;
+        }
         let ref0 = quant::gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xs[0]);
         eprintln!("{:?} k=2048: d(y1, ref0)={:.6}, d(y4[0], ref0)={:.6}, d(y1, y4[0])={:.6} (y1[0]={:.3}, y4[0]={:.3})",
             canon, max_diff(&y1, &ref0), max_diff(&y4[..rows], &ref0), max_diff(&y1, &y4[..rows]), y1[0], y4[0]);

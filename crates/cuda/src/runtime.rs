@@ -44,78 +44,7 @@ impl Drop for CtxGuard {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Sm {
-    Sm80,
-    Sm86,
-    Sm89,
-    Sm100a,
-    Sm103a,
-    Sm120a,
-    Other(u32),
-}
-
-impl Sm {
-    pub fn from_cc(cc: (i32, i32)) -> Self {
-        match cc {
-            (8, 0) => Self::Sm80,
-            (8, 6) => Self::Sm86,
-            (8, 9) => Self::Sm89,
-            (10, 0) => Self::Sm100a,
-            (10, 3) => Self::Sm103a,
-            (12, 0) => Self::Sm120a,
-            (a, b) => Self::Other((a.max(0) * 10 + b.max(0)) as u32),
-        }
-    }
-
-    pub fn cc_num(&self) -> u32 {
-        match self {
-            Self::Sm80 => 80,
-            Self::Sm86 => 86,
-            Self::Sm89 => 89,
-            Self::Sm100a => 100,
-            Self::Sm103a => 103,
-            Self::Sm120a => 120,
-            Self::Other(n) => *n,
-        }
-    }
-
-    pub fn arch_name(&self) -> String {
-        match self {
-            Self::Sm80 => "sm_80".into(),
-            Self::Sm86 => "sm_86".into(),
-            Self::Sm89 => "sm_89".into(),
-            Self::Sm100a => "sm_100a".into(),
-            Self::Sm103a => "sm_103a".into(),
-            Self::Sm120a => "sm_120a".into(),
-            Self::Other(n) => format!("sm_{n}"),
-        }
-    }
-
-    pub fn has_cp_async(&self) -> bool {
-        self.cc_num() >= 80
-    }
-
-    pub fn has_imma_s8(&self) -> bool {
-        self.cc_num() >= 80
-    }
-
-    pub fn has_fp8_hw(&self) -> bool {
-        self.cc_num() >= 89
-    }
-
-    pub fn has_pdl(&self) -> bool {
-        self.cc_num() >= 90
-    }
-
-    pub fn has_clusters(&self) -> bool {
-        self.cc_num() >= 90
-    }
-
-    pub fn has_nvfp4_hw(&self) -> bool {
-        self.cc_num() >= 100
-    }
-}
+pub use crate::host::{available_host_memory, parse_unbounded_cgroup_v2, Sm};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -186,6 +115,10 @@ impl Device {
 
     pub fn sm_count(&self) -> Result<i32> {
         self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    }
+
+    pub fn is_integrated(&self) -> Result<bool> {
+        Ok(self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED)? != 0)
     }
 
     pub fn l2_cache_bytes(&self) -> Result<usize> {
@@ -288,6 +221,20 @@ impl Context {
         let (mut free, mut total) = (0usize, 0usize);
         check(unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) }, "cuMemGetInfo_v2")?;
         Ok((free, total))
+    }
+
+    /// Available memory for context/slot admission before scratch reserve.
+    /// On integrated GB10 (`Sm121a`), `cuMemGetInfo` tracks `MemFree` and omits reclaimable file cache;
+    /// `integrated_host_memory()` bounds `MemAvailable` by cgroup v2 reclaimable headroom.
+    pub fn memory_for_slots(&self) -> Result<usize> {
+        let (free, total) = self.mem_info()?;
+        let device = self.device();
+        if matches!(device.sm(), Ok(Sm::Sm121a)) && matches!(device.is_integrated(), Ok(true)) {
+            if let Some(available) = crate::host::integrated_host_memory() {
+                return Ok(available.min(total));
+            }
+        }
+        Ok(free)
     }
 
     /// Enables direct P2P BAR access from `self` into `peer` if supported by hardware/PCIe root complex.
@@ -526,7 +473,7 @@ impl DeviceBuffer {
         }
         let _g = CtxGuard::push(self.ctx.raw())?;
         check(
-            sys::cuMemcpyHtoDAsync_v2(self.ptr + off as u64, src as *const c_void, len, stream.raw()),
+            unsafe { sys::cuMemcpyHtoDAsync_v2(self.ptr + off as u64, src as *const c_void, len, stream.raw()) },
             "cuMemcpyHtoDAsync_v2",
         )
     }
@@ -997,7 +944,19 @@ impl Module {
             || name == "q4_gdn_chunk16_tc"
             || name.starts_with("q4_gdn_wy32_")
             || name == "q4_qsa_prefill_tc"
+            || name.starts_with("q4_qsa_idx_score_")
+            || name.starts_with("asr_gemm_hmma_")
+            || name.starts_with("asr_cohere_enc_attn")
+            || name.starts_with("asr_whisp_enc_attn")
+            || name.starts_with("nt_pee_enc_attn")
+            || name.starts_with("nh_attn_nope_prefill_tc_")
+            || name.starts_with("vit_gemm_hmma_")
+            || name.starts_with("vit_fa_hmma_")
+            || name.starts_with("nd_seg_fa_hmma_")
             || name == "fl_attn_prefill_tc"
+            || name == "gl_attn_prefill_tc"
+            || name == "gl_attn_prefill_q8_tc"
+            || name == "gl_attn_gqa16_tc_part_m16"
             || name == "ink2_w8a16_hmma_bf16_128x128"
             || name.starts_with("ink2_rows_gemm_nt")
             || name == "ink2_gqa_verify_tc_splitk"
@@ -1228,7 +1187,7 @@ pub fn cubins_for_arch(arch: &str) -> Option<(&'static str, &'static [(&'static 
 }
 
 impl Kernels {
-    /// Automatically selects the matching embedded ELF `.cubin` table from `CUBIN_TABLES` (e.g. `sm_86` or `sm_120a`).
+    /// Automatically selects the matching embedded ELF `.cubin` table from `CUBIN_TABLES`.
     pub fn load_auto(ctx: &Context, sm: Sm) -> Result<Self> {
         let arch = sm.arch_name();
         let Some((_matched_arch, table)) = cubins_for_arch(&arch) else {
@@ -1247,10 +1206,8 @@ impl Kernels {
                 if sm.has_clusters() {
                     let _ = f.allow_nonportable_cluster();
                 }
-                if name.starts_with("ink2_rows_gemm_nt")
-                    || name.starts_with("ink2_rows_gemv_")
-                    || name == "q4_gdn_prefill_chunk32"
-                {
+                // `q4_gdn_prefill_chunk32` uses static shared arrays and launches with zero dynamic bytes.
+                if name.starts_with("ink2_rows_gemm_nt") || name.starts_with("ink2_rows_gemv_") {
                     let _ = f.set_max_dyn_smem(98_304).or_else(|_| f.set_max_dyn_smem(65_536));
                 }
                 funcs.insert(name, f);

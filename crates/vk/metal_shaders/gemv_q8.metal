@@ -50,10 +50,14 @@ kernel void main0(
     uint warp [[simdgroup_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
-    constexpr uint MAX_SH_BLKS = (M >= 2u) ? 512u : 256u; // M==1: 9.1 KiB (3 WGs/core); M>=2: 18.1 KiB
+#if SPEC_1 != 0u
     threadgroup float sm[M][8];
+#endif
+#if SPEC_1 == 0u
+    constexpr uint MAX_SH_BLKS = (M >= 2u) ? 512u : 256u; // M==1: 9.1 KiB (3 WGs/core); M>=2: 18.1 KiB
     threadgroup int2  sh_act[MAX_SH_BLKS * 4u];
     threadgroup float sh_sa[MAX_SH_BLKS];
+#endif
 
     uint row = (ONE_ROW != 0u) ? tgid.x : ((TWO_ROWS != 0u) ? ((tgid.x * 8u + warp) * 2u) : (tgid.x * 8u + warp));
     bool valid_row = (row < pc.n_rows);
@@ -71,8 +75,9 @@ kernel void main0(
     #pragma unroll
     for (uint m = 0u; m < M; ++m) { acc[m] = 0.0f; acc1[m] = 0.0f; }
 
+#if SPEC_1 == 0u
     uint total_blks = M * pc.n_blocks;
-    if (ONE_ROW == 0u && total_blks <= MAX_SH_BLKS) {
+    if (total_blks <= MAX_SH_BLKS) {
         uint total_i2 = total_blks * 4u;
         for (uint i = tid; i < total_i2; i += 256u) sh_act[i] = act[i];
         for (uint i = tid; i < total_blks; i += 256u) sh_sa[i] = asc[i];
@@ -103,9 +108,9 @@ kernel void main0(
                 }
             }
         }
-    } else if (ONE_ROW == 0u && M <= 8u) {
-        // K-tiled 18 KiB threadgroup SRAM path for large `M * n_blocks > 512` (`M=4..8` @ `K=4096..8192`)!
-        constexpr uint TILE_BLKS = (512u / (M <= 8u ? M : 1u)) & ~7u;
+    } else if (M <= 8u) {
+        // K-tiled threadgroup SRAM path for large `M * n_blocks > MAX_SH_BLKS`!
+        constexpr uint TILE_BLKS = (MAX_SH_BLKS / (M <= 8u ? M : 1u)) & ~7u;
         for (uint b_tile = 0u; b_tile < pc.n_blocks; b_tile += TILE_BLKS) {
             uint t_len = min(TILE_BLKS, pc.n_blocks - b_tile);
             uint tot_b = M * t_len;
@@ -153,7 +158,9 @@ kernel void main0(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (!valid_row) { return; }
-    } else {
+    } else
+#endif
+    {
         if (!valid_row) { return; }
         for (uint blk = blk0; blk < pc.n_blocks; blk += blk_step) {
             int2 wv = codes[cbase + blk * 4u + sub];
@@ -187,22 +194,23 @@ kernel void main0(
         if (TWO_ROWS != 0u && has1) { acc1[m] = simd_sum(acc1[m]); }
     }
 
-    if (ONE_ROW != 0u) {
-        if (lane == 0u) {
-            #pragma unroll
-            for (uint m = 0u; m < M; ++m) { sm[m][warp] = acc[m]; }
+#if SPEC_1 != 0u
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint m = 0u; m < M; ++m) { sm[m][warp] = acc[m]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        #pragma unroll
+        for (uint m = 0u; m < M; ++m) {
+            float v = (sm[m][0]+sm[m][1]) + (sm[m][2]+sm[m][3]) + (sm[m][4]+sm[m][5]) + (sm[m][6]+sm[m][7]);
+            uint oidx = m * pc.n_rows + row;
+            if (pc.mode == 1u) { outv[oidx] *= 1.0f / (1.0f + exp(-v)); }
+            else { outv[oidx] = v; }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            #pragma unroll
-            for (uint m = 0u; m < M; ++m) {
-                float v = (sm[m][0]+sm[m][1]) + (sm[m][2]+sm[m][3]) + (sm[m][4]+sm[m][5]) + (sm[m][6]+sm[m][7]);
-                uint oidx = m * pc.n_rows + row;
-                if (pc.mode == 1u) { outv[oidx] *= 1.0f / (1.0f + exp(-v)); }
-                else { outv[oidx] = v; }
-            }
-        }
-    } else if (lane == 0u) {
+    }
+#else
+    if (lane == 0u) {
         #pragma unroll
         for (uint m = 0u; m < M; ++m) {
             uint oidx = m * pc.n_rows + row;
@@ -215,4 +223,5 @@ kernel void main0(
             }
         }
     }
+#endif
 }

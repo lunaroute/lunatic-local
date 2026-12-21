@@ -26,6 +26,7 @@ layout(binding = 4) readonly buffer Rb4 { vec4 rb4[]; };
 layout(binding = 5) readonly buffer Sk  { float sinks[]; };
 layout(binding = 6) writeonly buffer Ou { float outv[]; };
 layout(binding = 7) readonly buffer Fr  { uint pos; float tau; } frame;
+layout(binding = 7) readonly buffer Fru { uint fu[]; };
 layout(binding = 8) readonly buffer Gt  { float gate[]; };
 layout(binding = 9) writeonly buffer Q8 { int q8[]; };
 layout(binding = 10) writeonly buffer Sa { float sa[]; };
@@ -88,7 +89,15 @@ void main() {
 
     uint h = gl_WorkGroupID.x;
     uint nh = gl_NumWorkGroups.x;
+    bool is_seg = (pc.use_frame == 4u);
+    uint seg_off = 0u;
     uint n_tok = pc.pos;
+    if (is_seg) {
+        uint seg_idx = gl_WorkGroupID.z;
+        if (seg_idx >= fu[4096u]) { return; }
+        seg_off = fu[4097u + seg_idx * 2u];
+        n_tok   = fu[4097u + seg_idx * 2u + 1u];
+    }
     uint q_blk = gl_WorkGroupID.y * BR;
     if (q_blk >= n_tok) { return; }
 
@@ -111,7 +120,7 @@ void main() {
         uint tok_lo = q_blk + r0;
         uvec4 packed_lo = uvec4(0u);
         if (tok_lo < n_tok) {
-            uint qo4 = (tok_lo * nh + h) * 32u + qc_in * 2u;
+            uint qo4 = ((seg_off + tok_lo) * nh + h) * 32u + qc_in * 2u;
             vec4 a = q4[qo4];
             vec4 b = q4[qo4 + 1u];
             packed_lo = uvec4(pack_f16x2_hw_rne(a.x, a.y), pack_f16x2_hw_rne(a.z, a.w),
@@ -122,7 +131,7 @@ void main() {
         uint tok_hi = q_blk + 32u + r0;
         uvec4 packed_hi = uvec4(0u);
         if (tok_hi < n_tok) {
-            uint qo4 = (tok_hi * nh + h) * 32u + qc_in * 2u;
+            uint qo4 = ((seg_off + tok_hi) * nh + h) * 32u + qc_in * 2u;
             vec4 a = q4[qo4];
             vec4 b = q4[qo4 + 1u];
             packed_hi = uvec4(pack_f16x2_hw_rne(a.x, a.y), pack_f16x2_hw_rne(a.z, a.w),
@@ -159,7 +168,7 @@ void main() {
         uint qp = base_pos + qt;
         q_pos[r] = qp;
         q_start[r] = (qp + 1u > pc.window) ? (qp + 1u - pc.window) : 0u;
-        sink_row[r] = (qt < n_tok) ? sinks[qt * nh + h] : 0.0;
+        sink_row[r] = (qt < n_tok) ? sinks[(seg_off + qt) * nh + h] : 0.0;
     }
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o_mat[8];
@@ -178,13 +187,17 @@ void main() {
     uint row_half = lane >> 4u;
 
     // 2. Main FlashAttention-2 KV tile loop (Bc = 32)
-    for (uint kb = k_start; kb < k_end; kb += BC) {
+    // Anchor reductions to logical positions, not the chunk's SWA start.
+    // Zero the leading padding rather than reading expired ring slots.
+    for (uint kb = k_start - k_start % BC; kb < k_end; kb += BC) {
         uint k_len = min(BC, k_end - kb);
         // Cooperative 128-bit uvec4 copy of K[32][128] and V[32][128] into LDS (ZERO unpack!)
         for (uint rr = 0u; rr < 4u; ++rr) {
             uint j = qr_in + rr * 8u;
-            if (j < k_len) {
-                uint row = (kb + j) & pc.ring_mask;
+            if (j < k_len && kb + j >= k_start) {
+                uint k_log = kb + j;
+                uint k_phys = (is_seg && k_log >= base_pos) ? (base_pos + seg_off + (k_log - base_pos)) : k_log;
+                uint row = k_phys & pc.ring_mask;
                 uint off = slot_base8 + row * kvw8 + kvh8 + qc_in;
                 sh_K[j * KV_STRIDE + qc_in] = K4[off];
                 sh_V[j * KV_STRIDE + qc_in] = V4[off];
@@ -235,7 +248,7 @@ void main() {
                         sc = sh_S[sg][r * 32u + lane] * pc.kq_scale - sink_row[r];
                         uint dist = q_pos[r] - kp;
                         if (dist < pc.extent) {
-                            uint roff4 = ((q_sg + r) * nh + h) * 4u;
+                            uint roff4 = ((seg_off + q_sg + r) * nh + h) * 4u;
                             uint boff4 = dist * 4u;
                             sc += dot(r4[roff4],      rb4[boff4])
                                 + dot(r4[roff4 + 1u], rb4[boff4 + 1u])
@@ -317,7 +330,7 @@ void main() {
         coopMatStore(o_mat[g * 2u + 1u], sh_S[sg], 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         for (uint r = 0u; r < r_lim; ++r) {
-            uint gh = (q_sg + r) * nh + h;
+            uint gh = (seg_off + q_sg + r) * nh + h;
             uint d = g * 32u + lane;
             float val = sh_S[sg][r * 32u + lane];
             if (pc.op == 1u) {

@@ -20,9 +20,11 @@ use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
+const PF_MAX_SEGS: usize = 256;
+
 struct FlStep(usize, Vec<u8>, u32, u32, bool);
 
-use crate::suffix::{suffix_enabled, SuffixDrafter};
+use crate::suffix::SuffixDrafter;
 
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
     pipes.push(p);
@@ -179,8 +181,15 @@ impl FlDenseW {
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
-                let p = pipe_kq_contig_m(gpu, self.canon, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
+                #[cfg(target_os = "macos")]
+                if self.canon == Canonical::Q4K && matches!(self.k, 1024 | 2048 | 4096) {
+                    let (p, gx) = pipe_flint_q4k(gpu, &pc, [
+                        &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out],
+                    ])?;
+                    return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1));
+                }
+                let p = pipe_kq_contig_m(gpu, self.canon, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
             }
             Canonical::F16 | Canonical::Bf16 if x_f32 != i_dummy => {
@@ -322,19 +331,6 @@ impl FlExpsW {
                 } else {
                     self.k / other.block_elems() as u32
                 };
-                let p = pipe_id_misc_m_tab(
-                    gpu,
-                    fmt,
-                    1,
-                    &keep[self.ci],
-                    &keep[self.pi],
-                    &keep[q8],
-                    &keep[sa],
-                    &keep[ids],
-                    &keep[rw],
-                    &keep[out],
-                    &keep[i_tab],
-                )?;
                 let pc = PcIdMisc {
                     n_rows: self.rows,
                     n_blocks: nb,
@@ -342,6 +338,18 @@ impl FlExpsW {
                     sa_stride: if apply_rw != 0 { self.k / 32 } else { 0 },
                     apply_rw,
                 };
+                #[cfg(target_os = "macos")]
+                if other == Canonical::Iq2Xxs && matches!(nb, 2 | 8) {
+                    let (p, gx) = pipe_flint_iq2xxs(gpu, &pc, [
+                        &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
+                        &keep[ids], &keep[rw], &keep[out], &keep[i_tab],
+                    ])?;
+                    return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, k_exp));
+                }
+                let p = pipe_id_misc_m_tab(
+                    gpu, fmt, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
+                    &keep[ids], &keep[rw], &keep[out], &keep[i_tab],
+                )?;
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), k_exp))
             }
             other => bail!("FlExpsW unsupported quant {other:?}"),
@@ -399,7 +407,9 @@ struct FlPrefill {
     bufs: Vec<Buf>,
     steps: Vec<FlPfStep>,
     n_cap: usize,
+    chunk_override: Option<usize>,
     cached_n: usize,
+    cached_seg: (u32, u32),
     cached_cmd: Option<RecordedCmd>,
     i_pf_h: usize,
     i_pf_frame: usize,
@@ -407,7 +417,8 @@ struct FlPrefill {
     n_kv: u32,
     hd: u32,
     attn_bq: u32,
-    // Burst speculative verification head (`w <= 16` -> `[w]` greedy argmax tokens in 1 WMMA pass!)
+    // One greedy argmax per verifier input, in 32-row LM-head tiles.
+    ver_cap: usize,
     ver_norm_pi: usize,
     ver_out_pi: usize,
     ver_am_pi: usize,
@@ -425,6 +436,15 @@ struct FlPrefill {
 struct FlPrefixSlot {
     tokens: Vec<u32>,
     i_swa_kv_copy: usize,
+}
+
+/// Greedy prompt-lookup statistics for the last generate_stream request.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct FlintSpecStats {
+    pub passes: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+    pub widest: usize,
 }
 
 /// Bounds every `step_batch` argument against the engine's allocation: the batched shaders index
@@ -465,6 +485,7 @@ fn check_batch_bounds(
 }
 
 pub struct FlintGpu {
+    pub last_spec: FlintSpecStats,
     pub cfg: FlintConfig,
     pub ctx: u32,
     pub kv_q8: bool,
@@ -473,10 +494,16 @@ pub struct FlintGpu {
     last_prefix_report: prefix_cache::PrefixReport,
     pipes: Vec<Pipe>,
     keep: Vec<Buf>,
+    verify_width: u32,
+    adaptive: bool,
+    verify_pipes: std::collections::HashMap<usize, Pipe>,
     steps_m1: Vec<FlStep>,
+    layer_starts: Vec<usize>,
     cmd_m1: RecordedCmd,
     cmd_out_head: RecordedCmd,
+    cmd_out_logits_m1: RecordedCmd,
     prefill: Option<FlPrefill>,
+    swa_ring_len: usize,
     i_h: usize,
     i_frame: usize,
     i_kv_swa: usize,
@@ -493,10 +520,95 @@ pub struct FlintGpu {
     next_prefix_evict: usize,
     prediction_tokens: Option<Vec<u32>>,
     shadow_views: Vec<Vec<u32>>,
+    // Must drop after every buffer importing the overlay's mapped weights.
+    _dense_sc: Option<Sidecar>,
+}
+
+// Require both a cumulative loss and a recent loss in native-token equivalents.
+fn stop_drafting(rounds: usize, total_loss: f64, recent_loss: f64) -> bool {
+    rounds >= 24 && total_loss > 4.0 && recent_loss > 2.0
+}
+
+#[test]
+fn fallback_boundary() {
+    assert!(!stop_drafting(8, 6.0, 6.0)); // one slow start
+    assert!(!stop_drafting(16, 18.0, 9.0)); // a slow prefix can precede a long match
+    assert!(!stop_drafting(24, 6.0, 0.5)); // recovering
+    assert!(!stop_drafting(24, -5.0, 6.0)); // still ahead
+    assert!(stop_drafting(24, 12.0, 6.0));
 }
 
 impl FlintGpu {
+    pub fn suffix_enabled(gpu: &Gpu) -> bool {
+        // Xe's FP16 prefill verifier diverges from Q8-activation scalar decode.
+        if cfg!(target_os = "linux") && gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
+            return std::env::var("LUNATIC_SUFFIX").as_deref() == Ok("1");
+        }
+        crate::suffix::suffix_enabled()
+    }
+
     pub fn new(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
+        Self::new_with_dense(g, cfg, sc, gpu, ctx, None)
+    }
+
+    /// Mix dense weights from a second quant of the same Flint checkpoint.
+    /// Norms, routers and routed experts always come from the base model.
+    pub fn new_with_dense(
+        g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32,
+        dense_path: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        Self::build(g, cfg, sc, gpu, ctx, dense_path, 1)
+    }
+
+    pub fn new_pair_probe(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
+        Self::new_verify_probe(g, cfg, sc, gpu, ctx, 2, false)
+    }
+
+    pub fn new_verify_probe(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32, width: u32, adaptive: bool) -> Result<Self> {
+        anyhow::ensure!(matches!(width, 2 | 4), "expected two or four verification rows");
+        anyhow::ensure!(cfg!(target_os = "linux") && gpu.coopmat.supported && gpu.coopmat.f16_m == 8
+            && cfg.n_expert_used == 6 && cfg.n_embd == 2048 && cfg.n_layer == 49
+            && std::env::var_os("FLINT_DENSE_OVERRIDE").is_none(), "batched verification requires Flint v1.1 on Xe");
+        let mut probe = Self::build(g, cfg, sc, gpu, ctx, None, width)?;
+        probe.adaptive = adaptive;
+        Ok(probe)
+    }
+
+    fn build(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32,
+        dense_path: Option<&std::path::Path>, verify_width: u32) -> Result<Self> {
+        let env_path = std::env::var_os("FLINT_DENSE_OVERRIDE").map(std::path::PathBuf::from);
+        let overlay = if let Some(path) = dense_path.or(env_path.as_deref()) {
+            let alt = Gguf::open(path).context("opening Flint dense override")?;
+            let alt_cfg = FlintConfig::from_gguf(&alt)?;
+            if alt_cfg.n_layer != cfg.n_layer || alt.vocab.tokens != g.vocab.tokens {
+                bail!("Flint dense override must match the base layer count and vocabulary");
+            }
+            // Validate before building a potentially large cache. Missing dense
+            // tensors are rejected by upload_fl_dense, never silently substituted.
+            for t in &alt.tensors {
+                if let Some(base) = g.tensors.iter().find(|x| x.name == t.name) {
+                    if base.dims != t.dims {
+                        bail!("Flint dense override: shape mismatch for {}", t.name);
+                    }
+                }
+            }
+            let cache = path.with_extension("qsc");
+            if cache == g.path.with_extension("qsc") || cache == path {
+                bail!("Flint dense override needs its own GGUF and sidecar path");
+            }
+            let align = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+            let alt_sc = match Sidecar::open(&cache) {
+                Ok(s) if !s.needs_rebuild(&alt) && s.header().align >= align => s,
+                _ => {
+                    sidecar::build(&alt, &cache, align)?;
+                    Sidecar::open(&cache)?
+                }
+            };
+            Some((alt, alt_sc))
+        } else {
+            None
+        };
+        let (dense_g, dense_sc) = overlay.as_ref().map(|(g, sc)| (g, sc)).unwrap_or((g, sc));
         let e = cfg.n_embd as usize;
         let nh = cfg.n_head as usize;
         let nkv = cfg.n_kv as usize;
@@ -528,6 +640,7 @@ impl FlintGpu {
         let i_one_f32 = upload_f32(&mut keep, gpu, &[1.0f32; 8])?;
         let i_tab = upload_u32(&mut keep, gpu, &kernels::tables_u32())?;
         let upload_fl_dense = |keep: &mut Vec<Buf>, name: &str| -> Result<FlDenseW> {
+            let (g, sc) = (dense_g, dense_sc);
             let w = FlDenseW::upload(gpu, g, sc, keep, i_dummy, name)?;
             if w.canon == Canonical::F32 {
                 // Convert rare F32 dense projections to F16 so q8-only decode slots (`w_o`, `w_down`, post-MoE layers) work natively.
@@ -581,10 +694,14 @@ impl FlintGpu {
         let w_output = upload_fl_dense(&mut keep, "output.weight")?;
 
         // Pin token_embd on host RAM (~327 MB) and immediately release GGUF/sidecar page cache!
-        let te = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("missing token_embd")?;
+        let te = dense_g.tensors.iter().find(|t| t.name == "token_embd.weight").context("missing token_embd")?;
         let emb_canon = Canonical::from_ggml(te.ty.context("unknown emb type")?).context("unmapped emb type")?;
         let emb_row_bytes = (e / emb_canon.block_elems() as usize) * emb_canon.block_bytes() as usize;
-        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+        let emb_bytes = dense_g.tensor_bytes("token_embd.weight")?.to_vec();
+        if overlay.is_some() {
+            dense_g.advise_dontneed();
+            dense_sc.advise_dontneed_all();
+        }
         g.advise_dontneed();
         sc.advise_dontneed_all();
 
@@ -616,6 +733,12 @@ impl FlintGpu {
             prefix_slots.push(FlPrefixSlot { tokens: Vec::new(), i_swa_kv_copy });
         }
 
+        // A rejected second input must not evict a live sliding-window entry.
+        let width = verify_width as usize;
+        let batched = width > 1;
+        anyhow::ensure!(!batched || pf_n_cap >= width, "insufficient SWA ring padding");
+        let alloc_f32 = |keep: &mut Vec<Buf>, gpu: &Gpu, n: usize| alloc_f32(keep, gpu, n * width);
+        let alloc_bytes = |keep: &mut Vec<Buf>, gpu: &Gpu, n: u64| alloc_bytes(keep, gpu, n * width as u64);
         // ---- Decode activation scratch (~4 MiB) ----
         let i_frame = alloc_f32(&mut keep, gpu, 4)?;
         let i_h = alloc_f32(&mut keep, gpu, e)?;
@@ -630,7 +753,8 @@ impl FlintGpu {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(8)
-            .clamp(1, 16);
+            // flint_attn.metal's partial reducer has eight entries per head.
+            .clamp(1, if cfg!(target_os = "macos") { 8 } else { 16 });
         let i_part_o = alloc_f32(&mut keep, gpu, max_sk * nh * hd)?;
         let i_part_ml = alloc_f32(&mut keep, gpu, max_sk * nh * 2)?;
         let i_attn_q8 = alloc_bytes(&mut keep, gpu, (nh * hd) as u64)?;
@@ -660,19 +784,37 @@ impl FlintGpu {
         // ---- Build static M=1 decode command buffer (~600 dispatches!) ----
         let d = &keep[i_dummy];
         let mut steps_m1: Vec<FlStep> = Vec::with_capacity(700);
+        anyhow::ensure!(!batched || max_sk <= 8, "Xe split-K reduction supports at most 8 splits");
+        let mut verify_pipes = std::collections::HashMap::new();
+        let mut dense = |w: &FlDenseW, pipes: &mut Vec<Pipe>, xf, q8, sa, out| -> Result<_> {
+            let step = w.pipe_decode(gpu, &keep, pipes, xf, q8, sa, out, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+            if batched {
+                let pipe = match w.canon {
+                    Canonical::Nvfp4 => gpu.new_pipe_sg(GEMV_NVFP4_ID_SPV,
+                        &[&keep[w.ci], &keep[w.pi], &keep[q8], &keep[sa], &keep[i_zero_id], &keep[w.i_ws], &keep[i_one_f32], &keep[out]],
+                        20, 256, &[(0, 1), (1, (w.k <= 2048) as u32), (2, 0), (3, verify_width - 1)], 32)?,
+                    Canonical::F16 if out == i_router => pipe_q4_op(gpu, Q4_OP_GEMV_BF16, verify_width, &keep[w.ci], &keep[xf], &keep[out], d, d, d)?,
+                    _ => bail!("batched verification requires NVFP4 projections and F16 routers"),
+                };
+                verify_pipes.insert(step.0, pipe);
+            }
+            Ok(step)
+        };
         // Layer 0 initial RMSNorm_Q (`pc.a1 = 1` populates `i_xn` alongside `i_xn_q8/sa` for F32/F16/BF16 QKV!)
         {
             let p = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RMSNORM_Q, kv_q8, &keep[i_h], &keep[layers[0].i_attn_norm], d, &keep[i_xn], &keep[i_xn_q8], &keep[i_xn_sa], d, d)?);
             steps_m1.push(FlStep(p, q4_op_push(FL_OP_RMSNORM_Q, e as u32, 1, 0, 0, 0, eps, 0.0), 1, 1, false));
         }
 
+        let mut layer_starts = Vec::with_capacity(n_layer);
         for (il, lyr) in layers.iter().enumerate() {
+            layer_starts.push(steps_m1.len());
             // Q, K, V in parallel (post-MoE layers only populate `i_xn_q8/sa`, so pass `i_dummy` when prev layer was MoE)
             let prev_was_moe = il > 0 && matches!(layers[il - 1].ffn, FlFfnW::Moe { .. });
             let qkv_xf32 = if !prev_was_moe { i_xn } else { i_dummy };
-            let (pq, pushq, gqx, gqy) = lyr.w_q.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_q, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-            let (pk, pushk, gkx, gky) = lyr.w_k.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_k, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-            let (pv, pushv, gvx, gvy) = lyr.w_v.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_v, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+            let (pq, pushq, gqx, gqy) = dense(&lyr.w_q, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_q)?;
+            let (pk, pushk, gkx, gky) = dense(&lyr.w_k, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_k)?;
+            let (pv, pushv, gvx, gvy) = dense(&lyr.w_v, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_v)?;
             steps_m1.push(FlStep(pq, pushq, gqx, gqy, true));
             steps_m1.push(FlStep(pk, pushk, gkx, gky, false));
             steps_m1.push(FlStep(pv, pushv, gvx, gvy, false));
@@ -707,7 +849,7 @@ impl FlintGpu {
             steps_m1.push(FlStep(p_a0, bytemuck::bytes_of(&pc_a).to_vec(), sk, nkv as u32, true));
             steps_m1.push(FlStep(p_a1, bytemuck::bytes_of(&pc_a).to_vec(), nh as u32, 1, true));
 
-            let (po, pusho, gox, goy) = lyr.w_o.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_attn_q8, i_attn_sa, i_attn_out, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+            let (po, pusho, gox, goy) = dense(&lyr.w_o, &mut pipes, i_dummy, i_attn_q8, i_attn_sa, i_attn_out)?;
             steps_m1.push(FlStep(po, pusho, gox, goy, true));
 
             // Fused residual add `h += attn_out` + FFN RMSNorm -> q8, sa (+ xn_f32 for MoE router!)
@@ -718,21 +860,21 @@ impl FlintGpu {
             let next_norm_buf = if il + 1 < n_layer { layers[il + 1].i_attn_norm } else { i_out_norm };
             match &lyr.ffn {
                 FlFfnW::Dense { w_gate, w_up, w_down } => {
-                    let (pg, pushg, ggx, ggy) = w_gate.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_ffn_gate, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-                    let (pu, pushu, gux, guy) = w_up.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_ffn_up, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    let (pg, pushg, ggx, ggy) = dense(w_gate, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_ffn_gate)?;
+                    let (pu, pushu, gux, guy) = dense(w_up, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_ffn_up)?;
                     steps_m1.push(FlStep(pg, pushg, ggx, ggy, true));
                     steps_m1.push(FlStep(pu, pushu, gux, guy, false));
                     let p_sw = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_SWIGLU_Q, kv_q8, &keep[i_ffn_gate], &keep[i_ffn_up], d, d, &keep[i_ffn_q8], &keep[i_ffn_sa], d, d)?);
                     steps_m1.push(FlStep(p_sw, q4_op_push(FL_OP_SWIGLU_Q, n_ff as u32, (n_ff / 32) as u32, 0, 0, 0, 0.0, 0.0), ((n_ff / 32) as u32).div_ceil(8), 1, true));
-                    let (pd, pushd, gdx, gdy) = w_down.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_ffn_q8, i_ffn_sa, i_attn_out, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    let (pd, pushd, gdx, gdy) = dense(w_down, &mut pipes, i_dummy, i_ffn_q8, i_ffn_sa, i_attn_out)?;
                     steps_m1.push(FlStep(pd, pushd, gdx, gdy, true));
                     let p_r2 = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RES_ADD_RMSNORM_Q, kv_q8, &keep[i_h], &keep[i_attn_out], &keep[next_norm_buf], &keep[i_xn], &keep[i_xn_q8], &keep[i_xn_sa], d, d)?);
                     steps_m1.push(FlStep(p_r2, q4_op_push(FL_OP_RES_ADD_RMSNORM_Q, e as u32, 1, 0, 0, 0, eps, 0.0), 1, 1, true));
                 }
                 FlFfnW::Moe { w_router, w_gate_exps, w_up_exps, w_down_exps, w_sh_gate, w_sh_up, w_sh_down } => {
-                    let (prt, pushrt, grtx, grty) = w_router.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_router, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-                    let (psg, pushsg, gsgx, gsgy) = w_sh_gate.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_gate, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-                    let (psu, pushsu, gsux, gsuy) = w_sh_up.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_up, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    let (prt, pushrt, grtx, grty) = dense(w_router, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_router)?;
+                    let (psg, pushsg, gsgx, gsgy) = dense(w_sh_gate, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_gate)?;
+                    let (psu, pushsu, gsux, gsuy) = dense(w_sh_up, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_up)?;
                     steps_m1.push(FlStep(prt, pushrt, grtx, grty, true));
                     steps_m1.push(FlStep(psg, pushsg, gsgx, gsgy, false));
                     steps_m1.push(FlStep(psu, pushsu, gsux, gsuy, false));
@@ -742,9 +884,12 @@ impl FlintGpu {
                     let p_shsw = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_SWIGLU_Q, kv_q8, &keep[i_sh_gate], &keep[i_sh_up], d, d, &keep[i_sh_q8], &keep[i_sh_sa], d, d)?);
                     steps_m1.push(FlStep(p_shsw, q4_op_push(FL_OP_SWIGLU_Q, n_ff_sh as u32, (n_ff_sh / 32) as u32, 0, 0, 0, 0.0, 0.0), ((n_ff_sh / 32) as u32).div_ceil(8), 1, false));
 
-                    let (peg, pusheg, gegx, gegy) = w_gate_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_gate, 0, k_exp as u32, i_tab)?;
-                    let (peu, pusheu, geux, geuy) = w_up_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_up, 0, k_exp as u32, i_tab)?;
-                    let (psd, pushsd, gsdx, gsdy) = w_sh_down.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_sh_q8, i_sh_sa, i_sh_down, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    anyhow::ensure!(!batched || [w_gate_exps, w_up_exps, w_down_exps].iter().all(|w| w.canon == Canonical::Nvfp4)
+                        && n_ff_exp == 512, "batched verification requires Flint NVFP4 experts");
+                    let gate_mode = if batched { 2 } else { 0 };
+                    let (peg, pusheg, gegx, gegy) = w_gate_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_gate, gate_mode, k_exp as u32, i_tab)?;
+                    let (peu, pusheu, geux, geuy) = w_up_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_up, gate_mode, k_exp as u32, i_tab)?;
+                    let (psd, pushsd, gsdx, gsdy) = dense(w_sh_down, &mut pipes, i_dummy, i_sh_q8, i_sh_sa, i_sh_down)?;
                     steps_m1.push(FlStep(peg, pusheg, gegx, gegy, true));
                     steps_m1.push(FlStep(peu, pusheu, geux, geuy, false));
                     steps_m1.push(FlStep(psd, pushsd, gsdx, gsdy, false));
@@ -762,7 +907,7 @@ impl FlintGpu {
         }
 
         // LM head (`output.weight`) + 2-stage argmax (note: final layer already computed `output_norm -> i_xn_q8, i_xn_sa`!)
-        let (plm, pushlm, glmx, glmy) = w_output.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_logits, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+        let (plm, pushlm, glmx, glmy) = dense(&w_output, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_logits)?;
         let p_am1 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_SOFTCAP_ARGMAX, &keep[i_logits], &keep[i_am_vals], d, &keep[i_am_idxs], d, d)?);
         let p_am2 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_ARGMAX_REDUCE, &keep[i_am_vals], d, d, &keep[i_am_idxs], &keep[i_argmax], d)?);
         let push_am1 = ink_op_push(OP_SOFTCAP_ARGMAX, vocab as u32, 0, vocab as u32, 0, 0, 0.0, 0.0);
@@ -778,15 +923,19 @@ impl FlintGpu {
         let cmd_m1 = record_fl(&steps_m1, &pipes)?;
 
         // Standalone output head after batched prefill (`RMSNorm(h, output_norm) -> output.weight -> argmax`)
-        let cmd_out_head = {
+        let (cmd_out_head, cmd_out_logits_m1) = {
             let p_on = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RMSNORM_Q, kv_q8, &keep[i_h], &keep[i_out_norm], d, &keep[i_xn], &keep[i_xn_q8], &keep[i_xn_sa], d, d)?);
             let oh = vec![
                 FlStep(p_on, q4_op_push(FL_OP_RMSNORM_Q, e as u32, 0, 0, 0, 0, eps, 0.0), 1, 1, false),
-                FlStep(plm, pushlm, glmx, glmy, true),
+                FlStep(plm, pushlm.clone(), glmx, glmy, true),
                 FlStep(p_am1, push_am1, 64, 1, true),
                 FlStep(p_am2, push_am2, 1, 1, true),
             ];
-            record_fl(&oh, &pipes)?
+            let oh_logits = vec![
+                FlStep(p_on, q4_op_push(FL_OP_RMSNORM_Q, e as u32, 0, 0, 0, 0, eps, 0.0), 1, 1, false),
+                FlStep(plm, pushlm, glmx, glmy, true),
+            ];
+            (record_fl(&oh, &pipes)?, record_fl(&oh_logits, &pipes)?)
         };
 
         // ---- Build XMX CoopMat Prefill Engine (`PF_CHUNK = 2048` when ctx <= 65K, `1024` at 128K!) ----
@@ -796,6 +945,16 @@ impl FlintGpu {
             None
         };
 
+        // Flint dispatches all layers in one submission. Metal GPU addresses
+        // outside the residency set can silently read as zeros, including the head.
+        #[cfg(target_os = "macos")]
+        {
+            let missing = gpu.nonresident_import_bytes();
+            if missing != 0 {
+                bail!("Flint: {} MiB of imports outside Metal residency; reduce --ctx or slots, remove LUNATIC_GPU_WS_MB, or use a smaller quant", missing.div_ceil(1 << 20));
+            }
+        }
+
         Ok(Self {
             cfg: cfg.clone(),
             ctx: ctx_aligned,
@@ -803,12 +962,19 @@ impl FlintGpu {
             last_prefix_hit: 0,
             prompt_hints: prefix_cache::PromptHints::default(),
             last_prefix_report: prefix_cache::PrefixReport::default(),
+            last_spec: FlintSpecStats::default(),
             pipes,
             keep,
+            verify_width,
+            adaptive: false,
+            verify_pipes,
             steps_m1,
+            layer_starts,
             cmd_m1,
             cmd_out_head,
+            cmd_out_logits_m1,
             prefill,
+            swa_ring_len,
             i_h,
             i_frame,
             i_kv_swa,
@@ -825,6 +991,7 @@ impl FlintGpu {
             next_prefix_evict: 0,
             prediction_tokens: None,
             shadow_views: Vec::new(),
+            _dense_sc: overlay.map(|(_, sc)| sc),
         })
     }
 
@@ -862,7 +1029,7 @@ impl FlintGpu {
 
         let mut bufs: Vec<Buf> = Vec::new();
         let mut pipes: Vec<Pipe> = Vec::new();
-        let i_pf_frame = alloc_f32(&mut bufs, gpu, 36)?; // [pos0, sl0, ..., pos15, sl15, n_swa_layers, n_glob_layers]
+        let i_pf_frame = alloc_f32(&mut bufs, gpu, (8 + n_cap + PF_MAX_SEGS * 4).max(36))?;
         let batch_sk = 4u32;
         let i_b_part_o = alloc_f32(&mut bufs, gpu, 16 * batch_sk as usize * nh * hd)?;
         let i_b_part_ml = alloc_f32(&mut bufs, gpu, 16 * batch_sk as usize * nh * 2)?;
@@ -873,8 +1040,13 @@ impl FlintGpu {
         let i_pf_v = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(n_ff_sh))?;
         let i_pf_sub = alloc_f32(&mut bufs, gpu, n_cap * e)?; // attn_out / dense_down / sh_down
         // Unioned scratch:
-        // big0: dense gate [n_cap, 6144] f32 | exp_down_f16 [n_cap*6, 2048] f16
-        let i_big0 = alloc_f32(&mut bufs, gpu, (n_cap * n_ff).max(n_cap * k_exp * e / 2))?;
+        // The last FFN finishes before the verification head. Reuse its scratch
+        // rather than pinning a separate [window, vocab] logits allocation.
+        let ver_cap = std::env::var("FLINT_SPEC_WINDOW").ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(32).clamp(32, 256).min(n_cap);
+        let ffn_words = (n_cap * n_ff).max(n_cap * k_exp * e / 2);
+        let i_big0 = alloc_f32(&mut bufs, gpu, ffn_words.max(ver_cap * vocab))?;
         // big1: dense up [n_cap, 6144] f32 | moe_gate_f16 [n_cap*6, 512] f16
         let i_big1 = alloc_f32(&mut bufs, gpu, (n_cap * n_ff).max(n_cap * k_exp * n_ff_exp / 2))?;
         // med0: attn_f16 [n_cap, 4096] f16 | dense_mid_f16 [n_cap, 6144] f16 | moe_mid_f16 [n_cap*6, 512] f16
@@ -1013,9 +1185,9 @@ impl FlintGpu {
         let p_cp = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_COPY_LAST, kv_q8, &bufs[i_pf_h], &keep[i_h_m1], d, d, d, d, d, d)?);
         steps.push(FlPfStep::CopyLast { pi: p_cp, n_embd: e as u32, bar: true });
 
-        // Burst speculative verification head (`w <= 32` -> final RMSNorm_F16 + XMX/WMMA lm_head + multi-row argmax)
-        let i_ver_logits = alloc_f32(&mut bufs, gpu, 32 * vocab)?;
-        let i_ver_argmax = alloc_f32(&mut bufs, gpu, 32)?;
+        // Burst verification head: final RMSNorm_F16 + tiled LM head + multi-row argmax.
+        let i_ver_logits = i_big0;
+        let i_ver_argmax = alloc_f32(&mut bufs, gpu, ver_cap)?;
         let ver_norm_pi = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RMSNORM_F16, kv_q8, &bufs[i_pf_h], &keep[i_out_norm], &bufs[i_pf_xn_f16], d, d, d, d, d)?);
         let ver_out_ws = if w_out.canon == Canonical::Nvfp4 { &keep[w_out.i_ws] } else { &keep[i_tab] };
         let ver_out_pi = push_pipe(&mut pipes, pipe_q4_mm_acc(gpu, w_out.mm_fmt()?, true, 0, 128, 32, false, &keep[w_out.ci], &keep[w_out.pi], &bufs[i_pf_xn_f16], &bufs[i_ver_logits], ver_out_ws, d)?);
@@ -1033,7 +1205,9 @@ impl FlintGpu {
             bufs,
             steps,
             n_cap,
+            chunk_override: None,
             cached_n: 0,
+            cached_seg: (0, 0),
             cached_cmd: None,
             i_pf_h,
             i_pf_frame,
@@ -1041,6 +1215,7 @@ impl FlintGpu {
             n_kv: nkv as u32,
             hd: hd as u32,
             attn_bq,
+            ver_cap,
             ver_norm_pi,
             ver_out_pi,
             ver_am_pi,
@@ -1148,11 +1323,15 @@ impl FlintGpu {
 
     /// Restore longest matching prefix `< prompt.len()` (~0.2 ms), or cold-reset. Returns matched length `L`.
     pub fn restore_prefix_or_reset(&mut self, gpu: &Gpu, prompt: &[u32]) -> Result<usize> {
+        self.restore_prefix_or_reset_ex(gpu, prompt, false)
+    }
+
+    pub fn restore_prefix_or_reset_ex(&mut self, gpu: &Gpu, prompt: &[u32], allow_exact_state_only: bool) -> Result<usize> {
         let mut best: Option<(usize, usize)> = None;
         let mut had_kv_evicted = false;
         for (si, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
-            if l == 0 || l >= prompt.len() { continue; }
+            if l == 0 || if allow_exact_state_only { l > prompt.len() } else { l >= prompt.len() } { continue; }
             if prompt[..l] != ps.tokens[..l] { continue; }
             if self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..l] {
                 had_kv_evicted = true;
@@ -1185,6 +1364,10 @@ impl FlintGpu {
     }
 
     pub fn step(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<(u32, f64)> {
+        self.step_cmd(gpu, tok, pos, None)
+    }
+
+    fn step_cmd(&mut self, gpu: &Gpu, tok: u32, pos: u32, tapped: Option<&RecordedCmd>) -> Result<(u32, f64)> {
         if pos >= self.ctx {
             bail!("pos {pos} exceeds ctx {}", self.ctx);
         }
@@ -1193,7 +1376,7 @@ impl FlintGpu {
         gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&emb))?;
         let frame = [pos, 0u32, 0u32, 1u32];
         gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&frame))?;
-        let secs = gpu.submit_recorded(&self.cmd_m1)?;
+        let secs = gpu.submit_recorded(tapped.unwrap_or(&self.cmd_m1))?;
         let mut out_tok = [0u32; 1];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut out_tok))?;
         if self.tok_hist.len() <= pos as usize {
@@ -1204,8 +1387,190 @@ impl FlintGpu {
         Ok((out_tok[0], secs))
     }
 
+    /// Measure neural proposals against the exact scalar target, not the FP16 prefill verifier.
+    pub fn benchmark_dflash(&mut self, gpu: &Gpu, g: &Gguf, sc: &Sidecar, path: &std::path::Path, prompt: &[u32], n: usize) -> Result<()> {
+        use std::time::Instant;
+        anyhow::ensure!(self.cfg.n_layer == 49 && self.cfg.n_embd == 2048 && self.cfg.vocab_size == 150144,
+            "expected Flint v1.1 target");
+        anyhow::ensure!(!prompt.is_empty() && n >= 2 && prompt.len().saturating_add(n) <= self.ctx as usize,
+            "DFlash2 requires a prompt and at least two output tokens fitting the context");
+        let mut draft = crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu::open(path, g, sc, gpu, 8)?;
+        let h = &self.keep[self.i_h];
+        let pack = pipe_q4_op(gpu, Q4_OP_PACK_TAP_F16, 1, h, draft.taps_buf(), h, h, h, h)?;
+        let e = self.cfg.n_embd;
+        let layers = &draft.cfg.target_layers;
+        let pushes: Vec<_> = (0..layers.len() as u32).map(|i| {
+            q4_op_push(Q4_OP_PACK_TAP_F16, e, layers.len() as u32 * e, i * e, 0, 0, 0.0, 0.0)
+        }).collect();
+        let record = |width: u32| -> Result<RecordedCmd> {
+            let mut items = Vec::new();
+            for (idx, FlStep(pi, push, x, y, bar)) in self.steps_m1.iter().enumerate() {
+                // GGUF lists layer inputs (6 = residual after zero-based layer 5).
+                if let Some(i) = layers.iter().position(|&l| self.layer_starts[l] == idx) {
+                    items.push(Item::Dispatch2(&pack, &pushes[i], e.div_ceil(512), width, true));
+                }
+                // Dense projections share weights. All other steps index tokens along Y.
+                let dense = self.verify_pipes.get(pi).filter(|_| width > 1);
+                let gy = if dense.is_some() { *y } else { *y * width };
+                items.push(Item::Dispatch2(dense.unwrap_or(&self.pipes[*pi]), push, *x, gy, *bar));
+            }
+            Ok(gpu.record_items(&items)?)
+        };
+        let tapped = record(1)?;
+        let batch = self.verify_width as usize;
+        let verify = if batch == 1 { None } else { Some(record(self.verify_width)?) };
+        self.reset_state();
+        let mut next = 0;
+        for (pos, &tok) in prompt.iter().enumerate() {
+            next = self.step(gpu, tok, pos as u32)?.0;
+        }
+        let mut reference = vec![next];
+        let start = Instant::now();
+        for pos in prompt.len()..prompt.len() + n - 1 {
+            next = self.step(gpu, next, pos as u32)?.0;
+            reference.push(next);
+        }
+        let scalar_s = start.elapsed().as_secs_f64();
+        let continuation_pos = (prompt.len() + n - 1) as u32;
+        let continuation = self.step_logits(gpu, next, continuation_pos)?.1;
+        self.reset_state();
+        draft.reset_state(gpu)?;
+        draft.observe_tokens(gpu, sc, prompt)?;
+        // Calibrate from prompt steps, never from the reference continuation.
+        let mut costs = [0.0; 8];
+        for (pos, &tok) in prompt.iter().enumerate() {
+            (next, costs[pos % 8]) = self.step_cmd(gpu, tok, pos as u32, Some(&tapped))?;
+            draft.commit_staged_taps(gpu, 1, pos as u32)?;
+        }
+        anyhow::ensure!(next == reference[0], "tapped prompt diverged");
+        let mut emb = vec![0.0; e as usize];
+        let mut embeddings = vec![0.0; batch * e as usize];
+        let mut verify_secs = 0.0;
+        let mut batches = 0;
+        let mut block = Vec::new();
+        let mut emitted = 1;
+        let mut stats = FlintSpecStats::default();
+        let samples = &mut costs[..prompt.len().min(8)];
+        samples.sort_by(f64::total_cmp);
+        let native_step = samples[samples.len() / 2];
+        let mut native_tail = 0;
+        let mut draft_s = 0.0;
+        let start = Instant::now();
+        let mut previous_loss = 0.0;
+        while emitted < n {
+            let begin = Instant::now();
+            self.embed_token(next, &mut emb);
+            let pos = (prompt.len() + emitted - 1) as u32;
+            draft.propose_block(gpu, next, &emb, pos, &mut block)?;
+            draft_s += begin.elapsed().as_secs_f64();
+            stats.passes += 1;
+            let width = block.len().min(n - emitted);
+            stats.drafted += width.saturating_sub(1);
+            let mut i = 0;
+            while i < width {
+                let p = pos + i as u32;
+                let mut pred = [0u32; 4];
+                let count = if let Some(cmd) = verify.as_ref().filter(|_| i + batch <= width) {
+                    for (&tok, row) in block[i..i + batch].iter().zip(embeddings.chunks_mut(e as usize)) {
+                        self.embed_token(tok, row);
+                    }
+                    gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&embeddings))?;
+                    gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&[p, 0, 0, self.verify_width]))?;
+                    verify_secs += gpu.submit_recorded(cmd)?;
+                    batches += 1;
+                    gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred[..batch]))?;
+                    batch
+                } else {
+                    pred[0] = self.step_cmd(gpu, next, p, Some(&tapped))?.0;
+                    1
+                };
+                // Causal steps overwrite rejected KV rows before reading them. Commit only consumed taps.
+                let mut used = 0;
+                let mut rejected = false;
+                for &token in &pred[..count] {
+                    anyhow::ensure!(token == reference[emitted], "verification mismatch at {emitted}: got {token}, expected {}", reference[emitted]);
+                    next = token;
+                    emitted += 1;
+                    used += 1;
+                    if i + used == width { break; }
+                    if token != block[i + used] { rejected = true; break; }
+                    stats.accepted += 1;
+                }
+                let begin = Instant::now();
+                draft.commit_staged_taps(gpu, used, p)?;
+                draft.observe_tokens(gpu, sc, &block[i..i + used])?;
+                draft_s += begin.elapsed().as_secs_f64();
+                i += used;
+                if rejected { break; }
+            }
+            if self.adaptive && stats.passes % 8 == 0 {
+                let loss = start.elapsed().as_secs_f64() / native_step - (emitted - 1) as f64;
+                if stop_drafting(stats.passes, loss, loss - previous_loss) {
+                    native_tail = n - emitted;
+                    while emitted < n {
+                        let p = (prompt.len() + emitted - 1) as u32;
+                        next = self.step(gpu, next, p)?.0;
+                        anyhow::ensure!(next == reference[emitted], "native fallback mismatch at {emitted}");
+                        emitted += 1;
+                    }
+                }
+                previous_loss = loss;
+            }
+        }
+        let wall = start.elapsed().as_secs_f64();
+        if self.adaptive { println!("native_tail={native_tail} prompt_step={:.2} ms", native_step * 1000.0); }
+        // Compare all next-step logits outside the timer to catch stale or rejected KV rows.
+        let resumed = self.step_logits(gpu, next, continuation_pos)?.1;
+        anyhow::ensure!(resumed == continuation, "continuation logits differ after verification");
+        let mode = match batch { 4 => "Q8 four", 2 => "Q8 pair", _ => "scalar verification" };
+        println!("Flint DFlash2 {mode}: exact={emitted}/{n} rounds={} accepted={}/{} scalar={:.2} t/s wall={:.2} t/s draft+commit={:.2} ms/round",
+            stats.passes, stats.accepted, stats.drafted, (n-1) as f64 / scalar_s, (n-1) as f64 / wall, 1000.0 * draft_s / stats.passes as f64);
+        if verify.is_some() {
+            let unit = if batch == 4 { "quad" } else { "pair" };
+            println!("Q8 {unit}s={batches} continuation=exact GPU={:.2} ms/{unit}", verify_secs * 1000.0 / batches.max(1) as f64);
+            self.reset_state();
+            return Ok(());
+        }
+        // Isolate the existing batched verifier with perfect proposals. Never emit its predictions.
+        if self.prefill.is_some() && n > 8 {
+            self.reset_state();
+            for (pos, &tok) in prompt.iter().enumerate() { self.step(gpu, tok, pos as u32)?; }
+            let mut matches = 0;
+            let mut seconds = 0.0;
+            let rounds = (n - 1) / 8;
+            for i in 0..rounds {
+                let j = i * 8;
+                let (pred, secs) = self.verify_burst(gpu, &reference[j..j + 8], (prompt.len() + j) as u32)?;
+                matches += pred.iter().zip(&reference[j + 1..]).filter(|(a, b)| a == b).count();
+                seconds += secs;
+            }
+            println!("FP16 verifier diagnostic (teacher-forced): matches={matches}/{} GPU={:.2} ms/block",
+                rounds * 8, seconds * 1000.0 / rounds as f64);
+            self.reset_state();
+        }
+        Ok(())
+    }
+
+    /// `M = 1` step returning `(predicted_next_token, logits[..vocab_size], gpu_secs)` for PPL/NLL.
+    pub fn step_logits(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<(u32, Vec<f32>, f64)> {
+        let (pred, secs) = self.step(gpu, tok, pos)?;
+        let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
+        gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+        Ok((pred, logits, secs))
+    }
+
+    pub fn set_prefill_chunk_cap(&mut self, cap: Option<usize>) {
+        if let Some(pf) = self.prefill.as_mut() {
+            pf.chunk_override = cap.filter(|&c| c > 0);
+        }
+    }
+
     /// Batched XMX Cooperative Matrix prefill returning `(predicted_next_token, gpu_secs)`.
     pub fn prefill_fast(&mut self, gpu: &Gpu, prompt: &[u32]) -> Result<(u32, f64)> {
+        self.prefill_fast_ex(gpu, prompt, true)
+    }
+
+    pub fn prefill_fast_ex(&mut self, gpu: &Gpu, prompt: &[u32], run_out_head: bool) -> Result<(u32, f64)> {
         if prompt.is_empty() {
             bail!("empty prompt");
         }
@@ -1214,9 +1579,14 @@ impl FlintGpu {
         if pos + prompt.len() > self.ctx as usize {
             bail!("prompt len {} at pos {pos} exceeds ctx {}", prompt.len(), self.ctx);
         }
-        let chunk_cap = self.prefill.as_ref().map(|p| p.n_cap).unwrap_or(1024);
+        let chunk_cap = self.prefill.as_ref().map(|p| p.chunk_override.unwrap_or(p.n_cap).min(p.n_cap)).unwrap_or(1024);
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
+        // Reuse expert weights across the full allocated tile on Metal. Keep
+        // Vulkan submissions short for Linux DRM watchdogs. Zero cannot advance.
+        let default_cap = if cfg!(target_os = "macos") { chunk_cap } else { 512 };
+        let env_cap = std::env::var("FLINT_PF_CHUNK").ok()
+            .and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(default_cap);
 
         while off < prompt.len() {
             cancel::check()?;
@@ -1231,15 +1601,7 @@ impl FlintGpu {
                 }
                 continue;
             }
-            // Keep every single Vulkan submit well below the Linux DRM/AMDGPU job timeout (~2s)!
-            // FLINT_PF_CHUNK=0 would zero safe_cap/chunk_n and spin this loop forever holding the
-            // engine mutex, so a non-positive value is rejected like an unparseable one.
-            let env_cap: usize = std::env::var("FLINT_PF_CHUNK")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(512);
-            let safe_cap = if pos >= 49152 { 512 } else if pos >= 16384 { env_cap.min(1024) } else { env_cap.min(chunk_cap) };
+            let safe_cap = if pos >= 49152 { env_cap.min(512) } else if pos >= 16384 { env_cap.min(1024) } else { env_cap };
             let chunk_n = rem.min(chunk_cap).min(safe_cap).max(1);
             let slice = &prompt[off..off + chunk_n];
             let mut h_in = vec![0.0f32; chunk_n * e];
@@ -1249,7 +1611,7 @@ impl FlintGpu {
             {
                 let pf = self.prefill.as_mut().unwrap();
                 gpu.write_buf(&pf.bufs[pf.i_pf_h], bytemuck::cast_slice(&h_in))?;
-                let frame = [pos as u32, 0u32, 0u32, chunk_n as u32];
+                let frame = [pos as u32, 0u32, 0u32, chunk_n as u32, 0u32, 0u32, 0u32, 0u32];
                 gpu.write_buf(&pf.bufs[pf.i_pf_frame], bytemuck::cast_slice(&frame))?;
                 total_gpu_secs += pf.run_chunk(gpu, chunk_n)?;
             }
@@ -1259,6 +1621,9 @@ impl FlintGpu {
             off += chunk_n;
         }
 
+        if !run_out_head {
+            return Ok((0, total_gpu_secs));
+        }
         total_gpu_secs += gpu.submit_recorded(&self.cmd_out_head)?;
         let mut pred = [0u32; 1];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred))?;
@@ -1270,12 +1635,12 @@ impl FlintGpu {
         if prefix.len() < 16 {
             return Ok(0);
         }
-        let hit = self.restore_prefix_or_reset(gpu, prefix)?;
+        let hit = self.restore_prefix_or_reset_ex(gpu, prefix, true)?;
         let suffix = &prefix[hit..];
         if !suffix.is_empty() {
             let pos0 = self.tok_hist.len() as u32;
             if self.prefill.is_some() && suffix.len() >= 8 && std::env::var("FLINT_NO_PREFILL").is_err() {
-                let _ = self.prefill_fast(gpu, suffix)?;
+                let _ = self.prefill_fast_ex(gpu, suffix, false)?;
             } else {
                 for (i, &tok) in suffix.iter().enumerate() {
                     let _ = self.step(gpu, tok, pos0 + i as u32)?;
@@ -1292,11 +1657,11 @@ impl FlintGpu {
         if ids.is_empty() {
             bail!("empty prompt");
         }
-        let hit = self.restore_prefix_or_reset(gpu, ids)?;
+        let hit = self.restore_prefix_or_reset_ex(gpu, ids, false)?;
         let suffix = &ids[hit..];
         let pos0 = self.tok_hist.len() as u32;
         if self.prefill.is_some() && suffix.len() >= 8 && std::env::var("FLINT_NO_PREFILL").is_err() {
-            let _ = self.prefill_fast(gpu, suffix)?;
+            let _ = self.prefill_fast_ex(gpu, suffix, true)?;
         } else {
             for (i, &tok) in suffix.iter().enumerate() {
                 let _ = self.step(gpu, tok, pos0 + i as u32)?;
@@ -1305,6 +1670,171 @@ impl FlintGpu {
         let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
         gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
         Ok((logits, hit))
+    }
+
+    /// Evaluate all `suffixes` sharing `prefix` in packed segmented GPU prefill sub-batches.
+    /// Each sub-batch computes logits without mutating prefix SWA checkpoints or prefix global KV `[0..prefix.len())`.
+    pub fn eval_logits_batch(&mut self, gpu: &Gpu, prefix: &[u32], suffixes: &[&[u32]]) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if suffixes.iter().any(|s| s.is_empty()) {
+            bail!("empty suffix in eval_logits_batch");
+        }
+        if prefix.is_empty() || self.prefill.is_none() || std::env::var("FLINT_NO_PREFILL").is_ok() {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_hit = 0usize;
+            for suf in suffixes {
+                let mut ids = Vec::with_capacity(prefix.len() + suf.len());
+                ids.extend_from_slice(prefix);
+                ids.extend_from_slice(suf);
+                let (logits, h) = self.eval_logits(gpu, &ids)?;
+                total_hit += h;
+                out.push(logits);
+            }
+            return Ok((out, total_hit));
+        }
+
+        let pos0 = prefix.len();
+        if pos0 >= self.ctx as usize || suffixes.iter().any(|s| pos0 + s.len() > self.ctx as usize) {
+            bail!("prompt exceeds ctx {}", self.ctx);
+        }
+        let e = self.cfg.n_embd as usize;
+        let vocab = self.cfg.vocab_size as usize;
+        let chunk_cap = self.prefill.as_ref().map(|p| p.chunk_override.unwrap_or(p.n_cap).min(p.n_cap)).unwrap_or(1024);
+        let default_cap = if cfg!(target_os = "macos") { chunk_cap } else { 512 };
+        let env_cap = std::env::var("FLINT_PF_CHUNK").ok()
+            .and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(default_cap);
+        let safe_cap = if pos0 >= 49152 { env_cap.min(512) } else if pos0 >= 16384 { env_cap.min(1024) } else { env_cap };
+        let swa_free = self.swa_ring_len.saturating_sub(self.cfg.n_swa as usize);
+        // Keep `use_bn64 == false` (< 384) and SWA suffix write span within `swa_ring_len - n_swa` so prefix SWA slots never wrap.
+        let eff_chunk_cap = chunk_cap.min(safe_cap).min(swa_free).min(383).min(self.ctx as usize - pos0);
+
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut cur_sub: Vec<usize> = Vec::new();
+        let mut cur_toks = 0usize;
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut seq_indices: Vec<usize> = Vec::new();
+        for (i, suf) in suffixes.iter().enumerate() {
+            if eff_chunk_cap == 0 || suf.len() > eff_chunk_cap {
+                seq_indices.push(i);
+                continue;
+            }
+            if !cur_sub.is_empty() && (cur_toks + suf.len() > eff_chunk_cap || cur_sub.len() >= PF_MAX_SEGS) {
+                batches.push(std::mem::take(&mut cur_sub));
+                cur_toks = 0;
+            }
+            cur_toks += suf.len();
+            cur_sub.push(i);
+        }
+        if !cur_sub.is_empty() {
+            batches.push(cur_sub);
+        }
+
+        let multi_batches: Vec<Vec<usize>> = batches
+            .into_iter()
+            .filter_map(|b| {
+                let sub_n: usize = b.iter().map(|&qi| suffixes[qi].len()).sum();
+                if b.len() == 1 || sub_n < 8 {
+                    seq_indices.extend(b);
+                    None
+                } else {
+                    Some(b)
+                }
+            })
+            .collect();
+
+        let mut total_cached = 0usize;
+        if !multi_batches.is_empty() {
+            // Prime/restore prefix ONCE before running all segmented sub-batches so even `< 16`-token
+            // prefixes (which skip checkpoint storage) do not cold-reset between sub-batches.
+            if self.tok_hist.as_slice() != prefix || self.gpu_kv_tokens.as_slice() != prefix {
+                let hit = self.restore_prefix_or_reset_ex(gpu, prefix, true)?;
+                if hit < pos0 {
+                    let p_suf = &prefix[hit..];
+                    let p0 = self.tok_hist.len() as u32;
+                    if p_suf.len() >= 8 {
+                        let _ = self.prefill_fast_ex(gpu, p_suf, false)?;
+                    } else {
+                        for (i, &tok) in p_suf.iter().enumerate() {
+                            let _ = self.step(gpu, tok, p0 + i as u32)?;
+                        }
+                    }
+                    let _ = self.save_prefix_ckpt(gpu);
+                }
+            }
+            for batch in multi_batches {
+                let sub_n: usize = batch.iter().map(|&qi| suffixes[qi].len()).sum();
+
+            let n_segs = batch.len() as u32;
+            let mut h_in = vec![0.0f32; sub_n * e];
+            let mut frame = vec![0u32; 8 + sub_n + batch.len() * 4];
+            frame[0] = pos0 as u32;
+            frame[3] = (sub_n as u32) | 0x4000_0000u32;
+            frame[5] = n_segs;
+            frame[6] = (8 + sub_n) as u32;
+
+            let mut cur_off = 0usize;
+            let mut max_seg_len = 0u32;
+            let mut seg_last_tok = Vec::with_capacity(batch.len());
+            for (si, &qi) in batch.iter().enumerate() {
+                let suf = suffixes[qi];
+                for (ti, &tok) in suf.iter().enumerate() {
+                    let g_tok = cur_off + ti;
+                    self.embed_token(tok, &mut h_in[g_tok * e..(g_tok + 1) * e]);
+                    frame[8 + g_tok] = (pos0 + ti) as u32;
+                }
+                let stab = 8 + sub_n + si * 4;
+                frame[stab] = cur_off as u32;
+                frame[stab + 1] = suf.len() as u32;
+                max_seg_len = max_seg_len.max(suf.len() as u32);
+                seg_last_tok.push((qi, cur_off + suf.len() - 1));
+                cur_off += suf.len();
+            }
+
+            {
+                let pf = self.prefill.as_mut().unwrap();
+                gpu.write_buf(&pf.bufs[pf.i_pf_h], bytemuck::cast_slice(&h_in))?;
+                gpu.write_buf(&pf.bufs[pf.i_pf_frame], bytemuck::cast_slice(&frame))?;
+                let _ = pf.run_chunk_segmented(gpu, sub_n, n_segs, max_seg_len)?;
+            }
+
+            for (qi, last_tok) in seg_last_tok {
+                let pf = self.prefill.as_ref().unwrap();
+                gpu.run_items(
+                    &[Item::Copy(
+                        &pf.bufs[pf.i_pf_h],
+                        (last_tok * e * 4) as u64,
+                        &self.keep[self.i_h],
+                        0,
+                        (e * 4) as u64,
+                    )],
+                    1,
+                )?;
+                let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
+                let mut logits = vec![0.0f32; vocab];
+                gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+                results[qi] = Some(logits);
+                total_cached += pos0;
+            }
+
+            // Suffixes wrote packed scratch tokens at `[pos0..pos0+sub_n)`, leaving `[0..pos0)` intact.
+            self.tok_hist.truncate(pos0);
+            self.gpu_kv_tokens.truncate(pos0);
+            }
+        }
+
+        for qi in seq_indices {
+            let suf = suffixes[qi];
+            let mut ids = Vec::with_capacity(prefix.len() + suf.len());
+            ids.extend_from_slice(prefix);
+            ids.extend_from_slice(suf);
+            let (logits, h) = self.eval_logits(gpu, &ids)?;
+            total_cached += h;
+            results[qi] = Some(logits);
+        }
+
+        Ok((results.into_iter().map(|r| r.unwrap()).collect(), total_cached))
     }
 
     /// Attach optional OpenAI `"prediction"` tokens (`BurstEdit`) for the next `generate_stream` call.
@@ -1358,24 +1888,33 @@ impl FlintGpu {
 
         let mut dec_gpu_secs = 0.0f64;
         let mut emitted = 0usize;
-        let use_pld = greedy && self.prefill.is_some() && suffix_enabled();
+        self.last_spec = FlintSpecStats::default();
+        let use_pld = greedy && self.prefill.is_some() && Self::suffix_enabled(gpu);
         if use_pld {
             let mut suffix = SuffixDrafter::new(&self.tok_hist)
                 .with_prediction(pred_tokens.as_deref())
                 .with_shadow_views(&shadow_views);
+            let cap = self.prefill.as_ref().unwrap().ver_cap;
+            // A Metal MoE pass costs several scalar steps even for tiny drafts.
+            // Probe prompt matches before going wide. Explicit predictions are
+            // already a strong hint; back off either source on a bad guess.
+            let wide = cap > 32;
+            let min_width = if wide { 32 } else { 5 };
+            let mut window = if pred_tokens.is_some() { cap } else { cap.min(64) };
+            let mut retry_at = 0;
             let mut cur_tok = next_tok;
             while emitted < max_new {
                 emitted += 1;
                 if !sink(cur_tok) || emitted >= max_new || pos >= self.ctx {
                     break;
                 }
-                let rem_budget = (max_new - emitted).min((self.ctx - pos) as usize).min(32);
-                let (burst, confident) = if rem_budget >= 5 {
-                    suffix.propose(cur_tok, rem_budget)
+                let rem_budget = (max_new - emitted).min((self.ctx - pos) as usize).min(window);
+                let (burst, confident) = if rem_budget >= min_width && emitted >= retry_at {
+                    suffix.propose_with_min_match(cur_tok, rem_budget, if wide { 16 } else { 8 })
                 } else {
                     (Vec::new(), false)
                 };
-                if confident && burst.len() >= 5 {
+                if confident && burst.len() >= min_width {
                     let prop_w = burst.len();
                     let (ver_toks, secs) = self.verify_burst(gpu, &burst, pos)?;
                     dec_gpu_secs += secs;
@@ -1385,8 +1924,23 @@ impl FlintGpu {
                     }
                     let bonus = ver_toks[n_acc];
                     suffix.on_verified(n_acc, bonus);
+                    if wide {
+                        if n_acc < 12 {
+                            retry_at = emitted + n_acc + 16;
+                            window = 32;
+                        } else if n_acc + 1 == prop_w {
+                            window = cap;
+                        } else {
+                            window = cap.min(64);
+                        }
+                    }
+                    self.last_spec.passes += 1;
+                    self.last_spec.drafted += prop_w - 1;
+                    self.last_spec.widest = self.last_spec.widest.max(prop_w);
+                    let start = pos as usize;
                     let mut stopped = false;
                     for &t in &burst[1..=n_acc] {
+                        self.last_spec.accepted += 1;
                         suffix.push(cur_tok);
                         pos += 1;
                         cur_tok = t;
@@ -1396,18 +1950,17 @@ impl FlintGpu {
                             break;
                         }
                     }
-                    if stopped {
-                        // `verify_burst` wrote the whole draft burst into the shadows, but only
-                        // `burst[1..=n_acc]` were accepted and `cur_tok` was emitted at `pos`:
-                        // committed length is `pos + 1`, not `pos`.
-                        self.tok_hist.truncate(pos as usize + 1);
-                        self.gpu_kv_tokens.truncate(pos as usize + 1);
-                        break;
+                    if !stopped {
+                        suffix.push(cur_tok);
+                        pos += 1;
                     }
-                    suffix.push(cur_tok);
-                    pos += 1;
-                    self.tok_hist.truncate(pos as usize);
-                    self.gpu_kv_tokens.truncate(pos as usize);
+                    // The verifier wrote the whole draft. Publish only consumed
+                    // inputs, even when the sink stopped mid-burst. As in step(),
+                    // the last emitted token is not yet part of the cached prefix.
+                    let committed = &burst[..pos as usize - start];
+                    self.tok_hist.extend_from_slice(committed);
+                    self.record_kv_written(start, committed);
+                    if stopped { break; }
                     cur_tok = bonus;
                 } else {
                     let (arg, secs) = self.step(gpu, cur_tok, pos)?;
@@ -1439,9 +1992,13 @@ impl FlintGpu {
         Ok((prefill_secs, dec_gpu_secs, emitted))
     }
 
-    /// Verify a burst of `w` (`2..=32`) tokens at `pos` in ONE XMX/WMMA pass, returning `[w]` greedy argmax predictions.
+    /// Verify the draft in one causal pass. The caller commits the accepted prefix.
     fn verify_burst(&mut self, gpu: &Gpu, toks: &[u32], pos: u32) -> Result<(Vec<u32>, f64)> {
         let w = toks.len();
+        let cap = self.prefill.as_ref().context("prefill required for verify_burst")?.ver_cap;
+        if w == 0 || w > cap || w > self.ctx.saturating_sub(pos) as usize {
+            bail!("invalid Flint verification width {w} at position {pos}");
+        }
         let e = self.cfg.n_embd as usize;
         let mut h_in = vec![0.0f32; w * e];
         for (mi, &tok) in toks.iter().enumerate() {
@@ -1449,16 +2006,11 @@ impl FlintGpu {
         }
         let pf = self.prefill.as_mut().context("prefill required for verify_burst")?;
         gpu.write_buf(&pf.bufs[pf.i_pf_h], bytemuck::cast_slice(&h_in))?;
-        let frame = [pos, 0u32, 0u32, w as u32];
+        let frame = [pos, 0u32, 0u32, w as u32, 0u32, 0u32, 0u32, 0u32];
         gpu.write_buf(&pf.bufs[pf.i_pf_frame], bytemuck::cast_slice(&frame))?;
         let secs = pf.run_verify(gpu, w)?;
         let mut out_toks = vec![0u32; w];
         gpu.read_buf(&pf.bufs[pf.i_ver_argmax], bytemuck::cast_slice_mut(&mut out_toks))?;
-        if self.tok_hist.len() < pos as usize + w {
-            self.tok_hist.resize(pos as usize + w, 0);
-        }
-        self.tok_hist[pos as usize..pos as usize + w].copy_from_slice(toks);
-        self.record_kv_written(pos as usize, toks);
         Ok((out_toks, secs))
     }
 
@@ -1520,15 +2072,17 @@ impl FlintGpu {
                     let nr = u32::from_le_bytes(push[0..4].try_into().unwrap());
                     let arw = u32::from_le_bytes(push[16..20].try_into().unwrap());
                     if *gy > 1 {
-                        if arw != 0 { "nvfp4_exps_down" } else { "nvfp4_exps_gu" }
+                        if arw != 0 { "exps_down" } else { "exps_gu" }
                     } else if nr > 100_000 {
-                        "nvfp4_lm_head"
+                        "lm_head"
                     } else if nr == 2048 {
-                        "nvfp4_dense_down_wo"
+                        "dense_down_wo"
                     } else {
-                        "nvfp4_dense_qkv_gu"
+                        "dense_qkv_gu"
                     }
                 }
+                8 | 12 if *gx > 12_500 => "lm_head",
+                8 | 12 => "dense_kq_q8",
                 28 => "flint_attn_xmx",
                 32 => {
                     let op = u32::from_le_bytes(push[0..4].try_into().unwrap());
@@ -1613,7 +2167,7 @@ impl FlintGpu {
 
     pub fn profile_prefill(&mut self, gpu: &Gpu, pos0: usize, n: usize) -> Result<()> {
         if let Some(ref mut pf) = self.prefill {
-            let frame = [pos0 as u32, 0u32, 0u32, n as u32];
+            let frame = [pos0 as u32, 0u32, 0u32, n as u32, 0u32, 0u32, 0u32, 0u32];
             gpu.write_buf(&pf.bufs[pf.i_pf_frame], bytemuck::cast_slice(&frame))?;
             let _ = pf.run_chunk(gpu, n)?;
             let base = pf.run_chunk(gpu, n)?;
@@ -1628,7 +2182,7 @@ impl FlPrefill {
         if n == 0 {
             return Ok(0.0);
         }
-        if self.cached_cmd.is_none() || self.cached_n != n {
+        if self.cached_cmd.is_none() || self.cached_n != n || self.cached_seg != (0, 0) {
             let (pushes, meta) = self.build_dispatches(n);
             let items: Vec<Item> = meta
                 .iter()
@@ -1637,12 +2191,36 @@ impl FlPrefill {
                 .collect();
             self.cached_cmd = Some(gpu.record_items(&items)?);
             self.cached_n = n;
+            self.cached_seg = (0, 0);
+        }
+        gpu.submit_recorded(self.cached_cmd.as_ref().unwrap())
+    }
+
+    fn run_chunk_segmented(&mut self, gpu: &Gpu, n: usize, n_segs: u32, max_seg_len: u32) -> Result<f64> {
+        let seg_key = (n_segs, max_seg_len);
+        if self.cached_cmd.is_none() || self.cached_n != n || self.cached_seg != seg_key {
+            let (pushes, meta) = self.build_dispatches_inner(n, Some(seg_key));
+            let items: Vec<Item> = meta
+                .iter()
+                .zip(pushes.iter())
+                .map(|(&(pi, gx, gy, gz, bar, _), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
+                .collect();
+            self.cached_cmd = Some(gpu.record_items(&items)?);
+            self.cached_n = n;
+            self.cached_seg = seg_key;
         }
         gpu.submit_recorded(self.cached_cmd.as_ref().unwrap())
     }
 
     fn run_verify(&mut self, gpu: &Gpu, w: usize) -> Result<f64> {
         if !self.ver_cmds.contains_key(&w) {
+            // A recorded graph contains every layer. Bound the cache for requests
+            // with many different partial tails; prefer keeping full windows.
+            if self.ver_cmds.len() >= 8 {
+                if let Some(key) = self.ver_cmds.keys().copied().find(|&k| k != self.ver_cap && k != 32) {
+                    self.ver_cmds.remove(&key);
+                }
+            }
             let (mut pushes, mut meta) = self.build_dispatches(w);
             // Replace CopyLast with multi-row RMSNorm_F16 -> WMMA lm_head -> multi-row argmax!
             pushes.pop();
@@ -1652,7 +2230,7 @@ impl FlPrefill {
             meta.push((self.ver_norm_pi, 1, w32, 1, true, "ver_norm"));
             let pc_lm = PcQ4Mm { m: self.ver_vocab, n: w32, k: self.ver_embd, split_k: 1, hc: 1 };
             pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
-            meta.push((self.ver_out_pi, self.ver_vocab.div_ceil(128), 1, 1, true, "ver_lm"));
+            meta.push((self.ver_out_pi, self.ver_vocab.div_ceil(128), w32.div_ceil(32), 1, true, "ver_lm"));
             pushes.push(q4_op_push(FL_OP_ARGMAX_ROWS, self.ver_vocab, 0, 0, 0, 0, 0.0, 0.0));
             meta.push((self.ver_am_pi, 1, w32, 1, true, "ver_am"));
             let items: Vec<Item> = meta
@@ -1743,6 +2321,10 @@ impl FlPrefill {
     }
 
     fn build_dispatches(&self, n: usize) -> (Vec<Vec<u8>>, Vec<(usize, u32, u32, u32, bool, &'static str)>) {
+        self.build_dispatches_inner(n, None)
+    }
+
+    fn build_dispatches_inner(&self, n: usize, seg_opt: Option<(u32, u32)>) -> (Vec<Vec<u8>>, Vec<(usize, u32, u32, u32, bool, &'static str)>) {
         let n32 = n as u32;
         let use_bn64 = match std::env::var("FLINT_MOE_BN").ok().as_deref() {
             Some("32") => false,
@@ -1771,10 +2353,15 @@ impl FlPrefill {
                     meta.push((pi, m.div_ceil(moe_bm), max_tiles, 1, *bar, tag));
                 }
                 FlPfStep::Attn { pi, kv_slot, kv_len, n_swa, bar, .. } => {
-                    let pc = PcFlintAttn { layer: *kv_slot, kv_len: *kv_len, n_head: self.n_head, n_kv: self.n_kv, n_swa: *n_swa, split_k: n32, scale: 1.0 / (self.hd as f32).sqrt() };
+                    let (split_k, gx, gz) = if let Some((n_segs, max_seg_len)) = seg_opt {
+                        (0u32, max_seg_len.div_ceil(self.attn_bq), n_segs)
+                    } else {
+                        (n32, n32.div_ceil(self.attn_bq), 1u32)
+                    };
+                    let pc = PcFlintAttn { layer: *kv_slot, kv_len: *kv_len, n_head: self.n_head, n_kv: self.n_kv, n_swa: *n_swa, split_k, scale: 1.0 / (self.hd as f32).sqrt() };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
                     let tag = if *n_swa > 0 { "attn_swa513_fa2" } else { "attn_global_fa2" };
-                    meta.push((*pi, n32.div_ceil(self.attn_bq), self.n_head, 1, *bar, tag));
+                    meta.push((*pi, gx, self.n_head, gz, *bar, tag));
                 }
                 FlPfStep::Op { pi, push, gx, gy_is_n, bar } => {
                     pushes.push(push.clone());
@@ -1792,6 +2379,9 @@ impl FlPrefill {
                     meta.push((*pi, 1, 1, 1, *bar, "moe_sort"));
                 }
                 FlPfStep::CopyLast { pi, n_embd, bar } => {
+                    if seg_opt.is_some() {
+                        continue;
+                    }
                     pushes.push(q4_op_push(FL_OP_COPY_LAST, *n_embd, n32.saturating_sub(1), 0, 0, 0, 0.0, 0.0));
                     meta.push((*pi, n_embd.div_ceil(256), 1, 1, *bar, "ops_other"));
                 }

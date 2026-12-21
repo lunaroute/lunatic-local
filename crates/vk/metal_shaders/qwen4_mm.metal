@@ -64,11 +64,16 @@ constexpr constant uint STRIDE2  = STRIDE_H >> 1u;
 // WG=512  -> 16 simdgroups (4x4 -> 32x32 on 128x128)
 // WG=256  ->  8 simdgroups (2x4 on 64x128, 4x2 on 128x64 -> 32x32)
 // WG=128  ->  4 simdgroups (2x2 -> 32x32 on 64x64, 4x1 -> 16x16 on 64x16, 2x2 -> 16x8 on 32x16, 4x1 -> 8x8 on 32x8)
-constexpr constant uint N_SG  = WG_SIZE >> 5u;
-constexpr constant uint SG_M  = (N_SG >= 16u || BM == 128u || (BM == 64u && BN == 16u && N_SG == 4u) || (BN == 8u && N_SG == 4u)) ? 4u : 2u;
+// Macros so the NAX `#if` below can test the sub-tile shape; the constants come from them.
+#define QMM_N_SG  (SPEC_5 >> 5u)
+#define QMM_SG_M  ((QMM_N_SG >= 16u || SPEC_3 == 128u || (SPEC_3 == 64u && SPEC_4 == 16u && QMM_N_SG == 4u) || (SPEC_4 == 8u && QMM_N_SG == 4u)) ? 4u : 2u)
+#define QMM_SUB_M (SPEC_3 / QMM_SG_M)
+#define QMM_SUB_N (SPEC_4 / (QMM_N_SG / QMM_SG_M))
+constexpr constant uint N_SG  = QMM_N_SG;
+constexpr constant uint SG_M  = QMM_SG_M;
 constexpr constant uint SG_N  = N_SG / SG_M;
-constexpr constant uint SUB_M = BM / SG_M;
-constexpr constant uint SUB_N = BN / SG_N;
+constexpr constant uint SUB_M = QMM_SUB_M;
+constexpr constant uint SUB_N = QMM_SUB_N;
 constexpr constant uint RM8   = SUB_M >> 3u;
 constexpr constant uint CN8   = SUB_N >> 3u;
 
@@ -415,11 +420,22 @@ inline void decode_w8_sub(
     // 18=Q4_0, 19=Q4_1, 20=Q5_0, 21=Q5_1, 22=IQ4_NL (32-elem blocks)
     constexpr uint PB = (FMT == 18u || FMT == 22u) ? 2u : ((FMT == 19u) ? 4u : ((FMT == 20u) ? 6u : 8u));
     uint b32 = row * n_blk32 + blk32;
-    uint pb  = b32 * PB;
-    float d  = h16_p(params, pb);
-    float mv = (FMT == 18u) ? (-8.0f * d) : ((FMT == 20u) ? (-16.0f * d) : ((FMT == 22u) ? 0.0f : h16_p(params, pb + 2u)));
-    uint qh  = (FMT == 20u) ? (p8(params, pb+2u)|(p8(params, pb+3u)<<8u)|(p8(params, pb+4u)<<16u)|(p8(params, pb+5u)<<24u))
-             : ((FMT == 21u) ? (p8(params, pb+4u)|(p8(params, pb+5u)<<8u)|(p8(params, pb+6u)<<16u)|(p8(params, pb+7u)<<24u)) : 0u);
+    float d;
+    float mv;
+    uint qh = 0u;
+    if (FMT == 20u) {
+        device const ushort* p16 = reinterpret_cast<device const ushort*>(params) + b32 * 3u;
+        d  = float(as_type<half>(p16[0]));
+        mv = -16.0f * d;
+        qh = uint(p16[1]) | (uint(p16[2]) << 16u);
+    } else {
+        uint pb = b32 * PB;
+        d  = h16_p(params, pb);
+        mv = (FMT == 18u) ? (-8.0f * d) : ((FMT == 22u) ? 0.0f : h16_p(params, pb + 2u));
+        if (FMT == 21u) {
+            qh = p8(params, pb+4u)|(p8(params, pb+5u)<<8u)|(p8(params, pb+6u)<<16u)|(p8(params, pb+7u)<<24u);
+        }
+    }
     uint sh  = (sub >> 1u) * 4u;
     uint2 qw = (*reinterpret_cast<device const uint2*>(codes + b32 * 4u + (sub & 1u) * 2u) >> sh) & 0x0F0F0F0Fu;
     if (FMT == 22u) {
@@ -430,15 +446,13 @@ inline void decode_w8_sub(
         w3 = half2(IQ4NL_MM[(qw.y >> 16u) & 0xFu] * hd, IQ4NL_MM[(qw.y >> 24u) & 0xFu] * hd);
     } else {
         uint hb = (qh >> (sub * 8u)) & 0xFFu;
-        uchar4 u0 = as_type<uchar4>(qw.x), u1 = as_type<uchar4>(qw.y);
-        w0 = half2(fma(float(uint(u0.x) | (((hb >> 0u) & 1u) << 4u)), d, mv),
-                   fma(float(uint(u0.y) | (((hb >> 1u) & 1u) << 4u)), d, mv));
-        w1 = half2(fma(float(uint(u0.z) | (((hb >> 2u) & 1u) << 4u)), d, mv),
-                   fma(float(uint(u0.w) | (((hb >> 3u) & 1u) << 4u)), d, mv));
-        w2 = half2(fma(float(uint(u1.x) | (((hb >> 4u) & 1u) << 4u)), d, mv),
-                   fma(float(uint(u1.y) | (((hb >> 5u) & 1u) << 4u)), d, mv));
-        w3 = half2(fma(float(uint(u1.z) | (((hb >> 6u) & 1u) << 4u)), d, mv),
-                   fma(float(uint(u1.w) | (((hb >> 7u) & 1u) << 4u)), d, mv));
+        uint h0 = ((hb & 0xFu) * 0x02040810u) & 0x10101010u;
+        uint h1 = ((hb >> 4u)  * 0x02040810u) & 0x10101010u;
+        uchar4 u0 = as_type<uchar4>(qw.x | h0), u1 = as_type<uchar4>(qw.y | h1);
+        w0 = half2(fma(float(u0.x), d, mv), fma(float(u0.y), d, mv));
+        w1 = half2(fma(float(u0.z), d, mv), fma(float(u0.w), d, mv));
+        w2 = half2(fma(float(u1.x), d, mv), fma(float(u1.y), d, mv));
+        w3 = half2(fma(float(u1.z), d, mv), fma(float(u1.w), d, mv));
     }
 #else
     uint off = row * K + k0 + sub * 8u;
@@ -1018,8 +1032,10 @@ kernel void main0(
     }
     return;
 #else
-#if USE_M5_NAX && SPEC_2 == 0u && SPEC_6 == 0u
-    // Metal 4 M5 GPU Neural Accelerator (NAX) `matmul2d` cooperative_tensor path!
+// matmul2d needs M or N to be a multiple of 16 (MPPTensorOpsMatMul2dImpl.h static_assert); smaller
+// sub-tiles (8x8 for 32x8 at WG=128) take the simdgroup path below.
+#if USE_M5_NAX && (SPEC_2 == 0u || SPEC_2 == 1u) && SPEC_6 == 0u && (QMM_SUB_M % 16u == 0u || QMM_SUB_N % 16u == 0u)
+    // Metal 4 M5 GPU Neural Accelerator (NAX) `matmul2d` cooperative_tensor path (F32 & F16 outputs)!
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         int(SUB_M), int(SUB_N), int(BK), false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
@@ -1055,10 +1071,17 @@ kernel void main0(
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
             auto coords = cT.get_multidimensional_index(i);
-            uint row = r_base + m_off + uint(coords[0]);
-            uint tok = n_base + n_off + uint(coords[1]);
+            // Destination extents are (N, M), innermost first (MPPTensorOpsMatMul2d.h example:
+            // C.static_slice<32, 64>(n, m) for a 64x32 M x N tile), so coords[0] = token, coords[1] = row.
+            uint row = r_base + m_off + uint(coords[1]);
+            uint tok = n_base + n_off + uint(coords[0]);
             if (row < pc.M && tok < pc.N) {
-                yf[sk_off_nax + tok * pc.M + row] = cT[i] * ws_nax;
+                float val = cT[i] * ws_nax;
+#if SPEC_2 == 1u
+                reinterpret_cast<device half*>(y_raw)[sk_off_nax + tok * pc.M + row] = half(val);
+#else
+                yf[sk_off_nax + tok * pc.M + row] = val;
+#endif
             }
         }
     }

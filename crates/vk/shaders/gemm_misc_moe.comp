@@ -1,5 +1,5 @@
 #version 450
-// Expert-grouped tiled dp4a GEMM for all 7 non-NVFP4 MoE formats during chunked prefill:
+// Expert-grouped tiled dp4a GEMM for the non-NVFP4 MoE formats during chunked prefill:
 //   FMT 0 = Q5_0   (be=32,  cb=16,  pb=6)
 //   FMT 1 = IQ4_NL (be=32,  cb=16,  pb=2)
 //   FMT 2 = IQ4_XS (be=256, cb=128, pb=8)
@@ -7,13 +7,16 @@
 //   FMT 4 = Q5_K   (be=256, cb=160, pb=16)
 //   FMT 5 = Q8_0   (be=32,  cb=32,  pb=2)
 //   FMT 6 = Q6_K   (be=256, cb=192, pb=18)
+//   FMT 7 = Q2_K   (be=256, cb=64,  pb=20)
+//   FMT 8 = IQ3_S, 9 = Q3_K, 10 = Q4_0, 11 = Q4_1, 12 = Q5_1, 13 = IQ3_XXS,
+//   FMT 14 = IQ2_S, 15 = IQ2_XS, 16 = IQ2_XXS, 17 = IQ1_S, 18 = IQ1_M
 // Consumes the same OP_MOE_GROUP (tile_m = 32) flat tile worklist as gemm_nvfp4_moe.comp.
 // Tile: BN=64 rows x BM=32 slots, BK=32 (1 Q8_0 act block).
 // 256 threads = 16x16: 1 weight unpack/thread, 1 act load/thread, 4x2 = 8 outputs/thread.
 // Dispatch: (ceil(n_rows / 64), max_tiles, 1), local_size_x = 256.
 // Bindings:
 //   0 codes, 1 params, 2 int8 acts, 3 act scales,
-//   4 tiles (u32[]), 5 sorted_slots (u32[]), 6 r_weight (f32[T*8]), 7 out (f32[T*8][n_rows])
+//   4 tiles (u32[]), 5 sorted_slots (u32[]), 6 r_weight (f32[T*8]), 7 out (f32[T*8][n_rows]), 8 IQ tables
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
 
@@ -29,6 +32,7 @@ layout(binding = 4) readonly buffer Tl { uint t[]; } tlb;
 layout(binding = 5) readonly buffer Sl { uint s[]; } slb;
 layout(binding = 6) readonly buffer Rw { float rw[]; } rwb;
 layout(binding = 7) writeonly buffer O { float outv[]; } o;
+layout(binding = 8) readonly buffer Tb { uint tab[]; };
 
 layout(push_constant) uniform PC {
     uint n_rows;         // rows per expert
@@ -79,6 +83,25 @@ int iq4_pack4(uint nibs) {
     uint p01 = uint(pair_tab[i01]) & 0xFFFFu;
     uint p23 = uint(pair_tab[i23]) & 0xFFFFu;
     return int(p01 | (p23 << 16u));
+}
+
+// IQ grid word: four unsigned magnitudes, sign bits flip selected bytes.
+int grid4_signed(uint g, uint signs) {
+    uint sm = ((signs & 1u) != 0u ? 0x000000FFu : 0u) | ((signs & 2u) != 0u ? 0x0000FF00u : 0u)
+            | ((signs & 4u) != 0u ? 0x00FF0000u : 0u) | ((signs & 8u) != 0u ? 0xFF000000u : 0u);
+    uint am = ((signs & 1u) != 0u ? 0x00000001u : 0u) | ((signs & 2u) != 0u ? 0x00000100u : 0u)
+            | ((signs & 4u) != 0u ? 0x00010000u : 0u) | ((signs & 8u) != 0u ? 0x01000000u : 0u);
+    return int((g ^ sm) + am);
+}
+
+// IQ1: `(g + dv) * dl` -> integer `8*g + sign(dv)` packed as four int8s.
+int iq1_word4(uint g, int sgn) {
+    int outw = 0;
+    for (uint b = 0u; b < 4u; ++b) {
+        int v = int(int(g << (24u - 8u * b)) >> 24) * 8 + sgn;
+        outw |= (v & 0xFF) << int(8u * b);
+    }
+    return outw;
 }
 
 void load_misc_row_words(uint total_row, uint k32, uint lc, uint r_sh) {
@@ -145,7 +168,7 @@ void load_misc_row_words(uint total_row, uint k32, uint lc, uint r_sh) {
         uint raw1 = ((c.codes[qlo + j0 + 1u] >> sh) & 0x0F0F0F0Fu) | (((c.codes[qho + j0 + 1u] >> bsh) & 0x03030303u) << 4u);
         sh_w[r_sh][j0]      = int((raw0 & 0x1F1F1F1Fu) | (((~raw0 & 0x20202020u) >> 5u) * 0xE0u));
         sh_w[r_sh][j0 + 1u] = int((raw1 & 0x1F1F1F1Fu) | (((~raw1 & 0x20202020u) >> 5u) * 0xE0u));
-    } else {
+    } else if (FMT == 7u) {
         uint b = k32 >> 3u;
         uint ib = k32 & 7u;
         uint qo = ((total_row * pc.n_blocks + b) * 64u + (ib >> 2u) * 32u) >> 2u;
@@ -153,6 +176,113 @@ void load_misc_row_words(uint total_row, uint k32, uint lc, uint r_sh) {
         uint j0 = lc * 2u;
         sh_w[r_sh][j0]      = int((c.codes[qo + j0]      >> sh) & 0x03030303u);
         sh_w[r_sh][j0 + 1u] = int((c.codes[qo + j0 + 1u] >> sh) & 0x03030303u);
+    } else if (FMT == 8u) { // IQ3_S
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint cb = blk_idx * 64u;
+        uint pbase = blk_idx * 46u;
+        uint qhb = p8(pbase + 2u + ib);
+        uint cw = c.codes[(cb + ib * 8u + lc * 2u) >> 2u];
+        uint b_pair = ((lc & 1u) == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
+        uint i1 = (b_pair & 0xFFu) | ((qhb << (8u - 2u * lc)) & 0x100u);
+        uint i2 = (b_pair >> 8u)   | ((qhb << (7u - 2u * lc)) & 0x100u);
+        uint signs = p8(pbase + 10u + ib * 4u + lc);
+        sh_w[r_sh][lc * 2u]      = grid4_signed(tab[3976u + i1], signs & 0xFu);
+        sh_w[r_sh][lc * 2u + 1u] = grid4_signed(tab[3976u + i2], signs >> 4u);
+    } else if (FMT == 9u) { // Q3_K
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint cb = blk_idx * 96u;
+        uint half_i = ib >> 2u;
+        uint shift = (ib & 3u) * 2u;
+        uint j4 = lc;
+        uint qb = ((cb + 32u + half_i * 32u) >> 2u) + j4 * 2u;
+        uint hb = (cb >> 2u) + j4 * 2u;
+        uint w0 = ((c.codes[qb]      >> shift) & 0x03030303u) | (((c.codes[hb]      >> ib) & 0x01010101u) << 2u);
+        uint w1 = ((c.codes[qb + 1u] >> shift) & 0x03030303u) | (((c.codes[hb + 1u] >> ib) & 0x01010101u) << 2u);
+        sh_w[r_sh][lc * 2u]      = int(((w0 | 0x80808080u) - 0x04040404u) ^ 0x80808080u);
+        sh_w[r_sh][lc * 2u + 1u] = int(((w1 | 0x80808080u) - 0x04040404u) ^ 0x80808080u);
+    } else if (FMT == 10u || FMT == 11u || FMT == 12u) { // Q4_0 / Q4_1 / Q5_1
+        uint blk32 = total_row * pc.n_blocks + k32;
+        uint qh = (FMT == 12u) ? u32_p(blk32 * 8u + 4u) : 0u;
+        for (uint part = 0u; part < 2u; ++part) {
+            uint word = c.codes[blk32 * 4u + (lc & 1u) * 2u + part];
+            uint nibs = (word >> ((lc >> 1u) * 4u)) & 0x0F0F0F0Fu;
+            int outw;
+            if (FMT == 10u) {
+                outw = int(((nibs | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+            } else if (FMT == 11u) {
+                outw = int(nibs);
+            } else {
+                uint h4 = (qh >> (lc * 8u + part * 4u)) & 0xFu;
+                uint add = ((h4 & 1u) != 0u ? 0x10u : 0u) | ((h4 & 2u) != 0u ? 0x1000u : 0u)
+                         | ((h4 & 4u) != 0u ? 0x100000u : 0u) | ((h4 & 8u) != 0u ? 0x10000000u : 0u);
+                outw = int(nibs | add);
+            }
+            sh_w[r_sh][lc * 2u + part] = outw;
+        }
+    } else if (FMT == 13u) { // IQ3_XXS
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint cb = blk_idx * 96u;
+        uint aux = c.codes[(cb + 64u + 4u * ib) >> 2u];
+        uint bp = (c.codes[((cb + 8u * ib) >> 2u) + (lc >> 1u)] >> (16u * (lc & 1u))) & 0xFFFFu;
+        uint signs = tab[8u + ((aux >> (7u * lc)) & 127u)] & 0xFFu;
+        sh_w[r_sh][lc * 2u]      = grid4_signed(tab[3720u + (bp & 0xFFu)], signs & 0xFu);
+        sh_w[r_sh][lc * 2u + 1u] = grid4_signed(tab[3720u + (bp >> 8u)], signs >> 4u);
+    } else if (FMT == 14u) { // IQ2_S
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint cb = blk_idx * 64u;
+        uint qh = p8(blk_idx * 18u + 2u + ib);
+        uint ux = c.codes[(cb + 4u * ib) >> 2u];
+        uint sx = c.codes[(cb + 32u + 4u * ib) >> 2u];
+        uint gidx = ((ux >> (8u * lc)) & 0xFFu) | ((qh << (8u - 2u * lc)) & 0x300u);
+        uint signs = (sx >> (8u * lc)) & 0xFFu;
+        sh_w[r_sh][lc * 2u]      = grid4_signed(tab[1672u + gidx], signs & 0xFu);
+        sh_w[r_sh][lc * 2u + 1u] = grid4_signed(tab[2696u + gidx], signs >> 4u);
+    } else if (FMT == 15u) { // IQ2_XS
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint cb = blk_idx * 64u;
+        uint qv = (c.codes[((cb + 8u * ib) >> 2u) + (lc >> 1u)] >> (16u * (lc & 1u))) & 0xFFFFu;
+        uint gidx = qv & 511u;
+        uint signs = tab[8u + (qv >> 9u)] & 0xFFu;
+        sh_w[r_sh][lc * 2u]      = grid4_signed(tab[648u + gidx], signs & 0xFu);
+        sh_w[r_sh][lc * 2u + 1u] = grid4_signed(tab[1160u + gidx], signs >> 4u);
+    } else if (FMT == 16u) { // IQ2_XXS
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint cb = blk_idx * 64u;
+        uint ux = c.codes[(cb + 8u * ib) >> 2u];
+        uint uy = c.codes[((cb + 8u * ib) >> 2u) + 1u];
+        uint gidx = (ux >> (8u * lc)) & 0xFFu;
+        uint signs = tab[8u + ((uy >> (7u * lc)) & 127u)] & 0xFFu;
+        sh_w[r_sh][lc * 2u]      = grid4_signed(tab[136u + gidx], signs & 0xFu);
+        sh_w[r_sh][lc * 2u + 1u] = grid4_signed(tab[392u + gidx], signs >> 4u);
+    } else if (FMT == 17u || FMT == 18u) { // IQ1_S / IQ1_M
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint cb = blk_idx * 32u;
+        uint qs_b = (c.codes[(cb + 4u * ib) >> 2u] >> (8u * lc)) & 0xFFu;
+        uint gidx;
+        int sgn;
+        if (FMT == 17u) {
+            uint pb = blk_idx * 18u;
+            uint qh_ib = uint(p8(pb + 2u + 2u * ib)) | (uint(p8(pb + 3u + 2u * ib)) << 8u);
+            sgn = ((qh_ib & 0x8000u) != 0u) ? -1 : 1;
+            gidx = qs_b | (((qh_ib >> (3u * lc)) & 7u) << 8u);
+        } else {
+            uint pb = blk_idx * 24u;
+            uint qhb = p8(pb + 2u * ib + (lc >> 1u));
+            sgn = ((qhb & (((lc & 1u) == 0u) ? 0x08u : 0x80u)) != 0u) ? -1 : 1;
+            gidx = qs_b | ((((lc & 1u) == 0u) ? (qhb << 8u) : (qhb << 4u)) & 0x700u);
+        }
+        sh_w[r_sh][lc * 2u]      = iq1_word4(tab[4488u + gidx], sgn);
+        sh_w[r_sh][lc * 2u + 1u] = iq1_word4(tab[6536u + gidx], sgn);
+    } else {
+        sh_w[r_sh][lc * 2u] = 0;
+        sh_w[r_sh][lc * 2u + 1u] = 0;
     }
 }
 
@@ -189,7 +319,7 @@ void load_misc_scales(uint total_row, uint k32, out float s0, out float s1) {
         uint pw = p.params[pidx >> 1u];
         s0 = unpackHalf2x16(((pidx & 1u) == 0u) ? (pw & 0xFFFFu) : (pw >> 16u)).x;
         s1 = 0.0;
-    } else {
+    } else if (FMT == 6u || FMT == 7u) {
         uint b = k32 >> 3u;
         uint ib = k32 & 7u;
         uint pb = (total_row * pc.n_blocks + b) * 18u;
@@ -199,6 +329,94 @@ void load_misc_scales(uint total_row, uint k32, out float s0, out float s1) {
         uint so = pb + (n >> 4u);
         s0 = d * pi8f(p8(so + 2u * r));
         s1 = d * pi8f(p8(so + 2u * r + 1u));
+    } else if (FMT == 8u) { // IQ3_S
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint pbase = blk_idx * 46u;
+        float d = h16_p(pbase);
+        uint sc_b = p8(pbase + 42u + (ib >> 1u));
+        s0 = d * float(1u + 2u * (((ib & 1u) == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u)));
+        s1 = s0;
+    } else if (FMT == 9u) { // Q3_K
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint pb = blk_idx * 14u;
+        float d_all = h16_p(pb + 12u);
+        uint sc0 = u32_p(pb), sc1 = u32_p(pb + 4u), tmp = u32_p(pb + 8u);
+        uint km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+        uint aux[4] = uint[4](
+            (sc0 & km2) | ((tmp & km1) << 4u),
+            (sc1 & km2) | (((tmp >> 2u) & km1) << 4u),
+            ((sc0 >> 4u) & km2) | (((tmp >> 4u) & km1) << 4u),
+            ((sc1 >> 4u) & km2) | (((tmp >> 6u) & km1) << 4u)
+        );
+        uint is0 = ib * 2u, is1 = is0 + 1u;
+        s0 = d_all * float(int((aux[is0 >> 2u] >> ((is0 & 3u) * 8u)) & 0xFFu) - 32);
+        s1 = d_all * float(int((aux[is1 >> 2u] >> ((is1 & 3u) * 8u)) & 0xFFu) - 32);
+    } else if (FMT == 10u) { // Q4_0
+        s0 = h16_p((total_row * pc.n_blocks + k32) * 2u);
+        s1 = 0.0;
+    } else if (FMT == 11u || FMT == 12u) { // Q4_1 / Q5_1
+        uint pb = (total_row * pc.n_blocks + k32) * ((FMT == 11u) ? 4u : 8u);
+        s0 = h16_p(pb);
+        s1 = h16_p(pb + 2u);
+    } else if (FMT == 13u) { // IQ3_XXS
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint cb = blk_idx * 96u;
+        uint aux = c.codes[(cb + 64u + 4u * ib) >> 2u];
+        float d = h16_p(blk_idx * 2u);
+        s0 = d * (0.5 + float(aux >> 28u)) * 0.5;
+        s1 = s0;
+    } else if (FMT == 14u) { // IQ2_S
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint pbase = blk_idx * 18u;
+        float d = h16_p(pbase);
+        uint scb = p8(pbase + 10u + ib);
+        s0 = d * (0.5 + float(scb & 0xFu)) * 0.25;
+        s1 = d * (0.5 + float(scb >> 4u)) * 0.25;
+    } else if (FMT == 15u) { // IQ2_XS
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint pbase = blk_idx * 10u;
+        float d = h16_p(pbase);
+        uint scb = p8(pbase + 2u + ib);
+        s0 = d * (0.5 + float(scb & 0xFu)) * 0.25;
+        s1 = d * (0.5 + float(scb >> 4u)) * 0.25;
+    } else if (FMT == 16u) { // IQ2_XXS
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint cb = blk_idx * 64u;
+        uint uy = c.codes[((cb + 8u * ib) >> 2u) + 1u];
+        float d = h16_p(blk_idx * 2u);
+        s0 = d * (0.5 + float(uy >> 28u)) * 0.25;
+        s1 = s0;
+    } else if (FMT == 17u) { // IQ1_S
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint pb = blk_idx * 18u;
+        float d = h16_p(pb);
+        uint qh_ib = uint(p8(pb + 2u + 2u * ib)) | (uint(p8(pb + 3u + 2u * ib)) << 8u);
+        s0 = d * (2.0 * float((qh_ib >> 12u) & 7u) + 1.0) * 0.125;
+        s1 = s0;
+    } else if (FMT == 18u) { // IQ1_M
+        uint blk_idx = total_row * pc.n_blocks + (k32 >> 3u);
+        uint ib = k32 & 7u;
+        uint pb = blk_idx * 24u;
+        uint sc0 = uint(p8(pb + 16u)) | (uint(p8(pb + 17u)) << 8u);
+        uint sc1 = uint(p8(pb + 18u)) | (uint(p8(pb + 19u)) << 8u);
+        uint sc2 = uint(p8(pb + 20u)) | (uint(p8(pb + 21u)) << 8u);
+        uint sc3 = uint(p8(pb + 22u)) | (uint(p8(pb + 23u)) << 8u);
+        uint d_bits = (sc0 >> 12u) | ((sc1 >> 8u) & 0x00F0u) | ((sc2 >> 4u) & 0x0F00u) | (sc3 & 0xF000u);
+        float d = unpackHalf2x16(d_bits).x;
+        uint sw = ((ib >> 1u) == 0u) ? sc0 : (((ib >> 1u) == 1u) ? sc1 : (((ib >> 1u) == 2u) ? sc2 : sc3));
+        uint sh0 = 6u * (ib & 1u);
+        s0 = d * (2.0 * float((sw >> sh0) & 7u) + 1.0) * 0.125;
+        s1 = d * (2.0 * float((sw >> (sh0 + 3u)) & 7u) + 1.0) * 0.125;
+    } else {
+        s0 = 0.0;
+        s1 = 0.0;
     }
 }
 
@@ -221,9 +439,10 @@ void main() {
     uint row0 = gl_WorkGroupID.x * 64u;
     uint n_rows = pc.n_rows;
     uint exp_row_base = eid * n_rows;
-    uint n_k32 = (FMT == 0u || FMT == 1u || FMT == 5u) ? pc.n_blocks : (pc.n_blocks * 8u);
-    bool has_asum = (FMT == 0u || FMT == 3u || FMT == 4u || FMT == 7u);
-    bool split_halves = (FMT == 6u || FMT == 7u);
+    uint n_k32 = (FMT == 0u || FMT == 1u || FMT == 5u || FMT == 10u || FMT == 11u || FMT == 12u)
+        ? pc.n_blocks : (pc.n_blocks * 8u);
+    bool has_asum = (FMT == 0u || FMT == 3u || FMT == 4u || FMT == 7u || FMT == 11u || FMT == 12u);
+    bool split_halves = (FMT == 6u || FMT == 7u || FMT == 9u || FMT == 14u || FMT == 15u || FMT == 18u);
 
     uint lr = t >> 2u; // 0..63
     uint lc = t & 3u;  // 0..3

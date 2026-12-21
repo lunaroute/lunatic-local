@@ -1,0 +1,183 @@
+#version 450
+// Vulkan GLSL fused ops for Nemotron 3.5 Decision 8B (`mistral3` bidirectional).
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SPEC_OP = 255u;
+
+layout(binding = 0) buffer B0f { float f[]; } b0f;
+layout(binding = 1) buffer B1f { float f[]; } b1f;
+layout(binding = 2) buffer B2f { float f[]; } b2f;
+layout(binding = 2) buffer B2u { uint  u[]; } b2u;
+layout(binding = 3) buffer B3f { float f[]; } b3f;
+layout(binding = 3) buffer B3u { uint  u[]; } b3u;
+layout(binding = 4) buffer B4f { float f[]; } b4f;
+layout(binding = 4) buffer B4u { uint  u[]; } b4u;
+layout(binding = 5) buffer B5u { uint  u[]; } b5u;
+layout(binding = 6) readonly buffer B6u { uint u[]; } b6u;
+layout(binding = 7) readonly buffer B7f { float f[]; } b7f;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint a0;
+    uint a1;
+    uint a2;
+    uint a3;
+    uint a4;
+    float f0;
+    float f1;
+} pc;
+
+const uint ND_OP_RMSNORM_F16         = 0u;
+const uint ND_OP_RES_ADD_RMSNORM_F16 = 1u;
+const uint ND_OP_ROPE_QK_F16         = 2u;
+const uint ND_OP_SWIGLU_F16          = 3u;
+const uint ND_OP_GATHER_NORM_F16     = 4u;
+
+shared float sm0[8];
+
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 31u;
+    uint warp = t >> 5u;
+    uint op = (SPEC_OP < 255u) ? SPEC_OP : pc.op;
+
+    if (op == ND_OP_RMSNORM_F16) {
+        uint tok = gl_WorkGroupID.y;
+        uint n = pc.a0;
+        uint base = tok * n;
+        uint n2 = n >> 1u;
+        uint obase = tok * n2;
+        float ss = 0.0;
+        for (uint i = t; i < n; i += 256u) { float v = b0f.f[base + i]; ss += v * v; }
+        ss = warp_sum(ss);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(n) + pc.f0);
+        for (uint p = t; p < n2; p += 256u) {
+            uint i = p * 2u;
+            b2u.u[obase + p] = packHalf2x16(vec2(b0f.f[base + i] * sc * b1f.f[i], b0f.f[base + i + 1u] * sc * b1f.f[i + 1u]));
+        }
+        return;
+    }
+
+    if (op == ND_OP_RES_ADD_RMSNORM_F16) {
+        uint tok = gl_WorkGroupID.y;
+        uint n = pc.a0;
+        uint base = tok * n;
+        uint n2 = n >> 1u;
+        uint obase = tok * n2;
+        float ss = 0.0;
+        for (uint i = t; i < n; i += 256u) {
+            float v = b0f.f[base + i] + b1f.f[base + i];
+            b0f.f[base + i] = v;
+            ss += v * v;
+        }
+        ss = warp_sum(ss);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(n) + pc.f0);
+        for (uint p = t; p < n2; p += 256u) {
+            uint i = p * 2u;
+            b3u.u[obase + p] = packHalf2x16(vec2(b0f.f[base + i] * sc * b2f.f[i], b0f.f[base + i + 1u] * sc * b2f.f[i + 1u]));
+        }
+        return;
+    }
+
+    if (op == ND_OP_ROPE_QK_F16) {
+        uint head_idx = gl_WorkGroupID.x;
+        uint tok = gl_WorkGroupID.y;
+        uint n_head = pc.a0;
+        uint n_kv = pc.a1;
+        uint hd = pc.a2;
+        uint hd2 = hd >> 1u;
+        if (t >= hd2) { return; }
+
+        uint pos = b6u.u[tok];
+        if (head_idx < n_head) {
+            uint off = (tok * n_head + head_idx) * hd + t * 2u;
+            uint ooff = (tok * n_head + head_idx) * hd2 + t;
+            float x0 = b0f.f[off];
+            float x1 = b0f.f[off + 1u];
+            float qs = (pc.f0 != 0.0 && pc.a4 > 0u)
+                ? (1.0 + pc.f0 * log(1.0 + float(pos / pc.a4)))
+                : 1.0;
+            if (t < pc.a3) {
+                float ang = float(pos) * b7f.f[t];
+                float c = cos(ang) * pc.f1 * qs;
+                float s = sin(ang) * pc.f1 * qs;
+                b3u.u[ooff] = packHalf2x16(vec2(x0 * c - x1 * s, x0 * s + x1 * c));
+            } else {
+                b3u.u[ooff] = packHalf2x16(vec2(x0 * qs, x1 * qs));
+            }
+        } else if (head_idx < n_head + n_kv) {
+            uint kvh = head_idx - n_head;
+            uint off = (tok * n_kv + kvh) * hd + t * 2u;
+            uint ooff = (tok * n_kv + kvh) * hd2 + t;
+            float x0 = b1f.f[off];
+            float x1 = b1f.f[off + 1u];
+            if (t < pc.a3) {
+                float ang = float(pos) * b7f.f[t];
+                float c = cos(ang) * pc.f1;
+                float s = sin(ang) * pc.f1;
+                b4u.u[ooff] = packHalf2x16(vec2(x0 * c - x1 * s, x0 * s + x1 * c));
+            } else {
+                b4u.u[ooff] = packHalf2x16(vec2(x0, x1));
+            }
+        } else {
+            uint kvh = head_idx - n_head - n_kv;
+            uint off = (tok * n_kv + kvh) * hd + t * 2u;
+            uint ooff = (tok * n_kv + kvh) * hd2 + t;
+            b5u.u[ooff] = packHalf2x16(vec2(b2f.f[off], b2f.f[off + 1u]));
+        }
+        return;
+    }
+
+    if (op == ND_OP_SWIGLU_F16) {
+        uint tok = gl_WorkGroupID.y;
+        uint n_ff = pc.a0;
+        uint n2 = n_ff >> 1u;
+        uint p = gl_WorkGroupID.x * 256u + t;
+        if (p >= n2) { return; }
+        uint off = tok * n_ff + p * 2u;
+        float g0 = b0f.f[off],      u0 = b1f.f[off];
+        float g1 = b0f.f[off + 1u], u1 = b1f.f[off + 1u];
+        float y0 = (g0 / (1.0 + exp(-g0))) * u0;
+        float y1 = (g1 / (1.0 + exp(-g1))) * u1;
+        b2u.u[tok * n2 + p] = packHalf2x16(vec2(y0, y1));
+        return;
+    }
+
+    if (op == ND_OP_GATHER_NORM_F16) {
+        uint r = gl_WorkGroupID.y;
+        uint tok = b2u.u[r];
+        uint n = pc.a0;
+        uint base = tok * n;
+        uint n2 = n >> 1u;
+        float ss = 0.0;
+        for (uint i = t; i < n; i += 256u) { float v = b0f.f[base + i]; ss += v * v; }
+        ss = warp_sum(ss);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(n) + pc.f0);
+        for (uint p = t; p < n2; p += 256u) {
+            uint i = p * 2u;
+            float y0 = b0f.f[base + i]      * sc * b1f.f[i];
+            float y1 = b0f.f[base + i + 1u] * sc * b1f.f[i + 1u];
+            b3u.u[r * n2 + p] = packHalf2x16(vec2(y0, y1));
+            b4f.f[r * n + i]      = y0;
+            b4f.f[r * n + i + 1u] = y1;
+        }
+        return;
+    }
+}

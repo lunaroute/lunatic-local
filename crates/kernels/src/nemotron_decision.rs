@@ -1,0 +1,81 @@
+//! GPU kernels for NVIDIA Nemotron 3.5 Decision 8B (`mistral3` bidirectional Ministral-3).
+
+use anyhow::Result;
+use vk::{Buf, Gpu, Pipe};
+
+pub const ND_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_decision_ops.spv"));
+pub const ND_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_decision_attn.spv"));
+
+pub const ND_OP_RMSNORM_F16: u32 = 0;
+pub const ND_OP_RES_ADD_RMSNORM_F16: u32 = 1;
+pub const ND_OP_ROPE_QK_F16: u32 = 2;
+pub const ND_OP_SWIGLU_F16: u32 = 3;
+pub const ND_OP_GATHER_NORM_F16: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcNdOp {
+    pub op: u32,
+    pub a0: u32,
+    pub a1: u32,
+    pub a2: u32,
+    pub a3: u32,
+    pub a4: u32,
+    pub f0: f32,
+    pub f1: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nd_op_push(op: u32, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, f0: f32, f1: f32) -> Vec<u8> {
+    bytemuck::bytes_of(&PcNdOp { op, a0, a1, a2, a3, a4, f0, f1 }).to_vec()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcNdAttn {
+    pub n_head: u32,
+    pub n_kv: u32,
+    pub n_segs: u32,
+    pub pad: u32,
+    pub scale: f32,
+}
+
+pub fn attn_br() -> u32 {
+    if cfg!(target_os = "macos") { 32 } else { 16 }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_nd_op(
+    gpu: &Gpu,
+    spec_op: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+) -> Result<Pipe> {
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(ND_OPS_SPV, &[b0, b1, b2, b3, b4, b5, b6, b7], 32, 256, &[(0, spec_op)], 32)
+    } else {
+        gpu.new_pipe(ND_OPS_SPV, &[b0, b1, b2, b3, b4, b5, b6, b7], 32, 256, &[(0, spec_op)])
+    }
+}
+
+pub fn pipe_nd_attn(
+    gpu: &Gpu,
+    head_dim: u32,
+    q_f16: &Buf,
+    k_f16: &Buf,
+    v_f16: &Buf,
+    out_f16: &Buf,
+    seg_table: &Buf,
+) -> Result<Pipe> {
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, &[(0, head_dim)], 32)
+    } else {
+        gpu.new_pipe(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, &[(0, head_dim)])
+    }
+}

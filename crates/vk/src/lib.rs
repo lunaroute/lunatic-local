@@ -10,9 +10,9 @@ mod pipe;
 mod metal;
 
 #[cfg(not(target_os = "macos"))]
-pub use device::{CoopMatCaps, Gpu};
+pub use device::{enumerate_devices, CoopMatCaps, Gpu, VkDeviceKind, VkDeviceProbe};
 #[cfg(not(target_os = "macos"))]
-pub use pipe::{Buf, Item, Pipe, RecordedCmd};
+pub use pipe::{Buf, Item, Pipe, RecordedChain, RecordedCmd};
 
 #[cfg(target_os = "macos")]
 pub use metal::{Buf, CoopMatCaps, Gpu, Item, Pipe, RecordedCmd};
@@ -104,4 +104,17 @@ pub fn probe_bw(gpu: &Gpu, bytes: u64, threads: u32) -> anyhow::Result<f64> {
 /// Bytes the device can see; used by the memory budget and by tests.
 pub fn device_report() -> anyhow::Result<String> {
     Ok(Gpu::new()?.info())
+}
+
+/// True when `e` or anything in its chain is `VK_ERROR_DEVICE_LOST`. A lost device
+/// never recovers: every later submit on it fails the same way.
+#[cfg(not(target_os = "macos"))]
+pub fn is_device_lost(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.downcast_ref::<ash::vk::Result>() == Some(&ash::vk::Result::ERROR_DEVICE_LOST))
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_device_lost(_e: &anyhow::Error) -> bool {
+    false
 }

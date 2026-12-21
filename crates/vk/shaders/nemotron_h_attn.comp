@@ -1,0 +1,313 @@
+#version 450
+// Portable Vulkan NoPE GQA Attention for Nemotron 3 / 3.5 Hybrid:
+// - OP == 0: Split-K Decode Attention (F16 KV, M >= 1, NoPE)
+// - OP == 1: Split-K Reduce -> F32 [M, n_head, HD]
+// - OP == 2: Causal NoPE FlashAttention-2 Prefill + Segmented `eval_logits_batch`
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint HD = 128u;
+layout(constant_id = 1) const uint OP = 0u;
+
+layout(binding = 0) buffer B0f { float f[]; } b0f;
+layout(binding = 0) buffer B0u { uint  u[]; } b0u;
+layout(binding = 1) buffer B1f { float f[]; } b1f;
+layout(binding = 1) buffer B1u { uint  u[]; } b1u;
+layout(binding = 2) buffer B2f { float f[]; } b2f;
+layout(binding = 2) buffer B2u { uint  u[]; } b2u;
+layout(binding = 3) buffer B3f { float f[]; } b3f;
+layout(binding = 3) buffer B3u { uint  u[]; } b3u;
+layout(binding = 4) buffer B4u { uint  u[]; } b4u;
+
+layout(push_constant) uniform PC {
+    uint layer_slot;
+    uint kv_len;
+    uint n_head;
+    uint n_kv;
+    uint n_segs_or_m;
+    uint split_k;
+    float scale;
+} pc;
+
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float warp_max(float v) {
+    v = max(v, subgroupShuffleXor(v, 16u));
+    v = max(v, subgroupShuffleXor(v, 8u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+
+const uint BR = 16u;
+const uint BC = 32u;
+
+shared float sh_q[128];
+shared float sh_o[8u * 128u];
+shared float sh_m[8];
+shared float sh_l[8];
+shared uint sh_K[BC][64];
+shared uint sh_V[BC][64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+    uint hd2 = HD >> 1u;
+
+    if (OP == 0u) {
+        uint sk_id = gl_WorkGroupID.x;
+        uint kvh = gl_WorkGroupID.y;
+        uint m_idx = gl_WorkGroupID.z;
+        uint pos0 = b4u.u[0];
+        uint q_pos = pos0 + m_idx;
+        uint total_k = q_pos + 1u;
+        uint per_sk = (total_k + pc.split_k - 1u) / pc.split_k;
+        uint k_beg = sk_id * per_sk;
+        uint k_end = min((sk_id + 1u) * per_sk, total_k);
+
+        uint gqa = pc.n_head / pc.n_kv;
+        uint h0 = kvh * gqa;
+        uint slot_u32 = 2u * pc.n_kv * hd2;
+        uint kv_layer_base = pc.layer_slot * pc.kv_len * slot_u32;
+
+        for (uint g = 0u; g < gqa; ++g) {
+            uint h = h0 + g;
+            if (k_beg >= k_end) {
+                if (tid == 0u) {
+                    uint ml_off = ((sk_id * pc.n_segs_or_m + m_idx) * pc.n_head + h) * 2u;
+                    b3f.f[ml_off + 0u] = -3.4e38;
+                    b3f.f[ml_off + 1u] = 0.0;
+                }
+                continue;
+            }
+            for (uint d = tid; d < HD; d += 256u) {
+                sh_q[d] = b0f.f[(m_idx * pc.n_head + h) * HD + d] * pc.scale;
+            }
+            barrier();
+
+            float m_loc = -3.4e38;
+            float l_loc = 0.0;
+            float o_acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+            for (uint kp = k_beg + warp; kp < k_end; kp += 8u) {
+                uint k_base = kv_layer_base + kp * slot_u32 + kvh * hd2;
+                float dot = 0.0;
+                for (uint k2 = 0u; k2 < 2u; ++k2) {
+                    uint p = k2 * 32u + lane;
+                    if (p < hd2) {
+                        vec2 kv = unpackHalf2x16(b1u.u[k_base + p]);
+                        dot = fma(kv.x, sh_q[p * 2u + 0u], dot);
+                        dot = fma(kv.y, sh_q[p * 2u + 1u], dot);
+                    }
+                }
+                float s = warp_sum(dot);
+                float m_new = max(m_loc, s);
+                float alpha = (m_loc > -1e30) ? exp(m_loc - m_new) : 0.0;
+                float w = exp(s - m_new);
+                l_loc = l_loc * alpha + w;
+                m_loc = m_new;
+
+                uint v_base = kv_layer_base + kp * slot_u32 + (pc.n_kv + kvh) * hd2;
+                for (uint k2 = 0u; k2 < 2u; ++k2) {
+                    uint p = k2 * 32u + lane;
+                    if (p < hd2) {
+                        vec2 vv = unpackHalf2x16(b1u.u[v_base + p]);
+                        o_acc[k2 * 2u + 0u] = fma(w, vv.x, o_acc[k2 * 2u + 0u] * alpha);
+                        o_acc[k2 * 2u + 1u] = fma(w, vv.y, o_acc[k2 * 2u + 1u] * alpha);
+                    }
+                }
+            }
+
+            if (lane == 0u) {
+                sh_m[warp] = m_loc;
+                sh_l[warp] = l_loc;
+            }
+            for (uint k2 = 0u; k2 < 2u; ++k2) {
+                uint p = k2 * 32u + lane;
+                if (p < hd2) {
+                    sh_o[warp * HD + p * 2u + 0u] = o_acc[k2 * 2u + 0u];
+                    sh_o[warp * HD + p * 2u + 1u] = o_acc[k2 * 2u + 1u];
+                }
+            }
+            barrier();
+
+            if (tid < HD) {
+                float gm = -3.4e38;
+                for (uint w = 0u; w < 8u; ++w) { gm = max(gm, sh_m[w]); }
+                float gl = 0.0;
+                float go = 0.0;
+                for (uint w = 0u; w < 8u; ++w) {
+                    if (sh_l[w] > 0.0) {
+                        float sc = exp(sh_m[w] - gm);
+                        gl += sh_l[w] * sc;
+                        go += sh_o[w * HD + tid] * sc;
+                    }
+                }
+                uint out_off = ((sk_id * pc.n_segs_or_m + m_idx) * pc.n_head + h) * HD + tid;
+                b2f.f[out_off] = (gl > 0.0) ? (go / gl) : 0.0;
+                if (tid == 0u) {
+                    uint ml_off = ((sk_id * pc.n_segs_or_m + m_idx) * pc.n_head + h) * 2u;
+                    b3f.f[ml_off + 0u] = gm;
+                    b3f.f[ml_off + 1u] = gl;
+                }
+            }
+            barrier();
+        }
+        return;
+    }
+
+    if (OP == 1u) {
+        uint h = gl_WorkGroupID.x;
+        uint m_idx = gl_WorkGroupID.y;
+        if (tid >= HD) { return; }
+        float gm = -3.4e38;
+        for (uint sk = 0u; sk < pc.split_k; ++sk) {
+            uint ml_off = ((sk * pc.n_segs_or_m + m_idx) * pc.n_head + h) * 2u;
+            gm = max(gm, b1f.f[ml_off]);
+        }
+        float gl = 0.0;
+        float go = 0.0;
+        for (uint sk = 0u; sk < pc.split_k; ++sk) {
+            uint ml_off = ((sk * pc.n_segs_or_m + m_idx) * pc.n_head + h) * 2u;
+            float m_sk = b1f.f[ml_off + 0u];
+            float l_sk = b1f.f[ml_off + 1u];
+            if (l_sk > 0.0) {
+                float w = l_sk * exp(m_sk - gm);
+                gl += w;
+                uint o_off = ((sk * pc.n_segs_or_m + m_idx) * pc.n_head + h) * HD + tid;
+                go += w * b0f.f[o_off];
+            }
+        }
+        b2f.f[(m_idx * pc.n_head + h) * HD + tid] = (gl > 0.0) ? (go / gl) : 0.0;
+        return;
+    }
+
+    // OP == 2: Causal NoPE FlashAttention-2 Prefill + Segmented `eval_logits_batch`
+    uint q_blk = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint seg_idx = gl_WorkGroupID.z;
+    if (seg_idx >= pc.n_segs_or_m || h >= pc.n_head) { return; }
+
+    uint seg_off = seg_idx * 8u;
+    uint seg_q_start = b3u.u[seg_off + 0u];
+    uint seg_q_end   = b3u.u[seg_off + 1u];
+    uint q_start = seg_q_start + q_blk * BR;
+    if (q_start >= seg_q_end) { return; }
+    uint q_len = min(BR, seg_q_end - q_start);
+    uint kvh = h / (pc.n_head / pc.n_kv);
+    uint pos0 = b3u.u[seg_off + 6u];
+    uint ks1_beg = b3u.u[seg_off + 4u];
+
+    uint slot_u32 = 2u * pc.n_kv * hd2;
+    uint kv_layer_base = pc.layer_slot * pc.kv_len * slot_u32;
+
+    uint t0 = q_start + warp * 2u;
+    uint t1 = t0 + 1u;
+    bool v0 = (t0 < seg_q_end);
+    bool v1 = (t1 < seg_q_end);
+
+    vec2 q0[2] = vec2[2](vec2(0.0), vec2(0.0));
+    vec2 q1[2] = vec2[2](vec2(0.0), vec2(0.0));
+    for (uint p = 0u; p < 2u; ++p) {
+        uint col2 = p * 32u + lane;
+        if (col2 < hd2) {
+            if (v0) {
+                uint qb = (t0 * pc.n_head + h) * HD + col2 * 2u;
+                q0[p] = vec2(b0f.f[qb], b0f.f[qb + 1u]) * pc.scale;
+            }
+            if (v1) {
+                uint qb = (t1 * pc.n_head + h) * HD + col2 * 2u;
+                q1[p] = vec2(b0f.f[qb], b0f.f[qb + 1u]) * pc.scale;
+            }
+        }
+    }
+
+    float m0 = -3.4e38, l0 = 0.0;
+    float m1 = -3.4e38, l1 = 0.0;
+    vec2 o0[2] = vec2[2](vec2(0.0), vec2(0.0));
+    vec2 o1[2] = vec2[2](vec2(0.0), vec2(0.0));
+
+    uint max_causal_k = ks1_beg + (q_start - seg_q_start) + q_len - 1u;
+
+    for (uint span = 0u; span < 2u; ++span) {
+        uint ks_beg = b3u.u[seg_off + 2u + span * 2u];
+        uint ks_end = b3u.u[seg_off + 3u + span * 2u];
+        if (span == 1u) {
+            ks_end = min(ks_end, max_causal_k + 1u);
+        }
+        for (uint k_start = ks_beg; k_start < ks_end; k_start += BC) {
+            uint k_len = min(BC, ks_end - k_start);
+
+            for (uint c = warp; c < BC; c += 8u) {
+                if (c < k_len) {
+                    uint k_base = kv_layer_base + (k_start + c) * slot_u32 + kvh * hd2;
+                    uint v_base = kv_layer_base + (k_start + c) * slot_u32 + (pc.n_kv + kvh) * hd2;
+                    for (uint col2 = lane; col2 < hd2; col2 += 32u) {
+                        sh_K[c][col2] = b1u.u[k_base + col2];
+                        sh_V[c][col2] = b1u.u[v_base + col2];
+                    }
+                }
+            }
+            barrier();
+
+            for (uint c = 0u; c < k_len; ++c) {
+                uint k_abs = k_start + c;
+                float d0 = 0.0, d1 = 0.0;
+                for (uint p = 0u; p < 2u; ++p) {
+                    uint col2 = p * 32u + lane;
+                    if (col2 < hd2) {
+                        vec2 kv = unpackHalf2x16(sh_K[c][col2]);
+                        d0 += dot(q0[p], kv);
+                        d1 += dot(q1[p], kv);
+                    }
+                }
+                float s0 = warp_sum(d0);
+                float s1 = warp_sum(d1);
+
+                bool c0_ok = v0 && ((span == 0u) || (k_abs <= ks1_beg + (t0 - seg_q_start)));
+                bool c1_ok = v1 && ((span == 0u) || (k_abs <= ks1_beg + (t1 - seg_q_start)));
+
+                float mn0 = c0_ok ? max(m0, s0) : m0;
+                float a0 = (c0_ok && m0 > -1e30) ? exp(m0 - mn0) : (c0_ok ? 0.0 : 1.0);
+                float w0 = c0_ok ? exp(s0 - mn0) : 0.0;
+                if (c0_ok) { l0 = l0 * a0 + w0; m0 = mn0; }
+
+                float mn1 = c1_ok ? max(m1, s1) : m1;
+                float a1 = (c1_ok && m1 > -1e30) ? exp(m1 - mn1) : (c1_ok ? 0.0 : 1.0);
+                float w1 = c1_ok ? exp(s1 - mn1) : 0.0;
+                if (c1_ok) { l1 = l1 * a1 + w1; m1 = mn1; }
+
+                for (uint p = 0u; p < 2u; ++p) {
+                    uint col2 = p * 32u + lane;
+                    if (col2 < hd2) {
+                        vec2 vv = unpackHalf2x16(sh_V[c][col2]);
+                        o0[p] = o0[p] * a0 + w0 * vv;
+                        o1[p] = o1[p] * a1 + w1 * vv;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    float inv0 = (l0 > 0.0) ? (1.0 / l0) : 0.0;
+    float inv1 = (l1 > 0.0) ? (1.0 / l1) : 0.0;
+    for (uint p = 0u; p < 2u; ++p) {
+        uint col2 = p * 32u + lane;
+        if (col2 < hd2) {
+            if (v0) { b2u.u[(t0 * pc.n_head + h) * hd2 + col2] = packHalf2x16(clamp(o0[p] * inv0, vec2(-65504.0), vec2(65504.0))); }
+            if (v1) { b2u.u[(t1 * pc.n_head + h) * hd2 + col2] = packHalf2x16(clamp(o1[p] * inv1, vec2(-65504.0), vec2(65504.0))); }
+        }
+    }
+}

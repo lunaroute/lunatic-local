@@ -1,0 +1,123 @@
+use anyhow::{ensure, Result};
+use lunatic_local::catalog::{glimmer_kv_gib, BackendKind, GLIMMER_SCRATCH_GIB};
+
+pub fn matches(g: &gguf::Gguf) -> bool {
+    g.meta.get_str("general.architecture") == Some("muse-glimmer")
+}
+
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub fn bench(
+    g: &gguf::Gguf,
+    pp: u64,
+    decode: u64,
+    trials: u64,
+    draft: Option<&std::path::Path>,
+    n: usize,
+) -> Result<()> {
+    use std::time::Instant;
+    ensure!(
+        pp > 0 && decode > 0 && trials > 0 && pp.saturating_add(decode) <= 1_048_576,
+        "expected positive --pp, --n-gen and --iters within model context"
+    );
+    info(g, pp + decode, 1, draft.filter(|_| n != 0), 1)?;
+    let (gpu, mut graph) = model::glimmer::Glimmer::open(g, (pp + decode) as u32, draft, n)?;
+    // Warm up the pipelines, but never count a prompt-cache hit as prefill.
+    let mut ids: Vec<_> = (0..pp).map(|i| (i % 256) as u32).collect();
+    for trial in 0..=trials {
+        graph.reset();
+        let start = Instant::now();
+        let (logits, hit) = graph.eval_logits(&gpu, &ids)?;
+        let prefill = start.elapsed().as_secs_f64();
+        ensure!(
+            hit == 0 && logits.iter().all(|x| x.is_finite()),
+            "invalid prefill"
+        );
+        ids.push(model::sample::argmax(&logits));
+        let start = Instant::now();
+        let before = graph.draft_stats();
+        let mut count = 0;
+        let hit = graph.generate(&gpu, &ids, decode as usize, None, &mut |_| {
+            count += 1;
+            true
+        })?;
+        let elapsed = start.elapsed().as_secs_f64();
+        ensure!(
+            hit == pp as usize && count == decode,
+            "unexpected decode length"
+        );
+        ids.pop();
+        if trial != 0 {
+            if let (Some((r, a, p)), Some((rr, aa, pp))) = (before, graph.draft_stats()) {
+                println!(
+                    "Speculative: {} rounds, accepted {}/{} proposals",
+                    rr - r,
+                    aa - a,
+                    pp - p
+                );
+            }
+            println!(
+                "trial {trial}: pp{pp} {:.2} tok/s, greedy decode {decode} {:.2} tok/s",
+                pp as f64 / prefill,
+                decode as f64 / elapsed
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path>, tp: u32) -> Result<()> {
+    ensure!(
+        slots == 1 && (1..=1_048_576).contains(&ctx),
+        "Glimmer requires one slot and 1..1048576 context tokens"
+    );
+    let host = lunatic_local::probe::detect_host();
+    let primary = host.primary_gpus();
+    let backend = primary.first().map(|gpu| gpu.backend).unwrap_or_else(|| {
+        if cfg!(target_os = "macos") { BackendKind::Metal }
+        else if cfg!(feature = "cuda") { BackendKind::Cuda }
+        else { BackendKind::Vulkan }
+    });
+    let cuda = backend == BackendKind::Cuda;
+    ensure!(tp == 1 || (cuda && matches!(tp, 2 | 4)), "Glimmer supports TP=1 or CUDA Q4_K TP=2|4");
+    let q4k = cuda && lunatic_local::budget::glimmer_cuda_q4k(g, tp)?;
+    let flag = |key| std::env::var(key).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let force_q8 = flag("LUNATIC_GLIMMER_KV_Q8");
+    ensure!(!q4k || !force_q8, "CUDA Glimmer Q4_K requires FP16 KV; remove --kv-q8");
+    let budget = host.budget_per_gpu_gib(tp);
+    let weights = g.path.metadata()?.len() as f64 / 1_073_741_824.0 / f64::from(tp);
+    let fp16_kv = glimmer_kv_gib(ctx as u32, 1) / f64::from(tp.min(2));
+    let force_f16 = flag("LUNATIC_GLIMMER_KV_F16");
+    let q8 = match backend {
+        BackendKind::Metal | BackendKind::Cpu => force_q8,
+        BackendKind::Vulkan => !force_f16,
+        BackendKind::Cuda => {
+            let roomy = primary.first().is_some_and(|gpu| gpu.vram_total_gib >= 40.0)
+                && budget >= weights + fp16_kv + 6.0;
+            !q4k && (force_q8 || !(force_f16 || roomy))
+        }
+    };
+    let (kv, kv_kind) = if q8 && cuda {
+        // Blackwell always retains FP16 SWA; only the 13 global layers use Q8_0.
+        let global = 13.0 * ctx as f64 * 1024.0 / 1_073_741_824.0;
+        (fp16_kv - global * (1.0 - 272.0 / 512.0), "FP16 SWA + Q8_0 global")
+    } else if q8 {
+        (fp16_kv * (272.0 / 512.0), "Q8_0")
+    } else {
+        (fp16_kv, "FP16")
+    };
+    let mut total = weights + kv + GLIMMER_SCRATCH_GIB;
+    if let Some(path) = draft {
+        // Budget for adaptive mode's full 64-token verifier scratch.
+        let assistant = (path.metadata()?.len() + (136 << 20)) as f64 / 1_073_741_824.;
+        println!("DFlash-2 weights + KV/scratch ~{assistant:.2} GiB");
+        total += assistant;
+    }
+    let label = if q4k { "CUDA Q4_K" } else { backend.label() };
+    println!(
+        "Muse Glimmer · native {label} · TP={tp} · {ctx} tokens\nweights {weights:.2} GiB/GPU, {kv_kind} KV (39 SWA + 13 global) {kv:.2} GiB/GPU, scratch ~{GLIMMER_SCRATCH_GIB} GiB\nestimated total {total:.2} GiB/GPU / {label} budget {budget:.2} GiB/GPU"
+    );
+    if total > budget {
+        eprintln!("warning: exceeds working set; expect paging or allocation failure");
+    }
+    Ok(())
+}

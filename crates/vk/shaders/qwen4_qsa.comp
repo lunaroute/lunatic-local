@@ -143,7 +143,11 @@ float apply_partial_imrope(float v, uint t, uint pt, uint py, uint px, uint n_ro
 uvec3 read_mrope_b7(uint tok_m, uint kv_pos) {
     if ((b7u.u[3] & 0x80000000u) != 0u) {
         uint mode = b7u.u[4];
-        if (mode == 1u) {
+        if (mode == 3u) {
+            // Physical KV rows stay disjoint while siblings share positions.
+            uint fork = (b7u.u[3] >> 16u) & 255u, side = (b7u.u[3] >> 8u) & 255u;
+            return uvec3(tok_m < side ? kv_pos : kv_pos - (side - fork));
+        } else if (mode == 1u) {
             uint rp = b7u.u[5] + tok_m;
             return uvec3(rp, rp, rp);
         } else if (mode == 2u) {

@@ -4,8 +4,10 @@ const OWNED: &[&str] = &[
     "ink_attn_prefill_wmma", "ink_kv_prep", "ink_kv_prep_sc", "dspark_ops", "dspark_ops_sc", "gemm_f32", "gemm_f32_sc", "gemm_q8", "gemm_q8_wmma",
     "gemm_kq", "gemm_kq_wmma", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_sc", "gemm_misc_moe_wmma",
     "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
-    "qwen4_gdn_chunk", "qwen4_gdn_chunk_wmma", "qwen4_qsa_fa", "qwen4_qsa_fa_wmma", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops", "qwen4_pf_ops_sc",
-    "flint_ops", "flint_ops_sc", "flint_attn", "flint_attn_wmma", "vit_ops", "vit_ops_sc", "vit_fa_xmx", "q6kp_screen", "q6kp_screen_sc",
+    "qwen4_gdn_chunk", "qwen4_gdn_chunk_wmma", "qwen4_qsa_fa", "qwen4_qsa_fa_wmma", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
+    "flint_ops", "flint_attn", "flint_attn_wmma", "glimmer_ops", "vit_ops", "vit_fa_xmx", "q6kp_screen",
+    "nemotron_decision_ops", "nemotron_decision_attn",
+    "nemotron_h_ops", "nemotron_h_attn", "nemotron_h_moe_mm", "nemotron_h_ssd_chunk",
 ];
 
 // Shaders with a native `.metal` port: the `LUNATIC_*_NATIVE=0` fallback blob
@@ -20,20 +22,20 @@ fn main() {
     use std::process::Command;
     let out = std::env::var("OUT_DIR").unwrap();
     let vk_shaders = std::path::Path::new("../vk/shaders").canonicalize().expect("shader dir");
-    for s in OWNED {
-        println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{s}.comp")).display());
-    }
+    println!("cargo:rerun-if-changed={}", vk_shaders.join("asr_common.glsl").display());
     println!("cargo:rerun-if-changed={}", vk_shaders.join("gemv_tables.inc").display());
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED {
+    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32"]) {
+        println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
         let combined = src.replace("// TABLES-HERE", &tables);
         let tmp = format!("{out}/{shader}_combined.comp");
         std::fs::write(&tmp, &combined).expect("write combined shader");
         let ok = Command::new("glslc")
+            .arg(format!("-I{}", vk_shaders.display()))
             .args([
                 "--target-env=vulkan1.3", "-O",
                 "-o", &format!("{out}/{shader}.spv"),
@@ -47,13 +49,24 @@ fn main() {
         std::fs::copy(format!("{out}/{shader}.spv"), format!("{out}/{shader}_sc.spv"))
             .unwrap_or_else(|e| panic!("copy {shader}.spv -> {shader}_sc.spv: {e}"));
     }
-    // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm & qwen4_moe_mm!
-    for shader in ["qwen4_mm", "qwen4_moe_mm"] {
+    // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm, qwen4_moe_mm, nemotron_h_moe_mm & QSA!
+    for (shader, variant, flags) in [
+        ("qwen4_mm", "wmma", &["-DRDNA3_WMMA=1"][..]),
+        ("qwen4_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
+        ("nemotron_h_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
+        ("qwen4_qsa_idx", "wmma", &["-DRDNA3_WMMA=1"]),
+        ("qwen4_qsa_fa_wmma", "gather", &["-DGATHER=1"]),
+        ("qwen4_qsa_fa_wmma", "int8", &["-DINT8_QK=1"]),
+        ("qwen4_qsa_fa_wmma", "gather_int8", &["-DGATHER=1", "-DINT8_QK=1"]),
+    ] {
         let tmp = format!("{out}/{shader}_combined.comp");
         let ok = Command::new("glslc")
             .args([
-                "--target-env=vulkan1.3", "-O", "-DRDNA3_WMMA=1",
-                "-o", &format!("{out}/{shader}_wmma.spv"),
+                "--target-env=vulkan1.3", "-O",
+            ])
+            .args(flags)
+            .args([
+                "-o", &format!("{out}/{shader}_{variant}.spv"),
                 &tmp,
             ])
             .status()
@@ -127,6 +140,13 @@ fn main() {
                 continue;
             }
             validate_vulkan_glsl(shader, &combined);
+            if *shader == "nemotron_h_moe_mm" {
+                validate_vulkan_glsl_defines(
+                    "nemotron_h_moe_mm_wmma",
+                    &combined,
+                    &[("RDNA3_WMMA", Some("1"))],
+                );
+            }
             let blob = pack_native_metal(&msl);
             std::fs::write(&out_spv, blob).unwrap_or_else(|e| panic!("write {shader}.spv: {e}"));
             let _ = std::fs::write(&out_tag, h);
@@ -140,6 +160,13 @@ fn main() {
                 continue;
             }
             validate_vulkan_glsl(shader, &combined);
+            if *shader == "nemotron_h_moe_mm" {
+                validate_vulkan_glsl_defines(
+                    "nemotron_h_moe_mm_wmma",
+                    &combined,
+                    &[("RDNA3_WMMA", Some("1"))],
+                );
+            }
             let blob = if combined.contains("GL_KHR_cooperative_matrix") {
                 pack_stub_metal()
             } else {
@@ -150,12 +177,22 @@ fn main() {
             write_sc(shader, &combined, false, &out_spv);
         }
     }
-    // Stub AMD RDNA 3.5 Wave32 (`_wmma`) variants referenced by `kernels::qwen4` (`use_w32` is false on Metal).
-    for w in ["qwen4_mm_wmma", "qwen4_moe_mm_wmma"] {
+    // Stub AMD RDNA 3.5 Wave32 (`_wmma`) variants referenced by `kernels::qwen4` / `kernels::nemotron_h` (`use_w32` is false on Metal).
+    for w in ["qwen4_mm_wmma", "qwen4_moe_mm_wmma", "nemotron_h_moe_mm_wmma"] {
         let p = format!("{out}/{w}.spv");
         if !std::path::Path::new(&p).exists() {
             std::fs::write(&p, pack_stub_metal()).unwrap_or_else(|e| panic!("write {w}.spv: {e}"));
         }
+    }
+    // macOS-only native Metal shaders (no Vulkan GLSL counterpart needed yet).
+    for mshader in ["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops"] {
+        let msl_path = metal_dir.join(format!("{mshader}.metal"));
+        println!("cargo:rerun-if-changed={}", msl_path.display());
+        let msl = std::fs::read_to_string(&msl_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", msl_path.display()));
+        let blob = pack_native_metal(&msl);
+        std::fs::write(format!("{out}/{mshader}.spv"), blob)
+            .unwrap_or_else(|e| panic!("write {mshader}.spv: {e}"));
     }
 }
 
@@ -264,6 +301,11 @@ int lunatic_dp4a(int a, int b) {
 
 #[cfg(target_os = "macos")]
 fn validate_vulkan_glsl(name: &str, raw_glsl: &str) {
+    validate_vulkan_glsl_defines(name, raw_glsl, &[]);
+}
+
+#[cfg(target_os = "macos")]
+fn validate_vulkan_glsl_defines(name: &str, raw_glsl: &str, defines: &[(&str, Option<&str>)]) {
     use glslang::{
         Compiler as GlslCompiler, CompilerOptions as GlslOpts, ShaderInput, ShaderMessage,
         ShaderSource, ShaderStage, SpirvVersion, Target, VulkanVersion,
@@ -279,7 +321,6 @@ fn validate_vulkan_glsl(name: &str, raw_glsl: &str) {
         version_profile: None,
         messages: ShaderMessage::DEFAULT | ShaderMessage::VULKAN_RULES | ShaderMessage::SPV_RULES,
     };
-    let defines: &[(&str, Option<&str>)] = &[];
     let input = ShaderInput::new(&source, ShaderStage::Compute, &g_opts, Some(defines), None)
         .unwrap_or_else(|e| panic!("Vulkan GLSL input failed for {name}.comp: {e:?}"));
     let shader = compiler

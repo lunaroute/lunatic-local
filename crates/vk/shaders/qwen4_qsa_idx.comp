@@ -66,14 +66,26 @@ shared uint ht_mask[HT_SZ];
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint pos0 = fr.u[0];
+    uint n_segs = ((fr.u[3] & 0x40000000u) != 0u) ? fr.u[5] : 0u;
 
     // ---- OP 2: 4-Query SLM Hash Union (`sel[4*g..4*g+4]` -> `sc[g * 2049]`) ----
     if (SPEC_OP == 2u) {
         uint g = gl_WorkGroupID.x;
         uint N = pc.q_cnt;
-        uint q0 = g * 4u;
-        if (q0 >= N) { return; }
-        uint q_len = min(4u, N - q0);
+        uint seg_off = 0u;
+        uint seg_gbase = 0u;
+        if (n_segs > 0u) {
+            uint seg_idx = gl_WorkGroupID.z;
+            if (seg_idx >= n_segs) { return; }
+            uint stab = fr.u[6] + seg_idx * 4u;
+            seg_off = fr.u[stab];
+            N = fr.u[stab + 1u];
+            seg_gbase = fr.u[stab + 3u];
+        }
+        uint q_local = g * 4u;
+        if (q_local >= N) { return; }
+        uint q_len = min(4u, N - q_local);
+        uint q0 = seg_off + q_local;
 
         for (uint i = tid; i < 4096u; i += 256u) {
             ht_key[i] = 0xFFFFFFFFu;
@@ -103,7 +115,7 @@ void main() {
         barrier();
 
         // Compact unique (blk << 4) | mask4 into sc[g * 2049 + 1 + dst]
-        uint obase = g * UNION_STRIDE;
+        uint obase = (seg_gbase + g) * UNION_STRIDE;
         for (uint i = tid; i < 4096u; i += 256u) {
             uint key = ht_key[i];
             if (key != 0xFFFFFFFFu) {
@@ -122,13 +134,27 @@ void main() {
     if (SPEC_OP == 0u) {
         uint q_blk = gl_WorkGroupID.x;
         uint k_blk = gl_WorkGroupID.y;
-        uint q0 = q_blk * 32u;
         uint k0 = k_blk * 32u;
-        if (q0 >= pc.q_cnt) { return; }
-        uint q_len = min(32u, pc.q_cnt - q0);
-        uint max_pool_valid = (pos0 + pc.q_off + q0 + q_len) >> 2u;
+        uint seg_off = 0u;
+        uint seg_len = pc.q_cnt;
+        uint seg_pbase = 0u;
+        if (n_segs > 0u) {
+            uint seg_idx = gl_WorkGroupID.z;
+            if (seg_idx >= n_segs) { return; }
+            uint stab = fr.u[6] + seg_idx * 4u;
+            seg_off = fr.u[stab];
+            seg_len = fr.u[stab + 1u];
+            seg_pbase = fr.u[stab + 2u];
+        }
+        uint q0 = q_blk * 32u;
+        if (q0 >= seg_len) { return; }
+        uint q_len = min(32u, seg_len - q0);
+        uint max_pool_valid = (pos0 + ((n_segs > 0u) ? 0u : pc.q_off) + q0 + q_len) >> 2u;
         if (k0 >= max_pool_valid) { return; }
         uint k_len = min(32u, max_pool_valid - k0);
+        uint prefix_pool = pos0 >> 2u;
+        uint q_iq0 = (n_segs > 0u) ? (seg_off + q0) : (pc.q_off + q0);
+        uint q_sc0 = (n_segs > 0u) ? (seg_off + q0) : q0;
 
         uint sg = tid >> 4u;
         uint lane = tid & 15u;
@@ -137,7 +163,9 @@ void main() {
         for (uint c = sg; c < 32u; c += 8u) {
             uint dst = c * SD;
             if (c < k_len) {
-                uint kb = kp_layer_base + (k0 + c) * HD2;
+                uint log_kb = k0 + c;
+                uint phys_kb = (n_segs > 0u && log_kb >= prefix_pool) ? (seg_pbase + (log_kb - prefix_pool)) : log_kb;
+                uint kb = kp_layer_base + phys_kb * HD2;
                 sh_k[dst + 0u  + lane] = f16vec2(unpackHalf2x16(kp.u[kb + 0u  + lane]));
                 sh_k[dst + 16u + lane] = f16vec2(unpackHalf2x16(kp.u[kb + 16u + lane]));
                 sh_k[dst + 32u + lane] = f16vec2(unpackHalf2x16(kp.u[kb + 32u + lane]));
@@ -150,22 +178,31 @@ void main() {
             }
         }
 
+        // Staging above uses logical 16-lane groups on both devices. Each
+        // Wave32 then computes a 16x16 tile (even/odd rows per half-wave).
+#ifdef RDNA3_WMMA
+        const uint TM = 16u;
+        uint sg_q = gl_SubgroupID & 1u;
+        uint sg_k = gl_SubgroupID >> 1u;
+#else
+        const uint TM = 8u;
         uint sg_q = sg & 3u;
         uint sg_k = sg >> 2u;
-        uint r0 = sg_q * 8u;
+#endif
+        uint r0 = sg_q * TM;
         uint c0 = sg_k * 16u;
 
         float tot[8];
         [[unroll]] for (uint e = 0u; e < 8u; ++e) { tot[e] = 0.0; }
 
-        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma;
+        coopmat<float16_t, gl_ScopeSubgroup, TM, 16, gl_MatrixUseA> ma;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
 
         [[unroll]] for (uint h = 0u; h < 4u; ++h) {
             for (uint r = sg; r < 32u; r += 8u) {
                 uint dst = r * SD;
                 if (r < q_len) {
-                    uint qb = ((pc.q_off + q0 + r) * 4u + h) * HD2;
+                    uint qb = ((q_iq0 + r) * 4u + h) * HD2;
                     sh_q[dst + 0u  + lane] = f16vec2(unpackHalf2x16(iq.u[qb + 0u  + lane]));
                     sh_q[dst + 16u + lane] = f16vec2(unpackHalf2x16(iq.u[qb + 16u + lane]));
                     sh_q[dst + 32u + lane] = f16vec2(unpackHalf2x16(iq.u[qb + 32u + lane]));
@@ -179,8 +216,8 @@ void main() {
             }
             barrier();
 
-            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> dot32 =
-                coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float, gl_ScopeSubgroup, TM, 16, gl_MatrixUseAccumulator> dot32 =
+                coopmat<float, gl_ScopeSubgroup, TM, 16, gl_MatrixUseAccumulator>(0.0);
             [[unroll]] for (uint ks = 0u; ks < 8u; ++ks) {
                 coopMatLoad(ma, sh_q, r0 * SD + ks * 8u, SD, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(mb, sh_k, c0 * SD + ks * 8u, SD, gl_CooperativeMatrixLayoutColumnMajor);
@@ -192,15 +229,19 @@ void main() {
             barrier();
         }
 
-        uint sc_stride2 = pc.max_pool >> 1u;
+        uint sc_stride2 = (pc.max_pool + 1u) >> 1u;
         uint col = k0 + c0 + lane;
         uint col2 = col >> 1u;
         [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+#ifdef RDNA3_WMMA
+            uint r = r0 + 2u*e + (gl_SubgroupInvocationID >> 4u);
+#else
             uint r = r0 + e;
+#endif
             float v0 = tot[e] * pc.scale;
             float v1 = subgroupShuffleXor(v0, 1u);
             if (r < q_len && (lane & 1u) == 0u && col < pc.max_pool) {
-                sc.u[(q0 + r) * sc_stride2 + col2] = packHalf2x16(vec2(v0, v1));
+                sc.u[(q_sc0 + r) * sc_stride2 + col2] = packHalf2x16(vec2(v0, v1));
             }
         }
         return;
@@ -208,9 +249,18 @@ void main() {
 
     // ---- OP 1: Zero-Skip 3-Pass O(N) FP16 Radix Top-512 Emitter (256 threads = 1 WG per query!) ----
     uint q_loc = gl_WorkGroupID.x;
-    if (q_loc >= pc.q_cnt) { return; }
-    uint q = pc.q_off + q_loc;
-    uint pos = pos0 + q;
+    uint seg_off = 0u;
+    uint seg_len = pc.q_cnt;
+    if (n_segs > 0u) {
+        uint seg_idx = gl_WorkGroupID.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = fr.u[6] + seg_idx * 4u;
+        seg_off = fr.u[stab];
+        seg_len = fr.u[stab + 1u];
+    }
+    if (q_loc >= seg_len) { return; }
+    uint q = (n_segs > 0u) ? (seg_off + q_loc) : (pc.q_off + q_loc);
+    uint pos = pos0 + ((n_segs > 0u) ? q_loc : q);
     uint n_pool = (pos + 1u) >> 2u;
     uint obase = q * pc.top_blk;
 
@@ -221,8 +271,8 @@ void main() {
         return;
     }
 
-    uint sc_stride2 = pc.max_pool >> 1u;
-    uint sc_base = q_loc * sc_stride2;
+    uint sc_stride2 = (pc.max_pool + 1u) >> 1u;
+    uint sc_base = ((n_segs > 0u) ? q : q_loc) * sc_stride2;
     uint n_pairs = n_pool >> 1u;
     bool has_odd = (n_pool & 1u) != 0u;
 

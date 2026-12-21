@@ -8,6 +8,7 @@
 #include <atomic>
 #include <mutex>
 #include <vector>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include "metal_rt.h"
@@ -330,6 +331,16 @@ static void flush_residency_locked(LmtlDevice* dev) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         return;
     }
+    // A synchronous wait skips the listener queue and its extra wakeup for
+    // long decode steps. Fall back to the listener for very long submissions.
+    static const bool direct_wait = [] {
+        const char* value = std::getenv("LUNATIC_MTL_DIRECT_WAIT");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (direct_wait && [dev->shared_event waitUntilSignaledValue:target timeoutMS:1000]) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return;
+    }
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [dev->shared_event notifyListener:dev->event_listener
                               atValue:target
@@ -343,6 +354,10 @@ static void flush_residency_locked(LmtlDevice* dev) {
 }
 
 extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
+    return lmtl_device_create_streaming(0, err_out, err_cap);
+}
+
+extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char* err_out, size_t err_cap) {
     @autoreleasepool {
         const char* no_gpu = std::getenv("LUNATIC_FORCE_NO_GPU");
         if (no_gpu && std::strcmp(no_gpu, "0") != 0 && no_gpu[0] != '\0') {
@@ -403,6 +418,24 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
         dev->info.max_threads_per_tg = (uint32_t)mtl.maxThreadsPerThreadgroup.width;
         dev->info.max_tg_mem_bytes = (uint32_t)mtl.maxThreadgroupMemoryLength;
         dev->info.recommended_ws = (uint64_t)mtl.recommendedMaxWorkingSetSize;
+        if (residency_cap && residency_cap < dev->info.recommended_ws) {
+            dev->info.recommended_ws = residency_cap;
+        }
+        // Optional hard cap on the Metal residency working set: `LUNATIC_GPU_WS_MB=<MiB>`.
+        // `rebalance_import_residency_locked()` wires (`requestResidency`) every imported `.qsc`
+        // window up to `recommended_ws - 64 MiB`. On a 16 GiB Mac (`recommended_ws` = 11.84 GiB)
+        // a cap can leave imported weights outside the set. Metal 4 address-based
+        // dispatch cannot rely on those weights faulting in automatically.
+        if (const char* ws_mb = std::getenv("LUNATIC_GPU_WS_MB")) {
+            char* end = nullptr;
+            unsigned long long mb = std::strtoull(ws_mb, &end, 10);
+            if (end && end != ws_mb && mb >= 256) {
+                uint64_t cap = (uint64_t)mb << 20;
+                if (cap < dev->info.recommended_ws) {
+                    dev->info.recommended_ws = cap;
+                }
+            }
+        }
         dev->info.max_buf_len = (uint64_t)mtl.maxBufferLength;
         long ps = sysconf(_SC_PAGESIZE);
         dev->info.page_size = (ps > 0) ? (uint64_t)ps : 16384ull;
@@ -468,7 +501,7 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
         dev->dyn_push_cap = 0;
         dev->event_seq = 0;
         const char* m4_env = std::getenv("LUNATIC_METAL4");
-        bool want_m4 = !(m4_env && std::strcmp(m4_env, "0") == 0);
+        bool want_m4 = !residency_cap && !(m4_env && std::strcmp(m4_env, "0") == 0);
 #if LUNATIC_HAS_MTL4_SDK
         if (want_m4) {
             if (macos_at_least(26)) {
@@ -651,6 +684,16 @@ extern "C" void lmtl_buf_destroy(LmtlDevice* dev, LmtlBuf* buf) {
         buf->buf = nil;
         delete buf;
     }
+}
+
+extern "C" uint64_t lmtl_nonresident_import_bytes(LmtlDevice* dev) {
+    std::lock_guard<std::mutex> lk(dev->mu);
+    rebalance_import_residency_locked(dev);
+    uint64_t missing = 0;
+    for (auto* b : dev->import_bufs) {
+        if (!b->in_residency) missing += b->size;
+    }
+    return missing;
 }
 
 extern "C" void lmtl_buf_note_hotness(
@@ -914,7 +957,8 @@ static int execute_steps_locked(
     uint64_t push_gpu_base,
     double* out_total_secs,
     char* err_out,
-    size_t err_cap
+    size_t err_cap,
+    id<MTLCommandBuffer> __strong *pending = nullptr
 ) {
     if (steps.empty()) {
         if (out_total_secs) *out_total_secs = 0.0;
@@ -1159,6 +1203,14 @@ static int execute_steps_locked(
     std::atomic_thread_fence(std::memory_order_seq_cst);
     double t0 = now_secs();
     [cb commit];
+    if (pending) {
+        // Tracked buffers on the same queue preserve data dependencies. Commit
+        // the next pass before waiting so its transient pages can be wired now.
+        id<MTLCommandBuffer> prev = *pending;
+        *pending = cb;
+        if (!prev) return 0;
+        cb = prev;
+    }
     [cb waitUntilCompleted];
     std::atomic_thread_fence(std::memory_order_seq_cst);
     double t1 = now_secs();
@@ -1326,6 +1378,34 @@ extern "C" LmtlRecorded* lmtl_record_ops(
             }
         }
         return rec;
+    }
+}
+
+extern "C" int lmtl_submit_streaming(LmtlDevice* dev, LmtlRecorded* const* recs,
+                                      size_t count, char* err_out, size_t err_cap) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
+        std::lock_guard<std::mutex> lk(dev->mu);
+        if (dev->use_metal4) {
+            set_err(err_out, err_cap, "Metal 3 queue required");
+            return -1;
+        }
+        id<MTLCommandBuffer> pending = nil;
+        int rc = 0;
+        for (size_t i = 0; i < count && !rc; ++i) {
+            auto* rec = recs[i];
+            rc = execute_steps_locked(dev, rec->steps, rec->buf_refs, rec->push_bytes.data(),
+                                      0, nullptr, err_out, err_cap, &pending);
+        }
+        // Drain even on failure: commands reference the caller's live buffers.
+        if (pending) {
+            [pending waitUntilCompleted];
+            if (!rc && pending.status == MTLCommandBufferStatusError) {
+                set_err(err_out, err_cap, pending.error ? [[pending.error localizedDescription] UTF8String] : "streaming command buffer failed");
+                rc = -1;
+            }
+        }
+        return rc;
     }
 }
 

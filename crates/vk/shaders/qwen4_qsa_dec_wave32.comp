@@ -1,0 +1,108 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Same push constants, dispatch grid and scratch layout as qwen4_qsa_dec_xmx.
+// Each Wave32 owns one query and streams a contiguous partition of KV. Eight
+// waves share the same KV head in cache. No cross-wave sync inside the loop.
+layout(local_size_x=256) in;
+layout(constant_id=0) const uint STAGE=0;
+layout(constant_id=1) const uint Q8=0;
+layout(binding=0) buffer QueryGate { float x[]; };
+layout(binding=1) readonly buffer Kv { uint kv[]; };
+layout(binding=1) readonly buffer Part { float part[]; };
+layout(binding=2) readonly buffer Select { uint sel[]; };
+layout(binding=2) readonly buffer Stats { vec2 stats[]; };
+layout(binding=3) writeonly buffer Out { float outp[]; };
+layout(binding=3) writeonly buffer Codes { uint codes[]; };
+layout(binding=4) writeonly buffer Meta { float meta[]; };
+layout(binding=5) readonly buffer Frame { uint pos; };
+layout(push_constant) uniform PC {
+    uint layer, ctx, nh, nk, top, splits;
+    float scale;
+} pc;
+const uint WORDS = Q8 != 0 ? 68 : 128;
+#define lane gl_SubgroupInvocationID
+#define wave gl_SubgroupID
+
+// Consecutive lanes consume consecutive 32-bit words, in two 128-wide stripes.
+vec4 row(uint base, uint offset) {
+    if (Q8 == 0) {
+        uint i = base + offset * 2;
+        return vec4(unpackHalf2x16(kv[i]), unpackHalf2x16(kv[i+1]));
+    }
+    float d = unpackHalf2x16(kv[base + offset/16])[(offset/8)&1];
+    int p = int(kv[base + 4 + offset]);
+    return d * vec4(bitfieldExtract(p,0,8), bitfieldExtract(p,8,8),
+                    bitfieldExtract(p,16,8), p>>24);
+}
+uint lengthKV(uint tok) {
+    uint n = pos+tok+1;
+    return n/4 > pc.top ? pc.top*4 + (n&3) : n;
+}
+uint activeSplits(uint n) { return min(pc.splits, (n+31)/32); }
+
+void streamKV() {
+    uint gqa = pc.nh/pc.nk, blocks = (gqa+7)/8;
+    uint y = gl_WorkGroupID.y, s = gl_WorkGroupID.x;
+    uint tok = y/(pc.nk*blocks), kh = (y/blocks)%pc.nk;
+    uint localHead = (y%blocks)*8 + wave;
+    uint n = lengthKV(tok), ns = activeSplits(n);
+    if (localHead >= gqa || s >= ns) return;
+    uint h = kh*gqa + localHead;
+    uint start = n*s/ns, end = n*(s+1)/ns;
+    uint stride = 2*pc.nk*WORDS;
+    uint base = pc.layer*pc.ctx*stride + kh*WORDS;
+    uint q = (tok*pc.nh+h)*256 + lane*4;
+    vec4 q0 = vec4(x[q],x[q+1],x[q+2],x[q+3]);
+    vec4 q1 = vec4(x[q+128],x[q+129],x[q+130],x[q+131]);
+    vec4 a = vec4(0), b = vec4(0);
+    float mx = -3.4e38, den = 0;
+    uint full = pos+tok+1;
+    for (uint i=start; i<end; i++) {
+        uint p = i;
+        if (full/4 > pc.top) {
+            p = i/4 < pc.top ? sel[tok*pc.top+i/4]*4 + (i&3) : (full&~3u)+(i&3);
+        }
+        uint k = base+p*stride, v = k+pc.nk*WORDS;
+        float dotq = dot(q0,row(k,lane)) + dot(q1,row(k,lane+32));
+        float score = subgroupAdd(dotq) * (pc.scale*1.44269504089);
+        float m = max(mx,score), old = exp2(mx-m), w = exp2(score-m);
+        a = a*old + w*row(v,lane);
+        b = b*old + w*row(v,lane+32);
+        den = den*old + w;
+        mx = m;
+    }
+    uint idx = (tok*pc.splits+s)*pc.nh+h;
+    if (lane == 0) { meta[2*idx] = mx; meta[2*idx+1] = den; }
+    for (uint i=0;i<4;i++) {
+        outp[idx*256+lane*4+i] = a[i];
+        outp[idx*256+lane*4+128+i] = b[i];
+    }
+}
+
+void mergeKV() {
+    uint h = gl_WorkGroupID.x, tok = gl_WorkGroupID.y;
+    uint ns = activeSplits(lengthKV(tok));
+    uint base = tok*pc.splits*pc.nh+h, d = wave*32+lane;
+    float mx = -3.4e38;
+    for (uint s=0;s<ns;s++) mx = max(mx,stats[base+s*pc.nh].x);
+    float den = 0, sum = 0;
+    for (uint s=0;s<ns;s++) {
+        uint j = base+s*pc.nh;
+        vec2 ml = stats[j];
+        float w = exp2(ml.x-mx);
+        den += w*ml.y;
+        sum += w*part[j*256+d];
+    }
+    uint off = (tok*pc.nh+h)*256+d;
+    float value = (sum/den)/(1.0+exp(-x[off]));
+    if (pc.top == 0x7fffffffu) x[off] = value;
+    float peak = subgroupMax(abs(value));
+    int q = clamp(int(round(value*(peak>0 ? 127.0/peak : 0))),-127,127);
+    uint z = uint(q)&255u;
+    z |= subgroupShuffleXor(z,1)<<8;
+    z |= subgroupShuffleXor(z,2)<<16;
+    if ((lane&3)==0) codes[off/4] = z;
+    if (lane==0) meta[off/32] = peak/127.0;
+}
+void main() { if (STAGE==0) streamKV(); else mergeKV(); }

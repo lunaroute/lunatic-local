@@ -1,0 +1,252 @@
+{
+  "date": "2026-12-20",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "vram_mib": 32607,
+    "sm_count": 170,
+    "cc": "12.0",
+    "sm": "sm_120a",
+    "power_limit_w": 550,
+    "default_power_limit_w": 575,
+    "driver": "595.112.07",
+    "host_cores": 48
+  },
+  "build": {
+    "cuda_archs": "sm_120a,sm_86",
+    "features": "cuda",
+    "container": "nvidia/cuda:13.1.2-devel-ubuntu22.04"
+  },
+  "model": {
+    "target": "unsloth/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-NVFP4.gguf",
+    "drafter": "dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf"
+  },
+  "verification": {
+    "gpu_parity_max_abs": 0.0,
+    "verify_block16": "16/16",
+    "glimmer_cuda_parity": "5/5",
+    "quality_plain": "20/24",
+    "quality_dflash": "20/24",
+    "quality_identical_replies": "24/24"
+  },
+  "context_sweep": [
+    "Loaded cuda glimmer (NVIDIA GeForce RTX 5090) dflash2(w=16)+burst, kv=swa_f16+glob_f16 in 20.48s | ctx=135168 chunk=4096 VRAM=23.25 GiB",
+    "CTX     128: prefill=  4961.2 tok/s (   25.8 ms) | plain_m1= 84.68 tok/s | dflash2=1178.09 tok/s (avg_tok/rnd=21.17) | vram=23.25 GiB",
+    "CTX     512: prefill= 10703.0 tok/s (   47.8 ms) | plain_m1= 85.09 tok/s | dflash2=1861.79 tok/s (avg_tok/rnd=25.40) | vram=23.25 GiB",
+    "CTX    2048: prefill= 12759.8 tok/s (  160.5 ms) | plain_m1= 75.06 tok/s | dflash2=1676.27 tok/s (avg_tok/rnd=25.40) | vram=23.25 GiB",
+    "CTX    8192: prefill= 12034.6 tok/s (  680.7 ms) | plain_m1= 76.81 tok/s | dflash2=1616.49 tok/s (avg_tok/rnd=25.40) | vram=23.25 GiB",
+    "CTX   32768: prefill= 10287.7 tok/s ( 3185.2 ms) | plain_m1= 75.17 tok/s | dflash2=1431.15 tok/s (avg_tok/rnd=25.40) | vram=23.25 GiB",
+    "CTX  131072: prefill=  6615.9 tok/s (19811.6 ms) | plain_m1= 66.01 tok/s | dflash2=997.21 tok/s (avg_tok/rnd=25.40) | vram=23.25 GiB"
+  ],
+  "lru": [
+    "Loaded cuda glimmer (NVIDIA GeForce RTX 5090) dflash2(w=16)+burst, kv=swa_f16+glob_f16 in 20.41s | ctx=32768 chunk=4096 VRAM=23.05 GiB",
+    "[CUDA Glimmer] Prefill 68 toks TTFT=23.0 ms (2954.2 tok/s) | Gen 255 toks in 0.76 s = 337.75 tok/s (e2e 329.04 tok/s) | rounds=52 drafted=780 accepted=204 (4.90 tok/rnd)"
+  ],
+  "http": {
+    "cold_512": [
+      {
+        "pt": 676,
+        "ct": 128,
+        "cached": 0,
+        "ttft_ms": 83.90986383892596,
+        "total_s": 0.4972002999857068,
+        "pf_tok_s": 8056.263817775404,
+        "dec_tok_s": 307.4829859534762,
+        "reply": ""
+      }
+    ],
+    "cold_2048": [
+      {
+        "pt": 2137,
+        "ct": 128,
+        "cached": 0,
+        "ttft_ms": 196.06939889490604,
+        "total_s": 0.5106197078712285,
+        "pf_tok_s": 10899.20207867542,
+        "dec_tok_s": 403.98709551117764,
+        "reply": ""
+      }
+    ],
+    "cold_8192": [
+      {
+        "pt": 7985,
+        "ct": 128,
+        "cached": 0,
+        "ttft_ms": 694.8233221191913,
+        "total_s": 1.0635700770653784,
+        "pf_tok_s": 11492.130079407782,
+        "dec_tok_s": 344.5870461419653,
+        "reply": "1. Record 000000 has marker 0.\n2. Record 000"
+      }
+    ],
+    "cold_32768": [
+      {
+        "pt": 31268,
+        "ct": 128,
+        "cached": 0,
+        "ttft_ms": 3058.0289948266,
+        "total_s": 3.544022510992363,
+        "pf_tok_s": 10224.886700844703,
+        "dec_tok_s": 261.42322004587226,
+        "reply": "1. Record 000000 has marker 0.\n2. Record 000001 has marker 7919.\n3. Record "
+      }
+    ],
+    "cold_131072": [
+      {
+        "pt": 124755,
+        "ct": 128,
+        "cached": 0,
+        "ttft_ms": 18478.390598203987,
+        "total_s": 18.912591294152662,
+        "pf_tok_s": 6751.399659888432,
+        "dec_tok_s": 292.8538789026372,
+        "reply": "1. Record 000000 has marker 0.\n2. Record 000001 has marker 7919.\n3. Record 000002 has marker 15838.\n4. Record 000003 has marker 23757.\n5. Record 000004 has marker 31676.\n6. Record 000005 has"
+      }
+    ],
+    "warm_32768": [
+      {
+        "pt": 31306,
+        "ct": 17,
+        "cached": 31283,
+        "ttft_ms": 42.492474196478724,
+        "total_s": 0.07748914021067321,
+        "pf_tok_s": 736742.2253466774,
+        "dec_tok_s": 459.64034565324204,
+        "reply": "DONE"
+      }
+    ]
+  },
+  "compare_glimmer": {
+    "model": "Muse-Glimmer-1.5-30B",
+    "machine": "68ab42bdcfbd",
+    "system": "Linux-7.0.0-44-generic-x86_64-with-glibc2.35",
+    "tokens": 512,
+    "trials": 5,
+    "samples": {
+      "425666436d23e97a256701055d268ec7ab0adfbc1bd09ce2eb6da696b317d703": {
+        "task": "code",
+        "seconds": 1.218982205959037,
+        "prompt": 171,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "Here is a complete, type-hinted Python LRU (Least Recently Used) cache implementation using `OrderedDict`, with five unit tests.\n\n### `lru_cache.py`\n\n```python\nfrom collections import OrderedDict\nfrom typing import Any, Dict, Generic, Hashable, Optional, TypeVar\n\nK = TypeVar(\"K\", bound=Hashable)\nV = TypeVar(\"V\")\n\n\nclass LRUCache(Generic[K, V]):\n    \"\"\"\n    A fixed-size Least Recently Used (LRU) cache.\n\n    When the cache exceeds its capacity, the least recently used\n    item is evicted. Both `get` and `put` mark an item as most\n    recently used. All operations are O(1).\n    \"\"\"\n\n    def __init__(self, capacity: int) -> None:\n        if capacity <= 0:\n            raise ValueError(\"Capacity must be a positive integer\")\n        self.capacity: int = capacity\n        self._cache: \"OrderedDict[K, V]\" = OrderedDict()\n\n    def get(self, key: K) -> Optional[V]:\n        \"\"\"Return the value for `key`, or None if not present.\n\n        Marks `key` as most recently used.\n        \"\"\"\n        if key not in self._cache:\n            return None\n        # Move to end (most recently used)\n        self._cache.move_to_end(key)\n        return self._cache[key]\n\n    def put(self, key: K, value: V) -> None:\n        \"\"\"Insert or update `key` with `value`.\n\n        Marks `key` as most recently used. Evicts the least\n        recently used item if capacity is exceeded.\n        \"\"\"\n        if key in self._cache:\n            # Update existing key and mark as most recently used\n            self._cache.move_to_end(key)\n        self._cache[key] = value\n\n        if len(self._cache) > self.capacity:\n            # Evict least recently used (first item)\n            self._cache.popitem(last=False)\n\n    def delete(self, key: K) -> bool:\n        \"\"\"Remove `key` from the cache. Returns True if removed.\"\"\"\n        if key in self._cache:\n            del self._cache[key]\n            return True\n        return False\n\n    def clear(self) -> None:\n        \"\"\"Remove all items from the cache.\"\"\"\n        self._cache.clear"
+      },
+      "96f44c996bd4b7bc08fb2c2e9c85452472644fe858acef36eb88de74584970de": {
+        "task": "prose",
+        "seconds": 2.4683962969575077,
+        "prompt": 171,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "Imagine you are standing outside on a rainy day, and the sun is shining right behind you while rain is falling in front of you. That is the perfect recipe for a rainbow, because you need two things at the same time: sunlight and lots of raindrops in the air. The sun gives you the light, and the rain gives you tiny mirrors and lenses floating all around you. If it is too cloudy, you cannot see the sun, and if there is no rain, there are no drops to catch the light. When both happen together, something magical can appear in the sky.\n\nEach raindrop is like a tiny, round magnifying glass made of water. When a beam of sunlight hits a raindrop, the light does not just pass straight through. First, the light bends a little as it enters the water, just like a straw looks bent when you put it in a glass of water. Then, inside the drop, the light bounces off the back of the drop, like a ball bouncing off a wall. Finally, the light bends again as it leaves the drop and heads back toward your eyes. All of that bending and bouncing is what makes the rainbow possible.\n\nHere is the most amazing part: sunlight looks white, but it is actually made of many colors mixed together, like red, orange, yellow, green, blue, indigo, and violet. When light enters a raindrop, those colors bend by slightly different amounts. Red bends the least, and violet bends the most. So instead of staying mixed together as white light, the colors spread out and separate, just like a fan opening up. That is why you see a rainbow as a band of colors instead of just a bright white arc in the sky.\n\nThe colors do not come"
+      },
+      "26c4273337bd67cc372c63c373db11fda21c4bd8709a39f549a58855fe696aaa": {
+        "task": "copy",
+        "seconds": 1.079610152170062,
+        "prompt": 3237,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "item 000: status=ready, queue=0\nitem 001: status=ready, queue=1\nitem 002: status=ready, queue=2\nitem 003: status=ready, queue=3\nitem 004: status=ready, queue=4\nitem 005: status=ready, queue=5\nitem 006: status=ready, queue=6\nitem 007: status=ready, queue=0\nitem 008: status=ready, queue=1\nitem 009: status=ready, queue=2\nitem 010: status=ready, queue=3\nitem 011: status=ready, queue=4\nitem 012: status=ready, queue=5\nitem 013: status=ready, queue=6\nitem 014: status=ready, queue=0\nitem 015: status=ready, queue=1\nitem 016: status=ready, queue=2\nitem 017: status=ready, queue=3\nitem 018: status=ready, queue=4\nitem 019: status=ready, queue=5\nitem 020: status=ready, queue=6\nitem 021: status=ready, queue=0\nitem 022: status=ready, queue=1\nitem 023: status=ready, queue=2\nitem 024: status=ready, queue=3\nitem 025: status=ready, queue=4\nitem 026: status=ready, queue=5\nitem 027: status=ready, queue=6\nitem 028: status=ready, queue=0\nitem 029: status=ready, queue=1\nitem 030: status=ready, queue=2\nitem 031: status=ready, queue=3\nitem 032: status=ready, queue=4\n"
+      },
+      "24c276ace63baad1d8c935b9cc6a52a3d15720f251148d47c9d24ca16a0d09d7": {
+        "task": "code",
+        "seconds": 1.0972950679715723,
+        "prompt": 171,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "Here is a complete, type-hinted Python implementation of an LRU (Least Recently Used) cache using `OrderedDict`, along with five unit tests.\n\n### `lru_cache.py`\n\n```python\nfrom collections import OrderedDict\nfrom typing import Generic, TypeVar, Optional\n\nK = TypeVar(\"K\")\nV = TypeVar(\"V\")\n\n\nclass LRUCache(Generic[K, V]):\n    \"\"\"\n    A fixed-size cache that evicts the least recently used item\n    when capacity is exceeded.\n\n    Both `get` and `put` operations are O(1).\n    \"\"\"\n\n    def __init__(self, capacity: int) -> None:\n        if capacity <= 0:\n            raise ValueError(\"Capacity must be a positive integer\")\n        self.capacity: int = capacity\n        self._cache: OrderedDict[K, V] = OrderedDict()\n\n    def get(self, key: K) -> Optional[V]:\n        \"\"\"\n        Return the value for `key` if present, marking it as most recently used.\n        Return None if the key is not present.\n        \"\"\"\n        if key not in self._cache:\n            return None\n\n        # Move to end (most recently used)\n        self._cache.move_to_end(key)\n        return self._cache[key]\n\n    def put(self, key: K, value: V) -> None:\n        \"\"\"\n        Insert or update `key` with `value`.\n        If capacity is exceeded, evict the least recently used item.\n        \"\"\"\n        if key in self._cache:\n            # Update existing key and mark as most recently used\n            self._cache.move_to_end(key)\n        self._cache[key] = value\n\n        if len(self._cache) > self.capacity:\n            # Evict least recently used (first item)\n            self._cache.popitem(last=False)\n\n    def __len__(self) -> int:\n        return len(self._cache)\n\n    def __contains__(self, key: object) -> bool:\n        return key in self._cache\n\n    def __repr__(self) -> str:\n        return f\"LRUCache(capacity={self.capacity}, items={dict(self._cache)})\"\n```\n\n### `test_lru_cache.py`\n\n```python\nimport unittest\nfrom lru_cache import LRUCache\n\n\nclass TestLRUCache(unittest.TestCase):\n\n    def test_put_and"
+      },
+      "6a3ec0515740fb31523b54fe0f8b6d73a98e11f67d3078e7560956a2702bbc77": {
+        "task": "prose",
+        "seconds": 2.646569642936811,
+        "prompt": 171,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "Imagine you are standing outside on a rainy day, and the sun is shining behind you. The rain is falling in front of you, and suddenly you see a big, beautiful arc of colors in the sky. That arc is a rainbow, and it is not painted on the sky at all. It is made by sunlight and raindrops working together, like a giant natural light show.\n\nFirst, you need to know that sunlight does not look just white. Even though it looks white to our eyes, it is actually made up of many different colors mixed together, like red, orange, yellow, green, blue, indigo, and violet. Normally, all those colors blend together so well that we only see white. It is a bit like a fruit salad where all the flavors mix into one taste, but if you separate the pieces, you can taste each one.\n\nNext, think about what happens when sunlight hits a raindrop. A raindrop is like a tiny, round lens made of water. When the sun's light enters the drop, it bends and splits apart, just like light splits when it goes through a prism. The different colors bend by slightly different amounts, so they spread out into separate bands instead of staying mixed together. This is why you can see the colors instead of just white light.\n\nThen, inside the raindrop, the light bounces off the back of the drop. It reflects, like a mirror, and then it comes back out the front of the drop. As it leaves, it bends again and spreads out even more. Because each color bends a little differently, red comes out at one angle and violet comes out at another angle. That is why the colors form a neat order, with red on the outside and violet on the inside.\n\nNow, you do not see a rainbow from just one raindrop. You see it from millions and millions of raindrops all around you. Each drop sends a little bit of colored light toward your eyes, but only the drops at just the right angle send the right color to you. Your eyes collect all those tiny beams from different drops, and together they make the big, curved arc you see in the sky. If you move, the rainbow moves with you, because you"
+      },
+      "a6ec212f2db3cc5240f40f5f7307dddd64ef1713c01b47730e82e447f0d74009": {
+        "task": "copy",
+        "seconds": 0.6781044800300151,
+        "prompt": 3237,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "item 000: status=ready, queue=0\nitem 001: status=ready, queue=1\nitem 002: status=ready, queue=2\nitem 003: status=ready, queue=3\nitem 004: status=ready, queue=4\nitem 005: status=ready, queue=5\nitem 006: status=ready, queue=6\nitem 007: status=ready, queue=0\nitem 008: status=ready, queue=1\nitem 009: status=ready, queue=2\nitem 010: status=ready, queue=3\nitem 011: status=ready, queue=4\nitem 012: status=ready, queue=5\nitem 013: status=ready, queue=6\nitem 014: status=ready, queue=0\nitem 015: status=ready, queue=1\nitem 016: status=ready, queue=2\nitem 017: status=ready, queue=3\nitem 018: status=ready, queue=4\nitem 019: status=ready, queue=5\nitem 020: status=ready, queue=6\nitem 021: status=ready, queue=0\nitem 022: status=ready, queue=1\nitem 023: status=ready, queue=2\nitem 024: status=ready, queue=3\nitem 025: status=ready, queue=4\nitem 026: status=ready, queue=5\nitem 027: status=ready, queue=6\nitem 028: status=ready, queue=0\nitem 029: status=ready, queue=1\nitem 030: status=ready, queue=2\nitem 031: status=ready, queue=3\nitem 032: status=ready, queue=4\nitem 033: status=ready, queue=5\nitem 034: status=ready, queue=6\nitem 035: status=ready, queue=0\nitem 036: status=ready, queue=1\nitem 037: status=ready, queue=2\nitem 038: status=ready, queue=3\nitem 039:"
+      },
+      "7714fd86e543fcf6d25c39e0879ddc7251316075911ef6cd699cd1523eef3815": {
+        "task": "code",
+        "seconds": 1.0554869370535016,
+        "prompt": 171,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "Here is a complete, production-ready Python LRU (Least Recently Used) cache implementation using an `OrderedDict` for O(1) operations, with full type hints and five unit tests.\n\n### `lru_cache.py`\n\n```python\nfrom collections import OrderedDict\nfrom typing import Generic, TypeVar, Optional\n\nK = TypeVar(\"K\")\nV = TypeVar(\"V\")\n\n\nclass LRUCache(Generic[K, V]):\n    \"\"\"\n    A fixed-size cache that evicts the least recently used item\n    when capacity is exceeded.\n\n    All operations are O(1).\n    \"\"\"\n\n    def __init__(self, capacity: int) -> None:\n        if capacity <= 0:\n            raise ValueError(\"Capacity must be a positive integer\")\n        self.capacity: int = capacity\n        self._cache: OrderedDict[K, V] = OrderedDict()\n\n    def get(self, key: K) -> Optional[V]:\n        \"\"\"\n        Return the value for `key` if present, marking it as most recently used.\n        Return None if the key is not in the cache.\n        \"\"\"\n        if key not in self._cache:\n            return None\n        # Move to end (most recently used)\n        self._cache.move_to_end(key)\n        return self._cache[key]\n\n    def put(self, key: K, value: V) -> None:\n        \"\"\"\n        Insert or update `key` with `value`, marking it as most recently used.\n        Evict the least recently used item if capacity is exceeded.\n        \"\"\"\n        if key in self._cache:\n            self._cache.move_to_end(key)\n        self._cache[key] = value\n\n        if len(self._cache) > self.capacity:\n            # popitem(last=False) removes the first (least recently used) item\n            self._cache.popitem(last=False)\n\n    def __contains__(self, key: object) -> bool:\n        return key in self._cache\n\n    def __len__(self) -> int:\n        return len(self._cache)\n\n    def __repr__(self) -> str:\n        return f\"LRUCache(capacity={self.capacity}, items={list(self._cache.items())})\"\n```\n\n### `test_lru_cache.py`\n\n```python\nimport pytest\nfrom lru_cache import LRUCache\n\n\ndef test_put_and_get() -> None:\n"
+      },
+      "fcd85a6f7a4732d465973923d6acb5a5fa6952bc74097dc267e0bfd80ea739f5": {
+        "task": "prose",
+        "seconds": 2.8191302788909525,
+        "prompt": 171,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "Imagine you are outside on a sunny day, and suddenly it starts to rain. The sun is shining through the rain, and you look up and see a big, colorful arch in the sky. That arch is a rainbow, and it happens because sunlight and raindrops work together like a giant prism.\n\nFirst, sunlight looks white, but it is actually made of many different colors all mixed together. Think of it like a secret recipe with red, orange, yellow, green, blue, indigo, and violet all blended in. When sunlight hits a raindrop, the drop acts like a tiny lens and splits the white light apart, just like a prism in a science experiment splits light into a rainbow.\n\nNext, the light goes inside the raindrop and bounces off the back of the drop. This bounce is called reflection, and it sends the light back out the other side. As the light leaves the drop, it splits again into its different colors. Each color bends a little bit differently, so red bends the least and violet bends the most. That is why you see the colors spread out in a neat order instead of all mixed together.\n\nNow, your eyes only see the rainbow when the light from the raindrops hits your eyes at just the right angle. If you stand in the right spot, with the sun behind you and rain in front of you, the light from millions of raindrops lines up to form a big arc in the sky. If you move to a different spot, the rainbow seems to move with you because you are seeing light from different raindrops.\n\nThe rainbow is not really a thing floating in the sky like a bridge. It is light that is bouncing around in the air. That is why you can never walk up to a rainbow and touch it. It only appears when the sun is low in the sky, the rain is falling, and you are looking in the right direction. On a bright, dry day, there are no raindrops to split the light, so there is no rainbow.\n\nSo, a rainbow forms when sunlight shines through raindrops, gets split into colors, bounces inside the drops, and comes back to your eyes. It is nature\u2019s own light show, made by the sun, rain, and your eyes all working together at the"
+      },
+      "1ceee2252029c0ed63409740d857393ca2e1b478753492cb4e74e2d1e67fb039": {
+        "task": "copy",
+        "seconds": 0.6621738967951387,
+        "prompt": 3237,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "item 000: status=ready, queue=0\nitem 001: status=ready, queue=1\nitem 002: status=ready, queue=2\nitem 003: status=ready, queue=3\nitem 004: status=ready, queue=4\nitem 005: status=ready, queue=5\nitem 006: status=ready, queue=6\nitem 007: status=ready, queue=0\nitem 008: status=ready, queue=1\nitem 009: status=ready, queue=2\nitem 010: status=ready, queue=3\nitem 011: status=ready, queue=4\nitem 012: status=ready, queue=5\nitem 013: status=ready, queue=6\nitem 014: status=ready, queue=0\nitem 015: status=ready, queue=1\nitem 016: status=ready, queue=2\nitem 017: status=ready, queue=3\nitem 018: status=ready, queue=4\nitem 019: status=ready, queue=5\nitem 020: status=ready, queue=6\nitem 021: status=ready, queue=0\nitem 022: status=ready, queue=1\nitem 023: status=ready, queue=2\nitem 024: status=ready, queue=3\nitem 025: status=ready, queue=4\nitem 026: status=ready, queue=5\nitem 027: status=ready, queue=6\nitem 028: status=ready, queue=0\nitem 029: status=ready, queue=1\nitem 030: status=ready, queue=2\nitem 031: status=ready, queue=3\nitem 032: status=ready, queue=4\nitem 033: status=ready, queue=5\nitem 034: status=ready, queue=6\nitem 035: status=ready, queue=0\nitem 036: status=ready, queue=1\nitem 037: status=ready, queue=2\nitem 038: status=ready, queue=3\nitem"
+      },
+      "4cce6b90accb1dfc1c08289f38cf76c21b1ca0ef942a88ed3ea3fb3901a4896a": {
+        "task": "code",
+        "seconds": 1.1294142319820821,
+        "prompt": 171,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "Here is a complete, type-hinted Python LRU (Least Recently Used) cache implementation using `OrderedDict`, along with five unit tests.\n\n### `lru_cache.py`\n\n```python\nfrom collections import OrderedDict\nfrom typing import Generic, Hashable, Optional, TypeVar\n\nK = TypeVar(\"K\", bound=Hashable)\nV = TypeVar(\"V\")\n\n\nclass LRUCache(Generic[K, V]):\n    \"\"\"\n    A fixed-size cache that evicts the least recently used item\n    when capacity is exceeded.\n\n    Both `get` and `put` are O(1) operations.\n    \"\"\"\n\n    def __init__(self, capacity: int) -> None:\n        if capacity <= 0:\n            raise ValueError(\"Capacity must be a positive integer\")\n        self.capacity: int = capacity\n        self._cache: OrderedDict[K, V] = OrderedDict()\n\n    def get(self, key: K) -> Optional[V]:\n        \"\"\"\n        Return the value for `key` if present, marking it as most recently used.\n        Return None if the key is not found.\n        \"\"\"\n        if key not in self._cache:\n            return None\n\n        # Move accessed key to the end (most recently used)\n        self._cache.move_to_end(key)\n        return self._cache[key]\n\n    def put(self, key: K, value: V) -> None:\n        \"\"\"\n        Insert or update `key` with `value`.\n        If capacity is exceeded, evict the least recently used item.\n        \"\"\"\n        if key in self._cache:\n            # Update existing key and mark as most recently used\n            self._cache.move_to_end(key)\n        self._cache[key] = value\n\n        # Evict least recently used (first item) if over capacity\n        if len(self._cache) > self.capacity:\n            self._cache.popitem(last=False)\n\n    def __len__(self) -> int:\n        return len(self._cache)\n\n    def __contains__(self, key: object) -> bool:\n        return key in self._cache\n\n    def clear(self) -> None:\n        \"\"\"Remove all items from the cache.\"\"\"\n        self._cache.clear()\n```\n\n### `test_lru_cache.py`\n\n```python\nimport pytest\n\nfrom lru_cache import LRUCache\n\n\ndef test_put_and_get() -> None"
+      },
+      "dc3ce359b3846f23b99d486f98213244153015f168e3b5b15b754d06515a21ef": {
+        "task": "prose",
+        "seconds": 2.6276732650585473,
+        "prompt": 171,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "Imagine you are outside on a rainy day, and the sun comes out while it is still raining. That is the perfect time to see a rainbow. The sun is shining through the sky, and there are lots of raindrops falling down in front of you. A rainbow is not a real thing floating in the sky like a bridge. It is light that has bounced around inside raindrops and then come back to your eyes. You only see it when the sun is behind you and the rain is in front of you, because that is the direction the light needs to travel to reach you.\n\nEach raindrop works a bit like a tiny piece of glass. When sunlight hits a raindrop, some of the light goes straight through the drop, but some of it slows down and bends as it enters the water. Inside the drop, the light hits the back of the drop and bounces off, just like a ball bouncing off a wall. Then, as the light leaves the drop and goes back into the air, it bends again. This bending and bouncing is what makes the rainbow appear, and it happens in thousands of raindrops all at the same time.\n\nSunlight looks white, but it is actually made up of many different colors mixed together. When light bends inside a raindrop, the different colors bend by slightly different amounts. Red bends the least, so it comes out at a wider angle. Violet bends the most, so it comes out at a narrower angle. Because of this, the white light gets split apart into a fan of colors, just like when you shine a flashlight through a prism. That is why a rainbow shows red, orange, yellow, green, blue, indigo, and violet instead of just white light.\n\nThe colors do not come out in a random order. Red"
+      },
+      "3e377d755bc76b7590aade4b2b4fe8ec5fdb18bee8fff15da3b660fc4c5f0f83": {
+        "task": "copy",
+        "seconds": 0.9617697978392243,
+        "prompt": 3237,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "item 000: status=ready, queue=0\nitem 001: status=ready, queue=1\nitem 002: status=ready, queue=2\nitem 003: status=ready, queue=3\nitem 004: status=ready, queue=4\nitem 005: status=ready, queue=5\nitem 006: status=ready, queue=6\nitem 007: status=ready, queue=0\nitem 008: status=ready, queue=1\nitem 009: status=ready, queue=2\nitem 010: status=ready, queue=3\nitem 011: status=ready, queue=4\nitem 012: status=ready, queue=5\nitem 013: status=ready, queue=6\nitem 014: status=ready, queue=0\nitem 015: status=ready, queue=1\nitem 016: status=ready, queue=2\nitem 017: status=ready, queue=3\nitem 018: status=ready, queue=4\nitem 019: status=ready, queue=5\nitem 020: status=ready, queue=6\nitem 021: status=ready, queue=0\nitem 022: status=ready, queue=1\nitem 023: status=ready, queue=2\nitem 024: status=ready, queue=3\nitem 025: status=ready, queue=4\nitem 026: status=ready, queue=5\nitem 027: status=ready, queue=6\nitem 028: status=ready, queue=0\nitem 029: status=ready, queue=1\nitem 030: status=ready, queue=2\nitem 031: status=ready, queue=3\nitem 032: status=ready, queue=4\nitem 033: status=ready, queue=5\nitem "
+      },
+      "3d19f5c3c3778780c139983fced84704482158953ba7d257c066b76afd615df6": {
+        "task": "code",
+        "seconds": 1.2316507122013718,
+        "prompt": 171,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "Here is a complete, type-hinted LRU (Least Recently Used) cache implementation in Python, using `OrderedDict` for O(1) operations, along with five unit tests.\n\n### `lru_cache.py`\n\n```python\nfrom collections import OrderedDict\nfrom typing import Generic, Hashable, Optional, TypeVar\n\nK = TypeVar(\"K\", bound=Hashable)\nV = TypeVar(\"V\")\n\n\nclass LRUCache(Generic[K, V]):\n    \"\"\"\n    A fixed-size LRU cache.\n\n    The least recently used item is evicted when the cache\n    exceeds its maximum capacity.\n    \"\"\"\n\n    def __init__(self, capacity: int) -> None:\n        if capacity <= 0:\n            raise ValueError(\"Capacity must be a positive integer\")\n        self.capacity: int = capacity\n        self._cache: \"OrderedDict[K, V]\" = OrderedDict()\n\n    def get(self, key: K) -> Optional[V]:\n        \"\"\"\n        Return the value for `key` if present, marking it as most\n        recently used. Return None if the key is not found.\n        \"\"\"\n        if key not in self._cache:\n            return None\n\n        # Move to end (most recently used)\n        self._cache.move_to_end(key)\n        return self._cache[key]\n\n    def put(self, key: K, value: V) -> None:\n        \"\"\"\n        Insert or update `key` with `value`, marking it as most\n        recently used. Evict the least recently used item if\n        capacity is exceeded.\n        \"\"\"\n        if key in self._cache:\n            # Update existing key and mark as most recently used\n            self._cache.move_to_end(key)\n        self._cache[key] = value\n\n        if len(self._cache) > self.capacity:\n            # Evict least recently used (first item)\n            self._cache.popitem(last=False)\n\n    def __contains__(self, key: object) -> bool:\n        return key in self._cache\n\n    def __len__(self) -> int:\n        return len(self._cache)\n\n    def __repr__(self) -> str:\n        return f\"LRUCache(capacity={self.capacity}, items={list(self._cache.items())})\"\n```\n\n### `test_lru_cache.py`\n\n```python\nimport pytest\n\nfrom lru"
+      },
+      "db4f8a549918d37384e29d65031b5f64f954aa7c7b998f32d878618575b66aff": {
+        "task": "prose",
+        "seconds": 2.643784638028592,
+        "prompt": 171,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "Imagine you are standing outside on a rainy day, and the sun is shining right behind you while rain is falling in front of you. That is the perfect setup for a rainbow, because a rainbow needs two things at the same time: sunlight and raindrops. The sun gives you the light, and the rain gives you tiny drops of water floating in the air, like millions of tiny glass balls.\n\nWhen sunlight hits one of those raindrops, something special happens inside the drop. The light goes into the drop, and the drop bends the light, just like a straw bends when you put it in a glass of water. But the drop does more than just bend it \u2014 it splits the light apart. White sunlight is not really just white; it is made up of many colors mixed together, like red, orange, yellow, green, blue, indigo, and violet. Inside the raindrop, those colors spread out and separate, so each color bends a little bit differently.\n\nAfter the light is split, it bounces off the inside back of the raindrop, like a tiny mirror. Then it comes back out of the drop, and the colors are now spread out in a fan. Each color leaves the drop at a slightly different angle, which is why red comes out at the top and violet comes out at the bottom. If you could see just one raindrop up close, you would see all the colors coming out of it, but from far away, your eyes only catch one color from each drop.\n\nYour eyes are special detectors. When you look up at the sky, you are not seeing the color from every raindrop \u2014 you are only seeing the red light from some drops, the orange light from other drops a little higher up, the yellow light from drops even higher, and so on. Your brain puts all those different drops together and makes a big, curved arc of colors in the sky. That arc is the rainbow.\n\nA rainbow always looks like a big arch or a half-circle because of the way light bounces. The light has to come from behind you, hit a raindrop in front of you, and bounce back to your eyes at just the right angle. If you walk to a different spot, you will see a"
+      },
+      "59bfd1314b73a8fbcd6542eb22082f3e66f2fe5905507a13fb5010e9975289ee": {
+        "task": "copy",
+        "seconds": 0.6249630120582879,
+        "prompt": 3237,
+        "tokens": 512,
+        "finish": "length",
+        "answer": "item 000: status=ready, queue=0\nitem 001: status=ready, queue=1\nitem 002: status=ready, queue=2\nitem 003: status=ready, queue=3\nitem 004: status=ready, queue=4\nitem 005: status=ready, queue=5\nitem 006: status=ready, queue=6\nitem 007: status=ready, queue=0\nitem 008: status=ready, queue=1\nitem 009: status=ready, queue=2\nitem 010: status=ready, queue=3\nitem 011: status=ready, queue=4\nitem 012: status=ready, queue=5\nitem 013: status=ready, queue=6\nitem 014: status=ready, queue=0\nitem 015: status=ready, queue=1\nitem 016: status=ready, queue=2\nitem 017: status=ready, queue=3\nitem 018: status=ready, queue=4\nitem 019: status=ready, queue=5\nitem 020: status=ready, queue=6\nitem 021: status=ready, queue=0\nitem 022: status=ready, queue=1\nitem 023: status=ready, queue=2\nitem 024: status=ready, queue=3\nitem 025: status=ready, queue=4\nitem 026: status=ready, queue=5\nitem 027: status=ready, queue=6\nitem 028: status=ready, queue=0\nitem 029: status=ready, queue=1\nitem 030: status=ready, queue=2\nitem 031: status=ready, queue=3\nitem 032: status=ready, queue=4\nitem 033: status=ready, queue=5\nitem 034: status=ready, queue=6\nitem 035: status=ready, queue=0\nitem 036: status=ready, queue=1\nitem 037: status=ready, queue=2\nitem 038: status=ready, queue=3\nitem 039: status=ready, queue="
+      }
+    }
+  },
+  "vram_load": {
+    "ctx_131072_gib": 23.25,
+    "ctx_524288_fp16_gib": 27.54,
+    "ctx_1048576_q8_gib": 27.94
+  }
+}

@@ -5,6 +5,7 @@
 //! 3. Multi-turn GPU recurrent `Q35PrefixSlot` restore parity vs cold prefill + early client-disconnect sync on `TP=2`!
 
 use anyhow::Result;
+mod common;
 use cuda::runtime::{init, Device};
 use cuda::CudaEngine;
 use std::path::Path;
@@ -77,46 +78,66 @@ fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Resu
     Ok(())
 }
 
-/// 4-layer `qwen35` toy checkpoint (3 GDN + 1 Full-Attn + 1 `nextn` MTP = 5 blocks).
-/// Uses `n_group=2`, `dt_rank=6` (`3:1` V:K ratio matching real Qwen3.5-27B's `48:16`!), `d_state=128`, `hd=256`.
-fn build_toy_qwen35(path: &Path) -> Result<()> {
-    let n_embd = 128usize;
+#[derive(Clone, Copy)]
+enum Head {
+    Separate,
+    Tied,
+    Screened,
+    Routed { fused: bool },
+}
+
+/// 4-layer `qwen35`/`qwen35moe` toy checkpoint (3 GDN + 1 Full-Attn + optional `nextn` MTP).
+fn build_toy_qwen35(path: &Path, head: Head) -> Result<()> {
+    let (n_embd, vocab) = match head {
+        Head::Screened => (256usize, 16_384usize),
+        _ => (128, 128),
+    };
     let n_ff = 256usize;
     let nh = 4usize;
     let nkv = 2usize;
     let hd = 256usize;
     let d_state = 128usize;
     let n_group = 2usize;
-    let dt_rank = 6usize; // 3x n_group -> exercises multi-cycle modulo TP=2 sharding!
-    let d_inner = dt_rank * d_state; // 768
-    let conv_dim = 2 * n_group * d_state + d_inner; // 1280
-    let vocab = 128usize;
+    let dt_rank = 6usize;
+    let d_inner = dt_rank * d_state;
+    let conv_dim = 2 * n_group * d_state + d_inner;
     let n_trunk = 4usize;
-    let nextn = 1usize;
+    let routed = matches!(head, Head::Routed { .. });
+    let arch = if routed { "qwen35moe" } else { "qwen35" };
+    let nextn = usize::from(!routed);
+    let experts = 16u64;
 
     let mut kv = Vec::new();
     let mut n_kv_cnt = 0u64;
     macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
-    kv!(put_kv_str(&mut kv, "general.architecture", "qwen35"));
+    kv!(put_kv_str(&mut kv, "general.architecture", arch));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen35"));
-    kv!(put_kv_u32(&mut kv, "qwen35.block_count", (n_trunk + nextn) as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.nextn_predict_layers", nextn as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.embedding_length", n_embd as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.feed_forward_length", n_ff as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.attention.head_count", nh as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.attention.head_count_kv", nkv as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.attention.key_length", hd as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.attention.value_length", hd as u32));
-    kv!(put_kv_f32(&mut kv, "qwen35.attention.layer_norm_rms_epsilon", 1e-6));
-    kv!(put_kv_u32(&mut kv, "qwen35.rope.dimension_count", 64));
-    kv!(put_kv_f32(&mut kv, "qwen35.rope.freq_base", 1_000_000.0));
-    kv!(put_kv_u32(&mut kv, "qwen35.ssm.inner_size", d_inner as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.ssm.state_size", d_state as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.ssm.conv_kernel", 4));
-    kv!(put_kv_u32(&mut kv, "qwen35.ssm.group_count", n_group as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.ssm.time_step_rank", dt_rank as u32));
-    kv!(put_kv_u32(&mut kv, "qwen35.full_attention_interval", 4));
-    kv!(put_kv_u32(&mut kv, "qwen35.context_length", 512));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.block_count"), (n_trunk + nextn) as u32));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.nextn_predict_layers"), nextn as u32));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.embedding_length"), n_embd as u32));
+    if routed {
+        kv!(put_kv_u32(&mut kv, "qwen35moe.expert_count", experts as u32));
+        kv!(put_kv_u32(&mut kv, "qwen35moe.expert_used_count", 8));
+        kv!(put_kv_u32(&mut kv, "qwen35moe.expert_feed_forward_length", n_ff as u32));
+        kv!(put_kv_u32(&mut kv, "qwen35moe.expert_shared_feed_forward_length", n_ff as u32));
+        kv!(put_kv_f32(&mut kv, "qwen35moe.expert_weights_scale", 0.5));
+    } else {
+        kv!(put_kv_u32(&mut kv, "qwen35.feed_forward_length", n_ff as u32));
+    }
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.attention.head_count"), nh as u32));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.attention.head_count_kv"), nkv as u32));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.attention.key_length"), hd as u32));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.attention.value_length"), hd as u32));
+    kv!(put_kv_f32(&mut kv, &format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-6));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.rope.dimension_count"), 64));
+    kv!(put_kv_f32(&mut kv, &format!("{arch}.rope.freq_base"), 1_000_000.0));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.ssm.inner_size"), d_inner as u32));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.ssm.state_size"), d_state as u32));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.ssm.conv_kernel"), 4));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.ssm.group_count"), n_group as u32));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.ssm.time_step_rank"), dt_rank as u32));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.full_attention_interval"), 4));
+    kv!(put_kv_u32(&mut kv, &format!("{arch}.context_length"), 512));
 
     let mut tensors = Vec::<TensorDef>::new();
     let mut seed = 901u64;
@@ -133,9 +154,27 @@ fn build_toy_qwen35(path: &Path) -> Result<()> {
         ts.push(TensorDef { name, dims, ty: 8, bytes: pack_q8_0(&vals) });
     };
 
-    push_f32(&mut tensors, &mut seed, "token_embd.weight".into(), vec![n_embd as u64, vocab as u64], 0.35, 0.0);
+    let emb_dims = vec![n_embd as u64, vocab as u64];
+    if matches!(head, Head::Tied) {
+        push_q8(&mut tensors, &mut seed, "token_embd.weight".into(), emb_dims.clone(), 0.35);
+    } else {
+        push_f32(&mut tensors, &mut seed, "token_embd.weight".into(), emb_dims.clone(), 0.35, 0.0);
+    }
     push_f32(&mut tensors, &mut seed, "output_norm.weight".into(), vec![n_embd as u64], 0.1, 1.0);
-    push_q8(&mut tensors, &mut seed, "output.weight".into(), vec![n_embd as u64, vocab as u64], 0.2);
+    match head {
+        Head::Separate | Head::Routed { .. } => push_q8(&mut tensors, &mut seed, "output.weight".into(), emb_dims, 0.2),
+        Head::Tied => {}
+        Head::Screened => {
+            let format = quant::Canonical::Q6K;
+            let blocks = n_embd * vocab / format.block_elems() as usize;
+            tensors.push(TensorDef {
+                name: "output.weight".into(),
+                dims: emb_dims,
+                ty: 14,
+                bytes: common::finite_quant_blocks(format, blocks, seed),
+            });
+        }
+    }
 
     for il in 0..n_trunk {
         let p = |s: &str| format!("blk.{il}.{s}");
@@ -159,12 +198,37 @@ fn build_toy_qwen35(path: &Path) -> Result<()> {
             push_q8(&mut tensors, &mut seed, p("attn_output.weight"), vec![(nh * hd) as u64, n_embd as u64], 0.05);
         }
         push_f32(&mut tensors, &mut seed, p("post_attention_norm.weight"), vec![n_embd as u64], 0.1, 1.0);
-        push_q8(&mut tensors, &mut seed, p("ffn_gate.weight"), vec![n_embd as u64, n_ff as u64], 0.08);
-        push_q8(&mut tensors, &mut seed, p("ffn_up.weight"), vec![n_embd as u64, n_ff as u64], 0.08);
-        push_q8(&mut tensors, &mut seed, p("ffn_down.weight"), vec![n_ff as u64, n_embd as u64], 0.05);
+        if let Head::Routed { fused } = head {
+            let (h, ff) = (n_embd as u64, n_ff as u64);
+            push_f32(&mut tensors, &mut seed, p("ffn_gate_inp.weight"), vec![h, experts], 0.08, 0.0);
+            push_f32(&mut tensors, &mut seed, p("ffn_gate_inp_shexp.weight"), vec![h], 0.08, 0.0);
+            push_q8(&mut tensors, &mut seed, p("ffn_gate_exps.weight"), vec![h, ff, experts], 0.08);
+            push_q8(&mut tensors, &mut seed, p("ffn_up_exps.weight"), vec![h, ff, experts], 0.08);
+            if fused {
+                let up = tensors.pop().unwrap();
+                let gate = tensors.pop().unwrap();
+                let bytes_per_expert = gate.bytes.len() / experts as usize;
+                let mut bytes = Vec::with_capacity(gate.bytes.len() + up.bytes.len());
+                for (g, u) in gate.bytes.chunks_exact(bytes_per_expert).zip(up.bytes.chunks_exact(bytes_per_expert)) {
+                    bytes.extend_from_slice(g);
+                    bytes.extend_from_slice(u);
+                }
+                tensors.push(TensorDef { name: p("ffn_gate_up_exps.weight"), dims: vec![h, 2 * ff, experts], ty: gate.ty, bytes });
+            }
+            push_q8(&mut tensors, &mut seed, p("ffn_down_exps.weight"), vec![ff, h, experts], 0.05);
+            push_q8(&mut tensors, &mut seed, p("ffn_gate_shexp.weight"), vec![h, ff], 0.08);
+            push_q8(&mut tensors, &mut seed, p("ffn_up_shexp.weight"), vec![h, ff], 0.08);
+            push_q8(&mut tensors, &mut seed, p("ffn_down_shexp.weight"), vec![ff, h], 0.05);
+        } else {
+            push_q8(&mut tensors, &mut seed, p("ffn_gate.weight"), vec![n_embd as u64, n_ff as u64], 0.08);
+            push_q8(&mut tensors, &mut seed, p("ffn_up.weight"), vec![n_embd as u64, n_ff as u64], 0.08);
+            push_q8(&mut tensors, &mut seed, p("ffn_down.weight"), vec![n_ff as u64, n_embd as u64], 0.05);
+        }
     }
 
-    // blk.4 nextn MTP layer
+    if routed {
+        return write_gguf(path, &kv, n_kv_cnt, &tensors);
+    }
     let pm = |s: &str| format!("blk.{n_trunk}.{s}");
     push_f32(&mut tensors, &mut seed, pm("nextn.enorm.weight"), vec![n_embd as u64], 0.1, 1.0);
     push_f32(&mut tensors, &mut seed, pm("nextn.hnorm.weight"), vec![n_embd as u64], 0.1, 1.0);
@@ -186,50 +250,14 @@ fn build_toy_qwen35(path: &Path) -> Result<()> {
 }
 
 fn cpu_oracle_logits(g: &gguf::Gguf, prompt: &[u32]) -> Result<Vec<f32>> {
-    use model::cpu::{attn_forward, dequant_full, ffn_forward, gdn_forward, matvec, rms_norm, AttnWeights, FfnWeights, GdnState, GdnWeights, KvCache};
-    let cfg = model::Config::from_gguf(g)?;
-    let emb = dequant_full(g, "token_embd.weight")?;
-    let out_norm = dequant_full(g, "output_norm.weight")?;
-    let out_w = dequant_full(g, "output.weight")?;
-    let e = cfg.n_embd as usize;
-    let n_layer = cfg.n_layer();
-
-    let mut gdn_w = Vec::new();
-    let mut gdn_st = Vec::new();
-    let mut attn_w = Vec::new();
-    let mut attn_kv = Vec::new();
-    let mut ffn_w = Vec::new();
-    for il in 0..n_layer {
-        if (il + 1) % cfg.full_attn_interval != 0 {
-            gdn_w.push(Some(GdnWeights::load(g, &cfg, il)?));
-            gdn_st.push(Some(GdnState::zeros(&cfg)));
-            attn_w.push(None);
-            attn_kv.push(None);
-        } else {
-            gdn_w.push(None);
-            gdn_st.push(None);
-            attn_w.push(Some(AttnWeights::load(g, il)?));
-            attn_kv.push(Some(KvCache::new(64, cfg.head_count_kv as usize, cfg.head_dim as usize)));
-        }
-        ffn_w.push(FfnWeights::load(g, il)?);
-    }
-
-    let mut h = vec![0.0f32; e];
+    use model::qwen35::{qwen35_cpu_step, Qwen35Config, Qwen35CpuState};
+    let cfg = Qwen35Config::from_gguf(g)?;
+    let mut state = Qwen35CpuState::new(&cfg);
+    let mut logits = Vec::new();
     for (pos, &tok) in prompt.iter().enumerate() {
-        h.copy_from_slice(&emb[tok as usize * e..(tok as usize + 1) * e]);
-        for il in 0..n_layer as usize {
-            let sub = if let Some(gw) = &gdn_w[il] {
-                gdn_forward(&cfg, gw, gdn_st[il].as_mut().unwrap(), &h)?
-            } else {
-                attn_forward(&cfg, attn_w[il].as_ref().unwrap(), attn_kv[il].as_mut().unwrap(), &h, pos as u32)
-            };
-            for i in 0..e { h[i] += sub[i]; }
-            let ff = ffn_forward(&cfg, &ffn_w[il], &h);
-            for i in 0..e { h[i] += ff[i]; }
-        }
+        logits = qwen35_cpu_step(g, &cfg, &mut state, tok, pos as u32)?;
     }
-    let hn = rms_norm(&h, &out_norm, cfg.rms_eps);
-    Ok(matvec(&out_w, e, &hn))
+    Ok(logits)
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> (f64, f32) {
@@ -242,20 +270,61 @@ fn cosine(a: &[f32], b: &[f32]) -> (f64, f32) {
 
 #[test]
 fn qwen35_cpu_oracle_tp1_tp2_mtp_prefix_cache_and_early_stop_match() -> Result<()> {
+    check_qwen35(Head::Separate).map(drop)
+}
+
+#[test]
+fn qwen35_tied_embeddings_match_cpu_and_sharded_output() -> Result<()> {
+    check_qwen35(Head::Tied).map(drop)
+}
+
+#[test]
+fn qwen35_routed_experts_match_cpu_and_sharded_output() -> Result<()> {
+    let split = check_qwen35(Head::Routed { fused: false })?;
+    let fused = check_qwen35(Head::Routed { fused: true })?;
+    assert_eq!(split, fused, "expert storage layout changed logits");
+    Ok(())
+}
+
+#[test]
+fn qwen35_screened_logits_follow_graph_replay_after_prefill() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("screened.gguf");
+    build_toy_qwen35(&path, Head::Screened)?;
+    let g = gguf::Gguf::open(&path)?;
+    let sc_path = path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let mut engine = CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 1, Some("0"))?;
+    engine.step_m1(1, 0)?;
+    engine.step_m1(2, 1)?;
+    engine.reset()?;
+    let prompt = [5, 7, 9];
+    let first = engine.prefill(&prompt, false)?;
+    let (greedy, logits) = engine.step_logits(first, prompt.len())?;
+    let best = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+    assert_eq!(greedy as usize, best, "screened argmax and sampled logits must use the same row");
+    Ok(())
+}
+
+fn check_qwen35(head: Head) -> Result<Vec<f32>> {
     let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
     if let Err(e) = init() {
         if req { panic!("CUDA required: {e}"); }
-        return Ok(());
+        return Ok(Vec::new());
     }
     let count = Device::count().unwrap_or(0);
     if count == 0 {
         if req { panic!("CUDA device required"); }
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let tmp = tempfile::tempdir()?;
     let gg_path = tmp.path().join("toy-qwen35.gguf");
-    build_toy_qwen35(&gg_path)?;
+    build_toy_qwen35(&gg_path, head)?;
     let g = gguf::Gguf::open(&gg_path)?;
     let sc_path = gg_path.with_extension("qsc");
     sidecar::build(&g, &sc_path, 4096)?;
@@ -272,7 +341,6 @@ fn qwen35_cpu_oracle_tp1_tp2_mtp_prefix_cache_and_early_stop_match() -> Result<(
         CudaEngine::open_qwen35_tp2_simulated_on_single_gpu(&g, &sc, Device::get(0)?, 128, 32, 1)?
     };
 
-    // 1. CPU F32 oracle == TP=1 == TP=2 teacher-forced logits!
     let (l1, _) = eng_tp1_plain.eval_logits(&prompt)?;
     let (l2, _) = eng_tp2.eval_logits(&prompt)?;
     let (c_cpu1, md_cpu1) = cosine(&l_cpu, &l1);
@@ -280,7 +348,6 @@ fn qwen35_cpu_oracle_tp1_tp2_mtp_prefix_cache_and_early_stop_match() -> Result<(
     assert!(c_cpu1 > 0.999 && md_cpu1 < 0.1, "CPU vs TP1: cos={c_cpu1:.6} md={md_cpu1:.5}");
     assert!(c_12 > 0.9995 && md_12 < 0.1, "TP1 vs TP2: cos={c_12:.6} md={md_12:.5}");
 
-    // 2. Greedy plain (M=1) == TP=1 MTP == TP=2 MTP lossless parity!
     eng_tp1_plain.reset()?;
     let (out_plain, _) = eng_tp1_plain.generate_stream(&prompt, 12, None, &mut |_| true)?;
     eng_tp1_mtp.reset()?;
@@ -290,9 +357,10 @@ fn qwen35_cpu_oracle_tp1_tp2_mtp_prefix_cache_and_early_stop_match() -> Result<(
     assert_eq!(out_plain, out_mtp1, "TP1 plain vs TP1 MTP mismatch");
     assert_eq!(out_plain, out_mtp2, "TP1 plain vs TP2 MTP mismatch");
 
-    // 3. Multi-turn GPU recurrent PrefixSlot restore parity vs cold prefill on TP=2
     let mut turn2 = prompt.clone();
     turn2.extend_from_slice(&[9, 15, 21, 27]);
+    let (cached_tp1, stats) = eng_tp1_plain.chat_stream(&turn2, 8, None, &mut |_| true)?;
+    assert_eq!(stats.cached_tokens, prompt.len());
     let hit = eng_tp2.restore_prefix_or_reset(&turn2, false)?;
     assert_eq!(hit, prompt.len());
     let (cached_out, _) = eng_tp2.generate_stream(&turn2[hit..], 8, None, &mut |_| true)?;
@@ -300,8 +368,10 @@ fn qwen35_cpu_oracle_tp1_tp2_mtp_prefix_cache_and_early_stop_match() -> Result<(
     eng_tp2.reset()?;
     let (cold_out, _) = eng_tp2.generate_stream(&turn2, 8, None, &mut |_| true)?;
     assert_eq!(cached_out, cold_out, "TP2 prefix-cache vs cold mismatch");
+    assert_eq!(cached_tp1, cold_out, "TP1 chat restore vs cold mismatch");
+    let (_, miss) = eng_tp1_plain.chat_stream(&prompt, 1, None, &mut |_| true)?;
+    assert_eq!(miss.cached_tokens, 0);
 
-    // 4. Early client-disconnect sync check on TP=2
     eng_tp2.reset()?;
     let mut seen = 0usize;
     let (early, _) = eng_tp2.generate_stream(&prompt, 12, None, &mut |_| {
@@ -312,5 +382,108 @@ fn qwen35_cpu_oracle_tp1_tp2_mtp_prefix_cache_and_early_stop_match() -> Result<(
     let (follow, _) = eng_tp2.chat_stream(&prompt, 6, None, &mut |_| true)?;
     assert_eq!(&follow[..6], &out_plain[..6]);
 
+    let chunk = eng_tp1_plain.chunk();
+    let history: Vec<u32> = prompt.iter().copied().cycle().take(2 * chunk + 3).collect();
+    let sample = cuda::CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.95, min_p: 0.0 };
+    let mut changed = history.clone();
+    changed[2 * chunk] += 1;
+    changed.extend_from_slice(&turn2);
+    let total = Device::get(0)?.total_mem()?;
+    if matches!(head, Head::Routed { .. }) || total >= 40 * (1usize << 30) {
+        for sampling in [None, Some((&sample, 37))] {
+            eng_tp1_plain.reset()?;
+            eng_tp1_plain.chat_stream(&history, 2, None, &mut |_| true)?;
+            let (reused, stats) = eng_tp1_plain.chat_stream(&changed, 8, sampling, &mut |_| true)?;
+            assert_eq!(stats.cached_tokens, 2 * chunk);
+            eng_tp1_plain.reset()?;
+            let (fresh, _) = eng_tp1_plain.generate_stream(&changed, 8, sampling, &mut |_| true)?;
+            assert_eq!(reused, fresh);
+            let mut edit = changed.clone();
+            edit[chunk - 1] += 1;
+            let (_, miss) = eng_tp1_plain.chat_stream(&edit, 1, sampling, &mut |_| true)?;
+            assert_eq!(miss.cached_tokens, 0);
+        }
+    }
+    if matches!(head, Head::Routed { .. }) {
+        eng_tp1_plain.reset()?;
+        eng_tp1_plain.chat_stream(&history, 2, None, &mut |_| true)?;
+        let mut extended = history.clone();
+        extended.extend_from_slice(&turn2);
+        let (reused, stats) = eng_tp1_plain.chat_stream(&extended, 8, None, &mut |_| true)?;
+        assert_eq!(stats.cached_tokens, 2 * chunk);
+        eng_tp1_plain.reset()?;
+        let (fresh, _) = eng_tp1_plain.generate_stream(&extended, 8, None, &mut |_| true)?;
+        assert_eq!(reused, fresh);
+        eng_tp1_plain.reset()?;
+        eng_tp1_plain.prime_prefix(&history)?;
+        let (_, hit) = eng_tp1_plain.eval_logits(&extended)?;
+        assert_eq!(hit, history.len());
+    }
+
+    Ok(l1)
+}
+
+#[test]
+fn qwen35_burst_verify_without_mtp_matches_m1_bit_exact() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("routed_burst.gguf");
+    build_toy_qwen35(&path, Head::Routed { fused: true })?;
+    let g = gguf::Gguf::open(&path)?;
+    let sc_path = path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    // Open with `n_draft = 0` (simulating `nextn == 0` models like Qwen3.6-35B-A3B and Qwen3.5-4B)
+    let mut eng = CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 1, Some("0"))?;
+    let prompt: Vec<u32> = (0..18).map(|i| ((i * 7 + 3) % 110 + 1) as u32).collect();
+    let (plain_ref, _) = eng.generate_stream(&prompt, 18, None, &mut |_| true)?;
+
+    let mut pred_buf = prompt[prompt.len() - 3..].to_vec();
+    pred_buf.extend_from_slice(&plain_ref[..4]);
+    pred_buf.push((plain_ref[4] + 1) % 110 + 1); // partial GDN ring-slot rollback!
+    pred_buf.extend_from_slice(&plain_ref[5..12]);
+
+    eng.reset()?;
+    let (burst_out, burst_stats) = eng.chat_stream_with_prediction(
+        &prompt,
+        18,
+        None,
+        Some(&pred_buf),
+        &[],
+        &mut |_| true,
+    )?;
+    assert_eq!(burst_out, plain_ref, "Qwen35 BurstEdit verification diverged from plain M=1");
+    assert!(burst_stats.drafted > 0, "expected Qwen35 ShadowBurstDrafter to draft without MTP");
+
+    // 1. Multi-turn PrefixSlot restore after mixed verify_batch (live_slot != 0) + M=1 steps
+    //    must match plain M=1 multi-turn chat_stream bit-for-bit!
+    let mut turn2 = prompt.clone();
+    turn2.extend_from_slice(&burst_out);
+    turn2.extend_from_slice(&[9, 15, 21, 27]);
+    let (t2_burst, t2_st) = eng.chat_stream_with_prediction(&turn2, 10, None, Some(&pred_buf), &[], &mut |_| true)?;
+    assert!(t2_st.cached_tokens >= prompt.len(), "expected Turn-2 prefix hit after BurstEdit");
+
+    let mut eng_plain = CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 1, Some("0"))?;
+    let (p1_chat, _) = eng_plain.chat_stream(&prompt, 18, None, &mut |_| true)?;
+    assert_eq!(p1_chat, burst_out);
+    let (t2_plain_chat, t2_plain_st) = eng_plain.chat_stream(&turn2, 10, None, &mut |_| true)?;
+    assert_eq!(t2_st.cached_tokens, t2_plain_st.cached_tokens);
+    assert_eq!(t2_burst, t2_plain_chat, "Qwen35 Turn-2 after BurstEdit diverged from plain M=1 chat_stream");
+
+    // 2. Multi-chunk interior checkpoint (`2 * chunk + 3`) + BurstEdit Turn 1 -> Turn 2 matches cold generate_stream!
+    let chunk = eng.chunk();
+    let history: Vec<u32> = prompt.iter().copied().cycle().take(2 * chunk + 3).collect();
+    eng.reset()?;
+    eng.chat_stream_with_prediction(&history, 12, None, Some(&pred_buf), &[], &mut |_| true)?;
+    let mut extended = history.clone();
+    extended.extend_from_slice(&[9, 15, 21, 27]);
+    let (t2_ext_burst, ext_st) = eng.chat_stream_with_prediction(&extended, 10, None, Some(&pred_buf), &[], &mut |_| true)?;
+    assert_eq!(ext_st.cached_tokens, 2 * chunk);
+    eng.reset()?;
+    let (t2_ext_cold, _) = eng.generate_stream(&extended, 10, None, &mut |_| true)?;
+    assert_eq!(t2_ext_burst, t2_ext_cold, "Qwen35 multi-chunk Turn-2 BurstEdit diverged from cold generate_stream");
     Ok(())
 }

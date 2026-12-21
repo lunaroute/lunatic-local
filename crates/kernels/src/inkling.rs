@@ -63,6 +63,8 @@ pub const OP_ARGMAX_REDUCE: u32 = 14;
 pub const OP_DEPTH_MIX_NORM_Q: u32 = 15;
 pub const OP_ROUTER_DEDUP: u32 = 16;
 pub const OP_MOE_GROUP: u32 = 17;
+/// Wave32 attention gate: packed Q8_0 weights times unquantized F32 input.
+pub const OP_GATE_Q8_F32: u32 = 18;
 
 // gemv_id_misc.comp FMT spec-const values
 pub const MISC_Q5_0: u32 = 0;
@@ -180,20 +182,77 @@ pub fn pipe_kq_contig_m(
     sa: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
-    let (fmt, cb, pb) = match canon {
-        quant::Canonical::Q2K => (2u32, 64u32, 20u32),
-        quant::Canonical::Q3K => (3u32, 96u32, 14u32),
+    pipe_kq_contig_m_spec(gpu, canon, m, 0, codes, params, q8, sa, out)
+}
+
+/// Fixed-width M=1 projections: let RADV fold row strides and unroll short
+/// sweeps. Q4_K did not benefit from specialization on the 890M.
+pub fn pipe_kq_single(gpu: &Gpu, canon: quant::Canonical, k: u32, bufs: [&Buf; 5]) -> Result<Pipe> {
+    let (fmt, cb, pb) = kq_layout(canon)?;
+    let spec = [(0, fmt), (1, cb), (2, pb), (5, k / 256)];
+    let specialize = crate::qwen4::use_qsa_wave32(gpu)
+        && matches!(canon, quant::Canonical::Q5K | quant::Canonical::Q6K);
+    gpu.new_pipe(crate::KQ_SPV, &bufs, 8, 256, &spec[..if specialize { 4 } else { 3 }])
+}
+
+fn kq_layout(canon: quant::Canonical) -> Result<(u32, u32, u32)> {
+    Ok(match canon {
+        quant::Canonical::Q2K => (2, 64, 20),
+        quant::Canonical::Q3K => (3, 96, 14),
         quant::Canonical::Q4K => (5, 128, 16),
         quant::Canonical::Q5K => (6, 160, 16),
         quant::Canonical::Q6K => (7, 192, 18),
-        other => anyhow::bail!("pipe_kq_contig_m: unsupported format {other:?}"),
-    };
+        other => anyhow::bail!("K-quant GEMV: unsupported format {other:?}"),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_kq_contig_m_spec(
+    gpu: &Gpu,
+    canon: quant::Canonical,
+    m: u32,
+    spec5_nb: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    pipe_kq_contig_m_spec_rows(gpu, canon, m, spec5_nb, false, codes, params, q8, sa, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_kq_contig_m_spec_rows(
+    gpu: &Gpu,
+    canon: quant::Canonical,
+    m: u32,
+    spec5_nb: u32,
+    two_rows: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    let (fmt, cb, pb) = kq_layout(canon)?;
+    anyhow::ensure!(
+        spec5_nb == 0 || cfg!(target_os = "macos"),
+        "pipe_kq_contig_m_spec: non-zero spec5_nb ({spec5_nb}) is only supported on Metal (macOS)"
+    );
+    let contig = u32::from(m > 1);
+    let mut spec = vec![(0, fmt), (1, cb), (2, pb), (3, m), (4, contig)];
+    if spec5_nb != 0 {
+        spec.push((5, spec5_nb));
+    }
+    if cfg!(target_os = "macos") && two_rows && matches!(canon, quant::Canonical::Q4K | quant::Canonical::Q5K) {
+        spec.push((6, 1));
+    }
     gpu.new_pipe(
         crate::KQ_SPV,
         &[codes, params, q8, sa, out, out, out, out, out, out, out, out],
         8,
         256,
-        &[(0, fmt), (1, cb), (2, pb), (3, m), (4, 1)],
+        &spec,
     )
 }
 
@@ -315,8 +374,10 @@ pub fn pipe_gemm_misc_moe(
     r_weight: &Buf,
     out: &Buf,
     apply_rw: u32,
+    tab: &Buf,
 ) -> Result<Pipe> {
-    // `LUNATIC_MISC_MOE_NATIVE` (default ON): native Metal `simdgroup_matrix` kernel for FMT 0..=5 + apply_rw 0/1.
+    // `LUNATIC_MISC_MOE_NATIVE` (default ON): native Metal `simdgroup_matrix` kernel for the
+    // formats it implements (FMT 0..=5 plus the IQ/K/Q4/Q5 extended formats 8..=18) with apply_rw 0/1.
     // `=0` reverts to the SPIRV-Cross path for all formats (restores the pre-native numerics/canaries).
     static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let native = *NATIVE.get_or_init(|| {
@@ -324,7 +385,10 @@ pub fn pipe_gemm_misc_moe(
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true)
     });
-    if gpu.coop_mat_i8_rdna3 {
+    // IQ codebook tables are only read by FMT 8/13..=18; the binding is passed for every format so
+    // all backends share one pipeline ABI.
+    if gpu.coop_mat_i8_rdna3 && fmt <= 7 {
+        // RDNA3 WMMA variant still implements FMT 0..=7 (and the fused-SiTU/atomic apply_rw modes).
         gpu.new_pipe_sg(
             GEMM_MISC_MOE_WMMA_SPV,
             &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out],
@@ -333,20 +397,21 @@ pub fn pipe_gemm_misc_moe(
             &[(0, fmt)],
             Some(32),
         )
-    } else if native && fmt <= 5 && apply_rw <= 1 {
-        // Native Metal kernel on macOS (SPIRV-Cross elsewhere); both are correct for FMT 0..=5.
+    } else if cfg!(target_os = "macos") && native && (fmt <= 5 || (8..=18).contains(&fmt)) && apply_rw <= 1 {
+        // Native Metal kernel on macOS (SPIRV-Cross elsewhere).
         gpu.new_pipe(
             GEMM_MISC_MOE_SPV,
-            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out],
+            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out, tab],
             20,
             128,
             &[(0, fmt)],
         )
     } else {
-        // SPIRV-Cross fallback (Q6_K / Q2_K split-halves scales, fused SiTU, atomic down).
+        // SPIRV-Cross fallback on macOS (Q6_K / Q2_K split-halves scales, fused SiTU, atomic down),
+        // and the direct Vulkan path on Linux (incl. RDNA3 extended formats).
         gpu.new_pipe(
             GEMM_MISC_MOE_SC_SPV,
-            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out],
+            &[codes, params, q8, sa, tiles, sorted_slots, r_weight, out, tab],
             20,
             256,
             &[(0, fmt)],
@@ -494,12 +559,76 @@ pub fn pipe_id_misc_m_tab(
     out: &Buf,
     tab: &Buf,
 ) -> Result<Pipe> {
+    pipe_id_misc_m_tab_rows(gpu, fmt, m, false, codes, params, q8, sa, ids_or_dedup, r_weight, out, tab)
+}
+
+/// Like [`pipe_id_misc_m_tab`], optionally enabling multi-row-per-simdgroup (`rows_per_sg` = 1, 2, or 4)
+/// for supported formats (`Q5_0`, `Q8_0`, `Q4_0`, `Q4_1`) on macOS Metal.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m_tab_r(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    rows_per_sg: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+    tab: &Buf,
+) -> Result<Pipe> {
+    let mut spec = vec![(0, fmt), (1, m)];
+    if cfg!(target_os = "macos") {
+        let spec4 = match rows_per_sg {
+            4 => 2,
+            2 => 1,
+            _ => 0,
+        };
+        if spec4 != 0 {
+            spec.push((4, spec4));
+        }
+    }
     gpu.new_pipe(
         GEMV_ID_MISC_SPV,
         &[codes, params, q8, sa, ids_or_dedup, r_weight, out, tab],
         20,
         256,
-        &[(0, fmt), (1, m)],
+        &spec,
+    )
+}
+
+/// Like [`pipe_id_misc_m_tab`], optionally enabling 2-row-per-simdgroup (`SPEC_4 = 1`)
+/// for supported formats (`Q5_0`, `Q8_0`, `Q4_0`) on macOS Metal (`gx = n_rows.div_ceil(16)`).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m_tab_rows(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    two_rows: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+    tab: &Buf,
+) -> Result<Pipe> {
+    pipe_id_misc_m_tab_r(
+        gpu,
+        fmt,
+        m,
+        if two_rows { 2 } else { 1 },
+        codes,
+        params,
+        q8,
+        sa,
+        ids_or_dedup,
+        r_weight,
+        out,
+        tab,
     )
 }
 
@@ -547,6 +676,23 @@ pub fn pipe_ink_op_spec(gpu: &Gpu, op: u32, b0: &Buf, b1: &Buf, b2: &Buf, b3: &B
 /// Specialized `ink_ops` pipeline for batched `m`-token execution (spec consts: 0=op, 1=batch_m).
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_ink_op_m(gpu: &Gpu, op: u32, m: u32, b0: &Buf, b1: &Buf, b2: &Buf, b3: &Buf, b4: &Buf, b5: &Buf) -> Result<Pipe> {
+    pipe_ink_op_m_ex(gpu, op, m, 0, b0, b1, b2, b3, b4, b5)
+}
+
+/// Specialized `ink_ops` pipeline with optional segmented short-conv spec const (`SPEC_2 = seg_mode`).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_ink_op_m_ex(
+    gpu: &Gpu,
+    op: u32,
+    m: u32,
+    seg_mode: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+) -> Result<Pipe> {
     // `LUNATIC_INK_OPS_NATIVE` (default ON): native Metal port of `ink_ops.comp`.
     // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
     static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -555,10 +701,15 @@ pub fn pipe_ink_op_m(gpu: &Gpu, op: u32, m: u32, b0: &Buf, b1: &Buf, b2: &Buf, b
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true)
     });
-    if native {
-        gpu.new_pipe(INK_OPS_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[(0, op), (1, m)])
+    let spec: &[(u32, u32)] = if seg_mode != 0 {
+        &[(0, op), (1, m), (2, seg_mode)]
     } else {
-        gpu.new_pipe(INK_OPS_SC_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[(0, op), (1, m)])
+        &[(0, op), (1, m)]
+    };
+    if native {
+        gpu.new_pipe(INK_OPS_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, spec)
+    } else {
+        gpu.new_pipe(INK_OPS_SC_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, spec)
     }
 }
 

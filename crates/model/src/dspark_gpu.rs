@@ -21,12 +21,6 @@ struct DsChunkInject {
     layers: Vec<(Pipe, Pipe, Pipe, Pipe)>, // (mix_q8, gemm_k, gemm_v, kv_inj_rope)
 }
 
-/// `LUNATIC_Q8_TWO_ROWS` (default ON): draft Q8_0 GEMVs process two rows per warp (M=4).
-fn dspark_q8_two_rows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LUNATIC_Q8_TWO_ROWS").map(|v| v != "0").unwrap_or(true))
-}
-
 /// Opaque draft-side prefix snapshot (per-layer KV rows `[0, p)`, `f_rnn`, Markov `state_w1`).
 /// Stored inside the Inkling prefix cache entry; restored via [`DsparkGpu::restore_prefix`].
 pub struct DraftPrefixSnapshot {
@@ -314,6 +308,8 @@ impl DsparkGpu {
             &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_frame],
         )?);
 
+        let two_rows = crate::inkling_gpu::q8_two_rows(gpu);
+        let rows_per_group = if two_rows { 16 } else { 8 };
         for (il, lw) in layers.iter().enumerate() {
             let p_an = push_pipe(&mut pipes, pipe_dspark_op(
                 gpu, DS_RMS_NORM_Q,
@@ -321,12 +317,12 @@ impl DsparkGpu {
                 &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_frame],
             )?);
             dsteps.push(DsStep(p_an, dspark_op_push(e as u32, 0, 0, 0, 0, 0, eps, 0.0), 1, bm, true));
-            let pq = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, dspark_q8_two_rows(), &keep[lw.wq.0], &keep[lw.wq.1], &keep[i_q8], &keep[i_sa], &keep[i_q])?);
-            let pk = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, dspark_q8_two_rows(), &keep[lw.wk.0], &keep[lw.wk.1], &keep[i_q8], &keep[i_sa], &keep[i_k])?);
-            let pv = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, dspark_q8_two_rows(), &keep[lw.wv.0], &keep[lw.wv.1], &keep[i_q8], &keep[i_sa], &keep[i_v])?);
-            dsteps.push(DsStep(pq, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wq.3, n_blocks: lw.wq.2 / 32, mode: 0 }).to_vec(), lw.wq.3.div_ceil(if dspark_q8_two_rows() { 16 } else { 8 }), 1, true));
-            dsteps.push(DsStep(pk, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wk.3, n_blocks: lw.wk.2 / 32, mode: 0 }).to_vec(), lw.wk.3.div_ceil(if dspark_q8_two_rows() { 16 } else { 8 }), 1, false));
-            dsteps.push(DsStep(pv, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wv.3, n_blocks: lw.wv.2 / 32, mode: 0 }).to_vec(), lw.wv.3.div_ceil(if dspark_q8_two_rows() { 16 } else { 8 }), 1, false));
+            let pq = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, two_rows, &keep[lw.wq.0], &keep[lw.wq.1], &keep[i_q8], &keep[i_sa], &keep[i_q])?);
+            let pk = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, two_rows, &keep[lw.wk.0], &keep[lw.wk.1], &keep[i_q8], &keep[i_sa], &keep[i_k])?);
+            let pv = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, two_rows, &keep[lw.wv.0], &keep[lw.wv.1], &keep[i_q8], &keep[i_sa], &keep[i_v])?);
+            dsteps.push(DsStep(pq, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wq.3, n_blocks: lw.wq.2 / 32, mode: 0 }).to_vec(), lw.wq.3.div_ceil(rows_per_group), 1, true));
+            dsteps.push(DsStep(pk, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wk.3, n_blocks: lw.wk.2 / 32, mode: 0 }).to_vec(), lw.wk.3.div_ceil(rows_per_group), 1, false));
+            dsteps.push(DsStep(pv, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wv.3, n_blocks: lw.wv.2 / 32, mode: 0 }).to_vec(), lw.wv.3.div_ceil(rows_per_group), 1, false));
             let p_qkr = push_pipe(&mut pipes, pipe_dspark_op(
                 gpu, DS_QK_NORM_ROPE,
                 &keep[i_q], &keep[i_k], &keep[lw.q_norm], &keep[lw.k_norm], &keep[i_dummy],
@@ -347,22 +343,22 @@ impl DsparkGpu {
                 bm,
                 true,
             ));
-            let pwo = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, dspark_q8_two_rows(), &keep[lw.wo.0], &keep[lw.wo.1], &keep[i_q8_attn], &keep[i_sa_attn], &keep[i_wo])?);
-            dsteps.push(DsStep(pwo, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wo.3, n_blocks: lw.wo.2 / 32, mode: 0 }).to_vec(), lw.wo.3.div_ceil(if dspark_q8_two_rows() { 16 } else { 8 }), 1, true));
+            let pwo = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, two_rows, &keep[lw.wo.0], &keep[lw.wo.1], &keep[i_q8_attn], &keep[i_sa_attn], &keep[i_wo])?);
+            dsteps.push(DsStep(pwo, bytemuck::bytes_of(&PcQ8 { n_rows: lw.wo.3, n_blocks: lw.wo.2 / 32, mode: 0 }).to_vec(), lw.wo.3.div_ceil(rows_per_group), 1, true));
             let p_fn = push_pipe(&mut pipes, pipe_dspark_op(
                 gpu, DS_RES_ADD_NORM_Q,
                 &keep[i_hidden], &keep[i_wo], &keep[lw.ffn_norm], &keep[i_q8], &keep[i_sa],
                 &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_frame],
             )?);
             dsteps.push(DsStep(p_fn, dspark_op_push(e as u32, 0, 0, 0, 0, 0, eps, 0.0), 1, bm, true));
-            let pfg = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, dspark_q8_two_rows(), &keep[lw.fg.0], &keep[lw.fg.1], &keep[i_q8], &keep[i_sa], &keep[i_fg])?);
-            let pfu = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, dspark_q8_two_rows(), &keep[lw.fu.0], &keep[lw.fu.1], &keep[i_q8], &keep[i_sa], &keep[i_fu])?);
-            dsteps.push(DsStep(pfg, bytemuck::bytes_of(&PcQ8 { n_rows: lw.fg.3, n_blocks: lw.fg.2 / 32, mode: 0 }).to_vec(), lw.fg.3.div_ceil(if dspark_q8_two_rows() { 16 } else { 8 }), 1, true));
-            dsteps.push(DsStep(pfu, bytemuck::bytes_of(&PcQ8 { n_rows: lw.fu.3, n_blocks: lw.fu.2 / 32, mode: 0 }).to_vec(), lw.fu.3.div_ceil(if dspark_q8_two_rows() { 16 } else { 8 }), 1, false));
+            let pfg = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, two_rows, &keep[lw.fg.0], &keep[lw.fg.1], &keep[i_q8], &keep[i_sa], &keep[i_fg])?);
+            let pfu = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, two_rows, &keep[lw.fu.0], &keep[lw.fu.1], &keep[i_q8], &keep[i_sa], &keep[i_fu])?);
+            dsteps.push(DsStep(pfg, bytemuck::bytes_of(&PcQ8 { n_rows: lw.fg.3, n_blocks: lw.fg.2 / 32, mode: 0 }).to_vec(), lw.fg.3.div_ceil(rows_per_group), 1, true));
+            dsteps.push(DsStep(pfu, bytemuck::bytes_of(&PcQ8 { n_rows: lw.fu.3, n_blocks: lw.fu.2 / 32, mode: 0 }).to_vec(), lw.fu.3.div_ceil(rows_per_group), 1, false));
             let n_grp_ff = (n_ff / 32) as u32;
             dsteps.push(DsStep(p_swiglu, dspark_op_push(n_ff as u32, n_grp_ff, 0, 0, 0, 0, 0.0, 0.0), n_grp_ff.div_ceil(8), bm, true));
-            let pfd = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, dspark_q8_two_rows(), &keep[lw.fd.0], &keep[lw.fd.1], &keep[i_q8_ff], &keep[i_sa_ff], &keep[i_fd])?);
-            dsteps.push(DsStep(pfd, bytemuck::bytes_of(&PcQ8 { n_rows: lw.fd.3, n_blocks: lw.fd.2 / 32, mode: 0 }).to_vec(), lw.fd.3.div_ceil(if dspark_q8_two_rows() { 16 } else { 8 }), 1, true));
+            let pfd = push_pipe(&mut pipes, pipe_q8_m_rows(gpu, bm, two_rows, &keep[lw.fd.0], &keep[lw.fd.1], &keep[i_q8_ff], &keep[i_sa_ff], &keep[i_fd])?);
+            dsteps.push(DsStep(pfd, bytemuck::bytes_of(&PcQ8 { n_rows: lw.fd.3, n_blocks: lw.fd.2 / 32, mode: 0 }).to_vec(), lw.fd.3.div_ceil(rows_per_group), 1, true));
             dsteps.push(DsStep(p_res_add, dspark_op_push(e as u32, 0, 0, 0, 0, 0, 0.0, 0.0), (e as u32).div_ceil(256), bm, true));
         }
 

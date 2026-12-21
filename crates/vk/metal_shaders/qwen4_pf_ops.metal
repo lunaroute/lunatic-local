@@ -208,10 +208,19 @@ kernel void main0(
         uint c = gid.x;
         uint ch = pc.a0;
         if (c >= ch) return;
+        uint n_segs = ((b5u[3] & 0x40000000u) != 0u) ? b5u[5] : 0u;
         uint raw_n = (pc.a2 > 0u) ? pc.a2 : b5u[3];
-        bool ro_verify  = (raw_n & 0x20000000u) != 0u;
+        bool ro_verify  = (n_segs > 0u) || ((raw_n & 0x20000000u) != 0u);
         bool state_only = (raw_n & 0x10000000u) != 0u;
-        uint N = raw_n & 0x1FFFFFFFu;
+        uint m0 = 0u;
+        uint m_end = raw_n & 0x0FFFFFFFu;
+        if (n_segs > 0u) {
+            uint seg_idx = wg_id.z;
+            if (seg_idx >= n_segs) return;
+            uint stab = b5u[6] + seg_idx * 4u;
+            m0 = b5u[stab];
+            m_end = m0 + b5u[stab + 1u];
+        }
         uint slot = b5u[1];
         uint so = slot * pc.a1 + c * 9u;
         float h0 = b2f[so + 0u], h1 = b2f[so + 1u], h2 = b2f[so + 2u];
@@ -219,7 +228,7 @@ kernel void main0(
         float h6 = b2f[so + 6u], h7 = b2f[so + 7u], h8 = b2f[so + 8u];
         uint wo = c * 4u;
         float w0 = b1f[wo], w1 = b1f[wo + 1u], w2 = b1f[wo + 2u], w3 = b1f[wo + 3u];
-        for (uint m = 0u; m < N; ++m) {
+        for (uint m = m0; m < m_end; ++m) {
             float x = b0f[m * ch + c];
             if (!state_only) {
                 float acc = h0 * w0 + h3 * w1 + h6 * w2 + x * w3;
@@ -241,9 +250,18 @@ kernel void main0(
         uint c = gid.x;
         uint ch = pc.a0;
         if (c >= ch) return;
+        uint n_segs = ((b5u[3] & 0x40000000u) != 0u) ? b5u[5] : 0u;
         uint raw_n = (pc.a4 > 0u) ? pc.a4 : b5u[3];
-        bool ro_verify = (raw_n & 0x20000000u) != 0u;
-        uint N = raw_n & 0x1FFFFFFFu;
+        bool ro_verify = (n_segs > 0u) || ((raw_n & 0x20000000u) != 0u);
+        uint m0 = 0u;
+        uint m_end = raw_n & 0x0FFFFFFFu;
+        if (n_segs > 0u) {
+            uint seg_idx = wg_id.z;
+            if (seg_idx >= n_segs) return;
+            uint stab = b5u[6] + seg_idx * 4u;
+            m0 = b5u[stab];
+            m_end = m0 + b5u[stab + 1u];
+        }
         uint slot = b5u[1];
         uint so = slot * pc.a3 + pc.a1 + c * 3u;
         float h0 = b2f[so], h1 = b2f[so + 1u], h2 = b2f[so + 2u];
@@ -251,7 +269,7 @@ kernel void main0(
         float w0 = b1f[wo], w1 = b1f[wo + 1u], w2 = b1f[wo + 2u], w3 = b1f[wo + 3u];
         bool is_hi = (c & 1u) != 0u;
         uint c2 = c >> 1u, ch2 = ch >> 1u, q2 = pc.a2 >> 1u;
-        for (uint m = 0u; m < N; ++m) {
+        for (uint m = m0; m < m_end; ++m) {
             float2 xp = unpack_h2(b0u[m * q2 + c2]);
             float x = is_hi ? xp.y : xp.x;
             float y = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
@@ -309,7 +327,8 @@ kernel void main0(
         threadgroup float sm_rope[64];
         uint hd = pc.a2, hd2 = hd >> 1u;
         uint pos0 = b4u[0];
-        uint N = b4u[3] & 0x7FFFFFFFu;
+        uint n_segs = ((b4u[3] & 0x40000000u) != 0u) ? b4u[5] : 0u;
+        uint N = b4u[3] & 0x0FFFFFFFu;
         uint raw_layer_off = pc.a0 * 4096u * hd2;
         if (pc.a4 == 0u) {
             uint m = wg_id.x;
@@ -322,17 +341,36 @@ kernel void main0(
             return;
         }
         uint blk_first = pos0 >> 2u;
-        uint blk_end = (pos0 + N) >> 2u;
         uint blk = blk_first + wg_id.x;
-        if (blk >= blk_end) return;
+        uint dst_blk = blk;
+        uint seg_off = 0u;
+        if (n_segs > 0u) {
+            uint seg_idx = wg_id.z;
+            if (seg_idx >= n_segs) return;
+            uint stab = b4u[6] + seg_idx * 4u;
+            seg_off = b4u[stab];
+            uint seg_len = b4u[stab + 1u];
+            uint seg_pbase = b4u[stab + 2u];
+            uint blk_end = (pos0 + seg_len) >> 2u;
+            if (blk >= blk_end) return;
+            dst_blk = seg_pbase + wg_id.x;
+        } else {
+            uint blk_end = (pos0 + N) >> 2u;
+            if (blk >= blk_end) return;
+        }
         uint b_start = blk << 2u;
         float avg = 0.0f;
         if (t < hd) {
             uint p_idx = t >> 1u;
             bool is_hi = (t & 1u) != 0u;
             for (uint k = 0u; k < 4u; ++k) {
-                float2 p = unpack_h2(b2u[raw_layer_off + ((b_start + k) & 4095u) * hd2 + p_idx]);
-                avg += is_hi ? p.y : p.x;
+                uint p_log = b_start + k;
+                if (n_segs > 0u && p_log >= pos0) {
+                    avg += float(half(b0f[(seg_off + (p_log - pos0)) * hd + t]));
+                } else {
+                    float2 p = unpack_h2(b2u[raw_layer_off + (p_log & 4095u) * hd2 + p_idx]);
+                    avg += is_hi ? p.y : p.x;
+                }
             }
             avg *= 0.25f;
         }
@@ -347,7 +385,7 @@ kernel void main0(
             uint half_r = pc.a3 >> 1u;
             uint pair = (t < half_r) ? t : (t - half_r);
             uint pt = b_start, py = b_start, px = b_start;
-            if ((b4u[3] & 0x80000000u) != 0u && b4u[4] == 2u && b_start >= b4u[0]) {
+            if (n_segs == 0u && (b4u[3] & 0x80000000u) != 0u && b4u[4] == 2u && b_start >= b4u[0]) {
                 uint tk = b_start - b4u[0];
                 pt = b4u[8u + tk * 3u];
                 py = b4u[8u + tk * 3u + 1u];
@@ -363,7 +401,7 @@ kernel void main0(
         float avg1 = simd_shuffle_xor(avg, 1u);
         if (t < hd && (t & 1u) == 0u) {
             uint pool_layer_off = pc.a0 * (pc.a1 >> 2u) * hd2;
-            b3u[pool_layer_off + blk * hd2 + (t >> 1u)] = pack_h2(float2(avg, avg1));
+            b3u[pool_layer_off + dst_blk * hd2 + (t >> 1u)] = pack_h2(float2(avg, avg1));
         }
         return;
     }

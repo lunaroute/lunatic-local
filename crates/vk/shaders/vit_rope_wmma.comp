@@ -1,0 +1,49 @@
+#version 460
+// Bias + rotary embedding + head-major packing for the Wave32 attention
+// kernel. Inkling uses adjacent pairs and separate projections, Qwen uses
+// split halves and a fused projection. Zero-fill the WMMA tail after RoPE.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 64) in;
+layout(binding=0) readonly buffer Q { float q[]; };
+layout(binding=1) readonly buffer K { float k[]; };
+layout(binding=2) readonly buffer V { float v[]; };
+layout(binding=2) readonly buffer P { uint pos[]; };
+layout(binding=3) readonly buffer B { float bias[]; };
+layout(binding=4) writeonly buffer OQ { float16_t qo[]; };
+layout(binding=5) writeonly buffer OK { float16_t ko[]; };
+layout(binding=6) writeonly buffer OV { float16_t vo[]; };
+layout(binding=7) readonly buffer IP { uint ipos[]; };
+layout(push_constant) uniform PC {
+    uint op, n, heads, d, e, separate;
+    float theta, unused;
+} pc;
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, i = gl_LocalInvocationIndex;
+    uint d = pc.d, stride = ((d+31)/32)*32, e = pc.e;
+    uint dst = (h*pc.n+t)*stride;
+    if (2*i >= stride) return;
+    if (2*i >= d) {
+        uint j = dst+2*i;
+        qo[j] = ko[j] = vo[j] = float16_t(0);
+        qo[j+1] = ko[j+1] = vo[j+1] = float16_t(0);
+        return;
+    }
+    bool split = pc.separate != 0;
+    uint a = split ? 2*i : i, b = split ? a+1 : a+d/2;
+    uint p = 2*t + uint(i >= d/4);
+    float position = float(split ? ipos[p] : pos[p]);
+    float angle = position * exp2(-log2(pc.theta)*float(i%(d/4))/float(d/4));
+    float c = cos(angle), s = sin(angle);
+    uint j = h*d, base = t*(split ? e : 3*e)+j;
+    vec2 x, y;
+    for (uint z=0; z<2; ++z) {
+        uint r = z == 0 ? a : b;
+        x[z] = q[base+r] + (split ? bias[j+r] : k[j+r]);
+        y[z] = split ? k[base+r]+bias[e+j+r] : q[base+e+r]+k[e+j+r];
+        float w = split ? v[base+r]+bias[2*e+j+r] : q[base+2*e+r]+k[2*e+j+r];
+        vo[dst+r] = float16_t(w);
+    }
+    qo[dst+a] = float16_t(x.x*c-x.y*s); qo[dst+b] = float16_t(x.y*c+x.x*s);
+    ko[dst+a] = float16_t(y.x*c-y.y*s); ko[dst+b] = float16_t(y.y*c+y.x*s);
+}

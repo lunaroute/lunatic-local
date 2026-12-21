@@ -9,6 +9,32 @@ pub const FLINT_OPS_SC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fl
 pub const FLINT_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_attn.spv"));
 pub const FLINT_ATTN_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flint_attn_wmma.spv"));
 
+/// Fixed-width Metal decode specializations. The block counts are compile-time
+/// bounds on both activation staging and weight loads; keep the push in sync.
+#[cfg(target_os = "macos")]
+pub fn pipe_flint_iq2xxs(gpu: &Gpu, pc: &crate::inkling::PcIdMisc, bufs: [&Buf; 8]) -> Result<(Pipe, u32)> {
+    anyhow::ensure!(matches!(pc.n_blocks, 2 | 8), "expected K=512 or K=2048");
+    let wg = if pc.n_blocks == 2 { 512 } else { 1024 };
+    let p = gpu.new_pipe(
+        crate::inkling::GEMV_ID_MISC_SPV, &bufs, 20, wg,
+        &[(0, crate::inkling::MISC_IQ2_XXS), (1, 1), (2, pc.n_blocks), (3, wg)],
+    )?;
+    Ok((p, pc.n_rows.div_ceil(wg / 32)))
+}
+
+#[cfg(target_os = "macos")]
+pub fn pipe_flint_q4k(gpu: &Gpu, pc: &crate::PcL4t, bufs: [&Buf; 5]) -> Result<(Pipe, u32)> {
+    anyhow::ensure!(matches!(pc.n_blocks, 4 | 8 | 16), "expected K=1024, 2048 or 4096");
+    let [codes, params, q8, sa, out] = bufs;
+    let wg = if pc.n_blocks == 4 { 256 } else { 512 };
+    let p = gpu.new_pipe(
+        crate::KQ_SPV,
+        &[codes, params, q8, sa, out, out, out, out, out, out, out, out],
+        8, wg, &[(0, 5), (1, 128), (2, 16), (3, 1), (4, 1), (5, pc.n_blocks)],
+    )?;
+    Ok((p, pc.n_rows.div_ceil(wg / 32)))
+}
+
 pub const FL_OP_RMSNORM_Q: u32 = 0;
 pub const FL_OP_RES_ADD_RMSNORM_Q: u32 = 1;
 pub const FL_OP_QK_NORM_ROPE_KV: u32 = 2;
