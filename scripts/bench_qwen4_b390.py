@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check seeded Qwen4 Responses SSE decode on a local lunatic-local server."""
+"""Check seeded text-only Responses SSE decode on a local lunatic-local server."""
 import argparse
 import hashlib
 import json
@@ -17,6 +17,8 @@ PROSE = ("Write an in-depth technical essay of at least 1000 words explaining ho
 def parse(events, start):
     chunks = []
     for now, event in events:
+        if event["type"] in ("response.reasoning_text.delta", "response.function_call_arguments.delta"):
+            raise ValueError("cannot time non-text tokens using output text deltas")
         if event["type"] == "response.output_text.delta":
             if not chunks:
                 first = now
@@ -27,7 +29,8 @@ def parse(events, start):
             usage = response["usage"]
             tokens = usage["output_tokens"]
             text = "".join(chunks)
-            if (not text or last <= first or tokens < 2 or
+            if (not text or last <= first or tokens < 2 or len(response["output"]) != 1 or
+                    usage.get("output_tokens_details", {}).get("reasoning_tokens") or
                     text != response["output"][-1]["content"][0]["text"]):
                 raise ValueError("missing or inconsistent output text")
             return dict(model=response["model"], tokens=tokens, prompt=usage["input_tokens"],
@@ -41,7 +44,7 @@ def parse(events, start):
 
 def compare(old, new):
     keys = ("case", "model", "prompt_sha256", "tokens", "prompt", "cached", "sha256")
-    return len(old) == len(new) and all(a[k] == b[k] for a, b in zip(old, new) for k in keys)
+    return bool(old) and len(old) == len(new) and all(a[k] == b[k] for a, b in zip(old, new) for k in keys)
 
 
 def run(port, case, text, temperature, count):
@@ -70,11 +73,16 @@ def self_test():
     assert compare([row], [row])
     assert not compare([row], [{**row, "sha256": "different"}])
     assert not compare([row], [{**row, "tokens": 2}])
-    try:
-        parse(events[:-1], 0)
-    except ValueError:
-        return
-    raise AssertionError("accepted a truncated stream")
+    assert not compare([row], [{**row, "cached": 1}])
+    assert not compare([row], [{**row, "prompt_sha256": "other"}])
+    assert not compare([], [])
+    reasoning = (0.5, {"type": "response.reasoning_text.delta", "delta": "thinking"})
+    for invalid in (events[:-1], [reasoning, *events]):
+        try:
+            parse(invalid, 0)
+        except ValueError:
+            continue
+        raise AssertionError("accepted a truncated or mixed stream")
 
 
 def main():
