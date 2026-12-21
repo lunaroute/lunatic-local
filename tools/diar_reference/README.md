@@ -54,15 +54,19 @@ and `meta.json` (the reference run's settings). The arrays are `probs` (`[T, 8]`
 `num_steps`, and per step `step{i:05d}_*` as in the step dump below. A float64 scalar (`frame_s`,
 `offset_s`) is stored as f32.
 
-Where the inputs under `$NEMOTRON_DIAR_DATA` come from (the download commands are not run by any script here):
+Where the inputs under `$NEMOTRON_DIAR_DATA` come from (no script here downloads them; the commands were checked against `--help`, not run):
 
 - `ami/ihm/test-00000-of-00003.parquet`: Hugging Face dataset `diarizers-community/ami`, config `ihm`, test split,
-  shard 0 (`huggingface-cli download diarizers-community/ami --repo-type dataset --include 'ihm/test-00000-*'`).
-- `ami/rttm/*.rttm`: the forced-alignment RTTMs of the GitHub repository `nttcslab-sp/diar-forced-alignment`
-  (one `<meeting id>.rttm` per meeting, for example `EN2002b.rttm`).
+  shard 0: `hf download diarizers-community/ami --repo-type dataset --include 'ihm/test-00000-of-00003.parquet'
+  --local-dir ami` (`hf download --help` lists `--repo-type`, `--include` and `--local-dir`; `huggingface-cli` is
+  deprecated).
+- `ami/rttm/*.rttm`: the `AMI/test/` directory of the GitHub repository `nttcslab-sp/diar-forced-alignment`
+  (one `<meeting id>.rttm` per meeting, for example `EN2002b.rttm`); copy its `.rttm` files to `ami/rttm/`.
 - `ami/wav/EN2002b.wav`: `ami_extract.py ami/ihm/test-00000-of-00003.parquet ami/rttm ami/wav`.
-- `yt/WhXPEmdNRpA.wav`: YouTube video `WhXPEmdNRpA`, fetched with `yt-dlp -x --audio-format wav` and converted with
-  `ffmpeg -i in.wav -ar 16000 -ac 1 WhXPEmdNRpA.wav`.
+- `yt/WhXPEmdNRpA.wav`: YouTube video `WhXPEmdNRpA`: `yt-dlp -x --audio-format wav --postprocessor-args
+  "ExtractAudio:-ar 16000 -ac 1" -o 'yt/%(id)s.%(ext)s' https://www.youtube.com/watch?v=WhXPEmdNRpA` (flags per
+  `yt-dlp --help`); check the result with `ffprobe` and convert with `ffmpeg -i in.wav -ar 16000 -ac 1 out.wav` if it
+  is not 16 kHz mono.
 - `nat-reference-16k.wav`: a private 31 s single-speaker voice memo, so you cannot download it. Any single-speaker
   16 kHz mono recording of at least 10 s can stand in: save it as `$NEMOTRON_DIAR_DATA/nat-reference-16k.wav`
   (`make_refs.sh` reads that path, and only its first 10 s). The Rust tests compare against whatever reference the
