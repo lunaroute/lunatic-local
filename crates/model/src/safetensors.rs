@@ -229,6 +229,23 @@ impl Safetensors {
         Some((self.paths[e.file].clone(), e.start as u64, (e.end - e.start) as u64))
     }
 
+    /// Release interior OS page-cache pages of already-uploaded tensors whose names do not contain
+    /// any of `keep_substrings`, keeping host-paged tables (e.g. 41 GiB `ple_embedding`) resident on 64 GB hosts.
+    pub fn advise_dontneed_except(&self, keep_substrings: &[&str]) {
+        for (name, e) in &self.index {
+            if keep_substrings.iter().any(|k| name.contains(k)) {
+                continue;
+            }
+            let lo = (e.start + 4095) & !4095;
+            let hi = e.end & !4095;
+            if hi > lo {
+                let _ = unsafe {
+                    self.maps[e.file].unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, lo, hi - lo)
+                };
+            }
+        }
+    }
+
     pub fn view(&self, name: &str) -> Result<&TensorView> {
         self.index.get(name).with_context(|| format!("missing tensor {name}"))
     }

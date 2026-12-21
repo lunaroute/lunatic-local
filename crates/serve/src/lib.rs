@@ -184,7 +184,8 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prime_prefix(prefix),
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
-            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => Ok(0),
+            Self::Qwen4HfTp2(r) => r.prime_prefix(prefix),
+            Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
             Self::Glimmer(r) => r.prime_prefix(prefix),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
@@ -194,7 +195,8 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.last_prefix_hit(),
             Self::Qwen4Hf(r) => r.last_prefix_hit(),
-            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => 0,
+            Self::Qwen4HfTp2(r) => r.last_prefix_hit(),
+            Self::NemotronDecision(_) => 0,
             Self::NemoChonk(r) => r.last_prefix_hit(),
             Self::Glimmer(r) => r.last_prefix_hit(),
             Self::NemotronH { runner, .. } => runner.last_prefix_hit,
@@ -224,10 +226,7 @@ impl CudaGraph {
                 .chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
                 .map(|(_, st)| st),
             Self::Qwen4Hf(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
-            Self::Qwen4HfTp2(r) => {
-                r.reset()?;
-                r.generate_stream(ids, max_new, sample, sink)
-            }
+            Self::Qwen4HfTp2(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
             Self::NemoChonk(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
             Self::Glimmer(r) => r
                 .chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
@@ -266,7 +265,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.eval_logits(ids),
             Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
-            Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
+            Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::NemoChonk(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Glimmer(r) => r.eval_logits(ids),
             Self::NemotronH { runner, .. } => runner.eval_logits(ids),

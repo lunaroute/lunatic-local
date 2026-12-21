@@ -38,7 +38,7 @@ use std::sync::{Arc, Condvar, Mutex};
 pub struct TpDraftSync {
     seq: AtomicU64,
     aborted: AtomicBool,
-    slots: [[AtomicU32; 16]; 4],
+    slots: [[AtomicU32; 18]; 4],
     post_seq: AtomicU64,
     post_slots: [[AtomicU32; 4]; 4],
     mismatches: AtomicU64,
@@ -96,14 +96,14 @@ impl TpDraftSync {
         let s = &self.slots[(round1 as usize) & 3];
         s[0].store(verify_m as u32, Ordering::Relaxed);
         s[1].store(n_drafts as u32, Ordering::Relaxed);
-        for (i, &t) in toks.iter().enumerate().take(14) {
+        for (i, &t) in toks.iter().enumerate().take(16) {
             s[2 + i].store(t, Ordering::Relaxed);
         }
         self.seq.store(round1, Ordering::Release);
     }
 
     #[inline]
-    pub fn wait_batch(&self, round1: u64, out: &mut [u32; 16]) -> Option<(usize, usize)> {
+    pub fn wait_batch(&self, round1: u64, out: &mut [u32]) -> Option<(usize, usize)> {
         loop {
             if self.seq.load(Ordering::Acquire) >= round1 {
                 break;
@@ -119,7 +119,7 @@ impl TpDraftSync {
             std::hint::spin_loop();
         }
         let s = &self.slots[(round1 as usize) & 3];
-        let vm = (s[0].load(Ordering::Relaxed) as usize).min(14);
+        let vm = (s[0].load(Ordering::Relaxed) as usize).min(16).min(out.len());
         let nd = (s[1].load(Ordering::Relaxed) as usize).min(vm.saturating_sub(1));
         for i in 0..vm {
             let v = s[2 + i].load(Ordering::Relaxed);

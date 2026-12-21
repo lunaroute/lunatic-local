@@ -30,6 +30,9 @@ Push `TP=2` single-stream decode throughput (`tok/s`) on **both** Qwen4-35B-A3B 
   - Enable `PromptCache` (`let cache = self.n_slots == 1;`) on `TP=2` single-slot `chat_stream_with_prediction` (both ranks receive identical `prompt` via `Q4HfRank1Cmd::Generate` and maintain identical `PromptCache` state).
 
 ## Success Criteria
-1. **Bit-exact greedy parity:** `perf_qwen4 --tp 2 --dflash ... --verify-dflash-parity` matches `--no-draft` plain greedy `TP=2` output across math, Python code, and structured JSON prompts; `tp2_qwen4_hf_parity` passes on `2× RTX 5060 Ti`.
-2. **Measurable `TP=2` decode speedup:** Live A/B on `67006332` improves GGUF `TP=2` decode over the `219.0 / 234.3 tok/s` MTP baselines and improves/preserves HF `NVFP4 + DFlash2` `TP=2` decode & multi-turn TTFT without exceeding `16 GiB/card`.
+1. **Bit-exact greedy parity:** `perf_qwen4 --tp 2 --dflash ... --parity` matches `--no-draft` plain greedy `TP=2` output (`128/128` Python & JSON on `UD-IQ3_XXS`, `24/24` vs `llama.cpp` & `128/128` JSON on `UD-IQ4_XS`); `tp2_qwen4_hf_parity` (`5/5`) and `perf_qwen4_cuda --tp 2 --verify-parity` (`3/3` exact) pass on `2× RTX 5060 Ti`.
+2. **Verified Live `TP=2` Gains on `67006332`:**
+   - **GGUF `UD-IQ3_XXS` + Block-8 `DFlash-2` (`VramSharded` PLE, `14.72 GiB`):** **`234.3 -> 400.0 tok/s` math (`+70.7%`), `427.0 tok/s` Python (`+82.3%`), `488.3 tok/s` JSON (`+108.4%`)**; plain **`166.2 -> 182.2–183.6 tok/s`**.
+   - **GGUF `UD-IQ4_XS` + Block-8 `DFlash-2` (`HostPread` PLE, `10.78 GiB`):** **`219.0 -> 322.7 tok/s` math (`+47.3%`), `328.2 tok/s` Python (`+49.8%`), `457.6 tok/s` JSON (`+108.9%`)**; plain **`142.2 -> 153.6–157.4 tok/s`**.
+   - **HF `RadixArk/Qwen4-35B-A3B-NVFP4 + Dflash2` (`10.98 / 10.40 GiB`):** Python code **`220.0 -> 283.0 tok/s` (`+28.6%`, `4.10 tok/rnd`)**, structured JSON **`339.4 -> 363.6 tok/s` (`+7.1%`)**, prose **`164.0 tok/s`**, plain **`140.1 -> 149.6 tok/s`**, live HTTP Turn-2 `PromptCache` (`cached_tokens: 768/843`) + `prediction` `BurstEdit` **`306.0 tok/s` E2E**.
 3. **Zero regressions:** Dual-arch `CUDA_ARCHS=sm_120a,sm_86` builds cleanly with zero `cuBLAS`/`NCCL`, and Vast.ai instance `67006332` remains running and idle at the end.

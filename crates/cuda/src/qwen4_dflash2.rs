@@ -5,8 +5,8 @@
 //! and 100% CUDA-Graph-capturable `commit_ctx` + `propose_block8`!
 
 use crate::params::{
-    Ink2RmsNormArgs, Ink2ShortlistGatherArgs, Ink2VisElemArgs, Q4Df2AttnArgs, Q4Df2ConvArgs,
-    Q4Df2SelectArgs,
+    Ink2Fp8QuantArgs, Ink2RmsNormArgs, Ink2ShortlistGatherArgs, Ink2VisElemArgs, Q4Df2AttnArgs,
+    Q4Df2ConvArgs, Q4Df2SelectArgs,
 };
 use crate::qwen4_config::DFlash2Config;
 use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, MemBuffer, Sm, Stream};
@@ -37,11 +37,16 @@ pub struct Df2LayerWeights {
     pub mlp_down: LinearWeight,        // [H, inter]
 }
 
+const SL_DYN_STAGE_ROWS: usize = 64;
+
 pub struct Df2Shortlist {
     pub lm_codes: DeviceBuffer,        // u8 [SL_TOTAL, H] (FP8 E4M3)
     pub lm_scales: DeviceBuffer,       // f32 [SL_TOTAL]
     pub sl_ids: DeviceBuffer,          // i32 [SL_TOTAL]
     pub gather_pairs: DeviceBuffer,    // i32 [2 * 4096] staging for dynamic updates
+    pub dyn_bf16: DeviceBuffer,        // bf16 [SL_DYN_STAGE_ROWS, H] zero-alloc TP=2 staging
+    pub dyn_codes: DeviceBuffer,       // u8 [SL_DYN_STAGE_ROWS, H]
+    pub dyn_scales: DeviceBuffer,      // f32 [SL_DYN_STAGE_ROWS]
     pub static_set: HashSet<u32>,
     pub dyn_map: HashMap<u32, usize>,
     pub dyn_ring: Vec<u32>,
@@ -428,6 +433,9 @@ impl Qwen4DFlash2 {
                     lm_scales: sl_scales,
                     sl_ids,
                     gather_pairs,
+                    dyn_bf16: DeviceBuffer::alloc(ctx, SL_DYN_STAGE_ROWS * h * 2)?,
+                    dyn_codes: DeviceBuffer::alloc(ctx, SL_DYN_STAGE_ROWS * h)?,
+                    dyn_scales: DeviceBuffer::alloc(ctx, SL_DYN_STAGE_ROWS * 4)?,
                     static_set,
                     dyn_map,
                     dyn_ring,
@@ -539,23 +547,35 @@ impl Qwen4DFlash2 {
             let h = self.cfg.hidden_size;
             let row_b = h * 2;
             let raw_lm = st_m.get(lm_name, Dtype::Bf16, &[self.cfg.vocab_size, h])?;
-            let mut bf_rows = Vec::with_capacity(cnt * row_b);
-            for i in 0..cnt {
-                let tok = pairs[2 * i + 1] as usize;
-                bf_rows.extend_from_slice(&raw_lm[tok * row_b..(tok + 1) * row_b]);
+            let mut bf_rows = Vec::with_capacity(SL_DYN_STAGE_ROWS.min(cnt) * row_b);
+            let mut off = 0usize;
+            while off < cnt {
+                let n = (cnt - off).min(SL_DYN_STAGE_ROWS);
+                bf_rows.clear();
+                for i in 0..n {
+                    let tr = pairs[2 * (off + i) + 1] as usize;
+                    bf_rows.extend_from_slice(&raw_lm[tr * row_b..(tr + 1) * row_b]);
+                }
+                sl.dyn_bf16.write_async(0, &bf_rows, stream)?;
+                let mut qa = Ink2Fp8QuantArgs {
+                    src_bf16: sl.dyn_bf16.ptr(),
+                    dst_codes: sl.dyn_codes.ptr(),
+                    dst_scales: sl.dyn_scales.ptr(),
+                    rows: n as i32,
+                    cols: h as i32,
+                };
+                unsafe {
+                    kernels.launch("ink2_quant_bf16_to_e4m3_rowwise", &LaunchConfig::new([n as u32, 1, 1], [256, 1, 1], stream), &mut qa)?;
+                }
+                for i in 0..n {
+                    let slot = pairs[2 * (off + i)] as usize;
+                    let tok = pairs[2 * (off + i) + 1];
+                    sl.sl_ids.write_async(slot * 4, bytemuck::bytes_of(&tok), stream)?;
+                    crate::runtime::copy_dtod_async(sl.lm_codes.ptr() + (slot * h) as u64, sl.dyn_codes.ptr() + (i * h) as u64, h, stream)?;
+                    crate::runtime::copy_dtod_async(sl.lm_scales.ptr() + (slot * 4) as u64, sl.dyn_scales.ptr() + (i * 4) as u64, 4, stream)?;
+                }
+                off += n;
             }
-            let ctx = stream.context();
-            let tmp_bf = upload_bytes(ctx, &bf_rows)?;
-            let tmp_fp8 = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, tmp_bf, cnt, h, true)?;
-            let (src_c, src_s) = tmp_fp8.fp8_ptrs().expect("FP8 dynamic shortlist");
-            for i in 0..cnt {
-                let slot = pairs[2 * i] as usize;
-                let tok = pairs[2 * i + 1];
-                sl.sl_ids.write_async(slot * 4, bytemuck::bytes_of(&tok), stream)?;
-                crate::runtime::copy_dtod_async(sl.lm_codes.ptr() + (slot * h) as u64, src_c + (i * h) as u64, h, stream)?;
-                crate::runtime::copy_dtod_async(sl.lm_scales.ptr() + (slot * 4) as u64, src_s + (i * 4) as u64, 4, stream)?;
-            }
-            stream.synchronize()?;
             return Ok(());
         }
         let Some((lm_codes_ptr, lm_scales_ptr)) = lm_head.fp8_ptrs() else {

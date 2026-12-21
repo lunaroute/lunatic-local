@@ -3657,11 +3657,23 @@ enum Q4HfRank1Cmd {
     EvalLogits {
         ids: Vec<u32>,
     },
+    PrimePrefix {
+        ids: Vec<u32>,
+    },
     Generate {
         ids: Vec<u32>,
         max_new: usize,
         sample: Option<(CudaSampleCfg, u64)>,
         gate: Arc<TpSinkGate>,
+        draft_sync: Arc<TpDraftSync>,
+    },
+    ChatGenerate {
+        ids: Vec<u32>,
+        max_new: usize,
+        sample: Option<(CudaSampleCfg, u64)>,
+        prediction: Option<Vec<u32>>,
+        gate: Arc<TpSinkGate>,
+        draft_sync: Arc<TpDraftSync>,
     },
     VramUsed,
     Shutdown,
@@ -3682,6 +3694,7 @@ pub struct Tp2Qwen4Hf {
     /// Signalled by the rank-1 worker on exit so `Drop` can bound its wait instead of blocking
     /// forever on a worker wedged in a coupled `tp_comm.cu` kernel.
     worker_done: mpsc::Receiver<()>,
+    active_draft_sync: Mutex<Option<Arc<TpDraftSync>>>,
     comm: Arc<Tp2Comm>,
     dev_names: [String; 2],
 }
@@ -3705,11 +3718,24 @@ impl Tp2Qwen4Hf {
                         Q4HfRank1Cmd::EvalLogits { ids } => {
                             rank1.eval_logits(&ids).map(Q4HfRank1Ack::Logits)
                         }
-                        Q4HfRank1Cmd::Generate { ids, max_new, sample, gate } => {
+                        Q4HfRank1Cmd::PrimePrefix { ids } => {
+                            rank1.prime_prefix(&ids).map(|_| Q4HfRank1Ack::Ok)
+                        }
+                        Q4HfRank1Cmd::Generate { ids, max_new, sample, gate, draft_sync } => {
                             let mut seq = 0u64;
                             let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
                             rank1
-                                .generate_stream(&ids, max_new, sc_ref, &mut |_t| {
+                                .generate_stream_synced(&ids, max_new, sc_ref, Some((&draft_sync, false)), &mut |_t| {
+                                    seq += 1;
+                                    gate.wait(seq)
+                                })
+                                .map(|_| Q4HfRank1Ack::Ok)
+                        }
+                        Q4HfRank1Cmd::ChatGenerate { ids, max_new, sample, prediction, gate, draft_sync } => {
+                            let mut seq = 0u64;
+                            let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
+                            rank1
+                                .chat_stream_with_prediction_synced(&ids, max_new, sc_ref, prediction.as_deref(), Some((&draft_sync, false)), &mut |_t| {
                                     seq += 1;
                                     gate.wait(seq)
                                 })
@@ -3735,6 +3761,7 @@ impl Tp2Qwen4Hf {
             ack_rx,
             worker: Some(worker),
             worker_done: done_rx,
+            active_draft_sync: Mutex::new(None),
             comm,
             dev_names,
         }
@@ -3828,6 +3855,18 @@ impl Tp2Qwen4Hf {
         r0
     }
 
+    pub fn last_prefix_hit(&self) -> usize {
+        self.rank0.last_prefix_hit()
+    }
+
+    pub fn prime_prefix(&mut self, ids: &[u32]) -> Result<usize> {
+        self.cmd_tx.send(Q4HfRank1Cmd::PrimePrefix { ids: ids.to_vec() })?;
+        let r0 = self.rank0.prime_prefix(ids);
+        let r1 = self.wait_ok();
+        r1?;
+        r0
+    }
+
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
         self.cmd_tx.send(Q4HfRank1Cmd::EvalLogits { ids: ids.to_vec() })?;
         let r0 = self.rank0.eval_logits(ids);
@@ -3849,19 +3888,68 @@ impl Tp2Qwen4Hf {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         let gate = Arc::new(TpSinkGate::new());
+        let draft_sync = Arc::new(TpDraftSync::new());
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            *g = Some(Arc::clone(&draft_sync));
+        }
         self.cmd_tx.send(Q4HfRank1Cmd::Generate {
             ids: prompt.to_vec(),
             max_new,
             sample: sample.map(|(c, s)| (*c, s)),
             gate: Arc::clone(&gate),
+            draft_sync: Arc::clone(&draft_sync),
         })?;
         let mut seq = 0u64;
-        let r0 = self.rank0.generate_stream(prompt, max_new, sample, &mut |t| {
+        let r0 = self.rank0.generate_stream_synced(prompt, max_new, sample, Some((&draft_sync, true)), &mut |t| {
             let keep = sink(t);
             seq += 1;
             gate.publish(seq, keep);
             keep
         });
+        draft_sync.abort();
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            *g = None;
+        }
+        if r0.is_err() {
+            gate.publish(u64::MAX >> 1, false);
+        }
+        let r1 = self.wait_ok();
+        r1?;
+        r0
+    }
+
+    pub fn chat_stream_with_prediction(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let gate = Arc::new(TpSinkGate::new());
+        let draft_sync = Arc::new(TpDraftSync::new());
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            *g = Some(Arc::clone(&draft_sync));
+        }
+        self.cmd_tx.send(Q4HfRank1Cmd::ChatGenerate {
+            ids: prompt.to_vec(),
+            max_new,
+            sample: sample.map(|(c, s)| (*c, s)),
+            prediction: prediction_tokens.map(|p| p.to_vec()),
+            gate: Arc::clone(&gate),
+            draft_sync: Arc::clone(&draft_sync),
+        })?;
+        let mut seq = 0u64;
+        let r0 = self.rank0.chat_stream_with_prediction_synced(prompt, max_new, sample, prediction_tokens, Some((&draft_sync, true)), &mut |t| {
+            let keep = sink(t);
+            seq += 1;
+            gate.publish(seq, keep);
+            keep
+        });
+        draft_sync.abort();
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            *g = None;
+        }
         if r0.is_err() {
             gate.publish(u64::MAX >> 1, false);
         }
@@ -3873,6 +3961,11 @@ impl Tp2Qwen4Hf {
 
 impl Drop for Tp2Qwen4Hf {
     fn drop(&mut self) {
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            if let Some(ds) = g.take() {
+                ds.abort();
+            }
+        }
         // See `Tp2Qwen4::drop`: a rank 1 trapped in a coupled `tp_comm.cu` kernel requires a process
         // restart; bound the `join()` wait so `Drop` cannot block forever on a wedged worker.
         let _ = self.cmd_tx.send(Q4HfRank1Cmd::Shutdown);

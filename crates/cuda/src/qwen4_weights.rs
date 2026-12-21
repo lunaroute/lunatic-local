@@ -1307,6 +1307,9 @@ impl Qwen4Weights {
 
         stream.synchronize()?;
         drop(repack_staging);
+        if rank + 1 == tp_size {
+            st.advise_dontneed_except(&["ple_embedding", "embed_tokens", "lm_head"]);
+        }
         let ple_table = Qwen4PleTable::open(dir, cfg, prefix)?;
 
         let experts_precision = experts_precision.unwrap_or(Qwen4ExpertsPrecision::NativeNvfp4);
