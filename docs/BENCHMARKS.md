@@ -1,12 +1,12 @@
 # lunatic-local — Hardware Benchmarks, Model Notes & Tuning Reference
 
-Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
+Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz, Nemotron-3-Diarization), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
 
 > Back to [README.md](../README.md) · Per-model serving guides: [recipes/](../recipes/) · Agent guide: [AGENTS.md](../AGENTS.md)
 
 ---
 
-## Apple Silicon Model Notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B & Qwen3-TTS-12Hz)
+## Apple Silicon Model Notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz & Nemotron-3-Diarization)
 
 ### Hy-MT3-1.8B translation on Apple Silicon
 
@@ -282,6 +282,49 @@ python3 scripts/compare_glimmer.py compare /tmp/meta.json /tmp/local.json
 This measures warmed, single-request end-to-end tokens/s including prefill and HTTP, not pure decode. It reports median paired speedup only for tasks where every pair has identical visible text, finish reason and token counts. `null` means inspect the recorded responses, not a speed win. Repeat in reverse order to check thermal effects. These scripts do not establish model quality or peak hardware throughput.
 
 
+### Nemotron-3-Diarization (speaker diarisation) on Apple Silicon Metal
+
+`nvidia/Nemotron-3-Diarization` labels who spoke when, up to 8 speakers, over whole recordings of any length (offline mode: 340-frame chunks, 40 frames of look-ahead, 264-frame speaker cache). It does not transcribe. `lunatic-local diarize` writes RTTM or JSON, and `transcribe --diarizer` / `serve --diarizer` attach its speakers to Cohere Transcribe 2.0 or Nemotron 3.5 ASR words. Metal only (Vulkan and Linux are not supported yet). Recipe and commands: [recipes/nemotron-3-diarization](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md).
+
+All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,719,476,736 B) with `lunatic-local` built `--release --features metal`. Each states the commit it was measured on, named as it is on this branch (based on lunatic-local `c30cd85`); `2916c7d` is the diariser as submitted. The `2916c7d` speed row and the timings, memory, DER and parity that follow it were measured on `2916c7d` on `c30cd85`, in one session with nothing else on the GPU. The other speed rows and the step profile were measured during tuning, on earlier lunatic-local bases.
+
+**Speed** (`perf_diar --runs 3 --warmup 1`, median, 99.7 min Lisp talk, 5983.4 s, 16 kHz mono WAV). Each row was measured in its own session, and the same binary's speed differs by up to about a third between sessions, so compare figures within a row, not across rows:
+
+| commit | change | total | RTFx |
+|---|---|---:|---:|
+| `21737e1` | first complete engine (mel, embed, 220 encoder steps, speaker cache) | 5.21 s | 1149 |
+| `ca33fdb` | each chunk's log-mel is computed during the previous step | 5.98 s (6.22 s before, medians of the 10 pairs outside two contention spikes; faster in 11 of all 12 alternating pairs, the slower one being a spike pair, 6.05 s vs 9.22 s) | |
+| `513e615` | split-K `o_proj` and `fc2`, partials added by the next LayerNorm | 4.55 s (4.93 s before; 13 of 14 gated pairs faster, median 7 %) | |
+| `513e615` | alternated with `21737e1` in one pair with the GPU otherwise idle | 4.39 s (5.27 s for `21737e1` in that pair) | 1364 (1134) |
+| `2916c7d` | the diariser as submitted (no diariser change since `513e615`), on `c30cd85`; median of ten `perf_diar` runs (5.68 to 6.38 s) | **6.11 s** | **979** |
+
+- Reference: PyTorch f16 (`tools/diar_reference/run_reference.py --device mps --dtype f16`, features plus model) on the same GPU and file, alternated with `perf_diar` at `2916c7d` in three pairs: 7.84, 6.57 and 6.54 s against 6.02, 5.80 and 6.01 s. The port was faster in every pair, by 9 to 30 %. In two earlier sessions the same diariser code took 4.60 s (PyTorch 5.63 s) and 5.62 s (PyTorch 6.79 and 7.29 s).
+- `c30cd85` changes the shared `qwen4_mm` GEMM's shared-memory tile padding, which the diariser's GEMMs use. Alternated with the same diariser code on the previous base (`ecf2582`) in seven pairs, the median difference was +26 ms (0.4 %), and `2916c7d` was faster in 3 of the 7: no difference within the noise.
+- `lunatic-local diarize` on the same file at `2916c7d`: 5.21 and 5.16 s total, 5.11 and 5.06 s of it in the encoder steps (1149x and 1160x real time).
+- Noise: during tuning the GPU was shared with a running Qwen4 server and other work. The same binary run against itself differed by -10.9 to +14.0 % in paired runs, so a single pair resolves nothing under about 15 %. Only changes that were faster in nearly every alternating pair were kept. In the `2916c7d` session `profile_step` gave a whole step of 25.2 to 29.0 ms on both bases (attention 7.6 to 8.1 ms), against 19.47 ms in a quiet session: the session, not the code, sets the speed.
+- Step profile at `513e615` (`profile_step`, a 684-frame step, GPU idle, whole step 19.20 ms, down from 21.55 ms at `21737e1`; 19.47 ms at `2916c7d`): attention 5.03 ms (26.2 %), `fc2` 3.97 ms (20.7 %), `fc1` 3.92 ms (20.4 %), `qkv` 3.21 ms (16.7 %), `o_proj` 1.27 ms (6.7 %), LayerNorm 0.73 ms (3.8 %), RoPE split 0.33 ms (1.7 %), GELU 0.18 ms (0.9 %).
+- Tried and not kept (no gain over the whole file beyond noise, or slower): smaller GEMM tiles (32x16), a 32-query-row attention kernel, f16 accumulation.
+- **Open tuning candidate: attention.** At about 26 % of a step it is the largest single kind. A new kernel (for example 64-key blocks with fewer barriers and rescales) is estimated, not measured, to give 3-5 % and has not been built. The GEMMs already fill their last wave of threadgroups; a faster GEMM would mean changing the shared `qwen4_mm` kernel.
+
+**Memory** (99.7 min file, `lunatic-local diarize` at `2916c7d`):
+
+| measure | value |
+|---|---:|
+| maximum resident set size (`/usr/bin/time -l`) | 846,921,728 B (about 847 MB) |
+| macOS peak memory footprint (counts GPU-mapped memory) | 1,229,980,992 B (about 1.23 GB) |
+
+Weights are 189.7 MiB resident on the GPU (207.6 MiB with step scratch), plus 2 KiB of embeddings per 80 ms encoder frame (about 88 MiB, 92 MB, per hour of audio). With Cohere Transcribe 2.0 Full loaded beside it for `transcribe --diarizer`, the ASR engine holds 4117.8 MiB and the diariser 207.6 MiB.
+
+**Accuracy** (measured on `2916c7d` unless noted):
+
+- AMI, 6 meetings (EN2002b, ES2004b, ES2004c, IS1009a, TS3003a, TS3003b), forced-alignment reference RTTMs, 0 s collar, overlap scored, 7763.5 s of speech scored. Pooled DER **8.44 %** (miss 3.98, false alarm 3.45, confusion 1.02), the same as at `513e615`; 8.47 % at `21737e1`. The Transformers reference run on the same six meetings scores 8.46 %. The model card's 9.25 % is over all AMI test meetings, a different and larger set.
+  - Per meeting: EN2002b 12.48 %, ES2004b 6.42 %, ES2004c 5.57 %, IS1009a 19.23 %, TS3003a 8.93 %, TS3003b 5.65 %. Speed 1211-1272x real time.
+- Step parity against the f32 CPU reference (teacher-forced, every 10 ms row after sigmoid; bound 0.02), worst absolute probability difference: 0.0012 on a 10 s memo, 0.0018 on a 2 min clip, 0.0128 on EN2002b, 0.0016 on a 27.2 s clip with an odd length. PyTorch f16 measured 0.0154-0.0181 in the earlier validation run.
+- Free-running frame agreement with the reference at threshold 0.5: 0.99971 on the 2 min clip, 0.99749 on EN2002b (bound 0.98).
+- Word speaker labels from `transcribe --diarizer` (Cohere Transcribe 2.0 Full), compared with AssemblyAI's labels on three long recordings at `21737e1`: Lisp 99.77 %, Agentics 98.91 %, Distributed Databases 99.18 % (AssemblyAI speakers B and C treated as one). The Transformers reference gives 99.79 %, 98.89 % and 99.19 %. Every 10-minute window was at least 98.59 %.
+- Single speaker: a 31 s memo and a 62.5 min talk each give exactly one speaker.
+- Long audio at `513e615`: 598,342 probability rows for 95,734,784 samples (samples / 160), 2 speakers, 1841 segments.
+
 ---
 
 ## Benchmarks (NVIDIA RTX PRO 6000 — 96 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
@@ -333,6 +376,40 @@ Measured on `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`97,887 MiB
 | **Qwen3.6-35B-A3B** (`UD-Q4_K_M` + `DFlash` `B=16`) | **`391.5 / 453.3 / 666.3`** (`503.4` inline MTP) | **`17,321.5`** | **`409.0 / 537.6 / 360.2`** | 23.59 GiB @32K · `128/128` exact JSON |
 | **Qwen3.5-27B / 9B / 4B** (`+ DFlash` `B=16`) | 27B: **`221 / 179 / 317`** (**`1.9–2.1×` 3090**) · 9B: **`412 / 495 / 983`** · 4B: **`568 / 703 / 1,071`** | 27B: **`5,109.6`** · 9B: **`16,227.2`** · 4B: **`25,870.7`** | 27B: **`198 / 295 / 155`** · 9B: **`467 / 643 / 270`** · 4B: **`633 / 810 / 429`** | 22.3 / 13.3 / 6.8 GiB · 27B **`128/128 × 3` exact** |
 | **ASR & Speech-LLM** (`25.68 s` EN FLEURS, `q4_1`) | Nemotron ASR **`17.8 ms` (`1,444×`)** · Cohere Nano **`21.7 ms` (`1,186×`)** · Whisper Turbo **`30.7 ms` (`837×`)** | Cohere Full **`42.6 ms` (`604×`)** · Whisper v3 **`97.6 ms` (`263×`)** | **Nemotron-3.5-Transcribe-30B + `DFlash2`**: **`141.2 ms` (`181.9×`, `438 tok/s`)** | **`1.89×–2.34×` faster** than 1× RTX 3090 across every model |
+
+---
+
+## Benchmarks (NVIDIA DGX Spark — `GB10` Grace Blackwell Superchip, 128 GB Unified LPDDR5x, `sm_121a` CUDA: Qwen4-35B-A3B Multi-Quantization & Physical Roofline)
+
+Measured on **`sparky1`** (`1× NVIDIA GB10` Grace Blackwell Superchip, `aarch64-unknown-linux-gnu`, `sm_121a` / Compute Capability `12.1`, `48 SMs`, `20` ARM64 cores `10× Cortex-X925 + 10× Cortex-A725`, `121.69 GiB` unified LPDDR5x @ `~273 GB/s` spec / **`233.5 GB/s` measured 48-SM `uint4 __ldcs` streaming read** / `220.6 GB/s` `cuMemcpyDtoD` R+W, driver `580.196.07`, CUDA `13.0`, `0` `ptxas` stack spills) with zero env flags required. Full serving & CLI recipe: [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md).
+
+All 8 configurations below automatically upload the **20.5B Engram PLE table to device memory** (`dev_ple=true` / `ple=VramSharded`, cgroup-v2 + OS page-cache reclaimable headroom aware via `Context::memory_for_slots()`, `MADV_DONTNEED` after `MXFP8`/PLE packing), keep lossless `FP16` QSA KV on GGUF up to `128K` context, fuse mixed `Q8_0 + Q6_K` Hyper-Connections (`q4_hc_up_mix_q6k_m1..m16`), run `M <= 16` `Q6KP`/`Q8P` 4-bit screened 248,320-row LM heads across both `M=1` and `DFlash-2` greedy verify, capture the 5-layer `DFlashCuda` draft pass in a single CUDA Graph (`2.1 ms/round` with `dflash-Q4_K_M.gguf`), and sample `T > 0` `DFlash-2`/`MTP` rows on-GPU (`ink2_sample_rows_f32`).
+
+| Qwen4-35B-A3B Format / Checkpoint (`ctx = 32,768`, `TP = 1`) | Total Mem (incl. GPU PLE) | `pp4096` Prefill | Plain `M=1` Decode | `DFlash-2` Greedy (`T=0`) JSON / Code / Math | `DFlash-2` Sampled (`T=0.6`) JSON / Code / Math | Live HTTP / Batching Highlights |
+|---|---:|---:|---:|---:|---:|---|
+| **GGUF `UD-IQ2_M`** (`+ IQ4_NL` PLE) | `~28.0 GiB` | `3,306.0 tok/s` | **`82.6 tok/s`** | **`266.7† / 219.0 / 240.3 tok/s`** | **`252.2 / 120.4 / 259.4 tok/s`** | **`BurstEdit`: `288.2 tok/s` E2E (`341.1 tok/s` decode)** |
+| **GGUF `UD-IQ3_XXS`** (`+ IQ4_NL` PLE) | `~30.4 GiB` | `3,563.7 tok/s` | **`75.8 tok/s`** | **`253.3 / 188.9 / 221.5 tok/s`** | **`246.0 / 164.4 / 230.5 tok/s`** | `3.38–3.43×` over `M=1` (`256/256` JSON & `T=0.6` math exact) |
+| **GGUF `UD-IQ4_XS`** (`+ IQ4_NL` PLE) | `~33.4 GiB` | `3,668.8 tok/s` | **`75.2 tok/s`** | **`247.6 / 204.5 / 183.1 tok/s`** | **`244.6 / 193.1 / 188.3 tok/s`** | **`BurstEdit`: `259.1 tok/s` E2E (`300.2` dec)** · `T=0.6` JSON `208.3` E2E · `24/24` `llama.cpp` exact |
+| **HF `NVFP4`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `Dflash2`) | `~42.8 GiB` | **`3,843.4 tok/s`** | `63.7 tok/s` | **`224.2 / 184.5 / 85.0* tok/s`** | **`212.6 / 156.2 / 83.2* tok/s`** | **`--slots 16`: `762.1 tok/s` JSON / `488.1` code / `489.4` `T=0.6`** |
+| **GGUF `UD-Q4_K_M`** (`+ IQ4_NL` PLE) | `~36.1 GiB` | `3,515.0 tok/s` | `68.6 tok/s` | **`218.8 / 197.1 / 158.2 tok/s`** | **`218.6 / 170.4 / 158.3 tok/s`** | `Q8P` verify screen + O(1) LPT `Q5_K`/`Q6_K` MoE (`256/256` JSON exact) |
+| **GGUF `UD-Q6_K`** (`+ Q8_0` PLE) | `~50.5 GiB` | `3,308.3 tok/s` | `66.7 tok/s` | **`190.0 / 155.0 / 157.0 tok/s`** | **`184.9 / 161.5 / 158.1 tok/s`** | **`95.6%` of `233.5 GB/s` physical LPDDR5x bus ceiling** (`223.2 GB/s` payload BW) |
+| **GGUF `Q8_0`** (`+ Q8_0` PLE) | `~56.9 GiB` | `2,924.7 tok/s` | `60.6 tok/s` | **`172.4 / 166.2 / 147.6 tok/s`** | **`171.2 / 149.4 / 128.3 tok/s`** | **`91.3%` of physical bus ceiling** (`213.3 GB/s` payload BW, `24/24` `llama.cpp` exact) |
+| **HF `FP8` (`MXFP8`)** (`Qwen/Qwen4-35B-A3B-FP8` + `Dflash2`) | `~57.5 GiB` | `3,375.9 tok/s` | `57.3 tok/s` | **`156.0 / 136.7 / 72.0* tok/s`** | **`146.7 / 132.1 / 70.6* tok/s`** | Official 8-bit HF safetensors on 1 chip (`3/3` greedy & sampled exact) |
+
+*\*`perf_qwen4_cuda`'s third HF prompt is open-ended long-form `prose` (`85.0 / 72.0 tok/s`), whereas `perf_qwen4`'s third GGUF prompt is `math` derivation (`147.6–259.4 tok/s`); open-ended GGUF prose runs `70.7–97.3 tok/s` across `Q8_0`..`UD-IQ2_M`. `†` `UD-IQ2_M` reaches `266.7 tok/s` JSON with `dflash-Q8_0` and `255.6 / 219.0 / 240.3 tok/s` with `dflash-Q4_K_M`.*
+
+### DGX Spark `GB10` Physical LPDDR5x Roofline (`233.5 GB/s` Measured 48-SM Streaming Read)
+
+Exact per-step DRAM payload traffic across the 40-layer trunk (`blk.0..blk.39`, excluding inline MTP `blk.40`), `8 / 256` active routed experts, screened 248,320-row `output.weight` (`54.5%` `Q8P` / `70.5%` `Q6KP`), and `125.8 MB` 30-layer Gated-DeltaNet recurrent state R+W (`+ 30 MB` KV/activation R+W):
+
+| Checkpoint | Exact `M=1` Payload / Step | Measured `M=1` | Effective Payload BW | **% of `233.5 GB/s` Roof** | Hard `100%`-Bus `M=1` Limit |
+|---|---:|---:|---:|---:|---:|
+| **`UD-Q6_K`** | `3,347 MB` | `66.70 tok/s` | **`223.2 GB/s`** | **`95.6%`** | `69.8 tok/s` |
+| **`Q8_0`** | `3,520 MB` | `60.58 tok/s` | **`213.3 GB/s`** | **`91.3%`** | `66.3 tok/s` |
+| **`UD-Q4_K_M`** | `3,100 MB` | `68.60 tok/s` | **`212.7 GB/s`** | **`91.1%`** | `75.3 tok/s` |
+| **`UD-IQ3_XXS`** | `2,730 MB` | `75.76 tok/s` | **`206.8 GB/s`** | **`88.6%`** | `85.5 tok/s` |
+| **`UD-IQ4_XS`** | `2,691 MB` | `75.22 tok/s` | **`202.5 GB/s`** | **`86.7%`** | `86.8 tok/s` |
+| **`UD-IQ2_M`** | `2,286 MB` | `82.56 tok/s` | **`188.7 GB/s`** | **`80.8%`** | `102.2 tok/s` |
 
 ---
 

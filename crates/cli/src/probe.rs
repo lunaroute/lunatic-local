@@ -409,7 +409,8 @@ fn build_hint(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if model.arch == "qwen4exp" && quant.name == "MXFP8" {
-        parts.push("HF FP8; host PLE, excludes draft; --nvfp4-moe trades precision for memory".into());
+        let ple_mode = if tp == 1 && budget >= 75.0 { "auto GPU PLE" } else { "host PLE" };
+        parts.push(format!("HF FP8; {ple_mode}, excludes draft; --nvfp4-moe trades precision for memory"));
     }
     if model.arch == "muse-glimmer" {
         parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
@@ -504,6 +505,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                         "arch": e.model.arch,
                         "params": e.model.params,
                         "supports_translate": e.model.supports_translate(),
+                        "transcribes": e.model.transcribes(),
                         "quant": e.quant.name,
                         "tp": e.tp,
                         "est_mem_per_gpu_gib": (e.est_mem_per_gpu_gib * 100.0).round() / 100.0,
@@ -1367,6 +1369,34 @@ mod tests {
     }
 
     #[test]
+    fn diariser_is_runnable_only_on_apple_silicon() {
+        let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
+        let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
+        assert!(row.status.runnable());
+        let text = render_probe(&mock_mac(16.0, 11.5), &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
+        assert!(text.contains("Nemotron-3-Diarization"));
+        let marked = |name: &str| text.lines().any(|l| l.contains(name) && l.contains("diariser only"));
+        assert!(marked("Nemotron-3-Diarization"), "diariser row must say it only diarises:\n{text}");
+        assert!(!marked("Cohere Transcribe 2.0"), "a transcribing row must not carry the marker");
+        assert!(text.contains("Cohere Transcribe 2.0"));
+
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].supports_asr = true;
+        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+        assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"));
+        for target in ["nvidia-ampere", "nvidia-blackwell"] {
+            let cuda = mock_cuda_pair("CUDA", 24.0, (8, 6), target, 1);
+            let rows = evaluate_fit(&cuda, &ProbeOptions { show_all: true, ..Default::default() });
+            assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"), "{target}");
+        }
+        let cpu = evaluate_fit(&cpu_only_host(32.0), &ProbeOptions { show_all: true, ..Default::default() });
+        assert!(!cpu.iter().any(|e| e.model.id == "nemotron-3-diarization"));
+    }
+
+    #[test]
     fn glimmer_mac_fit_and_window() {
         let opts = ProbeOptions::default();
         let small = evaluate_fit(&mock_mac(16.0, 12.0), &opts);
@@ -1483,6 +1513,9 @@ mod tests {
             let entries = evaluate_fit(&host, &ProbeOptions::default());
             let fit = entries.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "MXFP8");
             assert_eq!(fit.map(|e| e.tp), want_tp);
+            if let Some(f) = fit {
+                assert!(f.hint.contains("host PLE"), "48GB/2x24GB MXFP8 hint must report host PLE: {}", f.hint);
+            }
         }
     }
 
@@ -1539,11 +1572,15 @@ mod tests {
         assert_eq!(v["matched_target"]["id"], "apple-silicon");
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
         let asr_rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(asr_rows.len(), 20); // 5 checkpoints x 4 presets
+        assert_eq!(asr_rows.len(), 21); // 5 transcribers x 4 presets + the diariser's one f16 row
         let mut asr_models: Vec<&str> = asr_rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
         asr_models.sort_unstable();
         asr_models.dedup();
-        assert_eq!(asr_models.len(), 5);
+        assert_eq!(asr_models.len(), 6);
+        let diar: Vec<_> = asr_rows.iter().filter(|r| r["model_id"] == "nemotron-3-diarization").collect();
+        assert_eq!(diar.len(), 1);
+        assert_eq!(diar[0]["transcribes"], false);
+        assert_eq!(diar[0]["runnable"], true);
         for (id, minimum) in [("cohere-transcribe-2.0", 4.02), ("whisper-large-v3", 2.65)] {
             let row = asr_rows.iter().find(|r| r["model_id"] == id && r["quant"] == "hybrid").unwrap();
             assert!(row["est_mem_per_gpu_gib"].as_f64().unwrap() >= minimum);
@@ -1709,6 +1746,9 @@ mod tests {
         };
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4" && e.status == FitStatus::Recommended));
+        assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "UD-IQ2_M" && e.status.runnable()));
+        let gb10_mxfp8 = entries.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "MXFP8").expect("GB10 MXFP8 entry");
+        assert!(gb10_mxfp8.hint.contains("auto GPU PLE") && !gb10_mxfp8.hint.contains("host PLE"), "contradictory GB10 MXFP8 hint: {}", gb10_mxfp8.hint);
         assert!(entries.iter().any(|e| e.model.id == "qwen38-flash-next" && e.quant.name == "IQ4_XS" && e.status.runnable()));
         let tts_text = render_probe(
             &host,

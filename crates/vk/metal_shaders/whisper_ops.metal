@@ -218,6 +218,9 @@ kernel void main0(
     // register-resident Q (`mq[8]`), dual `sh_k`+`sh_v` (2 barriers/tile), aliased `sh_s`/`sh_p`
     // -> 16.0 KiB exact SLM (2 WGs/core = 16 simdgroups/core on M4)!
     // Grid: (ceil(T / 64), H, 1), WG=256.
+    // pc: a0=T, a1=H, a3=key count (0 = all T keys; otherwise keys at index >= a3 are excluded,
+    // queries are still computed for all T rows), f0=softmax scale. a2 is unused here: on Vulkan this
+    // op is COHERE_OP_ENC_ATTN, which reads a2 as the per-head output stride, so a2 stays 0.
     // -------------------------------------------------------------------------
     if (OP == WHISP_OP_ENC_ATTN_D64) {
         constexpr uint BQ = 64u;
@@ -233,6 +236,7 @@ kernel void main0(
         uint h  = tgid.y;
         uint T  = pc.a0;
         uint H  = pc.a1;
+        uint TK = (pc.a3 == 0u) ? T : min(pc.a3, T);
         device const half* q_in = reinterpret_cast<device const half*>(b0) + h * T * D;
         device const half* k_in = reinterpret_cast<device const half*>(b1) + h * T * D;
         device const half* v_in = reinterpret_cast<device const half*>(b2) + h * T * D;
@@ -276,8 +280,8 @@ kernel void main0(
 
         threadgroup half* sh_p_sg = reinterpret_cast<threadgroup half*>(sh_s + qr0 * BK);
 
-        for (uint k0 = 0u; k0 < T; k0 += BK) {
-            uint k_len = min(BK, T - k0);
+        for (uint k0 = 0u; k0 < TK; k0 += BK) {
+            uint k_len = min(BK, TK - k0);
             // 256 threads load 32*16 = 512 half4s -> only 2 iterations per thread!
             for (uint idx4 = tid; idx4 < BK * D4; idx4 += 256u) {
                 uint r = idx4 >> 4u;

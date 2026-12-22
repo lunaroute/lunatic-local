@@ -69,7 +69,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_init_block_f32(const __g
     if (d >= H) return;
     float v;
     if (row == 0u) {
-        v = (a.a1 != 0u) ? lf_bf(((const bf16_t*)a.b0)[d]) : ((const float*)a.b0)[d];
+        bool is_bf16 = (a.a1 & 1u) != 0u;
+        uint64_t tok_off = (a.b3 != 0ULL && (a.a1 & 2u) != 0u)
+            ? (uint64_t)((const uint32_t*)a.b3)[0] * H
+            : 0ULL;
+        v = is_bf16 ? lf_bf(((const bf16_t*)a.b0)[tok_off + d]) : ((const float*)a.b0)[tok_off + d];
     } else {
         v = ((const float*)a.b1)[d];
     }
@@ -246,7 +250,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void df_attn_qk_prep_f16(const _
     uint32_t hd = a.a1 & 0xFFFFu;
     uint32_t rdim = a.a1 >> 16;
     uint32_t half_r = rdim >> 1;
-    uint32_t pos = a.a2 + t;
+    uint64_t ra_ptr = (uint64_t)a.a4 | ((uint64_t)a.a5 << 32);
+    uint32_t pos0 = (ra_ptr != 0ULL) ? ((const uint32_t*)ra_ptr)[1] : a.a2;
+    uint32_t pos = pos0 + t;
 
     if (blk < nh) {
         float* qp = ((float*)a.b0) + ((int64_t)t * nh + blk) * hd;
@@ -323,7 +329,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void df_attn_attend_d128_q8(cons
     uint32_t nh = a.a0 & 0xFFFFu;
     uint32_t nkv = a.a0 >> 16;
     uint32_t kvh = h / (nh / nkv);
-    uint32_t ctx_len = a.a1;
+    uint64_t ra_ptr = (uint64_t)a.a5 | ((uint64_t)__float_as_uint(a.f1) << 32);
+    uint32_t ctx_len = (ra_ptr != 0ULL) ? ((const uint32_t*)ra_ptr)[1] : a.a1;
     uint32_t ring_cap = a.a2;
     uint32_t B = a.a3 & 0xFFFFu;
     uint32_t causal = a.a3 >> 16;
@@ -728,8 +735,10 @@ __device__ __forceinline__ void df_select(const AsrOpArgs& a) {
     float* out_p1 = (float*)a.b6;
 
     if (tid == 0u) {
-        s_pred_tok = (int32_t)a.a0;
-        out_toks[0] = (int32_t)a.a0;
+        uint64_t ra_ptr = (uint64_t)a.a4 | ((uint64_t)a.a5 << 32);
+        uint32_t anchor = (ra_ptr != 0ULL) ? ((const uint32_t*)ra_ptr)[0] : a.a0;
+        s_pred_tok = (int32_t)anchor;
+        out_toks[0] = (int32_t)anchor;
         if (Tree) { depth[0] = 0; path_score[0] = 0.f; }
     }
     __syncthreads();

@@ -12,6 +12,7 @@ Thank you to everyone who has contributed code, benchmarks, bug reports, and des
 - **Anand M** ([@anandman](https://github.com/anandman))
 - **David Gutelius** ([@gutelius](https://github.com/gutelius))
 - **Jesse Vincent** ([@obra](https://github.com/obra))
+- **Nat Torkington** ([@njt](https://github.com/njt))
 
 ## Special Thanks (Testing, Integration & Design Feedback)
 

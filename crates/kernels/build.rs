@@ -185,7 +185,7 @@ fn main() {
         }
     }
     // macOS-only native Metal shaders (no Vulkan GLSL counterpart needed yet).
-    for mshader in ["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops"] {
+    for mshader in ["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops"] {
         let msl_path = metal_dir.join(format!("{mshader}.metal"));
         println!("cargo:rerun-if-changed={}", msl_path.display());
         let msl = std::fs::read_to_string(&msl_path)

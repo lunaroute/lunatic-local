@@ -395,7 +395,7 @@ impl QscLinear {
         let Some(ref hi4) = self.q8p_hi4 else {
             return Err(anyhow::anyhow!("Q8P screen requires a repacked Q8P weight"));
         };
-        ensure!(m == 1, "Q8P screen only supports m == 1, got {m}");
+        ensure!((1..=16).contains(&m), "Q8P screen supports 1 <= m <= 16, got {m}");
         let mut sa = QscScreenArgs {
             hi4: hi4.ptr(),
             lo2: self.codes.ptr(),
@@ -414,11 +414,23 @@ impl QscLinear {
             vocab_off: vocab_off as i32,
         };
         unsafe {
-            kernels.launch("qsc_q6kp_xmeta", &pdl_cfg([1, 1, 1], [256, 1, 1], stream, true), &mut sa)?;
-            let g1 = (self.rows as u32).div_ceil(8);
-            kernels.launch("qsc_q8p_screen_m1", &pdl_cfg([g1, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
-            kernels.launch("qsc_q8p_seed", &pdl_cfg([1, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
-            kernels.launch("qsc_q8p_rescore", &pdl_cfg([kernels.sm_count.max(36), 1, 1], [128, 1, 1], stream, true), &mut sa)?;
+            kernels.launch("qsc_q6kp_xmeta", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], stream, true), &mut sa)?;
+            if m == 1 {
+                let g1 = (self.rows as u32).div_ceil(8);
+                kernels.launch("qsc_q8p_screen_m1", &pdl_cfg([g1, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
+            } else {
+                let gm = (self.rows as u32).div_ceil(4);
+                let sk = if m <= 4 {
+                    "qsc_q8p_screen_m4"
+                } else if m <= 8 {
+                    "qsc_q8p_screen_m8"
+                } else {
+                    "qsc_q8p_screen_m16"
+                };
+                kernels.launch(sk, &pdl_cfg([gm, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
+            }
+            kernels.launch("qsc_q8p_seed", &pdl_cfg([m as u32, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
+            kernels.launch("qsc_q8p_rescore", &pdl_cfg([kernels.sm_count.max(36), m as u32, 1], [128, 1, 1], stream, true), &mut sa)?;
             kernels.launch("qsc_q6kp_finalize", &pdl_cfg([1, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
         }
         Ok(())
@@ -550,7 +562,7 @@ impl QscLinear {
         Ok(true)
     }
 
-    /// Launch bit-exact screened Q6KP greedy argmax (`1 <= m <= 4`) inside a CUDA Graph / stream.
+    /// Launch bit-exact screened Q6KP greedy argmax (`1 <= m <= 16`) inside a CUDA Graph / stream.
     /// Writes `out_vals[0..m]` (if non-zero) and `out_idxs[0..m] = best_row + vocab_off`.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_q6kp_screened_argmax(
@@ -567,7 +579,10 @@ impl QscLinear {
         m: usize,
         vocab_off: usize,
     ) -> Result<()> {
-        ensure!(self.q6kp_lo2_off > 0 && m >= 1 && m <= 4, "Q6KP screen requires repacked Q6KP and 1 <= m <= 4");
+        ensure!(
+            self.q6kp_lo2_off > 0 && (1..=16).contains(&m),
+            "Q6KP screen requires repacked Q6KP and 1 <= m <= 16, got {m}"
+        );
         let mut sa = QscScreenArgs {
             hi4: self.codes.ptr(),
             lo2: self.codes.ptr() + self.q6kp_lo2_off as u64,
@@ -591,8 +606,15 @@ impl QscLinear {
                 let g1 = (self.rows as u32).div_ceil(8);
                 kernels.launch("qsc_q6kp_screen_m1", &pdl_cfg([g1, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
             } else {
-                let g4 = (self.rows as u32).div_ceil(4);
-                kernels.launch("qsc_q6kp_screen_m4", &pdl_cfg([g4, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
+                let gm = (self.rows as u32).div_ceil(4);
+                let sk = if m <= 4 {
+                    "qsc_q6kp_screen_m4"
+                } else if m <= 8 {
+                    "qsc_q6kp_screen_m8"
+                } else {
+                    "qsc_q6kp_screen_m16"
+                };
+                kernels.launch(sk, &pdl_cfg([gm, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
             }
             kernels.launch("qsc_q6kp_seed", &pdl_cfg([m as u32, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
             kernels.launch("qsc_q6kp_rescore", &pdl_cfg([kernels.sm_count.max(36), m as u32, 1], [128, 1, 1], stream, true), &mut sa)?;
@@ -2850,6 +2872,9 @@ impl QscMoeExperts {
                         | Canonical::Iq2S
                         | Canonical::Iq2Xs
                         | Canonical::Iq4Nl
+                        | Canonical::Iq4Xs
+                        | Canonical::Q5K
+                        | Canonical::Q6K
                         | Canonical::Iq1S
                         | Canonical::Iq1M
                 ))
@@ -2858,15 +2883,18 @@ impl QscMoeExperts {
         let m1_k2 = match self.w2_canonical {
             Canonical::Nvfp4 if is_m1_w2_8l => Some("qsc_moe_w2_nvfp4_m1_8l"),
             Canonical::Nvfp4 => Some("qsc_moe_w2_nvfp4_m1"),
+            Canonical::Iq4Xs if is_m1_w2_8l => Some("qsc_moe_w2_iq4xs_m1_8l"),
             Canonical::Iq4Xs => Some("qsc_moe_w2_iq4xs_m1"),
             Canonical::Iq4Nl if is_m1_w2_8l => Some("qsc_moe_w2_iq4nl_m1_8l"),
             Canonical::Iq4Nl => Some("qsc_moe_w2_iq4nl_m1"),
             Canonical::Q4K => Some("qsc_moe_w2_q4k_m1"),
+            Canonical::Q5K if is_m1_w2_8l => Some("qsc_moe_w2_q5k_m1_8l"),
             Canonical::Q5K => Some("qsc_moe_w2_q5k_m1"),
             Canonical::Q8 if is_m1_w2_8l => Some("qsc_moe_w2_q8_m1_8l"),
             Canonical::Q8 => Some("qsc_moe_w2_q8_m1"),
             Canonical::Q2K => Some("qsc_moe_w2_q2k_m1"),
             Canonical::Q3K => Some("qsc_moe_w2_q3k_m1"),
+            Canonical::Q6K if is_m1_w2_8l => Some("qsc_moe_w2_q6k_m1_8l"),
             Canonical::Q6K => Some("qsc_moe_w2_q6k_m1"),
             Canonical::Q4_0 => Some("qsc_moe_w2_q4_0_m1"),
             Canonical::Q5_0 => Some("qsc_moe_w2_q5_0_m1"),
@@ -2901,8 +2929,7 @@ impl QscMoeExperts {
                 }
             }
             if let Some(k2_m1) = m1_k2 {
-                let use_4l = (self.w2_canonical == Canonical::Q4K
-                    || (self.w2_canonical == Canonical::Q5K && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0")))
+                let use_4l = self.w2_canonical == Canonical::Q4K
                     && self.inter > 0
                     && (self.inter & 255) == 0
                     && (act_kind & 0x100) != 0
@@ -2956,6 +2983,7 @@ impl QscMoeExperts {
                             | Canonical::Iq2Xs
                             | Canonical::Q4K
                             | Canonical::Q5K
+                            | Canonical::Q6K
                             | Canonical::Iq4Nl
                             | Canonical::Iq1S
                             | Canonical::Iq1M
@@ -2978,6 +3006,7 @@ impl QscMoeExperts {
                             | Canonical::Iq4Nl
                             | Canonical::Iq4Xs
                             | Canonical::Q5K
+                            | Canonical::Q6K
                             | Canonical::Iq1S
                             | Canonical::Iq1M
                     ))
@@ -3023,6 +3052,7 @@ impl QscMoeExperts {
                     Canonical::Iq2Xs if use_w13_16_spec => "qsc_moe_w13_iq2xs_o1_16_lpt",
                     Canonical::Q4K if use_w13_16_spec => "qsc_moe_w13_q4k_o1_16_lpt",
                     Canonical::Q5K if use_w13_16_spec => "qsc_moe_w13_q5k_o1_16_lpt",
+                    Canonical::Q6K if use_w13_16_spec => "qsc_moe_w13_q6k_o1_16_lpt",
                     Canonical::Iq4Nl if use_w13_16_spec => "qsc_moe_w13_iq4nl_o1_16_lpt",
                     Canonical::Iq1S if use_w13_16_spec => "qsc_moe_w13_iq1s_o1_16_lpt",
                     Canonical::Iq1M if use_w13_16_spec => "qsc_moe_w13_iq1m_o1_16_lpt",
@@ -3061,6 +3091,7 @@ impl QscMoeExperts {
                 Canonical::Iq4Xs => "qsc_moe_w2_iq4xs_dp4a",
                 Canonical::Iq4Nl => "qsc_moe_w2_iq4nl_dp4a",
                 Canonical::Q5K if use_w2_8l_lpt => "qsc_moe_w2_q5k_o1_8l_lpt",
+                Canonical::Q6K if use_w2_8l_lpt => "qsc_moe_w2_q6k_o1_8l_lpt",
                 Canonical::Iq1S if use_w2_8l_lpt => "qsc_moe_w2_iq1s_o1_8l_lpt",
                 Canonical::Iq1M if use_w2_8l_lpt => "qsc_moe_w2_iq1m_o1_8l_lpt",
                 Canonical::Q8 if use_w2_8l_lpt => "qsc_moe_w2_q8_o1_8l_lpt",
