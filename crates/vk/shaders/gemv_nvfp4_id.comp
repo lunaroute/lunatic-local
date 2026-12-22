@@ -22,6 +22,9 @@ layout(constant_id = 2) const uint TWO_ROWS = 0;
 // Flint verification: one weight sweep, two independent scalar reductions.
 // Flint shares each decoded weight across 1, 2 or 4 activation rows.
 layout(constant_id = 3) const uint EXTRA_ROWS = 0;
+layout(constant_id = 5) const uint EXP_C_BYTES = 0;
+layout(constant_id = 6) const uint EXP_P_BYTES = 0;
+layout(constant_id = 7) const uint PINNED_PARAMS = 0;
 
 layout(binding = 0) readonly buffer Cd2 { uvec2 codes2[]; } c2;
 layout(binding = 1) readonly buffer Pr  { uint params[]; } p;
@@ -117,12 +120,23 @@ void main() {
             bool has1 = row1 < pc.n_rows;
             uint slot = gl_WorkGroupID.y;
             uint eid = idb.ids[slot];
+            uint logical_eid = eid;
+            uint c_off2 = 0u, p_off = 0u;
+            if (EXP_C_BYTES != 0u) {
+                if (eid == 0xFFFFFFFFu) { return; }
+                uint slot_id  = (PINNED_PARAMS != 0u) ? (eid & 0xFFFFu) : eid;
+                uint param_id = (PINNED_PARAMS != 0u) ? (eid >> 16u)    : eid;
+                logical_eid = param_id;
+                c_off2 = slot_id * (EXP_C_BYTES >> 3u);
+                p_off  = param_id * (EXP_P_BYTES >> 2u);
+                eid = 0u;
+            }
             uint tr0 = eid * pc.n_rows + row0;
             uint tr1 = has1 ? (tr0 + 1u) : tr0;
-            uint cb0 = tr0 * pc.n_blocks64 * 4u;
-            uint cb1 = tr1 * pc.n_blocks64 * 4u;
-            uint pb0 = tr0 * pc.n_blocks64;
-            uint pb1 = tr1 * pc.n_blocks64;
+            uint cb0 = c_off2 + tr0 * pc.n_blocks64 * 4u;
+            uint cb1 = c_off2 + tr1 * pc.n_blocks64 * 4u;
+            uint pb0 = p_off + tr0 * pc.n_blocks64;
+            uint pb1 = p_off + tr1 * pc.n_blocks64;
             uint act_slot = ((pc.apply_rw >> 8u) != 0u) ? ((pc.apply_rw >> 8u) - 1u) : slot;
             uint a4_off = (act_slot * pc.act_stride_u32) >> 2u;
             uint sa_off = act_slot * pc.sa_stride;
@@ -155,7 +169,7 @@ void main() {
             acc1 += subgroupShuffleXor(acc1, 4u);  acc1 += subgroupShuffleXor(acc1, 2u);
             acc1 += subgroupShuffleXor(acc1, 1u);
             if (lane == 0u) {
-                float sc = wsb.ws[eid] * (((pc.apply_rw & 0xFFu) != 0u) ? rwb.rw[slot] : 1.0);
+                float sc = wsb.ws[logical_eid] * (((pc.apply_rw & 0xFFu) != 0u) ? rwb.rw[slot] : 1.0);
                 o.outv[slot * pc.n_rows + row0] = acc0 * sc;
                 if (has1) { o.outv[slot * pc.n_rows + row1] = acc1 * sc; }
             }
@@ -166,9 +180,20 @@ void main() {
         if (row >= pc.n_rows) { return; }
         uint slot = gl_WorkGroupID.y;
         uint eid = idb.ids[slot];
+        uint logical_eid = eid;
+        uint c_off2 = 0u, p_off = 0u;
+        if (EXP_C_BYTES != 0u) {
+            if (eid == 0xFFFFFFFFu) { return; }
+            uint slot_id  = (PINNED_PARAMS != 0u) ? (eid & 0xFFFFu) : eid;
+            uint param_id = (PINNED_PARAMS != 0u) ? (eid >> 16u)    : eid;
+            logical_eid = param_id;
+            c_off2 = slot_id * (EXP_C_BYTES >> 3u);
+            p_off  = param_id * (EXP_P_BYTES >> 2u);
+            eid = 0u;
+        }
         uint total_row = eid * pc.n_rows + row;
-        uint cbase = total_row * pc.n_blocks64 * 4u;
-        uint pbase = total_row * pc.n_blocks64;
+        uint cbase = c_off2 + total_row * pc.n_blocks64 * 4u;
+        uint pbase = p_off + total_row * pc.n_blocks64;
         uint act_slot = ((pc.apply_rw >> 8u) != 0u) ? ((pc.apply_rw >> 8u) - 1u) : slot;
         // Flint gate/up shares one activation across each token's six experts.
         if (pc.apply_rw == 2u) { act_slot = slot / 6u; }
@@ -206,20 +231,20 @@ void main() {
             second += subgroupShuffleXor(second, 16u); second += subgroupShuffleXor(second, 8u);
             second += subgroupShuffleXor(second, 4u);  second += subgroupShuffleXor(second, 2u);
             second += subgroupShuffleXor(second, 1u);
-            if (lane == 0u) { o.outv[pc.n_rows + row] = second * wsb.ws[eid]; }
+            if (lane == 0u) { o.outv[pc.n_rows + row] = second * wsb.ws[logical_eid]; }
             if (EXTRA_ROWS == 3u) {
                 for (uint d = 16u; d > 0u; d >>= 1u) {
                     third += subgroupShuffleXor(third, d);
                     fourth += subgroupShuffleXor(fourth, d);
                 }
                 if (lane == 0u) {
-                    o.outv[2u * pc.n_rows + row] = third * wsb.ws[eid];
-                    o.outv[3u * pc.n_rows + row] = fourth * wsb.ws[eid];
+                    o.outv[2u * pc.n_rows + row] = third * wsb.ws[logical_eid];
+                    o.outv[3u * pc.n_rows + row] = fourth * wsb.ws[logical_eid];
                 }
             }
         }
         if (lane == 0u) {
-            float y = acc * wsb.ws[eid];
+            float y = acc * wsb.ws[logical_eid];
             if ((pc.apply_rw & 0xFFu) == 1u) { y *= rwb.rw[slot]; }
             o.outv[slot * pc.n_rows + row] = y;
         }
@@ -234,6 +259,17 @@ void main() {
 
     uint ubase = 1u + gl_WorkGroupID.y * (2u + M);
     uint eid = idb.ids[ubase];
+    uint logical_eid = eid;
+    uint c_off2 = 0u, p_off = 0u;
+    if (EXP_C_BYTES != 0u) {
+        if (eid == 0xFFFFFFFFu) { return; }
+        uint slot_id  = (PINNED_PARAMS != 0u) ? (eid & 0xFFFFu) : eid;
+        uint param_id = (PINNED_PARAMS != 0u) ? (eid >> 16u)    : eid;
+        logical_eid = param_id;
+        c_off2 = slot_id * (EXP_C_BYTES >> 3u);
+        p_off  = param_id * (EXP_P_BYTES >> 2u);
+        eid = 0u;
+    }
     uint cnt = idb.ids[ubase + 1u];
     uint sl0 = idb.ids[ubase + 2u];
     uint sl1 = (M > 1u && cnt > 1u) ? idb.ids[ubase + 3u] : 0u;
@@ -263,8 +299,8 @@ void main() {
     uint sub = lane & 3u;
     uint lb  = lane >> 2u;
     uint total_row = eid * pc.n_rows + row;
-    uint cbase4 = total_row * pc.n_blocks64 * 4u;
-    uint pbase  = total_row * pc.n_blocks64;
+    uint cbase4 = c_off2 + total_row * pc.n_blocks64 * 4u;
+    uint pbase  = p_off + total_row * pc.n_blocks64;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
     float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
@@ -294,7 +330,7 @@ void main() {
         }
     }
 
-    float ws = wsb.ws[eid];
+    float ws = wsb.ws[logical_eid];
 #define NVFP4_EMIT(ACC, SL) \
     ACC += subgroupShuffleXor(ACC, 16u); ACC += subgroupShuffleXor(ACC, 8u); \
     ACC += subgroupShuffleXor(ACC, 4u);  ACC += subgroupShuffleXor(ACC, 2u); \

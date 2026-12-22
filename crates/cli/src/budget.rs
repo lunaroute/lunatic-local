@@ -516,6 +516,58 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MoeStreamingBudget {
+    pub pinned_trunk_gib: f64,
+    pub routed_experts_gib: f64,
+    pub min_working_set_gib: f64,
+    pub fits_via_streaming: bool,
+}
+
+/// Evaluate whether an oversized MoE GGUF (`qwen4exp`, `qwen35moe`) can run via NVMe expert streaming
+/// on Metal / UMA Vulkan (`pinned_trunk + kv + state + fixed + min_slot_pool <= limit_gib * 0.95`).
+pub fn moe_streaming_budget(g: &Gguf, b: &Budget, is_cuda: bool) -> Option<MoeStreamingBudget> {
+    if is_cuda {
+        return None;
+    }
+    let arch = g.meta.get_str("general.architecture").unwrap_or("");
+    if !matches!(arch, "qwen4exp" | "qwen35moe") {
+        return None;
+    }
+    const GIB: f64 = 1_073_741_824.0;
+    let mut trunk_bytes = 0u64;
+    let mut routed_bytes = 0u64;
+    for t in &g.tensors {
+        if t.name == "token_embd.weight" || (arch == "qwen4exp" && t.name.starts_with("per_layer_token_embd.")) {
+            continue;
+        }
+        let is_routed = t.dims.len() == 3
+            && t.name.starts_with("blk.")
+            && (t.name.ends_with(".ffn_gate_exps.weight")
+                || t.name.ends_with(".ffn_up_exps.weight")
+                || t.name.ends_with(".ffn_gate_up_exps.weight")
+                || t.name.ends_with(".ffn_down_exps.weight"));
+        if is_routed {
+            routed_bytes = routed_bytes.saturating_add(t.nbytes);
+        } else {
+            trunk_bytes = trunk_bytes.saturating_add(t.nbytes);
+        }
+    }
+    if routed_bytes == 0 {
+        return None;
+    }
+    let pinned_trunk_gib = (trunk_bytes as f64) / GIB;
+    let routed_experts_gib = (routed_bytes as f64) / GIB;
+    let min_pool_gib = (routed_experts_gib * 0.0625).max(0.5);
+    let min_working_set_gib = pinned_trunk_gib + b.kv_gib + b.state_gib + b.fixed_gib + min_pool_gib;
+    Some(MoeStreamingBudget {
+        pinned_trunk_gib,
+        routed_experts_gib,
+        min_working_set_gib,
+        fits_via_streaming: min_working_set_gib <= b.limit_gib * MARGIN,
+    })
+}
+
 /// Budget the same engine that serve will select, including explicit GPU ordinals.
 pub fn glimmer_cuda_q4k(g: &Gguf, tp: u32) -> Result<bool> {
     #[cfg(feature = "cuda")]

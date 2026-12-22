@@ -552,29 +552,38 @@ kernel void main0(
                 psum += p;
             }
             float inv_e = 1.0f / simd_sum(psum);
+            uint res_b[8];
             #pragma unroll
             for (uint c = 0u; c < 8u; ++c) {
                 s_arr[c] = (idx[c] < ne) ? (s_arr[c] * inv_e) : -1.0f;
+                res_b[c] = (pc.f1 > 0.0f && idx[c] < ne)
+                    ? ((b1u[pc.a3 + (idx[c] >> 5u)] >> (idx[c] & 31u)) & 1u)
+                    : 0u;
             }
 
             float wsum = 0.0f;
+            float bias_mult = 1.0f + pc.f1;
             for (uint r = 0u; r < k_sel; ++r) {
-                float lm = s_arr[0];
+                bool use_bias = (pc.f1 > 0.0f) && (r >= pc.a4);
+                float lm = (use_bias && res_b[0] != 0u && s_arr[0] >= 0.0f) ? (s_arr[0] * bias_mult) : s_arr[0];
                 uint  li = idx[0];
                 #pragma unroll
                 for (uint c = 1u; c < 8u; ++c) {
-                    if (s_arr[c] > lm) { lm = s_arr[c]; li = idx[c]; }
+                    float sc_c = (use_bias && res_b[c] != 0u && s_arr[c] >= 0.0f) ? (s_arr[c] * bias_mult) : s_arr[c];
+                    if (sc_c > lm) { lm = sc_c; li = idx[c]; }
                 }
                 float gm = simd_max(lm);
                 uint cand = simd_min((lm == gm) ? li : 0xFFFFFFFFu);
+                float own_true = 0.0f;
                 #pragma unroll
                 for (uint c = 0u; c < 8u; ++c) {
-                    if (idx[c] == cand) s_arr[c] = -1.0f;
+                    if (idx[c] == cand) { own_true = s_arr[c]; s_arr[c] = -1.0f; }
                 }
+                float true_w = use_bias ? simd_max(own_true) : gm;
                 if (lane == 0u) {
                     b3u[ob + r] = cand;
-                    wsum += gm;
-                    w_sel[r] = gm;
+                    wsum += true_w;
+                    w_sel[r] = true_w;
                 }
             }
             if (lane == 0u) {

@@ -640,6 +640,7 @@ dependencies = [
  "kernels",
  "libc",
  "memmap2",
+ "moe-cache",
  "prefix-cache",
  "quant",
  "serde",
@@ -647,6 +648,16 @@ dependencies = [
  "sidecar",
  "tempfile",
  "vk",
+]
+
+[[package]]
+name = "moe-cache"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "libc",
+ "tempfile",
 ]
 
 [[package]]
@@ -847,6 +858,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "model",
  "prefix-cache",
  "serde_json",
@@ -1109,6 +1121,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "cc",
+ "libc",
 ]
 
 [[package]]

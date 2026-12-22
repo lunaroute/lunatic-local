@@ -31,6 +31,7 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--kv-q8",
     "--ple-gpu",
     "--ple-cpu",
+    "--no-moe-profile",
     "--all-quants",
     "--all",
     "--json",
@@ -129,6 +130,11 @@ KEY `serve` OPTIONS:
   --devices <d0[,d1,...]>         CUDA device ordinals (e.g. `0,1,2,3` for TP=4)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table path (e.g. `ngram/*.gguf_file` or `engram/*.gguf_file`)
   --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM or host pread
+  --moe-stream <auto|on|off>      Stream routed MoE experts from NVMe (.moe.qsc) when model exceeds RAM [default: auto]
+  --moe-cache-mb <MiB>            Override wired GPU slot-pool budget for streamed MoE experts
+  --moe-cache-bias <FLOAT>        Optional tail-rank (ranks 5..8) residency tie-breaker (e.g. 0.35; 0 = lossless) [default: 0]
+  --moe-profile <PATH>            Explicit persistent MoE routing stats profile path [default: <model>.moe.prof]
+  --no-moe-profile                Disable reading and writing persistent <model>.moe.prof routing telemetry
 
 HTTP ENDPOINTS (`lunatic-local serve`):
   GET  /v1/models                 Active model ID, supported surfaces (`chat`, `decisions`, `systemone`), vision status
@@ -459,6 +465,28 @@ mod tests {
         .collect();
         let pos = super::parse_positional(&args, super::BOOL_FLAGS);
         assert_eq!(pos, vec!["serve", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"]);
+    }
+
+    #[test]
+    fn parse_positional_handles_moe_streaming_and_profile_flags() {
+        let args: Vec<String> = [
+            "serve",
+            "--moe-stream",
+            "on",
+            "--moe-cache-mb",
+            "4096",
+            "--moe-cache-bias",
+            "0.35",
+            "--no-moe-profile",
+            "Qwen4-35B-A3B-Q4_K_M.gguf",
+            "--moe-profile",
+            "/tmp/qwen4.moe.prof",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let pos = super::parse_positional(&args, super::BOOL_FLAGS);
+        assert_eq!(pos, vec!["serve", "Qwen4-35B-A3B-Q4_K_M.gguf"]);
     }
 
     #[test]

@@ -22,6 +22,17 @@ struct LmtlPipeline {
 struct LmtlRecorded {
     _priv: [u8; 0],
 }
+#[repr(C)]
+struct LmtlIoFile {
+    _priv: [u8; 0],
+}
+
+#[repr(C)]
+struct LmtlIoReadOp {
+    file_off: u64,
+    dst_off: u64,
+    byte_len: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -119,6 +130,14 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_cap: usize,
     ) -> i32;
+    fn lmtl_run_ops_async(
+        dev: *mut LmtlDevice,
+        ops: *const LmtlOp,
+        n_ops: usize,
+        out_ticket: *mut u64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
 
     fn lmtl_record_ops(
         dev: *mut LmtlDevice,
@@ -141,7 +160,40 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_cap: usize,
     ) -> i32;
+    fn lmtl_submit_recorded_async(
+        dev: *mut LmtlDevice,
+        rec: *mut LmtlRecorded,
+        out_ticket: *mut u64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn lmtl_wait_cmd(
+        dev: *mut LmtlDevice,
+        ticket: u64,
+        out_secs: *mut f64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
     fn lmtl_recorded_destroy(dev: *mut LmtlDevice, rec: *mut LmtlRecorded);
+
+    fn lmtl_io_open(
+        dev: *mut LmtlDevice,
+        path: *const c_char,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> *mut LmtlIoFile;
+    fn lmtl_io_submit(
+        io: *mut LmtlIoFile,
+        dst_buf: *mut LmtlBuf,
+        ops: *const LmtlIoReadOp,
+        n_ops: usize,
+        out_ticket: *mut u64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn lmtl_io_is_ready(io: *mut LmtlIoFile, ticket: u64) -> i32;
+    fn lmtl_io_wait(io: *mut LmtlIoFile, ticket: u64, err_out: *mut c_char, err_cap: usize) -> i32;
+    fn lmtl_io_destroy(io: *mut LmtlIoFile);
 }
 
 fn err_from_buf(buf: &[c_char]) -> String {
@@ -256,6 +308,8 @@ impl Drop for RecordedCmd {
         }
     }
 }
+
+pub type RecordedChain = Vec<RecordedCmd>;
 
 pub struct Buf {
     raw: *mut LmtlBuf,
@@ -545,6 +599,54 @@ impl Gpu {
         })
     }
 
+    /// Create a zero-copy byte-offset subview into an existing GPU `Buf` (`offset` should be 256-byte aligned).
+    /// Does not duplicate memory or register separate `MTLResidencySet` allocations; caller keeps `parent` alive.
+    pub fn subview(&self, parent: &Buf, offset: u64, size: u64) -> Result<Buf> {
+        if offset.saturating_add(size) > parent.size {
+            bail!("Metal subview(off={offset}, size={size}) exceeds parent size {}", parent.size);
+        }
+        let sub_raw = unsafe { lmtl_buf_subview(parent.raw, offset, size) };
+        if sub_raw.is_null() {
+            bail!("lmtl_buf_subview(off={offset}, size={size}) failed");
+        }
+        let ptr = unsafe { lmtl_buf_host_ptr(sub_raw) };
+        let gpu_addr = unsafe { lmtl_buf_gpu_addr(sub_raw) };
+        Ok(Buf {
+            raw: sub_raw,
+            size,
+            ptr,
+            host_visible: parent.host_visible,
+            gpu_addr,
+            dev: Arc::clone(&self.dev),
+            _parent_region: parent._parent_region.clone(),
+        })
+    }
+
+    /// Open a direct NVMe -> wired `MTLBuffer` streaming handle combining:
+    /// - Uncached `F_NOCACHE` + `F_RDAHEAD=0` `pread` for single high-priority misses (`~45 us`, 0 UBC pages), and
+    /// - Hardware ANS `MTLIOCommandQueue` + `MTLSharedEvent` DMA for multi-bundle batches & async lookahead prefetches.
+    pub fn open_expert_io(&self, path: &std::path::Path) -> Result<GpuExpertIo> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+
+        let file = std::fs::File::open(path)
+            .map_err(|e| anyhow::anyhow!("cannot open MoE bundle file {}: {e}", path.display()))?;
+        unsafe {
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| anyhow::anyhow!("NUL byte in path {}", path.display()))?;
+        let mut err = [0 as c_char; 512];
+        let raw_io = unsafe { lmtl_io_open(self.dev.raw, c_path.as_ptr(), err.as_mut_ptr(), err.len()) };
+        let mtl_io = if raw_io.is_null() { None } else { Some(raw_io) };
+        Ok(GpuExpertIo {
+            file,
+            mtl_io,
+            _dev: Arc::clone(&self.dev),
+        })
+    }
+
     /// Zero-copy page-aligned host-memory import (`newBufferWithBytesNoCopy`).
     pub fn import(&self, ptr: *const u8, len: u64) -> Result<Buf> {
         let mut err = [0 as c_char; 512];
@@ -657,6 +759,7 @@ impl Gpu {
                 if raw_parent.is_null() {
                     bail!("Metal mmap region import failed: {}", err_from_buf(&err));
                 }
+                self.allocated.fetch_add(aligned_len, Ordering::Relaxed);
                 let reg = Arc::new(ImportedRegion {
                     base,
                     aligned_len,
@@ -671,7 +774,6 @@ impl Gpu {
         if sub_raw.is_null() {
             bail!("lmtl_buf_subview failed");
         }
-        self.allocated.fetch_add(sub_len, Ordering::Relaxed);
         let ptr = unsafe { lmtl_buf_host_ptr(sub_raw) };
         let gpu_addr = unsafe { lmtl_buf_gpu_addr(sub_raw) };
         Ok(Buf {
@@ -746,6 +848,30 @@ impl Gpu {
             }
         }
         Ok(())
+    }
+
+    /// Populate `[off .. off + len)` directly in unified memory without an intermediate host `Vec` or `memcpy`.
+    pub fn write_buf_with<F: FnOnce(&mut [u8])>(&self, buf: &Buf, off: u64, len: usize, f: F) -> Result<()> {
+        self.try_write_buf_with(buf, off, len, |dst| {
+            f(dst);
+            Ok(())
+        })
+    }
+
+    /// Fallible variant of [`Self::write_buf_with`] for direct zero-copy gathers into unified memory.
+    pub fn try_write_buf_with<F: FnOnce(&mut [u8]) -> Result<()>>(
+        &self,
+        buf: &Buf,
+        off: u64,
+        len: usize,
+        f: F,
+    ) -> Result<()> {
+        assert!(off + len as u64 <= buf.size);
+        if len == 0 {
+            return f(&mut []);
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(buf.ptr.add(off as usize), len) };
+        f(dst)
     }
 
     pub fn alloc_readback(&self, size: u64) -> Result<Buf> {
@@ -997,6 +1123,30 @@ impl Gpu {
         Ok(mean_secs)
     }
 
+    pub fn run_items_async(&self, items: &[Item]) -> Result<crate::GpuCmdTicket> {
+        self.ensure_imports_resident("Metal")?;
+        if items.is_empty() {
+            return Ok(crate::GpuCmdTicket(0));
+        }
+        let ops: Vec<LmtlOp> = items.iter().map(|it| Self::item_to_op(it, true)).collect();
+        let mut tk = 0u64;
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_run_ops_async(
+                self.dev.raw,
+                ops.as_ptr(),
+                ops.len(),
+                &mut tk,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            bail!("Metal run_items_async failed: {}", err_from_buf(&err));
+        }
+        Ok(crate::GpuCmdTicket(tk))
+    }
+
     pub fn record_items(&self, items: &[Item]) -> Result<RecordedCmd> {
         let ops: Vec<LmtlOp> = items.iter().map(|it| Self::item_to_op(it, true)).collect();
         let mut err = [0 as c_char; 1024];
@@ -1010,6 +1160,15 @@ impl Gpu {
             raw,
             dev: Arc::clone(&self.dev),
         })
+    }
+
+    pub fn record_chain(&self, items: &[Item], batch: usize) -> Result<RecordedChain> {
+        assert!(batch > 0);
+        items.chunks(batch).map(|ch| self.record_items(ch)).collect()
+    }
+
+    pub fn submit_chain(&self, chain: &RecordedChain) -> Result<f64> {
+        chain.iter().try_fold(0.0, |secs, cmd| Ok(secs + self.submit_recorded(cmd)?))
     }
 
     /// Submit a bounded Metal 3 chain and drain the queue before returning.
@@ -1039,6 +1198,34 @@ impl Gpu {
         Ok(secs)
     }
 
+    pub fn submit_recorded_async(&self, rec: &RecordedCmd) -> Result<crate::GpuCmdTicket> {
+        self.ensure_imports_resident("Metal")?;
+        let mut tk = 0u64;
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_submit_recorded_async(self.dev.raw, rec.raw, &mut tk, err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 {
+            bail!("Metal submit_recorded_async failed: {}", err_from_buf(&err));
+        }
+        Ok(crate::GpuCmdTicket(tk))
+    }
+
+    pub fn wait_cmd(&self, ticket: crate::GpuCmdTicket) -> Result<f64> {
+        if ticket.0 == 0 {
+            return Ok(0.0);
+        }
+        let mut secs = 0.0f64;
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_wait_cmd(self.dev.raw, ticket.0, &mut secs, err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 {
+            bail!("Metal wait_cmd failed: {}", err_from_buf(&err));
+        }
+        Ok(secs)
+    }
+
     pub fn run_many(&self, items: &[(&Pipe, &[u8], u32)], iters: u32) -> Result<f64> {
         let wrapped: Vec<Item<'_>> = items
             .iter()
@@ -1056,5 +1243,107 @@ impl Gpu {
     pub fn run(&self, pipe: &Pipe, push: &[u8], groups: u32, iters: u32) -> Result<f64> {
         let items = [Item::Dispatch(pipe, push, groups)];
         self.run_items(&items, iters)
+    }
+}
+
+/// Dual-engine macOS NVMe -> wired `MTLBuffer` streamer (`F_NOCACHE` `pread` + `MTLIOCommandQueue` DMA).
+pub struct GpuExpertIo {
+    file: std::fs::File,
+    mtl_io: Option<*mut LmtlIoFile>,
+    _dev: Arc<DevHandle>,
+}
+
+unsafe impl Send for GpuExpertIo {}
+unsafe impl Sync for GpuExpertIo {}
+
+impl Drop for GpuExpertIo {
+    fn drop(&mut self) {
+        if let Some(raw) = self.mtl_io.take() {
+            unsafe { lmtl_io_destroy(raw) };
+        }
+    }
+}
+
+impl GpuExpertIo {
+    pub fn submit_reads(
+        &self,
+        dst: &Buf,
+        ops: &[crate::LbaIoOp],
+        high_priority: bool,
+    ) -> Result<crate::GpuIoTicket> {
+        use std::os::unix::fs::FileExt;
+
+        if ops.is_empty() {
+            return Ok(crate::GpuIoTicket(0));
+        }
+        // Fast path 1: single synchronous decode miss -> direct `F_NOCACHE` `pread` into wired `MTLBuffer` host_ptr
+        // (`0` command-buffer setup latency, `0` XNU UBC cache pressure).
+        if (ops.len() == 1 && high_priority) || self.mtl_io.is_none() {
+            for op in ops {
+                if op.byte_len == 0 {
+                    continue;
+                }
+                if op.dst_off.saturating_add(op.byte_len as u64) > dst.size {
+                    bail!("GpuExpertIo pread out of destination buffer bounds");
+                }
+                let dst_slice = unsafe {
+                    std::slice::from_raw_parts_mut(dst.ptr.add(op.dst_off as usize), op.byte_len)
+                };
+                self.file.read_exact_at(dst_slice, op.file_off)?;
+            }
+            return Ok(crate::GpuIoTicket(0));
+        }
+
+        // Fast path 2: multi-bundle batch or async background lookahead -> hardware ANS `MTLIOCommandQueue` DMA!
+        let raw_io = self.mtl_io.unwrap();
+        let raw_ops: Vec<LmtlIoReadOp> = ops
+            .iter()
+            .map(|o| LmtlIoReadOp {
+                file_off: o.file_off,
+                dst_off: o.dst_off,
+                byte_len: o.byte_len as u64,
+            })
+            .collect();
+        let mut ticket = 0u64;
+        let mut err = [0 as c_char; 512];
+        let rc = unsafe {
+            lmtl_io_submit(
+                raw_io,
+                dst.raw,
+                raw_ops.as_ptr(),
+                raw_ops.len(),
+                &mut ticket,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            bail!("MTLIOCommandQueue submit failed: {}", err_from_buf(&err));
+        }
+        Ok(crate::GpuIoTicket(ticket))
+    }
+
+    pub fn is_ready(&self, ticket: crate::GpuIoTicket) -> bool {
+        if ticket.0 == 0 {
+            return true;
+        }
+        match self.mtl_io {
+            Some(raw_io) => unsafe { lmtl_io_is_ready(raw_io, ticket.0) != 0 },
+            None => true,
+        }
+    }
+
+    pub fn wait(&self, ticket: crate::GpuIoTicket) -> Result<()> {
+        if ticket.0 == 0 {
+            return Ok(());
+        }
+        if let Some(raw_io) = self.mtl_io {
+            let mut err = [0 as c_char; 512];
+            let rc = unsafe { lmtl_io_wait(raw_io, ticket.0, err.as_mut_ptr(), err.len()) };
+            if rc != 0 {
+                bail!("MTLIOCommandQueue wait failed: {}", err_from_buf(&err));
+            }
+        }
+        Ok(())
     }
 }

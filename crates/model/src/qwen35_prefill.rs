@@ -12,8 +12,9 @@ use kernels::qwen4::*;
 use quant::Canonical;
 use vk::{Buf, Gpu, Item, Pipe};
 
+use crate::moe_stream::{ModelMoeStreamer, PrefillMoeSource};
 use crate::qwen35::{Qwen35Config, Qwen35Ffn};
-use crate::qwen35_gpu::{DenseW, Q35BlockW, Q35FfnW, Q35MixerW, Q35MtpW};
+use crate::qwen35_gpu::{DenseW, ExpsW, Q35BlockW, Q35FfnW, Q35MixerW, Q35MtpW};
 
 const PF_MOE_BN_TINY: u32 = 16;
 const PF_MOE_BN_SMALL: u32 = 32;
@@ -101,9 +102,8 @@ enum PfStep {
         bar: bool,
     },
     MoeMm {
-        pi_tiny: usize,
-        pi_sm: usize,
-        pi_lg: usize,
+        layer_idx: usize,
+        pipes_by_src: [(usize, usize, usize); 3],
         m: u32,
         k: u32,
         k_exp: u32,
@@ -116,7 +116,6 @@ enum PfStep {
     },
 }
 
-#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Copy, PartialEq)]
 struct GraphKey {
     rows: usize,
@@ -128,7 +127,6 @@ struct GraphKey {
 pub(crate) struct Qwen35Prefill {
     // Position, M-RoPE and live state slot come from the mutable frame, not
     // push constants. Keep one common graph per workload, bounded per engine.
-    #[cfg(not(target_os = "macos"))]
     graphs: std::cell::RefCell<[Option<(GraphKey, vk::RecordedChain)>; 3]>,
     cfg: Qwen35Config,
     ctx: u32,
@@ -144,6 +142,7 @@ pub(crate) struct Qwen35Prefill {
     kv: (usize, u64),
     i_big0: usize,
     i_ba: usize,
+    i_ttab: usize,
     bufs: Vec<Buf>,
     pipes: Vec<Pipe>,
     trunk_steps: Vec<PfStep>,
@@ -315,6 +314,7 @@ impl Qwen35Prefill {
         // Helper: append one full block (mixer + FFN) into `steps`
         let append_ffn = |steps: &mut Vec<PfStep>,
                           pipes: &mut Vec<Pipe>,
+                          layer_idx: usize,
                           ffn_w: &Q35FfnW,
                           h_buf: &Buf|
          -> Result<()> {
@@ -380,17 +380,53 @@ impl Qwen35Prefill {
                     }
 
                     // Grouped MoE XMX/Metal CoopMat: 3 tiers on Metal (`BN = 16 / 32 / 64`), 2 tiers on Vulkan (`BN = 32 / 64`)!
-                    if let Some(gu) = w_gate_up_exps {
-                        let fmt_gu = moe_fmt(gu.canon)?;
-                        let ws_gu = if gu.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
-                        let p32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_SMALL, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_gu)?);
-                        let p16 = if cfg!(target_os = "macos") {
-                            push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_TINY, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_gu)?)
-                        } else {
-                            p32
+                    let mk_moe = |pipes: &mut Vec<Pipe>,
+                                  mode_m: u32,
+                                  w: &ExpsW,
+                                  x_b: &Buf,
+                                  aux_b: &Buf,
+                                  out_b: &Buf|
+                     -> Result<[(usize, usize, usize); 3]> {
+                        let fmt = moe_fmt(w.canon)?;
+                        let ws_b = if w.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
+                        let build_one = |pipes: &mut Vec<Pipe>, ci: usize, pi: usize| -> Result<(usize, usize, usize)> {
+                            let p32 = if w.exp_c_bytes == 0 {
+                                push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, mode_m, fmt, PF_MOE_BN_SMALL, true, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
+                            } else {
+                                push_pipe(pipes, pipe_q4_moe_mm_strided(gpu, mode_m, fmt, PF_MOE_BN_SMALL, true, false, w.exp_c_bytes, w.exp_p_bytes, w.pinned_params, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
+                            };
+                            let p16 = if cfg!(target_os = "macos") {
+                                if w.exp_c_bytes == 0 {
+                                    push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, mode_m, fmt, PF_MOE_BN_TINY, true, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
+                                } else {
+                                    push_pipe(pipes, pipe_q4_moe_mm_strided(gpu, mode_m, fmt, PF_MOE_BN_TINY, true, false, w.exp_c_bytes, w.exp_p_bytes, w.pinned_params, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
+                                }
+                            } else {
+                                p32
+                            };
+                            let p64 = if w.exp_c_bytes == 0 {
+                                push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, mode_m, fmt, PF_MOE_BN_LARGE, true, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
+                            } else {
+                                push_pipe(pipes, pipe_q4_moe_mm_strided(gpu, mode_m, fmt, PF_MOE_BN_LARGE, true, false, w.exp_c_bytes, w.exp_p_bytes, w.pinned_params, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
+                            };
+                            Ok((p16, p32, p64))
                         };
-                        let p64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fmt_gu, PF_MOE_BN_LARGE, true, &keep[gu.ci], &keep[gu.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_gu)?);
-                        steps.push(PfStep::MoeMm { pi_tiny: p16, pi_sm: p32, pi_lg: p64, m: 2 * n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
+                        let pool_p = build_one(pipes, w.ci, w.pi)?;
+                        if w.exp_c_bytes == 0 {
+                            Ok([pool_p, pool_p, pool_p])
+                        } else {
+                            let st0 = build_one(pipes, w.stage_ci[0], w.stage_pi[0])?;
+                            let st1 = if w.stage_ci[1] == w.stage_ci[0] && w.stage_pi[1] == w.stage_pi[0] {
+                                st0
+                            } else {
+                                build_one(pipes, w.stage_ci[1], w.stage_pi[1])?
+                            };
+                            Ok([pool_p, st0, st1])
+                        }
+                    };
+                    if let Some(gu) = w_gate_up_exps {
+                        let pgu = mk_moe(pipes, 0, gu, &bufs[i_cur_f16], dummy, &bufs[i_big2])?;
+                        steps.push(PfStep::MoeMm { layer_idx, pipes_by_src: pgu, m: 2 * n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                         let p_sw = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_SWIGLU_F16, &bufs[i_big2], dummy, &bufs[i_med0_f16], dummy, dummy, dummy)?);
                         steps.push(PfStep::OpScaled {
                             pi: p_sw,
@@ -402,37 +438,13 @@ impl Qwen35Prefill {
                     } else {
                         let ge = w_gate_exps.as_ref().unwrap();
                         let ue = w_up_exps.as_ref().unwrap();
-                        let fg = moe_fmt(ge.canon)?;
-                        let fu = moe_fmt(ue.canon)?;
-                        let ws_g = if ge.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
-                        let ws_u = if ue.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
-                        let pg32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_SMALL, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_g)?);
-                        let pg16 = if cfg!(target_os = "macos") {
-                            push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_TINY, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_g)?)
-                        } else {
-                            pg32
-                        };
-                        let pg64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 0, fg, PF_MOE_BN_LARGE, true, &keep[ge.ci], &keep[ge.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], dummy, &bufs[i_big2], ws_g)?);
-                        let pu32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_SMALL, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], ws_u)?);
-                        let pu16 = if cfg!(target_os = "macos") {
-                            push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_TINY, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], ws_u)?)
-                        } else {
-                            pu32
-                        };
-                        let pu64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 1, fu, PF_MOE_BN_LARGE, true, &keep[ue.ci], &keep[ue.pi], &bufs[i_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_big2], &bufs[i_med0_f16], ws_u)?);
-                        steps.push(PfStep::MoeMm { pi_tiny: pg16, pi_sm: pg32, pi_lg: pg64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
-                        steps.push(PfStep::MoeMm { pi_tiny: pu16, pi_sm: pu32, pi_lg: pu64, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
+                        let pg = mk_moe(pipes, 0, ge, &bufs[i_cur_f16], dummy, &bufs[i_big2])?;
+                        let pu = mk_moe(pipes, 1, ue, &bufs[i_cur_f16], &bufs[i_big2], &bufs[i_med0_f16])?;
+                        steps.push(PfStep::MoeMm { layer_idx, pipes_by_src: pg, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
+                        steps.push(PfStep::MoeMm { layer_idx, pipes_by_src: pu, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                     }
-                    let fd = moe_fmt(w_down_exps.canon)?;
-                    let ws_d = if w_down_exps.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
-                    let pd32 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_SMALL, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], ws_d)?);
-                    let pd16 = if cfg!(target_os = "macos") {
-                        push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_TINY, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], ws_d)?)
-                    } else {
-                        pd32
-                    };
-                    let pd64 = push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, 2, fd, PF_MOE_BN_LARGE, true, &keep[w_down_exps.ci], &keep[w_down_exps.pi], &bufs[i_med0_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_exp_rw], &bufs[i_big0], ws_d)?);
-                    steps.push(PfStep::MoeMm { pi_tiny: pd16, pi_sm: pd32, pi_lg: pd64, m: e as u32, k: n_ff_exp as u32, k_exp: k_exp as u32, bar: true });
+                    let pd = mk_moe(pipes, 2, w_down_exps, &bufs[i_med0_f16], &bufs[i_exp_rw], &bufs[i_big0])?;
+                    steps.push(PfStep::MoeMm { layer_idx, pipes_by_src: pd, m: e as u32, k: n_ff_exp as u32, k_exp: k_exp as u32, bar: true });
 
                     // Combine routed MoE + sigmoid-gated shared expert directly onto `h_buf` (hc=1)!
                     let sh_gate_w = shexp.as_ref().map(|s| &keep[s.i_gate_inp]).unwrap_or(dummy);
@@ -595,7 +607,7 @@ impl Qwen35Prefill {
             });
 
             // 4. FFN (Dense SwiGLU or MoE + Shared Expert)
-            append_ffn(&mut trunk_steps, &mut pipes, &blk.ffn, &bufs[i_pf_h])?;
+            append_ffn(&mut trunk_steps, &mut pipes, il, &blk.ffn, &bufs[i_pf_h])?;
         }
 
         // Final dense FFN residual add + output_norm (for MTP seed `i_pf_h_norm` & copying last token to decode!)
@@ -680,7 +692,6 @@ impl Qwen35Prefill {
 
         let _ = nk;
         Ok(Self {
-            #[cfg(not(target_os = "macos"))]
             graphs: Default::default(),
             cfg: cfg.clone(),
             ctx,
@@ -698,6 +709,7 @@ impl Qwen35Prefill {
             kv: (i_kv_cache, 2 * nkv as u64 * if kv_q8 { 68 * 4 } else { 256 * 2 }),
             i_big0,
             i_ba,
+            i_ttab,
             mtp_steps,
             i_pf_frame,
             i_pf_h,
@@ -705,8 +717,24 @@ impl Qwen35Prefill {
         })
     }
 
+    pub fn enable_fast_replay(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.replay_inputs.is_none() && !self.recurrent_ops.is_empty() {
+            self.graphs.get_mut().fill_with(|| None);
+            let row = self.cfg.conv_dim() * 2 + self.cfg.dt_rank * 2 * 4;
+            self.replay_inputs = Some(alloc_bytes(
+                &mut self.bufs,
+                gpu,
+                self.recurrent_ops.len() as u64 * 16 * row as u64,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub fn has_fast_replay(&self) -> bool {
+        self.replay_inputs.is_some()
+    }
+
     pub fn init_taps(&mut self, gpu: &Gpu, layers: &[usize]) -> Result<&Buf> {
-        #[cfg(not(target_os = "macos"))]
         self.graphs.get_mut().fill_with(|| None);
         anyhow::ensure!(!layers.is_empty() && layers.len() <= self.layer_inputs.len()
             && layers.iter().all(|&l| l < self.layer_inputs.len()), "invalid DFlash target layers");
@@ -714,9 +742,7 @@ impl Qwen35Prefill {
         let stride = e * layers.len() as u32;
         // Keep only the input projections needed to commit up to 16 accepted
         // rows. Attention KV and DFlash taps are already valid for that prefix.
-        let row = self.cfg.conv_dim() * 2 + self.cfg.dt_rank * 2 * 4;
-        self.replay_inputs = Some(alloc_bytes(&mut self.bufs, gpu,
-            self.recurrent_ops.len() as u64 * 16 * row as u64)?);
+        self.enable_fast_replay(gpu)?;
         let idx = alloc_bytes(&mut self.bufs, gpu, self.n_cap as u64 * stride as u64 * 2)?;
         let h = &self.bufs[self.i_pf_h];
         self.tap_rows = Some((idx, stride as u64 * 2));
@@ -758,8 +784,21 @@ impl Qwen35Prefill {
         &self.bufs[idx]
     }
 
+    #[allow(dead_code)]
     pub fn run_chunk(&self, gpu: &Gpu, pos0: usize, n: usize, with_mtp: bool) -> Result<f64> {
-        self.execute(gpu, pos0, n, with_mtp, false, None)
+        self.execute(gpu, None, None, pos0, n, with_mtp, false, None)
+    }
+
+    pub fn run_chunk_stream(
+        &self,
+        gpu: &Gpu,
+        keep: &[Buf],
+        streamer: Option<&mut ModelMoeStreamer>,
+        pos0: usize,
+        n: usize,
+        with_mtp: bool,
+    ) -> Result<f64> {
+        self.execute(gpu, Some(keep), streamer, pos0, n, with_mtp, false, None)
     }
 
     /// Move selected alternate rows into the rejected main suffix. All copies
@@ -792,12 +831,13 @@ impl Qwen35Prefill {
         anyhow::ensure!(self.replay_inputs.is_some() && (1..=16).contains(&n), "invalid DFlash replay length");
         let frame = [pos, slot as u32, slots as u32, n as u32, 0, 0, 0, 0];
         gpu.write_buf(self.buf(self.i_pf_frame), bytemuck::cast_slice(&frame))?;
-        self.execute(gpu, pos as usize, n, false, true, None)?;
+        self.execute(gpu, None, None, pos as usize, n, false, true, None)?;
         Ok(())
     }
 
     /// Submit a read-only segmented multi-question prefill batch sharing `[0..pos0)` without mutating
     /// recurrent/conv/prefix KV state. Caller copies per-segment final hidden rows from `i_pf_h`.
+    #[allow(dead_code)]
     pub fn run_chunk_segmented(
         &self,
         gpu: &Gpu,
@@ -806,12 +846,28 @@ impl Qwen35Prefill {
         n_segs: usize,
         max_seg_len: usize,
     ) -> Result<f64> {
-        self.execute(gpu, pos0, n, false, false, Some((n_segs as u32, max_seg_len as u32)))
+        self.execute(gpu, None, None, pos0, n, false, false, Some((n_segs as u32, max_seg_len as u32)))
     }
 
+    pub fn run_chunk_segmented_stream(
+        &self,
+        gpu: &Gpu,
+        keep: &[Buf],
+        streamer: Option<&mut ModelMoeStreamer>,
+        pos0: usize,
+        n: usize,
+        n_segs: usize,
+        max_seg_len: usize,
+    ) -> Result<f64> {
+        self.execute(gpu, Some(keep), streamer, pos0, n, false, false, Some((n_segs as u32, max_seg_len as u32)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
         gpu: &Gpu,
+        keep_opt: Option<&[Buf]>,
+        streamer_opt: Option<&mut ModelMoeStreamer>,
         pos0: usize,
         n: usize,
         with_mtp: bool,
@@ -826,8 +882,10 @@ impl Qwen35Prefill {
             else if work > 32 << 20 { 32 }
             else if self.cfg.n_embd >= 4096 || n > 512 || work > 8 << 20 { 128 }
             else { usize::MAX };
-        #[cfg(not(target_os = "macos"))]
-        let graph = if !is_seg && use_qsa_wave32(gpu) {
+        let can_graph = !is_seg
+            && (streamer_opt.is_none() || replay)
+            && (cfg!(target_os = "macos") || use_qsa_wave32(gpu));
+        let graph = if can_graph {
             let slot = if replay { 2 } else if n <= 16 { 1 } else { 0 };
             let key = GraphKey { rows: n, with_mtp, replay, batch };
             if let Some((cached, chain)) = &self.graphs.borrow()[slot] {
@@ -859,6 +917,174 @@ impl Qwen35Prefill {
         let nk = self.cfg.n_group;
         let conv_dim = self.cfg.conv_dim();
         let attn_scale = (self.cfg.head_dim as f32).sqrt().recip();
+
+        if let Some(streamer) = streamer_opt.filter(|_| !replay) {
+            let keep = keep_opt.expect("streaming Qwen35Prefill requires keep slice");
+            let mut total_secs = 0.0f64;
+            let mut cur_pushes: Vec<Vec<u8>> = Vec::with_capacity(64);
+            let mut cur_meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(64);
+            let mut layer = 0usize;
+
+            let mut flush_seg = |pushes: &mut Vec<Vec<u8>>,
+                                 meta: &mut Vec<(usize, u32, u32, u32, bool)>|
+             -> Result<f64> {
+                if meta.is_empty() {
+                    return Ok(0.0);
+                }
+                let mut items = Vec::with_capacity(meta.len() + 4);
+                for (&(pi, gx, gy, gz, bar), push) in meta.iter().zip(pushes.iter()) {
+                    if let Some(saved) = self.replay_inputs.filter(|_| !is_seg && n <= 16) {
+                        let ops = self.recurrent_ops.get(layer);
+                        if ops.is_some_and(|ids| pi == ids[0]) {
+                            let qkv = conv_dim as u64 * 2;
+                            let ba = nv as u64 * 8;
+                            let base = layer as u64 * 16 * (qkv + ba);
+                            for (src, off, bytes) in [(self.i_big0, base, qkv), (self.i_ba, base + 16 * qkv, ba)] {
+                                items.push(Item::Copy(self.buf(src), 0, self.buf(saved), off, n as u64 * bytes));
+                            }
+                        }
+                        if ops.is_some_and(|ids| pi == ids[2]) {
+                            layer += 1;
+                        }
+                    }
+                    items.push(Item::Dispatch3(&self.pipes[pi], push, gx, gy, gz, bar));
+                }
+                let dt = items
+                    .chunks(batch)
+                    .try_fold(0.0, |acc, chunk| Ok::<f64, anyhow::Error>(acc + gpu.run_items(chunk, 1)?))?;
+                pushes.clear();
+                meta.clear();
+                Ok(dt)
+            };
+
+            let steps_vec: Vec<&PfStep> = steps_iter.collect();
+            let mut idx = 0usize;
+            while idx < steps_vec.len() {
+                match steps_vec[idx] {
+                    PfStep::MoeMm { layer_idx, .. } => {
+                        let cur_il = *layer_idx;
+                        let mut end = idx + 1;
+                        while end < steps_vec.len() {
+                            if matches!(steps_vec[end], PfStep::MoeMm { layer_idx: l2, .. } if *l2 == cur_il) {
+                                end += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        total_secs += flush_seg(&mut cur_pushes, &mut cur_meta)?;
+                        let moe_slice = &steps_vec[idx..end];
+                        total_secs += streamer.run_prefill_layer_pipelined(
+                            gpu,
+                            keep,
+                            &self.bufs[self.i_ttab],
+                            cur_il,
+                            n,
+                            |g, src, n_active_tiles| {
+                                let src_idx = match src {
+                                    PrefillMoeSource::SlotPool => 0,
+                                    PrefillMoeSource::Stage(0) => 1,
+                                    PrefillMoeSource::Stage(_) => 2,
+                                };
+                                let mut moe_pushes: Vec<Vec<u8>> = Vec::with_capacity(moe_slice.len());
+                                let mut moe_meta: Vec<(usize, u32, u32, bool)> = Vec::with_capacity(moe_slice.len());
+                                for mst in moe_slice {
+                                    if let PfStep::MoeMm { pipes_by_src, m, k, k_exp, bar, .. } = mst {
+                                        let (pi_tiny, pi_sm, pi_lg) = pipes_by_src[src_idx];
+                                        let pi = if bn_moe == PF_MOE_BN_LARGE {
+                                            pi_lg
+                                        } else if bn_moe == PF_MOE_BN_TINY {
+                                            pi_tiny
+                                        } else {
+                                            pi_sm
+                                        };
+                                        let pc = PcQ4MoeMm { m: *m, k: *k, k_exp: *k_exp };
+                                        moe_pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                                        moe_meta.push((pi, m.div_ceil(128), n_active_tiles.max(1), *bar));
+                                    }
+                                }
+                                let items: Vec<Item> = moe_meta
+                                    .iter()
+                                    .zip(moe_pushes.iter())
+                                    .map(|(&(pi, gx, gy, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, 1, bar))
+                                    .collect();
+                                g.run_items_async(&items)
+                            },
+                        )?;
+                        idx = end;
+                        continue;
+                    }
+                    st => match st {
+                        PfStep::MoeMm { .. } => unreachable!(),
+                        PfStep::Mm { pi_sm, pi_lg, pi_wide, m, k, bm_sm, bn_sm, bm_lg, bn_lg, bar } => {
+                        let (pi, bm, bn) = if let Some(pi) = pi_wide.filter(|_| n > 128) {
+                            (pi, 128, 256)
+                        } else if use_lg { (*pi_lg, *bm_lg, *bn_lg) } else { (*pi_sm, *bm_sm, *bn_sm) };
+                        let pc = PcQ4Mm { m: *m, n: n32, k: *k, split_k: 1, hc: 1 };
+                        cur_pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        cur_meta.push((pi, m.div_ceil(bm), n32.div_ceil(bn), 1, *bar));
+                    }
+                    PfStep::GemvFallback { pi, push, gx, bar } => {
+                        cur_pushes.push(push.clone());
+                        cur_meta.push((*pi, *gx, n32, 1, *bar));
+                    }
+                    PfStep::Op { pi, push, gx, gy_is_n, bar } => {
+                        cur_pushes.push(push.clone());
+                        let gz = if is_seg && !*gy_is_n { n_segs } else { 1 };
+                        cur_meta.push((*pi, *gx, if *gy_is_n { n32 } else { 1 }, gz, *bar));
+                    }
+                    PfStep::OpScaled { pi, push, gx, n_mult, bar } => {
+                        cur_pushes.push(push.clone());
+                        cur_meta.push((*pi, *gx, n32 * *n_mult, 1, *bar));
+                    }
+                    PfStep::PairsOp { pi, per_tok_pairs, unpack_f16, bar } => {
+                        let pairs = n32 * *per_tok_pairs;
+                        cur_pushes.push(q4_op_push(PF_OP_F32_TO_F16, pairs, *unpack_f16, 0, 0, 0, 0.0, 0.0));
+                        cur_meta.push((*pi, pairs.div_ceil(256), 1, 1, *bar));
+                    }
+                    PfStep::Gdn { pi, gdn_idx, bar } => {
+                        let pc = PcQ4GdnChunk {
+                            block: *gdn_idx,
+                            n_v_heads: nv,
+                            n_k_heads: nk,
+                            conv_dim,
+                            snap_stride: self.gdn_snap_stride,
+                            n_tokens: if is_seg { 0 } else { n32 },
+                        };
+                        cur_pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        cur_meta.push((*pi, nv, 2, if is_seg { n_segs } else { 1 }, *bar));
+                    }
+                    PfStep::Fa { pi, attn_idx, bar } => {
+                        let pc = PcQ4QsaFa {
+                            layer: *attn_idx,
+                            ctx: self.ctx,
+                            n_head: nh,
+                            n_kv: nkv,
+                            n_tokens: if is_seg { 0 } else { n32 },
+                            scale: attn_scale,
+                            mask_stride: 0,
+                            tmask_stride: 0,
+                        };
+                        let gx = if is_seg { max_seg_len.div_ceil(32) } else { n32.div_ceil(32) };
+                        let gz = if is_seg { n_segs } else { 1 };
+                        cur_pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        cur_meta.push((*pi, gx, nh, gz, *bar));
+                    }
+                    PfStep::MoeSort { pi, k_exp, n_exp, inv_off, bar } => {
+                        cur_pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, n32 * *k_exp, *n_exp, bn_moe, *inv_off, 0, 0.0, 0.0));
+                        cur_meta.push((*pi, 1, 1, 1, *bar));
+                    }
+                    PfStep::CopyLast { pi, dim, bar } => {
+                        cur_pushes.push(q4_op_push(PF_OP_COPY_LAST_RES, *dim, n32 - 1, 0, 0, 0, 0.0, 0.0));
+                        cur_meta.push((*pi, dim.div_ceil(256), 1, 1, *bar));
+                    }
+                    },
+                }
+                idx += 1;
+            }
+            total_secs += flush_seg(&mut cur_pushes, &mut cur_meta)?;
+            streamer.drain_stage_inflight();
+            return Ok(total_secs);
+        }
 
         for st in steps_iter {
             match st {
@@ -920,13 +1146,14 @@ impl Qwen35Prefill {
                     pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, n32 * *k_exp, *n_exp, bn_moe, *inv_off, 0, 0.0, 0.0));
                     meta.push((*pi, 1, 1, 1, *bar));
                 }
-                PfStep::MoeMm { pi_tiny, pi_sm, pi_lg, m, k, k_exp, bar } => {
+                PfStep::MoeMm { pipes_by_src, m, k, k_exp, bar, .. } => {
+                    let (pi_tiny, pi_sm, pi_lg) = pipes_by_src[0];
                     let pi = if bn_moe == PF_MOE_BN_LARGE {
-                        *pi_lg
+                        pi_lg
                     } else if bn_moe == PF_MOE_BN_TINY {
-                        *pi_tiny
+                        pi_tiny
                     } else {
-                        *pi_sm
+                        pi_sm
                     };
                     let n_exp = match self.cfg.ffn {
                         Qwen35Ffn::Moe { n_expert, .. } => n_expert,
@@ -969,7 +1196,6 @@ impl Qwen35Prefill {
             }
             items.push(Item::Dispatch3(&self.pipes[pi], push, gx, gy, gz, bar));
         }
-        #[cfg(not(target_os = "macos"))]
         if let Some((slot, key)) = graph {
             let chain = gpu.record_chain(&items, batch)?;
             let secs = gpu.submit_chain(&chain)?;

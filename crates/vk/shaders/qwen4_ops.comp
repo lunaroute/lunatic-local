@@ -486,18 +486,28 @@ void main() {
             float s2 = (i2 < ne) ? p2 : -1.0, s3 = (i3 < ne) ? p3 : -1.0;
             float s4 = (i4 < ne) ? p4 : -1.0, s5 = (i5 < ne) ? p5 : -1.0;
             float s6 = (i6 < ne) ? p6 : -1.0, s7 = (i7 < ne) ? p7 : -1.0;
+            uint rb0 = (pc.f1 > 0.0 && i0 < ne) ? ((b1u.u[pc.a3 + (i0 >> 5u)] >> (i0 & 31u)) & 1u) : 0u;
+            uint rb1 = (pc.f1 > 0.0 && i1 < ne) ? ((b1u.u[pc.a3 + (i1 >> 5u)] >> (i1 & 31u)) & 1u) : 0u;
+            uint rb2 = (pc.f1 > 0.0 && i2 < ne) ? ((b1u.u[pc.a3 + (i2 >> 5u)] >> (i2 & 31u)) & 1u) : 0u;
+            uint rb3 = (pc.f1 > 0.0 && i3 < ne) ? ((b1u.u[pc.a3 + (i3 >> 5u)] >> (i3 & 31u)) & 1u) : 0u;
+            uint rb4 = (pc.f1 > 0.0 && i4 < ne) ? ((b1u.u[pc.a3 + (i4 >> 5u)] >> (i4 & 31u)) & 1u) : 0u;
+            uint rb5 = (pc.f1 > 0.0 && i5 < ne) ? ((b1u.u[pc.a3 + (i5 >> 5u)] >> (i5 & 31u)) & 1u) : 0u;
+            uint rb6 = (pc.f1 > 0.0 && i6 < ne) ? ((b1u.u[pc.a3 + (i6 >> 5u)] >> (i6 & 31u)) & 1u) : 0u;
+            uint rb7 = (pc.f1 > 0.0 && i7 < ne) ? ((b1u.u[pc.a3 + (i7 >> 5u)] >> (i7 & 31u)) & 1u) : 0u;
 
             float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0, w4 = 0.0, w5 = 0.0, w6 = 0.0, w7 = 0.0;
             float wsum = 0.0;
+            float bmult = 1.0 + pc.f1;
             for (uint r = 0u; r < k_sel; ++r) {
-                float lm = s0; uint li = i0;
-                if (s1 > lm) { lm = s1; li = i1; }
-                if (s2 > lm) { lm = s2; li = i2; }
-                if (s3 > lm) { lm = s3; li = i3; }
-                if (s4 > lm) { lm = s4; li = i4; }
-                if (s5 > lm) { lm = s5; li = i5; }
-                if (s6 > lm) { lm = s6; li = i6; }
-                if (s7 > lm) { lm = s7; li = i7; }
+                bool ub = (pc.f1 > 0.0) && (r >= pc.a4);
+                float lm = (ub && rb0 != 0u && s0 >= 0.0) ? (s0 * bmult) : s0; uint li = i0;
+                float c1 = (ub && rb1 != 0u && s1 >= 0.0) ? (s1 * bmult) : s1; if (c1 > lm) { lm = c1; li = i1; }
+                float c2 = (ub && rb2 != 0u && s2 >= 0.0) ? (s2 * bmult) : s2; if (c2 > lm) { lm = c2; li = i2; }
+                float c3 = (ub && rb3 != 0u && s3 >= 0.0) ? (s3 * bmult) : s3; if (c3 > lm) { lm = c3; li = i3; }
+                float c4 = (ub && rb4 != 0u && s4 >= 0.0) ? (s4 * bmult) : s4; if (c4 > lm) { lm = c4; li = i4; }
+                float c5 = (ub && rb5 != 0u && s5 >= 0.0) ? (s5 * bmult) : s5; if (c5 > lm) { lm = c5; li = i5; }
+                float c6 = (ub && rb6 != 0u && s6 >= 0.0) ? (s6 * bmult) : s6; if (c6 > lm) { lm = c6; li = i6; }
+                float c7 = (ub && rb7 != 0u && s7 >= 0.0) ? (s7 * bmult) : s7; if (c7 > lm) { lm = c7; li = i7; }
                 float gm = warp_max(lm);
                 uint cand = (lm == gm) ? li : 0xFFFFFFFFu;
                 cand = min(cand, subgroupShuffleXor(cand, 16u));
@@ -505,19 +515,21 @@ void main() {
                 cand = min(cand, subgroupShuffleXor(cand, 4u));
                 cand = min(cand, subgroupShuffleXor(cand, 2u));
                 cand = min(cand, subgroupShuffleXor(cand, 1u));
-                if (i0 == cand) { s0 = -1.0; }
-                if (i1 == cand) { s1 = -1.0; }
-                if (i2 == cand) { s2 = -1.0; }
-                if (i3 == cand) { s3 = -1.0; }
-                if (i4 == cand) { s4 = -1.0; }
-                if (i5 == cand) { s5 = -1.0; }
-                if (i6 == cand) { s6 = -1.0; }
-                if (i7 == cand) { s7 = -1.0; }
+                float own_true = 0.0;
+                if (i0 == cand) { own_true = s0; s0 = -1.0; }
+                if (i1 == cand) { own_true = s1; s1 = -1.0; }
+                if (i2 == cand) { own_true = s2; s2 = -1.0; }
+                if (i3 == cand) { own_true = s3; s3 = -1.0; }
+                if (i4 == cand) { own_true = s4; s4 = -1.0; }
+                if (i5 == cand) { own_true = s5; s5 = -1.0; }
+                if (i6 == cand) { own_true = s6; s6 = -1.0; }
+                if (i7 == cand) { own_true = s7; s7 = -1.0; }
+                float true_w = ub ? warp_max(own_true) : gm;
                 if (lane == 0u) {
                     b3u.u[ob + r] = cand;
-                    wsum += gm;
-                    if (r == 0u) w0 = gm; else if (r == 1u) w1 = gm; else if (r == 2u) w2 = gm; else if (r == 3u) w3 = gm;
-                    else if (r == 4u) w4 = gm; else if (r == 5u) w5 = gm; else if (r == 6u) w6 = gm; else w7 = gm;
+                    wsum += true_w;
+                    if (r == 0u) w0 = true_w; else if (r == 1u) w1 = true_w; else if (r == 2u) w2 = true_w; else if (r == 3u) w3 = true_w;
+                    else if (r == 4u) w4 = true_w; else if (r == 5u) w5 = true_w; else if (r == 6u) w6 = true_w; else w7 = true_w;
                 }
             }
             if (lane == 0u) {

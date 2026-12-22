@@ -5,9 +5,12 @@ mod header;
 mod read;
 mod write;
 
-pub use header::{Entry, SidecarHeader, MAGIC};
-pub use read::Sidecar;
-pub use write::build;
+pub use header::{
+    BundleProjKind, Entry, ExpertBundleGroup, SidecarHeader, BUNDLE_ALIGN, MAGIC, SUB_ALIGN,
+    VERSION, VERSION_V2,
+};
+pub use read::{moe_sidecar_path, Sidecar};
+pub use write::{build, build_moe_streaming, MoeBundleOpts};
 
 /// Canonical id <-> enum, exposed so binary formats stay self-describing.
 pub fn canonical_id(c: quant::Canonical) -> u32 {

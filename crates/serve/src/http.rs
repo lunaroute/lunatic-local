@@ -270,6 +270,66 @@ pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
     serve_with_opts(engine, std::net::SocketAddr::from(([127, 0, 0, 1], port)), None).await
 }
 
+#[cfg(unix)]
+static SHUTDOWN_PIPE_TX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+#[cfg(unix)]
+static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_SIGNALED.store(true, Ordering::Release);
+    let fd = SHUTDOWN_PIPE_TX.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = [b'x'];
+        unsafe {
+            let _ = libc::write(fd, b.as_ptr() as *const libc::c_void, 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn subscribe_shutdown_signal() -> Option<tokio::sync::watch::Receiver<bool>> {
+    use std::os::unix::io::IntoRawFd;
+    use std::sync::OnceLock;
+
+    static WATCH_RX: OnceLock<Option<tokio::sync::watch::Receiver<bool>>> = OnceLock::new();
+    WATCH_RX
+        .get_or_init(|| {
+            let (rx_std, tx_std) = std::os::unix::net::UnixStream::pair().ok()?;
+            rx_std.set_nonblocking(true).ok()?;
+            tx_std.set_nonblocking(true).ok()?;
+            let rx = tokio::net::UnixStream::from_std(rx_std).ok()?;
+            SHUTDOWN_PIPE_TX.store(tx_std.into_raw_fd(), Ordering::Release);
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_shutdown_signal as *const () as libc::sighandler_t;
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_flags = libc::SA_RESTART;
+                let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+                let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            }
+            let (wtx, wrx) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16];
+                loop {
+                    if rx.readable().await.is_err() {
+                        break;
+                    }
+                    match rx.try_read(&mut buf) {
+                        Ok(n) if n > 0 && SHUTDOWN_SIGNALED.load(Ordering::Acquire) => {
+                            let _ = wtx.send(true);
+                            break;
+                        }
+                        Ok(0) => break,
+                        _ => continue,
+                    }
+                }
+            });
+            Some(wrx)
+        })
+        .clone()
+}
+
 pub async fn serve_with_opts(
     engine: SharedEngine,
     addr: std::net::SocketAddr,
@@ -277,11 +337,41 @@ pub async fn serve_with_opts(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let ctx = SrvCtx::new(engine, default_effort);
+    #[cfg(unix)]
+    let mut shutdown_rx = subscribe_shutdown_signal();
     eprintln!(
         "lunatic-local serve: http://{addr} (/v1/completions, /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)"
     );
     loop {
-        let (stream, _) = listener.accept().await?;
+        #[cfg(unix)]
+        let accept_res = if let Some(ref mut rx) = shutdown_rx {
+            if *rx.borrow() {
+                None
+            } else {
+                tokio::select! {
+                    res = listener.accept() => Some(res?),
+                    changed = rx.changed() => {
+                        if changed.is_ok() && *rx.borrow() {
+                            None
+                        } else {
+                            Some(listener.accept().await?)
+                        }
+                    }
+                }
+            }
+        } else {
+            Some(listener.accept().await?)
+        };
+        #[cfg(not(unix))]
+        let accept_res = Some(listener.accept().await?);
+
+        let Some((stream, _)) = accept_res else {
+            eprintln!("lunatic-local serve: received shutdown signal, flushing MoE profile & exiting cleanly...");
+            if let Ok(mut eng) = ctx.engine.lock() {
+                let _ = eng.flush_moe_profile();
+            }
+            return Ok(());
+        };
         let _ = stream.set_nodelay(true);
         let ctx = ctx.clone();
         let io = TokioIo::new(stream);
@@ -382,11 +472,29 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
     let h = req.headers();
     let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
     let caller = caller_name(agent_header().as_deref().and_then(get), get("user-agent"));
-    if req.method() == hyper::Method::POST {
+    let is_post = req.method() == hyper::Method::POST;
+    if is_post {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         eprintln!("{}", access_line(now, req.uri().path(), &caller));
     }
-    REQUEST_AGENT.scope(caller, handle_request(ctx, req)).await
+    let mut resp = REQUEST_AGENT
+        .scope(caller, handle_request(Arc::clone(&ctx), req))
+        .await?;
+    #[cfg(feature = "vulkan")]
+    if is_post {
+        if let Ok(eng) = ctx.engine.try_lock() {
+            if let Some(st) = eng.moe_stream_stats() {
+                if let Ok(hr) = hyper::header::HeaderValue::from_str(&format!("{:.4}", st.hit_rate())) {
+                    resp.headers_mut().insert("x-lunatic-moe-hit-rate", hr);
+                }
+                let read_mib = (st.bytes_read as f64) / ((1u64 << 20) as f64);
+                if let Ok(rm) = hyper::header::HeaderValue::from_str(&format!("{read_mib:.2}")) {
+                    resp.headers_mut().insert("x-lunatic-moe-read-mib", rm);
+                }
+            }
+        }
+    }
+    Ok(resp)
 }
 
 async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {

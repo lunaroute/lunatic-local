@@ -182,7 +182,13 @@ struct LmtlDevice {
     id<MTLSharedEvent> shared_event;
     MTLSharedEventListener* event_listener;
     dispatch_queue_t event_dq;
+    bool force_direct_wait = false;
     uint64_t event_seq;
+    uint64_t inflight_target;
+    double inflight_t0;
+    id<MTLCommandBuffer> inflight_cb3;
+    id<MTLSharedEvent> pending_io_event;
+    uint64_t pending_io_ticket;
 
     std::unordered_map<std::string, CachedPso> pso_cache;
     std::mutex mu;
@@ -342,12 +348,14 @@ static void flush_residency_locked(LmtlDevice* dev) {
         return;
     }
     // A synchronous wait skips the listener queue and its extra wakeup for
-    // long decode steps. Fall back to the listener for very long submissions.
-    static const bool direct_wait = [] {
+    // long decode steps or 40-bridge MoE streaming steps. Fall back to the listener for very long submissions.
+    static const int direct_wait_env = [] {
         const char* value = std::getenv("LUNATIC_MTL_DIRECT_WAIT");
-        return value && std::strcmp(value, "1") == 0;
+        if (!value) return -1;
+        return std::strcmp(value, "1") == 0 ? 1 : 0;
     }();
-    if (direct_wait && [dev->shared_event waitUntilSignaledValue:target timeoutMS:1000]) {
+    const bool use_direct = (direct_wait_env == 1) || (direct_wait_env < 0 && dev->force_direct_wait);
+    if (use_direct && [dev->shared_event waitUntilSignaledValue:target timeoutMS:1000]) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         return;
     }
@@ -361,6 +369,36 @@ static void flush_residency_locked(LmtlDevice* dev) {
         dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+static int drain_inflight_locked(LmtlDevice* dev, double* out_secs, char* err_out, size_t err_cap) {
+    if (dev->inflight_cb3 != nil) {
+        id<MTLCommandBuffer> cb = dev->inflight_cb3;
+        dev->inflight_cb3 = nil;
+        dev->inflight_target = 0;
+        [cb waitUntilCompleted];
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        double t1 = now_secs();
+        if (cb.status == MTLCommandBufferStatusError) {
+            set_err(err_out, err_cap, cb.error ? [[cb.error localizedDescription] UTF8String] : "async MTLCommandBuffer execution error");
+            return -1;
+        }
+        if (out_secs) {
+            double gpu_dt = cb.GPUEndTime - cb.GPUStartTime;
+            *out_secs = (gpu_dt > 0.0) ? gpu_dt : (t1 - dev->inflight_t0);
+        }
+        return 0;
+    }
+    if (dev->inflight_target != 0) {
+        uint64_t t = dev->inflight_target;
+        dev->inflight_target = 0;
+        wait_shared_event(dev, t);
+        double t1 = now_secs();
+        if (out_secs) *out_secs = (t1 - dev->inflight_t0);
+    } else if (out_secs) {
+        *out_secs = 0.0;
+    }
+    return 0;
 }
 
 extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
@@ -511,6 +549,11 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
         dev->dyn_push_buf = nil;
         dev->dyn_push_cap = 0;
         dev->event_seq = 0;
+        dev->inflight_target = 0;
+        dev->inflight_t0 = 0.0;
+        dev->inflight_cb3 = nil;
+        dev->pending_io_event = nil;
+        dev->pending_io_ticket = 0;
         const char* m4_env = std::getenv("LUNATIC_METAL4");
         bool want_m4 = !residency_cap && !(m4_env && std::strcmp(m4_env, "0") == 0);
 #if LUNATIC_HAS_MTL4_SDK
@@ -557,6 +600,10 @@ extern "C" void lmtl_device_destroy(LmtlDevice* dev) {
     if (!dev) return;
     @autoreleasepool {
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
+        {
+            std::lock_guard<std::mutex> lk(dev->mu);
+            drain_inflight_locked(dev, nullptr, nullptr, 0);
+        }
         if (macos_at_least(15)) {
             if (dev->residency_set && dev->residency_requested) {
                 [dev->residency_set endResidency];
@@ -1029,10 +1076,15 @@ static int execute_steps_locked(
     double* out_total_secs,
     char* err_out,
     size_t err_cap,
-    id<MTLCommandBuffer> __strong *pending = nullptr
+    id<MTLCommandBuffer> __strong *pending = nullptr,
+    uint64_t* out_async_ticket = nullptr
 ) {
+    if (drain_inflight_locked(dev, nullptr, err_out, err_cap) != 0) {
+        return -1;
+    }
     if (steps.empty()) {
         if (out_total_secs) *out_total_secs = 0.0;
+        if (out_async_ticket) *out_async_ticket = 0;
         return 0;
     }
     flush_residency_locked(dev);
@@ -1180,8 +1232,18 @@ static int execute_steps_locked(
             uint64_t target = ++dev->event_seq;
             id<MTL4CommandBuffer> cbs[1] = { cb4 };
             double t0 = now_secs();
+            if (dev->pending_io_event && dev->pending_io_ticket > 0) {
+                [q4 waitForEvent:dev->pending_io_event value:dev->pending_io_ticket];
+                dev->pending_io_ticket = 0;
+            }
             [q4 commit:cbs count:1];
             [q4 signalEvent:dev->shared_event value:target];
+            if (out_async_ticket) {
+                dev->inflight_target = target;
+                dev->inflight_t0 = t0;
+                *out_async_ticket = target;
+                return 0;
+            }
             wait_shared_event(dev, target);
             double t1 = now_secs();
             if (out_total_secs) *out_total_secs = (t1 - t0);
@@ -1282,6 +1344,14 @@ static int execute_steps_locked(
         if (!prev) return 0;
         cb = prev;
     }
+    if (out_async_ticket) {
+        uint64_t tk = ++dev->event_seq;
+        dev->inflight_cb3 = cb;
+        dev->inflight_target = tk;
+        dev->inflight_t0 = t0;
+        *out_async_ticket = tk;
+        return 0;
+    }
     [cb waitUntilCompleted];
     std::atomic_thread_fence(std::memory_order_seq_cst);
     double t1 = now_secs();
@@ -1317,6 +1387,9 @@ extern "C" int lmtl_run_ops(
 
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
+        if (drain_inflight_locked(dev, nullptr, err_out, err_cap) != 0) {
+            return -1;
+        }
         uint64_t push_gpu_base = 0;
         if (dev->use_metal4 && !push_bytes.empty()) {
             ensure_dyn_push_locked(dev, push_bytes.size());
@@ -1329,6 +1402,39 @@ extern "C" int lmtl_run_ops(
             *out_mean_secs = total / (double)iters;
         }
         return rc;
+    }
+}
+
+extern "C" int lmtl_run_ops_async(
+    LmtlDevice* dev,
+    const LmtlOp* ops,
+    size_t n_ops,
+    uint64_t* out_ticket,
+    char* err_out,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (n_ops == 0) {
+            if (out_ticket) *out_ticket = 0;
+            return 0;
+        }
+        std::vector<RecordedStep> steps;
+        std::vector<BufRef> refs;
+        std::vector<uint8_t> push_bytes;
+        build_recorded_steps(dev, ops, n_ops, 1, steps, refs, push_bytes);
+
+        std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
+        std::lock_guard<std::mutex> lk(dev->mu);
+        if (drain_inflight_locked(dev, nullptr, err_out, err_cap) != 0) {
+            return -1;
+        }
+        uint64_t push_gpu_base = 0;
+        if (dev->use_metal4 && !push_bytes.empty()) {
+            ensure_dyn_push_locked(dev, push_bytes.size());
+            std::memcpy(dev->dyn_push_buf.contents, push_bytes.data(), push_bytes.size());
+            push_gpu_base = dev->dyn_push_buf.gpuAddress;
+        }
+        return execute_steps_locked(dev, steps, refs, push_bytes.data(), push_gpu_base, nullptr, err_out, err_cap, nullptr, out_ticket);
     }
 }
 
@@ -1480,6 +1586,103 @@ extern "C" int lmtl_submit_streaming(LmtlDevice* dev, LmtlRecorded* const* recs,
     }
 }
 
+static int submit_recorded_impl_locked(
+    LmtlDevice* dev,
+    LmtlRecorded* rec,
+    double* out_secs,
+    uint64_t* out_async_ticket,
+    char* err_out,
+    size_t err_cap
+) {
+    if (drain_inflight_locked(dev, nullptr, err_out, err_cap) != 0) {
+        return -1;
+    }
+    if (rec->icb && rec->n_icb_cmds > 0) {
+        flush_residency_locked(dev);
+#if LUNATIC_HAS_MTL4_SDK
+        if (dev->use_metal4) {
+            if (macos_at_least(26)) {
+                id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)dev->mtl4_queue;
+                id<MTL4CommandAllocator> a4 = (id<MTL4CommandAllocator>)dev->mtl4_alloc;
+                id<MTL4CommandBuffer> cb4 = (id<MTL4CommandBuffer>)dev->mtl4_cmdbuf;
+                [a4 reset];
+                [cb4 beginCommandBufferWithAllocator:a4];
+                if (dev->residency_set) {
+                    [cb4 useResidencySet:dev->residency_set];
+                }
+                id<MTL4ComputeCommandEncoder> enc = [cb4 computeCommandEncoder];
+                [enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                                beforeStages:MTLStageDispatch
+                           visibilityOptions:MTL4VisibilityOptionDevice];
+                [enc executeCommandsInBuffer:rec->icb withRange:NSMakeRange(0, rec->n_icb_cmds)];
+                [enc endEncoding];
+                [cb4 endCommandBuffer];
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                uint64_t target = ++dev->event_seq;
+                id<MTL4CommandBuffer> cbs[1] = { cb4 };
+                double t0 = now_secs();
+                if (dev->pending_io_event && dev->pending_io_ticket > 0) {
+                    [q4 waitForEvent:dev->pending_io_event value:dev->pending_io_ticket];
+                    dev->pending_io_ticket = 0;
+                }
+                [q4 commit:cbs count:1];
+                [q4 signalEvent:dev->shared_event value:target];
+                if (out_async_ticket) {
+                    dev->inflight_target = target;
+                    dev->inflight_t0 = t0;
+                    *out_async_ticket = target;
+                    return 0;
+                }
+                wait_shared_event(dev, target);
+                double t1 = now_secs();
+                if (out_secs) *out_secs = (t1 - t0);
+                return 0;
+            }
+        }
+#endif
+        id<MTLCommandBuffer> cb = [dev->queue3 commandBufferWithUnretainedReferences];
+        if (macos_at_least(15)) {
+            if (dev->residency_set) [cb useResidencySet:dev->residency_set];
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc executeCommandsInBuffer:rec->icb withRange:NSMakeRange(0, rec->n_icb_cmds)];
+        [enc endEncoding];
+        double t0 = now_secs();
+        [cb commit];
+        if (out_async_ticket) {
+            uint64_t tk = ++dev->event_seq;
+            dev->inflight_cb3 = cb;
+            dev->inflight_target = tk;
+            dev->inflight_t0 = t0;
+            *out_async_ticket = tk;
+            return 0;
+        }
+        [cb waitUntilCompleted];
+        double t1 = now_secs();
+        if (cb.status == MTLCommandBufferStatusError) {
+            set_err(err_out, err_cap, cb.error ? [[cb.error localizedDescription] UTF8String] : "ICB command buffer failed");
+            return -1;
+        }
+        if (out_secs) {
+            double gpu_dt = cb.GPUEndTime - cb.GPUStartTime;
+            *out_secs = (gpu_dt > 0.0) ? gpu_dt : (t1 - t0);
+        }
+        return 0;
+    }
+    return execute_steps_locked(
+        dev,
+        rec->steps,
+        rec->buf_refs,
+        rec->push_bytes.data(),
+        rec->push_gpu_base,
+        out_secs,
+        err_out,
+        err_cap,
+        nullptr,
+        out_async_ticket
+    );
+}
+
 extern "C" int lmtl_submit_recorded(
     LmtlDevice* dev,
     LmtlRecorded* rec,
@@ -1490,70 +1693,36 @@ extern "C" int lmtl_submit_recorded(
     @autoreleasepool {
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
-        if (rec->icb && rec->n_icb_cmds > 0) {
-            flush_residency_locked(dev);
-#if LUNATIC_HAS_MTL4_SDK
-            if (dev->use_metal4) {
-                if (macos_at_least(26)) {
-                    id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)dev->mtl4_queue;
-                    id<MTL4CommandAllocator> a4 = (id<MTL4CommandAllocator>)dev->mtl4_alloc;
-                    id<MTL4CommandBuffer> cb4 = (id<MTL4CommandBuffer>)dev->mtl4_cmdbuf;
-                    [a4 reset];
-                    [cb4 beginCommandBufferWithAllocator:a4];
-                    if (dev->residency_set) {
-                        [cb4 useResidencySet:dev->residency_set];
-                    }
-                    id<MTL4ComputeCommandEncoder> enc = [cb4 computeCommandEncoder];
-                    [enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
-                                    beforeStages:MTLStageDispatch
-                               visibilityOptions:MTL4VisibilityOptionDevice];
-                    [enc executeCommandsInBuffer:rec->icb withRange:NSMakeRange(0, rec->n_icb_cmds)];
-                    [enc endEncoding];
-                    [cb4 endCommandBuffer];
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
-                    uint64_t target = ++dev->event_seq;
-                    id<MTL4CommandBuffer> cbs[1] = { cb4 };
-                    double t0 = now_secs();
-                    [q4 commit:cbs count:1];
-                    [q4 signalEvent:dev->shared_event value:target];
-                    wait_shared_event(dev, target);
-                    double t1 = now_secs();
-                    if (out_secs) *out_secs = (t1 - t0);
-                    return 0;
-                }
-            }
-#endif
-            id<MTLCommandBuffer> cb = [dev->queue3 commandBufferWithUnretainedReferences];
-            if (macos_at_least(15)) {
-                if (dev->residency_set) [cb useResidencySet:dev->residency_set];
-            }
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            [enc executeCommandsInBuffer:rec->icb withRange:NSMakeRange(0, rec->n_icb_cmds)];
-            [enc endEncoding];
-            double t0 = now_secs();
-            [cb commit];
-            [cb waitUntilCompleted];
-            double t1 = now_secs();
-            if (cb.status == MTLCommandBufferStatusError) {
-                set_err(err_out, err_cap, cb.error ? [[cb.error localizedDescription] UTF8String] : "ICB command buffer failed");
-                return -1;
-            }
-            if (out_secs) {
-                double gpu_dt = cb.GPUEndTime - cb.GPUStartTime;
-                *out_secs = (gpu_dt > 0.0) ? gpu_dt : (t1 - t0);
-            }
-            return 0;
-        }
-        return execute_steps_locked(
-            dev,
-            rec->steps,
-            rec->buf_refs,
-            rec->push_bytes.data(),
-            rec->push_gpu_base,
-            out_secs,
-            err_out,
-            err_cap
-        );
+        return submit_recorded_impl_locked(dev, rec, out_secs, nullptr, err_out, err_cap);
+    }
+}
+
+extern "C" int lmtl_submit_recorded_async(
+    LmtlDevice* dev,
+    LmtlRecorded* rec,
+    uint64_t* out_ticket,
+    char* err_out,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
+        std::lock_guard<std::mutex> lk(dev->mu);
+        return submit_recorded_impl_locked(dev, rec, nullptr, out_ticket, err_out, err_cap);
+    }
+}
+
+extern "C" int lmtl_wait_cmd(
+    LmtlDevice* dev,
+    uint64_t ticket,
+    double* out_secs,
+    char* err_out,
+    size_t err_cap
+) {
+    (void)ticket;
+    @autoreleasepool {
+        std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
+        std::lock_guard<std::mutex> lk(dev->mu);
+        return drain_inflight_locked(dev, out_secs, err_out, err_cap);
     }
 }
 
@@ -1563,11 +1732,187 @@ extern "C" void lmtl_recorded_destroy(LmtlDevice* dev, LmtlRecorded* rec) {
         if (dev) {
             std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
             std::lock_guard<std::mutex> lk(dev->mu);
+            drain_inflight_locked(dev, nullptr, nullptr, 0);
             if (rec->push_mtl_buf) unregister_residency(dev, rec->push_mtl_buf);
             if (rec->icb) unregister_residency_alloc(dev, (id<MTLAllocation>)rec->icb);
         }
         rec->push_mtl_buf = nil;
         rec->icb = nil;
         delete rec;
+    }
+}
+
+struct LmtlIoFile {
+    LmtlDevice* dev;
+    id<MTLIOCommandQueue> queue;
+    id<MTLIOFileHandle> handle;
+    id<MTLSharedEvent> event;
+    MTLSharedEventListener* listener;
+    dispatch_queue_t dq;
+    std::atomic<uint64_t> seq{0};
+    std::atomic<uint32_t> had_error{0};
+    std::mutex mu;
+};
+
+extern "C" LmtlIoFile* lmtl_io_open(LmtlDevice* dev, const char* path, char* err_out, size_t err_cap) {
+    if (!dev || !path) {
+        set_err(err_out, err_cap, "null device or path for lmtl_io_open");
+        return nullptr;
+    }
+    @autoreleasepool {
+        NSString* ns_path = [NSString stringWithUTF8String:path];
+        if (!ns_path) {
+            set_err(err_out, err_cap, "invalid UTF-8 file path for lmtl_io_open");
+            return nullptr;
+        }
+        NSURL* url = [NSURL fileURLWithPath:ns_path];
+        NSError* err = nil;
+        id<MTLIOFileHandle> fh = [dev->device newIOFileHandleWithURL:url error:&err];
+        if (!fh) {
+            set_err(err_out, err_cap, err ? [[err localizedDescription] UTF8String] : "newIOFileHandleWithURL failed");
+            return nullptr;
+        }
+        MTLIOCommandQueueDescriptor* desc = [[MTLIOCommandQueueDescriptor alloc] init];
+        desc.type = MTLIOCommandQueueTypeConcurrent;
+        desc.priority = MTLIOPriorityHigh;
+        id<MTLIOCommandQueue> ioq = [dev->device newIOCommandQueueWithDescriptor:desc error:&err];
+        if (!ioq) {
+            set_err(err_out, err_cap, err ? [[err localizedDescription] UTF8String] : "newIOCommandQueueWithDescriptor failed");
+            return nullptr;
+        }
+        id<MTLSharedEvent> ev = [dev->device newSharedEvent];
+        if (!ev) {
+            set_err(err_out, err_cap, "newSharedEvent for MTLIOCommandQueue failed");
+            return nullptr;
+        }
+        dispatch_queue_t dq = dispatch_queue_create("lunatic.mtlio.event", DISPATCH_QUEUE_SERIAL);
+        MTLSharedEventListener* listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dq];
+        auto* io = new LmtlIoFile();
+        io->dev = dev;
+        io->queue = ioq;
+        io->handle = fh;
+        io->event = ev;
+        io->listener = listener;
+        io->dq = dq;
+        dev->force_direct_wait = true;
+        return io;
+    }
+}
+
+extern "C" int lmtl_io_submit(
+    LmtlIoFile* io,
+    LmtlBuf* dst_buf,
+    const LmtlIoReadOp* ops,
+    size_t n_ops,
+    uint64_t* out_ticket,
+    char* err_out,
+    size_t err_cap
+) {
+    if (!io || !dst_buf || (!ops && n_ops > 0)) {
+        set_err(err_out, err_cap, "null argument in lmtl_io_submit");
+        return -1;
+    }
+    if (n_ops == 0) {
+        if (out_ticket) *out_ticket = 0;
+        return 0;
+    }
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lk(io->mu);
+        id<MTLIOCommandBuffer> cb = [io->queue commandBuffer];
+        if (!cb) {
+            set_err(err_out, err_cap, "MTLIOCommandQueue commandBuffer returned nil");
+            return -1;
+        }
+        for (size_t i = 0; i < n_ops; ++i) {
+            if (ops[i].byte_len == 0) continue;
+            if (ops[i].dst_off + ops[i].byte_len > dst_buf->size) {
+                set_err(err_out, err_cap, "MTLIOCommandBuffer destination range out of bounds");
+                return -1;
+            }
+            [cb loadBuffer:dst_buf->buf
+                    offset:(NSUInteger)(dst_buf->offset + ops[i].dst_off)
+                      size:(NSUInteger)ops[i].byte_len
+              sourceHandle:io->handle
+        sourceHandleOffset:(NSUInteger)ops[i].file_off];
+        }
+        std::atomic<uint32_t>* err_ptr = &io->had_error;
+        [cb addCompletedHandler:^(id<MTLIOCommandBuffer> _Nonnull done_cb) {
+            if (done_cb.status == MTLIOStatusError) {
+                err_ptr->store(1u, std::memory_order_release);
+            }
+        }];
+        uint64_t ticket = io->seq.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+        [cb signalEvent:io->event value:ticket];
+        [cb commit];
+        if (out_ticket) *out_ticket = ticket;
+        return 0;
+    }
+}
+
+extern "C" int lmtl_io_is_ready(LmtlIoFile* io, uint64_t ticket) {
+    if (!io || ticket == 0) return 1;
+    return (io->event.signaledValue >= ticket) ? 1 : 0;
+}
+
+extern "C" int lmtl_io_wait(LmtlIoFile* io, uint64_t ticket, char* err_out, size_t err_cap) {
+    if (!io || ticket == 0) return 0;
+    @autoreleasepool {
+        auto note_dev_fence = [&]() {
+            if (io->dev) {
+                std::lock_guard<std::mutex> lk(io->dev->mu);
+                io->dev->pending_io_event = io->event;
+                if (ticket > io->dev->pending_io_ticket) {
+                    io->dev->pending_io_ticket = ticket;
+                }
+            }
+        };
+        for (int spin = 0; spin < 4000; ++spin) {
+            if (io->event.signaledValue >= ticket) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (io->had_error.exchange(0u, std::memory_order_acq_rel) != 0u) {
+                    set_err(err_out, err_cap, "MTLIOCommandBuffer completed with MTLIOStatusError");
+                    return -1;
+                }
+                note_dev_fence();
+                return 0;
+            }
+#if defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
+        }
+        if (io->event.signaledValue < ticket) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [io->event notifyListener:io->listener
+                              atValue:ticket
+                                block:^(id<MTLSharedEvent> _Nonnull, uint64_t) {
+                                    dispatch_semaphore_signal(sem);
+                                }];
+            if (io->event.signaledValue < ticket) {
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (io->had_error.exchange(0u, std::memory_order_acq_rel) != 0u) {
+            set_err(err_out, err_cap, "MTLIOCommandBuffer completed with MTLIOStatusError");
+            return -1;
+        }
+        note_dev_fence();
+        return 0;
+    }
+}
+
+extern "C" void lmtl_io_destroy(LmtlIoFile* io) {
+    if (!io) return;
+    @autoreleasepool {
+        uint64_t last = io->seq.load(std::memory_order_acquire);
+        if (last > 0 && io->event.signaledValue < last) {
+            char dummy[64];
+            lmtl_io_wait(io, last, dummy, sizeof(dummy));
+        }
+        io->handle = nil;
+        io->queue = nil;
+        io->event = nil;
+        io->listener = nil;
+        delete io;
     }
 }

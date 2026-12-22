@@ -122,18 +122,18 @@ fn dflash_partial_commit_matches_prefill() -> Result<()> {
         model.run_pf_slice(&gpu, &burst, 3, false)?;
         model.restore_ver_state(&gpu, false)?;
         model.prefill.as_ref().unwrap().replay_accepted(&gpu, 3, 0, 1, n)?;
-        let read = |index, bytes| -> Result<Vec<u8>> {
+        let read = |m: &Qwen35Gpu, index, bytes| -> Result<Vec<u8>> {
             let mut buf = vec![0; bytes];
-            gpu.read_buf(&model.keep[index], &mut buf)?;
+            gpu.read_buf(&m.keep[index], &mut buf)?;
             Ok(buf)
         };
-        let state = read(model.i_gdn_state, model.gdn_state_bytes)?;
-        let conv = read(model.i_gdn_conv, model.gdn_conv_bytes)?;
+        let state = read(&model, model.i_gdn_state, model.gdn_state_bytes)?;
+        let conv = read(&model, model.i_gdn_conv, model.gdn_conv_bytes)?;
         model.restore_ver_state(&gpu, false)?;
         model.run_pf_slice(&gpu, &burst[..n], 3, false)?;
         for (name, a, b, width) in [
-            ("conv", conv, read(model.i_gdn_conv, model.gdn_conv_bytes)?, 4),
-            ("GDN", state, read(model.i_gdn_state, model.gdn_state_bytes)?, state_width),
+            ("conv", conv, read(&model, model.i_gdn_conv, model.gdn_conv_bytes)?, 4),
+            ("GDN", state, read(&model, model.i_gdn_state, model.gdn_state_bytes)?, state_width),
         ] {
             let value = |x: &[u8]| if width == 4 { f32::from_le_bytes(x.try_into().unwrap()) }
                 else { half::f16::from_le_bytes(x.try_into().unwrap()).to_f32() };
@@ -816,9 +816,14 @@ impl DenseW {
 pub(crate) struct ExpsW {
     pub ci: usize,
     pub pi: usize,
+    pub stage_ci: [usize; 2],
+    pub stage_pi: [usize; 2],
     pub canon: Canonical,
     pub k: u32,
     pub rows: u32,
+    pub exp_c_bytes: u32,
+    pub exp_p_bytes: u32,
+    pub pinned_params: bool,
 }
 
 impl ExpsW {
@@ -839,9 +844,61 @@ impl ExpsW {
             let b = gpu.alloc(bf.len().max(4) as u64)?;
             gpu.write_buf(&b, &bf)?;
             keep[ci] = b;
-            return Ok(Self { ci, pi: i_dummy, canon: Canonical::Bf16, k, rows });
+            return Ok(Self {
+                ci,
+                pi: i_dummy,
+                stage_ci: [ci, ci],
+                stage_pi: [i_dummy, i_dummy],
+                canon: Canonical::Bf16,
+                k,
+                rows,
+                exp_c_bytes: 0,
+                exp_p_bytes: 0,
+                pinned_params: false,
+            });
         }
-        Ok(Self { ci, pi, canon, k, rows })
+        Ok(Self {
+            ci,
+            pi,
+            stage_ci: [ci, ci],
+            stage_pi: [pi, pi],
+            canon,
+            k,
+            rows,
+            exp_c_bytes: 0,
+            exp_p_bytes: 0,
+            pinned_params: false,
+        })
+    }
+
+    fn stub(i_dummy: usize) -> Self {
+        Self {
+            ci: i_dummy,
+            pi: i_dummy,
+            stage_ci: [i_dummy, i_dummy],
+            stage_pi: [i_dummy, i_dummy],
+            canon: Canonical::Q4K,
+            k: 256,
+            rows: 1,
+            exp_c_bytes: 0,
+            exp_p_bytes: 0,
+            pinned_params: false,
+        }
+    }
+
+    fn from_stream(b: crate::moe_stream::StreamProjBinding) -> Self {
+        Self {
+            ci: b.pool_ci,
+            pi: b.pool_pi,
+            stage_ci: b.stage_ci,
+            stage_pi: b.stage_pi,
+            canon: b.canon,
+            k: b.k,
+            rows: b.rows,
+            exp_c_bytes: b.exp_c_bytes,
+            exp_p_bytes: b.exp_p_bytes,
+            pinned_params: b.pinned_params,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -861,18 +918,38 @@ impl ExpsW {
         aux: Q35DecAux,
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         if self.canon == Canonical::Nvfp4 {
-            let p = pipe_nvfp4_id_m(
-                gpu,
-                m,
-                &keep[self.ci],
-                &keep[self.pi],
-                &keep[q8],
-                &keep[sa],
-                &keep[ids_or_dedup],
-                &keep[aux.i_ones_ws],
-                &keep[rw],
-                &keep[out],
-            )?;
+            let p = if self.exp_c_bytes == 0 {
+                pipe_nvfp4_id_m(
+                    gpu,
+                    m,
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[ids_or_dedup],
+                    &keep[aux.i_ones_ws],
+                    &keep[rw],
+                    &keep[out],
+                )?
+            } else {
+                pipe_nvfp4_id_m_strided(
+                    gpu,
+                    m,
+                    false,
+                    false,
+                    self.exp_c_bytes,
+                    self.exp_p_bytes,
+                    self.pinned_params,
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[ids_or_dedup],
+                    &keep[aux.i_ones_ws],
+                    &keep[rw],
+                    &keep[out],
+                )?
+            };
             let pc = PcNvfp4Id {
                 n_rows: self.rows,
                 n_blocks64: self.k / 64,
@@ -908,20 +985,40 @@ impl ExpsW {
                     | Canonical::Iq1S
                     | Canonical::Iq1M
             );
-        let p = pipe_id_misc_m_tab_rows(
-            gpu,
-            fmt,
-            m,
-            two_rows,
-            &keep[self.ci],
-            &keep[self.pi],
-            &keep[q8],
-            &keep[sa],
-            &keep[ids_or_dedup],
-            &keep[rw],
-            &keep[out],
-            &keep[aux.i_tab],
-        )?;
+        let p = if self.exp_c_bytes == 0 {
+            pipe_id_misc_m_tab_rows(
+                gpu,
+                fmt,
+                m,
+                two_rows,
+                &keep[self.ci],
+                &keep[self.pi],
+                &keep[q8],
+                &keep[sa],
+                &keep[ids_or_dedup],
+                &keep[rw],
+                &keep[out],
+                &keep[aux.i_tab],
+            )?
+        } else {
+            pipe_id_misc_m_tab_strided(
+                gpu,
+                fmt,
+                m,
+                two_rows,
+                self.exp_c_bytes,
+                self.exp_p_bytes,
+                self.pinned_params,
+                &keep[self.ci],
+                &keep[self.pi],
+                &keep[q8],
+                &keep[sa],
+                &keep[ids_or_dedup],
+                &keep[rw],
+                &keep[out],
+                &keep[aux.i_tab],
+            )?
+        };
         let pc = PcIdMisc {
             n_rows: self.rows,
             n_blocks: nb,
@@ -1229,11 +1326,24 @@ pub struct Qwen35Gpu {
     gpu_kv_tokens: Vec<u32>,
     gpu_mtp_kv_tokens: Vec<u32>,
     // Host-side embedding lookup
-    emb_bytes: Vec<u8>,
+    emb_bytes: crate::moe_stream::HostEmbTable,
     emb_canon: Canonical,
     emb_row_bytes: usize,
     tok_hist: Vec<u32>,
     mrope_delta: Cell<i32>,
+    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
+    stream_bridges: std::collections::HashMap<usize, Vec<RecordedCmd>>,
+    stream_shexp_only: std::collections::HashMap<usize, Vec<RecordedCmd>>,
+    stream_hit_shexp: std::collections::HashMap<usize, Vec<RecordedCmd>>,
+    stream_miss_gate_up: std::collections::HashMap<usize, Vec<RecordedCmd>>,
+    stream_miss_down_and_next: std::collections::HashMap<usize, Vec<RecordedCmd>>,
+    stream_miss_and_next: std::collections::HashMap<usize, Vec<RecordedCmd>>,
+    la_horizons: Vec<usize>,
+    i_exp_ids: usize,
+    i_exp_rw: usize,
+    i_exp_dedup: usize,
+    i_la_ids: usize,
+    i_la_rw: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1494,7 +1604,9 @@ impl Qwen35Gpu {
             }
         };
 
+        let is_moe_streaming = is_moe && !sc.bundles().is_empty();
         let has_mtp = load_mtp
+            && !is_moe_streaming
             && cfg.has_mtp_block()
             && sc.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_some();
         let replay_ssm = cfg!(target_os = "macos");
@@ -1534,7 +1646,7 @@ impl Qwen35Gpu {
         let te = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd.weight")?;
         let emb_canon = Canonical::from_ggml(te.ty.context("emb ty")?).context("emb canon")?;
         let emb_row_bytes = (e / emb_canon.block_elems() as usize) * emb_canon.block_bytes() as usize;
-        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+        let emb_bytes = crate::moe_stream::HostEmbTable::load(g, "token_embd.weight", is_moe_streaming)?;
 
         // Helper: load one FFN block (trunk or MTP)
         let load_ffn = |keep: &mut Vec<Buf>, pfx: &dyn Fn(&str) -> String| -> Result<Q35FfnW> {
@@ -1546,16 +1658,25 @@ impl Qwen35Gpu {
                 })
             } else {
                 let w_router = DenseW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_gate_inp.weight"))?;
-                let (w_gate_exps, w_up_exps, w_gate_up_exps) = if fused_gu {
-                    (None, None, Some(ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_gate_up_exps.weight"))?))
+                let (w_gate_exps, w_up_exps, w_gate_up_exps, w_down_exps) = if is_moe_streaming {
+                    if fused_gu {
+                        (None, None, Some(ExpsW::stub(i_dummy)), ExpsW::stub(i_dummy))
+                    } else {
+                        (Some(ExpsW::stub(i_dummy)), Some(ExpsW::stub(i_dummy)), None, ExpsW::stub(i_dummy))
+                    }
                 } else {
-                    (
-                        Some(ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_gate_exps.weight"))?),
-                        Some(ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_up_exps.weight"))?),
-                        None,
-                    )
+                    let (ge, ue, gue) = if fused_gu {
+                        (None, None, Some(ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_gate_up_exps.weight"))?))
+                    } else {
+                        (
+                            Some(ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_gate_exps.weight"))?),
+                            Some(ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_up_exps.weight"))?),
+                            None,
+                        )
+                    };
+                    let de = ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_down_exps.weight"))?;
+                    (ge, ue, gue, de)
                 };
-                let w_down_exps = ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_down_exps.weight"))?;
                 let shexp = if sc.tensor(&pfx("ffn_up_shexp.weight")).is_some() {
                     let i_gate_inp = upload_f32(keep, gpu, &dequant_gguf_f32(g, &pfx("ffn_gate_inp_shexp.weight"))?)?;
                     let g_name = pfx("ffn_gate_shexp.weight");
@@ -1625,30 +1746,133 @@ impl Qwen35Gpu {
         let i_output_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, "output_norm.weight")?)?;
         let (w_lm_head, q6kp_lo2_u32) = {
             let name = cfg.output_weight_name();
-            let ent = sc.tensor(name).with_context(|| format!("missing {name} in sidecar"))?;
-            // On tight-UMA Macs (< 24 GiB heap), keep `output.weight` zero-copy from `.qsc` instead of
-            // allocating a duplicate 520 MiB planar Q6KP buffer (`pipe_q4_mm_q8` handles M=4 verify natively!).
-            let tight_macos_uma = cfg!(target_os = "macos")
-                && (dflash || gpu.device_local_heap_bytes() < (24u64 << 30));
-            let use_q6kp = !tight_macos_uma
-                && ent.canonical == Canonical::Q6K
+            let q6kp_name = format!("{name}.q6kp");
+            if std::env::var("LUNATIC_NO_Q6KP").ok().as_deref() != Some("1")
+                && sc.tensor(&q6kp_name).is_some()
                 && vocab >= 16_384
                 && e % 256 == 0
-                && std::env::var("LUNATIC_NO_Q6KP").ok().as_deref() != Some("1");
-            if use_q6kp {
-                let (planar, lo2_off_u32) = repack_q6k_to_q6kp_cpu(sc.codes(ent), vocab, e);
-                let cb = gpu.alloc(planar.len() as u64)?;
-                gpu.write_buf(&cb, &planar)?;
+            {
+                // Zero-copy pre-packed `Q6KP` planar LM head inside `.moe.qsc` v2 (`0 MiB` extra RAM, 4x less LM-head traffic!)
+                let w = DenseW::upload(gpu, sc, &mut keep, i_dummy, &q6kp_name)?;
+                let lo2_off_u32 = (vocab * (e / 256) * 32) as u32;
+                (w, Some(lo2_off_u32))
+            } else {
+                let ent = sc.tensor(name).with_context(|| format!("missing {name} in sidecar"))?;
+                // On tight-UMA Macs (< 24 GiB heap), keep `output.weight` zero-copy from `.qsc` instead of
+                // allocating a duplicate 520 MiB planar Q6KP buffer (`pipe_q4_mm_q8` handles M=4 verify natively!).
+                let tight_macos_uma = cfg!(target_os = "macos")
+                    && (dflash || gpu.device_local_heap_bytes() < (24u64 << 30));
+                let use_q6kp = !tight_macos_uma
+                    && ent.canonical == Canonical::Q6K
+                    && vocab >= 16_384
+                    && e % 256 == 0
+                    && std::env::var("LUNATIC_NO_Q6KP").ok().as_deref() != Some("1");
+                if use_q6kp {
+                    let (planar, lo2_off_u32) = repack_q6k_to_q6kp_cpu(sc.codes(ent), vocab, e);
+                    let cb = gpu.alloc(planar.len() as u64)?;
+                    gpu.write_buf(&cb, &planar)?;
+                    keep.push(cb);
+                    let ci = keep.len() - 1;
+                    let pb = kernels::upload_sidecar_stream(gpu, sc, ent.params_off, sc.params(ent))?;
+                    keep.push(pb);
+                    let pi = keep.len() - 1;
+                    sc.advise_dontneed(ent);
+                    (DenseW { ci, pi, canon: Canonical::Q6K, k: e as u32, rows: vocab as u32 }, Some(lo2_off_u32))
+                } else {
+                    (DenseW::upload(gpu, sc, &mut keep, i_dummy, name)?, None)
+                }
+            }
+        };
+        let moe_streamer = if is_moe_streaming {
+            let dflash_res = if dflash { 640u64 << 20 } else { 0 };
+            let head_u32_est = if kv_q8 { 68u64 } else { (hd / 2) as u64 };
+            let kv_bytes_exact = (ctx as u64)
+                .saturating_mul((n_attn + usize::from(has_mtp)) as u64)
+                .saturating_mul(2 * (nkv as u64) * head_u32_est * 4);
+            // Exact live `i_kv_cache` + compact 256 MiB margin for history anchors.
+            let kv_res = kv_bytes_exact
+                .saturating_add(256u64 << 20)
+                .saturating_add(dflash_res);
+            let ms = crate::moe_stream::ModelMoeStreamer::new(
+                gpu,
+                g,
+                sc,
+                &mut keep,
+                i_dummy,
+                n_layer,
+                k_exp,
+                m_cap,
+                kv_res,
+            )?;
+            for (il, blk) in blocks.iter_mut().enumerate() {
+                if let Q35FfnW::Moe {
+                    ref mut w_gate_exps,
+                    ref mut w_up_exps,
+                    ref mut w_gate_up_exps,
+                    ref mut w_down_exps,
+                    ..
+                } = blk.ffn
+                {
+                    let lb = ms.layer_bindings(il);
+                    if fused_gu {
+                        *w_gate_up_exps = Some(ExpsW::from_stream(lb.w13));
+                    } else {
+                        *w_gate_exps = Some(ExpsW::from_stream(lb.w13));
+                        *w_up_exps = Some(ExpsW::from_stream(
+                            lb.up.context("Qwen35MoE split expects SplitGateUpDown bundle")?,
+                        ));
+                    }
+                    *w_down_exps = ExpsW::from_stream(lb.down);
+                }
+            }
+            Some(ms)
+        } else {
+            None
+        };
+        // Pre-compute 4-layer `gamma`-corrected stacked `Q8_0` Deep Lookahead Routers (`[H * n_exp, e]`)!
+        let mut la_routers: Vec<Option<(DenseW, usize)>> = vec![None; n_layer];
+        let mut la_horizons: Vec<usize> = vec![0; n_layer];
+        if is_moe_streaming {
+            let mut post_norms_f32: Vec<Vec<f32>> = Vec::with_capacity(n_layer);
+            let mut routers_f32: Vec<Vec<f32>> = Vec::with_capacity(n_layer);
+            for il in 0..n_layer {
+                post_norms_f32.push(dequant_gguf_f32(g, &format!("blk.{il}.post_attention_norm.weight"))?);
+                routers_f32.push(dequant_gguf_f32(g, &format!("blk.{il}.ffn_gate_inp.weight"))?);
+            }
+            for il in 0..n_layer {
+                let h_la = (n_layer - 1 - il).min(crate::moe_stream::DEEP_LA_HORIZON);
+                if h_la == 0 {
+                    continue;
+                }
+                let fut: Vec<(&[f32], &[f32])> = (1..=h_la)
+                    .map(|k| (routers_f32[il + k].as_slice(), post_norms_f32[il + k].as_slice()))
+                    .collect();
+                let (codes, params) =
+                    crate::moe_stream::quantize_gamma_lookahead_q8(&fut, &post_norms_f32[il], e);
+                let cb = gpu.alloc(codes.len() as u64)?;
+                gpu.write_buf(&cb, &codes)?;
                 keep.push(cb);
                 let ci = keep.len() - 1;
-                let pb = kernels::upload_sidecar_stream(gpu, sc, ent.params_off, sc.params(ent))?;
+                let pb = gpu.alloc(params.len() as u64)?;
+                gpu.write_buf(&pb, &params)?;
                 keep.push(pb);
                 let pi = keep.len() - 1;
-                sc.advise_dontneed(ent);
-                (DenseW { ci, pi, canon: Canonical::Q6K, k: e as u32, rows: vocab as u32 }, Some(lo2_off_u32))
-            } else {
-                (DenseW::upload(gpu, sc, &mut keep, i_dummy, name)?, None)
+                la_routers[il] = Some((
+                    DenseW {
+                        ci,
+                        pi,
+                        canon: Canonical::Q8,
+                        k: e as u32,
+                        rows: (h_la * n_exp) as u32,
+                    },
+                    h_la,
+                ));
+                la_horizons[il] = h_la;
             }
+        }
+        let (i_res_mask, res_words_per_layer, cache_bias) = match moe_streamer.as_ref() {
+            Some(ms) => (ms.res_mask_buf_idx(), ms.res_words_per_layer(), ms.cache_bias()),
+            None => (i_dummy, 0u32, 0.0f32),
         };
         // Draft-only compact Q4_K LM head for MTP proposals (~65K rows + pinned special tokens -> 5.5x faster draft!).
         let mtp_vocab: u32 = std::env::var("QWEN35_MTP_VOCAB")
@@ -1739,10 +1963,16 @@ impl Qwen35Gpu {
         };
         let max_anchors = if single_bank { 4 } else { Q35_MAX_TOTAL_ANCHORS };
         let heap = gpu.device_local_heap_bytes() as usize;
-        let model_est = sc.raw_bytes().len();
-        let free_est = heap.saturating_sub(model_est);
-        let min_budget = (gdn_state_bytes * 4).max(160 << 20);
-        let max_budget = (free_est / 3).clamp(min_budget, 1536 << 20);
+        let used_est = (gpu.allocated.load(std::sync::atomic::Ordering::Relaxed) as usize)
+            .max(sc.raw_bytes().len());
+        let free_est = heap.saturating_sub(used_est);
+        let min_budget = if is_moe_streaming {
+            (gdn_state_bytes * 2).max(128 << 20)
+        } else {
+            (gdn_state_bytes * 4).max(160 << 20)
+        };
+        let cap_budget = if is_moe_streaming { 256 << 20 } else { 1536 << 20 };
+        let max_budget = (free_est / 3).clamp(min_budget, cap_budget);
         let history_cache = Q35HistoryCache::new(max_banks, max_anchors, max_budget);
 
         // Decode scratch buffers
@@ -1799,6 +2029,10 @@ impl Qwen35Gpu {
         let i_router = alloc_f32(&mut keep, gpu, m_cap * n_exp)?;
         let i_exp_ids = alloc_f32(&mut keep, gpu, m_cap * k_exp)?;
         let i_exp_rw = alloc_f32(&mut keep, gpu, m_cap * k_exp)?;
+        let la_h_max = crate::moe_stream::DEEP_LA_HORIZON;
+        let i_la_router = alloc_f32(&mut keep, gpu, if is_moe_streaming { la_h_max * n_exp } else { 4 })?;
+        let i_la_ids = alloc_f32(&mut keep, gpu, if is_moe_streaming { la_h_max * 32 } else { 4 })?;
+        let i_la_rw = alloc_f32(&mut keep, gpu, if is_moe_streaming { la_h_max * 32 } else { 4 })?;
         let i_exp_dedup = alloc_f32(&mut keep, gpu, 1 + m_cap * k_exp * (2 + m_cap))?;
         let i_exp_down = alloc_f32(&mut keep, gpu, m_cap * k_exp * e)?;
         let i_sh_gate = alloc_f32(&mut keep, gpu, m_cap * 2 * n_ff_sh.max(1))?;
@@ -1847,13 +2081,23 @@ impl Qwen35Gpu {
         let i_mtp_frame = alloc_f32(&mut keep, gpu, 8)?;
         let i_mtp_argmax = alloc_f32(&mut keep, gpu, 1)?;
 
-        // Helper: append one FFN decode block (`Dense` or `Moe`)
+        #[derive(Clone, Copy)]
+        struct Q35MoeSplit {
+            split_at: usize,
+            routed_start: usize,
+            down_start: usize,
+            combine_start: usize,
+        }
+
+        // Helper: append one FFN decode block (`Dense` or `Moe`), returning the MoE split offset if MoE.
         let append_ffn_dec = |steps: &mut Vec<Q35Step>,
                               pipes: &mut Vec<Pipe>,
                               m: u32,
+                              il_opt: Option<usize>,
                               ffn: &Q35FfnW,
+                              la_router: Option<(&DenseW, usize)>,
                               h_buf: usize|
-         -> Result<()> {
+         -> Result<Option<Q35MoeSplit>> {
             let d = &keep[i_dummy];
             match ffn {
                 Q35FfnW::Dense { w_gate, w_up, w_down } => {
@@ -1867,37 +2111,78 @@ impl Qwen35Gpu {
 
                     let (pd, pud, gxd, gyd) = w_down.pipe_m(gpu, &keep, pipes, m, i_ff_gate, i_ff_q8, i_ff_sa, i_sub, dec_aux)?;
                     steps.push(Q35Step(pd, pud, gxd, gyd, true));
+                    Ok(None)
                 }
                 Q35FfnW::Moe { w_router, w_gate_exps, w_up_exps, w_gate_up_exps, w_down_exps, shexp } => {
+                    let stream_split = is_moe_streaming;
+                    let stream_m1 = is_moe_streaming && m == 1;
                     let (pr, pur, gxr, gyr) = w_router.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_router, dec_aux)?;
                     steps.push(Q35Step(pr, pur, gxr, gyr, true));
-                    if let Some(sh) = shexp {
-                        if let Some(ref w_gu) = sh.w_gate_up {
-                            let (psgu, pusgu, gxsgu, gysgu) = w_gu.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_gate, dec_aux)?;
-                            steps.push(Q35Step(psgu, pusgu, gxsgu, gysgu, false));
-                        } else {
-                            let (psg, pusg, gxsg, gysg) = sh.w_gate.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_gate, dec_aux)?;
-                            let (psu, pusu, gxsu, gysu) = sh.w_up.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_up, dec_aux)?;
-                            steps.push(Q35Step(psg, pusg, gxsg, gysg, false));
-                            steps.push(Q35Step(psu, pusu, gxsu, gysu, false));
+                    if let Some((w_la, _)) = la_router.filter(|_| stream_m1) {
+                        let (plr, pulr, gxlr, gylr) = w_la.pipe_m(gpu, &keep, pipes, 1, i_cur, i_cur_q8, i_cur_sa, i_la_router, dec_aux)?;
+                        steps.push(Q35Step(plr, pulr, gxlr, gylr, false));
+                    }
+                    if !stream_split {
+                        if let Some(sh) = shexp {
+                            if let Some(ref w_gu) = sh.w_gate_up {
+                                let (psgu, pusgu, gxsgu, gysgu) = w_gu.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_gate, dec_aux)?;
+                                steps.push(Q35Step(psgu, pusgu, gxsgu, gysgu, false));
+                            } else {
+                                let (psg, pusg, gxsg, gysg) = sh.w_gate.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_gate, dec_aux)?;
+                                let (psu, pusu, gxsu, gysu) = sh.w_up.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_up, dec_aux)?;
+                                steps.push(Q35Step(psg, pusg, gxsg, gysg, false));
+                                steps.push(Q35Step(psu, pusu, gxsu, gysu, false));
+                            }
                         }
                     }
 
                     let fuse_dedup = u32::from(m > 1);
-                    let p_top = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_ROUTER_TOP8, m, &keep[i_router], d, d, &keep[i_exp_ids], &keep[i_exp_rw], &keep[i_exp_dedup])?);
-                    steps.push(Q35Step(p_top, q4_op_push(Q4_OP_ROUTER_TOP8, n_exp as u32, k_exp as u32, fuse_dedup, 0, 0, ew_scale, 0.0), 1, if fuse_dedup != 0 { 1 } else { m }, true));
-
-                    if let Some(sh) = shexp {
-                        let fused_sh = sh.w_gate_up.is_some();
-                        let up_b = if fused_sh { d } else { &keep[i_sh_up] };
-                        let p_shsw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_sh_gate], up_b, &keep[i_sh_gate], &keep[i_sh_q8], &keep[i_sh_sa], d)?);
-                        steps.push(Q35Step(p_shsw, q4_op_push(Q4_OP_SWIGLU_Q, n_ff_sh as u32, (n_ff_sh / 32) as u32, u32::from(fused_sh), 1, 0, 0.0, 0.0), (n_ff_sh as u32).div_ceil(256), m, false));
+                    let eff_bias = if is_moe_streaming && il_opt.is_some() { cache_bias } else { 0.0 };
+                    let mask_off = il_opt.map_or(0u32, |l| (l as u32) * res_words_per_layer);
+                    let mask_buf = if eff_bias > 0.0 { &keep[i_res_mask] } else { d };
+                    let p_top = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_ROUTER_TOP8, m, &keep[i_router], mask_buf, d, &keep[i_exp_ids], &keep[i_exp_rw], &keep[i_exp_dedup])?);
+                    steps.push(Q35Step(p_top, q4_op_push(Q4_OP_ROUTER_TOP8, n_exp as u32, k_exp as u32, fuse_dedup, mask_off, 4, ew_scale, eff_bias), 1, if fuse_dedup != 0 { 1 } else { m }, true));
+                    if let Some((_, h_la)) = la_router.filter(|_| stream_m1) {
+                        let p_ltop = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_ROUTER_TOP8, 1, &keep[i_la_router], d, d, &keep[i_la_ids], &keep[i_la_rw], d)?);
+                        steps.push(Q35Step(p_ltop, q4_op_push(Q4_OP_ROUTER_TOP8, n_exp as u32, k_exp as u32, 0, 0, 0, ew_scale, 0.0), 1, h_la as u32, false));
                     }
 
+                    if !stream_split {
+                        if let Some(sh) = shexp {
+                            let fused_sh = sh.w_gate_up.is_some();
+                            let up_b = if fused_sh { d } else { &keep[i_sh_up] };
+                            let p_shsw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_sh_gate], up_b, &keep[i_sh_gate], &keep[i_sh_q8], &keep[i_sh_sa], d)?);
+                            steps.push(Q35Step(p_shsw, q4_op_push(Q4_OP_SWIGLU_Q, n_ff_sh as u32, (n_ff_sh / 32) as u32, u32::from(fused_sh), 1, 0, 0.0, 0.0), (n_ff_sh as u32).div_ceil(256), m, false));
+                        }
+                    }
+
+                    let split_at = steps.len();
+                    if stream_split {
+                        if let Some(sh) = shexp {
+                            if let Some(ref w_gu) = sh.w_gate_up {
+                                let (psgu, pusgu, gxsgu, gysgu) = w_gu.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_gate, dec_aux)?;
+                                steps.push(Q35Step(psgu, pusgu, gxsgu, gysgu, true));
+                            } else {
+                                let (psg, pusg, gxsg, gysg) = sh.w_gate.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_gate, dec_aux)?;
+                                let (psu, pusu, gxsu, gysu) = sh.w_up.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_up, dec_aux)?;
+                                steps.push(Q35Step(psg, pusg, gxsg, gysg, true));
+                                steps.push(Q35Step(psu, pusu, gxsu, gysu, false));
+                            }
+                            let fused_sh = sh.w_gate_up.is_some();
+                            let up_b = if fused_sh { d } else { &keep[i_sh_up] };
+                            let p_shsw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_sh_gate], up_b, &keep[i_sh_gate], &keep[i_sh_q8], &keep[i_sh_sa], d)?);
+                            steps.push(Q35Step(p_shsw, q4_op_push(Q4_OP_SWIGLU_Q, n_ff_sh as u32, (n_ff_sh / 32) as u32, u32::from(fused_sh), 1, 0, 0.0, 0.0), (n_ff_sh as u32).div_ceil(256), m, true));
+                            let (psd, pusd, gxsd, gysd) = sh.w_down.pipe_m(gpu, &keep, pipes, m, i_sh_gate, i_sh_q8, i_sh_sa, i_sh_down, dec_aux)?;
+                            steps.push(Q35Step(psd, pusd, gxsd, gysd, true));
+                        }
+                    }
+
+                    let routed_start = steps.len();
                     let ids_idx = if m > 1 { i_exp_dedup } else { i_exp_ids };
+                    let first_routed_bar = !(stream_split && shexp.is_some());
                     if let Some(gu) = w_gate_up_exps {
                         let (pgu, pugu, gxgu, gygu) = gu.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_gate, 0, k_exp as u32, dec_aux)?;
-                        steps.push(Q35Step(pgu, pugu, gxgu, gygu, true));
+                        steps.push(Q35Step(pgu, pugu, gxgu, gygu, first_routed_bar));
                         let p_esw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_ff_gate], d, d, &keep[i_ff_q8], &keep[i_ff_sa], d)?);
                         steps.push(Q35Step(p_esw, q4_op_push(Q4_OP_SWIGLU_Q, n_ff_exp as u32, (n_ff_exp / 32) as u32, 1, 0, 0, 0.0, 0.0), (n_ff_exp as u32).div_ceil(256), m * k_exp as u32, true));
                     } else {
@@ -1905,26 +2190,30 @@ impl Qwen35Gpu {
                         let ue = w_up_exps.as_ref().unwrap();
                         let (pge, puge, gxge, gyge) = ge.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_gate, 0, k_exp as u32, dec_aux)?;
                         let (pue, puue, gxue, gyue) = ue.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, ids_idx, i_exp_rw, i_ff_up, 0, k_exp as u32, dec_aux)?;
-                        steps.push(Q35Step(pge, puge, gxge, gyge, true));
+                        steps.push(Q35Step(pge, puge, gxge, gyge, first_routed_bar));
                         steps.push(Q35Step(pue, puue, gxue, gyue, false));
                         let p_esw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_ff_gate], &keep[i_ff_up], d, &keep[i_ff_q8], &keep[i_ff_sa], d)?);
                         steps.push(Q35Step(p_esw, q4_op_push(Q4_OP_SWIGLU_Q, n_ff_exp as u32, (n_ff_exp / 32) as u32, 0, 0, 0, 0.0, 0.0), (n_ff_exp as u32).div_ceil(256), m * k_exp as u32, true));
                     }
 
-                    if let Some(sh) = shexp {
-                        let (psd, pusd, gxsd, gysd) = sh.w_down.pipe_m(gpu, &keep, pipes, m, i_sh_gate, i_sh_q8, i_sh_sa, i_sh_down, dec_aux)?;
-                        steps.push(Q35Step(psd, pusd, gxsd, gysd, false));
+                    if !stream_split {
+                        if let Some(sh) = shexp {
+                            let (psd, pusd, gxsd, gysd) = sh.w_down.pipe_m(gpu, &keep, pipes, m, i_sh_gate, i_sh_q8, i_sh_sa, i_sh_down, dec_aux)?;
+                            steps.push(Q35Step(psd, pusd, gxsd, gysd, false));
+                        }
                     }
+                    let down_start = steps.len();
                     let (pde, pude, gxde, gyde) = w_down_exps.pipe_m(gpu, &keep, pipes, m, i_ff_q8, i_ff_sa, ids_idx, i_exp_rw, i_exp_down, 1, k_exp as u32, dec_aux)?;
                     steps.push(Q35Step(pde, pude, gxde, gyde, true));
+                    let combine_start = steps.len();
 
                     let sh_gw = shexp.as_ref().map(|s| &keep[s.i_gate_inp]).unwrap_or(d);
                     let sh_dn = if shexp.is_some() { &keep[i_sh_down] } else { d };
                     let p_cmb = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_MOE_SHEXP_COMBINE, m, &keep[i_exp_down], sh_dn, &keep[i_cur], sh_gw, &keep[i_ones], &keep[h_buf])?);
                     steps.push(Q35Step(p_cmb, q4_op_push(Q4_OP_MOE_SHEXP_COMBINE, e as u32, k_exp as u32, 1, 0, 0, 0.0, 0.0), 1, m, true));
+                    Ok(Some(Q35MoeSplit { split_at, routed_start, down_start, combine_start }))
                 }
             }
-            Ok(())
         };
 
         // Helper: append one full-attention mixer decode block (used by trunk attn AND MTP!)
@@ -2041,8 +2330,9 @@ impl Qwen35Gpu {
         };
 
         // Helper: build full trunk decode schedule for batch `m`
-        let build_trunk_steps = |pipes: &mut Vec<Pipe>, m: u32| -> Result<(Vec<Q35Step>, usize)> {
+        let build_trunk_steps = |pipes: &mut Vec<Pipe>, m: u32| -> Result<(Vec<Q35Step>, usize, Vec<Q35MoeSplit>)> {
             let mut steps: Vec<Q35Step> = Vec::with_capacity(n_layer * 18 + 8);
+            let mut splits: Vec<Q35MoeSplit> = Vec::with_capacity(n_layer);
             let d = &keep[i_dummy];
             for (il, blk) in blocks.iter().enumerate() {
                 let add_prev = il > 0 && !is_moe;
@@ -2111,7 +2401,14 @@ impl Qwen35Gpu {
                     if w_gate.packed_only(m) && w_up.packed_only(m));
                 steps.push(Q35Step(p_pn, q4_op_push(Q4_OP_RMS_NORM_Q, e as u32, 1, 0, packed as u32, 0, eps, 0.0), 1, m, true));
 
-                append_ffn_dec(&mut steps, pipes, m, &blk.ffn, i_h)?;
+                let la_r = if is_moe_streaming && m == 1 {
+                    la_routers[il].as_ref().map(|(w, h)| (w, *h))
+                } else {
+                    None
+                };
+                if let Some(sp) = append_ffn_dec(&mut steps, pipes, m, Some(il), &blk.ffn, la_r, i_h)? {
+                    splits.push(sp);
+                }
             }
 
             // Final dense residual add + output_norm -> `i_h_norm` (f32, also feeds MTP!) + Q8 -> LM head + exact argmax
@@ -2120,7 +2417,7 @@ impl Qwen35Gpu {
 
             let trunk_len = steps.len();
             append_lm_argmax(&mut steps, pipes, m, i_h_norm, i_argmax)?;
-            Ok((steps, trunk_len))
+            Ok((steps, trunk_len, splits))
         };
 
         let record_with_hidden = |steps: &[Q35Step], pipes: &[Pipe], row: Option<u64>| -> Result<RecordedCmd> {
@@ -2135,25 +2432,90 @@ impl Qwen35Gpu {
             gpu.record_items(&items)
         };
         let record = |steps: &[Q35Step], pipes: &[Pipe]| record_with_hidden(steps, pipes, None);
+        let record_bridges = |steps: &[Q35Step], splits: &[Q35MoeSplit], pipes: &[Pipe]| -> Result<Vec<RecordedCmd>> {
+            let mut cmds = Vec::with_capacity(splits.len() + 1);
+            let mut prev = 0usize;
+            for sp in splits {
+                cmds.push(record(&steps[prev..sp.split_at], pipes)?);
+                prev = sp.split_at;
+            }
+            cmds.push(record(&steps[prev..], pipes)?);
+            Ok(cmds)
+        };
 
-        let (mut steps_m1, trunk_len) = build_trunk_steps(&mut pipes, 1)?;
-        let cmd_m1 = record(&steps_m1, &pipes)?;
+        let mut stream_bridges: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut stream_shexp_only: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut stream_hit_shexp: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut stream_miss_gate_up: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut stream_miss_down_and_next: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut stream_miss_and_next: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut insert_split_cmds = |m_key: usize,
+                                     steps: &[Q35Step],
+                                     splits: &[Q35MoeSplit],
+                                     pipes: &[Pipe]|
+         -> Result<()> {
+            stream_bridges.insert(m_key, record_bridges(steps, splits, pipes)?);
+            let mut sh_vec = Vec::with_capacity(splits.len());
+            let mut hit_vec = Vec::with_capacity(splits.len());
+            let mut gu_vec = Vec::with_capacity(splits.len());
+            let mut dn_next_vec = Vec::with_capacity(splits.len());
+            let mut miss_vec = Vec::with_capacity(splits.len());
+            for (idx, sp) in splits.iter().enumerate() {
+                let next_sp = splits.get(idx + 1).map_or(steps.len(), |n| n.split_at);
+                sh_vec.push(record(&steps[sp.split_at..sp.routed_start], pipes)?);
+                hit_vec.push(record(&steps[sp.split_at..sp.combine_start], pipes)?);
+                gu_vec.push(record(&steps[sp.routed_start..sp.down_start], pipes)?);
+                dn_next_vec.push(record(&steps[sp.down_start..next_sp], pipes)?);
+                miss_vec.push(record(&steps[sp.routed_start..next_sp], pipes)?);
+            }
+            stream_shexp_only.insert(m_key, sh_vec);
+            stream_hit_shexp.insert(m_key, hit_vec);
+            stream_miss_gate_up.insert(m_key, gu_vec);
+            stream_miss_down_and_next.insert(m_key, dn_next_vec);
+            stream_miss_and_next.insert(m_key, miss_vec);
+            Ok(())
+        };
+
+        let (mut steps_m1, trunk_len, splits_m1) = build_trunk_steps(&mut pipes, 1)?;
+        if is_moe_streaming {
+            insert_split_cmds(1, &steps_m1, &splits_m1, &pipes)?;
+        }
+        let cmd_m1 = if is_moe_streaming {
+            record(&steps_m1[..1], &pipes)?
+        } else {
+            record(&steps_m1, &pipes)?
+        };
 
         let cmd_m2 = if has_mtp || replay_ssm {
-            let (steps_m2, _) = build_trunk_steps(&mut pipes, 2)?;
+            let (steps_m2, _, splits_m2) = build_trunk_steps(&mut pipes, 2)?;
+            if is_moe_streaming {
+                insert_split_cmds(2, &steps_m2, &splits_m2, &pipes)?;
+            }
             // Both acceptance paths consume row zero next (draft or KV catch-up).
             Some(record_with_hidden(&steps_m2, &pipes, if has_mtp { Some(0) } else { None })?)
         } else {
             None
         };
         let cmd_m4 = if replay_ssm && m_cap >= 4 {
-            let (steps_m4, _) = build_trunk_steps(&mut pipes, 4)?;
+            let (steps_m4, _, splits_m4) = build_trunk_steps(&mut pipes, 4)?;
+            if is_moe_streaming {
+                insert_split_cmds(4, &steps_m4, &splits_m4, &pipes)?;
+            }
             Some(record(&steps_m4, &pipes)?)
         } else {
             None
         };
         let cmd_m8 = if replay_ssm && m_cap >= 8 {
-            let (steps_m8, _) = build_trunk_steps(&mut pipes, 8)?;
+            let (steps_m8, _, splits_m8) = build_trunk_steps(&mut pipes, 8)?;
+            if is_moe_streaming {
+                insert_split_cmds(8, &steps_m8, &splits_m8, &pipes)?;
+            }
             Some(record(&steps_m8, &pipes)?)
         } else {
             None
@@ -2270,7 +2632,7 @@ impl Qwen35Gpu {
                 Q35Step(pfl, pcb, (vocab as u32).div_ceil(4), 1, true),
             ];
             let head = record(&st, &pipes)?;
-            if direct_sample {
+            if direct_sample && !is_moe_streaming {
                 // Sampling needs all logits. Avoid reading the high planes of
                 // the vocabulary twice (screened argmax followed by FULL).
                 steps_m1.truncate(trunk_len);
@@ -2279,7 +2641,7 @@ impl Qwen35Gpu {
             }
             Some(head)
         } else {
-            if direct_sample {
+            if direct_sample && !is_moe_streaming {
                 // Ordinary heads write logits in the first GEMV after norm.
                 cmd_sample = Some(record(&steps_m1[..=trunk_len], &pipes)?);
             }
@@ -2381,7 +2743,7 @@ impl Qwen35Gpu {
 
             let p_pn = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_RMS_NORM_Q, 1, &keep[i_mtp_h], &keep[m.i_post_norm], &keep[i_cur], &keep[i_cur_q8], &keep[i_cur_sa], &keep[i_sub])?);
             st.push(Q35Step(p_pn, q4_op_push(Q4_OP_RMS_NORM_Q, e as u32, 1, 0, 0, 0, eps, 0.0), 1, 1, true));
-            append_ffn_dec(&mut st, &mut pipes, 1, &m.ffn, i_mtp_h)?;
+            append_ffn_dec(&mut st, &mut pipes, 1, None, &m.ffn, None, i_mtp_h)?;
 
             let p_sn = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_RMS_NORM_Q, 1, &keep[i_mtp_h], &keep[m.i_shared_head_norm], &keep[i_cur], &keep[i_cur_q8], &keep[i_cur_sa], &keep[i_sub])?);
             st.push(Q35Step(p_sn, q4_op_push(Q4_OP_RMS_NORM_Q, e as u32, u32::from(!is_moe), 0, 0, 0, eps, 0.0), 1, 1, true));
@@ -2411,7 +2773,7 @@ impl Qwen35Gpu {
             1024
         };
         let prefill = if Self::supports_prefill(gpu) && hd == 256 && ds == 128 {
-            Some(Qwen35Prefill::new(
+            let mut pf = Qwen35Prefill::new(
                 cfg,
                 gpu,
                 &keep,
@@ -2431,7 +2793,12 @@ impl Qwen35Gpu {
                 ctx,
                 kv_q8,
                 pf_cap,
-            )?)
+            )?;
+            if is_moe_streaming {
+                // Zero-MoE-read `0.3 ms` GDN recurrence replay on partial `w <= 16` burst acceptance!
+                pf.enable_fast_replay(gpu)?;
+            }
+            Some(pf)
         } else {
             None
         };
@@ -2514,6 +2881,19 @@ impl Qwen35Gpu {
             emb_row_bytes,
             tok_hist: Vec::new(),
             mrope_delta: Cell::new(0),
+            moe_streamer,
+            stream_bridges,
+            stream_shexp_only,
+            stream_hit_shexp,
+            stream_miss_gate_up,
+            stream_miss_down_and_next,
+            stream_miss_and_next,
+            la_horizons,
+            i_exp_ids,
+            i_exp_rw,
+            i_exp_dedup,
+            i_la_ids,
+            i_la_rw,
         };
         this.reset_state(gpu)?;
         if !dflash {
@@ -2521,6 +2901,7 @@ impl Qwen35Gpu {
         }
         if cfg!(target_os = "macos")
             && !dflash
+            && this.moe_streamer.is_none()
             && !matches!(
                 std::env::var("LUNATIC_NO_WARMUP").ok().as_deref(),
                 Some("1" | "true")
@@ -2549,6 +2930,122 @@ impl Qwen35Gpu {
         self.dflash.is_some()
     }
 
+    pub fn moe_stream_stats(&self) -> Option<crate::moe_stream::MoeStreamStats> {
+        self.moe_streamer.as_ref().map(|s| s.stats())
+    }
+
+    pub fn flush_moe_profile(&mut self) -> Result<bool> {
+        match self.moe_streamer.as_mut() {
+            Some(s) => s.flush_profile(),
+            None => Ok(false),
+        }
+    }
+
+    fn submit_streamed_trunk(&mut self, gpu: &Gpu, m: usize) -> Result<f64> {
+        let streamer = self.moe_streamer.as_mut().context("not in MoE streaming mode")?;
+        let bridges = self
+            .stream_bridges
+            .get(&m)
+            .with_context(|| format!("missing Qwen35 MoE streaming bridge graph for m={m}"))?;
+        let n_layer = self.cfg.n_layer() as usize;
+        let k_exp = match self.cfg.ffn {
+            Qwen35Ffn::Moe { n_expert_used, .. } => n_expert_used as usize,
+            _ => 1,
+        };
+        let sh_only_m = self.stream_shexp_only.get(&m).context("missing stream_shexp_only")?;
+        let hit_sh_m = self.stream_hit_shexp.get(&m).context("missing stream_hit_shexp")?;
+        let miss_gu_m = self.stream_miss_gate_up.get(&m).context("missing stream_miss_gate_up")?;
+        let miss_dn_next_m = self
+            .stream_miss_down_and_next
+            .get(&m)
+            .context("missing stream_miss_down_and_next")?;
+        let miss_next_m = self.stream_miss_and_next.get(&m).context("missing stream_miss_and_next")?;
+        let mut secs = gpu.submit_recorded(&bridges[0])?;
+        for il in 0..n_layer {
+            let plan = if m == 1 {
+                streamer.prepare_decode_m1_pipelined(
+                    gpu,
+                    &self.keep,
+                    il,
+                    self.i_exp_ids,
+                    self.i_exp_rw,
+                    k_exp,
+                )?
+            } else {
+                streamer.prepare_verify_dedup_pipelined(
+                    gpu,
+                    &self.keep,
+                    il,
+                    self.i_exp_dedup,
+                    self.i_exp_ids,
+                    self.i_exp_rw,
+                    m,
+                    k_exp,
+                )?
+            };
+            let dst_ids_buf = if m == 1 { self.i_exp_ids } else { self.i_exp_dedup };
+            match plan {
+                crate::moe_stream::DecodeM1Plan::AllHit { pin_gen } => {
+                    if m == 1 {
+                        streamer.enqueue_deep_lookahead(
+                            gpu,
+                            &self.keep,
+                            il,
+                            self.la_horizons[il],
+                            self.i_la_ids,
+                            self.i_la_rw,
+                            k_exp,
+                            pin_gen,
+                        )?;
+                    }
+                    let tk = gpu.submit_recorded_async(&bridges[il + 1])?;
+                    secs += gpu.wait_cmd(tk)?;
+                }
+                crate::moe_stream::DecodeM1Plan::SplitHitMiss {
+                    class_idx,
+                    has_any_hit,
+                    miss_ids,
+                    pending_slots,
+                    pin_gen,
+                } => {
+                    // Stage A: GPU computes Shared Expert + all `SLOT_ALL_READY` Hit Experts
+                    // while SSD streams `pending_slots` (`w13 + up` prioritized ahead of `down`)!
+                    let hit_cmd = if has_any_hit { &hit_sh_m[il] } else { &sh_only_m[il] };
+                    let hit_tk = gpu.submit_recorded_async(hit_cmd)?;
+                    if m == 1 {
+                        streamer.enqueue_deep_lookahead(
+                            gpu,
+                            &self.keep,
+                            il,
+                            self.la_horizons[il],
+                            self.i_la_ids,
+                            self.i_la_rw,
+                            k_exp,
+                            pin_gen,
+                        )?;
+                    }
+                    secs += gpu.wait_cmd(hit_tk)?;
+                    let all_ready = streamer.wait_slots_gate_up_ready(class_idx, &pending_slots)?;
+                    gpu.write_buf_at(&self.keep[dst_ids_buf], 0, bytemuck::cast_slice(&miss_ids))?;
+
+                    if all_ready {
+                        let next_tk = gpu.submit_recorded_async(&miss_next_m[il])?;
+                        secs += gpu.wait_cmd(next_tk)?;
+                    } else {
+                        // Stage B1: `gate + up` are in memory while `down` is STILL streaming from SSD!
+                        // Launch `w_gate_exps + w_up_exps + SwiGLU` on GPU in parallel with `down` SSD I/O!
+                        let gu_tk = gpu.submit_recorded_async(&miss_gu_m[il])?;
+                        secs += gpu.wait_cmd(gu_tk)?;
+                        streamer.wait_slots_all_ready(class_idx, &pending_slots)?;
+                        let dn_tk = gpu.submit_recorded_async(&miss_dn_next_m[il])?;
+                        secs += gpu.wait_cmd(dn_tk)?;
+                    }
+                }
+            }
+        }
+        Ok(secs)
+    }
+
     pub fn load_dflash(&mut self, gpu: &Gpu, g: &Gguf, sc: &Sidecar, path: &std::path::Path) -> Result<()> {
         anyhow::ensure!(
             (cfg!(target_os = "macos") || (use_qsa_wave32(gpu) && !self.cfg.is_moe()))
@@ -2572,6 +3069,7 @@ impl Qwen35Gpu {
         self.dflash = Some(WaveDraft { runner, plain_us: 0.0, injected: Vec::new(), _sc: dsc });
         gpu.ensure_imports_resident("Qwen35Gpu + DFlash")?;
         if cfg!(target_os = "macos")
+            && self.moe_streamer.is_none()
             && !matches!(
                 std::env::var("LUNATIC_NO_WARMUP").ok().as_deref(),
                 Some("1" | "true")
@@ -2743,6 +3241,7 @@ impl Qwen35Gpu {
 
             // 0. Check high-confidence `ShadowBurstDrafter` BEFORE running `DFlash` (`0.00 ms` draft cost, escalates to `W = 64`!)
             let can_wide = cfg!(target_os = "macos")
+                && self.moe_streamer.is_none()
                 && wide_strikes < 3
                 && burst_full_streak >= 2
                 && max_d_cap >= 63
@@ -3464,7 +3963,37 @@ impl Qwen35Gpu {
 
     fn embed_token(&self, tok: u32, out: &mut [f32]) {
         let off = tok as usize * self.emb_row_bytes;
-        dequant_row(self.emb_canon, &self.emb_bytes[off..off + self.emb_row_bytes], out);
+        let eb = self.emb_bytes.as_bytes();
+        dequant_row(self.emb_canon, &eb[off..off + self.emb_row_bytes], out);
+    }
+
+    fn embed_tokens_into_buf(&self, gpu: &Gpu, dst_buf: &Buf, tokens: &[u32]) -> Result<()> {
+        let e = self.cfg.n_embd as usize;
+        let eb = self.emb_bytes.as_bytes();
+        let (canon, rb) = (self.emb_canon, self.emb_row_bytes);
+        let byte_len = tokens.len() * e * std::mem::size_of::<f32>();
+        gpu.write_buf_with(dst_buf, 0, byte_len, |dst_bytes| {
+            let dst_f32: &mut [f32] = bytemuck::cast_slice_mut(dst_bytes);
+            if tokens.len() >= 128 {
+                let n_workers = 4usize.min(tokens.len().div_ceil(64)).max(1);
+                let rows_per = tokens.len().div_ceil(n_workers);
+                std::thread::scope(|s| {
+                    for (tok_ch, out_ch) in tokens.chunks(rows_per).zip(dst_f32.chunks_mut(rows_per * e)) {
+                        s.spawn(move || {
+                            for (mi, &tok) in tok_ch.iter().enumerate() {
+                                let off = tok as usize * rb;
+                                dequant_row(canon, &eb[off..off + rb], &mut out_ch[mi * e..(mi + 1) * e]);
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (mi, &tok) in tokens.iter().enumerate() {
+                    let off = tok as usize * rb;
+                    dequant_row(canon, &eb[off..off + rb], &mut dst_f32[mi * e..(mi + 1) * e]);
+                }
+            }
+        })
     }
 
     fn write_inputs_m(&self, gpu: &Gpu, tokens: &[u32], pos0: u32) -> Result<()> {
@@ -3472,12 +4001,7 @@ impl Qwen35Gpu {
     }
 
     fn write_inputs_m_flags(&self, gpu: &Gpu, tokens: &[u32], pos0: u32, rmode: u32) -> Result<()> {
-        let e = self.cfg.n_embd as usize;
-        let mut h_in = vec![0.0f32; tokens.len() * e];
-        for (mi, &tok) in tokens.iter().enumerate() {
-            self.embed_token(tok, &mut h_in[mi * e..(mi + 1) * e]);
-        }
-        gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&h_in))?;
+        self.embed_tokens_into_buf(gpu, &self.keep[self.i_h], tokens)?;
         let delta = self.mrope_delta.get();
         let frame = if delta != 0 {
             let rpos = (pos0 as i32 - delta).max(0) as u32;
@@ -3490,6 +4014,9 @@ impl Qwen35Gpu {
     }
 
     fn commit_ssm_state(&mut self, gpu: &Gpu, n_kept: usize) -> Result<()> {
+        if let Some(ref mut streamer) = self.moe_streamer {
+            streamer.commit_verified_tokens(n_kept);
+        }
         if self.replay_ssm {
             let rmode = 0x5000_0000u32 | (n_kept as u32);
             let frame = [0u32, self.live_slot as u32, self.n_state_slots as u32, 0u32, 0u32, 0u32, rmode, 0u32];
@@ -3506,7 +4033,11 @@ impl Qwen35Gpu {
             bail!("pos {pos} exceeds ctx {}", self.ctx);
         }
         self.write_inputs_m(gpu, &[tok], pos)?;
-        let secs = gpu.submit_recorded(&self.cmd_m1)?;
+        let secs = if self.moe_streamer.is_some() {
+            self.submit_streamed_trunk(gpu, 1)?
+        } else {
+            gpu.submit_recorded(&self.cmd_m1)?
+        };
         let mut out_tok = [0u32; 1];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut out_tok))?;
         self.commit_token(tok, pos);
@@ -3606,19 +4137,20 @@ impl Qwen35Gpu {
             }
             let chunk_n = chunk_end - off;
             let slice = &tokens[off..chunk_end];
-            let mut embs = vec![0.0f32; chunk_n * e];
-            for (mi, &tok) in slice.iter().enumerate() {
-                self.embed_token(tok, &mut embs[mi * e..(mi + 1) * e]);
-            }
             {
                 let pf = self.prefill.as_ref().unwrap();
-                gpu.write_buf(pf.buf(pf.i_pf_h), bytemuck::cast_slice(&embs))?;
+                self.embed_tokens_into_buf(gpu, pf.buf(pf.i_pf_h), slice)?;
                 if with_mtp && self.has_mtp {
-                    gpu.write_buf(pf.buf(pf.i_pf_tok_emb), bytemuck::cast_slice(&embs))?;
+                    let byte_len = chunk_n * e * std::mem::size_of::<f32>();
+                    let src_h = pf.buf(pf.i_pf_h);
+                    let dst_tok = pf.buf(pf.i_pf_tok_emb);
+                    gpu.write_buf_with(dst_tok, 0, byte_len, |dst| {
+                        gpu.read_buf_at(src_h, 0, dst).expect("copy pf_h -> pf_tok_emb");
+                    })?;
                 }
                 let frame = [pos as u32, self.live_slot as u32, self.n_state_slots as u32, chunk_n as u32, 0, 0, 0, 0];
                 gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame))?;
-                total_secs += pf.run_chunk(gpu, pos, chunk_n, with_mtp && self.has_mtp)?;
+                total_secs += pf.run_chunk_stream(gpu, &self.keep, self.moe_streamer.as_mut(), pos, chunk_n, with_mtp && self.has_mtp)?;
             }
             self.tok_hist.extend_from_slice(slice);
             self.record_kv_written(pos, slice, with_mtp && self.has_mtp);
@@ -3857,7 +4389,7 @@ impl Qwen35Gpu {
                 let pf = self.prefill.as_ref().unwrap();
                 gpu.write_buf(pf.buf(pf.i_pf_h), bytemuck::cast_slice(&embs))?;
                 gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame_buf))?;
-                let _ = pf.run_chunk_segmented(gpu, pos0, sub_n, q_sub, sub_max_len)?;
+                let _ = pf.run_chunk_segmented_stream(gpu, &self.keep, self.moe_streamer.as_mut(), pos0, sub_n, q_sub, sub_max_len)?;
             }
 
             let e_bytes = (e * 4) as u64;
@@ -3930,11 +4462,11 @@ impl Qwen35Gpu {
         Ok(())
     }
 
-    fn run_pf_slice(&self, gpu: &Gpu, toks: &[u32], pos: u32, with_mtp: bool) -> Result<()> {
+    fn run_pf_slice(&mut self, gpu: &Gpu, toks: &[u32], pos: u32, with_mtp: bool) -> Result<()> {
         self.run_pf_rows(gpu, toks, pos, with_mtp, None)
     }
 
-    fn run_pf_rows(&self, gpu: &Gpu, toks: &[u32], pos: u32, with_mtp: bool, tree: Option<WaveTree>) -> Result<()> {
+    fn run_pf_rows(&mut self, gpu: &Gpu, toks: &[u32], pos: u32, with_mtp: bool, tree: Option<WaveTree>) -> Result<()> {
         let e = self.cfg.n_embd as usize;
         let w = toks.len();
         let mut embs = vec![0.0f32; w * e];
@@ -3955,7 +4487,7 @@ impl Qwen35Gpu {
             frame[4] = 3;
         }
         gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame))?;
-        let _ = pf.run_chunk(gpu, pos as usize, w, with_mtp && self.has_mtp)?;
+        let _ = pf.run_chunk_stream(gpu, &self.keep, self.moe_streamer.as_mut(), pos as usize, w, with_mtp && self.has_mtp)?;
         Ok(())
     }
 
@@ -3993,12 +4525,16 @@ impl Qwen35Gpu {
             }
             let rmode = 0x2000_0000u32 | (w as u32);
             self.write_inputs_m_flags(gpu, &padded, pos, rmode)?;
-            let cmd = match b_m {
-                2 => self.cmd_m2.as_ref().unwrap(),
-                4 => self.cmd_m4.as_ref().unwrap(),
-                _ => self.cmd_m8.as_ref().unwrap(),
-            };
-            let _ = gpu.submit_recorded(cmd)?;
+            if self.moe_streamer.is_some() {
+                let _ = self.submit_streamed_trunk(gpu, b_m)?;
+            } else {
+                let cmd = match b_m {
+                    2 => self.cmd_m2.as_ref().unwrap(),
+                    4 => self.cmd_m4.as_ref().unwrap(),
+                    _ => self.cmd_m8.as_ref().unwrap(),
+                };
+                let _ = gpu.submit_recorded(cmd)?;
+            }
 
             let mut am_all = [0u32; 8];
             if sampler.is_none() {
@@ -4144,7 +4680,7 @@ impl Qwen35Gpu {
         } else if commit_n < w {
             // Only the accepted prefix may advance recurrent state.
             self.restore_ver_state(gpu, with_mtp)?;
-            if self.dflash.is_some() && !with_mtp && w <= 16 {
+            if self.prefill.as_ref().is_some_and(|p| p.has_fast_replay()) && !with_mtp && w <= 16 {
                 let start = std::env::var_os("LUNATIC_SPEC_PROFILE").map(|_| std::time::Instant::now());
                 self.prefill.as_ref().unwrap().replay_accepted(gpu, pos, self.live_slot, self.n_state_slots, commit_n)?;
                 if let Some(start) = start {
@@ -4244,11 +4780,18 @@ impl Qwen35Gpu {
                 let rem_ctx = (self.ctx - pos) as usize;
                 let max_d_cap = rem_new.saturating_sub(1).min(rem_ctx.saturating_sub(1));
                 let can_wide = cfg!(target_os = "macos")
+                    && self.moe_streamer.is_none()
                     && wide_strikes < 3
                     && burst_full_streak >= 2
                     && max_d_cap >= 63
                     && pf_chunk_cap >= 64;
-                let narrow_lim = if self.replay_ssm { 7 } else { 15 };
+                let narrow_lim = if let Some(ref st) = self.moe_streamer {
+                    if st.model_residency_ratio() < 0.68 { 7 } else { 15 }
+                } else if self.replay_ssm {
+                    7
+                } else {
+                    15
+                };
                 let max_d = if can_wide { 63 } else { max_d_cap.min(narrow_lim) };
                 let prop = if max_d >= 2 {
                     drafter.propose(next_tok, max_d).filter(|bp| {
@@ -4422,11 +4965,18 @@ impl Qwen35Gpu {
                 let rem_ctx = (self.ctx - pos) as usize;
                 let max_d_cap = rem_new.saturating_sub(1).min(rem_ctx.saturating_sub(1));
                 let can_wide = cfg!(target_os = "macos")
+                    && self.moe_streamer.is_none()
                     && wide_strikes < 3
                     && burst_full_streak >= 2
                     && max_d_cap >= 63
                     && pf_chunk_cap >= 64;
-                let narrow_lim = if self.replay_ssm { 7 } else { 15 };
+                let narrow_lim = if let Some(ref st) = self.moe_streamer {
+                    if st.model_residency_ratio() < 0.68 { 7 } else { 15 }
+                } else if self.replay_ssm {
+                    7
+                } else {
+                    15
+                };
                 let max_d = if can_wide { 63 } else { max_d_cap.min(narrow_lim) };
                 let prop = if max_d >= 3 {
                     dr.propose(next_tok, max_d).filter(|bp| {
@@ -4496,7 +5046,11 @@ impl Qwen35Gpu {
             let rem_new = max_new - emitted;
             let rmode_m2 = if self.replay_ssm { 0x2000_0000u32 | 2 } else { 0 };
             self.write_inputs_m_flags(gpu, &[next_tok, draft_tok], pos, rmode_m2)?;
-            let _ = gpu.submit_recorded(self.cmd_m2.as_ref().unwrap())?;
+            if self.moe_streamer.is_some() {
+                let _ = self.submit_streamed_trunk(gpu, 2)?;
+            } else {
+                let _ = gpu.submit_recorded(self.cmd_m2.as_ref().unwrap())?;
+            }
             let mut ver = [0u32; 2];
             gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut ver))?;
 
@@ -4618,7 +5172,7 @@ impl Qwen35Gpu {
                 let pf = self.prefill.as_ref().unwrap();
                 gpu.write_buf(pf.buf(pf.i_pf_h), bytemuck::cast_slice(&all_embs[pos * e..(pos + chunk_n) * e]))?;
                 gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame))?;
-                let _ = pf.run_chunk(gpu, pos, chunk_n, false)?;
+                let _ = pf.run_chunk_stream(gpu, &self.keep, self.moe_streamer.as_mut(), pos, chunk_n, false)?;
             }
             pos += chunk_n;
         }

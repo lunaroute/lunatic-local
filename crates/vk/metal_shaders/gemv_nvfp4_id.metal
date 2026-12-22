@@ -13,10 +13,22 @@ using namespace metal;
 #ifndef SPEC_2
 #define SPEC_2 0u
 #endif
+#ifndef SPEC_5
+#define SPEC_5 0u
+#endif
+#ifndef SPEC_6
+#define SPEC_6 0u
+#endif
+#ifndef SPEC_7
+#define SPEC_7 0u
+#endif
 
 constexpr constant uint M = SPEC_0;
 // SPEC_1 (legacy use_swar) is accepted for pipeline compatibility and ignored.
 constexpr constant uint TWO_ROWS = SPEC_2;
+constexpr constant uint EXP_C_BYTES = SPEC_5;
+constexpr constant uint EXP_P_BYTES = SPEC_6;
+constexpr constant uint PINNED_PARAMS = SPEC_7;
 
 struct Pc {
     uint n_rows;
@@ -131,6 +143,20 @@ kernel void main0(
             bool has1 = row1 < pc.n_rows;
             uint slot = tgid.y;
             uint eid = ids[slot];
+            uint logical_eid = eid;
+            if (EXP_C_BYTES != 0u) {
+                if (eid == 0xFFFFFFFFu) { return; }
+                uint slot_id  = (PINNED_PARAMS != 0u) ? (eid & 0xFFFFu) : eid;
+                uint param_id = (PINNED_PARAMS != 0u) ? (eid >> 16u)    : eid;
+                logical_eid = param_id;
+                codes2 = reinterpret_cast<device const uint2*>(
+                    reinterpret_cast<device const uchar*>(codes2) + ulong(slot_id) * ulong(EXP_C_BYTES)
+                );
+                params = reinterpret_cast<device const uint*>(
+                    reinterpret_cast<device const uchar*>(params) + ulong(param_id) * ulong(EXP_P_BYTES)
+                );
+                eid = 0u;
+            }
             uint tr0 = eid * pc.n_rows + row0;
             uint tr1 = has1 ? (tr0 + 1u) : tr0;
             uint cb0 = tr0 * pc.n_blocks64 * 4u;
@@ -164,8 +190,8 @@ kernel void main0(
             acc1 = simd_sum(acc1);
             if (lane == 0u) {
                 // Match the single-row / M>1 rounding order: (acc * ws) * rw, not acc * (ws * rw).
-                float y0 = acc0 * ws[eid];
-                float y1 = acc1 * ws[eid];
+                float y0 = acc0 * ws[logical_eid];
+                float y1 = acc1 * ws[logical_eid];
                 if ((pc.apply_rw & 0xFFu) != 0u) {
                     float rwv = rw[slot];
                     y0 *= rwv;
@@ -181,6 +207,20 @@ kernel void main0(
         if (row >= pc.n_rows) { return; }
         uint slot = tgid.y;
         uint eid = ids[slot];
+        uint logical_eid = eid;
+        if (EXP_C_BYTES != 0u) {
+            if (eid == 0xFFFFFFFFu) { return; }
+            uint slot_id  = (PINNED_PARAMS != 0u) ? (eid & 0xFFFFu) : eid;
+            uint param_id = (PINNED_PARAMS != 0u) ? (eid >> 16u)    : eid;
+            logical_eid = param_id;
+            codes2 = reinterpret_cast<device const uint2*>(
+                reinterpret_cast<device const uchar*>(codes2) + ulong(slot_id) * ulong(EXP_C_BYTES)
+            );
+            params = reinterpret_cast<device const uint*>(
+                reinterpret_cast<device const uchar*>(params) + ulong(param_id) * ulong(EXP_P_BYTES)
+            );
+            eid = 0u;
+        }
         uint total_row = eid * pc.n_rows + row;
         uint cbase = total_row * pc.n_blocks64 * 4u;
         uint pbase = total_row * pc.n_blocks64;
@@ -203,7 +243,7 @@ kernel void main0(
         }
         acc = simd_sum(acc);
         if (lane == 0u) {
-            float y = acc * ws[eid];
+            float y = acc * ws[logical_eid];
             if ((pc.apply_rw & 0xFFu) != 0u) { y *= rw[slot]; }
             outv[slot * pc.n_rows + row] = y;
         }
@@ -216,6 +256,20 @@ kernel void main0(
     if (TWO_ROWS != 0u) {
         uint ubase2 = 1u + tgid.y * (2u + M);
         uint eid2 = ids[ubase2];
+        uint logical_eid2 = eid2;
+        if (EXP_C_BYTES != 0u) {
+            if (eid2 == 0xFFFFFFFFu) { return; }
+            uint slot_id  = (PINNED_PARAMS != 0u) ? (eid2 & 0xFFFFu) : eid2;
+            uint param_id = (PINNED_PARAMS != 0u) ? (eid2 >> 16u)    : eid2;
+            logical_eid2 = param_id;
+            codes2 = reinterpret_cast<device const uint2*>(
+                reinterpret_cast<device const uchar*>(codes2) + ulong(slot_id) * ulong(EXP_C_BYTES)
+            );
+            params = reinterpret_cast<device const uint*>(
+                reinterpret_cast<device const uchar*>(params) + ulong(param_id) * ulong(EXP_P_BYTES)
+            );
+            eid2 = 0u;
+        }
         uint cnt2 = ids[ubase2 + 1u];
         uint slots2[8];
         uint act_idx2[8];
@@ -299,7 +353,7 @@ kernel void main0(
             }
         }
 
-        float wscale2 = ws[eid2];
+        float wscale2 = ws[logical_eid2];
         #pragma unroll
         for (uint m = 0u; m < M; ++m) {
             if (m < cnt2) {
@@ -320,6 +374,20 @@ kernel void main0(
 
     uint ubase = 1u + tgid.y * (2u + M);
     uint eid = ids[ubase];
+    uint logical_eid = eid;
+    if (EXP_C_BYTES != 0u) {
+        if (eid == 0xFFFFFFFFu) { return; }
+        uint slot_id  = (PINNED_PARAMS != 0u) ? (eid & 0xFFFFu) : eid;
+        uint param_id = (PINNED_PARAMS != 0u) ? (eid >> 16u)    : eid;
+        logical_eid = param_id;
+        codes2 = reinterpret_cast<device const uint2*>(
+            reinterpret_cast<device const uchar*>(codes2) + ulong(slot_id) * ulong(EXP_C_BYTES)
+        );
+        params = reinterpret_cast<device const uint*>(
+            reinterpret_cast<device const uchar*>(params) + ulong(param_id) * ulong(EXP_P_BYTES)
+        );
+        eid = 0u;
+    }
     uint cnt = ids[ubase + 1u];
     uint slots[8];
     uint act_idx[8];
@@ -385,7 +453,7 @@ kernel void main0(
         }
     }
 
-    float wscale = ws[eid];
+    float wscale = ws[logical_eid];
     #pragma unroll
     for (uint m = 0u; m < M; ++m) {
         if (m < cnt) {

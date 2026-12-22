@@ -35,14 +35,19 @@ impl Drop for RecordedCmd {
 pub struct Buf {
     pub buffer: vk::Buffer,
     pub mem: vk::DeviceMemory,
+    pub byte_offset: u64,
     pub size: u64,
     pub ptr: *mut u8,
     pub host_visible: bool,
+    pub owns_memory: bool,
     pub(crate) device: ash::Device,
 }
 
 impl Drop for Buf {
     fn drop(&mut self) {
+        if !self.owns_memory {
+            return;
+        }
         unsafe {
             if self.host_visible && !self.ptr.is_null() {
                 let _ = self.device.unmap_memory(self.mem);
@@ -108,8 +113,40 @@ impl Gpu {
             } else {
                 std::ptr::null_mut()
             };
-            Ok(Buf { buffer, mem, size, ptr, host_visible, device: self.device.clone() })
+            Ok(Buf {
+                buffer,
+                mem,
+                byte_offset: 0,
+                size,
+                ptr,
+                host_visible,
+                owns_memory: true,
+                device: self.device.clone(),
+            })
         }
+    }
+
+    /// Create a zero-copy byte-offset subview into an existing Vulkan `Buf` (`offset` must satisfy
+    /// `minStorageBufferOffsetAlignment`, which 256-byte bundle sub-offsets satisfy on all GPUs).
+    pub fn subview(&self, parent: &Buf, offset: u64, size: u64) -> Result<Buf> {
+        if offset.saturating_add(size) > parent.size {
+            anyhow::bail!("Vulkan subview(off={offset}, size={size}) exceeds parent size {}", parent.size);
+        }
+        let ptr = if parent.host_visible && !parent.ptr.is_null() {
+            unsafe { parent.ptr.add(offset as usize) }
+        } else {
+            std::ptr::null_mut()
+        };
+        Ok(Buf {
+            buffer: parent.buffer,
+            mem: parent.mem,
+            byte_offset: parent.byte_offset + offset,
+            size,
+            ptr,
+            host_visible: parent.host_visible,
+            owns_memory: false,
+            device: parent.device.clone(),
+        })
     }
 
     unsafe fn alloc_raw(&self, size: u64, readback: bool) -> Result<(vk::Buffer, vk::DeviceMemory, bool)> {
@@ -189,6 +226,33 @@ impl Gpu {
         }
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr.add(off as usize), data.len()) };
         Ok(())
+    }
+
+    /// Populate `[off .. off + len)` directly in host-visible GPU memory without an intermediate `Vec`.
+    pub fn write_buf_with<F: FnOnce(&mut [u8])>(&self, buf: &Buf, off: u64, len: usize, f: F) -> Result<()> {
+        self.try_write_buf_with(buf, off, len, |dst| {
+            f(dst);
+            Ok(())
+        })
+    }
+
+    /// Fallible variant of [`Self::write_buf_with`] for direct zero-copy gathers into host-visible memory.
+    pub fn try_write_buf_with<F: FnOnce(&mut [u8]) -> Result<()>>(
+        &self,
+        buf: &Buf,
+        off: u64,
+        len: usize,
+        f: F,
+    ) -> Result<()> {
+        assert!(off + len as u64 <= buf.size);
+        if !buf.host_visible {
+            anyhow::bail!("staging upload not implemented; buffer is not host visible");
+        }
+        if len == 0 {
+            return f(&mut []);
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(buf.ptr.add(off as usize), len) };
+        f(dst)
     }
 
     pub fn read_buf(&self, buf: &Buf, out: &mut [u8]) -> Result<()> {
@@ -347,7 +411,12 @@ impl Gpu {
 
             let infos: Vec<vk::DescriptorBufferInfo> = bufs
                 .iter()
-                .map(|b| vk::DescriptorBufferInfo::default().buffer(b.buffer).offset(0).range(vk::WHOLE_SIZE))
+                .map(|b| {
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(b.buffer)
+                        .offset(b.byte_offset)
+                        .range(b.size)
+                })
                 .collect();
             let writes: Vec<vk::WriteDescriptorSet> = (0..bufs.len() as u32)
                 .map(|i| {
@@ -480,14 +549,14 @@ impl Gpu {
                         }
                         Item::Copy(src, src_off, dst, dst_off, size) => {
                             let region = vk::BufferCopy::default()
-                                .src_offset(*src_off)
-                                .dst_offset(*dst_off)
+                                .src_offset(src.byte_offset + *src_off)
+                                .dst_offset(dst.byte_offset + *dst_off)
                                 .size(*size);
                             self.device.cmd_copy_buffer(cmd, src.buffer, dst.buffer, &[region]);
                             cur_pipe = vk::Pipeline::null();
                         }
                         Item::Fill(dst, dst_off, size, data, _) => {
-                            self.device.cmd_fill_buffer(cmd, dst.buffer, *dst_off, *size, *data);
+                            self.device.cmd_fill_buffer(cmd, dst.buffer, dst.byte_offset + *dst_off, *size, *data);
                             cur_pipe = vk::Pipeline::null();
                         }
                     }
@@ -647,12 +716,15 @@ impl Gpu {
                         self.device.cmd_dispatch(cmd, *gx, *gy, *gz);
                     }
                     Item::Copy(src, src_off, dst, dst_off, size) => {
-                        let region = vk::BufferCopy::default().src_offset(*src_off).dst_offset(*dst_off).size(*size);
+                        let region = vk::BufferCopy::default()
+                            .src_offset(src.byte_offset + *src_off)
+                            .dst_offset(dst.byte_offset + *dst_off)
+                            .size(*size);
                         self.device.cmd_copy_buffer(cmd, src.buffer, dst.buffer, &[region]);
                         cur_pipe = vk::Pipeline::null();
                     }
                     Item::Fill(dst, dst_off, size, data, _) => {
-                        self.device.cmd_fill_buffer(cmd, dst.buffer, *dst_off, *size, *data);
+                        self.device.cmd_fill_buffer(cmd, dst.buffer, dst.byte_offset + *dst_off, *size, *data);
                         cur_pipe = vk::Pipeline::null();
                     }
                 }
@@ -672,6 +744,20 @@ impl Gpu {
             self.device.queue_wait_idle(self.queue)?;
             Ok(start.elapsed().as_secs_f64())
         }
+    }
+
+    pub fn submit_recorded_async(&self, rec: &RecordedCmd) -> Result<crate::GpuCmdTicket> {
+        let _ = self.submit_recorded(rec)?;
+        Ok(crate::GpuCmdTicket(0))
+    }
+
+    pub fn run_items_async(&self, items: &[Item]) -> Result<crate::GpuCmdTicket> {
+        let _ = self.run_items(items, 1)?;
+        Ok(crate::GpuCmdTicket(0))
+    }
+
+    pub fn wait_cmd(&self, _ticket: crate::GpuCmdTicket) -> Result<f64> {
+        Ok(0.0)
     }
 
     pub fn run_many(&self, items: &[(&Pipe, &[u8], u32)], iters: u32) -> Result<f64> {

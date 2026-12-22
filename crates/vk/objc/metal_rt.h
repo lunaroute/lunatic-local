@@ -10,6 +10,13 @@ typedef struct LmtlDevice LmtlDevice;
 typedef struct LmtlBuf LmtlBuf;
 typedef struct LmtlPipeline LmtlPipeline;
 typedef struct LmtlRecorded LmtlRecorded;
+typedef struct LmtlIoFile LmtlIoFile;
+
+typedef struct {
+    uint64_t file_off;
+    uint64_t dst_off;
+    uint64_t byte_len;
+} LmtlIoReadOp;
 
 typedef struct {
     char name[128];
@@ -99,6 +106,14 @@ int lmtl_run_ops(
     char* err_out,
     size_t err_cap
 );
+int lmtl_run_ops_async(
+    LmtlDevice* dev,
+    const LmtlOp* ops,
+    size_t n_ops,
+    uint64_t* out_ticket,
+    char* err_out,
+    size_t err_cap
+);
 
 LmtlRecorded* lmtl_record_ops(
     LmtlDevice* dev,
@@ -115,7 +130,35 @@ int lmtl_submit_recorded(
     char* err_out,
     size_t err_cap
 );
+int lmtl_submit_recorded_async(
+    LmtlDevice* dev,
+    LmtlRecorded* rec,
+    uint64_t* out_ticket,
+    char* err_out,
+    size_t err_cap
+);
+int lmtl_wait_cmd(
+    LmtlDevice* dev,
+    uint64_t ticket,
+    double* out_secs,
+    char* err_out,
+    size_t err_cap
+);
 void lmtl_recorded_destroy(LmtlDevice* dev, LmtlRecorded* rec);
+
+LmtlIoFile* lmtl_io_open(LmtlDevice* dev, const char* path, char* err_out, size_t err_cap);
+int lmtl_io_submit(
+    LmtlIoFile* io,
+    LmtlBuf* dst_buf,
+    const LmtlIoReadOp* ops,
+    size_t n_ops,
+    uint64_t* out_ticket,
+    char* err_out,
+    size_t err_cap
+);
+int lmtl_io_is_ready(LmtlIoFile* io, uint64_t ticket);
+int lmtl_io_wait(LmtlIoFile* io, uint64_t ticket, char* err_out, size_t err_cap);
+void lmtl_io_destroy(LmtlIoFile* io);
 
 #ifdef __cplusplus
 }

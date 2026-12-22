@@ -29,12 +29,24 @@ using namespace metal;
 #ifndef SPEC_4
 #define SPEC_4 0u
 #endif
+#ifndef SPEC_5
+#define SPEC_5 0u
+#endif
+#ifndef SPEC_6
+#define SPEC_6 0u
+#endif
+#ifndef SPEC_7
+#define SPEC_7 0u
+#endif
 
 constexpr constant uint MODE    = SPEC_0;
 constexpr constant uint FMT     = SPEC_1;
 constexpr constant uint BN      = SPEC_2;
 constexpr constant uint OUT_F16 = SPEC_3;
 constexpr constant uint F16_ACC = SPEC_4;
+constexpr constant uint EXP_C_BYTES   = SPEC_5;
+constexpr constant uint EXP_P_BYTES   = SPEC_6;
+constexpr constant uint PINNED_PARAMS = SPEC_7;
 
 struct Pc {
     uint M;
@@ -594,6 +606,19 @@ kernel void main0(
 
     uint tb = 1u + tile_id * 3u;
     uint eid = ttab[tb];
+    uint logical_eid = eid;
+    if (EXP_C_BYTES != 0u) {
+        uint slot_id  = (PINNED_PARAMS != 0u) ? (eid & 0xFFFFu) : eid;
+        uint param_id = (PINNED_PARAMS != 0u) ? (eid >> 16u)    : eid;
+        logical_eid = param_id;
+        codes = reinterpret_cast<device const uint*>(
+            reinterpret_cast<device const uchar*>(codes) + ulong(slot_id) * ulong(EXP_C_BYTES)
+        );
+        params = reinterpret_cast<device const uint*>(
+            reinterpret_cast<device const uchar*>(params) + ulong(param_id) * ulong(EXP_P_BYTES)
+        );
+        eid = 0u;
+    }
     uint start_idx = ttab[tb + 1u];
     uint cnt = ttab[tb + 2u];
     uint cnt_pad8 = min(BN, (cnt + 7u) & ~7u);
@@ -671,7 +696,7 @@ kernel void main0(
         }
     }
     if (!sg_active) { return; }
-    float e_ws_nax = (FMT == 3u) ? ws[eid] : 1.0f;
+    float e_ws_nax = (FMT == 3u) ? ws[logical_eid] : 1.0f;
     device half*       oh_nax = reinterpret_cast<device half*>(out_raw);
     device ushort*     ob_nax = reinterpret_cast<device ushort*>(out_raw);
     device const half* ah_nax = reinterpret_cast<device const half*>(aux_raw);
@@ -754,7 +779,7 @@ kernel void main0(
     }
 
     if (!sg_active) { return; }
-    float e_ws = (FMT == 3u) ? ws[eid] : 1.0f;
+    float e_ws = (FMT == 3u) ? ws[logical_eid] : 1.0f;
     threadgroup float* sg_stg = reinterpret_cast<threadgroup float*>(sh_a) + sg * 64u;
     uint sub_col = lane >> 2u;
     uint sub_p2  = lane & 3u;

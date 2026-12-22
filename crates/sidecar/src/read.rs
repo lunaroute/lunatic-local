@@ -4,8 +4,8 @@
 //! cost 7-15 s of the startup budget. The SHA-256 in the header is forensic
 //! only (it lets a human confirm a sidecar matches a source after the fact).
 
-use crate::header::{Entry, SidecarHeader};
-use anyhow::{bail, Result};
+use crate::header::{Entry, ExpertBundleGroup, SidecarHeader};
+use anyhow::{bail, ensure, Result};
 use gguf::Gguf;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
@@ -32,6 +32,13 @@ fn os_page_mask() -> usize {
     !(align - 1)
 }
 
+/// Companion streaming sidecar path (`Foo.gguf` -> `Foo.moe.qsc`).
+pub fn moe_sidecar_path(model_path: &Path) -> PathBuf {
+    let mut os = model_path.with_extension("").into_os_string();
+    os.push(".moe.qsc");
+    PathBuf::from(os)
+}
+
 impl Sidecar {
     pub fn open(path: &Path) -> Result<Sidecar> {
         let f = File::open(path)
@@ -39,21 +46,6 @@ impl Sidecar {
         // Use MAP_SHARED read-only (`map_raw_read_only`) so macOS Metal `newBufferWithBytesNoCopy`
         // wires file-backed unified memory pages directly in-place without MAP_PRIVATE COW duplication.
         let mmap = memmap2::MmapOptions::new().map_raw_read_only(&f)?;
-        #[cfg(unix)]
-        if mmap.len() >= (64 << 20)
-            && !matches!(
-                std::env::var("LUNATIC_QSC_WILLNEED").ok().as_deref(),
-                Some("0" | "false")
-            )
-        {
-            unsafe {
-                let _ = libc::madvise(
-                    mmap.as_ptr() as *mut libc::c_void,
-                    mmap.len(),
-                    libc::MADV_WILLNEED,
-                );
-            }
-        }
         let bytes = unsafe { std::slice::from_raw_parts(mmap.as_ptr(), mmap.len()) };
         let header = SidecarHeader::from_bytes(bytes)?;
 
@@ -70,6 +62,87 @@ impl Sidecar {
                 bail!("sidecar truncated: {} params run past end of file", e.name);
             }
         }
+        for b in &header.bundles {
+            if !b.direct_gguf {
+                let group_end = b
+                    .file_off
+                    .checked_add((b.n_experts as u64).saturating_mul(b.bundle_stride))
+                    .unwrap_or(u64::MAX);
+                if group_end > len {
+                    bail!("sidecar truncated: blk.{} expert bundles run past end of file", b.layer_idx);
+                }
+            }
+            ensure!(
+                b.disk_order.len() == b.n_experts as usize,
+                "blk.{} disk_order len {} != n_experts {}",
+                b.layer_idx,
+                b.disk_order.len(),
+                b.n_experts
+            );
+            for &slot in &b.disk_order {
+                ensure!(
+                    (slot as u32) < b.n_experts,
+                    "blk.{} disk_order slot {} out of bounds {}",
+                    b.layer_idx,
+                    slot,
+                    b.n_experts
+                );
+            }
+            for s in 0..6 {
+                let sub_end = (b.sub_offs[s] as u64) + (b.sub_lens[s] as u64);
+                ensure!(
+                    sub_end <= b.bundle_stride,
+                    "blk.{} bundle sub[{s}] exceeds stride {}",
+                    b.layer_idx,
+                    b.bundle_stride
+                );
+            }
+            if !b.direct_gguf {
+                for k in 0..3 {
+                    if b.pinned_params_lens[k] > 0
+                        && b.pinned_params_offs[k].saturating_add(b.pinned_params_lens[k]) > len
+                    {
+                        bail!("sidecar truncated: blk.{} pinned params[{k}] past end of file", b.layer_idx);
+                    }
+                }
+            }
+        }
+
+        // Only `MADV_WILLNEED` the pinned trunk region! For `.moe.qsc` v2 streaming files,
+        // never page-fault the multi-tens-of-GB expert bundle region into OS page cache.
+        #[cfg(unix)]
+        if !matches!(
+            std::env::var("LUNATIC_QSC_WILLNEED").ok().as_deref(),
+            Some("0" | "false")
+        ) {
+            let willneed_end = header
+                .bundles
+                .iter()
+                .filter(|b| !b.direct_gguf)
+                .map(|b| b.file_off as usize)
+                .min()
+                .unwrap_or_else(|| mmap.len())
+                .min(mmap.len());
+            if willneed_end >= (64 << 20) {
+                unsafe {
+                    let _ = libc::madvise(
+                        mmap.as_ptr() as *mut libc::c_void,
+                        willneed_end,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+            }
+            if willneed_end < mmap.len() {
+                unsafe {
+                    let _ = libc::madvise(
+                        mmap.as_ptr().add(willneed_end) as *mut libc::c_void,
+                        mmap.len() - willneed_end,
+                        libc::MADV_RANDOM,
+                    );
+                }
+            }
+        }
+
         Ok(Sidecar {
             path: path.to_path_buf(),
             header,
@@ -107,6 +180,36 @@ impl Sidecar {
         self.header.tensors.iter().find(|e| e.name == name)
     }
 
+    pub fn bundles(&self) -> &[ExpertBundleGroup] {
+        &self.header.bundles
+    }
+
+    pub fn bundle_for_layer(&self, layer_idx: u32) -> Option<&ExpertBundleGroup> {
+        self.header.bundles.iter().find(|b| b.layer_idx == layer_idx)
+    }
+
+    /// Exact 16 KiB-aligned byte offset of `logical_eid` inside this `.moe.qsc` file.
+    pub fn expert_bundle_file_offset(&self, b: &ExpertBundleGroup, logical_eid: usize) -> u64 {
+        let disk_slot = b.disk_order[logical_eid] as u64;
+        b.file_off + disk_slot * b.bundle_stride
+    }
+
+    /// Slice of `bundle_stride` bytes for `logical_eid` (useful in tests & full-RAM zero-copy verification).
+    pub fn expert_bundle_bytes(&self, b: &ExpertBundleGroup, logical_eid: usize) -> &[u8] {
+        let off = self.expert_bundle_file_offset(b, logical_eid) as usize;
+        &self.raw_bytes()[off..off + b.bundle_stride as usize]
+    }
+
+    /// Full `[n_experts * rows]` pinned scale parameter stream for `proj_idx` (`0 = w13/gate`, `1 = up`, `2 = down`).
+    pub fn pinned_bundle_params(&self, b: &ExpertBundleGroup, proj_idx: usize) -> &[u8] {
+        let len = b.pinned_params_lens[proj_idx] as usize;
+        if len == 0 {
+            return &[];
+        }
+        let off = b.pinned_params_offs[proj_idx] as usize;
+        &self.raw_bytes()[off..off + len]
+    }
+
     pub fn codes(&self, e: &Entry) -> &[u8] {
         &self.raw_bytes()[e.codes_off as usize..(e.codes_off + e.codes_len) as usize]
     }
@@ -125,7 +228,9 @@ impl Sidecar {
         }
         let mask = os_page_mask();
         let drop_range = |off: u64, len: u64| {
-            if len == 0 { return; }
+            if len == 0 {
+                return;
+            }
             let start = (off as usize) & mask;
             let end = ((off + len) as usize).min(self.mmap.len());
             if end > start {

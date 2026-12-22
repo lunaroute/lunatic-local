@@ -170,6 +170,7 @@ pub enum FitStatus {
     Recommended,
     Fits,
     Tight,
+    StreamingMoe,
     TooLarge,
 }
 
@@ -179,6 +180,7 @@ impl FitStatus {
             FitStatus::Recommended => "recommended",
             FitStatus::Fits => "fits",
             FitStatus::Tight => "tight",
+            FitStatus::StreamingMoe => "streaming_moe",
             FitStatus::TooLarge => "too_large",
         }
     }
@@ -188,6 +190,7 @@ impl FitStatus {
             FitStatus::Recommended => "Recommended",
             FitStatus::Fits => "Fits",
             FitStatus::Tight => "Tight",
+            FitStatus::StreamingMoe => "Streaming MoE",
             FitStatus::TooLarge => "Too large",
         }
     }
@@ -290,6 +293,24 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                             FitStatus::Fits
                         } else if ratio <= 0.98 {
                             FitStatus::Tight
+                        } else if tp == 1
+                            && matches!(target_id, "apple-silicon" | "amd-rdna-apu")
+                            && matches!(model.arch, "qwen4exp" | "qwen35moe")
+                            && quant.name != "MXFP8"
+                        {
+                            // Sparse MoE (~18% pinned trunk + routers, ~82% streamable routed experts):
+                            // mark runnable via `.moe.qsc` NVMe streaming when pinned trunk + KV + >=25% hot-expert
+                            // slot pool fits within the working set (keeps warm decode hit rate high).
+                            let non_weight_gib = (est - quant.weights_gib).max(0.4);
+                            let pinned_trunk_gib = quant.weights_gib * 0.18;
+                            let routed_gib = quant.weights_gib * 0.82;
+                            let min_pool_gib = (routed_gib * 0.25).max(1.0);
+                            let min_stream_gib = pinned_trunk_gib + non_weight_gib + min_pool_gib;
+                            if budget > 0.0 && min_stream_gib <= budget * 0.95 {
+                                FitStatus::StreamingMoe
+                            } else {
+                                FitStatus::TooLarge
+                            }
                         } else {
                             FitStatus::TooLarge
                         };
@@ -403,6 +424,9 @@ fn build_hint(
         FitStatus::TooLarge => {
             let short = (est - budget).max(0.0);
             parts.push(format!("needs +{short:.1} GiB/GPU"));
+        }
+        FitStatus::StreamingMoe => {
+            parts.push("NVMe MoE expert streaming (.moe.qsc + .moe.prof warm cache)".to_string());
         }
         FitStatus::Tight => {
             if model.kind == ModelKind::Llm {
@@ -1653,5 +1677,27 @@ mod tests {
         assert_eq!(host.os, "macOS");
         assert!(host.ram_total_gib > 4.0);
         assert!(host.ram_available_gib.unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn mac_16gb_surfaces_oversized_35b_moe_via_nvme_streaming_but_rejects_oversized_dense() {
+        let host = mock_mac(16.0, 11.84);
+        let entries = evaluate_fit(&host, &ProbeOptions::default());
+        // Qwen4-35B-A3B Q4_K_M (~21 GiB total) exceeds 11.84 GiB working set, so it becomes runnable via `StreamingMoe`!
+        let q4_q4k = entries
+            .iter()
+            .find(|e| e.model.arch == "qwen4exp" && e.quant.name.starts_with("Q4_K"))
+            .expect("Qwen4-35B-A3B Q4_K should be runnable via StreamingMoe on 16 GiB Mac");
+        assert_eq!(q4_q4k.status, FitStatus::StreamingMoe);
+        assert!(q4_q4k.status.runnable());
+        assert!(q4_q4k.hint.contains("NVMe MoE expert streaming"));
+
+        // Meanwhile a 30B dense model at Q4_K (~18 GiB dense trunk) must remain unrunnable on 16 GiB Mac!
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q4_K"),
+            "30B dense Q4_K must not be marked runnable via MoE streaming"
+        );
     }
 }

@@ -10,12 +10,28 @@ mod pipe;
 mod metal;
 
 #[cfg(not(target_os = "macos"))]
-pub use device::{enumerate_devices, CoopMatCaps, Gpu, VkDeviceKind, VkDeviceProbe};
+pub use device::{enumerate_devices, CoopMatCaps, Gpu, GpuExpertIo, VkDeviceKind, VkDeviceProbe};
 #[cfg(not(target_os = "macos"))]
 pub use pipe::{Buf, Item, Pipe, RecordedChain, RecordedCmd};
 
 #[cfg(target_os = "macos")]
-pub use metal::{Buf, CoopMatCaps, Gpu, Item, Pipe, RecordedCmd};
+pub use metal::{Buf, CoopMatCaps, Gpu, GpuExpertIo, Item, Pipe, RecordedChain, RecordedCmd};
+
+/// Contiguous NVMe -> GPU slot read descriptor (`16 KiB` aligned for direct DMA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LbaIoOp {
+    pub file_off: u64,
+    pub dst_off: u64,
+    pub byte_len: usize,
+}
+
+/// Completion handle for an asynchronous `GpuExpertIo::submit_reads` batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GpuIoTicket(pub u64);
+
+/// Completion handle for an asynchronous `Gpu::submit_recorded_async` / `Gpu::run_items_async` submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GpuCmdTicket(pub u64);
 
 const BW_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bw_read.spv"));
 pub const FLAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flag.spv"));

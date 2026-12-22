@@ -486,6 +486,52 @@ pub fn pipe_nvfp4_id_m_opt(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn pipe_nvfp4_id_m_strided(
+    gpu: &Gpu,
+    m: u32,
+    use_swar: bool,
+    two_rows: bool,
+    exp_c_bytes: u32,
+    exp_p_bytes: u32,
+    pinned_params: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    w_scale: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    let mut spec = vec![(0, m), (1, use_swar as u32), (2, two_rows as u32)];
+    if exp_c_bytes != 0 {
+        spec.push((5, exp_c_bytes));
+        spec.push((6, exp_p_bytes));
+        if pinned_params {
+            spec.push((7, 1));
+        }
+    }
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            GEMV_NVFP4_ID_SPV,
+            &[codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out],
+            20,
+            256,
+            &spec,
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            GEMV_NVFP4_ID_SPV,
+            &[codes, params, q8, sa, ids_or_dedup, w_scale, r_weight, out],
+            20,
+            256,
+            &spec,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn pipe_nvfp4_id_m_swar(
     gpu: &Gpu,
     m: u32,
@@ -633,6 +679,48 @@ pub fn pipe_id_misc_m_tab_rows(
         r_weight,
         out,
         tab,
+    )
+}
+
+/// Strided expert-slot pool variant of [`pipe_id_misc_m_tab_rows`]:
+/// - `exp_c_bytes == 0`: identical to packed legacy `.qsc` v1 layout.
+/// - `exp_c_bytes > 0`: advances `codes` by `(id & 0xFFFF) * exp_c_bytes` and `params` by
+///   `((pinned_params ? (id >> 16) : id) * exp_p_bytes)` in 64-bit byte arithmetic.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m_tab_strided(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    two_rows: bool,
+    exp_c_bytes: u32,
+    exp_p_bytes: u32,
+    pinned_params: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+    tab: &Buf,
+) -> Result<Pipe> {
+    let mut spec = vec![(0, fmt), (1, m)];
+    if cfg!(target_os = "macos") && two_rows {
+        spec.push((4, 1));
+    }
+    if exp_c_bytes != 0 {
+        spec.push((5, exp_c_bytes));
+        spec.push((6, exp_p_bytes));
+        if pinned_params {
+            spec.push((7, 1));
+        }
+    }
+    gpu.new_pipe(
+        GEMV_ID_MISC_SPV,
+        &[codes, params, q8, sa, ids_or_dedup, r_weight, out, tab],
+        20,
+        256,
+        &spec,
     )
 }
 

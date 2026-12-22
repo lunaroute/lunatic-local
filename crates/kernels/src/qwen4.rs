@@ -664,6 +664,62 @@ pub fn pipe_q4_moe_mm_ws_acc(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_moe_mm_strided(
+    gpu: &Gpu,
+    mode: u32,
+    fmt: u32,
+    bn: u32,
+    out_f16: bool,
+    f16_acc: bool,
+    exp_c_bytes: u32,
+    exp_p_bytes: u32,
+    pinned_params: bool,
+    codes: &Buf,
+    params: &Buf,
+    x_f16: &Buf,
+    sorted_slots: &Buf,
+    tile_table: &Buf,
+    aux_in: &Buf,
+    out: &Buf,
+    exp_scales: &Buf,
+) -> Result<Pipe> {
+    let use_w32 = gpu.coopmat.f16_m == 16;
+    let wg = if cfg!(target_os = "macos") {
+        if bn == 64 {
+            512u32
+        } else if bn == 16 {
+            128u32
+        } else {
+            256u32
+        }
+    } else {
+        256u32
+    };
+    let mut spec = vec![
+        (0, mode),
+        (1, fmt),
+        (2, bn),
+        (3, out_f16 as u32),
+        (4, if use_w32 { 0 } else { f16_acc as u32 }),
+    ];
+    if exp_c_bytes != 0 {
+        spec.push((5, exp_c_bytes));
+        spec.push((6, exp_p_bytes));
+        if pinned_params {
+            spec.push((7, 1));
+        }
+    }
+    gpu.new_pipe_sg(
+        if use_w32 { QWEN4_MOE_MM_WMMA_SPV } else { QWEN4_MOE_MM_SPV },
+        &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales],
+        12,
+        wg,
+        &spec,
+        if use_w32 { 32 } else { 16 },
+    )
+}
+
 // qwen4_mm.comp FMT codes
 pub const Q4_MM_Q8: u32 = 0;
 pub const Q4_MM_Q4K: u32 = 1;

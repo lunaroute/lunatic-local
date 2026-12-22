@@ -56,7 +56,10 @@ struct Pc {
 };
 
 constexpr constant uint BK       = ((BM == 16u && BN == 16u && WG_SIZE == 128u) || ((BM == 32u || BM == 64u) && BN <= 16u && WG_SIZE == 128u)) ? 64u : 32u;
-constexpr constant uint STRIDE_H = (BK == 64u && BM <= 32u) ? 66u : BK;
+// Pad `BK = 32` tiles with `BM + BN <= 192` (`64x64`, `64x128`, `128x64`, `32x*`) from 32 -> 36 halfs
+// to eliminate 4-way Apple GPU SLM bank conflicts while keeping 3 WGs/core (`64x64`: 9 KiB) and
+// 2 WGs/core (`64x128`/`128x64`: 13.5 KiB) inside the 32 KiB per-core threadgroup budget.
+constexpr constant uint STRIDE_H = (BK == 64u && BM <= 32u) ? 66u : ((BK == 32u && (BM + BN) <= 192u) ? 36u : BK);
 constexpr constant uint STRIDE2  = STRIDE_H >> 1u;
 
 // Native 32-lane Apple simdgroup tiling:

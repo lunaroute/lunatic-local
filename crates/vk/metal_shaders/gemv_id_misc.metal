@@ -24,10 +24,22 @@ using namespace metal;
 #ifndef SPEC_4
 #define SPEC_4 0u
 #endif
+#ifndef SPEC_5
+#define SPEC_5 0u
+#endif
+#ifndef SPEC_6
+#define SPEC_6 0u
+#endif
+#ifndef SPEC_7
+#define SPEC_7 0u
+#endif
 constexpr constant uint WG = SPEC_3;
 constexpr constant uint FMT = SPEC_0;
 constexpr constant uint M   = SPEC_1;
 constexpr constant uint TWO_ROWS = SPEC_4;
+constexpr constant uint EXP_C_BYTES = SPEC_5;
+constexpr constant uint EXP_P_BYTES = SPEC_6;
+constexpr constant uint PINNED_PARAMS = SPEC_7;
 
 struct Pc {
     uint n_rows;
@@ -609,6 +621,19 @@ kernel void main0(
         for (uint k = 0u; k < M; ++k) {
             sl[k] = (k < cnt) ? ids[ubase + 2u + k] : 0u;
         }
+    }
+
+    if (EXP_C_BYTES != 0u) {
+        if (eid == 0xFFFFFFFFu) return;
+        uint slot_id  = (PINNED_PARAMS != 0u) ? (eid & 0xFFFFu) : eid;
+        uint param_id = (PINNED_PARAMS != 0u) ? (eid >> 16u)    : eid;
+        codes = reinterpret_cast<device const uint*>(
+            reinterpret_cast<device const uchar*>(codes) + ulong(slot_id) * ulong(EXP_C_BYTES)
+        );
+        params = reinterpret_cast<device const uint*>(
+            reinterpret_cast<device const uchar*>(params) + ulong(param_id) * ulong(EXP_P_BYTES)
+        );
+        eid = 0u;
     }
 
     uint rw_lo = pc.apply_rw & 0xFFu;

@@ -269,6 +269,37 @@ impl Gguf {
         (self.mmap.clone(), self.data_start)
     }
 
+    /// All shard paths in shard-index order (`0 = primary`, `1.. = extra_shards`).
+    pub fn all_shard_paths(&self) -> Vec<PathBuf> {
+        let mut out = vec![self.path.clone()];
+        for sib in sibling_split_shards(&self.path) {
+            if let Ok((_, s_tensors, _)) = Self::open_header_only(&sib) {
+                if s_tensors.iter().any(|t| !t.name.starts_with("per_layer_token_embd.")) {
+                    out.push(sib);
+                }
+            }
+        }
+        out
+    }
+
+    /// Return `(shard_index, absolute_file_byte_offset, byte_len)` for direct `F_NOCACHE` `pread` streaming.
+    pub fn tensor_file_location(&self, name: &str) -> Result<(usize, u64, u64)> {
+        let t = self
+            .tensors
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| anyhow!("no tensor named {name}"))?;
+        let ds = if t.shard == 0 {
+            self.data_start
+        } else {
+            self.extra_shards
+                .get(t.shard - 1)
+                .ok_or_else(|| anyhow!("invalid shard {} for {name}", t.shard))?
+                .1
+        };
+        Ok((t.shard, ds + t.offset, t.nbytes))
+    }
+
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         let t = self.tensors.iter().find(|t| t.name == name)
             .ok_or_else(|| anyhow!("no tensor named {name}"))?;

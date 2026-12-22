@@ -19,6 +19,9 @@ layout(local_size_x = 256) in;
 
 layout(constant_id = 0) const uint FMT = 0;
 layout(constant_id = 1) const uint M = 1;
+layout(constant_id = 5) const uint EXP_C_BYTES = 0;
+layout(constant_id = 6) const uint EXP_P_BYTES = 0;
+layout(constant_id = 7) const uint PINNED_PARAMS = 0;
 
 layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
@@ -45,8 +48,12 @@ shared uint sh_grid[512];
 shared uint sh_ksigns[128];
 
 const uint ONES = 0x01010101u;
+uint g_c_off = 0u;
+uint g_p_off = 0u;
+uint ld_c(uint idx) { return c.codes[g_c_off + idx]; }
+uint ld_p(uint idx) { return p.params[g_p_off + idx]; }
 
-uint p8(uint off) { return (p.params[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
+uint p8(uint off) { return (ld_p(off >> 2u) >> ((off & 3u) * 8u)) & 0xFFu; }
 float pi8f(uint v) { return float(int(v) - (int(v & 0x80u) << 1)); }
 float h16_p(uint off) {
     uint lo = p8(off);
@@ -139,6 +146,14 @@ void main() {
     uint as0 = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl0 >> 3u) : sl0);
     uint ao0 = as0 * pc.act_stride_u32;
     uint so0 = as0 * pc.sa_stride;
+    if (EXP_C_BYTES != 0u) {
+        if (eid == 0xFFFFFFFFu) return;
+        uint slot_id  = (PINNED_PARAMS != 0u) ? (eid & 0xFFFFu) : eid;
+        uint param_id = (PINNED_PARAMS != 0u) ? (eid >> 16u)    : eid;
+        g_c_off = slot_id * (EXP_C_BYTES >> 2u);
+        g_p_off = param_id * (EXP_P_BYTES >> 2u);
+        eid = 0u;
+    }
     uint total_row = eid * pc.n_rows + row;
 
     // Fast hoisted single-slot path (~85% of unique active experts even when M > 1!):
@@ -155,7 +170,7 @@ void main() {
                 uint cb = cbase + blk * 4u;
                 int dot = 0, asum = 0;
                 for (uint j = 0u; j < 4u; ++j) {
-                    uint vui = c.codes[cb + j];
+                    uint vui = ld_c(cb + j);
                     uint qh_lo = (qh >> (j * 4u)) & 0xFu;
                     uint qh_hi = (qh >> (16u + j * 4u)) & 0xFu;
                     uint h0 = ((qh_lo & 1u) << 4u) | (((qh_lo >> 1u) & 1u) << 12u)
@@ -178,7 +193,7 @@ void main() {
                 uint cb = cbase + blk * 4u;
                 int dot = 0;
                 for (uint j = 0u; j < 4u; ++j) {
-                    uint vui = c.codes[cb + j];
+                    uint vui = ld_c(cb + j);
                     dot += dotPacked4x8EXT(iq4_pack4(vui & 0x0F0F0F0Fu), act.a[ao0 + blk * 8u + j])
                          + dotPacked4x8EXT(iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu), act.a[ao0 + blk * 8u + 4u + j]);
                 }
@@ -192,8 +207,8 @@ void main() {
             for (uint base = 0u; base < pc.n_blocks; base += 4u) {
                 uint blk = base + lb;
                 if (blk < pc.n_blocks) {
-                    uint u0 = p.params[pbase + blk * 2u];
-                    uint u1 = p.params[pbase + blk * 2u + 1u];
+                    uint u0 = ld_p(pbase + blk * 2u);
+                    uint u1 = ld_p(pbase + blk * 2u + 1u);
                     float d = unpackHalf2x16(u0 & 0xFFFFu).x;
                     uint ls = ((u1 >> (8u * (ib >> 1u) + 4u * (ib & 1u))) & 0xFu)
                             | ((((u0 >> 16u) >> (2u * ib)) & 3u) << 4u);
@@ -203,7 +218,7 @@ void main() {
                     uint a0b = ao0 + sb * 8u;
                     int dot = 0;
                     for (uint j = 0u; j < 4u; ++j) {
-                        uint vui = c.codes[cb + j];
+                        uint vui = ld_c(cb + j);
                         dot += dotPacked4x8EXT(iq4_pack4(vui & 0x0F0F0F0Fu), act.a[a0b + j])
                              + dotPacked4x8EXT(iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu), act.a[a0b + 4u + j]);
                     }
@@ -231,8 +246,8 @@ void main() {
                 uint hoff = (cb >> 2u) + h2 * 4u;
                 int dot = 0, asum = 0;
                 for (uint j = 0u; j < 4u; ++j) {
-                    uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
-                    int w = (FMT == 3u) ? int(w4) : int(w4 | (((c.codes[hoff + j] >> ib) & 0x01010101u) << 4u));
+                    uint w4 = (ld_c(qoff + j) >> sh) & 0x0F0F0F0Fu;
+                    int w = (FMT == 3u) ? int(w4) : int(w4 | (((ld_c(hoff + j) >> ib) & 0x01010101u) << 4u));
                     int av = act.a[a0b + j];
                     dot += dotPacked4x8EXT(w, av);
                     asum += dotPacked4x8EXT(av, int(ONES));
@@ -257,8 +272,8 @@ void main() {
                         uint hoff = cb >> 2u;
                         int dot = 0, asum = 0;
                         for (uint j = 0u; j < 8u; ++j) {
-                            uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
-                            int w = (FMT == 3u) ? int(w4) : int(w4 | (((c.codes[hoff + j] >> ib) & 0x01010101u) << 4u));
+                            uint w4 = (ld_c(qoff + j) >> sh) & 0x0F0F0F0Fu;
+                            int w = (FMT == 3u) ? int(w4) : int(w4 | (((ld_c(hoff + j) >> ib) & 0x01010101u) << 4u));
                             int av = act.a[a0b + j];
                             dot += dotPacked4x8EXT(w, av);
                             asum += dotPacked4x8EXT(av, int(ONES));
@@ -307,7 +322,7 @@ void main() {
             int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
             int d4 = 0, s4 = 0, d5 = 0, s5 = 0, d6 = 0, s6 = 0, d7 = 0, s7 = 0;
             for (uint j = 0u; j < 4u; ++j) {
-                uint vui = c.codes[cb + j];
+                uint vui = ld_c(cb + j);
                 uint qh_lo = (qh >> (j * 4u)) & 0xFu;
                 uint qh_hi = (qh >> (16u + j * 4u)) & 0xFu;
                 uint h0 = ((qh_lo & 1u) << 4u) | (((qh_lo >> 1u) & 1u) << 12u)
@@ -337,7 +352,7 @@ void main() {
             uint a_rel = blk * 8u;
             int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
             for (uint j = 0u; j < 4u; ++j) {
-                uint vui = c.codes[cb + j];
+                uint vui = ld_c(cb + j);
                 int w0 = iq4_pack4(vui & 0x0F0F0F0Fu);
                 int w1 = iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu);
                 #define IQ4_STEP(K) d##K += dotPacked4x8EXT(w0, act.a[ao##K + a_rel + j]) + dotPacked4x8EXT(w1, act.a[ao##K + a_rel + 4u + j]);
@@ -356,8 +371,8 @@ void main() {
         for (uint base = 0u; base < pc.n_blocks; base += 4u) {
             uint blk = base + lb;
             if (blk < pc.n_blocks) {
-                uint u0 = p.params[pbase + blk * 2u];
-                uint u1 = p.params[pbase + blk * 2u + 1u];
+                uint u0 = ld_p(pbase + blk * 2u);
+                uint u1 = ld_p(pbase + blk * 2u + 1u);
                 float d = unpackHalf2x16(u0 & 0xFFFFu).x;
                 uint ls = ((u1 >> (8u * (ib >> 1u) + 4u * (ib & 1u))) & 0xFu)
                         | ((((u0 >> 16u) >> (2u * ib)) & 3u) << 4u);
@@ -367,7 +382,7 @@ void main() {
                 uint a_rel = sb_idx * 8u;
                 int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
                 for (uint j = 0u; j < 4u; ++j) {
-                    uint vui = c.codes[cb + j];
+                    uint vui = ld_c(cb + j);
                     int w0 = iq4_pack4(vui & 0x0F0F0F0Fu);
                     int w1 = iq4_pack4((vui >> 4u) & 0x0F0F0F0Fu);
                     #define IQ4X_STEP(K) d##K += dotPacked4x8EXT(w0, act.a[ao##K + a_rel + j]) + dotPacked4x8EXT(w1, act.a[ao##K + a_rel + 4u + j]);
@@ -403,9 +418,9 @@ void main() {
             int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
             int d4 = 0, s4 = 0, d5 = 0, s5 = 0, d6 = 0, s6 = 0, d7 = 0, s7 = 0;
             for (uint j = 0u; j < 4u; ++j) {
-                uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
+                uint w4 = (ld_c(qoff + j) >> sh) & 0x0F0F0F0Fu;
                 if (FMT == 4u) {
-                    uint hb = (c.codes[hoff + j] >> ib) & 0x01010101u;
+                    uint hb = (ld_c(hoff + j) >> ib) & 0x01010101u;
                     w4 |= (hb << 4u);
                 }
                 int wi = int(w4);
@@ -442,9 +457,9 @@ void main() {
                     int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
                     int d4 = 0, s4 = 0, d5 = 0, s5 = 0, d6 = 0, s6 = 0, d7 = 0, s7 = 0;
                     for (uint j = 0u; j < 8u; ++j) {
-                        uint w4 = (c.codes[qoff + j] >> sh) & 0x0F0F0F0Fu;
+                        uint w4 = (ld_c(qoff + j) >> sh) & 0x0F0F0F0Fu;
                         if (FMT == 4u) {
-                            uint hb = (c.codes[hoff + j] >> ib) & 0x01010101u;
+                            uint hb = (ld_c(hoff + j) >> ib) & 0x01010101u;
                             w4 |= (hb << 4u);
                         }
                         int wi = int(w4);
@@ -471,10 +486,10 @@ void main() {
             uint blk = base + lb;
             if (blk < pc.n_blocks) {
                 uint coff = cbase + blk * 8u + sub * 2u;
-                int w0 = int(c.codes[coff]);
-                int w1 = int(c.codes[coff + 1u]);
+                int w0 = int(ld_c(coff));
+                int w1 = int(ld_c(coff + 1u));
                 uint pidx = pbase + blk;
-                uint pw = p.params[pidx >> 1u];
+                uint pw = ld_p(pidx >> 1u);
                 float d = unpackHalf2x16(((pidx & 1u) == 0u) ? (pw & 0xFFFFu) : (pw >> 16u)).x;
                 uint a_rel = blk * 8u + sub * 2u;
                 #define Q8_STEP(K) { \
@@ -512,8 +527,8 @@ void main() {
                 int da4 = 0, db4 = 0, ha4 = 0, hb4 = 0, da5 = 0, db5 = 0, ha5 = 0, hb5 = 0;
                 int da6 = 0, db6 = 0, ha6 = 0, hb6 = 0, da7 = 0, db7 = 0, ha7 = 0, hb7 = 0;
                 for (uint j = 0u; j < 4u; ++j) {
-                    int w0 = int(((c.codes[qlo + j] >> sh) & 0x0F0F0F0Fu) | (((c.codes[qho + j] >> bsh) & 0x03030303u) << 4u));
-                    int w1 = int(((c.codes[qlo + 4u + j] >> sh) & 0x0F0F0F0Fu) | (((c.codes[qho + 4u + j] >> bsh) & 0x03030303u) << 4u));
+                    int w0 = int(((ld_c(qlo + j) >> sh) & 0x0F0F0F0Fu) | (((ld_c(qho + j) >> bsh) & 0x03030303u) << 4u));
+                    int w1 = int(((ld_c(qlo + 4u + j) >> sh) & 0x0F0F0F0Fu) | (((ld_c(qho + 4u + j) >> bsh) & 0x03030303u) << 4u));
                     #define Q6K_STEP(K) { \
                         int a0 = act.a[ao##K + a_rel + j], a1 = act.a[ao##K + a_rel + 4u + j]; \
                         da##K += dotPacked4x8EXT(w0, a0); ha##K += dotPacked4x8EXT(a0, int(ONES)); \
@@ -553,8 +568,8 @@ void main() {
                 int da4 = 0, db4 = 0, ha4 = 0, hb4 = 0, da5 = 0, db5 = 0, ha5 = 0, hb5 = 0;
                 int da6 = 0, db6 = 0, ha6 = 0, hb6 = 0, da7 = 0, db7 = 0, ha7 = 0, hb7 = 0;
                 for (uint j = 0u; j < 4u; ++j) {
-                    int w0 = int((c.codes[qo + j] >> sh) & 0x03030303u);
-                    int w1 = int((c.codes[qo + 4u + j] >> sh) & 0x03030303u);
+                    int w0 = int((ld_c(qo + j) >> sh) & 0x03030303u);
+                    int w1 = int((ld_c(qo + 4u + j) >> sh) & 0x03030303u);
                     #define Q2K_STEP(K) { \
                         int a0 = act.a[ao##K + a_rel + j], a1 = act.a[ao##K + a_rel + 4u + j]; \
                         da##K += dotPacked4x8EXT(w0, a0); ha##K += dotPacked4x8EXT(a0, int(ONES)); \
@@ -590,7 +605,7 @@ void main() {
                 uint a_rel = sb_idx * 8u;
                 int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
                 uint l0 = half_l * 2u;
-                uint cw = c.codes[(cb + ib * 8u + l0 * 2u) >> 2u];
+                uint cw = ld_c((cb + ib * 8u + l0 * 2u) >> 2u);
                 for (uint dl = 0u; dl < 2u; ++dl) {
                     uint l = l0 + dl;
                     uint b_pair = (dl == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
@@ -656,8 +671,8 @@ void main() {
                 int da4 = 0, db4 = 0, ha4 = 0, hb4 = 0, da5 = 0, db5 = 0, ha5 = 0, hb5 = 0;
                 int da6 = 0, db6 = 0, ha6 = 0, hb6 = 0, da7 = 0, db7 = 0, ha7 = 0, hb7 = 0;
                 for (uint u = 0u; u < 4u; ++u) {
-                    int w0 = int(((c.codes[qb + u] >> shift) & 0x03030303u) | (((c.codes[hb + u] >> ib) & 0x01010101u) << 2u));
-                    int w1 = int(((c.codes[qb + 4u + u] >> shift) & 0x03030303u) | (((c.codes[hb + 4u + u] >> ib) & 0x01010101u) << 2u));
+                    int w0 = int(((ld_c(qb + u) >> shift) & 0x03030303u) | (((ld_c(hb + u) >> ib) & 0x01010101u) << 2u));
+                    int w1 = int(((ld_c(qb + 4u + u) >> shift) & 0x03030303u) | (((ld_c(hb + 4u + u) >> ib) & 0x01010101u) << 2u));
                     #define Q3K_STEP(K) { \
                         int a0 = act.a[ao##K + a_rel + u], a1 = act.a[ao##K + a_rel + 4u + u]; \
                         da##K += dotPacked4x8EXT(w0, a0); ha##K += dotPacked4x8EXT(a0, int(ONES)); \
@@ -684,7 +699,7 @@ void main() {
             int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
             int d4 = 0, s4 = 0, d5 = 0, s5 = 0, d6 = 0, s6 = 0, d7 = 0, s7 = 0;
             for (uint j = 0u; j < 4u; ++j) {
-                uint vui = c.codes[cb + j];
+                uint vui = ld_c(cb + j);
                 int w0 = int(vui & 0x0F0F0F0Fu);
                 int w1 = int((vui >> 4u) & 0x0F0F0F0Fu);
                 #define Q40_STEP(K) { \
@@ -712,7 +727,7 @@ void main() {
             int d0 = 0, s0 = 0, d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
             int d4 = 0, s4 = 0, d5 = 0, s5 = 0, d6 = 0, s6 = 0, d7 = 0, s7 = 0;
             for (uint j = 0u; j < 4u; ++j) {
-                uint vui = c.codes[cb + j];
+                uint vui = ld_c(cb + j);
                 uint qh_lo = (qh >> (j * 4u)) & 0xFu;
                 uint qh_hi = (qh >> (16u + j * 4u)) & 0xFu;
                 uint h0 = ((qh_lo & 1u) << 4u) | (((qh_lo >> 1u) & 1u) << 12u)
@@ -742,12 +757,12 @@ void main() {
             if (blk < pc.n_blocks) {
                 uint cb = cbase + blk * 96u, pb = pbase + blk * 2u;
                 float d = h16_p(pb);
-                uint aux = c.codes[(cb + 64u + 4u * ib) >> 2u];
+                uint aux = ld_c((cb + 64u + 4u * ib) >> 2u);
                 float db = d * (0.5 + float(aux >> 28u)) * 0.5;
                 uint sb_idx = blk * 8u + ib, a_rel = sb_idx * 8u;
                 int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
                 uint l0 = half_l * 2u;
-                uint cw = c.codes[(cb + 8u * ib + 2u * l0) >> 2u];
+                uint cw = ld_c((cb + 8u * ib + 2u * l0) >> 2u);
                 for (uint dl = 0u; dl < 2u; ++dl) {
                     uint l = l0 + dl;
                     uint bp = (dl == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
@@ -791,7 +806,7 @@ void main() {
                     uint scb = p8(pb + 10u + ib), qh = p8(pb + 2u + ib);
                     db0 = d * (0.5 + float(scb & 0xFu)) * 0.25;
                     db1 = d * (0.5 + float(scb >> 4u))  * 0.25;
-                    uint idx_w = c.codes[(cb + 4u * ib) >> 2u], sgn_w = c.codes[(cb + 32u + 4u * ib) >> 2u];
+                    uint idx_w = ld_c((cb + 4u * ib) >> 2u), sgn_w = ld_c((cb + 32u + 4u * ib) >> 2u);
                     for (uint l = 0u; l < 4u; ++l) {
                         g_idx[l] = ((idx_w >> (8u * l)) & 0xFFu) | ((qh << (8u - 2u * l)) & 0x300u);
                         g_sgn[l] = (sgn_w >> (8u * l)) & 0xFFu;
@@ -800,14 +815,14 @@ void main() {
                     uint scb = p8(pb + 2u + ib);
                     db0 = d * (0.5 + float(scb & 0xFu)) * 0.25;
                     db1 = d * (0.5 + float(scb >> 4u))  * 0.25;
-                    uint u0 = c.codes[(cb + 8u * ib) >> 2u], u1 = c.codes[((cb + 8u * ib) >> 2u) + 1u];
+                    uint u0 = ld_c((cb + 8u * ib) >> 2u), u1 = ld_c(((cb + 8u * ib) >> 2u) + 1u);
                     uint qv[4] = uint[4](u0 & 0xFFFFu, u0 >> 16u, u1 & 0xFFFFu, u1 >> 16u);
                     for (uint l = 0u; l < 4u; ++l) {
                         g_idx[l] = qv[l] & 511u;
                         g_sgn[l] = tab[8u + (qv[l] >> 9u)];
                     }
                 } else {
-                    uint u0 = c.codes[(cb + 8u * ib) >> 2u], u1 = c.codes[((cb + 8u * ib) >> 2u) + 1u];
+                    uint u0 = ld_c((cb + 8u * ib) >> 2u), u1 = ld_c(((cb + 8u * ib) >> 2u) + 1u);
                     db0 = db1 = d * (0.5 + float(u1 >> 28u)) * 0.25;
                     for (uint l = 0u; l < 4u; ++l) {
                         g_idx[l] = (u0 >> (8u * l)) & 0xFFu;
@@ -848,7 +863,7 @@ void main() {
             uint blk = base + lb;
             if (blk < pc.n_blocks) {
                 uint cb = cbase + blk * 32u, pb = pbase + blk * PB;
-                uint qs_w = c.codes[(cb + 4u * ib) >> 2u];
+                uint qs_w = ld_c((cb + 4u * ib) >> 2u);
                 float dl1, dl2;
                 uint g_idx[4];
                 int dlt[4];
@@ -914,7 +929,7 @@ void main() {
             uint blk = base + lb;
             if (blk < pc.n_blocks) {
                 uint co = cbase + blk * 16u + sub * 4u;
-                uint u0 = c.codes[co + 0u], u1 = c.codes[co + 1u], u2 = c.codes[co + 2u], u3 = c.codes[co + 3u];
+                uint u0 = ld_c(co + 0u), u1 = ld_c(co + 1u), u2 = ld_c(co + 2u), u3 = ld_c(co + 3u);
                 vec4 w0, w1;
                 if (FMT == 19u) {
                     w0 = vec4(uintBitsToFloat((u0 & 0xFFFFu) << 16u), uintBitsToFloat(u0 & 0xFFFF0000u),
@@ -944,10 +959,10 @@ void main() {
             uint blk = base + lb;
             if (blk < pc.n_blocks) {
                 uint co = cbase + blk * 32u + sub * 8u;
-                vec4 w0 = vec4(uintBitsToFloat(c.codes[co + 0u]), uintBitsToFloat(c.codes[co + 1u]),
-                               uintBitsToFloat(c.codes[co + 2u]), uintBitsToFloat(c.codes[co + 3u]));
-                vec4 w1 = vec4(uintBitsToFloat(c.codes[co + 4u]), uintBitsToFloat(c.codes[co + 5u]),
-                               uintBitsToFloat(c.codes[co + 6u]), uintBitsToFloat(c.codes[co + 7u]));
+                vec4 w0 = vec4(uintBitsToFloat(ld_c(co + 0u)), uintBitsToFloat(ld_c(co + 1u)),
+                               uintBitsToFloat(ld_c(co + 2u)), uintBitsToFloat(ld_c(co + 3u)));
+                vec4 w1 = vec4(uintBitsToFloat(ld_c(co + 4u)), uintBitsToFloat(ld_c(co + 5u)),
+                               uintBitsToFloat(ld_c(co + 6u)), uintBitsToFloat(ld_c(co + 7u)));
                 #define F32_STEP(K) { \
                     int a0 = act.a[ao##K + blk * 8u + sub * 2u], a1 = act.a[ao##K + blk * 8u + sub * 2u + 1u]; \
                     vec4 fa0 = vec4(float(bitfieldExtract(a0, 0, 8)), float(bitfieldExtract(a0, 8, 8)), float(bitfieldExtract(a0, 16, 8)), float(bitfieldExtract(a0, 24, 8))); \

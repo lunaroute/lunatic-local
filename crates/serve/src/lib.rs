@@ -1594,8 +1594,28 @@ impl Engine {
                     return Ok(Self { backend: Backend::Vulkan { graph, vision: None, gpu, sc: None, g: Some(g) }, tok, model_name, max_model_len: ctx, extra_stops });
                 }
             }
-            let sc = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
             let gpu = vk::Gpu::new()?;
+            let slots_est = std::env::var("LUNATIC_SLOTS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1);
+            let kv_est = (ctx as u64).saturating_mul(slots_est).saturating_mul(16_384);
+            let arch_peek = g.meta.get_str("general.architecture").unwrap_or("qwen35");
+            let want_moe_stream = matches!(arch_peek, "qwen4exp" | "qwen35moe")
+                && model::moe_stream::should_stream_moe_gguf(
+                    &g,
+                    gpu.device_local_heap_bytes(),
+                    kv_est,
+                );
+            let sc = if want_moe_stream {
+                model::moe_stream::open_or_build_moe_sidecar(
+                    &g,
+                    16_384,
+                    gpu.device_local_heap_bytes(),
+                )?
+            } else {
+                sidecar::Sidecar::open(&model.with_extension("qsc"))?
+            };
             let tok = Arc::new(Tokenizer::from_gguf(&g)?);
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             let (graph, extra_stops) = if model::nemotron_decision::is_nemotron_decision_gguf(&g) {
@@ -2015,7 +2035,13 @@ impl Engine {
                         } else {
                             "plain"
                         };
-                        return format!("{rt} ({spec}+f16gdn)");
+                        let stream_tag = if q4.moe_stream_stats().is_some() { "+moe-stream" } else { "" };
+                        return format!("{rt} ({spec}+f16gdn{stream_tag})");
+                    }
+                    if let ModelGraph::Qwen35(q35, _) = graph {
+                        if q35.moe_stream_stats().is_some() {
+                            return format!("{rt} (qwen35moe+moe-stream)");
+                        }
                     }
                     if let ModelGraph::Inkling(_, ds) = graph {
                         return format!("{rt} ({})", if ds.is_some() { "dspark" } else { "plain" });
@@ -2134,6 +2160,39 @@ impl Engine {
             Backend::Cuda { graph: r, .. } => r.is_flint(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub fn moe_stream_stats(&self) -> Option<model::moe_stream::MoeStreamStats> {
+        match &self.backend {
+            Backend::Vulkan { graph, .. } => match graph {
+                ModelGraph::Qwen4(q4, _) => q4.moe_stream_stats(),
+                ModelGraph::Qwen35(q35, _) => q35.moe_stream_stats(),
+                _ => None,
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { .. } => None,
+        }
+    }
+
+    #[cfg(not(feature = "vulkan"))]
+    pub fn moe_stream_stats(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
+
+    pub fn flush_moe_profile(&mut self) -> Result<bool> {
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => match graph {
+                ModelGraph::Qwen4(q4, _) => q4.flush_moe_profile(),
+                ModelGraph::Qwen35(q35, _) => q35.flush_moe_profile(),
+                _ => Ok(false),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { .. } => Ok(false),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => Ok(false),
         }
     }
 

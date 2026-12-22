@@ -493,7 +493,16 @@ impl Gpu {
                 .allocate_memory(&alloc, None)
                 .map_err(|e| anyhow!("host import rejected: {e:?}"))?;
             self.device.bind_buffer_memory(buffer, mem, 0)?;
-            Ok(Buf { buffer, mem, size: len, ptr: ptr as *mut u8, host_visible: true, device: self.device.clone() })
+            Ok(Buf {
+                buffer,
+                mem,
+                byte_offset: 0,
+                size: len,
+                ptr: ptr as *mut u8,
+                host_visible: true,
+                owns_memory: true,
+                device: self.device.clone(),
+            })
         }
     }
 
@@ -502,6 +511,59 @@ impl Gpu {
     }
 
     pub fn note_buf_hotness(&self, _touches: &[(&Buf, u32)], _decay_shift: u32) {}
+
+    pub fn open_expert_io(&self, path: &std::path::Path) -> Result<GpuExpertIo> {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::File::open(path)
+            .map_err(|e| anyhow!("cannot open MoE bundle file {}: {e}", path.display()))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
+        Ok(GpuExpertIo { file })
+    }
+}
+
+pub struct GpuExpertIo {
+    file: std::fs::File,
+}
+
+impl GpuExpertIo {
+    pub fn submit_reads(
+        &self,
+        dst: &Buf,
+        ops: &[crate::LbaIoOp],
+        _high_priority: bool,
+    ) -> Result<crate::GpuIoTicket> {
+        use std::os::unix::fs::FileExt;
+        if ops.is_empty() {
+            return Ok(crate::GpuIoTicket(0));
+        }
+        if !dst.host_visible || dst.ptr.is_null() {
+            return Err(anyhow!("Vulkan GpuExpertIo requires host-visible UMA or Tier-2 staging buffer"));
+        }
+        for op in ops {
+            if op.byte_len == 0 {
+                continue;
+            }
+            if op.dst_off.saturating_add(op.byte_len as u64) > dst.size {
+                return Err(anyhow!("Vulkan GpuExpertIo pread out of destination buffer bounds"));
+            }
+            let dst_slice = unsafe {
+                std::slice::from_raw_parts_mut(dst.ptr.add(op.dst_off as usize), op.byte_len)
+            };
+            self.file.read_exact_at(dst_slice, op.file_off)?;
+        }
+        Ok(crate::GpuIoTicket(0))
+    }
+
+    pub fn is_ready(&self, _ticket: crate::GpuIoTicket) -> bool {
+        true
+    }
+
+    pub fn wait(&self, _ticket: crate::GpuIoTicket) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -439,23 +439,41 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "vulkan")]
     {
+        if let Some(ms) = flag_str("--moe-stream") {
+            unsafe { std::env::set_var("LUNATIC_MOE_STREAM", ms) };
+        }
+        if let Some(mc) = flag_str("--moe-cache-mb") {
+            unsafe { std::env::set_var("LUNATIC_MOE_CACHE_MB", mc) };
+        }
+        if let Some(cb) = flag_str("--moe-cache-bias") {
+            unsafe { std::env::set_var("LUNATIC_MOE_CACHE_BIAS", cb) };
+        }
         let _ = (pp_size, tp_size, devices_spec);
         let t0 = Instant::now();
         let g = gguf::Gguf::open(&model_path)?;
-        let sc_path = model_path.with_extension("qsc");
-        let stale = match sidecar::Sidecar::open(&sc_path) {
-            Ok(s) => s.needs_rebuild(&g),
-            Err(_) => true,
+        let gpu = vk::Gpu::new()?;
+        let sc = if model::moe_stream::should_stream_moe_gguf(
+            &g,
+            gpu.device_local_heap_bytes(),
+            (ctx as u64) * 16_384,
+        ) {
+            model::moe_stream::open_or_build_moe_sidecar(&g, 16_384, gpu.device_local_heap_bytes())?
+        } else {
+            let align = if cfg!(target_os = "macos") { 16_384 } else { 4096 };
+            let sc_path = model_path.with_extension("qsc");
+            let stale = match sidecar::Sidecar::open(&sc_path) {
+                Ok(s) => s.needs_rebuild(&g) || s.header().align < align,
+                Err(_) => true,
+            };
+            if stale {
+                println!("building sidecar {} ...", sc_path.display());
+                let h = sidecar::build(&g, &sc_path, align)?;
+                println!("sidecar built: {} tensors in {:.1}s", h.tensors.len(), t0.elapsed().as_secs_f64());
+            }
+            sidecar::Sidecar::open(&sc_path)?
         };
-        if stale {
-            println!("building sidecar {} ...", sc_path.display());
-            let h = sidecar::build(&g, &sc_path, 4096)?;
-            println!("sidecar built: {} tensors in {:.1}s", h.tensors.len(), t0.elapsed().as_secs_f64());
-        }
-        let sc = sidecar::Sidecar::open(&sc_path)?;
         let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
         let tok = tokenizer::Tokenizer::from_gguf(&g)?;
-        let gpu = vk::Gpu::new()?;
         let load_mtp = n_draft > 0 || draft_path.is_some();
         let batch_m = if load_mtp { (n_draft + 1).max(8) } else { 1 };
         let t_load = Instant::now();
@@ -667,6 +685,19 @@ fn main() -> Result<()> {
             }
             println!("PPL Vulkan ({fpath}, {n_tok} tok): ppl={:.4}", (nll / n_tok as f64).exp());
         }
+        if let Some(st) = q4.moe_stream_stats() {
+            println!(
+                "moe-stream: hit_rate={:.2}% (hits={} misses={}) read={:.1} MiB slots={}/{} full_layer_pf={}",
+                st.hit_rate() * 100.0,
+                st.hits,
+                st.misses,
+                st.bytes_read as f64 / (1u64 << 20) as f64,
+                st.resident_slots,
+                st.total_slots,
+                st.full_layer_prefills
+            );
+        }
+        let _ = q4.flush_moe_profile();
         return Ok(());
     }
 

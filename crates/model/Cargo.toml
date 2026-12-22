@@ -12,6 +12,7 @@ metal = ["vulkan"]
 [dependencies]
 cancel = { path = "../cancel" }
 gguf = { path = "../gguf" }
+moe-cache = { path = "../moe-cache" }
 prefix-cache = { path = "../prefix-cache" }
 quant = { path = "../quant" }
 kernels = { path = "../kernels", optional = true }

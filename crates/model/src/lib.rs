@@ -36,6 +36,8 @@ pub mod gpu_prefill;
 pub mod inkling;
 #[cfg(feature = "vulkan")]
 pub mod inkling_gpu;
+#[cfg(feature = "vulkan")]
+pub mod moe_stream;
 #[cfg(all(feature = "vulkan", target_os = "macos"))]
 pub mod nemochonk;
 pub mod nemochonk_config;

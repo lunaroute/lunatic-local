@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
+libc.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
