@@ -646,7 +646,8 @@ fn moe_stage_wrap() -> Result<()> {
                 _ => unreachable!(),
             }
             if fail && events.len() == 2 { anyhow::bail!("cancelled stage"); }
-            let tk = gpu.run_items_async(&[vk::Item::Copy(&ttab, 0, &out, 0, 256)])?;
+            // SAFETY: both buffers outlive the prefill call, which drains each consumer.
+            let tk = unsafe { gpu.run_items_async(&[vk::Item::Copy(&ttab, 0, &out, 0, 256)])? };
             assert!(tk.0 != 0, "stage submission was synchronous");
             Ok(tk)
         });

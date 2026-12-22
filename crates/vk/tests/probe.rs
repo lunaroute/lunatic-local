@@ -5,18 +5,21 @@ fn stream_fence_reuse() -> anyhow::Result<()> {
     eprintln!("{}", gpu.info().lines().next().unwrap());
     let buf = gpu.alloc_readback(4096)?;
     let rec = gpu.record_items(&[vk::Item::Fill(&buf, 0, 4096, 123, false)])?;
-    let retired = gpu.submit_recorded_async(&rec)?;
+    // SAFETY: the readback buffer stays live until all submissions retire.
+    let retired = unsafe { gpu.submit_recorded_async(&rec)? };
     assert_ne!(retired.0, 0);
-    assert!(gpu.submit_recorded_async(&rec).is_err());
+    assert!(unsafe { gpu.submit_recorded_async(&rec) }.is_err());
     assert!(gpu.submit_recorded(&rec).is_err());
-    let transient = gpu.run_items_async(&[vk::Item::Fill(&buf, 0, 4096, 456, true)])?;
-    assert_ne!(retired, transient);
-    gpu.wait_cmd(retired)?;
+    let transient = unsafe { gpu.run_items_async(&[vk::Item::Fill(&buf, 0, 4096, 456, true)]) };
+    let first = gpu.wait_cmd(retired);
+    let transient = transient?;
     gpu.wait_cmd(transient)?;
+    first?;
+    assert_ne!(retired, transient);
     let mut got = [0u32; 1024];
     gpu.read_buf(&buf, bytemuck::cast_slice_mut(&mut got))?;
     assert!(got.iter().all(|&v| v == 456));
-    let next = gpu.submit_recorded_async(&rec)?;
+    let next = unsafe { gpu.submit_recorded_async(&rec)? };
     drop(rec);
     assert_ne!(next, retired);
     assert!(gpu.wait_cmd(retired).is_err());

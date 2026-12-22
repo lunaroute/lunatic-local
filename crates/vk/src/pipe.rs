@@ -301,6 +301,24 @@ impl Gpu {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
+fn stream_wait_error_retires_before_return() -> Result<()> {
+    let Ok(gpu) = Gpu::new() else { return Ok(()) };
+    let buf = gpu.alloc_readback(4096)?;
+    let rec = gpu.record_items(&[Item::Fill(&buf, 0, 4096, 123, false)])?;
+    // SAFETY: buf and rec outlive both waits.
+    let ticket = unsafe { gpu.submit_recorded_async(&rec)? };
+    let err = gpu.wait_cmd_with(ticket, |_| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)).unwrap_err();
+    assert_eq!(err.downcast_ref::<vk::Result>(), Some(&vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    assert!(gpu.wait_cmd(ticket).is_err());
+    let mut got = [0u32; 1024];
+    gpu.read_buf(&buf, bytemuck::cast_slice_mut(&mut got))?;
+    assert!(got.iter().all(|&v| v == 123));
+    gpu.wait_cmd(unsafe { gpu.submit_recorded_async(&rec)? })?;
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
 #[ignore = "requires direct-capable local TMPDIR and Vulkan UMA"]
 fn stream_delayed_consumer() -> Result<()> {
     use crate::LbaIoOp;
@@ -326,21 +344,24 @@ fn stream_delayed_consumer() -> Result<()> {
         gpu.write_buf(&a, &[9; 16384])?;
         let cmd = gpu.record_items(&[Item::Dispatch(&pipe, &crate::flag_push(5, 0, 4096), 1)])?;
         let hold = gpu.submit_recorded_async(&delay)?;
+        let consumer = gpu.submit_recorded_async(&cmd);
         let overlap = (|| -> Result<_> {
-            let consumer = gpu.submit_recorded_async(&cmd)?;
+            anyhow::ensure!(consumer.is_ok(), "consumer not submitted");
             trace.push("start_read_B");
             let ticket = io.submit_reads(&b, &op, true)?;
             io.wait(ticket)?;
             trace.push("finish_read_B");
             let streams = gpu.streams.lock().unwrap();
             let done = gpu.device.get_fence_status(streams.slots[1].fence)?;
-            Ok((consumer, ticket, done))
+            Ok((ticket, done))
         })();
         gpu.device.set_event(gate)?;
-        gpu.wait_cmd(hold)?;
+        let held = gpu.wait_cmd(hold);
+        let consumed = consumer.and_then(|tk| gpu.wait_cmd(tk));
         gpu.device.destroy_event(gate, None);
-        let (consumer, ticket, done) = overlap?;
-        gpu.wait_cmd(consumer)?;
+        held?;
+        consumed?;
+        let (ticket, done) = overlap?;
         trace.push("finish_gpu_A");
         assert_ne!(ticket.0, 0);
         assert!(!done, "GPU consumer was not delayed");
@@ -860,8 +881,13 @@ impl Gpu {
         }
     }
 
-    /// The graph owner must retain buffers and descriptors until wait_cmd.
-    pub fn submit_recorded_async(&self, rec: &RecordedCmd) -> Result<crate::GpuCmdTicket> {
+    /// # Safety
+    /// Keep all referenced resources alive and free of conflicting accesses until
+    /// `wait_cmd` retires this submission, including on early returns.
+    /// ```compile_fail,E0133
+    /// fn unguarded(g: &vk::Gpu, cmd: &vk::RecordedCmd) { let _ = g.submit_recorded_async(cmd); }
+    /// ```
+    pub unsafe fn submit_recorded_async(&self, rec: &RecordedCmd) -> Result<crate::GpuCmdTicket> {
         let mut streams = self.streams.lock().unwrap();
         anyhow::ensure!(Arc::strong_count(&rec.0) == 1, "command still pending");
         let id = streams.next.checked_add(1).ok_or_else(|| anyhow!("command generation overflow"))?;
@@ -884,16 +910,40 @@ impl Gpu {
         Ok(crate::GpuCmdTicket(id))
     }
 
-    pub fn run_items_async(&self, items: &[Item]) -> Result<crate::GpuCmdTicket> {
-        self.submit_recorded_async(&self.record_items(items)?)
+    /// # Safety
+    /// As for `submit_recorded_async`, retain the buffers, pipelines and their
+    /// bindings through `wait_cmd`. Item and push-constant slices may be dropped.
+    /// ```compile_fail,E0133
+    /// fn unguarded(g: &vk::Gpu, buf: &vk::Buf) {
+    ///     let _ = g.run_items_async(&[vk::Item::Fill(buf, 0, 16, 0, false)]);
+    /// }
+    /// ```
+    pub unsafe fn run_items_async(&self, items: &[Item]) -> Result<crate::GpuCmdTicket> {
+        unsafe { self.submit_recorded_async(&self.record_items(items)?) }
     }
 
     pub fn wait_cmd(&self, ticket: crate::GpuCmdTicket) -> Result<f64> {
+        self.wait_cmd_with(ticket, |fence| unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) })
+    }
+
+    fn wait_cmd_with(&self, ticket: crate::GpuCmdTicket,
+        wait: impl FnOnce(vk::Fence) -> std::result::Result<(), vk::Result>) -> Result<f64> {
         let mut streams = self.streams.lock().unwrap();
         let slot = streams.slots.iter_mut().find(|s| s.pending.as_ref().is_some_and(|p| p.0 == ticket.0))
             .ok_or_else(|| anyhow!("invalid or retired command ticket {}", ticket.0))?;
-        unsafe { self.device.wait_for_fences(&[slot.fence], true, u64::MAX)?; }
+        let result = wait(slot.fence);
+        if let Err(err) = result {
+            // A failed host wait does not cancel GPU work. Keep the command and its
+            // caller's resource guard live until completion or terminal device loss.
+            if err != vk::Result::ERROR_DEVICE_LOST {
+                while !matches!(unsafe { self.device.get_fence_status(slot.fence) },
+                    Ok(true) | Err(vk::Result::ERROR_DEVICE_LOST)) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
         let (_, start, _) = slot.pending.take().unwrap();
+        result?;
         Ok(start.elapsed().as_secs_f64())
     }
 

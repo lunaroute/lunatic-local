@@ -951,7 +951,8 @@ impl Qwen35Prefill {
                 }
                 let dt = items
                     .chunks(batch)
-                    .try_fold(0.0, |acc, chunk| Ok::<f64, anyhow::Error>(acc + gpu.wait_cmd(gpu.run_items_async(chunk)?)?))?;
+                    // SAFETY: retire each chunk before releasing any graph resources.
+                    .try_fold(0.0, |acc, chunk| Ok::<f64, anyhow::Error>(acc + gpu.wait_cmd(unsafe { gpu.run_items_async(chunk)? })?))?;
                 pushes.clear();
                 meta.clear();
                 Ok(dt)
@@ -1007,7 +1008,8 @@ impl Qwen35Prefill {
                                     .zip(moe_pushes.iter())
                                     .map(|(&(pi, gx, gy, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, 1, bar))
                                     .collect();
-                                g.run_items_async(&items)
+                                // SAFETY: the streamer retires this ticket before returning or reusing its stage.
+                                unsafe { g.run_items_async(&items) }
                             },
                         )?;
                         idx = end;

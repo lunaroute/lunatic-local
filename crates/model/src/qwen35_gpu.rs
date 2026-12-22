@@ -3004,7 +3004,10 @@ impl Qwen35Gpu {
             .get(&m)
             .context("missing stream_miss_down_and_next")?;
         let miss_next_m = self.stream_miss_and_next.get(&m).context("missing stream_miss_and_next")?;
-        let mut secs = gpu.wait_cmd(gpu.submit_recorded_async(&bridges[0])?)?;
+        // SAFETY: every command uses this graph's storage, which outlives the scoped guard.
+        let submit = |cmd: &RecordedCmd| unsafe { gpu.submit_recorded_async(cmd) }
+            .map(|tk| crate::moe_stream::StreamWork::new(gpu, tk));
+        let mut secs = submit(&bridges[0])?.wait()?;
         for il in 0..n_layer {
             let plan = if m == 1 {
                 streamer.prepare_decode_m1_pipelined(
@@ -3042,8 +3045,7 @@ impl Qwen35Gpu {
                             pin_gen,
                         )?;
                     }
-                    let tk = gpu.submit_recorded_async(&bridges[il + 1])?;
-                    secs += gpu.wait_cmd(tk)?;
+                    secs += submit(&bridges[il + 1])?.wait()?;
                 }
                 crate::moe_stream::DecodeM1Plan::SplitHitMiss {
                     class_idx,
@@ -3055,7 +3057,7 @@ impl Qwen35Gpu {
                     // Stage A: GPU computes Shared Expert + all `SLOT_ALL_READY` Hit Experts
                     // while SSD streams `pending_slots` (`w13 + up` prioritized ahead of `down`)!
                     let hit_cmd = if has_any_hit { &hit_sh_m[il] } else { &sh_only_m[il] };
-                    let hits = crate::moe_stream::StreamWork::new(gpu, gpu.submit_recorded_async(hit_cmd)?);
+                    let hits = submit(hit_cmd)?;
                     if m == 1 {
                         streamer.enqueue_deep_lookahead(
                             gpu,
@@ -3073,16 +3075,13 @@ impl Qwen35Gpu {
                     gpu.write_buf_at(&self.keep[dst_ids_buf], 0, bytemuck::cast_slice(&miss_ids))?;
 
                     if all_ready {
-                        let next_tk = gpu.submit_recorded_async(&miss_next_m[il])?;
-                        secs += gpu.wait_cmd(next_tk)?;
+                        secs += submit(&miss_next_m[il])?.wait()?;
                     } else {
                         // Stage B1: `gate + up` are in memory while `down` is STILL streaming from SSD!
                         // Launch `w_gate_exps + w_up_exps + SwiGLU` on GPU in parallel with `down` SSD I/O!
-                        let gu_tk = gpu.submit_recorded_async(&miss_gu_m[il])?;
-                        secs += gpu.wait_cmd(gu_tk)?;
+                        secs += submit(&miss_gu_m[il])?.wait()?;
                         streamer.wait_slots_all_ready(class_idx, &pending_slots)?;
-                        let dn_tk = gpu.submit_recorded_async(&miss_dn_next_m[il])?;
-                        secs += gpu.wait_cmd(dn_tk)?;
+                        secs += submit(&miss_dn_next_m[il])?.wait()?;
                     }
                 }
             }
