@@ -64,7 +64,7 @@ Benchmark: `perf_diar --model ~/Models/asr/nemotron-3-diarization --wav meeting.
 
 ## Measured Speed, Memory and Accuracy
 
-All **measured** on an Apple M4 Max (64 GB), `--release --features metal`, commit `a80190e` (lunatic-local 0.6.1) unless stated. Full tables and method are in [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#nemotron-3-diarization-speaker-diarisation-on-apple-silicon-metal).
+All **measured** on an Apple M4 Max (64 GB), `--release --features metal`, commit `f33641c` unless stated. Speeds were measured on the same diariser code before the branch was rebased onto lunatic-local `ecf2582`, which changes no diariser file. Full tables and method are in [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#nemotron-3-diarization-speaker-diarisation-on-apple-silicon-metal).
 
 | | value |
 |---|---|
