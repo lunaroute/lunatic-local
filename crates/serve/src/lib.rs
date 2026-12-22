@@ -13,6 +13,7 @@ pub mod http;
 pub mod inkling_chat;
 pub mod mistral_chat;
 pub mod qwen4_chat;
+pub mod qwen35_chat;
 pub mod responses;
 pub mod slice;
 

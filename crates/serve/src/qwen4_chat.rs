@@ -338,7 +338,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
     out
 }
 
-fn normalize_tools(tools: Option<&Value>) -> Vec<Value> {
+pub(crate) fn normalize_tools(tools: Option<&Value>) -> Vec<Value> {
     let Some(Value::Array(arr)) = tools else { return Vec::new() };
     let mut out = Vec::with_capacity(arr.len());
     for t in arr {
@@ -418,7 +418,7 @@ fn reorder_tool_results(msgs: Vec<Qwen4Message>) -> Vec<Qwen4Message> {
     out
 }
 
-fn render_content_parts(segs: &mut Vec<EncodeSegment>, parts: &[Qwen4ContentPart], image_sentinel: bool) {
+pub(crate) fn render_content_parts(segs: &mut Vec<EncodeSegment>, parts: &[Qwen4ContentPart], image_sentinel: bool) {
     for part in parts {
         match part {
             Qwen4ContentPart::Text(t) => dt(segs, t),
