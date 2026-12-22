@@ -60,6 +60,33 @@ const PRE_FLINT: &[&str] = &[
     "[一-龥぀-ゟ゠-ヿ]+",
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
 ];
+/// Qwen3.x renderer-owned protocol markers resolved by `Tokenizer::tokenize_protocol_segment`.
+/// Longest-first so overlapping markers prefer the longer match; a marker absent from the
+/// vocabulary falls back to ordinary BPE.
+const QWEN35_PROTOCOL_TOKENS: &[&str] = &[
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<think>",
+    "</think>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+    "<|audio_start|>",
+    "<|audio_end|>",
+    "<|audio_pad|>",
+];
+
+/// Qwen3.5/3.6/3.8 HF `model_type` values (`qwen35`, `qwen35moe`, `qwen3_5`, `qwen3_5_text`).
+fn is_qwen35_model_type(s: &str) -> bool {
+    s.starts_with("qwen35") || s.starts_with("qwen3_5")
+}
+
 /// Tekken / Pixtral 2-stage sequential pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_TEKKEN)
 const PRE_PIXTRAL: &[&str] = &[
     "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -90,6 +117,7 @@ pub struct Tokenizer {
     eos: u32,
     extra_stops: Vec<u32>,
     is_qwen4: bool,
+    is_qwen35: bool,
     is_tekken: bool,
     is_gpt4o_pre: bool,
     res: Vec<fancy_regex::Regex>,
@@ -191,6 +219,7 @@ impl Tokenizer {
             name => name,
         };
         let is_qwen4 = pre_name == "qwen4" || arch == "qwen4exp";
+        let is_qwen35 = arch == "qwen35" || arch == "qwen35moe";
         let (pre, ignore_merges) = match pre_name {
             // llama.cpp's Inkling converter writes `"inkling"`; older exports used `"inkling2"`.
             "inkling2" | "inkling" | "gpt-4o" => (PRE_GPT4O, true),
@@ -251,6 +280,7 @@ impl Tokenizer {
             eos,
             extra_stops,
             is_qwen4,
+            is_qwen35,
             is_tekken: false,
             is_gpt4o_pre: std::ptr::eq(pre, PRE_GPT4O),
             res,
@@ -367,6 +397,7 @@ impl Tokenizer {
             eos,
             extra_stops: Vec::new(),
             is_qwen4: false,
+            is_qwen35: false,
             is_tekken: true,
             is_gpt4o_pre: false,
             res,
@@ -552,6 +583,13 @@ impl Tokenizer {
 
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
+        let is_qwen35 = is_qwen35_model_type(model_type)
+            || cfg_val
+                .as_ref()
+                .and_then(|c| c.get("text_config"))
+                .and_then(|t| t.get("model_type"))
+                .and_then(|v| v.as_str())
+                .is_some_and(is_qwen35_model_type);
         let is_inkling = model_type.starts_with("inkling2") || special_id_of.contains_key("<|end_message|>");
         let is_qwen4 = !is_inkling
             && (model_type.starts_with("qwen4")
@@ -643,6 +681,7 @@ impl Tokenizer {
             eos,
             extra_stops,
             is_qwen4,
+            is_qwen35,
             is_tekken: false,
             is_gpt4o_pre: is_inkling,
             res,
@@ -771,6 +810,16 @@ impl Tokenizer {
         let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
             Self::build_fast_tables(&tok_text, &id_of, &rank_of);
         let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
+        let model_type = cfg_val
+            .and_then(|c| c.get("model_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let is_qwen35 = is_qwen35_model_type(model_type)
+            || cfg_val
+                .and_then(|c| c.get("text_config"))
+                .and_then(|t| t.get("model_type"))
+                .and_then(|v| v.as_str())
+                .is_some_and(is_qwen35_model_type);
         Ok(Self {
             id_of,
             rank_of,
@@ -787,6 +836,7 @@ impl Tokenizer {
             eos,
             extra_stops: Vec::new(),
             is_qwen4: false,
+            is_qwen35,
             is_tekken: false,
             is_gpt4o_pre: false,
             res,
@@ -800,7 +850,17 @@ impl Tokenizer {
     pub fn eos(&self) -> u32 { self.eos }
     pub fn extra_stops(&self) -> &[u32] { &self.extra_stops }
     pub fn is_qwen4(&self) -> bool { self.is_qwen4 }
+    pub fn is_qwen35(&self) -> bool { self.is_qwen35 }
     pub fn is_tekken(&self) -> bool { self.is_tekken }
+
+    /// Canonical all-or-nothing `<tool_call>` / `</tool_call>` pair for Qwen3.x/Qwen4 tool
+    /// protocol parsing. Both IDs must exist so a half-enabled parser is impossible.
+    pub fn qwen_tool_call_ids(&self) -> Option<(u32, u32)> {
+        if !(self.is_qwen4 || self.is_qwen35) {
+            return None;
+        }
+        Some((self.special_id("<tool_call>")?, self.special_id("</tool_call>")?))
+    }
     pub fn vocab_size(&self) -> usize { self.tok_text.len() }
 
     /// Look up an exact special/control token ID (e.g. `"<think>"`, `"</think>"`, `"<tool_call>"`).
@@ -911,6 +971,45 @@ impl Tokenizer {
             rest = &rest[e..];
         }
         self.encode_plain(rest, &self.res, &mut out)?;
+        Ok(out)
+    }
+
+    /// Tokenize a renderer-owned Qwen3.x protocol segment: every added protocol marker present
+    /// in the vocabulary (including `"special": false` entries such as `<tool_call>`) becomes
+    /// its exact ID, while everything between markers uses ordinary `encode_plain` BPE.
+    /// `encode()` / `tokenize_segment()` are unchanged so data text cannot inject control tokens.
+    pub fn tokenize_protocol_segment(&self, text: &str) -> Result<Vec<u32>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let markers: Vec<(&str, u32)> = QWEN35_PROTOCOL_TOKENS
+            .iter()
+            .filter_map(|m| self.special_id(m).map(|id| (*m, id)))
+            .collect();
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut best: Option<(usize, usize, u32)> = None;
+            for &(m, id) in &markers {
+                if let Some(pos) = rest.find(m) {
+                    let end = pos + m.len();
+                    if best.is_none_or(|(bp, be, _)| pos < bp || (pos == bp && end > be)) {
+                        best = Some((pos, end, id));
+                    }
+                }
+            }
+            match best {
+                Some((s, e, id)) => {
+                    self.encode_plain(&rest[..s], &self.res, &mut out)?;
+                    out.push(id);
+                    rest = &rest[e..];
+                }
+                None => {
+                    self.encode_plain(rest, &self.res, &mut out)?;
+                    break;
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -1741,12 +1840,81 @@ mod tests {
         assert_eq!(tok_hdr.encode("cafe\u{0301}").unwrap(), nfc);
     }
 
+    /// Byte-vocab `tokenizer.json` + `config.json` with arbitrary added tokens (including
+    /// `"special": false`, which official Qwen3.5 exports use for `<tool_call>` and friends).
+    fn protocol_tok(added: &[(u32, &str, bool)], model_type: &str) -> Tokenizer {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        for b in 0u8..=255u8 {
+            vocab.insert(Tokenizer::byte_encode(&[b]), serde_json::json!(b as u32));
+        }
+        let added_tokens: Vec<serde_json::Value> = added
+            .iter()
+            .map(|(id, content, special)| {
+                serde_json::json!({"id": id, "content": content, "special": special})
+            })
+            .collect();
+        let tok_json = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": added_tokens
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({"model_type": model_type}).to_string(),
+        )
+        .unwrap();
+        Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn qwen35_protocol_tokens_include_non_special_added_tokens() -> Result<()> {
+        let tok = protocol_tok(
+            &[
+                (256, "<tool_call>", false),
+                (257, "</tool_call>", false),
+                (258, "<tool_response>", false),
+                (259, "</tool_response>", false),
+                (260, "<think>", false),
+                (261, "</think>", false),
+            ],
+            "qwen35",
+        );
+        assert!(tok.is_qwen35());
+        assert_eq!(tok.qwen_tool_call_ids(), Some((256, 257)));
+        let ids = tok
+            .tokenize_protocol_segment("A<tool_call>B</tool_call>C<tool_response>D</tool_response><think>E</think>")?;
+        assert_eq!(ids, vec![65, 256, 66, 257, 67, 258, 68, 259, 260, 69, 261]);
+        let ordinary = tok.tokenize_segment("A<tool_call>B", true)?;
+        assert!(!ordinary.contains(&256), "ordinary tokenization must be unchanged");
+        assert_eq!(tok.decode(&ordinary)?, "A<tool_call>B");
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_tool_call_ids_require_a_complete_pair() {
+        let tok = protocol_tok(&[(256, "<tool_call>", false)], "qwen35");
+        assert!(tok.is_qwen35());
+        assert_eq!(tok.qwen_tool_call_ids(), None);
+    }
+
     #[test]
     fn gguf_inkling_pre_and_arch_fallbacks_enable_gpt4o_ascii_fast_path() {
-        fn build_tok_gguf(arch: &str, pre: Option<&str>) -> Tokenizer {
+        fn build_tok_gguf(arch: &str, pre: Option<&str>, tool_tokens: bool) -> Tokenizer {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("tok.gguf");
-            let vocab: Vec<String> = (0u8..=255u8).map(|b| Tokenizer::byte_encode(&[b])).collect();
+            let mut vocab: Vec<String> = (0u8..=255u8).map(|b| Tokenizer::byte_encode(&[b])).collect();
+            const TOOL_TOKENS: [&str; 6] = [
+                "<tool_call>",
+                "</tool_call>",
+                "<tool_response>",
+                "</tool_response>",
+                "<think>",
+                "</think>",
+            ];
+            if tool_tokens {
+                vocab.extend(TOOL_TOKENS.iter().map(|s| s.to_string()));
+            }
             let mut kv = Vec::new();
             let mut n_kv = 0u64;
             let mut push_str = |k: &str, v: &str| {
@@ -1772,6 +1940,20 @@ mod tests {
                 kv.extend_from_slice(s.as_bytes());
             }
             n_kv += 1;
+            if tool_tokens {
+                let k = "tokenizer.ggml.token_type";
+                let mut types: Vec<i32> = vec![1; 256];
+                types.extend(std::iter::repeat_n(4, TOOL_TOKENS.len()));
+                kv.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                kv.extend_from_slice(k.as_bytes());
+                kv.extend_from_slice(&9u32.to_le_bytes());
+                kv.extend_from_slice(&5u32.to_le_bytes());
+                kv.extend_from_slice(&(types.len() as u64).to_le_bytes());
+                for t in types {
+                    kv.extend_from_slice(&(t as u32).to_le_bytes());
+                }
+                n_kv += 1;
+            }
 
             let mut out = Vec::new();
             out.extend_from_slice(b"GGUF");
@@ -1784,16 +1966,20 @@ mod tests {
             Tokenizer::from_gguf(&g).unwrap()
         }
 
-        let t_inkling = build_tok_gguf("inkling2_loop", Some("inkling"));
+        let t_inkling = build_tok_gguf("inkling2_loop", Some("inkling"), false);
         assert!(t_inkling.is_gpt4o_pre, "pre_name == \"inkling\" must enable is_gpt4o_pre");
 
-        let t_arch_loop = build_tok_gguf("inkling2_loop", None);
+        let t_arch_loop = build_tok_gguf("inkling2_loop", None, false);
         assert!(t_arch_loop.is_gpt4o_pre, "arch == \"inkling2_loop\" fallback must enable is_gpt4o_pre");
 
-        let t_arch_ink2 = build_tok_gguf("inkling2", None);
+        let t_arch_ink2 = build_tok_gguf("inkling2", None, false);
         assert!(t_arch_ink2.is_gpt4o_pre, "arch == \"inkling2\" fallback must enable is_gpt4o_pre");
 
-        let t_qwen = build_tok_gguf("qwen35", Some("qwen35"));
+        let t_qwen = build_tok_gguf("qwen35", Some("qwen35"), false);
         assert!(!t_qwen.is_gpt4o_pre, "qwen35 must not enable is_gpt4o_pre");
+
+        let t = build_tok_gguf("qwen35moe", Some("qwen35"), true);
+        assert!(t.is_qwen35());
+        assert_eq!(t.qwen_tool_call_ids(), Some((256, 257)));
     }
 }
