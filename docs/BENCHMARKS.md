@@ -286,9 +286,9 @@ This measures warmed, single-request end-to-end tokens/s including prefill and H
 
 `nvidia/Nemotron-3-Diarization` labels who spoke when, up to 8 speakers, over whole recordings of any length (offline mode: 340-frame chunks, 40 frames of look-ahead, 264-frame speaker cache). It does not transcribe. `lunatic-local diarize` writes RTTM or JSON, and `transcribe --diarizer` / `serve --diarizer` attach its speakers to Cohere Transcribe 2.0 or Nemotron 3.5 ASR words. Metal only (Vulkan and Linux are not supported yet). Recipe and commands: [recipes/nemotron-3-diarization](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md).
 
-All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,719,476,736 B) with `lunatic-local` built `--release --features metal`. Each states the commit it was measured on, named as it is on this branch (based on lunatic-local `ecf2582`); `f33641c` is the diariser as submitted. Speed and step-profile figures were measured on the same diariser code on earlier lunatic-local bases. The upstream commits since then change none of the diariser's engine, kernel or shader files. Memory, DER and parity were measured on `f33641c` on `ecf2582`.
+All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,719,476,736 B) with `lunatic-local` built `--release --features metal`. Each states the commit it was measured on, named as it is on this branch (based on lunatic-local `ecf2582`); `f33641c` is the diariser as submitted. The `f33641c` speed row, the PyTorch and `diarize` timings, memory, DER and parity were measured on `f33641c` on `ecf2582`. The other speed rows and the step profile were measured on earlier lunatic-local bases; the upstream commits since then change none of the diariser's engine, kernel or shader files.
 
-**Speed** (`perf_diar --runs 3 --warmup 1`, median, 99.7 min Lisp talk, 5983.4 s, 16 kHz mono WAV):
+**Speed** (`perf_diar --runs 3 --warmup 1`, median, 99.7 min Lisp talk, 5983.4 s, 16 kHz mono WAV). Each row was measured in its own session, and the same binary's speed differs by up to about 25 % between sessions, so compare figures within a row, not across rows:
 
 | commit | change | total | RTFx |
 |---|---|---:|---:|
@@ -296,11 +296,12 @@ All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,71
 | `4c187c1` | each chunk's log-mel is computed during the previous step | 5.98 s (6.22 s before, medians of the 10 pairs outside two contention spikes; faster in 11 of all 12 alternating pairs, the slower one being a spike pair, 6.05 s vs 9.22 s) | |
 | `a7da153` | split-K `o_proj` and `fc2`, partials added by the next LayerNorm | 4.55 s (4.93 s before; 13 of 14 gated pairs faster, median 7 %) | |
 | `a7da153` | alternated with `a900ecd` in one pair with the GPU otherwise idle | 4.39 s (5.27 s for `a900ecd` in that pair) | 1364 (1134) |
-| `f33641c` | the diariser as submitted (no diariser change since `a7da153`), one `perf_diar` run with the GPU idle at its start | **4.60 s** | **1300** |
+| `f33641c` | the diariser as submitted (no diariser change since `a7da153`), on `ecf2582`, nothing else on the GPU; median of five `perf_diar` runs (5.29 to 5.84 s) | **5.62 s** | **1065** |
 
-- `lunatic-local diarize` on the same file at `f33641c`: 4634 ms total, 4454 ms of it in the encoder steps (1291x real time).
-- Reference: PyTorch f16 on the same GPU and file takes 5.63 s. The port is faster than that.
-- Noise: the GPU was shared with a running Qwen4 server and other work. The same binary run against itself differed by -10.9 to +14.0 % in paired runs, so a single pair resolves nothing under about 15 %. Only changes that were faster in nearly every alternating pair were kept.
+- In the same session as the `f33641c` row, the pre-rebase build of the same diariser code, alternated with the rebased one, took 5.87 and 5.82 s; the rebased build took 5.83 and 5.84 s. In an earlier session with the GPU idle, the same code took 4.60 s (1300x).
+- `lunatic-local diarize` on the same file at `f33641c`, same session: 5.19 and 5.21 s total, 5.09 and 5.11 s of it in the encoder steps (1153x and 1149x real time).
+- Reference: PyTorch f16 (`tools/diar_reference/run_reference.py --device mps --dtype f16`, features plus model) on the same GPU and file, same session: 6.79 and 7.29 s. In the session of the 4.60 s run it took 5.63 s. The port is 1.2 to 1.3 times faster in both sessions.
+- Noise: during tuning the GPU was shared with a running Qwen4 server and other work. The same binary run against itself differed by -10.9 to +14.0 % in paired runs, so a single pair resolves nothing under about 15 %. Only changes that were faster in nearly every alternating pair were kept.
 - Step profile at `a7da153` (`profile_step`, a 684-frame step, GPU idle, whole step 19.20 ms, down from 21.55 ms at `a900ecd`; 19.47 ms at `f33641c`): attention 5.03 ms (26.2 %), `fc2` 3.97 ms (20.7 %), `fc1` 3.92 ms (20.4 %), `qkv` 3.21 ms (16.7 %), `o_proj` 1.27 ms (6.7 %), LayerNorm 0.73 ms (3.8 %), RoPE split 0.33 ms (1.7 %), GELU 0.18 ms (0.9 %).
 - Tried and not kept (no gain over the whole file beyond noise, or slower): smaller GEMM tiles (32x16), a 32-query-row attention kernel, f16 accumulation.
 - **Open tuning candidate: attention.** At about 26 % of a step it is the largest single kind. A new kernel (for example 64-key blocks with fewer barriers and rescales) is estimated, not measured, to give 3-5 % and has not been built. The GEMMs already fill their last wave of threadgroups; a faster GEMM would mean changing the shared `qwen4_mm` kernel.

@@ -64,16 +64,16 @@ Benchmark: `perf_diar --model ~/Models/asr/nemotron-3-diarization --wav meeting.
 
 ## Measured Speed, Memory and Accuracy
 
-All **measured** on an Apple M4 Max (64 GB), `--release --features metal`, commit `f33641c` unless stated. Speeds were measured on the same diariser code before the branch was rebased onto lunatic-local `ecf2582`, which changes no diariser file. Full tables and method are in [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#nemotron-3-diarization-speaker-diarisation-on-apple-silicon-metal).
+All **measured** on an Apple M4 Max (64 GB), `--release --features metal`, commit `f33641c` on lunatic-local `ecf2582`, in one session with nothing else on the GPU. Full tables and method are in [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#nemotron-3-diarization-speaker-diarisation-on-apple-silicon-metal).
 
 | | value |
 |---|---|
-| Speed, 99.7 min recording (`perf_diar`, median of 3 after 1 warm-up) | **4.60 s total, 1300x real time** (5.21 s, 1149x for the first complete engine) |
-| `lunatic-local diarize`, same file | 4.63 s (1291x real time) |
-| Reference: PyTorch f16, same GPU and file | 5.63 s |
+| Speed, 99.7 min recording (`perf_diar`, median of 3 after 1 warm-up) | **5.62 s total, 1065x real time** (median of five runs, 5.29 to 5.84 s) |
+| `lunatic-local diarize`, same file | 5.19 s (1153x real time) |
+| Reference: PyTorch f16, same GPU and file | 6.79 to 7.29 s |
 | Peak memory, same file: maximum resident set size | 846 MB |
 | Peak memory, same file: macOS peak memory footprint (counts GPU-mapped memory) | 1.23 GB |
 | AMI DER, 6 meetings, 0 s collar, overlap scored | **8.44 %** (Transformers reference on the same meetings: 8.46 %) |
 | Step parity vs f32 CPU reference (bound 0.02) | worst 0.0128 |
 
-The GPU was shared with a running Qwen4 server, so timings carry about 15 % noise; see the benchmark notes. Open tuning candidate: attention is about 26 % of a step; a new kernel is estimated (not measured) at 3-5 %.
+The same binary's speed differs by up to about 15 % between runs and about 25 % between sessions (the same code took 4.60 s in another session, when PyTorch took 5.63 s), so compare figures from one session; see the benchmark notes. Open tuning candidate: attention is about 26 % of a step; a new kernel is estimated (not measured) at 3-5 %.
