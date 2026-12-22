@@ -11,10 +11,12 @@ The model labels speakers and does not transcribe. Pair it with Cohere Transcrib
 ## Download
 
 ```bash
-huggingface-cli download nvidia/Nemotron-3-Diarization --local-dir ~/Models/asr/nemotron-3-diarization
+huggingface-cli download nvidia/Nemotron-3-Diarization \
+  --include config.json model.safetensors processor_config.json \
+  --local-dir ~/Models/asr/nemotron-3-diarization
 ```
 
-The checkpoint (`config.json`, `model.safetensors`, `processor_config.json`; about 397 MB of f32 tensors) is read directly. Matrix weights are converted to f16 at load (189.7 MiB resident on the GPU); norms, biases and the head's `dense` / `out_proj` stay f32. There is no quantised option: q8_0 weights split one test recording's host across two speakers.
+The checkpoint (`config.json`, `model.safetensors`, `processor_config.json`; about 397 MB of f32 tensors) is read directly. Matrix weights (including `classifier.dense.weight`) are converted to f16 at load (189.7 MiB resident on the GPU); norms, biases, `silence_embeds` and `classifier.out_proj` stay f32. There is no quantised option: q8_0 weights split one test recording's host across two speakers.
 
 ## Build
 
@@ -35,7 +37,7 @@ cargo build --release --features metal --bin lunatic-local --bin perf_diar
 - `--format rttm|json` (default `rttm`). Speakers are lettered `A`, `B`, ... in order of first appearance.
 - `--threshold` (default 0.5) turns per-speaker activity into segments. `--min-speaker-s` (default 5.0) drops speaker slots with less speech than that in the whole file, unless no slot reaches it.
 - `--probs-out file.npy` writes the per-10 ms activity probabilities as an NPY float32 array of shape `(n, 8)`.
-- Audio shorter than one 80 ms encoder frame, empty audio and pure silence give zero segments and zero speakers.
+- Audio shorter than one 10 ms mel frame (< 160 samples), empty audio and pure silence give zero segments and zero speakers.
 
 **2. Transcribe with speakers:**
 

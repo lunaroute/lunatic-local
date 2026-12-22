@@ -28,6 +28,14 @@ fn config_rejects_other_model_type() {
 }
 
 #[test]
+fn config_rejects_unsupported_speakers_and_zero_chunk() {
+    let s = REAL_CONFIG.replace("\"num_speakers\": 8", "\"num_speakers\": 4");
+    assert!(Nemotron3DiarConfig::from_json(&s).is_err());
+    let s = REAL_CONFIG.replace("\"chunk_length\": 340", "\"chunk_length\": 0");
+    assert!(Nemotron3DiarConfig::from_json(&s).is_err());
+}
+
+#[test]
 fn is_diar_dir_checks_model_type() {
     let d = tempfile::tempdir().unwrap();
     assert!(!is_diar_dir(d.path()));

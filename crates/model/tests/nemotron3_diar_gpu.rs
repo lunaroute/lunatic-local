@@ -16,6 +16,14 @@ use vk::Gpu;
 
 const BOUND: f32 = 0.02;
 
+fn env_model_dir() -> Option<PathBuf> {
+    let Ok(m) = std::env::var("NEMOTRON_DIAR_DIR") else {
+        eprintln!("skip: NEMOTRON_DIAR_DIR must be set");
+        return None;
+    };
+    Some(PathBuf::from(m))
+}
+
 fn env_dirs() -> Option<(PathBuf, PathBuf)> {
     let (Ok(m), Ok(r)) = (std::env::var("NEMOTRON_DIAR_DIR"), std::env::var("NEMOTRON_DIAR_REF")) else {
         eprintln!("skip: NEMOTRON_DIAR_DIR and NEMOTRON_DIAR_REF must both be set");
@@ -107,7 +115,7 @@ fn teacher_forced_steps_match_reference() {
 
 #[test]
 fn run_step_without_embed_is_an_error() {
-    let Some((model_dir, _)) = env_dirs() else { return };
+    let Some(model_dir) = env_model_dir() else { return };
     let gpu = Gpu::new().unwrap();
     let mut eng = Nemotron3DiarGpu::load(&gpu, &model_dir).unwrap();
     let err = eng.run_step(&gpu, &[-1, -1], 2).err().expect("run_step before embed must fail");
@@ -214,7 +222,7 @@ fn long_clips_agree_with_reference() {
 
 #[test]
 fn degenerate_audio_returns_empty() {
-    let Some((model_dir, _)) = env_dirs() else { return };
+    let Some(model_dir) = env_model_dir() else { return };
     let gpu = Gpu::new().unwrap();
     let mut eng = Nemotron3DiarGpu::load(&gpu, &model_dir).unwrap();
     let opts = DiarOptions::default();
@@ -246,12 +254,9 @@ fn degenerate_audio_returns_empty() {
 /// overhead taken off, add up to the whole-step submit within 35%. Needs only the model.
 #[test]
 fn profile_step_kinds_sum_to_step() {
-    let Ok(model_dir) = std::env::var("NEMOTRON_DIAR_DIR") else {
-        eprintln!("skip: NEMOTRON_DIAR_DIR must be set");
-        return;
-    };
+    let Some(model_dir) = env_model_dir() else { return };
     let gpu = Gpu::new().unwrap();
-    let mut eng = Nemotron3DiarGpu::load(&gpu, Path::new(&model_dir)).unwrap();
+    let mut eng = Nemotron3DiarGpu::load(&gpu, &model_dir).unwrap();
     assert!(eng.profile_step(&gpu, 684).is_err(), "profile_step needs an embedded file");
     eng.embed(&gpu, &vec![0.0f32; 16_000]).unwrap();
     for l in [684usize, 380] {

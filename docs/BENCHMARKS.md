@@ -313,7 +313,7 @@ All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,71
 | maximum resident set size (`/usr/bin/time -l`) | 846,921,728 B (about 847 MB) |
 | macOS peak memory footprint (counts GPU-mapped memory) | 1,229,980,992 B (about 1.23 GB) |
 
-Weights are 189.7 MiB resident on the GPU (202.9 MiB with step scratch), plus 2 KiB of embeddings per 80 ms encoder frame (about 88 MiB, 92 MB, per hour of audio). With Cohere Transcribe 2.0 Full loaded beside it for `transcribe --diarizer`, the ASR engine holds 4117.8 MiB and the diariser 202.9 MiB.
+Weights are 189.7 MiB resident on the GPU (207.6 MiB with step scratch), plus 2 KiB of embeddings per 80 ms encoder frame (about 88 MiB, 92 MB, per hour of audio). With Cohere Transcribe 2.0 Full loaded beside it for `transcribe --diarizer`, the ASR engine holds 4117.8 MiB and the diariser 207.6 MiB.
 
 **Accuracy** (measured on `2916c7d` unless noted):
 

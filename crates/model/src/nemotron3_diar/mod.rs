@@ -81,10 +81,17 @@ impl Nemotron3DiarConfig {
             .ok_or_else(|| anyhow!("config.json: missing audio_config.rope_parameters.rope_theta"))?
             as f32;
         let num_speakers = uint(st, "num_speakers")?;
+        if num_speakers != N_SPK {
+            bail!("config.json: num_speakers {num_speakers} is not supported (expected {N_SPK})");
+        }
         let cache_len = uint(st, "speaker_cache_length")?;
         let silence_per_spk = uint(st, "speaker_cache_silence_frames_per_speaker")?;
-        if num_speakers == 0 || cache_len / num_speakers < silence_per_spk {
+        if cache_len / num_speakers < silence_per_spk {
             bail!("config.json: speaker cache {cache_len} too small for {num_speakers} speakers");
+        }
+        let chunk_len = uint(&root, "chunk_length")?;
+        if chunk_len == 0 {
+            bail!("config.json: chunk_length must be > 0");
         }
         // Same arithmetic as Nemotron3DiarizationSpeakerCache.__init__.
         let budget = (cache_len / num_speakers - silence_per_spk) as f64;
@@ -98,7 +105,7 @@ impl Nemotron3DiarConfig {
             n_mels: uint(audio, "num_mel_bins")?,
             rope_theta,
             head_hidden: uint(head, "hidden_size")?,
-            chunk_len: uint(&root, "chunk_length")?,
+            chunk_len,
             right_ctx: uint(&root, "chunk_right_context")?,
             fifo_len: uint(&root, "fifo_length")?,
             cache_len,

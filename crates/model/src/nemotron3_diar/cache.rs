@@ -46,7 +46,11 @@ pub struct CacheUpdate {
 /// Larger score first; equal scores by lowest index (`torch.topk(sorted=False)` leaves their order
 /// undefined). `-0.0 == 0.0`, as in torch.
 fn by_score_desc(scores: &[f32]) -> impl Fn(&usize, &usize) -> Ordering + '_ {
-    move |&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(Ordering::Equal).then(a.cmp(&b))
+    move |&a, &b| {
+        let sa = if scores[a] == 0.0 { 0.0 } else { scores[a] };
+        let sb = if scores[b] == 0.0 { 0.0 } else { scores[b] };
+        sb.total_cmp(&sa).then(a.cmp(&b))
+    }
 }
 
 /// Indices of the `k` largest of `scores` (all of them when `k >= len`), in no particular order.

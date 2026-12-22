@@ -87,10 +87,18 @@ pub fn check_args(
     }
     let mut opts = lunatic_asr::DiarOptions::default();
     if let Some(v) = threshold {
-        opts.threshold = v.parse().map_err(|_| format!("invalid --threshold '{v}'"))?;
+        let t: f32 = v.parse().map_err(|_| format!("invalid --threshold '{v}'"))?;
+        if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+            return Err(format!("invalid --threshold '{v}' (must be in 0..=1)"));
+        }
+        opts.threshold = t;
     }
     if let Some(v) = min_speaker_s {
-        opts.min_speaker_s = v.parse().map_err(|_| format!("invalid --min-speaker-s '{v}'"))?;
+        let s: f64 = v.parse().map_err(|_| format!("invalid --min-speaker-s '{v}'"))?;
+        if !s.is_finite() || s < 0.0 {
+            return Err(format!("invalid --min-speaker-s '{v}' (must be >= 0)"));
+        }
+        opts.min_speaker_s = s;
     }
     Ok(opts)
 }
@@ -194,5 +202,19 @@ mod tests {
         let payload = &b[10 + hlen..];
         assert_eq!(payload.len(), 64);
         assert_eq!(f32::from_le_bytes(payload[60..64].try_into().unwrap()), 0.5);
+    }
+
+    #[test]
+    fn check_args_rejects_nonfinite_and_out_of_range_floats() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "nemotron3_diarization"}"#).unwrap();
+        for bad in ["NaN", "inf", "-0.1", "1.5"] {
+            assert!(check_args(dir.path(), "rttm", Some(bad), None).is_err(), "threshold {bad}");
+        }
+        for bad in ["NaN", "inf", "-1"] {
+            assert!(check_args(dir.path(), "rttm", None, Some(bad)).is_err(), "min_speaker_s {bad}");
+        }
+        let ok = check_args(dir.path(), "json", Some("0.5"), Some("0")).unwrap();
+        assert_eq!((ok.threshold, ok.min_speaker_s), (0.5, 0.0));
     }
 }

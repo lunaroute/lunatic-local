@@ -9,6 +9,19 @@ use vk::{Buf, Gpu, Item};
 
 const L: usize = 381;
 
+fn try_gpu() -> Option<Gpu> {
+    match Gpu::new() {
+        Ok(g) => Some(g),
+        Err(e) => {
+            if std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1") {
+                panic!("LUNATIC_REQUIRE_GPU=1 but Gpu::new() failed: {e}");
+            }
+            eprintln!("skipping Metal diariser op test: {e}");
+            None
+        }
+    }
+}
+
 struct Rng(u64);
 impl Rng {
     fn next_u64(&mut self) -> u64 {
@@ -119,7 +132,7 @@ fn erf64_sanity() {
 
 #[test]
 fn gather_ln_matches_cpu() {
-    let gpu = Gpu::new().unwrap();
+    let Some(gpu) = try_gpu() else { return };
     const D: usize = 512;
     let n_enc = 500;
     let mut rng = Rng(1);
@@ -177,7 +190,7 @@ fn rope_table_layout() {
 
 #[test]
 fn qkv_rope_matches_cpu() {
-    let gpu = Gpu::new().unwrap();
+    let Some(gpu) = try_gpu() else { return };
     const H: usize = 8;
     const DH: usize = 64;
     const D: usize = H * DH;
@@ -223,7 +236,7 @@ fn qkv_rope_matches_cpu() {
 
 #[test]
 fn gelu_erf_matches_cpu() {
-    let gpu = Gpu::new().unwrap();
+    let Some(gpu) = try_gpu() else { return };
     const F: usize = 2048;
     let mut rng = Rng(3);
     // Pre-activation x + bias spans [-8, 8).
@@ -252,7 +265,7 @@ fn gelu_erf_matches_cpu() {
 
 #[test]
 fn bias_relu_matches_cpu() {
-    let gpu = Gpu::new().unwrap();
+    let Some(gpu) = try_gpu() else { return };
     let mut rng = Rng(4);
     for (cols, relu) in [(1536usize, 1u32), (192, 0), (512, 1), (512, 0)] {
         let (b_x, x) = buf_f16(&gpu, &rng.vec(L * cols, -2.0, 2.0));
@@ -285,7 +298,7 @@ fn bias_relu_matches_cpu() {
 
 #[test]
 fn head_out_matches_cpu() {
-    let gpu = Gpu::new().unwrap();
+    let Some(gpu) = try_gpu() else { return };
     const HD: usize = 192;
     const S: usize = 8;
     let rows = 8 * L;
@@ -338,7 +351,7 @@ fn enc_attn_key_count() {
     const DH: usize = 64;
     let t = L; // 381: neither the 64-row query tile nor the 32-key tile divides it
     let scale = 1.0f32 / 8.0;
-    let gpu = Gpu::new().unwrap();
+    let Some(gpu) = try_gpu() else { return };
     let mut rng = Rng(6);
     // Queries lean positive and the last key is a large constant, so that key dominates every
     // query's softmax: leaving it in or out changes the output far beyond f16 rounding.
@@ -411,7 +424,7 @@ fn enc_attn_key_count() {
 fn ln_splitk_matches_cpu_and_whisper() {
     use kernels::whisper::{pipe_whisp_op, whisp_push, WHISP_OP_ENC_LAYERNORM_F16};
     const D: usize = 512;
-    let gpu = Gpu::new().unwrap();
+    let Some(gpu) = try_gpu() else { return };
     let eps = 1e-5f32;
     let mut rng = Rng(9);
     let h0 = rng.vec(L * D, -20.0, 20.0);
