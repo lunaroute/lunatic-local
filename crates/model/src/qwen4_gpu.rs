@@ -1050,6 +1050,8 @@ pub struct Qwen4Gpu {
     cmd_copy_mtp_chain: Option<RecordedCmd>,
     prefill: Option<Qwen4Prefill>,
     pipes: Vec<Pipe>,
+    // Drain outstanding writes before releasing their destinations (field drop order).
+    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
     keep: Vec<Buf>,
     n_state_slots: usize,
     live_slot: usize,
@@ -1107,7 +1109,6 @@ pub struct Qwen4Gpu {
     scratch_res_in: Vec<f32>,
     scratch_ple_in: Vec<f32>,
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
     stream_bridges: std::collections::HashMap<usize, Vec<RecordedCmd>>,
     stream_shexp_only: Vec<RecordedCmd>,
     stream_hit_shexp: Vec<RecordedCmd>,

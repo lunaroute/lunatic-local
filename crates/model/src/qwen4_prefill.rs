@@ -1247,7 +1247,7 @@ impl Qwen4Prefill {
             if !tail_items.is_empty() {
                 total_secs += gpu.run_items(&tail_items, 1)?;
             }
-            streamer.drain_stage_inflight();
+            streamer.drain_stage_inflight()?;
             return Ok(total_secs);
         }
 

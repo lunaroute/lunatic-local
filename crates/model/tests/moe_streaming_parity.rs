@@ -697,6 +697,26 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
         dir_eng.reset_state(&gpu)?;
         dir_eng.generate_stream(&gpu, &prompt[..12], 8, None, &mut |t| { gen_dir.push(t); true })?;
         assert_eq!(gen_ref, gen_dir, "direct_gguf 8-token generation mismatch");
+
+        // An I/O failure after a slot is reserved must not turn into an all-ready hit.
+        let broken_dir = tempfile::tempdir_in(tmp.path())?;
+        let broken = build_toy_qwen35_moe(broken_dir.path())?;
+        let bg = Gguf::open(&broken)?;
+        let path = broken.with_extension("moe.qsc");
+        let mut hdr = sidecar::build_moe_streaming(&bg, &path, 16384, MoeBundleOpts { direct_gguf: true, ..Default::default() })?;
+        // Point a projection past EOF instead of truncating an active mmap.
+        hdr.bundles[0].pinned_params_offs[0] = broken.metadata()?.len();
+        std::os::unix::fs::FileExt::write_all_at(&std::fs::OpenOptions::new().write(true).open(&path)?, &hdr.to_bytes(), 0)?;
+        let bs = Sidecar::open(&path)?;
+        match Qwen35Gpu::new(&bg, &cfg, &bs, &gpu, 256, 1, false) {
+            Err(e) => assert!(format!("{e:#}").contains("compact MoE shard"), "unexpected construction failure: {e:#}"),
+            Ok(mut failing) => {
+                for _ in 0..2 {
+                    assert!(failing.step_logits(&gpu, 5, 0).is_err(), "compact read error was ignored");
+                }
+                assert!(failing.flush_moe_profile().is_err());
+            }
+        }
     }
 
     Ok(())

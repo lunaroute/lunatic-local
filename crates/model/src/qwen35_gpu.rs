@@ -1269,6 +1269,8 @@ pub struct Qwen35Gpu {
     last_prefix_report: prefix_cache::PrefixReport,
     governor: SpecGovernor,
     think_tok_id: Option<u32>,
+    // Drain outstanding writes before releasing their destinations (field drop order).
+    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
     keep: Vec<Buf>,
     #[allow(dead_code)]
     pipes: Vec<Pipe>,
@@ -1331,7 +1333,6 @@ pub struct Qwen35Gpu {
     emb_row_bytes: usize,
     tok_hist: Vec<u32>,
     mrope_delta: Cell<i32>,
-    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
     stream_bridges: std::collections::HashMap<usize, Vec<RecordedCmd>>,
     stream_shexp_only: std::collections::HashMap<usize, Vec<RecordedCmd>>,
     stream_hit_shexp: std::collections::HashMap<usize, Vec<RecordedCmd>>,

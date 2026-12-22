@@ -1082,7 +1082,7 @@ impl Qwen35Prefill {
                 idx += 1;
             }
             total_secs += flush_seg(&mut cur_pushes, &mut cur_meta)?;
-            streamer.drain_stage_inflight();
+            streamer.drain_stage_inflight()?;
             return Ok(total_secs);
         }
 
