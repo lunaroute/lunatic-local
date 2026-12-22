@@ -1,6 +1,6 @@
 # Speech recognition on Intel Arc B390
 
-Linux Vulkan uses SIMD16 XMX (8×16×16 FP16 inputs, FP32 accumulation) for projections and Whisper/Cohere encoder attention. Reductions use SIMD32. Nemotron retains relative attention. Whisper and Nemotron have no CPU inference fallback; Cohere Transcribe 2.0 Nano and Full also run on x86_64 CPU (`--device cpu`, see the [CPU recipe](cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md)).
+Linux Vulkan uses SIMD16 XMX (8×16×16 FP16 inputs, FP32 accumulation) for projections and Whisper/Cohere encoder attention. Reductions use SIMD32. Nemotron retains relative attention. Nemotron has no CPU inference fallback; Cohere Transcribe 2.0 (Nano and Full) and Whisper Large v3 / Turbo also run on x86_64 CPU (`--device cpu`, see the [Cohere CPU recipe](cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) and [Whisper CPU recipe](whisper-v3/whisper-v3-cpu.md)).
 
 ```bash
 cargo build --release --locked --bin lunatic-local --bin perf_cohere_asr --bin perf_nemotron_asr --bin perf_whisper

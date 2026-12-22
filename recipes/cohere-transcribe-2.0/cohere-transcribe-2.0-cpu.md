@@ -14,7 +14,7 @@ MODEL=/path/to/cohere-transcribe-2.0-nano
 ./perf_cohere_asr --model "$MODEL" --wav jfk.wav --quant q4_1 --device cpu --runs 5 --warmup 2
 ```
 
-The CPU backend is always compiled into `lunatic-asr`. `--device cpu` selects it explicitly; when no ASR-capable GPU exists, `AsrEngine::load(..., None)` / omitted `--device` automatically falls back to CPU for Cohere Nano and Full (exact checkpoint dimensions are validated; other checkpoints and families are GPU-only). `lunatic-local probe --type asr` reports RAM-budgeted `x86-cpu` rows, and `lunatic-local catalog --hardware x86-cpu --type asr` lists the seven CPU presets (`q4_0`, `q4_1`, `q5_0`, `q8_0`, `f16`, `bf16`, `hybrid`) for both Nano and Full.
+The CPU backend is always compiled into `lunatic-asr`. `--device cpu` selects it explicitly; when no ASR-capable GPU exists, `AsrEngine::load(..., None)` / omitted `--device` automatically falls back to CPU for Cohere Nano and Full (exact checkpoint dimensions are validated) and for standard Whisper geometries (see [the Whisper CPU recipe](../whisper-v3/whisper-v3-cpu.md)); Nemotron models are GPU-only. `lunatic-local probe --type asr` reports RAM-budgeted `x86-cpu` rows, and `lunatic-local catalog --hardware x86-cpu --type asr` lists the seven CPU presets (`q4_0`, `q4_1`, `q5_0`, `q8_0`, `f16`, `bf16`, `hybrid`) for both Nano and Full.
 
 Environment overrides:
 - `LUNATIC_ASR_SIMD=auto|scalar|avx2|avx512` — force a kernel path (an unavailable path errors at load).

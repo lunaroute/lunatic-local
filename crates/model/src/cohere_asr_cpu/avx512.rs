@@ -520,6 +520,117 @@ pub(super) unsafe fn attn_head_avx512(
     weights: *mut f32,
     store_weights: bool,
 ) {
+    // Fast single-query online FlashAttention for dh == 64 (Whisper decoder cross-attn
+    // and self-attn) when per-key weights do not need to be stored: zero heap allocation
+    // for T=1500 and single fused K+V sweep in 16-key AVX-512 blocks.
+    if dh == 64 && !store_weights && t >= 16 {
+        let q0 = unsafe { _mm512_loadu_ps(q) };
+        let q1 = unsafe { _mm512_loadu_ps(q.add(16)) };
+        let q2 = unsafe { _mm512_loadu_ps(q.add(32)) };
+        let q3 = unsafe { _mm512_loadu_ps(q.add(48)) };
+        let mut m_run = f32::NEG_INFINITY;
+        let mut l_run = 0.0f32;
+        let mut acc0 = _mm512_setzero_ps();
+        let mut acc1 = _mm512_setzero_ps();
+        let mut acc2 = _mm512_setzero_ps();
+        let mut acc3 = _mm512_setzero_ps();
+        let mut blk = [0.0f32; 16];
+        let mut tk = 0usize;
+        while tk + 16 <= t {
+            for g in 0..4 {
+                let kr = unsafe { k.add((tk + g * 4) * 64) };
+                macro_rules! kdot {
+                    ($off:expr) => {{
+                        let kp = kr.add($off);
+                        _mm512_fmadd_ps(
+                            q3,
+                            _mm512_loadu_ps(kp.add(48)),
+                            _mm512_fmadd_ps(
+                                q2,
+                                _mm512_loadu_ps(kp.add(32)),
+                                _mm512_fmadd_ps(
+                                    q1,
+                                    _mm512_loadu_ps(kp.add(16)),
+                                    _mm512_mul_ps(q0, _mm512_loadu_ps(kp)),
+                                ),
+                            ),
+                        )
+                    }};
+                }
+                let s4 = unsafe { hsum4_512(kdot!(0), kdot!(64), kdot!(128), kdot!(192)) };
+                unsafe { _mm_storeu_ps(blk.as_mut_ptr().add(g * 4), s4) };
+            }
+            let sv = unsafe { _mm512_loadu_ps(blk.as_ptr()) };
+            let m_blk = _mm512_reduce_max_ps(sv);
+            let m_new = m_run.max(m_blk);
+            if m_run > f32::NEG_INFINITY {
+                let alpha = (m_run - m_new).exp();
+                l_run *= alpha;
+                let av = _mm512_set1_ps(alpha);
+                acc0 = _mm512_mul_ps(acc0, av);
+                acc1 = _mm512_mul_ps(acc1, av);
+                acc2 = _mm512_mul_ps(acc2, av);
+                acc3 = _mm512_mul_ps(acc3, av);
+            }
+            m_run = m_new;
+            let wv = unsafe { exp512_ps(_mm512_sub_ps(sv, _mm512_set1_ps(m_new))) };
+            l_run += _mm512_reduce_add_ps(wv);
+            unsafe { _mm512_storeu_ps(blk.as_mut_ptr(), wv) };
+            for j in 0..16 {
+                let vr = unsafe { v.add((tk + j) * 64) };
+                let w = _mm512_set1_ps(blk[j]);
+                acc0 = _mm512_fmadd_ps(w, unsafe { _mm512_loadu_ps(vr) }, acc0);
+                acc1 = _mm512_fmadd_ps(w, unsafe { _mm512_loadu_ps(vr.add(16)) }, acc1);
+                acc2 = _mm512_fmadd_ps(w, unsafe { _mm512_loadu_ps(vr.add(32)) }, acc2);
+                acc3 = _mm512_fmadd_ps(w, unsafe { _mm512_loadu_ps(vr.add(48)) }, acc3);
+            }
+            tk += 16;
+        }
+        while tk < t {
+            let kp = unsafe { k.add(tk * 64) };
+            let s = _mm512_reduce_add_ps(_mm512_fmadd_ps(
+                q3,
+                unsafe { _mm512_loadu_ps(kp.add(48)) },
+                _mm512_fmadd_ps(
+                    q2,
+                    unsafe { _mm512_loadu_ps(kp.add(32)) },
+                    _mm512_fmadd_ps(
+                        q1,
+                        unsafe { _mm512_loadu_ps(kp.add(16)) },
+                        _mm512_mul_ps(q0, unsafe { _mm512_loadu_ps(kp) }),
+                    ),
+                ),
+            ));
+            let m_new = m_run.max(s);
+            if m_run > f32::NEG_INFINITY {
+                let alpha = (m_run - m_new).exp();
+                l_run *= alpha;
+                let av = _mm512_set1_ps(alpha);
+                acc0 = _mm512_mul_ps(acc0, av);
+                acc1 = _mm512_mul_ps(acc1, av);
+                acc2 = _mm512_mul_ps(acc2, av);
+                acc3 = _mm512_mul_ps(acc3, av);
+            }
+            m_run = m_new;
+            let w = (s - m_new).exp();
+            l_run += w;
+            let vr = unsafe { v.add(tk * 64) };
+            let wv = _mm512_set1_ps(w);
+            acc0 = _mm512_fmadd_ps(wv, unsafe { _mm512_loadu_ps(vr) }, acc0);
+            acc1 = _mm512_fmadd_ps(wv, unsafe { _mm512_loadu_ps(vr.add(16)) }, acc1);
+            acc2 = _mm512_fmadd_ps(wv, unsafe { _mm512_loadu_ps(vr.add(32)) }, acc2);
+            acc3 = _mm512_fmadd_ps(wv, unsafe { _mm512_loadu_ps(vr.add(48)) }, acc3);
+            tk += 1;
+        }
+        let iv = _mm512_set1_ps(1.0 / l_run);
+        unsafe {
+            _mm512_storeu_ps(out, _mm512_mul_ps(acc0, iv));
+            _mm512_storeu_ps(out.add(16), _mm512_mul_ps(acc1, iv));
+            _mm512_storeu_ps(out.add(32), _mm512_mul_ps(acc2, iv));
+            _mm512_storeu_ps(out.add(48), _mm512_mul_ps(acc3, iv));
+        }
+        return;
+    }
     let mut stack_scores = [0.0f32; 512];
     let mut heap_scores;
     let scores: &mut [f32] = if t <= 512 {
@@ -630,19 +741,231 @@ pub(super) unsafe fn attention_range_avx512(
     qs: usize,
     qe: usize,
 ) {
-    let mut stack0 = [0.0f32; 512];
-    let mut stack1 = [0.0f32; 512];
-    let mut heap0;
-    let mut heap1;
-    let (scores0, scores1): (&mut [f32], &mut [f32]) = if t <= 512 {
-        (&mut stack0[..t], &mut stack1[..t])
+    const BQ: usize = 4;
+    let mut stack = [[0.0f32; 512]; BQ];
+    let mut heap;
+    let scores_buf: &mut [f32] = if t <= 512 {
+        unsafe { std::slice::from_raw_parts_mut(stack.as_mut_ptr().cast::<f32>(), BQ * 512) }
     } else {
-        heap0 = vec![0.0f32; t];
-        heap1 = vec![0.0f32; t];
-        (&mut heap0[..], &mut heap1[..])
+        heap = vec![0.0f32; BQ * t];
+        &mut heap[..]
     };
+    let s_stride = if t <= 512 { 512 } else { t };
     let nvec = dh / 16;
     let mut tq = qs;
+
+    // Fast path for dh == 64 (Whisper Large v3 / Turbo, 4 zmm per head):
+    // block-16 online FlashAttention over 4 queries simultaneously — zero heap
+    // allocation, zero scores array reload, and single fused K+V pass per 16-key tile.
+    if dh == 64 {
+        while tq + 4 <= qe {
+            let q0 = unsafe { q_head.add(tq * 64) };
+            let q1 = unsafe { q0.add(64) };
+            let q2 = unsafe { q1.add(64) };
+            let q3 = unsafe { q2.add(64) };
+            let q00 = unsafe { _mm512_loadu_ps(q0) };
+            let q01 = unsafe { _mm512_loadu_ps(q0.add(16)) };
+            let q02 = unsafe { _mm512_loadu_ps(q0.add(32)) };
+            let q03 = unsafe { _mm512_loadu_ps(q0.add(48)) };
+            let q10 = unsafe { _mm512_loadu_ps(q1) };
+            let q11 = unsafe { _mm512_loadu_ps(q1.add(16)) };
+            let q12 = unsafe { _mm512_loadu_ps(q1.add(32)) };
+            let q13 = unsafe { _mm512_loadu_ps(q1.add(48)) };
+            let q20 = unsafe { _mm512_loadu_ps(q2) };
+            let q21 = unsafe { _mm512_loadu_ps(q2.add(16)) };
+            let q22 = unsafe { _mm512_loadu_ps(q2.add(32)) };
+            let q23 = unsafe { _mm512_loadu_ps(q2.add(48)) };
+            let q30 = unsafe { _mm512_loadu_ps(q3) };
+            let q31 = unsafe { _mm512_loadu_ps(q3.add(16)) };
+            let q32 = unsafe { _mm512_loadu_ps(q3.add(32)) };
+            let q33 = unsafe { _mm512_loadu_ps(q3.add(48)) };
+
+            let mut m_run = [f32::NEG_INFINITY; 4];
+            let mut l_run = [0.0f32; 4];
+            let mut acc = [[_mm512_setzero_ps(); 4]; 4];
+            let mut blk = [[0.0f32; 16]; 4];
+            let mut tk = 0usize;
+            while tk + 16 <= t {
+                for g in 0..4 {
+                    let kr = unsafe { k_head.add((tk + g * 4) * 64) };
+                    macro_rules! key_dots {
+                        ($kptr:expr) => {{
+                            let kp = $kptr;
+                            let kv0 = unsafe { _mm512_loadu_ps(kp) };
+                            let kv1 = unsafe { _mm512_loadu_ps(kp.add(16)) };
+                            let kv2 = unsafe { _mm512_loadu_ps(kp.add(32)) };
+                            let kv3 = unsafe { _mm512_loadu_ps(kp.add(48)) };
+                            let a0 = _mm512_fmadd_ps(
+                                q03,
+                                kv3,
+                                _mm512_fmadd_ps(
+                                    q02,
+                                    kv2,
+                                    _mm512_fmadd_ps(q01, kv1, _mm512_mul_ps(q00, kv0)),
+                                ),
+                            );
+                            let a1 = _mm512_fmadd_ps(
+                                q13,
+                                kv3,
+                                _mm512_fmadd_ps(
+                                    q12,
+                                    kv2,
+                                    _mm512_fmadd_ps(q11, kv1, _mm512_mul_ps(q10, kv0)),
+                                ),
+                            );
+                            let a2 = _mm512_fmadd_ps(
+                                q23,
+                                kv3,
+                                _mm512_fmadd_ps(
+                                    q22,
+                                    kv2,
+                                    _mm512_fmadd_ps(q21, kv1, _mm512_mul_ps(q20, kv0)),
+                                ),
+                            );
+                            let a3 = _mm512_fmadd_ps(
+                                q33,
+                                kv3,
+                                _mm512_fmadd_ps(
+                                    q32,
+                                    kv2,
+                                    _mm512_fmadd_ps(q31, kv1, _mm512_mul_ps(q30, kv0)),
+                                ),
+                            );
+                            unsafe { hsum4_512(a0, a1, a2, a3) }
+                        }};
+                    }
+                    let s0 = key_dots!(kr);
+                    let s1 = key_dots!(unsafe { kr.add(64) });
+                    let s2 = key_dots!(unsafe { kr.add(128) });
+                    let s3 = key_dots!(unsafe { kr.add(192) });
+                    let t01 = _mm_unpacklo_ps(s0, s1);
+                    let t23 = _mm_unpacklo_ps(s2, s3);
+                    let u01 = _mm_unpackhi_ps(s0, s1);
+                    let u23 = _mm_unpackhi_ps(s2, s3);
+                    unsafe {
+                        _mm_storeu_ps(blk[0].as_mut_ptr().add(g * 4), _mm_movelh_ps(t01, t23));
+                        _mm_storeu_ps(blk[1].as_mut_ptr().add(g * 4), _mm_movehl_ps(t23, t01));
+                        _mm_storeu_ps(blk[2].as_mut_ptr().add(g * 4), _mm_movelh_ps(u01, u23));
+                        _mm_storeu_ps(blk[3].as_mut_ptr().add(g * 4), _mm_movehl_ps(u23, u01));
+                    }
+                }
+                for qi in 0..4 {
+                    let sv = unsafe { _mm512_loadu_ps(blk[qi].as_ptr()) };
+                    let m_blk = _mm512_reduce_max_ps(sv);
+                    let m_new = m_run[qi].max(m_blk);
+                    if m_run[qi] > f32::NEG_INFINITY {
+                        let alpha = (m_run[qi] - m_new).exp();
+                        l_run[qi] *= alpha;
+                        let av = _mm512_set1_ps(alpha);
+                        acc[qi][0] = _mm512_mul_ps(acc[qi][0], av);
+                        acc[qi][1] = _mm512_mul_ps(acc[qi][1], av);
+                        acc[qi][2] = _mm512_mul_ps(acc[qi][2], av);
+                        acc[qi][3] = _mm512_mul_ps(acc[qi][3], av);
+                    }
+                    m_run[qi] = m_new;
+                    let wv = unsafe { exp512_ps(_mm512_sub_ps(sv, _mm512_set1_ps(m_new))) };
+                    l_run[qi] += _mm512_reduce_add_ps(wv);
+                    unsafe { _mm512_storeu_ps(blk[qi].as_mut_ptr(), wv) };
+                }
+                for j in 0..16 {
+                    let vr = unsafe { v_head.add((tk + j) * 64) };
+                    let vv0 = unsafe { _mm512_loadu_ps(vr) };
+                    let vv1 = unsafe { _mm512_loadu_ps(vr.add(16)) };
+                    let vv2 = unsafe { _mm512_loadu_ps(vr.add(32)) };
+                    let vv3 = unsafe { _mm512_loadu_ps(vr.add(48)) };
+                    let w0 = _mm512_set1_ps(blk[0][j]);
+                    let w1 = _mm512_set1_ps(blk[1][j]);
+                    let w2 = _mm512_set1_ps(blk[2][j]);
+                    let w3 = _mm512_set1_ps(blk[3][j]);
+                    acc[0][0] = _mm512_fmadd_ps(w0, vv0, acc[0][0]);
+                    acc[0][1] = _mm512_fmadd_ps(w0, vv1, acc[0][1]);
+                    acc[0][2] = _mm512_fmadd_ps(w0, vv2, acc[0][2]);
+                    acc[0][3] = _mm512_fmadd_ps(w0, vv3, acc[0][3]);
+                    acc[1][0] = _mm512_fmadd_ps(w1, vv0, acc[1][0]);
+                    acc[1][1] = _mm512_fmadd_ps(w1, vv1, acc[1][1]);
+                    acc[1][2] = _mm512_fmadd_ps(w1, vv2, acc[1][2]);
+                    acc[1][3] = _mm512_fmadd_ps(w1, vv3, acc[1][3]);
+                    acc[2][0] = _mm512_fmadd_ps(w2, vv0, acc[2][0]);
+                    acc[2][1] = _mm512_fmadd_ps(w2, vv1, acc[2][1]);
+                    acc[2][2] = _mm512_fmadd_ps(w2, vv2, acc[2][2]);
+                    acc[2][3] = _mm512_fmadd_ps(w2, vv3, acc[2][3]);
+                    acc[3][0] = _mm512_fmadd_ps(w3, vv0, acc[3][0]);
+                    acc[3][1] = _mm512_fmadd_ps(w3, vv1, acc[3][1]);
+                    acc[3][2] = _mm512_fmadd_ps(w3, vv2, acc[3][2]);
+                    acc[3][3] = _mm512_fmadd_ps(w3, vv3, acc[3][3]);
+                }
+                tk += 16;
+            }
+            while tk < t {
+                let kr = unsafe { k_head.add(tk * 64) };
+                let kv0 = unsafe { _mm512_loadu_ps(kr) };
+                let kv1 = unsafe { _mm512_loadu_ps(kr.add(16)) };
+                let kv2 = unsafe { _mm512_loadu_ps(kr.add(32)) };
+                let kv3 = unsafe { _mm512_loadu_ps(kr.add(48)) };
+                let a0 = _mm512_fmadd_ps(
+                    q03,
+                    kv3,
+                    _mm512_fmadd_ps(q02, kv2, _mm512_fmadd_ps(q01, kv1, _mm512_mul_ps(q00, kv0))),
+                );
+                let a1 = _mm512_fmadd_ps(
+                    q13,
+                    kv3,
+                    _mm512_fmadd_ps(q12, kv2, _mm512_fmadd_ps(q11, kv1, _mm512_mul_ps(q10, kv0))),
+                );
+                let a2 = _mm512_fmadd_ps(
+                    q23,
+                    kv3,
+                    _mm512_fmadd_ps(q22, kv2, _mm512_fmadd_ps(q21, kv1, _mm512_mul_ps(q20, kv0))),
+                );
+                let a3 = _mm512_fmadd_ps(
+                    q33,
+                    kv3,
+                    _mm512_fmadd_ps(q32, kv2, _mm512_fmadd_ps(q31, kv1, _mm512_mul_ps(q30, kv0))),
+                );
+                let mut vals = [0.0f32; 4];
+                unsafe { _mm_storeu_ps(vals.as_mut_ptr(), hsum4_512(a0, a1, a2, a3)) };
+                let vr = unsafe { v_head.add(tk * 64) };
+                let vv0 = unsafe { _mm512_loadu_ps(vr) };
+                let vv1 = unsafe { _mm512_loadu_ps(vr.add(16)) };
+                let vv2 = unsafe { _mm512_loadu_ps(vr.add(32)) };
+                let vv3 = unsafe { _mm512_loadu_ps(vr.add(48)) };
+                for qi in 0..4 {
+                    let s = vals[qi];
+                    let m_new = m_run[qi].max(s);
+                    if m_run[qi] > f32::NEG_INFINITY {
+                        let alpha = (m_run[qi] - m_new).exp();
+                        l_run[qi] *= alpha;
+                        let av = _mm512_set1_ps(alpha);
+                        acc[qi][0] = _mm512_mul_ps(acc[qi][0], av);
+                        acc[qi][1] = _mm512_mul_ps(acc[qi][1], av);
+                        acc[qi][2] = _mm512_mul_ps(acc[qi][2], av);
+                        acc[qi][3] = _mm512_mul_ps(acc[qi][3], av);
+                    }
+                    m_run[qi] = m_new;
+                    let w = (s - m_new).exp();
+                    l_run[qi] += w;
+                    let wv = _mm512_set1_ps(w);
+                    acc[qi][0] = _mm512_fmadd_ps(wv, vv0, acc[qi][0]);
+                    acc[qi][1] = _mm512_fmadd_ps(wv, vv1, acc[qi][1]);
+                    acc[qi][2] = _mm512_fmadd_ps(wv, vv2, acc[qi][2]);
+                    acc[qi][3] = _mm512_fmadd_ps(wv, vv3, acc[qi][3]);
+                }
+                tk += 1;
+            }
+            for qi in 0..4 {
+                let iv = _mm512_set1_ps(1.0 / l_run[qi]);
+                let out_q = unsafe { out_base.add((tq + qi) * out_stride) };
+                for g in 0..4 {
+                    unsafe { _mm512_storeu_ps(out_q.add(g * 16), _mm512_mul_ps(acc[qi][g], iv)) };
+                }
+            }
+            tq += 4;
+        }
+    }
+
+    let (scores0_all, scores1_rest) = scores_buf.split_at_mut(s_stride);
+    let scores0 = &mut scores0_all[..t];
+    let scores1 = &mut scores1_rest[..t];
     // Process 2 queries per sweep over K and V to halve K/V memory traffic.
     while tq + 2 <= qe {
         let q0 = unsafe { q_head.add(tq * dh) };

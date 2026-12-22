@@ -1,11 +1,12 @@
 //! Lean, embeddable Rust ASR library for **Cohere Transcribe 2.0**, **NVIDIA Nemotron 3.5 ASR**,
-//! and **OpenAI Whisper Large v3 / v3-Turbo** across x86_64 CPU (Cohere Nano), Apple Silicon Metal,
+//! and **OpenAI Whisper Large v3 / v3-Turbo** across x86_64 CPU (Cohere Nano/Full & Whisper), Apple Silicon Metal,
 //! Linux Vulkan (AMD RDNA / Intel Arc), and NVIDIA CUDA — without pulling in `tokio`, `hyper`, or
 //! the CLI HTTP server.
 //!
 //! # Supported Platforms & Features
-//! - **x86_64 CPU (`--no-default-features`):** Cohere Transcribe 2.0 on CPU with AVX2/FMA/AVX-512
-//!   dispatch and scalar fallback (`AsrEngine::load_cpu` or automatic fallback for Nano).
+//! - **x86_64 CPU (`--no-default-features`):** Cohere Transcribe 2.0 (Nano / Full) and OpenAI
+//!   Whisper Large v3 / v3 Turbo on CPU with AVX2/FMA/AVX-512 dispatch and scalar fallback
+//!   (`AsrEngine::load_cpu` or automatic fallback when no ASR-capable GPU is present).
 //! - **macOS (Apple Silicon `aarch64`, macOS 15+):** `default-features = false, features = ["metal"]`
 //!   (or default `gpu` feature). Compiles embedded MSL shaders at runtime; no Xcode Metal CLI needed.
 //! - **Linux (`x86_64`, AMD RDNA / Intel Arc):** `features = ["vulkan"]` (or default `gpu`).
@@ -23,6 +24,8 @@ pub use model::cohere_asr::{
 };
 pub use model::cohere_audio::{decode_audio_16k_mono, decode_wav_16k_mono, load_wav_16k_mono, SAMPLE_RATE};
 use model::cohere_asr::CohereAsrConfig;
+use model::whisper::WhisperConfig;
+use model::whisper_cpu::WhisperCpu;
 
 /// Alias for per-utterance transcription timing & word timestamps.
 pub type TranscribeTiming = CohereTiming;
@@ -325,6 +328,7 @@ impl Default for TranscribeOptions {
 
 enum BackendEngine {
     CohereCpu(model::cohere_asr_cpu::CohereAsrCpu),
+    WhisperCpu(model::whisper_cpu::WhisperCpu),
     #[cfg(feature = "cuda")]
     CohereCuda(cuda::CohereAsrCuda),
     #[cfg(feature = "cuda")]
@@ -361,7 +365,7 @@ enum AutoChoice {
 
 fn choose_auto_backend(
     family: ModelFamily,
-    nano_compatible: bool,
+    cpu_compatible: bool,
     cuda_ready: bool,
     gpu_ready: bool,
 ) -> AutoChoice {
@@ -371,7 +375,7 @@ fn choose_auto_backend(
     if gpu_ready {
         return AutoChoice::Gpu;
     }
-    if family == ModelFamily::CohereTranscribe && nano_compatible {
+    if matches!(family, ModelFamily::CohereTranscribe | ModelFamily::Whisper) && cpu_compatible {
         AutoChoice::Cpu
     } else {
         AutoChoice::Unsupported
@@ -480,20 +484,24 @@ fn load_vulkan_engine(info: &ModelInfo, dir: &Path, quant_s: &str) -> Result<Bac
 }
 
 impl AsrEngine {
-    /// Load the CPU Cohere engine explicitly (any architecture; AVX2/AVX-512 dispatched when
-    /// available). Only `cohere_asr_v2` checkpoints are supported on CPU.
+    /// Load the CPU engine explicitly (any architecture; AVX2/AVX-512 dispatched when
+    /// available). Supports `cohere_asr_v2` and `whisper` checkpoints.
     pub fn load_cpu(dir: &Path, quant: Option<&str>) -> Result<Self> {
         let info = inspect_model(dir)?
-            .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2)", dir.display()))?;
-        anyhow::ensure!(
-            info.family == ModelFamily::CohereTranscribe,
-            "CPU backend supports Cohere Transcribe 2.0 only (got {})",
-            info.family.as_str()
-        );
+            .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2 or whisper)", dir.display()))?;
         let quant_s = quant.unwrap_or(info.default_quant);
         let q = CohereQuant::from_str(quant_s)?;
-        let e = model::cohere_asr_cpu::CohereAsrCpu::load(dir, q)?;
-        Ok(Self { info, inner: BackendEngine::CohereCpu(e) })
+        let inner = match info.family {
+            ModelFamily::CohereTranscribe => {
+                BackendEngine::CohereCpu(model::cohere_asr_cpu::CohereAsrCpu::load(dir, q)?)
+            }
+            ModelFamily::Whisper => BackendEngine::WhisperCpu(WhisperCpu::load(dir, q)?),
+            other => bail!(
+                "CPU backend supports Cohere Transcribe 2.0 and Whisper only (got {})",
+                other.as_str()
+            ),
+        };
+        Ok(Self { info, inner })
     }
 
     /// Load an ASR model directory (`cohere_asr_v2`, `nemotron3_5_asr`, or `whisper`).
@@ -501,8 +509,9 @@ impl AsrEngine {
     /// - `quant`: optional quantization preset (e.g. `"hybrid"`, `"q4_1"`, `"q8_0"`, `"f16"`).
     ///   Defaults to [`ModelInfo::default_quant`].
     /// - `device`: optional CUDA device ordinal (or `None` to auto-select). With `None`, a
-    ///   capable GPU is preflighted first; Cohere Nano falls back to the CPU engine when none
-    ///   is usable. An explicit ordinal never falls back to CPU.
+    ///   capable GPU is preflighted first; validated Cohere Nano/Full and standard Whisper
+    ///   geometries fall back to the CPU engine when none is usable. An explicit ordinal never
+    ///   falls back to CPU.
     pub fn load(dir: &Path, quant: Option<&str>, device: Option<usize>) -> Result<Self> {
         let info = inspect_model(dir)?
             .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2, nemotron3_5_asr, or whisper)", dir.display()))?;
@@ -536,12 +545,18 @@ impl AsrEngine {
         let gpu_ready = gpu_asr_available();
         #[cfg(not(feature = "gpu"))]
         let gpu_ready = false;
-        let nano_compatible = info.family == ModelFamily::CohereTranscribe
-            && match CohereAsrConfig::from_dir(dir) {
+        let cpu_compatible = match info.family {
+            ModelFamily::CohereTranscribe => match CohereAsrConfig::from_dir(dir) {
                 Ok(cfg) => model::cohere_asr_cpu::CohereAsrCpu::supports_auto_fallback(&cfg),
                 Err(_) => false,
-            };
-        match choose_auto_backend(info.family, nano_compatible, cuda_ready, gpu_ready) {
+            },
+            ModelFamily::Whisper => match WhisperConfig::from_dir(dir) {
+                Ok(cfg) => model::whisper_cpu::supports_auto_fallback(&cfg),
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        match choose_auto_backend(info.family, cpu_compatible, cuda_ready, gpu_ready) {
             AutoChoice::Cuda => {
                 #[cfg(feature = "cuda")]
                 {
@@ -562,8 +577,17 @@ impl AsrEngine {
             }
             AutoChoice::Cpu => {
                 let q = CohereQuant::from_str(quant_s)?;
-                let e = model::cohere_asr_cpu::CohereAsrCpu::load(dir, q)?;
-                Ok(Self { info, inner: BackendEngine::CohereCpu(e) })
+                let inner = match info.family {
+                    ModelFamily::CohereTranscribe => {
+                        BackendEngine::CohereCpu(model::cohere_asr_cpu::CohereAsrCpu::load(dir, q)?)
+                    }
+                    ModelFamily::Whisper => BackendEngine::WhisperCpu(WhisperCpu::load(dir, q)?),
+                    other => bail!(
+                        "CPU backend supports Cohere Transcribe 2.0 and Whisper only (got {})",
+                        other.as_str()
+                    ),
+                };
+                Ok(Self { info, inner })
             }
             AutoChoice::Unsupported => {
                 if info.family == ModelFamily::CohereTranscribe {
@@ -571,8 +595,14 @@ impl AsrEngine {
                         "no ASR-capable GPU available for Cohere Transcribe 2.0; CPU auto-fallback is validated only for Cohere Transcribe 2.0 Nano and Full — pass --device cpu (or call AsrEngine::load_cpu) to force the CPU engine"
                     );
                 }
+                if info.family == ModelFamily::Whisper {
+                    bail!(
+                        "no ASR-capable GPU available for Whisper ({}); CPU auto-fallback is validated for standard Whisper geometries (head_dim=64, vocab 51865/51866, 1500 source positions) — pass --device cpu (or call AsrEngine::load_cpu) to force the CPU engine",
+                        info.name
+                    );
+                }
                 bail!(
-                    "no ASR-capable GPU available for {} (CPU backend supports Cohere Transcribe 2.0 only)",
+                    "no ASR-capable GPU available for {} (CPU backend supports Cohere Transcribe 2.0 and Whisper only)",
                     info.family.as_str()
                 );
             }
@@ -601,6 +631,9 @@ impl AsrEngine {
         match &mut self.inner {
             BackendEngine::CohereCpu(e) => {
                 e.transcribe(pcm_16k_mono, lang, &opts.mode, opts.punctuation, opts.max_tokens)
+            }
+            BackendEngine::WhisperCpu(e) => {
+                e.transcribe(pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens)
             }
             #[cfg(feature = "cuda")]
             BackendEngine::CohereCuda(e) => {
@@ -686,7 +719,10 @@ mod tests {
         assert!(matches!(choose_auto_backend(ModelFamily::CohereTranscribe, true, true, false), AutoChoice::Cuda));
         assert!(matches!(choose_auto_backend(ModelFamily::CohereTranscribe, true, false, true), AutoChoice::Gpu));
         assert!(matches!(choose_auto_backend(ModelFamily::CohereTranscribe, false, false, false), AutoChoice::Unsupported));
+        assert!(matches!(choose_auto_backend(ModelFamily::Whisper, true, false, false), AutoChoice::Cpu));
+        assert!(matches!(choose_auto_backend(ModelFamily::Whisper, true, true, false), AutoChoice::Cuda));
         assert!(matches!(choose_auto_backend(ModelFamily::Whisper, false, false, false), AutoChoice::Unsupported));
+        assert!(matches!(choose_auto_backend(ModelFamily::NemotronAsr, true, false, false), AutoChoice::Unsupported));
     }
 
     #[test]
@@ -708,7 +744,7 @@ mod tests {
             Ok(_) => panic!("expected non-Cohere rejection"),
             Err(e) => e.to_string(),
         };
-        assert!(err.contains("Cohere Transcribe 2.0 only"), "unexpected error: {err}");
+        assert!(err.contains("Cohere Transcribe 2.0 and Whisper only"), "unexpected error: {err}");
     }
 
     #[test]

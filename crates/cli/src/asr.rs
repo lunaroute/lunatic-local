@@ -49,6 +49,7 @@ pub fn benchmark(cohere: bool) -> Result<()> {
         println!("Usage: {} --model <DIR> (--wav <FILE> | --wav-list <TSV>) [--lang en|de|fr|auto] [--quant f16|bf16|q8_0|q5_0|q4_1|q4_0] [--runs N] [--warmup N] [--device N|cpu]", args[0]);
         if cohere {
             println!("Cohere: [--mode verbatim|clean] [--max-tokens N] [--quant hybrid|hybrid_q4|q8_q4_1|<enc>:<dec>]");
+            println!("Whisper: [--task transcribe|translate] [--max-tokens N] [--device cpu] (CPU engine; WHISPER_DYNAMIC=1 trims trailing silence)");
         }
         return Ok(());
     }

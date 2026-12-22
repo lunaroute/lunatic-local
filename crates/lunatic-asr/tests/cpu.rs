@@ -302,3 +302,193 @@ fn load_cpu_stream_smoke() {
     deltas.push_str(&u.committed_delta);
     assert_eq!(deltas, u.committed);
 }
+
+// ── Whisper CPU backend ─────────────────────────────────────────────────────
+
+fn build_tiny_whisper(
+    dir: &Path,
+    d: usize,
+    heads: usize,
+    ffn: usize,
+    layers: usize,
+    vocab: usize,
+    mel_bins: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dh = d / heads;
+    let config = format!(
+        "{{\"model_type\":\"whisper\",\"d_model\":{d},\"encoder_layers\":{layers},\"encoder_attention_heads\":{heads},\"encoder_ffn_dim\":{ffn},\"decoder_layers\":{layers},\"decoder_attention_heads\":{heads},\"decoder_ffn_dim\":{ffn},\"num_mel_bins\":{mel_bins},\"max_source_positions\":1500,\"max_target_positions\":448,\"vocab_size\":{vocab},\"eos_token_id\":50257,\"decoder_start_token_id\":50258}}"
+    );
+    std::fs::write(dir.join("config.json"), config)?;
+    // Tokenizer needs the 4 prompt pieces plus <|endoftext|>.
+    let mut map = Vec::new();
+    let mut added = Vec::new();
+    for (i, piece) in [
+        "<|startoftranscript|>",
+        "<|en|>",
+        "<|transcribe|>",
+        "<|translate|>",
+        "<|notimestamps|>",
+        "<|endoftext|>",
+    ]
+    .iter()
+    .enumerate()
+    {
+        map.push(format!("\"{piece}\":{i}"));
+        added.push(format!("{{\"id\":{i},\"content\":\"{piece}\",\"special\":true}}"));
+    }
+    for i in 6..vocab {
+        map.push(format!("\"Ġw{i}\":{i}"));
+    }
+    let tok = format!(
+        "{{\"model\":{{\"vocab\":{{{}}}}},\"added_tokens\":[{}]}}",
+        map.join(","),
+        added.join(","),
+        // eos id in the synthetic checkpoint is unused but keep ids aligned.
+    );
+    std::fs::write(dir.join("tokenizer.json"), tok)?;
+
+    let mut owned: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut add = |name: &str, shape: Vec<usize>, data: Vec<f32>| {
+        owned.push((name.to_string(), shape, data));
+    };
+    add("model.encoder.conv1.weight", vec![d, mel_bins, 3], det(d * mel_bins * 3, 1, 0.08));
+    add("model.encoder.conv1.bias", vec![d], det(d, 2, 0.05));
+    add("model.encoder.conv2.weight", vec![d, d, 3], det(d * d * 3, 3, 0.05));
+    add("model.encoder.conv2.bias", vec![d], det(d, 4, 0.05));
+    add("model.encoder.embed_positions.weight", vec![1500, d], det(1500 * d, 5, 0.02));
+    for l in 0..layers {
+        let p = format!("model.encoder.layers.{l}");
+        let b = 10 + l * 31;
+        add(&format!("{p}.self_attn.q_proj.weight"), vec![d, d], det(d * d, b, 0.08));
+        add(&format!("{p}.self_attn.q_proj.bias"), vec![d], det(d, b + 1, 0.02));
+        add(&format!("{p}.self_attn.k_proj.weight"), vec![d, d], det(d * d, b + 2, 0.08));
+        add(&format!("{p}.self_attn.v_proj.weight"), vec![d, d], det(d * d, b + 3, 0.08));
+        add(&format!("{p}.self_attn.v_proj.bias"), vec![d], det(d, b + 4, 0.02));
+        add(&format!("{p}.self_attn.out_proj.weight"), vec![d, d], det(d * d, b + 5, 0.08));
+        add(&format!("{p}.self_attn.out_proj.bias"), vec![d], det(d, b + 6, 0.02));
+        add(&format!("{p}.self_attn_layer_norm.weight"), vec![d], vec![1.0; d]);
+        add(&format!("{p}.self_attn_layer_norm.bias"), vec![d], vec![0.0; d]);
+        add(&format!("{p}.fc1.weight"), vec![ffn, d], det(ffn * d, b + 7, 0.06));
+        add(&format!("{p}.fc1.bias"), vec![ffn], det(ffn, b + 8, 0.02));
+        add(&format!("{p}.fc2.weight"), vec![d, ffn], det(d * ffn, b + 9, 0.06));
+        add(&format!("{p}.fc2.bias"), vec![d], det(d, b + 10, 0.02));
+        add(&format!("{p}.final_layer_norm.weight"), vec![d], vec![1.0; d]);
+        add(&format!("{p}.final_layer_norm.bias"), vec![d], vec![0.0; d]);
+    }
+    add("model.encoder.layer_norm.weight", vec![d], vec![1.0; d]);
+    add("model.encoder.layer_norm.bias", vec![d], vec![0.0; d]);
+    add("model.decoder.embed_tokens.weight", vec![vocab, d], det(vocab * d, 900, 0.08));
+    add("model.decoder.embed_positions.weight", vec![448, d], det(448 * d, 901, 0.02));
+    for l in 0..layers {
+        let p = format!("model.decoder.layers.{l}");
+        let b = 300 + l * 41;
+        add(&format!("{p}.self_attn.q_proj.weight"), vec![d, d], det(d * d, b, 0.08));
+        add(&format!("{p}.self_attn.q_proj.bias"), vec![d], det(d, b + 1, 0.02));
+        add(&format!("{p}.self_attn.k_proj.weight"), vec![d, d], det(d * d, b + 2, 0.08));
+        add(&format!("{p}.self_attn.v_proj.weight"), vec![d, d], det(d * d, b + 3, 0.08));
+        add(&format!("{p}.self_attn.v_proj.bias"), vec![d], det(d, b + 4, 0.02));
+        add(&format!("{p}.self_attn.out_proj.weight"), vec![d, d], det(d * d, b + 5, 0.08));
+        add(&format!("{p}.self_attn.out_proj.bias"), vec![d], det(d, b + 6, 0.02));
+        add(&format!("{p}.self_attn_layer_norm.weight"), vec![d], vec![1.0; d]);
+        add(&format!("{p}.self_attn_layer_norm.bias"), vec![d], vec![0.0; d]);
+        add(&format!("{p}.encoder_attn.q_proj.weight"), vec![d, d], det(d * d, b + 7, 0.08));
+        add(&format!("{p}.encoder_attn.q_proj.bias"), vec![d], det(d, b + 8, 0.02));
+        add(&format!("{p}.encoder_attn.k_proj.weight"), vec![d, d], det(d * d, b + 9, 0.08));
+        add(&format!("{p}.encoder_attn.v_proj.weight"), vec![d, d], det(d * d, b + 10, 0.08));
+        add(&format!("{p}.encoder_attn.v_proj.bias"), vec![d], det(d, b + 11, 0.02));
+        add(&format!("{p}.encoder_attn.out_proj.weight"), vec![d, d], det(d * d, b + 12, 0.08));
+        add(&format!("{p}.encoder_attn.out_proj.bias"), vec![d], det(d, b + 13, 0.02));
+        add(&format!("{p}.encoder_attn_layer_norm.weight"), vec![d], vec![1.0; d]);
+        add(&format!("{p}.encoder_attn_layer_norm.bias"), vec![d], vec![0.0; d]);
+        add(&format!("{p}.fc1.weight"), vec![ffn, d], det(ffn * d, b + 14, 0.06));
+        add(&format!("{p}.fc1.bias"), vec![ffn], det(ffn, b + 15, 0.02));
+        add(&format!("{p}.fc2.weight"), vec![d, ffn], det(d * ffn, b + 16, 0.06));
+        add(&format!("{p}.fc2.bias"), vec![d], det(d, b + 17, 0.02));
+        add(&format!("{p}.final_layer_norm.weight"), vec![d], vec![1.0; d]);
+        add(&format!("{p}.final_layer_norm.bias"), vec![d], vec![0.0; d]);
+    }
+    add("model.decoder.layer_norm.weight", vec![d], vec![1.0; d]);
+    add("model.decoder.layer_norm.bias", vec![d], vec![0.0; d]);
+
+    let refs: Vec<(&str, &[usize], &[f32])> = owned
+        .iter()
+        .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
+        .collect();
+    write_safetensors(dir, &refs)?;
+    let _ = dh;
+    Ok(())
+}
+
+#[test]
+fn load_cpu_whisper_transcribes_and_is_deterministic() {
+    let dir = tempfile::tempdir().unwrap();
+    build_tiny_whisper(dir.path(), 64, 2, 128, 1, 32, 80).unwrap();
+    let mut engine = AsrEngine::load_cpu(dir.path(), Some("q4_1")).unwrap();
+    assert_eq!(engine.info().family, ModelFamily::Whisper);
+    let audio = pcm(0.5);
+    let opts = TranscribeOptions {
+        language: Some("en".into()),
+        max_tokens: 4,
+        ..Default::default()
+    };
+    let (t1, tm1) = engine.transcribe(&audio, &opts).unwrap();
+    assert_eq!(tm1.enc_frames, 1500);
+    assert!(tm1.n_tokens <= 4);
+    let (t2, tm2) = engine.transcribe(&audio, &opts).unwrap();
+    assert_eq!(t1, t2);
+    assert_eq!(tm1.n_tokens, tm2.n_tokens);
+    // Default quant is `hybrid` (F16 encoder / Q8_0 decoder) and must load too.
+    let mut hybrid = AsrEngine::load_cpu(dir.path(), None).unwrap();
+    let _ = hybrid.transcribe(&audio, &opts).unwrap();
+}
+
+#[test]
+fn load_cpu_whisper_stream_smoke() {
+    let dir = tempfile::tempdir().unwrap();
+    build_tiny_whisper(dir.path(), 64, 2, 128, 1, 32, 80).unwrap();
+    let mut engine = AsrEngine::load_cpu(dir.path(), Some("q4_1")).unwrap();
+    let opts = TranscribeOptions {
+        language: Some("en".into()),
+        max_tokens: 2,
+        ..Default::default()
+    };
+    let mut stream = engine.stream(StreamConfig { transcribe: opts, ..Default::default() });
+    let audio = pcm(1.0);
+    let mut deltas = String::new();
+    for chunk in audio.chunks(8_000) {
+        let u = stream.push_pcm(chunk).unwrap();
+        deltas.push_str(&u.committed_delta);
+    }
+    let u = stream.finalize().unwrap();
+    deltas.push_str(&u.committed_delta);
+    assert_eq!(deltas, u.committed);
+}
+
+#[cfg(not(any(feature = "gpu", feature = "cuda")))]
+#[test]
+fn whisper_auto_fallback_uses_cpu_without_gpu() {
+    // Standard Whisper geometry (head_dim=64, vocab 51865, 1500 source positions) is eligible
+    // for automatic CPU fallback when no ASR-capable GPU exists.
+    let dir = tempfile::tempdir().unwrap();
+    build_tiny_whisper(dir.path(), 64, 1, 128, 1, 51865, 128).unwrap();
+    let mut engine = AsrEngine::load(dir.path(), Some("q4_1"), None).unwrap();
+    assert_eq!(engine.info().family, ModelFamily::Whisper);
+    let (_, tm) = engine
+        .transcribe(
+            &pcm(0.3),
+            &TranscribeOptions { language: Some("en".into()), max_tokens: 1, ..Default::default() },
+        )
+        .unwrap();
+    assert!(tm.enc_frames > 0);
+
+    // A non-standard geometry (vocab 32) is rejected for auto selection but still loads when
+    // `--device cpu` / `load_cpu` is explicit.
+    let dir2 = tempfile::tempdir().unwrap();
+    build_tiny_whisper(dir2.path(), 64, 2, 128, 1, 32, 80).unwrap();
+    let err = match AsrEngine::load(dir2.path(), Some("q4_1"), None) {
+        Ok(_) => panic!("expected Whisper auto refusal for non-standard vocab"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("--device cpu"), "unexpected error: {err}");
+    let _ = AsrEngine::load_cpu(dir2.path(), Some("q4_1")).unwrap();
+}

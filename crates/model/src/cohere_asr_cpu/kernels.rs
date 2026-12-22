@@ -14,7 +14,7 @@ enum EncoderDot {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Vnni {
+pub(crate) struct Vnni {
     encoder: EncoderDot,
     decoder: bool,
     decoder512: bool,
@@ -45,7 +45,7 @@ impl Vnni {
         false
     }
 
-    pub(super) fn resolve(
+    pub(crate) fn resolve(
         mode: Option<&str>,
         path: SimdPath,
         act_q8: bool,
@@ -67,7 +67,7 @@ impl Vnni {
                 return Ok(Self::default());
             }
             let has512 = Self::avx512_vnni();
-            let encoder = if enc == WeightFmt::Q4_1
+            let encoder = if matches!(enc, WeightFmt::Q4_1 | WeightFmt::Q8_0)
                 && has512
                 && (mode == "1" || (mode == "auto" && full && dec == WeightFmt::Q4_1))
             {
@@ -120,7 +120,11 @@ impl Vnni {
         })
     }
 
-    pub(super) fn label(self, dec: WeightFmt) -> &'static str {
+    pub(crate) fn has_vnni512_gemm(self) -> bool {
+        self.encoder == EncoderDot::Vnni512 || (self.decoder512 && Self::avx512_vnni())
+    }
+
+    pub(crate) fn label(self, dec: WeightFmt) -> &'static str {
         if self.decoder512 {
             return match self.encoder {
                 EncoderDot::Vnni512 => ", AVX-512 VNNI GEMM + GEMV",
@@ -481,6 +485,43 @@ pub(crate) fn dequant_block(
     }
 }
 
+/// Run `Q8_0` GEMMs sharing the same input `x` (`[m, k]`) with a single upfront int8
+/// `Frames512` activation pack across all matrices (e.g. 32 decoder cross-KV projections
+/// sharing `enc_out`). Falls back to `gemm()` on non-AVX-512-VNNI hosts or non-`Q8_0` matrices.
+pub(crate) fn gemm_shared_x(
+    mats: &[&PackedMat],
+    x: &[f32],
+    m: usize,
+    path: SimdPath,
+    vnni_on: bool,
+    pool: &Pool,
+    mut on_out: impl FnMut(usize, &PackedMat, &mut dyn FnMut(&mut [f32])),
+) {
+    #[cfg(target_arch = "x86_64")]
+    if m > 1
+        && vnni_on
+        && matches!(path, SimdPath::Avx512)
+        && Vnni::avx512_vnni()
+        && !mats.is_empty()
+        && mats.iter().all(|w| w.fmt == WeightFmt::Q8_0 && w.k == mats[0].k)
+    {
+        let k = mats[0].k;
+        let frames = unsafe { x86::pack_frames_avx512(x, m, k, pool) };
+        for (idx, &mat) in mats.iter().enumerate() {
+            on_out(idx, mat, &mut |y: &mut [f32]| unsafe {
+                x86::gemm_q8_prepacked_avx512(mat, &frames, m, y, pool);
+            });
+        }
+        return;
+    }
+    let _ = vnni_on;
+    for (idx, &mat) in mats.iter().enumerate() {
+        on_out(idx, mat, &mut |y: &mut [f32]| {
+            gemm(mat, x, m, y, path, pool);
+        });
+    }
+}
+
 pub(crate) fn gemm(
     mat: &PackedMat,
     x: &[f32],
@@ -507,6 +548,14 @@ pub(crate) fn gemm(
             if mat.fmt == WeightFmt::Q4_1 && pool.vnni.encoder == EncoderDot::Vnni512 =>
         {
             unsafe { x86::gemm_int_avx512(mat, x, m, y, pool) }
+        }
+        SimdPath::Avx512
+            if mat.fmt == WeightFmt::Q8_0 && pool.vnni.encoder == EncoderDot::Vnni512 =>
+        {
+            unsafe {
+                let frames = x86::pack_frames_avx512(x, m, mat.k, pool);
+                x86::gemm_q8_prepacked_avx512(mat, &frames, m, y, pool);
+            }
         }
         SimdPath::Avx512 => unsafe { x86::gemm_avx512(mat, x, m, y, pool) },
     }
@@ -1866,20 +1915,34 @@ mod x86 {
         pool.run(&|_worker| {
             let mut wbuf = vec![0.0f32; NR512 * k];
             let wptr = SyncPtr(wbuf.as_mut_ptr());
+            let mut cached_rt = usize::MAX;
             loop {
                 let tile = next.fetch_add(1, Ordering::Relaxed);
                 if tile >= total_tiles {
                     break;
                 }
-                let mb = tile / row_tiles;
-                let rt = tile % row_tiles;
+                // Row-outer order: consecutive tiles keep `wbuf` for `rt` across
+                // multiple `mb` blocks without re-dequantizing the 32 weight rows.
+                let rt = tile / m_blocks;
+                let mb = tile % m_blocks;
                 let m_start = mb * mb_step;
                 let m_end = (m_start + mb_step).min(m);
                 let r0 = rt * NR512;
                 let r1 = (r0 + NR512).min(rows);
-                unsafe {
-                    dequant_tile_avx512(mat.fmt, &mat.codes, &mat.params, r0, r1 - r0, nb, wptr.0)
-                };
+                if rt != cached_rt {
+                    unsafe {
+                        dequant_tile_avx512(
+                            mat.fmt,
+                            &mat.codes,
+                            &mat.params,
+                            r0,
+                            r1 - r0,
+                            nb,
+                            wptr.0,
+                        )
+                    };
+                    cached_rt = rt;
+                }
                 let mut m0 = m_start;
                 while m0 + 6 <= m_end {
                     let xs: [*const f32; 6] =
@@ -2600,6 +2663,47 @@ mod x86 {
         unsafe { quant_decoder(x, xq, dx, xsum) };
         let yptr = SyncPtr(y.as_mut_ptr());
         let threads = pool.threads();
+        // Dynamic 64-row work-stealing on asymmetric multi-core CPUs (e.g. Strix Point
+        // Zen 5 + Zen 5c or Intel P+E) so faster cores drain extra rows instead of
+        // waiting at the barrier for the slowest core's static slice.
+        if threads > 1 && rows >= 512 {
+            const STEP: usize = 64;
+            let next = AtomicUsize::new(0);
+            pool.run(&|_| loop {
+                let lo = next.fetch_add(STEP, Ordering::Relaxed);
+                if lo >= rows {
+                    break;
+                }
+                let hi = (lo + STEP).min(rows);
+                let mut r = lo;
+                while r + 4 <= hi {
+                    let vals = unsafe {
+                        kernel(
+                            mat.fmt,
+                            mat.codes.as_ptr(),
+                            mat.params.as_ptr(),
+                            r,
+                            nb,
+                            xq.as_ptr(),
+                            dx.as_ptr(),
+                            xsum.as_ptr(),
+                        )
+                    };
+                    for (i, val) in vals.into_iter().enumerate() {
+                        unsafe { yptr.write(r + i, val) };
+                    }
+                    r += 4;
+                }
+                while r < hi {
+                    let val = unsafe {
+                        gemv_row_avx2(mat.fmt, &mat.codes, &mat.params, r, nb, x.as_ptr())
+                    };
+                    unsafe { yptr.write(r, val) };
+                    r += 1;
+                }
+            });
+            return;
+        }
         let chunk = rows.div_ceil(threads);
         pool.run(&|worker| {
             let lo = worker * chunk;

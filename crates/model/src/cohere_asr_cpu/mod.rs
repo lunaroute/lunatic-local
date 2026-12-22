@@ -1,12 +1,13 @@
-mod kernels;
-mod pool;
+pub(crate) mod kernels;
+pub(crate) mod pool;
 #[cfg(test)]
 mod test_support;
 pub use kernels::{default_thread_count, vnni_capabilities, SimdPath};
 #[allow(unused_imports)]
 pub(crate) use kernels::{
-    dequant_block, dequant_block_scalar, gemm, gemm_scalar, gemv, gemv_act_q8, gemv_scalar,
-    packed_sizes, resolve_act_q8, resolve_threads, PackedMat,
+    attention_range, attn_head, dequant_block, dequant_block_scalar, gemm, gemm_scalar,
+    gemm_shared_x, gemv, gemv_act_q8, gemv_batch, gemv_scalar, packed_sizes, resolve_act_q8,
+    resolve_threads, PackedMat,
 };
 
 use anyhow::Context;

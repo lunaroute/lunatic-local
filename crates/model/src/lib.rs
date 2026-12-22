@@ -73,6 +73,7 @@ pub mod sample;
 pub mod tts_cache;
 pub mod vision;
 pub mod whisper;
+pub mod whisper_cpu;
 #[cfg(feature = "vulkan")]
 pub mod whisper_gpu;
 

@@ -1,16 +1,16 @@
 //! Native CUDA (`sm_86` RTX 3090 + `sm_120a`), Intel XMX / RDNA Vulkan, and Apple Silicon Metal 4 benchmark &
 //! transcription runner for OpenAI Whisper (Large v3 & Large v3 Turbo).
 
-#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
+#[cfg(not(any(feature = "cuda", feature = "vulkan", feature = "cpu")))]
 fn main() {
-    eprintln!("perf_whisper requires --features cuda (NVIDIA GPU) or --features vulkan (Vulkan / Metal)");
+    eprintln!("perf_whisper requires --features cpu, cuda (NVIDIA GPU) or vulkan (Vulkan / Metal)");
     std::process::exit(1);
 }
 
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 fn main() -> anyhow::Result<()> {
     use anyhow::{bail, Context};
-    use lunatic_asr::{load_wav_16k_mono, AsrEngine, ModelFamily, Task, TranscribeOptions};
+    use lunatic_asr::{load_wav_16k_mono, ModelFamily, Task, TranscribeOptions};
     use std::path::PathBuf;
 
     let args: Vec<String> = std::env::args().collect();
@@ -20,7 +20,7 @@ fn main() -> anyhow::Result<()> {
 
     if has("--help") || has("-h") || args.len() < 2 {
         println!(
-            "Usage: perf_whisper --model <DIR> (--wav <FILE> | --wav-list <TSV>) [--lang en|de|fr|...] [--task transcribe|translate] [--quant bf16|f16|q8_0|q5_0|q4_1|q4_0|hybrid|hybrid_q4|<enc>:<dec>] [--runs N] [--warmup N] [--max-tokens N] [--device N]"
+            "Usage: perf_whisper --model <DIR> (--wav <FILE> | --wav-list <TSV>) [--lang en|de|fr|...] [--task transcribe|translate] [--quant bf16|f16|q8_0|q5_0|q4_1|q4_0|hybrid|hybrid_q4|<enc>:<dec>] [--runs N] [--warmup N] [--max-tokens N] [--device N|cpu]"
         );
         return Ok(());
     }
@@ -38,10 +38,10 @@ fn main() -> anyhow::Result<()> {
     let runs = flag_u("--runs", 3).max(1);
     let warmup = flag_u("--warmup", 1);
     let max_tokens = flag_u("--max-tokens", 444);
-    let device_ord = flag_s("--device").map(|s| s.parse::<usize>()).transpose()?;
+    let device = flag_s("--device");
     anyhow::ensure!(lunatic_asr::inspect_model(&model_dir)?.is_some_and(|m| m.family == ModelFamily::Whisper), "expected Whisper checkpoint");
     let mut opts = TranscribeOptions { language: lang, task: Task::from_str(&task)?, max_tokens, ..Default::default() };
-    let mut engine = AsrEngine::load(&model_dir, Some(&quant), device_ord)?;
+    let mut engine = lunatic_local::asr::load_engine(&model_dir, Some(&quant), device.as_deref())?;
 
     if let Some(list_p) = wav_list_path {
         let lines = std::fs::read_to_string(&list_p).with_context(|| format!("read {list_p}"))?;

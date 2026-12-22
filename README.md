@@ -144,7 +144,7 @@ Depending on the model and backend, MTP, DFlash, or DSpark propose several token
 | NVIDIA | CUDA | Ampere and Blackwell (RTX 30 series, RTX 50 series, DGX Spark); multi-GPU on selected models |
 | AMD Radeon | Vulkan | RDNA 3, 3.5, and 4, including Strix Point and Strix Halo |
 | Intel Arc | Vulkan | Xe2 and Xe3, including Panther Lake |
-| CPU | Native speech kernels | Cohere Transcribe 2.0 on x86-64; Qwen3-TTS has a CPU reference mode |
+| CPU | Native speech kernels | Cohere Transcribe 2.0 and Whisper Large v3 / Turbo on x86-64; Qwen3-TTS has a CPU reference mode |
 
 Support varies by model. For example, Qwen3-TTS GPU acceleration requires Apple Silicon, and Nemotron 3.5 Transcribe 30B requires CUDA.
 
@@ -240,7 +240,7 @@ Use `./target/release/lunatic-local` instead of `./lunatic-local` in the example
 ## Guides and reference
 
 - [Model and hardware recipes](recipes/) · [Vision](recipes/vision-mmproj-rtx3090.md) · [Translation](recipes/hy-mt3-1.8b/)
-- [Speech: CLI, HTTP, and embedded libraries](docs/SPEECH.md) · [CPU-only transcription](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md)
+- [Speech: CLI, HTTP, and embedded libraries](docs/SPEECH.md) · [CPU-only transcription](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) · [Whisper on CPU](recipes/whisper-v3/whisper-v3-cpu.md)
 - [CLI and HTTP API reference](AGENTS.md) · [Benchmarks and tuning](docs/BENCHMARKS.md)
 
 [Contributors](CONTRIBUTORS.md) · [Apache-2.0 license](LICENSE) · Copyright 2026 LunaRoute, Inc.

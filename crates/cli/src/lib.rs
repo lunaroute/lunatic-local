@@ -96,7 +96,7 @@ COMMANDS:
   info <model.gguf | ckpt_dir>    Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
-  transcribe <model_dir> <wav>    Speech to text with Cohere (including x86_64 CPU), Nemotron or Whisper
+  transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal + CPU oracle)
   help [command]                  Show general help or detailed help for a specific command
 
@@ -347,12 +347,14 @@ USAGE:
 MODELS:
   Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B,
   and Whisper Large v3 / Turbo on NVIDIA CUDA, Intel Arc XMX, AMD RDNA WMMA
-  or Apple Silicon Metal. Cohere Transcribe 2.0 Nano also runs on x86_64 CPU
-  (AVX2/FMA/AVX-512 when available, scalar fallback).
+  or Apple Silicon Metal. Cohere Transcribe 2.0 (Nano / Full) and Whisper
+  Large v3 / Turbo also run on x86_64 CPU (AVX2/FMA/AVX-512 + VNNI when
+  available, scalar fallback).
 
 OPTIONS:
-  --device <N|cpu>    Select a CUDA device, or `cpu` for Cohere on CPU
+  --device <N|cpu>    Select a CUDA device, or `cpu` for Cohere / Whisper on CPU
   --lang <code>       Language hint, e.g. en or de
+  --task <task>       transcribe (default) or translate (Whisper Large v3 to English)
   --quant <format>    q4_1 (default), q4_0, q5_0, q8_0, f16, bf16
                       Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
   --mode <mode>       Cohere: verbatim (default) or clean

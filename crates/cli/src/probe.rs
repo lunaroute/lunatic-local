@@ -658,12 +658,12 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         }
         if kind == ModelKind::Asr {
             if !gpu_supports_asr {
-                out.push_str("  Showing x86 CPU ASR rows; use --device cpu (or automatic fallback for Cohere Nano and Full).\n");
+                out.push_str("  Showing x86 CPU ASR rows; use --device cpu (or automatic fallback for Cohere and Whisper).\n");
                 if let Some(r) = rows.first() {
                     out.push_str(&format!("  CPU ASR budget: {:.1} GiB system RAM\n", r.budget_gib));
                 }
             } else if host.cpu_asr {
-                out.push_str("  Note: CPU Cohere engine is also available with --device cpu.\n");
+                out.push_str("  Note: CPU engines for Cohere and Whisper are also available with --device cpu.\n");
             }
         }
 
@@ -1524,15 +1524,33 @@ mod tests {
     }
 
     #[test]
-    fn cpu_only_host_probe_lists_cohere_cpu_rows() {
+    fn cpu_only_host_probe_lists_cpu_asr_rows() {
         let host = cpu_only_host(4.0);
         let opts = ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() };
         let entries = evaluate_fit(&host, &opts);
-        assert_eq!(entries.len(), 11, "expected 7 Nano + 4 fitting Full CPU rows, got {}", entries.len());
-        assert_eq!(entries.iter().filter(|e| e.model.id == "cohere-transcribe-2.0-nano").count(), 7);
-        assert_eq!(entries.iter().filter(|e| e.model.id == "cohere-transcribe-2.0").count(), 4);
+        assert_eq!(
+            entries.len(),
+            23,
+            "expected 7 Nano + 4 Full + 7 Whisper Turbo + 5 fitting Whisper Large v3 CPU rows, got {}",
+            entries.len()
+        );
+        let count = |id: &str| entries.iter().filter(|e| e.model.id == id).count();
+        assert_eq!(count("cohere-transcribe-2.0-nano"), 7);
+        assert_eq!(count("cohere-transcribe-2.0"), 4);
+        assert_eq!(count("whisper-large-v3-turbo"), 7);
+        assert_eq!(count("whisper-large-v3"), 5);
         for e in &entries {
-            assert!(e.model.id == "cohere-transcribe-2.0-nano" || e.model.id == "cohere-transcribe-2.0");
+            assert!(
+                matches!(
+                    e.model.id,
+                    "cohere-transcribe-2.0-nano"
+                        | "cohere-transcribe-2.0"
+                        | "whisper-large-v3-turbo"
+                        | "whisper-large-v3"
+                ),
+                "unexpected CPU ASR model {}",
+                e.model.id
+            );
             assert_eq!(e.target_id, "x86-cpu");
             assert_eq!(e.memory_model, MemoryModel::SystemRam);
             assert_eq!(e.tp, 1);
@@ -1543,6 +1561,8 @@ mod tests {
         assert!(text.contains("ASR Models"));
         assert!(text.contains("Cohere Transcribe 2.0 Nano"));
         assert!(text.contains("Cohere Transcribe 2.0 Full"));
+        assert!(text.contains("Whisper Large v3 Turbo"));
+        assert!(text.contains("Whisper Large v3"));
         assert!(!text.contains("ASR unavailable"));
 
         let json_opts = ProbeOptions { kind: Some(ModelKind::Asr), json: true, ..Default::default() };
@@ -1560,7 +1580,7 @@ mod tests {
         assert_eq!(text.contains("AVX-VNNI available"), unsigned);
         assert_eq!(text.contains("AVX-VNNI-INT8 available"), signed);
         let rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(rows.len(), 11);
+        assert_eq!(rows.len(), 23);
         for row in rows {
             assert_eq!(row["target_id"], "x86-cpu");
             assert_eq!(row["memory_model"], "system_ram");
@@ -1582,19 +1602,23 @@ mod tests {
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Llm));
         let asr: Vec<_> = entries.iter().filter(|e| e.model.kind == ModelKind::Asr).collect();
-        assert_eq!(asr.len(), 14);
-        assert!(asr.iter().all(|e| (e.model.id == "cohere-transcribe-2.0-nano"
-            || e.model.id == "cohere-transcribe-2.0")
-            && e.target_id == "x86-cpu"));
+        assert_eq!(asr.len(), 28);
+        assert!(asr.iter().all(|e| matches!(e.model.id,
+            "cohere-transcribe-2.0-nano"
+                | "cohere-transcribe-2.0"
+                | "whisper-large-v3-turbo"
+                | "whisper-large-v3"
+        ) && e.target_id == "x86-cpu"));
         let text = render_probe(&host, &ProbeOptions::default()).unwrap();
         assert!(!text.contains("ASR unavailable"));
         assert!(text.contains("Cohere Transcribe 2.0 Nano"));
         assert!(text.contains("Cohere Transcribe 2.0 Full"));
+        assert!(text.contains("Whisper Large v3 Turbo"));
         assert!(text.contains("--device cpu"));
         let json_str = render_probe(&host, &ProbeOptions { json: true, ..Default::default() }).unwrap();
         let v: Value = serde_json::from_str(&json_str).unwrap();
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(v["models"]["asr"].as_array().unwrap().len(), 14);
+        assert_eq!(v["models"]["asr"].as_array().unwrap().len(), 28);
 
         host.cpu_asr = false;
         host.cpu_simd = None;

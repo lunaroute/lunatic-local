@@ -34,6 +34,7 @@ struct Shared {
     generation: AtomicUsize,
     job: UnsafeCell<Option<ErasedJob>>,
     done: AtomicUsize,
+    has_panic: AtomicBool,
     panic: Mutex<Option<PanicPayload>>,
     wait_mu: Mutex<()>,
     wait_cv: Condvar,
@@ -90,13 +91,14 @@ fn worker_loop(sh: Arc<Shared>, id: usize) {
             if slot.is_none() {
                 *slot = Some(payload);
             }
+            sh.has_panic.store(true, Ordering::Release);
         }
         sh.done.fetch_add(1, Ordering::Release);
     }
 }
 
 pub(crate) struct Pool {
-    pub(super) vnni: super::kernels::Vnni,
+    pub(crate) vnni: super::kernels::Vnni,
     workers: Vec<Worker>,
     shared: Arc<Shared>,
     threads: usize,
@@ -109,6 +111,7 @@ impl Pool {
             generation: AtomicUsize::new(0),
             job: UnsafeCell::new(None),
             done: AtomicUsize::new(0),
+            has_panic: AtomicBool::new(false),
             panic: Mutex::new(None),
             wait_mu: Mutex::new(()),
             wait_cv: Condvar::new(),
@@ -143,9 +146,9 @@ impl Pool {
         let job = ErasedJob { data: task as *const F as *const (), call: call::<F> };
         unsafe { *self.shared.job.get() = Some(job) };
         self.shared.done.store(0, Ordering::Release);
-        *self.shared.panic.lock().unwrap() = None;
+        self.shared.has_panic.store(false, Ordering::Release);
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
-        {
+        if self.shared.sleeping.load(Ordering::Acquire) > 0 {
             let _g = self.shared.wait_mu.lock().unwrap();
             if self.shared.sleeping.load(Ordering::Acquire) > 0 {
                 self.shared.wait_cv.notify_all();
@@ -162,7 +165,11 @@ impl Pool {
                 std::thread::yield_now();
             }
         }
-        let payload = self.shared.panic.lock().unwrap().take();
+        let payload = if self.shared.has_panic.load(Ordering::Acquire) {
+            self.shared.panic.lock().unwrap().take()
+        } else {
+            None
+        };
         if let Err(payload) = main_result {
             std::panic::resume_unwind(payload);
         }

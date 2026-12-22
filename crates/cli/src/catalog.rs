@@ -306,8 +306,8 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         backend: BackendKind::Cpu,
         memory_model: MemoryModel::SystemRam,
         tp_modes: &[1],
-        summary: "Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano and Full: AVX2/FMA (Zen/Haswell+), AVX-512 dispatch, int8-activation decoder GEMV, scalar fallback",
-        all_formats_note: "Cohere Nano and Full CPU presets: q4_0, q4_1, q5_0, q8_0, f16, bf16, hybrid (.asrc cache)",
+        summary: "Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano/Full and Whisper Large v3 / v3 Turbo: AVX2/FMA (Zen/Haswell+), AVX-512 dispatch, int8-activation decoder GEMV, scalar fallback",
+        all_formats_note: "Cohere Nano/Full and Whisper Large v3 / Turbo CPU presets: q4_0, q4_1, q5_0, q8_0, f16, bf16, hybrid (.asrc cache)",
     },
 ];
 
@@ -317,8 +317,9 @@ impl ModelSpec {
     }
 }
 
-// Cohere Nano/Full add x86-cpu to the shared ASR presets plus runtime-only formats.
-const fn cohere_cpu_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 7] {
+// Cohere Nano/Full and Whisper Large v3 / Turbo add x86-cpu to the shared ASR presets plus
+// runtime-only CPU formats.
+const fn asr_cpu_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 7] {
     let base = QuantEntry {
         name: "q4_1", weights_gib: q4, recommended: true, min_tp: 1,
         hardware_ids: ALL_HW_PLUS_CPU, notes: "CLI and HTTP default",
@@ -331,20 +332,6 @@ const fn cohere_cpu_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 7] 
         QuantEntry { name: "q4_0", weights_gib: q4 * 0.95, recommended: false, min_tp: 1, hardware_ids: X86_CPU_HW, notes: "CPU runtime format" },
         QuantEntry { name: "q5_0", weights_gib: q4 * 1.15, recommended: false, min_tp: 1, hardware_ids: X86_CPU_HW, notes: "CPU runtime format" },
         QuantEntry { name: "bf16", weights_gib: f16, recommended: false, min_tp: 1, hardware_ids: X86_CPU_HW, notes: "CPU runtime format" },
-    ]
-}
-
-// Encoder-decoder profiles in GiB, before the per-model scratch allowance.
-const fn speech_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 4] {
-    let base = QuantEntry {
-        name: "q4_1", weights_gib: q4, recommended: true, min_tp: 1,
-        hardware_ids: ALL_HW, notes: "CLI and HTTP default",
-    };
-    [
-        base,
-        QuantEntry { name: "hybrid", weights_gib: hybrid, recommended: false, notes: "Rust default: F16 encoder / Q8_0 decoder", ..base },
-        QuantEntry { name: "q8_0", weights_gib: q8, recommended: false, notes: "8-bit", ..base },
-        QuantEntry { name: "f16", weights_gib: f16, recommended: false, notes: "full FP16 weights", ..base },
     ]
 }
 
@@ -1019,7 +1006,7 @@ pub const MODELS: &[ModelSpec] = &[
         supports_vision: false,
         supports_tp: false,
         features: "multilingual transcription, verbatim/clean modes; x86_64 CPU",
-        quants: &cohere_cpu_presets([0.25, 0.45, 0.85, 0.82]),
+        quants: &asr_cpu_presets([0.25, 0.45, 0.85, 0.82]),
     },
     ModelSpec {
         id: "cohere-transcribe-2.0",
@@ -1034,7 +1021,7 @@ pub const MODELS: &[ModelSpec] = &[
         supports_vision: false,
         supports_tp: false,
         features: "multilingual transcription, verbatim/clean modes; x86_64 CPU",
-        quants: &cohere_cpu_presets([1.2, 2.2, 4.0, 3.9]),
+        quants: &asr_cpu_presets([1.2, 2.2, 4.0, 3.9]),
     },
     ModelSpec {
         id: "nemotron-3.5-asr",
@@ -1096,8 +1083,8 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "multilingual transcription only",
-        quants: &speech_presets([0.5, 0.85, 1.55, 1.5]),
+        features: "multilingual transcription only; x86_64 CPU",
+        quants: &asr_cpu_presets([0.5, 0.85, 1.55, 1.5]),
     },
     ModelSpec {
         id: "whisper-large-v3",
@@ -1107,12 +1094,13 @@ pub const MODELS: &[ModelSpec] = &[
         params: "1.55B encoder-decoder",
         kv_bytes_per_tok: 0.0,
         state_bytes_per_slot: 0.0,
-        fixed_gib: 0.45,
+        // 32-layer cross-attention KV + self-attention KV + encoder scratch on every backend.
+        fixed_gib: 0.85,
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "multilingual transcription and translation to English",
-        quants: &speech_presets([1.2, 1.9, 3.1, 2.45]),
+        features: "multilingual transcription and translation to English; x86_64 CPU",
+        quants: &asr_cpu_presets([1.2, 1.9, 3.1, 2.45]),
     },
     ModelSpec {
         id: "nemotron-3.5-transcribe-30b-a4b",
@@ -1446,7 +1434,7 @@ mod tests {
     }
 
     #[test]
-    fn x86_cpu_catalog_lists_cohere_nano_and_full_formats() {
+    fn x86_cpu_catalog_lists_cohere_and_whisper_formats() {
         assert_eq!(MemoryModel::SystemRam.as_str(), "system_ram");
         let filter = CatalogFilter {
             hardware: Some("x86-cpu".into()),
@@ -1460,9 +1448,15 @@ mod tests {
         assert_eq!(hw["id"], "x86-cpu");
         assert_eq!(hw["memory_model"], "system_ram");
         let rows = hw["models"]["asr"].as_array().unwrap();
-        assert_eq!(rows.len(), 2, "Cohere Nano and Full should be advertised on x86-cpu");
+        assert_eq!(
+            rows.len(),
+            4,
+            "Cohere Nano/Full and Whisper Large v3 / Turbo should be advertised on x86-cpu"
+        );
         assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
         assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
+        assert_eq!(rows[2]["id"], "whisper-large-v3-turbo");
+        assert_eq!(rows[3]["id"], "whisper-large-v3");
         for row in rows {
             let qs = row["quantizations"].as_array().unwrap();
             assert_eq!(qs.len(), 7);
@@ -1470,6 +1464,7 @@ mod tests {
             for want in ["q4_0", "q4_1", "q5_0", "q8_0", "f16", "bf16", "hybrid"] {
                 assert!(names.contains(&want), "missing {want}: {names:?}");
             }
+            assert_eq!(row["supports_translate"], row["id"] == "whisper-large-v3");
         }
         let text = render_catalog(&CatalogFilter {
             hardware: Some("x86-cpu".into()),
@@ -1480,7 +1475,8 @@ mod tests {
         assert!(text.contains("x86_64 CPU"));
         assert!(text.contains("Cohere Transcribe 2.0 Nano"));
         assert!(text.contains("Cohere Transcribe 2.0 Full"));
-        assert!(!text.contains("Whisper Large v3"));
+        assert!(text.contains("Whisper Large v3 Turbo"));
+        assert!(text.contains("Whisper Large v3"));
         assert!(!text.contains("Nemotron"));
     }
 
@@ -1510,12 +1506,17 @@ mod tests {
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
             if hw.id == "x86-cpu" {
-                assert_eq!(rows.len(), 2, "x86-cpu");
+                assert_eq!(rows.len(), 4, "x86-cpu");
                 assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
                 assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
+                assert_eq!(rows[2]["id"], "whisper-large-v3-turbo");
+                assert_eq!(rows[3]["id"], "whisper-large-v3");
                 for row in rows {
                     assert_eq!(row["quantizations"].as_array().unwrap().len(), 7);
-                    assert_eq!(row["supports_translate"], false);
+                    assert_eq!(
+                        row["supports_translate"],
+                        row["id"] == "whisper-large-v3" || row["id"] == "nemotron-3.5-transcribe-30b-a4b"
+                    );
                 }
                 continue;
             }

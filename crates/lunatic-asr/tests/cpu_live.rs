@@ -69,3 +69,37 @@ fn cpu_jfk_live() -> Result<()> {
     assert_eq!(words(&u.committed), expected);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Whisper Large v3 checkpoint and whisper.cpp samples/jfk.wav"]
+fn cpu_whisper_large_v3_jfk_live() -> Result<()> {
+    let root = PathBuf::from(std::env::var("ASR_MODELS")?);
+    let wav = PathBuf::from(std::env::var("ASR_JFK")?);
+    let (pcm, _duration) = load_wav_16k_mono(&wav)?;
+    let opts = TranscribeOptions { language: Some("en".into()), ..Default::default() };
+    let expected = "and so my fellow americans ask not what your country can do for you ask what you can do for your country";
+    let mut engine = AsrEngine::load_cpu(&root.join("whisper-large-v3"), Some("hybrid"))?;
+    assert_eq!(engine.info().timestamps, TimestampQuality::Estimated);
+    for run in 0..2 {
+        let start = Instant::now();
+        let (text, tm) = engine.transcribe(&pcm, &opts)?;
+        assert_eq!(words(&text), expected);
+        assert!(!tm.timestamps_exact);
+        assert!(tm.enc_frames == 1500);
+        eprintln!(
+            "whisper cpu run {run}: total={:.1}ms enc={:.1}ms dec={:.1}ms rtfx={:.1}x",
+            tm.total_ms, tm.enc_ms, tm.dec_ms, tm.rtfx()
+        );
+        assert!(start.elapsed().as_secs_f64() < 120.0);
+    }
+    let mut stream = engine.stream(StreamConfig { transcribe: opts.clone(), ..Default::default() });
+    let mut deltas = String::new();
+    for chunk in pcm.chunks(SAMPLE_RATE as usize) {
+        let u = stream.push_pcm(chunk)?;
+        deltas.push_str(&u.committed_delta);
+    }
+    let u = stream.finalize()?;
+    deltas.push_str(&u.committed_delta);
+    assert_eq!(deltas, u.committed);
+    Ok(())
+}

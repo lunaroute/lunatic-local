@@ -25,16 +25,18 @@ For translation into English through `/v1/audio/translations`, use the full Whis
 
 ### CPU-only transcription
 
-Cohere Transcribe 2.0 Nano and Full run on x86-64 without a GPU. Add `--device cpu` to `transcribe` or `serve` to select the CPU explicitly. For a CPU-only build, run these commands from the repository root:
+Cohere Transcribe 2.0 (Nano and Full) and OpenAI Whisper Large v3 / Large v3 Turbo run on x86-64 without a GPU. Add `--device cpu` to `transcribe` or `serve` to select the CPU explicitly (or omit `--device` on a host with no ASR-capable GPU for automatic CPU fallback). For a CPU-only build, run these commands from the repository root:
 
 ```bash
 cargo build --release --locked --no-default-features --features cpu --bin lunatic-local
 ./target/release/lunatic-local catalog --hardware x86-cpu --type asr
 ./target/release/lunatic-local transcribe /path/to/cohere-transcribe-2.0-nano audio.wav \
   --lang en --device cpu --quant q4_1
+./target/release/lunatic-local transcribe /path/to/whisper-large-v3 audio.wav \
+  --lang en --device cpu --quant q4_1
 ```
 
-The runtime selects AVX-512, AVX2, or scalar kernels. The [CPU guide](../recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) covers VNNI, thread counts, quantization, and measured speed and accuracy.
+The runtime selects AVX-512 (including 512-bit AVX-512 VNNI), AVX2 (+ AVX-VNNI / AVX-VNNI-INT8), or scalar kernels. The [Cohere CPU guide](../recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) and [Whisper CPU guide](../recipes/whisper-v3/whisper-v3-cpu.md) cover VNNI, `WHISPER_DYNAMIC=1`, thread counts, quantization, and measured speed and accuracy.
 
 ## Text to speech
 
@@ -72,7 +74,7 @@ lunatic-asr = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.6.
 lunatic-tts = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.6.1", default-features = false, features = ["metal"] }
 ```
 
-On Linux, select `"vulkan"` or `"cuda"` for GPU transcription. For a CPU-only dependency, omit the `features` array, keep `default-features = false`, and use `AsrEngine::load_cpu(model_dir, None)` for Cohere or `TtsEngine::load_cpu(model_dir)` for synthesis.
+On Linux, select `"vulkan"` or `"cuda"` for GPU transcription. For a CPU-only dependency, omit the `features` array, keep `default-features = false`, and use `AsrEngine::load_cpu(model_dir, None)` for Cohere or Whisper, or `TtsEngine::load_cpu(model_dir)` for synthesis.
 
 ### Stream a transcript
 
