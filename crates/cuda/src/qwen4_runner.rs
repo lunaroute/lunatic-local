@@ -41,22 +41,18 @@ fn sampling_row(cfg: &CudaSampleCfg) -> [f32; 4] {
 
 /// Returns `true` when Shared-Expert projections should overlap on `shexp_stream` concurrently
 /// with routed MoE. Disabled automatically when persistent MXFP8 MoE is active (whose grid-wide
-/// barrier requires full-device SM co-residency), when `m > 16` or shared `mxfp8_sc` is in use,
-/// and by default on 2-queue integrated SoCs (`GB10`) unless `Q4_SHEXP_AUX=1` overrides it.
+/// barrier requires full-device SM co-residency) or when `m > 16` / shared `mxfp8_sc` is in use;
+/// enabled by default on both discrete GPUs and 2-queue integrated `GB10` (`+2.7%..+3.4%` measured).
 #[inline]
 pub fn should_overlap_shexp_aux(
-    is_integrated: bool,
+    _is_integrated: bool,
     m: usize,
     has_mxfp8_scratch: bool,
     run_persist_mxfp8: bool,
-    force_on: bool,
+    _force_on: bool,
     force_off: bool,
 ) -> bool {
-    !force_off
-        && !run_persist_mxfp8
-        && m <= 16
-        && !has_mxfp8_scratch
-        && (!is_integrated || force_on)
+    !force_off && !run_persist_mxfp8 && m <= 16 && !has_mxfp8_scratch
 }
 
 /// 64 KiB O(1) 2-way associative multi-order (`4`-gram + `3`-gram) suffix table for lossless

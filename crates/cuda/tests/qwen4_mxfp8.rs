@@ -250,8 +250,8 @@ fn qwen4_shexp_overlap_policy_and_persistent_mxfp8_e2e_parity() -> Result<()> {
     assert!(!should_overlap_shexp_aux(false, 8, true, false, false, false));   // has_mxfp8_scratch
     assert!(!should_overlap_shexp_aux(false, 8, false, true, true, false));    // run_persist_mxfp8 overrides force_on
     assert!(!should_overlap_shexp_aux(false, 8, false, false, false, true));   // force_off
-    assert!(!should_overlap_shexp_aux(true, 8, false, false, false, false));   // integrated default off
-    assert!(should_overlap_shexp_aux(true, 8, false, false, true, false));     // integrated force_on
+    assert!(should_overlap_shexp_aux(true, 8, false, false, false, false));    // 2-queue integrated GB10 won +3% in live A/B
+    assert!(!should_overlap_shexp_aux(true, 8, false, false, false, true));    // integrated force_off
 
     if !has_cuda_gpu() {
         return Ok(());

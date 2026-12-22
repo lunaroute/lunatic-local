@@ -357,7 +357,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: CUDA_HW,
-                notes: "native FP4 MMA on Blackwell (auto GPU 20.5B PLE on 96 GB RTX PRO 6000); HMMA on Ampere",
+                notes: "native FP4 MMA on Blackwell (auto GPU 20.5B PLE on 96 GB RTX PRO 6000 & 128 GB DGX Spark GB10); HMMA on Ampere",
             },
             QuantEntry {
                 name: "MXFP8",
@@ -366,7 +366,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: CUDA_HW,
-                notes: "HF FP8 experts rescaled to MXFP8; TP=1/2, host PLE, excludes optional draft",
+                notes: "HF FP8 experts rescaled to MXFP8; TP=1/2, auto GPU PLE on 96–128 GB Blackwell/GB10, excludes optional draft",
             },
             QuantEntry {
                 name: "IQ4_XS",
@@ -374,7 +374,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "external PLE paged via mmap (0 GiB VRAM on macOS)",
+                notes: "auto GPU PLE on >=48 GiB CUDA / DGX Spark; paged via mmap on macOS (0 GiB VRAM)",
             },
             QuantEntry {
                 name: "Q4_K_M",
@@ -382,7 +382,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "balanced speed & quality",
+                notes: "balanced speed & quality (Q8P screened LM head on CUDA)",
             },
             QuantEntry {
                 name: "Q6_K",
@@ -390,7 +390,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "Q6KP screened LM head on Intel Arc",
+                notes: "Q6KP screened LM head on CUDA & Intel Arc + O(1) LPT MoE",
             },
             QuantEntry {
                 name: "Q8_0",
@@ -398,7 +398,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "near-lossless 8-bit",
+                notes: "near-lossless 8-bit (Q8P screened LM head on CUDA)",
             },
             QuantEntry {
                 name: "UD-IQ3_XXS",

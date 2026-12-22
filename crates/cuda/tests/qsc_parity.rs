@@ -2335,8 +2335,14 @@ fn qsc_moe_m8_o1_lpt_matches_m1_exact() -> Result<()> {
     let stream = Stream::new(&ctx, 0)?;
     use cuda::qsc_cuda::QscMoeExperts;
 
-    // Exact Qwen4-35B-A3B-UD-IQ4_XS MoE geometry (`E=64`, `K=2048`, `I=512`, `top_k=8`, `M=8`)
-    for &(w13_fmt, w2_fmt) in &[(Canonical::Iq4Xs, Canonical::Q4K), (Canonical::Q5K, Canonical::Q5K), (Canonical::Iq4Xs, Canonical::Q5K)] {
+    // Exact Qwen4-35B-A3B MoE geometry (`E=64`, `K=2048`, `I=512`, `top_k=8`, `M=8`) across UD-IQ4_XS, UD-Q4_K_M (incl. layers 32..39 Q5K/Q6K), and UD-Q6_K!
+    for &(w13_fmt, w2_fmt) in &[
+        (Canonical::Iq4Xs, Canonical::Q4K),
+        (Canonical::Q5K, Canonical::Q5K),
+        (Canonical::Iq4Xs, Canonical::Q5K),
+        (Canonical::Q5K, Canonical::Q6K),
+        (Canonical::Q6K, Canonical::Q6K),
+    ] {
     let ne = 64usize;
     let hidden = 2048usize;
     let inter = 512usize;
@@ -2438,8 +2444,34 @@ fn qsc_moe_m8_o1_lpt_matches_m1_exact() -> Result<()> {
     d_out_o1.zero()?;
     d_out_dp.zero()?;
 
+    // Also verify `qsc_moe_w2_*_dp4a` (`qsc_accum_b32_spec`) consumes 16-elem `mid_ds` (`d_mid_q8`/`d_mid_ds` written by `1 | 0x200`) cleanly!
     moe.launch_prequant(&kernels, &stream, d_x_bf.ptr(), d_x_q8.ptr(), d_x_ds.ptr(), d_dst.ptr(), d_eoff.ptr(), d_wts.ptr(), d_mid_q8.ptr(), d_mid_ds.ptr(), d_out_o1.ptr(), m, top_k, 1 | 0x200, 0.0, 0.0)?;
-    moe.launch_prequant(&kernels, &stream, d_x_bf.ptr(), d_x_q8.ptr(), d_x_ds.ptr(), d_dst.ptr(), d_eoff.ptr(), d_wts.ptr(), d_mid_q8.ptr(), d_mid_ds.ptr(), d_out_dp.ptr(), m, top_k, 1, 0.0, 0.0)?;
+    let w2_dp_name = match w2_fmt {
+        Canonical::Q4K => "qsc_moe_w2_q4k_dp4a",
+        Canonical::Q5K => "qsc_moe_w2_q5k_dp4a",
+        Canonical::Q6K => "qsc_moe_w2_q6k_dp4a",
+        _ => "qsc_moe_w2_dp4a",
+    };
+    let mut ma_dp = cuda::params::QscMoeArgs {
+        dst2src: d_dst.ptr(),
+        expert_offsets: d_eoff.ptr(),
+        weights: d_wts.ptr(),
+        w2_codes: moe.w2_codes.ptr(),
+        w2_params: moe.w2_params.as_ref().map_or(0, DeviceBuffer::ptr),
+        mid_q8: d_mid_q8.ptr(),
+        mid_ds: d_mid_ds.ptr(),
+        partials: d_out_dp.ptr(),
+        tokens: m as i32,
+        hidden: hidden as i32,
+        inter: inter as i32,
+        top_k: top_k as i32,
+        n_experts: ne as i32,
+        w2_fmt: moe.w2_fmt,
+        ..Default::default()
+    };
+    unsafe {
+        kernels.launch(w2_dp_name, &LaunchConfig::new([(m * top_k) as u32, (hidden as u32).div_ceil(16), 1], [256, 1, 1], &stream), &mut ma_dp)?;
+    }
     stream.synchronize()?;
 
     let mut o1 = vec![0.0f32; m * top_k * hidden];
@@ -2485,7 +2517,8 @@ fn qsc_moe_m8_o1_lpt_matches_m1_exact() -> Result<()> {
     }
     let rms = (rms_acc / (m * top_k * hidden) as f64).sqrt() as f32;
     eprintln!("MoE M=8 ({w13_fmt:?}/{w2_fmt:?}) vs M=1: rms={rms:.5} | max_o1_vs_m1={max_o1_vs_m1:.6} (rel={:.6}) | max_dp_vs_m1={max_dp_vs_m1:.6} (rel={:.6})", max_o1_vs_m1 / rms.max(1e-6), max_dp_vs_m1 / rms.max(1e-6));
-    assert!(max_o1_vs_m1 / rms.max(1e-6) < 1e-4, "o1_lpt ({w13_fmt:?}/{w2_fmt:?}) M=8 vs M=1 diff too large: {max_o1_vs_m1} (rms={rms})");
+    assert_eq!(max_o1_vs_m1, 0.0, "o1_lpt ({w13_fmt:?}/{w2_fmt:?}) M=8 vs M=1 must share identical reduction tree (rms={rms})");
+    assert!(max_dp_vs_m1 / rms.max(1e-6) < 1e-4, "dp4a ({w13_fmt:?}/{w2_fmt:?}) M=8 vs M=1 16-elem mid_ds scale bug: {max_dp_vs_m1} (rms={rms})");
     }
     Ok(())
 }

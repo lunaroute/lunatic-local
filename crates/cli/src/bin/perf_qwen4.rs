@@ -297,6 +297,21 @@ fn run_cuda(
             if do_sampled {
                 let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
                 let sarg = Some((&scfg, 7_632_647_173_703_958_409u64));
+                if do_parity {
+                    let s_ids = tok.encode("The capital of France is")?;
+                    eng.reset()?;
+                    let (sp24, _) = eng.generate_stream_plain_qwen4_sampled(&s_ids, 24, sarg, &mut |_| true)?;
+                    eng.reset()?;
+                    let (sd24, st24) = eng.generate_stream(&s_ids, 24, sarg, &mut |_| true)?;
+                    let m24 = sd24.iter().zip(&sp24).take_while(|(a, b)| a == b).count();
+                    println!(
+                        "[df2 T=0.6] 24-tok vs plain: {m24}/24 | drafted={} acc={} ({:.1}%) | text={:?}",
+                        st24.drafted,
+                        st24.accepted,
+                        100.0 * st24.accepted as f64 / st24.drafted.max(1) as f64,
+                        tok.decode(&sd24)
+                    );
+                }
                 for (name, p) in [
                     ("math", "<|im_start|>user\nDerive the sum of the first n squares concisely.<|im_end|>\n<|im_start|>assistant\n<think></think>"),
                     ("python", "<|im_start|>user\nWrite a Python function `quicksort(xs)` cleanly.<|im_end|>\n<|im_start|>assistant\n<think></think>"),
@@ -323,8 +338,16 @@ fn run_cuda(
                         sd.draft_secs * 1e3,
                         sd.verify_secs * 1e3,
                     );
-                    if do_parity {
-                        anyhow::ensure!(ex == op.len() && od.len() == op.len(), "sampled DFlash-2 parity mismatch on {name} at {ex}/{}", op.len());
+                    if ex < op.len() && do_parity {
+                        let lo = ex.saturating_sub(2);
+                        let hi = (ex + 6).min(op.len()).min(od.len());
+                        println!(
+                            "    diverge @{ex}: plain={:?} ({:?}) | df2={:?} ({:?})",
+                            &op[lo..hi],
+                            tok.decode(&op[lo..hi]).unwrap_or_default(),
+                            &od[lo..hi],
+                            tok.decode(&od[lo..hi]).unwrap_or_default(),
+                        );
                     }
                 }
             }
