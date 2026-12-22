@@ -549,7 +549,7 @@ fn auto_vram_ple_tp2_policy_protects_24gib_on_bf16_and_q8_and_enables_iq4nl() {
 
 #[test]
 fn auto_vram_ple_tp1_policy_fits_48gib_and_protects_24gib_and_512k() {
-    use cuda::qwen4::should_auto_vram_ple_tp1;
+    use cuda::qwen4::{effective_auto_ple_free_bytes, should_auto_vram_ple_tp1};
     const GIB: usize = 1 << 30;
     let trunk_iq4xs = 19_500_000_000u64; // ~18.2 GiB shard-1 trunk
     let ple_iq4xs = 12_370_000_000u64;   // ~11.52 GiB shard-2 PLE
@@ -564,6 +564,16 @@ fn auto_vram_ple_tp1_policy_fits_48gib_and_protects_24gib_and_512k() {
     assert!(!should_auto_vram_ple_tp1(48 * GIB, 47 * GIB, trunk_iq4xs, ple_iq4xs, 524_288));
     assert!(!should_auto_vram_ple_tp1(48 * GIB, 47 * GIB, 35 * GIB as u64, 20 * GIB as u64, 4_096));
     assert!(!should_auto_vram_ple_tp1(48 * GIB, 47 * GIB, trunk_iq4xs, 24 * GIB as u64, 32_768));
+    // Integrated GB10 with 8 GiB raw cuMemGetInfo free (102 GiB page cache) but 110 GiB reclaimable UMA:
+    let eff_gb10 = effective_auto_ple_free_bytes(true, 8 * GIB, Some(110 * GIB));
+    assert_eq!(eff_gb10, 110 * GIB);
+    assert!(should_auto_vram_ple_tp1(121 * GIB, eff_gb10, 37 * GIB as u64, 21 * GIB as u64, 32_768));
+    // Tight cgroup GB10 container (28 GiB reclaimable < 37 + 21 + KV + 2 GiB):
+    let eff_tight = effective_auto_ple_free_bytes(true, 24 * GIB, Some(28 * GIB));
+    assert_eq!(eff_tight, 28 * GIB);
+    assert!(!should_auto_vram_ple_tp1(121 * GIB, eff_tight, 37 * GIB as u64, 21 * GIB as u64, 32_768));
+    // Discrete GPU ignores reclaimable_slot_bytes override and uses raw cuMemGetInfo free:
+    assert_eq!(effective_auto_ple_free_bytes(false, 23 * GIB, Some(110 * GIB)), 23 * GIB);
 }
 
 #[test]

@@ -1906,12 +1906,16 @@ fn glimmer_q4k_enables_64x128_prefill_and_tree_verify_on_blackwell_sm120a() {
 #[test]
 fn rtxpro6000_96gib_policies() {
     const GIB: usize = 1 << 30;
-    // Discrete GPUs auto-allow device PLE when headroom permits; integrated UMA remains opt-in.
+    // Both discrete and integrated UMA GPUs auto-allow device PLE when reclaimable headroom permits (`LUNATIC_NO_DEVICE_PLE=1` opts out).
     assert!(cuda::host::device_ple_enabled(false, false, false));
     assert!(!cuda::host::device_ple_enabled(false, false, true));
-    assert!(!cuda::host::device_ple_enabled(true, false, false));
+    assert!(cuda::host::device_ple_enabled(true, false, false));
     assert!(cuda::host::device_ple_enabled(true, true, false));
+    assert!(!cuda::host::device_ple_enabled(true, false, true));
     assert!(!cuda::host::device_ple_enabled(true, true, true));
+    let ple_20b_fp8 = 20 * GIB;
+    assert!(!cuda::host::should_upload_device_ple(30 * GIB, ple_20b_fp8, 1, 1, cuda::host::device_ple_enabled(true, false, false)));
+    assert!(cuda::host::should_upload_device_ple(80 * GIB, ple_20b_fp8, 1, 1, cuda::host::device_ple_enabled(true, false, false)));
 
     // 80+ GiB GPUs (e.g. 96 GiB RTX PRO 6000) unlock chunk=4096 while keeping 48 GiB at 2048.
     assert_eq!(cuda::runtime::default_prefill_chunk(1, 96 * GIB), 4096);

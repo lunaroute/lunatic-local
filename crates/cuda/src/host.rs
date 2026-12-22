@@ -178,8 +178,8 @@ pub fn integrated_host_memory() -> Option<usize> {
     integrated_available_memory(host_avail, &groups, Path::new("/sys/fs/cgroup"))
 }
 
-pub fn device_ple_enabled(is_integrated: bool, force_on: bool, force_off: bool) -> bool {
-    !force_off && (!is_integrated || force_on)
+pub fn device_ple_enabled(_is_integrated: bool, _force_on: bool, force_off: bool) -> bool {
+    !force_off
 }
 
 pub fn should_upload_device_ple(

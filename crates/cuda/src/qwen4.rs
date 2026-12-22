@@ -2892,6 +2892,21 @@ pub struct Qwen4Cuda {
     vram_baseline_free: usize,
 }
 
+/// On integrated GB10 (`Sm121a`), `cuMemGetInfo` omits reclaimable Linux file cache and numeric
+/// cgroup v2 headroom; prefer `Context::memory_for_slots()` when available while preserving raw
+/// `cuMemGetInfo` free bytes on discrete GPUs.
+pub fn effective_auto_ple_free_bytes(
+    is_integrated_sm121: bool,
+    cu_free_bytes: usize,
+    reclaimable_slot_bytes: Option<usize>,
+) -> usize {
+    if is_integrated_sm121 {
+        reclaimable_slot_bytes.unwrap_or(cu_free_bytes)
+    } else {
+        cu_free_bytes
+    }
+}
+
 /// Returns `true` when `TP=1` `PleModePref::Auto` should upload the full shard-2 PLE table into
 /// GPU VRAM (zero NVMe `pread` I/O). Requires a 48+ GiB card (`total_vram_bytes >= 40 GiB`) and
 /// comfortable free headroom after shard-1 trunk weights, PLE bytes, KV cache (~24 KiB/tok), and
@@ -3016,6 +3031,11 @@ impl Qwen4Cuda {
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
         let (free_before, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let eff_free_before = effective_auto_ple_free_bytes(
+            sm == Sm::Sm121a && dev.is_integrated().unwrap_or(false),
+            free_before,
+            ctx.memory_for_slots().ok(),
+        );
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
         let full_cfg = Qwen4CudaConfig::from_gguf(g)?;
@@ -3033,7 +3053,7 @@ impl Qwen4Cuda {
             (Some(_), PleModePref::GpuVram) => true,
             (Some(p), PleModePref::Auto) => {
                 let ple_bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                should_auto_vram_ple_tp1(total_vram, free_before, trunk_bytes, ple_bytes, ctx_len)
+                should_auto_vram_ple_tp1(total_vram, eff_free_before, trunk_bytes, ple_bytes, ctx_len)
             }
             _ => false,
         };
@@ -3254,11 +3274,16 @@ impl Qwen4Cuda {
                 let sm = Sm::from_cc(dev.compute_capability()?);
                 let ctx = Context::primary(&dev)?;
                 let (free_b, total_b) = ctx.mem_info().unwrap_or((0, 0));
-                min_free_before = min_free_before.min(free_b);
+                let eff_free_b = effective_auto_ple_free_bytes(
+                    sm == Sm::Sm121a && dev.is_integrated().unwrap_or(false),
+                    free_b,
+                    ctx.memory_for_slots().ok(),
+                );
+                min_free_before = min_free_before.min(eff_free_b);
                 min_total_vram = min_total_vram.min(total_b);
                 let stream = Stream::new(&ctx, 0)?;
                 let kernels = Kernels::load_auto(&ctx, sm)?;
-                row.push((dev, sm, ctx, stream, kernels, free_b, total_b));
+                row.push((dev, sm, ctx, stream, kernels, eff_free_b, total_b));
             }
             stage_ctxs.push(row);
         }
