@@ -38,16 +38,18 @@
 | [AMD Strix Point · Radeon 890M](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md) | **39** | Sampled code | `UD-IQ4_XS` |
 | [Intel Panther Lake · Arc B390](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#seeded-responses-benchmark) | **38** | Sampled code | `UD-IQ4_XS` |
 | [Apple M4 Max · 128 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-max.md) | **98** | Code generation | `UD-IQ4_XS` |
+| [NVIDIA DGX Spark · GB10 128 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | **75 / 205–248** | Code & JSON, plain / DFlash-2 (`267` `UD-IQ2_M`) | `UD-IQ4_XS` |
 | [GeForce RTX 5060 Ti · 16 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md) | **124 / 202** | 128 tokens, plain / MTP | `UD-IQ2_M` |
 | [GeForce RTX 3090 · 24 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx3090.md) | **176 / 256** | 128 tokens, plain / MTP | `UD-IQ4_XS` |
 
-RTX results show plain decoding first, then multi-token prediction (MTP). Prompts, quantization, and sampling vary across machines, so these figures aren't a head-to-head comparison.
+NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or MTP). Prompts, quantization, and sampling vary across machines, so these figures aren't a head-to-head comparison.
 
 <details>
 <summary><strong>More workloads:</strong> code edits, decisions, translation, transcription, and speech</summary>
 
 | Task | Hardware | Measured result |
 | :--- | :--- | :--- |
+| [Edit Rust with Qwen4-35B (`BurstEdit`)](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | 259–288 tokens/s end to end (`300–341` decode); `762` tokens/s across 16 HF `NVFP4` slots |
 | [Edit Python with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | Apple M4 · 16 GB | 131–134 tokens/s |
 | [Score two questions with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md) | Intel Arc B390 | 568 ms end to end |
 | [Translate with Hy-MT3-1.8B](recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) | AMD Radeon 890M | 286 tokens/s total across 16 requests in 8 languages |
@@ -56,7 +58,7 @@ RTX results show plain decoding first, then multi-token prediction (MTP). Prompt
 
 </details>
 
-[Full benchmarks and methodology](docs/BENCHMARKS.md) · [Qwen4 comparison chart](assets/benchmarks-qwen4.svg) · [RTX 5090](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md) · [RTX PRO 6000](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtxpro6000.md)
+[Full benchmarks and methodology](docs/BENCHMARKS.md) · [Qwen4 comparison chart](assets/benchmarks-qwen4.svg) · [DGX Spark (GB10)](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) · [RTX 5090](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md) · [RTX PRO 6000](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtxpro6000.md)
 
 > **Run locally when you can. Scale with [LunaRoute](https://www.lunaroute.com/) when you need more.**
 >
@@ -229,7 +231,7 @@ cargo build --release --locked --features metal --bin lunatic-local
 # Linux AMD or Intel
 cargo build --release --locked --features vulkan --bin lunatic-local
 
-# Linux NVIDIA
+# Linux NVIDIA (x86-64 Ampere/Blackwell or ARM64 NVIDIA DGX Spark GB10)
 cargo build --release --locked --no-default-features --features cuda --bin lunatic-local
 ```
 

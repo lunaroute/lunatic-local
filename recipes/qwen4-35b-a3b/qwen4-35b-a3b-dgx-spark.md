@@ -103,3 +103,20 @@ hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
   --draft ~/models/Qwen4-35B-A3B-Dflash2 \
   --slots 16 --ctx 4096 --host 127.0.0.1 --port 8080
 ```
+
+---
+
+## 4. Physical LPDDR5x Roofline & Per-Step Byte Accounting on DGX Spark (`GB10`)
+
+On `sparky1`, a dedicated 48-SM `uint4 __ldcs` streaming-read microbenchmark sustains **`233.5 GB/s` (`217.4 GiB/s`)** from unified LPDDR5x (`220.6 GB/s` `cuMemcpyDtoD` read+write). Counting exact per-step DRAM payload across the 40-layer trunk (`blk.0..blk.39`, excluding inline MTP `blk.40`), `8 / 256` active routed experts, screened 248,320-row `output.weight` (`54.5%` `Q8P` / `70.5%` `Q6KP`), `125.8 MB` 30-layer Gated-DeltaNet `[32, 128, 128]` FP32 recurrent state R+W, and `~30 MB` KV/activation R+W:
+
+| Checkpoint | Exact `M=1` Payload / Step | Measured `M=1` | Effective Payload BW | **% of `233.5 GB/s` Roof** | Hard `100%`-Bus `M=1` Limit |
+|---|---:|---:|---:|---:|---:|
+| **`UD-Q6_K`** | `3,347 MB` (`2.02G` dense + `0.79G` MoE + `0.38G` `Q6KP` + `0.16G` state/KV) | **`66.70 tok/s`** | **`223.2 GB/s`** | **`95.6%`** | `69.8 tok/s` |
+| **`Q8_0`** | `3,520 MB` (`2.00G` dense + `1.07G` MoE + `0.29G` `Q8P` + `0.16G` state/KV) | **`60.58 tok/s`** | **`213.3 GB/s`** | **`91.3%`** | `66.3 tok/s` |
+| **`UD-Q4_K_M`** | `3,100 MB` (`2.00G` dense + `0.65G` MoE + `0.29G` `Q8P` + `0.16G` state/KV) | **`68.60 tok/s`** | **`212.7 GB/s`** | **`91.1%`** | `75.3 tok/s` |
+| **`UD-IQ3_XXS`** | `2,730 MB` (`1.81G` dense + `0.46G` MoE + `0.29G` `Q6KP` + `0.16G` state/KV) | **`75.76 tok/s`** | **`206.8 GB/s`** | **`88.6%`** | `85.5 tok/s` |
+| **`UD-IQ4_XS`** | `2,691 MB` (`1.68G` dense + `0.56G` MoE + `0.29G` `Q6KP` + `0.16G` state/KV) | **`75.22 tok/s`** | **`202.5 GB/s`** | **`86.7%`** | `86.8 tok/s` |
+| **`UD-IQ2_M`** | `2,286 MB` (`1.47G` dense + `0.40G` MoE + `0.25G` `Q6KP` + `0.16G` state/KV) | **`82.56 tok/s`** | **`188.7 GB/s`** | **`80.8%`** | `102.2 tok/s` |
+
+At `M = 8` `DFlash-2` verification (`~38–44` correlated unique experts activated per layer across the 8-token block), each verify pass moves `~4.2–7.8 GB` in `22.7–34.7 ms` (**`~205–225 GB/s`, `88%–96%` of the physical LPDDR5x ceiling**). Pushing single- chip throughput beyond `~250–290 tok/s` requires either multi-slot continuous batching (`--slots 16..64`, **`762.1 tok/s`** on HF `NVFP4`) or known-file `"prediction"` `BurstEdit` (`M = 16` zero-draft bursts, **`341.1 tok/s` sustained decode / `288.2 tok/s` E2E**).

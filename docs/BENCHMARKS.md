@@ -336,6 +336,40 @@ Measured on `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`97,887 MiB
 
 ---
 
+## Benchmarks (NVIDIA DGX Spark — `GB10` Grace Blackwell Superchip, 128 GB Unified LPDDR5x, `sm_121a` CUDA: Qwen4-35B-A3B Multi-Quantization & Physical Roofline)
+
+Measured on **`sparky1`** (`1× NVIDIA GB10` Grace Blackwell Superchip, `aarch64-unknown-linux-gnu`, `sm_121a` / Compute Capability `12.1`, `48 SMs`, `20` ARM64 cores `10× Cortex-X925 + 10× Cortex-A725`, `121.69 GiB` unified LPDDR5x @ `~273 GB/s` spec / **`233.5 GB/s` measured 48-SM `uint4 __ldcs` streaming read** / `220.6 GB/s` `cuMemcpyDtoD` R+W, driver `580.196.07`, CUDA `13.0`, `0` `ptxas` stack spills) with zero env flags required. Full serving & CLI recipe: [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md).
+
+All 8 configurations below automatically upload the **20.5B Engram PLE table to device memory** (`dev_ple=true` / `ple=VramSharded`, cgroup-v2 + OS page-cache reclaimable headroom aware via `Context::memory_for_slots()`, `MADV_DONTNEED` after `MXFP8`/PLE packing), keep lossless `FP16` QSA KV on GGUF up to `128K` context, fuse mixed `Q8_0 + Q6_K` Hyper-Connections (`q4_hc_up_mix_q6k_m1..m16`), run `M <= 16` `Q6KP`/`Q8P` 4-bit screened 248,320-row LM heads across both `M=1` and `DFlash-2` greedy verify, capture the 5-layer `DFlashCuda` draft pass in a single CUDA Graph (`2.1 ms/round` with `dflash-Q4_K_M.gguf`), and sample `T > 0` `DFlash-2`/`MTP` rows on-GPU (`ink2_sample_rows_f32`).
+
+| Qwen4-35B-A3B Format / Checkpoint (`ctx = 32,768`, `TP = 1`) | Total Mem (incl. GPU PLE) | `pp4096` Prefill | Plain `M=1` Decode | `DFlash-2` Greedy (`T=0`) JSON / Code / Math | `DFlash-2` Sampled (`T=0.6`) JSON / Code / Math | Live HTTP / Batching Highlights |
+|---|---:|---:|---:|---:|---:|---|
+| **GGUF `UD-IQ2_M`** (`+ IQ4_NL` PLE) | `~28.0 GiB` | `3,306.0 tok/s` | **`82.6 tok/s`** | **`266.7† / 219.0 / 240.3 tok/s`** | **`252.2 / 120.4 / 259.4 tok/s`** | **`BurstEdit`: `288.2 tok/s` E2E (`341.1 tok/s` decode)** |
+| **GGUF `UD-IQ3_XXS`** (`+ IQ4_NL` PLE) | `~30.4 GiB` | `3,563.7 tok/s` | **`75.8 tok/s`** | **`253.3 / 188.9 / 221.5 tok/s`** | **`246.0 / 164.4 / 230.5 tok/s`** | `3.38–3.43×` over `M=1` (`256/256` JSON & `T=0.6` math exact) |
+| **GGUF `UD-IQ4_XS`** (`+ IQ4_NL` PLE) | `~33.4 GiB` | `3,668.8 tok/s` | **`75.2 tok/s`** | **`247.6 / 204.5 / 183.1 tok/s`** | **`244.6 / 193.1 / 188.3 tok/s`** | **`BurstEdit`: `259.1 tok/s` E2E (`300.2` dec)** · `T=0.6` JSON `208.3` E2E · `24/24` `llama.cpp` exact |
+| **HF `NVFP4`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `Dflash2`) | `~42.8 GiB` | **`3,843.4 tok/s`** | `63.7 tok/s` | **`224.2 / 184.5 / 85.0* tok/s`** | **`212.6 / 156.2 / 83.2* tok/s`** | **`--slots 16`: `762.1 tok/s` JSON / `488.1` code / `489.4` `T=0.6`** |
+| **GGUF `UD-Q4_K_M`** (`+ IQ4_NL` PLE) | `~36.1 GiB` | `3,515.0 tok/s` | `68.6 tok/s` | **`218.8 / 197.1 / 158.2 tok/s`** | **`218.6 / 170.4 / 158.3 tok/s`** | `Q8P` verify screen + O(1) LPT `Q5_K`/`Q6_K` MoE (`256/256` JSON exact) |
+| **GGUF `UD-Q6_K`** (`+ Q8_0` PLE) | `~50.5 GiB` | `3,308.3 tok/s` | `66.7 tok/s` | **`190.0 / 155.0 / 157.0 tok/s`** | **`184.9 / 161.5 / 158.1 tok/s`** | **`95.6%` of `233.5 GB/s` physical LPDDR5x bus ceiling** (`223.2 GB/s` payload BW) |
+| **GGUF `Q8_0`** (`+ Q8_0` PLE) | `~56.9 GiB` | `2,924.7 tok/s` | `60.6 tok/s` | **`172.4 / 166.2 / 147.6 tok/s`** | **`171.2 / 149.4 / 128.3 tok/s`** | **`91.3%` of physical bus ceiling** (`213.3 GB/s` payload BW, `24/24` `llama.cpp` exact) |
+| **HF `FP8` (`MXFP8`)** (`Qwen/Qwen4-35B-A3B-FP8` + `Dflash2`) | `~57.5 GiB` | `3,375.9 tok/s` | `57.3 tok/s` | **`156.0 / 136.7 / 72.0* tok/s`** | **`146.7 / 132.1 / 70.6* tok/s`** | Official 8-bit HF safetensors on 1 chip (`3/3` greedy & sampled exact) |
+
+*\*`perf_qwen4_cuda`'s third HF prompt is open-ended long-form `prose` (`85.0 / 72.0 tok/s`), whereas `perf_qwen4`'s third GGUF prompt is `math` derivation (`147.6–259.4 tok/s`); open-ended GGUF prose runs `70.7–97.3 tok/s` across `Q8_0`..`UD-IQ2_M`. `†` `UD-IQ2_M` reaches `266.7 tok/s` JSON with `dflash-Q8_0` and `255.6 / 219.0 / 240.3 tok/s` with `dflash-Q4_K_M`.*
+
+### DGX Spark `GB10` Physical LPDDR5x Roofline (`233.5 GB/s` Measured 48-SM Streaming Read)
+
+Exact per-step DRAM payload traffic across the 40-layer trunk (`blk.0..blk.39`, excluding inline MTP `blk.40`), `8 / 256` active routed experts, screened 248,320-row `output.weight` (`54.5%` `Q8P` / `70.5%` `Q6KP`), and `125.8 MB` 30-layer Gated-DeltaNet recurrent state R+W (`+ 30 MB` KV/activation R+W):
+
+| Checkpoint | Exact `M=1` Payload / Step | Measured `M=1` | Effective Payload BW | **% of `233.5 GB/s` Roof** | Hard `100%`-Bus `M=1` Limit |
+|---|---:|---:|---:|---:|---:|
+| **`UD-Q6_K`** | `3,347 MB` | `66.70 tok/s` | **`223.2 GB/s`** | **`95.6%`** | `69.8 tok/s` |
+| **`Q8_0`** | `3,520 MB` | `60.58 tok/s` | **`213.3 GB/s`** | **`91.3%`** | `66.3 tok/s` |
+| **`UD-Q4_K_M`** | `3,100 MB` | `68.60 tok/s` | **`212.7 GB/s`** | **`91.1%`** | `75.3 tok/s` |
+| **`UD-IQ3_XXS`** | `2,730 MB` | `75.76 tok/s` | **`206.8 GB/s`** | **`88.6%`** | `85.5 tok/s` |
+| **`UD-IQ4_XS`** | `2,691 MB` | `75.22 tok/s` | **`202.5 GB/s`** | **`86.7%`** | `86.8 tok/s` |
+| **`UD-IQ2_M`** | `2,286 MB` | `82.56 tok/s` | **`188.7 GB/s`** | **`80.8%`** | `102.2 tok/s` |
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
 Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).
