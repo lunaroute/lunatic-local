@@ -954,6 +954,51 @@ fn qwen35_tool_ids_must_be_paired() {
 }
 
 #[test]
+fn qwen35_buffered_anthropic_tool_only_has_no_empty_text() {
+    use serve::http::collect_anthropic_text_message;
+
+    let tok = make_test_tokenizer_model_type("qwen35");
+    let ids = tok
+        .encode("<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>")
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for &id in &ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+        let msg = collect_anthropic_text_message(&tok, true, false, 128, vec![], rx).await;
+        assert_eq!(msg["stop_reason"], "tool_use");
+        let blocks = msg["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "{msg}");
+        assert_eq!(blocks[0]["type"], "tool_use");
+        assert_eq!(blocks[0]["name"], "lookup");
+        assert_eq!(blocks[0]["input"], serde_json::json!({"q": "x"}));
+        assert_eq!(msg["output_tokens"].as_u64().unwrap(), ids.len() as u64);
+
+        // Only the opening `<tool_call>` ID exists: the parser must stay disabled and keep the
+        // literal markup in a text block rather than panicking or dropping it.
+        let tok_open_only = make_test_tokenizer_flags(false, true, false);
+        assert!(tok_open_only.special_id("<tool_call>").is_some());
+        assert!(tok_open_only.special_id("</tool_call>").is_none());
+        let markup = "<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>";
+        let ids = tok_open_only.encode(markup).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for &id in &ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+        let msg = collect_anthropic_text_message(&tok_open_only, true, false, 128, vec![], rx).await;
+        assert_eq!(msg["stop_reason"], "end_turn");
+        let blocks = msg["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "{msg}");
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], markup);
+    });
+}
+
+#[test]
 fn drive_text_stream_returns_matched_stop_sequence() {
     use serve::http::drive_text_stream;
 

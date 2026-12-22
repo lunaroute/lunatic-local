@@ -2914,9 +2914,10 @@ async fn collect_chat_text(
     job: &Job,
     stop_seqs: Vec<String>,
     rx: mpsc::UnboundedReceiver<u32>,
-) -> (usize, usize, &'static str, Option<String>, String, String) {
+) -> (usize, usize, &'static str, Option<String>, String, String, Vec<(usize, String, Value)>) {
     let mut text = String::new();
     let mut reasoning = String::new();
+    let mut tool_calls: Vec<(usize, String, Value)> = Vec::new();
     let (n, rn, finish, matched) = drive_openai_chat_stream_inner(
         &job.tok,
         job.split_reasoning,
@@ -2931,13 +2932,16 @@ async fn collect_chat_text(
             match delta {
                 OpenAiDelta::Content(s) => text.push_str(&s),
                 OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
-                OpenAiDelta::ToolCall { .. } => unreachable!("Qwen4/Inkling tools handled separately"),
+                OpenAiDelta::ToolCall { index, name, arguments } => {
+                    let args = serde_json::from_str::<Value>(&arguments).unwrap_or(Value::Null);
+                    tool_calls.push((index, name, args));
+                }
             }
             true
         },
     )
     .await;
-    (n, rn, finish, matched, reasoning, text)
+    (n, rn, finish, matched, reasoning, text, tool_calls)
 }
 
 pub async fn collect_anthropic_text_message(
@@ -2950,6 +2954,7 @@ pub async fn collect_anthropic_text_message(
 ) -> Value {
     let mut text = String::new();
     let mut reasoning = String::new();
+    let mut tool_calls: Vec<(usize, String, Value)> = Vec::new();
     let (n, _rn, finish, matched) = drive_openai_chat_stream_inner(
         tok,
         split_reasoning,
@@ -2964,7 +2969,10 @@ pub async fn collect_anthropic_text_message(
             match delta {
                 OpenAiDelta::Content(s) => text.push_str(&s),
                 OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
-                OpenAiDelta::ToolCall { .. } => unreachable!(),
+                OpenAiDelta::ToolCall { index, name, arguments } => {
+                    let args = serde_json::from_str::<Value>(&arguments).unwrap_or(Value::Null);
+                    tool_calls.push((index, name, args));
+                }
             }
             true
         },
@@ -2974,12 +2982,21 @@ pub async fn collect_anthropic_text_message(
     if !reasoning.is_empty() {
         blocks.push(json!({"type": "thinking", "thinking": reasoning, "signature": ""}));
     }
-    if !text.is_empty() || blocks.is_empty() {
+    if !text.is_empty() || (blocks.is_empty() && tool_calls.is_empty()) {
         blocks.push(json!({"type": "text", "text": text}));
+    }
+    for (index, name, args) in tool_calls {
+        blocks.push(json!({
+            "type": "tool_use",
+            "id": format!("toolu_{}_{}", rand_id(), index),
+            "name": name,
+            "input": if args.is_object() { args } else { json!({}) },
+        }));
     }
     let (stop_reason, stop_seq_val) = match matched {
         Some(s) => ("stop_sequence", Value::String(s)),
         None if finish == "length" => ("max_tokens", Value::Null),
+        None if finish == "tool_calls" => ("tool_use", Value::Null),
         None => ("end_turn", Value::Null),
     };
     json!({
@@ -3281,7 +3298,7 @@ async fn chat_completions(
         }), rep.as_ref()))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
-        let (n, reasoning_tokens, finish, _matched, reasoning, text) = collect_chat_text(&job, stop_seqs, rx).await;
+        let (n, reasoning_tokens, finish, _matched, reasoning, text, tool_calls) = collect_chat_text(&job, stop_seqs, rx).await;
         guard.disarm();
         if let Some(msg) = take_gen_error(&job) {
             return Ok(gen_error_resp(&msg));
@@ -3289,6 +3306,22 @@ async fn chat_completions(
         let mut msg = json!({"role": "assistant", "content": text});
         if !reasoning.is_empty() {
             msg["reasoning_content"] = Value::String(reasoning);
+        }
+        if !tool_calls.is_empty() {
+            let tcs: Vec<Value> = tool_calls
+                .into_iter()
+                .map(|(index, name, args)| {
+                    json!({
+                        "id": format!("call_{}_{}", rand_id(), index),
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args.to_string()
+                        }
+                    })
+                })
+                .collect();
+            msg["tool_calls"] = Value::Array(tcs);
         }
         let cached = job.cached_tokens.load(Ordering::Acquire);
         let rep = job.prefix_report.lock().unwrap().clone();
@@ -5811,6 +5844,62 @@ mod tests {
                     "{frames:?}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn qwen35_buffered_chat_collector_emits_tool_calls() {
+        let tok = Arc::new(test_tokenizer("qwen35"));
+        let ids = tok
+            .encode("<think>plan</think>Checking<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>")
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let job = test_job(tok.clone(), 128);
+            let (tx, rx) = mpsc::unbounded_channel::<u32>();
+            for &t in &ids {
+                tx.send(t).unwrap();
+            }
+            drop(tx);
+            let (n, _rn, finish, _matched, reasoning, text, tool_calls) =
+                collect_chat_text(&job, Vec::new(), rx).await;
+            assert_eq!(n, ids.len());
+            assert_eq!(reasoning, "plan");
+            assert_eq!(text, "Checking");
+            assert_eq!(finish, "tool_calls");
+            assert_eq!(tool_calls, vec![(0, "lookup".to_string(), json!({ "q": "x" }))]);
+
+            // Pre-call content stays a message item alongside the function_call, matching the
+            // /v1/responses SSE path.
+            let output =
+                crate::responses::build_output_items(Some(&reasoning), Some(&text), &tool_calls);
+            assert_eq!(output.iter().filter(|v| v["type"] == "function_call").count(), 1);
+            assert_eq!(output.iter().filter(|v| v["type"] == "message").count(), 1);
+
+            // A tool-only turn leaves text empty, so /v1/responses emits no empty message item.
+            let tool_ids = tok
+                .encode("<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>")
+                .unwrap();
+            let job = test_job(tok.clone(), 128);
+            let (tx, rx) = mpsc::unbounded_channel::<u32>();
+            for &t in &tool_ids {
+                tx.send(t).unwrap();
+            }
+            drop(tx);
+            let (n2, _rn2, finish2, _matched2, reasoning2, text2, tool_calls2) =
+                collect_chat_text(&job, Vec::new(), rx).await;
+            assert_eq!(n2, tool_ids.len());
+            assert_eq!(reasoning2, "");
+            assert_eq!(text2, "");
+            assert_eq!(finish2, "tool_calls");
+            assert_eq!(tool_calls2, vec![(0, "lookup".to_string(), json!({ "q": "x" }))]);
+            let tool_only =
+                crate::responses::build_output_items(None, Some(&text2), &tool_calls2);
+            assert_eq!(tool_only.iter().filter(|v| v["type"] == "function_call").count(), 1);
+            assert_eq!(tool_only.iter().filter(|v| v["type"] == "message").count(), 0);
         });
     }
 
