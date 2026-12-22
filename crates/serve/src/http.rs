@@ -1067,6 +1067,47 @@ pub(crate) fn session_key_from_region(ids: &[u32], start: usize, end: usize) -> 
     prefix_cache::session_key_from_tokens(&ids[start..end])
 }
 
+/// Rich message history for the Qwen4 / Qwen3.x rich renderers: the client's raw chat/Anthropic
+/// messages when available, otherwise the flattened chat pairs with image sentinels intact.
+fn qwen_rich_messages(
+    raw_body: Option<&Value>,
+    system: Option<&str>,
+    messages: &[(String, String)],
+) -> Vec<crate::qwen4_chat::Qwen4Message> {
+    if let Some(v) = raw_body {
+        return crate::qwen4_chat::parse_rich_messages(system, &v["messages"]);
+    }
+    let mut r = Vec::new();
+    if let Some(sys) = system {
+        r.push(crate::qwen4_chat::Qwen4Message {
+            role: "system".to_string(),
+            content: vec![crate::qwen4_chat::Qwen4ContentPart::Text(sys.to_string())],
+            ..Default::default()
+        });
+    }
+    for (role, content) in messages {
+        let mut parts = Vec::new();
+        if content.contains(crate::IMAGE_SENTINEL) {
+            for (idx, chunk) in content.split(crate::IMAGE_SENTINEL).enumerate() {
+                if idx > 0 {
+                    parts.push(crate::qwen4_chat::Qwen4ContentPart::Image);
+                }
+                if !chunk.is_empty() {
+                    parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(chunk.to_string()));
+                }
+            }
+        } else if !content.is_empty() {
+            parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(content.clone()));
+        }
+        r.push(crate::qwen4_chat::Qwen4Message {
+            role: role.clone(),
+            content: parts,
+            ..Default::default()
+        });
+    }
+    r
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_prompt(
     tok: &tokenizer::Tokenizer,
@@ -1132,39 +1173,7 @@ pub fn prepare_prompt(
             })
             .and_then(|b| b.as_bool())
             .unwrap_or(true);
-        let rich = if let Some(v) = raw_body {
-            crate::qwen4_chat::parse_rich_messages(req.system.as_deref(), &v["messages"])
-        } else {
-            let mut r = Vec::new();
-            if let Some(sys) = &req.system {
-                r.push(crate::qwen4_chat::Qwen4Message {
-                    role: "system".to_string(),
-                    content: vec![crate::qwen4_chat::Qwen4ContentPart::Text(sys.clone())],
-                    ..Default::default()
-                });
-            }
-            for (role, content) in &req.messages {
-                let mut parts = Vec::new();
-                if content.contains(crate::IMAGE_SENTINEL) {
-                    for (idx, chunk) in content.split(crate::IMAGE_SENTINEL).enumerate() {
-                        if idx > 0 {
-                            parts.push(crate::qwen4_chat::Qwen4ContentPart::Image);
-                        }
-                        if !chunk.is_empty() {
-                            parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(chunk.to_string()));
-                        }
-                    }
-                } else if !content.is_empty() {
-                    parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(content.clone()));
-                }
-                r.push(crate::qwen4_chat::Qwen4Message {
-                    role: role.clone(),
-                    content: parts,
-                    ..Default::default()
-                });
-            }
-            r
-        };
+        let rich = qwen_rich_messages(raw_body, req.system.as_deref(), &req.messages);
         let tools = tools_val;
         let (ids, mm, norm_eff, mut prompt_hints) = if images.is_empty() {
             let (ids, norm_eff, hints) = crate::qwen4_chat::render_qwen4_tokens_with_hints(
@@ -1222,39 +1231,7 @@ pub fn prepare_prompt(
     }
 
     if qwen35_tool_family {
-        let rich = if let Some(v) = raw_body {
-            crate::qwen4_chat::parse_rich_messages(req.system.as_deref(), &v["messages"])
-        } else {
-            let mut r = Vec::new();
-            if let Some(sys) = &req.system {
-                r.push(crate::qwen4_chat::Qwen4Message {
-                    role: "system".to_string(),
-                    content: vec![crate::qwen4_chat::Qwen4ContentPart::Text(sys.clone())],
-                    ..Default::default()
-                });
-            }
-            for (role, content) in &req.messages {
-                let mut parts = Vec::new();
-                if content.contains(crate::IMAGE_SENTINEL) {
-                    for (idx, chunk) in content.split(crate::IMAGE_SENTINEL).enumerate() {
-                        if idx > 0 {
-                            parts.push(crate::qwen4_chat::Qwen4ContentPart::Image);
-                        }
-                        if !chunk.is_empty() {
-                            parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(chunk.to_string()));
-                        }
-                    }
-                } else if !content.is_empty() {
-                    parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(content.clone()));
-                }
-                r.push(crate::qwen4_chat::Qwen4Message {
-                    role: role.clone(),
-                    content: parts,
-                    ..Default::default()
-                });
-            }
-            r
-        };
+        let rich = qwen_rich_messages(raw_body, req.system.as_deref(), &req.messages);
         let tools_norm = crate::qwen4_chat::normalize_tools(tools_val);
         if crate::qwen35_chat::has_tool_history(&rich) || !tools_norm.is_empty() {
             if tok.qwen_tool_call_ids().is_none() {
@@ -2910,6 +2887,45 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
 
 // ---- OpenAI /v1/chat/completions ----
 
+/// Parse the streaming driver's serialized tool-call arguments. The driver always emits a JSON
+/// object; a malformed payload degrades to an empty object so every buffered surface agrees.
+fn parse_tool_call_arguments(arguments: &str) -> Value {
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(v) if v.is_object() => v,
+        _ => json!({}),
+    }
+}
+
+/// Buffered `/v1/chat/completions` assistant message for the generic (delta driver) path,
+/// including `reasoning_content` and `tool_calls` when present.
+fn buffered_chat_assistant_message(
+    text: String,
+    reasoning: &str,
+    tool_calls: Vec<(usize, String, Value)>,
+) -> Value {
+    let mut msg = json!({"role": "assistant", "content": text});
+    if !reasoning.is_empty() {
+        msg["reasoning_content"] = Value::String(reasoning.to_string());
+    }
+    if !tool_calls.is_empty() {
+        let tcs: Vec<Value> = tool_calls
+            .into_iter()
+            .map(|(index, name, args)| {
+                json!({
+                    "id": format!("call_{}_{}", rand_id(), index),
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": args.to_string()
+                    }
+                })
+            })
+            .collect();
+        msg["tool_calls"] = Value::Array(tcs);
+    }
+    msg
+}
+
 async fn collect_chat_text(
     job: &Job,
     stop_seqs: Vec<String>,
@@ -2933,7 +2949,7 @@ async fn collect_chat_text(
                 OpenAiDelta::Content(s) => text.push_str(&s),
                 OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
                 OpenAiDelta::ToolCall { index, name, arguments } => {
-                    let args = serde_json::from_str::<Value>(&arguments).unwrap_or(Value::Null);
+                    let args = parse_tool_call_arguments(&arguments);
                     tool_calls.push((index, name, args));
                 }
             }
@@ -2970,7 +2986,7 @@ pub async fn collect_anthropic_text_message(
                 OpenAiDelta::Content(s) => text.push_str(&s),
                 OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
                 OpenAiDelta::ToolCall { index, name, arguments } => {
-                    let args = serde_json::from_str::<Value>(&arguments).unwrap_or(Value::Null);
+                    let args = parse_tool_call_arguments(&arguments);
                     tool_calls.push((index, name, args));
                 }
             }
@@ -2990,7 +3006,7 @@ pub async fn collect_anthropic_text_message(
             "type": "tool_use",
             "id": format!("toolu_{}_{}", rand_id(), index),
             "name": name,
-            "input": if args.is_object() { args } else { json!({}) },
+            "input": args,
         }));
     }
     let (stop_reason, stop_seq_val) = match matched {
@@ -3303,26 +3319,7 @@ async fn chat_completions(
         if let Some(msg) = take_gen_error(&job) {
             return Ok(gen_error_resp(&msg));
         }
-        let mut msg = json!({"role": "assistant", "content": text});
-        if !reasoning.is_empty() {
-            msg["reasoning_content"] = Value::String(reasoning);
-        }
-        if !tool_calls.is_empty() {
-            let tcs: Vec<Value> = tool_calls
-                .into_iter()
-                .map(|(index, name, args)| {
-                    json!({
-                        "id": format!("call_{}_{}", rand_id(), index),
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": args.to_string()
-                        }
-                    })
-                })
-                .collect();
-            msg["tool_calls"] = Value::Array(tcs);
-        }
+        let msg = buffered_chat_assistant_message(text, &reasoning, tool_calls);
         let cached = job.cached_tokens.load(Ordering::Acquire);
         let rep = job.prefix_report.lock().unwrap().clone();
         Ok(full_json_with_prefix(json!({
@@ -3563,7 +3560,7 @@ async fn responses_openai(
                 OpenAiDelta::Reasoning(t) => reasoning.push_str(&t),
                 OpenAiDelta::Content(t) => content.push_str(&t),
                 OpenAiDelta::ToolCall { index, name, arguments } => {
-                    let args = serde_json::from_str::<Value>(&arguments).unwrap_or(Value::Null);
+                    let args = parse_tool_call_arguments(&arguments);
                     tool_calls.push((index, name, args));
                 }
             }
@@ -3819,26 +3816,25 @@ async fn sse_responses(
 
 // ---- Anthropic /v1/messages & /v1/messages/count_tokens ----
 
-async fn messages_count_tokens(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
-    let v: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
-    };
-    let system = match parse_anthropic_system(v.get("system")) {
-        Ok(s) => s,
-        Err((st, msg)) => return Ok(err_resp(&msg, st)),
-    };
-    let (msgs, images) = match parse_messages_mm(&v["messages"]) {
-        Ok(x) => x,
-        Err((st, msg)) => return Ok(err_resp(&msg, st)),
-    };
+/// `POST /v1/messages/count_tokens` prompt token count, over the same prompt pipeline the
+/// generation surfaces use.
+fn messages_count_tokens_body(
+    tok: &tokenizer::Tokenizer,
+    dialect: ModelDialect,
+    is_qwen4: bool,
+    extra_stops: &[u32],
+    default_effort: Option<&str>,
+    v: &Value,
+) -> Result<usize, (StatusCode, String)> {
+    let system = parse_anthropic_system(v.get("system"))?;
+    let (msgs, images) = parse_messages_mm(&v["messages"])?;
     if msgs.is_empty() {
-        return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
+        return Err((StatusCode::BAD_REQUEST, "messages required".to_string()));
     }
     if !images.is_empty() {
-        return Ok(err_resp(
-            "image token counting is not supported on /v1/messages/count_tokens",
+        return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
+            "image token counting is not supported on /v1/messages/count_tokens".to_string(),
         ));
     }
     let req = GenReq {
@@ -3849,20 +3845,35 @@ async fn messages_count_tokens(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result
         stream: false,
         reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
     };
-    let prepared = match prepare_prompt(
+    let prepared = prepare_prompt(
+        tok,
+        dialect,
+        is_qwen4,
+        extra_stops,
+        default_effort,
+        &req,
+        Vec::new(),
+        Some(v),
+    )?;
+    Ok(prepared.ids.len())
+}
+
+async fn messages_count_tokens(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
+    };
+    match messages_count_tokens_body(
         &ctx.tok,
         ctx.dialect,
         ctx.is_qwen4,
         &ctx.extra_stops,
         ctx.default_effort.as_deref(),
-        &req,
-        Vec::new(),
-        Some(&v),
+        &v,
     ) {
-        Ok(p) => p,
-        Err((st, msg)) => return Ok(err_resp(&msg, st)),
-    };
-    Ok(full_json(json!({"input_tokens": prepared.ids.len()})))
+        Ok(n) => Ok(full_json(json!({"input_tokens": n}))),
+        Err((st, msg)) => Ok(err_resp(&msg, st)),
+    }
 }
 
 async fn messages(
@@ -4833,18 +4844,28 @@ mod tests {
     #[test]
     fn qwen35_forced_tool_choice_with_no_tools_is_accepted() {
         let tok = test_tokenizer("qwen35");
-        let raw = json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "tool_choice": "required"
-        });
-        prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&raw))
-            .expect("Qwen3.x accepts forced tool_choice with no tools");
-        let err = match prepare_prompt(&tok, ModelDialect::Flint, false, &[], None, &gen_req(None), vec![], Some(&raw)) {
-            Ok(_) => panic!("Flint lacks native tool calling and must keep the old 400"),
-            Err(e) => e,
-        };
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert!(err.1.contains("Qwen4"), "{}", err.1);
+        let forced_choices = [
+            json!("required"),
+            json!({"type": "function", "function": {"name": "get_weather"}}),
+            json!({"type": "tool", "name": "get_weather"}),
+            json!({"type": "any"}),
+            json!({"type": "required"}),
+        ];
+        for choice in forced_choices {
+            let raw = json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": choice
+            });
+            prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&raw))
+                .unwrap_or_else(|e| panic!("Qwen3.x accepts forced tool_choice {choice} with no tools: {e:?}"));
+            let err =
+                match prepare_prompt(&tok, ModelDialect::Flint, false, &[], None, &gen_req(None), vec![], Some(&raw)) {
+                    Ok(_) => panic!("Flint lacks native tool calling and must keep the old 400"),
+                    Err(e) => e,
+                };
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert!(err.1.contains("Qwen4"), "{}", err.1);
+        }
     }
 
     #[test]
@@ -4998,6 +5019,247 @@ mod tests {
             text.contains("<|im_start|>user\nhi<|im_end|>\n<|im_start|>system\nmid sys<|im_end|>\n<|im_start|>user\nagain<|im_end|>\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn qwen35_content_part_trimming_preserves_interior_whitespace() {
+        let tok = test_tokenizer("qwen35");
+        let tools = json!([{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object"}
+        }}]);
+
+        // Adjacent text blocks: only the outer edges of the content run are trimmed, so the
+        // `\n\n` between the parts survives.
+        let raw = json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "  Section A\n\n"},
+                {"type": "text", "text": "Section B  "}
+            ]}],
+            "tools": tools
+        });
+        let p = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&raw)).unwrap();
+        let text = tok.decode(&p.ids).unwrap();
+        assert!(
+            text.contains("<|im_start|>user\nSection A\n\nSection B<|im_end|>\n"),
+            "interior whitespace between adjacent text parts must survive: {text}"
+        );
+
+        // A single text part keeps its existing `trim()` output.
+        let raw = json!({
+            "messages": [{"role": "user", "content": "  hello  "}],
+            "tools": tools
+        });
+        let p = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&raw)).unwrap();
+        let text = tok.decode(&p.ids).unwrap();
+        assert!(text.contains("<|im_start|>user\nhello<|im_end|>\n"), "{text}");
+
+        // Text-image-text: spaces on both sides of the image sentinel stay intact.
+        let raw = json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": " Look at this: "},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{PNG_B64}")}},
+                {"type": "text", "text": " what is it? "}
+            ]}],
+            "tools": tools
+        });
+        let p = prepare_prompt(
+            &tok,
+            ModelDialect::Qwen,
+            false,
+            &[],
+            None,
+            &gen_req(None),
+            vec![vec![0x89u8, 0x50, 0x4e, 0x47]],
+            Some(&raw),
+        )
+        .unwrap();
+        assert!(p.mm_protocol_tokens);
+        let (prompt, _) = p.mm.expect("vision request must carry multimodal chunks");
+        assert!(
+            prompt.contains(&format!(
+                "Look at this: {} what is it?<|im_end|>",
+                crate::IMAGE_SENTINEL
+            )),
+            "whitespace around the image sentinel must survive: {prompt}"
+        );
+    }
+
+    #[test]
+    fn qwen35_tool_choice_none_with_history_keeps_history_without_tool_schema() {
+        let tok = test_tokenizer("qwen35");
+        let messages = json!([
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
+            {"role": "user", "content": "thanks"}
+        ]);
+        for choice in [json!("none"), json!({"type": "none"})] {
+            let raw = json!({
+                "messages": messages.clone(),
+                "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+                "tool_choice": choice
+            });
+            let p = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&raw)).unwrap();
+            let text = tok.decode(&p.ids).unwrap();
+            assert!(!text.contains("# Tools"), "tool schema must be dropped: {text}");
+            assert!(!text.starts_with("<|im_start|>system"), "no fake system block: {text}");
+            assert_eq!(p.prompt_hints.base_end, None);
+            assert!(text.contains("<tool_response>\nsunny\n</tool_response><|im_end|>\n"), "{text}");
+            assert!(text.contains("<function=get_weather>"), "{text}");
+        }
+    }
+
+    #[test]
+    fn qwen35_multi_step_think_renders_without_user_message() {
+        let tok = test_tokenizer("qwen35");
+        let raw = json!({
+            "messages": [
+                {"role": "assistant", "content": "Checking"},
+                {"role": "tool", "tool_call_id": "c1", "content": "done"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+        });
+        let p = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&raw)).unwrap();
+        let text = tok.decode(&p.ids).unwrap();
+        assert!(
+            text.contains("<|im_start|>assistant\n<think>\n\n</think>\n\nChecking<|im_end|>\n"),
+            "tool-history assistant without a user turn still carries its think block: {text}"
+        );
+    }
+
+    #[test]
+    fn qwen35_assistant_media_only_does_not_add_blank_line_before_tool_call() {
+        let tok = test_tokenizer("qwen35");
+        let raw = json!({
+            "messages": [
+                {"role": "user", "content": "look"},
+                {"role": "assistant", "content": [
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{PNG_B64}")}}
+                ], "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                ]}
+            ],
+            "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        });
+        let p = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&raw)).unwrap();
+        let text = tok.decode(&p.ids).unwrap();
+        assert!(
+            text.contains("</think>\n\n<|vision_start|><|image_pad|><|vision_end|><tool_call>\n"),
+            "media scaffolding alone must not insert a `\\n\\n` before the call: {text}"
+        );
+    }
+
+    #[test]
+    fn qwen35_rich_prompt_breakpoints_follow_cache_control_and_last_assistant() {
+        let tok = test_tokenizer("qwen35");
+        let raw = json!({
+            "messages": [
+                {"role": "user", "content": "first", "cache_control": {"type": "ephemeral"}},
+                {"role": "assistant", "content": "reply"},
+                {"role": "user", "content": "second"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+        });
+        let p = prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&raw)).unwrap();
+        let text = tok.decode(&p.ids).unwrap();
+        let boundary = |marker: &str| -> usize {
+            let cut = text.find(marker).expect("marker in rendered prompt") + marker.len();
+            tok.tokenize_protocol_segment(&text[..cut]).unwrap().len()
+        };
+        let after_user = boundary("first<|im_end|>\n");
+        let after_assistant = boundary("reply<|im_end|>\n");
+        assert!(after_user < after_assistant);
+        assert_eq!(p.prompt_hints.breakpoints, vec![after_user, after_assistant]);
+    }
+
+    #[test]
+    fn qwen35_buffered_chat_json_includes_tool_calls_and_finish() {
+        let tok = Arc::new(test_tokenizer("qwen35"));
+        let ids = tok
+            .encode("<think>plan</think>Checking<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>")
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let job = test_job(tok.clone(), 128);
+            let (tx, rx) = mpsc::unbounded_channel::<u32>();
+            for &t in &ids {
+                tx.send(t).unwrap();
+            }
+            drop(tx);
+            let (n, _rn, finish, _matched, reasoning, text, tool_calls) =
+                collect_chat_text(&job, Vec::new(), rx).await;
+            assert_eq!(n, ids.len());
+            assert_eq!(finish, "tool_calls");
+            let msg = buffered_chat_assistant_message(text, &reasoning, tool_calls);
+            assert_eq!(msg["role"], "assistant");
+            assert_eq!(msg["content"], "Checking");
+            assert_eq!(msg["reasoning_content"], "plan");
+            let tcs = msg["tool_calls"].as_array().expect("message.tool_calls");
+            assert_eq!(tcs.len(), 1);
+            assert_eq!(tcs[0]["type"], "function");
+            assert_eq!(tcs[0]["function"]["name"], "lookup");
+            let args: Value =
+                serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(args, json!({"q": "x"}));
+
+            // A tool-free empty generation keeps `content: ""`.
+            let job = test_job(tok.clone(), 16);
+            let (tx, rx) = mpsc::unbounded_channel::<u32>();
+            drop(tx);
+            let (n, _rn, finish, _matched, reasoning, text, tool_calls) =
+                collect_chat_text(&job, Vec::new(), rx).await;
+            assert_eq!((n, finish), (0, "stop"));
+            assert!(tool_calls.is_empty());
+            let msg = buffered_chat_assistant_message(text, &reasoning, tool_calls);
+            assert_eq!(msg["content"], "");
+        });
+    }
+
+    #[test]
+    fn qwen35_messages_count_tokens_includes_tool_prompt() {
+        let tok = test_tokenizer("qwen35");
+        let body = json!({
+            "model": "test-model",
+            "system": "Be brief.",
+            "messages": [{"role": "user", "content": "weather in Paris?"}],
+            "tools": [{
+                "name": "get_weather",
+                "description": "Look up the weather",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }]
+        });
+        let with_tools =
+            messages_count_tokens_body(&tok, ModelDialect::Qwen, false, &[], None, &body).unwrap();
+        let mut plain = body.clone();
+        plain.as_object_mut().unwrap().remove("tools");
+        let without_tools =
+            messages_count_tokens_body(&tok, ModelDialect::Qwen, false, &[], None, &plain).unwrap();
+        assert!(
+            with_tools > without_tools,
+            "tool declarations must increase the counted prompt tokens"
+        );
+
+        // The count matches the exact rich prompt the generation surfaces render.
+        let system = parse_anthropic_system(body.get("system")).unwrap();
+        let (msgs, images) = parse_messages_mm(&body["messages"]).unwrap();
+        assert!(images.is_empty());
+        let req = GenReq {
+            messages: msgs,
+            system,
+            max_new: 0,
+            sample: None,
+            stream: false,
+            reasoning_effort: None,
+        };
+        let prepared =
+            prepare_prompt(&tok, ModelDialect::Qwen, false, &[], None, &req, Vec::new(), Some(&body)).unwrap();
+        assert_eq!(with_tools, prepared.ids.len());
+        let text = tok.decode(&prepared.ids).unwrap();
+        assert!(text.contains("# Tools\n") && text.contains("<tools>\n"), "{text}");
+        assert!(text.contains("get_weather"), "{text}");
     }
 
     #[test]
@@ -5795,10 +6057,26 @@ mod tests {
                 while let Ok(f) = sse_rx.try_recv() {
                     frames.push(f);
                 }
-                assert!(frames.iter().any(|f| f.contains("\"tool_calls\"")), "{frames:?}");
+                // Parse the SSE data frames so the assertion cannot be satisfied by the finish
+                // chunk's `"finish_reason":"tool_calls"` alone.
+                let chunks: Vec<Value> = frames
+                    .iter()
+                    .filter_map(|f| f.strip_prefix("data: "))
+                    .map(str::trim)
+                    .filter(|s| *s != "[DONE]")
+                    .map(|s| serde_json::from_str::<Value>(s).unwrap_or(Value::Null))
+                    .collect();
+                let tool_pos = chunks
+                    .iter()
+                    .position(|c| c["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "lookup")
+                    .unwrap_or_else(|| panic!("missing tool_calls delta frame: {frames:?}"));
+                let finish_pos = chunks
+                    .iter()
+                    .position(|c| c["choices"][0]["finish_reason"] == "tool_calls")
+                    .unwrap_or_else(|| panic!("missing tool_calls finish frame: {frames:?}"));
                 assert!(
-                    frames.iter().any(|f| f.contains("\"finish_reason\":\"tool_calls\"")),
-                    "{frames:?}"
+                    tool_pos < finish_pos,
+                    "tool_calls delta must precede the finish frame: {frames:?}"
                 );
             }
 

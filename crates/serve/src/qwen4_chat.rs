@@ -95,7 +95,7 @@ fn dt(segs: &mut Vec<EncodeSegment>, text: &str) {
     }
 }
 
-fn as_text(v: &Value) -> String {
+pub(crate) fn as_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         _ => serde_json::to_string(v).unwrap_or_default(),
@@ -853,8 +853,10 @@ fn parameter_close(val: &str) -> Option<usize> {
     None
 }
 
-/// Parse generated Qwen4 assistant token IDs (where `<think>` was already prefilled in the prompt
-/// when `thinking_prefilled_open == true`) into `(reasoning_content, content, tool_calls)`.
+/// Parse generated assistant token IDs for the shared Qwen4 / Qwen3.x tool protocol (where
+/// `<think>` was already prefilled in the prompt when `thinking_prefilled_open == true`) into
+/// `(reasoning_content, content, tool_calls)`. Tool-call parsing is all-or-nothing on
+/// `Tokenizer::qwen_tool_call_ids()`: without both IDs the literal markup stays content.
 pub fn parse_qwen4_generated_ids(
     tok: &Tokenizer,
     gen_ids: &[u32],

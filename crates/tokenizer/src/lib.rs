@@ -61,8 +61,9 @@ const PRE_FLINT: &[&str] = &[
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
 ];
 /// Qwen3.x renderer-owned protocol markers resolved by `Tokenizer::tokenize_protocol_segment`.
-/// Longest-first so overlapping markers prefer the longer match; a marker absent from the
-/// vocabulary falls back to ordinary BPE.
+/// The scanner resolves the earliest marker in the text, preferring the longest marker on
+/// position ties regardless of table order; a marker absent from the vocabulary falls back to
+/// ordinary BPE.
 const QWEN35_PROTOCOL_TOKENS: &[&str] = &[
     "<|im_start|>",
     "<|im_end|>",
@@ -1843,6 +1844,10 @@ mod tests {
     /// Byte-vocab `tokenizer.json` + `config.json` with arbitrary added tokens (including
     /// `"special": false`, which official Qwen3.5 exports use for `<tool_call>` and friends).
     fn protocol_tok(added: &[(u32, &str, bool)], model_type: &str) -> Tokenizer {
+        protocol_tok_cfg(added, serde_json::json!({"model_type": model_type}))
+    }
+
+    fn protocol_tok_cfg(added: &[(u32, &str, bool)], config: serde_json::Value) -> Tokenizer {
         let dir = tempfile::tempdir().unwrap();
         let mut vocab = serde_json::Map::new();
         for b in 0u8..=255u8 {
@@ -1859,11 +1864,7 @@ mod tests {
             "added_tokens": added_tokens
         });
         std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            serde_json::json!({"model_type": model_type}).to_string(),
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
         Tokenizer::from_hf_dir(dir.path()).unwrap()
     }
 
@@ -1895,6 +1896,47 @@ mod tests {
     fn qwen35_tool_call_ids_require_a_complete_pair() {
         let tok = protocol_tok(&[(256, "<tool_call>", false)], "qwen35");
         assert!(tok.is_qwen35());
+        assert_eq!(tok.qwen_tool_call_ids(), None);
+    }
+
+    #[test]
+    fn qwen35_protocol_segment_falls_back_for_absent_markers() -> Result<()> {
+        // Only `<tool_call>` exists in this vocabulary: absent markers must stay ordinary BPE
+        // text instead of vanishing or erroring.
+        let tok = protocol_tok(&[(256, "<tool_call>", false)], "qwen35");
+        assert_eq!(tok.special_id("</tool_call>"), None);
+        assert_eq!(tok.special_id("<tool_response>"), None);
+        let text = "A<tool_call>B</tool_call>C<tool_response>";
+        let ids = tok.tokenize_protocol_segment(text)?;
+        assert_eq!(ids.iter().filter(|&&id| id == 256).count(), 1);
+        assert_eq!(tok.decode(&ids)?, text);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_capability_accepts_text_config_model_type() {
+        let tok = protocol_tok_cfg(
+            &[(256, "<tool_call>", false), (257, "</tool_call>", false)],
+            serde_json::json!({
+                "model_type": "qwen2_5_vl",
+                "text_config": {"model_type": "qwen3_5"}
+            }),
+        );
+        assert!(tok.is_qwen35(), "text_config.model_type qwen3_5 must select the Qwen3.x family");
+        assert_eq!(tok.qwen_tool_call_ids(), Some((256, 257)));
+        // The plain top-level `qwen3_5` spelling resolves through the same model-type helper.
+        let tok_top = protocol_tok(&[], "qwen3_5");
+        assert!(tok_top.is_qwen35());
+    }
+
+    #[test]
+    fn non_qwen_tokenizer_tool_tokens_are_not_tool_call_ids() {
+        // Both protocol tokens exist, but the family gate keeps `qwen_tool_call_ids` off for
+        // tokenizers that are neither Qwen4 nor Qwen3.x.
+        let tok = protocol_tok(&[(256, "<tool_call>", true), (257, "</tool_call>", true)], "nemotron_h");
+        assert!(tok.special_id("<tool_call>").is_some());
+        assert!(tok.special_id("</tool_call>").is_some());
+        assert!(!tok.is_qwen4() && !tok.is_qwen35());
         assert_eq!(tok.qwen_tool_call_ids(), None);
     }
 

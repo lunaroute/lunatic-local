@@ -11,8 +11,8 @@ use serde_json::Value;
 use tokenizer::Tokenizer;
 
 use crate::qwen4_chat::{
-    normalize_tools, render_content_parts, EncodeSegment, Qwen4ContentPart, Qwen4Message, IM_END, IM_START,
-    THINK_C, THINK_O, TOOL_CALL_C, TOOL_CALL_O,
+    as_text, normalize_tools, render_content_parts, EncodeSegment, Qwen4ContentPart, Qwen4Message, IM_END,
+    IM_START, THINK_C, THINK_O, TOOL_CALL_C, TOOL_CALL_O,
 };
 
 const TOOL_RESPONSE_O: &str = "<tool_response>";
@@ -44,25 +44,37 @@ pub(crate) fn has_tool_history(messages: &[Qwen4Message]) -> bool {
         .any(|m| m.role == "tool" || (m.role == "assistant" && !m.tool_calls.is_empty()))
 }
 
-/// Render message content parts with each text part trimmed, matching the Qwen3.x template's
-/// `{trimmed content}` slots. Images still use the shared content-part renderer.
+/// Render message content parts and trim whitespace only at the outer edges of the rendered
+/// content run, matching the Qwen3.x template's `{trimmed content}` slots and Qwen4's
+/// first/last-segment rule. Interior whitespace between adjacent text/media parts is preserved.
 fn render_trimmed_content_parts(segs: &mut Vec<EncodeSegment>, parts: &[Qwen4ContentPart], image_sentinel: bool) {
-    let trimmed: Vec<Qwen4ContentPart> = parts
-        .iter()
-        .map(|part| match part {
-            Qwen4ContentPart::Text(t) => Qwen4ContentPart::Text(t.trim().to_string()),
-            other => other.clone(),
-        })
-        .collect();
-    render_content_parts(segs, &trimmed, image_sentinel);
-}
-
-/// String argument values are emitted raw; non-strings as compact JSON (the template rule).
-fn argument_value_text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        _ => serde_json::to_string(v).unwrap_or_default(),
+    let mut content = Vec::new();
+    render_content_parts(&mut content, parts, image_sentinel);
+    for seg in content.iter_mut() {
+        if seg.text.is_empty() {
+            continue;
+        }
+        if seg.allow_special {
+            break;
+        }
+        seg.text = seg.text.trim_start().to_string();
+        if !seg.text.is_empty() {
+            break;
+        }
     }
+    for seg in content.iter_mut().rev() {
+        if seg.text.is_empty() {
+            continue;
+        }
+        if seg.allow_special {
+            break;
+        }
+        seg.text = seg.text.trim_end().to_string();
+        if !seg.text.is_empty() {
+            break;
+        }
+    }
+    segs.extend(content.into_iter().filter(|seg| !seg.text.is_empty()));
 }
 
 /// The static `<tools>` declaration block. Client schemas are `dt` (data) segments so literal
@@ -199,8 +211,9 @@ fn encode_qwen35_segments(
             "assistant" => {
                 sp(&mut segs, &format!("{IM_START}assistant\n"));
                 // Multi-step tool exchange rule: assistant turns after the last real user query
-                // carry their `<think>` block; earlier conversation turns render content only.
-                if last_user_idx.is_some_and(|u| i > u) {
+                // (or in a history with no user turn at all) carry their `<think>` block; earlier
+                // conversation turns render content only.
+                if last_user_idx.is_none_or(|u| i > u) {
                     sp(&mut segs, &format!("{THINK_O}\n"));
                     if let Some(rc) = messages[i].reasoning_content.as_deref() {
                         dt(&mut segs, rc);
@@ -209,7 +222,9 @@ fn encode_qwen35_segments(
                 }
                 let mut content_segs = Vec::new();
                 render_trimmed_content_parts(&mut content_segs, &messages[i].content, image_sentinel);
-                let has_content = content_segs.iter().any(|s| !s.text.is_empty());
+                // Only assistant text counts as pre-call content; media scaffolding alone does
+                // not insert a blank line before `<tool_call>`.
+                let has_content = content_segs.iter().any(|s| !s.allow_special && !s.text.is_empty());
                 segs.extend(content_segs);
                 for (ci, tc) in messages[i].tool_calls.iter().enumerate() {
                     if ci == 0 {
@@ -228,7 +243,7 @@ fn encode_qwen35_segments(
                         body.push_str("<parameter=");
                         body.push_str(k);
                         body.push_str(">\n");
-                        body.push_str(&argument_value_text(v));
+                        body.push_str(&as_text(v));
                         body.push_str("\n</parameter>\n");
                     }
                     body.push_str("</function>\n");

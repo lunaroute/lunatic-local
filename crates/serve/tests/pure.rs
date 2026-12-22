@@ -999,6 +999,146 @@ fn qwen35_buffered_anthropic_tool_only_has_no_empty_text() {
 }
 
 #[test]
+fn qwen35_parse_generated_ids_all_or_nothing() {
+    use serve::qwen4_chat::parse_qwen4_generated_ids;
+
+    // Paired protocol IDs: the shared parser reads reasoning, pre-call text and the call.
+    let tok = make_test_tokenizer_model_type("qwen35");
+    assert_eq!(tok.qwen_tool_call_ids(), Some((tok.special_id("<tool_call>").unwrap(), tok.special_id("</tool_call>").unwrap())));
+    let ids = tok
+        .encode("<think>plan</think>Checking<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>")
+        .unwrap();
+    let parsed = parse_qwen4_generated_ids(&tok, &ids, false);
+    assert_eq!(parsed.reasoning_content.as_deref(), Some("plan"));
+    assert_eq!(parsed.content.as_deref(), Some("Checking"));
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].0, "lookup");
+    assert_eq!(parsed.tool_calls[0].1.get("q"), Some(&serde_json::json!("x")));
+
+    // Open-only tool tokenizer: the all-or-nothing predicate keeps the parser off, so the
+    // literal markup stays content instead of truncating into a tool call.
+    let tok_open_only = make_test_tokenizer_flags(false, true, false);
+    assert!(tok_open_only.special_id("<tool_call>").is_some());
+    assert!(tok_open_only.special_id("</tool_call>").is_none());
+    assert_eq!(tok_open_only.qwen_tool_call_ids(), None);
+    let markup = "<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>";
+    let ids = tok_open_only.encode(markup).unwrap();
+    let parsed = parse_qwen4_generated_ids(&tok_open_only, &ids, false);
+    assert!(parsed.tool_calls.is_empty());
+    assert_eq!(parsed.reasoning_content, None);
+    assert_eq!(parsed.content.as_deref(), Some(markup));
+}
+
+#[test]
+fn qwen35_preserves_whitespace_only_pre_call_content() {
+    use serve::http::{collect_anthropic_text_message, drive_openai_chat_stream, OpenAiDelta};
+
+    let tok = make_test_tokenizer_model_type("qwen35");
+    let ids = tok
+        .encode("<think>plan</think>\n\n<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>")
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for &id in &ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+        let mut content = String::new();
+        let mut tools: Vec<(usize, String, serde_json::Value)> = Vec::new();
+        let (_n, finish) = drive_openai_chat_stream(
+            &tok,
+            true,
+            false,
+            false,
+            false,
+            128,
+            vec![],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::Reasoning(_) => {}
+                    OpenAiDelta::ToolCall { index, name, arguments } => {
+                        tools.push((index, name, serde_json::from_str(&arguments).unwrap()));
+                    }
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(content, "\n\n", "the `\\n\\n` after `</think>` must be preserved verbatim");
+        assert_eq!(finish, "tool_calls");
+        assert_eq!(tools, vec![(0, "lookup".into(), serde_json::json!({"q": "x"}))]);
+
+        // Buffered Anthropic keeps it as its own text block between thinking and tool_use.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for &id in &ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+        let msg = collect_anthropic_text_message(&tok, true, false, 128, vec![], rx).await;
+        let blocks = msg["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3, "{msg}");
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "\n\n");
+        assert_eq!(blocks[2]["type"], "tool_use");
+    });
+}
+
+#[test]
+fn qwen35_buffered_anthropic_mixed_content_and_stop_precedence() {
+    use serve::http::collect_anthropic_text_message;
+
+    let tok = make_test_tokenizer_model_type("qwen35");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        // Mixed thinking + text + tool_use blocks.
+        let ids = tok
+            .encode("<think>plan</think>Checking<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>")
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for &id in &ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+        let msg = collect_anthropic_text_message(&tok, true, false, 128, vec![], rx).await;
+        assert_eq!(msg["stop_reason"], "tool_use");
+        let blocks = msg["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3, "{msg}");
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["thinking"], "plan");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "Checking");
+        assert_eq!(blocks[2]["type"], "tool_use");
+        assert_eq!(blocks[2]["name"], "lookup");
+        assert_eq!(blocks[2]["input"], serde_json::json!({"q": "x"}));
+        assert_eq!(msg["output_tokens"].as_u64().unwrap(), ids.len() as u64);
+
+        // A matched client stop outranks a trailing tool call: generation ends at the stop
+        // before the call is parsed, so Anthropic reports `stop_sequence`, not `tool_use`.
+        let ids = tok
+            .encode("<think>plan</think>CheckingSTOP<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>")
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for &id in &ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+        let msg = collect_anthropic_text_message(&tok, true, false, 256, vec!["STOP".into()], rx).await;
+        assert_eq!(msg["stop_reason"], "stop_sequence");
+        assert_eq!(msg["stop_sequence"], "STOP");
+        let blocks = msg["content"].as_array().unwrap();
+        assert!(blocks.iter().all(|b| b["type"] != "tool_use"), "{msg}");
+        assert!(
+            blocks.iter().any(|b| b["type"] == "text" && b["text"] == "Checking"),
+            "{msg}"
+        );
+    });
+}
+
+#[test]
 fn drive_text_stream_returns_matched_stop_sequence() {
     use serve::http::drive_text_stream;
 
