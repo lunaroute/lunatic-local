@@ -4493,6 +4493,10 @@ impl Qwen4Cuda {
                     .tensor_bytes(&format!("{lm_name}.scale"))
                     .ok()
                     .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+                // Release the ~395 MiB Q6KP `codes` buffer before re-uploading unpacked weights
+                // so tight (< 400 MiB free) discrete cards incur zero transient double-allocation peak.
+                head.w_output.codes = DeviceBuffer::alloc(&self.ctx, 16)?;
+                head.w_output.q6kp_lo2_off = 0;
                 head.w_output = if is_tp {
                     QscLinear::upload_submatrix(
                         &self.ctx,

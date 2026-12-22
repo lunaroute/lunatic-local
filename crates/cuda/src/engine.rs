@@ -3519,13 +3519,13 @@ impl CudaEngine {
             }
             _ => {
                 let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                let tp_sz = self.tp_size();
+                let is_q4_tp1 = matches!(self, Self::Qwen4Tp1 { .. });
                 let use_mtp = self.has_mtp()
                     && (greedy
                         || (self.is_qwen4()
                             && sample.is_some_and(|(sc, _)| {
                                 Qwen4Cuda::can_stochastic_mtp(sc)
-                                    || crate::qwen4::can_gpu_row_sample(true, tp_sz, sc)
+                                    || crate::qwen4::can_gpu_row_sample(is_q4_tp1, 1, sc)
                             })));
                 let hit = self.restore_prefix_or_reset(ids, use_mtp)?;
                 match self {
