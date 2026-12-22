@@ -1100,8 +1100,7 @@ impl ModelMoeStreamer {
         let (stage_cap_slots, micro_stage_bytes, planned_slots) = partition.unwrap_or((stage_cap_slots, micro_stage_bytes, vec![]));
         #[cfg(target_os = "linux")]
         let (io, mut imported) = {
-            const QUALIFIED_B390: bool = false;
-            let direct = QUALIFIED_B390 && load_plan.is_some_and(|p| p.direct_candidate) && !any_direct_gguf;
+            let direct = load_plan.is_some_and(|p| p.direct_candidate) && !any_direct_gguf;
             let mut io = gpu.open_bundle_io(sc.file(), direct)?;
             let mut buffers = std::collections::VecDeque::new();
             if io.direct() {

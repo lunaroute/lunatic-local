@@ -1308,6 +1308,41 @@ Measured on a **10-core Apple M4 (16.0 GiB UMA, `11.84 GiB` Metal working set, m
 - **Multi-Chunk Prefill & UMA Oversubscription Optimizations:**
   Skips unread final-layer (`blk.39`) `Q`/FA2/256-expert MoE work on middle prefill chunks, deduplicates repeated per-chunk Layer-1 PLE n-gram rows in L1 with overlapped next-chunk `MADV_WILLNEED` / NVMe prefetch (plus automatic `exFAT` random-read filesystem warning), and slices oversized `.qsc` sidecars into `256 MiB` decayed-hotness `MTLResidencySet` windows on 16–36 GiB Macs.
 
+### Linux Vulkan MoE streaming on Arc B390
+
+Intel Core Ultra X7 358H, Arc B390 (`8086:b082`, Mesa ANV 26.3.1), 30.88 GiB RAM, 23.16 GiB Vulkan heap, 4095 MiB maximum storage descriptor, XPG MARS 970 PLUS NVMe, Btrfs on encrypted storage. The Qwen3.6-35B-A3B Q8_0 GGUF alone is **34.37 GiB**. Qwen4-35B-A3B Mix-33G is a different 30.83 GiB GGUF with embedded PLE, **not** Qwen4 Q8. Both keep their original weights and default routing (bias 0).
+
+**Bundled, 512 MiB pool budget.** Three new processes per configuration. Medians, with the range across trials in parentheses. Time to first token (TTFT) and post-first-token decode refer to the 32-token sky request. The repeat on Mix-33G had an exact prompt cache hit (1 ms TTFT); Q8 had none. This is short greedy generation, not sustained throughput.
+
+| Model and build | Initial TTFT ms | Initial tok/s | Repeat tok/s | Peak scope GiB | Process reads GiB |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.6 Q8 stock | 4,171 | 3.81 (3.65–3.93) | 4.08 (4.08–4.12) | 10.00 | 77.72 |
+| Qwen3.6 Q8 new buffered | 3,931 | 3.96 (3.36–4.03) | 3.95 (2.65–3.95) | 10.00 | 77.56 |
+| Qwen3.6 Q8 imported | 1,577 | 7.89 (7.48–8.05) | 7.90 (7.90–8.13) | 5.26 | 132.81 |
+| Qwen4 Mix stock | 1,640 | 6.60 (6.55–6.61) | 6.81 (6.70–6.84) | 10.00 | 15.46 |
+| Qwen4 Mix new buffered | 1,366 | 6.05 (6.03–6.57) | 6.31 (6.31–6.83) | 10.00 | 16.34 |
+| Qwen4 Mix imported | 921 | 9.47 (9.33–9.52) | 9.65 (9.62–9.71) | 4.20 | 56.59 |
+
+The imported path uses four persistent `pread` workers and fence-backed compute. It is selected only on the tested B390 when the resident model exceeds the safe budget and the sidecar is bundled. Other Linux UMA targets, incompatible imports and forced streaming of a model that fits use buffered reads. `O_DIRECT` rejection falls back to the same open file. New buffered results are a separate control run (`194706c`), not a general performance improvement. For example, the final logical hit fraction on Mix declined from 34.4% to 32.2% and the buffered median repeat rate fell from 6.81 to 6.31 tok/s.
+
+The smaller cgroup footprint comes at a cost: **more physical reads**, especially on repeated Mix requests. Scope peak includes reclaimable file cache; it is not GPU allocation size. `read_bytes` includes model loading and all six requests, not just the sky response. The HTTP counters (`x-lunatic-moe-hit-rate`, `x-lunatic-moe-read-mib`) describe logical expert accesses, not device traffic. Compressed extents can still cause buffered reads. A separate cold, uncompressed Btrfs check saw 32 resident pages with ordinary buffered reads versus zero after an imported direct read, with the GPU copying all 128 KiB for verification.
+
+**Compact is a separate trade-off.** With the same 512 MiB budget and three trials, Q8 compact went from 8.10 to 7.97 tok/s initial and 8.36 to 8.09 repeat. Mix compact went from 11.84 to 10.76 initial and 12.99 to 11.66 repeat. The compact reader now waits for successful projection completion and protects capacity for demand, even at the expense of some speculative reuse. Mix compact’s cumulative logical hit fraction fell from 34.4% to 32.2%, with 52.8 vs 50.6 GiB logical reads. These measurements do not establish a single cause for the slowdown. Compact used 1.98/2.31 GiB on disk for Q8/Mix vs 33.86/19.83 GiB bundled, **in addition to** each GGUF. First build through server readiness (separate trials): 4.26/5.26 s compact and 62.36/44.84 s bundled, excluding download.
+
+**Larger pools.** Single checks, not three-trial speed estimates. In a 10 GiB scope `auto` selected 4,569 MiB for Q8 and about 5,326 MiB for Mix, each split across two descriptor groups. With an explicit 8,192 MiB budget in a 15 GiB scope, Q8 allocated 8,190 MiB in two groups and Mix about 8,191 MiB in three. Initial/repeat decode was 9.99/12.09 tok/s for Q8 and 18.65/24.18 for Mix. All 35 matrix runs matched the stock 512 MiB greedy completions and token counts per model. Two additional 512 MiB acceptance reruns of the final binary matched as well (5.26 tok/s Q8 and 9.18 tok/s Mix initial; excluded from the three-trial medians). No scope swapped or had an OOM. A later 4,096 MiB Mix check coincided with a **1.23 GiB system-wide zram increase** despite zero scope swap; the disk swapfile was unused. The sweep stopped there: Q8 at 4,096 MiB and both models at 12,288/16,384 MiB were not qualified. Scope counters alone do not establish whole-machine headroom. No AMD or Metal results are implied.
+
+**Reproduce.** Prebuild a v2 `.moe.qsc` beside each GGUF in its own directory, using the same context and flags as below. Use `LUNATIC_MOE_DIRECT_GGUF=1` for compact or `=0` for bundled creation. The variable does not select Linux `O_DIRECT` or replace an existing valid layout. A bundled sidecar stores the routed weights again in disk order. Compact reads the original GGUF projections and splits their codes and scales while loading. Keep the GGUF and caches. On a **private disposable copy only**, create an empty `.moe-benchmark` file in that directory to request file-local `POSIX_FADV_DONTNEED` before each server. Without the marker the OS cache state is uncontrolled. No global cache drop is used.
+
+```sh
+cargo build --release --locked --bin lunatic-local
+bin=$PWD/target/release/lunatic-local
+"$bin" info "$gguf" --ctx 1024 --slots 1 --no-draft --no-mmproj --no-moe-profile --moe-stream on --moe-cache-mb 512
+python3 scripts/bench_moe_b390.py --self-test
+python3 scripts/bench_moe_b390.py --baseline "$stock" --candidate "$bin" --model "$gguf" --cache-mb 512 --runs 3 >results.jsonl
+```
+
+Use an unmodified `c30cd85` release for `$stock`. The script uses a fresh `systemd-run --user --scope` per server (10 GiB and zero swap for 512 MiB), `--ctx 1024 --slots 1 --no-draft --no-mmproj --no-moe-profile`, loopback HTTP, temperature zero and reasoning off. After `/v1/models` it asks for the capitals of France and Japan, then “Explain why the sky looks blue in three sentences.” (32 output tokens), then repeats the sequence on the same server. It compares text and token counts and verifies both streaming headers and clean SIGTERM. Initial and repeat describe **request sequences**; the sky prompt is not the first request after loading. TTFT is server `first_ms`; decode is `(tokens − 1) / (total − first)` in seconds. Use `--auto` instead of `--cache-mb` to omit both overrides on the candidate. The stock reference always uses 512 MiB; larger caches are correctness checks, not equal-budget speed comparisons.
+
 ### MoE NVMe expert streaming on 16 GiB Apple Silicon
 
 `qwen4exp` and `qwen35moe` checkpoints can stream routed experts from NVMe instead of keeping the whole model resident. The default `--moe-stream auto` builds or opens `<model>.moe.qsc` when the full model exceeds the Metal working set but the pinned trunk + KV/state + at least 1/16 of routed experts fit; when the full model fits, it keeps the normal resident `.qsc` path. Use `--moe-stream on|off` to force it, `--moe-cache-mb <MiB>` to override the wired slot-pool budget (setting it also forces streaming under `auto`), `--moe-cache-bias <FLOAT>` for the optional tail-rank (ranks 5–8) residency tie-breaker (`0` by default and lossless), and `--moe-profile <PATH>` / `--no-moe-profile` for `<model>.moe.prof` routing telemetry. `probe` reports `streaming_moe` and `info` prints the streaming fit. Active servers emit `x-lunatic-moe-hit-rate` and `x-lunatic-moe-read-mib` response headers. The first load builds `.moe.qsc`; keep it.

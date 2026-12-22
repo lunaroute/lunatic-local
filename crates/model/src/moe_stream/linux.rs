@@ -259,7 +259,8 @@ pub struct LoadPlan {
     pub available: u64,
     pub non_pool: u64,
     pub start_allocated: u64,
-    pub direct_candidate: bool,
+    // Only oversized bundled loads on the qualified PCI ID may attempt direct I/O.
+    pub(super) direct_candidate: bool,
     pub draft_path: Option<std::path::PathBuf>,
     pub projector: Option<std::path::PathBuf>,
     pub draft_required: bool,
