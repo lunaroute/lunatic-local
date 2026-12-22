@@ -408,6 +408,14 @@ pub const MODELS: &[ModelSpec] = &[
                 hardware_ids: ALL_HW,
                 notes: "fits 16 GiB / 24 GiB systems",
             },
+            QuantEntry {
+                name: "UD-IQ2_M",
+                weights_gib: 13.5,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "imatrix 2.7-bpw MoE; fits 16 GiB UMA (mmap PLE) & 266.7 tok/s DFlash-2 on DGX Spark GB10",
+            },
         ],
     },
     ModelSpec {

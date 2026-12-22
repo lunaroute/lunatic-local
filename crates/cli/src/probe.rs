@@ -1662,6 +1662,7 @@ mod tests {
         };
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4" && e.status == FitStatus::Recommended));
+        assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "UD-IQ2_M" && e.status.runnable()));
         let gb10_mxfp8 = entries.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "MXFP8").expect("GB10 MXFP8 entry");
         assert!(gb10_mxfp8.hint.contains("auto GPU PLE") && !gb10_mxfp8.hint.contains("host PLE"), "contradictory GB10 MXFP8 hint: {}", gb10_mxfp8.hint);
         assert!(entries.iter().any(|e| e.model.id == "qwen38-flash-next" && e.quant.name == "IQ4_XS" && e.status.runnable()));
