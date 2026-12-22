@@ -1,5 +1,7 @@
 #![cfg(feature = "cuda")]
 
+mod common;
+
 use anyhow::Result;
 use cuda::params::{
     Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4HcMixArgs, Q4MoeArgs, Q4PleDevGatherArgs, Q4QsaArgs,
@@ -2284,4 +2286,396 @@ fn ink2_sample_rows_f32_multi_row_matches_single_row_position_seeds() -> Result<
     }
     Ok(())
 }
+
+fn hc_put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn hc_ggml_type_id(c: quant::Canonical) -> u32 {
+    let want = c.ggml();
+    (0..=50u32)
+        .find(|&id| gguf::GgufType::from_u32(id) == Some(want))
+        .expect("ggml type id")
+}
+
+fn hc_make_gguf(path: &std::path::Path, tensors: &[(&str, &[u64], u32, Vec<u8>)]) {
+    const ALIGN: u64 = 32;
+    let mut offs = Vec::new();
+    let mut off = 0u64;
+    for (_, _, _, data) in tensors {
+        offs.push(off);
+        off = (off + data.len() as u64).div_ceil(ALIGN) * ALIGN;
+    }
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    hc_put_str(&mut buf, "general.alignment");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&(ALIGN as u32).to_le_bytes());
+    for ((name, dims, ty, _), o) in tensors.iter().zip(&offs) {
+        hc_put_str(&mut buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims.iter() {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&o.to_le_bytes());
+    }
+    while buf.len() as u64 % ALIGN != 0 {
+        buf.push(0);
+    }
+    let data_start = buf.len() as u64;
+    for ((_, _, _, data), o) in tensors.iter().zip(&offs) {
+        while buf.len() as u64 - data_start < *o {
+            buf.push(0);
+        }
+        buf.extend_from_slice(data);
+    }
+    std::fs::write(path, buf).unwrap();
+}
+
+#[test]
+fn qwen4_fused_hc_up_mix_q6k_and_m16_match_unfused_reference() -> Result<()> {
+    let req_syms = [
+        "q4_hc_down_q8_m16",
+        "q4_hc_up_mix_q8_m16",
+        "q4_hc_up_mix_q6k_m1",
+        "q4_hc_up_mix_q6k_m2",
+        "q4_hc_up_mix_q6k_m3",
+        "q4_hc_up_mix_q6k_m4",
+        "q4_hc_up_mix_q6k_m8",
+        "q4_hc_up_mix_q6k_m16",
+    ];
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        let (_, elf) = tbl
+            .iter()
+            .find(|&&(n, _)| n == "qwen4_ops")
+            .expect("qwen4_ops in table");
+        let names = kernel_names_from_elf(elf)?;
+        for s in req_syms {
+            assert!(
+                names.iter().any(|k| k == s),
+                "qwen4_ops ({arch}) missing symbol {s}"
+            );
+        }
+    }
+
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+
+    let hc = 4usize;
+    let e = 256usize;
+    let lr = 256usize;
+    let down_rows = lr + hc; // 260
+    let down_cols = hc * e; // 1024
+    let up_rows = hc * e; // 1024
+    let up_cols = lr; // 256
+    let max_m = 16usize;
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("hc_mix.gguf");
+    let qsc_path = tmp.path().join("hc_mix.qsc");
+    hc_make_gguf(
+        &gguf_path,
+        &[
+            (
+                "w_down.weight",
+                &[down_cols as u64, down_rows as u64],
+                hc_ggml_type_id(quant::Canonical::Q8),
+                common::finite_quant_blocks(quant::Canonical::Q8, down_rows * (down_cols / 32), 41),
+            ),
+            (
+                "w_up_q6k.weight",
+                &[up_cols as u64, up_rows as u64],
+                hc_ggml_type_id(quant::Canonical::Q6K),
+                common::finite_quant_blocks(quant::Canonical::Q6K, up_rows * (up_cols / 256), 73),
+            ),
+            (
+                "w_up_q8.weight",
+                &[up_cols as u64, up_rows as u64],
+                hc_ggml_type_id(quant::Canonical::Q8),
+                common::finite_quant_blocks(quant::Canonical::Q8, up_rows * (up_cols / 32), 97),
+            ),
+        ],
+    );
+    let g = gguf::Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&qsc_path)?;
+    let w_down = cuda::qsc_cuda::QscLinear::upload_full(&ctx, &sc, "w_down.weight", Some(1.0 / 32.0), false)?;
+    let w_up_q6k = cuda::qsc_cuda::QscLinear::upload_full(&ctx, &sc, "w_up_q6k.weight", Some(1.0 / 256.0), false)?;
+    let w_up_q8 = cuda::qsc_cuda::QscLinear::upload_full(&ctx, &sc, "w_up_q8.weight", Some(1.0 / 16.0), false)?;
+
+    let res_host: Vec<f32> = (0..max_m * hc * e)
+        .map(|i| ((i as f32) * 0.037).sin() * 1.15 + ((i as f32) * 0.011).cos() * 0.45)
+        .collect();
+    let norm_host: Vec<f32> = (0..hc * e)
+        .map(|i| 0.75 + 0.5 * ((i as f32) * 0.019).cos().abs())
+        .collect();
+    let d_res = DeviceBuffer::alloc(&ctx, res_host.len() * 4)?;
+    d_res.write(0, bytemuck::cast_slice(&res_host))?;
+    let d_norm = DeviceBuffer::alloc(&ctx, norm_host.len() * 4)?;
+    d_norm.write(0, bytemuck::cast_slice(&norm_host))?;
+
+    let d_xn_f32 = DeviceBuffer::alloc(&ctx, max_m * hc * e * 4)?;
+    let d_xn_bf16 = DeviceBuffer::alloc(&ctx, max_m * hc * e * 2)?;
+    let d_xn_q8 = DeviceBuffer::alloc(&ctx, max_m * hc * e)?;
+    let d_xn_ds = DeviceBuffer::alloc(&ctx, max_m * ((hc * e) / 16) * 8)?;
+
+    let d_lo_ref = DeviceBuffer::alloc(&ctx, max_m * down_rows * 4)?;
+    let d_lo_fus = DeviceBuffer::alloc(&ctx, max_m * down_rows * 4)?;
+    let d_inj_ref = DeviceBuffer::alloc(&ctx, max_m * hc * 4)?;
+    let d_inj_fus = DeviceBuffer::alloc(&ctx, max_m * hc * 4)?;
+    let d_lo_bf16 = DeviceBuffer::alloc(&ctx, max_m * lr * 2)?;
+    let d_lo_q8 = DeviceBuffer::alloc(&ctx, max_m * lr)?;
+    let d_lo_ds = DeviceBuffer::alloc(&ctx, max_m * (lr / 16) * 8)?;
+    let d_gate = DeviceBuffer::alloc(&ctx, max_m * hc * e * 4)?;
+
+    let d_out_f32_ref = DeviceBuffer::alloc(&ctx, max_m * e * 4)?;
+    let d_out_bf16_ref = DeviceBuffer::alloc(&ctx, max_m * e * 2)?;
+    let d_out_q8_ref = DeviceBuffer::alloc(&ctx, max_m * e)?;
+    let d_out_ds_ref = DeviceBuffer::alloc(&ctx, max_m * (e / 16) * 8)?;
+
+    let d_out_f32_fus = DeviceBuffer::alloc(&ctx, max_m * e * 4)?;
+    let d_out_bf16_fus = DeviceBuffer::alloc(&ctx, max_m * e * 2)?;
+    let d_out_q8_fus = DeviceBuffer::alloc(&ctx, max_m * e)?;
+    let d_out_ds_fus = DeviceBuffer::alloc(&ctx, max_m * (e / 16) * 8)?;
+
+    let inv_hc = 1.0f32 / hc as f32;
+    for (is_q6k, w_up) in [(true, &w_up_q6k), (false, &w_up_q8)] {
+        let mut m1_row0_f32: Option<Vec<f32>> = None;
+        for &m in &[1usize, 2, 3, 4, 8, 12, 16] {
+            let mut hn = Q4HcArgs {
+                res_hc: d_res.ptr(),
+                norm_w: d_norm.ptr(),
+                out_f32: d_xn_f32.ptr(),
+                out_bf16: d_xn_bf16.ptr(),
+                out_q8: d_xn_q8.ptr(),
+                out_ds: d_xn_ds.ptr(),
+                m: m as i32,
+                n_embd: e as i32,
+                hc: hc as i32,
+                flags: 0,
+                eps: 1e-6,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "q4_hc_norm_q8_v4",
+                    &LaunchConfig::new([hc as u32, m as u32, 1], [(e / 4) as u32, 1, 1], &stream),
+                    &mut hn,
+                )?;
+            }
+
+            // Reference unfused pipeline
+            w_down.launch_prequant(
+                &kernels,
+                &stream,
+                d_xn_bf16.ptr(),
+                d_xn_q8.ptr(),
+                d_xn_ds.ptr(),
+                d_lo_ref.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+            )?;
+            let mut hlo = Q4HcArgs {
+                sub_in: d_lo_ref.ptr(),
+                inject_w: d_inj_ref.ptr(),
+                out_bf16: d_lo_bf16.ptr(),
+                out_q8: d_lo_q8.ptr(),
+                out_ds: d_lo_ds.ptr(),
+                m: m as i32,
+                hc: hc as i32,
+                low_rank: lr as i32,
+                stride: down_rows as i32,
+                flags: 1,
+                inv_hc,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "q4_hc_lo_silu_q8",
+                    &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &stream),
+                    &mut hlo,
+                )?;
+            }
+            w_up.launch_prequant(
+                &kernels,
+                &stream,
+                d_lo_bf16.ptr(),
+                d_lo_q8.ptr(),
+                d_lo_ds.ptr(),
+                d_gate.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+            )?;
+            let mut hgm = Q4HcArgs {
+                res_hc: d_xn_f32.ptr(),
+                sub_in: d_gate.ptr(),
+                out_f32: d_out_f32_ref.ptr(),
+                out_bf16: d_out_bf16_ref.ptr(),
+                out_q8: d_out_q8_ref.ptr(),
+                out_ds: d_out_ds_ref.ptr(),
+                m: m as i32,
+                n_embd: e as i32,
+                hc: hc as i32,
+                flags: 0,
+                inv_hc,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "q4_hc_gate_mix_q8_v4",
+                    &LaunchConfig::new([1, m as u32, 1], [(e / 4) as u32, 1, 1], &stream),
+                    &mut hgm,
+                )?;
+            }
+
+            // Fused pipeline (including null out_f32 check on m == 12)
+            let dn_k = match m {
+                1 => "q4_hc_down_q8_m1",
+                2 => "q4_hc_down_q8_m2",
+                3 => "q4_hc_down_q8_m3",
+                4 => "q4_hc_down_q8_m4",
+                5..=8 => "q4_hc_down_q8_m8",
+                _ => "q4_hc_down_q8_m16",
+            };
+            let up_k = match (is_q6k, m) {
+                (true, 1) => "q4_hc_up_mix_q6k_m1",
+                (true, 2) => "q4_hc_up_mix_q6k_m2",
+                (true, 3) => "q4_hc_up_mix_q6k_m3",
+                (true, 4) => "q4_hc_up_mix_q6k_m4",
+                (true, 5..=8) => "q4_hc_up_mix_q6k_m8",
+                (true, _) => "q4_hc_up_mix_q6k_m16",
+                (false, 1) => "q4_hc_up_mix_q8_m1",
+                (false, 2) => "q4_hc_up_mix_q8_m2",
+                (false, 3) => "q4_hc_up_mix_q8_m3",
+                (false, 4) => "q4_hc_up_mix_q8_m4",
+                (false, 5..=8) => "q4_hc_up_mix_q8_m8",
+                (false, _) => "q4_hc_up_mix_q8_m16",
+            };
+            let mut hd = Q4HcArgs {
+                tokens: w_down.codes.ptr(),
+                embed_w: w_down.params.as_ref().unwrap().ptr(),
+                norm_w: w_down.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                inject_w: d_inj_fus.ptr(),
+                out_f32: d_lo_fus.ptr(),
+                out_q8: d_xn_q8.ptr(),
+                out_ds: d_xn_ds.ptr(),
+                m: m as i32,
+                n_embd: (hc * e) as i32,
+                hc: hc as i32,
+                low_rank: lr as i32,
+                stride: down_rows as i32,
+                flags: 1,
+                inv_hc,
+                ..Default::default()
+            };
+            d_out_f32_fus.zero()?;
+            d_out_bf16_fus.zero()?;
+            d_out_q8_fus.zero()?;
+            let mut hu = Q4HcArgs {
+                tokens: w_up.codes.ptr(),
+                embed_w: w_up.params.as_ref().unwrap().ptr(),
+                res_hc: d_xn_f32.ptr(),
+                sub_in: d_lo_fus.ptr(),
+                norm_w: w_up.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                out_f32: if m == 12 { 0 } else { d_out_f32_fus.ptr() },
+                out_bf16: d_out_bf16_fus.ptr(),
+                out_q8: d_out_q8_fus.ptr(),
+                out_ds: d_out_ds_fus.ptr(),
+                m: m as i32,
+                n_embd: e as i32,
+                hc: hc as i32,
+                low_rank: lr as i32,
+                stride: down_rows as i32,
+                inv_hc,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    dn_k,
+                    &LaunchConfig::new([down_rows as u32, 1, 1], [256, 1, 1], &stream),
+                    &mut hd,
+                )?;
+                kernels.launch(
+                    up_k,
+                    &LaunchConfig::new([(e / 32) as u32, 1, 1], [256, 1, 1], &stream),
+                    &mut hu,
+                )?;
+            }
+            stream.synchronize()?;
+
+            let mut inj_r = vec![0.0f32; m * hc];
+            let mut inj_f = vec![0.0f32; m * hc];
+            d_inj_ref.read(0, bytemuck::cast_slice_mut(&mut inj_r))?;
+            d_inj_fus.read(0, bytemuck::cast_slice_mut(&mut inj_f))?;
+            for i in 0..m * hc {
+                assert!(
+                    (inj_r[i] - inj_f[i]).abs() < 5e-5,
+                    "inject_w mismatch is_q6k={is_q6k} m={m} idx={i}: {} vs {}",
+                    inj_r[i],
+                    inj_f[i]
+                );
+            }
+
+            if m != 12 {
+                let mut f_r = vec![0.0f32; m * e];
+                let mut f_f = vec![0.0f32; m * e];
+                d_out_f32_ref.read(0, bytemuck::cast_slice_mut(&mut f_r))?;
+                d_out_f32_fus.read(0, bytemuck::cast_slice_mut(&mut f_f))?;
+                let tol = if is_q6k { 2e-4 } else { 3e-3 };
+                for i in 0..m * e {
+                    assert!(
+                        (f_r[i] - f_f[i]).abs() < tol,
+                        "out_f32 mismatch is_q6k={is_q6k} m={m} idx={i}: {} vs {}",
+                        f_r[i],
+                        f_f[i]
+                    );
+                }
+                if m == 1 {
+                    m1_row0_f32 = Some(f_f[..e].to_vec());
+                } else if let Some(ref r0) = m1_row0_f32 {
+                    assert_eq!(&f_f[..e], r0.as_slice(), "M=1 vs M={m} row-0 drift (is_q6k={is_q6k})");
+                }
+            }
+
+            let mut bf_r = vec![0u16; m * e];
+            let mut bf_f = vec![0u16; m * e];
+            d_out_bf16_ref.read(0, bytemuck::cast_slice_mut(&mut bf_r))?;
+            d_out_bf16_fus.read(0, bytemuck::cast_slice_mut(&mut bf_f))?;
+            for i in 0..m * e {
+                let vr = bf16::from_bits(bf_r[i]).to_f32();
+                let vf = bf16::from_bits(bf_f[i]).to_f32();
+                assert!(
+                    (vr - vf).abs() <= 0.02,
+                    "out_bf16 mismatch is_q6k={is_q6k} m={m} idx={i}: {vr} vs {vf}"
+                );
+            }
+
+            let mut q8_r = vec![0i8; m * e];
+            let mut q8_f = vec![0i8; m * e];
+            d_out_q8_ref.read(0, bytemuck::cast_slice_mut(&mut q8_r))?;
+            d_out_q8_fus.read(0, bytemuck::cast_slice_mut(&mut q8_f))?;
+            let q8_tol = if is_q6k { 1 } else { 3 };
+            for i in 0..m * e {
+                assert!(
+                    (q8_r[i] as i32 - q8_f[i] as i32).abs() <= q8_tol,
+                    "out_q8 mismatch is_q6k={is_q6k} m={m} idx={i}: {} vs {}",
+                    q8_r[i],
+                    q8_f[i]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 

@@ -4946,19 +4946,25 @@ impl Qwen4Cuda {
         let cur_f32_ptr = if need_cur_f32 { self.scratch.d_cur_f32.ptr() } else { 0 };
         let cur_bf16_ptr = if need_cur_bf16 { self.scratch.d_cur_bf16.ptr() } else { 0 };
 
-        // E9-HC fast path: saturated 1-CTA/row `w_down` + fused `SiLU + w_up + gate_mix + Q8_1_16` for `Q8_0` (`m <= 8`),
-        // and R3-B1 `Q5_K` twin for `blk.40` (`m <= 2`, eliminating 42 unfused launches/round!).
+        // E9-HC fast path: saturated 1-CTA/row `w_down` + fused `SiLU + w_up + gate_mix + Q8_1_16` for `Q8_0`
+        // and mixed `(w_down = Q8_0, w_up = Q6_K)` (`m <= 16`), plus R3-B1 `Q5_K`/`Q4_K` twin (`m <= 4`).
         let is_q8_hc = w_down.canonical == Canonical::Q8 && w_up.canonical == Canonical::Q8;
+        let is_q8_q6k_hc = w_down.canonical == Canonical::Q8
+            && w_up.canonical == Canonical::Q6K
+            && !w_up.is_q6kp()
+            && lr == 256
+            && hc == 4;
         let blk40_fast = m <= 4
             && ((hc * e) & 255) == 0
             && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0");
         let is_q5k_hc = blk40_fast && w_down.canonical == Canonical::Q5K && w_up.canonical == Canonical::Q5K;
         let is_q4k_hc = blk40_fast && w_down.canonical == Canonical::Q4K && w_up.canonical == Canonical::Q4K;
+        let max_fused_m = if (is_q8_hc && lr == 256) || is_q8_q6k_hc { 16 } else { 8 };
         let use_fused_hc = std::env::var("LUNATIC_FUSED_HC_Q8").ok().as_deref() != Some("0")
-            && m <= 8
+            && m <= max_fused_m
             && (lr == 256 || (lr == 320 && hc == 4 && is_q8_hc))
             && (e & 31) == 0
-            && (is_q8_hc || is_q5k_hc || is_q4k_hc)
+            && (is_q8_hc || is_q8_q6k_hc || is_q5k_hc || is_q4k_hc)
             && w_down.params.is_some()
             && w_up.params.is_some()
             && w_down.cols == (hc * e) as usize
@@ -5057,6 +5063,7 @@ impl Qwen4Cuda {
             }
             let hc_fast = std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0");
             let hc_v3 = hc_fast
+                && is_q8_hc
                 && lr == 256
                 && std::env::var("LUNATIC_HC_V3").ok().as_deref() != Some("0")
                 && m <= 4
@@ -5108,8 +5115,10 @@ impl Qwen4Cuda {
                 "q4_hc_down_q8_m3"
             } else if m <= 4 {
                 "q4_hc_down_q8_m4"
-            } else {
+            } else if m <= 8 {
                 "q4_hc_down_q8_m8"
+            } else {
+                "q4_hc_down_q8_m16"
             };
             unsafe {
                 self.kernels.launch(dn_k, &LaunchConfig::new([w_down.rows as u32, 1, 1], [256, 1, 1], &self.stream), &mut hd)?;
@@ -5132,7 +5141,22 @@ impl Qwen4Cuda {
                 inv_hc,
                 ..Default::default()
             };
-            let (up_k, up_tpb) = if lr == 320 {
+            let (up_k, up_tpb) = if is_q8_q6k_hc {
+                let k = if m == 1 {
+                    "q4_hc_up_mix_q6k_m1"
+                } else if hc_fast && m == 2 {
+                    "q4_hc_up_mix_q6k_m2"
+                } else if hc_fast && m == 3 {
+                    "q4_hc_up_mix_q6k_m3"
+                } else if m <= 4 {
+                    "q4_hc_up_mix_q6k_m4"
+                } else if m <= 8 {
+                    "q4_hc_up_mix_q6k_m8"
+                } else {
+                    "q4_hc_up_mix_q6k_m16"
+                };
+                (k, 256u32)
+            } else if lr == 320 {
                 let k = if m == 1 {
                     "q4_hc_up_mix_q8_lr320_m1"
                 } else if hc_fast && m == 2 {
@@ -5154,8 +5178,10 @@ impl Qwen4Cuda {
                     "q4_hc_up_mix_q8_m3"
                 } else if m <= 4 {
                     "q4_hc_up_mix_q8_m4"
-                } else {
+                } else if m <= 8 {
                     "q4_hc_up_mix_q8_m8"
+                } else {
+                    "q4_hc_up_mix_q8_m16"
                 };
                 (k, 256u32)
             };
