@@ -145,7 +145,7 @@ const ALL_23_QSC: &str = "All 23 canonical .qsc formats: BF16, F16, F32, NVFP4, 
 pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 
 // The general TP=1 engine remains available for mixed quantizations.
-const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"];
+const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x", "nvidia-ampere"];
 
 // Hy-MT3-1.8B: native Metal on Apple Silicon, native Vulkan WMMA on AMD RDNA / Intel Arc, plus the
 // zero-`cuBLAS` CUDA engine on `sm_86` (RTX 3090) and `sm_120a` (Blackwell). TP=1 only.
@@ -156,6 +156,7 @@ const HY_MT3_HW: &[&str] = &[
     "intel-arc",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
+    "nvidia-n1x",
     "nvidia-ampere",
 ];
 
@@ -178,6 +179,7 @@ const ALL_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
+    "nvidia-n1x",
     "nvidia-ampere",
     "amd-rdna-apu",
     "amd-rdna-dgpu",
@@ -188,6 +190,7 @@ const ALL_HW_PLUS_CPU: &[&str] = &[
     "apple-silicon",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
+    "nvidia-n1x",
     "nvidia-ampere",
     "amd-rdna-apu",
     "amd-rdna-dgpu",
@@ -200,18 +203,21 @@ const X86_CPU_HW: &[&str] = &["x86-cpu"];
 const CUDA_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
+    "nvidia-n1x",
     "nvidia-ampere",
 ];
 
 const BLACKWELL_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
+    "nvidia-n1x",
 ];
 
 const BLACKWELL_AND_APPLE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
+    "nvidia-n1x",
 ];
 
 const METAL_AND_VULKAN_HW: &[&str] = &[
@@ -224,6 +230,7 @@ const METAL_AND_VULKAN_HW: &[&str] = &[
 const UMA_AND_LARGE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-dgx-spark",
+    "nvidia-n1x",
     "nvidia-ampere",
     "amd-rdna-apu",
 ];
@@ -257,6 +264,16 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         memory_model: MemoryModel::Unified,
         tp_modes: &[1],
         summary: "128 GiB unified LPDDR5x, native FP4/FP8 MMA, cgroup-safe UMA budgeting",
+        all_formats_note: ALL_23_QSC,
+    },
+    HardwareTarget {
+        id: "nvidia-n1x",
+        name: "NVIDIA N1X / N1 Laptop & AI PC (Blackwell UMA · sm_121a)",
+        os: "Linux ARM64",
+        backend: BackendKind::Cuda,
+        memory_model: MemoryModel::Unified,
+        tp_modes: &[1],
+        summary: "16–128 GiB unified LPDDR5x, native FP4/FP8 MMA, resident UMA fit budgeting (no NVMe MoE streaming on CUDA)",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -422,16 +439,48 @@ pub const MODELS: &[ModelSpec] = &[
         id: "qwen38-flash-next",
         name: "Qwen3.8-Flash-Next",
         kind: ModelKind::Llm,
-        arch: "qwen35moe",
-        params: "Large MoE",
+        arch: "qwen4exp",
+        params: "180B MoE (6B active)",
         kv_bytes_per_tok: 65_536.0,
         state_bytes_per_slot: 134_217_728.0,
         fixed_gib: 1.20,
         replicated_weight_frac: 0.06,
         supports_vision: false,
         supports_tp: true,
-        features: "TP=8 on 24 GiB Ampere, high-RAM UMA",
+        features: "HF/GGUF NVFP4, mmap Engram PLE, TP=8 on 24 GiB Ampere, 128+ GiB UMA",
         quants: &[
+            QuantEntry {
+                name: "UD-IQ2_XS",
+                weights_gib: 54.5,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: UMA_AND_LARGE_HW,
+                notes: "trunk + compact Engram PLE; fits 128 GiB DGX Spark GB10",
+            },
+            QuantEntry {
+                name: "UD-IQ3_XXS",
+                weights_gib: 68.0,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: UMA_AND_LARGE_HW,
+                notes: "fits 128 GiB DGX Spark GB10 / 96 GiB UMA",
+            },
+            QuantEntry {
+                name: "NVFP4",
+                weights_gib: 78.9,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "78.9 GiB trunk (128.6 GiB full incl. Engram PLE); native FP4 MMA on Blackwell & GB10",
+            },
+            QuantEntry {
+                name: "IQ4_XS",
+                weights_gib: 96.0,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: UMA_AND_LARGE_HW,
+                notes: "compact 4-bit for 128 GiB UMA / multi-GPU",
+            },
             QuantEntry {
                 name: "Q4_K_M",
                 weights_gib: 105.0,
@@ -441,12 +490,76 @@ pub const MODELS: &[ModelSpec] = &[
                 notes: "8x RTX 3090 (TP=8) or 128+ GiB UMA",
             },
             QuantEntry {
-                name: "IQ4_XS",
-                weights_gib: 96.0,
-                recommended: true,
+                name: "Q8_0",
+                weights_gib: 124.6,
+                recommended: false,
                 min_tp: 1,
                 hardware_ids: UMA_AND_LARGE_HW,
-                notes: "compact 4-bit for 128 GiB UMA / multi-GPU",
+                notes: "124.6 GiB trunk; 128.6+ GiB UMA / multi-GPU",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "qwen35-122b-a10b",
+        name: "Qwen3.5-122B-A10B",
+        kind: ModelKind::Llm,
+        arch: "qwen35moe",
+        params: "122B MoE (10B active)",
+        kv_bytes_per_tok: 40_960.0,
+        state_bytes_per_slot: 67_108_864.0,
+        fixed_gib: 1.00,
+        replicated_weight_frac: 0.08,
+        supports_vision: true,
+        supports_tp: true,
+        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit",
+        quants: &[
+            QuantEntry {
+                name: "NVFP4",
+                weights_gib: 77.7,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "nvidia/Qwen3.5-122B-A10B-NVFP4 + inline MTP; single-box 128 GiB DGX Spark GB10 / RTX PRO 6000",
+            },
+            QuantEntry {
+                name: "UD-IQ2_M",
+                weights_gib: 41.5,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "imatrix 2.7-bpw MoE for 128 GiB UMA / GB10",
+            },
+            QuantEntry {
+                name: "UD-IQ3_XXS",
+                weights_gib: 48.5,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "compact 3-bit MoE for 128 GiB UMA / GB10",
+            },
+            QuantEntry {
+                name: "IQ4_XS",
+                weights_gib: 63.5,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "balanced compact 4-bit for 96-128 GiB UMA",
+            },
+            QuantEntry {
+                name: "Q4_K_M",
+                weights_gib: 71.0,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "balanced 4-bit with inline MTP / DFlash-2",
+            },
+            QuantEntry {
+                name: "Q8_0",
+                weights_gib: 124.0,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "near-lossless 8-bit for 256+ GiB UMA / multi-GPU",
             },
         ],
     },
@@ -462,8 +575,32 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, PLD/SuffixDrafter",
+        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit",
         quants: &[
+            QuantEntry {
+                name: "NVFP4",
+                weights_gib: 21.8,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "nvidia/Qwen3.6-35B-A3B-NVFP4 / unsloth NVFP4-MTP-GGUF + DFlash (B=16); native FP4 MMA on Blackwell & GB10",
+            },
+            QuantEntry {
+                name: "UD-IQ2_M",
+                weights_gib: 11.9,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "fits 16 GiB N1/N1X & laptops with DFlash; inline/external MTP",
+            },
+            QuantEntry {
+                name: "UD-IQ3_XXS",
+                weights_gib: 14.1,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "compact 3-bit for 16-24 GiB systems",
+            },
             QuantEntry {
                 name: "IQ4_XS",
                 weights_gib: 18.2,
@@ -474,11 +611,11 @@ pub const MODELS: &[ModelSpec] = &[
             },
             QuantEntry {
                 name: "Q4_K_M",
-                weights_gib: 20.2,
+                weights_gib: 20.5,
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "default balanced quant",
+                notes: "default balanced quant with inline MTP",
             },
             QuantEntry {
                 name: "Q6_K",
@@ -486,11 +623,11 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "Q6KP screened LM head on Intel Arc",
+                notes: "Q6KP/Q8P screened LM head on CUDA & Intel Arc",
             },
             QuantEntry {
                 name: "Q8_0",
-                weights_gib: 36.0,
+                weights_gib: 36.9,
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
@@ -510,15 +647,31 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, hybrid GDN + full attention",
+        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
-                weights_gib: 14.8,
+                weights_gib: 19.0,
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: CUDA_HW,
-                notes: "native FP4 on Blackwell; HMMA on Ampere",
+                notes: "nvidia/Qwen3.8-27B-NVFP4 & ggml-org Qwen3.8-27B-NVFP4.gguf; DFlash-2 + mtp-Qwen3.8-27B; native FP4 on Blackwell/GB10, HMMA on Ampere",
+            },
+            QuantEntry {
+                name: "UD-IQ2_XS",
+                weights_gib: 7.6,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "fits 16 GiB N1/N1X & laptops",
+            },
+            QuantEntry {
+                name: "UD-IQ3_XXS",
+                weights_gib: 10.9,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "fits 16-24 GiB systems",
             },
             QuantEntry {
                 name: "IQ4_XS",
@@ -530,7 +683,7 @@ pub const MODELS: &[ModelSpec] = &[
             },
             QuantEntry {
                 name: "Q4_K_M",
-                weights_gib: 15.8,
+                weights_gib: 16.6,
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
@@ -538,7 +691,7 @@ pub const MODELS: &[ModelSpec] = &[
             },
             QuantEntry {
                 name: "Q6_K",
-                weights_gib: 21.8,
+                weights_gib: 22.0,
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
@@ -546,7 +699,7 @@ pub const MODELS: &[ModelSpec] = &[
             },
             QuantEntry {
                 name: "Q8_0",
-                weights_gib: 28.4,
+                weights_gib: 28.6,
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
@@ -566,8 +719,16 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.10,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, fast single-GPU / laptop UMA",
+        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16)",
         quants: &[
+            QuantEntry {
+                name: "NVFP4",
+                weights_gib: 5.4,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "native FP4 on Blackwell/GB10/N1X; HMMA on Ampere; DFlash (B=16) + external MTP",
+            },
             QuantEntry {
                 name: "IQ4_XS",
                 weights_gib: 5.0,
@@ -614,8 +775,16 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.12,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, DFlash + Weaver tree",
+        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP",
         quants: &[
+            QuantEntry {
+                name: "NVFP4",
+                weights_gib: 2.6,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "native FP4 on Blackwell/GB10/N1X; DFlash (B=16) + external MTP",
+            },
             QuantEntry {
                 name: "IQ4_XS",
                 weights_gib: 2.3,

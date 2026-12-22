@@ -67,6 +67,8 @@ pub struct HostInfo {
     pub os_version: Option<String>,
     pub arch: String,
     pub cpu_model: Option<String>,
+    /// DMI / device-tree system identity (e.g. `NVIDIA DGX Spark (P4242)`).
+    pub system_model: Option<String>,
     pub ram_total_gib: f64,
     pub ram_available_gib: Option<f64>,
     pub gpus: Vec<DetectedGpu>,
@@ -462,6 +464,7 @@ pub fn detect_host() -> HostInfo {
             os_version: None,
             arch: std::env::consts::ARCH.to_string(),
             cpu_model: None,
+            system_model: None,
             ram_total_gib: 0.0,
             ram_available_gib: None,
             gpus: Vec::new(),
@@ -472,6 +475,151 @@ pub fn detect_host() -> HostInfo {
             cpu_threads: cpu_threads(),
         }
     }
+}
+
+const DMI_PLACEHOLDERS: &[&str] = &[
+    "to be filled by o.e.m.",
+    "system product name",
+    "default string",
+    "not specified",
+    "undefined",
+];
+
+/// Normalize a DMI / device-tree string, dropping firmware placeholders.
+fn sanitize_dmi_value(raw: &str) -> Option<String> {
+    let cleaned = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if DMI_PLACEHOLDERS.contains(&lower.as_str()) {
+        return None;
+    }
+    let normalized = cleaned.replace('_', " ");
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn starts_with_ci(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+}
+
+fn compose_system_model(
+    sys_vendor: Option<&str>,
+    product_name: Option<&str>,
+    product_version: Option<&str>,
+    board_name: Option<&str>,
+    dt_model: Option<&str>,
+) -> Option<String> {
+    let vendor = sys_vendor.and_then(sanitize_dmi_value);
+    let product = product_name.and_then(sanitize_dmi_value);
+    let board = board_name.and_then(sanitize_dmi_value);
+    let version = product_version.and_then(sanitize_dmi_value);
+    let dt = dt_model.and_then(sanitize_dmi_value);
+
+    let mut base = product
+        .or(dt)
+        .or_else(|| board.clone())
+        .or_else(|| vendor.clone())?;
+    if let Some(v) = vendor.as_deref() {
+        if !starts_with_ci(&base, v) {
+            base = format!("{v} {base}");
+        }
+    }
+    let lower_base = base.to_ascii_lowercase();
+    let suffix = [board.as_deref(), version.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|s| !lower_base.contains(&s.to_ascii_lowercase()));
+    Some(match suffix {
+        Some(s) => format!("{base} ({s})"),
+        None => base,
+    })
+}
+
+/// ASCII alphanumeric word-boundary match, so `"N1"` matches `"NVIDIA N1"` / `"N1-SoC"`
+/// but not `"Gen1"` / `"N100"`.
+fn has_word_token(haystack: &str, needle_upper: &str) -> bool {
+    let hay = haystack.to_ascii_uppercase();
+    let needle = needle_upper.to_ascii_uppercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = hay.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = hay[start..].find(&needle) {
+        let i = start + pos;
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let end = i + needle.len();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = i + 1;
+    }
+    false
+}
+
+/// Classify an `sm_121a` (GB10 / N1X) system into `"nvidia-dgx-spark"` or `"nvidia-n1x"`,
+/// returning an optional highlight note for the matched board.
+pub fn classify_sm121_target(
+    gpu_name: &str,
+    system_model: Option<&str>,
+    cpu_model: Option<&str>,
+    sms: Option<u32>,
+    ram_total_gib: f64,
+) -> (&'static str, Option<String>) {
+    let system = system_model.unwrap_or("");
+    let cpu = cpu_model.unwrap_or("");
+    let has_n1x = [gpu_name, system, cpu]
+        .iter()
+        .any(|s| has_word_token(s, "N1X"));
+    let has_n1 = [gpu_name, system, cpu]
+        .iter()
+        .any(|s| has_word_token(s, "N1"));
+    if has_n1x || has_n1 {
+        return ("nvidia-n1x", None);
+    }
+
+    let gpu_upper = gpu_name.to_ascii_uppercase();
+    let sys_upper = system.to_ascii_uppercase();
+    let gpu_gb10 = gpu_upper.contains("GB10") || gpu_upper.contains("JMJWOA");
+    let sys_gb10 = ["DGX", "SPARK", "P4242", "GX10", "PGX", "ZGX", "GB10"]
+        .iter()
+        .any(|m| sys_upper.contains(m));
+    let small_or_client = ram_total_gib < 96.0 || sms.is_some_and(|s| s < 48);
+    if !gpu_gb10 && !sys_gb10 && small_or_client {
+        return ("nvidia-n1x", None);
+    }
+
+    let sms_str = sms.map(|s| format!(", {s} SMs")).unwrap_or_default();
+    let ram_str = if ram_total_gib > 0.0 {
+        format!(", {ram_total_gib:.0} GiB UMA")
+    } else {
+        String::new()
+    };
+    let headline = if sys_upper.contains("DGX")
+        || sys_upper.contains("SPARK")
+        || sys_upper.contains("P4242")
+    {
+        "NVIDIA DGX Spark".to_string()
+    } else if let Some(sys) = system_model.filter(|s| !s.trim().is_empty()) {
+        sys.trim().to_string()
+    } else if gpu_upper.contains("JMJWOA") {
+        format!("NVIDIA DGX Spark ({gpu_name})")
+    } else {
+        "NVIDIA DGX Spark".to_string()
+    };
+    let note = format!(
+        "{headline} (GB10 · sm_121a{sms_str}{ram_str}): native FP4/FP8 MMA, lossless FP16 KV up to 128K, auto GPU 20.5B PLE on Qwen4"
+    );
+    ("nvidia-dgx-spark", Some(note))
 }
 
 pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
@@ -522,6 +670,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                 "os_version": host.os_version,
                 "arch": host.arch,
                 "cpu": host.cpu_model,
+                "system": host.system_model,
                 "ram_total_gib": (host.ram_total_gib * 100.0).round() / 100.0,
                 "ram_available_gib": host.ram_available_gib.map(|v| (v * 100.0).round() / 100.0),
                 "cpu_asr": {
@@ -580,6 +729,10 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         .map(|c| format!(" · {c}"))
         .unwrap_or_default();
     out.push_str(&format!("Host:   {}{} ({}){}\n", host.os, os_ver, host.arch, cpu));
+
+    if let Some(sys) = host.system_model.as_deref() {
+        out.push_str(&format!("System: {sys}\n"));
+    }
 
     if let Some(avail) = host.ram_available_gib {
         out.push_str(&format!(
@@ -748,6 +901,7 @@ fn detect_macos() -> HostInfo {
     let cpu_threads = cpu_threads();
     let cpu_model = sysctl_string("machdep.cpu.brand_string");
     let os_version = sysctl_string("kern.osproductversion");
+    let system_model = sysctl_string("hw.model");
     let mut ram_total_gib = sysctl_u64("hw.memsize").map(|b| b as f64 / GIB).unwrap_or(0.0);
     let ram_available_gib = macos_available_ram_bytes().map(|b| b as f64 / GIB);
     let mut gpus = Vec::new();
@@ -761,6 +915,7 @@ fn detect_macos() -> HostInfo {
             os_version,
             arch,
             cpu_model,
+            system_model,
             ram_total_gib,
             ram_available_gib,
             gpus,
@@ -817,6 +972,7 @@ fn detect_macos() -> HostInfo {
         os_version,
         arch,
         cpu_model,
+        system_model,
         ram_total_gib,
         ram_available_gib,
         gpus,
@@ -969,6 +1125,7 @@ fn detect_linux() -> HostInfo {
     let cpu_threads = cpu_threads();
     let os_version = read_linux_os_version();
     let cpu_model = read_linux_cpu_model();
+    let system_model = read_linux_system_model();
     let (mut ram_total_gib, mut ram_available_gib) = read_linux_meminfo();
     let mut notes = Vec::new();
 
@@ -1042,7 +1199,21 @@ fn detect_linux() -> HostInfo {
 
                     if matched_target_id.is_none() {
                         matched_target_id = match cc {
-                            Some((12, 1)) => Some("nvidia-dgx-spark"),
+                            Some((12, 1)) => {
+                                let (target, note) = classify_sm121_target(
+                                    &name,
+                                    system_model.as_deref(),
+                                    cpu_model.as_deref(),
+                                    sms.and_then(|s| u32::try_from(s).ok()),
+                                    ram_total_gib,
+                                );
+                                if let Some(note) = note {
+                                    if !notes.contains(&note) {
+                                        notes.push(note);
+                                    }
+                                }
+                                Some(target)
+                            }
                             Some((12, _)) => Some("nvidia-blackwell"),
                             Some((8, 6)) => Some("nvidia-ampere"),
                             Some((maj, min)) => {
@@ -1175,6 +1346,7 @@ fn detect_linux() -> HostInfo {
         os_version,
         arch,
         cpu_model,
+        system_model,
         ram_total_gib,
         ram_available_gib,
         gpus,
@@ -1184,6 +1356,23 @@ fn detect_linux() -> HostInfo {
         cpu_simd,
         cpu_threads,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_system_model() -> Option<String> {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let sys_vendor = read("/sys/devices/virtual/dmi/id/sys_vendor");
+    let product_name = read("/sys/devices/virtual/dmi/id/product_name");
+    let product_version = read("/sys/devices/virtual/dmi/id/product_version");
+    let board_name = read("/sys/devices/virtual/dmi/id/board_name");
+    let dt_model = read("/proc/device-tree/model");
+    compose_system_model(
+        sys_vendor.as_deref(),
+        product_name.as_deref(),
+        product_version.as_deref(),
+        board_name.as_deref(),
+        dt_model.as_deref(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1263,6 +1452,7 @@ mod tests {
             os_version: Some("15.4".into()),
             arch: "aarch64".into(),
             cpu_model: Some("Apple M4 Max".into()),
+            system_model: None,
             ram_total_gib: total_gib,
             ram_available_gib: Some(ws_gib * 0.9),
             gpus: vec![DetectedGpu {
@@ -1307,6 +1497,7 @@ mod tests {
             os_version: Some("Ubuntu 24.04".into()),
             arch: "x86_64".into(),
             cpu_model: Some("AMD Ryzen 9".into()),
+            system_model: None,
             ram_total_gib: 64.0,
             ram_available_gib: Some(54.0),
             gpus,
@@ -1534,6 +1725,7 @@ mod tests {
             os_version: Some("Ubuntu 24.04".into()),
             arch: "x86_64".into(),
             cpu_model: Some("AMD Ryzen".into()),
+            system_model: None,
             ram_total_gib: ram_gib,
             ram_available_gib: Some(ram_gib - 0.5),
             gpus: Vec::new(),
@@ -1663,6 +1855,7 @@ mod tests {
             os_version: Some("Ubuntu 24.04".into()),
             arch: "aarch64".into(),
             cpu_model: Some("NVIDIA Grace".into()),
+            system_model: Some("NVIDIA DGX Spark (P4242)".into()),
             ram_total_gib: 128.0,
             ram_available_gib: Some(118.0),
             gpus: vec![DetectedGpu {
@@ -1730,5 +1923,266 @@ mod tests {
                 .any(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q4_K"),
             "30B dense Q4_K must not be marked runnable via MoE streaming"
         );
+    }
+
+    #[test]
+    fn classify_sm121_distinguishes_dgx_spark_oem_gb10_and_n1x_without_substring_false_positives() {
+        let (target, note) = classify_sm121_target(
+            "NVIDIA GB10",
+            Some("NVIDIA NVIDIA_DGX_Spark (P4242)"),
+            Some("Cortex-X925"),
+            Some(48),
+            121.7,
+        );
+        assert_eq!(target, "nvidia-dgx-spark");
+        let note = note.expect("DGX Spark highlight note");
+        assert!(note.contains("NVIDIA DGX Spark"), "{note}");
+        assert!(note.contains("GB10"), "{note}");
+
+        for board in [
+            "LENOVO ThinkStation PGX",
+            "ASUSTeK Ascent GX10",
+            "HP ZGX Nano",
+            "Dell Pro Max with GB10",
+        ] {
+            let (target, note) = classify_sm121_target(
+                "NVIDIA GB10",
+                Some(board),
+                Some("Cortex-X925"),
+                Some(48),
+                128.0,
+            );
+            assert_eq!(target, "nvidia-dgx-spark", "{board}");
+            let note = note.expect("OEM GB10 highlight note");
+            assert!(note.contains(board), "note must highlight board {board}: {note}");
+            assert!(note.contains("GB10"), "{note}");
+        }
+
+        let (target, note) = classify_sm121_target(
+            "NVIDIA JMJWOA-Generic",
+            None,
+            Some("Cortex-X925"),
+            Some(48),
+            128.0,
+        );
+        assert_eq!(target, "nvidia-dgx-spark");
+        let note = note.expect("JMJWOA GB10 highlight note");
+        assert!(note.contains("JMJWOA-Generic"), "{note}");
+        assert!(note.contains("GB10"), "{note}");
+
+        for ram in [16.0, 32.0, 64.0, 128.0] {
+            for gpu in ["NVIDIA N1X", "NVIDIA N1"] {
+                let (target, _) = classify_sm121_target(
+                    gpu,
+                    None,
+                    Some("Cortex-X925"),
+                    Some(40),
+                    ram,
+                );
+                assert_eq!(target, "nvidia-n1x", "{gpu} @ {ram} GiB");
+            }
+        }
+        let (target, _) = classify_sm121_target(
+            "NVIDIA Graphics",
+            Some("ASUS Zenbook N1X"),
+            Some("Cortex-X925"),
+            Some(40),
+            64.0,
+        );
+        assert_eq!(target, "nvidia-n1x", "DMI N1X laptop");
+        let (target, _) = classify_sm121_target(
+            "NVIDIA Graphics",
+            None,
+            Some("Cortex-X925"),
+            Some(40),
+            32.0,
+        );
+        assert_eq!(target, "nvidia-n1x", "sub-96 GiB / 40-SM sm_121a client SoC");
+
+        // Word-boundary & DMI placeholder guards.
+        let (target, _) = classify_sm121_target(
+            "NVIDIA GB10",
+            Some("Gen1 Board"),
+            Some("Cortex-X925"),
+            Some(48),
+            121.7,
+        );
+        assert_eq!(target, "nvidia-dgx-spark", "Gen1 must not false-match N1");
+        let (target, _) = classify_sm121_target(
+            "NVIDIA GB10",
+            Some("NVIDIA NVIDIA_DGX_Spark (P4242)"),
+            Some("Intel N100"),
+            Some(48),
+            121.7,
+        );
+        assert_eq!(target, "nvidia-dgx-spark", "N100 must not false-match N1");
+        assert!(has_word_token("NVIDIA N1", "N1"));
+        assert!(has_word_token("N1-SoC", "N1"));
+        assert!(!has_word_token("Gen1 Board", "N1"));
+        assert!(!has_word_token("Intel N100", "N1"));
+        assert_eq!(sanitize_dmi_value("To Be Filled By O.E.M."), None);
+        assert_eq!(sanitize_dmi_value("System Product Name"), None);
+        assert_eq!(
+            sanitize_dmi_value("NVIDIA_DGX_Spark").as_deref(),
+            Some("NVIDIA DGX Spark")
+        );
+    }
+
+    fn mock_sm121_host(
+        gpu_name: &str,
+        ram_gib: f64,
+        budget_gib: f64,
+        target: &'static str,
+    ) -> HostInfo {
+        HostInfo {
+            os: "Linux".into(),
+            os_version: Some("Ubuntu 24.04".into()),
+            arch: "aarch64".into(),
+            cpu_model: Some("NVIDIA Grace".into()),
+            ram_total_gib: ram_gib,
+            ram_available_gib: Some((ram_gib - 10.0).max(1.0)),
+            gpus: vec![DetectedGpu {
+                index: 0,
+                name: gpu_name.into(),
+                vendor: GpuVendor::Nvidia,
+                backend: BackendKind::Cuda,
+                is_integrated: true,
+                vram_total_gib: ram_gib,
+                vram_free_gib: Some(budget_gib),
+                effective_budget_gib: budget_gib,
+                detail: "sm_121a, 48 SMs, UMA".into(),
+                cuda_cc: Some((12, 1)),
+                supports_asr: true,
+            }],
+            matched_target_id: Some(target),
+            notes: Vec::new(),
+            system_model: Some("NVIDIA DGX Spark (P4242)".into()),
+            cpu_asr: false,
+            cpu_simd: None,
+            cpu_threads: 1,
+        }
+    }
+
+    #[test]
+    fn n1x_and_dgx_spark_qwen3x_quant_fit_and_no_cuda_streaming_moe() {
+        let n1x_target = find_hardware("nvidia-n1x").expect("nvidia-n1x hardware target");
+        assert_eq!(
+            n1x_target.name,
+            "NVIDIA N1X / N1 Laptop & AI PC (Blackwell UMA · sm_121a)"
+        );
+        assert_eq!(
+            MODELS
+                .iter()
+                .find(|m| m.id == "qwen35-122b-a10b")
+                .expect("qwen35-122b-a10b catalog entry")
+                .arch,
+            "qwen35moe"
+        );
+        let gb10 = mock_sm121_host("NVIDIA GB10", 128.0, 115.2, "nvidia-dgx-spark");
+        let entries = evaluate_fit(&gb10, &ProbeOptions::default());
+        let row = |id: &str, quant: &str| {
+            entries
+                .iter()
+                .find(|e| e.model.id == id && e.quant.name == quant)
+                .unwrap_or_else(|| panic!("missing {id}/{quant} on DGX Spark"))
+        };
+        let q122 = row("qwen35-122b-a10b", "NVFP4");
+        assert!(matches!(
+            q122.status,
+            FitStatus::Recommended | FitStatus::Fits
+        ));
+        assert!((q122.quant.weights_gib - 77.7).abs() < 0.01);
+        for quant in [
+            "NVFP4",
+            "UD-IQ2_M",
+            "UD-IQ3_XXS",
+            "IQ4_XS",
+            "Q4_K_M",
+            "Q6_K",
+            "Q8_0",
+        ] {
+            let e = row("qwen36-35b-a3b", quant);
+            assert!(
+                matches!(e.status, FitStatus::Recommended | FitStatus::Fits),
+                "qwen36-35b-a3b/{quant} on DGX Spark: {:?}",
+                e.status
+            );
+        }
+        for quant in [
+            "NVFP4",
+            "UD-IQ2_XS",
+            "UD-IQ3_XXS",
+            "IQ4_XS",
+            "Q4_K_M",
+            "Q6_K",
+            "Q8_0",
+        ] {
+            let e = row("qwen35-27b", quant);
+            assert!(
+                matches!(e.status, FitStatus::Recommended | FitStatus::Fits),
+                "qwen35-27b/{quant} on DGX Spark: {:?}",
+                e.status
+            );
+        }
+        assert_eq!(
+            MODELS
+                .iter()
+                .find(|m| m.id == "qwen38-flash-next")
+                .unwrap()
+                .arch,
+            "qwen4exp"
+        );
+
+        let json = render_probe(
+            &gb10,
+            &ProbeOptions {
+                json: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["host"]["system"], "NVIDIA DGX Spark (P4242)");
+        let text = render_probe(&gb10, &ProbeOptions::default()).unwrap();
+        assert!(text.contains("System: NVIDIA DGX Spark (P4242)"));
+        assert!(text.contains("NVIDIA DGX Spark (GB10"));
+
+        let n1x = mock_sm121_host("NVIDIA N1X", 16.0, 14.4, "nvidia-n1x");
+        let n1x_entries = evaluate_fit(
+            &n1x,
+            &ProbeOptions {
+                show_all: true,
+                ..Default::default()
+            },
+        );
+        let n1x_row = |id: &str, quant: &str| {
+            n1x_entries
+                .iter()
+                .find(|e| e.model.id == id && e.quant.name == quant)
+                .unwrap_or_else(|| panic!("missing {id}/{quant} on N1X"))
+        };
+        for (id, quant) in [
+            ("qwen35-4b", "NVFP4"),
+            ("qwen35-4b", "IQ4_XS"),
+            ("qwen35-9b", "NVFP4"),
+            ("qwen35-9b", "IQ4_XS"),
+            ("qwen35-27b", "UD-IQ2_XS"),
+        ] {
+            let e = n1x_row(id, quant);
+            assert!(
+                e.status.runnable(),
+                "{id}/{quant} should fit 16 GiB N1X: {:?}",
+                e.status
+            );
+        }
+        for quant in ["NVFP4", "Q8_0"] {
+            let e = n1x_row("qwen36-35b-a3b", quant);
+            assert_eq!(
+                e.status,
+                FitStatus::TooLarge,
+                "qwen36-35b-a3b/{quant} on 16 GiB N1X must not be runnable"
+            );
+            assert_ne!(e.status, FitStatus::StreamingMoe);
+        }
     }
 }
