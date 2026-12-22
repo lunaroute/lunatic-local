@@ -45,6 +45,10 @@ fn main() -> Result<()> {
         let do_niah = has("--niah");
         let ppl_file = flag_s("--ppl");
         let max_ppl = flag_u("--max-tokens", 256);
+        let do_sampled = has("--sampled");
+        let verify_mtp = has("--verify-mtp-parity");
+        let sample_cfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        let sample = do_sampled.then_some((&sample_cfg, 42u64));
 
         let t0 = Instant::now();
         let is_hf_dir = model_path.is_dir();
@@ -102,7 +106,7 @@ fn main() -> Result<()> {
                 let _ = eng.generate_stream(&ids[..ids.len().min(8)], 2, None, &mut |_| true)?;
                 eng.reset()?;
                 let tw0 = Instant::now();
-                let (out_ids, st) = eng.generate_stream(&ids, iters, None, &mut |_| true)?;
+                let (out_ids, st) = eng.generate_stream(&ids, iters, sample, &mut |_| true)?;
                 let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
                 plain_tps.push(out_ids.len().saturating_sub(1) as f64 / wall_dec);
                 plain_outs.push(out_ids);
@@ -115,7 +119,7 @@ fn main() -> Result<()> {
                 let _ = eng.generate_stream(&ids[..ids.len().min(8)], 2, None, &mut |_| true)?;
                 eng.reset()?;
                 let tw0 = Instant::now();
-                let (df_ids, st) = eng.generate_stream(&ids, iters, None, &mut |_| true)?;
+                let (df_ids, st) = eng.generate_stream(&ids, iters, sample, &mut |_| true)?;
                 let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
                 let df_tps = df_ids.len().saturating_sub(1) as f64 / wall_dec;
                 let exact = df_ids.iter().zip(&plain_outs[pi]).take_while(|(a, b)| a == b).count();
@@ -133,6 +137,51 @@ fn main() -> Result<()> {
                     println!("  plain[..32] = {:?}", &plain_outs[pi][..plain_outs[pi].len().min(32)]);
                     println!("  dflash[..32]= {:?}", &df_ids[..df_ids.len().min(32)]);
                 }
+            }
+            return Ok(());
+        }
+
+        if verify_mtp {
+            anyhow::ensure!(
+                eng.has_mtp(),
+                "--verify-mtp-parity requires a model with MTP (`blk.*.nextn.*` or external `mtp*.gguf`)"
+            );
+            let prompts = [
+                "<|im_start|>user\nDerive the sum of the first n squares concisely.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                "<|im_start|>user\nWrite a Python function `quicksort(xs)` cleanly.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                "<|im_start|>user\nReturn a JSON array of 10 planets with name, mass_earth, and moons.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            ];
+            let n_gen = iters.min(64);
+            let mut spec_outs = Vec::new();
+            let mut spec_tps = Vec::new();
+            for p in &prompts {
+                let ids = tok.encode(p)?;
+                eng.reset()?;
+                let tw0 = Instant::now();
+                let (out_ids, st) = eng.generate_stream(&ids, n_gen, sample, &mut |t| t != tok.eos())?;
+                let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
+                spec_tps.push(out_ids.len().saturating_sub(1) as f64 / wall_dec);
+                spec_outs.push(out_ids);
+            }
+            drop(eng);
+            let mut plain =
+                cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, 0, tp_size, devices_spec.as_deref())?;
+            for (pi, p) in prompts.iter().enumerate() {
+                let ids = tok.encode(p)?;
+                plain.reset()?;
+                let tw0 = Instant::now();
+                let (plain_ids, st) = plain.generate_stream(&ids, n_gen, sample, &mut |t| t != tok.eos())?;
+                let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
+                let plain_tps = plain_ids.len().saturating_sub(1) as f64 / wall_dec;
+                let exact = plain_ids == spec_outs[pi];
+                println!(
+                    "MTP Parity #{pi}: exact={exact} ({}/{}) | plain={plain_tps:.2} tok/s | mtp={:.2} tok/s ({:.2}x)",
+                    spec_outs[pi].len(),
+                    plain_ids.len(),
+                    spec_tps[pi],
+                    spec_tps[pi] / plain_tps.max(1e-9)
+                );
+                anyhow::ensure!(exact, "MTP parity diverged on prompt #{pi}");
             }
             return Ok(());
         }
@@ -245,11 +294,11 @@ fn main() -> Result<()> {
             tok.encode(&prompt_text)?
         };
         eng.reset()?;
-        let _ = eng.generate_stream(&ids[..ids.len().min(16)], 4, None, &mut |_| true)?;
+        let _ = eng.generate_stream(&ids[..ids.len().min(16)], 4, sample, &mut |_| true)?;
 
         eng.reset()?;
         let tw0 = Instant::now();
-        let (out_ids, st) = eng.generate_stream(&ids, iters, None, &mut |_| true)?;
+        let (out_ids, st) = eng.generate_stream(&ids, iters, sample, &mut |_| true)?;
         let wall_s = tw0.elapsed().as_secs_f64();
         let dec_toks = out_ids.len().saturating_sub(1);
         let wall_dec = (wall_s - st.prefill_secs).max(1e-9);

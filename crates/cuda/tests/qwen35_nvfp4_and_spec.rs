@@ -2198,3 +2198,638 @@ fn build_corrupt_global_scale_dir(dir: &Path, bad_value: f32) -> Result<()> {
     write_shard(&path, &entries)?;
     Ok(())
 }
+
+// =============================================================================================
+// Task 3: M<=16 Q8P/Q6KP verify, GPU T>0 DFlash/MTP, MoE/ext MTP, DFlash+BurstEdit
+// =============================================================================================
+
+use cuda::qwen35::{discover_qwen35_external_mtp, Qwen35Cuda};
+use cuda::{CudaSampleCfg, CudaSpecStats};
+
+fn put_kv_u32_arr(v: &mut Vec<u8>, k: &str, vals: &[u32]) {
+    put_str(v, k);
+    put_u32(v, 9);
+    put_u32(v, 4);
+    put_u64(v, vals.len() as u64);
+    for &x in vals {
+        put_u32(v, x);
+    }
+}
+fn put_kv_bool_arr(v: &mut Vec<u8>, k: &str, vals: &[bool]) {
+    put_str(v, k);
+    put_u32(v, 9);
+    put_u32(v, 7);
+    put_u64(v, vals.len() as u64);
+    for &b in vals {
+        v.push(u8::from(b));
+    }
+}
+
+fn qbytes(c: Canonical, ne: usize, seed: u64) -> Vec<u8> {
+    let be = c.block_elems() as usize;
+    assert_eq!(ne % be, 0, "ne={ne} not divisible by block_elems={be}");
+    common::finite_quant_blocks(c, ne / be, seed)
+}
+
+fn push_mat(
+    ts: &mut Vec<TensorDef>,
+    sd: &mut u64,
+    name: String,
+    rows: usize,
+    cols: usize,
+    ty: u32,
+    scale: f32,
+) {
+    *sd += 1;
+    let ne = rows * cols;
+    let dims = vec![cols as u64, rows as u64];
+    match ty {
+        0 => ts.push(TensorDef { name, dims, ty: 0, bytes: f32_bytes(ne, *sd, scale, 0.0) }),
+        30 => ts.push(TensorDef { name, dims, ty: 30, bytes: bf16_bytes(ne, *sd, scale) }),
+        8 => ts.push(TensorDef { name, dims, ty: 8, bytes: qbytes(Canonical::Q8, ne, *sd) }),
+        14 => ts.push(TensorDef { name, dims, ty: 14, bytes: qbytes(Canonical::Q6K, ne, *sd) }),
+        40 => {
+            let stem = name.strip_suffix(".weight").unwrap_or(&name).to_string();
+            ts.push(TensorDef { name, dims, ty: 40, bytes: qbytes(Canonical::Nvfp4, ne, *sd) });
+            ts.push(TensorDef { name: format!("{stem}.scale"), dims: vec![1], ty: 0, bytes: f32_scalar(scale) });
+        }
+        other => panic!("unsupported toy matrix ty {other}"),
+    }
+}
+
+fn push_vec(
+    ts: &mut Vec<TensorDef>,
+    sd: &mut u64,
+    name: String,
+    ne: usize,
+    scale: f32,
+    bias: f32,
+) {
+    *sd += 1;
+    ts.push(TensorDef { name, dims: vec![ne as u64], ty: 0, bytes: f32_bytes(ne, *sd, scale, bias) });
+}
+
+fn push_mat3(
+    ts: &mut Vec<TensorDef>,
+    sd: &mut u64,
+    name: String,
+    dims: Vec<u64>,
+    scale: f32,
+) {
+    *sd += 1;
+    let ne: usize = dims.iter().product::<u64>() as usize;
+    ts.push(TensorDef { name, dims, ty: 0, bytes: f32_bytes(ne, *sd, scale, 0.0) });
+}
+
+const T3_H: usize = 256;
+const T3_HD: usize = 256;
+const T3_NH: usize = 2;
+const T3_NKV: usize = 2;
+const T3_NG: usize = 2;
+const T3_DS: usize = 128;
+const T3_DTR: usize = 2;
+const T3_DINNER: usize = T3_DTR * T3_DS;
+const T3_KD: usize = T3_NG * T3_DS;
+const T3_CD: usize = 2 * T3_KD + T3_DINNER;
+const T3_FF: usize = 128;
+const T3_LAYERS: usize = 2;
+
+fn push_t3_trunk_norm_and_gdn(
+    ts: &mut Vec<TensorDef>,
+    sd: &mut u64,
+    pfx: &dyn Fn(&str) -> String,
+    is_gdn: bool,
+    gdn_scale: f32,
+) {
+    let h = T3_H;
+    push_vec(ts, sd, pfx("attn_norm.weight"), h, 0.1, 1.0);
+    if is_gdn {
+        push_mat(ts, sd, pfx("attn_qkv_gate.weight"), T3_CD + T3_DINNER, h, 0, gdn_scale);
+        push_mat(ts, sd, pfx("ssm_beta_alpha.weight"), 2 * T3_DTR, h, 0, 0.08);
+        push_mat(ts, sd, pfx("ssm_out.weight"), h, T3_DINNER, 0, gdn_scale);
+        *sd += 1;
+        ts.push(TensorDef {
+            name: pfx("ssm_conv1d.weight"),
+            dims: vec![4, T3_CD as u64],
+            ty: 0,
+            bytes: f32_bytes(4 * T3_CD, *sd, 0.25, 0.0),
+        });
+        push_vec(ts, sd, pfx("ssm_dt.bias"), T3_DTR, 0.2, -0.5);
+        push_vec(ts, sd, pfx("ssm_a"), T3_DTR, 0.1, -0.5);
+        push_vec(ts, sd, pfx("ssm_norm.weight"), T3_DS, 0.1, 1.0);
+    } else {
+        push_mat(ts, sd, pfx("attn_q.weight"), T3_NH * 2 * T3_HD, h, 0, gdn_scale);
+        push_mat(ts, sd, pfx("attn_k.weight"), T3_NKV * T3_HD, h, 0, gdn_scale);
+        push_mat(ts, sd, pfx("attn_v.weight"), T3_NKV * T3_HD, h, 0, gdn_scale);
+        push_mat(ts, sd, pfx("attn_output.weight"), h, T3_NH * T3_HD, 0, gdn_scale);
+        push_vec(ts, sd, pfx("attn_q_norm.weight"), T3_HD, 0.1, 1.0);
+        push_vec(ts, sd, pfx("attn_k_norm.weight"), T3_HD, 0.1, 1.0);
+    }
+    push_vec(ts, sd, pfx("post_attention_norm.weight"), h, 0.1, 1.0);
+}
+
+fn build_dense_qwen35_toy(path: &Path, vocab: usize, out_ty: u32) -> Result<()> {
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "qwen35"));
+    kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen35-Dense"));
+    kv!(put_kv_u32(&mut kv, "qwen35.block_count", T3_LAYERS as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.embedding_length", T3_H as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.feed_forward_length", T3_FF as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.attention.head_count", T3_NH as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.attention.head_count_kv", T3_NKV as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.attention.key_length", T3_HD as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.attention.value_length", T3_HD as u32));
+    kv!(put_kv_f32(&mut kv, "qwen35.attention.layer_norm_rms_epsilon", 1e-6));
+    kv!(put_kv_u32(&mut kv, "qwen35.rope.dimension_count", 64));
+    kv!(put_kv_f32(&mut kv, "qwen35.rope.freq_base", 1_000_000.0));
+    kv!(put_kv_u32(&mut kv, "qwen35.ssm.inner_size", T3_DINNER as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.ssm.state_size", T3_DS as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.ssm.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen35.ssm.group_count", T3_NG as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.ssm.time_step_rank", T3_DTR as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.full_attention_interval", 2));
+    kv!(put_kv_u32(&mut kv, "qwen35.context_length", 512));
+
+    let mut ts = Vec::new();
+    let mut sd = 3000u64;
+    push_mat(&mut ts, &mut sd, "token_embd.weight".into(), vocab, T3_H, 30, 0.12);
+    push_vec(&mut ts, &mut sd, "output_norm.weight".into(), T3_H, 0.1, 1.0);
+    let out_scale = match out_ty {
+        0 => 20.0,
+        40 => 50.0,
+        _ => 0.5,
+    };
+    push_mat(&mut ts, &mut sd, "output.weight".into(), vocab, T3_H, out_ty, out_scale);
+    let h = T3_H;
+    for il in 0..T3_LAYERS {
+        let pfx = |s: &str| format!("blk.{il}.{s}");
+        let is_gdn = il == 0;
+        push_t3_trunk_norm_and_gdn(&mut ts, &mut sd, &pfx, is_gdn, 0.08);
+        push_mat(&mut ts, &mut sd, pfx("ffn_gate.weight"), T3_FF, h, 0, 0.08);
+        push_mat(&mut ts, &mut sd, pfx("ffn_up.weight"), T3_FF, h, 0, 0.08);
+        push_mat(&mut ts, &mut sd, pfx("ffn_down.weight"), h, T3_FF, 0, 0.08);
+    }
+    write_gguf(path, &kv, n_kv, &ts)
+}
+
+fn build_moe_qwen35_toy(path: &Path, vocab: usize, with_mtp: bool) -> Result<()> {
+    let experts = 4u64;
+    let n_trunk = T3_LAYERS;
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "qwen35moe"));
+    kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen35-MoE"));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.block_count", (n_trunk + usize::from(with_mtp)) as u32));
+    if with_mtp {
+        kv!(put_kv_u32(&mut kv, "qwen35moe.nextn_predict_layers", 1));
+    }
+    kv!(put_kv_u32(&mut kv, "qwen35moe.embedding_length", T3_H as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.expert_count", experts as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.expert_used_count", 2));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.expert_feed_forward_length", T3_FF as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.expert_shared_feed_forward_length", T3_FF as u32));
+    kv!(put_kv_f32(&mut kv, "qwen35moe.expert_weights_scale", 0.5));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.attention.head_count", T3_NH as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.attention.head_count_kv", T3_NKV as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.attention.key_length", T3_HD as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.attention.value_length", T3_HD as u32));
+    kv!(put_kv_f32(&mut kv, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.rope.dimension_count", 64));
+    kv!(put_kv_f32(&mut kv, "qwen35moe.rope.freq_base", 1_000_000.0));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.ssm.inner_size", T3_DINNER as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.ssm.state_size", T3_DS as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.ssm.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.ssm.group_count", T3_NG as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.ssm.time_step_rank", T3_DTR as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.full_attention_interval", 2));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.context_length", 512));
+
+    let mut ts = Vec::new();
+    let mut sd = 4000u64;
+    push_mat(&mut ts, &mut sd, "token_embd.weight".into(), vocab, T3_H, 30, 0.12);
+    push_vec(&mut ts, &mut sd, "output_norm.weight".into(), T3_H, 0.1, 1.0);
+    push_mat(&mut ts, &mut sd, "output.weight".into(), vocab, T3_H, 0, 20.0);
+    for il in 0..n_trunk {
+        let pfx = |s: &str| format!("blk.{il}.{s}");
+        let is_gdn = il == 0;
+        push_t3_trunk_norm_and_gdn(&mut ts, &mut sd, &pfx, is_gdn, 0.08);
+        sd += 1;
+        ts.push(TensorDef {
+            name: pfx("ffn_gate_inp.weight"),
+            dims: vec![T3_H as u64, experts],
+            ty: 0,
+            bytes: f32_bytes(T3_H * experts as usize, sd, 0.5, 0.0),
+        });
+        push_vec(&mut ts, &mut sd, pfx("ffn_gate_inp_shexp.weight"), T3_H, 0.1, 0.0);
+        push_mat(&mut ts, &mut sd, pfx("ffn_gate_shexp.weight"), T3_FF, T3_H, 0, 0.08);
+        push_mat(&mut ts, &mut sd, pfx("ffn_up_shexp.weight"), T3_FF, T3_H, 0, 0.08);
+        push_mat(&mut ts, &mut sd, pfx("ffn_down_shexp.weight"), T3_H, T3_FF, 0, 0.08);
+        push_mat3(&mut ts, &mut sd, pfx("ffn_gate_exps.weight"), vec![T3_H as u64, T3_FF as u64, experts], 0.08);
+        push_mat3(&mut ts, &mut sd, pfx("ffn_up_exps.weight"), vec![T3_H as u64, T3_FF as u64, experts], 0.08);
+        push_mat3(&mut ts, &mut sd, pfx("ffn_down_exps.weight"), vec![T3_FF as u64, T3_H as u64, experts], 0.08);
+    }
+    if with_mtp {
+        push_mtp_block_tensors(&mut ts, &mut sd, n_trunk, experts as usize, true);
+    }
+    write_gguf(path, &kv, n_kv, &ts)
+}
+
+fn push_mtp_block_tensors(ts: &mut Vec<TensorDef>, sd: &mut u64, mi: usize, experts: usize, routed: bool) {
+    let pfx = |s: &str| format!("blk.{mi}.{s}");
+    let h = T3_H;
+    push_vec(ts, sd, pfx("nextn.enorm.weight"), h, 0.1, 1.0);
+    push_vec(ts, sd, pfx("nextn.hnorm.weight"), h, 0.1, 1.0);
+    push_mat(ts, sd, pfx("nextn.eh_proj.weight"), h, 2 * h, 0, 0.08);
+    push_vec(ts, sd, pfx("nextn.shared_head_norm.weight"), h, 0.1, 1.0);
+    push_vec(ts, sd, pfx("attn_norm.weight"), h, 0.1, 1.0);
+    push_mat(ts, sd, pfx("attn_q.weight"), T3_NH * 2 * T3_HD, h, 0, 0.08);
+    push_mat(ts, sd, pfx("attn_k.weight"), T3_NKV * T3_HD, h, 0, 0.08);
+    push_mat(ts, sd, pfx("attn_v.weight"), T3_NKV * T3_HD, h, 0, 0.08);
+    push_mat(ts, sd, pfx("attn_output.weight"), h, T3_NH * T3_HD, 0, 0.08);
+    push_vec(ts, sd, pfx("attn_q_norm.weight"), T3_HD, 0.1, 1.0);
+    push_vec(ts, sd, pfx("attn_k_norm.weight"), T3_HD, 0.1, 1.0);
+    push_vec(ts, sd, pfx("post_attention_norm.weight"), h, 0.1, 1.0);
+    if routed {
+        *sd += 1;
+        ts.push(TensorDef {
+            name: pfx("ffn_gate_inp.weight"),
+            dims: vec![h as u64, experts as u64],
+            ty: 0,
+            bytes: f32_bytes(h * experts, *sd, 0.5, 0.0),
+        });
+        push_vec(ts, sd, pfx("ffn_gate_inp_shexp.weight"), h, 0.1, 0.0);
+        push_mat(ts, sd, pfx("ffn_gate_shexp.weight"), T3_FF, h, 0, 0.08);
+        push_mat(ts, sd, pfx("ffn_up_shexp.weight"), T3_FF, h, 0, 0.08);
+        push_mat(ts, sd, pfx("ffn_down_shexp.weight"), h, T3_FF, 0, 0.08);
+        push_mat3(ts, sd, pfx("ffn_gate_exps.weight"), vec![h as u64, T3_FF as u64, experts as u64], 0.08);
+        push_mat3(ts, sd, pfx("ffn_up_exps.weight"), vec![h as u64, T3_FF as u64, experts as u64], 0.08);
+        push_mat3(ts, sd, pfx("ffn_down_exps.weight"), vec![T3_FF as u64, h as u64, experts as u64], 0.08);
+    } else {
+        push_mat(ts, sd, pfx("ffn_gate.weight"), T3_FF, h, 0, 0.08);
+        push_mat(ts, sd, pfx("ffn_up.weight"), T3_FF, h, 0, 0.08);
+        push_mat(ts, sd, pfx("ffn_down.weight"), h, T3_FF, 0, 0.08);
+    }
+}
+
+fn build_external_mtp_toy(path: &Path, block_idx: usize, embd: usize) -> Result<()> {
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "qwen35"));
+    kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen35-MTP"));
+    let mut ts = Vec::new();
+    let mut sd = 5000u64;
+    if embd == T3_H {
+        push_mtp_block_tensors(&mut ts, &mut sd, block_idx, 4, false);
+    } else {
+        // Decoy with mismatched `eh_proj` hidden size.
+        sd += 1;
+        ts.push(TensorDef {
+            name: format!("blk.{block_idx}.nextn.eh_proj.weight"),
+            dims: vec![(2 * embd) as u64, embd as u64],
+            ty: 0,
+            bytes: f32_bytes(2 * embd * embd, sd, 0.05, 0.0),
+        });
+    }
+    write_gguf(path, &kv, n_kv, &ts)
+}
+
+fn build_dflash_toy(
+    path: &Path,
+    h: usize,
+    n_ff: usize,
+    target_layers: &[u32],
+    block_size: usize,
+) -> Result<()> {
+    let nh = 2usize;
+    let nkv = 1usize;
+    let hd = 128usize;
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "dflash"));
+    kv!(put_kv_u32(&mut kv, "dflash.block_count", 1));
+    kv!(put_kv_u32(&mut kv, "dflash.embedding_length", h as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.feed_forward_length", n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.head_count", nh as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.head_count_kv", nkv as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.rope.dimension_count", 64));
+    kv!(put_kv_f32(&mut kv, "dflash.rope.freq_base", 1_000_000.0));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.sliding_window", 64));
+    kv!(put_kv_bool_arr(&mut kv, "dflash.attention.sliding_window_pattern", &[true]));
+    kv!(put_kv_u32(&mut kv, "dflash.block_size", block_size as u32));
+    kv!(put_kv_u32_arr(&mut kv, "dflash.target_layers", target_layers));
+    kv!(put_kv_u32(&mut kv, "tokenizer.ggml.mask_token_id", 3));
+
+    let mut ts = Vec::new();
+    let mut sd = 6000u64;
+    let taps = target_layers.len() * h;
+    push_mat(&mut ts, &mut sd, "fc.weight".into(), h, taps, 0, 0.05);
+    push_vec(&mut ts, &mut sd, "enc.output_norm.weight".into(), h, 0.1, 1.0);
+    push_vec(&mut ts, &mut sd, "output_norm.weight".into(), h, 0.1, 1.0);
+    let pfx = |s: &str| format!("blk.0.{s}");
+    push_vec(&mut ts, &mut sd, pfx("attn_norm.weight"), h, 0.1, 1.0);
+    push_vec(&mut ts, &mut sd, pfx("ffn_norm.weight"), h, 0.1, 1.0);
+    push_vec(&mut ts, &mut sd, pfx("attn_q_norm.weight"), hd, 0.1, 1.0);
+    push_vec(&mut ts, &mut sd, pfx("attn_k_norm.weight"), hd, 0.1, 1.0);
+    push_mat(&mut ts, &mut sd, pfx("attn_q.weight"), nh * hd, h, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("attn_k.weight"), nkv * hd, h, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("attn_v.weight"), nkv * hd, h, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("attn_output.weight"), h, nh * hd, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("ffn_gate.weight"), n_ff, h, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("ffn_up.weight"), n_ff, h, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("ffn_down.weight"), h, n_ff, 0, 0.05);
+    write_gguf(path, &kv, n_kv, &ts)
+}
+
+fn q35_generate(
+    eng: &mut Qwen35Cuda,
+    prompt: &[u32],
+    max_new: usize,
+    sample: Option<(&CudaSampleCfg, u64)>,
+) -> Result<(Vec<u32>, CudaSpecStats)> {
+    let mut out = Vec::new();
+    let st = eng.generate_stream_with_burst(prompt, max_new, sample, None, &[], &mut |t| {
+        out.push(t);
+        true
+    })?;
+    Ok((out, st))
+}
+
+fn q35_generate_pred(
+    eng: &mut Qwen35Cuda,
+    prompt: &[u32],
+    max_new: usize,
+    prediction: &[u32],
+) -> Result<(Vec<u32>, CudaSpecStats)> {
+    let mut out = Vec::new();
+    let st = eng.generate_stream_with_burst(prompt, max_new, None, Some(prediction), &[], &mut |t| {
+        out.push(t);
+        true
+    })?;
+    Ok((out, st))
+}
+
+fn t3_gpu_ready(req: bool) -> bool {
+    if let Err(e) = init() {
+        if req {
+            panic!("CUDA required: {e}");
+        }
+        return false;
+    }
+    if Device::count().unwrap_or(0) == 0 {
+        if req {
+            panic!("CUDA device required");
+        }
+        return false;
+    }
+    true
+}
+
+#[test]
+fn qwen35_q8p_and_q6kp_m1_to_m16_exact_argmax_parity() -> Result<()> {
+    let _guard = HF_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !t3_gpu_ready(req) {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let tokens: Vec<u32> = (0..32).map(|i| ((7 + i * 131 + (i * i) % 17) % 16384) as u32).collect();
+    for (out_ty, no_env, label, expect_q8) in
+        [(8u32, "LUNATIC_NO_Q8P", "q8p", true), (14u32, "LUNATIC_NO_Q6KP", "q6kp", false)]
+    {
+        let dir = tmp.path().join(label);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("toy.gguf");
+        build_dense_qwen35_toy(&path, 16384, out_ty)?;
+        let draft_path = dir.join("dflash.gguf");
+        build_dflash_toy(&draft_path, T3_H, T3_FF, &[1], 8)?;
+        let g = gguf::Gguf::open(&path)?;
+        let sc_path = path.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 4096)?;
+        let sc = sidecar::Sidecar::open(&sc_path)?;
+
+        let mut results: [Vec<(usize, Vec<u32>)>; 2] = [Vec::new(), Vec::new()];
+        for mode in 0..2 {
+            let _env = if mode == 1 { EnvGuard::set(no_env, "1") } else { EnvGuard::unset(no_env) };
+            let _nb = EnvGuard::unset("LUNATIC_NO_BURST");
+            let mut eng = Qwen35Cuda::open_on_device_with_path(
+                Device::get(0)?,
+                &g,
+                &sc,
+                512,
+                32,
+                true,
+                Some(&path),
+            )?;
+            if mode == 0 {
+                if expect_q8 {
+                    assert!(eng.lm_head_is_q8p(), "{label}: Q8P should be enabled");
+                    assert!(!eng.lm_head_is_q6kp(), "{label}: Q6KP must not be enabled");
+                } else {
+                    assert!(eng.lm_head_is_q6kp(), "{label}: Q6KP should be enabled");
+                    assert!(!eng.lm_head_is_q8p(), "{label}: Q8P must not be enabled");
+                }
+            } else {
+                assert!(!eng.lm_head_is_q8p() && !eng.lm_head_is_q6kp(), "{label}: screen must be disabled");
+            }
+            eng.attach_dflash(&draft_path, &g, &sc)?;
+            if mode == 0 && !expect_q8 {
+                assert!(eng.lm_head_is_q6kp(), "{label}: Q6KP must remain enabled after attach_dflash");
+                assert!(eng.dflash_has_unpacked_lm_head(), "{label}: dflash_w_out must be retained");
+            }
+            let mut out = Vec::new();
+            eng.reset()?;
+            out.push((1usize, vec![eng.step_m1(tokens[0], 0)?]));
+            for &m in &[2usize, 4, 8, 16] {
+                eng.reset()?;
+                out.push((m, eng.verify_dflash(&tokens[..m], 0)?));
+                if m <= 4 {
+                    eng.reset()?;
+                    out.push((100 + m, eng.verify_batch(&tokens[..m], 0)?));
+                }
+            }
+            results[mode] = out;
+        }
+        assert_eq!(results[0].len(), results[1].len(), "{label}: mode result count");
+        for ((m, on), (m2, off)) in results[0].iter().zip(&results[1]) {
+            assert_eq!(m, m2);
+            assert_eq!(on, off, "{label}: screened vs unscreened argmax mismatch at m={m}: {on:?} vs {off:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen35_dflash_retains_q6kp_and_nvfp4_with_exact_greedy_and_sampled_parity() -> Result<()> {
+    let _guard = HF_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !t3_gpu_ready(req) {
+        return Ok(());
+    }
+    let _e1 = EnvGuard::unset("LUNATIC_NO_Q6KP");
+    let _e2 = EnvGuard::unset("LUNATIC_NO_Q8P");
+    let _e3 = EnvGuard::unset("LUNATIC_NO_BURST");
+    let _e4 = EnvGuard::unset("LUNATIC_GPU_ROW_SAMPLE");
+    let _e5 = EnvGuard::unset("LUNATIC_NO_NVFP4_REP");
+    let cfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let seed = 42u64;
+    let tmp = tempfile::tempdir()?;
+    for (out_ty, vocab, is_q6k, label) in
+        [(14u32, 16384usize, true, "q6kp"), (40u32, 512usize, false, "nvfp4")]
+    {
+        let dir = tmp.path().join(label);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("toy.gguf");
+        build_dense_qwen35_toy(&path, vocab, out_ty)?;
+        let draft_path = dir.join("dflash.gguf");
+        build_dflash_toy(&draft_path, T3_H, T3_FF, &[1], 8)?;
+        let g = gguf::Gguf::open(&path)?;
+        let sc_path = path.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 4096)?;
+        let sc = sidecar::Sidecar::open(&sc_path)?;
+
+        let mut eng = Qwen35Cuda::open_on_device_with_path(
+            Device::get(0)?,
+            &g,
+            &sc,
+            512,
+            32,
+            false,
+            Some(&path),
+        )?;
+        if is_q6k {
+            assert!(eng.lm_head_is_q6kp(), "{label}: Q6KP should be enabled");
+        } else {
+            assert!(eng.lm_head_is_nvfp4_rep(), "{label}: nvfp4_rep_sm120 should be enabled");
+        }
+        eng.attach_dflash(&draft_path, &g, &sc)?;
+        if is_q6k {
+            assert!(eng.lm_head_is_q6kp(), "{label}: Q6KP must remain enabled after attach_dflash");
+        } else {
+            assert!(eng.lm_head_is_nvfp4_rep(), "{label}: nvfp4_rep_sm120 must remain enabled after attach_dflash");
+        }
+        assert!(eng.dflash_has_unpacked_lm_head(), "{label}: dflash_w_out must be retained next to screened/repacked w_output");
+
+        let mut plain = Qwen35Cuda::open_on_device_with_path(
+            Device::get(0)?,
+            &g,
+            &sc,
+            512,
+            32,
+            false,
+            Some(&path),
+        )?;
+        let prompt: Vec<u32> = (0..8).map(|i| ((i * 151 + 29 + i * i * 7) % vocab) as u32).collect();
+        let n = 24usize;
+
+        plain.reset()?;
+        let (plain_greedy, _) = q35_generate(&mut plain, &prompt, n, None)?;
+        eng.reset()?;
+        let (df_greedy, st_g) = q35_generate(&mut eng, &prompt, n, None)?;
+        assert!(st_g.drafted > 0, "{label}: greedy DFlash did not draft");
+        assert_eq!(plain_greedy, df_greedy, "{label}: greedy DFlash parity mismatch");
+
+        plain.reset()?;
+        let (plain_sampled, _) = q35_generate(&mut plain, &prompt, n, Some((&cfg, seed)))?;
+        eng.reset()?;
+        let (df_sampled, st_s) = q35_generate(&mut eng, &prompt, n, Some((&cfg, seed)))?;
+        assert!(st_s.drafted > 0, "{label}: sampled DFlash did not draft");
+        assert_eq!(plain_sampled, df_sampled, "{label}: sampled T=0.6 DFlash parity mismatch");
+
+        let mut prediction = vec![prompt[prompt.len() - 2], prompt[prompt.len() - 1]];
+        prediction.extend_from_slice(&df_greedy);
+        eng.reset()?;
+        let (burst_out, st_b) = q35_generate_pred(&mut eng, &prompt, n, &prediction)?;
+        assert_eq!(burst_out, df_greedy, "{label}: DFlash+BurstEdit parity mismatch");
+        assert!(st_b.drafted >= 6, "{label}: DFlash+BurstEdit did not draft a wide burst (drafted={})", st_b.drafted);
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen35_external_mtp_discovery_and_moe_mtp_parity() -> Result<()> {
+    let _guard = HF_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !t3_gpu_ready(req) {
+        return Ok(());
+    }
+    let cfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let seed = 42u64;
+    let n = 24usize;
+    let prompt: Vec<u32> = vec![5, 37, 91, 12, 44, 7, 88, 101];
+    let tmp = tempfile::tempdir()?;
+
+    // 1. qwen35moe with inline routed-MoE `blk.2.nextn.*` MTP.
+    {
+        let dir = tmp.path().join("moe-inline");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("toy-moe.gguf");
+        build_moe_qwen35_toy(&path, 512, true)?;
+        let g = gguf::Gguf::open(&path)?;
+        let sc_path = path.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 4096)?;
+        let sc = sidecar::Sidecar::open(&sc_path)?;
+        let mut plain = CudaEngine::open_qwen35_from_loaded(&g, &sc, 512, 32, 0, 1, Some("0"))?;
+        let mut mtp = CudaEngine::open_qwen35_from_loaded(&g, &sc, 512, 32, 1, 1, Some("0"))?;
+        assert!(mtp.has_mtp(), "MoE inline MTP must load");
+        plain.reset()?;
+        let (plain_g, _) = plain.generate_stream(&prompt, n, None, &mut |_| true)?;
+        mtp.reset()?;
+        let (mtp_g, st_g) = mtp.generate_stream(&prompt, n, None, &mut |_| true)?;
+        assert!(st_g.drafted > 0, "MoE MTP greedy did not draft");
+        assert_eq!(plain_g, mtp_g, "MoE MTP greedy parity mismatch");
+        plain.reset()?;
+        let (plain_s, _) = plain.generate_stream(&prompt, n, Some((&cfg, seed)), &mut |_| true)?;
+        mtp.reset()?;
+        let (mtp_s, st_s) = mtp.generate_stream(&prompt, n, Some((&cfg, seed)), &mut |_| true)?;
+        assert!(st_s.drafted > 0, "MoE MTP sampled did not draft");
+        assert_eq!(plain_s, mtp_s, "MoE MTP sampled parity mismatch");
+    }
+
+    // 2. Trunk-only `qwen35` + sibling external `mtp-test.gguf` (both `blk.0` and `blk.2` naming).
+    for (block_idx, label) in [(0usize, "blk0"), (2usize, "blk2")] {
+        let dir = tmp.path().join(format!("ext-{label}"));
+        std::fs::create_dir_all(&dir)?;
+        let trunk_path = dir.join("trunk.gguf");
+        build_dense_qwen35_toy(&trunk_path, 512, 0)?;
+        let decoy = dir.join("mtp-wrong-dim.gguf");
+        build_external_mtp_toy(&decoy, block_idx, 128)?;
+        assert!(
+            discover_qwen35_external_mtp(&trunk_path, T3_H as u32).is_none(),
+            "{label}: mismatched-dim external mtp decoy must be skipped"
+        );
+        let mtp_path = dir.join("mtp-test.gguf");
+        build_external_mtp_toy(&mtp_path, block_idx, T3_H)?;
+        let found = discover_qwen35_external_mtp(&trunk_path, T3_H as u32)
+            .with_context(|| format!("{label}: external MTP not discovered"))?;
+        assert_eq!(found.file_name().and_then(|s| s.to_str()), Some("mtp-test.gguf"));
+
+        let g = gguf::Gguf::open(&trunk_path)?;
+        let sc_path = trunk_path.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 4096)?;
+        let sc = sidecar::Sidecar::open(&sc_path)?;
+        let mut plain = CudaEngine::open_qwen35_from_loaded(&g, &sc, 512, 32, 0, 1, Some("0"))?;
+        let mut mtp = CudaEngine::open_qwen35_from_loaded(&g, &sc, 512, 32, 1, 1, Some("0"))?;
+        assert!(mtp.has_mtp(), "{label}: external MTP must load");
+        assert!(dir.join("mtp-test.qsc").is_file(), "{label}: external MTP sidecar was not built");
+        let prompt2: Vec<u32> = vec![3, 77, 145, 202, 33, 91, 12, 44];
+        plain.reset()?;
+        let (plain_g, _) = plain.generate_stream(&prompt2, n, None, &mut |_| true)?;
+        mtp.reset()?;
+        let (mtp_g, st_g) = mtp.generate_stream(&prompt2, n, None, &mut |_| true)?;
+        assert!(st_g.drafted > 0, "{label}: external MTP greedy did not draft");
+        assert_eq!(plain_g, mtp_g, "{label}: external MTP greedy parity mismatch");
+        plain.reset()?;
+        let (plain_s, _) = plain.generate_stream(&prompt2, n, Some((&cfg, seed)), &mut |_| true)?;
+        mtp.reset()?;
+        let (mtp_s, st_s) = mtp.generate_stream(&prompt2, n, Some((&cfg, seed)), &mut |_| true)?;
+        assert!(st_s.drafted > 0, "{label}: external MTP sampled did not draft");
+        assert_eq!(plain_s, mtp_s, "{label}: external MTP sampled parity mismatch");
+    }
+    Ok(())
+}
