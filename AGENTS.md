@@ -257,7 +257,7 @@ curl -fsS http://127.0.0.1:8080/v1/messages \
   }'
 ```
 
-- **Anthropic prompt-cache accounting:** Both buffered responses and SSE (`message_start` and `message_delta`) report `usage.input_tokens` as uncached prompt tokens (`prompt_tokens - cached_tokens`) alongside `usage.cache_read_input_tokens: cached_tokens` so SDK clients never double-count cached prefixes. Non-forced `tools` arrays are accepted across all dialects; forced `tool_choice` (`"required"` / `"any"` / `"tool"`) requires a native tool-calling model (`Qwen4`, `Inkling`, or `Mistral`).
+- **Anthropic prompt-cache accounting:** Both buffered responses and SSE (`message_start` and `message_delta`) report `usage.input_tokens` as uncached prompt tokens (`prompt_tokens - cached_tokens`) alongside `usage.cache_read_input_tokens: cached_tokens` so SDK clients never double-count cached prefixes. Non-forced `tools` arrays are accepted across all dialects; forced `tool_choice` (`"required"` / `"any"` / `"tool"`) requires a native tool-calling model (`Qwen3.5/3.6/3.8`, `Qwen4`, `Inkling`, or `Mistral`).
 
 ---
 

@@ -1448,7 +1448,7 @@ pub fn prepare_prompt(
     if dialect != ModelDialect::NemotronDecision && tool_forced && !qwen35_tool_family {
         return Err((
             StatusCode::BAD_REQUEST,
-            "forced tool_choice is not supported for this model architecture; use a Qwen4, Inkling, or Mistral model for tool calling".to_string(),
+            "forced tool_choice is not supported for this model architecture; use a Qwen3.5/3.6/3.8, Qwen4, Inkling, or Mistral model for tool calling".to_string(),
         ));
     }
     let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
@@ -4587,7 +4587,7 @@ mod tests {
                     .expect("non-forced tools must be accepted on generic dialects");
             }
         }
-        // Forced `tool_choice` must still return 400 Bad Request and mention Qwen4, Inkling, and Mistral.
+        // Forced `tool_choice` must still return 400 Bad Request and mention Qwen3.5/3.6/3.8, Qwen4, Inkling, and Mistral.
         for forced in [
             json!("required"),
             json!({"type": "function", "function": {"name": "get_weather"}}),
@@ -4604,12 +4604,22 @@ mod tests {
                 };
                 assert_eq!(err.0, StatusCode::BAD_REQUEST);
                 assert!(
-                    err.1.contains("Qwen4") && err.1.contains("Inkling") && err.1.contains("Mistral"),
-                    "error must mention Qwen4, Inkling, and Mistral: {}",
+                    err.1.contains("Qwen3.5/3.6/3.8")
+                        && err.1.contains("Qwen4")
+                        && err.1.contains("Inkling")
+                        && err.1.contains("Mistral"),
+                    "error must mention Qwen3.5/3.6/3.8, Qwen4, Inkling, and Mistral: {}",
                     err.1
                 );
             }
         }
+        // A Qwen3.x tokenizer paired with the Qwen dialect is a native tool-calling family and
+        // accepts forced `tool_choice`; only non-Qwen generic tokenizers keep the 400 above.
+        let qwen35 = test_tokenizer("qwen35");
+        let mut body = raw.clone();
+        body["tool_choice"] = json!("required");
+        prepare_prompt(&qwen35, ModelDialect::Qwen, false, &[], None, &gen_req(None), vec![], Some(&body))
+            .expect("Qwen3.x accepts forced tool_choice");
     }
 
     #[test]
