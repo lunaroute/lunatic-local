@@ -1877,6 +1877,22 @@ impl CudaEngine {
             resolve_tp_devices(tp_size, devices_spec)?
         };
         if model_path.is_dir() {
+            if crate::qwen35_hf::is_qwen35_hf_dir(model_path) {
+                let n_draft = if opts.load_mtp { 1 } else { 0 };
+                let vram0 = devs.iter().filter_map(|d| d.total_mem().ok()).min().unwrap_or(0);
+                let def_ch = crate::runtime::default_prefill_chunk(tp_size, vram0);
+                let eff_chunk = chunk.min(def_ch).max(16);
+                let bf16_mtp = std::env::var("LUNATIC_HF_BF16").ok().as_deref() == Some("1");
+                return Self::open_qwen35_hf(
+                    model_path,
+                    ctx_len,
+                    eff_chunk,
+                    n_draft,
+                    tp_size,
+                    bf16_mtp,
+                    devices_spec,
+                );
+            }
             if tp_size == 1 {
                 let d0 = devs[0];
                 return Ok(Self::InklingTp1(InklingCuda::open_on_device_with_slots(
@@ -2277,6 +2293,22 @@ impl CudaEngine {
         let sc_path = model_path.with_extension("qsc");
         let sc = sidecar::Sidecar::open(&sc_path)
             .with_context(|| format!("open sidecar {}", sc_path.display()))?;
+        Self::open_qwen35_from_loaded(&g, &sc, ctx_len, chunk, n_draft, tp_size, devices_spec)
+    }
+
+    /// Open a HuggingFace Qwen 3.5 / 3.6 / 3.8 (`qwen3_5` / `qwen3_5_moe`) safetensors directory
+    /// through its `.lunatic-qwen35-v1[-bf16].{gguf,qsc}` cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen35_hf(
+        dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        n_draft: usize,
+        tp_size: usize,
+        bf16_mtp: bool,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let (g, sc) = crate::qwen35_hf::open_or_build_hf_cache(dir, bf16_mtp)?;
         Self::open_qwen35_from_loaded(&g, &sc, ctx_len, chunk, n_draft, tp_size, devices_spec)
     }
 

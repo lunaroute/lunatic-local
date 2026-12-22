@@ -256,6 +256,51 @@ fn main() -> Result<()> {
                     }
                     return Ok(());
                 }
+                #[cfg(feature = "cuda")]
+                if cuda::qwen35_hf::is_qwen35_hf_dir(model) {
+                    let ctx = flag("--ctx", 8192) as usize;
+                    let slots = flag("--slots", 1) as usize;
+                    let tp = flag("--tp", 1).max(1) as usize;
+                    let bf16 = args.iter().any(|a| a == "--bf16");
+                    let est = cuda::qwen35_hf::estimate_hf_budget(model, ctx, slots, tp, bf16)?;
+                    let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
+                    if let Ok(dev) = cuda::runtime::Device::get(0) {
+                        if let Ok(total) = dev.total_mem() {
+                            let gib = total as f64 / (1u64 << 30) as f64;
+                            if gib > 1.0 {
+                                heap_gib = gib;
+                            }
+                        }
+                    }
+                    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+                    let total_gib = gib(est.weights_bytes + est.kv_bytes + est.state_bytes + est.fixed_bytes);
+                    println!(
+                        "{}: {} blocks ({} full-attention, {} linear), hidden {}, arch {} (MTP {})",
+                        model.display(),
+                        est.n_blocks,
+                        est.n_attn,
+                        est.n_gdn,
+                        est.hidden,
+                        est.arch,
+                        if est.has_mtp { "yes" } else { "no" },
+                    );
+                    println!(
+                        "\n  ctx {} x {} slot(s) @ TP={}\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
+                        ctx,
+                        slots,
+                        tp,
+                        gib(est.weights_bytes),
+                        gib(est.kv_bytes),
+                        gib(est.state_bytes),
+                        gib(est.fixed_bytes),
+                        total_gib,
+                        heap_gib
+                    );
+                    if total_gib > heap_gib * 0.96 {
+                        println!("  warning: over the soft limit; lower --ctx if load fails");
+                    }
+                    return Ok(());
+                }
             }
             let g = gguf::Gguf::open(model)?;
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");

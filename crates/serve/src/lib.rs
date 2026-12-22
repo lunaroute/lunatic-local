@@ -1160,6 +1160,60 @@ impl Engine {
                         extra_stops,
                     });
                 }
+                if cuda::qwen35_hf::is_qwen35_hf_dir(model) {
+                    let mut extra_stops = tok.extra_stops().to_vec();
+                    if let Ok(v) = tok.encode("<|im_end|>") {
+                        if v.len() == 1 && !extra_stops.contains(&v[0]) {
+                            extra_stops.push(v[0]);
+                        }
+                    }
+                    let model_name = model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("qwen35")
+                        .to_string();
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec);
+                    let def_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
+                    let df_cand = if n_draft > 0 && tp_size == 1 {
+                        cuda::dflash::discover_dflash_gguf(model, draft_path)
+                    } else {
+                        None
+                    };
+                    let eff_nd = if df_cand.is_some() {
+                        0
+                    } else if n_draft == usize::MAX {
+                        1
+                    } else {
+                        n_draft
+                    };
+                    let eff_chunk = chunk.unwrap_or(def_chunk.min(1024));
+                    let mut eng = cuda::CudaEngine::open_qwen35_hf(
+                        model,
+                        ctx_usize,
+                        eff_chunk,
+                        eff_nd,
+                        tp_size,
+                        bf16,
+                        devices_spec,
+                    )?;
+                    if let Some(df_path) = df_cand {
+                        let (g_df, sc_df) = cuda::qwen35_hf::open_or_build_hf_cache(model, bf16)?;
+                        if let Err(e) = eng.attach_dflash(&df_path, &g_df, &sc_df) {
+                            eprintln!("lunatic-local serve CUDA: DFlash {} skipped: {e:#}", df_path.display());
+                        }
+                    }
+                    let max_model_len = eng.slot_ctx_cap() as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::Engine(Box::new(eng)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops,
+                    });
+                }
                 let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 4096 });
                 let runner = cuda::CudaEngine::open_auto(
                     model,

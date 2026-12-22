@@ -47,19 +47,30 @@ fn main() -> Result<()> {
         let max_ppl = flag_u("--max-tokens", 256);
 
         let t0 = Instant::now();
-        let g = gguf::Gguf::open(&model_path)?;
-        let sc_path = model_path.with_extension("qsc");
-        let sc = match sidecar::Sidecar::open(&sc_path) {
-            Ok(s) if !s.needs_rebuild(&g) => s,
-            _ => {
-                println!("building sidecar {} ...", sc_path.display());
-                let ts = Instant::now();
-                let h = sidecar::build(&g, &sc_path, 4096)?;
-                println!("built sidecar: {} tensors in {:.1}s", h.tensors.len(), ts.elapsed().as_secs_f64());
-                sidecar::Sidecar::open(&sc_path)?
-            }
+        let is_hf_dir = model_path.is_dir();
+        let (g, sc) = if is_hf_dir {
+            let (g, sc) = cuda::qwen35_hf::open_or_build_hf_cache(&model_path, has("--bf16"))?;
+            (g, sc)
+        } else {
+            let g = gguf::Gguf::open(&model_path)?;
+            let sc_path = model_path.with_extension("qsc");
+            let sc = match sidecar::Sidecar::open(&sc_path) {
+                Ok(s) if !s.needs_rebuild(&g) => s,
+                _ => {
+                    println!("building sidecar {} ...", sc_path.display());
+                    let ts = Instant::now();
+                    let h = sidecar::build(&g, &sc_path, 4096)?;
+                    println!("built sidecar: {} tensors in {:.1}s", h.tensors.len(), ts.elapsed().as_secs_f64());
+                    sidecar::Sidecar::open(&sc_path)?
+                }
+            };
+            (g, sc)
         };
-        let tok = tokenizer::Tokenizer::from_gguf(&g)?;
+        let tok = if is_hf_dir {
+            tokenizer::Tokenizer::from_hf_dir(&model_path)?
+        } else {
+            tokenizer::Tokenizer::from_gguf(&g)?
+        };
         let mut eng = cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, n_draft, tp_size, devices_spec.as_deref())?;
         if let Some(ref dp) = dflash_path {
             if !verify_dflash {

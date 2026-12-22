@@ -50,6 +50,8 @@ pub mod qsc_cuda;
 #[cfg(feature = "cuda")]
 pub mod qwen35;
 #[cfg(feature = "cuda")]
+pub mod qwen35_hf;
+#[cfg(feature = "cuda")]
 pub mod qwen4;
 #[cfg(feature = "cuda")]
 pub mod qwen4_dflash2;
