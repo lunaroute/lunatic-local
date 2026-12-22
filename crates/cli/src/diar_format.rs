@@ -648,7 +648,8 @@ mod tests {
 
     #[test]
     fn undiarised_verbose_json_unchanged() {
-        // Captured from `format_response` before the diarised formatters existed.
+        // Captured from `format_response` before the diarised formatters existed; keys in
+        // insertion order (serde_json `preserve_order`).
         let tm = CohereTiming {
             audio_s: 2.0,
             mel_ms: 1.0,
@@ -663,7 +664,7 @@ mod tests {
         assert_eq!(ct, "application/json");
         assert_eq!(
             s,
-            r#"{"duration":2.0,"language":"en","segments":[{"end":2.0,"id":0,"start":0.0,"text":"hello world"}],"task":"transcribe","text":"hello world","timestamps_exact":false,"usage":{"audio_s":2.0,"dec_ms":10.0,"elapsed_ms":31.0,"enc_ms":20.0,"mel_ms":1.0,"rtfx":64.5,"tokens":4},"words":[{"end":1.0,"start":0.0,"word":"hello"},{"end":2.0,"start":1.0,"word":"world"}]}"#
+            r#"{"task":"transcribe","language":"en","duration":2.0,"text":"hello world","words":[{"word":"hello","start":0.0,"end":1.0},{"word":"world","start":1.0,"end":2.0}],"timestamps_exact":false,"segments":[{"id":0,"start":0.0,"end":2.0,"text":"hello world"}],"usage":{"audio_s":2.0,"elapsed_ms":31.0,"rtfx":64.5,"mel_ms":1.0,"enc_ms":20.0,"dec_ms":10.0,"tokens":4}}"#
         );
     }
 }
