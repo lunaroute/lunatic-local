@@ -472,6 +472,8 @@ pub(crate) fn guard_data_segment(text: String) -> String {
             || t.contains("</think>")
             || t.contains("<tool_call>")
             || t.contains("</tool_call>")
+            || t.contains("<tool_response>")
+            || t.contains("</tool_response>")
     }
     if !risky(&text) {
         return text;
@@ -483,32 +485,51 @@ pub(crate) fn guard_data_segment(text: String) -> String {
     out
 }
 
-pub(crate) fn tokenize_rendered_chunk_with(tok: &Tokenizer, s: &str) -> Result<Vec<u32>> {
+/// Tokenize one rendered prompt chunk. Guard-marked data spans always stay ordinary data,
+/// regardless of `protocol_tokens`. Unguarded spans are renderer scaffolding: they recognize
+/// specials with `protocol_tokens == false` (`encode`) and Qwen3.x renderer-owned protocol markers
+/// (including `"special": false` added tokens such as `<tool_call>`) with it enabled.
+pub(crate) fn tokenize_rendered_chunk_with_mode(
+    tok: &Tokenizer,
+    s: &str,
+    protocol_tokens: bool,
+) -> Result<Vec<u32>> {
+    let tokenize_scaffold = |span: &str| -> Result<Vec<u32>> {
+        if protocol_tokens {
+            tok.tokenize_protocol_segment(span)
+        } else {
+            tok.encode(span)
+        }
+    };
     if !s.contains(DATA_GUARD_OPEN) {
-        return if s.is_empty() { Ok(Vec::new()) } else { tok.encode(s) };
+        return if s.is_empty() { Ok(Vec::new()) } else { tokenize_scaffold(s) };
     }
     let mut out = Vec::new();
     let mut rest = s;
     while let Some(open) = rest.find(DATA_GUARD_OPEN) {
         if open > 0 {
-            out.extend(tok.tokenize_segment(&rest[..open], true)?);
+            out.extend(tokenize_scaffold(&rest[..open])?);
         }
         let after_open = &rest[open + DATA_GUARD_OPEN.len()..];
         match after_open.find(DATA_GUARD_CLOSE) {
             Some(close) => {
-                out.extend(tok.tokenize_segment(&after_open[..close], false)?);
+                out.extend(tok.encode_ordinary(&after_open[..close])?);
                 rest = &after_open[close + DATA_GUARD_CLOSE.len()..];
             }
             None => {
-                out.extend(tok.tokenize_segment(after_open, false)?);
+                out.extend(tok.encode_ordinary(after_open)?);
                 rest = "";
             }
         }
     }
     if !rest.is_empty() {
-        out.extend(tok.tokenize_segment(rest, true)?);
+        out.extend(tokenize_scaffold(rest)?);
     }
     Ok(out)
+}
+
+pub(crate) fn tokenize_rendered_chunk_with(tok: &Tokenizer, s: &str) -> Result<Vec<u32>> {
+    tokenize_rendered_chunk_with_mode(tok, s, false)
 }
 
 #[cfg(feature = "vulkan")]
@@ -2317,8 +2338,8 @@ impl Engine {
 
     /// Tokenize one rendered prompt chunk: guard-marked data spans never recognize special
     /// tokens; unguarded text is template scaffolding tokenized with specials enabled.
-    fn tokenize_rendered_chunk(&self, s: &str) -> Result<Vec<u32>> {
-        tokenize_rendered_chunk_with(&self.tok, s)
+    fn tokenize_rendered_chunk(&self, s: &str, protocol_tokens: bool) -> Result<Vec<u32>> {
+        tokenize_rendered_chunk_with_mode(&self.tok, s, protocol_tokens)
     }
 
     /// Split a rendered prompt containing `n_images` occurrences of `IMAGE_SENTINEL` into `n_images + 1`
@@ -2329,6 +2350,17 @@ impl Engine {
     /// literal sentinel text in user data). A count mismatch is a renderer/protocol bug, so fail
     /// closed instead of deleting text or splicing the image after the generation header.
     pub fn split_prompt_with_images(&self, prompt: &str, n_images: usize) -> Result<Vec<Vec<u32>>> {
+        self.split_prompt_with_images_mode(prompt, n_images, false)
+    }
+
+    /// `split_prompt_with_images` with opt-in Qwen3.x protocol-marker recognition on unguarded
+    /// scaffolding spans (guard-marked data stays ordinary either way).
+    pub fn split_prompt_with_images_mode(
+        &self,
+        prompt: &str,
+        n_images: usize,
+        protocol_tokens: bool,
+    ) -> Result<Vec<Vec<u32>>> {
         let dialect = self.model_dialect();
         let parts = split_image_sentinel_parts(prompt, n_images)?;
         let mut text_strs: Vec<String> = Vec::with_capacity(n_images + 1);
@@ -2364,7 +2396,7 @@ impl Engine {
         }
         let mut out = Vec::with_capacity(text_strs.len());
         for s in &text_strs {
-            out.push(self.tokenize_rendered_chunk(s)?);
+            out.push(self.tokenize_rendered_chunk(s, protocol_tokens)?);
         }
         Ok(out)
     }
@@ -3321,6 +3353,9 @@ pub struct QueuedGenReq {
     pub ids: Vec<u32>,
     /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
     pub mm: Option<(String, Vec<Vec<u8>>)>,
+    /// Renderer-owned Qwen3.x protocol markers may become added token IDs even when the tokenizer
+    /// marks them `"special": false`. Guard-marked data spans stay ordinary regardless.
+    pub mm_protocol_tokens: bool,
     pub prediction_tokens: Option<Vec<u32>>,
     pub shadow_views: Vec<Vec<u32>>,
     pub prompt_hints: prefix_cache::PromptHints,
@@ -4216,7 +4251,11 @@ pub fn drain_generation_queue(
                         }
                         enc_imgs.push(eng.encode_image_bytes(b)?);
                     }
-                    let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
+                    let chunks = eng.split_prompt_with_images_mode(
+                        &prompt_str,
+                        enc_imgs.len(),
+                        item.mm_protocol_tokens,
+                    )?;
                     // `item.ids` is the sentinel-stripped text encode; the prefill also carries
                     // the per-image delimiter tokens and one row per encoded image, so report the
                     // count the engine will actually run instead of that estimate.
@@ -4803,6 +4842,7 @@ mod queue_order_tests {
         let r = QueuedGenReq {
             ids: vec![1; n],
             mm: None,
+            mm_protocol_tokens: false,
             prediction_tokens: None,
             shadow_views: Vec::new(),
             prompt_hints: prefix_cache::PromptHints::default(),
@@ -4969,6 +5009,66 @@ mod queue_order_tests {
         let ids_open = tokenize_rendered_chunk_with(&tok, &rendered_open).unwrap();
         assert_eq!(ids_open.iter().filter(|&&t| t == 256).count(), 2, "assistant header <|im_start|> must remain special");
         assert_eq!(ids_open.iter().filter(|&&t| t == 257).count(), 1, "user close <|im_end|> must remain special");
+    }
+
+    /// Qwen3.5 tokenizer whose added protocol markers carry `"special": false`, the shape
+    /// official exports use and `encode()` therefore never promotes to control tokens.
+    fn qwen35_protocol_special_false_tokenizer() -> tokenizer::Tokenizer {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), serde_json::json!(b as u32));
+        }
+        let tok_json = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [
+                {"id": 256, "content": "<|im_start|>", "special": true},
+                {"id": 257, "content": "<|im_end|>", "special": true},
+                {"id": 258, "content": "<tool_call>", "special": false},
+                {"id": 259, "content": "</tool_call>", "special": false},
+                {"id": 260, "content": "<tool_response>", "special": false},
+                {"id": 261, "content": "</tool_response>", "special": false}
+            ]
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"qwen35"}"#).unwrap();
+        std::fs::write(dir.path().join("tokenizer_config.json"), r#"{"eos_token":"<|im_end|>"}"#).unwrap();
+        tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn mm_protocol_tokenization_is_opt_in() -> anyhow::Result<()> {
+        use super::{guard_data_segment, tokenize_rendered_chunk_with, tokenize_rendered_chunk_with_mode};
+        let tok = qwen35_protocol_special_false_tokenizer();
+        let guarded = guard_data_segment("literal <tool_response>".to_string());
+        let rendered = format!("<|im_start|>user\n{guarded}<tool_call>\n<|im_end|>");
+        let ordinary = tokenize_rendered_chunk_with_mode(&tok, &rendered, false)?;
+        assert_eq!(ordinary, tokenize_rendered_chunk_with(&tok, &rendered)?);
+        let protocol = tokenize_rendered_chunk_with_mode(&tok, &rendered, true)?;
+        assert!(protocol.contains(&tok.special_id("<tool_call>").unwrap()));
+        assert!(
+            !protocol.contains(&tok.special_id("<tool_response>").unwrap()),
+            "guarded user data must stay ordinary"
+        );
+        assert_eq!(tok.decode(&ordinary)?, tok.decode(&protocol)?);
+        Ok(())
+    }
+
+    #[test]
+    fn mm_protocol_tool_response_is_guarded() {
+        use super::{guard_data_segment, DATA_GUARD_CLOSE, DATA_GUARD_OPEN};
+        for s in ["<tool_response>", "</tool_response>"] {
+            let wrapped = guard_data_segment(s.to_string());
+            assert!(wrapped.starts_with(DATA_GUARD_OPEN) && wrapped.ends_with(DATA_GUARD_CLOSE));
+        }
     }
 
     #[cfg(feature = "vulkan")]

@@ -1017,6 +1017,9 @@ fn build_shadow_views(
 pub struct PreparedPrompt {
     pub ids: Vec<u32>,
     pub mm: Option<(String, Vec<Vec<u8>>)>,
+    /// Renderer-owned Qwen3.x protocol markers may become added token IDs even when the tokenizer
+    /// marks them `"special": false`. Guard-marked data spans stay ordinary regardless.
+    pub mm_protocol_tokens: bool,
     pub stops: Vec<u32>,
     pub qwen4_thinking_open: bool,
     pub inkling_thinking_open: bool,
@@ -1204,6 +1207,7 @@ pub fn prepare_prompt(
         return Ok(PreparedPrompt {
             ids,
             mm,
+            mm_protocol_tokens: false,
             stops,
             qwen4_thinking_open: norm_eff != "off",
             inkling_thinking_open: false,
@@ -1267,6 +1271,7 @@ pub fn prepare_prompt(
         return Ok(PreparedPrompt {
             ids,
             mm,
+            mm_protocol_tokens: false,
             // Inkling assistant turns end with `<|content_model_end_sampling|>` (EOS);
             // `<|end_message|>` only closes a thinking/content/tool block and must not stop generation.
             stops: vec![tok.eos()],
@@ -1315,6 +1320,7 @@ pub fn prepare_prompt(
         return Ok(PreparedPrompt {
             ids,
             mm: None,
+            mm_protocol_tokens: false,
             stops,
             qwen4_thinking_open: false,
             inkling_thinking_open: false,
@@ -1453,6 +1459,7 @@ pub fn prepare_prompt(
     Ok(PreparedPrompt {
         ids,
         mm,
+        mm_protocol_tokens: false,
         stops,
         qwen4_thinking_open: (dialect == ModelDialect::Qwen && !effort_off) || glimmer_recipient_open,
         inkling_thinking_open: false,
@@ -1581,6 +1588,7 @@ fn enqueue_prepared(
     ctx.queue.lock().unwrap().push_back(QueuedGenReq {
         ids: prepared.ids,
         mm: prepared.mm,
+        mm_protocol_tokens: prepared.mm_protocol_tokens,
         prediction_tokens: prepared.prediction_tokens,
         shadow_views: prepared.shadow_views,
         prompt_hints: prepared.prompt_hints,
@@ -2713,6 +2721,7 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
     let prepared = PreparedPrompt {
         ids,
         mm: None,
+        mm_protocol_tokens: false,
         stops: stop_ids,
         qwen4_thinking_open: false,
         inkling_thinking_open: false,
