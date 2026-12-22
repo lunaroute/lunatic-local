@@ -9899,17 +9899,16 @@ impl Qwen4Cuda {
             }
 
             let td = std::time::Instant::now();
-            let anc_ptr = self.weights.embed_w.ptr() + (next_tok as u64) * (e as u64) * 2;
+            let emb_base = self.weights.embed_w.ptr();
             let head_wo = &self.weights.head.as_ref().context("missing head")?.w_output;
             let df_state = self.dflash.as_mut().unwrap();
             let w_out = df_state.dflash_w_out.as_ref().unwrap_or(head_wo);
-            let prop = df_state.dflash.as_mut().unwrap().propose_block(
+            let prop = df_state.dflash.as_mut().unwrap().propose_block_table_emb(
                 &self.kernels,
                 &self.stream,
-                None,
                 w_out,
                 next_tok,
-                Some((anc_ptr, true)),
+                (emb_base, true),
                 pos,
                 block_len,
             )?;

@@ -2678,4 +2678,156 @@ fn qwen4_fused_hc_up_mix_q6k_and_m16_match_unfused_reference() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn dflash_device_round_args_and_graphed_propose_match_ungraphed() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+    let h = 256usize;
+    let bs = 4usize;
+    let n_toks = 8usize;
+    let emb_bf16: Vec<u16> = (0..n_toks * h)
+        .map(|i| bf16::from_f32((((i * 37 + 11) % 257) as f32 - 128.0) * 0.03).to_bits())
+        .collect();
+    let mask_f32: Vec<f32> = (0..h).map(|i| ((i as f32) * 0.05).cos() * 0.7).collect();
+    let d_emb = DeviceBuffer::alloc(&ctx, emb_bf16.len() * 2)?;
+    d_emb.write(0, bytemuck::cast_slice(&emb_bf16))?;
+    let d_mask = DeviceBuffer::alloc(&ctx, h * 4)?;
+    d_mask.write(0, bytemuck::cast_slice(&mask_f32))?;
+    let d_h_ref = DeviceBuffer::alloc(&ctx, bs * h * 4)?;
+    let d_h_grp = DeviceBuffer::alloc(&ctx, bs * h * 4)?;
+    let d_ra = DeviceBuffer::alloc(&ctx, 16)?;
+
+    let nh = 2usize;
+    let nkv = 1usize;
+    let hd = 128usize;
+    let q_init: Vec<f32> = (0..bs * nh * hd).map(|i| ((i as f32) * 0.07).sin()).collect();
+    let k_init: Vec<f32> = (0..bs * nkv * hd).map(|i| ((i as f32) * 0.09).cos()).collect();
+    let v_init: Vec<f32> = (0..bs * nkv * hd).map(|i| ((i as f32) * 0.03).sin() * 0.5).collect();
+    let nw: Vec<f32> = (0..hd).map(|i| 0.8 + 0.2 * ((i as f32) * 0.1).cos().abs()).collect();
+    let d_q_ref = DeviceBuffer::alloc(&ctx, q_init.len() * 4)?;
+    let d_q_grp = DeviceBuffer::alloc(&ctx, q_init.len() * 4)?;
+    let d_k = DeviceBuffer::alloc(&ctx, k_init.len() * 4)?;
+    let d_v = DeviceBuffer::alloc(&ctx, v_init.len() * 4)?;
+    let d_nw = DeviceBuffer::alloc(&ctx, hd * 4)?;
+    let d_kvn_ref = DeviceBuffer::alloc(&ctx, 2 * bs * nkv * hd * 2)?;
+    let d_kvn_grp = DeviceBuffer::alloc(&ctx, 2 * bs * nkv * hd * 2)?;
+    d_k.write(0, bytemuck::cast_slice(&k_init))?;
+    d_v.write(0, bytemuck::cast_slice(&v_init))?;
+    d_nw.write(0, bytemuck::cast_slice(&nw))?;
+
+    let ra_ptr = d_ra.ptr();
+    let launch_indirect = |s: &Stream| -> Result<()> {
+        let mut init = cuda::params::AsrOpArgs {
+            b0: d_emb.ptr(),
+            b1: d_mask.ptr(),
+            b2: d_h_grp.ptr(),
+            b3: ra_ptr,
+            a0: h as u32,
+            a1: 1u32 | 2u32,
+            ..Default::default()
+        };
+        let mut qp = cuda::params::AsrOpArgs {
+            b0: d_q_grp.ptr(),
+            b1: d_k.ptr(),
+            b2: d_v.ptr(),
+            b3: d_nw.ptr(),
+            b4: d_nw.ptr(),
+            b5: d_kvn_grp.ptr(),
+            b6: d_kvn_grp.ptr() + (bs * nkv * hd * 2) as u64,
+            a0: (nh as u32) | ((nkv as u32) << 16),
+            a1: (hd as u32) | (64u32 << 16),
+            a2: 0,
+            a4: ra_ptr as u32,
+            a5: (ra_ptr >> 32) as u32,
+            f0: 1e-6,
+            f1: 10000.0,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch(
+                "df_init_block_f32",
+                &LaunchConfig::new([(h as u32).div_ceil(256), bs as u32, 1], [256, 1, 1], s),
+                &mut init,
+            )?;
+            kernels.launch(
+                "df_attn_qk_prep_f16",
+                &LaunchConfig::new([(nh + nkv) as u32, bs as u32, 1], [128, 1, 1], s),
+                &mut qp,
+            )?;
+        }
+        Ok(())
+    };
+
+    // Warm & capture CUDA Graph
+    d_ra.write(0, bytemuck::cast_slice(&[1u32, 4u32]))?;
+    d_q_grp.write(0, bytemuck::cast_slice(&q_init))?;
+    launch_indirect(&stream)?;
+    stream.synchronize()?;
+    let cap = cuda::runtime::Graph::begin_capture_relaxed(&stream)?;
+    launch_indirect(&stream)?;
+    let graph = cap.end()?;
+    let ge = graph.instantiate(0)?;
+
+    for &(tok, pos0) in &[(3u32, 17u32), (5u32, 29u32)] {
+        d_q_ref.write(0, bytemuck::cast_slice(&q_init))?;
+        d_q_grp.write(0, bytemuck::cast_slice(&q_init))?;
+        d_k.write(0, bytemuck::cast_slice(&k_init))?;
+        d_ra.write_async(0, bytemuck::cast_slice(&[tok, pos0]), &stream)?;
+        ge.launch(&stream)?;
+
+        d_k.write_async(0, bytemuck::cast_slice(&k_init), &stream)?;
+        let mut init_ref = cuda::params::AsrOpArgs {
+            b0: d_emb.ptr() + (tok as usize * h * 2) as u64,
+            b1: d_mask.ptr(),
+            b2: d_h_ref.ptr(),
+            a0: h as u32,
+            a1: 1u32,
+            ..Default::default()
+        };
+        let mut qp_ref = cuda::params::AsrOpArgs {
+            b0: d_q_ref.ptr(),
+            b1: d_k.ptr(),
+            b2: d_v.ptr(),
+            b3: d_nw.ptr(),
+            b4: d_nw.ptr(),
+            b5: d_kvn_ref.ptr(),
+            b6: d_kvn_ref.ptr() + (bs * nkv * hd * 2) as u64,
+            a0: (nh as u32) | ((nkv as u32) << 16),
+            a1: (hd as u32) | (64u32 << 16),
+            a2: pos0,
+            f0: 1e-6,
+            f1: 10000.0,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch(
+                "df_init_block_f32",
+                &LaunchConfig::new([(h as u32).div_ceil(256), bs as u32, 1], [256, 1, 1], &stream),
+                &mut init_ref,
+            )?;
+            kernels.launch(
+                "df_attn_qk_prep_f16",
+                &LaunchConfig::new([(nh + nkv) as u32, bs as u32, 1], [128, 1, 1], &stream),
+                &mut qp_ref,
+            )?;
+        }
+        stream.synchronize()?;
+
+        let mut h_r = vec![0.0f32; bs * h];
+        let mut h_g = vec![0.0f32; bs * h];
+        d_h_ref.read(0, bytemuck::cast_slice_mut(&mut h_r))?;
+        d_h_grp.read(0, bytemuck::cast_slice_mut(&mut h_g))?;
+        assert_eq!(h_r, h_g, "df_init_block_f32 indirect graph mismatch for tok={tok}");
+
+        let mut q_r = vec![0.0f32; q_init.len()];
+        let mut q_g = vec![0.0f32; q_init.len()];
+        d_q_ref.read(0, bytemuck::cast_slice_mut(&mut q_r))?;
+        d_q_grp.read(0, bytemuck::cast_slice_mut(&mut q_g))?;
+        assert_eq!(q_r, q_g, "df_attn_qk_prep_f16 indirect graph mismatch for pos0={pos0}");
+    }
+    Ok(())
+}
+
+
 

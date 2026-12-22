@@ -388,6 +388,10 @@ pub struct DFlashCuda {
 
     // Split-K partial scratch for M<=16 Q4_K draft GEMMs
     d_gemm_partials: DeviceBuffer,
+    // Device `[anchor_tok, pos0]` (`2 x u32`) + captured CUDA Graphs per `(bs, embed_ptr, is_bf16, lm_ptr)`
+    d_round_args: DeviceBuffer,
+    propose_warmed_mask: u32,
+    propose_graphs: std::collections::HashMap<(usize, u64, bool, u64), crate::runtime::GraphExec>,
     // Track committed KV length
     pub committed_len: usize,
     // Keep sidecar alive if we built/opened it internally (optional)
@@ -929,6 +933,9 @@ impl DFlashCuda {
             d_t2_pi: a(bs * TOPK_CHUNKS * 2 * 4)?,
             d_t2_out: a(4 * bs * 4)?,
             d_gemm_partials: DeviceBuffer::alloc(ctx, 8 << 20)?,
+            d_round_args: a(16)?,
+            propose_warmed_mask: 0,
+            propose_graphs: std::collections::HashMap::new(),
             committed_len: 0,
             _draft_sc: None,
         };
@@ -1366,6 +1373,84 @@ impl DFlashCuda {
         )
     }
 
+    /// CUDA-Graph-captured parallel DFlash / DFlash 2 proposal pass using a fixed device embedding
+    /// table base pointer `(embed_base_ptr, is_bf16)` and 8-byte device `d_round_args` `[anchor_tok, pos0]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_block_table_emb(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_lm_head: &QscLinear,
+        anchor_tok: u32,
+        embed_table_gpu: (u64, bool),
+        pos0: usize,
+        block_len: usize,
+    ) -> Result<DFlashProposal> {
+        let bs = block_len.clamp(2, self.cfg.block_size);
+        let steps = bs - 1;
+        self.ensure_shortlist_tokens_async(kernels, stream, target_lm_head, &[anchor_tok])?;
+        let ra = [anchor_tok, pos0 as u32];
+        self.d_round_args.write_async(0, bytemuck::cast_slice(&ra), stream)?;
+        let anc_flags = u32::from(embed_table_gpu.1) | 2u32;
+        let lm_codes_ptr = match &self.shortlist {
+            Some(sl) => sl.lm.codes.ptr(),
+            None => target_lm_head.codes.ptr(),
+        };
+        let key = (bs, embed_table_gpu.0, embed_table_gpu.1, lm_codes_ptr);
+        let use_graph = !crate::runner::env_flag("DFLASH_NO_GRAPH") && bs < 32;
+        if use_graph {
+            let bit = 1u32 << bs;
+            let warmed = (self.propose_warmed_mask & bit) != 0;
+            let ra_ptr = self.d_round_args.ptr();
+            if let Some(ge) = self.propose_graphs.get(&key) {
+                ge.launch(stream)?;
+            } else if !warmed {
+                self.launch_propose_body(
+                    kernels,
+                    stream,
+                    target_lm_head,
+                    anchor_tok,
+                    embed_table_gpu.0,
+                    anc_flags,
+                    pos0,
+                    bs,
+                    false,
+                    ra_ptr,
+                )?;
+                self.propose_warmed_mask |= bit;
+            } else if let Some(ge) = crate::runner::try_capture_graph(stream, || {
+                self.launch_propose_body(
+                    kernels,
+                    stream,
+                    target_lm_head,
+                    anchor_tok,
+                    embed_table_gpu.0,
+                    anc_flags,
+                    pos0,
+                    bs,
+                    false,
+                    ra_ptr,
+                )
+            })? {
+                self.propose_graphs.insert(key, ge);
+            }
+        } else {
+            self.launch_propose_body(
+                kernels,
+                stream,
+                target_lm_head,
+                anchor_tok,
+                embed_table_gpu.0,
+                anc_flags,
+                pos0,
+                bs,
+                false,
+                self.d_round_args.ptr(),
+            )?;
+        }
+        self.read_proposal_host(stream, bs, steps, None)
+    }
+
     /// With `parents`, return nodes in parent-before-child order. Row zero
     /// is the anchor; the caller verifies the tree rather than using p1/p2.
     #[allow(clippy::too_many_arguments)]
@@ -1385,14 +1470,6 @@ impl DFlashCuda {
         ensure!(parents.is_none() || (bs <= 16 && self.selector.is_some()), "invalid tree geometry");
         let steps = bs - 1;
         let h = self.cfg.n_embd;
-        let ff = self.cfg.n_ff;
-        let nh = self.cfg.n_head;
-        let nkv = self.cfg.n_head_kv;
-        let hd = self.cfg.head_dim;
-        let kv_dim = nkv * hd;
-        let norm_tpb: u32 = if h >= 4096 { 1024 } else if h >= 1024 { 512 } else { 256 };
-        let scale = 1.0f32 / (hd as f32).sqrt();
-        let conv_chunks = (h as u32).div_ceil(256);
 
         // 0. Ensure anchor token is in dynamic shortlist if shortlisted
         self.ensure_shortlist_tokens_async(kernels, stream, target_lm_head, &[anchor_tok])?;
@@ -1406,12 +1483,55 @@ impl DFlashCuda {
             self.d_anchor_emb.write_async(0, bytemuck::cast_slice(&row), stream)?;
             (self.d_anchor_emb.ptr(), false)
         };
+        self.launch_propose_body(
+            kernels,
+            stream,
+            target_lm_head,
+            anchor_tok,
+            anc_ptr,
+            u32::from(anc_is_bf16),
+            pos0,
+            bs,
+            parents.is_some(),
+            0,
+        )?;
+        self.read_proposal_host(stream, bs, steps, parents)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_propose_body(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_lm_head: &QscLinear,
+        anchor_tok: u32,
+        anc_ptr: u64,
+        anc_flags: u32,
+        pos0: usize,
+        bs: usize,
+        is_tree: bool,
+        round_args_ptr: u64,
+    ) -> Result<()> {
+        let steps = bs - 1;
+        let h = self.cfg.n_embd;
+        let ff = self.cfg.n_ff;
+        let nh = self.cfg.n_head;
+        let nkv = self.cfg.n_head_kv;
+        let hd = self.cfg.head_dim;
+        let kv_dim = nkv * hd;
+        let norm_tpb: u32 = if h >= 4096 { 1024 } else if h >= 1024 { 512 } else { 256 };
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let conv_chunks = (h as u32).div_ceil(256);
+        let ra_lo = round_args_ptr as u32;
+        let ra_hi = (round_args_ptr >> 32) as u32;
+
         let mut init = AsrOpArgs {
             b0: anc_ptr,
             b1: self.d_mask_emb.ptr(),
             b2: self.d_h.ptr(),
+            b3: round_args_ptr,
             a0: h as u32,
-            a1: u32::from(anc_is_bf16),
+            a1: anc_flags,
             ..Default::default()
         };
         unsafe {
@@ -1503,6 +1623,8 @@ impl DFlashCuda {
                 a0: (nh as u32) | ((nkv as u32) << 16),
                 a1: (hd as u32) | ((self.cfg.rope_dim as u32) << 16),
                 a2: pos0 as u32,
+                a4: ra_lo,
+                a5: ra_hi,
                 f0: self.cfg.rms_eps,
                 f1: self.cfg.rope_base,
                 ..Default::default()
@@ -1520,8 +1642,9 @@ impl DFlashCuda {
                 a2: lyr.ring_cap as u32,
                 a3: (bs as u32) | (u32::from(lyr.causal) << 16),
                 a4: lyr.swa_win as u32,
+                a5: ra_lo,
                 f0: scale,
-                ..Default::default()
+                f1: f32::from_bits(ra_hi),
             };
             unsafe {
                 kernels.launch(
@@ -1771,6 +1894,8 @@ impl DFlashCuda {
                 a1: steps as u32,
                 a2: k as u32,
                 a3: self.cfg.selector_rank as u32,
+                a4: ra_lo,
+                a5: ra_hi,
                 f0: self.tree_inv_temp.unwrap_or(1.0),
                 ..Default::default()
             };
@@ -1786,27 +1911,12 @@ impl DFlashCuda {
                     &mut tk2,
                 )?;
                 kernels.launch(
-                    if parents.is_some() { "df_selector_tree" } else { "df_selector_walk" },
+                    if is_tree { "df_selector_tree" } else { "df_selector_walk" },
                     &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream),
                     &mut walk,
                 )?;
             }
-            stream.synchronize()?;
-            let mut out_i32 = vec![0i32; steps + 1];
-            let mut out_p1 = vec![0.0f32; steps];
-            sel.d_out_toks.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
-            if let Some(parents) = parents {
-                sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut parents[1..bs]))?;
-            } else {
-                sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut out_p1))?;
-            }
-            let tokens: Vec<u32> = out_i32[1..].iter().map(|&x| x as u32).collect();
-            return Ok(DFlashProposal {
-                top2: tokens.clone(),
-                p2: vec![0.0; steps],
-                tokens,
-                p1: out_p1,
-            });
+            return Ok(());
         }
 
         // 4b. DFlash v1 path: parallel Top-2 + exact softmax `(top1, p1, top2, p2)`!
@@ -1840,7 +1950,34 @@ impl DFlashCuda {
                 &mut t2_2,
             )?;
         }
+        Ok(())
+    }
+
+    fn read_proposal_host(
+        &self,
+        stream: &Stream,
+        bs: usize,
+        steps: usize,
+        parents: Option<&mut [u32; 16]>,
+    ) -> Result<DFlashProposal> {
         stream.synchronize()?;
+        if let Some(sel) = &self.selector {
+            let mut out_i32 = vec![0i32; steps + 1];
+            let mut out_p1 = vec![0.0f32; steps];
+            sel.d_out_toks.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+            if let Some(parents) = parents {
+                sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut parents[1..bs]))?;
+            } else {
+                sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut out_p1))?;
+            }
+            let tokens: Vec<u32> = out_i32[1..].iter().map(|&x| x as u32).collect();
+            return Ok(DFlashProposal {
+                top2: tokens.clone(),
+                p2: vec![0.0; steps],
+                tokens,
+                p1: out_p1,
+            });
+        }
         let mut raw = vec![0u32; 4 * steps];
         self.d_t2_out.read(0, bytemuck::cast_slice_mut(&mut raw))?;
         let tokens = raw[0..steps].to_vec();
