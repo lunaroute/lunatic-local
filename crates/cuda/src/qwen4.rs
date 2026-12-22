@@ -9224,7 +9224,7 @@ impl Qwen4Cuda {
         start_out_idx: usize,
     ) -> Result<Vec<u32>> {
         ensure!((1..=16).contains(&m), "sample_logits_rows_gpu m={m} out of 1..=16");
-        let row = [cfg.temp, cfg.top_p, cfg.min_p, cfg.top_k as f32];
+        let row = [cfg.temp, cfg.top_p, cfg.min_p, crate::host::clamp_gpu_sample_top_k_f32(cfg.top_k)];
         let mut params = [[0.0f32; 4]; 16];
         let mut seeds = [0u64; 16];
         for j in 0..m {

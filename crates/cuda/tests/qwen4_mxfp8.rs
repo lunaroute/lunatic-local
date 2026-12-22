@@ -244,7 +244,11 @@ fn qwen4_mxfp8_routes_after_w2() -> Result<()> {
 fn qwen4_shexp_overlap_policy_and_persistent_mxfp8_e2e_parity() -> Result<()> {
     // 1. Overlap policy: persistent MXFP8 always disables aux stream (co-resident grid-sync),
     //    2-queue integrated GB10 defaults aux stream off unless forced on, discrete defaults on unless forced off.
-    use cuda::qwen4_runner::should_overlap_shexp_aux;
+    use cuda::qwen4_runner::{should_overlap_shexp_aux, should_run_persistent_mxfp8};
+    assert!(!should_run_persistent_mxfp8(true, true, 8, 8, 256, 512, 144, false)); // opt-in off by default (discrete & integrated)
+    assert!(should_run_persistent_mxfp8(true, true, 8, 8, 256, 512, 144, true));   // opt-in on
+    assert!(!should_run_persistent_mxfp8(true, true, 16, 10, 256, 512, 144, true)); // m * top_k = 160 > 128 s_beid cap
+    assert!(!should_run_persistent_mxfp8(true, true, 8, 8, 512, 512, 144, true));  // n_experts > 256 s_off cap
     assert!(should_overlap_shexp_aux(false, 8, false, false, false, false));
     assert!(!should_overlap_shexp_aux(false, 32, false, false, false, false)); // m > 16
     assert!(!should_overlap_shexp_aux(false, 8, true, false, false, false));   // has_mxfp8_scratch

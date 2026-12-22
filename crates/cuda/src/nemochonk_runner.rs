@@ -2027,7 +2027,7 @@ impl NemoChonkCuda {
         let mut seeds = [0u64; MAX_SPEC_W];
         if let Some((cfg, seed)) = sample.filter(|(c, _)| c.temp > 0.0) {
             for r in 0..m {
-                params[r] = [cfg.temp, cfg.top_p, cfg.min_p, cfg.top_k as f32];
+                params[r] = [cfg.temp, cfg.top_p, cfg.min_p, crate::host::clamp_gpu_sample_top_k_f32(cfg.top_k)];
                 seeds[r] = inkling_sample_seed(seed, base_pos + r);
             }
         } else {

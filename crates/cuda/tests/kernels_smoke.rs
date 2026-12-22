@@ -1916,6 +1916,10 @@ fn rtxpro6000_96gib_policies() {
     let ple_20b_fp8 = 20 * GIB;
     assert!(!cuda::host::should_upload_device_ple(30 * GIB, ple_20b_fp8, 1, 1, cuda::host::device_ple_enabled(true, false, false)));
     assert!(cuda::host::should_upload_device_ple(80 * GIB, ple_20b_fp8, 1, 1, cuda::host::device_ple_enabled(true, false, false)));
+    assert_eq!(cuda::host::clamp_gpu_sample_top_k_f32(0), 0.0);
+    assert_eq!(cuda::host::clamp_gpu_sample_top_k_f32(20), 20.0);
+    assert_eq!(cuda::host::clamp_gpu_sample_top_k_f32(u32::MAX as usize), 16_777_216.0);
+    assert!((cuda::host::clamp_gpu_sample_top_k_f32(usize::MAX) + 0.5) < (i32::MAX as f32));
 
     // 80+ GiB GPUs (e.g. 96 GiB RTX PRO 6000) unlock chunk=4096 while keeping 48 GiB at 2048.
     assert_eq!(cuda::runtime::default_prefill_chunk(1, 96 * GIB), 4096);

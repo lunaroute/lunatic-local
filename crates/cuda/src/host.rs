@@ -200,6 +200,14 @@ pub fn inkling_sample_seed(base_seed: u64, out_idx: usize) -> u64 {
     base_seed.wrapping_add((out_idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
+/// Clamp `top_k` to `2^24` (`16_777_216`, exact in `f32` and strictly `< i32::MAX`) so
+/// `(int)(cfg[3] + 0.5f)` in `ink2_sample_rows_f32` never overflows signed 32-bit `int`
+/// while remaining above every model vocabulary (`<= 262_144`).
+#[inline]
+pub fn clamp_gpu_sample_top_k_f32(top_k: usize) -> f32 {
+    top_k.min(1usize << 24) as f32
+}
+
 pub fn max_burst_draft_tokens(emitted: usize, max_new: usize, pos: usize, ctx_cap: usize) -> usize {
     let tok_room = max_new.saturating_sub(emitted).saturating_sub(1);
     let ctx_room = ctx_cap.saturating_sub(pos.saturating_add(1));

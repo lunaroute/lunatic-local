@@ -36,7 +36,32 @@ fn sample_seed(seed: u64, position: usize) -> u64 {
 }
 
 fn sampling_row(cfg: &CudaSampleCfg) -> [f32; 4] {
-    [cfg.temp, cfg.top_p, cfg.min_p, cfg.top_k as f32]
+    [cfg.temp, cfg.top_p, cfg.min_p, crate::host::clamp_gpu_sample_top_k_f32(cfg.top_k)]
+}
+
+/// Returns `true` when single-launch persistent MXFP8 MoE (`ink2_mxfp8_mlp_persistent`) should run.
+/// Strictly opt-in via `Q4_MXFP8_PERSIST=1` (matching `INK_PERSIST_MOE`) so co-tenant CUDA contexts
+/// and single-GPU simulated `TP=2` tests never deadlock inside full-device `ink2_persistent_grid_sync`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn should_run_persistent_mxfp8(
+    is_mxfp8: bool,
+    use_m8: bool,
+    m: usize,
+    top_k: usize,
+    n_experts: usize,
+    inter: usize,
+    persist_ctas: u32,
+    force_on: bool,
+) -> bool {
+    force_on
+        && is_mxfp8
+        && use_m8
+        && m <= 16
+        && m.saturating_mul(top_k) <= 128
+        && n_experts <= 256
+        && inter.is_multiple_of(32)
+        && persist_ctas > 0
 }
 
 /// Returns `true` when Shared-Expert projections should overlap on `shexp_stream` concurrently
@@ -1302,18 +1327,16 @@ impl Qwen4Cuda {
         };
         let fused_prep = m <= 64;
         let use_m8 = fused_prep && repacked && !env_flag("Q4_NO_MOE_M8");
-        let want_persist_mxfp8 = match std::env::var("Q4_MXFP8_PERSIST").ok().as_deref() {
-            Some("1" | "true") => true,
-            Some("0" | "false") => false,
-            _ => !self.is_integrated,
-        };
-        let run_persist_mxfp8 = is_mxfp8
-            && use_m8
-            && m <= 16
-            && e <= 256
-            && inter.is_multiple_of(32)
-            && self.mxfp8_persist_ctas > 0
-            && want_persist_mxfp8;
+        let run_persist_mxfp8 = should_run_persistent_mxfp8(
+            is_mxfp8,
+            use_m8,
+            m,
+            top_k,
+            e,
+            inter,
+            self.mxfp8_persist_ctas,
+            env_flag("Q4_MXFP8_PERSIST"),
+        );
         let use_shexp_aux = should_overlap_shexp_aux(
             self.is_integrated,
             m,
