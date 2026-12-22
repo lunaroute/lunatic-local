@@ -121,6 +121,84 @@ fn builds_16k_aligned_moe_bundles_with_pinned_or_inline_params_and_preserves_eve
     }
 }
 
+fn fused_fixture(dir: &std::path::Path) -> gguf::Gguf {
+    let path = dir.join("fused.gguf");
+    make_gguf(&path, &[
+        ("blk.0.ffn_gate_up_exps.weight", &[256, 128, 4], 12, raw_quant_bytes(Canonical::Q4K, 256 * 128 * 4, 1)),
+        ("blk.0.ffn_down_exps.weight", &[64, 256, 4], 12, raw_quant_bytes(Canonical::Q4K, 64 * 256 * 4, 2)),
+    ]);
+    gguf::Gguf::open(&path).unwrap()
+}
+
+#[test]
+fn moe_layout_matches_build() -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let tmp = tempfile::tempdir()?;
+    let g = fused_fixture(tmp.path());
+    for (pinned, compact) in [(true, false), (false, false), (false, true)] {
+        let out = tmp.path().join(format!("{pinned}-{compact}.qsc"));
+        let opts = sidecar::MoeBundleOpts { pin_params: Some(pinned), direct_gguf: compact, ..Default::default() };
+        let plan = sidecar::plan_moe_streaming(&g, 4096, &opts)?;
+        assert!(!out.exists());
+        let mut hdr = sidecar::build_moe_streaming(&g, &out, 4096, opts)?;
+        assert_eq!(plan.file_bytes, out.metadata()?.len());
+        hdr.src_sha256 = [0; 32];
+        assert_eq!(plan.header.to_bytes(), hdr.to_bytes());
+        if !compact {
+            assert!(plan.peak_scratch_bytes >= 110592 + 4 * hdr.bundles[0].bundle_stride);
+        }
+        let sc = sidecar::Sidecar::inspect(&out)?;
+        #[cfg(target_os = "linux")]
+        if !compact {
+            use std::os::fd::AsRawFd;
+            let mut flags: libc::c_int = 0;
+            if unsafe { libc::ioctl(sc.file().as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } == 0 {
+                eprintln!("new bundled sidecar flags: {flags:#x}");
+            }
+        }
+        std::fs::rename(&out, out.with_extension("old"))?;
+        std::fs::write(&out, b"new!")?;
+        let mut magic = [0; 4];
+        sc.file().read_exact_at(&mut magic, 0)?;
+        assert_eq!(magic, hdr.to_bytes()[..4]);
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_build_keeps_previous_file() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let g = fused_fixture(tmp.path());
+    let out = tmp.path().join("existing.qsc");
+    std::fs::create_dir(&out)?; // force rename failure after all writes
+    std::fs::write(out.join("prior"), b"old")?;
+    assert!(sidecar::build_moe_streaming(&g, &out, 4096, Default::default()).is_err());
+    assert_eq!(std::fs::read(out.join("prior"))?, b"old");
+    assert_eq!(tmp.path().read_dir()?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn malformed_bundle_rejected() -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let tmp = tempfile::tempdir()?;
+    let g = fused_fixture(tmp.path());
+    let out = tmp.path().join("bad.qsc");
+    let hdr = sidecar::build_moe_streaming(&g, &out, 4096, Default::default())?;
+    for i in 0..3 {
+        let mut bad = hdr.clone();
+        let b = &mut bad.bundles[0];
+        match i {
+            0 => b.disk_order[0] = 1,
+            1 => b.bundle_stride = 0,
+            _ => b.sub_lens[0] -= 1,
+        }
+        std::fs::OpenOptions::new().write(true).open(&out)?.write_all_at(&bad.to_bytes(), 0)?;
+        assert!(sidecar::Sidecar::open(&out).is_err(), "case {i}");
+    }
+    Ok(())
+}
+
 #[test]
 fn supports_fused_gate_up_and_two_proj_nemotron_and_custom_disk_order() {
     let tmp = tempfile::tempdir().unwrap();

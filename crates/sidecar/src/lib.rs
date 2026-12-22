@@ -10,7 +10,7 @@ pub use header::{
     VERSION, VERSION_V2,
 };
 pub use read::{moe_sidecar_path, Sidecar};
-pub use write::{build, build_moe_streaming, MoeBundleOpts};
+pub use write::{build, build_moe_streaming, plan_moe_streaming, MoeBundleOpts, MoeLayout};
 
 /// Canonical id <-> enum, exposed so binary formats stay self-describing.
 pub fn canonical_id(c: quant::Canonical) -> u32 {
