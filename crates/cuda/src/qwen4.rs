@@ -1801,7 +1801,84 @@ struct Qwen4Weights {
     mtp: Option<DevMtp>,
 }
 
+/// Returns `true` when `head.w_output`'s `codes` stream has been permuted out of canonical
+/// row-major `.qsc` layout (`Q6KP` split-plane or `NVFP4` `16×64` MMA tile repack), requiring
+/// `DFlashCuda` dynamic shortlist row gathering (`df_gather_shortlist_rows`) to use an unpacked
+/// `dflash_w_out` copy. `Q8P` allocates a separate `q8p_hi4` buffer and leaves `codes` row-major.
+#[inline]
+pub fn dflash_needs_unpacked_lm_head(is_q6kp: bool, is_nvfp4_rep: bool) -> bool {
+    is_q6kp || is_nvfp4_rep
+}
+
+impl QscPair {
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        match self {
+            Self::Merged(w) => {
+                w.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+            Self::Split(a, b) => {
+                a.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                b.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DevBlock {
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        if let Some(ref mut ple) = self.ple {
+            ple.w_key.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            ple.w_val.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        self.w_hc_attn_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_hc_attn_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        match &mut self.mixer {
+            DevMixer::Gdn { w_qkvz, w_ba, w_out, .. } => {
+                w_qkvz.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_ba.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_out.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+            DevMixer::Qsa { w_q, w_kv, w_idx_q, w_idx_k, w_out, .. } => {
+                w_q.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_kv.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_idx_q.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_idx_k.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_out.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+        }
+        self.w_hc_ffn_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_hc_ffn_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_router.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_sh_gu.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_sh_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        Ok(())
+    }
+}
+
 impl Qwen4Weights {
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        if !kernels.sm.has_nvfp4_hw() {
+            return Ok(());
+        }
+        for blk in &mut self.blocks {
+            blk.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        if let Some(ref mut head) = self.head {
+            head.w_out_hc_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            head.w_out_hc_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            head.w_output.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.w_eh_proj.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            mtp.block.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            mtp.w_hc_head_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            mtp.w_hc_head_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            mtp.w_mtp_output.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load(
         ctx: &Context,
@@ -3718,16 +3795,28 @@ impl Qwen4Cuda {
         per_rank_host_budget: usize,
     ) -> Result<Self> {
         if let Some(ref mut head) = weights.head {
-            let _ = head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
+            if !head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)? {
+                let _ = head.w_output.enable_q8p_screen(&ctx, &kernels, &stream)?;
+            }
         }
         if let Some(ref mut mtp) = weights.mtp {
-            let _ = mtp.w_mtp_output.enable_q4kp_screen(&ctx, &kernels, &stream)?;
+            if !mtp.w_mtp_output.enable_q4kp_screen(&ctx, &kernels, &stream)?
+                && !mtp.w_mtp_output.enable_q6kp_screen(&ctx, &kernels, &stream)?
+            {
+                let _ = mtp.w_mtp_output.enable_q8p_screen(&ctx, &kernels, &stream)?;
+            }
         }
+        weights.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
         // `ctx_cap % 32 == 0` (so kernel `max_pool = ctx_cap >> 2` is a multiple of 8) is required by
         // the QSA indexer kernels: `q4_qsa_idx_topk_fp16` loads 16-byte rows and
         // `q4_qsa_idx_score_tc_fp16` stores 4-byte packed scores at stride `max_pool`.
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
-        let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+        let (raw_free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+        let free_now = effective_auto_ple_free_bytes(
+            sm == Sm::Sm121a && dev.is_integrated().unwrap_or(false),
+            raw_free_now,
+            ctx.memory_for_slots().ok(),
+        );
         // Only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload.
         // For multi-stage PP (`pp_stages > 1`), EVERY stage MUST use the identical `chunk` chosen
         // globally in `open_pp_tp` (never clamp per-stage based on local `free_now` or stages desync!).
@@ -4388,7 +4477,11 @@ impl Qwen4Cuda {
             self.full_cfg.n_embd
         );
         let max_b = dflash.cfg.block_size.max(8);
-        let dflash_w_out = if self.tp_ep.is_some() {
+        let need_unpacked_dflash_wo = self.tp_ep.is_some()
+            || self.weights.head.as_ref().is_some_and(|h| {
+                dflash_needs_unpacked_lm_head(h.w_output.is_q6kp(), h.w_output.nvfp4_rep_sm120)
+            });
+        let dflash_w_out = if need_unpacked_dflash_wo {
             let lm_name = if sc_tgt.tensor("output.weight").is_some() {
                 "output.weight"
             } else {
@@ -4399,8 +4492,8 @@ impl Qwen4Cuda {
                 .ok()
                 .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
             let mut full_wo = QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?;
-            if full_wo.is_q6kp() {
-                // `ensure_shortlist_tokens_async` copies canonical `.qsc` rows; rebuild without Q6KP if needed.
+            if dflash_needs_unpacked_lm_head(full_wo.is_q6kp(), full_wo.nvfp4_rep_sm120) {
+                // `ensure_shortlist_tokens_async` copies canonical `.qsc` rows; rebuild unpacked if needed.
                 let e = sc_tgt.tensor(lm_name).context("missing output.weight in sidecar")?;
                 full_wo = QscLinear::from_host_streams(
                     &self.ctx,
@@ -6820,6 +6913,51 @@ impl Qwen4Cuda {
                 );
             }
         }
+        if head.w_output.is_q8p() && tail_rows == 1 {
+            if let Some(ep) = &self.tp_ep {
+                head.w_output.launch_q8p_screened_argmax(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_q6kp_xabs.ptr(),
+                    self.scratch.d_logits.ptr(),
+                    self.scratch.d_q6kp_meta.ptr(),
+                    self.scratch.d_am_vals.ptr(),
+                    self.scratch.d_am_idxs.ptr(),
+                    1,
+                    0,
+                )?;
+                return ep.launch_vocab_argmax_ex(
+                    &self.kernels,
+                    &self.stream,
+                    (2 + 2 * self.weights.blocks.len()) as i32,
+                    self.scratch.d_am_vals.ptr(),
+                    self.scratch.d_am_idxs.ptr(),
+                    self.scratch.d_argmax.ptr(),
+                    1,
+                    1,
+                    self.weights.vocab_offset,
+                    self.full_cfg.vocab_size as usize,
+                    0.0,
+                    2,
+                );
+            } else {
+                return head.w_output.launch_q8p_screened_argmax(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_q6kp_xabs.ptr(),
+                    self.scratch.d_logits.ptr(),
+                    self.scratch.d_q6kp_meta.ptr(),
+                    0,
+                    self.scratch.d_argmax.ptr(),
+                    1,
+                    0,
+                );
+            }
+        }
         let use_df_head = self.dflash.is_some() && (tail_rows > self.ext_m.max(4) || (tail_rows > 1 && self.batch_m <= 1));
         let (logits_ptr, am_vals_ptr, am_idxs_ptr, argmax_ptr) = if use_df_head {
             let df = self.dflash.as_ref().unwrap();
@@ -7060,6 +7198,96 @@ impl Qwen4Cuda {
                         self.scratch.d_q6kp_meta.ptr(),
                         0,
                         out_argmax_ptr,
+                        0,
+                    )?;
+                }
+                end_mark(&mut prof, "mtp_output", t_mo)?;
+            } else if mtp.w_mtp_output.is_q6kp() {
+                if tp_mtp {
+                    mtp.w_mtp_output.launch_q6kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        1,
+                        0,
+                    )?;
+                    self.tp_ep.as_ref().unwrap().launch_vocab_argmax_ex(
+                        &self.kernels,
+                        &self.stream,
+                        mtp_sync_idx,
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        out_argmax_ptr,
+                        1,
+                        1,
+                        mtp.vocab_offset,
+                        mtp.full_vocab,
+                        0.0,
+                        2,
+                    )?;
+                } else {
+                    mtp.w_mtp_output.launch_q6kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        0,
+                        out_argmax_ptr,
+                        1,
+                        0,
+                    )?;
+                }
+                end_mark(&mut prof, "mtp_output", t_mo)?;
+            } else if mtp.w_mtp_output.is_q8p() {
+                if tp_mtp {
+                    mtp.w_mtp_output.launch_q8p_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        1,
+                        0,
+                    )?;
+                    self.tp_ep.as_ref().unwrap().launch_vocab_argmax_ex(
+                        &self.kernels,
+                        &self.stream,
+                        mtp_sync_idx,
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        out_argmax_ptr,
+                        1,
+                        1,
+                        mtp.vocab_offset,
+                        mtp.full_vocab,
+                        0.0,
+                        2,
+                    )?;
+                } else {
+                    mtp.w_mtp_output.launch_q8p_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        0,
+                        out_argmax_ptr,
+                        1,
                         0,
                     )?;
                 }
@@ -8249,7 +8477,7 @@ impl Qwen4Cuda {
         let Some(ref head) = self.weights.head else {
             return Ok(Vec::new());
         };
-        if head.w_output.is_q6kp() {
+        if head.w_output.is_q6kp() || head.w_output.is_q8p() {
             head.w_output.launch_prequant(
                 &self.kernels,
                 &self.stream,
@@ -9890,6 +10118,13 @@ fn q4_qsa_layer_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_dflash_unpacked_lm_head_guard_covers_q6kp_and_nvfp4_rep_not_q8p() {
+        assert!(!super::dflash_needs_unpacked_lm_head(false, false)); // plain or Q8P (codes untouched)
+        assert!(super::dflash_needs_unpacked_lm_head(true, false));   // Q6KP splits hi4/lo2
+        assert!(super::dflash_needs_unpacked_lm_head(false, true));   // NVFP4 MMA tile repack
+    }
 
     #[test]
     fn qwen4_dflash_verify_warm_mask_and_q6kp_shard_slice() {
