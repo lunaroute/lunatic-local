@@ -237,7 +237,7 @@ struct QuantCtx {
     /// Pre-built `[1, 0, m, 0, 1, ..., m-1]` dedup descriptors for `m in 1..=8` so `DenseW::pipe_m`
     /// streams dense weights ONCE (`gy = 1`) across all `m` tokens instead of `m` separate times!
     i_dense_dedup: [usize; 9],
-    /// Exact verify (`QWEN4_EXACT_VERIFY=1`, read when the engine is built): batched kernels keep M=1's shape.
+    /// Exact verify (`QWEN4_EXACT_VERIFY=1`, read when the engine is built; default on Apple8): batched kernels keep M=1's shape.
     exact: bool,
 }
 
@@ -909,9 +909,15 @@ struct PrefixSlot {
 }
 
 /// `QWEN4_EXACT_VERIFY=1`: batched (M>1) kernels compute every row exactly as M=1 decode does, so MTP's verify
-/// gives plain greedy decoding's tokens bit for bit. Costs some batched speed.
-fn exact_verify() -> bool {
-    std::env::var("QWEN4_EXACT_VERIFY").as_deref() == Ok("1")
+/// gives plain greedy decoding's tokens bit for bit. Costs some batched speed on Apple9+ (M3/M4) and later,
+/// but is faster on Apple8 (M2), where the batched hardware-matrix/two-row verify shapes are slower.
+/// Default: on for Apple8; `QWEN4_EXACT_VERIFY=0` forces it off, `=1` forces it on.
+fn exact_verify(gpu: &Gpu) -> bool {
+    match std::env::var("QWEN4_EXACT_VERIFY").as_deref() {
+        Ok("1") | Ok("true") => true,
+        Ok("0") | Ok("false") => false,
+        _ => gpu.apple_family() == 8,
+    }
 }
 
 /// Auto-discover an external sibling `mtp-*.gguf` (or `LUNATIC_QWEN4_MTP` / `../MTP/mtp-*.gguf`)
@@ -1453,7 +1459,7 @@ impl Qwen4Gpu {
             keep.push(b);
             i_dense_dedup[dm] = keep.len() - 1;
         }
-        let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_dense_dedup, exact: exact_verify() };
+        let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_dense_dedup, exact: exact_verify(gpu) };
 
         // ---- Upload weights ----
         let load_block = |bg: &Gguf, bsc: &Sidecar, is_recr: bool, il: usize, gdn_idx: &mut u32, qsa_idx: &mut u32, keep: &mut Vec<Buf>| -> Result<BlockW> {

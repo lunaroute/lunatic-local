@@ -400,6 +400,11 @@ impl Gpu {
         false
     }
 
+    /// Metal-only: Apple GPU family (7=M1, 8=M2, 9=M3/M4, 10=M5, 11=M6+). 0 on non-Metal backends.
+    pub fn apple_family(&self) -> u32 {
+        0
+    }
+
     /// Non-Metal backends have no MTLResidencySet eviction path.
     pub fn ensure_imports_resident(&self, _owner: &str) -> Result<()> {
         Ok(())

@@ -3708,7 +3708,11 @@ fn qwen4_verify_reuses_only_live_logit_rows() -> Result<()> {
     let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
     let cfg = Qwen4Config::from_gguf(&g)?;
     let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 256, 8, None, true)?;
-    let exact = std::env::var("QWEN4_EXACT_VERIFY").as_deref() == Ok("1");
+    let exact = match std::env::var("QWEN4_EXACT_VERIFY").as_deref() {
+        Ok("1") | Ok("true") => true,
+        Ok("0") | Ok("false") => false,
+        _ => gpu.apple_family() == 8,
+    };
     let mut logits = Vec::new();
     for n in [8, 3, 2, 1] {
         let tokens: Vec<_> = (0..n as u32).map(|i| i + n as u32).collect();
