@@ -39,6 +39,26 @@ fn sampling_row(cfg: &CudaSampleCfg) -> [f32; 4] {
     [cfg.temp, cfg.top_p, cfg.min_p, cfg.top_k as f32]
 }
 
+/// Returns `true` when Shared-Expert projections should overlap on `shexp_stream` concurrently
+/// with routed MoE. Disabled automatically when persistent MXFP8 MoE is active (whose grid-wide
+/// barrier requires full-device SM co-residency), when `m > 16` or shared `mxfp8_sc` is in use,
+/// and by default on 2-queue integrated SoCs (`GB10`) unless `Q4_SHEXP_AUX=1` overrides it.
+#[inline]
+pub fn should_overlap_shexp_aux(
+    is_integrated: bool,
+    m: usize,
+    has_mxfp8_scratch: bool,
+    run_persist_mxfp8: bool,
+    force_on: bool,
+    force_off: bool,
+) -> bool {
+    !force_off
+        && !run_persist_mxfp8
+        && m <= 16
+        && !has_mxfp8_scratch
+        && (!is_integrated || force_on)
+}
+
 /// 64 KiB O(1) 2-way associative multi-order (`4`-gram + `3`-gram) suffix table for lossless
 /// `w <= 16` speculative continuation on structured JSON, code, unit tests, and edits.
 #[derive(Clone)]
@@ -376,6 +396,7 @@ pub struct Qwen4Cuda {
     pub slot_ctx_cap: usize,
     device_name: String,
     sm: Sm,
+    is_integrated: bool,
     ctx: Context,
     stream: Stream,
     shexp_stream: Stream,
@@ -390,6 +411,7 @@ pub struct Qwen4Cuda {
     scratch: Qwen4Scratch,
     tp_ep: Option<TpRankEndpoints>,
     persistent_grid: u32,
+    mxfp8_persist_ctas: u32,
     graph_m1_short: Option<GraphExec>,
     graph_m1_long: Option<GraphExec>,
     graph_df2: std::collections::HashMap<(usize, bool, VerifyHead), GraphExec>,
@@ -906,7 +928,13 @@ impl Qwen4Cuda {
             max_spec_m,
         };
 
+        let is_integrated = dev.is_integrated().unwrap_or(false);
         let persistent_grid = kernels.persistent_cta_grid("ink2_nvfp4_mlp_persistent", 128, 2).unwrap_or(kernels.sm_count);
+        let mxfp8_persist_ctas = if kernels.has("ink2_mxfp8_mlp_persistent") {
+            kernels.persistent_cta_grid("ink2_mxfp8_mlp_persistent", 128, 3).unwrap_or(0)
+        } else {
+            0
+        };
         let shexp_stream = Stream::new(&ctx, 0)?;
         let ev_shexp_fork = Event::new_disable_timing(&ctx)?;
         let ev_shexp_join = Event::new_disable_timing(&ctx)?;
@@ -925,6 +953,7 @@ impl Qwen4Cuda {
             slot_ctx_cap,
             device_name,
             sm,
+            is_integrated,
             ctx,
             stream,
             shexp_stream,
@@ -939,6 +968,7 @@ impl Qwen4Cuda {
             scratch,
             tp_ep,
             persistent_grid,
+            mxfp8_persist_ctas,
             graph_m1_short: None,
             graph_m1_long: None,
             graph_df2: std::collections::HashMap::new(),
@@ -1269,7 +1299,33 @@ impl Qwen4Cuda {
         let inter_sh = self.cfg.shared_expert_intermediate_size;
         let use_pdl = !env_flag("INK_NO_PDL");
 
-        let use_shexp_aux = m <= 16 && mxfp8_sc.is_none() && !env_flag("Q4_NO_SHEXP_AUX");
+        let (is_mxfp8, repacked) = match &lw.experts {
+            DevExperts::Nvfp4 { repacked, .. } => (false, *repacked),
+            DevExperts::Mxfp8 { repacked, .. } => (true, *repacked),
+            _ => bail!("Qwen4Cuda requires NVFP4 or MXFP8 experts"),
+        };
+        let fused_prep = m <= 64;
+        let use_m8 = fused_prep && repacked && !env_flag("Q4_NO_MOE_M8");
+        let want_persist_mxfp8 = match std::env::var("Q4_MXFP8_PERSIST").ok().as_deref() {
+            Some("1" | "true") => true,
+            Some("0" | "false") => false,
+            _ => !self.is_integrated,
+        };
+        let run_persist_mxfp8 = is_mxfp8
+            && use_m8
+            && m <= 16
+            && e <= 256
+            && inter.is_multiple_of(32)
+            && self.mxfp8_persist_ctas > 0
+            && want_persist_mxfp8;
+        let use_shexp_aux = should_overlap_shexp_aux(
+            self.is_integrated,
+            m,
+            mxfp8_sc.is_some(),
+            run_persist_mxfp8,
+            env_flag("Q4_SHEXP_AUX"),
+            env_flag("Q4_NO_SHEXP_AUX"),
+        );
         let sh_stream = if use_shexp_aux {
             self.ev_shexp_fork.record(&self.stream)?;
             self.ev_shexp_fork.wait_on(&self.shexp_stream)?;
@@ -1278,7 +1334,7 @@ impl Qwen4Cuda {
             &self.stream
         };
 
-        // 1. Shared Expert (`w13 -> swiglu_gated -> down`), overlapped on `shexp_stream` when `m <= 16`!
+        // 1. Shared Expert (`w13 -> swiglu_gated -> down`), overlapped on `shexp_stream` when `use_shexp_aux`!
         lw.shexp_w13.as_ref().gemm_bf16_ex(
             &self.kernels,
             sh_stream,
@@ -1315,14 +1371,14 @@ impl Qwen4Cuda {
         )?;
 
         // 2. Routed MoE (`ink2_moe_prep_fused` for `m <= 64`, or `launch_bf16_linear_f32` + `route_topk8` + `build_offsets` + `quant_x` for prefill)
-        let (is_mxfp8, repacked) = match &lw.experts {
-            DevExperts::Nvfp4 { repacked, .. } => (false, *repacked),
-            DevExperts::Mxfp8 { repacked, .. } => (true, *repacked),
-            _ => bail!("Qwen4Cuda requires NVFP4 or MXFP8 experts"),
-        };
-        let fused_prep = m <= 64;
-        let use_m8 = fused_prep && repacked && !env_flag("Q4_NO_MOE_M8");
         if fused_prep {
+            let prep_mode = if run_persist_mxfp8 {
+                2 // bit 1 = zero persistent MoE work-queue counters (`expert_offsets[e + 2 .. e + 4]`)
+            } else if use_m8 {
+                4 // bit 2 = want_bdesc
+            } else {
+                0
+            };
             let mut pf = Ink2MoePrepFusedArgs {
                 x: self.scratch.mixed_bf16.ptr(),
                 gate_w: lw.gate_w.ptr(),
@@ -1340,7 +1396,7 @@ impl Qwen4Cuda {
                 n_experts: e as i32,
                 top_k: top_k as i32,
                 route_scale: 1.0,
-                is_mxfp8: i32::from(is_mxfp8) | (if use_m8 { 4 } else { 0 }) | 8, // bit 2 = want_bdesc, bit 3 = softmax_route
+                is_mxfp8: i32::from(is_mxfp8) | prep_mode | 8, // bit 3 = softmax_route
             };
             let rtr_ctas = if e == 256 && h == 2048 {
                 64u32 // split2_q4_rtr: 64 CTAs saturating Blackwell SMs (-0.47ms/round!)
@@ -1423,7 +1479,11 @@ impl Qwen4Cuda {
             let mut lcfg_w2 = LaunchConfig::new([batches, h.div_ceil(64) as u32, 1], [128, 1, 1], &self.stream);
             lcfg_w13.pdl = use_pdl;
             lcfg_w2.pdl = use_pdl;
-            if use_m8 {
+            if run_persist_mxfp8 {
+                let mut lcfg_p = LaunchConfig::new([self.mxfp8_persist_ctas, 1, 1], [128, 1, 1], &self.stream);
+                lcfg_p.pdl = use_pdl;
+                unsafe { self.kernels.launch("ink2_mxfp8_mlp_persistent", &lcfg_p, &mut mx)? };
+            } else if use_m8 {
                 // MXFP8 m8 quantizes each 32-value intermediate block inside W13.
                 unsafe { self.kernels.launch("ink2_mxfp8_w13_m8", &lcfg_w13, &mut mx)? };
                 unsafe { self.kernels.launch("ink2_mxfp8_w2_m8", &lcfg_w2, &mut mx)? };

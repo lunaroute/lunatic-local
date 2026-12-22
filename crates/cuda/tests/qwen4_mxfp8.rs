@@ -239,3 +239,125 @@ fn qwen4_mxfp8_routes_after_w2() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn qwen4_shexp_overlap_policy_and_persistent_mxfp8_e2e_parity() -> Result<()> {
+    // 1. Overlap policy: persistent MXFP8 always disables aux stream (co-resident grid-sync),
+    //    2-queue integrated GB10 defaults aux stream off unless forced on, discrete defaults on unless forced off.
+    use cuda::qwen4_runner::should_overlap_shexp_aux;
+    assert!(should_overlap_shexp_aux(false, 8, false, false, false, false));
+    assert!(!should_overlap_shexp_aux(false, 32, false, false, false, false)); // m > 16
+    assert!(!should_overlap_shexp_aux(false, 8, true, false, false, false));   // has_mxfp8_scratch
+    assert!(!should_overlap_shexp_aux(false, 8, false, true, true, false));    // run_persist_mxfp8 overrides force_on
+    assert!(!should_overlap_shexp_aux(false, 8, false, false, false, true));   // force_off
+    assert!(!should_overlap_shexp_aux(true, 8, false, false, false, false));   // integrated default off
+    assert!(should_overlap_shexp_aux(true, 8, false, false, true, false));     // integrated force_on
+
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
+    let persist_ctas = kernels.persistent_cta_grid("ink2_mxfp8_mlp_persistent", 128, 3)?;
+    assert!(persist_ctas > 0);
+
+    // 2. Verify `ink2_mxfp8_mlp_persistent` matches `ink2_mxfp8_w13_m8 + ink2_mxfp8_w2_m8` bit-exactly
+    //    at m = 1 and m = 8 across two consecutive launches sharing the same `arrive_and_epoch` words.
+    for tokens in [1usize, 8] {
+        let (h, inter) = (128usize, 64usize);
+        let pairs = tokens * TOP_K;
+        let x: Vec<u16> = (0..tokens * h)
+            .map(|i| bf16::from_f32([1.0, -1.5, 0.5, -1.0, 1.5][(i + tokens) % 5]).to_bits())
+            .collect();
+        let (w13, s13) = matrix(EXPERTS * 2 * inter, h, false);
+        let (w2, s2) = matrix(EXPERTS * h, inter, true);
+        let mut ids = Vec::new();
+        let mut weights = Vec::new();
+        for t in 0..tokens {
+            ids.extend(if t % 2 == 0 { [0i32, 1] } else { [2, 0] });
+            let p = [0.25_f32, 0.625][t % 2];
+            weights.extend([p, 1.0 - p]);
+        }
+        let mut order: Vec<i32> = (0..pairs as i32).collect();
+        order.sort_by_key(|&pid| ids[pid as usize]);
+
+        let desc = EXPERTS + 16;
+        let mut offsets_m8 = vec![0i32; desc + 1];
+        for e in 0..EXPERTS {
+            let start = offsets_m8[e];
+            let end = start + ids.iter().filter(|&&id| id == e as i32).count() as i32;
+            offsets_m8[e + 1] = end;
+            for pos in (start..end).step_by(8) {
+                offsets_m8.push(e as i32 | (pos << 10) | ((end - pos).min(8) << 20));
+                offsets_m8[desc] += 1;
+            }
+        }
+        let mut offsets_persist = vec![0i32; EXPERTS + 16 + pairs];
+        offsets_persist[..=EXPERTS].copy_from_slice(&offsets_m8[..=EXPERTS]);
+
+        let upload = |bytes: &[u8]| -> Result<DeviceBuffer> {
+            let d = DeviceBuffer::alloc(&ctx, bytes.len())?;
+            d.write(0, bytes)?;
+            Ok(d)
+        };
+        let dx = upload(bytemuck::cast_slice(&x))?;
+        let dids = upload(bytemuck::cast_slice(&ids))?;
+        let dw = upload(bytemuck::cast_slice(&weights))?;
+        let dorder = upload(bytemuck::cast_slice(&order))?;
+        let doff_m8 = upload(bytemuck::cast_slice(&offsets_m8))?;
+        let doff_p = upload(bytemuck::cast_slice(&offsets_persist))?;
+        let dw13 = upload(&w13)?;
+        let ds13 = upload(&s13)?;
+        let dw2 = upload(&w2)?;
+        let ds2 = upload(&s2)?;
+        let xq = DeviceBuffer::alloc(&ctx, tokens * h)?;
+        let xs = DeviceBuffer::alloc(&ctx, tokens * h / 32)?;
+        let mid = DeviceBuffer::alloc(&ctx, pairs * inter * 2)?;
+        let mq = DeviceBuffer::alloc(&ctx, pairs * inter)?;
+        let ms = DeviceBuffer::alloc(&ctx, pairs * inter / 32)?;
+        let part_ref = DeviceBuffer::alloc(&ctx, pairs * h * 4)?;
+        let part_got = DeviceBuffer::alloc(&ctx, pairs * h * 4)?;
+        let out_buf = DeviceBuffer::alloc(&ctx, tokens * h * 2)?;
+
+        let mut args_m8 = Ink2MoeMxfp8Args {
+            x: dx.ptr(), ids: dids.ptr(), weights: dw.ptr(), dst2src: dorder.ptr(),
+            expert_offsets: doff_m8.ptr(), w13: dw13.ptr(), w13_scale: ds13.ptr(),
+            w2: dw2.ptr(), w2_scale: ds2.ptr(), x_q: xq.ptr(), x_scale: xs.ptr(),
+            mid_bf16: mid.ptr(), mid_q: mq.ptr(), mid_scale: ms.ptr(),
+            partials: part_ref.ptr(), out: out_buf.ptr(),
+            tokens: tokens as i32, hidden: h as i32, inter: inter as i32,
+            top_k: TOP_K as i32, n_experts: EXPERTS as i32,
+            gate_cap: 0.0, up_cap: 0.0, _pad: 4,
+        };
+        let batches = offsets_m8[desc] as u32;
+        unsafe {
+            kernels.launch("ink2_mxfp8_quant_x", &LaunchConfig::new([tokens as u32, 1, 1], [128, 1, 1], &stream), &mut args_m8)?;
+            kernels.launch("ink2_mxfp8_w13_m8", &LaunchConfig::new([batches, (inter / 32) as u32, 1], [128, 1, 1], &stream), &mut args_m8)?;
+            kernels.launch("ink2_mxfp8_w2_m8", &LaunchConfig::new([batches, h.div_ceil(64) as u32, 1], [128, 1, 1], &stream), &mut args_m8)?;
+        }
+        stream.synchronize()?;
+        let mut ref_p = vec![0.0f32; pairs * h];
+        part_ref.read(0, bytemuck::cast_slice_mut(&mut ref_p))?;
+
+        let mut args_p = Ink2MoeMxfp8Args {
+            expert_offsets: doff_p.ptr(),
+            partials: part_got.ptr(),
+            ..args_m8
+        };
+        for round in 0..2 {
+            // Reset only work-queue counters [EXPERTS + 2 .. EXPERTS + 4], keeping epoch [EXPERTS + 4 .. EXPERTS + 6] live!
+            doff_p.write(((EXPERTS + 2) * 4) as usize, bytemuck::cast_slice(&[0i32, 0i32]))?;
+            part_got.zero()?;
+            unsafe {
+                kernels.launch("ink2_mxfp8_mlp_persistent", &LaunchConfig::new([persist_ctas, 1, 1], [128, 1, 1], &stream), &mut args_p)?;
+            }
+            stream.synchronize()?;
+            let mut got_p = vec![0.0f32; pairs * h];
+            part_got.read(0, bytemuck::cast_slice_mut(&mut got_p))?;
+            assert_eq!(got_p, ref_p, "persistent MXFP8 mismatch at tokens={tokens} round={round}");
+        }
+    }
+    Ok(())
+}
