@@ -202,34 +202,66 @@ impl Q4SuffixTable {
         for &t in toks {
             let n = self.hist.len();
             self.hist.push(t);
-            if n >= 4 {
+            if n >= 4
+                && t != u32::MAX
+                && self.hist[n - 4] != u32::MAX
+                && self.hist[n - 3] != u32::MAX
+                && self.hist[n - 2] != u32::MAX
+                && self.hist[n - 1] != u32::MAX
+            {
                 let k4 = Self::hash4(self.hist[n - 4], self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]);
                 self.insert(k4, n as u32);
             }
         }
     }
 
+    /// Seed an auxiliary prediction/shadow view before the live prompt, followed by a 4-token
+    /// `u32::MAX` barrier so 4-grams never cross view boundaries or leak sentinels into drafts.
+    fn push_seed_view(&mut self, toks: &[u32]) {
+        if !toks.is_empty() {
+            self.push_tokens(toks);
+            self.push_tokens(&[u32::MAX; 4]);
+        }
+    }
+
     /// R4-3C: O(1) exact suffix lookup ending at `[hist_tail.., cur_tok]`, returning the exact matched
-    /// prefix length (`>= min_ctx`, capped at 8) iff `out.len()` continuation tokens exist in history.
+    /// prefix length (`>= min_ctx`, capped at 8) iff `out.len()` non-sentinel continuation tokens exist.
     fn try_draft_exact(&self, cur_tok: u32, min_ctx: usize, out: &mut [u32]) -> usize {
         let k_want = out.len();
+        let (mlen, nd) = self.try_draft_upto(cur_tok, min_ctx, out);
+        if mlen >= min_ctx && nd == k_want {
+            mlen
+        } else {
+            0
+        }
+    }
+
+    /// O(1) exact suffix lookup returning `(matched_ctx_len, n_drafted)` up to `out.len()`,
+    /// stopping cleanly before any `u32::MAX` seed-view sentinel and requiring `>= 1` continuation token.
+    fn try_draft_upto(&self, cur_tok: u32, min_ctx: usize, out: &mut [u32]) -> (usize, usize) {
+        let k_cap = out.len();
         let n = self.hist.len();
-        if k_want == 0 || n < 8 {
-            return 0;
+        if k_cap == 0 || n < 8 || cur_tok == u32::MAX {
+            return (0, 0);
         }
         let c0 = self.hist[n - 3];
         let c1 = self.hist[n - 2];
         let c2 = self.hist[n - 1];
         let c3 = cur_tok;
+        if c0 == u32::MAX || c1 == u32::MAX || c2 == u32::MAX {
+            return (0, 0);
+        }
         let k4 = Self::hash4(c0, c1, c2, c3);
         let bi4 = (k4 as usize) & Self::MASK;
         let mut best_len = 0usize;
+        let mut best_avail = 0usize;
         let mut best_p = 0usize;
         for &(key, pos) in &self.buckets[bi4] {
             let p = pos as usize;
             if key == k4
                 && p >= min_ctx
-                && p + k_want <= n
+                && p < n
+                && self.hist[p] != u32::MAX
                 && self.hist[p - 4] == c0
                 && self.hist[p - 3] == c1
                 && self.hist[p - 2] == c2
@@ -237,20 +269,30 @@ impl Q4SuffixTable {
             {
                 let mut mlen = 4usize;
                 let max_back = 8usize.min(p).min(n + 1);
-                while mlen < max_back && self.hist[p - 1 - mlen] == self.hist[n - mlen] {
+                while mlen < max_back
+                    && self.hist[p - 1 - mlen] != u32::MAX
+                    && self.hist[n - mlen] != u32::MAX
+                    && self.hist[p - 1 - mlen] == self.hist[n - mlen]
+                {
                     mlen += 1;
                 }
-                if mlen >= min_ctx && mlen > best_len {
+                let mut avail = 0usize;
+                let max_fwd = k_cap.min(n - p);
+                while avail < max_fwd && self.hist[p + avail] != u32::MAX {
+                    avail += 1;
+                }
+                if mlen >= min_ctx && avail > 0 && (mlen > best_len || (mlen == best_len && avail > best_avail)) {
                     best_len = mlen;
+                    best_avail = avail;
                     best_p = p;
                 }
             }
         }
-        if best_len >= min_ctx {
-            out.copy_from_slice(&self.hist[best_p..best_p + k_want]);
-            best_len
+        if best_len >= min_ctx && best_avail > 0 {
+            out[..best_avail].copy_from_slice(&self.hist[best_p..best_p + best_avail]);
+            (best_len, best_avail)
         } else {
-            0
+            (0, 0)
         }
     }
 
@@ -279,14 +321,15 @@ impl Q4SuffixTable {
         }
 
         let mut matched_pos: Option<usize> = None;
-        if have4 {
+        if have4 && ctx4.iter().all(|&t| t != u32::MAX) {
             let k4 = Self::hash4(ctx4[0], ctx4[1], ctx4[2], ctx4[3]);
             let bi4 = (k4 as usize) & Self::MASK;
             for &(key, pos) in &self.buckets[bi4] {
                 let p = pos as usize;
                 if key == k4
                     && p >= 4
-                    && p + 2 <= self.hist.len()
+                    && p < self.hist.len()
+                    && self.hist[p] != u32::MAX
                     && self.hist[p - 4] == ctx4[0]
                     && self.hist[p - 3] == ctx4[1]
                     && self.hist[p - 2] == ctx4[2]
@@ -297,14 +340,20 @@ impl Q4SuffixTable {
                 }
             }
         }
-        if matched_pos.is_none() && cur_len >= 3 {
+        if matched_pos.is_none()
+            && cur_len >= 3
+            && block[cur_len - 3] != u32::MAX
+            && block[cur_len - 2] != u32::MAX
+            && block[cur_len - 1] != u32::MAX
+        {
             let k3 = Self::hash3(block[cur_len - 3], block[cur_len - 2], block[cur_len - 1]);
             let bi3 = (k3 as usize) & Self::MASK;
             for &(key, pos) in &self.buckets[bi3] {
                 let p = pos as usize;
                 if key == k3
                     && p >= 3
-                    && p + 2 <= self.hist.len()
+                    && p < self.hist.len()
+                    && self.hist[p] != u32::MAX
                     && self.hist[p - 3] == block[cur_len - 3]
                     && self.hist[p - 2] == block[cur_len - 2]
                     && self.hist[p - 1] == block[cur_len - 1]
@@ -317,10 +366,16 @@ impl Q4SuffixTable {
         let mut out_len = cur_len;
         if let Some(p) = matched_pos {
             let avail = (self.hist.len() - p).min(max_len - cur_len);
+            let mut copied = 0usize;
             for j in 0..avail {
-                block[cur_len + j] = self.hist[p + j];
+                let tok = self.hist[p + j];
+                if tok == u32::MAX {
+                    break;
+                }
+                block[cur_len + j] = tok;
+                copied += 1;
             }
-            out_len = cur_len + avail;
+            out_len = cur_len + copied;
         }
         out_len
     }
@@ -2620,6 +2675,7 @@ impl Q4Scratch {
         need_xn_bf16: bool,
     ) -> Result<Self> {
         let alloc = |bytes: usize| DeviceBuffer::alloc(ctx, align256(bytes.max(16)));
+        let max_rows = max_rows.max(16);
         let e = full_cfg.n_embd as usize;
         let hc = full_cfg.hc_mult as usize;
         let hc_dim = full_cfg.hc_dim() as usize;
@@ -2654,7 +2710,7 @@ impl Q4Scratch {
         let q_buf_elems = (max_rows * nh * hd).max(full_nh * hd);
         let force_splitk_prefill = std::env::var("LUNATIC_QSA_SPARSE_TC").ok().as_deref() == Some("0");
         let part_rows = if !force_splitk_prefill && nkv > 0 && (nh / nkv) <= 16 {
-            decode_rows.max(8)
+            decode_rows.max(16)
         } else {
             max_rows
         };
@@ -2670,7 +2726,7 @@ impl Q4Scratch {
         };
         let ple_blk_rows = if has_ple_block { max_rows } else { 0 };
         let idx_scores_bytes = if idx_fp16_tc {
-            (max_rows * max_pool * 2).max(8 * max_pool * 4)
+            (max_rows * max_pool * 2).max(16 * max_pool * 4)
         } else {
             max_rows * max_pool * 4
         };
@@ -4461,7 +4517,7 @@ impl Qwen4Cuda {
                 self.batch_warmed = false;
             }
         }
-        let max_b = max_b.max(8);
+        let max_b = max_b.max(16);
         let nv = self.local_cfg.dt_rank as usize;
         let ds = self.local_cfg.d_state as usize;
         let qkvz_row_bytes = (self.local_cfg.conv_dim() as usize + nv * ds) * 4;
@@ -4501,7 +4557,7 @@ impl Qwen4Cuda {
             sc_tgt,
             self.full_cfg.vocab_size as usize,
             self.ctx_cap,
-            self.chunk,
+            self.chunk.max(16),
         )?;
         ensure!(
             dflash.cfg.n_embd == self.full_cfg.n_embd as usize,
@@ -4509,7 +4565,7 @@ impl Qwen4Cuda {
             dflash.cfg.n_embd,
             self.full_cfg.n_embd
         );
-        let max_b = dflash.cfg.block_size.max(8);
+        let max_b = dflash.cfg.block_size.max(16);
         let (raw_free, _) = self.ctx.mem_info().unwrap_or((0, 0));
         let eff_free = effective_auto_ple_free_bytes(
             self.kernels.sm == Sm::Sm121a && self.dev.is_integrated().unwrap_or(false),
@@ -4903,6 +4959,30 @@ impl Qwen4Cuda {
         self.ple_io_secs = 0.0;
         self.last_prefix_hit = l;
         Ok(l)
+    }
+
+    /// Seed OpenAI `"prediction"` / `BurstEdit` shadow token views into `self.suffix` BEFORE the
+    /// live prompt prefix `prompt[..hit]` so `prefill(&prompt[hit..])` leaves `self.suffix.hist`
+    /// ending with the exact live prompt tail and subsequent requests reset cleanly.
+    pub fn seed_prediction_before_prefill(
+        &mut self,
+        prompt: &[u32],
+        hit: usize,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+    ) {
+        if prediction_tokens.is_none_or(<[u32]>::is_empty) && shadow_views.is_empty() {
+            return;
+        }
+        self.suffix.clear();
+        if let Some(pt) = prediction_tokens {
+            self.suffix.push_seed_view(pt);
+        }
+        for sv in shadow_views {
+            self.suffix.push_seed_view(sv);
+        }
+        let end = hit.min(prompt.len());
+        self.suffix.push_tokens(&prompt[..end]);
     }
 
     fn plan_mid_prefill_anchors(&self, pos0: usize, suffix_len: usize) -> Vec<(usize, prefix_cache::AnchorKind)> {
@@ -6277,7 +6357,13 @@ impl Qwen4Cuda {
             self.scratch.d_exp_partials.ptr(),
             m,
             self.full_cfg.n_expert_used as usize,
-            if m == 1 { 1 | 0x100 } else if m <= 8 { 1 | 0x200 } else { 1 }, // M=1 direct / M=2..8 O(1) active-expert lookup!
+            if m == 1 {
+                1 | 0x100
+            } else if m <= 8 || (m <= 16 && !use_top16_rtr) {
+                1 | 0x200
+            } else {
+                1
+            }, // M=1 direct / M=2..16 O(1) active-expert lookup!
             0.0,
             0.0,
         )?;
@@ -9792,7 +9878,6 @@ impl Qwen4Cuda {
         }
         let mut emitted = 1usize;
         let mut pos = self.tok_hist.len();
-        let e = self.full_cfg.n_embd as usize;
         let cfg_bs = self
             .dflash
             .as_ref()
@@ -9804,6 +9889,8 @@ impl Qwen4Cuda {
             .unwrap_or(cfg_bs)
             .clamp(2, cfg_bs);
         let mut sync_round = 0u64;
+        let burst_ok = !env_flag("LUNATIC_NO_BURST");
+        let mut burst_cooldown = 0usize;
 
         while emitted < max_new && pos < self.ctx_cap {
             sync_round += 1;
@@ -9898,26 +9985,74 @@ impl Qwen4Cuda {
                 continue;
             }
 
-            let td = std::time::Instant::now();
-            let emb_base = self.weights.embed_w.ptr();
-            let head_wo = &self.weights.head.as_ref().context("missing head")?.w_output;
-            let df_state = self.dflash.as_mut().unwrap();
-            let w_out = df_state.dflash_w_out.as_ref().unwrap_or(head_wo);
-            let prop = df_state.dflash.as_mut().unwrap().propose_block_table_emb(
-                &self.kernels,
-                &self.stream,
-                w_out,
-                next_tok,
-                (emb_base, true),
-                pos,
-                block_len,
-            )?;
-            let d_use = prop.tokens.len();
-            stats.draft_secs += td.elapsed().as_secs_f64();
-
-            let mut batch = Vec::with_capacity(1 + d_use);
-            batch.push(next_tok);
-            batch.extend_from_slice(&prop.tokens[..d_use]);
+            let ext_cap = 16usize.min(self.dflash_max_b()).min(rem_ctx).min(rem_gen + 1);
+            let mut suf_bypass = false;
+            let (batch, d_use) = if burst_ok && burst_cooldown == 0 && ext_cap >= 5 {
+                let mut suf_out = [0u32; 15];
+                let (mlen, nd) = self.suffix.try_draft_upto(next_tok, 6, &mut suf_out[..ext_cap - 1]);
+                if mlen >= 6 && nd >= 4 {
+                    suf_bypass = true;
+                    let mut b = Vec::with_capacity(1 + nd);
+                    b.push(next_tok);
+                    b.extend_from_slice(&suf_out[..nd]);
+                    (b, nd)
+                } else {
+                    let td = std::time::Instant::now();
+                    let emb_base = self.weights.embed_w.ptr();
+                    let head_wo = &self.weights.head.as_ref().context("missing head")?.w_output;
+                    let df_state = self.dflash.as_mut().unwrap();
+                    let w_out = df_state.dflash_w_out.as_ref().unwrap_or(head_wo);
+                    let prop = df_state.dflash.as_mut().unwrap().propose_block_table_emb(
+                        &self.kernels,
+                        &self.stream,
+                        w_out,
+                        next_tok,
+                        (emb_base, true),
+                        pos,
+                        block_len,
+                    )?;
+                    let du = prop.tokens.len();
+                    stats.draft_secs += td.elapsed().as_secs_f64();
+                    let mut blk16 = [0u32; 16];
+                    blk16[0] = next_tok;
+                    blk16[1..1 + du].copy_from_slice(&prop.tokens[..du]);
+                    let new_len = if ext_cap > 1 + du {
+                        self.suffix.try_extend(&mut blk16, 1 + du, ext_cap)
+                    } else {
+                        1 + du
+                    };
+                    (blk16[..new_len].to_vec(), new_len - 1)
+                }
+            } else {
+                if burst_cooldown > 0 {
+                    burst_cooldown -= 1;
+                }
+                let td = std::time::Instant::now();
+                let emb_base = self.weights.embed_w.ptr();
+                let head_wo = &self.weights.head.as_ref().context("missing head")?.w_output;
+                let df_state = self.dflash.as_mut().unwrap();
+                let w_out = df_state.dflash_w_out.as_ref().unwrap_or(head_wo);
+                let prop = df_state.dflash.as_mut().unwrap().propose_block_table_emb(
+                    &self.kernels,
+                    &self.stream,
+                    w_out,
+                    next_tok,
+                    (emb_base, true),
+                    pos,
+                    block_len,
+                )?;
+                let du = prop.tokens.len();
+                stats.draft_secs += td.elapsed().as_secs_f64();
+                let mut blk16 = [0u32; 16];
+                blk16[0] = next_tok;
+                blk16[1..1 + du].copy_from_slice(&prop.tokens[..du]);
+                let new_len = if burst_ok && ext_cap > 1 + du {
+                    self.suffix.try_extend(&mut blk16, 1 + du, ext_cap)
+                } else {
+                    1 + du
+                };
+                (blk16[..new_len].to_vec(), new_len - 1)
+            };
             if let Some((sync, true)) = draft_sync {
                 sync.publish_batch(sync_round, batch.len(), d_use, &batch);
             }
@@ -9929,6 +10064,9 @@ impl Qwen4Cuda {
                 row_sample.map(|(sc, seed)| (sc, seed, emitted)),
             )?;
             let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+            if suf_bypass && n_acc * 2 < d_use {
+                burst_cooldown = 2;
+            }
             let bonus = preds[n_acc];
 
             let mut stopped_at: Option<usize> = None;
@@ -10638,5 +10776,44 @@ mod tests {
         assert_eq!(q4_qsa_layer_ranges(10, 11, true, true), (0..10, 10..11));
         // Model without MTP (`n_qsa_total == n_qsa_trunk`) has empty aux range.
         assert_eq!(q4_qsa_layer_ranges(10, 10, true, true), (0..10, 10..10));
+    }
+
+    #[test]
+    fn qwen4_dflash_suffix_extension_and_prediction_reset_isolation() {
+        let mut st = Q4SuffixTable::new();
+        let pred: Vec<u32> = (1..=16).map(|x| x * 10).collect(); // [10, 20, ..., 160]
+        let shadow: Vec<u32> = vec![500, 501, 502, 503, 504, 505];
+        st.push_seed_view(&pred);
+        st.push_seed_view(&shadow);
+        // Live prompt ends with 5-token match `[10, 20, 30, 40, 50]`, cur_tok = `60` (`6`-token match -> [70..=160])
+        st.push_tokens(&[999, 998, 10, 20, 30, 40, 50]);
+
+        let mut drafts = [0u32; 15];
+        let (mlen, nd) = st.try_draft_upto(60, 6, &mut drafts);
+        assert_eq!(mlen, 6);
+        // Must copy `[70..=160]` (10 tokens) and STOP before the `u32::MAX` sentinel!
+        assert_eq!(nd, 10);
+        assert_eq!(&drafts[..nd], &[70, 80, 90, 100, 110, 120, 130, 140, 150, 160]);
+        assert!(drafts[..nd].iter().all(|&t| t != u32::MAX));
+
+        // Extending an 8-token DFlash block ending in `[20, 30, 40, 50]` out to `max_len = 16`
+        let mut blk = [0u32; 16];
+        blk[..8].copy_from_slice(&[777, 778, 779, 780, 20, 30, 40, 50]);
+        let ext_len = st.try_extend(&mut blk, 8, 16);
+        assert_eq!(ext_len, 16);
+        assert_eq!(&blk[8..16], &[60, 70, 80, 90, 100, 110, 120, 130]);
+
+        // Extending near the end of `shadow` (`[500, 501, 502, 503]` -> only `[504, 505]` before sentinel!)
+        let mut blk_tail = [0u32; 16];
+        blk_tail[..8].copy_from_slice(&[1, 2, 3, 4, 500, 501, 502, 503]);
+        let ext_tail = st.try_extend(&mut blk_tail, 8, 16);
+        assert_eq!(ext_tail, 10);
+        assert_eq!(&blk_tail[8..10], &[504, 505]);
+
+        // Subsequent request without `prediction` must leave zero stale prediction/shadow matches
+        st.clear();
+        st.push_tokens(&[1, 2, 3, 10, 20, 30, 40, 50]);
+        let (mlen2, nd2) = st.try_draft_upto(60, 6, &mut drafts);
+        assert_eq!((mlen2, nd2), (0, 0));
     }
 }

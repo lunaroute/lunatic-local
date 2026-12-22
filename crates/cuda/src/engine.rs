@@ -3519,9 +3519,24 @@ impl CudaEngine {
             }
             _ => {
                 let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let tp_sz = self.tp_size();
                 let use_mtp = self.has_mtp()
-                    && (greedy || (self.is_qwen4() && sample.is_some_and(|(sc, _)| Qwen4Cuda::can_stochastic_mtp(sc))));
+                    && (greedy
+                        || (self.is_qwen4()
+                            && sample.is_some_and(|(sc, _)| {
+                                Qwen4Cuda::can_stochastic_mtp(sc)
+                                    || crate::qwen4::can_gpu_row_sample(true, tp_sz, sc)
+                            })));
                 let hit = self.restore_prefix_or_reset(ids, use_mtp)?;
+                match self {
+                    Self::Qwen4Tp1 { runner, .. } => {
+                        runner.seed_prediction_before_prefill(ids, hit, prediction_tokens, shadow_views);
+                    }
+                    Self::Qwen4Tp2(tp) => {
+                        tp.rank0.seed_prediction_before_prefill(ids, hit, prediction_tokens, shadow_views);
+                    }
+                    _ => {}
+                }
                 let suffix = &ids[hit..];
                 let (out, mut stats) = match self {
                     Self::FlintTp1(r) => {
