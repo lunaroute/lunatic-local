@@ -39,6 +39,7 @@ pub struct Gpu {
     /// True when VK_EXT_shader_atomic_float supports shaderBufferFloat32AtomicAdd.
     pub atomic_f32_add: bool,
     pub max_mem_alloc_size: u64,
+    memory_budget: bool,
     pub coopmat: CoopMatCaps,
     pub coopmat_modes: Vec<String>,
     /// total bytes requested through alloc() — the footprint we own
@@ -271,6 +272,10 @@ impl Gpu {
                 .queue_priorities(&priorities);
             let want_coop_ext = coop_mat_f16 || coop_mat_i8_rdna3 || coopmat.supported;
             let mut enabled_exts: Vec<*const c_char> = Vec::new();
+            let memory_budget = has_ext(ash::ext::memory_budget::NAME);
+            if memory_budget {
+                enabled_exts.push(ash::ext::memory_budget::NAME.as_ptr());
+            }
             if want_coop_ext {
                 enabled_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
             }
@@ -336,6 +341,7 @@ impl Gpu {
                 coop_mat_i8_rdna3,
                 atomic_f32_add,
                 max_mem_alloc_size: m3.max_memory_allocation_size,
+                memory_budget,
                 coopmat,
                 coopmat_modes,
                 allocated: std::sync::atomic::AtomicU64::new(0),
@@ -348,6 +354,17 @@ impl Gpu {
         let caps = &self.coopmat;
         asr_supported(self.props.vendor_id, self.has_ssc, self.subgroup.1, self.subgroup.2,
             (caps.f16_m, caps.f16_n, caps.f16_k))
+    }
+
+    pub fn remaining_local_budget(&self) -> Option<u64> {
+        if !self.memory_budget { return None; }
+        let heap = (0..self.mem_props.memory_heap_count as usize)
+            .filter(|&i| self.mem_props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|&i| self.mem_props.memory_heaps[i].size)?;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.physical, &mut props); }
+        Some(budget.heap_budget[heap].saturating_sub(budget.heap_usage[heap]))
     }
 
     pub fn is_integrated(&self) -> bool {

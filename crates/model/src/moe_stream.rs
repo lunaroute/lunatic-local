@@ -11,6 +11,8 @@
 
 #[cfg(target_os = "linux")]
 pub mod plan;
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use gguf::Gguf;

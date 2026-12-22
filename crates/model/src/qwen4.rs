@@ -468,7 +468,7 @@ impl Drop for PleActiveGuard {
 ///   (0 syscalls, 0 mutexes, 0 background threads at rest, ~20x faster prefill PLE staging!).
 /// - Fallback (`LUNATIC_PLE_PREAD=1` or if `mmap` fails): 16-worker parallel `pread` pool +
 ///   bounded raw-row cache.
-fn host_physical_ram_bytes() -> u64 {
+pub(crate) fn host_physical_ram_bytes() -> u64 {
     #[cfg(target_os = "macos")]
     unsafe {
         let mut mem: u64 = 0;
