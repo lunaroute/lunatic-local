@@ -4923,21 +4923,23 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_q6kp_screen_m1(const __
     lf_pdl_launch();
 }
 
-// Stage 1 (multi-token `2 <= m <= 4` MTP verify): reads `hi4` ONCE for ALL `m` tokens (`69.5%` bytes!).
+// Stage 1 (multi-token `2 <= m <= 16` MTP / DFlash-2 verify): reads `hi4` ONCE for ALL `m` tokens (`69.5%` bytes!).
 // `grid = [ceil(n / 4), 1, 1], block = [128, 1, 1]`.
-extern "C" __global__ __launch_bounds__(128, 6) void qsc_q6kp_screen_m4(const __grid_constant__ QscScreenArgs a) {
-    __shared__ uint64_t s_lb[4][4];
-    __shared__ uint64_t s_c[4][4];
+template <int MAX_M>
+LF_DEV void qsc_q6kp_screen_m_impl(const QscScreenArgs& a) {
+    __shared__ uint64_t s_lb[MAX_M][4];
+    __shared__ uint64_t s_c[MAX_M][4];
 
     lf_pdl_wait();
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
     int row = (int)blockIdx.x * 4 + wid;
+    int m_act = min((int)a.m, MAX_M);
 
     if (row >= a.n) {
         if (lane == 0) {
-            for (int t = 0; t < a.m; ++t) { s_lb[t][wid] = 0ULL; s_c[t][wid] = 0ULL; }
+            for (int t = 0; t < m_act; ++t) { s_lb[t][wid] = 0ULL; s_c[t][wid] = 0ULL; }
         }
     } else {
         float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
@@ -4947,8 +4949,13 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_q6kp_screen_m4(const __
         const uint8_t* p0  = a.params + (int64_t)row * n_blocks * 18;
         int p = lane & 7;
         int b0 = lane >> 3;
-        float cv[4] = {0.f, 0.f, 0.f, 0.f};
-        float mv[4] = {0.f, 0.f, 0.f, 0.f};
+        float cv[MAX_M];
+        float mv[MAX_M];
+#pragma unroll
+        for (int t = 0; t < MAX_M; ++t) {
+            cv[t] = 0.f;
+            mv[t] = 0.f;
+        }
 
         for (int blk = b0; blk < n_blocks; blk += 4) {
             int s0 = p * 2, s1 = s0 + 1;
@@ -4964,40 +4971,46 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_q6kp_screen_m4(const __
             float dw1 = dt0 * (float)(int8_t)pp0[s1];
             float adw0 = fabsf(dw0), adw1 = fabsf(dw1);
 
-            for (int t = 0; t < a.m; ++t) {
-                const uint4* x16 = (const uint4*)(a.x_q8 + (int64_t)t * a.k);
-                const float2* xds = a.x_ds + (int64_t)t * n_sub16;
-                const float* xabs = a.x_abs + (int64_t)t * n_sub16;
-                uint4 x0 = __ldg(x16 + g0);
-                uint4 x1 = __ldg(x16 + g1);
-                float2 xd0 = __ldg(xds + g0);
-                float2 xd1 = __ldg(xds + g1);
-                int id0 = qsc_dp4a_u(w00, x0.x, 0);
-                id0 = qsc_dp4a_u(w01, x0.y, id0);
-                id0 = qsc_dp4a_u(w02, x0.z, id0);
-                id0 = qsc_dp4a_u(w03, x0.w, id0);
-                int id1 = qsc_dp4a_u(w10, x1.x, 0);
-                id1 = qsc_dp4a_u(w11, x1.y, id1);
-                id1 = qsc_dp4a_u(w12, x1.z, id1);
-                id1 = qsc_dp4a_u(w13, x1.w, id1);
-                cv[t] = fmaf(dw0, fmaf(4.f * xd0.x, (float)id0, -30.5f * xd0.y), cv[t]);
-                cv[t] = fmaf(dw1, fmaf(4.f * xd1.x, (float)id1, -30.5f * xd1.y), cv[t]);
-                mv[t] = fmaf(adw0, __ldg(xabs + g0), mv[t]);
-                mv[t] = fmaf(adw1, __ldg(xabs + g1), mv[t]);
+#pragma unroll
+            for (int t = 0; t < MAX_M; ++t) {
+                if (t < m_act) {
+                    const uint4* x16 = (const uint4*)(a.x_q8 + (int64_t)t * a.k);
+                    const float2* xds = a.x_ds + (int64_t)t * n_sub16;
+                    const float* xabs = a.x_abs + (int64_t)t * n_sub16;
+                    uint4 x0 = __ldg(x16 + g0);
+                    uint4 x1 = __ldg(x16 + g1);
+                    float2 xd0 = __ldg(xds + g0);
+                    float2 xd1 = __ldg(xds + g1);
+                    int id0 = qsc_dp4a_u(w00, x0.x, 0);
+                    id0 = qsc_dp4a_u(w01, x0.y, id0);
+                    id0 = qsc_dp4a_u(w02, x0.z, id0);
+                    id0 = qsc_dp4a_u(w03, x0.w, id0);
+                    int id1 = qsc_dp4a_u(w10, x1.x, 0);
+                    id1 = qsc_dp4a_u(w11, x1.y, id1);
+                    id1 = qsc_dp4a_u(w12, x1.z, id1);
+                    id1 = qsc_dp4a_u(w13, x1.w, id1);
+                    cv[t] = fmaf(dw0, fmaf(4.f * xd0.x, (float)id0, -30.5f * xd0.y), cv[t]);
+                    cv[t] = fmaf(dw1, fmaf(4.f * xd1.x, (float)id1, -30.5f * xd1.y), cv[t]);
+                    mv[t] = fmaf(adw0, __ldg(xabs + g0), mv[t]);
+                    mv[t] = fmaf(adw1, __ldg(xabs + g1), mv[t]);
+                }
             }
         }
-        for (int t = 0; t < a.m; ++t) {
-            float cs = lf_warp_sum(cv[t]);
-            float ms = lf_warp_sum(mv[t]) + 1e-4f;
-            if (lane == 0) {
-                a.upper[(int64_t)t * a.n + row] = cs + ms;
-                s_lb[t][wid] = qsc_pack_ord_row(cs - ms, (uint32_t)row);
-                s_c[t][wid]  = qsc_pack_ord_row(cs, (uint32_t)row);
+#pragma unroll
+        for (int t = 0; t < MAX_M; ++t) {
+            if (t < m_act) {
+                float cs = lf_warp_sum(cv[t]);
+                float ms = lf_warp_sum(mv[t]) + 1e-4f;
+                if (lane == 0) {
+                    a.upper[(int64_t)t * a.n + row] = cs + ms;
+                    s_lb[t][wid] = qsc_pack_ord_row(cs - ms, (uint32_t)row);
+                    s_c[t][wid]  = qsc_pack_ord_row(cs, (uint32_t)row);
+                }
             }
         }
     }
     __syncthreads();
-    if (tid < a.m) {
+    if (tid < m_act) {
         int t = tid;
         uint64_t blb = s_lb[t][0], bc = s_c[t][0];
 #pragma unroll
@@ -5010,6 +5023,10 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_q6kp_screen_m4(const __
     }
     lf_pdl_launch();
 }
+
+extern "C" __global__ __launch_bounds__(128, 6) void qsc_q6kp_screen_m4(const __grid_constant__ QscScreenArgs a) { qsc_q6kp_screen_m_impl<4>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_q6kp_screen_m8(const __grid_constant__ QscScreenArgs a) { qsc_q6kp_screen_m_impl<8>(a); }
+extern "C" __global__ __launch_bounds__(128, 2) void qsc_q6kp_screen_m16(const __grid_constant__ QscScreenArgs a) { qsc_q6kp_screen_m_impl<16>(a); }
 
 // Stage 2a: Evaluate exact logit of `seed_row = argmax(c)` to set tight threshold `thr = max(best_lb, exact[seed_row])`.
 // `grid = [m, 1, 1], block = [32, 1, 1]`.
@@ -5248,6 +5265,109 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_q8p_screen_m1(const __g
     }
     lf_pdl_launch();
 }
+
+// Stage 1 (multi-token `2 <= m <= 16` MTP / DFlash-2 verify): reads `Q8P` `hi4` + `f16` scales ONCE across all `m` tokens (`53.1%` bytes!).
+// `grid = [ceil(n / 4), 1, 1], block = [128, 1, 1]`.
+template <int MAX_M>
+LF_DEV void qsc_q8p_screen_m_impl(const QscScreenArgs& a) {
+    __shared__ uint64_t s_lb[MAX_M][4];
+    __shared__ uint64_t s_c[MAX_M][4];
+
+    lf_pdl_wait();
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int row = (int)blockIdx.x * 4 + wid;
+    int m_act = min((int)a.m, MAX_M);
+
+    if (row >= a.n) {
+        if (lane == 0) {
+            for (int t = 0; t < m_act; ++t) { s_lb[t][wid] = 0ULL; s_c[t][wid] = 0ULL; }
+        }
+    } else {
+        float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+        int n_blocks = a.k >> 8;
+        int n_b32 = a.k >> 5;
+        int n_sub16 = a.k >> 4;
+        const uint8_t* hi0 = a.hi4 + (int64_t)row * n_blocks * 128;
+        const uint8_t* p0  = a.params + (int64_t)row * n_b32 * 2;
+        int p = lane & 7;
+        int b0 = lane >> 3;
+        float cv[MAX_M];
+        float mv[MAX_M];
+#pragma unroll
+        for (int t = 0; t < MAX_M; ++t) {
+            cv[t] = 0.f;
+            mv[t] = 0.f;
+        }
+
+        for (int blk = b0; blk < n_blocks; blk += 4) {
+            int c32 = blk * 8 + p;
+            int g0 = c32 * 2, g1 = g0 + 1;
+            uint4 hp = __ldg((const uint4*)(hi0 + (int64_t)blk * 128 + p * 16));
+            uint32_t w00 = hp.x & 0x0F0F0F0Fu, w01 = hp.y & 0x0F0F0F0Fu;
+            uint32_t w02 = (hp.x >> 4) & 0x0F0F0F0Fu, w03 = (hp.y >> 4) & 0x0F0F0F0Fu;
+            uint32_t w10 = hp.z & 0x0F0F0F0Fu, w11 = hp.w & 0x0F0F0F0Fu;
+            uint32_t w12 = (hp.z >> 4) & 0x0F0F0F0Fu, w13 = (hp.w >> 4) & 0x0F0F0F0Fu;
+            float dw0 = qsc_f16_ua(p0 + (int64_t)c32 * 2) * tsc;
+            float adw0 = fabsf(dw0);
+
+#pragma unroll
+            for (int t = 0; t < MAX_M; ++t) {
+                if (t < m_act) {
+                    const uint4* x16 = (const uint4*)(a.x_q8 + (int64_t)t * a.k);
+                    const float2* xds = a.x_ds + (int64_t)t * n_sub16;
+                    const float* xabs = a.x_abs + (int64_t)t * n_sub16;
+                    uint4 x0 = __ldg(x16 + g0);
+                    uint4 x1 = __ldg(x16 + g1);
+                    float2 xd0 = __ldg(xds + g0);
+                    float2 xd1 = __ldg(xds + g1);
+                    float xsum = xd0.y + xd1.y;
+                    float xa = __ldg(xabs + g0) + __ldg(xabs + g1);
+                    int id00 = qsc_dp4a_u(w00, x0.x, 0);
+                    id00 = qsc_dp4a_u(w01, x0.y, id00);
+                    id00 = qsc_dp4a_u(w02, x0.z, id00);
+                    id00 = qsc_dp4a_u(w03, x0.w, id00);
+                    int id01 = qsc_dp4a_u(w10, x1.x, 0);
+                    id01 = qsc_dp4a_u(w11, x1.y, id01);
+                    id01 = qsc_dp4a_u(w12, x1.z, id01);
+                    id01 = qsc_dp4a_u(w13, x1.w, id01);
+                    cv[t] = fmaf(dw0, fmaf(16.f * xd0.x, (float)id00, fmaf(16.f * xd1.x, (float)id01, -120.5f * xsum)), cv[t]);
+                    mv[t] = fmaf(adw0, xa, mv[t]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < MAX_M; ++t) {
+            if (t < m_act) {
+                float cs = lf_warp_sum(cv[t]);
+                float ms = lf_warp_sum(mv[t]) * 5.f * 1.001f + 1e-4f;
+                if (lane == 0) {
+                    a.upper[(int64_t)t * a.n + row] = cs + ms;
+                    s_lb[t][wid] = qsc_pack_ord_row(cs - ms, (uint32_t)row);
+                    s_c[t][wid]  = qsc_pack_ord_row(cs, (uint32_t)row);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < m_act) {
+        int t = tid;
+        uint64_t blb = s_lb[t][0], bc = s_c[t][0];
+#pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            if (s_lb[t][w] > blb) blb = s_lb[t][w];
+            if (s_c[t][w] > bc) bc = s_c[t][w];
+        }
+        if (blb != 0ULL) atomicMax((unsigned long long*)&a.meta[t * 4 + 0], (unsigned long long)blb);
+        if (bc != 0ULL)  atomicMax((unsigned long long*)&a.meta[t * 4 + 1], (unsigned long long)bc);
+    }
+    lf_pdl_launch();
+}
+
+extern "C" __global__ __launch_bounds__(128, 6) void qsc_q8p_screen_m4(const __grid_constant__ QscScreenArgs a) { qsc_q8p_screen_m_impl<4>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_q8p_screen_m8(const __grid_constant__ QscScreenArgs a) { qsc_q8p_screen_m_impl<8>(a); }
+extern "C" __global__ __launch_bounds__(128, 2) void qsc_q8p_screen_m16(const __grid_constant__ QscScreenArgs a) { qsc_q8p_screen_m_impl<16>(a); }
 
 extern "C" __global__ __launch_bounds__(32, 1) void qsc_q8p_seed(const __grid_constant__ QscScreenArgs a) {
     lf_pdl_wait();

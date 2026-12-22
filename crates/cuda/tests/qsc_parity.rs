@@ -3162,13 +3162,16 @@ fn nvfp4_m1_vs_m2_to_m8_bit_exact_dense_and_moe() -> Result<()> {
 
 #[test]
 fn qwen4_vocab_shape_q8p_screen_matches_unscreened_argmax() -> Result<()> {
-    if !has_cuda_gpu() {
-        return Ok(());
-    }
-    // Pin the helper contract from `cuda::qwen4` so RED catches missing `dflash_needs_unpacked_lm_head` too.
+    // Pin the helper contracts from `cuda::qwen4` even without a GPU.
     assert!(!cuda::qwen4::dflash_needs_unpacked_lm_head(false, false));
     assert!(cuda::qwen4::dflash_needs_unpacked_lm_head(true, false));
     assert!(cuda::qwen4::dflash_needs_unpacked_lm_head(false, true));
+    assert!(cuda::qwen4::should_retain_q6kp_with_dflash(false, 2usize << 30));
+    assert!(!cuda::qwen4::should_retain_q6kp_with_dflash(false, 512usize << 20));
+    assert!(!cuda::qwen4::should_retain_q6kp_with_dflash(true, 16usize << 30));
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
 
     let dev = Device::get(0)?;
     let sm = Sm::from_cc(dev.compute_capability()?);
@@ -3177,20 +3180,25 @@ fn qwen4_vocab_shape_q8p_screen_matches_unscreened_argmax() -> Result<()> {
     let kernels = Kernels::load_auto(&ctx, sm)?;
 
     let (rows, cols) = (16_384usize, 2_048usize);
-    let raw_w = finite_quant_blocks(Canonical::Q8, rows * (cols / 32), 0x51A8_4020);
+    let raw_q8 = finite_quant_blocks(Canonical::Q8, rows * (cols / 32), 0x51A8_4020);
+    let raw_q6k = finite_quant_blocks(Canonical::Q6K, rows * (cols / 256), 0x66AA_1234);
     let tmp = tempfile::tempdir()?;
     let gp = tmp.path().join("q4_q8p_head.gguf");
     let sp = tmp.path().join("q4_q8p_head.qsc");
     make_gguf(
         &gp,
-        &[("output.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Q8), raw_w)],
+        &[
+            ("out_q8.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Q8), raw_q8),
+            ("out_q6k.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Q6K), raw_q6k),
+        ],
     );
     let g = gguf::Gguf::open(&gp)?;
     sidecar::build(&g, &sp, 4096)?;
     let sc = sidecar::Sidecar::open(&sp)?;
-    let mut w = QscLinear::upload_full(&ctx, &sc, "output.weight", None, false)?;
+    let mut w_q8 = QscLinear::upload_full(&ctx, &sc, "out_q8.weight", None, false)?;
+    let mut w_q6k = QscLinear::upload_full(&ctx, &sc, "out_q6k.weight", None, false)?;
 
-    let n_vecs = 8usize;
+    let n_vecs = 16usize;
     let x_bf: Vec<u16> = (0..n_vecs * cols)
         .map(|i| bf16::from_f32((((i * 131 + 17) % 1021) as f32 - 510.0) * 0.0075).to_bits())
         .collect();
@@ -3198,10 +3206,10 @@ fn qwen4_vocab_shape_q8p_screen_matches_unscreened_argmax() -> Result<()> {
     d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
     let d_xq8 = DeviceBuffer::alloc(&ctx, n_vecs * cols)?;
     let d_xds = DeviceBuffer::alloc(&ctx, n_vecs * (cols / 16) * 8)?;
-    let d_logits = DeviceBuffer::alloc(&ctx, 4 * rows * 4)?;
-    let d_xabs = DeviceBuffer::alloc(&ctx, 4 * (cols / 16) * 4)?;
-    let d_meta = DeviceBuffer::alloc(&ctx, 4 * 32)?;
-    let d_out_idx = DeviceBuffer::alloc(&ctx, 16)?;
+    let d_logits = DeviceBuffer::alloc(&ctx, n_vecs * rows * 4)?;
+    let d_xabs = DeviceBuffer::alloc(&ctx, n_vecs * (cols / 16) * 4)?;
+    let d_meta = DeviceBuffer::alloc(&ctx, n_vecs * 32)?;
+    let d_out_idx = DeviceBuffer::alloc(&ctx, n_vecs * 4)?;
     let mut qa = cuda::params::QscQuantXArgs {
         x_bf16: d_xbf.ptr(),
         x_q8: d_xq8.ptr(),
@@ -3213,62 +3221,88 @@ fn qwen4_vocab_shape_q8p_screen_matches_unscreened_argmax() -> Result<()> {
         kernels.launch("qsc_quant_x_q8_1_16", &LaunchConfig::new([n_vecs as u32, 1, 1], [128, 1, 1], &stream), &mut qa)?;
     }
 
-    // 1. Baseline unscreened M=1 argmax + M=4 batch logits before enabling Q8P
-    let mut ref_argmax = vec![0u32; n_vecs];
-    for t in 0..n_vecs {
-        let x_off = (t * cols * 2) as u64;
-        let q8_off = (t * cols) as u64;
-        let ds_off = (t * (cols / 16) * 8) as u64;
-        w.launch_prequant(&kernels, &stream, d_xbf.ptr() + x_off, d_xq8.ptr() + q8_off, d_xds.ptr() + ds_off, d_logits.ptr(), 1, 1, 0.0, 0)?;
-        stream.synchronize()?;
-        let mut h_log = vec![0.0f32; rows];
-        d_logits.read(0, bytemuck::cast_slice_mut(&mut h_log))?;
-        let mut best_i = 0u32;
-        let mut best_v = f32::NEG_INFINITY;
-        for (idx, &v) in h_log.iter().enumerate() {
-            if v > best_v {
-                best_v = v;
-                best_i = idx as u32;
+    let collect_ref_argmax = |w: &QscLinear| -> Result<Vec<u32>> {
+        let mut out = vec![0u32; n_vecs];
+        for (t, slot) in out.iter_mut().enumerate() {
+            let x_off = (t * cols * 2) as u64;
+            let q8_off = (t * cols) as u64;
+            let ds_off = (t * (cols / 16) * 8) as u64;
+            w.launch_prequant(&kernels, &stream, d_xbf.ptr() + x_off, d_xq8.ptr() + q8_off, d_xds.ptr() + ds_off, d_logits.ptr(), 1, 1, 0.0, 0)?;
+            stream.synchronize()?;
+            let mut h_log = vec![0.0f32; rows];
+            d_logits.read(0, bytemuck::cast_slice_mut(&mut h_log))?;
+            let mut best_i = 0u32;
+            let mut best_v = f32::NEG_INFINITY;
+            for (idx, &v) in h_log.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = idx as u32;
+                }
             }
+            *slot = best_i;
         }
-        ref_argmax[t] = best_i;
-    }
-    w.launch_prequant(&kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(), d_logits.ptr(), 4, 1, 0.0, 0)?;
-    stream.synchronize()?;
-    let mut ref_m4 = vec![0.0f32; 4 * rows];
-    d_logits.read(0, bytemuck::cast_slice_mut(&mut ref_m4))?;
+        Ok(out)
+    };
 
-    // 2. Enable Q8P screen and verify exact M=1 argmax + untouched M=4 `launch_prequant`
-    assert!(w.enable_q8p_screen(&ctx, &kernels, &stream)?);
-    assert!(w.is_q8p());
-    for t in 0..n_vecs {
-        let q8_off = (t * cols) as u64;
-        let ds_off = (t * (cols / 16) * 8) as u64;
+    let ref_q8 = collect_ref_argmax(&w_q8)?;
+    let ref_q6k = collect_ref_argmax(&w_q6k)?;
+    w_q8.launch_prequant(&kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(), d_logits.ptr(), 8, 1, 0.0, 0)?;
+    stream.synchronize()?;
+    let mut ref_m8 = vec![0.0f32; 8 * rows];
+    d_logits.read(0, bytemuck::cast_slice_mut(&mut ref_m8))?;
+
+    // Enable Q8P and Q6KP screens and verify exact M=1, 4, 8, 12, 16 multi-row argmax!
+    assert!(w_q8.enable_q8p_screen(&ctx, &kernels, &stream)?);
+    assert!(w_q8.is_q8p());
+    assert!(w_q6k.enable_q6kp_screen(&ctx, &kernels, &stream)?);
+    assert!(w_q6k.is_q6kp());
+
+    for &m in &[1usize, 4, 8, 12, 16] {
         d_out_idx.zero()?;
-        w.launch_q8p_screened_argmax(
+        w_q8.launch_q8p_screened_argmax(
             &kernels,
             &stream,
-            d_xq8.ptr() + q8_off,
-            d_xds.ptr() + ds_off,
+            d_xq8.ptr(),
+            d_xds.ptr(),
             d_xabs.ptr(),
             d_logits.ptr(),
             d_meta.ptr(),
             0,
             d_out_idx.ptr(),
-            1,
+            m,
             0,
         )?;
         stream.synchronize()?;
-        let mut got = [0u32; 1];
-        d_out_idx.read(0, bytemuck::cast_slice_mut(&mut got))?;
-        assert_eq!(got[0], ref_argmax[t], "Q8P screened argmax mismatch at vec {t}");
+        let mut got_q8 = vec![0u32; m];
+        d_out_idx.read(0, bytemuck::cast_slice_mut(&mut got_q8))?;
+        assert_eq!(&got_q8[..], &ref_q8[..m], "Q8P M={m} screened argmax mismatch");
+
+        d_out_idx.zero()?;
+        w_q6k.launch_q6kp_screened_argmax(
+            &kernels,
+            &stream,
+            d_xq8.ptr(),
+            d_xds.ptr(),
+            d_xabs.ptr(),
+            d_logits.ptr(),
+            d_meta.ptr(),
+            0,
+            d_out_idx.ptr(),
+            m,
+            0,
+        )?;
+        stream.synchronize()?;
+        let mut got_q6k = vec![0u32; m];
+        d_out_idx.read(0, bytemuck::cast_slice_mut(&mut got_q6k))?;
+        assert_eq!(&got_q6k[..], &ref_q6k[..m], "Q6KP M={m} screened argmax mismatch");
     }
+
     d_logits.zero()?;
-    w.launch_prequant(&kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(), d_logits.ptr(), 4, 1, 0.0, 0)?;
+    w_q8.launch_prequant(&kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(), d_logits.ptr(), 8, 1, 0.0, 0)?;
     stream.synchronize()?;
-    let mut got_m4 = vec![0.0f32; 4 * rows];
-    d_logits.read(0, bytemuck::cast_slice_mut(&mut got_m4))?;
-    assert_eq!(got_m4, ref_m4, "enable_q8p_screen must keep M=4 launch_prequant bit-identical");
+    let mut got_m8 = vec![0.0f32; 8 * rows];
+    d_logits.read(0, bytemuck::cast_slice_mut(&mut got_m8))?;
+    assert_eq!(got_m8, ref_m8, "enable_q8p_screen must keep M=8 launch_prequant bit-identical");
     Ok(())
 }
 

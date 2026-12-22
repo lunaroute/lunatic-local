@@ -395,7 +395,7 @@ impl QscLinear {
         let Some(ref hi4) = self.q8p_hi4 else {
             return Err(anyhow::anyhow!("Q8P screen requires a repacked Q8P weight"));
         };
-        ensure!(m == 1, "Q8P screen only supports m == 1, got {m}");
+        ensure!((1..=16).contains(&m), "Q8P screen supports 1 <= m <= 16, got {m}");
         let mut sa = QscScreenArgs {
             hi4: hi4.ptr(),
             lo2: self.codes.ptr(),
@@ -414,11 +414,23 @@ impl QscLinear {
             vocab_off: vocab_off as i32,
         };
         unsafe {
-            kernels.launch("qsc_q6kp_xmeta", &pdl_cfg([1, 1, 1], [256, 1, 1], stream, true), &mut sa)?;
-            let g1 = (self.rows as u32).div_ceil(8);
-            kernels.launch("qsc_q8p_screen_m1", &pdl_cfg([g1, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
-            kernels.launch("qsc_q8p_seed", &pdl_cfg([1, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
-            kernels.launch("qsc_q8p_rescore", &pdl_cfg([kernels.sm_count.max(36), 1, 1], [128, 1, 1], stream, true), &mut sa)?;
+            kernels.launch("qsc_q6kp_xmeta", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], stream, true), &mut sa)?;
+            if m == 1 {
+                let g1 = (self.rows as u32).div_ceil(8);
+                kernels.launch("qsc_q8p_screen_m1", &pdl_cfg([g1, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
+            } else {
+                let gm = (self.rows as u32).div_ceil(4);
+                let sk = if m <= 4 {
+                    "qsc_q8p_screen_m4"
+                } else if m <= 8 {
+                    "qsc_q8p_screen_m8"
+                } else {
+                    "qsc_q8p_screen_m16"
+                };
+                kernels.launch(sk, &pdl_cfg([gm, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
+            }
+            kernels.launch("qsc_q8p_seed", &pdl_cfg([m as u32, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
+            kernels.launch("qsc_q8p_rescore", &pdl_cfg([kernels.sm_count.max(36), m as u32, 1], [128, 1, 1], stream, true), &mut sa)?;
             kernels.launch("qsc_q6kp_finalize", &pdl_cfg([1, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
         }
         Ok(())
@@ -550,7 +562,7 @@ impl QscLinear {
         Ok(true)
     }
 
-    /// Launch bit-exact screened Q6KP greedy argmax (`1 <= m <= 4`) inside a CUDA Graph / stream.
+    /// Launch bit-exact screened Q6KP greedy argmax (`1 <= m <= 16`) inside a CUDA Graph / stream.
     /// Writes `out_vals[0..m]` (if non-zero) and `out_idxs[0..m] = best_row + vocab_off`.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_q6kp_screened_argmax(
@@ -567,7 +579,10 @@ impl QscLinear {
         m: usize,
         vocab_off: usize,
     ) -> Result<()> {
-        ensure!(self.q6kp_lo2_off > 0 && m >= 1 && m <= 4, "Q6KP screen requires repacked Q6KP and 1 <= m <= 4");
+        ensure!(
+            self.q6kp_lo2_off > 0 && (1..=16).contains(&m),
+            "Q6KP screen requires repacked Q6KP and 1 <= m <= 16, got {m}"
+        );
         let mut sa = QscScreenArgs {
             hi4: self.codes.ptr(),
             lo2: self.codes.ptr() + self.q6kp_lo2_off as u64,
@@ -591,8 +606,15 @@ impl QscLinear {
                 let g1 = (self.rows as u32).div_ceil(8);
                 kernels.launch("qsc_q6kp_screen_m1", &pdl_cfg([g1, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
             } else {
-                let g4 = (self.rows as u32).div_ceil(4);
-                kernels.launch("qsc_q6kp_screen_m4", &pdl_cfg([g4, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
+                let gm = (self.rows as u32).div_ceil(4);
+                let sk = if m <= 4 {
+                    "qsc_q6kp_screen_m4"
+                } else if m <= 8 {
+                    "qsc_q6kp_screen_m8"
+                } else {
+                    "qsc_q6kp_screen_m16"
+                };
+                kernels.launch(sk, &pdl_cfg([gm, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
             }
             kernels.launch("qsc_q6kp_seed", &pdl_cfg([m as u32, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
             kernels.launch("qsc_q6kp_rescore", &pdl_cfg([kernels.sm_count.max(36), m as u32, 1], [128, 1, 1], stream, true), &mut sa)?;

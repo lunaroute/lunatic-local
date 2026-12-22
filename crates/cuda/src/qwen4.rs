@@ -1820,6 +1820,14 @@ pub fn dflash_needs_unpacked_lm_head(is_q6kp: bool, is_nvfp4_rep: bool) -> bool 
     is_q6kp || is_nvfp4_rep
 }
 
+/// Returns `true` when `TP=1` has enough free device/UMA memory (`>= 1 GiB`) to retain `Q6KP`
+/// on `head.w_output` for `M = 1..16` greedy verify screening alongside an unpacked `dflash_w_out`
+/// (`~395 MiB` on Qwen4) for `DFlashCuda` shortlist row copies and `T > 0` full-logit sampling.
+#[inline]
+pub fn should_retain_q6kp_with_dflash(is_tp: bool, free_bytes: usize) -> bool {
+    !is_tp && free_bytes >= (1usize << 30)
+}
+
 impl QscPair {
     fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
         match self {
@@ -2805,8 +2813,8 @@ impl Q4Scratch {
             d_am_vals: alloc((max_logit_rows * 64).max(2048) * 4)?,
             d_am_idxs: alloc(max_logit_rows * 64 * 4)?,
             d_argmax: alloc(max_logit_rows.max(8) * 4)?,
-            d_q6kp_xabs: alloc(4 * (e / 16).max(1) * 4)?,
-            d_q6kp_meta: alloc(4 * 32)?,
+            d_q6kp_xabs: alloc(16 * (e / 16).max(1) * 4)?,
+            d_q6kp_meta: alloc(16 * 32)?,
             d_sample_cfg: alloc(64)?,
             d_row_sample_temps: alloc(16 * 16)?,
             d_row_sample_seeds: alloc(16 * 8)?,
@@ -2874,6 +2882,8 @@ struct Q4DFlashState {
     ba_row_bytes: usize,
     verify_warmed_mask: u32,
     verify_graphs: std::collections::HashMap<usize, GraphExec>,
+    verify_sample_warmed_mask: u32,
+    verify_sample_graphs: std::collections::HashMap<usize, GraphExec>,
 }
 
 /// 4096-token grow-on-demand pinned host KV bank (`trunk_kv | mtp_kv | idx_pool`).
@@ -4411,8 +4421,9 @@ impl Qwen4Cuda {
             self.full_cfg.vocab_size as usize,
             is_tp,
         );
+        let retain_q6kp = !is_tp && dflash_w_out.is_some();
         if let Some(head) = &mut self.weights.head {
-            if head.w_output.is_q6kp() {
+            if head.w_output.is_q6kp() && !retain_q6kp {
                 let lm_name = if sc_tgt.tensor("output.weight").is_some() {
                     "output.weight"
                 } else {
@@ -4474,6 +4485,8 @@ impl Qwen4Cuda {
             ba_row_bytes,
             verify_warmed_mask: 0,
             verify_graphs: std::collections::HashMap::new(),
+            verify_sample_warmed_mask: 0,
+            verify_sample_graphs: std::collections::HashMap::new(),
         });
         Ok(())
     }
@@ -4497,9 +4510,19 @@ impl Qwen4Cuda {
             self.full_cfg.n_embd
         );
         let max_b = dflash.cfg.block_size.max(8);
+        let (raw_free, _) = self.ctx.mem_info().unwrap_or((0, 0));
+        let eff_free = effective_auto_ple_free_bytes(
+            self.kernels.sm == Sm::Sm121a && self.dev.is_integrated().unwrap_or(false),
+            raw_free,
+            self.ctx.memory_for_slots().ok(),
+        );
+        let retain_q6kp = should_retain_q6kp_with_dflash(self.tp_ep.is_some(), eff_free);
         let need_unpacked_dflash_wo = self.tp_ep.is_some()
             || self.weights.head.as_ref().is_some_and(|h| {
-                dflash_needs_unpacked_lm_head(h.w_output.is_q6kp(), h.w_output.nvfp4_rep_sm120)
+                dflash_needs_unpacked_lm_head(
+                    h.w_output.is_q6kp() && retain_q6kp,
+                    h.w_output.nvfp4_rep_sm120,
+                )
             });
         let dflash_w_out = if need_unpacked_dflash_wo {
             let lm_name = if sc_tgt.tensor("output.weight").is_some() {
@@ -6903,6 +6926,18 @@ impl Qwen4Cuda {
 
     fn launch_output_head(&self, tail_rows: usize, res_ptr: u64) -> Result<()> {
         let head = self.weights.head.as_ref().context("output head missing on last stage")?;
+        let use_df_head = self.dflash.is_some() && (tail_rows > self.ext_m.max(4) || (tail_rows > 1 && self.batch_m <= 1));
+        let (logits_ptr, am_vals_ptr, am_idxs_ptr, argmax_ptr) = if use_df_head {
+            let df = self.dflash.as_ref().unwrap();
+            (df.d_logits.ptr(), df.d_am_vals.ptr(), df.d_am_idxs.ptr(), df.d_argmax.ptr())
+        } else {
+            (
+                self.scratch.d_logits.ptr(),
+                self.scratch.d_am_vals.ptr(),
+                self.scratch.d_am_idxs.ptr(),
+                self.scratch.d_argmax.ptr(),
+            )
+        };
         self.launch_hc_mix(
             tail_rows,
             res_ptr,
@@ -6914,7 +6949,7 @@ impl Qwen4Cuda {
             false,
             Self::linear_needs_bf16_x(&head.w_output),
         )?;
-        if head.w_output.is_q6kp() && tail_rows <= 4 {
+        if head.w_output.is_q6kp() && tail_rows <= 16 {
             if let Some(ep) = &self.tp_ep {
                 head.w_output.launch_q6kp_screened_argmax(
                     &self.kernels,
@@ -6922,10 +6957,10 @@ impl Qwen4Cuda {
                     self.scratch.d_cur_q8.ptr(),
                     self.scratch.d_cur_ds.ptr(),
                     self.scratch.d_q6kp_xabs.ptr(),
-                    self.scratch.d_logits.ptr(),
+                    logits_ptr,
                     self.scratch.d_q6kp_meta.ptr(),
-                    self.scratch.d_am_vals.ptr(),
-                    self.scratch.d_am_idxs.ptr(),
+                    am_vals_ptr,
+                    am_idxs_ptr,
                     tail_rows,
                     0,
                 )?;
@@ -6933,9 +6968,9 @@ impl Qwen4Cuda {
                     &self.kernels,
                     &self.stream,
                     (2 + 2 * self.weights.blocks.len()) as i32,
-                    self.scratch.d_am_vals.ptr(),
-                    self.scratch.d_am_idxs.ptr(),
-                    self.scratch.d_argmax.ptr(),
+                    am_vals_ptr,
+                    am_idxs_ptr,
+                    argmax_ptr,
                     tail_rows,
                     1,
                     self.weights.vocab_offset,
@@ -6950,16 +6985,16 @@ impl Qwen4Cuda {
                     self.scratch.d_cur_q8.ptr(),
                     self.scratch.d_cur_ds.ptr(),
                     self.scratch.d_q6kp_xabs.ptr(),
-                    self.scratch.d_logits.ptr(),
+                    logits_ptr,
                     self.scratch.d_q6kp_meta.ptr(),
                     0,
-                    self.scratch.d_argmax.ptr(),
+                    argmax_ptr,
                     tail_rows,
                     0,
                 );
             }
         }
-        if head.w_output.is_q8p() && tail_rows == 1 {
+        if head.w_output.is_q8p() && tail_rows <= 16 {
             if let Some(ep) = &self.tp_ep {
                 head.w_output.launch_q8p_screened_argmax(
                     &self.kernels,
@@ -6967,21 +7002,21 @@ impl Qwen4Cuda {
                     self.scratch.d_cur_q8.ptr(),
                     self.scratch.d_cur_ds.ptr(),
                     self.scratch.d_q6kp_xabs.ptr(),
-                    self.scratch.d_logits.ptr(),
+                    logits_ptr,
                     self.scratch.d_q6kp_meta.ptr(),
-                    self.scratch.d_am_vals.ptr(),
-                    self.scratch.d_am_idxs.ptr(),
-                    1,
+                    am_vals_ptr,
+                    am_idxs_ptr,
+                    tail_rows,
                     0,
                 )?;
                 return ep.launch_vocab_argmax_ex(
                     &self.kernels,
                     &self.stream,
                     (2 + 2 * self.weights.blocks.len()) as i32,
-                    self.scratch.d_am_vals.ptr(),
-                    self.scratch.d_am_idxs.ptr(),
-                    self.scratch.d_argmax.ptr(),
-                    1,
+                    am_vals_ptr,
+                    am_idxs_ptr,
+                    argmax_ptr,
+                    tail_rows,
                     1,
                     self.weights.vocab_offset,
                     self.full_cfg.vocab_size as usize,
@@ -6995,27 +7030,15 @@ impl Qwen4Cuda {
                     self.scratch.d_cur_q8.ptr(),
                     self.scratch.d_cur_ds.ptr(),
                     self.scratch.d_q6kp_xabs.ptr(),
-                    self.scratch.d_logits.ptr(),
+                    logits_ptr,
                     self.scratch.d_q6kp_meta.ptr(),
                     0,
-                    self.scratch.d_argmax.ptr(),
-                    1,
+                    argmax_ptr,
+                    tail_rows,
                     0,
                 );
             }
         }
-        let use_df_head = self.dflash.is_some() && (tail_rows > self.ext_m.max(4) || (tail_rows > 1 && self.batch_m <= 1));
-        let (logits_ptr, am_vals_ptr, am_idxs_ptr, argmax_ptr) = if use_df_head {
-            let df = self.dflash.as_ref().unwrap();
-            (df.d_logits.ptr(), df.d_am_vals.ptr(), df.d_am_idxs.ptr(), df.d_argmax.ptr())
-        } else {
-            (
-                self.scratch.d_logits.ptr(),
-                self.scratch.d_am_vals.ptr(),
-                self.scratch.d_am_idxs.ptr(),
-                self.scratch.d_argmax.ptr(),
-            )
-        };
         head.w_output.launch_prequant(
             &self.kernels,
             &self.stream,
@@ -9492,6 +9515,44 @@ impl Qwen4Cuda {
         self.verify_dflash_ex(toks, pos0, None)
     }
 
+    fn launch_output_logits_dflash(&self, m: usize, res_ptr: u64) -> Result<()> {
+        let head = self.weights.head.as_ref().context("output head missing on last stage")?;
+        let use_df_head = self.dflash.is_some() && (m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1));
+        let logits_ptr = if use_df_head {
+            self.dflash.as_ref().unwrap().d_logits.ptr()
+        } else {
+            self.scratch.d_logits.ptr()
+        };
+        let w_out = self
+            .dflash
+            .as_ref()
+            .and_then(|df| df.dflash_w_out.as_ref())
+            .unwrap_or(&head.w_output);
+        self.launch_hc_mix(
+            m,
+            res_ptr,
+            head.out_hc_norm.ptr(),
+            &head.w_out_hc_down,
+            &head.w_out_hc_up,
+            false,
+            false,
+            false,
+            Self::linear_needs_bf16_x(w_out),
+        )?;
+        w_out.launch_prequant(
+            &self.kernels,
+            &self.stream,
+            self.scratch.d_cur_bf16.ptr(),
+            self.scratch.d_cur_q8.ptr(),
+            self.scratch.d_cur_ds.ptr(),
+            logits_ptr,
+            m,
+            1,
+            0.0,
+            0,
+        )
+    }
+
     fn verify_dflash_ex(
         &mut self,
         toks: &[u32],
@@ -9518,8 +9579,35 @@ impl Qwen4Cuda {
             }
         }
         let cap_taps = self.has_dflash();
+        let need_full_logits = row_sample.is_some()
+            && self
+                .weights
+                .head
+                .as_ref()
+                .is_some_and(|h| h.w_output.is_q6kp() || h.w_output.is_q8p());
         let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.pp.pp_stages == 1 && m < 32;
-        if use_graph {
+        if need_full_logits {
+            let res_ptr = self.scratch.d_res_hc.ptr();
+            if use_graph {
+                let bit = 1u32 << m;
+                let warmed = (self.dflash.as_ref().unwrap().verify_sample_warmed_mask & bit) != 0;
+                if let Some(ge) = self.dflash.as_ref().unwrap().verify_sample_graphs.get(&m) {
+                    ge.launch(&self.stream)?;
+                } else if !warmed {
+                    self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, false)?;
+                    self.launch_output_logits_dflash(m, res_ptr)?;
+                    self.dflash.as_mut().unwrap().verify_sample_warmed_mask |= bit;
+                } else if let Some(ge) = try_capture_graph(&self.stream, || {
+                    self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, false)?;
+                    self.launch_output_logits_dflash(m, res_ptr)
+                })? {
+                    self.dflash.as_mut().unwrap().verify_sample_graphs.insert(m, ge);
+                }
+            } else {
+                self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, false)?;
+                self.launch_output_logits_dflash(m, res_ptr)?;
+            }
+        } else if use_graph {
             let bit = 1u32 << m;
             let warmed = (self.dflash.as_ref().unwrap().verify_warmed_mask & bit) != 0;
             if let Some(ge) = self.dflash.as_ref().unwrap().verify_graphs.get(&m) {
