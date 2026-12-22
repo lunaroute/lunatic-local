@@ -3612,12 +3612,20 @@ impl CudaEngine {
                     out.push(t);
                     sink(t)
                 };
-                let stats = if greedy && runner.has_dflash() && runner.dflash_is_synced() {
-                    runner.generate_stream_dflash(ids, max_new, &mut wrapped)?
+                let stats = if runner.has_dflash() && runner.dflash_is_synced() {
+                    if greedy {
+                        runner.generate_stream_dflash(ids, max_new, &mut wrapped)?
+                    } else {
+                        runner.generate_stream_dflash_sampled(ids, max_new, sample, &mut wrapped)?
+                    }
                 } else if greedy && runner.has_mtp && *n_draft > 0 {
                     runner.generate_stream_mtp(ids, max_new, *n_draft, &mut wrapped)?
                 } else if let Some((sc, seed)) = sample {
-                    if !greedy && runner.has_mtp && *n_draft > 0 && Qwen4Cuda::can_stochastic_mtp(sc) {
+                    if !greedy
+                        && runner.has_mtp
+                        && *n_draft > 0
+                        && (crate::qwen4::can_gpu_row_sample(true, 1, sc) || Qwen4Cuda::can_stochastic_mtp(sc))
+                    {
                         runner.generate_stream_mtp_sampled_synced(ids, max_new, *n_draft, sc, seed, None, &mut wrapped)?
                     } else {
                         runner.generate_stream(ids, max_new, sample, &mut wrapped)?
@@ -3878,10 +3886,20 @@ impl CudaEngine {
         max_new: usize,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        self.generate_stream_plain_qwen4_sampled(ids, max_new, None, sink)
+    }
+
+    pub fn generate_stream_plain_qwen4_sampled(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
         match self {
             Self::Qwen4Tp1 { runner, .. } => {
                 let mut out = Vec::with_capacity(max_new.min(256));
-                let stats = runner.generate_stream(ids, max_new, None, &mut |t| {
+                let stats = runner.generate_stream(ids, max_new, sample, &mut |t| {
                     out.push(t);
                     sink(t)
                 })?;

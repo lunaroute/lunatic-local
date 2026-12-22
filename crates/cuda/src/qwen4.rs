@@ -12,7 +12,7 @@
 //! - Captured CUDA Graphs for `M=1` decode, `M=2..4` MTP verify, and `blk.40` draft/catch-up, plus GPU-resident
 //!   multi-turn `PrefixSlot` recurrent state caching (`~0.5 ms` restore).
 
-use crate::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscQuantXArgs};
+use crate::params::{Ink2VocabRedArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscQuantXArgs};
 use crate::qsc_cuda::{qsc_pdl_enabled, stream_bytes_per_block, QscLinear, QscMoeExperts};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
@@ -1801,6 +1801,16 @@ struct Qwen4Weights {
     mtp: Option<DevMtp>,
 }
 
+/// Returns `true` when single-GPU (`TP=1`, `PP=1`) `Qwen4Cuda` can run full-vocabulary on-GPU
+/// position-seeded `ink2_sample_rows_f32` sampling across `M=1`, `MTP` (`m <= 4`), and `DFlash-2` (`m <= 8`).
+#[inline]
+pub fn can_gpu_row_sample(tp_is_single: bool, pp_stages: usize, cfg: &CudaSampleCfg) -> bool {
+    tp_is_single
+        && pp_stages == 1
+        && cfg.temp > 0.0
+        && std::env::var("LUNATIC_GPU_ROW_SAMPLE").ok().as_deref() != Some("0")
+}
+
 /// Returns `true` when `head.w_output`'s `codes` stream has been permuted out of canonical
 /// row-major `.qsc` layout (`Q6KP` split-plane or `NVFP4` `16×64` MMA tile repack), requiring
 /// `DFlashCuda` dynamic shortlist row gathering (`df_gather_shortlist_rows`) to use an unpacked
@@ -2571,6 +2581,8 @@ struct Q4Scratch {
     d_q6kp_xabs: DeviceBuffer,
     d_q6kp_meta: DeviceBuffer,
     d_sample_cfg: DeviceBuffer,
+    d_row_sample_temps: DeviceBuffer,
+    d_row_sample_seeds: DeviceBuffer,
     // MTP scratch
     d_mtp_tok: DeviceBuffer,
     d_mtp_frame: DeviceBuffer,
@@ -2796,6 +2808,8 @@ impl Q4Scratch {
             d_q6kp_xabs: alloc(4 * (e / 16).max(1) * 4)?,
             d_q6kp_meta: alloc(4 * 32)?,
             d_sample_cfg: alloc(64)?,
+            d_row_sample_temps: alloc(16 * 16)?,
+            d_row_sample_seeds: alloc(16 * 8)?,
             d_mtp_tok: alloc(32)?,
             d_mtp_frame: alloc(128)?,
             d_mtp_tok_emb: alloc(e * 4)?,
@@ -2945,6 +2959,8 @@ pub struct Qwen4Cuda {
     graph_batch_sample_m2: Option<GraphExec>,
     graph_batch_sample_m3: Option<GraphExec>,
     graph_batch_sample_m4: Option<GraphExec>,
+    graph_row_sample_logits: [Option<GraphExec>; 9],
+    row_sample_logits_warmed_mask: u32,
     graph_batch_ext: Option<GraphExec>,
     graph_mtp_draft: Option<GraphExec>,
     graph_mtp_draft_k: Option<(usize, GraphExec)>,
@@ -4096,6 +4112,8 @@ impl Qwen4Cuda {
             graph_batch_sample_m2: None,
             graph_batch_sample_m3: None,
             graph_batch_sample_m4: None,
+            graph_row_sample_logits: std::array::from_fn(|_| None),
+            row_sample_logits_warmed_mask: 0,
             graph_batch_ext: None,
             graph_mtp_draft: None,
             graph_mtp_draft_k: None,
@@ -4425,6 +4443,8 @@ impl Qwen4Cuda {
                 self.graph_batch_m2 = None;
                 self.graph_batch_m3 = None;
                 self.graph_batch_m4 = None;
+                self.graph_row_sample_logits = std::array::from_fn(|_| None);
+                self.row_sample_logits_warmed_mask = 0;
                 self.graph_batch_ext = None;
                 self.m1_warmed = false;
                 self.batch_warmed = false;
@@ -8088,8 +8108,17 @@ impl Qwen4Cuda {
     ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let k_max = n_draft.min(self.batch_m.saturating_sub(1));
+        if draft_sync.is_none()
+            && self.has_mtp
+            && k_max > 0
+            && self.mtp_is_synced()
+            && can_gpu_row_sample(self.tp_ep.is_none(), self.pp.pp_stages, cfg)
+            && std::env::var("LUNATIC_STOCHASTIC_MTP").ok().as_deref() != Some("0")
+        {
+            return self.generate_stream_mtp_ex(prompt, max_new, n_draft, None, Some((cfg, rng)), sink);
+        }
         if !self.has_mtp || k_max == 0 || !Self::can_stochastic_mtp(cfg) || !self.mtp_is_synced() {
-            return self.generate_stream_sampled_gpu(prompt, max_new, cfg, rng, sink);
+            return self.generate_stream(prompt, max_new, Some((cfg, rng)), sink);
         }
 
         // Sampling RNG index partition: `tp2_sample_verify_reduce` consumes `fmix(rng + k*G)` for
@@ -9184,6 +9213,178 @@ impl Qwen4Cuda {
         Ok(stats)
     }
 
+    /// Position-seeded full-vocabulary on-GPU row sampler (`ink2_sample_rows_f32`) for `TP=1, PP=1`.
+    fn sample_logits_rows_gpu(
+        &self,
+        logits_ptr: u64,
+        out_tok_buf: &DeviceBuffer,
+        m: usize,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        start_out_idx: usize,
+    ) -> Result<Vec<u32>> {
+        ensure!((1..=16).contains(&m), "sample_logits_rows_gpu m={m} out of 1..=16");
+        let row = [cfg.temp, cfg.top_p, cfg.min_p, cfg.top_k as f32];
+        let mut params = [[0.0f32; 4]; 16];
+        let mut seeds = [0u64; 16];
+        for j in 0..m {
+            params[j] = row;
+            seeds[j] = crate::host::inkling_sample_seed(base_seed, start_out_idx + j);
+        }
+        self.scratch.d_row_sample_temps.write_async(0, bytemuck::cast_slice(&params[..m]), &self.stream)?;
+        self.scratch.d_row_sample_seeds.write_async(0, bytemuck::cast_slice(&seeds[..m]), &self.stream)?;
+        let mut sa = Ink2VocabRedArgs {
+            logits: logits_ptr,
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: out_tok_buf.ptr(),
+            temp_ptr: self.scratch.d_row_sample_temps.ptr(),
+            rng_ptr: self.scratch.d_row_sample_seeds.ptr(),
+            rows: m as i32,
+            vocab_size: self.weights.local_vocab as i32,
+            unpadded_vocab: self.full_cfg.vocab_size as i32,
+            num_parts: 0,
+        };
+        unsafe {
+            self.kernels.launch(
+                "ink2_sample_rows_f32",
+                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
+                &mut sa,
+            )?;
+        }
+        self.stream.synchronize()?;
+        let mut out_i32 = vec![0i32; m];
+        out_tok_buf.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        Ok(out_i32.into_iter().map(|v| v as u32).collect())
+    }
+
+    fn prefill_row_sampled(&mut self, prompt: &[u32], with_mtp: bool, cfg: &CudaSampleCfg, base_seed: u64) -> Result<u32> {
+        let _ = self.prefill(prompt, with_mtp)?;
+        let head = self.weights.head.as_ref().context("output head missing on last stage")?;
+        if head.w_output.is_q6kp() || head.w_output.is_q8p() {
+            head.w_output.launch_prequant(
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_cur_bf16.ptr(),
+                self.scratch.d_cur_q8.ptr(),
+                self.scratch.d_cur_ds.ptr(),
+                self.scratch.d_logits.ptr(),
+                1,
+                1,
+                0.0,
+                0,
+            )?;
+        }
+        let drawn = self.sample_logits_rows_gpu(
+            self.scratch.d_logits.ptr(),
+            &self.scratch.d_argmax,
+            1,
+            cfg,
+            base_seed,
+            0,
+        )?;
+        Ok(drawn[0])
+    }
+
+    fn step_m1_row_sampled(
+        &mut self,
+        tok: u32,
+        pos: usize,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        out_idx: usize,
+    ) -> Result<u32> {
+        self.advance_sampled(tok, pos, None)?;
+        let drawn = self.sample_logits_rows_gpu(
+            self.scratch.d_logits.ptr(),
+            &self.scratch.d_argmax,
+            1,
+            cfg,
+            base_seed,
+            out_idx,
+        )?;
+        Ok(drawn[0])
+    }
+
+    fn launch_trunk_body_logits_batch(&self, m: usize) -> Result<()> {
+        self.launch_trunk_body(m, 0)?;
+        let head = self.weights.head.as_ref().context("output head missing on last stage")?;
+        self.launch_hc_mix(
+            m,
+            self.scratch.d_res_hc.ptr(),
+            head.out_hc_norm.ptr(),
+            &head.w_out_hc_down,
+            &head.w_out_hc_up,
+            false,
+            false,
+            false,
+            Self::linear_needs_bf16_x(&head.w_output),
+        )?;
+        head.w_output.launch_prequant(
+            &self.kernels,
+            &self.stream,
+            self.scratch.d_cur_bf16.ptr(),
+            self.scratch.d_cur_q8.ptr(),
+            self.scratch.d_cur_ds.ptr(),
+            self.scratch.d_logits.ptr(),
+            m,
+            1,
+            0.0,
+            0,
+        )
+    }
+
+    fn step_batch_row_sampled(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        start_out_idx: usize,
+    ) -> Result<Vec<u32>> {
+        let m = tokens.len();
+        ensure!(
+            m == self.batch_m
+                || m == self.ext_m
+                || (m == 2 && self.batch_m >= 2)
+                || (m == 3 && self.batch_m >= 3)
+                || (m == 4 && self.can_m4),
+            "step_batch_row_sampled expected {}, 2, 3, 4, or {} tokens, got {}",
+            self.batch_m,
+            self.ext_m,
+            m
+        );
+        ensure!(pos0 + m <= self.ctx_cap, "pos0+m {} exceeds ctx {}", pos0 + m, self.ctx_cap);
+        self.ctx.bind()?;
+        self.stage_trunk_inputs(tokens, pos0, true)?;
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && m < self.graph_row_sample_logits.len();
+        if use_graph {
+            let bit = 1u32 << m;
+            if let Some(exec) = self.graph_row_sample_logits[m].as_ref() {
+                exec.launch(&self.stream)?;
+            } else if (self.row_sample_logits_warmed_mask & bit) == 0 {
+                self.launch_trunk_body_logits_batch(m)?;
+                self.row_sample_logits_warmed_mask |= bit;
+            } else {
+                self.graph_row_sample_logits[m] = try_capture_graph(&self.stream, || self.launch_trunk_body_logits_batch(m))?;
+            }
+        } else {
+            self.launch_trunk_body_logits_batch(m)?;
+        }
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
+        self.sample_logits_rows_gpu(
+            self.scratch.d_logits.ptr(),
+            &self.scratch.d_argmax,
+            m,
+            cfg,
+            base_seed,
+            start_out_idx,
+        )
+    }
+
     /// Plain autoregressive streaming decode (greedy or sampled on `TP=1`; greedy on `TP=2` or coordinated externally).
     pub fn generate_stream(
         &mut self,
@@ -9196,6 +9397,30 @@ impl Qwen4Cuda {
         let mut stats = CudaSpecStats::default();
         let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
         if let Some((sc, seed)) = sample {
+            if !greedy && can_gpu_row_sample(self.tp_ep.is_none(), self.pp.pp_stages, sc) {
+                let t0 = std::time::Instant::now();
+                let with_mtp = self.has_mtp && self.mtp_is_synced();
+                let mut next_tok = self.prefill_row_sampled(prompt, with_mtp, sc, seed)?;
+                let prompt_end_len = self.tok_hist.len();
+                let _ = self.save_prefix_ckpt_kind(with_mtp, prefix_cache::AnchorKind::PromptEnd, true);
+                stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+                let mut pos = self.tok_hist.len();
+                for i in 0..max_new {
+                    if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx_cap {
+                        break;
+                    }
+                    let tv = std::time::Instant::now();
+                    next_tok = self.step_m1_row_sampled(next_tok, pos, sc, seed, i + 1)?;
+                    stats.verify_secs += tv.elapsed().as_secs_f64();
+                    stats.rounds += 1;
+                    pos += 1;
+                }
+                if self.tok_hist.len() > prompt_end_len {
+                    let _ = self.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::GenEnd, true);
+                }
+                return Ok(stats);
+            }
             if !greedy && Self::can_gpu_sample(sc) {
                 return self.generate_stream_sampled_gpu(prompt, max_new, sc, seed, sink);
             }
@@ -9238,6 +9463,15 @@ impl Qwen4Cuda {
     }
 
     fn verify_dflash(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
+        self.verify_dflash_ex(toks, pos0, None)
+    }
+
+    fn verify_dflash_ex(
+        &mut self,
+        toks: &[u32],
+        pos0: usize,
+        row_sample: Option<(&CudaSampleCfg, u64, usize)>,
+    ) -> Result<Vec<u32>> {
         let m = toks.len();
         let max_b = self.dflash.as_ref().context("DFlash not attached")?.max_b;
         ensure!((2..=max_b).contains(&m), "verify_dflash m={m} out of 2..={max_b}");
@@ -9275,10 +9509,20 @@ impl Qwen4Cuda {
         } else {
             self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true)?;
         }
+        let use_df_head = m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1);
+        if let Some((cfg, seed, start_out_idx)) = row_sample {
+            self.stage_dma_pending = false;
+            self.mtp_dma_pending = false;
+            return if use_df_head {
+                let df = self.dflash.as_ref().unwrap();
+                self.sample_logits_rows_gpu(df.d_logits.ptr(), &df.d_argmax, m, cfg, seed, start_out_idx)
+            } else {
+                self.sample_logits_rows_gpu(self.scratch.d_logits.ptr(), &self.scratch.d_argmax, m, cfg, seed, start_out_idx)
+            };
+        }
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
         self.mtp_dma_pending = false;
-        let use_df_head = m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1);
         let mut out_i32 = vec![0i32; m];
         if use_df_head {
             let df = self.dflash.as_ref().unwrap();
@@ -9376,7 +9620,23 @@ impl Qwen4Cuda {
         max_new: usize,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        self.generate_stream_dflash_synced(prompt, max_new, None, sink)
+        self.generate_stream_dflash_ex(prompt, max_new, None, None, sink)
+    }
+
+    pub fn generate_stream_dflash_sampled(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let row_sample = sample.filter(|(sc, _)| sc.temp > 0.0);
+        if let Some((sc, _)) = row_sample {
+            if !can_gpu_row_sample(self.tp_ep.is_none(), self.pp.pp_stages, sc) {
+                return self.generate_stream(prompt, max_new, sample, sink);
+            }
+        }
+        self.generate_stream_dflash_ex(prompt, max_new, None, row_sample, sink)
     }
 
     pub fn generate_stream_dflash_synced(
@@ -9386,14 +9646,29 @@ impl Qwen4Cuda {
         draft_sync: Option<(&TpDraftSync, bool)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_dflash_ex(prompt, max_new, draft_sync, None, sink)
+    }
+
+    fn generate_stream_dflash_ex(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        draft_sync: Option<(&TpDraftSync, bool)>,
+        row_sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let is_worker = matches!(draft_sync, Some((_, false)));
         if self.dflash.is_none() || (!is_worker && (!self.has_dflash() || !self.dflash_is_synced())) {
-            return self.generate_stream(prompt, max_new, None, sink);
+            return self.generate_stream(prompt, max_new, row_sample, sink);
         }
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut next_tok = self.prefill(prompt, false)?;
+        let mut next_tok = if let Some((sc, seed)) = row_sample {
+            self.prefill_row_sampled(prompt, false, sc, seed)?
+        } else {
+            self.prefill(prompt, false)?
+        };
         let prompt_end_len = self.tok_hist.len();
         let _ = self.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::PromptEnd, true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -9493,7 +9768,11 @@ impl Qwen4Cuda {
                     sync.publish_batch(sync_round, 1, 0, &[next_tok]);
                 }
                 let tv = std::time::Instant::now();
-                let pred = self.step_m1(next_tok, pos)?;
+                let pred = if let Some((sc, seed)) = row_sample {
+                    self.step_m1_row_sampled(next_tok, pos, sc, seed, emitted)?
+                } else {
+                    self.step_m1(next_tok, pos)?
+                };
                 stats.verify_secs += tv.elapsed().as_secs_f64();
                 stats.rounds += 1;
                 pos += 1;
@@ -9531,7 +9810,11 @@ impl Qwen4Cuda {
             }
 
             let tv = std::time::Instant::now();
-            let preds = self.verify_dflash(&batch, pos)?;
+            let preds = self.verify_dflash_ex(
+                &batch,
+                pos,
+                row_sample.map(|(sc, seed)| (sc, seed, emitted)),
+            )?;
             let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
             let bonus = preds[n_acc];
 
@@ -9618,15 +9901,31 @@ impl Qwen4Cuda {
         draft_sync: Option<(&TpDraftSync, bool)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_mtp_ex(prompt, max_new, n_draft, draft_sync, None, sink)
+    }
+
+    fn generate_stream_mtp_ex(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        n_draft: usize,
+        draft_sync: Option<(&TpDraftSync, bool)>,
+        row_sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let k_max = n_draft.min(self.batch_m.saturating_sub(1));
         if !self.has_mtp || k_max == 0 || !self.mtp_is_synced() {
-            return self.generate_stream(prompt, max_new, None, sink);
+            return self.generate_stream(prompt, max_new, row_sample, sink);
         }
 
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut next_tok = self.prefill(prompt, true)?;
+        let mut next_tok = if let Some((sc, seed)) = row_sample {
+            self.prefill_row_sampled(prompt, true, sc, seed)?
+        } else {
+            self.prefill(prompt, true)?
+        };
         let prompt_end_len = self.tok_hist.len();
         let _ = self.save_prefix_ckpt_kind(true, prefix_cache::AnchorKind::PromptEnd, true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -9720,20 +10019,35 @@ impl Qwen4Cuda {
 
             // 2. Verify `[next_tok, drafts...]` in ONE batched `verify_m`-token trunk pass (`2`, `3`, or `8`)
             let tv = std::time::Instant::now();
-            let preds = self.step_batch(&block[..verify_m], pos)?;
+            let preds = if let Some((sc, seed)) = row_sample {
+                self.step_batch_row_sampled(&block[..verify_m], pos, sc, seed, emitted)?
+            } else {
+                self.step_batch(&block[..verify_m], pos)?
+            };
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
 
-            // 3. Exact greedy verification
+            // 3. Exact greedy / position-seeded verification
             let mut n_acc = 0usize;
             while n_acc < n_verify_drafts && preds[n_acc] == block[1 + n_acc] {
                 n_acc += 1;
             }
             stats.accepted += n_acc;
-            let n_kept = n_acc + 1;
+
+            // 4. Emit accepted drafts first so `n_kept` never commits past `max_new` or an early stop sink
+            let mut stopped_at: Option<usize> = None;
+            for (j, &dt) in block[1..1 + n_acc].iter().enumerate() {
+                emitted += 1;
+                if !sink(dt) || emitted >= max_new {
+                    stopped = true;
+                    stopped_at = Some(j + 1);
+                    break;
+                }
+            }
+            let n_kept = stopped_at.unwrap_or(n_acc + 1);
             last_kept = n_kept;
 
-            // 4. Zero-copy circular commit of GDN / conv / PLE state + suffix table update
+            // 5. Zero-copy circular commit of GDN / conv / PLE state + suffix table update
             self.commit_state(n_kept)?;
             for j in 0..n_kept {
                 let p = pos + j;
@@ -9749,21 +10063,12 @@ impl Qwen4Cuda {
             pos += n_kept;
             self.mtp_kv_len = pos;
 
-            // 5. Immediately emit accepted + bonus tokens to HTTP SSE BEFORE running post-verify `blk.40`!
-            for &dt in &block[1..1 + n_acc] {
-                if emitted >= max_new || !sink(dt) {
-                    stopped = true;
-                    break;
-                }
-                emitted += 1;
-            }
             let bonus = preds[n_acc];
             if !stopped && emitted < max_new {
+                emitted += 1;
+                next_tok = bonus;
                 if !sink(bonus) {
                     stopped = true;
-                } else {
-                    emitted += 1;
-                    next_tok = bonus;
                 }
             }
 
@@ -9888,7 +10193,11 @@ impl Qwen4Cuda {
         }
         while !stopped && emitted < max_new && pos < self.ctx_cap {
             let tv = std::time::Instant::now();
-            let pred = self.step_m1(next_tok, pos)?;
+            let pred = if let Some((sc, seed)) = row_sample {
+                self.step_m1_row_sampled(next_tok, pos, sc, seed, emitted)?
+            } else {
+                self.step_m1(next_tok, pos)?
+            };
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             if aux_tail {
@@ -10118,6 +10427,18 @@ fn q4_qsa_layer_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_gpu_row_sample_accepts_default_qwen4_and_openai_sampling_on_tp1() {
+        let qwen_def = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        let oai_def = CudaSampleCfg { temp: 0.7, top_k: 0, top_p: 0.95, min_p: 0.0 };
+        let greedy = CudaSampleCfg { temp: 0.0, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        assert!(super::can_gpu_row_sample(true, 1, &qwen_def));
+        assert!(super::can_gpu_row_sample(true, 1, &oai_def));
+        assert!(!super::can_gpu_row_sample(true, 1, &greedy));
+        assert!(!super::can_gpu_row_sample(false, 1, &qwen_def)); // TP=2 uses tp2_sample_topk
+        assert!(!super::can_gpu_row_sample(true, 2, &qwen_def));  // PP>1 excluded
+    }
 
     #[test]
     fn qwen4_dflash_unpacked_lm_head_guard_covers_q6kp_and_nvfp4_rep_not_q8p() {
