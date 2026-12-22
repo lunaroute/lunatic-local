@@ -2850,6 +2850,9 @@ impl QscMoeExperts {
                         | Canonical::Iq2S
                         | Canonical::Iq2Xs
                         | Canonical::Iq4Nl
+                        | Canonical::Iq4Xs
+                        | Canonical::Q5K
+                        | Canonical::Q6K
                         | Canonical::Iq1S
                         | Canonical::Iq1M
                 ))
@@ -2858,15 +2861,18 @@ impl QscMoeExperts {
         let m1_k2 = match self.w2_canonical {
             Canonical::Nvfp4 if is_m1_w2_8l => Some("qsc_moe_w2_nvfp4_m1_8l"),
             Canonical::Nvfp4 => Some("qsc_moe_w2_nvfp4_m1"),
+            Canonical::Iq4Xs if is_m1_w2_8l => Some("qsc_moe_w2_iq4xs_m1_8l"),
             Canonical::Iq4Xs => Some("qsc_moe_w2_iq4xs_m1"),
             Canonical::Iq4Nl if is_m1_w2_8l => Some("qsc_moe_w2_iq4nl_m1_8l"),
             Canonical::Iq4Nl => Some("qsc_moe_w2_iq4nl_m1"),
             Canonical::Q4K => Some("qsc_moe_w2_q4k_m1"),
+            Canonical::Q5K if is_m1_w2_8l => Some("qsc_moe_w2_q5k_m1_8l"),
             Canonical::Q5K => Some("qsc_moe_w2_q5k_m1"),
             Canonical::Q8 if is_m1_w2_8l => Some("qsc_moe_w2_q8_m1_8l"),
             Canonical::Q8 => Some("qsc_moe_w2_q8_m1"),
             Canonical::Q2K => Some("qsc_moe_w2_q2k_m1"),
             Canonical::Q3K => Some("qsc_moe_w2_q3k_m1"),
+            Canonical::Q6K if is_m1_w2_8l => Some("qsc_moe_w2_q6k_m1_8l"),
             Canonical::Q6K => Some("qsc_moe_w2_q6k_m1"),
             Canonical::Q4_0 => Some("qsc_moe_w2_q4_0_m1"),
             Canonical::Q5_0 => Some("qsc_moe_w2_q5_0_m1"),
@@ -2901,8 +2907,7 @@ impl QscMoeExperts {
                 }
             }
             if let Some(k2_m1) = m1_k2 {
-                let use_4l = (self.w2_canonical == Canonical::Q4K
-                    || (self.w2_canonical == Canonical::Q5K && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0")))
+                let use_4l = self.w2_canonical == Canonical::Q4K
                     && self.inter > 0
                     && (self.inter & 255) == 0
                     && (act_kind & 0x100) != 0
@@ -2956,6 +2961,7 @@ impl QscMoeExperts {
                             | Canonical::Iq2Xs
                             | Canonical::Q4K
                             | Canonical::Q5K
+                            | Canonical::Q6K
                             | Canonical::Iq4Nl
                             | Canonical::Iq1S
                             | Canonical::Iq1M
@@ -2978,6 +2984,7 @@ impl QscMoeExperts {
                             | Canonical::Iq4Nl
                             | Canonical::Iq4Xs
                             | Canonical::Q5K
+                            | Canonical::Q6K
                             | Canonical::Iq1S
                             | Canonical::Iq1M
                     ))
@@ -3023,6 +3030,7 @@ impl QscMoeExperts {
                     Canonical::Iq2Xs if use_w13_16_spec => "qsc_moe_w13_iq2xs_o1_16_lpt",
                     Canonical::Q4K if use_w13_16_spec => "qsc_moe_w13_q4k_o1_16_lpt",
                     Canonical::Q5K if use_w13_16_spec => "qsc_moe_w13_q5k_o1_16_lpt",
+                    Canonical::Q6K if use_w13_16_spec => "qsc_moe_w13_q6k_o1_16_lpt",
                     Canonical::Iq4Nl if use_w13_16_spec => "qsc_moe_w13_iq4nl_o1_16_lpt",
                     Canonical::Iq1S if use_w13_16_spec => "qsc_moe_w13_iq1s_o1_16_lpt",
                     Canonical::Iq1M if use_w13_16_spec => "qsc_moe_w13_iq1m_o1_16_lpt",
@@ -3061,6 +3069,7 @@ impl QscMoeExperts {
                 Canonical::Iq4Xs => "qsc_moe_w2_iq4xs_dp4a",
                 Canonical::Iq4Nl => "qsc_moe_w2_iq4nl_dp4a",
                 Canonical::Q5K if use_w2_8l_lpt => "qsc_moe_w2_q5k_o1_8l_lpt",
+                Canonical::Q6K if use_w2_8l_lpt => "qsc_moe_w2_q6k_o1_8l_lpt",
                 Canonical::Iq1S if use_w2_8l_lpt => "qsc_moe_w2_iq1s_o1_8l_lpt",
                 Canonical::Iq1M if use_w2_8l_lpt => "qsc_moe_w2_iq1m_o1_8l_lpt",
                 Canonical::Q8 if use_w2_8l_lpt => "qsc_moe_w2_q8_o1_8l_lpt",

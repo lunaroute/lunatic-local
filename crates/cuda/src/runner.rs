@@ -2232,7 +2232,7 @@ impl InklingCuda {
                 h_cfgs[i * 4] = cfg.temp;
                 h_cfgs[i * 4 + 1] = cfg.top_p;
                 h_cfgs[i * 4 + 2] = cfg.min_p;
-                h_cfgs[i * 4 + 3] = cfg.top_k as f32;
+                h_cfgs[i * 4 + 3] = crate::host::clamp_gpu_sample_top_k_f32(cfg.top_k);
                 h_seeds[i] = seed;
             }
         }
@@ -2329,7 +2329,7 @@ impl InklingCuda {
                         cfgs[dst_i * 4] = c.temp;
                         cfgs[dst_i * 4 + 1] = c.top_p;
                         cfgs[dst_i * 4 + 2] = c.min_p;
-                        cfgs[dst_i * 4 + 3] = c.top_k as f32;
+                        cfgs[dst_i * 4 + 3] = crate::host::clamp_gpu_sample_top_k_f32(c.top_k);
                         seeds[dst_i] = s;
                     }
                 };
@@ -2413,7 +2413,7 @@ impl InklingCuda {
                     h_cfgs[b_i * 4] = c.temp;
                     h_cfgs[b_i * 4 + 1] = c.top_p;
                     h_cfgs[b_i * 4 + 2] = c.min_p;
-                    h_cfgs[b_i * 4 + 3] = c.top_k as f32;
+                    h_cfgs[b_i * 4 + 3] = crate::host::clamp_gpu_sample_top_k_f32(c.top_k);
                     h_seeds[b_i] = s;
                 }
             }
@@ -2517,7 +2517,7 @@ impl InklingCuda {
                             f_cfgs[fi * 4] = c.temp;
                             f_cfgs[fi * 4 + 1] = c.top_p;
                             f_cfgs[fi * 4 + 2] = c.min_p;
-                            f_cfgs[fi * 4 + 3] = c.top_k as f32;
+                            f_cfgs[fi * 4 + 3] = crate::host::clamp_gpu_sample_top_k_f32(c.top_k);
                             f_seeds[fi] = s;
                         }
                     }
@@ -3278,7 +3278,7 @@ impl InklingCuda {
     }
 
     fn write_slot_sample_cfg(&self, cfg: &CudaSampleCfg) -> Result<()> {
-        let row = [cfg.temp, cfg.top_p, cfg.min_p, cfg.top_k as f32];
+        let row = [cfg.temp, cfg.top_p, cfg.min_p, crate::host::clamp_gpu_sample_top_k_f32(cfg.top_k)];
         let rows = [row; MAX_SPEC_WIDTH];
         self.slot.d_sample_temps.write_async(0, bytemuck::cast_slice(&rows), &self.stream)
     }

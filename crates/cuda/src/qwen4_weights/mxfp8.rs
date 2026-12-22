@@ -5,6 +5,20 @@ use crate::params::Q4PackMxfp8Args;
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "linux")]
+fn advise_dontneed_mmap_slice(slice: &[u8]) {
+    let page = 4096usize;
+    let beg = (slice.as_ptr() as usize).next_multiple_of(page);
+    let end = (slice.as_ptr() as usize + slice.len()) & !(page - 1);
+    if end > beg {
+        unsafe {
+            libc::madvise(beg as *mut libc::c_void, end - beg, libc::MADV_DONTNEED);
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn advise_dontneed_mmap_slice(_slice: &[u8]) {}
+
 // Materialize just the small inverse-scale grid. Accept tensor/per-expert
 // scalars and both fused and split 128x128 grids. Gate and up may share a
 // block when a fused tensor's half-height is not a multiple of 128.
@@ -183,6 +197,19 @@ pub(super) fn load(
             unsafe { kernels.launch("q4_pack_mxfp8_experts", &cfg, &mut args)? };
             // Keep both host slices alive and immutable until the batch is consumed.
             stream.synchronize()?;
+            if fused_weights.is_none() {
+                for ei in first..first + count {
+                    let name = format!("{layer}.mlp.experts.{ei}.{proj}.weight");
+                    if let Ok(raw) = st.get(&name, Dtype::F8E4M3, &[full_rows, full_cols]) {
+                        advise_dontneed_mmap_slice(raw);
+                    }
+                }
+            }
+        }
+        if let Some(all) = fused_weights {
+            if down || projection == 1 {
+                advise_dontneed_mmap_slice(all);
+            }
         }
     }
     Ok(DevExperts::Mxfp8 {

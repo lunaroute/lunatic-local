@@ -2196,3 +2196,92 @@ fn qwen4_device_ple_gather_matches_cpu_across_shards_and_eos() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ink2_sample_rows_f32_multi_row_matches_single_row_position_seeds() -> Result<()> {
+    let qwen_def = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    assert!(cuda::qwen4::can_gpu_row_sample(true, 1, &qwen_def));
+    assert!(!cuda::qwen4::can_gpu_row_sample(false, 1, &qwen_def));
+
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+    let rows = 8usize;
+    let vocab = 4096usize;
+    let h_logits: Vec<f32> = (0..rows * vocab)
+        .map(|i| {
+            let r = (i / vocab) as f32;
+            let c = (i % vocab) as f32;
+            ((c * 0.173 + r * 1.91).sin() * 3.5) + ((c * 0.031 - r * 0.77).cos() * 1.8)
+        })
+        .collect();
+    let d_logits = DeviceBuffer::alloc(&ctx, h_logits.len() * 4)?;
+    d_logits.write(0, bytemuck::cast_slice(&h_logits))?;
+    let d_temps = DeviceBuffer::alloc(&ctx, rows * 16)?;
+    let d_seeds = DeviceBuffer::alloc(&ctx, rows * 8)?;
+    let d_out_batch = DeviceBuffer::alloc(&ctx, rows * 4)?;
+    let d_out_single = DeviceBuffer::alloc(&ctx, 4)?;
+
+    let base_seed = 7_632_647_173_703_958_409u64;
+    for params in [
+        [0.6f32, 0.95, 0.0, 20.0],
+        [0.8f32, 0.90, 0.05, 0.0],
+    ] {
+        let temps_vec: Vec<[f32; 4]> = vec![params; rows];
+        let seeds_vec: Vec<u64> = (0..rows)
+            .map(|j| cuda::host::inkling_sample_seed(base_seed, j))
+            .collect();
+        d_temps.write(0, bytemuck::cast_slice(&temps_vec))?;
+        d_seeds.write(0, bytemuck::cast_slice(&seeds_vec))?;
+        d_out_batch.zero()?;
+        let mut ba = cuda::params::Ink2VocabRedArgs {
+            logits: d_logits.ptr(),
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: d_out_batch.ptr(),
+            temp_ptr: d_temps.ptr(),
+            rng_ptr: d_seeds.ptr(),
+            rows: rows as i32,
+            vocab_size: vocab as i32,
+            unpadded_vocab: vocab as i32,
+            num_parts: 0,
+        };
+        unsafe {
+            kernels.launch("ink2_sample_rows_f32", &LaunchConfig::new([rows as u32, 1, 1], [256, 1, 1], &stream), &mut ba)?;
+        }
+        stream.synchronize()?;
+        let mut batch_ids = vec![0i32; rows];
+        d_out_batch.read(0, bytemuck::cast_slice_mut(&mut batch_ids))?;
+
+        for j in 0..rows {
+            d_temps.write(0, bytemuck::cast_slice(&[params]))?;
+            d_seeds.write(0, bytemuck::cast_slice(&[cuda::host::inkling_sample_seed(base_seed, j)]))?;
+            d_out_single.zero()?;
+            let mut sa = cuda::params::Ink2VocabRedArgs {
+                logits: d_logits.ptr() + (j * vocab * 4) as u64,
+                draft_logits: 0,
+                anchor_tok: 0,
+                part_vals: 0,
+                part_idxs: 0,
+                out_tok: d_out_single.ptr(),
+                temp_ptr: d_temps.ptr(),
+                rng_ptr: d_seeds.ptr(),
+                rows: 1,
+                vocab_size: vocab as i32,
+                unpadded_vocab: vocab as i32,
+                num_parts: 0,
+            };
+            unsafe {
+                kernels.launch("ink2_sample_rows_f32", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut sa)?;
+            }
+            stream.synchronize()?;
+            let mut single_id = [0i32; 1];
+            d_out_single.read(0, bytemuck::cast_slice_mut(&mut single_id))?;
+            assert_eq!(batch_ids[j], single_id[0], "row {j} mismatch for params {params:?}");
+        }
+    }
+    Ok(())
+}
+

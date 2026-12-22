@@ -749,13 +749,26 @@ fn qwen38_flash_next_pp_tp_end_to_end_parity() -> Result<()> {
         assert!(eng.last_prefix_hit() >= prompt.len(), "{label}: prefix cache miss on turn 2");
         assert_eq!(t2_toks, ref_t2_toks, "{label}: turn-2 multi-turn decode mismatch");
 
-        // 5. Stochastic GPU-sampled MTP decode smoke (zero NaN/panic, deterministic with fixed seed)
+        // 5. Stochastic GPU-sampled MTP decode parity vs M=1 + mid-block early-stop contract
         let scfg = CudaSampleCfg { temp: 0.7, top_p: 0.9, min_p: 0.05, top_k: 32 };
         eng.reset()?;
-        let (s1, _) = eng.generate_stream(&prompt, 6, Some((&scfg, 12345)), &mut |_| true)?;
+        let (s1, st_s1) = eng.generate_stream(&prompt, 8, Some((&scfg, 12345)), &mut |_| true)?;
         eng.reset()?;
-        let (s2, _) = eng.generate_stream(&prompt, 6, Some((&scfg, 12345)), &mut |_| true)?;
+        let (s2, _) = eng.generate_stream(&prompt, 8, Some((&scfg, 12345)), &mut |_| true)?;
         assert_eq!(s1, s2, "{label}: stochastic GPU-sampled MTP not deterministic");
+        if label.starts_with("TP=1") {
+            assert!(st_s1.drafted > 0, "{label}: TP=1 top_k=32 sampled MTP must draft on GPU");
+            eng.reset()?;
+            let (s_plain, _) = eng.generate_stream_plain_qwen4_sampled(&prompt, 8, Some((&scfg, 12345)), &mut |_| true)?;
+            assert_eq!(s1, s_plain, "{label}: TP=1 sampled MTP diverged from M=1 position-seeded reference");
+            eng.reset()?;
+            let mut seen = 0usize;
+            let (s_early, _) = eng.generate_stream(&prompt, 8, Some((&scfg, 12345)), &mut |_| {
+                seen += 1;
+                seen < 3
+            })?;
+            assert_eq!(s_early, &s_plain[..3], "{label}: early-stop sink mid-block mismatch");
+        }
 
         // 6. Repeated-pattern prompt forcing suffix-automaton match (`match_len >= 5 > k`)!
         let rep_pat = [10u32, 11, 12, 13, 14, 15, 16, 17, 18, 19];

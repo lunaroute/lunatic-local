@@ -384,7 +384,8 @@ fn build_hint(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if model.arch == "qwen4exp" && quant.name == "MXFP8" {
-        parts.push("HF FP8; host PLE, excludes draft; --nvfp4-moe trades precision for memory".into());
+        let ple_mode = if tp == 1 && budget >= 75.0 { "auto GPU PLE" } else { "host PLE" };
+        parts.push(format!("HF FP8; {ple_mode}, excludes draft; --nvfp4-moe trades precision for memory"));
     }
     if model.arch == "muse-glimmer" {
         parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
@@ -1432,6 +1433,9 @@ mod tests {
             let entries = evaluate_fit(&host, &ProbeOptions::default());
             let fit = entries.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "MXFP8");
             assert_eq!(fit.map(|e| e.tp), want_tp);
+            if let Some(f) = fit {
+                assert!(f.hint.contains("host PLE"), "48GB/2x24GB MXFP8 hint must report host PLE: {}", f.hint);
+            }
         }
     }
 
@@ -1658,6 +1662,8 @@ mod tests {
         };
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4" && e.status == FitStatus::Recommended));
+        let gb10_mxfp8 = entries.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "MXFP8").expect("GB10 MXFP8 entry");
+        assert!(gb10_mxfp8.hint.contains("auto GPU PLE") && !gb10_mxfp8.hint.contains("host PLE"), "contradictory GB10 MXFP8 hint: {}", gb10_mxfp8.hint);
         assert!(entries.iter().any(|e| e.model.id == "qwen38-flash-next" && e.quant.name == "IQ4_XS" && e.status.runnable()));
         let tts_text = render_probe(
             &host,

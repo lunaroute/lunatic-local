@@ -12,7 +12,7 @@
 //! - Captured CUDA Graphs for `M=1` decode, `M=2..4` MTP verify, and `blk.40` draft/catch-up, plus GPU-resident
 //!   multi-turn `PrefixSlot` recurrent state caching (`~0.5 ms` restore).
 
-use crate::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscQuantXArgs};
+use crate::params::{Ink2VocabRedArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscQuantXArgs};
 use crate::qsc_cuda::{qsc_pdl_enabled, stream_bytes_per_block, QscLinear, QscMoeExperts};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
@@ -1801,7 +1801,94 @@ struct Qwen4Weights {
     mtp: Option<DevMtp>,
 }
 
+/// Returns `true` when single-GPU (`TP=1`, `PP=1`) `Qwen4Cuda` can run full-vocabulary on-GPU
+/// position-seeded `ink2_sample_rows_f32` sampling across `M=1`, `MTP` (`m <= 4`), and `DFlash-2` (`m <= 8`).
+#[inline]
+pub fn can_gpu_row_sample(tp_is_single: bool, pp_stages: usize, cfg: &CudaSampleCfg) -> bool {
+    tp_is_single
+        && pp_stages == 1
+        && cfg.temp > 0.0
+        && std::env::var("LUNATIC_GPU_ROW_SAMPLE").ok().as_deref() != Some("0")
+}
+
+/// Returns `true` when `head.w_output`'s `codes` stream has been permuted out of canonical
+/// row-major `.qsc` layout (`Q6KP` split-plane or `NVFP4` `16×64` MMA tile repack), requiring
+/// `DFlashCuda` dynamic shortlist row gathering (`df_gather_shortlist_rows`) to use an unpacked
+/// `dflash_w_out` copy. `Q8P` allocates a separate `q8p_hi4` buffer and leaves `codes` row-major.
+#[inline]
+pub fn dflash_needs_unpacked_lm_head(is_q6kp: bool, is_nvfp4_rep: bool) -> bool {
+    is_q6kp || is_nvfp4_rep
+}
+
+impl QscPair {
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        match self {
+            Self::Merged(w) => {
+                w.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+            Self::Split(a, b) => {
+                a.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                b.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DevBlock {
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        if let Some(ref mut ple) = self.ple {
+            ple.w_key.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            ple.w_val.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        self.w_hc_attn_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_hc_attn_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        match &mut self.mixer {
+            DevMixer::Gdn { w_qkvz, w_ba, w_out, .. } => {
+                w_qkvz.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_ba.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_out.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+            DevMixer::Qsa { w_q, w_kv, w_idx_q, w_idx_k, w_out, .. } => {
+                w_q.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_kv.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_idx_q.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_idx_k.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_out.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+        }
+        self.w_hc_ffn_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_hc_ffn_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_router.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_sh_gu.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        self.w_sh_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        Ok(())
+    }
+}
+
 impl Qwen4Weights {
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        if !kernels.sm.has_nvfp4_hw() {
+            return Ok(());
+        }
+        for blk in &mut self.blocks {
+            blk.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        if let Some(ref mut head) = self.head {
+            head.w_out_hc_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            head.w_out_hc_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            head.w_output.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.w_eh_proj.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            mtp.block.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            mtp.w_hc_head_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            mtp.w_hc_head_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            mtp.w_mtp_output.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load(
         ctx: &Context,
@@ -2494,6 +2581,8 @@ struct Q4Scratch {
     d_q6kp_xabs: DeviceBuffer,
     d_q6kp_meta: DeviceBuffer,
     d_sample_cfg: DeviceBuffer,
+    d_row_sample_temps: DeviceBuffer,
+    d_row_sample_seeds: DeviceBuffer,
     // MTP scratch
     d_mtp_tok: DeviceBuffer,
     d_mtp_frame: DeviceBuffer,
@@ -2719,6 +2808,8 @@ impl Q4Scratch {
             d_q6kp_xabs: alloc(4 * (e / 16).max(1) * 4)?,
             d_q6kp_meta: alloc(4 * 32)?,
             d_sample_cfg: alloc(64)?,
+            d_row_sample_temps: alloc(16 * 16)?,
+            d_row_sample_seeds: alloc(16 * 8)?,
             d_mtp_tok: alloc(32)?,
             d_mtp_frame: alloc(128)?,
             d_mtp_tok_emb: alloc(e * 4)?,
@@ -2868,6 +2959,8 @@ pub struct Qwen4Cuda {
     graph_batch_sample_m2: Option<GraphExec>,
     graph_batch_sample_m3: Option<GraphExec>,
     graph_batch_sample_m4: Option<GraphExec>,
+    graph_row_sample_logits: [Option<GraphExec>; 9],
+    row_sample_logits_warmed_mask: u32,
     graph_batch_ext: Option<GraphExec>,
     graph_mtp_draft: Option<GraphExec>,
     graph_mtp_draft_k: Option<(usize, GraphExec)>,
@@ -2890,6 +2983,21 @@ pub struct Qwen4Cuda {
     mtp_kv_warmed: bool,
     suffix: Q4SuffixTable,
     vram_baseline_free: usize,
+}
+
+/// On integrated GB10 (`Sm121a`), `cuMemGetInfo` omits reclaimable Linux file cache and numeric
+/// cgroup v2 headroom; prefer `Context::memory_for_slots()` when available while preserving raw
+/// `cuMemGetInfo` free bytes on discrete GPUs.
+pub fn effective_auto_ple_free_bytes(
+    is_integrated_sm121: bool,
+    cu_free_bytes: usize,
+    reclaimable_slot_bytes: Option<usize>,
+) -> usize {
+    if is_integrated_sm121 {
+        reclaimable_slot_bytes.unwrap_or(cu_free_bytes)
+    } else {
+        cu_free_bytes
+    }
 }
 
 /// Returns `true` when `TP=1` `PleModePref::Auto` should upload the full shard-2 PLE table into
@@ -3016,6 +3124,11 @@ impl Qwen4Cuda {
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
         let (free_before, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let eff_free_before = effective_auto_ple_free_bytes(
+            sm == Sm::Sm121a && dev.is_integrated().unwrap_or(false),
+            free_before,
+            ctx.memory_for_slots().ok(),
+        );
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
         let full_cfg = Qwen4CudaConfig::from_gguf(g)?;
@@ -3033,7 +3146,7 @@ impl Qwen4Cuda {
             (Some(_), PleModePref::GpuVram) => true,
             (Some(p), PleModePref::Auto) => {
                 let ple_bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                should_auto_vram_ple_tp1(total_vram, free_before, trunk_bytes, ple_bytes, ctx_len)
+                should_auto_vram_ple_tp1(total_vram, eff_free_before, trunk_bytes, ple_bytes, ctx_len)
             }
             _ => false,
         };
@@ -3254,11 +3367,16 @@ impl Qwen4Cuda {
                 let sm = Sm::from_cc(dev.compute_capability()?);
                 let ctx = Context::primary(&dev)?;
                 let (free_b, total_b) = ctx.mem_info().unwrap_or((0, 0));
-                min_free_before = min_free_before.min(free_b);
+                let eff_free_b = effective_auto_ple_free_bytes(
+                    sm == Sm::Sm121a && dev.is_integrated().unwrap_or(false),
+                    free_b,
+                    ctx.memory_for_slots().ok(),
+                );
+                min_free_before = min_free_before.min(eff_free_b);
                 min_total_vram = min_total_vram.min(total_b);
                 let stream = Stream::new(&ctx, 0)?;
                 let kernels = Kernels::load_auto(&ctx, sm)?;
-                row.push((dev, sm, ctx, stream, kernels, free_b, total_b));
+                row.push((dev, sm, ctx, stream, kernels, eff_free_b, total_b));
             }
             stage_ctxs.push(row);
         }
@@ -3693,16 +3811,28 @@ impl Qwen4Cuda {
         per_rank_host_budget: usize,
     ) -> Result<Self> {
         if let Some(ref mut head) = weights.head {
-            let _ = head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
+            if !head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)? {
+                let _ = head.w_output.enable_q8p_screen(&ctx, &kernels, &stream)?;
+            }
         }
         if let Some(ref mut mtp) = weights.mtp {
-            let _ = mtp.w_mtp_output.enable_q4kp_screen(&ctx, &kernels, &stream)?;
+            if !mtp.w_mtp_output.enable_q4kp_screen(&ctx, &kernels, &stream)?
+                && !mtp.w_mtp_output.enable_q6kp_screen(&ctx, &kernels, &stream)?
+            {
+                let _ = mtp.w_mtp_output.enable_q8p_screen(&ctx, &kernels, &stream)?;
+            }
         }
+        weights.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
         // `ctx_cap % 32 == 0` (so kernel `max_pool = ctx_cap >> 2` is a multiple of 8) is required by
         // the QSA indexer kernels: `q4_qsa_idx_topk_fp16` loads 16-byte rows and
         // `q4_qsa_idx_score_tc_fp16` stores 4-byte packed scores at stride `max_pool`.
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
-        let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+        let (raw_free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+        let free_now = effective_auto_ple_free_bytes(
+            sm == Sm::Sm121a && dev.is_integrated().unwrap_or(false),
+            raw_free_now,
+            ctx.memory_for_slots().ok(),
+        );
         // Only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload.
         // For multi-stage PP (`pp_stages > 1`), EVERY stage MUST use the identical `chunk` chosen
         // globally in `open_pp_tp` (never clamp per-stage based on local `free_now` or stages desync!).
@@ -3982,6 +4112,8 @@ impl Qwen4Cuda {
             graph_batch_sample_m2: None,
             graph_batch_sample_m3: None,
             graph_batch_sample_m4: None,
+            graph_row_sample_logits: std::array::from_fn(|_| None),
+            row_sample_logits_warmed_mask: 0,
             graph_batch_ext: None,
             graph_mtp_draft: None,
             graph_mtp_draft_k: None,
@@ -4311,6 +4443,8 @@ impl Qwen4Cuda {
                 self.graph_batch_m2 = None;
                 self.graph_batch_m3 = None;
                 self.graph_batch_m4 = None;
+                self.graph_row_sample_logits = std::array::from_fn(|_| None);
+                self.row_sample_logits_warmed_mask = 0;
                 self.graph_batch_ext = None;
                 self.m1_warmed = false;
                 self.batch_warmed = false;
@@ -4363,7 +4497,11 @@ impl Qwen4Cuda {
             self.full_cfg.n_embd
         );
         let max_b = dflash.cfg.block_size.max(8);
-        let dflash_w_out = if self.tp_ep.is_some() {
+        let need_unpacked_dflash_wo = self.tp_ep.is_some()
+            || self.weights.head.as_ref().is_some_and(|h| {
+                dflash_needs_unpacked_lm_head(h.w_output.is_q6kp(), h.w_output.nvfp4_rep_sm120)
+            });
+        let dflash_w_out = if need_unpacked_dflash_wo {
             let lm_name = if sc_tgt.tensor("output.weight").is_some() {
                 "output.weight"
             } else {
@@ -4374,8 +4512,8 @@ impl Qwen4Cuda {
                 .ok()
                 .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
             let mut full_wo = QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?;
-            if full_wo.is_q6kp() {
-                // `ensure_shortlist_tokens_async` copies canonical `.qsc` rows; rebuild without Q6KP if needed.
+            if dflash_needs_unpacked_lm_head(full_wo.is_q6kp(), full_wo.nvfp4_rep_sm120) {
+                // `ensure_shortlist_tokens_async` copies canonical `.qsc` rows; rebuild unpacked if needed.
                 let e = sc_tgt.tensor(lm_name).context("missing output.weight in sidecar")?;
                 full_wo = QscLinear::from_host_streams(
                     &self.ctx,
@@ -6795,6 +6933,51 @@ impl Qwen4Cuda {
                 );
             }
         }
+        if head.w_output.is_q8p() && tail_rows == 1 {
+            if let Some(ep) = &self.tp_ep {
+                head.w_output.launch_q8p_screened_argmax(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_q6kp_xabs.ptr(),
+                    self.scratch.d_logits.ptr(),
+                    self.scratch.d_q6kp_meta.ptr(),
+                    self.scratch.d_am_vals.ptr(),
+                    self.scratch.d_am_idxs.ptr(),
+                    1,
+                    0,
+                )?;
+                return ep.launch_vocab_argmax_ex(
+                    &self.kernels,
+                    &self.stream,
+                    (2 + 2 * self.weights.blocks.len()) as i32,
+                    self.scratch.d_am_vals.ptr(),
+                    self.scratch.d_am_idxs.ptr(),
+                    self.scratch.d_argmax.ptr(),
+                    1,
+                    1,
+                    self.weights.vocab_offset,
+                    self.full_cfg.vocab_size as usize,
+                    0.0,
+                    2,
+                );
+            } else {
+                return head.w_output.launch_q8p_screened_argmax(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_q6kp_xabs.ptr(),
+                    self.scratch.d_logits.ptr(),
+                    self.scratch.d_q6kp_meta.ptr(),
+                    0,
+                    self.scratch.d_argmax.ptr(),
+                    1,
+                    0,
+                );
+            }
+        }
         let use_df_head = self.dflash.is_some() && (tail_rows > self.ext_m.max(4) || (tail_rows > 1 && self.batch_m <= 1));
         let (logits_ptr, am_vals_ptr, am_idxs_ptr, argmax_ptr) = if use_df_head {
             let df = self.dflash.as_ref().unwrap();
@@ -7035,6 +7218,96 @@ impl Qwen4Cuda {
                         self.scratch.d_q6kp_meta.ptr(),
                         0,
                         out_argmax_ptr,
+                        0,
+                    )?;
+                }
+                end_mark(&mut prof, "mtp_output", t_mo)?;
+            } else if mtp.w_mtp_output.is_q6kp() {
+                if tp_mtp {
+                    mtp.w_mtp_output.launch_q6kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        1,
+                        0,
+                    )?;
+                    self.tp_ep.as_ref().unwrap().launch_vocab_argmax_ex(
+                        &self.kernels,
+                        &self.stream,
+                        mtp_sync_idx,
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        out_argmax_ptr,
+                        1,
+                        1,
+                        mtp.vocab_offset,
+                        mtp.full_vocab,
+                        0.0,
+                        2,
+                    )?;
+                } else {
+                    mtp.w_mtp_output.launch_q6kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        0,
+                        out_argmax_ptr,
+                        1,
+                        0,
+                    )?;
+                }
+                end_mark(&mut prof, "mtp_output", t_mo)?;
+            } else if mtp.w_mtp_output.is_q8p() {
+                if tp_mtp {
+                    mtp.w_mtp_output.launch_q8p_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        1,
+                        0,
+                    )?;
+                    self.tp_ep.as_ref().unwrap().launch_vocab_argmax_ex(
+                        &self.kernels,
+                        &self.stream,
+                        mtp_sync_idx,
+                        self.scratch.d_am_vals.ptr(),
+                        self.scratch.d_am_idxs.ptr(),
+                        out_argmax_ptr,
+                        1,
+                        1,
+                        mtp.vocab_offset,
+                        mtp.full_vocab,
+                        0.0,
+                        2,
+                    )?;
+                } else {
+                    mtp.w_mtp_output.launch_q8p_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        0,
+                        out_argmax_ptr,
+                        1,
                         0,
                     )?;
                 }
@@ -7835,8 +8108,17 @@ impl Qwen4Cuda {
     ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let k_max = n_draft.min(self.batch_m.saturating_sub(1));
+        if draft_sync.is_none()
+            && self.has_mtp
+            && k_max > 0
+            && self.mtp_is_synced()
+            && can_gpu_row_sample(self.tp_ep.is_none(), self.pp.pp_stages, cfg)
+            && std::env::var("LUNATIC_STOCHASTIC_MTP").ok().as_deref() != Some("0")
+        {
+            return self.generate_stream_mtp_ex(prompt, max_new, n_draft, None, Some((cfg, rng)), sink);
+        }
         if !self.has_mtp || k_max == 0 || !Self::can_stochastic_mtp(cfg) || !self.mtp_is_synced() {
-            return self.generate_stream_sampled_gpu(prompt, max_new, cfg, rng, sink);
+            return self.generate_stream(prompt, max_new, Some((cfg, rng)), sink);
         }
 
         // Sampling RNG index partition: `tp2_sample_verify_reduce` consumes `fmix(rng + k*G)` for
@@ -8224,7 +8506,7 @@ impl Qwen4Cuda {
         let Some(ref head) = self.weights.head else {
             return Ok(Vec::new());
         };
-        if head.w_output.is_q6kp() {
+        if head.w_output.is_q6kp() || head.w_output.is_q8p() {
             head.w_output.launch_prequant(
                 &self.kernels,
                 &self.stream,
@@ -8931,6 +9213,178 @@ impl Qwen4Cuda {
         Ok(stats)
     }
 
+    /// Position-seeded full-vocabulary on-GPU row sampler (`ink2_sample_rows_f32`) for `TP=1, PP=1`.
+    fn sample_logits_rows_gpu(
+        &self,
+        logits_ptr: u64,
+        out_tok_buf: &DeviceBuffer,
+        m: usize,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        start_out_idx: usize,
+    ) -> Result<Vec<u32>> {
+        ensure!((1..=16).contains(&m), "sample_logits_rows_gpu m={m} out of 1..=16");
+        let row = [cfg.temp, cfg.top_p, cfg.min_p, crate::host::clamp_gpu_sample_top_k_f32(cfg.top_k)];
+        let mut params = [[0.0f32; 4]; 16];
+        let mut seeds = [0u64; 16];
+        for j in 0..m {
+            params[j] = row;
+            seeds[j] = crate::host::inkling_sample_seed(base_seed, start_out_idx + j);
+        }
+        self.scratch.d_row_sample_temps.write_async(0, bytemuck::cast_slice(&params[..m]), &self.stream)?;
+        self.scratch.d_row_sample_seeds.write_async(0, bytemuck::cast_slice(&seeds[..m]), &self.stream)?;
+        let mut sa = Ink2VocabRedArgs {
+            logits: logits_ptr,
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: out_tok_buf.ptr(),
+            temp_ptr: self.scratch.d_row_sample_temps.ptr(),
+            rng_ptr: self.scratch.d_row_sample_seeds.ptr(),
+            rows: m as i32,
+            vocab_size: self.weights.local_vocab as i32,
+            unpadded_vocab: self.full_cfg.vocab_size as i32,
+            num_parts: 0,
+        };
+        unsafe {
+            self.kernels.launch(
+                "ink2_sample_rows_f32",
+                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
+                &mut sa,
+            )?;
+        }
+        self.stream.synchronize()?;
+        let mut out_i32 = vec![0i32; m];
+        out_tok_buf.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        Ok(out_i32.into_iter().map(|v| v as u32).collect())
+    }
+
+    fn prefill_row_sampled(&mut self, prompt: &[u32], with_mtp: bool, cfg: &CudaSampleCfg, base_seed: u64) -> Result<u32> {
+        let _ = self.prefill(prompt, with_mtp)?;
+        let head = self.weights.head.as_ref().context("output head missing on last stage")?;
+        if head.w_output.is_q6kp() || head.w_output.is_q8p() {
+            head.w_output.launch_prequant(
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_cur_bf16.ptr(),
+                self.scratch.d_cur_q8.ptr(),
+                self.scratch.d_cur_ds.ptr(),
+                self.scratch.d_logits.ptr(),
+                1,
+                1,
+                0.0,
+                0,
+            )?;
+        }
+        let drawn = self.sample_logits_rows_gpu(
+            self.scratch.d_logits.ptr(),
+            &self.scratch.d_argmax,
+            1,
+            cfg,
+            base_seed,
+            0,
+        )?;
+        Ok(drawn[0])
+    }
+
+    fn step_m1_row_sampled(
+        &mut self,
+        tok: u32,
+        pos: usize,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        out_idx: usize,
+    ) -> Result<u32> {
+        self.advance_sampled(tok, pos, None)?;
+        let drawn = self.sample_logits_rows_gpu(
+            self.scratch.d_logits.ptr(),
+            &self.scratch.d_argmax,
+            1,
+            cfg,
+            base_seed,
+            out_idx,
+        )?;
+        Ok(drawn[0])
+    }
+
+    fn launch_trunk_body_logits_batch(&self, m: usize) -> Result<()> {
+        self.launch_trunk_body(m, 0)?;
+        let head = self.weights.head.as_ref().context("output head missing on last stage")?;
+        self.launch_hc_mix(
+            m,
+            self.scratch.d_res_hc.ptr(),
+            head.out_hc_norm.ptr(),
+            &head.w_out_hc_down,
+            &head.w_out_hc_up,
+            false,
+            false,
+            false,
+            Self::linear_needs_bf16_x(&head.w_output),
+        )?;
+        head.w_output.launch_prequant(
+            &self.kernels,
+            &self.stream,
+            self.scratch.d_cur_bf16.ptr(),
+            self.scratch.d_cur_q8.ptr(),
+            self.scratch.d_cur_ds.ptr(),
+            self.scratch.d_logits.ptr(),
+            m,
+            1,
+            0.0,
+            0,
+        )
+    }
+
+    fn step_batch_row_sampled(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        start_out_idx: usize,
+    ) -> Result<Vec<u32>> {
+        let m = tokens.len();
+        ensure!(
+            m == self.batch_m
+                || m == self.ext_m
+                || (m == 2 && self.batch_m >= 2)
+                || (m == 3 && self.batch_m >= 3)
+                || (m == 4 && self.can_m4),
+            "step_batch_row_sampled expected {}, 2, 3, 4, or {} tokens, got {}",
+            self.batch_m,
+            self.ext_m,
+            m
+        );
+        ensure!(pos0 + m <= self.ctx_cap, "pos0+m {} exceeds ctx {}", pos0 + m, self.ctx_cap);
+        self.ctx.bind()?;
+        self.stage_trunk_inputs(tokens, pos0, true)?;
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && m < self.graph_row_sample_logits.len();
+        if use_graph {
+            let bit = 1u32 << m;
+            if let Some(exec) = self.graph_row_sample_logits[m].as_ref() {
+                exec.launch(&self.stream)?;
+            } else if (self.row_sample_logits_warmed_mask & bit) == 0 {
+                self.launch_trunk_body_logits_batch(m)?;
+                self.row_sample_logits_warmed_mask |= bit;
+            } else {
+                self.graph_row_sample_logits[m] = try_capture_graph(&self.stream, || self.launch_trunk_body_logits_batch(m))?;
+            }
+        } else {
+            self.launch_trunk_body_logits_batch(m)?;
+        }
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
+        self.sample_logits_rows_gpu(
+            self.scratch.d_logits.ptr(),
+            &self.scratch.d_argmax,
+            m,
+            cfg,
+            base_seed,
+            start_out_idx,
+        )
+    }
+
     /// Plain autoregressive streaming decode (greedy or sampled on `TP=1`; greedy on `TP=2` or coordinated externally).
     pub fn generate_stream(
         &mut self,
@@ -8943,6 +9397,30 @@ impl Qwen4Cuda {
         let mut stats = CudaSpecStats::default();
         let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
         if let Some((sc, seed)) = sample {
+            if !greedy && can_gpu_row_sample(self.tp_ep.is_none(), self.pp.pp_stages, sc) {
+                let t0 = std::time::Instant::now();
+                let with_mtp = self.has_mtp && self.mtp_is_synced();
+                let mut next_tok = self.prefill_row_sampled(prompt, with_mtp, sc, seed)?;
+                let prompt_end_len = self.tok_hist.len();
+                let _ = self.save_prefix_ckpt_kind(with_mtp, prefix_cache::AnchorKind::PromptEnd, true);
+                stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+                let mut pos = self.tok_hist.len();
+                for i in 0..max_new {
+                    if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx_cap {
+                        break;
+                    }
+                    let tv = std::time::Instant::now();
+                    next_tok = self.step_m1_row_sampled(next_tok, pos, sc, seed, i + 1)?;
+                    stats.verify_secs += tv.elapsed().as_secs_f64();
+                    stats.rounds += 1;
+                    pos += 1;
+                }
+                if self.tok_hist.len() > prompt_end_len {
+                    let _ = self.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::GenEnd, true);
+                }
+                return Ok(stats);
+            }
             if !greedy && Self::can_gpu_sample(sc) {
                 return self.generate_stream_sampled_gpu(prompt, max_new, sc, seed, sink);
             }
@@ -8985,6 +9463,15 @@ impl Qwen4Cuda {
     }
 
     fn verify_dflash(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
+        self.verify_dflash_ex(toks, pos0, None)
+    }
+
+    fn verify_dflash_ex(
+        &mut self,
+        toks: &[u32],
+        pos0: usize,
+        row_sample: Option<(&CudaSampleCfg, u64, usize)>,
+    ) -> Result<Vec<u32>> {
         let m = toks.len();
         let max_b = self.dflash.as_ref().context("DFlash not attached")?.max_b;
         ensure!((2..=max_b).contains(&m), "verify_dflash m={m} out of 2..={max_b}");
@@ -9022,10 +9509,20 @@ impl Qwen4Cuda {
         } else {
             self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true)?;
         }
+        let use_df_head = m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1);
+        if let Some((cfg, seed, start_out_idx)) = row_sample {
+            self.stage_dma_pending = false;
+            self.mtp_dma_pending = false;
+            return if use_df_head {
+                let df = self.dflash.as_ref().unwrap();
+                self.sample_logits_rows_gpu(df.d_logits.ptr(), &df.d_argmax, m, cfg, seed, start_out_idx)
+            } else {
+                self.sample_logits_rows_gpu(self.scratch.d_logits.ptr(), &self.scratch.d_argmax, m, cfg, seed, start_out_idx)
+            };
+        }
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
         self.mtp_dma_pending = false;
-        let use_df_head = m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1);
         let mut out_i32 = vec![0i32; m];
         if use_df_head {
             let df = self.dflash.as_ref().unwrap();
@@ -9123,7 +9620,23 @@ impl Qwen4Cuda {
         max_new: usize,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        self.generate_stream_dflash_synced(prompt, max_new, None, sink)
+        self.generate_stream_dflash_ex(prompt, max_new, None, None, sink)
+    }
+
+    pub fn generate_stream_dflash_sampled(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let row_sample = sample.filter(|(sc, _)| sc.temp > 0.0);
+        if let Some((sc, _)) = row_sample {
+            if !can_gpu_row_sample(self.tp_ep.is_none(), self.pp.pp_stages, sc) {
+                return self.generate_stream(prompt, max_new, sample, sink);
+            }
+        }
+        self.generate_stream_dflash_ex(prompt, max_new, None, row_sample, sink)
     }
 
     pub fn generate_stream_dflash_synced(
@@ -9133,14 +9646,29 @@ impl Qwen4Cuda {
         draft_sync: Option<(&TpDraftSync, bool)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_dflash_ex(prompt, max_new, draft_sync, None, sink)
+    }
+
+    fn generate_stream_dflash_ex(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        draft_sync: Option<(&TpDraftSync, bool)>,
+        row_sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let is_worker = matches!(draft_sync, Some((_, false)));
         if self.dflash.is_none() || (!is_worker && (!self.has_dflash() || !self.dflash_is_synced())) {
-            return self.generate_stream(prompt, max_new, None, sink);
+            return self.generate_stream(prompt, max_new, row_sample, sink);
         }
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut next_tok = self.prefill(prompt, false)?;
+        let mut next_tok = if let Some((sc, seed)) = row_sample {
+            self.prefill_row_sampled(prompt, false, sc, seed)?
+        } else {
+            self.prefill(prompt, false)?
+        };
         let prompt_end_len = self.tok_hist.len();
         let _ = self.save_prefix_ckpt_kind(false, prefix_cache::AnchorKind::PromptEnd, true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -9240,7 +9768,11 @@ impl Qwen4Cuda {
                     sync.publish_batch(sync_round, 1, 0, &[next_tok]);
                 }
                 let tv = std::time::Instant::now();
-                let pred = self.step_m1(next_tok, pos)?;
+                let pred = if let Some((sc, seed)) = row_sample {
+                    self.step_m1_row_sampled(next_tok, pos, sc, seed, emitted)?
+                } else {
+                    self.step_m1(next_tok, pos)?
+                };
                 stats.verify_secs += tv.elapsed().as_secs_f64();
                 stats.rounds += 1;
                 pos += 1;
@@ -9278,7 +9810,11 @@ impl Qwen4Cuda {
             }
 
             let tv = std::time::Instant::now();
-            let preds = self.verify_dflash(&batch, pos)?;
+            let preds = self.verify_dflash_ex(
+                &batch,
+                pos,
+                row_sample.map(|(sc, seed)| (sc, seed, emitted)),
+            )?;
             let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
             let bonus = preds[n_acc];
 
@@ -9365,15 +9901,31 @@ impl Qwen4Cuda {
         draft_sync: Option<(&TpDraftSync, bool)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_mtp_ex(prompt, max_new, n_draft, draft_sync, None, sink)
+    }
+
+    fn generate_stream_mtp_ex(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        n_draft: usize,
+        draft_sync: Option<(&TpDraftSync, bool)>,
+        row_sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let k_max = n_draft.min(self.batch_m.saturating_sub(1));
         if !self.has_mtp || k_max == 0 || !self.mtp_is_synced() {
-            return self.generate_stream(prompt, max_new, None, sink);
+            return self.generate_stream(prompt, max_new, row_sample, sink);
         }
 
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut next_tok = self.prefill(prompt, true)?;
+        let mut next_tok = if let Some((sc, seed)) = row_sample {
+            self.prefill_row_sampled(prompt, true, sc, seed)?
+        } else {
+            self.prefill(prompt, true)?
+        };
         let prompt_end_len = self.tok_hist.len();
         let _ = self.save_prefix_ckpt_kind(true, prefix_cache::AnchorKind::PromptEnd, true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -9467,20 +10019,35 @@ impl Qwen4Cuda {
 
             // 2. Verify `[next_tok, drafts...]` in ONE batched `verify_m`-token trunk pass (`2`, `3`, or `8`)
             let tv = std::time::Instant::now();
-            let preds = self.step_batch(&block[..verify_m], pos)?;
+            let preds = if let Some((sc, seed)) = row_sample {
+                self.step_batch_row_sampled(&block[..verify_m], pos, sc, seed, emitted)?
+            } else {
+                self.step_batch(&block[..verify_m], pos)?
+            };
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
 
-            // 3. Exact greedy verification
+            // 3. Exact greedy / position-seeded verification
             let mut n_acc = 0usize;
             while n_acc < n_verify_drafts && preds[n_acc] == block[1 + n_acc] {
                 n_acc += 1;
             }
             stats.accepted += n_acc;
-            let n_kept = n_acc + 1;
+
+            // 4. Emit accepted drafts first so `n_kept` never commits past `max_new` or an early stop sink
+            let mut stopped_at: Option<usize> = None;
+            for (j, &dt) in block[1..1 + n_acc].iter().enumerate() {
+                emitted += 1;
+                if !sink(dt) || emitted >= max_new {
+                    stopped = true;
+                    stopped_at = Some(j + 1);
+                    break;
+                }
+            }
+            let n_kept = stopped_at.unwrap_or(n_acc + 1);
             last_kept = n_kept;
 
-            // 4. Zero-copy circular commit of GDN / conv / PLE state + suffix table update
+            // 5. Zero-copy circular commit of GDN / conv / PLE state + suffix table update
             self.commit_state(n_kept)?;
             for j in 0..n_kept {
                 let p = pos + j;
@@ -9496,21 +10063,12 @@ impl Qwen4Cuda {
             pos += n_kept;
             self.mtp_kv_len = pos;
 
-            // 5. Immediately emit accepted + bonus tokens to HTTP SSE BEFORE running post-verify `blk.40`!
-            for &dt in &block[1..1 + n_acc] {
-                if emitted >= max_new || !sink(dt) {
-                    stopped = true;
-                    break;
-                }
-                emitted += 1;
-            }
             let bonus = preds[n_acc];
             if !stopped && emitted < max_new {
+                emitted += 1;
+                next_tok = bonus;
                 if !sink(bonus) {
                     stopped = true;
-                } else {
-                    emitted += 1;
-                    next_tok = bonus;
                 }
             }
 
@@ -9635,7 +10193,11 @@ impl Qwen4Cuda {
         }
         while !stopped && emitted < max_new && pos < self.ctx_cap {
             let tv = std::time::Instant::now();
-            let pred = self.step_m1(next_tok, pos)?;
+            let pred = if let Some((sc, seed)) = row_sample {
+                self.step_m1_row_sampled(next_tok, pos, sc, seed, emitted)?
+            } else {
+                self.step_m1(next_tok, pos)?
+            };
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             if aux_tail {
@@ -9865,6 +10427,25 @@ fn q4_qsa_layer_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_gpu_row_sample_accepts_default_qwen4_and_openai_sampling_on_tp1() {
+        let qwen_def = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        let oai_def = CudaSampleCfg { temp: 0.7, top_k: 0, top_p: 0.95, min_p: 0.0 };
+        let greedy = CudaSampleCfg { temp: 0.0, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        assert!(super::can_gpu_row_sample(true, 1, &qwen_def));
+        assert!(super::can_gpu_row_sample(true, 1, &oai_def));
+        assert!(!super::can_gpu_row_sample(true, 1, &greedy));
+        assert!(!super::can_gpu_row_sample(false, 1, &qwen_def)); // TP=2 uses tp2_sample_topk
+        assert!(!super::can_gpu_row_sample(true, 2, &qwen_def));  // PP>1 excluded
+    }
+
+    #[test]
+    fn qwen4_dflash_unpacked_lm_head_guard_covers_q6kp_and_nvfp4_rep_not_q8p() {
+        assert!(!super::dflash_needs_unpacked_lm_head(false, false)); // plain or Q8P (codes untouched)
+        assert!(super::dflash_needs_unpacked_lm_head(true, false));   // Q6KP splits hi4/lo2
+        assert!(super::dflash_needs_unpacked_lm_head(false, true));   // NVFP4 MMA tile repack
+    }
 
     #[test]
     fn qwen4_dflash_verify_warm_mask_and_q6kp_shard_slice() {
