@@ -552,6 +552,38 @@ fn compact_retains_secondary_gguf_after_replacement() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn resident_mtp_geometry() -> Result<()> {
+    use model::moe_stream::{MoeStreamMode, linux::{Feature, LoadRequest, plan_load}};
+    let Ok(mut gpu) = Gpu::new() else { return Ok(()) };
+    if !gpu.is_integrated() { return Ok(()) }
+    let tmp = tempfile::tempdir()?;
+    for q4 in [false, true] {
+        let path = if q4 { build_toy_qwen4_moe(tmp.path())? } else { build_toy_qwen35_moe(tmp.path())? };
+        let g = Gguf::open(&path)?;
+        let attn = if q4 { model::qwen4::Qwen4Config::from_gguf(&g)?.n_qsa_layers() }
+            else { model::qwen35::Qwen35Config::from_gguf(&g)?.n_attn() };
+        let mut r = LoadRequest::from_env(4096, 1, if q4 { 8 } else { 1 })?;
+        r.mode = MoeStreamMode::Off;
+        let per_layer = r.ctx * 4 * if q4 { 512 } else { 272 };
+        gpu.props.limits.max_storage_buffer_range = attn * per_layer;
+        let base = plan_load(&g, &gpu, &r)?.non_pool;
+        r.mtp = true;
+        if !q4 { r.width = 2; }
+        r.draft = Feature { bytes: 1, required: true };
+        assert!(plan_load(&g, &gpu, &r).is_err(), "MTP KV exceeds the descriptor (q4={q4})");
+        r.draft.required = false;
+        let omitted = plan_load(&g, &gpu, &r)?;
+        assert!(!omitted.draft && !omitted.omissions.is_empty());
+        assert_eq!(base, omitted.non_pool);
+        gpu.props.limits.max_storage_buffer_range += per_layer;
+        let active = plan_load(&g, &gpu, &r)?;
+        assert!(active.draft && active.non_pool > base + per_layer as u64 + 1);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn planned_layout_rejects_changed_scale_pinning() -> Result<()> {
     use model::moe_stream::{MoeStreamMode, linux::{LoadRequest, open_planned_sidecar, plan_load}};
     let Ok(gpu) = Gpu::new() else { return Ok(()) };
@@ -624,6 +656,14 @@ fn moe_stage_wrap() -> Result<()> {
             assert_eq!(events, [PrefillMoeSource::Stage(0), PrefillMoeSource::Stage(1), PrefillMoeSource::Stage(0)]);
         }
     }
+    // Buffered reads can fail synchronously before a ticket exists.
+    std::fs::OpenOptions::new().write(true).open(&sp)?.set_len(sc.bundles()[0].file_off)?;
+    gpu.write_buf(&ttab, bytemuck::cast_slice(&table))?;
+    assert!(streamer.run_prefill_layer_pipelined(&gpu, &keep, &ttab, 0, 40, |_, _, _| unreachable!()).is_err());
+    gpu.write_buf(&ttab, &[0; 4])?;
+    let retry = streamer.run_prefill_layer_pipelined(&gpu, &keep, &ttab, 0, 40, |_, _, _| unreachable!());
+    assert!(retry.unwrap_err().to_string().contains("reload required"));
+    assert!(streamer.flush_profile().is_err());
     Ok(())
 }
 

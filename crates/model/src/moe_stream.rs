@@ -1706,6 +1706,11 @@ impl ModelMoeStreamer {
         self.wait_all_inflight()
     }
 
+    fn stage_read_error(&mut self, e: anyhow::Error) -> anyhow::Error {
+        let message = self.failure.get_or_insert_with(|| format!("MoE stage read: {e:#}; reload required"));
+        anyhow!("{message}")
+    }
+
     fn submit_stage_chunk_async(
         &mut self,
         keep: &[Buf],
@@ -1727,7 +1732,7 @@ impl ModelMoeStreamer {
             for (slot_idx, &eid) in eids.iter().enumerate() {
                 self.push_direct_tasks_for_slot(dst_buf, il, eid, slot_idx as u32, stride, &mut tasks);
             }
-            return Ok(MoeIoTicket::Direct(dp.submit_async(tasks)?));
+            return dp.submit_async(tasks).map(MoeIoTicket::Direct).map_err(|e| self.stage_read_error(e));
         }
         let mut ops: Vec<LbaReadOp> = eids
             .iter()
@@ -1751,8 +1756,8 @@ impl ModelMoeStreamer {
             })
             .collect();
         // Each stage is exclusive until the streamer drains its I/O and GPU reader.
-        let tk = unsafe { self.io.submit_reads(dst_buf, &vk_ops, false) }?;
-        Ok(MoeIoTicket::Mtl(tk))
+        unsafe { self.io.submit_reads(dst_buf, &vk_ops, false) }
+            .map(MoeIoTicket::Mtl).map_err(|e| self.stage_read_error(e))
     }
 
     pub fn prepare_decode_m1_pipelined(
@@ -2505,10 +2510,7 @@ impl ModelMoeStreamer {
 
     pub fn drain_stage_inflight(&mut self) -> Result<()> {
         if let Some(tk) = self.stage_inflight.take() {
-            if let Err(e) = self.wait_io_ticket(tk) {
-                self.failure.get_or_insert_with(|| format!("MoE stage read: {e:#}; reload required"));
-                return Err(e);
-            }
+            self.wait_io_ticket(tk).map_err(|e| self.stage_read_error(e))?;
         }
         Ok(())
     }

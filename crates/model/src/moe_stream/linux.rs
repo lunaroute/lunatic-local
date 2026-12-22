@@ -192,6 +192,7 @@ use gguf::Gguf;
 use sidecar::{MoeBundleOpts, Sidecar};
 use vk::Gpu;
 
+#[derive(Clone)]
 pub struct LoadRequest {
     pub mode: MoeStreamMode,
     pub pool: Option<PoolBudget>,
@@ -199,6 +200,7 @@ pub struct LoadRequest {
     pub slots: usize,
     pub width: u32,
     pub auto_history: bool,
+    pub mtp: bool,
     pub draft: Feature,
     pub vision: Feature,
     pub ple: Option<std::path::PathBuf>,
@@ -239,6 +241,7 @@ impl LoadRequest {
             slots,
             width: u32::try_from(width)?,
             auto_history: false,
+            mtp: false,
             draft: Feature::default(),
             vision: Feature::default(),
             ple: None,
@@ -444,13 +447,13 @@ fn geometry(g: &Gguf, r: &LoadRequest, limits: PoolLimits) -> Result<(usize, u32
     } else {
         !enabled("LUNATIC_KV_F16")
     };
-    let kv =
-        rows as u128 * attn as u128 * 2 * heads as u128 * if q8 { 272 } else { hd as u128 * 2 };
+    let attn = attn as u128 + u128::from(r.mtp);
+    let kv = rows as u128 * attn * 2 * heads as u128 * if q8 { 272 } else { hd as u128 * 2 };
     ensure!(
         kv <= limits.descriptor.min(limits.allocation) as u128,
         "KV buffer exceeds device range; reduce --ctx"
     );
-    let bank = kv + rows as u128 / 4 * attn as u128 * idx as u128 * 2;
+    let bank = kv + rows as u128 / 4 * attn * idx as u128 * 2;
     let state_elem = if enabled(if q4 {
         "QWEN4_GDN_F32"
     } else {
@@ -460,14 +463,18 @@ fn geometry(g: &Gguf, r: &LoadRequest, limits: PoolLimits) -> Result<(usize, u32
     } else {
         2
     };
-    let recurrent = gdn as u128
-        * (state_elem * rank as u128 * state as u128 * state as u128
-            + conv as u128 * kernel.saturating_sub(1) as u128 * 4);
+    let ssm = gdn as u128 * state_elem * rank as u128 * state as u128 * state as u128;
+    let conv = gdn as u128 * conv as u128 * kernel.saturating_sub(1) as u128 * 4;
+    let recurrent = ssm + conv;
     let state_slots = if q4 && r.width > 1 && enabled("QWEN4_NO_REPLAY_SSM") {
         r.width as u128 + 1
+    } else if !q4 && r.mtp {
+        r.width.clamp(2, 4) as u128 + 1
     } else {
         1
     };
+    ensure!(ssm.max(conv) * state_slots <= limits.descriptor.min(limits.allocation) as u128,
+        "recurrent state exceeds device range; reduce --n-draft");
     let (required, extra) = if q4 {
         let anchors = if r.slots > 1 {
             r.slots
@@ -497,7 +504,7 @@ fn geometry(g: &Gguf, r: &LoadRequest, limits: PoolLimits) -> Result<(usize, u32
         )
     };
     // Decoder + grouped prefill scratch, indexer ring and lookahead matrices are not weights.
-    let fixed = (768 * MIB + ple) as u128 + 4096 * idx as u128 * attn as u128 * 2;
+    let fixed = (768 * MIB + ple) as u128 + 4096 * idx as u128 * attn * 2;
     let extra = if r.auto_history && !enabled("LUNATIC_SINGLE_BANK") {
         extra
     } else {
@@ -512,6 +519,23 @@ fn geometry(g: &Gguf, r: &LoadRequest, limits: PoolLimits) -> Result<(usize, u32
 }
 
 pub fn plan_load(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> {
+    let result = plan_configuration(g, gpu, r);
+    if !r.mtp || r.draft.required || result.as_ref().is_ok_and(|p| p.draft) {
+        return result;
+    }
+    // Removing MTP also removes its KV layer and verification states, not just its weights.
+    let mut plain = r.clone();
+    plain.mtp = false;
+    plain.draft = Feature::default();
+    if g.meta.get_str("general.architecture") == Some("qwen35moe") {
+        plain.width = 1;
+    }
+    let mut plan = plan_configuration(g, gpu, &plain)?;
+    plan.omissions.push("automatic MTP (memory, device limits or streaming)");
+    Ok(plan)
+}
+
+fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> {
     ensure!(
         gpu.is_integrated(),
         "UMA planner requires integrated Vulkan"
@@ -582,6 +606,7 @@ pub fn plan_load(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> {
     if !c.streaming {
         return Ok(make(c, None, None, false, c.required));
     }
+    ensure!(!r.mtp, "MTP is unavailable with MoE streaming; use --no-draft or a supported DFlash model");
     let path = sidecar::moe_sidecar_path(&g.path);
     let cost = |hdr: &sidecar::SidecarHeader, opts: Option<MoeBundleOpts>| -> Result<LoadPlan> {
         let groups = hdr

@@ -751,12 +751,11 @@ pub fn plan_vulkan_moe(
                     draft = Feature { bytes: bytes.saturating_add(128 << 20), required };
                 }
             }
-        } else if let Some(dp) = draft_path {
-            anyhow::ensure!(gpu.coopmat.f16_m == 16, "Qwen3.x DFlash requires Wave32 on Vulkan");
-            path = Some(dp.to_owned());
-            draft = Feature { bytes: dp.metadata()?.len().saturating_add(640 << 20), required: true };
+        } else if draft_path.is_some() {
+            anyhow::bail!("Qwen3.x DFlash on Vulkan requires a dense Wave32 model, not MoE");
         } else if model::qwen35::Qwen35Config::from_gguf(g)?.has_mtp_block() {
             mtp = true;
+            width = if automatic { 2 } else { n_draft.saturating_add(1).clamp(2, 4) };
             draft = Feature { bytes: 256 << 20, required };
         }
         anyhow::ensure!(!required || draft.bytes > 0, "no supported drafter found for explicit --n-draft");
@@ -764,19 +763,13 @@ pub fn plan_vulkan_moe(
     let mut request = LoadRequest::from_env(ctx, slots, width)?;
     request.ple = ple.map(Path::to_owned);
     request.auto_history = auto_history;
+    request.mtp = mtp;
     request.draft = draft;
     let projector = if no_mmproj { None } else { mmproj.map(Path::to_owned).or_else(|| discover_mmproj(&g.path)) };
     if let Some(mp) = &projector {
         request.vision = Feature { bytes: mp.metadata()?.len().saturating_add(512 << 20), required: mmproj.is_some() };
     }
     let mut plan = plan_load(g, gpu, &request)?;
-    if plan.pool.is_some() && mtp {
-        anyhow::ensure!(!required, "MTP is unavailable with MoE streaming; use --no-draft or a supported DFlash model");
-        request.draft = Feature::default();
-        request.mode = model::moe_stream::MoeStreamMode::On;
-        plan = plan_load(g, gpu, &request)?;
-        plan.omissions.push("automatic MTP (unavailable with streaming)");
-    }
     if plan.draft { plan.draft_path = path; }
     if plan.vision { plan.projector = projector; }
     Ok(Some(plan))
@@ -943,7 +936,13 @@ pub struct Engine {
 
 impl Engine {
     pub fn open(model: &Path, ctx: u32) -> Result<Self> {
-        Self::open_with_draft(model, None, 3, ctx)
+        let (tp, devices) = Self::default_devices();
+        Self::open_impl(model, None, None, ctx, None, false, false, false, tp, devices.as_deref(), None, false)
+    }
+
+    fn default_devices() -> (usize, Option<String>) {
+        let tp = std::env::var("LUNATIC_TP").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+        (tp, std::env::var("LUNATIC_DEVICES").ok())
     }
 
     pub fn open_with_draft(model: &Path, draft_path: Option<&Path>, n_draft: usize, ctx: u32) -> Result<Self> {
@@ -972,11 +971,7 @@ impl Engine {
         kv_bf16: bool,
         _kv_fp8_compat: bool,
     ) -> Result<Self> {
-        let tp_size = std::env::var("LUNATIC_TP")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
-        let devs = std::env::var("LUNATIC_DEVICES").ok();
+        let (tp_size, devs) = Self::default_devices();
         Self::open_with_all_opts(
             model,
             draft_path,
@@ -1035,11 +1030,7 @@ impl Engine {
         mmproj_path: Option<&Path>,
         no_mmproj: bool,
     ) -> Result<Self> {
-        let tp_size = std::env::var("LUNATIC_TP")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
-        let devs = std::env::var("LUNATIC_DEVICES").ok();
+        let (tp_size, devs) = Self::default_devices();
         Self::open_with_all_opts(
             model,
             draft_path,
@@ -1071,6 +1062,17 @@ impl Engine {
         mmproj_path: Option<&Path>,
         no_mmproj: bool,
     ) -> Result<Self> {
+        Self::open_impl(model, draft_path, Some(n_draft), ctx, chunk, bf16, kv_bf16, _kv_fp8_compat,
+            tp_size, devices_spec, mmproj_path, no_mmproj)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_impl(
+        model: &Path, draft_path: Option<&Path>, requested_draft: Option<usize>, ctx: u32,
+        chunk: Option<usize>, bf16: bool, kv_bf16: bool, _kv_fp8_compat: bool, tp_size: usize,
+        devices_spec: Option<&str>, mmproj_path: Option<&Path>, no_mmproj: bool,
+    ) -> Result<Self> {
+        let n_draft = requested_draft.unwrap_or(3); // preserve the library default on other backends
         let _ = (mmproj_path, no_mmproj);
         if model.is_dir() {
             #[cfg(all(feature = "vulkan", target_os = "macos"))]
@@ -1747,7 +1749,9 @@ impl Engine {
             let kv_est = (ctx as u64).saturating_mul(slots_est).saturating_mul(16_384);
             let arch_peek = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             #[cfg(target_os = "linux")]
-            let plan = plan_vulkan_moe(&g, &gpu, ctx, slots_est as usize, n_draft, draft_path, mmproj_path, no_mmproj, true, None)?;
+            let plan = plan_vulkan_moe(&g, &gpu, ctx, slots_est as usize, requested_draft.unwrap_or(usize::MAX), draft_path, mmproj_path, no_mmproj, true, None)?;
+            #[cfg(target_os = "linux")]
+            let n_draft = if plan.is_some() { requested_draft.unwrap_or(usize::MAX) } else { n_draft };
             #[cfg(target_os = "linux")]
             let planned_sc = plan.as_ref().map(|p| model::moe_stream::linux::open_planned_sidecar(&g, p)).transpose()?;
             #[cfg(not(target_os = "linux"))]
@@ -1988,7 +1992,7 @@ impl Engine {
             } else if arch == "qwen35moe" || (arch == "qwen35" && model::qwen35_gpu::Qwen35Gpu::supports_prefill(&gpu)) {
                 let cfg = model::qwen35::Qwen35Config::from_gguf(&g)?;
                 // Enable MTP (n_draft=1, M=2) by default on MoE and non-IQ4_XS dense; dense UD-IQ4_XS defaults to M=1 decode.
-                // Explicit `--draft` selects DFlash (external Qwen3.x DFlash v1 is opt-in on MoE/Vulkan).
+                // Vulkan DFlash verification is only available for dense Wave32 targets.
                 let allow_df = (cfg!(target_os = "macos") || gpu.coopmat.f16_m == 16) && n_draft > 0;
                 let df = draft_path.filter(|_| allow_df);
                 let dense_iq4xs = !cfg.is_moe()
