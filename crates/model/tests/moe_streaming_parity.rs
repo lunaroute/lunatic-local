@@ -515,6 +515,18 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_warm_start() -> Result<()> {
+    let Ok(case) = std::env::var("MOE_PARITY_CASE") else {
+        for (case, slots) in [("eviction", "8"), ("verify", "16")] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--nocapture", "--exact", "qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_warm_start"])
+                .env("MOE_PARITY_CASE", case)
+                .env("LUNATIC_MOE_CACHE_SLOTS", slots)
+                .env("LUNATIC_MOE_FORCE_FULL_PF", if case == "verify" { "1" } else { "0" })
+                .status()?;
+            assert!(status.success(), "{case} failed");
+        }
+        return Ok(());
+    };
     let Ok(gpu) = Gpu::new() else {
         eprintln!("skipping MoE parity: no GPU");
         return Ok(());
@@ -525,11 +537,7 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
     }
     eprintln!("Qwen4 and Qwen35 streaming parity: {}", gpu.info().lines().next().unwrap_or("GPU"));
 
-    // Force tight slot cap (8 slots/class < 16 experts/layer!) so decode, M=4 verify, and prefill
-    // continuously evict, DMA from disk, and trigger sequential full-layer prefill crossover!
-    unsafe {
-        std::env::set_var("LUNATIC_MOE_CACHE_SLOTS", "8");
-    }
+    let width = if case == "eviction" { 1 } else { 4 };
 
     // ==================== 1. Qwen4Gpu (`qwen4exp` mixed Q4_K + Q6_K) ====================
     {
@@ -546,8 +554,8 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
         sidecar::build_moe_streaming(&g, &moe_qsc_path, 16384, MoeBundleOpts::default())?;
         let sc_str = Sidecar::open(&moe_qsc_path)?;
 
-        let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc_res, &gpu, 256, 4, None, false, None, 1)?;
-        let mut streamed = Qwen4Gpu::new_with_slots(&g, &cfg, &sc_str, &gpu, 256, 4, None, false, None, 1)?;
+        let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc_res, &gpu, 256, width, None, false, None, 1)?;
+        let mut streamed = Qwen4Gpu::new_with_slots(&g, &cfg, &sc_str, &gpu, 256, width, None, false, None, 1)?;
         assert!(streamed.moe_stream_stats().is_some(), "streaming engine must activate ModelMoeStreamer");
 
         // 1a. M = 1 sequential decode parity (`12` steps forcing cache evictions across 8 slots)
@@ -559,6 +567,12 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
             let diff = max_abs_diff(&l_ref, &l_str);
             assert!(diff < 1e-5, "Qwen4 M=1 step {pos} logit diff {diff}");
             assert_eq!(t_ref, t_str, "Qwen4 M=1 step {pos} token mismatch");
+        }
+
+        if width == 1 {
+            let stats = streamed.moe_stream_stats().unwrap();
+            assert!(stats.misses > stats.total_slots, "tight pool never evicted");
+            return Ok(());
         }
 
         // 1b. M = 4 speculative verification (`step_verify_slice`) + partial `commit_state(2)` parity
@@ -685,8 +699,5 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
         assert_eq!(gen_ref, gen_dir, "direct_gguf 8-token generation mismatch");
     }
 
-    unsafe {
-        std::env::remove_var("LUNATIC_MOE_CACHE_SLOTS");
-    }
     Ok(())
 }

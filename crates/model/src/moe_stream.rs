@@ -9,6 +9,9 @@
 //! - Dynamically switches per layer during prefill / `eval_logits_batch` between scan-resistant slot-pool miss
 //!   fetches (below NVMe bandwidth crossover) and async `ping`/`pong` full-layer sequential streaming (above crossover).
 
+#[cfg(target_os = "linux")]
+pub mod plan;
+
 use anyhow::{anyhow, ensure, Context, Result};
 use gguf::Gguf;
 use moe_cache::{
@@ -983,15 +986,9 @@ impl ModelMoeStreamer {
         // staging buffers!), returning +300..848 MiB of wired RAM straight back into `SlotPool` while enabling
         // double-buffered hit/miss GPU || SSD overlap during large prefills!
         let stage_cap_slots = (((32u64 << 20) / max_bundle_stride) as usize)
-            .clamp(8, max_experts.max(1) as usize);
+            .clamp(8, max_experts.max(8) as usize);
         let micro_stage_bytes = (stage_cap_slots as u64) * max_bundle_stride;
         let n_stage = 2usize;
-        let mut i_stage_bufs = Vec::with_capacity(n_stage);
-        for _ in 0..n_stage {
-            let sb = gpu.alloc(micro_stage_bytes)?;
-            keep.push(sb);
-            i_stage_bufs.push(keep.len() - 1);
-        }
 
         // Determine per-class slot counts from explicit override (`LUNATIC_MOE_CACHE_SLOTS` / `LUNATIC_MOE_CACHE_MB`)
         // or dynamic working-set headroom.
@@ -1006,7 +1003,7 @@ impl ModelMoeStreamer {
 
         let stage_total = (n_stage as u64) * micro_stage_bytes;
         let pool_budget_bytes = if let Some(mb) = explicit_mb {
-            mb << 20
+            mb.checked_mul(1 << 20).context("MoE cache MiB overflow")?
         } else {
             avail_after_kv
                 .saturating_sub(stage_total)
@@ -1015,6 +1012,24 @@ impl ModelMoeStreamer {
         let total_routed_bytes: u64 = class_layer_bytes.iter().sum::<u64>().max(1);
         let min_step_slots = ((m_cap.max(1) * k_exp.max(1)) as u32).max(8);
 
+        #[cfg(target_os = "linux")]
+        let partition = if gpu.is_integrated() {
+            let budget = explicit_slots.map(plan::PoolBudget::SlotsPerClass)
+                .unwrap_or(plan::PoolBudget::Bytes(pool_budget_bytes));
+            let p = plan::plan_pools(&layer_groups, k_exp as u32, m_cap.max(1) as u32, budget, plan::PoolLimits::from_gpu(gpu))?;
+            eprintln!("moe-stream: {} bytes in {} groups, 2 x {} stage bytes", p.pool_bytes, p.groups.len(), p.stage_bytes);
+            class_keys = p.groups.iter().map(|g| g.key).collect();
+            layer_to_class = p.layer_to_group;
+            Some((p.stage_slots, p.stage_bytes, p.groups.iter().map(|g| g.slots).collect::<Vec<_>>()))
+        } else { None };
+        #[cfg(not(target_os = "linux"))]
+        let partition: Option<(usize, u64, Vec<u32>)> = None;
+        let (stage_cap_slots, micro_stage_bytes, planned_slots) = partition.unwrap_or((stage_cap_slots, micro_stage_bytes, vec![]));
+        let mut i_stage_bufs = Vec::with_capacity(n_stage);
+        for _ in 0..n_stage {
+            keep.push(gpu.alloc(micro_stage_bytes)?);
+            i_stage_bufs.push(keep.len() - 1);
+        }
         let mut pools = Vec::with_capacity(class_keys.len());
         for (ci, key) in class_keys.iter().enumerate() {
             let max_class_slots: u32 = layer_groups
@@ -1024,7 +1039,9 @@ impl ModelMoeStreamer {
                 .map(|(_, grp)| grp.n_experts)
                 .sum::<u32>()
                 .min(65_535);
-            let slots = if let Some(s) = explicit_slots {
+            let slots = if let Some(&s) = planned_slots.get(ci) {
+                s
+            } else if let Some(s) = explicit_slots {
                 s.max(k_exp as u32).min(max_class_slots)
             } else {
                 let share = ((pool_budget_bytes as u128) * (class_layer_bytes[ci] as u128)

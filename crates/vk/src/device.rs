@@ -350,6 +350,10 @@ impl Gpu {
             (caps.f16_m, caps.f16_n, caps.f16_k))
     }
 
+    pub fn is_integrated(&self) -> bool {
+        self.props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+    }
+
     pub fn info(&self) -> String {
         let mut s = String::new();
         s += &format!("device: {}\n", cstr(&self.props.device_name));
