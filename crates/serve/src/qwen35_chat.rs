@@ -2,7 +2,7 @@
 //!
 //! Qwen3.x uses the `<tools>` declaration block, `<function=...>` / `<parameter=...>` calls and
 //! grouped `<tool_response>` results. This module reuses the Qwen4 rich-message types,
-//! tool-schema normalization and content-part rendering while keeping the Qwen3.x template
+//! normalized tool schemas and content-part rendering while keeping the Qwen3.x template
 //! differences (merged leading system block, multi-step `<think>` history rule, grouped tool
 //! results) in one place. Ordinary tool-free prompts stay on the generic renderer.
 
@@ -11,8 +11,8 @@ use serde_json::Value;
 use tokenizer::Tokenizer;
 
 use crate::qwen4_chat::{
-    as_text, normalize_tools, render_content_parts, EncodeSegment, Qwen4ContentPart, Qwen4Message, IM_END,
-    IM_START, THINK_C, THINK_O, TOOL_CALL_C, TOOL_CALL_O,
+    as_text, render_content_parts, EncodeSegment, Qwen4ContentPart, Qwen4Message, IM_END, IM_START, THINK_C, THINK_O,
+    TOOL_CALL_C, TOOL_CALL_O,
 };
 
 const TOOL_RESPONSE_O: &str = "<tool_response>";
@@ -36,12 +36,33 @@ fn dt(segs: &mut Vec<EncodeSegment>, text: &str) {
     }
 }
 
-/// True when the conversation already carries native tool structure (an assistant `tool_calls`
-/// turn or any tool result), which requires the rich renderer even without current `tools`.
-pub(crate) fn has_tool_history(messages: &[Qwen4Message]) -> bool {
-    messages
-        .iter()
-        .any(|m| m.role == "tool" || (m.role == "assistant" && !m.tool_calls.is_empty()))
+/// Cheap structural check for native tool history before the rich parser clones the message
+/// history. Mirrors the rich-parser tool-history predicate exactly: a raw `tool` turn, an
+/// assistant `tool_calls` array or `tool_use` block, or any `tool_result` block (which
+/// `parse_rich_messages` expands into a standalone `tool` turn).
+pub(crate) fn raw_messages_have_tool_history(messages: &Value) -> bool {
+    let Some(arr) = messages.as_array() else { return false };
+    arr.iter().any(|m| {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        if role == "tool" {
+            return true;
+        }
+        let content_blocks = || m.get("content").and_then(|c| c.as_array());
+        if content_blocks().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+        }) {
+            return true;
+        }
+        role == "assistant"
+            && (m.get("tool_calls").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty())
+                || content_blocks().is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+                }))
+    })
 }
 
 /// Render message content parts and trim whitespace only at the outer edges of the rendered
@@ -108,7 +129,7 @@ fn render_tools_block(segs: &mut Vec<EncodeSegment>, tools_norm: &[Value]) {
          </tool_call>\n\n\
          <IMPORTANT>\n\
          Reminder:\n\
-         - Function calls MUST follow the specified format: an inner <function=...</function> block must be nested within <tool_call></tool_call> XML tags\n\
+         - Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n\
          - Required parameters MUST be specified\n\
          - You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n\
          - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n\
@@ -127,11 +148,10 @@ struct Qwen35SegMarks {
 
 fn encode_qwen35_segments(
     messages: &[Qwen4Message],
-    tools: Option<&Value>,
+    tools_norm: &[Value],
     reasoning_effort: Option<&str>,
     image_sentinel: bool,
 ) -> (Vec<EncodeSegment>, Qwen35SegMarks) {
-    let tools_norm = normalize_tools(tools);
     let mut segs = Vec::with_capacity(messages.len() * 6 + 32);
     let mut marks = Qwen35SegMarks::default();
 
@@ -151,7 +171,7 @@ fn encode_qwen35_segments(
     if has_tools || !leading_contents.is_empty() {
         sp(&mut segs, &format!("{IM_START}system\n"));
         if has_tools {
-            render_tools_block(&mut segs, &tools_norm);
+            render_tools_block(&mut segs, tools_norm);
         }
         if !leading_contents.is_empty() {
             if has_tools {
@@ -216,7 +236,11 @@ fn encode_qwen35_segments(
                 if last_user_idx.is_none_or(|u| i > u) {
                     sp(&mut segs, &format!("{THINK_O}\n"));
                     if let Some(rc) = messages[i].reasoning_content.as_deref() {
-                        dt(&mut segs, rc);
+                        // The streaming driver captures the trailing `\n` of the generated
+                        // `<think>...\n</think>` span into `reasoning_content`; strip the outer
+                        // whitespace so replaying it emits exactly one `\n` before `</think>`
+                        // (matching the official template and preserving KV prefix reuse).
+                        dt(&mut segs, rc.trim());
                     }
                     sp(&mut segs, &format!("\n{THINK_C}\n\n"));
                 }
@@ -283,10 +307,10 @@ fn encode_qwen35_segments(
 pub(crate) fn render_tokens_with_hints(
     tok: &Tokenizer,
     messages: &[Qwen4Message],
-    tools: Option<&Value>,
+    tools_norm: &[Value],
     reasoning_effort: Option<&str>,
 ) -> Result<(Vec<u32>, prefix_cache::PromptHints)> {
-    let (segs, marks) = encode_qwen35_segments(messages, tools, reasoning_effort, false);
+    let (segs, marks) = encode_qwen35_segments(messages, tools_norm, reasoning_effort, false);
     let mut ids = Vec::new();
     let mut base_end = None;
     let mut pre_gen_end = None;
@@ -333,10 +357,10 @@ pub(crate) fn render_tokens_with_hints(
 /// and sentinel text in user/tool/schema content stay data.
 pub(crate) fn render_string_with_images(
     messages: &[Qwen4Message],
-    tools: Option<&Value>,
+    tools_norm: &[Value],
     reasoning_effort: Option<&str>,
 ) -> String {
-    let (segs, _) = encode_qwen35_segments(messages, tools, reasoning_effort, true);
+    let (segs, _) = encode_qwen35_segments(messages, tools_norm, reasoning_effort, true);
     segs.into_iter()
         .map(|seg| {
             if seg.allow_special {

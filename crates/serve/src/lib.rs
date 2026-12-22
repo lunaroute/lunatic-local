@@ -470,7 +470,9 @@ pub(crate) fn guard_data_segment(text: String) -> String {
     fn risky(t: &str) -> bool {
         // Any `<` forces the guard: two adjacent data segments could otherwise concatenate
         // into a protocol marker (e.g. `... <` + `tool_call> ...`) that neither contains alone.
-        // Guarded and unguarded spans tokenize identically for ordinary text.
+        // The guard markers are stripped before decode, so guarded spans preserve decoded text
+        // and boundaries match the text-path encoder; BPE merges do not cross a guard boundary
+        // (a real merged vocabulary can split `}\n` or ` <` that crosses adjacent segments).
         t.contains('<')
     }
     if !risky(&text) {

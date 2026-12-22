@@ -113,6 +113,9 @@ pub struct Tokenizer {
     all_specials_lt: bool,
     /// exact special-token string -> id (for O(1) control token lookup)
     special_id_of: HashMap<String, u32>,
+    /// Qwen3.x protocol markers resolved from the vocabulary once at construction,
+    /// longest-first (every marker starts with `<`), for linear protocol segmentation.
+    protocol_markers: Vec<(&'static str, u32)>,
     tok_text: Vec<String>,
     bos: Option<u32>,
     eos: u32,
@@ -265,6 +268,7 @@ impl Tokenizer {
         let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
             Self::build_fast_tables(&tokens, &id_of, &rank_of);
         let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
+        let protocol_markers = Self::resolve_protocol_markers(&special_id_of, &id_of);
         Ok(Self {
             id_of,
             rank_of,
@@ -276,6 +280,7 @@ impl Tokenizer {
             specials,
             all_specials_lt,
             special_id_of,
+            protocol_markers,
             tok_text: tokens,
             bos,
             eos,
@@ -382,6 +387,7 @@ impl Tokenizer {
         let res = vec![fancy_regex::Regex::new(pattern)?];
 
         let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
+        let protocol_markers = Self::resolve_protocol_markers(&special_id_of, &id_of);
         Ok(Self {
             id_of,
             rank_of: HashMap::new(),
@@ -393,6 +399,7 @@ impl Tokenizer {
             specials,
             all_specials_lt,
             special_id_of,
+            protocol_markers,
             tok_text,
             bos,
             eos,
@@ -666,6 +673,7 @@ impl Tokenizer {
         let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
             Self::build_fast_tables(&tok_text, &id_of, &rank_of);
         let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
+        let protocol_markers = Self::resolve_protocol_markers(&special_id_of, &id_of);
         Ok(Self {
             id_of,
             rank_of,
@@ -677,6 +685,7 @@ impl Tokenizer {
             specials,
             all_specials_lt,
             special_id_of,
+            protocol_markers,
             tok_text,
             bos,
             eos,
@@ -821,6 +830,7 @@ impl Tokenizer {
                 .and_then(|t| t.get("model_type"))
                 .and_then(|v| v.as_str())
                 .is_some_and(is_qwen35_model_type);
+        let protocol_markers = Self::resolve_protocol_markers(&special_id_of, &id_of);
         Ok(Self {
             id_of,
             rank_of,
@@ -832,6 +842,7 @@ impl Tokenizer {
             specials,
             all_specials_lt,
             special_id_of,
+            protocol_markers,
             tok_text,
             bos,
             eos,
@@ -983,23 +994,25 @@ impl Tokenizer {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let markers: Vec<(&str, u32)> = QWEN35_PROTOCOL_TOKENS
-            .iter()
-            .filter_map(|m| self.special_id(m).map(|id| (*m, id)))
-            .collect();
         let mut out = Vec::new();
+        let markers = &self.protocol_markers;
         let mut rest = text;
         while !rest.is_empty() {
-            let mut best: Option<(usize, usize, u32)> = None;
-            for &(m, id) in &markers {
-                if let Some(pos) = rest.find(m) {
-                    let end = pos + m.len();
-                    if best.is_none_or(|(bp, be, _)| pos < bp || (pos == bp && end > be)) {
-                        best = Some((pos, end, id));
-                    }
+            // Every protocol marker starts with `<`: jump to each `<`, then test the
+            // longest-first marker table with `starts_with` (same earliest-position, longest
+            // tie-break as before, but linear in the text length).
+            let mut found: Option<(usize, usize, u32)> = None;
+            let mut off = 0usize;
+            while let Some(rel) = rest[off..].find('<') {
+                let p = off + rel;
+                let tail = &rest[p..];
+                if let Some(&(m, id)) = markers.iter().find(|(m, _)| tail.starts_with(*m)) {
+                    found = Some((p, p + m.len(), id));
+                    break;
                 }
+                off = p + 1;
             }
-            match best {
+            match found {
                 Some((s, e, id)) => {
                     self.encode_plain(&rest[..s], &self.res, &mut out)?;
                     out.push(id);
@@ -1012,6 +1025,26 @@ impl Tokenizer {
             }
         }
         Ok(out)
+    }
+
+    /// Resolve the Qwen3.x protocol marker table from the vocabulary once at construction.
+    /// Longest-first so a marker that is a prefix of another still wins at the same position.
+    fn resolve_protocol_markers(
+        special_id_of: &HashMap<String, u32>,
+        id_of: &HashMap<String, u32>,
+    ) -> Vec<(&'static str, u32)> {
+        let mut markers: Vec<(&'static str, u32)> = QWEN35_PROTOCOL_TOKENS
+            .iter()
+            .filter_map(|m| {
+                let id = special_id_of
+                    .get(*m)
+                    .copied()
+                    .or_else(|| id_of.get(&Self::byte_encode(m.as_bytes())).copied())?;
+                Some((*m, id))
+            })
+            .collect();
+        markers.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        markers
     }
 
     /// earliest special-token match in text (longest on position ties)
@@ -1910,6 +1943,34 @@ mod tests {
         let ids = tok.tokenize_protocol_segment(text)?;
         assert_eq!(ids.iter().filter(|&&id| id == 256).count(), 1);
         assert_eq!(tok.decode(&ids)?, text);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_protocol_scanner_table_is_lt_prefixed_longest_first_and_linear() -> Result<()> {
+        // The linear scanner jumps from `<` to `<`, which requires every marker to begin with
+        // `<`, and tests the table longest-first so a prefix marker still wins at one position.
+        assert!(QWEN35_PROTOCOL_TOKENS.iter().all(|m| m.starts_with('<')));
+        let tok = protocol_tok(
+            &[
+                (256, "<tool_call>", false),
+                (257, "</tool_call>", false),
+                (258, "<think>", false),
+                (259, "</think>", false),
+            ],
+            "qwen35",
+        );
+        assert!(
+            tok.protocol_markers.windows(2).all(|w| w[0].0.len() >= w[1].0.len()),
+            "resolved markers must be longest-first: {:?}",
+            tok.protocol_markers
+        );
+        assert_eq!(tok.protocol_markers.len(), 4);
+        // Unattached `<` before a real marker, markers at adjacent offsets, and ordinary text
+        // between them keep the earliest-position / longest tie-break. Absent markers (e.g.
+        // `<|im_end|>`, `<tool_response>`) must not end the scan or split the text.
+        let ids = tok.tokenize_protocol_segment("a < b <tool_call>x</tool_call><think></think>z")?;
+        assert_eq!(ids, vec![97, 32, 60, 32, 98, 32, 256, 120, 257, 258, 259, 122]);
         Ok(())
     }
 

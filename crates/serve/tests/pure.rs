@@ -494,6 +494,8 @@ fn make_test_tokenizer_model_type_flags(
         (262, "</tool_call>", protocol_special),
         (263, "<tool_response>", protocol_special),
         (264, "</tool_response>", protocol_special),
+        (265, "<|vision_start|>", true),
+        (266, "<|vision_end|>", true),
     ];
     let added: Vec<serde_json::Value> = specials
         .iter()
@@ -1136,6 +1138,79 @@ fn qwen35_buffered_anthropic_mixed_content_and_stop_precedence() {
             "{msg}"
         );
     });
+}
+
+#[test]
+fn qwen35_malformed_and_unclosed_tool_calls_drop_without_leaking_markup() {
+    use serve::http::{collect_anthropic_text_message, drive_openai_chat_stream, OpenAiDelta};
+
+    // Official Qwen3.5 exports mark protocol tags `"special": false`; the canonical IDs still
+    // resolve through `special_id()`, and malformed or truncated calls must never leak markup.
+    let tok = make_test_tokenizer_flags(false, false, true);
+    assert!(tok.is_qwen35());
+    let id_tc_o = tok.special_id("<tool_call>").unwrap();
+    let id_tc_c = tok.special_id("</tool_call>").unwrap();
+    let closed = {
+        let mut ids = tok.encode_ordinary("Checking").unwrap();
+        ids.push(id_tc_o);
+        ids.extend(tok.encode_ordinary("bad").unwrap());
+        ids.push(id_tc_c);
+        ids
+    };
+    let unclosed = {
+        let mut ids = tok.encode_ordinary("Checking").unwrap();
+        ids.push(id_tc_o);
+        ids.extend(tok.encode_ordinary("<function=f><parameter=x>cut").unwrap());
+        ids
+    };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for (label, ids) in [("closed", closed), ("unclosed", unclosed)] {
+        rt.block_on(async {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+            for &id in &ids {
+                tx.send(id).unwrap();
+            }
+            drop(tx);
+            let mut content = String::new();
+            let mut tools = 0usize;
+            let (n, finish) = drive_openai_chat_stream(
+                &tok,
+                true,
+                false,
+                false,
+                false,
+                64,
+                vec![],
+                rx,
+                &mut |delta| {
+                    match delta {
+                        OpenAiDelta::Content(s) => content.push_str(&s),
+                        OpenAiDelta::ToolCall { .. } => tools += 1,
+                        OpenAiDelta::Reasoning(_) => {}
+                    }
+                    true
+                },
+            )
+            .await;
+            assert_eq!(n, ids.len(), "{label}");
+            assert_eq!(content, "Checking", "{label}: raw tool markup must not leak");
+            assert_eq!(tools, 0, "{label}: no partial or unparsable call may be emitted");
+            assert_eq!(finish, "stop", "{label}");
+
+            // Buffered Anthropic collector runs the same delta driver.
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+            for &id in &ids {
+                tx.send(id).unwrap();
+            }
+            drop(tx);
+            let msg = collect_anthropic_text_message(&tok, true, false, 64, vec![], rx).await;
+            assert_eq!(msg["stop_reason"], "end_turn", "{label}: {msg}");
+            let blocks = msg["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 1, "{label}: {msg}");
+            assert_eq!(blocks[0]["type"], "text", "{label}: {msg}");
+            assert_eq!(blocks[0]["text"], "Checking", "{label}: {msg}");
+        });
+    }
 }
 
 #[test]
