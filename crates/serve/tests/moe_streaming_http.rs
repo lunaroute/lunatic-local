@@ -188,6 +188,18 @@ fn live_http_moe_streaming_headers_and_sigterm_profile_persistence() -> anyhow::
         std::fs::write(&gguf_path, out)?;
     }
 
+    #[cfg(target_os = "linux")]
+    if vk::Gpu::new()?.is_integrated() {
+        // moe_entrypoint_agreement: refuse an impossible step before creating either layout.
+        unsafe {
+            std::env::set_var("LUNATIC_MOE_STREAM", "auto");
+            std::env::set_var("LUNATIC_MOE_CACHE_SLOTS", "1");
+        }
+        let refused = serve::Engine::open_with_cuda_opts(&gguf_path, None, 0, 256, Some(32), false);
+        assert!(refused.is_err(), "one slot cannot serve top-2 routing");
+        assert!(!sidecar::moe_sidecar_path(&gguf_path).exists());
+        assert!(!gguf_path.with_extension("qsc").exists());
+    }
     unsafe {
         std::env::set_var("LUNATIC_MOE_STREAM", "on");
         std::env::set_var("LUNATIC_MOE_CACHE_SLOTS", "3");

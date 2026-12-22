@@ -296,7 +296,7 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         backend: BackendKind::Vulkan,
         memory_model: MemoryModel::Unified,
         tp_modes: &[1],
-        summary: "Vulkan ANV, 8x16x16 XMX CoopMat, explicit SIMD32, Q6KP screened LM head, XMX ViT and ASR (SIMD16 + SIMD32)",
+        summary: "Vulkan ANV, 8x16x16 XMX CoopMat, explicit SIMD32, Q6KP screened LM head, XMX ViT and ASR (SIMD16 + SIMD32), Qwen MoE NVMe streaming on UMA",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {

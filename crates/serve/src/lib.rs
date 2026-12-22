@@ -711,6 +711,77 @@ fn discover_dspark(model: &Path) -> Option<std::path::PathBuf> {
     best
 }
 
+/// Resolve optional files once, before choosing the resident or streaming sidecar.
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_vulkan_moe(
+    g: &gguf::Gguf, gpu: &vk::Gpu, ctx: u32, slots: usize, n_draft: usize,
+    draft_path: Option<&Path>, mmproj: Option<&Path>, no_mmproj: bool,
+    auto_history: bool, ple: Option<&Path>,
+) -> Result<Option<model::moe_stream::linux::LoadPlan>> {
+    use model::moe_stream::linux::{Feature, LoadRequest, plan_load};
+    use model::qwen4_dflash2_gpu::{discover_qwen4_dflash2, Qwen4DFlash2Config};
+    let arch = g.meta.get_str("general.architecture").unwrap_or("");
+    if !gpu.is_integrated() || !matches!(arch, "qwen4exp" | "qwen35moe") { return Ok(None); }
+    let q4 = arch == "qwen4exp";
+    let automatic = n_draft == usize::MAX;
+    let draft_enabled = n_draft != 0;
+    let mut width = if q4 && draft_enabled {
+        if automatic { 8 } else { n_draft.saturating_add(1).max(8) }
+    } else { 1 };
+    let required = draft_enabled && (!automatic || draft_path.is_some());
+    let mut draft = Feature::default();
+    let mut path = None;
+    let mut mtp = false;
+    if draft_enabled {
+        if q4 {
+            let cfg = model::qwen4::Qwen4Config::from_gguf(g)?;
+            path = discover_qwen4_dflash2(&g.path, draft_path);
+            anyhow::ensure!(draft_path.is_none() || path.is_some(), "expected a Qwen4 DFlash2 --draft file");
+            if let Some(dp) = &path {
+                let dg = gguf::Gguf::open(dp)?;
+                let dc = Qwen4DFlash2Config::from_gguf(&dg, cfg.vocab_size as usize)?;
+                width = width.max(dc.block_size);
+                draft = Feature { bytes: dp.metadata()?.len().saturating_add(512 << 20), required };
+            } else {
+                let external = model::qwen4_gpu::find_external_mtp_gguf(&g.path, cfg.n_layer() as usize);
+                mtp = cfg.nextn_layers > 0 || external.is_some();
+                if mtp {
+                    let bytes = external.map(|p| p.metadata().map(|m| m.len())).transpose()?.unwrap_or(0);
+                    draft = Feature { bytes: bytes.saturating_add(128 << 20), required };
+                }
+            }
+        } else if let Some(dp) = draft_path {
+            anyhow::ensure!(gpu.coopmat.f16_m == 16, "Qwen3.x DFlash requires Wave32 on Vulkan");
+            path = Some(dp.to_owned());
+            draft = Feature { bytes: dp.metadata()?.len().saturating_add(640 << 20), required: true };
+        } else if model::qwen35::Qwen35Config::from_gguf(g)?.has_mtp_block() {
+            mtp = true;
+            draft = Feature { bytes: 256 << 20, required };
+        }
+        anyhow::ensure!(!required || draft.bytes > 0, "no supported drafter found for explicit --n-draft");
+    }
+    let mut request = LoadRequest::from_env(ctx, slots, width)?;
+    request.ple = ple.map(Path::to_owned);
+    request.auto_history = auto_history;
+    request.draft = draft;
+    let projector = if no_mmproj { None } else { mmproj.map(Path::to_owned).or_else(|| discover_mmproj(&g.path)) };
+    if let Some(mp) = &projector {
+        request.vision = Feature { bytes: mp.metadata()?.len().saturating_add(512 << 20), required: mmproj.is_some() };
+    }
+    let mut plan = plan_load(g, gpu, &request)?;
+    if plan.pool.is_some() && mtp {
+        anyhow::ensure!(!required, "MTP is unavailable with MoE streaming; use --no-draft or a supported DFlash model");
+        request.draft = Feature::default();
+        request.mode = model::moe_stream::MoeStreamMode::On;
+        plan = plan_load(g, gpu, &request)?;
+        plan.omissions.push("automatic MTP (unavailable with streaming)");
+    }
+    if plan.draft { plan.draft_path = path; }
+    if plan.vision { plan.projector = projector; }
+    Ok(Some(plan))
+}
+
 /// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`).
 fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
     if model.is_dir() {
@@ -1675,13 +1746,21 @@ impl Engine {
                 .unwrap_or(1);
             let kv_est = (ctx as u64).saturating_mul(slots_est).saturating_mul(16_384);
             let arch_peek = g.meta.get_str("general.architecture").unwrap_or("qwen35");
-            let want_moe_stream = matches!(arch_peek, "qwen4exp" | "qwen35moe")
+            #[cfg(target_os = "linux")]
+            let plan = plan_vulkan_moe(&g, &gpu, ctx, slots_est as usize, n_draft, draft_path, mmproj_path, no_mmproj, true, None)?;
+            #[cfg(target_os = "linux")]
+            let planned_sc = plan.as_ref().map(|p| model::moe_stream::linux::open_planned_sidecar(&g, p)).transpose()?;
+            #[cfg(not(target_os = "linux"))]
+            let planned_sc: Option<sidecar::Sidecar> = None;
+            let want_moe_stream = planned_sc.is_none() && matches!(arch_peek, "qwen4exp" | "qwen35moe")
                 && model::moe_stream::should_stream_moe_gguf(
                     &g,
                     gpu.device_local_heap_bytes(),
                     kv_est,
                 );
-            let sc = if want_moe_stream {
+            let sc = if let Some(sc) = planned_sc {
+                sc
+            } else if want_moe_stream {
                 model::moe_stream::open_or_build_moe_sidecar(
                     &g,
                     16_384,
@@ -1753,7 +1832,7 @@ impl Engine {
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(1);
-                let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_with_slots(
+                let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_planned(
                     &g,
                     &cfg,
                     &sc,
@@ -1764,13 +1843,15 @@ impl Engine {
                     load_mtp,
                     draft_path,
                     slots,
+                    #[cfg(target_os = "linux")] plan.as_ref(),
                 )?;
                 if chunk.is_some() {
                     q4.set_prefill_chunk_cap(chunk);
                 }
-                if slots == 1 {
-                    q4.enable_auto_history_banks(&gpu, 6)?;
-                }
+                let auto_banks = slots == 1;
+                #[cfg(target_os = "linux")]
+                let auto_banks = auto_banks && plan.as_ref().is_none_or(|p| p.history);
+                if auto_banks { q4.enable_auto_history_banks(&gpu, 6)?; }
                 let final_nd = if q4.dflash2.is_some() {
                     q4.dflash2.as_ref().unwrap().cfg.block_size - 1
                 } else if n_draft == usize::MAX {
@@ -1917,6 +1998,8 @@ impl Engine {
                 } else {
                     n_draft
                 };
+                #[cfg(target_os = "linux")]
+                let mtp_nd = if plan.as_ref().is_some_and(|p| !p.draft) { 0 } else { mtp_nd };
                 let (q35, eff_nd) = if let Some(path) = df {
                     let df_nd = if n_draft == usize::MAX {
                         if cfg!(target_os = "macos") && cfg.is_moe() {
@@ -1929,7 +2012,8 @@ impl Engine {
                     } else {
                         n_draft
                     };
-                    match model::qwen35_gpu::Qwen35Gpu::with_dflash(&g, &cfg, &sc, &gpu, ctx, path) {
+                    match model::qwen35_gpu::Qwen35Gpu::new_planned(&g, &cfg, &sc, &gpu, ctx, 1, false, Some(path),
+                        #[cfg(target_os = "linux")] plan.as_ref()) {
                         Ok(m) => {
                             let tag = if cfg!(target_os = "macos") { "Metal 4" } else { "Wave32" };
                             eprintln!("lunatic-local: loaded {tag} DFlash {}", path.display());
@@ -1946,7 +2030,8 @@ impl Engine {
                 } else {
                     let load_mtp = mtp_nd > 0 && cfg.has_mtp_block();
                     let batch_m = if load_mtp { mtp_nd + 1 } else { 1 };
-                    (model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?, mtp_nd)
+                    (model::qwen35_gpu::Qwen35Gpu::new_planned(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp, None,
+                        #[cfg(target_os = "linux")] plan.as_ref())?, mtp_nd)
                 };
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
@@ -1962,7 +2047,12 @@ impl Engine {
             };
             let is_nd = matches!(graph, ModelGraph::NemotronDecision { .. });
             let is_nh = matches!(graph, ModelGraph::NemotronH(..));
-            let resolved_mmproj = if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer") || is_nd || is_nh {
+            #[cfg(target_os = "linux")]
+            let selected = plan.as_ref().map(|p| p.projector.clone());
+            #[cfg(not(target_os = "linux"))]
+            let selected: Option<Option<std::path::PathBuf>> = None;
+            let resolved_mmproj = if let Some(path) = selected { path }
+            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())

@@ -1547,10 +1547,19 @@ impl Qwen35Gpu {
         batch_m: usize,
         load_mtp: bool,
     ) -> Result<Self> {
-        Self::build(g, cfg, sc, gpu, ctx, batch_m, load_mtp, false, None)
+        Self::new_planned(g, cfg, sc, gpu, ctx, batch_m, load_mtp, None, #[cfg(target_os = "linux")] None)
     }
 
     pub fn with_dflash(g: &Gguf, cfg: &Qwen35Config, sc: &Sidecar, gpu: &Gpu, ctx: u32, path: &std::path::Path) -> Result<Self> {
+        Self::new_planned(g, cfg, sc, gpu, ctx, 1, false, Some(path), #[cfg(target_os = "linux")] None)
+    }
+
+    pub fn new_planned(g: &Gguf, cfg: &Qwen35Config, sc: &Sidecar, gpu: &Gpu, ctx: u32,
+        batch_m: usize, load_mtp: bool, draft_path: Option<&std::path::Path>,
+        #[cfg(target_os = "linux")] plan: Option<&crate::moe_stream::linux::LoadPlan>) -> Result<Self> {
+        let Some(path) = draft_path else {
+            return Self::build(g, cfg, sc, gpu, ctx, batch_m, load_mtp, false, None, #[cfg(target_os = "linux")] plan);
+        };
         // Validate DFlash metadata BEFORE allocating the target GPU graph so an incompatible `--draft`
         // file fails in < 1 ms without double-allocating target weights in `MTLResidencySet`!
         let draft_probe = Gguf::open(path)?;
@@ -1572,6 +1581,7 @@ impl Qwen35Gpu {
             auto,
             true,
             Some(&dcfg.target_layers),
+            #[cfg(target_os = "linux")] plan,
         )?;
         model.load_dflash(gpu, g, sc, path)?;
         Ok(model)
@@ -1579,7 +1589,8 @@ impl Qwen35Gpu {
 
     #[allow(clippy::too_many_arguments)]
     fn build(g: &Gguf, cfg: &Qwen35Config, sc: &Sidecar, gpu: &Gpu, ctx: u32,
-        batch_m: usize, load_mtp: bool, dflash: bool, df_tap_layers: Option<&[usize]>) -> Result<Self> {
+        batch_m: usize, load_mtp: bool, dflash: bool, df_tap_layers: Option<&[usize]>,
+        #[cfg(target_os = "linux")] plan: Option<&crate::moe_stream::linux::LoadPlan>) -> Result<Self> {
         let e = cfg.n_embd as usize;
         let nh = cfg.head_count as usize;
         let nkv = cfg.head_count_kv as usize;
@@ -1803,6 +1814,7 @@ impl Qwen35Gpu {
                 k_exp,
                 m_cap,
                 kv_res,
+                #[cfg(target_os = "linux")] plan,
             )?;
             for (il, blk) in blocks.iter_mut().enumerate() {
                 if let Q35FfnW::Moe {
@@ -1954,6 +1966,8 @@ impl Qwen35Gpu {
             std::env::var("LUNATIC_SINGLE_BANK").ok().as_deref(),
             Some("1" | "true")
         );
+        #[cfg(target_os = "linux")]
+        let single_bank = single_bank || plan.is_some_and(|p| !p.history);
         let max_banks = if single_bank {
             1
         } else if cfg!(target_os = "macos") {
@@ -1972,7 +1986,13 @@ impl Qwen35Gpu {
             (gdn_state_bytes * 4).max(160 << 20)
         };
         let cap_budget = if is_moe_streaming { 256 << 20 } else { 1536 << 20 };
-        let max_budget = (free_est / 3).clamp(min_budget, cap_budget);
+        let max_budget = (free_est / 3).clamp(min_budget, cap_budget.max(min_budget));
+        #[cfg(target_os = "linux")]
+        let max_budget = match plan {
+            Some(p) => (128usize << 20).max((gdn_state_bytes + gdn_conv_bytes) * 2)
+                + if p.history { 128 << 20 } else { 0 },
+            None => max_budget,
+        };
         let history_cache = Q35HistoryCache::new(max_banks, max_anchors, max_budget);
 
         // Decode scratch buffers

@@ -247,6 +247,8 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
             let memory_model = find_hardware(target_id)
                 .map(|t| t.memory_model)
                 .unwrap_or(MemoryModel::Unified);
+            let uma = matches!(target_id, "intel-arc" | "amd-rdna-apu")
+                && host.primary_gpus().first().is_some_and(|g| g.is_integrated);
             for model in MODELS {
                 if model.kind == ModelKind::Asr && !gpu_asr {
                     continue;
@@ -284,7 +286,11 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         if tp < quant.min_tp || !supported {
                             continue;
                         }
-                        let budget = host.budget_per_gpu_gib(tp);
+                        let mut budget = host.budget_per_gpu_gib(tp);
+                        if uma && matches!(model.arch, "qwen4exp" | "qwen35moe") {
+                            budget = budget.min(host.ram_available_gib.unwrap_or(budget));
+                            budget = (budget - (budget * 0.05).max(0.5)).max(0.0);
+                        }
                         let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, tp);
                         let ratio = if budget > 0.0 { est / budget } else { f64::INFINITY };
                         let status = if ratio <= 0.80 && quant.recommended {
@@ -294,17 +300,15 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         } else if ratio <= 0.98 {
                             FitStatus::Tight
                         } else if tp == 1
-                            && matches!(target_id, "apple-silicon" | "amd-rdna-apu")
+                            && (target_id == "apple-silicon" || uma)
                             && matches!(model.arch, "qwen4exp" | "qwen35moe")
                             && quant.name != "MXFP8"
                         {
-                            // Sparse MoE (~18% pinned trunk + routers, ~82% streamable routed experts):
-                            // mark runnable via `.moe.qsc` NVMe streaming when pinned trunk + KV + >=25% hot-expert
-                            // slot pool fits within the working set (keeps warm decode hit rate high).
+                            // Catalog estimate only: info validates the actual scales, strides and verify width.
                             let non_weight_gib = (est - quant.weights_gib).max(0.4);
                             let pinned_trunk_gib = quant.weights_gib * 0.18;
                             let routed_gib = quant.weights_gib * 0.82;
-                            let min_pool_gib = (routed_gib * 0.25).max(1.0);
+                            let min_pool_gib = if uma { 0.5 } else { (routed_gib * 0.25).max(1.0) };
                             let min_stream_gib = pinned_trunk_gib + non_weight_gib + min_pool_gib;
                             if budget > 0.0 && min_stream_gib <= budget * 0.95 {
                                 FitStatus::StreamingMoe
@@ -426,7 +430,7 @@ fn build_hint(
             parts.push(format!("needs +{short:.1} GiB/GPU"));
         }
         FitStatus::StreamingMoe => {
-            parts.push("NVMe MoE expert streaming (.moe.qsc + .moe.prof warm cache)".to_string());
+            parts.push("Estimated NVMe MoE expert streaming (.moe.qsc + .moe.prof warm cache); check info for the actual layout".to_string());
         }
         FitStatus::Tight => {
             if model.kind == ModelKind::Llm {
@@ -969,6 +973,10 @@ fn detect_linux() -> HostInfo {
     let os_version = read_linux_os_version();
     let cpu_model = read_linux_cpu_model();
     let (mut ram_total_gib, mut ram_available_gib) = read_linux_meminfo();
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    if let Some(bytes) = model::moe_stream::linux::available_bytes() {
+        ram_available_gib = Some(bytes as f64 / GIB);
+    }
     let mut notes = Vec::new();
 
     if let Some(cgroup_gib) = read_cgroup_v2_limit_gib() {
@@ -1315,6 +1323,25 @@ mod tests {
             cpu_simd: None,
             cpu_threads: 1,
         }
+    }
+
+    #[test]
+    fn intel_uma_streaming_estimate() {
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        let opts = ProbeOptions { ctx: 1024, show_all: true, ..Default::default() };
+        for integrated in [true, false] {
+            host.gpus[0].is_integrated = integrated;
+            let rows = evaluate_fit(&host, &opts);
+            let q8 = rows.iter().find(|e| e.model.name == "Qwen3.6-35B-A3B" && e.quant.name == "Q8_0").unwrap();
+            assert_eq!(q8.status == FitStatus::StreamingMoe, integrated);
+            assert!(rows.iter().filter(|e| e.status == FitStatus::StreamingMoe).all(|e| integrated && matches!(e.model.arch, "qwen4exp" | "qwen35moe")));
+        }
+        host.gpus[0].is_integrated = true;
+        host.ram_available_gib = Some(1.0);
+        assert!(evaluate_fit(&host, &opts).iter().all(|e| e.status != FitStatus::StreamingMoe));
     }
 
     #[test]

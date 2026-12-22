@@ -251,6 +251,7 @@ pub struct LoadPlan {
     pub new_layout: Option<MoeBundleOpts>,
     pub compact: bool,
     pub automatic: bool,
+    override_budget: Option<PoolBudget>,
     pub history: bool,
     pub draft: bool,
     pub vision: bool,
@@ -259,9 +260,78 @@ pub struct LoadPlan {
     pub non_pool: u64,
     pub start_allocated: u64,
     pub direct_candidate: bool,
+    pub draft_path: Option<std::path::PathBuf>,
+    pub projector: Option<std::path::PathBuf>,
+    pub draft_required: bool,
+}
+
+fn recheck(pool: u64, automatic: bool, remaining: u64, pending: u64) -> Result<u64> {
+    let free = remaining.saturating_sub(pending);
+    ensure!(
+        free > 0 && (automatic || pool <= free),
+        "MoE pool needs {pool} bytes with {pending} pending, only {remaining} available; reduce --moe-cache-mb or --ctx"
+    );
+    Ok(free.min(pool))
+}
+
+pub fn open_planned_sidecar(g: &Gguf, plan: &LoadPlan) -> Result<Sidecar> {
+    eprintln!("{}", plan.summary());
+    if plan.pool.is_none() {
+        let path = g.path.with_extension("qsc");
+        if let Ok(sc) = Sidecar::open(&path) {
+            if !sc.needs_rebuild(g) && sc.header().align >= 4096 {
+                return Ok(sc);
+            }
+        }
+        sidecar::build(g, &path, 4096)?;
+        return Sidecar::open(&path);
+    }
+    let path = sidecar::moe_sidecar_path(&g.path);
+    if let Some(opts) = &plan.new_layout {
+        if !Sidecar::inspect(&path).is_ok_and(|s| !s.needs_rebuild(g) && !s.bundles().is_empty()) {
+            sidecar::build_moe_streaming(g, &path, sidecar::BUNDLE_ALIGN, opts.clone())?;
+        }
+    }
+    let sc = Sidecar::open(&path)?;
+    ensure!(
+        !sc.needs_rebuild(g)
+            && sc
+                .bundles()
+                .first()
+                .is_some_and(|b| b.direct_gguf == plan.compact),
+        "MoE sidecar changed during startup; retry"
+    );
+    Ok(sc)
 }
 
 impl LoadPlan {
+    pub(super) fn recheck(
+        &self,
+        gpu: &Gpu,
+        layers: &[sidecar::ExpertBundleGroup],
+        k: u32,
+        width: u32,
+    ) -> Result<PoolPlan> {
+        let pool = self.pool.as_ref().context("expected a streaming plan")?;
+        let charged = gpu
+            .allocated
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(self.start_allocated);
+        let pending = self.non_pool.saturating_sub(charged);
+        let bytes = recheck(pool.pool_bytes, self.automatic, safe_bytes(gpu), pending)?;
+        let budget = if bytes == pool.pool_bytes {
+            self.override_budget.unwrap_or(PoolBudget::Bytes(bytes))
+        } else {
+            PoolBudget::Bytes(bytes)
+        };
+        let current = plan_pools(layers, k, width, budget, PoolLimits::from_gpu(gpu))?;
+        ensure!(
+            current.pool_bytes <= bytes && current.stage_bytes <= pool.stage_bytes,
+            "MoE layout changed during load"
+        );
+        Ok(current)
+    }
+
     pub fn summary(&self) -> String {
         let layout = match &self.pool {
             None => "resident".to_owned(),
@@ -491,6 +561,7 @@ pub fn plan_load(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> {
             new_layout,
             compact,
             automatic: r.pool.is_none(),
+            override_budget: r.pool,
             history: c.history,
             draft: c.draft,
             vision: c.vision,
@@ -499,6 +570,9 @@ pub fn plan_load(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> {
             non_pool,
             start_allocated,
             direct_candidate: c.direct_candidate,
+            draft_path: None,
+            projector: None,
+            draft_required: r.draft.required,
         }
     };
     let c = select_load(input)?;
@@ -604,6 +678,14 @@ pub fn plan_load(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn moe_recheck() -> Result<()> {
+        assert_eq!(recheck(8 << 30, true, 4 << 30, 1 << 30)?, 3 << 30);
+        assert!(recheck(4 << 30, false, 4 << 30, 1 << 30).is_err());
+        assert!(recheck(4 << 30, true, 0, 1 << 30).is_err());
+        Ok(())
+    }
 
     #[test]
     fn moe_linux_live_headroom() {

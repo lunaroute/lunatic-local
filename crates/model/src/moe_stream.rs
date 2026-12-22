@@ -930,6 +930,7 @@ impl ModelMoeStreamer {
         k_exp: usize,
         m_cap: usize,
         kv_reserve_bytes: u64,
+        #[cfg(target_os = "linux")] load_plan: Option<&linux::LoadPlan>,
     ) -> Result<Self> {
         ensure!(!sc.bundles().is_empty(), "Sidecar {} has no v2 MoE bundles", sc.path().display());
 
@@ -1018,7 +1019,11 @@ impl ModelMoeStreamer {
         let partition = if gpu.is_integrated() {
             let budget = explicit_slots.map(plan::PoolBudget::SlotsPerClass)
                 .unwrap_or(plan::PoolBudget::Bytes(pool_budget_bytes));
-            let p = plan::plan_pools(&layer_groups, k_exp as u32, m_cap.max(1) as u32, budget, plan::PoolLimits::from_gpu(gpu))?;
+            let p = if let Some(load) = load_plan {
+                load.recheck(gpu, &layer_groups, k_exp as u32, m_cap.max(1) as u32)?
+            } else {
+                plan::plan_pools(&layer_groups, k_exp as u32, m_cap.max(1) as u32, budget, plan::PoolLimits::from_gpu(gpu))?
+            };
             eprintln!("moe-stream: {} bytes in {} groups, 2 x {} stage bytes", p.pool_bytes, p.groups.len(), p.stage_bytes);
             class_keys = p.groups.iter().map(|g| g.key).collect();
             layer_to_class = p.layer_to_group;

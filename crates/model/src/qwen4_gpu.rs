@@ -968,7 +968,7 @@ fn anchor_stride(chunk_cap: usize) -> usize {
     std::env::var("QWEN4_ANCHOR_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(chunk_cap).clamp(16, 8192)
 }
 
-fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
+pub fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
     let target = format!("blk.{n_layer}.nextn.eh_proj.weight");
     let has_mtp_blk = |p: &Path| -> bool {
         p.is_file()
@@ -1290,6 +1290,15 @@ impl Qwen4Gpu {
         draft_path_override: Option<&Path>,
         slots: usize,
     ) -> Result<Self> {
+        Self::new_planned(g, cfg, sc, gpu, ctx, batch_m, ple_path_override, load_mtp, draft_path_override, slots,
+            #[cfg(target_os = "linux")] None)
+    }
+
+    pub fn new_planned(
+        g: &Gguf, cfg: &Qwen4Config, sc: &Sidecar, gpu: &Gpu, ctx: u32, batch_m: usize,
+        ple_path_override: Option<&Path>, load_mtp: bool, draft_path_override: Option<&Path>, slots: usize,
+        #[cfg(target_os = "linux")] plan: Option<&crate::moe_stream::linux::LoadPlan>,
+    ) -> Result<Self> {
         let e = cfg.n_embd as usize;
         let hc = cfg.hc_mult as usize;
         let hc_dim = cfg.hc_dim() as usize;
@@ -1300,15 +1309,19 @@ impl Qwen4Gpu {
 
         // Discover or open standalone block-8 DFlash 2 drafter (`dflash-Qwen4-35B-A3B-*.gguf`) first!
         // When DFlash 2 is loaded, skip loading 1-token MTP so we save ~1 GiB of UMA!
-        let df2_path = if draft_path_override.is_some() || load_mtp {
+        let discover = || if draft_path_override.is_some() || load_mtp {
             discover_qwen4_dflash2(&g.path, draft_path_override)
-        } else {
-            None
-        };
+        } else { None };
+        #[cfg(target_os = "linux")]
+        let df2_path = plan.map_or_else(discover, |p| p.draft_path.clone());
+        #[cfg(not(target_os = "linux"))]
+        let df2_path = discover();
         let dflash2 = if let Some(ref dp) = df2_path {
             match Qwen4DFlash2Gpu::open(dp, g, sc, gpu, pf_ncap().max(batch_m).max(8)) {
                 Ok(df) => Some(df),
                 Err(err) => {
+                    #[cfg(target_os = "linux")]
+                    if plan.is_some_and(|p| p.draft_required) { return Err(err); }
                     eprintln!("qwen4: warning: failed to load DFlash2 drafter {}: {err:#}", dp.display());
                     None
                 }
@@ -1319,6 +1332,8 @@ impl Qwen4Gpu {
 
         let is_moe_streaming = !sc.bundles().is_empty();
         let load_mtp_eff = load_mtp && dflash2.is_none() && !is_moe_streaming;
+        #[cfg(target_os = "linux")]
+        let load_mtp_eff = load_mtp_eff && plan.is_none_or(|p| p.draft && p.draft_path.is_none());
         let inline_mtp = load_mtp_eff && cfg.nextn_layers > 0 && sc.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_some();
         let ext_mtp = if load_mtp_eff && !inline_mtp {
             if let Some(mp) = find_external_mtp_gguf(&g.path, n_layer) {
@@ -1650,6 +1665,7 @@ impl Qwen4Gpu {
                 k_exp,
                 m_cap,
                 kv_res,
+                #[cfg(target_os = "linux")] plan,
             )?;
             for (il, blk) in blocks.iter_mut().enumerate() {
                 let lb = ms.layer_bindings(il);
@@ -2952,6 +2968,8 @@ impl Qwen4Gpu {
             let used_after_base = used.saturating_add(slots as u64 * per_slot);
             let soft_cap = heap.saturating_sub(heap / 10); // keep >=10% UMA headroom after bonus anchors
             let bonus_room = soft_cap.saturating_sub(used_after_base).min(BONUS_ANCHOR_CAP_BYTES);
+            #[cfg(target_os = "linux")]
+            let bonus_room = if plan.is_some() { 0 } else { bonus_room };
             let bonus_anchors = if anchor_bytes > 0 {
                 ((bonus_room / anchor_bytes) as usize).min((anchors_per_slot() - 1) * slots)
             } else {

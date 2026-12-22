@@ -107,7 +107,9 @@ fn main() -> Result<()> {
     if let Some(ms) = flag_str("--moe-stream") {
         unsafe { std::env::set_var("LUNATIC_MOE_STREAM", ms) };
     }
-    if let Some(mc) = flag_opt("--moe-cache-mb") {
+    if args.iter().any(|a| a == "--moe-cache-mb") {
+        let mc = flag_opt("--moe-cache-mb").context("--moe-cache-mb requires a nonnegative integer")?;
+        mc.checked_mul(1 << 20).context("--moe-cache-mb overflows bytes")?;
         unsafe { std::env::set_var("LUNATIC_MOE_CACHE_MB", mc.to_string()) };
     }
     if let Some(cb) = flag_str("--moe-cache-bias") {
@@ -327,6 +329,17 @@ fn main() -> Result<()> {
                     println!("  warning: standalone Qwen4 PLE table not found next to model (place engram/*.gguf_file or ngram/*.gguf_file in ./, ./engram/, or ./ngram/, or pass --ple <path>)");
                 }
             }
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            if !is_cuda && tp == 1 && matches!(arch, "qwen4exp" | "qwen35moe") {
+                let gpu = vk::Gpu::new()?;
+                let nd = if no_draft { 0 } else { flag("--n-draft", u64::MAX) as usize };
+                if let Some(plan) = serve::plan_vulkan_moe(&g, &gpu, ctx, slots as usize, nd,
+                    flag_str("--draft").as_deref().map(Path::new), flag_str("--mmproj").as_deref().map(Path::new),
+                    args.iter().any(|a| a == "--no-mmproj"), true, None)? {
+                    println!("  {}", plan.summary());
+                    return Ok(());
+                }
+            }
             if b.warn {
                 if let Some(sb) = lunatic_local::budget::moe_streaming_budget(&g, &b, is_cuda) {
                     if sb.fits_via_streaming {
@@ -512,11 +525,17 @@ fn main() -> Result<()> {
                         #[cfg(feature = "vulkan")]
                         let skip_v1_for_moe_stream = {
                             let arch = g.meta.get_str("general.architecture").unwrap_or("");
-                            let ws = vk::Gpu::new().map(|d| d.device_local_heap_bytes()).unwrap_or(0);
+                            let gpu = vk::Gpu::new().ok();
+                            #[cfg(target_os = "linux")]
+                            let deferred = gpu.as_ref().is_some_and(|d| d.is_integrated());
+                            #[cfg(not(target_os = "linux"))]
+                            let deferred = false;
+                            #[cfg(feature = "cuda")]
+                            let deferred = deferred && !cuda::runtime::has_cuda_gpu();
+                            let ws = gpu.as_ref().map_or(0, |d| d.device_local_heap_bytes());
                             let sl = flag("--slots", 1);
-                            matches!(arch, "qwen4exp" | "qwen35moe")
-                                && tp == 1
-                                && model::moe_stream::should_stream_moe_gguf(&g, ws, ctx * sl * 16_384)
+                            matches!(arch, "qwen4exp" | "qwen35moe") && tp == 1
+                                && (deferred || model::moe_stream::should_stream_moe_gguf(&g, ws, ctx * sl * 16_384))
                         };
                         #[cfg(not(feature = "vulkan"))]
                         let skip_v1_for_moe_stream = false;
