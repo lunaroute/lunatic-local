@@ -1216,13 +1216,14 @@ impl Q35HistoryCache {
         best.map(|(bi, ai, len, _)| (bi, ai, len))
     }
 
-    fn make_room(&mut self, needed_bytes: usize, need_anchor_slot: bool, pin_bank: Option<usize>) {
-        while (need_anchor_slot && self.total_anchors() >= self.max_anchors)
-            || (self.total_bytes + needed_bytes > self.max_bytes && self.total_anchors() > self.banks.len())
-        {
+    fn make_room(&mut self, needed_bytes: usize, need_anchor_slot: bool, pin_bank: &mut usize) -> bool {
+        let Some(limit) = self.max_bytes.checked_sub(needed_bytes) else { return false };
+        let full = |cache: &Self| cache.total_bytes > limit
+            || (need_anchor_slot && cache.total_anchors() >= cache.max_anchors);
+        while full(self) {
             let mut victim: Option<(usize, usize, u64)> = None;
             for (bi, b) in self.banks.iter().enumerate() {
-                if b.anchors.len() <= 1 {
+                if b.anchors.len() <= 1 || (!need_anchor_slot && bi == *pin_bank) {
                     continue;
                 }
                 for (ai, a) in b.anchors.iter().enumerate() {
@@ -1239,22 +1240,44 @@ impl Q35HistoryCache {
             }
         }
 
-        while self.total_bytes + needed_bytes > self.max_bytes && self.banks.len() > usize::from(pin_bank.is_some()) {
+        while full(self) {
             let victim = self
                 .banks
                 .iter()
                 .enumerate()
-                .filter(|(bi, _)| Some(*bi) != pin_bank)
+                .filter(|(bi, _)| *bi != *pin_bank)
                 .min_by_key(|(_, b)| b.last_used_tick)
                 .map(|(bi, _)| bi);
             if let Some(v) = victim {
                 self.banks.remove(v);
+                *pin_bank -= usize::from(v < *pin_bank);
                 self.recompute_bytes();
             } else {
-                break;
+                return false;
             }
         }
+        true
     }
+}
+
+#[test]
+fn history_admission_bounds_pinned_replacement_peak() {
+    let mut cache = Q35HistoryCache::new(3, 4, 2048);
+    for tick in 0..3 {
+        cache.banks.push(Q35HistoryBank {
+            tokens: vec![tick as u32], mtp_kv_len: 0, df_kv_len: 0, cap_rows: 0,
+            kv_bank: None, df_kv_bufs: vec![], anchors: vec![], kv_bytes: 512, last_used_tick: tick,
+        });
+    }
+    cache.recompute_bytes();
+    let mut pin = 1;
+    assert!(cache.make_room(1024, true, &mut pin));
+    assert_eq!(cache.banks[pin].tokens, [1]);
+    cache.banks[pin].kv_bytes = 1024;
+    cache.recompute_bytes();
+    assert!(!cache.make_room(1536, true, &mut pin)); // old and new coexist during the blit
+    assert_eq!(cache.banks[pin].tokens, [1]);
+    assert_eq!(cache.total_bytes, 1024);
 }
 
 pub struct Qwen35Gpu {
@@ -3611,8 +3634,6 @@ impl Qwen35Gpu {
             Some(df) if has_df_here => (df.runner.cfg.n_layer, df.runner.kv_row_bytes()),
             _ => (0, 0),
         };
-        let per_row_kv = self.total_kv_layers * self.kv_row_bytes + n_df * 2 * df_row_b;
-
         let cur_cap = self.history_cache.banks[bi].cap_rows;
         let need_cap = if len > cur_cap {
             len.max(Q35_BANK_GROW_STRIDE)
@@ -3623,23 +3644,25 @@ impl Qwen35Gpu {
             cur_cap
         };
         let need_df_alloc = n_df > 0 && self.history_cache.banks[bi].df_kv_bufs.is_empty();
-        let grow_bytes = need_cap.saturating_sub(cur_cap) * per_row_kv
-            + if need_df_alloc { cur_cap * n_df * 2 * df_row_b } else { 0 };
-        let anchor_unit = self.gdn_state_bytes + self.gdn_conv_bytes + 3 * e_bytes;
+        // Old buffers stay live until their GPU copies finish. Admit the entire replacement.
+        let mut grow_bytes = 0;
+        if need_cap > cur_cap {
+            grow_bytes += (need_cap * self.total_kv_layers * self.kv_row_bytes).max(16);
+        }
+        if need_cap > cur_cap || need_df_alloc {
+            grow_bytes += n_df * 2 * (need_cap * df_row_b).max(16);
+        }
+        let anchor_unit = self.gdn_state_bytes.max(16) + self.gdn_conv_bytes.max(16)
+            + e_bytes.max(16) + (2 * e_bytes).max(16);
         let existing_same = self.history_cache.banks[bi]
             .anchors
             .iter()
             .any(|a| a.len == len && common_prefix_len_u32(&self.history_cache.banks[bi].tokens, &self.tok_hist) >= len);
         let need_bytes = grow_bytes + if existing_same { 0 } else { anchor_unit };
-        if need_bytes > self.history_cache.max_bytes {
+        let admitted = self.history_cache.make_room(need_bytes, !existing_same, &mut bi);
+        self.active_bank = Some(bi);
+        if !admitted {
             return Ok(());
-        }
-
-        let banks_before = self.history_cache.banks.len();
-        self.history_cache.make_room(need_bytes, !existing_same, Some(bi));
-        if self.history_cache.banks.len() != banks_before {
-            bi = bi.min(self.history_cache.banks.len() - 1);
-            self.active_bank = Some(bi);
         }
 
         let common = common_prefix_len_u32(&self.history_cache.banks[bi].tokens, &self.tok_hist);
@@ -3652,8 +3675,9 @@ impl Qwen35Gpu {
         }
 
         // Grow bank KV storage on demand in `512`-row increments via GPU-to-GPU blits.
-        if need_cap > self.history_cache.banks[bi].cap_rows || need_df_alloc {
-            let eff_cap = need_cap.max(Q35_BANK_GROW_STRIDE);
+        if need_cap > cur_cap || need_df_alloc {
+            let eff_cap = need_cap;
+            let mut replacement_kv = None;
             if eff_cap > self.history_cache.banks[bi].cap_rows || self.history_cache.banks[bi].kv_bank.is_none() {
                 let new_kv_b = gpu.alloc((self.total_kv_layers * eff_cap * self.kv_row_bytes).max(16) as u64)?;
                 if common > 0 {
@@ -3673,7 +3697,7 @@ impl Qwen35Gpu {
                         let _ = gpu.run_items(&g_items, 1)?;
                     }
                 }
-                self.history_cache.banks[bi].kv_bank = Some(new_kv_b);
+                replacement_kv = Some(new_kv_b);
             }
             if n_df > 0 && (eff_cap > self.history_cache.banks[bi].cap_rows || self.history_cache.banks[bi].df_kv_bufs.is_empty()) {
                 let mut new_df = Vec::with_capacity(n_df);
@@ -3694,13 +3718,14 @@ impl Qwen35Gpu {
                 }
                 self.history_cache.banks[bi].df_kv_bufs = new_df;
             }
-            let df_alloc = if self.history_cache.banks[bi].df_kv_bufs.is_empty() {
-                0
-            } else {
-                eff_cap * self.history_cache.banks[bi].df_kv_bufs.len() * 2 * df_row_b
-            };
-            self.history_cache.banks[bi].cap_rows = eff_cap;
-            self.history_cache.banks[bi].kv_bytes = self.total_kv_layers * eff_cap * self.kv_row_bytes + df_alloc;
+            let bank = &mut self.history_cache.banks[bi];
+            if replacement_kv.is_some() {
+                bank.kv_bank = replacement_kv;
+            }
+            bank.cap_rows = eff_cap;
+            bank.kv_bytes = (self.total_kv_layers * eff_cap * self.kv_row_bytes).max(16)
+                + bank.df_kv_bufs.iter().map(|(k, v)| (k.size + v.size) as usize).sum::<usize>();
+            self.history_cache.recompute_bytes();
         }
 
         self.history_cache.tick += 1;
@@ -3724,6 +3749,7 @@ impl Qwen35Gpu {
                 approx_bytes: anchor_unit,
                 last_used_tick: tick,
             });
+            self.history_cache.recompute_bytes();
             self.history_cache.banks[bi].anchors.len() - 1
         };
 
@@ -3813,7 +3839,6 @@ impl Qwen35Gpu {
             }
             a.has_df_kv |= has_df_here;
         }
-        self.history_cache.recompute_bytes();
         Ok(())
     }
 

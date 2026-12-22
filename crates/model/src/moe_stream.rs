@@ -194,37 +194,16 @@ pub enum HostEmbTable {
 impl HostEmbTable {
     pub fn load(g: &Gguf, name: &str, prefer_mmap: bool) -> Result<Self> {
         if prefer_mmap {
-            if let Ok((shard_idx, file_off, byte_len)) = g.tensor_file_location(name) {
-                let paths = g.all_shard_paths();
-                if let Some(p) = paths.get(shard_idx) {
-                    if let Ok(f) = std::fs::File::open(p) {
-                        let page_mask = 16_383u64;
-                        let page_off = file_off & !page_mask;
-                        let rel_off = (file_off - page_off) as usize;
-                        let map_len = rel_off + (byte_len as usize);
-                        if let Ok(mmap) = unsafe {
-                            memmap2::MmapOptions::new()
-                                .offset(page_off)
-                                .len(map_len)
-                                .map(&f)
-                        } {
-                            #[cfg(unix)]
-                            unsafe {
-                                let _ = libc::madvise(
-                                    mmap.as_ptr() as *mut libc::c_void,
-                                    mmap.len(),
-                                    libc::MADV_RANDOM,
-                                );
-                            }
-                            return Ok(Self::Mmap {
-                                mmap,
-                                rel_off,
-                                len: byte_len as usize,
-                            });
-                        }
-                    }
-                }
-            }
+            let (shard, off, len) = g.tensor_file_location(name)?;
+            let file = g.shard_files().get(shard).context("missing embedding shard")?;
+            let file_len = file.metadata()?.len();
+            ensure!(off.checked_add(len).is_some_and(|end| end <= file_len),
+                "embedding range outside GGUF shard");
+            let len = usize::try_from(len)?;
+            let mmap = unsafe { memmap2::MmapOptions::new().offset(off).len(len).map(file)? };
+            #[cfg(unix)]
+            let _ = mmap.advise(memmap2::Advice::Random);
+            return Ok(Self::Mmap { mmap, rel_off: 0, len });
         }
         Ok(Self::Owned(g.tensor_bytes(name)?.to_vec()))
     }
@@ -629,11 +608,9 @@ impl DirectGgufPool {
         g: &Gguf,
         n_workers: usize,
     ) -> Result<Self> {
-        let paths = g.all_shard_paths();
-        let mut files = Vec::with_capacity(paths.len());
-        for p in &paths {
-            let f = std::fs::File::open(p)
-                .with_context(|| format!("cannot open GGUF shard {} for direct MoE streaming", p.display()))?;
+        let mut files = Vec::with_capacity(g.shard_files().len());
+        for shard in g.shard_files() {
+            let f = shard.try_clone()?;
             let flen = f.metadata()?.len();
             #[cfg(target_os = "macos")]
             unsafe {

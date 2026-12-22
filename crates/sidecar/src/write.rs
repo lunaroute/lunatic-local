@@ -79,12 +79,13 @@ fn group_key(name: &str) -> String {
     name.to_string()
 }
 
-fn sha256_file(path: &Path) -> Result<[u8; 32]> {
-    let mut f = File::open(path)?;
+fn sha256_file(f: &File) -> Result<[u8; 32]> {
+    let mut offset = 0;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 8 << 20];
     loop {
-        let n = std::io::Read::read(&mut f, &mut buf)?;
+        let n = f.read_at(&mut buf, offset)?;
+        offset += n as u64;
         if n == 0 {
             break;
         }
@@ -210,7 +211,7 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
 
     let total = align_up(codes_at.max(params_at), align);
 
-    let meta = std::fs::metadata(&g.path)?;
+    let meta = g.shard_files()[0].metadata()?;
     hdr.data_start = data_start;
     hdr.src_size = meta.size();
     hdr.src_mtime_ns = (meta.mtime() as u128) * 1_000_000_000
@@ -242,17 +243,12 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
 
     // 5. the source is no longer needed in cache; the sidecar is the hot file
     #[cfg(target_os = "linux")]
-    if let Ok(c) = std::ffi::CString::new(g.path.to_string_lossy().as_bytes()) {
-        unsafe {
-            let fd = libc::open(c.as_ptr(), libc::O_RDONLY);
-            if fd >= 0 {
-                libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
-                libc::close(fd);
-            }
-        }
+    unsafe {
+        use std::os::fd::AsRawFd;
+        libc::posix_fadvise(g.shard_files()[0].as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
     }
 
-    hdr.src_sha256 = sha256_file(&g.path).unwrap_or([0; 32]);
+    hdr.src_sha256 = sha256_file(&g.shard_files()[0]).unwrap_or([0; 32]);
     // header carries the digest, so rewrite it now that we have it
     {
         let f = std::fs::OpenOptions::new().write(true).open(out)?;
@@ -638,7 +634,7 @@ pub fn plan_moe_streaming(g: &Gguf, align: u64, opts: &MoeBundleOpts) -> Result<
     }
     let total = checked_align(cursor)?;
 
-    let meta = std::fs::metadata(&g.path)?;
+    let meta = g.shard_files()[0].metadata()?;
     hdr.data_start = data_start;
     hdr.src_size = meta.size();
     hdr.src_mtime_ns = (meta.mtime() as u128) * 1_000_000_000
@@ -649,7 +645,8 @@ pub fn plan_moe_streaming(g: &Gguf, align: u64, opts: &MoeBundleOpts) -> Result<
     hdr.bundles = plans.iter().map(|p| p.group.clone()).collect();
 
     let mut peak = hdr.tensors.iter().map(|e| {
-        e.codes_len * if e.name.ends_with(".q6kp") { 2 } else { 1 } + e.params_len
+        // Q6KP holds the original codes, packed words and serialized bytes concurrently.
+        e.codes_len * if e.name.ends_with(".q6kp") { 3 } else { 1 } + e.params_len
     }).max().unwrap_or(0);
     if !opts.direct_gguf {
         peak = peak.max(8 << 20); // fingerprint buffer
@@ -772,7 +769,7 @@ pub fn build_moe_streaming(g: &Gguf, out: &Path, align: u64, opts: MoeBundleOpts
         }
     }
     if !opts.direct_gguf {
-        hdr.src_sha256 = sha256_file(&g.path)?;
+        hdr.src_sha256 = sha256_file(&g.shard_files()[0])?;
         f.write_all_at(&hdr.to_bytes(), 0)?;
     }
     f.sync_all()?;

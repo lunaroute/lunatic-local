@@ -300,7 +300,7 @@ impl Sidecar {
 
     /// True when the cache no longer matches its source.
     pub fn needs_rebuild(&self, g: &Gguf) -> bool {
-        let Ok(meta) = std::fs::metadata(&g.path) else {
+        let Ok(meta) = g.shard_files()[0].metadata() else {
             return true;
         };
         let mtime_ns = (meta.mtime() as u128) * 1_000_000_000

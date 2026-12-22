@@ -249,6 +249,7 @@ impl LoadRequest {
 pub struct LoadPlan {
     pub pool: Option<PoolPlan>,
     pub new_layout: Option<MoeBundleOpts>,
+    planned_header: Option<sidecar::SidecarHeader>,
     pub compact: bool,
     pub automatic: bool,
     override_budget: Option<PoolBudget>,
@@ -294,12 +295,12 @@ pub fn open_planned_sidecar(g: &Gguf, plan: &LoadPlan) -> Result<Sidecar> {
         }
     }
     let sc = Sidecar::open(&path)?;
+    let planned = plan.planned_header.as_ref().context("missing planned MoE layout")?;
     ensure!(
         !sc.needs_rebuild(g)
-            && sc
-                .bundles()
-                .first()
-                .is_some_and(|b| b.direct_gguf == plan.compact),
+            && sc.header().align == planned.align
+            && sc.tensors() == planned.tensors
+            && sc.bundles() == planned.bundles,
         "MoE sidecar changed during startup; retry"
     );
     Ok(sc)
@@ -560,6 +561,7 @@ pub fn plan_load(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> {
         LoadPlan {
             pool,
             new_layout,
+            planned_header: None,
             compact,
             automatic: r.pool.is_none(),
             override_budget: r.pool,
@@ -626,7 +628,9 @@ pub fn plan_load(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> {
                 limits,
             )?
         };
-        Ok(make(c, Some(pool), opts, input.compact, non_pool))
+        let mut plan = make(c, Some(pool), opts, input.compact, non_pool);
+        plan.planned_header = Some(hdr.clone());
+        Ok(plan)
     };
     let mut cost = cost;
     if path.exists() {

@@ -513,6 +513,66 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+#[test]
+fn compact_q6kp_build_peak() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("q6.gguf");
+    let mut kv = vec![];
+    put_kv_str(&mut kv, "general.architecture", "qwen35moe");
+    write_gguf(&path, &kv, 1, &[
+        TensorDef { name: "output.weight".into(), dims: vec![256, 16384], ty: 14, bytes: vec![0; 210 * 16384] },
+        TensorDef { name: "blk.0.ffn_gate_up_exps.weight".into(), dims: vec![256, 512, 2], ty: 12, bytes: vec![0; 144 * 1024] },
+        TensorDef { name: "blk.0.ffn_down_exps.weight".into(), dims: vec![256, 256, 2], ty: 12, bytes: vec![0; 144 * 512] },
+    ])?;
+    let g = Gguf::open(&path)?;
+    let plan = sidecar::plan_moe_streaming(&g, 16384, &MoeBundleOpts { direct_gguf: true, ..Default::default() })?;
+    let out = &plan.header.tensors[0];
+    assert!(out.name.ends_with(".q6kp"));
+    assert!(plan.peak_scratch_bytes >= 3 * out.codes_len + out.params_len);
+    Ok(())
+}
+
+#[test]
+fn compact_retains_secondary_gguf_after_replacement() -> Result<()> {
+    use model::moe_stream::HostEmbTable;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy-00001-of-00002.gguf");
+    let shard = tmp.path().join("toy-00002-of-00002.gguf");
+    std::fs::rename(build_toy_qwen35_moe(tmp.path())?, &path)?;
+    let tensor = |b| TensorDef { name: "secondary.weight".into(), dims: vec![8], ty: 0, bytes: vec![b; 32] };
+    write_gguf(&shard, &[], 0, &[tensor(13)])?;
+    let g = Gguf::open(&path)?;
+    let other = tmp.path().join("replacement");
+    write_gguf(&other, &[], 0, &[tensor(42)])?;
+    std::fs::rename(other, &shard)?;
+    let emb = HostEmbTable::load(&g, "secondary.weight", true)?;
+    assert_eq!(emb.as_bytes(), &[13; 32]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn planned_layout_rejects_changed_scale_pinning() -> Result<()> {
+    use model::moe_stream::{MoeStreamMode, linux::{LoadRequest, open_planned_sidecar, plan_load}};
+    let Ok(gpu) = Gpu::new() else { return Ok(()) };
+    if !gpu.is_integrated() { return Ok(()) }
+    let tmp = tempfile::tempdir()?;
+    let path = build_toy_qwen35_moe(tmp.path())?;
+    let g = Gguf::open(&path)?;
+    let sp = sidecar::moe_sidecar_path(&path);
+    let build = |pin| sidecar::build_moe_streaming(&g, &sp, 16384, MoeBundleOpts {
+        pin_params: Some(pin), direct_gguf: false, ..Default::default()
+    });
+    build(false)?;
+    let mut request = LoadRequest::from_env(256, 1, 1)?;
+    request.mode = MoeStreamMode::On;
+    let plan = plan_load(&g, &gpu, &request)?;
+    open_planned_sidecar(&g, &plan)?;
+    build(true)?;
+    assert!(open_planned_sidecar(&g, &plan).is_err(), "accepted unbudgeted pinned scales");
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn moe_stage_wrap() -> Result<()> {
