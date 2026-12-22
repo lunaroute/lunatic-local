@@ -2140,10 +2140,15 @@ impl Engine {
                 #[cfg(not(target_os = "macos"))]
                 {
                     let _ = gpu;
+                    let streaming = self.moe_stream_stats().is_some();
                     if let ModelGraph::Qwen4(q4, nd) = graph {
                         if q4.dflash2.is_some() && *nd > 0 {
-                            return "vulkan (dflash2+burst)".into();
+                            let tag = if streaming { "+moe-stream" } else { "" };
+                            return format!("vulkan (dflash2+burst{tag})");
                         }
+                    }
+                    if streaming {
+                        return "vulkan (moe-stream)".into();
                     }
                     if let ModelGraph::NemotronH(nh, use_mtp) = graph {
                         let spec = if *use_mtp && nh.has_mtp() { "mtp" } else { "plain" };

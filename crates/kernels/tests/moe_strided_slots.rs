@@ -281,9 +281,13 @@ fn strided_slot_pool_gemv_and_moe_mm_match_packed_bit_identically() {
         assert_eq!(y_ref, y_str, "Q4_K M=4 dedup strided must be bit-identical to packed");
 
         // Grouped prefill `qwen4_moe_mm` (`MODE=0`, `BN=32`) parity check (requires hardware CoopMat on Vulkan)
-        if !cfg!(target_os = "macos") && !gpu.coop_mat_f16 {
+        let cm = &gpu.coopmat;
+        let wave32 = gpu.has_ssc && gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 && gpu.coop_mat_f16;
+        if !cfg!(target_os = "macos") && !(cm.supported && (cm.f16_m == 8 || wave32)) {
+            eprintln!("skipping grouped prefill: no XMX or Wave32 WMMA");
             return;
         }
+        eprintln!("grouped prefill: {} F16 {}x{}x{}", gpu.info().lines().next().unwrap_or("GPU"), cm.f16_m, cm.f16_n, cm.f16_k);
         let x_f16: Vec<u16> = (0..(4 * k))
             .map(|i| half::f16::from_f32(((i % 19) as f32 - 9.0) * 0.05).to_bits())
             .collect();

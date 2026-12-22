@@ -8,7 +8,8 @@ use std::io::{Read, Write};
 
 #[test]
 fn live_http_moe_streaming_headers_and_sigterm_profile_persistence() -> anyhow::Result<()> {
-    if vk::Gpu::new().map_or(true, |g| g.subgroup.2 < 32 || (!cfg!(target_os = "macos") && !g.coop_mat_f16)) {
+    if vk::Gpu::new().map_or(true, |g| g.subgroup.2 < 32 || (!cfg!(target_os = "macos") && !model::qwen35_gpu::Qwen35Gpu::supports_prefill(&g))) {
+        eprintln!("skipping MoE HTTP: no GPU with supported prefill and subgroup 32");
         return Ok(());
     }
 
@@ -196,6 +197,8 @@ fn live_http_moe_streaming_headers_and_sigterm_profile_persistence() -> anyhow::
     let eng = serve::Engine::open_with_cuda_opts(&gguf_path, None, 0, 256, Some(32), false)?;
     assert!(sidecar::moe_sidecar_path(&gguf_path).exists(), "expected auto-built .moe.qsc");
     assert!(!gguf_path.with_extension("qsc").exists(), "must not waste disk building unused .qsc v1");
+    eprintln!("HTTP backend: {}", eng.backend_summary());
+    assert!(eng.moe_stream_stats().is_some());
     assert!(eng.backend_summary().contains("moe-stream"));
     let shared = std::sync::Arc::new(std::sync::Mutex::new(eng));
 

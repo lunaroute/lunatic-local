@@ -516,11 +516,14 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 #[test]
 fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_warm_start() -> Result<()> {
     let Ok(gpu) = Gpu::new() else {
+        eprintln!("skipping MoE parity: no GPU");
         return Ok(());
     };
-    if gpu.subgroup.2 < 32 || (!cfg!(target_os = "macos") && !gpu.coop_mat_f16) {
+    if gpu.subgroup.2 < 32 || (!cfg!(target_os = "macos") && !Qwen35Gpu::supports_prefill(&gpu)) {
+        eprintln!("skipping MoE parity: no supported prefill with subgroup 32");
         return Ok(());
     }
+    eprintln!("Qwen4 and Qwen35 streaming parity: {}", gpu.info().lines().next().unwrap_or("GPU"));
 
     // Force tight slot cap (8 slots/class < 16 experts/layer!) so decode, M=4 verify, and prefill
     // continuously evict, DMA from disk, and trigger sequential full-layer prefill crossover!
