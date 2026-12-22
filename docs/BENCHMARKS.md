@@ -286,42 +286,43 @@ This measures warmed, single-request end-to-end tokens/s including prefill and H
 
 `nvidia/Nemotron-3-Diarization` labels who spoke when, up to 8 speakers, over whole recordings of any length (offline mode: 340-frame chunks, 40 frames of look-ahead, 264-frame speaker cache). It does not transcribe. `lunatic-local diarize` writes RTTM or JSON, and `transcribe --diarizer` / `serve --diarizer` attach its speakers to Cohere Transcribe 2.0 or Nemotron 3.5 ASR words. Metal only (Vulkan and Linux are not supported yet). Recipe and commands: [recipes/nemotron-3-diarization](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md).
 
-All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,719,476,736 B) with `lunatic-local` built `--release --features metal`. Each states the commit it was measured on.
+All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,719,476,736 B) with `lunatic-local` built `--release --features metal`. Each states the commit it was measured on. `a80190e` is the branch on lunatic-local 0.6.1 (`3657226`); figures at `ee8e3d9`, `e0f0864` and `861d45b` were measured on the same diariser code before that rebase.
 
 **Speed** (`perf_diar --runs 3 --warmup 1`, median, 99.7 min Lisp talk, 5983.4 s, 16 kHz mono WAV):
 
 | commit | change | total | RTFx |
 |---|---|---:|---:|
-| `decb771` | first complete engine (mel, embed, 220 encoder steps, speaker cache) | 5.21 s | 1149 |
-| `3672333` | each chunk's log-mel is computed during the previous step | 5.98 s (6.22 s before, medians of the 10 pairs outside two contention spikes; faster in 11 of all 12 alternating pairs, the slower one being a spike pair, 6.05 s vs 9.22 s) | |
-| `fcfccdf` | split-K `o_proj` and `fc2`, partials added by the next LayerNorm | 4.55 s (4.93 s before; 13 of 14 gated pairs faster, median 7 %) | |
-| `fcfccdf` | final, alternated with `decb771` in one pair with the GPU otherwise idle | **4.39 s** (5.27 s for `decb771` in that pair) | **1364** (1134) |
+| `ee8e3d9` | first complete engine (mel, embed, 220 encoder steps, speaker cache) | 5.21 s | 1149 |
+| `e0f0864` | each chunk's log-mel is computed during the previous step | 5.98 s (6.22 s before, medians of the 10 pairs outside two contention spikes; faster in 11 of all 12 alternating pairs, the slower one being a spike pair, 6.05 s vs 9.22 s) | |
+| `861d45b` | split-K `o_proj` and `fc2`, partials added by the next LayerNorm | 4.55 s (4.93 s before; 13 of 14 gated pairs faster, median 7 %) | |
+| `861d45b` | alternated with `ee8e3d9` in one pair with the GPU otherwise idle | 4.39 s (5.27 s for `ee8e3d9` in that pair) | 1364 (1134) |
+| `a80190e` | the same code on lunatic-local 0.6.1, one `perf_diar` run with the GPU idle at its start | **4.60 s** | **1300** |
 
-- `lunatic-local diarize` on the same file at `fcfccdf`: 4365 ms total, 4232 ms of it in the encoder steps (1371x real time).
+- `lunatic-local diarize` on the same file at `a80190e`: 4634 ms total, 4454 ms of it in the encoder steps (1291x real time).
 - Reference: PyTorch f16 on the same GPU and file takes 5.63 s. The port is faster than that.
 - Noise: the GPU was shared with a running Qwen4 server and other work. The same binary run against itself differed by -10.9 to +14.0 % in paired runs, so a single pair resolves nothing under about 15 %. Only changes that were faster in nearly every alternating pair were kept.
-- Step profile at `fcfccdf` (`profile_step`, a 684-frame step, GPU idle, whole step 19.20 ms, down from 21.55 ms at `decb771`): attention 5.03 ms (26.2 %), `fc2` 3.97 ms (20.7 %), `fc1` 3.92 ms (20.4 %), `qkv` 3.21 ms (16.7 %), `o_proj` 1.27 ms (6.7 %), LayerNorm 0.73 ms (3.8 %), RoPE split 0.33 ms (1.7 %), GELU 0.18 ms (0.9 %).
+- Step profile at `861d45b` (`profile_step`, a 684-frame step, GPU idle, whole step 19.20 ms, down from 21.55 ms at `ee8e3d9`; 19.47 ms at `a80190e`): attention 5.03 ms (26.2 %), `fc2` 3.97 ms (20.7 %), `fc1` 3.92 ms (20.4 %), `qkv` 3.21 ms (16.7 %), `o_proj` 1.27 ms (6.7 %), LayerNorm 0.73 ms (3.8 %), RoPE split 0.33 ms (1.7 %), GELU 0.18 ms (0.9 %).
 - Tried and not kept (no gain over the whole file beyond noise, or slower): smaller GEMM tiles (32x16), a 32-query-row attention kernel, f16 accumulation.
 - **Open tuning candidate: attention.** At about 26 % of a step it is the largest single kind. A new kernel (for example 64-key blocks with fewer barriers and rescales) is estimated, not measured, to give 3-5 % and has not been built. The GEMMs already fill their last wave of threadgroups; a faster GEMM would mean changing the shared `qwen4_mm` kernel.
 
-**Memory** (99.7 min file, `lunatic-local diarize` at `fcfccdf`):
+**Memory** (99.7 min file, `lunatic-local diarize` at `a80190e`):
 
 | measure | value |
 |---|---:|
-| maximum resident set size (`/usr/bin/time -l`) | 869,285,888 B (about 869 MB) |
-| macOS peak memory footprint (counts GPU-mapped memory) | 1,252,427,120 B (about 1.25 GB) |
+| maximum resident set size (`/usr/bin/time -l`) | 845,807,616 B (about 846 MB) |
+| macOS peak memory footprint (counts GPU-mapped memory) | 1,229,145,456 B (about 1.23 GB) |
 
 Weights are 189.7 MiB resident on the GPU (202.9 MiB with step scratch), plus 2 KiB of embeddings per 80 ms encoder frame (about 88 MiB, 92 MB, per hour of audio). With Cohere Transcribe 2.0 Full loaded beside it for `transcribe --diarizer`, the ASR engine holds 4117.8 MiB and the diariser 202.9 MiB.
 
-**Accuracy** (measured on `fcfccdf` unless noted):
+**Accuracy** (measured on `a80190e` unless noted):
 
-- AMI, 6 meetings (EN2002b, ES2004b, ES2004c, IS1009a, TS3003a, TS3003b), forced-alignment reference RTTMs, 0 s collar, overlap scored, 7763.5 s of speech scored. Pooled DER **8.44 %** (miss 3.98, false alarm 3.45, confusion 1.02) at `fcfccdf`; 8.47 % at `decb771`. The Transformers reference run on the same six meetings scores 8.46 %. The model card's 9.25 % is over all AMI test meetings, a different and larger set.
-  - Per meeting at `fcfccdf`: EN2002b 12.48 %, ES2004b 6.42 %, ES2004c 5.57 %, IS1009a 19.23 %, TS3003a 8.93 %, TS3003b 5.65 %. Speed 1356-1371x real time.
-- Step parity against the f32 CPU reference (teacher-forced, every 10 ms row after sigmoid; bound 0.02), worst absolute probability difference at `fcfccdf`: 0.0012 on a 10 s memo, 0.0018 on a 2 min clip, 0.0128 on EN2002b, 0.0016 on a 27.2 s clip with an odd length. PyTorch f16 measured 0.0154-0.0181 in the earlier validation run.
-- Free-running frame agreement with the reference at threshold 0.5, at `fcfccdf`: 0.99971 on the 2 min clip, 0.99749 on EN2002b (bound 0.98).
-- Word speaker labels from `transcribe --diarizer` (Cohere Transcribe 2.0 Full), compared with AssemblyAI's labels on three long recordings at `decb771`: Lisp 99.77 %, Agentics 98.91 %, Distributed Databases 99.18 % (AssemblyAI speakers B and C treated as one). The Transformers reference gives 99.79 %, 98.89 % and 99.19 %. Every 10-minute window was at least 98.59 %.
+- AMI, 6 meetings (EN2002b, ES2004b, ES2004c, IS1009a, TS3003a, TS3003b), forced-alignment reference RTTMs, 0 s collar, overlap scored, 7763.5 s of speech scored. Pooled DER **8.44 %** (miss 3.98, false alarm 3.45, confusion 1.02), the same as at `861d45b`; 8.47 % at `ee8e3d9`. The Transformers reference run on the same six meetings scores 8.46 %. The model card's 9.25 % is over all AMI test meetings, a different and larger set.
+  - Per meeting: EN2002b 12.48 %, ES2004b 6.42 %, ES2004c 5.57 %, IS1009a 19.23 %, TS3003a 8.93 %, TS3003b 5.65 %. Speed 1211-1272x real time.
+- Step parity against the f32 CPU reference (teacher-forced, every 10 ms row after sigmoid; bound 0.02), worst absolute probability difference: 0.0012 on a 10 s memo, 0.0018 on a 2 min clip, 0.0128 on EN2002b, 0.0016 on a 27.2 s clip with an odd length. PyTorch f16 measured 0.0154-0.0181 in the earlier validation run.
+- Free-running frame agreement with the reference at threshold 0.5: 0.99971 on the 2 min clip, 0.99749 on EN2002b (bound 0.98).
+- Word speaker labels from `transcribe --diarizer` (Cohere Transcribe 2.0 Full), compared with AssemblyAI's labels on three long recordings at `ee8e3d9`: Lisp 99.77 %, Agentics 98.91 %, Distributed Databases 99.18 % (AssemblyAI speakers B and C treated as one). The Transformers reference gives 99.79 %, 98.89 % and 99.19 %. Every 10-minute window was at least 98.59 %.
 - Single speaker: a 31 s memo and a 62.5 min talk each give exactly one speaker.
-- Long audio at `fcfccdf`: 598,342 probability rows for 95,734,784 samples (samples / 160), 2 speakers, 1841 segments.
+- Long audio at `861d45b`: 598,342 probability rows for 95,734,784 samples (samples / 160), 2 speakers, 1841 segments.
 
 ---
 

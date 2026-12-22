@@ -64,15 +64,15 @@ Benchmark: `perf_diar --model ~/Models/asr/nemotron-3-diarization --wav meeting.
 
 ## Measured Speed, Memory and Accuracy
 
-All **measured** on an Apple M4 Max (64 GB), `--release --features metal`, `fcfccdf` unless stated. Full tables and method are in [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#nemotron-3-diarization-speaker-diarisation-on-apple-silicon-metal).
+All **measured** on an Apple M4 Max (64 GB), `--release --features metal`, commit `a80190e` (lunatic-local 0.6.1) unless stated. Full tables and method are in [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#nemotron-3-diarization-speaker-diarisation-on-apple-silicon-metal).
 
 | | value |
 |---|---|
-| Speed, 99.7 min recording (`perf_diar`, median of 3 after 1 warm-up) | **4.39 s total, 1364x real time** (5.27 s, 1134x at `decb771`) |
-| `lunatic-local diarize`, same file | 4.36 s (1371x real time) |
+| Speed, 99.7 min recording (`perf_diar`, median of 3 after 1 warm-up) | **4.60 s total, 1300x real time** (5.21 s, 1149x for the first complete engine) |
+| `lunatic-local diarize`, same file | 4.63 s (1291x real time) |
 | Reference: PyTorch f16, same GPU and file | 5.63 s |
-| Peak memory, same file: maximum resident set size | 869 MB |
-| Peak memory, same file: macOS peak memory footprint (counts GPU-mapped memory) | 1.25 GB |
+| Peak memory, same file: maximum resident set size | 846 MB |
+| Peak memory, same file: macOS peak memory footprint (counts GPU-mapped memory) | 1.23 GB |
 | AMI DER, 6 meetings, 0 s collar, overlap scored | **8.44 %** (Transformers reference on the same meetings: 8.46 %) |
 | Step parity vs f32 CPU reference (bound 0.02) | worst 0.0128 |
 
