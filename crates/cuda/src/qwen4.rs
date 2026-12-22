@@ -149,6 +149,7 @@ impl TpDraftSync {
 struct Q4SuffixTable {
     buckets: Vec<[(u64, u32); 2]>,
     hist: Vec<u32>,
+    has_prediction_seed: bool,
 }
 
 impl Q4SuffixTable {
@@ -159,11 +160,13 @@ impl Q4SuffixTable {
         Self {
             buckets: vec![[(0, 0); 2]; Self::MASK + 1],
             hist: Vec::with_capacity(32768),
+            has_prediction_seed: false,
         }
     }
 
     fn clear(&mut self) {
         self.hist.clear();
+        self.has_prediction_seed = false;
         for b in &mut self.buckets {
             *b = [(0, 0); 2];
         }
@@ -219,6 +222,7 @@ impl Q4SuffixTable {
     /// `u32::MAX` barrier so 4-grams never cross view boundaries or leak sentinels into drafts.
     fn push_seed_view(&mut self, toks: &[u32]) {
         if !toks.is_empty() {
+            self.has_prediction_seed = true;
             self.push_tokens(toks);
             self.push_tokens(&[u32::MAX; 4]);
         }
@@ -9680,17 +9684,17 @@ impl Qwen4Cuda {
                 if let Some(ge) = self.dflash.as_ref().unwrap().verify_sample_graphs.get(&m) {
                     ge.launch(&self.stream)?;
                 } else if !warmed {
-                    self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, false)?;
+                    self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true)?;
                     self.launch_output_logits_dflash(m, res_ptr)?;
                     self.dflash.as_mut().unwrap().verify_sample_warmed_mask |= bit;
                 } else if let Some(ge) = try_capture_graph(&self.stream, || {
-                    self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, false)?;
+                    self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true)?;
                     self.launch_output_logits_dflash(m, res_ptr)
                 })? {
                     self.dflash.as_mut().unwrap().verify_sample_graphs.insert(m, ge);
                 }
             } else {
-                self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, false)?;
+                self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true)?;
                 self.launch_output_logits_dflash(m, res_ptr)?;
             }
         } else if use_graph {
@@ -9985,17 +9989,29 @@ impl Qwen4Cuda {
                 continue;
             }
 
-            let ext_cap = 16usize.min(self.dflash_max_b()).min(rem_ctx).min(rem_gen + 1);
+            let wide_cap = 16usize.min(self.dflash_max_b()).min(rem_ctx).min(rem_gen + 1);
             let mut suf_bypass = false;
-            let (batch, d_use) = if burst_ok && burst_cooldown == 0 && ext_cap >= 5 {
+            let mut suf_wide = false;
+            let use_pred_burst = burst_ok && self.suffix.has_prediction_seed && burst_cooldown == 0 && block_len >= 4;
+            let (batch, d_use) = if use_pred_burst {
                 let mut suf_out = [0u32; 15];
-                let (mlen, nd) = self.suffix.try_draft_upto(next_tok, 6, &mut suf_out[..ext_cap - 1]);
-                if mlen >= 6 && nd >= 4 {
+                let want_wide = wide_cap == 16;
+                let probe_len = if want_wide { 15 } else { block_len - 1 };
+                let (mlen, nd) = self.suffix.try_draft_upto(next_tok, 6, &mut suf_out[..probe_len]);
+                if want_wide && mlen >= 8 && nd == 15 {
                     suf_bypass = true;
-                    let mut b = Vec::with_capacity(1 + nd);
+                    suf_wide = true;
+                    let mut b = Vec::with_capacity(16);
                     b.push(next_tok);
-                    b.extend_from_slice(&suf_out[..nd]);
-                    (b, nd)
+                    b.extend_from_slice(&suf_out[..15]);
+                    (b, 15)
+                } else if mlen >= 6 && nd >= block_len - 1 {
+                    suf_bypass = true;
+                    let du = block_len - 1;
+                    let mut b = Vec::with_capacity(block_len);
+                    b.push(next_tok);
+                    b.extend_from_slice(&suf_out[..du]);
+                    (b, du)
                 } else {
                     let td = std::time::Instant::now();
                     let emb_base = self.weights.embed_w.ptr();
@@ -10013,15 +10029,10 @@ impl Qwen4Cuda {
                     )?;
                     let du = prop.tokens.len();
                     stats.draft_secs += td.elapsed().as_secs_f64();
-                    let mut blk16 = [0u32; 16];
-                    blk16[0] = next_tok;
-                    blk16[1..1 + du].copy_from_slice(&prop.tokens[..du]);
-                    let new_len = if ext_cap > 1 + du {
-                        self.suffix.try_extend(&mut blk16, 1 + du, ext_cap)
-                    } else {
-                        1 + du
-                    };
-                    (blk16[..new_len].to_vec(), new_len - 1)
+                    let mut b = Vec::with_capacity(1 + du);
+                    b.push(next_tok);
+                    b.extend_from_slice(&prop.tokens[..du]);
+                    (b, du)
                 }
             } else {
                 if burst_cooldown > 0 {
@@ -10043,15 +10054,10 @@ impl Qwen4Cuda {
                 )?;
                 let du = prop.tokens.len();
                 stats.draft_secs += td.elapsed().as_secs_f64();
-                let mut blk16 = [0u32; 16];
-                blk16[0] = next_tok;
-                blk16[1..1 + du].copy_from_slice(&prop.tokens[..du]);
-                let new_len = if burst_ok && ext_cap > 1 + du {
-                    self.suffix.try_extend(&mut blk16, 1 + du, ext_cap)
-                } else {
-                    1 + du
-                };
-                (blk16[..new_len].to_vec(), new_len - 1)
+                let mut b = Vec::with_capacity(1 + du);
+                b.push(next_tok);
+                b.extend_from_slice(&prop.tokens[..du]);
+                (b, du)
             };
             if let Some((sync, true)) = draft_sync {
                 sync.publish_batch(sync_round, batch.len(), d_use, &batch);
@@ -10064,8 +10070,8 @@ impl Qwen4Cuda {
                 row_sample.map(|(sc, seed)| (sc, seed, emitted)),
             )?;
             let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
-            if suf_bypass && n_acc * 2 < d_use {
-                burst_cooldown = 2;
+            if suf_bypass && ((suf_wide && n_acc < 12) || (!suf_wide && n_acc * 2 < d_use)) {
+                burst_cooldown = 4;
             }
             let bonus = preds[n_acc];
 
