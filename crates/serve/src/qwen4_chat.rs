@@ -862,8 +862,12 @@ pub fn parse_qwen4_generated_ids(
 ) -> ParsedAssistantResponse {
     let id_think_o = tok.special_id(THINK_O);
     let id_think_c = tok.special_id(THINK_C);
-    let id_tc_o = tok.special_id(TOOL_CALL_O);
-    let id_tc_c = tok.special_id(TOOL_CALL_C);
+    // All-or-nothing tool-call capability: a tokenizer without both protocol IDs must keep
+    // tool-call markup as ordinary content (neither truncate content nor enter the tool parser).
+    let (id_tc_o, id_tc_c) = match tok.qwen_tool_call_ids() {
+        Some((open, close)) => (Some(open), Some(close)),
+        None => (None, None),
+    };
     let id_im_end = tok.special_id(IM_END);
     let id_eot = tok.special_id("<|endoftext|>");
 

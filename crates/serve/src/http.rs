@@ -877,10 +877,11 @@ struct ChatPhase {
 
 impl ChatPhase {
     fn new(tok: &tokenizer::Tokenizer, thinking_open: bool) -> Self {
-        let (id_tc_o, id_tc_c) = if tok.is_qwen4() {
-            (tok.special_id(crate::qwen4_chat::TOOL_CALL_O), tok.special_id(crate::qwen4_chat::TOOL_CALL_C))
-        } else {
-            (None, None)
+        // All-or-nothing tool-call capability: only a tokenizer that exposes both protocol IDs
+        // (Qwen3.5/3.6/3.8 and Qwen4) may enter the streaming tool parser.
+        let (id_tc_o, id_tc_c) = match tok.qwen_tool_call_ids() {
+            Some((open, close)) => (Some(open), Some(close)),
+            None => (None, None),
         };
         Self {
             id_think_o: tok.special_id(crate::qwen4_chat::THINK_O),
@@ -4474,6 +4475,27 @@ mod tests {
         }
     }
 
+    /// Shared streaming `Job` with reasoning/content split enabled and a self-opened `<think>` turn.
+    fn test_job(tok: Arc<tokenizer::Tokenizer>, max_new: usize) -> Arc<Job> {
+        Arc::new(Job {
+            max_new,
+            prompt_tokens: Arc::new(AtomicUsize::new(16)),
+            cached_tokens: Arc::new(AtomicUsize::new(0)),
+            prefix_report: Arc::new(Mutex::new(None)),
+            error: Arc::new(Mutex::new(None)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            tok,
+            model: "test-model".to_string(),
+            is_qwen4: false,
+            split_reasoning: true,
+            qwen4_thinking_open: false,
+            is_inkling: false,
+            inkling_thinking_open: false,
+            is_mistral: false,
+            is_glimmer_recipient: false,
+        })
+    }
+
     // Valid PNG header bytes (64x64 IHDR) so the decode path accepts the payload.
     const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABA";
 
@@ -5693,6 +5715,101 @@ mod tests {
                 let delta_ev = evs.iter().find(|(e, _)| e == "message_delta").unwrap();
                 assert_eq!(delta_ev.1["usage"]["input_tokens"], 36);
                 assert_eq!(delta_ev.1["usage"]["cache_read_input_tokens"], 64);
+            }
+        });
+    }
+
+    #[test]
+    fn qwen35_sse_surfaces_emit_tool_events() {
+        let tok = Arc::new(test_tokenizer("qwen35"));
+        assert!(tok.is_qwen35());
+        assert!(!tok.is_qwen4());
+        let ids = tok
+            .encode("<think>plan</think>Checking<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>")
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Chat Completions SSE: tool_calls deltas and a tool_calls finish_reason.
+            {
+                let job = test_job(tok.clone(), 128);
+                let (tok_tx, tok_rx) = mpsc::unbounded_channel::<u32>();
+                for &t in &ids {
+                    tok_tx.send(t).unwrap();
+                }
+                drop(tok_tx);
+                let (sse_tx, mut sse_rx) = mpsc::channel::<String>(1024);
+                let sx = SseSender {
+                    tx: sse_tx,
+                    outbox: Arc::new(Mutex::new(VecDeque::new())),
+                    cancel: job.cancel.clone(),
+                };
+                sse_openai(job, tok_rx, Vec::new(), &sx, "chatcmpl-test", "test-model", false).await;
+                let mut frames = Vec::new();
+                while let Ok(f) = sse_rx.try_recv() {
+                    frames.push(f);
+                }
+                assert!(frames.iter().any(|f| f.contains("\"tool_calls\"")), "{frames:?}");
+                assert!(
+                    frames.iter().any(|f| f.contains("\"finish_reason\":\"tool_calls\"")),
+                    "{frames:?}"
+                );
+            }
+
+            // Responses SSE: function_call item plus argument deltas.
+            {
+                let job = test_job(tok.clone(), 128);
+                let (tok_tx, tok_rx) = mpsc::unbounded_channel::<u32>();
+                for &t in &ids {
+                    tok_tx.send(t).unwrap();
+                }
+                drop(tok_tx);
+                let (sse_tx, mut sse_rx) = mpsc::channel::<String>(1024);
+                let sx = SseSender {
+                    tx: sse_tx,
+                    outbox: Arc::new(Mutex::new(VecDeque::new())),
+                    cancel: job.cancel.clone(),
+                };
+                sse_responses(job, tok_rx, Vec::new(), &sx, "resp-test", "test-model").await;
+                let mut frames = Vec::new();
+                while let Ok(f) = sse_rx.try_recv() {
+                    frames.push(f);
+                }
+                assert!(
+                    frames.iter().any(|f| f.contains("response.function_call_arguments.delta")),
+                    "{frames:?}"
+                );
+                assert!(frames.iter().any(|f| f.contains("\"type\":\"function_call\"")), "{frames:?}");
+            }
+
+            // Anthropic Messages SSE: tool_use content block, input_json_delta and stop_reason tool_use.
+            {
+                let job = test_job(tok.clone(), 128);
+                let (tok_tx, tok_rx) = mpsc::unbounded_channel::<u32>();
+                for &t in &ids {
+                    tok_tx.send(t).unwrap();
+                }
+                drop(tok_tx);
+                let (sse_tx, mut sse_rx) = mpsc::channel::<String>(1024);
+                let sx = SseSender {
+                    tx: sse_tx,
+                    outbox: Arc::new(Mutex::new(VecDeque::new())),
+                    cancel: job.cancel.clone(),
+                };
+                sse_anthropic(job, tok_rx, Vec::new(), &sx, "msg-test", "test-model").await;
+                let mut frames = Vec::new();
+                while let Ok(f) = sse_rx.try_recv() {
+                    frames.push(f);
+                }
+                assert!(frames.iter().any(|f| f.contains("\"type\":\"tool_use\"")), "{frames:?}");
+                assert!(frames.iter().any(|f| f.contains("input_json_delta")), "{frames:?}");
+                assert!(
+                    frames.iter().any(|f| f.contains("\"stop_reason\":\"tool_use\"")),
+                    "{frames:?}"
+                );
             }
         });
     }

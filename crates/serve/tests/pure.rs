@@ -440,8 +440,36 @@ fn cuda_live_http_anthropic_stream_reports_cached_tokens_in_message_start() -> a
 
 // ---- HTTP API parity & fortification unit tests ----
 
-/// Build a real byte-level `Tokenizer` (all 256 byte tokens + Qwen4/vision specials) via `from_hf_dir`.
+/// Build a real byte-level `Tokenizer` (all 256 byte tokens + Qwen specials) via `from_hf_dir`
+/// for `qwen35` (`qwen4 == false`) or `qwen4` (`qwen4 == true`).
 fn make_test_tokenizer(qwen4: bool) -> tokenizer::Tokenizer {
+    make_test_tokenizer_flags(qwen4, true, true)
+}
+
+/// Tokenizer for a Qwen3.x (`qwen4 == false`) or Qwen4 (`qwen4 == true`) model type with
+/// configurable protocol-token flags (see `make_test_tokenizer_model_type_flags`).
+fn make_test_tokenizer_flags(qwen4: bool, protocol_special: bool, include_tool_close: bool) -> tokenizer::Tokenizer {
+    make_test_tokenizer_model_type_flags(
+        if qwen4 { "qwen4" } else { "qwen35" },
+        protocol_special,
+        include_tool_close,
+    )
+}
+
+/// Build a tokenizer for any `config.json` `model_type`, with all protocol markers special.
+fn make_test_tokenizer_model_type(model_type: &str) -> tokenizer::Tokenizer {
+    make_test_tokenizer_model_type_flags(model_type, true, true)
+}
+
+/// `protocol_special` marks `<think>`/`</think>`/`<tool_call>`/`</tool_call>`/`<tool_response>`/
+/// `</tool_response>` as `"special": true`; official Qwen3.5 exports mark them `"special": false`.
+/// `include_tool_close` can omit `</tool_call>` from the vocabulary to exercise the all-or-nothing
+/// tool-call capability check.
+fn make_test_tokenizer_model_type_flags(
+    model_type: &str,
+    protocol_special: bool,
+    include_tool_close: bool,
+) -> tokenizer::Tokenizer {
     let dir = tempfile::tempdir().unwrap();
     let mut vocab = serde_json::Map::new();
     let mut extra_idx = 0u32;
@@ -457,19 +485,20 @@ fn make_test_tokenizer(qwen4: bool) -> tokenizer::Tokenizer {
         vocab.insert(s, serde_json::json!(b as u32));
     }
     let specials = [
-        (256u32, "<|im_start|>"),
-        (257, "<|im_end|>"),
-        (258, "<|endoftext|>"),
-        (259, "<think>"),
-        (260, "</think>"),
-        (261, "<tool_call>"),
-        (262, "</tool_call>"),
-        (263, "<|vision_start|>"),
-        (264, "<|vision_end|>"),
+        (256u32, "<|im_start|>", true),
+        (257, "<|im_end|>", true),
+        (258, "<|endoftext|>", true),
+        (259, "<think>", protocol_special),
+        (260, "</think>", protocol_special),
+        (261, "<tool_call>", protocol_special),
+        (262, "</tool_call>", protocol_special),
+        (263, "<tool_response>", protocol_special),
+        (264, "</tool_response>", protocol_special),
     ];
     let added: Vec<serde_json::Value> = specials
         .iter()
-        .map(|(id, content)| serde_json::json!({"id": id, "content": content, "special": true}))
+        .filter(|(id, _, _)| include_tool_close || *id != 262)
+        .map(|(id, content, special)| serde_json::json!({"id": id, "content": content, "special": special}))
         .collect();
     let tok_json = serde_json::json!({
         "model": {
@@ -480,11 +509,7 @@ fn make_test_tokenizer(qwen4: bool) -> tokenizer::Tokenizer {
         "added_tokens": added
     });
     std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
-    let cfg_json = if qwen4 {
-        serde_json::json!({"model_type": "qwen4"})
-    } else {
-        serde_json::json!({"model_type": "qwen35"})
-    };
+    let cfg_json = serde_json::json!({"model_type": model_type});
     std::fs::write(dir.path().join("config.json"), cfg_json.to_string()).unwrap();
     let tok_cfg = serde_json::json!({"eos_token": "<|im_end|>"});
     std::fs::write(dir.path().join("tokenizer_config.json"), tok_cfg.to_string()).unwrap();
@@ -775,6 +800,160 @@ fn qwen4_sse_stream_parses_single_and_parallel_tool_calls() {
 }
 
 #[test]
+fn qwen35_sse_stream_parses_tool_calls() {
+    use serve::http::{drive_openai_chat_stream, OpenAiDelta};
+
+    let tok = make_test_tokenizer_model_type("qwen35");
+    assert!(tok.is_qwen35());
+    assert!(!tok.is_qwen4());
+    let ids = tok
+        .encode("<think>plan</think>Checking<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>")
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for &id in &ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tools: Vec<(usize, String, serde_json::Value)> = Vec::new();
+        let (_n, finish) = drive_openai_chat_stream(
+            &tok,
+            true,
+            false,
+            false,
+            false,
+            128,
+            vec![],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                    OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::ToolCall { index, name, arguments } => {
+                        tools.push((index, name, serde_json::from_str(&arguments).unwrap()));
+                    }
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(reasoning, "plan");
+        assert_eq!(content, "Checking");
+        assert_eq!(finish, "tool_calls");
+        assert_eq!(tools, vec![(0, "lookup".to_string(), serde_json::json!({"q": "x"}))]);
+    });
+}
+
+#[test]
+fn qwen35_sse_stream_drops_post_call_content() {
+    use serve::http::{drive_openai_chat_stream, OpenAiDelta};
+
+    let tok = make_test_tokenizer_model_type("qwen35");
+    let ids = tok
+        .encode(
+            "<think>plan</think>Checking\
+             <tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>\
+             after\
+             <tool_call>\n<function=other>\n<parameter=k>\n2\n</parameter>\n</function>\n</tool_call>",
+        )
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for &id in &ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+
+        let mut content = String::new();
+        let mut tools: Vec<(usize, String, serde_json::Value)> = Vec::new();
+        let (_n, finish) = drive_openai_chat_stream(
+            &tok,
+            true,
+            false,
+            false,
+            false,
+            128,
+            vec![],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Reasoning(_) => {}
+                    OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::ToolCall { index, name, arguments } => {
+                        tools.push((index, name, serde_json::from_str(&arguments).unwrap()));
+                    }
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(content, "Checking");
+        assert!(!content.contains("after"));
+        assert_eq!(finish, "tool_calls");
+        assert_eq!(
+            tools,
+            vec![
+                (0, "lookup".to_string(), serde_json::json!({"q": "x"})),
+                (1, "other".to_string(), serde_json::json!({"k": 2})),
+            ]
+        );
+    });
+}
+
+#[test]
+fn qwen35_tool_ids_must_be_paired() {
+    use serve::http::{drive_openai_chat_stream, OpenAiDelta};
+
+    // `<tool_call>` exists as a control token but `</tool_call>` is missing: the parser must stay
+    // disabled (all-or-nothing), leaving the marker in content rather than truncating or dropping text.
+    let tok = make_test_tokenizer_flags(false, true, false);
+    assert!(tok.is_qwen35());
+    assert!(tok.special_id("<tool_call>").is_some());
+    assert!(tok.special_id("</tool_call>").is_none());
+    let text = "ordinary <tool_call> text";
+    let ids = tok.encode(text).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for &id in &ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+
+        let mut content = String::new();
+        let (n, finish) = drive_openai_chat_stream(
+            &tok,
+            true,
+            false,
+            false,
+            false,
+            ids.len() + 16,
+            vec![],
+            rx,
+            &mut |delta| {
+                match delta {
+                    OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::Reasoning(_) => panic!("unexpected reasoning"),
+                    OpenAiDelta::ToolCall { .. } => {
+                        panic!("an unpaired <tool_call> token must not be parsed as a tool call")
+                    }
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(n, ids.len());
+        assert_eq!(content, text);
+        assert_eq!(finish, "stop");
+    });
+}
+
+#[test]
 fn drive_text_stream_returns_matched_stop_sequence() {
     use serve::http::drive_text_stream;
 
@@ -868,10 +1047,10 @@ fn qwen35_chat_closes_an_empty_reasoning_span_like_the_checkpoint() {
 }
 
 #[test]
-fn qwen35_and_flint_chat_and_messages_route_only_a_leading_reasoning_span() {
+fn generic_chat_and_messages_route_only_a_leading_reasoning_span() {
     use serve::http::{collect_anthropic_text_message, drive_openai_chat_stream, OpenAiDelta};
 
-    let tok = make_test_tokenizer(false);
+    let tok = make_test_tokenizer_model_type("nemotron_h");
     assert!(!tok.is_qwen4());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
