@@ -1,6 +1,6 @@
 # Linux Vulkan MoE streaming on shared memory
 
-**Status:** proposed for approval. Extends the [shared streaming design](2026-12-21-moe-disk-streaming-and-profile-design.md); replaces its Linux UMA `READ_FIXED` proposal, not its other platforms. Reference checkout: `c30cd85`.
+**Status:** approved. See the [implementation plan](../plans/2026-12-22-linux-vulkan-moe-streaming.md). Extends the [shared streaming design](2026-12-21-moe-disk-streaming-and-profile-design.md); replaces its Linux UMA `READ_FIXED` proposal, not its other platforms. Reference checkout: `c30cd85`.
 
 ## Outcome
 
@@ -16,7 +16,7 @@ Example: `lunatic-local serve models/Qwen3.6-35B-Q8/Qwen3.6-35B-A3B-Q8_0.gguf --
 
 The stock build already generated correct text from a 34.37 GiB Qwen3.6 Q8_0 GGUF in a 10 GiB, no-swap test scope. In a separate bundled-sidecar experiment, four scoped readers plus import yielded 5.04 vs 4.21 decode tok/s, but read 30.72 vs ~15 GiB per request. Two 32-token runs per variant are evidence of feasibility only. Do not ship the prototype's unconditional extension enablement or thread-per-batch scheme.
 
-## Proposed defaults after review
+## Approved defaults after review
 
 **Prefer a working text model to optional acceleration.** Before selecting a pool, reserve requested context, slots, explicitly requested features and the minimum viable (or explicit) pool. Account for auto-discovered features too, including those loaded *after* the model. Under pressure reduce extra automatic history banks first, then omit an automatic drafter, then a sibling vision projector, only as needed. Report each omission in `info` and startup diagnostics; `/v1/models` must reflect actual vision support. Never silently reduce an explicit request, change quantization, drop required PLE, or re-enable a feature disabled by the user. If the requested configuration cannot fit or is unsupported, return an actionable error. Allocate surplus to the automatic expert cache after these choices.
 
