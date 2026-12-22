@@ -352,6 +352,57 @@ fn validate_speech_request(req: &SpeechRequest, info: &lunatic_tts::ModelInfo) -
     Ok(())
 }
 
+fn url_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn format_tts_model_entry(model_name: &str, info: &lunatic_tts::ModelInfo) -> Value {
+    json!({
+        "id": model_name,
+        "object": "model",
+        "type": "model",
+        "display_name": model_name,
+        "owned_by": "lunatic-local",
+        "lifecycle": "active",
+        "surfaces": ["audio/speech"],
+        "endpoints": ["/v1/audio/speech"],
+        "status": { "value": "loaded" },
+        "sample_rate": info.sample_rate,
+        "variant": info.variant.as_str(),
+        "speakers": info.speakers,
+        "languages": info.languages,
+        "voice_cloning": info.supports_voice_cloning,
+        "architecture": {
+            "modality": "text->audio",
+            "input_modalities": ["text"],
+            "output_modalities": ["audio"]
+        },
+        "capabilities": {
+            "audio_speech": { "supported": true },
+            "voice_cloning": { "supported": info.supports_voice_cloning },
+            "instruct": { "supported": info.supports_instruct },
+            "chat": { "supported": false },
+            "decisions": { "supported": false }
+        }
+    })
+}
+
 fn handle_conn(
     mut stream: TcpStream,
     model_name: &str,
@@ -407,22 +458,32 @@ fn handle_conn(
         return send_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
     }
 
-    if method == "GET" && path == "/v1/models" {
+    if method == "GET" && matches!(path, "/v1/models" | "/models") {
+        let entry = format_tts_model_entry(model_name, info);
         let body = json!({
             "object": "list",
-            "data": [{
-                "id": model_name,
-                "object": "model",
-                "surfaces": ["audio/speech"],
-                "sample_rate": info.sample_rate,
-                "variant": info.variant.as_str(),
-                "speakers": info.speakers,
-                "languages": info.languages,
-                "voice_cloning": info.supports_voice_cloning,
-            }]
+            "data": [entry],
+            "first_id": model_name,
+            "last_id": model_name,
+            "has_more": false,
         })
         .to_string();
         return send_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
+    }
+
+    if method == "GET" && (path.starts_with("/v1/models/") || path.starts_with("/models/")) {
+        let raw_id = path
+            .strip_prefix("/v1/models/")
+            .or_else(|| path.strip_prefix("/models/"))
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let decoded = url_decode(raw_id);
+        if !decoded.is_empty() && (decoded == model_name || decoded == "default") {
+            let body = format_tts_model_entry(model_name, info).to_string();
+            return send_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
+        }
+        let body = json!({ "error": { "message": format!("model '{decoded}' not found (loaded model: '{model_name}')") } }).to_string();
+        return send_response(&mut stream, 404, "Not Found", "application/json", body.as_bytes());
     }
 
     if method != "POST" || path != "/v1/audio/speech" {
@@ -959,5 +1020,19 @@ mod tests {
             assert!(wall_deadline(64, true).unwrap() >= Duration::from_secs(120));
             assert!(wall_deadline(1024, true).unwrap() >= Duration::from_secs(1024));
         }
+    }
+
+    #[test]
+    fn tts_model_entry_reports_surfaces_modalities_and_status() {
+        let info = base_info();
+        let entry = format_tts_model_entry("Qwen3-TTS-12Hz-1.7B-Base", &info);
+        assert_eq!(entry["id"], "Qwen3-TTS-12Hz-1.7B-Base");
+        assert_eq!(entry["object"], "model");
+        assert_eq!(entry["type"], "model");
+        assert_eq!(entry["status"]["value"], "loaded");
+        assert_eq!(entry["surfaces"], json!(["audio/speech"]));
+        assert_eq!(entry["architecture"]["modality"], "text->audio");
+        assert_eq!(entry["voice_cloning"], true);
+        assert_eq!(entry["capabilities"]["voice_cloning"]["supported"], true);
     }
 }

@@ -185,12 +185,13 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local \
 
 `local` is a placeholder, not a real API key. Only the `Read` tool is enabled for this task. The model requests a file, Claude Code reads it, and the model uses the contents to report its findings.
 
-**Using a different agent?** Configure its model provider with the model ID from `/v1/models` and the appropriate base URL:
+**Using a different agent?** Configure its model provider with the model ID from `/v1/models` (or `/models`, which reports runtime `context_length` / `max_input_tokens`, vision modalities, tool calling, and thinking effort capabilities across OpenAI, Anthropic, OpenRouter, vLLM, and llama.cpp schemas) and the appropriate base URL:
 
-| API | Base URL |
+| API / Harness | Base URL / Env |
 | :--- | :--- |
-| OpenAI Responses | `http://127.0.0.1:8080/v1` |
+| OpenAI Chat / Responses | `http://127.0.0.1:8080/v1` |
 | Anthropic Messages | `http://127.0.0.1:8080` |
+| Pi (`pi` zero-config auto-discovery via `/models` + `/props`) | `LLAMA_BASE_URL=http://127.0.0.1:8080` |
 
 <details>
 <summary><strong>Route a failing test with the same model</strong></summary>

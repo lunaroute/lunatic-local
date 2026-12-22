@@ -241,18 +241,32 @@ fn handle_conn(
             let body = json!({ "status": "ok", "model": model_name, "type": "asr" }).to_string();
             write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
         }
-        ("GET", "/v1/models") => {
+        ("GET", "/v1/models") | ("GET", "/models") => {
+            let entry = format_asr_model_entry(model_name, supports_translate);
             let body = json!({
                 "object": "list",
-                "data": [{
-                    "id": model_name,
-                    "object": "model",
-                    "owned_by": "lunatic-local",
-                    "surfaces": if supports_translate { vec!["audio/transcriptions", "audio/translations"] } else { vec!["audio/transcriptions"] }
-                }]
+                "data": [entry],
+                "first_id": model_name,
+                "last_id": model_name,
+                "has_more": false,
             })
             .to_string();
             write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
+        }
+        ("GET", p) if p.starts_with("/v1/models/") || p.starts_with("/models/") => {
+            let raw_id = p
+                .strip_prefix("/v1/models/")
+                .or_else(|| p.strip_prefix("/models/"))
+                .unwrap_or("")
+                .trim_end_matches('/');
+            let decoded = url_decode(raw_id);
+            if !decoded.is_empty() && (decoded == model_name || decoded == "default") {
+                let body = format_asr_model_entry(model_name, supports_translate).to_string();
+                write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
+            } else {
+                let err = json!({ "error": { "message": format!("model '{decoded}' not found (loaded model: '{model_name}')") } }).to_string();
+                write_http(&mut stream, 404, "Not Found", "application/json", err.as_bytes())?;
+            }
         }
         ("POST", "/v1/audio/transcriptions") | ("POST", "/v1/audio/translations") => {
             let body = match read_http_body(&mut reader, &headers) {
@@ -452,6 +466,61 @@ fn read_http_body<R: BufRead>(reader: &mut R, headers: &HashMap<String, String>)
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+fn url_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn format_asr_model_entry(model_name: &str, supports_translate: bool) -> Value {
+    let surfaces = if supports_translate {
+        vec!["audio/transcriptions", "audio/translations"]
+    } else {
+        vec!["audio/transcriptions"]
+    };
+    let endpoints = if supports_translate {
+        vec!["/v1/audio/transcriptions", "/v1/audio/translations"]
+    } else {
+        vec!["/v1/audio/transcriptions"]
+    };
+    json!({
+        "id": model_name,
+        "object": "model",
+        "type": "model",
+        "display_name": model_name,
+        "owned_by": "lunatic-local",
+        "lifecycle": "active",
+        "surfaces": surfaces,
+        "endpoints": endpoints,
+        "status": { "value": "loaded" },
+        "architecture": {
+            "modality": "audio->text",
+            "input_modalities": ["audio"],
+            "output_modalities": ["text"]
+        },
+        "capabilities": {
+            "audio_transcription": { "supported": true },
+            "audio_translation": { "supported": supports_translate },
+            "chat": { "supported": false },
+            "decisions": { "supported": false }
+        }
+    })
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
@@ -668,5 +737,21 @@ mod tests {
         let v_ls: Value = serde_json::from_str(&s_ls).unwrap();
         assert_eq!(v_ls["words"][0]["word"], " hello");
         assert_eq!(v_ls["words"][1]["word"], " world");
+    }
+
+    #[test]
+    fn asr_model_entry_reports_surfaces_modalities_and_status() {
+        let cohere = format_asr_model_entry("cohere-transcribe-2.0-nano", false);
+        assert_eq!(cohere["id"], "cohere-transcribe-2.0-nano");
+        assert_eq!(cohere["object"], "model");
+        assert_eq!(cohere["type"], "model");
+        assert_eq!(cohere["status"]["value"], "loaded");
+        assert_eq!(cohere["surfaces"], json!(["audio/transcriptions"]));
+        assert_eq!(cohere["architecture"]["modality"], "audio->text");
+        assert_eq!(cohere["capabilities"]["audio_translation"]["supported"], false);
+
+        let whisper = format_asr_model_entry("whisper-large-v3", true);
+        assert_eq!(whisper["surfaces"], json!(["audio/transcriptions", "audio/translations"]));
+        assert_eq!(whisper["capabilities"]["audio_translation"]["supported"], true);
     }
 }

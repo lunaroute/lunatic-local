@@ -10,7 +10,7 @@ A `lunatic-local` release archive contains:
 
 | File | Purpose |
 |---|---|
-| `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`). |
+| `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models` + `/models` + `/props`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`). |
 | `lunatic-local transcribe` / `serve <asr_dir>` | Speech CLI, JSONL worker or persistent HTTP server using a local Hugging Face checkpoint directory. |
 | `lunatic-local speak` / `serve <tts_dir>` | Qwen3-TTS-12Hz text-to-speech CLI, JSONL worker or persistent HTTP server (`/v1/audio/speech`, Apple Silicon Metal + CPU FP32 oracle). |
 | `perf_graph` *(macOS)* | Direct Metal 4 benchmark & speculative decoding runner (`--pp`, `M=1` decode, `--lookup`, `--dflash` + 2-branch Weaver tree). |
@@ -150,23 +150,51 @@ until curl -fsS http://127.0.0.1:8080/v1/models >/dev/null 2>&1; do
 done
 ```
 
-Inspect `GET /v1/models` to discover the active model ID, enabled surfaces, and whether multimodal vision (`"vision": true`) is active:
+Inspect `GET /v1/models` (also aliased at `GET /models`, with single-model lookup at `GET /v1/models/{id}` or `GET /v1/models/default` and server/template properties at `GET /props`) to discover the active model ID, runtime per-slot context window, architectural training context ceiling, modalities, and capabilities across OpenAI, Anthropic, OpenRouter, vLLM, and llama.cpp harnesses:
 ```bash
 curl -fsS http://127.0.0.1:8080/v1/models
 ```
 ```json
 {
   "object": "list",
+  "first_id": "Qwen3.5-4B",
+  "last_id": "Qwen3.5-4B",
+  "has_more": false,
   "data": [
     {
       "id": "Qwen3.5-4B",
       "object": "model",
+      "type": "model",
+      "display_name": "Qwen3.5-4B",
+      "owned_by": "lunatic-local",
+      "context_length": 8192,
+      "context_window": 8192,
+      "max_model_len": 8192,
+      "max_input_tokens": 8192,
+      "max_completion_tokens": 8192,
+      "max_tokens": 8192,
       "surfaces": ["chat", "decisions", "systemone"],
-      "vision": false
+      "vision": false,
+      "status": { "value": "loaded", "args": ["--ctx-size", "8192"] },
+      "meta": { "n_ctx": 8192, "n_ctx_train": 262144, "n_slots": 1 },
+      "architecture": {
+        "modality": "text->text",
+        "input_modalities": ["text"],
+        "output_modalities": ["text", "decisions"]
+      },
+      "capabilities": {
+        "chat": { "supported": true },
+        "decisions": { "supported": true },
+        "image_input": { "supported": false },
+        "tool_calling": { "supported": true },
+        "thinking": { "supported": true },
+        "effort": { "supported": true, "levels": ["none", "medium", "high"] }
+      }
     }
   ]
 }
 ```
+- **Zero-config Pi harness discovery:** Point Pi directly at `lunatic-local` via `LLAMA_BASE_URL=http://127.0.0.1:8080 pi` (no `models.json` required); Pi queries `GET /models` and `GET /props` to auto-discover the loaded model, runtime `--ctx`, vision support, exact `/thinking` effort levels, and `/v1/systemone` classifier surface.
 
 ### Step 4: Clean Shutdown
 Send `SIGTERM` (`kill "$SERVER_PID"`) when finished so GPU/UMA residency sets and sockets close cleanly.

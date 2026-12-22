@@ -196,6 +196,18 @@ impl CudaGraph {
             Self::Hunyuan(r) => r.slot_ctx_cap(),
         }
     }
+    pub fn trained_ctx_len(&self) -> usize {
+        match self {
+            Self::Engine(r) => r.trained_ctx_len(),
+            Self::Qwen4Hf(r) => r.cfg.max_position_embeddings,
+            Self::Qwen4HfTp2(r) => r.trained_ctx_len(),
+            Self::NemoChonk(r) => r.cfg.max_position_embeddings,
+            Self::Glimmer(r) => r.cfg.max_ctx as usize,
+            Self::NemotronH { runner, .. } => runner.trained_ctx_len(),
+            Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
+            Self::Hunyuan(r) => r.cfg.max_ctx as usize,
+        }
+    }
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
         match self {
             Self::Engine(r) => r.prime_prefix(prefix),
@@ -2141,8 +2153,17 @@ impl Engine {
                 {
                     let _ = gpu;
                     if let ModelGraph::Qwen4(q4, nd) = graph {
+                        let stream_tag = if q4.moe_stream_stats().is_some() { "+moe-stream" } else { "" };
                         if q4.dflash2.is_some() && *nd > 0 {
-                            return "vulkan (dflash2+burst)".into();
+                            return format!("vulkan (dflash2+burst{stream_tag})");
+                        }
+                        if !stream_tag.is_empty() {
+                            return "vulkan (moe-stream)".into();
+                        }
+                    }
+                    if let ModelGraph::Qwen35(q35, _) = graph {
+                        if q35.moe_stream_stats().is_some() {
+                            return "vulkan (qwen35moe+moe-stream)".into();
                         }
                     }
                     if let ModelGraph::NemotronH(nh, use_mtp) = graph {
@@ -2328,6 +2349,76 @@ impl Engine {
         } else {
             ModelDialect::Qwen
         }
+    }
+
+    /// Active concurrent request slot count configured for this engine.
+    pub fn num_slots(&self) -> usize {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan => {
+                std::env::var("LUNATIC_HY_BATCH")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, qm.pf.max_spec)
+            }
+            #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+            Backend::Vulkan { graph: ModelGraph::Hunyuan(_), .. } => {
+                std::env::var("LUNATIC_HY_BATCH")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, model::hunyuan_gpu::HY_MAX_BATCH)
+            }
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { graph: runner, .. } => runner.num_slots(),
+            #[allow(unreachable_patterns)]
+            _ => 1,
+        }
+    }
+
+    /// Model's architectural / pre-training context window ceiling (`meta.n_ctx_train`),
+    /// distinct from the runtime allocated per-slot window (`max_model_len` / `meta.n_ctx`).
+    pub fn trained_ctx_len(&self) -> u32 {
+        let raw = match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, g, .. } => {
+                let from_gguf = g.as_ref().and_then(|gg| {
+                    let arch = gg.meta.get_str("general.architecture")?;
+                    gg.meta.get_u32(&format!("{arch}.context_length"))
+                });
+                if let Some(c) = from_gguf {
+                    c as usize
+                } else {
+                    match graph {
+                        ModelGraph::Qwen(cfg, _) => cfg.ctx_len as usize,
+                        ModelGraph::Qwen35Metal(qm) => qm.cfg.ctx_len as usize,
+                        ModelGraph::Qwen35(q35, _) => q35.cfg.ctx_len as usize,
+                        ModelGraph::Qwen4(q4, _) => q4.cfg.ctx_len as usize,
+                        ModelGraph::Flint(fl) => fl.cfg.max_ctx as usize,
+                        #[cfg(not(target_os = "macos"))]
+                        ModelGraph::GlimmerVk(gl, _) => gl.cfg.max_ctx as usize,
+                        #[cfg(not(target_os = "macos"))]
+                        ModelGraph::Hunyuan(hy) => hy.cfg.ctx_len as usize,
+                        ModelGraph::NemotronH(nh, _) => nh.cfg.ctx_len as usize,
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::Glimmer(_) => 1_048_576,
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::NemoChonk(nc) => nc.trained_ctx_len(),
+                        ModelGraph::Inkling(_, _) => 262_144,
+                        ModelGraph::NemotronDecision { engine, .. } => engine.cfg.ctx_len as usize,
+                    }
+                }
+            }
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { graph, .. } => graph.trained_ctx_len(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => self.max_model_len as usize,
+        };
+        let capped = raw.min(u32::MAX as usize) as u32;
+        capped.max(self.max_model_len)
     }
 
     pub fn nemotron_decision_meta(&self) -> Option<(&[String], Option<u32>, u32)> {
@@ -4130,24 +4221,7 @@ pub fn drain_generation_queue(
                 return;
             }
         };
-        let max_slots = match &eng.backend {
-            #[cfg(feature = "vulkan")]
-            Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
-            #[cfg(feature = "vulkan")]
-            Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan => {
-                std::env::var("LUNATIC_HY_BATCH").ok().and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1).clamp(1, qm.pf.max_spec)
-            },
-            #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
-            Backend::Vulkan { graph: ModelGraph::Hunyuan(_), .. } => {
-                std::env::var("LUNATIC_HY_BATCH").ok().and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1).clamp(1, model::hunyuan_gpu::HY_MAX_BATCH)
-            },
-            #[cfg(feature = "cuda")]
-            Backend::Cuda { graph: runner, .. } => runner.num_slots(),
-            #[allow(unreachable_patterns)]
-            _ => 1,
-        };
+        let max_slots = eng.num_slots();
         if max_slots > 1 && init_len < max_slots {
             drop(eng);
             let mut prev_len = init_len;

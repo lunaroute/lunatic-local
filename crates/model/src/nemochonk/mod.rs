@@ -2204,6 +2204,7 @@ impl NemoChonkMetal {
     pub fn chunk_size(&self) -> usize { self.chunk_size }
     pub fn num_slots(&self) -> usize { 1 }
     pub fn slot_ctx_cap(&self) -> usize { self.max_ctx }
+    pub fn trained_ctx_len(&self) -> usize { self.cfg.max_position_embeddings }
     pub fn last_prefix_hit(&self) -> usize { self.last_hit }
     pub fn last_spec_stats(&self) -> NemoSpecStats { self.last_stats }
     pub fn set_mtp_depth(&mut self, depth: Option<usize>) {
