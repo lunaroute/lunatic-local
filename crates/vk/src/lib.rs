@@ -5,12 +5,16 @@
 #[cfg(not(target_os = "macos"))]
 mod device;
 #[cfg(not(target_os = "macos"))]
+mod expert_io;
+#[cfg(not(target_os = "macos"))]
 mod pipe;
 #[cfg(target_os = "macos")]
 mod metal;
 
 #[cfg(not(target_os = "macos"))]
-pub use device::{enumerate_devices, CoopMatCaps, Gpu, GpuExpertIo, VkDeviceKind, VkDeviceProbe};
+pub use device::{enumerate_devices, CoopMatCaps, Gpu, VkDeviceKind, VkDeviceProbe};
+#[cfg(not(target_os = "macos"))]
+pub use expert_io::GpuExpertIo;
 #[cfg(not(target_os = "macos"))]
 pub use pipe::{Buf, Item, Pipe, RecordedChain, RecordedCmd};
 

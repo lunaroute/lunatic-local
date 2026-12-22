@@ -1076,9 +1076,38 @@ impl ModelMoeStreamer {
         #[cfg(not(target_os = "linux"))]
         let partition: Option<(usize, u64, Vec<u32>)> = None;
         let (stage_cap_slots, micro_stage_bytes, planned_slots) = partition.unwrap_or((stage_cap_slots, micro_stage_bytes, vec![]));
+        #[cfg(target_os = "linux")]
+        let (io, mut imported) = {
+            const QUALIFIED_B390: bool = false;
+            let direct = QUALIFIED_B390 && load_plan.is_some_and(|p| p.direct_candidate) && !any_direct_gguf;
+            let mut io = gpu.open_bundle_io(sc.file(), direct)?;
+            let mut buffers = std::collections::VecDeque::new();
+            if io.direct() {
+                let sizes = [micro_stage_bytes; 2].into_iter().chain(planned_slots.iter().zip(&class_keys)
+                    .map(|(&n, key)| n as u64 * key.bundle_stride));
+                for size in sizes {
+                    match gpu.alloc_imported_expert(size) {
+                        Ok(b) => buffers.push_back(b),
+                        Err(e) => {
+                            eprintln!("moe-stream: import unavailable ({e:#}); using buffered reads");
+                            for b in buffers.drain(..) {
+                                gpu.allocated.fetch_sub(b.size, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            io = gpu.open_bundle_io(sc.file(), false)?;
+                            break;
+                        }
+                    }
+                }
+            }
+            eprintln!("moe-stream: {}", if any_direct_gguf { "compact GGUF" } else if io.direct() { "imported bundle, four O_DIRECT readers" } else { "buffered bundle" });
+            (io, buffers)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (io, mut imported) = (gpu.open_expert_io(sc.path())?, std::collections::VecDeque::<Buf>::new());
+        let mut alloc_expert = |size| imported.pop_front().map_or_else(|| gpu.alloc(size), Ok);
         let mut i_stage_bufs = Vec::with_capacity(n_stage);
         for _ in 0..n_stage {
-            keep.push(gpu.alloc(micro_stage_bytes)?);
+            keep.push(alloc_expert(micro_stage_bytes)?);
             i_stage_bufs.push(keep.len() - 1);
         }
         let mut pools = Vec::with_capacity(class_keys.len());
@@ -1101,7 +1130,7 @@ impl ModelMoeStreamer {
                 raw.max(min_step_slots).min(max_class_slots)
             };
             let pool_bytes = (slots as u64) * key.bundle_stride;
-            let pbuf = gpu.alloc(pool_bytes)?;
+            let pbuf = alloc_expert(pool_bytes)?;
             keep.push(pbuf);
             let i_pool_buf = keep.len() - 1;
             let slot_states = std::sync::Arc::new(
@@ -1244,7 +1273,6 @@ impl ModelMoeStreamer {
             None
         };
         let probe_path = if any_direct_gguf { g.path.as_path() } else { sc.path() };
-        let io = gpu.open_expert_io(sc.path())?;
         let nvme = NvmeProbe::probe_file(probe_path, max_layer_bytes / (max_experts.max(1) as u64));
 
         // Load or initialize persistent `<model>.moe.prof` and LBA-sort prewarm all slot pools!
@@ -1392,8 +1420,11 @@ impl ModelMoeStreamer {
                         byte_len: o.byte_len,
                     })
                     .collect();
-                let ticket = self.io.submit_reads(&keep[i_pbuf], &vk_ops, false)?;
-                self.io.wait(ticket)?;
+                // The model is not yet published. Finish each window before reusing the pool.
+                for ops in vk_ops.chunks(64) {
+                    let ticket = unsafe { self.io.submit_reads(&keep[i_pbuf], ops, false) }?;
+                    self.io.wait(ticket)?;
+                }
             }
             for (slot_id, l, eid) in seeded {
                 self.pools[ci].slot_states[slot_id as usize]
@@ -1567,7 +1598,8 @@ impl ModelMoeStreamer {
         }
 
         for m in misses {
-            let result = self.io.submit_reads(
+            // The reservation remains non-evictable until poll_fills retires its ticket.
+            let result = unsafe { self.io.submit_reads(
                 dst_buf,
                 &[LbaIoOp {
                     file_off: m.file_off,
@@ -1575,7 +1607,7 @@ impl ModelMoeStreamer {
                     byte_len: stride as usize,
                 }],
                 urgent,
-            );
+            ) };
             let tk = match result {
                 Ok(tk) => tk,
                 Err(e) => {
@@ -1720,7 +1752,8 @@ impl ModelMoeStreamer {
                 byte_len: o.byte_len,
             })
             .collect();
-        let tk = self.io.submit_reads(dst_buf, &vk_ops, false)?;
+        // Each stage is exclusive until the streamer drains its I/O and GPU reader.
+        let tk = unsafe { self.io.submit_reads(dst_buf, &vk_ops, false) }?;
         Ok(MoeIoTicket::Mtl(tk))
     }
 
@@ -2493,6 +2526,8 @@ impl ModelMoeStreamer {
 
     fn shutdown(&mut self) -> Result<()> {
         let result = self.wait_all_inflight().and(self.drain_stage_inflight());
+        #[cfg(target_os = "linux")]
+        let result = result.and(self.io.shutdown());
         self.direct_pool.take(); // joins workers before dropping the slot and stage buffers
         result
     }
