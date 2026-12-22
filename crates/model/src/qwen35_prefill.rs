@@ -951,7 +951,7 @@ impl Qwen35Prefill {
                 }
                 let dt = items
                     .chunks(batch)
-                    .try_fold(0.0, |acc, chunk| Ok::<f64, anyhow::Error>(acc + gpu.run_items(chunk, 1)?))?;
+                    .try_fold(0.0, |acc, chunk| Ok::<f64, anyhow::Error>(acc + gpu.wait_cmd(gpu.run_items_async(chunk)?)?))?;
                 pushes.clear();
                 meta.clear();
                 Ok(dt)

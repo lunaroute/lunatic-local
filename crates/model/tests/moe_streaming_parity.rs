@@ -513,6 +513,109 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_stage_wrap() -> Result<()> {
+    use model::moe_stream::{ModelMoeStreamer, PrefillMoeSource};
+    if std::env::var("LUNATIC_MOE_FORCE_FULL_PF").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--nocapture", "--exact", "moe_stage_wrap"])
+            .env("LUNATIC_MOE_FORCE_FULL_PF", "1").status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let Ok(gpu) = Gpu::new() else { eprintln!("skipping: no Vulkan GPU"); return Ok(()) };
+    if !gpu.is_integrated() { eprintln!("skipping: not UMA"); return Ok(()); }
+    let tmp = tempfile::tempdir()?;
+    let path = build_toy_qwen4_moe(tmp.path())?;
+    let g = Gguf::open(&path)?;
+    let sp = sidecar::moe_sidecar_path(&path);
+    sidecar::build_moe_streaming(&g, &sp, 16384, MoeBundleOpts::default())?;
+    let sc = Sidecar::open(&sp)?;
+    let mut keep = vec![gpu.alloc(16)?];
+    let mut streamer = ModelMoeStreamer::new(&gpu, &g, &sc, &mut keep, 0, 3, 4, 1, 0, None)?;
+    let mut table = vec![16u32];
+    for eid in 0..16 { table.extend([eid, eid, 1]); }
+    let ttab = gpu.alloc(256)?;
+    let out = gpu.alloc_readback(256)?;
+    let stages = streamer.layer_bindings(0).w13.stage_ci;
+    let mut first = [0u8; 64];
+    for fail in [true, false] {
+        gpu.write_buf(&ttab, bytemuck::cast_slice(&table))?;
+        let mut events = vec![];
+        let result = streamer.run_prefill_layer_pipelined(&gpu, &keep, &ttab, 0, 40, |gpu, source, _| {
+            events.push(source);
+            let mut current = [0u8; 64];
+            gpu.read_buf(&keep[stages[0]], &mut current)?;
+            match events.len() {
+                1 => first = current,
+                2 => assert_eq!(first, current, "refill A started before retiring A and submitting B"),
+                3 => assert_ne!(first, current, "stage A was not refilled"),
+                _ => unreachable!(),
+            }
+            if fail && events.len() == 2 { anyhow::bail!("cancelled stage"); }
+            let tk = gpu.run_items_async(&[vk::Item::Copy(&ttab, 0, &out, 0, 256)])?;
+            assert!(tk.0 != 0, "stage submission was synchronous");
+            Ok(tk)
+        });
+        if fail { assert!(result.unwrap_err().to_string().contains("cancelled stage")); }
+        else {
+            result?;
+            assert_eq!(events, [PrefillMoeSource::Stage(0), PrefillMoeSource::Stage(1), PrefillMoeSource::Stage(0)]);
+        }
+    }
+    Ok(())
+}
+
+macro_rules! check_segmented_stream {
+    ($gpu:ident, $stream:ident, $oracle:ident, $prefix:expr) => {{
+        let prefix: &[u32] = $prefix;
+        let short = &[2, 8, 15][..];
+        let long = &[1, 2, 3, 4, 5, 6, 7, 8][..];
+        $stream.set_prefill_chunk_cap(Some(prefix.len()));
+        $oracle.set_prefill_chunk_cap(Some(prefix.len()));
+        $stream.reset_state(&$gpu)?;
+        $oracle.reset_state(&$gpu)?;
+        let suffixes = [short, long, long, short];
+        let (baseline, _) = $oracle.eval_logits_batch(&$gpu, prefix, &suffixes)?;
+        let (fwd, _) = $stream.eval_logits_batch(&$gpu, prefix, &suffixes)?;
+        let (rev, _) = $stream.eval_logits_batch(&$gpu, prefix, &[long, short])?;
+        assert_eq!(fwd[0], fwd[3]);
+        assert_eq!(fwd[1], fwd[2]);
+        assert_eq!(fwd[0], rev[1]);
+        assert_eq!(fwd[1], rev[0]);
+        for ((suffix, got), resident) in suffixes.iter().zip(&fwd).zip(&baseline) {
+            assert!(max_abs_diff(resident, got) < 1e-5);
+            let full = [prefix, *suffix].concat();
+            $oracle.reset_state(&$gpu)?;
+            $stream.reset_state(&$gpu)?;
+            let (expected, _) = $oracle.eval_logits(&$gpu, &full)?;
+            let (sequential, _) = $stream.eval_logits(&$gpu, &full)?;
+            assert!(max_abs_diff(&expected, &sequential) < 1e-3);
+            // Qwen4 executes a short tail with M=1 GEMV, not the segmented cooperative matrix.
+            if suffix.len() >= 8 {
+                assert!(max_abs_diff(&expected, got) < 1e-3);
+            }
+        }
+        assert!($stream.eval_logits_batch(&$gpu, prefix, &[])?.0.is_empty());
+        assert!($stream.eval_logits_batch(&$gpu, prefix, &[&[]]).is_err());
+        assert!($stream.eval_logits_batch(&$gpu, prefix, &[&[1; 256]]).is_err());
+        assert_eq!($stream.eval_logits_batch(&$gpu, &[], &[short])?.0.len(), 1);
+        for prompt in [[prefix, short].concat(), vec![3, 8, 5, 9, 11, 2]] {
+            $stream.reset_state(&$gpu)?;
+            $oracle.reset_state(&$gpu)?;
+            $stream.eval_logits_batch(&$gpu, prefix, &suffixes)?;
+            $oracle.eval_logits_batch(&$gpu, prefix, &suffixes)?;
+            let mut generated = Vec::new();
+            let mut expected = Vec::new();
+            $stream.generate_stream(&$gpu, &prompt, 4, None, &mut |t| { generated.push(t); generated.len() < 2 })?;
+            $oracle.generate_stream(&$gpu, &prompt, 4, None, &mut |t| { expected.push(t); expected.len() < 2 })?;
+            assert!(!generated.is_empty());
+            assert_eq!(generated, expected);
+        }
+    }};
+}
+
 #[test]
 fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_warm_start() -> Result<()> {
     let Ok(case) = std::env::var("MOE_PARITY_CASE") else {
@@ -632,6 +735,8 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
         assert!(max_abs_diff(&l_warm, &l_ora0) < 1e-5);
         let st_warm = warm_eng.moe_stream_stats().unwrap();
         assert!(st_warm.hits > 0, "warm-started engine must hit prewarmed experts on step 0");
+        assert!(streamed.moe_stream_stats().unwrap().full_layer_prefills > 0);
+        check_segmented_stream!(gpu, streamed, oracle, &prefix);
     }
 
     // ==================== 2. Qwen35Gpu (`qwen35moe`) ====================
@@ -672,6 +777,8 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
         let (b_str, _) = streamed.eval_logits_batch(&gpu, &prompt[..16], &[&s0, &s1])?;
         assert!(max_abs_diff(&b_ref[0], &b_str[0]) < 1e-3);
         assert!(max_abs_diff(&b_ref[1], &b_str[1]) < 1e-3);
+        assert!(streamed.moe_stream_stats().unwrap().full_layer_prefills > 0);
+        check_segmented_stream!(gpu, streamed, oracle, &prompt[..16]);
 
         drop(streamed);
         let prof_path = moe_cache::resolve_profile_path(&gguf_path, &sc_str.header().hparams_fp, None).unwrap();

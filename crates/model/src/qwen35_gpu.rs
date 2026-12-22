@@ -2981,7 +2981,7 @@ impl Qwen35Gpu {
             .get(&m)
             .context("missing stream_miss_down_and_next")?;
         let miss_next_m = self.stream_miss_and_next.get(&m).context("missing stream_miss_and_next")?;
-        let mut secs = gpu.submit_recorded(&bridges[0])?;
+        let mut secs = gpu.wait_cmd(gpu.submit_recorded_async(&bridges[0])?)?;
         for il in 0..n_layer {
             let plan = if m == 1 {
                 streamer.prepare_decode_m1_pipelined(
@@ -3032,7 +3032,7 @@ impl Qwen35Gpu {
                     // Stage A: GPU computes Shared Expert + all `SLOT_ALL_READY` Hit Experts
                     // while SSD streams `pending_slots` (`w13 + up` prioritized ahead of `down`)!
                     let hit_cmd = if has_any_hit { &hit_sh_m[il] } else { &sh_only_m[il] };
-                    let hit_tk = gpu.submit_recorded_async(hit_cmd)?;
+                    let hits = crate::moe_stream::StreamWork::new(gpu, gpu.submit_recorded_async(hit_cmd)?);
                     if m == 1 {
                         streamer.enqueue_deep_lookahead(
                             gpu,
@@ -3045,7 +3045,7 @@ impl Qwen35Gpu {
                             pin_gen,
                         )?;
                     }
-                    secs += gpu.wait_cmd(hit_tk)?;
+                    secs += hits.wait()?;
                     let all_ready = streamer.wait_slots_gate_up_ready(class_idx, &pending_slots)?;
                     gpu.write_buf_at(&self.keep[dst_ids_buf], 0, bytemuck::cast_slice(&miss_ids))?;
 

@@ -923,6 +923,28 @@ struct ClassPool {
     slot_states: std::sync::Arc<Vec<std::sync::atomic::AtomicU8>>,
 }
 
+/// Retire a live reader even when a later read, launch, or lookahead fails.
+pub(crate) struct StreamWork<'a> {
+    gpu: &'a Gpu,
+    ticket: Option<vk::GpuCmdTicket>,
+}
+
+impl<'a> StreamWork<'a> {
+    pub(crate) fn new(gpu: &'a Gpu, ticket: vk::GpuCmdTicket) -> Self {
+        Self { gpu, ticket: Some(ticket) }
+    }
+
+    pub(crate) fn wait(mut self) -> Result<f64> {
+        self.gpu.wait_cmd(self.ticket.take().unwrap())
+    }
+}
+
+impl Drop for StreamWork<'_> {
+    fn drop(&mut self) {
+        if let Some(tk) = self.ticket.take() { let _ = self.gpu.wait_cmd(tk); }
+    }
+}
+
 struct PendingFill {
     class_idx: usize,
     slot_id: u32,
@@ -2417,7 +2439,7 @@ impl ModelMoeStreamer {
         // 1. Build `hit_ttab` for all resident experts and launch immediately on GPU (`t = 0.00 ms`)!
         self.full_layer_prefills += 1;
         let mut total_secs = 0.0f64;
-        let mut prev_gpu_tk: Option<vk::GpuCmdTicket> = None;
+        let mut previous = None;
 
         if !force_stage {
             let mut hit_ttab = Vec::with_capacity(words);
@@ -2437,7 +2459,7 @@ impl ModelMoeStreamer {
             if n_hit_tiles > 0 {
                 hit_ttab[0] = n_hit_tiles;
                 gpu.write_buf_at(ttab_buf, 0, bytemuck::cast_slice(&hit_ttab))?;
-                prev_gpu_tk = Some(launch_moe_mm_async(gpu, PrefillMoeSource::SlotPool, n_hit_tiles)?);
+                previous = Some(StreamWork::new(gpu, launch_moe_mm_async(gpu, PrefillMoeSource::SlotPool, n_hit_tiles)?));
             }
         } else {
             // Forced staging test path: stream all `uniq_eids` through `ping`/`pong` micro-stages.
@@ -2445,10 +2467,7 @@ impl ModelMoeStreamer {
         }
 
         if miss_eids.is_empty() {
-            if let Some(tk) = prev_gpu_tk {
-                total_secs += gpu.wait_cmd(tk)?;
-            }
-            return Ok(total_secs);
+            return previous.map_or(Ok(0.0), StreamWork::wait);
         }
 
         // Sort missing experts monotonically by disk LBA and stream in double-buffered `ping`/`pong` chunks!
@@ -2470,13 +2489,6 @@ impl ModelMoeStreamer {
         for (ci_chunk, &ch_eids) in chunks.iter().enumerate() {
             let stage_slot = ci_chunk % self.i_stage_bufs.len();
             self.drain_stage_inflight()?;
-            // Immediately start streaming Chunk `ci_chunk + 1` into the alternate `pong` buffer
-            // BEFORE waiting on GPU or launching Chunk `ci_chunk` so SSD never idles!
-            if ci_chunk + 1 < chunks.len() {
-                let next_slot = (ci_chunk + 1) % self.i_stage_bufs.len();
-                self.stage_inflight = Some(self.submit_stage_chunk_async(keep, il, next_slot, chunks[ci_chunk + 1])?);
-            }
-
             // Build `chunk_ttab` while previous GPU `MoeMm` finishes!
             let mut eid_to_stage = vec![u32::MAX; self.layer_groups[il].n_experts as usize];
             for (local_slot, &eid) in ch_eids.iter().enumerate() {
@@ -2498,19 +2510,20 @@ impl ModelMoeStreamer {
                 }
             }
 
-            if let Some(tk) = prev_gpu_tk.take() {
-                total_secs += gpu.wait_cmd(tk)?;
-            }
+            // The previous reader owns both the shared tile table and the next refill destination.
+            if let Some(work) = previous.take() { total_secs += work.wait()?; }
             if n_ch_tiles > 0 {
                 chunk_ttab[0] = n_ch_tiles;
                 gpu.write_buf_at(ttab_buf, 0, bytemuck::cast_slice(&chunk_ttab))?;
-                prev_gpu_tk = Some(launch_moe_mm_async(gpu, PrefillMoeSource::Stage(stage_slot), n_ch_tiles)?);
+                let tk = launch_moe_mm_async(gpu, PrefillMoeSource::Stage(stage_slot), n_ch_tiles)?;
+                previous = Some(StreamWork::new(gpu, tk));
+            }
+            if let Some(next) = chunks.get(ci_chunk + 1) {
+                self.stage_inflight = Some(self.submit_stage_chunk_async(keep, il, stage_slot ^ 1, next)?);
             }
         }
 
-        if let Some(tk) = prev_gpu_tk {
-            total_secs += gpu.wait_cmd(tk)?;
-        }
+        if let Some(work) = previous { total_secs += work.wait()?; }
         Ok(total_secs)
     }
 

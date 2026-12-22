@@ -3201,7 +3201,7 @@ impl Qwen4Gpu {
             .with_context(|| format!("missing MoE streaming bridge graph for key {bridge_key}"))?;
         let n_layer = self.cfg.n_layer() as usize;
         let k_exp = self.cfg.n_expert_used as usize;
-        let mut secs = gpu.submit_recorded(&bridges[0])?;
+        let mut secs = gpu.wait_cmd(gpu.submit_recorded_async(&bridges[0])?)?;
         for il in 0..n_layer {
             if m == 1 && bridge_key == 1 {
                 match streamer.prepare_decode_m1_pipelined(
@@ -3238,7 +3238,7 @@ impl Qwen4Gpu {
                         } else {
                             &self.stream_shexp_only[il]
                         };
-                        let hit_tk = gpu.submit_recorded_async(hit_cmd)?;
+                        let hits = crate::moe_stream::StreamWork::new(gpu, gpu.submit_recorded_async(hit_cmd)?);
                         streamer.enqueue_deep_lookahead(
                             gpu,
                             &self.keep,
@@ -3249,7 +3249,7 @@ impl Qwen4Gpu {
                             k_exp,
                             pin_gen,
                         )?;
-                        secs += gpu.wait_cmd(hit_tk)?;
+                        secs += hits.wait()?;
                         let all_ready = streamer.wait_slots_gate_up_ready(class_idx, &pending_slots)?;
                         gpu.write_buf_at(&self.keep[self.i_exp_ids], 0, bytemuck::cast_slice(&miss_ids))?;
 
@@ -3274,7 +3274,7 @@ impl Qwen4Gpu {
                     self.i_exp_rw,
                     k_exp,
                 )?;
-                secs += gpu.submit_recorded(&bridges[il + 1])?;
+                secs += gpu.wait_cmd(gpu.submit_recorded_async(&bridges[il + 1])?)?;
             } else {
                 streamer.resolve_verify_dedup(
                     gpu,
@@ -3286,7 +3286,7 @@ impl Qwen4Gpu {
                     m,
                     k_exp,
                 )?;
-                secs += gpu.submit_recorded(&bridges[il + 1])?;
+                secs += gpu.wait_cmd(gpu.submit_recorded_async(&bridges[il + 1])?)?;
             }
         }
         Ok(secs)

@@ -26,6 +26,7 @@ pub struct Gpu {
     pub queue: vk::Queue,
     pub queue_family: u32,
     pub cmd_pool: vk::CommandPool,
+    pub(crate) streams: Mutex<crate::pipe::StreamFences>,
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub subgroup: (u32, u32, u32),
@@ -336,6 +337,7 @@ impl Gpu {
                 queue,
                 queue_family,
                 cmd_pool,
+                streams: Mutex::default(),
                 props,
                 mem_props,
                 subgroup,
@@ -466,6 +468,7 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             self.device.device_wait_idle().ok();
+            self.streams.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
             if let Ok(mut cache) = self.pipe_cache.lock() {
                 for (_, (ds_layout, layout, pipeline)) in cache.drain() {
                     self.device.destroy_pipeline(pipeline, None);
