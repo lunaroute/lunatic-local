@@ -1537,6 +1537,57 @@ impl CudaPleStore {
 
 // ======================= Weights =======================
 
+/// Raw F32 values of the companion `<stem>.scale` tensor when the source GGUF tensor is `NVFP4`.
+fn read_nvfp4_companion_scales(g: &Gguf, weight_name: &str) -> Result<Option<Vec<f32>>> {
+    let t = g
+        .tensors
+        .iter()
+        .find(|t| t.name == weight_name)
+        .with_context(|| format!("missing GGUF tensor {weight_name}"))?;
+    if t.ty != Some(gguf::GgufType::Nvfp4) {
+        return Ok(None);
+    }
+    let mut sname = weight_name.strip_suffix(".weight").map(|s| format!("{s}.scale"));
+    if !sname.as_deref().is_some_and(|s| g.tensors.iter().any(|t| t.name == s)) {
+        let alt = format!("{weight_name}.scale");
+        sname = g.tensors.iter().any(|t| t.name == alt).then_some(alt);
+    }
+    let Some(sname) = sname else { return Ok(None) };
+    let b = g.tensor_bytes(&sname)?;
+    let n = b.len() / 4;
+    Ok(Some(
+        (0..n)
+            .map(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
+            .collect(),
+    ))
+}
+
+/// Scalar F32 companion `<stem>.scale` for an `NVFP4` GGUF weight (`None` when the tensor is not `NVFP4`).
+pub fn read_nvfp4_scalar_scale(g: &Gguf, weight_name: &str) -> Result<Option<f32>> {
+    Ok(read_nvfp4_companion_scales(g, weight_name)?.and_then(|v| v.first().copied()))
+}
+
+/// Per-expert `[n_expert]` F32 companion `<stem>.scale` for an `NVFP4` GGUF 3D expert weight.
+pub fn read_nvfp4_expert_scales(g: &Gguf, weight_name: &str, n_expert: usize) -> Result<Option<Vec<f32>>> {
+    Ok(read_nvfp4_companion_scales(g, weight_name)?.map(|mut v| {
+        if v.len() == 1 {
+            v.resize(n_expert, v[0]);
+        } else {
+            v.resize(n_expert, 1.0);
+        }
+        v
+    }))
+}
+
+/// Two scalar `.scale` values can share one merged row buffer only when both are absent or equal.
+fn scales_match(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-12,
+        _ => false,
+    }
+}
+
 fn gguf_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing GGUF tensor {name}"))?;
     let ne: usize = t.dims.iter().product::<u64>() as usize;
@@ -1555,6 +1606,7 @@ fn gguf_2d_bf16(g: &Gguf, name: &str) -> Result<Vec<u8>> {
     let bb = canon.block_bytes() as usize;
     let src_rb = (cols / be) * bb;
     let raw = g.tensor_bytes(name)?;
+    let scale = read_nvfp4_scalar_scale(g, name)?.unwrap_or(1.0);
     let mut out = vec![0u8; rows * cols * 2];
     let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(1, 16);
     let chunk_r = rows.div_ceil(n_thr).max(1);
@@ -1575,7 +1627,7 @@ fn gguf_2d_bf16(g: &Gguf, name: &str) -> Result<Vec<u8>> {
                     dequant_row(canon, &src_chunk[r * src_rb..(r + 1) * src_rb], &mut frow);
                     let dst_r = &mut dst_chunk[r * cols * 2..(r + 1) * cols * 2];
                     for (c, &v) in frow.iter().enumerate() {
-                        let b = bf16::from_f32(v).to_bits().to_le_bytes();
+                        let b = bf16::from_f32(v * scale).to_bits().to_le_bytes();
                         dst_r[c * 2] = b[0];
                         dst_r[c * 2 + 1] = b[1];
                     }
@@ -1601,6 +1653,7 @@ fn upload_mtp_lm_head_q4k(ctx: &Context, g: &Gguf, row_start: usize, row_count: 
     }
     let src_rb = (k / canon.block_elems() as usize) * canon.block_bytes() as usize;
     let src_all = g.tensor_bytes("output.weight")?;
+    let weight_scale = read_nvfp4_scalar_scale(g, "output.weight")?.unwrap_or(1.0);
     let n_blk = k / 256;
     let c_rb = n_blk * 128;
     let p_rb = n_blk * 16;
@@ -1632,6 +1685,11 @@ fn upload_mtp_lm_head_q4k(ctx: &Context, g: &Gguf, row_start: usize, row_count: 
                 for rl in 0..rc {
                     let row = row_start + r0 + rl;
                     dequant_row(canon, &src_all[row * src_rb..(row + 1) * src_rb], &mut fbuf);
+                    if weight_scale != 1.0 {
+                        for v in fbuf.iter_mut() {
+                            *v *= weight_scale;
+                        }
+                    }
                     let cd_row = &mut c_ch[rl * c_rb..(rl + 1) * c_rb];
                     let pr_row = &mut p_ch[rl * p_rb..(rl + 1) * p_rb];
                     for b in 0..n_blk {
@@ -1771,7 +1829,8 @@ fn upload_fused_or_split_pair(
     dontneed: bool,
 ) -> Result<QscLinear> {
     if sc.tensor(fused_name).is_some() {
-        return QscLinear::upload_full(ctx, sc, fused_name, None, dontneed);
+        let fused_sc = read_nvfp4_scalar_scale(g, fused_name)?;
+        return QscLinear::upload_full(ctx, sc, fused_name, fused_sc, dontneed);
     }
     let ea = sc.tensor(a_name).with_context(|| format!("missing {fused_name} and split {a_name}"))?;
     let eb = sc.tensor(b_name).with_context(|| format!("missing {fused_name} and split {b_name}"))?;
@@ -1779,8 +1838,12 @@ fn upload_fused_or_split_pair(
     ensure!(eb.dims[0] as usize == cols, "split tensor col mismatch: {a_name} ({cols}) vs {b_name} ({})", eb.dims[0]);
     let ra = ea.rows as usize;
     let rb = eb.rows as usize;
-    if let Some(merged) = QscLinear::upload_merged_rows(ctx, sc, &[(a_name, 0, ra), (b_name, 0, rb)], cols, None, dontneed)? {
-        return Ok(merged);
+    let a_sc = read_nvfp4_scalar_scale(g, a_name)?;
+    let b_sc = read_nvfp4_scalar_scale(g, b_name)?;
+    if scales_match(a_sc, b_sc) {
+        if let Some(merged) = QscLinear::upload_merged_rows(ctx, sc, &[(a_name, 0, ra), (b_name, 0, rb)], cols, a_sc, dontneed)? {
+            return Ok(merged);
+        }
     }
     let mut bf = gguf_2d_bf16(g, a_name)?;
     bf.extend_from_slice(&gguf_2d_bf16(g, b_name)?);
@@ -1807,7 +1870,8 @@ fn upload_sharded_fused_or_split_pair(
     dontneed: bool,
 ) -> Result<QscLinear> {
     if sc.tensor(fused_name).is_some() {
-        return QscLinear::upload_row_ranges(ctx, sc, fused_name, ranges, 0, cols, None, dontneed);
+        let fused_sc = read_nvfp4_scalar_scale(g, fused_name)?;
+        return QscLinear::upload_row_ranges(ctx, sc, fused_name, ranges, 0, cols, fused_sc, dontneed);
     }
     let mut a_ranges = Vec::new();
     let mut b_ranges = Vec::new();
@@ -1819,15 +1883,19 @@ fn upload_sharded_fused_or_split_pair(
             b_ranges.push((r0 - a_rows, nr));
         }
     }
-    if let Some(merged) = QscLinear::upload_merged_row_ranges(
-        ctx,
-        sc,
-        &[(a_name, a_ranges.as_slice()), (b_name, b_ranges.as_slice())],
-        cols,
-        None,
-        dontneed,
-    )? {
-        return Ok(merged);
+    let a_sc = read_nvfp4_scalar_scale(g, a_name)?;
+    let b_sc = read_nvfp4_scalar_scale(g, b_name)?;
+    if scales_match(a_sc, b_sc) {
+        if let Some(merged) = QscLinear::upload_merged_row_ranges(
+            ctx,
+            sc,
+            &[(a_name, a_ranges.as_slice()), (b_name, b_ranges.as_slice())],
+            cols,
+            a_sc,
+            dontneed,
+        )? {
+            return Ok(merged);
+        }
     }
     let bf_a = gguf_2d_bf16(g, a_name)?;
     let bf_b = gguf_2d_bf16(g, b_name)?;
@@ -2045,14 +2113,18 @@ impl Qwen4Weights {
                     let full_pdim = full_cfg.ple_emb_dim() as usize;
                     let half_pdim = full_pdim / 2;
                     let c0 = b_rank * half_pdim;
+                    let key_sc = read_nvfp4_scalar_scale(bg, &pfx("ple_key.weight"))?;
+                    let val_sc = read_nvfp4_scalar_scale(bg, &pfx("ple_value.weight"))?;
                     (
-                        QscLinear::upload_submatrix(ctx, bsc, &pfx("ple_key.weight"), 0, full_cfg.hc_dim() as usize, c0, half_pdim, None, b_dn)?,
-                        QscLinear::upload_submatrix(ctx, bsc, &pfx("ple_value.weight"), 0, full_cfg.n_embd as usize, c0, half_pdim, None, b_dn)?,
+                        QscLinear::upload_submatrix(ctx, bsc, &pfx("ple_key.weight"), 0, full_cfg.hc_dim() as usize, c0, half_pdim, key_sc, b_dn)?,
+                        QscLinear::upload_submatrix(ctx, bsc, &pfx("ple_value.weight"), 0, full_cfg.n_embd as usize, c0, half_pdim, val_sc, b_dn)?,
                     )
                 } else {
+                    let key_sc = read_nvfp4_scalar_scale(bg, &pfx("ple_key.weight"))?;
+                    let val_sc = read_nvfp4_scalar_scale(bg, &pfx("ple_value.weight"))?;
                     (
-                        QscLinear::upload_full(ctx, bsc, &pfx("ple_key.weight"), None, b_dn)?,
-                        QscLinear::upload_full(ctx, bsc, &pfx("ple_value.weight"), None, b_dn)?,
+                        QscLinear::upload_full(ctx, bsc, &pfx("ple_key.weight"), key_sc, b_dn)?,
+                        QscLinear::upload_full(ctx, bsc, &pfx("ple_value.weight"), val_sc, b_dn)?,
                     )
                 };
                 let mut norms_cat = gguf_f32(bg, &pfx("ple_norm_key.weight"))?;
@@ -2080,7 +2152,8 @@ impl Qwen4Weights {
                 &pfx("hc_attn_inject.weight"),
                 b_dn,
             )?;
-            let w_hc_attn_up = QscLinear::upload_full(ctx, bsc, &pfx("hc_attn_up.weight"), None, b_dn)?;
+            let hc_attn_up_sc = read_nvfp4_scalar_scale(bg, &pfx("hc_attn_up.weight"))?;
+            let w_hc_attn_up = QscLinear::upload_full(ctx, bsc, &pfx("hc_attn_up.weight"), hc_attn_up_sc, b_dn)?;
 
             let is_recr_blk = full_cfg.is_recr.get(il).copied().unwrap_or(false);
             let mixer = if is_recr_blk {
@@ -2111,7 +2184,10 @@ impl Qwen4Weights {
                         ssm_dt: upload_f32s(ctx, &gguf_f32(bg, &pfx("ssm_dt.bias"))?)?,
                         ssm_a: upload_f32s(ctx, &gguf_f32(bg, &pfx("ssm_a"))?)?,
                         ssm_norm: upload_f32s(ctx, &gguf_f32(bg, &pfx("ssm_norm.weight"))?)?,
-                        w_out: QscLinear::upload_full(ctx, bsc, &pfx("ssm_out.weight"), None, b_dn)?,
+                        w_out: {
+                            let out_sc = read_nvfp4_scalar_scale(bg, &pfx("ssm_out.weight"))?;
+                            QscLinear::upload_full(ctx, bsc, &pfx("ssm_out.weight"), out_sc, b_dn)?
+                        },
                     }
                 } else {
                     let ds = full_cfg.d_state as usize;
@@ -2189,7 +2265,10 @@ impl Qwen4Weights {
                         ssm_dt: upload_f32s(ctx, &dt_local)?,
                         ssm_a: upload_f32s(ctx, &sa_local)?,
                         ssm_norm: upload_f32s(ctx, &gguf_f32(bg, &pfx("ssm_norm.weight"))?)?,
-                        w_out: QscLinear::upload_col_ranges(ctx, bsc, &pfx("ssm_out.weight"), 0, full_cfg.n_embd as usize, &v_col_ranges, None, b_dn)?,
+                        w_out: {
+                            let out_sc = read_nvfp4_scalar_scale(bg, &pfx("ssm_out.weight"))?;
+                            QscLinear::upload_col_ranges(ctx, bsc, &pfx("ssm_out.weight"), 0, full_cfg.n_embd as usize, &v_col_ranges, out_sc, b_dn)?
+                        },
                     }
                 }
             } else {
@@ -2197,29 +2276,38 @@ impl Qwen4Weights {
                 *qsa_idx += 1;
                 let hd = full_cfg.head_dim as usize;
                 let h = full_cfg.n_embd as usize;
+                let k_sc = read_nvfp4_scalar_scale(bg, &pfx("attn_k.weight"))?;
+                let v_sc = read_nvfp4_scalar_scale(bg, &pfx("attn_v.weight"))?;
+                let q_sc = read_nvfp4_scalar_scale(bg, &pfx("attn_q.weight"))?;
+                let o_sc = read_nvfp4_scalar_scale(bg, &pfx("attn_output.weight"))?;
                 let (w_q, w_kv, w_out) = if b_tp == 1 {
                     let k_name = pfx("attn_k.weight");
                     let v_name = pfx("attn_v.weight");
                     let kv_rows = (full_cfg.head_count_kv as usize) * hd;
-                    let w_kv = if let Some(merged) = QscLinear::upload_merged_rows(
-                        ctx,
-                        bsc,
-                        &[(&k_name, 0, kv_rows), (&v_name, 0, kv_rows)],
-                        h,
-                        None,
-                        b_dn,
-                    )? {
+                    let merged = if scales_match(k_sc, v_sc) {
+                        QscLinear::upload_merged_rows(
+                            ctx,
+                            bsc,
+                            &[(&k_name, 0, kv_rows), (&v_name, 0, kv_rows)],
+                            h,
+                            k_sc,
+                            b_dn,
+                        )?
+                    } else {
+                        None
+                    };
+                    let w_kv = if let Some(merged) = merged {
                         QscPair::Merged(merged)
                     } else {
                         QscPair::Split(
-                            QscLinear::upload_full(ctx, bsc, &k_name, None, b_dn)?,
-                            QscLinear::upload_full(ctx, bsc, &v_name, None, b_dn)?,
+                            QscLinear::upload_full(ctx, bsc, &k_name, k_sc, b_dn)?,
+                            QscLinear::upload_full(ctx, bsc, &v_name, v_sc, b_dn)?,
                         )
                     };
                     (
-                        QscLinear::upload_full(ctx, bsc, &pfx("attn_q.weight"), None, b_dn)?,
+                        QscLinear::upload_full(ctx, bsc, &pfx("attn_q.weight"), q_sc, b_dn)?,
                         w_kv,
-                        QscLinear::upload_full(ctx, bsc, &pfx("attn_output.weight"), None, b_dn)?,
+                        QscLinear::upload_full(ctx, bsc, &pfx("attn_output.weight"), o_sc, b_dn)?,
                     )
                 } else {
                     let lnh = b_cfg.head_count as usize;
@@ -2228,25 +2316,30 @@ impl Qwen4Weights {
                     let v_name = pfx("attn_v.weight");
                     let r0 = b_rank * lnkv * hd;
                     let nr = lnkv * hd;
-                    let w_kv = if let Some(merged) = QscLinear::upload_merged_rows(
-                        ctx,
-                        bsc,
-                        &[(&k_name, r0, nr), (&v_name, r0, nr)],
-                        h,
-                        None,
-                        b_dn,
-                    )? {
+                    let merged = if scales_match(k_sc, v_sc) {
+                        QscLinear::upload_merged_rows(
+                            ctx,
+                            bsc,
+                            &[(&k_name, r0, nr), (&v_name, r0, nr)],
+                            h,
+                            k_sc,
+                            b_dn,
+                        )?
+                    } else {
+                        None
+                    };
+                    let w_kv = if let Some(merged) = merged {
                         QscPair::Merged(merged)
                     } else {
                         QscPair::Split(
-                            QscLinear::upload_submatrix(ctx, bsc, &k_name, r0, nr, 0, h, None, b_dn)?,
-                            QscLinear::upload_submatrix(ctx, bsc, &v_name, r0, nr, 0, h, None, b_dn)?,
+                            QscLinear::upload_submatrix(ctx, bsc, &k_name, r0, nr, 0, h, k_sc, b_dn)?,
+                            QscLinear::upload_submatrix(ctx, bsc, &v_name, r0, nr, 0, h, v_sc, b_dn)?,
                         )
                     };
                     (
-                        QscLinear::upload_submatrix(ctx, bsc, &pfx("attn_q.weight"), b_rank * lnh * 2 * hd, lnh * 2 * hd, 0, h, None, b_dn)?,
+                        QscLinear::upload_submatrix(ctx, bsc, &pfx("attn_q.weight"), b_rank * lnh * 2 * hd, lnh * 2 * hd, 0, h, q_sc, b_dn)?,
                         w_kv,
-                        QscLinear::upload_submatrix(ctx, bsc, &pfx("attn_output.weight"), 0, h, b_rank * lnh * hd, lnh * hd, None, b_dn)?,
+                        QscLinear::upload_submatrix(ctx, bsc, &pfx("attn_output.weight"), 0, h, b_rank * lnh * hd, lnh * hd, o_sc, b_dn)?,
                     )
                 };
                 let mut qkn = gguf_f32(bg, &pfx("attn_q_norm.weight"))?;
@@ -2258,8 +2351,14 @@ impl Qwen4Weights {
                     w_q,
                     w_kv,
                     qk_norms: upload_f32s(ctx, &qkn)?,
-                    w_idx_q: QscLinear::upload_full(ctx, bsc, &pfx("indexer.q_proj.weight"), None, b_dn)?,
-                    w_idx_k: QscLinear::upload_full(ctx, bsc, &pfx("indexer.k_proj.weight"), None, b_dn)?,
+                    w_idx_q: {
+                        let iq_sc = read_nvfp4_scalar_scale(bg, &pfx("indexer.q_proj.weight"))?;
+                        QscLinear::upload_full(ctx, bsc, &pfx("indexer.q_proj.weight"), iq_sc, b_dn)?
+                    },
+                    w_idx_k: {
+                        let ik_sc = read_nvfp4_scalar_scale(bg, &pfx("indexer.k_proj.weight"))?;
+                        QscLinear::upload_full(ctx, bsc, &pfx("indexer.k_proj.weight"), ik_sc, b_dn)?
+                    },
                     idx_norms: upload_f32s(ctx, &inorms)?,
                     w_out,
                 }
@@ -2275,8 +2374,10 @@ impl Qwen4Weights {
                 &pfx("hc_ffn_inject.weight"),
                 b_dn,
             )?;
-            let w_hc_ffn_up = QscLinear::upload_full(ctx, bsc, &pfx("hc_ffn_up.weight"), None, b_dn)?;
+            let hc_ffn_up_sc = read_nvfp4_scalar_scale(bg, &pfx("hc_ffn_up.weight"))?;
+            let w_hc_ffn_up = QscLinear::upload_full(ctx, bsc, &pfx("hc_ffn_up.weight"), hc_ffn_up_sc, b_dn)?;
             let rtr_name = pfx("ffn_gate_inp.weight");
+            let rtr_sc = read_nvfp4_scalar_scale(bg, &rtr_name)?;
             let want_rtr_f16 = std::env::var("LUNATIC_ROUTER_FP16").ok().as_deref() != Some("0");
             let w_router = if want_rtr_f16
                 && bsc
@@ -2298,25 +2399,29 @@ impl Qwen4Weights {
                         &[],
                         e.rows as usize,
                         cols,
-                        None,
+                        rtr_sc,
                     )?
                 } else {
-                    QscLinear::upload_full(ctx, bsc, &rtr_name, None, b_dn)?
+                    QscLinear::upload_full(ctx, bsc, &rtr_name, rtr_sc, b_dn)?
                 }
             } else {
-                QscLinear::upload_full(ctx, bsc, &rtr_name, None, b_dn)?
+                QscLinear::upload_full(ctx, bsc, &rtr_name, rtr_sc, b_dn)?
             };
 
+            let n_exp = full_cfg.n_expert as usize;
+            let ge_sc = read_nvfp4_expert_scales(bg, &pfx("ffn_gate_exps.weight"), n_exp)?;
+            let ue_sc = read_nvfp4_expert_scales(bg, &pfx("ffn_up_exps.weight"), n_exp)?;
+            let de_sc = read_nvfp4_expert_scales(bg, &pfx("ffn_down_exps.weight"), n_exp)?;
             let experts = QscMoeExperts::upload_split_gate_up(
                 ctx,
                 bsc,
                 &pfx("ffn_gate_exps.weight"),
                 &pfx("ffn_up_exps.weight"),
-                None,
-                None,
+                ge_sc.as_deref(),
+                ue_sc.as_deref(),
                 &pfx("ffn_down_exps.weight"),
-                None,
-                full_cfg.n_expert as usize,
+                de_sc.as_deref(),
+                n_exp,
                 full_cfg.n_ff_exp as usize,
                 full_cfg.n_embd as usize,
                 b_rank,
@@ -2328,48 +2433,64 @@ impl Qwen4Weights {
             let (w_sh_gu, w_sh_down) = if b_tp == 1 {
                 let g_name = pfx("ffn_gate_shexp.weight");
                 let u_name = pfx("ffn_up_shexp.weight");
+                let g_sc = read_nvfp4_scalar_scale(bg, &g_name)?;
+                let u_sc = read_nvfp4_scalar_scale(bg, &u_name)?;
+                let d_sc = read_nvfp4_scalar_scale(bg, &pfx("ffn_down_shexp.weight"))?;
                 let sh_rows = full_cfg.n_ff_shexp as usize;
                 let h = full_cfg.n_embd as usize;
-                let w_sh_gu = if let Some(merged) = QscLinear::upload_merged_rows(
-                    ctx,
-                    bsc,
-                    &[(&g_name, 0, sh_rows), (&u_name, 0, sh_rows)],
-                    h,
-                    None,
-                    b_dn,
-                )? {
+                let merged = if scales_match(g_sc, u_sc) {
+                    QscLinear::upload_merged_rows(
+                        ctx,
+                        bsc,
+                        &[(&g_name, 0, sh_rows), (&u_name, 0, sh_rows)],
+                        h,
+                        g_sc,
+                        b_dn,
+                    )?
+                } else {
+                    None
+                };
+                let w_sh_gu = if let Some(merged) = merged {
                     QscPair::Merged(merged)
                 } else {
                     QscPair::Split(
-                        QscLinear::upload_full(ctx, bsc, &g_name, None, b_dn)?,
-                        QscLinear::upload_full(ctx, bsc, &u_name, None, b_dn)?,
+                        QscLinear::upload_full(ctx, bsc, &g_name, g_sc, b_dn)?,
+                        QscLinear::upload_full(ctx, bsc, &u_name, u_sc, b_dn)?,
                     )
                 };
-                (w_sh_gu, QscLinear::upload_full(ctx, bsc, &pfx("ffn_down_shexp.weight"), None, b_dn)?)
+                (w_sh_gu, QscLinear::upload_full(ctx, bsc, &pfx("ffn_down_shexp.weight"), d_sc, b_dn)?)
             } else {
                 let lsh = b_cfg.n_ff_shexp as usize;
                 let h = full_cfg.n_embd as usize;
                 let g_name = pfx("ffn_gate_shexp.weight");
                 let u_name = pfx("ffn_up_shexp.weight");
+                let g_sc = read_nvfp4_scalar_scale(bg, &g_name)?;
+                let u_sc = read_nvfp4_scalar_scale(bg, &u_name)?;
+                let d_sc = read_nvfp4_scalar_scale(bg, &pfx("ffn_down_shexp.weight"))?;
                 let r0 = b_rank * lsh;
-                let w_sh_gu = if let Some(merged) = QscLinear::upload_merged_rows(
-                    ctx,
-                    bsc,
-                    &[(&g_name, r0, lsh), (&u_name, r0, lsh)],
-                    h,
-                    None,
-                    b_dn,
-                )? {
+                let merged = if scales_match(g_sc, u_sc) {
+                    QscLinear::upload_merged_rows(
+                        ctx,
+                        bsc,
+                        &[(&g_name, r0, lsh), (&u_name, r0, lsh)],
+                        h,
+                        g_sc,
+                        b_dn,
+                    )?
+                } else {
+                    None
+                };
+                let w_sh_gu = if let Some(merged) = merged {
                     QscPair::Merged(merged)
                 } else {
                     QscPair::Split(
-                        QscLinear::upload_submatrix(ctx, bsc, &g_name, r0, lsh, 0, h, None, b_dn)?,
-                        QscLinear::upload_submatrix(ctx, bsc, &u_name, r0, lsh, 0, h, None, b_dn)?,
+                        QscLinear::upload_submatrix(ctx, bsc, &g_name, r0, lsh, 0, h, g_sc, b_dn)?,
+                        QscLinear::upload_submatrix(ctx, bsc, &u_name, r0, lsh, 0, h, u_sc, b_dn)?,
                     )
                 };
                 (
                     w_sh_gu,
-                    QscLinear::upload_submatrix(ctx, bsc, &pfx("ffn_down_shexp.weight"), 0, h, r0, lsh, None, b_dn)?,
+                    QscLinear::upload_submatrix(ctx, bsc, &pfx("ffn_down_shexp.weight"), 0, h, r0, lsh, d_sc, b_dn)?,
                 )
             };
 
@@ -2401,16 +2522,19 @@ impl Qwen4Weights {
         let vocab = full_cfg.vocab_size as usize;
         let (vocab_offset, local_vocab, head) = if is_last_stage {
             let out_hc_norm = upload_f32s(ctx, &gguf_f32(g, "output_hc_norm.weight")?)?;
-            let w_out_hc_down = QscLinear::upload_full(ctx, sc, "output_hc_down.weight", None, dontneed)?;
-            let w_out_hc_up = QscLinear::upload_full(ctx, sc, "output_hc_up.weight", None, dontneed)?;
+            let ohc_down_sc = read_nvfp4_scalar_scale(g, "output_hc_down.weight")?;
+            let ohc_up_sc = read_nvfp4_scalar_scale(g, "output_hc_up.weight")?;
+            let w_out_hc_down = QscLinear::upload_full(ctx, sc, "output_hc_down.weight", ohc_down_sc, dontneed)?;
+            let w_out_hc_up = QscLinear::upload_full(ctx, sc, "output_hc_up.weight", ohc_up_sc, dontneed)?;
+            let out_sc = read_nvfp4_scalar_scale(g, "output.weight")?;
             let (v_off, v_len, w_output) = if tp_size == 2 && vocab >= 32 {
                 let half_v = (vocab / 2) & !15;
                 let v_off = if tp_rank == 0 { 0 } else { half_v };
                 let v_len = if tp_rank == 0 { half_v } else { vocab - half_v };
-                let wo = QscLinear::upload_submatrix(ctx, sc, "output.weight", v_off, v_len, 0, full_cfg.n_embd as usize, None, dontneed)?;
+                let wo = QscLinear::upload_submatrix(ctx, sc, "output.weight", v_off, v_len, 0, full_cfg.n_embd as usize, out_sc, dontneed)?;
                 (v_off, v_len, wo)
             } else {
-                let wo = QscLinear::upload_full(ctx, sc, "output.weight", None, dontneed)?;
+                let wo = QscLinear::upload_full(ctx, sc, "output.weight", out_sc, dontneed)?;
                 (0, vocab, wo)
             };
             (
@@ -2445,7 +2569,8 @@ impl Qwen4Weights {
                 let pfx = |s: &str| format!("blk.{il}.{s}");
                 let mut eh_norms = gguf_f32(mg, &pfx("nextn.enorm.weight"))?;
                 eh_norms.extend(gguf_f32(mg, &pfx("nextn.hnorm.weight"))?);
-                let w_eh_proj = QscLinear::upload_full(ctx, msc, &pfx("nextn.eh_proj.weight"), None, dontneed)?;
+                let eh_sc = read_nvfp4_scalar_scale(mg, &pfx("nextn.eh_proj.weight"))?;
+                let w_eh_proj = QscLinear::upload_full(ctx, msc, &pfx("nextn.eh_proj.weight"), eh_sc, dontneed)?;
                 let tp_sharded = tp_size == 2 && std::env::var("LUNATIC_TP2_MTP").ok().as_deref() != Some("0");
                 let block = if tp_sharded {
                     load_block(il, mg, msc, &mut gdn_idx, &mut qsa_idx, tp_rank, tp_size, local_cfg, false)?
@@ -2453,8 +2578,10 @@ impl Qwen4Weights {
                     load_block(il, mg, msc, &mut gdn_idx, &mut qsa_idx, 0, 1, full_cfg, false)?
                 };
                 let hc_head_norm = upload_f32s(ctx, &gguf_f32(mg, &pfx("nextn.hc_head_norm.weight"))?)?;
-                let w_hc_head_down = QscLinear::upload_full(ctx, msc, &pfx("nextn.hc_head_down.weight"), None, dontneed)?;
-                let w_hc_head_up = QscLinear::upload_full(ctx, msc, &pfx("nextn.hc_head_up.weight"), None, dontneed)?;
+                let hchd_sc = read_nvfp4_scalar_scale(mg, &pfx("nextn.hc_head_down.weight"))?;
+                let hchd_up_sc = read_nvfp4_scalar_scale(mg, &pfx("nextn.hc_head_up.weight"))?;
+                let w_hc_head_down = QscLinear::upload_full(ctx, msc, &pfx("nextn.hc_head_down.weight"), hchd_sc, dontneed)?;
+                let w_hc_head_up = QscLinear::upload_full(ctx, msc, &pfx("nextn.hc_head_up.weight"), hchd_up_sc, dontneed)?;
                 let mtp_vocab: usize = std::env::var("QWEN4_MTP_VOCAB")
                     .ok()
                     .and_then(|s| s.parse().ok())

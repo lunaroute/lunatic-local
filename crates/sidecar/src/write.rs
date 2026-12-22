@@ -6,8 +6,8 @@ use crate::header::{
     MAGIC, STREAM_CODES, STREAM_PARAMS, SUB_ALIGN, VERSION, VERSION_V2,
 };
 use anyhow::{anyhow, bail, ensure, Result};
-use gguf::Gguf;
-use quant::Canonical;
+use gguf::{Gguf, GgufType};
+use quant::{fp8_e4m3_to_f32, pack_f32_to_q8_0_row, Canonical};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -90,6 +90,70 @@ fn split_tensor_streams(src: &[u8], canonical: Canonical, codes_len: usize, para
     Ok((cbuf, pbuf))
 }
 
+/// Optional F32 companion `<stem>.scale` (`<stem>.weight` -> `<stem>.scale`, else `<name>.scale`).
+fn companion_f32_scale(g: &Gguf, weight_name: &str) -> Result<Option<f32>> {
+    let mut cands = Vec::new();
+    if let Some(stem) = weight_name.strip_suffix(".weight") {
+        cands.push(format!("{stem}.scale"));
+    }
+    cands.push(format!("{weight_name}.scale"));
+    for sname in cands {
+        if g.tensors.iter().any(|t| t.name == sname) {
+            let b = g.tensor_bytes(&sname)?;
+            if b.len() >= 4 {
+                return Ok(Some(f32::from_le_bytes(b[0..4].try_into().unwrap())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Convert an `F8_E4M3` GGUF tensor (`* scale`) into `Canonical::Q8` (or `Bf16` if `cols % 32 != 0`)
+/// split `(codes, params)` streams.
+fn convert_f8e4m3_streams(
+    g: &Gguf,
+    name: &str,
+    canonical: Canonical,
+    cols: usize,
+    rows: usize,
+    scale: f32,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let raw = g.tensor_bytes(name)?;
+    let n = cols * rows;
+    ensure!(raw.len() >= n, "{name}: F8_E4M3 tensor truncated ({} < {n})", raw.len());
+    match canonical {
+        Canonical::Q8 => {
+            let mut cbuf = Vec::with_capacity(n);
+            let mut pbuf = Vec::with_capacity((n / 32) * 2);
+            let mut row_f = vec![0.0f32; cols];
+            let mut row_q = vec![0u8; (cols / 32) * 34];
+            for r in 0..rows {
+                let src = &raw[r * cols..(r + 1) * cols];
+                for (o, &b) in row_f.iter_mut().zip(src) {
+                    *o = fp8_e4m3_to_f32(b) * scale;
+                }
+                pack_f32_to_q8_0_row(&row_f, &mut row_q);
+                for blk in row_q.chunks_exact(34) {
+                    pbuf.extend_from_slice(&blk[0..2]);
+                    cbuf.extend_from_slice(&blk[2..34]);
+                }
+            }
+            Ok((cbuf, pbuf))
+        }
+        Canonical::Bf16 => {
+            let mut cbuf = Vec::with_capacity(n * 2);
+            for &b in &raw[..n] {
+                let bits = fp8_e4m3_to_f32(b) * scale;
+                let u = bits.to_bits();
+                let bf = ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) as u16;
+                cbuf.extend_from_slice(&bf.to_le_bytes());
+            }
+            Ok((cbuf, Vec::new()))
+        }
+        other => bail!("{name}: unexpected F8_E4M3 target canonical {}", other.name()),
+    }
+}
+
 fn parse_moe_exp_tensor(name: &str) -> Option<(u32, &'static str)> {
     let rest = name.strip_prefix("blk.")?;
     let (il_str, tail) = rest.split_once('.')?;
@@ -108,6 +172,7 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
     let mut entries: Vec<Entry> = Vec::with_capacity(g.tensors.len());
     let mut last_key: Option<String> = None;
     let is_qwen4 = g.meta.get_str("general.architecture") == Some("qwen4exp");
+    let mut f8_scales: HashMap<String, f32> = HashMap::new();
     for t in &g.tensors {
         if is_qwen4 && t.name.starts_with("per_layer_token_embd.") {
             continue;
@@ -119,14 +184,24 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
                 t.ty_raw
             )
         })?;
-        let canonical = Canonical::from_ggml(ty).ok_or_else(|| {
-            anyhow!(
-                "tensor {} uses ggml type {} (id {}), which this build cannot decode",
-                t.name,
-                ty.name(),
-                t.ty_raw
-            )
-        })?;
+        let canonical = if ty == GgufType::F8E4m3 {
+            let scale = companion_f32_scale(g, &t.name)?.unwrap_or(1.0);
+            f8_scales.insert(t.name.clone(), scale);
+            if t.dims.first().copied().unwrap_or(0) % 32 == 0 {
+                Canonical::Q8
+            } else {
+                Canonical::Bf16
+            }
+        } else {
+            Canonical::from_ggml(ty).ok_or_else(|| {
+                anyhow!(
+                    "tensor {} uses ggml type {} (id {}), which this build cannot decode",
+                    t.name,
+                    ty.name(),
+                    t.ty_raw
+                )
+            })?
+        };
         let key = group_key(&t.name);
         let mut e = Entry::new(t.name.clone(), canonical, t.dims.clone());
         e.starts_group = last_key.as_deref() != Some(key.as_str());
@@ -204,10 +279,20 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
         let hb = hdr.to_bytes();
         f.write_all_at(&hb, 0)?;
         for e in &hdr.tensors {
-            let src = g.tensor_bytes(&e.name)?;
-            let (cbuf, pbuf) =
-                split_tensor_streams(src, e.canonical, e.codes_len as usize, e.params_len as usize)
+            let (cbuf, pbuf) = if let Some(&scale) = f8_scales.get(&e.name) {
+                let cols = e.dims.first().copied().unwrap_or(0) as usize;
+                let rows = (e.dims.iter().product::<u64>() as usize) / cols.max(1);
+                let (cbuf, pbuf) = convert_f8e4m3_streams(g, &e.name, e.canonical, cols, rows, scale)
                     .map_err(|err| anyhow!("{}: {err}", e.name))?;
+                if cbuf.len() != e.codes_len as usize || pbuf.len() != e.params_len as usize {
+                    bail!("{}: F8_E4M3 conversion size mismatch", e.name);
+                }
+                (cbuf, pbuf)
+            } else {
+                let src = g.tensor_bytes(&e.name)?;
+                split_tensor_streams(src, e.canonical, e.codes_len as usize, e.params_len as usize)
+                    .map_err(|err| anyhow!("{}: {err}", e.name))?
+            };
             f.write_all_at(&cbuf, e.codes_off)?;
             if !pbuf.is_empty() {
                 f.write_all_at(&pbuf, e.params_off)?;

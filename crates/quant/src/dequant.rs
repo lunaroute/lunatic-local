@@ -56,6 +56,37 @@ pub fn ue4m3_to_fp32_half(x: u8) -> f32 {
     }
 }
 
+/// Decode one OCP FP8 `E4M3FN` byte (`S1.E4.M3`, bias 7); `0x7F`/`0xFF` NaN encodings map to `0.0`.
+pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let exp = (b >> 3) & 0xF;
+    let man = b & 0x7;
+    if exp == 0xF && man == 7 {
+        return 0.0;
+    }
+    let mag = if exp == 0 {
+        (man as f32) * (1.0 / 512.0)
+    } else {
+        f32::from_bits(((exp as u32 + 120) << 23) | ((man as u32) << 20))
+    };
+    if b & 0x80 != 0 { -mag } else { mag }
+}
+
+/// Pack one contiguous `f32` row (`len % 32 == 0`) into on-disk `Q8_0` blocks (`34` bytes per 32 values).
+pub fn pack_f32_to_q8_0_row(row: &[f32], dst: &mut [u8]) {
+    assert_eq!(row.len() % 32, 0, "Q8_0 row length must be a multiple of 32");
+    assert_eq!(dst.len(), row.len() / 32 * 34, "Q8_0 row buffer size mismatch");
+    for (blk, out) in row.chunks_exact(32).zip(dst.chunks_exact_mut(34)) {
+        let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let d_f16 = f16::from_f32(amax / 127.0);
+        let d = d_f16.to_f32();
+        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out[0..2].copy_from_slice(&d_f16.to_bits().to_le_bytes());
+        for (j, &v) in blk.iter().enumerate() {
+            out[2 + j] = ((v * inv).round().clamp(-127.0, 127.0) as i8) as u8;
+        }
+    }
+}
+
 pub fn dequant_block(c: Canonical, src: &[u8], y: &mut [f32]) {
     use Canonical::*;
     match c {
@@ -640,4 +671,33 @@ pub fn gemv_ref(
         *o = acc;
     }
     out
+}
+
+#[cfg(test)]
+mod fp8_e4m3_tests {
+    use super::*;
+
+    #[test]
+    fn fp8_e4m3_decodes_ocp_e4m3fn_values() {
+        assert_eq!(fp8_e4m3_to_f32(0x00), 0.0);
+        assert_eq!(fp8_e4m3_to_f32(0x80), 0.0);
+        assert_eq!(fp8_e4m3_to_f32(0x38), 1.0); // exp 7, mantissa 0
+        assert_eq!(fp8_e4m3_to_f32(0xB8), -1.0);
+        assert_eq!(fp8_e4m3_to_f32(0x08), 1.0 / 64.0); // exp 1, mantissa 0
+        assert_eq!(fp8_e4m3_to_f32(0x01), 1.0 / 512.0); // smallest subnormal
+        assert_eq!(fp8_e4m3_to_f32(0x7E), 448.0); // max finite
+        assert_eq!(fp8_e4m3_to_f32(0x7F), 0.0); // NaN encoding
+        assert_eq!(fp8_e4m3_to_f32(0xFF), 0.0);
+    }
+
+    #[test]
+    fn pack_f32_to_q8_0_row_round_trips_through_decoder() {
+        let row: Vec<f32> = (0..64).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+        let mut dst = vec![0u8; 2 * 34];
+        pack_f32_to_q8_0_row(&row, &mut dst);
+        let mut out = vec![0.0f32; 64];
+        dequant_row(Canonical::Q8, &dst, &mut out);
+        let max_err = row.iter().zip(&out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 0.01, "Q8_0 pack/dequant error too large: {max_err}");
+    }
 }

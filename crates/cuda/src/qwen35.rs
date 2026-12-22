@@ -16,7 +16,7 @@ use crate::runtime::{
 use crate::tp::{Tp2Comm, TpBulkMode, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::upload_f32s;
 use anyhow::{bail, ensure, Context as _, Result};
-use gguf::Gguf;
+use gguf::{Gguf, GgufType};
 use half::bf16;
 use model::qwen35::{Qwen35Config, Qwen35Ffn};
 use quant::{dequant_row, Canonical};
@@ -214,6 +214,57 @@ impl Qwen35CudaConfig {
     }
 }
 
+/// Raw F32 values of the companion `<stem>.scale` tensor when the source GGUF tensor is `NVFP4`.
+fn read_nvfp4_companion_scales(g: &Gguf, weight_name: &str) -> Result<Option<Vec<f32>>> {
+    let t = g
+        .tensors
+        .iter()
+        .find(|t| t.name == weight_name)
+        .with_context(|| format!("missing GGUF tensor {weight_name}"))?;
+    if t.ty != Some(GgufType::Nvfp4) {
+        return Ok(None);
+    }
+    let mut sname = weight_name.strip_suffix(".weight").map(|s| format!("{s}.scale"));
+    if !sname.as_deref().is_some_and(|s| g.tensors.iter().any(|t| t.name == s)) {
+        let alt = format!("{weight_name}.scale");
+        sname = g.tensors.iter().any(|t| t.name == alt).then_some(alt);
+    }
+    let Some(sname) = sname else { return Ok(None) };
+    let b = g.tensor_bytes(&sname)?;
+    let n = b.len() / 4;
+    Ok(Some(
+        (0..n)
+            .map(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
+            .collect(),
+    ))
+}
+
+/// Scalar F32 companion `<stem>.scale` for an `NVFP4` GGUF weight (`None` when the tensor is not `NVFP4`).
+pub fn read_nvfp4_scalar_scale(g: &Gguf, weight_name: &str) -> Result<Option<f32>> {
+    Ok(read_nvfp4_companion_scales(g, weight_name)?.and_then(|v| v.first().copied()))
+}
+
+/// Per-expert `[n_expert]` F32 companion `<stem>.scale` for an `NVFP4` GGUF 3D expert weight.
+pub fn read_nvfp4_expert_scales(g: &Gguf, weight_name: &str, n_expert: usize) -> Result<Option<Vec<f32>>> {
+    Ok(read_nvfp4_companion_scales(g, weight_name)?.map(|mut v| {
+        if v.len() == 1 {
+            v.resize(n_expert, v[0]);
+        } else {
+            v.resize(n_expert, 1.0);
+        }
+        v
+    }))
+}
+
+/// Two scalar `.scale` values can share one merged row buffer only when both are absent or equal.
+fn scales_match(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-12,
+        _ => false,
+    }
+}
+
 fn gguf_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing GGUF tensor {name}"))?;
     let ne: usize = t.dims.iter().product::<u64>() as usize;
@@ -233,6 +284,7 @@ fn gguf_2d_bf16(g: &Gguf, name: &str) -> Result<Vec<u8>> {
     let bb = canon.block_bytes() as usize;
     let src_rb = (cols / be) * bb;
     let raw = g.tensor_bytes(name)?;
+    let scale = read_nvfp4_scalar_scale(g, name)?.unwrap_or(1.0);
     let mut out = vec![0u8; rows * cols * 2];
     let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(1, 16);
     let chunk_r = rows.div_ceil(n_thr).max(1);
@@ -253,7 +305,7 @@ fn gguf_2d_bf16(g: &Gguf, name: &str) -> Result<Vec<u8>> {
                     dequant_row(canon, &src_chunk[r * src_rb..(r + 1) * src_rb], &mut frow);
                     let dst_r = &mut dst_chunk[r * cols * 2..(r + 1) * cols * 2];
                     for (c, &v) in frow.iter().enumerate() {
-                        let b = bf16::from_f32(v).to_bits().to_le_bytes();
+                        let b = bf16::from_f32(v * scale).to_bits().to_le_bytes();
                         dst_r[c * 2] = b[0];
                         dst_r[c * 2 + 1] = b[1];
                     }
@@ -309,6 +361,51 @@ enum DevQ35Attn {
     },
 }
 
+impl DevQ35Gu {
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        match self {
+            DevQ35Gu::Fused(w) => {
+                w.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+            DevQ35Gu::Split { w_gate, w_up } => {
+                w_gate.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DevQ35GdnQkvz {
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        match self {
+            DevQ35GdnQkvz::Fused(w) => {
+                w.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+            DevQ35GdnQkvz::Split { w_qkv, w_gate } => {
+                w_qkv.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_gate.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DevQ35GdnBa {
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        match self {
+            DevQ35GdnBa::Fused(w) => {
+                w.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+            DevQ35GdnBa::Split { w_beta, w_alpha } => {
+                w_beta.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                w_alpha.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct DevQ35Routed {
     router: QscLinear,
     shared_gate: DeviceBuffer,
@@ -340,7 +437,8 @@ impl DevQ35Routed {
             Ok(name)
         };
         let router_name = tensor("ffn_gate_inp.weight", &[h, ne])?;
-        let router = QscLinear::upload_full(ctx, sc, &router_name, None, dontneed)?;
+        let router_sc = read_nvfp4_scalar_scale(g, &router_name)?;
+        let router = QscLinear::upload_full(ctx, sc, &router_name, router_sc, dontneed)?;
         let gate = gguf_f32(g, &pfx("ffn_gate_inp_shexp.weight"))?;
         ensure!(gate.len() == h, "expected {h} elements in {}", pfx("ffn_gate_inp_shexp.weight"));
         let shared_gate = upload_f32s(ctx, &gate)?;
@@ -348,14 +446,31 @@ impl DevQ35Routed {
         tensor("ffn_up_shexp.weight", &[h, sh])?;
         tensor("ffn_down_shexp.weight", &[sh, h])?;
         let down = tensor("ffn_down_exps.weight", &[inter, h, ne])?;
+        let down_sc = read_nvfp4_expert_scales(g, &down, ne)?;
         let experts = if route.fused_gate_up {
             let gu = tensor("ffn_gate_up_exps.weight", &[h, 2 * inter, ne])?;
-            QscMoeExperts::upload(ctx, sc, &gu, None, &down, None, ne, inter, h, rank, size, dontneed)?
+            let gu_sc = read_nvfp4_expert_scales(g, &gu, ne)?;
+            QscMoeExperts::upload(ctx, sc, &gu, gu_sc.as_deref(), &down, down_sc.as_deref(), ne, inter, h, rank, size, dontneed)?
         } else {
             let gate = tensor("ffn_gate_exps.weight", &[h, inter, ne])?;
             let up = tensor("ffn_up_exps.weight", &[h, inter, ne])?;
+            let gate_sc = read_nvfp4_expert_scales(g, &gate, ne)?;
+            let up_sc = read_nvfp4_expert_scales(g, &up, ne)?;
             QscMoeExperts::upload_split_gate_up(
-                ctx, sc, &gate, &up, None, None, &down, None, ne, inter, h, rank, size, dontneed,
+                ctx,
+                sc,
+                &gate,
+                &up,
+                gate_sc.as_deref(),
+                up_sc.as_deref(),
+                &down,
+                down_sc.as_deref(),
+                ne,
+                inter,
+                h,
+                rank,
+                size,
+                dontneed,
             )?
         };
         Ok(Self { router, shared_gate, experts })
@@ -396,35 +511,85 @@ struct Qwen35Weights {
     local_vocab: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload_gu(
     ctx: &Context,
     sc: &Sidecar,
     g_name: &str,
     u_name: &str,
+    g_sc: Option<f32>,
+    u_sc: Option<f32>,
     h: usize,
     lff: usize,
     tp_rank: usize,
     tp_size: usize,
     dontneed: bool,
 ) -> Result<DevQ35Gu> {
-    let parts = [(g_name, tp_rank * lff, lff), (u_name, tp_rank * lff, lff)];
-    if let Some(fused) = QscLinear::upload_merged_rows(ctx, sc, &parts, h, None, dontneed)? {
-        return Ok(DevQ35Gu::Fused(fused));
+    if scales_match(g_sc, u_sc) {
+        let parts = [(g_name, tp_rank * lff, lff), (u_name, tp_rank * lff, lff)];
+        if let Some(fused) = QscLinear::upload_merged_rows(ctx, sc, &parts, h, g_sc, dontneed)? {
+            return Ok(DevQ35Gu::Fused(fused));
+        }
     }
     if tp_size == 1 {
         Ok(DevQ35Gu::Split {
-            w_gate: QscLinear::upload_full(ctx, sc, g_name, None, dontneed)?,
-            w_up: QscLinear::upload_full(ctx, sc, u_name, None, dontneed)?,
+            w_gate: QscLinear::upload_full(ctx, sc, g_name, g_sc, dontneed)?,
+            w_up: QscLinear::upload_full(ctx, sc, u_name, u_sc, dontneed)?,
         })
     } else {
         Ok(DevQ35Gu::Split {
-            w_gate: QscLinear::upload_submatrix(ctx, sc, g_name, tp_rank * lff, lff, 0, h, None, dontneed)?,
-            w_up: QscLinear::upload_submatrix(ctx, sc, u_name, tp_rank * lff, lff, 0, h, None, dontneed)?,
+            w_gate: QscLinear::upload_submatrix(ctx, sc, g_name, tp_rank * lff, lff, 0, h, g_sc, dontneed)?,
+            w_up: QscLinear::upload_submatrix(ctx, sc, u_name, tp_rank * lff, lff, 0, h, u_sc, dontneed)?,
         })
     }
 }
 
+impl DevQ35Routed {
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        self.router.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        Ok(())
+    }
+}
+
 impl Qwen35Weights {
+    /// Repack every eligible `Canonical::Nvfp4` projection in-place into Blackwell `16x64` MMA tiles.
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        if !kernels.sm.has_nvfp4_hw() {
+            return Ok(());
+        }
+        for l in &mut self.layers {
+            match &mut l.attn {
+                DevQ35Attn::Gdn { w_qkvz, w_ba, w_ssm_out, .. } => {
+                    w_qkvz.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_ba.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_ssm_out.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                }
+                DevQ35Attn::FullAttn { w_q, w_k, w_v, w_o, .. } => {
+                    w_q.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_k.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_v.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_o.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                }
+            }
+            l.w_gu.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            l.w_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            if let Some(r) = &mut l.routed {
+                r.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
+        }
+        self.w_output.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        if let Some(m) = &mut self.mtp {
+            m.w_eh_proj.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            m.w_q.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            m.w_k.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            m.w_v.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            m.w_o.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            m.w_gu.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            m.w_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load(
         ctx: &Context,
@@ -462,6 +627,7 @@ impl Qwen35Weights {
         let lff = local_cfg.n_ff as usize;
         let ds = full_cfg.d_state as usize;
         let kd = full_cfg.key_dim();
+        let vd = full_cfg.value_dim();
         let lkd = local_cfg.key_dim();
         let v_head_ranges = full_cfg.gdn_v_head_ranges(tp_rank, tp_size);
         let v_dim_ranges: Vec<(usize, usize)> = v_head_ranges.iter().map(|&(h0, n)| (h0 * ds, n * ds)).collect();
@@ -486,44 +652,90 @@ impl Qwen35Weights {
                 gdn_idx += 1;
                 let qkv_name = pfx("attn_qkv.weight");
                 let gate_name = pfx("attn_gate.weight");
+                let qkv_gate_fused = pfx("attn_qkv_gate.weight");
                 let beta_name = pfx("ssm_beta.weight");
                 let alpha_name = pfx("ssm_alpha.weight");
+                let beta_alpha_fused = pfx("ssm_beta_alpha.weight");
                 let out_name = pfx("ssm_out.weight");
 
-                let qkv_parts: [(&str, &[(usize, usize)]); 2] = [(&qkv_name, &qkv_dim_ranges), (&gate_name, &v_dim_ranges)];
-                let w_qkvz = if let Some(fused) = QscLinear::upload_merged_row_ranges(ctx, sc, &qkv_parts, h, None, dontneed)? {
-                    DevQ35GdnQkvz::Fused(fused)
-                } else if tp_size == 1 {
-                    DevQ35GdnQkvz::Split {
-                        w_qkv: QscLinear::upload_full(ctx, sc, &qkv_name, None, dontneed)?,
-                        w_gate: QscLinear::upload_full(ctx, sc, &gate_name, None, dontneed)?,
+                let w_qkvz = if sc.tensor(&qkv_gate_fused).is_some() {
+                    let fused_sc = read_nvfp4_scalar_scale(g, &qkv_gate_fused)?;
+                    if tp_size == 1 {
+                        DevQ35GdnQkvz::Fused(QscLinear::upload_full(ctx, sc, &qkv_gate_fused, fused_sc, dontneed)?)
+                    } else {
+                        let mut ranges = qkv_dim_ranges.clone();
+                        ranges.extend(v_dim_ranges.iter().map(|&(v0, vn)| (2 * kd + vd + v0, vn)));
+                        DevQ35GdnQkvz::Fused(QscLinear::upload_row_ranges(
+                            ctx, sc, &qkv_gate_fused, &ranges, 0, h, fused_sc, dontneed,
+                        )?)
                     }
                 } else {
-                    DevQ35GdnQkvz::Split {
-                        w_qkv: QscLinear::upload_row_ranges(ctx, sc, &qkv_name, &qkv_dim_ranges, 0, h, None, dontneed)?,
-                        w_gate: QscLinear::upload_row_ranges(ctx, sc, &gate_name, &v_dim_ranges, 0, h, None, dontneed)?,
+                    let qkv_sc = read_nvfp4_scalar_scale(g, &qkv_name)?;
+                    let gate_sc = read_nvfp4_scalar_scale(g, &gate_name)?;
+                    let merged = if scales_match(qkv_sc, gate_sc) {
+                        let qkv_parts: [(&str, &[(usize, usize)]); 2] =
+                            [(&qkv_name, &qkv_dim_ranges), (&gate_name, &v_dim_ranges)];
+                        QscLinear::upload_merged_row_ranges(ctx, sc, &qkv_parts, h, qkv_sc, dontneed)?
+                    } else {
+                        None
+                    };
+                    if let Some(fused) = merged {
+                        DevQ35GdnQkvz::Fused(fused)
+                    } else if tp_size == 1 {
+                        DevQ35GdnQkvz::Split {
+                            w_qkv: QscLinear::upload_full(ctx, sc, &qkv_name, qkv_sc, dontneed)?,
+                            w_gate: QscLinear::upload_full(ctx, sc, &gate_name, gate_sc, dontneed)?,
+                        }
+                    } else {
+                        DevQ35GdnQkvz::Split {
+                            w_qkv: QscLinear::upload_row_ranges(ctx, sc, &qkv_name, &qkv_dim_ranges, 0, h, qkv_sc, dontneed)?,
+                            w_gate: QscLinear::upload_row_ranges(ctx, sc, &gate_name, &v_dim_ranges, 0, h, gate_sc, dontneed)?,
+                        }
                     }
                 };
 
-                let ba_parts: [(&str, &[(usize, usize)]); 2] = [(&beta_name, &v_head_ranges), (&alpha_name, &v_head_ranges)];
-                let w_ba = if let Some(fused) = QscLinear::upload_merged_row_ranges(ctx, sc, &ba_parts, h, None, dontneed)? {
-                    DevQ35GdnBa::Fused(fused)
-                } else if tp_size == 1 {
-                    DevQ35GdnBa::Split {
-                        w_beta: QscLinear::upload_full(ctx, sc, &beta_name, None, dontneed)?,
-                        w_alpha: QscLinear::upload_full(ctx, sc, &alpha_name, None, dontneed)?,
+                let w_ba = if sc.tensor(&beta_alpha_fused).is_some() {
+                    let fused_sc = read_nvfp4_scalar_scale(g, &beta_alpha_fused)?;
+                    if tp_size == 1 {
+                        DevQ35GdnBa::Fused(QscLinear::upload_full(ctx, sc, &beta_alpha_fused, fused_sc, dontneed)?)
+                    } else {
+                        let nv_full = full_cfg.dt_rank as usize;
+                        let mut ranges = v_head_ranges.clone();
+                        ranges.extend(v_head_ranges.iter().map(|&(h0, n)| (nv_full + h0, n)));
+                        DevQ35GdnBa::Fused(QscLinear::upload_row_ranges(
+                            ctx, sc, &beta_alpha_fused, &ranges, 0, h, fused_sc, dontneed,
+                        )?)
                     }
                 } else {
-                    DevQ35GdnBa::Split {
-                        w_beta: QscLinear::upload_row_ranges(ctx, sc, &beta_name, &v_head_ranges, 0, h, None, dontneed)?,
-                        w_alpha: QscLinear::upload_row_ranges(ctx, sc, &alpha_name, &v_head_ranges, 0, h, None, dontneed)?,
+                    let beta_sc = read_nvfp4_scalar_scale(g, &beta_name)?;
+                    let alpha_sc = read_nvfp4_scalar_scale(g, &alpha_name)?;
+                    let merged = if scales_match(beta_sc, alpha_sc) {
+                        let ba_parts: [(&str, &[(usize, usize)]); 2] =
+                            [(&beta_name, &v_head_ranges), (&alpha_name, &v_head_ranges)];
+                        QscLinear::upload_merged_row_ranges(ctx, sc, &ba_parts, h, beta_sc, dontneed)?
+                    } else {
+                        None
+                    };
+                    if let Some(fused) = merged {
+                        DevQ35GdnBa::Fused(fused)
+                    } else if tp_size == 1 {
+                        DevQ35GdnBa::Split {
+                            w_beta: QscLinear::upload_full(ctx, sc, &beta_name, beta_sc, dontneed)?,
+                            w_alpha: QscLinear::upload_full(ctx, sc, &alpha_name, alpha_sc, dontneed)?,
+                        }
+                    } else {
+                        DevQ35GdnBa::Split {
+                            w_beta: QscLinear::upload_row_ranges(ctx, sc, &beta_name, &v_head_ranges, 0, h, beta_sc, dontneed)?,
+                            w_alpha: QscLinear::upload_row_ranges(ctx, sc, &alpha_name, &v_head_ranges, 0, h, alpha_sc, dontneed)?,
+                        }
                     }
                 };
 
+                let out_sc = read_nvfp4_scalar_scale(g, &out_name)?;
                 let w_ssm_out = if tp_size == 1 {
-                    QscLinear::upload_full(ctx, sc, &out_name, None, dontneed)?
+                    QscLinear::upload_full(ctx, sc, &out_name, out_sc, dontneed)?
                 } else {
-                    QscLinear::upload_col_ranges(ctx, sc, &out_name, 0, h, &v_dim_ranges, None, dontneed)?
+                    QscLinear::upload_col_ranges(ctx, sc, &out_name, 0, h, &v_dim_ranges, out_sc, dontneed)?
                 };
                 let conv_full = gguf_f32(g, &pfx("ssm_conv1d.weight"))?;
                 let conv_w = upload_f32s(ctx, &slice_f32_ranges(&conv_full, full_cfg.conv_kernel as usize, &qkv_dim_ranges))?;
@@ -545,19 +757,27 @@ impl Qwen35Weights {
             } else {
                 let ai = attn_idx;
                 attn_idx += 1;
+                let q_name = pfx("attn_q.weight");
+                let k_name = pfx("attn_k.weight");
+                let v_name = pfx("attn_v.weight");
+                let o_name = pfx("attn_output.weight");
+                let q_sc = read_nvfp4_scalar_scale(g, &q_name)?;
+                let k_sc = read_nvfp4_scalar_scale(g, &k_name)?;
+                let v_sc = read_nvfp4_scalar_scale(g, &v_name)?;
+                let o_sc = read_nvfp4_scalar_scale(g, &o_name)?;
                 let (w_q, w_k, w_v, w_o) = if tp_size == 1 {
                     (
-                        QscLinear::upload_full(ctx, sc, &pfx("attn_q.weight"), None, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &pfx("attn_k.weight"), None, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &pfx("attn_v.weight"), None, dontneed)?,
-                        QscLinear::upload_full(ctx, sc, &pfx("attn_output.weight"), None, dontneed)?,
+                        QscLinear::upload_full(ctx, sc, &q_name, q_sc, dontneed)?,
+                        QscLinear::upload_full(ctx, sc, &k_name, k_sc, dontneed)?,
+                        QscLinear::upload_full(ctx, sc, &v_name, v_sc, dontneed)?,
+                        QscLinear::upload_full(ctx, sc, &o_name, o_sc, dontneed)?,
                     )
                 } else {
                     (
-                        QscLinear::upload_submatrix(ctx, sc, &pfx("attn_q.weight"), tp_rank * lnh * 2 * hd, lnh * 2 * hd, 0, h, None, dontneed)?,
-                        QscLinear::upload_submatrix(ctx, sc, &pfx("attn_k.weight"), tp_rank * lnkv * hd, lnkv * hd, 0, h, None, dontneed)?,
-                        QscLinear::upload_submatrix(ctx, sc, &pfx("attn_v.weight"), tp_rank * lnkv * hd, lnkv * hd, 0, h, None, dontneed)?,
-                        QscLinear::upload_submatrix(ctx, sc, &pfx("attn_output.weight"), 0, h, tp_rank * lnh * hd, lnh * hd, None, dontneed)?,
+                        QscLinear::upload_submatrix(ctx, sc, &q_name, tp_rank * lnh * 2 * hd, lnh * 2 * hd, 0, h, q_sc, dontneed)?,
+                        QscLinear::upload_submatrix(ctx, sc, &k_name, tp_rank * lnkv * hd, lnkv * hd, 0, h, k_sc, dontneed)?,
+                        QscLinear::upload_submatrix(ctx, sc, &v_name, tp_rank * lnkv * hd, lnkv * hd, 0, h, v_sc, dontneed)?,
+                        QscLinear::upload_submatrix(ctx, sc, &o_name, 0, h, tp_rank * lnh * hd, lnh * hd, o_sc, dontneed)?,
                     )
                 };
                 let mut qkn = gguf_f32(g, &pfx("attn_q_norm.weight"))?;
@@ -581,11 +801,17 @@ impl Qwen35Weights {
                 .transpose()?;
             let suffix = if routed.is_some() { "_shexp" } else { "" };
             let ffn_name = |part: &str| pfx(&format!("ffn_{part}{suffix}.weight"));
+            let gate_name = ffn_name("gate");
+            let up_name = ffn_name("up");
+            let gate_sc = read_nvfp4_scalar_scale(g, &gate_name)?;
+            let up_sc = read_nvfp4_scalar_scale(g, &up_name)?;
             let w_gu = upload_gu(
                 ctx,
                 sc,
-                &ffn_name("gate"),
-                &ffn_name("up"),
+                &gate_name,
+                &up_name,
+                gate_sc,
+                up_sc,
                 h,
                 lff,
                 tp_rank,
@@ -593,10 +819,11 @@ impl Qwen35Weights {
                 dontneed,
             )?;
             let down = ffn_name("down");
+            let down_sc = read_nvfp4_scalar_scale(g, &down)?;
             let w_down = if tp_size == 1 {
-                QscLinear::upload_full(ctx, sc, &down, None, dontneed)?
+                QscLinear::upload_full(ctx, sc, &down, down_sc, dontneed)?
             } else {
-                QscLinear::upload_submatrix(ctx, sc, &down, 0, h, tp_rank * lff, lff, None, dontneed)?
+                QscLinear::upload_submatrix(ctx, sc, &down, 0, h, tp_rank * lff, lff, down_sc, dontneed)?
             };
 
             layers.push(DevQ35Layer {
@@ -612,14 +839,15 @@ impl Qwen35Weights {
         let out_norm = upload_f32s(ctx, &gguf_f32(g, "output_norm.weight")?)?;
         let vocab = full_cfg.vocab_size as usize;
         let head = full_cfg.output_weight;
+        let head_sc = read_nvfp4_scalar_scale(g, head)?;
         let (vocab_offset, local_vocab, w_output) = if tp_size == 2 && vocab >= 32 {
             let half_v = (vocab / 2) & !15;
             let v_off = if tp_rank == 0 { 0 } else { half_v };
             let v_len = if tp_rank == 0 { half_v } else { vocab - half_v };
-            let wo = QscLinear::upload_submatrix(ctx, sc, head, v_off, v_len, 0, h, None, dontneed)?;
+            let wo = QscLinear::upload_submatrix(ctx, sc, head, v_off, v_len, 0, h, head_sc, dontneed)?;
             (v_off, v_len, wo)
         } else {
-            let wo = QscLinear::upload_full(ctx, sc, head, None, dontneed)?;
+            let wo = QscLinear::upload_full(ctx, sc, head, head_sc, dontneed)?;
             (0, vocab, wo)
         };
 
@@ -629,42 +857,60 @@ impl Qwen35Weights {
             let mut eh_n = gguf_f32(g, &pfx("nextn.enorm.weight"))?;
             eh_n.extend(gguf_f32(g, &pfx("nextn.hnorm.weight"))?);
             let enorm_hnorm = upload_f32s(ctx, &eh_n)?;
-            let w_eh_proj = QscLinear::upload_full(ctx, sc, &pfx("nextn.eh_proj.weight"), None, dontneed)?;
+            let eh_name = pfx("nextn.eh_proj.weight");
+            let eh_sc = read_nvfp4_scalar_scale(g, &eh_name)?;
+            let w_eh_proj = QscLinear::upload_full(ctx, sc, &eh_name, eh_sc, dontneed)?;
             let attn_norm = upload_f32s(ctx, &gguf_f32(g, &pfx("attn_norm.weight"))?)?;
+            let q_name = pfx("attn_q.weight");
+            let k_name = pfx("attn_k.weight");
+            let v_name = pfx("attn_v.weight");
+            let o_name = pfx("attn_output.weight");
+            let q_sc = read_nvfp4_scalar_scale(g, &q_name)?;
+            let k_sc = read_nvfp4_scalar_scale(g, &k_name)?;
+            let v_sc = read_nvfp4_scalar_scale(g, &v_name)?;
+            let o_sc = read_nvfp4_scalar_scale(g, &o_name)?;
             let (w_q, w_k, w_v, w_o) = if tp_size == 1 {
                 (
-                    QscLinear::upload_full(ctx, sc, &pfx("attn_q.weight"), None, dontneed)?,
-                    QscLinear::upload_full(ctx, sc, &pfx("attn_k.weight"), None, dontneed)?,
-                    QscLinear::upload_full(ctx, sc, &pfx("attn_v.weight"), None, dontneed)?,
-                    QscLinear::upload_full(ctx, sc, &pfx("attn_output.weight"), None, dontneed)?,
+                    QscLinear::upload_full(ctx, sc, &q_name, q_sc, dontneed)?,
+                    QscLinear::upload_full(ctx, sc, &k_name, k_sc, dontneed)?,
+                    QscLinear::upload_full(ctx, sc, &v_name, v_sc, dontneed)?,
+                    QscLinear::upload_full(ctx, sc, &o_name, o_sc, dontneed)?,
                 )
             } else {
                 (
-                    QscLinear::upload_submatrix(ctx, sc, &pfx("attn_q.weight"), tp_rank * lnh * 2 * hd, lnh * 2 * hd, 0, h, None, dontneed)?,
-                    QscLinear::upload_submatrix(ctx, sc, &pfx("attn_k.weight"), tp_rank * lnkv * hd, lnkv * hd, 0, h, None, dontneed)?,
-                    QscLinear::upload_submatrix(ctx, sc, &pfx("attn_v.weight"), tp_rank * lnkv * hd, lnkv * hd, 0, h, None, dontneed)?,
-                    QscLinear::upload_submatrix(ctx, sc, &pfx("attn_output.weight"), 0, h, tp_rank * lnh * hd, lnh * hd, None, dontneed)?,
+                    QscLinear::upload_submatrix(ctx, sc, &q_name, tp_rank * lnh * 2 * hd, lnh * 2 * hd, 0, h, q_sc, dontneed)?,
+                    QscLinear::upload_submatrix(ctx, sc, &k_name, tp_rank * lnkv * hd, lnkv * hd, 0, h, k_sc, dontneed)?,
+                    QscLinear::upload_submatrix(ctx, sc, &v_name, tp_rank * lnkv * hd, lnkv * hd, 0, h, v_sc, dontneed)?,
+                    QscLinear::upload_submatrix(ctx, sc, &o_name, 0, h, tp_rank * lnh * hd, lnh * hd, o_sc, dontneed)?,
                 )
             };
             let mut qkn = gguf_f32(g, &pfx("attn_q_norm.weight"))?;
             qkn.extend(gguf_f32(g, &pfx("attn_k_norm.weight"))?);
             let qk_norms = upload_f32s(ctx, &qkn)?;
             let post_norm = upload_f32s(ctx, &gguf_f32(g, &pfx("post_attention_norm.weight"))?)?;
+            let gate_name = pfx("ffn_gate.weight");
+            let up_name = pfx("ffn_up.weight");
+            let gate_sc = read_nvfp4_scalar_scale(g, &gate_name)?;
+            let up_sc = read_nvfp4_scalar_scale(g, &up_name)?;
             let w_gu = upload_gu(
                 ctx,
                 sc,
-                &pfx("ffn_gate.weight"),
-                &pfx("ffn_up.weight"),
+                &gate_name,
+                &up_name,
+                gate_sc,
+                up_sc,
                 h,
                 lff,
                 tp_rank,
                 tp_size,
                 dontneed,
             )?;
+            let down_name = pfx("ffn_down.weight");
+            let down_sc = read_nvfp4_scalar_scale(g, &down_name)?;
             let w_down = if tp_size == 1 {
-                QscLinear::upload_full(ctx, sc, &pfx("ffn_down.weight"), None, dontneed)?
+                QscLinear::upload_full(ctx, sc, &down_name, down_sc, dontneed)?
             } else {
-                QscLinear::upload_submatrix(ctx, sc, &pfx("ffn_down.weight"), 0, h, tp_rank * lff, lff, None, dontneed)?
+                QscLinear::upload_submatrix(ctx, sc, &down_name, 0, h, tp_rank * lff, lff, down_sc, dontneed)?
             };
             let shared_head_norm = upload_f32s(ctx, &gguf_f32(g, &pfx("nextn.shared_head_norm.weight"))?)?;
             Some(DevQ35Mtp {
@@ -1038,6 +1284,7 @@ impl Qwen35Cuda {
         cluster_total_vram: usize,
         cluster_free_after: Option<usize>,
     ) -> Result<Self> {
+        weights.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
         let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
         let eff_chunk = chunk.min(ctx_aligned).clamp(16, 1024);

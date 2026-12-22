@@ -2,8 +2,8 @@
 //! and pure-Rust F32 CPU reference oracle for verifying Vulkan kernels and GPU decode graphs.
 
 use anyhow::{bail, Context, Result};
-use gguf::{Gguf, Value};
-use quant::{dequant_row, Canonical};
+use gguf::{Gguf, GgufType, Value};
+use quant::{dequant_row, fp8_e4m3_to_f32, Canonical};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Qwen35Ffn {
@@ -246,28 +246,75 @@ fn find_tensor<'a>(g: &'a Gguf, name: &str) -> Result<&'a gguf::TensorInfo> {
     g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing tensor {name}"))
 }
 
+/// F32 companion `<stem>.scale` values for `NVFP4` / `F8_E4M3` GGUF tensors (`None` for other types).
+fn companion_scales(g: &Gguf, weight_name: &str, ty: GgufType) -> Result<Option<Vec<f32>>> {
+    if ty != GgufType::Nvfp4 && ty != GgufType::F8E4m3 {
+        return Ok(None);
+    }
+    let mut sname = weight_name.strip_suffix(".weight").map(|s| format!("{s}.scale"));
+    if !sname.as_deref().is_some_and(|s| g.tensors.iter().any(|t| t.name == s)) {
+        let alt = format!("{weight_name}.scale");
+        sname = g.tensors.iter().any(|t| t.name == alt).then_some(alt);
+    }
+    let Some(sname) = sname else { return Ok(None) };
+    let b = g.tensor_bytes(&sname)?;
+    Ok(Some((0..b.len() / 4).map(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())).collect()))
+}
+
+/// Row byte stride and optional canonical decoder (`None` = raw `F8_E4M3`, one byte per element).
+fn row_layout(ty: GgufType, k: usize, name: &str) -> Result<(Option<Canonical>, usize)> {
+    if ty == GgufType::F8E4m3 {
+        return Ok((None, k));
+    }
+    let canon = Canonical::from_ggml(ty).with_context(|| format!("non-canonical ty for {name}"))?;
+    Ok((Some(canon), (k / canon.block_elems() as usize) * canon.block_bytes() as usize))
+}
+
+fn decode_row(canon: Option<Canonical>, src: &[u8], scale: f32, out: &mut [f32]) -> Result<()> {
+    match canon {
+        Some(c) => {
+            dequant_row(c, src, out);
+            if scale != 1.0 {
+                for v in out.iter_mut() {
+                    *v *= scale;
+                }
+            }
+        }
+        None => {
+            if src.len() < out.len() {
+                bail!("truncated F8_E4M3 row: {} < {}", src.len(), out.len());
+            }
+            for (o, &b) in out.iter_mut().zip(src) {
+                *o = fp8_e4m3_to_f32(b) * scale;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_1d_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let t = find_tensor(g, name)?;
     let ty = t.ty.with_context(|| format!("unsupported ty for {name}"))?;
-    let canon = Canonical::from_ggml(ty).with_context(|| format!("non-canonical ty for {name}"))?;
     let n: usize = t.dims.iter().map(|&d| d as usize).product();
+    let (canon, _) = row_layout(ty, n, name)?;
+    let scale = companion_scales(g, name, ty)?.and_then(|v| v.first().copied()).unwrap_or(1.0);
     let mut out = vec![0.0f32; n];
-    dequant_row(canon, g.tensor_bytes(name)?, &mut out);
+    decode_row(canon, g.tensor_bytes(name)?, scale, &mut out)?;
     Ok(out)
 }
 
 fn matvec_2d(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     let t = find_tensor(g, name)?;
     let ty = t.ty.with_context(|| format!("unsupported ty for {name}"))?;
-    let canon = Canonical::from_ggml(ty).with_context(|| format!("non-canonical ty for {name}"))?;
     let k = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
+    let (canon, row_bytes) = row_layout(ty, k, name)?;
+    let scale = companion_scales(g, name, ty)?.and_then(|v| v.first().copied()).unwrap_or(1.0);
     let raw = g.tensor_bytes(name)?;
-    let row_bytes = (k / canon.block_elems() as usize) * canon.block_bytes() as usize;
     let mut row_f32 = vec![0.0f32; k];
     let mut out = vec![0.0f32; rows];
     for r in 0..rows {
-        dequant_row(canon, &raw[r * row_bytes..(r + 1) * row_bytes], &mut row_f32);
+        decode_row(canon, &raw[r * row_bytes..(r + 1) * row_bytes], scale, &mut row_f32)?;
         let mut s = 0.0f64;
         for j in 0..k {
             s += row_f32[j] as f64 * x[j] as f64;
@@ -280,17 +327,21 @@ fn matvec_2d(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
 fn matvec_expert(g: &Gguf, name: &str, eid: usize, x: &[f32]) -> Result<Vec<f32>> {
     let t = find_tensor(g, name)?;
     let ty = t.ty.with_context(|| format!("unsupported ty for {name}"))?;
-    let canon = Canonical::from_ggml(ty).with_context(|| format!("non-canonical ty for {name}"))?;
     let k = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
+    let (canon, row_bytes) = row_layout(ty, k, name)?;
+    let scales = companion_scales(g, name, ty)?;
+    let scale = scales
+        .as_ref()
+        .map(|v| if v.len() == 1 { v[0] } else { v.get(eid).copied().unwrap_or(1.0) })
+        .unwrap_or(1.0);
     let raw = g.tensor_bytes(name)?;
-    let row_bytes = (k / canon.block_elems() as usize) * canon.block_bytes() as usize;
     let exp_off = eid * rows * row_bytes;
     let mut row_f32 = vec![0.0f32; k];
     let mut out = vec![0.0f32; rows];
     for r in 0..rows {
         let off = exp_off + r * row_bytes;
-        dequant_row(canon, &raw[off..off + row_bytes], &mut row_f32);
+        decode_row(canon, &raw[off..off + row_bytes], scale, &mut row_f32)?;
         let mut s = 0.0f64;
         for j in 0..k {
             s += row_f32[j] as f64 * x[j] as f64;
@@ -337,11 +388,12 @@ pub fn qwen35_cpu_step(
 ) -> Result<Vec<f32>> {
     let e = cfg.n_embd as usize;
     let te = find_tensor(g, "token_embd.weight")?;
-    let canon = Canonical::from_ggml(te.ty.context("emb ty")?).context("emb canon")?;
-    let row_bytes = (e / canon.block_elems() as usize) * canon.block_bytes() as usize;
+    let te_ty = te.ty.context("emb ty")?;
+    let (canon, row_bytes) = row_layout(te_ty, e, "token_embd.weight")?;
+    let te_scale = companion_scales(g, "token_embd.weight", te_ty)?.and_then(|v| v.first().copied()).unwrap_or(1.0);
     let raw = g.tensor_bytes("token_embd.weight")?;
     let mut h = vec![0.0f32; e];
-    dequant_row(canon, &raw[tok as usize * row_bytes..(tok as usize + 1) * row_bytes], &mut h);
+    decode_row(canon, &raw[tok as usize * row_bytes..(tok as usize + 1) * row_bytes], te_scale, &mut h)?;
 
     let mut gdn_idx = 0usize;
     let mut attn_idx = 0usize;
@@ -363,10 +415,20 @@ pub fn qwen35_cpu_step(
         let sub = if cfg.is_recr[il] {
             let gi = gdn_idx;
             gdn_idx += 1;
-            let qkv_raw = matvec_2d(g, &pfx("attn_qkv.weight"), &xn)?;
-            let z = matvec_2d(g, &pfx("attn_gate.weight"), &xn)?;
-            let alpha = matvec_2d(g, &pfx("ssm_alpha.weight"), &xn)?;
-            let beta_raw = matvec_2d(g, &pfx("ssm_beta.weight"), &xn)?;
+            let (qkv_raw, z) = if find_tensor(g, &pfx("attn_qkv_gate.weight")).is_ok() {
+                let mut qz = matvec_2d(g, &pfx("attn_qkv_gate.weight"), &xn)?;
+                let z = qz.split_off(cd);
+                (qz, z)
+            } else {
+                (matvec_2d(g, &pfx("attn_qkv.weight"), &xn)?, matvec_2d(g, &pfx("attn_gate.weight"), &xn)?)
+            };
+            let (beta_raw, alpha) = if find_tensor(g, &pfx("ssm_beta_alpha.weight")).is_ok() {
+                let mut ba = matvec_2d(g, &pfx("ssm_beta_alpha.weight"), &xn)?;
+                let alpha = ba.split_off(nv);
+                (ba, alpha)
+            } else {
+                (matvec_2d(g, &pfx("ssm_beta.weight"), &xn)?, matvec_2d(g, &pfx("ssm_alpha.weight"), &xn)?)
+            };
             let dt = read_1d_f32(g, &pfx("ssm_dt.bias"))?;
             let ssm_a = read_1d_f32(g, &pfx("ssm_a"))?;
             let conv_w = read_1d_f32(g, &pfx("ssm_conv1d.weight"))?;
