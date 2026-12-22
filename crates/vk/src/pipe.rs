@@ -40,6 +40,7 @@ pub struct Buf {
     pub ptr: *mut u8,
     pub host_visible: bool,
     pub owns_memory: bool,
+    pub(crate) import: Option<Arc<crate::device::HostImport>>,
     pub(crate) device: ash::Device,
 }
 
@@ -59,6 +60,10 @@ impl Drop for Buf {
 }
 
 impl Buf {
+    pub fn is_imported_expert(&self) -> bool {
+        self.import.as_ref().is_some_and(|owner| owner.owned())
+    }
+
     pub fn raw_handle(&self) -> u64 {
         vk::Handle::as_raw(self.buffer)
     }
@@ -121,6 +126,7 @@ impl Gpu {
                 ptr,
                 host_visible,
                 owns_memory: true,
+                import: None,
                 device: self.device.clone(),
             })
         }
@@ -145,6 +151,7 @@ impl Gpu {
             ptr,
             host_visible: parent.host_visible,
             owns_memory: false,
+            import: parent.import.clone(),
             device: parent.device.clone(),
         })
     }

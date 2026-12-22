@@ -1,3 +1,35 @@
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Vulkan UMA host import"]
+fn imported_expert_reuse() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+    let gpu = vk::Gpu::new()?;
+    eprintln!("{} host alignment {}", gpu.info(), gpu.min_import_align());
+    let size = 128 << 10;
+    let parent = gpu.alloc_imported_expert(size + 16384)?;
+    let buf = gpu.subview(&parent, 16384, size)?;
+    assert!(buf.is_imported_expert() && parent.is_imported_expert());
+    drop(parent);
+    assert_eq!(gpu.allocated.load(Ordering::Relaxed), size + 16384);
+    assert_eq!(buf.ptr as usize % 16384, 0);
+    let out = gpu.alloc_readback(size)?;
+    assert!(!out.is_imported_expert());
+    let pipe = vk::consume_pipe(&gpu, &out, &buf, &out)?;
+    let push = vk::flag_push(5, 0, size as u32 / 4);
+    let mut words = vec![0u32; size as usize / 4];
+    for i in 0..3 {
+        let mut expected: Vec<_> = (0..words.len() as u32).map(|x| x ^ (0x12345678 + i.min(1))).collect();
+        if i == 2 { *expected.last_mut().unwrap() ^= 1; }
+        gpu.write_buf(&buf, bytemuck::cast_slice(&expected))?;
+        if i == 2 { *expected.last_mut().unwrap() ^= 1; }
+        gpu.run_items(&[vk::Item::Dispatch(&pipe, &push, 1)], 1)?;
+        gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut words))?;
+        let first_bad = words.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(first_bad, (i == 2).then_some(words.len() - 1));
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the Arc B390"]
 fn streaming_read_reaches_the_measured_ceiling() {
