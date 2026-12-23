@@ -957,6 +957,30 @@ fn glimmer_eval_logits_batch_invariance_and_ephemeral_slot_preservation() -> Res
         seq_ref.push(l);
     }
 
+    // Cold vs warm `eval_logits_batch_with_cached` accounting (`decisions.rs` HTTP flow where
+    // `CudaGraph::prime_prefix_ephemeral` is a no-op `Ok(0)` before `eval_logits_batch_with_cached`):
+    // - Cold request: `last_prefix_hit() == 0` (`initial_hit == 0`), `total_cached == (Q - 1) * P`
+    // - Warm repeat (no competing warm chat slot): `last_prefix_hit() == P`, `total_cached == Q * P`.
+    eng.reset()?;
+    let (_, cold_cached) = eng.eval_logits_batch_with_cached(&decision_pfx, &suffixes)?;
+    assert_eq!(eng.last_prefix_hit(), 0, "cold decision batch must report initial_hit == 0");
+    assert_eq!(
+        cold_cached,
+        (suffixes.len() - 1) * decision_pfx.len(),
+        "cold decision batch must not over-count question 0 prefix as cached"
+    );
+    let (_, warm_cached) = eng.eval_logits_batch_with_cached(&decision_pfx, &suffixes)?;
+    assert_eq!(
+        eng.last_prefix_hit(),
+        decision_pfx.len(),
+        "warm repeat decision batch must hit ephemeral slot"
+    );
+    assert_eq!(
+        warm_cached,
+        suffixes.len() * decision_pfx.len(),
+        "warm repeat decision batch must reuse prefix across all Q questions"
+    );
+
     // Prime warm chat prefix (`ephemeral = false`)
     eng.reset()?;
     let primed = eng.prime_prefix_with_policy(&chat_pfx, false)?;
@@ -994,11 +1018,21 @@ fn glimmer_eval_logits_batch_invariance_and_ephemeral_slot_preservation() -> Res
         assert_eq!(delta, 0.0, "question {qi} reverse-order delta={delta} != 0.000000");
     }
 
-    // Even after multiple distinct ephemeral decision batches, the warm chat slot & its Global KV remain intact!
+    // Even after multiple distinct ephemeral decision batches — INCLUDING direct Rust callers invoking
+    // `prime_prefix_with_policy(..., true)` before `eval_logits_batch` or standalone — the warm chat slot
+    // & its Global KV remain 100% intact!
     for round in 0..eng.prefix_slot_count() + 2 {
         let other_pfx: Vec<u32> = (0..20u32).map(|i| 300 + (round as u32 * 7 + i) % 180).collect();
+        if round % 2 == 0 {
+            let ep = eng.prime_prefix_with_policy(&other_pfx, true)?;
+            assert_eq!(ep, other_pfx.len());
+        }
         let _ = eng.eval_logits_batch(&other_pfx, &[&[21, 22], &[23, 24]])?;
     }
+
+    // Standalone `prime_prefix_with_policy(..., true)` without `eval_logits_batch` also preserves warm chat Global KV!
+    let solo_ephemeral: Vec<u32> = (0..22u32).map(|i| 410 + i).collect();
+    assert_eq!(eng.prime_prefix_with_policy(&solo_ephemeral, true)?, solo_ephemeral.len());
 
     // (d) `restore_prefix_or_reset` on a turn continuing `chat_pfx` still hits `chat_pfx.len()` and matches cold logits!
     let hit = eng.restore_prefix_or_reset(&chat_follow)?;

@@ -107,8 +107,8 @@ enum GlWorkerCmd {
     RestorePrefix { prompt: Vec<u32>, allow_exact: bool },
     RewindZero,
     TruncateKvHist { len: usize },
-    BackupGlobRange { start: usize, end: usize },
-    RestoreGlobRange { start: usize, end: usize, saved_tokens: Vec<u32> },
+    StashChatGlob { pfx: Vec<u32> },
+    PopChatGlob,
     Prefill { prompt: Vec<u32>, want_last_logits: bool, df2_win: usize },
     AdvanceM1 { tok: u32, pos: usize, want_logits: bool },
     VerifyTree { toks: Vec<u32>, pos0: usize, parents: [u32; 16] },
@@ -797,6 +797,11 @@ struct GlimmerPrefixSlot {
     last_used_tick: u64,
 }
 
+struct StashedChatGlobKv {
+    d_backup: DeviceBuffer,
+    saved_tokens: Vec<u32>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GlimmerHeadMode {
     None,
@@ -830,6 +835,7 @@ pub struct GlimmerCuda {
     prefix_tick: u64,
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
+    stashed_chat_glob: Option<StashedChatGlobKv>,
     graph_m1_argmax: Option<GraphExec>,
     graph_m1_logits: Option<GraphExec>,
     graph_verify8: Option<GraphExec>,
@@ -984,11 +990,9 @@ impl GlimmerCuda {
                         return;
                     }
                 };
-                let mut r1_glob_backup: Option<DeviceBuffer> = None;
                 while let Ok(cmd) = cmd_rx.recv() {
                     let res: Result<()> = match cmd {
                         GlWorkerCmd::Reset(ack) => {
-                            r1_glob_backup = None;
                             let r = r1.reset();
                             let _ = ack.send(r);
                             Ok(())
@@ -1006,15 +1010,8 @@ impl GlimmerCuda {
                             }
                             Ok(())
                         }
-                        GlWorkerCmd::BackupGlobRange { start, end } => {
-                            r1.backup_glob_kv_range_local(start, end).map(|b| {
-                                r1_glob_backup = b;
-                            })
-                        }
-                        GlWorkerCmd::RestoreGlobRange { start, end, saved_tokens } => {
-                            let b = r1_glob_backup.take();
-                            r1.restore_glob_kv_range_local(b.as_ref(), start, end, saved_tokens)
-                        }
+                        GlWorkerCmd::StashChatGlob { pfx } => r1.stash_warm_chat_glob_local(&pfx),
+                        GlWorkerCmd::PopChatGlob => r1.pop_stashed_chat_glob_local(),
                         GlWorkerCmd::Prefill { prompt, want_last_logits, df2_win } => {
                             r1.prefill_worker_rank1(&prompt, want_last_logits, df2_win)
                         }
@@ -1282,6 +1279,7 @@ impl GlimmerCuda {
             prefix_tick: 0,
             tok_hist: Vec::new(),
             gpu_kv_tokens: Vec::new(),
+            stashed_chat_glob: None,
             graph_m1_argmax: None,
             graph_m1_logits: None,
             graph_verify8: None,
@@ -1400,6 +1398,7 @@ impl GlimmerCuda {
         }
         self.tok_hist.clear();
         self.gpu_kv_tokens.clear();
+        self.stashed_chat_glob = None;
         self.last_prefix_hit = 0;
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
@@ -1430,57 +1429,103 @@ impl GlimmerCuda {
         Ok(())
     }
 
-    fn backup_glob_kv_range_local(&self, start: usize, end: usize) -> Result<Option<DeviceBuffer>> {
+    fn stash_warm_chat_glob_if_needed(&mut self, pfx: &[u32]) -> Result<()> {
+        if self.stashed_chat_glob.is_some() {
+            return Ok(());
+        }
+        if let Some(r1) = &self.rank1 {
+            r1.send(GlWorkerCmd::StashChatGlob { pfx: pfx.to_vec() })?;
+        }
+        self.stash_warm_chat_glob_local(pfx)
+    }
+
+    fn stash_warm_chat_glob_local(&mut self, pfx: &[u32]) -> Result<()> {
+        if self.stashed_chat_glob.is_some() {
+            return Ok(());
+        }
+        let protected_len = self
+            .prefix_slots
+            .iter()
+            .filter(|ps| !ps.ephemeral && !ps.tokens.is_empty() && self.gpu_kv_tokens.starts_with(&ps.tokens))
+            .map(|ps| ps.tokens.len())
+            .max()
+            .unwrap_or(0);
+        if protected_len == 0 {
+            return Ok(());
+        }
+        let common_k = self.gpu_kv_tokens[..protected_len]
+            .iter()
+            .zip(pfx)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common_k >= protected_len {
+            return Ok(());
+        }
         let n_glob = self.cfg.n_global_layers();
-        if n_glob == 0 || end <= start {
-            return Ok(None);
+        let saved_tokens = self.gpu_kv_tokens[..protected_len].to_vec();
+        if n_glob == 0 {
+            self.ctx.bind()?;
+            let buf = DeviceBuffer::alloc(&self.ctx, 16)?;
+            self.stashed_chat_glob = Some(StashedChatGlobKv {
+                d_backup: buf,
+                saved_tokens,
+            });
+            return Ok(());
         }
         let nkv = self.local().nkv(&self.cfg);
         let head_u32 = if self.glob_kv_q8 { 34usize } else { 64usize };
         let slot_stride_bytes = 2 * nkv * head_u32 * 4;
         let layer_stride_bytes = self.ctx_cap * slot_stride_bytes;
-        let span_bytes = (end - start) * slot_stride_bytes;
+        let span_bytes = protected_len * slot_stride_bytes;
         let total_bytes = n_glob * span_bytes;
         if total_bytes > 256 * (1usize << 20) {
-            return Ok(None);
+            return Ok(());
         }
         self.ctx.bind()?;
         let buf = DeviceBuffer::alloc(&self.ctx, total_bytes.max(16))?;
         for gl in 0..n_glob {
-            let src = self.d_kv_glob.ptr() + (gl * layer_stride_bytes + start * slot_stride_bytes) as u64;
+            let src = self.d_kv_glob.ptr() + (gl * layer_stride_bytes) as u64;
             let dst = buf.ptr() + (gl * span_bytes) as u64;
             copy_dtod_async(dst, src, span_bytes, &self.stream)?;
         }
-        Ok(Some(buf))
+        self.stashed_chat_glob = Some(StashedChatGlobKv {
+            d_backup: buf,
+            saved_tokens,
+        });
+        Ok(())
     }
 
-    fn restore_glob_kv_range_local(
-        &mut self,
-        backup: Option<&DeviceBuffer>,
-        start: usize,
-        end: usize,
-        saved_tokens: Vec<u32>,
-    ) -> Result<()> {
-        let Some(buf) = backup else {
+    fn pop_stashed_chat_glob(&mut self) -> Result<()> {
+        if self.stashed_chat_glob.is_none() {
+            return Ok(());
+        }
+        if let Some(r1) = &self.rank1 {
+            let _ = r1.send(GlWorkerCmd::PopChatGlob);
+        }
+        self.pop_stashed_chat_glob_local()
+    }
+
+    fn pop_stashed_chat_glob_local(&mut self) -> Result<()> {
+        let Some(stashed) = self.stashed_chat_glob.take() else {
             return Ok(());
         };
+        let end = stashed.saved_tokens.len();
         let n_glob = self.cfg.n_global_layers();
-        if n_glob == 0 || end <= start {
-            return Ok(());
+        if n_glob > 0 && end > 0 {
+            let nkv = self.local().nkv(&self.cfg);
+            let head_u32 = if self.glob_kv_q8 { 34usize } else { 64usize };
+            let slot_stride_bytes = 2 * nkv * head_u32 * 4;
+            let layer_stride_bytes = self.ctx_cap * slot_stride_bytes;
+            let span_bytes = end * slot_stride_bytes;
+            self.ctx.bind()?;
+            for gl in 0..n_glob {
+                let src = stashed.d_backup.ptr() + (gl * span_bytes) as u64;
+                let dst = self.d_kv_glob.ptr() + (gl * layer_stride_bytes) as u64;
+                copy_dtod_async(dst, src, span_bytes, &self.stream)?;
+            }
+            self.stream.synchronize()?;
         }
-        let nkv = self.local().nkv(&self.cfg);
-        let head_u32 = if self.glob_kv_q8 { 34usize } else { 64usize };
-        let slot_stride_bytes = 2 * nkv * head_u32 * 4;
-        let layer_stride_bytes = self.ctx_cap * slot_stride_bytes;
-        let span_bytes = (end - start) * slot_stride_bytes;
-        self.ctx.bind()?;
-        for gl in 0..n_glob {
-            let src = buf.ptr() + (gl * span_bytes) as u64;
-            let dst = self.d_kv_glob.ptr() + (gl * layer_stride_bytes + start * slot_stride_bytes) as u64;
-            copy_dtod_async(dst, src, span_bytes, &self.stream)?;
-        }
-        self.stream.synchronize()?;
-        self.gpu_kv_tokens = saved_tokens;
+        self.gpu_kv_tokens = stashed.saved_tokens;
         self.rewind_swa_only();
         for ps in &mut self.prefix_slots {
             if ps.ephemeral
@@ -1588,6 +1633,14 @@ impl GlimmerCuda {
         ps.has_df2_snapshot = has_df2;
         ps.ephemeral = ephemeral;
         ps.last_used_tick = tick;
+        if !ephemeral
+            && self
+                .stashed_chat_glob
+                .as_ref()
+                .is_some_and(|st| !self.gpu_kv_tokens.starts_with(&st.saved_tokens))
+        {
+            self.stashed_chat_glob = None;
+        }
         Ok(())
     }
 
@@ -1599,6 +1652,42 @@ impl GlimmerCuda {
             })?;
         }
         let need_df2 = self.dflash2.is_some();
+        if let Some(ref st) = self.stashed_chat_glob {
+            let live_best = self
+                .prefix_slots
+                .iter()
+                .filter(|ps| {
+                    let l = ps.tokens.len();
+                    l > 0
+                        && (if allow_exact { l <= prompt.len() } else { l < prompt.len() })
+                        && (!need_df2 || ps.has_df2_snapshot)
+                        && prompt[..l] == ps.tokens[..l]
+                        && self.gpu_kv_tokens.len() >= l
+                        && self.gpu_kv_tokens[..l] == ps.tokens[..l]
+                })
+                .map(|ps| ps.tokens.len())
+                .max()
+                .unwrap_or(0);
+            let stashed_best = self
+                .prefix_slots
+                .iter()
+                .filter(|ps| {
+                    let l = ps.tokens.len();
+                    !ps.ephemeral
+                        && l > 0
+                        && (if allow_exact { l <= prompt.len() } else { l < prompt.len() })
+                        && (!need_df2 || ps.has_df2_snapshot)
+                        && prompt[..l] == ps.tokens[..l]
+                        && st.saved_tokens.len() >= l
+                        && st.saved_tokens[..l] == ps.tokens[..l]
+                })
+                .map(|ps| ps.tokens.len())
+                .max()
+                .unwrap_or(0);
+            if stashed_best > live_best {
+                self.pop_stashed_chat_glob_local()?;
+            }
+        }
         let mut best: Option<(usize, usize)> = None;
         for (si, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
@@ -2809,6 +2898,15 @@ impl GlimmerCuda {
         if prefix.len() < min_len {
             return Ok(0);
         }
+        ensure!(
+            prefix.len() <= self.ctx_cap,
+            "prefix len {} exceeds ctx_cap {}",
+            prefix.len(),
+            self.ctx_cap
+        );
+        if ephemeral {
+            self.stash_warm_chat_glob_if_needed(prefix)?;
+        }
         let hit = self.restore_prefix_inner(prefix, true)?;
         let suffix = &prefix[hit..];
         if !suffix.is_empty() {
@@ -2856,39 +2954,9 @@ impl GlimmerCuda {
             );
         }
 
-        // Preserve any non-ephemeral warm chat slot's Global KV positions if `prefix ++ suf` overlaps & diverges.
-        let protected_len = self
-            .prefix_slots
-            .iter()
-            .filter(|ps| !ps.ephemeral && !ps.tokens.is_empty() && self.gpu_kv_tokens.starts_with(&ps.tokens))
-            .map(|ps| ps.tokens.len())
-            .max()
-            .unwrap_or(0);
-        let max_suf_len = suffixes.iter().map(|s| s.len()).max().unwrap_or(0);
-        let touch_end = prefix.len() + max_suf_len;
-        let common_k = self.gpu_kv_tokens[..protected_len]
-            .iter()
-            .zip(prefix)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let overwrite_end = protected_len.min(touch_end);
-        let glob_backup = if overwrite_end > common_k {
-            let saved_tokens = self.gpu_kv_tokens[..protected_len].to_vec();
-            let b0 = self.backup_glob_kv_range_local(common_k, overwrite_end)?;
-            if b0.is_some() {
-                if let Some(r1) = &self.rank1 {
-                    r1.send(GlWorkerCmd::BackupGlobRange {
-                        start: common_k,
-                        end: overwrite_end,
-                    })?;
-                }
-                Some((b0, common_k, overwrite_end, saved_tokens))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        // Preserve any non-ephemeral warm chat slot's Global KV positions if `prefix ++ suf` overlaps & diverges
+        // (reusing any backup already stashed by a preceding `prime_prefix_with_policy(..., true)`).
+        self.stash_warm_chat_glob_if_needed(prefix)?;
 
         let run_res: Result<(Vec<Vec<f32>>, usize)> = (|| {
             if prefix.is_empty() {
@@ -2940,16 +3008,7 @@ impl GlimmerCuda {
             Ok((out, total_cached))
         })();
 
-        if let Some((b0, start, end, saved_tokens)) = glob_backup {
-            if let Some(r1) = &self.rank1 {
-                let _ = r1.send(GlWorkerCmd::RestoreGlobRange {
-                    start,
-                    end,
-                    saved_tokens: saved_tokens.clone(),
-                });
-            }
-            let _ = self.restore_glob_kv_range_local(b0.as_ref(), start, end, saved_tokens);
-        }
+        let _ = self.pop_stashed_chat_glob();
 
         run_res
     }

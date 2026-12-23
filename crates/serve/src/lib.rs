@@ -227,9 +227,8 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prime_prefix_ephemeral(prefix),
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
-            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => Ok(0),
+            Self::Qwen4HfTp2(_) | Self::Glimmer(_) | Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
-            Self::Glimmer(r) => r.prime_prefix_with_policy(prefix, true),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
         }
