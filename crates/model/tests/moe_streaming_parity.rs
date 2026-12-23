@@ -514,19 +514,234 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
+fn compact_q6kp_build_peak() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("q6.gguf");
+    let mut kv = vec![];
+    put_kv_str(&mut kv, "general.architecture", "qwen35moe");
+    write_gguf(&path, &kv, 1, &[
+        TensorDef { name: "output.weight".into(), dims: vec![256, 16384], ty: 14, bytes: vec![0; 210 * 16384] },
+        TensorDef { name: "blk.0.ffn_gate_up_exps.weight".into(), dims: vec![256, 512, 2], ty: 12, bytes: vec![0; 144 * 1024] },
+        TensorDef { name: "blk.0.ffn_down_exps.weight".into(), dims: vec![256, 256, 2], ty: 12, bytes: vec![0; 144 * 512] },
+    ])?;
+    let g = Gguf::open(&path)?;
+    let plan = sidecar::plan_moe_streaming(&g, 16384, &MoeBundleOpts { direct_gguf: true, ..Default::default() })?;
+    let out = &plan.header.tensors[0];
+    assert!(out.name.ends_with(".q6kp"));
+    assert!(plan.peak_scratch_bytes >= 3 * out.codes_len + out.params_len);
+    Ok(())
+}
+
+#[test]
+fn compact_retains_secondary_gguf_after_replacement() -> Result<()> {
+    use model::moe_stream::HostEmbTable;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy-00001-of-00002.gguf");
+    let shard = tmp.path().join("toy-00002-of-00002.gguf");
+    std::fs::rename(build_toy_qwen35_moe(tmp.path())?, &path)?;
+    let tensor = |b| TensorDef { name: "secondary.weight".into(), dims: vec![8], ty: 0, bytes: vec![b; 32] };
+    write_gguf(&shard, &[], 0, &[tensor(13)])?;
+    let g = Gguf::open(&path)?;
+    let other = tmp.path().join("replacement");
+    write_gguf(&other, &[], 0, &[tensor(42)])?;
+    std::fs::rename(other, &shard)?;
+    let emb = HostEmbTable::load(&g, "secondary.weight", true)?;
+    assert_eq!(emb.as_bytes(), &[13; 32]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resident_mtp_geometry() -> Result<()> {
+    use model::moe_stream::{MoeStreamMode, linux::{Feature, LoadRequest, plan_load}};
+    let Ok(mut gpu) = Gpu::new() else { return Ok(()) };
+    if !gpu.is_integrated() { return Ok(()) }
+    let tmp = tempfile::tempdir()?;
+    for q4 in [false, true] {
+        let path = if q4 { build_toy_qwen4_moe(tmp.path())? } else { build_toy_qwen35_moe(tmp.path())? };
+        let g = Gguf::open(&path)?;
+        let attn = if q4 { model::qwen4::Qwen4Config::from_gguf(&g)?.n_qsa_layers() }
+            else { model::qwen35::Qwen35Config::from_gguf(&g)?.n_attn() };
+        let mut r = LoadRequest::from_env(4096, 1, if q4 { 8 } else { 1 })?;
+        r.mode = MoeStreamMode::Off;
+        let per_layer = r.ctx * 4 * if q4 { 512 } else { 272 };
+        gpu.props.limits.max_storage_buffer_range = attn * per_layer;
+        let base = plan_load(&g, &gpu, &r)?.non_pool;
+        r.mtp = true;
+        if !q4 { r.width = 2; }
+        r.draft = Feature { bytes: 1, required: true };
+        assert!(plan_load(&g, &gpu, &r).is_err(), "MTP KV exceeds the descriptor (q4={q4})");
+        r.draft.required = false;
+        let omitted = plan_load(&g, &gpu, &r)?;
+        assert!(!omitted.draft && !omitted.omissions.is_empty());
+        assert_eq!(base, omitted.non_pool);
+        gpu.props.limits.max_storage_buffer_range += per_layer;
+        let active = plan_load(&g, &gpu, &r)?;
+        assert!(active.draft && active.non_pool > base + per_layer as u64 + 1);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn planned_layout_rejects_changed_scale_pinning() -> Result<()> {
+    use model::moe_stream::{MoeStreamMode, linux::{LoadRequest, open_planned_sidecar, plan_load}};
+    let Ok(gpu) = Gpu::new() else { return Ok(()) };
+    if !gpu.is_integrated() { return Ok(()) }
+    let tmp = tempfile::tempdir()?;
+    let path = build_toy_qwen35_moe(tmp.path())?;
+    let g = Gguf::open(&path)?;
+    let sp = sidecar::moe_sidecar_path(&path);
+    let build = |pin| sidecar::build_moe_streaming(&g, &sp, 16384, MoeBundleOpts {
+        pin_params: Some(pin), direct_gguf: false, ..Default::default()
+    });
+    build(false)?;
+    let mut request = LoadRequest::from_env(256, 1, 1)?;
+    request.mode = MoeStreamMode::On;
+    let plan = plan_load(&g, &gpu, &request)?;
+    open_planned_sidecar(&g, &plan)?;
+    build(true)?;
+    assert!(open_planned_sidecar(&g, &plan).is_err(), "accepted unbudgeted pinned scales");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_stage_wrap() -> Result<()> {
+    use model::moe_stream::{ModelMoeStreamer, PrefillMoeSource};
+    if std::env::var("LUNATIC_MOE_FORCE_FULL_PF").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--nocapture", "--exact", "moe_stage_wrap"])
+            .env("LUNATIC_MOE_FORCE_FULL_PF", "1").status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let Ok(gpu) = Gpu::new() else { eprintln!("skipping: no Vulkan GPU"); return Ok(()) };
+    if !gpu.is_integrated() { eprintln!("skipping: not UMA"); return Ok(()); }
+    let tmp = tempfile::tempdir()?;
+    let path = build_toy_qwen4_moe(tmp.path())?;
+    let g = Gguf::open(&path)?;
+    let sp = sidecar::moe_sidecar_path(&path);
+    sidecar::build_moe_streaming(&g, &sp, 16384, MoeBundleOpts::default())?;
+    let sc = Sidecar::open(&sp)?;
+    let mut keep = vec![gpu.alloc(16)?];
+    let mut streamer = ModelMoeStreamer::new(&gpu, &g, &sc, &mut keep, 0, 3, 4, 1, 0, None)?;
+    let mut table = vec![16u32];
+    for eid in 0..16 { table.extend([eid, eid, 1]); }
+    let ttab = gpu.alloc(256)?;
+    let out = gpu.alloc_readback(256)?;
+    let stages = streamer.layer_bindings(0).w13.stage_ci;
+    let mut first = [0u8; 64];
+    for fail in [true, false] {
+        gpu.write_buf(&ttab, bytemuck::cast_slice(&table))?;
+        let mut events = vec![];
+        let result = streamer.run_prefill_layer_pipelined(&gpu, &keep, &ttab, 0, 40, |gpu, source, _| {
+            events.push(source);
+            let mut current = [0u8; 64];
+            gpu.read_buf(&keep[stages[0]], &mut current)?;
+            match events.len() {
+                1 => first = current,
+                2 => assert_eq!(first, current, "refill A started before retiring A and submitting B"),
+                3 => assert_ne!(first, current, "stage A was not refilled"),
+                _ => unreachable!(),
+            }
+            if fail && events.len() == 2 { anyhow::bail!("cancelled stage"); }
+            // SAFETY: both buffers outlive the prefill call, which drains each consumer.
+            let tk = unsafe { gpu.run_items_async(&[vk::Item::Copy(&ttab, 0, &out, 0, 256)])? };
+            assert!(tk.0 != 0, "stage submission was synchronous");
+            Ok(tk)
+        });
+        if fail { assert!(result.unwrap_err().to_string().contains("cancelled stage")); }
+        else {
+            result?;
+            assert_eq!(events, [PrefillMoeSource::Stage(0), PrefillMoeSource::Stage(1), PrefillMoeSource::Stage(0)]);
+        }
+    }
+    // Buffered reads can fail synchronously before a ticket exists.
+    std::fs::OpenOptions::new().write(true).open(&sp)?.set_len(sc.bundles()[0].file_off)?;
+    gpu.write_buf(&ttab, bytemuck::cast_slice(&table))?;
+    assert!(streamer.run_prefill_layer_pipelined(&gpu, &keep, &ttab, 0, 40, |_, _, _| unreachable!()).is_err());
+    gpu.write_buf(&ttab, &[0; 4])?;
+    let retry = streamer.run_prefill_layer_pipelined(&gpu, &keep, &ttab, 0, 40, |_, _, _| unreachable!());
+    assert!(retry.unwrap_err().to_string().contains("reload required"));
+    assert!(streamer.flush_profile().is_err());
+    Ok(())
+}
+
+macro_rules! check_segmented_stream {
+    ($gpu:ident, $stream:ident, $oracle:ident, $prefix:expr) => {{
+        let prefix: &[u32] = $prefix;
+        let short = &[2, 8, 15][..];
+        let long = &[1, 2, 3, 4, 5, 6, 7, 8][..];
+        $stream.set_prefill_chunk_cap(Some(prefix.len()));
+        $oracle.set_prefill_chunk_cap(Some(prefix.len()));
+        $stream.reset_state(&$gpu)?;
+        $oracle.reset_state(&$gpu)?;
+        let suffixes = [short, long, long, short];
+        let (baseline, _) = $oracle.eval_logits_batch(&$gpu, prefix, &suffixes)?;
+        let (fwd, _) = $stream.eval_logits_batch(&$gpu, prefix, &suffixes)?;
+        let (rev, _) = $stream.eval_logits_batch(&$gpu, prefix, &[long, short])?;
+        assert_eq!(fwd[0], fwd[3]);
+        assert_eq!(fwd[1], fwd[2]);
+        assert_eq!(fwd[0], rev[1]);
+        assert_eq!(fwd[1], rev[0]);
+        for ((suffix, got), resident) in suffixes.iter().zip(&fwd).zip(&baseline) {
+            assert!(max_abs_diff(resident, got) < 1e-5);
+            let full = [prefix, *suffix].concat();
+            $oracle.reset_state(&$gpu)?;
+            $stream.reset_state(&$gpu)?;
+            let (expected, _) = $oracle.eval_logits(&$gpu, &full)?;
+            let (sequential, _) = $stream.eval_logits(&$gpu, &full)?;
+            assert!(max_abs_diff(&expected, &sequential) < 1e-3);
+            // Qwen4 executes a short tail with M=1 GEMV, not the segmented cooperative matrix.
+            if suffix.len() >= 8 {
+                assert!(max_abs_diff(&expected, got) < 1e-3);
+            }
+        }
+        assert!($stream.eval_logits_batch(&$gpu, prefix, &[])?.0.is_empty());
+        assert!($stream.eval_logits_batch(&$gpu, prefix, &[&[]]).is_err());
+        assert!($stream.eval_logits_batch(&$gpu, prefix, &[&[1; 256]]).is_err());
+        assert_eq!($stream.eval_logits_batch(&$gpu, &[], &[short])?.0.len(), 1);
+        for prompt in [[prefix, short].concat(), vec![3, 8, 5, 9, 11, 2]] {
+            $stream.reset_state(&$gpu)?;
+            $oracle.reset_state(&$gpu)?;
+            $stream.eval_logits_batch(&$gpu, prefix, &suffixes)?;
+            $oracle.eval_logits_batch(&$gpu, prefix, &suffixes)?;
+            let mut generated = Vec::new();
+            let mut expected = Vec::new();
+            $stream.generate_stream(&$gpu, &prompt, 4, None, &mut |t| { generated.push(t); generated.len() < 2 })?;
+            $oracle.generate_stream(&$gpu, &prompt, 4, None, &mut |t| { expected.push(t); expected.len() < 2 })?;
+            assert!(!generated.is_empty());
+            assert_eq!(generated, expected);
+        }
+    }};
+}
+
+#[test]
 fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_warm_start() -> Result<()> {
-    let Ok(gpu) = Gpu::new() else {
+    let Ok(case) = std::env::var("MOE_PARITY_CASE") else {
+        for (case, slots) in [("eviction", "8"), ("verify", "16")] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--nocapture", "--exact", "qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_warm_start"])
+                .env("MOE_PARITY_CASE", case)
+                .env("LUNATIC_MOE_CACHE_SLOTS", slots)
+                .env("LUNATIC_MOE_FORCE_FULL_PF", if case == "verify" { "1" } else { "0" })
+                .status()?;
+            assert!(status.success(), "{case} failed");
+        }
         return Ok(());
     };
-    if gpu.subgroup.2 < 32 || (!cfg!(target_os = "macos") && !gpu.coop_mat_f16) {
+    let Ok(gpu) = Gpu::new() else {
+        eprintln!("skipping MoE parity: no GPU");
+        return Ok(());
+    };
+    if gpu.subgroup.2 < 32 || (!cfg!(target_os = "macos") && !Qwen35Gpu::supports_prefill(&gpu)) {
+        eprintln!("skipping MoE parity: no supported prefill with subgroup 32");
         return Ok(());
     }
+    eprintln!("Qwen4 and Qwen35 streaming parity: {}", gpu.info().lines().next().unwrap_or("GPU"));
 
-    // Force tight slot cap (8 slots/class < 16 experts/layer!) so decode, M=4 verify, and prefill
-    // continuously evict, DMA from disk, and trigger sequential full-layer prefill crossover!
-    unsafe {
-        std::env::set_var("LUNATIC_MOE_CACHE_SLOTS", "8");
-    }
+    let width = if case == "eviction" { 1 } else { 4 };
 
     // ==================== 1. Qwen4Gpu (`qwen4exp` mixed Q4_K + Q6_K) ====================
     {
@@ -543,8 +758,8 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
         sidecar::build_moe_streaming(&g, &moe_qsc_path, 16384, MoeBundleOpts::default())?;
         let sc_str = Sidecar::open(&moe_qsc_path)?;
 
-        let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc_res, &gpu, 256, 4, None, false, None, 1)?;
-        let mut streamed = Qwen4Gpu::new_with_slots(&g, &cfg, &sc_str, &gpu, 256, 4, None, false, None, 1)?;
+        let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc_res, &gpu, 256, width, None, false, None, 1)?;
+        let mut streamed = Qwen4Gpu::new_with_slots(&g, &cfg, &sc_str, &gpu, 256, width, None, false, None, 1)?;
         assert!(streamed.moe_stream_stats().is_some(), "streaming engine must activate ModelMoeStreamer");
 
         // 1a. M = 1 sequential decode parity (`12` steps forcing cache evictions across 8 slots)
@@ -556,6 +771,12 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
             let diff = max_abs_diff(&l_ref, &l_str);
             assert!(diff < 1e-5, "Qwen4 M=1 step {pos} logit diff {diff}");
             assert_eq!(t_ref, t_str, "Qwen4 M=1 step {pos} token mismatch");
+        }
+
+        if width == 1 {
+            let stats = streamed.moe_stream_stats().unwrap();
+            assert!(stats.misses > stats.total_slots, "tight pool never evicted");
+            return Ok(());
         }
 
         // 1b. M = 4 speculative verification (`step_verify_slice`) + partial `commit_state(2)` parity
@@ -615,6 +836,8 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
         assert!(max_abs_diff(&l_warm, &l_ora0) < 1e-5);
         let st_warm = warm_eng.moe_stream_stats().unwrap();
         assert!(st_warm.hits > 0, "warm-started engine must hit prewarmed experts on step 0");
+        assert!(streamed.moe_stream_stats().unwrap().full_layer_prefills > 0);
+        check_segmented_stream!(gpu, streamed, oracle, &prefix);
     }
 
     // ==================== 2. Qwen35Gpu (`qwen35moe`) ====================
@@ -655,6 +878,8 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
         let (b_str, _) = streamed.eval_logits_batch(&gpu, &prompt[..16], &[&s0, &s1])?;
         assert!(max_abs_diff(&b_ref[0], &b_str[0]) < 1e-3);
         assert!(max_abs_diff(&b_ref[1], &b_str[1]) < 1e-3);
+        assert!(streamed.moe_stream_stats().unwrap().full_layer_prefills > 0);
+        check_segmented_stream!(gpu, streamed, oracle, &prompt[..16]);
 
         drop(streamed);
         let prof_path = moe_cache::resolve_profile_path(&gguf_path, &sc_str.header().hparams_fp, None).unwrap();
@@ -680,10 +905,27 @@ fn qwen4_and_qwen35_moe_nvme_streaming_decode_verify_prefill_batch_and_profile_w
         dir_eng.reset_state(&gpu)?;
         dir_eng.generate_stream(&gpu, &prompt[..12], 8, None, &mut |t| { gen_dir.push(t); true })?;
         assert_eq!(gen_ref, gen_dir, "direct_gguf 8-token generation mismatch");
+
+        // An I/O failure after a slot is reserved must not turn into an all-ready hit.
+        let broken_dir = tempfile::tempdir_in(tmp.path())?;
+        let broken = build_toy_qwen35_moe(broken_dir.path())?;
+        let bg = Gguf::open(&broken)?;
+        let path = broken.with_extension("moe.qsc");
+        let mut hdr = sidecar::build_moe_streaming(&bg, &path, 16384, MoeBundleOpts { direct_gguf: true, ..Default::default() })?;
+        // Point a projection past EOF instead of truncating an active mmap.
+        hdr.bundles[0].pinned_params_offs[0] = broken.metadata()?.len();
+        std::os::unix::fs::FileExt::write_all_at(&std::fs::OpenOptions::new().write(true).open(&path)?, &hdr.to_bytes(), 0)?;
+        let bs = Sidecar::open(&path)?;
+        match Qwen35Gpu::new(&bg, &cfg, &bs, &gpu, 256, 1, false) {
+            Err(e) => assert!(format!("{e:#}").contains("compact MoE shard"), "unexpected construction failure: {e:#}"),
+            Ok(mut failing) => {
+                for _ in 0..2 {
+                    assert!(failing.step_logits(&gpu, 5, 0).is_err(), "compact read error was ignored");
+                }
+                assert!(failing.flush_moe_profile().is_err());
+            }
+        }
     }
 
-    unsafe {
-        std::env::remove_var("LUNATIC_MOE_CACHE_SLOTS");
-    }
     Ok(())
 }

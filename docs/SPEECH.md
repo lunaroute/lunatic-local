@@ -23,6 +23,19 @@ curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions \
 
 For translation into English through `/v1/audio/translations`, use the full Whisper Large v3 checkpoint, not Turbo. See the [Whisper recipes](../recipes/whisper-v3/).
 
+### Speaker diarisation
+
+[Nemotron-3-Diarization](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md) labels who spoke when, up to 8 speakers, over whole recordings. It runs on Apple Silicon Metal only and does not transcribe. Use it on its own, or load it beside Cohere Transcribe 2.0 or Nemotron 3.5 ASR to give each word a speaker:
+
+```bash
+./lunatic-local diarize /path/to/nemotron-3-diarization meeting.wav --format rttm
+./lunatic-local transcribe /path/to/cohere-transcribe-2.0 --diarizer /path/to/nemotron-3-diarization \
+  --response-format diarized_json meeting.wav
+./lunatic-local serve /path/to/cohere-transcribe-2.0 --diarizer /path/to/nemotron-3-diarization --port 18080
+curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions \
+  -F file=@meeting.wav -F response_format=diarized_json   # or response_format=verbose_json -F diarize=true
+```
+
 ### CPU-only transcription
 
 Cohere Transcribe 2.0 (Nano and Full) and OpenAI Whisper Large v3 / Large v3 Turbo run on x86-64 without a GPU. Add `--device cpu` to `transcribe` or `serve` to select the CPU explicitly (or omit `--device` on a host with no ASR-capable GPU for automatic CPU fallback). For a CPU-only build, run these commands from the repository root:

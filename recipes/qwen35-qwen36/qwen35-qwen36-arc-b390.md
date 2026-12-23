@@ -71,7 +71,9 @@ Measured on Intel Core Ultra X7 358H / Arc B390 iGPU (35 W PL1 laptop, 30 GiB RA
 
 ### Qwen3.8-27B two-token verification on Arc B390 (2026-12-15)
 
-Use `--n-draft 1` for the local `UD-IQ4_XS` file with an embedded MTP head. The dense IQ default is still plain decoding. This flag does not add a draft head to checkpoints without one.
+Use `--n-draft 1` for the **resident** `UD-IQ4_XS` file with an embedded MTP head. The dense IQ default is still plain decoding. This flag does not add a draft head to checkpoints without one.
+
+With [NVMe expert streaming](../../docs/BENCHMARKS.md#linux-vulkan-moe-streaming-on-arc-b390), Linux Vulkan disables native MTP. The Qwen3.6 Q8_0 streaming measurements used `--no-draft`. Vulkan DFlash requires a dense Wave32 model for Qwen3.x, so the Qwen4 DFlash-2 recipe does not apply to `qwen35moe`.
 
 ```sh
 m=models/Qwen3.8-27B-UD-IQ4_XS.gguf

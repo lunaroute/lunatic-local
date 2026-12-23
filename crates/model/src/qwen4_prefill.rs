@@ -1056,7 +1056,8 @@ impl Qwen4Prefill {
                     .zip(pushes.iter())
                     .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
                     .collect();
-                let dt = gpu.run_items(&items, 1)?;
+                // SAFETY: retire before releasing any graph resources.
+                let dt = gpu.wait_cmd(unsafe { gpu.run_items_async(&items)? })?;
                 pushes.clear();
                 meta.clear();
                 Ok(dt)
@@ -1105,7 +1106,8 @@ impl Qwen4Prefill {
                                     .zip(moe_pushes.iter())
                                     .map(|(&(pi, gx, gy, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, 1, bar))
                                     .collect();
-                                g.run_items_async(&items)
+                                // SAFETY: the streamer retires this ticket before returning or reusing its stage.
+                                unsafe { g.run_items_async(&items) }
                             },
                         )?;
                         idx = end;
@@ -1245,9 +1247,9 @@ impl Qwen4Prefill {
                 }
             }
             if !tail_items.is_empty() {
-                total_secs += gpu.run_items(&tail_items, 1)?;
+                total_secs += gpu.wait_cmd(unsafe { gpu.run_items_async(&tail_items)? })?;
             }
-            streamer.drain_stage_inflight();
+            streamer.drain_stage_inflight()?;
             return Ok(total_secs);
         }
 

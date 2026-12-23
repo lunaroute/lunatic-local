@@ -41,6 +41,9 @@ pub mod moe_stream;
 #[cfg(all(feature = "vulkan", target_os = "macos"))]
 pub mod nemochonk;
 pub mod nemochonk_config;
+pub mod nemotron3_diar;
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub mod nemotron3_diar_gpu;
 pub mod nemotron_asr;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_asr_gpu;

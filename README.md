@@ -38,16 +38,18 @@
 | [AMD Strix Point · Radeon 890M](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md) | **39** | Sampled code | `UD-IQ4_XS` |
 | [Intel Panther Lake · Arc B390](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#seeded-responses-benchmark) | **38** | Sampled code | `UD-IQ4_XS` |
 | [Apple M4 Max · 128 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-max.md) | **98** | Code generation | `UD-IQ4_XS` |
+| [NVIDIA DGX Spark · GB10 128 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | **75 / 205–248** | Code & JSON, plain / DFlash-2 (`267` `UD-IQ2_M`) | `UD-IQ4_XS` |
 | [GeForce RTX 5060 Ti · 16 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md) | **124 / 202** | 128 tokens, plain / MTP | `UD-IQ2_M` |
 | [GeForce RTX 3090 · 24 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx3090.md) | **176 / 256** | 128 tokens, plain / MTP | `UD-IQ4_XS` |
 
-RTX results show plain decoding first, then multi-token prediction (MTP). Prompts, quantization, and sampling vary across machines, so these figures aren't a head-to-head comparison.
+NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or MTP). Prompts, quantization, and sampling vary across machines, so these figures aren't a head-to-head comparison.
 
 <details>
 <summary><strong>More workloads:</strong> code edits, decisions, translation, transcription, and speech</summary>
 
 | Task | Hardware | Measured result |
 | :--- | :--- | :--- |
+| [Edit Rust with Qwen4-35B (`BurstEdit`)](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | 259–288 tokens/s end to end (`300–341` decode); `762` tokens/s across 16 HF `NVFP4` slots |
 | [Edit Python with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | Apple M4 · 16 GB | 131–134 tokens/s |
 | [Score two questions with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md) | Intel Arc B390 | 568 ms end to end |
 | [Translate with Hy-MT3-1.8B](recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) | AMD Radeon 890M | 286 tokens/s total across 16 requests in 8 languages |
@@ -56,7 +58,7 @@ RTX results show plain decoding first, then multi-token prediction (MTP). Prompt
 
 </details>
 
-[Full benchmarks and methodology](docs/BENCHMARKS.md) · [Qwen4 comparison chart](assets/benchmarks-qwen4.svg) · [RTX 5090](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md) · [RTX PRO 6000](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtxpro6000.md)
+[Full benchmarks and methodology](docs/BENCHMARKS.md) · [Qwen4 comparison chart](assets/benchmarks-qwen4.svg) · [DGX Spark (GB10)](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) · [RTX 5090](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md) · [RTX PRO 6000](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtxpro6000.md)
 
 > **Run locally when you can. Scale with [LunaRoute](https://www.lunaroute.com/) when you need more.**
 >
@@ -74,6 +76,7 @@ RTX results show plain decoding first, then multi-token prediction (MTP). Prompt
 | **Calibrated decisions** | Every general-purpose language model above, or the dedicated **Nemotron-3.5-Decision-8B** encoder |
 | **Text translation** | [Tencent Hy-MT3-1.8B](recipes/hy-mt3-1.8b/) |
 | **Speech to text** | [Cohere Transcribe 2.0 Nano and Full](recipes/cohere-transcribe-2.0/), [Whisper Large v3 and Turbo](recipes/whisper-v3/), [Nemotron 3.5 ASR Streaming](recipes/nemotron-3.5-asr/), [Nemotron 3.5 Transcribe 30B](recipes/nemotron-3.5-transcribe/) |
+| **Speaker diarisation** | [Nemotron-3-Diarization](recipes/nemotron-3-diarization/) on Apple Silicon: who spoke when, and speaker-labelled transcripts with Cohere Transcribe 2.0 or Nemotron 3.5 ASR ([guide](docs/SPEECH.md#speaker-diarisation)) |
 | **Text to speech** | [Qwen3-TTS-12Hz](docs/SPEECH.md#text-to-speech) 0.6B and 1.7B, with preset voices (CustomVoice) or a reference recording (Base) |
 
 Use `./lunatic-local catalog` to browse model and quantization presets by hardware. `./lunatic-local probe` estimates which ones fit **your** machine. Neither command downloads weights.
@@ -168,7 +171,11 @@ model=./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 
 For a smaller memory budget, see the [16 GB Mac](https://github.com/lunaroute/lunatic-local/blob/main/recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) or [16 GB RTX 5060 Ti](https://github.com/lunaroute/lunatic-local/blob/main/recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md) recipe. Match the agent’s context limit to the server’s `--ctx`.
 
-**Larger MoE models with less RAM:** for `qwen4exp` and `qwen35moe` GGUFs, `serve` enables automatic NVMe expert streaming when the full model exceeds the working set but the pinned trunk + KV/state + at least 1/16 of routed experts fit. `--moe-stream auto` is the default; no flag is required. `--moe-stream off` disables it and `on` forces it. `--moe-cache-mb <MiB>` sets the wired expert-slot budget (and forces streaming under `auto`), `--moe-cache-bias <FLOAT>` opts into tail-rank residency tie-breaking (default `0` = lossless), and `--moe-profile` / `--no-moe-profile` control `<model>.moe.prof` routing telemetry. `probe` reports `streaming_moe`; `info` prints the streaming fit. The first load builds `<model>.moe.qsc`; keep it. See the [16 GiB Apple M4 streaming benchmarks](docs/BENCHMARKS.md#moe-nvme-expert-streaming-on-16-gib-apple-silicon).
+**Larger MoE models with less RAM:** `serve` can stream routed experts from NVMe for `qwen4exp` and `qwen35moe` GGUFs without lowering the quantization. `--moe-stream auto` is the default; `off` disables streaming and `on` forces it. A positive `--moe-cache-mb <MiB>` also forces streaming under `auto` and caps **expert slots only**, not process RAM. Keep `--moe-cache-bias 0` (default) for lossless routing. `--moe-profile` / `--no-moe-profile` control `<model>.moe.prof`. Keep the first load’s `<model>.moe.qsc` for subsequent starts.
+
+On Linux integrated Vulkan, run `lunatic-local info model.gguf --ctx 1024 --slots 1` in the same memory scope and with the same options as `serve`. `probe` is an estimate. The loader reserves space for the trunk, context, scratch and staging, then splits large expert pools across Vulkan buffers. Under pressure it can omit extra history banks, an automatic drafter or a sibling vision projector; check the startup report. Bundled sidecars need substantial additional disk space. `LUNATIC_MOE_DIRECT_GGUF=1` selects a smaller sidecar **at creation**, not direct I/O. See [Linux Arc B390 measurements](docs/BENCHMARKS.md#linux-vulkan-moe-streaming-on-arc-b390) and [16 GiB Apple M4 measurements](docs/BENCHMARKS.md#moe-nvme-expert-streaming-on-16-gib-apple-silicon).
+
+**Drafting with streamed experts on Arc B390:** Qwen4 supports [DFlash-2 and prediction-based lookup](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#drafting-with-nvme-expert-streaming). With an 8 GiB expert budget, DFlash-2 improved short Mix-33G Python and JSON decode by 29% and 45% over `--no-draft`, but not prose. [Streamed MTP results](docs/BENCHMARKS.md#qwen4-drafting-with-streamed-experts) are experimental; the Linux Vulkan server disables native MTP when streaming experts.
 
 **3. Run a read-only task with Claude Code.** With the `claude` CLI installed, open a second terminal in a trusted project that has a `README.md`. Check that the server lists your model, then start the agent:
 
@@ -183,12 +190,13 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local \
 
 `local` is a placeholder, not a real API key. Only the `Read` tool is enabled for this task. The model requests a file, Claude Code reads it, and the model uses the contents to report its findings.
 
-**Using a different agent?** Configure its model provider with the model ID from `/v1/models` and the appropriate base URL:
+**Using a different agent?** Configure its model provider with the model ID from `/v1/models` (or `/models`, which reports runtime `context_length` / `max_input_tokens`, vision modalities, tool calling, and thinking effort capabilities across OpenAI, Anthropic, OpenRouter, vLLM, and llama.cpp schemas) and the appropriate base URL:
 
-| API | Base URL |
+| API / Harness | Base URL / Env |
 | :--- | :--- |
-| OpenAI Responses | `http://127.0.0.1:8080/v1` |
+| OpenAI Chat / Responses | `http://127.0.0.1:8080/v1` |
 | Anthropic Messages | `http://127.0.0.1:8080` |
+| Pi (`pi` zero-config auto-discovery via `/models` + `/props`) | `LLAMA_BASE_URL=http://127.0.0.1:8080` |
 
 <details>
 <summary><strong>Route a failing test with the same model</strong></summary>
@@ -231,7 +239,7 @@ cargo build --release --locked --features metal --bin lunatic-local
 # Linux AMD or Intel
 cargo build --release --locked --features vulkan --bin lunatic-local
 
-# Linux NVIDIA
+# Linux NVIDIA (x86-64 Ampere/Blackwell or ARM64 NVIDIA DGX Spark GB10)
 cargo build --release --locked --no-default-features --features cuda --bin lunatic-local
 ```
 

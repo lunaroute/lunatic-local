@@ -52,6 +52,80 @@ fn make_valid_expert_streams(c: Canonical, rows: usize, k: usize, n_exp: usize, 
     (codes, params)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "set TMPDIR to a local Btrfs directory with direct I/O"]
+fn cold_bundle_import() {
+    use std::process::Command;
+    let gpu = Gpu::new().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("bundle");
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    assert!(Command::new("chattr").arg("+m").arg(&path).status().unwrap().success());
+    let bytes = det_bytes(123, 128 * 1024);
+    file.write_all(&bytes).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let file = std::fs::File::open(&path).unwrap();
+    let pages = || {
+        let res = Command::new("fincore").args(["-nro", "PAGES"]).arg(&path).output().unwrap();
+        assert!(res.status.success());
+        String::from_utf8(res.stdout).unwrap().trim().parse::<usize>().unwrap()
+    };
+    let output = Command::new("filefrag").arg("-v").arg(&path).output().unwrap();
+    assert!(output.status.success() && !String::from_utf8_lossy(&output.stdout).contains("encoded"));
+    let mut io = gpu.open_bundle_io(&file, true).unwrap();
+    let slots = gpu.alloc_imported_expert(bytes.len() as u64).unwrap();
+    let alias = gpu.subview(&slots, 16384, 16384).unwrap();
+    let out = gpu.alloc_readback(bytes.len() as u64).unwrap();
+    let ops: Vec<_> = (0..8).map(|i| LbaIoOp { file_off: i * 16384, dst_off: i * 16384, byte_len: 16384 }).collect();
+    for direct in [false, true] {
+        assert!(Command::new("python3").args(["-c", "import sys,os; f=open(sys.argv[1],'rb'); os.posix_fadvise(f.fileno(),0,0,os.POSIX_FADV_DONTNEED)"]).arg(&path).status().unwrap().success());
+        assert_eq!(pages(), 0);
+        let buf = if direct { &slots } else { &out };
+        let tk = unsafe { io.submit_reads(buf, &ops, false) }.unwrap();
+        if direct {
+            assert_ne!(tk.0, 0);
+            assert!(unsafe { io.submit_reads(&alias, &ops[..1], true) }.is_err());
+        }
+        io.wait(tk).unwrap();
+        let resident_pages_after = pages();
+        eprintln!("imported={direct}: {resident_pages_after} resident pages");
+        if direct {
+            assert_eq!(resident_pages_after, 0);
+            assert!(io.wait(tk).is_err());
+        } else {
+            assert!(resident_pages_after > 0);
+        }
+    }
+    gpu.write_buf(&out, &vec![0; bytes.len()]).unwrap();
+    let pipe = vk::consume_pipe(&gpu, &out, &slots, &out).unwrap();
+    gpu.run(&pipe, &vk::flag_push(5, 0, (bytes.len() / 4) as u32), 1, 1).unwrap();
+    let mut got = vec![0; bytes.len()];
+    gpu.read_buf(&out, &mut got).unwrap();
+    assert_eq!(got.iter().zip(std::fs::read(&path).unwrap()).position(|(&a, b)| a != b), None);
+    std::fs::rename(&path, tmp.path().join("old")).unwrap();
+    std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+    let misaligned = LbaIoOp { file_off: 1, ..ops[0] };
+    let tk = unsafe { io.submit_reads(&slots, &[misaligned], true) }.unwrap();
+    io.wait(tk).unwrap();
+    gpu.read_buf(&slots, &mut got[..16384]).unwrap();
+    assert_eq!(&got[..16384], &bytes[1..16385]);
+    assert!(unsafe { io.submit_reads(&slots, &[ops[0], ops[0]], true) }.is_err());
+    let eof = LbaIoOp { file_off: bytes.len() as u64, ..ops[1] };
+    let failed = unsafe { io.submit_reads(&slots, &[ops[0], eof], false) }.unwrap();
+    assert!(io.wait(failed).is_err());
+    io.shutdown().unwrap();
+    io.shutdown().unwrap();
+    assert!(unsafe { io.submit_reads(&slots, &ops, false) }.is_err());
+    let pending = gpu.open_bundle_io(&file, true).unwrap();
+    let tk = unsafe { pending.submit_reads(&slots, &ops, true) }.unwrap();
+    assert_ne!(tk.0, 0);
+    drop(pending);
+    gpu.read_buf(&slots, &mut got).unwrap();
+    assert_eq!(got.iter().zip(&bytes).position(|(a,b)| a != b), None);
+}
+
 #[test]
 fn direct_expert_io_streams_single_and_batched_16k_bundles_into_wired_gpu_slots() {
     let Ok(gpu) = Gpu::new() else {
@@ -77,7 +151,7 @@ fn direct_expert_io_streams_single_and_batched_16k_bundles_into_wired_gpu_slots(
     let io = gpu.open_expert_io(&file_path).unwrap();
 
     // 1. Single synchronous miss (`n_ops == 1`, high_priority = true -> `F_NOCACHE` pread fast path)
-    let t1 = io
+    let t1 = unsafe { io
         .submit_reads(
             &pool_buf,
             &[LbaIoOp {
@@ -86,12 +160,11 @@ fn direct_expert_io_streams_single_and_batched_16k_bundles_into_wired_gpu_slots(
                 byte_len: stride,
             }],
             true,
-        )
-        .unwrap();
+        ) }.unwrap();
     io.wait(t1).unwrap();
 
     // 2. Batched LBA-sorted DMA (`n_ops == 3` -> `MTLIOCommandQueue` + `MTLSharedEvent` hardware DMA path!)
-    let t2 = io
+    let t2 = unsafe { io
         .submit_reads(
             &pool_buf,
             &[
@@ -100,8 +173,7 @@ fn direct_expert_io_streams_single_and_batched_16k_bundles_into_wired_gpu_slots(
                 LbaIoOp { file_off: (7 * stride) as u64, dst_off: (1 * stride) as u64, byte_len: stride },
             ],
             false,
-        )
-        .unwrap();
+        ) }.unwrap();
     io.wait(t2).unwrap();
 
     let mut got = vec![0u8; pool_slots * stride];
@@ -281,9 +353,13 @@ fn strided_slot_pool_gemv_and_moe_mm_match_packed_bit_identically() {
         assert_eq!(y_ref, y_str, "Q4_K M=4 dedup strided must be bit-identical to packed");
 
         // Grouped prefill `qwen4_moe_mm` (`MODE=0`, `BN=32`) parity check (requires hardware CoopMat on Vulkan)
-        if !cfg!(target_os = "macos") && !gpu.coop_mat_f16 {
+        let cm = &gpu.coopmat;
+        let wave32 = gpu.has_ssc && gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 && gpu.coop_mat_f16;
+        if !cfg!(target_os = "macos") && !(cm.supported && (cm.f16_m == 8 || wave32)) {
+            eprintln!("skipping grouped prefill: no XMX or Wave32 WMMA");
             return;
         }
+        eprintln!("grouped prefill: {} F16 {}x{}x{}", gpu.info().lines().next().unwrap_or("GPU"), cm.f16_m, cm.f16_n, cm.f16_k);
         let x_f16: Vec<u16> = (0..(4 * k))
             .map(|i| half::f16::from_f32(((i % 19) as f32 - 9.0) * 0.05).to_bits())
             .collect();

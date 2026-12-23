@@ -968,7 +968,7 @@ fn anchor_stride(chunk_cap: usize) -> usize {
     std::env::var("QWEN4_ANCHOR_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(chunk_cap).clamp(16, 8192)
 }
 
-fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
+pub fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
     let target = format!("blk.{n_layer}.nextn.eh_proj.weight");
     let has_mtp_blk = |p: &Path| -> bool {
         p.is_file()
@@ -1050,6 +1050,8 @@ pub struct Qwen4Gpu {
     cmd_copy_mtp_chain: Option<RecordedCmd>,
     prefill: Option<Qwen4Prefill>,
     pipes: Vec<Pipe>,
+    // Drain outstanding writes before releasing their destinations (field drop order).
+    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
     keep: Vec<Buf>,
     n_state_slots: usize,
     live_slot: usize,
@@ -1107,7 +1109,6 @@ pub struct Qwen4Gpu {
     scratch_res_in: Vec<f32>,
     scratch_ple_in: Vec<f32>,
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
     stream_bridges: std::collections::HashMap<usize, Vec<RecordedCmd>>,
     stream_shexp_only: Vec<RecordedCmd>,
     stream_hit_shexp: Vec<RecordedCmd>,
@@ -1290,6 +1291,15 @@ impl Qwen4Gpu {
         draft_path_override: Option<&Path>,
         slots: usize,
     ) -> Result<Self> {
+        Self::new_planned(g, cfg, sc, gpu, ctx, batch_m, ple_path_override, load_mtp, draft_path_override, slots,
+            #[cfg(target_os = "linux")] None)
+    }
+
+    pub fn new_planned(
+        g: &Gguf, cfg: &Qwen4Config, sc: &Sidecar, gpu: &Gpu, ctx: u32, batch_m: usize,
+        ple_path_override: Option<&Path>, load_mtp: bool, draft_path_override: Option<&Path>, slots: usize,
+        #[cfg(target_os = "linux")] plan: Option<&crate::moe_stream::linux::LoadPlan>,
+    ) -> Result<Self> {
         let e = cfg.n_embd as usize;
         let hc = cfg.hc_mult as usize;
         let hc_dim = cfg.hc_dim() as usize;
@@ -1300,15 +1310,19 @@ impl Qwen4Gpu {
 
         // Discover or open standalone block-8 DFlash 2 drafter (`dflash-Qwen4-35B-A3B-*.gguf`) first!
         // When DFlash 2 is loaded, skip loading 1-token MTP so we save ~1 GiB of UMA!
-        let df2_path = if draft_path_override.is_some() || load_mtp {
+        let discover = || if draft_path_override.is_some() || load_mtp {
             discover_qwen4_dflash2(&g.path, draft_path_override)
-        } else {
-            None
-        };
+        } else { None };
+        #[cfg(target_os = "linux")]
+        let df2_path = plan.map_or_else(discover, |p| p.draft_path.clone());
+        #[cfg(not(target_os = "linux"))]
+        let df2_path = discover();
         let dflash2 = if let Some(ref dp) = df2_path {
             match Qwen4DFlash2Gpu::open(dp, g, sc, gpu, pf_ncap().max(batch_m).max(8)) {
                 Ok(df) => Some(df),
                 Err(err) => {
+                    #[cfg(target_os = "linux")]
+                    if plan.is_some_and(|p| p.draft_required) { return Err(err); }
                     eprintln!("qwen4: warning: failed to load DFlash2 drafter {}: {err:#}", dp.display());
                     None
                 }
@@ -1319,6 +1333,8 @@ impl Qwen4Gpu {
 
         let is_moe_streaming = !sc.bundles().is_empty();
         let load_mtp_eff = load_mtp && dflash2.is_none() && !is_moe_streaming;
+        #[cfg(target_os = "linux")]
+        let load_mtp_eff = load_mtp_eff && plan.is_none_or(|p| p.draft && p.draft_path.is_none());
         let inline_mtp = load_mtp_eff && cfg.nextn_layers > 0 && sc.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_some();
         let ext_mtp = if load_mtp_eff && !inline_mtp {
             if let Some(mp) = find_external_mtp_gguf(&g.path, n_layer) {
@@ -1650,6 +1666,7 @@ impl Qwen4Gpu {
                 k_exp,
                 m_cap,
                 kv_res,
+                #[cfg(target_os = "linux")] plan,
             )?;
             for (il, blk) in blocks.iter_mut().enumerate() {
                 let lb = ms.layer_bindings(il);
@@ -2952,6 +2969,8 @@ impl Qwen4Gpu {
             let used_after_base = used.saturating_add(slots as u64 * per_slot);
             let soft_cap = heap.saturating_sub(heap / 10); // keep >=10% UMA headroom after bonus anchors
             let bonus_room = soft_cap.saturating_sub(used_after_base).min(BONUS_ANCHOR_CAP_BYTES);
+            #[cfg(target_os = "linux")]
+            let bonus_room = if plan.is_some() { 0 } else { bonus_room };
             let bonus_anchors = if anchor_bytes > 0 {
                 ((bonus_room / anchor_bytes) as usize).min((anchors_per_slot() - 1) * slots)
             } else {
@@ -3182,7 +3201,10 @@ impl Qwen4Gpu {
             .with_context(|| format!("missing MoE streaming bridge graph for key {bridge_key}"))?;
         let n_layer = self.cfg.n_layer() as usize;
         let k_exp = self.cfg.n_expert_used as usize;
-        let mut secs = gpu.submit_recorded(&bridges[0])?;
+        // SAFETY: every command uses this graph's storage, which outlives the scoped guard.
+        let submit = |cmd: &RecordedCmd| unsafe { gpu.submit_recorded_async(cmd) }
+            .map(|tk| crate::moe_stream::StreamWork::new(gpu, tk));
+        let mut secs = submit(&bridges[0])?.wait()?;
         for il in 0..n_layer {
             if m == 1 && bridge_key == 1 {
                 match streamer.prepare_decode_m1_pipelined(
@@ -3204,8 +3226,7 @@ impl Qwen4Gpu {
                             k_exp,
                             pin_gen,
                         )?;
-                        let tk = gpu.submit_recorded_async(&bridges[il + 1])?;
-                        secs += gpu.wait_cmd(tk)?;
+                        secs += submit(&bridges[il + 1])?.wait()?;
                     }
                     crate::moe_stream::DecodeM1Plan::SplitHitMiss {
                         class_idx,
@@ -3219,7 +3240,7 @@ impl Qwen4Gpu {
                         } else {
                             &self.stream_shexp_only[il]
                         };
-                        let hit_tk = gpu.submit_recorded_async(hit_cmd)?;
+                        let hits = submit(hit_cmd)?;
                         streamer.enqueue_deep_lookahead(
                             gpu,
                             &self.keep,
@@ -3230,19 +3251,16 @@ impl Qwen4Gpu {
                             k_exp,
                             pin_gen,
                         )?;
-                        secs += gpu.wait_cmd(hit_tk)?;
+                        secs += hits.wait()?;
                         let all_ready = streamer.wait_slots_gate_up_ready(class_idx, &pending_slots)?;
                         gpu.write_buf_at(&self.keep[self.i_exp_ids], 0, bytemuck::cast_slice(&miss_ids))?;
 
                         if all_ready {
-                            let next_tk = gpu.submit_recorded_async(&self.stream_miss_and_next[il])?;
-                            secs += gpu.wait_cmd(next_tk)?;
+                            secs += submit(&self.stream_miss_and_next[il])?.wait()?;
                         } else {
-                            let gu_tk = gpu.submit_recorded_async(&self.stream_miss_gate_up[il])?;
-                            secs += gpu.wait_cmd(gu_tk)?;
+                            secs += submit(&self.stream_miss_gate_up[il])?.wait()?;
                             streamer.wait_slots_all_ready(class_idx, &pending_slots)?;
-                            let dn_tk = gpu.submit_recorded_async(&self.stream_miss_down_and_next[il])?;
-                            secs += gpu.wait_cmd(dn_tk)?;
+                            secs += submit(&self.stream_miss_down_and_next[il])?.wait()?;
                         }
                     }
                 }
@@ -3255,7 +3273,7 @@ impl Qwen4Gpu {
                     self.i_exp_rw,
                     k_exp,
                 )?;
-                secs += gpu.submit_recorded(&bridges[il + 1])?;
+                secs += submit(&bridges[il + 1])?.wait()?;
             } else {
                 streamer.resolve_verify_dedup(
                     gpu,
@@ -3267,7 +3285,7 @@ impl Qwen4Gpu {
                     m,
                     k_exp,
                 )?;
-                secs += gpu.submit_recorded(&bridges[il + 1])?;
+                secs += submit(&bridges[il + 1])?.wait()?;
             }
         }
         Ok(secs)

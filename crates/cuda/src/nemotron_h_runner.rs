@@ -334,6 +334,13 @@ impl NemotronHRunner {
         }
     }
 
+    pub fn trained_ctx_len(&self) -> usize {
+        match &self.inner {
+            NhInner::Tp1(r) => r.cfg.ctx_len as usize,
+            NhInner::Tp2 { rank0, .. } => rank0.cfg.ctx_len as usize,
+        }
+    }
+
     pub fn device_names(&self) -> Vec<String> {
         match &self.inner {
             NhInner::Tp1(r) => vec![r.device_name()],

@@ -31,8 +31,7 @@ pub struct LbaReadOp {
 
 /// Platform-specific async NVMe -> GPU/UMA slot DMA driver:
 /// - macOS: `F_NOCACHE` `PreadPool` (`n == 1`) + `MTLIOCommandQueue` (`n >= 2` / lookahead)
-/// - Linux UMA Vulkan (AMD Strix / Intel Xe): `io_uring` `IORING_OP_READ_FIXED` + `O_DIRECT`
-/// - Linux Discrete Vulkan / CUDA: `io_uring` `O_DIRECT` + Tier-2 pinned RAM victim cache / `cuFile` GDS
+/// - Linux UMA Vulkan: bounded `pread` workers for imported direct buffers; buffered otherwise.
 pub trait AsyncExpertIo: Send + Sync {
     fn submit_ops(&self, ops: &[LbaReadOp], high_priority: bool) -> Result<IoTicket>;
     fn is_ready(&self, ticket: IoTicket) -> bool;
@@ -52,8 +51,9 @@ pub fn coalesce_lba_ops(ops: &mut Vec<LbaReadOp>) {
     for read_idx in 1..ops.len() {
         let cur = ops[read_idx];
         let prev = &mut ops[write_idx];
-        if prev.file_off + prev.byte_len as u64 == cur.file_off
-            && prev.dst_byte_off + prev.byte_len as u64 == cur.dst_byte_off
+        if prev.file_off.checked_add(prev.byte_len as u64) == Some(cur.file_off)
+            && prev.dst_byte_off.checked_add(prev.byte_len as u64) == Some(cur.dst_byte_off)
+            && prev.byte_len.checked_add(cur.byte_len).is_some()
         {
             prev.byte_len += cur.byte_len;
         } else {

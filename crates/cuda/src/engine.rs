@@ -3491,6 +3491,35 @@ impl CudaEngine {
         }
     }
 
+    /// Model's architectural / pre-training context window ceiling (as distinct from runtime `slot_ctx_cap()`).
+    pub fn trained_ctx_len(&self) -> usize {
+        match self {
+            Self::InklingTp1(r) => {
+                if r.cfg.text.model_max_length > 0 {
+                    r.cfg.text.model_max_length
+                } else {
+                    262_144
+                }
+            }
+            Self::InklingTp2(tp) => {
+                if tp.rank0.cfg.text.model_max_length > 0 {
+                    tp.rank0.cfg.text.model_max_length
+                } else {
+                    262_144
+                }
+            }
+            Self::Qwen4Tp1 { runner, .. } => runner.full_cfg.ctx_len as usize,
+            Self::Qwen4Tp2(tp) => tp.rank0.full_cfg.ctx_len as usize,
+            Self::Qwen4Pp(pp) => pp.lead.full_cfg.ctx_len as usize,
+            Self::FlintTp1(r) => r.full_cfg.max_ctx as usize,
+            Self::FlintTp2(tp) => tp.rank0.full_cfg.max_ctx as usize,
+            Self::Qwen35Tp1 { runner, .. } => runner.full_cfg.max_ctx as usize,
+            Self::Qwen35Tp2(tp) => tp.rank0.full_cfg.max_ctx as usize,
+            Self::GlimmerTp1(r) => r.cfg.max_ctx as usize,
+            Self::GlimmerTpN(g) => g.cfg.max_ctx as usize,
+        }
+    }
+
     /// High-level chat entry point: resets Inkling (preserving pinned-host PrefixCache) or restores
     /// Qwen4/Flint/Qwen35's GPU PrefixSlot, then streams generation.
     pub fn chat_stream(
@@ -3519,9 +3548,24 @@ impl CudaEngine {
             }
             _ => {
                 let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let is_q4_tp1 = matches!(self, Self::Qwen4Tp1 { .. });
                 let use_mtp = self.has_mtp()
-                    && (greedy || (self.is_qwen4() && sample.is_some_and(|(sc, _)| Qwen4Cuda::can_stochastic_mtp(sc))));
+                    && (greedy
+                        || (self.is_qwen4()
+                            && sample.is_some_and(|(sc, _)| {
+                                Qwen4Cuda::can_stochastic_mtp(sc)
+                                    || crate::qwen4::can_gpu_row_sample(is_q4_tp1, 1, sc)
+                            })));
                 let hit = self.restore_prefix_or_reset(ids, use_mtp)?;
+                match self {
+                    Self::Qwen4Tp1 { runner, .. } => {
+                        runner.seed_prediction_before_prefill(ids, hit, prediction_tokens, shadow_views);
+                    }
+                    Self::Qwen4Tp2(tp) => {
+                        tp.rank0.seed_prediction_before_prefill(ids, hit, prediction_tokens, shadow_views);
+                    }
+                    _ => {}
+                }
                 let suffix = &ids[hit..];
                 let (out, mut stats) = match self {
                     Self::FlintTp1(r) => {
@@ -3612,12 +3656,20 @@ impl CudaEngine {
                     out.push(t);
                     sink(t)
                 };
-                let stats = if greedy && runner.has_dflash() && runner.dflash_is_synced() {
-                    runner.generate_stream_dflash(ids, max_new, &mut wrapped)?
+                let stats = if runner.has_dflash() && runner.dflash_is_synced() {
+                    if greedy {
+                        runner.generate_stream_dflash(ids, max_new, &mut wrapped)?
+                    } else {
+                        runner.generate_stream_dflash_sampled(ids, max_new, sample, &mut wrapped)?
+                    }
                 } else if greedy && runner.has_mtp && *n_draft > 0 {
                     runner.generate_stream_mtp(ids, max_new, *n_draft, &mut wrapped)?
                 } else if let Some((sc, seed)) = sample {
-                    if !greedy && runner.has_mtp && *n_draft > 0 && Qwen4Cuda::can_stochastic_mtp(sc) {
+                    if !greedy
+                        && runner.has_mtp
+                        && *n_draft > 0
+                        && (crate::qwen4::can_gpu_row_sample(true, 1, sc) || Qwen4Cuda::can_stochastic_mtp(sc))
+                    {
                         runner.generate_stream_mtp_sampled_synced(ids, max_new, *n_draft, sc, seed, None, &mut wrapped)?
                     } else {
                         runner.generate_stream(ids, max_new, sample, &mut wrapped)?
@@ -3878,10 +3930,20 @@ impl CudaEngine {
         max_new: usize,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        self.generate_stream_plain_qwen4_sampled(ids, max_new, None, sink)
+    }
+
+    pub fn generate_stream_plain_qwen4_sampled(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
         match self {
             Self::Qwen4Tp1 { runner, .. } => {
                 let mut out = Vec::with_capacity(max_new.min(256));
-                let stats = runner.generate_stream(ids, max_new, None, &mut |t| {
+                let stats = runner.generate_stream(ids, max_new, sample, &mut |t| {
                     out.push(t);
                     sink(t)
                 })?;
@@ -4154,6 +4216,10 @@ impl Tp2Qwen4Hf {
 
     pub fn slot_ctx_cap(&self) -> usize {
         self.rank0.slot_ctx_cap()
+    }
+
+    pub fn trained_ctx_len(&self) -> usize {
+        self.rank0.cfg.max_position_embeddings
     }
 
     pub fn device_names(&self) -> &[String; 2] {

@@ -1,12 +1,12 @@
 # lunatic-local — Hardware Benchmarks, Model Notes & Tuning Reference
 
-Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
+Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz, Nemotron-3-Diarization), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
 
 > Back to [README.md](../README.md) · Per-model serving guides: [recipes/](../recipes/) · Agent guide: [AGENTS.md](../AGENTS.md)
 
 ---
 
-## Apple Silicon Model Notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B & Qwen3-TTS-12Hz)
+## Apple Silicon Model Notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz & Nemotron-3-Diarization)
 
 ### Hy-MT3-1.8B translation on Apple Silicon
 
@@ -282,6 +282,49 @@ python3 scripts/compare_glimmer.py compare /tmp/meta.json /tmp/local.json
 This measures warmed, single-request end-to-end tokens/s including prefill and HTTP, not pure decode. It reports median paired speedup only for tasks where every pair has identical visible text, finish reason and token counts. `null` means inspect the recorded responses, not a speed win. Repeat in reverse order to check thermal effects. These scripts do not establish model quality or peak hardware throughput.
 
 
+### Nemotron-3-Diarization (speaker diarisation) on Apple Silicon Metal
+
+`nvidia/Nemotron-3-Diarization` labels who spoke when, up to 8 speakers, over whole recordings of any length (offline mode: 340-frame chunks, 40 frames of look-ahead, 264-frame speaker cache). It does not transcribe. `lunatic-local diarize` writes RTTM or JSON, and `transcribe --diarizer` / `serve --diarizer` attach its speakers to Cohere Transcribe 2.0 or Nemotron 3.5 ASR words. Metal only (Vulkan and Linux are not supported yet). Recipe and commands: [recipes/nemotron-3-diarization](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md).
+
+All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,719,476,736 B) with `lunatic-local` built `--release --features metal`. Each states the commit it was measured on, named as it is on this branch (based on lunatic-local `c30cd85`); `2916c7d` is the diariser as submitted. The `2916c7d` speed row and the timings, memory, DER and parity that follow it were measured on `2916c7d` on `c30cd85`, in one session with nothing else on the GPU. The other speed rows and the step profile were measured during tuning, on earlier lunatic-local bases.
+
+**Speed** (`perf_diar --runs 3 --warmup 1`, median, 99.7 min Lisp talk, 5983.4 s, 16 kHz mono WAV). Each row was measured in its own session, and the same binary's speed differs by up to about a third between sessions, so compare figures within a row, not across rows:
+
+| commit | change | total | RTFx |
+|---|---|---:|---:|
+| `21737e1` | first complete engine (mel, embed, 220 encoder steps, speaker cache) | 5.21 s | 1149 |
+| `ca33fdb` | each chunk's log-mel is computed during the previous step | 5.98 s (6.22 s before, medians of the 10 pairs outside two contention spikes; faster in 11 of all 12 alternating pairs, the slower one being a spike pair, 6.05 s vs 9.22 s) | |
+| `513e615` | split-K `o_proj` and `fc2`, partials added by the next LayerNorm | 4.55 s (4.93 s before; 13 of 14 gated pairs faster, median 7 %) | |
+| `513e615` | alternated with `21737e1` in one pair with the GPU otherwise idle | 4.39 s (5.27 s for `21737e1` in that pair) | 1364 (1134) |
+| `2916c7d` | the diariser as submitted (no diariser change since `513e615`), on `c30cd85`; median of ten `perf_diar` runs (5.68 to 6.38 s) | **6.11 s** | **979** |
+
+- Reference: PyTorch f16 (`tools/diar_reference/run_reference.py --device mps --dtype f16`, features plus model) on the same GPU and file, alternated with `perf_diar` at `2916c7d` in three pairs: 7.84, 6.57 and 6.54 s against 6.02, 5.80 and 6.01 s. The port was faster in every pair, by 9 to 30 %. In two earlier sessions the same diariser code took 4.60 s (PyTorch 5.63 s) and 5.62 s (PyTorch 6.79 and 7.29 s).
+- `c30cd85` changes the shared `qwen4_mm` GEMM's shared-memory tile padding, which the diariser's GEMMs use. Alternated with the same diariser code on the previous base (`ecf2582`) in seven pairs, the median difference was +26 ms (0.4 %), and `2916c7d` was faster in 3 of the 7: no difference within the noise.
+- `lunatic-local diarize` on the same file at `2916c7d`: 5.21 and 5.16 s total, 5.11 and 5.06 s of it in the encoder steps (1149x and 1160x real time).
+- Noise: during tuning the GPU was shared with a running Qwen4 server and other work. The same binary run against itself differed by -10.9 to +14.0 % in paired runs, so a single pair resolves nothing under about 15 %. Only changes that were faster in nearly every alternating pair were kept. In the `2916c7d` session `profile_step` gave a whole step of 25.2 to 29.0 ms on both bases (attention 7.6 to 8.1 ms), against 19.47 ms in a quiet session: the session, not the code, sets the speed.
+- Step profile at `513e615` (`profile_step`, a 684-frame step, GPU idle, whole step 19.20 ms, down from 21.55 ms at `21737e1`; 19.47 ms at `2916c7d`): attention 5.03 ms (26.2 %), `fc2` 3.97 ms (20.7 %), `fc1` 3.92 ms (20.4 %), `qkv` 3.21 ms (16.7 %), `o_proj` 1.27 ms (6.7 %), LayerNorm 0.73 ms (3.8 %), RoPE split 0.33 ms (1.7 %), GELU 0.18 ms (0.9 %).
+- Tried and not kept (no gain over the whole file beyond noise, or slower): smaller GEMM tiles (32x16), a 32-query-row attention kernel, f16 accumulation.
+- **Open tuning candidate: attention.** At about 26 % of a step it is the largest single kind. A new kernel (for example 64-key blocks with fewer barriers and rescales) is estimated, not measured, to give 3-5 % and has not been built. The GEMMs already fill their last wave of threadgroups; a faster GEMM would mean changing the shared `qwen4_mm` kernel.
+
+**Memory** (99.7 min file, `lunatic-local diarize` at `2916c7d`):
+
+| measure | value |
+|---|---:|
+| maximum resident set size (`/usr/bin/time -l`) | 846,921,728 B (about 847 MB) |
+| macOS peak memory footprint (counts GPU-mapped memory) | 1,229,980,992 B (about 1.23 GB) |
+
+Weights are 189.7 MiB resident on the GPU (207.6 MiB with step scratch), plus 2 KiB of embeddings per 80 ms encoder frame (about 88 MiB, 92 MB, per hour of audio). With Cohere Transcribe 2.0 Full loaded beside it for `transcribe --diarizer`, the ASR engine holds 4117.8 MiB and the diariser 207.6 MiB.
+
+**Accuracy** (measured on `2916c7d` unless noted):
+
+- AMI, 6 meetings (EN2002b, ES2004b, ES2004c, IS1009a, TS3003a, TS3003b), forced-alignment reference RTTMs, 0 s collar, overlap scored, 7763.5 s of speech scored. Pooled DER **8.44 %** (miss 3.98, false alarm 3.45, confusion 1.02), the same as at `513e615`; 8.47 % at `21737e1`. The Transformers reference run on the same six meetings scores 8.46 %. The model card's 9.25 % is over all AMI test meetings, a different and larger set.
+  - Per meeting: EN2002b 12.48 %, ES2004b 6.42 %, ES2004c 5.57 %, IS1009a 19.23 %, TS3003a 8.93 %, TS3003b 5.65 %. Speed 1211-1272x real time.
+- Step parity against the f32 CPU reference (teacher-forced, every 10 ms row after sigmoid; bound 0.02), worst absolute probability difference: 0.0012 on a 10 s memo, 0.0018 on a 2 min clip, 0.0128 on EN2002b, 0.0016 on a 27.2 s clip with an odd length. PyTorch f16 measured 0.0154-0.0181 in the earlier validation run.
+- Free-running frame agreement with the reference at threshold 0.5: 0.99971 on the 2 min clip, 0.99749 on EN2002b (bound 0.98).
+- Word speaker labels from `transcribe --diarizer` (Cohere Transcribe 2.0 Full), compared with AssemblyAI's labels on three long recordings at `21737e1`: Lisp 99.77 %, Agentics 98.91 %, Distributed Databases 99.18 % (AssemblyAI speakers B and C treated as one). The Transformers reference gives 99.79 %, 98.89 % and 99.19 %. Every 10-minute window was at least 98.59 %.
+- Single speaker: a 31 s memo and a 62.5 min talk each give exactly one speaker.
+- Long audio at `513e615`: 598,342 probability rows for 95,734,784 samples (samples / 160), 2 speakers, 1841 segments.
+
 ---
 
 ## Benchmarks (NVIDIA RTX PRO 6000 — 96 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
@@ -333,6 +376,40 @@ Measured on `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`97,887 MiB
 | **Qwen3.6-35B-A3B** (`UD-Q4_K_M` + `DFlash` `B=16`) | **`391.5 / 453.3 / 666.3`** (`503.4` inline MTP) | **`17,321.5`** | **`409.0 / 537.6 / 360.2`** | 23.59 GiB @32K · `128/128` exact JSON |
 | **Qwen3.5-27B / 9B / 4B** (`+ DFlash` `B=16`) | 27B: **`221 / 179 / 317`** (**`1.9–2.1×` 3090**) · 9B: **`412 / 495 / 983`** · 4B: **`568 / 703 / 1,071`** | 27B: **`5,109.6`** · 9B: **`16,227.2`** · 4B: **`25,870.7`** | 27B: **`198 / 295 / 155`** · 9B: **`467 / 643 / 270`** · 4B: **`633 / 810 / 429`** | 22.3 / 13.3 / 6.8 GiB · 27B **`128/128 × 3` exact** |
 | **ASR & Speech-LLM** (`25.68 s` EN FLEURS, `q4_1`) | Nemotron ASR **`17.8 ms` (`1,444×`)** · Cohere Nano **`21.7 ms` (`1,186×`)** · Whisper Turbo **`30.7 ms` (`837×`)** | Cohere Full **`42.6 ms` (`604×`)** · Whisper v3 **`97.6 ms` (`263×`)** | **Nemotron-3.5-Transcribe-30B + `DFlash2`**: **`141.2 ms` (`181.9×`, `438 tok/s`)** | **`1.89×–2.34×` faster** than 1× RTX 3090 across every model |
+
+---
+
+## Benchmarks (NVIDIA DGX Spark — `GB10` Grace Blackwell Superchip, 128 GB Unified LPDDR5x, `sm_121a` CUDA: Qwen4-35B-A3B Multi-Quantization & Physical Roofline)
+
+Measured on **`sparky1`** (`1× NVIDIA GB10` Grace Blackwell Superchip, `aarch64-unknown-linux-gnu`, `sm_121a` / Compute Capability `12.1`, `48 SMs`, `20` ARM64 cores `10× Cortex-X925 + 10× Cortex-A725`, `121.69 GiB` unified LPDDR5x @ `~273 GB/s` spec / **`233.5 GB/s` measured 48-SM `uint4 __ldcs` streaming read** / `220.6 GB/s` `cuMemcpyDtoD` R+W, driver `580.196.07`, CUDA `13.0`, `0` `ptxas` stack spills) with zero env flags required. Full serving & CLI recipe: [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md).
+
+All 8 configurations below automatically upload the **20.5B Engram PLE table to device memory** (`dev_ple=true` / `ple=VramSharded`, cgroup-v2 + OS page-cache reclaimable headroom aware via `Context::memory_for_slots()`, `MADV_DONTNEED` after `MXFP8`/PLE packing), keep lossless `FP16` QSA KV on GGUF up to `128K` context, fuse mixed `Q8_0 + Q6_K` Hyper-Connections (`q4_hc_up_mix_q6k_m1..m16`), run `M <= 16` `Q6KP`/`Q8P` 4-bit screened 248,320-row LM heads across both `M=1` and `DFlash-2` greedy verify, capture the 5-layer `DFlashCuda` draft pass in a single CUDA Graph (`2.1 ms/round` with `dflash-Q4_K_M.gguf`), and sample `T > 0` `DFlash-2`/`MTP` rows on-GPU (`ink2_sample_rows_f32`).
+
+| Qwen4-35B-A3B Format / Checkpoint (`ctx = 32,768`, `TP = 1`) | Total Mem (incl. GPU PLE) | `pp4096` Prefill | Plain `M=1` Decode | `DFlash-2` Greedy (`T=0`) JSON / Code / Math | `DFlash-2` Sampled (`T=0.6`) JSON / Code / Math | Live HTTP / Batching Highlights |
+|---|---:|---:|---:|---:|---:|---|
+| **GGUF `UD-IQ2_M`** (`+ IQ4_NL` PLE) | `~28.0 GiB` | `3,306.0 tok/s` | **`82.6 tok/s`** | **`266.7† / 219.0 / 240.3 tok/s`** | **`252.2 / 120.4 / 259.4 tok/s`** | **`BurstEdit`: `288.2 tok/s` E2E (`341.1 tok/s` decode)** |
+| **GGUF `UD-IQ3_XXS`** (`+ IQ4_NL` PLE) | `~30.4 GiB` | `3,563.7 tok/s` | **`75.8 tok/s`** | **`253.3 / 188.9 / 221.5 tok/s`** | **`246.0 / 164.4 / 230.5 tok/s`** | `3.38–3.43×` over `M=1` (`256/256` JSON & `T=0.6` math exact) |
+| **GGUF `UD-IQ4_XS`** (`+ IQ4_NL` PLE) | `~33.4 GiB` | `3,668.8 tok/s` | **`75.2 tok/s`** | **`247.6 / 204.5 / 183.1 tok/s`** | **`244.6 / 193.1 / 188.3 tok/s`** | **`BurstEdit`: `259.1 tok/s` E2E (`300.2` dec)** · `T=0.6` JSON `208.3` E2E · `24/24` `llama.cpp` exact |
+| **HF `NVFP4`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `Dflash2`) | `~42.8 GiB` | **`3,843.4 tok/s`** | `63.7 tok/s` | **`224.2 / 184.5 / 85.0* tok/s`** | **`212.6 / 156.2 / 83.2* tok/s`** | **`--slots 16`: `762.1 tok/s` JSON / `488.1` code / `489.4` `T=0.6`** |
+| **GGUF `UD-Q4_K_M`** (`+ IQ4_NL` PLE) | `~36.1 GiB` | `3,515.0 tok/s` | `68.6 tok/s` | **`218.8 / 197.1 / 158.2 tok/s`** | **`218.6 / 170.4 / 158.3 tok/s`** | `Q8P` verify screen + O(1) LPT `Q5_K`/`Q6_K` MoE (`256/256` JSON exact) |
+| **GGUF `UD-Q6_K`** (`+ Q8_0` PLE) | `~50.5 GiB` | `3,308.3 tok/s` | `66.7 tok/s` | **`190.0 / 155.0 / 157.0 tok/s`** | **`184.9 / 161.5 / 158.1 tok/s`** | **`95.6%` of `233.5 GB/s` physical LPDDR5x bus ceiling** (`223.2 GB/s` payload BW) |
+| **GGUF `Q8_0`** (`+ Q8_0` PLE) | `~56.9 GiB` | `2,924.7 tok/s` | `60.6 tok/s` | **`172.4 / 166.2 / 147.6 tok/s`** | **`171.2 / 149.4 / 128.3 tok/s`** | **`91.3%` of physical bus ceiling** (`213.3 GB/s` payload BW, `24/24` `llama.cpp` exact) |
+| **HF `FP8` (`MXFP8`)** (`Qwen/Qwen4-35B-A3B-FP8` + `Dflash2`) | `~57.5 GiB` | `3,375.9 tok/s` | `57.3 tok/s` | **`156.0 / 136.7 / 72.0* tok/s`** | **`146.7 / 132.1 / 70.6* tok/s`** | Official 8-bit HF safetensors on 1 chip (`3/3` greedy & sampled exact) |
+
+*\*`perf_qwen4_cuda`'s third HF prompt is open-ended long-form `prose` (`85.0 / 72.0 tok/s`), whereas `perf_qwen4`'s third GGUF prompt is `math` derivation (`147.6–259.4 tok/s`); open-ended GGUF prose runs `70.7–97.3 tok/s` across `Q8_0`..`UD-IQ2_M`. `†` `UD-IQ2_M` reaches `266.7 tok/s` JSON with `dflash-Q8_0` and `255.6 / 219.0 / 240.3 tok/s` with `dflash-Q4_K_M`.*
+
+### DGX Spark `GB10` Physical LPDDR5x Roofline (`233.5 GB/s` Measured 48-SM Streaming Read)
+
+Exact per-step DRAM payload traffic across the 40-layer trunk (`blk.0..blk.39`, excluding inline MTP `blk.40`), `8 / 256` active routed experts, screened 248,320-row `output.weight` (`54.5%` `Q8P` / `70.5%` `Q6KP`), and `125.8 MB` 30-layer Gated-DeltaNet recurrent state R+W (`+ 30 MB` KV/activation R+W):
+
+| Checkpoint | Exact `M=1` Payload / Step | Measured `M=1` | Effective Payload BW | **% of `233.5 GB/s` Roof** | Hard `100%`-Bus `M=1` Limit |
+|---|---:|---:|---:|---:|---:|
+| **`UD-Q6_K`** | `3,347 MB` | `66.70 tok/s` | **`223.2 GB/s`** | **`95.6%`** | `69.8 tok/s` |
+| **`Q8_0`** | `3,520 MB` | `60.58 tok/s` | **`213.3 GB/s`** | **`91.3%`** | `66.3 tok/s` |
+| **`UD-Q4_K_M`** | `3,100 MB` | `68.60 tok/s` | **`212.7 GB/s`** | **`91.1%`** | `75.3 tok/s` |
+| **`UD-IQ3_XXS`** | `2,730 MB` | `75.76 tok/s` | **`206.8 GB/s`** | **`88.6%`** | `85.5 tok/s` |
+| **`UD-IQ4_XS`** | `2,691 MB` | `75.22 tok/s` | **`202.5 GB/s`** | **`86.7%`** | `86.8 tok/s` |
+| **`UD-IQ2_M`** | `2,286 MB` | `82.56 tok/s` | **`188.7 GB/s`** | **`80.8%`** | `102.2 tok/s` |
 
 ---
 
@@ -995,6 +1072,8 @@ At 32K capacity, one slot and 38 prompt tokens, sampled coding decode improved f
 
 ### Sampled Qwen4 Responses on Arc B390
 
+These runs kept the routed experts resident. For the separate greedy HTTP comparison, see [Qwen4 drafting with streamed experts](#qwen4-drafting-with-streamed-experts).
+
 Core Ultra X7 358H, Mesa 26.3.1 ANV, 32 GB UMA, AC power. These are **short prompts with a 32K context limit**, not 32K-token prompts. Each pair compares the same GGUF before and after cached logit readback and single-pass sampled verification. Two fresh servers per build, A/B/B/A order, one MTP proposal, reasoning off, seed 42. All short responses matched in text hash and token count.
 
 | Qwen4-35B-A3B, 128 output tokens | Stream decode tok/s | Change | Wall tok/s including TTFT |
@@ -1307,6 +1386,92 @@ Measured on a **10-core Apple M4 (16.0 GiB UMA, `11.84 GiB` Metal working set, m
 | **Multi-Turn Agentic (`Turn 1` → `Turn 2 Cont.`)** | `1,052.40 → 423.34 ms` *(224/278)* | **`3.76 → 276.75 ms`** *(238/278)* | `66.4 → 77.4 tok/s` | `56.9 → 52.0 tok/s` |
 - **Multi-Chunk Prefill & UMA Oversubscription Optimizations:**
   Skips unread final-layer (`blk.39`) `Q`/FA2/256-expert MoE work on middle prefill chunks, deduplicates repeated per-chunk Layer-1 PLE n-gram rows in L1 with overlapped next-chunk `MADV_WILLNEED` / NVMe prefetch (plus automatic `exFAT` random-read filesystem warning), and slices oversized `.qsc` sidecars into `256 MiB` decayed-hotness `MTLResidencySet` windows on 16–36 GiB Macs.
+
+### Linux Vulkan MoE streaming on Arc B390
+
+Intel Core Ultra X7 358H, Arc B390 (`8086:b082`, Mesa ANV 26.3.1), 30.88 GiB RAM, 23.16 GiB Vulkan heap, 4095 MiB maximum storage descriptor, XPG MARS 970 PLUS NVMe, Btrfs on encrypted storage. The Qwen3.6-35B-A3B Q8_0 GGUF alone is **34.37 GiB**. Qwen4-35B-A3B Mix-33G is a different 30.83 GiB GGUF with embedded PLE, **not** Qwen4 Q8. Both keep their original weights and default routing (bias 0).
+
+The following storage comparisons used `--no-draft`. Expert lookahead prefetches weights, not tokens. See [Qwen4 drafting with streamed experts](#qwen4-drafting-with-streamed-experts) for a separate equal-budget comparison.
+
+**Bundled, 512 MiB pool budget.** Three new processes per configuration, comparing stock (`c30cd85`), buffered (`194706c`) and the imported candidate (`4a42dd8`). The candidate allocated 534,773,760 pool bytes in one group for Q8 and 536,870,912 in two groups for Mix. Medians, with the range across trials in parentheses. Time to first token (TTFT) and post-first-token decode refer to the 32-token sky request. The repeat on Mix-33G had an exact prompt cache hit (1 ms TTFT); Q8 had none. This is short greedy generation, not sustained throughput.
+
+| Model and build | Initial TTFT ms | Initial tok/s | Repeat tok/s | Peak scope GiB | Process reads GiB |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.6 Q8 stock | 4,171 | 3.81 (3.65–3.93) | 4.08 (4.08–4.12) | 10.00 | 77.72 |
+| Qwen3.6 Q8 new buffered | 3,931 | 3.96 (3.36–4.03) | 3.95 (2.65–3.95) | 10.00 | 77.56 |
+| Qwen3.6 Q8 imported | 1,577 | 7.89 (7.48–8.05) | 7.90 (7.90–8.13) | 5.26 | 132.81 |
+| Qwen4 Mix stock | 1,640 | 6.60 (6.55–6.61) | 6.81 (6.70–6.84) | 10.00 | 15.46 |
+| Qwen4 Mix new buffered | 1,366 | 6.05 (6.03–6.57) | 6.31 (6.31–6.83) | 10.00 | 16.34 |
+| Qwen4 Mix imported | 921 | 9.47 (9.33–9.52) | 9.65 (9.62–9.71) | 4.20 | 56.59 |
+
+The imported path uses four persistent `pread` workers and fence-backed compute. It is selected only on the tested B390 when the resident model exceeds the safe budget and the sidecar is bundled. Other Linux UMA targets, incompatible imports and forced streaming of a model that fits use buffered reads. `O_DIRECT` rejection falls back to the same open file. New buffered results are a separate control run (`194706c`), not a general performance improvement. For example, the final logical hit fraction on Mix declined from 34.4% to 32.2% and the buffered median repeat rate fell from 6.81 to 6.31 tok/s.
+
+The smaller cgroup footprint comes at a cost: **more physical reads**, especially on repeated Mix requests. Across the six requests, host NVMe reads went from 72.84 to 127.93 GiB on Q8 and 11.71 to 52.84 GiB on Mix (system-wide counters excluding startup). Scope peak includes reclaimable file cache; it is not GPU allocation size. Median process VmHWM went from 2.27 to 2.83 GiB for Q8 and stayed at 1.44 GiB for Mix. Final DRM resident GTT went from 4.89 to 4.48 GiB and 3.84 to 3.27 GiB respectively. These counters overlap; do not add them. `read_bytes` includes model loading and all six requests, not just the sky response. The HTTP counters (`x-lunatic-moe-hit-rate`, `x-lunatic-moe-read-mib`) describe logical expert accesses, not device traffic. Compressed extents can still cause buffered reads. A separate cold, uncompressed Btrfs check saw 32 resident pages with ordinary buffered reads versus zero after an imported direct read, with the GPU copying all 128 KiB for verification.
+
+**Compact is a separate trade-off.** With the same 512 MiB budget and three trials, Q8 compact went from 8.10 to 7.97 tok/s initial and 8.36 to 8.09 repeat. Mix compact went from 11.84 to 10.76 initial and 12.99 to 11.66 repeat. The compact reader now waits for successful projection completion and protects capacity for demand, even at the expense of some speculative reuse. Mix compact’s cumulative logical hit fraction fell from 34.4% to 32.2%, with 52.8 vs 50.6 GiB logical reads. These measurements do not establish a single cause for the slowdown. Compact used 1.98/2.31 GiB on disk for Q8/Mix vs 33.86/19.83 GiB bundled, **in addition to** each GGUF. First build through server readiness (separate trials): 4.26/5.26 s compact and 62.36/44.84 s bundled, excluding download.
+
+**Larger pools.** Single checks, not three-trial speed estimates. In a 10 GiB scope `auto` selected 4,569 MiB for Q8 and about 5,326 MiB for Mix, each split across two descriptor groups. With an explicit 8,192 MiB budget in a 15 GiB scope, Q8 allocated 8,190 MiB in two groups and Mix about 8,191 MiB in three. Initial/repeat decode was 9.99/12.09 tok/s for Q8 and 18.65/24.18 for Mix. All 35 matrix runs matched the stock 512 MiB greedy completions and token counts per model. Two additional 512 MiB acceptance reruns of that candidate matched as well (5.26 tok/s Q8 and 9.18 tok/s Mix initial; excluded from the three-trial medians). No scope swapped or had an OOM. A later 4,096 MiB Mix check coincided with a **1.23 GiB system-wide zram increase** despite zero scope swap; the disk swapfile was unused. The sweep stopped there: Q8 at 4,096 MiB and both models at 12,288/16,384 MiB were not qualified. Scope counters alone do not establish whole-machine headroom. No AMD or Metal results are implied.
+
+**Post-review acceptance (`bdc13f8`).** After the memory, file-identity, draft and fence fixes, six fresh 10 GiB scopes matched all 36 stock completions and token counts without scope swap or OOM. The bundled 512 MiB runs reached 6.61/6.51 tok/s initial/repeat on Q8 and 9.20/8.38 on Mix; scope peaks were 5.27 and 4.20 GiB. Automatic selection again used two groups above 4 GiB on both models, reaching 8.59/10.26 and 14.33/21.06 tok/s respectively. Compact 512 MiB checks reached 7.24/7.65 and 12.01/16.24. These are single checks, not new medians.
+
+**Reproduce.** Prebuild a v2 `.moe.qsc` beside each GGUF in its own directory, using the same context and flags as below. Use `LUNATIC_MOE_DIRECT_GGUF=1` for compact or `=0` for bundled creation. The variable does not select Linux `O_DIRECT` or replace an existing valid layout. A bundled sidecar stores the routed weights again in disk order. Compact reads the original GGUF projections and splits their codes and scales while loading. Keep the GGUF and caches. On a **private disposable copy only**, create an empty `.moe-benchmark` file in that directory to request file-local `POSIX_FADV_DONTNEED` before each server. Without the marker the OS cache state is uncontrolled. No global cache drop is used.
+
+```sh
+cargo build --release --locked --bin lunatic-local
+bin=$PWD/target/release/lunatic-local
+"$bin" info "$gguf" --ctx 1024 --slots 1 --no-draft --no-mmproj --no-moe-profile --moe-stream on --moe-cache-mb 512
+python3 scripts/bench_moe_b390.py --self-test
+python3 scripts/bench_moe_b390.py --baseline "$stock" --candidate "$bin" --model "$gguf" --cache-mb 512 --runs 3 >results.jsonl
+```
+
+Use an unmodified `c30cd85` release for `$stock`. The script uses a fresh `systemd-run --user --scope` per server (10 GiB and zero swap for 512 MiB), `--ctx 1024 --slots 1 --no-draft --no-mmproj --no-moe-profile`, loopback HTTP, temperature zero and reasoning off. After `/v1/models` it asks for the capitals of France and Japan, then “Explain why the sky looks blue in three sentences.” (32 output tokens), then repeats the sequence on the same server. It compares text and token counts and verifies both streaming headers and clean SIGTERM. Initial and repeat describe **request sequences**; the sky prompt is not the first request after loading. TTFT is server `first_ms`; decode is `(tokens − 1) / (total − first)` in seconds. Use `--auto` instead of `--cache-mb` to omit both overrides on the candidate. The stock reference always uses 512 MiB; larger caches are correctness checks, not equal-budget speed comparisons.
+
+#### Qwen4 drafting with streamed experts
+
+**What works in `90e7cd0`:** Qwen4 can use DFlash-2 and BurstEdit while streaming experts. Linux Vulkan disables native MTP during expert streaming. The MTP and modified verification-cost rows below come from a local prototype, **not** a release option. Streaming the Engram/PLE table alone does not imply expert streaming.
+
+On the B390 above, the [greedy HTTP recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#drafting-with-nvme-expert-streaming) used Qwen4-35B-A3B Mix-33G, the same bundled `.moe.qsc`, four `O_DIRECT` readers and an **8 GiB expert budget** across three buffer groups. Each server ran in a 15 GiB no-swap scope with one slot and a 1,024-token context. It handled four distinct requests in order: prose, Python merge sort, repetitive JSON and an exact copy with `prediction`. Each generated 64 tokens with no prompt-cache hit. The expert cache persisted between requests. These are short examples, not sustained rates.
+
+**Median decode tok/s**, three processes per row. Percentages compare median rates with `--no-draft`, excluding time to first token. Plain and DFlash-2 used the unmodified server, alternating which ran first in each pair. Lookup used two unmodified and one instrumented process. Both prototypes used instrumented builds.
+
+| Mode | Prose | Python | JSON | Copy + prediction |
+|---|---:|---:|---:|---:|
+| Plain (`--no-draft`) | 18.61 | 16.61 | 16.09 | 19.71 |
+| Lookup only (no neural drafter) | 18.47 | 14.38 | 17.19 | 70.31 |
+| DFlash-2, adaptive block 8 | 18.08 (−2.8%) | 21.40 (+28.9%) | 23.31 (+44.9%) | 50.93 (+158.4%) |
+| Prototype: resident MTP, one proposal | 20.84 (+12.0%) | 19.38 (+16.7%) | 14.92 (−7.3%) | 26.32 (+33.5%) |
+| Prototype: DFlash-2 with SSD cost estimates | 17.80 | 23.97 | 26.58 | 49.84 |
+
+**MTP vs plain.** MTP improved prose and Python but slowed JSON. In the instrumented runs, prose and Python used MTP alone (21/42 and 31/32 proposals accepted). Lookup also contributed to JSON and copy, so the last two columns do **not** isolate MTP. The copy request supplied the same source in both the prompt and `prediction`; lookup alone accepted 59/59 proposals in three rounds. This is not a general editing benchmark.
+
+| Plain → resident MTP prototype | Median TTFT ms | Median total ms | NVMe MiB/output token, including prefill |
+|---|---:|---:|---:|
+| Prose | 791 → 829 | 4,177 → 3,833 | 123 → 93 |
+| Python | 672 → 671 | 4,466 → 3,923 | 136 → 115 |
+| JSON | 689 → 740 | 4,592 → 4,975 | 158 → 137 |
+| Copy + prediction | 792 → 997 | 4,025 → 3,400 | 107 → 96 |
+
+The prototype kept block 40 resident, including 528 MiB of Q5_K expert projections, while streaming the 40 trunk layers. Sampled DRM GTT residency rose from about 3.29 to 4.02 GiB. This counter does not measure total RAM. Simply enabling MTP left the draft input zero after batched prefill. The prototype ran the missing MTP KV update and checked that all 32,768 bytes of the staged hidden state matched the trunk's final row. This does not establish full KV or rollback correctness.
+
+**DFlash-2 vs plain.** Python ranged from 17.39 to 23.32 tok/s with DFlash-2 versus 16.58–16.65 plain. Median total time fell from 4,466 to 3,589 ms on Python and 4,592 to 3,458 ms on JSON, but rose from 4,177 to 4,259 ms on prose. The SSD-cost prototype kept the existing adaptive policy but assigned fixed relative costs of 1, 1.68 and 2.85 to 2-, 4- and 8-row verification. It did not measure SSD speed online.
+
+**Smaller cache, exploratory only.** One instrumented process per mode, **512 MiB** of expert slots in a 10 GiB no-swap scope. Forcing all rows also bypassed the neural governor. Larger blocks can fetch more distinct experts even when the first proposal is rejected.
+
+| Decode tok/s | Prose | Python | JSON | Copy + prediction |
+|---|---:|---:|---:|---:|
+| Plain | 8.60 | 7.84 | 7.60 | 8.28 |
+| Lookup only | 8.47 | 6.94 | 7.14 | 27.51 |
+| Adaptive DFlash-2 | 7.84 | 10.53 | 13.03 | 22.21 |
+| Forced DFlash-2 block 2 | 6.32 | 7.69 | 8.00 | 8.39 |
+| Forced DFlash-2 block 4 | 3.75 | 8.98 | 9.85 | 10.67 |
+| Forced DFlash-2 block 8 | 2.69 | 9.29 | 13.29 | 22.13 |
+| Prototype: resident MTP, one proposal | 7.83 | 6.27 | 7.87 | 13.12 |
+| Prototype: resident MTP, three proposals | 5.41 | 9.95 | 9.53 | 13.07 |
+| Prototype: DFlash-2 with SSD cost estimates | 7.59 | 11.60 | 13.51 | 23.57 |
+
+On prose, forced block 8 accepted 19/307 proposals. **Decode-only** NVMe reads rose from 379 MiB per token plain to 1,238 MiB forced, versus 394 MiB adaptive. JSON accepted 56/56 and reads fell from 505 to 298 MiB forced. The adaptive copy trial overlapped a build. NVMe measurements use system-wide sector counters and can include unrelated traffic; they are not the logical HTTP read counters.
+
+Across 26 fresh servers (including two extra instrumented 8 GiB controls), all 104 responses matched their respective plain text and token count. All 72 instrumented token ID sequences matched; the unmodified server exposed only text and counts. No scope swapped or hit OOM. These trials did not cover sampling, long contexts, automatic cache sizing, Qwen3.x or other hardware.
 
 ### MoE NVMe expert streaming on 16 GiB Apple Silicon
 

@@ -1,0 +1,220 @@
+//! `lunatic-local diarize`: output formats (RTTM, JSON, NPY probabilities) and the command body.
+
+use anyhow::Result;
+use lunatic_asr::{speaker_letter, DiarResult};
+use std::path::Path;
+
+/// One RTTM `SPEAKER` line per segment, speakers lettered `A`, `B`, ...
+pub fn format_rttm(file_id: &str, d: &DiarResult) -> String {
+    // RTTM is whitespace-delimited, so a file id with spaces would shift every later field.
+    let file_id: String = file_id.chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
+    let mut out = String::new();
+    for s in &d.segments {
+        out.push_str(&format!(
+            "SPEAKER {file_id} 1 {:.3} {:.3} <NA> <NA> {} <NA> <NA>\n",
+            s.start,
+            s.end - s.start,
+            speaker_letter(s.speaker)
+        ));
+    }
+    out
+}
+
+/// Segments JSON readable by `tools/diar_reference/score.py der`.
+pub fn format_diar_json(d: &DiarResult) -> String {
+    let t = &d.timing;
+    let segments: Vec<_> = d
+        .segments
+        .iter()
+        .map(|s| serde_json::json!({ "start": s.start, "end": s.end, "speaker": speaker_letter(s.speaker) }))
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "duration": t.audio_s,
+        "frame_s": d.frame_s,
+        "speakers": d.n_speakers,
+        "segments": segments,
+        "timing": {
+            "audio_s": t.audio_s, "mel_ms": t.mel_ms, "embed_ms": t.embed_ms, "steps_ms": t.steps_ms,
+            "cache_ms": t.cache_ms, "total_ms": t.total_ms, "n_steps": t.n_steps, "rtfx": t.rtfx(),
+        },
+    }))
+    .expect("json")
+}
+
+/// Write `probs` as an NPY v1.0 file, `<f4`, shape `(n, 8)`.
+pub fn write_probs_npy(path: &Path, probs: &[[f32; 8]]) -> Result<()> {
+    let mut header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({}, 8), }}", probs.len());
+    // Magic (6) + version (2) + length (2) + header must be a multiple of 64, ending in a newline.
+    while (10 + header.len() + 1) % 64 != 0 {
+        header.push(' ');
+    }
+    header.push('\n');
+    let mut out = Vec::with_capacity(10 + header.len() + probs.len() * 32);
+    out.extend_from_slice(b"\x93NUMPY\x01\x00");
+    out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    for row in probs {
+        for v in row {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+/// The stderr timing line `diarize` and `transcribe --diarizer` print.
+pub fn timing_line(r: &DiarResult) -> String {
+    let t = &r.timing;
+    format!(
+        "diarized {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms embed={:.2}ms steps={:.2}ms cache={:.2}ms | {} steps, {} speakers)",
+        t.audio_s, t.total_ms, t.rtfx(), t.mel_ms, t.embed_ms, t.steps_ms, t.cache_ms, t.n_steps, r.n_speakers
+    )
+}
+
+/// Check `diarize`'s checkpoint and flags before anything is loaded. `Err` is the refusal message, which
+/// the command prints before exiting 2, as `transcribe` and `serve` do for theirs.
+pub fn check_args(
+    model_dir: &Path,
+    format: &str,
+    threshold: Option<&str>,
+    min_speaker_s: Option<&str>,
+) -> std::result::Result<lunatic_asr::DiarOptions, String> {
+    if !lunatic_asr::is_diarizer_dir(model_dir) {
+        return Err(format!("{} is not a Nemotron-3-Diarization checkpoint", model_dir.display()));
+    }
+    if format != "rttm" && format != "json" {
+        return Err(format!("--format must be rttm or json, got '{format}'"));
+    }
+    let mut opts = lunatic_asr::DiarOptions::default();
+    if let Some(v) = threshold {
+        let t: f32 = v.parse().map_err(|_| format!("invalid --threshold '{v}'"))?;
+        if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+            return Err(format!("invalid --threshold '{v}' (must be in 0..=1)"));
+        }
+        opts.threshold = t;
+    }
+    if let Some(v) = min_speaker_s {
+        let s: f64 = v.parse().map_err(|_| format!("invalid --min-speaker-s '{v}'"))?;
+        if !s.is_finite() || s < 0.0 {
+            return Err(format!("invalid --min-speaker-s '{v}' (must be >= 0)"));
+        }
+        opts.min_speaker_s = s;
+    }
+    Ok(opts)
+}
+
+/// The `diarize` command body: decode `audio` (any format `transcribe` accepts), diarise, print.
+/// `format` and `opts` come from [`check_args`].
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub fn run(
+    model_dir: &Path,
+    audio: &Path,
+    format: &str,
+    opts: &lunatic_asr::DiarOptions,
+    probs_out: Option<&Path>,
+) -> Result<()> {
+    // Load before decoding, so the checkpoint's mapped pages are released before the whole-file PCM
+    // exists; the encoded bytes are dropped as soon as they are decoded.
+    let mut diarizer = lunatic_asr::Diarizer::load(model_dir, None)?;
+    let (pcm, _) = lunatic_asr::load_wav_16k_mono(audio)?;
+    let r = diarizer.diarize_with(&pcm, opts)?;
+    eprintln!("{}", timing_line(&r));
+    if let Some(p) = probs_out {
+        write_probs_npy(p, &r.probs)?;
+    }
+    if format == "json" {
+        println!("{}", format_diar_json(&r));
+    } else {
+        let id = audio.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+        print!("{}", format_rttm(id, &r));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lunatic_asr::{DiarTiming, Segment};
+
+    fn sample() -> DiarResult {
+        DiarResult {
+            frame_s: 0.01,
+            probs: vec![[0.25; 8]; 2],
+            slot_speaker: [None; 8],
+            segments: vec![
+                Segment { speaker: 0, start: 1.0, end: 2.5 },
+                Segment { speaker: 1, start: 2.25, end: 3.0 },
+            ],
+            n_speakers: 2,
+            timing: DiarTiming { audio_s: 4.0, total_ms: 100.0, n_steps: 1, ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn rttm_lines() {
+        let s = format_rttm("rec", &sample());
+        assert_eq!(
+            s,
+            "SPEAKER rec 1 1.000 1.500 <NA> <NA> A <NA> <NA>\nSPEAKER rec 1 2.250 0.750 <NA> <NA> B <NA> <NA>\n"
+        );
+    }
+
+    #[test]
+    fn rttm_spaced_file_id_keeps_fields_aligned() {
+        let s = format_rttm("New Recording 3", &sample());
+        let f: Vec<&str> = s.lines().nth(1).unwrap().split_whitespace().collect();
+        assert_eq!(f.len(), 10);
+        assert_eq!(f[1], "New_Recording_3");
+        assert_eq!((f[3], f[4], f[7]), ("2.250", "0.750", "B"));
+    }
+
+    #[test]
+    fn json_is_scoreable() {
+        let v: serde_json::Value = serde_json::from_str(&format_diar_json(&sample())).unwrap();
+        assert_eq!(v["duration"], 4.0);
+        assert_eq!(v["speakers"], 2);
+        assert_eq!(v["frame_s"], 0.01);
+        let segs = v["segments"].as_array().unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[1]["speaker"], "B");
+        assert_eq!(segs[1]["start"], 2.25);
+        assert_eq!(segs[1]["end"], 3.0);
+        assert!(v["timing"]["total_ms"].is_number());
+    }
+
+    #[test]
+    fn npy_header_and_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("p.npy");
+        let mut probs = vec![[0.0f32; 8]; 2];
+        probs[1][7] = 0.5;
+        write_probs_npy(&p, &probs).unwrap();
+        let b = std::fs::read(&p).unwrap();
+        assert_eq!(&b[..6], b"\x93NUMPY");
+        assert_eq!(&b[6..8], &[1, 0]);
+        let hlen = u16::from_le_bytes([b[8], b[9]]) as usize;
+        let header = std::str::from_utf8(&b[10..10 + hlen]).unwrap();
+        assert!(header.contains("'descr': '<f4'"), "{header}");
+        assert!(header.contains("'fortran_order': False"), "{header}");
+        assert!(header.contains("'shape': (2, 8)"), "{header}");
+        assert!(header.ends_with('\n'));
+        assert_eq!((10 + hlen) % 64, 0, "header padded to 64");
+        let payload = &b[10 + hlen..];
+        assert_eq!(payload.len(), 64);
+        assert_eq!(f32::from_le_bytes(payload[60..64].try_into().unwrap()), 0.5);
+    }
+
+    #[test]
+    fn check_args_rejects_nonfinite_and_out_of_range_floats() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "nemotron3_diarization"}"#).unwrap();
+        for bad in ["NaN", "inf", "-0.1", "1.5"] {
+            assert!(check_args(dir.path(), "rttm", Some(bad), None).is_err(), "threshold {bad}");
+        }
+        for bad in ["NaN", "inf", "-1"] {
+            assert!(check_args(dir.path(), "rttm", None, Some(bad)).is_err(), "min_speaker_s {bad}");
+        }
+        let ok = check_args(dir.path(), "json", Some("0.5"), Some("0")).unwrap();
+        assert_eq!((ok.threshold, ok.min_speaker_s), (0.5, 0.0));
+    }
+}

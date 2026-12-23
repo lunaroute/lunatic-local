@@ -26,6 +26,7 @@ pub struct Gpu {
     pub queue: vk::Queue,
     pub queue_family: u32,
     pub cmd_pool: vk::CommandPool,
+    pub(crate) streams: Mutex<crate::pipe::StreamFences>,
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub subgroup: (u32, u32, u32),
@@ -39,6 +40,8 @@ pub struct Gpu {
     /// True when VK_EXT_shader_atomic_float supports shaderBufferFloat32AtomicAdd.
     pub atomic_f32_add: bool,
     pub max_mem_alloc_size: u64,
+    memory_budget: bool,
+    host_import: bool,
     pub coopmat: CoopMatCaps,
     pub coopmat_modes: Vec<String>,
     /// total bytes requested through alloc() — the footprint we own
@@ -271,6 +274,14 @@ impl Gpu {
                 .queue_priorities(&priorities);
             let want_coop_ext = coop_mat_f16 || coop_mat_i8_rdna3 || coopmat.supported;
             let mut enabled_exts: Vec<*const c_char> = Vec::new();
+            let host_import = has_ext(ash::ext::external_memory_host::NAME);
+            if host_import {
+                enabled_exts.push(ash::ext::external_memory_host::NAME.as_ptr());
+            }
+            let memory_budget = has_ext(ash::ext::memory_budget::NAME);
+            if memory_budget {
+                enabled_exts.push(ash::ext::memory_budget::NAME.as_ptr());
+            }
             if want_coop_ext {
                 enabled_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
             }
@@ -326,6 +337,7 @@ impl Gpu {
                 queue,
                 queue_family,
                 cmd_pool,
+                streams: Mutex::default(),
                 props,
                 mem_props,
                 subgroup,
@@ -336,6 +348,8 @@ impl Gpu {
                 coop_mat_i8_rdna3,
                 atomic_f32_add,
                 max_mem_alloc_size: m3.max_memory_allocation_size,
+                memory_budget,
+                host_import,
                 coopmat,
                 coopmat_modes,
                 allocated: std::sync::atomic::AtomicU64::new(0),
@@ -348,6 +362,21 @@ impl Gpu {
         let caps = &self.coopmat;
         asr_supported(self.props.vendor_id, self.has_ssc, self.subgroup.1, self.subgroup.2,
             (caps.f16_m, caps.f16_n, caps.f16_k))
+    }
+
+    pub fn remaining_local_budget(&self) -> Option<u64> {
+        if !self.memory_budget { return None; }
+        let heap = (0..self.mem_props.memory_heap_count as usize)
+            .filter(|&i| self.mem_props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|&i| self.mem_props.memory_heaps[i].size)?;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.physical, &mut props); }
+        Some(budget.heap_budget[heap].saturating_sub(budget.heap_usage[heap]))
+    }
+
+    pub fn is_integrated(&self) -> bool {
+        self.props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
     }
 
     pub fn info(&self) -> String {
@@ -439,6 +468,7 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             self.device.device_wait_idle().ok();
+            self.streams.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
             if let Ok(mut cache) = self.pipe_cache.lock() {
                 for (_, (ds_layout, layout, pipeline)) in cache.drain() {
                     self.device.destroy_pipeline(pipeline, None);
@@ -457,56 +487,155 @@ impl Drop for Gpu {
 // Lets the kernels read the mmap'd sidecar in place instead of copying 14 GB
 // into a separate allocation at every start.
 
+#[cfg(test)]
+#[test]
+fn import_capabilities() {
+    use vk::ExternalMemoryFeatureFlags as F;
+    assert!(import_size(true, F::IMPORTABLE, 16385, 4096).is_ok_and(|v| v == 32768));
+    assert!(import_size(false, F::IMPORTABLE, 4096, 4096).is_err());
+    assert!(import_size(true, F::empty(), 4096, 4096).is_err());
+    assert!(import_size(true, F::IMPORTABLE | F::DEDICATED_ONLY, 4096, 4096).is_err());
+    assert_eq!(import_types(1, 2), 0);
+    assert_eq!(import_types(7, 6), 6);
+    assert!(import_size(true, F::IMPORTABLE, u64::MAX, 4096).is_err());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires Vulkan UMA host import"]
+fn failed_import_bind_releases_mapping() -> Result<()> {
+    let mut gpu = Gpu::new()?;
+    let mut addr = 0;
+    let result = gpu.import_with_bind(None, 16384, |owner| {
+        addr = owner.mapping.unwrap().0;
+        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+    });
+    assert!(result.is_err() && addr != 0);
+    let mut page = 0;
+    assert_eq!(unsafe { libc::mincore(addr as *mut _, 1, &mut page) }, -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOMEM));
+    assert_eq!(gpu.allocated.load(std::sync::atomic::Ordering::Relaxed), 0);
+    gpu.host_import = false;
+    assert!(gpu.alloc_imported_expert(16384).is_err());
+    assert!(!gpu.alloc(16384)?.is_imported_expert());
+    Ok(())
+}
+
+fn import_types(buffer: u32, host: u32) -> u32 { buffer & host }
+
+fn import_size(enabled: bool, flags: vk::ExternalMemoryFeatureFlags, size: u64, align: u64) -> Result<u64> {
+    use vk::ExternalMemoryFeatureFlags as F;
+    anyhow::ensure!(enabled && flags.contains(F::IMPORTABLE) && !flags.contains(F::DEDICATED_ONLY),
+        "host storage import unavailable or requires a dedicated allocation");
+    anyhow::ensure!(size != 0 && align.is_power_of_two(), "invalid host allocation geometry");
+    size.checked_next_multiple_of(align.max(16384)).ok_or_else(|| anyhow!("import size overflow"))
+}
+
+// Own both Vulkan objects and the mapping, including during partial construction.
+pub(crate) struct HostImport {
+    device: ash::Device,
+    buffer: vk::Buffer,
+    mem: vk::DeviceMemory,
+    mapping: Option<(usize, usize)>,
+}
+
+impl HostImport {
+    pub(crate) fn owned(&self) -> bool { self.mapping.is_some() }
+}
+
+impl Drop for HostImport {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.mem, None);
+            if let Some((addr, len)) = self.mapping {
+                libc::munmap(addr as *mut _, len);
+            }
+        }
+    }
+}
+
 impl Gpu {
+    pub fn alloc_imported_expert(&self, size: u64) -> Result<Buf> {
+        anyhow::ensure!(self.is_integrated() && size <= self.props.limits.max_storage_buffer_range as u64,
+            "expert import requires a UMA storage buffer within descriptor limits");
+        self.import_host(None, size)
+    }
+
     /// Minimum alignment an imported host pointer must satisfy on this driver.
     pub fn min_import_align(&self) -> u64 {
         unsafe {
-            let name = c"VK_EXT_external_memory_host";
+            if !self.host_import { return 1; }
             let mut props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
             self.instance.get_physical_device_properties2(self.physical, &mut p2);
-            let _ = name;
-            let _ = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
-            props.min_imported_host_pointer_alignment.max(1)
+            props.min_imported_host_pointer_alignment
         }
     }
 
-    /// Try to make `len` bytes at `ptr` readable by the GPU without copying.
-    /// Returns `Err` when the driver refuses; callers then upload instead.
-    pub fn import(&self, ptr: *const u8, len: u64) -> Result<Buf> {
+    /// # Safety
+    /// Keep the aligned writable allocation alive and exclusive through all GPU uses and subviews.
+    pub unsafe fn import(&self, ptr: *const u8, len: u64) -> Result<Buf> {
+        self.import_host(Some(ptr.cast_mut()), len)
+    }
+
+    fn import_host(&self, borrowed: Option<*mut u8>, len: u64) -> Result<Buf> {
+        self.import_with_bind(borrowed, len, |owner| unsafe {
+            self.device.bind_buffer_memory(owner.buffer, owner.mem, 0)
+        })
+    }
+
+    fn import_with_bind(&self, borrowed: Option<*mut u8>, len: u64,
+        bind: impl FnOnce(&HostImport) -> std::result::Result<(), vk::Result>) -> Result<Buf> {
+        anyhow::ensure!(self.host_import && len != 0, "VK_EXT_external_memory_host unavailable or empty import");
         unsafe {
-            let info = vk::BufferCreateInfo::default()
-                .size(len)
-                .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE);
-            let buffer = self.device.create_buffer(&info, None)?;
-            let req = self.device.get_buffer_memory_requirements(buffer);
-            let idx = self.find_memory_type(
-                req.memory_type_bits,
-                vk::MemoryPropertyFlags::empty(),
-                vk::MemoryPropertyFlags::empty(),
-            )?;
-            let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
-                .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
-                .host_pointer(ptr as *mut _);
-            let alloc = vk::MemoryAllocateInfo::default()
-                .allocation_size(req.size)
-                .memory_type_index(idx)
-                .push_next(&mut import);
-            let mem = self
-                .device
-                .allocate_memory(&alloc, None)
-                .map_err(|e| anyhow!("host import rejected: {e:?}"))?;
-            self.device.bind_buffer_memory(buffer, mem, 0)?;
+            let handle = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            let query = vk::PhysicalDeviceExternalBufferInfo::default().usage(usage).handle_type(handle);
+            let mut props = vk::ExternalBufferProperties::default();
+            self.instance.get_physical_device_external_buffer_properties(self.physical, &query, &mut props);
+            let properties = props.external_memory_properties;
+            anyhow::ensure!(properties.compatible_handle_types.contains(handle), "incompatible host handle");
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+            let info = vk::BufferCreateInfo::default().size(len).usage(usage).push_next(&mut external);
+            let mut owner = HostImport {
+                device: self.device.clone(), buffer: self.device.create_buffer(&info, None)?,
+                mem: vk::DeviceMemory::null(), mapping: None,
+            };
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut req = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+            self.device.get_buffer_memory_requirements2(&vk::BufferMemoryRequirementsInfo2::default().buffer(owner.buffer), &mut req);
+            let req = req.memory_requirements;
+            anyhow::ensure!(dedicated.requires_dedicated_allocation == vk::FALSE, "dedicated import required");
+            let align = self.min_import_align().max(16384);
+            let size = import_size(self.host_import, properties.external_memory_features, req.size, align)?;
+            anyhow::ensure!(borrowed.is_some() || size == len, "rounded expert import exceeds pool plan");
+            anyhow::ensure!(size <= self.max_mem_alloc_size, "import exceeds maximum allocation");
+            let ptr = if let Some(ptr) = borrowed {
+                anyhow::ensure!(len == size && !ptr.is_null() && (ptr as u64).is_multiple_of(align), "invalid borrowed host range");
+                ptr
+            } else {
+                let span = size.checked_add(align).filter(|&n| n <= isize::MAX as u64).ok_or_else(|| anyhow!("mapping overflow"))? as usize;
+                let addr = libc::mmap(std::ptr::null_mut(), span, libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+                if addr == libc::MAP_FAILED { return Err(std::io::Error::last_os_error().into()); }
+                owner.mapping = Some((addr as usize, span));
+                (addr as usize).next_multiple_of(align as usize) as *mut u8
+            };
+            let ext = ash::ext::external_memory_host::Device::new(&self.instance, &self.device);
+            let mut host = vk::MemoryHostPointerPropertiesEXT::default();
+            (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), handle, ptr.cast(), &mut host).result()?;
+            let idx = self.find_memory_type(import_types(req.memory_type_bits, host.memory_type_bits),
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                vk::MemoryPropertyFlags::empty())?;
+            let mut import = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(handle).host_pointer(ptr.cast());
+            let alloc = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(idx).push_next(&mut import);
+            owner.mem = self.device.allocate_memory(&alloc, None)?;
+            bind(&owner)?;
+            if owner.owned() { self.allocated.fetch_add(size, std::sync::atomic::Ordering::Relaxed); }
             Ok(Buf {
-                buffer,
-                mem,
-                byte_offset: 0,
-                size: len,
-                ptr: ptr as *mut u8,
-                host_visible: true,
-                owns_memory: true,
-                device: self.device.clone(),
+                buffer: owner.buffer, mem: owner.mem, byte_offset: 0, size: len, ptr, host_visible: true,
+                owns_memory: false, import: Some(std::sync::Arc::new(owner)), device: self.device.clone(),
             })
         }
     }
@@ -516,59 +645,6 @@ impl Gpu {
     }
 
     pub fn note_buf_hotness(&self, _touches: &[(&Buf, u32)], _decay_shift: u32) {}
-
-    pub fn open_expert_io(&self, path: &std::path::Path) -> Result<GpuExpertIo> {
-        use std::os::unix::io::AsRawFd;
-        let file = std::fs::File::open(path)
-            .map_err(|e| anyhow!("cannot open MoE bundle file {}: {e}", path.display()))?;
-        #[cfg(target_os = "linux")]
-        unsafe {
-            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
-        }
-        Ok(GpuExpertIo { file })
-    }
-}
-
-pub struct GpuExpertIo {
-    file: std::fs::File,
-}
-
-impl GpuExpertIo {
-    pub fn submit_reads(
-        &self,
-        dst: &Buf,
-        ops: &[crate::LbaIoOp],
-        _high_priority: bool,
-    ) -> Result<crate::GpuIoTicket> {
-        use std::os::unix::fs::FileExt;
-        if ops.is_empty() {
-            return Ok(crate::GpuIoTicket(0));
-        }
-        if !dst.host_visible || dst.ptr.is_null() {
-            return Err(anyhow!("Vulkan GpuExpertIo requires host-visible UMA or Tier-2 staging buffer"));
-        }
-        for op in ops {
-            if op.byte_len == 0 {
-                continue;
-            }
-            if op.dst_off.saturating_add(op.byte_len as u64) > dst.size {
-                return Err(anyhow!("Vulkan GpuExpertIo pread out of destination buffer bounds"));
-            }
-            let dst_slice = unsafe {
-                std::slice::from_raw_parts_mut(dst.ptr.add(op.dst_off as usize), op.byte_len)
-            };
-            self.file.read_exact_at(dst_slice, op.file_off)?;
-        }
-        Ok(crate::GpuIoTicket(0))
-    }
-
-    pub fn is_ready(&self, _ticket: crate::GpuIoTicket) -> bool {
-        true
-    }
-
-    pub fn wait(&self, _ticket: crate::GpuIoTicket) -> Result<()> {
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

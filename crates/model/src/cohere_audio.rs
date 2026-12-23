@@ -372,25 +372,29 @@ impl MelFrontend {
         self.extract_impl(pcm, true)
     }
 
-    fn extract_impl(&self, pcm: &[f32], normalize: bool) -> (Vec<f32>, usize) {
-        let n_samples = pcm.len();
-        if n_samples == 0 {
-            return (Vec::new(), 0);
+    /// Raw log-mel frames `frame0 .. frame0 + n_frames` only, `[k, 128]` row-major: identical to the same rows of
+    /// `extract_raw(pcm).0`. Pre-emphasis and the centred zero pad refer to the whole `pcm`. Frames past the end
+    /// are dropped, so the result holds `min(frame0 + n_frames, mel_frame_count(pcm.len())) - frame0` rows (none
+    /// when `frame0` is at or past the end).
+    pub fn extract_raw_frames(&self, pcm: &[f32], frame0: usize, n_frames: usize) -> Vec<f32> {
+        let total = mel_frame_count(pcm.len());
+        if frame0 >= total {
+            return Vec::new();
         }
-        // Preemphasis + centered zero-pad by N_FFT/2 = 256 on both sides.
-        let pad = N_FFT / 2;
-        let mut padded = vec![0.0f32; n_samples + 2 * pad];
-        padded[pad] = pcm[0];
-        for i in 1..n_samples {
-            padded[pad + i] = pcm[i] - PREEMPHASIS * pcm[i - 1];
+        let n = n_frames.min(total - frame0);
+        if n == 0 {
+            return Vec::new();
         }
+        // Frame f reads padded[f * HOP .. f * HOP + N_FFT].
+        let seg = padded_segment(pcm, frame0 * HOP_LENGTH, (n - 1) * HOP_LENGTH + N_FFT);
+        let mut mel = vec![0.0f32; n * N_MELS];
+        self.mel_frames(&seg, &mut mel);
+        mel
+    }
 
-        let n_frames = n_samples / HOP_LENGTH;
-        if n_frames == 0 {
-            return (Vec::new(), 0);
-        }
-
-        let mut mel = vec![0.0f32; n_frames * N_MELS];
+    /// Log-mel rows for consecutive frames, one per `N_MELS` of `mel`; frame `i` reads `padded[i * HOP ..][..N_FFT]`.
+    fn mel_frames(&self, padded: &[f32], mel: &mut [f32]) {
+        let n_frames = mel.len() / N_MELS;
         let n_threads = if n_frames >= 256 {
             std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
         } else {
@@ -398,14 +402,14 @@ impl MelFrontend {
         };
         let chunk = n_frames.div_ceil(n_threads);
         std::thread::scope(|s| {
-            let mut rest = mel.as_mut_slice();
+            let mut rest = mel;
             for tid in 0..n_threads {
                 let f0 = tid * chunk;
                 if f0 >= n_frames { break; }
                 let cnt = chunk.min(n_frames - f0);
                 let (dst, tail) = rest.split_at_mut(cnt * N_MELS);
                 rest = tail;
-                let padded_ref = padded.as_slice();
+                let padded_ref = padded;
                 s.spawn(move || {
                     let mut re = [0.0f32; N_FFT];
                     let mut im = [0.0f32; N_FFT];
@@ -458,6 +462,16 @@ impl MelFrontend {
                 });
             }
         });
+    }
+
+    fn extract_impl(&self, pcm: &[f32], normalize: bool) -> (Vec<f32>, usize) {
+        let n_frames = mel_frame_count(pcm.len());
+        if n_frames == 0 {
+            return (Vec::new(), 0);
+        }
+        let padded = padded_segment(pcm, 0, pcm.len() + N_FFT);
+        let mut mel = vec![0.0f32; n_frames * N_MELS];
+        self.mel_frames(&padded, &mut mel);
 
         if !normalize {
             return (mel, n_frames);
@@ -483,6 +497,24 @@ impl MelFrontend {
         }
         (mel, n_frames)
     }
+}
+
+/// Number of log-mel frames `MelFrontend::extract_raw` returns for `n_samples` samples (`n_samples / 160`).
+pub fn mel_frame_count(n_samples: usize) -> usize {
+    n_samples / HOP_LENGTH
+}
+
+/// `len` values of the pre-emphasised, centre-padded signal (`N_FFT / 2` zeros each side) starting at `start`.
+/// Position `p` holds `pcm[p - 256] - PREEMPHASIS * pcm[p - 257]` (just `pcm[0]` for the first sample, 0 outside `pcm`).
+fn padded_segment(pcm: &[f32], start: usize, len: usize) -> Vec<f32> {
+    let pad = N_FFT / 2;
+    let mut out = vec![0.0f32; len];
+    for (k, o) in out.iter_mut().enumerate() {
+        let Some(i) = (start + k).checked_sub(pad) else { continue };
+        if i >= pcm.len() { break; }
+        *o = if i == 0 { pcm[0] } else { pcm[i] - PREEMPHASIS * pcm[i - 1] };
+    }
+    out
 }
 
 fn hz_to_mel_slaney(f: f64) -> f64 {

@@ -1,3 +1,67 @@
+#[cfg(target_os = "linux")]
+#[test]
+fn stream_fence_reuse() -> anyhow::Result<()> {
+    let Ok(gpu) = vk::Gpu::new() else { eprintln!("skipping: no Vulkan GPU"); return Ok(()) };
+    eprintln!("{}", gpu.info().lines().next().unwrap());
+    let buf = gpu.alloc_readback(4096)?;
+    let rec = gpu.record_items(&[vk::Item::Fill(&buf, 0, 4096, 123, false)])?;
+    // SAFETY: the readback buffer stays live until all submissions retire.
+    let retired = unsafe { gpu.submit_recorded_async(&rec)? };
+    assert_ne!(retired.0, 0);
+    assert!(unsafe { gpu.submit_recorded_async(&rec) }.is_err());
+    assert!(gpu.submit_recorded(&rec).is_err());
+    let transient = unsafe { gpu.run_items_async(&[vk::Item::Fill(&buf, 0, 4096, 456, true)]) };
+    let first = gpu.wait_cmd(retired);
+    let transient = transient?;
+    gpu.wait_cmd(transient)?;
+    first?;
+    assert_ne!(retired, transient);
+    let mut got = [0u32; 1024];
+    gpu.read_buf(&buf, bytemuck::cast_slice_mut(&mut got))?;
+    assert!(got.iter().all(|&v| v == 456));
+    let next = unsafe { gpu.submit_recorded_async(&rec)? };
+    drop(rec);
+    assert_ne!(next, retired);
+    assert!(gpu.wait_cmd(retired).is_err());
+    gpu.wait_cmd(next)?;
+    assert!(gpu.wait_cmd(next).is_err());
+    gpu.read_buf(&buf, bytemuck::cast_slice_mut(&mut got))?;
+    assert!(got.iter().all(|&v| v == 123));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Vulkan UMA host import"]
+fn imported_expert_reuse() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+    let gpu = vk::Gpu::new()?;
+    eprintln!("{} host alignment {}", gpu.info(), gpu.min_import_align());
+    let size = 128 << 10;
+    let parent = gpu.alloc_imported_expert(size + 16384)?;
+    let buf = gpu.subview(&parent, 16384, size)?;
+    assert!(buf.is_imported_expert() && parent.is_imported_expert());
+    drop(parent);
+    assert_eq!(gpu.allocated.load(Ordering::Relaxed), size + 16384);
+    assert_eq!(buf.ptr as usize % 16384, 0);
+    let out = gpu.alloc_readback(size)?;
+    assert!(!out.is_imported_expert());
+    let pipe = vk::consume_pipe(&gpu, &out, &buf, &out)?;
+    let push = vk::flag_push(5, 0, size as u32 / 4);
+    let mut words = vec![0u32; size as usize / 4];
+    for i in 0..3 {
+        let mut expected: Vec<_> = (0..words.len() as u32).map(|x| x ^ (0x12345678 + i.min(1))).collect();
+        if i == 2 { *expected.last_mut().unwrap() ^= 1; }
+        gpu.write_buf(&buf, bytemuck::cast_slice(&expected))?;
+        if i == 2 { *expected.last_mut().unwrap() ^= 1; }
+        gpu.run_items(&[vk::Item::Dispatch(&pipe, &push, 1)], 1)?;
+        gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut words))?;
+        let first_bad = words.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(first_bad, (i == 2).then_some(words.len() - 1));
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the Arc B390"]
 fn streaming_read_reaches_the_measured_ceiling() {

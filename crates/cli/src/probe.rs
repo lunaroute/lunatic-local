@@ -247,6 +247,8 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
             let memory_model = find_hardware(target_id)
                 .map(|t| t.memory_model)
                 .unwrap_or(MemoryModel::Unified);
+            let uma = matches!(target_id, "intel-arc" | "amd-rdna-apu")
+                && host.primary_gpus().first().is_some_and(|g| g.is_integrated);
             for model in MODELS {
                 if model.kind == ModelKind::Asr && !gpu_asr {
                     continue;
@@ -284,7 +286,11 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         if tp < quant.min_tp || !supported {
                             continue;
                         }
-                        let budget = host.budget_per_gpu_gib(tp);
+                        let mut budget = host.budget_per_gpu_gib(tp);
+                        if uma && matches!(model.arch, "qwen4exp" | "qwen35moe") {
+                            budget = budget.min(host.ram_available_gib.unwrap_or(budget));
+                            budget = (budget - (budget * 0.05).max(0.5)).max(0.0);
+                        }
                         let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, tp);
                         let ratio = if budget > 0.0 { est / budget } else { f64::INFINITY };
                         let status = if ratio <= 0.80 && quant.recommended {
@@ -294,17 +300,15 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         } else if ratio <= 0.98 {
                             FitStatus::Tight
                         } else if tp == 1
-                            && matches!(target_id, "apple-silicon" | "amd-rdna-apu")
+                            && (target_id == "apple-silicon" || uma)
                             && matches!(model.arch, "qwen4exp" | "qwen35moe")
                             && quant.name != "MXFP8"
                         {
-                            // Sparse MoE (~18% pinned trunk + routers, ~82% streamable routed experts):
-                            // mark runnable via `.moe.qsc` NVMe streaming when pinned trunk + KV + >=25% hot-expert
-                            // slot pool fits within the working set (keeps warm decode hit rate high).
+                            // Catalog estimate only: info validates the actual scales, strides and verify width.
                             let non_weight_gib = (est - quant.weights_gib).max(0.4);
                             let pinned_trunk_gib = quant.weights_gib * 0.18;
                             let routed_gib = quant.weights_gib * 0.82;
-                            let min_pool_gib = (routed_gib * 0.25).max(1.0);
+                            let min_pool_gib = if uma { 0.5 } else { (routed_gib * 0.25).max(1.0) };
                             let min_stream_gib = pinned_trunk_gib + non_weight_gib + min_pool_gib;
                             if budget > 0.0 && min_stream_gib <= budget * 0.95 {
                                 FitStatus::StreamingMoe
@@ -405,7 +409,8 @@ fn build_hint(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if model.arch == "qwen4exp" && quant.name == "MXFP8" {
-        parts.push("HF FP8; host PLE, excludes draft; --nvfp4-moe trades precision for memory".into());
+        let ple_mode = if tp == 1 && budget >= 75.0 { "auto GPU PLE" } else { "host PLE" };
+        parts.push(format!("HF FP8; {ple_mode}, excludes draft; --nvfp4-moe trades precision for memory"));
     }
     if model.arch == "muse-glimmer" {
         parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
@@ -426,7 +431,7 @@ fn build_hint(
             parts.push(format!("needs +{short:.1} GiB/GPU"));
         }
         FitStatus::StreamingMoe => {
-            parts.push("NVMe MoE expert streaming (.moe.qsc + .moe.prof warm cache)".to_string());
+            parts.push("Estimated NVMe MoE expert streaming (.moe.qsc + .moe.prof warm cache); check info for the actual layout".to_string());
         }
         FitStatus::Tight => {
             if model.kind == ModelKind::Llm {
@@ -500,6 +505,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                         "arch": e.model.arch,
                         "params": e.model.params,
                         "supports_translate": e.model.supports_translate(),
+                        "transcribes": e.model.transcribes(),
                         "quant": e.quant.name,
                         "tp": e.tp,
                         "est_mem_per_gpu_gib": (e.est_mem_per_gpu_gib * 100.0).round() / 100.0,
@@ -969,6 +975,10 @@ fn detect_linux() -> HostInfo {
     let os_version = read_linux_os_version();
     let cpu_model = read_linux_cpu_model();
     let (mut ram_total_gib, mut ram_available_gib) = read_linux_meminfo();
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    if let Some(bytes) = model::moe_stream::linux::available_bytes() {
+        ram_available_gib = Some(bytes as f64 / GIB);
+    }
     let mut notes = Vec::new();
 
     if let Some(cgroup_gib) = read_cgroup_v2_limit_gib() {
@@ -1318,6 +1328,25 @@ mod tests {
     }
 
     #[test]
+    fn intel_uma_streaming_estimate() {
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        let opts = ProbeOptions { ctx: 1024, show_all: true, ..Default::default() };
+        for integrated in [true, false] {
+            host.gpus[0].is_integrated = integrated;
+            let rows = evaluate_fit(&host, &opts);
+            let q8 = rows.iter().find(|e| e.model.name == "Qwen3.6-35B-A3B" && e.quant.name == "Q8_0").unwrap();
+            assert_eq!(q8.status == FitStatus::StreamingMoe, integrated);
+            assert!(rows.iter().filter(|e| e.status == FitStatus::StreamingMoe).all(|e| integrated && matches!(e.model.arch, "qwen4exp" | "qwen35moe")));
+        }
+        host.gpus[0].is_integrated = true;
+        host.ram_available_gib = Some(1.0);
+        assert!(evaluate_fit(&host, &opts).iter().all(|e| e.status != FitStatus::StreamingMoe));
+    }
+
+    #[test]
     fn vulkan_asr_needs_more_than_a_memory_fit() {
         let mut host = mock_mac(32.0, 23.0);
         host.matched_target_id = Some("intel-arc");
@@ -1337,6 +1366,34 @@ mod tests {
                 assert!(text.contains("Whisper Large v3 Turbo") && text.contains("Cohere Transcribe 2.0 Nano"));
             }
         }
+    }
+
+    #[test]
+    fn diariser_is_runnable_only_on_apple_silicon() {
+        let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
+        let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
+        assert!(row.status.runnable());
+        let text = render_probe(&mock_mac(16.0, 11.5), &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
+        assert!(text.contains("Nemotron-3-Diarization"));
+        let marked = |name: &str| text.lines().any(|l| l.contains(name) && l.contains("diariser only"));
+        assert!(marked("Nemotron-3-Diarization"), "diariser row must say it only diarises:\n{text}");
+        assert!(!marked("Cohere Transcribe 2.0"), "a transcribing row must not carry the marker");
+        assert!(text.contains("Cohere Transcribe 2.0"));
+
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].supports_asr = true;
+        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+        assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"));
+        for target in ["nvidia-ampere", "nvidia-blackwell"] {
+            let cuda = mock_cuda_pair("CUDA", 24.0, (8, 6), target, 1);
+            let rows = evaluate_fit(&cuda, &ProbeOptions { show_all: true, ..Default::default() });
+            assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"), "{target}");
+        }
+        let cpu = evaluate_fit(&cpu_only_host(32.0), &ProbeOptions { show_all: true, ..Default::default() });
+        assert!(!cpu.iter().any(|e| e.model.id == "nemotron-3-diarization"));
     }
 
     #[test]
@@ -1456,6 +1513,9 @@ mod tests {
             let entries = evaluate_fit(&host, &ProbeOptions::default());
             let fit = entries.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "MXFP8");
             assert_eq!(fit.map(|e| e.tp), want_tp);
+            if let Some(f) = fit {
+                assert!(f.hint.contains("host PLE"), "48GB/2x24GB MXFP8 hint must report host PLE: {}", f.hint);
+            }
         }
     }
 
@@ -1512,11 +1572,15 @@ mod tests {
         assert_eq!(v["matched_target"]["id"], "apple-silicon");
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
         let asr_rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(asr_rows.len(), 20); // 5 checkpoints x 4 presets
+        assert_eq!(asr_rows.len(), 21); // 5 transcribers x 4 presets + the diariser's one f16 row
         let mut asr_models: Vec<&str> = asr_rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
         asr_models.sort_unstable();
         asr_models.dedup();
-        assert_eq!(asr_models.len(), 5);
+        assert_eq!(asr_models.len(), 6);
+        let diar: Vec<_> = asr_rows.iter().filter(|r| r["model_id"] == "nemotron-3-diarization").collect();
+        assert_eq!(diar.len(), 1);
+        assert_eq!(diar[0]["transcribes"], false);
+        assert_eq!(diar[0]["runnable"], true);
         for (id, minimum) in [("cohere-transcribe-2.0", 4.02), ("whisper-large-v3", 2.65)] {
             let row = asr_rows.iter().find(|r| r["model_id"] == id && r["quant"] == "hybrid").unwrap();
             assert!(row["est_mem_per_gpu_gib"].as_f64().unwrap() >= minimum);
@@ -1682,6 +1746,9 @@ mod tests {
         };
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4" && e.status == FitStatus::Recommended));
+        assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "UD-IQ2_M" && e.status.runnable()));
+        let gb10_mxfp8 = entries.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "MXFP8").expect("GB10 MXFP8 entry");
+        assert!(gb10_mxfp8.hint.contains("auto GPU PLE") && !gb10_mxfp8.hint.contains("host PLE"), "contradictory GB10 MXFP8 hint: {}", gb10_mxfp8.hint);
         assert!(entries.iter().any(|e| e.model.id == "qwen38-flash-next" && e.quant.name == "IQ4_XS" && e.status.runnable()));
         let tts_text = render_probe(
             &host,
