@@ -75,7 +75,6 @@ required-features = ["lunatic-tts", "lunatic-asr"]
 [[bin]]
 name = "perf_diar"
 path = "src/bin/perf_diar.rs"
-required-features = ["vulkan"]
 
 [[bin]]
 name = "cpu_gemv"

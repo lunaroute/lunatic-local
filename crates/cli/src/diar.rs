@@ -103,19 +103,32 @@ pub fn check_args(
     Ok(opts)
 }
 
+/// Validate `--device <N>` for `diarize` (numeric GPU ordinal; `cpu` and non-numeric values are refused).
+pub fn parse_diar_device(device: Option<&str>) -> std::result::Result<Option<usize>, String> {
+    match device {
+        None => Ok(None),
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| format!("invalid --device '{v}' (expected numeric GPU ordinal)")),
+    }
+}
+
 /// The `diarize` command body: decode `audio` (any format `transcribe` accepts), diarise, print.
-/// `format` and `opts` come from [`check_args`].
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+/// `format`, `opts`, and `device` come from [`check_args`] / [`parse_diar_device`].
+#[cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
 pub fn run(
     model_dir: &Path,
     audio: &Path,
     format: &str,
     opts: &lunatic_asr::DiarOptions,
     probs_out: Option<&Path>,
+    device: Option<usize>,
 ) -> Result<()> {
     // Load before decoding, so the checkpoint's mapped pages are released before the whole-file PCM
     // exists; the encoded bytes are dropped as soon as they are decoded.
-    let mut diarizer = lunatic_asr::Diarizer::load(model_dir, None)?;
+    let mut diarizer = lunatic_asr::Diarizer::load(model_dir, device)?;
     let (pcm, _) = lunatic_asr::load_wav_16k_mono(audio)?;
     let r = diarizer.diarize_with(&pcm, opts)?;
     eprintln!("{}", timing_line(&r));
@@ -216,5 +229,15 @@ mod tests {
         }
         let ok = check_args(dir.path(), "json", Some("0.5"), Some("0")).unwrap();
         assert_eq!((ok.threshold, ok.min_speaker_s), (0.5, 0.0));
+    }
+
+    #[test]
+    fn parse_diar_device_validates_ordinal() {
+        assert_eq!(parse_diar_device(None).unwrap(), None);
+        assert_eq!(parse_diar_device(Some("0")).unwrap(), Some(0));
+        assert_eq!(parse_diar_device(Some("2")).unwrap(), Some(2));
+        for bad in ["cpu", "abc", "-1", ""] {
+            assert!(parse_diar_device(Some(bad)).is_err(), "device {bad}");
+        }
     }
 }

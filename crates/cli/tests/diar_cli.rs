@@ -1,6 +1,6 @@
-//! Live `lunatic-local diarize` test on Metal. Needs NEMOTRON_DIAR_DIR (model) and NEMOTRON_DIAR_REF
+//! Live `lunatic-local diarize` test on Metal and CUDA. Needs NEMOTRON_DIAR_DIR (model) and NEMOTRON_DIAR_REF
 //! (reference clips root with lisp2m/audio.wav); prints `SKIP: <VAR> unset` and returns when unset.
-#![cfg(all(feature = "vulkan", target_os = "macos"))]
+#![cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -117,11 +117,13 @@ fn refusals_exit_2() {
     let audio = dir.path().join("a.wav");
     std::fs::write(&audio, b"not audio").unwrap();
 
-    let cases: [(&Path, &[&str], &str); 4] = [
+    let cases: [(&Path, &[&str], &str); 6] = [
         (&not_diar, &[], "is not a Nemotron-3-Diarization checkpoint"),
         (&diar, &["--format", "xml"], "--format must be rttm or json"),
         (&diar, &["--threshold", "abc"], "invalid --threshold 'abc'"),
         (&diar, &["--min-speaker-s", "abc"], "invalid --min-speaker-s 'abc'"),
+        (&diar, &["--device", "abc"], "invalid --device 'abc'"),
+        (&diar, &["--device", "cpu"], "invalid --device 'cpu'"),
     ];
     for (model, extra, want) in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_lunatic-local"))
@@ -136,4 +138,18 @@ fn refusals_exit_2() {
         assert!(err.contains(want), "{extra:?}: {err}");
         assert!(!err.contains("Error:"), "a refusal is a plain message, not an error chain: {err}");
     }
+
+    // `transcribe --diarizer --device cpu` must exit 2 before loading weights.
+    let out = Command::new(env!("CARGO_BIN_EXE_lunatic-local"))
+        .arg("transcribe")
+        .arg(&not_diar)
+        .arg("--diarizer")
+        .arg(&diar)
+        .args(["--device", "cpu"])
+        .arg(&audio)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "transcribe --device cpu: {err}");
+    assert!(err.contains("--device cpu"), "{err}");
 }
