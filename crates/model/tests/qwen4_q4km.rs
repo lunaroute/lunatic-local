@@ -4504,3 +4504,272 @@ fn bench_qwen4_ud_q4km_248k_dflash2_on_m4() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn qwen4_phase1_short_qsa_fused_q6k_argmax_and_pipelined_df2_commit_parity() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use model::sample::SampleCfg;
+
+    let gpu = match Gpu::new() {
+        Ok(g) if g.coopmat.supported => g,
+        _ => return Ok(()),
+    };
+
+    let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_phase1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    // `tied_q6kp = true` builds a `16,384`-vocab `Q6_K` `output.weight` (`>= 2048` rows, exercising
+    // `OUT_MODE = 3` fused per-WG greedy argmax + `cmd_lm_full_batch` sampled fallback + `Q6_K` `KQ_TWO`!).
+    let gguf_path = build_q4km_with_output(&tmp, true)?;
+    let _df2_path = build_toy_dflash2_gguf(&tmp)?;
+    let qsc_path = tmp.join("Qwen4-Phase1-Q4_K_M.qsc");
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 16384)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    // `ctx = 1024` > `idx_top_k (16)` so both `cmd_*_short` (`pos < 16`) and `cmd_*` (`pos >= 16`)
+    // are recorded AND startup `df2_costs` micro-calibration runs (`ctx >= 1024`)!
+    let mut eng = Qwen4Gpu::new_with_draft(&g, &cfg, &sc, &gpu, 1024, 8, None, true, None)?;
+    assert!(eng.dflash2.is_some());
+
+    // Prompt length 10 (`< 16`) -> generation crosses the `short_limit = 16` boundary mid-stream!
+    let prompt: Vec<u32> = (0..10).map(|i| ((i * 17 + 5) % 120) as u32).collect();
+
+    // 1. Plain M=1 greedy across `pos = 10..26` (crosses short_qsa -> sparse_qsa at pos = 16!)
+    eng.reset_state(&gpu)?;
+    let mut plain_toks = Vec::new();
+    eng.generate_stream(&gpu, &prompt, 16, None, &mut |t| {
+        plain_toks.push(t);
+        true
+    })?;
+    assert_eq!(plain_toks.len(), 16);
+
+    // 2. DFlash-2 greedy with `OUT_MODE = 3` fused `Q6_K` argmax + fused async `(ReplaySSM + DF2 tap commit)`
+    //    crossing `pos = 16` (`LUNATIC_VERIFY_ROWS=all` forces M=8 verify across the boundary!).
+    {
+        let _env = EnvRestore::set(&[("LUNATIC_VERIFY_ROWS", Some("all"))]);
+        eng.reset_state(&gpu)?;
+        let mut df2_all = Vec::new();
+        let st_all = eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 16, 7, None, None, &[], &mut |t| {
+            df2_all.push(t);
+            true
+        })?;
+        assert!(st_all.rounds > 0 && st_all.drafted >= 7);
+        assert_eq!(df2_all, plain_toks, "DFlash2 M=8 OUT_MODE=3 + short_qsa boundary diverged from plain M=1");
+    }
+
+    // 3. Default calibrated `df2_costs` auto verify-rows path:
+    eng.reset_state(&gpu)?;
+    let mut df2_auto = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 16, 7, None, None, &[], &mut |t| {
+        df2_auto.push(t);
+        true
+    })?;
+    assert_eq!(df2_auto, plain_toks, "DFlash2 calibrated auto verify-rows diverged from plain M=1");
+
+    // 4. Sampled `T > 0` (`cmd_lm_full_batch` full-logit materialization alongside `OUT_MODE = 3` verify graphs):
+    let scfg = SampleCfg { temp: 0.65, top_p: 0.9, top_k: 32, min_p: 0.0 };
+    eng.reset_state(&gpu)?;
+    let mut s1 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 14, 7, Some((&scfg, 777)), None, &[], &mut |t| {
+        s1.push(t);
+        true
+    })?;
+    eng.reset_state(&gpu)?;
+    let mut s2 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 14, 7, Some((&scfg, 777)), None, &[], &mut |t| {
+        s2.push(t);
+        true
+    })?;
+    assert_eq!(s1.len(), 14);
+    assert_eq!(s1, s2, "sampled T>0 DFlash2 with cmd_lm_full_batch must be deterministic");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn qwen4_phase3_hybrid_tree_verify_noncontig_commit_and_async_ple_parity() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use model::qwen4_dflash2_gpu::{discover_qwen4_dflash2, Df2DraftTree};
+
+    let gpu = match Gpu::new() {
+        Ok(g) if g.coopmat.supported => g,
+        _ => return Ok(()),
+    };
+
+    let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_phase3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    let gguf_path = build_q4km_with_output(&tmp, true)?;
+    let df2_base = build_toy_dflash2_gguf(&tmp)?;
+    // Verify `discover_qwen4_dflash2` prefers `incoai` / `DFlash2` Q8_0 over older `dflash-` Q4_K_M!
+    let df2_inco = tmp.join("incoai-Qwen4-35B-A3B-DFlash2-Q8_0.gguf");
+    std::fs::copy(&df2_base, &df2_inco)?;
+    let discovered = discover_qwen4_dflash2(&gguf_path, None).expect("must discover DFlash2 GGUF");
+    assert_eq!(
+        discovered.file_name().and_then(|s| s.to_str()),
+        Some("incoai-Qwen4-35B-A3B-DFlash2-Q8_0.gguf"),
+        "discover_qwen4_dflash2 must prefer incoai DFlash2 checkpoint"
+    );
+    let _ = std::fs::remove_file(&df2_inco);
+
+    let qsc_path = tmp.join("Qwen4-Phase3-Q4_K_M.qsc");
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 16384)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    let mut eng_tree = Qwen4Gpu::new_with_draft(&g, &cfg, &sc, &gpu, 1024, 8, None, true, None)?;
+    let mut eng_lin8 = Qwen4Gpu::new_with_draft(&g, &cfg, &sc, &gpu, 1024, 8, None, false, None)?;
+    let mut eng_ref = Qwen4Gpu::new_with_draft(&g, &cfg, &sc, &gpu, 1024, 8, None, false, None)?;
+    assert!(eng_tree.dflash2.is_some());
+
+    // Test multi-branch 8-node tree verification & non-contiguous `[0, 2, 5, 7]` path commit
+    // at BOTH short context (`pos0 = 2`, crossing a 4-token `idx_pool` block at `pos = 3`) AND
+    // sparse context (`pos0 = 21`, past `short_limit = 16` where `IDX_SCORE + IDX_TOPK + do_tail` run!).
+    for &prefix_len in &[2usize, 21usize] {
+        eng_tree.reset_state(&gpu)?;
+        eng_lin8.reset_state(&gpu)?;
+        eng_ref.reset_state(&gpu)?;
+        for i in 0..prefix_len {
+            let tok = ((i * 19 + 7) % 110 + 2) as u32;
+            let (p_t, _) = eng_tree.step(&gpu, tok, i as u32)?;
+            if let Some(ref df2) = eng_tree.dflash2 {
+                df2.commit_staged_taps(&gpu, 1, i as u32)?;
+            }
+            let (p_l, _) = eng_lin8.step(&gpu, tok, i as u32)?;
+            let (p_r, _) = eng_ref.step(&gpu, tok, i as u32)?;
+            assert_eq!(p_t, p_r, "prefix step {i} mismatch");
+            assert_eq!(p_l, p_r, "lin8 prefix step {i} mismatch");
+        }
+
+        // Construct an 8-node multi-fork tree:
+        //   0 (root=31)
+        //   ├── 1 (41) ── 3 (59) ── 4 (26)   [branch A: distraction]
+        //   └── 2 (53) ──┬─ 5 (58) ── 7 (97) [branch B1: winning non-contiguous path [0, 2, 5, 7]!]
+        //                └─ 6 (93)           [branch B2: sibling distraction at depth 2]
+        let tokens = vec![31u32, 41, 53, 59, 26, 58, 93, 97];
+        let parents = vec![0u8, 0, 0, 1, 3, 2, 2, 5];
+        let depths = vec![0u8, 1, 1, 2, 3, 2, 2, 3];
+        let mut anc_masks = vec![0u8; 8];
+        anc_masks[0] = 1;
+        for m in 1..8 {
+            anc_masks[m] = anc_masks[parents[m] as usize] | (1u8 << m);
+        }
+        let tree = Df2DraftTree {
+            tokens: tokens.clone(),
+            parents,
+            depths,
+            anc_masks,
+            cum_probs: vec![1.0, 0.7, 0.6, 0.5, 0.4, 0.45, 0.3, 0.35],
+            is_linear: false,
+            raw_pred_acc: 3.3,
+        };
+
+        let pos0 = prefix_len as u32;
+        let (tree_preds, _) = eng_tree.step_verify_tree(&gpu, &tree, pos0)?;
+        assert_eq!(tree_preds.len(), 8);
+
+        // Advance `eng_lin8` via an `M = 8` linear verify of `[31, 53, 58, 97, 97, 97, 97, 97]` + `commit_state(4)`
+        // (same `M = 8` `qwen4_mm` `simdgroup_half8x8` tile precision!) and `eng_ref` sequentially at `M = 1`.
+        let win_slots = [0u8, 2, 5, 7];
+        let win_toks = [31u32, 53, 58, 97];
+        let lin8_in = [31u32, 53, 58, 97, 97, 97, 97, 97];
+        let (lin8_preds, _) = eng_lin8.step_verify_slice(&gpu, &lin8_in, pos0, None)?;
+        eng_lin8.commit_linear_tokens(&gpu, &win_toks, pos0)?;
+
+        let mut ref_preds = Vec::with_capacity(4);
+        for (d, &wt) in win_toks.iter().enumerate() {
+            let (pr, _) = eng_ref.step(&gpu, wt, pos0 + d as u32)?;
+            ref_preds.push(pr);
+        }
+
+        // Every node along `[0, 2, 5, 7]` in the 8-node tree verify pass MUST match both M=8 linear and M=1!
+        for (d, &sl) in win_slots.iter().enumerate() {
+            assert_eq!(
+                tree_preds[sl as usize],
+                lin8_preds[d],
+                "tree node slot {sl} (depth {d}, prefix_len={prefix_len}) pred {} != linear M=8 pred {}",
+                tree_preds[sl as usize],
+                lin8_preds[d]
+            );
+            assert_eq!(
+                tree_preds[sl as usize],
+                ref_preds[d],
+                "tree node slot {sl} (depth {d}, prefix_len={prefix_len}) pred {} != sequential M=1 pred {}",
+                tree_preds[sl as usize],
+                ref_preds[d]
+            );
+        }
+
+        // Commit `[0, 2, 5, 7]` on `eng_tree` and verify follow-up M=1 full logits match `eng_lin8` (< 1e-4, proving
+        // zero cross-branch leakage across MoE/GDN/PLE/QSA compaction) AND match `eng_ref` M=1 argmax + cosine > 0.999!
+        eng_tree.commit_tree_path(&gpu, &win_toks, &win_slots, pos0)?;
+        let follow_pos = pos0 + 4;
+        for step_after in 0..3u32 {
+            let ftok = 15 + step_after * 7;
+            let (at, lt, _) = eng_tree.step_logits(&gpu, ftok, follow_pos + step_after)?;
+            let (al, ll, _) = eng_lin8.step_logits(&gpu, ftok, follow_pos + step_after)?;
+            let (ar, lr, _) = eng_ref.step_logits(&gpu, ftok, follow_pos + step_after)?;
+            assert_eq!(at, al, "post-tree-commit argmax != lin8 at prefix_len={prefix_len} step={step_after}");
+            assert_eq!(at, ar, "post-tree-commit argmax != M=1 at prefix_len={prefix_len} step={step_after}");
+            let diff_lin8 = lt
+                .iter()
+                .zip(ll.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff_lin8 < 5e-4,
+                "post-tree-commit logits drifted vs linear M=8 (prefix_len={prefix_len}, step={step_after}): diff_lin8={diff_lin8}"
+            );
+            let cos_m1 = cosine(&lt, &lr);
+            assert!(
+                cos_m1 > 0.999,
+                "post-tree-commit cosine vs M=1 too low (prefix_len={prefix_len}, step={step_after}): cos={cos_m1}"
+            );
+        }
+    }
+
+    // End-to-end hybrid `DFlash-2 + ShadowBurst` tree generation + Layer-0 async PLE overlap vs plain M=1
+    let prompt: Vec<u32> = (0..12).map(|i| ((i * 13 + 9) % 115 + 2) as u32).collect();
+    eng_ref.reset_state(&gpu)?;
+    let mut plain_out = Vec::new();
+    eng_ref.generate_stream(&gpu, &prompt, 20, None, &mut |t| {
+        plain_out.push(t);
+        true
+    })?;
+    assert_eq!(plain_out.len(), 20);
+
+    // Feed a partial-overlap `prediction` so `ShadowBurst` injects n-gram branches into `propose_tree`!
+    let mut pred_hint = plain_out[..8].to_vec();
+    pred_hint.extend_from_slice(&[77, 88, 99]);
+    pred_hint.extend_from_slice(&plain_out[11..]);
+    {
+        let _env = EnvRestore::set(&[("LUNATIC_DFLASH_ALWAYS", Some("1")), ("LUNATIC_VERIFY_ROWS", Some("all"))]);
+        eng_tree.reset_state(&gpu)?;
+        let mut tree_out = Vec::new();
+        let st = eng_tree.generate_stream_spec(
+            &gpu,
+            Some(&sc),
+            &prompt,
+            20,
+            7,
+            None,
+            Some(&pred_hint),
+            &[],
+            &mut |t| {
+                tree_out.push(t);
+                true
+            },
+        )?;
+        assert!(st.rounds > 0 && st.drafted >= 7);
+        assert_eq!(tree_out, plain_out, "hybrid DFlash2+ShadowBurst tree + async PLE diverged from plain M=1");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

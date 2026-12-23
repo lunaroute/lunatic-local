@@ -220,17 +220,20 @@ inline void load_w32(
         float dmin = sh16(sh_p, r_loc, 2u);
         uint sc, mn;
         scale_min_k4_s(sh_p, r_loc, ib, 4u, sc, mn);
-        float ds = d * float(sc);
-        float dm = dmin * float(mn);
+        float2 ds2 = float2(d * float(sc) * 0x1p24f);
+        float2 dm2 = float2(-dmin * float(mn));
         uint cb   = (total_row * n_blk256 + b256) * 128u;
         uint qoff = ((cb + (ib >> 1u) * 32u) >> 2u) + j4 * 2u;
         uint sh   = (ib & 1u) * 4u;
-        uint2 qw  = (*reinterpret_cast<device const uint2*>(codes + qoff) >> sh) & 0x0F0F0F0Fu;
-        uchar4 u0 = as_type<uchar4>(qw.x), u1 = as_type<uchar4>(qw.y);
-        sh_a[dst_row + j4 * 4u + 0u] = half2(fma(float2(u0.xy), ds, -dm));
-        sh_a[dst_row + j4 * 4u + 1u] = half2(fma(float2(u0.zw), ds, -dm));
-        sh_a[dst_row + j4 * 4u + 2u] = half2(fma(float2(u1.xy), ds, -dm));
-        sh_a[dst_row + j4 * 4u + 3u] = half2(fma(float2(u1.zw), ds, -dm));
+        uint2 qw  = *reinterpret_cast<device const uint2*>(codes + qoff) >> sh;
+        uint p0 = (qw.x & 0x000Fu) | ((qw.x & 0x0F00u) << 8u);
+        uint p1 = ((qw.x >> 16u) & 0x000Fu) | (((qw.x >> 16u) & 0x0F00u) << 8u);
+        uint p2 = (qw.y & 0x000Fu) | ((qw.y & 0x0F00u) << 8u);
+        uint p3 = ((qw.y >> 16u) & 0x000Fu) | (((qw.y >> 16u) & 0x0F00u) << 8u);
+        sh_a[dst_row + j4 * 4u + 0u] = half2(fma(float2(as_type<half2>(p0)), ds2, dm2));
+        sh_a[dst_row + j4 * 4u + 1u] = half2(fma(float2(as_type<half2>(p1)), ds2, dm2));
+        sh_a[dst_row + j4 * 4u + 2u] = half2(fma(float2(as_type<half2>(p2)), ds2, dm2));
+        sh_a[dst_row + j4 * 4u + 3u] = half2(fma(float2(as_type<half2>(p3)), ds2, dm2));
 #elif SPEC_1 == 2u
         float d    = sh16(sh_p, r_loc, 0u);
         float dmin = sh16(sh_p, r_loc, 2u);

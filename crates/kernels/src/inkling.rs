@@ -245,7 +245,11 @@ pub fn pipe_kq_contig_m_spec_rows(
     if spec5_nb != 0 {
         spec.push((5, spec5_nb));
     }
-    if cfg!(target_os = "macos") && two_rows && matches!(canon, quant::Canonical::Q4K | quant::Canonical::Q5K) {
+    if cfg!(target_os = "macos")
+        && two_rows
+        && (matches!(canon, quant::Canonical::Q4K | quant::Canonical::Q5K)
+            || (canon == quant::Canonical::Q6K && spec5_nb != 1))
+    {
         spec.push((6, 1));
     }
     gpu.new_pipe(

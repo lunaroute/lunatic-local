@@ -11,6 +11,8 @@
 
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint BATCH_M = 1u;
+const bool HAS_TREE_SLM = BATCH_M > 1u;
+shared uvec2 sh_st[HAS_TREE_SLM ? 1024 : 1];
 
 layout(binding = 0) readonly buffer Qkv   { float f[]; } qkv;
 layout(binding = 0) readonly buffer Qkv4  { vec4 v4[]; } qkv4;
@@ -61,6 +63,9 @@ void main() {
     bool ro_verify = (rmode & 0x20000000u) != 0u;
     bool replay_commit = (rmode & 0x40000000u) != 0u;
     bool state_only = (rmode & 0x10000000u) != 0u;
+    bool tree_ro = ro_verify && ((rmode & 0x08000000u) != 0u);
+    uint tree_parents = tree_ro ? fr.u[8] : 0u;
+    uint tid = gl_LocalInvocationID.x;
     uint m_lim = ((rmode & 0xFFu) > 0u) ? min(BATCH_M, rmode & 0xFFu) : BATCH_M;
 
     vec4 q_m[BATCH_M];
@@ -96,6 +101,31 @@ void main() {
             st = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
         } else {
             st = st4.v4[src_idx];
+        }
+
+        if (HAS_TREE_SLM && tree_ro) {
+            for (uint m = 0u; m < BATCH_M; ++m) {
+                if (m < m_lim) {
+                    vec4 cur;
+                    if (m == 0u) {
+                        cur = st;
+                    } else {
+                        uvec2 ph = sh_st[((tree_parents >> (m * 4u)) & 7u) * 128u + tid];
+                        cur = vec4(unpackHalf2x16(ph.x), unpackHalf2x16(ph.y));
+                    }
+                    cur *= d_m[m];
+                    float dk = warp_sum(dot(cur, k_m[m]));
+                    float dl = (qkv.f[m * pc.conv_dim + v_head_off + j] - dk) * b_m[m];
+                    cur += k_m[m] * dl;
+                    if (!state_only) {
+                        float dq = warp_sum(dot(cur, q_m[m]));
+                        if (lane == 0u) { o[m * val_dim + h * s + j] = dq * scale; }
+                    }
+                    vec4 sc = clamp(cur, vec4(-65504.0), vec4(65504.0));
+                    sh_st[m * 128u + tid] = uvec2(packHalf2x16(sc.xy), packHalf2x16(sc.zw));
+                }
+            }
+            continue;
         }
 
         for (uint m = 0u; m < BATCH_M; ++m) {

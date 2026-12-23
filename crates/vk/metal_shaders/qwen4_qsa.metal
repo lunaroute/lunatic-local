@@ -114,15 +114,21 @@ inline float apply_partial_imrope(
 }
 
 inline uint3 read_mrope_b7(device const uint* b7u, uint tok_m, uint kv_pos) {
+    bool is_tree = (b7u[6] & 0x08000000u) != 0u;
+    uint eff_off = is_tree ? ((b7u[9] >> (tok_m * 4u)) & 7u) : tok_m;
     if ((b7u[3] & 0x80000000u) != 0u) {
         uint mode = b7u[4];
         if (mode == 1u) {
-            uint rp = b7u[5] + tok_m;
+            uint rp = b7u[5] + eff_off;
             return uint3(rp, rp, rp);
         } else if (mode == 2u) {
             uint base = 8u + tok_m * 3u;
             return uint3(b7u[base], b7u[base + 1u], b7u[base + 2u]);
         }
+    }
+    if (is_tree) {
+        uint rp = b7u[0] + eff_off;
+        return uint3(rp, rp, rp);
     }
     return uint3(kv_pos, kv_pos, kv_pos);
 }
@@ -255,6 +261,52 @@ kernel void main0(
         } else {
             uint raw_layer_off  = pc.layer * IDX_RAW_RING * hd2;
             uint pool_layer_off = pc.layer * (pc.ctx >> 2u) * hd2;
+            uint rmode = b7u[6];
+            bool replay_commit = (rmode & 0x40000000u) != 0u;
+            bool tree_mode     = (rmode & 0x08000000u) != 0u;
+            if (replay_commit) {
+                if (!tree_mode) return;
+                uint n_kept = rmode & 0xFFu;
+                uint path = b7u[12];
+                for (uint k = 0u; k < n_kept; ++k) {
+                    uint src_s = (path >> (k * 4u)) & 7u;
+                    uint pos = pos0 + k;
+                    if (src_s != k) {
+                        if (t < hd && (t & 1u) == 0u) {
+                            b3u[raw_layer_off + (pos & IDX_RAW_MASK) * hd2 + (t >> 1u)] =
+                                b3u[raw_layer_off + ((pos0 + src_s) & IDX_RAW_MASK) * hd2 + (t >> 1u)];
+                        }
+                        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                    }
+                    if ((pos & 3u) == 3u) {
+                        uint b_start = pos - 3u;
+                        float avg = 0.0f;
+                        if (t < hd) {
+                            uint pair_idx = t >> 1u;
+                            bool is_hi = (t & 1u) != 0u;
+                            for (uint j = 0u; j < 4u; ++j) {
+                                half2 p = as_type<half2>(b3u[raw_layer_off + ((b_start + j) & IDX_RAW_MASK) * hd2 + pair_idx]);
+                                avg += float(is_hi ? p.y : p.x);
+                            }
+                            avg *= 0.25f;
+                        }
+                        float ss = simd_sum(avg * avg);
+                        if (lane == 0u) sm[warp] = ss;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        float sc = rsqrt(((sm[0]+sm[1]) + (sm[2]+sm[3])) / float(hd) + pc.f0);
+                        if (t < hd) avg = avg * sc * b2f[hd + t];
+                        uint bp = ((b7u[3] & 0x80000000u) != 0u && b7u[4] == 1u)
+                            ? ((b7u[5] + k >= 3u) ? (b7u[5] + k - 3u) : b_start)
+                            : b_start;
+                        avg = apply_partial_imrope(sm_rope, avg, t, bp, bp, bp, pc.n_rot, pc.f1);
+                        float a_hi = simd_shuffle_xor(avg, 1u);
+                        if (t < hd && (t & 1u) == 0u) {
+                            b4u[pool_layer_off + (b_start >> 2u) * hd2 + (t >> 1u)] = as_type<uint>(half2(half(avg), half(a_hi)));
+                        }
+                    }
+                }
+                return;
+            }
             for (uint m = 0u; m < BATCH_M; ++m) {
                 uint pos = pos0 + m;
                 float kv = (t < hd) ? b1f[m * hd + t] : 0.0f;
@@ -263,7 +315,7 @@ kernel void main0(
                     b3u[raw_layer_off + (pos & IDX_RAW_MASK) * hd2 + (t >> 1u)] = as_type<uint>(half2(half(kv), half(kv_hi)));
                 }
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-                if ((pos & 3u) == 3u) {
+                if (!tree_mode && (pos & 3u) == 3u) {
                     uint b_start = pos - 3u;
                     float avg = 0.0f;
                     if (t < hd) {
@@ -294,8 +346,8 @@ kernel void main0(
     }
 
     if (op == QSA_OP_IDX_SCORE) {
-        uint pos_max = b7u[0] + BATCH_M - 1u;
-        uint n_pool_max = (pos_max + 1u) >> 2u;
+        bool is_tree = (b7u[6] & 0x08000000u) != 0u;
+        uint n_pool_max = is_tree ? (b7u[0] >> 2u) : ((b7u[0] + BATCH_M) >> 2u);
         if (n_pool_max <= pc.top_blk) return;
         uint blk = wg_id.x * 8u + warp;
         if (blk >= n_pool_max) return;
@@ -307,7 +359,7 @@ kernel void main0(
         half2 kp1 = as_type<half2>(b1u[k_off + 1u]);
         float4 k4 = float4(float(kp0.x), float(kp0.y), float(kp1.x), float(kp1.y));
         for (uint tok_m = 0u; tok_m < BATCH_M; ++tok_m) {
-            uint n_pool = (b7u[0] + tok_m + 1u) >> 2u;
+            uint n_pool = is_tree ? n_pool_max : ((b7u[0] + tok_m + 1u) >> 2u);
             if (n_pool > pc.top_blk && blk < n_pool) {
                 float score = 0.0f;
                 for (uint h = 0u; h < pc.n_head; ++h) {
@@ -325,8 +377,9 @@ kernel void main0(
 
     if (op == QSA_OP_IDX_TOPK) {
         uint tok_m = wg_id.y;
+        bool is_tree = (b7u[6] & 0x08000000u) != 0u;
         uint pos = b7u[0] + tok_m;
-        uint n_pool = (pos + 1u) >> 2u;
+        uint n_pool = is_tree ? (b7u[0] >> 2u) : ((pos + 1u) >> 2u);
         if (n_pool <= pc.top_blk) return;
         uint max_pool = pc.ctx >> 2u;
         uint sbase = tok_m * max_pool;
@@ -449,9 +502,15 @@ kernel void main0(
         float l_sum = 0.0f;
         float acc   = 0.0f;
 
-        uint n_pool = (pos + 1u) >> 2u;
+        uint pos0 = b5u[0];
+        bool is_tree = (b5u[6] & 0x08000000u) != 0u;
+        uint anc_mask = is_tree ? (((tok_m < 4u ? b5u[10] : b5u[11]) >> ((tok_m & 3u) * 8u)) & 0xFFu) : 0xFFu;
+        uint m_lim_t = ((b5u[6] & 0xFFu) > 0u) ? min(BATCH_M, b5u[6] & 0xFFu) : BATCH_M;
+        uint end_pos = is_tree ? (pos0 + m_lim_t - 1u) : pos;
+        uint n_pool = is_tree ? (pos0 >> 2u) : ((pos + 1u) >> 2u);
         if (n_pool <= pc.top_blk) {
-            for (uint p = 0u; p <= pos; ++p) {
+            for (uint p = 0u; p <= end_pos; ++p) {
+                if (is_tree && p >= pos0 && (((anc_mask >> (p - pos0)) & 1u) == 0u)) continue;
                 uint p_off = p * slot_stride;
                 float prod = simd_sum(qv * load_kv_b2(b2u, k_layer_base + p_off, t, warp, hd));
                 if (lane == 0u) sm[warp] = prod;
@@ -492,7 +551,8 @@ kernel void main0(
                 m_max = m_new;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            for (uint p = (n_pool << 2u); p <= pos; ++p) {
+            for (uint p = (n_pool << 2u); p <= end_pos; ++p) {
+                if (is_tree && p >= pos0 && (((anc_mask >> (p - pos0)) & 1u) == 0u)) continue;
                 uint p_off = p * slot_stride;
                 float prod = simd_sum(qv * load_kv_b2(b2u, k_layer_base + p_off, t, warp, hd));
                 if (lane == 0u) sm[warp] = prod;

@@ -11,6 +11,8 @@ pub enum Item<'a> {
     Dispatch2(&'a Pipe, &'a [u8], u32, u32, bool),
     /// 3D compute dispatch (groups_x, groups_y, groups_z, barrier_before)
     Dispatch3(&'a Pipe, &'a [u8], u32, u32, u32, bool),
+    /// Indirect compute dispatch reading `(gx, gy, gz)` (`[u32; 3]`) from `(indirect_buf, byte_offset, barrier_before)`.
+    DispatchIndirect(&'a Pipe, &'a [u8], &'a Buf, u64, bool),
     Copy(&'a Buf, u64, &'a Buf, u64, u64),
     Fill(&'a Buf, u64, u64, u32, bool),
 }
@@ -181,7 +183,7 @@ impl Gpu {
     pub(crate) unsafe fn alloc_raw(&self, size: u64, readback: bool) -> Result<(vk::Buffer, vk::DeviceMemory, bool)> {
         let info = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = self.device.create_buffer(&info, None)?;
         let req = self.device.get_buffer_memory_requirements(buffer);
@@ -571,17 +573,25 @@ impl Gpu {
                     let need_bar = match it {
                         Item::Dispatch2(_, _, _, _, bar)
                         | Item::Dispatch3(_, _, _, _, _, bar)
+                        | Item::DispatchIndirect(_, _, _, _, bar)
                         | Item::Fill(_, _, _, _, bar) => *bar,
                         _ => true,
                     };
+                    let is_indirect = matches!(it, Item::DispatchIndirect(..));
                     if (i > 0 || n > 0) && need_bar {
+                        let mut dst_stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+                        let mut dst_acc = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+                        if is_indirect {
+                            dst_stages |= vk::PipelineStageFlags::DRAW_INDIRECT;
+                            dst_acc |= vk::AccessFlags::INDIRECT_COMMAND_READ;
+                        }
                         let bar = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-                            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+                            .dst_access_mask(dst_acc);
                         self.device.cmd_pipeline_barrier(
                             cmd,
                             vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                            dst_stages,
                             vk::DependencyFlags::empty(),
                             &[bar],
                             &[],
@@ -654,6 +664,28 @@ impl Gpu {
                                 push,
                             );
                             self.device.cmd_dispatch(cmd, *gx, *gy, *gz);
+                        }
+                        Item::DispatchIndirect(pipe, push, ind_buf, ind_off, _) => {
+                            if pipe.pipeline != cur_pipe {
+                                self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                                cur_pipe = pipe.pipeline;
+                            }
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                pipe.layout,
+                                0,
+                                &[pipe.set],
+                                &[],
+                            );
+                            self.device.cmd_push_constants(
+                                cmd,
+                                pipe.layout,
+                                vk::ShaderStageFlags::COMPUTE,
+                                0,
+                                push,
+                            );
+                            self.device.cmd_dispatch_indirect(cmd, ind_buf.buffer, ind_buf.byte_offset + *ind_off);
                         }
                         Item::Copy(src, src_off, dst, dst_off, size) => {
                             let region = vk::BufferCopy::default()
@@ -745,22 +777,30 @@ impl Gpu {
             let mut has_transfer_pending = false;
             for (n, it) in items.iter().enumerate() {
                 let is_copy = matches!(it, Item::Copy(..) | Item::Fill(..));
+                let is_indirect = matches!(it, Item::DispatchIndirect(..));
                 let need_bar = match it {
                     Item::Dispatch2(_, _, _, _, bar)
                     | Item::Dispatch3(_, _, _, _, _, bar)
+                    | Item::DispatchIndirect(_, _, _, _, bar)
                     | Item::Fill(_, _, _, _, bar) => *bar,
                     _ => true,
                 };
                 if n > 0 && (need_bar || is_copy || has_transfer_pending) {
                     if !is_copy && !has_transfer_pending {
+                        let mut dst_stages = vk::PipelineStageFlags::COMPUTE_SHADER;
+                        let mut dst_acc = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+                        if is_indirect {
+                            dst_stages |= vk::PipelineStageFlags::DRAW_INDIRECT;
+                            dst_acc |= vk::AccessFlags::INDIRECT_COMMAND_READ;
+                        }
                         // Compute-only barrier: avoids full BLT/transfer flush on Intel Mesa ANV!
                         let bar = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                            .dst_access_mask(dst_acc);
                         self.device.cmd_pipeline_barrier(
                             cmd,
                             vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            dst_stages,
                             vk::DependencyFlags::empty(),
                             &[bar],
                             &[],
@@ -775,7 +815,7 @@ impl Gpu {
                         } else {
                             (vk::PipelineStageFlags::COMPUTE_SHADER, vk::AccessFlags::SHADER_WRITE)
                         };
-                        let (dst_stage, dst_acc) = if is_copy {
+                        let (mut dst_stage, mut dst_acc) = if is_copy {
                             (
                                 vk::PipelineStageFlags::TRANSFER,
                                 vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
@@ -786,6 +826,10 @@ impl Gpu {
                                 vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
                             )
                         };
+                        if is_indirect {
+                            dst_stage |= vk::PipelineStageFlags::DRAW_INDIRECT;
+                            dst_acc |= vk::AccessFlags::INDIRECT_COMMAND_READ;
+                        }
                         let bar = vk::MemoryBarrier::default().src_access_mask(src_acc).dst_access_mask(dst_acc);
                         self.device.cmd_pipeline_barrier(
                             cmd,
@@ -832,6 +876,15 @@ impl Gpu {
                         self.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
                         self.device.cmd_dispatch(cmd, *gx, *gy, *gz);
                     }
+                    Item::DispatchIndirect(pipe, push, ind_buf, ind_off, _) => {
+                        if pipe.pipeline != cur_pipe {
+                            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                            cur_pipe = pipe.pipeline;
+                        }
+                        self.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set], &[]);
+                        self.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+                        self.device.cmd_dispatch_indirect(cmd, ind_buf.buffer, ind_buf.byte_offset + *ind_off);
+                    }
                     Item::Copy(src, src_off, dst, dst_off, size) => {
                         let region = vk::BufferCopy::default()
                             .src_offset(src.byte_offset + *src_off)
@@ -856,6 +909,19 @@ impl Gpu {
         unsafe {
             anyhow::ensure!(Arc::strong_count(&rec.0) == 1, "command still pending");
             let cmds = [rec.0.cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            let start = std::time::Instant::now();
+            self.device.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+            self.device.queue_wait_idle(self.queue)?;
+            Ok(start.elapsed().as_secs_f64())
+        }
+    }
+
+    /// Submit two disjoint pre-recorded command buffers in one `vkQueueSubmit` call and wait.
+    pub fn submit_recorded_pair(&self, rec_a: &RecordedCmd, rec_b: &RecordedCmd) -> Result<f64> {
+        unsafe {
+            anyhow::ensure!(Arc::strong_count(&rec_a.0) == 1 && Arc::strong_count(&rec_b.0) == 1, "command still pending");
+            let cmds = [rec_a.0.cmd, rec_b.0.cmd];
             let submit = vk::SubmitInfo::default().command_buffers(&cmds);
             let start = std::time::Instant::now();
             self.device.queue_submit(self.queue, &[submit], vk::Fence::null())?;

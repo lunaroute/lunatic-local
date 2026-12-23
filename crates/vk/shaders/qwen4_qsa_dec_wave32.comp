@@ -15,7 +15,7 @@ layout(binding=2) readonly buffer Stats { vec2 stats[]; };
 layout(binding=3) writeonly buffer Out { float outp[]; };
 layout(binding=3) writeonly buffer Codes { uint codes[]; };
 layout(binding=4) writeonly buffer Meta { float meta[]; };
-layout(binding=5) readonly buffer Frame { uint pos; };
+layout(binding=5) readonly buffer Frame { uint fr[]; };
 layout(push_constant) uniform PC {
     uint layer, ctx, nh, nk, top, splits;
     float scale;
@@ -36,6 +36,13 @@ vec4 row(uint base, uint offset) {
                     bitfieldExtract(p,16,8), p>>24);
 }
 uint lengthKV(uint tok) {
+    uint pos = fr[0];
+    if ((fr[6] & 0x08000000u) != 0u) {
+        uint m_lim = ((fr[6] & 0xFFu) > 0u) ? min(8u, fr[6] & 0xFFu) : 8u;
+        uint n = pos + m_lim;
+        uint np = pos / 4u;
+        return np > pc.top ? pc.top*4u + (n - np*4u) : n;
+    }
     uint n = pos+tok+1;
     return n/4 > pc.top ? pc.top*4 + (n&3) : n;
 }
@@ -57,12 +64,18 @@ void streamKV() {
     vec4 q1 = vec4(x[q+128],x[q+129],x[q+130],x[q+131]);
     vec4 a = vec4(0), b = vec4(0);
     float mx = -3.4e38, den = 0;
-    uint full = pos+tok+1;
+    uint pos = fr[0];
+    bool is_tree = (fr[6] & 0x08000000u) != 0u;
+    uint anc_mask = is_tree ? (((tok < 4u ? fr[10] : fr[11]) >> ((tok & 3u) * 8u)) & 0xFFu) : 0xFFu;
+    uint m_lim = ((fr[6] & 0xFFu) > 0u) ? min(8u, fr[6] & 0xFFu) : 8u;
+    uint full = is_tree ? (pos + m_lim) : (pos + tok + 1u);
+    uint np = is_tree ? (pos / 4u) : (full / 4u);
     for (uint i=start; i<end; i++) {
         uint p = i;
-        if (full/4 > pc.top) {
-            p = i/4 < pc.top ? sel[tok*pc.top+i/4]*4 + (i&3) : (full&~3u)+(i&3);
+        if (np > pc.top) {
+            p = i/4 < pc.top ? sel[tok*pc.top+i/4]*4 + (i&3) : np*4u + (i - pc.top*4u);
         }
+        if (is_tree && p >= pos && (((anc_mask >> (p - pos)) & 1u) == 0u)) continue;
         uint k = base+p*stride, v = k+pc.nk*WORDS;
         float dotq = dot(q0,row(k,lane)) + dot(q1,row(k,lane+32));
         float score = subgroupAdd(dotq) * (pc.scale*1.44269504089);

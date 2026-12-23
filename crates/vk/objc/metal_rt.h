@@ -33,9 +33,10 @@ typedef struct {
 } LmtlDeviceInfo;
 
 enum {
-    LMTL_OP_DISPATCH = 0,
-    LMTL_OP_COPY     = 1,
-    LMTL_OP_FILL     = 2,
+    LMTL_OP_DISPATCH          = 0,
+    LMTL_OP_COPY              = 1,
+    LMTL_OP_FILL              = 2,
+    LMTL_OP_DISPATCH_INDIRECT = 3,
 };
 
 typedef struct {
@@ -133,6 +134,22 @@ int lmtl_submit_recorded(
 int lmtl_submit_recorded_async(
     LmtlDevice* dev,
     LmtlRecorded* rec,
+    uint64_t* out_ticket,
+    char* err_out,
+    size_t err_cap
+);
+int lmtl_submit_recorded_pair(
+    LmtlDevice* dev,
+    LmtlRecorded* rec_a,
+    LmtlRecorded* rec_b,
+    double* out_secs,
+    char* err_out,
+    size_t err_cap
+);
+int lmtl_submit_recorded_pair_async(
+    LmtlDevice* dev,
+    LmtlRecorded* rec_a,
+    LmtlRecorded* rec_b,
     uint64_t* out_ticket,
     char* err_out,
     size_t err_cap

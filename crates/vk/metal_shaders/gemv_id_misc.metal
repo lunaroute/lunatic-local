@@ -808,8 +808,8 @@ kernel void main0(
     return;
 #else
 
-    constexpr uint K_WORDS_HALF = SPEC_2 != 0u ? SPEC_2 * 64u : (FMT == 3u || (FMT >= 8u && FMT <= 18u)) ? 1024u : (M >= 2u) ? 2048u : 1024u;
-    constexpr uint K_WORDS_I8   = (SPEC_2 != 0u) ? 0u : (FMT == 3u || (FMT >= 8u && FMT <= 18u)) ? 1024u : 2048u;
+    constexpr uint K_WORDS_HALF = SPEC_2 != 0u ? SPEC_2 * 64u : (FMT == 3u || (FMT >= 7u && FMT <= 18u)) ? 1024u : (M >= 2u) ? 2048u : 1024u;
+    constexpr uint K_WORDS_I8   = (SPEC_2 != 0u) ? 0u : (FMT == 3u || (FMT >= 7u && FMT <= 18u)) ? 1024u : 2048u;
     constexpr uint MAX_IQ_TILE_BLKS = (K_WORDS_HALF >> 6u);
     constexpr uint MAX_SA_LEN   = (SPEC_2 != 0u) ? (SPEC_2 * 8u) : (((K_WORDS_HALF > K_WORDS_I8 ? K_WORDS_HALF : K_WORDS_I8) >> 3u));
     constexpr uint SB_STRIDE    = 17u;
@@ -818,7 +818,7 @@ kernel void main0(
     threadgroup half2 sh_af[(K_WORDS_HALF >> 3u) * SB_STRIDE];
     threadgroup float sh_sa[MAX_SA_LEN];
     threadgroup int*  sh_ai8 = reinterpret_cast<threadgroup int*>(sh_af);
-#elif SPEC_0 == 3u || SPEC_0 == 4u || SPEC_0 == 6u || SPEC_0 == 7u || SPEC_0 == 12u
+#elif SPEC_0 == 3u || SPEC_0 == 4u || SPEC_0 == 6u || SPEC_0 == 7u || SPEC_0 == 9u || SPEC_0 == 12u
     threadgroup half2 sh_af[(K_WORDS_HALF >> 3u) * SB_STRIDE];
     threadgroup float sh_sa[MAX_SA_LEN];
     threadgroup int*  sh_ai8 = reinterpret_cast<threadgroup int*>(sh_af);
@@ -912,16 +912,16 @@ kernel void main0(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    constexpr bool SUPPORTS_TWO_ROWS = (FMT == 2u || FMT == 3u || FMT == 4u || FMT == 6u || FMT == 14u || FMT == 15u || FMT == 16u || FMT == 17u || FMT == 18u);
+    constexpr bool SUPPORTS_TWO_ROWS = (FMT == 1u || FMT == 2u || FMT == 3u || FMT == 4u || FMT == 6u || FMT == 7u || FMT == 8u || FMT == 9u || FMT == 13u || FMT == 14u || FMT == 15u || FMT == 16u || FMT == 17u || FMT == 18u);
     constexpr uint EFF_ROWS_PER_SG = (TWO_ROWS != 0u && SUPPORTS_TWO_ROWS) ? 2u : 1u;
     uint row = (wg_id.x * (WG / 32u) + sg_id) * EFF_ROWS_PER_SG;
     bool row_valid = (row < pc.n_rows);
     bool has1 = (EFF_ROWS_PER_SG == 2u) && row_valid && ((row + 1u) < pc.n_rows);
     uint total_row  = row_valid ? (eid * pc.n_rows + row) : 0u;
     uint total_row1 = has1 ? (total_row + 1u) : total_row;
-    if (!row_valid && !(M >= 2u && (FMT == 2u || FMT == 3u || FMT == 4u || FMT == 6u || FMT == 8u || FMT == 13u || FMT == 15u || FMT == 16u || FMT == 17u || FMT == 18u))) return;
+    if (!row_valid && !(M >= 2u && (FMT == 2u || FMT == 3u || FMT == 4u || FMT == 6u || FMT == 7u || FMT == 8u || FMT == 9u || FMT == 13u || FMT == 15u || FMT == 16u || FMT == 17u || FMT == 18u))) return;
 
-    if (cnt == 1u && FMT <= 7u && EFF_ROWS_PER_SG == 1u) {
+    if (cnt == 1u && FMT >= 2u && FMT <= 6u && EFF_ROWS_PER_SG == 1u) {
         float acc = 0.0f;
 #if SPEC_0 == 2u
         uint sub16 = lane & 15u, ib = sub16 >> 1u, h = sub16 & 1u, lb2 = lane >> 4u;
@@ -1066,43 +1066,6 @@ kernel void main0(
                     acc = fma(asc[sc_idx + 2u] * ds2, dot(w2, a2), acc);
                     acc = fma(asc[sc_idx + 3u] * ds3, dot(w3, a3), acc);
                 }
-            }
-        }
-#elif SPEC_0 == 1u
-        uint cbase = total_row * pc.n_blocks * 4u, pbase = total_row * pc.n_blocks * 2u;
-        for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
-            float d = h16_p(params, pbase + blk * 2u), dot = 0.0f;
-            uint cb = cbase + blk * 4u;
-            for (uint j = 0u; j < 4u; ++j) {
-                uint vui = codes[cb + j], vhi = vui >> 4u;
-                float4 wl = float4(half4(pair_tab[(vui & 15u) | (((vui >> 8u) & 15u) << 4u)], pair_tab[((vui >> 16u) & 15u) | (((vui >> 24u) & 15u) << 4u)]));
-                float4 wh = float4(half4(pair_tab[(vhi & 15u) | (((vhi >> 8u) & 15u) << 4u)], pair_tab[((vhi >> 16u) & 15u) | (((vhi >> 24u) & 15u) << 4u)]));
-                float4 p = fma(wh, float4(as_type<char4>(act[ao0 + blk * 8u + 4u + j])), wl * float4(as_type<char4>(act[ao0 + blk * 8u + j])));
-                dot += (p.x + p.y) + (p.z + p.w);
-            }
-            acc += asc[so0 + blk] * d * dot;
-        }
-#else
-        uint ib = lane & 7u, lb = lane >> 3u;
-        uint cbase = total_row * pc.n_blocks * 64u, pbase = total_row * pc.n_blocks * 20u;
-        uint sh = (ib & 3u) * 2u, half_off = (ib >> 2u) * 32u;
-        for (uint base = 0u; base < pc.n_blocks; base += 4u) {
-            uint blk = base + lb;
-            if (blk < pc.n_blocks) {
-                uint qo = (cbase + blk * 64u + half_off) >> 2u, pb = pbase + blk * 20u;
-                float d = h16_p(params, pb + 16u), dmin = h16_p(params, pb + 18u);
-                uint sc0 = p8(params, pb + ib * 2u), sc1 = p8(params, pb + ib * 2u + 1u);
-                float dl0 = d * float(sc0 & 15u), ml0 = dmin * float(sc0 >> 4u);
-                float dl1 = d * float(sc1 & 15u), ml1 = dmin * float(sc1 >> 4u);
-                uint sb_idx = blk * 8u + ib, a_rel = ao0 + sb_idx * 8u;
-                float da = 0.0f, db = 0.0f; int ha = 0, hb = 0;
-                for (uint j = 0u; j < 4u; ++j) {
-                    int a0 = act[a_rel + j], a1 = act[a_rel + 4u + j];
-                    da += dot4_u8_i8((codes[qo + j] >> sh) & 0x03030303u, a0);
-                    db += dot4_u8_i8((codes[qo + 4u + j] >> sh) & 0x03030303u, a1);
-                    ha += sum4_i8(a0); hb += sum4_i8(a1);
-                }
-                acc += asc[so0 + sb_idx] * ((dl0 * da - ml0 * float(ha)) + (dl1 * db - ml1 * float(hb)));
             }
         }
 #endif
@@ -1404,22 +1367,65 @@ kernel void main0(
         if (ktile && (b_tile + tile_blks < pc.n_blocks)) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 #elif SPEC_0 == 1u
-    uint cbase = total_row * pc.n_blocks * 4u, pbase = total_row * pc.n_blocks * 2u;
-    for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
-        float d = h16_p(params, pbase + blk * 2u), dm[M];
-        uint cb = cbase + blk * 4u;
-        #pragma unroll
-        for (uint k = 0u; k < M; ++k) dm[k] = 0.0f;
-        for (uint j = 0u; j < 4u; ++j) {
-            uint vui = codes[cb + j], vhi = vui >> 4u;
+    // FMT == 1u: IQ4_NL (32 elems = 16B codes + 2B f16 d/block; 8 lanes/block -> 2 blocks/iter = 100% SIMD at K=512 + TWO_ROWS!)
+    uint sub4 = lane & 3u, lb8 = lane >> 2u;
+    uint cbase  = total_row  * pc.n_blocks * 4u, pbase  = total_row  * pc.n_blocks * 2u;
+    uint cbase1 = total_row1 * pc.n_blocks * 4u, pbase1 = total_row1 * pc.n_blocks * 2u;
+    for (uint base = 0u; base < pc.n_blocks; base += 8u) {
+        uint blk = base + lb8;
+        if (blk < pc.n_blocks) {
+            float d = h16_p(params, pbase + blk * 2u);
+            uint vui = codes[cbase + blk * 4u + sub4], vhi = vui >> 4u;
             float4 wl = float4(half4(pair_tab[(vui & 15u) | (((vui >> 8u) & 15u) << 4u)], pair_tab[((vui >> 16u) & 15u) | (((vui >> 24u) & 15u) << 4u)]));
             float4 wh = float4(half4(pair_tab[(vhi & 15u) | (((vhi >> 8u) & 15u) << 4u)], pair_tab[((vhi >> 16u) & 15u) | (((vhi >> 24u) & 15u) << 4u)]));
-            for (uint k = 0u; k < cnt; ++k) {
-                float4 p = fma(wh, float4(as_type<char4>(act[ao[k] + blk * 8u + 4u + j])), wl * float4(as_type<char4>(act[ao[k] + blk * 8u + j])));
-                dm[k] += (p.x + p.y) + (p.z + p.w);
+            float d1 = 0.0f;
+            float4 wl1 = float4(0.0f), wh1 = float4(0.0f);
+            if (EFF_ROWS_PER_SG == 2u && has1) {
+                d1 = h16_p(params, pbase1 + blk * 2u);
+                uint vui1 = codes[cbase1 + blk * 4u + sub4], vhi1 = vui1 >> 4u;
+                wl1 = float4(half4(pair_tab[(vui1 & 15u) | (((vui1 >> 8u) & 15u) << 4u)], pair_tab[((vui1 >> 16u) & 15u) | (((vui1 >> 24u) & 15u) << 4u)]));
+                wh1 = float4(half4(pair_tab[(vhi1 & 15u) | (((vhi1 >> 8u) & 15u) << 4u)], pair_tab[((vhi1 >> 16u) & 15u) | (((vhi1 >> 24u) & 15u) << 4u)]));
+            }
+            if (use_sh) {
+                uint a2 = blk * SB_STRIDE + sub4 * 2u;
+                float4 al = float4(half4(sh_af[a2 + 0u], sh_af[a2 + 1u]));
+                float4 ah = float4(half4(sh_af[a2 + 8u], sh_af[a2 + 9u]));
+                float4 p0 = fma(wh, ah, wl * al);
+                float sa = sh_sa[blk];
+                acc_m[0] = fma(d * sa, (p0.x + p0.y) + (p0.z + p0.w), acc_m[0]);
+                if (EFF_ROWS_PER_SG == 2u && has1) {
+                    float4 p1 = fma(wh1, ah, wl1 * al);
+                    acc1_m[0] = fma(d1 * sa, (p1.x + p1.y) + (p1.z + p1.w), acc1_m[0]);
+                }
+            } else if (use_sh_multi) {
+                for (uint k = 0u; k < cnt; ++k) {
+                    uint sb_k = k * k_sc + blk;
+                    uint a2 = sb_k * SB_STRIDE + sub4 * 2u;
+                    float4 al = float4(half4(sh_af[a2 + 0u], sh_af[a2 + 1u]));
+                    float4 ah = float4(half4(sh_af[a2 + 8u], sh_af[a2 + 9u]));
+                    float4 p0 = fma(wh, ah, wl * al);
+                    float sa = sh_sa[sb_k];
+                    acc_m[k] = fma(d * sa, (p0.x + p0.y) + (p0.z + p0.w), acc_m[k]);
+                    if (EFF_ROWS_PER_SG == 2u && has1) {
+                        float4 p1 = fma(wh1, ah, wl1 * al);
+                        acc1_m[k] = fma(d1 * sa, (p1.x + p1.y) + (p1.z + p1.w), acc1_m[k]);
+                    }
+                }
+            } else {
+                for (uint k = 0u; k < cnt; ++k) {
+                    int a0 = use_sh_i8 ? sh_ai8[k * k_u32 + blk * 8u + sub4]      : act[ao[k] + blk * 8u + sub4];
+                    int a1 = use_sh_i8 ? sh_ai8[k * k_u32 + blk * 8u + 4u + sub4] : act[ao[k] + blk * 8u + 4u + sub4];
+                    float sa = use_sh_i8 ? sh_sa[k * k_sc + blk] : asc[so[k] + blk];
+                    float4 al = float4(as_type<char4>(a0)), ah = float4(as_type<char4>(a1));
+                    float4 p0 = fma(wh, ah, wl * al);
+                    acc_m[k] = fma(d * sa, (p0.x + p0.y) + (p0.z + p0.w), acc_m[k]);
+                    if (EFF_ROWS_PER_SG == 2u && has1) {
+                        float4 p1 = fma(wh1, ah, wl1 * al);
+                        acc1_m[k] = fma(d1 * sa, (p1.x + p1.y) + (p1.z + p1.w), acc1_m[k]);
+                    }
+                }
             }
         }
-        for (uint k = 0u; k < cnt; ++k) acc_m[k] += asc[so[k] + blk] * d * dm[k];
     }
 #elif SPEC_0 == 6u
     uint sub16 = lane & 15u, half128 = sub16 >> 3u, l8 = sub16 & 7u, h16 = l8 >> 2u, lb2 = lane >> 4u;
@@ -1524,35 +1530,73 @@ kernel void main0(
         if (ktile && (b_tile + tile_blks < pc.n_blocks)) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 #elif SPEC_0 == 7u
-    uint ib = lane & 7u, lb = lane >> 3u;
-    uint cbase = total_row * pc.n_blocks * 64u, pbase = total_row * pc.n_blocks * 20u;
+    // FMT == 7u: Q2_K (64B codes + 20B params/block; 16 lanes/block -> 100% SIMD at K=512 + K-tiled sh_af SRAM + TWO_ROWS!)
+    uint sub16 = lane & 15u, ib = sub16 >> 1u, h = sub16 & 1u, lb2 = lane >> 4u;
     uint sh = (ib & 3u) * 2u, half_off = (ib >> 2u) * 32u;
-    for (uint base = 0u; base < pc.n_blocks; base += 4u) {
-        uint blk = base + lb;
-        if (blk < pc.n_blocks) {
-            uint qo = (cbase + blk * 64u + half_off) >> 2u, pb = pbase + blk * 20u;
-            float d = h16_p(params, pb + 16u), dmin = h16_p(params, pb + 18u);
-            uint sc0 = p8(params, pb + ib * 2u), sc1 = p8(params, pb + ib * 2u + 1u);
-            float dl0 = d * float(sc0 & 15u), ml0 = dmin * float(sc0 >> 4u);
-            float dl1 = d * float(sc1 & 15u), ml1 = dmin * float(sc1 >> 4u);
-            uint sb_idx = blk * 8u + ib;
+    uint cbase  = total_row  * pc.n_blocks * 64u, pbase  = total_row  * pc.n_blocks * 20u;
+    uint cbase1 = total_row1 * pc.n_blocks * 64u, pbase1 = total_row1 * pc.n_blocks * 20u;
+    bool ktile = (M >= 2u) && (!use_sh) && (!use_sh_multi) && (cnt > 1u) && (SPEC_2 == 0u);
+    uint raw_tb = MAX_IQ_TILE_BLKS / max(cnt, 1u);
+    uint tile_blks = ktile ? ((raw_tb >= 2u) ? (raw_tb & ~1u) : 1u) : pc.n_blocks;
+    for (uint b_tile = 0u; b_tile < pc.n_blocks; b_tile += tile_blks) {
+        uint t_blks = min(tile_blks, pc.n_blocks - b_tile);
+        uint t_sc   = t_blks * 8u;
+        if (ktile) {
+            uint t_words = t_blks * 64u;
             for (uint k = 0u; k < cnt; ++k) {
-                uint a_rel = ao[k] + sb_idx * 8u;
-                float da = 0.0f, db = 0.0f; int ha = 0, hb = 0;
-                for (uint j = 0u; j < 4u; ++j) {
-                    int a0 = act[a_rel + j], a1 = act[a_rel + 4u + j];
-                    da += dot4_u8_i8((codes[qo + j] >> sh) & 0x03030303u, a0);
-                    db += dot4_u8_i8((codes[qo + 4u + j] >> sh) & 0x03030303u, a1);
-                    ha += sum4_i8(a0); hb += sum4_i8(a1);
+                uint aok = ao[k] + b_tile * 64u, sok = so[k] + b_tile * 8u;
+                for (uint i = tid; i < t_words; i += 256u) {
+                    uint sb_l = k * t_sc + (i >> 3u), in_sb = (i & 7u) * 2u;
+                    char4 c4 = as_type<char4>(act[aok + i]);
+                    sh_af[sb_l * SB_STRIDE + in_sb + 0u] = half2(half(c4.x), half(c4.y));
+                    sh_af[sb_l * SB_STRIDE + in_sb + 1u] = half2(half(c4.z), half(c4.w));
                 }
-                acc_m[k] += asc[so[k] + sb_idx] * ((dl0 * da - ml0 * float(ha)) + (dl1 * db - ml1 * float(hb)));
+                for (uint i = tid; i < t_sc; i += 256u) sh_sa[k * t_sc + i] = asc[sok + i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (row_valid) {
+            for (uint lb_off = 0u; lb_off < t_blks; lb_off += 2u) {
+                uint tb = lb_off + lb2;
+                if (tb < t_blks) {
+                    uint blk = b_tile + tb;
+                    uint qo = ((cbase + blk * 64u + half_off) >> 2u) + h * 4u, pb = pbase + blk * 20u;
+                    float d = h16_p(params, pb + 16u), dmin = h16_p(params, pb + 18u);
+                    uint sc = p8(params, pb + sub16);
+                    float dl = d * float(sc & 15u), ml = dmin * float(sc >> 4u);
+                    uint4 cw = *reinterpret_cast<device const uint4*>(codes + qo);
+                    float4 w0 = fma(float4(as_type<uchar4>((cw.x >> sh) & 0x03030303u)), float4(dl), float4(-ml));
+                    float4 w1 = fma(float4(as_type<uchar4>((cw.y >> sh) & 0x03030303u)), float4(dl), float4(-ml));
+                    float4 w2 = fma(float4(as_type<uchar4>((cw.z >> sh) & 0x03030303u)), float4(dl), float4(-ml));
+                    float4 w3 = fma(float4(as_type<uchar4>((cw.w >> sh) & 0x03030303u)), float4(dl), float4(-ml));
+                    float4 w10 = float4(0.0f), w11 = float4(0.0f), w12 = float4(0.0f), w13 = float4(0.0f);
+                    if (EFF_ROWS_PER_SG == 2u && has1) {
+                        uint qo1 = ((cbase1 + blk * 64u + half_off) >> 2u) + h * 4u, pb1 = pbase1 + blk * 20u;
+                        float d1 = h16_p(params, pb1 + 16u), dmin1 = h16_p(params, pb1 + 18u);
+                        uint sc1 = p8(params, pb1 + sub16);
+                        float dl1 = d1 * float(sc1 & 15u), ml1 = dmin1 * float(sc1 >> 4u);
+                        uint4 cw1 = *reinterpret_cast<device const uint4*>(codes + qo1);
+                        w10 = fma(float4(as_type<uchar4>((cw1.x >> sh) & 0x03030303u)), float4(dl1), float4(-ml1));
+                        w11 = fma(float4(as_type<uchar4>((cw1.y >> sh) & 0x03030303u)), float4(dl1), float4(-ml1));
+                        w12 = fma(float4(as_type<uchar4>((cw1.z >> sh) & 0x03030303u)), float4(dl1), float4(-ml1));
+                        w13 = fma(float4(as_type<uchar4>((cw1.w >> sh) & 0x03030303u)), float4(dl1), float4(-ml1));
+                    }
+                    accum_sub16_f4_2row<M, EFF_ROWS_PER_SG>(
+                        w0, w1, w2, w3, 1.0f,
+                        w10, w11, w12, w13, 1.0f, has1,
+                        (ktile ? tb : blk) * 8u + ib, h, cnt, ktile ? t_sc : k_sc, k_u32,
+                        use_sh, use_sh_multi || ktile, use_sh_i8, sh_af, sh_sa, sh_ai8, act, asc, ao, so, acc_m, acc1_m
+                    );
+                }
             }
         }
+        if (ktile && b_tile + tile_blks < pc.n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 #elif SPEC_0 == 8u
-    // FMT == 8u: IQ3_S (64B codes + 46B params/block; 16 lanes/block -> 100% SIMD at K=512; sh_grid[512] + K-tiled sh_af SRAM!)
+    // FMT == 8u: IQ3_S (64B codes + 46B params/block; 16 lanes/block -> 100% SIMD at K=512; sh_grid[512] + K-tiled sh_af SRAM + TWO_ROWS!)
     uint sub16 = lane & 15u, ib = sub16 >> 1u, h = sub16 & 1u, lb2 = lane >> 4u;
-    uint cbase = total_row * pc.n_blocks * 64u, pbase = total_row * pc.n_blocks * 46u;
+    uint cbase  = total_row  * pc.n_blocks * 64u, pbase  = total_row  * pc.n_blocks * 46u;
+    uint cbase1 = total_row1 * pc.n_blocks * 64u, pbase1 = total_row1 * pc.n_blocks * 46u;
     device const uchar* params8 = reinterpret_cast<device const uchar*>(params);
     bool ktile = (M >= 2u) && (!use_sh) && (!use_sh_multi) && (cnt > 1u) && (SPEC_2 == 0u);
     uint raw_tb = MAX_IQ_TILE_BLKS / max(cnt, 1u);
@@ -1595,9 +1639,31 @@ kernel void main0(
                     float4 w1 = unpack_iq_u8x4(sh_grid[i1], sgn0 >> 4u);
                     float4 w2 = unpack_iq_u8x4(sh_grid[i2], sgn1 & 0xFu);
                     float4 w3 = unpack_iq_u8x4(sh_grid[i3], sgn1 >> 4u);
-                    accum_sub16_f4<M>(
-                        w0, w1, w2, w3, db, (ktile ? tb : blk) * 8u + ib, h, cnt, ktile ? t_sc : k_sc, k_u32,
-                        use_sh, use_sh_multi || ktile, use_sh_i8, sh_af, sh_sa, sh_ai8, act, asc, ao, so, acc_m
+                    float db1 = 0.0f;
+                    float4 w10 = float4(0.0f), w11 = float4(0.0f), w12 = float4(0.0f), w13 = float4(0.0f);
+                    if (EFF_ROWS_PER_SG == 2u && has1) {
+                        device const uchar* pb1 = params8 + pbase1 + blk * 46u;
+                        float d1 = float(*reinterpret_cast<device const half*>(pb1));
+                        uint sc_b1 = uint(pb1[42u + (ib >> 1u)]);
+                        db1 = d1 * float(1 + 2 * int(((ib & 1u) == 0u) ? (sc_b1 & 0xFu) : (sc_b1 >> 4u)));
+                        uint qhb1 = uint(pb1[2u + ib]);
+                        uint cw1 = codes[(cbase1 + blk * 64u + ib * 8u + h * 4u) >> 2u];
+                        uint j0 = (cw1 & 0xFFu)          | ((qhb1 << (8u - 4u * h)) & 0x100u);
+                        uint j1 = ((cw1 >> 8u) & 0xFFu)  | ((qhb1 << (7u - 4u * h)) & 0x100u);
+                        uint j2 = ((cw1 >> 16u) & 0xFFu) | ((qhb1 << (6u - 4u * h)) & 0x100u);
+                        uint j3 = (cw1 >> 24u)           | ((qhb1 << (5u - 4u * h)) & 0x100u);
+                        ushort s16_1 = *reinterpret_cast<device const ushort*>(pb1 + 10u + ib * 4u + h * 2u);
+                        uint sg0 = uint(s16_1 & 0xFFu), sg1 = uint(s16_1 >> 8u);
+                        w10 = unpack_iq_u8x4(sh_grid[j0], sg0 & 0xFu);
+                        w11 = unpack_iq_u8x4(sh_grid[j1], sg0 >> 4u);
+                        w12 = unpack_iq_u8x4(sh_grid[j2], sg1 & 0xFu);
+                        w13 = unpack_iq_u8x4(sh_grid[j3], sg1 >> 4u);
+                    }
+                    accum_sub16_f4_2row<M, EFF_ROWS_PER_SG>(
+                        w0, w1, w2, w3, db,
+                        w10, w11, w12, w13, db1, has1,
+                        (ktile ? tb : blk) * 8u + ib, h, cnt, ktile ? t_sc : k_sc, k_u32,
+                        use_sh, use_sh_multi || ktile, use_sh_i8, sh_af, sh_sa, sh_ai8, act, asc, ao, so, acc_m, acc1_m
                     );
                 }
             }
@@ -1605,40 +1671,93 @@ kernel void main0(
         if (ktile && b_tile + tile_blks < pc.n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 #elif SPEC_0 == 9u
-    // FMT == 9u: Q3_K (96B codes = hmask[32] + qs[64], 14B params = scales[12] + d[2] per 256-elem block)
-    uint ib = lane & 7u, lb = lane >> 3u;
-    uint cbase = total_row * pc.n_blocks * 96u, pbase = total_row * pc.n_blocks * 14u;
+    // FMT == 9u: Q3_K (96B codes = hmask[32] + qs[64], 14B params = scales[12] + d[2]/block; 16 lanes/block -> 100% SIMD at K=512 + K-tiled sh_af SRAM + TWO_ROWS!)
+    uint sub16 = lane & 15u, ib = sub16 >> 1u, h = sub16 & 1u, lb2 = lane >> 4u;
     uint half_i = ib >> 2u, shift = (ib & 3u) * 2u;
-    for (uint base = 0u; base < pc.n_blocks; base += 4u) {
-        uint blk = base + lb;
-        if (blk < pc.n_blocks) {
-            uint cb = cbase + blk * 96u, pb = pbase + blk * 14u;
-            float d_all = h16_p(params, pb + 12u);
-            uint sc0 = u32_p(params, pb), sc1 = u32_p(params, pb + 4u), tmp = u32_p(params, pb + 8u);
-            uint km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
-            uint aux[4] = {
-                (sc0 & km2) | ((tmp & km1) << 4u),
-                (sc1 & km2) | (((tmp >> 2u) & km1) << 4u),
-                ((sc0 >> 4u) & km2) | (((tmp >> 4u) & km1) << 4u),
-                ((sc1 >> 4u) & km2) | (((tmp >> 6u) & km1) << 4u)
-            };
-            uint is0 = ib * 2u, is1 = is0 + 1u;
-            float dl0 = d_all * float(int((aux[is0 >> 2u] >> ((is0 & 3u) * 8u)) & 0xFFu) - 32);
-            float dl1 = d_all * float(int((aux[is1 >> 2u] >> ((is1 & 3u) * 8u)) & 0xFFu) - 32);
-            uint hb = cb >> 2u, qb = (cb + 32u + half_i * 32u) >> 2u;
-            uint sb_idx = blk * 8u + ib, a_rel = sb_idx * 8u;
+    uint cbase  = total_row  * pc.n_blocks * 96u, pbase  = total_row  * pc.n_blocks * 14u;
+    uint cbase1 = total_row1 * pc.n_blocks * 96u, pbase1 = total_row1 * pc.n_blocks * 14u;
+    bool ktile = (M >= 2u) && (!use_sh) && (!use_sh_multi) && (cnt > 1u) && (SPEC_2 == 0u);
+    uint raw_tb = MAX_IQ_TILE_BLKS / max(cnt, 1u);
+    uint tile_blks = ktile ? ((raw_tb >= 2u) ? (raw_tb & ~1u) : 1u) : pc.n_blocks;
+    for (uint b_tile = 0u; b_tile < pc.n_blocks; b_tile += tile_blks) {
+        uint t_blks = min(tile_blks, pc.n_blocks - b_tile);
+        uint t_sc   = t_blks * 8u;
+        if (ktile) {
+            uint t_words = t_blks * 64u;
             for (uint k = 0u; k < cnt; ++k) {
-                float da = 0.0f, db = 0.0f; int ha = 0, hb_s = 0;
-                for (uint u = 0u; u < 4u; ++u) {
-                    uint w0 = ((codes[qb + u] >> shift) & 0x03030303u) | (((codes[hb + u] >> ib) & 0x01010101u) << 2u);
-                    uint w1 = ((codes[qb + 4u + u] >> shift) & 0x03030303u) | (((codes[hb + 4u + u] >> ib) & 0x01010101u) << 2u);
-                    int a0 = act[ao[k] + a_rel + u], a1 = act[ao[k] + a_rel + 4u + u];
-                    da += dot4_u8_i8(w0, a0); ha += sum4_i8(a0);
-                    db += dot4_u8_i8(w1, a1); hb_s += sum4_i8(a1);
+                uint aok = ao[k] + b_tile * 64u, sok = so[k] + b_tile * 8u;
+                for (uint i = tid; i < t_words; i += 256u) {
+                    uint sb_l = k * t_sc + (i >> 3u), in_sb = (i & 7u) * 2u;
+                    char4 c4 = as_type<char4>(act[aok + i]);
+                    sh_af[sb_l * SB_STRIDE + in_sb + 0u] = half2(half(c4.x), half(c4.y));
+                    sh_af[sb_l * SB_STRIDE + in_sb + 1u] = half2(half(c4.z), half(c4.w));
                 }
-                acc_m[k] += asc[so[k] + sb_idx] * (dl0 * (da - 4.0f * float(ha)) + dl1 * (db - 4.0f * float(hb_s)));
+                for (uint i = tid; i < t_sc; i += 256u) sh_sa[k * t_sc + i] = asc[sok + i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (row_valid) {
+            for (uint lb_off = 0u; lb_off < t_blks; lb_off += 2u) {
+                uint tb = lb_off + lb2;
+                if (tb < t_blks) {
+                    uint blk = b_tile + tb;
+                    uint cb = cbase + blk * 96u, pb = pbase + blk * 14u;
+                    float d_all = h16_p(params, pb + 12u);
+                    uint sc0 = u32_p(params, pb), sc1 = u32_p(params, pb + 4u), tmp = u32_p(params, pb + 8u);
+                    uint km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+                    uint aux[4] = {
+                        (sc0 & km2) | ((tmp & km1) << 4u),
+                        (sc1 & km2) | (((tmp >> 2u) & km1) << 4u),
+                        ((sc0 >> 4u) & km2) | (((tmp >> 4u) & km1) << 4u),
+                        ((sc1 >> 4u) & km2) | (((tmp >> 6u) & km1) << 4u)
+                    };
+                    float dl = d_all * float(int((aux[sub16 >> 2u] >> ((sub16 & 3u) * 8u)) & 0xFFu) - 32);
+                    uint hb = (cb >> 2u) + h * 4u, qb = ((cb + 32u + half_i * 32u) >> 2u) + h * 4u;
+                    uint4 q4 = *reinterpret_cast<device const uint4*>(codes + qb);
+                    uint4 h4 = *reinterpret_cast<device const uint4*>(codes + hb);
+                    uint wu0 = ((q4.x >> shift) & 0x03030303u) | (((h4.x >> ib) & 0x01010101u) << 2u);
+                    uint wu1 = ((q4.y >> shift) & 0x03030303u) | (((h4.y >> ib) & 0x01010101u) << 2u);
+                    uint wu2 = ((q4.z >> shift) & 0x03030303u) | (((h4.z >> ib) & 0x01010101u) << 2u);
+                    uint wu3 = ((q4.w >> shift) & 0x03030303u) | (((h4.w >> ib) & 0x01010101u) << 2u);
+                    float4 w0 = float4(as_type<uchar4>(wu0)) - 4.0f;
+                    float4 w1 = float4(as_type<uchar4>(wu1)) - 4.0f;
+                    float4 w2 = float4(as_type<uchar4>(wu2)) - 4.0f;
+                    float4 w3 = float4(as_type<uchar4>(wu3)) - 4.0f;
+                    float dl1 = 0.0f;
+                    float4 w10 = float4(0.0f), w11 = float4(0.0f), w12 = float4(0.0f), w13 = float4(0.0f);
+                    if (EFF_ROWS_PER_SG == 2u && has1) {
+                        uint cb1 = cbase1 + blk * 96u, pb1 = pbase1 + blk * 14u;
+                        float d_all1 = h16_p(params, pb1 + 12u);
+                        uint s10 = u32_p(params, pb1), s11 = u32_p(params, pb1 + 4u), tmp1 = u32_p(params, pb1 + 8u);
+                        uint aux1[4] = {
+                            (s10 & km2) | ((tmp1 & km1) << 4u),
+                            (s11 & km2) | (((tmp1 >> 2u) & km1) << 4u),
+                            ((s10 >> 4u) & km2) | (((tmp1 >> 4u) & km1) << 4u),
+                            ((s11 >> 4u) & km2) | (((tmp1 >> 6u) & km1) << 4u)
+                        };
+                        dl1 = d_all1 * float(int((aux1[sub16 >> 2u] >> ((sub16 & 3u) * 8u)) & 0xFFu) - 32);
+                        uint hb1 = (cb1 >> 2u) + h * 4u, qb1 = ((cb1 + 32u + half_i * 32u) >> 2u) + h * 4u;
+                        uint4 q41 = *reinterpret_cast<device const uint4*>(codes + qb1);
+                        uint4 h41 = *reinterpret_cast<device const uint4*>(codes + hb1);
+                        uint v0 = ((q41.x >> shift) & 0x03030303u) | (((h41.x >> ib) & 0x01010101u) << 2u);
+                        uint v1 = ((q41.y >> shift) & 0x03030303u) | (((h41.y >> ib) & 0x01010101u) << 2u);
+                        uint v2 = ((q41.z >> shift) & 0x03030303u) | (((h41.z >> ib) & 0x01010101u) << 2u);
+                        uint v3 = ((q41.w >> shift) & 0x03030303u) | (((h41.w >> ib) & 0x01010101u) << 2u);
+                        w10 = float4(as_type<uchar4>(v0)) - 4.0f;
+                        w11 = float4(as_type<uchar4>(v1)) - 4.0f;
+                        w12 = float4(as_type<uchar4>(v2)) - 4.0f;
+                        w13 = float4(as_type<uchar4>(v3)) - 4.0f;
+                    }
+                    accum_sub16_f4_2row<M, EFF_ROWS_PER_SG>(
+                        w0, w1, w2, w3, dl,
+                        w10, w11, w12, w13, dl1, has1,
+                        (ktile ? tb : blk) * 8u + ib, h, cnt, ktile ? t_sc : k_sc, k_u32,
+                        use_sh, use_sh_multi || ktile, use_sh_i8, sh_af, sh_sa, sh_ai8, act, asc, ao, so, acc_m, acc1_m
+                    );
+                }
             }
         }
+        if (ktile && b_tile + tile_blks < pc.n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 #elif SPEC_0 == 12u
     // FMT == 12u: Q5_1 (16B codes + 8B params = d[2], m[2], qh[4]); 4 lanes/block + sh_af SRAM!
@@ -1689,9 +1808,10 @@ kernel void main0(
         }
     }
 #elif SPEC_0 == 13u
-    // FMT == 13u: IQ3_XXS (96B codes + 2B params/block; 16 lanes/block; sh_grid[256] + sh_ksigns[128] + K-tiled sh_af SRAM!)
+    // FMT == 13u: IQ3_XXS (96B codes + 2B params/block; 16 lanes/block; sh_grid[256] + sh_ksigns[128] + K-tiled sh_af SRAM + TWO_ROWS!)
     uint sub16 = lane & 15u, ib = sub16 >> 1u, h = sub16 & 1u, lb2 = lane >> 4u;
-    uint cbase = total_row * pc.n_blocks * 96u, pbase = total_row * pc.n_blocks * 2u;
+    uint cbase  = total_row  * pc.n_blocks * 96u, pbase  = total_row  * pc.n_blocks * 2u;
+    uint cbase1 = total_row1 * pc.n_blocks * 96u, pbase1 = total_row1 * pc.n_blocks * 2u;
     device const uchar* params8 = reinterpret_cast<device const uchar*>(params);
     bool ktile = (M >= 2u) && (!use_sh) && (!use_sh_multi) && (cnt > 1u) && (SPEC_2 == 0u);
     uint raw_tb = MAX_IQ_TILE_BLKS / max(cnt, 1u);
@@ -1728,9 +1848,26 @@ kernel void main0(
                     float4 w1 = unpack_iq_u8x4(sh_grid[(cw >> 8u) & 0xFFu], sgn0 >> 4u);
                     float4 w2 = unpack_iq_u8x4(sh_grid[(cw >> 16u) & 0xFFu], sgn1 & 0xFu);
                     float4 w3 = unpack_iq_u8x4(sh_grid[cw >> 24u], sgn1 >> 4u);
-                    accum_sub16_f4<M>(
-                        w0, w1, w2, w3, db, (ktile ? tb : blk) * 8u + ib, h, cnt, ktile ? t_sc : k_sc, k_u32,
-                        use_sh, use_sh_multi || ktile, use_sh_i8, sh_af, sh_sa, sh_ai8, act, asc, ao, so, acc_m
+                    float db1 = 0.0f;
+                    float4 w10 = float4(0.0f), w11 = float4(0.0f), w12 = float4(0.0f), w13 = float4(0.0f);
+                    if (EFF_ROWS_PER_SG == 2u && has1) {
+                        uint cb1 = cbase1 + blk * 96u;
+                        float d1 = float(*reinterpret_cast<device const half*>(params8 + pbase1 + blk * 2u));
+                        uint aux1 = codes[(cb1 + 64u + 4u * ib) >> 2u];
+                        db1 = d1 * (0.5f + float(aux1 >> 28u)) * 0.5f;
+                        uint cw1 = codes[(cb1 + 8u * ib + 4u * h) >> 2u];
+                        uint sg0 = uint(sh_ksigns[(aux1 >> (14u * h)) & 127u]);
+                        uint sg1 = uint(sh_ksigns[(aux1 >> (14u * h + 7u)) & 127u]);
+                        w10 = unpack_iq_u8x4(sh_grid[cw1 & 0xFFu], sg0 & 0xFu);
+                        w11 = unpack_iq_u8x4(sh_grid[(cw1 >> 8u) & 0xFFu], sg0 >> 4u);
+                        w12 = unpack_iq_u8x4(sh_grid[(cw1 >> 16u) & 0xFFu], sg1 & 0xFu);
+                        w13 = unpack_iq_u8x4(sh_grid[cw1 >> 24u], sg1 >> 4u);
+                    }
+                    accum_sub16_f4_2row<M, EFF_ROWS_PER_SG>(
+                        w0, w1, w2, w3, db,
+                        w10, w11, w12, w13, db1, has1,
+                        (ktile ? tb : blk) * 8u + ib, h, cnt, ktile ? t_sc : k_sc, k_u32,
+                        use_sh, use_sh_multi || ktile, use_sh_i8, sh_af, sh_sa, sh_ai8, act, asc, ao, so, acc_m, acc1_m
                     );
                 }
             }
@@ -2031,25 +2168,22 @@ kernel void main0(
         }
     }
 #elif SPEC_0 == 22u
-    // FMT == 22u: MXFP4 (32 elems = 4 u32 words codes + 1B E8M0 scale per blk)
+    // FMT == 22u: MXFP4 (32 elems = 4 u32 words codes + 1B E8M0 scale per blk; 8 lanes/blk = 100% SIMD at K=512!)
+    uint sub4 = lane & 3u, lb8 = lane >> 2u;
     uint cbase = total_row * pc.n_blocks * 4u, pbase = total_row * pc.n_blocks;
-    for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
-        uint ex = p8(params, pbase + blk);
-        float d = as_type<float>((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
-        float dm[M];
-        #pragma unroll
-        for (uint k = 0u; k < M; ++k) dm[k] = 0.0f;
-        uint cb = cbase + blk * 4u;
-        for (uint j = 0u; j < 4u; ++j) {
-            uint vui = codes[cb + j], vhi = vui >> 4u;
+    for (uint base = 0u; base < pc.n_blocks; base += 8u) {
+        uint blk = base + lb8;
+        if (blk < pc.n_blocks) {
+            uint ex = p8(params, pbase + blk);
+            float d = as_type<float>((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
+            uint vui = codes[cbase + blk * 4u + sub4], vhi = vui >> 4u;
             float4 wl = float4(mxfp4_k(vui & 15u), mxfp4_k((vui >> 8u) & 15u), mxfp4_k((vui >> 16u) & 15u), mxfp4_k((vui >> 24u) & 15u));
             float4 wh = float4(mxfp4_k(vhi & 15u), mxfp4_k((vhi >> 8u) & 15u), mxfp4_k((vhi >> 16u) & 15u), mxfp4_k((vhi >> 24u) & 15u));
             for (uint k = 0u; k < cnt; ++k) {
-                float4 p = fma(wh, float4(as_type<char4>(act[ao[k] + blk * 8u + 4u + j])), wl * float4(as_type<char4>(act[ao[k] + blk * 8u + j])));
-                dm[k] += (p.x + p.y) + (p.z + p.w);
+                float4 p = fma(wh, float4(as_type<char4>(act[ao[k] + blk * 8u + 4u + sub4])), wl * float4(as_type<char4>(act[ao[k] + blk * 8u + sub4])));
+                acc_m[k] = fma(asc[so[k] + blk] * d, (p.x + p.y) + (p.z + p.w), acc_m[k]);
             }
         }
-        for (uint k = 0u; k < cnt; ++k) acc_m[k] += asc[so[k] + blk] * d * dm[k];
     }
 #else
     // FMT == 21u: F32 (32 elems = 32 u32 words per blk, 0B params)

@@ -780,13 +780,20 @@ pub fn pipe_q4_mm_q8(
     sa: &Buf,
 ) -> Result<Pipe> {
     anyhow::ensure!(cfg!(target_os = "macos") && out_mode != 2, "pipe_q4_mm_q8 requires macOS Metal and out_mode != 2");
-    let wg = match (bm, bn) {
-        (128, 256) | (64, 256) => 1024u32,
-        (128, 128) => 512u32,
-        (64, 128) | (128, 64) => 256u32,
-        _ => 128u32,
+    // On Apple10+ (M5/M6+ NAX), `(32, 8)` uses `WG = 64` (2 simdgroups -> `SUB_M = 16, SUB_N = 8`),
+    // keeping 32-row threadgroup granularity for 16..20-core M5/M5 Pro occupancy while satisfying
+    // `SUB_M % 16 == 0` for hardware NAX `matmul2d(16, 8, 64)`! On M1-M4, `WG = 128` (`SG_M = 4`, `8x8`
+    // sub-tile) keeps 4 WGs/core with software-pipelined register prefetch.
+    let (wg, sg_m) = match (bm, bn) {
+        (128, 256) | (64, 256) => (1024u32, 4u32),
+        (128, 128) => (512u32, 4u32),
+        (64, 128) => (256u32, 2u32),
+        (128, 64) => (256u32, 4u32),
+        (32, 8) if gpu.has_nax() && out_mode != 3 => (64u32, 2u32),
+        (64, 16) | (_, 8) => (128u32, 4u32),
+        (128, _) => (128u32, 4u32),
+        _ => (128u32, 2u32),
     };
-    let sg_m = if bm == 128 || (bm == 64 && (bn == 64 || bn == 256)) { 4u32 } else { 2u32 };
     gpu.new_pipe_sg(
         QWEN4_MM_SPV,
         &[codes, params, q8, y, aux_in, sa],
@@ -864,13 +871,16 @@ pub fn pipe_q4_mm_acc(
         );
     }
     if cfg!(target_os = "macos") {
-        let wg = match (bm, bn) {
-            (128, 256) | (64, 256) => 1024u32,
-            (128, 128) => 512u32,
-            (64, 128) | (128, 64) => 256u32,
-            _ => 128u32,
+        let (wg, sg_m) = match (bm, bn) {
+            (128, 256) | (64, 256) => (1024u32, 4u32),
+            (128, 128) => (512u32, 4u32),
+            (64, 128) => (256u32, 2u32),
+            (128, 64) => (256u32, 4u32),
+            (32, 8) if gpu.has_nax() && !f16_acc && out_mode != 3 => (64u32, 2u32),
+            (64, 16) | (_, 8) => (128u32, 4u32),
+            (128, _) => (128u32, 4u32),
+            _ => (128u32, 2u32),
         };
-        let sg_m = if bm == 128 || (bm == 64 && (bn == 64 || bn == 256)) { 4u32 } else { 2u32 };
         return gpu.new_pipe_sg(
             QWEN4_MM_SPV,
             &[codes, params, x, y, aux_in, aux_out],
@@ -941,6 +951,10 @@ pub const Q4_OP_PACK_TAP_F16: u32 = 22;
 pub const Q4_OP_DF2_SWIGLU_F16: u32 = 23;
 pub const Q4_OP_DF2_INIT_BLOCK: u32 = 24;
 pub const Q4_OP_F16_TO_Q8: u32 = 25;
+pub const Q4_OP_MOE_COMBINE_NORM_Q: u32 = 26;
+pub const Q4_OP_HC_UP_GATE_MIX_Q: u32 = 27;
+pub const Q4_OP_TREE_COMPACT_KV: u32 = 28;
+pub const Q4_RMODE_TREE: u32 = 0x0800_0000;
 
 // qwen4_qsa.comp op codes
 pub const QSA_OP_PREP: u32 = 0;
@@ -1021,10 +1035,29 @@ pub fn pipe_q4_op7(
     b5: &Buf,
     b6: &Buf,
 ) -> Result<Pipe> {
+    pipe_q4_op10(gpu, spec_op, batch_m, b0, b1, b2, b3, b4, b5, b6, b6, b6, b6)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_op10(
+    gpu: &Gpu,
+    spec_op: u32,
+    batch_m: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+    b8: &Buf,
+    b9: &Buf,
+) -> Result<Pipe> {
     if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
         gpu.new_pipe_sg(
             QWEN4_OPS_SPV,
-            &[b0, b1, b2, b3, b4, b5, b6],
+            &[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9],
             32,
             256,
             &[(0, spec_op), (1, batch_m)],
@@ -1033,7 +1066,7 @@ pub fn pipe_q4_op7(
     } else {
         gpu.new_pipe(
             QWEN4_OPS_SPV,
-            &[b0, b1, b2, b3, b4, b5, b6],
+            &[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9],
             32,
             256,
             &[(0, spec_op), (1, batch_m)],
