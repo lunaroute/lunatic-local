@@ -1374,9 +1374,12 @@ fn e2e_gguf_qsc_and_nvme_streaming_shortcut_moe_match_cpu_and_persist_profile() 
     let sc_v1_path = gguf_path.with_extension("qsc");
     sidecar::build(&g, &sc_v1_path, 16_384)?;
     let sc_v1 = sidecar::Sidecar::open(&sc_v1_path)?;
+    let Some(gpu0) = maybe_gpu() else {
+        return Ok(());
+    };
     let opts = NemoChonkMetalOpts::default();
     let mut res_eng = NemoChonkMetal::open_gguf_with_sidecar(
-        Gpu::new()?,
+        gpu0,
         &g,
         &sc_v1,
         None,

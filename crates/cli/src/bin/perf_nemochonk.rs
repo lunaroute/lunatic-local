@@ -6,7 +6,9 @@
 //!     [--ctx 131072] [--chunk 512] [--pp 4096] [--n-gen 256] [--no-draft] \
 //!     [--verify-parity] [--niah 131072] [--temp 0.0] [--seed 42] [--runs 3] [--prompt "..."]
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
+#[cfg(target_os = "macos")]
+use anyhow::ensure;
 #[cfg(feature = "cuda")]
 use cuda::{CudaOpts, CudaSampleCfg, NemoChonkCuda};
 use std::path::{Path, PathBuf};

@@ -48,6 +48,9 @@ pub fn finite_quant_blocks(c: Canonical, n_blocks: usize, seed: u64) -> Vec<u8> 
                     blk[j] = (blk[j] & 0x3F).max(0x10);
                 }
             }
+            Canonical::Mxfp4 => {
+                blk[0] = 122;
+            }
             Canonical::F16 => {
                 for (j, ch) in blk.chunks_exact_mut(2).enumerate() {
                     let v = (((ch[0] as usize + j * 13) % 31) as f32 - 15.0) * 0.03125;
