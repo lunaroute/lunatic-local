@@ -318,6 +318,11 @@ fn tmp_sibling(path: &Path) -> PathBuf {
 }
 
 fn dir_writable(dir: &Path) -> bool {
+    // Respect `chmod a-w` (`0o555`, `readonly() == true`) even when running as `uid 0` (`root`
+    // with `CAP_DAC_OVERRIDE` inside Docker containers, where `create_new` would otherwise succeed).
+    if std::fs::metadata(dir).map(|m| m.permissions().readonly()).unwrap_or(true) {
+        return false;
+    }
     static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let probe = dir.join(format!(".lunatic-write-probe-{}-{seq}", std::process::id()));
@@ -1687,5 +1692,23 @@ fn build_hf_cache(
             let _ = std::fs::remove_file(&gguf_tmp);
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dir_writable;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn dir_writable_rejects_mode_0555_even_for_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(dir_writable(tmp.path()));
+        let orig = std::fs::metadata(tmp.path()).unwrap().permissions();
+        let mut ro = orig.clone();
+        ro.set_mode(0o555);
+        std::fs::set_permissions(tmp.path(), ro).unwrap();
+        assert!(!dir_writable(tmp.path()));
+        std::fs::set_permissions(tmp.path(), orig).unwrap();
     }
 }
