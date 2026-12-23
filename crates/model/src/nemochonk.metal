@@ -256,9 +256,14 @@ kernel void main0(
     uint nt = nt_v.x;
     int t = int(tg.x);
     if (t >= frame.num_tokens) return;
-    int tok = tokens[p.tok_offset + t];
-    if (tok < 0 || tok >= p.vocab_size) tok = 0;
-    device const ushort* src = embed_w + long(tok) * p.dim;
+    device const ushort* src;
+    if (p.vocab_size <= 0) {
+        src = embed_w + long(p.tok_offset + t) * p.dim;
+    } else {
+        int tok = tokens[p.tok_offset + t];
+        if (tok < 0 || tok >= p.vocab_size) tok = 0;
+        src = embed_w + long(tok) * p.dim;
+    }
     device ushort* dst = streams_out + long(t) * p.num_residuals * p.dim;
     for (int c = int(tid); c < p.dim; c += int(nt)) {
         ushort v = src[c];
@@ -300,12 +305,25 @@ kernel void main0(
     if (t >= frame.num_tokens) return;
     threadgroup float sm_red[8];
     threadgroup float sm_w[4], sm_ret[4], sm_rd1[4], sm_rd2[4];
+    threadgroup float sm_mix[16];
     bool has_upd = (p.flags & 1u) != 0u;
     bool has_ext = (p.flags & 2u) != 0u;
     bool has_o1 = (p.flags & 4u) != 0u;
     bool has_o2 = (p.flags & 8u) != 0u;
+    bool pre_act = (p.flags & 16u) != 0u;
     int nr = p.num_residuals;
-    if (int(tid) < nr) {
+    if (pre_act) {
+        if (int(tid) < nr) {
+            int s = int(tid);
+            sm_w[s] = has_upd ? reinterpret_cast<device const float*>(write_logit)[s] : 0.0f;
+            sm_ret[s] = 1.0f;
+            sm_rd1[s] = has_o1 ? reinterpret_cast<device const float*>(read_logit1)[s] : 0.0f;
+            sm_rd2[s] = has_o2 ? reinterpret_cast<device const float*>(read_logit2)[s] : 0.0f;
+        }
+        if (int(tid) < nr * nr) {
+            sm_mix[tid] = has_upd ? reinterpret_cast<device const float*>(ret_logit)[tid] : 0.0f;
+        }
+    } else if (int(tid) < nr) {
         int s = int(tid);
         sm_w[s] = has_upd ? nc_round_bf16(2.0f * nc_sigmoid(nc_bf16_to_f32(write_logit[s]))) : 0.0f;
         sm_ret[s] = has_upd ? nc_round_bf16(1.0f - p.max_forget * nc_sigmoid(-nc_bf16_to_f32(ret_logit[s]))) : 1.0f;
@@ -334,15 +352,34 @@ kernel void main0(
                     if (has_ext) u = nc_round_bf16(u + nc_bf16_to_f32(ext_t[c]));
                 }
                 float m1 = 0.0f, m2 = 0.0f;
-                for (int s = 0; s < 3; ++s) {
-                    if (s < nr) {
-                        float ys = nc_bf16_to_f32(st_t[s * p.dim + c]);
-                        if (has_upd) {
-                            ys = nc_round_bf16(ys * sm_ret[s] + u * sm_w[s]);
+                if (pre_act && has_upd) {
+                    float old_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (int s = 0; s < 3; ++s) {
+                        if (s < nr) old_s[s] = nc_bf16_to_f32(st_t[s * p.dim + c]);
+                    }
+                    for (int s = 0; s < 3; ++s) {
+                        if (s < nr) {
+                            float mixed = 0.0f;
+                            for (int k = 0; k < 3; ++k) {
+                                if (k < nr) mixed += sm_mix[s * nr + k] * old_s[k];
+                            }
+                            float ys = nc_round_bf16(mixed + u * sm_w[s]);
                             st_t[s * p.dim + c] = nc_f32_to_bf16(ys);
+                            if (has_o1) m1 += sm_rd1[s] * ys;
+                            if (has_o2) m2 += sm_rd2[s] * ys;
                         }
-                        if (has_o1) m1 += sm_rd1[s] * ys;
-                        if (has_o2) m2 += sm_rd2[s] * ys;
+                    }
+                } else {
+                    for (int s = 0; s < 3; ++s) {
+                        if (s < nr) {
+                            float ys = nc_bf16_to_f32(st_t[s * p.dim + c]);
+                            if (has_upd) {
+                                ys = nc_round_bf16(ys * sm_ret[s] + u * sm_w[s]);
+                                st_t[s * p.dim + c] = nc_f32_to_bf16(ys);
+                            }
+                            if (has_o1) m1 += sm_rd1[s] * ys;
+                            if (has_o2) m2 += sm_rd2[s] * ys;
+                        }
                     }
                 }
                 if (has_o1) { m1 = nc_round_bf16(m1); sq1 += m1 * m1; r_x1[idx] = m1; }
@@ -357,14 +394,27 @@ kernel void main0(
                 if (has_ext) u = nc_round_bf16(u + nc_bf16_to_f32(ext_t[c]));
             }
             float m1 = 0.0f, m2 = 0.0f;
-            for (int s = 0; s < nr; ++s) {
-                float ys = nc_bf16_to_f32(st_t[s * p.dim + c]);
-                if (has_upd) {
-                    ys = nc_round_bf16(ys * sm_ret[s] + u * sm_w[s]);
+            if (pre_act && has_upd) {
+                float old_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int s = 0; s < nr; ++s) old_s[s] = nc_bf16_to_f32(st_t[s * p.dim + c]);
+                for (int s = 0; s < nr; ++s) {
+                    float mixed = 0.0f;
+                    for (int k = 0; k < nr; ++k) mixed += sm_mix[s * nr + k] * old_s[k];
+                    float ys = nc_round_bf16(mixed + u * sm_w[s]);
                     st_t[s * p.dim + c] = nc_f32_to_bf16(ys);
+                    if (has_o1) m1 += sm_rd1[s] * ys;
+                    if (has_o2) m2 += sm_rd2[s] * ys;
                 }
-                if (has_o1) m1 += sm_rd1[s] * ys;
-                if (has_o2) m2 += sm_rd2[s] * ys;
+            } else {
+                for (int s = 0; s < nr; ++s) {
+                    float ys = nc_bf16_to_f32(st_t[s * p.dim + c]);
+                    if (has_upd) {
+                        ys = nc_round_bf16(ys * sm_ret[s] + u * sm_w[s]);
+                        st_t[s * p.dim + c] = nc_f32_to_bf16(ys);
+                    }
+                    if (has_o1) m1 += sm_rd1[s] * ys;
+                    if (has_o2) m2 += sm_rd2[s] * ys;
+                }
             }
             if (has_o1) { m1 = nc_round_bf16(m1); sq1 += m1 * m1; }
             if (has_o2) { m2 = nc_round_bf16(m2); sq2 += m2 * m2; }
@@ -482,9 +532,14 @@ kernel void main0(
     int t = int(tg.x);
     if (t >= frame.num_tokens) return;
     threadgroup float sm_red[8];
-    int tid_tok = tok_ids[frame.tok_slot + t];
-    if (tid_tok < 0 || tid_tok >= p.vocab_size) tid_tok = 0;
-    device const ushort* emb = embed_w + long(tid_tok) * p.dim;
+    device const ushort* emb;
+    if (p.vocab_size <= 0) {
+        emb = embed_w + long(frame.tok_slot + t) * p.dim;
+    } else {
+        int tid_tok = tok_ids[frame.tok_slot + t];
+        if (tid_tok < 0 || tid_tok >= p.vocab_size) tid_tok = 0;
+        emb = embed_w + long(tid_tok) * p.dim;
+    }
     device const ushort* hid = hidden_in + long(t) * p.dim;
     device ushort* dst = cat_out + long(t) * (2 * p.dim);
     float sq_e = 0.0f, sq_h = 0.0f;
@@ -1340,7 +1395,7 @@ kernel void main0(
 // push: n_heads, proj_stride, pad0, pad1
 // ============================================================================
 #elif OP == 14
-struct P14 { int n_heads; int proj_stride; int pad0; int pad1; };
+struct P14 { int n_heads; int proj_stride; int u_major; float decay_min; };
 kernel void main0(
     constant NcFrame& frame [[buffer(0)]],
     device const ushort* qkv_conv [[buffer(1)]],
@@ -1370,7 +1425,8 @@ kernel void main0(
     device float* qk_dst = prep_qk + (long(t) * H + h) * (4 * K);
 
     for (int u = 0; u < U; ++u) {
-        float kv = nc_bf16_to_f32(qkv_t[q_dim + (h * U + u) * K + int(tid)]);
+        int ku = (p.u_major != 0) ? (u * H + h) : (h * U + u);
+        float kv = nc_bf16_to_f32(qkv_t[q_dim + ku * K + int(tid)]);
         float k_sq = nc_tg_sum(kv * kv, sm_red, tid, 128u);
         qk_dst[u * K + int(tid)] = kv * rsqrt(k_sq + 1e-6f);
     }
@@ -1379,14 +1435,25 @@ kernel void main0(
     qk_dst[3 * K + int(tid)] = qv * rsqrt(q_sq + 1e-6f) * 0.08838834764831845f; // 1 / sqrt(128)
 
     if (tid == 0u) {
-        float a_exp = exp(nc_bf16_to_f32(a_log[h]));
-        float dt_b = nc_bf16_to_f32(dt_bias[h]);
         float dec_raw = nc_bf16_to_f32(prj_t[o_dim + h]);
         device float* gb_dst = prep_gb + (long(t) * H + h) * 4;
-        gb_dst[0] = exp(-a_exp * nc_softplus(dec_raw + dt_b));
-        gb_dst[1] = 2.0f * nc_sigmoid(nc_bf16_to_f32(prj_t[o_dim + H + h * U + 0]));
-        gb_dst[2] = 2.0f * nc_sigmoid(nc_bf16_to_f32(prj_t[o_dim + H + h * U + 1]));
-        gb_dst[3] = 2.0f * nc_sigmoid(nc_bf16_to_f32(prj_t[o_dim + H + h * U + 2]));
+        if (p.u_major != 0) {
+            float a_neg = reinterpret_cast<device const float*>(a_log)[h];
+            float dt_b = reinterpret_cast<device const float*>(dt_bias)[h];
+            float g_log = a_neg * nc_softplus(dec_raw + dt_b);
+            if (p.decay_min < 0.0f) g_log = fmax(g_log, p.decay_min);
+            gb_dst[0] = exp(g_log);
+            gb_dst[1] = nc_sigmoid(nc_bf16_to_f32(prj_t[o_dim + H + 0 * H + h]));
+            gb_dst[2] = nc_sigmoid(nc_bf16_to_f32(prj_t[o_dim + H + 1 * H + h]));
+            gb_dst[3] = nc_sigmoid(nc_bf16_to_f32(prj_t[o_dim + H + 2 * H + h]));
+        } else {
+            float a_exp = exp(nc_bf16_to_f32(a_log[h]));
+            float dt_b = nc_bf16_to_f32(dt_bias[h]);
+            gb_dst[0] = exp(-a_exp * nc_softplus(dec_raw + dt_b));
+            gb_dst[1] = 2.0f * nc_sigmoid(nc_bf16_to_f32(prj_t[o_dim + H + h * U + 0]));
+            gb_dst[2] = 2.0f * nc_sigmoid(nc_bf16_to_f32(prj_t[o_dim + H + h * U + 1]));
+            gb_dst[3] = 2.0f * nc_sigmoid(nc_bf16_to_f32(prj_t[o_dim + H + h * U + 2]));
+        }
     }
 }
 
@@ -1396,10 +1463,10 @@ kernel void main0(
 // Decay `g` applied ONLY on `u == 0`!
 // bufs: [0] frame, [1] qkv_conv (bf16), [2] proj_all (bf16), [3] prep_qk (f32),
 //       [4] prep_gb (f32), [5] gdp_state (f32), [6] o_raw_f32 (f32), [7] state_ckpts (f32)
-// push: n_heads, proj_stride, pad0, pad1
+// push: n_heads, proj_stride, u_major, pad1
 // ============================================================================
 #elif OP == 15
-struct P15 { int n_heads; int proj_stride; int pad0; int pad1; };
+struct P15 { int n_heads; int proj_stride; int u_major; int pad1; };
 kernel void main0(
     constant NcFrame& frame [[buffer(0)]],
     device const ushort* qkv_conv [[buffer(1)]],
@@ -1444,7 +1511,8 @@ kernel void main0(
                 reinterpret_cast<device const float4*>(qk_t + u * K)[lane];
             simdgroup_barrier(mem_flags::mem_threadgroup);
             float beta = gb_t[1 + u];
-            float v_val = nc_bf16_to_f32(qkv_t[q_dim + k_tot + (h * U + u) * V + vi]);
+            int vu = (p.u_major != 0) ? (u * H + h) : (h * U + u);
+            float v_val = nc_bf16_to_f32(qkv_t[q_dim + k_tot + vu * V + vi]);
             float dot_part = 0.0f;
             if (u == 0) {
                 for (int j = 0; j < 32; ++j) {
@@ -2928,6 +2996,340 @@ kernel void main0(
                 scores_u16[long(m0 + q1) * max_seq_kv + s1] = ord;
             }
         }
+    }
+}
+
+// ============================================================================
+// OP 31: qsc_prep_act (grid = [ceil(k_dim / 128), max_rows], block = 128 = 4 warps)
+// Converts BF16 or F32 activations into F32, int8+scale Q8_0, and/or FP16 for `.qsc` GEMV & GEMM.
+// flags: bit0=inp_is_f32, bit1=write_f32, bit2=write_q8, bit3=write_f16
+// bufs: [0] frame, [1] inp_raw, [2] out_f32, [3] out_q8 (uint), [4] out_sa (float), [5] out_f16 (half)
+// push: k_dim, flags, tok_mult, pad0
+// ============================================================================
+#elif OP == 31
+struct P31 { int k_dim; uint flags; int tok_mult; int pad0; };
+kernel void main0(
+    constant NcFrame& frame [[buffer(0)]],
+    device const void* inp_raw [[buffer(1)]],
+    device float* out_f32 [[buffer(2)]],
+    device uint* out_q8 [[buffer(3)]],
+    device float* out_sa [[buffer(4)]],
+    device half* out_f16 [[buffer(5)]],
+    constant P31& p [[buffer(6)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int n_rows = frame.num_tokens * max(p.tok_mult, 1);
+    int r = int(tg.y);
+    if (r >= n_rows) return;
+    int wid = int(tid >> 5u);
+    int lane = int(tid & 31u);
+    int blk = int(tg.x) * 4 + wid;
+    int k32 = p.k_dim >> 5;
+    if (blk >= k32) return;
+    int col = blk * 32 + lane;
+    long idx = long(r) * p.k_dim + col;
+    float v = ((p.flags & 1u) != 0u)
+        ? static_cast<device const float*>(inp_raw)[idx]
+        : nc_bf16_to_f32(static_cast<device const ushort*>(inp_raw)[idx]);
+    if ((p.flags & 2u) != 0u) {
+        out_f32[idx] = v;
+    }
+    if ((p.flags & 8u) != 0u) {
+        out_f16[idx] = half(clamp(v, -65504.0f, 65504.0f));
+    }
+    if ((p.flags & 4u) != 0u) {
+        float amax = fabs(v);
+        amax = fmax(amax, simd_shuffle_xor(amax, 16u));
+        amax = fmax(amax, simd_shuffle_xor(amax, 8u));
+        amax = fmax(amax, simd_shuffle_xor(amax, 4u));
+        amax = fmax(amax, simd_shuffle_xor(amax, 2u));
+        amax = fmax(amax, simd_shuffle_xor(amax, 1u));
+        float d = amax / 127.0f;
+        float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = clamp(int(rint(v * inv)), -127, 127);
+        int q1 = simd_shuffle_xor(q, 1u);
+        int q2 = simd_shuffle_xor(q, 2u);
+        int q3 = simd_shuffle_xor(q1, 2u);
+        long qblk = long(r) * k32 + blk;
+        if ((lane & 3) == 0) {
+            uint packed = (uint(q) & 0xFFu)
+                        | ((uint(q1) & 0xFFu) << 8u)
+                        | ((uint(q2) & 0xFFu) << 16u)
+                        | ((uint(q3) & 0xFFu) << 24u);
+            out_q8[qblk * 8 + (lane >> 2)] = packed;
+        }
+        if (lane == 0) out_sa[qblk] = d;
+    }
+}
+
+// ============================================================================
+// OP 32: cast_f32_to_bf16_strided (grid = [ceil(sub_rows / 256), max_m], block = 256)
+// bufs: [0] frame, [1] src_f32, [2] dst_bf16
+// push: sub_rows, dst_stride, dst_col_off, pad0
+// ============================================================================
+#elif OP == 32
+struct P32 { int sub_rows; int dst_stride; int dst_col_off; int pad0; };
+kernel void main0(
+    constant NcFrame& frame [[buffer(0)]],
+    device const float* src_f32 [[buffer(1)]],
+    device ushort* dst_bf16 [[buffer(2)]],
+    constant P32& p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int t = int(tg.y);
+    if (t >= frame.num_tokens) return;
+    int r = int(tg.x) * 256 + int(tid);
+    if (r >= p.sub_rows) return;
+    dst_bf16[long(t) * p.dst_stride + p.dst_col_off + r] =
+        nc_f32_to_bf16(src_f32[long(t) * p.sub_rows + r]);
+}
+
+// ============================================================================
+// OP 33: moe_clamped_relu2_qsc (block = 128 = 4 warps)
+// mode == 0 (M <= 4 decode/verify): grid = [hidden_dim / 128, MAX_SPEC_W * top_k]
+//   Applies ClampedReLU2 in-place to `inter_raw` (f32*) AND quantizes to `(inter_q8, inter_sa)`.
+// mode == 1 (M > 4 prefill tiled): grid = [hidden_dim / 128, n_active_tiles]
+//   Reads `ttab` (`[n_tiles, (eid, start_idx, cnt)...]`) and converts ONLY the active tile's
+//   `[start_idx .. start_idx + cnt)` rows from FP16 (`inter_raw` half*) -> ClampedReLU2 -> BF16 (`inter_bf16`).
+// bufs: [0] frame, [1] inter_raw (f32* or half*), [2] inter_q8 (uint*), [3] inter_sa (float*),
+//       [4] ttab (uint*), [5] inter_bf16 (ushort*)
+// push: hidden_dim, top_k, mode, clamp_scale
+// ============================================================================
+#elif OP == 33
+struct P33 { int hidden_dim; int top_k; int mode; float clamp_scale; };
+kernel void main0(
+    constant NcFrame& frame [[buffer(0)]],
+    device void* inter_raw [[buffer(1)]],
+    device uint* inter_q8 [[buffer(2)]],
+    device float* inter_sa [[buffer(3)]],
+    device const uint* ttab [[buffer(4)]],
+    device ushort* inter_bf16 [[buffer(5)]],
+    constant P33& p [[buffer(6)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int wid = int(tid >> 5u);
+    int lane = int(tid & 31u);
+    int blk = int(tg.x) * 4 + wid;
+    int k32 = p.hidden_dim >> 5;
+    if (blk >= k32) return;
+    int col = blk * 32 + lane;
+    if (p.mode == 0) {
+        int pair = int(tg.y);
+        if (pair >= frame.num_tokens * p.top_k) return;
+        device float* io = static_cast<device float*>(inter_raw);
+        long idx = long(pair) * p.hidden_dim + col;
+        float v = nc_clamped_relu2_f32(io[idx], p.clamp_scale);
+        io[idx] = v;
+        float amax = fabs(v);
+        amax = fmax(amax, simd_shuffle_xor(amax, 16u));
+        amax = fmax(amax, simd_shuffle_xor(amax, 8u));
+        amax = fmax(amax, simd_shuffle_xor(amax, 4u));
+        amax = fmax(amax, simd_shuffle_xor(amax, 2u));
+        amax = fmax(amax, simd_shuffle_xor(amax, 1u));
+        float d = amax / 127.0f;
+        float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = clamp(int(rint(v * inv)), -127, 127);
+        int q1 = simd_shuffle_xor(q, 1u);
+        int q2 = simd_shuffle_xor(q, 2u);
+        int q3 = simd_shuffle_xor(q1, 2u);
+        long qblk = long(pair) * k32 + blk;
+        if ((lane & 3) == 0) {
+            uint packed = (uint(q) & 0xFFu)
+                        | ((uint(q1) & 0xFFu) << 8u)
+                        | ((uint(q2) & 0xFFu) << 16u)
+                        | ((uint(q3) & 0xFFu) << 24u);
+            inter_q8[qblk * 8 + (lane >> 2)] = packed;
+        }
+        if (lane == 0) inter_sa[qblk] = d;
+    } else {
+        uint tile_id = tg.y;
+        if (tile_id >= ttab[0]) return;
+        uint start_idx = ttab[1u + 3u * tile_id + 1u];
+        uint cnt = ttab[1u + 3u * tile_id + 2u];
+        device const half* src_h = static_cast<device const half*>(inter_raw);
+        for (uint loc = 0u; loc < cnt; ++loc) {
+            long idx = long(start_idx + loc) * p.hidden_dim + col;
+            float v = nc_clamped_relu2_f32(float(src_h[idx]), p.clamp_scale);
+            inter_bf16[idx] = nc_f32_to_bf16(v);
+        }
+    }
+}
+
+// ============================================================================
+// OP 34: moe_qsc_dedup_or_sort (grid = [1], block = 256)
+// mode >= 0 (M in 2..=4 verify dedup + replicate `moe_z`):
+//   Builds `gemv_id_misc` dedup table `[n_uniq, (eid, cnt, slot_0..slot_{M-1})...]`
+//   and replicates `(z_q8_in, z_sa_in, z_f32_in)` from `[M, ...]` -> `[M * top_k, ...]`.
+// mode < 0 (M > 4 prefill tile sort):
+//   Deterministic <= 512-expert counting sort + BN=32 tile table (`out_tab = ttab`),
+//   writing `sorted_slots` into `z_q8_in` and `inv_slots` into `z_sa_in`.
+// bufs: [0] frame, [1] top_ids (uint*), [2] out_tab (uint*), [3] buf3 (uint*),
+//       [4] buf4 (uint*), [5] z_f32_in (float*), [6] z_q8_rep (uint*),
+//       [7] z_sa_rep (float*), [8] z_f32_rep (float*)
+// push: top_k, num_experts, lat_or_bn, mode
+// ============================================================================
+#elif OP == 34
+struct P34 { int top_k; int num_experts; int lat_or_bn; int mode; };
+kernel void main0(
+    constant NcFrame& frame [[buffer(0)]],
+    device const uint* top_ids [[buffer(1)]],
+    device uint* out_tab [[buffer(2)]],
+    device uint* buf3 [[buffer(3)]],
+    device uint* buf4 [[buffer(4)]],
+    device const float* z_f32_in [[buffer(5)]],
+    device uint* z_q8_rep [[buffer(6)]],
+    device float* z_sa_rep [[buffer(7)]],
+    device float* z_f32_rep [[buffer(8)]],
+    constant P34& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int m = frame.num_tokens;
+    int k_exp = p.top_k;
+    uint total = uint(max(m * k_exp, 0));
+    if (p.mode >= 0) {
+        if (tid == 0u) {
+            uint stride = 2u + uint(max(m, 1));
+            uint n_u = 0u;
+            uint lim = min(total, 64u);
+            for (uint s = 0u; s < lim; ++s) {
+                uint eid = top_ids[s];
+                int found = -1;
+                for (uint u = 0u; u < n_u; ++u) {
+                    if (out_tab[1u + u * stride] == eid && out_tab[1u + u * stride + 1u] < uint(m)) {
+                        found = int(u);
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    uint u = uint(found);
+                    uint c = out_tab[1u + u * stride + 1u];
+                    out_tab[1u + u * stride + 2u + c] = s;
+                    out_tab[1u + u * stride + 1u] = c + 1u;
+                } else {
+                    uint base = 1u + n_u * stride;
+                    out_tab[base + 0u] = eid;
+                    out_tab[base + 1u] = 1u;
+                    out_tab[base + 2u] = s;
+                    for (int r = 1; r < m; ++r) out_tab[base + 2u + uint(r)] = 0u;
+                    n_u += 1u;
+                }
+            }
+            out_tab[0] = n_u;
+        }
+        uint lat = uint(p.lat_or_bn);
+        uint q8_w = lat >> 2u;
+        uint sa_w = lat >> 5u;
+        device const float* sa_in = reinterpret_cast<device const float*>(buf4);
+        for (uint idx = tid; idx < total * q8_w; idx += 256u) {
+            uint pair = idx / q8_w;
+            uint col = idx - pair * q8_w;
+            uint tok = pair / uint(k_exp);
+            z_q8_rep[idx] = buf3[tok * q8_w + col];
+        }
+        for (uint idx = tid; idx < total * sa_w; idx += 256u) {
+            uint pair = idx / sa_w;
+            uint col = idx - pair * sa_w;
+            uint tok = pair / uint(k_exp);
+            z_sa_rep[idx] = sa_in[tok * sa_w + col];
+        }
+        for (uint idx = tid; idx < total * lat; idx += 256u) {
+            uint pair = idx / lat;
+            uint col = idx - pair * lat;
+            uint tok = pair / uint(k_exp);
+            z_f32_rep[idx] = z_f32_in[tok * lat + col];
+        }
+    } else {
+        threadgroup uint sm_hist[512];
+        threadgroup uint sm_off[512];
+        uint ne = uint(p.num_experts);
+        uint bn = uint(max(p.lat_or_bn, 1));
+        for (uint e = tid; e < ne; e += 256u) {
+            uint cnt = 0u;
+            for (uint s = 0u; s < total; ++s) cnt += uint(top_ids[s] == e);
+            sm_hist[e] = cnt;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint run = 0u;
+            uint n_tiles = 0u;
+            for (uint e = 0u; e < ne; ++e) {
+                uint cnt = sm_hist[e];
+                sm_off[e] = run;
+                uint rem = cnt;
+                uint pos = run;
+                while (rem > 0u) {
+                    uint c = min(rem, bn);
+                    uint tb = 1u + n_tiles * 3u;
+                    out_tab[tb + 0u] = e;
+                    out_tab[tb + 1u] = pos;
+                    out_tab[tb + 2u] = c;
+                    n_tiles += 1u;
+                    pos += c;
+                    rem -= c;
+                }
+                run += cnt;
+            }
+            out_tab[0] = n_tiles;
+            for (uint s = 0u; s < total; ++s) {
+                uint e = top_ids[s];
+                if (e < ne) {
+                    uint cur = sm_off[e];
+                    sm_off[e] = cur + 1u;
+                    buf3[cur] = s;
+                    buf4[s] = cur;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// OP 35: moe_reduce_rmsnorm_qsc (grid = [num_tokens], block = 128)
+// Sums `top_k` pre-weighted (`apply_rw = 1` / `MODE = 2`) F32 latent outputs
+// (direct `[t * top_k + k]` when `use_inv_slots == 0`, or `inv_slots[t * top_k + k]`
+// when `use_inv_slots != 0`) and applies `ffn_routed_norm` -> BF16.
+// bufs: [0] frame, [1] partials_f32, [2] inv_slots (uint*), [3] norm_w (bf16), [4] out_bf16
+// push: top_k, latent_dim, use_inv_slots, eps
+// ============================================================================
+#elif OP == 35
+struct P35 { int top_k; int latent_dim; int use_inv_slots; float eps; };
+kernel void main0(
+    constant NcFrame& frame [[buffer(0)]],
+    device const float* partials_f32 [[buffer(1)]],
+    device const uint* inv_slots [[buffer(2)]],
+    device const ushort* norm_w [[buffer(3)]],
+    device ushort* out_bf16 [[buffer(4)]],
+    constant P35& p [[buffer(5)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int t = int(tg.x);
+    if (t >= frame.num_tokens) return;
+    threadgroup float sm_red[4];
+    threadgroup uint sm_idx[16];
+    if (int(tid) < p.top_k) {
+        uint pair = uint(t * p.top_k + int(tid));
+        sm_idx[tid] = (p.use_inv_slots != 0) ? inv_slots[pair] : pair;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device ushort* dst = out_bf16 + long(t) * p.latent_dim;
+    float sq = 0.0f;
+    for (int d = int(tid); d < p.latent_dim; d += 128) {
+        float acc = 0.0f;
+        for (int k = 0; k < p.top_k; ++k) {
+            acc += partials_f32[long(sm_idx[k]) * p.latent_dim + d];
+        }
+        float y = nc_round_bf16(acc);
+        dst[d] = nc_f32_to_bf16(y);
+        sq += y * y;
+    }
+    float rstd = rsqrt(nc_tg_sum(sq, sm_red, tid, 128u) / float(p.latent_dim) + p.eps);
+    for (int d = int(tid); d < p.latent_dim; d += 128) {
+        dst[d] = nc_f32_to_bf16(nc_bf16_to_f32(dst[d]) * rstd * nc_bf16_to_f32(norm_w[d]));
     }
 }
 

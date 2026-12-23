@@ -16,6 +16,8 @@ fn maps_every_type_in_the_real_model() {
 
 #[test]
 fn unmapped_type_is_none_not_a_guess() {
-    assert_eq!(quant::Canonical::from_ggml(quant::GgmlType::Mxfp4), None);
+    assert_eq!(quant::Canonical::from_ggml(quant::GgmlType::Mxfp4), Some(quant::Canonical::Mxfp4));
+    assert_eq!(quant::Canonical::from_ggml(quant::GgmlType::Q8_1), None);
+    assert_eq!(quant::Canonical::from_ggml(quant::GgmlType::Q8K), None);
     assert_eq!(quant::GgmlType::from_u32(9999), None);
 }

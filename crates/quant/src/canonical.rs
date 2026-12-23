@@ -35,6 +35,7 @@ pub fn segments(c: Canonical) -> &'static [(u8, u16, u16)] {
         Q5_1 => &[(STREAM_PARAMS, 0, 8), (STREAM_CODES, 8, 16)],
         Iq1S => &[(STREAM_PARAMS, 0, 2), (STREAM_CODES, 2, 32), (STREAM_PARAMS, 34, 16)],
         Iq1M => &[(STREAM_CODES, 0, 32), (STREAM_PARAMS, 32, 24)],
+        Mxfp4 => &[(STREAM_PARAMS, 0, 1), (STREAM_CODES, 1, 16)],
     }
 }
 
@@ -47,7 +48,7 @@ pub enum Canonical {
     Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S,
     Iq4Nl, Iq4Xs,
     Bf16, Q5_0, Nvfp4,
-    Q4_0, Q4_1, Q5_1, Iq1S, Iq1M,
+    Q4_0, Q4_1, Q5_1, Iq1S, Iq1M, Mxfp4,
 }
 
 /// Which decoder/kernel shape a format needs. Kernels are written per family,
@@ -75,8 +76,8 @@ impl Canonical {
             G::Iq2Xxs => Iq2Xxs, G::Iq2Xs => Iq2Xs, G::Iq2S => Iq2S,
             G::Iq3Xxs => Iq3Xxs, G::Iq3S => Iq3S,
             G::Iq4Nl => Iq4Nl, G::Iq4Xs => Iq4Xs,
-            G::Bf16 => Bf16, G::Nvfp4 => Nvfp4,
-            // Q8_1/Q8_K/MXFP4 are legal ggml types this build does not decode.
+            G::Bf16 => Bf16, G::Mxfp4 => Mxfp4, G::Nvfp4 => Nvfp4,
+            // Q8_1/Q8_K are legal ggml types this build does not decode.
             _ => return None,
         })
     }
@@ -88,7 +89,7 @@ impl Canonical {
             Q8 | Q4_0 | Q4_1 | Q5_0 | Q5_1 => Family::Q8,
             Q2K | Q3K | Q4K | Q5K | Q6K => Family::KQuant,
             Iq1S | Iq1M | Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq3S => Family::IqGrid,
-            Iq4Nl | Iq4Xs | Nvfp4 => Family::Table4,
+            Iq4Nl | Iq4Xs | Mxfp4 | Nvfp4 => Family::Table4,
         }
     }
 
@@ -103,7 +104,7 @@ impl Canonical {
             Iq1S => G::Iq1S, Iq1M => G::Iq1M,
             Iq2Xxs => G::Iq2Xxs, Iq2Xs => G::Iq2Xs, Iq2S => G::Iq2S,
             Iq3Xxs => G::Iq3Xxs, Iq3S => G::Iq3S,
-            Iq4Nl => G::Iq4Nl, Iq4Xs => G::Iq4Xs, Nvfp4 => G::Nvfp4,
+            Iq4Nl => G::Iq4Nl, Iq4Xs => G::Iq4Xs, Mxfp4 => G::Mxfp4, Nvfp4 => G::Nvfp4,
         }
     }
 

@@ -118,8 +118,8 @@ impl NemoPrefixRing {
         }
     }
 
-    /// Find the longest valid GPU ring slot that is a prefix of `prompt`.
-    pub fn best_match(&mut self, prompt: &[u32]) -> Option<usize> {
+    /// Peek the longest valid GPU ring slot that is a prefix of `prompt` without mutating LRU stamps.
+    pub fn peek_best_match(&self, prompt: &[u32]) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, s) in self.slots.iter().enumerate() {
             let slen = s.tokens.len();
@@ -132,7 +132,12 @@ impl NemoPrefixRing {
                 }
             }
         }
-        if let Some((_, idx)) = best {
+        best.map(|(_, idx)| idx)
+    }
+
+    /// Find the longest valid GPU ring slot that is a prefix of `prompt`.
+    pub fn best_match(&mut self, prompt: &[u32]) -> Option<usize> {
+        if let Some(idx) = self.peek_best_match(prompt) {
             self.clock += 1;
             self.slots[idx].stamp = self.clock;
             Some(idx)

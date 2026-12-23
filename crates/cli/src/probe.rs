@@ -308,14 +308,24 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                             FitStatus::Tight
                         } else if tp == 1
                             && (target_id == "apple-silicon" || uma)
-                            && matches!(model.arch, "qwen4exp" | "qwen35moe")
-                            && quant.name != "MXFP8"
+                            && matches!(model.arch, "qwen4exp" | "qwen35moe" | "nemochonk")
+                            && !matches!(quant.name, "MXFP8" | "MXFP4+MXFP8")
+                            && !(model.arch == "nemochonk" && target_id != "apple-silicon")
                         {
                             // Catalog estimate only: info validates the actual scales, strides and verify width.
                             let non_weight_gib = (est - quant.weights_gib).max(0.4);
-                            let pinned_trunk_gib = quant.weights_gib * 0.18;
-                            let routed_gib = quant.weights_gib * 0.82;
-                            let min_pool_gib = if uma { 0.5 } else { (routed_gib * 0.25).max(1.0) };
+                            let (trunk_frac, min_pool_frac) = if model.arch == "nemochonk" {
+                                (0.115, 0.22)
+                            } else {
+                                (0.18, 0.25)
+                            };
+                            let pinned_trunk_gib = quant.weights_gib * trunk_frac;
+                            let routed_gib = quant.weights_gib * (1.0 - trunk_frac);
+                            let min_pool_gib = if uma && model.arch != "nemochonk" {
+                                0.5
+                            } else {
+                                (routed_gib * min_pool_frac).max(1.0)
+                            };
                             let min_stream_gib = pinned_trunk_gib + non_weight_gib + min_pool_gib;
                             if budget > 0.0 && min_stream_gib <= budget * 0.95 {
                                 FitStatus::StreamingMoe
@@ -1741,11 +1751,28 @@ mod tests {
     fn mac_64gb_too_small_for_nemochonk() {
         let host = mock_mac(64.0, 48.0);
         let entries = evaluate_fit(&host, &ProbeOptions { show_all: true, ctx: 32_768, ..Default::default() });
+        let nc_native = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "MXFP4+MXFP8")
+            .expect("expected consolidated NemoChonk entry when show_all=true");
+        assert!(!nc_native.status.runnable());
+        let nc_gguf = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "UD-IQ3_XXS")
+            .expect("expected GGUF NemoChonk entry on 64 GiB Mac");
+        assert!(nc_gguf.status.runnable());
+    }
+
+    #[test]
+    fn mac_16gb_streams_nemochonk_dmix_iq2_xxs() {
+        let host = mock_mac(16.0, 10.67);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 8_192, ..Default::default() });
         let nc = entries
             .iter()
-            .find(|e| e.model.id == "nemochonk-nano-95b-a7b")
-            .expect("expected NemoChonk entry when show_all=true");
-        assert!(!nc.status.runnable());
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "DMix-IQ2_XXS")
+            .expect("16 GiB Apple Silicon should stream NemoChonk DMix-IQ2_XXS");
+        assert_eq!(nc.status, FitStatus::StreamingMoe);
+        assert!(nc.status.runnable());
     }
 
     #[test]

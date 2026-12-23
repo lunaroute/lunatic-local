@@ -472,8 +472,9 @@ pub const Q4_MOE_IQ4NL: u32 = 19;
 pub const Q4_MOE_BF16: u32 = 20;
 pub const Q4_MOE_F16: u32 = 21;
 pub const Q4_MOE_F32: u32 = 22;
+pub const Q4_MOE_MXFP4: u32 = 23;
 
-/// Single source of truth mapping any of the 23 `Canonical` GGUF formats to `qwen4_mm` (`FMT = 0..22`)
+/// Single source of truth mapping any of the 24 `Canonical` GGUF formats to `qwen4_mm`
 /// across BOTH Vulkan CoopMat (`qwen4_mm.comp`) and Metal 4 (`qwen4_mm.metal`).
 pub fn canonical_mm_fmt(c: quant::Canonical) -> u32 {
     use quant::Canonical::*;
@@ -501,10 +502,11 @@ pub fn canonical_mm_fmt(c: quant::Canonical) -> u32 {
         Q5_0 => Q4_MM_Q5_0,
         Q5_1 => Q4_MM_Q5_1,
         Iq4Nl => Q4_MM_IQ4NL,
+        Mxfp4 => Q4_MM_MXFP4,
     }
 }
 
-/// Single source of truth mapping any of the 23 `Canonical` GGUF formats to `qwen4_moe_mm` (`FMT = 0..22`)
+/// Single source of truth mapping any of the 24 `Canonical` GGUF formats to `qwen4_moe_mm` (`FMT = 0..23`)
 /// across BOTH Vulkan CoopMat (`qwen4_moe_mm.comp`) and Metal 4 (`qwen4_moe_mm.metal`).
 pub fn canonical_moe_fmt(c: quant::Canonical) -> u32 {
     use quant::Canonical::*;
@@ -532,10 +534,11 @@ pub fn canonical_moe_fmt(c: quant::Canonical) -> u32 {
         Bf16 => Q4_MOE_BF16,
         F16 => Q4_MOE_F16,
         F32 => Q4_MOE_F32,
+        Mxfp4 => Q4_MOE_MXFP4,
     }
 }
 
-/// Single source of truth mapping 21 `Canonical` formats (`all except F32 & NVFP4`) to `gemv_id_misc` (`FMT = 0..20`)
+/// Single source of truth mapping 22 `Canonical` formats (`all except F32 & NVFP4`) to `gemv_id_misc`
 /// across BOTH Vulkan (`gemv_id_misc.comp`) and Metal 4 (`gemv_id_misc.metal`).
 pub fn canonical_misc_fmt(c: quant::Canonical) -> Option<u32> {
     use crate::inkling::*;
@@ -562,6 +565,7 @@ pub fn canonical_misc_fmt(c: quant::Canonical) -> Option<u32> {
         Iq1M => MISC_IQ1_M,
         Bf16 => MISC_BF16,
         F16 => MISC_F16,
+        Mxfp4 => MISC_MXFP4,
         F32 | Nvfp4 => return None,
     })
 }
@@ -748,6 +752,8 @@ pub const Q4_MM_IQ4NL: u32 = 22;
 pub const Q4_MM_Q4_1_TILE: u32 = 23;
 /// Q4_K with one lossless FP32 scale/offset pair per 256 weights (Glimmer INT4).
 pub const Q4_MM_Q4K_UNIFORM: u32 = 24;
+/// MXFP4 (32-elem blocks: 1-byte E8M0 scale + 16-byte E2M1 nibbles).
+pub const Q4_MM_MXFP4: u32 = 25;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

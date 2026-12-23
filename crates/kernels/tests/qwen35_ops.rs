@@ -72,6 +72,9 @@ fn repack_canon_rows(canon: Canonical, rows: usize, k: usize, seed: usize) -> (V
                         raw[off + j] = (raw[off + j] & 0x3F).max(0x10);
                     }
                 }
+                Canonical::Mxfp4 => {
+                    raw[off] = 120u8 + ((r + b) as u8 & 0x07u8);
+                }
                 Canonical::Bf16 => {
                     let v = (((r * 13 + b * 7) % 31) as f32 - 15.0) * 0.01;
                     let bits = ((v.to_bits().wrapping_add(0x7FFF + ((v.to_bits() >> 16) & 1))) >> 16) as u16;

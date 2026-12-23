@@ -191,9 +191,18 @@ Additional M4 Max feature measurements on official `INT4-Q4_K`:
 
 ### NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) on Apple Silicon
 
-Native Metal 4 / Metal 3 backend reading Mistral's 7 consolidated safetensors files directly (no conversion step), using MXFP4 routed experts, MXFP8 dense projections, `fp8_ds_mla` sparse KV cache, built-in depth-3 MTP speculative decoding, strip-mined prefill (`chunk=512`), and Metal 4 `RecordedCmd` replay. Requires **`>= 96 GiB`** unified memory. See the [Apple Silicon recipe](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-apple-silicon.md) for build and serving instructions.
+Native Metal 4 / Metal 3 backend (`NemoChonkMetal`) supporting both:
+1. **GGUF across all 24 `.qsc` formats (including `MXFP4`, `16–512 GiB` UMA):** Full-resident zero-copy `.qsc` + optional `mtp-*.gguf` depth-3 speculative decoding on **`>= 48 GiB`** Macs, and automatic zero-swapout **Shortcut-MoE NVMe expert streaming** (`.moe.qsc` trunk + `DirectGgufPool` `F_NOCACHE` `pread` + `.moe.prof` + demand-paged `token_embd.weight`) on **`16–36 GiB`** Macs. Because Shortcut-MoE reads `x_shortcut` (`hc_moe_read` + `ffn_pre_exp_norm`) directly from pre-mixer streams, `NemoChonkMetal` runs the exact 512-expert router at block start and overlaps `[Ready Cache-Hit Experts + GDP/DSA Mixer + Shared Expert]` on the GPU with async NVMe DMA of missed experts (`StreamRecordedM1` Metal 4 command segments).
+2. **Native Mistral Consolidated Safetensors (`>= 96 GiB` UMA):** Reads Mistral's 7 consolidated files directly (no conversion step), using MXFP4 routed experts, MXFP8 dense projections, `fp8_ds_mla` sparse KV cache, built-in depth-3 MTP speculative decoding, strip-mined prefill (`chunk=512`), and Metal 4 `RecordedCmd` replay. See the [Apple Silicon recipe](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-apple-silicon.md) for build and serving instructions.
 
-Measured directly on **Apple M4 Max (128 GiB UMA, macOS 27.2)**, `--chunk 512`, `recorded=true`, `kv=fp8_ds_mla`, `w=mxfp4+mxfp8`:
+Measured directly on **10-core Apple M4 (16.0 GiB UMA, `11.84 GiB` Metal working set, macOS 26.6.2, Metal 4)** via Shortcut-MoE NVMe expert streaming (`--ctx 8192 --chunk 512`, `kv=fp8_ds_mla`, `0` OS swapouts):
+
+| Checkpoint (`95.2B` total / `6.7B` active) | Disk (`.gguf` + `.moe.qsc`) | Pinned Trunk + Wired Pool | Warm Load | `PP128` / `PP512` | Warm `TG64` / `TG128` (`perf_nemochonk`) | HTTP `serve` SSE | Swapouts |
+|---|---|---|---|---:|---:|---:|---:|
+| **`26.8G-DMix-IQ2_XXS.gguf`** (`KL 0.127`) | `24.92` + `2.78 GiB` | `2.78 GiB` + `6.78 GiB` (`4,444` slots = `31.0%`) | **`4.07 s`** | `46.6` / **`105.5 tok/s`** | **`13.5`** (`90.7%` hit) / **`11.4 tok/s`** (`84.4%` hit) | `8.0–9.8+ tok/s` | **`0`** |
+| **`30.7G-DMix-Q2_K.gguf`** *(48 GB Mac tier, `KL 0.0924`)* | `28.21` + `3.35 GiB` | `3.35 GiB` + `6.21 GiB` (`3,617` slots = `25.2%`) | **`3.67 s`** | `35.5` / **`88.0 tok/s`** | **`11.7`** / **`10.5 tok/s`** (`81.4%` hit) | `6.2–8.5 tok/s` | **`0`** |
+
+Measured directly on **Apple M4 Max (128 GiB UMA, macOS 27.2)** on native consolidated safetensors, `--chunk 512`, `recorded=true`, `kv=fp8_ds_mla`, `w=mxfp4+mxfp8`:
 
 | Benchmark | Result | Notes |
 |---|---:|---|
@@ -1564,7 +1573,7 @@ See [`docs/superpowers/specs/2026-12-22-amd-strix-linux-moe-streaming.md`](./sup
 
 ### MoE NVMe expert streaming on 16 GiB Apple Silicon
 
-`qwen4exp` and `qwen35moe` checkpoints can stream routed experts from NVMe instead of keeping the whole model resident. The default `--moe-stream auto` builds or opens `<model>.moe.qsc` when the full model exceeds the Metal working set but the pinned trunk + KV/state + at least 1/16 of routed experts fit; when the full model fits, it keeps the normal resident `.qsc` path. Use `--moe-stream on|off` to force it, `--moe-cache-mb <MiB>` to override the wired slot-pool budget (setting it also forces streaming under `auto`), `--moe-cache-bias <FLOAT>` for the optional tail-rank (ranks 5–8) residency tie-breaker (`0` by default and lossless), and `--moe-profile <PATH>` / `--no-moe-profile` for `<model>.moe.prof` routing telemetry. `probe` reports `streaming_moe` and `info` prints the streaming fit. Active servers emit `x-lunatic-moe-hit-rate` and `x-lunatic-moe-read-mib` response headers. The first load builds `.moe.qsc`; keep it.
+`qwen4exp`, `qwen35moe`, and `nemochonk` (Mistral 5 Nano 95B) checkpoints can stream routed experts from NVMe instead of keeping the whole model resident. The default `--moe-stream auto` builds or opens `<model>.moe.qsc` when the full model exceeds the Metal working set but the pinned trunk + KV/state + at least 1/16 of routed experts fit; when the full model fits, it keeps the normal resident `.qsc` path. Use `--moe-stream on|off` to force it, `--moe-cache-mb <MiB>` to override the wired slot-pool budget (setting it also forces streaming under `auto`), `--moe-cache-bias <FLOAT>` for the optional tail-rank (ranks 5–8) residency tie-breaker (`0` by default and lossless), and `--moe-profile <PATH>` / `--no-moe-profile` for `<model>.moe.prof` routing telemetry. `probe` reports `streaming_moe` and `info` prints the streaming fit. Active servers emit `x-lunatic-moe-hit-rate` and `x-lunatic-moe-read-mib` response headers. The first load builds `.moe.qsc`; keep it.
 
 Measured on a **10-core Apple M4 (16.0 GiB UMA, 11.84 GiB Metal 4 working set, macOS 26, Metal 4)** with `Qwen3.6-35B-A3B-GGUF` (`--ctx 4096 --slots 1`, warm `.moe.prof`, greedy `temperature: 0`, `reasoning_effort: none`, no `mmproj`). The same streaming path is used by `Qwen4` (`qwen4exp`):
 
@@ -1577,7 +1586,7 @@ Measured on a **10-core Apple M4 (16.0 GiB UMA, 11.84 GiB Metal 4 working set, m
 | `UD-Q4_K_M` (`20.61 GiB`) | Streamed lossless | `16.9 tok/s` | `16.1 tok/s` | `12.4 tok/s` | — | 77.7% | `0` |
 | `UD-Q4_K_M` (`20.61 GiB`) | `--moe-cache-bias 0.40` | **`20.4 tok/s`** | **`19.6 tok/s`** | **`16.5 tok/s`** | — | 85.9% | `0` |
 
-On a 16 GiB Apple M4, streaming keeps `20.61 GiB` `Q4_K_M` at zero swapouts (`16.1–16.9 tok/s` lossless, `19.2–20.4 tok/s` with `--moe-cache-bias 0.40`). Non-zero `--moe-cache-bias` is an opt-in routing tie-breaker for tail ranks; leave it at `0` when exact greedy output is required. For a larger Qwen4 file, use `info` first: the pinned trunk + KV/state must fit the GPU working set.
+On a 16 GiB Apple M4, streaming keeps `20.61 GiB` `Qwen3.6-35B-A3B` `Q4_K_M` at zero swapouts (`16.1–16.9 tok/s` lossless, `19.2–20.4 tok/s` with `--moe-cache-bias 0.40`), and streams **`95.2B` `NemoChonk-Nano-95B-A7B-Preview`** (`24.9 GiB` `DMix-IQ2_XXS` at **`11.4–13.5 tok/s`** warm `TG128`/`TG64` and `28.2 GiB` `30.7G-DMix-Q2_K` at **`10.5–11.7 tok/s`**, `10.10 GiB` total Metal alloc, **`0` swapouts**) by keeping `token_embd.weight` demand-paged on host and overlapping Shortcut-MoE GDP/DSA mixer execution with `F_NOCACHE` NVMe expert DMA. Non-zero `--moe-cache-bias` is an opt-in routing tie-breaker for tail ranks; leave it at `0` when exact greedy output is required. For a larger file, use `info` first: the pinned trunk + KV/state must fit the GPU working set.
 
 ### Qwen4-35B-A3B on Apple M2 Ultra (60-core GPU, 192 GB UMA) — measured on `0.5.10`
 

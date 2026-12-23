@@ -617,8 +617,32 @@ fn main() -> Result<()> {
                             let deferred = deferred && !cuda::runtime::has_cuda_gpu();
                             let ws = gpu.as_ref().map_or(0, |d| d.device_local_heap_bytes());
                             let sl = flag("--slots", 1);
-                            matches!(arch, "qwen4exp" | "qwen35moe") && tp == 1
-                                && (deferred || model::moe_stream::should_stream_moe_gguf(&g, ws, ctx * sl * 16_384))
+                            let kv_est = if arch == "nemochonk" {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    model::nemochonk_config::NemoChonkConfig::from_gguf(&g)
+                                        .map(|c| {
+                                            model::nemochonk::estimate_gguf_non_weight_reserve(
+                                                &c,
+                                                ctx as usize,
+                                                chunk.unwrap_or(512),
+                                                !kv_bf16,
+                                                true,
+                                            )
+                                        })
+                                        .unwrap_or(ctx * sl * 5_940)
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    ctx * sl * 5_940
+                                }
+                            } else {
+                                ctx * sl * 16_384
+                            };
+                            (matches!(arch, "qwen4exp" | "qwen35moe")
+                                || (cfg!(target_os = "macos") && arch == "nemochonk"))
+                                && tp == 1
+                                && (deferred || model::moe_stream::should_stream_moe_gguf(&g, ws, kv_est))
                         };
                         #[cfg(not(feature = "vulkan"))]
                         let skip_v1_for_moe_stream = false;

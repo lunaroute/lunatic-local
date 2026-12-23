@@ -457,6 +457,17 @@ inline void decode_w8_sub(
         w2 = half2(fma(float(u1.x), d, mv), fma(float(u1.y), d, mv));
         w3 = half2(fma(float(u1.z), d, mv), fma(float(u1.w), d, mv));
     }
+#elif SPEC_0 == 25u
+    // 25=MXFP4 (32-elem blocks: 1B E8M0 scale + 16B E2M1 nibbles)
+    uint b32 = row * n_blk32 + blk32;
+    uint ex = p8(params, b32);
+    float d = as_type<float>((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
+    uint sh = (sub >> 1u) * 4u;
+    uint2 qw = (*reinterpret_cast<device const uint2*>(codes + b32 * 4u + (sub & 1u) * 2u) >> sh) & 0x0F0F0F0Fu;
+    w0 = half2(float2(e2m1_f(qw.x & 15u),          e2m1_f((qw.x >>  8u) & 15u)) * d);
+    w1 = half2(float2(e2m1_f((qw.x >> 16u) & 15u), e2m1_f((qw.x >> 24u) & 15u)) * d);
+    w2 = half2(float2(e2m1_f(qw.y & 15u),          e2m1_f((qw.y >>  8u) & 15u)) * d);
+    w3 = half2(float2(e2m1_f((qw.y >> 16u) & 15u), e2m1_f((qw.y >> 24u) & 15u)) * d);
 #else
     uint off = row * K + k0 + sub * 8u;
     w0 = half2(as_type<float>(codes[off + 0u]), as_type<float>(codes[off + 1u]));

@@ -200,6 +200,8 @@ const ALL_HW_PLUS_CPU: &[&str] = &[
 
 const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
+const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
+
 const DIAR_HW: &[&str] = &["apple-silicon", "intel-arc", "nvidia-blackwell"];
 
 const CUDA_HW: &[&str] = &[
@@ -1166,15 +1168,57 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.06,
         supports_vision: false,
         supports_tp: false,
-        features: "Mistral 5 Nano consolidated MXFP4 ShortcutMoE + GDP + DSA + depth-3 MTP + 1M ctx",
-        quants: &[QuantEntry {
-            name: "MXFP4+MXFP8",
-            weights_gib: 51.9,
-            recommended: true,
-            min_tp: 1,
-            hardware_ids: BLACKWELL_AND_APPLE_HW,
-            notes: "native Mistral consolidated-*.safetensors + depth-3 MTP on 96+ GB Apple Silicon (Metal 4), 96 GB RTX PRO 6000, and 128 GB DGX Spark",
-        }],
+        features: "Mistral 5 Nano consolidated MXFP4 & GGUF ShortcutMoE + GDP + DSA + depth-3 MTP + NVMe expert streaming + 1M ctx",
+        quants: &[
+            QuantEntry {
+                name: "DMix-IQ2_XXS",
+                weights_gib: 24.9,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "GGUF (~2.8 GiB pinned Q5_K/Q6_K/Q8_0 trunk + ~21.7 GiB IQ2 routed experts); streams on 16–32 GiB Apple Silicon and runs 100%-resident on 36+ GiB Macs",
+            },
+            QuantEntry {
+                name: "DMix-Q2_K",
+                weights_gib: 28.2,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "48 GB Mac / 32 GB GPU GGUF (KL 0.0924; ~3.35 GiB pinned trunk + ~24.4 GiB Q2_K/IQ2 routed experts); streams on 16–36 GiB Apple Silicon and runs 100%-resident on 48+ GiB Macs",
+            },
+            QuantEntry {
+                name: "UD-Q2_K_XL",
+                weights_gib: 35.7,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "GGUF (~3.2 GiB pinned trunk + ~32.0 GiB routed experts); streams on 24–36 GiB Apple Silicon and runs 100%-resident on 48+ GiB Macs",
+            },
+            QuantEntry {
+                name: "UD-IQ3_XXS",
+                weights_gib: 38.5,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "GGUF (~3.3 GiB pinned trunk + ~34.7 GiB IQ3/MXFP4 routed experts); streams on 24–48 GiB Apple Silicon and runs 100%-resident on 64+ GiB Macs",
+            },
+            QuantEntry {
+                name: "MXFP4_MOE",
+                weights_gib: 49.7,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "GGUF (~4.3 GiB Q8_0 trunk + lossless native MXFP4 routed experts); streams on 32–64 GiB Apple Silicon and runs 100%-resident on 96+ GiB Macs",
+            },
+            QuantEntry {
+                name: "MXFP4+MXFP8",
+                weights_gib: 51.9,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: BLACKWELL_AND_APPLE_HW,
+                notes: "native Mistral consolidated-*.safetensors + depth-3 MTP on 96+ GB Apple Silicon (Metal 4), 96 GB RTX PRO 6000, and 128 GB DGX Spark",
+            },
+        ],
     },
     // ── ASR ─────────────────────────────────────────────────────────────────
     ModelSpec {

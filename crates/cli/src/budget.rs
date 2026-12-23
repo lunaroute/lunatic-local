@@ -66,6 +66,9 @@ impl Hparams {
         } else if arch == "muse-glimmer" {
             let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(g)?;
             (cfg.n_global_layers() as u32, 0)
+        } else if arch == "nemochonk" {
+            let cfg = model::nemochonk_config::NemoChonkConfig::from_gguf(g)?;
+            (cfg.num_dsa_blocks() as u32, cfg.num_gdp_blocks() as u32)
         } else {
             let full = g
                 .tensors
@@ -242,6 +245,41 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
             kv_gib: 0.0,
             state_gib: 0.0,
             fixed_gib: DRIVER_GIB,
+            total_gib,
+            limit_gib,
+            warn: total_gib > limit_gib * MARGIN,
+        });
+    }
+    if arch == "nemochonk" {
+        anyhow::ensure!(tp == 1, "NemoChonk GGUF currently runs single-GPU (TP=1), got --tp {tp}");
+        anyhow::ensure!(slots == 1, "NemoChonk GGUF supports only 1 slot (got --slots {slots})");
+        let cfg = model::nemochonk_config::NemoChonkConfig::from_gguf(g)?;
+        let gpu_weights: u64 = g
+            .tensors
+            .iter()
+            .filter(|t| t.name != "token_embd.weight")
+            .map(|t| t.nbytes)
+            .sum();
+        let kv_row = if cfg.dsa_fp8_kv_cache {
+            (2 * cfg.head_dim + 16) as u64
+        } else {
+            (2 * cfg.head_dim * 2) as u64
+        };
+        let idx_row = (cfg.dsa_head_dim + 4) as u64;
+        let kv_bytes = (cfg.num_dsa_blocks() as u64) * (ctx as u64) * (kv_row + idx_row);
+        let gdp_one = (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4
+            + cfg.gdp_conv_dim() * (cfg.gdp_conv_kernel - 1) * 2) as u64;
+        let state_bytes = (cfg.num_gdp_blocks() as u64) * gdp_one;
+        let weights_gib = (gpu_weights as f64) / GIB;
+        let kv_gib = (kv_bytes as f64) / GIB;
+        let state_gib = (state_bytes as f64) / GIB;
+        let fixed_gib = 0.55;
+        let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
+        return Ok(Budget {
+            weights_gib,
+            kv_gib,
+            state_gib,
+            fixed_gib,
             total_gib,
             limit_gib,
             warn: total_gib > limit_gib * MARGIN,
@@ -524,14 +562,14 @@ pub struct MoeStreamingBudget {
     pub fits_via_streaming: bool,
 }
 
-/// Evaluate whether an oversized MoE GGUF (`qwen4exp`, `qwen35moe`) can run via NVMe expert streaming
+/// Evaluate whether an oversized MoE GGUF (`qwen4exp`, `qwen35moe`, `nemochonk`) can run via NVMe expert streaming
 /// on Metal / UMA Vulkan (`pinned_trunk + kv + state + fixed + min_slot_pool <= limit_gib * 0.95`).
 pub fn moe_streaming_budget(g: &Gguf, b: &Budget, is_cuda: bool) -> Option<MoeStreamingBudget> {
     if is_cuda {
         return None;
     }
     let arch = g.meta.get_str("general.architecture").unwrap_or("");
-    if !matches!(arch, "qwen4exp" | "qwen35moe") {
+    if !matches!(arch, "qwen4exp" | "qwen35moe" | "nemochonk") {
         return None;
     }
     const GIB: f64 = 1_073_741_824.0;
@@ -541,7 +579,7 @@ pub fn moe_streaming_budget(g: &Gguf, b: &Budget, is_cuda: bool) -> Option<MoeSt
         if t.name == "token_embd.weight" || (arch == "qwen4exp" && t.name.starts_with("per_layer_token_embd.")) {
             continue;
         }
-        let is_routed = t.dims.len() == 3
+        let is_routed = (t.dims.len() == 3 || (t.dims.len() == 4 && t.dims[3] == 1))
             && t.name.starts_with("blk.")
             && (t.name.ends_with(".ffn_gate_exps.weight")
                 || t.name.ends_with(".ffn_up_exps.weight")

@@ -93,6 +93,12 @@ inline float4 unpack_iq1_s8x4(uint gword, float dv) {
     char4 b = as_type<char4>(gword);
     return float4(float(b.x) + dv, float(b.y) + dv, float(b.z) + dv, float(b.w) + dv);
 }
+inline float mxfp4_k(uint nib) {
+    uint mag = nib & 7u;
+    uint e = mag >> 1u;
+    int iv = (e == 0u) ? int(mag) : ((2 + int(mag & 1u)) << (e - 1u));
+    return float(((nib & 8u) != 0u) ? -iv : iv);
+}
 
 template <uint MAX_M>
 inline void accum_sub16_f4(
@@ -2023,6 +2029,27 @@ kernel void main0(
                 acc_m[k] = fma(asc[so[k] + blk], (p.x + p.y) + (p.z + p.w), acc_m[k]);
             }
         }
+    }
+#elif SPEC_0 == 22u
+    // FMT == 22u: MXFP4 (32 elems = 4 u32 words codes + 1B E8M0 scale per blk)
+    uint cbase = total_row * pc.n_blocks * 4u, pbase = total_row * pc.n_blocks;
+    for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
+        uint ex = p8(params, pbase + blk);
+        float d = as_type<float>((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
+        float dm[M];
+        #pragma unroll
+        for (uint k = 0u; k < M; ++k) dm[k] = 0.0f;
+        uint cb = cbase + blk * 4u;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint vui = codes[cb + j], vhi = vui >> 4u;
+            float4 wl = float4(mxfp4_k(vui & 15u), mxfp4_k((vui >> 8u) & 15u), mxfp4_k((vui >> 16u) & 15u), mxfp4_k((vui >> 24u) & 15u));
+            float4 wh = float4(mxfp4_k(vhi & 15u), mxfp4_k((vhi >> 8u) & 15u), mxfp4_k((vhi >> 16u) & 15u), mxfp4_k((vhi >> 24u) & 15u));
+            for (uint k = 0u; k < cnt; ++k) {
+                float4 p = fma(wh, float4(as_type<char4>(act[ao[k] + blk * 8u + 4u + j])), wl * float4(as_type<char4>(act[ao[k] + blk * 8u + j])));
+                dm[k] += (p.x + p.y) + (p.z + p.w);
+            }
+        }
+        for (uint k = 0u; k < cnt; ++k) acc_m[k] += asc[so[k] + blk] * d * dm[k];
     }
 #else
     // FMT == 21u: F32 (32 elems = 32 u32 words per blk, 0B params)

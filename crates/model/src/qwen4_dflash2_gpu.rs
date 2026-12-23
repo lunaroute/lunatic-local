@@ -221,31 +221,7 @@ fn dequant_gguf_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
 }
 
 fn mm_fmt_df2(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Q8 => Q4_MM_Q8,
-        Canonical::Q4K => Q4_MM_Q4K,
-        Canonical::Q5K => Q4_MM_Q5K,
-        Canonical::Q6K => Q4_MM_Q6K,
-        Canonical::Bf16 => Q4_MM_BF16,
-        Canonical::F16 => Q4_MM_F16,
-        Canonical::F32 => Q4_MM_F32,
-        Canonical::Nvfp4 => Q4_MM_NVFP4,
-        Canonical::Iq4Xs => Q4_MM_IQ4XS,
-        Canonical::Iq2S => Q4_MM_IQ2S,
-        Canonical::Iq3Xxs => Q4_MM_IQ3XXS,
-        Canonical::Iq3S => Q4_MM_IQ3S,
-        Canonical::Q2K => Q4_MM_Q2K,
-        Canonical::Q3K => Q4_MM_Q3K,
-        Canonical::Iq2Xs => Q4_MM_IQ2XS,
-        Canonical::Iq2Xxs => Q4_MM_IQ2XXS,
-        Canonical::Iq1S => Q4_MM_IQ1S,
-        Canonical::Iq1M => Q4_MM_IQ1M,
-        Canonical::Q4_0 => Q4_MM_Q4_0,
-        Canonical::Q4_1 => Q4_MM_Q4_1,
-        Canonical::Q5_0 => Q4_MM_Q5_0,
-        Canonical::Q5_1 => Q4_MM_Q5_1,
-        Canonical::Iq4Nl => Q4_MM_IQ4NL,
-    })
+    Ok(kernels::qwen4::canonical_mm_fmt(c))
 }
 
 #[derive(Clone, Copy)]

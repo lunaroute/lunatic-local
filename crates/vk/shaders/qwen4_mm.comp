@@ -494,6 +494,19 @@ void load_w_tile(uint r_base, uint k0, uint total_rows) {
                 sh_a[dst + 2u] = f16vec2(vec2(f4, f5) * d + mv);
                 sh_a[dst + 3u] = f16vec2(vec2(f6, f7) * d + mv);
             }
+        } else if (FMT == 25u) {
+            // 25=MXFP4 (32-elem blocks: 1B E8M0 scale + 16B E2M1 nibbles)
+            uint b32 = row * n_blk32 + blk32;
+            uint ex = p8(b32);
+            float d = uintBitsToFloat((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
+            uint sh = (sub >> 1u) * 4u;
+            uint co = b32 * 4u + (sub & 1u) * 2u;
+            uint w0 = (c.codes[co]      >> sh) & 0x0F0F0F0Fu;
+            uint w1 = (c.codes[co + 1u] >> sh) & 0x0F0F0F0Fu;
+            sh_a[dst + 0u] = f16vec2(vec2(e2m1_f(w0 & 15u),          e2m1_f((w0 >>  8u) & 15u)) * d);
+            sh_a[dst + 1u] = f16vec2(vec2(e2m1_f((w0 >> 16u) & 15u), e2m1_f((w0 >> 24u) & 15u)) * d);
+            sh_a[dst + 2u] = f16vec2(vec2(e2m1_f(w1 & 15u),          e2m1_f((w1 >>  8u) & 15u)) * d);
+            sh_a[dst + 3u] = f16vec2(vec2(e2m1_f((w1 >> 16u) & 15u), e2m1_f((w1 >> 24u) & 15u)) * d);
         } else {
             uint off = row * pc.K + k0 + sub * 8u;
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {

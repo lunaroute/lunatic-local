@@ -87,11 +87,11 @@ fn regions_never_overlap_and_cover_every_source_byte() {
 fn unknown_tensor_type_names_the_tensor_and_type() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("bad.gguf");
-    make_gguf(&p, &[("blk.0.ffn_up.weight", &[256, 256], 39, bytes(7, 256))]);
+    make_gguf(&p, &[("blk.0.ffn_up.weight", &[256, 256], 9, bytes(7, 256))]);
     let g = gguf::Gguf::open(&p).unwrap();
     let err = sidecar::build(&g, &tmp.path().join("s.qsc"), 4096)
         .unwrap_err()
         .to_string();
     assert!(err.contains("blk.0.ffn_up"), "must name the tensor: {err}");
-    assert!(err.contains("39"), "must name the type: {err}");
+    assert!(err.contains("9"), "must name the type: {err}");
 }

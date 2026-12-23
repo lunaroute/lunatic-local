@@ -87,6 +87,18 @@ pub fn pack_f32_to_q8_0_row(row: &[f32], dst: &mut [u8]) {
     }
 }
 
+#[inline]
+pub fn ue8m0_to_fp32_half(x: u8) -> f32 {
+    // Bit-identical to llama.cpp `ggml_e8m0_to_fp32_half(x)` (folds the *0.5
+    // compensating for doubled `KVALUES_MXFP4`).
+    let bits = if x < 2 {
+        0x0020_0000u32 << x
+    } else {
+        ((x - 1) as u32) << 23
+    };
+    f32::from_bits(bits)
+}
+
 pub fn dequant_block(c: Canonical, src: &[u8], y: &mut [f32]) {
     use Canonical::*;
     match c {
@@ -112,6 +124,15 @@ pub fn dequant_block(c: Canonical, src: &[u8], y: &mut [f32]) {
                 let x1 = ((src[2 + j] >> 4) as i32) - 8;
                 y[j] = x0 as f32 * d;
                 y[j + 16] = x1 as f32 * d;
+            }
+        }
+        Mxfp4 => {
+            let d = ue8m0_to_fp32_half(src[0]);
+            for j in 0..16 {
+                let x0 = KVALUES_MXFP4[(src[1 + j] & 0x0F) as usize] as f32;
+                let x1 = KVALUES_MXFP4[(src[1 + j] >> 4) as usize] as f32;
+                y[j] = x0 * d;
+                y[j + 16] = x1 * d;
             }
         }
         Q4_1 => {

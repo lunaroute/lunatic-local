@@ -619,8 +619,14 @@ fn main() -> Result<()> {
     let warmup: usize = parse_arg(&args, "--warmup").unwrap_or(1);
     let prompt_str: Option<String> = parse_arg(&args, "--prompt");
 
-    let tok = tokenizer::Tokenizer::from_hf_dir(Path::new(&model_dir))
-        .with_context(|| format!("load Tekken tokenizer from {}", model_dir.display()))?;
+    let tok = if model_dir.is_dir() {
+        tokenizer::Tokenizer::from_hf_dir(Path::new(&model_dir))
+            .with_context(|| format!("load Tekken tokenizer from {}", model_dir.display()))?
+    } else {
+        let g = gguf::Gguf::open(&model_dir)?;
+        tokenizer::Tokenizer::from_gguf(&g)
+            .with_context(|| format!("load Tekken GGUF tokenizer from {}", model_dir.display()))?
+    };
 
     let max_agentic = agentic_lens.iter().copied().max().unwrap_or(0);
     let max_mc = maxctx_lens.iter().copied().max().unwrap_or(0);
@@ -883,6 +889,17 @@ fn main() -> Result<()> {
         sha256_tokens(&last_toks),
         text_preview.chars().take(180).collect::<String>()
     );
+    if let Some(ms_st) = runner.moe_stream_stats() {
+        println!(
+            "MOE-STREAM: hits={} misses={} hit_rate={:.1}% read={:.1} MiB slots={}/{}",
+            ms_st.hits,
+            ms_st.misses,
+            ms_st.hit_rate() * 100.0,
+            ms_st.bytes_read as f64 / (1u64 << 20) as f64,
+            ms_st.resident_slots,
+            ms_st.total_slots
+        );
+    }
 
     if verify_parity && !no_draft && temp <= 0.0 {
         ensure!(

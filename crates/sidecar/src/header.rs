@@ -320,11 +320,11 @@ impl SidecarHeader {
     }
 }
 
-const CANONICALS: [Canonical; 23] = {
+const CANONICALS: [Canonical; 24] = {
     use Canonical::*;
     [
         F32, F16, Q8, Q2K, Q3K, Q4K, Q5K, Q6K, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq4Nl, Iq4Xs,
-        Bf16, Q5_0, Nvfp4, Q4_0, Q4_1, Q5_1, Iq1S, Iq1M,
+        Bf16, Q5_0, Nvfp4, Q4_0, Q4_1, Q5_1, Iq1S, Iq1M, Mxfp4,
     ]
 };
 

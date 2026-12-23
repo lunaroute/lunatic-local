@@ -1048,6 +1048,12 @@ fn synth_raw_ggml(canon: quant::Canonical, rows: usize, k: usize, seed: u64) -> 
                     raw[off + 48 + si * 2..off + 50 + si * 2].copy_from_slice(&w.to_le_bytes());
                 }
             }
+            Mxfp4 => {
+                raw[off] = 120u8 + (idx as u8 & 0x07u8);
+                for j in 1..bb {
+                    raw[off + j] = next_b();
+                }
+            }
             Nvfp4 => unreachable!(),
         }
     }
@@ -1304,7 +1310,7 @@ fn qwen4_3shard_split_and_exotic_quants_end_to_end_parity() -> Result<()> {
             F32 => 0, F16 => 1, Q4_0 => 2, Q4_1 => 3, Q5_0 => 6, Q5_1 => 7, Q8 => 8,
             Q2K => 10, Q3K => 11, Q4K => 12, Q5K => 13, Q6K => 14,
             Iq2Xxs => 16, Iq2Xs => 17, Iq3Xxs => 18, Iq1S => 19, Iq4Nl => 20,
-            Iq3S => 21, Iq2S => 22, Iq4Xs => 23, Iq1M => 29, Bf16 => 30, Nvfp4 => 40,
+            Iq3S => 21, Iq2S => 22, Iq4Xs => 23, Iq1M => 29, Bf16 => 30, Mxfp4 => 39, Nvfp4 => 40,
         }
     }
     fn mk_t(seed: &mut u64, name: String, dims: Vec<u64>, canon: quant::Canonical) -> TensorDef {
@@ -2457,7 +2463,7 @@ fn swift_qwen4_gsq_rco_standalone_engram_strata_mtp_burst_and_sparse_qsa_parity(
             F32 => 0, F16 => 1, Q4_0 => 2, Q4_1 => 3, Q5_0 => 6, Q5_1 => 7, Q8 => 8,
             Q2K => 10, Q3K => 11, Q4K => 12, Q5K => 13, Q6K => 14,
             Iq2Xxs => 16, Iq2Xs => 17, Iq3Xxs => 18, Iq1S => 19, Iq4Nl => 20,
-            Iq3S => 21, Iq2S => 22, Iq4Xs => 23, Iq1M => 29, Bf16 => 30, Nvfp4 => 40,
+            Iq3S => 21, Iq2S => 22, Iq4Xs => 23, Iq1M => 29, Bf16 => 30, Mxfp4 => 39, Nvfp4 => 40,
         }
     }
     fn mk_t(seed: &mut u64, name: String, dims: Vec<u64>, canon: quant::Canonical) -> TensorDef {
@@ -2913,7 +2919,7 @@ fn bench_swift_qwen4_35b_gsq_rco_iq3s_on_m4() -> Result<()> {
             F32 => 0, F16 => 1, Q4_0 => 2, Q4_1 => 3, Q5_0 => 6, Q5_1 => 7, Q8 => 8,
             Q2K => 10, Q3K => 11, Q4K => 12, Q5K => 13, Q6K => 14,
             Iq2Xxs => 16, Iq2Xs => 17, Iq3Xxs => 18, Iq1S => 19, Iq4Nl => 20,
-            Iq3S => 21, Iq2S => 22, Iq4Xs => 23, Iq1M => 29, Bf16 => 30, Nvfp4 => 40,
+            Iq3S => 21, Iq2S => 22, Iq4Xs => 23, Iq1M => 29, Bf16 => 30, Mxfp4 => 39, Nvfp4 => 40,
         }
     }
     // Fast tiled block replicator for multi-hundred-MB 256-expert synthetic tensors (< 0.4 s build!).

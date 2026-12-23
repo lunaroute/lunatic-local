@@ -1812,7 +1812,6 @@ impl Engine {
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(1);
-            let kv_est = (ctx as u64).saturating_mul(slots_est).saturating_mul(16_384);
             let arch_peek = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             #[cfg(target_os = "linux")]
             let plan = plan_vulkan_moe(&g, &gpu, ctx, slots_est as usize, requested_draft.unwrap_or(usize::MAX), draft_path, mmproj_path, no_mmproj, true, None)?;
@@ -1822,7 +1821,28 @@ impl Engine {
             let planned_sc = plan.as_ref().map(|p| model::moe_stream::linux::open_planned_sidecar(&g, p)).transpose()?;
             #[cfg(not(target_os = "linux"))]
             let planned_sc: Option<sidecar::Sidecar> = None;
-            let want_moe_stream = planned_sc.is_none() && matches!(arch_peek, "qwen4exp" | "qwen35moe")
+            let kv_est = if arch_peek == "nemochonk" {
+                #[cfg(target_os = "macos")]
+                {
+                    let cfg_nc = model::nemochonk_config::NemoChonkConfig::from_gguf(&g)?;
+                    model::nemochonk::estimate_gguf_non_weight_reserve(
+                        &cfg_nc,
+                        ctx as usize,
+                        chunk.unwrap_or(512),
+                        !kv_bf16,
+                        true,
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    (ctx as u64).saturating_mul(slots_est).saturating_mul(5_940)
+                }
+            } else {
+                (ctx as u64).saturating_mul(slots_est).saturating_mul(16_384)
+            };
+            let want_moe_stream = planned_sc.is_none()
+                && (matches!(arch_peek, "qwen4exp" | "qwen35moe")
+                    || (cfg!(target_os = "macos") && arch_peek == "nemochonk"))
                 && model::moe_stream::should_stream_moe_gguf(
                     &g,
                     gpu.device_local_heap_bytes(),
@@ -1982,6 +2002,47 @@ impl Engine {
                     }
                 }
                 (ModelGraph::NemotronH(Box::new(nh), use_mtp), stops)
+            } else if arch == "nemochonk" {
+                #[cfg(target_os = "macos")]
+                {
+                    anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "NemoChonk Metal is single-GPU text only");
+                    if let Ok(raw) = std::env::var("LUNATIC_SLOTS") {
+                        if let Ok(n) = raw.parse::<usize>() {
+                            anyhow::ensure!(n <= 1, "NemoChonk Metal supports only 1 slot (got LUNATIC_SLOTS={n})");
+                        }
+                    }
+                    let eff_chunk = chunk.unwrap_or(512);
+                    let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
+                    if bf16 {
+                        opts.fp8_weights = false;
+                    }
+                    if kv_bf16 {
+                        opts.kv_fp8 = false;
+                    }
+                    if n_draft == 0 {
+                        opts.load_mtp = false;
+                    }
+                    let engine_gpu = vk::Gpu::new()?;
+                    let mut engine = model::nemochonk::NemoChonkMetal::open_gguf_with_sidecar(
+                        engine_gpu,
+                        &g,
+                        &sc,
+                        draft_path,
+                        ctx as usize,
+                        eff_chunk,
+                        opts,
+                    )?;
+                    if n_draft == usize::MAX {
+                        engine.set_mtp_depth(None);
+                    } else if n_draft > 0 {
+                        engine.set_mtp_depth(Some(n_draft.min(3)));
+                    }
+                    (ModelGraph::NemoChonk(Box::new(engine)), Vec::new())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    bail!("NemoChonk GGUF is currently supported on Apple Silicon Metal");
+                }
             } else if arch == "flint" {
                 let cfg = model::flint::FlintConfig::from_gguf(&g)?;
                 let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -2412,6 +2473,8 @@ impl Engine {
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen4(q4, _) => q4.moe_stream_stats(),
                 ModelGraph::Qwen35(q35, _) => q35.moe_stream_stats(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.moe_stream_stats(),
                 _ => None,
             },
             #[cfg(feature = "cuda")]
@@ -2430,6 +2493,8 @@ impl Engine {
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen4(q4, _) => q4.flush_moe_profile(),
                 ModelGraph::Qwen35(q35, _) => q35.flush_moe_profile(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.flush_moe_profile(),
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]
@@ -3050,7 +3115,7 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
                 #[cfg(target_os = "macos")]
-                ModelGraph::NemoChonk(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
+                ModelGraph::NemoChonk(nc) => nc.last_prefix_report(prompt_tokens),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.last_prefix_report(prompt_tokens),
@@ -3082,7 +3147,7 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.reusable_prefix_len(ids),
                 #[cfg(target_os = "macos")]
-                ModelGraph::NemoChonk(_) => 0,
+                ModelGraph::NemoChonk(nc) => nc.reusable_prefix_len(ids),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.reusable_prefix_len(ids),
@@ -3285,8 +3350,10 @@ impl Engine {
                                 )
                             });
                             let sref = nsc.as_ref().map(|(c, seed)| (c, *seed));
+                            publish_cached_out(cached_out, nc.reusable_prefix_len(ids));
                             let st = nc.chat_stream_with_prediction(ids, max_new, sref, prediction_tokens, &mut s)?;
                             cached = st.cached_tokens;
+                            publish_cached_out(cached_out, cached);
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);

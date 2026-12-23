@@ -500,6 +500,18 @@ inline void load_w32(
             sh_a[dst + 2u] = as_type<half2>(wu.z);
             sh_a[dst + 3u] = as_type<half2>(wu.w);
         }
+#elif SPEC_1 == 23u
+        // FMT == 23 (MXFP4): 8 x 32-elem blocks per 256 (1B E8M0 scale + 16B E2M1 nibbles).
+        uint blk32 = (total_row * n_blk256 + b256) * 8u + ib;
+        uint ex = pr8_moe(params, blk32);
+        float d = as_type<float>((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
+        uint sh = (j4 >> 1u) * 4u;
+        uint2 qw = (*reinterpret_cast<device const uint2*>(codes + blk32 * 4u + (j4 & 1u) * 2u) >> sh) & 0x0F0F0F0Fu;
+        uint dst = dst_row + j4 * 4u;
+        sh_a[dst + 0u] = half2(float2(e2m1_f(qw.x & 15u),          e2m1_f((qw.x >>  8u) & 15u)) * d);
+        sh_a[dst + 1u] = half2(float2(e2m1_f((qw.x >> 16u) & 15u), e2m1_f((qw.x >> 24u) & 15u)) * d);
+        sh_a[dst + 2u] = half2(float2(e2m1_f(qw.y & 15u),          e2m1_f((qw.y >>  8u) & 15u)) * d);
+        sh_a[dst + 3u] = half2(float2(e2m1_f((qw.y >> 16u) & 15u), e2m1_f((qw.y >> 24u) & 15u)) * d);
 #else
         // FMT == 22 (F32): 256 elems = 256 u32 words per b256; ib*32 + j4*8 u32 words (8 floats).
         uint co = (total_row * n_blk256 + b256) * 256u + ib * 32u + j4 * 8u;
