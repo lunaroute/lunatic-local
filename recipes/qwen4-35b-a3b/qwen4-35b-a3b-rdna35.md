@@ -79,6 +79,24 @@ Measured on **AMD Strix Point (Radeon 880M/890M `gfx1150`, 16 CUs, RADV Vulkan)*
 | **Sampled HTTP (`/v1/responses`, `T=1.0` code / `T=0.7` prose)** | **`39.35 / 34.63 tok/s`** decode (`35.96 / 32.04` wall) | ~95–110 tok/s |
 | **M=8 Burst / DFlash2 Verify (`BurstEdit` HTTP `T=0` / `T=0.7`)** | **`131.0–132.0 tok/s`** step (`60.6–61.1 ms`; **`88.1 / 54.8 tok/s`** HTTP wall) | ~340–375 tok/s |
 | **Prefill (`pp512`)** | **`599.5 tok/s`** (`854.1 ms`) | ~1,500–1,800+ tok/s |
+| **GPU Footprint** | **`19.47 GiB`** (`batch_m=8`, `0 GiB` VRAM PLE) | **`19.47 GiB`** (leaves 75+ GiB on 96–128 GiB Halo) |
 
 See [`docs/superpowers/specs/2026-12-21-strix-rocm-vs-vulkan-and-rdna35-opt.md`](../../docs/superpowers/specs/2026-12-21-strix-rocm-vs-vulkan-and-rdna35-opt.md) for the full Strix `gfx1150` ROCm/HIP & HSA vs. RADV Vulkan kernel/dispatch study and interleaved A/B/B/A results.
-| **GPU Footprint** | **`19.47 GiB`** (`batch_m=8`, `0 GiB` VRAM PLE) | **`19.47 GiB`** (leaves 75+ GiB on 96–128 GiB Halo) |
+
+---
+
+## NVMe MoE Expert Streaming (`16–32 GiB` Strix Laptops, Bounded Services & `Q8_0` Checkpoints)
+
+When a `qwen4exp` or `qwen35moe` checkpoint exceeds available UMA headroom (for example `Q8_0` `37–38 GiB` on 64 GiB Strix Point's `36.29 GiB` RADV UMA heap, `UD-IQ4_XS` / `Q4_K_M` on 16–24 GiB Strix laptops, or inside a bounded `systemd` cgroup), `lunatic-local` automatically switches to NVMe expert streaming (`--moe-stream auto`).
+
+- **Strix Point (`1002:150e`) TTM + 4-worker `O_DIRECT` streaming:** Allocates multi-group partitioned expert pools in native `DEVICE_LOCAL | HOST_VISIBLE` TTM memory (avoiding `AMDGPU_GEM_USERPTR` `amdgpu_cs` HMM validation overhead on multi-GiB pools) and streams cold bundles via four priority `O_DIRECT` readers with zero expert page-cache growth, while `PleTable` automatically switches two-shard `Qwen4` PLE to bounded `168 MiB` `pread` mode under tight RAM/cgroup limits.
+- **Measured in a `10 GiB`, zero-swap scope on Strix Point (`Radeon 890M`):** `--moe-stream auto` reaches **`16.32 / 22.48 tok/s`** initial/repeat on two-shard `Qwen4-35B-A3B-UD-IQ4_XS` (`24.01 tok/s` with `LUNATIC_MOE_DIRECT_GGUF=1` compact sidecar, and **`41.96 tok/s`** on OpenAI `"prediction"` `BurstEdit` via pipelined `M=8` verify) and **`19.25 / 23.99 tok/s`** on `Qwen3.6-35B-A3B-UD-IQ4_XS` (`26.47 tok/s` compact), matching 100%-resident greedy outputs (`26.96` and `29.03 tok/s`). Forced `--moe-cache-mb <MiB>` when resident fits uses four async buffered readers (`16.08 / 21.07 tok/s` at `2048 MiB`). See [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md#linux-vulkan-moe-streaming-on-amd-strix-point) for full three-trial tables and trade-offs.
+
+```bash
+# Inspect planned resident vs. streaming pool layout before serving
+./target/release/lunatic-local info models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --ctx 8192
+
+# Serve with automatic streaming selection (or pass --moe-cache-mb <MiB> to cap the expert slot pool)
+./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --host 127.0.0.1 --port 8080 --ctx 8192
+```

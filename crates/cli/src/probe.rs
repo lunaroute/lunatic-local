@@ -54,6 +54,8 @@ pub struct DetectedGpu {
     pub vram_free_gib: Option<f64>,
     /// Effective per-GPU memory budget usable for model weights + KV + scratch.
     pub effective_budget_gib: f64,
+    /// Primary Vulkan UMA heap ceiling in GiB when distinct from TTM (e.g. RADV 36.29 GiB UMA heap vs 52.4 GiB TTM).
+    pub uma_heap_gib: Option<f64>,
     /// Short hardware capability summary (e.g. "Apple9, Metal 4", "sm_120a, 170 SMs", "RADV, UMA").
     pub detail: String,
     /// Compute capability (major, minor) if NVIDIA CUDA.
@@ -288,6 +290,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         }
                         let mut budget = host.budget_per_gpu_gib(tp);
                         if uma && matches!(model.arch, "qwen4exp" | "qwen35moe") {
+                            if let Some(heap_gib) = host.primary_gpus().first().and_then(|g| g.uma_heap_gib) {
+                                budget = budget.min(heap_gib);
+                            }
                             budget = budget.min(host.ram_available_gib.unwrap_or(budget));
                             budget = (budget - (budget * 0.05).max(0.5)).max(0.0);
                         }
@@ -798,6 +803,7 @@ fn detect_macos() -> HostInfo {
                     vram_total_gib: ram_total_gib,
                     vram_free_gib: ram_available_gib,
                     effective_budget_gib: rec_ws_gib,
+                    uma_heap_gib: None,
                     detail,
                     cuda_cc: None,
                     supports_asr: true,
@@ -1074,6 +1080,7 @@ fn detect_linux() -> HostInfo {
                         vram_total_gib,
                         vram_free_gib,
                         effective_budget_gib,
+                        uma_heap_gib: None,
                         detail,
                         cuda_cc: cc,
                         supports_asr: matches!(cc, Some((12, 0 | 1) | (8, 6))),
@@ -1158,6 +1165,13 @@ fn detect_linux() -> HostInfo {
                     };
                 }
 
+                let uma_heap_gib = if is_integrated {
+                    let heap_max = dev_local_gib.max(host_vis_gib);
+                    (heap_max > 1.0).then_some(heap_max.min(effective_budget_gib))
+                } else {
+                    None
+                };
+
                 gpus.push(DetectedGpu {
                     index: gpus.len(),
                     name: d.name,
@@ -1167,6 +1181,7 @@ fn detect_linux() -> HostInfo {
                     vram_total_gib,
                     vram_free_gib: if is_integrated { ram_available_gib } else { None },
                     effective_budget_gib,
+                    uma_heap_gib,
                     detail,
                     cuda_cc: None,
                     supports_asr,
@@ -1283,6 +1298,7 @@ mod tests {
                 vram_total_gib: total_gib,
                 vram_free_gib: Some(ws_gib * 0.9),
                 effective_budget_gib: ws_gib,
+                uma_heap_gib: None,
                 detail: "Apple9 family, Metal 3, UMA".into(),
                 cuda_cc: None,
                 supports_asr: true,
@@ -1306,6 +1322,7 @@ mod tests {
                 vram_total_gib: vram_gib,
                 vram_free_gib: Some(vram_gib - 0.5),
                 effective_budget_gib: vram_gib,
+                uma_heap_gib: None,
                 detail: format!("sm_{}{}", cc.0, cc.1),
                 cuda_cc: Some(cc),
                 supports_asr: true,
@@ -1342,6 +1359,42 @@ mod tests {
             assert!(rows.iter().filter(|e| e.status == FitStatus::StreamingMoe).all(|e| integrated && matches!(e.model.arch, "qwen4exp" | "qwen35moe")));
         }
         host.gpus[0].is_integrated = true;
+        host.ram_available_gib = Some(1.0);
+        assert!(evaluate_fit(&host, &opts).iter().all(|e| e.status != FitStatus::StreamingMoe));
+    }
+
+    #[test]
+    fn amd_strix_uma_streaming_estimate() {
+        let mut host = mock_mac(60.4, 52.4);
+        host.os = "Linux".into();
+        host.arch = "x86_64".into();
+        host.matched_target_id = Some("amd-rdna-apu");
+        host.ram_available_gib = Some(50.0);
+        host.gpus[0].name = "AMD Radeon 890M Graphics (RADV STRIX1)".into();
+        host.gpus[0].vendor = GpuVendor::Amd;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].uma_heap_gib = Some(36.29);
+        let opts = ProbeOptions { ctx: 8192, show_all: true, ..Default::default() };
+        let rows = evaluate_fit(&host, &opts);
+        // Even with 50 GiB RAM free and 52.4 GiB TTM, RADV's 36.29 GiB UMA heap (~34.48 GiB safe budget)
+        // matches `serve` / `info`: Q4/IQ4 fit resident while Q8_0 (37.2–38.1 GiB) selects StreamingMoe.
+        let q4_iq4 = rows.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "IQ4_XS").unwrap();
+        assert_eq!(q4_iq4.status, FitStatus::Recommended);
+        for id in ["qwen4-35b-a3b", "qwen36-35b-a3b"] {
+            let q8 = rows.iter().find(|e| e.model.id == id && e.quant.name == "Q8_0").unwrap();
+            assert_eq!(q8.status, FitStatus::StreamingMoe, "{id} Q8_0 must report StreamingMoe on 64 GiB Strix Point");
+        }
+        // Discrete RDNA dGPU with 24 GiB VRAM never advertises UMA MoE streaming.
+        host.matched_target_id = Some("amd-rdna-dgpu");
+        host.gpus[0].is_integrated = false;
+        host.gpus[0].effective_budget_gib = 24.0;
+        host.gpus[0].uma_heap_gib = None;
+        assert!(evaluate_fit(&host, &opts).iter().all(|e| e.status != FitStatus::StreamingMoe));
+        // Tight cgroup (1 GiB free) on Strix APU marks oversized MoE unrunnable.
+        host.matched_target_id = Some("amd-rdna-apu");
+        host.gpus[0].is_integrated = true;
+        host.gpus[0].effective_budget_gib = 52.4;
+        host.gpus[0].uma_heap_gib = Some(36.29);
         host.ram_available_gib = Some(1.0);
         assert!(evaluate_fit(&host, &opts).iter().all(|e| e.status != FitStatus::StreamingMoe));
     }
@@ -1750,6 +1803,7 @@ mod tests {
                 vram_total_gib: 128.0,
                 vram_free_gib: Some(118.0),
                 effective_budget_gib: 115.2,
+                uma_heap_gib: None,
                 detail: "sm_121, 48 SMs, UMA".into(),
                 cuda_cc: Some((12, 1)),
                 supports_asr: true,

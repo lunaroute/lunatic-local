@@ -496,6 +496,42 @@ pub(crate) fn host_physical_ram_bytes() -> u64 {
     0
 }
 
+/// Effective RAM ceiling for `PleTable` mode and cache sizing (respects Linux `MemAvailable`
+/// and cgroup v2 `memory.max` headroom so bounded scopes on 64–128 GiB UMA hosts do not launch
+/// background 11.5 GiB `MADV_WILLNEED` prewarming or oversized `f32` caches).
+pub(crate) fn effective_host_ram_bytes() -> u64 {
+    let phys = host_physical_ram_bytes();
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    if let Some(avail) = crate::moe_stream::linux::available_bytes() {
+        return if phys > 0 { phys.min(avail) } else { avail };
+    }
+    phys
+}
+
+#[inline]
+fn ple_ram_decisions(host_ram: u64, file_len: u64, gpu_trunk_bytes: u64) -> (bool, bool, bool) {
+    let est_gpu = if gpu_trunk_bytes > 0 {
+        gpu_trunk_bytes.saturating_add(2u64 << 30)
+    } else {
+        12u64 << 30
+    };
+    let ram_after_gpu = host_ram.saturating_sub(est_gpu);
+    let tight_ram = host_ram > 0
+        && file_len >= (4u64 << 30)
+        && ram_after_gpu < file_len.saturating_add(10u64 << 30);
+    let prewarm_est_gpu = if gpu_trunk_bytes > 0 {
+        gpu_trunk_bytes.saturating_add(2u64 << 30)
+    } else {
+        0
+    };
+    let prewarm_after_gpu = host_ram.saturating_sub(prewarm_est_gpu);
+    let can_prewarm = file_len >= (64 << 20)
+        && host_ram >= file_len.saturating_mul(4)
+        && prewarm_after_gpu >= file_len.saturating_mul(2).saturating_add(12u64 << 30);
+    let large_cache = file_len >= (64 << 20) && host_ram >= (96u64 << 30);
+    (tight_ram, can_prewarm, large_cache)
+}
+
 pub struct PleTable {
     file: std::sync::Arc<File>,
     mmap: Option<std::sync::Arc<memmap2::Mmap>>,
@@ -551,17 +587,9 @@ impl PleTable {
         //   zero-copy demand-paged `mmap` (`MADV_RANDOM`, no background 11 GiB prewarm spike) + `f32` cache.
         // - Abundant headroom (`ram_after_gpu >= 2*ple_len + 12 GiB`, e.g. 64..512+ GiB Max & Ultra):
         //   zero-copy `mmap` + 4-thread background `MADV_WILLNEED` full prewarmer + 2 GiB `f32` cache.
-        let host_ram = host_physical_ram_bytes();
+        let host_ram = effective_host_ram_bytes();
         let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let est_gpu = if gpu_trunk_bytes > 0 {
-            gpu_trunk_bytes.saturating_add(2u64 << 30)
-        } else {
-            12u64 << 30
-        };
-        let ram_after_gpu = host_ram.saturating_sub(est_gpu);
-        let tight_ram = host_ram > 0
-            && file_len >= (4u64 << 30)
-            && ram_after_gpu < file_len.saturating_add(10u64 << 30);
+        let (tight_ram, _, _) = ple_ram_decisions(host_ram, file_len, gpu_trunk_bytes);
         let auto_low_ram_pread = !explicit_mmap && tight_ram;
         let eff_cache_mib = if auto_low_ram_pread {
             cache_mib.min(168).max(160)
@@ -663,16 +691,9 @@ impl PleTable {
 
         if let Some(mmap) = mmap_opt {
             let mmap = std::sync::Arc::new(mmap);
-            let host_ram = host_physical_ram_bytes();
-            let est_gpu = if gpu_trunk_bytes > 0 {
-                gpu_trunk_bytes.saturating_add(2u64 << 30)
-            } else {
-                0
-            };
-            let ram_after_gpu = host_ram.saturating_sub(est_gpu);
-            let can_prewarm = ple_total_bytes >= (64 << 20)
-                && host_ram >= ple_total_bytes.saturating_mul(4)
-                && ram_after_gpu >= ple_total_bytes.saturating_mul(2).saturating_add(12u64 << 30)
+            let host_ram = effective_host_ram_bytes();
+            let (_, want_prewarm, large_cache) = ple_ram_decisions(host_ram, ple_total_bytes, gpu_trunk_bytes);
+            let can_prewarm = want_prewarm
                 && !matches!(
                     std::env::var("LUNATIC_PLE_PREWARM").ok().as_deref(),
                     Some("0" | "false")
@@ -744,7 +765,7 @@ impl PleTable {
             // (auto-boosted to >= 2 GiB on >= 96 GiB unified-memory hosts like 128 GiB M5 Max!).
             let eff_mib = if ple_total_bytes < (64 << 20) {
                 cache_mib.clamp(1, 4)
-            } else if host_ram >= (96u64 << 30) {
+            } else if large_cache {
                 cache_mib.max(2048)
             } else {
                 cache_mib.max(16)
@@ -1478,5 +1499,21 @@ mod tests {
         assert_eq!(ids, vec![255, 254, 253, 252, 251, 250, 249, 248]);
         let sum: f32 = ws.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ple_ram_decisions_respect_cgroup_and_moe_pool_headroom() {
+        let ple = 11_520u64 << 20; // 11.25 GiB shard-2 PLE
+        // 10 GiB cgroup scope on a 64 GiB Strix host with 2.7 GiB trunk + 512 MiB MoE pool:
+        // must choose tight_ram (pread 168 MiB), zero prewarm, no 2 GiB cache.
+        assert_eq!(ple_ram_decisions(10 << 30, ple, 3200 << 20), (true, false, false));
+        // 33 GiB available RAM on a 64 GiB Strix host with 2.2 GiB trunk + 24 GiB MoE pool:
+        // ram_after_gpu = 33 - 28.2 = 4.8 GiB -> tight_ram, no prewarm!
+        assert_eq!(ple_ram_decisions(33 << 30, ple, 26_200 << 20), (true, false, false));
+        // 50 GiB available RAM with 19 GiB resident model -> ram_after_gpu = 29 GiB:
+        // demand-paged mmap (not tight), but no 11.5 GiB background prewarm storm (< 34.5 GiB).
+        assert_eq!(ple_ram_decisions(50 << 30, ple, 19 << 30), (false, false, false));
+        // 115 GiB available RAM on 128 GiB UMA with 20 GiB resident model -> prewarm + 2 GiB cache.
+        assert_eq!(ple_ram_decisions(115 << 30, ple, 20 << 30), (false, true, true));
     }
 }

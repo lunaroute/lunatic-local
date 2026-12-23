@@ -63,7 +63,7 @@ fn imported_expert_reuse() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires the Arc B390"]
+#[ignore = "requires Arc B390 or AMD Strix UMA"]
 fn streaming_read_reaches_the_measured_ceiling() {
     let gpu = vk::Gpu::new().unwrap();
     let bytes = 1u64 << 30;
@@ -71,8 +71,12 @@ fn streaming_read_reaches_the_measured_ceiling() {
     let gbs = bytes as f64 / secs / 1e9;
     println!("streaming read: {gbs:.1} GB/s, import align {}", gpu.min_import_align());
     // a sanity bound, not a benchmark: the desktop shares this memory system.
-    // measured 93-103 GB/s depending on what else is running.
-    assert!(gbs > 85.0, "got {gbs:.1} GB/s; the GPU path looks broken");
+    // measured 93-103 GB/s on Arc B390 and 81-87 GB/s on Strix Point 890M depending on desktop activity.
+    #[cfg(not(target_os = "macos"))]
+    let floor = if (gpu.props.vendor_id, gpu.props.device_id) == (0x1002, 0x150e) { 75.0 } else { 85.0 };
+    #[cfg(target_os = "macos")]
+    let floor = 85.0;
+    assert!(gbs > floor, "got {gbs:.1} GB/s (floor {floor:.1}); the GPU path looks broken");
 }
 
 #[cfg(target_os = "linux")]

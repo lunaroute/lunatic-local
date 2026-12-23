@@ -21,7 +21,13 @@ struct LoadInputs {
     draft: Feature,
     vision: Feature,
     compact: bool,
-    b390: bool,
+    direct_device: bool,
+}
+
+/// Qualified Linux integrated-Vulkan UMA devices where imported `O_DIRECT` bundle streaming
+/// is validated (Intel Arc B390 `8086:b082` and AMD Strix Point Radeon 880M/890M `1002:150e`).
+pub fn supports_direct_bundle_io(vendor_id: u32, device_id: u32) -> bool {
+    matches!((vendor_id, device_id), (0x8086, 0xb082) | (0x1002, 0x150e))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -80,7 +86,7 @@ fn select_load(i: LoadInputs) -> Result<Choice> {
         draft,
         vision,
         required,
-        direct_candidate: streaming && oversized && !i.compact && i.b390,
+        direct_candidate: streaming && oversized && !i.compact && i.direct_device,
     })
 }
 
@@ -390,8 +396,8 @@ fn geometry(g: &Gguf, r: &LoadRequest, limits: PoolLimits) -> Result<(usize, u32
                 .or_else(|| default_ple_path(&g.path))
                 .context("required Qwen4 PLE table missing; use --ple <path>")?;
             ensure!(path.is_file(), "missing PLE table {}", path.display());
-            // PleTable's mmap cache can grow to 2 GiB on large-memory systems.
-            if crate::qwen4::host_physical_ram_bytes() >= 96 << 30 {
+            // PleTable's mmap cache can grow to 2 GiB on large-memory systems with >= 96 GiB effective RAM.
+            if crate::qwen4::effective_host_ram_bytes() >= 96 << 30 {
                 2048 * MIB
             } else {
                 544 * MIB
@@ -569,7 +575,7 @@ fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> 
         draft: r.draft,
         vision: r.vision,
         compact: false,
-        b390: gpu.props.vendor_id == 0x8086 && gpu.props.device_id == 0xb082,
+        direct_device: supports_direct_bundle_io(gpu.props.vendor_id, gpu.props.device_id),
     };
     let make = |c: Choice, pool: Option<PoolPlan>, new_layout, compact, non_pool| {
         let mut omissions = Vec::new();
@@ -768,15 +774,22 @@ mod tests {
                 required: false,
             },
             compact: false,
-            b390: true,
+            direct_device: true,
         }
     }
 
     #[test]
     fn moe_linux_selection() -> Result<()> {
+        assert!(supports_direct_bundle_io(0x8086, 0xb082));
+        assert!(supports_direct_bundle_io(0x1002, 0x150e));
+        assert!(!supports_direct_bundle_io(0x1002, 0x744c));
+        assert!(!supports_direct_bundle_io(0x8086, 0x56a0));
         let mut i = oversized();
         let c = select_load(i)?;
         assert!(c.streaming && !c.history && c.draft && c.vision && c.direct_candidate);
+        i.direct_device = false;
+        assert!(!select_load(i)?.direct_candidate);
+        i.direct_device = true;
         assert_eq!(c.required, 100);
         i.available = 80;
         let c = select_load(i)?;

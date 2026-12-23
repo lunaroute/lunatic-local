@@ -75,7 +75,7 @@ fn cold_bundle_import() {
     let output = Command::new("filefrag").arg("-v").arg(&path).output().unwrap();
     assert!(output.status.success() && !String::from_utf8_lossy(&output.stdout).contains("encoded"));
     let mut io = gpu.open_bundle_io(&file, true).unwrap();
-    let slots = gpu.alloc_imported_expert(bytes.len() as u64).unwrap();
+    let slots = gpu.alloc_expert_storage(bytes.len() as u64).unwrap();
     let alias = gpu.subview(&slots, 16384, 16384).unwrap();
     let out = gpu.alloc_readback(bytes.len() as u64).unwrap();
     let ops: Vec<_> = (0..8).map(|i| LbaIoOp { file_off: i * 16384, dst_off: i * 16384, byte_len: 16384 }).collect();

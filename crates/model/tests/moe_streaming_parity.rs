@@ -211,6 +211,10 @@ fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Resu
 }
 
 fn build_toy_qwen4_moe(dir: &Path) -> Result<PathBuf> {
+    build_toy_qwen4_moe_ex(dir, 16, 256)
+}
+
+fn build_toy_qwen4_moe_ex(dir: &Path, n_exp: usize, n_ff: usize) -> Result<PathBuf> {
     let n_embd = 256usize;
     let hc = 4usize;
     let hc_dim = hc * n_embd;
@@ -229,9 +233,7 @@ fn build_toy_qwen4_moe(dir: &Path) -> Result<PathBuf> {
     let hd = 256usize;
     let idx_h = 4usize;
     let idx_hd = 128usize;
-    let n_exp = 16usize;
     let top_k = 4usize;
-    let n_ff = 256usize;
     let n_ff_sh = 256usize;
     let ple_n_heads = 8usize;
     let ple_hd = 32usize;
@@ -395,6 +397,10 @@ fn build_toy_qwen4_moe(dir: &Path) -> Result<PathBuf> {
 }
 
 fn build_toy_qwen35_moe(dir: &Path) -> Result<PathBuf> {
+    build_toy_qwen35_moe_ex(dir, 16, 256)
+}
+
+fn build_toy_qwen35_moe_ex(dir: &Path, n_exp: usize, n_ff_exp: usize) -> Result<PathBuf> {
     let n_embd = 256usize;
     let vocab = 256usize;
     let n_layer = 2usize;
@@ -406,9 +412,7 @@ fn build_toy_qwen35_moe(dir: &Path) -> Result<PathBuf> {
     let d_inner = dt_rank * d_state;
     let n_group = 2usize;
     let conv_dim = d_inner + 2 * n_group * d_state;
-    let n_exp = 16usize;
     let top_k = 4usize;
-    let n_ff_exp = 256usize;
     let n_ff_sh = 256usize;
 
     let mut kv = Vec::new();
@@ -715,6 +719,125 @@ macro_rules! check_segmented_stream {
             assert_eq!(generated, expected);
         }
     }};
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn imported_direct_bundle_parity_on_qualified_uma() -> Result<()> {
+    use model::moe_stream::{
+        MoeStreamMode,
+        linux::{Feature, LoadRequest, open_planned_sidecar, plan_load, supports_direct_bundle_io},
+        plan::PoolBudget,
+    };
+    let Ok(gpu) = Gpu::new() else {
+        eprintln!("skipping direct bundle parity: no Vulkan GPU");
+        return Ok(());
+    };
+    if !gpu.is_integrated() || !supports_direct_bundle_io(gpu.props.vendor_id, gpu.props.device_id) {
+        eprintln!(
+            "skipping direct bundle parity: device {:04x}:{:04x} is not a qualified direct-IO UMA target",
+            gpu.props.vendor_id, gpu.props.device_id
+        );
+        return Ok(());
+    }
+    if gpu.subgroup.2 < 32 || !Qwen35Gpu::supports_prefill(&gpu) {
+        eprintln!("skipping direct bundle parity: no supported subgroup-32 prefill");
+        return Ok(());
+    }
+    // Place fixture on the workspace's disk-backed `target/` directory rather than tmpfs `/tmp` so `O_DIRECT` activates.
+    let disk_parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let tmp = if disk_parent.is_dir() {
+        tempfile::tempdir_in(&disk_parent)?
+    } else {
+        tempfile::tempdir()?
+    };
+
+    // 1. Qwen4Gpu (`qwen4exp`) via planned oversized direct bundle load (`direct_candidate = true`)
+    {
+        let gguf_path = build_toy_qwen4_moe_ex(tmp.path(), 256, 512)?;
+        let g = Gguf::open(&gguf_path)?;
+        let cfg = Qwen4Config::from_gguf(&g)?;
+
+        let mut probe_req = LoadRequest::from_env(256, 1, 4)?;
+        probe_req.mode = MoeStreamMode::Off;
+        let res_plan = plan_load(&g, &gpu, &probe_req)?;
+        assert!(res_plan.available > res_plan.non_pool);
+
+        let mut req = LoadRequest::from_env(256, 1, 4)?;
+        req.mode = MoeStreamMode::Auto;
+        req.pool = Some(PoolBudget::SlotsPerClass(16));
+        // Reserve enough mandatory headroom that 256-expert resident is oversized while 16-slot streamed pool fits.
+        req.vision = Feature {
+            bytes: res_plan.available - res_plan.non_pool + (4 << 20),
+            required: true,
+        };
+        let plan = plan_load(&g, &gpu, &req)?;
+        assert!(plan.pool.is_some(), "expected oversized load to select streaming");
+        let sc_str = open_planned_sidecar(&g, &plan)?;
+        let mut streamed = Qwen4Gpu::new_planned(&g, &cfg, &sc_str, &gpu, 256, 4, None, false, None, 1, Some(&plan))?;
+
+        let qsc_v1_path = gguf_path.with_extension("qsc");
+        sidecar::build(&g, &qsc_v1_path, 16384)?;
+        let sc_res = Sidecar::open(&qsc_v1_path)?;
+        let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc_res, &gpu, 256, 4, None, false, None, 1)?;
+        assert!(streamed.moe_stream_stats().is_some());
+
+        let prompt: Vec<u32> = (0..36).map(|i| ((i * 13 + 7) % 250) as u32).collect();
+        let (pf_ref, _) = oracle.eval_logits(&gpu, &prompt)?;
+        let (pf_str, _) = streamed.eval_logits(&gpu, &prompt)?;
+        assert!(max_abs_diff(&pf_ref, &pf_str) < 1e-4, "Qwen4 direct-IO prefill diff {}", max_abs_diff(&pf_ref, &pf_str));
+
+        oracle.reset_state(&gpu)?;
+        streamed.reset_state(&gpu)?;
+        for (pos, tok) in [5u32, 19, 43, 87, 12, 109, 201, 34].into_iter().enumerate() {
+            let (t_ref, l_ref, _) = oracle.step_logits(&gpu, tok, pos as u32)?;
+            let (t_str, l_str, _) = streamed.step_logits(&gpu, tok, pos as u32)?;
+            assert!(max_abs_diff(&l_ref, &l_str) < 1e-5);
+            assert_eq!(t_ref, t_str);
+        }
+        let draft = [41u32, 82, 123, 164];
+        let (v_ref, _) = oracle.step_verify_slice(&gpu, &draft, 8, None)?;
+        let (v_str, _) = streamed.step_verify_slice(&gpu, &draft, 8, None)?;
+        assert_eq!(v_ref, v_str);
+        check_segmented_stream!(gpu, streamed, oracle, &prompt[..16]);
+    }
+
+    // 2. Qwen35Gpu (`qwen35moe`) via planned oversized direct bundle load (`direct_candidate = true`)
+    {
+        let sub = tempfile::tempdir_in(tmp.path())?;
+        let gguf_path = build_toy_qwen35_moe_ex(sub.path(), 256, 512)?;
+        let g = Gguf::open(&gguf_path)?;
+        let cfg = Qwen35Config::from_gguf(&g)?;
+
+        let mut probe_req = LoadRequest::from_env(256, 1, 2)?;
+        probe_req.mode = MoeStreamMode::Off;
+        let res_plan = plan_load(&g, &gpu, &probe_req)?;
+
+        let mut req = LoadRequest::from_env(256, 1, 2)?;
+        req.mode = MoeStreamMode::Auto;
+        req.pool = Some(PoolBudget::SlotsPerClass(8));
+        req.vision = Feature {
+            bytes: res_plan.available - res_plan.non_pool + (4 << 20),
+            required: true,
+        };
+        let plan = plan_load(&g, &gpu, &req)?;
+        assert!(plan.pool.is_some());
+        let sc_str = open_planned_sidecar(&g, &plan)?;
+        let mut streamed = Qwen35Gpu::new_planned(&g, &cfg, &sc_str, &gpu, 256, 2, false, None, Some(&plan))?;
+
+        let qsc_v1_path = gguf_path.with_extension("qsc");
+        sidecar::build(&g, &qsc_v1_path, 16384)?;
+        let sc_res = Sidecar::open(&qsc_v1_path)?;
+        let mut oracle = Qwen35Gpu::new(&g, &cfg, &sc_res, &gpu, 256, 2, false)?;
+        assert!(streamed.moe_stream_stats().is_some());
+
+        let prompt: Vec<u32> = (0..32).map(|i| ((i * 11 + 5) % 240) as u32).collect();
+        let (pf_ref, _) = oracle.eval_logits(&gpu, &prompt)?;
+        let (pf_str, _) = streamed.eval_logits(&gpu, &prompt)?;
+        assert!(max_abs_diff(&pf_ref, &pf_str) < 1e-4, "Qwen35 direct-IO prefill diff {}", max_abs_diff(&pf_ref, &pf_str));
+        check_segmented_stream!(gpu, streamed, oracle, &prompt[..16]);
+    }
+    Ok(())
 }
 
 #[test]

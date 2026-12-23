@@ -364,11 +364,14 @@ impl Gpu {
             (caps.f16_m, caps.f16_n, caps.f16_k))
     }
 
+    fn primary_heap_index(&self) -> Option<usize> {
+        let n = (self.mem_props.memory_heap_count as usize).min(self.mem_props.memory_heaps.len());
+        select_primary_heap(self.is_integrated(), &self.mem_props.memory_heaps[..n])
+    }
+
     pub fn remaining_local_budget(&self) -> Option<u64> {
         if !self.memory_budget { return None; }
-        let heap = (0..self.mem_props.memory_heap_count as usize)
-            .filter(|&i| self.mem_props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .max_by_key(|&i| self.mem_props.memory_heaps[i].size)?;
+        let heap = self.primary_heap_index()?;
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
         unsafe { self.instance.get_physical_device_memory_properties2(self.physical, &mut props); }
@@ -413,14 +416,11 @@ impl Gpu {
         s
     }
 
-    /// Largest DEVICE_LOCAL memory heap in bytes (used for dynamic memory budgeting).
+    /// Primary GPU memory heap in bytes (`DEVICE_LOCAL` on discrete GPUs; largest unified heap on
+    /// integrated APUs so small BIOS VRAM carveouts do not hide a larger GTT UMA heap).
     pub fn device_local_heap_bytes(&self) -> u64 {
-        (0..self.mem_props.memory_heap_count as usize)
-            .map(|i| self.mem_props.memory_heaps[i])
-            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .map(|h| h.size)
-            .max()
-            .unwrap_or(0)
+        self.primary_heap_index()
+            .map_or(0, |i| self.mem_props.memory_heaps[i].size)
     }
 
     /// Total GPU-addressable memory across all Vulkan heaps in bytes.
@@ -487,6 +487,29 @@ impl Drop for Gpu {
 // Lets the kernels read the mmap'd sidecar in place instead of copying 14 GB
 // into a separate allocation at every start.
 
+fn select_primary_heap(integrated: bool, heaps: &[vk::MemoryHeap]) -> Option<usize> {
+    (0..heaps.len())
+        .filter(|&i| heaps[i].size > 0 && (integrated || heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)))
+        .max_by_key(|&i| (heaps[i].size, heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)))
+}
+
+#[cfg(test)]
+#[test]
+fn primary_heap_handles_discrete_and_small_carveout_uma() {
+    let heap = |size, local| vk::MemoryHeap {
+        size,
+        flags: if local { vk::MemoryHeapFlags::DEVICE_LOCAL } else { vk::MemoryHeapFlags::empty() },
+    };
+    // Modern RADV APU: 18 GiB GTT + 36 GiB DEVICE_LOCAL -> picks heap 1 (36 GiB).
+    assert_eq!(select_primary_heap(true, &[heap(18 << 30, false), heap(36 << 30, true)]), Some(1));
+    // Older Mesa / small BIOS carveout APU: 30 GiB GTT + 2 GiB DEVICE_LOCAL -> picks heap 0 (30 GiB UMA).
+    assert_eq!(select_primary_heap(true, &[heap(30 << 30, false), heap(2 << 30, true)]), Some(0));
+    // Discrete GPU: 32 GiB host GTT + 16 GiB DEVICE_LOCAL -> strictly picks DEVICE_LOCAL heap 1.
+    assert_eq!(select_primary_heap(false, &[heap(32 << 30, false), heap(16 << 30, true)]), Some(1));
+    // Tie on UMA prefers DEVICE_LOCAL.
+    assert_eq!(select_primary_heap(true, &[heap(16 << 30, false), heap(16 << 30, true)]), Some(1));
+}
+
 #[cfg(test)]
 #[test]
 fn import_capabilities() {
@@ -537,15 +560,20 @@ pub(crate) struct HostImport {
     buffer: vk::Buffer,
     mem: vk::DeviceMemory,
     mapping: Option<(usize, usize)>,
+    vk_mapped: bool,
 }
 
 impl HostImport {
-    pub(crate) fn owned(&self) -> bool { self.mapping.is_some() }
+    pub(crate) fn owned(&self) -> bool { self.mapping.is_some() || self.vk_mapped }
+    pub(crate) fn needs_direct_bounce(&self) -> bool { self.vk_mapped }
 }
 
 impl Drop for HostImport {
     fn drop(&mut self) {
         unsafe {
+            if self.vk_mapped {
+                let _ = self.device.unmap_memory(self.mem);
+            }
             self.device.destroy_buffer(self.buffer, None);
             self.device.free_memory(self.mem, None);
             if let Some((addr, len)) = self.mapping {
@@ -556,6 +584,64 @@ impl Drop for HostImport {
 }
 
 impl Gpu {
+    /// Allocate an `Arc`-leased host-visible UMA storage buffer backed by native `vkAllocateMemory`
+    /// (`vk_mapped = true`, zero `VK_EXT_external_memory_host` / `AMDGPU_GEM_USERPTR`).
+    pub fn alloc_mapped_expert(&self, size: u64) -> Result<Buf> {
+        anyhow::ensure!(
+            self.is_integrated() && size != 0 && size <= self.props.limits.max_storage_buffer_range as u64,
+            "expert storage requires a nonzero UMA storage buffer within descriptor limits"
+        );
+        anyhow::ensure!(size <= self.max_mem_alloc_size, "expert storage exceeds maximum allocation");
+        unsafe {
+            let (buffer, mem, host_visible) = self.alloc_raw(size, false)?;
+            if !host_visible {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(mem, None);
+                return Err(anyhow!("UMA expert storage is not host-visible"));
+            }
+            let ptr = match self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) {
+                Ok(p) => p as *mut u8,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(mem, None);
+                    return Err(e.into());
+                }
+            };
+            let owner = HostImport {
+                device: self.device.clone(),
+                buffer,
+                mem,
+                mapping: None,
+                vk_mapped: true,
+            };
+            self.allocated.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            Ok(Buf {
+                buffer,
+                mem,
+                byte_offset: 0,
+                size,
+                ptr,
+                host_visible: true,
+                owns_memory: false,
+                import: Some(std::sync::Arc::new(owner)),
+                device: self.device.clone(),
+            })
+        }
+    }
+
+    /// Allocate an `Arc`-leased expert pool/stage buffer for `O_DIRECT` `GpuExpertIo`:
+    /// - On AMD RADV UMA (`vendor_id == 0x1002`), allocates native `DEVICE_LOCAL | HOST_VISIBLE`
+    ///   TTM memory (`vk_mapped = true`) rather than `VK_EXT_external_memory_host` (`AMDGPU_GEM_USERPTR`),
+    ///   avoiding `amdgpu_cs_ioctl`'s per-submit O(pages) HMM userptr validation on multi-GiB pools
+    ///   while `GpuExpertIo` streams `O_DIRECT` via per-worker aligned bounce buffers.
+    /// - On Intel ANV / other UMA drivers, uses zero-copy `alloc_imported_expert`.
+    pub fn alloc_expert_storage(&self, size: u64) -> Result<Buf> {
+        if self.props.vendor_id == 0x1002 {
+            return self.alloc_mapped_expert(size);
+        }
+        self.alloc_imported_expert(size)
+    }
+
     pub fn alloc_imported_expert(&self, size: u64) -> Result<Buf> {
         anyhow::ensure!(self.is_integrated() && size <= self.props.limits.max_storage_buffer_range as u64,
             "expert import requires a UMA storage buffer within descriptor limits");
@@ -600,7 +686,7 @@ impl Gpu {
             let info = vk::BufferCreateInfo::default().size(len).usage(usage).push_next(&mut external);
             let mut owner = HostImport {
                 device: self.device.clone(), buffer: self.device.create_buffer(&info, None)?,
-                mem: vk::DeviceMemory::null(), mapping: None,
+                mem: vk::DeviceMemory::null(), mapping: None, vk_mapped: false,
             };
             let mut dedicated = vk::MemoryDedicatedRequirements::default();
             let mut req = vk::MemoryRequirements2::default().push_next(&mut dedicated);

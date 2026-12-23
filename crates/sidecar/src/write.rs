@@ -773,6 +773,25 @@ pub fn build_moe_streaming(g: &Gguf, out: &Path, align: u64, opts: MoeBundleOpts
         f.write_all_at(&hdr.to_bytes(), 0)?;
     }
     f.sync_all()?;
+    #[cfg(target_os = "linux")]
+    if !opts.direct_gguf {
+        use std::os::fd::AsRawFd;
+        if let Some(first_bundle) = hdr.bundles.first() {
+            unsafe {
+                libc::posix_fadvise(
+                    f.as_raw_fd(),
+                    first_bundle.file_off as libc::off_t,
+                    0,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        for shard in g.shard_files() {
+            unsafe {
+                libc::posix_fadvise(shard.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
     std::fs::rename(&tmp, out)?;
     std::mem::forget(pending);
     Ok(hdr)

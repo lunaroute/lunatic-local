@@ -92,7 +92,11 @@ def trial(binary, model, cache, cold):
     identity = sidecar.stat()
     if cold:
         # Only disposable fixtures, never evict the original model behind a symlink or hard link.
-        for path in [model, sidecar]:
+        cold_paths = [model, sidecar]
+        for sibling in sorted(model.parent.glob('*-of-*.gguf')):
+            if sibling not in cold_paths:
+                cold_paths.append(sibling)
+        for path in cold_paths:
             if path.is_symlink() or path.stat().st_nlink != 1:
                 raise ValueError(f'cold run requires private fixture: {path}')
             with path.open('rb') as f:

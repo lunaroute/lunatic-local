@@ -99,6 +99,7 @@ use std::sync::{
 use std::thread::JoinHandle;
 
 const QUEUE_DEPTH: usize = 64;
+const BUNDLE_WORKERS: usize = 4;
 
 // False means retry the ORIGINAL span, even when the failed read made partial progress.
 fn direct_read(
@@ -173,6 +174,57 @@ struct Job {
     addr: usize,
     offset: u64,
     len: usize,
+    bounce: bool,
+}
+
+const BOUNCE_ALIGN: usize = 16384;
+const BOUNCE_BYTES: usize = 4 << 20;
+
+#[derive(Default)]
+struct DirectBounce {
+    raw_addr: usize,
+    raw_len: usize,
+    aligned_addr: usize,
+}
+
+impl DirectBounce {
+    fn slice_mut(&mut self, len: usize) -> io::Result<&mut [u8]> {
+        debug_assert!(len <= BOUNCE_BYTES);
+        if self.raw_addr == 0 {
+            let span = BOUNCE_BYTES + BOUNCE_ALIGN;
+            let addr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    span,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if addr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            self.raw_addr = addr as usize;
+            self.raw_len = span;
+            self.aligned_addr = (addr as usize).next_multiple_of(BOUNCE_ALIGN);
+            // Pre-fault writable PTEs once so Btrfs `get_user_pages_fast` never falls back to buffered read.
+            unsafe {
+                std::ptr::write_bytes(self.aligned_addr as *mut u8, 0, BOUNCE_BYTES);
+            }
+        }
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.aligned_addr as *mut u8, len) })
+    }
+}
+
+impl Drop for DirectBounce {
+    fn drop(&mut self) {
+        if self.raw_addr != 0 {
+            unsafe {
+                libc::munmap(self.raw_addr as *mut _, self.raw_len);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -205,7 +257,7 @@ impl Queue {
 }
 
 struct Readers {
-    direct: File,
+    direct: Option<File>,
     buffered: File,
     fallback: AtomicBool,
     queue: Mutex<Queue>,
@@ -213,18 +265,41 @@ struct Readers {
 }
 
 impl Readers {
-    fn read(&self, job: &Job) -> Result<()> {
-        // Batch owns the imported allocation. Admission excludes overlapping writers until wait.
+    fn read(&self, job: &Job, bounce: &mut DirectBounce) -> Result<()> {
+        // Batch owns the leased allocation. Admission excludes overlapping writers until wait.
         let buf = unsafe { std::slice::from_raw_parts_mut(job.addr as *mut u8, job.len) };
-        if !self.fallback.load(Ordering::Relaxed) {
-            if (job.addr | job.offset as usize | job.len).is_multiple_of(4096)
-                && direct_read(buf, job.offset, |b, off| self.direct.read_at(b, off))? {
-                return Ok(());
-            }
-            if !self.fallback.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "moe-stream: direct read unsupported; retrying buffered on the same inode"
-                );
+        if let Some(ref direct_file) = self.direct {
+            if !self.fallback.load(Ordering::Relaxed) {
+                let ok = if job.bounce {
+                    if (job.offset as usize | job.len).is_multiple_of(4096) {
+                        let mut done = 0usize;
+                        let mut supported = true;
+                        while done < job.len {
+                            let chunk = (job.len - done).min(BOUNCE_BYTES);
+                            let scratch = bounce.slice_mut(chunk)?;
+                            if !direct_read(scratch, job.offset + done as u64, |b, off| direct_file.read_at(b, off))? {
+                                supported = false;
+                                break;
+                            }
+                            buf[done..done + chunk].copy_from_slice(scratch);
+                            done += chunk;
+                        }
+                        supported
+                    } else {
+                        false
+                    }
+                } else {
+                    (job.addr | job.offset as usize | job.len).is_multiple_of(4096)
+                        && direct_read(buf, job.offset, |b, off| direct_file.read_at(b, off))?
+                };
+                if ok {
+                    return Ok(());
+                }
+                if !self.fallback.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "moe-stream: direct read unsupported; retrying buffered on the same inode"
+                    );
+                }
             }
         }
         self.buffered.read_exact_at(buf, job.offset)?;
@@ -232,6 +307,7 @@ impl Readers {
     }
 
     fn worker(&self) {
+        let mut bounce = DirectBounce::default();
         let mut q = self.queue.lock().unwrap();
         loop {
             let Some(job) = q.pop() else {
@@ -243,8 +319,10 @@ impl Readers {
             };
             self.wake.notify_all(); // producer capacity is released by workers, not by waiters
             drop(q);
-            let result = std::panic::catch_unwind(|| self.read(&job))
-                .unwrap_or_else(|_| Err(anyhow!("expert read worker panicked")));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.read(&job, &mut bounce)
+            }))
+            .unwrap_or_else(|_| Err(anyhow!("expert read worker panicked")));
             q = self.queue.lock().unwrap();
             let batch = q.batches.get_mut(&job.id).unwrap();
             if batch.result.is_ok() {
@@ -282,34 +360,40 @@ impl Gpu {
             libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
         }
         #[cfg(target_os = "linux")]
-        if direct && self.is_integrated() {
+        if self.is_integrated() {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-            let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-            let direct = match File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(path)
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("moe-stream: direct open unavailable ({e}); buffered");
-                    return Ok(io);
+            let direct_file = if direct {
+                let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+                match File::options()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(path)
+                {
+                    Ok(f) => {
+                        let (a, b) = (file.metadata()?, f.metadata()?);
+                        ensure!(
+                            (a.dev(), a.ino()) == (b.dev(), b.ino()),
+                            "MoE sidecar identity changed"
+                        );
+                        Some(f)
+                    }
+                    Err(e) => {
+                        eprintln!("moe-stream: direct open unavailable ({e}); async buffered");
+                        None
+                    }
                 }
+            } else {
+                None
             };
-            let (a, b) = (file.metadata()?, direct.metadata()?);
-            ensure!(
-                (a.dev(), a.ino()) == (b.dev(), b.ino()),
-                "MoE sidecar identity changed"
-            );
             let r = Arc::new(Readers {
-                direct,
+                direct: direct_file,
                 buffered: file.try_clone()?,
                 fallback: AtomicBool::new(false),
                 queue: Mutex::default(),
                 wake: Condvar::new(),
             });
             io.readers = Some(r.clone());
-            for i in 0..4 {
+            for i in 0..BUNDLE_WORKERS {
                 let reader = r.clone();
                 io.workers.push(
                     std::thread::Builder::new()
@@ -324,6 +408,10 @@ impl Gpu {
 
 impl GpuExpertIo {
     pub fn direct(&self) -> bool {
+        self.readers.as_ref().is_some_and(|r| r.direct.is_some())
+    }
+
+    pub fn async_pool(&self) -> bool {
         self.readers.is_some()
     }
 
@@ -363,12 +451,14 @@ impl GpuExpertIo {
                 "MoE destination still leased"
             );
         }
+        let lease = dst.import.as_ref().unwrap().clone();
+        let bounce = lease.needs_direct_bounce();
         let id = q.next.checked_add(1).context("MoE I/O ticket overflow")?;
         q.next = id;
         q.batches.insert(
             id,
             Batch {
-                _lease: dst.import.as_ref().unwrap().clone(),
+                _lease: lease,
                 ranges: spans,
                 left: ops.len(),
                 result: Ok(()),
@@ -384,9 +474,16 @@ impl GpuExpertIo {
                     addr: dst.ptr as usize + op.dst_off as usize,
                     offset: op.file_off,
                     len: op.byte_len,
+                    bounce,
                 },
                 high_priority,
             );
+        }
+        let n_ops = ops.len();
+        drop(q);
+        if n_ops > 1 {
+            r.wake.notify_all();
+        } else {
             r.wake.notify_one();
         }
         Ok(GpuIoTicket(id))

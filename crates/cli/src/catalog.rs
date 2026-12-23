@@ -278,7 +278,7 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         backend: BackendKind::Vulkan,
         memory_model: MemoryModel::Unified,
         tp_modes: &[1],
-        summary: "Vulkan RADV, Wave32 INT8/FP16 WMMA + ACE async compute, UMA/TTM memory",
+        summary: "Vulkan RADV, Wave32 INT8/FP16 WMMA + ACE async compute, WMMA ViT and ASR, Qwen MoE NVMe streaming on UMA/TTM",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {

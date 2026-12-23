@@ -178,7 +178,7 @@ impl Gpu {
         })
     }
 
-    unsafe fn alloc_raw(&self, size: u64, readback: bool) -> Result<(vk::Buffer, vk::DeviceMemory, bool)> {
+    pub(crate) unsafe fn alloc_raw(&self, size: u64, readback: bool) -> Result<(vk::Buffer, vk::DeviceMemory, bool)> {
         let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
@@ -923,7 +923,26 @@ impl Gpu {
     }
 
     pub fn wait_cmd(&self, ticket: crate::GpuCmdTicket) -> Result<f64> {
-        self.wait_cmd_with(ticket, |fence| unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) })
+        // Sub-millisecond decode/verify layer bridges occur 40–80 times per token; briefly polling
+        // `get_fence_status` avoids ~50–100 µs of kernel futex sleep/wakeup latency per layer while
+        // immediately sleeping on multi-millisecond prefills.
+        self.wait_cmd_with(ticket, |fence| unsafe {
+            let poll_t0 = Instant::now();
+            loop {
+                match self.device.get_fence_status(fence) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        if poll_t0.elapsed().as_micros() >= 140 {
+                            return self.device.wait_for_fences(&[fence], true, u64::MAX);
+                        }
+                        for _ in 0..32 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        })
     }
 
     fn wait_cmd_with(&self, ticket: crate::GpuCmdTicket,

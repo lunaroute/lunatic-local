@@ -3032,9 +3032,9 @@ impl Qwen35Gpu {
             };
             let dst_ids_buf = if m == 1 { self.i_exp_ids } else { self.i_exp_dedup };
             match plan {
-                crate::moe_stream::DecodeM1Plan::AllHit { pin_gen } => {
-                    if m == 1 {
-                        streamer.enqueue_deep_lookahead(
+                crate::moe_stream::DecodeM1Plan::AllHit { pin_gen: _ } => {
+                    let la_snap = if m == 1 {
+                        streamer.snapshot_lookahead(
                             gpu,
                             &self.keep,
                             il,
@@ -3042,10 +3042,15 @@ impl Qwen35Gpu {
                             self.i_la_ids,
                             self.i_la_rw,
                             k_exp,
-                            pin_gen,
-                        )?;
+                        )?
+                    } else {
+                        None
+                    };
+                    let next_gpu = submit(&bridges[il + 1])?;
+                    if let Some(ref snap) = la_snap {
+                        streamer.enqueue_lookahead_snapshot(&self.keep, snap)?;
                     }
-                    secs += submit(&bridges[il + 1])?.wait()?;
+                    secs += next_gpu.wait()?;
                 }
                 crate::moe_stream::DecodeM1Plan::SplitHitMiss {
                     class_idx,
