@@ -15,6 +15,7 @@
   <a href="#everyday-performance">Performance</a> ·
   <a href="#supported-models">Models</a> ·
   <a href="#one-model-two-inference-modes">Decisions</a> ·
+  <a href="#serve-several-models-from-one-address">Proxy</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="recipes/">Recipes</a>
 </p>
@@ -180,6 +181,8 @@ On Linux integrated Vulkan, run `lunatic-local info model.gguf --ctx 1024 --slot
 
 **Drafting with streamed experts on Arc B390:** Qwen4 supports [DFlash-2 and prediction-based lookup](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#drafting-with-nvme-expert-streaming). With an 8 GiB expert budget, DFlash-2 improved short Mix-33G Python and JSON decode by 29% and 45% over `--no-draft`, but not prose. [Streamed MTP results](docs/BENCHMARKS.md#qwen4-drafting-with-streamed-experts) are experimental; the Linux Vulkan server disables native MTP when streaming experts.
 
+**Serving several models at one address?** `lunatic-local proxy models.yaml` keeps one base URL for multiple configured model IDs (chat, decisions, transcription, translation and speech). Groups start and stop as a unit so large models can take turns. Direct `serve` instructions above are unchanged; run `lunatic-local quickstart` or `lunatic-local proxy --help`, and see [Serve several models from one address](#serve-several-models-from-one-address).
+
 **3. Run a read-only task with Claude Code.** With the `claude` CLI installed, open a second terminal in a trusted project that has a `README.md`. Check that the server lists your model, then start the agent:
 
 ```bash
@@ -265,6 +268,13 @@ Use `./target/release/lunatic-local` instead of `./lunatic-local` in the example
 
 `proxy --example-config` needs no config file, hardware probe or installed models. `proxy models.yaml --check` runs the same validation as startup and prints resolved groups, diarizer attachments/copies and warnings; it exits zero on warnings and nonzero on errors. It does not load weights, build `.qsc` / `.asrc` sidecars, bind the configured port or promise the combination fits. Check memory with `lunatic-local info <model> --ctx N` for each model and `probe` for your hardware before serving.
 
+Children inherit the proxy process environment. There is no YAML environment field or variable expansion: put per-model flags in `args`, and set shared variables in the parent shell so `--check` and startup use the same values (for example `LUNATIC_CUDA_DEVICE`, which `--check` also reads for diarizer device eligibility):
+
+```bash
+LUNATIC_CUDA_DEVICE=0 ./lunatic-local proxy models.yaml --check
+LUNATIC_CUDA_DEVICE=0 ./lunatic-local proxy models.yaml
+```
+
 ### Configuration (`models.yaml`)
 
 | Field | Default | Meaning |
@@ -276,7 +286,7 @@ Use `./target/release/lunatic-local` instead of `./lunatic-local` in the example
 | `models` | required | Nonempty mapping of model IDs to model settings (`name`, `path`, `ctx`, `args`). |
 | `groups` | required | Nonempty mapping of group names to group settings (`models`, `startup`, `exclusive_pool`, `diarizer`). |
 
-Model fields: `path` (required) is a GGUF file or checkpoint directory; `name` is free-form display text and defaults to the ID; `ctx` is an optional positive `u32` for text and decision models (omit to inherit `serve`'s defaults: `2048` for GGUF, `32768` for a directory); `args` is an optional array of `serve` flags, one argument per element (for example `["--tp", "2", "--devices", "0,1"]`). ASR and TTS models do not accept `ctx`.
+Model fields: `path` (required) is a GGUF file or checkpoint directory that the proxy can inspect without loading weights (see the supported types below); `name` is free-form display text and defaults to the ID; `ctx` is an optional positive `u32` for text and decision models (omit to inherit `serve`'s defaults: `2048` for GGUF, `32768` for a directory); `args` is an optional array of `serve` flags, one argument per element (for example `["--tp", "2", "--devices", "0,1"]`). ASR and TTS models do not accept `ctx`.
 
 Group fields: `models` is a nonempty ordered list of model IDs; `startup` is `lazy` (default) or `eager`; `exclusive_pool` is an optional nonblank pool name independent of device names; `diarizer` is optional (`path` to a Nemotron-3-Diarization checkpoint, plus optional `attach_to`).
 
@@ -286,6 +296,7 @@ Rules and validation:
 - Every model ID belongs to exactly one group. At most one eager group may use an `exclusive_pool`.
 - Paths, including relative paths in child arguments (`--draft`, `--ple`, `--mmproj`, `--moe-profile`), resolve from the YAML file's directory, not the caller's working directory. There is no shell or variable expansion. Explicitly configured `--draft`, `--ple` and `--mmproj` paths must exist even alongside `--no-draft` or `--no-mmproj`, so omit disabled input paths. `--moe-profile` values `0`, `off`, `false` or `none` pass through unchanged as `serve`'s disable sentinel instead of paths.
 - `args` accepts known `serve` options and their arity only. Extra positionals, duplicates, missing values, `--help` / `--version`, other modes and overrides of `--host`, `--port`, `--served-model-name`, `--ctx` or `--diarizer` are rejected. Backend-specific weight and runtime validation stays in `serve`.
+- `path` must be inspectable without loading weights: ASR (Cohere, Whisper or Nemotron 3.5), TTS (Qwen3-TTS), a NemoChonk directory, a Qwen4 or Inkling HF directory, or a GGUF architecture `mistral3` (Nemotron-3.5-Decision), `qwen4` / `qwen4exp`, `qwen35` / `qwen35moe`, `flint`, `muse-glimmer`, `hunyuan-dense`, `nemotron_h` / `nemotron_h_moe` or `inkling2` / `inkling2_loop`. Other paths — for example a NemoChonk GGUF or a Qwen3.5 HF directory — are rejected by `--check` and startup even when `serve` can load them directly.
 - Unknown fields, duplicate keys, multiple YAML documents and broken references are errors. Diagnostics name the field and offending ID.
 
 ### Groups, pools, memory and diarizers
@@ -296,7 +307,7 @@ Rules and validation:
 - The proxy does not estimate memory or schedule groups automatically. Plan the simultaneous footprint of each group (members start together) with `info` and choose `ctx`, quantization and flags for this machine. A pooled switch frees the old process's memory before the replacement loads; `.qsc`, `.asrc`, TTS caches and profiles stay on disk, so only process-local KV and warm state are lost.
 - **Small-machine setup:** in the sample config, move the `audio` group into `exclusive_pool: large` so requesting any audio member replaces the resident large LLM with the whole audio group.
 - `diarizer` is optional on any group. `path` must be a valid Nemotron-3-Diarization checkpoint. Omitting `attach_to` considers every ASR member; `attach_to` must be a nonempty list of distinct ASR IDs from that group and narrows eligibility. Non-ASR targets, out-of-group IDs and bad checkpoints are configuration errors.
-- Each eligible selected ASR child loads its own separate diarizer copy; `--check` reports the copy count so you can limit it with `attach_to`. Automatic attachment is validated only on Apple Silicon Metal and NVIDIA Blackwell `sm_120a` (following `serve` device selection, including `--device` and `LUNATIC_CUDA_DEVICE`). Incompatible or unconfirmed devices log a warning and skip attachment; ordinary ASR remains available unless the child itself fails to load, which fails the group.
+- Each eligible selected ASR child loads its own separate diarizer copy; `--check` reports the copy count so you can limit it with `attach_to`. Automatic attachment is validated only on Apple Silicon Metal and NVIDIA Blackwell `sm_120a` (following `serve` device selection, including `--device` and `LUNATIC_CUDA_DEVICE`). Direct `serve --diarizer` and `transcribe --diarizer` also run on Intel Arc Vulkan, but proxy auto-attachment does not: on an Intel Vulkan or CPU host the configured diarizer is skipped with `unsupported_backend`. Incompatible or unconfirmed devices log a warning and skip attachment; ordinary ASR remains available unless the child itself fails to load, which fails the group.
 - Effective configuration appears under each ASR model's `capabilities.audio_diarization` even before first load: `{"supported":true}` or `{"supported":false,"reason":"..."}` with `estimated_word_timestamps`, `not_configured`, `not_selected`, `unsupported_backend` or `unvalidated_device`. Supported means configured, not resident. A diarised request is `response_format=diarized_json`, or `verbose_json` with `diarize=true`, `1` or `yes` (same as `asr_http`). Unsupported diarisation requests return `400` before switching groups.
 
 ### Discovery and selection
@@ -324,7 +335,7 @@ Rules and validation:
 ```bash
 curl -fsS http://127.0.0.1:8080/v1/models    # status.value: unloaded / loading / loaded / draining / failed
 
-# Start the coding group and chat with qwen4.
+# First request loads the coding group and chats with qwen4.
 curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model":"qwen4", "temperature":0, "max_tokens":64,
   "messages":[{"role":"user","content":"Say hello."}]
@@ -333,6 +344,11 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: applicatio
 # Transcribe with cohere (add -F response_format=diarized_json for speaker labels).
 curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
   -F file=@audio.wav -F model=cohere
+
+# Speech synthesis with the configured TTS model (add --cpu to its args on hosts without Metal).
+curl -fsS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' -d '{
+  "model":"tts", "input":"Hello from lunatic-local.", "voice":"ryan", "language":"english", "response_format":"wav"
+}' --output welcome.wav
 
 # HY-MT3 translation uses chat completions, not /v1/audio/translations.
 curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{

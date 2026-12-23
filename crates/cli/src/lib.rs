@@ -432,6 +432,8 @@ PROXY MODE (one address, several configured model IDs):
   YAML fields: models, groups, startup (lazy|eager), exclusive_pool, diarizer, default_model,
   host (default 127.0.0.1), port (default 8080) and wait_timeout_s (default 300).
   Request a model by its configured ID; GET /v1/models never starts a model.
+  Children inherit the proxy environment (no YAML env field); set variables such as
+  LUNATIC_CUDA_DEVICE in the parent shell before both --check and startup.
 "
         ),
         HelpTopic::Proxy => format!(
@@ -449,6 +451,9 @@ DESCRIPTION:
   attachments/copies and warnings without loading weights, building sidecars or binding ports.
   YAML fields: models, groups, startup (lazy|eager), exclusive_pool, diarizer, default_model,
   host (default 127.0.0.1), port (default 8080) and wait_timeout_s (default 300).
+  Request a model by its configured ID; GET /v1/models reports residency and never starts a
+  model. Children inherit the proxy environment (no YAML env field); set variables such as
+  LUNATIC_CUDA_DEVICE in the parent shell before both --check and startup.
 "
         ),
         HelpTopic::Bench => format!(

@@ -4,6 +4,9 @@
 # this file's directory, not the directory you run lunatic-local from.
 # Small machine: also move the `audio` group into `exclusive_pool: large`, so
 # requesting any audio member replaces the resident large LLM with the group.
+# Children inherit the proxy environment; there is no YAML env field or variable
+# expansion. Put per-model flags in `args` and set variables such as
+# LUNATIC_CUDA_DEVICE in the parent shell before both --check and startup.
 host: 127.0.0.1
 port: 8080
 default_model: qwen4
@@ -29,12 +32,14 @@ models:
     ctx: 8192
   tts:
     path: ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice
+    # On hosts without Apple Silicon Metal, add args: ["--cpu"].
 
 groups:
   audio:
     models: [whisper, cohere, hy-mt3, tts]
     startup: eager
     diarizer:
+      # Auto-attached only on Apple Silicon Metal and NVIDIA Blackwell sm_120a.
       path: ./models/Nemotron-3-Diarization
       attach_to: [cohere]
   coding:

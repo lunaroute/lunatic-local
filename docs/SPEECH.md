@@ -2,7 +2,7 @@
 
 [Back to lunatic-local](../README.md) · [Audio API reference](../AGENTS.md) · [Benchmarks](BENCHMARKS.md)
 
-Use the CLI for one recording, `serve` for an HTTP API, or the [embedded libraries](#embed-speech-in-an-application) to process audio in your own app. Each server loads one checkpoint. The examples use different ports so you can run both at once.
+Use the CLI for one recording, `serve` for an HTTP API, or the [embedded libraries](#embed-speech-in-an-application) to process audio in your own app. Each direct `serve` loads one checkpoint; the examples use different ports so you can run both at once. To share one address across ASR, TTS and other models, use [proxy mode](#serve-asr-and-tts-from-one-address).
 
 ## Speech to text
 
@@ -55,7 +55,7 @@ The runtime selects AVX-512 (including 512-bit AVX-512 VNNI), AVX2 (+ AVX-VNNI /
 
 Use a standard Qwen3-TTS-12Hz 0.6B or 1.7B checkpoint directory (BF16, F16, or F32 safetensors). **CustomVoice** uses preset speakers; the 1.7B version also accepts style instructions. **Base** uses a reference WAV. Use a voice you have permission to reproduce.
 
-These examples use Apple Silicon Metal. Add `--cpu` to `speak` or `serve` to use the FP32 reference implementation instead. GPU synthesis is not available on CUDA or Vulkan.
+These examples use Apple Silicon Metal. On a host without Metal (including Linux CUDA, Vulkan and CPU builds), add `--cpu` to `speak` or `serve` to use the FP32 reference implementation; GPU synthesis is not available on CUDA or Vulkan.
 
 ```bash
 ./lunatic-local probe --type tts
@@ -76,6 +76,50 @@ curl -fsS http://127.0.0.1:18081/v1/audio/speech \
 ```
 
 For streaming, request `"stream": true` with `"response_format": "pcm"` instead of WAV. See the [speech API examples](../AGENTS.md#36-openai-text-to-speech-post-v1audiospeech) for streaming and reference audio. For a persistent CLI worker, use `--stdin-jsonl`.
+
+## Serve ASR and TTS from one address
+
+Use [`lunatic-local proxy`](../AGENTS.md#6-proxy-mode-lunatic-local-proxy) to put transcription, translation, speech and text models behind one base URL. Create `models.yaml` in the directory above `./models/`; relative paths resolve from the YAML file's directory:
+
+```yaml
+host: 127.0.0.1
+port: 8080
+models:
+  cohere:
+    path: ./models/cohere-transcribe-2.0-nano
+  tts:
+    path: ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice
+    args: ["--cpu"]   # omit on Apple Silicon Metal
+groups:
+  audio:
+    models: [cohere, tts]
+    diarizer:         # optional; omit without a Nemotron-3-Diarization checkpoint
+      path: ./models/Nemotron-3-Diarization
+      attach_to: [cohere]
+```
+
+```bash
+./lunatic-local proxy models.yaml --check   # validates paths, flags and diarizer eligibility
+./lunatic-local proxy models.yaml
+```
+
+`GET /v1/models` reports every configured ID without starting a model. While cold, entries have `status.value: "unloaded"`, and each ASR entry shows `capabilities.audio_diarization` (`{"supported":true}` or `{"supported":false,"reason":"..."}`). The first audio request starts the whole `audio` group, so all its members must fit in memory together. Select the model explicitly:
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/models
+
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@audio.wav -F model=cohere -F response_format=verbose_json
+
+curl -fsS http://127.0.0.1:8080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"tts","input":"Hello from lunatic-local.","voice":"ryan","language":"english","response_format":"wav"}' \
+  --output welcome-http.wav
+```
+
+For speaker labels, first check `GET /v1/models`: only when `capabilities.audio_diarization.supported` is `true` for `cohere`, change its transcription request to `-F response_format=diarized_json` (or `verbose_json` with `-F diarize=true`). Otherwise that request returns `400` before loading a group.
+
+`--check` reports diarizer attachments and copy counts without loading weights or binding the port. Proxy auto-attachment is validated only on Apple Silicon Metal and NVIDIA Blackwell `sm_120a` (following `--device` and `LUNATIC_CUDA_DEVICE`). Direct `serve --diarizer` also runs on Intel Arc Vulkan, but proxy auto-attachment does not: on an Intel Vulkan or CPU host the diarizer is skipped (`"reason":"unsupported_backend"`) and ordinary ASR still works. Set inherited variables such as `LUNATIC_CUDA_DEVICE` in the parent shell before both `--check` and startup; there is no YAML environment field.
 
 ## Embed speech in an application
 
