@@ -1,0 +1,73 @@
+# lunatic-local proxy configuration example — 16 GiB Apple Silicon (M4, Metal 4).
+#
+# Verified together on macOS 26.6.2 / Apple M4 / 16 GiB UMA (11.84 GiB Metal
+# working set), built with `--features metal`:
+#   - `audio` group loads all five small models at proxy start (eager) and is
+#     replaced as a unit by `coding` or `glimmer` when those are requested.
+#   - Qwen4 uses 10.36 GiB, Glimmer IQ2_XS + DFlash-2 uses 11.13 GiB, and the
+#     whole `audio` group (two ASRs, two diarizer copies, TTS and Hy-MT3) fits
+#     alongside each other because only one pooled group is resident at a time.
+#   - Paths resolve from this file's directory, so `../../models` points at the
+#     repo-root `models/` folder. `models.yaml` created by `proxy --example-config`
+#     at the repo root would instead use `./models/...`.
+#
+# First serve builds the rebuildable caches next to each checkpoint
+# (`.qsc`, `.asrc`, `.tsc`); keep them between runs. For a real swap of the
+# Qwen4 trunk, `.qsc` is 10 GiB — delete it when disk space is tight and it is
+# rebuilt on the next load.
+host: 127.0.0.1
+port: 8080
+default_model: qwen4
+wait_timeout_s: 300
+
+models:
+  qwen4:
+    name: Qwen4-35B-A3B
+    path: ../../models/qwen4/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf
+    ctx: 8192
+    args:
+      - "--slots"
+      - "1"
+      - "--no-mmproj"
+      - "--reasoning-effort"
+      - "none"
+  glimmer:
+    name: Muse Glimmer 1.5 30B
+    path: ../../models/glimmer-1.5-iq2_xs/Muse-Glimmer-1.5-30B-IQ2_XS.gguf
+    ctx: 4096
+    args:
+      - "--draft"
+      - "../../models/glimmer-1.5-iq2_xs/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+  cohere:
+    name: Cohere Transcribe 2.0 Nano
+    path: ../../models/cohere-transcribe-2.0-nano
+    args: ["--quant", "q4_1"]
+  nemotron:
+    name: Nemotron 3.5 ASR Streaming 0.6B
+    path: ../../models/nemotron-3.5-asr-streaming-0.6b
+    args: ["--quant", "q4_1"]
+  hy-mt3:
+    name: Hy-MT3 1.8B Translation
+    path: ../../models/hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf
+    ctx: 4096
+  tts:
+    name: Qwen3-TTS 12Hz 0.6B CustomVoice
+    path: ../../models/qwen3-tts-12hz-0.6b-customvoice
+    args: ["--quant", "q8_0"]
+
+groups:
+  audio:
+    models: [cohere, nemotron, tts, hy-mt3]
+    startup: eager
+    exclusive_pool: large
+    diarizer:
+      path: ../../models/nemotron-3-diarization
+      attach_to: [cohere, nemotron]
+  coding:
+    models: [qwen4]
+    startup: lazy
+    exclusive_pool: large
+  glimmer:
+    models: [glimmer]
+    startup: lazy
+    exclusive_pool: large

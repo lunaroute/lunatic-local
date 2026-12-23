@@ -596,6 +596,8 @@ lunatic-local proxy models.yaml                    # serve
 
 `quickstart` is general guidance and neither it nor `--example-config` writes a file or starts the server. `--check` reports resolved membership, diarizer attachments/copies and warnings, exits `0` on warnings and nonzero on errors, and never loads weights, builds sidecars, binds ports or promises the combination fits. Check per-model memory with `lunatic-local info <model> --ctx N` and hardware with `probe`.
 
+A tested 16 GiB Apple Silicon config (Qwen4, Muse Glimmer, Cohere + Nemotron ASR with diarization, Qwen3-TTS and Hy-MT3 in one pool) lives at [`recipes/proxy/apple-silicon-m4-16gb.yaml`](recipes/proxy/apple-silicon-m4-16gb.yaml) with checkpoint sources and request examples in [`recipes/proxy/README.md`](recipes/proxy/README.md).
+
 Children inherit the proxy process environment; there is no YAML environment field or variable expansion, and requests cannot set environment variables. Put per-model flags in `args` and set variables shared by the proxy and its children in the parent shell so both `--check` (which reads `LUNATIC_CUDA_DEVICE` for diarizer eligibility) and startup use the same values:
 
 ```sh

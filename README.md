@@ -269,6 +269,8 @@ Use `./target/release/lunatic-local` instead of `./lunatic-local` in the example
 
 `proxy --example-config` needs no config file, hardware probe or installed models. `proxy models.yaml --check` runs the same validation as startup and prints resolved groups, diarizer attachments/copies and warnings; it exits zero on warnings and nonzero on errors. It does not load weights, build `.qsc` / `.asrc` sidecars, bind the configured port or promise the combination fits. Check memory with `lunatic-local info <model> --ctx N` for each model and `probe` for your hardware before serving.
 
+A worked, tested 16 GiB Apple Silicon config — Qwen4, Muse Glimmer, Cohere and Nemotron ASR with diarization, Qwen3-TTS and Hy-MT3 — is at [`recipes/proxy/apple-silicon-m4-16gb.yaml`](recipes/proxy/apple-silicon-m4-16gb.yaml); checkpoint sources and request examples are in [`recipes/proxy/README.md`](recipes/proxy/README.md).
+
 Children inherit the proxy process environment. There is no YAML environment field or variable expansion: put per-model flags in `args`, and set shared variables in the parent shell so `--check` and startup use the same values (for example `LUNATIC_CUDA_DEVICE`, which `--check` also reads for diarizer device eligibility):
 
 ```bash

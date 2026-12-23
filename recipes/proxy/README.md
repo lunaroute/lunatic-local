@@ -1,0 +1,78 @@
+# Proxy Config Examples
+
+Ready-to-adapt `lunatic-local proxy` configurations. Paths in a config resolve from the YAML file's own directory, so these recipes reference the repo-root `models/` folder as `../../models/...`. Run them from the repo root (or copy the YAML to the repo root and change the prefix to `./models/...`). Check any config before serving with `lunatic-local proxy <file> --check`; see [Section 6 of `AGENTS.md`](../../AGENTS.md#6-proxy-mode-lunatic-local-proxy) and the [README](../../README.md#serve-several-models-from-one-address) for the full schema and lifecycle rules.
+
+## `apple-silicon-m4-16gb.yaml`
+
+Tested together on macOS 26.6.2 / Apple M4 (10-core GPU) / 16 GiB UMA / native Metal 4 (`--features metal`):
+
+- `coding` (lazy): `qwen4` — Qwen4-35B-A3B `UD-IQ1_M` (+ `DFlash-2` optional), `ctx 8192`. `info`: 10.36 GiB.
+- `glimmer` (lazy): `glimmer` — Muse Glimmer 1.5 30B `IQ2_XS` + Meta `INT4-Q4_K` DFlash-2 assistant, `ctx 4096`. `info`: 11.13 GiB.
+- `audio` (eager): `cohere` (Cohere Transcribe 2.0 Nano, `q4_1`), `nemotron` (Nemotron 3.5 ASR Streaming 0.6B, `q4_1`), `tts` (Qwen3-TTS-12Hz 0.6B CustomVoice, `q8_0`) and `hy-mt3` (Hy-MT3-1.8B `Q4_K_M`, `ctx 4096`), all with a Nemotron-3-Diarization copy attached to both ASR servers.
+
+All three groups share `exclusive_pool: large`, so one group is resident at a time; the eager `audio` group loads at proxy start and is replaced when `qwen4` or `glimmer` is requested. `wait_timeout_s` covers the one-time `.qsc` / `.asrc` / `.ttsc` cache builds on first run.
+
+### Checkpoints
+
+Place them under the repo-root `models/` directory:
+
+| ID | Source | Files |
+|---|---|---|
+| `qwen4` | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf`, `…-00002-of-00002.gguf` (shard 2 is auto-discovered PLE) |
+| `qwen4` (optional draft) | `gufo-org/Qwen4-35B-A3B-DFlash2-GGUF` | `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf`, passed via `--draft` |
+| `glimmer` | `AtomicChat/Muse-Glimmer-1.5-30B-GGUF` | `Muse-Glimmer-1.5-30B-IQ2_XS.gguf` |
+| `glimmer` assistant | `meta-models/Muse-Glimmer-1.5-30B-GGUF` | `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (auto-discovered when `--draft` is omitted) |
+| `cohere` | `CohereLabs/cohere-transcribe-2.0-nano` | all `*.json`, `chat_template.jinja`, `model.safetensors` |
+| `nemotron` | `nvidia/nemotron-3.5-asr-streaming-0.6b` | `config.json`, `generation_config.json`, `model.safetensors`, `processor_config.json`, `tokenizer.json`, `tokenizer_config.json` |
+| diarizer | `nvidia/Nemotron-3-Diarization` | `config.json`, `processor_config.json`, `model.safetensors` |
+| `tts` | `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` | root `*.json`, `merges.txt`, `vocab.json`, `model.safetensors`, plus `speech_tokenizer/{config.json,configuration.json,model.safetensors,preprocessor_config.json}` |
+| `hy-mt3` | `tencent/Hy-MT3-1.8B-GGUF` | `Hy-MT3-1.8B-Q4_K_M.gguf` |
+
+Example download (repeat the pattern for the other files):
+
+```bash
+mkdir -p models/cohere-transcribe-2.0-nano models/nemotron-3.5-asr-streaming-0.6b \
+  models/nemotron-3-diarization models/qwen3-tts-12hz-0.6b-customvoice/speech_tokenizer \
+  models/hy-mt3-1.8b models/qwen4 models/glimmer-1.5-iq2_xs
+
+curl -fL -o models/hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf \
+  "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf"
+curl -fL -o models/cohere-transcribe-2.0-nano/model.safetensors \
+  "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/main/model.safetensors"
+# …and the remaining files listed above.
+```
+
+### Run and verify
+
+```bash
+./lunatic-local proxy recipes/proxy/apple-silicon-m4-16gb.yaml --check
+./lunatic-local proxy recipes/proxy/apple-silicon-m4-16gb.yaml
+```
+
+With the proxy running on `127.0.0.1:8080`:
+
+```bash
+# audio group is eager: all four models + both diarizer copies load together
+curl -fsS http://127.0.0.1:8080/v1/models
+
+# TTS, then transcribe and diarise with each ASR
+curl -fsS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"model":"tts","input":"Hello from the proxy example.","voice":"ryan","language":"english","response_format":"wav"}' \
+  -o /tmp/hello.wav
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions -F file=@/tmp/hello.wav -F model=cohere
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions -F file=@/tmp/hello.wav -F model=nemotron
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@/tmp/hello.wav -F model=cohere -F response_format=diarized_json
+
+# HY-MT3 translation uses chat completions, not /v1/audio/translations
+curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"hy-mt3","temperature":0,"max_tokens":128,"messages":[{"role":"user","content":"Translate the following text into French. Note that you should only output the translated result without any additional explanation:\n\nThe mountains of northern Italy are a popular destination for hikers and climbers."}]}'
+
+# switching to the large LLMs evicts the audio group (and vice versa)
+curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","temperature":0,"max_tokens":16,"messages":[{"role":"user","content":"Say hello."}]}'
+curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"glimmer","temperature":0,"max_tokens":16,"messages":[{"role":"user","content":"Say hello."}]}'
+```
+
+Observed on the 16 GiB M4: `audio` loaded in 15.5 s after caches existed; Qwen4 answered in 0.4 s warm (13.5 s reload) and Glimmer in 2.6 s; TTS 8.2 s WAV in 4.2 s; ASR ~0.4 s; diarization found both synthetic speakers with `speakers: 2`, and Hy-MT3 returned a French translation in 0.55 s.
