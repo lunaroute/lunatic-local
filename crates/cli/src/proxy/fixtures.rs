@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -20,6 +20,15 @@ const FIXTURE_DIR: &str = "LUNATIC_PROXY_FIXTURE_DIR";
 static CONTROLS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
 static TERM_SEEN: AtomicBool = AtomicBool::new(false);
 static STOP_SEEN: AtomicBool = AtomicBool::new(false);
+static ACTIVE_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveHandler;
+
+impl Drop for ActiveHandler {
+    fn drop(&mut self) {
+        ACTIVE_HANDLERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 enum GgufVal<'a> {
     Str(&'a str),
@@ -320,17 +329,106 @@ fn check_stop(dir: &Path, id: &str) {
     while gate_exists(dir, id, "hold-exit") {
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Let request handlers observe the closed peer before the process disappears.
+    let started = std::time::Instant::now();
+    while ACTIVE_HANDLERS.load(Ordering::Acquire) > 0
+        && started.elapsed() < Duration::from_millis(200)
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
     log_event(dir, id, "exit");
     std::process::exit(0);
 }
 
-fn respond(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
-    let msg = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+fn respond_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+    extra: &[(&str, &str)],
+    connection: &str,
+) {
+    let mut msg = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n",
         body.len()
     );
+    for (key, value) in extra {
+        msg.push_str(&format!("{key}: {value}\r\n"));
+    }
+    msg.push_str("\r\n");
+    msg.push_str(body);
     let _ = stream.write_all(msg.as_bytes());
     let _ = stream.flush();
+}
+
+fn respond(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    respond_headers(stream, status, reason, body, &[], "close");
+}
+
+fn stream_headers(stream: &mut TcpStream, content_type: &str) {
+    let msg = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(msg.as_bytes());
+    let _ = stream.flush();
+}
+
+fn peer_closed(stream: &TcpStream) -> bool {
+    let Ok(clone) = stream.try_clone() else { return true };
+    let _ = clone.set_read_timeout(Some(Duration::from_millis(1)));
+    let mut byte = [0u8; 1];
+    match clone.peek(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+    }
+}
+
+fn record_request(
+    dir: &Path,
+    id: &str,
+    method: &str,
+    target: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) {
+    let headers: serde_json::Map<String, Value> = headers
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    let line = json!({
+        "method": method,
+        "target": target,
+        "headers": headers,
+        "bytes": body.len(),
+    })
+    .to_string();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("requests-{id}.log")))
+    {
+        let _ = writeln!(file, "{line}");
+    }
+    if !body.is_empty() {
+        let _ = std::fs::write(dir.join(format!("body-{id}.bin")), body);
+    }
+}
+
+/// Recorded fake-child requests for one model ID.
+pub(crate) fn requests(dir: &Path, id: &str) -> Vec<Value> {
+    std::fs::read_to_string(dir.join(format!("requests-{id}.log")))
+        .map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn last_body(dir: &Path, id: &str) -> Vec<u8> {
+    std::fs::read(dir.join(format!("body-{id}.bin"))).unwrap_or_default()
+}
+
+pub(crate) fn post_attempts(dir: &Path, id: &str) -> usize {
+    requests(dir, id)
+        .iter()
+        .filter(|r| r["method"] == "POST")
+        .count()
 }
 
 fn handle(mut stream: TcpStream, id: &str, dir: &Path, model: &Value) {
@@ -342,6 +440,7 @@ fn handle(mut stream: TcpStream, id: &str, dir: &Path, model: &Value) {
         return;
     }
     let mut content_len = 0usize;
+    let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -351,21 +450,23 @@ fn handle(mut stream: TcpStream, id: &str, dir: &Path, model: &Value) {
             break;
         }
         if let Some((key, value)) = line.split_once(':') {
-            if key.eq_ignore_ascii_case("content-length") {
-                content_len = value.trim().parse().unwrap_or(0);
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if key == "content-length" {
+                content_len = value.parse().unwrap_or(0);
             }
+            headers.insert(key, value);
         }
     }
-    if content_len > 0 {
-        let mut body = vec![0u8; content_len];
-        if reader.read_exact(&mut body).is_err() {
-            return;
-        }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
     }
     let mut parts = request_line.split_whitespace();
-    let _method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
-    let path = target.split('?').next().unwrap_or(target);
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let path = target.split('?').next().unwrap_or(&target).to_string();
+    record_request(dir, id, &method, &target, &headers, &body);
     if path == "/health" {
         log_event(dir, id, "health");
     }
@@ -376,7 +477,7 @@ fn handle(mut stream: TcpStream, id: &str, dir: &Path, model: &Value) {
         respond(&mut stream, 503, "Service Unavailable", &json!({"error": {"message": "unhealthy"}}).to_string());
         return;
     }
-    match path {
+    match path.as_str() {
         "/health" => respond(&mut stream, 200, "OK", &json!({"status": "ok"}).to_string()),
         "/v1/models" | "/models" => {
             let mut model = model.clone();
@@ -407,7 +508,103 @@ fn handle(mut stream: TcpStream, id: &str, dir: &Path, model: &Value) {
                 respond(&mut stream, 200, "OK", &body.to_string());
             }
         }
-        _ => respond(&mut stream, 200, "OK", &json!({"ok": true}).to_string()),
+        _ => {
+            if gate_exists(dir, id, "hold-headers") {
+                log_event(dir, id, "held");
+                while gate_exists(dir, id, "hold-headers") {
+                    if peer_closed(&stream) {
+                        log_event(dir, id, "disconnect");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            if gate_exists(dir, id, "drop-request") {
+                return;
+            }
+            if gate_exists(dir, id, "fail-post") {
+                respond(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    &json!({"error": {"message": "worker failed"}}).to_string(),
+                );
+                return;
+            }
+            if gate_exists(dir, id, "reject400") {
+                respond(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"error": {"message": "bad child request"}}).to_string(),
+                );
+                return;
+            }
+            if gate_exists(dir, id, "sse") || gate_exists(dir, id, "sse-clean") {
+                stream_headers(&mut stream, "text/event-stream");
+                if stream.write_all(b"data: first\n\n").is_err() || stream.flush().is_err() {
+                    log_event(dir, id, "disconnect");
+                    return;
+                }
+                while gate_exists(dir, id, "hold-final") {
+                    if peer_closed(&stream) {
+                        log_event(dir, id, "disconnect");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if stream.write_all(b"data: last\n\n").is_err() || stream.flush().is_err() {
+                    log_event(dir, id, "disconnect");
+                }
+                return;
+            }
+            if gate_exists(dir, id, "pcm-truncated") {
+                let msg = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: 64\r\nConnection: close\r\n\r\nPCM1PCM1";
+                let _ = stream.write_all(msg.as_bytes());
+                let _ = stream.flush();
+                return;
+            }
+            if gate_exists(dir, id, "pcm-stream") {
+                stream_headers(&mut stream, "audio/pcm");
+                for _ in 0..600 {
+                    if stream.write_all(b"PCM1").is_err() || stream.flush().is_err() {
+                        log_event(dir, id, "disconnect");
+                        return;
+                    }
+                    if gate_exists(dir, id, "hold-final") {
+                        while gate_exists(dir, id, "hold-final") {
+                            if peer_closed(&stream) {
+                                log_event(dir, id, "disconnect");
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        let _ = stream.write_all(b"PCM2");
+                        let _ = stream.flush();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return;
+            }
+            let mut extra: Vec<(&str, &str)> = Vec::new();
+            let mut connection = "close";
+            if gate_exists(dir, id, "hop") {
+                extra.push(("X-Lunatic-Prefix-Hit", "7"));
+                extra.push(("X-Hop-Token", "hidden"));
+                extra.push(("Keep-Alive", "timeout=5"));
+                extra.push(("Proxy-Authenticate", "Basic realm=x"));
+                connection = "close, X-Hop-Token";
+            }
+            respond_headers(
+                &mut stream,
+                200,
+                "OK",
+                &json!({"ok": true}).to_string(),
+                &extra,
+                connection,
+            );
+        }
     }
 }
 
@@ -459,7 +656,11 @@ fn run_child(id: &str, dir: &Path) -> ! {
                 let model = model.clone();
                 let id = id.to_string();
                 let dir = dir.to_path_buf();
-                std::thread::spawn(move || handle(stream, &id, &dir, &model));
+                ACTIVE_HANDLERS.fetch_add(1, Ordering::AcqRel);
+                std::thread::spawn(move || {
+                    let _guard = ActiveHandler;
+                    handle(stream, &id, &dir, &model);
+                });
             }
             Err(_) => std::thread::sleep(Duration::from_millis(5)),
         }

@@ -3,6 +3,7 @@
 mod child;
 pub mod config;
 mod discovery;
+mod http;
 mod pool;
 pub mod registry;
 mod route;
@@ -11,8 +12,10 @@ mod upstream;
 #[cfg(test)]
 pub(crate) mod fixtures;
 
+#[cfg(test)]
+mod tests;
+
 // Consumed by the proxy HTTP and lifecycle modules added in later tasks.
-#[allow(unused_imports)]
 pub(crate) use pool::{Lease, Pools};
 pub use registry::{Entry, Kind, Registry};
 
