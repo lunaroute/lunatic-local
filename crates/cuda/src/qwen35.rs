@@ -258,7 +258,7 @@ pub fn read_nvfp4_expert_scales(g: &Gguf, weight_name: &str, n_expert: usize) ->
 }
 
 /// Two scalar `.scale` values can share one merged row buffer only when both are absent or equal.
-fn scales_match(a: Option<f32>, b: Option<f32>) -> bool {
+pub(crate) fn scales_match(a: Option<f32>, b: Option<f32>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => (x - y).abs() <= 1e-12,
@@ -588,6 +588,9 @@ impl Qwen35Weights {
             m.w_o.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
             m.w_gu.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
             m.w_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            if let Some(r) = &mut m.routed {
+                r.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            }
         }
         Ok(())
     }
@@ -1425,7 +1428,9 @@ impl Qwen35Cuda {
         cluster_free_after: Option<usize>,
     ) -> Result<Self> {
         weights.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
-        if !weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)? {
+        if !weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?
+            && q35_effective_free(&ctx, sm, dev) >= (512usize << 20)
+        {
             let _ = weights.w_output.enable_q8p_screen(&ctx, &kernels, &stream)?;
         }
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
@@ -1629,6 +1634,7 @@ impl Qwen35Cuda {
                 Some(QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?)
             } else {
                 self.weights.w_output.codes = DeviceBuffer::alloc(&self.ctx, 16)?;
+                self.weights.w_output.params = None;
                 self.weights.w_output.q6kp_lo2_off = 0;
                 self.weights.w_output.q4kp_lo2_off = 0;
                 self.weights.w_output.nvfp4_rep_sm120 = false;
@@ -3223,7 +3229,8 @@ impl Qwen35Cuda {
             self.launch_trunk_body_ex(m, Head::AllLogits, save_mtp, false, false, false)?;
             self.verify_logits_warmed[slot] = true;
         }
-        self.sample_logits_rows_gpu(self.scratch.d_logits.ptr(), m, cfg, base_seed, start_out_idx)
+        let logits_ptr = self.dflash.as_ref().map_or(self.scratch.d_logits.ptr(), |df| df.d_logits.ptr());
+        self.sample_logits_rows_gpu(logits_ptr, m, cfg, base_seed, start_out_idx)
     }
 
     /// Read-only DFlash block verify (`m = 2..=16`): leaves `live_slot` GDN/conv state UNTOUCHED
@@ -4045,6 +4052,7 @@ impl Qwen35Cuda {
         if !self.has_mtp
             || n_draft == 0
             || self.tp_ep.is_some()
+            || self.dflash.is_some()
             || !(self.tok_hist.is_empty() || self.mtp_kv_len + 1 == self.tok_hist.len())
         {
             return self.generate_stream_with_burst(prompt, max_new, sample, None, &[], sink);

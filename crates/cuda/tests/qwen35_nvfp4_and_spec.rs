@@ -2121,8 +2121,16 @@ fn hf_nvfp4_readonly_dir_and_zero_scale_guard() -> Result<()> {
     let _override_guard2 = EnvGuard::set("LUNATIC_QSC_CACHE_DIR", override_dir.to_str().unwrap());
     let (g2, _) = open_or_build_hf_cache(&dir_b, true)?;
     assert_eq!(g2.meta.get_str("general.architecture"), Some("qwen35"));
-    assert!(override_dir.join(".lunatic-qwen35-v1-bf16.gguf").is_file(), "override cache gguf missing");
-    assert!(override_dir.join(".lunatic-qwen35-v1-bf16.qsc").is_file(), "override cache qsc missing");
+    let override_files = walk_files(&override_dir);
+    let override_gguf = override_files.iter().find(|p| p.ends_with(".lunatic-qwen35-v1-bf16.gguf"));
+    let override_qsc = override_files.iter().find(|p| p.ends_with(".lunatic-qwen35-v1-bf16.qsc"));
+    assert!(override_gguf.is_some(), "override cache gguf missing: {override_files:?}");
+    assert!(override_qsc.is_some(), "override cache qsc missing: {override_files:?}");
+    assert_ne!(
+        override_gguf.unwrap().parent(),
+        Some(override_dir.as_path()),
+        "override cache must use a per-model hash subdir"
+    );
 
     // Restore directory permissions before the zero-scale fixture.
     std::fs::set_permissions(&dir_b, orig_perm)?;
@@ -2705,18 +2713,21 @@ fn qwen35_dflash_retains_q6kp_and_nvfp4_with_exact_greedy_and_sampled_parity() -
             false,
             Some(&path),
         )?;
+        let nvfp4_hw = eng.sm.has_nvfp4_hw();
         if is_q6k {
             assert!(eng.lm_head_is_q6kp(), "{label}: Q6KP should be enabled");
-        } else {
+        } else if nvfp4_hw {
             assert!(eng.lm_head_is_nvfp4_rep(), "{label}: nvfp4_rep_sm120 should be enabled");
         }
         eng.attach_dflash(&draft_path, &g, &sc)?;
         if is_q6k {
             assert!(eng.lm_head_is_q6kp(), "{label}: Q6KP must remain enabled after attach_dflash");
-        } else {
+        } else if nvfp4_hw {
             assert!(eng.lm_head_is_nvfp4_rep(), "{label}: nvfp4_rep_sm120 must remain enabled after attach_dflash");
         }
-        assert!(eng.dflash_has_unpacked_lm_head(), "{label}: dflash_w_out must be retained next to screened/repacked w_output");
+        if is_q6k || nvfp4_hw {
+            assert!(eng.dflash_has_unpacked_lm_head(), "{label}: dflash_w_out must be retained next to screened/repacked w_output");
+        }
 
         let mut plain = Qwen35Cuda::open_on_device_with_path(
             Device::get(0)?,

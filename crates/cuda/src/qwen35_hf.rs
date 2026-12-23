@@ -311,8 +311,10 @@ fn align_up(v: u64, a: u64) -> u64 {
 }
 
 fn tmp_sibling(path: &Path) -> PathBuf {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("cache");
-    path.with_file_name(format!("{name}.tmp"))
+    path.with_file_name(format!("{name}.pid-{}-{seq}.tmp", std::process::id()))
 }
 
 fn dir_writable(dir: &Path) -> bool {
@@ -339,7 +341,7 @@ fn dir_path_hash(dir: &Path) -> String {
 fn resolve_cache_dir(dir: &Path) -> Result<PathBuf> {
     if let Ok(override_dir) = std::env::var("LUNATIC_QSC_CACHE_DIR") {
         if !override_dir.trim().is_empty() {
-            let p = PathBuf::from(override_dir);
+            let p = PathBuf::from(override_dir).join(dir_path_hash(dir));
             std::fs::create_dir_all(&p).with_context(|| format!("create {}", p.display()))?;
             return Ok(p);
         }

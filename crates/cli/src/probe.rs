@@ -477,6 +477,7 @@ pub fn detect_host() -> HostInfo {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 const DMI_PLACEHOLDERS: &[&str] = &[
     "to be filled by o.e.m.",
     "system product name",
@@ -486,6 +487,7 @@ const DMI_PLACEHOLDERS: &[&str] = &[
 ];
 
 /// Normalize a DMI / device-tree string, dropping firmware placeholders.
+#[cfg(any(target_os = "linux", test))]
 fn sanitize_dmi_value(raw: &str) -> Option<String> {
     let cleaned = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     if cleaned.is_empty() {
@@ -504,12 +506,14 @@ fn sanitize_dmi_value(raw: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn starts_with_ci(haystack: &str, prefix: &str) -> bool {
     haystack
         .get(..prefix.len())
         .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn compose_system_model(
     sys_vendor: Option<&str>,
     product_name: Option<&str>,

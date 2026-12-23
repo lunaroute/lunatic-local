@@ -14,6 +14,7 @@
 
 use crate::params::{Ink2VocabRedArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscQuantXArgs};
 use crate::qsc_cuda::{qsc_pdl_enabled, stream_bytes_per_block, QscLinear, QscMoeExperts};
+use crate::qwen35::{read_nvfp4_expert_scales, read_nvfp4_scalar_scale, scales_match};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     copy_dtod_async, copy_uva_async, Context, Device, DeviceBuffer, Event, GraphExec, HostMappedBuffer, Kernels,
@@ -1536,57 +1537,6 @@ impl CudaPleStore {
 }
 
 // ======================= Weights =======================
-
-/// Raw F32 values of the companion `<stem>.scale` tensor when the source GGUF tensor is `NVFP4`.
-fn read_nvfp4_companion_scales(g: &Gguf, weight_name: &str) -> Result<Option<Vec<f32>>> {
-    let t = g
-        .tensors
-        .iter()
-        .find(|t| t.name == weight_name)
-        .with_context(|| format!("missing GGUF tensor {weight_name}"))?;
-    if t.ty != Some(gguf::GgufType::Nvfp4) {
-        return Ok(None);
-    }
-    let mut sname = weight_name.strip_suffix(".weight").map(|s| format!("{s}.scale"));
-    if !sname.as_deref().is_some_and(|s| g.tensors.iter().any(|t| t.name == s)) {
-        let alt = format!("{weight_name}.scale");
-        sname = g.tensors.iter().any(|t| t.name == alt).then_some(alt);
-    }
-    let Some(sname) = sname else { return Ok(None) };
-    let b = g.tensor_bytes(&sname)?;
-    let n = b.len() / 4;
-    Ok(Some(
-        (0..n)
-            .map(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
-            .collect(),
-    ))
-}
-
-/// Scalar F32 companion `<stem>.scale` for an `NVFP4` GGUF weight (`None` when the tensor is not `NVFP4`).
-pub fn read_nvfp4_scalar_scale(g: &Gguf, weight_name: &str) -> Result<Option<f32>> {
-    Ok(read_nvfp4_companion_scales(g, weight_name)?.and_then(|v| v.first().copied()))
-}
-
-/// Per-expert `[n_expert]` F32 companion `<stem>.scale` for an `NVFP4` GGUF 3D expert weight.
-pub fn read_nvfp4_expert_scales(g: &Gguf, weight_name: &str, n_expert: usize) -> Result<Option<Vec<f32>>> {
-    Ok(read_nvfp4_companion_scales(g, weight_name)?.map(|mut v| {
-        if v.len() == 1 {
-            v.resize(n_expert, v[0]);
-        } else {
-            v.resize(n_expert, 1.0);
-        }
-        v
-    }))
-}
-
-/// Two scalar `.scale` values can share one merged row buffer only when both are absent or equal.
-fn scales_match(a: Option<f32>, b: Option<f32>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => (x - y).abs() <= 1e-12,
-        _ => false,
-    }
-}
 
 fn gguf_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing GGUF tensor {name}"))?;
