@@ -2876,6 +2876,186 @@ extern "C" __global__ __launch_bounds__(512, 2) void gl_df2_dyn_conv2_q8(const _
     lf_pdl_launch();
 }
 
+#if LF_ARCH >= 1200
+LF_DEV uint2 gl_df2_conv2_quad_bf2(
+    const bf16_t* x_cur,
+    const bf16_t* x_prev,
+    const float* base_s,
+    const float* dyn_r,
+    int dim,
+    int ng,
+    int gsz,
+    int c,
+    float d0_g,
+    float d1_g
+) {
+    uint2 x0_u2 = __ldg((const uint2*)(x_cur + c));
+    float4 b0_4 = __ldg((const float4*)(base_s + c));
+    float c0_0 = b0_4.x + ((gsz == 16) ? d0_g : __ldg(dyn_r + (c + 0) / gsz));
+    float c0_1 = b0_4.y + ((gsz == 16) ? d0_g : __ldg(dyn_r + (c + 1) / gsz));
+    float c0_2 = b0_4.z + ((gsz == 16) ? d0_g : __ldg(dyn_r + (c + 2) / gsz));
+    float c0_3 = b0_4.w + ((gsz == 16) ? d0_g : __ldg(dyn_r + (c + 3) / gsz));
+    float y0 = gl_bf2_lo(x0_u2.x) * c0_0;
+    float y1 = gl_bf2_hi(x0_u2.x) * c0_1;
+    float y2 = gl_bf2_lo(x0_u2.y) * c0_2;
+    float y3 = gl_bf2_hi(x0_u2.y) * c0_3;
+    if (x_prev) {
+        uint2 x1_u2 = __ldg((const uint2*)(x_prev + c));
+        float4 b1_4 = __ldg((const float4*)(base_s + dim + c));
+        float c1_0 = b1_4.x + ((gsz == 16) ? d1_g : __ldg(dyn_r + ng + (c + 0) / gsz));
+        float c1_1 = b1_4.y + ((gsz == 16) ? d1_g : __ldg(dyn_r + ng + (c + 1) / gsz));
+        float c1_2 = b1_4.z + ((gsz == 16) ? d1_g : __ldg(dyn_r + ng + (c + 2) / gsz));
+        float c1_3 = b1_4.w + ((gsz == 16) ? d1_g : __ldg(dyn_r + ng + (c + 3) / gsz));
+        y0 = fmaf(gl_bf2_lo(x1_u2.x), c1_0, y0);
+        y1 = fmaf(gl_bf2_hi(x1_u2.x), c1_1, y1);
+        y2 = fmaf(gl_bf2_lo(x1_u2.y), c1_2, y2);
+        y3 = fmaf(gl_bf2_hi(x1_u2.y), c1_3, y3);
+    }
+    return make_uint2(gl_pack_bf16x2(y0, y1), gl_pack_bf16x2(y2, y3));
+}
+#endif
+
+// D3b. Fused side-0 2-tap grouped (`group_size = 16`) causal dynamic convolution + BF16-rounded `NVFP4`
+// activation quantizer (`grid = [m_pad8, 1, 1], block = [<=320, 1, 1]`):
+// p0 = x_bf16 [m, dim], p1 = dyn_f32 [m, 4 * ng], p2 = base [2, 2, dim], p5 = opt_out_bf16 (or 0),
+// p6 = x_fp4, p7 = x_sf (+ x_outer at p7 + m_pad8 * (dim / 16)); i0 = m, i1 = dim, i2 = side (0), i3 = gsz.
+extern "C" __global__ __launch_bounds__(320, 1) void gl_df2_dyn_conv2_nvfp4_sm120(const __grid_constant__ GlimmerDf2Args a) {
+#if LF_ARCH < 1200
+    (void)a;
+#else
+    int m = a.i0;
+    int dim = a.i1;
+    int side = a.i2;
+    int gsz = a.i3;
+    int m_pad8 = (m + 7) & ~7;
+    int m_row = (int)blockIdx.x;
+    if (m_row >= m_pad8 || dim <= 0 || gsz <= 0 || (dim & 63) != 0) return;
+
+    int mb = m_row >> 3;
+    int mr8 = m_row & 7;
+    int n_b64 = dim >> 6;
+    int tid = (int)threadIdx.x;
+    int bdim = (int)blockDim.x;
+    int n_warps = bdim >> 5;
+    uint2* x_fp4 = (uint2*)a.p6;
+    uint32_t* x_sf = (uint32_t*)a.p7;
+    float* x_outer = (float*)((uint8_t*)a.p7 + (int64_t)m_pad8 * (dim >> 4));
+
+    if (m_row >= m) {
+        if (tid == 0) x_outer[m_row] = 0.f;
+        for (int ks = tid; ks < n_b64; ks += bdim) {
+            int64_t base = ((int64_t)mb * n_b64 + ks) * 32 + (mr8 << 2);
+            x_fp4[base + 0] = make_uint2(0u, 0u);
+            x_fp4[base + 1] = make_uint2(0u, 0u);
+            x_fp4[base + 2] = make_uint2(0u, 0u);
+            x_fp4[base + 3] = make_uint2(0u, 0u);
+            x_sf[((int64_t)mb * n_b64 + ks) * 8 + mr8] = 0u;
+        }
+        return;
+    }
+
+    int ng = dim / gsz;
+    int dyn_stride = 4 * ng;
+    const bf16_t* x_cur = ((const bf16_t*)a.p0) + (int64_t)m_row * dim;
+    const bf16_t* x_prev = (m_row > 0) ? (x_cur - dim) : nullptr;
+    const float* dyn_r = ((const float*)a.p1) + (int64_t)m_row * dyn_stride + side * 2 * ng;
+    const float* base_s = ((const float*)a.p2) + (int64_t)side * 2 * dim;
+    uint32_t* out_bf2 = a.p5 ? (uint32_t*)(((bf16_t*)a.p5) + (int64_t)m_row * dim) : nullptr;
+    __shared__ float s_wmax[16];
+
+    if (n_b64 <= bdim) {
+        uint32_t bf2[32];
+        float amax = 0.f;
+        if (tid < n_b64) {
+            int col0 = tid * 64;
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                int c_sub = col0 + sub * 16;
+                float d0_g = (gsz == 16) ? __ldg(dyn_r + tid * 4 + sub) : 0.f;
+                float d1_g = (gsz == 16 && x_prev) ? __ldg(dyn_r + ng + tid * 4 + sub) : 0.f;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    int c = c_sub + q * 4;
+                    uint2 p = gl_df2_conv2_quad_bf2(x_cur, x_prev, base_s, dyn_r, dim, ng, gsz, c, d0_g, d1_g);
+                    bf2[sub * 8 + q * 2 + 0] = p.x;
+                    bf2[sub * 8 + q * 2 + 1] = p.y;
+                    if (out_bf2) {
+                        out_bf2[(c >> 1) + 0] = p.x;
+                        out_bf2[(c >> 1) + 1] = p.y;
+                    }
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p.x)), fabsf(gl_bf2_hi(p.x))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p.y)), fabsf(gl_bf2_hi(p.y))));
+                }
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        if ((tid & 31) == 0) s_wmax[tid >> 5] = amax;
+        __syncthreads();
+        if (tid < 16) {
+            float v = (tid < n_warps) ? s_wmax[tid] : 0.f;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffu, v, off));
+            if (tid == 0) s_wmax[0] = (v > 0.f) ? (v * (1.f / (448.f * 6.f))) : 1.f;
+        }
+        __syncthreads();
+        float outer = s_wmax[0];
+        float inv_o = (outer > 0.f) ? (1.f / outer) : 0.f;
+        if (tid == 0) x_outer[m_row] = outer;
+        if (tid < n_b64) {
+            gl_quant64_bf16reg_to_nvfp4_sm120(bf2, inv_o, mb, mr8, tid, n_b64, x_fp4, x_sf);
+        }
+        return;
+    }
+
+    float amax = 0.f;
+    for (int col4 = tid * 4; col4 < dim; col4 += bdim * 4) {
+        int grp = col4 >> 4;
+        float d0_g = (gsz == 16) ? __ldg(dyn_r + grp) : 0.f;
+        float d1_g = (gsz == 16 && x_prev) ? __ldg(dyn_r + ng + grp) : 0.f;
+        uint2 p = gl_df2_conv2_quad_bf2(x_cur, x_prev, base_s, dyn_r, dim, ng, gsz, col4, d0_g, d1_g);
+        amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p.x)), fabsf(gl_bf2_hi(p.x))));
+        amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p.y)), fabsf(gl_bf2_hi(p.y))));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    if ((tid & 31) == 0) s_wmax[tid >> 5] = amax;
+    __syncthreads();
+    if (tid < 16) {
+        float v = (tid < n_warps) ? s_wmax[tid] : 0.f;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffu, v, off));
+        if (tid == 0) s_wmax[0] = (v > 0.f) ? (v * (1.f / (448.f * 6.f))) : 1.f;
+    }
+    __syncthreads();
+    float outer = s_wmax[0];
+    float inv_o = (outer > 0.f) ? (1.f / outer) : 0.f;
+    if (tid == 0) x_outer[m_row] = outer;
+    for (int ks = tid; ks < n_b64; ks += bdim) {
+        uint32_t bf2[32];
+        int col0 = ks * 64;
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            int c_sub = col0 + sub * 16;
+            float d0_g = (gsz == 16) ? __ldg(dyn_r + ks * 4 + sub) : 0.f;
+            float d1_g = (gsz == 16 && x_prev) ? __ldg(dyn_r + ng + ks * 4 + sub) : 0.f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                int c = c_sub + q * 4;
+                uint2 p = gl_df2_conv2_quad_bf2(x_cur, x_prev, base_s, dyn_r, dim, ng, gsz, c, d0_g, d1_g);
+                bf2[sub * 8 + q * 2 + 0] = p.x;
+                bf2[sub * 8 + q * 2 + 1] = p.y;
+                if (out_bf2) {
+                    out_bf2[(c >> 1) + 0] = p.x;
+                    out_bf2[(c >> 1) + 1] = p.y;
+                }
+            }
+        }
+        gl_quant64_bf16reg_to_nvfp4_sm120(bf2, inv_o, mb, mr8, ks, n_b64, x_fp4, x_sf);
+    }
+#endif
+}
+
 // D4. Commit `count` projected context K/V rows (`attn_k_norm` + normal interleaved RoPE at `frame[0] + tok`)
 // into FP16 `[win, nkv * 64 u32]` K and V rings.
 // p0 = kv_or_k (const float*), p1 = v_in (const float*, 0 when fused `[K | V]`), p2 = k_norm (const float* [128]),

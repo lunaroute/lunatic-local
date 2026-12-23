@@ -3077,4 +3077,204 @@ fn glimmer_q8p_skips_duplicate_df2_w_output_and_single_q_decision_preserves_chat
     Ok(())
 }
 
+#[test]
+fn glimmer_dflash2_slim_q8_conv_and_fused_dyn_conv_nvfp4_parity() -> Result<()> {
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        let mut names = HashSet::new();
+        for &(_, bytes) in tbl {
+            names.extend(cubin_kernel_names(bytes)?);
+        }
+        assert!(
+            names.contains("gl_df2_dyn_conv2_nvfp4_sm120"),
+            "{arch} missing gl_df2_dyn_conv2_nvfp4_sm120"
+        );
+    }
+
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_dflash2_slim_q8_conv_and_fused_dyn_conv_nvfp4_parity: no CUDA GPU");
+        return Ok(());
+    }
+
+    // SAFETY: GPU test runs single-threaded (`--test-threads=1`).
+    unsafe { std::env::set_var("LUNATIC_DFLASH2_VOCAB", "512") };
+    let _g_sl = EnvVarGuard("LUNATIC_DFLASH2_VOCAB");
+
+    let vocab = 2048u32;
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("glimmer_slim_df2.gguf");
+    let qsc_p = tmp.path().join("glimmer_slim_df2.qsc");
+    let df_p = tmp.path().join("dflash_slim_df2.gguf");
+    let df_qsc_p = tmp.path().join("dflash_slim_df2.qsc");
+
+    // `write_glimmer_dflash2_gguf` stores `blk.{l}.{attn,ffn}_conv_proj.weight` and `selector_hidden.weight`
+    // as `GgufType::Bf16` (`30`), matching `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
+    write_glimmer_gguf(&gguf_p, 4, 256, 512, 32, 2, 128, 64, vocab, Canonical::Nvfp4, false)?;
+    write_glimmer_dflash2_gguf(&df_p, 2, 256, 512, 32, 8, 128, 64, vocab, &[1, 2, 3, 4], Canonical::Nvfp4)?;
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    // 1. Verify `draft_conv_canonical()` / `conv_proj_canonical()` across default Sm121a, `LUNATIC_DF2_Q8_CONV=1`, and `LUNATIC_DF2_BF16_CONV=1`.
+    let mut plain_eng = GlimmerCuda::open_default(&g, &sc, 256, 64, true, None, 0, Some(0))?;
+    assert_eq!(plain_eng.draft_conv_canonical(), None);
+
+    {
+        let eng_def = GlimmerCuda::open_default(&g, &sc, 256, 64, true, Some((&dg, &dsc)), 15, Some(0))?;
+        if eng_def.sm == Sm::Sm121a {
+            assert_eq!(
+                eng_def.draft_conv_canonical(),
+                Some(Canonical::Q8),
+                "expected default Sm121a DFlash-2 conv/selector packing to be Canonical::Q8"
+            );
+        } else {
+            assert_eq!(
+                eng_def.draft_conv_canonical(),
+                Some(Canonical::Bf16),
+                "expected non-Sm121a default DFlash-2 conv/selector to remain Canonical::Bf16"
+            );
+        }
+    }
+    {
+        unsafe { std::env::set_var("LUNATIC_DF2_Q8_CONV", "1") };
+        let _g_q8 = EnvVarGuard("LUNATIC_DF2_Q8_CONV");
+        let eng_q8 = GlimmerCuda::open_default(&g, &sc, 256, 64, true, Some((&dg, &dsc)), 15, Some(0))?;
+        assert_eq!(eng_q8.draft_conv_canonical(), Some(Canonical::Q8));
+
+        // `LUNATIC_DF2_BF16_CONV=1` overrides both `Sm121a` default and `LUNATIC_DF2_Q8_CONV=1`.
+        unsafe { std::env::set_var("LUNATIC_DF2_BF16_CONV", "1") };
+        let _g_bf16 = EnvVarGuard("LUNATIC_DF2_BF16_CONV");
+        let eng_bf16 = GlimmerCuda::open_default(&g, &sc, 256, 64, true, Some((&dg, &dsc)), 15, Some(0))?;
+        assert_eq!(eng_bf16.draft_conv_canonical(), Some(Canonical::Bf16));
+    }
+
+    // 2. Direct drafter bit-identity check: fused `gl_df2_dyn_conv2_nvfp4_sm120` + `Q8_0` conv/selector
+    //    must propose the exact same 64-node tree (`tokens` + `parents`) as unfused `LUNATIC_NO_FUSED_NVFP4_QUANT=1`,
+    //    and toggling `LUNATIC_DF2_HEAD_W4A16=1` -> `LUNATIC_DF2_HEAD_W4A4=1` on the same instance must invalidate
+    //    captured CUDA graphs cleanly.
+    {
+        unsafe {
+            std::env::set_var("LUNATIC_DF2_Q8_CONV", "1");
+            std::env::set_var("LUNATIC_DF2_HEAD_W4A4", "1");
+        }
+        let _g_q8 = EnvVarGuard("LUNATIC_DF2_Q8_CONV");
+        let _g_hw4 = EnvVarGuard("LUNATIC_DF2_HEAD_W4A4");
+
+        let dev = Device::get(0)?;
+        let sm = Sm::from_cc(dev.compute_capability()?);
+        let ctx = Context::primary(&dev)?;
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+        let embed_w = MemBuffer::upload_host_mapped_or_device(&ctx, &emb_bytes)?;
+        let mut w_out = QscLinear::upload_full(&ctx, &sc, "output.weight", Some(1.15e-4), false)?;
+        w_out.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+        let d_taps = cuda::runtime::DeviceBuffer::alloc(&ctx, 32 * 4 * 256 * 2)?;
+        d_taps.write(0, &bf16_bytes(16 * 4 * 256, 9191, 0.25))?;
+
+        let mut df2 = GlimmerDFlash2Cuda::open(&dg, &dsc, &g, &ctx, &stream, &w_out, 32, d_taps.ptr(), None)?;
+        assert_eq!(df2.conv_proj_canonical(), Canonical::Q8);
+        df2.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+        df2.commit_taps(&kernels, &stream, d_taps.ptr(), 8, 0)?;
+
+        let mut fused_toks = Vec::new();
+        let mut fused_parents = [0u32; 64];
+        // Run 3 calls to cover warmup -> graph capture -> graph replay!
+        for _ in 0..3 {
+            df2.propose_tree_block(&kernels, &stream, &embed_w, &w_out, 17, 8, 64, &mut fused_toks, &mut fused_parents)?;
+        }
+
+        let mut unfused_toks = Vec::new();
+        let mut unfused_parents = [0u32; 64];
+        {
+            unsafe { std::env::set_var("LUNATIC_NO_FUSED_NVFP4_QUANT", "1") };
+            let _g_nf = EnvVarGuard("LUNATIC_NO_FUSED_NVFP4_QUANT");
+            df2.propose_tree_block(&kernels, &stream, &embed_w, &w_out, 17, 8, 64, &mut unfused_toks, &mut unfused_parents)?;
+        }
+        assert_eq!(fused_toks, unfused_toks, "gl_df2_dyn_conv2_nvfp4_sm120 draft tokens != unfused");
+        assert_eq!(fused_parents, unfused_parents, "gl_df2_dyn_conv2_nvfp4_sm120 tree parents != unfused");
+
+        // Toggle `LUNATIC_DF2_HEAD_W4A16=1` on the same `df2` instance (after graph capture) and back!
+        {
+            unsafe { std::env::set_var("LUNATIC_DF2_HEAD_W4A16", "1") };
+            let _g_hw16 = EnvVarGuard("LUNATIC_DF2_HEAD_W4A16");
+            let mut w16_toks = Vec::new();
+            let mut w16_parents = [0u32; 64];
+            for _ in 0..2 {
+                df2.propose_tree_block(&kernels, &stream, &embed_w, &w_out, 17, 8, 64, &mut w16_toks, &mut w16_parents)?;
+            }
+            assert_eq!(w16_toks.len(), 64);
+            assert_eq!(w16_toks[0], 17);
+        }
+        let mut replay_toks = Vec::new();
+        let mut replay_parents = [0u32; 64];
+        for _ in 0..2 {
+            df2.propose_tree_block(&kernels, &stream, &embed_w, &w_out, 17, 8, 64, &mut replay_toks, &mut replay_parents)?;
+        }
+        assert_eq!(replay_toks, fused_toks, "W4A16 -> W4A4 graph recapture failed to restore exact W4A4 tree");
+        assert_eq!(replay_parents, fused_parents);
+    }
+
+    // 3. Greedy (`TREE=0`, `TREE=32`, `TREE=64`) and `T = 0.6` sampled 24-token generations with
+    //    `Q8_0` conv/selector + fused `gl_df2_dyn_conv2_nvfp4_sm120` + `LUNATIC_DF2_HEAD_W4A4=1`
+    //    produce 24/24 exact target-verified parity against `--no-draft` `M = 1`!
+    let prompt: Vec<u32> = (0..24u32).map(|i| (i * 19 + 7) % (vocab - 32)).collect();
+    plain_eng.reset()?;
+    let (plain_greedy, _) = plain_eng.generate_stream(&prompt, 24, None, &mut |_| true)?;
+
+    let sample_cfg = CudaSampleCfg {
+        temp: 0.6,
+        top_k: 20,
+        top_p: 0.95,
+        min_p: 0.0,
+    };
+    let seed = 606_060u64;
+    let plain_sampled = {
+        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        plain_eng.reset()?;
+        let (ids, st) = plain_eng.generate_stream(&prompt, 24, Some((&sample_cfg, seed)), &mut |_| true)?;
+        assert_eq!(st.drafted, 0);
+        ids
+    };
+    assert_eq!(plain_greedy.len(), 24);
+    assert_eq!(plain_sampled.len(), 24);
+
+    unsafe {
+        std::env::set_var("LUNATIC_DF2_Q8_CONV", "1");
+        std::env::set_var("LUNATIC_DF2_HEAD_W4A4", "1");
+    }
+    let _g_q8 = EnvVarGuard("LUNATIC_DF2_Q8_CONV");
+    let _g_hw4 = EnvVarGuard("LUNATIC_DF2_HEAD_W4A4");
+
+    for &tree_env in &["0", "32", "64"] {
+        unsafe { std::env::set_var("LUNATIC_GLIMMER_TREE", tree_env) };
+        let _g_tree = EnvVarGuard("LUNATIC_GLIMMER_TREE");
+
+        let mut spec_eng = GlimmerCuda::open_default(&g, &sc, 256, 64, true, Some((&dg, &dsc)), 15, Some(0))?;
+        assert_eq!(spec_eng.draft_conv_canonical(), Some(Canonical::Q8));
+        assert_eq!(spec_eng.shortlist_len(), Some(512));
+
+        let (spec_greedy, st_g) = spec_eng.generate_stream(&prompt, 24, None, &mut |_| true)?;
+        assert_eq!(
+            spec_greedy, plain_greedy,
+            "greedy 24/24 parity failed for slim DFlash-2 (TREE={tree_env})"
+        );
+        assert!(st_g.drafted > 0 && st_g.rounds > 0);
+
+        spec_eng.reset()?;
+        let (spec_sampled, st_s) =
+            spec_eng.generate_stream(&prompt, 24, Some((&sample_cfg, seed)), &mut |_| true)?;
+        assert_eq!(
+            spec_sampled, plain_sampled,
+            "T=0.6 sampled 24/24 parity failed for slim DFlash-2 (TREE={tree_env})"
+        );
+        assert!(st_s.drafted > 0 && st_s.rounds > 0);
+    }
+
+    Ok(())
+}
 

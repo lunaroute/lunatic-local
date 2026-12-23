@@ -1381,6 +1381,10 @@ impl GlimmerCuda {
         self.dflash2.as_ref().and_then(GlimmerDFlash2Cuda::shortlist_len)
     }
 
+    pub fn draft_conv_canonical(&self) -> Option<Canonical> {
+        self.dflash2.as_ref().map(GlimmerDFlash2Cuda::conv_proj_canonical)
+    }
+
     pub fn lm_head_is_q6kp(&self) -> bool {
         self.weights.w_output.is_q6kp()
     }
