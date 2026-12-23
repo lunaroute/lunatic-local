@@ -175,6 +175,8 @@ For a smaller memory budget, see the [16 GB Mac](https://github.com/lunaroute/lu
 
 On Linux integrated Vulkan, run `lunatic-local info model.gguf --ctx 1024 --slots 1` in the same memory scope and with the same options as `serve`. `probe` is an estimate. The loader reserves space for the trunk, context, scratch and staging, then splits large expert pools across Vulkan buffers. Under pressure it can omit extra history banks, an automatic drafter or a sibling vision projector; check the startup report. Bundled sidecars need substantial additional disk space. `LUNATIC_MOE_DIRECT_GGUF=1` selects a smaller sidecar **at creation**, not direct I/O. See [Linux Arc B390 measurements](docs/BENCHMARKS.md#linux-vulkan-moe-streaming-on-arc-b390) and [16 GiB Apple M4 measurements](docs/BENCHMARKS.md#moe-nvme-expert-streaming-on-16-gib-apple-silicon).
 
+**Drafting with streamed experts on Arc B390:** Qwen4 supports [DFlash-2 and prediction-based lookup](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#drafting-with-nvme-expert-streaming). With an 8 GiB expert budget, DFlash-2 improved short Mix-33G Python and JSON decode by 29% and 45% over `--no-draft`, but not prose. [Streamed MTP results](docs/BENCHMARKS.md#qwen4-drafting-with-streamed-experts) are experimental; the Linux Vulkan server disables native MTP when streaming experts.
+
 **3. Run a read-only task with Claude Code.** With the `claude` CLI installed, open a second terminal in a trusted project that has a `README.md`. Check that the server lists your model, then start the agent:
 
 ```bash

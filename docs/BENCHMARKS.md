@@ -1072,6 +1072,8 @@ At 32K capacity, one slot and 38 prompt tokens, sampled coding decode improved f
 
 ### Sampled Qwen4 Responses on Arc B390
 
+These runs kept the routed experts resident. For the separate greedy HTTP comparison, see [Qwen4 drafting with streamed experts](#qwen4-drafting-with-streamed-experts).
+
 Core Ultra X7 358H, Mesa 26.3.1 ANV, 32 GB UMA, AC power. These are **short prompts with a 32K context limit**, not 32K-token prompts. Each pair compares the same GGUF before and after cached logit readback and single-pass sampled verification. Two fresh servers per build, A/B/B/A order, one MTP proposal, reasoning off, seed 42. All short responses matched in text hash and token count.
 
 | Qwen4-35B-A3B, 128 output tokens | Stream decode tok/s | Change | Wall tok/s including TTFT |
@@ -1389,6 +1391,8 @@ Measured on a **10-core Apple M4 (16.0 GiB UMA, `11.84 GiB` Metal working set, m
 
 Intel Core Ultra X7 358H, Arc B390 (`8086:b082`, Mesa ANV 26.3.1), 30.88 GiB RAM, 23.16 GiB Vulkan heap, 4095 MiB maximum storage descriptor, XPG MARS 970 PLUS NVMe, Btrfs on encrypted storage. The Qwen3.6-35B-A3B Q8_0 GGUF alone is **34.37 GiB**. Qwen4-35B-A3B Mix-33G is a different 30.83 GiB GGUF with embedded PLE, **not** Qwen4 Q8. Both keep their original weights and default routing (bias 0).
 
+The following storage comparisons used `--no-draft`. Expert lookahead prefetches weights, not tokens. See [Qwen4 drafting with streamed experts](#qwen4-drafting-with-streamed-experts) for a separate equal-budget comparison.
+
 **Bundled, 512 MiB pool budget.** Three new processes per configuration, comparing stock (`c30cd85`), buffered (`194706c`) and the imported candidate (`4a42dd8`). The candidate allocated 534,773,760 pool bytes in one group for Q8 and 536,870,912 in two groups for Mix. Medians, with the range across trials in parentheses. Time to first token (TTFT) and post-first-token decode refer to the 32-token sky request. The repeat on Mix-33G had an exact prompt cache hit (1 ms TTFT); Q8 had none. This is short greedy generation, not sustained throughput.
 
 | Model and build | Initial TTFT ms | Initial tok/s | Repeat tok/s | Peak scope GiB | Process reads GiB |
@@ -1421,6 +1425,53 @@ python3 scripts/bench_moe_b390.py --baseline "$stock" --candidate "$bin" --model
 ```
 
 Use an unmodified `c30cd85` release for `$stock`. The script uses a fresh `systemd-run --user --scope` per server (10 GiB and zero swap for 512 MiB), `--ctx 1024 --slots 1 --no-draft --no-mmproj --no-moe-profile`, loopback HTTP, temperature zero and reasoning off. After `/v1/models` it asks for the capitals of France and Japan, then “Explain why the sky looks blue in three sentences.” (32 output tokens), then repeats the sequence on the same server. It compares text and token counts and verifies both streaming headers and clean SIGTERM. Initial and repeat describe **request sequences**; the sky prompt is not the first request after loading. TTFT is server `first_ms`; decode is `(tokens − 1) / (total − first)` in seconds. Use `--auto` instead of `--cache-mb` to omit both overrides on the candidate. The stock reference always uses 512 MiB; larger caches are correctness checks, not equal-budget speed comparisons.
+
+#### Qwen4 drafting with streamed experts
+
+**What works in `90e7cd0`:** Qwen4 can use DFlash-2 and BurstEdit while streaming experts. Linux Vulkan disables native MTP during expert streaming. The MTP and modified verification-cost rows below come from a local prototype, **not** a release option. Streaming the Engram/PLE table alone does not imply expert streaming.
+
+On the B390 above, the [greedy HTTP recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#drafting-with-nvme-expert-streaming) used Qwen4-35B-A3B Mix-33G, the same bundled `.moe.qsc`, four `O_DIRECT` readers and an **8 GiB expert budget** across three buffer groups. Each server ran in a 15 GiB no-swap scope with one slot and a 1,024-token context. It handled four distinct requests in order: prose, Python merge sort, repetitive JSON and an exact copy with `prediction`. Each generated 64 tokens with no prompt-cache hit. The expert cache persisted between requests. These are short examples, not sustained rates.
+
+**Median decode tok/s**, three processes per row. Percentages compare median rates with `--no-draft`, excluding time to first token. Plain and DFlash-2 used the unmodified server, alternating which ran first in each pair. Lookup used two unmodified and one instrumented process. Both prototypes used instrumented builds.
+
+| Mode | Prose | Python | JSON | Copy + prediction |
+|---|---:|---:|---:|---:|
+| Plain (`--no-draft`) | 18.61 | 16.61 | 16.09 | 19.71 |
+| Lookup only (no neural drafter) | 18.47 | 14.38 | 17.19 | 70.31 |
+| DFlash-2, adaptive block 8 | 18.08 (−2.8%) | 21.40 (+28.9%) | 23.31 (+44.9%) | 50.93 (+158.4%) |
+| Prototype: resident MTP, one proposal | 20.84 (+12.0%) | 19.38 (+16.7%) | 14.92 (−7.3%) | 26.32 (+33.5%) |
+| Prototype: DFlash-2 with SSD cost estimates | 17.80 | 23.97 | 26.58 | 49.84 |
+
+**MTP vs plain.** MTP improved prose and Python but slowed JSON. In the instrumented runs, prose and Python used MTP alone (21/42 and 31/32 proposals accepted). Lookup also contributed to JSON and copy, so the last two columns do **not** isolate MTP. The copy request supplied the same source in both the prompt and `prediction`; lookup alone accepted 59/59 proposals in three rounds. This is not a general editing benchmark.
+
+| Plain → resident MTP prototype | Median TTFT ms | Median total ms | NVMe MiB/output token, including prefill |
+|---|---:|---:|---:|
+| Prose | 791 → 829 | 4,177 → 3,833 | 123 → 93 |
+| Python | 672 → 671 | 4,466 → 3,923 | 136 → 115 |
+| JSON | 689 → 740 | 4,592 → 4,975 | 158 → 137 |
+| Copy + prediction | 792 → 997 | 4,025 → 3,400 | 107 → 96 |
+
+The prototype kept block 40 resident, including 528 MiB of Q5_K expert projections, while streaming the 40 trunk layers. Sampled DRM GTT residency rose from about 3.29 to 4.02 GiB. This counter does not measure total RAM. Simply enabling MTP left the draft input zero after batched prefill. The prototype ran the missing MTP KV update and checked that all 32,768 bytes of the staged hidden state matched the trunk's final row. This does not establish full KV or rollback correctness.
+
+**DFlash-2 vs plain.** Python ranged from 17.39 to 23.32 tok/s with DFlash-2 versus 16.58–16.65 plain. Median total time fell from 4,466 to 3,589 ms on Python and 4,592 to 3,458 ms on JSON, but rose from 4,177 to 4,259 ms on prose. The SSD-cost prototype kept the existing adaptive policy but assigned fixed relative costs of 1, 1.68 and 2.85 to 2-, 4- and 8-row verification. It did not measure SSD speed online.
+
+**Smaller cache, exploratory only.** One instrumented process per mode, **512 MiB** of expert slots in a 10 GiB no-swap scope. Forcing all rows also bypassed the neural governor. Larger blocks can fetch more distinct experts even when the first proposal is rejected.
+
+| Decode tok/s | Prose | Python | JSON | Copy + prediction |
+|---|---:|---:|---:|---:|
+| Plain | 8.60 | 7.84 | 7.60 | 8.28 |
+| Lookup only | 8.47 | 6.94 | 7.14 | 27.51 |
+| Adaptive DFlash-2 | 7.84 | 10.53 | 13.03 | 22.21 |
+| Forced DFlash-2 block 2 | 6.32 | 7.69 | 8.00 | 8.39 |
+| Forced DFlash-2 block 4 | 3.75 | 8.98 | 9.85 | 10.67 |
+| Forced DFlash-2 block 8 | 2.69 | 9.29 | 13.29 | 22.13 |
+| Prototype: resident MTP, one proposal | 7.83 | 6.27 | 7.87 | 13.12 |
+| Prototype: resident MTP, three proposals | 5.41 | 9.95 | 9.53 | 13.07 |
+| Prototype: DFlash-2 with SSD cost estimates | 7.59 | 11.60 | 13.51 | 23.57 |
+
+On prose, forced block 8 accepted 19/307 proposals. **Decode-only** NVMe reads rose from 379 MiB per token plain to 1,238 MiB forced, versus 394 MiB adaptive. JSON accepted 56/56 and reads fell from 505 to 298 MiB forced. The adaptive copy trial overlapped a build. NVMe measurements use system-wide sector counters and can include unrelated traffic; they are not the logical HTTP read counters.
+
+Across 26 fresh servers (including two extra instrumented 8 GiB controls), all 104 responses matched their respective plain text and token count. All 72 instrumented token ID sequences matched; the unmodified server exposed only text and counts. No scope swapped or hit OOM. These trials did not cover sampling, long contexts, automatic cache sizing, Qwen3.x or other hardware.
 
 ### MoE NVMe expert streaming on 16 GiB Apple Silicon
 
