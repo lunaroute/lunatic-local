@@ -3810,19 +3810,21 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_transitions(const __
     lf_pdl_launch();
 }
 
-// D7b. Exact 15-Step `16x16` Viterbi DP Candidate Selector (`grid = [1, 1, 1], block = [256, 1, 1]`):
+// D7b. Exact 15-Step `16x16` Backward-Discounted Viterbi Bellman DP Selector (`grid = [1, 1, 1], block = [256, 1, 1]`):
 // p0 = frame (frame[1] = anchor), p4 = top_vals [steps, top_k], p5 = top_ids [steps, top_k],
 // p6 = out_block [1 + steps], p8 = trans_out [16 + (steps - 1) * 256].
-// i0 = steps (<= 15), i2 = top_k (<= 16).
+// i0 = steps (<= 15), i2 = top_k (<= 16), f0 = future discount gamma in [0, 1]
+// (`gamma = 1` -> undiscounted Viterbi; `gamma = 0` -> myopic Markov walk; `gamma in (0, 1)` -> speculative horizon-discounted Bellman DP).
 extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_selector_viterbi(const __grid_constant__ GlimmerDf2Args a) {
     lf_pdl_wait();
     __shared__ float s_dp[16];
-    __shared__ float s_next_dp[16];
-    __shared__ uint8_t s_backptr[16][16];
+    __shared__ float s_prev_dp[16];
+    __shared__ uint8_t s_nextptr[16][16];
 
     int tid = (int)threadIdx.x;
     int steps = a.i0;
     int K = a.i2;
+    float gamma = a.f0;
     const uint32_t* frame = (const uint32_t*)a.p0;
     const float* top_vals = (const float*)a.p4;
     const int32_t* top_ids = (const int32_t*)a.p5;
@@ -3836,37 +3838,36 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_selector_viterbi(con
     }
 
     if (tid < 16) {
-        s_dp[tid] = (tid < K) ? (top_vals[tid] + trans_out[tid]) : -FLT_MAX;
-        s_backptr[0][tid] = 0u;
+        s_dp[tid] = (tid < K) ? top_vals[(int64_t)(steps - 1) * K + tid] : -FLT_MAX;
     }
     __syncthreads();
 
-    int k = tid >> 4; // 0..15 (target candidate column at step s)
-    int p = tid & 15; // 0..15 (predecessor candidate column at step s-1)
-    for (int s = 1; s < steps; ++s) {
-        float cand_v = (k < K && p < K)
-            ? (s_dp[p] + trans_out[16 + ((s - 1) * 16 + p) * 16 + k])
+    int p = tid >> 4; // 0..15 (predecessor candidate column at step s-1)
+    int k = tid & 15; // 0..15 (successor candidate column at step s)
+    for (int s = steps - 1; s >= 1; --s) {
+        float cand_v = (p < K && k < K)
+            ? (trans_out[16 + ((s - 1) * 16 + p) * 16 + k] + s_dp[k])
             : -FLT_MAX;
-        int32_t pred_vid = (p < K) ? top_ids[(int64_t)(s - 1) * K + p] : 0x7FFFFFFF;
-        int best_p = p;
+        int32_t succ_vid = (k < K) ? top_ids[(int64_t)s * K + k] : 0x7FFFFFFF;
+        int best_k = k;
 #pragma unroll
         for (int off = 8; off > 0; off >>= 1) {
             float ov = __shfl_xor_sync(0xffffffffu, cand_v, off);
-            int32_t ovid = __shfl_xor_sync(0xffffffffu, pred_vid, off);
-            int op = __shfl_xor_sync(0xffffffffu, best_p, off);
-            if (ov > cand_v || (ov == cand_v && (ovid < pred_vid || (ovid == pred_vid && op < best_p)))) {
+            int32_t ovid = __shfl_xor_sync(0xffffffffu, succ_vid, off);
+            int ok = __shfl_xor_sync(0xffffffffu, best_k, off);
+            if (ov > cand_v || (ov == cand_v && (ovid < succ_vid || (ovid == succ_vid && ok < best_k)))) {
                 cand_v = ov;
-                pred_vid = ovid;
-                best_p = op;
+                succ_vid = ovid;
+                best_k = ok;
             }
         }
-        if (p == 0 && k < K) {
-            s_next_dp[k] = top_vals[(int64_t)s * K + k] + cand_v;
-            s_backptr[s][k] = (uint8_t)best_p;
+        if (k == 0 && p < K) {
+            s_prev_dp[p] = fmaf(gamma, cand_v, top_vals[(int64_t)(s - 1) * K + p]);
+            s_nextptr[s - 1][p] = (uint8_t)best_k;
         }
         __syncthreads();
         if (tid < K) {
-            s_dp[tid] = s_next_dp[tid];
+            s_dp[tid] = s_prev_dp[tid];
         }
         __syncthreads();
     }
@@ -3877,18 +3878,18 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_selector_viterbi(con
         int32_t best_vid = 0x7FFFFFFF;
         int cur_k = 0;
         for (int c = 0; c < K; ++c) {
-            float v = s_dp[c];
-            int32_t vid = top_ids[(int64_t)(steps - 1) * K + c];
+            float v = trans_out[c] + s_dp[c];
+            int32_t vid = top_ids[c];
             if (v > best_v || (v == best_v && vid < best_vid)) {
                 best_v = v;
                 best_vid = vid;
                 cur_k = c;
             }
         }
-        for (int s = steps - 1; s >= 0; --s) {
+        for (int s = 0; s < steps; ++s) {
             out_block[1 + s] = (uint32_t)top_ids[(int64_t)s * K + cur_k];
-            if (s > 0) {
-                cur_k = (int)s_backptr[s][cur_k];
+            if (s + 1 < steps) {
+                cur_k = (int)s_nextptr[s][cur_k];
             }
         }
     }

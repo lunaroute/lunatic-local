@@ -1433,20 +1433,33 @@ fn glimmer_dflash2_inherits_target_logit_scale_and_viterbi_beats_greedy_trap() -
     let g = Gguf::open(&tgt_p)?;
     let dg = Gguf::open(&df_p)?;
 
-    // 1. Scale & softcap inheritance from target GGUF when omitted by `dflash` GGUF
-    let inherited = GlimmerDFlash2Config::from_gguf_with_target(&dg, Some(&g), 256)?;
-    assert!(
-        (inherited.logit_scale - 0.196_116_13).abs() < 1e-6,
-        "expected inherited logit_scale ~0.19611613, got {}",
-        inherited.logit_scale
-    );
-    assert!(
-        (inherited.final_logit_softcapping - 20.0).abs() < 1e-6,
-        "expected inherited final_logit_softcapping 20.0, got {}",
-        inherited.final_logit_softcapping
+    // 1. `DFlash2DraftModel` (`model_type = "qwen3"`) folds its ~0.2x scale into `draft_norm`,
+    //    so omitting `dflash.logit_scale` / `dflash.final_logit_softcapping` must keep `(1.0, 0.0)`
+    //    even when paired with a `logit_scale = 0.196116, final_logit_softcapping = 20.0` target
+    //    (preventing a 5.1x unary collapse against `selector_predecessor · selector_successor`),
+    //    while honoring explicit `LUNATIC_DF2_LOGIT_SCALE` / `LUNATIC_DF2_SOFTCAP` overrides.
+    let paired = GlimmerDFlash2Config::from_gguf_with_target(&dg, Some(&g), 256)?;
+    assert_eq!(
+        (paired.logit_scale, paired.final_logit_softcapping),
+        (1.0, 0.0),
+        "expected unscaled (1.0, 0.0) when omitted by DFlash-2 GGUF, got ({}, {})",
+        paired.logit_scale,
+        paired.final_logit_softcapping
     );
     let standalone = GlimmerDFlash2Config::from_gguf_with_target(&dg, None, 256)?;
     assert_eq!((standalone.logit_scale, standalone.final_logit_softcapping), (1.0, 0.0));
+    {
+        // SAFETY: GPU test runs single-threaded (`--test-threads=1`).
+        unsafe {
+            std::env::set_var("LUNATIC_DF2_LOGIT_SCALE", "0.19611613");
+            std::env::set_var("LUNATIC_DF2_SOFTCAP", "20.0");
+        }
+        let _g_sc = EnvVarGuard("LUNATIC_DF2_LOGIT_SCALE");
+        let _g_cap = EnvVarGuard("LUNATIC_DF2_SOFTCAP");
+        let overridden = GlimmerDFlash2Config::from_gguf_with_target(&dg, Some(&g), 256)?;
+        assert!((overridden.logit_scale - 0.196_116_13).abs() < 1e-6);
+        assert!((overridden.final_logit_softcapping - 20.0).abs() < 1e-6);
+    }
 
     // 2. Live GPU 3-step Viterbi DP vs myopic greedy walk (`LUNATIC_GLIMMER_VITERBI=0`)
     sidecar::build(&g, &tgt_qsc_p, 4096)?;

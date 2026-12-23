@@ -59,7 +59,7 @@ impl GlimmerDFlash2Config {
         Self::from_gguf_with_target(g, None, target_vocab)
     }
 
-    pub fn from_gguf_with_target(dg: &Gguf, g_tgt: Option<&Gguf>, target_vocab: usize) -> Result<Self> {
+    pub fn from_gguf_with_target(dg: &Gguf, _g_tgt: Option<&Gguf>, target_vocab: usize) -> Result<Self> {
         ensure!(
             Self::is_dflash2_gguf(dg),
             "{} is not a DFlash-2 GGUF (expected general.architecture=dflash + selector_hidden.weight)",
@@ -83,17 +83,18 @@ impl GlimmerDFlash2Config {
         let conv_group_size = m.get_u32("dflash.conv_group_size").unwrap_or(16) as usize;
         let selector_rank = m.get_u32("dflash.selector_rank").unwrap_or(256) as usize;
         let selector_top_k = m.get_u32("dflash.selector_top_k").unwrap_or(16) as usize;
+        // `DFlash2DraftModel` (`model_type = "qwen3"`) folds its ~0.2x scale into `draft_norm` so unary
+        // `lm_head(draft_norm(x))` logits match `selector_predecessor · selector_successor` without
+        // inheriting `target.logit_scale` (`0.196116`) or `target.final_logit_softcapping` (`20.0`).
         let logit_scale = std::env::var("LUNATIC_DF2_LOGIT_SCALE")
             .ok()
             .and_then(|s| s.parse().ok())
             .or_else(|| m.get_f32("dflash.logit_scale"))
-            .or_else(|| g_tgt.and_then(|gt| gt.meta.get_f32("muse-glimmer.logit_scale")))
             .unwrap_or(1.0);
         let final_logit_softcapping = std::env::var("LUNATIC_DF2_SOFTCAP")
             .ok()
             .and_then(|s| s.parse().ok())
             .or_else(|| m.get_f32("dflash.final_logit_softcapping"))
-            .or_else(|| g_tgt.and_then(|gt| gt.meta.get_f32("muse-glimmer.final_logit_softcapping")))
             .unwrap_or(0.0);
         let sliding_window = m.get_u32("dflash.attention.sliding_window").unwrap_or(2048) as usize;
         let causal = m.get_bool("dflash.attention.causal").unwrap_or(false);
@@ -631,7 +632,7 @@ pub struct GlimmerDFlash2Cuda {
     fixed_taps_ptr: u64,
     commit_warmed: [bool; DF2_MAX_BLOCK + 1],
     commit_graphs: [Option<GraphExec>; DF2_MAX_BLOCK + 1],
-    viterbi_captured_mode: Option<bool>,
+    viterbi_captured_mode: Option<(bool, u32)>,
     propose8_warmed: bool,
     propose16_warmed: bool,
     propose16_tree_warmed: bool,
@@ -1659,7 +1660,7 @@ impl GlimmerDFlash2Cuda {
             i3: top_k,
             ..Default::default()
         };
-        let default_tree_temp = if self.cfg.logit_scale < 0.5 { 2.0 } else { 0.5 };
+        let default_tree_temp = if self.cfg.logit_scale < 0.5 { 2.0 } else { 0.65 };
         let tree_temp: f32 = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1667,6 +1668,11 @@ impl GlimmerDFlash2Cuda {
         let use_viterbi = std::env::var("LUNATIC_GLIMMER_VITERBI")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
+        let viterbi_gamma: f32 = std::env::var("LUNATIC_GLIMMER_VITERBI_GAMMA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.20f32)
+            .clamp(0.0, 1.0);
         let tree_n = tree_nodes.filter(|&tn| matches!(tn, 16 | 32) && block_m == 16 && self.cfg.block_size == 16);
         let mut trans_args = GlimmerDf2Args {
             p0: self.d_frame.ptr(),
@@ -1730,6 +1736,7 @@ impl GlimmerDFlash2Cuda {
                     p8: self.d_trans.ptr(),
                     i0: steps as i32,
                     i2: top_k,
+                    f0: viterbi_gamma,
                     ..Default::default()
                 };
                 kernels.launch(
@@ -1788,8 +1795,14 @@ impl GlimmerDFlash2Cuda {
         let use_viterbi = std::env::var("LUNATIC_GLIMMER_VITERBI")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        if self.viterbi_captured_mode != Some(use_viterbi) {
-            self.viterbi_captured_mode = Some(use_viterbi);
+        let viterbi_gamma: f32 = std::env::var("LUNATIC_GLIMMER_VITERBI_GAMMA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.20f32)
+            .clamp(0.0, 1.0);
+        let vit_key = (use_viterbi, viterbi_gamma.to_bits());
+        if self.viterbi_captured_mode != Some(vit_key) {
+            self.viterbi_captured_mode = Some(vit_key);
             self.propose8_warmed = false;
             self.propose16_warmed = false;
             self.propose8_graph = None;
@@ -1915,7 +1928,7 @@ impl GlimmerDFlash2Cuda {
         let frame = [cur_pos as u32, anchor, cur_pos as u32, 0u32];
         self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
 
-        let default_tree_temp = if self.cfg.logit_scale < 0.5 { 2.0 } else { 0.5 };
+        let default_tree_temp = if self.cfg.logit_scale < 0.5 { 2.0 } else { 0.65 };
         let tree_temp: f32 = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
             .ok()
             .and_then(|v| v.parse().ok())

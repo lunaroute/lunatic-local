@@ -350,7 +350,7 @@ __device__ __forceinline__ void gl_post_norm(const GlimmerPostArgs& a) {
 
 // ======================= Attention kernels =======================
 
-extern "C" __global__ __launch_bounds__(512, 2) void gl_post_norm_res_pre_norm_q8(const __grid_constant__ GlimmerPostArgs a) {
+extern "C" __global__ LF_LB_SM121(512, 2, 1) void gl_post_norm_res_pre_norm_q8(const __grid_constant__ GlimmerPostArgs a) {
     gl_post_norm<false>(a);
 }
 
@@ -2441,7 +2441,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void gl_gemm_q4k_m16_tiled4(cons
     gl_tiled_m16<false>(a, blockIdx.x, blockIdx.y);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4) void gl_gemm_q4k_m16_compact(const __grid_constant__ GlimmerGemmArgs a) {
+extern "C" __global__ LF_LB_SM121(128, 4, 3) void gl_gemm_q4k_m16_compact(const __grid_constant__ GlimmerGemmArgs a) {
     gl_tiled_m16<true>(a, blockIdx.x, blockIdx.y);
 }
 
@@ -2470,7 +2470,7 @@ LF_DEV void gl_tiled_group(const GlimmerGemmGroup& group) {
 extern "C" __global__ __launch_bounds__(128, 4) void gl_group_q4k_m16(const __grid_constant__ GlimmerGemmGroup a) {
     gl_tiled_group<false>(a);
 }
-extern "C" __global__ __launch_bounds__(128, 4) void gl_group_q4k_m16_compact(const __grid_constant__ GlimmerGemmGroup a) {
+extern "C" __global__ LF_LB_SM121(128, 4, 3) void gl_group_q4k_m16_compact(const __grid_constant__ GlimmerGemmGroup a) {
     gl_tiled_group<false, true>(a);
 }
 extern "C" __global__ __launch_bounds__(128, 4) void gl_group_q4k_m1(const __grid_constant__ GlimmerGemmGroup a) {

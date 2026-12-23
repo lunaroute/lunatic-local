@@ -138,9 +138,9 @@ LF_DEV void gl_prefill_tile(const QscLinearArgs& a) {
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void gl_prefill_q4k_64x128(const __grid_constant__ QscLinearArgs a) {
+extern "C" __global__ LF_LB_SM121(256, 2, 1) void gl_prefill_q4k_64x128(const __grid_constant__ QscLinearArgs a) {
     gl_prefill_tile<false>(a);
 }
-extern "C" __global__ __launch_bounds__(256, 2) void gl_prefill_q4k_compact_64x128(const __grid_constant__ QscLinearArgs a) {
+extern "C" __global__ LF_LB_SM121(256, 2, 1) void gl_prefill_q4k_compact_64x128(const __grid_constant__ QscLinearArgs a) {
     gl_prefill_tile<true>(a);
 }

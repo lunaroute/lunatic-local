@@ -368,9 +368,19 @@ LF_DEV void qsc_accum_b32_spec(
         uint32_t w2 = qsc_sub32_4(((ql0.z >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.z >> qh_sh) & 0x03030303u) << 4));
         uint32_t w3 = qsc_sub32_4(((ql0.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.w >> qh_sh) & 0x03030303u) << 4));
         int id0[MAX_M];
-        for (int p = 0; p < n_m; ++p) {
-            int4 xlo = __ldg((const int4*)(xq4_base + (int64_t)x_row_id(p) * k4 + s0 * 4));
-            id0[p] = __dp4a((int)w0, xlo.x, __dp4a((int)w1, xlo.y, __dp4a((int)w2, xlo.z, __dp4a((int)w3, xlo.w, 0))));
+        if constexpr (MAX_M <= 4) {
+#pragma unroll
+            for (int p = 0; p < MAX_M; ++p) {
+                if (p < n_m) {
+                    int4 xlo = __ldg((const int4*)(xq4_base + (int64_t)x_row_id(p) * k4 + s0 * 4));
+                    id0[p] = __dp4a((int)w0, xlo.x, __dp4a((int)w1, xlo.y, __dp4a((int)w2, xlo.z, __dp4a((int)w3, xlo.w, 0))));
+                }
+            }
+        } else {
+            for (int p = 0; p < n_m; ++p) {
+                int4 xlo = __ldg((const int4*)(xq4_base + (int64_t)x_row_id(p) * k4 + s0 * 4));
+                id0[p] = __dp4a((int)w0, xlo.x, __dp4a((int)w1, xlo.y, __dp4a((int)w2, xlo.z, __dp4a((int)w3, xlo.w, 0))));
+            }
         }
         uint4 ql1 = __ldg((const uint4*)(qlp + 16));
         uint4 qh1 = __ldg((const uint4*)(qhp + 16));
@@ -378,13 +388,27 @@ LF_DEV void qsc_accum_b32_spec(
         w1 = qsc_sub32_4(((ql1.y >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.y >> qh_sh) & 0x03030303u) << 4));
         w2 = qsc_sub32_4(((ql1.z >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.z >> qh_sh) & 0x03030303u) << 4));
         w3 = qsc_sub32_4(((ql1.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.w >> qh_sh) & 0x03030303u) << 4));
-        for (int p = 0; p < n_m; ++p) {
-            int rid = x_row_id(p);
-            int4 xhi = __ldg((const int4*)(xq4_base + (int64_t)rid * k4 + s0 * 4 + 4));
-            int id1 = __dp4a((int)w0, xhi.x, __dp4a((int)w1, xhi.y, __dp4a((int)w2, xhi.z, __dp4a((int)w3, xhi.w, 0))));
-            float dx0 = __ldg(xds_base + (int64_t)rid * k16 + s0).x;
-            float dx1 = __ldg(xds_base + (int64_t)rid * k16 + s0 + 1).x;
-            acc[p] = fmaf(d0 * dx0, (float)id0[p], fmaf(d1 * dx1, (float)id1, acc[p]));
+        if constexpr (MAX_M <= 4) {
+#pragma unroll
+            for (int p = 0; p < MAX_M; ++p) {
+                if (p < n_m) {
+                    int rid = x_row_id(p);
+                    int4 xhi = __ldg((const int4*)(xq4_base + (int64_t)rid * k4 + s0 * 4 + 4));
+                    int id1 = __dp4a((int)w0, xhi.x, __dp4a((int)w1, xhi.y, __dp4a((int)w2, xhi.z, __dp4a((int)w3, xhi.w, 0))));
+                    float dx0 = __ldg(xds_base + (int64_t)rid * k16 + s0).x;
+                    float dx1 = __ldg(xds_base + (int64_t)rid * k16 + s0 + 1).x;
+                    acc[p] = fmaf(d0 * dx0, (float)id0[p], fmaf(d1 * dx1, (float)id1, acc[p]));
+                }
+            }
+        } else {
+            for (int p = 0; p < n_m; ++p) {
+                int rid = x_row_id(p);
+                int4 xhi = __ldg((const int4*)(xq4_base + (int64_t)rid * k4 + s0 * 4 + 4));
+                int id1 = __dp4a((int)w0, xhi.x, __dp4a((int)w1, xhi.y, __dp4a((int)w2, xhi.z, __dp4a((int)w3, xhi.w, 0))));
+                float dx0 = __ldg(xds_base + (int64_t)rid * k16 + s0).x;
+                float dx1 = __ldg(xds_base + (int64_t)rid * k16 + s0 + 1).x;
+                acc[p] = fmaf(d0 * dx0, (float)id0[p], fmaf(d1 * dx1, (float)id1, acc[p]));
+            }
         }
     } else if constexpr (FMT == QSC_FMT_NVFP4) {
         int blk = b32 >> 1;
@@ -401,22 +425,46 @@ LF_DEV void qsc_accum_b32_spec(
         uint32_t w2 = lf_unpack_e2m1x4_to_s8x4(pack4((raw.x >> 4) & 0x0F0F0F0Fu));
         uint32_t w3 = lf_unpack_e2m1x4_to_s8x4(pack4((raw.y >> 4) & 0x0F0F0F0Fu));
         int id0[MAX_M];
-        for (int p = 0; p < n_m; ++p) {
-            int4 xlo = __ldg((const int4*)(xq4_base + (int64_t)x_row_id(p) * k4 + s0 * 4));
-            id0[p] = __dp4a((int)w0, xlo.x, __dp4a((int)w1, xlo.y, __dp4a((int)w2, xlo.z, __dp4a((int)w3, xlo.w, 0))));
+        if constexpr (MAX_M <= 4) {
+#pragma unroll
+            for (int p = 0; p < MAX_M; ++p) {
+                if (p < n_m) {
+                    int4 xlo = __ldg((const int4*)(xq4_base + (int64_t)x_row_id(p) * k4 + s0 * 4));
+                    id0[p] = __dp4a((int)w0, xlo.x, __dp4a((int)w1, xlo.y, __dp4a((int)w2, xlo.z, __dp4a((int)w3, xlo.w, 0))));
+                }
+            }
+        } else {
+            for (int p = 0; p < n_m; ++p) {
+                int4 xlo = __ldg((const int4*)(xq4_base + (int64_t)x_row_id(p) * k4 + s0 * 4));
+                id0[p] = __dp4a((int)w0, xlo.x, __dp4a((int)w1, xlo.y, __dp4a((int)w2, xlo.z, __dp4a((int)w3, xlo.w, 0))));
+            }
         }
         float d1 = qsc_ue4m3_half(pp[1]) * tsc;
         w0 = lf_unpack_e2m1x4_to_s8x4(pack4(raw.z & 0x0F0F0F0Fu));
         w1 = lf_unpack_e2m1x4_to_s8x4(pack4(raw.w & 0x0F0F0F0Fu));
         w2 = lf_unpack_e2m1x4_to_s8x4(pack4((raw.z >> 4) & 0x0F0F0F0Fu));
         w3 = lf_unpack_e2m1x4_to_s8x4(pack4((raw.w >> 4) & 0x0F0F0F0Fu));
-        for (int p = 0; p < n_m; ++p) {
-            int rid = x_row_id(p);
-            int4 xhi = __ldg((const int4*)(xq4_base + (int64_t)rid * k4 + s0 * 4 + 4));
-            int id1 = __dp4a((int)w0, xhi.x, __dp4a((int)w1, xhi.y, __dp4a((int)w2, xhi.z, __dp4a((int)w3, xhi.w, 0))));
-            float dx0 = __ldg(xds_base + (int64_t)rid * k16 + s0).x;
-            float dx1 = __ldg(xds_base + (int64_t)rid * k16 + s0 + 1).x;
-            acc[p] = fmaf(d0 * dx0, (float)id0[p], fmaf(d1 * dx1, (float)id1, acc[p]));
+        if constexpr (MAX_M <= 4) {
+#pragma unroll
+            for (int p = 0; p < MAX_M; ++p) {
+                if (p < n_m) {
+                    int rid = x_row_id(p);
+                    int4 xhi = __ldg((const int4*)(xq4_base + (int64_t)rid * k4 + s0 * 4 + 4));
+                    int id1 = __dp4a((int)w0, xhi.x, __dp4a((int)w1, xhi.y, __dp4a((int)w2, xhi.z, __dp4a((int)w3, xhi.w, 0))));
+                    float dx0 = __ldg(xds_base + (int64_t)rid * k16 + s0).x;
+                    float dx1 = __ldg(xds_base + (int64_t)rid * k16 + s0 + 1).x;
+                    acc[p] = fmaf(d0 * dx0, (float)id0[p], fmaf(d1 * dx1, (float)id1, acc[p]));
+                }
+            }
+        } else {
+            for (int p = 0; p < n_m; ++p) {
+                int rid = x_row_id(p);
+                int4 xhi = __ldg((const int4*)(xq4_base + (int64_t)rid * k4 + s0 * 4 + 4));
+                int id1 = __dp4a((int)w0, xhi.x, __dp4a((int)w1, xhi.y, __dp4a((int)w2, xhi.z, __dp4a((int)w3, xhi.w, 0))));
+                float dx0 = __ldg(xds_base + (int64_t)rid * k16 + s0).x;
+                float dx1 = __ldg(xds_base + (int64_t)rid * k16 + s0 + 1).x;
+                acc[p] = fmaf(d0 * dx0, (float)id0[p], fmaf(d1 * dx1, (float)id1, acc[p]));
+            }
         }
     } else if constexpr (FMT == QSC_FMT_IQ3S || FMT == QSC_FMT_IQ3XXS || FMT == QSC_FMT_IQ2XXS || FMT == QSC_FMT_IQ4NL || FMT == QSC_FMT_IQ1S || FMT == QSC_FMT_Q5_0) {
         uint32_t w8[8];
@@ -481,12 +529,15 @@ LF_DEV void qsc_accum_b32_spec(
             uint32_t q4[4];
             float d_16, m_16;
             qsc_unpack_sub16_s8(rt_fmt, rc, rp, s16, tsc, q4, d_16, m_16);
-            for (int p = 0; p < n_m; ++p) {
-                int rid = x_row_id(p);
-                const int32_t* xm = xq4_base + (int64_t)rid * k4 + s16 * 4;
-                int idot = __dp4a((int)q4[0], xm[0], __dp4a((int)q4[1], xm[1], __dp4a((int)q4[2], xm[2], __dp4a((int)q4[3], xm[3], 0))));
-                float2 ds = xds_base[(int64_t)rid * k16 + s16];
-                acc[p] += (d_16 * ds.x) * (float)idot - m_16 * ds.y;
+#pragma unroll
+            for (int p = 0; p < MAX_M; ++p) {
+                if (p < n_m) {
+                    int rid = x_row_id(p);
+                    const int32_t* xm = xq4_base + (int64_t)rid * k4 + s16 * 4;
+                    int idot = __dp4a((int)q4[0], xm[0], __dp4a((int)q4[1], xm[1], __dp4a((int)q4[2], xm[2], __dp4a((int)q4[3], xm[3], 0))));
+                    float2 ds = xds_base[(int64_t)rid * k16 + s16];
+                    acc[p] += (d_16 * ds.x) * (float)idot - m_16 * ds.y;
+                }
             }
         }
     }
@@ -588,16 +639,22 @@ LF_DEV void qsc_gemv_dp4a_impl(const QscLinearArgs& a) {
             const bf16_t* xb = (const bf16_t*)a.x;
             for (int col = glane; col < a.k; col += 32) {
                 float wv = qsc_read_scalar_elem(a.fmt, rc, col, tsc);
-                for (int m = 0; m < a.m; ++m) {
-                    float xv = a.x_is_q8
-                        ? ((float)((const int8_t*)a.x)[(int64_t)m * a.k + col] * a.x_q8_ds[(int64_t)m * (a.k / 16) + (col >> 4)].x)
-                        : lf_bf(xb[(int64_t)m * a.k + col]);
-                    acc[m] = fmaf(wv, xv, acc[m]);
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < a.m) {
+                        float xv = a.x_is_q8
+                            ? ((float)((const int8_t*)a.x)[(int64_t)m * a.k + col] * a.x_q8_ds[(int64_t)m * (a.k / 16) + (col >> 4)].x)
+                            : lf_bf(xb[(int64_t)m * a.k + col]);
+                        acc[m] = fmaf(wv, xv, acc[m]);
+                    }
                 }
             }
-            for (int m = 0; m < a.m; ++m) {
-                float sum = lf_warp_sum(acc[m]);
-                if (glane == 0) qsc_write_out_elem(a.out, (int64_t)m * a.n + row, row, sum, a.mode, a.softcap, a.unpadded_n);
+#pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < a.m) {
+                    float sum = lf_warp_sum(acc[m]);
+                    if (glane == 0) qsc_write_out_elem(a.out, (int64_t)m * a.n + row, row, sum, a.mode, a.softcap, a.unpadded_n);
+                }
             }
             lf_pdl_launch();
             return;
@@ -622,24 +679,20 @@ LF_DEV void qsc_gemv_dp4a_impl(const QscLinearArgs& a) {
             uint32_t q4[4];
             float d_16, m_16;
             qsc_unpack_sub16_s8(a.fmt, rc, rp, s16, tsc, q4, d_16, m_16);
-            for (int m = 0; m < a.m; ++m) {
-                const int32_t* xm = xq4 + (int64_t)m * k4 + s16 * 4;
-                int idot = __dp4a((int)q4[0], xm[0], __dp4a((int)q4[1], xm[1], __dp4a((int)q4[2], xm[2], __dp4a((int)q4[3], xm[3], 0))));
-                float2 ds = a.x_q8_ds[(int64_t)m * n_sub16 + s16];
-                acc[m] += (d_16 * ds.x) * (float)idot - m_16 * ds.y;
+#pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < a.m) {
+                    const int32_t* xm = xq4 + (int64_t)m * k4 + s16 * 4;
+                    int idot = __dp4a((int)q4[0], xm[0], __dp4a((int)q4[1], xm[1], __dp4a((int)q4[2], xm[2], __dp4a((int)q4[3], xm[3], 0))));
+                    float2 ds = a.x_q8_ds[(int64_t)m * n_sub16 + s16];
+                    acc[m] += (d_16 * ds.x) * (float)idot - m_16 * ds.y;
+                }
             }
         }
     }
-    if constexpr (MAX_M <= 4) {
 #pragma unroll
-        for (int m = 0; m < MAX_M; ++m) {
-            if (m < a.m) {
-                float sum = qsc_subwarp_sum(acc[m], grp_lanes);
-                if (glane == 0) qsc_write_out_elem(a.out, (int64_t)m * a.n + row, row, sum, a.mode, a.softcap, a.unpadded_n);
-            }
-        }
-    } else {
-        for (int m = 0; m < a.m; ++m) {
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < a.m) {
             float sum = qsc_subwarp_sum(acc[m], grp_lanes);
             if (glane == 0) qsc_write_out_elem(a.out, (int64_t)m * a.n + row, row, sum, a.mode, a.softcap, a.unpadded_n);
         }
@@ -730,7 +783,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q8_2r_m3(const __g
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q8_2r_m4(const __grid_constant__ QscLinearArgs a) { qsc_gemv_q8_2r_impl<4, false>(a); }
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q8_2r_m2_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_q8_2r_impl<2, true>(a); }
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q8_2r_m3_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_q8_2r_impl<3, true>(a); }
-extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q8_2r_m4_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_q8_2r_impl<4, true>(a); }
+extern "C" __global__ LF_LB_SM121(128, 6, 3) void qsc_gemv_q8_2r_m4_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_q8_2r_impl<4, true>(a); }
 
 // Wave 4D: 2-row/warp compile-time-M + `L2::256B` streaming prefetch GEMV for `Q4_K`, `Q5_K`, `IQ4_XS`, `Q6_K` (`M in {2,3,4}`):
 // Shares `x_q8` across 2 rows per warp, eliminates `qsc_gemv_q6k_m4`'s `STACK:32` spill, and accelerates all 89 dense
@@ -2694,8 +2747,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq4nl_m1(const 
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_q4k_m1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_m1_impl<QSC_FMT_Q4K>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_q8_m1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_m1_impl<QSC_FMT_Q8>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_q2k_m1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_m1_impl<QSC_FMT_Q2K>(a); }
-extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_q3k_m1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_m1_impl<QSC_FMT_Q3K>(a); }
-extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_q6k_m1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_m1_impl<QSC_FMT_Q6K>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void qsc_moe_w13_q3k_m1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_m1_impl<QSC_FMT_Q3K>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 3) void qsc_moe_w13_q6k_m1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_m1_impl<QSC_FMT_Q6K>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq3s_m1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_m1_impl<QSC_FMT_IQ3S>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq3xxs_m1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_m1_impl<QSC_FMT_IQ3XXS>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq2xxs_m1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_m1_impl<QSC_FMT_IQ2XXS>(a); }
@@ -4036,11 +4089,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq2xxs_o1_16_lp
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq2s_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_IQ2S, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq2xs_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_IQ2XS, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_q4k_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_Q4K, true>(a); }
-extern "C" __global__ __launch_bounds__(256, 3) void qsc_moe_w13_q5k_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_Q5K, true>(a); }
+extern "C" __global__ LF_LB_SM121(256, 3, 2) void qsc_moe_w13_q5k_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_Q5K, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 3) void qsc_moe_w13_q6k_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_Q6K, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq4nl_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_IQ4NL, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq1s_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_IQ1S, true>(a); }
-extern "C" __global__ __launch_bounds__(256, 3) void qsc_moe_w13_q8_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_Q8, true>(a); }
+extern "C" __global__ LF_LB_SM121(256, 3, 2) void qsc_moe_w13_q8_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_Q8, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq1m_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_IQ1M, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_nvfp4_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_NVFP4, true>(a); }
 

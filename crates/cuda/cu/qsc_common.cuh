@@ -4,6 +4,12 @@
 #include "common.cuh"
 #include "qsc_tables.cuh"
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1210)
+#define LF_LB_SM121(t, b_def, b_121) __launch_bounds__((t), (b_121))
+#else
+#define LF_LB_SM121(t, b_def, b_121) __launch_bounds__((t), (b_def))
+#endif
+
 enum QscFmt : int32_t {
     QSC_FMT_F32    = 0,
     QSC_FMT_F16    = 1,
