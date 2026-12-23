@@ -140,20 +140,24 @@ fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Resu
 /// - MoE: `16` experts, `top_k = 4`, `n_ff_exp = 64, n_ff_shexp = 64`
 /// - PLE (layer 1): `ple_n_heads = 4, ple_head_dim = 32` (`ple_emb_dim = 128`), stored in sibling `-00002-of-00002.gguf`!
 fn build_toy_qwen4(dir: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    build_toy_qwen4_parameterized(dir, false)
+}
+
+fn build_toy_qwen4_parameterized(dir: &Path, tp4_shapes: bool) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
     let n_embd = 64usize;
     let hc = 4usize;
     let hc_dim = hc * n_embd; // 256
     let lr = 32usize;
-    let vocab = 96usize;
+    let vocab = if tp4_shapes { 128usize } else { 96usize };
     let n_trunk = 3usize;
     let block_count = 4usize; // 3 trunk + 1 MTP
-    let nk = 2usize;
-    let nv = 4usize;
+    let nk = if tp4_shapes { 4usize } else { 2usize };
+    let nv = if tp4_shapes { 8usize } else { 4usize };
     let ds = 128usize;
-    let key_dim = nk * ds; // 256
-    let val_dim = nv * ds; // 512
-    let conv_dim = 2 * key_dim + val_dim; // 1024
-    let qkvz_dim = conv_dim + val_dim; // 1536
+    let key_dim = nk * ds;
+    let val_dim = nv * ds;
+    let conv_dim = 2 * key_dim + val_dim;
+    let qkvz_dim = conv_dim + val_dim;
     let nh = 4usize;
     let nkv = 2usize;
     let hd = 256usize;
@@ -161,8 +165,8 @@ fn build_toy_qwen4(dir: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf
     let idx_hd = 128usize;
     let n_exp = 16usize;
     let top_k = 4usize;
-    let n_ff = 64usize;
-    let n_ff_sh = 64usize;
+    let n_ff = if tp4_shapes { 128usize } else { 64usize };
+    let n_ff_sh = if tp4_shapes { 128usize } else { 64usize };
     let ple_n_heads = 4usize;
     let ple_hd = 32usize;
     let ple_emb_dim = ple_n_heads * ple_hd; // 128
@@ -257,7 +261,7 @@ fn build_toy_qwen4(dir: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf
     add_f32!("output_hc_norm.weight".into(), vec![hc_dim as u64], 0.2, 1.0);
     add_q8!("output_hc_down.weight".into(), vec![hc_dim as u64, lr as u64], 0.08);
     add_q8!("output_hc_up.weight".into(), vec![lr as u64, hc_dim as u64], 0.08);
-    add_q8!("output.weight".into(), vec![n_embd as u64, vocab as u64], 0.15);
+    add_q8!("output.weight".into(), vec![n_embd as u64, vocab as u64], if tp4_shapes { 0.45 } else { 0.15 });
 
     for il in 0..block_count {
         let p = |s: &str| format!("blk.{il}.{s}");
@@ -527,6 +531,94 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
 }
 
 #[test]
+fn tp1_and_tp4_qwen4_vramsharded_mtp_prefix_cache_and_sampling_match() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if let Err(e) = init() {
+        if req {
+            panic!("CUDA required: {e}");
+        }
+        return Ok(());
+    }
+    let count = Device::count().unwrap_or(0);
+    if count == 0 {
+        if req {
+            panic!("CUDA device required");
+        }
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4_parameterized(tmp.path(), true)?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let mut eng_tp1 = CudaEngine::open_qwen4_from_loaded(&g, &sc, 128, 32, 2, Some(&shard2), PleModePref::GpuVram, 1, Some("0"))?;
+    let mut eng_tp4 = if count >= 4 {
+        CudaEngine::open_qwen4_from_loaded(&g, &sc, 128, 32, 2, Some(&shard2), PleModePref::GpuVram, 4, None)?
+    } else {
+        CudaEngine::open_qwen4_tp4_simulated_on_single_gpu(&g, &sc, Device::get(0)?, 128, 32, 2, Some(&shard2), PleModePref::GpuVram)?
+    };
+    assert_eq!(eng_tp4.ple_mode_label(), "VramSharded");
+
+    let prompt: Vec<u32> = (0..22).map(|i| ((i * 7 + 5) % 120 + 2) as u32).collect();
+    let (l1, _) = eng_tp1.eval_logits(&prompt)?;
+    let (l4, _) = eng_tp4.eval_logits(&prompt)?;
+    assert_eq!(l1.len(), 128);
+    assert_eq!(l4.len(), 128);
+    let dot: f64 = l1.iter().zip(&l4).map(|(&x, &y)| x as f64 * y as f64).sum();
+    let na: f64 = l1.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+    let nb: f64 = l4.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+    let cos = dot / (na * nb);
+    let max_d = l1.iter().zip(&l4).map(|(&x, &y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(cos > 0.999 && max_d < 0.05, "TP=1 vs TP=4 eval_logits: cos={cos:.6} max_diff={max_d:.5}");
+
+    eng_tp1.reset()?;
+    let (p1_plain, _) = eng_tp1.generate_stream_plain_qwen4(&prompt, 8, &mut |_| true)?;
+    eng_tp4.reset()?;
+    let (p4_plain, _) = eng_tp4.generate_stream_plain_qwen4(&prompt, 8, &mut |_| true)?;
+    eng_tp4.reset()?;
+    let (p4_mtp, st4) = eng_tp4.generate_stream(&prompt, 8, None, &mut |_| true)?;
+    assert_eq!(p4_plain, p4_mtp, "TP=4(VramSharded) plain vs MTP mismatch");
+    assert_eq!(p1_plain, p4_plain, "TP=1 vs TP=4(VramSharded) greedy token mismatch");
+    assert!(st4.drafted > 0);
+
+    // Multi-turn prefix cache on TP=4
+    let mut turn2 = prompt.clone();
+    turn2.extend_from_slice(&p4_mtp);
+    turn2.extend_from_slice(&[11, 22, 33, 44]);
+    let hit4 = eng_tp4.restore_prefix_or_reset(&turn2, true)?;
+    assert_eq!(hit4, prompt.len() + p4_mtp.len() - 1);
+    let (cached4, _) = eng_tp4.generate_stream(&turn2[hit4..], 6, None, &mut |_| true)?;
+    eng_tp4.reset()?;
+    let (cold4, _) = eng_tp4.generate_stream(&turn2, 6, None, &mut |_| true)?;
+    assert_eq!(cached4, cold4, "TP=4 prefix-cache turn2 vs cold mismatch");
+
+    // Early client disconnect + sampled (`T > 0`) 4-rank decode + clean follow-up greedy check
+    eng_tp4.reset()?;
+    let mut seen4 = 0usize;
+    let (early4, _) = eng_tp4.generate_stream(&prompt, 8, None, &mut |_| {
+        seen4 += 1;
+        seen4 < 3
+    })?;
+    assert_eq!(early4.len(), 3);
+    let samp = cuda::runner::CudaSampleCfg {
+        temp: 0.7,
+        top_p: 0.9,
+        top_k: 8,
+        min_p: 0.05,
+    };
+    let (sampled4, _) = eng_tp4.chat_stream(&prompt, 6, Some((&samp, 42)), &mut |_| true)?;
+    assert_eq!(sampled4.len(), 6);
+    assert!(sampled4.iter().all(|&t| (t as usize) < 128));
+    let (after_sampled4, _) = eng_tp4.chat_stream(&prompt, 6, None, &mut |_| true)?;
+    assert_eq!(&after_sampled4[..6], &p4_plain[..6]);
+
+    Ok(())
+}
+
+#[test]
 fn auto_vram_ple_tp2_policy_protects_24gib_on_bf16_and_q8_and_enables_iq4nl() {
     use cuda::qwen4::should_auto_vram_ple_tp2;
     const GIB: usize = 1 << 30;
@@ -542,9 +634,45 @@ fn auto_vram_ple_tp2_policy_protects_24gib_on_bf16_and_q8_and_enables_iq4nl() {
     assert!(!should_auto_vram_ple_tp2(23 * GIB, 15_500_000_000, 1_100_000_000, ple_bf16, 32_768));
     // 2x RTX 3090 + Q6_K (27.2 GiB trunk) + 21.76 GiB Q8_0 PLE -> safe HostPread (would OOM at ~27 GiB/card!)
     assert!(!should_auto_vram_ple_tp2(23 * GIB, 26_000_000_000, 1_200_000_000, ple_q8, 32_768));
+    // 2x RTX 3090 + Q8_0 (35.61 GiB trunk, 38.23 GB) + 20.27 GiB Q8_0 PLE (21.76 GB) -> safe HostPread (~29.1 GiB/card otherwise)
+    assert!(!should_auto_vram_ple_tp2(23 * GIB, 36_600_000_000, 1_600_000_000, 21_760_000_000, 32_768));
     // 2x RTX A6000 (48 GiB, ~47 GiB free): BOTH GSQ-RCO BF16 PLE and Q8_0 + Q8_0 PLE fit -> VramSharded!
     assert!(should_auto_vram_ple_tp2(47 * GIB, 15_500_000_000, 1_100_000_000, ple_bf16, 131_072));
     assert!(should_auto_vram_ple_tp2(47 * GIB, 34_000_000_000, 1_600_000_000, ple_q8, 131_072));
+}
+
+#[test]
+fn auto_vram_ple_tp4_policy_enables_qwen4_q8_on_4x_3090() {
+    use cuda::qwen4::should_auto_vram_ple_tp4;
+    const GIB: usize = 1 << 30;
+    let sharded_q8 = 36_600_000_000u64;
+    let replicated_q8 = 1_600_000_000u64;
+    let ple_q8 = 21_760_487_616u64; // ~20.27 GiB Q8_0 PLE -> ~5.07 GiB/card across 4 GPUs!
+    // 4x RTX 3090 (24 GiB, ~23 GiB free): Q8_0 trunk (~9.6 GiB/card) + Q8_0 PLE/4 (~5.07 GiB/card) @ 128K -> VramSharded (~16.0 GiB/card)!
+    assert!(should_auto_vram_ple_tp4(23 * GIB, sharded_q8, replicated_q8, ple_q8, 131_072));
+    // Even 40.96 GiB BF16 PLE (~10.24 GiB/card) + IQ4_XS trunk (~5.6 GiB/card) fits on 4x 24 GiB GPUs!
+    assert!(should_auto_vram_ple_tp4(23 * GIB, 18_500_000_000, 1_000_000_000, 43_980_000_000, 131_072));
+    // Guard against hypothetical 60 GiB trunk + 60 GiB PLE overflowing 24 GiB cards.
+    assert!(!should_auto_vram_ple_tp4(23 * GIB, 60_000_000_000, 2_000_000_000, 60_000_000_000, 131_072));
+}
+
+#[test]
+fn pp_tp_distributed_vram_ple_policy_covers_qwen4_q8_on_2x_and_4x_3090() {
+    use cuda::qwen4::should_auto_vram_ple_pp;
+    const GIB: usize = 1 << 30;
+    // Measured `unsloth/Qwen4-35B-A3B-GGUF` `Q8_0`: 35.61 GiB trunk shard-1 + 20.27 GiB shard-2 Q8_0 PLE.
+    let trunk_q8 = 38_232_743_776u64;
+    let ple_q8 = 21_760_487_616u64;
+    // 4x RTX 3090 `--pp 2 --tp 2` (world 4): per-card trunk ~10.6 GiB + PLE/4 ~5.07 GiB @ 128K Q8 KV -> VramSharded!
+    let per_card_trunk_4x = trunk_q8 / 4 + 1_500_000_000;
+    assert!(should_auto_vram_ple_pp(23 * GIB, per_card_trunk_4x, ple_q8, 400_000_000, 4));
+    // 4x RTX 3090 `--pp 4 --tp 1` (world 4): ~9.6 GiB trunk/card + 5.07 GiB PLE -> VramSharded
+    assert!(should_auto_vram_ple_pp(23 * GIB, trunk_q8 / 4 + 700_000_000, ple_q8, 400_000_000, 4));
+    // 2x RTX 3090 `--pp 2 --tp 1` (world 2): 17.8 GiB trunk + 10.15 GiB PLE/card -> HostPread (over 23 GiB)
+    assert!(!should_auto_vram_ple_pp(23 * GIB, trunk_q8 / 2 + 1_200_000_000, ple_q8, 400_000_000, 2));
+    // Empty PLE table or zero free VRAM never auto-selects VRAM PLE.
+    assert!(!should_auto_vram_ple_pp(23 * GIB, per_card_trunk_4x, 0, 400_000_000, 4));
+    assert!(!should_auto_vram_ple_pp(0, per_card_trunk_4x, ple_q8, 400_000_000, 4));
 }
 
 #[test]

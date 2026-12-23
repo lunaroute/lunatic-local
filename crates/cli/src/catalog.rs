@@ -422,7 +422,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "near-lossless 8-bit (Q8P screened LM head on CUDA)",
+                notes: "near-lossless 8-bit (Q8P screened LM head on CUDA; 2x 3090 --tp 2 host PLE / 4x 3090 --tp 4 VramSharded PLE)",
             },
             QuantEntry {
                 name: "UD-IQ3_XXS",

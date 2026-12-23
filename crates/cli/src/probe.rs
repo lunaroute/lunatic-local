@@ -253,6 +253,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 .unwrap_or(MemoryModel::Unified);
             let uma = matches!(target_id, "intel-arc" | "amd-rdna-apu")
                 && host.primary_gpus().first().is_some_and(|g| g.is_integrated);
+            let n_gpus = host.primary_gpus().len();
             for model in MODELS {
                 if model.kind == ModelKind::Asr && !gpu_asr {
                     continue;
@@ -279,6 +280,8 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                     for &tp in &tp_degrees {
                         let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
                             matches!(tp, 1 | 2)
+                        } else if model.arch == "qwen4exp" {
+                            matches!(tp, 1 | 2 | 4)
                         } else if model.arch == "muse-glimmer" {
                             tp == 1
                                 || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
@@ -325,7 +328,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         } else {
                             FitStatus::TooLarge
                         };
-                        let hint = build_hint(model, quant, target_id, tp, est, budget, status);
+                        let hint = build_hint(model, quant, target_id, tp, n_gpus, est, budget, status);
                         let entry = FitEntry {
                             model,
                             quant,
@@ -382,7 +385,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 } else {
                     FitStatus::TooLarge
                 };
-                let hint = build_hint(model, quant, "x86-cpu", 1, est, budget, status);
+                let hint = build_hint(model, quant, "x86-cpu", 1, 0, est, budget, status);
                 let entry = FitEntry {
                     model,
                     quant,
@@ -410,6 +413,7 @@ fn build_hint(
     quant: &QuantEntry,
     target_id: &str,
     tp: u32,
+    n_gpus: usize,
     est: f64,
     budget: f64,
     status: FitStatus,
@@ -418,6 +422,22 @@ fn build_hint(
     if model.arch == "qwen4exp" && quant.name == "MXFP8" {
         let ple_mode = if tp == 1 && budget >= 75.0 { "auto GPU PLE" } else { "host PLE" };
         parts.push(format!("HF FP8; {ple_mode}, excludes draft; --nvfp4-moe trades precision for memory"));
+    }
+    // Qwen4 trunks whose shard-2 PLE cannot stay VRAM-resident at TP=2 need the host-paged table.
+    if model.arch == "qwen4exp" && tp == 2 && matches!(quant.name, "Q8_0" | "Q6_K" | "Q4_K_M") {
+        parts.push("host paged PLE (--ple-cpu) when half-PLE does not fit".into());
+    }
+    if model.arch == "qwen4exp" && tp == 4 {
+        parts.push("auto 4-way VramSharded PLE".into());
+    }
+    // Native TP=4 + hybrid PP x TP scaling hints for Qwen4 / Qwen3.8 when 4+ cards are present.
+    if model.arch == "qwen4exp" && tp == 2 && n_gpus >= 4 {
+        if model.id == "qwen4-35b-a3b" {
+            parts.push("or --tp 4 for 4 GPUs (VramSharded PLE)".into());
+        } else {
+            let pp = (n_gpus / 2).min(8);
+            parts.push(format!("or --pp {pp} --tp 2 for {} GPUs", pp * 2));
+        }
     }
     if model.arch == "muse-glimmer" {
         parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
@@ -431,6 +451,13 @@ fn build_hint(
     if tp > 1 {
         let devs: Vec<String> = (0..tp).map(|i| i.to_string()).collect();
         parts.push(format!("--tp {tp} --devices {}", devs.join(",")));
+    }
+    if model.arch == "qwen4exp" && quant.name == "Q8_0" && target_id == "nvidia-ampere" {
+        if tp == 1 {
+            parts.push("2x 3090: --tp 2; 4x 3090: --tp 4".into());
+        } else if tp == 2 && n_gpus < 4 {
+            parts.push("4x 3090 instead: --tp 4".into());
+        }
     }
     match status {
         FitStatus::TooLarge => {
@@ -1702,7 +1729,7 @@ mod tests {
             let host = mock_cuda_pair("RTX 3090", budget, (8, 6), "nvidia-ampere", 8);
             assert_eq!(host.supported_tp_degrees(), [1, 2, 4, 8]);
             let entries = evaluate_fit(&host, &opts);
-            assert!(entries.iter().all(|e| e.tp != 4 || e.model.arch == "muse-glimmer"));
+            assert!(entries.iter().all(|e| e.tp != 4 || matches!(e.model.arch, "muse-glimmer" | "qwen4exp")));
             let glimmer = entries.iter().filter(|e| e.model.arch == "muse-glimmer");
             assert!(glimmer.clone().all(|e| e.tp == 1 || e.quant.name == "Q4_K"));
             let rows: Vec<_> = glimmer.filter(|e| e.quant.name == "Q4_K").collect();
@@ -1723,6 +1750,25 @@ mod tests {
         assert!(q5k.status.runnable());
         let multi_slot = ProbeOptions { slots: 2, ..opts };
         assert!(!evaluate_fit(&host, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
+
+        // Qwen4-35B-A3B Q8_0 (~36.2 GiB trunk) fits on 2x RTX 3090 (TP=2) and scales to 4x RTX 3090 (--tp 4)
+        // or fits directly at TP=4 on 4x 16 GiB cards.
+        let host_4x3090 = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 4);
+        let q8_3090 = evaluate_fit(&host_4x3090, &opts)
+            .into_iter()
+            .find(|e| e.model.arch == "qwen4exp" && e.quant.name == "Q8_0")
+            .expect("missing Qwen4-35B-A3B Q8_0 on 4x RTX 3090");
+        assert!(q8_3090.status.runnable());
+        assert_eq!(q8_3090.tp, 2);
+        assert!(q8_3090.hint.contains("--tp 4"), "expected --tp 4 hint on 4-GPU host, got: {}", q8_3090.hint);
+
+        let host_4x16 = mock_cuda_pair("RTX 4060 Ti", 16.0, (8, 9), "nvidia-ampere", 4);
+        let q8_4x16 = evaluate_fit(&host_4x16, &opts)
+            .into_iter()
+            .find(|e| e.model.arch == "qwen4exp" && e.quant.name == "Q8_0")
+            .expect("missing Qwen4-35B-A3B Q8_0 on 4x 16 GiB");
+        assert_eq!(q8_4x16.tp, 4);
+        assert!(q8_4x16.status.runnable());
     }
 
     #[test]
@@ -1785,6 +1831,51 @@ mod tests {
                 assert!(f.hint.contains("host PLE"), "48GB/2x24GB MXFP8 hint must report host PLE: {}", f.hint);
             }
         }
+    }
+
+    #[test]
+    fn dual_and_quad_3090_run_qwen4_q8_tp2_and_tp4() {
+        let two = mock_cuda_pair("RTX 3090", 23.58, (8, 6), "nvidia-ampere", 2);
+        let entries = evaluate_fit(&two, &ProbeOptions { ctx: 32768, ..Default::default() });
+        let q8 = entries
+            .iter()
+            .find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0")
+            .expect("Qwen4 Q8_0 should be offered on 2x RTX 3090");
+        assert_eq!(q8.tp, 2);
+        assert!(q8.status.runnable(), "{:?} ({} GiB/card)", q8.status, q8.est_mem_per_gpu_gib);
+        assert!(q8.hint.contains("--tp 2"), "{}", q8.hint);
+        assert!(q8.hint.contains("--ple-cpu"), "{}", q8.hint);
+        assert!(q8.hint.contains("--tp 4"), "{}", q8.hint);
+
+        // On 4x RTX 3090 at 32K, TP=2 fits and hints `--tp 4`; at 128K, TP=4 is auto-selected directly!
+        let four = mock_cuda_pair("RTX 3090", 23.58, (8, 6), "nvidia-ampere", 4);
+        let entries_32k = evaluate_fit(&four, &ProbeOptions { ctx: 32768, ..Default::default() });
+        let q8_32k = entries_32k
+            .iter()
+            .find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0")
+            .expect("Qwen4 Q8_0 should be offered on 4x RTX 3090 @ 32K");
+        assert!(q8_32k.status.runnable());
+        assert!(q8_32k.hint.contains("--tp 4"), "{}", q8_32k.hint);
+
+        let entries_128k = evaluate_fit(&four, &ProbeOptions { ctx: 131072, ..Default::default() });
+        let q8_128k = entries_128k
+            .iter()
+            .find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0")
+            .expect("Qwen4 Q8_0 should auto-select TP=4 on 4x RTX 3090 @ 128K");
+        assert_eq!(q8_128k.tp, 4);
+        assert!(q8_128k.status.runnable());
+        assert!(q8_128k.hint.contains("--tp 4"), "{}", q8_128k.hint);
+
+        // A single RTX 3090 cannot hold the 36.8 GiB Q8_0 trunk alone; `--show-all` still explains the multi-GPU options.
+        let one = mock_cuda_pair("RTX 3090", 23.58, (8, 6), "nvidia-ampere", 1);
+        let entries = evaluate_fit(&one, &ProbeOptions { ctx: 32768, show_all: true, ..Default::default() });
+        let q8 = entries
+            .iter()
+            .find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0")
+            .expect("Qwen4 Q8_0 should be listed with --show-all on 1x RTX 3090");
+        assert_eq!(q8.tp, 1);
+        assert!(!q8.status.runnable());
+        assert!(q8.hint.contains("--tp 2") && q8.hint.contains("--tp 4"), "{}", q8.hint);
     }
 
     #[test]

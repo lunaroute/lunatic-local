@@ -380,6 +380,7 @@ pub fn resolve_pp_tp_devices(
 #[derive(Clone)]
 pub struct TpRankEndpoints {
     pub rank: usize,
+    pub n_ranks: usize,
     pub mode: TpTransportMode,
     pub bulk_mode: TpBulkMode,
     pub dma_min_elems: usize,
@@ -432,10 +433,199 @@ impl TpRankEndpoints {
         let total = rows * hidden;
         ensure!(
             total <= self.slot_stride_elems,
-            "TP=2 AllReduce payload {} elems exceeds ring slot capacity {}",
+            "TP={} AllReduce payload {} elems exceeds ring slot capacity {}",
+            self.n_ranks,
             total,
             self.slot_stride_elems
         );
+        if self.n_ranks == 4 {
+            let mut a = Tp2AllReduceArgs {
+                state: self.state_ptr,
+                local_in,
+                residual_in,
+                norm_w,
+                remote_inbox_base: self.remote_inbox_base,
+                local_inbox_base: 0,
+                remote_flags: self.remote_flags,
+                local_flags: self.rank as u64,
+                sum_out,
+                norm_out,
+                q8_out,
+                q8_ds_out,
+                rows: rows as i32,
+                hidden: hidden as i32,
+                slot_stride_elems: self.slot_stride_elems as i32,
+                sync_idx,
+                syncs_per_step: self.syncs_per_step,
+                eps,
+            };
+            let can_dma = self.bulk_mode == TpBulkMode::HostDmaFp8
+                && norm_w == 0
+                && eps >= 0.0
+                && (total & 31) == 0
+                && total >= self.dma_min_elems
+                && self.remote_inbox_host != 0
+                && self.dma_stage_ptr != 0;
+            if can_dma {
+                let n_b32 = total / 32;
+                let slot = (sync_idx as usize) & (TP2_RING_SLOTS - 1);
+                let slot_rank_bytes = self.slot_stride_elems * 2;
+                let max_ctas = kernels.sm_count.max(1);
+
+                // 2-Stage GPU Reduce-Scatter + All-Gather (`(total & 127) == 0`): cuts PCIe RX traffic in HALF
+                // (`0.75x + 0.25x = 1.00x` TX + `0.75x + 0.75x = 1.50x` RX vs `1.00x` TX + `3.00x` RX broadcast!).
+                if (total & 127) == 0
+                    && total >= 65_536
+                    && std::env::var("LUNATIC_TP4_RS_AG").ok().as_deref() != Some("0")
+                {
+                    let q_b32 = n_b32 / 4;
+                    let q_raw_bytes = ((q_b32 * 34) + 15) & !15;
+                    let q_stride = (q_raw_bytes + 255) & !255;
+                    if 8 * q_stride <= self.dma_stage_bytes && 5 * q_stride <= slot_rank_bytes {
+                        let dma_tx = self.dma_stage_ptr;                       // [4, q_stride]
+                        let dma_rx = self.dma_stage_ptr + (4 * q_stride) as u64; // [3, q_stride]
+                        let dma_red = self.dma_stage_ptr + (7 * q_stride) as u64; // [1, q_stride]
+                        let own_host_base = self.remote_inbox_host + (slot * 4 + self.rank) * slot_rank_bytes;
+                        let ctas_full = (n_b32 as u32).div_ceil(8 * 4).clamp(1, max_ctas);
+                        let ctas_q = (q_b32 as u32).div_ceil(8 * 4).clamp(1, max_ctas);
+                        let ctas_3q = ((3 * q_b32) as u32).div_ceil(8 * 4).clamp(1, max_ctas);
+
+                        let mut pa = a;
+                        pa.remote_inbox_base = dma_tx;
+                        pa.slot_stride_elems = q_stride as i32;
+
+                        let mut f0 = a;
+                        f0.sync_idx = sync_idx; // sub = 0
+                        let mut f1 = a;
+                        f1.sync_idx = sync_idx | (1 << 16); // sub = 1
+
+                        let mut rsa = a;
+                        rsa.remote_inbox_base = dma_tx + (self.rank * q_stride) as u64;
+                        rsa.local_inbox_base = dma_rx;
+                        rsa.norm_out = dma_red;
+                        rsa.slot_stride_elems = q_stride as i32;
+
+                        let mut aga = a;
+                        aga.local_inbox_base = dma_rx;
+                        aga.slot_stride_elems = q_stride as i32;
+
+                        unsafe {
+                            // 1. Pack 4 quarters + DtoH ONLY the 3 peer quarters (coalescing contiguous ranges!)
+                            kernels.launch("tp4_dma_pack_fp8_q4", &LaunchConfig::new([ctas_full, 1, 1], [256, 1, 1], stream), &mut pa)?;
+                            if self.rank > 0 {
+                                crate::runtime::copy_dtoh_raw_async(
+                                    own_host_base as *mut u8,
+                                    dma_tx,
+                                    self.rank * q_stride,
+                                    stream,
+                                )?;
+                            }
+                            if self.rank < 3 {
+                                let hi_off = (self.rank + 1) * q_stride;
+                                crate::runtime::copy_dtoh_raw_async(
+                                    (own_host_base + hi_off) as *mut u8,
+                                    dma_tx + hi_off as u64,
+                                    (3 - self.rank) * q_stride,
+                                    stream,
+                                )?;
+                            }
+                            kernels.launch("tp4_dma_sync_flag_sub", &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream), &mut f0)?;
+
+                            // 2. HtoD ONLY quarter `self.rank` from each of the 3 peers -> sum + repack reduced quarter!
+                            let mut pi = 0usize;
+                            for src in 0..4 {
+                                if src == self.rank {
+                                    continue;
+                                }
+                                let peer_q = (self.remote_inbox_host + (slot * 4 + src) * slot_rank_bytes + self.rank * q_stride) as *const u8;
+                                crate::runtime::copy_htod_raw_async(
+                                    dma_rx + (pi * q_stride) as u64,
+                                    peer_q,
+                                    q_raw_bytes,
+                                    stream,
+                                )?;
+                                pi += 1;
+                            }
+                            kernels.launch("tp4_dma_rs_sum_repack_fp8", &LaunchConfig::new([ctas_q, 1, 1], [256, 1, 1], stream), &mut rsa)?;
+
+                            // 3. All-Gather: DtoH reduced quarter `self.rank` into disjoint offset `4 * q_stride`, sync, HtoD 3 peer reduced quarters!
+                            crate::runtime::copy_dtoh_raw_async(
+                                (own_host_base + 4 * q_stride) as *mut u8,
+                                dma_red,
+                                q_raw_bytes,
+                                stream,
+                            )?;
+                            kernels.launch("tp4_dma_sync_flag_sub", &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream), &mut f1)?;
+                            let mut pi = 0usize;
+                            for src in 0..4 {
+                                if src == self.rank {
+                                    continue;
+                                }
+                                let peer_red = (self.remote_inbox_host + (slot * 4 + src) * slot_rank_bytes + 4 * q_stride) as *const u8;
+                                crate::runtime::copy_htod_raw_async(
+                                    dma_rx + (pi * q_stride) as u64,
+                                    peer_red,
+                                    q_raw_bytes,
+                                    stream,
+                                )?;
+                                pi += 1;
+                            }
+                            kernels.launch("tp4_dma_ag_unpack_fp8", &LaunchConfig::new([ctas_3q, 1, 1], [256, 1, 1], stream), &mut aga)?;
+                        }
+                        return Ok(());
+                    }
+                }
+
+                let pack_bytes = ((n_b32 * 34) + 15) & !15;
+                let stage_stride = (pack_bytes + 255) & !255;
+                if 4 * stage_stride <= self.dma_stage_bytes && pack_bytes <= slot_rank_bytes {
+                    let ctas = (n_b32 as u32).div_ceil(8 * 4).clamp(1, max_ctas);
+                    let dma_tx = self.dma_stage_ptr;
+                    let dma_rx = self.dma_stage_ptr + stage_stride as u64;
+                    let own_host = (self.remote_inbox_host + (slot * 4 + self.rank) * slot_rank_bytes) as *mut u8;
+                    let mut pa = a;
+                    pa.remote_inbox_base = dma_tx;
+                    let mut ua = a;
+                    ua.remote_inbox_base = dma_tx;
+                    ua.local_inbox_base = dma_rx;
+                    ua.slot_stride_elems = stage_stride as i32;
+                    unsafe {
+                        kernels.launch("tp2_dma_pack_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut pa)?;
+                        crate::runtime::copy_dtoh_raw_async(own_host, dma_tx, pack_bytes, stream)?;
+                        kernels.launch("tp4_dma_sync_flag", &LaunchConfig::new([1, 1, 1], [1, 1, 1], stream), &mut a)?;
+                        let mut pi = 0usize;
+                        for src in 0..4 {
+                            if src == self.rank {
+                                continue;
+                            }
+                            let peer_host = (self.remote_inbox_host + (slot * 4 + src) * slot_rank_bytes) as *const u8;
+                            crate::runtime::copy_htod_raw_async(
+                                dma_rx + (pi * stage_stride) as u64,
+                                peer_host,
+                                pack_bytes,
+                                stream,
+                            )?;
+                            pi += 1;
+                        }
+                        kernels.launch("tp4_dma_unpack_sum_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut ua)?;
+                    }
+                    return Ok(());
+                }
+            }
+            let ctas = if norm_w != 0 || eps < 0.0 || total <= 65_536 {
+                1u32
+            } else {
+                (total as u32).div_ceil(8 * 256 * 2).clamp(1, 64)
+            };
+            let tpb = if ctas == 1 && rows == 1 && hidden >= 4096 { 512u32 } else { 256u32 };
+            let kname = if ctas == 1 && std::env::var("LUNATIC_AR_FAST_FENCE").ok().as_deref() != Some("0") {
+                "tp4_push_sum_bf16_fast"
+            } else {
+                "tp4_push_sum_bf16"
+            };
+            let cfg = crate::qsc_cuda::pdl_cfg([ctas, 1, 1], [tpb, 1, 1], stream, ctas == 1);
+            return unsafe { kernels.launch(kname, &cfg, &mut a) };
+        }
         let mut a = Tp2AllReduceArgs {
             state: self.state_ptr,
             local_in,
@@ -638,6 +828,104 @@ impl TpRankEndpoints {
         unsafe { kernels.launch(kname, &LaunchConfig::new([ctas, 1, 1], [tpb, 1, 1], stream), &mut a) }
     }
 
+    /// Fused single-CTA (`m <= 4, hc == 4, (hidden & 127) == 0 && hidden <= 4096`) BF16 AllReduce +
+    /// 4-stream Hyper-Connection combine (`res_hc += bf16_sum * inject_w`) + optional next-layer
+    /// 4-stream RMSNorm + `Q8_1_16` quant (`norm_w != 0`).
+    /// Returns `Ok(true)` if launched, `Ok(false)` when caller should run unfused AllReduce + HC combine/norm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_allreduce_hc_combine_norm_q8(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        sync_idx: i32,
+        local_in: u64,
+        inject_w: u64,
+        res_hc: u64,
+        norm_w: u64,
+        out_f32: u64,
+        out_bf16: u64,
+        out_q8: u64,
+        out_ds: u64,
+        rows: usize,
+        hidden: usize,
+        hc: usize,
+        eps: f32,
+    ) -> Result<bool> {
+        let total = rows * hidden;
+        if self.n_ranks != 2
+            || rows == 0
+            || rows > 4
+            || hc != 4
+            || hidden == 0
+            || (hidden & 127) != 0
+            || hidden > 4096
+            || out_bf16 != 0
+            || total > self.slot_stride_elems
+            || std::env::var("LUNATIC_FUSED_AR_HC").ok().as_deref() != Some("1")
+        {
+            return Ok(false);
+        }
+        let mut a = Tp2AllReduceArgs {
+            state: self.state_ptr,
+            local_in,
+            residual_in: inject_w,
+            norm_w,
+            remote_inbox_base: self.remote_inbox_base,
+            local_inbox_base: self.local_inbox_base,
+            remote_flags: self.remote_flags,
+            local_flags: self.local_flags,
+            sum_out: res_hc,
+            norm_out: out_f32,
+            q8_out: out_q8,
+            q8_ds_out: out_ds,
+            rows: rows as i32,
+            hidden: hidden as i32,
+            slot_stride_elems: self.slot_stride_elems as i32,
+            sync_idx,
+            syncs_per_step: self.syncs_per_step,
+            eps,
+        };
+        let tpb = (hidden / 4) as u32;
+        let cfg = crate::qsc_cuda::pdl_cfg([1, 1, 1], [tpb, 1, 1], stream, true);
+        unsafe {
+            kernels.launch("tp2_ar_hc_combine_norm_q8_v4", &cfg, &mut a)?;
+        }
+        Ok(true)
+    }
+
+    /// Exchange the `rows <= 4` Q8P/Q6KP `thr` floats (`meta[t * 4 + 3]`) across all TP ranks in 16 bytes
+    /// so tail-vocabulary ranks tighten their rescore threshold to the global winning seed logit!
+    pub fn launch_sync_q8p_thr(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        sync_idx: i32,
+        meta_ptr: u64,
+        rows: usize,
+    ) -> Result<()> {
+        let mut a = Tp2VocabRedArgs {
+            state: self.state_ptr,
+            local_logits: 0,
+            draft_toks: 0,
+            remote_pkt_base: self.remote_pkt_base,
+            local_pkt_base: self.local_pkt_base,
+            remote_flags: self.remote_flags,
+            local_flags: if self.n_ranks == 4 { self.rank as u64 } else { self.local_flags },
+            out_toks: meta_ptr,
+            rows: rows as i32,
+            local_vocab: 0,
+            vocab_offset: 0,
+            unpadded_vocab: 0,
+            sync_idx,
+            syncs_per_step: self.syncs_per_step,
+            spec_margin: 0.0,
+            _pad: 0,
+        };
+        let kname = if self.n_ranks == 4 { "tp4_q8p_sync_thr" } else { "tp2_q8p_sync_thr" };
+        let cfg = crate::qsc_cuda::pdl_cfg([1, 1, 1], [32, 1, 1], stream, true);
+        unsafe { kernels.launch(kname, &cfg, &mut a) }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn launch_vocab_argmax(
         &self,
@@ -695,7 +983,7 @@ impl TpRankEndpoints {
             remote_pkt_base: self.remote_pkt_base,
             local_pkt_base: self.local_pkt_base,
             remote_flags: self.remote_flags,
-            local_flags: self.local_flags,
+            local_flags: if self.n_ranks == 4 { self.rank as u64 } else { self.local_flags },
             out_toks,
             rows: rows as i32,
             local_vocab: local_vocab as i32,
@@ -706,7 +994,12 @@ impl TpRankEndpoints {
             spec_margin,
             _pad: verify_skip_last,
         };
-        unsafe { kernels.launch("tp2_vocab_argmax_reduce", &LaunchConfig::new([rows.min(64).max(1) as u32, 1, 1], [256, 1, 1], stream), &mut a) }
+        let (kname, gx) = if self.n_ranks == 4 {
+            ("tp4_vocab_argmax_reduce", 1u32)
+        } else {
+            ("tp2_vocab_argmax_reduce", rows.min(64).max(1) as u32)
+        };
+        unsafe { kernels.launch(kname, &LaunchConfig::new([gx, 1, 1], [256, 1, 1], stream), &mut a) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -751,7 +1044,7 @@ impl TpRankEndpoints {
             remote_pkt_base: self.remote_pkt_base,
             local_pkt_base: self.local_pkt_base,
             remote_flags: self.remote_flags,
-            local_flags: self.local_flags,
+            local_flags: if self.n_ranks == 4 { self.rank as u64 } else { self.local_flags },
             out_toks: out_tok,
             rows: 1,
             local_vocab: local_vocab as i32,
@@ -762,7 +1055,8 @@ impl TpRankEndpoints {
             spec_margin: 0.0,
             _pad: 0,
         };
-        unsafe { kernels.launch("tp2_sample_reduce", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut s2) }
+        let kname = if self.n_ranks == 4 { "tp4_sample_reduce" } else { "tp2_sample_reduce" };
+        unsafe { kernels.launch(kname, &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut s2) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -802,6 +1096,29 @@ impl TpRankEndpoints {
         };
         unsafe {
             kernels.launch("tp2_sample_topk_stage1", &LaunchConfig::new([64, rows as u32, 1], [256, 1, 1], stream), &mut s1)?;
+        }
+        if self.n_ranks == 4 {
+            let mut s2 = Tp2VocabRedArgs {
+                state: self.state_ptr,
+                local_logits: packed_stage1,
+                draft_toks: verify_cfg_ptr,
+                remote_pkt_base: self.remote_inbox_base,
+                local_pkt_base: 0,
+                remote_flags: self.remote_flags,
+                local_flags: self.rank as u64,
+                out_toks,
+                rows: rows as i32,
+                local_vocab: local_vocab as i32,
+                vocab_offset: vocab_offset as i32,
+                unpadded_vocab: unpadded_vocab as i32,
+                sync_idx,
+                syncs_per_step: self.syncs_per_step,
+                spec_margin: 0.0,
+                _pad: self.slot_stride_elems as i32,
+            };
+            return unsafe {
+                kernels.launch("tp4_sample_verify_reduce", &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream), &mut s2)
+            };
         }
         let mut s2 = Tp2VocabRedArgs {
             state: self.state_ptr,
@@ -914,6 +1231,7 @@ impl Tp2Comm {
 
         let ep0 = TpRankEndpoints {
             rank: 0,
+            n_ranks: 2,
             mode: TpTransportMode::HostMappedPush,
             bulk_mode,
             dma_min_elems,
@@ -938,6 +1256,7 @@ impl Tp2Comm {
         };
         let ep1 = TpRankEndpoints {
             rank: 1,
+            n_ranks: 2,
             mode: TpTransportMode::HostMappedPush,
             bulk_mode,
             dma_min_elems,
@@ -1010,6 +1329,7 @@ impl Tp2Comm {
 
         let ep0 = TpRankEndpoints {
             rank: 0,
+            n_ranks: 2,
             mode: TpTransportMode::PeerBarPush,
             bulk_mode,
             dma_min_elems,
@@ -1034,6 +1354,7 @@ impl Tp2Comm {
         };
         let ep1 = TpRankEndpoints {
             rank: 1,
+            n_ranks: 2,
             mode: TpTransportMode::PeerBarPush,
             bulk_mode,
             dma_min_elems,
@@ -1593,6 +1914,107 @@ impl PpPleComm {
             _shared: shared,
             _ready: ready,
             _free: free,
+        })
+    }
+}
+
+/// Owns the shared `TP=4` zero-NCCL host-mapped posted-write rings + Copy-Engine FP8 DMA staging across 4 GPUs.
+pub struct Tp4Comm {
+    pub mode: TpTransportMode,
+    pub bulk_mode: TpBulkMode,
+    pub endpoints: [TpRankEndpoints; 4],
+    _states: [DeviceBuffer; 4],
+    _inboxes: HostMappedBuffer,
+    _flags: HostMappedBuffer,
+    _pkts: HostMappedBuffer,
+    _dmas: [DeviceBuffer; 4],
+}
+
+impl Tp4Comm {
+    pub fn open_auto(
+        ctxs: [&Context; 4],
+        max_rows: usize,
+        hidden: usize,
+        syncs_per_step: i32,
+    ) -> Result<Self> {
+        let slot_stride_elems = (max_rows.max(16) * hidden.max(256)).next_multiple_of(64);
+        let inbox_bytes = TP2_RING_SLOTS * 4 * slot_stride_elems * 2;
+        let flag_bytes = TP2_RING_SLOTS * 4 * 128; // 128B cacheline per (slot, rank)
+        let pkt_bytes = TP2_RING_SLOTS * 4 * 64 * 16;
+
+        let use_wc = std::env::var("LUNATIC_TP_NO_WC").ok().as_deref() != Some("1");
+        let inboxes = if use_wc {
+            HostMappedBuffer::alloc_zeroed_wc(ctxs[0], inbox_bytes)?
+        } else {
+            HostMappedBuffer::alloc_zeroed(ctxs[0], inbox_bytes)?
+        };
+        let flags = HostMappedBuffer::alloc_zeroed(ctxs[0], flag_bytes)?;
+        let pkts = if use_wc {
+            HostMappedBuffer::alloc_zeroed_wc(ctxs[0], pkt_bytes)?
+        } else {
+            HostMappedBuffer::alloc_zeroed(ctxs[0], pkt_bytes)?
+        };
+
+        let bulk_mode = match std::env::var("LUNATIC_TP_BULK").ok().as_deref() {
+            Some("push") | Some("direct") => TpBulkMode::DirectPush,
+            _ => TpBulkMode::HostDmaFp8,
+        };
+        let pack_max = (((slot_stride_elems / 32) * 34) + 255) & !255;
+        let dma_stage_bytes = (4 * pack_max).max(1024);
+        let dma_min_elems = default_dma_min_elems();
+        let inbox_host = inboxes.host_ptr() as usize;
+
+        let st0 = init_tp2_state(ctxs[0])?;
+        let st1 = init_tp2_state(ctxs[1])?;
+        let st2 = init_tp2_state(ctxs[2])?;
+        let st3 = init_tp2_state(ctxs[3])?;
+        let dma0 = DeviceBuffer::alloc(ctxs[0], dma_stage_bytes)?;
+        let dma1 = DeviceBuffer::alloc(ctxs[1], dma_stage_bytes)?;
+        let dma2 = DeviceBuffer::alloc(ctxs[2], dma_stage_bytes)?;
+        let dma3 = DeviceBuffer::alloc(ctxs[3], dma_stage_bytes)?;
+
+        let mk_ep = |rank: usize, ctx: &Context, st: &DeviceBuffer, dma: &DeviceBuffer| -> Result<TpRankEndpoints> {
+            Ok(TpRankEndpoints {
+                rank,
+                n_ranks: 4,
+                mode: TpTransportMode::HostMappedPush,
+                bulk_mode,
+                dma_min_elems,
+                local_ctx_raw: 0,
+                peer_ctx_raw: 0,
+                state_ptr: st.ptr(),
+                remote_inbox_base: inboxes.device_ptr_for(ctx)?,
+                local_inbox_base: 0,
+                remote_inbox_host: inbox_host,
+                local_inbox_host: inbox_host,
+                dma_stage_ptr: dma.ptr(),
+                dma_stage_bytes,
+                dma_rx_stream: None,
+                dma_ev_start: None,
+                dma_ev_done: None,
+                remote_flags: flags.device_ptr_for(ctx)?,
+                local_flags: rank as u64,
+                remote_pkt_base: pkts.device_ptr_for(ctx)?,
+                local_pkt_base: 0,
+                slot_stride_elems,
+                syncs_per_step,
+            })
+        };
+
+        let ep0 = mk_ep(0, ctxs[0], &st0, &dma0)?;
+        let ep1 = mk_ep(1, ctxs[1], &st1, &dma1)?;
+        let ep2 = mk_ep(2, ctxs[2], &st2, &dma2)?;
+        let ep3 = mk_ep(3, ctxs[3], &st3, &dma3)?;
+
+        Ok(Self {
+            mode: TpTransportMode::HostMappedPush,
+            bulk_mode,
+            endpoints: [ep0, ep1, ep2, ep3],
+            _states: [st0, st1, st2, st3],
+            _inboxes: inboxes,
+            _flags: flags,
+            _pkts: pkts,
+            _dmas: [dma0, dma1, dma2, dma3],
         })
     }
 }

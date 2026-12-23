@@ -191,6 +191,7 @@ fn main() -> Result<()> {
                         slots == 1,
                         "native NemoChonk supports only 1 slot (got --slots {slots})"
                     );
+                    #[allow(unused_variables)]
                     let chunk = flag_opt("--chunk").map(|c| c as usize).unwrap_or(512);
                     let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
                     #[cfg(feature = "cuda")]
@@ -390,10 +391,19 @@ fn main() -> Result<()> {
                 ctx, slots, tp, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib
             );
             if arch == "qwen4exp" && g.meta.get_u32_array("qwen4exp.ple.layers").is_some_and(|v| !v.is_empty()) {
+                let ple_note = if b.ple_vram_gib > 0.0 && tp >= 2 {
+                    format!("VramSharded across {tp} GPUs, {:.2} GiB/card included in weights", b.ple_vram_gib)
+                } else if b.ple_vram_gib > 0.0 {
+                    format!("VramFull, {:.2} GiB VRAM included in weights", b.ple_vram_gib)
+                } else if is_cuda {
+                    "host paged, 0 GiB VRAM (HostPread)".to_string()
+                } else {
+                    "zero-copy mmap".to_string()
+                };
                 if g.tensors.iter().any(|t| t.name == "per_layer_token_embd.weight") {
-                    println!("  ple     embedded in {} (zero-copy mmap)", model.display());
+                    println!("  ple     embedded in {} ({ple_note})", model.display());
                 } else if let Some(ple_p) = model::qwen4::default_ple_path(model) {
-                    println!("  ple     {} (zero-copy mmap)", ple_p.display());
+                    println!("  ple     {} ({ple_note})", ple_p.display());
                 } else {
                     println!("  warning: standalone Qwen4 PLE table not found next to model (place engram/*.gguf_file or ngram/*.gguf_file in ./, ./engram/, or ./ngram/, or pass --ple <path>)");
                 }

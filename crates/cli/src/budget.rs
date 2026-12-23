@@ -95,6 +95,7 @@ impl Hparams {
 #[derive(Debug, Clone)]
 pub struct Budget {
     pub weights_gib: f64,
+    pub ple_vram_gib: f64,
     pub kv_gib: f64,
     pub state_gib: f64,
     pub fixed_gib: f64,
@@ -122,6 +123,7 @@ pub fn report_with_limit(hp: &Hparams, ctx: u32, slots: u32, limit_gib: f64) -> 
     let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
     Budget {
         weights_gib,
+        ple_vram_gib: 0.0,
         kv_gib,
         state_gib,
         fixed_gib,
@@ -152,6 +154,32 @@ pub fn should_auto_vram_ple_tp1_gib(limit_gib: f64, trunk_bytes: u64, ple_file_b
     usable_bytes >= req
 }
 
+/// Mirrors `cuda::qwen4::should_auto_vram_ple_tp` against a per-card GiB VRAM limit (`tp` in `{2, 4}`).
+pub fn should_auto_vram_ple_tp_gib(
+    tp: u32,
+    limit_gib: f64,
+    sharded_trunk_bytes: u64,
+    replicated_trunk_bytes: u64,
+    ple_file_bytes: u64,
+    ctx: u32,
+) -> bool {
+    let tp_u64 = tp.max(1) as u64;
+    if tp_u64 < 2 || limit_gib <= 0.0 || ple_file_bytes == 0 {
+        return false;
+    }
+    const GIB: f64 = 1_073_741_824.0;
+    const GIB_U64: u64 = 1u64 << 30;
+    let usable_bytes = ((limit_gib - 0.6).max(0.0) * GIB) as u64;
+    let margin = if limit_gib < 20.0 { 1536u64 << 20 } else { 2 * GIB_U64 };
+    let req = sharded_trunk_bytes
+        .div_ceil(tp_u64)
+        .saturating_add(replicated_trunk_bytes)
+        .saturating_add(ple_file_bytes.div_ceil(tp_u64))
+        .saturating_add((ctx as u64).saturating_mul(14_336))
+        .saturating_add(margin);
+    usable_bytes >= req
+}
+
 /// Mirrors `cuda::qwen4::should_auto_vram_ple_tp2` against a per-card GiB VRAM limit.
 pub fn should_auto_vram_ple_tp2_gib(
     limit_gib: f64,
@@ -160,20 +188,7 @@ pub fn should_auto_vram_ple_tp2_gib(
     ple_file_bytes: u64,
     ctx: u32,
 ) -> bool {
-    if limit_gib <= 0.0 || ple_file_bytes == 0 {
-        return false;
-    }
-    const GIB: f64 = 1_073_741_824.0;
-    const GIB_U64: u64 = 1u64 << 30;
-    let usable_bytes = ((limit_gib - 0.6).max(0.0) * GIB) as u64;
-    let margin = if limit_gib < 20.0 { 1536u64 << 20 } else { 2 * GIB_U64 };
-    let req = sharded_trunk_bytes
-        .div_ceil(2)
-        .saturating_add(replicated_trunk_bytes)
-        .saturating_add(ple_file_bytes.div_ceil(2))
-        .saturating_add((ctx as u64).saturating_mul(14_336))
-        .saturating_add(margin);
-    usable_bytes >= req
+    should_auto_vram_ple_tp_gib(2, limit_gib, sharded_trunk_bytes, replicated_trunk_bytes, ple_file_bytes, ctx)
 }
 
 /// Per-card GPU memory budget across `tp` cards (`limit_gib` = per-card VRAM, e.g. `24.0` GiB on RTX 3090).
@@ -215,6 +230,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
         return Ok(Budget {
             weights_gib,
+            ple_vram_gib: 0.0,
             kv_gib,
             state_gib,
             fixed_gib,
@@ -239,6 +255,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let total_gib = weights_gib + DRIVER_GIB;
         return Ok(Budget {
             weights_gib,
+            ple_vram_gib: 0.0,
             kv_gib: 0.0,
             state_gib: 0.0,
             fixed_gib: DRIVER_GIB,
@@ -298,7 +315,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
                     let force_gpu = matches!(ple_mode, Some("gpu") | Some("vram") | Some("1"));
                     if tp >= 2 {
                         if force_gpu
-                            || should_auto_vram_ple_tp2_gib(limit_gib, sharded_weights, replicated_weights, m.len(), ctx)
+                            || should_auto_vram_ple_tp_gib(tp, limit_gib, sharded_weights, replicated_weights, m.len(), ctx)
                         {
                             m.len() / tp as u64
                         } else {
@@ -316,13 +333,19 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         };
         let kv_q8 = (limit_gib < 20.0 && ctx > 2048) || ctx > 8192;
         let kv_bytes_per_head = if kv_q8 { 68.0 * 4.0 } else { cfg.head_dim as f64 * 2.0 };
+        let local_nkv = if tp >= 4 && cfg.head_count_kv == 2 {
+            1.0
+        } else {
+            (cfg.head_count_kv as f64 / tp_f).max(1.0)
+        };
         let trunk_kv = (cfg.n_qsa_layers() as f64)
             * (ctx as f64)
             * 2.0
-            * (cfg.head_count_kv as f64 / tp_f)
+            * local_nkv
             * kv_bytes_per_head;
         let mtp_kv = if cfg.nextn_layers > 0 {
-            (ctx as f64) * 2.0 * (cfg.head_count_kv as f64) * kv_bytes_per_head
+            let mtp_nkv = if is_cuda && matches!(tp, 2 | 4) { local_nkv } else { cfg.head_count_kv as f64 };
+            (ctx as f64) * 2.0 * mtp_nkv * kv_bytes_per_head
         } else {
             0.0
         };
@@ -353,6 +376,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
         return Ok(Budget {
             weights_gib,
+            ple_vram_gib: ple_vram_bytes as f64 / GIB,
             kv_gib,
             state_gib,
             fixed_gib,
@@ -404,6 +428,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
         return Ok(Budget {
             weights_gib,
+            ple_vram_gib: 0.0,
             kv_gib,
             state_gib,
             fixed_gib,
@@ -443,6 +468,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
         return Ok(Budget {
             weights_gib,
+            ple_vram_gib: 0.0,
             kv_gib,
             state_gib,
             fixed_gib,
@@ -507,6 +533,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
     let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
     Ok(Budget {
         weights_gib,
+        ple_vram_gib: 0.0,
         kv_gib,
         state_gib,
         fixed_gib,
