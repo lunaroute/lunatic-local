@@ -1027,7 +1027,7 @@ and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](../recipes/qwen4-35b-
 
 ### Nemotron-3-Diarization on Arc B390
 
-Standalone F16 diarization, excluding model load and WAV decode. Compared `b2e1528` with the tuned Vulkan build in two A–B–B–A rounds. Each cell reports the median of four process medians (`perf_diar --warmup 2 --runs 11 --parity <ref_clip_dir> --json`).
+[Standalone F16 diarization](../recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md), excluding model load and WAV decode. Compared the initial Vulkan port (`b2e1528`) with the tuned build (`43a7b35`) in two A–B–B–A rounds. Each cell reports the median of four process medians (`perf_diar --warmup 2 --runs 11 --parity <ref_clip_dir> --json`).
 
 | Local 16 kHz mono input | Original | Tuned | Transformers FP32 comparison (original → tuned) |
 |---|---:|---:|---|

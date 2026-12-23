@@ -54,6 +54,7 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | [Score two questions with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md) | Intel Arc B390 | 568 ms end to end |
 | [Translate with Hy-MT3-1.8B](recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) | AMD Radeon 890M | 286 tokens/s total across 16 requests in 8 languages |
 | [Transcribe with Cohere Nano](recipes/asr-arc-b390.md) | Intel Arc B390 | 11 seconds of audio in 52 ms, warm model |
+| [Diarize with Nemotron 3](recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md) | Intel Arc B390 | 120 seconds of audio in 75.83 ms, warm model (1,582× real time) |
 | [Speak with Qwen3-TTS 0.6B CustomVoice](docs/BENCHMARKS.md#qwen3-tts-12hz-text-to-speech-06b--17b-on-apple-silicon) | Apple M4 Max | 67 ms to first audio, 5× real time |
 
 </details>
