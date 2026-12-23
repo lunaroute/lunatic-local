@@ -2040,6 +2040,58 @@ const _: () = assert!(std::mem::size_of::<AsrOpArgs>() == 88);
 
 impl_kargs!(AsrGemmArgs, AsrOpArgs);
 
+/// `diar_mel_f16` (GPU log-mel rFFT frontend for Nemotron-3-Diarization) kernel arguments.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiarMelArgs {
+    pub pcm: DPtr,       // const float* (uploaded pcm slice starting at `pcm_lo`)
+    pub out: DPtr,       // uint16_t* f16 log-mel [rows, 128]
+    pub window: DPtr,    // const float* [512]
+    pub tw_re: DPtr,     // const float* [255]  (256-pt complex FFT twiddles)
+    pub tw_im: DPtr,     // const float* [255]
+    pub bit_rev: DPtr,   // const uint16_t* [256]
+    pub unpack_re: DPtr, // const float* [257]  (W_512^k)
+    pub unpack_im: DPtr, // const float* [257]
+    pub fb: DPtr,        // const float* [128, 257]
+    pub ranges: DPtr,    // const uint16_t* [128, 2]
+    pub pcm_lo: i64,     // global sample index of pcm[0]
+    pub pcm_len: i32,    // full recording sample count
+    pub f0: i32,         // first mel frame index (global)
+    pub rows: i32,       // mel frames in this chunk
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<DiarMelArgs>() == 104);
+
+/// Generic Qwen3-TTS CUDA kernel argument struct (`tts_ops.cu`): 8 pointers, 8 u32, 4 f32.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TtsOpArgs {
+    pub b0: DPtr,
+    pub b1: DPtr,
+    pub b2: DPtr,
+    pub b3: DPtr,
+    pub b4: DPtr,
+    pub b5: DPtr,
+    pub b6: DPtr,
+    pub b7: DPtr,
+    pub a0: u32,
+    pub a1: u32,
+    pub a2: u32,
+    pub a3: u32,
+    pub a4: u32,
+    pub a5: u32,
+    pub a6: u32,
+    pub a7: u32,
+    pub f0: f32,
+    pub f1: f32,
+    pub f2: f32,
+    pub f3: f32,
+}
+const _: () = assert!(std::mem::size_of::<TtsOpArgs>() == 112);
+
+impl_kargs!(TtsOpArgs);
+impl_kargs!(DiarMelArgs);
+
 // ===================== NemoChonk (`Mistral 5` / `nc_*`) Kernel Argument Structs =====================
 
 #[repr(C)]

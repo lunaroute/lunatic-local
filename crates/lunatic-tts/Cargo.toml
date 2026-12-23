@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Lean embeddable GPU TTS library (Qwen3-TTS-12Hz 0.6B/1.7B Base + CustomVoice) for Apple Silicon Metal + CPU FP32 oracle"
+description = "Lean embeddable GPU TTS library (Qwen3-TTS-12Hz 0.6B/1.7B Base + CustomVoice) for Apple Silicon Metal + NVIDIA CUDA + CPU FP32 oracle"
 
 [features]
 default = ["gpu"]
@@ -12,9 +12,9 @@ default = ["gpu"]
 gpu = ["dep:vk", "model/vulkan"]
 # Explicit macOS Apple Silicon Metal backend alias (does not link Vulkan on macOS).
 metal = ["gpu", "model/metal"]
-# Explicit Linux Vulkan backend alias (GPU TTS kernels planned for PR #2; CPU oracle works today).
+# Explicit Linux Vulkan backend alias (Vulkan GPU TTS kernels not yet implemented; the CPU oracle works today).
 vulkan = ["gpu"]
-# Optional NVIDIA CUDA backend alias (GPU TTS kernels planned for PR #2; CPU oracle works today).
+# Optional NVIDIA CUDA backend alias (native CUDA TTS engine; shares the .ttsc weight cache).
 cuda = ["dep:cuda", "cuda/cuda"]
 
 [dependencies]

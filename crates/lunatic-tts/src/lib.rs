@@ -1,10 +1,13 @@
 //! Lean, embeddable Rust TTS library for **Qwen3-TTS-12Hz** (`0.6B` / `1.7B`, `Base` X-vector
-//! voice cloning + `CustomVoice` preset speakers) with Apple Silicon Metal acceleration and a
-//! pure-Rust CPU FP32 reference oracle — without pulling in `tokio`, `hyper`, or the HTTP server.
+//! voice cloning + `CustomVoice` preset speakers) with Apple Silicon Metal and NVIDIA CUDA
+//! acceleration plus a pure-Rust CPU FP32 reference oracle — without pulling in `tokio`,
+//! `hyper`, or the HTTP server.
 //!
 //! # Supported Platforms & Features
 //! - **macOS (Apple Silicon `aarch64`, macOS 15+):** `default-features = false, features = ["metal"]`
 //!   (native Metal compute engine + CPU FP32 ECAPA-TDNN speaker encoder).
+//! - **Linux NVIDIA CUDA (`sm_86`/`sm_120a`/`sm_121a`):** `default-features = false, features = ["cuda"]`
+//!   (native `cuda::Qwen3TtsCuda` compute engine, sharing the `.ttsc` weight cache with Metal).
 //! - **CPU FP32 oracle (all platforms):** [`TtsEngine::load_cpu`] works without any GPU feature.
 
 use anyhow::{bail, ensure, Context, Result};
@@ -51,7 +54,7 @@ pub struct DeviceInfo {
     pub memory_bytes: u64,
 }
 
-/// Enumerate TTS-capable GPU devices across enabled backends (currently Apple Silicon Metal).
+/// Enumerate TTS-capable GPU devices across enabled backends (Apple Silicon Metal; NVIDIA CUDA).
 pub fn devices() -> Vec<DeviceInfo> {
     #[allow(unused_mut)]
     let mut out = Vec::new();
@@ -65,6 +68,26 @@ pub fn devices() -> Vec<DeviceInfo> {
                 is_integrated: true,
                 memory_bytes: gpu.device_local_heap_bytes(),
             });
+        }
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if let Ok(count) = cuda::runtime::Device::count() {
+            for ord in 0..count {
+                if let Ok(dev) = cuda::runtime::Device::get(ord) {
+                    let cc = dev.compute_capability().ok();
+                    if !matches!(cc, Some((8, 6)) | Some((12, 0)) | Some((12, 1))) {
+                        continue;
+                    }
+                    out.push(DeviceInfo {
+                        id: ord,
+                        name: dev.name().unwrap_or_else(|_| format!("CUDA {ord}")),
+                        backend: BackendKind::Cuda,
+                        is_integrated: dev.is_integrated().unwrap_or(false),
+                        memory_bytes: dev.total_mem().unwrap_or(0) as u64,
+                    });
+                }
+            }
         }
     }
     out
@@ -223,6 +246,8 @@ enum BackendEngine {
     Cpu(Box<Qwen3TtsCpu>),
     #[cfg(all(feature = "gpu", target_os = "macos"))]
     Metal(Box<model::qwen3_tts_gpu::Qwen3TtsMetal>),
+    #[cfg(feature = "cuda")]
+    Cuda(Box<cuda::Qwen3TtsCuda>),
 }
 
 /// Loaded Qwen3-TTS engine (one instance per loaded checkpoint).
@@ -246,7 +271,7 @@ impl TtsEngine {
         })
     }
 
-    /// Load the native GPU TTS engine (Apple Silicon Metal in PR #1; Vulkan/CUDA in PR #2).
+    /// Load the native GPU TTS engine (Apple Silicon Metal on macOS, NVIDIA CUDA on Linux).
     pub fn load(dir: &Path, quant: Option<&str>, _device: Option<usize>) -> Result<Self> {
         let info = inspect_model(dir)?
             .with_context(|| format!("unsupported TTS model in {} (expected qwen3_tts)", dir.display()))?;
@@ -262,12 +287,22 @@ impl TtsEngine {
                 inner: BackendEngine::Metal(Box::new(eng)),
             })
         }
-        #[cfg(not(all(feature = "gpu", target_os = "macos")))]
+        #[cfg(all(feature = "cuda", not(all(feature = "gpu", target_os = "macos"))))]
+        {
+            let tok = tokenizer::Tokenizer::from_hf_dir(dir)?;
+            let eng = cuda::Qwen3TtsCuda::load(dir, q, _device)?;
+            Ok(Self {
+                info,
+                tokenizer: tok,
+                inner: BackendEngine::Cuda(Box::new(eng)),
+            })
+        }
+        #[cfg(not(any(all(feature = "gpu", target_os = "macos"), feature = "cuda")))]
         {
             let _ = q;
             bail!(
-                "native GPU TTS acceleration currently requires Apple Silicon Metal (macOS); \
-                 Vulkan/CUDA TTS kernels are planned for a follow-up PR (use TtsEngine::load_cpu for CPU FP32 oracle)"
+                "native GPU TTS acceleration requires Apple Silicon Metal (macOS) or NVIDIA CUDA (Linux); \
+                 use TtsEngine::load_cpu for the CPU FP32 oracle"
             )
         }
     }
@@ -285,6 +320,8 @@ impl TtsEngine {
             BackendEngine::Cpu(e) => &e.cfg,
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             BackendEngine::Metal(e) => e.config(),
+            #[cfg(feature = "cuda")]
+            BackendEngine::Cuda(e) => e.config(),
         }
     }
 
@@ -328,6 +365,8 @@ impl TtsEngine {
             BackendEngine::Cpu(e) => e.encode_speaker_24k(pcm_24k_mono)?,
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             BackendEngine::Metal(e) => e.encode_speaker_24k(pcm_24k_mono)?,
+            #[cfg(feature = "cuda")]
+            BackendEngine::Cuda(e) => e.encode_speaker_24k(pcm_24k_mono)?,
         };
         Ok(SpeakerEmbedding {
             model_size: self.info.model_size.clone(),
@@ -476,6 +515,8 @@ impl TtsEngine {
             BackendEngine::Cpu(e) => e.synthesize_stream(&req, on_chunk),
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             BackendEngine::Metal(e) => e.synthesize_stream(&req, on_chunk),
+            #[cfg(feature = "cuda")]
+            BackendEngine::Cuda(e) => e.synthesize_stream(&req, on_chunk),
         }
     }
 

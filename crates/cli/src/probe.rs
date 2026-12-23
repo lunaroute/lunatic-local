@@ -877,8 +877,8 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
             out.push_str("  ASR unavailable on the selected GPU. Vulkan requires SIMD32 and compatible XMX or WMMA tiles.\n");
             continue;
         }
-        if kind == ModelKind::Tts && rows.is_empty() && host.matched_target_id != Some("apple-silicon") {
-            out.push_str("  GPU TTS currently targets Apple Silicon Metal (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
+        if kind == ModelKind::Tts && rows.is_empty() && host.matched_target_id.is_some() {
+            out.push_str("  GPU TTS targets Apple Silicon Metal and NVIDIA CUDA (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
             continue;
         }
         if rows.is_empty() {
@@ -1654,7 +1654,7 @@ mod tests {
     }
 
     #[test]
-    fn diariser_is_runnable_on_apple_amd_intel_and_blackwell() {
+    fn diariser_is_runnable_on_apple_amd_intel_and_cuda() {
         let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
         let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
         assert!(row.status.runnable());
@@ -1679,6 +1679,17 @@ mod tests {
             assert!(row.status.runnable(), "{name}");
             let bw_text = render_probe(&bw, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
             assert!(marked(&bw_text, "Nemotron-3-Diarization"), "{name}:\n{bw_text}");
+        }
+
+        // Ampere (RTX 3090): the same CUDA engine runs on sm_86.
+        for (name, vram, count) in [("NVIDIA GeForce RTX 3090", 24.0, 1), ("NVIDIA GeForce RTX 3090", 24.0, 4)] {
+            let amp = mock_cuda_pair(name, vram, (8, 6), "nvidia-ampere", count);
+            let rows = evaluate_fit(&amp, &ProbeOptions::default());
+            let row = rows
+                .iter()
+                .find(|e| e.model.id == "nemotron-3-diarization")
+                .unwrap_or_else(|| panic!("diariser must be listed on {name} (x{count})"));
+            assert!(row.status.runnable(), "{name} (x{count})");
         }
 
         let mut host = mock_mac(32.0, 23.0);
@@ -1710,7 +1721,7 @@ mod tests {
         text_host.gpus[0].supports_asr = true;
         let amd_text = render_probe(&text_host, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
         assert!(marked(&amd_text, "Nemotron-3-Diarization"), "AMD diariser row must carry the marker:\n{amd_text}");
-        for (target, cc) in [("nvidia-ampere", (8, 6)), ("nvidia-dgx-spark", (12, 1))] {
+        for (target, cc) in [("nvidia-dgx-spark", (12, 1)), ("nvidia-n1x", (12, 1))] {
             let cuda = mock_cuda_pair("CUDA", 24.0, cc, target, 1);
             let rows = evaluate_fit(&cuda, &ProbeOptions { show_all: true, ..Default::default() });
             assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"), "{target}");
@@ -2165,7 +2176,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(tts_text.contains("GPU TTS currently targets Apple Silicon Metal"));
+        assert!(tts_text.contains("Qwen3-TTS-12Hz"), "{tts_text}");
+        // Vulkan targets have no GPU TTS engine yet.
+        let mut vk = mock_mac(32.0, 23.0);
+        vk.matched_target_id = Some("intel-arc");
+        vk.gpus[0].vendor = GpuVendor::Intel;
+        vk.gpus[0].backend = BackendKind::Vulkan;
+        let vk_tts = render_probe(&vk, &ProbeOptions { kind: Some(ModelKind::Tts), ..Default::default() }).unwrap();
+        assert!(vk_tts.contains("GPU TTS targets Apple Silicon Metal and NVIDIA CUDA"), "{vk_tts}");
     }
 
     #[cfg(target_os = "macos")]

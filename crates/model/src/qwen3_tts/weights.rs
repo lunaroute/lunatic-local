@@ -83,7 +83,7 @@ fn validate_safetensors_headers(dir: &Path, label: &str) -> Result<Vec<PathBuf>>
     Ok(files)
 }
 
-pub(crate) fn open_validated_roots(dir: &Path) -> Result<(Safetensors, Safetensors)> {
+pub fn open_validated_roots(dir: &Path) -> Result<(Safetensors, Safetensors)> {
     validate_safetensors_headers(dir, "root")?;
     let tok_dir = dir.join("speech_tokenizer");
     ensure!(tok_dir.is_dir(), "missing speech_tokenizer directory in {}", dir.display());
@@ -105,7 +105,7 @@ fn require_tensor(st: &Safetensors, name: &str) -> Result<(Vec<usize>, Dtype)> {
     Ok((view.shape.clone(), view.dtype))
 }
 
-pub(crate) fn load_f32_exact(st: &Safetensors, name: &str, expected: &[usize]) -> Result<Vec<f32>> {
+pub fn load_f32_exact(st: &Safetensors, name: &str, expected: &[usize]) -> Result<Vec<f32>> {
     let (shape, _) = require_tensor(st, name)?;
     ensure!(
         shape == expected,
@@ -114,11 +114,11 @@ pub(crate) fn load_f32_exact(st: &Safetensors, name: &str, expected: &[usize]) -
     st.read_f32(name)
 }
 
-pub(crate) fn load_f32_1d(st: &Safetensors, name: &str, len: usize) -> Result<Vec<f32>> {
+pub fn load_f32_1d(st: &Safetensors, name: &str, len: usize) -> Result<Vec<f32>> {
     load_f32_exact(st, name, &[len])
 }
 
-pub(crate) fn load_f32_2d(st: &Safetensors, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>> {
+pub fn load_f32_2d(st: &Safetensors, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>> {
     load_f32_exact(st, name, &[rows, cols])
 }
 

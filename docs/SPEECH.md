@@ -25,7 +25,7 @@ For translation into English through `/v1/audio/translations`, use the full Whis
 
 ### Speaker diarisation
 
-**Nemotron-3-Diarization** ([Apple Silicon Metal recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md) · [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-rdna35.md) · [Intel Arc Vulkan recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md) · [NVIDIA Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)) labels who spoke when, up to 8 speakers, over whole recordings. It runs on Apple Silicon Metal, AMD RDNA 3/3.5 WMMA Vulkan and Intel Arc XMX Vulkan (device 0), and NVIDIA Blackwell CUDA (`RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti`) and does not transcribe. Use it on its own (pass `--device <N>` on multi-GPU CUDA hosts), or load it beside Cohere Transcribe 2.0 or Nemotron 3.5 ASR to give each word a speaker:
+**Nemotron-3-Diarization** ([Apple Silicon Metal recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md) · [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-rdna35.md) · [Intel Arc Vulkan recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md) · [NVIDIA Ampere CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-rtx3090.md) · [NVIDIA Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)) labels who spoke when, up to 8 speakers, over whole recordings. It runs on Apple Silicon Metal, AMD RDNA 3/3.5 WMMA Vulkan and Intel Arc XMX Vulkan (device 0), and NVIDIA CUDA (`RTX 3090` Ampere; `RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti` Blackwell) and does not transcribe. Use it on its own (pass `--device <N>` on multi-GPU CUDA hosts), or load it beside Cohere Transcribe 2.0 or Nemotron 3.5 ASR to give each word a speaker:
 
 ```bash
 ./lunatic-local diarize /path/to/nemotron-3-diarization meeting.wav --format rttm
@@ -55,7 +55,7 @@ The runtime selects AVX-512 (including 512-bit AVX-512 VNNI), AVX2 (+ AVX-VNNI /
 
 Use a standard Qwen3-TTS-12Hz 0.6B or 1.7B checkpoint directory (BF16, F16, or F32 safetensors). **CustomVoice** uses preset speakers; the 1.7B version also accepts style instructions. **Base** uses a reference WAV. Use a voice you have permission to reproduce.
 
-These examples use Apple Silicon Metal. On a host without Metal (including Linux CUDA, Vulkan and CPU builds), add `--cpu` to `speak` or `serve` to use the FP32 reference implementation; GPU synthesis is not available on CUDA or Vulkan.
+GPU synthesis runs natively on **Apple Silicon Metal** (macOS) and **NVIDIA CUDA** (Linux — `sm_86` RTX 3090, `sm_120a` Blackwell, `sm_121a` DGX Spark/N1X; see the [RTX 3090 recipe](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-rtx3090.md)). Add `--cpu` to `speak` or `serve` to use the pure-Rust FP32 reference implementation instead; Vulkan has no GPU TTS kernels yet.
 
 ```bash
 ./lunatic-local probe --type tts
@@ -131,7 +131,7 @@ lunatic-asr = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.6.
 lunatic-tts = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.6.1", default-features = false, features = ["metal"] }
 ```
 
-On Linux, select `"vulkan"` or `"cuda"` for GPU transcription. For a CPU-only dependency, omit the `features` array, keep `default-features = false`, and use `AsrEngine::load_cpu(model_dir, None)` for Cohere or Whisper, or `TtsEngine::load_cpu(model_dir)` for synthesis.
+On Linux, select `"vulkan"` or `"cuda"` for GPU transcription (ASR), and `"cuda"` for GPU TTS (Vulkan TTS kernels are not implemented yet). For a CPU-only dependency, omit the `features` array, keep `default-features = false`, and use `AsrEngine::load_cpu(model_dir, None)` for Cohere or Whisper, or `TtsEngine::load_cpu(model_dir)` for synthesis.
 
 ### Stream a transcript
 

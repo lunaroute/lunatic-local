@@ -1,4 +1,5 @@
-//! Native `sm_120a` Blackwell CUDA backend & HuggingFace safetensors loader for `lunatic-local`.
+//! Native CUDA (`sm_86` Ampere, `sm_120a` Blackwell, `sm_121a` DGX Spark/N1X) backend &
+//! HuggingFace safetensors loader for `lunatic-local`.
 
 include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 
@@ -62,6 +63,8 @@ pub mod qwen4_runner;
 #[cfg(feature = "cuda")]
 pub mod qwen4_weights;
 #[cfg(feature = "cuda")]
+pub mod qwen3_tts;
+#[cfg(feature = "cuda")]
 pub mod runner;
 #[cfg(feature = "cuda")]
 pub mod runtime;
@@ -108,6 +111,8 @@ pub use qwen4::{PleModePref, Qwen4Cuda as Qwen4QscCuda, Qwen4CudaConfig};
 pub use qwen4_runner::Qwen4Cuda;
 #[cfg(feature = "cuda")]
 pub use qwen4_weights::Qwen4ExpertsPrecision;
+#[cfg(feature = "cuda")]
+pub use qwen3_tts::Qwen3TtsCuda;
 #[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 #[cfg(feature = "cuda")]

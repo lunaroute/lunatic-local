@@ -1,7 +1,7 @@
 //! Dedicated benchmark & parity harness for Qwen3-TTS-12Hz (`perf_tts`).
 //!
 //! Reports median & p95 TTFA, RTF / RTFx, codec frames/s, stage breakdown (`talker_ms`,
-//! `predictor_ms`, `vocoder_ms`), voice enrollment latency, peak RSS, optional CPU-vs-Metal
+//! `predictor_ms`, `vocoder_ms`), voice enrollment latency, peak RSS, optional CPU-vs-GPU
 //! parity, and optional `lunatic-asr` round-trip intelligibility (resampling 24 kHz -> 16 kHz).
 
 use anyhow::{Context, Result};

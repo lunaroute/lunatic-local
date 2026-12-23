@@ -369,6 +369,33 @@ impl MelFrontend {
         }
     }
 
+    /// Hann window with the centred zero pad (`[N_FFT]`), as uploaded for the CUDA GPU log-mel kernel.
+    pub fn window_padded(&self) -> &[f32; N_FFT] {
+        &self.window_padded
+    }
+
+    /// Mel filterbank `[N_MELS * N_FREQ_BINS]` and per-mel nonzero `(start, end)` ranges.
+    pub fn mel_filterbank(&self) -> (&[f32], &[(u16, u16); N_MELS]) {
+        (&self.mel_fb, &self.mel_ranges)
+    }
+
+    /// Tables for the CUDA GPU log-mel kernel (`diar_mel_f16`): 256-point complex FFT twiddles
+    /// (`re`, `im`; 255 each for stages `len = 2..=256`), 256-entry bit reversal (`u16`), and the
+    /// `W_512^k` unpack twiddles for bins `0..=N_FFT/2` (`re`, `im`; 257 each).
+    pub fn rfft_tables(&self) -> (Vec<f32>, Vec<f32>, Vec<u16>, Vec<f32>, Vec<f32>) {
+        let tw_re = self.tw_re[..255].to_vec();
+        let tw_im = self.tw_im[..255].to_vec();
+        let bitrev: Vec<u16> = self.bit_rev_256.iter().map(|&b| b as u16).collect();
+        let mut up_re = vec![0.0f32; N_FREQ_BINS];
+        let mut up_im = vec![0.0f32; N_FREQ_BINS];
+        // Stage-512 twiddles live at `tw_re[255 + k]` for k = 0..=255 (`exp(-2*pi*i*k/512)`).
+        up_re[..N_FFT / 2].copy_from_slice(&self.tw_re[255..255 + N_FFT / 2]);
+        up_im[..N_FFT / 2].copy_from_slice(&self.tw_im[255..255 + N_FFT / 2]);
+        up_re[N_FFT / 2] = -1.0;
+        up_im[N_FFT / 2] = 0.0;
+        (tw_re, tw_im, bitrev, up_re, up_im)
+    }
+
     #[cfg(test)]
     fn mel_frame_f64_oracle(&self, frame: &[f32], out_row: &mut [f32]) {
         let mut power = [0.0f64; N_FREQ_BINS];
