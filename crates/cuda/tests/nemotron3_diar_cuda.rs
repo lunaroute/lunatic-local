@@ -230,49 +230,129 @@ fn diar_head_out_matches_cpu() -> Result<()> {
 #[test]
 fn asr_whisp_enc_attn_d64_key_mask_matches_cpu() -> Result<()> {
     let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else { return Ok(()); };
-    let (t_len, h_heads, dh) = (67usize, 8usize, 64usize);
+    let (h_heads, dh) = (8usize, 64usize);
     let scale = 1.0 / (dh as f32).sqrt();
-    let q_f32 = gen_f32(h_heads * t_len * dh, 5, 0.8);
-    let mut k_f32 = gen_f32(h_heads * t_len * dh, 13, 0.8);
-    let mut v_f32 = gen_f32(h_heads * t_len * dh, 23, 0.8);
-    // Poison the final key/value frame (index 66) so leakage would be unmistakable.
-    for h in 0..h_heads {
-        for d in 0..dh {
-            k_f32[(h * t_len + (t_len - 1)) * dh + d] = 50.0;
-            v_f32[(h * t_len + (t_len - 1)) * dh + d] = -50.0;
+
+    // Test both intra-tile masking (T=67, a3=66 -> K_len%32=2) and exact BK=32 tile truncation (T=65, a3=64).
+    for (t_len, masked_k) in [(67usize, 66usize), (65usize, 64usize)] {
+        let q_f32 = gen_f32(h_heads * t_len * dh, 5 + t_len, 0.8);
+        let mut k_f32 = gen_f32(h_heads * t_len * dh, 13 + t_len, 0.8);
+        let mut v_f32 = gen_f32(h_heads * t_len * dh, 23 + t_len, 0.8);
+        // Poison the final key/value frame so any leakage past `a3` is unmistakable.
+        for h in 0..h_heads {
+            for d in 0..dh {
+                k_f32[(h * t_len + masked_k) * dh + d] = 50.0;
+                v_f32[(h * t_len + masked_k) * dh + d] = -50.0;
+            }
         }
-    }
-    let to_f16 = |src: &[f32]| -> (Vec<u16>, Vec<f32>) {
-        let bits: Vec<u16> = src.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
-        let q: Vec<f32> = bits.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
-        (bits, q)
-    };
-    let (q_bits, q_q) = to_f16(&q_f32);
-    let (k_bits, k_q) = to_f16(&k_f32);
-    let (v_bits, v_q) = to_f16(&v_f32);
+        let to_f16 = |src: &[f32]| -> (Vec<u16>, Vec<f32>) {
+            let bits: Vec<u16> = src.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
+            let q: Vec<f32> = bits.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+            (bits, q)
+        };
+        let (q_bits, q_q) = to_f16(&q_f32);
+        let (k_bits, k_q) = to_f16(&k_f32);
+        let (v_bits, v_q) = to_f16(&v_f32);
 
-    let dq = DeviceBuffer::alloc(&ctx, q_bits.len() * 2)?;
-    dq.write(0, bytemuck::cast_slice(&q_bits))?;
-    let dk = DeviceBuffer::alloc(&ctx, k_bits.len() * 2)?;
-    dk.write(0, bytemuck::cast_slice(&k_bits))?;
-    let dv = DeviceBuffer::alloc(&ctx, v_bits.len() * 2)?;
-    dv.write(0, bytemuck::cast_slice(&v_bits))?;
-    let dout = DeviceBuffer::alloc(&ctx, t_len * h_heads * dh * 2)?;
+        let dq = DeviceBuffer::alloc(&ctx, q_bits.len() * 2)?;
+        dq.write(0, bytemuck::cast_slice(&q_bits))?;
+        let dk = DeviceBuffer::alloc(&ctx, k_bits.len() * 2)?;
+        dk.write(0, bytemuck::cast_slice(&k_bits))?;
+        let dv = DeviceBuffer::alloc(&ctx, v_bits.len() * 2)?;
+        dv.write(0, bytemuck::cast_slice(&v_bits))?;
+        let dout = DeviceBuffer::alloc(&ctx, t_len * h_heads * dh * 2)?;
 
-    let cpu_attn = |k_limit: usize| -> Vec<f32> {
-        let mut out = vec![0.0f32; t_len * h_heads * dh];
+        let cpu_attn = |k_limit: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; t_len * h_heads * dh];
+            for h in 0..h_heads {
+                for qi in 0..t_len {
+                    let mut scores = vec![0.0f64; k_limit];
+                    let mut mx = f64::NEG_INFINITY;
+                    for ki in 0..k_limit {
+                        let mut dot = 0.0f64;
+                        for d in 0..dh {
+                            dot += q_q[(h * t_len + qi) * dh + d] as f64 * k_q[(h * t_len + ki) * dh + d] as f64;
+                        }
+                        let s = dot * scale as f64;
+                        scores[ki] = s;
+                        mx = mx.max(s);
+                    }
+                    let mut sum = 0.0f64;
+                    for s in &mut scores {
+                        *s = (*s - mx).exp();
+                        sum += *s;
+                    }
+                    for d in 0..dh {
+                        let mut acc = 0.0f64;
+                        for ki in 0..k_limit {
+                            acc += (scores[ki] / sum) * v_q[(h * t_len + ki) * dh + d] as f64;
+                        }
+                        out[qi * (h_heads * dh) + h * dh + d] = acc as f32;
+                    }
+                }
+            }
+            out
+        };
+
+        // 1. Masked runs (a3 = masked_k) must ignore the poisoned key/value row (< 3e-3 abs err vs CPU over 0..masked_k).
+        let run_attn = |k_buf: &DeviceBuffer, v_buf: &DeviceBuffer, a3: u32| -> Result<Vec<u16>> {
+            let mut args = AsrOpArgs {
+                b0: dq.ptr(),
+                b1: k_buf.ptr(),
+                b2: v_buf.ptr(),
+                b3: dout.ptr(),
+                a0: t_len as u32,
+                a1: h_heads as u32,
+                a3,
+                f0: scale,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "asr_whisp_enc_attn_d64",
+                    &LaunchConfig::new([t_len.div_ceil(64) as u32, h_heads as u32, 1], [128, 1, 1], &stream),
+                    &mut args,
+                )?;
+            }
+            stream.synchronize()?;
+            let mut got_u16 = vec![0u16; t_len * h_heads * dh];
+            dout.read(0, bytemuck::cast_slice_mut(&mut got_u16))?;
+            Ok(got_u16)
+        };
+
+        let got_masked = run_attn(&dk, &dv, masked_k as u32)?;
+        let got_masked_f32: Vec<f32> = got_masked.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+        let ref_masked = cpu_attn(masked_k);
+        let max_abs = got_masked_f32.iter().zip(&ref_masked).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_abs < 3e-3, "asr_whisp_enc_attn_d64 T={t_len} a3={masked_k} max_abs={max_abs}");
+
+        // 2. Unmasked a3=0 must be bit-identical to explicit a3=T (even with poisoned row present),
+        //    and match CPU (< 3e-3) on normal-scale K/V.
+        let got_zero_poison = run_attn(&dk, &dv, 0)?;
+        let got_full_poison = run_attn(&dk, &dv, t_len as u32)?;
+        assert_eq!(got_zero_poison, got_full_poison, "T={t_len}: a3=0 must equal a3=T");
+        assert_ne!(got_zero_poison, got_masked, "T={t_len}: poisoned row must affect unmasked output");
+
+        // Normal-scale unmasked parity check against CPU.
+        let k_clean = gen_f32(h_heads * t_len * dh, 13 + t_len, 0.8);
+        let v_clean = gen_f32(h_heads * t_len * dh, 23 + t_len, 0.8);
+        let (kc_bits, kc_q) = to_f16(&k_clean);
+        let (vc_bits, vc_q) = to_f16(&v_clean);
+        dk.write(0, bytemuck::cast_slice(&kc_bits))?;
+        dv.write(0, bytemuck::cast_slice(&vc_bits))?;
+        let got_clean: Vec<f32> = run_attn(&dk, &dv, 0)?.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+        let mut ref_clean = vec![0.0f32; t_len * h_heads * dh];
         for h in 0..h_heads {
             for qi in 0..t_len {
-                let mut scores = vec![0.0f64; k_limit];
+                let mut scores = vec![0.0f64; t_len];
                 let mut mx = f64::NEG_INFINITY;
-                for ki in 0..k_limit {
+                for ki in 0..t_len {
                     let mut dot = 0.0f64;
                     for d in 0..dh {
-                        dot += q_q[(h * t_len + qi) * dh + d] as f64 * k_q[(h * t_len + ki) * dh + d] as f64;
+                        dot += q_q[(h * t_len + qi) * dh + d] as f64 * kc_q[(h * t_len + ki) * dh + d] as f64;
                     }
-                    let s = dot * scale as f64;
-                    scores[ki] = s;
-                    mx = mx.max(s);
+                    scores[ki] = dot * scale as f64;
+                    mx = mx.max(scores[ki]);
                 }
                 let mut sum = 0.0f64;
                 for s in &mut scores {
@@ -281,42 +361,15 @@ fn asr_whisp_enc_attn_d64_key_mask_matches_cpu() -> Result<()> {
                 }
                 for d in 0..dh {
                     let mut acc = 0.0f64;
-                    for ki in 0..k_limit {
-                        acc += (scores[ki] / sum) * v_q[(h * t_len + ki) * dh + d] as f64;
+                    for ki in 0..t_len {
+                        acc += (scores[ki] / sum) * vc_q[(h * t_len + ki) * dh + d] as f64;
                     }
-                    out[qi * (h_heads * dh) + h * dh + d] = acc as f32;
+                    ref_clean[qi * (h_heads * dh) + h * dh + d] = acc as f32;
                 }
             }
         }
-        out
-    };
-
-    for (a3, k_limit) in [(t_len as u32 - 1, t_len - 1), (0u32, t_len)] {
-        let mut args = AsrOpArgs {
-            b0: dq.ptr(),
-            b1: dk.ptr(),
-            b2: dv.ptr(),
-            b3: dout.ptr(),
-            a0: t_len as u32,
-            a1: h_heads as u32,
-            a3,
-            f0: scale,
-            ..Default::default()
-        };
-        unsafe {
-            kernels.launch(
-                "asr_whisp_enc_attn_d64",
-                &LaunchConfig::new([t_len.div_ceil(64) as u32, h_heads as u32, 1], [128, 1, 1], &stream),
-                &mut args,
-            )?;
-        }
-        stream.synchronize()?;
-        let mut got_u16 = vec![0u16; t_len * h_heads * dh];
-        dout.read(0, bytemuck::cast_slice_mut(&mut got_u16))?;
-        let got: Vec<f32> = got_u16.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
-        let ref_o = cpu_attn(k_limit);
-        let max_err = got.iter().zip(&ref_o).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(max_err < 3e-3, "asr_whisp_enc_attn_d64 a3={a3} max_err={max_err}");
+        let max_clean = got_clean.iter().zip(&ref_clean).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_clean < 3e-3, "asr_whisp_enc_attn_d64 T={t_len} a3=0 clean max_abs={max_clean}");
     }
     Ok(())
 }

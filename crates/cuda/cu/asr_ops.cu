@@ -2094,7 +2094,7 @@ LF_DEV float asr_gelu(float x) {
     return 0.5f * x * (1.f + tanhf(c));
 }
 
-// 1D im2col (k=3, pad=1, stride=a2) -> [T_out, 3*C] F16 (`a3==0`: F32 input, `a3==1`: F16 input).
+// 1D im2col (k=3, pad=1, stride=a2) -> [T_out, 3*C] F16 (`a3==0`: F32 input, `a3==1`: F16 input, optional F32 bias in `b2`).
 // `grid = [ceil(C / 256), T_out, 1], block = [256, 1, 1]`.
 extern "C" __global__ __launch_bounds__(256, 4) void asr_whisp_im2col_f16(const __grid_constant__ AsrOpArgs a) {
     uint32_t c = blockIdx.x * 256u + threadIdx.x;
@@ -2102,13 +2102,21 @@ extern "C" __global__ __launch_bounds__(256, 4) void asr_whisp_im2col_f16(const 
     uint32_t Ti = a.a0, C = a.a1, stride = a.a2;
     if (c < C) {
         __half* out_h = ((__half*)a.b1) + (int64_t)to * (3u * C);
+        float bias = (a.b2 != 0ull) ? __ldg(((const float*)a.b2) + c) : 0.f;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
             int it = (int)(to * stride) + k - 1;
             __half v = __float2half(0.f);
             if (it >= 0 && it < (int)Ti) {
-                if (a.a3 == 0u) v = __float2half(__ldg(((const float*)a.b0) + (int64_t)it * C + c));
-                else            v = __ldg(((const __half*)a.b0) + (int64_t)it * C + c);
+                if (a.b2 != 0ull) {
+                    float x = (a.a3 == 0u) ? __ldg(((const float*)a.b0) + (int64_t)it * C + c)
+                                           : __half2float(__ldg(((const __half*)a.b0) + (int64_t)it * C + c));
+                    v = __float2half(x + bias);
+                } else if (a.a3 == 0u) {
+                    v = __float2half(__ldg(((const float*)a.b0) + (int64_t)it * C + c));
+                } else {
+                    v = __ldg(((const __half*)a.b0) + (int64_t)it * C + c);
+                }
             }
             out_h[(int64_t)k * C + c] = v;
         }

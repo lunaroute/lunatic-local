@@ -22,8 +22,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::cohere_asr::{
-    alloc_buf, launch_asr_gemm, resolve_asr_device, upload_asr_mat, upload_f32_buf, upload_u16_buf,
-    AsrMat,
+    alloc_buf, launch_asr_gemm, resolve_asr_device, upload_asr_mat, upload_f32_buf, AsrMat,
 };
 use crate::params::AsrOpArgs;
 use crate::runtime::{
@@ -76,7 +75,7 @@ pub struct Nemotron3DiarCuda {
     i_fin_ln_b: usize,
     proj_w: AsrMat,
     i_proj_b: usize,
-    i_conv_w: usize, // [1536, 192, 3] F16 (raw PyTorch/safetensors layout for nt_pee_diar_upsample_relu)
+    conv_w: AsrMat, // [1536, 3 * 192] F16 (im2col layout [c_out, k=3, c_in] for HMMA GEMM)
     i_conv_b: usize,
     dense_w: AsrMat,
     i_dense_b: usize,
@@ -95,6 +94,7 @@ pub struct Nemotron3DiarCuda {
     i_v: usize,
     i_attn: usize,
     i_proj: usize,
+    i_im2col: usize,
     i_up: usize,
     i_dense: usize,
     i_logits: usize,
@@ -107,6 +107,19 @@ fn read_tensor(st: &Safetensors, name: &str, shape: &[usize]) -> Result<Vec<f32>
     let v = st.view(name)?;
     ensure!(v.shape == shape, "tensor {name}: shape {:?}, expected {shape:?}", v.shape);
     st.read_f32(name)
+}
+
+/// Reorders Conv1d(k=3) weights from PyTorch `[c_out, c_in, 3]` to im2col GEMM `[c_out, 3 * c_in]`.
+fn reorder_conv1d_k3(raw: &[f32], c_out: usize, c_in: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; c_out * 3 * c_in];
+    for oc in 0..c_out {
+        for ic in 0..c_in {
+            for k in 0..3 {
+                out[(oc * 3 + k) * c_in + ic] = raw[(oc * c_in + ic) * 3 + k];
+            }
+        }
+    }
+    out
 }
 
 /// `rows` log-mel rows of `pcm` from `f0` (multiple of 8), zero-padded and packed to F16.
@@ -122,7 +135,7 @@ impl Nemotron3DiarCuda {
         let cfg = Nemotron3DiarConfig::from_dir(dir)?;
         let (d, ffn, hh) = (cfg.hidden, cfg.ffn, cfg.head_hidden);
         ensure!(
-            cfg.head_dim == 64 && hh == 192 && d % 32 == 0 && ffn % 32 == 0 && cfg.layers > 0,
+            cfg.head_dim == 64 && d % 32 == 0 && ffn % 32 == 0 && hh % 32 == 0 && cfg.layers > 0,
             "unsupported Nemotron-3-Diarization dimensions (hidden {d}, head_dim {}, ffn {ffn}, head {hh})",
             cfg.head_dim
         );
@@ -180,12 +193,17 @@ impl Nemotron3DiarCuda {
         let proj_w = upload_asr_mat(&mut keep, &ctx, i_dummy, &read_tensor(&st, "model.proj.weight", &[hh, d])?, hh, d, WeightFmt::F16)?;
         let i_proj_b = upload_f32_buf(&mut keep, &ctx, &read_tensor(&st, "model.proj.bias", &[hh])?)?;
         let up = SUBSAMPLE * hh;
-        let conv_f16: Vec<u16> = read_tensor(&st, "model.upsampler.conv.weight", &[up, hh, 3])?
-            .iter()
-            .map(|&x| f16::from_f32(x).to_bits())
-            .collect();
-        let i_conv_w = upload_u16_buf(&mut keep, &ctx, &conv_f16)?;
-        drop(conv_f16);
+        let conv_raw = read_tensor(&st, "model.upsampler.conv.weight", &[up, hh, 3])?;
+        let conv_w = upload_asr_mat(
+            &mut keep,
+            &ctx,
+            i_dummy,
+            &reorder_conv1d_k3(&conv_raw, up, hh),
+            up,
+            3 * hh,
+            WeightFmt::F16,
+        )?;
+        drop(conv_raw);
         let i_conv_b = upload_f32_buf(&mut keep, &ctx, &read_tensor(&st, "model.upsampler.conv.bias", &[up])?)?;
         let dense_w = upload_asr_mat(
             &mut keep,
@@ -215,6 +233,7 @@ impl Nemotron3DiarCuda {
         let i_v = alloc_buf(&mut keep, &ctx, max_l * d * 2)?;
         let i_attn = alloc_buf(&mut keep, &ctx, max_l * d * 2)?;
         let i_proj = alloc_buf(&mut keep, &ctx, max_l * hh * 2)?;
+        let i_im2col = alloc_buf(&mut keep, &ctx, max_l * 3 * hh * 2)?;
         let i_up = alloc_buf(&mut keep, &ctx, SUBSAMPLE * max_l * hh * 2)?;
         let i_dense = alloc_buf(&mut keep, &ctx, SUBSAMPLE * max_l * hh * 2)?;
         let i_logits = alloc_buf(&mut keep, &ctx, SUBSAMPLE * max_l * N_SPK * 4)?;
@@ -253,7 +272,7 @@ impl Nemotron3DiarCuda {
             i_fin_ln_b,
             proj_w,
             i_proj_b,
-            i_conv_w,
+            conv_w,
             i_conv_b,
             dense_w,
             i_dense_b,
@@ -270,6 +289,7 @@ impl Nemotron3DiarCuda {
             i_v,
             i_attn,
             i_proj,
+            i_im2col,
             i_up,
             i_dense,
             i_logits,
@@ -488,18 +508,42 @@ impl Nemotron3DiarCuda {
         if want("proj_gemm") {
             launch_asr_gemm(&self.kernels, &self.stream, &self.keep, &self.proj_w, self.i_norm, self.i_proj, l)?;
         }
-        if want("upsample_relu") {
-            let mut up = AsrOpArgs {
+        if want("im2col") {
+            let mut im = AsrOpArgs {
                 b0: self.keep[self.i_proj].ptr(),
-                b1: self.keep[self.i_proj_b].ptr(),
-                b2: self.keep[self.i_conv_w].ptr(),
-                b3: self.keep[self.i_conv_b].ptr(),
-                b4: self.keep[self.i_up].ptr(),
+                b1: self.keep[self.i_im2col].ptr(),
+                b2: self.keep[self.i_proj_b].ptr(),
                 a0: l32,
+                a1: hh32,
+                a2: 1,
+                a3: 1,
                 ..Default::default()
             };
             unsafe {
-                self.kernels.launch("nt_pee_diar_upsample_relu", &LaunchConfig::new([l32, hh32, 1], [256, 1, 1], &self.stream), &mut up)?;
+                self.kernels.launch(
+                    "asr_whisp_im2col_f16",
+                    &LaunchConfig::new([hh32.div_ceil(256), l32, 1], [256, 1, 1], &self.stream),
+                    &mut im,
+                )?;
+            }
+        }
+        if want("conv_gemm") {
+            launch_asr_gemm(&self.kernels, &self.stream, &self.keep, &self.conv_w, self.i_im2col, self.i_up, l)?;
+        }
+        if want("conv_bias_relu") {
+            let up32 = (SUBSAMPLE as u32) * hh32;
+            let mut br = AsrOpArgs {
+                b0: self.keep[self.i_up].ptr(),
+                b1: self.keep[self.i_conv_b].ptr(),
+                a0: up32,
+                ..Default::default()
+            };
+            unsafe {
+                self.kernels.launch(
+                    "nt_pee_bias_relu_f16",
+                    &LaunchConfig::new([up32.div_ceil(64), l32, 1], [64, 1, 1], &self.stream),
+                    &mut br,
+                )?;
             }
         }
         if want("dense_gemm") {
@@ -575,7 +619,9 @@ impl Nemotron3DiarCuda {
             "fc2_gemm",
             "final_ln",
             "proj_gemm",
-            "upsample_relu",
+            "im2col",
+            "conv_gemm",
+            "conv_bias_relu",
             "dense_gemm",
             "head_out",
         ];
