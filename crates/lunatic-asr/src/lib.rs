@@ -524,21 +524,26 @@ impl AsrEngine {
             .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2, nemotron3_5_asr, or whisper)", dir.display()))?;
         let quant_s = quant.unwrap_or(info.default_quant);
 
-        if device.is_some() {
+        if let Some(d) = device {
             #[cfg(feature = "cuda")]
+            if cuda::runtime::Device::count().unwrap_or(0) > 0
+                || !cfg!(feature = "gpu")
+                || std::env::var_os("LUNATIC_CUDA_DEVICE").is_some()
             {
-                let inner = load_cuda_engine(&info, dir, quant_s, device)?;
+                let inner = load_cuda_engine(&info, dir, quant_s, Some(d))?;
                 return Ok(Self { info, inner });
             }
-            #[cfg(all(not(feature = "cuda"), feature = "gpu"))]
+            #[cfg(feature = "gpu")]
             {
-                let _ = device;
+                if d != 0 {
+                    bail!("device {d} not found: Metal and Vulkan support only device 0");
+                }
                 let inner = load_vulkan_engine(&info, dir, quant_s)?;
                 return Ok(Self { info, inner });
             }
             #[cfg(not(any(feature = "cuda", feature = "gpu")))]
             {
-                let _ = device;
+                let _ = d;
                 bail!("explicit GPU device requested but lunatic-asr was built without a GPU backend; use --device cpu");
             }
         }
@@ -759,6 +764,22 @@ mod tests {
         assert_eq!(Task::from_str("transcribe").unwrap(), Task::Transcribe);
         assert_eq!(Task::from_str("translate").unwrap(), Task::Translate);
         assert!(Task::from_str("invalid").is_err());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn explicit_nonzero_vulkan_or_metal_ordinal_is_rejected_without_cuda() {
+        #[cfg(feature = "cuda")]
+        if cuda::runtime::Device::count().unwrap_or(0) > 0 || std::env::var_os("LUNATIC_CUDA_DEVICE").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "nemotron3_5_asr"}"#).unwrap();
+        let err = match AsrEngine::load(dir.path(), None, Some(1)) {
+            Ok(_) => panic!("expected ordinal 1 rejection"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("Metal and Vulkan support only device 0"), "unexpected error: {err}");
     }
 
     #[cfg(all(feature = "gpu", target_os = "macos"))]

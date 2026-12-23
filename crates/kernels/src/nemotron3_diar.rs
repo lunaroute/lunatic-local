@@ -104,17 +104,16 @@ pub fn diar_mm_layout(gpu: &Gpu, role: DiarMmRole) -> DiarMmL {
     diar_mm_layout_for(gpu, role, usize::MAX)
 }
 
-/// Per-role WMMA tile layout for a step of `tokens` rows. Intel Xe XMX keeps its tuned 128x128
-/// tiles (x = M, y = N) and Metal keeps 64x64. RDNA 3/3.5 uses 64x128/128x128 tiles on long steps
-/// (weight reuse) and 64x64 tiles below 512 rows so short steps still fill the 16-CU GPU.
+/// Per-role matrix tile layout for a step of `tokens` rows. Intel Xe XMX keeps 128x128 tiles
+/// (8 XMX accumulators per subgroup in 128-GRF Small-GRF mode) and Metal keeps 64x64. RDNA 3/3.5
+/// uses 64x128/128x128 tiles on long steps and 64x64 tiles below 512 rows.
 pub fn diar_mm_layout_for(gpu: &Gpu, role: DiarMmRole, tokens: usize) -> DiarMmL {
     if cfg!(target_os = "macos") {
         return DiarMmL { bm: 64, bn: 64, wg: 256, sg_m: 4, swap: false };
     }
     if gpu.coopmat.f16_m != 16 {
-        // Intel Xe XMX: unchanged from the original port.
-        let t = 128;
-        return DiarMmL { bm: t, bn: t, wg: 256, sg_m: 4, swap: false };
+        let swap = !matches!(role, DiarMmRole::Embed | DiarMmRole::Dense);
+        return DiarMmL { bm: 128, bn: 128, wg: 256, sg_m: 4, swap };
     }
     if tokens < DIAR_SHORT_STEP_ROWS && !matches!(role, DiarMmRole::Embed) {
         // Few token tiles: keep more workgroups (N/64) and let every role share one grid order.
@@ -195,9 +194,9 @@ pub fn pipe_diar_mm(
         (true, DiarMmMode::ResidualBias) => include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_diar_residual_wmma.spv")),
         (true, DiarMmMode::GeluBias) => include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_diar_wmma.spv")),
         (true, DiarMmMode::Plain) => QWEN4_MM_WMMA_SPV,
+        (false, DiarMmMode::ResidualBias) => include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_diar_residual.spv")),
         (false, DiarMmMode::GeluBias) => include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_diar.spv")),
         (false, DiarMmMode::Plain) => QWEN4_MM_SPV,
-        (false, DiarMmMode::ResidualBias) => anyhow::bail!("fused residual GEMM is RDNA WMMA only"),
     };
     gpu.new_pipe_sg(
         spv,
@@ -219,7 +218,7 @@ pub fn pipe_diar_mm(
     )
 }
 
-/// Fused QKV projection + RoPE + head split (RDNA WMMA): `w` is F16 `[3D, D]`, `x` F16
+/// Fused QKV projection + RoPE + head split (Intel XMX & RDNA WMMA): `w` is F16 `[3D, D]`, `x` F16
 /// `[L, D]`, outputs `q`/`k`/`v` F16 `[H, L, 64]` and `rope` f32 table from [`rope_table`].
 /// Same grid and push constants as [`pipe_diar_mm`].
 #[cfg(not(target_os = "macos"))]
@@ -236,9 +235,18 @@ pub fn pipe_diar_qkv_rope_mm(
     dummy: &Buf,
 ) -> Result<Pipe> {
     use crate::qwen4::{PcQ4Mm, Q4_MM_F16};
-    anyhow::ensure!(gpu.coopmat.f16_m == 16, "fused QKV RoPE GEMM requires RDNA Wave32 WMMA");
+    let wmma = gpu.coopmat.f16_m == 16;
+    anyhow::ensure!(
+        l.bm % 64 == 0 && (wmma || (l.sg_m > 0 && (l.wg / 16) / l.sg_m <= 4 && 16 * l.bm <= 20 * l.bn)),
+        "unsupported QKV RoPE tile layout {l:?}"
+    );
+    let spv: &[u8] = if wmma {
+        include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_diar_qkv_rope_wmma.spv"))
+    } else {
+        include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_diar_qkv_rope.spv"))
+    };
     gpu.new_pipe_sg(
-        include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_diar_qkv_rope_wmma.spv")),
+        spv,
         &[w, dummy, x, dummy, dummy, dummy, q, k, v, rope],
         std::mem::size_of::<PcQ4Mm>() as u32,
         l.wg,
@@ -253,7 +261,7 @@ pub fn pipe_diar_qkv_rope_mm(
             (7, l.sg_m),
             (8, u32::from(l.swap)),
         ],
-        32,
+        if wmma { 32 } else { 16 },
     )
 }
 

@@ -39,7 +39,7 @@ groups:
     models: [whisper, cohere, hy-mt3, tts]
     startup: eager
     diarizer:
-      # Auto-attached only on Apple Silicon Metal and NVIDIA Blackwell sm_120a.
+      # Auto-attached on Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan (device 0) and NVIDIA Blackwell sm_120a.
       path: ./models/Nemotron-3-Diarization
       attach_to: [cohere]
   coding:

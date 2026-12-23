@@ -119,7 +119,7 @@ curl -fsS http://127.0.0.1:8080/v1/audio/speech \
 
 For speaker labels, first check `GET /v1/models`: only when `capabilities.audio_diarization.supported` is `true` for `cohere`, change its transcription request to `-F response_format=diarized_json` (or `verbose_json` with `-F diarize=true`). Otherwise that request returns `400` before loading a group.
 
-`--check` reports diarizer attachments and copy counts without loading weights or binding the port. Proxy auto-attachment is validated only on Apple Silicon Metal and NVIDIA Blackwell `sm_120a` (following `--device` and `LUNATIC_CUDA_DEVICE`). Direct `serve --diarizer` also runs on Intel Arc Vulkan, but proxy auto-attachment does not: on an Intel Vulkan or CPU host the diarizer is skipped (`"reason":"unsupported_backend"`) and ordinary ASR still works. Set inherited variables such as `LUNATIC_CUDA_DEVICE` in the parent shell before both `--check` and startup; there is no YAML environment field.
+`--check` reports diarizer attachments and copy counts without loading weights or binding the port. Proxy auto-attachment is validated on Apple Silicon Metal, AMD RDNA 3/3.5 and Intel Arc Vulkan (device 0), and NVIDIA Blackwell `sm_120a` (following `--device` and `LUNATIC_CUDA_DEVICE`). On a CPU-only host (or `--device cpu`) the diarizer is skipped (`"reason":"unsupported_backend"`) and ordinary ASR still works. Set inherited variables such as `LUNATIC_CUDA_DEVICE` in the parent shell before both `--check` and startup; there is no YAML environment field.
 
 ## Embed speech in an application
 

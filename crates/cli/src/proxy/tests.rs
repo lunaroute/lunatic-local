@@ -32,7 +32,7 @@ impl Harness {
     fn new(yaml: &str) -> Harness {
         let (models, _) = fixtures::demo();
         let cfg = Config::parse(yaml, models.path()).unwrap();
-        let host = DiarHost { metal: true, cuda: false, caps: Vec::new(), env: None };
+        let host = DiarHost { metal: true, ..DiarHost::default() };
         let reg = Registry::inspect_with_devices(cfg, host).unwrap();
         let control = tempfile::tempdir().unwrap();
         for entry in reg.entries.values() {

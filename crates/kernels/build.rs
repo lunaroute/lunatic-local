@@ -54,6 +54,8 @@ fn main() {
     for (shader, variant, flags) in [
         ("qwen4_mm", "wmma", &["-DRDNA3_WMMA=1"][..]),
         ("qwen4_mm", "diar", &["-DDIAR_GELU=1"]),
+        ("qwen4_mm", "diar_residual", &["-DDIAR_RESIDUAL=1"]),
+        ("qwen4_mm", "diar_qkv_rope", &["-DDIAR_QKV_ROPE=1"]),
         ("qwen4_mm", "diar_wmma", &["-DRDNA3_WMMA=1", "-DDIAR_GELU=1"]),
         ("qwen4_mm", "diar_residual_wmma", &["-DRDNA3_WMMA=1", "-DDIAR_RESIDUAL=1"]),
         ("qwen4_mm", "diar_qkv_rope_wmma", &["-DRDNA3_WMMA=1", "-DDIAR_QKV_ROPE=1"]),

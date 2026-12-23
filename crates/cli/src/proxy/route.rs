@@ -297,7 +297,7 @@ mod tests {
             Some(y) => Config::parse(y, dir.path()).unwrap(),
             None => cfg,
         };
-        let host = DiarHost { metal, cuda: false, caps: Vec::new(), env: None };
+        let host = DiarHost { metal, ..DiarHost::default() };
         let reg = Registry::inspect_with_devices(cfg, host).unwrap();
         (dir, reg)
     }

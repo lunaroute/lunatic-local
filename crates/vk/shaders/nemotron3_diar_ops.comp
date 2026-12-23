@@ -65,6 +65,34 @@ void headOut() {
 
 void splitLn() {
     uint d = pc.a0, base = gx*d;
+    if (d <= 512) {
+        bool has1 = tid + 256 < d;
+        float v0 = tid < d ? b0[base+tid] : 0.0;
+        float v1 = has1 ? b0[base+tid+256] : 0.0;
+        if (pc.a1 != 0) {
+            uint stride = pc.a2*d;
+            if (tid < d) {
+                float sum = 0.0;
+                for (uint s = 0; s < pc.a1; ++s) sum += b4[s*stride+base+tid];
+                v0 += sum + b5[tid];
+                b0[base+tid] = v0;
+            }
+            if (has1) {
+                float sum = 0.0;
+                for (uint s = 0; s < pc.a1; ++s) sum += b4[s*stride+base+tid+256];
+                v1 += sum + b5[tid+256];
+                b0[base+tid+256] = v1;
+            }
+        }
+        vec2 stats = vec2(0.0);
+        if (tid < d) stats += vec2(v0, v0*v0);
+        if (has1) stats += vec2(v1, v1*v1);
+        stats = groupSum(stats)/float(d);
+        float inv = inversesqrt(max(0.0, stats.y-stats.x*stats.x)+pc.f0);
+        if (tid < d) h3[base+tid] = float16_t((v0-stats.x)*inv*b1[tid]+b2[tid]);
+        if (has1) h3[base+tid+256] = float16_t((v1-stats.x)*inv*b1[tid+256]+b2[tid+256]);
+        return;
+    }
     vec2 stats = vec2(0);
     for (uint i = tid; i < d; i += 256) {
         float x = b0[base+i];

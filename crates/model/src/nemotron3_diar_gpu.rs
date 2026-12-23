@@ -37,8 +37,7 @@ use crate::safetensors::Safetensors;
 use crate::whisper_gpu::reorder_conv1d_k3;
 
 /// Split-K slices for the narrow 512-row residual projections. Metal keeps four FC2 slices and two
-/// for o_proj; Xe XMX uses two for both; RDNA Wave32 runs one slice (fewer dispatches and no
-/// partial-sum add in LayerNorm).
+/// for o_proj; Xe XMX uses two for both (48 workgroups at 128x128); RDNA Wave32 runs one slice.
 fn split_k(gpu: &Gpu) -> (u32, u32) {
     if cfg!(target_os = "macos") {
         (2, 4)
@@ -141,8 +140,8 @@ pub struct Nemotron3DiarGpu {
     split_fc2: u32,
     /// RDNA: o_proj/fc2 add the residual and bias in the GEMM epilogue and LayerNorm reads only h.
     fuse_residual: bool,
-    /// RDNA: plain LayerNorm op caches h in registers (D <= 512).
-    ln_cache: bool,
+    /// Vulkan (Xe XMX & RDNA WMMA): QKV GEMM fuses the head split and RoPE in its epilogue.
+    fuse_qkv_rope: bool,
     /// Queries per workgroup of the attention kernel.
     attn_rows: u32,
     sh: StepShapes,
@@ -217,7 +216,9 @@ impl Nemotron3DiarGpu {
         let k_emb = SUBSAMPLE * cfg.n_mels;
 
         let (split_o, split_fc2) = split_k(gpu);
-        let fuse_residual = cfg!(not(target_os = "macos")) && gpu.coopmat.f16_m == 16;
+        let is_rdna = cfg!(not(target_os = "macos")) && gpu.coopmat.f16_m == 16;
+        let fuse_residual = is_rdna;
+        let fuse_qkv_rope = is_rdna;
         let mut keep = Vec::new();
         let i_dummy = alloc(&mut keep, gpu, 64)?;
         let at = "model.audio_tower";
@@ -330,10 +331,11 @@ impl Nemotron3DiarGpu {
         };
         // LayerNorm of the residual after adding the partials and `bias` (Whisper's, with no add, for
         // the first layer).
-        let ln_cache = fuse_residual && d <= 512;
+        let ln_cache = cfg!(not(target_os = "macos")) && d <= 512;
         let ln = |w: usize, b: usize, bias: Option<usize>| -> Result<Pipe> {
             match bias {
                 // On RDNA the residual and bias are already folded into h by the GEMM epilogue.
+                Some(_) if fuse_residual && ln_cache => pipe_diar_op(gpu, DIAR_OP_LN_CACHE, DIAR_WG_LN_SPLITK, &k[i_h], &k[w], &k[b], &k[i_norm], dm, dm, dm),
                 Some(_) if fuse_residual => pipe_whisp_op(gpu, WHISP_OP_ENC_LAYERNORM_F16, LN_WG, &k[i_h], &k[w], &k[b], &k[i_norm], dm, dm, dm),
                 Some(rb) => pipe_diar_op(gpu, DIAR_OP_LN_SPLITK, DIAR_WG_LN_SPLITK, &k[i_h], &k[w], &k[b], &k[i_norm], &k[i_part], &k[rb], dm),
                 None if ln_cache => pipe_diar_op(gpu, DIAR_OP_LN_CACHE, DIAR_WG_LN_SPLITK, &k[i_h], &k[w], &k[b], &k[i_norm], dm, dm, dm),
@@ -365,7 +367,7 @@ impl Nemotron3DiarGpu {
             pipes.len() - 1
         };
         let last_fc2_b = layers.last().unwrap().fc2_b;
-        let mut build = |layouts: &Layouts, pipes: &mut Vec<Pipe>| -> Result<(Vec<LayerPipes>, TailPipes)> {
+        let build = |layouts: &Layouts, pipes: &mut Vec<Pipe>| -> Result<(Vec<LayerPipes>, TailPipes)> {
             let mut push = |p: Pipe| -> usize {
                 pipes.push(p);
                 pipes.len() - 1
@@ -376,7 +378,7 @@ impl Nemotron3DiarGpu {
                 let (o_y, o_bias, o_resid) = if fuse_residual { (i_h, Some(ly.o_b), Some(i_h)) } else { (i_part, None, None) };
                 let (fc2_y, fc2_bias, fc2_resid) = if fuse_residual { (i_h, Some(ly.fc2_b), Some(i_h)) } else { (i_part, None, None) };
                 #[cfg(not(target_os = "macos"))]
-                let qkv_fused = fuse_residual && (d as u32) % layouts.qkv.bm == 0 && layouts.qkv.bm % 64 == 0;
+                let qkv_fused = fuse_qkv_rope && (d as u32) % layouts.qkv.bm == 0 && layouts.qkv.bm % 64 == 0;
                 #[cfg(not(target_os = "macos"))]
                 let qkv_pipe = if qkv_fused {
                     pipe_diar_qkv_rope_mm(
@@ -435,7 +437,11 @@ impl Nemotron3DiarGpu {
             Ok((layer_pipes, tail))
         };
         let (layer_pipes, tail) = build(&layouts, &mut pipes)?;
-        let (layer_pipes_short, tail_short) = build(&layouts_short, &mut pipes)?;
+        let (layer_pipes_short, tail_short) = if is_rdna {
+            build(&layouts_short, &mut pipes)?
+        } else {
+            (Vec::new(), TailPipes { final_ln: tail.final_ln, proj: tail.proj, proj_bias: tail.proj_bias, im2col: tail.im2col, conv: tail.conv, conv_bias_relu: tail.conv_bias_relu, dense: tail.dense, head_out: tail.head_out })
+        };
         // Every layer has the same shapes; the step's GEMM pushes need them.
         let sh = StepShapes {
             qkv: (layers[0].qkv.rows, layers[0].qkv.k),
@@ -489,7 +495,7 @@ impl Nemotron3DiarGpu {
             split_o,
             split_fc2,
             fuse_residual,
-            ln_cache,
+            fuse_qkv_rope,
             attn_rows: diar_attn_rows(gpu),
             sh,
             weights_bytes,
@@ -527,14 +533,24 @@ impl Nemotron3DiarGpu {
     /// `chunk_len * 8` log-mel rows at a time (the feature-stacking projection on the GPU, f32 in and
     /// out). Replaces the previous file's embeddings.
     pub fn embed(&mut self, gpu: &Gpu, pcm: &[f32]) -> Result<EmbedInfo> {
+        const MEL_BATCH_CHUNKS: usize = 8; // <= 11.1 MiB mel scratch even on multi-hour audio
         let mut info = self.begin_embed(gpu, pcm.len())?;
         let chunk_mel = self.cfg.chunk_len * SUBSAMPLE;
-        for c in 0..info.n_enc.div_ceil(self.cfg.chunk_len) {
+        let total_mel = info.n_enc * SUBSAMPLE;
+        let n_chunks = info.n_enc.div_ceil(self.cfg.chunk_len);
+        for b0 in (0..n_chunks).step_by(MEL_BATCH_CHUNKS) {
+            let b_end = (b0 + MEL_BATCH_CHUNKS).min(n_chunks);
+            let f0 = b0 * chunk_mel;
+            let batch_rows = ((b_end - b0) * chunk_mel).min(total_mel - f0);
             let t = Instant::now();
-            let stage = mel_chunk(&self.mel, pcm, c * chunk_mel, chunk_mel.min(info.n_enc * SUBSAMPLE - c * chunk_mel));
+            let stage = mel_chunk(&self.mel, pcm, f0, batch_rows);
             info.mel_ms += t.elapsed().as_secs_f64() * 1e3;
             let t = Instant::now();
-            self.embed_chunk(gpu, &stage, c)?;
+            for c in b0..b_end {
+                let rel = (c - b0) * chunk_mel;
+                let rows = chunk_mel.min(total_mel - c * chunk_mel);
+                self.embed_chunk(gpu, &stage[rel * N_MELS..(rel + rows) * N_MELS], c)?;
+            }
             info.embed_ms += t.elapsed().as_secs_f64() * 1e3;
         }
         self.n_enc = info.n_enc;
@@ -650,7 +666,7 @@ impl Nemotron3DiarGpu {
         let keys = if n_valid == l { 0 } else { n_valid as u32 };
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let elem_gx = |cols: u32| (cols / 4).div_ceil(DIAR_WG_ELEMENTWISE);
-        let short_step = l < DIAR_SHORT_STEP_ROWS;
+        let short_step = !self.layer_pipes_short.is_empty() && l < DIAR_SHORT_STEP_ROWS;
         let (layouts, layer_pipes, tail) = if short_step {
             (&self.layouts_short, &self.layer_pipes_short, &self.tail_short)
         } else {
@@ -672,8 +688,8 @@ impl Nemotron3DiarGpu {
             };
             op("ln", Some(lp.ln1), (ln1_push, (l32, 1, 1)));
             op("qkv_gemm", Some(lp.qkv), gemm(l.qkv, sh.qkv, l32));
-            // RDNA fuses the head split and RoPE into the QKV GEMM epilogue.
-            let qkv_fused = self.fuse_residual && (c.hidden as u32) % l.qkv.bm == 0 && l.qkv.bm % 64 == 0;
+            // Vulkan fuses the head split and RoPE into the QKV GEMM epilogue.
+            let qkv_fused = self.fuse_qkv_rope && (c.hidden as u32) % l.qkv.bm == 0 && l.qkv.bm % 64 == 0;
             if !qkv_fused {
                 op("rope_split", Some(self.p_rope), (diar_push(l32, h32, dh32, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
             }
@@ -811,16 +827,28 @@ impl Nemotron3DiarGpu {
         let mut embedded = 0;
         let mut cache = SpeakerCache::new(&self.cfg);
         let mut probs: Vec<[f32; N_SPK]> = Vec::with_capacity(SUBSAMPLE * n_enc);
+        // Batch initial critical-path chunks (0 and 1, needed before step 0 when right > 0) into one
+        // parallel mel pass while the GPU is idle; later chunks prefetch concurrently during run_step.
+        let mut init_chunks: Vec<Vec<f32>> = Vec::new();
+        if n_chunks >= 2 && right > 0 {
+            let t = Instant::now();
+            let rows01 = (2 * chunk_mel).min(n_enc * SUBSAMPLE);
+            let both = mel_chunk(&mel, pcm, 0, rows01);
+            timing.mel_ms += ms(t);
+            init_chunks.push(both[chunk_mel * N_MELS..].to_vec());
+            init_chunks.push(both[..chunk_mel * N_MELS].to_vec());
+        }
         for start in (0..n_enc).step_by(chunk) {
             let end = (start + chunk).min(n_enc);
             let ctx_end = (end + right).min(n_enc);
             while embedded < ctx_end.div_ceil(chunk) {
-                let (stage, mel_ms) = match next_mel.take() {
-                    Some(m) => m,
-                    None => {
-                        let (t, (f0, rows)) = (Instant::now(), mel_span(embedded));
-                        (mel_chunk(&mel, pcm, f0, rows), ms(t))
-                    }
+                let (stage, mel_ms) = if let Some(s) = init_chunks.pop() {
+                    (s, 0.0)
+                } else if let Some(m) = next_mel.take() {
+                    m
+                } else {
+                    let (t, (f0, rows)) = (Instant::now(), mel_span(embedded));
+                    (mel_chunk(&mel, pcm, f0, rows), ms(t))
                 };
                 timing.mel_ms += mel_ms;
                 let t = Instant::now();

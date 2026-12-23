@@ -86,7 +86,7 @@ const uint STRIDE2 = 20u; // 16 f16vec2 (32 f16s) + 4 f16vec2 pad = 80 B (16B al
 // 30 KiB SLM for Large (128x256), 7.5 KiB for Medium (64x64), 5.6 KiB for SmallM (32x64)!
 shared f16vec2 sh_a[BM * STRIDE2];
 shared f16vec2 sh_b[BN * STRIDE2];
-#ifdef DIAR_QKV_ROPE
+#if defined(DIAR_QKV_ROPE) && defined(RDNA3_WMMA)
 // One 16-token slice per SG_N group; the four SG_M subgroups cover the tile's BM rows.
 const uint QKV_SG_N = (WG_SIZE >> 5u) / SG_M;
 shared float16_t qkv_ex[QKV_SG_N * BM * 16u];
@@ -985,6 +985,67 @@ void main() {
         barrier();
     }
 
+#ifdef DIAR_QKV_ROPE
+    {
+        // Reuse dead sh_a (sg_n < 2) and sh_b (sg_n >= 2) so total SLM stays 20 KiB (<= 32 KiB -> 2x WG/Xe-core)!
+        uint head_dim = pc.M / 3u;
+        uint section = r_base / head_dim;
+        uint head_base = (r_base - section * head_dim) / 64u;
+        const uint QKV_SG_N = (WG_SIZE >> 4u) / SG_M;
+        const uint HALF_BM = BM >> 1u;
+        const uint heads = BM / 64u;
+        const uint total_pairs = QKV_SG_N * 16u * heads * 32u;
+        for (uint c2 = 0u; c2 < CN; ++c2) {
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                uint idx = c2 * RM + r;
+                [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
+                    uint pair_row = (m_off >> 1u) + r * 4u + p2;
+                    f16vec2 rv = f16vec2(unpackHalf2x16(packHalf2x16(vec2(sums[idx][p2 * 2u], sums[idx][p2 * 2u + 1u]))));
+                    uint dst = ((sg_n & 1u) * HALF_BM + pair_row) * 16u + lane;
+                    if (sg_n < 2u) sh_a[dst] = rv;
+                    else sh_b[dst] = rv;
+                }
+            }
+            barrier();
+            for (uint j = tid; j < total_pairs; j += WG_SIZE) {
+                uint i = j & 31u;
+                uint h = (j >> 5u) % heads;
+                uint t = (j / (32u * heads)) & 15u;
+                uint sgn = j / (32u * heads * 16u);
+                uint base_ex = ((sgn & 1u) * HALF_BM + h * 32u + (i >> 1u)) * 16u + t;
+                uint comp = i & 1u;
+                f16vec2 plo = sgn < 2u ? sh_a[base_ex] : sh_b[base_ex];
+                f16vec2 phi = sgn < 2u ? sh_a[base_ex + 256u] : sh_b[base_ex + 256u];
+                float lo = float(comp == 0u ? plo.x : plo.y);
+                float hi = float(comp == 0u ? phi.x : phi.y);
+                uint gtok = n_base + sgn * (CN * 16u) + c2 * 16u + t;
+                if (gtok < pc.N) {
+                    if (section < 2u) {
+                        uint ri = (gtok * 32u + i) * 2u;
+                        float co = rf[ri], si = rf[ri + 1u];
+                        float x = lo * co - hi * si;
+                        float y = hi * co + lo * si;
+                        lo = x;
+                        hi = y;
+                    }
+                    uint o = ((head_base + h) * pc.N + gtok) * 64u + i;
+                    if (section == 0u) {
+                        hq[o] = float16_t(lo);
+                        hq[o + 32u] = float16_t(hi);
+                    } else if (section == 1u) {
+                        hk[o] = float16_t(lo);
+                        hk[o + 32u] = float16_t(hi);
+                    } else {
+                        hv[o] = float16_t(lo);
+                        hv[o + 32u] = float16_t(hi);
+                    }
+                }
+            }
+            barrier();
+        }
+        return;
+    }
+#else
     if (FMT == 7u) {
         float ws = aux_in_f.f[0];
         [[unroll]] for (uint i = 0u; i < RM * CN; ++i) {
@@ -993,6 +1054,7 @@ void main() {
     }
 
     uint sk_off = sk_id * pc.N * pc.M;
+#ifndef DIAR_RESIDUAL
     // Direct hardware coopMatStore on interior F32 tiles (zero SLM!)
     if (OUT_MODE == 0u && (r_base + BM <= pc.M) && (n_base + BN <= pc.N)) {
         [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
@@ -1004,6 +1066,25 @@ void main() {
         }
         return;
     }
+#else
+    if (OUT_MODE == 0u && (r_base + BM <= pc.M) && (n_base + BN <= pc.N)) {
+        [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+            uint tok0 = n_base + n_off + c2 * 16u;
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                uint row0 = r_base + m_off + r * 8u;
+                uint off = sk_off + tok0 * pc.M + row0;
+                uint idx = c2 * RM + r;
+                coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> res;
+                coopMatLoad(res, aux_out_f.f, off, pc.M, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                    sums[idx][e] += res[e] + aux_in_f.f[row0 + e];
+                }
+                coopMatStore(sums[idx], yf.f, off, pc.M, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+        }
+        return;
+    }
+#endif
 
     // Boundary / F16 epilogue: direct register store (no sh_c SLM!)
     [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
@@ -1015,7 +1096,13 @@ void main() {
                 if (OUT_MODE == 0u) {
                     uint obase = sk_off + tok * pc.M + row0;
                     [[unroll]] for (uint e = 0u; e < 8u; ++e) {
-                        if (row0 + e < pc.M) { yf.f[obase + e] = sums[idx][e]; }
+                        if (row0 + e < pc.M) {
+                            float v = sums[idx][e];
+#ifdef DIAR_RESIDUAL
+                            v += aux_out_f.f[obase + e] + aux_in_f.f[row0 + e];
+#endif
+                            yf.f[obase + e] = v;
+                        }
                     }
                 } else {
                     uint out_p = (sk_off + tok * pc.M + row0) >> 1u;
@@ -1035,5 +1122,6 @@ void main() {
             }
         }
     }
+#endif
 #endif
 }

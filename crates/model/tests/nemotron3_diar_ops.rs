@@ -555,6 +555,38 @@ fn enc_attn_key_count() {
         assert!(vs_unmasked > 0.5, "keys {nk}: masking had no visible effect ({vs_unmasked})");
     }
     assert!(e_all <= 4e-3, "all keys: err {e_all}");
+
+    // Short (< 16), exact-tile (16), and multi-group (126, 684) sequence lengths with key masking.
+    for (ts, nk) in [(7usize, 5usize), (16, 15), (126, 126), (684, 683)] {
+        let qv = rng.vec(H * ts * DH, -0.5, 1.0);
+        let kv = rng.vec(H * ts * DH, -1.0, 1.0);
+        let vv = rng.vec(H * ts * DH, -1.0, 1.0);
+        let (bq, q) = buf_f16(&gpu, &qv);
+        let (bk, k) = buf_f16(&gpu, &kv);
+        let (bv, v) = buf_f16(&gpu, &vv);
+        let bo = buf_zero(&gpu, ts * H * DH * 2);
+        let p = pipe_diar_attn(&gpu, &bq, &bk, &bv, &bo, &dummy).unwrap();
+        let a3 = if nk == ts { 0 } else { nk as u32 };
+        run(&gpu, &p, &whisp_push(ts as u32, H as u32, 0, a3, 0, 0, scale, 0.0), ((ts as u32).div_ceil(diar_attn_rows(&gpu)), H as u32, 1));
+        let got = read_f16(&gpu, &bo, ts * H * DH);
+        let mut want = vec![0f64; ts * H * DH];
+        for h in 0..H {
+            for i in 0..ts {
+                let qi = &q[(h * ts + i) * DH..][..DH];
+                let s: Vec<f64> = (0..nk)
+                    .map(|j| qi.iter().zip(&k[(h * ts + j) * DH..][..DH]).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() * scale as f64)
+                    .collect();
+                let m = s.iter().cloned().fold(f64::MIN, f64::max);
+                let e: Vec<f64> = s.iter().map(|x| (x - m).exp()).collect();
+                let z: f64 = e.iter().sum();
+                for d in 0..DH {
+                    want[i * H * DH + h * DH + d] = (0..nk).map(|j| e[j] * v[(h * ts + j) * DH + d] as f64).sum::<f64>() / z;
+                }
+            }
+        }
+        let err = max_abs(&got, &want);
+        assert!(err <= 4e-3, "ts {ts} nk {nk}: err {err}");
+    }
 }
 
 /// LayerNorm with the residual add from split-K f32 partials, against an f64 reference for S = 2
