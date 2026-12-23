@@ -32,17 +32,25 @@ it does not run a transcription → translation → speech pipeline.
 ## Operator experience
 
 ```sh
-lunatic-local quickstart                 # commented example YAML on stdout
-lunatic-local proxy ./models.yaml --check
-lunatic-local proxy ./models.yaml
+lunatic-local quickstart                           # general agent guide
+lunatic-local proxy --example-config > models.yaml  # use a new file
+# Edit paths, flags and groups for this machine.
+lunatic-local proxy models.yaml --check
+lunatic-local proxy models.yaml
 ```
 
-This checkout has a README quick start and CLI help, but no `quickstart` subcommand.
-Add one that prints a copyable example with instructions in YAML comments; never
-write a file implicitly. Reuse the example in `proxy --help`, link it from general
-help, and document all fields, defaults and request examples in the shipped
-`README.md` and `AGENTS.md`. Include a small-machine variant and how to verify
-residency with `/v1/models`. No change to the ordinary `serve` command line.
+`quickstart` is the general agent guide, not a config generator. This checkout
+has a README quick start but no CLI command by that name. Cover `probe`, `info`,
+single-model `serve` and API discovery, then briefly explain the proxy YAML
+(`models`, `groups`, `startup`, `exclusive_pool`, `diarizer`) and the commands above.
+
+`proxy --example-config` prints one valid YAML document with explanatory comments
+to stdout, without a banner or Markdown. It needs no config file, hardware probe
+or installed models. It neither writes files nor starts the server.
+Document the flag in `proxy --help` and the full
+schema, defaults and request examples in the shipped `README.md` and `AGENTS.md`.
+Include a small-machine variant and how to verify residency with `/v1/models`.
+No change to the ordinary `serve` command line.
 
 ```yaml
 host: 127.0.0.1
@@ -281,9 +289,11 @@ Rust/Tokio/Hyper stack. Avoid a global lock across network I/O or process waits.
 
 ## Verification and implementation latitude
 
-- CPU tests: parse the actual quickstart sample against temporary fixtures. Cover
-  duplicate keys, invalid membership, two eager groups in a pool, reserved flags,
-  config-relative paths, `--check` without side effects, overrides and defaults.
+- CPU tests: check that `quickstart` includes general guidance and points to
+  `proxy --example-config`. Parse that flag's stdout as YAML and validate the
+  example against temporary fixtures. Cover duplicate keys, invalid membership,
+  two eager groups in a pool, reserved flags, config-relative paths, `--check`
+  without side effects, overrides and defaults.
 - Test cold discovery and correct routing with JSON, multipart (including a late
   `model` field), raw audio, aliases, unknown IDs, ambiguous defaults, body limits
   and incompatible requests. Verify no GET or rejected selector triggers a switch.
