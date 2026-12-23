@@ -575,7 +575,7 @@ fn write_shard(path: &Path, tensors: &[(String, &'static str, Vec<usize>, Vec<u8
 
 /// Dir A: `modelopt` `qwen3_5_moe` with `model.language_model.` multimodal prefix, two index-sharded
 /// safetensors files, FP8 scalar-scaled GDN/attention, NVFP4 experts/shared-expert/lm_head, zero-centered
-/// trunk norms vs unshifted `linear_attn.norm`, and BF16 3D MoE `mtp.*`.
+/// trunk norms vs unshifted `linear_attn.norm`, and BF16 3D MoE `mtp.*` (bare `experts.gate_up_proj`).
 fn build_dir_a_modelopt_moe(dir: &Path) -> Result<()> {
     let p = |s: &str| format!("model.language_model.{}", s.strip_prefix("model.").unwrap_or(s));
     let mut t = Tlist::new();
@@ -641,8 +641,8 @@ fn build_dir_a_modelopt_moe(dir: &Path) -> Result<()> {
     t.bf16(format!("{m}.layers.0.mlp.shared_expert.gate_proj.weight"), vec![HF_SHEXP, HF_H], 2015, 0.03);
     t.bf16(format!("{m}.layers.0.mlp.shared_expert.up_proj.weight"), vec![HF_SHEXP, HF_H], 2016, 0.03);
     t.bf16(format!("{m}.layers.0.mlp.shared_expert.down_proj.weight"), vec![HF_H, HF_SHEXP], 2017, 0.03);
-    t.bf16(format!("{m}.layers.0.mlp.experts.gate_up_proj.weight"), vec![HF_EXPERTS, 2 * HF_INTER, HF_H], 2018, 0.03);
-    t.bf16(format!("{m}.layers.0.mlp.experts.down_proj.weight"), vec![HF_EXPERTS, HF_H, HF_INTER], 2019, 0.03);
+    t.bf16(format!("{m}.layers.0.mlp.experts.gate_up_proj"), vec![HF_EXPERTS, 2 * HF_INTER, HF_H], 2018, 0.03);
+    t.bf16(format!("{m}.layers.0.mlp.experts.down_proj"), vec![HF_EXPERTS, HF_H, HF_INTER], 2019, 0.03);
 
     std::fs::write(dir.join("config.json"), serde_json::to_string_pretty(&hf_config_json(true))?)?;
     // Split across two shards listed in `model.safetensors.index.json`.
@@ -1160,9 +1160,12 @@ impl HfRef {
                 k_norm: fold_one(st.read_f32(&format!("{m}.self_attn.k_norm.weight"))?),
             };
             let ffn = if moe {
-                let (eg, eu, ed) = if st.has(&format!("{m}.mlp.experts.gate_up_proj.weight")) {
-                    let gu = st.read_f32(&format!("{m}.mlp.experts.gate_up_proj.weight"))?;
-                    let dn = st.read_f32(&format!("{m}.mlp.experts.down_proj.weight"))?;
+                let stacked = [format!("{m}.mlp.experts.gate_up_proj"), format!("{m}.mlp.experts.gate_up_proj.weight")]
+                    .into_iter()
+                    .find(|n| st.has(n));
+                let (eg, eu, ed) = if let Some(gu_name) = stacked {
+                    let gu = st.read_f32(&gu_name)?;
+                    let dn = st.read_f32(&gu_name.replace("gate_up_proj", "down_proj"))?;
                     let mut eg = Vec::new();
                     let mut eu = Vec::new();
                     let mut ed = Vec::new();
@@ -1783,8 +1786,8 @@ fn check_dir_a_cache(g: &gguf::Gguf, sc: &sidecar::Sidecar, bf16_mtp: bool, st: 
         if bf16_mtp { 0.006 } else { 0.02 },
         0.999,
     );
-    let gu_flat = st.read_f32("mtp.layers.0.mlp.experts.gate_up_proj.weight")?;
-    let dn_flat = st.read_f32("mtp.layers.0.mlp.experts.down_proj.weight")?;
+    let gu_flat = st.read_f32("mtp.layers.0.mlp.experts.gate_up_proj")?;
+    let dn_flat = st.read_f32("mtp.layers.0.mlp.experts.down_proj")?;
     let mut exp_gate = Vec::with_capacity(HF_EXPERTS * HF_INTER * HF_H);
     let mut exp_up = Vec::with_capacity(HF_EXPERTS * HF_INTER * HF_H);
     for e in 0..HF_EXPERTS {

@@ -694,8 +694,18 @@ fn resolve_stacked_source(
             kind: resolve_nvfp4_parts(st, headers, prefix, true)?,
         });
     }
-    let wname = format!("{prefix}.weight");
-    let w_hdr = headers.get(&wname).with_context(|| format!("missing HF tensor {wname} or {packed}"))?;
+    // Some checkpoints (e.g. `nvidia/Qwen3.6-35B-A3B-NVFP4` MTP) name the 3D stack without a
+    // `.weight` suffix (`experts.gate_up_proj`).
+    let (wname, w_hdr) = if headers.has(&format!("{prefix}.weight")) {
+        let n = format!("{prefix}.weight");
+        let hdr = headers.require(&n)?;
+        (n, hdr)
+    } else {
+        let hdr = headers
+            .get(prefix)
+            .with_context(|| format!("missing HF tensor {prefix}.weight, {prefix} or {packed}"))?;
+        (prefix.to_string(), hdr)
+    };
     let kind = match w_hdr.dtype {
         Dtype::U8 => {
             ensure!(cols % 64 == 0, "{prefix}: NVFP4 cols {cols} must be a multiple of 64");
@@ -1164,6 +1174,7 @@ impl<'a> Planner<'a> {
             (gs, us, ds, gmap, umap, dmap)
         } else if self.h.has(&format!("{hf_experts}.gate_up_proj.weight"))
             || self.h.has(&format!("{hf_experts}.gate_up_proj.weight_packed"))
+            || self.h.has(&format!("{hf_experts}.gate_up_proj"))
         {
             let gu = resolve_stacked_source(self.st, self.h, &format!("{hf_experts}.gate_up_proj"), ne, 2 * inter, h)?;
             let dn = resolve_stacked_source(self.st, self.h, &format!("{hf_experts}.down_proj"), ne, h, inter)?;
