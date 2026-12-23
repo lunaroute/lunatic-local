@@ -370,6 +370,39 @@ Exact per-step DRAM payload traffic across the 40-layer trunk (`blk.0..blk.39`, 
 
 ---
 
+## Benchmarks (NVIDIA DGX Spark — `GB10`, 128 GB LPDDR5x, `sm_121a` CUDA: Qwen 3.x Family & `NVFP4` Multi-Model Sweep)
+
+Measured on the same **`sparky1`** (`1× NVIDIA GB10`, `sm_121a`, `48 SMs`, `121.69 GiB` LPDDR5x @ `~273 GB/s` spec / `233.5 GB/s` measured 48-SM streaming read, CUDA `13.0`, `0` `ptxas` spills) with `TP = 1`, `ctx = 32,768`, `256` output tokens (`perf_qwen35 --ctx 32768 --iters 256`; plain `M=1` runs set `LUNATIC_NO_BURST=1`). `pp4096` is `--prompt-len 4096`. `MTP-2` is `--n-draft 1` (inline `blk.N.nextn.*` or auto-discovered external `mtp-*.gguf`); `DFlash-2` is block-16 `--dflash`. `JSON / Code / Math` are the three `--verify-dflash-parity` / `--verify-mtp-parity` prompts at `T = 0` and `T = 0.6, top_k = 20, top_p = 0.95`. Full recipe, quick-start commands, live HTTP checks and per-step byte accounting: [`recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md`](../recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md).
+
+| Model / Checkpoint | Total Mem (`@32K`) | `pp4096` Prefill | Plain `M=1` | `MTP-2` Greedy / `T=0.6` | `DFlash-2` Greedy JSON / Code / Math | `DFlash-2` `T=0.6` JSON / Code / Math |
+|---|---:|---:|---:|---:|---:|---:|
+| **Qwen3.5-4B** `UD-IQ4_XS` + `DFlash` `Q8_0` | `3.82 GiB` | `5,703.0 tok/s` | **`87.76 tok/s`** | — | **`393.4 / 254.4 / 244.3 tok/s`** | **`371.3 / 242.1 / 211.8 tok/s`** |
+| **Qwen3.5-4B** `Q8_0` + `mtp-Q8_0` / `DFlash` `Q8_0` | `5.69 GiB` | `5,910.3 tok/s` | `52.08 tok/s` | **`77.70 / 74.02 tok/s`** | `299.1 / 264.1 / 211.8 tok/s` | `313.5 / 169.7 / 263.6 tok/s` |
+| **Qwen3.5-9B** `UD-IQ4_XS` + `DFlash` `Q8_0` | `6.33 GiB` | `3,867.9 tok/s` | **`48.41 tok/s`** | — | **`249.9 / 158.2 / 183.3 tok/s`** | **`253.0 / 107.7 / 165.9 tok/s`** |
+| **Qwen3.5-9B** `Q8_0` + `DFlash` `Q8_0` | `10.39 GiB` | `3,782.5 tok/s` | `28.06 tok/s` | — | `185.9 / 135.1 / 137.5 tok/s` | `183.2 / 125.7 / 128.6 tok/s` |
+| **Qwen3.5-9B** `NVFP4` GGUF (inline MTP) + `DFlash` `Q8_0` | `6.72 GiB` | `2,621.5 tok/s` | `40.85 tok/s` | **`66.02 / 61.83 tok/s`** | `227.7 / 126.0 / 143.3 tok/s` | `234.2 / 149.9 / 161.7 tok/s` |
+| **Qwen3.8-27B** HF `NVFP4` (`nvidia/*`, embedded MTP) | `25.92 GiB` | `635.9 tok/s` | **`11.57 tok/s`** | **`19.72 / 20.06 tok/s`** | `42.0 / 42.8 / 38.1 tok/s` | `39.1 / 39.3 / 39.1 tok/s` |
+| **Qwen3.8-27B** ggml `NVFP4` + `mtp-Q8_0` / `DFlash` `Q8_0` | `20.28 GiB` | `848.6 tok/s` | `11.50 tok/s` | **`19.78 tok/s`** (greedy) | `60.8 / 19.2 / 50.2 tok/s` | `24.2 tok/s` (default prompt) |
+| **Qwen3.8-27B** `UD-IQ4_XS` + `MTP/mtp-Q4_0` / `DFlash` `Q8_0` | `16.10 GiB` | `1,003.0 tok/s` | **`14.73 tok/s`** | **`22.86 / 22.75 tok/s`** | **`78.5 / 27.1 / 61.5 tok/s`** | **`70.3 / 24.6 / 76.5 tok/s`** |
+| **Qwen3.8-27B** `Q8_0` + `MTP/mtp-Q4_0` / `DFlash` `Q8_0` | `29.79 GiB` | `1,221.5 tok/s` | `8.11 tok/s` | **`14.42 / 11.95 tok/s`** | `51.0 / 22.0 / 50.9 tok/s` | `52.6 / 36.2 / 46.0 tok/s` |
+| **Qwen3.6-35B-A3B** `UD-IQ2_M` (inline MTP) + `DFlash` `Q8_0` | `12.28 GiB` | `4,822.1 tok/s` | **`96.99 tok/s`** | **`140.4 / 136.9 tok/s`** | `122.2 tok/s` (default prompt) | `87.7 tok/s` (default prompt) |
+| **Qwen3.6-35B-A3B** `UD-IQ4_XS` (inline MTP) + `DFlash` `Q8_0` | `18.17 GiB` | **`5,080.7 tok/s`** | **`78.16 tok/s`** | **`105.9 / 103.0 tok/s`** | **`265.9 / 187.7 / 176.9 tok/s`** | **`254.0 / 153.1 / 186.4 tok/s`** |
+| **Qwen3.6-35B-A3B** `UD-Q4_K_M` (inline MTP) + `DFlash` `Q8_0` | `22.32 GiB` | `4,851.2 tok/s` | `74.92 tok/s` | **`103.9 / 98.9 tok/s`** | `79.5 tok/s` (default prompt) | `96.4 tok/s` (default prompt) |
+| **Qwen3.6-35B-A3B** `Q8_0` (inline MTP) + `DFlash` `Q8_0` | `36.42 GiB` | `4,067.1 tok/s` | `65.78 tok/s` | **`87.4 / 84.9 tok/s`** | `74.0 tok/s` (default prompt) | `69.1 tok/s` (default prompt) |
+| **Qwen3.6-35B-A3B** HF `NVFP4` (`nvidia/*`, embedded MTP) | `23.30 GiB` | `4,080.2 tok/s` | **`73.26 tok/s`** | **`106.6 / 101.6 tok/s`** | `194.0 / 156.9 / 112.0 tok/s` | `161.6 / 159.5 / 178.3 tok/s` |
+| **Qwen3.5-122B-A10B** HF `NVFP4` (`nvidia/*`, embedded MTP) | `78.50 GiB` | `1,281.2 tok/s` | **`18.09 tok/s`** | **`27.65 / 26.69 tok/s`** | — | — |
+
+### Qwen 3.x GB10 Highlights & Measured Caveats
+
+- **Single-box `122B-A10B` fits on 128 GB:** HF `nvidia/Qwen3.5-122B-A10B-NVFP4` at `ctx = 32,768` uses `78.50 GiB` (`74.87` weights + `0.75` KV + `0.73` state), `1,281.2 tok/s` `pp4096`, **`18.09 tok/s` plain `M=1`**, and **`27.65` / `26.69 tok/s` with embedded routed-MoE MTP** (`T = 0` / `T = 0.6`); HTTP `T = 0.6` SSE `26.7 tok/s` E2E, `BurstEdit` `24.8 tok/s` E2E.
+- **`MTP-2` (`n_draft = 1`) is `64/64` exact vs plain `M=1` on every checkpoint and prompt** (greedy + seeded `T = 0.6`). **`DFlash-2` (`B = 16`, `M = 16` verify) is not bit-exact on real weights** — `M = 16` batched GEMM reduction order flips near-tie argmaxes (e.g. `35B-A3B UD-IQ4_XS`: `256/212/33` of `256` tokens exact on JSON/code/math; `4B UD-IQ4_XS`: `256/67/256`), deterministic and usually re-joining within 1–6 tokens. Toy-model GPU tests assert bit-exact DFlash parity because their margins are wide.
+- **Prefix-cache replay (`--prefix-test --prompt-len 4096`):** `16/16` parity on `9B` (`4,115 / 4,135`, `24.5×` faster cached TTFT), `27B` HF `NVFP4` (`32.4×`), `35B-A3B` (`11.2×`) and `122B-A10B` (`11.4×`); **`4B Q8_0` is `8/16`** (cached vs cold flips at token 8, `15.7×`).
+- **NIAH (`--niah --prompt-len 32768`, 31.3K tok):** passes on `4B Q8_0`, `27B UD-IQ4_XS` / ggml `NVFP4`, `35B-A3B UD-IQ4_XS`; HF `nvidia/Qwen3.8-27B-NVFP4` answers `AMBER` then `<|im_end|>` at 31.3K but passes at 8K, while the same weights via `ggml-org` GGUF `NVFP4` pass cleanly at 31.3K.
+- **Live HTTP (`serve --ctx 32768 --slots 1`):** `Qwen3.6-35B-A3B-UD-IQ4_XS` + `dflash-Qwen3.6-35B-A3B-Q8_0` reaches **`133.8 tok/s` E2E `T = 0.6` SSE** (`139.8` decode, `81.5 ms` TTFT), **`121.4 tok/s` `BurstEdit` E2E** (`2.11 s`), `2,195 ms -> 462 ms` 2-turn prefix cache (`cached = 4,096 / 4,520`), and native `get_weather` `<tool_call>`. `122B-A10B` HTTP 2-turn prefix cache misses (`cold-empty`, prompt `> chunk` on routed MoE) while `perf_qwen35 --prefix-test` hits `4,096 / 4,143` (`98.9%`, `11.4×`).
+- **`NVFP4` `M=1` is dequant-bound:** HF/GGUF `NVFP4` reaches `173–195 GB/s` effective payload bandwidth per step (`74–84%` of the `233.5 GB/s` reference), vs `212–226 GB/s` (`91–97%`) for dense `Q8_0` / `UD-IQ4_XS`; `122B-A10B` HF `NVFP4` measures `237.4 GB/s` (`101.7%`), i.e. slightly above the 48-SM `uint4 __ldcs` microbenchmark.
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
 Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).

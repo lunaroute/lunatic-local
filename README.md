@@ -50,6 +50,7 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | Task | Hardware | Measured result |
 | :--- | :--- | :--- |
 | [Edit Rust with Qwen4-35B (`BurstEdit`)](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | 259–288 tokens/s end to end (`300–341` decode); `762` tokens/s across 16 HF `NVFP4` slots |
+| [Run Qwen 3.5 / 3.6 / 3.8 (`NVFP4` & GGUF)](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | Qwen3.5-122B-A10B `18` plain / `28` MTP; Qwen3.6-35B-A3B `78` plain / `106` MTP / `266` DFlash-2 |
 | [Edit Python with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | Apple M4 · 16 GB | 131–134 tokens/s |
 | [Score two questions with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md) | Intel Arc B390 | 568 ms end to end |
 | [Translate with Hy-MT3-1.8B](recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) | AMD Radeon 890M | 286 tokens/s total across 16 requests in 8 languages |
@@ -243,7 +244,7 @@ Use `./target/release/lunatic-local` instead of `./lunatic-local` in the example
 
 ## Guides and reference
 
-- [Model and hardware recipes](recipes/) · [Vision](recipes/vision-mmproj-rtx3090.md) · [Translation](recipes/hy-mt3-1.8b/)
+- [Model and hardware recipes](recipes/) · [Qwen 3.x & `NVFP4` on DGX Spark](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) · [Vision](recipes/vision-mmproj-rtx3090.md) · [Translation](recipes/hy-mt3-1.8b/)
 - [Speech: CLI, HTTP, and embedded libraries](docs/SPEECH.md) · [CPU-only transcription](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) · [Whisper on CPU](recipes/whisper-v3/whisper-v3-cpu.md)
 - [CLI and HTTP API reference](AGENTS.md) · [Benchmarks and tuning](docs/BENCHMARKS.md)
 
