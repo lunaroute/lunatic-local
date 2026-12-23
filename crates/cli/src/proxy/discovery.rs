@@ -1,6 +1,4 @@
 //! Read-only discovery snapshots for proxy GET routes.
-// Consumed by the proxy scheduling and HTTP modules added in later tasks.
-#![allow(dead_code)]
 
 use super::Problem;
 use super::registry::{Entry, Kind, Registry};

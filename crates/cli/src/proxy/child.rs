@@ -1,6 +1,4 @@
 //! Proxy child process ownership and readiness.
-// Consumed by the proxy scheduling and HTTP modules added in later tasks.
-#![allow(dead_code)]
 
 use super::discovery::Live;
 use super::registry::{Entry, Kind};
@@ -75,6 +73,7 @@ async fn monitor(
             biased;
             _ = &mut stop_rx => None,
             status = child.wait() => {
+                log_exit(&entry.id, "exited during startup", &status);
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(Err(anyhow!(
                         "proxy child '{}' exited during startup",
@@ -93,6 +92,7 @@ async fn monitor(
                 let _ = tx.send(Err(err));
             }
             let status = terminate(&mut child, &entry.id).await;
+            log_exit(&entry.id, "stopped after readiness failure", &status);
             drop(parent);
             return status;
         }
@@ -104,6 +104,7 @@ async fn monitor(
                 )));
             }
             let status = terminate(&mut child, &entry.id).await;
+            log_exit(&entry.id, "stopped before ready", &status);
             drop(parent);
             return status;
         }
@@ -113,11 +114,25 @@ async fn monitor(
     }
     let status = tokio::select! {
         biased;
-        _ = &mut stop_rx => terminate(&mut child, &entry.id).await,
-        status = child.wait() => status.with_context(|| format!("wait for proxy child '{}'", entry.id)),
+        _ = &mut stop_rx => {
+            let status = terminate(&mut child, &entry.id).await;
+            log_exit(&entry.id, "stopped", &status);
+            status
+        }
+        status = child.wait() => {
+            log_exit(&entry.id, "exited", &status);
+            status.with_context(|| format!("wait for proxy child '{}'", entry.id))
+        }
     };
     drop(parent);
     status
+}
+
+fn log_exit<E: std::fmt::Display>(id: &str, what: &str, status: &std::result::Result<ExitStatus, E>) {
+    match status {
+        Ok(status) => eprintln!("proxy: child '{id}' {what}: {status}"),
+        Err(err) => eprintln!("proxy: child '{id}' {what}: {err}"),
+    }
 }
 
 async fn readiness(entry: &Entry, parent: &mut tokio::net::UnixStream) -> Result<Live> {
@@ -178,6 +193,10 @@ async fn terminate(child: &mut Child, id: &str) -> Result<ExitStatus> {
     match tokio::time::timeout(TERM_GRACE, child.wait()).await {
         Ok(status) => status.with_context(|| format!("wait for proxy child '{id}'")),
         Err(_) => {
+            eprintln!(
+                "proxy: child '{id}' did not exit within {}s of SIGTERM; killing",
+                TERM_GRACE.as_secs()
+            );
             let _ = child.start_kill();
             child
                 .wait()

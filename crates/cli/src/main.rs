@@ -109,8 +109,12 @@ fn main() -> Result<()> {
                 print!("{}", lunatic_local::proxy::check(Path::new(file))?);
                 return Ok(());
             }
+            [file] if !file.starts_with('-') => {
+                lunatic_local::proxy::run(Path::new(file))?;
+                return Ok(());
+            }
             _ => {
-                eprintln!("usage: lunatic-local proxy <config.yaml> --check | lunatic-local proxy --example-config");
+                eprintln!("usage: lunatic-local proxy <config.yaml> | lunatic-local proxy <config.yaml> --check | lunatic-local proxy --example-config");
                 std::process::exit(2);
             }
         }

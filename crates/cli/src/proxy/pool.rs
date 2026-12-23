@@ -1,6 +1,4 @@
 //! Exclusive group residency, admission leases and closure-time health checks.
-// Consumed by the proxy HTTP module added in later tasks.
-#![allow(dead_code)]
 
 use super::Problem;
 use super::child;
@@ -240,6 +238,7 @@ struct Launch {
     next: usize,
     members: Vec<Member>,
     deadline: Instant,
+    started: Instant,
 }
 
 struct Member {
@@ -263,6 +262,7 @@ struct Stopping {
     group: String,
     outcome: StopOutcome,
     unconfirmed: bool,
+    started: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,6 +271,17 @@ enum StopOutcome {
     Failed,
     Blocked,
     Shutdown,
+}
+
+impl StopOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            StopOutcome::Switch => "switch",
+            StopOutcome::Failed => "failed",
+            StopOutcome::Blocked => "blocked",
+            StopOutcome::Shutdown => "shutdown",
+        }
+    }
 }
 
 struct Owner {
@@ -391,6 +402,7 @@ impl Owner {
                         if front.group == resident.group {
                             if resident.draining {
                                 resident.draining = false;
+                                eprintln!("proxy: group '{}' serving again", resident.group);
                                 self.publish(&resident.group, Phase::Loaded, resident.live.clone());
                             }
                             let group = resident.group.clone();
@@ -408,6 +420,7 @@ impl Owner {
                         } else {
                             if !resident.draining {
                                 resident.draining = true;
+                                eprintln!("proxy: group '{}' draining for switch", resident.group);
                                 self.publish(&resident.group, Phase::Draining, resident.live.clone());
                             }
                             if resident.leases == 0 {
@@ -420,6 +433,7 @@ impl Owner {
                     } else {
                         if resident.draining {
                             resident.draining = false;
+                            eprintln!("proxy: group '{}' serving again", resident.group);
                             self.publish(&resident.group, Phase::Loaded, resident.live.clone());
                         }
                         self.state = State::Loaded(resident);
@@ -435,7 +449,9 @@ impl Owner {
         let models = self.reg.config.groups[group].models.clone();
         let generation = self.next_generation;
         self.next_generation += 1;
-        let deadline = Instant::now() + self.reg.config.wait;
+        let started = Instant::now();
+        let deadline = started + self.reg.config.wait;
+        eprintln!("proxy: group '{group}' loading (models: {})", models.join(", "));
         self.publish(group, Phase::Loading, BTreeMap::new());
         self.state = State::Loading(Launch {
             group: group.to_string(),
@@ -444,6 +460,7 @@ impl Owner {
             next: 0,
             members: Vec::new(),
             deadline,
+            started,
         });
         self.spawn_member();
     }
@@ -468,9 +485,7 @@ impl Owner {
                 launch.members.push(Member { id: model, stop: worker.stop, live: None });
                 self.pending_ready = Some(worker.ready);
             }
-            Err(_) => {
-                self.stop_loading(StopOutcome::Failed, false, Some("proxy child could not be spawned"))
-            }
+            Err(err) => self.stop_loading(StopOutcome::Failed, false, Some(format!("{err:#}"))),
         }
     }
 
@@ -478,6 +493,8 @@ impl Owner {
         let State::Loading(launch) = std::mem::replace(&mut self.state, State::Idle) else {
             return;
         };
+        let elapsed = launch.started.elapsed();
+        let model_list = launch.models.join(", ");
         let mut live = BTreeMap::new();
         let mut stops = Vec::new();
         for member in launch.members {
@@ -488,6 +505,11 @@ impl Owner {
         }
         self.publish(&launch.group, Phase::Loaded, live.clone());
         self.settle_starting(&launch.group);
+        eprintln!(
+            "proxy: group '{}' loaded in {:.2}s (models: {model_list})",
+            launch.group,
+            elapsed.as_secs_f64()
+        );
         self.state = State::Loaded(Resident {
             group: launch.group,
             generation: launch.generation,
@@ -500,26 +522,46 @@ impl Owner {
         });
     }
 
-    fn stop_loading(&mut self, outcome: StopOutcome, unconfirmed: bool, reject: Option<&str>) {
+    fn stop_loading(&mut self, outcome: StopOutcome, unconfirmed: bool, cause: Option<String>) {
         let State::Loading(launch) = std::mem::replace(&mut self.state, State::Idle) else {
             return;
         };
+        let elapsed = launch.started.elapsed();
         self.pending_ready = None;
         for member in launch.members {
             let _ = member.stop.send(());
         }
-        if let Some(message) = reject {
-            self.reject_group(&launch.group, StatusCode::SERVICE_UNAVAILABLE, message);
+        match &cause {
+            Some(message) => {
+                eprintln!(
+                    "proxy: group '{}' launch failed after {:.2}s: {message}",
+                    launch.group,
+                    elapsed.as_secs_f64()
+                );
+                self.reject_group(&launch.group, StatusCode::SERVICE_UNAVAILABLE, message);
+            }
+            None => eprintln!("proxy: group '{}' stopping ({})", launch.group, outcome.label()),
         }
-        let stopping = Stopping { group: launch.group, outcome, unconfirmed };
+        let stopping = Stopping {
+            group: launch.group,
+            outcome,
+            unconfirmed,
+            started: Instant::now(),
+        };
         self.finish_or_enter_stopping(stopping);
     }
 
     fn begin_stop_from_loaded(&mut self, resident: Resident, outcome: StopOutcome) {
+        eprintln!("proxy: group '{}' stopping ({})", resident.group, outcome.label());
         for stop in resident.stops {
             let _ = stop.send(());
         }
-        let stopping = Stopping { group: resident.group, outcome, unconfirmed: false };
+        let stopping = Stopping {
+            group: resident.group,
+            outcome,
+            unconfirmed: false,
+            started: Instant::now(),
+        };
         self.finish_or_enter_stopping(stopping);
     }
 
@@ -532,7 +574,14 @@ impl Owner {
     }
 
     fn complete_stop(&mut self, stopping: Stopping) {
+        let elapsed = stopping.started.elapsed().as_secs_f64();
         if stopping.unconfirmed || stopping.outcome == StopOutcome::Blocked {
+            let cause = if stopping.unconfirmed {
+                "worker exit could not be confirmed"
+            } else {
+                "exclusive pool is blocked"
+            };
+            eprintln!("proxy: group '{}' blocked after {elapsed:.2}s: {cause}", stopping.group);
             self.publish(&stopping.group, Phase::Failed, BTreeMap::new());
             self.settle_starting(&stopping.group);
             self.reject_all(
@@ -544,10 +593,19 @@ impl Owner {
         }
         match stopping.outcome {
             StopOutcome::Failed => {
+                eprintln!(
+                    "proxy: group '{}' stopped in {elapsed:.2}s (failed)",
+                    stopping.group
+                );
                 self.publish(&stopping.group, Phase::Failed, BTreeMap::new());
                 self.settle_starting(&stopping.group);
             }
             StopOutcome::Switch | StopOutcome::Shutdown => {
+                eprintln!(
+                    "proxy: group '{}' stopped in {elapsed:.2}s ({})",
+                    stopping.group,
+                    stopping.outcome.label()
+                );
                 let mut views = self.views.write().unwrap_or_else(|e| e.into_inner());
                 views.groups.remove(&stopping.group);
                 views.starting.remove(&stopping.group);
@@ -604,6 +662,7 @@ impl Owner {
                     }
                 }
                 if let Some((group, live)) = failed {
+                    eprintln!("proxy: group '{group}' child failed its health check; draining");
                     self.publish(&group, Phase::Draining, live);
                     self.reject_group(
                         &group,
@@ -629,6 +688,10 @@ impl Owner {
                         } else {
                             resident.draining = true;
                             let group = resident.group.clone();
+                            eprintln!(
+                                "proxy: group '{group}' draining for shutdown ({} live lease(s))",
+                                resident.leases
+                            );
                             let live = resident.live.clone();
                             self.publish(&group, Phase::Draining, live);
                             self.shutdown_grace = Some(Instant::now() + SHUTDOWN_LEASE_GRACE);
@@ -647,11 +710,15 @@ impl Owner {
         match state {
             State::Loading(_) => {
                 self.state = state;
-                self.stop_loading(
-                    StopOutcome::Failed,
-                    !confirmed,
-                    Some("proxy child exited during launch"),
-                );
+                let cause = if confirmed {
+                    match &res {
+                        Some(Ok(Ok(status))) => format!("proxy child exited during launch ({status})"),
+                        _ => "proxy child exited during launch".to_string(),
+                    }
+                } else {
+                    "proxy child exit could not be confirmed".to_string()
+                };
+                self.stop_loading(StopOutcome::Failed, !confirmed, Some(cause));
             }
             State::Stopping(mut stopping) => {
                 stopping.unconfirmed |= !confirmed;
@@ -663,6 +730,7 @@ impl Owner {
                     if !resident.failing {
                         resident.failing = true;
                         resident.blocked = true;
+                        eprintln!("proxy: group '{group}' could not confirm a child exit; blocking pool");
                         self.publish(&group, Phase::Draining, resident.live.clone());
                         self.reject_all(
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -677,6 +745,7 @@ impl Owner {
                 } else {
                     if !resident.failing {
                         resident.failing = true;
+                        eprintln!("proxy: group '{group}' lost a child; draining and failing");
                         self.publish(&group, Phase::Draining, resident.live.clone());
                         self.reject_group(
                             &group,
@@ -720,9 +789,14 @@ impl Owner {
                     self.spawn_member();
                 }
             }
-            Ok(Err(_)) | Err(_) => {
-                self.stop_loading(StopOutcome::Failed, false, Some("proxy child failed readiness"));
+            Ok(Err(err)) => {
+                self.stop_loading(StopOutcome::Failed, false, Some(format!("{err:#}")));
             }
+            Err(_) => self.stop_loading(
+                StopOutcome::Failed,
+                false,
+                Some("proxy child readiness channel closed".to_string()),
+            ),
         }
     }
 
@@ -731,7 +805,11 @@ impl Owner {
         self.expire_waiters(now);
         let timed_out = matches!(&self.state, State::Loading(launch) if launch.deadline <= now);
         if timed_out {
-            self.stop_loading(StopOutcome::Failed, false, Some("proxy group launch timed out"));
+            self.stop_loading(
+                StopOutcome::Failed,
+                false,
+                Some("proxy group launch timed out".to_string()),
+            );
         }
     }
 

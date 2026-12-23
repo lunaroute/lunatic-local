@@ -1,6 +1,4 @@
 //! Request routing and body-size limits for the proxy.
-// Consumed by the proxy scheduling and HTTP modules added in later tasks.
-#![allow(dead_code)]
 
 use super::Problem;
 use super::registry::{Entry, Kind, Registry};

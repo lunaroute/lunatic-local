@@ -1,6 +1,4 @@
 //! Bounded HTTP relay, request admission and connection lifecycle for proxy mode.
-//! Consumed by the proxy lifecycle module added in later tasks.
-#![allow(dead_code)]
 
 use super::discovery;
 use super::route;

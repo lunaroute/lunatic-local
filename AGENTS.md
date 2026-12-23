@@ -219,6 +219,8 @@ curl -fsS http://127.0.0.1:8080/v1/models
 ### Step 4: Clean Shutdown
 Send `SIGTERM` (`kill "$SERVER_PID"`) when finished so GPU/UMA residency sets and sockets close cleanly.
 
+**Serving several models at one address:** instead of one `serve`, use `lunatic-local proxy models.yaml` to serve several configured model IDs (chat, decisions, ASR, TTS, translation) behind one base URL. See [Section 6](#6-proxy-mode-lunatic-local-proxy).
+
 > **Maintainer / Agent Note (Catalog & Probe Parity):** Whenever a new model, model architecture, ASR backend, quantization profile, or hardware target is added to `lunatic-local`, update `crates/cli/src/catalog.rs` (hardware targets, model specs, quantizations) and `crates/cli/src/probe.rs` (hardware detection / target matching) in the same change so `lunatic-local catalog` and `lunatic-local probe` remain accurate.
 
 ---
@@ -574,4 +576,99 @@ When adding or modifying `eval_logits_batch` on any backend, verify ALL FIVE inv
 3. **Prefix immutability & multi-sub-batch consistency**: running multiple sub-batches does not corrupt `[0..prefix.len())` KV or recurrent state, and matching suffixes across sub-batches yield identical logits (`< 1e-5`).
 4. **Edge cases**: `Q = 0`, `Q = 1`, empty prefix, trailing singleton sub-batch, suffix exceeding `eff_cap`, and `pos0 + suf.len() > ctx` error handling.
 5. **Chat / decode interleaving**: after running `eval_logits_batch` (and/or `prime_prefix`), follow-up `eval_logits` and `generate_stream` / autoregressive `step` sharing or breaking the prefix match cold baseline cleanly.
+```
+
+---
+
+## 6. Proxy Mode (`lunatic-local proxy`)
+
+`proxy` answers discovery itself and forwards inference to supervised copies of `lunatic-local serve`. An agent keeps one base URL and selects a configured **model ID** for chat, decisions, transcription, translation or speech. A group starts and stops as a unit; groups sharing an `exclusive_pool` take turns so large models do not need to fit in memory together. Ordinary `serve` is unchanged.
+
+```sh
+lunatic-local quickstart                           # general agent guide
+lunatic-local proxy --help                         # proxy flags and fields
+# --example-config prints annotated YAML to stdout and writes no file itself.
+# Avoid overwriting an existing file, then edit paths, flags and groups for this machine:
+(set -o noclobber; lunatic-local proxy --example-config > models.yaml) || echo "models.yaml already exists"
+lunatic-local proxy models.yaml --check            # same validation as startup
+lunatic-local proxy models.yaml                    # serve
+```
+
+`quickstart` is general guidance and neither it nor `--example-config` writes a file or starts the server. `--check` reports resolved membership, diarizer attachments/copies and warnings, exits `0` on warnings and nonzero on errors, and never loads weights, builds sidecars, binds ports or promises the combination fits. Check per-model memory with `lunatic-local info <model> --ctx N` and hardware with `probe`.
+
+### YAML fields, defaults and rules
+
+| Field | Default | Meaning |
+|---|---|---|
+| `host` | `127.0.0.1` | Bind IP. Off-loopback binding logs a warning; there is no authentication layer. |
+| `port` | `8080` | Public port `1..=65535`. |
+| `default_model` | none | Existing model ID used for omitted/`default` selectors. |
+| `wait_timeout_s` | `300` | Positive integer. Caps each request's pre-dispatch wait (queueing/draining/loading) and each group launch; expiry returns `504`. Never interrupts a live response. |
+| `models` | required | Nonempty mapping ID -> model settings. |
+| `groups` | required | Nonempty mapping name -> group settings. |
+
+- **Model fields:** `path` (required GGUF file or checkpoint directory); `name` (optional display text, defaults to ID); `ctx` (optional positive `u32` only for text/decision models; omit for `serve` defaults, currently `2048` for a GGUF file and `32768` for a directory); `args` (optional string array of `serve` flags, one per element, e.g. `["--tp", "2", "--devices", "0,1"]`).
+- **Group fields:** `models` (required nonempty ordered list); `startup` (`lazy` default or `eager`); `exclusive_pool` (optional nonblank pool label, unrelated to device names); `diarizer` (optional `path` to a valid Nemotron-3-Diarization checkpoint and optional `attach_to` list).
+- Keys are unique, nonblank and case-sensitive. Model IDs appear in argv, URLs and headers: one or more `/`-separated segments matching `[A-Za-z0-9][A-Za-z0-9._:+-]*` (e.g. `team/qwen4:fast`); `default` is reserved. Group/pool names are arbitrary internal labels.
+- Every model ID belongs to exactly one group; at most one eager group may use an `exclusive_pool`.
+- Paths (including relative paths in child `args` for `--draft`, `--ple`, `--mmproj`, `--moe-profile`) resolve from the YAML directory, not the caller's cwd; no shell or variable expansion.
+- `args` accepts known `serve` options and their arity only. Reject extra positionals, duplicates, missing values, `--help`/`--version`, other modes and overrides of `--host`, `--port`, `--served-model-name`, `--ctx` or `--diarizer`. Backend weight/runtime checks stay in `serve`.
+- Unknown fields, duplicate keys, multiple YAML documents and broken references are errors; diagnostics name the field and offending ID.
+
+### Groups, pools, memory and diarizers
+
+- A group's members start in listed order and requests wait for **every** child to be ready. Partial launch, startup timeout or invalid readiness reaps the whole attempted group, marks it `failed`, and returns `503` to its waiters; a later request can retry from cold.
+- A request holds a lease on its group through the last response byte. Switching waits for all leases, then stops and reaps all old children before starting the replacement; old and new groups in one pool never overlap, live responses are never interrupted for a switch deadline, and arrival order is fair. If switch waiters cancel or time out, the resident group resumes without restarting.
+- An unpooled group stays resident after first lazy load; no idle eviction. Put groups in an `exclusive_pool` to let them take turns. An `eager` group loads at proxy start but can still be replaced if pooled.
+- The proxy does not estimate memory. Plan each group's simultaneous footprint with `info` and choose `ctx`, quantization and flags for the machine. Pooled switches release old process memory before the replacement loads; `.qsc`, `.asrc`, TTS caches and profiles persist on disk (only process-local KV/warm state is lost).
+- **Small machine:** in the sample config, add `exclusive_pool: large` to `audio` so any audio request replaces the resident large LLM with the whole audio group.
+- `diarizer` is optional on any group; `attach_to` (if present) is a nonempty list of distinct ASR IDs from that group and narrows eligibility. Unknown/out-of-group/non-ASR targets and bad checkpoints are configuration errors. Each eligible selected ASR child loads a separate diarizer copy; `--check` reports the copy count so `attach_to` can limit it.
+- Automatic attachment is validated only on Apple Silicon Metal and NVIDIA Blackwell `sm_120a`, following `serve` device selection (`--device`, `LUNATIC_CUDA_DEVICE`). Incompatible/unconfirmed devices warn and skip attachment; ordinary ASR remains available, while an actual child load failure fails the group. Effective state appears under `capabilities.audio_diarization` before first load: `{"supported":true}`, or `{"supported":false,"reason":"..."}` with `estimated_word_timestamps`, `not_configured`, `not_selected`, `unsupported_backend` or `unvalidated_device`. Supported means configured, not resident.
+- Diarised requests use `response_format=diarized_json`, or `verbose_json` with `diarize=true`, `1` or `yes` (same as `asr_http`); incompatible requests return `400` before any group switch.
+
+### Discovery, selection and errors
+
+- GET `/v1/models` and `/models` list all configured IDs in stable order with the existing envelope, first/last IDs, display name, context where applicable, surfaces and known capabilities. Single-ID paths `/v1/models/{id}` and `/models/{id}` are percent-decoded; `/v1/models/default` (also `/models/default`) resolves `default_model` or the sole model, otherwise `404`. Paths and raw child flags are never exposed.
+- `status.value` is `unloaded`, `loading`, `loaded`, `draining` or `failed`. Cold entries use ASR/TTS inspectors and GGUF/checkpoint metadata; live entries use the child's `/v1/models`, overlay the public ID, display name, proxy state and effective diarization, and discard runtime-only claims on unload. GETs never start a model.
+- GET `/props` and `/v1/props` describe the default text model (or the sole text-like model if no text default exists), using the configured default only if it supports text; decision-only models count as text-like for `/props`. Cold known properties, live child properties when ready, otherwise only `{"models_autoload":true}` when ambiguous or audio-only; `models_autoload` is always `true`. It never chooses the most recently loaded model or starts one.
+- GET `/health` reports proxy liveness (not whether every lazy model runs): `starting` during eager activation, `degraded` after group failures, otherwise `ok`, HTTP 200 while accepting requests. Failures do not block unrelated groups.
+- POST routes: `/v1/completions`, `/v1/chat/completions`, `/v1/responses`, `/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/decisions`, `/decisions`, `/v1/systemone`, `/systemone`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech`. Unknown routes return `404`; there is no generic forwarding.
+- Selector sources: top-level JSON `model`; SystemOne multipart `request` JSON's `model`; audio multipart form field `model`; ASR raw audio also accepts query `model`, and a nonempty form field overrides it. Explicit unknown ID -> `404`; wrong surface or malformed selector -> `400`. Omitted or `default` chooses `default_model` if compatible, else the sole compatible model; ambiguous/none -> `400` asking for a model ID. Never substitute a different model.
+- Validate route, body size, framing needed for routing, selector, surface and ASR task/diarisation compatibility **before eviction**. Endpoint-specific validation stays in the child: a bad prompt, voice, codec, streaming option or audio file can still cause a switch and a child-side `4xx`.
+
+### Limits, relay, failures and shutdown
+
+- Admission limits: `64` concurrent POST requests and `512 MiB` of concurrently reserved upload bytes (reserves `Content-Length`, or the endpoint cap for chunked bodies); exhausted capacity returns `503`. Body caps: `32 MiB` text/decisions, `256 MiB` ASR transcriptions/translations, `16 MiB` TTS; oversize -> `413`. `wait_timeout_s` applies only before dispatch (`504` on expiry); no proxy generation timeout runs after dispatch.
+- Relay preserves original body bytes, path and query with a recomputed `Content-Length`. Forwarded headers: `Content-Type` (including boundaries), `X-Session-Id`, `X-Lunatic-Session`, `Typesafe-Danger-Zone-Images`. Connection-specific headers, caller credentials and `Host` are stripped. Status, end-to-end headers (including prefix-cache metrics) and body stream with backpressure for SSE/PCM; inference is never replayed. Broken upstream before headers -> `502`; a broken stream after headers stays an error. Clean HTTP EOF stays clean (no SSE terminator synthesized).
+- Client half-close is not supported: a peer FIN cancels the connection even before response headers; do not half-close the write side before reading a response.
+- A crashed child makes its group unavailable: drain live responses then clean up siblings. If a text worker fails while its HTTP listener stays up, an upstream `503` or unexpected transport failure checks the same child's `/health` with a short timeout, forwards the original result, and handles failed health as a crash after draining. Stale checks from an old child are ignored; ordinary application errors cause no background polling or restarts.
+- Children run as the current executable with `serve <path> --host 127.0.0.1 --port 0 --served-model-name <id>` plus resolved flags. They inherit the proxy process environment (e.g. `LUNATIC_CUDA_DEVICE`); there is no YAML environment mapping, and requests cannot set flags, paths, ports, executables or environment variables.
+- `SIGINT`/`SIGTERM` stops admission, rejects queued requests with `503`, drains within bounds, and terminates/reaps all children including loading ones. Bounds: up to `2 s` graceful HTTP shutdown per connection and up to `2 s` more connection cleanup, at most a `30 s` lease grace for live responses, and `SIGTERM` with up to `10 s` before `SIGKILL`. Unconfirmed exit blocks the pool rather than overlapping groups. Children also exit when the parent disappears.
+- Lifecycle logs on stderr cover group loading/loaded/stopped/failed transitions with elapsed times, child exit causes and the stopping signal. Prompts, uploads, credentials and full child argv are never logged.
+
+### Request examples
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/models    # inspect status.value for residency
+
+# Chat and switch groups (qwen4 -> flint drains qwen4 after live responses finish)
+curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"qwen4", "temperature":0, "max_tokens":64,
+  "messages":[{"role":"user","content":"Say hello."}]
+}'
+curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"flint", "temperature":0, "max_tokens":64,
+  "messages":[{"role":"user","content":"Say hello."}]
+}'
+
+# Transcription, optionally with speaker labels (Cohere configured with diarizer)
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions -F file=@audio.wav -F model=cohere
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@audio.wav -F model=cohere -F response_format=diarized_json
+
+# HY-MT3 translation uses chat completions, not /v1/audio/translations
+curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"hy-mt3", "temperature":0, "max_tokens":256,
+  "messages":[{"role":"user","content":"Translate into English: ..."}]
+}'
 ```

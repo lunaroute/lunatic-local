@@ -1,6 +1,4 @@
 //! Cancellable loopback HTTP client for proxy children.
-// Consumed by the proxy scheduling and HTTP modules added in later tasks.
-#![allow(dead_code)]
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
