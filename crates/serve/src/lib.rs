@@ -1244,6 +1244,81 @@ impl Engine {
                         extra_stops,
                     });
                 }
+                if cuda::glimmer_hf::is_glimmer_hf_dir(model) {
+                    let pp_size = std::env::var("LUNATIC_PP")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&p| (1..=8).contains(&p))
+                        .unwrap_or(1);
+                    anyhow::ensure!(
+                        mmproj_path.is_none() && pp_size == 1,
+                        "Glimmer is text only and does not support pipeline parallelism"
+                    );
+                    let model_name = model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Muse-Glimmer-1.5-30B")
+                        .to_string();
+                    let (g, sc) = cuda::glimmer_hf::open_or_build_glimmer_hf_cache(model, bf16)?;
+                    let df_loaded = if n_draft > 0 {
+                        if let Some(df_path) = cuda::glimmer_hf::discover_glimmer_drafter_any(model, draft_path) {
+                            match cuda::glimmer_hf::open_glimmer_drafter_any(&df_path, bf16) {
+                                Ok(pair) => {
+                                    eprintln!("lunatic-local: loaded Muse Glimmer CUDA DFlash-2 drafter {}", df_path.display());
+                                    Some(pair)
+                                }
+                                Err(e) => {
+                                    if draft_path.is_some() {
+                                        return Err(e);
+                                    }
+                                    eprintln!("lunatic-local: skipping DFlash-2 {}: {e:#}", df_path.display());
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let slot_mem = cuda::runtime::Device::get(first_cuda_device_ordinal(devices_spec).unwrap_or(0))
+                        .ok()
+                        .and_then(|dev| cuda::runtime::Context::primary(&dev).ok())
+                        .and_then(|c| c.memory_for_slots().ok())
+                        .unwrap_or(0);
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, tp_size.max(1), devices_spec);
+                    let def_chunk = if slot_mem.max(vram0) >= 30 * (1usize << 30) {
+                        cuda::glimmer::GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
+                    } else {
+                        cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
+                    };
+                    let gl = cuda::GlimmerCuda::open_with_tp(
+                        &g,
+                        &sc,
+                        ctx_usize,
+                        chunk.unwrap_or(def_chunk),
+                        kv_bf16,
+                        df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+                        n_draft,
+                        tp_size,
+                        devices_spec,
+                    )?;
+                    let extra_stops = ["<|eot|>", "<|eom|>"]
+                        .iter()
+                        .filter_map(|s| tok.special_id(s))
+                        .collect();
+                    let max_model_len = gl.ctx_cap() as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::Glimmer(Box::new(gl)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops,
+                    });
+                }
                 if cuda::qwen35_hf::is_qwen35_hf_dir(model) {
                     let mut extra_stops = tok.extra_stops().to_vec();
                     if let Ok(v) = tok.encode("<|im_end|>") {
@@ -1530,19 +1605,11 @@ impl Engine {
                         }
                     };
                     let df_loaded = if n_draft > 0 {
-                        if let Some(df_path) = cuda::glimmer_dflash2::discover_glimmer_dflash2(model, draft_path) {
-                            match gguf::Gguf::open(&df_path) {
-                                Ok(dg) => {
-                                    let dsc_path = df_path.with_extension("qsc");
-                                    let dsc = match sidecar::Sidecar::open(&dsc_path) {
-                                        Ok(s) if !s.needs_rebuild(&dg) => s,
-                                        _ => {
-                                            sidecar::build(&dg, &dsc_path, 4096)?;
-                                            sidecar::Sidecar::open(&dsc_path)?
-                                        }
-                                    };
+                        if let Some(df_path) = cuda::glimmer_hf::discover_glimmer_drafter_any(model, draft_path) {
+                            match cuda::glimmer_hf::open_glimmer_drafter_any(&df_path, bf16) {
+                                Ok(pair) => {
                                     eprintln!("lunatic-local: loaded Muse Glimmer CUDA DFlash-2 drafter {}", df_path.display());
-                                    Some((dg, dsc))
+                                    Some(pair)
                                 }
                                 Err(e) => {
                                     if draft_path.is_some() {
@@ -1558,8 +1625,13 @@ impl Engine {
                     } else {
                         None
                     };
-                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, 1, devices_spec);
-                    let def_chunk = if vram0 >= 30 * (1usize << 30) {
+                    let slot_mem = cuda::runtime::Device::get(first_cuda_device_ordinal(devices_spec).unwrap_or(0))
+                        .ok()
+                        .and_then(|dev| cuda::runtime::Context::primary(&dev).ok())
+                        .and_then(|c| c.memory_for_slots().ok())
+                        .unwrap_or(0);
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, tp_size.max(1), devices_spec);
+                    let def_chunk = if slot_mem.max(vram0) >= 30 * (1usize << 30) {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD

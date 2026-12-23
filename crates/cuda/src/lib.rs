@@ -22,6 +22,8 @@ pub mod glimmer;
 #[cfg(feature = "cuda")]
 pub mod glimmer_dflash2;
 #[cfg(feature = "cuda")]
+pub mod glimmer_hf;
+#[cfg(feature = "cuda")]
 pub mod glimmer_q4k;
 #[cfg(feature = "cuda")]
 pub mod hunyuan;

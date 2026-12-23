@@ -283,6 +283,68 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 #[cfg(feature = "cuda")]
+                if cuda::glimmer_hf::is_glimmer_hf_dir(model) {
+                    let ctx = flag("--ctx", 8192) as u32;
+                    let slots = flag("--slots", 1) as u32;
+                    let tp = flag("--tp", 1).max(1) as u32;
+                    let bf16 = args.iter().any(|a| a == "--bf16");
+                    let draft = flag_str("--draft");
+                    let disable_draft = no_draft || flag_opt("--n-draft") == Some(0);
+                    let host = lunatic_local::probe::detect_host();
+                    let mut heap_gib = host.budget_per_gpu_gib(tp);
+                    if heap_gib <= 1.0 {
+                        heap_gib = lunatic_local::budget::LIMIT_GIB;
+                    }
+                    let (est, b, df_info) = lunatic_local::budget::report_glimmer_hf(
+                        model,
+                        ctx,
+                        slots,
+                        tp,
+                        kv_q8,
+                        bf16,
+                        disable_draft,
+                        draft.as_deref().map(Path::new),
+                        heap_gib,
+                    )?;
+                    let kv_label = if est.kv_q8 { "FP16 SWA + Q8_0 global" } else { "FP16" };
+                    println!(
+                        "{}: {} blocks ({} SWA-{}, {} global), hidden {}, arch {} ({})",
+                        model.display(),
+                        est.n_blocks,
+                        est.n_swa,
+                        est.n_swa_win,
+                        est.n_global,
+                        est.hidden,
+                        est.arch,
+                        if est.is_nvfp4 {
+                            "HF NVFP4"
+                        } else if bf16 {
+                            "HF BF16"
+                        } else {
+                            "HF BF16->Q8_0"
+                        },
+                    );
+                    if let Some((dp, df_gib)) = &df_info {
+                        println!("  dflash2 {} (~{df_gib:.2} GiB incl. KV/scratch)", dp.display());
+                    }
+                    println!(
+                        "\n  ctx {} x {} slot(s) @ TP={} ({kv_label} KV)\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
+                        ctx,
+                        slots,
+                        tp,
+                        b.weights_gib,
+                        b.kv_gib,
+                        b.state_gib,
+                        b.fixed_gib,
+                        b.total_gib,
+                        b.limit_gib
+                    );
+                    if b.warn {
+                        println!("  warning: over the soft limit; lower --ctx or pass --kv-q8 if load fails");
+                    }
+                    return Ok(());
+                }
+                #[cfg(feature = "cuda")]
                 if cuda::qwen35_hf::is_qwen35_hf_dir(model) {
                     let ctx = flag("--ctx", 8192) as usize;
                     let slots = flag("--slots", 1) as usize;
@@ -598,11 +660,24 @@ fn main() -> Result<()> {
             let n_draft_opt = flag_opt("--n-draft").map(|v| v as usize);
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
             let mut engine = {
+                #[cfg(feature = "cuda")]
+                if model_path.is_dir() && cuda::glimmer_hf::is_glimmer_hf_dir(model_path) {
+                    anyhow::ensure!(
+                        !kv_fp8 && !kv_bf16,
+                        "Glimmer supports FP16 or --kv-q8 KV (pass --bf16 only for HF BF16 import)"
+                    );
+                }
                 if !model_path.is_dir() {
                     let g = gguf::Gguf::open(model_path)?;
                     if glimmer::matches(&g) {
-                        anyhow::ensure!(!kv_fp8 && !kv_bf16 && !bf16, "Glimmer supports GGUF quants (IQ2..Q8_0) with FP16 or --kv-q8 KV");
-                        let path = draft.as_deref().map(Path::new).filter(|_| n_draft != 0);
+                        anyhow::ensure!(
+                            !kv_fp8 && !kv_bf16,
+                            "Glimmer supports FP16 or --kv-q8 KV (pass --bf16 only for HF BF16 import)"
+                        );
+                        let path = draft
+                            .as_deref()
+                            .map(Path::new)
+                            .filter(|p| n_draft != 0 && p.is_file());
                         glimmer::info(&g, ctx, flag("--slots", 1), path, tp as u32)?;
                     } else {
                         #[cfg(feature = "vulkan")]

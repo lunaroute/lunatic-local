@@ -1794,3 +1794,708 @@ fn glimmer_sampled_t06_on_gpu_dflash2_and_burst_exact_seeded_parity() -> Result<
 
     Ok(())
 }
+
+struct HfRawTensor {
+    name: String,
+    dtype: &'static str,
+    shape: Vec<usize>,
+    data: Vec<u8>,
+}
+
+fn write_safetensors_file(path: &Path, tensors: &[HfRawTensor]) -> Result<()> {
+    let mut header = String::from("{");
+    let mut offset = 0usize;
+    for (idx, t) in tensors.iter().enumerate() {
+        if idx > 0 {
+            header.push(',');
+        }
+        let end = offset + t.data.len();
+        let shape_s = t
+            .shape
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        header.push_str(&format!(
+            "\"{}\":{{\"dtype\":\"{}\",\"shape\":[{}],\"data_offsets\":[{},{}]}}",
+            t.name, t.dtype, shape_s, offset, end
+        ));
+        offset = end;
+    }
+    header.push('}');
+    let mut hdr_bytes = header.into_bytes();
+    while !hdr_bytes.len().is_multiple_of(8) {
+        hdr_bytes.push(b' ');
+    }
+    let mut out = Vec::with_capacity(8 + hdr_bytes.len() + offset);
+    out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&hdr_bytes);
+    for t in tensors {
+        out.extend_from_slice(&t.data);
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+fn gguf_nvfp4_to_modelopt(
+    gguf_blocks: &[u8],
+    rows: usize,
+    cols: usize,
+    permuted_qk_hd: Option<usize>,
+) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(cols % 64, 0);
+    let nb_row = cols / 64;
+    assert_eq!(gguf_blocks.len(), rows * nb_row * 36);
+    let mut w_u8 = vec![0u8; rows * (cols / 2)];
+    let mut s_f8 = vec![0u8; rows * (cols / 16)];
+    for gguf_r in 0..rows {
+        let hf_r = match permuted_qk_hd {
+            Some(hd) => {
+                let h = gguf_r / hd;
+                let ri = gguf_r % hd;
+                let half = hd / 2;
+                h * hd + if ri % 2 == 0 { ri / 2 } else { half + ri / 2 }
+            }
+            None => gguf_r,
+        };
+        let src_row = &gguf_blocks[gguf_r * nb_row * 36..(gguf_r + 1) * nb_row * 36];
+        let dst_w = &mut w_u8[hf_r * (cols / 2)..(hf_r + 1) * (cols / 2)];
+        let dst_s = &mut s_f8[hf_r * (cols / 16)..(hf_r + 1) * (cols / 16)];
+        for b in 0..nb_row {
+            let blk = &src_row[b * 36..(b + 1) * 36];
+            for s in 0..4 {
+                let g = b * 4 + s;
+                dst_s[g] = blk[s] & 0x7F;
+                let qb = &blk[4 + s * 8..4 + (s + 1) * 8];
+                let pg = &mut dst_w[g * 8..(g + 1) * 8];
+                for k in 0..4 {
+                    let e0 = qb[2 * k] & 0x0F;
+                    let e1 = qb[2 * k + 1] & 0x0F;
+                    pg[k] = e0 | (e1 << 4);
+                    let e8 = (qb[2 * k] >> 4) & 0x0F;
+                    let e9 = (qb[2 * k + 1] >> 4) & 0x0F;
+                    pg[4 + k] = e8 | (e9 << 4);
+                }
+            }
+        }
+    }
+    (w_u8, s_f8)
+}
+
+fn sample_bf16_vec(n: usize, seed: u64, base: f32, amp: f32) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
+    let mut bf_bytes = Vec::with_capacity(n * 2);
+    let mut unshifted_f32 = Vec::with_capacity(n);
+    let mut plus_one_f32 = Vec::with_capacity(n);
+    let mut s = seed ^ 0xA5A5_5A5A_F0F0_0F0F;
+    for _ in 0..n {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let u = ((s & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0;
+        let b = half::bf16::from_f32(base + amp * u);
+        bf_bytes.extend_from_slice(&b.to_le_bytes());
+        let vf = b.to_f32();
+        unshifted_f32.push(vf);
+        plus_one_f32.push((1.0f64 + vf as f64) as f32);
+    }
+    (bf_bytes, unshifted_f32, plus_one_f32)
+}
+
+fn f32_slice_to_bytes(xs: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 4);
+    for &x in xs {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn glimmer_hf_nvfp4_target_and_dflash2_assistant_match_gguf_oracle() -> Result<()> {
+    use cuda::glimmer_hf::{
+        discover_glimmer_drafter_any, glimmer_hf_budget, is_glimmer_dflash2_hf_dir, is_glimmer_hf_dir,
+        open_or_build_dflash2_hf_cache, open_or_build_glimmer_hf_cache,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_hf_nvfp4_target_and_dflash2_assistant_match_gguf_oracle: no CUDA GPU");
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let ref_tgt_gguf = tmp.path().join("ref_glimmer.gguf");
+    let ref_tgt_qsc = tmp.path().join("ref_glimmer.qsc");
+    let ref_df_gguf = tmp.path().join("ref_dflash2.gguf");
+    let ref_df_qsc = tmp.path().join("ref_dflash2.qsc");
+
+    let hf_root = tmp.path().join("hf_models");
+    let hf_tgt_dir = hf_root.join("Muse-Glimmer-Test-NVFP4");
+    let hf_df_dir = hf_root.join("Muse-Glimmer-Test-NVFP4-assistant");
+    std::fs::create_dir_all(&hf_tgt_dir)?;
+    std::fs::create_dir_all(&hf_df_dir)?;
+
+    let n_layer = 4usize;
+    let df_layers = 2usize;
+    let n_embd = 256usize;
+    let n_ff = 512usize;
+    let n_head = 32usize;
+    let n_kv = 2usize;
+    let df_nkv = 8usize;
+    let hd = 128usize;
+    let n_swa = 64usize;
+    let vocab = 512usize;
+    let rank = 256usize;
+    let dyn_dim = 4 * (n_embd / 16);
+    let q_dim = n_head * hd;
+    let kv_dim = n_kv * hd;
+    let df_kv_dim = df_nkv * hd;
+    let qk_scale_factor = 3.87f32;
+    let logit_scale = 0.196_116_13f32;
+    let softcap = 20.0f32;
+    let is_swa = [true, true, true, false];
+
+    // ---- 1. Build paired Target GGUF + HF `MuseGlimmerForConditionalGeneration` directory ----
+    let mut gg_tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let mut hf_tensors: Vec<HfRawTensor> = Vec::new();
+
+    // Dummy vision tensor to confirm vision modules are ignored cleanly during HF import & budgeting
+    hf_tensors.push(HfRawTensor {
+        name: "model.vision_tower.patch_embedder.weight".into(),
+        dtype: "BF16",
+        shape: vec![16, 16],
+        data: vec![0u8; 512],
+    });
+
+    let push_paired_nvfp4 = |gg_vec: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+                                 hf_vec: &mut Vec<HfRawTensor>,
+                                 gg_stem: &str,
+                                 hf_prefix: &str,
+                                 rows: usize,
+                                 cols: usize,
+                                 scale: f32,
+                                 permuted_qk_hd: Option<usize>,
+                                 with_input_scale: bool,
+                                 seed: u64| {
+        let nb = rows * (cols / 64);
+        let blocks = realistic_quant_blocks(Canonical::Nvfp4, nb, seed);
+        let (w_u8, s_f8) = gguf_nvfp4_to_modelopt(&blocks, rows, cols, permuted_qk_hd);
+        gg_vec.push((
+            format!("{gg_stem}.weight"),
+            vec![cols as u64, rows as u64],
+            ggml_type_id(Canonical::Nvfp4),
+            blocks,
+        ));
+        gg_vec.push((format!("{gg_stem}.scale"), vec![1], 0, scale.to_le_bytes().to_vec()));
+
+        hf_vec.push(HfRawTensor {
+            name: format!("{hf_prefix}.weight"),
+            dtype: "U8",
+            shape: vec![rows, cols / 2],
+            data: w_u8,
+        });
+        hf_vec.push(HfRawTensor {
+            name: format!("{hf_prefix}.weight_scale"),
+            dtype: "F8_E4M3",
+            shape: vec![rows, cols / 16],
+            data: s_f8,
+        });
+        // Exercise both 0-D `[]` and 1-D `[1]` scalar `weight_scale_2` shapes seen in ModelOpt shards.
+        let gs_shape = if with_input_scale { vec![] } else { vec![1] };
+        hf_vec.push(HfRawTensor {
+            name: format!("{hf_prefix}.weight_scale_2"),
+            dtype: "F32",
+            shape: gs_shape,
+            data: scale.to_le_bytes().to_vec(),
+        });
+        if with_input_scale {
+            hf_vec.push(HfRawTensor {
+                name: format!("{hf_prefix}.input_scale"),
+                dtype: "F32",
+                shape: vec![],
+                data: 0.05f32.to_le_bytes().to_vec(),
+            });
+        }
+    };
+
+    push_paired_nvfp4(
+        &mut gg_tensors,
+        &mut hf_tensors,
+        "token_embd",
+        "model.language_model.embed_tokens",
+        vocab,
+        n_embd,
+        1.25e-4,
+        None,
+        false,
+        101,
+    );
+    push_paired_nvfp4(
+        &mut gg_tensors,
+        &mut hf_tensors,
+        "output",
+        "lm_head",
+        vocab,
+        n_embd,
+        5.5e-4,
+        None,
+        false,
+        202,
+    );
+
+    let (out_n_bf, _, out_n_p1) = sample_bf16_vec(n_embd, 303, 0.0, 0.15);
+    gg_tensors.push(("output_norm.weight".into(), vec![n_embd as u64], 0, f32_slice_to_bytes(&out_n_p1)));
+    hf_tensors.push(HfRawTensor {
+        name: "model.language_model.norm.weight".into(),
+        dtype: "BF16",
+        shape: vec![n_embd],
+        data: out_n_bf,
+    });
+
+    let q_norm_synth = vec![qk_scale_factor; hd];
+    let k_norm_synth = vec![1.0f32; hd];
+    let mut tok_strs = Vec::with_capacity(vocab);
+    for tid in 0..vocab {
+        tok_strs.push(format!("tok_{tid}"));
+    }
+
+    for l in 0..n_layer {
+        let gp = format!("blk.{l}");
+        let hp = format!("model.language_model.layers.{l}");
+        let sl = (l as u64 + 1) * 1000;
+
+        for (g_nm, h_nm, base, amp, sd) in [
+            ("attn_norm.weight", "input_layernorm.weight", 0.0f32, 0.1f32, sl + 1),
+            ("post_attention_norm.weight", "post_attention_layernorm.weight", -0.5, 0.05, sl + 2),
+            ("ffn_norm.weight", "pre_feedforward_layernorm.weight", 0.0, 0.1, sl + 3),
+            ("post_ffw_norm.weight", "post_feedforward_layernorm.weight", -0.5, 0.05, sl + 4),
+        ] {
+            let (bf, _, p1) = sample_bf16_vec(n_embd, sd, base, amp);
+            gg_tensors.push((format!("{gp}.{g_nm}"), vec![n_embd as u64], 0, f32_slice_to_bytes(&p1)));
+            hf_tensors.push(HfRawTensor {
+                name: format!("{hp}.{h_nm}"),
+                dtype: "BF16",
+                shape: vec![n_embd],
+                data: bf,
+            });
+        }
+        // Synthesized Q/K norms (`self_attn.{q,k}_norm.weight` omitted in HF target!)
+        gg_tensors.push((format!("{gp}.attn_q_norm.weight"), vec![hd as u64], 0, f32_slice_to_bytes(&q_norm_synth)));
+        gg_tensors.push((format!("{gp}.attn_k_norm.weight"), vec![hd as u64], 0, f32_slice_to_bytes(&k_norm_synth)));
+
+        let asc = 7.5e-5 + (l as f32) * 1e-6;
+        let fsc = 8.2e-5 + (l as f32) * 1e-6;
+        push_paired_nvfp4(&mut gg_tensors, &mut hf_tensors, &format!("{gp}.attn_q"), &format!("{hp}.self_attn.q_proj"), q_dim, n_embd, asc, Some(hd), false, sl + 10);
+        push_paired_nvfp4(&mut gg_tensors, &mut hf_tensors, &format!("{gp}.attn_k"), &format!("{hp}.self_attn.k_proj"), kv_dim, n_embd, asc * 1.15, Some(hd), false, sl + 11);
+        push_paired_nvfp4(&mut gg_tensors, &mut hf_tensors, &format!("{gp}.attn_v"), &format!("{hp}.self_attn.v_proj"), kv_dim, n_embd, asc * 0.85, None, false, sl + 12);
+        push_paired_nvfp4(&mut gg_tensors, &mut hf_tensors, &format!("{gp}.attn_gate"), &format!("{hp}.self_attn.gate_proj"), q_dim, n_embd, asc * 1.05, None, false, sl + 13);
+        push_paired_nvfp4(&mut gg_tensors, &mut hf_tensors, &format!("{gp}.attn_output"), &format!("{hp}.self_attn.o_proj"), n_embd, q_dim, asc * 0.95, None, false, sl + 14);
+        push_paired_nvfp4(&mut gg_tensors, &mut hf_tensors, &format!("{gp}.ffn_gate"), &format!("{hp}.mlp.gate_proj"), n_ff, n_embd, fsc, None, true, sl + 15);
+        push_paired_nvfp4(&mut gg_tensors, &mut hf_tensors, &format!("{gp}.ffn_up"), &format!("{hp}.mlp.up_proj"), n_ff, n_embd, fsc * 1.25, None, true, sl + 16);
+        push_paired_nvfp4(&mut gg_tensors, &mut hf_tensors, &format!("{gp}.ffn_down"), &format!("{hp}.mlp.down_proj"), n_embd, n_ff, fsc * 1.4, None, true, sl + 17);
+    }
+
+    let write_raw_gguf = |path: &Path, kv: &[u8], n_kv_entries: u64, tensors: &[(String, Vec<u64>, u32, Vec<u8>)]| -> Result<()> {
+        const ALIGN: u64 = 32;
+        let mut offs = Vec::with_capacity(tensors.len());
+        let mut off = 0u64;
+        for (_, _, _, data) in tensors {
+            offs.push(off);
+            off = (off + data.len() as u64).div_ceil(ALIGN) * ALIGN;
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&n_kv_entries.to_le_bytes());
+        buf.extend_from_slice(kv);
+        for ((name, dims, ty, _), o) in tensors.iter().zip(&offs) {
+            put_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&o.to_le_bytes());
+        }
+        while buf.len() as u64 % ALIGN != 0 {
+            buf.push(0);
+        }
+        let data_start = buf.len() as u64;
+        for ((_, _, _, data), o) in tensors.iter().zip(&offs) {
+            while buf.len() as u64 - data_start < *o {
+                buf.push(0);
+            }
+            buf.extend_from_slice(data);
+        }
+        std::fs::write(path, buf)?;
+        Ok(())
+    };
+
+    {
+        let mut kv = Vec::new();
+        let mut nkv = 0u64;
+        put_kv_u32(&mut kv, "general.alignment", 32); nkv += 1;
+        put_kv_str(&mut kv, "general.architecture", "muse-glimmer"); nkv += 1;
+        put_kv_u32(&mut kv, "muse-glimmer.block_count", n_layer as u32); nkv += 1;
+        put_kv_u32(&mut kv, "muse-glimmer.context_length", 8192); nkv += 1;
+        put_kv_u32(&mut kv, "muse-glimmer.embedding_length", n_embd as u32); nkv += 1;
+        put_kv_u32(&mut kv, "muse-glimmer.feed_forward_length", n_ff as u32); nkv += 1;
+        put_kv_u32(&mut kv, "muse-glimmer.attention.head_count", n_head as u32); nkv += 1;
+        put_kv_u32(&mut kv, "muse-glimmer.attention.head_count_kv", n_kv as u32); nkv += 1;
+        put_kv_u32(&mut kv, "muse-glimmer.attention.key_length", hd as u32); nkv += 1;
+        put_kv_u32(&mut kv, "muse-glimmer.attention.value_length", hd as u32); nkv += 1;
+        put_kv_f32(&mut kv, "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5); nkv += 1;
+        put_kv_f32(&mut kv, "muse-glimmer.rope.freq_base", 500_000.0); nkv += 1;
+        put_kv_u32(&mut kv, "muse-glimmer.attention.sliding_window", n_swa as u32); nkv += 1;
+        put_kv_bool_arr(&mut kv, "muse-glimmer.attention.sliding_window_pattern", &is_swa); nkv += 1;
+        put_kv_f32(&mut kv, "muse-glimmer.logit_scale", logit_scale); nkv += 1;
+        put_kv_f32(&mut kv, "muse-glimmer.final_logit_softcapping", softcap); nkv += 1;
+        // Also embed exact `tokenizer.ggml.tokens` strings so shortlist `ascii_mask` matches HF `tokenizer.json`.
+        put_str(&mut kv, "tokenizer.ggml.tokens");
+        kv.extend_from_slice(&9u32.to_le_bytes());
+        kv.extend_from_slice(&8u32.to_le_bytes());
+        kv.extend_from_slice(&(tok_strs.len() as u64).to_le_bytes());
+        for s in &tok_strs {
+            put_str(&mut kv, s);
+        }
+        nkv += 1;
+        write_raw_gguf(&ref_tgt_gguf, &kv, nkv, &gg_tensors)?;
+    }
+
+    let tgt_cfg_json = serde_json::json!({
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "model_type": "muse_glimmer_text",
+            "hidden_size": n_embd,
+            "intermediate_size": n_ff,
+            "num_hidden_layers": n_layer,
+            "num_attention_heads": n_head,
+            "num_key_value_heads": n_kv,
+            "head_dim": hd,
+            "max_position_embeddings": 8192,
+            "sliding_window": n_swa,
+            "vocab_size": vocab,
+            "qk_scale_factor": qk_scale_factor,
+            "output_multiplier": logit_scale,
+            "final_logit_softcapping": softcap,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" },
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "tie_word_embeddings": false
+        }
+    });
+    std::fs::write(hf_tgt_dir.join("config.json"), serde_json::to_vec_pretty(&tgt_cfg_json)?)?;
+    {
+        let mut vocab_obj = serde_json::Map::new();
+        for (tid, s) in tok_strs.iter().enumerate() {
+            vocab_obj.insert(s.clone(), serde_json::Value::from(tid as u64));
+        }
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "model": {
+                "type": "BPE",
+                "ignore_merges": true,
+                "vocab": vocab_obj,
+                "merges": []
+            },
+            "added_tokens": []
+        });
+        std::fs::write(hf_tgt_dir.join("tokenizer.json"), serde_json::to_vec(&tok_json)?)?;
+    }
+    write_safetensors_file(&hf_tgt_dir.join("model.safetensors"), &hf_tensors)?;
+
+    // ---- 2. Build paired `DFlash-2` GGUF + HF `DFlash2DraftModel` directory ----
+    let mut df_gg_tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let mut df_hf_tensors: Vec<HfRawTensor> = Vec::new();
+
+    let sel_h_bf = bf16_bytes(n_embd * rank, 701, 0.05);
+    let sel_p_bf = bf16_bytes(rank * vocab, 702, 0.05);
+    let sel_s_bf = bf16_bytes(rank * vocab, 703, 0.05);
+    df_gg_tensors.push(("selector_hidden.weight".into(), vec![n_embd as u64, rank as u64], 30, sel_h_bf.clone()));
+    df_gg_tensors.push(("selector_predecessor.weight".into(), vec![rank as u64, vocab as u64], 30, sel_p_bf.clone()));
+    df_gg_tensors.push(("selector_successor.weight".into(), vec![rank as u64, vocab as u64], 30, sel_s_bf.clone()));
+    df_hf_tensors.push(HfRawTensor { name: "candidate_selector.hidden_projection.weight".into(), dtype: "BF16", shape: vec![rank, n_embd], data: sel_h_bf });
+    df_hf_tensors.push(HfRawTensor { name: "candidate_selector.predecessor_codebook".into(), dtype: "BF16", shape: vec![vocab, rank], data: sel_p_bf });
+    df_hf_tensors.push(HfRawTensor { name: "candidate_selector.successor_codebook".into(), dtype: "BF16", shape: vec![vocab, rank], data: sel_s_bf });
+
+    push_paired_nvfp4(&mut df_gg_tensors, &mut df_hf_tensors, "fc", "fc", n_embd, n_embd * 4, 1.2e-4, None, true, 704);
+
+    // Drafter norms are UNSHIFTED `w` (NO `1.0 + w`!)
+    let (hn_bf, hn_f, _) = sample_bf16_vec(n_embd, 705, 1.0, 0.1);
+    let (on_bf, on_f, _) = sample_bf16_vec(n_embd, 706, 1.0, 0.1);
+    df_gg_tensors.push(("enc.output_norm.weight".into(), vec![n_embd as u64], 0, f32_slice_to_bytes(&hn_f)));
+    df_gg_tensors.push(("output_norm.weight".into(), vec![n_embd as u64], 0, f32_slice_to_bytes(&on_f)));
+    df_hf_tensors.push(HfRawTensor { name: "hidden_norm.weight".into(), dtype: "BF16", shape: vec![n_embd], data: hn_bf });
+    df_hf_tensors.push(HfRawTensor { name: "norm.weight".into(), dtype: "BF16", shape: vec![n_embd], data: on_bf });
+
+    for l in 0..df_layers {
+        let gp = format!("blk.{l}");
+        let hp = format!("layers.{l}");
+        let sl = (l as u64 + 1) * 5000;
+        for (g_nm, h_nm, dim, base, amp, sd) in [
+            ("attn_norm.weight", "input_layernorm.weight", n_embd, 1.0f32, 0.1f32, sl + 1),
+            ("ffn_norm.weight", "post_attention_layernorm.weight", n_embd, 1.0, 0.1, sl + 2),
+            ("attn_q_norm.weight", "self_attn.q_norm.weight", hd, 1.0, 0.1, sl + 3),
+            ("attn_k_norm.weight", "self_attn.k_norm.weight", hd, 1.0, 0.1, sl + 4),
+        ] {
+            let (bf, uf, _) = sample_bf16_vec(dim, sd, base, amp);
+            df_gg_tensors.push((format!("{gp}.{g_nm}"), vec![dim as u64], 0, f32_slice_to_bytes(&uf)));
+            df_hf_tensors.push(HfRawTensor { name: format!("{hp}.{h_nm}"), dtype: "BF16", shape: vec![dim], data: bf });
+        }
+        for (g_cb, g_cp, h_c, sd) in [
+            ("attn_conv_base", "attn_conv_proj.weight", "attention_conv", sl + 5),
+            ("ffn_conv_base", "ffn_conv_proj.weight", "mlp_conv", sl + 7),
+        ] {
+            let (cb_bf, cb_f, _) = sample_bf16_vec(n_embd * 4, sd, 0.25, 0.1);
+            let cp_bf = bf16_bytes(n_embd * dyn_dim, sd + 1, 0.05);
+            df_gg_tensors.push((format!("{gp}.{g_cb}"), vec![n_embd as u64, 2, 2], 0, f32_slice_to_bytes(&cb_f)));
+            df_gg_tensors.push((format!("{gp}.{g_cp}"), vec![n_embd as u64, dyn_dim as u64], 30, cp_bf.clone()));
+            df_hf_tensors.push(HfRawTensor { name: format!("{hp}.{h_c}.base_kernel"), dtype: "BF16", shape: vec![2, 2, n_embd], data: cb_bf });
+            df_hf_tensors.push(HfRawTensor { name: format!("{hp}.{h_c}.kernel_projection.weight"), dtype: "BF16", shape: vec![dyn_dim, n_embd], data: cp_bf });
+        }
+        // Drafter `q_proj` and `k_proj` are UNPERMUTED (`None`)!
+        let asc = 1.7e-4f32;
+        let fsc = 2.0e-4f32;
+        push_paired_nvfp4(&mut df_gg_tensors, &mut df_hf_tensors, &format!("{gp}.attn_q"), &format!("{hp}.self_attn.q_proj"), q_dim, n_embd, asc, None, true, sl + 10);
+        push_paired_nvfp4(&mut df_gg_tensors, &mut df_hf_tensors, &format!("{gp}.attn_k"), &format!("{hp}.self_attn.k_proj"), df_kv_dim, n_embd, asc, None, true, sl + 11);
+        push_paired_nvfp4(&mut df_gg_tensors, &mut df_hf_tensors, &format!("{gp}.attn_v"), &format!("{hp}.self_attn.v_proj"), df_kv_dim, n_embd, asc, None, true, sl + 12);
+        push_paired_nvfp4(&mut df_gg_tensors, &mut df_hf_tensors, &format!("{gp}.attn_output"), &format!("{hp}.self_attn.o_proj"), n_embd, q_dim, asc, None, true, sl + 13);
+        push_paired_nvfp4(&mut df_gg_tensors, &mut df_hf_tensors, &format!("{gp}.ffn_gate"), &format!("{hp}.mlp.gate_proj"), n_ff, n_embd, fsc, None, true, sl + 14);
+        push_paired_nvfp4(&mut df_gg_tensors, &mut df_hf_tensors, &format!("{gp}.ffn_up"), &format!("{hp}.mlp.up_proj"), n_ff, n_embd, fsc, None, true, sl + 15);
+        push_paired_nvfp4(&mut df_gg_tensors, &mut df_hf_tensors, &format!("{gp}.ffn_down"), &format!("{hp}.mlp.down_proj"), n_embd, n_ff, fsc, None, true, sl + 16);
+    }
+
+    {
+        let mut kv = Vec::new();
+        let mut nkv = 0u64;
+        put_kv_u32(&mut kv, "general.alignment", 32); nkv += 1;
+        put_kv_str(&mut kv, "general.architecture", "dflash"); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.block_count", df_layers as u32); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.context_length", 8192); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.embedding_length", n_embd as u32); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.feed_forward_length", n_ff as u32); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.attention.head_count", n_head as u32); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.attention.head_count_kv", df_nkv as u32); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.attention.key_length", hd as u32); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.attention.value_length", hd as u32); nkv += 1;
+        put_kv_bool(&mut kv, "dflash.attention.causal", false); nkv += 1;
+        put_kv_f32(&mut kv, "dflash.rope.freq_base", 500_000.0); nkv += 1;
+        put_kv_f32(&mut kv, "dflash.attention.layer_norm_rms_epsilon", 1e-5); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.block_size", 16); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.conv_kernel_size", 2); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.conv_group_size", 16); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.selector_rank", rank as u32); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.selector_top_k", 16); nkv += 1;
+        put_kv_u32(&mut kv, "dflash.attention.sliding_window", n_swa as u32); nkv += 1;
+        put_kv_u32_arr(&mut kv, "dflash.target_layers", &[1, 2, 3, 4]); nkv += 1;
+        put_kv_u32(&mut kv, "tokenizer.ggml.mask_token_id", (vocab - 1) as u32); nkv += 1;
+        write_raw_gguf(&ref_df_gguf, &kv, nkv, &df_gg_tensors)?;
+    }
+
+    let df_cfg_json = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
+        "hidden_size": n_embd,
+        "intermediate_size": n_ff,
+        "num_hidden_layers": df_layers,
+        "num_attention_heads": n_head,
+        "num_key_value_heads": df_nkv,
+        "head_dim": hd,
+        "max_position_embeddings": 8192,
+        "sliding_window": n_swa,
+        "vocab_size": vocab,
+        "rms_norm_eps": 1e-5,
+        "is_causal": false,
+        "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" },
+        "dflash_config": {
+            "block_size": 16,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "mask_token_id": vocab - 1,
+            "selector_rank": rank,
+            "selector_top_k": 16,
+            "target_layer_ids": [0, 1, 2, 3]
+        }
+    });
+    std::fs::write(hf_df_dir.join("config.json"), serde_json::to_vec_pretty(&df_cfg_json)?)?;
+    write_safetensors_file(&hf_df_dir.join("model.safetensors"), &df_hf_tensors)?;
+
+    // ---- 3. Verify detection, budget, auto-discovery & bit-identical GPU parity ----
+    assert!(is_glimmer_hf_dir(&hf_tgt_dir));
+    assert!(!is_glimmer_hf_dir(&hf_df_dir));
+    assert!(is_glimmer_dflash2_hf_dir(&hf_df_dir));
+    assert!(!is_glimmer_dflash2_hf_dir(&hf_tgt_dir));
+    assert_eq!(discover_glimmer_drafter_any(&hf_tgt_dir, None).as_deref(), Some(hf_df_dir.as_path()));
+    let budget = glimmer_hf_budget(&hf_tgt_dir, 8192, 1, false, false)?;
+    assert_eq!(budget.n_blocks, n_layer);
+    assert_eq!(budget.n_swa, 3);
+    assert_eq!(budget.n_global, 1);
+    assert_eq!(budget.hidden, n_embd);
+    assert!(budget.weights_bytes > 0 && budget.kv_bytes > 0);
+
+    let g_ref = Gguf::open(&ref_tgt_gguf)?;
+    sidecar::build(&g_ref, &ref_tgt_qsc, 4096)?;
+    let sc_ref = Sidecar::open(&ref_tgt_qsc)?;
+    let dg_ref = Gguf::open(&ref_df_gguf)?;
+    sidecar::build(&dg_ref, &ref_df_qsc, 4096)?;
+    let dsc_ref = Sidecar::open(&ref_df_qsc)?;
+
+    let (g_hf, sc_hf) = open_or_build_glimmer_hf_cache(&hf_tgt_dir, false)?;
+    let (dg_hf, dsc_hf) = open_or_build_dflash2_hf_cache(&hf_df_dir, false)?;
+    assert_eq!(
+        g_hf.meta.get_str_array("tokenizer.ggml.tokens").as_deref(),
+        Some(tok_strs.as_slice()),
+        "expected tokenizer.ggml.tokens embedded in HF cache GGUF"
+    );
+
+    let prompt: Vec<u32> = (0..24u32).map(|i| (i * 11 + 5) % 450).collect();
+    let sample_cfg = CudaSampleCfg {
+        temp: 0.6,
+        top_k: 20,
+        top_p: 0.95,
+        min_p: 0.0,
+    };
+
+    for tree_env in ["0", "16"] {
+        // SAFETY: GPU test runs single-threaded (`--test-threads=1`).
+        unsafe { std::env::set_var("LUNATIC_GLIMMER_TREE", tree_env) };
+        let _g_tree = EnvVarGuard("LUNATIC_GLIMMER_TREE");
+
+        let mut eng_ref = GlimmerCuda::open_default(&g_ref, &sc_ref, 256, 64, true, Some((&dg_ref, &dsc_ref)), 15, Some(0))?;
+        let mut eng_hf = GlimmerCuda::open_default(&g_hf, &sc_hf, 256, 64, true, Some((&dg_hf, &dsc_hf)), 15, Some(0))?;
+
+        let (pf_ref, _) = eng_ref.eval_logits(&prompt)?;
+        let (pf_hf, _) = eng_hf.eval_logits(&prompt)?;
+        let max_abs = pf_ref
+            .iter()
+            .zip(&pf_hf)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(max_abs, 0.0, "HF vs GGUF prefill logits not bit-identical: max_abs={max_abs}");
+
+        eng_ref.reset()?;
+        eng_hf.reset()?;
+        let (greedy_ref, st_ref) = eng_ref.generate_stream(&prompt, 16, None, &mut |_| true)?;
+        let (greedy_hf, st_hf) = eng_hf.generate_stream(&prompt, 16, None, &mut |_| true)?;
+        assert_eq!(greedy_hf, greedy_ref, "HF vs GGUF greedy DFlash-2 tokens diverged (TREE={tree_env})");
+        assert_eq!(st_hf.accepted, st_ref.accepted, "HF vs GGUF DFlash-2 accepted count diverged (TREE={tree_env})");
+
+        eng_ref.reset()?;
+        eng_hf.reset()?;
+        let (samp_ref, _) = eng_ref.generate_stream(&prompt, 16, Some((&sample_cfg, 77_777)), &mut |_| true)?;
+        let (samp_hf, _) = eng_hf.generate_stream(&prompt, 16, Some((&sample_cfg, 77_777)), &mut |_| true)?;
+        assert_eq!(samp_hf, samp_ref, "HF vs GGUF T=0.6 DFlash-2 tokens diverged (TREE={tree_env})");
+    }
+
+    // ---- 4. Read-only (`0o555`) HF directories fall back cleanly to `LUNATIC_QSC_CACHE_DIR` ----
+    {
+        let ro_tgt = tmp.path().join("ro_glimmer_hf");
+        let ro_df = tmp.path().join("ro_dflash2_hf");
+        let fallback_cache = tmp.path().join("qsc_fallback");
+        std::fs::create_dir_all(&ro_tgt)?;
+        std::fs::create_dir_all(&ro_df)?;
+        std::fs::copy(hf_tgt_dir.join("config.json"), ro_tgt.join("config.json"))?;
+        std::fs::copy(hf_tgt_dir.join("model.safetensors"), ro_tgt.join("model.safetensors"))?;
+        std::fs::copy(hf_df_dir.join("config.json"), ro_df.join("config.json"))?;
+        std::fs::copy(hf_df_dir.join("model.safetensors"), ro_df.join("model.safetensors"))?;
+
+        let orig_tgt_perm = std::fs::metadata(&ro_tgt)?.permissions();
+        let orig_df_perm = std::fs::metadata(&ro_df)?.permissions();
+        let mut ro_perm = orig_tgt_perm.clone();
+        ro_perm.set_mode(0o555);
+        std::fs::set_permissions(&ro_tgt, ro_perm.clone())?;
+        std::fs::set_permissions(&ro_df, ro_perm)?;
+
+        // SAFETY: GPU test runs single-threaded (`--test-threads=1`).
+        unsafe { std::env::set_var("LUNATIC_QSC_CACHE_DIR", &fallback_cache) };
+        let _g_cache = EnvVarGuard("LUNATIC_QSC_CACHE_DIR");
+
+        let res_tgt = open_or_build_glimmer_hf_cache(&ro_tgt, false);
+        let res_df = open_or_build_dflash2_hf_cache(&ro_df, false);
+
+        std::fs::set_permissions(&ro_tgt, orig_tgt_perm)?;
+        std::fs::set_permissions(&ro_df, orig_df_perm)?;
+
+        let (g_ro, _) = res_tgt?;
+        let (dg_ro, _) = res_df?;
+        assert!(g_ro.path.starts_with(&fallback_cache));
+        assert!(dg_ro.path.starts_with(&fallback_cache));
+    }
+
+    // ---- 5. Non-positive or `NaN` `weight_scale_2` must return `Err` ----
+    for bad_scale in [0.0f32, -1.0f32, f32::NAN] {
+        let bad_dir = tmp.path().join(format!("bad_scale_{}", bad_scale.to_bits()));
+        std::fs::create_dir_all(&bad_dir)?;
+        std::fs::copy(hf_tgt_dir.join("config.json"), bad_dir.join("config.json"))?;
+        let mut bad_tensors: Vec<HfRawTensor> = hf_tensors
+            .iter()
+            .map(|t| HfRawTensor {
+                name: t.name.clone(),
+                dtype: t.dtype,
+                shape: t.shape.clone(),
+                data: if t.name == "lm_head.weight_scale_2" {
+                    bad_scale.to_le_bytes().to_vec()
+                } else {
+                    t.data.clone()
+                },
+            })
+            .collect();
+        // Touch first element slightly so cache path/content is distinct
+        let _ = &mut bad_tensors;
+        write_safetensors_file(&bad_dir.join("model.safetensors"), &bad_tensors)?;
+        let err = open_or_build_glimmer_hf_cache(&bad_dir, false);
+        assert!(err.is_err(), "expected Err for invalid weight_scale_2={bad_scale}");
+    }
+
+    // ---- 6. `CudaEngine::open_auto` routes Glimmer HF directories + unquantized BF16 (`Q8_0` vs `--bf16` + tied head) ----
+    {
+        let mut auto_eng = cuda::CudaEngine::open_auto(
+            &hf_tgt_dir,
+            None,
+            256,
+            64,
+            cuda::CudaOpts::fast(true),
+            1,
+            1,
+            Some("0"),
+        )?;
+        assert!(auto_eng.is_glimmer());
+        assert!(auto_eng.has_dflash());
+        let (auto_log, _) = auto_eng.eval_logits(&prompt)?;
+        assert_eq!(auto_log.len(), vocab);
+
+        let bf_dir = tmp.path().join("hf_bf16_tied");
+        std::fs::create_dir_all(&bf_dir)?;
+        let mut bf_cfg = tgt_cfg_json.clone();
+        bf_cfg["text_config"]["tie_word_embeddings"] = serde_json::Value::Bool(true);
+        bf_cfg["text_config"]["num_hidden_layers"] = serde_json::Value::from(1u64);
+        bf_cfg["text_config"]["layer_types"] = serde_json::json!(["full_attention"]);
+        std::fs::write(bf_dir.join("config.json"), serde_json::to_vec(&bf_cfg)?)?;
+        let bf_st = vec![
+            HfRawTensor { name: "model.embed_tokens.weight".into(), dtype: "BF16", shape: vec![vocab, n_embd], data: bf16_bytes(vocab * n_embd, 11, 0.05) },
+            HfRawTensor { name: "model.norm.weight".into(), dtype: "BF16", shape: vec![n_embd], data: bf16_bytes(n_embd, 12, 0.05) },
+            HfRawTensor { name: "model.layers.0.input_layernorm.weight".into(), dtype: "BF16", shape: vec![n_embd], data: bf16_bytes(n_embd, 13, 0.05) },
+            HfRawTensor { name: "model.layers.0.post_attention_layernorm.weight".into(), dtype: "BF16", shape: vec![n_embd], data: bf16_bytes(n_embd, 14, 0.05) },
+            HfRawTensor { name: "model.layers.0.pre_feedforward_layernorm.weight".into(), dtype: "BF16", shape: vec![n_embd], data: bf16_bytes(n_embd, 15, 0.05) },
+            HfRawTensor { name: "model.layers.0.post_feedforward_layernorm.weight".into(), dtype: "BF16", shape: vec![n_embd], data: bf16_bytes(n_embd, 16, 0.05) },
+            HfRawTensor { name: "model.layers.0.self_attn.q_proj.weight".into(), dtype: "BF16", shape: vec![q_dim, n_embd], data: bf16_bytes(q_dim * n_embd, 17, 0.05) },
+            HfRawTensor { name: "model.layers.0.self_attn.k_proj.weight".into(), dtype: "BF16", shape: vec![kv_dim, n_embd], data: bf16_bytes(kv_dim * n_embd, 18, 0.05) },
+            HfRawTensor { name: "model.layers.0.self_attn.v_proj.weight".into(), dtype: "BF16", shape: vec![kv_dim, n_embd], data: bf16_bytes(kv_dim * n_embd, 19, 0.05) },
+            HfRawTensor { name: "model.layers.0.self_attn.gate_proj.weight".into(), dtype: "BF16", shape: vec![q_dim, n_embd], data: bf16_bytes(q_dim * n_embd, 20, 0.05) },
+            HfRawTensor { name: "model.layers.0.self_attn.o_proj.weight".into(), dtype: "BF16", shape: vec![n_embd, q_dim], data: bf16_bytes(n_embd * q_dim, 21, 0.05) },
+            HfRawTensor { name: "model.layers.0.mlp.gate_proj.weight".into(), dtype: "BF16", shape: vec![n_ff, n_embd], data: bf16_bytes(n_ff * n_embd, 22, 0.05) },
+            HfRawTensor { name: "model.layers.0.mlp.up_proj.weight".into(), dtype: "BF16", shape: vec![n_ff, n_embd], data: bf16_bytes(n_ff * n_embd, 23, 0.05) },
+            HfRawTensor { name: "model.layers.0.mlp.down_proj.weight".into(), dtype: "BF16", shape: vec![n_embd, n_ff], data: bf16_bytes(n_embd * n_ff, 24, 0.05) },
+        ];
+        write_safetensors_file(&bf_dir.join("model.safetensors"), &bf_st)?;
+
+        let (_, sc_q8) = open_or_build_glimmer_hf_cache(&bf_dir, false)?;
+        let (_, sc_bf) = open_or_build_glimmer_hf_cache(&bf_dir, true)?;
+        assert_eq!(sc_q8.tensor("output.weight").unwrap().canonical, Canonical::Q8);
+        assert_eq!(sc_bf.tensor("output.weight").unwrap().canonical, Canonical::Bf16);
+    }
+
+    Ok(())
+}
+

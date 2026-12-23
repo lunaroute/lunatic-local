@@ -1349,6 +1349,14 @@ impl GlimmerCuda {
         self.ctx_cap
     }
 
+    pub fn chunk_size(&self) -> usize {
+        self.chunk
+    }
+
+    pub fn tp_size(&self) -> usize {
+        if self.rank1.is_some() { 2 } else { 1 }
+    }
+
     pub fn kv_q8(&self) -> bool {
         self.glob_kv_q8
     }

@@ -189,7 +189,7 @@ pub fn discover_glimmer_dflash2(model_path: &Path, explicit_draft: Option<&Path>
                     && p.extension().and_then(|s| s.to_str()) == Some("gguf")
                     && p.file_name()
                         .and_then(|s| s.to_str())
-                        .is_some_and(|n| n.to_ascii_lowercase().contains("dflash"))
+                        .is_some_and(|n| !n.starts_with(".lunatic-") && n.to_ascii_lowercase().contains("dflash"))
             })
             .collect();
         cands.sort();

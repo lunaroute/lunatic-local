@@ -582,6 +582,76 @@ pub fn glimmer_cuda_q4k(g: &Gguf, tp: u32) -> Result<bool> {
     }
 }
 
+/// Header-only per-card GPU memory budget for an HF Muse Glimmer checkpoint directory (`MuseGlimmerForConditionalGeneration`).
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn report_glimmer_hf(
+    dir: &std::path::Path,
+    ctx: u32,
+    slots: u32,
+    tp: u32,
+    kv_q8_override: bool,
+    bf16: bool,
+    no_draft: bool,
+    explicit_draft: Option<&std::path::Path>,
+    limit_gib: f64,
+) -> Result<(cuda::glimmer_hf::GlimmerHfBudget, Budget, Option<(std::path::PathBuf, f64)>)> {
+    anyhow::ensure!(
+        matches!(tp, 1 | 2),
+        "HF Muse Glimmer CUDA supports TP=1 or TP=2 (got TP={tp})"
+    );
+    const GIB: f64 = 1_073_741_824.0;
+    let tp_f = f64::from(tp.max(1));
+    let est_fp16 = cuda::glimmer_hf::glimmer_hf_budget(dir, ctx, slots, false, bf16)?;
+    let weights_gib = (est_fp16.weights_bytes as f64) / GIB / tp_f;
+    let fp16_kv_gib = (est_fp16.kv_bytes as f64) / GIB / tp_f;
+    let force_f16 = std::env::var("LUNATIC_GLIMMER_KV_F16")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let auto_fp16_fits = limit_gib >= 30.0 && limit_gib >= weights_gib + fp16_kv_gib + 6.0;
+    let use_q8 = kv_q8_override || est_fp16.kv_q8 || !(force_f16 || auto_fp16_fits);
+    let est = if use_q8 != est_fp16.kv_q8 {
+        cuda::glimmer_hf::glimmer_hf_budget(dir, ctx, slots, use_q8, bf16)?
+    } else {
+        est_fp16
+    };
+    let kv_gib = (est.kv_bytes as f64) / GIB / tp_f;
+    let fixed_gib = (est.fixed_bytes as f64) / GIB;
+
+    let drafter_info = if !no_draft && tp == 1 {
+        cuda::glimmer_hf::discover_glimmer_drafter_any(dir, explicit_draft).map(|dp| {
+            let raw_bytes: u64 = if dp.is_dir() {
+                std::fs::read_dir(&dp)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                    .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                    .sum()
+            } else {
+                dp.metadata().map(|m| m.len()).unwrap_or(0)
+            };
+            let df_gib = (raw_bytes.saturating_add(136 << 20) as f64) / GIB;
+            (dp, df_gib)
+        })
+    } else {
+        None
+    };
+    let draft_gib = drafter_info.as_ref().map_or(0.0, |(_, g)| *g);
+    let total_gib = weights_gib + kv_gib + draft_gib + fixed_gib;
+    let budget = Budget {
+        weights_gib: weights_gib + draft_gib,
+        kv_gib,
+        state_gib: 0.0,
+        fixed_gib,
+        total_gib,
+        limit_gib,
+        warn: total_gib > limit_gib * MARGIN,
+    };
+    Ok((est, budget, drafter_info))
+}
+
 #[cfg(test)]
 fn write_synth_budget_gguf(
     path: &std::path::Path,

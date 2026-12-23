@@ -3,6 +3,7 @@
 //! (`Inkling-2-Mini`, `Qwen4-35B-A3B`).
 
 use crate::flint::FlintCuda;
+use crate::glimmer::GlimmerCuda;
 use crate::glimmer_q4k::{GlimmerQ4kCuda, TpNGlimmer};
 use crate::qwen35::Qwen35Cuda;
 use crate::qwen4::{PleModePref, Qwen4Cuda, Qwen4PpBundle, TpDraftSync};
@@ -1848,6 +1849,7 @@ pub enum CudaEngine {
     Qwen4Pp(Box<PpTpQwen4>),
     FlintTp1(Box<FlintCuda>),
     FlintTp2(Box<Tp2Flint>),
+    Glimmer(Box<GlimmerCuda>),
     GlimmerTp1(Box<GlimmerQ4kCuda>),
     GlimmerTpN(Box<TpNGlimmer>),
     Qwen35Tp1 { runner: Box<Qwen35Cuda>, n_draft: usize },
@@ -1877,6 +1879,21 @@ impl CudaEngine {
             resolve_tp_devices(tp_size, devices_spec)?
         };
         if model_path.is_dir() {
+            if crate::glimmer_hf::is_glimmer_hf_dir(model_path) {
+                let bf16 = !opts.fp8_dense_in || std::env::var("LUNATIC_HF_BF16").ok().as_deref() == Some("1");
+                let n_draft = if opts.load_mtp { 15 } else { 0 };
+                return Self::open_glimmer_hf(
+                    model_path,
+                    draft_path,
+                    ctx_len,
+                    chunk,
+                    !opts.kv_fp8,
+                    bf16,
+                    n_draft,
+                    tp_size,
+                    devices_spec,
+                );
+            }
             if crate::qwen35_hf::is_qwen35_hf_dir(model_path) {
                 let n_draft = if opts.load_mtp { 1 } else { 0 };
                 let vram0 = devs.iter().filter_map(|d| d.total_mem().ok()).min().unwrap_or(0);
@@ -2296,6 +2313,51 @@ impl CudaEngine {
         Self::open_qwen35_from_loaded(&g, &sc, ctx_len, chunk, n_draft, tp_size, devices_spec)
     }
 
+    /// Open a Muse Glimmer HF safetensors directory (`MuseGlimmerForConditionalGeneration`)
+    /// through its `.lunatic-glimmer-v1[-bf16].{gguf,qsc}` cache (with optional GGUF or HF `DFlash-2` drafter).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_glimmer_hf(
+        dir: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        kv_bf16: bool,
+        bf16: bool,
+        n_draft: usize,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let (g, sc) = crate::glimmer_hf::open_or_build_glimmer_hf_cache(dir, bf16)?;
+        let df_loaded = if n_draft > 0 {
+            if let Some(df_p) = crate::glimmer_hf::discover_glimmer_drafter_any(dir, draft_path) {
+                match crate::glimmer_hf::open_glimmer_drafter_any(&df_p, bf16) {
+                    Ok(pair) => Some(pair),
+                    Err(e) if draft_path.is_some() => return Err(e),
+                    Err(e) => {
+                        eprintln!("lunatic-local CUDA: skipping Glimmer DFlash-2 {}: {e:#}", df_p.display());
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let runner = GlimmerCuda::open_with_tp(
+            &g,
+            &sc,
+            ctx_len,
+            chunk,
+            kv_bf16,
+            df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+            n_draft,
+            tp_size,
+            devices_spec,
+        )?;
+        Ok(Self::Glimmer(Box::new(runner)))
+    }
+
     /// Open a HuggingFace Qwen 3.5 / 3.6 / 3.8 (`qwen3_5` / `qwen3_5_moe`) safetensors directory
     /// through its `.lunatic-qwen35-v1[-bf16].{gguf,qsc}` cache.
     #[allow(clippy::too_many_arguments)]
@@ -2361,13 +2423,14 @@ impl CudaEngine {
     }
 
     pub fn is_glimmer(&self) -> bool {
-        matches!(self, Self::GlimmerTp1(_) | Self::GlimmerTpN(_))
+        matches!(self, Self::Glimmer(_) | Self::GlimmerTp1(_) | Self::GlimmerTpN(_))
     }
 
     pub fn tp_size(&self) -> usize {
         match self {
             Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. }
             | Self::GlimmerTp1(_) => 1,
+            Self::Glimmer(r) => r.tp_size(),
             Self::InklingTp2(_) | Self::Qwen4Tp2(_) | Self::FlintTp2(_) | Self::Qwen35Tp2(_) => 2,
             Self::GlimmerTpN(g) => g.tp,
             Self::Qwen4Pp(pp) => pp.tp_size,
@@ -2385,6 +2448,7 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. }
             | Self::GlimmerTp1(_) => None,
+            Self::Glimmer(r) => (r.tp_size() > 1).then_some(TpTransportMode::HostMappedPush),
             Self::GlimmerTpN(_) => Some(TpTransportMode::HostMappedPush),
             Self::InklingTp2(tp) => Some(tp.comm.mode),
             Self::Qwen4Tp2(tp) => Some(tp.comm.mode),
@@ -2409,6 +2473,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
             Self::Qwen35Tp1 { runner, .. } => format!("TP=1 ({})", runner.device_name()),
             Self::Qwen35Tp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
+            Self::Glimmer(r) => format!("TP={} ({})", r.tp_size(), r.device_name()),
             Self::GlimmerTp1(r) => format!("TP=1 ({})", r.rank.device_name()),
             Self::GlimmerTpN(g) => g.device_summary(),
         }
@@ -2490,6 +2555,7 @@ impl CudaEngine {
                 if tp.rank0.has_mtp && tp.n_draft > 0 { format!("mtp n_draft={}", tp.n_draft) } else { "plain m=1".into() },
                 if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
             ),
+            Self::Glimmer(r) => r.backend_summary(),
             Self::GlimmerTp1(r) => format!(
                 "cuda {}, muse-glimmer q4_k {}",
                 self.device_summary(),
@@ -2523,6 +2589,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.sm,
             Self::Qwen35Tp1 { runner, .. } => runner.sm,
             Self::Qwen35Tp2(tp) => tp.rank0.sm,
+            Self::Glimmer(r) => r.sm,
             Self::GlimmerTp1(r) => r.rank.sm,
             Self::GlimmerTpN(g) => g.rank0.sm,
         }
@@ -2538,6 +2605,7 @@ impl CudaEngine {
             Self::FlintTp1(_) | Self::FlintTp2(_) => CudaOpts::fast(false),
             Self::Qwen35Tp1 { runner, .. } => CudaOpts::fast(runner.has_mtp),
             Self::Qwen35Tp2(tp) => CudaOpts::fast(tp.rank0.has_mtp),
+            Self::Glimmer(r) => CudaOpts::fast(r.has_draft()),
             Self::GlimmerTp1(r) => CudaOpts::fast(r.has_dflash()),
             Self::GlimmerTpN(g) => CudaOpts::fast(g.has_dflash()),
         }
@@ -2554,6 +2622,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.chunk,
             Self::Qwen35Tp1 { runner, .. } => runner.chunk,
             Self::Qwen35Tp2(tp) => tp.rank0.chunk,
+            Self::Glimmer(r) => r.chunk_size(),
             Self::GlimmerTp1(r) => r.rank.chunk,
             Self::GlimmerTpN(g) => g.rank0.chunk,
         }
@@ -2570,6 +2639,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.pos(),
             Self::Qwen35Tp1 { runner, .. } => runner.pos(),
             Self::Qwen35Tp2(tp) => tp.rank0.pos(),
+            Self::Glimmer(r) => r.pos(),
             Self::GlimmerTp1(r) => r.pos(),
             Self::GlimmerTpN(g) => g.pos(),
         }
@@ -2611,6 +2681,7 @@ impl CudaEngine {
             Self::Qwen35Tp1 { runner, .. } => runner.has_dflash(),
             Self::Qwen4Tp1 { runner, .. } => runner.has_dflash(),
             Self::Qwen4Tp2(tp) => tp.rank0.has_dflash(),
+            Self::Glimmer(r) => r.has_draft(),
             Self::GlimmerTp1(r) => r.has_dflash(),
             Self::GlimmerTpN(g) => g.has_dflash(),
             _ => false,
@@ -2634,6 +2705,7 @@ impl CudaEngine {
             Self::FlintTp1(_) | Self::FlintTp2(_) => false,
             Self::Qwen35Tp1 { runner, n_draft } => runner.has_mtp && *n_draft > 0,
             Self::Qwen35Tp2(tp) => tp.rank0.has_mtp && tp.n_draft > 0,
+            Self::Glimmer(r) => r.has_draft(),
             Self::GlimmerTp1(r) => r.has_dflash(),
             Self::GlimmerTpN(g) => g.has_dflash(),
         }
@@ -2650,6 +2722,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.kv_q8,
             Self::Qwen35Tp1 { runner, .. } => runner.kv_q8,
             Self::Qwen35Tp2(tp) => tp.rank0.kv_q8,
+            Self::Glimmer(r) => r.kv_q8(),
             Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => false,
         }
     }
@@ -2673,6 +2746,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.ctx_cap,
             Self::Qwen35Tp1 { runner, .. } => runner.ctx_cap,
             Self::Qwen35Tp2(tp) => tp.rank0.ctx_cap,
+            Self::Glimmer(r) => r.ctx_cap(),
             Self::GlimmerTp1(r) => r.rank.ctx_cap,
             Self::GlimmerTpN(g) => g.rank0.ctx_cap,
         }
@@ -2758,6 +2832,7 @@ impl CudaEngine {
                 };
                 Ok(vec![v0, v1])
             }
+            Self::Glimmer(r) => Ok(vec![r.vram_used_bytes()]),
             Self::GlimmerTp1(r) => Ok(vec![r.rank.vram_used_bytes()]),
             Self::GlimmerTpN(g) => g.vram_used_per_rank(),
         }
@@ -2799,6 +2874,7 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r0.and(r1)
             }
+            Self::Glimmer(r) => r.reset(),
             Self::GlimmerTp1(r) => r.reset(),
             Self::GlimmerTpN(g) => g.reset(),
         }
@@ -2836,7 +2912,7 @@ impl CudaEngine {
                 let _ = tp.wait_ok();
             }
             // Glimmer engines carry no prefix-cache hints.
-            Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {}
+            Self::Glimmer(_) | Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {}
         }
     }
 
@@ -2861,7 +2937,7 @@ impl CudaEngine {
             Self::Qwen35Tp2(tp) => {
                 tp.rank0.reusable_prefix_len(prompt, tp.rank0.has_mtp && tp.n_draft > 0)
             }
-            Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => 0,
+            Self::Glimmer(_) | Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => 0,
         }
     }
 
@@ -2942,6 +3018,7 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::Glimmer(r) => r.prime_prefix_with_policy(prefix, ephemeral),
             Self::GlimmerTp1(r) => r.prime_prefix(prefix),
             Self::GlimmerTpN(g) => g.prime_prefix(prefix),
         }
@@ -2993,6 +3070,7 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::Glimmer(r) => r.restore_prefix_or_reset(prompt),
             Self::GlimmerTp1(r) => r.restore_prefix_or_reset(prompt),
             Self::GlimmerTpN(g) => g.restore_prefix_or_reset(prompt),
         }
@@ -3051,6 +3129,7 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::Glimmer(r) => r.prefill(ids),
             Self::GlimmerTp1(r) => r.prefill(ids, capture_taps),
             Self::GlimmerTpN(g) => g.prefill(ids, capture_taps),
         }
@@ -3104,6 +3183,7 @@ impl CudaEngine {
                 l0.extend_from_slice(&l1);
                 Ok((arg, l0))
             }
+            Self::Glimmer(r) => r.step_logits(tok, pos),
             Self::GlimmerTp1(r) => r.step_logits(tok, pos),
             Self::GlimmerTpN(g) => g.step_logits(tok, pos),
         }
@@ -3158,6 +3238,7 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::Glimmer(r) => r.step_m1(tok, pos),
             Self::GlimmerTp1(r) => r.step_m1(tok, pos),
             Self::GlimmerTpN(g) => g.step_m1(tok, pos),
         }
@@ -3211,6 +3292,7 @@ impl CudaEngine {
                 l0.extend_from_slice(&l1);
                 Ok((l0, hit))
             }
+            Self::Glimmer(r) => r.eval_logits(ids),
             Self::GlimmerTp1(r) => r.eval_logits(ids),
             Self::GlimmerTpN(g) => g.eval_logits(ids),
         }
@@ -3260,7 +3342,7 @@ impl CudaEngine {
             Self::FlintTp1(_) | Self::FlintTp2(_) => {
                 bail!("multimodal vision input is not supported by Flint")
             }
-            Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {
+            Self::Glimmer(_) | Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {
                 bail!("multimodal vision input is not supported by Glimmer")
             }
         }
@@ -3469,7 +3551,7 @@ impl CudaEngine {
             Self::FlintTp1(_) | Self::FlintTp2(_) => {
                 bail!("multimodal vision input is not supported by Flint")
             }
-            Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {
+            Self::Glimmer(_) | Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {
                 bail!("multimodal vision input is not supported by Glimmer")
             }
         }
@@ -3487,7 +3569,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.last_prefix_report().clone(),
             Self::Qwen35Tp1 { runner, .. } => runner.last_prefix_report().clone(),
             Self::Qwen35Tp2(tp) => tp.rank0.last_prefix_report().clone(),
-            Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => prefix_cache::PrefixReport::default(),
+            Self::Glimmer(_) | Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => prefix_cache::PrefixReport::default(),
         }
     }
 
@@ -3503,6 +3585,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.last_prefix_hit,
             Self::Qwen35Tp1 { runner, .. } => runner.last_prefix_hit,
             Self::Qwen35Tp2(tp) => tp.rank0.last_prefix_hit,
+            Self::Glimmer(r) => r.last_prefix_hit(),
             Self::GlimmerTp1(r) => r.last_prefix_hit,
             Self::GlimmerTpN(g) => g.last_prefix_hit,
         }
@@ -3519,6 +3602,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.full_cfg.n_embd as usize,
             Self::Qwen35Tp1 { runner, .. } => runner.full_cfg.n_embd as usize,
             Self::Qwen35Tp2(tp) => tp.rank0.full_cfg.n_embd as usize,
+            Self::Glimmer(r) => r.cfg.n_embd as usize,
             Self::GlimmerTp1(r) => r.cfg.n_embd as usize,
             Self::GlimmerTpN(g) => g.cfg.n_embd as usize,
         }
@@ -3548,6 +3632,7 @@ impl CudaEngine {
             Self::FlintTp2(tp) => tp.rank0.full_cfg.max_ctx as usize,
             Self::Qwen35Tp1 { runner, .. } => runner.full_cfg.max_ctx as usize,
             Self::Qwen35Tp2(tp) => tp.rank0.full_cfg.max_ctx as usize,
+            Self::Glimmer(r) => r.cfg.max_ctx as usize,
             Self::GlimmerTp1(r) => r.cfg.max_ctx as usize,
             Self::GlimmerTpN(g) => g.cfg.max_ctx as usize,
         }
@@ -3575,6 +3660,9 @@ impl CudaEngine {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
         match self {
+            Self::Glimmer(r) => {
+                r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
+            }
             Self::InklingTp1(_) | Self::InklingTp2(_) => {
                 self.reset()?;
                 self.generate_stream(ids, max_new, sample, sink)
@@ -3957,6 +4045,7 @@ impl CudaEngine {
                     Ok((out, r0?))
                 }
             }
+            Self::Glimmer(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::GlimmerTp1(r) => {
                 let mut out = Vec::with_capacity(max_new.min(256));
                 let stats = r.generate_stream(ids, max_new, sample, &mut |t| {

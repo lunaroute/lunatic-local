@@ -234,7 +234,7 @@ impl Tokenizer {
             // Missing/unrecognized `tokenizer.ggml.pre`: fall back to the architecture instead
             // of silently selecting the Qwen3.5 pre-tokenizer for Inkling/Flint weights.
             _ => match arch {
-                "inkling2_loop" | "inkling2" => (PRE_GPT4O, true),
+                "inkling2_loop" | "inkling2" | "muse-glimmer" => (PRE_GPT4O, true),
                 "flint" => (PRE_FLINT, false),
                 _ => (PRE_QWEN35, is_qwen4),
             },
@@ -598,8 +598,21 @@ impl Tokenizer {
                 .and_then(|t| t.get("model_type"))
                 .and_then(|v| v.as_str())
                 .is_some_and(is_qwen35_model_type);
+        let is_glimmer = matches!(model_type, "muse_glimmer" | "muse_glimmer_text")
+            || cfg_val
+                .as_ref()
+                .and_then(|c| c.get("text_config"))
+                .and_then(|t| t.get("model_type"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| matches!(s, "muse_glimmer" | "muse_glimmer_text"))
+            || cfg_val
+                .as_ref()
+                .and_then(|c| c.get("architectures"))
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("MuseGlimmerForConditionalGeneration")));
         let is_inkling = model_type.starts_with("inkling2") || special_id_of.contains_key("<|end_message|>");
         let is_qwen4 = !is_inkling
+            && !is_glimmer
             && (model_type.starts_with("qwen4")
                 || tok_class == "Qwen4Tokenizer"
                 || cfg_val
@@ -640,6 +653,13 @@ impl Tokenizer {
                 .or_else(|| id_of.get("<|content_model_end_sampling|>"))
                 .copied()
                 .unwrap_or(200_006);
+            (PRE_GPT4O, true, None, cfg_eos.unwrap_or(fallback_eos))
+        } else if is_glimmer {
+            let fallback_eos = special_id_of
+                .get("<|end_of_text|>")
+                .or_else(|| id_of.get("<|end_of_text|>"))
+                .copied()
+                .unwrap_or(200_001);
             (PRE_GPT4O, true, None, cfg_eos.unwrap_or(fallback_eos))
         } else if is_qwen4 {
             let im_end = special_id_of
@@ -693,7 +713,7 @@ impl Tokenizer {
             is_qwen4,
             is_qwen35,
             is_tekken: false,
-            is_gpt4o_pre: is_inkling,
+            is_gpt4o_pre: is_inkling || is_glimmer,
             res,
             ignore_merges,
             normalize_nfc: false,
@@ -2084,5 +2104,51 @@ mod tests {
         let t = build_tok_gguf("qwen35moe", Some("qwen35"), true);
         assert!(t.is_qwen35());
         assert_eq!(t.qwen_tool_call_ids(), Some((256, 257)));
+    }
+
+    #[test]
+    fn glimmer_hf_dir_selects_gpt4o_pretokenizer_and_matches_3digit_splits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "bos_token_id": 260,
+                "eos_token_id": 261
+            }
+        });
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        let mut vocab = serde_json::Map::new();
+        for b in 0u8..=255 {
+            vocab.insert(Tokenizer::byte_encode(&[b]), serde_json::Value::from(b as u64));
+        }
+        vocab.insert(Tokenizer::byte_encode(b"948"), serde_json::Value::from(256u64));
+        vocab.insert(Tokenizer::byte_encode(b"12"), serde_json::Value::from(257u64));
+        vocab.insert(Tokenizer::byte_encode(b"774"), serde_json::Value::from(258u64));
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "model": {
+                "type": "BPE",
+                "ignore_merges": true,
+                "vocab": vocab,
+                "merges": []
+            },
+            "added_tokens": [
+                { "id": 260, "content": "<|begin_of_text|>", "special": true },
+                { "id": 261, "content": "<|end_of_text|>", "special": true },
+                { "id": 262, "content": "<|eot|>", "special": true }
+            ]
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), serde_json::to_vec(&tok_json).unwrap()).unwrap();
+
+        let tok = Tokenizer::from_hf_dir(dir.path()).unwrap();
+        assert!(tok.is_gpt4o_pre, "Muse Glimmer HF dir must select PRE_GPT4O");
+        assert_eq!(tok.bos(), None);
+        assert_eq!(tok.eos(), 261);
+        // `PRE_GPT4O` splits `\p{N}{1,3}`, so `"94812"` resolves directly to `[256 ("948"), 257 ("12")]`
+        // instead of 5 single-digit byte tokens under `PRE_QWEN35` (`\p{N}`).
+        assert_eq!(tok.encode("94812").unwrap(), vec![256, 257]);
     }
 }
