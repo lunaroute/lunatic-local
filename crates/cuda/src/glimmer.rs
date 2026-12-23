@@ -103,8 +103,12 @@ struct GlTpState {
 
 enum GlWorkerCmd {
     Reset(mpsc::SyncSender<Result<()>>),
-    SavePrefix,
+    SavePrefix { ephemeral: bool, min_len: usize },
     RestorePrefix { prompt: Vec<u32>, allow_exact: bool },
+    RewindZero,
+    TruncateKvHist { len: usize },
+    BackupGlobRange { start: usize, end: usize },
+    RestoreGlobRange { start: usize, end: usize, saved_tokens: Vec<u32> },
     Prefill { prompt: Vec<u32>, want_last_logits: bool, df2_win: usize },
     AdvanceM1 { tok: u32, pos: usize, want_logits: bool },
     VerifyTree { toks: Vec<u32>, pos0: usize, parents: [u32; 16] },
@@ -360,6 +364,30 @@ struct DevGlimmerLayer {
     w_ffn_down: QscLinear,
 }
 
+impl DevGlimmerLayer {
+    fn allocated_bytes(&self) -> usize {
+        let qkvg_b = match &self.w_qkvg {
+            DevGlimmerQkvg::Fused(w) => w.device_bytes(),
+            DevGlimmerQkvg::Split { w_q, w_k, w_v, w_gate } => {
+                w_q.device_bytes() + w_k.device_bytes() + w_v.device_bytes() + w_gate.device_bytes()
+            }
+        };
+        let gu_b = match &self.w_ffn_gu {
+            DevGlimmerFfnGu::Fused(w) => w.device_bytes(),
+            DevGlimmerFfnGu::Split { w_gate, w_up } => w_gate.device_bytes() + w_up.device_bytes(),
+        };
+        self.attn_norm.len()
+            + self.post_attn_norm.len()
+            + self.ffn_norm.len()
+            + self.post_ffn_norm.len()
+            + self.qk_norms.len()
+            + qkvg_b
+            + self.w_o.device_bytes()
+            + gu_b
+            + self.w_ffn_down.device_bytes()
+    }
+}
+
 struct GlimmerWeights {
     embed_w: MemBuffer,
     layers: Vec<DevGlimmerLayer>,
@@ -373,14 +401,26 @@ impl GlimmerWeights {
         self.df2_w_output.as_ref().unwrap_or(&self.w_output)
     }
 
+    fn allocated_bytes(&self) -> usize {
+        self.embed_w.len()
+            + self.layers.iter().map(DevGlimmerLayer::allocated_bytes).sum::<usize>()
+            + self.out_norm.len()
+            + self.w_output.device_bytes()
+            + self.df2_w_output.as_ref().map_or(0, QscLinear::device_bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn load(
         ctx: &Context,
+        kernels: &Kernels,
+        stream: &Stream,
         g: &Gguf,
         sc: &Sidecar,
         cfg: &GlimmerConfig,
         target_layers: &[usize],
         local: GlLocal,
-        want_df2_full_w_out: bool,
+        want_df2_unpacked: bool,
+        eff_budget0: Option<usize>,
     ) -> Result<Self> {
         let emb_bf = gguf_2d_bf16(g, "token_embd.weight")?;
         let embed_w = MemBuffer::upload_host_mapped_or_device(ctx, &emb_bf)?;
@@ -532,12 +572,35 @@ impl GlimmerWeights {
         let out_norm = upload_f32s(ctx, &gguf_f32(g, "output_norm.weight")?)?;
         let out_sc = read_opt_scale(g, "output.weight")?;
         let (v_off, v_local) = local.vocab_range(cfg);
-        let w_output = if local.can_shard_vocab(cfg) {
+        let mut w_output = if local.can_shard_vocab(cfg) {
             QscLinear::upload_submatrix(ctx, sc, "output.weight", v_off, v_local, 0, h, out_sc, false)?
         } else {
-            QscLinear::upload_full(ctx, sc, "output.weight", out_sc, true)?
+            QscLinear::upload_full(ctx, sc, "output.weight", out_sc, false)?
         };
-        let df2_w_output = if local.can_shard_vocab(cfg) && want_df2_full_w_out {
+        let loaded_before_screen = embed_w.len()
+            + layers.iter().map(DevGlimmerLayer::allocated_bytes).sum::<usize>()
+            + out_norm.len()
+            + w_output.device_bytes();
+        let mut eff_free = eff_budget0.map_or_else(
+            || ctx.mem_info().map(|(f, _)| f).unwrap_or(0),
+            |b0| b0.saturating_sub(loaded_before_screen),
+        );
+        if local.n == 1 {
+            if !w_output.enable_q6kp_screen(ctx, kernels, stream)? && eff_free >= (512usize << 20) {
+                let _ = w_output.enable_q8p_screen(ctx, kernels, stream)?;
+                let hi4_b = w_output.q8p_hi4.as_ref().map_or(0, DeviceBuffer::len);
+                eff_free = eff_budget0.map_or_else(
+                    || ctx.mem_info().map(|(f, _)| f).unwrap_or(0),
+                    |b0| b0.saturating_sub(loaded_before_screen.saturating_add(hi4_b)),
+                );
+            }
+        }
+        let df2_w_output = if local.can_shard_vocab(cfg) && want_df2_unpacked {
+            Some(QscLinear::upload_full(ctx, sc, "output.weight", out_sc, false)?)
+        } else if local.n == 1
+            && (w_output.is_q6kp() || w_output.is_q8p())
+            && (want_df2_unpacked || eff_free >= (1usize << 30))
+        {
             Some(QscLinear::upload_full(ctx, sc, "output.weight", out_sc, false)?)
         } else {
             None
@@ -620,10 +683,46 @@ struct GlimmerScratch {
     d_arg_vals: DeviceBuffer,
     d_arg_idxs: DeviceBuffer,
     d_next_ids: DeviceBuffer,
+    d_q6kp_xabs: DeviceBuffer,
+    d_q6kp_meta: DeviceBuffer,
     d_splitk: DeviceBuffer,
 }
 
 impl GlimmerScratch {
+    fn allocated_bytes(&self) -> usize {
+        self.d_tokens.len()
+            + self.d_frame.len()
+            + self.d_h.len()
+            + self.d_xn_bf16.len()
+            + self.d_xn_q8.len()
+            + self.d_xn_ds.len()
+            + self.d_qkvg.len()
+            + self.d_k.len()
+            + self.d_v.len()
+            + self.d_gate.len()
+            + self.d_q_out.len()
+            + self.d_part_o.len()
+            + self.d_part_ml.len()
+            + self.d_attn_bf16.len()
+            + self.d_attn_q8.len()
+            + self.d_attn_ds.len()
+            + self.d_sub_out.len()
+            + self.d_sub_bf16.len()
+            + self.d_ffn_gu.len()
+            + self.d_ffn_up.len()
+            + self.d_ffn_bf16.len()
+            + self.d_ffn_q8.len()
+            + self.d_ffn_ds.len()
+            + self.d_taps_bf16.len()
+            + self.d_logits.len()
+            + self.d_arg_vals.len()
+            + self.d_arg_idxs.len()
+            + self.d_next_ids.len()
+            + self.d_q6kp_xabs.len()
+            + self.d_q6kp_meta.len()
+            + self.d_splitk.len()
+    }
+
     fn allocate(ctx: &Context, cfg: &GlimmerConfig, max_rows: usize, n_taps: usize, local: GlLocal) -> Result<Self> {
         let h = cfg.n_embd as usize;
         let n_ff = local.n_ff(cfg);
@@ -682,6 +781,8 @@ impl GlimmerScratch {
             d_arg_vals: DeviceBuffer::alloc(ctx, (burst_cap * GLIMMER_HEAD_PARTS * 4).max(64))?,
             d_arg_idxs: DeviceBuffer::alloc(ctx, (burst_cap * GLIMMER_HEAD_PARTS * 4).max(64))?,
             d_next_ids: DeviceBuffer::alloc(ctx, (burst_cap * 4).max(64))?,
+            d_q6kp_xabs: DeviceBuffer::alloc(ctx, (16 * (h / 16).max(1) * 4).max(64))?,
+            d_q6kp_meta: DeviceBuffer::alloc(ctx, 16 * 32)?,
             d_splitk: DeviceBuffer::alloc(ctx, splitk_bytes)?,
         })
     }
@@ -692,6 +793,7 @@ struct GlimmerPrefixSlot {
     d_swa_kv_copy: DeviceBuffer,
     d_df2_rings_copy: Option<DeviceBuffer>,
     has_df2_snapshot: bool,
+    ephemeral: bool,
     last_used_tick: u64,
 }
 
@@ -739,6 +841,7 @@ pub struct GlimmerCuda {
     verify16_warmed: bool,
     verify32_warmed: bool,
     vram_baseline_free: usize,
+    uma_allocated_bytes: usize,
     tp: Option<GlTpState>,
     rank1: Option<GlRank1Handle>,
 }
@@ -881,16 +984,36 @@ impl GlimmerCuda {
                         return;
                     }
                 };
+                let mut r1_glob_backup: Option<DeviceBuffer> = None;
                 while let Ok(cmd) = cmd_rx.recv() {
                     let res: Result<()> = match cmd {
                         GlWorkerCmd::Reset(ack) => {
+                            r1_glob_backup = None;
                             let r = r1.reset();
                             let _ = ack.send(r);
                             Ok(())
                         }
-                        GlWorkerCmd::SavePrefix => r1.save_prefix_ckpt(),
+                        GlWorkerCmd::SavePrefix { ephemeral, min_len } => {
+                            r1.save_prefix_ckpt_with_policy(ephemeral, min_len)
+                        }
                         GlWorkerCmd::RestorePrefix { prompt, allow_exact } => {
                             r1.restore_prefix_inner(&prompt, allow_exact).map(|_| ())
+                        }
+                        GlWorkerCmd::RewindZero => r1.rewind_to_zero_local(),
+                        GlWorkerCmd::TruncateKvHist { len } => {
+                            if r1.gpu_kv_tokens.len() > len {
+                                r1.gpu_kv_tokens.truncate(len);
+                            }
+                            Ok(())
+                        }
+                        GlWorkerCmd::BackupGlobRange { start, end } => {
+                            r1.backup_glob_kv_range_local(start, end).map(|b| {
+                                r1_glob_backup = b;
+                            })
+                        }
+                        GlWorkerCmd::RestoreGlobRange { start, end, saved_tokens } => {
+                            let b = r1_glob_backup.take();
+                            r1.restore_glob_kv_range_local(b.as_ref(), start, end, saved_tokens)
                         }
                         GlWorkerCmd::Prefill { prompt, want_last_logits, df2_win } => {
                             r1.prefill_worker_rank1(&prompt, want_last_logits, df2_win)
@@ -973,8 +1096,10 @@ impl GlimmerCuda {
         rank1_sync: Option<(usize, bool)>, // (force_prefix_slots, force_glob_kv_q8)
     ) -> Result<Self> {
         let sm = Sm::from_cc(dev.compute_capability()?);
+        let is_uma_sm121a = sm == Sm::Sm121a && dev.is_integrated().unwrap_or(false);
         let ctx = Context::primary(&dev)?;
         let (free_before, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let eff_budget0 = is_uma_sm121a.then(|| ctx.memory_for_slots().unwrap_or(free_before));
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
         let cfg = GlimmerConfig::from_gguf(g)?;
@@ -1007,8 +1132,19 @@ impl GlimmerCuda {
                 .filter(|&tl| tl <= cfg.n_layer as usize)
                 .collect()
         };
-        let want_df2_full_w_out = draft_gguf.is_some() && eff_n_draft > 0 && local.can_shard_vocab(&cfg);
-        let mut weights = GlimmerWeights::load(&ctx, g, sc, &cfg, &target_layers, local, want_df2_full_w_out)?;
+        let want_df2_unpacked = draft_gguf.is_some() && eff_n_draft > 0 && (local.n == 1 || local.can_shard_vocab(&cfg));
+        let mut weights = GlimmerWeights::load(
+            &ctx,
+            &kernels,
+            &stream,
+            g,
+            sc,
+            &cfg,
+            &target_layers,
+            local,
+            want_df2_unpacked,
+            eff_budget0,
+        )?;
 
         let max_ch = if total_vram >= 30 * (1usize << 30) || local.n > 1 {
             GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
@@ -1022,7 +1158,11 @@ impl GlimmerCuda {
         let swa_ring_len = cfg.n_swa as usize + eff_chunk.max(GLIMMER_MAX_BURST_M);
         let swa_kv_bytes = (cfg.n_swa_layers() * swa_ring_len * 2 * nkv * swa_head_u32 * 4).max(16);
         let fp16_glob_bytes = cfg.n_global_layers() * ctx_aligned * 2 * nkv * 64 * 4;
-        let (free_after_weights, _) = ctx.mem_info().unwrap_or((0, 0));
+        let weights_bytes = weights.allocated_bytes();
+        let free_after_weights = eff_budget0.map_or_else(
+            || ctx.mem_info().map(|(f, _)| f).unwrap_or(0),
+            |b0| b0.saturating_sub(weights_bytes),
+        );
         // Use uncompressed FP16 Global KV automatically when plenty of VRAM remains (`>= 7 GiB` on TP=1 >=30GB,
         // or `>= 3.5 GiB` on TP=2 where weights+KV are halved, unlocking 16-node DFlash-2 tree verify on 2x16GB!)
         let auto_fp16_fits = (total_vram >= 30 * (1usize << 30)
@@ -1046,6 +1186,11 @@ impl GlimmerCuda {
         d_kv_glob.zero()?;
 
         let scratch = GlimmerScratch::allocate(&ctx, &cfg, eff_chunk, target_layers.len().max(1), local)?;
+        let used_before_df2 = weights_bytes
+            .saturating_add(swa_kv_bytes)
+            .saturating_add(glob_kv_bytes)
+            .saturating_add(scratch.allocated_bytes());
+        let df2_eff_budget = eff_budget0.map(|b0| b0.saturating_sub(used_before_df2));
 
         let dflash2 = if let Some((dg, dsc)) = draft_gguf.filter(|_| eff_n_draft > 0) {
             Some(GlimmerDFlash2Cuda::open(
@@ -1057,6 +1202,7 @@ impl GlimmerCuda {
                 weights.df2_target_w_out(),
                 eff_chunk.max(GLIMMER_MAX_BURST_M),
                 scratch.d_taps_bf16.ptr(),
+                df2_eff_budget,
             )?)
         } else {
             None
@@ -1068,8 +1214,16 @@ impl GlimmerCuda {
             df2.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
         }
         let df2_ring_bytes = dflash2.as_ref().map_or(0, |d| d.kv_rings_bytes());
-
-        let (free_after_kv, _) = ctx.mem_info().unwrap_or((0, 0));
+        let used_after_kv = weights
+            .allocated_bytes()
+            .saturating_add(swa_kv_bytes)
+            .saturating_add(glob_kv_bytes)
+            .saturating_add(scratch.allocated_bytes())
+            .saturating_add(dflash2.as_ref().map_or(0, GlimmerDFlash2Cuda::allocated_bytes));
+        let free_after_kv = eff_budget0.map_or_else(
+            || ctx.mem_info().map(|(f, _)| f).unwrap_or(0),
+            |b0| b0.saturating_sub(used_after_kv),
+        );
         const GIB: usize = 1 << 30;
         let slot_snap_bytes = swa_kv_bytes + df2_ring_bytes;
         let n_prefix_slots = if let Some((forced_slots, _)) = rank1_sync {
@@ -1094,9 +1248,15 @@ impl GlimmerCuda {
                     None
                 },
                 has_df2_snapshot: false,
+                ephemeral: false,
                 last_used_tick: 0,
             });
         }
+        let uma_allocated_bytes = if is_uma_sm121a {
+            used_after_kv.saturating_add(n_prefix_slots.saturating_mul(slot_snap_bytes))
+        } else {
+            0
+        };
 
         Ok(Self {
             dev,
@@ -1133,6 +1293,7 @@ impl GlimmerCuda {
             verify16_warmed: false,
             verify32_warmed: false,
             vram_baseline_free: free_before,
+            uma_allocated_bytes,
             tp,
             rank1: None,
         })
@@ -1148,11 +1309,15 @@ impl GlimmerCuda {
     }
 
     pub fn vram_used_bytes(&self) -> usize {
-        let (free_now, total) = self.ctx.mem_info().unwrap_or((0, 0));
-        let v0 = if self.vram_baseline_free > free_now {
-            self.vram_baseline_free - free_now
+        let v0 = if self.uma_allocated_bytes > 0 {
+            self.uma_allocated_bytes
         } else {
-            total.saturating_sub(free_now)
+            let (free_now, total) = self.ctx.mem_info().unwrap_or((0, 0));
+            if self.vram_baseline_free > free_now {
+                self.vram_baseline_free - free_now
+            } else {
+                total.saturating_sub(free_now)
+            }
         };
         if let Some(r1) = &self.rank1 {
             v0.max(r1.vram_bytes)
@@ -1171,6 +1336,26 @@ impl GlimmerCuda {
 
     pub fn kv_q8(&self) -> bool {
         self.glob_kv_q8
+    }
+
+    pub fn is_glob_kv_q8(&self) -> bool {
+        self.glob_kv_q8
+    }
+
+    pub fn prefix_slot_count(&self) -> usize {
+        self.prefix_slots.len()
+    }
+
+    pub fn shortlist_len(&self) -> Option<usize> {
+        self.dflash2.as_ref().and_then(GlimmerDFlash2Cuda::shortlist_len)
+    }
+
+    pub fn lm_head_is_q6kp(&self) -> bool {
+        self.weights.w_output.is_q6kp()
+    }
+
+    pub fn lm_head_is_q8p(&self) -> bool {
+        self.weights.w_output.is_q8p()
     }
 
     pub fn has_draft(&self) -> bool {
@@ -1219,6 +1404,7 @@ impl GlimmerCuda {
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
             ps.has_df2_snapshot = false;
+            ps.ephemeral = false;
             ps.last_used_tick = 0;
         }
         if let Some(ref mut df2) = self.dflash2 {
@@ -1234,6 +1420,83 @@ impl GlimmerCuda {
         self.last_prefix_hit = 0;
     }
 
+    fn rewind_to_zero_local(&mut self) -> Result<()> {
+        self.rewind_swa_only();
+        self.gpu_kv_tokens.clear();
+        if let Some(ref mut df2) = self.dflash2 {
+            self.ctx.bind()?;
+            df2.reset(&self.stream)?;
+        }
+        Ok(())
+    }
+
+    fn backup_glob_kv_range_local(&self, start: usize, end: usize) -> Result<Option<DeviceBuffer>> {
+        let n_glob = self.cfg.n_global_layers();
+        if n_glob == 0 || end <= start {
+            return Ok(None);
+        }
+        let nkv = self.local().nkv(&self.cfg);
+        let head_u32 = if self.glob_kv_q8 { 34usize } else { 64usize };
+        let slot_stride_bytes = 2 * nkv * head_u32 * 4;
+        let layer_stride_bytes = self.ctx_cap * slot_stride_bytes;
+        let span_bytes = (end - start) * slot_stride_bytes;
+        let total_bytes = n_glob * span_bytes;
+        if total_bytes > 256 * (1usize << 20) {
+            return Ok(None);
+        }
+        self.ctx.bind()?;
+        let buf = DeviceBuffer::alloc(&self.ctx, total_bytes.max(16))?;
+        for gl in 0..n_glob {
+            let src = self.d_kv_glob.ptr() + (gl * layer_stride_bytes + start * slot_stride_bytes) as u64;
+            let dst = buf.ptr() + (gl * span_bytes) as u64;
+            copy_dtod_async(dst, src, span_bytes, &self.stream)?;
+        }
+        Ok(Some(buf))
+    }
+
+    fn restore_glob_kv_range_local(
+        &mut self,
+        backup: Option<&DeviceBuffer>,
+        start: usize,
+        end: usize,
+        saved_tokens: Vec<u32>,
+    ) -> Result<()> {
+        let Some(buf) = backup else {
+            return Ok(());
+        };
+        let n_glob = self.cfg.n_global_layers();
+        if n_glob == 0 || end <= start {
+            return Ok(());
+        }
+        let nkv = self.local().nkv(&self.cfg);
+        let head_u32 = if self.glob_kv_q8 { 34usize } else { 64usize };
+        let slot_stride_bytes = 2 * nkv * head_u32 * 4;
+        let layer_stride_bytes = self.ctx_cap * slot_stride_bytes;
+        let span_bytes = (end - start) * slot_stride_bytes;
+        self.ctx.bind()?;
+        for gl in 0..n_glob {
+            let src = buf.ptr() + (gl * span_bytes) as u64;
+            let dst = self.d_kv_glob.ptr() + (gl * layer_stride_bytes + start * slot_stride_bytes) as u64;
+            copy_dtod_async(dst, src, span_bytes, &self.stream)?;
+        }
+        self.stream.synchronize()?;
+        self.gpu_kv_tokens = saved_tokens;
+        self.rewind_swa_only();
+        for ps in &mut self.prefix_slots {
+            if ps.ephemeral
+                && !ps.tokens.is_empty()
+                && (self.gpu_kv_tokens.len() < ps.tokens.len()
+                    || self.gpu_kv_tokens[..ps.tokens.len()] != ps.tokens[..])
+            {
+                ps.tokens.clear();
+                ps.has_df2_snapshot = false;
+                ps.ephemeral = false;
+                ps.last_used_tick = 0;
+            }
+        }
+        Ok(())
+    }
+
     fn record_kv_written(&mut self, pos0: usize, toks: &[u32]) {
         if self.gpu_kv_tokens.len() > pos0 {
             self.gpu_kv_tokens.truncate(pos0);
@@ -1244,11 +1507,15 @@ impl GlimmerCuda {
     }
 
     pub fn save_prefix_ckpt(&mut self) -> Result<()> {
+        self.save_prefix_ckpt_with_policy(false, 16)
+    }
+
+    fn save_prefix_ckpt_with_policy(&mut self, ephemeral: bool, min_len: usize) -> Result<()> {
         if let Some(r1) = &self.rank1 {
-            r1.send(GlWorkerCmd::SavePrefix)?;
+            r1.send(GlWorkerCmd::SavePrefix { ephemeral, min_len })?;
         }
         let len = self.tok_hist.len();
-        if len < 16 || self.prefix_slots.is_empty() {
+        if len < min_len || self.prefix_slots.is_empty() {
             return Ok(());
         }
         if self.gpu_kv_tokens.len() < len || self.gpu_kv_tokens[..len] != self.tok_hist[..len] {
@@ -1263,14 +1530,42 @@ impl GlimmerCuda {
             .position(|s| s.tokens.len() == len && (!need_df2 || s.has_df2_snapshot) && s.tokens == self.tok_hist)
         {
             self.prefix_slots[si].last_used_tick = tick;
+            if !ephemeral {
+                self.prefix_slots[si].ephemeral = false;
+            }
             return Ok(());
         }
-        let slot_idx = self
-            .prefix_slots
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, s)| (usize::from(!s.tokens.is_empty()), s.last_used_tick))
-            .map_or(0, |(i, _)| i);
+        let slot_idx = if ephemeral && self.prefix_slots.len() >= 2 {
+            self.prefix_slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| {
+                    let prio = if !s.tokens.is_empty() && s.ephemeral {
+                        0usize
+                    } else if s.tokens.is_empty() {
+                        1usize
+                    } else {
+                        2usize
+                    };
+                    (prio, s.last_used_tick)
+                })
+                .map_or(0, |(i, _)| i)
+        } else {
+            self.prefix_slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| {
+                    let prio = if s.tokens.is_empty() {
+                        0usize
+                    } else if s.ephemeral {
+                        1usize
+                    } else {
+                        2usize
+                    };
+                    (prio, s.last_used_tick)
+                })
+                .map_or(0, |(i, _)| i)
+        };
         self.ctx.bind()?;
         copy_dtod_async(
             self.prefix_slots[slot_idx].d_swa_kv_copy.ptr(),
@@ -1291,6 +1586,7 @@ impl GlimmerCuda {
         ps.tokens.clear();
         ps.tokens.extend_from_slice(&self.tok_hist);
         ps.has_df2_snapshot = has_df2;
+        ps.ephemeral = ephemeral;
         ps.last_used_tick = tick;
         Ok(())
     }
@@ -1366,23 +1662,28 @@ impl GlimmerCuda {
         let nh = local.nh(&self.cfg);
         let nkv = local.nkv(&self.cfg).max(1);
         let group = nh / nkv;
+        let sm_count = self.kernels.sm_count;
         let wide_q256 = self.kernels.sm.has_nvfp4_hw()
             && !env_flag("LUNATIC_NO_WIDE_M16_ATTN")
             && m <= GLIMMER_MAX_VERIFY_M
             && m * group > 128
             && m * group <= 256;
         if is_swa {
-            if self.kernels.sm_count >= 128 { 8 } else { 4 }
+            if sm_count >= 48 { 8 } else { 4 }
         } else if m == 1 {
-            if self.kernels.sm_count >= 128 {
-                ((self.kernels.sm_count as usize) / nkv).clamp(32, GLIMMER_MAX_SPLIT_K)
+            if sm_count >= 128 {
+                ((sm_count as usize) / nkv).clamp(32, GLIMMER_MAX_SPLIT_K)
             } else {
-                16
+                ((sm_count as usize) / nkv).clamp(16, GLIMMER_MAX_SPLIT_K)
             }
-        } else if wide_q256 && self.kernels.sm_count >= 128 {
-            // `gx == 1` (`1 x nkv x split_k` CTAs): fill every SM (`2 * 85 = 170` on RTX 5090, `2 * 94 = 188` on RTX PRO 6000) with `1x` KV DRAM read!
-            ((self.kernels.sm_count as usize) / nkv).clamp(32, GLIMMER_MAX_SPLIT_K)
-        } else if self.kernels.sm_count >= 128 {
+        } else if wide_q256 {
+            if sm_count >= 128 {
+                // `gx == 1` (`1 x nkv x split_k` CTAs): fill every SM (`2 * 85 = 170` on RTX 5090, `2 * 94 = 188` on RTX PRO 6000) with `1x` KV DRAM read!
+                ((sm_count as usize) / nkv).clamp(32, GLIMMER_MAX_SPLIT_K)
+            } else {
+                ((sm_count as usize) / nkv).clamp(16, GLIMMER_MAX_SPLIT_K)
+            }
+        } else if sm_count >= 128 {
             32
         } else {
             8
@@ -1421,12 +1722,21 @@ impl GlimmerCuda {
         let use_pdl = false;
         let norm_threads: u32 = if h >= 2048 && (h % 512 == 0) { 512 } else { 256 };
         let splitk_scratch = Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len()));
-        // When `sm_120a` repacked `W4A4` / `W4A16` (`m <= 32`) / `MXFP8` (`m >= 256`) kernels are active, no projection reads `Q8_1_16`!
-        let need_q8 = !self.weights.w_output.nvfp4_rep_sm120
+        // When `sm_120a` repacked `W4A4` / `W4A16` (`m <= 32`) / `MXFP8` (`m >= 256`) kernels are active, no trunk projection reads `Q8_1_16`!
+        let trunk_nvfp4_rep = self
+            .weights
+            .layers
+            .first()
+            .is_some_and(|l| l.w_o.nvfp4_rep_sm120);
+        let need_q8 = !trunk_nvfp4_rep
             || (33..256).contains(&m)
             || env_flag("LUNATIC_NO_W4A16_SM120")
             || env_flag("LUNATIC_NO_MXFP8_SM120")
             || env_flag("LUNATIC_NO_SM120_NVFP4");
+        let final_need_q8 = need_q8
+            || !self.weights.w_output.nvfp4_rep_sm120
+            || ((self.weights.w_output.is_q6kp() || self.weights.w_output.is_q8p())
+                && matches!(head, GlimmerHeadMode::LastArgmax | GlimmerHeadMode::VerifyArgmaxAll));
         let xn_q8_ptr = if need_q8 { self.scratch.d_xn_q8.ptr() } else { 0 };
         let xn_ds_ptr = if need_q8 { self.scratch.d_xn_ds.ptr() } else { 0 };
         let attn_q8_ptr = if need_q8 { self.scratch.d_attn_q8.ptr() } else { 0 };
@@ -1832,6 +2142,15 @@ impl GlimmerCuda {
             } else {
                 self.weights.out_norm.ptr()
             };
+            let (post_q8_ptr, post_ds_ptr) = if il + 1 == n_layer {
+                if final_need_q8 && head != GlimmerHeadMode::None {
+                    (self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr())
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (xn_q8_ptr, xn_ds_ptr)
+            };
             let mut post_ffn = GlimmerElemArgs {
                 tokens: 0,
                 embed_w: 0,
@@ -1841,8 +2160,8 @@ impl GlimmerCuda {
                 pre_norm_w: next_pre,
                 taps_bf16: if record_taps { self.scratch.d_taps_bf16.ptr() } else { 0 },
                 out_bf16: self.scratch.d_xn_bf16.ptr(),
-                out_q8: xn_q8_ptr,
-                out_ds: xn_ds_ptr,
+                out_q8: post_q8_ptr,
+                out_ds: post_ds_ptr,
                 m: m as i32,
                 dim: h as i32,
                 tap_or_flags: lw.tap_slot,
@@ -1872,23 +2191,103 @@ impl GlimmerCuda {
         let q8_off = (row0 * h) as u64;
         let ds_off = (row0 * (h / 16) * 8) as u64;
 
-        // LM head is QAT-trained as W4A16 (`allow_w4a4_sm120 = false`)
-        self.weights.w_output.launch_prequant_w4a4(
-            &self.kernels,
-            &self.stream,
-            self.scratch.d_xn_bf16.ptr() + bf_off,
-            self.scratch.d_xn_q8.ptr() + q8_off,
-            self.scratch.d_xn_ds.ptr() + ds_off,
-            self.scratch.d_logits.ptr(),
-            head_m,
-            1,
-            0.0,
-            0,
-            false,
-            splitk_scratch,
-        )?;
+        // Fast 4-bit `Q6KP` / `Q8P` screened greedy argmax (`M = 1..32`, chunked `<= 16` rows per call).
+        // `softcap * tanh(z * logit_scale / softcap)` is strictly monotonically increasing for `logit_scale > 0`.
+        if self.tp.is_none()
+            && matches!(head, GlimmerHeadMode::LastArgmax | GlimmerHeadMode::VerifyArgmaxAll)
+            && (1..=32).contains(&head_m)
+            && (self.weights.w_output.is_q6kp() || self.weights.w_output.is_q8p())
+            && self.cfg.logit_scale > 0.0
+            && self.cfg.final_logit_softcapping >= 0.0
+        {
+            let is_q6kp = self.weights.w_output.is_q6kp();
+            let base_q8 = self.scratch.d_xn_q8.ptr() + q8_off;
+            let base_ds = self.scratch.d_xn_ds.ptr() + ds_off;
+            let base_ids = self.scratch.d_next_ids.ptr();
+            let mut done = 0usize;
+            while done < head_m {
+                let take = (head_m - done).min(16);
+                let chunk_q8 = base_q8 + (done * h) as u64;
+                let chunk_ds = base_ds + (done * (h / 16) * 8) as u64;
+                let chunk_ids = base_ids + (done * 4) as u64;
+                if is_q6kp {
+                    self.weights.w_output.launch_q6kp_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        chunk_q8,
+                        chunk_ds,
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        0,
+                        chunk_ids,
+                        take,
+                        0,
+                    )?;
+                } else {
+                    self.weights.w_output.launch_q8p_screened_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        chunk_q8,
+                        chunk_ds,
+                        self.scratch.d_q6kp_xabs.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        self.scratch.d_q6kp_meta.ptr(),
+                        0,
+                        chunk_ids,
+                        take,
+                        0,
+                    )?;
+                }
+                done += take;
+            }
+            return Ok(());
+        }
 
         let (v_off, v_local) = local.vocab_range(&self.cfg);
+        let head_w = if self.weights.w_output.is_q6kp() {
+            self.weights.df2_target_w_out()
+        } else {
+            &self.weights.w_output
+        };
+        // LM head is QAT-trained as W4A16 (`allow_w4a4_sm120 = false`)
+        if head_w.is_q6kp() && head_m > 4 {
+            let mut done = 0usize;
+            while done < head_m {
+                let take = (head_m - done).min(4);
+                head_w.launch_prequant_w4a4(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_xn_bf16.ptr() + bf_off + (done * h * 2) as u64,
+                    self.scratch.d_xn_q8.ptr() + q8_off + (done * h) as u64,
+                    self.scratch.d_xn_ds.ptr() + ds_off + (done * (h / 16) * 8) as u64,
+                    self.scratch.d_logits.ptr() + (done * v_local * 4) as u64,
+                    take,
+                    1,
+                    0.0,
+                    0,
+                    false,
+                    splitk_scratch,
+                )?;
+                done += take;
+            }
+        } else {
+            head_w.launch_prequant_w4a4(
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_xn_bf16.ptr() + bf_off,
+                self.scratch.d_xn_q8.ptr() + q8_off,
+                self.scratch.d_xn_ds.ptr() + ds_off,
+                self.scratch.d_logits.ptr(),
+                head_m,
+                1,
+                0.0,
+                0,
+                false,
+                splitk_scratch,
+            )?;
+        }
+
         let full_vocab = self.cfg.vocab_size as usize;
         let apply_in_place = i32::from(matches!(head, GlimmerHeadMode::LastLogits | GlimmerHeadMode::VerifyLogitsAll));
         let mut ha = GlimmerHeadArgs {
@@ -2405,17 +2804,22 @@ impl GlimmerCuda {
         self.prefill_inner(prompt, false)
     }
 
-    pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
-        if prefix.len() < 16 {
+    pub fn prime_prefix_with_policy(&mut self, prefix: &[u32], ephemeral: bool) -> Result<usize> {
+        let min_len = if ephemeral { 1 } else { 16 };
+        if prefix.len() < min_len {
             return Ok(0);
         }
         let hit = self.restore_prefix_inner(prefix, true)?;
         let suffix = &prefix[hit..];
         if !suffix.is_empty() {
             let _ = self.prefill_inner(suffix, false)?;
-            self.save_prefix_ckpt()?;
         }
+        self.save_prefix_ckpt_with_policy(ephemeral, min_len)?;
         Ok(prefix.len())
+    }
+
+    pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        self.prime_prefix_with_policy(prefix, false)
     }
 
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
@@ -2425,6 +2829,129 @@ impl GlimmerCuda {
         let _ = self.prefill_inner(suffix, true)?;
         let logits = self.read_logits_rows(1)?;
         Ok((logits, hit))
+    }
+
+    pub fn eval_logits_batch(&mut self, prefix: &[u32], suffixes: &[&[u32]]) -> Result<Vec<Vec<f32>>> {
+        self.eval_logits_batch_with_cached(prefix, suffixes).map(|(out, _)| out)
+    }
+
+    pub fn eval_logits_batch_with_cached(
+        &mut self,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if suffixes.iter().any(|s| s.is_empty()) {
+            bail!("empty suffix in eval_logits_batch");
+        }
+        for suf in suffixes {
+            ensure!(
+                prefix.len() + suf.len() <= self.ctx_cap,
+                "prefix len {} + suffix len {} exceeds ctx_cap {}",
+                prefix.len(),
+                suf.len(),
+                self.ctx_cap
+            );
+        }
+
+        // Preserve any non-ephemeral warm chat slot's Global KV positions if `prefix ++ suf` overlaps & diverges.
+        let protected_len = self
+            .prefix_slots
+            .iter()
+            .filter(|ps| !ps.ephemeral && !ps.tokens.is_empty() && self.gpu_kv_tokens.starts_with(&ps.tokens))
+            .map(|ps| ps.tokens.len())
+            .max()
+            .unwrap_or(0);
+        let max_suf_len = suffixes.iter().map(|s| s.len()).max().unwrap_or(0);
+        let touch_end = prefix.len() + max_suf_len;
+        let common_k = self.gpu_kv_tokens[..protected_len]
+            .iter()
+            .zip(prefix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let overwrite_end = protected_len.min(touch_end);
+        let glob_backup = if overwrite_end > common_k {
+            let saved_tokens = self.gpu_kv_tokens[..protected_len].to_vec();
+            let b0 = self.backup_glob_kv_range_local(common_k, overwrite_end)?;
+            if b0.is_some() {
+                if let Some(r1) = &self.rank1 {
+                    r1.send(GlWorkerCmd::BackupGlobRange {
+                        start: common_k,
+                        end: overwrite_end,
+                    })?;
+                }
+                Some((b0, common_k, overwrite_end, saved_tokens))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let run_res: Result<(Vec<Vec<f32>>, usize)> = (|| {
+            if prefix.is_empty() {
+                let mut out = Vec::with_capacity(suffixes.len());
+                for suf in suffixes {
+                    if let Some(r1) = &self.rank1 {
+                        r1.send(GlWorkerCmd::RewindZero)?;
+                    }
+                    self.rewind_to_zero_local()?;
+                    let _ = self.prefill_inner(suf, true)?;
+                    out.push(self.read_logits_rows(1)?);
+                }
+                return Ok((out, 0));
+            }
+            if suffixes.len() == 1 {
+                let mut full = Vec::with_capacity(prefix.len() + suffixes[0].len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suffixes[0]);
+                let (logits, hit) = self.eval_logits(&full)?;
+                return Ok((vec![logits], hit));
+            }
+
+            let initial_hit = self.restore_prefix_inner(prefix, true)?;
+            if initial_hit < prefix.len() {
+                let _ = self.prefill_inner(&prefix[initial_hit..], false)?;
+            }
+            self.save_prefix_ckpt_with_policy(true, 1)?;
+
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_cached = initial_hit;
+            for (qi, suf) in suffixes.iter().enumerate() {
+                let hit = self.restore_prefix_inner(prefix, true)?;
+                if self.gpu_kv_tokens.len() > hit {
+                    self.gpu_kv_tokens.truncate(hit);
+                    if let Some(r1) = &self.rank1 {
+                        r1.send(GlWorkerCmd::TruncateKvHist { len: hit })?;
+                    }
+                }
+                if hit < prefix.len() {
+                    let _ = self.prefill_inner(&prefix[hit..], false)?;
+                }
+                if qi > 0 {
+                    total_cached += hit;
+                }
+                let _ = self.prefill_inner(suf, true)?;
+                out.push(self.read_logits_rows(1)?);
+            }
+            self.last_prefix_hit = initial_hit;
+            Ok((out, total_cached))
+        })();
+
+        if let Some((b0, start, end, saved_tokens)) = glob_backup {
+            if let Some(r1) = &self.rank1 {
+                let _ = r1.send(GlWorkerCmd::RestoreGlobRange {
+                    start,
+                    end,
+                    saved_tokens: saved_tokens.clone(),
+                });
+            }
+            let _ = self.restore_glob_kv_range_local(b0.as_ref(), start, end, saved_tokens);
+        }
+
+        run_res
     }
 
     fn verify_batch_logits(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<f32>> {

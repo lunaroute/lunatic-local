@@ -10,7 +10,7 @@
 use crate::params::{GlimmerDf2Args, GlimmerElemArgs, QscQuantXArgs};
 use crate::qsc_cuda::{pdl_cfg, stream_bytes_per_block, QscLinear};
 use crate::runner::{env_flag, try_capture_graph};
-use crate::runtime::{copy_dtod_async, Context, DeviceBuffer, GraphExec, Kernels, MemBuffer, Stream};
+use crate::runtime::{copy_dtod_async, Context, DeviceBuffer, GraphExec, Kernels, MemBuffer, Sm, Stream};
 use crate::weights::upload_f32s;
 use anyhow::{ensure, Context as _, Result};
 use gguf::Gguf;
@@ -293,6 +293,31 @@ struct Df2Layer {
     v_ring_off: u64,
 }
 
+impl Df2Layer {
+    fn allocated_bytes(&self) -> usize {
+        let qkv_b = match &self.w_qkv {
+            Df2Qkv::Fused { w_qkv, w_kv_commit } => w_qkv.device_bytes() + w_kv_commit.device_bytes(),
+            Df2Qkv::Split { w_q, w_k, w_v } => w_q.device_bytes() + w_k.device_bytes() + w_v.device_bytes(),
+        };
+        let gu_b = match &self.w_ffn_gu {
+            Df2FfnGu::Fused(w) => w.device_bytes(),
+            Df2FfnGu::Split { w_gate, w_up } => w_gate.device_bytes() + w_up.device_bytes(),
+        };
+        self.attn_norm.len()
+            + self.ffn_norm.len()
+            + self.qk_norms.len()
+            + self.k_norm.len()
+            + self.attn_conv_base.len()
+            + self.w_attn_conv_proj.device_bytes()
+            + qkv_b
+            + self.w_o.device_bytes()
+            + self.ffn_conv_base.len()
+            + self.w_ffn_conv_proj.device_bytes()
+            + gu_b
+            + self.w_ffn_down.device_bytes()
+    }
+}
+
 struct Df2QscShortlist {
     w_short: QscLinear,
     d_sl_ids: DeviceBuffer,
@@ -307,6 +332,10 @@ struct Df2QscShortlist {
 }
 
 impl Df2QscShortlist {
+    fn allocated_bytes(&self) -> usize {
+        self.w_short.device_bytes() + self.d_sl_ids.len()
+    }
+
     fn try_build(
         ctx: &Context,
         stream: &Stream,
@@ -316,10 +345,18 @@ impl Df2QscShortlist {
         succ_bf16: &[u8],
         rank: usize,
     ) -> Result<Option<Self>> {
-        // On `>= 30 GiB` GPUs (RTX 5090 / RTX PRO 6000), an `81,920`-row shortlist (`77,824` static + `4,096`
-        // dynamic ring) covers `99.8%` of English prose & code tokens while halving DFlash-2 head bandwidth!
+        // On 128 GB integrated GB10 (`Sm121a`), widen the default shortlist to `102,400` rows (`98,304` static
+        // + `4,096` dynamic ring); on `>= 30 GiB` discrete GPUs use `81,920`, else `49,152`.
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        let default_sl = if total_vram >= 30 * (1usize << 30) { 81_920 } else { DF2_DEFAULT_SHORTLIST };
+        let is_uma_sm121a =
+            matches!(ctx.device().sm(), Ok(Sm::Sm121a)) && matches!(ctx.device().is_integrated(), Ok(true));
+        let default_sl = if is_uma_sm121a && total_vram >= 48 * (1usize << 30) {
+            102_400
+        } else if total_vram >= 30 * (1usize << 30) {
+            81_920
+        } else {
+            DF2_DEFAULT_SHORTLIST
+        };
         let req_sl: usize = std::env::var("LUNATIC_DFLASH2_VOCAB")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -602,6 +639,7 @@ impl GlimmerDFlash2Cuda {
         target_w_out: &QscLinear,
         max_commit: usize,
         fixed_taps_ptr: u64,
+        eff_free_budget: Option<usize>,
     ) -> Result<Self> {
         let vocab = target_w_out.rows;
         let cfg = GlimmerDFlash2Config::from_gguf(dg, vocab)?;
@@ -738,7 +776,17 @@ impl GlimmerDFlash2Cuda {
         let shortlist = Df2QscShortlist::try_build(ctx, stream, g_tgt, target_w_out, &pred_bytes, &succ_bytes, rank)?;
         let sl_len = shortlist.as_ref().map_or(vocab, |s| s.total_len);
 
-        let (free_cb, _) = ctx.mem_info().unwrap_or((0, 0));
+        let used_before_cb = w_fc.device_bytes()
+            + enc_norm.len()
+            + out_norm.len()
+            + d_kv_rings.len()
+            + w_sel_hidden.device_bytes()
+            + layers.iter().map(Df2Layer::allocated_bytes).sum::<usize>()
+            + shortlist.as_ref().map_or(0, Df2QscShortlist::allocated_bytes);
+        let free_cb = eff_free_budget.map_or_else(
+            || ctx.mem_info().map(|(f, _)| f).unwrap_or(0),
+            |b| b.saturating_sub(used_before_cb),
+        );
         let (pred_book, succ_book) = if free_cb > 1_200_000_000 && !env_flag("Q4_HOST_CODEBOOKS") {
             let pb = DeviceBuffer::alloc(ctx, pred_bytes.len())?;
             pb.write(0, &pred_bytes)?;
@@ -836,6 +884,64 @@ impl GlimmerDFlash2Cuda {
 
     pub fn kv_rings_bytes(&self) -> usize {
         self.kv_rings_bytes
+    }
+
+    pub fn shortlist_len(&self) -> Option<usize> {
+        self.shortlist.as_ref().map(|s| s.total_len)
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.w_fc.device_bytes()
+            + self.enc_norm.len()
+            + self.out_norm.len()
+            + self.layers.iter().map(Df2Layer::allocated_bytes).sum::<usize>()
+            + self.w_sel_hidden.device_bytes()
+            + self.pred_book.len()
+            + self.succ_book.len()
+            + self.shortlist.as_ref().map_or(0, Df2QscShortlist::allocated_bytes)
+            + self.d_kv_rings.len()
+            + self.d_frame.len()
+            + self.d_tap_q8.len()
+            + self.d_tap_ds.len()
+            + self.d_ctx_f32.len()
+            + self.d_ctx_bf16.len()
+            + self.d_ctx_q8.len()
+            + self.d_ctx_ds.len()
+            + self.d_ctx_kv.len()
+            + self.d_ctx_v.len()
+            + self.d_blk_h.len()
+            + self.d_blk_xn_bf16.len()
+            + self.d_blk_xn_q8.len()
+            + self.d_blk_xn_ds.len()
+            + self.d_blk_conv_bf16.len()
+            + self.d_blk_conv_q8.len()
+            + self.d_blk_conv_ds.len()
+            + self.d_blk_dyn.len()
+            + self.d_blk_qkv.len()
+            + self.d_blk_k.len()
+            + self.d_blk_v.len()
+            + self.d_blk_q_out.len()
+            + self.d_blk_k_noise.len()
+            + self.d_blk_v_noise.len()
+            + self.d_blk_attn_bf16.len()
+            + self.d_blk_attn_q8.len()
+            + self.d_blk_attn_ds.len()
+            + self.d_blk_sub_out.len()
+            + self.d_blk_ffn_gu.len()
+            + self.d_blk_ffn_up.len()
+            + self.d_blk_ffn_bf16.len()
+            + self.d_blk_ffn_q8.len()
+            + self.d_blk_ffn_ds.len()
+            + self.d_mask_embed.len()
+            + self.d_sel_h.len()
+            + self.d_logits.len()
+            + self.d_part_vals.len()
+            + self.d_part_ids.len()
+            + self.d_top_vals.len()
+            + self.d_top_ids.len()
+            + self.d_out_block.len()
+            + self.d_tree_parents.len()
+            + self.d_splitk.len()
     }
 
     pub fn kv_rings_ptr(&self) -> u64 {
@@ -1224,7 +1330,11 @@ impl GlimmerDFlash2Cuda {
                 let group = nh / nkv.max(1);
                 let use_tc_attn = block_m * group <= 128 && hd == 128 && !env_flag("LUNATIC_NO_DF2_TC_ATTN");
                 if use_tc_attn {
-                    let df2_sk = ((kernels.sm_count as usize) / nkv.max(1)).clamp(20, 24);
+                    let df2_sk = if kernels.sm_count >= 128 {
+                        ((kernels.sm_count as usize) / nkv.max(1)).clamp(20, 24)
+                    } else {
+                        ((kernels.sm_count as usize * 2) / nkv.max(1)).clamp(6, 24)
+                    };
                     let part_o_ptr = self.d_splitk.ptr();
                     let part_o_bytes = (block_m * df2_sk * nh * 128 * 4) as u64;
                     let part_ml_ptr = part_o_ptr + part_o_bytes;

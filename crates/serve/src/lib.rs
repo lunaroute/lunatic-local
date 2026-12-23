@@ -215,7 +215,7 @@ impl CudaGraph {
             Self::Qwen4HfTp2(r) => r.prime_prefix(prefix),
             Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
-            Self::Glimmer(r) => r.prime_prefix(prefix),
+            Self::Glimmer(r) => r.prime_prefix_with_policy(prefix, false),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
         }
@@ -229,7 +229,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
             Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
-            Self::Glimmer(r) => r.prime_prefix(prefix),
+            Self::Glimmer(r) => r.prime_prefix_with_policy(prefix, true),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
         }
@@ -2946,6 +2946,10 @@ impl Engine {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda { graph: CudaGraph::Hunyuan(r), .. } = &mut self.backend {
             return r.eval_logits_batch(prefix, suffixes);
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::Glimmer(r), .. } = &mut self.backend {
+            return r.eval_logits_batch_with_cached(prefix, suffixes);
         }
         let mut out = Vec::with_capacity(suffixes.len());
         let mut total_cached = 0usize;

@@ -829,7 +829,8 @@ impl MemBuffer {
     /// or `INK_DEVICE_EMBED=1`), otherwise attempts `CU_MEMHOSTALLOC_DEVICEMAP` pinned host RAM first,
     /// falling back cleanly to `DeviceBuffer` if `RLIMIT_MEMLOCK` is restricted.
     pub fn upload_host_mapped_or_device(ctx: &Context, bytes: &[u8]) -> Result<Self> {
-        let (free_vram, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let (raw_free, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let free_vram = ctx.memory_for_slots().unwrap_or(raw_free);
         let prefer_device = should_prefer_device_embed(
             total_vram,
             free_vram,

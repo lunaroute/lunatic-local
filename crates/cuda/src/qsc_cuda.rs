@@ -334,6 +334,13 @@ impl QscLinear {
         self.q8p_hi4.is_some()
     }
 
+    pub fn device_bytes(&self) -> usize {
+        self.codes.len()
+            + self.params.as_ref().map_or(0, DeviceBuffer::len)
+            + self.tensor_scale.as_ref().map_or(0, DeviceBuffer::len)
+            + self.q8p_hi4.as_ref().map_or(0, DeviceBuffer::len)
+    }
+
     /// Repack a `Q8_0` `lm_head` into a `4`-bit `hi4` nibble screen buffer (`rows * cols / 2` bytes extra VRAM)
     /// so greedy decode screens only `hi4` + `f16` scales (`53.1%` of bytes) and rescores survivors bit-exactly
     /// off the original `Q8_0` codes + `f16` scales.
@@ -1603,21 +1610,21 @@ impl QscLinear {
             // Exact W4A16 (`HMMA.16816.F16` on `M <= 32`) & `QMMA.SF.16832` (`MXFP8` on `M > 32`) on `sm_120a`,
             // with lossless W4A8 `IMMA.16816` fallback!
             if m <= 32 && kernels.sm.has_nvfp4_hw() && x_bf16_ptr != 0 && !crate::runner::env_flag("LUNATIC_NO_W4A16_SM120") {
-                let gn32 = (self.rows as u32).div_ceil(32);
                 let gn128 = (self.rows as u32).div_ceil(128);
                 let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
-                // Target ~2 CTAs/SM (`gn128 * split_k ≈ 2 * sm_count`) on >=128-SM Blackwell parts so narrow
-                // attention projections (`w_o`, `qkv`) keep enough warps in flight; keep old heuristic on smaller SMs.
+                // Wave-aware Split-K across all `has_nvfp4_hw()` Blackwell SMs (`gn128 * split_k ≈ 2 * sm_count`).
+                let sk = kernels.sm_count.saturating_mul(2).div_ceil(gn128.max(1)).clamp(1, max_sk);
                 let want_sk = if kernels.sm_count >= 128 {
-                    // Target ~2 CTAs/SM (`gn128 * split_k ≈ 2 * sm_count`, min 2 splits for large `lm_head` grids).
-                    let sk = kernels.sm_count.saturating_mul(2).div_ceil(gn128.max(1)).clamp(1, max_sk);
                     sk.max(2.min(max_sk))
-                } else if gn32 < kernels.sm_count.saturating_mul(2) {
-                    4u32.min(max_sk)
-                } else if gn32 < kernels.sm_count.saturating_mul(4) {
-                    2u32.min(max_sk)
+                } else if sk == 1
+                    && gn128 > kernels.sm_count
+                    && gn128 < kernels.sm_count.saturating_mul(4)
+                    && !gn128.is_multiple_of(kernels.sm_count)
+                    && max_sk >= 2
+                {
+                    2
                 } else {
-                    1u32
+                    sk
                 };
                 let plane = m.saturating_mul(self.rows).saturating_mul(4);
                 let (sk, gemm_out) = if want_sk > 1 && plane > 0 {

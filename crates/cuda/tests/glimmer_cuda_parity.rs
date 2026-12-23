@@ -53,6 +53,7 @@ fn ggml_type_id(c: Canonical) -> u32 {
         Canonical::F16 => 1,
         Canonical::Q8 => 8,
         Canonical::Q4K => 12,
+        Canonical::Q6K => 14,
         Canonical::Iq4Xs => 23,
         Canonical::Bf16 => 30,
         Canonical::Nvfp4 => 40,
@@ -88,6 +89,19 @@ fn bf16_bytes(n: usize, seed: u64, amp: f32) -> Vec<u8> {
         out.extend_from_slice(&b.to_le_bytes());
     }
     out
+}
+
+fn realistic_quant_blocks(c: Canonical, nb: usize, seed: u64) -> Vec<u8> {
+    let mut data = finite_quant_blocks(c, nb, seed);
+    if c == Canonical::Q6K {
+        // `Q6_K` multiplies `d * int8_subscale[-128..127] * q6[-32..31]`; set `d = 1/1024` so weights
+        // sit in `[-3.84, 3.84]` (matching `Q8_0`) instead of `±123` saturating `tanhf` to `1.0f32`.
+        let d_bits = half::f16::from_f32(1.0 / 1024.0).to_bits().to_le_bytes();
+        for blk in data.chunks_exact_mut(c.block_bytes() as usize) {
+            blk[208..210].copy_from_slice(&d_bits);
+        }
+    }
+    data
 }
 
 fn write_glimmer_dflash2_gguf(
@@ -169,7 +183,7 @@ fn write_glimmer_dflash2_gguf(
             format!("{name}.weight"),
             vec![cols as u64, rows as u64],
             ggml_type_id(c),
-            finite_quant_blocks(c, nb, seed),
+            realistic_quant_blocks(c, nb, seed),
         ));
         if let Some(sc) = scale {
             tensors.push((format!("{name}.scale"), vec![1], 0, sc.to_le_bytes().to_vec()));
@@ -272,6 +286,37 @@ fn write_glimmer_gguf(
     canon: Canonical,
     distinct_scales: bool,
 ) -> Result<()> {
+    write_glimmer_gguf_with_head(
+        path,
+        n_layer,
+        n_embd,
+        n_ff,
+        n_head,
+        n_kv,
+        head_dim,
+        n_swa,
+        vocab,
+        canon,
+        canon,
+        distinct_scales,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_glimmer_gguf_with_head(
+    path: &Path,
+    n_layer: u32,
+    n_embd: u32,
+    n_ff: u32,
+    n_head: u32,
+    n_kv: u32,
+    head_dim: u32,
+    n_swa: u32,
+    vocab: u32,
+    canon: Canonical,
+    head_canon: Canonical,
+    distinct_scales: bool,
+) -> Result<()> {
     const ALIGN: u64 = 32;
     let is_swa: Vec<bool> = (0..n_layer as usize).map(|i| (i + 1) % 4 != 0).collect();
 
@@ -331,7 +376,7 @@ fn write_glimmer_gguf(
             format!("{name}.weight"),
             vec![cols as u64, rows as u64],
             ty,
-            finite_quant_blocks(c, nb, seed),
+            realistic_quant_blocks(c, nb, seed),
         ));
         if let Some(sc) = scale {
             tensors.push((format!("{name}.scale"), vec![1], 0, sc.to_le_bytes().to_vec()));
@@ -343,8 +388,8 @@ fn write_glimmer_gguf(
 
     let emb_c = Canonical::Q8;
     push_q(&mut tensors, "token_embd", n_embd, vocab, emb_c, None, None, 101);
-    let out_sc = if canon == Canonical::Nvfp4 { Some(1.15e-4) } else { None };
-    push_q(&mut tensors, "output", n_embd, vocab, canon, out_sc, None, 202);
+    let out_sc = if head_canon == Canonical::Nvfp4 { Some(1.15e-4) } else { None };
+    push_q(&mut tensors, "output", n_embd, vocab, head_canon, out_sc, None, 202);
     tensors.push(("output_norm.weight".into(), vec![n_embd as u64], 0, f32_bytes(n_embd as usize, 303, 1.0, 0.15)));
 
     let q_dim = n_head * head_dim;
@@ -747,5 +792,225 @@ fn glimmer_racecheck_all_kernels_smoke() -> Result<()> {
     let pos = eng.pos();
     let t1 = eng.step_m1(out[3], pos)?;
     assert!(t1 < 512);
+    Ok(())
+}
+
+struct EnvVarGuard(&'static str);
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: GPU test runs single-threaded (`--test-threads=1`).
+        unsafe { std::env::remove_var(self.0) };
+    }
+}
+
+#[test]
+fn glimmer_q6kp_and_q8p_screened_head_keep_dflash2_shortlist_and_verify32_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_q6kp_and_q8p_screened_head_keep_dflash2_shortlist_and_verify32_parity: no CUDA GPU");
+        return Ok(());
+    }
+
+    // SAFETY: GPU test runs single-threaded (`--test-threads=1`).
+    unsafe { std::env::set_var("LUNATIC_DFLASH2_VOCAB", "512") };
+    let _guard = EnvVarGuard("LUNATIC_DFLASH2_VOCAB");
+
+    // `vocab = 16384` (`>= 16384`) and `H = 256` (`H % 256 == 0`) activate `enable_q6kp_screen` / `enable_q8p_screen`
+    // while `req_sl + 1024 = 1536 < 16384` keeps `Df2QscShortlist` active (`shortlist_len() == Some(512)`).
+    // Test both pure `Q6_K`/`Q8_0` and `NVFP4` trunk + `Q6_K`/`Q8_0` head (`nvfp4_rep_sm120` trunk + `Q8_1_16` final norm!).
+    let vocab = 16384u32;
+    let blk24: [u32; 24] = [
+        7, 19, 31, 43, 61, 79, 103, 127, 151, 181, 211, 241, 277, 313, 353, 397, 443, 491, 547, 601,
+        659, 719, 787, 853,
+    ];
+
+    for &(trunk_c, head_c) in &[
+        (Canonical::Q6K, Canonical::Q6K),
+        (Canonical::Q8, Canonical::Q8),
+        (Canonical::Nvfp4, Canonical::Q6K),
+        (Canonical::Nvfp4, Canonical::Q8),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let gguf_p = tmp.path().join("glimmer_screen.gguf");
+        let qsc_p = tmp.path().join("glimmer_screen.qsc");
+        let df_p = tmp.path().join("dflash_screen.gguf");
+        let df_qsc_p = tmp.path().join("dflash_screen.qsc");
+
+        write_glimmer_gguf_with_head(
+            &gguf_p, 4, 256, 512, 32, 2, 128, 64, vocab, trunk_c, head_c, false,
+        )?;
+        write_glimmer_dflash2_gguf(
+            &df_p, 2, 256, 512, 32, 8, 128, 64, vocab, &[1, 2, 3, 4], trunk_c,
+        )?;
+
+        let g = Gguf::open(&gguf_p)?;
+        sidecar::build(&g, &qsc_p, 4096)?;
+        let sc = Sidecar::open(&qsc_p)?;
+        let dg = Gguf::open(&df_p)?;
+        sidecar::build(&dg, &df_qsc_p, 4096)?;
+        let dsc = Sidecar::open(&df_qsc_p)?;
+
+        let mut eng = GlimmerCuda::open_default(&g, &sc, 256, 64, false, Some((&dg, &dsc)), 15, Some(0))?;
+        assert!(eng.has_draft(), "({trunk_c:?}, {head_c:?}) expected active DFlash-2 draft");
+        if head_c == Canonical::Q6K {
+            assert!(eng.lm_head_is_q6kp(), "({trunk_c:?}, {head_c:?}) expected Q6KP screened head");
+        } else {
+            assert!(eng.lm_head_is_q8p(), "({trunk_c:?}, {head_c:?}) expected Q8P screened head");
+        }
+        assert_eq!(
+            eng.shortlist_len(),
+            Some(512),
+            "({trunk_c:?}, {head_c:?}) expected DFlash-2 shortlist_len() == Some(512)"
+        );
+
+        // 1. M = 1 screened `step_m1` matches unscreened `step_logits` argmax
+        for (pos, &tok) in [5u32, 42, 333, 1024, 4095].iter().enumerate() {
+            eng.reset()?;
+            for p in 0..pos {
+                let _ = eng.step_m1(blk24[p], p)?;
+            }
+            let screened_id = eng.step_m1(tok, pos)?;
+            eng.reset()?;
+            for p in 0..pos {
+                let _ = eng.step_m1(blk24[p], p)?;
+            }
+            let (_, logits) = eng.step_logits(tok, pos)?;
+            let unscreened_argmax = logits
+                .iter()
+                .copied()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .unwrap()
+                .0 as u32;
+            assert_eq!(
+                screened_id, unscreened_argmax,
+                "({trunk_c:?}, {head_c:?}) pos={pos}: screened step_m1={screened_id} != unscreened argmax={unscreened_argmax}"
+            );
+        }
+
+        // 2. M = 24 (`17 <= M <= 32` two-chunk `Q6KP`/`Q8P` path) `verify_batch_greedy` matches 24 sequential `step_m1` 24/24 bit-for-bit
+        eng.reset()?;
+        let v24 = eng.verify_batch_greedy(&blk24, 0)?;
+        eng.reset()?;
+        let mut s24 = Vec::with_capacity(blk24.len());
+        for (i, &t) in blk24.iter().enumerate() {
+            s24.push(eng.step_m1(t, i)?);
+        }
+        assert_eq!(
+            v24, s24,
+            "({trunk_c:?}, {head_c:?}) M=24 two-chunk screened verify_batch_greedy != sequential step_m1"
+        );
+
+        // 3. Full DFlash-2 greedy speculative generation with shortlist + screened head matches plain M = 1
+        let mut plain = GlimmerCuda::open_default(&g, &sc, 256, 64, false, None, 0, Some(0))?;
+        let prompt: Vec<u32> = (0..20u32).map(|i| (i * 37 + 13) % vocab).collect();
+        let (plain_out, _) = plain.generate_stream(&prompt, 24, None, &mut |_| true)?;
+        eng.reset()?;
+        let (spec_out, st) = eng.generate_stream(&prompt, 24, None, &mut |_| true)?;
+        assert_eq!(spec_out, plain_out, "({trunk_c:?}, {head_c:?}) DFlash-2 + screened head diverged from plain");
+        assert!(st.drafted > 0 && st.rounds > 0);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn glimmer_eval_logits_batch_invariance_and_ephemeral_slot_preservation() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_eval_logits_batch_invariance_and_ephemeral_slot_preservation: no CUDA GPU");
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("glimmer_batch.gguf");
+    let qsc_p = tmp.path().join("glimmer_batch.qsc");
+    write_glimmer_gguf(&gguf_p, 4, 256, 512, 32, 2, 128, 64, 512, Canonical::Nvfp4, false)?;
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+
+    let mut eng = GlimmerCuda::open_default(&g, &sc, 256, 64, false, None, 0, Some(0))?;
+    assert!(eng.prefix_slot_count() >= 2, "expected >= 2 prefix slots, got {}", eng.prefix_slot_count());
+    if eng.sm == cuda::runtime::Sm::Sm121a
+        && cuda::runtime::Device::get(0)?.total_mem()? >= 48 * (1usize << 30)
+    {
+        assert!(!eng.is_glob_kv_q8(), "expected FP16 Global KV on >= 48 GiB GB10 Sm121a");
+        assert_eq!(eng.prefix_slot_count(), 8, "expected 8 prefix slots on >= 48 GiB GB10 Sm121a");
+    } else {
+        let _ = eng.is_glob_kv_q8();
+    }
+
+    let chat_pfx: Vec<u32> = (0..32u32).map(|i| 50 + i).collect();
+    let mut chat_follow = chat_pfx.clone();
+    chat_follow.extend_from_slice(&[91, 92, 93]);
+    let (cold_chat_logits, _) = eng.eval_logits(&chat_follow)?;
+
+    let decision_pfx: Vec<u32> = (0..24u32).map(|i| 200 + i).collect();
+    let suffixes: [&[u32]; 3] = [&[11, 12], &[13, 14, 15], &[16]];
+
+    // Compute cold sequential reference logits for `decision_pfx ++ suf_i`
+    let mut seq_ref = Vec::with_capacity(suffixes.len());
+    for suf in &suffixes {
+        eng.reset()?;
+        let mut full = decision_pfx.clone();
+        full.extend_from_slice(suf);
+        let (l, _) = eng.eval_logits(&full)?;
+        seq_ref.push(l);
+    }
+
+    // Prime warm chat prefix (`ephemeral = false`)
+    eng.reset()?;
+    let primed = eng.prime_prefix_with_policy(&chat_pfx, false)?;
+    assert_eq!(primed, chat_pfx.len());
+
+    // (a) Empty suffix `&[]` returns `Err` containing `"empty suffix in eval_logits_batch"`
+    let bad_sufs: [&[u32]; 2] = [&[11, 12], &[]];
+    let err = eng
+        .eval_logits_batch(&decision_pfx, &bad_sufs)
+        .expect_err("empty suffix must fail");
+    assert!(
+        err.to_string().contains("empty suffix in eval_logits_batch"),
+        "unexpected error message: {err:#}"
+    );
+    assert!(eng.eval_logits_batch(&decision_pfx, &[])?.is_empty());
+
+    // (b) Batched logits match sequential `eval_logits(decision_pfx ++ suf_i)` within `< 1e-4`
+    let batched = eng.eval_logits_batch(&decision_pfx, &suffixes)?;
+    assert_eq!(batched.len(), suffixes.len());
+    for (qi, (b, r)) in batched.iter().zip(&seq_ref).enumerate() {
+        let diff = b.iter().zip(r).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-4, "question {qi} batched vs sequential max_diff={diff} >= 1e-4");
+    }
+
+    // (c) Reversing suffix order produces `0.000000` max abs delta
+    let rev_suffixes: [&[u32]; 3] = [suffixes[2], suffixes[1], suffixes[0]];
+    let rev_batched = eng.eval_logits_batch(&decision_pfx, &rev_suffixes)?;
+    for qi in 0..suffixes.len() {
+        let rev_qi = suffixes.len() - 1 - qi;
+        let delta = batched[qi]
+            .iter()
+            .zip(&rev_batched[rev_qi])
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(delta, 0.0, "question {qi} reverse-order delta={delta} != 0.000000");
+    }
+
+    // Even after multiple distinct ephemeral decision batches, the warm chat slot & its Global KV remain intact!
+    for round in 0..eng.prefix_slot_count() + 2 {
+        let other_pfx: Vec<u32> = (0..20u32).map(|i| 300 + (round as u32 * 7 + i) % 180).collect();
+        let _ = eng.eval_logits_batch(&other_pfx, &[&[21, 22], &[23, 24]])?;
+    }
+
+    // (d) `restore_prefix_or_reset` on a turn continuing `chat_pfx` still hits `chat_pfx.len()` and matches cold logits!
+    let hit = eng.restore_prefix_or_reset(&chat_follow)?;
+    assert_eq!(hit, chat_pfx.len(), "ephemeral decision evaluation evicted or invalidated warm chat slot");
+    let (warm_chat_logits, hit2) = eng.eval_logits(&chat_follow)?;
+    assert_eq!(hit2, chat_pfx.len());
+    let chat_diff = warm_chat_logits
+        .iter()
+        .zip(&cold_chat_logits)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(chat_diff < 1e-4, "warm chat logits after ephemeral decisions diff={chat_diff} >= 1e-4");
+
     Ok(())
 }
