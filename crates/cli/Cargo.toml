@@ -132,6 +132,7 @@ serve = { path = "../serve", default-features = false }
 serde_json.workspace = true
 tokenizer = { path = "../tokenizer" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
 half.workspace = true
 yaml-rust2 = { version = "0.11", default-features = false }
 

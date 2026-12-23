@@ -1,7 +1,9 @@
 //! Proxy configuration, discovery and residency.
 
 pub mod config;
+mod discovery;
 pub mod registry;
+mod route;
 
 #[cfg(test)]
 pub(crate) mod fixtures;
@@ -9,7 +11,12 @@ pub(crate) mod fixtures;
 pub use registry::{Entry, Kind, Registry};
 
 use anyhow::Result;
+use hyper::StatusCode;
 use std::path::Path;
+
+/// An HTTP status and message produced while validating or discovering a proxy route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Problem(pub(crate) StatusCode, pub(crate) String);
 
 /// Annotated sample configuration printed by `proxy --example-config`.
 pub const EXAMPLE: &str = include_str!("example.yaml");
