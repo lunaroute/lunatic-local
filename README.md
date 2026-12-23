@@ -50,6 +50,7 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | Task | Hardware | Measured result |
 | :--- | :--- | :--- |
 | [Edit Rust with Qwen4-35B (`BurstEdit`)](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | 259–288 tokens/s end to end (`300–341` decode); `762` tokens/s across 16 HF `NVFP4` slots |
+| [Run Muse Glimmer 1.5 30B (`NVFP4` & GGUF + `DFlash-2`)](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | `93–130` tokens/s `DFlash-2` tree (`120` `T=0.6`, `378` `BurstEdit` decode, `94` at `1M` `FP16` ctx) |
 | [Run Qwen 3.5 / 3.6 / 3.8 (`NVFP4` & GGUF)](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | Qwen3.5-122B-A10B `18` plain / `28` MTP; Qwen3.6-35B-A3B `78` plain / `106` MTP / `266` JSON DFlash-2 |
 | [Edit Python with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | Apple M4 · 16 GB | 131–134 tokens/s |
 | [Score two questions with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md) | Intel Arc B390 | 568 ms end to end |
@@ -251,7 +252,7 @@ Use `./target/release/lunatic-local` instead of `./lunatic-local` in the example
 
 ## Guides and reference
 
-- [Model and hardware recipes](recipes/) · [Qwen 3.x & `NVFP4` on DGX Spark](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) · [Vision](recipes/vision-mmproj-rtx3090.md) · [Translation](recipes/hy-mt3-1.8b/)
+- [Model and hardware recipes](recipes/) · [Muse Glimmer 1.5 on DGX Spark](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md) · [Qwen 3.x & `NVFP4` on DGX Spark](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) · [Vision](recipes/vision-mmproj-rtx3090.md) · [Translation](recipes/hy-mt3-1.8b/)
 - [Speech: CLI, HTTP, and embedded libraries](docs/SPEECH.md) · [CPU-only transcription](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) · [Whisper on CPU](recipes/whisper-v3/whisper-v3-cpu.md)
 - [CLI and HTTP API reference](AGENTS.md) · [Benchmarks and tuning](docs/BENCHMARKS.md)
 

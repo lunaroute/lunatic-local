@@ -462,6 +462,32 @@ Measured on the same **`sparky1`** (`1× NVIDIA GB10`, `sm_121a`, `48 SMs`, `121
 
 ---
 
+## Benchmarks (NVIDIA DGX Spark — `GB10`, 128 GB LPDDR5x, `sm_121a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4`, Multi-Quant & `DFlash-2` Tree / Sampled Suite)
+
+Measured on **`sparky1`** (`1× NVIDIA GB10` Grace Blackwell Superchip, `aarch64-unknown-linux-gnu`, `sm_121a` / Compute Capability `12.1`, `48 SMs`, `121.69 GiB` unified LPDDR5x @ `~273 GB/s` spec / **`233.5 GB/s` measured 48-SM `uint4 __ldcs` streaming read**, driver `580.196.07`, CUDA `13.0`, `0` `ptxas` stack spills across all `552` CUDA kernels) with zero environment flags required. Full serving & CLI recipe: [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md).
+
+All configurations run with lossless `FP16` SWA-2048 + Global NoPE KV (`kv=swa_f16+glob_f16`, cgroup-v2 + OS page-cache reclaimable headroom aware via `Context::memory_for_slots()`), 8 GPU `PrefixSlot`s, `102,400`-row GPU `.qsc` shortlist, `M <= 32` `Q6KP`/`Q8P` 4-bit screened 202k-vocab LM heads (`df2_w_output` retained for shortlist/sampled rows), zero-sync `32`-node (`NVFP4` `W4A16` default on `Sm121a`) / `16`-node (`.qsc` `IMMA`) best-first tree verification (`24/24` `glimmer_quality.py` identical replies vs `--no-draft`), backward-discounted `16×16` Viterbi Bellman DP (`gamma = 0.20`), and on-GPU `T > 0` speculative verification (`ink2_sample_rows_f32`).
+
+| Muse Glimmer 1.5 30B Checkpoint + `DFlash-2` (`ctx = 32,768`, `TP = 1`) | Total Mem (`FP16` KV) | `pp4096` Prefill | Plain `M=1` Decode (% of `233.5 GB/s` Roof) | `DFlash-2` Greedy LRU-512 (3-trial median) | `DFlash-2` Greedy (`T=0`) JSON / Code / Math | `DFlash-2` Sampled (`T=0.6`) JSON / Code / Math |
+|---|---:|---:|---:|---:|---:|---:|
+| **Official HF `NVFP4`** (`meta-models/…-NVFP4` + `…-NVFP4-assistant`) | `25.32 GiB` | **`2,480.2 tok/s`** | `14.77 tok/s` (**`94.4%`**, `220.3 GB/s`) | **`93.44 tok/s`** (`8.11` tok/rnd, best `96.46`*) | **`129.9 / 81.6 / 105.6 tok/s`** (`249/249` JSON) | **`119.8 / 64.3 / 88.0 tok/s`** |
+| **GGUF `NVFP4`** (`unsloth` + `dflash-NVFP4.gguf`) | `25.32 GiB` | `2,445.0 tok/s` | `14.76 tok/s` (**`94.3%`**, `220.2 GB/s`) | **`92.99 tok/s`** (`8.11` tok/rnd, best `93.71`) | **`129.7 / 86.4 / 106.4 tok/s`** (`249/249` JSON) | **`124.4 / 62.9 / 85.5 tok/s`** |
+| **Official HF `NVFP4` + BF16 Assistant** (`…-assistant -> Q8_0`) | `26.54 GiB` | `2,480.2 tok/s` | `14.77 tok/s` (`94.4%`) | `77.46 tok/s` (`7.30` tok/rnd) | **`125.4 / 69.9 / 112.7 tok/s`** (`12.40` tok/rnd JSON) | `111.2 / 60.5 / 74.9 tok/s` |
+| **Official Meta GGUF `INT4-Q4_K`** (`+ dflash-INT4-Q4_K.gguf`) | `25.32 GiB` | `845.1 tok/s` | `14.24 tok/s` (**`91.0%`**, `212.4 GB/s`) | **`86.94 tok/s`** (**`9.12` tok/rnd**) | **`94.8 / 58.2 / 82.2 tok/s`** (`249/249` J, `256/256` M) | **`94.8 / 54.3 / 69.9 tok/s`** |
+| **GGUF `UD-IQ4_XS`** (`unsloth` + `dflash-NVFP4.gguf`) | `25.36 GiB` | `850.5 tok/s` | `13.49 tok/s` (`86.4%`, `201.7 GB/s`) | `68.30 tok/s` (`7.86` tok/rnd) | `89.8 / 57.4 / 67.4 tok/s` (`249/249` J, `256/256` C) | `89.6 / 45.3 / 58.3 tok/s` |
+| **GGUF `UD-IQ2_M`** (`unsloth` + `dflash-Q4_K_M` / `dflash-NVFP4`) | `22.12 GiB` | `821.7 tok/s` | **`16.27 tok/s`** (`80.0%`, `186.8 GB/s`) | `60.75 tok/s` (`7.51` tok/rnd) | `88.6 / 53.7 / 67.5 tok/s` (`249/249` JSON) | `81.1 / 39.4 / 54.2 tok/s` |
+| **GGUF `Q8_0`** (`unsloth`, `Q8P` head + `dflash-NVFP4.gguf`) | `39.94 GiB` | `1,152.6 tok/s` | `8.10 tok/s` (**`95.5%`**, `222.9 GB/s`) | `45.94 tok/s` (`7.10` tok/rnd) | **`61.5 / 39.3 / 51.7 tok/s`** (`7.75×` J, `256/256` M) | **`62.4 / 34.1 / 49.1 tok/s`** (`8.07×` JSON) |
+
+*\*`93.44 tok/s` (`inv_temp = 0.65` default) and `96.46 tok/s` (`LUNATIC_GLIMMER_TREE_TEMP=0.75`, `8.38 tok/rnd`).*
+
+### Muse Glimmer 1.5 GB10 Live HTTP, Long-Context (`32K`–`1M`) & Calibrated Decisions Highlights
+
+- **End-to-End HTTP (`serve --ctx 131072`, HF `NVFP4`):** `scripts/glimmer_quality.py` **`24/24` identical replies & finish reasons** vs `--no-draft`; `scripts/compare_glimmer.py` (5-trial median, `512` tok) reaches **`95.4 tok/s` `code` (best `101.8`), `46.5 tok/s` `prose` (best `49.1`), and `142.7 tok/s` `copy` (best `162.1`)** (`LUNATIC_GLIMMER_TREE=16`: `88.5 / 43.3 / 151.4 tok/s`, best `copy` `163.6`); `T = 0.6` SSE reaches **`119.9 tok/s` decode (`114.1` E2E)** on JSON and **`64.3 tok/s` decode (`62.8` E2E)** on Python code; `"prediction"` `BurstEdit` (`1,800` out tok) sustains **`377.8 tok/s` decode (`309.3 tok/s` E2E)**; `reasoning_effort: "medium"` separates `to=self` (`reasoning_content`) and `to=user` (`content`) at **`68.8 tok/s` E2E** with zero leaked header tokens.
+- **Warm `33K` Multi-Turn Prefix Cache + Non-Evicting `/v1/decisions` & `/v1/systemone`:** Cold `33,146`-token HTTP Turn 1 (`14.77 s` TTFT, `2,243.4 tok/s`) drops to **`126.0 ms` Turn 2 (`33,160` cached)** and **`90.1 ms` Turn 3 (`33,214 / 33,243` cached, `164×` faster, `147.7 tok/s` decode) even after interleaved `POST /v1/decisions` (`4` Qs: `537.4 ms` cold -> `408.3 ms` warm, `0.00000000` reverse-order max delta) and `POST /v1/systemone` (`3` Qs in `413.7 ms`)**. `perf_glimmer --niah 32768` (`31,363` tok) and `--niah 131072` (`125,191` tok) both pass (`AMBER-QUARTZ-94812`).
+- **Full `1M` (`1,048,576`) Active Context with Lossless `FP16` KV + `32`-Node Tree:** Allocates in **`37.92 GiB` UMA** (`kv=swa_f16+glob_f16`, keeping 32-node tree verification active at **`93.75 tok/s`** LRU-512; **`31.82 GiB` UMA** with `--kv-q8` linear `DFlash-2`).
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
 Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).
