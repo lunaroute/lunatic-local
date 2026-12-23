@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const DF2_MAX_BLOCK: usize = 16;
-const DF2_MAX_TREE_NODES: usize = 32;
+const DF2_MAX_TREE_NODES: usize = 64;
 const DF2_TOPK_CHUNKS: usize = 32;
 const DF2_DEFAULT_SHORTLIST: usize = 49_152;
 const DF2_DYNAMIC_RING: usize = 4_096;
@@ -637,12 +637,15 @@ pub struct GlimmerDFlash2Cuda {
     propose16_warmed: bool,
     propose16_tree_warmed: bool,
     propose32_tree_warmed: bool,
+    propose64_tree_warmed: bool,
     propose8_graph: Option<GraphExec>,
     propose16_graph: Option<GraphExec>,
     propose16_tree_graph: Option<GraphExec>,
     propose32_tree_graph: Option<GraphExec>,
+    propose64_tree_graph: Option<GraphExec>,
     tree16_graph_dst: Option<(u64, u64, u32)>,
     tree32_graph_dst: Option<(u64, u64, u32)>,
+    tree64_graph_dst: Option<(u64, u64, u32)>,
 }
 
 impl GlimmerDFlash2Cuda {
@@ -881,7 +884,7 @@ impl GlimmerDFlash2Cuda {
             d_top_vals: DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?,
             d_top_ids: DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?,
             d_trans: DeviceBuffer::alloc(ctx, 16 * 1024)?,
-            d_tree_frame: DeviceBuffer::alloc(ctx, 256)?,
+            d_tree_frame: DeviceBuffer::alloc(ctx, 1024)?,
             d_out_block: DeviceBuffer::alloc(ctx, DF2_MAX_TREE_NODES * 4)?,
             d_tree_parents: DeviceBuffer::alloc(ctx, DF2_MAX_TREE_NODES * 4)?,
             d_splitk: DeviceBuffer::alloc(
@@ -897,12 +900,15 @@ impl GlimmerDFlash2Cuda {
             propose16_warmed: false,
             propose16_tree_warmed: false,
             propose32_tree_warmed: false,
+            propose64_tree_warmed: false,
             propose8_graph: None,
             propose16_graph: None,
             propose16_tree_graph: None,
             propose32_tree_graph: None,
+            propose64_tree_graph: None,
             tree16_graph_dst: None,
             tree32_graph_dst: None,
+            tree64_graph_dst: None,
         })
     }
 
@@ -1029,9 +1035,7 @@ impl GlimmerDFlash2Cuda {
         let use_pdl = false;
 
         let need_q8 = !self.w_fc.nvfp4_rep_sm120
-            || (33..256).contains(&count)
-            || env_flag("LUNATIC_NO_W4A16_SM120")
-            || env_flag("LUNATIC_NO_MXFP8_SM120");
+            || QscLinear::nvfp4_rep_needs_q8(kernels.sm, count);
         if need_q8 {
             let mut qa = QscQuantXArgs {
                 x_bf16: taps_bf16_ptr,
@@ -1092,7 +1096,7 @@ impl GlimmerDFlash2Cuda {
                 Df2Qkv::Fused { w_kv_commit, .. } => {
                     w_kv_commit.launch_prequant_w4a4(
                         kernels, stream, self.d_ctx_bf16.ptr(),
-                        self.d_ctx_q8.ptr(), self.d_ctx_ds.ptr(),
+                        ctx_q8, ctx_ds,
                         self.d_ctx_kv.ptr(), count, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     true
@@ -1100,12 +1104,12 @@ impl GlimmerDFlash2Cuda {
                 Df2Qkv::Split { w_k, w_v, .. } => {
                     w_k.launch_prequant_w4a4(
                         kernels, stream, self.d_ctx_bf16.ptr(),
-                        self.d_ctx_q8.ptr(), self.d_ctx_ds.ptr(),
+                        ctx_q8, ctx_ds,
                         self.d_ctx_kv.ptr(), count, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     w_v.launch_prequant_w4a4(
                         kernels, stream, self.d_ctx_bf16.ptr(),
-                        self.d_ctx_q8.ptr(), self.d_ctx_ds.ptr(),
+                        ctx_q8, ctx_ds,
                         self.d_ctx_v.ptr(), count, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     false
@@ -1206,8 +1210,7 @@ impl GlimmerDFlash2Cuda {
         };
         let need_q8 = !self.w_fc.nvfp4_rep_sm120
             || !lm_is_rep
-            || env_flag("LUNATIC_NO_W4A16_SM120")
-            || env_flag("LUNATIC_NO_SM120_NVFP4");
+            || QscLinear::nvfp4_rep_needs_q8(kernels.sm, block_m);
         let xn_q8 = if need_q8 { self.d_blk_xn_q8.ptr() } else { 0 };
         let xn_ds = if need_q8 { self.d_blk_xn_ds.ptr() } else { 0 };
         let conv_q8 = if need_q8 { self.d_blk_conv_q8.ptr() } else { 0 };
@@ -1252,8 +1255,8 @@ impl GlimmerDFlash2Cuda {
                 kernels,
                 stream,
                 self.d_blk_xn_bf16.ptr(),
-                self.d_blk_xn_q8.ptr(),
-                self.d_blk_xn_ds.ptr(),
+                xn_q8,
+                xn_ds,
                 self.d_blk_dyn.ptr(),
                 block_m,
                 1,
@@ -1287,7 +1290,7 @@ impl GlimmerDFlash2Cuda {
                 Df2Qkv::Fused { w_qkv, .. } => {
                     w_qkv.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
-                        self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
+                        conv_q8, conv_ds,
                         self.d_blk_qkv.ptr(), block_m, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     true
@@ -1295,17 +1298,17 @@ impl GlimmerDFlash2Cuda {
                 Df2Qkv::Split { w_q, w_k, w_v } => {
                     w_q.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
-                        self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
+                        conv_q8, conv_ds,
                         self.d_blk_qkv.ptr(), block_m, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     w_k.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
-                        self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
+                        conv_q8, conv_ds,
                         self.d_blk_k.ptr(), block_m, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     w_v.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
-                        self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
+                        conv_q8, conv_ds,
                         self.d_blk_v.ptr(), block_m, 1, 0.0, 0, false, sk_scratch,
                     )?;
                     false
@@ -1417,7 +1420,7 @@ impl GlimmerDFlash2Cuda {
             // 2c. Attention output + side-1 dynamic conv + residual add + ffn_norm
             lw.w_o.launch_prequant_w4a4(
                 kernels, stream, self.d_blk_attn_bf16.ptr(),
-                self.d_blk_attn_q8.ptr(), self.d_blk_attn_ds.ptr(),
+                attn_q8, attn_ds,
                 self.d_blk_sub_out.ptr(), block_m, 1, 0.0, 0, false, sk_scratch,
             )?;
             let mut c1 = GlimmerDf2Args {
@@ -1484,7 +1487,7 @@ impl GlimmerDFlash2Cuda {
                 Df2FfnGu::Fused(w) => {
                     w.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
-                        self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
+                        conv_q8, conv_ds,
                         self.d_blk_ffn_gu.ptr(), block_m, 1, 0.0, 0, true, sk_scratch,
                     )?;
                     true
@@ -1492,12 +1495,12 @@ impl GlimmerDFlash2Cuda {
                 Df2FfnGu::Split { w_gate, w_up } => {
                     w_gate.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
-                        self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
+                        conv_q8, conv_ds,
                         self.d_blk_ffn_gu.ptr(), block_m, 1, 0.0, 0, true, sk_scratch,
                     )?;
                     w_up.launch_prequant_w4a4(
                         kernels, stream, self.d_blk_conv_bf16.ptr(),
-                        self.d_blk_conv_q8.ptr(), self.d_blk_conv_ds.ptr(),
+                        conv_q8, conv_ds,
                         self.d_blk_ffn_up.ptr(), block_m, 1, 0.0, 0, true, sk_scratch,
                     )?;
                     false
@@ -1679,7 +1682,7 @@ impl GlimmerDFlash2Cuda {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.20f32)
             .clamp(0.0, 1.0);
-        let tree_n = tree_nodes.filter(|&tn| matches!(tn, 16 | 32) && block_m == 16 && self.cfg.block_size == 16);
+        let tree_n = tree_nodes.filter(|&tn| matches!(tn, 16 | 32 | 48 | 64) && block_m == 16 && self.cfg.block_size == 16);
         let mut trans_args = GlimmerDf2Args {
             p0: self.d_frame.ptr(),
             p1: self.d_sel_h.ptr(),
@@ -1900,13 +1903,18 @@ impl GlimmerDFlash2Cuda {
             copy_dtod_async(dst_tokens_ptr, self.d_out_block.ptr(), tree_nodes * 4, stream)?;
         }
         if dst_frame_ptr != 0 {
-            copy_dtod_async(dst_frame_ptr, self.d_tree_frame.ptr(), (3 + tree_nodes) * 4, stream)?;
+            let frame_bytes = if tree_nodes > 32 {
+                (4 + 2 * tree_nodes) * 4
+            } else {
+                (3 + tree_nodes) * 4
+            };
+            copy_dtod_async(dst_frame_ptr, self.d_tree_frame.ptr(), frame_bytes, stream)?;
         }
         Ok(())
     }
 
-    /// Enqueue a zero-sync `16`- or `32`-node best-first DFlash-2 tree proposal directly into
-    /// target `dst_tokens_ptr` (`[tree_nodes] u32`) and `dst_frame_ptr` (`[pos0, tree_nodes, 1, anc_mask...]`).
+    /// Enqueue a zero-sync `16`-, `32`-, `48`-, or `64`-node best-first DFlash-2 tree proposal directly into
+    /// target `dst_tokens_ptr` (`[tree_nodes] u32`) and `dst_frame_ptr` (`frame[2] == 1` or `2`).
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_propose_tree_block(
         &mut self,
@@ -1921,8 +1929,8 @@ impl GlimmerDFlash2Cuda {
         dst_frame_ptr: u64,
     ) -> Result<usize> {
         ensure!(
-            matches!(tree_nodes, 16 | 32),
-            "unsupported Glimmer DFlash-2 tree_nodes={tree_nodes} (expected 16 or 32)"
+            matches!(tree_nodes, 16 | 32 | 48 | 64),
+            "unsupported Glimmer DFlash-2 tree_nodes={tree_nodes} (expected 16, 32, 48, or 64)"
         );
         ensure!(self.cfg.block_size == 16, "DFlash-2 tree requires block_size=16");
         if !self.mask_embed_ready {
@@ -2001,6 +2009,33 @@ impl GlimmerDFlash2Cuda {
                     )?;
                 }
             }
+        } else if use_graph && tree_nodes == 64 {
+            if self.tree64_graph_dst != Some(dst_key) {
+                self.tree64_graph_dst = Some(dst_key);
+                self.propose64_tree_warmed = false;
+                self.propose64_tree_graph = None;
+            }
+            if let Some(exec) = &self.propose64_tree_graph {
+                exec.launch(stream)?;
+            } else if !self.propose64_tree_warmed {
+                self.launch_propose_tree_and_copy(
+                    kernels, stream, target_embed, target_w_out, 64, dst_tokens_ptr, dst_frame_ptr,
+                )?;
+                self.propose64_tree_warmed = true;
+            } else {
+                self.propose64_tree_graph = try_capture_graph(stream, || {
+                    self.launch_propose_tree_and_copy(
+                        kernels, stream, target_embed, target_w_out, 64, dst_tokens_ptr, dst_frame_ptr,
+                    )
+                })?;
+                if let Some(exec) = &self.propose64_tree_graph {
+                    exec.launch(stream)?;
+                } else {
+                    self.launch_propose_tree_and_copy(
+                        kernels, stream, target_embed, target_w_out, 64, dst_tokens_ptr, dst_frame_ptr,
+                    )?;
+                }
+            }
         } else {
             self.launch_propose_tree_and_copy(
                 kernels, stream, target_embed, target_w_out, tree_nodes, dst_tokens_ptr, dst_frame_ptr,
@@ -2013,20 +2048,25 @@ impl GlimmerDFlash2Cuda {
         &self,
         tree_nodes: usize,
         out_block: &mut Vec<u32>,
-        out_parents: &mut [u32; 32],
+        out_parents: &mut [u32],
     ) -> Result<()> {
         ensure!(
             (1..=DF2_MAX_TREE_NODES).contains(&tree_nodes),
             "invalid tree_nodes={tree_nodes}"
         );
+        ensure!(
+            out_parents.len() >= tree_nodes,
+            "out_parents len {} < tree_nodes {tree_nodes}",
+            out_parents.len()
+        );
         out_block.resize(tree_nodes, 0);
         self.d_out_block.read(0, bytemuck::cast_slice_mut(&mut out_block[..tree_nodes]))?;
-        *out_parents = [0u32; 32];
+        out_parents.fill(0);
         self.d_tree_parents.read(0, bytemuck::cast_slice_mut(&mut out_parents[..tree_nodes]))?;
         Ok(())
     }
 
-    /// Synchronously propose a `16`- or `32`-node DFlash-2 tree (`out_block[0] = anchor`,
+    /// Synchronously propose a `16`..`64`-node DFlash-2 tree (`out_block[0] = anchor`,
     /// `out_parents[0] = 0`, `out_parents[i] = parent(i)` for `1..tree_nodes`).
     #[allow(clippy::too_many_arguments)]
     pub fn propose_tree_block(
@@ -2039,7 +2079,7 @@ impl GlimmerDFlash2Cuda {
         pos: usize,
         tree_nodes: usize,
         out_block: &mut Vec<u32>,
-        out_parents: &mut [u32; 32],
+        out_parents: &mut [u32],
     ) -> Result<usize> {
         let want = self.enqueue_propose_tree_block(
             kernels,

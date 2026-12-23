@@ -174,29 +174,39 @@ fn main() -> anyhow::Result<()> {
         let dec_top = dec_log.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
         eprintln!("  prefill vs decode ({} toks): max_abs={max_pf:.5} | pf_top={pf_top} dec_top={dec_top}", test_toks.len());
 
-        let blk32: [u32; 32] = [
+        let blk64: [u32; 64] = [
+            200000, 9906, 11, 1268, 527, 499, 30, 198,
+            40, 1097, 264, 15228, 315, 279, 1917, 13,
+            358, 1097, 3885, 389, 264, 4221, 828, 315,
+            279, 1887, 323, 1202, 11478, 369, 499, 13,
             200000, 9906, 11, 1268, 527, 499, 30, 198,
             40, 1097, 264, 15228, 315, 279, 1917, 13,
             358, 1097, 3885, 389, 264, 4221, 828, 315,
             279, 1887, 323, 1202, 11478, 369, 499, 13,
         ];
         eng.reset()?;
-        let mut d_ids = Vec::with_capacity(32);
-        for (i, &t) in blk32.iter().enumerate() {
+        let mut d_ids = Vec::with_capacity(64);
+        for (i, &t) in blk64.iter().enumerate() {
             d_ids.push(eng.step_m1(t, i)?);
         }
 
         eng.reset()?;
-        let v16 = eng.verify_block_check_n(&blk32[..16])?;
+        let v16 = eng.verify_block_check_n(&blk64[..16])?;
         let m16 = v16.iter().zip(&d_ids[..16]).filter(|(a, b)| a == b).count();
         eprintln!("  verify_block16 vs decode: {m16}/16 exact argmax matches");
         anyhow::ensure!(m16 == 16, "verify_block16 mismatch: {v16:?} vs {:?}", &d_ids[..16]);
 
         eng.reset()?;
-        let v32 = eng.verify_block_check_n(&blk32)?;
-        let m32 = v32.iter().zip(&d_ids).filter(|(a, b)| a == b).count();
+        let v32 = eng.verify_block_check_n(&blk64[..32])?;
+        let m32 = v32.iter().zip(&d_ids[..32]).filter(|(a, b)| a == b).count();
         eprintln!("  verify_block32 vs decode: {m32}/32 exact argmax matches");
-        anyhow::ensure!(m32 == 32, "verify_block32 mismatch: {v32:?} vs {d_ids:?}");
+        anyhow::ensure!(m32 == 32, "verify_block32 mismatch: {v32:?} vs {:?}", &d_ids[..32]);
+
+        eng.reset()?;
+        let v64 = eng.verify_block_check_n(&blk64)?;
+        let m64 = v64.iter().zip(&d_ids).filter(|(a, b)| a == b).count();
+        eprintln!("  verify_block64 vs decode: {m64}/64 exact argmax matches");
+        anyhow::ensure!(m64 == 64, "verify_block64 mismatch: {v64:?} vs {d_ids:?}");
         return Ok(());
     }
 

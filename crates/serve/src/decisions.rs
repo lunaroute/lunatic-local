@@ -1859,16 +1859,30 @@ pub fn evaluate_decisions(
                 answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
             }
         } else if let Some((orig_idx, label_groups, suffix_ids)) = eval_items.into_iter().next() {
-            let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len());
-            full_ids.extend_from_slice(&shared_prefix_ids);
-            full_ids.extend_from_slice(&suffix_ids);
-            total_input_tokens += full_ids.len();
-            let (logits, cached) = eng
-                .eval_logits(&full_ids)
-                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
-            total_cached_tokens += cached;
-            let probs = score_label_groups(&eng.tok, &logits, &label_groups);
-            answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
+            if !shared_prefix_ids.is_empty()
+                && !suffix_ids.is_empty()
+                && eng.prefers_ephemeral_single_decision_batch()
+            {
+                total_input_tokens += shared_prefix_ids.len() + suffix_ids.len();
+                let (mut logits_batch, cached) = eng
+                    .eval_logits_batch(&shared_prefix_ids, &[suffix_ids.as_slice()])
+                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits_batch: {e}")))?;
+                total_cached_tokens += cached;
+                let logits = logits_batch.pop().unwrap_or_default();
+                let probs = score_label_groups(&eng.tok, &logits, &label_groups);
+                answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
+            } else {
+                let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len());
+                full_ids.extend_from_slice(&shared_prefix_ids);
+                full_ids.extend_from_slice(&suffix_ids);
+                total_input_tokens += full_ids.len();
+                let (logits, cached) = eng
+                    .eval_logits(&full_ids)
+                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
+                total_cached_tokens += cached;
+                let probs = score_label_groups(&eng.tok, &logits, &label_groups);
+                answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
+            }
         }
 
         let ordered_answers = answers

@@ -113,7 +113,7 @@ enum GlWorkerCmd {
     PopChatGlob,
     Prefill { prompt: Vec<u32>, want_last_logits: bool, df2_win: usize },
     AdvanceM1 { tok: u32, pos: usize, want_logits: bool },
-    VerifyTree { toks: Vec<u32>, pos0: usize, parents: [u32; 32] },
+    VerifyTree { toks: Vec<u32>, pos0: usize, parents: [u32; 64] },
     VerifyBatchGreedy { toks: Vec<u32>, pos0: usize },
     VerifyBatchLogits { toks: Vec<u32>, pos0: usize },
     CompactTree { pos: usize, path: [usize; 16], count: usize },
@@ -151,13 +151,13 @@ impl Drop for GlRank1Handle {
 pub const GLIMMER_DEFAULT_CHUNK_LARGE_VRAM: usize = 4096;
 pub const GLIMMER_DEFAULT_CHUNK_STD: usize = 512;
 const GLIMMER_MAX_DFLASH_M: usize = 16;
-const GLIMMER_MAX_VERIFY_M: usize = 32;
-const GLIMMER_MAX_BURST_M: usize = 32;
+const GLIMMER_MAX_VERIFY_M: usize = 64;
+const GLIMMER_MAX_BURST_M: usize = 64;
 const GLIMMER_HEAD_PARTS: usize = 64;
 const GLIMMER_MAX_SPLIT_K: usize = 96;
-const GLIMMER_PART_ROWS_CAP: usize = 4096; // >= 32 * 96 (3072) and covers m <= 512 tail Split-K!
+const GLIMMER_PART_ROWS_CAP: usize = 6144; // >= 64 * 96 (6144) and covers m <= 512 tail Split-K!
 const GLIMMER_PF_RING_SLOTS: usize = 8;
-const GLIMMER_FRAME_SLOT_BYTES: usize = 256;
+const GLIMMER_FRAME_SLOT_BYTES: usize = 1024;
 pub const GLIMMER_DEFAULT_TAPS: [usize; 5] = [2, 14, 26, 38, 50];
 
 #[inline]
@@ -601,7 +601,7 @@ impl GlimmerWeights {
         let df2_w_output = if local.can_shard_vocab(cfg) && want_df2_unpacked {
             Some(QscLinear::upload_full(ctx, sc, "output.weight", out_sc, false)?)
         } else if local.n == 1
-            && (w_output.is_q6kp() || w_output.is_q8p())
+            && w_output.is_q6kp()
             && (want_df2_unpacked || eff_free >= (1usize << 30))
         {
             Some(QscLinear::upload_full(ctx, sc, "output.weight", out_sc, false)?)
@@ -744,6 +744,7 @@ impl GlimmerScratch {
         let max_in_dim = h.max(q_dim).max(n_ff);
         let max_out_dim = qkvg_dim.max(2 * n_ff).max(h);
         let (_, vocab) = local.vocab_range(cfg);
+        let head_parts_cap = vocab.div_ceil(128).max(GLIMMER_HEAD_PARTS);
         let verify_cap = GLIMMER_MAX_VERIFY_M.max(1);
         let burst_cap = GLIMMER_MAX_BURST_M.max(verify_cap);
         let max_rows = max_rows.max(burst_cap);
@@ -787,8 +788,8 @@ impl GlimmerScratch {
             d_ffn_ds: DeviceBuffer::alloc(ctx, (max_rows * (n_ff / 16) * 8).max(64))?,
             d_taps_bf16: DeviceBuffer::alloc(ctx, (max_rows * n_taps.max(1) * h * 2).max(64))?,
             d_logits: DeviceBuffer::alloc(ctx, (burst_cap * vocab * 4).max(64))?,
-            d_arg_vals: DeviceBuffer::alloc(ctx, (burst_cap * GLIMMER_HEAD_PARTS * 4).max(64))?,
-            d_arg_idxs: DeviceBuffer::alloc(ctx, (burst_cap * GLIMMER_HEAD_PARTS * 4).max(64))?,
+            d_arg_vals: DeviceBuffer::alloc(ctx, (burst_cap * head_parts_cap * 4).max(64))?,
+            d_arg_idxs: DeviceBuffer::alloc(ctx, (burst_cap * head_parts_cap * 4).max(64))?,
             d_next_ids: DeviceBuffer::alloc(ctx, (burst_cap * 4).max(64))?,
             d_sample_temps: DeviceBuffer::alloc(ctx, (burst_cap * 4 * 4).max(64))?,
             d_sample_seeds: DeviceBuffer::alloc(ctx, (burst_cap * 8).max(64))?,
@@ -856,12 +857,14 @@ pub struct GlimmerCuda {
     graph_verify16: Option<GraphExec>,
     graph_verify16_logits: Option<GraphExec>,
     graph_verify32: Option<GraphExec>,
+    graph_verify64: Option<GraphExec>,
     m1_argmax_warmed: bool,
     m1_logits_warmed: bool,
     verify8_warmed: bool,
     verify16_warmed: bool,
     verify16_logits_warmed: bool,
     verify32_warmed: bool,
+    verify64_warmed: bool,
     vram_baseline_free: usize,
     uma_allocated_bytes: usize,
     tp: Option<GlTpState>,
@@ -1304,12 +1307,14 @@ impl GlimmerCuda {
             graph_verify16: None,
             graph_verify16_logits: None,
             graph_verify32: None,
+            graph_verify64: None,
             m1_argmax_warmed: false,
             m1_logits_warmed: false,
             verify8_warmed: false,
             verify16_warmed: false,
             verify16_logits_warmed: false,
             verify32_warmed: false,
+            verify64_warmed: false,
             vram_baseline_free: free_before,
             uma_allocated_bytes,
             tp,
@@ -1382,6 +1387,29 @@ impl GlimmerCuda {
 
     pub fn lm_head_is_q8p(&self) -> bool {
         self.weights.w_output.is_q8p()
+    }
+
+    pub fn has_duplicate_df2_w_output(&self) -> bool {
+        self.weights.df2_w_output.is_some()
+    }
+
+    pub fn runtime_burst_cap(&self) -> usize {
+        if let Some(v) = std::env::var("LUNATIC_GLIMMER_BURST_M")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            return v.clamp(2, GLIMMER_MAX_BURST_M);
+        }
+        let trunk_nvfp4_rep = self
+            .weights
+            .layers
+            .first()
+            .is_some_and(|l| l.w_o.nvfp4_rep_sm120);
+        if matches!(self.kernels.sm, Sm::Sm121a) && trunk_nvfp4_rep && self.tp.is_none() {
+            64
+        } else {
+            32
+        }
     }
 
     pub fn has_draft(&self) -> bool {
@@ -1889,21 +1917,26 @@ impl GlimmerCuda {
         let use_pdl = false;
         let norm_threads: u32 = if h >= 2048 && (h % 512 == 0) { 512 } else { 256 };
         let splitk_scratch = Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len()));
-        // When `sm_120a` repacked `W4A4` / `W4A16` (`m <= 32`) / `MXFP8` (`m >= 256`) kernels are active, no trunk projection reads `Q8_1_16`!
+        // When `sm_120a`/`sm_121a` repacked `W4A4` / `W4A16` / `MXFP8` kernels are active, no trunk projection reads `Q8_1_16`!
         let trunk_nvfp4_rep = self
             .weights
             .layers
             .first()
             .is_some_and(|l| l.w_o.nvfp4_rep_sm120);
         let need_q8 = !trunk_nvfp4_rep
-            || (33..256).contains(&m)
-            || env_flag("LUNATIC_NO_W4A16_SM120")
-            || env_flag("LUNATIC_NO_MXFP8_SM120")
-            || env_flag("LUNATIC_NO_SM120_NVFP4");
-        let final_need_q8 = need_q8
-            || !self.weights.w_output.nvfp4_rep_sm120
-            || ((self.weights.w_output.is_q6kp() || self.weights.w_output.is_q8p())
-                && matches!(head, GlimmerHeadMode::LastArgmax | GlimmerHeadMode::VerifyArgmaxAll));
+            || QscLinear::nvfp4_rep_needs_q8(self.kernels.sm, m);
+        let head_m_est = match head {
+            GlimmerHeadMode::None => 0,
+            GlimmerHeadMode::LastArgmax | GlimmerHeadMode::LastLogits => 1,
+            GlimmerHeadMode::VerifyArgmaxAll
+            | GlimmerHeadMode::VerifyLogitsAll
+            | GlimmerHeadMode::AllLogitsScaled => m,
+        };
+        let final_need_q8 = head != GlimmerHeadMode::None
+            && (!self.weights.w_output.nvfp4_rep_sm120
+                || QscLinear::nvfp4_rep_needs_q8(self.kernels.sm, head_m_est)
+                || ((self.weights.w_output.is_q6kp() || self.weights.w_output.is_q8p())
+                    && matches!(head, GlimmerHeadMode::LastArgmax | GlimmerHeadMode::VerifyArgmaxAll)));
         let xn_q8_ptr = if need_q8 { self.scratch.d_xn_q8.ptr() } else { 0 };
         let xn_ds_ptr = if need_q8 { self.scratch.d_xn_ds.ptr() } else { 0 };
         let attn_q8_ptr = if need_q8 { self.scratch.d_attn_q8.ptr() } else { 0 };
@@ -1950,8 +1983,8 @@ impl GlimmerCuda {
                         &self.kernels,
                         &self.stream,
                         self.scratch.d_xn_bf16.ptr(),
-                        self.scratch.d_xn_q8.ptr(),
-                        self.scratch.d_xn_ds.ptr(),
+                        xn_q8_ptr,
+                        xn_ds_ptr,
                         self.scratch.d_qkvg.ptr(),
                         m,
                         1,
@@ -1966,22 +1999,22 @@ impl GlimmerCuda {
                 DevGlimmerQkvg::Split { w_q, w_k, w_v, w_gate } => {
                     w_q.launch_prequant_w4a4(
                         &self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(),
-                        self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(),
+                        xn_q8_ptr, xn_ds_ptr,
                         self.scratch.d_qkvg.ptr(), m, 1, 0.0, 0, false, splitk_scratch,
                     )?;
                     w_k.launch_prequant_w4a4(
                         &self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(),
-                        self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(),
+                        xn_q8_ptr, xn_ds_ptr,
                         self.scratch.d_k.ptr(), m, 1, 0.0, 0, false, splitk_scratch,
                     )?;
                     w_v.launch_prequant_w4a4(
                         &self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(),
-                        self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(),
+                        xn_q8_ptr, xn_ds_ptr,
                         self.scratch.d_v.ptr(), m, 1, 0.0, 0, false, splitk_scratch,
                     )?;
                     w_gate.launch_prequant_w4a4(
                         &self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(),
-                        self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(),
+                        xn_q8_ptr, xn_ds_ptr,
                         self.scratch.d_gate.ptr(), m, 1, 0.0, 0, false, splitk_scratch,
                     )?;
                     (false, self.scratch.d_gate.ptr(), q_dim as i32)
@@ -2100,8 +2133,8 @@ impl GlimmerCuda {
                 &self.kernels,
                 &self.stream,
                 self.scratch.d_attn_bf16.ptr(),
-                self.scratch.d_attn_q8.ptr(),
-                self.scratch.d_attn_ds.ptr(),
+                attn_q8_ptr,
+                attn_ds_ptr,
                 sub_proj_ptr,
                 m,
                 sub_proj_mode,
@@ -2184,8 +2217,8 @@ impl GlimmerCuda {
                         &self.kernels,
                         &self.stream,
                         gu_x_bf16,
-                        self.scratch.d_xn_q8.ptr(),
-                        self.scratch.d_xn_ds.ptr(),
+                        xn_q8_ptr,
+                        xn_ds_ptr,
                         self.scratch.d_ffn_gu.ptr(),
                         m,
                         1,
@@ -2199,12 +2232,12 @@ impl GlimmerCuda {
                 DevGlimmerFfnGu::Split { w_gate, w_up } => {
                     w_gate.launch_prequant_w4a4(
                         &self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(),
-                        self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(),
+                        xn_q8_ptr, xn_ds_ptr,
                         self.scratch.d_ffn_gu.ptr(), m, 1, 0.0, 0, true, splitk_scratch,
                     )?;
                     w_up.launch_prequant_w4a4(
                         &self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(),
-                        self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(),
+                        xn_q8_ptr, xn_ds_ptr,
                         self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0, true, splitk_scratch,
                     )?;
                     false
@@ -2290,8 +2323,8 @@ impl GlimmerCuda {
                 &self.kernels,
                 &self.stream,
                 down_x_bf16,
-                self.scratch.d_ffn_q8.ptr(),
-                self.scratch.d_ffn_ds.ptr(),
+                ffn_q8_ptr,
+                ffn_ds_ptr,
                 sub_proj_ptr,
                 m,
                 sub_proj_mode,
@@ -2359,11 +2392,32 @@ impl GlimmerCuda {
         let q8_off = (row0 * h) as u64;
         let ds_off = (row0 * (h / 16) * 8) as u64;
 
-        // Fast 4-bit `Q6KP` / `Q8P` screened greedy argmax (`M = 1..32`, chunked `<= 16` rows per call).
+        // Fused two-stage greedy `NVFP4` `w_output` argmax (`0` `[M, vocab]` F32 `d_logits` write/read).
+        if self.tp.is_none()
+            && matches!(head, GlimmerHeadMode::LastArgmax | GlimmerHeadMode::VerifyArgmaxAll)
+            && (1..=GLIMMER_MAX_BURST_M).contains(&head_m)
+            && self.weights.w_output.nvfp4_rep_sm120
+            && self.cfg.logit_scale > 0.0
+            && self.cfg.final_logit_softcapping >= 0.0
+            && !env_flag("LUNATIC_NO_FUSED_NVFP4_ARGMAX")
+            && self.weights.w_output.launch_nvfp4_w4a16_greedy_argmax(
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_xn_bf16.ptr() + bf_off,
+                head_m,
+                self.scratch.d_arg_vals.ptr(),
+                self.scratch.d_arg_idxs.ptr(),
+                self.scratch.d_next_ids.ptr(),
+            )?
+        {
+            return Ok(());
+        }
+
+        // Fast 4-bit `Q6KP` / `Q8P` screened greedy argmax (`M = 1..64`, chunked `<= 16` rows per call).
         // `softcap * tanh(z * logit_scale / softcap)` is strictly monotonically increasing for `logit_scale > 0`.
         if self.tp.is_none()
             && matches!(head, GlimmerHeadMode::LastArgmax | GlimmerHeadMode::VerifyArgmaxAll)
-            && (1..=32).contains(&head_m)
+            && (1..=GLIMMER_MAX_BURST_M).contains(&head_m)
             && (self.weights.w_output.is_q6kp() || self.weights.w_output.is_q8p())
             && self.cfg.logit_scale > 0.0
             && self.cfg.final_logit_softcapping >= 0.0
@@ -2427,8 +2481,8 @@ impl GlimmerCuda {
                     &self.kernels,
                     &self.stream,
                     self.scratch.d_xn_bf16.ptr() + bf_off + (done * h * 2) as u64,
-                    self.scratch.d_xn_q8.ptr() + q8_off + (done * h) as u64,
-                    self.scratch.d_xn_ds.ptr() + ds_off + (done * (h / 16) * 8) as u64,
+                    if final_need_q8 { self.scratch.d_xn_q8.ptr() + q8_off + (done * h) as u64 } else { 0 },
+                    if final_need_q8 { self.scratch.d_xn_ds.ptr() + ds_off + (done * (h / 16) * 8) as u64 } else { 0 },
                     self.scratch.d_logits.ptr() + (done * v_local * 4) as u64,
                     take,
                     1,
@@ -2444,8 +2498,8 @@ impl GlimmerCuda {
                 &self.kernels,
                 &self.stream,
                 self.scratch.d_xn_bf16.ptr() + bf_off,
-                self.scratch.d_xn_q8.ptr() + q8_off,
-                self.scratch.d_xn_ds.ptr() + ds_off,
+                if final_need_q8 { self.scratch.d_xn_q8.ptr() + q8_off } else { 0 },
+                if final_need_q8 { self.scratch.d_xn_ds.ptr() + ds_off } else { 0 },
                 self.scratch.d_logits.ptr(),
                 head_m,
                 1,
@@ -2777,14 +2831,33 @@ impl GlimmerCuda {
     }
 
     fn enqueue_verify_tree_preloaded(&mut self, pos0: usize, tree_m: usize) -> Result<()> {
-        ensure!(matches!(tree_m, 16 | 32), "enqueue_verify_tree_preloaded expects 16 or 32, got {tree_m}");
+        ensure!(
+            matches!(tree_m, 16 | 32 | 48 | 64),
+            "enqueue_verify_tree_preloaded expects 16, 32, 48, or 64, got {tree_m}"
+        );
         self.note_glob_kv_dirtied(pos0, tree_m);
         self.launch_or_capture_verify_argmax(tree_m)
     }
 
     fn launch_or_capture_verify_argmax(&mut self, m: usize) -> Result<()> {
-        let use_graph = !env_flag("INK_NO_GRAPH") && matches!(m, 8 | 16 | 32);
-        if use_graph && m == 32 {
+        let use_graph = !env_flag("INK_NO_GRAPH") && matches!(m, 8 | 16 | 32 | 64);
+        if use_graph && m == 64 {
+            if let Some(exec) = &self.graph_verify64 {
+                exec.launch(&self.stream)?;
+            } else if !self.verify64_warmed {
+                self.launch_trunk_body(64, GlimmerHeadMode::VerifyArgmaxAll)?;
+                self.verify64_warmed = true;
+            } else {
+                self.graph_verify64 = try_capture_graph(&self.stream, || {
+                    self.launch_trunk_body(64, GlimmerHeadMode::VerifyArgmaxAll)
+                })?;
+                if let Some(exec) = &self.graph_verify64 {
+                    exec.launch(&self.stream)?;
+                } else {
+                    self.launch_trunk_body(64, GlimmerHeadMode::VerifyArgmaxAll)?;
+                }
+            }
+        } else if use_graph && m == 32 {
             if let Some(exec) = &self.graph_verify32 {
                 exec.launch(&self.stream)?;
             } else if !self.verify32_warmed {
@@ -2841,20 +2914,42 @@ impl GlimmerCuda {
     fn enqueue_verify_graph(&mut self, m: usize, pos0: usize, tree_parents: Option<&[u32]>) -> Result<()> {
         self.note_glob_kv_dirtied(pos0, m);
         if let Some(parents) = tree_parents {
-            ensure!(m <= 32 && parents.len() >= m, "invalid tree verify width {m}");
-            let mut fr = [0u32; 35];
-            fr[0] = pos0 as u32;
-            fr[1] = m as u32;
-            fr[2] = 1;
-            fr[3] = 1;
-            for i in 1..m {
-                let p = parents[i] as usize;
-                ensure!(p < i, "invalid Glimmer tree parent {p} for node {i}");
-                fr[3 + i] = fr[3 + p] | (1u32 << i);
+            ensure!(m <= 64 && parents.len() >= m, "invalid tree verify width {m}");
+            if m > 32 {
+                let mut fr = [0u32; 4 + 2 * 64];
+                fr[0] = pos0 as u32;
+                fr[1] = m as u32;
+                fr[2] = 2;
+                fr[3] = 0;
+                let mut masks64 = [0u64; 64];
+                masks64[0] = 1u64;
+                for i in 1..m {
+                    let p = parents[i] as usize;
+                    ensure!(p < i, "invalid Glimmer tree parent {p} for node {i}");
+                    masks64[i] = masks64[p] | (1u64 << i);
+                }
+                for i in 0..m {
+                    fr[4 + 2 * i] = masks64[i] as u32;
+                    fr[4 + 2 * i + 1] = (masks64[i] >> 32) as u32;
+                }
+                self.scratch
+                    .d_frame
+                    .write_async(0, bytemuck::cast_slice(&fr[..4 + 2 * m]), &self.stream)?;
+            } else {
+                let mut fr = [0u32; 35];
+                fr[0] = pos0 as u32;
+                fr[1] = m as u32;
+                fr[2] = 1;
+                fr[3] = 1;
+                for i in 1..m {
+                    let p = parents[i] as usize;
+                    ensure!(p < i, "invalid Glimmer tree parent {p} for node {i}");
+                    fr[3 + i] = fr[3 + p] | (1u32 << i);
+                }
+                self.scratch
+                    .d_frame
+                    .write_async(0, bytemuck::cast_slice(&fr[..3 + m]), &self.stream)?;
             }
-            self.scratch
-                .d_frame
-                .write_async(0, bytemuck::cast_slice(&fr[..3 + m]), &self.stream)?;
         } else {
             let frame = [pos0 as u32, m as u32, 0u32, 0u32];
             self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
@@ -2918,11 +3013,15 @@ impl GlimmerCuda {
         };
         match std::env::var("LUNATIC_GLIMMER_TREE").ok().as_deref().map(str::trim) {
             Some("0" | "false" | "off" | "no") => 0,
+            Some("64") => 64,
+            Some("48") => 48,
             Some("32") => 32,
             Some("16") => 16,
             Some("1" | "true" | "on" | "yes") | None => default_tree,
             Some(other) => match other.parse::<usize>() {
                 Ok(0) => 0,
+                Ok(n) if n >= 64 => 64,
+                Ok(n) if n >= 48 => 48,
                 Ok(n) if n > 16 => 32,
                 Ok(_) => 16,
                 Err(_) => default_tree,
@@ -2930,9 +3029,12 @@ impl GlimmerCuda {
         }
     }
 
-    fn verify_tree_greedy(&mut self, toks: &[u32], pos0: usize, parents: &[u32; 32]) -> Result<Vec<u32>> {
+    fn verify_tree_greedy(&mut self, toks: &[u32], pos0: usize, parents: &[u32; 64]) -> Result<Vec<u32>> {
         let m = toks.len();
-        ensure!(matches!(m, 16 | 32), "verify_tree_greedy expects 16 or 32 nodes, got {m}");
+        ensure!(
+            matches!(m, 16 | 32 | 48 | 64),
+            "verify_tree_greedy expects 16, 32, 48, or 64 nodes, got {m}"
+        );
         ensure!(pos0 + m <= self.ctx_cap, "GlimmerCuda tree verify context overflow: {} > {}", pos0 + m, self.ctx_cap);
         if let Some(r1) = &self.rank1 {
             r1.send(GlWorkerCmd::VerifyTree {
@@ -2942,7 +3044,7 @@ impl GlimmerCuda {
             })?;
         }
         self.ctx.bind()?;
-        let mut t_i32 = [0i32; 32];
+        let mut t_i32 = [0i32; 64];
         for (i, &t) in toks.iter().enumerate() {
             t_i32[i] = t as i32;
         }
@@ -2979,7 +3081,7 @@ impl GlimmerCuda {
         let mut packed_lo = 0u64;
         let mut packed_hi = 0u64;
         for r in 0..count {
-            ensure!(path[r] < 32, "invalid tree path physical slot {} >= 32", path[r]);
+            ensure!(path[r] < 64, "invalid tree path physical slot {} >= 64", path[r]);
             packed_lo |= ((path[r] as u64) & 15u64) << (4 * r);
             packed_hi |= (((path[r] as u64) >> 4) & 15u64) << (4 * r);
         }
@@ -3438,7 +3540,7 @@ impl GlimmerCuda {
             if max_step >= 2 && rem_ctx >= 2 {
                 if let Some(ref mut d) = sam {
                     let burst_cap = if !self.has_draft() || prediction_tokens.is_some() || d.is_locked() {
-                        GLIMMER_MAX_BURST_M
+                        self.runtime_burst_cap()
                     } else {
                         GLIMMER_MAX_DFLASH_M
                     };
@@ -3458,14 +3560,22 @@ impl GlimmerCuda {
             let mut df2_pipelined_want: Option<usize> = None;
             let mut df2_pipelined_tree: Option<usize> = None;
             let mut tree_round = false;
-            let mut tree_parents = [0u32; 32];
+            let mut tree_parents = [0u32; 64];
             if !have_block && self.has_draft() && max_step >= 2 && rem_ctx >= 2 {
                 let want_nd = self.n_draft.min(rem_ctx - 1);
                 if want_nd >= 1 {
                     let want_tree = self.tree_decode_nodes();
                     let use_tree = greedy && want_nd == 15 && rem_ctx >= 16 && want_tree > 0;
                     if use_tree {
-                        let eff_tree_m = if want_tree >= 32 && rem_ctx >= 32 { 32 } else { 16 };
+                        let eff_tree_m = if want_tree >= 64 && rem_ctx >= 64 {
+                            64
+                        } else if want_tree >= 48 && rem_ctx >= 48 {
+                            48
+                        } else if want_tree >= 32 && rem_ctx >= 32 {
+                            32
+                        } else {
+                            16
+                        };
                         self.ctx.bind()?;
                         if !prof && self.rank1.is_none() {
                             if let Some(ref mut df2) = self.dflash2 {

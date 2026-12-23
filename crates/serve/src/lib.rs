@@ -3035,6 +3035,16 @@ impl Engine {
         Ok((out, total_cached))
     }
 
+    /// Returns `true` when single-question (`Q = 1`) `/v1/decisions` & `/v1/systemone` evaluations
+    /// should route through `eval_logits_batch` so ephemeral Global KV stashing preserves warm chat banks.
+    pub fn prefers_ephemeral_single_decision_batch(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if matches!(&self.backend, Backend::Cuda { graph: CudaGraph::Glimmer(_), .. }) {
+            return true;
+        }
+        false
+    }
+
     pub fn is_stop_token(&self, t: u32) -> bool {
         t == self.tok.eos() || self.extra_stops.contains(&t)
     }

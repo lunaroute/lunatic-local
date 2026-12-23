@@ -653,7 +653,10 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv(const __
     bool fused = (a.split_k_and_flags & 0x40000) != 0;
     uint32_t pos = a.frame[0] + (uint32_t)tok;
     uint32_t rope_pos = pos;
-    if (a.frame[2] != 0) {
+    if (a.frame[2] == 2u) {
+        const uint64_t* masks64 = (const uint64_t*)(a.frame + 4);
+        rope_pos = a.frame[0] + (uint32_t)__popcll(masks64[tok]) - 1u;
+    } else if (a.frame[2] != 0u) {
         rope_pos = a.frame[0] + (uint32_t)__popc(a.frame[3 + tok]) - 1u;
     }
 
@@ -767,7 +770,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_attn_gqa16_tc_part(const
     int t = lane & 3;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
     int base_pos = (int)a.frame[0] + tok_base;
-    bool tree = a.frame[2] != 0;
+    uint32_t tree_mode = a.frame[2];
+    bool tree = (tree_mode != 0u);
     int root = (int)a.frame[0];
 
     int q_pos_min = tree ? root : base_pos;
@@ -810,8 +814,13 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_attn_gqa16_tc_part(const
 
     int q_pos_a = base_pos + (q_idx_a / group);
     int q_pos_b = base_pos + (q_idx_b / group);
-    uint32_t anc_a = (tree && q_idx_a < total_q) ? a.frame[3 + tok_base + (q_idx_a / group)] : 0u;
-    uint32_t anc_b = (tree && q_idx_b < total_q) ? a.frame[3 + tok_base + (q_idx_b / group)] : 0u;
+    const uint64_t* masks64_part = (const uint64_t*)(a.frame + 4);
+    uint64_t anc_a = (tree && q_idx_a < total_q)
+        ? ((tree_mode == 2u) ? masks64_part[tok_base + (q_idx_a / group)] : (uint64_t)a.frame[3 + tok_base + (q_idx_a / group)])
+        : 0ULL;
+    uint64_t anc_b = (tree && q_idx_b < total_q)
+        ? ((tree_mode == 2u) ? masks64_part[tok_base + (q_idx_b / group)] : (uint64_t)a.frame[3 + tok_base + (q_idx_b / group)])
+        : 0ULL;
     constexpr float LOG2E = 1.4426950408889634074f;
     constexpr float LN2 = 0.6931471805599453094f;
     float q_sc = a.kq_scale * LOG2E;
@@ -906,9 +915,12 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_attn_gqa16_tc_part(const
                         int r = c >> 1;
                         int qpos = (r == 0) ? q_pos_a : q_pos_b;
                         bool qok = (r == 0) ? qv_a : qv_b;
-                        uint32_t ancestors = (r == 0) ? anc_a : anc_b;
-                        int logical = tree ? (root + __popc(ancestors) - 1) : qpos;
-                        bool visible = tree ? (kp < root || (((ancestors >> ((kp - root) & 31)) & 1u) != 0u)) : (kp <= qpos);
+                        uint64_t ancestors = (r == 0) ? anc_a : anc_b;
+                        int logical = tree ? (root + __popcll(ancestors) - 1) : qpos;
+                        int rel = kp - root;
+                        bool visible = tree
+                            ? (kp < root || ((uint32_t)rel < 64u && (((ancestors >> (uint32_t)rel) & 1ULL) != 0ULL)))
+                            : (kp <= qpos);
                         bool valid = qok && (kp <= k_hi) && visible && (a.n_swa <= 0 || (logical - kp < a.n_swa));
                         if (!valid) {
                             s[nt][c] = -FLT_MAX;
@@ -1201,15 +1213,21 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_attn_gqa16_tc_part_m16(c
                 int grp = s_inv.group;
                 int tb = s_inv.tok_base;
                 int rt = (int)a.frame[0];
-                bool is_tr = a.frame[2] != 0;
+                uint32_t tr_mode = a.frame[2];
+                bool is_tr = (tr_mode != 0u);
                 bool qv_a = (q_idx_a < s_inv.total_q);
                 bool qv_b = (q_idx_b < s_inv.total_q);
                 int qta = tb + (q_idx_a / grp);
                 int qtb = tb + (q_idx_b / grp);
                 int qpa = rt + qta;
                 int qpb = rt + qtb;
-                uint32_t aa = (is_tr && qv_a) ? a.frame[3 + qta] : 0u;
-                uint32_t ab = (is_tr && qv_b) ? a.frame[3 + qtb] : 0u;
+                const uint64_t* masks64_m16 = (const uint64_t*)(a.frame + 4);
+                uint64_t aa = (is_tr && qv_a)
+                    ? ((tr_mode == 2u) ? masks64_m16[qta] : (uint64_t)a.frame[3 + qta])
+                    : 0ULL;
+                uint64_t ab = (is_tr && qv_b)
+                    ? ((tr_mode == 2u) ? masks64_m16[qtb] : (uint64_t)a.frame[3 + qtb])
+                    : 0ULL;
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
@@ -1218,9 +1236,12 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_attn_gqa16_tc_part_m16(c
                         int r = c >> 1;
                         int qpos = (r == 0) ? qpa : qpb;
                         bool qok = (r == 0) ? qv_a : qv_b;
-                        uint32_t ancestors = (r == 0) ? aa : ab;
-                        int logical = is_tr ? (rt + __popc(ancestors) - 1) : qpos;
-                        bool visible = is_tr ? (kp < rt || (((ancestors >> ((kp - rt) & 31)) & 1u) != 0u)) : (kp <= qpos);
+                        uint64_t ancestors = (r == 0) ? aa : ab;
+                        int logical = is_tr ? (rt + __popcll(ancestors) - 1) : qpos;
+                        int rel = kp - rt;
+                        bool visible = is_tr
+                            ? (kp < rt || ((uint32_t)rel < 64u && (((ancestors >> (uint32_t)rel) & 1ULL) != 0ULL)))
+                            : (kp <= qpos);
                         bool valid = qok && (kp <= s_inv.k_hi) && visible && (a.n_swa <= 0 || (logical - kp < a.n_swa));
                         if (!valid) {
                             s[nt][c] = -FLT_MAX;
@@ -2527,6 +2548,67 @@ extern "C" __global__ __launch_bounds__(64, 8) void gl_logit_argmax_stage2(const
             i0 = i1;
         }
         a.out_ids[row] = i0;
+    }
+    lf_pdl_launch();
+}
+
+// 7c. Wide Stage 2 deterministic lowest-ID tie-breaking argmax reduction for fused per-CTA `NVFP4` `w_output`
+// (`num_parts = ceil(vocab / 128) <= 4096+` -> `out_ids[m]`, `grid = [m, 1, 1], block = [256, 1, 1]`).
+extern "C" __global__ __launch_bounds__(256, 4) void gl_argmax_stage2(const __grid_constant__ GlimmerHeadArgs a) {
+    lf_pdl_wait();
+    __shared__ float sm_v[8];
+    __shared__ uint32_t sm_i[8];
+
+    int row = (int)blockIdx.x;
+    if (row >= a.m || a.num_parts <= 0) { lf_pdl_launch(); return; }
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    const float* pv = a.part_vals + (int64_t)row * a.num_parts;
+    const uint32_t* pi = a.part_idxs + (int64_t)row * a.num_parts;
+
+    float best_v = -INFINITY;
+    uint32_t best_i = 0xFFFFFFFFu;
+    for (int p = tid; p < a.num_parts; p += 256) {
+        float v = pv[p];
+        uint32_t idx = pi[p];
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        uint32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        sm_v[wid] = best_v;
+        sm_i[wid] = best_i;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float v = (lane < 8) ? sm_v[lane] : -INFINITY;
+        uint32_t idx = (lane < 8) ? sm_i[lane] : 0xFFFFFFFFu;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, v, off);
+            uint32_t oi = __shfl_xor_sync(0xffffffffu, idx, off);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
+            }
+        }
+        if (lane == 0) {
+            a.out_ids[row] = idx;
+        }
     }
     lf_pdl_launch();
 }
@@ -3898,20 +3980,20 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_selector_viterbi(con
 
 // D7c. Zero-Sync 2-Edge/Thread `16`/`32`-Node Best-First Tree Selector (`grid = [1, 1, 1], block = [256, 1, 1]`):
 // Consumes precomputed `trans_out` (`p9`) with zero codebook global loads inside the selection loop,
-// holds 512 frontier edges (`frontier0`, `frontier1` = 32 parents x 16 children), and writes:
+// holds 1024 frontier edges (`frontier0..frontier3` = 64 parents x 16 children), and writes:
 // - `out_toks[0..tree_nodes]` (`p6`)
 // - `out_parent[0..tree_nodes]` (`p7`, `out_parent[0] = 0`, `out_parent[i] = parent(i)` for `i in 1..tree_nodes`)
-// - `out_frame[0..3 + tree_nodes]` (`p8`: `[pos0, tree_nodes, 1, anc_mask[0..tree_nodes]]`) directly on GPU!
+// - `out_frame` (`p8`: `[pos0, tree_nodes, 1, u32_masks...]` for `<= 32`, or `[pos0, tree_nodes, 2, 0, u64_masks...]` for `33..=64`)!
 // p0 = frame (frame[1] = anchor, frame[2] = pos0), p4 = top_vals [steps, top_k], p5 = top_ids [steps, top_k],
 // p6 = out_toks, p7 = out_parent, p8 = out_frame, p9 = trans_out.
-// i0 = steps (<= 15), i2 = top_k (<= 16), i3 = tree_nodes (16 or 32), f0 = inverse temperature.
+// i0 = steps (<= 15), i2 = top_k (<= 16), i3 = tree_nodes (16, 32, 48, or 64), f0 = inverse temperature.
 extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const __grid_constant__ GlimmerDf2Args a) {
     lf_pdl_wait();
     __shared__ float s_scores[16];
-    __shared__ uint32_t depth[32];
-    __shared__ uint8_t pred_col[32];
-    __shared__ uint32_t anc_mask[32];
-    __shared__ float path_score[32];
+    __shared__ uint32_t depth[64];
+    __shared__ uint8_t pred_col[64];
+    __shared__ uint64_t anc_mask[64];
+    __shared__ float path_score[64];
     __shared__ float s_cutoff;
     __shared__ float s_best_score;
     __shared__ float warp_val[8];
@@ -3919,13 +4001,16 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const 
 
     float frontier0 = -FLT_MAX;
     float frontier1 = -FLT_MAX;
+    float frontier2 = -FLT_MAX;
+    float frontier3 = -FLT_MAX;
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
     uint32_t steps = (uint32_t)a.i0;
     uint32_t K = (uint32_t)a.i2;
-    uint32_t tree_nodes = (uint32_t)max(1, min(32, a.i3));
+    uint32_t tree_nodes = (uint32_t)max(1, min(64, a.i3));
+    bool mode64 = (tree_nodes > 32u);
     float inv_temp = a.f0;
 
     const uint32_t* frame = (const uint32_t*)a.p0;
@@ -3934,6 +4019,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const 
     uint32_t* out_toks = (uint32_t*)a.p6;
     uint32_t* out_parent = (uint32_t*)a.p7;
     uint32_t* out_frame = (uint32_t*)a.p8;
+    uint64_t* out_masks64 = out_frame ? (uint64_t*)(out_frame + 4) : nullptr;
     const float* trans_out = (const float*)a.p9;
 
     if (tid == 0) {
@@ -3943,13 +4029,19 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const 
         if (out_parent) out_parent[0] = 0u;
         depth[0] = 0u;
         pred_col[0] = 0u;
-        anc_mask[0] = 1u;
+        anc_mask[0] = 1ULL;
         path_score[0] = 0.f;
         if (out_frame) {
             out_frame[0] = pos0;
             out_frame[1] = tree_nodes;
-            out_frame[2] = 1u;
-            out_frame[3] = 1u;
+            if (mode64) {
+                out_frame[2] = 2u;
+                out_frame[3] = 0u;
+                out_masks64[0] = 1ULL;
+            } else {
+                out_frame[2] = 1u;
+                out_frame[3] = 1u;
+            }
         }
     }
     __syncthreads();
@@ -3981,14 +4073,14 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const 
 
             uint32_t k = (uint32_t)tid & 15u;
             uint32_t p_grp = (uint32_t)(tid >> 4);
-            if (k < K) {
+            if (k < K && (node & 15u) == p_grp) {
                 float f = s_cutoff + (s_scores[k] - s_best_score) * inv_temp;
                 if (!isfinite(f)) f = -FLT_MAX;
-                if (node < 16u && p_grp == node) {
-                    frontier0 = f;
-                } else if (node >= 16u && (16u + p_grp) == node) {
-                    frontier1 = f;
-                }
+                uint32_t bank = node >> 4;
+                if (bank == 0u) frontier0 = f;
+                else if (bank == 1u) frontier1 = f;
+                else if (bank == 2u) frontier2 = f;
+                else frontier3 = f;
             }
         }
 
@@ -3997,6 +4089,14 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const 
         if (frontier1 > value) {
             value = frontier1;
             win = 256 + tid;
+        }
+        if (frontier2 > value) {
+            value = frontier2;
+            win = 512 + tid;
+        }
+        if (frontier3 > value) {
+            value = frontier3;
+            win = 768 + tid;
         }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -4032,25 +4132,36 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const 
                 uint32_t col = (uint32_t)(edge & 15);
                 uint32_t d = depth[parent];
                 uint32_t tok = (uint32_t)top_i[(int64_t)d * (int64_t)K + col];
-                uint32_t mask = anc_mask[parent] | (1u << child);
+                uint64_t mask = anc_mask[parent] | (1ULL << child);
                 out_toks[child] = tok;
                 if (out_parent) out_parent[child] = parent;
                 depth[child] = d + 1u;
                 pred_col[child] = (uint8_t)col;
                 anc_mask[child] = mask;
-                path_score[child] = (edge < 256) ? frontier0 : frontier1;
-                if (out_frame) out_frame[3u + child] = mask;
-                if (edge < 256) frontier0 = -FLT_MAX;
-                else frontier1 = -FLT_MAX;
+                int ebank = edge >> 8;
+                path_score[child] = (ebank == 0)
+                    ? frontier0
+                    : ((ebank == 1) ? frontier1 : ((ebank == 2) ? frontier2 : frontier3));
+                if (out_frame) {
+                    if (mode64) out_masks64[child] = mask;
+                    else out_frame[3u + child] = (uint32_t)mask;
+                }
+                if (ebank == 0) frontier0 = -FLT_MAX;
+                else if (ebank == 1) frontier1 = -FLT_MAX;
+                else if (ebank == 2) frontier2 = -FLT_MAX;
+                else frontier3 = -FLT_MAX;
             } else {
-                uint32_t mask = anc_mask[0] | (1u << child);
+                uint64_t mask = anc_mask[0] | (1ULL << child);
                 out_toks[child] = out_toks[0];
                 if (out_parent) out_parent[child] = 0u;
                 depth[child] = steps;
                 pred_col[child] = 0u;
                 anc_mask[child] = mask;
                 path_score[child] = -FLT_MAX;
-                if (out_frame) out_frame[3u + child] = mask;
+                if (out_frame) {
+                    if (mode64) out_masks64[child] = mask;
+                    else out_frame[3u + child] = (uint32_t)mask;
+                }
             }
         }
         __syncthreads();

@@ -6728,6 +6728,66 @@ extern "C" __global__ __launch_bounds__(256, 3) void qsc_gemm_nvfp4_w4a16_rep_sm
     }
 
     int cta_n128 = (int)blockIdx.x * 128;
+    if (base_mode == 5 && split_k == 1) {
+        int valid_n = (a.unpadded_n > 0) ? min(a.n, a.unpadded_n) : a.n;
+        float (*s_av)[8] = (float (*)[8])&s_x_f16[0][0][0];
+        uint32_t (*s_ai)[8] = (uint32_t (*)[8])(&s_x_f16[0][0][0] + 256);
+        int col0 = cta_n128 + wid * 16 + g;
+        int col1 = col0 + 8;
+        bool ok0 = mt_ok && (col0 < valid_n);
+        bool ok1 = mt_ok && (col1 < valid_n);
+        __syncthreads();
+#pragma unroll
+        for (int mb = 0; mb < 4; ++mb) {
+            if (mb >= n_mb) break;
+#pragma unroll
+            for (int rs = 0; rs < 2; ++rs) {
+                float v = ok0 ? (acc[mb][rs] * tsc) : -INFINITY;
+                uint32_t idx = ok0 ? (uint32_t)col0 : 0xFFFFFFFFu;
+                float v1 = ok1 ? (acc[mb][2 + rs] * tsc) : -INFINITY;
+                uint32_t i1 = ok1 ? (uint32_t)col1 : 0xFFFFFFFFu;
+                if (v1 > v || (v1 == v && i1 < idx)) {
+                    v = v1;
+                    idx = i1;
+                }
+#pragma unroll
+                for (int off = 4; off <= 16; off <<= 1) {
+                    float ov = __shfl_xor_sync(0xffffffffu, v, off);
+                    uint32_t oi = __shfl_xor_sync(0xffffffffu, idx, off);
+                    if (ov > v || (ov == v && oi < idx)) {
+                        v = ov;
+                        idx = oi;
+                    }
+                }
+                int mr = mb * 8 + 2 * t0 + rs;
+                if (g == 0 && mr < m_tile) {
+                    s_av[mr][wid] = v;
+                    s_ai[mr][wid] = idx;
+                }
+            }
+        }
+        __syncthreads();
+        int mr = tid >> 3;
+        int w = tid & 7;
+        float v = (mr < m_tile) ? s_av[mr][w] : -INFINITY;
+        uint32_t idx = (mr < m_tile) ? s_ai[mr][w] : 0xFFFFFFFFu;
+#pragma unroll
+        for (int off = 1; off <= 4; off <<= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, v, off);
+            uint32_t oi = __shfl_xor_sync(0xffffffffu, idx, off);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
+            }
+        }
+        if (w == 0 && mr < m_tile) {
+            int64_t out_off = (int64_t)(m_base + mr) * (int64_t)gridDim.x + (int64_t)blockIdx.x;
+            ((float*)a.out)[out_off] = v;
+            ((uint32_t*)a.x_q8_ds)[out_off] = idx;
+        }
+        return;
+    }
+
     int n_full = (a.unpadded_n > 0 && split_k == 1) ? min(a.n, a.unpadded_n) : a.n;
     if (base_mode == 1 && (a.n & 3) == 0 && cta_n128 + 128 <= n_full) {
         float (*s_ep16)[132] = (float (*)[132])&s_x_f16[0][0][0];

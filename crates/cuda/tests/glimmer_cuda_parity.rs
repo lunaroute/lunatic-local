@@ -2588,3 +2588,493 @@ fn glimmer_hf_nvfp4_target_and_dflash2_assistant_match_gguf_oracle() -> Result<(
     Ok(())
 }
 
+#[test]
+fn glimmer_tree64_uint64_bitmask_fused_nvfp4_argmax_and_short_pf_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_tree64_uint64_bitmask_fused_nvfp4_argmax_and_short_pf_parity: no CUDA GPU");
+        return Ok(());
+    }
+
+    let vocab = 2048u32;
+
+    // Part 1: Direct M = 64 fused two-stage NVFP4 `w_output` greedy argmax with ALL-NEGATIVE valid logits
+    // and exact cross-CTA ties (`lowest token ID` tie-breaking across 16 CTAs x 128 cols = 2048 rows).
+    {
+        let tmp = tempfile::tempdir()?;
+        let gguf_p = tmp.path().join("glimmer_allneg_nvfp4.gguf");
+        let qsc_p = tmp.path().join("glimmer_allneg_nvfp4.qsc");
+        write_glimmer_gguf(&gguf_p, 1, 256, 512, 32, 2, 128, 64, vocab, Canonical::Nvfp4, false)?;
+
+        // Rewrite `output.weight` (`[2048, 256]` NVFP4 = `2048 * 4` 36-byte blocks) so every block has
+        // positive E4M3 scales (`0x38` = 1.0) and negative E2M1 codes (`0xCC` = -2.0 everywhere, except
+        // two tied winning rows `19` in CTA 0 and `1427` in CTA 11 with `0xAA` = -1.0 -> all logits < 0,
+        // exact tie at -256.0 * scale, lowest token ID `19` MUST win!).
+        let g0 = Gguf::open(&gguf_p)?;
+        let abs_off = g0.tensor_file_location("output.weight")?.1 as usize;
+        let n_blocks_per_row = 256 / 64;
+        let row_bytes = n_blocks_per_row * 36;
+        drop(g0);
+
+        let mut raw = std::fs::read(&gguf_p)?;
+        for r in 0..(vocab as usize) {
+            // Rows `1900..2048` get `+6.0` (`0x77`) so `unpadded_n = 1900` proves padded rows
+            // never win argmax even when all valid logits (`0..1900`) are strictly negative (`-1.0` / `-2.0`)!
+            let code_byte = if r >= 1900 {
+                0x77u8
+            } else if r == 19 || r == 1427 {
+                0xAAu8
+            } else {
+                0xCCu8
+            };
+            let r_off = abs_off + r * row_bytes;
+            for b in 0..n_blocks_per_row {
+                let b_off = r_off + b * 36;
+                raw[b_off..b_off + 4].copy_from_slice(&[0x38, 0x38, 0x38, 0x38]);
+                raw[b_off + 4..b_off + 36].fill(code_byte);
+            }
+        }
+        std::fs::write(&gguf_p, raw)?;
+
+        let g = Gguf::open(&gguf_p)?;
+        sidecar::build(&g, &qsc_p, 4096)?;
+        let sc = Sidecar::open(&qsc_p)?;
+
+        let dev = Device::get(0)?;
+        let sm = Sm::from_cc(dev.compute_capability()?);
+        let ctx = Context::primary(&dev)?;
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+        let mut w_out = QscLinear::upload_full(&ctx, &sc, "output.weight", Some(1.15e-4), false)?;
+        w_out.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+
+        if sm == Sm::Sm121a {
+            let m = 64usize;
+            let pos_one = half::bf16::from_f32(1.0).to_bits();
+            let x_host = vec![pos_one; m * 256];
+            let d_x = cuda::runtime::DeviceBuffer::alloc(&ctx, x_host.len() * 2)?;
+            d_x.write(0, bytemuck::cast_slice(&x_host))?;
+            let gn128 = (vocab as usize).div_ceil(128);
+            let d_pv = cuda::runtime::DeviceBuffer::alloc(&ctx, m * gn128 * 4)?;
+            let d_pi = cuda::runtime::DeviceBuffer::alloc(&ctx, m * gn128 * 4)?;
+            let d_ids = cuda::runtime::DeviceBuffer::alloc(&ctx, m * 4)?;
+
+            // With `unpadded_n = 1900`, rows `1900..2048` (`+6.0`) must be masked out and tied `-1.0` rows `(19, 1427)` must pick `19`!
+            let launched_unp = w_out.launch_nvfp4_w4a16_greedy_argmax_unpadded(
+                &kernels,
+                &stream,
+                d_x.ptr(),
+                m,
+                d_pv.ptr(),
+                d_pi.ptr(),
+                d_ids.ptr(),
+                1900,
+            )?;
+            assert!(launched_unp, "expected launch_nvfp4_w4a16_greedy_argmax_unpadded to launch on Sm121a");
+            stream.synchronize()?;
+            let mut got_ids = vec![0u32; m];
+            d_ids.read(0, bytemuck::cast_slice_mut(&mut got_ids))?;
+            assert_eq!(
+                got_ids,
+                vec![19u32; m],
+                "all-negative + unpadded_n=1900 NVFP4 fused argmax tie-breaking failed (expected lowest ID 19)"
+            );
+
+            // Without `unpadded_n` (`0` = full `2048`), tied `+6.0` rows `1900..2048` must pick lowest tied ID `1900`!
+            let launched_full = w_out.launch_nvfp4_w4a16_greedy_argmax(
+                &kernels,
+                &stream,
+                d_x.ptr(),
+                m,
+                d_pv.ptr(),
+                d_pi.ptr(),
+                d_ids.ptr(),
+            )?;
+            assert!(launched_full);
+            stream.synchronize()?;
+            d_ids.read(0, bytemuck::cast_slice_mut(&mut got_ids))?;
+            assert_eq!(
+                got_ids,
+                vec![1900u32; m],
+                "full-vocab NVFP4 fused argmax tie-breaking failed (expected lowest tied ID 1900)"
+            );
+        }
+    }
+
+    // Part 2: 4-layer NVFP4 `muse-glimmer` (`vocab = 2048`):
+    // - `verify_block_check_n` at 64 tokens (`64/64` exact match vs 64 sequential `step_m1` calls + cross-CTA tie row)
+    // - Short-prompt `eval_logits` at `m = 68` and `m = 140` tokens (`33..255` `Sm::Sm121a` `need_q8 == false` path!)
+    //   matching sequential `step_logits` within `< 5e-2` (`argmax` identical).
+    {
+        let tmp = tempfile::tempdir()?;
+        let gguf_p = tmp.path().join("glimmer_nvfp4_64.gguf");
+        let qsc_p = tmp.path().join("glimmer_nvfp4_64.qsc");
+        let df_p = tmp.path().join("dflash_nvfp4_64.gguf");
+        let df_qsc_p = tmp.path().join("dflash_nvfp4_64.qsc");
+
+        write_glimmer_gguf(&gguf_p, 4, 256, 512, 32, 2, 128, 64, vocab, Canonical::Nvfp4, false)?;
+        write_glimmer_dflash2_gguf(&df_p, 2, 256, 512, 32, 8, 128, 64, vocab, &[1, 2, 3, 4], Canonical::Nvfp4)?;
+
+        let g = Gguf::open(&gguf_p)?;
+        sidecar::build(&g, &qsc_p, 4096)?;
+        let sc = Sidecar::open(&qsc_p)?;
+        let dg = Gguf::open(&df_p)?;
+        sidecar::build(&dg, &df_qsc_p, 4096)?;
+        let dsc = Sidecar::open(&df_qsc_p)?;
+
+        let mut eng = GlimmerCuda::open_default(&g, &sc, 512, 256, true, None, 0, Some(0))?;
+        if eng.sm == Sm::Sm121a {
+            assert_eq!(eng.runtime_burst_cap(), 64, "expected 64-token runtime_burst_cap on Sm121a NVFP4");
+        }
+
+        // (a) Short-prompt `eval_logits` at `m = 68` and `m = 140` (`33..255` `need_q8 == false` path on Sm121a)
+        for &m_len in &[68usize, 140usize] {
+            let prompt_m: Vec<u32> = (0..m_len as u32).map(|i| (i * 17 + 11) % (vocab - 16)).collect();
+            eng.reset()?;
+            let (pf_logits, _) = eng.eval_logits(&prompt_m)?;
+            eng.reset()?;
+            let mut dec_logits = Vec::new();
+            for (pos, &t) in prompt_m.iter().enumerate() {
+                dec_logits = eng.step_logits(t, pos)?.1;
+            }
+            let max_abs = pf_logits
+                .iter()
+                .zip(&dec_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let pf_top = pf_logits
+                .iter()
+                .copied()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .unwrap()
+                .0;
+            let dec_top = dec_logits
+                .iter()
+                .copied()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .unwrap()
+                .0;
+            assert!(
+                max_abs < 5e-2,
+                "short-prompt eval_logits(m={m_len}) vs step_logits max_abs={max_abs} >= 5e-2"
+            );
+            assert_eq!(
+                pf_top, dec_top,
+                "short-prompt eval_logits(m={m_len}) argmax={pf_top} != step_logits argmax={dec_top}"
+            );
+        }
+
+        // (b) `verify_block_check_n` at 64 tokens (`64/64` exact match vs 64 sequential `step_m1` calls
+        //     and vs `LUNATIC_NO_FUSED_NVFP4_ARGMAX=1`, including an exact cross-CTA duplicate tie row!)
+        let blk64: Vec<u32> = (0..64u32).map(|i| (i * 23 + 7) % (vocab - 16)).collect();
+        eng.reset()?;
+        let mut s64 = Vec::with_capacity(64);
+        for (pos, &t) in blk64.iter().enumerate() {
+            s64.push(eng.step_m1(t, pos)?);
+        }
+        eng.reset()?;
+        let v64 = eng.verify_block_check_n(&blk64)?;
+        assert_eq!(v64, s64, "verify_block_check_n(64) != 64 sequential step_m1 calls");
+
+        {
+            // Confirm fused argmax matches unfused `gl_logit_softcap_argmax` 64/64!
+            unsafe { std::env::set_var("LUNATIC_NO_FUSED_NVFP4_ARGMAX", "1") };
+            let _g_nf = EnvVarGuard("LUNATIC_NO_FUSED_NVFP4_ARGMAX");
+            let mut eng_unfused = GlimmerCuda::open_default(&g, &sc, 512, 256, true, None, 0, Some(0))?;
+            let v64_unfused = eng_unfused.verify_block_check_n(&blk64)?;
+            assert_eq!(v64, v64_unfused, "fused NVFP4 argmax != unfused gl_logit_softcap_argmax at M=64");
+        }
+
+        // Duplicate `s64[0]` (provided `< 1024`, else copy `s64[0]` down to `s64[0] - 1024`) across CTAs in `output.weight`
+        // to prove `verify_block_check_n(64)` breaks exact ties by lowest vocab ID!
+        {
+            let tie_gguf_p = tmp.path().join("glimmer_nvfp4_tie64.gguf");
+            let tie_qsc_p = tmp.path().join("glimmer_nvfp4_tie64.qsc");
+            let abs_off = g.tensor_file_location("output.weight")?.1 as usize;
+            let row_bytes = (256 / 64) * 36;
+            let winner = s64[0] as usize;
+            let (lo_row, hi_row) = if winner < 1024 {
+                (winner, winner + 1024)
+            } else {
+                (winner - 1024, winner)
+            };
+            let mut raw = std::fs::read(&gguf_p)?;
+            let src_slice = raw[abs_off + winner * row_bytes..abs_off + (winner + 1) * row_bytes].to_vec();
+            raw[abs_off + lo_row * row_bytes..abs_off + (lo_row + 1) * row_bytes].copy_from_slice(&src_slice);
+            raw[abs_off + hi_row * row_bytes..abs_off + (hi_row + 1) * row_bytes].copy_from_slice(&src_slice);
+            std::fs::write(&tie_gguf_p, raw)?;
+            let g_tie = Gguf::open(&tie_gguf_p)?;
+            sidecar::build(&g_tie, &tie_qsc_p, 4096)?;
+            let sc_tie = Sidecar::open(&tie_qsc_p)?;
+            let mut eng_tie = GlimmerCuda::open_default(&g_tie, &sc_tie, 512, 256, true, None, 0, Some(0))?;
+            let v64_tie = eng_tie.verify_block_check_n(&blk64)?;
+            assert_eq!(
+                v64_tie[0], lo_row as u32,
+                "verify_block_check_n(64) tie-break failed: expected {lo_row} over tied {hi_row}, got {}",
+                v64_tie[0]
+            );
+        }
+
+        // (c) Multi-layer NVFP4 target + NVFP4 DFlash-2 with `LUNATIC_GLIMMER_TREE=48` & `64`
+        //     (24-token greedy parity + follow-up step_m1) AND 64-token `BurstEdit` (`accepted >= 48` > 32 in 1 round!).
+        let prompt40: Vec<u32> = (0..40u32).map(|i| (i * 13 + 9) % (vocab - 16)).collect();
+        eng.reset()?;
+        let (plain_ids, _) = eng.generate_stream(&prompt40, 64, None, &mut |_| true)?;
+        let plain_follow = eng.step_m1(*plain_ids.last().unwrap(), eng.pos())?;
+        for &tree_env in &["48", "64"] {
+            unsafe { std::env::set_var("LUNATIC_GLIMMER_TREE", tree_env) };
+            let _g_tree = EnvVarGuard("LUNATIC_GLIMMER_TREE");
+            let mut spec_tr = GlimmerCuda::open_default(&g, &sc, 512, 256, true, Some((&dg, &dsc)), 15, Some(0))?;
+            let (ids_tr, st_tr) = spec_tr.generate_stream(&prompt40, 64, None, &mut |_| true)?;
+            let follow_tr = spec_tr.step_m1(*ids_tr.last().unwrap(), spec_tr.pos())?;
+            assert_eq!(ids_tr, plain_ids, "NVFP4 LUNATIC_GLIMMER_TREE={tree_env} diverged from M=1");
+            assert_eq!(follow_tr, plain_follow, "NVFP4 LUNATIC_GLIMMER_TREE={tree_env} follow-up step_m1 diverged");
+            assert!(st_tr.drafted > 0 && st_tr.rounds > 0);
+        }
+        if eng.sm == Sm::Sm121a {
+            let mut burst_eng = GlimmerCuda::open_default(&g, &sc, 512, 256, true, Some((&dg, &dsc)), 15, Some(0))?;
+            let mut pred_span = prompt40[prompt40.len() - 4..].to_vec();
+            pred_span.extend_from_slice(&plain_ids);
+            let (burst_ids, st_burst) = burst_eng.chat_stream_with_prediction(
+                &prompt40,
+                64,
+                None,
+                Some(&pred_span),
+                &[],
+                &mut |_| true,
+            )?;
+            assert_eq!(burst_ids, plain_ids, "64-token BurstEdit diverged from M=1");
+            assert!(
+                st_burst.accepted >= 60 && st_burst.rounds <= 2,
+                "expected 64-token BurstEdit to accept >= 60 tokens in <= 2 rounds, got {st_burst:?}"
+            );
+        }
+    }
+
+    // Part 3: Controlled synthetic decoy frontier (`vocab = 2048`) placing the accepted branch at physical
+    // tree indices `>= 33` (specifically nodes `43` and `44`, outside `TREE=16` AND `TREE=32`!), proving
+    // `frame[2] == 2` `uint64_t` `1ULL << child` bits `32..63`, `__popcll`, and 8-bit `gl_commit_path` compaction!
+    {
+        let tmp = tempfile::tempdir()?;
+        let tgt_p = tmp.path().join("glimmer_t64.gguf");
+        let tgt_qsc_p = tmp.path().join("glimmer_t64.qsc");
+        let df_p = tmp.path().join("dflash_t64.gguf");
+        let df_qsc_p = tmp.path().join("dflash_t64.qsc");
+
+        write_controlled_markov_pair(&tgt_p, &df_p, vocab, &[], -15.0, &[], &[], [0.0; 4])?;
+        let g0 = Gguf::open(&tgt_p)?;
+        sidecar::build(&g0, &tgt_qsc_p, 4096)?;
+        let sc0 = Sidecar::open(&tgt_qsc_p)?;
+        let prompt: Vec<u32> = (0..36u32).map(|i| (i * 5 + 3) % 400).collect(); // len 36 > n_swa=32 (wraps SWA!)
+
+        let mut plain0 = GlimmerCuda::open_default(&g0, &sc0, 256, 64, true, None, 0, Some(0))?;
+        let (plain_ids, _) = plain0.generate_stream(&prompt, 24, None, &mut |_| true)?;
+        drop(plain0);
+        drop(sc0);
+        drop(g0);
+
+        let mut used: HashSet<u32> = plain_ids.iter().copied().collect();
+        used.extend(prompt.iter().copied());
+        let decoys: Vec<u32> = (20u32..1800).filter(|t| !used.contains(t)).take(14).collect();
+        let (t0, t1, t2) = (plain_ids[0], plain_ids[1], plain_ids[2]);
+
+        // 2 full-depth decoy chains (`0 -> d[0] -> d[1]^14` = 15 nodes, `0 -> d[1]^15` = 15 nodes)
+        // + 12 depth-1 decoys `0 -> d[2..14]` = 42 decoy nodes (`1..=42`) strictly above `(0 -> t1)`,
+        // placing `(0 -> t1)` at physical node `43` (`>= 33`) and `(43 -> t2)` at physical node `44`!
+        let mut unary: Vec<(u32, f32)> = decoys
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (d, 4.40 - (i as f32) * 0.01))
+            .collect();
+        unary.push((t1, 4.00));
+        if t2 != t1 {
+            unary.push((t2, 3.90));
+        }
+
+        let mut preds = vec![
+            (decoys[0], [16.0, 0.0, 0.0, 0.0]),
+            (decoys[1], [16.0, 0.0, 0.0, 0.0]),
+            (t1, [0.0, 16.0, 0.0, 0.0]),
+        ];
+        if t0 != t1 {
+            preds.push((t0, [0.0, 0.0, 0.0, 0.0]));
+        }
+        let mut succs = vec![(decoys[1], [1.0, 0.0, 0.0, 0.0])];
+        succs.push((t2, [0.0, 1.0, 0.0, 0.0]));
+
+        write_controlled_markov_pair(&tgt_p, &df_p, vocab, &unary, -2.0, &preds, &succs, [0.0; 4])?;
+        let g = Gguf::open(&tgt_p)?;
+        let dg = Gguf::open(&df_p)?;
+        sidecar::build(&g, &tgt_qsc_p, 4096)?;
+        sidecar::build(&dg, &df_qsc_p, 4096)?;
+        let sc = Sidecar::open(&tgt_qsc_p)?;
+        let dsc = Sidecar::open(&df_qsc_p)?;
+
+        // Confirm directly with `enqueue_propose_tree_block(..., 64, ...)` + `read_proposed_tree`
+        // that `t1` is placed at a physical node index `>= 33` and `frame[2] == 2`!
+        {
+            let dev = Device::get(0)?;
+            let sm = Sm::from_cc(dev.compute_capability()?);
+            let ctx = Context::primary(&dev)?;
+            let stream = Stream::new(&ctx, 0)?;
+            let kernels = Kernels::load_auto(&ctx, sm)?;
+            let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+            let embed_w = MemBuffer::upload_host_mapped_or_device(&ctx, &emb_bytes)?;
+            let w_out = QscLinear::upload_full(&ctx, &sc, "output.weight", None, false)?;
+            let d_dummy_taps = cuda::runtime::DeviceBuffer::alloc(&ctx, 64 * 1024)?;
+            let d_dst_toks = cuda::runtime::DeviceBuffer::alloc(&ctx, 1024)?;
+            let d_dst_frame = cuda::runtime::DeviceBuffer::alloc(&ctx, 1024)?;
+            let mut df2 = GlimmerDFlash2Cuda::open(&dg, &dsc, &g, &ctx, &stream, &w_out, 32, d_dummy_taps.ptr(), None)?;
+            let n64 = df2.enqueue_propose_tree_block(
+                &kernels,
+                &stream,
+                &embed_w,
+                &w_out,
+                t0,
+                prompt.len(),
+                64,
+                d_dst_toks.ptr(),
+                d_dst_frame.ptr(),
+            )?;
+            assert_eq!(n64, 64);
+            stream.synchronize()?;
+            let mut prop_toks = Vec::new();
+            let mut prop_parents = [0u32; 64];
+            df2.read_proposed_tree(64, &mut prop_toks, &mut prop_parents)?;
+            assert!(
+                !prop_toks[1..33].contains(&t1),
+                "expected t1={t1} outside nodes 1..33, got {:?}",
+                &prop_toks[..33]
+            );
+            let idx_hi = (33..64)
+                .find(|&i| prop_toks[i] == t1 && prop_parents[i] == 0)
+                .expect("expected t1 at physical node index >= 33 in 64-node tree");
+            let idx_hi2 = (33..64)
+                .find(|&i| prop_toks[i] == t2 && prop_parents[i] == idx_hi as u32)
+                .expect("expected child t2 at physical node index >= 33 under t1");
+            assert!(idx_hi >= 33 && idx_hi2 > idx_hi);
+
+            let mut frame_hdr = [0u32; 4];
+            d_dst_frame.read(0, bytemuck::cast_slice_mut(&mut frame_hdr))?;
+            assert_eq!(frame_hdr[2], 2, "expected frame[2] == 2 for 64-node uint64_t tree");
+        }
+
+        let mut plain2 = GlimmerCuda::open_default(&g, &sc, 256, 64, true, None, 0, Some(0))?;
+        let (ref_ids, _) = plain2.generate_stream(&prompt, 24, None, &mut |_| true)?;
+        let ref_follow = plain2.step_m1(*ref_ids.last().unwrap(), plain2.pos())?;
+
+        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+
+        let mut accepted_32 = 0usize;
+        let mut accepted_64 = 0usize;
+        for &tree_env in &["32", "64"] {
+            unsafe { std::env::set_var("LUNATIC_GLIMMER_TREE", tree_env) };
+            let _g_tree = EnvVarGuard("LUNATIC_GLIMMER_TREE");
+            let mut eng = GlimmerCuda::open_default(&g, &sc, 256, 64, true, Some((&dg, &dsc)), 15, Some(0))?;
+            let (ids, st) = eng.generate_stream(&prompt, 24, None, &mut |_| true)?;
+            let follow = eng.step_m1(*ids.last().unwrap(), eng.pos())?;
+            assert_eq!(ids, ref_ids, "LUNATIC_GLIMMER_TREE={tree_env} 24-token sequence diverged from M=1");
+            assert_eq!(follow, ref_follow, "LUNATIC_GLIMMER_TREE={tree_env} post-compaction step_m1 diverged");
+            if tree_env == "32" {
+                accepted_32 = st.accepted;
+            } else {
+                accepted_64 = st.accepted;
+            }
+        }
+        assert!(
+            accepted_64 >= 2 && accepted_64 > accepted_32,
+            "expected TREE=64 to accept >=2 tokens from physical >=33 branch missed by TREE=32 (tree32={accepted_32}, tree64={accepted_64})"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn glimmer_q8p_skips_duplicate_df2_w_output_and_single_q_decision_preserves_chat_kv() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_q8p_skips_duplicate_df2_w_output_and_single_q_decision_preserves_chat_kv: no CUDA GPU");
+        return Ok(());
+    }
+
+    unsafe { std::env::set_var("LUNATIC_DFLASH2_VOCAB", "512") };
+    let _guard = EnvVarGuard("LUNATIC_DFLASH2_VOCAB");
+
+    let vocab = 16384u32;
+    for &(head_c, expect_dup) in &[(Canonical::Q8, false), (Canonical::Q6K, true)] {
+        let tmp = tempfile::tempdir()?;
+        let gguf_p = tmp.path().join("glimmer_dup_check.gguf");
+        let qsc_p = tmp.path().join("glimmer_dup_check.qsc");
+        let df_p = tmp.path().join("dflash_dup_check.gguf");
+        let df_qsc_p = tmp.path().join("dflash_dup_check.qsc");
+
+        write_glimmer_gguf_with_head(
+            &gguf_p, 2, 256, 512, 32, 2, 128, 64, vocab, Canonical::Nvfp4, head_c, false,
+        )?;
+        write_glimmer_dflash2_gguf(
+            &df_p, 1, 256, 512, 32, 8, 128, 64, vocab, &[1, 2], Canonical::Nvfp4,
+        )?;
+
+        let g = Gguf::open(&gguf_p)?;
+        sidecar::build(&g, &qsc_p, 4096)?;
+        let sc = Sidecar::open(&qsc_p)?;
+        let dg = Gguf::open(&df_p)?;
+        sidecar::build(&dg, &df_qsc_p, 4096)?;
+        let dsc = Sidecar::open(&df_qsc_p)?;
+
+        let mut eng = GlimmerCuda::open_default(&g, &sc, 256, 64, false, Some((&dg, &dsc)), 15, Some(0))?;
+        if head_c == Canonical::Q8 {
+            assert!(eng.lm_head_is_q8p(), "expected Q8P screened head");
+        } else {
+            assert!(eng.lm_head_is_q6kp(), "expected Q6KP screened head");
+        }
+        assert_eq!(eng.shortlist_len(), Some(512));
+        assert_eq!(
+            eng.has_duplicate_df2_w_output(),
+            expect_dup,
+            "unexpected has_duplicate_df2_w_output() for head {head_c:?}"
+        );
+
+        if head_c == Canonical::Q8 {
+            // Single-question (`Q = 1`) `eval_logits_batch(&decision_pfx, &[&[11, 12]])` preserves warm 32-token chat Global KV!
+            let chat_pfx: Vec<u32> = (0..32u32).map(|i| 50 + i).collect();
+            let mut chat_follow = chat_pfx.clone();
+            chat_follow.extend_from_slice(&[91, 92, 93]);
+            let (cold_chat_logits, _) = eng.eval_logits(&chat_follow)?;
+
+            let decision_pfx: Vec<u32> = (0..24u32).map(|i| 200 + i).collect();
+            let mut dec_full = decision_pfx.clone();
+            dec_full.extend_from_slice(&[11, 12]);
+            eng.reset()?;
+            let (ref_dec_logits, _) = eng.eval_logits(&dec_full)?;
+
+            eng.reset()?;
+            assert_eq!(eng.prime_prefix_with_policy(&chat_pfx, false)?, 32);
+            let q1_out = eng.eval_logits_batch(&decision_pfx, &[&[11, 12]])?;
+            assert_eq!(q1_out.len(), 1);
+            let dec_diff = q1_out[0]
+                .iter()
+                .zip(&ref_dec_logits)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(dec_diff < 1e-4, "Q=1 eval_logits_batch vs eval_logits diff={dec_diff} >= 1e-4");
+
+            let hit = eng.restore_prefix_or_reset(&chat_follow)?;
+            assert_eq!(hit, 32, "Q=1 eval_logits_batch failed to preserve 32-token warm chat Global KV");
+            let (warm_chat_logits, hit2) = eng.eval_logits(&chat_follow)?;
+            assert_eq!(hit2, 32);
+            let chat_diff = warm_chat_logits
+                .iter()
+                .zip(&cold_chat_logits)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(chat_diff < 1e-4, "warm chat logits after Q=1 decision diff={chat_diff} >= 1e-4");
+        }
+    }
+
+    Ok(())
+}
+
+

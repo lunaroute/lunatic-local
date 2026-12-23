@@ -1416,6 +1416,130 @@ impl QscLinear {
         }
     }
 
+    /// Fused two-stage greedy `NVFP4` `W4A16` argmax (`1 <= m <= 64`/`127` when `Split-K == 1`) without
+    /// writing or re-reading `[m, vocab]` F32 `d_logits`. Returns `Ok(false)` when `Split-K > 1` or non-`NVFP4`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_nvfp4_w4a16_greedy_argmax(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        m: usize,
+        part_vals_ptr: u64,
+        part_idxs_ptr: u64,
+        out_ids_ptr: u64,
+    ) -> Result<bool> {
+        self.launch_nvfp4_w4a16_greedy_argmax_unpadded(
+            kernels,
+            stream,
+            x_bf16_ptr,
+            m,
+            part_vals_ptr,
+            part_idxs_ptr,
+            out_ids_ptr,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_nvfp4_w4a16_greedy_argmax_unpadded(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        m: usize,
+        part_vals_ptr: u64,
+        part_idxs_ptr: u64,
+        out_ids_ptr: u64,
+        unpadded_n: usize,
+    ) -> Result<bool> {
+        let w4a16_max_m = if kernels.sm == Sm::Sm121a { 127usize } else { 32usize };
+        if m == 0
+            || m > w4a16_max_m
+            || self.rows == 0
+            || self.cols == 0
+            || self.cols % 64 != 0
+            || !self.nvfp4_rep_sm120
+            || !kernels.sm.has_nvfp4_hw()
+            || x_bf16_ptr == 0
+            || part_vals_ptr == 0
+            || part_idxs_ptr == 0
+            || out_ids_ptr == 0
+            || crate::runner::env_flag("LUNATIC_NO_W4A16_SM120")
+            || crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4")
+            || crate::runner::env_flag("LUNATIC_NO_FUSED_NVFP4_ARGMAX")
+        {
+            return Ok(false);
+        }
+        let valid_n = if unpadded_n > 0 { self.rows.min(unpadded_n) } else { self.rows };
+        if valid_n == 0 {
+            return Ok(false);
+        }
+        let gn128 = (valid_n as u32).div_ceil(128);
+        let gm32 = (m as u32).div_ceil(32);
+        let tiles = gn128.saturating_mul(gm32);
+        let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
+        let sk_raw = kernels.sm_count.saturating_mul(2).div_ceil(tiles.max(1)).clamp(1, max_sk);
+        let want_sk = if kernels.sm_count >= 128 {
+            sk_raw.max(2.min(max_sk))
+        } else if sk_raw == 1
+            && tiles > kernels.sm_count
+            && tiles < kernels.sm_count.saturating_mul(4)
+            && !tiles.is_multiple_of(kernels.sm_count)
+            && max_sk >= 2
+        {
+            2
+        } else {
+            sk_raw
+        };
+        if want_sk > 1 {
+            return Ok(false);
+        }
+        let mut la = QscLinearArgs {
+            codes: self.codes.ptr(),
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x: x_bf16_ptr,
+            x_q8_ds: part_idxs_ptr,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            out: part_vals_ptr,
+            m: m as i32,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            fmt: self.fmt,
+            mode: 5 | (1 << 8),
+            softcap: 0.0,
+            unpadded_n: unpadded_n as i32,
+            x_is_q8: 0,
+        };
+        unsafe {
+            kernels.launch(
+                "qsc_gemm_nvfp4_w4a16_rep_smallm_sm120",
+                &pdl_cfg([gn128, gm32, 1], [256, 1, 1], stream, false),
+                &mut la,
+            )?;
+        }
+        let mut ha = crate::params::GlimmerHeadArgs {
+            logits: 0,
+            part_vals: part_vals_ptr,
+            part_idxs: part_idxs_ptr,
+            out_ids: out_ids_ptr,
+            m: m as i32,
+            vocab: valid_n as i32,
+            num_parts: gn128 as i32,
+            apply_in_place: 0,
+            logit_scale: 1.0,
+            softcap: 0.0,
+        };
+        unsafe {
+            kernels.launch(
+                "gl_argmax_stage2",
+                &pdl_cfg([m as u32, 1, 1], [256, 1, 1], stream, false),
+                &mut ha,
+            )?;
+        }
+        Ok(true)
+    }
+
     /// Like `launch_prequant_ex`, with caller-scoped `allow_w4a4_sm120` enabling Blackwell `OMMA.SF.16864`
     /// W4A4 NVFP4 prefill (`M > 16`) on QAT-trained FFN projections while keeping attention / `lm_head` W4A8/W4A16.
     #[allow(clippy::too_many_arguments)]
