@@ -4,7 +4,7 @@ Native Apple Silicon Metal speaker diarisation ("who spoke when") for **`nvidia/
 
 The model labels speakers and does not transcribe. Pair it with Cohere Transcribe 2.0 or Nemotron 3.5 ASR (`--diarizer`) to get speaker-labelled words and turns.
 
-**Scope: Apple Silicon Metal only.** The engine's kernels are native Metal. There is no Vulkan, CUDA or Linux engine yet, so `catalog` and `probe` list it for `apple-silicon` only, and `diarize` and `--diarizer` exit with an error on other builds.
+**This recipe covers Apple Silicon Metal.** Linux Intel Arc XMX also supports `diarize` and `--diarizer` through Vulkan. See the [B390 benchmarks](../../docs/BENCHMARKS.md#nemotron-3-diarization-on-arc-b390).
 
 ---
 

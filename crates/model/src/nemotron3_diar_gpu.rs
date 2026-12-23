@@ -19,7 +19,7 @@ use half::f16;
 use kernels::nemotron3_diar::*;
 use kernels::qwen4::{pipe_q4_mm_acc, PcQ4Mm};
 use kernels::whisper::{
-    pipe_whisp_op, whisp_push, ATTN_ROWS, ATTN_WG, WHISP_OP_ENC_ATTN_D64, WHISP_OP_ENC_LAYERNORM_F16, WHISP_OP_IM2COL_F16,
+    pipe_whisp_op, whisp_push, ATTN_ROWS, WHISP_OP_ENC_LAYERNORM_F16, WHISP_OP_IM2COL_F16,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -34,12 +34,10 @@ use crate::nemotron3_diar::{Nemotron3DiarConfig, SpeakerCache, N_SPK, SILENCE, S
 use crate::safetensors::Safetensors;
 use crate::whisper_gpu::reorder_conv1d_k3;
 
-const MM_TILE: u32 = 64;
-/// K slices of o_proj (K = 512) and fc2 (K = 2048). Their 512 output rows give a 684-row step only 88
-/// 64 x 64 tiles on a 40-core GPU; split-K multiplies the threadgroups without the extra weight reads
-/// of a smaller tile.
+const MM_TILE: u32 = DIAR_MM_TILE;
+/// Split the narrow 512-row projections for occupancy. Two FC2 slices on Xe avoid extra partials.
 const SPLIT_K_O: u32 = 2;
-const SPLIT_K_FC2: u32 = 4;
+const SPLIT_K_FC2: u32 = if cfg!(target_os = "macos") { 4 } else { 2 };
 const LN_WG: u32 = 256;
 const LN_EPS: f32 = 1e-5;
 const IM2COL_WG: u32 = 256;
@@ -94,6 +92,7 @@ struct LayerPipes {
     o: usize,
     ln2: usize,
     fc1: usize,
+    #[cfg(target_os = "macos")]
     gelu: usize,
     fc2: usize,
 }
@@ -277,11 +276,14 @@ impl Nemotron3DiarGpu {
         let fmt = WeightFmt::F16.mm_fmt();
         let k = &keep;
         let dm = &k[i_dummy];
-        let mm = |w: &W16, x: usize, y: usize| -> Result<Pipe> {
-            pipe_q4_mm_acc(gpu, fmt, true, 1, MM_TILE, MM_TILE, false, &k[w.buf], dm, &k[x], &k[y], dm, dm)
-        };
-        let mm_part = |w: &W16, x: usize| -> Result<Pipe> {
-            pipe_q4_mm_acc(gpu, fmt, true, 0, MM_TILE, MM_TILE, false, &k[w.buf], dm, &k[x], &k[i_part], dm, dm)
+        let mm = |w: &W16, x: usize, y: usize, gelu_bias: Option<usize>| -> Result<Pipe> {
+            #[cfg(not(target_os = "macos"))]
+            return pipe_diar_xmx(gpu, &k[w.buf], &k[x], &k[y], dm, y == i_part, gelu_bias.map(|b| &k[b]));
+            #[cfg(target_os = "macos")]
+            {
+                let _ = gelu_bias; // Metal applies bias and GELU in a separate dispatch.
+                pipe_q4_mm_acc(gpu, fmt, true, u32::from(y != i_part), MM_TILE, MM_TILE, false, &k[w.buf], dm, &k[x], &k[y], dm, dm)
+            }
         };
         // LayerNorm of the residual after adding the partials and `bias` (Whisper's, with no add, for
         // the first layer).
@@ -299,29 +301,30 @@ impl Nemotron3DiarGpu {
             pipes.len() - 1
         };
         let p_rope = push(pipe_diar_op(gpu, DIAR_OP_QKV_ROPE_SPLIT, DIAR_WG_QKV_ROPE_SPLIT, &k[i_big], &k[i_rope], &k[i_q], &k[i_k], &k[i_v], dm, dm)?);
-        let p_attn = push(pipe_whisp_op(gpu, WHISP_OP_ENC_ATTN_D64, ATTN_WG, &k[i_q], &k[i_k], &k[i_v], &k[i_attn], dm, dm, dm)?);
+        let p_attn = push(pipe_diar_attn(gpu, &k[i_q], &k[i_k], &k[i_v], &k[i_attn], dm)?);
         let mut layer_pipes = Vec::with_capacity(cfg.layers);
         for (l, ly) in layers.iter().enumerate() {
             let prev_fc2_b = (l > 0).then(|| layers[l - 1].fc2_b);
             layer_pipes.push(LayerPipes {
                 ln1: push(ln(ly.ln1_w, ly.ln1_b, prev_fc2_b)?),
-                qkv: push(mm(&ly.qkv, i_norm, i_big)?),
-                o: push(mm_part(&ly.o, i_attn)?),
+                qkv: push(mm(&ly.qkv, i_norm, i_big, None)?),
+                o: push(mm(&ly.o, i_attn, i_part, None)?),
                 ln2: push(ln(ly.ln2_w, ly.ln2_b, Some(ly.o_b))?),
-                fc1: push(mm(&ly.fc1, i_norm, i_big)?),
+                fc1: push(mm(&ly.fc1, i_norm, i_big, Some(ly.fc1_b))?),
+                #[cfg(target_os = "macos")]
                 gelu: push(pipe_diar_op(gpu, DIAR_OP_BIAS_GELU_ERF_F16, DIAR_WG_ELEMENTWISE, &k[i_big], &k[ly.fc1_b], dm, dm, dm, dm, dm)?),
-                fc2: push(mm_part(&ly.fc2, i_big)?),
+                fc2: push(mm(&ly.fc2, i_big, i_part, None)?),
             });
         }
         let last_fc2_b = layers.last().unwrap().fc2_b;
         let tail = TailPipes {
             final_ln: push(ln(i_fin_ln_w, i_fin_ln_b, Some(last_fc2_b))?),
-            proj: push(mm(&proj_w, i_norm, i_proj)?),
+            proj: push(mm(&proj_w, i_norm, i_proj, None)?),
             proj_bias: push(pipe_diar_op(gpu, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE, &k[i_proj], &k[i_proj_b], dm, dm, dm, dm, dm)?),
             im2col: push(pipe_whisp_op(gpu, WHISP_OP_IM2COL_F16, IM2COL_WG, &k[i_proj], &k[i_im2col], dm, dm, dm, dm, dm)?),
-            conv: push(mm(&conv_w, i_im2col, i_big)?),
+            conv: push(mm(&conv_w, i_im2col, i_big, None)?),
             conv_bias_relu: push(pipe_diar_op(gpu, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE, &k[i_big], &k[i_conv_b], dm, dm, dm, dm, dm)?),
-            dense: push(mm(&dense_w, i_big, i_dense)?),
+            dense: push(mm(&dense_w, i_big, i_dense, None)?),
             head_out: push(pipe_diar_op(gpu, DIAR_OP_HEAD_OUT, DIAR_WG_HEAD_OUT, &k[i_dense], &k[i_dense_b], &k[i_out_w], &k[i_out_b], &k[i_logits], &k[i_probs], dm)?),
         };
         // Every layer has the same shapes; the step's GEMM pushes need them.
@@ -542,6 +545,7 @@ impl Nemotron3DiarGpu {
             op("o_gemm", Some(lp.o), gemm_sk(sh.o, l32, SPLIT_K_O));
             op("ln", Some(lp.ln2), (diar_push(d32, SPLIT_K_O, l32, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
             op("fc1_gemm", Some(lp.fc1), gemm(sh.fc1, l32));
+            #[cfg(target_os = "macos")]
             op(
                 "gelu",
                 Some(lp.gelu),

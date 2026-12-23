@@ -23,6 +23,7 @@ fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     let vk_shaders = std::path::Path::new("../vk/shaders").canonicalize().expect("shader dir");
     println!("cargo:rerun-if-changed={}", vk_shaders.join("asr_common.glsl").display());
+    println!("cargo:rerun-if-changed={}", vk_shaders.join("diar_gelu.glsl").display());
     println!("cargo:rerun-if-changed={}", vk_shaders.join("gemv_tables.inc").display());
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
@@ -49,9 +50,10 @@ fn main() {
         std::fs::copy(format!("{out}/{shader}.spv"), format!("{out}/{shader}_sc.spv"))
             .unwrap_or_else(|e| panic!("copy {shader}.spv -> {shader}_sc.spv: {e}"));
     }
-    // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm, qwen4_moe_mm, nemotron_h_moe_mm & QSA!
+    // Compile backend-specific variants without changing the generic pipelines.
     for (shader, variant, flags) in [
         ("qwen4_mm", "wmma", &["-DRDNA3_WMMA=1"][..]),
+        ("qwen4_mm", "diar", &["-DDIAR_GELU=1"]),
         ("qwen4_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
         ("nemotron_h_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
         ("qwen4_qsa_idx", "wmma", &["-DRDNA3_WMMA=1"]),
@@ -61,6 +63,7 @@ fn main() {
     ] {
         let tmp = format!("{out}/{shader}_combined.comp");
         let ok = Command::new("glslc")
+            .arg(format!("-I{}", vk_shaders.display()))
             .args([
                 "--target-env=vulkan1.3", "-O",
             ])
@@ -71,7 +74,7 @@ fn main() {
             ])
             .status()
             .expect("glslc");
-        assert!(ok.success(), "glslc failed for {shader}_wmma");
+        assert!(ok.success(), "glslc failed for {shader}_{variant}");
     }
 }
 

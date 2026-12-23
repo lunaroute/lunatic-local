@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "asr_common.glsl"
+#include "diar_gelu.glsl"
 // Bindings and push constants: kernels::nemotron3_diar. SIMD32 throughout.
 
 float gathered(uint i) {
@@ -38,14 +39,6 @@ void splitRope() {
         h3[dst] = float16_t(a.y); h3[dst+mid] = float16_t(b.y);
         h4[dst] = h0[src+2*width]; h4[dst+mid] = h0[src+2*width+mid];
     }
-}
-
-// Abramowitz-Stegun 7.1.26, matching the Metal GELU.
-float gelu(float x) {
-    float z = x*0.7071067811865475;
-    float t = 1.0/(1.0+0.3275911*abs(z));
-    float p = t*(0.254829592+t*(-0.284496736+t*(1.421413741+t*(-1.453152027+t*1.061405429))));
-    return 0.5*x*(1.0+sign(z)*(1.0-p*exp(-z*z)));
 }
 
 shared float activity[64];

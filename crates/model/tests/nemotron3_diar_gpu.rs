@@ -263,7 +263,9 @@ fn profile_step_kinds_sum_to_step() {
         let p = eng.profile_step(&gpu, l).unwrap();
         // gather_ln; ln, qkv_gemm, rope_split, attn, o_gemm, fc1_gemm, gelu, fc2_gemm per layer; then
         // final_ln, proj_gemm, proj_bias, im2col, conv_gemm, conv_bias_relu, dense_gemm, head_out.
-        assert_eq!(p.kinds.len(), 17, "L {l}: {:?}", p.kinds);
+        let separate_gelu = cfg!(target_os = "macos");
+        assert_eq!(p.kinds.iter().any(|(name, _)| name == "gelu"), separate_gelu);
+        assert_eq!(p.kinds.len(), 16 + usize::from(separate_gelu), "L {l}: {:?}", p.kinds);
         assert!(p.kinds.iter().all(|(_, ms)| ms.is_finite() && *ms >= 0.0), "{:?}", p.kinds);
         assert!(p.step_ms.is_finite() && p.step_ms > 0.0 && p.baseline_ms.is_finite());
         let sum: f64 = p.kinds.iter().map(|k| k.1).sum();

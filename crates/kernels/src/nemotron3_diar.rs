@@ -1,8 +1,8 @@
 //! Intel Vulkan and Apple Silicon Metal kernel descriptors for Nemotron-3-Diarization (Streaming Sortformer).
 //!
 //! The encoder layer reuses Whisper's `WHISP_OP_ENC_LAYERNORM_F16`, `WHISP_OP_ENC_ATTN_D64` and
-//! `WHISP_OP_IM2COL_F16`, and `kernels::qwen4::pipe_q4_mm_acc` for every matrix product; these
-//! are the remaining ops. Each op's buffers, push constants, threadgroup size and grid are
+//! `WHISP_OP_IM2COL_F16`, and the `qwen4_mm` shader for matrix products.
+//! Each op's buffers, push constants, threadgroup size and grid are
 //! documented on its id below and in `nemotron3_diar_ops.metal`. The shaders hard-code their
 //! threadgroup size, so pass the matching `DIAR_WG_*` as `wg` to [`pipe_diar_op`].
 
@@ -46,6 +46,45 @@ pub const DIAR_WG_QKV_ROPE_SPLIT: u32 = 256;
 pub const DIAR_WG_ELEMENTWISE: u32 = 256;
 pub const DIAR_WG_HEAD_OUT: u32 = 256;
 pub const DIAR_WG_LN_SPLITK: u32 = 256;
+
+pub const DIAR_MM_TILE: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
+
+/// Same push constants and grid as Whisper, with register-resident Q and probabilities on Xe.
+pub fn pipe_diar_attn(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, y: &Buf, _dummy: &Buf) -> Result<Pipe> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::whisper::{pipe_whisp_op, ATTN_WG, WHISP_OP_ENC_ATTN_D64};
+        pipe_whisp_op(gpu, WHISP_OP_ENC_ATTN_D64, ATTN_WG, q, k, v, y, _dummy, _dummy, _dummy)
+    }
+    #[cfg(not(target_os = "macos"))]
+    gpu.new_pipe_sg(
+        include_bytes!(concat!(env!("OUT_DIR"), "/asr_attn_xmx.spv")),
+        &[q, k, v, y],
+        std::mem::size_of::<crate::whisper::PcWhisper>() as u32,
+        32,
+        &[(1, 64), (2, 32), (3, 1)],
+        16,
+    )
+}
+
+/// Xe SIMD16: 4x4 subgroups per tile. Only FC1 supplies a bias for the fused GELU.
+#[cfg(not(target_os = "macos"))]
+pub fn pipe_diar_xmx(gpu: &Gpu, w: &Buf, x: &Buf, y: &Buf, dummy: &Buf, partials: bool, gelu_bias: Option<&Buf>) -> Result<Pipe> {
+    use crate::qwen4::{PcQ4Mm, Q4_MM_F16, QWEN4_MM_SPV};
+    let spv = if gelu_bias.is_some() {
+        include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_diar.spv")).as_slice()
+    } else {
+        QWEN4_MM_SPV
+    };
+    gpu.new_pipe_sg(
+        spv,
+        &[w, dummy, x, y, gelu_bias.unwrap_or(dummy), dummy],
+        std::mem::size_of::<PcQ4Mm>() as u32,
+        256,
+        &[(0, Q4_MM_F16), (1, 1), (2, u32::from(!partials)), (3, DIAR_MM_TILE), (4, DIAR_MM_TILE), (5, 256), (6, 0), (7, 4)],
+        16,
+    )
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
