@@ -19,6 +19,7 @@ const FIXTURE_ID: &str = "LUNATIC_PROXY_FIXTURE_ID";
 const FIXTURE_DIR: &str = "LUNATIC_PROXY_FIXTURE_DIR";
 static CONTROLS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
 static TERM_SEEN: AtomicBool = AtomicBool::new(false);
+static STOP_SEEN: AtomicBool = AtomicBool::new(false);
 
 enum GgufVal<'a> {
     Str(&'a str),
@@ -175,7 +176,8 @@ fn log_event(dir: &Path, id: &str, event: &str) {
         .append(true)
         .open(dir.join("lifecycle.log"))
     {
-        let _ = writeln!(f, "{id} {event}");
+        let line = format!("{id} {event}\n");
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -185,6 +187,56 @@ pub(crate) fn has_event(dir: &Path, id: &str, event: &str) -> bool {
     std::fs::read_to_string(dir.join("lifecycle.log"))
         .map(|s| s.lines().any(|l| l == needle || l.starts_with(&prefix)))
         .unwrap_or(false)
+}
+
+pub(crate) fn clear_gate(dir: &Path, id: &str, name: &str) {
+    let _ = std::fs::remove_file(gate_path(dir, id, name));
+}
+
+pub(crate) fn event_count(dir: &Path, id: &str, event: &str) -> usize {
+    let needle = format!("{id} {event}");
+    let prefix = format!("{needle} ");
+    events(dir)
+        .iter()
+        .filter(|l| **l == needle || l.starts_with(&prefix))
+        .count()
+}
+
+pub(crate) fn events(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("lifecycle.log"))
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn start_pids(dir: &Path, id: &str) -> Vec<u32> {
+    events(dir)
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            (parts.next() == Some(id) && parts.next() == Some("start"))
+                .then(|| parts.next()?.parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// Counts started fake children that have not logged `exit`.
+pub(crate) fn remaining_children(dir: &Path) -> usize {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for line in events(dir) {
+        let mut parts = line.split_whitespace();
+        let Some(id) = parts.next() else { continue };
+        match parts.next() {
+            Some("start") => *counts.entry(id.to_string()).or_default() += 1,
+            Some("exit") => {
+                if let Some(n) = counts.get_mut(id) {
+                    *n = n.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    counts.values().sum()
 }
 
 pub(crate) async fn wait_event(dir: &Path, id: &str, event: &str) {
@@ -246,6 +298,32 @@ fn install_ignore_term() {
     }
 }
 
+extern "C" fn on_stop(_: libc::c_int) {
+    STOP_SEEN.store(true, Ordering::Release);
+}
+
+fn install_stop() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_stop as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+}
+
+fn check_stop(dir: &Path, id: &str) {
+    if !STOP_SEEN.load(Ordering::Acquire) {
+        return;
+    }
+    log_event(dir, id, "term");
+    while gate_exists(dir, id, "hold-exit") {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    log_event(dir, id, "exit");
+    std::process::exit(0);
+}
+
 fn respond(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
     let msg = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -284,6 +362,13 @@ fn handle(mut stream: TcpStream, id: &str, dir: &Path, model: &Value) {
             return;
         }
     }
+    let mut parts = request_line.split_whitespace();
+    let _method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    let path = target.split('?').next().unwrap_or(target);
+    if path == "/health" {
+        log_event(dir, id, "health");
+    }
     while gate_exists(dir, id, "stall") {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -291,10 +376,7 @@ fn handle(mut stream: TcpStream, id: &str, dir: &Path, model: &Value) {
         respond(&mut stream, 503, "Service Unavailable", &json!({"error": {"message": "unhealthy"}}).to_string());
         return;
     }
-    let mut parts = request_line.split_whitespace();
-    let _method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
-    match target.split('?').next().unwrap_or(target) {
+    match path {
         "/health" => respond(&mut stream, 200, "OK", &json!({"status": "ok"}).to_string()),
         "/v1/models" | "/models" => {
             let mut model = model.clone();
@@ -343,10 +425,13 @@ fn run_child(id: &str, dir: &Path) -> ! {
                 std::thread::sleep(Duration::from_secs(60));
             }
         });
+    } else {
+        install_stop();
     }
     serve::http::watch_proxy_parent().unwrap();
-    log_event(dir, id, "start");
+    log_event(dir, id, &format!("start {}", std::process::id()));
     loop {
+        check_stop(dir, id);
         if gate_exists(dir, id, "exit") {
             log_event(dir, id, "exit");
             std::process::exit(1);
@@ -364,6 +449,7 @@ fn run_child(id: &str, dir: &Path) -> ! {
     log_event(dir, id, &format!("ready {}", addr.port()));
     listener.set_nonblocking(true).unwrap();
     loop {
+        check_stop(dir, id);
         if gate_exists(dir, id, "exit") {
             log_event(dir, id, "exit");
             std::process::exit(1);
