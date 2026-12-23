@@ -27,7 +27,7 @@ fn main() {
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32", "hunyuan_attn"]) {
+    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32", "hunyuan_attn"]) {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
@@ -184,7 +184,7 @@ fn main() {
             std::fs::write(&p, pack_stub_metal()).unwrap_or_else(|e| panic!("write {w}.spv: {e}"));
         }
     }
-    // macOS-only native Metal shaders (no Vulkan GLSL counterpart needed yet).
+    // Native Metal ASR shaders built separately from OWNED.
     for mshader in ["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops"] {
         let msl_path = metal_dir.join(format!("{mshader}.metal"));
         println!("cargo:rerun-if-changed={}", msl_path.display());

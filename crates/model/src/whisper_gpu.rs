@@ -28,8 +28,7 @@ use crate::whisper::{
 
 const DEC_BATCH_K: usize = 4;
 const MM_TILE: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
-const ATTN_WG: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
-const ATTN_ROWS: u32 = if cfg!(target_os = "macos") { 64 } else { 32 };
+
 const PROMPT_LEN_FIXED: usize = 4;
 
 #[repr(C)]

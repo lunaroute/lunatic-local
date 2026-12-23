@@ -1,4 +1,4 @@
-//! Native Apple Silicon Metal kernel descriptors for Nemotron-3-Diarization (Streaming Sortformer).
+//! Intel Vulkan and Apple Silicon Metal kernel descriptors for Nemotron-3-Diarization (Streaming Sortformer).
 //!
 //! The encoder layer reuses Whisper's `WHISP_OP_ENC_LAYERNORM_F16`, `WHISP_OP_ENC_ATTN_D64` and
 //! `WHISP_OP_IM2COL_F16`, and `kernels::qwen4::pipe_q4_mm_acc` for every matrix product; these
@@ -83,7 +83,10 @@ pub fn pipe_diar_op(
         &[b0, b1, b2, b3, b4, b5, b6],
         std::mem::size_of::<PcDiar>() as u32,
         wg,
+        #[cfg(target_os = "macos")]
         &[(0, op)],
+        #[cfg(not(target_os = "macos"))]
+        &[(0, op), (2, wg)],
         32,
     )
 }

@@ -1,5 +1,5 @@
 //! Nemotron-3-Diarization (speaker diarisation): config and reference-data reader.
-//! CPU-side code compiles on every platform; GPU code is added behind the macOS Metal cfg.
+//! CPU-side code compiles on every platform; the GPU engine supports Apple Metal and Intel Vulkan.
 
 pub mod cache;
 pub mod parity;

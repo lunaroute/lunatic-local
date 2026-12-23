@@ -1,7 +1,7 @@
-//! GPU tests for the Nemotron-3-Diarization native Metal ops (`kernels::nemotron3_diar`),
+//! GPU tests for the Nemotron-3-Diarization native GPU ops (`kernels::nemotron3_diar`),
 //! each against a plain-Rust implementation of the reference formula. `L = 381` so no grid
 //! dimension divides its threadgroup evenly.
-#![cfg(all(feature = "vulkan", target_os = "macos"))]
+#![cfg(feature = "vulkan")]
 
 use half::f16;
 use kernels::nemotron3_diar::*;
@@ -10,13 +10,17 @@ use vk::{Buf, Gpu, Item};
 const L: usize = 381;
 
 fn try_gpu() -> Option<Gpu> {
-    match Gpu::new() {
+    match Gpu::new().and_then(|gpu| {
+        #[cfg(not(target_os = "macos"))]
+        anyhow::ensure!(gpu.supports_asr() && gpu.props.vendor_id == 0x8086, "requires Intel XMX");
+        Ok(gpu)
+    }) {
         Ok(g) => Some(g),
         Err(e) => {
             if std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1") {
                 panic!("LUNATIC_REQUIRE_GPU=1 but Gpu::new() failed: {e}");
             }
-            eprintln!("skipping Metal diariser op test: {e}");
+            eprintln!("skipping GPU diariser op test: {e}");
             None
         }
     }
@@ -346,7 +350,7 @@ fn head_out_matches_cpu() {
 /// Q, K, V f16 `[H, T, 64]`, output f16 `[T, H*64]`.
 #[test]
 fn enc_attn_key_count() {
-    use kernels::whisper::{pipe_whisp_op, whisp_push, WHISP_OP_ENC_ATTN_D64};
+    use kernels::whisper::{pipe_whisp_op, whisp_push, ATTN_ROWS, ATTN_WG, WHISP_OP_ENC_ATTN_D64};
     const H: usize = 2;
     const DH: usize = 64;
     let t = L; // 381: neither the 64-row query tile nor the 32-key tile divides it
@@ -369,10 +373,10 @@ fn enc_attn_key_count() {
     let (b_v, v) = buf_f16(&gpu, &vv);
     let b_o = buf_zero(&gpu, t * H * DH * 2);
     let dummy = buf_zero(&gpu, 4);
-    let pipe = pipe_whisp_op(&gpu, WHISP_OP_ENC_ATTN_D64, 256, &b_q, &b_k, &b_v, &b_o, &dummy, &dummy, &dummy).unwrap();
+    let pipe = pipe_whisp_op(&gpu, WHISP_OP_ENC_ATTN_D64, ATTN_WG, &b_q, &b_k, &b_v, &b_o, &dummy, &dummy, &dummy).unwrap();
     let out_bits = |a3: u32| -> Vec<u16> {
         gpu.write_buf(&b_o, &vec![0u8; t * H * DH * 2]).unwrap();
-        run(&gpu, &pipe, &whisp_push(t as u32, H as u32, 0, a3, 0, 0, scale, 0.0), ((t as u32).div_ceil(64), H as u32, 1));
+        run(&gpu, &pipe, &whisp_push(t as u32, H as u32, 0, a3, 0, 0, scale, 0.0), ((t as u32).div_ceil(ATTN_ROWS), H as u32, 1));
         let mut bits = vec![0u16; t * H * DH];
         gpu.read_buf(&b_o, bytemuck::cast_slice_mut(&mut bits)).unwrap();
         bits

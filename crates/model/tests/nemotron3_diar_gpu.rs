@@ -1,10 +1,10 @@
-//! Live tests of the Nemotron-3-Diarization Metal engine against the f32 Transformers reference.
+//! Live tests of the Nemotron-3-Diarization GPU engine against the f32 Transformers reference.
 //! Teacher forcing: every step of the reference run is replayed with the reference's own speaker-cache
 //! and FIFO rows, and the step's 10 ms probabilities must match within 0.02. Free running: `diarize`
 //! over whole clips must match within 0.02 on the short clips and agree on at least 98% of speech
 //! frames on the long ones (the speaker cache can diverge over a long file).
 //! Skips unless `NEMOTRON_DIAR_DIR` (model) and `NEMOTRON_DIAR_REF` (reference data) are set.
-#![cfg(all(feature = "vulkan", target_os = "macos"))]
+#![cfg(feature = "vulkan")]
 
 use model::cohere_audio::{load_wav_16k_mono, mel_frame_count};
 use model::nemotron3_diar::parity::{frame_agreement, max_abs_diff};

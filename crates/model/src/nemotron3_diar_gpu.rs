@@ -1,8 +1,8 @@
-//! Apple Silicon Metal engine for Nemotron-3-Diarization (Streaming Sortformer): embedding of a whole
+//! Intel Vulkan and Apple Silicon Metal engine for Nemotron-3-Diarization (Streaming Sortformer): embedding of a whole
 //! file and one offline step (speaker-cache + FIFO + chunk + look-ahead rows through the 31-layer
 //! encoder, the upsampler and the classification head).
 //!
-//! The encoder layer is Whisper's with RoPE, no q/v bias and erf GELU, so it reuses Whisper's Metal
+//! The encoder layer is Whisper's with RoPE, no q/v bias and erf GELU, so it reuses Whisper's GPU
 //! LayerNorm, FlashAttention and im2col, the shared `qwen4_mm` f16 GEMM, and `kernels::nemotron3_diar`
 //! for the rest. o_proj and fc2 run split-K into f32 partial sums, which the next LayerNorm
 //! (`DIAR_OP_LN_SPLITK`) adds to the residual. Matrix weights are f16; norms, biases,
@@ -19,7 +19,7 @@ use half::f16;
 use kernels::nemotron3_diar::*;
 use kernels::qwen4::{pipe_q4_mm_acc, PcQ4Mm};
 use kernels::whisper::{
-    pipe_whisp_op, whisp_push, WHISP_OP_ENC_ATTN_D64, WHISP_OP_ENC_LAYERNORM_F16, WHISP_OP_IM2COL_F16,
+    pipe_whisp_op, whisp_push, ATTN_ROWS, ATTN_WG, WHISP_OP_ENC_ATTN_D64, WHISP_OP_ENC_LAYERNORM_F16, WHISP_OP_IM2COL_F16,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -40,8 +40,6 @@ const MM_TILE: u32 = 64;
 /// of a smaller tile.
 const SPLIT_K_O: u32 = 2;
 const SPLIT_K_FC2: u32 = 4;
-const ATTN_WG: u32 = 256;
-const ATTN_ROWS: u32 = 64;
 const LN_WG: u32 = 256;
 const LN_EPS: f32 = 1e-5;
 const IM2COL_WG: u32 = 256;
@@ -194,6 +192,8 @@ fn mel_chunk(mel: &MelFrontend, pcm: &[f32], f0: usize, rows: usize) -> Vec<f32>
 
 impl Nemotron3DiarGpu {
     pub fn load(gpu: &Gpu, dir: &Path) -> Result<Self> {
+        #[cfg(not(target_os = "macos"))]
+        anyhow::ensure!(gpu.supports_asr() && gpu.props.vendor_id == 0x8086, "diarisation requires Intel Arc XMX on Vulkan");
         let t0 = Instant::now();
         let cfg = Nemotron3DiarConfig::from_dir(dir)?;
         let (d, ffn, hh) = (cfg.hidden, cfg.ffn, cfg.head_hidden);
