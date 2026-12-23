@@ -1,7 +1,7 @@
 //! Speaker diarisation with Nemotron-3-Diarization.
 //!
-//! The result types and the word-labelling helpers compile on every platform; the Metal engine
-//! ([`Diarizer`]) exists on macOS with the `gpu` feature.
+//! The result types and the word-labelling helpers compile on every platform; [`Diarizer`] exists
+//! on macOS Apple Silicon Metal (`gpu` feature) and Linux NVIDIA CUDA (`cuda` feature).
 
 use crate::{ModelFamily, ModelInfo};
 use std::path::Path;
@@ -29,34 +29,64 @@ pub fn diarization_support(info: &ModelInfo) -> std::result::Result<(), String> 
     }
 }
 
-#[cfg(all(feature = "gpu", target_os = "macos"))]
+#[cfg(any(feature = "cuda", all(feature = "gpu", target_os = "macos")))]
 pub use gpu::Diarizer;
 
-#[cfg(all(feature = "gpu", target_os = "macos"))]
+#[cfg(any(feature = "cuda", all(feature = "gpu", target_os = "macos")))]
 mod gpu {
     use super::*;
     use anyhow::{bail, Result};
 
-    /// Nemotron-3-Diarization on Metal.
+    enum DiarInner {
+        #[cfg(feature = "cuda")]
+        Cuda(cuda::Nemotron3DiarCuda),
+        // Drop the model and its Metal buffers before dropping `vk::Gpu`.
+        #[cfg(all(feature = "gpu", target_os = "macos"))]
+        Metal(model::nemotron3_diar_gpu::Nemotron3DiarGpu, vk::Gpu),
+    }
+
+    /// Nemotron-3-Diarization engine (Apple Silicon Metal or NVIDIA CUDA).
     pub struct Diarizer {
-        engine: model::nemotron3_diar_gpu::Nemotron3DiarGpu,
-        gpu: vk::Gpu,
+        inner: DiarInner,
         name: String,
     }
 
     impl Diarizer {
-        /// Load the checkpoint in `dir`. Metal has one device, so `device` must be `None` or `Some(0)`.
+        /// Load the checkpoint in `dir`. On Metal `device` must be `None` or `Some(0)`; on CUDA
+        /// `device` selects a GPU ordinal (defaulting to `LUNATIC_CUDA_DEVICE` or the first
+        /// supported `sm_120a`/`sm_121a`/`sm_86` GPU).
         pub fn load(dir: &Path, device: Option<usize>) -> Result<Self> {
-            if let Some(d) = device.filter(|&d| d != 0) {
-                bail!("device {d} not found: Metal exposes one device (0)");
-            }
-            if !is_diarizer_dir(dir) {
-                bail!("{} is not a Nemotron-3-Diarization checkpoint", dir.display());
-            }
-            let gpu = vk::Gpu::new()?;
-            let engine = model::nemotron3_diar_gpu::Nemotron3DiarGpu::load(&gpu, dir)?;
             let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("nemotron-3-diarization").to_string();
-            Ok(Self { engine, gpu, name })
+
+            #[cfg(feature = "cuda")]
+            {
+                if !is_diarizer_dir(dir) {
+                    bail!("{} is not a Nemotron-3-Diarization checkpoint", dir.display());
+                }
+                let ord = match device {
+                    Some(d) => d,
+                    None => crate::cuda_asr_device().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no supported NVIDIA CUDA GPU (sm_120a / sm_121a / sm_86) found for Nemotron-3-Diarization"
+                        )
+                    })?,
+                };
+                let engine = cuda::Nemotron3DiarCuda::load(dir, Some(ord))?;
+                return Ok(Self { inner: DiarInner::Cuda(engine), name });
+            }
+
+            #[cfg(all(feature = "gpu", target_os = "macos", not(feature = "cuda")))]
+            {
+                if let Some(d) = device.filter(|&d| d != 0) {
+                    bail!("device {d} not found: Metal exposes one device (0)");
+                }
+                if !is_diarizer_dir(dir) {
+                    bail!("{} is not a Nemotron-3-Diarization checkpoint", dir.display());
+                }
+                let gpu = vk::Gpu::new()?;
+                let engine = model::nemotron3_diar_gpu::Nemotron3DiarGpu::load(&gpu, dir)?;
+                Ok(Self { inner: DiarInner::Metal(engine, gpu), name })
+            }
         }
 
         /// Diarise 16 kHz mono PCM with the default options (threshold 0.5, 5 s minimum speaker).
@@ -65,7 +95,12 @@ mod gpu {
         }
 
         pub fn diarize_with(&mut self, pcm_16k: &[f32], opts: &DiarOptions) -> Result<DiarResult> {
-            self.engine.diarize(&self.gpu, pcm_16k, opts)
+            match &mut self.inner {
+                #[cfg(feature = "cuda")]
+                DiarInner::Cuda(engine) => engine.diarize(pcm_16k, opts),
+                #[cfg(all(feature = "gpu", target_os = "macos"))]
+                DiarInner::Metal(engine, gpu) => engine.diarize(gpu, pcm_16k, opts),
+            }
         }
 
         pub fn name(&self) -> &str {
@@ -127,5 +162,26 @@ mod tests {
         assert!(e.contains("device 1"), "{e}");
         let e = Diarizer::load(dir.path(), None).err().unwrap().to_string();
         assert!(e.contains("not a Nemotron-3-Diarization"), "{e}");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn rejects_non_diarizer_dir_on_cuda() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "cohere_asr_v2"}"#).unwrap();
+        let e = Diarizer::load(dir.path(), None).err().unwrap().to_string();
+        assert!(e.contains("not a Nemotron-3-Diarization"), "{e}");
+    }
+
+    #[test]
+    fn select_diar_cuda_ordinal_skips_unsupported_sm() {
+        assert_eq!(
+            crate::select_cuda_ordinal(&[Some((7, 5)), Some((12, 0))], None),
+            Some(1)
+        );
+        assert_eq!(
+            crate::select_cuda_ordinal(&[Some((7, 5))], None),
+            None
+        );
     }
 }
