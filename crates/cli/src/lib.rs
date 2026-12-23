@@ -57,6 +57,8 @@ pub enum HelpTopic {
     Diarize,
     Speak,
     Sidecar,
+    Quickstart,
+    Proxy,
 }
 
 fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
@@ -70,6 +72,8 @@ fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
         "diarize" => Some(HelpTopic::Diarize),
         "speak" => Some(HelpTopic::Speak),
         "sidecar" => Some(HelpTopic::Sidecar),
+        "quickstart" => Some(HelpTopic::Quickstart),
+        "proxy" => Some(HelpTopic::Proxy),
         _ => None,
     }
 }
@@ -109,6 +113,8 @@ COMMANDS:
                                   --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / Intel Vulkan / Blackwell CUDA)
   diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / Intel Vulkan / Blackwell CUDA)
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal + CPU oracle)
+  quickstart                      Print the general agent guide (probe, info, serve, discovery & proxy YAML)
+  proxy <config.yaml>             Serve several configured model IDs at one address (--example-config, --check)
   help [command]                  Show general help or detailed help for a specific command
 
 GLOBAL OPTIONS:
@@ -408,6 +414,43 @@ OPTIONS:
   --threshold and --min-speaker-s apply to `diarize` only; `transcribe` and `serve` use the defaults.
 "
         ),
+        HelpTopic::Quickstart => format!(
+            "{ver} — Agent quickstart
+
+GENERAL WORKFLOW:
+  lunatic-local probe [--json]                Detect this machine's hardware and runnable models
+  lunatic-local catalog                       List supported models and quantizations
+  lunatic-local info <model> --ctx N          Check the memory budget before loading
+  lunatic-local serve <model> --port 8080 --ctx 8192
+                                              Serve one model; poll GET /v1/models (or /props) until HTTP 200
+  GET /v1/models reports the model ID, context window, surfaces and capabilities.
+
+PROXY MODE (one address, several configured model IDs):
+  lunatic-local proxy --example-config > models.yaml   # annotated YAML template on stdout (writes no file)
+  lunatic-local proxy models.yaml --check             # validate paths, metadata, flags and diarizer eligibility
+  lunatic-local proxy models.yaml                     # serve the configured models
+  YAML fields: models, groups, startup (lazy|eager), exclusive_pool, diarizer, default_model,
+  host (default 127.0.0.1), port (default 8080) and wait_timeout_s (default 300).
+  Request a model by its configured ID; GET /v1/models never starts a model.
+"
+        ),
+        HelpTopic::Proxy => format!(
+            "{ver} — `proxy` command
+
+USAGE:
+  lunatic-local proxy <config.yaml> --check
+  lunatic-local proxy --example-config
+  lunatic-local proxy <config.yaml>
+
+DESCRIPTION:
+  Serve several configured model IDs at one address. `--example-config` prints one annotated YAML
+  document to stdout and needs no config file, hardware probe or installed models. `--check`
+  validates the same YAML, paths and flags as startup and reports resolved groups, diarizer
+  attachments/copies and warnings without loading weights, building sidecars or binding ports.
+  YAML fields: models, groups, startup (lazy|eager), exclusive_pool, diarizer, default_model,
+  host (default 127.0.0.1), port (default 8080) and wait_timeout_s (default 300).
+"
+        ),
         HelpTopic::Bench => format!(
             "{ver} — `bench` command
 
@@ -579,5 +622,22 @@ mod tests {
         let t = render_help(HelpTopic::Transcribe);
         assert!(t.contains("--diarizer <dir>") && t.contains("--response-format"));
         assert!(render_help(HelpTopic::Serve).contains("--diarizer <diar_dir>"));
+    }
+
+    #[test]
+    fn quickstart_is_guidance() {
+        use super::{detect_help_topic, render_help, HelpTopic};
+        let v = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
+        assert_eq!(detect_help_topic(&v(&["quickstart", "--help"])), Some(HelpTopic::Quickstart));
+        assert_eq!(detect_help_topic(&v(&["proxy", "--help"])), Some(HelpTopic::Proxy));
+        assert_eq!(detect_help_topic(&v(&["help", "proxy"])), Some(HelpTopic::Proxy));
+        let guide = render_help(HelpTopic::Quickstart);
+        assert!(guide.contains("probe") && guide.contains("serve") && guide.contains("proxy --example-config"));
+        assert!(guide.contains("/v1/models"));
+        for field in ["models", "groups", "startup", "exclusive_pool", "diarizer"] {
+            assert!(guide.contains(field), "quickstart lacks {field}");
+        }
+        assert!(render_help(HelpTopic::Proxy).contains("--check"));
+        assert!(render_help(HelpTopic::Overview).contains("proxy <config.yaml>"));
     }
 }

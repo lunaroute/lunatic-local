@@ -41,6 +41,8 @@ fn usage() -> ! {
   lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
+  lunatic-local quickstart
+  lunatic-local proxy <config.yaml> --check | lunatic-local proxy --example-config
 
 Run 'lunatic-local --help' or 'lunatic-local <command> --help' for full options and examples."
     );
@@ -87,6 +89,31 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{}", lunatic_local::version_string());
         return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("quickstart") {
+        if args.len() != 1 {
+            eprintln!("usage: lunatic-local quickstart");
+            std::process::exit(2);
+        }
+        print!("{}", lunatic_local::render_help(lunatic_local::HelpTopic::Quickstart));
+        return Ok(());
+    }
+    #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+    if args.first().map(String::as_str) == Some("proxy") {
+        match args[1..].iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["--example-config"] => {
+                print!("{}", lunatic_local::proxy::EXAMPLE);
+                return Ok(());
+            }
+            [file, "--check"] => {
+                print!("{}", lunatic_local::proxy::check(Path::new(file))?);
+                return Ok(());
+            }
+            _ => {
+                eprintln!("usage: lunatic-local proxy <config.yaml> --check | lunatic-local proxy --example-config");
+                std::process::exit(2);
+            }
+        }
     }
     let flag_opt = |name: &str| -> Option<u64> {
         args.iter()
