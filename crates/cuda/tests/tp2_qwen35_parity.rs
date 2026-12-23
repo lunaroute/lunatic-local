@@ -410,10 +410,22 @@ fn check_qwen35(head: Head) -> Result<Vec<f32>> {
         let mut extended = history.clone();
         extended.extend_from_slice(&turn2);
         let (reused, stats) = eng_tp1_plain.chat_stream(&extended, 8, None, &mut |_| true)?;
-        assert_eq!(stats.cached_tokens, 2 * chunk);
+        // 4 slots (>= 40 GiB) also keep the prompt-end anchor; 1–2 slot cards keep only the interior chunk anchor.
+        let want = if total >= 40 * (1usize << 30) { history.len() } else { 2 * chunk };
+        assert_eq!(stats.cached_tokens, want);
         eng_tp1_plain.reset()?;
         let (fresh, _) = eng_tp1_plain.generate_stream(&extended, 8, None, &mut |_| true)?;
-        assert_eq!(reused, fresh);
+        if want == history.len() {
+            // Restoring the prompt-end anchor re-cuts the GDN tail chunk (`3` + `4` instead of the
+            // cold `7`), so prove the restore equals an un-restored prefill of the same prefix
+            // bit-for-bit (the cold path may flip a near-tie on the cut alone).
+            eng_tp1_plain.reset()?;
+            let _ = eng_tp1_plain.prefill(&history, false)?;
+            let (same_cut, _) = eng_tp1_plain.generate_stream(&extended[history.len()..], 8, None, &mut |_| true)?;
+            assert_eq!(reused, same_cut, "restored prompt-end anchor must equal a same-cut prefill");
+        } else {
+            assert_eq!(reused, fresh);
+        }
         eng_tp1_plain.reset()?;
         eng_tp1_plain.prime_prefix(&history)?;
         let (_, hit) = eng_tp1_plain.eval_logits(&extended)?;
@@ -481,7 +493,9 @@ fn qwen35_burst_verify_without_mtp_matches_m1_bit_exact() -> Result<()> {
     let mut extended = history.clone();
     extended.extend_from_slice(&[9, 15, 21, 27]);
     let (t2_ext_burst, ext_st) = eng.chat_stream_with_prediction(&extended, 10, None, Some(&pred_buf), &[], &mut |_| true)?;
-    assert_eq!(ext_st.cached_tokens, 2 * chunk);
+    let total = Device::get(0)?.total_mem()?;
+    let want = if total >= 40 * (1usize << 30) { history.len() } else { 2 * chunk };
+    assert_eq!(ext_st.cached_tokens, want);
     eng.reset()?;
     let (t2_ext_cold, _) = eng.generate_stream(&extended, 10, None, &mut |_| true)?;
     assert_eq!(t2_ext_burst, t2_ext_cold, "Qwen35 multi-chunk Turn-2 BurstEdit diverged from cold generate_stream");

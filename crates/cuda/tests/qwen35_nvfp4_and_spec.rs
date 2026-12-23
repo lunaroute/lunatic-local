@@ -2792,6 +2792,36 @@ fn qwen35_external_mtp_discovery_and_moe_mtp_parity() -> Result<()> {
         let (mtp_s, st_s) = mtp.generate_stream(&prompt, n, Some((&cfg, seed)), &mut |_| true)?;
         assert!(st_s.drafted > 0, "MoE MTP sampled did not draft");
         assert_eq!(plain_s, mtp_s, "MoE MTP sampled parity mismatch");
+
+        // A MoE MTP prompt longer than one chunk (48 > chunk 32) must still leave a restorable
+        // interior-chunk prefix anchor so the next turn hits the prefix cache (`save_prefix_ckpt`
+        // after the MTP priming loop + `save_generation_prefix` allowed on >= 3 slots).
+        mtp.reset()?;
+        let mut long_prompt: Vec<u32> = prompt.clone();
+        while long_prompt.len() < 48 {
+            long_prompt.extend_from_slice(&prompt);
+        }
+        long_prompt.truncate(48);
+        let (_, st_first) = mtp.chat_stream(&long_prompt, 4, None, &mut |_| true)?;
+        assert_eq!(st_first.cached_tokens, 0, "cold long MoE prompt must miss the prefix cache");
+        let mut turn2 = long_prompt.clone();
+        turn2.extend_from_slice(&[13, 27, 55, 61]);
+        let (restored_out, st_hit) = mtp.chat_stream(&turn2, 4, None, &mut |_| true)?;
+        assert!(
+            st_hit.cached_tokens >= 32,
+            "MoE MTP multi-chunk prompt must restore the interior anchor (got {})",
+            st_hit.cached_tokens
+        );
+        assert_eq!(mtp.last_prefix_hit(), st_hit.cached_tokens);
+        let mut fresh = CudaEngine::open_qwen35_from_loaded(&g, &sc, 512, 32, 1, 1, Some("0"))?;
+        let (cold_out, _) = fresh.chat_stream(&turn2, 4, None, &mut |_| true)?;
+        assert_eq!(restored_out, cold_out, "MoE MTP restored-prefix output must match cold");
+        let (_, st_sampled_hit) = mtp.chat_stream(&turn2, 4, Some((&cfg, seed)), &mut |_| true)?;
+        assert!(
+            st_sampled_hit.cached_tokens >= 32,
+            "MoE MTP sampled multi-chunk prompt must restore the interior anchor (got {})",
+            st_sampled_hit.cached_tokens
+        );
     }
 
     // 2. Trunk-only `qwen35` + sibling external `mtp-test.gguf` (both `blk.0` and `blk.2` naming).

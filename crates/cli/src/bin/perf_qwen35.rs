@@ -75,6 +75,10 @@ fn main() -> Result<()> {
         } else {
             tokenizer::Tokenizer::from_gguf(&g)?
         };
+        // Qwen 3.x ChatML prompts carry protocol markers; `<think>` / `</think>` are
+        // `"special": false` in the HF tokenizers, so only the protocol-segment encoder maps
+        // them to their single IDs (raw `encode` splits them into BPE subtokens).
+        let enc_proto = |s: &str| if tok.is_qwen35() { tok.tokenize_protocol_segment(s) } else { tok.encode(s) };
         let mut eng = cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, n_draft, tp_size, devices_spec.as_deref())?;
         if let Some(ref dp) = dflash_path {
             if !verify_dflash {
@@ -101,7 +105,7 @@ fn main() -> Result<()> {
             let mut plain_outs = Vec::new();
             let mut plain_tps = Vec::new();
             for p in &prompts {
-                let ids = tok.encode(p)?;
+                let ids = enc_proto(p)?;
                 eng.reset()?;
                 let _ = eng.generate_stream(&ids[..ids.len().min(8)], 2, None, &mut |_| true)?;
                 eng.reset()?;
@@ -114,7 +118,7 @@ fn main() -> Result<()> {
             eng.attach_dflash(dp, &g, &sc)?;
             println!("Attached DFlash: {} | VRAM={:.2} GiB", eng.backend_summary(), eng.vram_used_bytes() as f64 / (1u64 << 30) as f64);
             for (pi, p) in prompts.iter().enumerate() {
-                let ids = tok.encode(p)?;
+                let ids = enc_proto(p)?;
                 eng.reset()?;
                 let _ = eng.generate_stream(&ids[..ids.len().min(8)], 2, None, &mut |_| true)?;
                 eng.reset()?;
@@ -155,7 +159,7 @@ fn main() -> Result<()> {
             let mut spec_outs = Vec::new();
             let mut spec_tps = Vec::new();
             for p in &prompts {
-                let ids = tok.encode(p)?;
+                let ids = enc_proto(p)?;
                 eng.reset()?;
                 let tw0 = Instant::now();
                 let (out_ids, st) = eng.generate_stream(&ids, n_gen, sample, &mut |t| t != tok.eos())?;
@@ -167,7 +171,7 @@ fn main() -> Result<()> {
             let mut plain =
                 cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, 0, tp_size, devices_spec.as_deref())?;
             for (pi, p) in prompts.iter().enumerate() {
-                let ids = tok.encode(p)?;
+                let ids = enc_proto(p)?;
                 plain.reset()?;
                 let tw0 = Instant::now();
                 let (plain_ids, st) = plain.generate_stream(&ids, n_gen, sample, &mut |t| t != tok.eos())?;
@@ -199,7 +203,7 @@ fn main() -> Result<()> {
             text.push_str(needle);
             for _ in 0..n_hay_half { text.push_str(hay_unit); }
             text.push_str(suffix);
-            let ids = tok.encode(&text)?;
+            let ids = enc_proto(&text)?;
 
             eng.reset()?;
             let tw0 = Instant::now();
@@ -226,11 +230,11 @@ fn main() -> Result<()> {
         if do_prefix_test {
             let filler = tok.encode("In software systems engineering, caching intermediate representations avoids redundant computation across multi-turn sessions. ")?;
             let plen = prompt_len.max(1024);
-            let mut base = tok.encode("<|im_start|>user\nRead this technical background carefully.\n")?;
+            let mut base = enc_proto("<|im_start|>user\nRead this technical background carefully.\n")?;
             while base.len() < plen { base.extend_from_slice(&filler); }
             base.truncate(plen);
-            let q1 = tok.encode("\nSummarize the topic in five words.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")?;
-            let q2 = tok.encode("<|im_start|>user\nNow repeat the single most important term.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")?;
+            let q1 = enc_proto("\nSummarize the topic in five words.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")?;
+            let q2 = enc_proto("<|im_start|>user\nNow repeat the single most important term.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")?;
             let mut p1 = base.clone(); p1.extend_from_slice(&q1);
 
             eng.reset()?;
@@ -291,7 +295,7 @@ fn main() -> Result<()> {
             v.truncate(prompt_len);
             v
         } else {
-            tok.encode(&prompt_text)?
+            enc_proto(&prompt_text)?
         };
         eng.reset()?;
         let _ = eng.generate_stream(&ids[..ids.len().min(16)], 4, sample, &mut |_| true)?;

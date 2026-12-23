@@ -1767,7 +1767,10 @@ impl Qwen35Cuda {
     }
 
     pub(crate) fn save_generation_prefix(&mut self) -> Result<()> {
-        if self.full_cfg.routed.is_some() && self.tok_hist.len() > self.chunk {
+        // Routed MoE keeps no host-spillable prefix bank; on 1–2 slot cards (discrete GPUs) a
+        // prompt-end anchor must not evict the interior chunk anchor `prefill` already saved.
+        // With >= 3 slots (4 on >= 40 GiB UMA) both anchors fit side by side.
+        if self.full_cfg.routed.is_some() && self.tok_hist.len() > self.chunk && self.prefix_slots.len() < 3 {
             return Ok(());
         }
         self.save_prefix_ckpt()
@@ -3035,12 +3038,6 @@ impl Qwen35Cuda {
             self.record_kv_written(pos0, slice);
             self.tok_hist.extend_from_slice(slice);
 
-            if !use_mtp && !is_last && ids.len() - (off + m) <= self.chunk
-                && (self.full_cfg.routed.is_some() || self.prefix_slots.len() >= 3)
-            {
-                self.save_prefix_ckpt()?;
-            }
-
             if use_mtp {
                 // MTP KV slot `pos0+j` holds the pair `(tok[pos0+j+1], h[pos0+j])`. Every non-final chunk has
                 // both operands in hand (`ids[off+m]` is the next chunk's first token), so only the final
@@ -3052,6 +3049,14 @@ impl Qwen35Cuda {
                     let tok_next = if j + 1 < m { slice[j + 1] } else { ids[off + m] };
                     let _ = self.run_mtp_step(tok_next, h_ptr, pos0 + j, false)?;
                 }
+            }
+
+            // Save the pre-tail anchor AFTER the MTP priming loop so it records `mtp_primed = true`
+            // (restoring it re-primes only the boundary slot instead of replaying MTP over the prompt).
+            if !is_last && ids.len() - (off + m) <= self.chunk
+                && (self.full_cfg.routed.is_some() || self.prefix_slots.len() >= 3)
+            {
+                self.save_prefix_ckpt()?;
             }
             off += m;
         }
