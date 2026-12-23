@@ -50,7 +50,7 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | Task | Hardware | Measured result |
 | :--- | :--- | :--- |
 | [Edit Rust with Qwen4-35B (`BurstEdit`)](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | 259–288 tokens/s end to end (`300–341` decode); `762` tokens/s across 16 HF `NVFP4` slots |
-| [Run Qwen 3.5 / 3.6 / 3.8 (`NVFP4` & GGUF)](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | Qwen3.5-122B-A10B `18` plain / `28` MTP; Qwen3.6-35B-A3B `78` plain / `106` MTP / `266` DFlash-2 |
+| [Run Qwen 3.5 / 3.6 / 3.8 (`NVFP4` & GGUF)](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | Qwen3.5-122B-A10B `18` plain / `28` MTP; Qwen3.6-35B-A3B `78` plain / `106` MTP / `266` JSON DFlash-2 |
 | [Edit Python with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | Apple M4 · 16 GB | 131–134 tokens/s |
 | [Score two questions with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md) | Intel Arc B390 | 568 ms end to end |
 | [Translate with Hy-MT3-1.8B](recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) | AMD Radeon 890M | 286 tokens/s total across 16 requests in 8 languages |
@@ -144,7 +144,7 @@ Depending on the model and backend, MTP, DFlash, or DSpark propose several token
 | Platform | Backend | Examples and limits |
 | :--- | :--- | :--- |
 | Apple Silicon | Metal 3 / 4 | M-series Macs, unified memory, GPU speech synthesis |
-| NVIDIA | CUDA | Ampere and Blackwell (RTX 30 series, RTX 50 series, DGX Spark); multi-GPU on selected models |
+| NVIDIA | CUDA | Ampere and Blackwell (RTX 30 series, RTX 50 series, DGX Spark GB10 & N1X/N1 UMA); multi-GPU on selected models |
 | AMD Radeon | Vulkan | RDNA 3, 3.5, and 4, including Strix Point and Strix Halo |
 | Intel Arc | Vulkan | Xe2 and Xe3, including Panther Lake |
 | CPU | Native speech kernels | Cohere Transcribe 2.0 and Whisper Large v3 / Turbo on x86-64; Qwen3-TTS has a CPU reference mode |

@@ -84,7 +84,7 @@ done 2>&1 | grep "bytes spill stores"   # every function: 0 bytes stack frame, 0
 | `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` + `dflash-Qwen3.6-35B-A3B-Q8_0.gguf` | **`133.8 tok/s` E2E** (`139.8` decode, `81.5 ms` TTFT) | **`121.4 tok/s` E2E** (`2.11 s`) | `2,195 ms` → **`462 ms`** (`cached = 4,096 / 4,520`) | `get_weather({"city":"Paris"})` |
 | `nvidia/Qwen3.5-122B-A10B-NVFP4` (HF) | `26.7 tok/s` E2E (`27.6` decode, `319.8 ms` TTFT) | `24.9 tok/s` E2E (`10.29 s`) | `10,807 ms` → **`2,812 ms`** (`cached = 4,096 / 4,522`) | `get_weather({"city":"Paris"})` |
 
-- A routed-MoE prompt longer than one `chunk` (`2,048`) anchors its interior chunk boundary (`4,096` tok for a `4,502`-token turn) **after** the MTP priming loop, so the next turn restores it with `mtp_primed = true` and re-primes only the boundary slot; `save_generation_prefix` additionally keeps the prompt-end anchor on `>= 3` prefix slots (`4` on `>= 40 GiB` UMA, `2` on discrete cards where it is skipped). The engine-level `perf_qwen35 --prefix-test --prompt-len 4096` path hits `4,115 / 4,135 = 99.5%` (`14.7×`, `16/16` parity).
+- A routed-MoE prompt longer than one `chunk` (`2,048`) anchors its interior chunk boundary (`4,096` tok for a `4,502`-token turn) **after** the MTP priming loop, so the next turn restores it with `mtp_primed = true` and re-primes only the boundary slot; `save_generation_prefix` additionally keeps the prompt-end anchor on `>= 3` prefix slots (`4` on `>= 40 GiB` GPUs/UMA, `1–2` on smaller cards where it is skipped). The engine-level `perf_qwen35 --prefix-test --prompt-len 4096` path hits `4,115 / 4,135 = 99.5%` (`14.7×`, `16/16` parity).
 - HF `NVFP4` checkpoints carry a `model.visual.*` tower (`~0.9 GiB` BF16) that is not read during text decode; the 122B metadata also embeds a `5.0 GB` MTP block (`mtp.*`) that is only read during MTP decoding.
 
 ---
@@ -99,7 +99,7 @@ hf download nvidia/Qwen3.6-35B-A3B-NVFP4  --local-dir ~/models/Qwen3.6-35B-A3B-N
 hf download nvidia/Qwen3.8-27B-NVFP4      --local-dir ~/models/Qwen3.8-27B-NVFP4
 
 # `info` estimates footprint without building the cache; the first `serve`/`perf` imports the
-# safetensors into `.lunatic-qwen35-v1.{gguf,qsc}` (or $LUNATIC_QSC_CACHE_DIR for read-only dirs).
+# safetensors into `.lunatic-qwen35-v1.{gguf,qsc}` (or `$LUNATIC_QSC_CACHE_DIR/<hash>` for read-only dirs).
 ./target/release/lunatic-local info ~/models/Qwen3.5-122B-A10B-NVFP4 --ctx 32768 --slots 1
 
 # 122B-A10B on 128 GB GB10: plain M=1, embedded routed-MoE MTP + T=0.6 parity, pp4096
@@ -166,6 +166,6 @@ Exact per-step `M=1` DRAM payload (analysed from the GGUF/HF tensor headers: tru
 | `Qwen3.6-35B-A3B` `UD-IQ2_M` | `1,786 MB` (`1.14` body + `0.32` MoE + `0.20` head + `0.13` state) | `96.99 tok/s` | **`173.2 GB/s`** | **`74.2%`** | `130.8 tok/s` |
 | `Qwen3.5-122B-A10B` HF `NVFP4` | `13,124 MB` (`9.24` body + `2.04` MoE + `1.53` head + `0.32` state) | `18.08 tok/s` | **`237.3 GB/s`** | **`101.6%`** | `17.8 tok/s` |
 
-- Dense `Q8_0` and `UD-IQ4_XS` trunks sit at **`87–97%`** of the physical LPDDR5x ceiling (`203–226 GB/s`). Low-bit `NVFP4` and `UD-IQ2_M` trunks reach `173–208 GB/s` (`74–89%`) per `M=1` token because 4-bit block dequantization (`e4m3` per-16 scales, 32-byte NVFP4 blocks) is instruction-bound rather than purely load-bound on 48 SMs.
+- Dense `Q8_0` and `IQ4_XS` / `UD-IQ4_XS` trunks sit at **`87–97%`** of the physical LPDDR5x ceiling (`203–226 GB/s`). Low-bit `NVFP4` and `UD-IQ2_M` trunks reach `173–208 GB/s` (`74–89%`) per `M=1` token because 4-bit block dequantization (`e4m3` per-16 scales, 32-byte NVFP4 blocks) is instruction-bound rather than purely load-bound on 48 SMs.
 - The `122B-A10B` HF `NVFP4` run measures `237.3 GB/s` effective, i.e. **slightly above** the `233.5 GB/s` 48-SM `uint4 __ldcs` microbenchmark — wide streaming reads in the GEMV kernels reach ~`240 GB/s` on this part, so treat `233.5 GB/s` as a conservative reference rather than an absolute cap.
 - At `MTP-2` (`M = 2` verify) each MoE step re-reads `body + 2 × active_experts` (`~2.0–2.7 GB` for `35B-A3B`), giving the observed `1.45–1.65×` over plain `M=1`; `DFlash-2` `B = 16` verify moves `~4–8×` the `M = 1` expert payload per round, which is why acceptance above ~`60%` is required to beat plain `M=1` on GB10.

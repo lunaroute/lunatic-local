@@ -187,7 +187,7 @@ DESCRIPTION:
 OPTIONS:
   --hardware <ID>                 Filter by hardware target ID or name substring
                                   (e.g. apple-silicon, nvidia-blackwell, nvidia-dgx-spark,
-                                   nvidia-ampere, amd-rdna-apu, amd-rdna-dgpu, intel-arc)
+                                   nvidia-n1x, nvidia-ampere, amd-rdna-apu, amd-rdna-dgpu, intel-arc)
   --type <llm|asr>                Filter by model type
   --model <NAME>                  Filter by model ID or name substring
   --all-quants                    Include the 23-format .qsc summary for LLMs only
@@ -202,7 +202,7 @@ USAGE:
 
 DESCRIPTION:
   Detects the current machine's OS, CPU, system RAM, GPUs (Apple Silicon Metal, NVIDIA CUDA
-  multi-GPU / DGX Spark UMA, AMD RDNA Vulkan RADV, Intel Arc Vulkan ANV), and effective GPU
+  multi-GPU / DGX Spark GB10 & N1X UMA, AMD RDNA Vulkan RADV, Intel Arc Vulkan ANV), and effective GPU
   memory budget, then estimates which catalog presets fit. This is not an installed-model scan.
   Vulkan ASR also requires compatible subgroup sizes and FP16 cooperative matrix tiles.
 
@@ -274,13 +274,14 @@ ENDPOINTS:
             "{ver} — `info` command
 
 USAGE:
-  lunatic-local info <model.gguf | nemochonk_dir> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2|4>]
+  lunatic-local info <model.gguf | ckpt_dir> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2|4>]
 
 DESCRIPTION:
-  Reads GGUF or Mistral 5 (`NemoChonk`) consolidated metadata without loading full weights onto
-  the GPU, prints layer composition (full/sparse-attention vs linear/GDN/GDP blocks, hidden size,
-  architecture), and estimates per-GPU memory footprint (weights + KV cache + recurrent state +
-  fixed scratch) against detected GPU memory.
+  Reads GGUF, Qwen 3.5/3.6/3.8 HF `NVFP4` (`modelopt` / `compressed-tensors`), or Mistral 5
+  (`NemoChonk`) consolidated metadata without loading full weights onto the GPU, prints layer
+  composition (full/sparse-attention vs linear/GDN/GDP blocks, hidden size, architecture), and
+  estimates per-GPU memory footprint (weights + KV cache + recurrent state + fixed scratch)
+  against detected GPU memory.
 
 OPTIONS:
   --ctx <TOKENS>                  Context length to budget for [default: 8192]
