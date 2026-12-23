@@ -1654,6 +1654,30 @@ mod tests {
     }
 
     #[test]
+    fn transcribe_30b_is_runnable_on_amd_rdna() {
+        let mut host = mock_mac(64.0, 48.0);
+        host.matched_target_id = Some("amd-rdna-apu");
+        host.gpus[0].vendor = GpuVendor::Amd;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].supports_asr = true;
+        host.gpus[0].is_integrated = true;
+        host.gpus[0].effective_budget_gib = 52.43;
+        host.gpus[0].uma_heap_gib = Some(36.29);
+        host.ram_available_gib = Some(50.0);
+        let opts = ProbeOptions { kind: Some(ModelKind::Asr), show_all: true, ..Default::default() };
+        let rows = evaluate_fit(&host, &opts);
+        let row = rows
+            .iter()
+            .find(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b")
+            .expect("Nemotron 3.5 Transcribe 30B must be listed on AMD RDNA APU");
+        assert_eq!(row.quant.name, "IQ4_NL");
+        assert!(row.status.runnable(), "status {:?} est {:.2} GiB", row.status, row.est_mem_per_gpu_gib);
+        host.gpus[0].supports_asr = false;
+        let rows = evaluate_fit(&host, &opts);
+        assert!(!rows.iter().any(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b"));
+    }
+
+    #[test]
     fn diariser_is_runnable_on_apple_amd_intel_and_cuda() {
         let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
         let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");

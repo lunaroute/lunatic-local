@@ -6,7 +6,7 @@ Use the CLI for one recording, `serve` for an HTTP API, or the [embedded librari
 
 ## Speech to text
 
-For Cohere Transcribe 2.0, Nemotron 3.5 ASR Streaming, and Whisper Large v3 or Turbo, download the full checkpoint directory with its config, tokenizer, and safetensors. Keep Nemotron's `processor_config.json`. The separate [Nemotron 3.5 Transcribe 30B CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md) uses a pair of GGUF files instead.
+For Cohere Transcribe 2.0, Nemotron 3.5 ASR Streaming, and Whisper Large v3 or Turbo, download the full checkpoint directory with its config, tokenizer, and safetensors. Keep Nemotron's `processor_config.json`. The separate Nemotron 3.5 Transcribe 30B recipes ([AMD RDNA 3.5 Vulkan](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) · [NVIDIA RTX 3090 CUDA](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md)) use a pair of GGUF files instead.
 
 ```bash
 ./lunatic-local probe --type asr
@@ -21,7 +21,7 @@ curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions \
   -F file=@audio.wav -F response_format=verbose_json
 ```
 
-For translation into English through `/v1/audio/translations`, use the full Whisper Large v3 checkpoint, not Turbo. See the [Whisper recipes](../recipes/whisper-v3/).
+For translation into English through `/v1/audio/translations`, use the full Whisper Large v3 checkpoint (not Turbo) or Nemotron 3.5 Transcribe 30B-A4B. See the [Whisper recipes](../recipes/whisper-v3/).
 
 ### Speaker diarisation
 

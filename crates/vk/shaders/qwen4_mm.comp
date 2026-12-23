@@ -806,6 +806,10 @@ void main() {
                             uint out_h = (sk_off + tok * pc.M + row0) + 2u * e;
                             yh.h[out_h] = float16_t(gelu(v.x));
                             yh.h[out_h + 1u] = float16_t(gelu(v.y));
+#elif defined(DIAR_F16_RNE)
+                            // Round to nearest even (CUDA __float2half / torch F16) instead of
+                            // RADV's truncating packHalf2x16; the stored value is already exact.
+                            yu.u[out_p + e] = packHalf2x16(vec2(float(float16_t(v0)), float(float16_t(v1))));
 #else
                             yu.u[out_p + e] = packHalf2x16(vec2(v0, v1));
 #endif

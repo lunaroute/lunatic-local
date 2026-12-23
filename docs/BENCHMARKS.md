@@ -892,7 +892,7 @@ On a `36.3 GiB` `DEVICE_LOCAL` UMA heap, `lunatic-local` holds up to **53 simult
 
 ### Speech to text on Intel Arc XMX and AMD RDNA 3.5 (Vulkan)
 
-`lunatic-local transcribe` runs Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B and OpenAI Whisper Large v3 / Turbo on Linux. Intel Arc B390 uses ANV SIMD16 XMX (8×16×16) and SIMD32 reductions; Radeon 890M (`gfx1150`) uses RADV Wave32 WMMA (16×16×16). Both use FP16 inputs with FP32 accumulation. Strix Halo (`gfx1151`) uses the Radeon path but was not benchmarked. Check `lunatic-local probe --json` for `gpus[].supports_asr`. Use `serve <model_dir>` for persistent `POST /v1/audio/transcriptions` requests.
+`lunatic-local transcribe` runs Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B and OpenAI Whisper Large v3 / Turbo on Linux. Intel Arc B390 uses ANV SIMD16 XMX (8×16×16) and SIMD32 reductions; Radeon 890M (`gfx1150`) uses RADV Wave32 WMMA (16×16×16). Both use FP16 inputs with FP32 accumulation. Strix Halo (`gfx1151`) uses the Radeon path but was not benchmarked. Check `lunatic-local probe --json` for `gpus[].supports_asr`. Use `serve <model_dir>` for persistent `POST /v1/audio/transcriptions` requests. NVIDIA Nemotron 3.5 Transcribe 30B-A4B (GGUF pair; F16 PEE encoder + IQ4_NL hybrid LLM) runs on AMD RDNA 3/3.5 Vulkan and zero-`cuBLAS` CUDA (see [RDNA 3.5 numbers](#nemotron-35-transcribe-30b-a4b-on-amd-rdna-35-radeon-890m)).
 
 Use `lunatic-local catalog --hardware intel-arc --type asr` for the static checkpoint and preset list. `lunatic-local probe --type asr --json` checks this machine, not the contents of `models/`. Catalog sizes are approximate weights; probe estimates include runtime overhead, not current free RAM. `--all` includes oversized presets, not unsupported hardware. Both report `supports_translate` separately for each checkpoint. See the [Arc B390 recipe](../recipes/asr-arc-b390.md) for all five checkpoint IDs, HTTP examples and streaming results.
 
@@ -908,7 +908,7 @@ Use `lunatic-local catalog --hardware intel-arc --type asr` for the static check
 | Nemotron 3.5 ASR Streaming 0.6B | 520 | 1418 / 250 | 57.1 | 192.6× |
 | Whisper Large v3 | 1556 | 3405 / 514 | 522.7 | 21.0× |
 
-**Shared ASR engine:** The CLI, JSONL worker, HTTP server and speech benchmarks use `lunatic_asr::AsrEngine` from `crates/lunatic-asr`. The CLI and HTTP server default to `q4_1`. With `AsrEngine::load(dir, None, None)`, Cohere and Whisper use `hybrid` (F16 encoder, Q8_0 decoder), and Nemotron uses `q4_1`. Pass `Some("q4_1")` to match the CLI. `GET /v1/models` advertises `audio/translations` for Whisper Large v3, **not** Turbo, Cohere or Nemotron. Unsupported translation requests return HTTP 400.
+**Shared ASR engine:** The CLI, JSONL worker, HTTP server and speech benchmarks use `lunatic_asr::AsrEngine` from `crates/lunatic-asr`. The CLI and HTTP server default to `q4_1`. With `AsrEngine::load(dir, None, None)`, Cohere and Whisper use `hybrid` (F16 encoder, Q8_0 decoder), and Nemotron uses `q4_1`. Pass `Some("q4_1")` to match the CLI. `GET /v1/models` advertises `audio/translations` for Whisper Large v3 and Nemotron 3.5 Transcribe 30B-A4B, **not** Turbo, Cohere or Nemotron 3.5 ASR. Unsupported translation requests return HTTP 400.
 
 For incremental Rust transcription, call `engine.stream(Default::default())`, push 16 kHz mono `f32` samples with `push_pcm`, then call `finalize`. Append only `committed_delta`; `partial` may change. This re-decodes a rolling audio window, not a stateful network stream. The default step is 0.5 s and the window is 20 s. Keep pushes small. Whisper timestamps are estimates. Run the optional B390 checkpoint checks with:
 
@@ -945,6 +945,22 @@ Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wa
 | Nemotron 3.5 ASR Streaming 0.6B | 222.97 ms | 115.2× |
 | Whisper Large v3 Turbo (full 30 s window) | 442.65 ms | 58.0× |
 | Whisper Large v3 (full 30 s window) | 1,004.90 ms | 25.6× |
+
+### Nemotron 3.5 Transcribe 30B-A4B on AMD RDNA 3.5 (Radeon 890M)
+
+[Nemotron 3.5 Transcribe 30B-A4B recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) on the same AMD Ryzen AI 9 HX 370 / Radeon 890M host (60.43 GiB UMA, `52.43 GiB` TTM limit, Mesa RADV `STRIX1` Vulkan `1.4.363`), built `--release --locked`. Official GGUF pair (`Encoder-F16` + `IQ4_NL` LLM, about `19.9 GiB`), warm load about `5–6 s` after the one-time `.qsc` sidecar build. Warm medians of `perf_nemotron_transcribe --warmup 1 --runs 5` on FLEURS clips from Cohere's test set, excluding model loading and WAV decode. `NT_PROFILE` gives the prefill/decode split.
+
+| Workload (`IQ4_NL` LLM + `F16` PEE) | Mel | PEE enc (63L) | LLM prefill | LLM decode | Total / RTFx |
+|---|---:|---:|---:|---:|---:|
+| `10.02 s` EN transcribe (`en_us-1671`) | `6.7 ms` | `78.4 ms` (`126f`) | `623 ms` (`196 tok`, `315 tok/s`) | `1.17 s` (`27 tok`, `23.1 tok/s`) | **`1.880 s`** (**`5.3×`**) |
+| `25.68 s` EN transcribe (`en_us-1852`) | `15.2 ms` | `97.4 ms` (`322f`) | `897 ms` (`392 tok`, `437 tok/s`) | `2.17 s` (`51 tok`, `23.5 tok/s`) | **`3.196 s`** (**`8.0×`**) |
+| `10.02 s` DE transcribe (`de_de-1756`) | `7.8 ms` | `80.0 ms` (`126f`) | `640 ms` (`196 tok`, `306 tok/s`) | `1.47 s` (`34 tok`, `23.2 tok/s`) | **`2.183 s`** (**`4.6×`**) |
+| `10.02 s` DE → EN translate (`--task translate`) | `6.9 ms` | `79.5 ms` (`126f`) | `557 ms` (`149 tok`, `268 tok/s`) | `0.96 s` (`22 tok`, `22.9 tok/s`) | **`1.583 s`** (**`6.3×`**) |
+| All 28 FLEURS clips (`488.4 s`, 14 languages, one process) | — | — | — | — | **`85.61 s`** sum (**`5.7×`** pooled) |
+
+Anchor transcripts and the 28-clip sweep are in the recipe. The default SALM prompt renders numbers as words ("two thousand five"); that is a prompt-style effect, not a decoding bug. The PEE encoder was checked against an independent CPU PyTorch emulation of the 63-layer F16 pipeline (same F16 storage points): cosine **`0.9999994`** (frame-min `0.999995`, max abs `0.0044`, mean abs `2.8e-4` on `fr_fr-1765`, `125 × 2688`). `nemotron_pee_ops` passes 6/6 GPU op tests and `nemotron_transcribe_live` passes 1/1 (EN, DE, DE→EN, empty audio). RNE vs RADV's truncating `packHalf2x16` in the PEE F16 epilogue gave identical anchor transcripts; RNE is kept to match CUDA/torch rounding.
+
+**Watchdog constraint:** `amdgpu`'s default compute lockup timeout is `2000 ms`. A ~1000-token LLM prefill takes about `1.99 s` on this iGPU; longer prompts in one submission were killed with `ring comp_1.2.1 timeout`. `run_pf_graph` now splits Linux Vulkan prefills above `256` tokens into `record_chain` submissions (`64` dispatches per batch, scaled down for larger `n`) for AMD and Intel. `80 s`, `90 s` and `116 s` clips (PEE windows up to 600 frames; LLM prefills `1071`, `1196` and `1571` tokens) complete without resets; `1571` tokens prefill in `3.03 s` (`519 tok/s`). A `240 s` loop (`3001` encoder frames, `3071`-token prompt across two `prefill_embeddings` chunks) completed in `7.61 s` total (`502 tok/s` prefill).
 
 ### Speech to text on x86_64 CPU (CPU-only build, AVX2 / AVX-512 / AVX-512 VNNI)
 

@@ -2436,7 +2436,7 @@ impl NemotronHGpu {
         Ok(rt)
     }
 
-    fn embed_token(&self, tok: u32, out: &mut [f32]) {
+    pub(crate) fn embed_token(&self, tok: u32, out: &mut [f32]) {
         let row = &self.emb_bytes[tok as usize * self.emb_row_bytes..(tok as usize + 1) * self.emb_row_bytes];
         dequant_row(self.emb_canon, row, out);
     }
@@ -2599,10 +2599,12 @@ impl NemotronHGpu {
         Ok(target_len)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_pf_graph(
         &mut self,
         gpu: &Gpu,
         tokens: &[u32],
+        h_override: Option<&[f32]>,
         segs: &[[u32; 8]],
         mamba_segs: &[[u32; 2]],
         kv_pos: &[u32],
@@ -2611,14 +2613,21 @@ impl NemotronHGpu {
         readonly_mamba: bool,
         gather_indices: &[u32],
     ) -> Result<Vec<Vec<f32>>> {
-        let n = tokens.len();
-        anyhow::ensure!(n > 0 && n <= self.n_cap, "run_pf_graph n={n} exceeds n_cap={}", self.n_cap);
         let e = self.cfg.n_embd as usize;
         let vocab = self.cfg.vocab_size as usize;
-
+        let n = match h_override {
+            Some(h) => h.len() / e,
+            None => tokens.len(),
+        };
+        anyhow::ensure!(n > 0 && n <= self.n_cap, "run_pf_graph n={n} exceeds n_cap={}", self.n_cap);
         let mut h_in = vec![0.0f32; n * e];
-        for (i, &tok) in tokens.iter().enumerate() {
-            self.embed_token(tok, &mut h_in[i * e..(i + 1) * e]);
+        if let Some(h) = h_override {
+            anyhow::ensure!(h.len() == n * e, "embedding override length {} != {n}*{e}", h.len());
+            h_in.copy_from_slice(h);
+        } else {
+            for (i, &tok) in tokens.iter().enumerate() {
+                self.embed_token(tok, &mut h_in[i * e..(i + 1) * e]);
+            }
         }
         gpu.write_buf(&self.keep[self.i_pf_h], bytemuck::cast_slice(&h_in))?;
         gpu.write_buf(&self.keep[self.i_pf_segs], bytemuck::cast_slice(segs))?;
@@ -2736,10 +2745,13 @@ impl NemotronHGpu {
                 OwItem::D3(pi, p, gx, gy, gz, b) => Item::Dispatch3(&self.pipes[*pi], p, *gx, *gy, *gz, *b),
             })
             .collect();
-        // A 2K prefill past 6K context exceeds Xe's 5s job timeout. Split submissions, not tokens.
+        // Long prefills exceed AMD's 2 s compute lockup timeout (amdgpu default) and Intel Xe's
+        // 5 s job timeout. Split them into watchdog-sized submissions: a host round trip between
+        // small batches costs negligible time next to the prefill itself.
         #[cfg(target_os = "linux")]
-        if gpu.props.vendor_id == 0x8086 && n > 512 {
-            gpu.submit_chain(&gpu.record_chain(&items, 64)?)?;
+        if n > 256 && matches!(gpu.props.vendor_id, 0x8086 | 0x1002) {
+            let batch = (64 * 1024 / n.max(1)).clamp(16, 64);
+            gpu.submit_chain(&gpu.record_chain(&items, batch)?)?;
         } else {
             gpu.run_items(&items, 1)?;
         }
@@ -2788,6 +2800,7 @@ impl NemotronHGpu {
             let logits = self.run_pf_graph(
                 gpu,
                 slice,
+                None,
                 &seg,
                 &mseg,
                 &kv_pos,
@@ -2849,6 +2862,74 @@ impl NemotronHGpu {
         Ok(last_logits)
     }
 
+    /// Prefill raw F32 hidden states `[embeds.len() / n_embd, n_embd]` at `pos0` (bypassing token
+    /// embedding lookup, used to splice PEE audio embeddings into a transcribe prompt), mutating
+    /// persistent Mamba-2 & KV state and returning last-row logits when `want_logits`.
+    pub(crate) fn prefill_embeddings(
+        &mut self,
+        gpu: &Gpu,
+        embeds: &[f32],
+        pos0: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let e = self.cfg.n_embd as usize;
+        anyhow::ensure!(e > 0 && embeds.len() % e == 0, "embedding buffer length {} is not a multiple of {e}", embeds.len());
+        let n_total = embeds.len() / e;
+        anyhow::ensure!(n_total > 0, "empty embedding prompt");
+        anyhow::ensure!(
+            pos0 as usize + n_total <= self.ctx as usize,
+            "prompt length {} exceeds context limit {}",
+            pos0 as usize + n_total,
+            self.ctx
+        );
+        let mut last_logits = None;
+        let mut off = 0usize;
+        while off < n_total {
+            let chunk = (n_total - off).min(self.n_cap);
+            let p0 = pos0 + off as u32;
+            let seg = [[0u32, chunk as u32, 0u32, p0, p0, p0 + chunk as u32, p0, 0u32]];
+            let mseg = [[0u32, chunk as u32]];
+            let mut kv_pos = Vec::with_capacity(1 + chunk);
+            kv_pos.push(0u32);
+            for i in 0..chunk {
+                kv_pos.push(p0 + i as u32);
+            }
+            let gather = [(chunk - 1) as u32];
+            let src_b = self.cur_bank;
+            let dst_b = src_b ^ 1;
+            let logits = self.run_pf_graph(
+                gpu,
+                &[],
+                Some(&embeds[off * e..(off + chunk) * e]),
+                &seg,
+                &mseg,
+                &kv_pos,
+                src_b,
+                dst_b,
+                false,
+                &gather,
+            )?;
+            self.cur_bank = dst_b;
+            if off + chunk == n_total {
+                if want_logits {
+                    last_logits = logits.into_iter().next();
+                }
+                gpu.run_items(
+                    &[Item::Copy(
+                        &self.keep[self.i_pf_h],
+                        ((chunk - 1) * e * 4) as u64,
+                        &self.keep[self.i_h],
+                        0,
+                        (e * 4) as u64,
+                    )],
+                    1,
+                )?;
+            }
+            off += chunk;
+        }
+        Ok(last_logits)
+    }
+
     /// Prefill a slice `[pos0 .. pos0 + tokens.len())` mutating persistent Mamba-2 & KV state, returning last-token logits (if `want_logits`).
     pub fn prefill_range(
         &mut self,
@@ -2878,7 +2959,7 @@ impl NemotronHGpu {
         Ok((logits, hit))
     }
 
-    fn step_argmax(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<u32> {
+    pub(crate) fn step_argmax(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<u32> {
         anyhow::ensure!(pos < self.ctx, "pos {pos} >= ctx {}", self.ctx);
         let e = self.cfg.n_embd as usize;
         let mut emb = vec![0.0f32; e];
@@ -3410,6 +3491,7 @@ impl NemotronHGpu {
             let batch_out = self.run_pf_graph(
                 gpu,
                 &cat_toks,
+                None,
                 &segs,
                 &mamba_segs,
                 &kv_pos,

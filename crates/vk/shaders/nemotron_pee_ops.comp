@@ -1,0 +1,124 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "asr_common.glsl"
+// Bindings and push constants: kernels::nemotron_pee. Wave32 throughout.
+// OP 0: QKV split + optional per-head Q/K LayerNorm + NeoX partial half-split RoPE.
+//       b0=qkv f16 [T,3D], b1=qk_ln f32 [4*Dh] (q_w,q_b,k_w,k_b; dummy if a4=0),
+//       b2=Q, b3=K, b4=V f16 [H,T,Dh], b5=rope table f32 [T, rot/2, 2].
+//       Push: a0=T, a1=H, a2=Dh, a3=rot, a4=has_qk_norm, f0=eps. Grid (T,H,1), wg 128.
+// OP 1: PEE speaker fusion, in place on ASR output. b0=spk_logits f16 [8T,8],
+//       b1=p24 f32 [24] (spk_bias[8], diar_norm_w[8], diar_norm_b[8]),
+//       b2=diar_kernel f32 [8,D], b3=asr_ln_w f32 [D], b4=asr_ln_b f32 [D],
+//       b5=asr_out f16 [T,D] in place. Push: a0=T_mel, a1=D, a2=n_spk, f0=threshold, f1=eps.
+//       Grid (T,1,1), wg 256.
+// OP 2: b0=f16 [T,D], b1=bias f32 [D], b2=out f32 [T,D]. Push: a0=D. Grid (ceil(D/256),T,1), wg 256.
+
+shared float s_q[128];
+shared float s_k[128];
+shared float s_spk[8];
+
+void qkvNormRope() {
+    uint T = pc.a0, H = pc.a1, Dh = pc.a2, rot = pc.a3;
+    uint D = H * Dh;
+    uint t = gx, h = gy;
+    float qv = 0.0, kv = 0.0;
+    uint hd = h * Dh + tid;
+    if (tid < Dh) {
+        uint row = t * 3u * D;
+        qv = float(h0[row + hd]);
+        kv = float(h0[row + D + hd]);
+        h4[(h * T + t) * Dh + tid] = h0[row + 2u * D + hd];
+    }
+    if (pc.a4 != 0u) {
+        vec2 sq = groupSum(vec2(qv, qv * qv));
+        float qm = sq.x / float(Dh);
+        float qis = inversesqrt(max(0.0, sq.y / float(Dh) - qm * qm) + pc.f0);
+        if (tid < Dh) qv = (qv - qm) * qis * b1[tid] + b1[Dh + tid];
+        barrier();
+        vec2 sk = groupSum(vec2(kv, kv * kv));
+        float km = sk.x / float(Dh);
+        float kis = inversesqrt(max(0.0, sk.y / float(Dh) - km * km) + pc.f0);
+        if (tid < Dh) kv = (kv - km) * kis * b1[2u * Dh + tid] + b1[3u * Dh + tid];
+    }
+    if (tid < Dh) {
+        s_q[tid] = qv;
+        s_k[tid] = kv;
+    }
+    barrier();
+    if (tid < Dh) {
+        float qo = s_q[tid], ko = s_k[tid];
+        if (tid < rot) {
+            uint half_r = rot >> 1u;
+            uint j = tid < half_r ? tid : tid - half_r;
+            uint ri = (t * half_r + j) * 2u;
+            float co = b5[ri], si = b5[ri + 1u];
+            if (tid < half_r) {
+                qo = qo * co - s_q[tid + half_r] * si;
+                ko = ko * co - s_k[tid + half_r] * si;
+            } else {
+                qo = s_q[j] * si + qo * co;
+                ko = s_k[j] * si + ko * co;
+            }
+        }
+        uint dst = (h * T + t) * Dh + tid;
+        h2[dst] = float16_t(qo);
+        h3[dst] = float16_t(ko);
+    }
+}
+
+void fuseInplace() {
+    uint T_mel = pc.a0, D = pc.a1, n_spk = pc.a2;
+    uint t = gx;
+    if (tid < 8u) {
+        float sb = b1[tid];
+        float num = 0.0, den = 0.0;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint mf = t * 8u + k;
+            if (mf < T_mel) {
+                float logit = float(h0[mf * n_spk + tid]) + sb;
+                float prob = 1.0 / (1.0 + exp(-logit));
+                num += prob;
+                den += 1.0;
+            }
+        }
+        float p80 = den > 0.0 ? num / den : 0.0;
+        s_spk[tid] = p80 > pc.f0 ? 1.0 : 0.0;
+    }
+    barrier();
+    if (tid == 0u) {
+        float s = 0.0, sq = 0.0;
+        for (uint j = 0u; j < 8u; ++j) {
+            float v = s_spk[j];
+            s += v;
+            sq += v * v;
+        }
+        float m = s * 0.125;
+        float inv = inversesqrt(max(0.0, sq * 0.125 - m * m) + pc.f1);
+        for (uint j = 0u; j < 8u; ++j) s_spk[j] = (s_spk[j] - m) * inv * b1[8u + j] + b1[16u + j];
+    }
+    barrier();
+    vec2 stats = vec2(0.0);
+    for (uint i = tid; i < D; i += 256u) {
+        float v = float(h5[t * D + i]);
+        stats += vec2(v, v * v);
+    }
+    stats = groupSum(stats) / float(D);
+    float inv = inversesqrt(max(0.0, stats.y - stats.x * stats.x) + pc.f1);
+    for (uint i = tid; i < D; i += 256u) {
+        float v = (float(h5[t * D + i]) - stats.x) * inv * b3[i] + b4[i];
+        float inf = 0.0;
+        for (uint sp = 0u; sp < n_spk; ++sp) inf += s_spk[sp] * b2[sp * D + i];
+        h5[t * D + i] = float16_t(v + inf);
+    }
+}
+
+void f16BiasToF32() {
+    uint D = pc.a0;
+    if (idx < D) b2[gy * D + idx] = float(h0[gy * D + idx]) + b1[idx];
+}
+
+void main() {
+    if (OP == 0) qkvNormRope();
+    else if (OP == 1) fuseInplace();
+    else if (OP == 2) f16BiasToF32();
+}

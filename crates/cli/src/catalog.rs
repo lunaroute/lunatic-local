@@ -207,6 +207,17 @@ const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "in
 // Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, native CUDA on NVIDIA GPUs (`sm_86`/`sm_120a`/`sm_121a`).
 const TTS_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x", "nvidia-ampere"];
 
+// Nemotron 3.5 Transcribe 30B-A4B: zero-cuBLAS CUDA (IQ4_NL / NVFP4 GGUF) plus the Linux Vulkan
+// AMD RDNA 3/3.5 Wave32 WMMA engine (F16 PEE encoder + IQ4_NL LLM GGUF).
+const TRANSCRIBE_30B_HW: &[&str] = &[
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+];
+
 const CUDA_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
@@ -1345,15 +1356,15 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "40-language ASR + speech translation, 1-hour audio, zero-cuBLAS CUDA",
+        features: "40-language ASR + speech translation, 1-hour audio; zero-cuBLAS CUDA and AMD RDNA 3/3.5 Vulkan WMMA (F16 PEE encoder + LLM GGUF)",
         quants: &[
             QuantEntry {
                 name: "IQ4_NL",
                 weights_gib: 18.2,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: CUDA_HW,
-                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE)",
+                hardware_ids: TRANSCRIBE_30B_HW,
+                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE) and AMD RDNA iGPUs/dGPUs with Vulkan",
             },
             QuantEntry {
                 name: "NVFP4",
@@ -1778,7 +1789,8 @@ mod tests {
                 }
                 continue;
             }
-            let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 }
+            let has_30b = CUDA_HW.contains(&hw.id) || matches!(hw.id, "amd-rdna-apu" | "amd-rdna-dgpu");
+            let expected = if has_30b { 6 } else { 5 }
                 + usize::from(matches!(
                     hw.id,
                     "apple-silicon" | "amd-rdna-apu" | "amd-rdna-dgpu" | "intel-arc" | "nvidia-blackwell" | "nvidia-ampere"
@@ -1790,7 +1802,14 @@ mod tests {
                     continue;
                 }
                 let is_30b = id == "nemotron-3.5-transcribe-30b-a4b";
-                assert_eq!(row["quantizations"].as_array().unwrap().len(), if is_30b { 2 } else { 4 });
+                let want_quants = if !is_30b {
+                    4
+                } else if CUDA_HW.contains(&hw.id) {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(row["quantizations"].as_array().unwrap().len(), want_quants, "{} {id}", hw.id);
                 assert_eq!(row["supports_translate"], id == "whisper-large-v3" || is_30b);
                 let recommended: Vec<_> = row["quantizations"].as_array().unwrap().iter()
                     .filter(|q| q["recommended"] == true).map(|q| q["name"].as_str().unwrap()).collect();

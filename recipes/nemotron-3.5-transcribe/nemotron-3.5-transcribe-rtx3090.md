@@ -1,5 +1,7 @@
 # NVIDIA Nemotron 3.5 Transcribe 30B-A4B on NVIDIA RTX 3090 (`sm_86`, Zero `cuBLAS`)
 
+> Also available on AMD RDNA 3/3.5 via Vulkan Wave32 WMMA: [Radeon 890M recipe](nemotron-3.5-transcribe-rdna35.md).
+
 Native zero-`cuBLAS` CUDA (`sm_86` RTX 3090 + `sm_120a`) single-GPU (`TP=1`) Speech-LLM inference for **`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`** (`nemotron_h_moe` 52-layer Hybrid Mamba-2 + Un-gated `ReLU^2` MoE + NoPE GQA Attention LLM paired with the 63-layer Parallel Expert Encoder `pee`).
 
 Loads NVIDIA's official GGUF pair (`NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-IQ4_NL.gguf` + `NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-Encoder-F16.gguf`) directly — fitting **both** the full `F16` 63-layer PEE audio encoder (32L ASR + 31L Diarizer + Speaker Fusion) **and** the entire 52-layer 30B-A4B `IQ4_NL` hybrid LLM inside **`19.84 GiB` VRAM** on a **single `1×` RTX 3090 (24 GiB)** with `5.8 s` warm load time and zero external `cuBLAS` / `cuDNN` dependencies.
