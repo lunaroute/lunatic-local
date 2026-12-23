@@ -104,8 +104,8 @@ COMMANDS:
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
-                                  --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal)
-  diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Apple Silicon Metal)
+                                  --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / Blackwell CUDA)
+  diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / Blackwell CUDA)
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal + CPU oracle)
   help [command]                  Show general help or detailed help for a specific command
 
@@ -236,8 +236,9 @@ DESCRIPTION:
   (not Turbo) also supports /v1/audio/translations to English. Check GET /v1/models for surfaces.
   ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>,
   --device <N|cpu> (CPU Cohere Nano works on x86_64 without a GPU).
-  --diarizer <diar_dir> (Apple Silicon Metal; Cohere or Nemotron ASR) also loads Nemotron-3-Diarization:
-  response_format=diarized_json, or verbose_json with diarize=true, labels words and turns with speakers.
+  --diarizer <diar_dir> (Apple Silicon Metal or NVIDIA Blackwell CUDA; Cohere or Nemotron ASR) also loads
+  Nemotron-3-Diarization: response_format=diarized_json, or verbose_json with diarize=true, labels words
+  and turns with speakers.
 
 OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
@@ -375,7 +376,7 @@ OPTIONS:
                       Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
   --mode <mode>       Cohere: verbatim (default) or clean
   --max-tokens <N>    Cohere / Whisper: maximum generated tokens per chunk (default 448)
-  --diarizer <dir>    Apple Silicon Metal: label speakers with Nemotron-3-Diarization
+  --diarizer <dir>    Apple Silicon Metal / NVIDIA Blackwell CUDA: label speakers with Nemotron-3-Diarization
                       (Cohere and Nemotron ASR only; Whisper word times are estimated)
   --response-format <f>  With --diarizer: text (`Speaker A:` turns, default),
                       verbose_json or diarized_json
@@ -389,12 +390,13 @@ USAGE:
 
 DESCRIPTION:
   Finds who spoke when with Nemotron-3-Diarization (up to 8 speakers, lettered A, B, ...) on
-  Apple Silicon Metal. Decodes audio the same way `transcribe` does (WAV at any rate or channel
-  count; MP3, M4A, OGG, Opus and WebM through ffmpeg). Prints timing to stderr and the
-  speaker segments to stdout. For a transcript with speakers, use
-  `lunatic-local transcribe <asr_dir> --diarizer <diar_dir> <audio>`.
+  Apple Silicon Metal and NVIDIA Blackwell CUDA (RTX PRO 6000 / RTX 5090 / RTX 5060 Ti). Decodes
+  audio the same way `transcribe` does (WAV at any rate or channel count; MP3, M4A, OGG, Opus
+  and WebM through ffmpeg). Prints timing to stderr and the speaker segments to stdout. For a
+  transcript with speakers, use `lunatic-local transcribe <asr_dir> --diarizer <diar_dir> <audio>`.
 
 OPTIONS:
+  --device <N>                    Select a CUDA GPU ordinal (or set LUNATIC_CUDA_DEVICE)
   --format <rttm|json>            Output: RTTM `SPEAKER` lines, or JSON segments and timing [default: rttm]
   --threshold <F>                 Speaker probability threshold [default: 0.5]
   --min-speaker-s <S>             Drop speakers with less than S seconds of speech in total; a clip where
@@ -565,7 +567,7 @@ mod tests {
         assert_eq!(detect_help_topic(&v(&["diarize", "--help"])), Some(HelpTopic::Diarize));
         assert_eq!(detect_help_topic(&v(&["help", "diarize"])), Some(HelpTopic::Diarize));
         let d = render_help(HelpTopic::Diarize);
-        for opt in ["--format <rttm|json>", "--threshold <F>", "--min-speaker-s <S>", "--probs-out <FILE>"] {
+        for opt in ["--format <rttm|json>", "--threshold <F>", "--min-speaker-s <S>", "--probs-out <FILE>", "--device <N>"] {
             assert!(d.contains(opt), "diarize help lacks {opt}");
         }
         let overview = render_help(HelpTopic::Overview);
