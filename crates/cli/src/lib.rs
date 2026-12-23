@@ -426,7 +426,7 @@ GENERAL WORKFLOW:
   GET /v1/models reports the model ID, context window, surfaces and capabilities.
 
 PROXY MODE (one address, several configured model IDs):
-  lunatic-local proxy --example-config > models.yaml   # annotated YAML template on stdout (writes no file)
+  (set -o noclobber; lunatic-local proxy --example-config > models.yaml)   # new file only, refuses overwrite; edit it first
   lunatic-local proxy models.yaml --check             # validate paths, metadata, flags and diarizer eligibility
   lunatic-local proxy models.yaml                     # serve the configured models
   YAML fields: models, groups, startup (lazy|eager), exclusive_pool, diarizer, default_model,
