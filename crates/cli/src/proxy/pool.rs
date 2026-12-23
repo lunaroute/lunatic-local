@@ -1594,72 +1594,44 @@ groups:
         assert_eq!(fixtures::remaining_children(fx.control.path()), 0);
     }
 
-    #[test]
-    fn blocked_reap() {
-        // Run in a fresh process so SA_NOCLDWAIT on SIGCHLD cannot affect sibling tests.
-        let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new(exe)
-            .args(["--ignored", "--exact", "proxy::pool::tests::blocked_reap_helper", "--nocapture"])
-            .env("LUNATIC_POOL_BLOCKED_HELPER", "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && (stdout.contains("1 passed") || stderr.contains("1 passed")),
-            "helper failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
-    }
+    #[tokio::test]
+    async fn blocked_reap() {
+        let _guard = lock();
 
-    #[test]
-    #[ignore]
-    fn blocked_reap_helper() {
-        if std::env::var("LUNATIC_POOL_BLOCKED_HELPER").ok().as_deref() != Some("1") {
-            return;
-        }
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let _guard = lock();
-            let fx = fixture_yaml(POOLS_YAML, 5);
-            let pools = Arc::new(Pools::start(fx.reg.clone()));
-            let lease = expect_lease(pools.acquire(&fx.entry("qwen4"), deadline(5000)).await);
-            wait_phase(&pools, "coding", Phase::Loaded).await;
-            let waiting = enqueue(&pools, &fx.entry("flint"), deadline(8000)).await;
-            // With children auto-reaped by the kernel, waitpid fails and the pool cannot
-            // confirm the worker's exit.
-            unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                assert_eq!(libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action), 0);
-                action.sa_flags |= libc::SA_NOCLDWAIT;
-                assert_eq!(libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()), 0);
-            }
-            drop(lease);
-            let problem = expect_problem(
-                tokio::time::timeout(Duration::from_secs(15), waiting).await.unwrap().unwrap(),
-            );
-            assert_eq!(problem.0, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(fixtures::start_pids(fx.control.path(), "qwen4").len(), 1);
-            assert_eq!(fixtures::start_pids(fx.control.path(), "flint").len(), 0);
-            assert_eq!(fixtures::remaining_children(fx.control.path()), 0);
-            wait_phase(&pools, "coding", Phase::Failed).await;
-            let mut later = None;
-            let blocked = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    match pools.acquire(&fx.entry("qwen4"), deadline(2000)).await {
-                        Err(problem) if problem.0 == StatusCode::SERVICE_UNAVAILABLE => {
-                            later = Some(problem);
-                            break;
-                        }
-                        Ok(lease) => drop(lease),
-                        Err(_) => {}
+        // An unconfirmed child exit blocks the exclusive pool: queued and later requests get
+        // 503, the replacement group never starts, and no child process remains.
+        let fx = fixture_yaml(POOLS_YAML, 5);
+        let pools = Arc::new(Pools::start(fx.reg.clone()));
+        let lease = expect_lease(pools.acquire(&fx.entry("qwen4"), deadline(5000)).await);
+        wait_phase(&pools, "coding", Phase::Loaded).await;
+        let waiting = enqueue(&pools, &fx.entry("flint"), deadline(8000)).await;
+        fixtures::set_gate(fx.control.path(), "qwen4", "unconfirmed-exit");
+        drop(lease);
+        let problem = expect_problem(
+            tokio::time::timeout(Duration::from_secs(15), waiting).await.unwrap().unwrap(),
+        );
+        assert_eq!(problem.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(fixtures::start_pids(fx.control.path(), "qwen4").len(), 1);
+        assert_eq!(fixtures::start_pids(fx.control.path(), "flint").len(), 0);
+        assert_eq!(fixtures::remaining_children(fx.control.path()), 0);
+        wait_phase(&pools, "coding", Phase::Failed).await;
+        let mut later = None;
+        let blocked = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match pools.acquire(&fx.entry("qwen4"), deadline(2000)).await {
+                    Err(problem) if problem.0 == StatusCode::SERVICE_UNAVAILABLE => {
+                        later = Some(problem);
+                        break;
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(lease) => drop(lease),
+                    Err(_) => {}
                 }
-            })
-            .await;
-            assert!(blocked.is_ok() && later.is_some(), "pool never blocked after unconfirmed reap");
-            assert_eq!(fixtures::start_pids(fx.control.path(), "qwen4").len(), 1);
-            pools.shutdown().await;
-        });
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(blocked.is_ok() && later.is_some(), "pool never blocked after unconfirmed reap");
+        assert_eq!(fixtures::start_pids(fx.control.path(), "qwen4").len(), 1);
+        pools.shutdown().await;
     }
 }

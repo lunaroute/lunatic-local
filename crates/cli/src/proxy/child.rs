@@ -72,7 +72,7 @@ async fn monitor(
         tokio::select! {
             biased;
             _ = &mut stop_rx => None,
-            status = child.wait() => {
+            status = wait_exit(&mut child, &entry.id) => {
                 log_exit(&entry.id, "exited during startup", &status);
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(Err(anyhow!(
@@ -80,7 +80,7 @@ async fn monitor(
                         entry.id
                     )));
                 }
-                return status.with_context(|| format!("wait for proxy child '{}'", entry.id));
+                return status;
             }
             res = &mut ready => Some(res),
         }
@@ -119,13 +119,22 @@ async fn monitor(
             log_exit(&entry.id, "stopped", &status);
             status
         }
-        status = child.wait() => {
+        status = wait_exit(&mut child, &entry.id) => {
             log_exit(&entry.id, "exited", &status);
-            status.with_context(|| format!("wait for proxy child '{}'", entry.id))
+            status
         }
     };
     drop(parent);
     status
+}
+
+async fn wait_exit(child: &mut Child, id: &str) -> Result<ExitStatus> {
+    let status = child.wait().await.with_context(|| format!("wait for proxy child '{id}'"))?;
+    #[cfg(test)]
+    if super::fixtures::unconfirmed_exit(id) {
+        bail!("proxy child '{id}' exit could not be confirmed");
+    }
+    Ok(status)
 }
 
 fn log_exit<E: std::fmt::Display>(id: &str, what: &str, status: &std::result::Result<ExitStatus, E>) {
@@ -190,18 +199,15 @@ async fn terminate(child: &mut Child, id: &str) -> Result<ExitStatus> {
     if let Some(pid) = child.id() {
         let _ = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     }
-    match tokio::time::timeout(TERM_GRACE, child.wait()).await {
-        Ok(status) => status.with_context(|| format!("wait for proxy child '{id}'")),
+    match tokio::time::timeout(TERM_GRACE, wait_exit(child, id)).await {
+        Ok(status) => status,
         Err(_) => {
             eprintln!(
                 "proxy: child '{id}' did not exit within {}s of SIGTERM; killing",
                 TERM_GRACE.as_secs()
             );
             let _ = child.start_kill();
-            child
-                .wait()
-                .await
-                .with_context(|| format!("wait for killed proxy child '{id}'"))
+            wait_exit(child, id).await
         }
     }
 }

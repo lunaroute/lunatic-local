@@ -272,6 +272,14 @@ pub(crate) fn fake(entry: &Entry, dir: &Path) {
         .insert(entry.id.clone(), dir.to_path_buf());
 }
 
+#[cfg(test)]
+pub(crate) fn unconfirmed_exit(id: &str) -> bool {
+    CONTROLS
+        .get()
+        .and_then(|controls| controls.lock().ok()?.get(id).cloned())
+        .is_some_and(|dir| gate_exists(&dir, id, "unconfirmed-exit"))
+}
+
 /// Test-only replacement launch for `child::spawn`: re-exec the libtest binary as the fake child.
 pub(crate) fn command(entry: &Entry) -> Option<tokio::process::Command> {
     let dir = CONTROLS
@@ -433,6 +441,8 @@ pub(crate) fn post_attempts(dir: &Path, id: &str) -> usize {
 
 fn handle(mut stream: TcpStream, id: &str, dir: &Path, model: &Value) {
     let _ = stream.set_nodelay(true);
+    // BSD/macOS accepted sockets inherit O_NONBLOCK from a nonblocking listener.
+    let _ = stream.set_nonblocking(false);
     let Ok(clone) = stream.try_clone() else { return };
     let mut reader = BufReader::new(clone);
     let mut request_line = String::new();
@@ -676,4 +686,34 @@ fn child() {
         return;
     }
     run_child(&id, Path::new(&dir));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_reads_delayed_request_on_inherited_nonblocking_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        // BSD/macOS accepted sockets inherit O_NONBLOCK from a nonblocking listener.
+        server.set_nonblocking(true).unwrap();
+        let path = dir.path().to_path_buf();
+        let model = json!({"id": "fixture"});
+        let handler = std::thread::spawn(move || handle(server, "fixture", &path, &model));
+        std::thread::sleep(Duration::from_millis(100));
+        let written = client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let mut response = Vec::new();
+        let read = client.read_to_end(&mut response);
+        handler.join().unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            written.is_ok() && read.is_ok() && text.starts_with("HTTP/1.1 200 OK"),
+            "response: {text:?} (write={written:?}, read={read:?})"
+        );
+    }
 }
