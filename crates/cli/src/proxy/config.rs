@@ -1,0 +1,958 @@
+//! Strict parsing of the machine-local proxy YAML and validation of child `serve` arguments.
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use yaml_rust2::{Yaml, YamlLoader};
+
+const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_PORT: u16 = 8080;
+const DEFAULT_WAIT_TIMEOUT_S: u64 = 300;
+
+/// `serve` options that take one following value.
+const VALUE_FLAGS: &[&str] = &[
+    "--slots",
+    "--draft",
+    "--n-draft",
+    "--spec-margin",
+    "--reasoning-effort",
+    "--mmproj",
+    "--chunk",
+    "--tp",
+    "--pp",
+    "--devices",
+    "--ple",
+    "--moe-stream",
+    "--moe-cache-mb",
+    "--moe-cache-bias",
+    "--moe-profile",
+    "--quant",
+    "--device",
+    "--mode",
+    "--max-tokens",
+];
+
+/// `serve` options that take no value.
+const SWITCH_FLAGS: &[&str] = &[
+    "--no-draft",
+    "--bf16",
+    "--kv-bf16",
+    "--kv-fp8",
+    "--kv-q8",
+    "--nvfp4-moe",
+    "--no-mmproj",
+    "--ple-gpu",
+    "--ple-cpu",
+    "--no-moe-profile",
+    "--leading-space-words",
+    "--cpu",
+];
+
+/// Options with relative paths resolved from the YAML directory.
+const PATH_FLAGS: &[&str] = &["--draft", "--ple", "--mmproj", "--moe-profile"];
+
+/// Options the proxy owns; a model cannot override them.
+const PROXY_OWNED_FLAGS: &[&str] = &["--host", "--port", "--served-model-name", "--ctx", "--diarizer"];
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub addr: SocketAddr,
+    pub default_model: Option<String>,
+    pub wait: Duration,
+    pub models: BTreeMap<String, Model>,
+    pub groups: BTreeMap<String, Group>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Model {
+    pub name: String,
+    pub path: PathBuf,
+    pub ctx: Option<u32>,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub models: Vec<String>,
+    pub eager: bool,
+    pub pool: Option<String>,
+    pub diarizer: Option<Diarizer>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Diarizer {
+    pub path: PathBuf,
+    pub attach_to: Option<Vec<String>>,
+}
+
+impl Config {
+    pub fn read(file: &Path) -> Result<Config> {
+        let text = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
+        let absolute = std::path::absolute(file).with_context(|| format!("resolve {}", file.display()))?;
+        let base = absolute.parent().context("config file has no parent directory")?;
+        Config::parse(&text, base)
+    }
+
+    pub fn parse(yaml: &str, base: &Path) -> Result<Config> {
+        ensure!(base.is_absolute(), "config directory must be absolute");
+        let docs = YamlLoader::load_from_str(yaml).map_err(|e| anyhow!("invalid YAML: {e}"))?;
+        ensure!(docs.len() == 1, "expected exactly one YAML document, found {}", docs.len());
+        let root = entries(&docs[0], "top level")?;
+
+        let host_raw = optional_string(&root, "host", "")?.unwrap_or_else(|| DEFAULT_HOST.to_string());
+        let host: IpAddr = host_raw.parse().map_err(|_| anyhow!("host: invalid IP address '{host_raw}'"))?;
+        let port_raw = optional_i64(&root, "port", "")?.unwrap_or(i64::from(DEFAULT_PORT));
+        let port = u16::try_from(port_raw)
+            .ok()
+            .filter(|&p| p > 0)
+            .with_context(|| format!("port: expected 1..=65535, got {port_raw}"))?;
+        let addr = SocketAddr::new(host, port);
+
+        let wait_raw = optional_i64(&root, "wait_timeout_s", "")?.unwrap_or(DEFAULT_WAIT_TIMEOUT_S as i64);
+        ensure!(wait_raw > 0, "wait_timeout_s: expected a positive integer, got {wait_raw}");
+        let wait = Duration::from_secs(wait_raw as u64);
+        ensure!(
+            Instant::now().checked_add(wait).is_some(),
+            "wait_timeout_s: {wait_raw} seconds is not a representable deadline"
+        );
+
+        let models_node = root.get("models").context("models: required field is missing")?;
+        let models_map = entries(models_node, "models")?;
+        ensure!(!models_map.is_empty(), "models: must not be empty");
+        let mut models = BTreeMap::new();
+        for (id, node) in &models_map {
+            validate_model_id(id, "models")?;
+            models.insert(id.clone(), parse_model(id, node, base)?);
+        }
+
+        let default_model = optional_string(&root, "default_model", "")?;
+        if let Some(id) = &default_model {
+            validate_model_id(id, "default_model")?;
+            ensure!(models.contains_key(id), "default_model: unknown model ID '{id}'");
+        }
+
+        let groups_node = root.get("groups").context("groups: required field is missing")?;
+        let groups_map = entries(groups_node, "groups")?;
+        ensure!(!groups_map.is_empty(), "groups: must not be empty");
+        let mut groups = BTreeMap::new();
+        for (id, node) in &groups_map {
+            ensure!(!id.trim().is_empty(), "groups: group name must not be blank");
+            groups.insert(id.clone(), parse_group(id, node, base, &models)?);
+        }
+
+        let mut owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (gid, group) in &groups {
+            for mid in &group.models {
+                owners.entry(mid.as_str()).or_default().push(gid.as_str());
+            }
+        }
+        for model_id in models.keys() {
+            match owners.get(model_id.as_str()).map(Vec::as_slice) {
+                None | Some([]) => bail!("groups: model ID '{model_id}' is not assigned to any group"),
+                Some([_]) => {}
+                Some(gs) => {
+                    bail!("groups: model ID '{model_id}' appears in more than one group ({})", gs.join(", "))
+                }
+            }
+        }
+
+        let mut eager_pools: BTreeMap<&str, &str> = BTreeMap::new();
+        for (gid, group) in &groups {
+            if group.eager {
+                if let Some(pool) = &group.pool {
+                    if let Some(other) = eager_pools.insert(pool.as_str(), gid.as_str()) {
+                        bail!(
+                            "groups.{gid}.exclusive_pool: eager groups '{other}' and '{gid}' share pool '{pool}'"
+                        );
+                    }
+                }
+            }
+        }
+
+        check_unknown(
+            &root,
+            &["host", "port", "default_model", "wait_timeout_s", "models", "groups"],
+            "",
+        )?;
+
+        Ok(Config { addr, default_model, wait, models, groups })
+    }
+}
+
+fn parse_model(id: &str, node: &Yaml, base: &Path) -> Result<Model> {
+    let parent = format!("models.{id}");
+    let map = entries(node, &parent)?;
+
+    let name = optional_string(&map, "name", &parent)?.unwrap_or_else(|| id.to_string());
+    let path_raw = required_string(&map, "path", &parent)?;
+    let path = resolve_path(&path_raw, &format!("{parent}.path"), base)?;
+    let ctx = match optional_i64(&map, "ctx", &parent)? {
+        None => None,
+        Some(n) => Some(
+            u32::try_from(n)
+                .ok()
+                .filter(|&n| n > 0)
+                .with_context(|| format!("{parent}.ctx: expected a positive integer, got {n}"))?,
+        ),
+    };
+    let args = match map.get("args") {
+        None => Vec::new(),
+        Some(node) => {
+            let mut args = string_list(node, &format!("{parent}.args"))?;
+            normalize_args(&mut args, base).map_err(|e| anyhow!("{parent}.args: {e}"))?;
+            args
+        }
+    };
+
+    check_unknown(&map, &["name", "path", "ctx", "args"], &parent)?;
+    Ok(Model { name, path, ctx, args })
+}
+
+fn parse_group(
+    id: &str,
+    node: &Yaml,
+    base: &Path,
+    models: &BTreeMap<String, Model>,
+) -> Result<Group> {
+    let parent = format!("groups.{id}");
+    let map = entries(node, &parent)?;
+
+    let models_field = format!("{parent}.models");
+    let models_node = map.get("models").with_context(|| format!("{models_field}: required field is missing"))?;
+    let group_models = string_list(models_node, &models_field)?;
+    ensure!(!group_models.is_empty(), "{models_field}: must not be empty");
+    let mut seen = BTreeSet::new();
+    for mid in &group_models {
+        validate_model_id(mid, &models_field)?;
+        ensure!(models.contains_key(mid), "{models_field}: unknown model ID '{mid}'");
+        ensure!(seen.insert(mid.as_str()), "{models_field}: duplicate model ID '{mid}'");
+    }
+
+    let eager = match optional_string(&map, "startup", &parent)?.as_deref() {
+        None | Some("lazy") => false,
+        Some("eager") => true,
+        Some(other) => bail!("{parent}.startup: expected 'lazy' or 'eager', got '{other}'"),
+    };
+
+    let pool = match optional_string(&map, "exclusive_pool", &parent)? {
+        None => None,
+        Some(pool) => {
+            ensure!(!pool.trim().is_empty(), "{parent}.exclusive_pool: must not be blank");
+            Some(pool)
+        }
+    };
+
+    let diarizer = match map.get("diarizer") {
+        None => None,
+        Some(node) => Some(parse_diarizer(&format!("{parent}.diarizer"), node, base, &group_models)?),
+    };
+
+    check_unknown(&map, &["models", "startup", "exclusive_pool", "diarizer"], &parent)?;
+    Ok(Group { models: group_models, eager, pool, diarizer })
+}
+
+fn parse_diarizer(field: &str, node: &Yaml, base: &Path, group_models: &[String]) -> Result<Diarizer> {
+    let map = entries(node, field)?;
+
+    let path_raw = required_string(&map, "path", field)?;
+    let path = resolve_path(&path_raw, &format!("{field}.path"), base)?;
+
+    let attach_to = match map.get("attach_to") {
+        None => None,
+        Some(node) => {
+            let attach_field = format!("{field}.attach_to");
+            let ids = string_list(node, &attach_field)?;
+            ensure!(!ids.is_empty(), "{attach_field}: must not be empty");
+            let mut seen = BTreeSet::new();
+            for id in &ids {
+                validate_model_id(id, &attach_field)?;
+                ensure!(
+                    group_models.contains(id),
+                    "{attach_field}: model ID '{id}' is not in this group"
+                );
+                ensure!(seen.insert(id.as_str()), "{attach_field}: duplicate model ID '{id}'");
+            }
+            Some(ids)
+        }
+    };
+
+    check_unknown(&map, &["path", "attach_to"], field)?;
+    Ok(Diarizer { path, attach_to })
+}
+
+/// Validate child `serve` arguments and resolve relative paths from `base`.
+pub fn normalize_args(args: &mut [String], base: &Path) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].clone();
+        if PROXY_OWNED_FLAGS.contains(&flag.as_str()) {
+            bail!("args: '{flag}' is set by the proxy and cannot appear in model args");
+        }
+        if SWITCH_FLAGS.contains(&flag.as_str()) {
+            ensure!(seen.insert(flag.clone()), "args: duplicate flag '{flag}'");
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&flag.as_str()) {
+            ensure!(seen.insert(flag.clone()), "args: duplicate flag '{flag}'");
+            let Some(value) = args.get(i + 1) else {
+                bail!("args: '{flag}' requires a value");
+            };
+            ensure!(!value.is_empty(), "args: '{flag}' requires a non-empty value");
+            ensure!(
+                !value.starts_with('-'),
+                "args: '{flag}' requires a value, got flag-like '{value}'"
+            );
+            if PATH_FLAGS.contains(&flag.as_str()) {
+                args[i + 1] = base.join(&*value).to_string_lossy().into_owned();
+            }
+            i += 2;
+            continue;
+        }
+        bail!("args: unsupported argument '{flag}'");
+    }
+    Ok(())
+}
+
+fn validate_model_id(id: &str, field: &str) -> Result<()> {
+    ensure!(!id.is_empty(), "{field}: invalid model ID '{id}'");
+    ensure!(id != "default", "{field}: model ID 'default' is reserved");
+    let valid = id.split('/').all(|segment| {
+        let mut chars = segment.chars();
+        matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '+' | '-'))
+    });
+    ensure!(valid, "{field}: invalid model ID '{id}'");
+    Ok(())
+}
+
+fn resolve_path(raw: &str, field: &str, base: &Path) -> Result<PathBuf> {
+    ensure!(!raw.trim().is_empty(), "{field}: must not be blank");
+    Ok(base.join(raw))
+}
+
+fn entries<'a>(node: &'a Yaml, field: &str) -> Result<BTreeMap<String, &'a Yaml>> {
+    let Yaml::Hash(hash) = node else {
+        bail!("{field}: expected a mapping");
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in hash {
+        let Yaml::String(key) = k else {
+            bail!("{field}: mapping keys must be strings");
+        };
+        out.insert(key.clone(), v);
+    }
+    Ok(out)
+}
+
+fn check_unknown(map: &BTreeMap<String, &Yaml>, allowed: &[&str], parent: &str) -> Result<()> {
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            let place = if parent.is_empty() { "top level" } else { parent };
+            bail!("{place}: unknown field '{key}'");
+        }
+    }
+    Ok(())
+}
+
+fn field_path(parent: &str, key: &str) -> String {
+    if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") }
+}
+
+fn optional_string(map: &BTreeMap<String, &Yaml>, key: &str, parent: &str) -> Result<Option<String>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Yaml::String(s)) => Ok(Some(s.clone())),
+        Some(_) => bail!("{}: expected a string", field_path(parent, key)),
+    }
+}
+
+fn required_string(map: &BTreeMap<String, &Yaml>, key: &str, parent: &str) -> Result<String> {
+    optional_string(map, key, parent)?.with_context(|| format!("{}: required field is missing", field_path(parent, key)))
+}
+
+fn optional_i64(map: &BTreeMap<String, &Yaml>, key: &str, parent: &str) -> Result<Option<i64>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Yaml::Integer(n)) => Ok(Some(*n)),
+        Some(_) => bail!("{}: expected an integer", field_path(parent, key)),
+    }
+}
+
+fn string_list(node: &Yaml, field: &str) -> Result<Vec<String>> {
+    let Yaml::Array(items) = node else {
+        bail!("{field}: expected a list of strings");
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Yaml::String(s) => Ok(s.clone()),
+            _ => bail!("{field}: expected a list of strings"),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+    use crate::proxy::EXAMPLE;
+    use std::path::Path;
+    use std::time::Duration;
+
+    const BASE: &str = "/tmp/proxy-config-test";
+    const OK_MODELS: &str = "  a: {path: a.gguf}\n";
+    const OK_GROUPS: &str = "  g: {models: [a]}\n";
+
+    fn doc(header: &str, models: &str, groups: &str) -> String {
+        format!("{header}models:\n{models}groups:\n{groups}")
+    }
+
+    fn minimal_yaml() -> &'static str {
+        "models:\n  a:\n    path: a.gguf\ngroups:\n  g:\n    models: [a]\n"
+    }
+
+    #[test]
+    fn defaults_and_example() {
+        let minimal = Config::parse(minimal_yaml(), Path::new(BASE)).unwrap();
+        assert_eq!(minimal.addr.to_string(), "127.0.0.1:8080");
+        assert_eq!(minimal.wait, Duration::from_secs(300));
+        assert!(!minimal.groups["g"].eager);
+        assert_eq!(minimal.default_model, None);
+        assert_eq!(minimal.models["a"].name, "a");
+        assert_eq!(minimal.models["a"].path, Path::new(BASE).join("a.gguf"));
+        assert_eq!(minimal.models["a"].ctx, None);
+        assert!(minimal.models["a"].args.is_empty());
+
+        let custom = Config::parse(
+            "host: 0.0.0.0\nport: 9000\nwait_timeout_s: 5\ndefault_model: a\nmodels:\n  a: {path: a.gguf}\ngroups:\n  g: {models: [a]}\n",
+            Path::new(BASE),
+        )
+        .unwrap();
+        assert_eq!(custom.addr.to_string(), "0.0.0.0:9000");
+        assert_eq!(custom.wait, Duration::from_secs(5));
+        assert_eq!(custom.default_model.as_deref(), Some("a"));
+
+        let demo = Config::parse(EXAMPLE, Path::new(BASE)).unwrap();
+        assert_eq!((demo.models.len(), demo.groups.len()), (6, 3));
+        assert_eq!(demo.default_model.as_deref(), Some("qwen4"));
+        assert_eq!(demo.models["qwen4"].name, "Qwen4 Coding Assistant");
+        assert_eq!(demo.models["qwen4"].ctx, Some(65536));
+        assert_eq!(demo.models["qwen4"].args, ["--no-draft"]);
+        assert!(demo.groups["audio"].eager);
+        assert!(!demo.groups["coding"].eager);
+        assert_eq!(demo.groups["coding"].pool.as_deref(), Some("large"));
+        assert_eq!(
+            demo.groups["audio"].diarizer.as_ref().unwrap().attach_to,
+            Some(vec!["cohere".to_string()])
+        );
+    }
+
+    #[test]
+    fn relative_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let cfg = Config::parse(
+            "models:\n  a:\n    path: my model/a.gguf\n    args: [\"--draft\", \"my drafts/d.gguf\"]\ngroups:\n  g:\n    models: [a]\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(cfg.models["a"].path, base.join("my model/a.gguf"));
+        assert_eq!(cfg.models["a"].args, ["--draft", base.join("my drafts/d.gguf").to_str().unwrap()]);
+    }
+
+    #[test]
+    fn normalizes_serve_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let cfg = Config::parse(
+            "models:\n  a:\n    path: a.gguf\n    args: [\"--draft\", \"my drafts/d.gguf\", \"--ple\", \"tables/p.gguf\", \"--mmproj\", \"/abs/mmproj.gguf\", \"--no-draft\", \"--kv-q8\", \"--tp\", \"2\", \"--devices\", \"0,1\", \"--quant\", \"q4_1\", \"--device\", \"0\", \"--mode\", \"clean\", \"--cpu\"]\ngroups:\n  g:\n    models: [a]\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.models["a"].args,
+            [
+                "--draft",
+                base.join("my drafts/d.gguf").to_str().unwrap(),
+                "--ple",
+                base.join("tables/p.gguf").to_str().unwrap(),
+                "--mmproj",
+                "/abs/mmproj.gguf",
+                "--no-draft",
+                "--kv-q8",
+                "--tp",
+                "2",
+                "--devices",
+                "0,1",
+                "--quant",
+                "q4_1",
+                "--device",
+                "0",
+                "--mode",
+                "clean",
+                "--cpu",
+            ]
+        );
+    }
+
+    #[test]
+    fn read_uses_config_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("configs");
+        std::fs::create_dir(&cfg_dir).unwrap();
+        let file = cfg_dir.join("models.yaml");
+        std::fs::write(
+            &file,
+            "models:\n  a:\n    path: a.gguf\n    args: [\"--draft\", \"drafts/d.gguf\"]\ngroups:\n  g:\n    models: [a]\n",
+        )
+        .unwrap();
+        let cfg = Config::read(&file).unwrap();
+        assert_eq!(cfg.models["a"].path, cfg_dir.join("a.gguf"));
+        assert_eq!(cfg.models["a"].args, ["--draft", cfg_dir.join("drafts/d.gguf").to_str().unwrap()]);
+    }
+
+    #[test]
+    fn rejects_invalid_config() {
+        let cases: Vec<(&str, String, &str)> = vec![
+            // Duplicate keys at each depth.
+            (
+                "duplicate top-level key",
+                doc("host: 127.0.0.1\nhost: 127.0.0.1\n", OK_MODELS, OK_GROUPS),
+                "duplicated key",
+            ),
+            (
+                "duplicate model ID",
+                doc("", "  a: {path: a.gguf}\n  a: {path: b.gguf}\n", OK_GROUPS),
+                "duplicated key",
+            ),
+            (
+                "duplicate model field",
+                doc("", "  a:\n    path: a.gguf\n    path: b.gguf\n", OK_GROUPS),
+                "duplicated key",
+            ),
+            (
+                "duplicate group ID",
+                doc("", OK_MODELS, "  g: {models: [a]}\n  g: {models: [a]}\n"),
+                "duplicated key",
+            ),
+            (
+                "duplicate group field",
+                doc("", OK_MODELS, "  g:\n    models: [a]\n    models: [a]\n"),
+                "duplicated key",
+            ),
+            (
+                "duplicate diarizer field",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    diarizer:\n      path: d\n      path: e\n",
+                ),
+                "duplicated key",
+            ),
+            // Documents.
+            (
+                "two documents",
+                format!("{}---\nmodels:\n  b: {{path: b.gguf}}\n", doc("", OK_MODELS, OK_GROUPS)),
+                "document",
+            ),
+            ("empty input", String::new(), "document"),
+            // Unknown fields.
+            ("unknown top-level field", doc("bogus: 1\n", OK_MODELS, OK_GROUPS), "bogus"),
+            (
+                "unknown model field",
+                doc("", "  a:\n    path: a.gguf\n    bogus: 1\n", OK_GROUPS),
+                "bogus",
+            ),
+            (
+                "unknown group field",
+                doc("", OK_MODELS, "  g:\n    models: [a]\n    bogus: 1\n"),
+                "bogus",
+            ),
+            (
+                "unknown diarizer field",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    diarizer:\n      path: d\n      bogus: 1\n",
+                ),
+                "bogus",
+            ),
+            // Bad scalar types and missing fields.
+            ("root not a mapping", "- a\n- b\n".to_string(), "mapping"),
+            ("host not a string", doc("host: 123\n", OK_MODELS, OK_GROUPS), "host"),
+            ("port not an integer", doc("port: \"8080\"\n", OK_MODELS, OK_GROUPS), "port"),
+            (
+                "timeout not an integer",
+                doc("wait_timeout_s: \"300\"\n", OK_MODELS, OK_GROUPS),
+                "wait_timeout_s",
+            ),
+            (
+                "default_model not a string",
+                doc("default_model: 5\n", OK_MODELS, OK_GROUPS),
+                "default_model",
+            ),
+            (
+                "models not a mapping",
+                "models: []\ngroups:\n  g: {models: [a]}\n".to_string(),
+                "models",
+            ),
+            (
+                "model path not a string",
+                doc("", "  a: {path: 7}\n", OK_GROUPS),
+                "path",
+            ),
+            (
+                "model name not a string",
+                doc("", "  a:\n    name: 7\n    path: a.gguf\n", OK_GROUPS),
+                "name",
+            ),
+            (
+                "model ctx not an integer",
+                doc("", "  a: {path: a.gguf, ctx: \"8\"}\n", OK_GROUPS),
+                "ctx",
+            ),
+            (
+                "model args not a list",
+                doc("", "  a: {path: a.gguf, args: \"--no-draft\"}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "model args item not a string",
+                doc("", "  a: {path: a.gguf, args: [\"--no-draft\", 5]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "model path missing",
+                doc("", "  a: {ctx: 8}\n", OK_GROUPS),
+                "path",
+            ),
+            (
+                "group models not a list",
+                doc("", OK_MODELS, "  g: {models: a}\n"),
+                "models",
+            ),
+            (
+                "group startup not a string",
+                doc("", OK_MODELS, "  g: {models: [a], startup: true}\n"),
+                "startup",
+            ),
+            (
+                "group startup invalid",
+                doc("", OK_MODELS, "  g: {models: [a], startup: always}\n"),
+                "startup",
+            ),
+            (
+                "diarizer path not a string",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    diarizer:\n      path: [x]\n",
+                ),
+                "path",
+            ),
+            (
+                "diarizer path missing",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    diarizer:\n      attach_to: [a]\n",
+                ),
+                "path",
+            ),
+            (
+                "diarizer attach_to not a list",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    diarizer:\n      path: d\n      attach_to: a\n",
+                ),
+                "attach_to",
+            ),
+            (
+                "models section missing",
+                "groups:\n  g: {models: [a]}\n".to_string(),
+                "models",
+            ),
+            (
+                "groups section missing",
+                "models:\n  a: {path: a.gguf}\n".to_string(),
+                "groups",
+            ),
+            (
+                "models empty",
+                "models: {}\ngroups:\n  g: {models: [a]}\n".to_string(),
+                "models",
+            ),
+            (
+                "groups empty",
+                "models:\n  a: {path: a.gguf}\ngroups: {}\n".to_string(),
+                "groups",
+            ),
+            // IDs.
+            (
+                "empty model ID",
+                doc("", "  \"\": {path: a.gguf}\n", OK_GROUPS),
+                "invalid model ID",
+            ),
+            (
+                "model ID with space",
+                doc("", "  \"bad id\": {path: a.gguf}\n", OK_GROUPS),
+                "invalid model ID",
+            ),
+            (
+                "model ID double slash",
+                doc("", "  \"a//b\": {path: a.gguf}\n", OK_GROUPS),
+                "invalid model ID",
+            ),
+            (
+                "model ID leading slash",
+                doc("", "  \"/a\": {path: a.gguf}\n", OK_GROUPS),
+                "invalid model ID",
+            ),
+            (
+                "model ID trailing slash",
+                doc("", "  \"a/\": {path: a.gguf}\n", OK_GROUPS),
+                "invalid model ID",
+            ),
+            (
+                "model ID segment leading dot",
+                doc("", "  \"a/.b\": {path: a.gguf}\n", OK_GROUPS),
+                "invalid model ID",
+            ),
+            (
+                "model ID leading dash",
+                doc("", "  \"-a\": {path: a.gguf}\n", OK_GROUPS),
+                "invalid model ID",
+            ),
+            (
+                "reserved model ID",
+                doc("", "  default: {path: a.gguf}\n", OK_GROUPS),
+                "reserved",
+            ),
+            (
+                "invalid default_model ID",
+                doc("default_model: \"bad id\"\n", OK_MODELS, OK_GROUPS),
+                "invalid model ID",
+            ),
+            (
+                "unknown default_model",
+                doc("default_model: missing\n", OK_MODELS, OK_GROUPS),
+                "default_model",
+            ),
+            (
+                "group membership invalid ID",
+                doc("", OK_MODELS, "  g: {models: [\"bad id\"]}\n"),
+                "invalid model ID",
+            ),
+            (
+                "blank group name",
+                doc("", OK_MODELS, "  \"\": {models: [a]}\n"),
+                "groups",
+            ),
+            (
+                "blank exclusive_pool",
+                doc("", OK_MODELS, "  g: {models: [a], exclusive_pool: \"  \"}\n"),
+                "exclusive_pool",
+            ),
+            // Membership and pools.
+            (
+                "empty group models",
+                doc("", OK_MODELS, "  g: {models: []}\n"),
+                "models",
+            ),
+            (
+                "duplicate membership in group",
+                doc(
+                    "",
+                    "  a: {path: a.gguf}\n  b: {path: b.gguf}\n",
+                    "  g: {models: [a, a]}\n",
+                ),
+                "duplicate",
+            ),
+            (
+                "missing membership",
+                doc(
+                    "",
+                    "  a: {path: a.gguf}\n  b: {path: b.gguf}\n",
+                    "  g: {models: [a]}\n",
+                ),
+                "not assigned",
+            ),
+            (
+                "unknown group member",
+                doc("", OK_MODELS, "  g: {models: [a, missing]}\n"),
+                "unknown model ID",
+            ),
+            (
+                "model in two groups",
+                doc("", OK_MODELS, "  g: {models: [a]}\n  h: {models: [a]}\n"),
+                "more than one group",
+            ),
+            (
+                "diarizer attach_to out of group",
+                doc(
+                    "",
+                    "  a: {path: a.gguf}\n  b: {path: b.gguf}\n",
+                    "  g: {models: [a]}\n  h:\n    models: [b]\n    diarizer:\n      path: d\n      attach_to: [a]\n",
+                ),
+                "not in this group",
+            ),
+            (
+                "diarizer attach_to empty",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    diarizer:\n      path: d\n      attach_to: []\n",
+                ),
+                "attach_to",
+            ),
+            (
+                "diarizer attach_to duplicate",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    diarizer:\n      path: d\n      attach_to: [a, a]\n",
+                ),
+                "duplicate",
+            ),
+            (
+                "two eager peers",
+                doc(
+                    "",
+                    "  a: {path: a.gguf}\n  b: {path: b.gguf}\n",
+                    "  g: {models: [a], startup: eager, exclusive_pool: large}\n  h: {models: [b], startup: eager, exclusive_pool: large}\n",
+                ),
+                "exclusive_pool",
+            ),
+            // Ranges.
+            ("port zero", doc("port: 0\n", OK_MODELS, OK_GROUPS), "port"),
+            ("port too large", doc("port: 65536\n", OK_MODELS, OK_GROUPS), "port"),
+            ("port negative", doc("port: -1\n", OK_MODELS, OK_GROUPS), "port"),
+            ("port fractional", doc("port: 8080.5\n", OK_MODELS, OK_GROUPS), "port"),
+            ("timeout zero", doc("wait_timeout_s: 0\n", OK_MODELS, OK_GROUPS), "wait_timeout_s"),
+            ("timeout negative", doc("wait_timeout_s: -5\n", OK_MODELS, OK_GROUPS), "wait_timeout_s"),
+            ("timeout fractional", doc("wait_timeout_s: 1.5\n", OK_MODELS, OK_GROUPS), "wait_timeout_s"),
+            (
+                "timeout unrepresentable",
+                doc("wait_timeout_s: 9223372036854775807\n", OK_MODELS, OK_GROUPS),
+                "wait_timeout_s",
+            ),
+            (
+                "ctx zero",
+                doc("", "  a: {path: a.gguf, ctx: 0}\n", OK_GROUPS),
+                "ctx",
+            ),
+            (
+                "ctx negative",
+                doc("", "  a: {path: a.gguf, ctx: -1}\n", OK_GROUPS),
+                "ctx",
+            ),
+            (
+                "ctx too large",
+                doc("", "  a: {path: a.gguf, ctx: 4294967296}\n", OK_GROUPS),
+                "ctx",
+            ),
+            (
+                "ctx fractional",
+                doc("", "  a: {path: a.gguf, ctx: 1.5}\n", OK_GROUPS),
+                "ctx",
+            ),
+            // Malformed and reserved args.
+            (
+                "args positional",
+                doc("", "  a: {path: a.gguf, args: [extra]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args unknown flag",
+                doc("", "  a: {path: a.gguf, args: [\"--bogus\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args --host",
+                doc("", "  a: {path: a.gguf, args: [\"--host\", \"0.0.0.0\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args --port",
+                doc("", "  a: {path: a.gguf, args: [\"--port\", \"9000\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args --served-model-name",
+                doc("", "  a: {path: a.gguf, args: [\"--served-model-name\", \"x\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args --ctx",
+                doc("", "  a: {path: a.gguf, args: [\"--ctx\", \"4096\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args --diarizer",
+                doc("", "  a: {path: a.gguf, args: [\"--diarizer\", \"d\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args duplicate switch",
+                doc("", "  a: {path: a.gguf, args: [\"--no-draft\", \"--no-draft\"]}\n", OK_GROUPS),
+                "duplicate",
+            ),
+            (
+                "args duplicate value flag",
+                doc("", "  a: {path: a.gguf, args: [\"--draft\", \"a\", \"--draft\", \"b\"]}\n", OK_GROUPS),
+                "duplicate",
+            ),
+            (
+                "args missing value",
+                doc("", "  a: {path: a.gguf, args: [\"--draft\"]}\n", OK_GROUPS),
+                "requires a value",
+            ),
+            (
+                "args empty value",
+                doc("", "  a: {path: a.gguf, args: [\"--draft\", \"\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args flag disguised as value",
+                doc("", "  a: {path: a.gguf, args: [\"--draft\", \"--no-draft\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args help",
+                doc("", "  a: {path: a.gguf, args: [\"--help\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args version",
+                doc("", "  a: {path: a.gguf, args: [\"-V\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args mode flag",
+                doc("", "  a: {path: a.gguf, args: [\"--stdin-jsonl\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args equals form",
+                doc("", "  a: {path: a.gguf, args: [\"--draft=foo\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args trailing positional",
+                doc("", "  a: {path: a.gguf, args: [\"--no-draft\", \"extra\"]}\n", OK_GROUPS),
+                "args",
+            ),
+        ];
+
+        for (name, input, field) in cases {
+            let err = Config::parse(&input, Path::new(BASE))
+                .map_err(|e| e.to_string())
+                .expect_err(name);
+            assert!(err.contains(field), "{name}: expected {field:?} in {err:?}");
+        }
+    }
+}

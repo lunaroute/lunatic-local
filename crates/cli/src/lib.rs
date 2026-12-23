@@ -10,6 +10,8 @@ pub mod diar;
 pub mod diar_format;
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 pub mod tts_http;
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+pub mod proxy;
 pub mod budget;
 pub mod catalog;
 #[cfg(feature = "cuda")]
