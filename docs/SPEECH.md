@@ -23,6 +23,18 @@ curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions \
 
 For translation into English through `/v1/audio/translations`, use the full Whisper Large v3 checkpoint (not Turbo) or Nemotron 3.5 Transcribe 30B-A4B. See the [Whisper recipes](../recipes/whisper-v3/).
 
+### Nemotron 3.5 Transcribe 30B-A4B
+
+`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` is a 63-layer Parallel Expert Encoder plus a 52-layer hybrid `nemotron_h_moe` LLM. It uses NVIDIA's official GGUF pair (`...-Encoder-F16.gguf` and `...-IQ4_NL.gguf`, about 20 GB) instead of a Hugging Face safetensors directory. It runs on Linux AMD RDNA 3/3.5 Vulkan (~20.9 GiB GPU-resident with MTP) and NVIDIA CUDA, transcribes 40 languages, and translates speech to English through `/v1/audio/translations`. Inline MTP speculative decoding is enabled by default on Vulkan (`NEMOTRON_MTP=0` disables it; see the recipe for tuning). See the [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) and [NVIDIA RTX 3090 CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md):
+
+```bash
+./lunatic-local transcribe /path/to/nemotron-3.5-transcribe-30b-a4b audio.wav --lang en
+./lunatic-local transcribe /path/to/nemotron-3.5-transcribe-30b-a4b german.wav --lang en --task translate
+./lunatic-local serve /path/to/nemotron-3.5-transcribe-30b-a4b --port 18080
+```
+
+On Radeon 890M this transcribes a 10 s English FLEURS clip in 1.1 s (9.0× real time) and 25.7 s in 2.0 s (12.8×); the 28-clip FLEURS sweep runs at 9.6× pooled. GPU transcription currently supports AMD RDNA 3/3.5 Wave32 WMMA (Linux Vulkan) and CUDA; Intel Arc and Apple Metal refuse this model.
+
 ### Speaker diarisation
 
 **Nemotron-3-Diarization** ([Apple Silicon Metal recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md) · [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-rdna35.md) · [Intel Arc Vulkan recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md) · [NVIDIA Ampere CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-rtx3090.md) · [NVIDIA Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)) labels who spoke when, up to 8 speakers, over whole recordings. It runs on Apple Silicon Metal, AMD RDNA 3/3.5 WMMA Vulkan and Intel Arc XMX Vulkan (device 0), and NVIDIA CUDA (`RTX 3090` Ampere; `RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti` Blackwell) and does not transcribe. Use it on its own (pass `--device <N>` on multi-GPU CUDA hosts), or load it beside Cohere Transcribe 2.0 or Nemotron 3.5 ASR to give each word a speaker:

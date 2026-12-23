@@ -103,3 +103,5 @@ Notes:
 - `perf_nemotron_transcribe` prints `--dflash`/`--parity` support only on CUDA builds; the Vulkan path uses inline MTP instead of DFlash and prints `mtp: accepted N/M (X%)`.
 - MTP tuning knobs (Vulkan): `NEMOTRON_MTP=0` disables the inline MTP block at load; `NEMOTRON_MTP_DRAFT=1..3` sets drafts per round (default `3`, the 4-bank engine maximum); `NEMOTRON_MTP_VOCAB=N` chooses the compact draft-head vocabulary (default full vocabulary; `0` uses the full BF16 head); `NEMOTRON_MTP_KV=0` disables prompt MTP KV prefill (diagnostic only).
 - Speaker diarization (`--diarizer`) is not available for this model (`supports_translate: true`, estimated word timestamps).
+
+Implementation design and task plan: [design spec](../../docs/superpowers/specs/2026-12-23-amd-strix-nemotron-transcribe-design.md) · [implementation plan](../../docs/superpowers/plans/2026-12-23-amd-strix-nemotron-transcribe.md).
