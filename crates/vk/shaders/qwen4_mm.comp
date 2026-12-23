@@ -28,6 +28,11 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_cooperative_matrix : require
 
+#ifdef DIAR_GELU
+#extension GL_GOOGLE_include_directive : require
+#include "diar_gelu.glsl"
+#endif
+
 layout(local_size_x_id = 5) in;
 
 layout(constant_id = 0) const uint FMT = 0u;
@@ -898,7 +903,14 @@ void main() {
                     uint out_p = (sk_off + tok * pc.M + row0) >> 1u;
                     [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
                         if (row0 + p2 * 2u + 1u < pc.M) {
-                            yu.u[out_p + p2] = packHalf2x16(vec2(sums[idx][p2 * 2u], sums[idx][p2 * 2u + 1u]));
+                            vec2 v = vec2(sums[idx][p2 * 2u], sums[idx][p2 * 2u + 1u]);
+#ifdef DIAR_GELU
+                            // Retain the original F16 rounding between projection and bias.
+                            uint b = row0 + p2 * 2u;
+                            v = unpackHalf2x16(packHalf2x16(v)) + vec2(aux_in_f.f[b], aux_in_f.f[b + 1u]);
+                            v = vec2(gelu(v.x), gelu(v.y));
+#endif
+                            yu.u[out_p + p2] = packHalf2x16(v);
                         }
                     }
                 }

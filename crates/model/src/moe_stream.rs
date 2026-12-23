@@ -9,6 +9,11 @@
 //! - Dynamically switches per layer during prefill / `eval_logits_batch` between scan-resistant slot-pool miss
 //!   fetches (below NVMe bandwidth crossover) and async `ping`/`pong` full-layer sequential streaming (above crossover).
 
+#[cfg(target_os = "linux")]
+pub mod plan;
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 use anyhow::{anyhow, ensure, Context, Result};
 use gguf::Gguf;
 use moe_cache::{
@@ -189,37 +194,16 @@ pub enum HostEmbTable {
 impl HostEmbTable {
     pub fn load(g: &Gguf, name: &str, prefer_mmap: bool) -> Result<Self> {
         if prefer_mmap {
-            if let Ok((shard_idx, file_off, byte_len)) = g.tensor_file_location(name) {
-                let paths = g.all_shard_paths();
-                if let Some(p) = paths.get(shard_idx) {
-                    if let Ok(f) = std::fs::File::open(p) {
-                        let page_mask = 16_383u64;
-                        let page_off = file_off & !page_mask;
-                        let rel_off = (file_off - page_off) as usize;
-                        let map_len = rel_off + (byte_len as usize);
-                        if let Ok(mmap) = unsafe {
-                            memmap2::MmapOptions::new()
-                                .offset(page_off)
-                                .len(map_len)
-                                .map(&f)
-                        } {
-                            #[cfg(unix)]
-                            unsafe {
-                                let _ = libc::madvise(
-                                    mmap.as_ptr() as *mut libc::c_void,
-                                    mmap.len(),
-                                    libc::MADV_RANDOM,
-                                );
-                            }
-                            return Ok(Self::Mmap {
-                                mmap,
-                                rel_off,
-                                len: byte_len as usize,
-                            });
-                        }
-                    }
-                }
-            }
+            let (shard, off, len) = g.tensor_file_location(name)?;
+            let file = g.shard_files().get(shard).context("missing embedding shard")?;
+            let file_len = file.metadata()?.len();
+            ensure!(off.checked_add(len).is_some_and(|end| end <= file_len),
+                "embedding range outside GGUF shard");
+            let len = usize::try_from(len)?;
+            let mmap = unsafe { memmap2::MmapOptions::new().offset(off).len(len).map(file)? };
+            #[cfg(unix)]
+            let _ = mmap.advise(memmap2::Advice::Random);
+            return Ok(Self::Mmap { mmap, rel_off: 0, len });
         }
         Ok(Self::Owned(g.tensor_bytes(name)?.to_vec()))
     }
@@ -386,6 +370,11 @@ fn exec_direct_tasks_aligned(
 ) -> Result<()> {
     use std::os::unix::fs::FileExt;
     let align_u64 = DIRECT_PAGE_ALIGN as u64;
+    for t in tasks {
+        let (_, len) = shards.get(t.shard).context("invalid compact MoE shard")?;
+        ensure!(t.file_off.checked_add(t.raw_len as u64).is_some_and(|end| end <= *len),
+            "compact MoE shard {}: {} bytes at {} exceed length {len}", t.shard, t.raw_len, t.file_off);
+    }
     let mut i = 0usize;
     while i < tasks.len() {
         let t0 = &tasks[i];
@@ -409,13 +398,13 @@ fn exec_direct_tasks_aligned(
                 break;
             }
             let next_end = tj.file_off + (tj.raw_len as u64);
-            if tj.file_off > raw_end + DIRECT_COALESCE_GAP || (next_end - aligned_start) > (8 << 20) {
+            if tj.file_off < aligned_start || tj.file_off > raw_end.saturating_add(DIRECT_COALESCE_GAP) || (next_end - aligned_start) > (8 << 20) {
                 break;
             }
             raw_end = raw_end.max(next_end);
             j += 1;
         }
-        let aligned_end = ((raw_end + align_u64 - 1) & !(align_u64 - 1)).min(file_len);
+        let aligned_end = raw_end.checked_next_multiple_of(align_u64).unwrap_or(file_len).min(file_len);
         let read_len = (aligned_end - aligned_start) as usize;
         let buf = scratch.ensure_cap(read_len.next_multiple_of(DIRECT_PAGE_ALIGN))?;
         shards[shard].0.read_exact_at(&mut buf[..read_len], aligned_start)?;
@@ -438,6 +427,49 @@ fn exec_direct_tasks_aligned(
 }
 
 pub const DEEP_LA_HORIZON: usize = 2;
+#[cfg(test)]
+#[test]
+fn moe_pending_invalid_shard_and_truncated_range() -> Result<()> {
+    let file = tempfile::tempfile()?;
+    file.set_len(33)?;
+    let shards = [(file, 33)];
+    let mut scratch = PageAlignedScratch::new(DIRECT_PAGE_ALIGN)?;
+    let mut codes = [0x55u8; 32];
+    let mut params = [0x55u8; 2];
+    let mut t = DirectProjTask { shard: 0, file_off: 0, raw_len: 34, canon: Canonical::Q8,
+        dst_codes_addr: codes.as_mut_ptr() as usize, dst_params_addr: params.as_mut_ptr() as usize,
+        codes_len: codes.len(), params_len: params.len() };
+    for (shard, off) in [(0, 0), (0, u64::MAX), (1, 0)] {
+        t.shard = shard;
+        t.file_off = off;
+        assert!(exec_direct_tasks_aligned(&shards, &[t], &mut scratch).is_err());
+        assert_eq!(codes, [0x55; 32]);
+        assert_eq!(params, [0x55; 2]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn moe_pending_projection_error_and_early_shutdown() -> Result<()> {
+    let file = tempfile::tempfile()?;
+    let pool = DirectGgufPool::from_files(vec![(file, 34)], 2)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let comp = std::sync::Arc::new(tx);
+    let mut codes = [0x55u8; 32];
+    let mut params = [0x55u8; 2];
+    let task = DirectProjTask { shard: 0, file_off: 0, raw_len: 34, canon: Canonical::Q8,
+        dst_codes_addr: codes.as_mut_ptr() as usize, dst_params_addr: params.as_mut_ptr() as usize,
+        codes_len: 32, params_len: 2 };
+    pool.enqueue_slot_entries(vec![(task, true, comp)], vec![], true);
+    drop(pool);
+    let mut remaining = 1;
+    assert!(poll_compact(&rx, &mut 1, &mut remaining, false, false).is_err());
+    assert_eq!(remaining, 0);
+    assert_eq!(codes, [0x55; 32]);
+    Ok(())
+}
+
 pub const SLOT_EMPTY: u8 = 0;
 pub const SLOT_INFLIGHT: u8 = 1;
 pub const SLOT_GATE_UP_READY: u8 = 2;
@@ -502,18 +534,36 @@ pub struct DirectIoTicket {
     expected: usize,
 }
 
-type StateNotify = (std::sync::Mutex<u64>, std::sync::Condvar, std::sync::atomic::AtomicUsize);
+type SlotCompletion = std::sync::mpsc::Sender<Result<bool>>;
 
-struct SlotCompletion {
-    slot_states: std::sync::Arc<Vec<std::sync::atomic::AtomicU8>>,
-    slot_id: usize,
-    rem_gu: std::sync::atomic::AtomicU8,
-    rem_all: std::sync::atomic::AtomicU8,
-    is_prefetch: bool,
-    inflight_prefetches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    res_mask_word_addr: usize,
-    res_mask_bit: u32,
-    notify: std::sync::Arc<StateNotify>,
+enum Fill {
+    Bundle(GpuIoTicket),
+    Compact { rx: std::sync::mpsc::Receiver<Result<bool>>, gate: u8, remaining: u8 },
+}
+
+fn poll_compact(rx: &std::sync::mpsc::Receiver<Result<bool>>, gate: &mut u8, remaining: &mut u8,
+    blocking: bool, gate_only: bool) -> Result<u8> {
+    use std::sync::mpsc::TryRecvError;
+    let mut error = None;
+    while *remaining > 0 {
+        let result = if error.is_some() || (blocking && (!gate_only || *gate != 0)) {
+            rx.recv().context("compact reader stopped before completion")?
+        } else {
+            match rx.try_recv() {
+                Ok(msg) => msg,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => anyhow::bail!("compact reader stopped before completion"),
+            }
+        };
+        *remaining -= 1;
+        match result {
+            Ok(true) => *gate -= 1,
+            Ok(false) => (),
+            Err(e) => { error.get_or_insert(e); }
+        }
+    }
+    if let Some(e) = error { return Err(e); }
+    Ok(if *remaining == 0 { SLOT_ALL_READY } else if *gate == 0 { SLOT_GATE_UP_READY } else { SLOT_INFLIGHT })
 }
 
 enum DirectWorkItem {
@@ -539,15 +589,16 @@ struct DirectQueues {
 struct DirectGgufPool {
     nw: usize,
     q: std::sync::Arc<(std::sync::Mutex<DirectQueues>, std::sync::Condvar)>,
-    notify: std::sync::Arc<StateNotify>,
+    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for DirectGgufPool {
     fn drop(&mut self) {
         let (mu, cv) = &*self.q;
-        if let Ok(mut g) = mu.lock() {
-            g.closed = true;
-            cv.notify_all();
+        mu.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        cv.notify_all();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
         }
     }
 }
@@ -556,14 +607,10 @@ impl DirectGgufPool {
     fn new(
         g: &Gguf,
         n_workers: usize,
-        notify: std::sync::Arc<StateNotify>,
     ) -> Result<Self> {
-        use std::sync::atomic::Ordering;
-        let paths = g.all_shard_paths();
-        let mut files = Vec::with_capacity(paths.len());
-        for p in &paths {
-            let f = std::fs::File::open(p)
-                .with_context(|| format!("cannot open GGUF shard {} for direct MoE streaming", p.display()))?;
+        let mut files = Vec::with_capacity(g.shard_files().len());
+        for shard in g.shard_files() {
+            let f = shard.try_clone()?;
             let flen = f.metadata()?.len();
             #[cfg(target_os = "macos")]
             unsafe {
@@ -578,6 +625,10 @@ impl DirectGgufPool {
             }
             files.push((f, flen));
         }
+        Self::from_files(files, n_workers)
+    }
+
+    fn from_files(files: Vec<(std::fs::File, u64)>, n_workers: usize) -> Result<Self> {
         let shards = std::sync::Arc::new(files);
         let nw = n_workers.max(1);
         let q = std::sync::Arc::new((
@@ -588,13 +639,20 @@ impl DirectGgufPool {
             }),
             std::sync::Condvar::new(),
         ));
+        let mut pool = Self { nw, q, workers: Vec::with_capacity(nw) };
         for wi in 0..nw {
             let sh = std::sync::Arc::clone(&shards);
-            let q_cl = std::sync::Arc::clone(&q);
-            std::thread::Builder::new()
+            let q_cl = std::sync::Arc::clone(&pool.q);
+            let worker = std::thread::Builder::new()
                 .name(format!("lunatic-moe-io-{wi}"))
                 .spawn(move || {
-                    let mut scratch = PageAlignedScratch::new(2 << 20).expect("page-aligned scratch");
+                    let mut scratch = PageAlignedScratch::new(2 << 20);
+                    let mut execute = |tasks: &[DirectProjTask]| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let scratch = scratch.as_mut().map_err(|e| anyhow!("MoE scratch: {e}"))?;
+                            exec_direct_tasks_aligned(&sh, tasks, scratch)
+                        })).unwrap_or_else(|_| Err(anyhow!("compact MoE read worker panicked")))
+                    };
                     loop {
                         let item = {
                             let (mu, cv) = &*q_cl;
@@ -615,54 +673,22 @@ impl DirectGgufPool {
                         let Some(item) = item else { break };
                         match item {
                             DirectWorkItem::Bulk { tasks, done } => {
-                                let res = exec_direct_tasks_aligned(&sh, &tasks, &mut scratch);
+                                let res = execute(&tasks);
                                 let _ = done.send(res);
                             }
                             DirectWorkItem::SlotProjGroup { entries } => {
                                 let tasks: Vec<DirectProjTask> = entries.iter().map(|(t, _, _)| *t).collect();
-                                let _ = exec_direct_tasks_aligned(&sh, &tasks, &mut scratch);
+                                let result = execute(&tasks);
                                 for (_, is_gate_up, comp) in entries {
-                                    if is_gate_up && comp.rem_gu.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                        let _ = comp.slot_states[comp.slot_id].compare_exchange(
-                                            SLOT_INFLIGHT,
-                                            SLOT_GATE_UP_READY,
-                                            Ordering::SeqCst,
-                                            Ordering::Relaxed,
-                                        );
-                                        let (nmu, ncv, nwait) = &*comp.notify;
-                                        if nwait.load(Ordering::SeqCst) > 0 {
-                                            if let Ok(mut ep) = nmu.lock() {
-                                                *ep = ep.wrapping_add(1);
-                                                ncv.notify_all();
-                                            }
-                                        }
-                                    }
-                                    if comp.rem_all.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                        if comp.res_mask_word_addr != 0 {
-                                            let atom = unsafe {
-                                                &*(comp.res_mask_word_addr as *const std::sync::atomic::AtomicU32)
-                                            };
-                                            atom.fetch_or(comp.res_mask_bit, Ordering::Release);
-                                        }
-                                        if comp.is_prefetch {
-                                            comp.inflight_prefetches.fetch_sub(1, Ordering::Release);
-                                        }
-                                        comp.slot_states[comp.slot_id].store(SLOT_ALL_READY, Ordering::SeqCst);
-                                        let (nmu, ncv, nwait) = &*comp.notify;
-                                        if nwait.load(Ordering::SeqCst) > 0 {
-                                            if let Ok(mut ep) = nmu.lock() {
-                                                *ep = ep.wrapping_add(1);
-                                                ncv.notify_all();
-                                            }
-                                        }
-                                    }
+                                    let _ = comp.send(result.as_ref().map(|_| is_gate_up).map_err(|e| anyhow!("compact MoE projection: {e:#}")));
                                 }
                             }
                         }
                     }
                 })?;
+            pool.workers.push(worker);
         }
-        Ok(Self { nw, q, notify })
+        Ok(pool)
     }
 
     fn enqueue_slot_entries(
@@ -782,7 +808,6 @@ impl DirectGgufPool {
                 }
             }
         }
-        let _ = &self.notify;
         if let Some(e) = first_err {
             return Err(e);
         }
@@ -875,21 +900,57 @@ struct ClassPool {
     slot_states: std::sync::Arc<Vec<std::sync::atomic::AtomicU8>>,
 }
 
-struct MtlPrefetchFlight {
-    class_idx: usize,
+/// Retire a live reader even when a later read, launch, or lookahead fails.
+pub(crate) struct StreamWork<'a> {
+    gpu: &'a Gpu,
+    ticket: Option<vk::GpuCmdTicket>,
+}
+
+impl<'a> StreamWork<'a> {
+    pub(crate) fn new(gpu: &'a Gpu, ticket: vk::GpuCmdTicket) -> Self {
+        Self { gpu, ticket: Some(ticket) }
+    }
+
+    pub(crate) fn wait(mut self) -> Result<f64> {
+        self.gpu.wait_cmd(self.ticket.take().unwrap())
+    }
+}
+
+impl Drop for StreamWork<'_> {
+    fn drop(&mut self) {
+        if let Some(tk) = self.ticket.take() { let _ = self.gpu.wait_cmd(tk); }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingSlot {
     slot_id: u32,
     phys_layer: usize,
     eid: u16,
+    reservation: u64,
+}
+
+struct PendingFill {
+    class_idx: usize,
+    slots: Vec<PendingSlot>,
     is_prefetch: bool,
-    ticket: GpuIoTicket,
+    fill: Fill,
+}
+
+pub struct LookaheadSnapshot {
+    il: usize,
+    eff_h: usize,
+    k_exp: usize,
+    la_ids: [u32; DEEP_LA_HORIZON * 32],
+    la_rw: [f32; DEEP_LA_HORIZON * 32],
 }
 
 pub struct ModelMoeStreamer {
     io: GpuExpertIo,
     direct_pool: Option<DirectGgufPool>,
-    state_notify: std::sync::Arc<StateNotify>,
-    inflight_prefetches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    mtl_flights: std::collections::VecDeque<MtlPrefetchFlight>,
+    pending: std::collections::VecDeque<PendingFill>,
+    failure: Option<String>,
+    demand_slots: usize,
     nvme: NvmeMetrics,
     pools: Vec<ClassPool>,
     layer_to_class: Vec<usize>,
@@ -902,7 +963,7 @@ pub struct ModelMoeStreamer {
     cache_bias: f32,
     i_stage_bufs: Vec<usize>,
     stage_cap_slots: usize,
-    stage_inflight: [Option<(usize, GpuIoTicket)>; 2],
+    stage_inflight: Option<MoeIoTicket>,
     full_layer_prefills: u64,
     profile: MoeProfile,
     profile_path: Option<PathBuf>,
@@ -925,6 +986,7 @@ impl ModelMoeStreamer {
         k_exp: usize,
         m_cap: usize,
         kv_reserve_bytes: u64,
+        #[cfg(target_os = "linux")] load_plan: Option<&linux::LoadPlan>,
     ) -> Result<Self> {
         ensure!(!sc.bundles().is_empty(), "Sidecar {} has no v2 MoE bundles", sc.path().display());
 
@@ -983,15 +1045,9 @@ impl ModelMoeStreamer {
         // staging buffers!), returning +300..848 MiB of wired RAM straight back into `SlotPool` while enabling
         // double-buffered hit/miss GPU || SSD overlap during large prefills!
         let stage_cap_slots = (((32u64 << 20) / max_bundle_stride) as usize)
-            .clamp(8, max_experts.max(1) as usize);
+            .clamp(8, max_experts.max(8) as usize);
         let micro_stage_bytes = (stage_cap_slots as u64) * max_bundle_stride;
         let n_stage = 2usize;
-        let mut i_stage_bufs = Vec::with_capacity(n_stage);
-        for _ in 0..n_stage {
-            let sb = gpu.alloc(micro_stage_bytes)?;
-            keep.push(sb);
-            i_stage_bufs.push(keep.len() - 1);
-        }
 
         // Determine per-class slot counts from explicit override (`LUNATIC_MOE_CACHE_SLOTS` / `LUNATIC_MOE_CACHE_MB`)
         // or dynamic working-set headroom.
@@ -1006,7 +1062,7 @@ impl ModelMoeStreamer {
 
         let stage_total = (n_stage as u64) * micro_stage_bytes;
         let pool_budget_bytes = if let Some(mb) = explicit_mb {
-            mb << 20
+            mb.checked_mul(1 << 20).context("MoE cache MiB overflow")?
         } else {
             avail_after_kv
                 .saturating_sub(stage_total)
@@ -1015,6 +1071,73 @@ impl ModelMoeStreamer {
         let total_routed_bytes: u64 = class_layer_bytes.iter().sum::<u64>().max(1);
         let min_step_slots = ((m_cap.max(1) * k_exp.max(1)) as u32).max(8);
 
+        #[cfg(target_os = "linux")]
+        let partition = if gpu.is_integrated() {
+            let budget = explicit_slots.map(plan::PoolBudget::SlotsPerClass)
+                .unwrap_or(plan::PoolBudget::Bytes(pool_budget_bytes));
+            let p = if let Some(load) = load_plan {
+                load.recheck(gpu, &layer_groups, k_exp as u32, m_cap.max(1) as u32)?
+            } else {
+                plan::plan_pools(&layer_groups, k_exp as u32, m_cap.max(1) as u32, budget, plan::PoolLimits::from_gpu(gpu))?
+            };
+            eprintln!("moe-stream: {} bytes in {} groups, 2 x {} stage bytes", p.pool_bytes, p.groups.len(), p.stage_bytes);
+            class_keys = p.groups.iter().map(|g| g.key).collect();
+            layer_to_class = p.layer_to_group;
+            Some((p.stage_slots, p.stage_bytes, p.groups.iter().map(|g| g.slots).collect::<Vec<_>>()))
+        } else { None };
+        #[cfg(not(target_os = "linux"))]
+        let partition: Option<(usize, u64, Vec<u32>)> = None;
+        let (stage_cap_slots, micro_stage_bytes, planned_slots) = partition.unwrap_or((stage_cap_slots, micro_stage_bytes, vec![]));
+        #[cfg(target_os = "linux")]
+        let (io, mut imported) = {
+            let direct = load_plan.is_some_and(|p| p.direct_candidate) && !any_direct_gguf;
+            let mut io = gpu.open_bundle_io(sc.file(), direct && !any_direct_gguf)?;
+            let mut buffers = std::collections::VecDeque::new();
+            if io.async_pool() && !any_direct_gguf {
+                let sizes = [micro_stage_bytes; 2].into_iter().chain(planned_slots.iter().zip(&class_keys)
+                    .map(|(&n, key)| n as u64 * key.bundle_stride));
+                for size in sizes {
+                    let alloc_res = if io.direct() {
+                        gpu.alloc_expert_storage(size)
+                    } else {
+                        gpu.alloc_mapped_expert(size)
+                    };
+                    match alloc_res {
+                        Ok(b) => buffers.push_back(b),
+                        Err(e) => {
+                            eprintln!("moe-stream: expert storage unavailable ({e:#}); using synchronous buffered reads");
+                            for b in buffers.drain(..) {
+                                gpu.allocated.fetch_sub(b.size, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if io.direct() {
+                                io = gpu.open_bundle_io(sc.file(), false)?;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            let direct_label = if gpu.props.vendor_id == 0x1002 {
+                "TTM bundle, four O_DIRECT readers"
+            } else {
+                "imported bundle, four O_DIRECT readers"
+            };
+            let buf_label = if !buffers.is_empty() && io.async_pool() {
+                "async buffered bundle, four readers"
+            } else {
+                "buffered bundle"
+            };
+            eprintln!("moe-stream: {}", if any_direct_gguf { "compact GGUF" } else if io.direct() && !buffers.is_empty() { direct_label } else { buf_label });
+            (io, buffers)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (io, mut imported) = (gpu.open_expert_io(sc.path())?, std::collections::VecDeque::<Buf>::new());
+        let mut alloc_expert = |size| imported.pop_front().map_or_else(|| gpu.alloc(size), Ok);
+        let mut i_stage_bufs = Vec::with_capacity(n_stage);
+        for _ in 0..n_stage {
+            keep.push(alloc_expert(micro_stage_bytes)?);
+            i_stage_bufs.push(keep.len() - 1);
+        }
         let mut pools = Vec::with_capacity(class_keys.len());
         for (ci, key) in class_keys.iter().enumerate() {
             let max_class_slots: u32 = layer_groups
@@ -1024,7 +1147,9 @@ impl ModelMoeStreamer {
                 .map(|(_, grp)| grp.n_experts)
                 .sum::<u32>()
                 .min(65_535);
-            let slots = if let Some(s) = explicit_slots {
+            let slots = if let Some(&s) = planned_slots.get(ci) {
+                s
+            } else if let Some(s) = explicit_slots {
                 s.max(k_exp as u32).min(max_class_slots)
             } else {
                 let share = ((pool_budget_bytes as u128) * (class_layer_bytes[ci] as u128)
@@ -1033,7 +1158,7 @@ impl ModelMoeStreamer {
                 raw.max(min_step_slots).min(max_class_slots)
             };
             let pool_bytes = (slots as u64) * key.bundle_stride;
-            let pbuf = gpu.alloc(pool_bytes)?;
+            let pbuf = alloc_expert(pool_bytes)?;
             keep.push(pbuf);
             let i_pool_buf = keep.len() - 1;
             let slot_states = std::sync::Arc::new(
@@ -1170,19 +1295,12 @@ impl ModelMoeStreamer {
         }
 
         // Open direct NVMe DMA handle & measure drive read bandwidth (< 30 ms).
-        let state_notify = std::sync::Arc::new((
-            std::sync::Mutex::new(0u64),
-            std::sync::Condvar::new(),
-            std::sync::atomic::AtomicUsize::new(0),
-        ));
-        let inflight_prefetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let direct_pool = if any_direct_gguf {
-            Some(DirectGgufPool::new(g, 8, std::sync::Arc::clone(&state_notify))?)
+            Some(DirectGgufPool::new(g, 8)?)
         } else {
             None
         };
         let probe_path = if any_direct_gguf { g.path.as_path() } else { sc.path() };
-        let io = gpu.open_expert_io(sc.path())?;
         let nvme = NvmeProbe::probe_file(probe_path, max_layer_bytes / (max_experts.max(1) as u64));
 
         // Load or initialize persistent `<model>.moe.prof` and LBA-sort prewarm all slot pools!
@@ -1209,9 +1327,9 @@ impl ModelMoeStreamer {
         let mut this = Self {
             io,
             direct_pool,
-            state_notify,
-            inflight_prefetches,
-            mtl_flights: std::collections::VecDeque::with_capacity(32),
+            pending: std::collections::VecDeque::with_capacity(32),
+            failure: None,
+            demand_slots: k_exp.saturating_mul(m_cap.max(1)).min(max_experts as usize),
             nvme,
             pools,
             layer_to_class,
@@ -1224,7 +1342,7 @@ impl ModelMoeStreamer {
             cache_bias,
             i_stage_bufs,
             stage_cap_slots,
-            stage_inflight: [None, None],
+            stage_inflight: None,
             full_layer_prefills: 0,
             profile,
             profile_path,
@@ -1232,7 +1350,10 @@ impl ModelMoeStreamer {
             pending_verify: vec![Vec::new(); n_layers],
             pending_verify_m: 0,
         };
-        this.prewarm_from_profile(keep)?;
+        if let Err(e) = this.prewarm_from_profile(keep) {
+            this.failure = Some(format!("MoE prewarm: {e:#}"));
+            return Err(e.context("MoE prewarm failed"));
+        }
         Ok(this)
     }
 
@@ -1327,8 +1448,11 @@ impl ModelMoeStreamer {
                         byte_len: o.byte_len,
                     })
                     .collect();
-                let ticket = self.io.submit_reads(&keep[i_pbuf], &vk_ops, false)?;
-                self.io.wait(ticket)?;
+                // The model is not yet published. Finish each window before reusing the pool.
+                for ops in vk_ops.chunks(64) {
+                    let ticket = unsafe { self.io.submit_reads(&keep[i_pbuf], ops, false) }?;
+                    self.io.wait(ticket)?;
+                }
             }
             for (slot_id, l, eid) in seeded {
                 self.pools[ci].slot_states[slot_id as usize]
@@ -1463,29 +1587,19 @@ impl ModelMoeStreamer {
                     self.pools[class_idx].slot_states[m.slot_id as usize].store(SLOT_ALL_READY, Ordering::Release);
                     continue;
                 }
-                if is_prefetch {
-                    self.inflight_prefetches.fetch_add(1, Ordering::AcqRel);
-                }
-                let (rm_addr, rm_bit) = self.res_mask_word_addr_and_bit(il, m.eid);
-                let comp = std::sync::Arc::new(SlotCompletion {
-                    slot_states: std::sync::Arc::clone(&self.pools[class_idx].slot_states),
-                    slot_id: m.slot_id as usize,
-                    rem_gu: std::sync::atomic::AtomicU8::new(n_gu),
-                    rem_all: std::sync::atomic::AtomicU8::new(n_all),
+                let (tx, rx) = std::sync::mpsc::channel();
+                let comp = std::sync::Arc::new(tx);
+                self.pending.push_back(PendingFill {
+                    class_idx,
+                    slots: vec![PendingSlot {
+                        slot_id: m.slot_id,
+                        phys_layer: il,
+                        eid: m.eid,
+                        reservation: self.pools[class_idx].pool.reservation(m.slot_id),
+                    }],
                     is_prefetch,
-                    inflight_prefetches: std::sync::Arc::clone(&self.inflight_prefetches),
-                    res_mask_word_addr: rm_addr,
-                    res_mask_bit: rm_bit,
-                    notify: std::sync::Arc::clone(&self.state_notify),
+                    fill: Fill::Compact { rx, gate: n_gu, remaining: n_all },
                 });
-                if n_gu == 0 {
-                    let _ = self.pools[class_idx].slot_states[m.slot_id as usize].compare_exchange(
-                        SLOT_INFLIGHT,
-                        SLOT_GATE_UP_READY,
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                    );
-                }
                 for proj_idx in 0..3 {
                     let raw_per = grp.pinned_params_lens[proj_idx] as usize;
                     if raw_per == 0 {
@@ -1517,196 +1631,10 @@ impl ModelMoeStreamer {
             return Ok(());
         }
 
-        for m in misses {
-            let tk = self.io.submit_reads(
-                dst_buf,
-                &[LbaIoOp {
-                    file_off: m.file_off,
-                    dst_off: (m.slot_id as u64) * stride,
-                    byte_len: stride as usize,
-                }],
-                urgent,
-            )?;
-            if tk.0 == 0 {
-                self.set_res_mask_bit(m.phys_layer as usize, m.eid, true);
-                self.pools[class_idx].slot_states[m.slot_id as usize].store(SLOT_ALL_READY, Ordering::Release);
-            } else {
-                if is_prefetch {
-                    self.inflight_prefetches.fetch_add(1, Ordering::AcqRel);
-                }
-                self.mtl_flights.push_back(MtlPrefetchFlight {
-                    class_idx,
-                    slot_id: m.slot_id,
-                    phys_layer: m.phys_layer as usize,
-                    eid: m.eid,
-                    is_prefetch,
-                    ticket: tk,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn poll_mtl_flights(&mut self, wait_match: Option<(usize, &[u32])>) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        if self.mtl_flights.is_empty() {
-            return Ok(());
-        }
-        let mut remaining = std::collections::VecDeque::with_capacity(self.mtl_flights.len());
-        while let Some(fl) = self.mtl_flights.pop_front() {
-            let must_wait = match wait_match {
-                Some((ci, slots)) => ci == fl.class_idx && slots.contains(&fl.slot_id),
-                None => false,
-            };
-            if must_wait || self.io.is_ready(fl.ticket) {
-                self.io.wait(fl.ticket)?;
-                self.set_res_mask_bit(fl.phys_layer, fl.eid, true);
-                if fl.is_prefetch {
-                    self.inflight_prefetches.fetch_sub(1, Ordering::Release);
-                }
-                self.pools[fl.class_idx].slot_states[fl.slot_id as usize]
-                    .store(SLOT_ALL_READY, Ordering::Release);
-            } else {
-                remaining.push_back(fl);
-            }
-        }
-        self.mtl_flights = remaining;
-        Ok(())
-    }
-
-    pub fn wait_slots_gate_up_ready(&mut self, class_idx: usize, pending_slots: &[u32]) -> Result<bool> {
-        use std::sync::atomic::Ordering;
-        if pending_slots.is_empty() {
-            return Ok(true);
-        }
-        if self.direct_pool.is_none() {
-            self.poll_mtl_flights(Some((class_idx, pending_slots)))?;
-            return Ok(true);
-        }
-        let states = &self.pools[class_idx].slot_states;
-        let check = || -> Option<bool> {
-            let mut all_full = true;
-            for &sid in pending_slots {
-                let st = states[sid as usize].load(Ordering::Acquire);
-                if st < SLOT_GATE_UP_READY {
-                    return None;
-                }
-                if st < SLOT_ALL_READY {
-                    all_full = false;
-                }
-            }
-            Some(all_full)
-        };
-        if let Some(full) = check() {
-            return Ok(full);
-        }
-        let (mu, cv, nwait) = &*self.state_notify;
-        let mut lk = mu.lock().unwrap();
-        nwait.fetch_add(1, Ordering::SeqCst);
-        let res = loop {
-            if let Some(full) = check() {
-                break full;
-            }
-            lk = cv.wait(lk).unwrap();
-        };
-        nwait.fetch_sub(1, Ordering::SeqCst);
-        Ok(res)
-    }
-
-    pub fn wait_slots_all_ready(&mut self, class_idx: usize, pending_slots: &[u32]) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        if pending_slots.is_empty() {
-            return Ok(());
-        }
-        if self.direct_pool.is_none() {
-            return self.poll_mtl_flights(Some((class_idx, pending_slots)));
-        }
-        let states = &self.pools[class_idx].slot_states;
-        let is_done = || {
-            pending_slots
-                .iter()
-                .all(|&sid| states[sid as usize].load(Ordering::Acquire) >= SLOT_ALL_READY)
-        };
-        if is_done() {
-            return Ok(());
-        }
-        let (mu, cv, nwait) = &*self.state_notify;
-        let mut lk = mu.lock().unwrap();
-        nwait.fetch_add(1, Ordering::SeqCst);
-        while !is_done() {
-            lk = cv.wait(lk).unwrap();
-        }
-        nwait.fetch_sub(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    pub fn wait_all_inflight(&mut self) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        while let Some(fl) = self.mtl_flights.pop_front() {
-            self.io.wait(fl.ticket)?;
-            self.set_res_mask_bit(fl.phys_layer, fl.eid, true);
-            if fl.is_prefetch {
-                self.inflight_prefetches.fetch_sub(1, Ordering::Release);
-            }
-            self.pools[fl.class_idx].slot_states[fl.slot_id as usize]
-                .store(SLOT_ALL_READY, Ordering::Release);
-        }
-        if self.direct_pool.is_some() {
-            let all_idle = || {
-                self.inflight_prefetches.load(Ordering::Acquire) == 0
-                    && self.pools.iter().all(|cp| {
-                        cp.slot_states.iter().all(|s| {
-                            let v = s.load(Ordering::Acquire);
-                            v == SLOT_EMPTY || v == SLOT_ALL_READY
-                        })
-                    })
-            };
-            if !all_idle() {
-                let (mu, cv, nwait) = &*self.state_notify;
-                let mut lk = mu.lock().unwrap();
-                nwait.fetch_add(1, Ordering::SeqCst);
-                while !all_idle() {
-                    lk = cv.wait(lk).unwrap();
-                }
-                nwait.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        Ok(())
-    }
-
-    fn submit_pool_misses_async(
-        &mut self,
-        keep: &[Buf],
-        class_idx: usize,
-        misses: &[moe_cache::SlotMiss],
-        high_prio: bool,
-    ) -> Result<MoeIoTicket> {
-        use std::sync::atomic::Ordering;
-        for m in misses {
-            if let Some(ev) = m.evicted {
-                self.set_res_mask_bit(ev.phys_layer as usize, ev.eid, false);
-            }
-        }
-        if misses.is_empty() {
-            return Ok(MoeIoTicket::Empty);
-        }
-        let stride = self.pools[class_idx].pool.bundle_stride();
-        let i_pbuf = self.pools[class_idx].i_pool_buf;
-        let tk = if let Some(ref dp) = self.direct_pool {
-            let mut tasks = Vec::with_capacity(misses.len() * 3);
-            for m in misses {
-                self.push_direct_tasks_for_slot(
-                    &keep[i_pbuf],
-                    m.phys_layer as usize,
-                    m.eid,
-                    m.slot_id,
-                    stride,
-                    &mut tasks,
-                );
-            }
-            MoeIoTicket::Direct(dp.submit_async(tasks)?)
-        } else {
-            let mut ops: Vec<LbaReadOp> = misses
+        // Urgent demand misses for a layer are always awaited together: coalesce contiguous
+        // (file_off, dst_off) spans and submit under a single queue lock & worker wakeup!
+        if !is_prefetch && misses.len() > 1 {
+            let mut lba_ops: Vec<LbaReadOp> = misses
                 .iter()
                 .map(|m| LbaReadOp {
                     file_off: m.file_off,
@@ -1714,8 +1642,8 @@ impl ModelMoeStreamer {
                     byte_len: stride as usize,
                 })
                 .collect();
-            coalesce_lba_ops(&mut ops);
-            let vk_ops: Vec<LbaIoOp> = ops
+            coalesce_lba_ops(&mut lba_ops);
+            let vk_ops: Vec<LbaIoOp> = lba_ops
                 .into_iter()
                 .map(|o| LbaIoOp {
                     file_off: o.file_off,
@@ -1723,16 +1651,151 @@ impl ModelMoeStreamer {
                     byte_len: o.byte_len,
                 })
                 .collect();
-            MoeIoTicket::Mtl(self.io.submit_reads(&keep[i_pbuf], &vk_ops, high_prio)?)
-        };
-        for m in misses {
-            self.pools[class_idx].slot_states[m.slot_id as usize].store(SLOT_ALL_READY, Ordering::Release);
-            self.set_res_mask_bit(m.phys_layer as usize, m.eid, true);
+            let tk = match unsafe { self.io.submit_reads(dst_buf, &vk_ops, urgent) } {
+                Ok(tk) => tk,
+                Err(e) => {
+                    self.failure = Some(format!("MoE read submission: {e:#}"));
+                    return self.wait_all_inflight();
+                }
+            };
+            if tk.0 == 0 {
+                for m in misses {
+                    self.set_res_mask_bit(m.phys_layer as usize, m.eid, true);
+                    self.pools[class_idx].slot_states[m.slot_id as usize].store(SLOT_ALL_READY, Ordering::Release);
+                }
+            } else {
+                let pslots = misses
+                    .iter()
+                    .map(|m| PendingSlot {
+                        slot_id: m.slot_id,
+                        phys_layer: m.phys_layer as usize,
+                        eid: m.eid,
+                        reservation: self.pools[class_idx].pool.reservation(m.slot_id),
+                    })
+                    .collect();
+                self.pending.push_back(PendingFill {
+                    class_idx,
+                    slots: pslots,
+                    is_prefetch: false,
+                    fill: Fill::Bundle(tk),
+                });
+            }
+            return Ok(());
         }
-        Ok(tk)
+
+        for m in misses {
+            // The reservation remains non-evictable until poll_fills retires its ticket.
+            let result = unsafe { self.io.submit_reads(
+                dst_buf,
+                &[LbaIoOp {
+                    file_off: m.file_off,
+                    dst_off: (m.slot_id as u64) * stride,
+                    byte_len: stride as usize,
+                }],
+                urgent,
+            ) };
+            let tk = match result {
+                Ok(tk) => tk,
+                Err(e) => {
+                    self.failure = Some(format!("MoE read submission: {e:#}"));
+                    return self.wait_all_inflight();
+                }
+            };
+            if tk.0 == 0 {
+                self.set_res_mask_bit(m.phys_layer as usize, m.eid, true);
+                self.pools[class_idx].slot_states[m.slot_id as usize].store(SLOT_ALL_READY, Ordering::Release);
+            } else {
+                self.pending.push_back(PendingFill {
+                    class_idx,
+                    slots: vec![PendingSlot {
+                        slot_id: m.slot_id,
+                        phys_layer: m.phys_layer as usize,
+                        eid: m.eid,
+                        reservation: self.pools[class_idx].pool.reservation(m.slot_id),
+                    }],
+                    is_prefetch,
+                    fill: Fill::Bundle(tk),
+                });
+            }
+        }
+        Ok(())
     }
 
-    pub fn wait_io_ticket(&self, tk: MoeIoTicket) -> Result<()> {
+    // Only this thread publishes residency, at a router boundary. Workers never touch the mask.
+    fn poll_fills(&mut self, wait: Option<(usize, &[u32])>, gate_only: bool, drain: bool) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        let mut all_ready = true;
+        let mut left = self.pending.len();
+        while left > 0 {
+            left -= 1;
+            let mut fl = self.pending.pop_front().unwrap();
+            let selected = wait.is_some_and(|(ci, slots)| {
+                ci == fl.class_idx && fl.slots.iter().any(|ps| slots.contains(&ps.slot_id))
+            });
+            let blocking = drain || selected || self.failure.is_some();
+            let result = match &mut fl.fill {
+                Fill::Bundle(tk) if blocking || self.io.is_ready(*tk) => self.io.wait(*tk).map(|_| SLOT_ALL_READY),
+                Fill::Bundle(_) => Ok(SLOT_INFLIGHT),
+                Fill::Compact { rx, gate, remaining } => poll_compact(rx, gate, remaining, blocking, gate_only && self.failure.is_none()),
+            };
+            let result = result.and_then(|s| {
+                let pool = &self.pools[fl.class_idx].pool;
+                for ps in &fl.slots {
+                    ensure!(
+                        pool.reservation(ps.slot_id) == ps.reservation
+                            && pool.lookup_only(ps.phys_layer as u32, ps.eid) == Some(ps.slot_id),
+                        "stale expert completion"
+                    );
+                }
+                Ok(s)
+            });
+            match result {
+                Ok(SLOT_ALL_READY) => {
+                    for ps in &fl.slots {
+                        self.pools[fl.class_idx].slot_states[ps.slot_id as usize]
+                            .store(SLOT_ALL_READY, Ordering::Release);
+                        self.set_res_mask_bit(ps.phys_layer, ps.eid, true);
+                    }
+                }
+                Ok(s) => {
+                    for ps in &fl.slots {
+                        self.pools[fl.class_idx].slot_states[ps.slot_id as usize]
+                            .store(s, Ordering::Release);
+                    }
+                    if selected { all_ready = false; }
+                    self.pending.push_back(fl);
+                }
+                Err(e) => {
+                    if self.failure.is_none() {
+                        let first = fl.slots.first().copied().unwrap_or(PendingSlot {
+                            slot_id: 0, phys_layer: 0, eid: 0, reservation: 0,
+                        });
+                        self.failure = Some(format!(
+                            "MoE layer {} expert {}: {e:#}; reload required",
+                            first.phys_layer, first.eid
+                        ));
+                        left = self.pending.len();
+                    }
+                }
+            }
+        }
+        if let Some(e) = &self.failure { anyhow::bail!("{e}"); }
+        Ok(all_ready)
+    }
+
+    pub fn wait_slots_gate_up_ready(&mut self, class_idx: usize, pending_slots: &[u32]) -> Result<bool> {
+        self.poll_fills(Some((class_idx, pending_slots)), true, false)
+    }
+
+    pub fn wait_slots_all_ready(&mut self, class_idx: usize, pending_slots: &[u32]) -> Result<()> {
+        self.poll_fills(Some((class_idx, pending_slots)), false, false).map(|_| ())
+    }
+
+    pub fn wait_all_inflight(&mut self) -> Result<()> {
+        self.poll_fills(None, false, true).map(|_| ())
+    }
+
+    fn wait_io_ticket(&mut self, tk: MoeIoTicket) -> Result<()> {
         match tk {
             MoeIoTicket::Empty => Ok(()),
             MoeIoTicket::Mtl(t) => self.io.wait(t),
@@ -1747,8 +1810,13 @@ impl ModelMoeStreamer {
     }
 
     fn execute_pool_misses(&mut self, keep: &[Buf], class_idx: usize, misses: &[moe_cache::SlotMiss], high_prio: bool) -> Result<()> {
-        let tk = self.submit_pool_misses_async(keep, class_idx, misses, high_prio)?;
-        self.wait_io_ticket(tk)
+        self.enqueue_slot_misses_pipelined(keep, class_idx, misses, high_prio, false)?;
+        self.wait_all_inflight()
+    }
+
+    fn stage_read_error(&mut self, e: anyhow::Error) -> anyhow::Error {
+        let message = self.failure.get_or_insert_with(|| format!("MoE stage read: {e:#}; reload required"));
+        anyhow!("{message}")
     }
 
     fn submit_stage_chunk_async(
@@ -1772,7 +1840,7 @@ impl ModelMoeStreamer {
             for (slot_idx, &eid) in eids.iter().enumerate() {
                 self.push_direct_tasks_for_slot(dst_buf, il, eid, slot_idx as u32, stride, &mut tasks);
             }
-            return Ok(MoeIoTicket::Direct(dp.submit_async(tasks)?));
+            return dp.submit_async(tasks).map(MoeIoTicket::Direct).map_err(|e| self.stage_read_error(e));
         }
         let mut ops: Vec<LbaReadOp> = eids
             .iter()
@@ -1795,8 +1863,9 @@ impl ModelMoeStreamer {
                 byte_len: o.byte_len,
             })
             .collect();
-        let tk = self.io.submit_reads(dst_buf, &vk_ops, false)?;
-        Ok(MoeIoTicket::Mtl(tk))
+        // Each stage is exclusive until the streamer drains its I/O and GPU reader.
+        unsafe { self.io.submit_reads(dst_buf, &vk_ops, false) }
+            .map(MoeIoTicket::Mtl).map_err(|e| self.stage_read_error(e))
     }
 
     pub fn prepare_decode_m1_pipelined(
@@ -1809,7 +1878,7 @@ impl ModelMoeStreamer {
         k_exp: usize,
     ) -> Result<DecodeM1Plan> {
         use std::sync::atomic::Ordering;
-        self.poll_mtl_flights(None)?;
+        self.poll_fills(None, false, false)?;
         if il == 0 {
             self.prev_decode_eids = None;
         }
@@ -1902,9 +1971,15 @@ impl ModelMoeStreamer {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn enqueue_deep_lookahead(
-        &mut self,
+    fn lookahead_max_inflight(&self) -> usize {
+        let qd_cap = if self.nvme.bw_rand_qd8_gbps >= 4.0 { 6usize } else { 4usize };
+        if self.model_residency_ratio() < 0.45 { 3usize } else { qd_cap }
+    }
+
+    /// Snapshot lookahead router outputs before launching `bridges[il + 1]` so CPU lookahead
+    /// resolution and I/O queueing overlap with the GPU executing `bridges[il + 1]`.
+    pub fn snapshot_lookahead(
+        &self,
         gpu: &Gpu,
         keep: &[Buf],
         il: usize,
@@ -1912,31 +1987,53 @@ impl ModelMoeStreamer {
         i_la_ids: usize,
         i_la_rw: usize,
         k_exp: usize,
-        _active_pin_gen: u64,
-    ) -> Result<()> {
-        use std::sync::atomic::Ordering;
+    ) -> Result<Option<LookaheadSnapshot>> {
         if h_la == 0 || il + 1 >= self.layer_groups.len() {
-            return Ok(());
+            return Ok(None);
         }
-        let qd_cap = if self.nvme.bw_rand_qd8_gbps >= 4.0 { 6usize } else { 4usize };
-        let max_inflight = if self.model_residency_ratio() < 0.45 { 3usize } else { qd_cap };
-        let mut cur_inflight = self.inflight_prefetches.load(Ordering::Relaxed);
+        let max_inflight = self.lookahead_max_inflight();
+        let cur_inflight: usize = self
+            .pending
+            .iter()
+            .filter(|f| f.is_prefetch)
+            .map(|f| f.slots.len())
+            .sum();
         if cur_inflight >= max_inflight {
-            return Ok(());
+            return Ok(None);
         }
-
         let eff_h = h_la.min(self.layer_groups.len() - 1 - il).min(DEEP_LA_HORIZON);
         let tot = eff_h * k_exp;
         let mut la_ids = [0u32; DEEP_LA_HORIZON * 32];
         let mut la_rw = [0.0f32; DEEP_LA_HORIZON * 32];
         gpu.read_buf_at(&keep[i_la_ids], 0, bytemuck::cast_slice_mut(&mut la_ids[..tot]))?;
         gpu.read_buf_at(&keep[i_la_rw], 0, bytemuck::cast_slice_mut(&mut la_rw[..tot]))?;
+        Ok(Some(LookaheadSnapshot {
+            il,
+            eff_h,
+            k_exp,
+            la_ids,
+            la_rw,
+        }))
+    }
 
-        for step in 1..=eff_h {
+    pub fn enqueue_lookahead_snapshot(&mut self, keep: &[Buf], snap: &LookaheadSnapshot) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let max_inflight = self.lookahead_max_inflight();
+        let mut cur_inflight: usize = self
+            .pending
+            .iter()
+            .filter(|f| f.is_prefetch)
+            .map(|f| f.slots.len())
+            .sum();
+        if cur_inflight >= max_inflight {
+            return Ok(());
+        }
+        let k_exp = snap.k_exp;
+        for step in 1..=snap.eff_h {
             if cur_inflight >= max_inflight {
                 break;
             }
-            let target_il = il + step;
+            let target_il = snap.il + step;
             let miss_ema = self.layer_miss_ema[target_il];
             let (top_check, min_rw, step_cap) = match step {
                 1 => (k_exp.min(4), 0.055f32, 2usize),
@@ -1951,14 +2048,24 @@ impl ModelMoeStreamer {
             let grp = &self.layer_groups[target_il];
             let ne = grp.n_experts;
             let ci = self.layer_to_class[target_il];
-            let budget_here = step_cap.min(max_inflight - cur_inflight);
+            let pending: usize = self
+                .pending
+                .iter()
+                .filter(|f| f.class_idx == ci && f.is_prefetch)
+                .map(|f| f.slots.len())
+                .sum();
+            let spare = (self.pools[ci].pool.total_slots() as usize).saturating_sub(self.demand_slots + pending);
+            let budget_here = step_cap.min(max_inflight - cur_inflight).min(spare);
+            if budget_here == 0 {
+                continue;
+            }
             let mut cand: Vec<(u16, f32)> = Vec::with_capacity(budget_here);
             for j in 0..top_check {
-                let rw = la_rw[row_off + j];
+                let rw = snap.la_rw[row_off + j];
                 if rw < min_rw {
                     continue;
                 }
-                let eid = (la_ids[row_off + j].min(ne - 1)) as u16;
+                let eid = (snap.la_ids[row_off + j].min(ne - 1)) as u16;
                 if self.pools[ci].pool.lookup_only(target_il as u32, eid).is_none()
                     && !cand.iter().any(|&(e, _)| e == eid)
                 {
@@ -1976,13 +2083,8 @@ impl ModelMoeStreamer {
             let stride = grp.bundle_stride;
             let disk_order = &grp.disk_order;
             let states_guard = std::sync::Arc::clone(&self.pools[ci].slot_states);
-            let same_class_ahead = ((il + 1)..=target_il)
-                .filter(|&l| self.layer_to_class[l] == ci)
-                .count() as u64;
-            let future_pin = self.pools[ci]
-                .pool
-                .current_generation()
-                .saturating_add(same_class_ahead);
+            // The writer guard protects an unfinished prediction; never pin it past the next demand.
+            let future_pin = self.pools[ci].pool.current_generation();
             let Ok(resolved) = self.pools[ci].pool.resolve_layer_guarded(
                 target_il as u32,
                 &cand,
@@ -2002,6 +2104,24 @@ impl ModelMoeStreamer {
                 self.enqueue_slot_misses_pipelined(keep, ci, &resolved.misses, false, true)?;
                 cur_inflight += added;
             }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_deep_lookahead(
+        &mut self,
+        gpu: &Gpu,
+        keep: &[Buf],
+        il: usize,
+        h_la: usize,
+        i_la_ids: usize,
+        i_la_rw: usize,
+        k_exp: usize,
+        _active_pin_gen: u64,
+    ) -> Result<()> {
+        if let Some(snap) = self.snapshot_lookahead(gpu, keep, il, h_la, i_la_ids, i_la_rw, k_exp)? {
+            self.enqueue_lookahead_snapshot(keep, &snap)?;
         }
         Ok(())
     }
@@ -2092,7 +2212,7 @@ impl ModelMoeStreamer {
         k_exp: usize,
     ) -> Result<DecodeM1Plan> {
         use std::sync::atomic::Ordering;
-        self.poll_mtl_flights(None)?;
+        self.poll_fills(None, false, false)?;
         if il == 0 {
             self.pending_verify_m = m;
             for v in &mut self.pending_verify {
@@ -2314,8 +2434,7 @@ impl ModelMoeStreamer {
     where
         F: FnMut(&Gpu, PrefillMoeSource, u32) -> Result<vk::GpuCmdTicket>,
     {
-        self.wait_all_inflight()?;
-        self.drain_stage_inflight();
+        self.wait_all_inflight().and(self.drain_stage_inflight())?;
 
         let mut hdr = [0u32; 1];
         gpu.read_buf_at(ttab_buf, 0, bytemuck::cast_slice_mut(&mut hdr))?;
@@ -2411,7 +2530,7 @@ impl ModelMoeStreamer {
                 false,
                 |e| file_off + (disk_order[e as usize] as u64) * stride,
             )?;
-            let miss_io = self.submit_pool_misses_async(keep, ci, &resolved.misses, true)?;
+            self.enqueue_slot_misses_pipelined(keep, ci, &resolved.misses, true, false)?;
             let mut eid_to_slot = vec![0u32; ne as usize];
             for (idx, &e) in uniq_eids.iter().enumerate() {
                 eid_to_slot[e as usize] = resolved.slot_ids[idx];
@@ -2448,7 +2567,7 @@ impl ModelMoeStreamer {
             if let Some(tk) = hit_tk {
                 secs += gpu.wait_cmd(tk)?;
             }
-            self.wait_io_ticket(miss_io)?;
+            self.wait_all_inflight()?;
             if n_m > 0 {
                 miss_ttab[0] = n_m;
                 gpu.write_buf_at(ttab_buf, 0, bytemuck::cast_slice(&miss_ttab))?;
@@ -2462,7 +2581,7 @@ impl ModelMoeStreamer {
         // 1. Build `hit_ttab` for all resident experts and launch immediately on GPU (`t = 0.00 ms`)!
         self.full_layer_prefills += 1;
         let mut total_secs = 0.0f64;
-        let mut prev_gpu_tk: Option<vk::GpuCmdTicket> = None;
+        let mut previous = None;
 
         if !force_stage {
             let mut hit_ttab = Vec::with_capacity(words);
@@ -2482,7 +2601,7 @@ impl ModelMoeStreamer {
             if n_hit_tiles > 0 {
                 hit_ttab[0] = n_hit_tiles;
                 gpu.write_buf_at(ttab_buf, 0, bytemuck::cast_slice(&hit_ttab))?;
-                prev_gpu_tk = Some(launch_moe_mm_async(gpu, PrefillMoeSource::SlotPool, n_hit_tiles)?);
+                previous = Some(StreamWork::new(gpu, launch_moe_mm_async(gpu, PrefillMoeSource::SlotPool, n_hit_tiles)?));
             }
         } else {
             // Forced staging test path: stream all `uniq_eids` through `ping`/`pong` micro-stages.
@@ -2490,10 +2609,7 @@ impl ModelMoeStreamer {
         }
 
         if miss_eids.is_empty() {
-            if let Some(tk) = prev_gpu_tk {
-                total_secs += gpu.wait_cmd(tk)?;
-            }
-            return Ok(total_secs);
+            return previous.map_or(Ok(0.0), StreamWork::wait);
         }
 
         // Sort missing experts monotonically by disk LBA and stream in double-buffered `ping`/`pong` chunks!
@@ -2510,20 +2626,11 @@ impl ModelMoeStreamer {
         let chunks: Vec<&[u16]> = miss_eids.chunks(cap).collect();
 
         // Kick off Chunk 0 SSD read into `stage_buf[0]` (`ping`) IMMEDIATELY while GPU runs `hit_ttab`!
-        let mut cur_io = Some(self.submit_stage_chunk_async(keep, il, 0, chunks[0])?);
+        self.stage_inflight = Some(self.submit_stage_chunk_async(keep, il, 0, chunks[0])?);
 
         for (ci_chunk, &ch_eids) in chunks.iter().enumerate() {
             let stage_slot = ci_chunk % self.i_stage_bufs.len();
-            if let Some(io_tk) = cur_io.take() {
-                self.wait_io_ticket(io_tk)?;
-            }
-            // Immediately start streaming Chunk `ci_chunk + 1` into the alternate `pong` buffer
-            // BEFORE waiting on GPU or launching Chunk `ci_chunk` so SSD never idles!
-            if ci_chunk + 1 < chunks.len() {
-                let next_slot = (ci_chunk + 1) % self.i_stage_bufs.len();
-                cur_io = Some(self.submit_stage_chunk_async(keep, il, next_slot, chunks[ci_chunk + 1])?);
-            }
-
+            self.drain_stage_inflight()?;
             // Build `chunk_ttab` while previous GPU `MoeMm` finishes!
             let mut eid_to_stage = vec![u32::MAX; self.layer_groups[il].n_experts as usize];
             for (local_slot, &eid) in ch_eids.iter().enumerate() {
@@ -2545,33 +2652,40 @@ impl ModelMoeStreamer {
                 }
             }
 
-            if let Some(tk) = prev_gpu_tk.take() {
-                total_secs += gpu.wait_cmd(tk)?;
-            }
+            // The previous reader owns both the shared tile table and the next refill destination.
+            if let Some(work) = previous.take() { total_secs += work.wait()?; }
             if n_ch_tiles > 0 {
                 chunk_ttab[0] = n_ch_tiles;
                 gpu.write_buf_at(ttab_buf, 0, bytemuck::cast_slice(&chunk_ttab))?;
-                prev_gpu_tk = Some(launch_moe_mm_async(gpu, PrefillMoeSource::Stage(stage_slot), n_ch_tiles)?);
+                let tk = launch_moe_mm_async(gpu, PrefillMoeSource::Stage(stage_slot), n_ch_tiles)?;
+                previous = Some(StreamWork::new(gpu, tk));
+            }
+            if let Some(next) = chunks.get(ci_chunk + 1) {
+                self.stage_inflight = Some(self.submit_stage_chunk_async(keep, il, stage_slot ^ 1, next)?);
             }
         }
 
-        if let Some(tk) = prev_gpu_tk {
-            total_secs += gpu.wait_cmd(tk)?;
-        }
+        if let Some(work) = previous { total_secs += work.wait()?; }
         Ok(total_secs)
     }
 
-    pub fn drain_stage_inflight(&mut self) {
-        for slot in &mut self.stage_inflight {
-            if let Some((_, tk)) = slot.take() {
-                let _ = self.io.wait(tk);
-            }
+    pub fn drain_stage_inflight(&mut self) -> Result<()> {
+        if let Some(tk) = self.stage_inflight.take() {
+            self.wait_io_ticket(tk).map_err(|e| self.stage_read_error(e))?;
         }
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        let result = self.wait_all_inflight().and(self.drain_stage_inflight());
+        #[cfg(target_os = "linux")]
+        let result = result.and(self.io.shutdown());
+        self.direct_pool.take(); // joins workers before dropping the slot and stage buffers
+        result
     }
 
     pub fn flush_profile(&mut self) -> Result<bool> {
-        let _ = self.wait_all_inflight();
-        self.drain_stage_inflight();
+        self.wait_all_inflight().and(self.drain_stage_inflight())?;
         match self.profile_path.as_deref() {
             Some(p) => self.profile.save_sync(p).map_err(|e| anyhow!("{e:#}")),
             None => Ok(false),
@@ -2581,6 +2695,8 @@ impl ModelMoeStreamer {
 
 impl Drop for ModelMoeStreamer {
     fn drop(&mut self) {
-        let _ = self.flush_profile();
+        if self.shutdown().is_ok() {
+            let _ = self.flush_profile();
+        }
     }
 }

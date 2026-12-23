@@ -59,7 +59,8 @@ impl NvmeProbe {
             let mut sfs: libc::statfs = std::mem::zeroed();
             if libc::fstatfs(file.as_raw_fd(), &mut sfs) == 0 {
                 let ft = sfs.f_type as u64;
-                if ft == 0x2011_BAB0 || ft == 0x4d44 {
+                // exFAT, FAT, NFS, SMB2, FUSE
+                if matches!(ft, 0x2011_BAB0 | 0x4d44 | 0x6969 | 0xFE53_4D42 | 0x6573_5546) {
                     is_slow_fs = true;
                 }
             }
@@ -69,10 +70,11 @@ impl NvmeProbe {
         let seq_chunk = (2usize << 20).min((file_len / 2) as usize).max(16_384);
         let mut buf = vec![0u8; seq_chunk];
 
-        // 1. Sequential read probe (up to 2 chunks or 12 ms)
+        // 1. Sequential read probe (start in the uncached middle of the file rather than offset 0,
+        // where `Sidecar::open` just `MADV_WILLNEED`-ed the pinned trunk into Linux page cache).
         let t_seq = Instant::now();
         let mut seq_bytes = 0usize;
-        let mut off = 0u64;
+        let mut off = ((file_len / 2) & !16_383u64).min(file_len.saturating_sub((seq_chunk * 2) as u64));
         for _ in 0..2 {
             if off + seq_chunk as u64 > file_len || probe_start.elapsed().as_millis() >= 12 {
                 break;

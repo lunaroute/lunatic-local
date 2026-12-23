@@ -41,7 +41,7 @@ impl BundleProjKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpertBundleGroup {
     pub layer_idx: u32,
     pub n_experts: u32,
@@ -70,7 +70,7 @@ pub struct ExpertBundleGroup {
     pub disk_order: Vec<u16>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub canonical: Canonical,

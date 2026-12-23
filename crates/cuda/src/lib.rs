@@ -32,6 +32,8 @@ pub mod nemochonk_runner;
 #[cfg(feature = "cuda")]
 pub mod nemochonk_weights;
 #[cfg(feature = "cuda")]
+pub mod nemotron3_diar;
+#[cfg(feature = "cuda")]
 pub mod nemotron_asr;
 #[cfg(feature = "cuda")]
 pub mod nemotron_decision;
@@ -88,6 +90,8 @@ pub use glimmer_q4k::{GlimmerCudaConfig, GlimmerQ4kCuda};
 pub use hunyuan::{HunyuanCuda, HyCudaConfig};
 #[cfg(feature = "cuda")]
 pub use nemochonk_runner::NemoChonkCuda;
+#[cfg(feature = "cuda")]
+pub use nemotron3_diar::Nemotron3DiarCuda;
 #[cfg(feature = "cuda")]
 pub use nemotron_asr::NemotronAsrCuda;
 #[cfg(feature = "cuda")]

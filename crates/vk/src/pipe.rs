@@ -16,7 +16,9 @@ pub enum Item<'a> {
 }
 
 /// Pre-recorded reusable Vulkan command buffer (zero per-token recording overhead).
-pub struct RecordedCmd {
+pub struct RecordedCmd(Arc<Command>);
+
+struct Command {
     cmd: vk::CommandBuffer,
     pool: vk::CommandPool,
     device: ash::Device,
@@ -24,7 +26,27 @@ pub struct RecordedCmd {
 
 pub struct RecordedChain(Vec<RecordedCmd>);
 
-impl Drop for RecordedCmd {
+#[derive(Default)]
+pub(crate) struct StreamFences {
+    next: u64,
+    slots: Vec<StreamSlot>,
+}
+
+struct StreamSlot {
+    fence: vk::Fence,
+    boundary: RecordedCmd,
+    pending: Option<(u64, Instant, Arc<Command>)>,
+}
+
+impl StreamFences {
+    pub(crate) fn clear(&mut self) {
+        for slot in self.slots.drain(..) {
+            unsafe { slot.boundary.0.device.destroy_fence(slot.fence, None); }
+        }
+    }
+}
+
+impl Drop for Command {
     fn drop(&mut self) {
         unsafe {
             self.device.free_command_buffers(self.pool, &[self.cmd]);
@@ -40,6 +62,7 @@ pub struct Buf {
     pub ptr: *mut u8,
     pub host_visible: bool,
     pub owns_memory: bool,
+    pub(crate) import: Option<Arc<crate::device::HostImport>>,
     pub(crate) device: ash::Device,
 }
 
@@ -59,6 +82,10 @@ impl Drop for Buf {
 }
 
 impl Buf {
+    pub fn is_imported_expert(&self) -> bool {
+        self.import.as_ref().is_some_and(|owner| owner.owned())
+    }
+
     pub fn raw_handle(&self) -> u64 {
         vk::Handle::as_raw(self.buffer)
     }
@@ -121,6 +148,7 @@ impl Gpu {
                 ptr,
                 host_visible,
                 owns_memory: true,
+                import: None,
                 device: self.device.clone(),
             })
         }
@@ -145,11 +173,12 @@ impl Gpu {
             ptr,
             host_visible: parent.host_visible,
             owns_memory: false,
+            import: parent.import.clone(),
             device: parent.device.clone(),
         })
     }
 
-    unsafe fn alloc_raw(&self, size: u64, readback: bool) -> Result<(vk::Buffer, vk::DeviceMemory, bool)> {
+    pub(crate) unsafe fn alloc_raw(&self, size: u64, readback: bool) -> Result<(vk::Buffer, vk::DeviceMemory, bool)> {
         let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
@@ -268,6 +297,85 @@ impl Gpu {
         unsafe { std::ptr::copy_nonoverlapping(buf.ptr.add(off as usize), out.as_mut_ptr(), out.len()) };
         Ok(())
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn stream_wait_error_retires_before_return() -> Result<()> {
+    let Ok(gpu) = Gpu::new() else { return Ok(()) };
+    let buf = gpu.alloc_readback(4096)?;
+    let rec = gpu.record_items(&[Item::Fill(&buf, 0, 4096, 123, false)])?;
+    // SAFETY: buf and rec outlive both waits.
+    let ticket = unsafe { gpu.submit_recorded_async(&rec)? };
+    let err = gpu.wait_cmd_with(ticket, |_| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)).unwrap_err();
+    assert_eq!(err.downcast_ref::<vk::Result>(), Some(&vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    assert!(gpu.wait_cmd(ticket).is_err());
+    let mut got = [0u32; 1024];
+    gpu.read_buf(&buf, bytemuck::cast_slice_mut(&mut got))?;
+    assert!(got.iter().all(|&v| v == 123));
+    gpu.wait_cmd(unsafe { gpu.submit_recorded_async(&rec)? })?;
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires direct-capable local TMPDIR and Vulkan UMA"]
+fn stream_delayed_consumer() -> Result<()> {
+    use crate::LbaIoOp;
+    let gpu = Gpu::new()?;
+    let path = std::env::temp_dir().join(format!("moe-overlap-{}", std::process::id()));
+    let file = std::fs::File::create_new(&path)?;
+    std::fs::remove_file(path)?;
+    std::os::unix::fs::FileExt::write_all_at(&file, &[7; 16384], 0)?;
+    file.sync_all()?;
+    let io = gpu.open_bundle_io(&file, true)?;
+    let a = gpu.alloc_imported_expert(16384)?;
+    let b = gpu.alloc_imported_expert(16384)?;
+    let op = [LbaIoOp { file_off: 0, dst_off: 0, byte_len: 16384 }];
+    let mut trace = Vec::new();
+    unsafe {
+        let gate = gpu.device.create_event(&vk::EventCreateInfo::default(), None)?;
+        let delay = gpu.begin_recording()?;
+        gpu.device.cmd_wait_events(delay.0.cmd, &[gate], vk::PipelineStageFlags::HOST,
+            vk::PipelineStageFlags::COMPUTE_SHADER, &[], &[], &[]);
+        gpu.device.end_command_buffer(delay.0.cmd)?;
+        let out = gpu.alloc_readback(16384)?;
+        let pipe = crate::consume_pipe(&gpu, &out, &a, &out)?;
+        gpu.write_buf(&a, &[9; 16384])?;
+        let cmd = gpu.record_items(&[Item::Dispatch(&pipe, &crate::flag_push(5, 0, 4096), 1)])?;
+        let hold = gpu.submit_recorded_async(&delay)?;
+        let consumer = gpu.submit_recorded_async(&cmd);
+        let overlap = (|| -> Result<_> {
+            anyhow::ensure!(consumer.is_ok(), "consumer not submitted");
+            trace.push("start_read_B");
+            let ticket = io.submit_reads(&b, &op, true)?;
+            io.wait(ticket)?;
+            trace.push("finish_read_B");
+            let streams = gpu.streams.lock().unwrap();
+            let done = gpu.device.get_fence_status(streams.slots[1].fence)?;
+            Ok((ticket, done))
+        })();
+        gpu.device.set_event(gate)?;
+        let held = gpu.wait_cmd(hold);
+        let consumed = consumer.and_then(|tk| gpu.wait_cmd(tk));
+        gpu.device.destroy_event(gate, None);
+        held?;
+        consumed?;
+        let (ticket, done) = overlap?;
+        trace.push("finish_gpu_A");
+        assert_ne!(ticket.0, 0);
+        assert!(!done, "GPU consumer was not delayed");
+        trace.push("start_refill_A");
+        io.wait(io.submit_reads(&a, &op, true)?)?;
+        let mut got = [0; 16384];
+        gpu.read_buf(&out, &mut got)?;
+        assert!(got.iter().all(|&x| x == 9));
+        gpu.read_buf(&a, &mut got)?;
+        assert!(got.iter().all(|&x| x == 7));
+    }
+    eprintln!("{trace:?}");
+    assert_eq!(trace, ["start_read_B", "finish_read_B", "finish_gpu_A", "start_refill_A"]);
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -595,7 +703,7 @@ impl Gpu {
             // Keep the submission window bounded even at very long contexts.
             for window in chain.0.chunks(4) {
                 for rec in window {
-                    let cmds = [rec.cmd];
+                    let cmds = [rec.0.cmd];
                     let submit = vk::SubmitInfo::default().command_buffers(&cmds);
                     if let Err(e) = self.device.queue_submit(self.queue, &[submit], vk::Fence::null()) {
                         // Earlier batches may still reference the graph's buffers.
@@ -609,14 +717,23 @@ impl Gpu {
         Ok(start.elapsed().as_secs_f64())
     }
 
-    fn record_batch(&self, items: &[Item], continuation: bool) -> Result<RecordedCmd> {
+    fn begin_recording(&self) -> Result<RecordedCmd> {
         unsafe {
             let alloc_info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.cmd_pool)
                 .level(vk::CommandBufferLevel::PRIMARY)
                 .command_buffer_count(1);
             let cmd = self.device.allocate_command_buffers(&alloc_info)?[0];
+            let rec = RecordedCmd(Arc::new(Command { cmd, pool: self.cmd_pool, device: self.device.clone() }));
             self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            Ok(rec)
+        }
+    }
+
+    fn record_batch(&self, items: &[Item], continuation: bool) -> Result<RecordedCmd> {
+        unsafe {
+            let rec = self.begin_recording()?;
+            let cmd = rec.0.cmd;
             let mut cur_pipe = vk::Pipeline::null();
             if continuation {
                 let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
@@ -730,14 +847,15 @@ impl Gpu {
                 }
             }
             self.device.end_command_buffer(cmd)?;
-            Ok(RecordedCmd { cmd, pool: self.cmd_pool, device: self.device.clone() })
+            Ok(rec)
         }
     }
 
     /// Submit a pre-recorded command buffer and wait for completion (returns GPU seconds).
     pub fn submit_recorded(&self, rec: &RecordedCmd) -> Result<f64> {
         unsafe {
-            let cmds = [rec.cmd];
+            anyhow::ensure!(Arc::strong_count(&rec.0) == 1, "command still pending");
+            let cmds = [rec.0.cmd];
             let submit = vk::SubmitInfo::default().command_buffers(&cmds);
             let start = std::time::Instant::now();
             self.device.queue_submit(self.queue, &[submit], vk::Fence::null())?;
@@ -746,18 +864,106 @@ impl Gpu {
         }
     }
 
-    pub fn submit_recorded_async(&self, rec: &RecordedCmd) -> Result<crate::GpuCmdTicket> {
-        let _ = self.submit_recorded(rec)?;
-        Ok(crate::GpuCmdTicket(0))
+    fn stream_slot(&self) -> Result<StreamSlot> {
+        // Append a reusable visibility barrier without changing resident graph recordings.
+        let boundary = self.begin_recording()?;
+        let cmd = boundary.0.cmd;
+        let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+        let writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+        let barrier = vk::MemoryBarrier::default().src_access_mask(writes).dst_access_mask(
+            writes | vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::HOST_READ);
+        unsafe {
+            self.device.cmd_pipeline_barrier(cmd, stages, stages | vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+            self.device.end_command_buffer(cmd)?;
+            let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            Ok(StreamSlot { fence, boundary, pending: None })
+        }
     }
 
-    pub fn run_items_async(&self, items: &[Item]) -> Result<crate::GpuCmdTicket> {
-        let _ = self.run_items(items, 1)?;
-        Ok(crate::GpuCmdTicket(0))
+    /// # Safety
+    /// Keep all referenced resources alive and free of conflicting accesses until
+    /// `wait_cmd` retires this submission, including on early returns.
+    /// ```compile_fail,E0133
+    /// fn unguarded(g: &vk::Gpu, cmd: &vk::RecordedCmd) { let _ = g.submit_recorded_async(cmd); }
+    /// ```
+    pub unsafe fn submit_recorded_async(&self, rec: &RecordedCmd) -> Result<crate::GpuCmdTicket> {
+        let mut streams = self.streams.lock().unwrap();
+        anyhow::ensure!(Arc::strong_count(&rec.0) == 1, "command still pending");
+        let id = streams.next.checked_add(1).ok_or_else(|| anyhow!("command generation overflow"))?;
+        streams.next = id;
+        let slot = match streams.slots.iter_mut().find(|s| s.pending.is_none()) {
+            Some(s) => s,
+            None => {
+                streams.slots.push(self.stream_slot()?);
+                streams.slots.last_mut().unwrap()
+            }
+        };
+        let cmds = [rec.0.cmd, slot.boundary.0.cmd];
+        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        let start = Instant::now();
+        unsafe {
+            self.device.reset_fences(&[slot.fence])?;
+            self.device.queue_submit(self.queue, &[submit], slot.fence)?;
+        }
+        slot.pending = Some((id, start, rec.0.clone()));
+        Ok(crate::GpuCmdTicket(id))
     }
 
-    pub fn wait_cmd(&self, _ticket: crate::GpuCmdTicket) -> Result<f64> {
-        Ok(0.0)
+    /// # Safety
+    /// As for `submit_recorded_async`, retain the buffers, pipelines and their
+    /// bindings through `wait_cmd`. Item and push-constant slices may be dropped.
+    /// ```compile_fail,E0133
+    /// fn unguarded(g: &vk::Gpu, buf: &vk::Buf) {
+    ///     let _ = g.run_items_async(&[vk::Item::Fill(buf, 0, 16, 0, false)]);
+    /// }
+    /// ```
+    pub unsafe fn run_items_async(&self, items: &[Item]) -> Result<crate::GpuCmdTicket> {
+        unsafe { self.submit_recorded_async(&self.record_items(items)?) }
+    }
+
+    pub fn wait_cmd(&self, ticket: crate::GpuCmdTicket) -> Result<f64> {
+        // Sub-millisecond decode/verify layer bridges occur 40–80 times per token; briefly polling
+        // `get_fence_status` avoids ~50–100 µs of kernel futex sleep/wakeup latency per layer while
+        // immediately sleeping on multi-millisecond prefills.
+        self.wait_cmd_with(ticket, |fence| unsafe {
+            let poll_t0 = Instant::now();
+            loop {
+                match self.device.get_fence_status(fence) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        if poll_t0.elapsed().as_micros() >= 140 {
+                            return self.device.wait_for_fences(&[fence], true, u64::MAX);
+                        }
+                        for _ in 0..32 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+    }
+
+    fn wait_cmd_with(&self, ticket: crate::GpuCmdTicket,
+        wait: impl FnOnce(vk::Fence) -> std::result::Result<(), vk::Result>) -> Result<f64> {
+        let mut streams = self.streams.lock().unwrap();
+        let slot = streams.slots.iter_mut().find(|s| s.pending.as_ref().is_some_and(|p| p.0 == ticket.0))
+            .ok_or_else(|| anyhow!("invalid or retired command ticket {}", ticket.0))?;
+        let result = wait(slot.fence);
+        if let Err(err) = result {
+            // A failed host wait does not cancel GPU work. Keep the command and its
+            // caller's resource guard live until completion or terminal device loss.
+            if err != vk::Result::ERROR_DEVICE_LOST {
+                while !matches!(unsafe { self.device.get_fence_status(slot.fence) },
+                    Ok(true) | Err(vk::Result::ERROR_DEVICE_LOST)) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        let (_, start, _) = slot.pending.take().unwrap();
+        result?;
+        Ok(start.elapsed().as_secs_f64())
     }
 
     pub fn run_many(&self, items: &[(&Pipe, &[u8], u32)], iters: u32) -> Result<f64> {

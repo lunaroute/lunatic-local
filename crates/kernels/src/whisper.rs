@@ -10,7 +10,11 @@ pub const WHISP_OP_BIAS_GELU_F16: u32 = 1;
 pub const WHISP_OP_CONV2_POS_INIT: u32 = 2;
 pub const WHISP_OP_ENC_LAYERNORM_F16: u32 = 3;
 pub const WHISP_OP_ENC_QKV_BIAS_SPLIT: u32 = 4;
+/// Encoder FlashAttention, Dh = 64. Push: a0 = T, a1 = H, f0 = softmax scale. a3 is an optional key
+/// count on Metal and Intel XMX (0 = all T keys). Pass a2 = 0 for the default output stride.
 pub const WHISP_OP_ENC_ATTN_D64: u32 = 5;
+pub const ATTN_WG: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
+pub const ATTN_ROWS: u32 = if cfg!(target_os = "macos") { 64 } else { 32 };
 pub const WHISP_OP_CROSS_KV_SPLIT: u32 = 6;
 pub const WHISP_OP_DEC_EMBED: u32 = 7;
 pub const WHISP_OP_DEC_LAYERNORM_Q8: u32 = 8;

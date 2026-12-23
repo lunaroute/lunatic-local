@@ -29,6 +29,62 @@ Measured on Intel Core Ultra X7 358H / Arc B390 (`30 GiB` RAM, `ttm.pages_limit=
 
 ---
 
+## Drafting with NVMe expert streaming
+
+Streaming the PLE table above is different from streaming routed experts. With **expert streaming** on Linux Vulkan, use Qwen4 DFlash-2 for code or repetitive JSON, or try lookup alone for an exact copy. Compare against `--no-draft` on your workload: DFlash-2 did not improve prose here. **Native MTP requires resident experts** in the shipped server. The [B390 results and MTP prototype](../../docs/BENCHMARKS.md#qwen4-drafting-with-streamed-experts) are separate from the resident `--n-draft 1` benchmarks below.
+
+### Run the supported configurations
+
+The measured target was `orcarouter/Qwen4-35B-A3B-abliterated-GGUF` Mix-33G with embedded PLE, **not Q8**. Use the same target for all runs. Keep the assistant outside automatic discovery paths (target directory, its `MTP/` and the parent's `MTP/`), and unset `LUNATIC_QWEN4_DFLASH` for the lookup control. The draft file is `MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf` from `unsloth/Qwen4-35B-A3B-GGUF`.
+
+```bash
+bin=./target/release/lunatic-local
+model=/path/to/Qwen4-35B-A3B-abliterated-Mix-33G.gguf
+draft=/separate/path/dflash-Qwen4-35B-A3B-Q4_K_M.gguf
+scope=(systemd-run --quiet --user --scope -p MemoryMax=15G -p MemorySwapMax=0)
+opts=(--ctx 1024 --slots 1 --moe-stream on --moe-cache-mb 8192 --no-mmproj --no-moe-profile)
+mode=(--draft "$draft")  # or mode=(--no-draft) for plain, mode=() for lookup only
+"$bin" probe --ctx 1024
+"${scope[@]}" "$bin" info "$model" "${opts[@]}" "${mode[@]}"
+"${scope[@]}" "$bin" serve "$model" "${opts[@]}" "${mode[@]}" --host 127.0.0.1 --port 8080
+```
+
+Check host headroom before each load; 8 GiB is the **expert pool**, not the process limit. The measured runs used a prebuilt bundled `.moe.qsc` (~19.83 GiB in addition to the GGUF). `LUNATIC_MOE_DIRECT_GGUF=0` selects bundled storage at creation only. Keep existing sidecars; a compact one is a different I/O path. Look for `imported bundle, four O_DIRECT readers` and, with the assistant, `vulkan (dflash2+burst+moe-stream)`. `vulkan (moe-stream)` alone does not distinguish lookup from plain. For the default block-8 assistant, leave verification adaptive; forcing all rows can greatly increase SSD reads on rejected drafts.
+
+### Repeat the greedy HTTP comparison
+
+Start one fresh server per mode per trial. After `/v1/models` is ready, run this in a second terminal. Use the same order, no warmup and no cache drops. The last case puts the same code in the prompt and `prediction` to exercise BurstEdit.
+
+```bash
+python3 - <<'PY'
+import hashlib, json, urllib.request
+
+source = "\n".join(f"def get_item_{j}(items):\n    return items[{j}]" for j in range(8))
+prompts = [
+    "Describe the sounds of a market at dawn in a mountain town. Write 300 words in the first person.",
+    "Write a Python function that sorts a list of integers using merge sort, then give unit tests. Start with the code.",
+    "Output only a JSON array of 100 objects with keys id and active. Start id at 1 and increment by one. Set active to true in every object.",
+    "Repeat the following Python code verbatim, without markdown or explanation:\n" + source,
+]
+for i, prompt in enumerate(prompts):
+    body = dict(model="default", temperature=0, reasoning_effort="none", max_tokens=64,
+                messages=[dict(role="user", content=prompt)])
+    if i == 3:
+        body["prediction"] = dict(type="content", content=source)
+    req = urllib.request.Request("http://127.0.0.1:8080/v1/chat/completions",
+                                 json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=180) as response:
+        data = json.load(response)
+    text = data["choices"][0]["message"]["content"]
+    assert text and data["usage"]["completion_tokens"] == 64
+    print(i, hashlib.sha256(text.encode()).hexdigest())
+PY
+```
+
+Compare only matching hashes, token counts and cached counts (`cached=0` here). Use the server's `lunatic: done` lines: TTFT is `first_ms`, and decode tok/s is `1000 × (gen − 1) / (total_ms − first_ms)`. Stop the server between trials. Take three rates per case per mode and report the median; reverse the plain/DFlash order for the second pair. `scripts/bench_moe_b390.py` measures storage with drafting disabled, not this comparison.
+
+---
+
 ## Short Q6_K projections on Xe3 (2026-12-15)
 
 The 80 hyper-connection up projections per token each have 8,192 rows of 256 weights. Each row uses eight lanes, so four independent rows fit in a SIMD32 subgroup. This skips two reductions against zero without changing the reduction order within a row. Keeping the block count runtime-supplied matters: specializing it to a literal `1` changed the test outputs by up to 0.000488 on this driver.

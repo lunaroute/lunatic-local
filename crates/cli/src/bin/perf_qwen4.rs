@@ -536,7 +536,16 @@ fn main() -> Result<()> {
         let t0 = Instant::now();
         let g = gguf::Gguf::open(&model_path)?;
         let gpu = vk::Gpu::new()?;
-        let sc = if model::moe_stream::should_stream_moe_gguf(
+        let slots = std::env::var("LUNATIC_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        #[cfg(target_os = "linux")]
+        let plan = serve::plan_vulkan_moe(&g, &gpu, ctx, slots,
+            if n_draft > 0 && flag_str("--n-draft").is_none() { usize::MAX } else { n_draft },
+            draft_path.as_deref(), None, true, false, ple_path.as_deref())?;
+        #[cfg(target_os = "linux")]
+        let planned_sc = plan.as_ref().map(|p| model::moe_stream::linux::open_planned_sidecar(&g, p)).transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        let planned_sc: Option<sidecar::Sidecar> = None;
+        let sc = if let Some(sc) = planned_sc { sc } else if model::moe_stream::should_stream_moe_gguf(
             &g,
             gpu.device_local_heap_bytes(),
             (ctx as u64) * 16_384,
@@ -561,7 +570,7 @@ fn main() -> Result<()> {
         let load_mtp = n_draft > 0 || draft_path.is_some();
         let batch_m = if load_mtp { (n_draft + 1).max(8) } else { 1 };
         let t_load = Instant::now();
-        let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_with_draft(
+        let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_planned(
             &g,
             &cfg,
             &sc,
@@ -571,6 +580,8 @@ fn main() -> Result<()> {
             ple_path.as_deref(),
             load_mtp,
             draft_path.as_deref(),
+            slots,
+            #[cfg(target_os = "linux")] plan.as_ref(),
         )?;
         let gpu_gib = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 30) as f64;
         println!(

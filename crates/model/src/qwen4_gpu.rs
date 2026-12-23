@@ -968,7 +968,7 @@ fn anchor_stride(chunk_cap: usize) -> usize {
     std::env::var("QWEN4_ANCHOR_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(chunk_cap).clamp(16, 8192)
 }
 
-fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
+pub fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
     let target = format!("blk.{n_layer}.nextn.eh_proj.weight");
     let has_mtp_blk = |p: &Path| -> bool {
         p.is_file()
@@ -1050,6 +1050,8 @@ pub struct Qwen4Gpu {
     cmd_copy_mtp_chain: Option<RecordedCmd>,
     prefill: Option<Qwen4Prefill>,
     pipes: Vec<Pipe>,
+    // Drain outstanding writes before releasing their destinations (field drop order).
+    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
     keep: Vec<Buf>,
     n_state_slots: usize,
     live_slot: usize,
@@ -1107,13 +1109,12 @@ pub struct Qwen4Gpu {
     scratch_res_in: Vec<f32>,
     scratch_ple_in: Vec<f32>,
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
     stream_bridges: std::collections::HashMap<usize, Vec<RecordedCmd>>,
-    stream_shexp_only: Vec<RecordedCmd>,
-    stream_hit_shexp: Vec<RecordedCmd>,
-    stream_miss_gate_up: Vec<RecordedCmd>,
-    stream_miss_down_and_next: Vec<RecordedCmd>,
-    stream_miss_and_next: Vec<RecordedCmd>,
+    stream_shexp_only: std::collections::HashMap<usize, Vec<RecordedCmd>>,
+    stream_hit_shexp: std::collections::HashMap<usize, Vec<RecordedCmd>>,
+    stream_miss_gate_up: std::collections::HashMap<usize, Vec<RecordedCmd>>,
+    stream_miss_down_and_next: std::collections::HashMap<usize, Vec<RecordedCmd>>,
+    stream_miss_and_next: std::collections::HashMap<usize, Vec<RecordedCmd>>,
     la_horizons: Vec<usize>,
     i_exp_ids: usize,
     i_exp_rw: usize,
@@ -1290,6 +1291,15 @@ impl Qwen4Gpu {
         draft_path_override: Option<&Path>,
         slots: usize,
     ) -> Result<Self> {
+        Self::new_planned(g, cfg, sc, gpu, ctx, batch_m, ple_path_override, load_mtp, draft_path_override, slots,
+            #[cfg(target_os = "linux")] None)
+    }
+
+    pub fn new_planned(
+        g: &Gguf, cfg: &Qwen4Config, sc: &Sidecar, gpu: &Gpu, ctx: u32, batch_m: usize,
+        ple_path_override: Option<&Path>, load_mtp: bool, draft_path_override: Option<&Path>, slots: usize,
+        #[cfg(target_os = "linux")] plan: Option<&crate::moe_stream::linux::LoadPlan>,
+    ) -> Result<Self> {
         let e = cfg.n_embd as usize;
         let hc = cfg.hc_mult as usize;
         let hc_dim = cfg.hc_dim() as usize;
@@ -1300,15 +1310,19 @@ impl Qwen4Gpu {
 
         // Discover or open standalone block-8 DFlash 2 drafter (`dflash-Qwen4-35B-A3B-*.gguf`) first!
         // When DFlash 2 is loaded, skip loading 1-token MTP so we save ~1 GiB of UMA!
-        let df2_path = if draft_path_override.is_some() || load_mtp {
+        let discover = || if draft_path_override.is_some() || load_mtp {
             discover_qwen4_dflash2(&g.path, draft_path_override)
-        } else {
-            None
-        };
+        } else { None };
+        #[cfg(target_os = "linux")]
+        let df2_path = plan.map_or_else(discover, |p| p.draft_path.clone());
+        #[cfg(not(target_os = "linux"))]
+        let df2_path = discover();
         let dflash2 = if let Some(ref dp) = df2_path {
             match Qwen4DFlash2Gpu::open(dp, g, sc, gpu, pf_ncap().max(batch_m).max(8)) {
                 Ok(df) => Some(df),
                 Err(err) => {
+                    #[cfg(target_os = "linux")]
+                    if plan.is_some_and(|p| p.draft_required) { return Err(err); }
                     eprintln!("qwen4: warning: failed to load DFlash2 drafter {}: {err:#}", dp.display());
                     None
                 }
@@ -1319,6 +1333,8 @@ impl Qwen4Gpu {
 
         let is_moe_streaming = !sc.bundles().is_empty();
         let load_mtp_eff = load_mtp && dflash2.is_none() && !is_moe_streaming;
+        #[cfg(target_os = "linux")]
+        let load_mtp_eff = load_mtp_eff && plan.is_none_or(|p| p.draft && p.draft_path.is_none());
         let inline_mtp = load_mtp_eff && cfg.nextn_layers > 0 && sc.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_some();
         let ext_mtp = if load_mtp_eff && !inline_mtp {
             if let Some(mp) = find_external_mtp_gguf(&g.path, n_layer) {
@@ -1400,10 +1416,28 @@ impl Qwen4Gpu {
             let est_kv_bank_bytes = (ctx_aligned as u64).saturating_mul(est_kv_tok_bytes);
             let est_kv_total_bytes = est_kv_bank_bytes
                 .saturating_mul(if slots > 1 { slots as u64 + 1 } else { 2 });
+            #[cfg(target_os = "linux")]
+            let est_moe_pool_bytes = if is_moe_streaming {
+                plan.and_then(|lp| lp.pool.as_ref())
+                    .map_or_else(
+                        || crate::moe_stream::split_gguf_moe_bytes(g).1 / 4,
+                        |pp| pp.pool_bytes.saturating_add(2 * pp.stage_bytes),
+                    )
+            } else {
+                0
+            };
+            #[cfg(not(target_os = "linux"))]
+            let est_moe_pool_bytes = if is_moe_streaming {
+                crate::moe_stream::split_gguf_moe_bytes(g).1 / 4
+            } else {
+                0
+            };
             let pt = PleTable::open_for_trunk(
                 &p,
                 512,
-                gpu_trunk_bytes.saturating_add(est_kv_total_bytes),
+                gpu_trunk_bytes
+                    .saturating_add(est_kv_total_bytes)
+                    .saturating_add(est_moe_pool_bytes),
             )?;
             let req_rows = cfg
                 .ple_head_offsets
@@ -1650,6 +1684,7 @@ impl Qwen4Gpu {
                 k_exp,
                 m_cap,
                 kv_res,
+                #[cfg(target_os = "linux")] plan,
             )?;
             for (il, blk) in blocks.iter_mut().enumerate() {
                 let lb = ms.layer_bindings(il);
@@ -1665,7 +1700,7 @@ impl Qwen4Gpu {
         };
         let mut la_routers: Vec<Option<(DenseW, usize)>> = (0..n_layer).map(|_| None).collect();
         let mut la_horizons: Vec<usize> = vec![0; n_layer];
-        if is_moe_streaming {
+        if is_moe_streaming && !matches!(std::env::var("QWEN4_MOE_LOOKAHEAD").ok().as_deref(), Some("0" | "false")) {
             let unity = vec![1.0f32; e];
             let mut routers_f32: Vec<Vec<f32>> = Vec::with_capacity(n_layer);
             for il in 0..n_layer {
@@ -2263,7 +2298,8 @@ impl Qwen4Gpu {
                 steps.push(Q4Step(p_gm, q4_op_push(Q4_OP_HC_GATE_MIX_Q, e as u32, hc as u32, 0, 0, 0, inv_hc, 0.0), (e as u32).div_ceil(256), m, true));
             }
 
-            let stream_m1 = is_moe_streaming && m == 1 && il_opt.is_some();
+            let stream_split = is_moe_streaming && il_opt.is_some();
+            let stream_m1 = stream_split && m == 1;
             let la_r = il_opt
                 .filter(|_| stream_m1)
                 .and_then(|il| la_routers[il].as_ref().map(|(w, h)| (w, *h)));
@@ -2276,7 +2312,7 @@ impl Qwen4Gpu {
                 steps.push(Q4Step(plr, pulr, gxlr, gylr, false));
             }
             let mut fused_shexp = 0u32;
-            if !stream_m1 {
+            if !stream_split {
                 fused_shexp = if let Some(ref w_gu) = blk.w_sh_gate_up {
                     let (psgu, pushsgu, gsgu, gsguy) = w_gu.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_gate, qctx)?;
                     steps.push(Q4Step(psgu, pushsgu, gsgu, gsguy, false));
@@ -2320,7 +2356,7 @@ impl Qwen4Gpu {
                 ));
             }
 
-            if !stream_m1 {
+            if !stream_split {
                 let p_sh_sw = push_pipe(
                     pipes,
                     pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_sh_gate], &keep[i_sh_up], d, &keep[i_sh_q8], &keep[i_sh_sa], d)?,
@@ -2335,7 +2371,7 @@ impl Qwen4Gpu {
             }
 
             let split_at = steps.len();
-            if stream_m1 {
+            if stream_split {
                 let f_sh = if let Some(ref w_gu) = blk.w_sh_gate_up {
                     let (psgu, pushsgu, gsgu, gsguy) = w_gu.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_sh_gate, qctx)?;
                     steps.push(Q4Step(psgu, pushsgu, gsgu, gsguy, true));
@@ -2366,9 +2402,9 @@ impl Qwen4Gpu {
             let id_buf = if m > 1 { i_dedup } else { i_exp_ids };
             let (peg, pusheg, geg_x, geg_y) = blk.w_gate_exps.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, id_buf, i_exp_rw, i_exp_gate, 0, k_exp as u32, qctx)?;
             let (peu, pusheu, geu_x, geu_y) = blk.w_up_exps.pipe_m(gpu, &keep, pipes, m, i_cur_q8, i_cur_sa, id_buf, i_exp_rw, i_exp_up, 0, k_exp as u32, qctx)?;
-            steps.push(Q4Step(peg, pusheg, geg_x, geg_y, !stream_m1));
+            steps.push(Q4Step(peg, pusheg, geg_x, geg_y, !stream_split));
             steps.push(Q4Step(peu, pusheu, geu_x, geu_y, false)); // parallel with gate_exps
-            if !stream_m1 {
+            if !stream_split {
                 let (psd, pushsd, gsd, gsdy) = blk.w_sh_down.pipe_m(gpu, &keep, pipes, m, i_dummy, i_sh_q8, i_sh_sa, i_sh_down, qctx)?;
                 steps.push(Q4Step(psd, pushsd, gsd, gsdy, false)); // parallel with gate_exps/up_exps!
             }
@@ -2493,11 +2529,38 @@ impl Qwen4Gpu {
         let mut cmd_m2_logits = None;
         let mut stream_bridges: std::collections::HashMap<usize, Vec<RecordedCmd>> =
             std::collections::HashMap::new();
-        let mut stream_shexp_only: Vec<RecordedCmd> = Vec::new();
-        let mut stream_hit_shexp: Vec<RecordedCmd> = Vec::new();
-        let mut stream_miss_gate_up: Vec<RecordedCmd> = Vec::new();
-        let mut stream_miss_down_and_next: Vec<RecordedCmd> = Vec::new();
-        let mut stream_miss_and_next: Vec<RecordedCmd> = Vec::new();
+        let mut stream_shexp_only: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut stream_hit_shexp: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut stream_miss_gate_up: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut stream_miss_down_and_next: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut stream_miss_and_next: std::collections::HashMap<usize, Vec<RecordedCmd>> =
+            std::collections::HashMap::new();
+        let mut insert_split_cmds = |m_key: usize, steps: &[Q4Step], splits: &[Q4MoeSplit], pipes: &[Pipe]| -> Result<()> {
+            stream_bridges.insert(m_key, record_bridges(steps, splits, pipes)?);
+            let mut sh_vec = Vec::with_capacity(splits.len());
+            let mut hit_vec = Vec::with_capacity(splits.len());
+            let mut gu_vec = Vec::with_capacity(splits.len());
+            let mut dn_next_vec = Vec::with_capacity(splits.len());
+            let mut miss_vec = Vec::with_capacity(splits.len());
+            for (idx, sp) in splits.iter().enumerate() {
+                let next_sp = splits.get(idx + 1).map_or(steps.len(), |n| n.split_at);
+                sh_vec.push(record_steps(&steps[sp.split_at..sp.routed_start], pipes)?);
+                hit_vec.push(record_steps(&steps[sp.split_at..sp.combine_start], pipes)?);
+                gu_vec.push(record_steps(&steps[sp.routed_start..sp.down_start], pipes)?);
+                dn_next_vec.push(record_steps(&steps[sp.down_start..next_sp], pipes)?);
+                miss_vec.push(record_steps(&steps[sp.routed_start..next_sp], pipes)?);
+            }
+            stream_shexp_only.insert(m_key, sh_vec);
+            stream_hit_shexp.insert(m_key, hit_vec);
+            stream_miss_gate_up.insert(m_key, gu_vec);
+            stream_miss_down_and_next.insert(m_key, dn_next_vec);
+            stream_miss_and_next.insert(m_key, miss_vec);
+            Ok(())
+        };
         let mut build_trunk = |m: u32, pipes: &mut Vec<Pipe>| -> Result<Vec<Q4Step>> {
             let mut steps = Vec::new();
             let mut splits = Vec::with_capacity(blocks.len());
@@ -2512,24 +2575,14 @@ impl Qwen4Gpu {
                 let head = steps.len();
                 append_lm_argmax(&mut steps, pipes, m, i_argmax, true)?;
                 if is_moe_streaming {
-                    stream_bridges.insert(200, record_bridges(&steps, &splits, pipes)?);
+                    insert_split_cmds(200, &steps, &splits, pipes)?;
                 }
-                cmd_m2_logits = Some(record_steps(&steps, pipes)?);
+                cmd_m2_logits = Some(record_steps(if is_moe_streaming { &steps[..1] } else { &steps }, pipes)?);
                 steps.truncate(head);
             }
             append_lm_argmax(&mut steps, pipes, m, i_argmax, false)?;
             if is_moe_streaming {
-                stream_bridges.insert(m as usize, record_bridges(&steps, &splits, pipes)?);
-                if m == 1 {
-                    for (idx, sp) in splits.iter().enumerate() {
-                        let next_sp = splits.get(idx + 1).map_or(steps.len(), |n| n.split_at);
-                        stream_shexp_only.push(record_steps(&steps[sp.split_at..sp.routed_start], pipes)?);
-                        stream_hit_shexp.push(record_steps(&steps[sp.split_at..sp.combine_start], pipes)?);
-                        stream_miss_gate_up.push(record_steps(&steps[sp.routed_start..sp.down_start], pipes)?);
-                        stream_miss_down_and_next.push(record_steps(&steps[sp.down_start..next_sp], pipes)?);
-                        stream_miss_and_next.push(record_steps(&steps[sp.routed_start..next_sp], pipes)?);
-                    }
-                }
+                insert_split_cmds(m as usize, &steps, &splits, pipes)?;
             }
             Ok(steps)
         };
@@ -2952,6 +3005,8 @@ impl Qwen4Gpu {
             let used_after_base = used.saturating_add(slots as u64 * per_slot);
             let soft_cap = heap.saturating_sub(heap / 10); // keep >=10% UMA headroom after bonus anchors
             let bonus_room = soft_cap.saturating_sub(used_after_base).min(BONUS_ANCHOR_CAP_BYTES);
+            #[cfg(target_os = "linux")]
+            let bonus_room = if plan.is_some() { 0 } else { bonus_room };
             let bonus_anchors = if anchor_bytes > 0 {
                 ((bonus_room / anchor_bytes) as usize).min((anchors_per_slot() - 1) * slots)
             } else {
@@ -3182,82 +3237,30 @@ impl Qwen4Gpu {
             .with_context(|| format!("missing MoE streaming bridge graph for key {bridge_key}"))?;
         let n_layer = self.cfg.n_layer() as usize;
         let k_exp = self.cfg.n_expert_used as usize;
-        let mut secs = gpu.submit_recorded(&bridges[0])?;
+        let sh_only_m = self.stream_shexp_only.get(&bridge_key).context("missing stream_shexp_only")?;
+        let hit_sh_m = self.stream_hit_shexp.get(&bridge_key).context("missing stream_hit_shexp")?;
+        let miss_gu_m = self.stream_miss_gate_up.get(&bridge_key).context("missing stream_miss_gate_up")?;
+        let miss_dn_next_m = self
+            .stream_miss_down_and_next
+            .get(&bridge_key)
+            .context("missing stream_miss_down_and_next")?;
+        let miss_next_m = self.stream_miss_and_next.get(&bridge_key).context("missing stream_miss_and_next")?;
+        // SAFETY: every command uses this graph's storage, which outlives the scoped guard.
+        let submit = |cmd: &RecordedCmd| unsafe { gpu.submit_recorded_async(cmd) }
+            .map(|tk| crate::moe_stream::StreamWork::new(gpu, tk));
+        let mut secs = submit(&bridges[0])?.wait()?;
         for il in 0..n_layer {
-            if m == 1 && bridge_key == 1 {
-                match streamer.prepare_decode_m1_pipelined(
+            let plan = if m == 1 {
+                streamer.prepare_decode_m1_pipelined(
                     gpu,
                     &self.keep,
                     il,
                     self.i_exp_ids,
                     self.i_exp_rw,
                     k_exp,
-                )? {
-                    crate::moe_stream::DecodeM1Plan::AllHit { pin_gen } => {
-                        streamer.enqueue_deep_lookahead(
-                            gpu,
-                            &self.keep,
-                            il,
-                            self.la_horizons[il],
-                            self.i_la_ids,
-                            self.i_la_rw,
-                            k_exp,
-                            pin_gen,
-                        )?;
-                        let tk = gpu.submit_recorded_async(&bridges[il + 1])?;
-                        secs += gpu.wait_cmd(tk)?;
-                    }
-                    crate::moe_stream::DecodeM1Plan::SplitHitMiss {
-                        class_idx,
-                        has_any_hit,
-                        miss_ids,
-                        pending_slots,
-                        pin_gen,
-                    } => {
-                        let hit_cmd = if has_any_hit {
-                            &self.stream_hit_shexp[il]
-                        } else {
-                            &self.stream_shexp_only[il]
-                        };
-                        let hit_tk = gpu.submit_recorded_async(hit_cmd)?;
-                        streamer.enqueue_deep_lookahead(
-                            gpu,
-                            &self.keep,
-                            il,
-                            self.la_horizons[il],
-                            self.i_la_ids,
-                            self.i_la_rw,
-                            k_exp,
-                            pin_gen,
-                        )?;
-                        secs += gpu.wait_cmd(hit_tk)?;
-                        let all_ready = streamer.wait_slots_gate_up_ready(class_idx, &pending_slots)?;
-                        gpu.write_buf_at(&self.keep[self.i_exp_ids], 0, bytemuck::cast_slice(&miss_ids))?;
-
-                        if all_ready {
-                            let next_tk = gpu.submit_recorded_async(&self.stream_miss_and_next[il])?;
-                            secs += gpu.wait_cmd(next_tk)?;
-                        } else {
-                            let gu_tk = gpu.submit_recorded_async(&self.stream_miss_gate_up[il])?;
-                            secs += gpu.wait_cmd(gu_tk)?;
-                            streamer.wait_slots_all_ready(class_idx, &pending_slots)?;
-                            let dn_tk = gpu.submit_recorded_async(&self.stream_miss_down_and_next[il])?;
-                            secs += gpu.wait_cmd(dn_tk)?;
-                        }
-                    }
-                }
-            } else if m == 1 {
-                streamer.resolve_decode_m1(
-                    gpu,
-                    &self.keep,
-                    il,
-                    self.i_exp_ids,
-                    self.i_exp_rw,
-                    k_exp,
-                )?;
-                secs += gpu.submit_recorded(&bridges[il + 1])?;
+                )?
             } else {
-                streamer.resolve_verify_dedup(
+                streamer.prepare_verify_dedup_pipelined(
                     gpu,
                     &self.keep,
                     il,
@@ -3266,8 +3269,63 @@ impl Qwen4Gpu {
                     self.i_exp_rw,
                     m,
                     k_exp,
-                )?;
-                secs += gpu.submit_recorded(&bridges[il + 1])?;
+                )?
+            };
+            let dst_ids_buf = if m == 1 { self.i_exp_ids } else { self.i_dedup };
+            match plan {
+                crate::moe_stream::DecodeM1Plan::AllHit { pin_gen: _ } => {
+                    let la_snap = if m == 1 && bridge_key == 1 {
+                        streamer.snapshot_lookahead(
+                            gpu,
+                            &self.keep,
+                            il,
+                            self.la_horizons[il],
+                            self.i_la_ids,
+                            self.i_la_rw,
+                            k_exp,
+                        )?
+                    } else {
+                        None
+                    };
+                    let next_gpu = submit(&bridges[il + 1])?;
+                    if let Some(ref snap) = la_snap {
+                        streamer.enqueue_lookahead_snapshot(&self.keep, snap)?;
+                    }
+                    secs += next_gpu.wait()?;
+                }
+                crate::moe_stream::DecodeM1Plan::SplitHitMiss {
+                    class_idx,
+                    has_any_hit,
+                    miss_ids,
+                    pending_slots,
+                    pin_gen,
+                } => {
+                    let hit_cmd = if has_any_hit { &hit_sh_m[il] } else { &sh_only_m[il] };
+                    let hits = submit(hit_cmd)?;
+                    if m == 1 && bridge_key == 1 {
+                        streamer.enqueue_deep_lookahead(
+                            gpu,
+                            &self.keep,
+                            il,
+                            self.la_horizons[il],
+                            self.i_la_ids,
+                            self.i_la_rw,
+                            k_exp,
+                            pin_gen,
+                        )?;
+                    }
+                    secs += hits.wait()?;
+                    let all_ready = streamer.wait_slots_gate_up_ready(class_idx, &pending_slots)?;
+                    gpu.write_buf_at(&self.keep[dst_ids_buf], 0, bytemuck::cast_slice(&miss_ids))?;
+
+                    if all_ready {
+                        secs += submit(&miss_next_m[il])?.wait()?;
+                    } else {
+                        secs += submit(&miss_gu_m[il])?.wait()?;
+                        streamer.wait_slots_all_ready(class_idx, &pending_slots)?;
+                        secs += submit(&miss_dn_next_m[il])?.wait()?;
+                    }
+                }
             }
         }
         Ok(secs)

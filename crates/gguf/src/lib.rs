@@ -30,6 +30,7 @@ pub struct Gguf {
     mmap: std::sync::Arc<memmap2::Mmap>,
     data_start: u64,
     extra_shards: Vec<(memmap2::Mmap, u64)>,
+    shard_files: Vec<std::fs::File>,
 }
 
 /// Detect `<prefix>-00001-of-<NNNNN>.gguf` split GGUF paths and return all sibling shard paths `2..=N`.
@@ -167,16 +168,17 @@ impl Gguf {
         // skipping `per_layer_token_embd.*` from secondary shards so `.qsc` sidecars stay compact while
         // `PleTable` reads `per_layer_token_embd.*` directly via `pread` from whichever shard holds it.
         let mut extra_shards = Vec::new();
+        let mut shard_files = vec![file];
         for sib_path in sibling_split_shards(path) {
-            let (s_meta, s_tensors, s_data_start) = Self::open_header_only(&sib_path)?;
-            let _ = s_meta;
+            let mut sf = std::fs::File::open(&sib_path)
+                .map_err(|e| anyhow!("cannot open shard {}: {e}", sib_path.display()))?;
+            let (_, s_tensors, s_data_start) = Self::read_header(&mut sf)?;
             let has_non_ple = s_tensors.iter().any(|t| !t.name.starts_with("per_layer_token_embd."));
             if !has_non_ple {
                 continue;
             }
-            let sf = std::fs::File::open(&sib_path)
-                .map_err(|e| anyhow!("cannot open shard {}: {e}", sib_path.display()))?;
             let smmap = unsafe { memmap2::Mmap::map(&sf)? };
+            shard_files.push(sf);
             #[cfg(unix)]
             madvise_ple_random(&smmap, s_data_start, &s_tensors);
             let shard_idx = extra_shards.len() + 1;
@@ -190,13 +192,22 @@ impl Gguf {
             }
         }
 
-        Ok(Gguf { meta, tensors, vocab, path: path.to_path_buf(), mmap: mmap.into(), data_start, extra_shards })
+        Ok(Gguf { meta, tensors, vocab, path: path.to_path_buf(), mmap: mmap.into(), data_start, extra_shards, shard_files })
     }
 
     pub fn open_header_only(path: &Path) -> Result<(Meta, Vec<TensorInfo>, u64)> {
-        use std::io::Read;
         let mut file = std::fs::File::open(path)
             .map_err(|e| anyhow!("cannot open {}: {e}", path.display()))?;
+        Self::read_header(&mut file)
+    }
+
+    /// Descriptors for the actual mappings, in tensor shard order. Use positional reads.
+    pub fn shard_files(&self) -> &[std::fs::File] {
+        &self.shard_files
+    }
+
+    fn read_header(file: &mut std::fs::File) -> Result<(Meta, Vec<TensorInfo>, u64)> {
+        use std::io::Read;
         // Header for shard-2 PLE files is a few KiB; grow geometrically if larger.
         let mut cap = 64 * 1024usize;
         let file_len = file.metadata()?.len() as usize;

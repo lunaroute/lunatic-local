@@ -552,14 +552,136 @@ fn resolve_model_name_falls_back_on_generic_model_or_missing() {
 fn models_list_includes_standard_fields_and_preserves_existing() {
     let v = serve::http::format_models_list("Qwen4-35B-A3B", 1_700_000_000, 131_072, true);
     assert_eq!(v["object"], "list");
+    assert_eq!(v["first_id"], "Qwen4-35B-A3B");
+    assert_eq!(v["last_id"], "Qwen4-35B-A3B");
+    assert_eq!(v["has_more"], false);
     let m = &v["data"][0];
     assert_eq!(m["id"], "Qwen4-35B-A3B");
     assert_eq!(m["object"], "model");
+    assert_eq!(m["type"], "model");
+    assert_eq!(m["display_name"], "Qwen4-35B-A3B");
     assert_eq!(m["created"], 1_700_000_000);
+    assert_eq!(m["created_at"], "2023-11-14T22:13:20Z");
     assert_eq!(m["owned_by"], "lunatic-local");
+    assert_eq!(m["lifecycle"], "active");
     assert_eq!(m["max_model_len"], 131_072);
+    assert_eq!(m["context_length"], 131_072);
+    assert_eq!(m["context_window"], 131_072);
+    assert_eq!(m["max_input_tokens"], 131_072);
+    assert_eq!(m["max_completion_tokens"], 131_072);
+    assert_eq!(m["max_output_tokens"], 131_072);
+    assert_eq!(m["max_tokens"], 131_072);
     assert_eq!(m["surfaces"], serde_json::json!(["chat", "decisions", "systemone"]));
     assert_eq!(m["vision"], true);
+    assert_eq!(m["status"]["value"], "loaded");
+    assert_eq!(m["meta"]["n_ctx"], 131_072);
+    assert_eq!(m["architecture"]["modality"], "text+image->text");
+    assert_eq!(m["architecture"]["input_modalities"], serde_json::json!(["text", "image"]));
+    assert_eq!(m["architecture"]["output_modalities"], serde_json::json!(["text", "decisions"]));
+    assert_eq!(m["capabilities"]["image_input"]["supported"], true);
+    assert_eq!(m["capabilities"]["thinking"]["supported"], true);
+    assert_eq!(m["capabilities"]["tool_calling"]["supported"], true);
+}
+
+#[test]
+fn models_metadata_and_props_reflect_dialect_capabilities_and_context_limits() {
+    use serve::http::{
+        format_model_entry, format_models_list_from_meta, format_server_props,
+        percent_decode_path_segment, ModelMetadata,
+    };
+    use serve::ModelDialect;
+
+    assert_eq!(
+        percent_decode_path_segment("unsloth%2FMuse-Glimmer-1.5-30B"),
+        "unsloth/Muse-Glimmer-1.5-30B"
+    );
+
+    // 1. Inkling-2 with runtime --ctx 32768 vs trained 262144, multi-slot = 4, vision = false
+    let ink_meta = ModelMetadata {
+        model_name: "Inkling-2-Mini",
+        created: 0,
+        max_model_len: 32_768,
+        trained_ctx_len: 262_144,
+        num_slots: 4,
+        dialect: ModelDialect::Inkling,
+        is_qwen4: false,
+        supports_vision: false,
+        supports_tools: true,
+        decision_only: false,
+    };
+    let ink_list = format_models_list_from_meta(ink_meta);
+    let ink = &ink_list["data"][0];
+    assert_eq!(ink["created_at"], "1970-01-01T00:00:00Z");
+    assert_eq!(ink["context_length"], 32_768);
+    assert_eq!(ink["meta"]["n_ctx"], 32_768);
+    assert_eq!(ink["meta"]["n_ctx_train"], 262_144);
+    assert_eq!(ink["meta"]["n_slots"], 4);
+    assert_eq!(ink["architecture"]["input_modalities"], serde_json::json!(["text"]));
+    assert_eq!(ink["architecture"]["output_modalities"], serde_json::json!(["text", "decisions"]));
+    assert_eq!(ink["capabilities"]["effort"]["minimal"]["supported"], true);
+    assert_eq!(ink["capabilities"]["effort"]["xhigh"]["supported"], true);
+    assert_eq!(ink["capabilities"]["tool_calling"]["supported"], true);
+    assert!(ink["supported_parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "tools"));
+
+    let ink_props = format_server_props(ink_meta);
+    assert_eq!(ink_props["total_slots"], 4);
+    assert_eq!(ink_props["models_autoload"], false);
+    assert_eq!(ink_props["default_generation_settings"]["n_ctx"], 32_768);
+    assert_eq!(ink_props["modalities"]["vision"], false);
+    assert_eq!(ink_props["chat_template_caps"]["supports_tools"], true);
+    assert_eq!(
+        ink_props["chat_template_caps"]["reasoning_effort_levels"],
+        serde_json::json!(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    );
+
+    // 2. Decision-only model (Nemotron-3.5-Decision-8B): no chat, no tools, no thinking, output_modalities = ["decisions"]
+    let dec_meta = ModelMetadata {
+        model_name: "Nemotron-3.5-Decision-8B",
+        created: 1_700_000_000,
+        max_model_len: 131_072,
+        trained_ctx_len: 131_072,
+        num_slots: 1,
+        dialect: ModelDialect::NemotronDecision,
+        is_qwen4: false,
+        supports_vision: false,
+        supports_tools: false,
+        decision_only: true,
+    };
+    let dec = format_model_entry(dec_meta);
+    assert_eq!(dec["surfaces"], serde_json::json!(["decisions", "systemone"]));
+    assert_eq!(dec["endpoints"], serde_json::json!(["/v1/decisions", "/v1/systemone"]));
+    assert_eq!(dec["architecture"]["modality"], "text->decisions");
+    assert_eq!(dec["architecture"]["output_modalities"], serde_json::json!(["decisions"]));
+    assert_eq!(dec["capabilities"]["chat"]["supported"], false);
+    assert_eq!(dec["capabilities"]["decisions"]["supported"], true);
+    assert_eq!(dec["capabilities"]["thinking"]["supported"], false);
+    assert_eq!(dec["capabilities"]["tool_calling"]["supported"], false);
+    assert!(dec["supported_parameters"].as_array().unwrap().is_empty());
+
+    // 3. Hy-MT3 translation model: chat + decisions, no reasoning, no tool calling
+    let hy_meta = ModelMetadata {
+        model_name: "Hy-MT3-1.8B",
+        created: 1_700_000_000,
+        max_model_len: 8192,
+        trained_ctx_len: 32_768,
+        num_slots: 1,
+        dialect: ModelDialect::Hunyuan,
+        is_qwen4: false,
+        supports_vision: false,
+        supports_tools: false,
+        decision_only: false,
+    };
+    let hy = format_model_entry(hy_meta);
+    assert_eq!(hy["capabilities"]["chat"]["supported"], true);
+    assert_eq!(hy["capabilities"]["thinking"]["supported"], false);
+    assert_eq!(hy["capabilities"]["effort"]["supported"], false);
+    assert_eq!(hy["capabilities"]["tool_calling"]["supported"], false);
+    let hy_props = format_server_props(hy_meta);
+    assert_eq!(hy_props["chat_template_caps"]["reasoning_effort_levels"], serde_json::json!([]));
 }
 
 #[test]
@@ -1700,6 +1822,60 @@ fn issue27_live_http_qwen4_messages_and_tcp_disconnect_cancels_generation() -> a
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+
+        // 0. Live HTTP GET `/v1/models`, `/models`, `/v1/models/{id}`, `/v1/models/default`, `/v1/models/unknown` (404), and `/props`:
+        let get_http = move |target: &'static str| {
+            tokio::task::spawn_blocking(move || {
+                let req_s = format!(
+                    "GET {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+                );
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.write_all(req_s.as_bytes()).unwrap();
+                let mut resp = Vec::new();
+                s.read_to_end(&mut resp).unwrap();
+                let txt = String::from_utf8_lossy(&resp).into_owned();
+                let (head, body_part) = txt.split_once("\r\n\r\n").unwrap_or((&txt, ""));
+                let code: u16 = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|c| c.parse().ok())
+                    .unwrap_or(0);
+                let val = serde_json::from_str::<serde_json::Value>(body_part).unwrap();
+                (code, val)
+            })
+        };
+
+        let (c_v1, m_v1) = get_http("/v1/models?limit=1000").await?;
+        assert_eq!(c_v1, 200);
+        assert_eq!(m_v1["object"], "list");
+        assert_eq!(m_v1["has_more"], false);
+        let loaded_id = m_v1["data"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(m_v1["data"][0]["context_length"], 512);
+        assert_eq!(m_v1["data"][0]["meta"]["n_ctx"], 512);
+        assert_eq!(m_v1["data"][0]["meta"]["n_ctx_train"], 1024);
+        assert_eq!(m_v1["data"][0]["status"]["value"], "loaded");
+
+        let (c_alias, m_alias) = get_http("/models").await?;
+        assert_eq!(c_alias, 200);
+        assert_eq!(m_alias, m_v1);
+
+        let (c_def, m_def) = get_http("/v1/models/default").await?;
+        assert_eq!(c_def, 200);
+        assert_eq!(m_def["id"], loaded_id);
+        assert_eq!(m_def["context_length"], 512);
+
+        let (c_miss, m_miss) = get_http("/v1/models/does-not-exist").await?;
+        assert_eq!(c_miss, 404);
+        assert!(m_miss["error"]["message"].as_str().unwrap().contains("not found"));
+
+        let (c_props, props) = get_http("/props?autoload=false").await?;
+        assert_eq!(c_props, 200);
+        assert_eq!(props["default_generation_settings"]["n_ctx"], 512);
+        assert_eq!(
+            props["chat_template_caps"]["reasoning_effort_levels"],
+            serde_json::json!(["none", "low", "medium", "high", "xhigh", "max"])
+        );
 
         // 1. Live HTTP `POST /v1/messages` on Qwen4: thinking enabled produces `type: "thinking"` block (NOT raw text + </think>!),
         //    and `thinking: {type: "disabled"}` produces clean `type: "text"` block!

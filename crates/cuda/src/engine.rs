@@ -3524,6 +3524,35 @@ impl CudaEngine {
         }
     }
 
+    /// Model's architectural / pre-training context window ceiling (as distinct from runtime `slot_ctx_cap()`).
+    pub fn trained_ctx_len(&self) -> usize {
+        match self {
+            Self::InklingTp1(r) => {
+                if r.cfg.text.model_max_length > 0 {
+                    r.cfg.text.model_max_length
+                } else {
+                    262_144
+                }
+            }
+            Self::InklingTp2(tp) => {
+                if tp.rank0.cfg.text.model_max_length > 0 {
+                    tp.rank0.cfg.text.model_max_length
+                } else {
+                    262_144
+                }
+            }
+            Self::Qwen4Tp1 { runner, .. } => runner.full_cfg.ctx_len as usize,
+            Self::Qwen4Tp2(tp) => tp.rank0.full_cfg.ctx_len as usize,
+            Self::Qwen4Pp(pp) => pp.lead.full_cfg.ctx_len as usize,
+            Self::FlintTp1(r) => r.full_cfg.max_ctx as usize,
+            Self::FlintTp2(tp) => tp.rank0.full_cfg.max_ctx as usize,
+            Self::Qwen35Tp1 { runner, .. } => runner.full_cfg.max_ctx as usize,
+            Self::Qwen35Tp2(tp) => tp.rank0.full_cfg.max_ctx as usize,
+            Self::GlimmerTp1(r) => r.cfg.max_ctx as usize,
+            Self::GlimmerTpN(g) => g.cfg.max_ctx as usize,
+        }
+    }
+
     /// High-level chat entry point: resets Inkling (preserving pinned-host PrefixCache) or restores
     /// Qwen4/Flint/Qwen35's GPU PrefixSlot, then streams generation.
     pub fn chat_stream(
@@ -4239,6 +4268,10 @@ impl Tp2Qwen4Hf {
 
     pub fn slot_ctx_cap(&self) -> usize {
         self.rank0.slot_ctx_cap()
+    }
+
+    pub fn trained_ctx_len(&self) -> usize {
+        self.rank0.cfg.max_position_embeddings
     }
 
     pub fn device_names(&self) -> &[String; 2] {

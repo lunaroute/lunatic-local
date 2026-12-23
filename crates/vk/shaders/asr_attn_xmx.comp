@@ -8,11 +8,14 @@
 // Two SIMD16 subgroups cover 32 queries. Each XMX accumulator column is
 // one query, so a lane can normalize its 16 keys without a cross-lane sum.
 layout(constant_id=1) const uint HEAD = 64;
+layout(constant_id=3) const uint DIAR = 0;
 const uint TILES = HEAD / 8;
 shared float16_t prob[2*256];
 
 void main() {
     uint n = pc.a0, base = gy*n*HEAD;
+    // Keep the full physical stride and all queries, but exclude padded keys.
+    uint keys = pc.a3 == 0 ? n : min(pc.a3, n);
     uint first = gx*32 + sg*16;
     if (first >= n) return;
     uint d = pc.a2 == 0 ? HEAD : pc.a2;
@@ -21,7 +24,7 @@ void main() {
         for (uint t = 0; t < n; ++t) {
             float peak = -3.402823e38, norm = 0.0, acc[HEAD/16];
             for (uint i = 0; i < HEAD/16; ++i) acc[i] = 0;
-            for (uint k = 0; k < n; ++k) {
+            for (uint k = 0; k < keys; ++k) {
                 float s = 0;
                 for (uint i = lane; i < HEAD; i += 16)
                     s += float(h0[base+t*HEAD+i])*float(h1[base+k*HEAD+i]);
@@ -43,7 +46,13 @@ void main() {
     [[unroll]] for (uint j = 0; j < TILES; ++j)
         acc[j] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
     float peak = -3.402823e38, norm = 0.0;
-    for (uint p = 0; p < n; p += 16) {
+    // The 64-wide diarizer can retain its four query tiles across all key blocks.
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> q[HEAD/16];
+    if (DIAR != 0) {
+        [[unroll]] for (uint j = 0; j < HEAD/16; ++j)
+            coopMatLoad(q[j], h0, base+query*HEAD+16*j, HEAD, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+    for (uint p = 0; p < keys; p += 16) {
         // Back up the last tile and mask keys already counted.
         uint key = min(p,n-16);
         coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
@@ -52,7 +61,8 @@ void main() {
         [[unroll]] for (uint r = 0; r < 2; ++r)
             s[r] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
         [[unroll]] for (uint j = 0; j < HEAD/16; ++j) {
-            coopMatLoad(b, h0, base+query*HEAD+16*j, HEAD, gl_CooperativeMatrixLayoutColumnMajor);
+            if (DIAR != 0) b = q[j];
+            else coopMatLoad(b, h0, base+query*HEAD+16*j, HEAD, gl_CooperativeMatrixLayoutColumnMajor);
             [[unroll]] for (uint r = 0; r < 2; ++r) {
                 coopMatLoad(a, h1, base+(key+8*r)*HEAD+16*j, HEAD, gl_CooperativeMatrixLayoutRowMajor);
                 s[r] = coopMatMulAdd(a,b,s[r]);
@@ -60,7 +70,7 @@ void main() {
         }
         float next = peak;
         [[unroll]] for (uint i = 0; i < 16; ++i) {
-            float v = key+i < p ? -3.402823e38 : s[i/8][i%8]*pc.f0;
+            float v = key+i < p || key+i >= keys ? -3.402823e38 : s[i/8][i%8]*pc.f0;
             s[i/8][i%8] = v;
             next = max(next,v);
         }
@@ -69,13 +79,17 @@ void main() {
         peak = next;
         [[unroll]] for (uint i = 0; i < 16; ++i) {
             float w = exp(s[i/8][i%8]-peak);
-            prob[sg*256+i*16+lane] = float16_t(w);
+            // SIMD16 XMX B holds one column per lane, in key order.
+            if (DIAR != 0) b[i] = float16_t(w);
+            else prob[sg*256+i*16+lane] = float16_t(w);
             norm += w;
         }
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        coopMatLoad(b, prob, sg*256, 16, gl_CooperativeMatrixLayoutRowMajor);
-        subgroupBarrier();
+        if (DIAR == 0) {
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            coopMatLoad(b, prob, sg*256, 16, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupBarrier();
+        }
         [[unroll]] for (uint j = 0; j < TILES; ++j) {
             coopMatLoad(a, h2, base+key*HEAD+8*j, HEAD, gl_CooperativeMatrixLayoutColumnMajor);
             [[unroll]] for (uint i = 0; i < 8; ++i) acc[j][i] *= rescale;

@@ -54,6 +54,8 @@ pub struct DetectedGpu {
     pub vram_free_gib: Option<f64>,
     /// Effective per-GPU memory budget usable for model weights + KV + scratch.
     pub effective_budget_gib: f64,
+    /// Primary Vulkan UMA heap ceiling in GiB when distinct from TTM (e.g. RADV 36.29 GiB UMA heap vs 52.4 GiB TTM).
+    pub uma_heap_gib: Option<f64>,
     /// Short hardware capability summary (e.g. "Apple9, Metal 4", "sm_120a, 170 SMs", "RADV, UMA").
     pub detail: String,
     /// Compute capability (major, minor) if NVIDIA CUDA.
@@ -249,6 +251,8 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
             let memory_model = find_hardware(target_id)
                 .map(|t| t.memory_model)
                 .unwrap_or(MemoryModel::Unified);
+            let uma = matches!(target_id, "intel-arc" | "amd-rdna-apu")
+                && host.primary_gpus().first().is_some_and(|g| g.is_integrated);
             for model in MODELS {
                 if model.kind == ModelKind::Asr && !gpu_asr {
                     continue;
@@ -286,7 +290,14 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         if tp < quant.min_tp || !supported {
                             continue;
                         }
-                        let budget = host.budget_per_gpu_gib(tp);
+                        let mut budget = host.budget_per_gpu_gib(tp);
+                        if uma && matches!(model.arch, "qwen4exp" | "qwen35moe") {
+                            if let Some(heap_gib) = host.primary_gpus().first().and_then(|g| g.uma_heap_gib) {
+                                budget = budget.min(heap_gib);
+                            }
+                            budget = budget.min(host.ram_available_gib.unwrap_or(budget));
+                            budget = (budget - (budget * 0.05).max(0.5)).max(0.0);
+                        }
                         let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, tp);
                         let ratio = if budget > 0.0 { est / budget } else { f64::INFINITY };
                         let status = if ratio <= 0.80 && quant.recommended {
@@ -296,17 +307,15 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         } else if ratio <= 0.98 {
                             FitStatus::Tight
                         } else if tp == 1
-                            && matches!(target_id, "apple-silicon" | "amd-rdna-apu")
+                            && (target_id == "apple-silicon" || uma)
                             && matches!(model.arch, "qwen4exp" | "qwen35moe")
                             && quant.name != "MXFP8"
                         {
-                            // Sparse MoE (~18% pinned trunk + routers, ~82% streamable routed experts):
-                            // mark runnable via `.moe.qsc` NVMe streaming when pinned trunk + KV + >=25% hot-expert
-                            // slot pool fits within the working set (keeps warm decode hit rate high).
+                            // Catalog estimate only: info validates the actual scales, strides and verify width.
                             let non_weight_gib = (est - quant.weights_gib).max(0.4);
                             let pinned_trunk_gib = quant.weights_gib * 0.18;
                             let routed_gib = quant.weights_gib * 0.82;
-                            let min_pool_gib = (routed_gib * 0.25).max(1.0);
+                            let min_pool_gib = if uma { 0.5 } else { (routed_gib * 0.25).max(1.0) };
                             let min_stream_gib = pinned_trunk_gib + non_weight_gib + min_pool_gib;
                             if budget > 0.0 && min_stream_gib <= budget * 0.95 {
                                 FitStatus::StreamingMoe
@@ -429,7 +438,7 @@ fn build_hint(
             parts.push(format!("needs +{short:.1} GiB/GPU"));
         }
         FitStatus::StreamingMoe => {
-            parts.push("NVMe MoE expert streaming (.moe.qsc + .moe.prof warm cache)".to_string());
+            parts.push("Estimated NVMe MoE expert streaming (.moe.qsc + .moe.prof warm cache); check info for the actual layout".to_string());
         }
         FitStatus::Tight => {
             if model.kind == ModelKind::Llm {
@@ -653,6 +662,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                         "arch": e.model.arch,
                         "params": e.model.params,
                         "supports_translate": e.model.supports_translate(),
+                        "transcribes": e.model.transcribes(),
                         "quant": e.quant.name,
                         "tp": e.tp,
                         "est_mem_per_gpu_gib": (e.est_mem_per_gpu_gib * 100.0).round() / 100.0,
@@ -952,6 +962,7 @@ fn detect_macos() -> HostInfo {
                     vram_total_gib: ram_total_gib,
                     vram_free_gib: ram_available_gib,
                     effective_budget_gib: rec_ws_gib,
+                    uma_heap_gib: None,
                     detail,
                     cuda_cc: None,
                     supports_asr: true,
@@ -1131,6 +1142,10 @@ fn detect_linux() -> HostInfo {
     let cpu_model = read_linux_cpu_model();
     let system_model = read_linux_system_model();
     let (mut ram_total_gib, mut ram_available_gib) = read_linux_meminfo();
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    if let Some(bytes) = model::moe_stream::linux::available_bytes() {
+        ram_available_gib = Some(bytes as f64 / GIB);
+    }
     let mut notes = Vec::new();
 
     if let Some(cgroup_gib) = read_cgroup_v2_limit_gib() {
@@ -1240,6 +1255,7 @@ fn detect_linux() -> HostInfo {
                         vram_total_gib,
                         vram_free_gib,
                         effective_budget_gib,
+                        uma_heap_gib: None,
                         detail,
                         cuda_cc: cc,
                         supports_asr: matches!(cc, Some((12, 0 | 1) | (8, 6))),
@@ -1324,6 +1340,13 @@ fn detect_linux() -> HostInfo {
                     };
                 }
 
+                let uma_heap_gib = if is_integrated {
+                    let heap_max = dev_local_gib.max(host_vis_gib);
+                    (heap_max > 1.0).then_some(heap_max.min(effective_budget_gib))
+                } else {
+                    None
+                };
+
                 gpus.push(DetectedGpu {
                     index: gpus.len(),
                     name: d.name,
@@ -1333,6 +1356,7 @@ fn detect_linux() -> HostInfo {
                     vram_total_gib,
                     vram_free_gib: if is_integrated { ram_available_gib } else { None },
                     effective_budget_gib,
+                    uma_heap_gib,
                     detail,
                     cuda_cc: None,
                     supports_asr,
@@ -1468,6 +1492,7 @@ mod tests {
                 vram_total_gib: total_gib,
                 vram_free_gib: Some(ws_gib * 0.9),
                 effective_budget_gib: ws_gib,
+                uma_heap_gib: None,
                 detail: "Apple9 family, Metal 3, UMA".into(),
                 cuda_cc: None,
                 supports_asr: true,
@@ -1491,6 +1516,7 @@ mod tests {
                 vram_total_gib: vram_gib,
                 vram_free_gib: Some(vram_gib - 0.5),
                 effective_budget_gib: vram_gib,
+                uma_heap_gib: None,
                 detail: format!("sm_{}{}", cc.0, cc.1),
                 cuda_cc: Some(cc),
                 supports_asr: true,
@@ -1514,6 +1540,61 @@ mod tests {
     }
 
     #[test]
+    fn intel_uma_streaming_estimate() {
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        let opts = ProbeOptions { ctx: 1024, show_all: true, ..Default::default() };
+        for integrated in [true, false] {
+            host.gpus[0].is_integrated = integrated;
+            let rows = evaluate_fit(&host, &opts);
+            let q8 = rows.iter().find(|e| e.model.name == "Qwen3.6-35B-A3B" && e.quant.name == "Q8_0").unwrap();
+            assert_eq!(q8.status == FitStatus::StreamingMoe, integrated);
+            assert!(rows.iter().filter(|e| e.status == FitStatus::StreamingMoe).all(|e| integrated && matches!(e.model.arch, "qwen4exp" | "qwen35moe")));
+        }
+        host.gpus[0].is_integrated = true;
+        host.ram_available_gib = Some(1.0);
+        assert!(evaluate_fit(&host, &opts).iter().all(|e| e.status != FitStatus::StreamingMoe));
+    }
+
+    #[test]
+    fn amd_strix_uma_streaming_estimate() {
+        let mut host = mock_mac(60.4, 52.4);
+        host.os = "Linux".into();
+        host.arch = "x86_64".into();
+        host.matched_target_id = Some("amd-rdna-apu");
+        host.ram_available_gib = Some(50.0);
+        host.gpus[0].name = "AMD Radeon 890M Graphics (RADV STRIX1)".into();
+        host.gpus[0].vendor = GpuVendor::Amd;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].uma_heap_gib = Some(36.29);
+        let opts = ProbeOptions { ctx: 8192, show_all: true, ..Default::default() };
+        let rows = evaluate_fit(&host, &opts);
+        // Even with 50 GiB RAM free and 52.4 GiB TTM, RADV's 36.29 GiB UMA heap (~34.48 GiB safe budget)
+        // matches `serve` / `info`: Q4/IQ4 fit resident while Q8_0 (37.2–38.1 GiB) selects StreamingMoe.
+        let q4_iq4 = rows.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "IQ4_XS").unwrap();
+        assert_eq!(q4_iq4.status, FitStatus::Recommended);
+        for id in ["qwen4-35b-a3b", "qwen36-35b-a3b"] {
+            let q8 = rows.iter().find(|e| e.model.id == id && e.quant.name == "Q8_0").unwrap();
+            assert_eq!(q8.status, FitStatus::StreamingMoe, "{id} Q8_0 must report StreamingMoe on 64 GiB Strix Point");
+        }
+        // Discrete RDNA dGPU with 24 GiB VRAM never advertises UMA MoE streaming.
+        host.matched_target_id = Some("amd-rdna-dgpu");
+        host.gpus[0].is_integrated = false;
+        host.gpus[0].effective_budget_gib = 24.0;
+        host.gpus[0].uma_heap_gib = None;
+        assert!(evaluate_fit(&host, &opts).iter().all(|e| e.status != FitStatus::StreamingMoe));
+        // Tight cgroup (1 GiB free) on Strix APU marks oversized MoE unrunnable.
+        host.matched_target_id = Some("amd-rdna-apu");
+        host.gpus[0].is_integrated = true;
+        host.gpus[0].effective_budget_gib = 52.4;
+        host.gpus[0].uma_heap_gib = Some(36.29);
+        host.ram_available_gib = Some(1.0);
+        assert!(evaluate_fit(&host, &opts).iter().all(|e| e.status != FitStatus::StreamingMoe));
+    }
+
+    #[test]
     fn vulkan_asr_needs_more_than_a_memory_fit() {
         let mut host = mock_mac(32.0, 23.0);
         host.matched_target_id = Some("intel-arc");
@@ -1533,6 +1614,54 @@ mod tests {
                 assert!(text.contains("Whisper Large v3 Turbo") && text.contains("Cohere Transcribe 2.0 Nano"));
             }
         }
+    }
+
+    #[test]
+    fn diariser_is_runnable_on_apple_intel_and_blackwell() {
+        let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
+        let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
+        assert!(row.status.runnable());
+        let text = render_probe(&mock_mac(16.0, 11.5), &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
+        assert!(text.contains("Nemotron-3-Diarization"));
+        let marked = |t: &str, name: &str| t.lines().any(|l| l.contains(name) && l.contains("diariser only"));
+        assert!(marked(&text, "Nemotron-3-Diarization"), "diariser row must say it only diarises:\n{text}");
+        assert!(!marked(&text, "Cohere Transcribe 2.0"), "a transcribing row must not carry the marker");
+        assert!(text.contains("Cohere Transcribe 2.0"));
+
+        for (name, vram) in [
+            ("NVIDIA RTX PRO 6000 Blackwell", 96.0),
+            ("NVIDIA GeForce RTX 5090", 32.0),
+            ("NVIDIA GeForce RTX 5060 Ti", 16.0),
+        ] {
+            let bw = mock_cuda_pair(name, vram, (12, 0), "nvidia-blackwell", 1);
+            let rows = evaluate_fit(&bw, &ProbeOptions::default());
+            let row = rows
+                .iter()
+                .find(|e| e.model.id == "nemotron-3-diarization")
+                .unwrap_or_else(|| panic!("diariser must be listed on {name}"));
+            assert!(row.status.runnable(), "{name}");
+            let bw_text = render_probe(&bw, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
+            assert!(marked(&bw_text, "Nemotron-3-Diarization"), "{name}:\n{bw_text}");
+        }
+
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].supports_asr = true;
+        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+        assert!(rows.iter().any(|e| e.model.id == "nemotron-3-diarization" && e.status.runnable()));
+        host.matched_target_id = Some("amd-rdna-apu");
+        host.gpus[0].vendor = GpuVendor::Amd;
+        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+        assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"));
+        for (target, cc) in [("nvidia-ampere", (8, 6)), ("nvidia-dgx-spark", (12, 1))] {
+            let cuda = mock_cuda_pair("CUDA", 24.0, cc, target, 1);
+            let rows = evaluate_fit(&cuda, &ProbeOptions { show_all: true, ..Default::default() });
+            assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"), "{target}");
+        }
+        let cpu = evaluate_fit(&cpu_only_host(32.0), &ProbeOptions { show_all: true, ..Default::default() });
+        assert!(!cpu.iter().any(|e| e.model.id == "nemotron-3-diarization"));
     }
 
     #[test]
@@ -1711,11 +1840,15 @@ mod tests {
         assert_eq!(v["matched_target"]["id"], "apple-silicon");
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
         let asr_rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(asr_rows.len(), 20); // 5 checkpoints x 4 presets
+        assert_eq!(asr_rows.len(), 21); // 5 transcribers x 4 presets + the diariser's one f16 row
         let mut asr_models: Vec<&str> = asr_rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
         asr_models.sort_unstable();
         asr_models.dedup();
-        assert_eq!(asr_models.len(), 5);
+        assert_eq!(asr_models.len(), 6);
+        let diar: Vec<_> = asr_rows.iter().filter(|r| r["model_id"] == "nemotron-3-diarization").collect();
+        assert_eq!(diar.len(), 1);
+        assert_eq!(diar[0]["transcribes"], false);
+        assert_eq!(diar[0]["runnable"], true);
         for (id, minimum) in [("cohere-transcribe-2.0", 4.02), ("whisper-large-v3", 2.65)] {
             let row = asr_rows.iter().find(|r| r["model_id"] == id && r["quant"] == "hybrid").unwrap();
             assert!(row["est_mem_per_gpu_gib"].as_f64().unwrap() >= minimum);
@@ -1871,6 +2004,7 @@ mod tests {
                 vram_total_gib: 128.0,
                 vram_free_gib: Some(118.0),
                 effective_budget_gib: 115.2,
+                uma_heap_gib: None,
                 detail: "sm_121, 48 SMs, UMA".into(),
                 cuda_cc: Some((12, 1)),
                 supports_asr: true,
@@ -2054,6 +2188,7 @@ mod tests {
                 vram_total_gib: ram_gib,
                 vram_free_gib: Some(budget_gib),
                 effective_budget_gib: budget_gib,
+                uma_heap_gib: None,
                 detail: "sm_121a, 48 SMs, UMA".into(),
                 cuda_cc: Some((12, 1)),
                 supports_asr: true,

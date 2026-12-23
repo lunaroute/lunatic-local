@@ -1216,13 +1216,14 @@ impl Q35HistoryCache {
         best.map(|(bi, ai, len, _)| (bi, ai, len))
     }
 
-    fn make_room(&mut self, needed_bytes: usize, need_anchor_slot: bool, pin_bank: Option<usize>) {
-        while (need_anchor_slot && self.total_anchors() >= self.max_anchors)
-            || (self.total_bytes + needed_bytes > self.max_bytes && self.total_anchors() > self.banks.len())
-        {
+    fn make_room(&mut self, needed_bytes: usize, need_anchor_slot: bool, pin_bank: &mut usize) -> bool {
+        let Some(limit) = self.max_bytes.checked_sub(needed_bytes) else { return false };
+        let full = |cache: &Self| cache.total_bytes > limit
+            || (need_anchor_slot && cache.total_anchors() >= cache.max_anchors);
+        while full(self) {
             let mut victim: Option<(usize, usize, u64)> = None;
             for (bi, b) in self.banks.iter().enumerate() {
-                if b.anchors.len() <= 1 {
+                if b.anchors.len() <= 1 || (!need_anchor_slot && bi == *pin_bank) {
                     continue;
                 }
                 for (ai, a) in b.anchors.iter().enumerate() {
@@ -1239,22 +1240,44 @@ impl Q35HistoryCache {
             }
         }
 
-        while self.total_bytes + needed_bytes > self.max_bytes && self.banks.len() > usize::from(pin_bank.is_some()) {
+        while full(self) {
             let victim = self
                 .banks
                 .iter()
                 .enumerate()
-                .filter(|(bi, _)| Some(*bi) != pin_bank)
+                .filter(|(bi, _)| *bi != *pin_bank)
                 .min_by_key(|(_, b)| b.last_used_tick)
                 .map(|(bi, _)| bi);
             if let Some(v) = victim {
                 self.banks.remove(v);
+                *pin_bank -= usize::from(v < *pin_bank);
                 self.recompute_bytes();
             } else {
-                break;
+                return false;
             }
         }
+        true
     }
+}
+
+#[test]
+fn history_admission_bounds_pinned_replacement_peak() {
+    let mut cache = Q35HistoryCache::new(3, 4, 2048);
+    for tick in 0..3 {
+        cache.banks.push(Q35HistoryBank {
+            tokens: vec![tick as u32], mtp_kv_len: 0, df_kv_len: 0, cap_rows: 0,
+            kv_bank: None, df_kv_bufs: vec![], anchors: vec![], kv_bytes: 512, last_used_tick: tick,
+        });
+    }
+    cache.recompute_bytes();
+    let mut pin = 1;
+    assert!(cache.make_room(1024, true, &mut pin));
+    assert_eq!(cache.banks[pin].tokens, [1]);
+    cache.banks[pin].kv_bytes = 1024;
+    cache.recompute_bytes();
+    assert!(!cache.make_room(1536, true, &mut pin)); // old and new coexist during the blit
+    assert_eq!(cache.banks[pin].tokens, [1]);
+    assert_eq!(cache.total_bytes, 1024);
 }
 
 pub struct Qwen35Gpu {
@@ -1269,6 +1292,8 @@ pub struct Qwen35Gpu {
     last_prefix_report: prefix_cache::PrefixReport,
     governor: SpecGovernor,
     think_tok_id: Option<u32>,
+    // Drain outstanding writes before releasing their destinations (field drop order).
+    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
     keep: Vec<Buf>,
     #[allow(dead_code)]
     pipes: Vec<Pipe>,
@@ -1331,7 +1356,6 @@ pub struct Qwen35Gpu {
     emb_row_bytes: usize,
     tok_hist: Vec<u32>,
     mrope_delta: Cell<i32>,
-    moe_streamer: Option<crate::moe_stream::ModelMoeStreamer>,
     stream_bridges: std::collections::HashMap<usize, Vec<RecordedCmd>>,
     stream_shexp_only: std::collections::HashMap<usize, Vec<RecordedCmd>>,
     stream_hit_shexp: std::collections::HashMap<usize, Vec<RecordedCmd>>,
@@ -1547,10 +1571,19 @@ impl Qwen35Gpu {
         batch_m: usize,
         load_mtp: bool,
     ) -> Result<Self> {
-        Self::build(g, cfg, sc, gpu, ctx, batch_m, load_mtp, false, None)
+        Self::new_planned(g, cfg, sc, gpu, ctx, batch_m, load_mtp, None, #[cfg(target_os = "linux")] None)
     }
 
     pub fn with_dflash(g: &Gguf, cfg: &Qwen35Config, sc: &Sidecar, gpu: &Gpu, ctx: u32, path: &std::path::Path) -> Result<Self> {
+        Self::new_planned(g, cfg, sc, gpu, ctx, 1, false, Some(path), #[cfg(target_os = "linux")] None)
+    }
+
+    pub fn new_planned(g: &Gguf, cfg: &Qwen35Config, sc: &Sidecar, gpu: &Gpu, ctx: u32,
+        batch_m: usize, load_mtp: bool, draft_path: Option<&std::path::Path>,
+        #[cfg(target_os = "linux")] plan: Option<&crate::moe_stream::linux::LoadPlan>) -> Result<Self> {
+        let Some(path) = draft_path else {
+            return Self::build(g, cfg, sc, gpu, ctx, batch_m, load_mtp, false, None, #[cfg(target_os = "linux")] plan);
+        };
         // Validate DFlash metadata BEFORE allocating the target GPU graph so an incompatible `--draft`
         // file fails in < 1 ms without double-allocating target weights in `MTLResidencySet`!
         let draft_probe = Gguf::open(path)?;
@@ -1572,6 +1605,7 @@ impl Qwen35Gpu {
             auto,
             true,
             Some(&dcfg.target_layers),
+            #[cfg(target_os = "linux")] plan,
         )?;
         model.load_dflash(gpu, g, sc, path)?;
         Ok(model)
@@ -1579,7 +1613,8 @@ impl Qwen35Gpu {
 
     #[allow(clippy::too_many_arguments)]
     fn build(g: &Gguf, cfg: &Qwen35Config, sc: &Sidecar, gpu: &Gpu, ctx: u32,
-        batch_m: usize, load_mtp: bool, dflash: bool, df_tap_layers: Option<&[usize]>) -> Result<Self> {
+        batch_m: usize, load_mtp: bool, dflash: bool, df_tap_layers: Option<&[usize]>,
+        #[cfg(target_os = "linux")] plan: Option<&crate::moe_stream::linux::LoadPlan>) -> Result<Self> {
         let e = cfg.n_embd as usize;
         let nh = cfg.head_count as usize;
         let nkv = cfg.head_count_kv as usize;
@@ -1803,6 +1838,7 @@ impl Qwen35Gpu {
                 k_exp,
                 m_cap,
                 kv_res,
+                #[cfg(target_os = "linux")] plan,
             )?;
             for (il, blk) in blocks.iter_mut().enumerate() {
                 if let Q35FfnW::Moe {
@@ -1954,6 +1990,8 @@ impl Qwen35Gpu {
             std::env::var("LUNATIC_SINGLE_BANK").ok().as_deref(),
             Some("1" | "true")
         );
+        #[cfg(target_os = "linux")]
+        let single_bank = single_bank || plan.is_some_and(|p| !p.history);
         let max_banks = if single_bank {
             1
         } else if cfg!(target_os = "macos") {
@@ -1972,7 +2010,13 @@ impl Qwen35Gpu {
             (gdn_state_bytes * 4).max(160 << 20)
         };
         let cap_budget = if is_moe_streaming { 256 << 20 } else { 1536 << 20 };
-        let max_budget = (free_est / 3).clamp(min_budget, cap_budget);
+        let max_budget = (free_est / 3).clamp(min_budget, cap_budget.max(min_budget));
+        #[cfg(target_os = "linux")]
+        let max_budget = match plan {
+            Some(p) => (128usize << 20).max((gdn_state_bytes + gdn_conv_bytes) * 2)
+                + if p.history { 128 << 20 } else { 0 },
+            None => max_budget,
+        };
         let history_cache = Q35HistoryCache::new(max_banks, max_anchors, max_budget);
 
         // Decode scratch buffers
@@ -2960,7 +3004,10 @@ impl Qwen35Gpu {
             .get(&m)
             .context("missing stream_miss_down_and_next")?;
         let miss_next_m = self.stream_miss_and_next.get(&m).context("missing stream_miss_and_next")?;
-        let mut secs = gpu.submit_recorded(&bridges[0])?;
+        // SAFETY: every command uses this graph's storage, which outlives the scoped guard.
+        let submit = |cmd: &RecordedCmd| unsafe { gpu.submit_recorded_async(cmd) }
+            .map(|tk| crate::moe_stream::StreamWork::new(gpu, tk));
+        let mut secs = submit(&bridges[0])?.wait()?;
         for il in 0..n_layer {
             let plan = if m == 1 {
                 streamer.prepare_decode_m1_pipelined(
@@ -2985,9 +3032,9 @@ impl Qwen35Gpu {
             };
             let dst_ids_buf = if m == 1 { self.i_exp_ids } else { self.i_exp_dedup };
             match plan {
-                crate::moe_stream::DecodeM1Plan::AllHit { pin_gen } => {
-                    if m == 1 {
-                        streamer.enqueue_deep_lookahead(
+                crate::moe_stream::DecodeM1Plan::AllHit { pin_gen: _ } => {
+                    let la_snap = if m == 1 {
+                        streamer.snapshot_lookahead(
                             gpu,
                             &self.keep,
                             il,
@@ -2995,11 +3042,15 @@ impl Qwen35Gpu {
                             self.i_la_ids,
                             self.i_la_rw,
                             k_exp,
-                            pin_gen,
-                        )?;
+                        )?
+                    } else {
+                        None
+                    };
+                    let next_gpu = submit(&bridges[il + 1])?;
+                    if let Some(ref snap) = la_snap {
+                        streamer.enqueue_lookahead_snapshot(&self.keep, snap)?;
                     }
-                    let tk = gpu.submit_recorded_async(&bridges[il + 1])?;
-                    secs += gpu.wait_cmd(tk)?;
+                    secs += next_gpu.wait()?;
                 }
                 crate::moe_stream::DecodeM1Plan::SplitHitMiss {
                     class_idx,
@@ -3011,7 +3062,7 @@ impl Qwen35Gpu {
                     // Stage A: GPU computes Shared Expert + all `SLOT_ALL_READY` Hit Experts
                     // while SSD streams `pending_slots` (`w13 + up` prioritized ahead of `down`)!
                     let hit_cmd = if has_any_hit { &hit_sh_m[il] } else { &sh_only_m[il] };
-                    let hit_tk = gpu.submit_recorded_async(hit_cmd)?;
+                    let hits = submit(hit_cmd)?;
                     if m == 1 {
                         streamer.enqueue_deep_lookahead(
                             gpu,
@@ -3024,21 +3075,18 @@ impl Qwen35Gpu {
                             pin_gen,
                         )?;
                     }
-                    secs += gpu.wait_cmd(hit_tk)?;
+                    secs += hits.wait()?;
                     let all_ready = streamer.wait_slots_gate_up_ready(class_idx, &pending_slots)?;
                     gpu.write_buf_at(&self.keep[dst_ids_buf], 0, bytemuck::cast_slice(&miss_ids))?;
 
                     if all_ready {
-                        let next_tk = gpu.submit_recorded_async(&miss_next_m[il])?;
-                        secs += gpu.wait_cmd(next_tk)?;
+                        secs += submit(&miss_next_m[il])?.wait()?;
                     } else {
                         // Stage B1: `gate + up` are in memory while `down` is STILL streaming from SSD!
                         // Launch `w_gate_exps + w_up_exps + SwiGLU` on GPU in parallel with `down` SSD I/O!
-                        let gu_tk = gpu.submit_recorded_async(&miss_gu_m[il])?;
-                        secs += gpu.wait_cmd(gu_tk)?;
+                        secs += submit(&miss_gu_m[il])?.wait()?;
                         streamer.wait_slots_all_ready(class_idx, &pending_slots)?;
-                        let dn_tk = gpu.submit_recorded_async(&miss_dn_next_m[il])?;
-                        secs += gpu.wait_cmd(dn_tk)?;
+                        secs += submit(&miss_dn_next_m[il])?.wait()?;
                     }
                 }
             }
@@ -3590,8 +3638,6 @@ impl Qwen35Gpu {
             Some(df) if has_df_here => (df.runner.cfg.n_layer, df.runner.kv_row_bytes()),
             _ => (0, 0),
         };
-        let per_row_kv = self.total_kv_layers * self.kv_row_bytes + n_df * 2 * df_row_b;
-
         let cur_cap = self.history_cache.banks[bi].cap_rows;
         let need_cap = if len > cur_cap {
             len.max(Q35_BANK_GROW_STRIDE)
@@ -3602,23 +3648,25 @@ impl Qwen35Gpu {
             cur_cap
         };
         let need_df_alloc = n_df > 0 && self.history_cache.banks[bi].df_kv_bufs.is_empty();
-        let grow_bytes = need_cap.saturating_sub(cur_cap) * per_row_kv
-            + if need_df_alloc { cur_cap * n_df * 2 * df_row_b } else { 0 };
-        let anchor_unit = self.gdn_state_bytes + self.gdn_conv_bytes + 3 * e_bytes;
+        // Old buffers stay live until their GPU copies finish. Admit the entire replacement.
+        let mut grow_bytes = 0;
+        if need_cap > cur_cap {
+            grow_bytes += (need_cap * self.total_kv_layers * self.kv_row_bytes).max(16);
+        }
+        if need_cap > cur_cap || need_df_alloc {
+            grow_bytes += n_df * 2 * (need_cap * df_row_b).max(16);
+        }
+        let anchor_unit = self.gdn_state_bytes.max(16) + self.gdn_conv_bytes.max(16)
+            + e_bytes.max(16) + (2 * e_bytes).max(16);
         let existing_same = self.history_cache.banks[bi]
             .anchors
             .iter()
             .any(|a| a.len == len && common_prefix_len_u32(&self.history_cache.banks[bi].tokens, &self.tok_hist) >= len);
         let need_bytes = grow_bytes + if existing_same { 0 } else { anchor_unit };
-        if need_bytes > self.history_cache.max_bytes {
+        let admitted = self.history_cache.make_room(need_bytes, !existing_same, &mut bi);
+        self.active_bank = Some(bi);
+        if !admitted {
             return Ok(());
-        }
-
-        let banks_before = self.history_cache.banks.len();
-        self.history_cache.make_room(need_bytes, !existing_same, Some(bi));
-        if self.history_cache.banks.len() != banks_before {
-            bi = bi.min(self.history_cache.banks.len() - 1);
-            self.active_bank = Some(bi);
         }
 
         let common = common_prefix_len_u32(&self.history_cache.banks[bi].tokens, &self.tok_hist);
@@ -3631,8 +3679,9 @@ impl Qwen35Gpu {
         }
 
         // Grow bank KV storage on demand in `512`-row increments via GPU-to-GPU blits.
-        if need_cap > self.history_cache.banks[bi].cap_rows || need_df_alloc {
-            let eff_cap = need_cap.max(Q35_BANK_GROW_STRIDE);
+        if need_cap > cur_cap || need_df_alloc {
+            let eff_cap = need_cap;
+            let mut replacement_kv = None;
             if eff_cap > self.history_cache.banks[bi].cap_rows || self.history_cache.banks[bi].kv_bank.is_none() {
                 let new_kv_b = gpu.alloc((self.total_kv_layers * eff_cap * self.kv_row_bytes).max(16) as u64)?;
                 if common > 0 {
@@ -3652,7 +3701,7 @@ impl Qwen35Gpu {
                         let _ = gpu.run_items(&g_items, 1)?;
                     }
                 }
-                self.history_cache.banks[bi].kv_bank = Some(new_kv_b);
+                replacement_kv = Some(new_kv_b);
             }
             if n_df > 0 && (eff_cap > self.history_cache.banks[bi].cap_rows || self.history_cache.banks[bi].df_kv_bufs.is_empty()) {
                 let mut new_df = Vec::with_capacity(n_df);
@@ -3673,13 +3722,14 @@ impl Qwen35Gpu {
                 }
                 self.history_cache.banks[bi].df_kv_bufs = new_df;
             }
-            let df_alloc = if self.history_cache.banks[bi].df_kv_bufs.is_empty() {
-                0
-            } else {
-                eff_cap * self.history_cache.banks[bi].df_kv_bufs.len() * 2 * df_row_b
-            };
-            self.history_cache.banks[bi].cap_rows = eff_cap;
-            self.history_cache.banks[bi].kv_bytes = self.total_kv_layers * eff_cap * self.kv_row_bytes + df_alloc;
+            let bank = &mut self.history_cache.banks[bi];
+            if replacement_kv.is_some() {
+                bank.kv_bank = replacement_kv;
+            }
+            bank.cap_rows = eff_cap;
+            bank.kv_bytes = (self.total_kv_layers * eff_cap * self.kv_row_bytes).max(16)
+                + bank.df_kv_bufs.iter().map(|(k, v)| (k.size + v.size) as usize).sum::<usize>();
+            self.history_cache.recompute_bytes();
         }
 
         self.history_cache.tick += 1;
@@ -3703,6 +3753,7 @@ impl Qwen35Gpu {
                 approx_bytes: anchor_unit,
                 last_used_tick: tick,
             });
+            self.history_cache.recompute_bytes();
             self.history_cache.banks[bi].anchors.len() - 1
         };
 
@@ -3792,7 +3843,6 @@ impl Qwen35Gpu {
             }
             a.has_df_kv |= has_df_here;
         }
-        self.history_cache.recompute_bytes();
         Ok(())
     }
 

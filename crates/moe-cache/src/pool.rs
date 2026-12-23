@@ -30,6 +30,7 @@ struct SlotMeta {
     seg: Segment,
     last_touch_tick: u64,
     pinned_gen: u64,
+    reservation: u64,
     prior_score: f32,
     mass_ema: f32,
     bundle_kib: u32,
@@ -200,6 +201,7 @@ impl ExpertSlotPool {
                     seg: Segment::Free,
                     last_touch_tick: 0,
                     pinned_gen: 0,
+                    reservation: 0,
                     prior_score: 0.0,
                     mass_ema: 0.125,
                     bundle_kib: ((cfg.bundle_stride >> 10) as u32).max(1),
@@ -238,6 +240,10 @@ impl ExpertSlotPool {
         self.cur_gen
     }
 
+    pub fn reservation(&self, slot: u32) -> u64 {
+        self.slots[slot as usize].reservation
+    }
+
     pub fn current_generation(&self) -> u64 {
         self.cur_gen
     }
@@ -266,6 +272,7 @@ impl ExpertSlotPool {
                 seg,
                 last_touch_tick: self.tick,
                 pinned_gen: 0,
+                reservation: self.tick,
                 prior_score: prior_score.max(0.0),
                 mass_ema: 0.25,
                 bundle_kib: bundle_kib.max(1),
@@ -420,6 +427,27 @@ impl ExpertSlotPool {
         let mut misses = Vec::new();
         let mut hits = 0u32;
 
+        // Reject an unsatisfiable batch before changing ownership, pins or statistics.
+        if self.free_list.len() < req_eids.len() {
+            let mut missing = Vec::new();
+            for &(eid, _) in req_eids {
+                if self.lookup_only(phys_layer, eid).is_none() && !missing.contains(&eid) {
+                    missing.push(eid);
+                }
+            }
+            let needed = missing.len().saturating_sub(self.free_list.len());
+            if needed > 0 {
+                let victims = self.slots.iter().enumerate().filter(|(i, m)| {
+                    m.pinned_gen < self.cur_gen && m.owner.is_some_and(|k| {
+                        k.phys_layer != phys_layer || !req_eids.iter().any(|&(id, _)| id == k.eid)
+                    }) && is_slot_evictable(*i as u32)
+                }).take(needed).count();
+                if victims < needed {
+                    bail!("ExpertSlotPool exhausted: need {needed} eligible victims, found {victims}");
+                }
+            }
+        }
+
         // First pass: pin ALL already-resident hits BEFORE choosing any eviction victims
         // so an expert requested at index `j > i` in the same batch is NEVER evicted by a miss at `i`!
         let mut hit_slots: Vec<Option<u32>> = Vec::with_capacity(req_eids.len());
@@ -480,6 +508,7 @@ impl ExpertSlotPool {
                 seg: Segment::Window,
                 last_touch_tick: self.tick,
                 pinned_gen: eff_pin,
+                reservation: self.tick,
                 prior_score: 0.0,
                 mass_ema: rw.clamp(0.01, 1.0),
                 bundle_kib: bundle_kib.max(1),
@@ -505,6 +534,43 @@ impl ExpertSlotPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moe_pending_demand_joins_prediction_without_recycling_its_writer() {
+        let mut pool = ExpertSlotPool::new(PoolConfig { total_slots: 5, bundle_stride: 16384 });
+        let prediction = pool.resolve_layer(1, &[(7, 1.)], 16, 1, true, |_| 0).unwrap();
+        let slot = prediction.slot_ids[0];
+        let epoch = pool.reservation(slot);
+        let generation = pool.advance_generation();
+        let full = [(1, 1.), (2, 1.), (3, 1.), (4, 1.)];
+        let demand = pool.resolve_layer_guarded(0, &full, 16, generation, false, |_| 0, |id| id != slot).unwrap();
+        assert_eq!(demand.misses.len(), 4);
+        assert!(!demand.slot_ids.contains(&slot));
+        let generation = pool.advance_generation();
+        let joined = pool.resolve_layer_guarded(1, &[(7, 1.)], 16, generation, false, |_| 0, |id| id != slot).unwrap();
+        assert!(joined.misses.is_empty());
+        assert_eq!(joined.slot_ids, [slot]);
+        assert_eq!(pool.reservation(slot), epoch);
+        let generation = pool.advance_generation();
+        pool.resolve_layer_guarded(2, &[(5, 1.)], 16, generation, false, |_| 0, |id| id == slot).unwrap();
+        assert_ne!(pool.reservation(slot), epoch, "a stale completion could publish after reuse");
+    }
+
+    #[test]
+    fn guarded_batch_is_atomic() {
+        let mut pool = ExpertSlotPool::new(PoolConfig { total_slots: 2, bundle_stride: 16384 });
+        let first = pool.resolve_layer(0, &[(0, 1.), (1, 1.)], 16, 1, false, |_| 0).unwrap();
+        let generation = pool.advance_generation();
+        let result = pool.resolve_layer_guarded(1, &[(2, 1.), (3, 1.)], 16, generation, false, |_| 0, |sid| sid == first.slot_ids[0]);
+        assert!(result.is_err());
+        assert_eq!(pool.lookup_only(1, 2), None);
+        assert_eq!(pool.lookup_only(0, 0), Some(first.slot_ids[0]));
+        assert_eq!(pool.lookup_only(0, 1), Some(first.slot_ids[1]));
+        assert_eq!(pool.stats.misses, 2);
+        let repeated = pool.resolve_layer_guarded(1, &[(2, 1.), (2, 1.)], 16, generation, false, |_| 0, |sid| sid == first.slot_ids[0]).unwrap();
+        assert_eq!(repeated.misses.len(), 1);
+        assert_eq!(repeated.slot_ids, [first.slot_ids[0]; 2]);
+    }
 
     #[test]
     fn wtiny_lfu_protects_hot_decode_experts_from_one_hit_prefill_scans_and_never_evicts_batch_siblings() {

@@ -1,0 +1,97 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "asr_common.glsl"
+#include "diar_gelu.glsl"
+// Bindings and push constants: kernels::nemotron3_diar. SIMD32 throughout.
+
+float gathered(uint i) {
+    uint row = u2[gx];
+    return row == 0xffffffffu ? b1[i] : b0[row*pc.a1+i];
+}
+
+void gatherLn() {
+    uint d = pc.a1;
+    float sum = 0;
+    for (uint i = tid; i < d; i += 128) sum += gathered(i);
+    float mean = groupSum(vec2(sum,0)).x / float(d);
+    barrier(); // groupSum reuses the subgroup partials
+    float sq = 0;
+    for (uint i = tid; i < d; i += 128) {
+        float v = gathered(i)-mean;
+        sq += v*v;
+    }
+    float inv = inversesqrt(groupSum(vec2(sq,0)).x/float(d)+pc.f0);
+    for (uint i = tid; i < d; i += 128)
+        b5[gx*d+i] = (gathered(i)-mean)*inv*b3[i]+b4[i];
+}
+
+void splitRope() {
+    uint dh = pc.a2, width = pc.a1*dh, mid = dh/2;
+    for (uint j = tid; j < width/2; j += 256) {
+        uint i = j%mid, head = j/mid;
+        uint src = gx*3*width+head*dh+i, dst = (head*pc.a0+gx)*dh+i;
+        uint pos = (gx*mid+i)*2;
+        vec2 cs = vec2(b1[pos], b1[pos+1]);
+        vec2 lo = vec2(h0[src], h0[src+width]);
+        vec2 hi = vec2(h0[src+mid], h0[src+mid+width]);
+        vec2 a = lo*cs.x-hi*cs.y, b = hi*cs.x+lo*cs.y;
+        h2[dst] = float16_t(a.x); h2[dst+mid] = float16_t(b.x);
+        h3[dst] = float16_t(a.y); h3[dst+mid] = float16_t(b.y);
+        h4[dst] = h0[src+2*width]; h4[dst+mid] = h0[src+2*width+mid];
+    }
+}
+
+shared float activity[64];
+void headOut() {
+    // One subgroup per 10 ms sub-frame, eight speakers per sub-frame.
+    uint d = pc.a1, row = gx*8+sg;
+    for (uint j = 0; j < 8; ++j) {
+        float sum = 0;
+        for (uint i = lane; i < d; i += 32)
+            sum += max(float(h0[row*d+i])+b1[i],0.0)*b2[j*d+i];
+        float logit = subgroupAdd(sum)+b3[j];
+        if (lane == 0) {
+            b4[row*8+j] = logit;
+            activity[sg*8+j] = sigmoid(logit);
+        }
+    }
+    barrier();
+    if (tid < 8) {
+        float sum = 0;
+        for (uint s = 0; s < 8; ++s) sum += activity[s*8+tid];
+        b5[gx*8+tid] = sum/8.0;
+    }
+}
+
+void splitLn() {
+    uint d = pc.a0, base = gx*d;
+    vec2 stats = vec2(0);
+    for (uint i = tid; i < d; i += 256) {
+        float x = b0[base+i];
+        if (pc.a1 != 0) {
+            float sum = 0;
+            for (uint s = 0; s < pc.a1; ++s) sum += b4[s*pc.a2*d+base+i];
+            x += sum+b5[i];
+            b0[base+i] = x;
+        }
+        stats += vec2(x,x*x);
+    }
+    stats = groupSum(stats)/float(d);
+    float inv = inversesqrt(max(0.0, stats.y-stats.x*stats.x)+pc.f0);
+    for (uint i = tid; i < d; i += 256)
+        h3[base+i] = float16_t((b0[base+i]-stats.x)*inv*b1[i]+b2[i]);
+}
+
+void main() {
+    if (OP == 0) gatherLn();
+    else if (OP == 1) splitRope();
+    else if (OP == 2 || OP == 3) {
+        for (uint j = 0; j < 4; ++j) {
+            uint i = idx*4+j, p = gy*pc.a0+i;
+            if (i >= pc.a0) break;
+            float x = float(h0[p])+b1[i];
+            h0[p] = float16_t(OP == 2 ? gelu(x) : (pc.a2 == 1 ? max(x,0.0) : x));
+        }
+    } else if (OP == 4) headOut();
+    else if (OP == 5) splitLn();
+}

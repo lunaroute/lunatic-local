@@ -23,11 +23,12 @@ fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     let vk_shaders = std::path::Path::new("../vk/shaders").canonicalize().expect("shader dir");
     println!("cargo:rerun-if-changed={}", vk_shaders.join("asr_common.glsl").display());
+    println!("cargo:rerun-if-changed={}", vk_shaders.join("diar_gelu.glsl").display());
     println!("cargo:rerun-if-changed={}", vk_shaders.join("gemv_tables.inc").display());
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32", "hunyuan_attn"]) {
+    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32", "hunyuan_attn"]) {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
@@ -49,9 +50,10 @@ fn main() {
         std::fs::copy(format!("{out}/{shader}.spv"), format!("{out}/{shader}_sc.spv"))
             .unwrap_or_else(|e| panic!("copy {shader}.spv -> {shader}_sc.spv: {e}"));
     }
-    // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm, qwen4_moe_mm, nemotron_h_moe_mm & QSA!
+    // Compile backend-specific variants without changing the generic pipelines.
     for (shader, variant, flags) in [
         ("qwen4_mm", "wmma", &["-DRDNA3_WMMA=1"][..]),
+        ("qwen4_mm", "diar", &["-DDIAR_GELU=1"]),
         ("qwen4_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
         ("nemotron_h_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
         ("qwen4_qsa_idx", "wmma", &["-DRDNA3_WMMA=1"]),
@@ -61,6 +63,7 @@ fn main() {
     ] {
         let tmp = format!("{out}/{shader}_combined.comp");
         let ok = Command::new("glslc")
+            .arg(format!("-I{}", vk_shaders.display()))
             .args([
                 "--target-env=vulkan1.3", "-O",
             ])
@@ -71,7 +74,7 @@ fn main() {
             ])
             .status()
             .expect("glslc");
-        assert!(ok.success(), "glslc failed for {shader}_wmma");
+        assert!(ok.success(), "glslc failed for {shader}_{variant}");
     }
 }
 
@@ -184,8 +187,8 @@ fn main() {
             std::fs::write(&p, pack_stub_metal()).unwrap_or_else(|e| panic!("write {w}.spv: {e}"));
         }
     }
-    // macOS-only native Metal shaders (no Vulkan GLSL counterpart needed yet).
-    for mshader in ["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops"] {
+    // Native Metal ASR shaders built separately from OWNED.
+    for mshader in ["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops"] {
         let msl_path = metal_dir.join(format!("{mshader}.metal"));
         println!("cargo:rerun-if-changed={}", msl_path.display());
         let msl = std::fs::read_to_string(&msl_path)

@@ -23,6 +23,20 @@ pub struct MoeBundleOpts {
     pub direct_gguf: bool,
 }
 
+pub struct MoeLayout {
+    pub header: SidecarHeader,
+    pub file_bytes: u64,
+    pub peak_scratch_bytes: u64,
+    plans: Vec<LayerPlan>,
+}
+
+struct LayerPlan {
+    group: ExpertBundleGroup,
+    w13_name: String,
+    up_name: Option<String>,
+    dn_name: String,
+}
+
 fn align_up(v: u64, a: u64) -> u64 {
     if a <= 1 {
         v
@@ -31,11 +45,20 @@ fn align_up(v: u64, a: u64) -> u64 {
     }
 }
 
-fn align_up_u32(v: u32, a: u32) -> u32 {
-    if a <= 1 {
-        v
-    } else {
-        v.div_ceil(a) * a
+#[cfg(target_os = "linux")]
+fn disable_bundle_compression(file: &File) {
+    use std::os::fd::AsRawFd;
+    const FS_NOCOMP_FL: libc::c_int = 0x400;
+    let fd = file.as_raw_fd();
+    let mut flags: libc::c_int = 0;
+    unsafe {
+        let mut fs = std::mem::zeroed();
+        if libc::fstatfs(fd, &mut fs) == 0 && fs.f_type == libc::BTRFS_SUPER_MAGIC
+            && libc::ioctl(fd, libc::FS_IOC_GETFLAGS, &mut flags) == 0
+        {
+            flags |= FS_NOCOMP_FL;
+            libc::ioctl(fd, libc::FS_IOC_SETFLAGS, &flags);
+        }
     }
 }
 
@@ -56,12 +79,13 @@ fn group_key(name: &str) -> String {
     name.to_string()
 }
 
-fn sha256_file(path: &Path) -> Result<[u8; 32]> {
-    let mut f = File::open(path)?;
+fn sha256_file(f: &File) -> Result<[u8; 32]> {
+    let mut offset = 0;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 8 << 20];
     loop {
-        let n = std::io::Read::read(&mut f, &mut buf)?;
+        let n = f.read_at(&mut buf, offset)?;
+        offset += n as u64;
         if n == 0 {
             break;
         }
@@ -262,7 +286,7 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
 
     let total = align_up(codes_at.max(params_at), align);
 
-    let meta = std::fs::metadata(&g.path)?;
+    let meta = g.shard_files()[0].metadata()?;
     hdr.data_start = data_start;
     hdr.src_size = meta.size();
     hdr.src_mtime_ns = (meta.mtime() as u128) * 1_000_000_000
@@ -304,17 +328,12 @@ pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
 
     // 5. the source is no longer needed in cache; the sidecar is the hot file
     #[cfg(target_os = "linux")]
-    if let Ok(c) = std::ffi::CString::new(g.path.to_string_lossy().as_bytes()) {
-        unsafe {
-            let fd = libc::open(c.as_ptr(), libc::O_RDONLY);
-            if fd >= 0 {
-                libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
-                libc::close(fd);
-            }
-        }
+    unsafe {
+        use std::os::fd::AsRawFd;
+        libc::posix_fadvise(g.shard_files()[0].as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
     }
 
-    hdr.src_sha256 = sha256_file(&g.path).unwrap_or([0; 32]);
+    hdr.src_sha256 = sha256_file(&g.shard_files()[0]).unwrap_or([0; 32]);
     // header carries the digest, so rewrite it now that we have it
     {
         let f = std::fs::OpenOptions::new().write(true).open(out)?;
@@ -412,13 +431,10 @@ fn repack_q6k_codes_to_q6kp(src: &[u8], n_rows: usize, k: usize) -> Vec<u8> {
     out_bytes
 }
 
-pub fn build_moe_streaming(
-    g: &Gguf,
-    out: &Path,
-    align: u64,
-    opts: MoeBundleOpts,
-) -> Result<SidecarHeader> {
+pub fn plan_moe_streaming(g: &Gguf, align: u64, opts: &MoeBundleOpts) -> Result<MoeLayout> {
     let eff_align = align.max(BUNDLE_ALIGN);
+    ensure!(eff_align.is_power_of_two() && eff_align <= u32::MAX as u64, "invalid sidecar alignment");
+    let checked_align = |n: u64| n.checked_next_multiple_of(eff_align).ok_or_else(|| anyhow!("layout alignment overflow"));
     let arch = g.meta.get_str("general.architecture").unwrap_or("");
     let is_qwen4 = arch == "qwen4exp";
     let has_separate_output = g.tensors.iter().any(|t| t.name == "output.weight");
@@ -456,6 +472,7 @@ pub fn build_moe_streaming(
         })?;
         if t.dims.len() == 3 {
             if let Some((il, role)) = parse_moe_exp_tensor(&t.name) {
+                ensure!(t.dims.iter().all(|&n| n > 0 && n <= u32::MAX as u64), "invalid expert dimensions: {}", t.name);
                 let ent = Entry::new(t.name.clone(), canonical, t.dims.clone());
                 let slot = layer_exps.entry(il).or_default();
                 match role {
@@ -501,17 +518,11 @@ pub fn build_moe_streaming(
         false
     } else {
         opts.pin_params.unwrap_or_else(|| {
-            total_exp_params == 0 || total_exp_params * 100 <= (total_exp_codes + total_exp_params) * 6
+            total_exp_params as u128 * 100 <= (total_exp_codes as u128 + total_exp_params as u128) * 6
         })
     };
 
     // Construct placeholder bundle descriptors (so header byte length is exact before offset assignment).
-    struct LayerPlan {
-        group: ExpertBundleGroup,
-        w13_name: String,
-        up_name: Option<String>,
-        dn_name: String,
-    }
     let mut plans: Vec<LayerPlan> = Vec::with_capacity(layer_exps.len());
 
     for (&il, raw) in &layer_exps {
@@ -545,15 +556,19 @@ pub fn build_moe_streaming(
 
         ensure!(n_exp > 0 && n_exp <= u16::MAX as u32, "blk.{il} invalid n_experts {n_exp}");
         let ne_u64 = n_exp as u64;
-        let w13_c_per = (w13.codes_len / ne_u64) as u32;
-        let w13_p_per = (w13.params_len / ne_u64) as u32;
+        let per = |n: u64| -> Result<u32> {
+            ensure!(n % ne_u64 == 0, "blk.{il} expert splits a quantization block");
+            Ok(u32::try_from(n / ne_u64)?)
+        };
+        let w13_c_per = per(w13.codes_len)?;
+        let w13_p_per = per(w13.params_len)?;
         let (up_canon, up_c_per, up_p_per) = if let Some(up) = up_opt {
-            (up.canonical, (up.codes_len / ne_u64) as u32, (up.params_len / ne_u64) as u32)
+            (up.canonical, per(up.codes_len)?, per(up.params_len)?)
         } else {
             (w13.canonical, 0, 0)
         };
-        let dn_c_per = (dn.codes_len / ne_u64) as u32;
-        let dn_p_per = (dn.params_len / ne_u64) as u32;
+        let dn_c_per = per(dn.codes_len)?;
+        let dn_p_per = per(dn.params_len)?;
 
         let sub_lens = if pin_all_params {
             [w13_c_per, up_c_per, dn_c_per, 0, 0, 0]
@@ -563,7 +578,7 @@ pub fn build_moe_streaming(
         let mut sub_offs = [0u32; 6];
         let mut cur = 0u32;
         for idx in 0..6 {
-            cur = align_up_u32(cur, SUB_ALIGN);
+            cur = cur.checked_next_multiple_of(SUB_ALIGN).ok_or_else(|| anyhow!("bundle alignment overflow"))?;
             sub_offs[idx] = cur;
             cur = cur
                 .checked_add(sub_lens[idx])
@@ -586,7 +601,8 @@ pub fn build_moe_streaming(
         let (pinned_params_offs, pinned_params_lens) = if opts.direct_gguf {
             let loc = |nm: &str| -> Result<(u64, u64)> {
                 let (sh, off, nb) = g.tensor_file_location(nm)?;
-                ensure!(sh < 256 && off < (1u64 << 56), "GGUF shard/offset overflow on {nm}");
+                ensure!(sh < 256 && off < (1u64 << 56) && nb % ne_u64 == 0 && g.tensor_bytes(nm)?.len() as u64 == nb,
+                    "invalid GGUF shard/offset on {nm}");
                 Ok((((sh as u64) << 56) | off, nb / ne_u64))
             };
             let (o0, l0) = loc(&w13.name)?;
@@ -645,7 +661,7 @@ pub fn build_moe_streaming(
         tensors: entries.clone(),
         bundles: plans.iter().map(|p| p.group.clone()).collect(),
     };
-    let data_start = align_up(hdr.to_bytes().len() as u64, eff_align);
+    let data_start = checked_align(hdr.to_bytes().len() as u64)?;
 
     // Layout trunk codes, then trunk params, then optional pinned expert params, then 16 KiB-aligned expert bundles!
     let mut codes_at = data_start;
@@ -656,38 +672,38 @@ pub fn build_moe_streaming(
             j += 1;
         }
         entries[i].starts_group = true;
-        codes_at = align_up(codes_at, eff_align);
+        codes_at = checked_align(codes_at)?;
         for e in entries[i..j].iter_mut() {
             e.codes_off = codes_at;
-            codes_at += e.codes_len;
+            codes_at = codes_at.checked_add(e.codes_len).ok_or_else(|| anyhow!("codes overflow"))?;
         }
         i = j;
     }
 
-    let mut params_at = align_up(codes_at, eff_align);
+    let mut params_at = checked_align(codes_at)?;
     let mut i = 0;
     while i < entries.len() {
         let mut j = i;
         while j < entries.len() && (j == i || !entries[j].starts_group) {
             j += 1;
         }
-        params_at = align_up(params_at, eff_align);
+        params_at = checked_align(params_at)?;
         for e in entries[i..j].iter_mut() {
             e.params_off = params_at;
-            params_at += e.params_len;
+            params_at = params_at.checked_add(e.params_len).ok_or_else(|| anyhow!("params overflow"))?;
         }
         i = j;
     }
 
-    let mut cursor = align_up(codes_at.max(params_at), eff_align);
+    let mut cursor = checked_align(codes_at.max(params_at))?;
     if pin_all_params {
         for p in &mut plans {
             for k in 0..3 {
                 let plen = p.group.pinned_params_lens[k];
                 if plen > 0 {
-                    cursor = align_up(cursor, eff_align);
+                    cursor = checked_align(cursor)?;
                     p.group.pinned_params_offs[k] = cursor;
-                    cursor += plen;
+                    cursor = cursor.checked_add(plen).ok_or_else(|| anyhow!("pinned params overflow"))?;
                 }
             }
         }
@@ -695,14 +711,15 @@ pub fn build_moe_streaming(
 
     if !opts.direct_gguf {
         for p in &mut plans {
-            cursor = align_up(cursor, BUNDLE_ALIGN.max(eff_align));
+            cursor = checked_align(cursor)?;
             p.group.file_off = cursor;
-            cursor += (p.group.n_experts as u64) * p.group.bundle_stride;
+            cursor = cursor.checked_add((p.group.n_experts as u64) * p.group.bundle_stride)
+                .ok_or_else(|| anyhow!("bundles overflow"))?;
         }
     }
-    let total = align_up(cursor, eff_align);
+    let total = checked_align(cursor)?;
 
-    let meta = std::fs::metadata(&g.path)?;
+    let meta = g.shard_files()[0].metadata()?;
     hdr.data_start = data_start;
     hdr.src_size = meta.size();
     hdr.src_mtime_ns = (meta.mtime() as u128) * 1_000_000_000
@@ -712,10 +729,34 @@ pub fn build_moe_streaming(
     hdr.tensors = entries;
     hdr.bundles = plans.iter().map(|p| p.group.clone()).collect();
 
-    // Stream-write layer-by-layer so peak RSS during sidecar build stays under ~1 layer on 16 GiB Macs!
-    let tmp = out.with_extension("moe.qsc.tmp");
+    let mut peak = hdr.tensors.iter().map(|e| {
+        // Q6KP holds the original codes, packed words and serialized bytes concurrently.
+        e.codes_len * if e.name.ends_with(".q6kp") { 3 } else { 1 } + e.params_len
+    }).max().unwrap_or(0);
+    if !opts.direct_gguf {
+        peak = peak.max(8 << 20); // fingerprint buffer
+        for b in &hdr.bundles {
+            let split = b.sub_lens.iter().map(|&v| v as u64).sum::<u64>();
+            peak = peak.max((split + b.bundle_stride) * b.n_experts as u64 + b.pinned_params_lens.iter().sum::<u64>());
+        }
+    }
+    Ok(MoeLayout { header: hdr, file_bytes: total, peak_scratch_bytes: peak, plans })
+}
+
+pub fn build_moe_streaming(g: &Gguf, out: &Path, align: u64, opts: MoeBundleOpts) -> Result<SidecarHeader> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let MoeLayout { header: mut hdr, file_bytes: total, plans, .. } = plan_moe_streaming(g, align, &opts)?;
+    let tmp = out.with_extension(format!("qsc.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let f = File::create_new(&tmp)?;
+    struct Pending<'a>(&'a Path);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) { let _ = std::fs::remove_file(self.0); }
+    }
+    let pending = Pending(&tmp);
+    #[cfg(target_os = "linux")]
+    if !opts.direct_gguf { disable_bundle_compression(&f); }
     {
-        let f = File::create(&tmp)?;
         f.set_len(total)?;
         f.write_all_at(&hdr.to_bytes(), 0)?;
 
@@ -811,15 +852,32 @@ pub fn build_moe_streaming(
             f.write_all_at(&layer_slab, grp.file_off)?;
         }
         }
-        f.sync_all()?;
+    }
+    if !opts.direct_gguf {
+        hdr.src_sha256 = sha256_file(&g.shard_files()[0])?;
+        f.write_all_at(&hdr.to_bytes(), 0)?;
+    }
+    f.sync_all()?;
+    #[cfg(target_os = "linux")]
+    if !opts.direct_gguf {
+        use std::os::fd::AsRawFd;
+        if let Some(first_bundle) = hdr.bundles.first() {
+            unsafe {
+                libc::posix_fadvise(
+                    f.as_raw_fd(),
+                    first_bundle.file_off as libc::off_t,
+                    0,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        for shard in g.shard_files() {
+            unsafe {
+                libc::posix_fadvise(shard.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
     }
     std::fs::rename(&tmp, out)?;
-
-    if !opts.direct_gguf {
-        hdr.src_sha256 = sha256_file(&g.path).unwrap_or([0; 32]);
-        let f = std::fs::OpenOptions::new().write(true).open(out)?;
-        f.write_all_at(&hdr.to_bytes(), 0)?;
-        f.sync_all()?;
-    }
+    std::mem::forget(pending);
     Ok(hdr)
 }

@@ -532,21 +532,20 @@ void main() {
             }
             return;
         }
-        // Fallback for ne > 256: deterministic per-expert counting sort.
-        for (uint e = t; e < ne; e += 256u) {
-            uint cnt = 0u;
-            for (uint s = 0u; s < total; ++s) {
-                cnt += uint(b0u.u[s] == e);
-            }
-            sm_hist[e] = cnt;
-        }
-        barrier();
+        // Fallback for ne > 256: deterministic per-expert counting sort (matches qwen4_pf_ops.metal, zero sm_hist[256] OOB).
         if (t == 0u) {
             uint run = 0u;
             uint n_tiles = 0u;
             for (uint e = 0u; e < ne; ++e) {
-                uint cnt = sm_hist[e];
-                sm_off[e] = run;
+                uint cur = run;
+                for (uint s = 0u; s < total; ++s) {
+                    if (b0u.u[s] == e) {
+                        b1u.u[cur] = s;
+                        b2u.u[pc.a3 + s] = cur;
+                        cur += 1u;
+                    }
+                }
+                uint cnt = cur - run;
                 uint rem = cnt;
                 uint pos = run;
                 while (rem > 0u) {
@@ -559,20 +558,9 @@ void main() {
                     pos += c;
                     rem -= c;
                 }
-                run += cnt;
+                run = cur;
             }
             b3u.u[0] = n_tiles;
-        }
-        barrier();
-        for (uint e = t; e < ne; e += 256u) {
-            uint cur = sm_off[e];
-            for (uint s = 0u; s < total; ++s) {
-                if (b0u.u[s] == e) {
-                    b1u.u[cur] = s;
-                    b2u.u[pc.a3 + s] = cur;
-                    cur += 1u;
-                }
-            }
         }
         return;
     }

@@ -6,9 +6,35 @@
 
 use std::io::{Read, Write};
 
+#[cfg(target_os = "linux")]
+fn vulkan_moe_refuses_q35_dflash_before_build() -> anyhow::Result<()> {
+    let Ok(mut gpu) = vk::Gpu::new() else { return Ok(()) };
+    if !gpu.is_integrated() { return Ok(()) }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("moe.gguf");
+    let mut header = b"GGUF\x03\0\0\0".to_vec();
+    header.extend(0u64.to_le_bytes());
+    header.extend(1u64.to_le_bytes());
+    header.extend(20u64.to_le_bytes());
+    header.extend(b"general.architecture");
+    header.extend(8u32.to_le_bytes());
+    header.extend(9u64.to_le_bytes());
+    header.extend(b"qwen35moe");
+    std::fs::write(&path, header)?;
+    let g = gguf::Gguf::open(&path)?;
+    gpu.coopmat.f16_m = 16; // exercise the Wave32 admission branch without dispatching kernels
+    let err = serve::plan_vulkan_moe(&g, &gpu, 256, 1, 1, Some(&path), None, true, true, None).err().unwrap();
+    assert!(err.to_string().contains("DFlash"), "{err:#}");
+    let err = serve::Engine::open_with_draft(&path, Some(&path), 1, 256).err().unwrap();
+    assert!(err.to_string().contains("DFlash"), "{err:#}");
+    assert!(!sidecar::moe_sidecar_path(&path).exists() && !path.with_extension("qsc").exists());
+    Ok(())
+}
+
 #[test]
 fn live_http_moe_streaming_headers_and_sigterm_profile_persistence() -> anyhow::Result<()> {
-    if vk::Gpu::new().map_or(true, |g| g.subgroup.2 < 32 || (!cfg!(target_os = "macos") && !g.coop_mat_f16)) {
+    if vk::Gpu::new().map_or(true, |g| g.subgroup.2 < 32 || (!cfg!(target_os = "macos") && !model::qwen35_gpu::Qwen35Gpu::supports_prefill(&g))) {
+        eprintln!("skipping MoE HTTP: no GPU with supported prefill and subgroup 32");
         return Ok(());
     }
 
@@ -187,15 +213,35 @@ fn live_http_moe_streaming_headers_and_sigterm_profile_persistence() -> anyhow::
         std::fs::write(&gguf_path, out)?;
     }
 
+    #[cfg(target_os = "linux")]
+    if vk::Gpu::new()?.is_integrated() {
+        vulkan_moe_refuses_q35_dflash_before_build()?;
+        // moe_entrypoint_agreement: refuse an impossible step before creating either layout.
+        unsafe {
+            std::env::set_var("LUNATIC_MOE_STREAM", "auto");
+            std::env::set_var("LUNATIC_MOE_CACHE_SLOTS", "1");
+        }
+        let refused = serve::Engine::open_with_cuda_opts(&gguf_path, None, 0, 256, Some(32), false);
+        assert!(refused.is_err(), "one slot cannot serve top-2 routing");
+        assert!(!sidecar::moe_sidecar_path(&gguf_path).exists());
+        assert!(!gguf_path.with_extension("qsc").exists());
+        // Default draft discovery must work without a drafter; leave room for width-8 verification.
+        unsafe { std::env::set_var("LUNATIC_MOE_CACHE_SLOTS", "8"); }
+        assert!(serve::Engine::open_with_draft(&gguf_path, None, 3, 256).is_err());
+        let default = serve::Engine::open(&gguf_path, 256)?;
+        assert!(default.moe_stream_stats().is_some());
+        assert!(sidecar::moe_sidecar_path(&gguf_path).exists());
+    }
     unsafe {
         std::env::set_var("LUNATIC_MOE_STREAM", "on");
         std::env::set_var("LUNATIC_MOE_CACHE_SLOTS", "3");
     }
 
-    // Notice we do NOT build `<model>.qsc` v1! `Engine::open_with_cuda_opts` must auto-build `<model>.moe.qsc`!
     let eng = serve::Engine::open_with_cuda_opts(&gguf_path, None, 0, 256, Some(32), false)?;
     assert!(sidecar::moe_sidecar_path(&gguf_path).exists(), "expected auto-built .moe.qsc");
     assert!(!gguf_path.with_extension("qsc").exists(), "must not waste disk building unused .qsc v1");
+    eprintln!("HTTP backend: {}", eng.backend_summary());
+    assert!(eng.moe_stream_stats().is_some());
     assert!(eng.backend_summary().contains("moe-stream"));
     let shared = std::sync::Arc::new(std::sync::Mutex::new(eng));
 

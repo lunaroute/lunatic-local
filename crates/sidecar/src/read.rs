@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub struct Sidecar {
     path: PathBuf,
+    file: File,
     header: SidecarHeader,
     mmap: std::sync::Arc<memmap2::MmapRaw>,
     /// Set true when the GPU backend imports `mmap` zero-copy in-place (e.g. Metal UMA `newBufferWithBytesNoCopy`),
@@ -40,7 +41,19 @@ pub fn moe_sidecar_path(model_path: &Path) -> PathBuf {
 }
 
 impl Sidecar {
+    pub fn inspect(path: &Path) -> Result<Sidecar> {
+        Self::open_inner(path, false)
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
     pub fn open(path: &Path) -> Result<Sidecar> {
+        Self::open_inner(path, true)
+    }
+
+    fn open_inner(path: &Path, prefetch: bool) -> Result<Sidecar> {
         let f = File::open(path)
             .map_err(|e| anyhow::anyhow!("cannot open sidecar {}: {e}", path.display()))?;
         // Use MAP_SHARED read-only (`map_raw_read_only`) so macOS Metal `newBufferWithBytesNoCopy`
@@ -55,14 +68,37 @@ impl Sidecar {
             bail!("sidecar data start past end of file");
         }
         for e in &header.tensors {
-            if e.codes_off + e.codes_len > len {
+            if e.codes_off.saturating_add(e.codes_len) > len {
                 bail!("sidecar truncated: {} codes run past end of file", e.name);
             }
-            if e.params_len > 0 && e.params_off + e.params_len > len {
+            if e.params_len > 0 && e.params_off.saturating_add(e.params_len) > len {
                 bail!("sidecar truncated: {} params run past end of file", e.name);
             }
         }
         for b in &header.bundles {
+            use crate::header::{stream_bytes, BundleProjKind, BUNDLE_ALIGN, STREAM_CODES, STREAM_PARAMS};
+            ensure!((1..=65535).contains(&b.n_experts) && b.bundle_stride != 0
+                && b.bundle_stride % BUNDLE_ALIGN == 0 && b.bundle_stride <= u32::MAX as u64,
+                "blk.{} invalid expert count or stride", b.layer_idx);
+            let elems = b.hidden as u64 * b.inter as u64;
+            ensure!(elems > 0 && elems <= u32::MAX as u64, "invalid expert geometry");
+            for (i, canon) in [b.w13_canon, b.up_canon, b.dn_canon].into_iter().enumerate() {
+                let count = match (i, b.kind) {
+                    (0, BundleProjKind::FusedGateUpDown) => elems * 2,
+                    (1, BundleProjKind::FusedGateUpDown | BundleProjKind::TwoProjUpDown) => 0,
+                    _ => elems,
+                };
+                ensure!(count % canon.block_elems() == 0, "partial expert block");
+                let blocks = count / canon.block_elems();
+                let params = blocks * stream_bytes(canon, STREAM_PARAMS);
+                let external = if b.direct_gguf {
+                    ensure!(!b.params_pinned, "compact bundles cannot pin scales");
+                    blocks * canon.block_bytes()
+                } else if b.params_pinned { params * b.n_experts as u64 } else { 0 };
+                ensure!(b.sub_lens[i] as u64 == blocks * stream_bytes(canon, STREAM_CODES)
+                    && b.sub_lens[i + 3] as u64 == if b.params_pinned { 0 } else { params }
+                    && b.pinned_params_lens[i] == external, "blk.{} invalid projection {i}", b.layer_idx);
+            }
             if !b.direct_gguf {
                 let group_end = b
                     .file_off
@@ -79,10 +115,11 @@ impl Sidecar {
                 b.disk_order.len(),
                 b.n_experts
             );
+            let mut seen = vec![false; b.disk_order.len()];
             for &slot in &b.disk_order {
                 ensure!(
-                    (slot as u32) < b.n_experts,
-                    "blk.{} disk_order slot {} out of bounds {}",
+                    (slot as u32) < b.n_experts && !std::mem::replace(&mut seen[slot as usize], true),
+                    "blk.{} invalid or repeated disk_order slot {} of {}",
                     b.layer_idx,
                     slot,
                     b.n_experts
@@ -111,7 +148,7 @@ impl Sidecar {
         // Only `MADV_WILLNEED` the pinned trunk region! For `.moe.qsc` v2 streaming files,
         // never page-fault the multi-tens-of-GB expert bundle region into OS page cache.
         #[cfg(unix)]
-        if !matches!(
+        if prefetch && !matches!(
             std::env::var("LUNATIC_QSC_WILLNEED").ok().as_deref(),
             Some("0" | "false")
         ) {
@@ -145,6 +182,7 @@ impl Sidecar {
 
         Ok(Sidecar {
             path: path.to_path_buf(),
+            file: f,
             header,
             mmap: std::sync::Arc::new(mmap),
             zero_copy_pinned: std::sync::atomic::AtomicBool::new(false),
@@ -262,7 +300,7 @@ impl Sidecar {
 
     /// True when the cache no longer matches its source.
     pub fn needs_rebuild(&self, g: &Gguf) -> bool {
-        let Ok(meta) = std::fs::metadata(&g.path) else {
+        let Ok(meta) = g.shard_files()[0].metadata() else {
             return true;
         };
         let mtime_ns = (meta.mtime() as u128) * 1_000_000_000

@@ -10,10 +10,12 @@ A `lunatic-local` release archive contains:
 
 | File | Purpose |
 |---|---|
-| `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`). |
+| `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models` + `/models` + `/props`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`). |
 | `lunatic-local transcribe` / `serve <asr_dir>` | Speech CLI, JSONL worker or persistent HTTP server using a local Hugging Face checkpoint directory. |
+| `lunatic-local diarize <diar_dir> <audio>` *(macOS / Vulkan / CUDA)* | Nemotron-3-Diarization speaker diarisation on Apple Silicon Metal, Intel Arc Vulkan and NVIDIA Blackwell CUDA (`RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti`): RTTM or JSON speaker segments (`--device`, `--format`, `--threshold`, `--min-speaker-s`, `--probs-out`). Also loaded beside an ASR model with `transcribe` / `serve --diarizer <diar_dir>`. |
 | `lunatic-local speak` / `serve <tts_dir>` | Qwen3-TTS-12Hz text-to-speech CLI, JSONL worker or persistent HTTP server (`/v1/audio/speech`, Apple Silicon Metal + CPU FP32 oracle). |
 | `perf_graph` *(macOS)* | Direct Metal 4 benchmark & speculative decoding runner (`--pp`, `M=1` decode, `--lookup`, `--dflash` + 2-branch Weaver tree). |
+| `perf_diar` *(macOS / Vulkan / CUDA, source build)* | Nemotron-3-Diarization Metal / Intel Vulkan / CUDA benchmark: per-stage timing and RTFx over `--runs` / `--warmup`, `--device`, `--profile` per-kernel step profile, `--parity <ref_clip_dir>` against reference probabilities, `--json`. |
 | `perf_tts` *(macOS)* | Qwen3-TTS-12Hz Metal / CPU benchmark, TTFA/RTF breakdown & optional `lunatic-asr` round-trip harness. |
 | `perf_inkling` | Inkling-2-Mini CUDA / Vulkan / Metal benchmark, parity & perplexity harness. |
 | `perf_nemochonk` *(CUDA / Apple Silicon Metal)* | Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) CUDA `sm_120a` or Apple Silicon Metal benchmark, depth-3 MTP parity, `16K–128K` multi-turn agentic cache & `128K–1M` active-context / NIAH harness. |
@@ -78,12 +80,17 @@ For speech, use a **checkpoint directory** with `config.json`, tokenizer and saf
 ./lunatic-local serve models/whisper-large-v3 --host 127.0.0.1 --port 8080 --quant q4_1
 ```
 
-- `catalog` is a static list of presets, not a scan of installed checkpoints. `probe` checks hardware and estimates memory including scratch. Use `models.asr[]` rows with `runnable: true`; `--all` includes oversized presets but cannot enable unsupported kernels. Check actual free memory separately. The CLI and server default to `q4_1`.
+- `catalog` is a static list of presets, not a scan of installed checkpoints. `probe` checks hardware and estimates memory including scratch. Use `models.asr[]` rows with `runnable: true` and `transcribes: true` for a transcription model (`transcribes: false` rows are diarisers, used through `diarize` or `--diarizer`); `--all` includes oversized presets but cannot enable unsupported kernels. Check actual free memory separately. The CLI and server default to `q4_1`.
 - Metal, NVIDIA CUDA, Intel XMX (SIMD16 plus SIMD32) and AMD WMMA (Wave32) run Cohere Transcribe 2.0 Nano / Full, Nemotron 3.5 ASR Streaming 0.6B and Whisper Large v3 Turbo / Large v3. `--device` selects a CUDA ordinal; Vulkan uses physical device zero.
 - **x86_64 CPU** runs **Cohere Transcribe 2.0 Nano and Full** and **OpenAI Whisper Large v3 / v3 Turbo** (`--no-default-features --features cpu`, or the default build on a host with no ASR-capable GPU). Use `--device cpu` / `AsrEngine::load_cpu` explicitly, or let auto-selection fall back for validated Cohere Nano/Full and standard Whisper geometries (head_dim 64, vocab 51865/51866, 1500 source positions; Nemotron families stay GPU-only). Dispatch/threads can be overridden with `LUNATIC_ASR_SIMD=auto|scalar|avx2|avx512` and `LUNATIC_ASR_THREADS=<N>`. The faster AVX2 integer-dot decoder GEMV (int8-quantized activations; slightly different numerics) is enabled automatically on AVX2/AVX-512; disable it with `LUNATIC_ASR_ACT_Q8=0` (`auto` follows the SIMD path, `=1` forces it and errors with `LUNATIC_ASR_SIMD=scalar`). `probe`/`catalog` report the `x86-cpu` target and RAM-budgeted rows for those models (`q4_0`, `q4_1`, `q5_0`, `q8_0`, `f16`, `bf16`, `hybrid`).
 - **Whisper CPU notes:** the Whisper CPU engine (`crates/model/src/whisper_cpu.rs`, `WhisperCpu`) reuses the Mel frontend, tokenizer and packed `.asrc` cache (`whisper-cpu-<enc>-<dec>` variant, separate from the GPU `whisper-*` cache), with single-pass block-16 AVX-512 online FlashAttention (`dh=64`, 4-query encoder + single-query F16-KV decoder, zero heap allocation), FP16 cross-KV cache (`vcvtps2ph`/`vcvtph2ps` halving cross-attention DRAM traffic from 492 → 246 MB/tok at `T=1500`), in-register `4×16` AVX-512 VNNI GEMM output transpose, lock-free pool dispatch, AVX-512/AVX2 GELU & LayerNorm, batched 4-token prompt prefill (`gemv_batch` + batched cross-attention), pre-packed `Q8_0` AVX-512 VNNI cross-KV projection sharing `enc_out` across all 32 decoder layers, and automatic AVX-512 VNNI `Q4_1` / `Q8_0` encoder GEMMs for standard Large v3 / Turbo geometries (`LUNATIC_ASR_VNNI=decoder` keeps f32 encoder GEMMs). By default it encodes the classic 30 s / 1500-frame window for exact OpenAI/HF and GPU parity; set `WHISPER_DYNAMIC=1` to trim trailing silence to a multiple of 64 encoder frames (`~2.3–2.8×` faster on short clips, may change punctuation/casing). Release numbers on an AMD Ryzen AI 9 HX 370 (Strix Point, 12C AVX-512 VNNI, 12 threads, 11 s JFK clip): Large v3 `q4_1` **`1.69 s` (`6.5× RT`, `77.2 tok/s` decode)** and **`725 ms` (`15.2× RT`, `92.0 tok/s`)** with `WHISPER_DYNAMIC=1`; Large v3 `q8_0` **`1.75 s` (`6.3× RT`, `59.1 tok/s`)** / **`804 ms` (`13.7× RT` dynamic)**; Large v3 `hybrid` `2.86 s` (`3.8× RT`) / `1.26 s` (`8.7× RT` dynamic); Large v3 Turbo `q4_1` **`1.26 s` (`8.7× RT`, `466 tok/s`)** / **`461 ms` (`23.8× RT`, `539 tok/s`)** dynamic (Turbo `q8_0`: **`1.30 s` / `467 ms`**). Transcripts matched the Vulkan GPU engine on Large v3 & Turbo (`q4_1`/`q8_0`/`f16`/`hybrid` on JFK + 44 s chunked audio, **28/28** exact on Large v3 `q4_1` and **27/28** on `q8_0` across the 14-language FLEURS validation set). See the [Whisper CPU recipe](recipes/whisper-v3/whisper-v3-cpu.md).
 - **CPU VNNI (AVX2 / AVX-512):** `probe --type asr --json` reports `avx_vnni` and `avx_vnni_int8`. With int8 activations, `LUNATIC_ASR_VNNI=auto` enables supported Q4/Q8 decoder dots and Full Q4_1 int8 GEMMs. On AVX-512 hosts with `avx512_vnni`, `auto` enables 512-bit AVX-512 VNNI int8 decoder dots across `q4_0`/`q4_1`/`q5_0`/`q8_0` (`AVX-512 VNNI GEMV`) plus the 512-bit AVX-512 VNNI Q4_1 encoder GEMM for Full Q4_1:Q4_1 (`AVX-512 VNNI GEMM + GEMV`). `decoder` preserves floating-point encoder activations; `0` disables VNNI. `avx2` opts into AVX2-only Q4_1 int8 encoder and decoder arithmetic on the AVX2 path (ignored on AVX-512). On Linux hybrid CPUs worker auto-selection accounts for CPUs outside L3; explicit thread overrides take priority. `1` also permits experimental Nano/mixed Q4_1 GEMMs (transcripts may change) and Q5_0 decoder dots. See the [CPU recipe](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md).
 - Poll `GET /health`, then check `GET /v1/models` for `data[0].surfaces`. Send multipart `file` and optional `language` to `POST /v1/audio/transcriptions`. Only full Whisper Large v3 supports `POST /v1/audio/translations` to English; do not infer support from the Whisper family name. Other checkpoints return HTTP 400 for translation.
+- **Speaker diarisation (Apple Silicon Metal, Intel Arc XMX Vulkan & NVIDIA Blackwell CUDA)** with `nvidia/Nemotron-3-Diarization` (up to 8 speakers, whole recordings). The model labels speakers and does not transcribe: `catalog`/`probe` rows for `nemotron-3-diarization` carry `"transcribes": false` and list `apple-silicon`, `intel-arc` and `nvidia-blackwell` (`RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti`) (`f16`). AMD and CPU diarization are not supported.
+  - `./lunatic-local diarize <diar_dir> <audio> [--device N] [--format rttm|json] [--threshold 0.5] [--min-speaker-s 5] [--probs-out file.npy]` prints speaker segments, speakers lettered `A`, `B`, ... in order of first appearance; slots with under `--min-speaker-s` seconds of speech are dropped. Silence, empty or sub-10 ms audio gives no segments.
+  - `./lunatic-local transcribe <asr_dir> --diarizer <diar_dir> [--device N] [--response-format text|verbose_json|diarized_json] <audio>` and `./lunatic-local serve <asr_dir> --diarizer <diar_dir> [--device N]` load the diariser beside Cohere Transcribe 2.0 or Nemotron 3.5 ASR and give each word one speaker. `--diarizer` is refused (exit 2, or HTTP 400) for Whisper, `--device cpu`, and builds without Metal, Vulkan or CUDA.
+  - HTTP: `POST /v1/audio/transcriptions` with `response_format=diarized_json` always diarises (segments of type `transcript.text.segment` with `speaker`, plus `words` and `speakers`). `response_format=verbose_json` with `diarize=true` (or `1`, `yes`) adds a `speaker` to each word, one segment per speaker turn, `speakers` and `usage.diar_ms`. Without `--diarizer` on the server such a request returns HTTP 400. Requests without diarisation are unchanged, and requests run one at a time.
+  - Benchmark with `perf_diar --model <diar_dir> --wav <file> [--device N] [--runs N] [--warmup N] [--profile] [--parity <ref_clip_dir>] [--json]` (build on CUDA with `cargo build --release --no-default-features --features cuda --bin lunatic-local --bin perf_diar`). Numbers and method: [docs/BENCHMARKS.md](docs/BENCHMARKS.md); [Apple Silicon recipe](recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md); [Intel Arc B390 recipe](recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md); [Blackwell CUDA recipe](recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md).
 - Reuse checkpoint-local `.lunatic-*.asrc` packed weights (`cohere-cpu-<enc>-<dec>` and `whisper-cpu-<enc>-<dec>` are the separate x86 CPU cache variants). Cache files are per quantization, not audio or transcript storage. `LUNATIC_ASR_CACHE=0` bypasses reads and writes. GGUF `.qsc` instructions below apply to language models, not speech.
 
 ### Muse Glimmer 1.5 CUDA (RTX 3090 `sm_86`, `TP=1|2|4`)
@@ -110,8 +117,8 @@ For speech, use a **checkpoint directory** with `config.json`, tokenizer and saf
 - **Verify on `sparky1`:** `perf_qwen35 --model <gguf|hf_dir> --ctx 32768 --iters 256` (`--no-draft`, `--verify-mtp-parity`, `--verify-dflash-parity`, `--sampled`, `--prompt-len 4096`, `--prefix-test`, `--niah`; prefix plain `M=1` runs with `LUNATIC_NO_BURST=1`). `qwen35_nvfp4_and_spec`, `tp2_*` tests, and the `all_models_23_quants` suite all contain `TP=2` spin-wait tests and **must** run with `-- --test-threads=1` on integrated GB10 (`sm_121a` exposes 2 hardware compute queues). Keep `0` `ptxas` stack spills on `sm_121a` (`nvcc -arch=sm_121a -cubin -O3 -std=c++17 -I crates/cuda/cu -Xptxas=-v crates/cuda/cu/{qsc_gemv,qwen4_ops,flint_ops,dflash_ops}.cu`) and `CUDA_ARCHS=sm_120a,sm_86,sm_121a cargo check --locked --no-default-features --features cuda --workspace`.
 
 ### The `.qsc` Sidecar Cache Invariant
-- On first load of `<model>.gguf`, `lunatic-local` writes a lossless sibling `<model>.qsc` cache (`16384`-byte page-aligned on macOS UMA, `4096`-byte aligned on Linux) separating quantized codes and scale parameters for zero-copy GPU import.
-- **Never delete `<model>.qsc` between runs** unless disk space is needed; reusing `<model>.qsc` makes subsequent startups near-instant. If `<model>.gguf` changes, `lunatic-local` detects the mtime/size mismatch and rebuilds `<model>.qsc` automatically.
+- On first load of `<model>.gguf`, `lunatic-local` writes a lossless sibling `<model>.qsc` cache (`16384`-byte page-aligned on macOS UMA, `4096`-byte aligned on Linux) separating quantized codes and scale parameters for zero-copy GPU import — or, when NVMe MoE expert streaming is selected for an oversized `qwen4exp` / `qwen35moe` checkpoint (`--moe-stream auto|on`, or `--moe-cache-mb <MiB>`), builds a v2 `<model>.moe.qsc` streaming sidecar plus `<model>.moe.prof` routing profile on Apple Silicon Metal and Linux integrated Vulkan UMA (AMD Strix & Intel Arc).
+- **Never delete `<model>.qsc`, `<model>.moe.qsc`, or `<model>.moe.prof` between runs** unless disk space is needed; reusing them makes subsequent startups near-instant and prewarms hot routed experts. If `<model>.gguf` changes, `lunatic-local` detects the mtime/size mismatch and rebuilds the sidecar automatically.
 - If downloaded via a macOS web browser that attaches Gatekeeper quarantine attributes, clear them once with:
   ```bash
   xattr -dr com.apple.quarantine .
@@ -139,7 +146,7 @@ Always run `info` before `serve` on an unfamiliar machine or context size to con
 ./lunatic-local info /path/to/Qwen3.6-35B-A3B-NVFP4 --ctx 32768 --slots 1
 ./lunatic-local info /path/to/NemoChonk-Nano-95B-A7B-Preview --ctx 131072 --slots 1
 ```
-- If `total` approaches or exceeds `GPU heap` (or unified memory working set on macOS), lower `--ctx` (e.g. `--ctx 4096`), reduce `--slots`, use a smaller quantization (`IQ4_XS` / `Q4_K_M` / `UD-IQ3_XXS`), or shard across 2 CUDA GPUs (`--tp 2 --devices 0,1`).
+- If `total` approaches or exceeds `GPU heap` (or unified memory working set on macOS), lower `--ctx` (e.g. `--ctx 4096`), reduce `--slots`, use a smaller quantization (`IQ4_XS` / `Q4_K_M` / `UD-IQ3_XXS`), shard across 2 CUDA GPUs (`--tp 2 --devices 0,1`), or let `--moe-stream auto` (default) stream `qwen4exp` / `qwen35moe` routed experts from NVMe on Apple Silicon Metal and Linux integrated Vulkan UMA (`--moe-cache-mb <MiB>` caps expert slots only; `LUNATIC_MOE_DIRECT_GGUF=1` selects a compact trunk-only `.moe.qsc` at creation when disk space is tight).
 - **Qwen4 / Swift-Qwen4 Standalone Engram & N-Gram PLE Tables (`qwen4exp`):** `Swift-Qwen4-35B-A3B` (`GSQ-RCO`, `ukisai`, `IsValorum`, `bartowski`) ships `per_layer_token_embd.weight` outside the trunk shards as a standalone `engram/*.{gguf,gguf_file}` or `ngram/*.{gguf,gguf_file}`. `lunatic-local` auto-discovers it from `./`, `./engram/`, `./ngram/`, `../engram/`, or `../ngram/` (preferring compact `IQ4_NL`/`Q5_1`/`Q8_0` over 41 GiB `BF16` with `0 GiB` wired GPU VRAM on macOS: automatically using uncached 32-reader `pread` + `F_NOCACHE` + `168 MiB` 2.1M-row 2-way cache on tight-UMA Macs such as 16–36 GiB systems, demand-paged `mmap` on mid-UMA 48 GiB systems, and zero-copy `mmap` + 4-thread background `MADV_WILLNEED` pre-warming + `2 GiB` `f32` cache on `>= 64 GiB` Max/Ultra hosts; override with `LUNATIC_PLE_MODE=mmap|pread`), or you can pass `--ple /path/to/engram.gguf_file` explicitly. On CUDA GPUs and integrated UMA SoCs (**NVIDIA DGX Spark `GB10` `sm_121a`**) with `>= 16 GiB` reclaimable memory headroom after trunk/KV/drafter (e.g. 96 GB RTX PRO 6000 [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtxpro6000.md`](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtxpro6000.md) and 128 GB NVIDIA DGX Spark [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md`](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md), reaching `75–83 tok/s` plain `M=1` / `248–267 tok/s` `DFlash-2` / `259–288 tok/s` HTTP `BurstEdit` across `UD-IQ2_M`..`Q8_0` and `762 tok/s` 16-slot HF `NVFP4`), both native HF `Qwen4` (`NVFP4` / `FP8` + `DFlash2`) and GGUF `qwen4exp` automatically upload the 20.5B Engram PLE table to device memory (`LUNATIC_NO_DEVICE_PLE=1` / `--ple-cpu` opt out), while 80+ GiB GPUs keep lossless `FP16` KV up to `128K` context on `qwen4exp` and `qwen35`/`qwen35moe` GGUF. External `*mtp*.gguf` heads (e.g. `Strata_mtp-*.gguf`) and `dflash-Qwen4-*.gguf` / `*DFlash2*.gguf` drafters in `./` or `./MTP/` are also auto-discovered. When `--slots 1`, `serve` automatically enables up to 6 compact grow-on-demand history banks + 12 recurrent anchors (`LUNATIC_SINGLE_BANK=1` opts out).
 
 - **CUDA Qwen4 HF expert precision:** `Qwen/Qwen4-35B-A3B-FP8` defaults to `experts=mxfp8` on TP=1/2. The conversion changes scales and is not bit-exact. Expect ~14.06 GiB more expert storage in total than NVFP4. Only use `--nvfp4-moe` (`LUNATIC_QWEN4_NVFP4_MOE=1`) when lossy 4-bit conversion is acceptable. `--bf16` does not convert routed experts to BF16; BF16/F32 source experts still use warned NVFP4 RTN. See the [HF precision guide](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md#choosing-expert-precision-for-hf-checkpoints).
@@ -162,23 +169,51 @@ until curl -fsS http://127.0.0.1:8080/v1/models >/dev/null 2>&1; do
 done
 ```
 
-Inspect `GET /v1/models` to discover the active model ID, enabled surfaces, and whether multimodal vision (`"vision": true`) is active:
+Inspect `GET /v1/models` (also aliased at `GET /models`, with single-model lookup at `GET /v1/models/{id}` or `GET /v1/models/default` and server/template properties at `GET /props`) to discover the active model ID, runtime per-slot context window, architectural training context ceiling, modalities, and capabilities across OpenAI, Anthropic, OpenRouter, vLLM, and llama.cpp harnesses:
 ```bash
 curl -fsS http://127.0.0.1:8080/v1/models
 ```
 ```json
 {
   "object": "list",
+  "first_id": "Qwen3.5-4B",
+  "last_id": "Qwen3.5-4B",
+  "has_more": false,
   "data": [
     {
       "id": "Qwen3.5-4B",
       "object": "model",
+      "type": "model",
+      "display_name": "Qwen3.5-4B",
+      "owned_by": "lunatic-local",
+      "context_length": 8192,
+      "context_window": 8192,
+      "max_model_len": 8192,
+      "max_input_tokens": 8192,
+      "max_completion_tokens": 8192,
+      "max_tokens": 8192,
       "surfaces": ["chat", "decisions", "systemone"],
-      "vision": false
+      "vision": false,
+      "status": { "value": "loaded", "args": ["--ctx-size", "8192"] },
+      "meta": { "n_ctx": 8192, "n_ctx_train": 262144, "n_slots": 1 },
+      "architecture": {
+        "modality": "text->text",
+        "input_modalities": ["text"],
+        "output_modalities": ["text", "decisions"]
+      },
+      "capabilities": {
+        "chat": { "supported": true },
+        "decisions": { "supported": true },
+        "image_input": { "supported": false },
+        "tool_calling": { "supported": true },
+        "thinking": { "supported": true },
+        "effort": { "supported": true, "levels": ["none", "medium", "high"] }
+      }
     }
   ]
 }
 ```
+- **Zero-config Pi harness discovery:** Point Pi directly at `lunatic-local` via `LLAMA_BASE_URL=http://127.0.0.1:8080 pi` (no `models.json` required); Pi queries `GET /models` and `GET /props` to auto-discover the loaded model, runtime `--ctx`, vision support, exact `/thinking` effort levels, and `/v1/systemone` classifier surface.
 
 ### Step 4: Clean Shutdown
 Send `SIGTERM` (`kill "$SERVER_PID"`) when finished so GPU/UMA residency sets and sockets close cleanly.
@@ -425,6 +460,8 @@ curl -fsSN http://127.0.0.1:8080/v1/audio/speech \
 ## 4. Direct CLI Speculative Decoding & Benchmarking (`perf_graph` / `perf_inkling` / `perf_nemotron`)
 
 **Qwen4 on Intel Arc B390:** use the [seeded Responses benchmark](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#seeded-responses-benchmark) for sampled server performance. `perf_qwen4 --parity` checks greedy decoding, not sampled throughput. Run one server at a time with the same GGUF and compare only matching outputs. The Vulkan path does not require Level Zero.
+
+**Linux Vulkan NVMe expert streaming:** Native MTP is unavailable while streaming `qwen4exp` or `qwen35moe` experts. Do not request `--n-draft 1` to reproduce the [resident-head prototype](docs/BENCHMARKS.md#qwen4-drafting-with-streamed-experts). For Qwen4 on B390, compare `--no-draft` with an explicit `--draft` DFlash-2 GGUF at the same `--moe-cache-mb`; check for `vulkan (dflash2+burst+moe-stream)` at startup. The [greedy HTTP recipe](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#drafting-with-nvme-expert-streaming) is separate from the sampled benchmark above and `scripts/bench_moe_b390.py` (which disables drafting).
 
 **Linux Intel B390, source builds only:** build `cargo build --release --locked --bin perf_glimmer_xe` for the [Glimmer 1.5 INT4 Xe benchmark](recipes/glimmer-1.5-arc-b390.md). This is separate from `perf_glimmer` and the Metal `glimmer` command. Pass `--model` with Meta's official Q4_K GGUF and `--prompt` or `--ids`. `--dflash FILE` enables confidence-based verification; `--xmx` separately enables FP16 prefill, which can change close predictions. Compare tokens with the same prefill mode. [Saved inputs and results](recipes/glimmer-1.5-arc-b390-2026-12-19.json) cover greedy text only, not Intel `serve`, `info`, `catalog`, `probe` or vision support. Muse Inference has no measured Intel baseline.
 

@@ -28,8 +28,7 @@ use crate::whisper::{
 
 const DEC_BATCH_K: usize = 4;
 const MM_TILE: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
-const ATTN_WG: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
-const ATTN_ROWS: u32 = if cfg!(target_os = "macos") { 64 } else { 32 };
+
 const PROMPT_LEN_FIXED: usize = 4;
 
 #[repr(C)]
@@ -249,7 +248,7 @@ fn to_dec(w: EncW) -> DecW {
 
 /// Transpose Conv1D weight `[C_out, C_in, 3]` -> `[C_out, 3 * C_in]` (ordered `[k=0: C_in, k=1: C_in, k=2: C_in]`)
 /// so `WHISP_OP_IM2COL_F16` + `qwen4_mm` computes the exact Conv1D!
-fn reorder_conv1d_k3(raw: &[f32], c_out: usize, c_in: usize) -> Vec<f32> {
+pub(crate) fn reorder_conv1d_k3(raw: &[f32], c_out: usize, c_in: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; c_out * 3 * c_in];
     for o in 0..c_out {
         for c in 0..c_in {

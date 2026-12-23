@@ -189,8 +189,11 @@ struct SrvCtx {
     model_name: String,
     created: u64,
     max_model_len: u32,
+    trained_ctx_len: u32,
+    num_slots: usize,
     dialect: ModelDialect,
     supports_vision: bool,
+    supports_tools: bool,
     decision_only: bool,
     is_qwen4: bool,
     extra_stops: Vec<u32>,
@@ -206,12 +209,25 @@ struct SrvCtx {
 
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
-        let (tok, model_name, max_model_len, dialect, supports_vision, decision_only, is_qwen4, extra_stops) = {
+        let (
+            tok,
+            model_name,
+            max_model_len,
+            trained_ctx_len,
+            num_slots,
+            dialect,
+            supports_vision,
+            decision_only,
+            is_qwen4,
+            extra_stops,
+        ) = {
             let eng = engine.lock().unwrap_or_else(|p| p.into_inner());
             (
                 eng.tok.clone(),
                 eng.model_name.clone(),
                 eng.max_model_len,
+                eng.trained_ctx_len(),
+                eng.num_slots().max(1),
                 eng.model_dialect(),
                 eng.supports_vision(),
                 eng.is_decision_only(),
@@ -219,14 +235,21 @@ impl SrvCtx {
                 eng.extra_stops.clone(),
             )
         };
+        let supports_tools = !decision_only
+            && (is_qwen4
+                || matches!(dialect, ModelDialect::Inkling | ModelDialect::Mistral)
+                || (dialect == ModelDialect::Qwen && tok.is_qwen35() && tok.qwen_tool_call_ids().is_some()));
         Arc::new(Self {
             engine,
             tok,
             model_name,
             created: unix_now(),
             max_model_len,
+            trained_ctx_len,
+            num_slots,
             dialect,
             supports_vision,
+            supports_tools,
             decision_only,
             is_qwen4,
             extra_stops,
@@ -236,6 +259,21 @@ impl SrvCtx {
             worker_panicked: AtomicBool::new(false),
             started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
         })
+    }
+
+    fn model_meta(&self) -> ModelMetadata<'_> {
+        ModelMetadata {
+            model_name: &self.model_name,
+            created: self.created,
+            max_model_len: self.max_model_len,
+            trained_ctx_len: self.trained_ctx_len,
+            num_slots: self.num_slots,
+            dialect: self.dialect,
+            is_qwen4: self.is_qwen4,
+            supports_vision: self.supports_vision,
+            supports_tools: self.supports_tools,
+            decision_only: self.decision_only,
+        }
     }
 
     fn is_unhealthy(&self) -> bool {
@@ -387,6 +425,277 @@ pub async fn serve_with_opts(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ModelMetadata<'a> {
+    pub model_name: &'a str,
+    pub created: u64,
+    pub max_model_len: u32,
+    pub trained_ctx_len: u32,
+    pub num_slots: usize,
+    pub dialect: ModelDialect,
+    pub is_qwen4: bool,
+    pub supports_vision: bool,
+    pub supports_tools: bool,
+    pub decision_only: bool,
+}
+
+/// Format Unix epoch seconds as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`, zero external crates).
+pub fn unix_to_rfc3339(secs: u64) -> String {
+    let day_secs = secs % 86_400;
+    let hh = day_secs / 3600;
+    let mm = (day_secs % 3600) / 60;
+    let ss = day_secs % 60;
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// Canonical `reasoning_effort` levels honored by the loaded model's prompt template.
+pub fn reasoning_effort_levels_for(dialect: ModelDialect, is_qwen4: bool, decision_only: bool) -> &'static [&'static str] {
+    if decision_only {
+        return &[];
+    }
+    if is_qwen4 {
+        return &["none", "low", "medium", "high", "xhigh", "max"];
+    }
+    match dialect {
+        ModelDialect::Inkling => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        ModelDialect::Mistral => &["none", "low", "high", "max"],
+        ModelDialect::Glimmer => &["none", "low", "medium", "high", "xhigh", "max"],
+        ModelDialect::Qwen | ModelDialect::Flint => &["none", "medium", "high"],
+        ModelDialect::Hunyuan | ModelDialect::NemotronDecision => &[],
+    }
+}
+
+/// Percent-decode a URL path segment (e.g. `/v1/models/org%2Fmodel` -> `org/model`).
+pub fn percent_decode_path_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Build the unified multi-dialect model entry (OpenAI, Anthropic, OpenRouter, vLLM, and llama.cpp).
+pub fn format_model_entry(meta: ModelMetadata<'_>) -> Value {
+    let trained_ctx = meta.trained_ctx_len.max(meta.max_model_len);
+    let surfaces = if meta.decision_only {
+        json!(["decisions", "systemone"])
+    } else if meta.dialect == ModelDialect::Hunyuan {
+        json!(["chat", "decisions", "systemone"])
+    } else {
+        json!(["chat", "decisions", "systemone"])
+    };
+    let endpoints = if meta.decision_only {
+        json!(["/v1/decisions", "/v1/systemone"])
+    } else {
+        json!([
+            "/v1/completions",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/decisions",
+            "/v1/systemone"
+        ])
+    };
+    let input_modalities = if meta.supports_vision {
+        json!(["text", "image"])
+    } else {
+        json!(["text"])
+    };
+    let output_modalities = if meta.decision_only {
+        json!(["decisions"])
+    } else {
+        json!(["text", "decisions"])
+    };
+    let modality = match (meta.supports_vision, meta.decision_only) {
+        (true, true) => "text+image->decisions",
+        (false, true) => "text->decisions",
+        (true, false) => "text+image->text",
+        (false, false) => "text->text",
+    };
+
+    let levels = reasoning_effort_levels_for(meta.dialect, meta.is_qwen4, meta.decision_only);
+    let supports_reasoning = !levels.is_empty();
+    let has_level = |lvl: &str| levels.contains(&lvl);
+
+    let mut supported_parameters: Vec<&'static str> = Vec::new();
+    if !meta.decision_only {
+        supported_parameters.extend_from_slice(&[
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "seed",
+            "stop",
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "prediction",
+        ]);
+        if meta.supports_tools {
+            supported_parameters.extend_from_slice(&["tools", "tool_choice"]);
+        }
+        if supports_reasoning {
+            supported_parameters.extend_from_slice(&[
+                "reasoning",
+                "reasoning_effort",
+                "include_reasoning",
+                "thinking",
+                "enable_thinking",
+                "chat_template_kwargs",
+            ]);
+        }
+    }
+
+    let status_val = json!({
+        "value": "loaded",
+        "args": ["--ctx-size", meta.max_model_len.to_string()]
+    });
+    let meta_val = json!({
+        "n_ctx": meta.max_model_len,
+        "n_ctx_train": trained_ctx,
+        "n_slots": meta.num_slots
+    });
+    let arch_val = json!({
+        "modality": modality,
+        "input_modalities": input_modalities,
+        "output_modalities": output_modalities
+    });
+    let top_provider_val = json!({
+        "context_length": meta.max_model_len,
+        "max_completion_tokens": meta.max_model_len,
+        "is_moderated": false
+    });
+    let thinking_caps = json!({
+        "supported": supports_reasoning,
+        "types": {
+            "adaptive": { "supported": supports_reasoning },
+            "enabled": { "supported": supports_reasoning },
+            "disabled": { "supported": true },
+            "between_tools": { "supported": supports_reasoning && meta.supports_tools }
+        }
+    });
+    let effort_caps = json!({
+        "supported": supports_reasoning,
+        "none": { "supported": has_level("none") || !supports_reasoning },
+        "minimal": { "supported": has_level("minimal") },
+        "low": { "supported": has_level("low") },
+        "medium": { "supported": has_level("medium") },
+        "high": { "supported": has_level("high") },
+        "xhigh": { "supported": has_level("xhigh") },
+        "max": { "supported": has_level("max") },
+        "levels": levels
+    });
+    let capabilities_val = json!({
+        "chat": { "supported": !meta.decision_only },
+        "decisions": { "supported": true },
+        "vision": { "supported": meta.supports_vision },
+        "image_input": { "supported": meta.supports_vision },
+        "pdf_input": { "supported": false },
+        "tool_calling": { "supported": meta.supports_tools },
+        "predicted_outputs": { "supported": !meta.decision_only },
+        "prefix_caching": { "supported": true },
+        "structured_outputs": { "supported": false },
+        "batch": { "supported": false },
+        "citations": { "supported": false },
+        "code_execution": { "supported": false },
+        "async_tools": { "supported": false },
+        "server_tools": { "supported": false },
+        "context_management": { "supported": false },
+        "thinking": thinking_caps,
+        "effort": effort_caps
+    });
+
+    json!({
+        "id": meta.model_name,
+        "object": "model",
+        "type": "model",
+        "display_name": meta.model_name,
+        "created": meta.created,
+        "created_at": unix_to_rfc3339(meta.created),
+        "owned_by": "lunatic-local",
+        "lifecycle": "active",
+        "deprecated_at": Value::Null,
+        "retires_at": Value::Null,
+        "line": Value::Null,
+        "context_length": meta.max_model_len,
+        "context_window": meta.max_model_len,
+        "max_model_len": meta.max_model_len,
+        "max_input_tokens": meta.max_model_len,
+        "max_completion_tokens": meta.max_model_len,
+        "max_output_tokens": meta.max_model_len,
+        "max_tokens": meta.max_model_len,
+        "surfaces": surfaces,
+        "endpoints": endpoints,
+        "vision": meta.supports_vision,
+        "status": status_val,
+        "meta": meta_val,
+        "architecture": arch_val,
+        "top_provider": top_provider_val,
+        "supported_parameters": supported_parameters,
+        "capabilities": capabilities_val
+    })
+}
+
+pub fn format_models_list_from_meta(meta: ModelMetadata<'_>) -> Value {
+    let entry = format_model_entry(meta);
+    json!({
+        "object": "list",
+        "data": [entry],
+        "first_id": meta.model_name,
+        "last_id": meta.model_name,
+        "has_more": false,
+    })
+}
+
+/// Format `/props` response (llama.cpp-compatible server & template properties for Pi `LLAMA_BASE_URL` and local harnesses).
+pub fn format_server_props(meta: ModelMetadata<'_>) -> Value {
+    let levels = reasoning_effort_levels_for(meta.dialect, meta.is_qwen4, meta.decision_only);
+    json!({
+        "model_alias": meta.model_name,
+        "model_path": meta.model_name,
+        "total_slots": meta.num_slots,
+        "models_autoload": false,
+        "modalities": {
+            "vision": meta.supports_vision,
+            "audio": false
+        },
+        "default_generation_settings": {
+            "n_ctx": meta.max_model_len
+        },
+        "chat_template_caps": {
+            "supports_tools": meta.supports_tools,
+            "supports_tool_calls": meta.supports_tools,
+            "supports_system_role": !meta.decision_only,
+            "supports_parallel_tool_calls": meta.supports_tools,
+            "supports_preserve_thinking": !levels.is_empty(),
+            "reasoning_effort_levels": levels
+        }
+    })
+}
+
 pub fn format_models_list(
     model_name: &str,
     created: u64,
@@ -403,22 +712,22 @@ pub fn format_models_list_with_surfaces(
     supports_vision: bool,
     decision_only: bool,
 ) -> Value {
-    let surfaces = if decision_only {
-        json!(["decisions", "systemone"])
+    let dialect = if decision_only {
+        ModelDialect::NemotronDecision
     } else {
-        json!(["chat", "decisions", "systemone"])
+        ModelDialect::Qwen
     };
-    json!({
-        "object": "list",
-        "data": [{
-            "id": model_name,
-            "object": "model",
-            "created": created,
-            "owned_by": "lunatic-local",
-            "max_model_len": max_model_len,
-            "surfaces": surfaces,
-            "vision": supports_vision,
-        }]
+    format_models_list_from_meta(ModelMetadata {
+        model_name,
+        created,
+        max_model_len,
+        trained_ctx_len: max_model_len,
+        num_slots: 1,
+        dialect,
+        is_qwen4: !decision_only,
+        supports_vision,
+        supports_tools: !decision_only,
+        decision_only,
     })
 }
 
@@ -547,13 +856,28 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
                 Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms)))
             }
         }
-        ("GET", "/v1/models") => Ok(full_json(format_models_list_with_surfaces(
-            &ctx.model_name,
-            ctx.created,
-            ctx.max_model_len,
-            ctx.supports_vision,
-            ctx.decision_only,
-        ))),
+        ("GET", "/v1/models") | ("GET", "/models") => {
+            Ok(full_json(format_models_list_from_meta(ctx.model_meta())))
+        }
+        ("GET", "/props") | ("GET", "/v1/props") => {
+            Ok(full_json(format_server_props(ctx.model_meta())))
+        }
+        ("GET", p) if p.starts_with("/v1/models/") || p.starts_with("/models/") => {
+            let raw_id = p
+                .strip_prefix("/v1/models/")
+                .or_else(|| p.strip_prefix("/models/"))
+                .unwrap_or("")
+                .trim_end_matches('/');
+            let decoded = percent_decode_path_segment(raw_id);
+            if !decoded.is_empty() && (decoded == ctx.model_name || decoded == "default") {
+                Ok(full_json(format_model_entry(ctx.model_meta())))
+            } else {
+                Ok(err_resp(
+                    &format!("model '{decoded}' not found (loaded model: '{}')", ctx.model_name),
+                    StatusCode::NOT_FOUND,
+                ))
+            }
+        }
         ("POST", "/v1/completions") => completions(ctx, &body).await,
         ("POST", "/v1/chat/completions") => chat_completions(ctx, &body, session_hdr.as_deref()).await,
         ("POST", "/v1/responses") | ("POST", "/responses") => {
@@ -1247,9 +1571,16 @@ pub fn prepare_prompt(
     } else {
         None
     };
+    let body_effort = raw_body.and_then(|v| {
+        v.get("reasoning_effort")
+            .and_then(|s| s.as_str())
+            .or_else(|| v.get("chat_template_kwargs")?.get("reasoning_effort")?.as_str())
+            .or_else(|| v.get("output_config")?.get("effort")?.as_str())
+    });
     let eff = req
         .reasoning_effort
         .as_deref()
+        .or(body_effort)
         .or(anth_budget_eff)
         .or(default_effort);
     // `tool_choice: "none"` (OpenAI chat) and `{"type":"none"}` (Anthropic messages) forbid
@@ -1413,7 +1744,8 @@ pub fn prepare_prompt(
     }
 
     if dialect == ModelDialect::Inkling {
-        let effort_str = crate::inkling_chat::inkling_effort_str(eff);
+        let ink_eff = if enable_thinking == Some(false) { Some("none") } else { eff };
+        let effort_str = crate::inkling_chat::inkling_effort_str(ink_eff);
         let tools = tools_val;
         let rich = if let Some(v) = raw_body {
             crate::inkling_chat::parse_rich_messages(req.system.as_deref(), &v["messages"])
@@ -1437,11 +1769,11 @@ pub fn prepare_prompt(
         };
         let (ids, mm, mut prompt_hints) = if images.is_empty() {
             let (ids, hints) =
-                crate::inkling_chat::render_inkling_tokens_with_hints(tok, &rich, tools, eff)
+                crate::inkling_chat::render_inkling_tokens_with_hints(tok, &rich, tools, ink_eff)
                     .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
             (ids, None, hints)
         } else {
-            let prompt = crate::inkling_chat::render_inkling_string(&rich, tools, eff);
+            let prompt = crate::inkling_chat::render_inkling_string(&rich, tools, ink_eff);
             let n_sentinels = prompt.matches(crate::IMAGE_SENTINEL).count();
             if n_sentinels != images.len() {
                 return Err((
@@ -3623,6 +3955,7 @@ async fn responses_openai(
         "preserve_thinking": v.get("preserve_thinking"),
         "chat_template_kwargs": v.get("chat_template_kwargs"),
         "thinking": v.get("thinking"),
+        "output_config": v.get("output_config"),
         "prediction": v.get("prediction"),
     });
     let req = GenReq {
@@ -6141,6 +6474,61 @@ mod tests {
         assert!(!tok.decode(&dropped).unwrap().contains("old-thought"));
         let off = rendered(json!({"enable_thinking": false}));
         assert!(!tok.decode(&off).unwrap().ends_with("<think>"));
+
+        // `chat_template_kwargs.reasoning_effort` (sent by Pi's llama.cpp provider) and
+        // Anthropic `output_config.effort` must drive effort when top-level `reasoning_effort` is absent.
+        let req_no_eff = GenReq {
+            messages: vec![("user".to_string(), "hi".to_string())],
+            system: None,
+            max_new: 32,
+            sample: None,
+            stream: false,
+            reasoning_effort: None,
+        };
+        let via_kwargs = prepare_prompt(
+            &tok,
+            ModelDialect::Qwen,
+            true,
+            &[],
+            None,
+            &req_no_eff,
+            vec![],
+            Some(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "xhigh"}
+            })),
+        )
+        .unwrap();
+        let via_top = prepare_prompt(
+            &tok,
+            ModelDialect::Qwen,
+            true,
+            &[],
+            None,
+            &req_no_eff,
+            vec![],
+            Some(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "xhigh"
+            })),
+        )
+        .unwrap();
+        assert_eq!(via_kwargs.ids, via_top.ids);
+        let via_output_cfg = prepare_prompt(
+            &tok,
+            ModelDialect::Qwen,
+            true,
+            &[],
+            None,
+            &req_no_eff,
+            vec![],
+            Some(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "xhigh"}
+            })),
+        )
+        .unwrap();
+        assert_eq!(via_output_cfg.ids, via_top.ids);
     }
 
     #[test]
