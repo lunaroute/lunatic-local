@@ -4441,6 +4441,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x12
     int wm = wid >> 2;
     int n_steps = K >> 6;
     int k32_steps = K >> 5;
+    int n_sk = (int)gridDim.z;
+    int sk = (int)blockIdx.z;
+    int step_beg = (n_steps * sk) / n_sk;
+    int step_end = (n_steps * (sk + 1)) / n_sk;
 
     // E4M3 -> BF16 table in shared (512 B), built with the same helper the scalar sequence used, so the
     // unpack below is bit-identical. sm_86 has no hw fp8 cvt; the ~36-op software sequence per pair was
@@ -4494,7 +4498,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x12
         }
     };
 
-    for (int step = 0; step < n_steps; ++step) {
+    for (int step = step_beg; step < step_end; ++step) {
         int k0 = step * 64;
 #pragma unroll
         for (int ms = 0; ms < 4; ++ms) {
@@ -4543,6 +4547,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x12
 
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
+            // Uniform per-warp skip of N quarters entirely past N (128x128 tile is 4 x 32-col warps;
+            // e.g. N=64 skips half the warps).
+            if (n_cta + wn * 32 >= N) continue;
             int ko = ks * 16;
             uint32_t af0[4], af1[4];
 #if LF_ARCH >= 800
@@ -4570,6 +4577,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x12
 #pragma unroll
             for (int mp = 0; mp < 4; ++mp) {
                 int mb = wm * 64 + mp * 16;
+                // Uniform per-warp skip of 16-row tiles entirely past M (e.g. m=39 skips the whole
+                // upper 64-row half and the 48..63 tile -> ~2.7x less HMMA work for short prompts).
+                if (m_cta + mb >= M) continue;
                 uint32_t bf[4];
 #if LF_ARCH >= 800
                 int rb = mb + (lane & 7) + (((lane >> 4) & 1) * 8);
@@ -4592,6 +4602,32 @@ extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x12
         __syncthreads();
     }
 
+    if (n_sk > 1) {
+        // Split-K: write raw f32 partials to `(float*)a.out + sk * M * N`; the host launches
+        // `ink2_w8a16_hmma_bf16_splitk_reduce` to sum planes and apply `mode`/softcap/unpadded.
+        float* plane = (float*)a.out + (int64_t)sk * (int64_t)M * N;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int n0 = n_cta + wn * 32 + ni * 16 + g;
+            int n1 = n0 + 8;
+            float ws0 = is_mxfp8_w ? 1.f : ((n0 < N) ? __ldg(a.w_scales + n0) : 0.f);
+            float ws1 = is_mxfp8_w ? 1.f : ((n1 < N) ? __ldg(a.w_scales + n1) : 0.f);
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0;
+                int m1 = m0 + 1;
+                if (m0 < M) {
+                    if (n0 < N) plane[(int64_t)m0 * N + n0] = acc[ni][mi][0] * ws0;
+                    if (n1 < N) plane[(int64_t)m0 * N + n1] = acc[ni][mi][2] * ws1;
+                }
+                if (m1 < M) {
+                    if (n0 < N) plane[(int64_t)m1 * N + n0] = acc[ni][mi][1] * ws0;
+                    if (n1 < N) plane[(int64_t)m1 * N + n1] = acc[ni][mi][3] * ws1;
+                }
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
         int n0 = n_cta + wn * 32 + ni * 16 + g;
@@ -4611,6 +4647,22 @@ extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x12
                 if (n1 < N) ink2_w8a16_write_elem(a.out, (int64_t)m1 * N + n1, n1, acc[ni][mi][3] * ws1, out_mode, a.softcap, a.unpadded_n);
             }
         }
+    }
+}
+
+// Split-K reduction for `ink2_w8a16_hmma_bf16_128x128` (`gridDim.z > 1` wrote f32 partial planes at
+// `a.w_codes + plane * M * N`). Sums planes in fp32, then applies the kernel's output mode/softcap/unpadded.
+LF_KERNEL(ink2_w8a16_hmma_bf16_splitk_reduce, Ink2W8A16GemmArgs) {
+    int M = a.m;
+    int N = a.n;
+    int64_t total = (int64_t)M * N;
+    int planes = (int)a.scratch;
+    int out_mode = a.mode & 15;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (int64_t)gridDim.x * blockDim.x) {
+        const float* p = (const float*)a.w_codes + idx;
+        float sum = 0.f;
+        for (int s = 0; s < planes; ++s) sum += p[(int64_t)s * total];
+        ink2_w8a16_write_elem(a.out, idx, (int)(idx % N), sum, out_mode, a.softcap, a._pad);
     }
 }
 

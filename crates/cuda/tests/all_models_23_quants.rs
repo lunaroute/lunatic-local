@@ -710,7 +710,7 @@ fn qwen4_3shard_all_23_quants_and_q4_0_ple_tp1_tp2_parity() -> Result<()> {
 }
 
 #[test]
-fn inkling_gguf_all_23_quants_tp1_tp2_and_cpu_oracle_parity() -> Result<()> {
+fn inkling_gguf_all_23_quants_tp1_tp2_tp4_and_cpu_oracle_parity() -> Result<()> {
     let Some(count) = require_cuda_devices() else { return Ok(()); };
 
     use Canonical::*;
@@ -721,8 +721,8 @@ fn inkling_gguf_all_23_quants_tp1_tp2_and_cpu_oracle_parity() -> Result<()> {
     ];
     let n_embd = 256usize;
     let n_ff_exp = 256usize;
-    let n_head = 4usize;
-    let n_head_kv = 2usize;
+    let n_head = 8usize;
+    let n_head_kv = 4usize;
     let hd = 128usize;
     let n_rel = 16usize;
     let n_exp = 16usize;
@@ -860,6 +860,11 @@ fn inkling_gguf_all_23_quants_tp1_tp2_and_cpu_oracle_parity() -> Result<()> {
     } else {
         None
     };
+    let mut tp4 = if count >= 4 {
+        Some(CudaEngine::open_auto(&gg_path, None, 128, 32, opts, 1, 4, None)?)
+    } else {
+        None
+    };
 
     let prompt: Vec<u32> = (0..12).map(|i| ((i * 5 + 1) % 120 + 1) as u32).collect();
     let (l_pf1, _) = tp1.eval_logits(&prompt)?;
@@ -891,6 +896,13 @@ fn inkling_gguf_all_23_quants_tp1_tp2_and_cpu_oracle_parity() -> Result<()> {
         println!("CUDA Inkling GGUF ALL-23 TP=2: cos(pf1,tp2)={c_tp2:.6} arg={}", argmax(&l_pf2));
         assert!(c_tp2 > 0.995);
         assert_eq!(argmax(&l_pf1), argmax(&l_pf2));
+    }
+    if let Some(ref mut e4) = tp4 {
+        let (l_pf4, _) = e4.eval_logits(&prompt)?;
+        let c_tp4 = cosine(&l_pf1, &l_pf4);
+        println!("CUDA Inkling GGUF ALL-23 TP=4: cos(pf1,tp4)={c_tp4:.6} arg={}", argmax(&l_pf4));
+        assert!(c_tp4 > 0.995);
+        assert_eq!(argmax(&l_pf1), argmax(&l_pf4));
     }
     Ok(())
 }

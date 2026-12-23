@@ -283,17 +283,49 @@ pub(crate) struct PrefixCache {
     pub last_report: prefix_cache::PrefixReport,
 }
 
-fn prefix_regions<'a>(slot: &SingleSlot, draft: Option<&'a InklingDraft>) -> impl Iterator<Item = (u64, usize)> + 'a {
-    let rings = match draft {
-        Some(InklingDraft::DFlash2 { model, .. }) => Some(model),
-        _ => None,
-    };
-    std::iter::once((slot.arena.ptr(), slot.local_state_bytes)).chain(
-        rings
-            .into_iter()
-            .flat_map(|m| m.k_rings.iter().chain(&m.v_rings))
-            .map(|b| (b.ptr(), b.len())),
-    )
+/// Maximum anchor snapshot size when `copy_prefix_state` saves only the live SWA window per local ring
+/// (`sliding_window_size + 1` tokens) instead of the whole `local_state_bytes` arena (whose rings are
+/// sized `swa + chunk + 16`, so saving the full arena copies hundreds of MiB even for short prompts).
+fn compact_anchor_bytes(slot: &SingleSlot, cfg: &Inkling2Config, draft: Option<&InklingDraft>) -> usize {
+    let t = &cfg.text;
+    let mut n = slot.reset_zero_bytes;
+    let rb = t.num_key_value_heads * t.head_dim * 2;
+    let win = (t.sliding_window_size + 1).min(slot.ctx_cap);
+    for v in &slot.visits {
+        if v.cache_mode == 1 {
+            n += 2 * win.min(v.cache_cap) * rb;
+        }
+    }
+    if let Some(m) = &cfg.mtp {
+        let m_rb = m.num_key_value_heads * m.head_dim * 2;
+        let m_win = (m.sliding_window_size + 1).min(slot.ctx_cap);
+        for ml in &slot.mtp_layers {
+            if ml.cache_mode == 1 {
+                n += 2 * m_win.min(ml.cache_cap) * m_rb;
+            }
+        }
+    }
+    if let Some(InklingDraft::DFlash2 { model, .. }) = draft {
+        n += model.k_rings.iter().chain(&model.v_rings).map(|b| b.len()).sum::<usize>();
+    }
+    n
+}
+
+/// Ring token ranges covering the live SWA window `[pos - win, pos)` (at most two wrapped runs).
+fn ring_window_runs(pos: usize, win: usize, cap: usize) -> impl Iterator<Item = (usize, usize)> {
+    let mut runs = [(0usize, 0usize); 2];
+    let mut n_runs = 0usize;
+    if win > 0 && cap > 0 {
+        let start = (pos - win) % cap;
+        let first = win.min(cap - start);
+        runs[0] = (start, first);
+        n_runs = 1;
+        if win > first {
+            runs[1] = (0, win - first);
+            n_runs = 2;
+        }
+    }
+    runs.into_iter().take(n_runs)
 }
 
 pub const MAX_SPEC_WIDTH: usize = 16;
@@ -1152,6 +1184,17 @@ impl InklingDraft {
     }
 }
 
+struct InklingRankParts {
+    dev: Device,
+    sm: Sm,
+    ctx: Context,
+    stream: Stream,
+    pf: Stream,
+    ef: Event,
+    ej: Event,
+    kernels: Kernels,
+}
+
 pub struct InklingCuda {
     match_decode_gqa: bool,
     pub(crate) ctx: Context,
@@ -1481,6 +1524,278 @@ impl InklingCuda {
         )
     }
 
+    /// Build per-rank CUDA contexts, streams, events and kernel handles for an Inkling TP group.
+    fn open_tp_rank_parts(devices: &[Device]) -> Result<Vec<InklingRankParts>> {
+        let mut parts = Vec::with_capacity(devices.len());
+        for d in devices {
+            let sm = Sm::from_cc(d.compute_capability()?);
+            let ctx = Context::primary(d)?;
+            let stream = Stream::new(&ctx, -1)?;
+            let pf = Stream::new(&ctx, 0)?;
+            let ef = Event::new_disable_timing(&ctx)?;
+            let ej = Event::new_disable_timing(&ctx)?;
+            let kernels = Kernels::load_auto(&ctx, sm)?;
+            parts.push(InklingRankParts { dev: *d, sm, ctx, stream, pf, ef, ej, kernels });
+        }
+        Ok(parts)
+    }
+
+    fn open_tp_comm(
+        parts: &[InklingRankParts],
+        tp_size: usize,
+        max_rows: usize,
+        hidden: usize,
+        syncs_per_step: i32,
+    ) -> Result<crate::tp::InklingTpComm> {
+        let syncs = syncs_per_step.max(crate::tp::TP2_DEFAULT_SYNCS_PER_STEP);
+        match tp_size {
+            2 => Ok(crate::tp::InklingTpComm::Tp2(std::sync::Arc::new(crate::tp::Tp2Comm::open_auto(
+                &parts[0].ctx,
+                &parts[1].ctx,
+                &parts[0].kernels,
+                &parts[1].kernels,
+                max_rows,
+                hidden,
+                syncs,
+            )?))),
+            4 => Ok(crate::tp::InklingTpComm::Tp4(std::sync::Arc::new(crate::tp::Tp4Comm::open_auto(
+                [&parts[0].ctx, &parts[1].ctx, &parts[2].ctx, &parts[3].ctx],
+                max_rows,
+                hidden,
+                syncs,
+            )?))),
+            n => bail!("Inkling TP requires 2 or 4 devices (got {n})"),
+        }
+    }
+
+    fn warmup_tp_ranks(runners: &mut [Self]) -> Result<()> {
+        let Some(first) = runners.first() else { return Ok(()) };
+        if first.cfg.text.vocab_size <= 10_000 || env_flag("INK_NO_WARMUP") {
+            return Ok(());
+        }
+        let (r0, rest) = runners.split_first_mut().unwrap();
+        std::thread::scope(|scope| -> Result<()> {
+            let handles: Vec<_> = rest
+                .iter_mut()
+                .map(|r| scope.spawn(move || r.warmup_and_capture_graphs()))
+                .collect();
+            let r0_res = r0.warmup_and_capture_graphs();
+            let mut join_err: Option<anyhow::Error> = None;
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if join_err.is_none() {
+                            join_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if join_err.is_none() {
+                            join_err = Some(anyhow::anyhow!("Inkling TP warmup thread panicked"));
+                        }
+                    }
+                }
+            }
+            r0_res?;
+            if let Some(e) = join_err {
+                return Err(e);
+            }
+            Ok(())
+        })?;
+        let measured = runners[0].slot.measured_round_ms;
+        for r in runners.iter_mut().skip(1) {
+            r.slot.measured_round_ms = measured;
+        }
+        Ok(())
+    }
+
+    fn finish_tp_ranks(
+        parts: Vec<InklingRankParts>,
+        endpoints: &[crate::tp::TpRankEndpoints],
+        full_cfg: &Inkling2Config,
+        weights: Vec<InklingWeights>,
+        mtps: Vec<Option<crate::mtp::MtpCuda>>,
+        ctx_len: usize,
+        chunk: usize,
+        max_rows: usize,
+        opts: CudaOpts,
+        n_slots: usize,
+    ) -> Result<Vec<Self>> {
+        let has_mtp = mtps.iter().all(|m| m.is_some());
+        let shared_free_bytes = parts
+            .iter()
+            .filter_map(|p| p.ctx.mem_info().ok().map(|(f, _)| f))
+            .min();
+        let unique_pinned_embed_bytes = if weights[0].embed_w.is_host_mapped() {
+            weights[0].embed_w.len()
+        } else {
+            0
+        };
+        let tp_size = parts.len();
+        let per_rank_host_budget =
+            crate::runtime::host_prefix_cache_budget_bytes_net(tp_size, unique_pinned_embed_bytes);
+        let mut weights_iter = weights.into_iter();
+        let mut mtp_iter = mtps.into_iter();
+        let mut runners = Vec::with_capacity(tp_size);
+        for (r, p) in parts.into_iter().enumerate() {
+            let local_cfg = full_cfg.sharded_rank(tp_size, r)?;
+            runners.push(Self::finish_open(
+                p.dev,
+                p.sm,
+                p.ctx,
+                p.stream,
+                p.pf,
+                p.ef,
+                p.ej,
+                p.kernels,
+                local_cfg,
+                weights_iter.next().unwrap(),
+                mtp_iter.next().unwrap().map(InklingDraft::dspark),
+                ctx_len,
+                chunk,
+                max_rows,
+                opts,
+                n_slots,
+                has_mtp,
+                Some(endpoints[r].clone()),
+                false,
+                shared_free_bytes,
+                Some(per_rank_host_budget),
+            )?);
+        }
+        Self::warmup_tp_ranks(&mut runners)?;
+        Ok(runners)
+    }
+
+    /// Open a multi-GPU PCIe `TP=2` or `TP=4` set of `InklingCuda` runners from an HF safetensors
+    /// checkpoint directory (`devices.len()` selects the TP degree).
+    pub fn open_hf_tpn(
+        ckpt_dir: &Path,
+        devices: &[Device],
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        n_slots: usize,
+    ) -> Result<(Vec<Self>, crate::tp::InklingTpComm)> {
+        let tp_size = devices.len();
+        anyhow::ensure!(matches!(tp_size, 2 | 4), "Inkling TP requires 2 or 4 devices (got {tp_size})");
+        let n_slots = n_slots.clamp(1, MAX_BATCH_SLOTS);
+        if ctx_len < 16 {
+            bail!("ctx must be >= 16, got {ctx_len}");
+        }
+        let chunk = chunk.clamp(16, 4096);
+        let full_cfg = Inkling2Config::load(ckpt_dir)?;
+        let quant = Inkling2QuantConfig::load_optional(ckpt_dir, full_cfg.text.num_hidden_layers)?;
+        let st = Safetensors::open_dir(ckpt_dir)?;
+        let max_rows = chunk
+            .max(full_cfg.mtp.as_ref().map_or(8, |m| m.block_size))
+            .max(if n_slots > 1 { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH });
+        let parts = Self::open_tp_rank_parts(devices)?;
+        let syncs_per_step = (2 * full_cfg.text.num_visits() + 16) as i32;
+        let comm = Self::open_tp_comm(&parts, tp_size, max_rows, full_cfg.text.hidden_size, syncs_per_step)?;
+        let endpoints = comm.endpoints();
+
+        let w0 = InklingWeights::load_sharded(
+            &parts[0].ctx,
+            &parts[0].stream,
+            &parts[0].kernels,
+            &st,
+            &full_cfg,
+            quant.as_ref(),
+            opts.fp8_dense_in,
+            opts.mxfp8_wo,
+            None,
+            0,
+            tp_size,
+        )?;
+        let mut rest = Vec::with_capacity(tp_size - 1);
+        for r in 1..tp_size {
+            rest.push(InklingWeights::load_sharded(
+                &parts[r].ctx,
+                &parts[r].stream,
+                &parts[r].kernels,
+                &st,
+                &full_cfg,
+                quant.as_ref(),
+                opts.fp8_dense_in,
+                opts.mxfp8_wo,
+                Some(&w0.embed_w),
+                r,
+                tp_size,
+            )?);
+        }
+        let mut weights = Vec::with_capacity(tp_size);
+        weights.push(w0);
+        weights.extend(rest);
+
+        let mut mtps: Vec<Option<crate::mtp::MtpCuda>> = Vec::with_capacity(tp_size);
+        for r in 0..tp_size {
+            let (ctx, stream, kernels) = (&parts[r].ctx, &parts[r].stream, &parts[r].kernels);
+            let loaded = if opts.fp8_unembed {
+                let old = std::mem::replace(
+                    &mut weights[r].unembed_w,
+                    LinearWeight::Bf16(DeviceBuffer::alloc(ctx, 16)?),
+                );
+                let LinearWeight::Bf16(unembed_bf16) = old else { unreachable!() };
+                let unembed_fp8 = LinearWeight::quantize_ref_bf16(
+                    ctx,
+                    stream,
+                    kernels,
+                    &unembed_bf16,
+                    full_cfg.text.vocab_size,
+                    full_cfg.text.hidden_size,
+                )?;
+                let loaded = if opts.load_mtp {
+                    crate::mtp::MtpCuda::load_optional(
+                        ckpt_dir,
+                        ctx,
+                        stream,
+                        kernels,
+                        &full_cfg,
+                        &unembed_bf16,
+                        &unembed_fp8,
+                        max_rows,
+                        opts.fp8_mtp,
+                    )?
+                } else {
+                    None
+                };
+                drop(unembed_bf16);
+                weights[r].unembed_w = unembed_fp8;
+                loaded
+            } else if opts.load_mtp {
+                let LinearWeight::Bf16(ref unembed_bf16) = weights[r].unembed_w else { unreachable!() };
+                crate::mtp::MtpCuda::load_optional(
+                    ckpt_dir,
+                    ctx,
+                    stream,
+                    kernels,
+                    &full_cfg,
+                    unembed_bf16,
+                    &weights[r].unembed_w,
+                    max_rows,
+                    opts.fp8_mtp,
+                )?
+            } else {
+                None
+            };
+            mtps.push(loaded);
+        }
+        let runners = Self::finish_tp_ranks(
+            parts,
+            &endpoints,
+            &full_cfg,
+            weights,
+            mtps,
+            ctx_len,
+            chunk,
+            max_rows,
+            opts,
+            n_slots,
+        )?;
+        Ok((runners, comm))
+    }
+
     /// Open a 2-GPU PCIe `TP=2` pair of `InklingCuda` runners from an HF safetensors checkpoint directory.
     pub fn open_hf_tp2(
         ckpt_dir: &Path,
@@ -1490,121 +1805,127 @@ impl InklingCuda {
         opts: CudaOpts,
         n_slots: usize,
     ) -> Result<(Self, Self, std::sync::Arc<crate::tp::Tp2Comm>)> {
+        let (mut runners, comm) = Self::open_hf_tpn(ckpt_dir, &devices, ctx_len, chunk, opts, n_slots)?;
+        let crate::tp::InklingTpComm::Tp2(comm) = comm else {
+            bail!("internal error: expected TP=2 comm");
+        };
+        let r1 = runners.pop().unwrap();
+        let r0 = runners.pop().unwrap();
+        Ok((r0, r1, comm))
+    }
+
+    /// Open a multi-GPU PCIe `TP=2` or `TP=4` set of `InklingCuda` runners from an `inkling2_loop`
+    /// GGUF + `.qsc` sidecar (`devices.len()` selects the TP degree).
+    pub fn open_gguf_tpn(
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        dspark_g: Option<&gguf::Gguf>,
+        devices: &[Device],
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        n_slots: usize,
+    ) -> Result<(Vec<Self>, crate::tp::InklingTpComm)> {
+        let tp_size = devices.len();
+        anyhow::ensure!(matches!(tp_size, 2 | 4), "Inkling TP requires 2 or 4 devices (got {tp_size})");
         let n_slots = n_slots.clamp(1, MAX_BATCH_SLOTS);
         if ctx_len < 16 {
             bail!("ctx must be >= 16, got {ctx_len}");
         }
         let chunk = chunk.clamp(16, 4096);
-        let full_cfg = Inkling2Config::load(ckpt_dir)?;
-        let local_cfg = full_cfg.sharded(2)?;
-        let quant = Inkling2QuantConfig::load_optional(ckpt_dir, full_cfg.text.num_hidden_layers)?;
-        let st = Safetensors::open_dir(ckpt_dir)?;
+        let eff_dspark = if opts.load_mtp { dspark_g } else { None };
+        let full_cfg = Inkling2Config::from_gguf(g, eff_dspark)?;
         let max_rows = chunk
             .max(full_cfg.mtp.as_ref().map_or(8, |m| m.block_size))
             .max(if n_slots > 1 { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH });
-
-        let sm0 = Sm::from_cc(devices[0].compute_capability()?);
-        let sm1 = Sm::from_cc(devices[1].compute_capability()?);
-        let ctx0 = Context::primary(&devices[0])?;
-        let ctx1 = Context::primary(&devices[1])?;
-        let s0 = Stream::new(&ctx0, -1)?;
-        let s1 = Stream::new(&ctx1, -1)?;
-        let pf0 = Stream::new(&ctx0, 0)?;
-        let pf1 = Stream::new(&ctx1, 0)?;
-        let ef0 = Event::new_disable_timing(&ctx0)?;
-        let ef1 = Event::new_disable_timing(&ctx1)?;
-        let ej0 = Event::new_disable_timing(&ctx0)?;
-        let ej1 = Event::new_disable_timing(&ctx1)?;
-        let k0 = Kernels::load_auto(&ctx0, sm0)?;
-        let k1 = Kernels::load_auto(&ctx1, sm1)?;
-
+        let parts = Self::open_tp_rank_parts(devices)?;
         let syncs_per_step = (2 * full_cfg.text.num_visits() + 16) as i32;
-        let comm = std::sync::Arc::new(crate::tp::Tp2Comm::open_auto(
-            &ctx0,
-            &ctx1,
-            &k0,
-            &k1,
-            max_rows,
-            full_cfg.text.hidden_size,
-            syncs_per_step.max(crate::tp::TP2_DEFAULT_SYNCS_PER_STEP),
-        )?);
+        let comm = Self::open_tp_comm(&parts, tp_size, max_rows, full_cfg.text.hidden_size, syncs_per_step)?;
+        let endpoints = comm.endpoints();
 
-        let mut w0 = InklingWeights::load_sharded(
-            &ctx0,
-            &s0,
-            &k0,
-            &st,
+        let w0 = InklingWeights::load_gguf_qsc(
+            &parts[0].ctx,
+            &parts[0].stream,
+            &parts[0].kernels,
+            g,
+            sc,
             &full_cfg,
-            quant.as_ref(),
             opts.fp8_dense_in,
             opts.mxfp8_wo,
             None,
             0,
-            2,
+            tp_size,
         )?;
-        let mut w1 = InklingWeights::load_sharded(
-            &ctx1,
-            &s1,
-            &k1,
-            &st,
-            &full_cfg,
-            quant.as_ref(),
-            opts.fp8_dense_in,
-            opts.mxfp8_wo,
-            Some(&w0.embed_w),
-            1,
-            2,
-        )?;
-
-        let load_rank_mtp = |ctx: &Context, stream: &Stream, kernels: &Kernels, w: &mut InklingWeights| -> Result<Option<crate::mtp::MtpCuda>> {
-            if opts.fp8_unembed {
-                let old = std::mem::replace(&mut w.unembed_w, LinearWeight::Bf16(DeviceBuffer::alloc(ctx, 16)?));
-                let LinearWeight::Bf16(unembed_bf16) = old else { unreachable!() };
-                let unembed_fp8 = LinearWeight::quantize_ref_bf16(ctx, stream, kernels, &unembed_bf16, full_cfg.text.vocab_size, full_cfg.text.hidden_size)?;
-                let loaded = if opts.load_mtp {
-                    crate::mtp::MtpCuda::load_optional(ckpt_dir, ctx, stream, kernels, &full_cfg, &unembed_bf16, &unembed_fp8, max_rows, opts.fp8_mtp)?
-                } else {
-                    None
-                };
-                drop(unembed_bf16);
-                w.unembed_w = unembed_fp8;
-                Ok(loaded)
-            } else if opts.load_mtp {
-                let LinearWeight::Bf16(ref unembed_bf16) = w.unembed_w else { unreachable!() };
-                crate::mtp::MtpCuda::load_optional(ckpt_dir, ctx, stream, kernels, &full_cfg, unembed_bf16, &w.unembed_w, max_rows, opts.fp8_mtp)
-            } else {
-                Ok(None)
-            }
-        };
-        let mtp0 = load_rank_mtp(&ctx0, &s0, &k0, &mut w0)?;
-        let mtp1 = load_rank_mtp(&ctx1, &s1, &k1, &mut w1)?;
-        let has_mtp = mtp0.is_some() && mtp1.is_some();
-
-        // Negotiate one shared per-slot context cap and host prefix-cache budget across both TP ranks.
-        let shared_free_bytes = match (ctx0.mem_info(), ctx1.mem_info()) {
-            (Ok((f0, _)), Ok((f1, _))) => Some(f0.min(f1)),
-            (Ok((f, _)), Err(_)) | (Err(_), Ok((f, _))) => Some(f),
-            _ => None,
-        };
-        let unique_pinned_embed_bytes = if w0.embed_w.is_host_mapped() {
-            w0.embed_w.len()
-        } else {
-            0
-        };
-        let per_rank_host_budget =
-            crate::runtime::host_prefix_cache_budget_bytes_net(2, unique_pinned_embed_bytes);
-        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0.map(InklingDraft::dspark), ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false, shared_free_bytes, Some(per_rank_host_budget))?;
-        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1.map(InklingDraft::dspark), ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false, shared_free_bytes, Some(per_rank_host_budget))?;
-
-        if r0.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
-            std::thread::scope(|scope| -> Result<()> {
-                let h1 = scope.spawn(|| r1.warmup_and_capture_graphs());
-                r0.warmup_and_capture_graphs()?;
-                h1.join().unwrap()
-            })?;
-            r1.slot.measured_round_ms = r0.slot.measured_round_ms;
+        let mut rest = Vec::with_capacity(tp_size - 1);
+        for r in 1..tp_size {
+            rest.push(InklingWeights::load_gguf_qsc(
+                &parts[r].ctx,
+                &parts[r].stream,
+                &parts[r].kernels,
+                g,
+                sc,
+                &full_cfg,
+                opts.fp8_dense_in,
+                opts.mxfp8_wo,
+                Some(&w0.embed_w),
+                r,
+                tp_size,
+            )?);
         }
-        Ok((r0, r1, comm))
+        let mut weights = Vec::with_capacity(tp_size);
+        weights.push(w0);
+        weights.extend(rest);
+
+        if opts.fp8_unembed {
+            for r in 0..tp_size {
+                let (ctx, stream, kernels) = (&parts[r].ctx, &parts[r].stream, &parts[r].kernels);
+                let old = std::mem::replace(
+                    &mut weights[r].unembed_w,
+                    LinearWeight::Bf16(DeviceBuffer::alloc(ctx, 16)?),
+                );
+                let LinearWeight::Bf16(unembed_bf16) = old else { unreachable!() };
+                weights[r].unembed_w = LinearWeight::quantize_from_bf16(
+                    ctx,
+                    stream,
+                    kernels,
+                    unembed_bf16,
+                    full_cfg.text.vocab_size,
+                    full_cfg.text.hidden_size,
+                )?;
+            }
+        }
+        let mut mtps: Vec<Option<crate::mtp::MtpCuda>> = Vec::with_capacity(tp_size);
+        for r in 0..tp_size {
+            let loaded = if let Some(gd) = eff_dspark {
+                crate::mtp::MtpCuda::load_dspark_gguf(
+                    g,
+                    gd,
+                    &parts[r].ctx,
+                    &parts[r].stream,
+                    &parts[r].kernels,
+                    &full_cfg,
+                    &weights[r].unembed_w,
+                    max_rows,
+                    opts.fp8_mtp,
+                )?
+            } else {
+                None
+            };
+            mtps.push(loaded);
+        }
+        let runners = Self::finish_tp_ranks(
+            parts,
+            &endpoints,
+            &full_cfg,
+            weights,
+            mtps,
+            ctx_len,
+            chunk,
+            max_rows,
+            opts,
+            n_slots,
+        )?;
+        Ok((runners, comm))
     }
 
     /// Open a 2-GPU PCIe `TP=2` pair of `InklingCuda` runners from an `inkling2_loop` GGUF + `.qsc` sidecar.
@@ -1618,90 +1939,12 @@ impl InklingCuda {
         opts: CudaOpts,
         n_slots: usize,
     ) -> Result<(Self, Self, std::sync::Arc<crate::tp::Tp2Comm>)> {
-        let n_slots = n_slots.clamp(1, MAX_BATCH_SLOTS);
-        if ctx_len < 16 {
-            bail!("ctx must be >= 16, got {ctx_len}");
-        }
-        let chunk = chunk.clamp(16, 4096);
-        let eff_dspark = if opts.load_mtp { dspark_g } else { None };
-        let full_cfg = Inkling2Config::from_gguf(g, eff_dspark)?;
-        let local_cfg = full_cfg.sharded(2)?;
-        let max_rows = chunk
-            .max(full_cfg.mtp.as_ref().map_or(8, |m| m.block_size))
-            .max(if n_slots > 1 { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH });
-
-        let sm0 = Sm::from_cc(devices[0].compute_capability()?);
-        let sm1 = Sm::from_cc(devices[1].compute_capability()?);
-        let ctx0 = Context::primary(&devices[0])?;
-        let ctx1 = Context::primary(&devices[1])?;
-        let s0 = Stream::new(&ctx0, -1)?;
-        let s1 = Stream::new(&ctx1, -1)?;
-        let pf0 = Stream::new(&ctx0, 0)?;
-        let pf1 = Stream::new(&ctx1, 0)?;
-        let ef0 = Event::new_disable_timing(&ctx0)?;
-        let ef1 = Event::new_disable_timing(&ctx1)?;
-        let ej0 = Event::new_disable_timing(&ctx0)?;
-        let ej1 = Event::new_disable_timing(&ctx1)?;
-        let k0 = Kernels::load_auto(&ctx0, sm0)?;
-        let k1 = Kernels::load_auto(&ctx1, sm1)?;
-
-        let syncs_per_step = (2 * full_cfg.text.num_visits() + 16) as i32;
-        let comm = std::sync::Arc::new(crate::tp::Tp2Comm::open_auto(
-            &ctx0,
-            &ctx1,
-            &k0,
-            &k1,
-            max_rows,
-            full_cfg.text.hidden_size,
-            syncs_per_step.max(crate::tp::TP2_DEFAULT_SYNCS_PER_STEP),
-        )?);
-
-        let mut w0 = InklingWeights::load_gguf_qsc(&ctx0, &s0, &k0, g, sc, &full_cfg, opts.fp8_dense_in, opts.mxfp8_wo, None, 0, 2)?;
-        let mut w1 = InklingWeights::load_gguf_qsc(&ctx1, &s1, &k1, g, sc, &full_cfg, opts.fp8_dense_in, opts.mxfp8_wo, Some(&w0.embed_w), 1, 2)?;
-
-        for (ctx, stream, kernels, w) in [(&ctx0, &s0, &k0, &mut w0), (&ctx1, &s1, &k1, &mut w1)] {
-            if opts.fp8_unembed {
-                let old = std::mem::replace(&mut w.unembed_w, LinearWeight::Bf16(DeviceBuffer::alloc(ctx, 16)?));
-                let LinearWeight::Bf16(unembed_bf16) = old else { unreachable!() };
-                w.unembed_w = LinearWeight::quantize_from_bf16(ctx, stream, kernels, unembed_bf16, full_cfg.text.vocab_size, full_cfg.text.hidden_size)?;
-            }
-        }
-        let mtp0 = if let Some(gd) = eff_dspark {
-            crate::mtp::MtpCuda::load_dspark_gguf(g, gd, &ctx0, &s0, &k0, &full_cfg, &w0.unembed_w, max_rows, opts.fp8_mtp)?
-        } else {
-            None
+        let (mut runners, comm) = Self::open_gguf_tpn(g, sc, dspark_g, &devices, ctx_len, chunk, opts, n_slots)?;
+        let crate::tp::InklingTpComm::Tp2(comm) = comm else {
+            bail!("internal error: expected TP=2 comm");
         };
-        let mtp1 = if let Some(gd) = eff_dspark {
-            crate::mtp::MtpCuda::load_dspark_gguf(g, gd, &ctx1, &s1, &k1, &full_cfg, &w1.unembed_w, max_rows, opts.fp8_mtp)?
-        } else {
-            None
-        };
-        let has_mtp = mtp0.is_some() && mtp1.is_some();
-
-        // Negotiate one shared per-slot context cap and host prefix-cache budget across both TP ranks.
-        let shared_free_bytes = match (ctx0.mem_info(), ctx1.mem_info()) {
-            (Ok((f0, _)), Ok((f1, _))) => Some(f0.min(f1)),
-            (Ok((f, _)), Err(_)) | (Err(_), Ok((f, _))) => Some(f),
-            _ => None,
-        };
-        let unique_pinned_embed_bytes = if w0.embed_w.is_host_mapped() {
-            w0.embed_w.len()
-        } else {
-            0
-        };
-        let per_rank_host_budget =
-            crate::runtime::host_prefix_cache_budget_bytes_net(2, unique_pinned_embed_bytes);
-        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0.map(InklingDraft::dspark), ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false, shared_free_bytes, Some(per_rank_host_budget))?;
-        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1.map(InklingDraft::dspark), ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false, shared_free_bytes, Some(per_rank_host_budget))?;
-
-        if r0.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
-            std::thread::scope(|scope| -> Result<()> {
-                let h1 = scope.spawn(|| r1.warmup_and_capture_graphs());
-                r0.warmup_and_capture_graphs()?;
-                h1.join().unwrap()
-            })?;
-            r1.slot.measured_round_ms = r0.slot.measured_round_ms;
-        }
+        let r1 = runners.pop().unwrap();
+        let r0 = runners.pop().unwrap();
         Ok((r0, r1, comm))
     }
 
@@ -1815,7 +2058,7 @@ impl InklingCuda {
         let mtp_page_off = trunk_page_bytes;
         let page_bytes = (trunk_page_bytes + mtp_page_bytes).max(256);
 
-        let tp_div = if tp_ep.is_some() { 2 } else { 1 };
+        let tp_div = tp_ep.as_ref().map_or(1, |e| e.n_ranks);
         let host_budget = if !pf_enabled {
             0
         } else if let Some(b) = per_rank_host_budget {
@@ -1830,7 +2073,7 @@ impl InklingCuda {
             };
             crate::runtime::host_prefix_cache_budget_bytes_net(tp_div, pinned_embed_bytes)
         };
-        let anchor_bytes: usize = prefix_regions(&slot, mtp.as_ref()).map(|(_, l)| l).sum();
+        let anchor_bytes: usize = compact_anchor_bytes(&slot, &cfg, mtp.as_ref());
         let explicit_slots = std::env::var("LUNATIC_HOST_PREFIX_SLOTS")
             .ok()
             .map(|v| v.trim().parse::<usize>().unwrap_or(1));
@@ -2865,7 +3108,7 @@ impl InklingCuda {
                 );
             }
             if let Some(hm) = &self.prefix_cache.anchor_slots[si] {
-                self.copy_prefix_state(hm, plan.copy_aux, false)?;
+                self.copy_prefix_state(hm, plan.copy_aux, false, len)?;
             }
         }
         self.stream.synchronize()?;
@@ -2904,7 +3147,7 @@ impl InklingCuda {
                 );
             }
             if let Some(hm) = &self.prefix_cache.anchor_slots[si] {
-                self.copy_prefix_state(hm, plan.copy_aux, false)?;
+                self.copy_prefix_state(hm, plan.copy_aux, false, tokens.len())?;
             }
         }
         self.stream.synchronize()?;
@@ -3026,15 +3269,67 @@ impl InklingCuda {
         self.launch("ink2_residual_add_bf16", [(n_elems as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut c)
     }
 
-    fn copy_prefix_state(&self, host: &crate::runtime::HostMappedBuffer, capture_taps: bool, restore: bool) -> Result<()> {
-        let draft = if capture_taps { self.mtp.as_ref() } else { None };
-        let mut offset = 0;
-        for (device, bytes) in prefix_regions(&self.slot, draft) {
-            debug_assert!(offset + bytes <= host.len());
-            let saved = host.ptr() + offset as u64;
+    /// Save/restore the compact local-state snapshot for an anchor of `tokens` length: the zero-reset
+    /// region (`conv` states + `d_mtp_f_rnn`) plus only each local SWA ring's live window
+    /// `[tokens - min(tokens, swa + 1), tokens)`. Positions older than the sliding window are never read
+    /// again (and the ring's `max_rows + 16` slack keeps prefills/verify from wrapping onto the window),
+    /// so this is exact while copying ~a few MiB instead of the entire multi-hundred-MiB arena.
+    fn copy_prefix_state(
+        &self,
+        host: &crate::runtime::HostMappedBuffer,
+        capture_taps: bool,
+        restore: bool,
+        tokens: usize,
+    ) -> Result<()> {
+        let mut offset = 0usize;
+        let copy = |device: u64, bytes: usize, offset: &mut usize| -> Result<()> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            debug_assert!(*offset + bytes <= host.len());
+            let saved = host.ptr() + *offset as u64;
             let (dst, src) = if restore { (device, saved) } else { (saved, device) };
             crate::runtime::copy_uva_async(dst, src, bytes, &self.stream)?;
-            offset += bytes;
+            *offset += bytes;
+            Ok(())
+        };
+        copy(self.slot.arena.ptr(), self.slot.reset_zero_bytes, &mut offset)?;
+
+        let t = &self.cfg.text;
+        let rb = t.num_key_value_heads * t.head_dim * 2;
+        let win = tokens.min(t.sliding_window_size + 1);
+        for v in &self.slot.visits {
+            if v.cache_mode != 1 {
+                continue;
+            }
+            let w = win.min(v.cache_cap);
+            for &ring_ptr in &[v.k_ptr, v.v_ptr] {
+                for (tok, n) in ring_window_runs(tokens, w, v.cache_cap) {
+                    copy(ring_ptr + (tok * rb) as u64, n * rb, &mut offset)?;
+                }
+            }
+        }
+        if let Some(m) = &self.cfg.mtp {
+            let m_rb = m.num_key_value_heads * m.head_dim * 2;
+            let m_win = tokens.min(m.sliding_window_size + 1);
+            for ml in &self.slot.mtp_layers {
+                if ml.cache_mode != 1 {
+                    continue;
+                }
+                let w = m_win.min(ml.cache_cap);
+                for &ring_ptr in &[ml.k_ptr, ml.v_ptr] {
+                    for (tok, n) in ring_window_runs(tokens, w, ml.cache_cap) {
+                        copy(ring_ptr + (tok * m_rb) as u64, n * m_rb, &mut offset)?;
+                    }
+                }
+            }
+        }
+        if capture_taps {
+            if let Some(InklingDraft::DFlash2 { model, .. }) = self.mtp.as_ref() {
+                for b in model.k_rings.iter().chain(&model.v_rings) {
+                    copy(b.ptr(), b.len(), &mut offset)?;
+                }
+            }
         }
         Ok(())
     }
@@ -3105,7 +3400,7 @@ impl InklingCuda {
                             }
                         }
                         if let Some(hm) = &self.prefix_cache.anchor_slots[plan.anchor_slot] {
-                            self.copy_prefix_state(hm, plan.restore_aux, true)?;
+                            self.copy_prefix_state(hm, plan.restore_aux, true, cached_len)?;
                         }
                         self.slot.pos = cached_len;
                         self.prefix_cache.index.commit_restore(&plan, ids);
@@ -5245,17 +5540,22 @@ impl InklingCuda {
                         0.0
                     };
                     if let Some(ep) = &self.tp_ep {
-                        let half_v = (t_cfg.vocab_size / 2) & !15;
-                        if half_v >= 16 {
-                            let v_off = if ep.rank == 0 { 0 } else { half_v };
-                            let v_len = if ep.rank == 0 { half_v } else { t_cfg.vocab_size - half_v };
+                        let n_ranks = ep.n_ranks;
+                        let chunk_v = if n_ranks == 2 {
+                            (t_cfg.vocab_size / 2) & !15
+                        } else {
+                            (t_cfg.vocab_size / n_ranks) & !31
+                        };
+                        if chunk_v >= 16 {
+                            let v_off = ep.rank * chunk_v;
+                            let v_len = if ep.rank + 1 == n_ranks { t_cfg.vocab_size - v_off } else { chunk_v };
                             let local_unpad = t_cfg.unpadded_vocab_size.saturating_sub(v_off).min(v_len);
                             let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
                             let slice = self.weights.unembed_w.slice_rows(v_off, h);
                             let fused_sc = if save_verify_conv {
-                                slice.gemm_softcap_f32_verify(&self.kernels, &self.stream, unembed_in, self.scratch.d_logits.ptr(), tail_logits, v_len, h, t_cfg.final_logit_softcapping, local_unpad, mx_scr)?
+                                slice.gemm_softcap_f32_verify_split(&self.kernels, &self.stream, unembed_in, self.scratch.d_logits.ptr(), tail_logits, v_len, h, t_cfg.final_logit_softcapping, local_unpad, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?
                             } else {
-                                slice.gemm_softcap_f32_ex(&self.kernels, &self.stream, unembed_in, self.scratch.d_logits.ptr(), tail_logits, v_len, h, t_cfg.final_logit_softcapping, local_unpad, mx_scr)?
+                                slice.gemm_softcap_f32_ex_split(&self.kernels, &self.stream, unembed_in, self.scratch.d_logits.ptr(), tail_logits, v_len, h, t_cfg.final_logit_softcapping, local_unpad, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?
                             };
                             if !fused_sc {
                                 let total_logits = (tail_logits * v_len) as u32;
@@ -5309,7 +5609,7 @@ impl InklingCuda {
                 }
                 let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
                 let fused_softcap = if save_verify_conv {
-                    self.weights.unembed_w.as_ref().gemm_softcap_f32_verify(
+                    self.weights.unembed_w.as_ref().gemm_softcap_f32_verify_split(
                         &self.kernels,
                         &self.stream,
                         unembed_in,
@@ -5320,9 +5620,9 @@ impl InklingCuda {
                         t_cfg.final_logit_softcapping,
                         t_cfg.unpadded_vocab_size,
                         mx_scr,
-                    )?
+                        Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?
                 } else {
-                    self.weights.unembed_w.as_ref().gemm_softcap_f32_ex(
+                    self.weights.unembed_w.as_ref().gemm_softcap_f32_ex_split(
                         &self.kernels,
                         &self.stream,
                         unembed_in,
@@ -5333,7 +5633,7 @@ impl InklingCuda {
                         t_cfg.final_logit_softcapping,
                         t_cfg.unpadded_vocab_size,
                         mx_scr,
-                    )?
+                        Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?
                 };
                 if !fused_softcap {
                     let total_logits = (tail_logits * t_cfg.vocab_size) as u32;
@@ -5415,11 +5715,13 @@ impl InklingCuda {
             let norm_outs = [self.scratch.d_q_src.ptr(), self.scratch.d_k_src.ptr(), self.scratch.d_v_src.ptr()];
             let fp8_ctrl = ctrls[0].down.fp8_ptrs().is_some();
             let fast_ctrl_rows = if lc.gate_rank == 64 {
-                if batch_mode == BatchMode::MultiSlotDecode { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH }
+                if batch_mode == BatchMode::MultiSlotDecode { MAX_BATCH_SLOTS } else { 64 }
             } else {
                 8
             };
-            let use_precomp = precomp_bank && n_rows <= fast_ctrl_rows;
+            // `d_pass_msgs_*` holds `max_logit_rows` rows/projection (16 single-slot, 64 multi-slot);
+            // prefills above that run the fused controller kernels without precompressed banks.
+            let use_precomp = precomp_bank && n_rows <= fast_ctrl_rows.min(self.scratch.max_logit_rows);
 
             let mut bank_srcs = [0u64; 4];
             for (bi, &bp) in bank_ptrs.iter().enumerate().take(4) {
@@ -5561,8 +5863,8 @@ impl InklingCuda {
                 for mi in 0..3 {
                     let nc_ptr = self.scratch.d_ctrl_norm_cat.ptr() + (mi as u64) * nc_bytes;
                     let sh_ptr = self.scratch.d_ctrl_lat.ptr() + (mi as u64) * sh_bytes;
-                    ctrls[mi].down.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, nc_ptr, sh_ptr, n_rows, lc.gate_rank, 2 * h, mx_scr)?;
-                    ctrls[mi].gain_forget.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, sh_ptr, self.scratch.d_ctrl_out_f32.ptr(), n_rows, 2 * h, lc.gate_rank, mx_scr)?;
+                    ctrls[mi].down.as_ref().gemm_bf16_ex_split(&self.kernels, &self.stream, nc_ptr, sh_ptr, n_rows, lc.gate_rank, 2 * h, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
+                    ctrls[mi].gain_forget.as_ref().gemm_bf16_ex_split(&self.kernels, &self.stream, sh_ptr, self.scratch.d_ctrl_out_f32.ptr(), n_rows, 2 * h, lc.gate_rank, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
                     let mut ap = Ink2CtrlBatchArgs {
                         dests: [dests[mi], 0, 0],
                         msgs: [msgs[mi], 0, 0],
@@ -5751,9 +6053,9 @@ impl InklingCuda {
         let v_src_ptr = if same_qkv_src { self.scratch.d_q_src.ptr() } else { self.scratch.d_v_src.ptr() };
         if same_qkv_src {
             if save_verify_conv {
-                lw.q_all_pack.as_ref().gemm_bf16_verify(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h, mx_scr)?;
+                lw.q_all_pack.as_ref().gemm_bf16_verify_split(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
             } else {
-                lw.q_all_pack.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h, mx_scr)?;
+                lw.q_all_pack.as_ref().gemm_bf16_ex_split(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.full_pack_rows, h, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
             }
         } else if n_rows <= MAX_SPEC_WIDTH && h >= 128 && (h & 127) == 0 && !env_flag("INK_NO_SEG_GEMM") {
             // Single-launch 3-segment `ink2_rows_gemm` (`q_only_pack + wk_pack + wv_pack`, `-180` launches/pass!)
@@ -5762,13 +6064,13 @@ impl InklingCuda {
             let s2 = lw.q_all_pack.slice_rows(lw.wv_row_offset, h).rows_gemm_seg(v_src_ptr, self.scratch.d_v_raw.ptr(), lw.kv_pack_rows, s1.tile_end, false);
             LinearWeightRef::launch_rows_gemm_segments(&[s0, s1, s2], &self.kernels, &self.stream, n_rows, h, 0, 0.0, 0, 0)?;
         } else if save_verify_conv {
-            lw.q_all_pack.as_ref().gemm_bf16_verify(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h, mx_scr)?;
-            lw.q_all_pack.slice_rows(lw.wk_row_offset, h).gemm_bf16_verify(&self.kernels, &self.stream, k_src_ptr, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
-            lw.q_all_pack.slice_rows(lw.wv_row_offset, h).gemm_bf16_verify(&self.kernels, &self.stream, v_src_ptr, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
+            lw.q_all_pack.as_ref().gemm_bf16_verify_split(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
+            lw.q_all_pack.slice_rows(lw.wk_row_offset, h).gemm_bf16_verify_split(&self.kernels, &self.stream, k_src_ptr, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
+            lw.q_all_pack.slice_rows(lw.wv_row_offset, h).gemm_bf16_verify_split(&self.kernels, &self.stream, v_src_ptr, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
         } else {
-            lw.q_all_pack.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h, mx_scr)?;
-            lw.q_all_pack.slice_rows(lw.wk_row_offset, h).gemm_bf16_ex(&self.kernels, &self.stream, k_src_ptr, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
-            lw.q_all_pack.slice_rows(lw.wv_row_offset, h).gemm_bf16_ex(&self.kernels, &self.stream, v_src_ptr, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr)?;
+            lw.q_all_pack.as_ref().gemm_bf16_ex_split(&self.kernels, &self.stream, self.scratch.d_q_src.ptr(), self.scratch.d_qpack_tmp.ptr(), n_rows, lw.q_only_pack_rows, h, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
+            lw.q_all_pack.slice_rows(lw.wk_row_offset, h).gemm_bf16_ex_split(&self.kernels, &self.stream, k_src_ptr, self.scratch.d_k_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
+            lw.q_all_pack.slice_rows(lw.wv_row_offset, h).gemm_bf16_ex_split(&self.kernels, &self.stream, v_src_ptr, self.scratch.d_v_raw.ptr(), n_rows, lw.kv_pack_rows, h, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
         }
 
         let fuse_combine_sconv = self.tp_ep.is_none() && t_cfg.sconv_kernel_size <= 8;
@@ -6096,9 +6398,9 @@ impl InklingCuda {
         };
 
         if save_verify_conv {
-            lw.wo.as_ref().gemm_bf16_verify(&self.kernels, &self.stream, self.scratch.d_gqa_out.ptr(), wo_dst, n_rows, h, q_dim, mx_scr)?;
+            lw.wo.as_ref().gemm_bf16_verify_split(&self.kernels, &self.stream, self.scratch.d_gqa_out.ptr(), wo_dst, n_rows, h, q_dim, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
         } else {
-            lw.wo.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_gqa_out.ptr(), wo_dst, n_rows, h, q_dim, mx_scr)?;
+            lw.wo.as_ref().gemm_bf16_ex_split(&self.kernels, &self.stream, self.scratch.d_gqa_out.ptr(), wo_dst, n_rows, h, q_dim, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
         }
         if let Some(ep) = &self.tp_ep {
             let ar_pf_a = if batch_mode == BatchMode::SingleSlot && n_rows <= MAX_SPEC_WIDTH {
@@ -6220,11 +6522,11 @@ impl InklingCuda {
             let c_idx = layer_id - lc.core_start;
             let fp8_ctrl = ctrls[3].down.fp8_ptrs().is_some();
             let fast_ctrl_rows = if lc.gate_rank == 64 {
-                if is_mslot_dec { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH }
+                if is_mslot_dec { MAX_BATCH_SLOTS } else { 64 }
             } else {
                 8
             };
-            let use_precomp = precomp_bank && n_rows <= fast_ctrl_rows;
+            let use_precomp = precomp_bank && n_rows <= fast_ctrl_rows.min(self.scratch.max_logit_rows);
 
             let mut bank_srcs = [0u64; 4];
             for (bi, &bp) in bank_ptrs.iter().enumerate().take(4) {
@@ -6332,8 +6634,8 @@ impl InklingCuda {
                     self.launch("ink2_ctrl_up_rows8_fp8", [n_rows as u32, up_gy, 1], [256, 1, 1], &mut cf)?;
                 }
             } else if fp8_ctrl {
-                ctrls[3].down.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_ctrl_norm_cat.ptr(), self.scratch.d_ctrl_lat.ptr(), n_rows, lc.gate_rank, 2 * h, mx_scr)?;
-                ctrls[3].gain_forget.as_ref().gemm_bf16_ex(&self.kernels, &self.stream, self.scratch.d_ctrl_lat.ptr(), self.scratch.d_ctrl_out_f32.ptr(), n_rows, 2 * h, lc.gate_rank, mx_scr)?;
+                ctrls[3].down.as_ref().gemm_bf16_ex_split(&self.kernels, &self.stream, self.scratch.d_ctrl_norm_cat.ptr(), self.scratch.d_ctrl_lat.ptr(), n_rows, lc.gate_rank, 2 * h, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
+                ctrls[3].gain_forget.as_ref().gemm_bf16_ex_split(&self.kernels, &self.stream, self.scratch.d_ctrl_lat.ptr(), self.scratch.d_ctrl_out_f32.ptr(), n_rows, 2 * h, lc.gate_rank, mx_scr, Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())))?;
                 let mut ap = Ink2CtrlBatchArgs {
                     dests: [self.scratch.d_ares_f32.ptr(), 0, 0],
                     msgs: [self.scratch.d_loop_msgs_f32.ptr(), 0, 0],
@@ -6447,7 +6749,10 @@ impl InklingCuda {
             && is_repacked_moe
             && total_pairs <= 128
             && fuse_combine_sconv;
-        let fast_moe_row_cap = if is_mslot_dec { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH };
+        // The NVFP4/MXFP8 `*_m8` MoE kernels (Ampere IMMA / SM120 QMMA) support up to 64 tokens
+        // (`MAX_BATCH_SLOTS`) and are much faster than the HMMA prefill kernels for short prompts,
+        // so use them for single-slot prefills up to 64 rows too (`INK_NO_M8_MOE_PREFILL=1` opts out).
+        let fast_moe_row_cap = if is_mslot_dec || !env_flag("INK_NO_M8_MOE_PREFILL") { MAX_BATCH_SLOTS } else { MAX_SPEC_WIDTH };
         // The `*_fused_m8` kernels carve `sync_q/w13_done/quant_done/mid_amax_u32` out of
         // `expert_offsets[n_experts + 256 + {0, 4, 132, 260}]` with 128-word windows and document a
         // `m <= 16` contract, so `n_rows <= 16` and `total_pairs <= 128` (which also bounds
@@ -6740,9 +7045,13 @@ impl InklingCuda {
                     }
                 } else {
                     let (up, usz) = self.weights.unembed_w.main_ptr_and_bytes();
-                    let half_v = (t_cfg.vocab_size / 2) & !15;
+                    let chunk_v = if ep.n_ranks == 2 {
+                        (t_cfg.vocab_size / 2) & !15
+                    } else {
+                        (t_cfg.vocab_size / ep.n_ranks) & !31
+                    };
                     let row_bytes = (usz as usize) / t_cfg.vocab_size.max(1);
-                    let off_bytes = if ep.rank == 0 { 0 } else { half_v * row_bytes };
+                    let off_bytes = ep.rank * chunk_v * row_bytes;
                     let rem_bytes = (usz as usize).saturating_sub(off_bytes).min(2 * 1024 * 1024) as u32;
                     pf_b[0] = (up + off_bytes as u64, rem_bytes);
                 }

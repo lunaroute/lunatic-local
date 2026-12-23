@@ -287,6 +287,8 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                                 || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
                                 || (quant.name == "Q5_K_M" && target_id == "nvidia-blackwell" && matches!(tp, 2 | 4))
                                 || (quant.name == "NVFP4" && target_id == "nvidia-blackwell" && tp == 2)
+                        } else if model.arch == "inkling2_loop" {
+                            matches!(tp, 1 | 2 | 4)
                         } else {
                             tp == 1 || (model.supports_tp && tp != 4)
                         };
@@ -1768,7 +1770,9 @@ mod tests {
             let host = mock_cuda_pair("RTX 3090", budget, (8, 6), "nvidia-ampere", 8);
             assert_eq!(host.supported_tp_degrees(), [1, 2, 4, 8]);
             let entries = evaluate_fit(&host, &opts);
-            assert!(entries.iter().all(|e| e.tp != 4 || matches!(e.model.arch, "muse-glimmer" | "qwen4exp")));
+            assert!(entries
+                .iter()
+                .all(|e| e.tp != 4 || matches!(e.model.arch, "muse-glimmer" | "qwen4exp" | "inkling2_loop")));
             let glimmer = entries.iter().filter(|e| e.model.arch == "muse-glimmer");
             assert!(glimmer.clone().all(|e| e.tp == 1 || e.quant.name == "Q4_K"));
             let rows: Vec<_> = glimmer.filter(|e| e.quant.name == "Q4_K").collect();
@@ -1808,6 +1812,46 @@ mod tests {
             .expect("missing Qwen4-35B-A3B Q8_0 on 4x 16 GiB");
         assert_eq!(q8_4x16.tp, 4);
         assert!(q8_4x16.status.runnable());
+    }
+
+    #[test]
+    fn inkling_q6k_q8_0_need_tp2_or_tp4_on_rtx_3090() {
+        let opts = ProbeOptions { show_all: true, ..Default::default() };
+        // 1x RTX 3090: Q6_K / Q8_0 do not fit at TP=1; IQ4_XS does.
+        let one = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 1);
+        let e1 = evaluate_fit(&one, &opts);
+        let find = |e: &[FitEntry], q: &str| -> FitEntry {
+            e.iter()
+                .find(|x| x.model.arch == "inkling2_loop" && x.quant.name == q)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing inkling {q}"))
+        };
+        assert_eq!(find(&e1, "IQ4_XS").tp, 1);
+        assert!(find(&e1, "IQ4_XS").status.runnable());
+        for q in ["Q6_K", "Q8_0"] {
+            let row = find(&e1, q);
+            assert_eq!(row.tp, 1, "{q}");
+            assert_eq!(row.status, FitStatus::TooLarge, "{q} on 1x 3090 must not fit");
+        }
+        // 2x RTX 3090: Q6_K and Q8_0 fit at TP=2.
+        let two = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 2);
+        let e2 = evaluate_fit(&two, &opts);
+        for q in ["Q6_K", "Q8_0"] {
+            let row = find(&e2, q);
+            assert_eq!(row.tp, 2, "{q}");
+            assert!(row.status.runnable(), "{q} on 2x 3090: {:?}", row.status);
+        }
+        // 4x RTX 3090 @ 512K: Q8_0 needs TP=4.
+        let four = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 4);
+        let e4 = evaluate_fit(&four, &ProbeOptions { ctx: 524_288, show_all: true, ..Default::default() });
+        let row = find(&e4, "Q8_0");
+        assert_eq!(row.tp, 4);
+        assert!(row.status.runnable(), "Q8_0 on 4x 3090 @ 512K: {:?}", row.status);
+        // Single 96 GiB Blackwell card fits Q6_K at TP=1 (string is not Ampere-only).
+        let bw = mock_cuda_pair("RTX PRO 6000 Blackwell", 96.0, (12, 0), "nvidia-blackwell", 1);
+        let eb = evaluate_fit(&bw, &opts);
+        assert_eq!(find(&eb, "Q6_K").tp, 1);
+        assert!(find(&eb, "Q6_K").status.runnable());
     }
 
     #[test]

@@ -23,10 +23,142 @@ fn inkling2_config_sharding_halves_heads_and_inter_while_preserving_gqa3_and_mtp
     );
     assert_eq!(sharded.mtp, full.mtp, "replicated MTP config must stay unsharded");
 
-    let mut odd = full;
+    let mut odd = full.clone();
     odd.text.num_key_value_heads = 3;
     odd.text.swa_num_key_value_heads = 3;
     assert!(odd.sharded(2).is_err(), "odd KV heads must reject TP=2 cleanly");
+    assert!(odd.sharded(4).is_err(), "odd KV heads must reject TP=4 cleanly");
+
+    // TP=4 sharding (toy dims 4 heads / 2 KV heads are not divisible by 4; widen to 8 / 4).
+    let mut wide = full.clone();
+    wide.text.num_attention_heads = 8;
+    wide.text.swa_num_attention_heads = 8;
+    wide.text.num_key_value_heads = 4;
+    wide.text.swa_num_key_value_heads = 4;
+    let q4 = wide.sharded(4)?;
+    assert_eq!(q4.text.num_attention_heads, 2);
+    assert_eq!(q4.text.num_key_value_heads, 1);
+    assert_eq!(q4.text.swa_num_attention_heads, 2);
+    assert_eq!(q4.text.swa_num_key_value_heads, 1);
+    assert_eq!(q4.text.intermediate_size * 4, wide.text.intermediate_size);
+    assert_eq!(q4.mtp, wide.mtp);
+
+    // 64-block intermediate split (real Inkling-2-Mini `inter=1152`):
+    // TP=2 stays uniform (576 each); TP=4 uses 64-aligned [320, 320, 256, 256].
+    assert_eq!(Inkling2Config::ink_inter_split(1152, 0, 2)?, (0, 576));
+    assert_eq!(Inkling2Config::ink_inter_split(1152, 1, 2)?, (576, 576));
+    assert_eq!(Inkling2Config::ink_inter_split(1152, 0, 4)?, (0, 320));
+    assert_eq!(Inkling2Config::ink_inter_split(1152, 1, 4)?, (320, 320));
+    assert_eq!(Inkling2Config::ink_inter_split(1152, 2, 4)?, (640, 256));
+    assert_eq!(Inkling2Config::ink_inter_split(1152, 3, 4)?, (896, 256));
+    let mut real_inter = wide.clone();
+    real_inter.text.intermediate_size = 1152;
+    let local_inters: Vec<usize> = (0..4)
+        .map(|r| real_inter.sharded_rank(4, r).map(|c| c.text.intermediate_size))
+        .collect::<Result<_>>()?;
+    assert_eq!(local_inters, vec![320, 320, 256, 256]);
+    assert_eq!(local_inters.iter().sum::<usize>(), 1152);
+    let mut bad_inter = wide.clone();
+    bad_inter.text.intermediate_size = 290;
+    assert!(bad_inter.sharded_rank(4, 0).is_err(), "inter not divisible by tp_size must reject TP=4");
+    Ok(())
+}
+
+#[test]
+fn tp1_and_tp4_inkling_match_logits_and_greedy_tokens() -> Result<()> {
+    if !has_cuda_gpu() || Device::count()? < 4 {
+        eprintln!("skipping TP=4 Inkling GPU run: needs 4 CUDA GPUs");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut cfg = cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    // Widen heads/inter so projections and the NVFP4 K=64 MMA tiles shard cleanly over 4 ranks
+    // (GQA ratio 2 preserved; local intermediate_size = 256 / 4 = 64).
+    cfg.text.num_attention_heads = 8;
+    cfg.text.swa_num_attention_heads = 8;
+    cfg.text.num_key_value_heads = 4;
+    cfg.text.swa_num_key_value_heads = 4;
+    cfg.text.intermediate_size = 256;
+    if let Some(m) = cfg.mtp.as_mut() {
+        m.intermediate_size = 512;
+    }
+    cuda::toy_ckpt::write_toy_checkpoint_with_cfg(dir.path(), &cfg)?;
+    let opts = CudaOpts::fast(true);
+
+    let mut tp1 = CudaEngine::open_auto(dir.path(), None, 256, 32, opts, 1, 1, None)?;
+    let mut tp4 = CudaEngine::open_auto(dir.path(), None, 256, 32, opts, 1, 4, None)?;
+    assert_eq!(tp4.tp_size(), 4);
+    assert_eq!(tp4.vram_used_per_rank()?.len(), 4);
+
+    let seq = [3u32, 7, 11, 5, 19, 2, 13, 23];
+    tp1.reset()?;
+    tp4.reset()?;
+    for (pos, &tok) in seq.iter().enumerate() {
+        let (p1, l1) = tp1.step_logits(tok, pos)?;
+        let (p4, l4) = tp4.step_logits(tok, pos)?;
+        let dot: f64 = l1.iter().zip(&l4).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let n1: f64 = l1.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+        let n4: f64 = l4.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+        let cos = dot / (n1 * n4);
+        let max_diff = l1
+            .iter()
+            .zip(&l4)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("TP=1 vs TP=4 pos={pos}: p1={p1} p4={p4} cos={cos:.6} max_diff={max_diff:.5}");
+        assert!(
+            cos > 0.96 && max_diff < 0.85,
+            "TP=1 vs TP=4 diverged at pos {pos}: cos={cos} max_diff={max_diff}"
+        );
+    }
+
+    // Greedy generation parity (TP4 DSpark speculative must be self-consistent with TP4 plain M=1).
+    tp4.reset()?;
+    let (toks, _) = tp4.generate_stream(&seq, 20, None, &mut |_| true)?;
+    assert_eq!(toks.len(), 20);
+    let mut tp4_plain = CudaEngine::open_auto(dir.path(), None, 256, 32, opts.with_mtp(false), 1, 4, None)?;
+    tp4_plain.reset()?;
+    let (plain_toks, _) = tp4_plain.generate_stream(&seq, 20, None, &mut |_| true)?;
+    assert_eq!(toks, plain_toks, "TP=4 DSpark must be bit-exact with TP=4 plain m=1");
+    Ok(())
+}
+
+#[test]
+fn tp1_and_tp4_inkling_uneven_inter_split_parity() -> Result<()> {
+    if !has_cuda_gpu() || Device::count()? < 4 {
+        eprintln!("skipping TP=4 Inkling uneven-inter GPU run: needs 4 CUDA GPUs");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut cfg = cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    cfg.text.num_attention_heads = 8;
+    cfg.text.swa_num_attention_heads = 8;
+    cfg.text.num_key_value_heads = 4;
+    cfg.text.swa_num_key_value_heads = 4;
+    // 320 = 5 * 64 blocks -> TP=4 uneven [128, 64, 64, 64].
+    cfg.text.intermediate_size = 320;
+    if let Some(m) = cfg.mtp.as_mut() {
+        m.intermediate_size = 512;
+    }
+    cuda::toy_ckpt::write_toy_checkpoint_with_cfg(dir.path(), &cfg)?;
+    let opts = CudaOpts::fast(true);
+    let mut tp1 = CudaEngine::open_auto(dir.path(), None, 256, 32, opts, 1, 1, None)?;
+    let mut tp4 = CudaEngine::open_auto(dir.path(), None, 256, 32, opts.with_mtp(false), 1, 4, None)?;
+    assert_eq!(tp4.tp_size(), 4);
+    let seq = [3u32, 7, 11, 5, 19, 2, 13, 23];
+    tp1.reset()?;
+    tp4.reset()?;
+    for (pos, &tok) in seq.iter().enumerate() {
+        let (p1, l1) = tp1.step_logits(tok, pos)?;
+        let (p4, l4) = tp4.step_logits(tok, pos)?;
+        let dot: f64 = l1.iter().zip(&l4).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let n1: f64 = l1.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+        let n4: f64 = l4.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+        let cos = dot / (n1 * n4);
+        let max_diff = l1.iter().zip(&l4).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("uneven TP=1 vs TP=4 pos={pos}: p1={p1} p4={p4} cos={cos:.6} max_diff={max_diff:.5}");
+        assert!(cos > 0.96 && max_diff < 0.85, "uneven TP=1 vs TP=4 diverged at pos {pos}: cos={cos} max_diff={max_diff}");
+    }
     Ok(())
 }
 

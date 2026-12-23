@@ -656,7 +656,7 @@ Measured on `2× NVIDIA GeForce RTX 5060 Ti 16GB` (`16,311 MiB` GDDR7 @ `448 GB/
 | **Nemotron-3-Nano-4B** | `2×` | `Q4_K_M` | 4,045.9 | — | 192.2 | — | — | — | — | 2.1 GiB |
 | **Nemotron-3.5-Decision-8B** | `1×` | `Q4_K_M` | — | — | 96 ms `/v1/decisions` | — | — | — | — | 5.1 GiB |
 
-## Benchmarks (NVIDIA GeForce RTX 3090 — 1× 24 GB `TP=1` & 2× 48 GB PCIe-Only `TP=2`, `sm_86` CUDA)
+## Benchmarks (NVIDIA GeForce RTX 3090 — 1× 24 GB `TP=1`, 2× 48 GB PCIe-Only `TP=2` & 4× `TP=4`, `sm_86` CUDA)
 
 Measured on an AMD EPYC 7262 PCIe Gen4 host with **NVIDIA GeForce RTX 3090** GPUs (24 GB GDDR6X @ `936 GB/s` each, CC `8.6` / `sm_86`, standard `NODE` Root Complex PCIe topology with **no NVLink and no P2P BAR access**, driver `620.70.10`, CUDA `13.5`) across **both** native HuggingFace safetensors (`thinkingmachines/Inkling-2-Mini` + `mtp.safetensors`) and `.gguf`/`.qsc` (`unsloth/Inkling-2-Mini-GGUF`: `Inkling-2-Mini-UD-IQ4_XS.gguf` + `dspark-Inkling-2-Mini-Q8_0.gguf`) against clean upstream `llama.cpp` `65c9b15` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86`). See [`recipes/inkling-2-mini/inkling-2-mini-rtx3090.md`](../recipes/inkling-2-mini/inkling-2-mini-rtx3090.md) for reproduction commands.
 
@@ -685,6 +685,26 @@ Key RTX 3090 (`sm_86`) & PCIe `TP=2` architectural highlights:
 - **Lossless `2 * E2M1 -> int8` Ampere `IMMA.16816` (`284 TOPS`) + branchless SIMD `E4M3x2 -> F16x2/BF16x2`**: Evaluates `NVFP4` MoE weights (`L0..19` in both HF safetensors and `UD-IQ4_XS.gguf`) at full integer Tensor Core rate with dual-tile `b`-operand reuse (`102 µs` `w13_m8`, `54 µs` `w2_m8`) and zero-shuffle shared-memory `HMMA.16816` prefill (`STACK:0, LOCAL:0` across every `sm_86` kernel).
 - **Zero-NCCL 1-Shot Posted-Write PCIe `TP=2` Inside CUDA Graphs (`tp_comm.cu`)**: Auto-detects co-quadrant PCIe GPU pairs and benchmarks P2P BAR (`PeerBarPush`) vs portable pinned host DRAM (`HostMappedPush`), executing all 96 per-step BF16 all-reduces + 16-byte vocab-parallel argmax packet reduction completely inside captured `w <= 16` CUDA Graphs with zero per-layer host CPU syncs (`0` Hazards under `compute-sanitizer --tool racecheck`).
 - **Lossless Sub-Block `K`-Splitting for GGUF Superblocks**: Automatically re-packs `256`-element `IQ4_XS` rows into lossless `32`-element `IQ4_NL` blocks whenever a `TP=2` `K`-dimension split (`1152 / 2 = 576`) straddles a 256-element superblock boundary (`5/5` bit-exact greedy parity, `PPL = 6.5462` vs `6.5286`).
+
+### 2b. Quad-Card PCIe (`4× RTX 3090`, `TP=4`) & `Q6_K` / `Q8_0` Support
+
+| Configuration (`4× RTX 3090`, PCIe `HostMappedPush`, `TP=4`, `ctx 32768`, 39-token prompt, `tg128`) | Workload | Result | Load | Per-card VRAM |
+|---|---|---|---:|---:|
+| `UD-IQ4_XS.gguf` plain `m=1` | decode (`tg128`) | **138.48 t/s** (`7.22 ms/tok`; `32.2 ms` prefill) | 14.0 s | 5.88 GiB |
+| `UD-IQ4_XS.gguf` + `dspark-Q8_0.gguf` (`bs=8`) | decode (`tg128`) | **391.80 t/s** decode (`358.4 t/s` total; accept `67.3%`, `4.88 tok/round`); **5/5 exact** greedy vs plain | 21.2 s | 6.80 GiB |
+| `UD-IQ4_XS.gguf` plain | `pp4096` | **3,994 t/s** | — | 5.88 GiB |
+
+Post-optimization re-measurement (`UD-IQ4_XS.gguf` + `dspark-Q8_0.gguf`, default 39-token prompt, `tg128`):
+- **TP=1:** plain **101.4 t/s**, DSpark **249–262 t/s** (total `229–232 t/s`), prefill **43–45 ms** (was `166 ms`), `16.75–17.65 GiB`.
+- **TP=2:** plain **125.4 t/s**, DSpark **330–348 t/s** (total `297–320 t/s`), prefill **32 ms** (was `140 ms`), `9.30–10.22 GiB/card`.
+- **TP=4:** plain **138.5 t/s**, DSpark **391.8 t/s** (total `358.4 t/s`), prefill **30–32 ms** (was `133 ms`), load **14.0 s** plain / **21.2 s** DSpark (was `76 s`), `5.88–6.80 GiB/card`.
+- **Short-prompt MoE prefill:** for `m <= 64` single-slot prefill, `runner` now uses the existing `ink2_nvfp4_w13_m8`/`w2_m8` (Ampere IMMA int8) and MXFP8 equivalents instead of the HMMA prefill kernels (same kernels already used by multi-slot decode up to 64 rows); `INK_NO_M8_MOE_PREFILL=1` opts out. MoE prefill drops to ~25 ms TP=1 / ~10 ms TP=4.
+- **TP=4 NVFP4 uneven split:** `unsloth` `UD-IQ4_XS.gguf` stores experts as GGUF `NVFP4` (type 40, 64-element blocks). `TP=4` splits `intermediate_size = 1152` into whole 64-blocks (`320 / 320 / 256 / 256`) instead of `288`-wide shards, keeping the packed NVFP4 MMA path active (load `76 s -> 14 s`, DSpark `341 -> 392 t/s`). Native HF NVFP4/MXFP8 checkpoints use the same split.
+- **Fused prefill controllers:** the fused `ink2_ctrl_down_rows8_fp8` / `ink2_ctrl_up_rows8_fp8` kernels now run at `m <= 64` (was `<= 16`), replacing generic single-CTA HMMA controller GEMMs that spent `13.6 ms` of a 39-token prefill.
+- **Small-m Ampere dense GEMMs:** on `sm_86`, prefill rows `m > 16` with `k >= 1024 || n >= 2048` route to `ink2_w8a16_hmma_bf16_128x128` (with inactive 16-row/32-col tile skips) and use split-K plane accumulation for low-CTA grids (`m <= 64`, `INK_NO_SPLITK=1` opts out); `nsys` showed the old SM120-targeted `64x64` fallback took `113 ms` of a `166 ms` 39-token prefill.
+- **Compact prefix anchors:** prompt-end snapshots copy only each local SWA ring's live window (`swa + 1` tokens) instead of the full multi-hundred-MiB arena (`422 MB -> 50–82 MiB/anchor`, 12 host anchors fit).
+
+**Inkling `Q6_K` and `Q8_0` on RTX 3090 (`TP=2` / `TP=4`):** Inkling supports `--tp 1|2|4` on CUDA for both GGUF and native HF. `Q6_K` (23.0 GiB file → ~22.3 GiB GPU weights) and `Q8_0` (25.9 GiB → ~25.0 GiB) exceed a single 24 GiB card, so `catalog`/`probe` now carry their real sizes and pick `TP=2` (or `TP=4` for `Q8_0` at 256K+ context) on multi-3090 hosts: expected `info` footprints are `Q6_K` ~12.2 GiB/card (`32K`) / ~14.2 GiB (`128K`) at `TP=2`; `Q8_0` ~13.5 GiB/card (`32K`) / ~15.5 GiB (`128K`) at `TP=2`, and ~7.0 GiB (`32K`) / ~11.9 GiB (`512K`) at `TP=4`. All 23 canonical GGUF formats (including `Q6_K`/`Q8_0`) pass toy-model parity at `TP=1`, `TP=2` and `TP=4` (`cos ≥ 0.9995` vs `TP=1`); HF toy NVFP4/MXFP8 checkpoints also pass `TP=4` uneven-split parity. The 23–26 GiB `Q6_K`/`Q8_0` GGUFs were not benchmarked on this host (disk space). Recipe: [recipes/inkling-2-mini/inkling-2-mini-rtx3090.md](../recipes/inkling-2-mini/inkling-2-mini-rtx3090.md#q6_k-and-q8_0-on-2--4-rtx-3090-tp-2--tp-4).
 
 ### 3. Qwen4-35B-A3B (`qwen4exp`, 35B MoE + 20.5B Engram PLE + 2B MTP, `UD-IQ4_XS`) on `1×` & `2×` RTX 3090
 

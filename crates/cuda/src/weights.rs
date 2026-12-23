@@ -542,6 +542,7 @@ impl<'a> LinearWeightRef<'a> {
         softcap: f32,
         unpadded_n: i32,
         mxfp8_scratch: Option<(u64, u64)>,
+        split_scratch: Option<(u64, usize)>,
     ) -> Result<()> {
         if m == 0 || n == 0 {
             return Ok(());
@@ -553,13 +554,70 @@ impl<'a> LinearWeightRef<'a> {
         // 1a. Ampere (`!has_fp8_hw()`, e.g. sm_86 RTX A6000 / 3090): direct `W8(E4M3/MXFP8) x A16(BF16)`
         //     `128x128x64` `HMMA.16816.F32.BF16` — skips `ink2_mxfp8_quant_x` and inner-loop E4M3 dequant!
         if !kernels.sm.has_fp8_hw()
-            && m >= 64
+            && m > 16
+            && (k >= 1024 || n >= 2048)
             && k.is_multiple_of(64)
             && (codes_ptr & 15) == 0
             && (x_ptr & 15) == 0
             && (!is_mxfp8 || (scales_ptr & 1) == 0)
             && !crate::runner::env_flag("INK_NO_W8A16_HMMA")
         {
+            let m_tiles = (m as u32).div_ceil(128).max(1);
+            let n_tiles = (n as u32).div_ceil(128).max(1);
+            let k_steps = (k / 64) as u32;
+            let mut split_k = 1u32;
+            let mut split_ptr = 0u64;
+            if let Some((ptr, cap)) = split_scratch.filter(|_| !crate::runner::env_flag("INK_NO_SPLITK")) {
+                if m <= 64 && k_steps >= 2 {
+                    let base_ctas = m_tiles.saturating_mul(n_tiles).max(1);
+                    let target = (kernels.sm_count as u32).max(32);
+                    let want = target.div_ceil(base_ctas).clamp(2, 16);
+                    let plane_bytes = m.saturating_mul(n).saturating_mul(4).max(1);
+                    let max_by_cap = (cap / plane_bytes) as u32;
+                    let split = want.min(k_steps).min(max_by_cap);
+                    if split >= 2 {
+                        split_k = split;
+                        split_ptr = ptr;
+                    }
+                }
+            }
+            if split_k > 1 {
+                let mut tc = Ink2Fp8TcGemmArgs {
+                    x_q: x_ptr,
+                    x_scale: 0,
+                    w_codes: codes_ptr,
+                    w_scales: scales_ptr,
+                    out: split_ptr,
+                    m: m as i32,
+                    n: n as i32,
+                    k: k as i32,
+                    mode: base_mode | w_flag,
+                    softcap,
+                    unpadded_n,
+                };
+                let grid = [m_tiles, n_tiles, split_k];
+                let mut lcfg = LaunchConfig::new(grid, [256, 1, 1], stream);
+                lcfg.pdl = false;
+                unsafe { kernels.launch("ink2_w8a16_hmma_bf16_128x128", &lcfg, &mut tc)? };
+                let total = m.saturating_mul(n).max(1) as u32;
+                let rgrid = [total.div_ceil(256).clamp(1, 512), 1, 1];
+                let mut ra = Ink2W8A16GemmArgs {
+                    x_bf16: 0,
+                    w_codes: split_ptr,
+                    w_scales: 0,
+                    out: out_ptr,
+                    scratch: split_k as u64,
+                    m: m as i32,
+                    n: n as i32,
+                    k: k as i32,
+                    mode: base_mode,
+                    softcap,
+                    _pad: unpadded_n,
+                };
+                let mut rcfg = LaunchConfig::new(rgrid, [256, 1, 1], stream);
+                rcfg.pdl = false;
+                return unsafe { kernels.launch("ink2_w8a16_hmma_bf16_splitk_reduce", &rcfg, &mut ra) };
+            }
             let mut tc = Ink2Fp8TcGemmArgs {
                 x_q: x_ptr,
                 x_scale: 0,
@@ -573,7 +631,7 @@ impl<'a> LinearWeightRef<'a> {
                 softcap,
                 unpadded_n,
             };
-            let grid = [(m as u32).div_ceil(128), (n as u32).div_ceil(128), 1];
+            let grid = [m_tiles, n_tiles, 1];
             return unsafe {
                 kernels.launch("ink2_w8a16_hmma_bf16_128x128", &LaunchConfig::new(grid, [256, 1, 1], stream), &mut tc)
             };
@@ -689,7 +747,24 @@ impl<'a> LinearWeightRef<'a> {
         k: usize,
         mxfp8_scratch: Option<(u64, u64)>,
     ) -> Result<()> {
-        self.gemm_bf16_mode(kernels, stream, x_ptr, out_ptr, m, n, k, 0, mxfp8_scratch)
+        self.gemm_bf16_ex_split(kernels, stream, x_ptr, out_ptr, m, n, k, mxfp8_scratch, None)
+    }
+
+    /// `gemm_bf16_ex` with an explicit split-K scratch buffer (`ptr`, byte capacity) for small-M prefill.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_ex_split(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        mxfp8_scratch: Option<(u64, u64)>,
+        split_scratch: Option<(u64, usize)>,
+    ) -> Result<()> {
+        self.gemm_bf16_mode(kernels, stream, x_ptr, out_ptr, m, n, k, 0, mxfp8_scratch, split_scratch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -704,7 +779,23 @@ impl<'a> LinearWeightRef<'a> {
         k: usize,
         mxfp8_scratch: Option<(u64, u64)>,
     ) -> Result<()> {
-        self.gemm_bf16_mode(kernels, stream, x_ptr, out_ptr, m, n, k, 64, mxfp8_scratch)
+        self.gemm_bf16_verify_split(kernels, stream, x_ptr, out_ptr, m, n, k, mxfp8_scratch, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_verify_split(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        mxfp8_scratch: Option<(u64, u64)>,
+        split_scratch: Option<(u64, usize)>,
+    ) -> Result<()> {
+        self.gemm_bf16_mode(kernels, stream, x_ptr, out_ptr, m, n, k, 64, mxfp8_scratch, split_scratch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -719,6 +810,7 @@ impl<'a> LinearWeightRef<'a> {
         k: usize,
         mode: i32,
         mxfp8_scratch: Option<(u64, u64)>,
+        split_scratch: Option<(u64, usize)>,
     ) -> Result<()> {
         match *self {
             Self::Bf16 { ptr, .. } => {
@@ -745,10 +837,10 @@ impl<'a> LinearWeightRef<'a> {
                 }
             }
             Self::Fp8 { codes_ptr, scales_ptr, .. } => {
-                Self::launch_w8a16(codes_ptr, scales_ptr, false, kernels, stream, x_ptr, out_ptr, m, n, k, mode, 0.0, 0, mxfp8_scratch)
+                Self::launch_w8a16(codes_ptr, scales_ptr, false, kernels, stream, x_ptr, out_ptr, m, n, k, mode, 0.0, 0, mxfp8_scratch, split_scratch)
             }
             Self::Mxfp8 { codes_ptr, scales_ptr, .. } => {
-                Self::launch_w8a16(codes_ptr, scales_ptr, true, kernels, stream, x_ptr, out_ptr, m, n, k, mode, 0.0, 0, mxfp8_scratch)
+                Self::launch_w8a16(codes_ptr, scales_ptr, true, kernels, stream, x_ptr, out_ptr, m, n, k, mode, 0.0, 0, mxfp8_scratch, split_scratch)
             }
         }
     }
@@ -773,10 +865,10 @@ impl<'a> LinearWeightRef<'a> {
         match *self {
             Self::Bf16 { ptr, .. } => launch_bf16_linear_f32(kernels, stream, x_ptr, ptr, out_ptr, m, n, k),
             Self::Fp8 { codes_ptr, scales_ptr, .. } => {
-                Self::launch_w8a16(codes_ptr, scales_ptr, false, kernels, stream, x_ptr, out_ptr, m, n, k, 1, 0.0, 0, mxfp8_scratch)
+                Self::launch_w8a16(codes_ptr, scales_ptr, false, kernels, stream, x_ptr, out_ptr, m, n, k, 1, 0.0, 0, mxfp8_scratch, None)
             }
             Self::Mxfp8 { codes_ptr, scales_ptr, .. } => {
-                Self::launch_w8a16(codes_ptr, scales_ptr, true, kernels, stream, x_ptr, out_ptr, m, n, k, 1, 0.0, 0, mxfp8_scratch)
+                Self::launch_w8a16(codes_ptr, scales_ptr, true, kernels, stream, x_ptr, out_ptr, m, n, k, 1, 0.0, 0, mxfp8_scratch, None)
             }
         }
     }
@@ -864,7 +956,25 @@ impl<'a> LinearWeightRef<'a> {
         unpadded_n: usize,
         mxfp8_scratch: Option<(u64, u64)>,
     ) -> Result<bool> {
-        self.gemm_softcap_f32_mode(kernels, stream, x_ptr, out_ptr, m, n, k, 2, softcap, unpadded_n, mxfp8_scratch)
+        self.gemm_softcap_f32_ex_split(kernels, stream, x_ptr, out_ptr, m, n, k, softcap, unpadded_n, mxfp8_scratch, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_softcap_f32_ex_split(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        softcap: f32,
+        unpadded_n: usize,
+        mxfp8_scratch: Option<(u64, u64)>,
+        split_scratch: Option<(u64, usize)>,
+    ) -> Result<bool> {
+        self.gemm_softcap_f32_mode(kernels, stream, x_ptr, out_ptr, m, n, k, 2, softcap, unpadded_n, mxfp8_scratch, split_scratch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -881,7 +991,25 @@ impl<'a> LinearWeightRef<'a> {
         unpadded_n: usize,
         mxfp8_scratch: Option<(u64, u64)>,
     ) -> Result<bool> {
-        self.gemm_softcap_f32_mode(kernels, stream, x_ptr, out_ptr, m, n, k, 2 | 64, softcap, unpadded_n, mxfp8_scratch)
+        self.gemm_softcap_f32_verify_split(kernels, stream, x_ptr, out_ptr, m, n, k, softcap, unpadded_n, mxfp8_scratch, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_softcap_f32_verify_split(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        softcap: f32,
+        unpadded_n: usize,
+        mxfp8_scratch: Option<(u64, u64)>,
+        split_scratch: Option<(u64, usize)>,
+    ) -> Result<bool> {
+        self.gemm_softcap_f32_mode(kernels, stream, x_ptr, out_ptr, m, n, k, 2 | 64, softcap, unpadded_n, mxfp8_scratch, split_scratch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -898,6 +1026,7 @@ impl<'a> LinearWeightRef<'a> {
         softcap: f32,
         unpadded_n: usize,
         mxfp8_scratch: Option<(u64, u64)>,
+        split_scratch: Option<(u64, usize)>,
     ) -> Result<bool> {
         match *self {
             Self::Bf16 { ptr, .. } => {
@@ -926,11 +1055,11 @@ impl<'a> LinearWeightRef<'a> {
                 Ok(true)
             }
             Self::Fp8 { codes_ptr, scales_ptr, .. } => {
-                Self::launch_w8a16(codes_ptr, scales_ptr, false, kernels, stream, x_ptr, out_ptr, m, n, k, mode, softcap, unpadded_n as i32, mxfp8_scratch)?;
+                Self::launch_w8a16(codes_ptr, scales_ptr, false, kernels, stream, x_ptr, out_ptr, m, n, k, mode, softcap, unpadded_n as i32, mxfp8_scratch, split_scratch)?;
                 Ok(true)
             }
             Self::Mxfp8 { codes_ptr, scales_ptr, .. } => {
-                Self::launch_w8a16(codes_ptr, scales_ptr, true, kernels, stream, x_ptr, out_ptr, m, n, k, mode, softcap, unpadded_n as i32, mxfp8_scratch)?;
+                Self::launch_w8a16(codes_ptr, scales_ptr, true, kernels, stream, x_ptr, out_ptr, m, n, k, mode, softcap, unpadded_n as i32, mxfp8_scratch, split_scratch)?;
                 Ok(true)
             }
         }
@@ -1180,9 +1309,9 @@ impl InklingWeights {
         tp_rank: usize,
         tp_size: usize,
     ) -> Result<Self> {
-        anyhow::ensure!(tp_size == 1 || tp_size == 2, "unsupported tp_size {tp_size}");
+        anyhow::ensure!(matches!(tp_size, 1 | 2 | 4), "unsupported tp_size {tp_size}");
         anyhow::ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
-        let local_cfg = full_cfg.sharded(tp_size)?;
+        let local_cfg = full_cfg.sharded_rank(tp_size, tp_rank)?;
         let ft = &full_cfg.text;
         let t = &local_cfg.text;
         let h = t.hidden_size;
@@ -1196,8 +1325,8 @@ impl InklingWeights {
         let qh0 = tp_rank * t.num_attention_heads;
         let kvh0 = tp_rank * t.num_key_value_heads;
         let full_inter = ft.intermediate_size;
-        let inter = t.intermediate_size;
-        let inter0 = tp_rank * inter;
+        let (inter0, inter) = crate::config::Inkling2Config::ink_inter_split(full_inter, tp_rank, tp_size)?;
+        debug_assert_eq!(inter, t.intermediate_size);
         let sc = t.sconv_kernel_size;
         let inv_sqrt_h = (h as f32).sqrt().recip();
 
@@ -1346,7 +1475,10 @@ impl InklingWeights {
             let prec = quant.map_or(ExpertPrecision::Bf16, |q| q.expert_precision(l));
             let experts = match prec {
                 ExpertPrecision::Nvfp4 => {
-                    anyhow::ensure!(inter.is_multiple_of(16), "NVFP4 local inter {inter} must be divisible by 16");
+                    anyhow::ensure!(
+                        inter.is_multiple_of(64),
+                        "Inkling NVFP4 experts require local intermediate_size divisible by 64 (got {inter} from full {full_inter} at TP={tp_size})"
+                    );
                     let w13_full = st.get(&format!("{p}.mlp.experts.w13_weight"), Dtype::U8, &[e, 2 * full_inter, h / 2])?;
                     let s13_full = st.get(&format!("{p}.mlp.experts.w13_weight_scale"), Dtype::F8E4M3, &[e, 2 * full_inter, h / 16])?;
                     let w2_full = st.get(&format!("{p}.mlp.experts.w2_weight"), Dtype::U8, &[e, h, full_inter / 2])?;
@@ -1578,7 +1710,7 @@ impl InklingWeights {
             Ok(out)
         }
 
-        let local_cfg = full_cfg.sharded(tp_size)?;
+        let local_cfg = full_cfg.sharded_rank(tp_size, tp_rank)?;
         let ft = &full_cfg.text;
         let t = &local_cfg.text;
         let h = t.hidden_size;
@@ -1804,11 +1936,11 @@ impl InklingWeights {
             let e13_opt = sc.tensor(&gu_name);
             let e2_opt = sc.tensor(&dn_name);
             let full_inter = ft.intermediate_size;
-            let inter = t.intermediate_size;
-            let inter0 = tp_rank * inter;
+            let (inter0, inter) = crate::config::Inkling2Config::ink_inter_split(full_inter, tp_rank, tp_size)?;
+            debug_assert_eq!(inter, t.intermediate_size);
             let e_cnt = t.n_routed_experts;
             let can_fast_nvfp4 = !crate::runner::env_flag("INK_FORCE_QSC_NVFP4")
-                && inter.is_multiple_of(16)
+                && inter.is_multiple_of(64)
                 && h.is_multiple_of(16)
                 && e13_opt.is_some_and(|e| e.canonical == Canonical::Nvfp4)
                 && e2_opt.is_some_and(|e| e.canonical == Canonical::Nvfp4);
@@ -1936,7 +2068,7 @@ impl InklingWeights {
                     repacked: can_repack,
                 }
             } else {
-                DevExperts::Qsc(crate::qsc_cuda::QscMoeExperts::upload(
+                DevExperts::Qsc(crate::qsc_cuda::QscMoeExperts::upload_with_split(
                     ctx,
                     sc,
                     &gu_name,
@@ -1946,8 +2078,8 @@ impl InklingWeights {
                     t.n_routed_experts,
                     ft.intermediate_size,
                     h,
-                    tp_rank,
-                    tp_size,
+                    inter0,
+                    inter,
                     dontneed,
                 )?)
             };

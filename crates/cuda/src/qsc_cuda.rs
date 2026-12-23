@@ -2514,6 +2514,7 @@ pub struct QscMoeExperts {
 }
 
 impl QscMoeExperts {
+    /// Upload this rank's uniform `intermediate_size / tp_size` shard (all callers except Inkling TP=4).
     #[allow(clippy::too_many_arguments)]
     pub fn upload(
         ctx: &Context,
@@ -2532,13 +2533,38 @@ impl QscMoeExperts {
         ensure!(matches!(tp_size, 1 | 2 | 4), "unsupported tp_size {tp_size}");
         ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
         ensure!(full_inter % tp_size == 0, "inter {full_inter} not divisible by tp_size {tp_size}");
+        let local_inter = full_inter / tp_size;
+        let inter_off = tp_rank * local_inter;
+        Self::upload_with_split(
+            ctx, sc, w13_name, w13_scales, w2_name, w2_scales, n_experts, full_inter, hidden,
+            inter_off, local_inter, dontneed,
+        )
+    }
+
+    /// Upload an explicit `[inter_off, inter_off + local_inter)` intermediate shard (supports Inkling's
+    /// uneven 64-block TP=4 split such as `[320, 320, 256, 256]` of `1152`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_with_split(
+        ctx: &Context,
+        sc: &Sidecar,
+        w13_name: &str,
+        w13_scales: Option<&[f32]>,
+        w2_name: &str,
+        w2_scales: Option<&[f32]>,
+        n_experts: usize,
+        full_inter: usize,
+        hidden: usize,
+        inter_off: usize,
+        local_inter: usize,
+        dontneed: bool,
+    ) -> Result<Self> {
+        ensure!(local_inter > 0 && inter_off + local_inter <= full_inter,
+            "invalid MoE inter split [{inter_off}, {}) of {full_inter}", inter_off + local_inter);
 
         let e13 = sc.tensor(w13_name).with_context(|| format!("missing .qsc tensor {w13_name}"))?;
         let e2 = sc.tensor(w2_name).with_context(|| format!("missing .qsc tensor {w2_name}"))?;
-        let local_inter = full_inter / tp_size;
-        let inter_off = tp_rank * local_inter;
 
-        let (w13_canon, w13_c, w13_p, w2_canon, w2_c, w2_p) = if tp_size == 1 {
+        let (w13_canon, w13_c, w13_p, w2_canon, w2_c, w2_p) = if inter_off == 0 && local_inter == full_inter {
             (
                 e13.canonical,
                 sc.codes(e13).to_vec(),

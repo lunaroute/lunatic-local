@@ -1919,6 +1919,29 @@ impl PpPleComm {
 }
 
 /// Owns the shared `TP=4` zero-NCCL host-mapped posted-write rings + Copy-Engine FP8 DMA staging across 4 GPUs.
+/// Communicator for a multi-GPU Inkling TP group (`TP=2` via `Tp2Comm` or `TP=4` via `Tp4Comm`).
+#[derive(Clone)]
+pub enum InklingTpComm {
+    Tp2(Arc<Tp2Comm>),
+    Tp4(Arc<Tp4Comm>),
+}
+
+impl InklingTpComm {
+    pub fn mode(&self) -> TpTransportMode {
+        match self {
+            Self::Tp2(c) => c.mode,
+            Self::Tp4(c) => c.mode,
+        }
+    }
+
+    pub fn endpoints(&self) -> Vec<TpRankEndpoints> {
+        match self {
+            Self::Tp2(c) => c.endpoints.to_vec(),
+            Self::Tp4(c) => c.endpoints.to_vec(),
+        }
+    }
+}
+
 pub struct Tp4Comm {
     pub mode: TpTransportMode,
     pub bulk_mode: TpBulkMode,

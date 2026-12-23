@@ -312,32 +312,67 @@ impl Inkling2Config {
 
     /// Returns a per-rank `Inkling2Config` for `tp_size ∈ {1, 2}` (sharding Q/KV heads and MoE `intermediate_size`
     /// while keeping `mtp` unsharded/replicated so 8-token DSpark drafting runs with zero cross-GPU syncs).
-    pub fn sharded(&self, tp_size: usize) -> Result<Self> {
+    /// Split `full_inter` across `tp_size` ranks in whole 64-element blocks (the NVFP4/MXFP8 MMA tile
+    /// width), preferring a uniform split when each shard is 64-aligned. For `1152` at `TP=4` this yields
+    /// `[320, 320, 256, 256]` (offset/len pairs `(0,320)`, `(320,320)`, `(640,256)`, `(896,256)`) instead
+    /// of `288`-wide shards that would miss the packed NVFP4 MMA path and force a Q8 K-repack.
+    pub fn ink_inter_split(full_inter: usize, tp_rank: usize, tp_size: usize) -> Result<(usize, usize)> {
+        anyhow::ensure!(tp_size >= 1 && tp_rank < tp_size, "invalid tp rank {tp_rank}/{tp_size}");
+        if tp_size == 1 {
+            return Ok((0, full_inter));
+        }
+        if full_inter % (tp_size * 64) == 0 {
+            let local = full_inter / tp_size;
+            return Ok((tp_rank * local, local));
+        }
+        if full_inter.is_multiple_of(64) && full_inter / 64 >= tp_size {
+            let blocks = full_inter / 64;
+            let base = blocks / tp_size;
+            let rem = blocks % tp_size;
+            let off_b = tp_rank * base + tp_rank.min(rem);
+            let len_b = base + usize::from(tp_rank < rem);
+            return Ok((off_b * 64, len_b * 64));
+        }
+        // Small dense/toy geometries (e.g. inter=128 at TP=4 -> 32 each) keep the legacy uniform split.
+        anyhow::ensure!(
+            full_inter % tp_size == 0,
+            "Inkling2 intermediate_size {full_inter} is not divisible by tp_size={tp_size}"
+        );
+        let local = full_inter / tp_size;
+        Ok((tp_rank * local, local))
+    }
+
+    /// Shard for one specific rank. Attention GQA heads divide uniformly; the MoE intermediate dimension
+    /// uses [`Self::ink_inter_split`] (uniform when 64-aligned, otherwise uneven 64-block distribution).
+    pub fn sharded_rank(&self, tp_size: usize, tp_rank: usize) -> Result<Self> {
         if tp_size <= 1 {
+            anyhow::ensure!(tp_rank == 0, "invalid tp rank {tp_rank}/{tp_size}");
             return Ok(self.clone());
         }
-        if tp_size != 2 {
-            bail!("unsupported tp_size {tp_size} (expected 1 or 2)");
-        }
+        anyhow::ensure!(matches!(tp_size, 2 | 4), "unsupported tp_size {tp_size} (expected 1, 2 or 4)");
+        anyhow::ensure!(tp_rank < tp_size, "invalid tp rank {tp_rank}/{tp_size}");
         let t = &self.text;
-        if !t.num_attention_heads.is_multiple_of(tp_size)
-            || !t.num_key_value_heads.is_multiple_of(tp_size)
-            || !t.intermediate_size.is_multiple_of(tp_size)
-        {
+        if !t.num_attention_heads.is_multiple_of(tp_size) || !t.num_key_value_heads.is_multiple_of(tp_size) {
             bail!(
-                "Inkling2 dimensions (n_head={}, n_kv={}, inter={}) are not divisible by tp_size={tp_size}",
+                "Inkling2 dimensions (n_head={}, n_kv={}) are not divisible by tp_size={tp_size}",
                 t.num_attention_heads,
-                t.num_key_value_heads,
-                t.intermediate_size
+                t.num_key_value_heads
             );
         }
+        let (_, local_inter) = Self::ink_inter_split(t.intermediate_size, tp_rank, tp_size)?;
         let mut out = self.clone();
         out.text.num_attention_heads /= tp_size;
         out.text.swa_num_attention_heads /= tp_size;
         out.text.num_key_value_heads /= tp_size;
         out.text.swa_num_key_value_heads /= tp_size;
-        out.text.intermediate_size /= tp_size;
+        out.text.intermediate_size = local_inter;
         Ok(out)
+    }
+
+    /// Rank-0 shard view (see [`Self::sharded_rank`]; uneven 64-block splits mean other ranks can
+    /// differ in `intermediate_size` at `TP=4`).
+    pub fn sharded(&self, tp_size: usize) -> Result<Self> {
+        self.sharded_rank(tp_size, 0)
     }
 
     pub fn validate(&self) -> Result<()> {

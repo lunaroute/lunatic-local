@@ -50,6 +50,7 @@ impl TpSinkGate {
     }
 }
 
+#[derive(Clone)]
 enum Rank1Cmd {
     Reset,
     Prefill {
@@ -137,139 +138,200 @@ enum Rank1Ack {
     Err(String),
 }
 
-pub struct Tp2Inkling {
-    rank0: InklingCuda,
+struct InklingPeer {
+    rank: usize,
     cmd_tx: mpsc::SyncSender<Rank1Cmd>,
     ack_rx: mpsc::Receiver<Rank1Ack>,
     worker: Option<JoinHandle<()>>,
-    /// Signalled by the rank-1 worker on exit so `Drop` can bound its wait instead of blocking
-    /// forever on a worker wedged in a coupled `tp_comm.cu` kernel.
     worker_done: mpsc::Receiver<()>,
-    comm: Arc<Tp2Comm>,
-    dev_names: [String; 2],
 }
 
-impl Tp2Inkling {
-    fn spawn(rank0: InklingCuda, mut rank1: InklingCuda, comm: Arc<Tp2Comm>) -> Self {
-        let dev_names = [rank0.device_name(), rank1.device_name()];
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Rank1Cmd>(2);
-        let (ack_tx, ack_rx) = mpsc::sync_channel::<Rank1Ack>(2);
-        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-        let worker = std::thread::Builder::new()
-            .name("lunatic-tp-rank1".into())
-            .spawn(move || {
-                while let Ok(cmd) = cmd_rx.recv() {
-                    let res: Result<Rank1Ack> = match cmd {
-                        Rank1Cmd::Shutdown => break,
-                        Rank1Cmd::Reset => rank1.reset().map(|()| Rank1Ack::Ok),
-                        Rank1Cmd::Prefill { ids, capture_taps } => {
-                            rank1.prefill(&ids, capture_taps).map(|_| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::StepLogits { tok, pos } => {
-                            rank1.step_logits(tok, pos).map(|_| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::StepM1 { tok, pos } => {
-                            rank1.step_m1(tok, pos).map(|_| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::EvalLogits { ids } => {
-                            rank1.eval_logits(&ids).map(|_| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::PrimePrefix { prefix, ephemeral } => {
-                            let res = if ephemeral {
-                                rank1.prime_prefix_ephemeral(&prefix)
-                            } else {
-                                rank1.prime_prefix(&prefix)
-                            };
-                            res.map(|_| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::SetPromptHints { hints } => {
-                            rank1.set_prompt_hints(hints);
-                            Ok(Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::Generate { ids, max_new, sample, gate, draft_sync } => {
-                            let mut seq = 0u64;
-                            let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
-                            rank1
-                                .generate_stream_synced(&ids, max_new, sc_ref, Some((&draft_sync, false)), &mut |_t| {
-                                    seq += 1;
-                                    gate.wait(seq)
-                                })
-                                .map(|_| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::ResetSeqSlot { slot } => {
-                            rank1.reset_seq_slot(slot).map(|()| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::PrefillRagged { reqs } => {
-                            let views: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = reqs
-                                .iter()
-                                .map(|(sl, ids, cs)| (*sl, ids.as_slice(), *cs))
-                                .collect();
-                            rank1.prefill_ragged_slots(&views).map(|_| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::StepBatched { slots, toks, pos, samp } => {
-                            rank1.step_batched_slots(&slots, &toks, &pos, &samp).map(|_| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::EvalLogitsMm { segs } => {
-                            let views = borrow_segments(&segs);
-                            rank1.eval_logits_mm(&views).map(|_| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::GenerateMm { segs, max_new, sample, gate } => {
-                            let views = borrow_segments(&segs);
-                            let mut seq = 0u64;
-                            let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
-                            rank1
-                                .generate_stream_mm(&views, max_new, sc_ref, &mut |_t| {
-                                    seq += 1;
-                                    gate.wait(seq)
-                                })
-                                .map(|_| Rank1Ack::Ok)
-                        }
-                        Rank1Cmd::VramUsed => Ok(Rank1Ack::Vram(rank1.vram_used_bytes())),
-                    };
-                    let msg = match res {
-                        Ok(a) => a,
-                        Err(e) => Rank1Ack::Err(format!("{e:#}")),
-                    };
-                    if ack_tx.send(msg).is_err() {
-                        break;
-                    }
-                }
-                let _ = done_tx.send(());
-            })
-            .expect("spawn TP rank1 thread");
+/// Multi-rank (`TP=2` or `TP=4`) lockstep coordinator for Inkling: rank 0 runs in the caller thread
+/// and ranks `1..n` run the same command loop in per-rank worker threads.
+pub struct TpNInkling {
+    rank0: InklingCuda,
+    peers: Vec<InklingPeer>,
+    comm: crate::tp::InklingTpComm,
+    dev_names: Vec<String>,
+}
 
-        Self {
-            rank0,
-            cmd_tx,
-            ack_rx,
-            worker: Some(worker),
-            worker_done: done_rx,
-            comm,
-            dev_names,
+impl TpNInkling {
+    fn spawn(rank0: InklingCuda, rest: Vec<InklingCuda>, comm: crate::tp::InklingTpComm) -> Self {
+        let mut dev_names = Vec::with_capacity(1 + rest.len());
+        dev_names.push(rank0.device_name());
+        let mut peers = Vec::with_capacity(rest.len());
+        for (i, mut rank_runner) in rest.into_iter().enumerate() {
+            let rank = i + 1;
+            dev_names.push(rank_runner.device_name());
+            let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Rank1Cmd>(2);
+            let (ack_tx, ack_rx) = mpsc::sync_channel::<Rank1Ack>(2);
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            let worker = std::thread::Builder::new()
+                .name(format!("lunatic-tp-rank{rank}"))
+                .spawn(move || {
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        let res: Result<Rank1Ack> = match cmd {
+                            Rank1Cmd::Shutdown => break,
+                            Rank1Cmd::Reset => rank_runner.reset().map(|()| Rank1Ack::Ok),
+                            Rank1Cmd::Prefill { ids, capture_taps } => {
+                                rank_runner.prefill(&ids, capture_taps).map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::StepLogits { tok, pos } => {
+                                rank_runner.step_logits(tok, pos).map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::StepM1 { tok, pos } => {
+                                rank_runner.step_m1(tok, pos).map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::EvalLogits { ids } => {
+                                rank_runner.eval_logits(&ids).map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::PrimePrefix { prefix, ephemeral } => {
+                                let res = if ephemeral {
+                                    rank_runner.prime_prefix_ephemeral(&prefix)
+                                } else {
+                                    rank_runner.prime_prefix(&prefix)
+                                };
+                                res.map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::SetPromptHints { hints } => {
+                                rank_runner.set_prompt_hints(hints);
+                                Ok(Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::Generate { ids, max_new, sample, gate, draft_sync } => {
+                                let mut seq = 0u64;
+                                let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
+                                rank_runner
+                                    .generate_stream_synced(&ids, max_new, sc_ref, Some((&draft_sync, false)), &mut |_t| {
+                                        seq += 1;
+                                        gate.wait(seq)
+                                    })
+                                    .map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::ResetSeqSlot { slot } => {
+                                rank_runner.reset_seq_slot(slot).map(|()| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::PrefillRagged { reqs } => {
+                                let views: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = reqs
+                                    .iter()
+                                    .map(|(sl, ids, cs)| (*sl, ids.as_slice(), *cs))
+                                    .collect();
+                                rank_runner.prefill_ragged_slots(&views).map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::StepBatched { slots, toks, pos, samp } => {
+                                rank_runner.step_batched_slots(&slots, &toks, &pos, &samp).map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::EvalLogitsMm { segs } => {
+                                let views = borrow_segments(&segs);
+                                rank_runner.eval_logits_mm(&views).map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::GenerateMm { segs, max_new, sample, gate } => {
+                                let views = borrow_segments(&segs);
+                                let mut seq = 0u64;
+                                let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
+                                rank_runner
+                                    .generate_stream_mm(&views, max_new, sc_ref, &mut |_t| {
+                                        seq += 1;
+                                        gate.wait(seq)
+                                    })
+                                    .map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::VramUsed => Ok(Rank1Ack::Vram(rank_runner.vram_used_bytes())),
+                        };
+                        let msg = match res {
+                            Ok(a) => a,
+                            Err(e) => Rank1Ack::Err(format!("{e:#}")),
+                        };
+                        if ack_tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = done_tx.send(());
+                })
+                .expect("spawn TP rank thread");
+            peers.push(InklingPeer { rank, cmd_tx, ack_rx, worker: Some(worker), worker_done: done_rx });
         }
+        Self { rank0, peers, comm, dev_names }
+    }
+
+    fn tp_size(&self) -> usize {
+        1 + self.peers.len()
+    }
+
+    fn broadcast(&self, cmd: Rank1Cmd) -> Result<()> {
+        let mut cmd = Some(cmd);
+        for (i, p) in self.peers.iter().enumerate() {
+            let msg = if i + 1 == self.peers.len() {
+                cmd.take().unwrap()
+            } else {
+                cmd.as_ref().unwrap().clone()
+            };
+            p.cmd_tx
+                .send(msg)
+                .map_err(|_| anyhow::anyhow!("TP rank {} disconnected", p.rank))?;
+        }
+        Ok(())
     }
 
     fn wait_ok(&self) -> Result<()> {
-        match self.ack_rx.recv().context("TP rank 1 worker disconnected")? {
-            Rank1Ack::Ok => Ok(()),
-            Rank1Ack::Vram(_) => bail!("unexpected TP rank 1 ack (expected ok)"),
-            Rank1Ack::Err(e) => bail!("TP rank 1 error: {e}"),
+        let mut first_err: Option<anyhow::Error> = None;
+        for p in &self.peers {
+            match p.ack_rx.recv() {
+                Ok(Rank1Ack::Ok) => {}
+                Ok(Rank1Ack::Vram(_)) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("unexpected TP rank {} ack (expected ok)", p.rank));
+                    }
+                }
+                Ok(Rank1Ack::Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("TP rank {} error: {e}", p.rank));
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("TP rank {} worker disconnected", p.rank));
+                    }
+                }
+            }
         }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn vram_used_per_rank(&self) -> Result<Vec<usize>> {
+        self.broadcast(Rank1Cmd::VramUsed)?;
+        let mut out = Vec::with_capacity(self.tp_size());
+        out.push(self.rank0.vram_used_bytes());
+        for p in &self.peers {
+            match p.ack_rx.recv().with_context(|| format!("TP rank {} worker disconnected", p.rank))? {
+                Rank1Ack::Vram(v) => out.push(v),
+                Rank1Ack::Err(e) => bail!("TP rank {} error: {e}", p.rank),
+                Rank1Ack::Ok => out.push(0),
+            }
+        }
+        Ok(out)
     }
 }
 
-impl Drop for Tp2Inkling {
+impl Drop for TpNInkling {
     fn drop(&mut self) {
-        // See `Tp2Qwen4::drop`: a rank 1 trapped in a coupled `tp_comm.cu` kernel requires a process
+        // See `Tp2Qwen4::drop`: a rank trapped in a coupled `tp_comm.cu` kernel requires a process
         // restart; bound the `join()` wait so `Drop` cannot block forever on a wedged worker.
-        let _ = self.cmd_tx.send(Rank1Cmd::Shutdown);
-        if self.worker_done.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
-            if let Some(h) = self.worker.take() {
-                let _ = h.join();
+        for p in &self.peers {
+            let _ = p.cmd_tx.send(Rank1Cmd::Shutdown);
+        }
+        let timeout = std::time::Duration::from_secs(2);
+        for p in &mut self.peers {
+            if p.worker_done.recv_timeout(timeout).is_ok() {
+                if let Some(h) = p.worker.take() {
+                    let _ = h.join();
+                }
+            } else {
+                // Worker is wedged; detach it instead of joining unconditionally.
+                p.worker.take();
             }
-        } else {
-            // Worker is wedged; detach it instead of joining unconditionally.
-            self.worker.take();
         }
     }
 }
@@ -1922,7 +1984,7 @@ fn pp_size_from_env() -> usize {
 
 pub enum CudaEngine {
     InklingTp1(InklingCuda),
-    InklingTp2(Box<Tp2Inkling>),
+    InklingTpN(Box<TpNInkling>),
     Qwen4Tp1 { runner: Box<Qwen4Cuda>, n_draft: usize },
     Qwen4Tp2(Box<Tp2Qwen4>),
     Qwen4Pp(Box<PpTpQwen4>),
@@ -1973,6 +2035,9 @@ impl CudaEngine {
                     devices_spec,
                 );
             }
+            if pp_size_from_env() > 1 {
+                bail!("Inkling does not support pipeline parallelism (unset LUNATIC_PP)");
+            }
             if tp_size == 1 {
                 let d0 = devs[0];
                 return Ok(Self::InklingTp1(InklingCuda::open_on_device_with_slots(
@@ -1982,9 +2047,12 @@ impl CudaEngine {
             if opts.load_mtp && draft_path.is_some() {
                 bail!("Inkling DFlash2 requires a single GPU");
             }
-            let (r0, r1, comm) =
-                InklingCuda::open_hf_tp2(model_path, [devs[0], devs[1]], ctx_len, chunk, opts, n_slots)?;
-            return Ok(Self::InklingTp2(Box::new(Tp2Inkling::spawn(r0, r1, comm))));
+            if !matches!(tp_size, 2 | 4) {
+                bail!("Inkling supports --tp 1, --tp 2, or --tp 4 (got --tp {tp_size})");
+            }
+            let (mut runners, comm) = InklingCuda::open_hf_tpn(model_path, &devs, ctx_len, chunk, opts, n_slots)?;
+            let r0 = runners.remove(0);
+            return Ok(Self::InklingTpN(Box::new(TpNInkling::spawn(r0, runners, comm))));
         }
 
         // GGUF + `.qsc` checkpoint path
@@ -2089,6 +2157,9 @@ impl CudaEngine {
             Some(dp) => Some(gguf::Gguf::open(dp)?),
             None => None,
         };
+        if pp_size_from_env() > 1 {
+            bail!("Inkling does not support pipeline parallelism (unset LUNATIC_PP)");
+        }
         if tp_size == 1 {
             return Ok(Self::InklingTp1(InklingCuda::open_gguf_on_device_with_slots(
                 &g,
@@ -2101,17 +2172,21 @@ impl CudaEngine {
                 n_slots,
             )?));
         }
-        let (r0, r1, comm) = InklingCuda::open_gguf_tp2(
+        if !matches!(tp_size, 2 | 4) {
+            bail!("Inkling supports --tp 1, --tp 2, or --tp 4 (got --tp {tp_size})");
+        }
+        let (mut runners, comm) = InklingCuda::open_gguf_tpn(
             &g,
             &sc,
             dspark_g.as_ref(),
-            [devs[0], devs[1]],
+            &devs,
             ctx_len,
             chunk,
             opts,
             n_slots,
         )?;
-        Ok(Self::InklingTp2(Box::new(Tp2Inkling::spawn(r0, r1, comm))))
+        let r0 = runners.remove(0);
+        Ok(Self::InklingTpN(Box::new(TpNInkling::spawn(r0, runners, comm))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2298,9 +2373,10 @@ impl CudaEngine {
         opts: CudaOpts,
         n_slots: usize,
     ) -> Result<Self> {
-        let (r0, r1, comm) =
-            InklingCuda::open_hf_tp2(ckpt_dir, [dev, dev], ctx_len, chunk, opts, n_slots)?;
-        Ok(Self::InklingTp2(Box::new(Tp2Inkling::spawn(r0, r1, comm))))
+        let (mut runners, comm) =
+            InklingCuda::open_hf_tpn(ckpt_dir, &[dev, dev], ctx_len, chunk, opts, n_slots)?;
+        let r0 = runners.remove(0);
+        Ok(Self::InklingTpN(Box::new(TpNInkling::spawn(r0, runners, comm))))
     }
 
     pub fn open_gguf_tp2_simulated_on_single_gpu(
@@ -2313,9 +2389,10 @@ impl CudaEngine {
         opts: CudaOpts,
         n_slots: usize,
     ) -> Result<Self> {
-        let (r0, r1, comm) =
-            InklingCuda::open_gguf_tp2(g, sc, dspark_g, [dev, dev], ctx_len, chunk, opts, n_slots)?;
-        Ok(Self::InklingTp2(Box::new(Tp2Inkling::spawn(r0, r1, comm))))
+        let (mut runners, comm) =
+            InklingCuda::open_gguf_tpn(g, sc, dspark_g, &[dev, dev], ctx_len, chunk, opts, n_slots)?;
+        let r0 = runners.remove(0);
+        Ok(Self::InklingTpN(Box::new(TpNInkling::spawn(r0, runners, comm))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2460,7 +2537,7 @@ impl CudaEngine {
     }
 
     pub fn is_inkling(&self) -> bool {
-        matches!(self, Self::InklingTp1(_) | Self::InklingTp2(_))
+        matches!(self, Self::InklingTp1(_) | Self::InklingTpN(_))
     }
 
     pub fn is_qwen4(&self) -> bool {
@@ -2483,7 +2560,8 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. }
             | Self::GlimmerTp1(_) => 1,
-            Self::InklingTp2(_) | Self::FlintTp2(_) | Self::Qwen35Tp2(_) => 2,
+            Self::InklingTpN(tp) => tp.tp_size(),
+            Self::FlintTp2(_) | Self::Qwen35Tp2(_) => 2,
             Self::Qwen4Tp2(tp) => tp.tp_size(),
             Self::GlimmerTpN(g) => g.tp,
             Self::Qwen4Pp(pp) => pp.tp_size,
@@ -2502,7 +2580,7 @@ impl CudaEngine {
             Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. }
             | Self::GlimmerTp1(_) => None,
             Self::GlimmerTpN(_) => Some(TpTransportMode::HostMappedPush),
-            Self::InklingTp2(tp) => Some(tp.comm.mode),
+            Self::InklingTpN(tp) => Some(tp.comm.mode()),
             Self::Qwen4Tp2(tp) => Some(tp.comm.mode()),
             Self::Qwen4Pp(pp) => pp._tp_comms.first().map(|c| c.mode),
             Self::FlintTp2(tp) => Some(tp.comm.mode),
@@ -2513,7 +2591,12 @@ impl CudaEngine {
     pub fn device_summary(&self) -> String {
         match self {
             Self::InklingTp1(r) => format!("TP=1 ({})", r.device_name()),
-            Self::InklingTp2(tp) => format!("TP=2 ({} + {}, {:?})", tp.dev_names[0], tp.dev_names[1], tp.comm.mode),
+            Self::InklingTpN(tp) => format!(
+                "TP={} ({}, {:?})",
+                tp.tp_size(),
+                tp.dev_names.join(" + "),
+                tp.comm.mode()
+            ),
             Self::Qwen4Tp1 { runner, .. } => format!("TP=1 ({})", runner.device_name()),
             Self::Qwen4Tp2(tp) => {
                 if tp.dev_names.len() == 2 {
@@ -2539,12 +2622,12 @@ impl CudaEngine {
 
     pub fn backend_summary(&self) -> String {
         match self {
-            Self::InklingTp1(_) | Self::InklingTp2(_) => format!(
+            Self::InklingTp1(_) | Self::InklingTpN(_) => format!(
                 "cuda {}, {}, kv={}",
                 self.device_summary(),
                 match self {
                     Self::InklingTp1(r) => r.draft_label(),
-                    Self::InklingTp2(tp) => tp.rank0.draft_label(),
+                    Self::InklingTpN(tp) => tp.rank0.draft_label(),
                     _ => unreachable!(),
                 },
                 if self.kv_fp8() { "fp8" } else { "bf16" }
@@ -2638,7 +2721,7 @@ impl CudaEngine {
     pub fn sm(&self) -> Sm {
         match self {
             Self::InklingTp1(r) => r.sm(),
-            Self::InklingTp2(tp) => tp.rank0.sm(),
+            Self::InklingTpN(tp) => tp.rank0.sm(),
             Self::Qwen4Tp1 { runner, .. } => runner.sm,
             Self::Qwen4Tp2(tp) => tp.rank0.sm,
             Self::Qwen4Pp(pp) => pp.lead.sm,
@@ -2654,7 +2737,7 @@ impl CudaEngine {
     pub fn opts(&self) -> CudaOpts {
         match self {
             Self::InklingTp1(r) => r.opts(),
-            Self::InklingTp2(tp) => tp.rank0.opts(),
+            Self::InklingTpN(tp) => tp.rank0.opts(),
             Self::Qwen4Tp1 { runner, .. } => CudaOpts::fast(runner.has_mtp),
             Self::Qwen4Tp2(tp) => CudaOpts::fast(tp.rank0.has_mtp),
             Self::Qwen4Pp(pp) => CudaOpts::fast(pp.lead.has_mtp),
@@ -2669,7 +2752,7 @@ impl CudaEngine {
     pub fn chunk(&self) -> usize {
         match self {
             Self::InklingTp1(r) => r.chunk,
-            Self::InklingTp2(tp) => tp.rank0.chunk,
+            Self::InklingTpN(tp) => tp.rank0.chunk,
             Self::Qwen4Tp1 { runner, .. } => runner.chunk,
             Self::Qwen4Tp2(tp) => tp.rank0.chunk,
             Self::Qwen4Pp(pp) => pp.lead.chunk,
@@ -2685,7 +2768,7 @@ impl CudaEngine {
     pub fn pos(&self) -> usize {
         match self {
             Self::InklingTp1(r) => r.pos(),
-            Self::InklingTp2(tp) => tp.rank0.pos(),
+            Self::InklingTpN(tp) => tp.rank0.pos(),
             Self::Qwen4Tp1 { runner, .. } => runner.pos(),
             Self::Qwen4Tp2(tp) => tp.rank0.pos(),
             Self::Qwen4Pp(pp) => pp.lead.pos(),
@@ -2750,7 +2833,7 @@ impl CudaEngine {
     pub fn has_mtp(&self) -> bool {
         match self {
             Self::InklingTp1(r) => r.has_mtp(),
-            Self::InklingTp2(tp) => tp.rank0.has_mtp(),
+            Self::InklingTpN(tp) => tp.rank0.has_mtp(),
             Self::Qwen4Tp1 { runner, n_draft } => runner.has_mtp && *n_draft > 0,
             Self::Qwen4Tp2(tp) => tp.rank0.has_mtp && tp.n_draft > 0,
             Self::Qwen4Pp(pp) => pp.lead.has_mtp && pp.n_draft > 0,
@@ -2765,7 +2848,7 @@ impl CudaEngine {
     pub fn kv_fp8(&self) -> bool {
         match self {
             Self::InklingTp1(r) => r.kv_fp8(),
-            Self::InklingTp2(tp) => tp.rank0.kv_fp8(),
+            Self::InklingTpN(tp) => tp.rank0.kv_fp8(),
             Self::Qwen4Tp1 { runner, .. } => runner.kv_q8,
             Self::Qwen4Tp2(tp) => tp.rank0.kv_q8,
             Self::Qwen4Pp(pp) => pp.lead.kv_q8,
@@ -2780,7 +2863,7 @@ impl CudaEngine {
     pub fn num_slots(&self) -> usize {
         match self {
             Self::InklingTp1(r) => r.num_slots(),
-            Self::InklingTp2(tp) => tp.rank0.num_slots(),
+            Self::InklingTpN(tp) => tp.rank0.num_slots(),
             _ => 1,
         }
     }
@@ -2788,7 +2871,7 @@ impl CudaEngine {
     pub fn slot_ctx_cap(&self) -> usize {
         match self {
             Self::InklingTp1(r) => r.slot_ctx_cap(),
-            Self::InklingTp2(tp) => tp.rank0.slot_ctx_cap(),
+            Self::InklingTpN(tp) => tp.rank0.slot_ctx_cap(),
             Self::Qwen4Tp1 { runner, .. } => runner.ctx_cap,
             Self::Qwen4Tp2(tp) => tp.rank0.ctx_cap,
             Self::Qwen4Pp(pp) => pp.lead.ctx_cap,
@@ -2804,16 +2887,7 @@ impl CudaEngine {
     pub fn vram_used_per_rank(&self) -> Result<Vec<usize>> {
         match self {
             Self::InklingTp1(r) => Ok(vec![r.vram_used_bytes()]),
-            Self::InklingTp2(tp) => {
-                tp.cmd_tx.send(Rank1Cmd::VramUsed)?;
-                let v0 = tp.rank0.vram_used_bytes();
-                let v1 = match tp.ack_rx.recv()? {
-                    Rank1Ack::Vram(v) => v,
-                    Rank1Ack::Err(e) => bail!("TP rank 1 error: {e}"),
-                    Rank1Ack::Ok => 0,
-                };
-                Ok(vec![v0, v1])
-            }
+            Self::InklingTpN(tp) => tp.vram_used_per_rank(),
             Self::Qwen4Tp1 { runner, .. } => Ok(vec![runner.vram_used_bytes()]),
             Self::Qwen4Tp2(tp) => {
                 tp.send_peers(Q4Rank1Cmd::VramUsed)?;
@@ -2893,8 +2967,8 @@ impl CudaEngine {
     pub fn reset(&mut self) -> Result<()> {
         match self {
             Self::InklingTp1(r) => r.reset(),
-            Self::InklingTp2(tp) => {
-                tp.cmd_tx.send(Rank1Cmd::Reset)?;
+            Self::InklingTpN(tp) => {
+                tp.broadcast(Rank1Cmd::Reset)?;
                 let r0 = tp.rank0.reset();
                 let r1 = tp.wait_ok();
                 r0.and(r1)
@@ -2934,8 +3008,8 @@ impl CudaEngine {
     pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
         match self {
             Self::InklingTp1(r) => r.set_prompt_hints(hints),
-            Self::InklingTp2(tp) => {
-                let _ = tp.cmd_tx.send(Rank1Cmd::SetPromptHints { hints: hints.clone() });
+            Self::InklingTpN(tp) => {
+                let _ = tp.broadcast(Rank1Cmd::SetPromptHints { hints: hints.clone() });
                 tp.rank0.set_prompt_hints(hints);
                 let _ = tp.wait_ok();
             }
@@ -2970,7 +3044,7 @@ impl CudaEngine {
     pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
         match self {
             Self::InklingTp1(r) => r.reusable_prefix_len(prompt, r.has_mtp()),
-            Self::InklingTp2(tp) => tp.rank0.reusable_prefix_len(prompt, tp.rank0.has_mtp()),
+            Self::InklingTpN(tp) => tp.rank0.reusable_prefix_len(prompt, tp.rank0.has_mtp()),
             Self::Qwen4Tp1 { runner, n_draft } => {
                 runner.reusable_prefix_len(prompt, runner.has_mtp && *n_draft > 0)
             }
@@ -3011,9 +3085,8 @@ impl CudaEngine {
                     r.prime_prefix(prefix)
                 }
             }
-            Self::InklingTp2(tp) => {
-                tp.cmd_tx
-                    .send(Rank1Cmd::PrimePrefix { prefix: prefix.to_vec(), ephemeral })?;
+            Self::InklingTpN(tp) => {
+                tp.broadcast(Rank1Cmd::PrimePrefix { prefix: prefix.to_vec(), ephemeral })?;
                 let r0 = if ephemeral {
                     tp.rank0.prime_prefix_ephemeral(prefix)
                 } else {
@@ -3075,7 +3148,7 @@ impl CudaEngine {
 
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32], need_mtp: bool) -> Result<usize> {
         match self {
-            Self::InklingTp1(_) | Self::InklingTp2(_) => {
+            Self::InklingTp1(_) | Self::InklingTpN(_) => {
                 self.reset()?;
                 Ok(0)
             }
@@ -3127,8 +3200,8 @@ impl CudaEngine {
     pub fn prefill(&mut self, ids: &[u32], capture_taps: bool) -> Result<u32> {
         match self {
             Self::InklingTp1(r) => r.prefill(ids, capture_taps),
-            Self::InklingTp2(tp) => {
-                tp.cmd_tx.send(Rank1Cmd::Prefill {
+            Self::InklingTpN(tp) => {
+                tp.broadcast(Rank1Cmd::Prefill {
                     ids: ids.to_vec(),
                     capture_taps,
                 })?;
@@ -3185,8 +3258,8 @@ impl CudaEngine {
     pub fn step_logits(&mut self, tok: u32, pos: usize) -> Result<(u32, Vec<f32>)> {
         match self {
             Self::InklingTp1(r) => r.step_logits(tok, pos),
-            Self::InklingTp2(tp) => {
-                tp.cmd_tx.send(Rank1Cmd::StepLogits { tok, pos })?;
+            Self::InklingTpN(tp) => {
+                tp.broadcast(Rank1Cmd::StepLogits { tok, pos })?;
                 let r0 = tp.rank0.step_logits(tok, pos);
                 let r1 = tp.wait_ok();
                 r1?;
@@ -3235,7 +3308,7 @@ impl CudaEngine {
     pub fn debug_read_captured_taps(&self, row: usize) -> Result<Vec<Vec<f32>>> {
         match self {
             Self::InklingTp1(r) => r.debug_read_captured_taps(row),
-            Self::InklingTp2(tp) => tp.rank0.debug_read_captured_taps(row),
+            Self::InklingTpN(tp) => tp.rank0.debug_read_captured_taps(row),
             _ => Ok(Vec::new()),
         }
     }
@@ -3243,8 +3316,8 @@ impl CudaEngine {
     pub fn step_m1(&mut self, tok: u32, pos: usize) -> Result<u32> {
         match self {
             Self::InklingTp1(r) => r.step_m1(tok, pos),
-            Self::InklingTp2(tp) => {
-                tp.cmd_tx.send(Rank1Cmd::StepM1 { tok, pos })?;
+            Self::InklingTpN(tp) => {
+                tp.broadcast(Rank1Cmd::StepM1 { tok, pos })?;
                 let r0 = tp.rank0.step_m1(tok, pos);
                 let r1 = tp.wait_ok();
                 r1?;
@@ -3289,8 +3362,8 @@ impl CudaEngine {
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         match self {
             Self::InklingTp1(r) => r.eval_logits(ids),
-            Self::InklingTp2(tp) => {
-                tp.cmd_tx.send(Rank1Cmd::EvalLogits { ids: ids.to_vec() })?;
+            Self::InklingTpN(tp) => {
+                tp.broadcast(Rank1Cmd::EvalLogits { ids: ids.to_vec() })?;
                 let r0 = tp.rank0.eval_logits(ids);
                 let r1 = tp.wait_ok();
                 r1?;
@@ -3339,9 +3412,9 @@ impl CudaEngine {
     pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
         match self {
             Self::InklingTp1(r) => r.eval_logits_mm(segs),
-            Self::InklingTp2(tp) => {
+            Self::InklingTpN(tp) => {
                 let owned = own_segments(segs);
-                tp.cmd_tx.send(Rank1Cmd::EvalLogitsMm { segs: owned })?;
+                tp.broadcast(Rank1Cmd::EvalLogitsMm { segs: owned })?;
                 let r0 = tp.rank0.eval_logits_mm(segs);
                 let r1 = tp.wait_ok();
                 r1?;
@@ -3393,10 +3466,10 @@ impl CudaEngine {
         let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
         match self {
             Self::InklingTp1(r) => r.generate_stream_mm(segs, max_new, sample, sink),
-            Self::InklingTp2(tp) => {
+            Self::InklingTpN(tp) => {
                 let owned = own_segments(segs);
                 let gate = Arc::new(TpSinkGate::new());
-                tp.cmd_tx.send(Rank1Cmd::GenerateMm {
+                tp.broadcast(Rank1Cmd::GenerateMm {
                     segs: owned,
                     max_new,
                     sample: sample.map(|(c, s)| (*c, s)),
@@ -3594,7 +3667,7 @@ impl CudaEngine {
     pub fn last_prefix_report(&self) -> prefix_cache::PrefixReport {
         match self {
             Self::InklingTp1(r) => r.last_prefix_report().clone(),
-            Self::InklingTp2(tp) => tp.rank0.last_prefix_report().clone(),
+            Self::InklingTpN(tp) => tp.rank0.last_prefix_report().clone(),
             Self::Qwen4Tp1 { runner, .. } => runner.last_prefix_report().clone(),
             Self::Qwen4Tp2(tp) => tp.rank0.last_prefix_report().clone(),
             Self::Qwen4Pp(pp) => pp.lead.last_prefix_report().clone(),
@@ -3610,7 +3683,7 @@ impl CudaEngine {
     pub fn last_prefix_hit(&self) -> usize {
         match self {
             Self::InklingTp1(r) => r.last_prefix_hit(),
-            Self::InklingTp2(tp) => tp.rank0.last_prefix_hit(),
+            Self::InklingTpN(tp) => tp.rank0.last_prefix_hit(),
             Self::Qwen4Tp1 { runner, .. } => runner.last_prefix_hit,
             Self::Qwen4Tp2(tp) => tp.rank0.last_prefix_hit,
             Self::Qwen4Pp(pp) => pp.lead.last_prefix_hit,
@@ -3626,7 +3699,7 @@ impl CudaEngine {
     pub fn n_embd(&self) -> usize {
         match self {
             Self::InklingTp1(r) => r.cfg.text.hidden_size,
-            Self::InklingTp2(tp) => tp.rank0.cfg.text.hidden_size,
+            Self::InklingTpN(tp) => tp.rank0.cfg.text.hidden_size,
             Self::Qwen4Tp1 { runner, .. } => runner.full_cfg.n_embd as usize,
             Self::Qwen4Tp2(tp) => tp.rank0.full_cfg.n_embd as usize,
             Self::Qwen4Pp(pp) => pp.lead.full_cfg.n_embd as usize,
@@ -3649,7 +3722,7 @@ impl CudaEngine {
                     262_144
                 }
             }
-            Self::InklingTp2(tp) => {
+            Self::InklingTpN(tp) => {
                 if tp.rank0.cfg.text.model_max_length > 0 {
                     tp.rank0.cfg.text.model_max_length
                 } else {
@@ -3690,7 +3763,7 @@ impl CudaEngine {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
         match self {
-            Self::InklingTp1(_) | Self::InklingTp2(_) => {
+            Self::InklingTp1(_) | Self::InklingTpN(_) => {
                 self.reset()?;
                 self.generate_stream(ids, max_new, sample, sink)
             }
@@ -3780,10 +3853,10 @@ impl CudaEngine {
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
         match self {
             Self::InklingTp1(r) => r.generate_stream(ids, max_new, sample, sink),
-            Self::InklingTp2(tp) => {
+            Self::InklingTpN(tp) => {
                 let gate = Arc::new(TpSinkGate::new());
                 let draft_sync = Arc::new(TpInklingDraftSync::new());
-                tp.cmd_tx.send(Rank1Cmd::Generate {
+                tp.broadcast(Rank1Cmd::Generate {
                     ids: ids.to_vec(),
                     max_new,
                     sample: sample.map(|(c, s)| (*c, s)),
@@ -4154,8 +4227,8 @@ impl CudaEngine {
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
         match self {
             Self::InklingTp1(r) => r.reset_seq_slot(slot),
-            Self::InklingTp2(tp) => {
-                tp.cmd_tx.send(Rank1Cmd::ResetSeqSlot { slot })?;
+            Self::InklingTpN(tp) => {
+                tp.broadcast(Rank1Cmd::ResetSeqSlot { slot })?;
                 let r0 = tp.rank0.reset_seq_slot(slot);
                 let r1 = tp.wait_ok();
                 r0.and(r1)
@@ -4170,12 +4243,12 @@ impl CudaEngine {
     ) -> Result<Vec<u32>> {
         match self {
             Self::InklingTp1(r) => r.prefill_ragged_slots(reqs),
-            Self::InklingTp2(tp) => {
+            Self::InklingTpN(tp) => {
                 let owned: Vec<(usize, Vec<u32>, Option<(CudaSampleCfg, u64)>)> = reqs
                     .iter()
                     .map(|(sl, ids, cs)| (*sl, ids.to_vec(), *cs))
                     .collect();
-                tp.cmd_tx.send(Rank1Cmd::PrefillRagged { reqs: owned })?;
+                tp.broadcast(Rank1Cmd::PrefillRagged { reqs: owned })?;
                 let r0 = tp.rank0.prefill_ragged_slots(reqs);
                 let r1 = tp.wait_ok();
                 r1?;
@@ -4194,8 +4267,8 @@ impl CudaEngine {
     ) -> Result<Vec<u32>> {
         match self {
             Self::InklingTp1(r) => r.step_batched_slots(slots, toks, pos, samp),
-            Self::InklingTp2(tp) => {
-                tp.cmd_tx.send(Rank1Cmd::StepBatched {
+            Self::InklingTpN(tp) => {
+                tp.broadcast(Rank1Cmd::StepBatched {
                     slots: slots.to_vec(),
                     toks: toks.to_vec(),
                     pos: pos.to_vec(),
