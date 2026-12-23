@@ -2324,4 +2324,146 @@ mod tests {
             assert_ne!(e.status, FitStatus::StreamingMoe);
         }
     }
+
+    #[test]
+    fn dgx_spark_glimmer_nvfp4_and_multiquant_catalog_parity() {
+        let gb10 = mock_sm121_host("NVIDIA GB10", 128.0, 115.2, "nvidia-dgx-spark");
+        for ctx in [32_768, 131_072, 1_048_576] {
+            let entries = evaluate_fit(
+                &gb10,
+                &ProbeOptions {
+                    ctx,
+                    ..Default::default()
+                },
+            );
+            let row = |quant: &str| {
+                entries
+                    .iter()
+                    .find(|e| e.model.id == "muse-glimmer-1.5-30b" && e.quant.name == quant)
+                    .unwrap_or_else(|| {
+                        panic!("missing muse-glimmer-1.5-30b/{quant} on DGX Spark at ctx={ctx}")
+                    })
+            };
+
+            let nv = row("NVFP4");
+            assert_eq!(
+                nv.status,
+                FitStatus::Recommended,
+                "NVFP4 should be Recommended on DGX Spark at ctx={ctx}: {:?}",
+                nv.status
+            );
+            assert!(nv.status.runnable());
+            assert_eq!(nv.tp, 1);
+
+            for quant in ["IQ2_M", "IQ4_XS", "Q4_K", "Q8_0"] {
+                let e = row(quant);
+                assert!(
+                    e.status.runnable(),
+                    "muse-glimmer-1.5-30b/{quant} should be runnable on DGX Spark at ctx={ctx}: {:?}",
+                    e.status
+                );
+                assert_eq!(e.tp, 1);
+            }
+        }
+
+        let n1x_16 = mock_sm121_host("NVIDIA N1X", 16.0, 14.4, "nvidia-n1x");
+        let n1x_16_entries = evaluate_fit(
+            &n1x_16,
+            &ProbeOptions {
+                show_all: true,
+                ..Default::default()
+            },
+        );
+        let n1x_iq2m = n1x_16_entries
+            .iter()
+            .find(|e| e.model.id == "muse-glimmer-1.5-30b" && e.quant.name == "IQ2_M")
+            .expect("missing muse-glimmer-1.5-30b/IQ2_M on 16 GiB N1X");
+        assert!(n1x_iq2m.status.runnable());
+        assert_eq!(n1x_iq2m.tp, 1);
+        let n1x_nv_16 = n1x_16_entries
+            .iter()
+            .find(|e| e.model.id == "muse-glimmer-1.5-30b" && e.quant.name == "NVFP4")
+            .expect("missing muse-glimmer-1.5-30b/NVFP4 on 16 GiB N1X");
+        assert_eq!(n1x_nv_16.status, FitStatus::TooLarge);
+        assert_ne!(n1x_nv_16.status, FitStatus::StreamingMoe);
+
+        let n1x_32 = mock_sm121_host("NVIDIA N1X", 32.0, 28.8, "nvidia-n1x");
+        let n1x_32_entries = evaluate_fit(&n1x_32, &ProbeOptions::default());
+        let n1x_nv_32 = n1x_32_entries
+            .iter()
+            .find(|e| e.model.id == "muse-glimmer-1.5-30b" && e.quant.name == "NVFP4")
+            .expect("missing muse-glimmer-1.5-30b/NVFP4 on 32 GiB N1X");
+        assert_eq!(n1x_nv_32.status, FitStatus::Recommended);
+        assert_eq!(n1x_nv_32.tp, 1);
+
+        let entries = evaluate_fit(
+            &gb10,
+            &ProbeOptions {
+                ctx: 32_768,
+                ..Default::default()
+            },
+        );
+        let nv = entries
+            .iter()
+            .find(|e| e.model.id == "muse-glimmer-1.5-30b" && e.quant.name == "NVFP4")
+            .unwrap();
+        assert!(
+            nv.quant.notes.contains("meta-models/Muse-Glimmer-1.5-30B-NVFP4"),
+            "expected direct HF checkpoint in NVFP4 notes, got: {}",
+            nv.quant.notes
+        );
+        assert!(
+            nv.quant
+                .notes
+                .contains("Muse-Glimmer-1.5-30B-NVFP4-assistant"),
+            "expected HF DFlash-2 assistant in NVFP4 notes, got: {}",
+            nv.quant.notes
+        );
+        assert!(
+            nv.quant.notes.contains("unsloth/Muse-Glimmer-1.5-30B-GGUF"),
+            "expected GGUF checkpoint in NVFP4 notes, got: {}",
+            nv.quant.notes
+        );
+        assert!(
+            nv.hint.contains("meta-models/Muse-Glimmer-1.5-30B-NVFP4"),
+            "expected probe hint to carry NVFP4 notes, got: {}",
+            nv.hint
+        );
+        assert!(
+            nv.model.features.contains("1M"),
+            "expected 1M context in muse-glimmer-1.5-30b features, got: {}",
+            nv.model.features
+        );
+        assert!(
+            nv.model.features.contains("tree-verified"),
+            "expected tree-verified DFlash-2 in muse-glimmer-1.5-30b features, got: {}",
+            nv.model.features
+        );
+
+        for target in ["nvidia-dgx-spark", "nvidia-n1x"] {
+            let cat_json = crate::catalog::render_catalog(&crate::catalog::CatalogFilter {
+                hardware: Some(target.into()),
+                kind: Some(ModelKind::Llm),
+                model: Some("muse-glimmer-1.5-30b".into()),
+                all_quants: false,
+                json: true,
+            })
+            .unwrap();
+            let v: Value = serde_json::from_str(&cat_json).unwrap();
+            let llms = v["hardware"][0]["models"]["llm"].as_array().unwrap();
+            assert_eq!(llms.len(), 1);
+            assert_eq!(llms[0]["id"], "muse-glimmer-1.5-30b");
+            let quants = llms[0]["quantizations"].as_array().unwrap();
+            assert_eq!(quants.len(), 15);
+            let nv_q = quants.iter().find(|q| q["name"] == "NVFP4").unwrap();
+            assert_eq!(nv_q["recommended"], true);
+            assert_eq!(nv_q["min_tp"], 1);
+            assert!(
+                nv_q["notes"]
+                    .as_str()
+                    .unwrap()
+                    .contains("meta-models/Muse-Glimmer-1.5-30B-NVFP4")
+            );
+        }
+    }
 }

@@ -862,7 +862,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: true,
-        features: "CUDA Blackwell NVFP4 TP=1|2, Q4_K/K-quant TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, DFlash-2, single-slot text only",
+        features: "HF/GGUF NVFP4 (CUDA Blackwell TP=1|2 & DGX Spark GB10 up to 1M ctx), Q4_K/K-quant TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, tree-verified & T>=0 on-GPU DFlash-2, BurstEdit, single-slot text only",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
@@ -899,7 +899,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: true,
             min_tp: 1,
             hardware_ids: CUDA_HW,
-            notes: "Meta QAT NVFP4 GGUF (unsloth/Muse-Glimmer-1.5-30B-GGUF + 1.75 GiB NVFP4 DFlash-2; Blackwell W4A4 FFN + W4A16 Attn)",
+            notes: "Direct HF meta-models/Muse-Glimmer-1.5-30B-NVFP4 (+ Muse-Glimmer-1.5-30B-NVFP4-assistant) & unsloth/Muse-Glimmer-1.5-30B-GGUF (+ 1.75 GiB NVFP4 DFlash-2; tree-verified & T>=0 on-GPU DFlash-2, up to 1M ctx on DGX Spark GB10; Blackwell/GB10 W4A4 FFN + W4A16 Attn)",
         },
         glimmer_profile("Q4_K_M", 15.78),
         glimmer_profile("Q5_K_M", 18.46),
