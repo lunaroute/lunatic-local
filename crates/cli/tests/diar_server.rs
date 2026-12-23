@@ -1,7 +1,7 @@
-//! Live `lunatic-local serve --diarizer` test on Metal. Needs COHERE_DIR (Cohere Transcribe 2.0 Full),
+//! Live `lunatic-local serve --diarizer` test on Metal or Intel Vulkan. Needs COHERE_DIR (Cohere Transcribe 2.0 Full),
 //! NEMOTRON_DIAR_DIR (model) and NEMOTRON_DIAR_REF (reference clips root with lisp2m/audio.wav); prints
 //! `SKIP: <VAR> unset` and returns when one is unset.
-#![cfg(all(feature = "vulkan", target_os = "macos"))]
+#![cfg(feature = "vulkan")]
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

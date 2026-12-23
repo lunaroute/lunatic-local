@@ -1,12 +1,5 @@
-//! Benchmark, profile and reference-parity check for Nemotron-3-Diarization on Apple Silicon Metal.
+//! Benchmark, profile and reference-parity check for Nemotron-3-Diarization on Apple Silicon Metal and Intel Vulkan.
 
-#[cfg(not(all(feature = "vulkan", target_os = "macos")))]
-fn main() {
-    eprintln!("perf_diar needs Apple Silicon Metal");
-    std::process::exit(2);
-}
-
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
 fn main() {
     match run() {
         Ok(code) => std::process::exit(code),
@@ -17,21 +10,18 @@ fn main() {
     }
 }
 
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
 }
 
-/// Peak resident set size of this process in bytes (`ru_maxrss` is bytes on macOS).
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+/// Peak resident set size of this process in bytes (`ru_maxrss` is KiB on Linux, bytes on macOS).
 fn peak_rss_bytes() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    ru.ru_maxrss as u64
+    ru.ru_maxrss as u64 * if cfg!(target_os = "linux") { 1024 } else { 1 }
 }
 
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
 fn run() -> anyhow::Result<i32> {
     use anyhow::Context;
     use model::cohere_audio::load_wav_16k_mono;

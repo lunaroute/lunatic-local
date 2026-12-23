@@ -197,7 +197,7 @@ const ALL_HW_PLUS_CPU: &[&str] = &[
 
 const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
-const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
+const DIAR_HW: &[&str] = &["apple-silicon", "intel-arc"];
 
 const CUDA_HW: &[&str] = &[
     "nvidia-blackwell",
@@ -1162,14 +1162,14 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "speaker diarisation only, does not transcribe: up to 8 speakers, offline whole recordings; Apple Silicon Metal (diarize, transcribe --diarizer, serve --diarizer)",
+        features: "speaker diarisation only, does not transcribe: up to 8 speakers, offline whole recordings; Apple Silicon Metal and Intel Arc Vulkan (diarize, transcribe --diarizer, serve --diarizer)",
         quants: &[QuantEntry {
             name: "f16",
             weights_gib: 0.19,
             recommended: true,
             min_tp: 1,
-            hardware_ids: APPLE_ONLY_HW,
-            notes: "diariser only, use with --diarizer; f16 matrix weights; Metal only (no Vulkan or Linux engine yet)",
+            hardware_ids: DIAR_HW,
+            notes: "diariser only, use with --diarizer; f16 matrix weights; Metal or Intel XMX",
         }],
     },
     ModelSpec {
@@ -1562,7 +1562,7 @@ mod tests {
                 }
                 continue;
             }
-            let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 } + usize::from(hw.id == "apple-silicon");
+            let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 } + usize::from(matches!(hw.id, "apple-silicon" | "intel-arc"));
             assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
@@ -1580,14 +1580,14 @@ mod tests {
     }
 
     #[test]
-    fn diariser_is_listed_on_apple_silicon_only() {
+    fn diariser_is_listed_on_apple_silicon_and_intel_arc() {
         for hw in HARDWARE_TARGETS {
             let filter = CatalogFilter { hardware: Some(hw.id.into()), kind: Some(ModelKind::Asr), json: true, ..Default::default() };
             let v: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
             let rows = v["hardware"][0]["models"]["asr"].as_array().unwrap();
             let row = rows.iter().find(|r| r["id"] == "nemotron-3-diarization");
-            if hw.id == "apple-silicon" {
-                let row = row.expect("apple-silicon must list the diariser");
+            if matches!(hw.id, "apple-silicon" | "intel-arc") {
+                let row = row.expect("Apple Silicon and Intel Arc must list the diariser");
                 assert_eq!(row["transcribes"], false);
                 assert_eq!(row["supports_translate"], false);
                 let qs = row["quantizations"].as_array().unwrap();

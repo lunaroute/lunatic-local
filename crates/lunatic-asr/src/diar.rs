@@ -1,7 +1,7 @@
 //! Speaker diarisation with Nemotron-3-Diarization.
 //!
-//! The result types and the word-labelling helpers compile on every platform; the Metal engine
-//! ([`Diarizer`]) exists on macOS with the `gpu` feature.
+//! The result types and the word-labelling helpers compile on every platform; the GPU engine
+//! ([`Diarizer`]) supports Apple Silicon Metal and Intel Arc Vulkan.
 
 use crate::{ModelFamily, ModelInfo};
 use std::path::Path;
@@ -29,15 +29,15 @@ pub fn diarization_support(info: &ModelInfo) -> std::result::Result<(), String> 
     }
 }
 
-#[cfg(all(feature = "gpu", target_os = "macos"))]
+#[cfg(feature = "gpu")]
 pub use gpu::Diarizer;
 
-#[cfg(all(feature = "gpu", target_os = "macos"))]
+#[cfg(feature = "gpu")]
 mod gpu {
     use super::*;
     use anyhow::{bail, Result};
 
-    /// Nemotron-3-Diarization on Metal.
+    /// Nemotron-3-Diarization on Metal or Intel Vulkan.
     pub struct Diarizer {
         engine: model::nemotron3_diar_gpu::Nemotron3DiarGpu,
         gpu: vk::Gpu,
@@ -45,10 +45,10 @@ mod gpu {
     }
 
     impl Diarizer {
-        /// Load the checkpoint in `dir`. Metal has one device, so `device` must be `None` or `Some(0)`.
+        /// Load the checkpoint in `dir`. Only device zero is supported, so `device` must be `None` or `Some(0)`.
         pub fn load(dir: &Path, device: Option<usize>) -> Result<Self> {
             if let Some(d) = device.filter(|&d| d != 0) {
-                bail!("device {d} not found: Metal exposes one device (0)");
+                bail!("device {d} not found: diarisation supports only device 0");
             }
             if !is_diarizer_dir(dir) {
                 bail!("{} is not a Nemotron-3-Diarization checkpoint", dir.display());
@@ -118,7 +118,7 @@ mod tests {
         assert!(!is_diarizer_dir(&dir.path().join("missing")));
     }
 
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    #[cfg(feature = "gpu")]
     #[test]
     fn load_rejects_other_device_and_other_model() {
         let dir = tempfile::tempdir().unwrap();

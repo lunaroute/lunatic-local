@@ -104,8 +104,8 @@ COMMANDS:
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
-                                  --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal)
-  diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Apple Silicon Metal)
+                                  --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal or Intel Vulkan)
+  diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Apple Silicon Metal or Intel Vulkan)
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal + CPU oracle)
   help [command]                  Show general help or detailed help for a specific command
 
@@ -236,7 +236,7 @@ DESCRIPTION:
   (not Turbo) also supports /v1/audio/translations to English. Check GET /v1/models for surfaces.
   ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>,
   --device <N|cpu> (CPU Cohere Nano works on x86_64 without a GPU).
-  --diarizer <diar_dir> (Apple Silicon Metal; Cohere or Nemotron ASR) also loads Nemotron-3-Diarization:
+  --diarizer <diar_dir> (Apple Silicon Metal or Intel Vulkan; Cohere or Nemotron ASR) also loads Nemotron-3-Diarization:
   response_format=diarized_json, or verbose_json with diarize=true, labels words and turns with speakers.
 
 OPTIONS:
@@ -375,7 +375,7 @@ OPTIONS:
                       Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
   --mode <mode>       Cohere: verbatim (default) or clean
   --max-tokens <N>    Cohere / Whisper: maximum generated tokens per chunk (default 448)
-  --diarizer <dir>    Apple Silicon Metal: label speakers with Nemotron-3-Diarization
+  --diarizer <dir>    Apple Silicon Metal or Intel Vulkan: label speakers with Nemotron-3-Diarization
                       (Cohere and Nemotron ASR only; Whisper word times are estimated)
   --response-format <f>  With --diarizer: text (`Speaker A:` turns, default),
                       verbose_json or diarized_json
@@ -389,7 +389,7 @@ USAGE:
 
 DESCRIPTION:
   Finds who spoke when with Nemotron-3-Diarization (up to 8 speakers, lettered A, B, ...) on
-  Apple Silicon Metal. Decodes audio the same way `transcribe` does (WAV at any rate or channel
+  Apple Silicon Metal or Intel Arc Vulkan. Decodes audio the same way `transcribe` does (WAV at any rate or channel
   count; MP3, M4A, OGG, Opus and WebM through ffmpeg). Prints timing to stderr and the
   speaker segments to stdout. For a transcript with speakers, use
   `lunatic-local transcribe <asr_dir> --diarizer <diar_dir> <audio>`.

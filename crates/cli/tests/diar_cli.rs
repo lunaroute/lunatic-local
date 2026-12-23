@@ -1,6 +1,6 @@
-//! Live `lunatic-local diarize` test on Metal. Needs NEMOTRON_DIAR_DIR (model) and NEMOTRON_DIAR_REF
+//! Live `lunatic-local diarize` test on Metal or Intel Vulkan. Needs NEMOTRON_DIAR_DIR (model) and NEMOTRON_DIAR_REF
 //! (reference clips root with lisp2m/audio.wav); prints `SKIP: <VAR> unset` and returns when unset.
-#![cfg(all(feature = "vulkan", target_os = "macos"))]
+#![cfg(feature = "vulkan")]
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

@@ -52,40 +52,40 @@ pub fn diar_refusal(req: DiarRequest, info: &ModelInfo, have_diarizer: bool) -> 
     (!have_diarizer).then(|| NO_DIARIZER.to_string())
 }
 
-/// The loaded diariser, if any. Diarisation runs only on Apple Silicon Metal.
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+/// The loaded diariser, if any.
+#[cfg(feature = "vulkan")]
 pub type DiarSlot = Option<lunatic_asr::Diarizer>;
-#[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+#[cfg(not(feature = "vulkan"))]
 pub type DiarSlot = ();
 
 /// Load the diariser in `dir`, or an empty slot when `dir` is `None`.
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 pub fn load_diar_slot(dir: Option<&Path>) -> Result<DiarSlot> {
     dir.map(|d| lunatic_asr::Diarizer::load(d, None)).transpose()
 }
-#[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+#[cfg(not(feature = "vulkan"))]
 pub fn load_diar_slot(dir: Option<&Path>) -> Result<DiarSlot> {
-    anyhow::ensure!(dir.is_none(), "diarisation needs Apple Silicon Metal");
+    anyhow::ensure!(dir.is_none(), "diarisation needs Apple Silicon Metal or Intel Arc Vulkan");
     Ok(())
 }
 
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 fn diar_loaded(slot: &DiarSlot) -> bool {
     slot.is_some()
 }
-#[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+#[cfg(not(feature = "vulkan"))]
 fn diar_loaded(_slot: &DiarSlot) -> bool {
     false
 }
 
 /// Diarise 16 kHz mono PCM with the slot's diariser.
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 pub fn run_diar(slot: &mut DiarSlot, pcm: &[f32]) -> Result<DiarResult> {
     slot.as_mut().context(NO_DIARIZER)?.diarize(pcm)
 }
-#[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+#[cfg(not(feature = "vulkan"))]
 pub fn run_diar(_slot: &mut DiarSlot, _pcm: &[f32]) -> Result<DiarResult> {
-    bail!("diarisation needs Apple Silicon Metal")
+    bail!("diarisation needs Apple Silicon Metal or Intel Arc Vulkan")
 }
 
 /// Both engines behind the server's one lock, so requests run one at a time.

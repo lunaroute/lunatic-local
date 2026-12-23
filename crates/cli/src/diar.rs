@@ -105,7 +105,7 @@ pub fn check_args(
 
 /// The `diarize` command body: decode `audio` (any format `transcribe` accepts), diarise, print.
 /// `format` and `opts` come from [`check_args`].
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 pub fn run(
     model_dir: &Path,
     audio: &Path,
