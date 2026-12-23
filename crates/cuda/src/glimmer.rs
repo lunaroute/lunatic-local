@@ -1477,25 +1477,29 @@ impl GlimmerCuda {
         if let Some(existing) = self.stashed_chat_glob.as_mut() {
             let protected_len = existing.saved_tokens.len();
             let need_end = protected_len.min(max_dirty);
-            if need_end > existing.copy_end && n_glob > 0 {
-                let old_span = existing.copy_end * slot_stride_bytes;
-                let new_span = need_end * slot_stride_bytes;
-                let total_bytes = n_glob * new_span;
-                if total_bytes <= 256 * (1usize << 20) {
-                    self.ctx.bind()?;
-                    let buf = DeviceBuffer::alloc(&self.ctx, total_bytes.max(16))?;
-                    let tail_bytes = new_span - old_span;
-                    for gl in 0..n_glob {
-                        let dst_base = buf.ptr() + (gl * new_span) as u64;
-                        if old_span > 0 {
-                            let old_src = existing.d_backup.ptr() + (gl * old_span) as u64;
-                            copy_dtod_async(dst_base, old_src, old_span, &self.stream)?;
-                        }
-                        let tail_src = self.d_kv_glob.ptr() + (gl * layer_stride_bytes + old_span) as u64;
-                        copy_dtod_async(dst_base + old_span as u64, tail_src, tail_bytes, &self.stream)?;
-                    }
-                    existing.d_backup = buf;
+            if need_end > existing.copy_end {
+                if n_glob == 0 {
                     existing.copy_end = need_end;
+                } else {
+                    let old_span = existing.copy_end * slot_stride_bytes;
+                    let new_span = need_end * slot_stride_bytes;
+                    let total_bytes = n_glob * new_span;
+                    if total_bytes <= 256 * (1usize << 20) {
+                        self.ctx.bind()?;
+                        let buf = DeviceBuffer::alloc(&self.ctx, total_bytes.max(16))?;
+                        let tail_bytes = new_span - old_span;
+                        for gl in 0..n_glob {
+                            let dst_base = buf.ptr() + (gl * new_span) as u64;
+                            if old_span > 0 {
+                                let old_src = existing.d_backup.ptr() + (gl * old_span) as u64;
+                                copy_dtod_async(dst_base, old_src, old_span, &self.stream)?;
+                            }
+                            let tail_src = self.d_kv_glob.ptr() + (gl * layer_stride_bytes + old_span) as u64;
+                            copy_dtod_async(dst_base + old_span as u64, tail_src, tail_bytes, &self.stream)?;
+                        }
+                        existing.d_backup = buf;
+                        existing.copy_end = need_end;
+                    }
                 }
             }
             return Ok(());
@@ -1602,6 +1606,14 @@ impl GlimmerCuda {
     }
 
     fn record_kv_written(&mut self, pos0: usize, toks: &[u32]) {
+        if !toks.is_empty() {
+            if let Some(ref mut st) = self.stashed_chat_glob {
+                let write_end = pos0 + toks.len();
+                if write_end > st.copy_end && pos0 < st.saved_tokens.len() {
+                    st.saved_tokens.truncate(pos0.max(st.copy_end));
+                }
+            }
+        }
         if self.gpu_kv_tokens.len() > pos0 {
             self.gpu_kv_tokens.truncate(pos0);
         }

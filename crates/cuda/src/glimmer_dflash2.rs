@@ -1660,7 +1660,13 @@ impl GlimmerDFlash2Cuda {
             i3: top_k,
             ..Default::default()
         };
-        let default_tree_temp = if self.cfg.logit_scale < 0.5 { 2.0 } else { 0.65 };
+        let default_tree_temp = if self.cfg.logit_scale < 0.5 {
+            2.0
+        } else if matches!(kernels.sm, Sm::Sm121a) {
+            0.65
+        } else {
+            0.5
+        };
         let tree_temp: f32 = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1928,7 +1934,13 @@ impl GlimmerDFlash2Cuda {
         let frame = [cur_pos as u32, anchor, cur_pos as u32, 0u32];
         self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
 
-        let default_tree_temp = if self.cfg.logit_scale < 0.5 { 2.0 } else { 0.65 };
+        let default_tree_temp = if self.cfg.logit_scale < 0.5 {
+            2.0
+        } else if matches!(kernels.sm, Sm::Sm121a) {
+            0.65
+        } else {
+            0.5
+        };
         let tree_temp: f32 = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
             .ok()
             .and_then(|v| v.parse().ok())

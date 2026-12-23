@@ -1047,6 +1047,32 @@ fn glimmer_eval_logits_batch_invariance_and_ephemeral_slot_preservation() -> Res
         .fold(0.0f32, f32::max);
     assert!(chat_diff < 1e-4, "warm chat logits after ephemeral decisions diff={chat_diff} >= 1e-4");
 
+    // (e) Partial `StashedChatGlobKv` safety: if `prime_prefix_with_policy(&short_ephemeral, true)` backs up
+    // only `[0..12)` (`copy_end = 12 < chat_pfx.len() = 32`) and an unstashed `eval_logits` then overwrites
+    // `[0..28)` (`write_end = 28 > copy_end`), `record_kv_written` must truncate `st.saved_tokens` so
+    // `restore_prefix_or_reset(&chat_follow)` never claims corrupted un-backed-up Global KV in `[12..28)`.
+    assert_eq!(eng.prime_prefix_with_policy(&chat_pfx, false)?, chat_pfx.len());
+    let short_ephemeral: Vec<u32> = (0..12u32).map(|i| 440 + i).collect();
+    assert_eq!(eng.prime_prefix_with_policy(&short_ephemeral, true)?, short_ephemeral.len());
+    let longer_divergent: Vec<u32> = (0..28u32).map(|i| 460 + i).collect();
+    let _ = eng.eval_logits(&longer_divergent)?;
+    let hit_after_overwrite = eng.restore_prefix_or_reset(&chat_follow)?;
+    assert_eq!(
+        hit_after_overwrite, 0,
+        "must not restore 32-tok chat slot when un-backed-up Global KV [12..28) was overwritten"
+    );
+    let (recomputed_chat_logits, hit3) = eng.eval_logits(&chat_follow)?;
+    assert_eq!(hit3, 0);
+    let recomputed_diff = recomputed_chat_logits
+        .iter()
+        .zip(&cold_chat_logits)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        recomputed_diff < 1e-4,
+        "chat logits after partial-stash overwrite must match cold baseline, diff={recomputed_diff}"
+    );
+
     Ok(())
 }
 
