@@ -114,6 +114,8 @@ fn asr_ops_cubin_is_embedded_for_both_sm86_and_sm120a() -> Result<()> {
         "asr_whisp_dec_cross_attn_d64_split",
         "asr_whisp_dec_cross_attn_d64_reduce",
         "asr_whisp_dec_bias_gelu_q8",
+        "diar_gather_ln_f32",
+        "diar_head_out_f32",
     ];
     assert!(!cuda::CUBIN_TABLES.is_empty());
     for &(arch, tbl) in cuda::CUBIN_TABLES {
