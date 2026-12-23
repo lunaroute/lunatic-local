@@ -89,6 +89,13 @@ fn main() -> anyhow::Result<()> {
         "median ({} runs): total={:.2} ms (RTFx={:.1}x) | mel={:.2} ms | enc={:.2} ms ({} frames) | dec={:.2} ms ({} toks, {:.1} tok/s)",
         runs, med.total_ms, med.rtfx(), med.mel_ms, med.enc_ms, med.enc_frames, med.dec_ms, med.n_tokens, med.dec_tok_s()
     );
+    let (mtp_acc, mtp_draft) = engine.last_mtp_stats();
+    if mtp_draft > 0 {
+        println!(
+            "mtp: accepted {mtp_acc}/{mtp_draft} ({:.1}%)",
+            100.0 * mtp_acc as f64 / mtp_draft as f64
+        );
+    }
     println!("transcript: {last_text}");
     Ok(())
 }

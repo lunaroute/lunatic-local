@@ -4,10 +4,12 @@
 //!   + thresholded speaker-ASR fusion + modality projector (`1280 -> 2688`), all F16 GPU weights.
 //! - **52-layer Hybrid `nemotron_h_moe` LLM:** reuses [`NemotronHGpu`] for the 23 Mamba-2 + 23
 //!   `ReLU^2` MoE (`128E top-6` + shared expert) + 6 NoPE GQA attention trunk, with audio embeddings
-//!   spliced into the prompt via `prefill_embeddings`.
+//!   spliced into the prompt via `prefill_embeddings` and inline MTP speculative decoding
+//!   (`greedy_decode_from_prefill`, exact trunk verification, compact Q4_0 draft head).
 //!
 //! The CPU calls the NeMo mel frontend (`Nemotron35MelFrontend`), builds the SALM prompt and runs
-//! greedy decode until EOS or `max_tokens`.
+//! greedy decode until EOS or `max_tokens`. `NEMOTRON_MTP=0` disables the inline MTP block;
+//! `NEMOTRON_MTP_DRAFT=1..3` and `NEMOTRON_MTP_VOCAB=N` tune speculative decoding.
 
 use crate::cohere_asr::{CohereTiming, WeightFmt};
 use crate::nemotron_h::NemotronHConfig;
@@ -757,12 +759,23 @@ impl NemotronTranscribeGpu {
             }
         };
         let mut nh_cfg = NemotronHConfig::from_gguf(&g_llm)?;
-        // The transcribe LLM's inline MTP layer is not used by this engine.
-        nh_cfg.has_inline_mtp = false;
-        nh_cfg.mtp_layer_idx = None;
-        let llm = NemotronHGpu::new(&g_llm, &nh_cfg, &sc, gpu, max_ctx as u32, None)?;
+        let mtp_disabled = std::env::var("NEMOTRON_MTP")
+            .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
+        if mtp_disabled {
+            nh_cfg.has_inline_mtp = false;
+            nh_cfg.mtp_layer_idx = None;
+        }
+        let mtp_vocab = if nh_cfg.has_inline_mtp {
+            let explicit = std::env::var("NEMOTRON_MTP_VOCAB").ok().and_then(|v| v.parse::<usize>().ok());
+            Some(explicit.unwrap_or(nh_cfg.vocab_size as usize))
+        } else {
+            None
+        };
+        let llm = NemotronHGpu::new_with_mtp_vocab(&g_llm, &nh_cfg, &sc, gpu, max_ctx as u32, None, mtp_vocab)?;
         eprintln!(
-            "NemotronTranscribeGpu loaded: PEE (32L ASR + 31L Diar + fusion) + 52L nemotron_h_moe in {:.0} ms",
+            "NemotronTranscribeGpu loaded: PEE (32L ASR + 31L Diar + fusion) + 52L nemotron_h_moe{} in {:.0} ms",
+            if llm.has_mtp() { " (+ inline MTP)" } else { "" },
             t0.elapsed().as_secs_f64() * 1e3
         );
         Ok(Self { pee_cfg, llm_cfg, max_ctx, mel, tok, llm, pee })
@@ -814,28 +827,27 @@ impl NemotronTranscribeGpu {
             self.llm.embed_token(t, &mut emb[row * e..(row + 1) * e]);
         }
         self.llm.reset_state(gpu)?;
-        let logits = self.llm.prefill_embeddings(gpu, &emb, 0, true)?.context("prefill missing logits")?;
+        let use_mtp = self.llm.has_mtp();
+        let mtp_kv_prefill = std::env::var("NEMOTRON_MTP_KV")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let mtp_next = (use_mtp && mtp_kv_prefill).then(|| &emb[e..]);
+        let logits = self
+            .llm
+            .prefill_embeddings(gpu, &emb, mtp_next, 0, true)?
+            .context("prefill missing logits")?;
         let prefill_ms = t_dec.elapsed().as_secs_f64() * 1e3;
         let t_gen = Instant::now();
         let eos = self.llm_cfg.eos_token_id;
-        let mut cur = crate::sample::argmax(&logits);
         let max_gen = max_tokens.min(self.max_ctx.saturating_sub(prompt_len + 4));
-        let mut out_ids = Vec::with_capacity(max_gen.min(256));
-        let mut pos = prompt_len as u32;
-        while cur != eos && out_ids.len() < max_gen {
-            out_ids.push(cur);
-            if out_ids.len() >= max_gen || pos >= self.max_ctx as u32 {
-                break;
-            }
-            cur = self.llm.step_argmax(gpu, cur, pos)?;
-            pos += 1;
-        }
+        let (out_ids, mtp_acc, mtp_draft) =
+            self.llm.greedy_decode_from_prefill(gpu, &logits, prompt_len, eos, max_gen, use_mtp)?;
         let gen_ms = t_gen.elapsed().as_secs_f64() * 1e3;
         let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
         if std::env::var("NT_DEBUG").ok().as_deref() == Some("1") {
             let gen_toks = out_ids.len().saturating_sub(1);
             eprintln!(
-                "NT_PROFILE: mel={mel_ms:.2}ms enc={enc_ms:.2}ms ({t_enc}f) | llm_prefill={prefill_ms:.2}ms ({prompt_len} tok, {:.0} t/s) | llm_decode={gen_ms:.2}ms ({gen_toks} tok, {:.1} tok/s)",
+                "NT_PROFILE: mel={mel_ms:.2}ms enc={enc_ms:.2}ms ({t_enc}f) | llm_prefill={prefill_ms:.2}ms ({prompt_len} tok, {:.0} t/s) | llm_decode={gen_ms:.2}ms ({gen_toks} tok, {:.1} tok/s) | mtp={mtp_acc}/{mtp_draft}",
                 prompt_len as f64 / (prefill_ms.max(1e-6) * 1e-3),
                 if gen_ms > 0.0 { gen_toks as f64 / (gen_ms * 1e-3) } else { 0.0 }
             );
@@ -855,5 +867,13 @@ impl NemotronTranscribeGpu {
                 ..Default::default()
             },
         ))
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.llm.has_mtp()
+    }
+
+    pub fn last_mtp_stats(&self) -> (usize, usize) {
+        self.llm.last_mtp_stats()
     }
 }
