@@ -30,6 +30,7 @@ use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 use crate::cohere_asr::WeightFmt;
 use crate::cohere_audio::{mel_frame_count, MelFrontend, N_MELS};
 use crate::nemotron3_diar::post::{finalize, DiarOptions, DiarResult, DiarTiming};
+pub use crate::nemotron3_diar::{EmbedInfo, StepOut, StepProfile};
 use crate::nemotron3_diar::{Nemotron3DiarConfig, SpeakerCache, N_SPK, SILENCE, SUBSAMPLE};
 use crate::safetensors::Safetensors;
 use crate::whisper_gpu::reorder_conv1d_k3;
@@ -47,26 +48,6 @@ const LN_EPS: f32 = 1e-5;
 const IM2COL_WG: u32 = 256;
 /// Steps of different lengths whose recorded command buffers are kept.
 const MAX_CMDS: usize = 8;
-
-pub struct EmbedInfo {
-    /// Log-mel rows of the reference feature extractor: `n_mel_valid + 1`.
-    pub n_mel: usize,
-    /// Log-mel rows of real audio, `samples / 160`.
-    pub n_mel_valid: usize,
-    /// Encoder frames, `ceil(n_mel / 8)`.
-    pub n_enc: usize,
-    /// Encoder frames of real audio (frame k with `8k < n_mel_valid`): `n_enc` or `n_enc - 1`.
-    pub n_enc_valid: usize,
-    pub mel_ms: f64,
-    pub embed_ms: f64,
-}
-
-/// Outputs over the whole step: `logits10` has `8L` rows (one per 10 ms sub-frame, row `8t + s`),
-/// `probs80` has `L` rows (mean sigmoid of each frame's 8 sub-frames, not masked).
-pub struct StepOut {
-    pub probs80: Vec<[f32; 8]>,
-    pub logits10: Vec<[f32; 8]>,
-}
 
 /// f16 matrix `[rows, k]` (PyTorch `[out, in]`).
 struct W16 {
@@ -722,18 +703,6 @@ impl Nemotron3DiarGpu {
         timing.total_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(finalize(probs, opts, timing))
     }
-}
-
-/// A step's time by op kind, from `Nemotron3DiarGpu::profile_step`.
-pub struct StepProfile {
-    /// Rows of the step.
-    pub l: usize,
-    /// Median time of one submit of the whole recorded step (no upload or readback).
-    pub step_ms: f64,
-    /// Median time of one submit holding a single one-workgroup dispatch, subtracted from each kind.
-    pub baseline_ms: f64,
-    /// `(op kind, ms per step)` in order of each kind's first dispatch in the step.
-    pub kinds: Vec<(String, f64)>,
 }
 
 #[derive(Clone)]

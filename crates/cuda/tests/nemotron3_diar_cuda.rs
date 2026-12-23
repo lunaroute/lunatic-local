@@ -8,7 +8,41 @@
 use anyhow::Result;
 use cuda::params::AsrOpArgs;
 use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
+use cuda::Nemotron3DiarCuda;
 use half::f16;
+use model::cohere_audio::{load_wav_16k_mono, mel_frame_count};
+use model::nemotron3_diar::parity::{frame_agreement, max_abs_diff};
+use model::nemotron3_diar::post::DiarOptions;
+use model::nemotron3_diar::refdata::RefDir;
+use std::path::{Path, PathBuf};
+
+const BOUND: f32 = 0.02;
+
+fn env_model_dir() -> Option<PathBuf> {
+    let Ok(m) = std::env::var("NEMOTRON_DIAR_DIR") else {
+        eprintln!("skip: NEMOTRON_DIAR_DIR must be set");
+        return None;
+    };
+    Some(PathBuf::from(m))
+}
+
+fn env_dirs() -> Option<(PathBuf, PathBuf)> {
+    let (Ok(m), Ok(r)) = (std::env::var("NEMOTRON_DIAR_DIR"), std::env::var("NEMOTRON_DIAR_REF")) else {
+        eprintln!("skip: NEMOTRON_DIAR_DIR and NEMOTRON_DIAR_REF must both be set");
+        return None;
+    };
+    Some((PathBuf::from(m), PathBuf::from(r)))
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn ref_probs(r: &RefDir, n: usize) -> Vec<[f32; 8]> {
+    let (p, shape) = r.f32("probs").unwrap();
+    assert_eq!(shape, vec![n + 1, 8], "reference probs shape");
+    p.chunks_exact(8).take(n).map(|c| c.try_into().unwrap()).collect()
+}
 
 fn maybe_gpu() -> Option<(Device, Context, Stream, Kernels)> {
     let require = matches!(std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref(), Some("1" | "true" | "TRUE"));
@@ -284,5 +318,154 @@ fn asr_whisp_enc_attn_d64_key_mask_matches_cpu() -> Result<()> {
         let max_err = got.iter().zip(&ref_o).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_err < 3e-3, "asr_whisp_enc_attn_d64 a3={a3} max_err={max_err}");
     }
+    Ok(())
+}
+
+#[test]
+fn teacher_forced_steps_match_reference() -> Result<()> {
+    let Some((dev, _, _, _)) = maybe_gpu() else { return Ok(()); };
+    let Some((model_dir, ref_root)) = env_dirs() else { return Ok(()); };
+    let mut eng = Nemotron3DiarCuda::load(&model_dir, Some(dev.ordinal()))?;
+    let cfg = eng.config().clone();
+    let window = cfg.chunk_len + cfg.right_ctx;
+    let mut failures = Vec::new();
+    for clip in ["memo10s", "lisp2m", "en2002b", "odd27_2s1"] {
+        let dir = Path::new(&ref_root).join(clip);
+        let r = RefDir::open(&dir)?;
+        let (pcm, _) = load_wav_16k_mono(&dir.join("audio.wav"))?;
+        let info = eng.embed(&pcm)?;
+        let n = pcm.len() / 160;
+        let n_enc = (n + 1).div_ceil(8);
+        assert_eq!((info.n_mel, info.n_mel_valid, info.n_enc), (n + 1, n, n_enc), "{clip}: embed frame counts");
+        let last_is_pad = 8 * (n_enc - 1) >= n;
+
+        let (mut worst, mut worst_step, mut worst_row) = (0f32, 0usize, 0usize);
+        let (mut worst80, mut worst80_at) = (0f32, (0usize, 0usize));
+        let n_steps = r.n_steps();
+        for i in 0..n_steps {
+            let p = format!("step{i:05}_");
+            let (cache, _) = r.i32(&format!("{p}cache_src"))?;
+            let (fifo, _) = r.i32(&format!("{p}fifo_src"))?;
+            let cs = r.scalar(&format!("{p}chunk_start"))? as usize;
+            let (ref_logits, lshape) = r.f32(&format!("{p}logits10"))?;
+            let (ref_p80, _) = r.f32(&format!("{p}probs80"))?;
+            let mut src: Vec<i32> = cache.iter().chain(&fifo).copied().collect();
+            src.extend((cs..(cs + window).min(n_enc)).map(|k| k as i32));
+            let l = src.len();
+            assert_eq!(l * 8, lshape[0], "{clip} step {i}: step length vs reference logits rows");
+            let n_valid = if last_is_pad && *src.last().unwrap() as usize == n_enc - 1 { l - 1 } else { l };
+
+            let out = eng.run_step(&src, n_valid)?;
+            assert_eq!((out.logits10.len(), out.probs80.len()), (8 * l, l), "{clip} step {i}: output rows");
+            for (row, got) in out.logits10.iter().enumerate() {
+                for s in 0..8 {
+                    let d = (sigmoid(got[s]) - sigmoid(ref_logits[row * 8 + s])).abs();
+                    if !(d <= worst) {
+                        (worst, worst_step, worst_row) = (if d.is_nan() { f32::INFINITY } else { d }, i, row);
+                    }
+                }
+            }
+            for (t, got) in out.probs80.iter().enumerate().take(n_valid) {
+                for s in 0..8 {
+                    let d = (got[s] - ref_p80[t * 8 + s]).abs();
+                    if !(d <= worst80) {
+                        (worst80, worst80_at) = (if d.is_nan() { f32::INFINITY } else { d }, (i, t));
+                    }
+                }
+            }
+        }
+        println!(
+            "{clip}: {n_steps} steps, n_enc {n_enc}, worst |dp| {worst:.4} at step {worst_step} row {worst_row}; \
+             probs80 {worst80:.4} at step {} frame {}",
+            worst80_at.0, worst80_at.1
+        );
+        if !(worst <= BOUND) {
+            failures.push(format!("{clip}: worst |dp| {worst} at step {worst_step} row {worst_row}"));
+        }
+        if !(worst80 <= BOUND) {
+            failures.push(format!("{clip}: probs80 |dp| {worst80} at step {} frame {}", worst80_at.0, worst80_at.1));
+        }
+    }
+    assert!(failures.is_empty(), "teacher-forced parity over {BOUND}: {failures:?}");
+    Ok(())
+}
+
+#[test]
+fn free_running_diarize_matches_reference() -> Result<()> {
+    let Some((dev, _, _, _)) = maybe_gpu() else { return Ok(()); };
+    let Some((model_dir, ref_root)) = env_dirs() else { return Ok(()); };
+    let mut eng = Nemotron3DiarCuda::load(&model_dir, Some(dev.ordinal()))?;
+    for clip in ["memo10s", "silence5s", "odd27_21s", "odd27_2s1"] {
+        let dir = Path::new(&ref_root).join(clip);
+        let r = RefDir::open(&dir)?;
+        let (pcm, _) = load_wav_16k_mono(&dir.join("audio.wav"))?;
+        let n = mel_frame_count(pcm.len());
+        let want = ref_probs(&r, n);
+        let got = eng.diarize(&pcm, &DiarOptions::default())?;
+        assert_eq!(got.probs.len(), n, "{clip}: probability rows");
+        let d = max_abs_diff(&want, &got.probs)?;
+        assert!(d <= BOUND, "{clip}: free-running max |dp| {d} > {BOUND}");
+    }
+    for clip in ["lisp2m", "en2002b"] {
+        let dir = Path::new(&ref_root).join(clip);
+        let r = RefDir::open(&dir)?;
+        let (pcm, _) = load_wav_16k_mono(&dir.join("audio.wav"))?;
+        let n = mel_frame_count(pcm.len());
+        let want = ref_probs(&r, n);
+        let got = eng.diarize(&pcm, &DiarOptions::default())?;
+        assert_eq!(got.probs.len(), n, "{clip}: probability rows");
+        assert_eq!(got.timing.n_steps, r.n_steps(), "{clip}: steps");
+        let (agree, map) = frame_agreement(&want, &got.probs, 0.5)?;
+        println!("{clip}: agreement {agree:.5} (map {map:?}), {:.0}x RT", got.timing.rtfx());
+        assert!(agree >= 0.98, "{clip}: frame agreement {agree} < 0.98");
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_and_short_audio_return_empty_result() -> Result<()> {
+    let Some((dev, _, _, _)) = maybe_gpu() else { return Ok(()); };
+    let Some(model_dir) = env_model_dir() else { return Ok(()); };
+    let mut eng = Nemotron3DiarCuda::load(&model_dir, Some(dev.ordinal()))?;
+    let opts = DiarOptions::default();
+    for len in [0usize, 1, 159] {
+        let res = eng.diarize(&vec![0.1f32; len], &opts)?;
+        assert!(res.probs.is_empty() && res.segments.is_empty(), "{len} samples");
+        assert_eq!((res.n_speakers, res.timing.n_steps), (0, 0), "{len} samples");
+    }
+    let res = eng.diarize(&vec![0.0f32; 80_000], &opts)?;
+    assert_eq!(res.probs.len(), mel_frame_count(80_000));
+    assert!(res.segments.is_empty() && res.n_speakers == 0);
+    Ok(())
+}
+
+#[test]
+fn run_step_without_embed_and_invalid_source_error() -> Result<()> {
+    let Some((dev, _, _, _)) = maybe_gpu() else { return Ok(()); };
+    let Some(model_dir) = env_model_dir() else { return Ok(()); };
+    let mut eng = Nemotron3DiarCuda::load(&model_dir, Some(dev.ordinal()))?;
+    let err = eng.run_step(&[-1, -1], 2).err().expect("run_step before embed must fail");
+    assert!(format!("{err:#}").contains("embed"), "{err:#}");
+    let info = eng.embed(&vec![0.0f32; 16_000])?;
+    assert_eq!((info.n_mel, info.n_enc, info.n_enc_valid), (101, 13, 13));
+    assert_eq!(eng.run_step(&[-1, 0, 12], 3)?.logits10.len(), 24);
+    assert!(eng.run_step(&[0, 13], 2).is_err());
+    Ok(())
+}
+
+#[test]
+fn reembed_longer_file_clears_graphs() -> Result<()> {
+    let Some((dev, _, _, _)) = maybe_gpu() else { return Ok(()); };
+    let Some(model_dir) = env_model_dir() else { return Ok(()); };
+    let mut eng = Nemotron3DiarCuda::load(&model_dir, Some(dev.ordinal()))?;
+    let opts = DiarOptions::default();
+    let short_pcm: Vec<f32> = (0..80_000).map(|i| 0.2 * (i as f32 * 0.05).sin()).collect();
+    let r1 = eng.diarize(&short_pcm, &opts)?;
+    assert_eq!(r1.probs.len(), mel_frame_count(short_pcm.len()));
+    // 60 s exceeds one chunk_len (340 frames = 27.2 s), forcing embeds buffer reallocation & graph invalidation.
+    let long_pcm: Vec<f32> = (0..960_000).map(|i| 0.2 * (i as f32 * 0.03).sin()).collect();
+    let r2 = eng.diarize(&long_pcm, &opts)?;
+    assert_eq!(r2.probs.len(), mel_frame_count(long_pcm.len()));
+    assert!(r2.probs.iter().flatten().all(|p| p.is_finite()));
     Ok(())
 }

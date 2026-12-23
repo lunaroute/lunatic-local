@@ -21,6 +21,38 @@ pub const N_SPK: usize = 8;
 pub const SUBSAMPLE: usize = 8;
 pub const FRAME_S: f64 = 0.01;
 
+pub struct EmbedInfo {
+    /// Log-mel rows of the reference feature extractor: `n_mel_valid + 1`.
+    pub n_mel: usize,
+    /// Log-mel rows of real audio, `samples / 160`.
+    pub n_mel_valid: usize,
+    /// Encoder frames, `ceil(n_mel / 8)`.
+    pub n_enc: usize,
+    /// Encoder frames of real audio (frame k with `8k < n_mel_valid`): `n_enc` or `n_enc - 1`.
+    pub n_enc_valid: usize,
+    pub mel_ms: f64,
+    pub embed_ms: f64,
+}
+
+/// Outputs over the whole step: `logits10` has `8L` rows (one per 10 ms sub-frame, row `8t + s`),
+/// `probs80` has `L` rows (mean sigmoid of each frame's 8 sub-frames, not masked).
+pub struct StepOut {
+    pub probs80: Vec<[f32; 8]>,
+    pub logits10: Vec<[f32; 8]>,
+}
+
+/// A step's time by op kind, from `profile_step`.
+pub struct StepProfile {
+    /// Rows of the step.
+    pub l: usize,
+    /// Median time of one submit of the whole recorded step (no upload or readback).
+    pub step_ms: f64,
+    /// Median time of one submit holding a single one-workgroup dispatch, subtracted from each kind.
+    pub baseline_ms: f64,
+    /// `(op kind, ms per step)` in order of each kind's first dispatch in the step.
+    pub kinds: Vec<(String, f64)>,
+}
+
 /// Offline-mode settings: chunk/right-context/FIFO/update period come from the top level of
 /// `config.json`; the speaker-cache policy comes from `streaming_config`.
 #[derive(Debug, Clone, PartialEq)]
