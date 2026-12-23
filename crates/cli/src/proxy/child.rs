@@ -222,7 +222,7 @@ mod tests {
             "models:\n  {id}:\n    path: ./{model}\ngroups:\n  g:\n    models: [{id}]\n"
         );
         let cfg = Config::parse(&yaml, dir.path()).unwrap();
-        let host = DiarHost { metal: true, caps: Vec::new(), env: None };
+        let host = DiarHost { metal: true, cuda: false, caps: Vec::new(), env: None };
         let reg = Registry::inspect_with_devices(cfg, host).unwrap();
         let entry = reg.entries[id].clone();
         (dir, entry)

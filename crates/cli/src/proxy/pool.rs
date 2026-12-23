@@ -967,7 +967,7 @@ groups:
         let (models, _) = fixtures::demo();
         let mut cfg = Config::parse(yaml, models.path()).unwrap();
         cfg.wait = Duration::from_secs(wait_s);
-        let host = DiarHost { metal: true, caps: Vec::new(), env: None };
+        let host = DiarHost { metal: true, cuda: false, caps: Vec::new(), env: None };
         let reg = Registry::inspect_with_devices(cfg, host).unwrap();
         let control = tempfile::tempdir().unwrap();
         for entry in reg.entries.values() {

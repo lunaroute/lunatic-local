@@ -51,7 +51,12 @@ const SWITCH_FLAGS: &[&str] = &[
 ];
 
 /// Options with relative paths resolved from the YAML directory.
-const PATH_FLAGS: &[&str] = &["--draft", "--ple", "--mmproj", "--moe-profile"];
+pub(crate) const PATH_FLAGS: &[&str] = &["--draft", "--ple", "--mmproj", "--moe-profile"];
+
+/// `serve` treats these `--moe-profile` values as disabled instead of a path.
+pub(crate) fn moe_profile_disabled(value: &str) -> bool {
+    matches!(value.trim(), "0" | "off" | "false" | "none")
+}
 
 /// Options the proxy owns; a model cannot override them.
 const PROXY_OWNED_FLAGS: &[&str] = &["--host", "--port", "--served-model-name", "--ctx", "--diarizer"];
@@ -306,7 +311,7 @@ pub fn normalize_args(args: &mut [String], base: &Path) -> Result<()> {
                 !value.starts_with('-'),
                 "args: '{flag}' requires a value, got flag-like '{value}'"
             );
-            if PATH_FLAGS.contains(&flag.as_str()) {
+            if PATH_FLAGS.contains(&flag.as_str()) && !(flag == "--moe-profile" && moe_profile_disabled(value)) {
                 args[i + 1] = base.join(&*value).to_string_lossy().into_owned();
             }
             i += 2;
@@ -496,6 +501,30 @@ mod tests {
                 "--cpu",
             ]
         );
+    }
+
+    #[test]
+    fn moe_profile_sentinels_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        for value in ["0", "off", "false", "none", " off "] {
+            let yaml = format!(
+                "models:\n  a:\n    path: a.gguf\n    args: [\"--moe-profile\", \"{value}\"]\ngroups:\n  g:\n    models: [a]\n"
+            );
+            let cfg = Config::parse(&yaml, base).unwrap();
+            assert_eq!(cfg.models["a"].args, ["--moe-profile", value], "sentinel {value:?}");
+        }
+        for value in ["out.prof", "./off", "/abs/off"] {
+            let yaml = format!(
+                "models:\n  a:\n    path: a.gguf\n    args: [\"--moe-profile\", \"{value}\"]\ngroups:\n  g:\n    models: [a]\n"
+            );
+            let cfg = Config::parse(&yaml, base).unwrap();
+            assert_eq!(
+                cfg.models["a"].args,
+                ["--moe-profile", base.join(value).to_str().unwrap()],
+                "path {value:?}"
+            );
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use crate::asr::{AsrDeviceArg, parse_device_arg};
 use crate::asr_http::format_asr_model_entry;
-use crate::proxy::config::{Config, Model};
+use crate::proxy::config::{Config, Model, PATH_FLAGS, moe_profile_disabled};
 use crate::tts_http::format_tts_model_entry;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PATH_FLAGS: &[&str] = &["--draft", "--ple", "--mmproj", "--moe-profile"];
 const DEFAULT_TEXT_CTX_GGUF: u32 = 2048;
 const DEFAULT_TEXT_CTX_DIR: u32 = 32768;
 
@@ -50,6 +49,7 @@ pub enum DiarDevice {
 #[derive(Debug, Clone, Default)]
 pub(super) struct DiarHost {
     pub(super) metal: bool,
+    pub(super) cuda: bool,
     pub(super) caps: Vec<Option<(i32, i32)>>,
     pub(super) env: Option<String>,
 }
@@ -88,7 +88,12 @@ impl DiarHost {
     fn detect() -> Self {
         let metal = cfg!(all(feature = "vulkan", target_os = "macos"))
             && lunatic_asr::devices().iter().any(|d| d.backend == lunatic_asr::BackendKind::Metal);
-        Self { metal, caps: cuda_capabilities(), env: std::env::var("LUNATIC_CUDA_DEVICE").ok() }
+        Self {
+            metal,
+            cuda: cfg!(feature = "cuda"),
+            caps: cuda_capabilities(),
+            env: std::env::var("LUNATIC_CUDA_DEVICE").ok(),
+        }
     }
 }
 
@@ -111,6 +116,7 @@ pub(super) fn diar_device(
     env: Option<&str>,
     caps: &[Option<(i32, i32)>],
     metal: bool,
+    cuda: bool,
 ) -> DiarDevice {
     if device == AsrDeviceArg::Cpu {
         return DiarDevice::Unsupported;
@@ -121,6 +127,9 @@ pub(super) fn diar_device(
             AsrDeviceArg::Gpu(_) => DiarDevice::Unvalidated,
             AsrDeviceArg::Cpu => unreachable!(),
         };
+    }
+    if !cuda {
+        return DiarDevice::Unsupported;
     }
     let cc = match device {
         AsrDeviceArg::Auto => match select_cuda_ordinal(caps, env) {
@@ -357,7 +366,7 @@ fn diar_state(
     }
     let device = parse_device_arg(arg_value(&model.args, "--device"))
         .with_context(|| format!("models.{id}.args: invalid --device for ASR diarization"))?;
-    Ok(match diar_device(device, host.env.as_deref(), &host.caps, host.metal) {
+    Ok(match diar_device(device, host.env.as_deref(), &host.caps, host.metal, host.cuda) {
         DiarDevice::Eligible => (true, None),
         DiarDevice::Unsupported => (false, Some("unsupported_backend")),
         DiarDevice::Unvalidated => (false, Some("unvalidated_device")),
@@ -547,6 +556,9 @@ fn build_argv(id: &str, model: &Model, ctx: Option<u32>) -> Result<Vec<String>> 
             .get(i + 1)
             .with_context(|| format!("{field}.args: {flag} requires a value"))?
             .clone();
+        if flag == "--moe-profile" && moe_profile_disabled(&raw) {
+            continue;
+        }
         let resolved = lexical_absolute(Path::new(&raw), &format!("{field}.args"))?;
         if flag != "--moe-profile" {
             ensure!(
@@ -668,7 +680,7 @@ mod tests {
     use serde_json::json;
 
     fn host(metal: bool, caps: &[Option<(i32, i32)>], env: Option<&str>) -> DiarHost {
-        DiarHost { metal, caps: caps.to_vec(), env: env.map(str::to_string) }
+        DiarHost { metal, cuda: !metal, caps: caps.to_vec(), env: env.map(str::to_string) }
     }
 
     fn inspect_yaml(dir: &std::path::Path, yaml: &str, host: DiarHost) -> anyhow::Result<Registry> {
@@ -757,6 +769,14 @@ groups:
         let err = inspect_yaml(dir.path(), yaml, host(false, &[], None)).unwrap_err().to_string();
         assert!(err.contains("--draft") && err.contains("does not exist"), "{err}");
 
+        for (flag, opt_out) in [("--draft", "--no-draft"), ("--mmproj", "--no-mmproj")] {
+            let yaml = format!(
+                "models:\n  q: {{path: ./models/flint-Q4_K_M.gguf, args: [\"{flag}\", \"missing.gguf\", \"{opt_out}\"]}}\ngroups:\n  g: {{models: [q]}}\n"
+            );
+            let err = inspect_yaml(dir.path(), &yaml, host(false, &[], None)).unwrap_err().to_string();
+            assert!(err.contains(flag) && err.contains("does not exist"), "{err}");
+        }
+
         let yaml = r#"
 host: 0.0.0.0
 models:
@@ -800,24 +820,50 @@ groups:
     }
 
     #[test]
+    fn moe_profile_sentinels() {
+        let (dir, _) = fixtures::demo();
+        for value in ["0", "off", "false", "none", " off "] {
+            let yaml = format!(
+                "models:\n  q: {{path: ./models/flint-Q4_K_M.gguf, args: [\"--moe-profile\", \"{value}\"]}}\ngroups:\n  g: {{models: [q]}}\n"
+            );
+            let reg = inspect_yaml(dir.path(), &yaml, host(false, &[], None)).unwrap();
+            let argv = &reg.entries["q"].argv;
+            let i = argv.iter().position(|a| a == "--moe-profile").unwrap();
+            assert_eq!(argv[i + 1], value, "sentinel {value:?}");
+        }
+        for (value, expected) in [("out.prof", dir.path().join("out.prof")), ("./off", dir.path().join("off"))] {
+            let yaml = format!(
+                "models:\n  q: {{path: ./models/flint-Q4_K_M.gguf, args: [\"--moe-profile\", \"{value}\"]}}\ngroups:\n  g: {{models: [q]}}\n"
+            );
+            let reg = inspect_yaml(dir.path(), &yaml, host(false, &[], None)).unwrap();
+            let argv = &reg.entries["q"].argv;
+            let i = argv.iter().position(|a| a == "--moe-profile").unwrap();
+            assert_eq!(argv[i + 1], expected.to_string_lossy(), "path {value:?}");
+            assert!(!expected.exists());
+        }
+    }
+
+    #[test]
     fn selected_device() {
         let caps = [Some((12, 0)), Some((8, 6))];
-        assert_eq!(diar_device(AsrDeviceArg::Gpu(1), Some("0"), &caps, false), DiarDevice::Unvalidated);
-        assert_eq!(diar_device(AsrDeviceArg::Auto, Some("1"), &caps, false), DiarDevice::Unvalidated);
-        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), Some("1"), &caps, false), DiarDevice::Eligible);
-        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &caps, false), DiarDevice::Eligible);
-        assert_eq!(diar_device(AsrDeviceArg::Auto, Some("0"), &caps, false), DiarDevice::Eligible);
-        assert_eq!(diar_device(AsrDeviceArg::Gpu(2), None, &caps, false), DiarDevice::Unvalidated);
-        assert_eq!(diar_device(AsrDeviceArg::Cpu, Some("0"), &caps, true), DiarDevice::Unsupported);
-        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[], true), DiarDevice::Eligible);
-        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[], true), DiarDevice::Eligible);
-        assert_eq!(diar_device(AsrDeviceArg::Gpu(1), None, &[], true), DiarDevice::Unvalidated);
-        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[Some((12, 1))], false), DiarDevice::Unvalidated);
-        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[Some((8, 6))], false), DiarDevice::Unvalidated);
-        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[None, Some((12, 0))], false), DiarDevice::Eligible);
-        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[None], false), DiarDevice::Unsupported);
-        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[], false), DiarDevice::Unsupported);
-        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[], false), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(1), Some("0"), &caps, false, true), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, Some("1"), &caps, false, true), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), Some("1"), &caps, false, true), DiarDevice::Eligible);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &caps, false, true), DiarDevice::Eligible);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, Some("0"), &caps, false, true), DiarDevice::Eligible);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(2), None, &caps, false, true), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Cpu, Some("0"), &caps, true, false), DiarDevice::Unsupported);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[], true, false), DiarDevice::Eligible);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[], true, false), DiarDevice::Eligible);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(1), None, &[], true, false), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[Some((12, 1))], false, true), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[Some((8, 6))], false, true), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[None, Some((12, 0))], false, true), DiarDevice::Eligible);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[None], false, true), DiarDevice::Unsupported);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[], false, true), DiarDevice::Unsupported);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[], false, true), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[], false, false), DiarDevice::Unsupported);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[], false, false), DiarDevice::Unsupported);
     }
 
     #[test]
@@ -918,6 +964,20 @@ groups:
             "estimated_word_timestamps"
         );
         assert!(reg.warnings.is_empty());
+
+        // Explicit CUDA ordinal on a build without CUDA reports unsupported_backend.
+        let yaml = r#"
+models:
+  cohere: {path: ./models/cohere-transcribe-2.0-nano, args: ["--device", "0"]}
+groups:
+  audio:
+    models: [cohere]
+    diarizer: {path: ./models/Nemotron-3-Diarization}
+"#;
+        let non_cuda = DiarHost { metal: false, cuda: false, caps: Vec::new(), env: None };
+        let reg = inspect_yaml(base, yaml, non_cuda).unwrap();
+        assert_eq!(reg.entries["cohere"].cold["capabilities"]["audio_diarization"]["reason"], "unsupported_backend");
+        assert!(!reg.entries["cohere"].argv.iter().any(|a| a == "--diarizer"));
 
         // CPU device mode is unsupported even on an eligible host.
         let yaml = r#"

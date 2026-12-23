@@ -42,7 +42,7 @@ fn usage() -> ! {
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
   lunatic-local quickstart
-  lunatic-local proxy <config.yaml> --check | lunatic-local proxy --example-config
+  lunatic-local proxy <config.yaml> | lunatic-local proxy <config.yaml> --check | lunatic-local proxy --example-config
 
 Run 'lunatic-local --help' or 'lunatic-local <command> --help' for full options and examples."
     );
@@ -555,7 +555,6 @@ fn main() -> Result<()> {
             bail!("`bench` matvec sweep is Vulkan-only; use `perf_inkling --model <ckpt_dir>` for CUDA benchmarks");
         }
         Some("serve") => {
-            serve::http::watch_proxy_parent()?;
             let model_str = positional.get(1).context("model path required")?;
             let model_path = Path::new(model_str);
             let host_str = flag_str("--host").unwrap_or_else(|| "127.0.0.1".to_string());
@@ -583,6 +582,7 @@ fn main() -> Result<()> {
                         lunatic_local::asr::AsrDeviceArg::Gpu(n) => Some(n),
                         _ => None,
                     };
+                    serve::http::watch_proxy_parent()?;
                     let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
                     let name = served_model_name.unwrap_or(info.name);
                     let diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
@@ -600,6 +600,7 @@ fn main() -> Result<()> {
                     let dev_raw = flag_str("--device");
                     let use_cpu = args.iter().any(|a| a == "--cpu")
                         || dev_raw.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("cpu"));
+                    serve::http::watch_proxy_parent()?;
                     let engine = if use_cpu {
                         lunatic_tts::TtsEngine::load_cpu(model_path)?
                     } else {
@@ -639,6 +640,7 @@ fn main() -> Result<()> {
             let no_mmproj = args.iter().any(|a| a == "--no-mmproj");
             let n_draft_opt = flag_opt("--n-draft").map(|v| v as usize);
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
+            serve::http::watch_proxy_parent()?;
             let mut engine = {
                 if !model_path.is_dir() {
                     let g = gguf::Gguf::open(model_path)?;

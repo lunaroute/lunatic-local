@@ -603,7 +603,7 @@ lunatic-local proxy models.yaml                    # serve
 | `host` | `127.0.0.1` | Bind IP. Off-loopback binding logs a warning; there is no authentication layer. |
 | `port` | `8080` | Public port `1..=65535`. |
 | `default_model` | none | Existing model ID used for omitted/`default` selectors. |
-| `wait_timeout_s` | `300` | Positive integer. Caps each request's pre-dispatch wait (queueing/draining/loading) and each group launch; expiry returns `504`. Never interrupts a live response. |
+| `wait_timeout_s` | `300` | Positive integer. Caps each request's pre-dispatch wait (queueing/draining/loading) and each group launch; request wait expiry returns `504` and a group launch timeout returns `503`. Never interrupts a live response. |
 | `models` | required | Nonempty mapping ID -> model settings. |
 | `groups` | required | Nonempty mapping name -> group settings. |
 
@@ -611,7 +611,7 @@ lunatic-local proxy models.yaml                    # serve
 - **Group fields:** `models` (required nonempty ordered list); `startup` (`lazy` default or `eager`); `exclusive_pool` (optional nonblank pool label, unrelated to device names); `diarizer` (optional `path` to a valid Nemotron-3-Diarization checkpoint and optional `attach_to` list).
 - Keys are unique, nonblank and case-sensitive. Model IDs appear in argv, URLs and headers: one or more `/`-separated segments matching `[A-Za-z0-9][A-Za-z0-9._:+-]*` (e.g. `team/qwen4:fast`); `default` is reserved. Group/pool names are arbitrary internal labels.
 - Every model ID belongs to exactly one group; at most one eager group may use an `exclusive_pool`.
-- Paths (including relative paths in child `args` for `--draft`, `--ple`, `--mmproj`, `--moe-profile`) resolve from the YAML directory, not the caller's cwd; no shell or variable expansion.
+- Paths (including relative paths in child `args` for `--draft`, `--ple`, `--mmproj`, `--moe-profile`) resolve from the YAML directory, not the caller's cwd; no shell or variable expansion. Explicitly configured `--draft`, `--ple` and `--mmproj` paths must exist even alongside `--no-draft` or `--no-mmproj`, so omit disabled input paths. `--moe-profile` values `0`, `off`, `false` or `none` pass through unchanged as `serve`'s disable sentinel instead of paths.
 - `args` accepts known `serve` options and their arity only. Reject extra positionals, duplicates, missing values, `--help`/`--version`, other modes and overrides of `--host`, `--port`, `--served-model-name`, `--ctx` or `--diarizer`. Backend weight/runtime checks stay in `serve`.
 - Unknown fields, duplicate keys, multiple YAML documents and broken references are errors; diagnostics name the field and offending ID.
 
@@ -638,7 +638,7 @@ lunatic-local proxy models.yaml                    # serve
 
 ### Limits, relay, failures and shutdown
 
-- Admission limits: `64` concurrent POST requests and `512 MiB` of concurrently reserved upload bytes (reserves `Content-Length`, or the endpoint cap for chunked bodies); exhausted capacity returns `503`. Body caps: `32 MiB` text/decisions, `256 MiB` ASR transcriptions/translations, `16 MiB` TTS; oversize -> `413`. `wait_timeout_s` applies only before dispatch (`504` on expiry); no proxy generation timeout runs after dispatch.
+- Admission limits: `64` concurrent POST requests and `512 MiB` of concurrently reserved upload bytes (reserves `Content-Length`, or the endpoint cap for chunked bodies); exhausted capacity returns `503`. Body caps: `32 MiB` text/decisions, `256 MiB` ASR transcriptions/translations, `16 MiB` TTS; oversize -> `413`. `wait_timeout_s` applies only before dispatch (`504` on request wait expiry, `503` on group launch timeout); no proxy generation timeout runs after dispatch.
 - Relay preserves original body bytes, path and query with a recomputed `Content-Length`. Forwarded headers: `Content-Type` (including boundaries), `X-Session-Id`, `X-Lunatic-Session`, `Typesafe-Danger-Zone-Images`. Connection-specific headers, caller credentials and `Host` are stripped. Status, end-to-end headers (including prefix-cache metrics) and body stream with backpressure for SSE/PCM; inference is never replayed. Broken upstream before headers -> `502`; a broken stream after headers stays an error. Clean HTTP EOF stays clean (no SSE terminator synthesized).
 - Client half-close is not supported: a peer FIN cancels the connection even before response headers; do not half-close the write side before reading a response.
 - A crashed child makes its group unavailable: drain live responses then clean up siblings. If a text worker fails while its HTTP listener stays up, an upstream `503` or unexpected transport failure checks the same child's `/health` with a short timeout, forwards the original result, and handles failed health as a crash after draining. Stale checks from an old child are ignored; ordinary application errors cause no background polling or restarts.
