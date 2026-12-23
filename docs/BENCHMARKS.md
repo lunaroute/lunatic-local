@@ -284,7 +284,7 @@ This measures warmed, single-request end-to-end tokens/s including prefill and H
 
 ### Nemotron-3-Diarization (speaker diarisation) on Apple Silicon Metal
 
-`nvidia/Nemotron-3-Diarization` labels who spoke when, up to 8 speakers, over whole recordings of any length (offline mode: 340-frame chunks, 40 frames of look-ahead, 264-frame speaker cache). It does not transcribe. `lunatic-local diarize` writes RTTM or JSON, and `transcribe --diarizer` / `serve --diarizer` attach its speakers to Cohere Transcribe 2.0 or Nemotron 3.5 ASR words. For Linux Intel Vulkan, see the [Arc B390 measurements](#nemotron-3-diarization-on-arc-b390). Recipe and commands: [recipes/nemotron-3-diarization](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md).
+`nvidia/Nemotron-3-Diarization` labels who spoke when, up to 8 speakers, over whole recordings of any length (offline mode: 340-frame chunks, 40 frames of look-ahead, 264-frame speaker cache). It does not transcribe. `lunatic-local diarize` writes RTTM or JSON, and `transcribe --diarizer` / `serve --diarizer` attach its speakers to Cohere Transcribe 2.0 or Nemotron 3.5 ASR words. Runs on Apple Silicon Metal ([Apple Silicon recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md)), [Intel Arc Vulkan](#nemotron-3-diarization-on-arc-b390) and NVIDIA Blackwell CUDA ([Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)).
 
 All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,719,476,736 B) with `lunatic-local` built `--release --features metal`. Each states the commit it was measured on, named as it is on this branch (based on lunatic-local `c30cd85`); `2916c7d` is the diariser as submitted. The `2916c7d` speed row and the timings, memory, DER and parity that follow it were measured on `2916c7d` on `c30cd85`, in one session with nothing else on the GPU. The other speed rows and the step profile were measured during tuning, on earlier lunatic-local bases.
 
@@ -324,6 +324,22 @@ Weights are 189.7 MiB resident on the GPU (207.6 MiB with step scratch), plus 2 
 - Word speaker labels from `transcribe --diarizer` (Cohere Transcribe 2.0 Full), compared with AssemblyAI's labels on three long recordings at `21737e1`: Lisp 99.77 %, Agentics 98.91 %, Distributed Databases 99.18 % (AssemblyAI speakers B and C treated as one). The Transformers reference gives 99.79 %, 98.89 % and 99.19 %. Every 10-minute window was at least 98.59 %.
 - Single speaker: a 31 s memo and a 62.5 min talk each give exactly one speaker.
 - Long audio at `513e615`: 598,342 probability rows for 95,734,784 samples (samples / 160), 2 speakers, 1841 segments.
+
+### Nemotron-3-Diarization (speaker diarisation) on NVIDIA Blackwell CUDA (`sm_120a`)
+
+Measured on Ubuntu 24.04 (`--release --no-default-features --features cuda`, `CUDA_SM=sm_120a`, commit `d5fe6de`) across **RTX PRO 6000 Workstation Edition** (96 GB, 188 SMs, 600 W), **RTX 5090** (32 GB, 170 SMs, 500 W), and **RTX 5060 Ti** (16 GB, 36 SMs, 150 W). Uses zero-`cuBLAS` Tensor-Core HMMA GEMMs (`asr_gemm_hmma_f16`), FlashAttention-2 with optional last-frame key masking, `im2col` + HMMA sub-pixel upsampling, per-shape CUDA Graph capture, and overlapped per-chunk host log-mel extraction. Full recipe and per-meeting breakdown: [recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md).
+
+**Speed & memory** (`perf_diar --runs 5 --warmup 1 --profile`, median on a 99.67-min / 5,980 s concatenated AMI recording, 220 steps, 8 speakers; compared against PyTorch 2.16.0 + Transformers 5.27.1 CUDA f16 median of 3 runs on the same GPU):
+
+| GPU (Host CPU) | `profile_step(684)` | 99.7 min GPU `steps` | 99.7 min CPU `mel` | **99.7 min total (`RTFx`)** | PyTorch CUDA f16 (`RTFx`) | VRAM / Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| **RTX PRO 6000 WS** (EPYC 7T83) | **2.124 ms** | **509.8 ms** (`11,730×`) | 1,346.0 ms | **1.488 s (`4,020×`)** | 9.24 s (`647×`, 5,836 MB RSS) | 0.270 GiB / 807 MB |
+| **RTX 5090** (Ryzen 7 7800X3D) | **2.537 ms** | **572.0 ms** (`10,455×`) | 802.6 ms | **0.860 s (`6,950×`)** | 5.44 s (`1,100×`, 5,721 MB RSS) | 0.270 GiB / 807 MB |
+| **RTX 5060 Ti** (Intel i5-14400F) | **6.183 ms** | **1,378.5 ms** (`4,338×`) | 998.9 ms | **1.456 s (`4,109×`)** | 8.91 s (`672×`, 5,812 MB RSS) | 0.270 GiB / 892 MB |
+
+- Replacing the scalar upsampler (`nt_pee_diar_upsample_relu`, `1.151 ms` / 15.6 % of a 684-frame step on RTX 5060 Ti) with `im2col` + Tensor-Core HMMA (`0.048 ms`) reduced `profile_step(684)` from `7.395 ms` to `6.183 ms` (`-16.4 %`) and 99.7-min runtime on RTX 5060 Ti from `1.739 s` (`3,438× RT`) to `1.456 s` (`4,109× RT`).
+- On RTX 5090 and RTX PRO 6000 WS, GPU step compute reaches **10,455×–11,730× real time** and host CPU mel extraction sets end-to-end wall time (`6.1×–6.3×` faster than PyTorch CUDA f16 at `6.5×–7.2×` lower peak RSS).
+- **Accuracy & parity (identical across all 3 GPUs):** AMI 6-meeting pooled DER **8.45 %** (collar 0, overlap scored; PyTorch CUDA f16 **8.47 %**, Transformers CPU f32 **8.46 %**); teacher-forced worst `|dp|` **0.0162** on `EN2002b` (66 steps, bound `0.02`); free-running frame agreement **0.99734** on `EN2002b` and **1.00000** on the 2-min clip (bound `0.98`); `asr_cuda_parity` (7/7), `nemotron3_diar_cuda` (8/8), `diar_live` (2/2), `diar_cli` (2/2), and `diar_server` (1/1) all pass.
 
 ---
 

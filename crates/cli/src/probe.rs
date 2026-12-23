@@ -1369,16 +1369,32 @@ mod tests {
     }
 
     #[test]
-    fn diariser_is_runnable_on_apple_silicon_and_intel_xmx() {
+    fn diariser_is_runnable_on_apple_intel_and_blackwell() {
         let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
         let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
         assert!(row.status.runnable());
         let text = render_probe(&mock_mac(16.0, 11.5), &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
         assert!(text.contains("Nemotron-3-Diarization"));
-        let marked = |name: &str| text.lines().any(|l| l.contains(name) && l.contains("diariser only"));
-        assert!(marked("Nemotron-3-Diarization"), "diariser row must say it only diarises:\n{text}");
-        assert!(!marked("Cohere Transcribe 2.0"), "a transcribing row must not carry the marker");
+        let marked = |t: &str, name: &str| t.lines().any(|l| l.contains(name) && l.contains("diariser only"));
+        assert!(marked(&text, "Nemotron-3-Diarization"), "diariser row must say it only diarises:\n{text}");
+        assert!(!marked(&text, "Cohere Transcribe 2.0"), "a transcribing row must not carry the marker");
         assert!(text.contains("Cohere Transcribe 2.0"));
+
+        for (name, vram) in [
+            ("NVIDIA RTX PRO 6000 Blackwell", 96.0),
+            ("NVIDIA GeForce RTX 5090", 32.0),
+            ("NVIDIA GeForce RTX 5060 Ti", 16.0),
+        ] {
+            let bw = mock_cuda_pair(name, vram, (12, 0), "nvidia-blackwell", 1);
+            let rows = evaluate_fit(&bw, &ProbeOptions::default());
+            let row = rows
+                .iter()
+                .find(|e| e.model.id == "nemotron-3-diarization")
+                .unwrap_or_else(|| panic!("diariser must be listed on {name}"));
+            assert!(row.status.runnable(), "{name}");
+            let bw_text = render_probe(&bw, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
+            assert!(marked(&bw_text, "Nemotron-3-Diarization"), "{name}:\n{bw_text}");
+        }
 
         let mut host = mock_mac(32.0, 23.0);
         host.matched_target_id = Some("intel-arc");
@@ -1391,8 +1407,8 @@ mod tests {
         host.gpus[0].vendor = GpuVendor::Amd;
         let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
         assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"));
-        for target in ["nvidia-ampere", "nvidia-blackwell"] {
-            let cuda = mock_cuda_pair("CUDA", 24.0, (8, 6), target, 1);
+        for (target, cc) in [("nvidia-ampere", (8, 6)), ("nvidia-dgx-spark", (12, 1))] {
+            let cuda = mock_cuda_pair("CUDA", 24.0, cc, target, 1);
             let rows = evaluate_fit(&cuda, &ProbeOptions { show_all: true, ..Default::default() });
             assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"), "{target}");
         }

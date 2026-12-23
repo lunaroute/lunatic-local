@@ -50,9 +50,11 @@ Run 'lunatic-local --help' or 'lunatic-local <command> --help' for full options 
 /// Exit 2 with the reason when `--diarizer <diar_dir>` cannot label words from the ASR model `info`
 /// (`None`: `asr_dir` is not an ASR checkpoint). Runs before anything is loaded.
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
-fn check_diarizer(asr_dir: &Path, info: Option<&lunatic_asr::ModelInfo>, diar_dir: &Path) {
-    let refusal = if !cfg!(feature = "vulkan") {
-        Some("diarisation needs Apple Silicon Metal or Intel Arc Vulkan".to_string())
+fn check_diarizer(asr_dir: &Path, info: Option<&lunatic_asr::ModelInfo>, diar_dir: &Path, device: Option<&str>) {
+    let refusal = if !cfg!(any(feature = "cuda", feature = "vulkan")) {
+        Some("diarisation needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA".to_string())
+    } else if device.is_some_and(|d| d.trim().eq_ignore_ascii_case("cpu")) {
+        Some("--diarizer needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA (not --device cpu)".to_string())
     } else if let Some(info) = info {
         lunatic_asr::diarization_support(info).err().or_else(|| {
             (!lunatic_asr::is_diarizer_dir(diar_dir))
@@ -482,17 +484,21 @@ fn main() -> Result<()> {
             #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
             {
                 let quant_opt = flag_str("--quant");
+                let device = flag_str("--device");
                 let info = lunatic_asr::inspect_model(model_path)?;
                 if let Some(d) = &diarizer_dir {
-                    check_diarizer(model_path, info.as_ref(), Path::new(d));
+                    check_diarizer(model_path, info.as_ref(), Path::new(d), device.as_deref());
                 }
                 if let Some(info) = info {
-                    let device = flag_str("--device");
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
+                    let diar_device = match lunatic_local::asr::parse_device_arg(device.as_deref())? {
+                        lunatic_local::asr::AsrDeviceArg::Gpu(n) => Some(n),
+                        _ => None,
+                    };
                     let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
                     let name = served_model_name.unwrap_or(info.name);
-                    let diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new))?;
+                    let diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
                     return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, diar, mode, max_tokens);
                 }
             }
@@ -617,7 +623,7 @@ fn main() -> Result<()> {
             let diarizer_dir = flag_str("--diarizer");
             let response_format = flag_str("--response-format");
             if let Some(d) = &diarizer_dir {
-                check_diarizer(model_dir, lunatic_asr::inspect_model(model_dir)?.as_ref(), Path::new(d));
+                check_diarizer(model_dir, lunatic_asr::inspect_model(model_dir)?.as_ref(), Path::new(d), device.as_deref());
                 let refusal = if stdin_jsonl {
                     Some("--diarizer does not work with --stdin-jsonl".to_string())
                 } else {
@@ -634,8 +640,12 @@ fn main() -> Result<()> {
                 eprintln!("--response-format {f} needs --diarizer");
                 std::process::exit(2);
             }
+            let diar_device = match lunatic_local::asr::parse_device_arg(device.as_deref())? {
+                lunatic_local::asr::AsrDeviceArg::Gpu(n) => Some(n),
+                _ => None,
+            };
             let mut engine = lunatic_local::asr::load_engine(model_dir, quant_opt.as_deref(), device.as_deref())?;
-            let mut diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new))?;
+            let mut diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
             if stdin_jsonl {
                 run_stdin_jsonl(&mut engine, lang.as_deref(), &mode, max_tokens)?;
             } else {
@@ -674,7 +684,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        #[cfg(feature = "vulkan")]
+        #[cfg(any(feature = "cuda", feature = "vulkan"))]
         Some("diarize") => {
             let model_dir = Path::new(positional.get(1).context("diarizer model directory required")?);
             let audio = Path::new(positional.get(2).context("audio path required")?);
@@ -689,12 +699,16 @@ fn main() -> Result<()> {
                 eprintln!("{msg}");
                 std::process::exit(2)
             });
+            let device = lunatic_local::diar::parse_diar_device(flag_str("--device").as_deref()).unwrap_or_else(|msg| {
+                eprintln!("{msg}");
+                std::process::exit(2)
+            });
             let probs_out = flag_str("--probs-out");
-            lunatic_local::diar::run(model_dir, audio, &format, &opts, probs_out.as_deref().map(Path::new))?;
+            lunatic_local::diar::run(model_dir, audio, &format, &opts, probs_out.as_deref().map(Path::new), device)?;
         }
-        #[cfg(not(feature = "vulkan"))]
+        #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
         Some("diarize") => {
-            eprintln!("diarize needs Apple Silicon Metal or Intel Arc Vulkan");
+            eprintln!("diarize needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA");
             std::process::exit(2);
         }
         #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]

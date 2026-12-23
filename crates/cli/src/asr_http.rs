@@ -52,40 +52,40 @@ pub fn diar_refusal(req: DiarRequest, info: &ModelInfo, have_diarizer: bool) -> 
     (!have_diarizer).then(|| NO_DIARIZER.to_string())
 }
 
-/// The loaded diariser, if any.
-#[cfg(feature = "vulkan")]
+/// The loaded diariser, if any. Diarisation runs on Apple Silicon Metal, Intel Arc Vulkan and NVIDIA CUDA.
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub type DiarSlot = Option<lunatic_asr::Diarizer>;
-#[cfg(not(feature = "vulkan"))]
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 pub type DiarSlot = ();
 
-/// Load the diariser in `dir`, or an empty slot when `dir` is `None`.
-#[cfg(feature = "vulkan")]
-pub fn load_diar_slot(dir: Option<&Path>) -> Result<DiarSlot> {
-    dir.map(|d| lunatic_asr::Diarizer::load(d, None)).transpose()
+/// Load the diariser in `dir` on `device`, or an empty slot when `dir` is `None`.
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+pub fn load_diar_slot(dir: Option<&Path>, device: Option<usize>) -> Result<DiarSlot> {
+    dir.map(|d| lunatic_asr::Diarizer::load(d, device)).transpose()
 }
-#[cfg(not(feature = "vulkan"))]
-pub fn load_diar_slot(dir: Option<&Path>) -> Result<DiarSlot> {
-    anyhow::ensure!(dir.is_none(), "diarisation needs Apple Silicon Metal or Intel Arc Vulkan");
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
+pub fn load_diar_slot(dir: Option<&Path>, _device: Option<usize>) -> Result<DiarSlot> {
+    anyhow::ensure!(dir.is_none(), "diarisation needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA");
     Ok(())
 }
 
-#[cfg(feature = "vulkan")]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 fn diar_loaded(slot: &DiarSlot) -> bool {
     slot.is_some()
 }
-#[cfg(not(feature = "vulkan"))]
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 fn diar_loaded(_slot: &DiarSlot) -> bool {
     false
 }
 
 /// Diarise 16 kHz mono PCM with the slot's diariser.
-#[cfg(feature = "vulkan")]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub fn run_diar(slot: &mut DiarSlot, pcm: &[f32]) -> Result<DiarResult> {
     slot.as_mut().context(NO_DIARIZER)?.diarize(pcm)
 }
-#[cfg(not(feature = "vulkan"))]
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 pub fn run_diar(_slot: &mut DiarSlot, _pcm: &[f32]) -> Result<DiarResult> {
-    bail!("diarisation needs Apple Silicon Metal or Intel Arc Vulkan")
+    bail!("diarisation needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA")
 }
 
 /// Both engines behind the server's one lock, so requests run one at a time.

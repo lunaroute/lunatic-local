@@ -25,7 +25,7 @@ For translation into English through `/v1/audio/translations`, use the full Whis
 
 ### Speaker diarisation
 
-Nemotron-3-Diarization labels who spoke when, up to 8 speakers, over whole recordings. It runs on [Apple Silicon Metal](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md) or [Linux Intel Arc Vulkan](../recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md) (XMX, device 0) and does not transcribe. On Intel, check `lunatic-local probe --type asr --json` for a runnable `nemotron-3-diarization` f16 row with `transcribes: false`. Use it on its own, or load it beside Cohere Transcribe 2.0 or Nemotron 3.5 ASR to give each word a speaker:
+**Nemotron-3-Diarization** ([Apple Silicon Metal recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md) · [Intel Arc Vulkan recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md) · [NVIDIA Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)) labels who spoke when, up to 8 speakers, over whole recordings. It runs on Apple Silicon Metal, Intel Arc XMX Vulkan (device 0) and NVIDIA Blackwell CUDA (`RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti`) and does not transcribe. Use it on its own (pass `--device <N>` on multi-GPU CUDA hosts), or load it beside Cohere Transcribe 2.0 or Nemotron 3.5 ASR to give each word a speaker:
 
 ```bash
 ./lunatic-local diarize /path/to/nemotron-3-diarization meeting.wav --format rttm

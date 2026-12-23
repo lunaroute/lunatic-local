@@ -1,7 +1,7 @@
 //! Speaker diarisation with Nemotron-3-Diarization.
 //!
-//! The result types and the word-labelling helpers compile on every platform; the GPU engine
-//! ([`Diarizer`]) supports Apple Silicon Metal and Intel Arc Vulkan.
+//! The result types and the word-labelling helpers compile on every platform; [`Diarizer`] exists
+//! on Apple Silicon Metal and Intel Arc Vulkan (`gpu` feature), and NVIDIA CUDA (`cuda` feature).
 
 use crate::{ModelFamily, ModelInfo};
 use std::path::Path;
@@ -29,34 +29,70 @@ pub fn diarization_support(info: &ModelInfo) -> std::result::Result<(), String> 
     }
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 pub use gpu::Diarizer;
 
-#[cfg(feature = "gpu")]
+/// Prefer CUDA when available, but let unified builds use Intel Vulkan on a CUDA-less host.
+#[cfg(feature = "cuda")]
+pub fn cuda_diar_device(device: Option<usize>) -> anyhow::Result<Option<usize>> {
+    if let Some(d) = device {
+        if cuda::runtime::Device::count().unwrap_or(0) > 0 {
+            return Ok(Some(d)); // CUDA validates the explicit ordinal when loading.
+        }
+    } else if let Some(d) = crate::cuda_asr_device() {
+        return Ok(Some(d));
+    }
+    anyhow::ensure!(cfg!(feature = "gpu") && std::env::var_os("LUNATIC_CUDA_DEVICE").is_none(),
+        "no supported NVIDIA CUDA GPU (sm_120a / sm_121a / sm_86) found for Nemotron-3-Diarization");
+    Ok(None)
+}
+
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 mod gpu {
     use super::*;
     use anyhow::{bail, Result};
 
-    /// Nemotron-3-Diarization on Metal or Intel Vulkan.
+    enum DiarInner {
+        #[cfg(feature = "cuda")]
+        Cuda(cuda::Nemotron3DiarCuda),
+        // Drop the model and its GPU buffers before dropping `vk::Gpu`.
+        #[cfg(feature = "gpu")]
+        Gpu(model::nemotron3_diar_gpu::Nemotron3DiarGpu, vk::Gpu),
+    }
+
+    /// Nemotron-3-Diarization engine (Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA).
     pub struct Diarizer {
-        engine: model::nemotron3_diar_gpu::Nemotron3DiarGpu,
-        gpu: vk::Gpu,
+        inner: DiarInner,
         name: String,
     }
 
     impl Diarizer {
-        /// Load the checkpoint in `dir`. Only device zero is supported, so `device` must be `None` or `Some(0)`.
+        /// Load the checkpoint in `dir`. On Metal and Vulkan `device` must be `None` or `Some(0)`; on CUDA
+        /// `device` selects a GPU ordinal (defaulting to `LUNATIC_CUDA_DEVICE` or the first
+        /// supported `sm_120a`/`sm_121a`/`sm_86` GPU).
         pub fn load(dir: &Path, device: Option<usize>) -> Result<Self> {
-            if let Some(d) = device.filter(|&d| d != 0) {
-                bail!("device {d} not found: diarisation supports only device 0");
-            }
+            let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("nemotron-3-diarization").to_string();
+
             if !is_diarizer_dir(dir) {
                 bail!("{} is not a Nemotron-3-Diarization checkpoint", dir.display());
             }
-            let gpu = vk::Gpu::new()?;
-            let engine = model::nemotron3_diar_gpu::Nemotron3DiarGpu::load(&gpu, dir)?;
-            let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("nemotron-3-diarization").to_string();
-            Ok(Self { engine, gpu, name })
+            #[cfg(feature = "cuda")]
+            if let Some(ord) = cuda_diar_device(device)? {
+                let engine = cuda::Nemotron3DiarCuda::load(dir, Some(ord))?;
+                return Ok(Self { inner: DiarInner::Cuda(engine), name });
+            }
+
+            #[cfg(feature = "gpu")]
+            {
+                if let Some(d) = device.filter(|&d| d != 0) {
+                    bail!("device {d} not found: Metal and Vulkan support only device 0");
+                }
+                let gpu = vk::Gpu::new()?;
+                let engine = model::nemotron3_diar_gpu::Nemotron3DiarGpu::load(&gpu, dir)?;
+                Ok(Self { inner: DiarInner::Gpu(engine, gpu), name })
+            }
+            #[cfg(not(feature = "gpu"))]
+            bail!("no supported CUDA device for diarization")
         }
 
         /// Diarise 16 kHz mono PCM with the default options (threshold 0.5, 5 s minimum speaker).
@@ -65,7 +101,12 @@ mod gpu {
         }
 
         pub fn diarize_with(&mut self, pcm_16k: &[f32], opts: &DiarOptions) -> Result<DiarResult> {
-            self.engine.diarize(&self.gpu, pcm_16k, opts)
+            match &mut self.inner {
+                #[cfg(feature = "cuda")]
+                DiarInner::Cuda(engine) => engine.diarize(pcm_16k, opts),
+                #[cfg(feature = "gpu")]
+                DiarInner::Gpu(engine, gpu) => engine.diarize(gpu, pcm_16k, opts),
+            }
         }
 
         pub fn name(&self) -> &str {
@@ -118,14 +159,36 @@ mod tests {
         assert!(!is_diarizer_dir(&dir.path().join("missing")));
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(feature = "cuda")))]
     #[test]
     fn load_rejects_other_device_and_other_model() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "cohere_asr_v2"}"#).unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "nemotron3_diarization"}"#).unwrap();
         let e = Diarizer::load(dir.path(), Some(1)).err().unwrap().to_string();
         assert!(e.contains("device 1"), "{e}");
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "cohere_asr_v2"}"#).unwrap();
         let e = Diarizer::load(dir.path(), None).err().unwrap().to_string();
         assert!(e.contains("not a Nemotron-3-Diarization"), "{e}");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn rejects_non_diarizer_dir_on_cuda() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "cohere_asr_v2"}"#).unwrap();
+        let e = Diarizer::load(dir.path(), None).err().unwrap().to_string();
+        assert!(e.contains("not a Nemotron-3-Diarization"), "{e}");
+    }
+
+    #[test]
+    fn select_diar_cuda_ordinal_skips_unsupported_sm() {
+        assert_eq!(
+            crate::select_cuda_ordinal(&[Some((7, 5)), Some((12, 0))], None),
+            Some(1)
+        );
+        assert_eq!(
+            crate::select_cuda_ordinal(&[Some((7, 5))], None),
+            None
+        );
     }
 }

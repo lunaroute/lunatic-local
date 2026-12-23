@@ -21,7 +21,7 @@ pub use diar::{
     assign_speakers, diarization_support, is_diarizer_dir, speaker_letter, speaker_turns, DiarOptions, DiarResult, DiarTiming,
     Segment, Turn,
 };
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 pub use diar::Diarizer;
 pub use stream::{join_words, AsrStream, StreamConfig, StreamUpdate};
 
@@ -390,7 +390,7 @@ fn choose_auto_backend(
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn select_cuda_ordinal(caps: &[Option<(i32, i32)>], env: Option<&str>) -> Option<usize> {
+pub(crate) fn select_cuda_ordinal(caps: &[Option<(i32, i32)>], env: Option<&str>) -> Option<usize> {
     let supported =
         |cc: Option<(i32, i32)>| matches!(cc, Some((8, 6)) | Some((12, 0)) | Some((12, 1)));
     if let Some(raw) = env {
@@ -401,7 +401,7 @@ fn select_cuda_ordinal(caps: &[Option<(i32, i32)>], env: Option<&str>) -> Option
 }
 
 #[cfg(feature = "cuda")]
-fn cuda_asr_device() -> Option<usize> {
+pub(crate) fn cuda_asr_device() -> Option<usize> {
     let count = cuda::runtime::Device::count().ok()?;
     let mut caps = Vec::with_capacity(count);
     let mut devices = Vec::with_capacity(count);

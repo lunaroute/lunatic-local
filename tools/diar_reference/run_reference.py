@@ -75,6 +75,8 @@ def apply_q8_weights(model):
 def sync(device):
     if device == "mps":
         torch.mps.synchronize()
+    elif device == "cuda":
+        torch.cuda.synchronize()
 
 
 class _StepRecorder:
@@ -270,7 +272,7 @@ def main():
     parser.add_argument("--model-dir", default=os.environ.get("NEMOTRON_DIAR_DIR"),
                         help="checkpoint directory (config.json, model.safetensors, processor_config.json); "
                              "default $NEMOTRON_DIAR_DIR")
-    parser.add_argument("--device", choices=["cpu", "mps"], default="cpu")
+    parser.add_argument("--device", choices=["cpu", "mps", "cuda"], default="cpu")
     parser.add_argument("--dtype", choices=sorted(DTYPES), default="f32")
     parser.add_argument("--q8-weights", action="store_true",
                         help="round-trip every 2-D weight through GGML q8_0 before casting to --dtype")
