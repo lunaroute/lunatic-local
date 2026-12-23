@@ -27,6 +27,7 @@ Weights occupy about **`19.9 GiB`** (about `1.6 GiB` F16 PEE + `18.2 GiB` IQ4_NL
   - The batched verify pass amortizes the `704 MiB` BF16 LM head and deduplicates routed experts across the candidate tokens, which is what lifts decode from about `15.6` to `24–53 tok/s` depending on acceptance (`100%` on the 10 s EN anchor, `86.7%` on 25 s EN, `90%` on DE, `81%` on DE→EN).
   - Dense/shared-expert/Mamba/attention prefill GEMMs (`pipe_mm_locked`) also use wider **128×128** RDNA Wave32 WMMA tiles instead of `64×64`, halving non-routed weight passes for 64–256-token prompts.
   - **Unused-subgroup skip in grouped MoE prefill:** `nemotron_h_moe_mm.comp` splits each expert's 32-token tile across two 16-column WMMA subgroups. When an expert has `cnt ≤ 16` tokens (most experts on a 10 s prompt average ~9 tokens), the second subgroup skips its WMMA loop while still participating in weight loading and barriers; epilogue writes were already masked. This cut 10 s prefill `572 → 512 ms` and 25.7 s prefill `807 → 744 ms` with identical outputs (`NEMOTRON_MTP=0` 28/28 transcripts).
+  - **Fast state reset:** `NemotronHGpu::reset_state` previously allocated and uploaded ~193 MiB of host zeros to clear all four Mamba state banks on every request (~16 ms). It now issues a device-side `Item::Fill` over **bank 0 only** (`~1.6 ms`): reset sets `cur_bank = 0`, prefill starts from bank 0, and every multi-token verify writes each ring bank before a later round can read it. Verified over 28 sequential clips with identical transcripts (`NEMOTRON_MTP` on and off).
 - **Long-prefill watchdog split:** `amdgpu`'s default compute lockup timeout is `2000 ms` (`lockup_timeout` module parameter). On this iGPU a 1008-token LLM prefill takes `1.99 s` in one submission and longer prompts exceed the timeout (kernel logs `ring comp_1.2.1 timeout`). `run_pf_graph` now splits Linux Vulkan prefills above `256` tokens into `record_chain` submissions (`64` dispatches per batch, scaled down to `16–64` for larger token counts) for both AMD (0x1002) and Intel (0x8086). `1071`-token, `1196`-token and `1571`-token prefills now complete with identical transcripts to the pre-fix path; the host round trips add negligible overhead (`1071` tokens: `2.09 s`, `513 tok/s`).
 
 ## Measured benchmarks on AMD Ryzen AI 9 HX 370 / Radeon 890M
@@ -35,13 +36,13 @@ Radeon 890M (`gfx1150`, 16 CUs, 2 MiB L2, 60.43 GiB UMA, `52.43 GiB` TTM limit, 
 
 | Workload (`IQ4_NL` LLM + `F16` PEE, inline MTP) | Mel | PEE enc | LLM prefill | LLM decode | MTP accepted | Total / RTFx |
 |---|---:|---:|---:|---:|---:|---:|
-| `10.02 s` EN transcribe (`en_us-1671`) | `8.2 ms` | `79.3 ms` (`126f`) | `512 ms` (`196 tok`, `383 tok/s`) | `533 ms` (`27 tok`, `50.7 tok/s`) | `21/21` (`100%`) | **`1.125 s`** (**`8.9×`**) |
-| `25.68 s` EN transcribe (`en_us-1852`) | `14.0 ms` | `95.8 ms` (`322f`) | `744 ms` (`392 tok`, `527 tok/s`) | `1.17 s` (`51 tok`, `43.7 tok/s`) | `39/45` (`86.7%`) | **`2.022 s`** (**`12.7×`**) |
-| `10.02 s` DE transcribe (`de_de-1756`) | `7.8 ms` | `79.5 ms` (`126f`) | `564 ms` (`196 tok`, `347 tok/s`) | `771 ms` (`34 tok`, `44.1 tok/s`) | `27/30` (`90.0%`) | **`1.341 s`** (**`7.5×`**) |
-| `10.02 s` DE → EN translate (`--task translate`) | `6.6 ms` | `79.0 ms` (`126f`) | `452 ms` (`149 tok`, `330 tok/s`) | `524 ms` (`22 tok`, `42.0 tok/s`) | `17/21` (`81.0%`) | **`1.070 s`** (**`9.4×`**) |
-| All 28 FLEURS clips (`488.4 s`, 14 languages, one process) | — | — | — | — | — | **`51.48 s`** sum (**`9.5×`** pooled) |
+| `10.02 s` EN transcribe (`en_us-1671`) | `7.2 ms` | `79.4 ms` (`126f`) | `491 ms` (`196 tok`, `399 tok/s`) | `537 ms` (`27 tok`, `50.3 tok/s`) | `21/21` (`100%`) | **`1.111 s`** (**`9.0×`**) |
+| `25.68 s` EN transcribe (`en_us-1852`) | `14.7 ms` | `98.6 ms` (`322f`) | `746 ms` (`392 tok`, `525 tok/s`) | `1.16 s` (`51 tok`, `44.0 tok/s`) | `39/45` (`86.7%`) | **`2.007 s`** (**`12.8×`**) |
+| `10.02 s` DE transcribe (`de_de-1756`) | `7.3 ms` | `78.4 ms` (`126f`) | `505 ms` (`196 tok`, `388 tok/s`) | `752 ms` (`34 tok`, `45.2 tok/s`) | `27/30` (`90.0%`) | **`1.335 s`** (**`7.5×`**) |
+| `10.02 s` DE → EN translate (`--task translate`) | `6.6 ms` | `78.7 ms` (`126f`) | `453 ms` (`149 tok`, `329 tok/s`) | `525 ms` (`22 tok`, `41.9 tok/s`) | `17/21` (`81.0%`) | **`1.054 s`** (**`9.5×`**) |
+| All 28 FLEURS clips (`488.4 s`, 14 languages, one process) | — | — | — | — | — | **`51.12 s`** sum (**`9.6×`** pooled) |
 
-Baseline without MTP (`NEMOTRON_MTP=0`, same build and clips): 28 FLEURS clips `82.21 s` (`5.9×` pooled); MTP gives **1.38–1.60×** end-to-end speedup with 28/28 identical transcripts. Versus the previous build without the MoE subgroup skip, the 10 s/25.7 s/DE/DE→EN anchors improve `1.195 → 1.125 s`, `2.102 → 2.022 s`, `1.435 → 1.341 s`, `1.132 → 1.070 s`, and the 28-clip pool `53.45 → 51.48 s`.
+Baseline without MTP (`NEMOTRON_MTP=0`, same build and clips): 28 FLEURS clips `~82 s` (`5.9×` pooled); MTP gives **1.38–1.60×** end-to-end speedup with 28/28 identical transcripts. Versus the previous build without the MoE subgroup skip and fast reset, the 10 s/25.7 s/DE/DE→EN anchors improve `1.195 → 1.111 s`, `2.102 → 2.007 s`, `1.435 → 1.335 s`, `1.132 → 1.054 s`, and the 28-clip pool `53.45 → 51.12 s`.
 
 Anchor transcripts (greedy, default SALM prompt):
 

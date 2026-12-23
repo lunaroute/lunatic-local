@@ -2485,10 +2485,17 @@ impl NemotronHGpu {
         self.mtp_kv_len = 0;
         self.last_prefix_hit = 0;
         self.cur_bank = 0;
-        let zeros_conv = vec![0u8; self.n_banks * self.conv_bank_bytes];
-        gpu.write_buf(&self.keep[self.i_conv_state], &zeros_conv)?;
-        let zeros_ssm = vec![0u8; self.n_banks * self.ssm_bank_bytes];
-        gpu.write_buf(&self.keep[self.i_ssm_state], &zeros_ssm)?;
+        // Only bank 0 is read before being written after a reset: prefill starts from cur_bank = 0
+        // and every multi-token verify round writes each ring bank before any later read.
+        let conv_bytes = self.conv_bank_bytes as u64;
+        let ssm_bytes = self.ssm_bank_bytes as u64;
+        gpu.run_items(
+            &[
+                Item::Fill(&self.keep[self.i_conv_state], 0, conv_bytes, 0, false),
+                Item::Fill(&self.keep[self.i_ssm_state], 0, ssm_bytes, 0, true),
+            ],
+            1,
+        )?;
         Ok(())
     }
 
