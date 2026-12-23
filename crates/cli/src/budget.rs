@@ -294,6 +294,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
         return Ok(Budget {
             weights_gib,
+            ple_vram_gib: 0.0,
             kv_gib,
             state_gib,
             fixed_gib,
