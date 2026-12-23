@@ -1050,6 +1050,14 @@ impl DraftPacer {
         self.samples >= 3 && self.pause == 0 && (left >= 16 || self.previous.is_some())
     }
 
+    /// Repeated output verifies cheaply, so it may skip the pacing wait — but
+    /// only once a greedy baseline exists. Before the first plain step (or
+    /// after a budget miss clears it) the wait is what times those steps, and
+    /// `observe_round` has no budget to compare against without it.
+    fn wait(&self, is_rep: bool, left: usize) -> bool {
+        !(is_rep && self.plain.is_some()) && !self.ready(left)
+    }
+
     fn observe_plain(&mut self, elapsed: Duration) {
         self.samples += 1;
         self.pause = self.pause.saturating_sub(1);
@@ -1061,7 +1069,12 @@ impl DraftPacer {
         let Some((last, count)) = self.previous.replace((elapsed, emitted)) else {
             return 7;
         };
-        let budget = self.plain.expect("greedy calibration") * (count + emitted) as u32;
+        // A forced repetitive round can run without a baseline; keep the width
+        // rather than comparing against a plain step that was never timed.
+        let Some(plain) = self.plain else {
+            return 7;
+        };
+        let budget = plain * (count + emitted) as u32;
         if elapsed + last >= budget {
             self.pause = 48 << self.misses.min(2);
             self.misses += 1;
@@ -1098,6 +1111,42 @@ fn pacing_uses_cost_per_emitted_token_and_retries() {
     assert_eq!(p.observe_round(ms(60), 8), 7);
     assert_eq!(p.observe_round(ms(80), 8), 15);
     assert_eq!(p.observe_round(ms(100), 2), 7);
+}
+
+#[test]
+fn paced_rounds_defer_without_greedy_baseline() {
+    let ms = Duration::from_millis;
+    // Two rounds with no plain step at all (issue #167: periodic bench output)
+    // must not panic: there is no budget to compare against yet.
+    let mut q = DraftPacer::default();
+    assert_eq!(q.observe_round(ms(60), 3), 7);
+    assert_eq!(q.observe_round(ms(70), 3), 7);
+    // A budget miss clears the baseline; the following rounds must also defer.
+    let mut p = DraftPacer::default();
+    for t in [120, 30, 32] {
+        p.observe_plain(ms(t));
+    }
+    assert_eq!(p.observe_round(ms(60), 3), 7);
+    assert_eq!(p.observe_round(ms(500), 3), 7);
+    assert_eq!(p.observe_round(ms(60), 3), 7);
+    assert_eq!(p.observe_round(ms(70), 3), 7);
+}
+
+#[test]
+fn repetitive_output_only_skips_wait_when_calibrated() {
+    let ms = Duration::from_millis;
+    let mut p = DraftPacer::default();
+    assert!(p.wait(true, 100));
+    assert!(p.wait(false, 100));
+    for _ in 0..3 {
+        p.observe_plain(ms(30));
+    }
+    assert!(!p.wait(false, 100));
+    assert!(!p.wait(true, 100));
+    // Budget miss drops calibration: repeated output must time plain steps again.
+    assert_eq!(p.observe_round(ms(60), 3), 7);
+    assert_eq!(p.observe_round(ms(500), 3), 7);
+    assert!(p.wait(true, 100));
 }
 
 impl Glimmer {
@@ -1311,12 +1360,9 @@ impl Glimmer {
             let copying = copy_prop.is_some();
 
             let is_rep = repetitive(&self.history[output_start..]);
-            let wait = if is_rep {
-                false
-            } else if let Some(p) = &pacer {
-                !p.ready(left)
-            } else {
-                draft_pause > 0 || (adaptive && previous.is_none())
+            let wait = match &pacer {
+                Some(p) => p.wait(is_rep, left),
+                None => !is_rep && (draft_pause > 0 || (adaptive && previous.is_none())),
             };
 
             if !copying && (wait || left == 1) {
