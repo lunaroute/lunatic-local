@@ -1367,8 +1367,9 @@ impl QscLinear {
     }
 
     /// Returns whether `launch_prequant_w4a4` on a repacked `nvfp4_rep_sm120` matrix requires
-    /// prequantized `Q8_1_16` activations (`x_q8_ptr` / `x_ds_ptr`) at batch size `m`.
-    /// On `Sm::Sm121a`, `W4A16` / `W4A4` cover `1 <= m < 128` and `MXFP8` / `128x128` `W4A4` cover `m >= 128`.
+    /// prequantized `Q8_1_16` activations (`x_q8_ptr` / `x_ds_ptr`) at batch size `m`
+    /// (assuming `splitk_scratch >= x_need` is provided when `W4A4` / `MXFP8` are used).
+    /// On `Sm::Sm121a`, `W4A16` / `W4A4` cover `1 <= m <= 64` and `MXFP8` / `128x128` `W4A4` cover `m >= 65`.
     pub fn nvfp4_rep_needs_q8(sm: Sm, m: usize) -> bool {
         if !sm.has_nvfp4_hw()
             || crate::runner::env_flag("LUNATIC_NO_W4A16_SM120")
@@ -1416,8 +1417,8 @@ impl QscLinear {
         }
     }
 
-    /// Fused two-stage greedy `NVFP4` `W4A16` argmax (`1 <= m <= 64`/`127` when `Split-K == 1`) without
-    /// writing or re-reading `[m, vocab]` F32 `d_logits`. Returns `Ok(false)` when `Split-K > 1` or non-`NVFP4`.
+    /// Fused two-stage greedy `NVFP4` `W4A16` argmax (`1 <= m <= 32` on `Sm::Sm120a`, `1 <= m <= 64` on `Sm::Sm121a`, when `Split-K == 1`)
+    /// without writing or re-reading `[m, vocab]` F32 `d_logits`. Returns `Ok(false)` when `Split-K > 1` or non-`NVFP4`.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_nvfp4_w4a16_greedy_argmax(
         &self,
@@ -1611,7 +1612,7 @@ impl QscLinear {
                 kernels.launch("qsc_gemv_q6kp_m4", &pdl_cfg(grid, [128, 1, 1], stream, true), &mut la)
             };
         }
-        // Fast warp-coalesced `sm_120a` pre-repacked `NVFP4` (`M = 1..16` zero-barrier + `M = 1..127` 8-warp SMEM + `M >= 128` 2-stage `cp.async.cg`)!
+        // Fast warp-coalesced `sm_120a`/`sm_121a` pre-repacked `NVFP4` (`M = 1..=32` zero-barrier `smallm` + `M = 33..=64` single-sweep `m64` on `Sm121a`, opt-in 8-warp SMEM `smallm128`, and `M >= 65`/`256` 2-stage `cp.async.cg` `128x128`)!
         if self.nvfp4_rep_sm120 {
             let use_pdl = false;
             let is_sm121a = kernels.sm == Sm::Sm121a;
@@ -1668,12 +1669,9 @@ impl QscLinear {
                             // single-sweep `m64` (`33..=64`) avoid CTA-wide `cp.async` + `__syncthreads()` stalls
                             // and half-wave quantization (`39936 / 32 = 1248 = 48 * 26` exact waves vs `312 = 6.5` waves),
                             // beating `smallm128` by `-4.1 ms/rnd` on verify and `+1.02 tok/s` on `M=1`.
-                            let use_smallm128 = if is_sm121a {
-                                crate::runner::env_flag("LUNATIC_W4A4_SMALLM128")
-                            } else {
-                                (m > 16 || kernels.sm_count < 128)
-                                    && !crate::runner::env_flag("LUNATIC_NO_W4A4_SMALLM128")
-                            };
+                            // Keep `smallm128` opt-in across all Blackwell targets (`LUNATIC_W4A4_SMALLM128=1`).
+                            let use_smallm128 = crate::runner::env_flag("LUNATIC_W4A4_SMALLM128")
+                                && !crate::runner::env_flag("LUNATIC_NO_W4A4_SMALLM128");
                             if use_smallm128 {
                                 let gn128 = (self.rows as u32).div_ceil(128);
                                 let gm32 = (m as u32).div_ceil(32);

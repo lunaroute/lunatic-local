@@ -3474,9 +3474,9 @@ fn qsc_nvfp4_smallm128_w4a4_and_w4a16_m1_to_192_parity() -> Result<()> {
                     d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
                     assert_eq!(preq_got, got, "prequant u64::MAX mismatch at rows={rows} cols={cols} m={m}");
 
-                    if m <= 64 {
+                    if m <= 127 {
                         d_out.zero()?;
-                        let mut la_sm = cuda::params::QscLinearArgs {
+                        let mut la_sm128 = cuda::params::QscLinearArgs {
                             codes: lin.codes.ptr(),
                             params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
                             x: x_fp4_ptr,
@@ -3492,27 +3492,64 @@ fn qsc_nvfp4_smallm128_w4a4_and_w4a16_m1_to_192_parity() -> Result<()> {
                             unpadded_n: 0,
                             x_is_q8: 0,
                         };
-                        let ref_kname = if m > 32 {
-                            "qsc_gemm_nvfp4_w4a4_rep_m64_sm120"
-                        } else {
-                            "qsc_gemm_nvfp4_w4a4_rep_smallm_sm120"
-                        };
                         unsafe {
                             kernels.launch(
-                                ref_kname,
-                                &LaunchConfig::new([(rows as u32).div_ceil(32), 1, 1], [64, 1, 1], &stream),
-                                &mut la_sm,
+                                "qsc_gemm_nvfp4_w4a4_rep_smallm128_sm120",
+                                &LaunchConfig::new(
+                                    [(rows as u32).div_ceil(128), (m as u32).div_ceil(32), 1],
+                                    [256, 1, 1],
+                                    &stream,
+                                ),
+                                &mut la_sm128,
                             )?;
                         }
                         stream.synchronize()?;
-                        let mut sm_got = vec![0.0f32; m * rows];
-                        d_out.read(0, bytemuck::cast_slice_mut(&mut sm_got))?;
+                        let mut sm128_got = vec![0.0f32; m * rows];
+                        d_out.read(0, bytemuck::cast_slice_mut(&mut sm128_got))?;
                         for i in 0..(m * rows) {
-                            let d = (sm_got[i] - preq_got[i]).abs();
+                            let d = (sm128_got[i] - preq_got[i]).abs();
                             assert!(
                                 d < 1e-4,
-                                "smallm vs smallm128 mismatch at rows={rows} cols={cols} m={m} idx={i}: {} vs {}",
-                                sm_got[i],
+                                "smallm128 vs default W4A4 mismatch at rows={rows} cols={cols} m={m} idx={i}: {} vs {}",
+                                sm128_got[i],
+                                preq_got[i]
+                            );
+                        }
+                    }
+                    if (33..=64).contains(&m) && sm != Sm::Sm121a {
+                        d_out.zero()?;
+                        let mut la_m64 = cuda::params::QscLinearArgs {
+                            codes: lin.codes.ptr(),
+                            params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                            x: x_fp4_ptr,
+                            x_q8_ds: x_sf_ptr,
+                            tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                            out: d_out.ptr(),
+                            m: m as i32,
+                            n: rows as i32,
+                            k: cols as i32,
+                            fmt: lin.fmt,
+                            mode: 1 | (1 << 8),
+                            softcap: 0.0,
+                            unpadded_n: 0,
+                            x_is_q8: 0,
+                        };
+                        unsafe {
+                            kernels.launch(
+                                "qsc_gemm_nvfp4_w4a4_rep_m64_sm120",
+                                &LaunchConfig::new([(rows as u32).div_ceil(32), 1, 1], [64, 1, 1], &stream),
+                                &mut la_m64,
+                            )?;
+                        }
+                        stream.synchronize()?;
+                        let mut m64_got = vec![0.0f32; m * rows];
+                        d_out.read(0, bytemuck::cast_slice_mut(&mut m64_got))?;
+                        for i in 0..(m * rows) {
+                            let d = (m64_got[i] - preq_got[i]).abs();
+                            assert!(
+                                d < 1e-4,
+                                "m64 vs default W4A4 mismatch at rows={rows} cols={cols} m={m} idx={i}: {} vs {}",
+                                m64_got[i],
                                 preq_got[i]
                             );
                         }
