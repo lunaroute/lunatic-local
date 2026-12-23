@@ -1073,6 +1073,56 @@ fn glimmer_eval_logits_batch_invariance_and_ephemeral_slot_preservation() -> Res
         "chat logits after partial-stash overwrite must match cold baseline, diff={recomputed_diff}"
     );
 
+    // (f) Multi-token speculative verify partial-stash safety (`DFlash-2` greedy tree verify & `T > 0` sampled
+    // block-16 verify): when `cur_pos = 8 < copy_end = 12 < cur_pos + m` (`24` or `40`) and `max_new = 2` keeps
+    // `cur_pos + kv_consumed <= 10 <= copy_end` (`tok_hist.len() < 16` so `save_prefix_ckpt` is a no-op),
+    // `note_glob_kv_dirtied(cur_pos, m)` must still truncate `st.saved_tokens` for the full `m` verified rows!
+    let df_p = tmp.path().join("dflash_batch.gguf");
+    let df_qsc_p = tmp.path().join("dflash_batch.qsc");
+    write_glimmer_dflash2_gguf(&df_p, 2, 256, 512, 32, 8, 128, 64, 512, &[1, 2, 3, 4], Canonical::Nvfp4)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+    let mut spec_eng = GlimmerCuda::open_default(&g, &sc, 256, 64, false, Some((&dg, &dsc)), 15, Some(0))?;
+    let (cold_spec_chat, _) = spec_eng.eval_logits(&chat_follow)?;
+    let short_div_prompt: Vec<u32> = (0..8u32).map(|i| 380 + i).collect();
+    let scfg = CudaSampleCfg {
+        temp: 0.6,
+        top_k: 32,
+        top_p: 0.95,
+        min_p: 0.0,
+    };
+    for (mode_name, sample_opt) in [("greedy-tree", None), ("sampled-t06", Some((&scfg, 77u64)))] {
+        spec_eng.reset()?;
+        assert_eq!(spec_eng.prime_prefix_with_policy(&chat_pfx, false)?, chat_pfx.len());
+        assert_eq!(
+            spec_eng.prime_prefix_with_policy(&short_ephemeral, true)?,
+            short_ephemeral.len()
+        );
+        let (gen_out, st_spec) = spec_eng.generate_stream(&short_div_prompt, 3, sample_opt, &mut |_| true)?;
+        assert_eq!(gen_out.len(), 3, "{mode_name}: expected 3 generated tokens");
+        assert!(
+            st_spec.rounds >= 1 && st_spec.drafted > 0,
+            "{mode_name}: expected multi-token speculative verify round to execute, got {st_spec:?}"
+        );
+        let hit_spec = spec_eng.restore_prefix_or_reset(&chat_follow)?;
+        assert_eq!(
+            hit_spec, 0,
+            "{mode_name}: must not restore 32-tok chat slot after speculative verify dirtied [8..8+m)"
+        );
+        let (recomp_spec, hit_eval) = spec_eng.eval_logits(&chat_follow)?;
+        assert_eq!(hit_eval, 0);
+        let diff_spec = recomp_spec
+            .iter()
+            .zip(&cold_spec_chat)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_spec < 1e-4,
+            "{mode_name}: chat logits after speculative partial-stash overwrite diff={diff_spec} >= 1e-4"
+        );
+    }
+
     Ok(())
 }
 

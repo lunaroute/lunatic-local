@@ -1605,18 +1605,23 @@ impl GlimmerCuda {
         Ok(())
     }
 
-    fn record_kv_written(&mut self, pos0: usize, toks: &[u32]) {
-        if !toks.is_empty() {
-            if let Some(ref mut st) = self.stashed_chat_glob {
-                let write_end = pos0 + toks.len();
-                if write_end > st.copy_end && pos0 < st.saved_tokens.len() {
-                    st.saved_tokens.truncate(pos0.max(st.copy_end));
-                }
+    fn note_glob_kv_dirtied(&mut self, pos0: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Some(ref mut st) = self.stashed_chat_glob {
+            let write_end = pos0 + count;
+            if write_end > st.copy_end && pos0 < st.saved_tokens.len() {
+                st.saved_tokens.truncate(pos0.max(st.copy_end));
             }
         }
         if self.gpu_kv_tokens.len() > pos0 {
             self.gpu_kv_tokens.truncate(pos0);
         }
+    }
+
+    fn record_kv_written(&mut self, pos0: usize, toks: &[u32]) {
+        self.note_glob_kv_dirtied(pos0, toks.len());
         if self.gpu_kv_tokens.len() == pos0 {
             self.gpu_kv_tokens.extend_from_slice(toks);
         }
@@ -2733,6 +2738,7 @@ impl GlimmerCuda {
     }
 
     fn enqueue_verify_logits_scaled_tp1(&mut self, m: usize, pos0: usize) -> Result<()> {
+        self.note_glob_kv_dirtied(pos0, m);
         let frame = [pos0 as u32, m as u32, 0u32, 0u32];
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
         let use_graph = !env_flag("INK_NO_GRAPH") && m == 16;
@@ -2770,8 +2776,9 @@ impl GlimmerCuda {
         self.enqueue_verify_graph(m, pos0, None)
     }
 
-    fn enqueue_verify_tree_preloaded(&mut self, tree_m: usize) -> Result<()> {
+    fn enqueue_verify_tree_preloaded(&mut self, pos0: usize, tree_m: usize) -> Result<()> {
         ensure!(matches!(tree_m, 16 | 32), "enqueue_verify_tree_preloaded expects 16 or 32, got {tree_m}");
+        self.note_glob_kv_dirtied(pos0, tree_m);
         self.launch_or_capture_verify_argmax(tree_m)
     }
 
@@ -2832,6 +2839,7 @@ impl GlimmerCuda {
     }
 
     fn enqueue_verify_graph(&mut self, m: usize, pos0: usize, tree_parents: Option<&[u32]>) -> Result<()> {
+        self.note_glob_kv_dirtied(pos0, m);
         if let Some(parents) = tree_parents {
             ensure!(m <= 32 && parents.len() >= m, "invalid tree verify width {m}");
             let mut fr = [0u32; 35];
@@ -3331,6 +3339,7 @@ impl GlimmerCuda {
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
 
         self.launch_trunk_body(m, GlimmerHeadMode::VerifyLogitsAll)?;
+        self.note_glob_kv_dirtied(pos0, m);
         self.read_logits_rows(m)
     }
 
@@ -3574,7 +3583,7 @@ impl GlimmerCuda {
             let (n_acc, bonus) = if greedy {
                 if tree_round {
                     let preds = if let Some(tree_m) = df2_pipelined_tree {
-                        self.enqueue_verify_tree_preloaded(tree_m)?;
+                        self.enqueue_verify_tree_preloaded(cur_pos, tree_m)?;
                         let mut preds = vec![0u32; tree_m];
                         self.stream.synchronize()?;
                         if let Some(ref df2) = self.dflash2 {
