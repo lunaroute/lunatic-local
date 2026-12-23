@@ -202,7 +202,7 @@ const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
 const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
 
-const DIAR_HW: &[&str] = &["apple-silicon", "intel-arc", "nvidia-blackwell"];
+const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell"];
 
 const CUDA_HW: &[&str] = &[
     "nvidia-blackwell",
@@ -1375,14 +1375,14 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "speaker diarisation only, does not transcribe: up to 8 speakers, offline whole recordings; Apple Silicon Metal, Intel Arc Vulkan and NVIDIA Blackwell CUDA (diarize, transcribe --diarizer, serve --diarizer)",
+        features: "speaker diarisation only, does not transcribe: up to 8 speakers, offline whole recordings; Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA Blackwell CUDA (diarize, transcribe --diarizer, serve --diarizer)",
         quants: &[QuantEntry {
             name: "f16",
             weights_gib: 0.19,
             recommended: true,
             min_tp: 1,
             hardware_ids: DIAR_HW,
-            notes: "diariser only, use with --diarizer; f16 matrix weights; Apple Silicon Metal, Intel Arc Vulkan & NVIDIA Blackwell CUDA (RTX PRO 6000 / RTX 5090 / RTX 5060 Ti)",
+            notes: "diariser only, use with --diarizer; f16 matrix weights; Apple Silicon Metal, AMD RDNA 3.5 / Intel Arc Vulkan & NVIDIA Blackwell CUDA (RTX PRO 6000 / RTX 5090 / RTX 5060 Ti)",
         }],
     },
     ModelSpec {
@@ -1776,7 +1776,10 @@ mod tests {
                 continue;
             }
             let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 }
-                + usize::from(matches!(hw.id, "apple-silicon" | "intel-arc" | "nvidia-blackwell"));
+                + usize::from(matches!(
+                    hw.id,
+                    "apple-silicon" | "amd-rdna-apu" | "amd-rdna-dgpu" | "intel-arc" | "nvidia-blackwell"
+                ));
             assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
@@ -1794,13 +1797,13 @@ mod tests {
     }
 
     #[test]
-    fn diariser_is_listed_on_apple_intel_and_blackwell() {
+    fn diariser_is_listed_on_apple_amd_intel_and_blackwell() {
         for hw in HARDWARE_TARGETS {
             let filter = CatalogFilter { hardware: Some(hw.id.into()), kind: Some(ModelKind::Asr), json: true, ..Default::default() };
             let v: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
             let rows = v["hardware"][0]["models"]["asr"].as_array().unwrap();
             let row = rows.iter().find(|r| r["id"] == "nemotron-3-diarization");
-            if matches!(hw.id, "apple-silicon" | "intel-arc" | "nvidia-blackwell") {
+            if matches!(hw.id, "apple-silicon" | "amd-rdna-apu" | "amd-rdna-dgpu" | "intel-arc" | "nvidia-blackwell") {
                 let row = row.unwrap_or_else(|| panic!("{} must list the diariser", hw.id));
                 assert_eq!(row["transcribes"], false);
                 assert_eq!(row["supports_translate"], false);

@@ -82,6 +82,20 @@ void splitLn() {
         h3[base+i] = float16_t((b0[base+i]-stats.x)*inv*b1[i]+b2[i]);
 }
 
+// Plain LayerNorm (no residual add) caching each thread's two values for D <= 512, so h is read
+// once instead of twice. Bit-identical arithmetic to WHISP_OP_ENC_LAYERNORM_F16.
+void lnCache() {
+    uint d = pc.a0, base = gx*d;
+    bool has1 = tid + 256 < d;
+    float v0 = tid < d ? b0[base+tid] : 0.0;
+    float v1 = has1 ? b0[base+tid+256] : 0.0;
+    vec2 stats = vec2(v0, v0*v0) + (has1 ? vec2(v1, v1*v1) : vec2(0.0));
+    stats = groupSum(stats)/float(d);
+    float inv = inversesqrt(max(0.0, stats.y-stats.x*stats.x)+pc.f0);
+    if (tid < d) h3[base+tid] = float16_t((v0-stats.x)*inv*b1[tid]+b2[tid]);
+    if (has1) h3[base+tid+256] = float16_t((v1-stats.x)*inv*b1[tid+256]+b2[tid+256]);
+}
+
 void main() {
     if (OP == 0) gatherLn();
     else if (OP == 1) splitRope();
@@ -94,4 +108,5 @@ void main() {
         }
     } else if (OP == 4) headOut();
     else if (OP == 5) splitLn();
+    else if (OP == 6) lnCache();
 }

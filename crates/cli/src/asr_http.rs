@@ -52,7 +52,7 @@ pub fn diar_refusal(req: DiarRequest, info: &ModelInfo, have_diarizer: bool) -> 
     (!have_diarizer).then(|| NO_DIARIZER.to_string())
 }
 
-/// The loaded diariser, if any. Diarisation runs on Apple Silicon Metal, Intel Arc Vulkan and NVIDIA CUDA.
+/// The loaded diariser, if any. Diarisation runs on Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA.
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub type DiarSlot = Option<lunatic_asr::Diarizer>;
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
@@ -65,7 +65,7 @@ pub fn load_diar_slot(dir: Option<&Path>, device: Option<usize>) -> Result<DiarS
 }
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 pub fn load_diar_slot(dir: Option<&Path>, _device: Option<usize>) -> Result<DiarSlot> {
-    anyhow::ensure!(dir.is_none(), "diarisation needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA");
+    anyhow::ensure!(dir.is_none(), "diarisation needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA");
     Ok(())
 }
 
@@ -85,7 +85,7 @@ pub fn run_diar(slot: &mut DiarSlot, pcm: &[f32]) -> Result<DiarResult> {
 }
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 pub fn run_diar(_slot: &mut DiarSlot, _pcm: &[f32]) -> Result<DiarResult> {
-    bail!("diarisation needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA")
+    bail!("diarisation needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA")
 }
 
 /// Both engines behind the server's one lock, so requests run one at a time.

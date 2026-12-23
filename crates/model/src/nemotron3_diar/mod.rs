@@ -1,5 +1,6 @@
 //! Nemotron-3-Diarization (speaker diarisation): config and reference-data reader.
-//! CPU-side code compiles on every platform; the GPU engine supports Apple Metal and Intel Vulkan.
+//! CPU-side code compiles on every platform; the GPU engine supports Apple Metal and Vulkan
+//! (AMD RDNA 3/3.5 and Intel Arc).
 
 pub mod cache;
 pub mod parity;

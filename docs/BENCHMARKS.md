@@ -293,7 +293,7 @@ This measures warmed, single-request end-to-end tokens/s including prefill and H
 
 ### Nemotron-3-Diarization (speaker diarisation) on Apple Silicon Metal
 
-`nvidia/Nemotron-3-Diarization` labels who spoke when, up to 8 speakers, over whole recordings of any length (offline mode: 340-frame chunks, 40 frames of look-ahead, 264-frame speaker cache). It does not transcribe. `lunatic-local diarize` writes RTTM or JSON, and `transcribe --diarizer` / `serve --diarizer` attach its speakers to Cohere Transcribe 2.0 or Nemotron 3.5 ASR words. Runs on Apple Silicon Metal ([Apple Silicon recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md)), [Intel Arc Vulkan](#nemotron-3-diarization-on-arc-b390) and NVIDIA Blackwell CUDA ([Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)).
+`nvidia/Nemotron-3-Diarization` labels who spoke when, up to 8 speakers, over whole recordings of any length (offline mode: 340-frame chunks, 40 frames of look-ahead, 264-frame speaker cache). It does not transcribe. `lunatic-local diarize` writes RTTM or JSON, and `transcribe --diarizer` / `serve --diarizer` attach its speakers to Cohere Transcribe 2.0 or Nemotron 3.5 ASR words. Runs on Apple Silicon Metal ([Apple Silicon recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md)), [AMD RDNA 3.5 Vulkan](#nemotron-3-diarization-on-amd-rdna-35-radeon-890m), [Intel Arc Vulkan](#nemotron-3-diarization-on-arc-b390) and NVIDIA Blackwell CUDA ([Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)).
 
 All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,719,476,736 B) with `lunatic-local` built `--release --features metal`. Each states the commit it was measured on, named as it is on this branch (based on lunatic-local `c30cd85`); `2916c7d` is the diariser as submitted. The `2916c7d` speed row and the timings, memory, DER and parity that follow it were measured on `2916c7d` on `c30cd85`, in one session with nothing else on the GPU. The other speed rows and the step profile were measured during tuning, on earlier lunatic-local bases.
 
@@ -1109,6 +1109,38 @@ and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](../recipes/qwen4-35b-
 The longer clip repeated 11 s of JFK, 0.5 s of silence, 10 s of Spanish speech and 0.5 s of silence, truncated at 120 s. These are local test clips, not the Apple benchmark recordings. Agreement measures parity with the [reference model](../tools/diar_reference/), not diarization error rate against human labels. The short-clip timing difference was within run-to-run variation.
 
 The Intel path uses 128×128 XMX tiles with 256 threads, two split-K slices for both residual projections, fused FC1 bias/GELU after F16 rounding, and register-resident attention queries and probabilities. Metal keeps its existing dispatches.
+
+### Nemotron-3-Diarization on AMD RDNA 3.5 (Radeon 890M)
+
+[Standalone F16 diarization](../recipes/nemotron-3-diarization/nemotron-3-diarization-rdna35.md) on an AMD Ryzen AI 9 HX 370 with Radeon 890M (`gfx1150`, 16 CUs, 60.43 GiB UMA, `52.43 GiB` TTM limit, Mesa RADV `STRIX1` Vulkan `1.4.363`), built `--release --locked` (default `vulkan` feature). Excludes model load (~0.23 s) and WAV decode. Each row is a warm median after 1 warm-up (`perf_diar --warmup 1 --runs 5 --parity <ref_clip_dir> --json`; the 600 s row uses `--runs 3`) against FP32 Transformers references generated on CPU (`tools/diar_reference/run_reference.py --device cpu --dtype f32`).
+
+| Local 16 kHz mono input | Steps | Total | RTFx | Parity (FP32 reference) |
+|---|---:|---:|---:|---|
+| 600 s, 4 voices (local clip `long600`) | 23 | 780.0 ms (766.7–782.2 ms across 3 invocations; mel 91.9, embed 15.1, steps 759.4, cache 2.7) | 769× | 0.99898 frame agreement (bound 0.98) |
+| 120 s, 4 voices (local clip `en2002b`) | 5 | 169.6 ms (165.5–170.6 ms across 5 invocations) | 707× | 1.00000 frame agreement (bound 0.98) |
+| 22 s, 2 voices (local clip `lisp2m`) | 1 | 23.9 ms | 921× | max \|Δp\| 0.0054 (bound 0.02) |
+| 10 s, one speaker (local clip `memo10s`) | 1 | 19.9 ms | 502× | max \|Δp\| 0.0012 (bound 0.02) |
+| 27.2 s (local clip `odd27_2s1`, last frame padding) | 2 | 48.6 ms | 560× | max \|Δp\| 0.0021 (bound 0.02) |
+
+These are local test clips assembled from `CohereLabs/cohere-transcribe-2.0` FLEURS test audio, not the Apple benchmark recordings or a DER measurement. Agreement measures parity with the [reference model](../tools/diar_reference/), not diarization error rate against human labels. Teacher-forced per-step replay of the four reference dumps matched within worst `|dp|` **0.0053** (bound 0.02); the full GPU live suite (`nemotron3_diar_ops` 12/12, `nemotron3_diar_gpu` 6/6, `diar_live` 2/2, `diar_cli` 2/2, `diar_server` 1/1) passed on this host. Peak memory: 218.9 MiB resident on the GPU at 600 s (the 189.7 MiB F16 weights plus step scratch and the file's 2 KiB / 80 ms embeddings), 440 MB peak RSS.
+
+`profile_step(684)` (one warm `perf_diar --profile` run, median of 15 submits per kind): whole step **31.36 ms**, of which `fc1_gemm` 8.04 ms, `fc2_gemm` 7.59 ms, `qkv_gemm` 6.32 ms, `attn` 4.89 ms, `o_gemm` 3.79 ms, `ln` 1.77 ms, the remaining tail ops < 0.8 ms (RoPE and head split are fused into `qkv_gemm`). The first port measured 48.16 ms for the same step and 236.9 ms (506×) for the 120 s clip.
+
+**RDNA tuning (120 s clip, `--runs 7` A/B unless noted):**
+
+| Change | 120 s total | RTFx |
+|---|---:|---:|
+| Initial RDNA port (128×128 tiles, split-K 2, x = M grid) | 269.9 ms | 445× |
+| Swap grid to x = N, y = M (weight block stays hot in the 2 MiB L2 across token tiles) | 202.5 ms | 593× |
+| Per-role layouts (`64×128` fc1/fc2/o, `128×128` qkv) and single split-K slice for `o_proj`/`fc2` | 185.0 ms | 649× |
+| Fused residual+bias F32 GEMM epilogue, out-of-range N-tile skip, attention Q-tile hoist | 181.5–183.1 ms | 655–661× |
+| Short-step (`< 512` rows) `64×64` layout family; final `--runs 5` row: 179.6 ms | 179.6 ms | 668× |
+| Register-cached plain LayerNorm (`D <= 512`, reads `h` once) | ~177 ms | ~680× |
+| Fused QKV GEMM + head split + RoPE epilogue (removes the `rope_split` pass and qkv intermediate), A-fragment reuse in the WMMA loop | **169.6 ms** | **707×** |
+
+Four split-K slices were slower (296.9 ms) because LayerNorm's partial-sum add grows. With `BN = 128`, N = 684 has 12% padding waste; skipping fully out-of-range N tiles inside the WMMA loop removed it (the epilogue already guarded those tokens). Short clips have few token tiles, so they use `64×64` tiles while long steps keep `64×128`/`128×128` weight reuse. Tried and rejected: a dedicated BK = 64 F16 WMMA shader (larger shared-memory footprint lowered occupancy, 10–40% slower than `qwen4_mm`'s WMMA path, whose practical peak on this GPU is ~6.1 TFLOPS for this shape mix while pure WMMA peaks at ~21.8 TFLOPS); register-staged double buffering in the scratch harness (slower on fc2/o); `128×128`/512-thread tiles and `BN=256` tiles (8 accumulators/spills; slower); register-prefetching K/V in attention (slower); and a 4-subgroup shared-K/V attention (workgroup barriers serialized the loads; 13.7 ms vs 5.2 ms).
+
+**AMD kernels:** `diar_attn_wmma.comp` is a Wave32 16×16×16 WMMA FlashAttention (two 32-lane waves per workgroup, 32 queries per workgroup, query tiles hoisted out of the key loop, skipped accumulator rescale when the softmax peak is unchanged, and `a3` key-count masking for the padded last frame); `nemotron3_diar_ops.comp` covers RoPE, GELU, head, upsampler and a register-cached LayerNorm. `qwen4_mm` gains four RDNA WMMA specializations: `DIAR_GELU` (FC1 fused bias+GELU after F16 rounding, stored through `float16_t` so it stays bit-identical to the separate bias/GELU dispatch on RADV, whose `packHalf2x16` truncates), `DIAR_RESIDUAL` (F32 `o_proj`/`fc2` epilogue adds the previous residual and bias so LayerNorm reads only `h`), `DIAR_QKV_ROPE` (shared-memory head exchange; applies RoPE to Q/K and writes Q/K/V directly in `[head, token, 64]`, bit-identical to the plain GEMM plus `DIAR_OP_QKV_ROPE_SPLIT`), and the `SWAP_GRID` layout switch. Intel XMX (`asr_attn_xmx.comp`, 128×128 tiles, split-K 2) and Metal dispatches are unchanged.
 
 ### Nemotron on Arc B390
 

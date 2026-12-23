@@ -1,7 +1,8 @@
 //! Speaker diarisation with Nemotron-3-Diarization.
 //!
 //! The result types and the word-labelling helpers compile on every platform; [`Diarizer`] exists
-//! on Apple Silicon Metal and Intel Arc Vulkan (`gpu` feature), and NVIDIA CUDA (`cuda` feature).
+//! on Apple Silicon Metal and Vulkan (AMD RDNA 3/3.5, Intel Arc) (`gpu` feature), and NVIDIA CUDA
+//! (`cuda` feature).
 
 use crate::{ModelFamily, ModelInfo};
 use std::path::Path;
@@ -32,7 +33,7 @@ pub fn diarization_support(info: &ModelInfo) -> std::result::Result<(), String> 
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 pub use gpu::Diarizer;
 
-/// Prefer CUDA when available, but let unified builds use Intel Vulkan on a CUDA-less host.
+/// Prefer CUDA when available, but let unified builds use Vulkan on a CUDA-less host.
 #[cfg(feature = "cuda")]
 pub fn cuda_diar_device(device: Option<usize>) -> anyhow::Result<Option<usize>> {
     if let Some(d) = device {
@@ -60,7 +61,7 @@ mod gpu {
         Gpu(model::nemotron3_diar_gpu::Nemotron3DiarGpu, vk::Gpu),
     }
 
-    /// Nemotron-3-Diarization engine (Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA).
+    /// Nemotron-3-Diarization engine (Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan or NVIDIA CUDA).
     pub struct Diarizer {
         inner: DiarInner,
         name: String,

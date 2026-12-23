@@ -1654,7 +1654,7 @@ mod tests {
     }
 
     #[test]
-    fn diariser_is_runnable_on_apple_intel_and_blackwell() {
+    fn diariser_is_runnable_on_apple_amd_intel_and_blackwell() {
         let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
         let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
         assert!(row.status.runnable());
@@ -1688,10 +1688,28 @@ mod tests {
         host.gpus[0].supports_asr = true;
         let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
         assert!(rows.iter().any(|e| e.model.id == "nemotron-3-diarization" && e.status.runnable()));
-        host.matched_target_id = Some("amd-rdna-apu");
-        host.gpus[0].vendor = GpuVendor::Amd;
-        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
-        assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"));
+        for target in ["amd-rdna-apu", "amd-rdna-dgpu"] {
+            host.matched_target_id = Some(target);
+            host.gpus[0].vendor = GpuVendor::Amd;
+            host.gpus[0].supports_asr = true;
+            let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+            assert!(
+                rows.iter().any(|e| e.model.id == "nemotron-3-diarization" && e.status.runnable()),
+                "{target} must list a runnable diariser"
+            );
+            // Without Wave32 WMMA ASR support the diariser is hidden with the rest of the GPU ASR rows.
+            host.gpus[0].supports_asr = false;
+            let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+            assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"), "{target} without ASR");
+            host.gpus[0].supports_asr = true;
+        }
+        let mut text_host = mock_mac(32.0, 23.0);
+        text_host.matched_target_id = Some("amd-rdna-apu");
+        text_host.gpus[0].vendor = GpuVendor::Amd;
+        text_host.gpus[0].backend = BackendKind::Vulkan;
+        text_host.gpus[0].supports_asr = true;
+        let amd_text = render_probe(&text_host, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
+        assert!(marked(&amd_text, "Nemotron-3-Diarization"), "AMD diariser row must carry the marker:\n{amd_text}");
         for (target, cc) in [("nvidia-ampere", (8, 6)), ("nvidia-dgx-spark", (12, 1))] {
             let cuda = mock_cuda_pair("CUDA", 24.0, cc, target, 1);
             let rows = evaluate_fit(&cuda, &ProbeOptions { show_all: true, ..Default::default() });

@@ -28,7 +28,7 @@ fn main() {
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32", "hunyuan_attn"]) {
+    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "diar_attn_wmma", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32", "hunyuan_attn"]) {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
@@ -54,6 +54,9 @@ fn main() {
     for (shader, variant, flags) in [
         ("qwen4_mm", "wmma", &["-DRDNA3_WMMA=1"][..]),
         ("qwen4_mm", "diar", &["-DDIAR_GELU=1"]),
+        ("qwen4_mm", "diar_wmma", &["-DRDNA3_WMMA=1", "-DDIAR_GELU=1"]),
+        ("qwen4_mm", "diar_residual_wmma", &["-DRDNA3_WMMA=1", "-DDIAR_RESIDUAL=1"]),
+        ("qwen4_mm", "diar_qkv_rope_wmma", &["-DRDNA3_WMMA=1", "-DDIAR_QKV_ROPE=1"]),
         ("qwen4_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
         ("nemotron_h_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
         ("qwen4_qsa_idx", "wmma", &["-DRDNA3_WMMA=1"]),
