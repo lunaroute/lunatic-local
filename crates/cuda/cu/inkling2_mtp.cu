@@ -3675,7 +3675,11 @@ __device__ __forceinline__ void ink2_rows_gemm_nt128_body(const Ink2RowsGemmArgs
         __syncwarp();
 
         const uint4* slot = buf + (i % 3) * 128;
+#if LF_ARCH == 1210
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int j = 0; j < 2; ++j) {
             const int c = 4 * j + t;
             if (j == 1) {

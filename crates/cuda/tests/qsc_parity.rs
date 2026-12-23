@@ -3320,10 +3320,13 @@ fn qsc_nvfp4_smallm128_w4a4_and_w4a16_m1_to_192_parity() -> Result<()> {
             for &(_, bytes) in tbl {
                 names.extend(cubin_kernel_names(bytes)?);
             }
-            assert!(
-                names.contains("qsc_gemm_nvfp4_w4a4_rep_smallm128_sm120"),
-                "{arch} missing qsc_gemm_nvfp4_w4a4_rep_smallm128_sm120"
-            );
+            for req in [
+                "qsc_gemm_nvfp4_w4a4_rep_smallm128_sm120",
+                "qsc_gemm_nvfp4_w4a4_rep_m64_sm120",
+                "qsc_gemm_nvfp4_w4a16_rep_m64_sm120",
+            ] {
+                assert!(names.contains(req), "{arch} missing {req}");
+            }
         }
     }
 
@@ -3471,7 +3474,7 @@ fn qsc_nvfp4_smallm128_w4a4_and_w4a16_m1_to_192_parity() -> Result<()> {
                     d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
                     assert_eq!(preq_got, got, "prequant u64::MAX mismatch at rows={rows} cols={cols} m={m}");
 
-                    if m <= 32 {
+                    if m <= 64 {
                         d_out.zero()?;
                         let mut la_sm = cuda::params::QscLinearArgs {
                             codes: lin.codes.ptr(),
@@ -3489,9 +3492,14 @@ fn qsc_nvfp4_smallm128_w4a4_and_w4a16_m1_to_192_parity() -> Result<()> {
                             unpadded_n: 0,
                             x_is_q8: 0,
                         };
+                        let ref_kname = if m > 32 {
+                            "qsc_gemm_nvfp4_w4a4_rep_m64_sm120"
+                        } else {
+                            "qsc_gemm_nvfp4_w4a4_rep_smallm_sm120"
+                        };
                         unsafe {
                             kernels.launch(
-                                "qsc_gemm_nvfp4_w4a4_rep_smallm_sm120",
+                                ref_kname,
                                 &LaunchConfig::new([(rows as u32).div_ceil(32), 1, 1], [64, 1, 1], &stream),
                                 &mut la_sm,
                             )?;
@@ -3559,7 +3567,7 @@ fn qsc_nvfp4_smallm128_w4a4_and_w4a16_m1_to_192_parity() -> Result<()> {
                     nb_s += b * b;
                 }
                 let cos = dot / (na.sqrt() * nb_s.sqrt()).max(1e-30);
-                let is_mxfp8 = if sm == Sm::Sm121a { m >= 128 } else { m >= 256 };
+                let is_mxfp8 = if sm == Sm::Sm121a { m >= 65 } else { m >= 256 };
                 let min_cos = if allow_w4a4 {
                     0.995
                 } else if is_mxfp8 {

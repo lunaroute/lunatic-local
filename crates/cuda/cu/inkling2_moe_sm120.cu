@@ -3110,7 +3110,7 @@ LF_KERNEL(ink2_moe_pack_b_tc, Ink2MoePackBArgs) {
 // - Replaces 256-thread `MEMBAR.GL` with PTX-MCM `bar.cta.sync` + `tid==0` `atom.add.acq_rel.gpu.u32`.
 // - Evaluates all `1..16` tokens' `topk8` in 1 parallel pass (16 half-warps) and scans all 128 `expert_offsets`/`bdesc`
 //   across 4 warps in parallel (`REG <= 64, STACK:0, SHARED < 2.5 KiB`).
-extern "C" __global__ __launch_bounds__(256, 4)
+extern "C" __global__ LF_LB_SM121(256, 4, 2)
 void ink2_moe_prep_128_fast(const __grid_constant__ Ink2MoePrepFusedArgs a) {
     const int blk = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;

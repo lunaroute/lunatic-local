@@ -231,7 +231,7 @@ fn read_opt_scale(g: &Gguf, weight_name: &str) -> Result<Option<f32>> {
 fn upload_small_proj_fast(
     ctx: &Context,
     sm: Sm,
-    quant_trunk: bool,
+    fc_canon: Canonical,
     dg: &Gguf,
     dsc: &Sidecar,
     name: &str,
@@ -240,8 +240,9 @@ fn upload_small_proj_fast(
     let e = dsc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
     let cols = e.dims[0] as usize;
     let rows = e.rows as usize;
-    let want_q8 = (sm == Sm::Sm121a || env_flag("LUNATIC_DF2_Q8_CONV"))
-        && quant_trunk
+    let quant_trunk = !matches!(fc_canon, Canonical::Bf16 | Canonical::F16 | Canonical::F32);
+    let want_q8 = ((sm == Sm::Sm121a && fc_canon == Canonical::Nvfp4)
+        || (env_flag("LUNATIC_DF2_Q8_CONV") && quant_trunk))
         && !env_flag("LUNATIC_DF2_BF16_CONV");
     if want_q8 && matches!(e.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32) && (cols & 63) == 0 {
         let src_rb = (cols / e.canonical.block_elems() as usize) * e.canonical.block_bytes() as usize;
@@ -730,7 +731,7 @@ impl GlimmerDFlash2Cuda {
         let w_fc = QscLinear::upload_full(ctx, dsc, "fc.weight", fc_sc, true)?;
         ensure!(w_fc.rows == h && w_fc.cols == n_taps * h, "DFlash-2 fc.weight shape [{}, {}] != [{h}, {}]", w_fc.rows, w_fc.cols, n_taps * h);
         let sm = ctx.device().sm()?;
-        let quant_trunk = !matches!(w_fc.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32);
+        let fc_canon = w_fc.canonical;
         let enc_norm = upload_f32s(ctx, &gguf_f32(dg, "enc.output_norm.weight")?)?;
         let out_norm = upload_f32s(ctx, &gguf_f32(dg, "output_norm.weight")?)?;
 
@@ -752,7 +753,7 @@ impl GlimmerDFlash2Cuda {
             let k_norm = upload_f32s(ctx, &kn)?;
             let attn_conv_base = upload_f32s(ctx, &gguf_f32(dg, &p("attn_conv_base"))?)?;
             let acp_name = p("attn_conv_proj.weight");
-            let w_attn_conv_proj = upload_small_proj_fast(ctx, sm, quant_trunk, dg, dsc, &acp_name)?;
+            let w_attn_conv_proj = upload_small_proj_fast(ctx, sm, fc_canon, dg, dsc, &acp_name)?;
             ensure!(w_attn_conv_proj.rows == dyn_dim && w_attn_conv_proj.cols == h, "{acp_name} dims mismatch");
 
             let q_name = p("attn_q.weight");
@@ -793,7 +794,7 @@ impl GlimmerDFlash2Cuda {
 
             let ffn_conv_base = upload_f32s(ctx, &gguf_f32(dg, &p("ffn_conv_base"))?)?;
             let fcp_name = p("ffn_conv_proj.weight");
-            let w_ffn_conv_proj = upload_small_proj_fast(ctx, sm, quant_trunk, dg, dsc, &fcp_name)?;
+            let w_ffn_conv_proj = upload_small_proj_fast(ctx, sm, fc_canon, dg, dsc, &fcp_name)?;
             let fg_name = p("ffn_gate.weight");
             let fu_name = p("ffn_up.weight");
             let fd_name = p("ffn_down.weight");
@@ -837,7 +838,7 @@ impl GlimmerDFlash2Cuda {
             });
         }
 
-        let w_sel_hidden = upload_small_proj_fast(ctx, sm, quant_trunk, dg, dsc, "selector_hidden.weight")?;
+        let w_sel_hidden = upload_small_proj_fast(ctx, sm, fc_canon, dg, dsc, "selector_hidden.weight")?;
         let pred_bytes = gguf_2d_bf16_bytes(dg, "selector_predecessor.weight")?;
         let succ_bytes = gguf_2d_bf16_bytes(dg, "selector_successor.weight")?;
         ensure!(

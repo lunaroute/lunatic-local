@@ -581,7 +581,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void fl_attn_decode_gqa8_part(co
 // so `K` & `V` tiles are read ONCE per 16 tokens (16x KV reuse!), zero div/mod in the K loop, hardware `exp2f`
 // (`MUFU.EX2`) via `LOG2E`-prescaled Q, and branchless unmasked interior tiles!
 // `grid = [ceil(M / toks_per_cta), n_kv, 1], block = [256, 1, 1]` (`group` divides 128, e.g. 1, 2, 4, 8, 16).
-extern "C" __global__ __launch_bounds__(256, 2) void fl_attn_prefill_tc(const __grid_constant__ FlintAttnArgs a) {
+extern "C" __global__ LF_LB_SM121(256, 2, 1) void fl_attn_prefill_tc(const __grid_constant__ FlintAttnArgs a) {
     union SharedBuf {
         struct {
             bf16_t k[32][136];

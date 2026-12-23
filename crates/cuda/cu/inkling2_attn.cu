@@ -894,7 +894,11 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
         for (int nt = 0; nt < 4; ++nt) {
             s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
         }
+#if LF_ARCH == 1210
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ks = 0; ks < 8; ++ks) {
 #pragma unroll
             for (int np = 0; np < 2; ++np) {
@@ -924,7 +928,11 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
                 load_rq(qa, r_qa);
                 load_rq(qb, r_qb);
             }
+#if LF_ARCH == 1210
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
@@ -995,7 +1003,11 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
             l[r] += p_sum[r];
         }
 
+#if LF_ARCH == 1210
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int kk = 0; kk < 2; ++kk) {
             uint32_t pa[4] = {
                 ink2_pack_bf16x2(s[2 * kk][0], s[2 * kk][1]),
@@ -1003,7 +1015,11 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
                 ink2_pack_bf16x2(s[2 * kk + 1][0], s[2 * kk + 1][1]),
                 ink2_pack_bf16x2(s[2 * kk + 1][2], s[2 * kk + 1][3]),
             };
+#if LF_ARCH == 1210
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int dp = 0; dp < 8; ++dp) {
                 uint32_t b[4];
                 ink2_ldsm4_vt(b, s_v[cur], 16 * kk, 16 * dp);
@@ -1275,7 +1291,11 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
         for (int nt = 0; nt < 8; ++nt) {
             s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
         }
+#if LF_ARCH == 1210
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ks = 0; ks < 4; ++ks) {
             int k_off = ks * 32;
 #pragma unroll
@@ -1309,7 +1329,11 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
                 load_rq(qa, r_qa);
                 load_rq(qb, r_qb);
             }
+#if LF_ARCH == 1210
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
@@ -1381,7 +1405,11 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
                 ink2_pack_e4m3x4(s[2][0], s[2][1], s[3][0], s[3][1]),
                 ink2_pack_e4m3x4(s[2][2], s[2][3], s[3][2], s[3][3]),
             };
+#if LF_ARCH == 1210
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int dp = 0; dp < 16; ++dp) {
                 int dim = dp * 8 + g;
                 uint32_t vb0[2] = {
@@ -1398,7 +1426,11 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
                 ink2_pack_e4m3x4(s[6][0], s[6][1], s[7][0], s[7][1]),
                 ink2_pack_e4m3x4(s[6][2], s[6][3], s[7][2], s[7][3]),
             };
+#if LF_ARCH == 1210
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int dp = 0; dp < 16; ++dp) {
                 int dim = dp * 8 + g;
                 uint32_t vb1[2] = {

@@ -1877,10 +1877,10 @@ impl GlimmerCuda {
             let gx = m.div_ceil(wide_toks).max(1);
             if sm_count >= 128 {
                 ((sm_count as usize) / (gx * nkv)).clamp(16, GLIMMER_MAX_SPLIT_K)
-            } else if gx == 1 {
-                ((sm_count as usize) / nkv).clamp(16, GLIMMER_MAX_SPLIT_K)
             } else {
-                ((sm_count as usize * 2) / (gx * nkv)).clamp(12, GLIMMER_MAX_SPLIT_K)
+                // Keep `split_k` invariant with `m == 1` (`48 / 2 = 24` on GB10 -> `1, 2, 3, 4` exact
+                // 48-SM integer waves across `m = 16, 32, 48, 64` and bit-exact `0.00000` parity!).
+                ((sm_count as usize) / nkv).clamp(16, GLIMMER_MAX_SPLIT_K)
             }
         } else if sm_count >= 128 {
             32
@@ -3005,12 +3005,12 @@ impl GlimmerCuda {
         {
             return 0;
         }
-        let trunk_nvfp4 = self
+        let trunk_nvfp4_or_q8 = self
             .weights
             .layers
             .first()
-            .is_some_and(|l| l.w_o.nvfp4_rep_sm120);
-        let default_tree = if matches!(self.kernels.sm, Sm::Sm121a) && trunk_nvfp4 {
+            .is_some_and(|l| l.w_o.nvfp4_rep_sm120 || l.w_o.canonical == Canonical::Q8);
+        let default_tree = if matches!(self.kernels.sm, Sm::Sm121a) && trunk_nvfp4_or_q8 {
             32
         } else {
             16

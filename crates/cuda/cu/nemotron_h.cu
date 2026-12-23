@@ -980,7 +980,7 @@ LF_DEV void nt_moe_up_relu2_m1_impl(const QscMoeArgs& a) {
 
 extern "C" __global__ __launch_bounds__(256, 4) void nt_moe_up_relu2_iq4nl_m1(const __grid_constant__ QscMoeArgs a)   { nt_moe_up_relu2_m1_impl<QSC_FMT_IQ4NL>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void nt_moe_up_relu2_nvfp4_m1(const __grid_constant__ QscMoeArgs a)   { nt_moe_up_relu2_m1_impl<QSC_FMT_NVFP4>(a); }
-extern "C" __global__ __launch_bounds__(256, 4) void nt_moe_up_relu2_generic_m1(const __grid_constant__ QscMoeArgs a) { nt_moe_up_relu2_m1_impl<-1>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void nt_moe_up_relu2_generic_m1(const __grid_constant__ QscMoeArgs a) { nt_moe_up_relu2_m1_impl<-1>(a); }
 
 // 32-row/CTA (`8 warps x 4 rows/warp`) M=1 Ungated ReLU^2 MoE Up-Projection with exact 32-element
 // group Q8_1 quantization (`nt_warp_quant_q8_16`): 2x less x_q8 L1 traffic AND 100% bit-exact parity
@@ -1105,7 +1105,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_q4_0_m1(con
 extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_q5_0_m1(const __grid_constant__ QscMoeArgs a)    { nh_moe_up_relu2_m1_32_impl<QSC_FMT_Q5_0>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_q5_1_m1(const __grid_constant__ QscMoeArgs a)    { nh_moe_up_relu2_m1_32_impl<QSC_FMT_Q5_1>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_nvfp4_m1(const __grid_constant__ QscMoeArgs a)   { nh_moe_up_relu2_m1_32_impl<QSC_FMT_NVFP4>(a); }
-extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_generic_m1(const __grid_constant__ QscMoeArgs a) { nh_moe_up_relu2_m1_32_impl<-1>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void nh_moe_up_relu2_generic_m1(const __grid_constant__ QscMoeArgs a) { nh_moe_up_relu2_m1_32_impl<-1>(a); }
 
 // Batched Prefill Ungated `ReLU^2` MoE Up-Projection (grouped by expert, 8-token weight reuse!).
 // Uses CSR `expert_offsets[0..n_experts]` + `dst2src` and 32-element group Q8_1 quantization

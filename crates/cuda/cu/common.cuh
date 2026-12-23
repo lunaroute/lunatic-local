@@ -13,6 +13,12 @@
 #define LF_ARCH 0
 #endif
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1210)
+#define LF_LB_SM121(t, b_def, b_121) __launch_bounds__((t), (b_121))
+#else
+#define LF_LB_SM121(t, b_def, b_121) __launch_bounds__((t), (b_def))
+#endif
+
 #define LF_KERNEL(name, Args) extern "C" __global__ void name(const __grid_constant__ Args a)
 #define LF_DEV static __device__ __forceinline__
 

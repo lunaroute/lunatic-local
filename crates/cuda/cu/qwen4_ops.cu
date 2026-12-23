@@ -1276,7 +1276,7 @@ LF_DEV void q4_hc_down_k_impl(const Q4HcArgs& a) {
 
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q5k_m1(const __grid_constant__ Q4HcArgs a) { q4_hc_down_k_impl<true, 1>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q5k_m2(const __grid_constant__ Q4HcArgs a) { q4_hc_down_k_impl<true, 2>(a); }
-extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q5k_m3(const __grid_constant__ Q4HcArgs a) { q4_hc_down_k_impl<true, 3>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void q4_hc_down_q5k_m3(const __grid_constant__ Q4HcArgs a) { q4_hc_down_k_impl<true, 3>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q5k_m4(const __grid_constant__ Q4HcArgs a) { q4_hc_down_k_impl<true, 4>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q4k_m1(const __grid_constant__ Q4HcArgs a) { q4_hc_down_k_impl<false, 1>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_down_q4k_m2(const __grid_constant__ Q4HcArgs a) { q4_hc_down_k_impl<false, 2>(a); }
@@ -3152,7 +3152,7 @@ LF_DEV void q4_gdn_wy32_scan_impl(const Q4GdnArgs& a) {
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void q4_gdn_wy32_scan_ns2(const __grid_constant__ Q4GdnArgs a) { q4_gdn_wy32_scan_impl<2>(a); }
+extern "C" __global__ LF_LB_SM121(256, 2, 1) void q4_gdn_wy32_scan_ns2(const __grid_constant__ Q4GdnArgs a) { q4_gdn_wy32_scan_impl<2>(a); }
 extern "C" __global__ __launch_bounds__(128, 2) void q4_gdn_wy32_scan_ns4(const __grid_constant__ Q4GdnArgs a) { q4_gdn_wy32_scan_impl<4>(a); }
 
 // GDN per-head `RMSNorm(delta_out, ssm_norm) * sigmoid(z)` -> `out_bf16` + `Q8_1_16` `(out_q8, out_ds)`.
