@@ -551,6 +551,7 @@ fn main() -> Result<()> {
             bail!("`bench` matvec sweep is Vulkan-only; use `perf_inkling --model <ckpt_dir>` for CUDA benchmarks");
         }
         Some("serve") => {
+            serve::http::watch_proxy_parent()?;
             let model_str = positional.get(1).context("model path required")?;
             let model_path = Path::new(model_str);
             let host_str = flag_str("--host").unwrap_or_else(|| "127.0.0.1".to_string());

@@ -1,9 +1,11 @@
 //! Proxy configuration, discovery and residency.
 
+mod child;
 pub mod config;
 mod discovery;
 pub mod registry;
 mod route;
+mod upstream;
 
 #[cfg(test)]
 pub(crate) mod fixtures;

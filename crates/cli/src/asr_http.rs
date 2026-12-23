@@ -348,6 +348,7 @@ pub fn serve_asr_http(
     default_max_tokens: usize,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr).with_context(|| format!("bind {bind_addr}"))?;
+    serve::http::report_proxy_addr(listener.local_addr()?)?;
     let info = Arc::new(engine.info().clone());
     let have_diarizer = diar_loaded(&diarizer);
     let engines = Arc::new(Mutex::new(Engines { asr: engine, diar: diarizer }));

@@ -131,8 +131,11 @@ vk = { path = "../vk", optional = true }
 serve = { path = "../serve", default-features = false }
 serde_json.workspace = true
 tokenizer = { path = "../tokenizer" }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "io-util", "process", "signal", "sync", "time"] }
 hyper = { version = "1", features = ["http1", "server", "client"] }
+bytes = "1"
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 half.workspace = true
 yaml-rust2 = { version = "0.11", default-features = false }
 

@@ -304,6 +304,50 @@ fn clamp_max_tokens(raw: u64, max_model_len: u32) -> usize {
     raw.min(max_model_len as u64) as usize
 }
 
+/// Exit when the supervising proxy closes this child's private readiness socket.
+///
+/// Only active for Linux/macOS proxy children (`LUNATIC_PROXY_CHILD=1`); standalone serves are unaffected.
+pub fn watch_proxy_parent() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if std::env::var("LUNATIC_PROXY_CHILD").ok().as_deref() == Some("1") {
+        let fd = unsafe { libc::dup(0) };
+        anyhow::ensure!(fd >= 0, "duplicate proxy child socket: {}", std::io::Error::last_os_error());
+        std::thread::Builder::new()
+            .name("proxy-parent-watch".into())
+            .spawn(move || loop {
+                let mut byte = 0u8;
+                let n = unsafe { libc::read(fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
+                if n > 0 {
+                    continue;
+                }
+                if n < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                std::process::exit(0);
+            })
+            .map_err(|e| anyhow::anyhow!("spawn proxy parent watcher: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Publish the bound listener's port to the supervising proxy over the private child socket.
+pub fn report_proxy_addr(addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if std::env::var("LUNATIC_PROXY_CHILD").ok().as_deref() == Some("1") {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        anyhow::ensure!(addr.port() != 0, "cannot report proxy child port 0");
+        let fd = unsafe { libc::dup(0) };
+        anyhow::ensure!(fd >= 0, "duplicate proxy child socket: {}", std::io::Error::last_os_error());
+        let mut socket = unsafe { std::fs::File::from_raw_fd(fd) };
+        socket.write_all(&addr.port().to_be_bytes())?;
+        socket.flush()?;
+    }
+    Ok(())
+}
+
 pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
     serve_with_opts(engine, std::net::SocketAddr::from(([127, 0, 0, 1], port)), None).await
 }
@@ -374,6 +418,7 @@ pub async fn serve_with_opts(
     default_effort: Option<String>,
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    report_proxy_addr(listener.local_addr()?)?;
     let ctx = SrvCtx::new(engine, default_effort);
     #[cfg(unix)]
     let mut shutdown_rx = subscribe_shutdown_signal();
