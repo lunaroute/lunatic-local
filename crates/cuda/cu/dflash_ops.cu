@@ -845,12 +845,13 @@ extern "C" __global__ __launch_bounds__(256, 1) void df_selector_tree(const __gr
 
 // One CTA per 512-byte stripe. Warp r copies selected row r. Read the
 // whole stripe before writing so overlapping moves are safe, even on wrap.
-// b0,b1 = SWA/global KV, b2 = taps, b3 = packed source rows (4 bits each).
+// b0,b1 = SWA/global KV, b2 = taps, b3 = packed source rows lo4 (4 bits each),
+// b6 = optional packed source rows hi4 (4 bits each, supporting physical tree slots 0..32+).
 // b4 = stripes per KV row, b5 = tap row stride in uint4s.
 // a0..5 = pos, count, SWA layers, total layers, ring length, global length.
 extern "C" __global__ __launch_bounds__(512, 1) void gl_commit_path(const __grid_constant__ AsrOpArgs a) {
     uint32_t r = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    uint32_t src = (a.b3 >> (4 * r)) & 15u;
+    uint32_t src = (uint32_t)(((a.b3 >> (4 * r)) & 15ull) | (((a.b6 >> (4 * r)) & 15ull) << 4));
     uint32_t kv_stripes = a.b4;
     uint32_t layer = blockIdx.x / kv_stripes;
     uint4* base;

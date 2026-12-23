@@ -1,6 +1,7 @@
 //! Single-slot 48-visit Inkling 2 (`sm_120a` Blackwell CUDA) runner with CUDA Graph decode.
 
 use crate::config::{Inkling2Config, Inkling2QuantConfig};
+pub use crate::host::inkling_sample_seed;
 use crate::params::*;
 use crate::qwen4_config::DFlash2Config;
 use crate::qwen4_dflash2::Qwen4DFlash2;

@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const DF2_MAX_BLOCK: usize = 16;
+const DF2_MAX_TREE_NODES: usize = 32;
 const DF2_TOPK_CHUNKS: usize = 32;
 const DF2_DEFAULT_SHORTLIST: usize = 49_152;
 const DF2_DYNAMIC_RING: usize = 4_096;
@@ -55,12 +56,16 @@ impl GlimmerDFlash2Config {
     }
 
     pub fn from_gguf(g: &Gguf, target_vocab: usize) -> Result<Self> {
+        Self::from_gguf_with_target(g, None, target_vocab)
+    }
+
+    pub fn from_gguf_with_target(dg: &Gguf, g_tgt: Option<&Gguf>, target_vocab: usize) -> Result<Self> {
         ensure!(
-            Self::is_dflash2_gguf(g),
+            Self::is_dflash2_gguf(dg),
             "{} is not a DFlash-2 GGUF (expected general.architecture=dflash + selector_hidden.weight)",
-            g.path.display()
+            dg.path.display()
         );
-        let m = &g.meta;
+        let m = &dg.meta;
         let req = |k: &str| -> Result<u32> {
             m.get_u32(&format!("dflash.{k}"))
                 .with_context(|| format!("missing dflash.{k}"))
@@ -81,11 +86,15 @@ impl GlimmerDFlash2Config {
         let logit_scale = std::env::var("LUNATIC_DF2_LOGIT_SCALE")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| m.get_f32("dflash.logit_scale").unwrap_or(1.0));
+            .or_else(|| m.get_f32("dflash.logit_scale"))
+            .or_else(|| g_tgt.and_then(|gt| gt.meta.get_f32("muse-glimmer.logit_scale")))
+            .unwrap_or(1.0);
         let final_logit_softcapping = std::env::var("LUNATIC_DF2_SOFTCAP")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| m.get_f32("dflash.final_logit_softcapping").unwrap_or(0.0));
+            .or_else(|| m.get_f32("dflash.final_logit_softcapping"))
+            .or_else(|| g_tgt.and_then(|gt| gt.meta.get_f32("muse-glimmer.final_logit_softcapping")))
+            .unwrap_or(0.0);
         let sliding_window = m.get_u32("dflash.attention.sliding_window").unwrap_or(2048) as usize;
         let causal = m.get_bool("dflash.attention.causal").unwrap_or(false);
         let target_layers: Vec<usize> = m
@@ -613,6 +622,8 @@ pub struct GlimmerDFlash2Cuda {
     d_part_ids: DeviceBuffer,
     d_top_vals: DeviceBuffer,
     d_top_ids: DeviceBuffer,
+    d_trans: DeviceBuffer,
+    d_tree_frame: DeviceBuffer,
     d_out_block: DeviceBuffer,
     d_tree_parents: DeviceBuffer,
     d_splitk: DeviceBuffer,
@@ -620,12 +631,17 @@ pub struct GlimmerDFlash2Cuda {
     fixed_taps_ptr: u64,
     commit_warmed: [bool; DF2_MAX_BLOCK + 1],
     commit_graphs: [Option<GraphExec>; DF2_MAX_BLOCK + 1],
+    viterbi_captured_mode: Option<bool>,
     propose8_warmed: bool,
     propose16_warmed: bool,
     propose16_tree_warmed: bool,
+    propose32_tree_warmed: bool,
     propose8_graph: Option<GraphExec>,
     propose16_graph: Option<GraphExec>,
     propose16_tree_graph: Option<GraphExec>,
+    propose32_tree_graph: Option<GraphExec>,
+    tree16_graph_dst: Option<(u64, u64, u32)>,
+    tree32_graph_dst: Option<(u64, u64, u32)>,
 }
 
 impl GlimmerDFlash2Cuda {
@@ -642,7 +658,7 @@ impl GlimmerDFlash2Cuda {
         eff_free_budget: Option<usize>,
     ) -> Result<Self> {
         let vocab = target_w_out.rows;
-        let cfg = GlimmerDFlash2Config::from_gguf(dg, vocab)?;
+        let cfg = GlimmerDFlash2Config::from_gguf_with_target(dg, Some(g_tgt), vocab)?;
         let h = cfg.h;
         let inter = cfg.inter;
         let nh = cfg.nh;
@@ -863,8 +879,10 @@ impl GlimmerDFlash2Cuda {
             d_part_ids: DeviceBuffer::alloc(ctx, (max_steps * DF2_TOPK_CHUNKS * 16 * 4).max(64))?,
             d_top_vals: DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?,
             d_top_ids: DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?,
-            d_out_block: DeviceBuffer::alloc(ctx, (bs * 4).max(64))?,
-            d_tree_parents: DeviceBuffer::alloc(ctx, (bs * 4).max(64))?,
+            d_trans: DeviceBuffer::alloc(ctx, 16 * 1024)?,
+            d_tree_frame: DeviceBuffer::alloc(ctx, 256)?,
+            d_out_block: DeviceBuffer::alloc(ctx, DF2_MAX_TREE_NODES * 4)?,
+            d_tree_parents: DeviceBuffer::alloc(ctx, DF2_MAX_TREE_NODES * 4)?,
             d_splitk: DeviceBuffer::alloc(
                 ctx,
                 (mc.next_multiple_of(8) * n_taps * h * 2 + mc * h * 4 * 4 + 4 * 1024 * 1024).max(16 * 1024 * 1024),
@@ -873,12 +891,17 @@ impl GlimmerDFlash2Cuda {
             fixed_taps_ptr,
             commit_warmed: [false; DF2_MAX_BLOCK + 1],
             commit_graphs: std::array::from_fn(|_| None),
+            viterbi_captured_mode: None,
             propose8_warmed: false,
             propose16_warmed: false,
             propose16_tree_warmed: false,
+            propose32_tree_warmed: false,
             propose8_graph: None,
             propose16_graph: None,
             propose16_tree_graph: None,
+            propose32_tree_graph: None,
+            tree16_graph_dst: None,
+            tree32_graph_dst: None,
         })
     }
 
@@ -939,6 +962,8 @@ impl GlimmerDFlash2Cuda {
             + self.d_part_ids.len()
             + self.d_top_vals.len()
             + self.d_top_ids.len()
+            + self.d_trans.len()
+            + self.d_tree_frame.len()
             + self.d_out_block.len()
             + self.d_tree_parents.len()
             + self.d_splitk.len()
@@ -1163,7 +1188,7 @@ impl GlimmerDFlash2Cuda {
         target_embed: &MemBuffer,
         target_w_out: &QscLinear,
         block_m: usize,
-        tree: bool,
+        tree_nodes: Option<usize>,
     ) -> Result<()> {
         let h = self.cfg.h;
         let inter = self.cfg.inter;
@@ -1634,24 +1659,25 @@ impl GlimmerDFlash2Cuda {
             i3: top_k,
             ..Default::default()
         };
+        let default_tree_temp = if self.cfg.logit_scale < 0.5 { 2.0 } else { 0.5 };
         let tree_temp: f32 = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0.5);
-        let tree = tree && block_m == 16 && self.cfg.block_size == 16;
-        let mut swalk = GlimmerDf2Args {
+            .unwrap_or(default_tree_temp);
+        let use_viterbi = std::env::var("LUNATIC_GLIMMER_VITERBI")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        let tree_n = tree_nodes.filter(|&tn| matches!(tn, 16 | 32) && block_m == 16 && self.cfg.block_size == 16);
+        let mut trans_args = GlimmerDf2Args {
             p0: self.d_frame.ptr(),
             p1: self.d_sel_h.ptr(),
             p2: self.pred_book.ptr(),
             p3: self.succ_book.ptr(),
-            p4: self.d_top_vals.ptr(),
             p5: self.d_top_ids.ptr(),
-            p6: self.d_out_block.ptr(),
-            p7: if tree { self.d_tree_parents.ptr() } else { 0 },
+            p8: self.d_trans.ptr(),
             i0: steps as i32,
             i1: self.cfg.selector_rank as i32,
             i2: top_k,
-            f0: if tree { tree_temp } else { 1.0 },
             ..Default::default()
         };
         unsafe {
@@ -1665,11 +1691,73 @@ impl GlimmerDFlash2Cuda {
                 &pdl_cfg([steps as u32, 1, 1], [256, 1, 1], stream, use_pdl),
                 &mut t2,
             )?;
-            kernels.launch(
-                if tree { "gl_df2_selector_tree" } else { "gl_df2_selector_walk" },
-                &pdl_cfg([1, 1, 1], [256, 1, 1], stream, use_pdl),
-                &mut swalk,
-            )?;
+            if let Some(tn) = tree_n {
+                kernels.launch(
+                    "gl_df2_transitions",
+                    &pdl_cfg([16, steps as u32, 1], [256, 1, 1], stream, use_pdl),
+                    &mut trans_args,
+                )?;
+                let mut stree = GlimmerDf2Args {
+                    p0: self.d_frame.ptr(),
+                    p4: self.d_top_vals.ptr(),
+                    p5: self.d_top_ids.ptr(),
+                    p6: self.d_out_block.ptr(),
+                    p7: self.d_tree_parents.ptr(),
+                    p8: self.d_tree_frame.ptr(),
+                    p9: self.d_trans.ptr(),
+                    i0: steps as i32,
+                    i2: top_k,
+                    i3: tn as i32,
+                    f0: tree_temp,
+                    ..Default::default()
+                };
+                kernels.launch(
+                    "gl_df2_selector_tree",
+                    &pdl_cfg([1, 1, 1], [256, 1, 1], stream, use_pdl),
+                    &mut stree,
+                )?;
+            } else if use_viterbi {
+                kernels.launch(
+                    "gl_df2_transitions",
+                    &pdl_cfg([16, steps as u32, 1], [256, 1, 1], stream, use_pdl),
+                    &mut trans_args,
+                )?;
+                let mut svit = GlimmerDf2Args {
+                    p0: self.d_frame.ptr(),
+                    p4: self.d_top_vals.ptr(),
+                    p5: self.d_top_ids.ptr(),
+                    p6: self.d_out_block.ptr(),
+                    p8: self.d_trans.ptr(),
+                    i0: steps as i32,
+                    i2: top_k,
+                    ..Default::default()
+                };
+                kernels.launch(
+                    "gl_df2_selector_viterbi",
+                    &pdl_cfg([1, 1, 1], [256, 1, 1], stream, use_pdl),
+                    &mut svit,
+                )?;
+            } else {
+                let mut swalk = GlimmerDf2Args {
+                    p0: self.d_frame.ptr(),
+                    p1: self.d_sel_h.ptr(),
+                    p2: self.pred_book.ptr(),
+                    p3: self.succ_book.ptr(),
+                    p4: self.d_top_vals.ptr(),
+                    p5: self.d_top_ids.ptr(),
+                    p6: self.d_out_block.ptr(),
+                    i0: steps as i32,
+                    i1: self.cfg.selector_rank as i32,
+                    i2: top_k,
+                    f0: 1.0,
+                    ..Default::default()
+                };
+                kernels.launch(
+                    "gl_df2_selector_walk",
+                    &pdl_cfg([1, 1, 1], [256, 1, 1], stream, use_pdl),
+                    &mut swalk,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1697,6 +1785,17 @@ impl GlimmerDFlash2Cuda {
             self.cfg.block_size.min(eff_nd + 1).max(2)
         };
 
+        let use_viterbi = std::env::var("LUNATIC_GLIMMER_VITERBI")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        if self.viterbi_captured_mode != Some(use_viterbi) {
+            self.viterbi_captured_mode = Some(use_viterbi);
+            self.propose8_warmed = false;
+            self.propose16_warmed = false;
+            self.propose8_graph = None;
+            self.propose16_graph = None;
+        }
+
         if !self.mask_embed_ready {
             let row_bytes = self.cfg.h * 2;
             let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
@@ -1704,7 +1803,7 @@ impl GlimmerDFlash2Cuda {
             self.mask_embed_ready = true;
         }
 
-        let frame = [pos as u32, anchor, 0u32, 0u32];
+        let frame = [pos as u32, anchor, pos as u32, 0u32];
         self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
 
         let use_graph = !env_flag("INK_NO_GRAPH") && matches!(block_m, 8 | 16);
@@ -1712,36 +1811,36 @@ impl GlimmerDFlash2Cuda {
             if let Some(exec) = &self.propose16_graph {
                 exec.launch(stream)?;
             } else if !self.propose16_warmed {
-                self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, false)?;
+                self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, None)?;
                 self.propose16_warmed = true;
             } else {
                 self.propose16_graph = try_capture_graph(stream, || {
-                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, false)
+                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, None)
                 })?;
                 if let Some(exec) = &self.propose16_graph {
                     exec.launch(stream)?;
                 } else {
-                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, false)?;
+                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, None)?;
                 }
             }
         } else if use_graph && block_m == 8 {
             if let Some(exec) = &self.propose8_graph {
                 exec.launch(stream)?;
             } else if !self.propose8_warmed {
-                self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8, false)?;
+                self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8, None)?;
                 self.propose8_warmed = true;
             } else {
                 self.propose8_graph = try_capture_graph(stream, || {
-                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8, false)
+                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8, None)
                 })?;
                 if let Some(exec) = &self.propose8_graph {
                     exec.launch(stream)?;
                 } else {
-                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8, false)?;
+                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 8, None)?;
                 }
             }
         } else {
-            self.launch_propose_body(kernels, stream, target_embed, target_w_out, block_m, false)?;
+            self.launch_propose_body(kernels, stream, target_embed, target_w_out, block_m, None)?;
         }
         Ok((1 + eff_nd, self.d_out_block.ptr()))
     }
@@ -1767,8 +1866,144 @@ impl GlimmerDFlash2Cuda {
         self.read_proposed_block(want, out_block)
     }
 
-    /// Propose a 16-node DFlash-2 tree (parent-before-child order, `out_block[0]` = anchor)
-    /// using best-first selector expansion; returns `(want, parents[1..want])`.
+    fn launch_propose_tree_and_copy(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_embed: &MemBuffer,
+        target_w_out: &QscLinear,
+        tree_nodes: usize,
+        dst_tokens_ptr: u64,
+        dst_frame_ptr: u64,
+    ) -> Result<()> {
+        self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, Some(tree_nodes))?;
+        if dst_tokens_ptr != 0 {
+            copy_dtod_async(dst_tokens_ptr, self.d_out_block.ptr(), tree_nodes * 4, stream)?;
+        }
+        if dst_frame_ptr != 0 {
+            copy_dtod_async(dst_frame_ptr, self.d_tree_frame.ptr(), (3 + tree_nodes) * 4, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Enqueue a zero-sync `16`- or `32`-node best-first DFlash-2 tree proposal directly into
+    /// target `dst_tokens_ptr` (`[tree_nodes] u32`) and `dst_frame_ptr` (`[pos0, tree_nodes, 1, anc_mask...]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_propose_tree_block(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_embed: &MemBuffer,
+        target_w_out: &QscLinear,
+        anchor: u32,
+        cur_pos: usize,
+        tree_nodes: usize,
+        dst_tokens_ptr: u64,
+        dst_frame_ptr: u64,
+    ) -> Result<usize> {
+        ensure!(
+            matches!(tree_nodes, 16 | 32),
+            "unsupported Glimmer DFlash-2 tree_nodes={tree_nodes} (expected 16 or 32)"
+        );
+        ensure!(self.cfg.block_size == 16, "DFlash-2 tree requires block_size=16");
+        if !self.mask_embed_ready {
+            let row_bytes = self.cfg.h * 2;
+            let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
+            copy_dtod_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
+            self.mask_embed_ready = true;
+        }
+        let frame = [cur_pos as u32, anchor, cur_pos as u32, 0u32];
+        self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
+
+        let default_tree_temp = if self.cfg.logit_scale < 0.5 { 2.0 } else { 0.5 };
+        let tree_temp: f32 = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default_tree_temp);
+        let dst_key = (dst_tokens_ptr, dst_frame_ptr, tree_temp.to_bits());
+        let use_graph = !env_flag("INK_NO_GRAPH");
+        if use_graph && tree_nodes == 16 {
+            if self.tree16_graph_dst != Some(dst_key) {
+                self.tree16_graph_dst = Some(dst_key);
+                self.propose16_tree_warmed = false;
+                self.propose16_tree_graph = None;
+            }
+            if let Some(exec) = &self.propose16_tree_graph {
+                exec.launch(stream)?;
+            } else if !self.propose16_tree_warmed {
+                self.launch_propose_tree_and_copy(
+                    kernels, stream, target_embed, target_w_out, 16, dst_tokens_ptr, dst_frame_ptr,
+                )?;
+                self.propose16_tree_warmed = true;
+            } else {
+                self.propose16_tree_graph = try_capture_graph(stream, || {
+                    self.launch_propose_tree_and_copy(
+                        kernels, stream, target_embed, target_w_out, 16, dst_tokens_ptr, dst_frame_ptr,
+                    )
+                })?;
+                if let Some(exec) = &self.propose16_tree_graph {
+                    exec.launch(stream)?;
+                } else {
+                    self.launch_propose_tree_and_copy(
+                        kernels, stream, target_embed, target_w_out, 16, dst_tokens_ptr, dst_frame_ptr,
+                    )?;
+                }
+            }
+        } else if use_graph && tree_nodes == 32 {
+            if self.tree32_graph_dst != Some(dst_key) {
+                self.tree32_graph_dst = Some(dst_key);
+                self.propose32_tree_warmed = false;
+                self.propose32_tree_graph = None;
+            }
+            if let Some(exec) = &self.propose32_tree_graph {
+                exec.launch(stream)?;
+            } else if !self.propose32_tree_warmed {
+                self.launch_propose_tree_and_copy(
+                    kernels, stream, target_embed, target_w_out, 32, dst_tokens_ptr, dst_frame_ptr,
+                )?;
+                self.propose32_tree_warmed = true;
+            } else {
+                self.propose32_tree_graph = try_capture_graph(stream, || {
+                    self.launch_propose_tree_and_copy(
+                        kernels, stream, target_embed, target_w_out, 32, dst_tokens_ptr, dst_frame_ptr,
+                    )
+                })?;
+                if let Some(exec) = &self.propose32_tree_graph {
+                    exec.launch(stream)?;
+                } else {
+                    self.launch_propose_tree_and_copy(
+                        kernels, stream, target_embed, target_w_out, 32, dst_tokens_ptr, dst_frame_ptr,
+                    )?;
+                }
+            }
+        } else {
+            self.launch_propose_tree_and_copy(
+                kernels, stream, target_embed, target_w_out, tree_nodes, dst_tokens_ptr, dst_frame_ptr,
+            )?;
+        }
+        Ok(tree_nodes)
+    }
+
+    pub fn read_proposed_tree(
+        &self,
+        tree_nodes: usize,
+        out_block: &mut Vec<u32>,
+        out_parents: &mut [u32; 32],
+    ) -> Result<()> {
+        ensure!(
+            (1..=DF2_MAX_TREE_NODES).contains(&tree_nodes),
+            "invalid tree_nodes={tree_nodes}"
+        );
+        out_block.resize(tree_nodes, 0);
+        self.d_out_block.read(0, bytemuck::cast_slice_mut(&mut out_block[..tree_nodes]))?;
+        *out_parents = [0u32; 32];
+        self.d_tree_parents.read(0, bytemuck::cast_slice_mut(&mut out_parents[..tree_nodes]))?;
+        Ok(())
+    }
+
+    /// Synchronously propose a `16`- or `32`-node DFlash-2 tree (`out_block[0] = anchor`,
+    /// `out_parents[0] = 0`, `out_parents[i] = parent(i)` for `1..tree_nodes`).
+    #[allow(clippy::too_many_arguments)]
     pub fn propose_tree_block(
         &mut self,
         kernels: &Kernels,
@@ -1777,49 +2012,23 @@ impl GlimmerDFlash2Cuda {
         target_w_out: &QscLinear,
         anchor: u32,
         pos: usize,
-        n_draft: usize,
+        tree_nodes: usize,
         out_block: &mut Vec<u32>,
-        out_parents: &mut [u32; 16],
+        out_parents: &mut [u32; 32],
     ) -> Result<usize> {
-        let max_nd = (self.cfg.block_size - 1).min(DF2_MAX_BLOCK - 1);
-        let eff_nd = n_draft.clamp(1, max_nd);
-        let want = 1 + eff_nd;
-        if !self.mask_embed_ready {
-            let row_bytes = self.cfg.h * 2;
-            let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
-            copy_dtod_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
-            self.mask_embed_ready = true;
-        }
-        let frame = [pos as u32, anchor, 0u32, 0u32];
-        self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
-        let use_graph = !env_flag("INK_NO_GRAPH");
-        if use_graph {
-            if let Some(exec) = &self.propose16_tree_graph {
-                exec.launch(stream)?;
-            } else if !self.propose16_tree_warmed {
-                self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, true)?;
-                self.propose16_tree_warmed = true;
-            } else {
-                self.propose16_tree_graph = try_capture_graph(stream, || {
-                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, true)
-                })?;
-                if let Some(exec) = &self.propose16_tree_graph {
-                    exec.launch(stream)?;
-                } else {
-                    self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, true)?;
-                }
-            }
-        } else {
-            self.launch_propose_body(kernels, stream, target_embed, target_w_out, 16, true)?;
-        }
+        let want = self.enqueue_propose_tree_block(
+            kernels,
+            stream,
+            target_embed,
+            target_w_out,
+            anchor,
+            pos,
+            tree_nodes,
+            0,
+            0,
+        )?;
         stream.synchronize()?;
-        out_block.resize(want, 0);
-        self.d_out_block.read(0, bytemuck::cast_slice_mut(&mut out_block[..want]))?;
-        let mut parents = [0u32; 16];
-        if want > 1 {
-            self.d_tree_parents.read(0, bytemuck::cast_slice_mut(&mut parents[1..want]))?;
-        }
-        *out_parents = parents;
+        self.read_proposed_tree(want, out_block, out_parents)?;
         Ok(want)
     }
 }
