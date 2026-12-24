@@ -352,7 +352,7 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
             }
-            Self::Glimmer(_) => bail!("Glimmer is text only"),
+            Self::Glimmer(r) => r.eval_logits_mm(segs),
             Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
             Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
             Self::Hunyuan(_) => bail!("Hy-MT3 is text-only and does not support vision"),
@@ -371,7 +371,7 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
             }
-            Self::Glimmer(_) => bail!("Glimmer is text only"),
+            Self::Glimmer(r) => r.chat_stream_mm(segs, max_new, sample, sink),
             Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
             Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
             Self::Hunyuan(_) => bail!("Hy-MT3 is text-only and does not support vision"),
@@ -583,7 +583,11 @@ fn split_prompt_with_images_tokens(
                     text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
                 }
             }
-            ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
+            ModelDialect::Glimmer => {
+                text_strs[i].push_str("<|image_start|>");
+                text_strs[i + 1].insert_str(0, "<|image_end|>");
+            }
+            ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::NemotronDecision => {}
             ModelDialect::Mistral => {
                 text_strs[i].push_str("[IMG]");
             }
@@ -786,7 +790,7 @@ pub fn plan_vulkan_moe(
     Ok(Some(plan))
 }
 
-/// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`).
+/// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`, `muse-glimmer`).
 fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
     if model.is_dir() {
         for cand in ["mmproj-F16.gguf", "mmproj-BF16.gguf", "mmproj-model-f16.gguf"] {
@@ -795,12 +799,27 @@ fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
                 return Some(p);
             }
         }
+        return None;
     }
     let dir = model.parent()?;
     let stem = model.file_stem()?.to_str()?;
-    // Strip shard suffix (`-00001-of-00002`) and quant suffix (`-UD-...`, `-IQ...`, `-Q4...`, `-Q8...`, `-F16`, `-BF16`)
+    // Strip shard suffix (`-00001-of-00002`) and quant suffix (`-UD-...`, `-INT4-...`, `-IQ...`, `-Q4...`, `-Q8...`, `-F16`, `-BF16`)
     let mut base = stem;
-    for marker in ["-00001-of-", "-UD-", "-IQ", "-Q2_", "-Q3_", "-Q4_", "-Q5_", "-Q6_", "-Q8_", "-BF16", "-F16", "-NVFP4"] {
+    for marker in [
+        "-00001-of-",
+        "-UD-",
+        "-INT4-",
+        "-IQ",
+        "-Q2_",
+        "-Q3_",
+        "-Q4_",
+        "-Q5_",
+        "-Q6_",
+        "-Q8_",
+        "-BF16",
+        "-F16",
+        "-NVFP4",
+    ] {
         if let Some(idx) = base.find(marker) {
             base = &base[..idx];
         }
@@ -808,11 +827,31 @@ fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
     let candidates = [
         dir.join(format!("{base}-mmproj-F16.gguf")),
         dir.join(format!("{base}-mmproj-BF16.gguf")),
+        dir.join(format!("mmproj-{base}-F16.gguf")),
+        dir.join(format!("mmproj-{base}-BF16.gguf")),
         dir.join("mmproj-F16.gguf"),
         dir.join("mmproj-BF16.gguf"),
+        dir.join("mmproj-F32.gguf"),
         dir.join("mmproj-model-f16.gguf"),
     ];
-    candidates.into_iter().find(|p| p.is_file())
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    let mut wildcard: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        let lower = n.to_ascii_lowercase();
+                        lower.starts_with("mmproj") && lower.ends_with(".gguf")
+                    })
+        })
+        .collect();
+    wildcard.sort();
+    wildcard.into_iter().next()
 }
 
 #[cfg(feature = "cuda")]
@@ -835,8 +874,12 @@ fn resolve_cuda_vision_slot(
     }
     let resolved = if let Some(p) = mmproj_path {
         Some(p.to_path_buf())
+    } else if let Some(p) = discover_mmproj(model) {
+        Some(p)
+    } else if model.is_dir() && cuda::vision::glimmer_hf_vision_proj_dim(model)?.is_some() {
+        Some(model.to_path_buf())
     } else {
-        discover_mmproj(model)
+        None
     };
     let Some(mp) = resolved else {
         return Ok(None);
@@ -868,6 +911,46 @@ fn resolve_cuda_vision_slot(
                     mp.display(),
                     v.cfg.proj_dim
                 );
+                Ok(None)
+            }
+            Err(e) => {
+                if mmproj_path.is_some() {
+                    return Err(e);
+                }
+                eprintln!("lunatic-local: skipping auto-discovered {}: {e:#}", mp.display());
+                Ok(None)
+            }
+        }
+    } else if mp.is_dir() {
+        match cuda::vision::glimmer_hf_vision_proj_dim(&mp) {
+            Ok(Some(proj_dim)) if proj_dim == expected_proj_dim => {
+                eprintln!(
+                    "lunatic-local: registered lazy CUDA vision encoder {} (MuseGlimmer HF, proj_dim={}, 0 MiB VRAM until first image)",
+                    mp.display(),
+                    proj_dim
+                );
+                Ok(Some(Mutex::new(CudaVisionSlot::Lazy {
+                    path: mp,
+                    device_ordinal,
+                })))
+            }
+            Ok(Some(proj_dim)) => {
+                if mmproj_path.is_some() {
+                    bail!(
+                        "mmproj {} proj_dim={proj_dim} does not match model n_embd={expected_proj_dim}",
+                        mp.display()
+                    );
+                }
+                eprintln!(
+                    "lunatic-local: ignoring {} vision_config (proj_dim={proj_dim} != model n_embd={expected_proj_dim})",
+                    mp.display()
+                );
+                Ok(None)
+            }
+            Ok(None) => {
+                if mmproj_path.is_some() {
+                    bail!("directory {} does not contain MuseGlimmer vision weights", mp.display());
+                }
                 Ok(None)
             }
             Err(e) => {
@@ -1250,10 +1333,10 @@ impl Engine {
                         .and_then(|s| s.parse::<usize>().ok())
                         .filter(|&p| (1..=8).contains(&p))
                         .unwrap_or(1);
-                    anyhow::ensure!(
-                        mmproj_path.is_none() && pp_size == 1,
-                        "Glimmer is text only and does not support pipeline parallelism"
-                    );
+                    anyhow::ensure!(pp_size == 1, "Glimmer does not support pipeline parallelism");
+                    if tp_size > 1 && mmproj_path.is_some() {
+                        anyhow::bail!("Muse Glimmer CUDA multimodal vision requires TP=1 (--tp 1)");
+                    }
                     let model_name = model
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -1307,11 +1390,16 @@ impl Engine {
                         .iter()
                         .filter_map(|s| tok.special_id(s))
                         .collect();
+                    let vision = if tp_size == 1 {
+                        resolve_cuda_vision_slot(model, mmproj_path, no_mmproj, gl.cfg.n_embd as usize, devices_spec)?
+                    } else {
+                        None
+                    };
                     let max_model_len = gl.ctx_cap() as u32;
                     return Ok(Self {
                         backend: Backend::Cuda {
                             graph: CudaGraph::Glimmer(Box::new(gl)),
-                            vision: None,
+                            vision,
                         },
                         tok,
                         model_name,
@@ -1591,9 +1679,18 @@ impl Engine {
                     .unwrap_or(1);
                 let is_glimmer = arch == "muse-glimmer";
                 if is_glimmer {
-                    anyhow::ensure!(mmproj_path.is_none() && pp_size == 1, "Glimmer is text only and does not support pipeline parallelism");
+                    anyhow::ensure!(pp_size == 1, "Glimmer does not support pipeline parallelism");
+                    if tp_size > 1 && mmproj_path.is_some() {
+                        anyhow::bail!("Muse Glimmer CUDA multimodal vision requires TP=1 (--tp 1)");
+                    }
                 }
-                if is_glimmer && !cuda::glimmer_q4k::prefer_q4k(&g, tp_size, devices_spec)? {
+                let glimmer_vision = if is_glimmer && tp_size == 1 {
+                    let gl_embd = g.meta.get_u32("muse-glimmer.embedding_length").unwrap_or(0) as usize;
+                    resolve_cuda_vision_slot(model, mmproj_path, no_mmproj, gl_embd, devices_spec)?
+                } else {
+                    None
+                };
+                if is_glimmer && (glimmer_vision.is_some() || !cuda::glimmer_q4k::prefer_q4k(&g, tp_size, devices_spec)?) {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                     let sc_path = model.with_extension("qsc");
@@ -1655,7 +1752,7 @@ impl Engine {
                     return Ok(Self {
                         backend: Backend::Cuda {
                             graph: CudaGraph::Glimmer(Box::new(gl)),
-                            vision: None,
+                            vision: glimmer_vision,
                         },
                         tok,
                         model_name,
@@ -5515,6 +5612,49 @@ mod queue_order_tests {
 
         // Protocol mode is fenced to Qwen3.x rendering.
         assert!(split_prompt_with_images_tokens(&tok, ModelDialect::Flint, &prompt, 1, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn split_prompt_with_images_glimmer_wraps_image_start_and_end() -> anyhow::Result<()> {
+        use super::split_prompt_with_images_tokens;
+        use crate::ModelDialect;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), serde_json::json!(b as u32));
+        }
+        let tok_json = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [
+                {"id": 200080, "content": "<|image_start|>", "special": true},
+                {"id": 200081, "content": "<|image_end|>", "special": true},
+                {"id": 200092, "content": "<|patch|>", "special": true},
+                {"id": 200001, "content": "<|eot|>", "special": true}
+            ]
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string())?;
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"muse_glimmer"}"#)?;
+        std::fs::write(dir.path().join("tokenizer_config.json"), r#"{"eos_token":"<|eot|>"}"#)?;
+        let tok = tokenizer::Tokenizer::from_hf_dir(dir.path())?;
+
+        let prompt = format!("Compare {IMAGE_SENTINEL} and {IMAGE_SENTINEL} carefully.<|eot|>");
+        let chunks = split_prompt_with_images_tokens(&tok, ModelDialect::Glimmer, &prompt, 2, false)?;
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].last().copied(), Some(200080), "chunk[0] must end with <|image_start|>");
+        assert_eq!(chunks[1].first().copied(), Some(200081), "chunk[1] must start with <|image_end|>");
+        assert_eq!(chunks[1].last().copied(), Some(200080), "chunk[1] must end with <|image_start|>");
+        assert_eq!(chunks[2].first().copied(), Some(200081), "chunk[2] must start with <|image_end|>");
+        assert_eq!(chunks[2].last().copied(), Some(200001), "chunk[2] must preserve trailing <|eot|>");
         Ok(())
     }
 

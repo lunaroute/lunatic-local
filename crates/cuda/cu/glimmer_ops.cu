@@ -486,6 +486,46 @@ extern "C" __global__ __launch_bounds__(512, 2) void gl_embed_unweighted_rmsnorm
     lf_pdl_launch();
 }
 
+// 1b. Multimodal image-span pre-norm from pre-normalized `h[M, dim]` (skipping `embed_w` + unweighted `embed_norm`)
+// -> `blk.0.attn_norm` (`pre_norm_w`, `pre_eps`) -> `out_bf16` + optional `Q8_1_16` (`out_q8`, `out_ds`).
+// `grid = [M, 1, 1], block = [256 or 512, 1, 1]`.
+extern "C" __global__ __launch_bounds__(512, 2) void gl_prenorm_from_h_q8(const __grid_constant__ GlimmerElemArgs a) {
+    lf_pdl_wait();
+    __shared__ float sm0[16];
+    int row = (int)blockIdx.x;
+    if (row >= a.m || a.dim <= 0) { lf_pdl_launch(); return; }
+
+    int tid = (int)threadIdx.x;
+    int bdim = (int)blockDim.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int n_warps = bdim >> 5;
+
+    const float* hrow = a.h + (int64_t)row * a.dim;
+    float ss_h = 0.f;
+    for (int i = tid; i < a.dim; i += bdim) {
+        float hv = hrow[i];
+        ss_h += hv * hv;
+    }
+    ss_h = lf_warp_sum(ss_h);
+    if (lane == 0) sm0[wid] = ss_h;
+    __syncthreads();
+
+    float tot_h = 0.f;
+    for (int w = 0; w < n_warps; ++w) tot_h += sm0[w];
+    float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+
+    int n_b32 = a.dim >> 5;
+    int64_t r_elem = (int64_t)row * a.dim;
+    int64_t r_ds = (int64_t)row * (a.dim >> 4);
+    for (int b32 = wid; b32 < n_b32; b32 += n_warps) {
+        int col = b32 * 32 + lane;
+        float v = hrow[col] * sc_h * __ldg(a.pre_norm_w + col);
+        gl_warp_store_bf16_q8(v, r_elem + b32 * 32, r_ds + b32 * 2, a.out_bf16, a.out_q8, a.out_ds);
+    }
+    lf_pdl_launch();
+}
+
 // 2. 4-in-1 Fused Post-Norm (`post_norm_w`, `post_eps = 1e-8`) + Residual Add (`h += y_norm`)
 // + Optional BF16 DFlash-2 Tap (`taps_bf16[row, tap_slot, :]` when `tap_or_flags >= 0`)
 // + Next Pre-Norm (`pre_norm_w`, `pre_eps = 1e-5`) -> `out_bf16` + `Q8_1_16` (`out_q8`, `out_ds`).
