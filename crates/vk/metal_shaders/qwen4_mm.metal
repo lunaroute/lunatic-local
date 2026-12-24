@@ -1181,6 +1181,7 @@ kernel void main0(
 // matmul2d needs M or N to be a multiple of 16 (MPPTensorOpsMatMul2dImpl.h static_assert); smaller
 // sub-tiles (8x8 for 32x8 at WG=128) take the simdgroup path below.
 #if USE_M5_NAX && (SPEC_2 == 0u || SPEC_2 == 1u || SPEC_2 == 3u) && SPEC_6 == 0u && (QMM_SUB_M % 16u == 0u || QMM_SUB_N % 16u == 0u)
+#define QMM_NAX_RETURNS 1
     // Metal 4 M5 GPU Neural Accelerator (NAX) `matmul2d` cooperative_tensor path (F32, F16 & Fused Argmax outputs)!
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         int(SUB_M), int(SUB_N), int(BK), false, true, false,
@@ -1437,7 +1438,9 @@ kernel void main0(
         return;
     }
 #endif
-#if 0
+#if defined(QMM_NAX_RETURNS)
+    // The NAX block above already returned; compiling the simdgroup path too would redeclare its locals.
+#elif 0
     // Note: on Apple M4 (`Apple9`), `simdgroup_float8x8` is 2x faster than `simdgroup_half8x8`!
     simdgroup_half8x8 acc16[RM8][CN8];
     #pragma unroll
