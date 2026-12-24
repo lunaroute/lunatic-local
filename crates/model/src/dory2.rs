@@ -320,7 +320,7 @@ const MAX_THREADS: usize = 6;
 /// Below this many multiply-adds a job runs on the calling thread.
 const PAR_MIN_WORK: usize = 1 << 18;
 const F16_MAX: f32 = 65504.0;
-const L2_EPS: f32 = 1e-6;
+pub(crate) const L2_EPS: f32 = 1e-6;
 
 fn n_threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MAX_THREADS)
@@ -850,26 +850,58 @@ fn gdp_gate_norm(cfg: &Dory2Config, o: &[f32], z: &[f32], norm_w: &[f32], out: &
 /// `val_heads × key_dim × val_dim` (layouts as in the forward); `out` gets
 /// `n_embd` values.
 pub fn cpu_gdp_step(cfg: &Dory2Config, w: &GdpWeightsF32, y: &[f32], conv_tail: &mut [f32], state: &mut [f32], out: &mut [f32]) {
+    let p = cpu_gdp_project(w, y);
+    let pre = cpu_gdp_mix(cfg, w, &p, conv_tail, state);
+    out.copy_from_slice(&linear_f32(&w.wout, None, &pre));
+}
+
+/// Step 1's six projections of one token, in the orderings of the design doc.
+#[derive(Debug, Clone)]
+pub struct GdpProjF32 {
+    /// `[key head][key dim]`.
+    pub q: Vec<f32>,
+    /// `[step][key head][key dim]`.
+    pub k: Vec<f32>,
+    /// `[step][value head][value dim]`.
+    pub v: Vec<f32>,
+    /// `[value head][value dim]`.
+    pub z: Vec<f32>,
+    /// `[value head]`.
+    pub a: Vec<f32>,
+    /// `[step][value head]`.
+    pub b: Vec<f32>,
+}
+
+/// Step 1 of `cpu_gdp_step`: the projections of `y`.
+pub fn cpu_gdp_project(w: &GdpWeightsF32, y: &[f32]) -> GdpProjF32 {
+    GdpProjF32 {
+        q: linear_f32(&w.wq, None, y),
+        k: linear_f32(&w.wk, None, y),
+        v: linear_f32(&w.wv, None, y),
+        z: linear_f32(&w.wz, None, y),
+        a: linear_f32(&w.wa, None, y),
+        b: linear_f32(&w.wb, None, y),
+    }
+}
+
+/// Steps 2–8 of `cpu_gdp_step` from the projections: updates `conv_tail` and
+/// `state` and returns the `val_heads × val_dim` vector that feeds the output
+/// projection. Reads only `ssm_a`, `dt_bias`, `conv` and `norm` from `w`.
+pub fn cpu_gdp_mix(cfg: &Dory2Config, w: &GdpWeightsF32, p: &GdpProjF32, conv_tail: &mut [f32], state: &mut [f32]) -> Vec<f32> {
     let (hv, dk, dv) = (cfg.gdp_val_heads, cfg.gdp_key_dim, cfg.gdp_val_dim);
-    let q = linear_f32(&w.wq, None, y);
-    let k = linear_f32(&w.wk, None, y);
-    let v = linear_f32(&w.wv, None, y);
-    let z = linear_f32(&w.wz, None, y);
-    let a = linear_f32(&w.wa, None, y);
-    let b = linear_f32(&w.wb, None, y);
-    let mixed = [v, k, q].concat();
+    let mixed = [p.v.as_slice(), &p.k, &p.q].concat();
     let mut conv = vec![0f32; cfg.conv_dim()];
     gdp_conv_norm(cfg, &w.conv, &mixed, conv_tail, &mut conv);
     let mut g = vec![0f32; hv];
-    let mut beta = vec![0f32; b.len()];
-    gdp_gates(cfg, &w.ssm_a, &w.dt_bias, &a, &b, &mut g, &mut beta);
+    let mut beta = vec![0f32; p.b.len()];
+    gdp_gates(cfg, &w.ssm_a, &w.dt_bias, &p.a, &p.b, &mut g, &mut beta);
     let mut o = vec![0f32; hv * dv];
     for h in 0..hv {
         gdp_head(cfg, h, &conv, g[h], &beta, &mut state[h * dk * dv..(h + 1) * dk * dv], &mut o[h * dv..(h + 1) * dv]);
     }
     let mut pre = vec![0f32; hv * dv];
-    gdp_gate_norm(cfg, &o, &z, &w.norm, &mut pre);
-    out.copy_from_slice(&linear_f32(&w.wout, None, &pre));
+    gdp_gate_norm(cfg, &o, &p.z, &w.norm, &mut pre);
+    pre
 }
 
 struct GdpW {

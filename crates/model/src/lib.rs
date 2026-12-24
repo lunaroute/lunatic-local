@@ -12,6 +12,8 @@ pub mod config;
 pub mod cpu;
 pub mod cpu_lane;
 pub mod dory2;
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub mod dory2_gpu;
 pub mod dspark;
 #[cfg(feature = "vulkan")]
 pub mod dflash_gpu;
