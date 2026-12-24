@@ -2393,6 +2393,63 @@ const _: () = assert!(std::mem::size_of::<NcMoeReduceNormArgs>() == 48);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct NcDsaTopkGatherArgs {
+    pub state: DPtr,
+    pub local_topk: DPtr,    // const i32* [rows, k_local]
+    pub local_scores: DPtr,  // const u16* [rows, score_stride]
+    pub remote_inbox_base: DPtr, // uint2* (TP4 shared inbox / TP2 peer inbox)
+    pub local_inbox_base: DPtr,  // uint2* (TP2 own inbox)
+    pub remote_flags: DPtr,
+    pub local_flags: DPtr,
+    pub rank: i32,
+    pub n_ranks: i32,
+    pub rows: i32,
+    pub k_local: i32,
+    pub score_stride: i32,
+    pub key_offset: i32,
+    pub valid_len: i32,
+    pub slot_stride_elems: i32,
+    pub sync_idx: i32,
+    pub syncs_per_step: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcDsaTopkGatherArgs>() == 96);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcDsaTopkMergeArgs {
+    pub state: DPtr,
+    pub remote_inbox_base: DPtr,
+    pub local_inbox_base: DPtr,
+    pub remote_flags: DPtr,
+    pub local_flags: DPtr,
+    pub topk_out: DPtr, // i32* [rows, topk]
+    pub rank: i32,
+    pub n_ranks: i32,
+    pub rows: i32,
+    pub k_local: i32,
+    pub topk: i32,
+    pub slot_stride_elems: i32,
+    pub sync_idx: i32,
+    pub syncs_per_step: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcDsaTopkMergeArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeFusedArgs {
+    pub shared: DPtr,  // const bf16* [m, dim] (dst when unpacking)
+    pub latent: DPtr,  // const bf16* [m, latent_dim] (dst when unpacking)
+    pub fused: DPtr,   // bf16* [m, dim + latent]
+    pub m: i32,
+    pub dim: i32,
+    pub latent_dim: i32,
+    pub pack: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeFusedArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct NcMtpFuseNormCatArgs {
     pub tok_ids: DPtr,   // const i32* [num_tokens] (if 0, uses tok_slot)
     pub embed_w: DPtr,   // const bf16* [vocab_size, dim]
@@ -2474,6 +2531,9 @@ impl_kargs!(
     NcMoeMxfp4Args,
     NcBf16QscaleMxfp8Args,
     NcMoeReduceNormArgs,
+    NcMoeFusedArgs,
+    NcDsaTopkGatherArgs,
+    NcDsaTopkMergeArgs,
     NcMtpFuseNormCatArgs,
     NcPlainAddRmsNormArgs,
     NcMoeDedupBuildArgs,

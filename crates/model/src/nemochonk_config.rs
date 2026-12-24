@@ -1640,9 +1640,16 @@ pub fn cpu_nemochonk_forward_logits(dir: &Path, tokens: &[u32]) -> Result<Vec<f3
 /// (`params.json`, `tekken.json`, `consolidated.safetensors.index.json`,
 /// `consolidated-00001-of-00001.safetensors`) whose inner dimensions (`64`, `128`, `256`)
 /// exercise the exact production `MXFP8`, `MXFP4`, `GDP`, `DSA`, and depth-3 `MTP` paths.
-pub fn write_toy_nemochonk_checkpoint(dir: &Path) -> Result<NemoChonkConfig> {
+pub fn write_toy_nemochonk_checkpoint_with_params(dir: &Path, params_json: &str) -> Result<NemoChonkConfig> {
     std::fs::create_dir_all(dir)?;
-    let params_json = r#"{
+    std::fs::write(dir.join("params.json"), params_json)?;
+    let cfg = NemoChonkConfig::from_params_json_str(params_json)?;
+    write_toy_nemochonk_checkpoint_rest(dir, params_json, cfg)
+}
+
+/// Existing 128-hidden / 2-head / 2-GDP-head toy checkpoint (TP=1 regression fixture).
+pub fn write_toy_nemochonk_checkpoint(dir: &Path) -> Result<NemoChonkConfig> {
+    write_toy_nemochonk_checkpoint_with_params(dir, r#"{
       "dim": 128,
       "n_layers": 7,
       "head_dim": 256,
@@ -1707,9 +1714,97 @@ pub fn write_toy_nemochonk_checkpoint(dir: &Path) -> Result<NemoChonkConfig> {
           "max_forget": 0.1
         }
       }
-    }"#;
-    std::fs::write(dir.join("params.json"), params_json)?;
-    let cfg = NemoChonkConfig::from_params_json_str(params_json)?;
+    }"#)
+}
+
+/// TP-friendly toy checkpoint: `dim=256`, `4` DSA query heads, `4` GDP heads and `256` MoE expert
+/// hidden (`256/TP` remains 32-element aligned for TP=2 and TP=4).
+pub fn write_toy_nemochonk_checkpoint_tp(dir: &Path) -> Result<NemoChonkConfig> {
+    let mut json = r#"{
+      "dim": 128,
+      "n_layers": 7,
+      "head_dim": 256,
+      "hidden_dim": 128,
+      "n_heads": 2,
+      "n_kv_heads": 1,
+      "rope_theta": 10000.0,
+      "norm_eps": 1e-05,
+      "vocab_size": 1280,
+      "tied_embeddings": false,
+      "max_position_embeddings": 4096,
+      "nope": "nope",
+      "dsa": {
+        "topk": 8,
+        "n_heads": 4,
+        "head_dim": 128,
+        "norm_eps": 1e-06,
+        "fp8_indexer": true,
+        "fp8_kv_cache": true
+      },
+      "moe": {
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "routed_scale": 3.16,
+        "expert_hidden_dim": 128,
+        "num_shared_experts": 1,
+        "expert_latent_dim": 128,
+        "expert_latent_rms_norm": true,
+        "shortcut_moe_pos1": true,
+        "use_load_balancing_bias": true
+      },
+      "mtp": {
+        "n_layers": 1,
+        "depth": 3,
+        "norm_strategy": "megatron",
+        "is_moe": true,
+        "shortcut_moe": true,
+        "dsa": {
+          "topk": 8,
+          "n_heads": 4,
+          "head_dim": 128,
+          "norm_eps": 1e-06,
+          "fp8_indexer": true,
+          "fp8_kv_cache": false
+        }
+      },
+      "hybrid_layer_pattern": "M-M*EME",
+      "ffn_type": "squared_relu",
+      "squared_relu_tanh_clamp_scale": 16.0,
+      "gdp": {
+        "n_qk_heads": 2,
+        "n_v_heads": 2,
+        "qk_head_dim": 128,
+        "v_head_dim": 64,
+        "conv_kernel_size": 4,
+        "output_gate": "mamba2",
+        "num_householder": 3
+      },
+      "residual": {
+        "wide_residual": {
+          "num_residuals": 3,
+          "max_forget": 0.1
+        }
+      }
+    }"#.to_string();
+    for (old, new) in [
+        ("\"dim\": 128,", "\"dim\": 256,"),
+        ("\"hidden_dim\": 128,", "\"hidden_dim\": 256,"),
+        ("\"n_heads\": 2,", "\"n_heads\": 4,"),
+        ("\"n_qk_heads\": 2,", "\"n_qk_heads\": 4,"),
+        ("\"n_v_heads\": 2,", "\"n_v_heads\": 4,"),
+        ("\"expert_hidden_dim\": 128,", "\"expert_hidden_dim\": 256,"),
+    ] {
+        assert!(json.contains(old), "toy params missing {old}");
+        json = json.replace(old, new);
+    }
+    write_toy_nemochonk_checkpoint_with_params(dir, &json)
+}
+
+fn write_toy_nemochonk_checkpoint_rest(
+    dir: &Path,
+    _params_json: &str,
+    cfg: NemoChonkConfig,
+) -> Result<NemoChonkConfig> {
 
     // Byte-complete Tekken v15 tokenizer (`1000` special slots + `256` single-byte BPE ranks + `24` pad = `1280` vocab)
     let mut vocab = Vec::with_capacity(280);

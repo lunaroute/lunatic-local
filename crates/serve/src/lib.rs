@@ -48,7 +48,7 @@ pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
     Qwen4HfTp2(Box<cuda::engine::Tp2Qwen4Hf>),
-    NemoChonk(Box<cuda::NemoChonkCuda>),
+    NemoChonk(Box<cuda::NemoChonkEngine>),
     Glimmer(Box<cuda::GlimmerCuda>),
     NemotronH {
         runner: Box<cuda::NemotronHRunner>,
@@ -121,12 +121,7 @@ impl CudaGraph {
                 if r.kv_fp8() { "fp8" } else { "bf16" },
                 r.experts_precision().label()
             ),
-            Self::NemoChonk(r) => format!(
-                "cuda nemochonk ({}) {}, kv={}",
-                r.device_name(),
-                if r.has_draft() { "mtp-d3" } else { "plain" },
-                if r.kv_fp8() { "fp8_ds_mla" } else { "bf16" }
-            ),
+            Self::NemoChonk(r) => r.backend_summary(),
             Self::Glimmer(r) => r.backend_summary(),
             Self::NemotronH { runner, .. } => runner.backend_summary(),
             Self::NemotronDecision(r) => r.backend_summary(),
@@ -202,7 +197,7 @@ impl CudaGraph {
             Self::Engine(r) => r.trained_ctx_len(),
             Self::Qwen4Hf(r) => r.cfg.max_position_embeddings,
             Self::Qwen4HfTp2(r) => r.trained_ctx_len(),
-            Self::NemoChonk(r) => r.cfg.max_position_embeddings,
+            Self::NemoChonk(r) => r.cfg().max_position_embeddings,
             Self::Glimmer(r) => r.cfg.max_ctx as usize,
             Self::NemotronH { runner, .. } => runner.trained_ctx_len(),
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
@@ -1159,19 +1154,30 @@ impl Engine {
                     opts.fp8_prefill_attn_auto = false;
                 }
                 if cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
-                    anyhow::ensure!(tp_size <= 1, "NemoChonk CUDA currently runs single-GPU (TP=1), got --tp {tp_size}");
+                    anyhow::ensure!(matches!(tp_size, 1 | 2 | 4), "NemoChonk CUDA supports TP=1, TP=2 or TP=4, got --tp {tp_size}");
                     let extra_stops = tok.extra_stops().to_vec();
                     let model_name = model
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("NemoChonk-Nano-95B-A7B-Preview")
                         .to_string();
-                    let eff_chunk = chunk.unwrap_or(2048);
-                    let runner = cuda::NemoChonkCuda::open_with_device(
+                    let eff_chunk = chunk.unwrap_or(if tp_size > 1 {
+                        if ctx_usize <= 65_536 {
+                            4096
+                        } else if ctx_usize <= 131_072 {
+                            2048
+                        } else {
+                            1024
+                        }
+                    } else {
+                        2048
+                    });
+                    let runner = cuda::NemoChonkEngine::open(
                         model,
                         ctx_usize,
                         eff_chunk,
                         opts,
+                        tp_size,
                         devices_spec,
                     )?;
                     let max_model_len = runner.slot_ctx_cap() as u32;

@@ -218,20 +218,31 @@ fn main() -> Result<()> {
                     let cfg = model::nemochonk_config::NemoChonkConfig::from_dir(model)?;
                     let ctx = flag("--ctx", 131_072) as usize;
                     let slots = flag("--slots", 1) as usize;
+                    let tp = flag("--tp", 1).max(1) as usize;
                     anyhow::ensure!(
                         slots == 1,
                         "native NemoChonk supports only 1 slot (got --slots {slots})"
                     );
+                    #[cfg(all(target_os = "macos", feature = "vulkan"))]
+                    anyhow::ensure!(tp == 1, "native NemoChonk Metal is single-GPU only (TP=1)");
                     #[allow(unused_variables)]
                     let chunk = flag_opt("--chunk").map(|c| c as usize).unwrap_or(512);
                     let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
                     #[cfg(feature = "cuda")]
-                    if let Ok(dev) = cuda::runtime::Device::get(0) {
-                        if let Ok(total) = dev.total_mem() {
-                            let gib = total as f64 / (1u64 << 30) as f64;
-                            if gib > 1.0 {
-                                heap_gib = gib;
+                    {
+                        let mut min_gib = f64::INFINITY;
+                        for i in 0..tp.max(1) {
+                            if let Ok(dev) = cuda::runtime::Device::get(i) {
+                                if let Ok(total) = dev.total_mem() {
+                                    let gib = total as f64 / (1u64 << 30) as f64;
+                                    if gib > 1.0 {
+                                        min_gib = min_gib.min(gib);
+                                    }
+                                }
                             }
+                        }
+                        if min_gib.is_finite() {
+                            heap_gib = min_gib;
                         }
                     }
                     #[cfg(all(target_os = "macos", feature = "vulkan"))]
@@ -284,8 +295,20 @@ fn main() -> Result<()> {
                         let sb = slots * cfg.num_gdp_blocks()
                             * (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4
                                 + cfg.gdp_conv_dim() * (cfg.gdp_conv_kernel - 1) * 2);
-                        let fb = (640usize << 20) + 16 * sb + 128 * ctx * 2;
-                        (wb, kb, sb, fb)
+                        // Replicated weights: token embeddings, MoE gate/down + routed up_proj and MTP
+                        // fusion; the vocabulary-parallel LM head and GD/DS/FFN/expert/shared weights
+                        // split across TP ranks.
+                        let rep = cfg.vocab_size * cfg.dim * 2
+                            + moe_blocks * ((cfg.moe_num_experts + cfg.moe_latent_dim) * cfg.dim * 2 + lin_b(cfg.moe_latent_dim * cfg.dim))
+                            + mtp_fuse;
+                        let wb_rank = if tp > 1 {
+                            rep + wb.saturating_sub(rep) / tp
+                        } else {
+                            wb
+                        };
+                        let sb_rank = sb / tp.max(1);
+                        let fb = (640usize << 20) + 16 * sb_rank + 128 * ctx * 2;
+                        (wb_rank, kb, sb_rank, fb)
                     };
                     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
                     let total_gib = gib(weights_bytes + kv_bytes + state_bytes + fixed_bytes);
@@ -299,9 +322,10 @@ fn main() -> Result<()> {
                         cfg.mtp_depth,
                     );
                     println!(
-                        "\n  ctx {} x {} slot(s) @ TP=1\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
+                        "\n  ctx {} x {} slot(s) @ TP={}\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
                         ctx,
                         slots,
+                        tp,
                         gib(weights_bytes),
                         gib(kv_bytes),
                         gib(state_bytes),

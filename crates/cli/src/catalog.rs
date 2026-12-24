@@ -202,6 +202,16 @@ const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
 const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
 
+// NemoChonk consolidated HF checkpoint: Apple Silicon Metal, Blackwell / DGX Spark / N1X and
+// Ampere via CUDA TP=2/4 (single-GPU sm_86 cannot hold the ~52 GiB MXFP4+MXFP8 weights).
+const NEMO_CONSOLIDATED_HW: &[&str] = &[
+    "apple-silicon",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+];
+
 const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell", "nvidia-ampere"];
 
 // Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, native CUDA on NVIDIA GPUs (`sm_86`/`sm_120a`/`sm_121a`).
@@ -226,13 +236,6 @@ const CUDA_HW: &[&str] = &[
 ];
 
 const BLACKWELL_HW: &[&str] = &[
-    "nvidia-blackwell",
-    "nvidia-dgx-spark",
-    "nvidia-n1x",
-];
-
-const BLACKWELL_AND_APPLE_HW: &[&str] = &[
-    "apple-silicon",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
     "nvidia-n1x",
@@ -1179,10 +1182,12 @@ pub const MODELS: &[ModelSpec] = &[
         kv_bytes_per_tok: 5_940.0,
         state_bytes_per_slot: 30_408_704.0,
         fixed_gib: 1.50,
-        replicated_weight_frac: 0.06,
+        // Token embeddings (1.5 GiB) + router gate/down + routed up_proj + MTP fusion stay
+        // replicated; the LM head is vocabulary-parallel and all FFN/expert weights are sharded.
+        replicated_weight_frac: 0.035,
         supports_vision: false,
-        supports_tp: false,
-        features: "Mistral 5 Nano consolidated MXFP4 & GGUF ShortcutMoE + GDP + DSA + depth-3 MTP + NVMe expert streaming + 1M ctx",
+        supports_tp: true,
+        features: "Mistral 5 Nano consolidated MXFP4 & GGUF ShortcutMoE + GDP + DSA + depth-3 MTP + NVMe expert streaming + 1M ctx; CUDA TP=2|4 (2x/4x 3090, A6000, 5090)",
         quants: &[
             QuantEntry {
                 name: "DMix-IQ2_XXS",
@@ -1229,8 +1234,8 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 51.9,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: BLACKWELL_AND_APPLE_HW,
-                notes: "native Mistral consolidated-*.safetensors + depth-3 MTP on 96+ GB Apple Silicon (Metal 4), 96 GB RTX PRO 6000, and 128 GB DGX Spark",
+                hardware_ids: NEMO_CONSOLIDATED_HW,
+                notes: "native Mistral consolidated-*.safetensors + depth-3 MTP: 96+ GB Apple Silicon (Metal 4), 96 GB RTX PRO 6000, 128 GB DGX Spark; CUDA TP=2/4 on multi-GPU Ampere/Blackwell (4x RTX 3090, 2x A6000/5090)",
             },
         ],
     },
@@ -1491,6 +1496,13 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
     if model.arch == "muse-glimmer" {
         let kv_scale = if tp <= 1.0 { 1.0 } else { 0.5 }; // TP>=2 shards/replicates to 1 local KV head
         return weights_per_gpu + glimmer_kv_gib(ctx, slots) * kv_scale + model.fixed_gib;
+    }
+    if model.arch == "nemochonk" {
+        // Single MQA KV head + indexer caches are replicated per rank; GDP state and routed
+        // experts are sharded. Fixed workspace/prefix-ring overhead stays per rank.
+        let kv_gib = model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB;
+        let state_gib = model.state_bytes_per_slot * slots as f64 / GIB / tp;
+        return weights_per_gpu + kv_gib + state_gib + model.fixed_gib;
     }
     if model.kind == ModelKind::Tts {
         return quant.weights_gib + model.fixed_gib;

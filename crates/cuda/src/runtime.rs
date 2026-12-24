@@ -1215,7 +1215,7 @@ impl Kernels {
                     let _ = f.allow_nonportable_cluster();
                 }
                 // `q4_gdn_prefill_chunk32` uses static shared arrays and launches with zero dynamic bytes.
-                if name.starts_with("ink2_rows_gemm_nt") || name.starts_with("ink2_rows_gemv_") {
+                if name.starts_with("ink2_rows_gemm_nt") || name.starts_with("ink2_rows_gemv_") || name == "nc_dsa_topk_merge" {
                     let _ = f.set_max_dyn_smem(98_304).or_else(|_| f.set_max_dyn_smem(65_536));
                 }
                 funcs.insert(name, f);

@@ -289,6 +289,8 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                                 || (quant.name == "NVFP4" && target_id == "nvidia-blackwell" && tp == 2)
                         } else if model.arch == "inkling2_loop" {
                             matches!(tp, 1 | 2 | 4)
+                        } else if model.arch == "nemochonk" {
+                            matches!(tp, 1 | 2 | 4)
                         } else {
                             tp == 1 || (model.supports_tp && tp != 4)
                         };
@@ -1796,7 +1798,7 @@ mod tests {
             let entries = evaluate_fit(&host, &opts);
             assert!(entries
                 .iter()
-                .all(|e| e.tp != 4 || matches!(e.model.arch, "muse-glimmer" | "qwen4exp" | "inkling2_loop")));
+                .all(|e| e.tp != 4 || matches!(e.model.arch, "muse-glimmer" | "qwen4exp" | "inkling2_loop" | "nemochonk")));
             let glimmer = entries.iter().filter(|e| e.model.arch == "muse-glimmer");
             assert!(glimmer.clone().all(|e| e.tp == 1 || e.quant.name == "Q4_K"));
             let rows: Vec<_> = glimmer.filter(|e| e.quant.name == "Q4_K").collect();
@@ -1904,6 +1906,30 @@ mod tests {
             .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "UD-IQ3_XXS")
             .expect("expected GGUF NemoChonk entry on 64 GiB Mac");
         assert!(nc_gguf.status.runnable());
+    }
+
+    #[test]
+    fn rtx3090_tp4_fits_nemochonk_consolidated() {
+        let host = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 4);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 32_768, ..Default::default() });
+        let nc = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "MXFP4+MXFP8")
+            .expect("expected NemoChonk consolidated entry on 4x RTX 3090");
+        assert_eq!(nc.tp, 4);
+        assert!(nc.status.runnable(), "4x 3090 NemoChonk TP=4 should fit: {:?}", nc.status);
+    }
+
+    #[test]
+    fn a6000_tp2_fits_nemochonk_consolidated() {
+        let host = mock_cuda_pair("RTX A6000", 48.0, (8, 6), "nvidia-ampere", 2);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 32_768, ..Default::default() });
+        let nc = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "MXFP4+MXFP8")
+            .expect("expected NemoChonk consolidated entry on 2x A6000");
+        assert_eq!(nc.tp, 2);
+        assert!(nc.status.runnable(), "2x A6000 NemoChonk TP=2 should fit: {:?}", nc.status);
     }
 
     #[test]

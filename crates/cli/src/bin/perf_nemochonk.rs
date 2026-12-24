@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 #[cfg(target_os = "macos")]
 use anyhow::ensure;
 #[cfg(feature = "cuda")]
-use cuda::{CudaOpts, CudaSampleCfg, NemoChonkCuda};
+use cuda::{CudaOpts, CudaSampleCfg, NemoChonkEngine};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -99,20 +99,26 @@ fn main() -> Result<()> {
             "perf_nemochonk --model <nemochonk_dir> [--ctx 131072] [--chunk 2048] [--pp N] [--n-gen 256]\n  \
              [--no-draft] [--n-draft 1..3] [--verify-parity] [--niah CTX] [--agentic-bench L1,L2,...]\n  \
              [--maxctx-bench 131072,262144,524288,1048576] [--temp F] [--seed U64] [--runs 3] [--warmup 1]\n  \
-             [--devices 0] [--prompt \"...\"]"
+             [--devices 0] [--tp 1|2|4] [--prompt \"...\"]"
         );
         return Ok(());
     }
 
     if let Some(toy_dir) = parse_arg::<PathBuf>(&args, "--write-toy") {
-        let cfg = cuda::nemochonk_config::write_toy_nemochonk_checkpoint(&toy_dir)?;
+        let toy_tp = parse_arg::<usize>(&args, "--tp").unwrap_or(1);
+        let cfg = if toy_tp > 1 {
+            cuda::nemochonk_config::write_toy_nemochonk_checkpoint_tp(&toy_dir)?
+        } else {
+            cuda::nemochonk_config::write_toy_nemochonk_checkpoint(&toy_dir)?
+        };
         println!("Wrote synthetic NemoChonk checkpoint ({} blocks, vocab {}) to {}", cfg.blocks.len(), cfg.vocab_size, toy_dir.display());
         return Ok(());
     }
 
     let model_dir: PathBuf = parse_arg(&args, "--model").context("--model <nemochonk_dir> required")?;
     let ctx: usize = parse_arg(&args, "--ctx").unwrap_or(32_768);
-    let chunk: usize = parse_arg(&args, "--chunk").unwrap_or(512);
+    let tp_size: usize = parse_arg(&args, "--tp").unwrap_or(1).max(1);
+    let chunk: usize = parse_arg(&args, "--chunk").unwrap_or(if tp_size > 1 { 2048 } else { 512 });
     let pp: Option<usize> = parse_arg(&args, "--pp");
     let n_gen: usize = parse_arg(&args, "--n-gen").unwrap_or(256);
     let n_draft: Option<usize> = parse_arg(&args, "--n-draft");
@@ -147,17 +153,17 @@ fn main() -> Result<()> {
         .max(max_mc);
     let t_load = Instant::now();
     let opts = CudaOpts::fast(!no_draft);
-    let mut runner = NemoChonkCuda::open_with_device(&model_dir, eff_ctx, chunk, opts, devices.as_deref())?;
+    let mut runner = NemoChonkEngine::open(&model_dir, eff_ctx, chunk, opts, tp_size, devices.as_deref())?;
     if let Some(nd) = n_draft.filter(|&d| d > 0) {
         runner.set_mtp_depth(Some(nd));
     }
     let load_s = t_load.elapsed().as_secs_f64();
     let (used_vram, tot_vram) = runner.vram_used_and_total_bytes().unwrap_or((0, 0));
     println!(
-        "NemoChonkCuda loaded in {:.2}s | dev={} ({}) | weights={:.2} GiB | vram={:.2}/{:.2} GiB | ctx={} | chunk={} | draft={}",
+        "{} loaded in {:.2}s | tp={} | weights={:.2} GiB | vram={:.2}/{:.2} GiB | ctx={} | chunk={} | draft={}",
+        runner.backend_summary(),
         load_s,
-        runner.device_name(),
-        runner.sm().arch_name(),
+        tp_size,
         runner.weights_vram_bytes() as f64 / (1u64 << 30) as f64,
         used_vram as f64 / (1u64 << 30) as f64,
         tot_vram as f64 / (1u64 << 30) as f64,
@@ -544,11 +550,12 @@ fn main() -> Result<()> {
     if verify_parity && !no_draft && temp <= 0.0 {
         // Free the 54.5 GiB MTP runner before opening the 53 GiB plain M=1 verification runner on 96 GB GPUs!
         drop(runner);
-        let mut plain = NemoChonkCuda::open_with_device(
+        let mut plain = NemoChonkEngine::open(
             &model_dir,
             eff_ctx,
             chunk,
             CudaOpts::fast(false),
+            tp_size,
             devices.as_deref(),
         )?;
         let mut plain_toks = Vec::with_capacity(n_gen);

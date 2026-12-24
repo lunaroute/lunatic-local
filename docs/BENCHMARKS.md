@@ -626,6 +626,11 @@ At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out 
 | `INK_ASCII_SL_BONUS` | `1.10` | Score multiplier for printable ASCII/code byte-BPE tokens when building the `32K` `MtpShortlist` from `tokenizer.json`. |
 | `--tp 1\|2` / `LUNATIC_TP` | `1` | Shard inference across `1` or `2` CUDA GPUs via zero-NCCL PCIe posted-write CUDA Graphs (`PeerBarPush` / `HostMappedPush`). |
 | `--devices d0[,d1]` / `LUNATIC_DEVICES` | *auto co-quadrant* | Explicit CUDA device ordinals (defaults to auto-detecting a co-root-complex PCIe GPU pair when `--tp 2`). |
+| `LUNATIC_NEMO_TP_REPLICATE_SHARED` | `0` | Mistral 5 Nano TP=2/4: `1` replicates the shared experts on every rank (`+3%` prefill, `-7%` decode, `+0.5 GiB`/rank) instead of sharding them and fusing their AllReduce with the routed latent. |
+| `LUNATIC_NO_DSA_SHARD` | `0` | Mistral 5 Nano TP (Ampere): `1` keeps the replicated full-range DSA indexer + 64-SM histogram top-K instead of the sequence-sharded indexer with cross-rank top-K merge. |
+| `LUNATIC_NEMO_TP_PUSH` | `0` | `1` forces exact BF16 posted-write AllReduce for every Mistral 5 Nano TP collective (large prefill AllReduce ~`40%` slower than the default Copy-Engine DMA path; decode/verify payloads always use exact push). |
+| `LUNATIC_NO_NCGEMV` | `0` | `1` disables the NemoChonk MXFP8 warp GEMV for high split-K projections (reverts to the 128-row HMMA tile kernel). |
+| `LUNATIC_NO_AMP_INDEXER` | `0` | `1` disables the Ampere 4-head DSA indexer kernel for Mistral 5 Nano decode (falls back to the generic per-key kernel). |
 | `--ple <path>` / `LUNATIC_PLE_PATH` | *sibling shard-2* | Explicit Qwen4 PLE/Engram GGUF shard path (e.g. standalone `engram/*.gguf_file` for `Swift-Qwen4-35B-A3B` GGUFs); `--ple-gpu`/`--ple-cpu` still override auto VRAM placement (which checks actual PLE byte size per card at both `TP=1` and `TP=2`). |
 
 ## Benchmarks (NVIDIA GeForce RTX 5060 Ti 16GB — 1× 16 GB `TP=1` & 2× 32 GB PCIe `TP=2`, `sm_120a` CUDA)
@@ -850,6 +855,22 @@ Unified zero-`cuBLAS` CUDA block-diffusion drafter (`dflash_ops.cu` — 14 kerne
 | **Qwen4-35B-A3B (`UD-IQ4_XS`) + DFlash 2 (`Q8_0`, `B=8`)** | `168.8–170.1 t/s` | **`322.0 t/s`** math · **`453.2 t/s`** py · **`509.4 t/s`** JSON | **2.99×** | `51.3%`–**`89.4%`** (`4.57`–**`7.11 tok/rnd`** / 8) | `/v1/chat`: **`301 ms`** (128 tok JSON = **`425 t/s`** E2E HTTP!), **`19.40 GiB`** |
 | **Qwen3.5-27B (`IQ4_XS` Dense) + DFlash (`Q4_K_M`, `B=16`)** | `53.6–62.9 t/s` | **`118.0 t/s`** math · **`84.0 t/s`** py · **`168.1 t/s`** JSON | **2.67×** | `48.4%`–**`68.7%`** (`3.56`–**`10.50 tok/rnd`** / 16) | `/v1/chat`: **`813 ms`** (128 tok JSON = **`157 t/s`** E2E HTTP!), **`17.74 GiB`** |
 | **Nemotron-3.5-Transcribe-30B-A4B + DFlash 2 (`BF16`, `B=16`)** | `42.1×` (10s) / `57.1×` (25s) | **`58.0×–61.0×`** (10s EN) · **`77.7×`** (25.7s EN, ~`333 t/s` dec) | **1.36×–1.44×** E2E | `52.2%`–**`89.3%`** (`7.25`–**`9.67 tok/rnd`**) | `10.02 s` EN in **`164.3 ms`** (`exact=true`), `25.68 s` EN in **`330.4 ms`**, **`20.97 GiB`** |
+
+### 9. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, native consolidated MXFP4+MXFP8) on `4×` RTX 3090 PCIe `TP=4`
+
+`NemoChonkCuda` runs the `95.2B` / `6.7B`-active hybrid (40 blocks: `32` GDP linear-attention + `8` DSA sparse-MQA, `28` Latent Shortcut-MoE, depth-3 MTP) tensor-parallel across four 24 GB cards with zero `NCCL`: GDP heads, DSA query heads, dense/shared FFN and the routed-expert hidden dim are sharded; token embeddings, the router `gate/down` and `routed_expert_up_proj` stay replicated; the `262,144 x 3072` LM head is **vocabulary-parallel** (distributed argmax / top-k sampling); shared-expert and routed-latent partials are reduced in **one fused AllReduce**; and decode/verify rows **sequence-shard the DSA indexer** with an exact cross-rank top-K merge. `13.9 GiB` weights/rank (`14.4 GiB` with MTP), `fp8_ds_mla` KV, `--chunk 2048` (1024 at `> 128K`). Driver `620.70.10`, CUDA `13.5`, AMD EPYC 7262 host, `NODE` PCIe topology (no P2P/NVLink). Recipe: [`recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md`](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md).
+
+| Metric (`4× RTX 3090`, `TP=4`) | 4K ctx | 128K active | 256K | 512K | 1M | Before (`pre-TP-opt`) |
+|---|---:|---:|---:|---:|---:|---:|
+| Plain `M=1` decode | **`212 t/s`** | **`152–158 t/s`** | — | — | — | `138` / `107` |
+| MTP depth-3 decode (`1.4–2.0 tok/verify`) | `205 t/s` | **`147–168 t/s`** | **`177 t/s`** | **`151 t/s`** | **`134–150 t/s`** | `142` / `142` / `116` / `109` |
+| MTP verify round | `7.4 ms` | **`9.1–9.9 ms`** | `10.0 ms` | `9.3 ms` | **`9.5–10.2 ms`** | `13.8` / — / — / `21.4` |
+| Warm append-hit TTFT (29-tok delta) | — | `61–77 ms` | `75 ms` | `93 ms` | `110–117 ms` | `88` / `86` / `104` / `120` |
+
+Cold prefill (`--agentic-bench`, chunk `2048`): `16K` **`2,539 tok/s`**, `32K` **`2,489`**, `64K` **`2,218`**, `128K` **`1,935 tok/s`** (`1,048,576` ctx: `22.6 / 23.6 GiB` VRAM, `14.4 GiB` weights/rank, `35 s` load). Multi-turn warm append-hit TTFT `77–98 ms` (`99.5–99.9%` cached) and branch-hit `135–203 ms` across `16K–128K`.
+
+Per-token decode kernel budget at `128K` (`nsys`, one rank): MXFP8 projection GEMVs `~2.3 ms` (near the `~1.5 GB/token` weight-stream floor), `~72` BF16 AllReduce collectives `~0.8 ms` (`~11 µs` each, PCIe latency-bound), routed MXFP4 experts `~0.8 ms`, DSA indexer + sharded top-K exchange `~1.0 ms`, wide-residual/norm `~0.7 ms`, vocabulary-parallel LM head `~0.4 ms`. Tuning knobs: `LUNATIC_NEMO_TP_REPLICATE_SHARED=1` (replicated shared experts: `+3%` prefill, `-7%` decode), `LUNATIC_NO_DSA_SHARD=1`, `LUNATIC_NEMO_TP_PUSH=1` (exact BF16 push for prefill AllReduce, `-40%` prefill), `LUNATIC_NO_NCGEMV=1`, `LUNATIC_NO_AMP_INDEXER=1`.
+
 
 ## Benchmarks (NVIDIA RTX A6000 `sm_86`, `1×` 48 GB & `2×` 96 GB PCIe / NVLink 3.0, Zero `cuBLAS` / Zero `NCCL`)
 

@@ -83,16 +83,19 @@ fn nemochonk_ops_cubin_is_embedded_for_each_build_target() -> Result<()> {
     let expected = [
         "nc_embed_init_wide",
         "nc_wide_write_read_rmsnorm",
+        "nc_wide_write_read_rmsnorm_w",
         "nc_clamped_relu2_bf16",
         "nc_layernorm_bf16",
         "nc_mtp_fuse_norm_cat",
         "nc_plain_add_rmsnorm",
         "nc_gdp_causal_conv1d",
         "nc_gdp_h3_recur",
+        "nc_gdp_h3_recur_s32",
         "nc_gdp_gated_rmsnorm",
         "nc_dsa_kv_indexer_write",
         "nc_dsa_indexer_scores",
         "nc_dsa_indexer_scores_tc",
+        "nc_dsa_indexer_scores_u16_h4",
         "nc_dsa_topk_select",
         "nc_dsa_topk_par_hist",
         "nc_dsa_topk_par_pick_b16",
@@ -102,11 +105,15 @@ fn nemochonk_ops_cubin_is_embedded_for_each_build_target() -> Result<()> {
         "nc_dsa_sparse_mqa_merge",
         "nc_moe_router_topk",
         "nc_moe_mxfp4_decode",
+        "nc_mxfp8_gemv_rows",
+        "nc_dsa_topk_gather",
+        "nc_dsa_topk_merge",
         "nc_moe_pack_unique_experts",
         "nc_moe_mxfp4_verify_dedup",
         "nc_moe_build_expert_tiles",
         "nc_moe_mxfp4_grouped_tc",
         "nc_moe_reduce_rmsnorm",
+        "nc_rmsnorm_bf16",
     ];
     for (arch, table) in cuda::CUBIN_TABLES {
         let (_, elf) = table
@@ -1648,5 +1655,205 @@ fn u16_128key_tc_indexer_and_zero_overflow_64sm_u16_topk_match_oracle() -> Resul
         assert_eq!(s_slice, &want[..], "2-pass u16 top-k mismatch at t={t}");
         assert_eq!(p_slice, &want[..], "64-SM zero-overflow u16 top-k mismatch at t={t}");
     }
+    Ok(())
+}
+
+fn read_u32(buf: &DeviceBuffer, count: usize) -> Result<Vec<u32>> {
+    let mut out = vec![0u32; count];
+    buf.read(0, bytemuck::cast_slice_mut(&mut out))?;
+    Ok(out)
+}
+
+/// TP2 layout: both lists live in plain device buffers at slot 0; `remote_inbox_base` holds this
+/// rank's sorted list and `local_inbox_base` the peer's. Keys are `(ord16 desc, idx asc)`.
+#[test]
+fn dsa_topk_merge_selects_exact_global_topk_from_sorted_rank_lists() -> Result<()> {
+    let Some(g) = maybe_gpu() else {
+        return Ok(());
+    };
+    let n = 128usize;
+    let topk = 64usize;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 24) as u32
+    };
+    let key_of = |idx: u32, ord: u32| -> u64 { ((ord as u64 & 0xFFFF) << 24) | (0xFFFF_FF - (idx as u64 & 0xFFFF_FF)) | (1u64 << 40) };
+    let mut lists: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut all: Vec<u64> = Vec::new();
+    for l in 0..2 {
+        // Unique indices per rank (shuffled), disjoint index ranges across ranks; coarse `ord`
+        // values force many score ties so tie-breaking by ascending index is exercised.
+        let mut idxs: Vec<u32> = (0..n as u32).collect();
+        for i in (1..idxs.len()).rev() {
+            let j = (rnd() as usize) % (i + 1);
+            idxs.swap(i, j);
+        }
+        let mut v: Vec<(u32, u32)> = idxs
+            .iter()
+            .map(|&k| {
+                let idx = k * 7 + l * 4096;
+                let ord = rnd() % 40;
+                (idx, ord)
+            })
+            .collect();
+        v.sort_by(|a, b| key_of(b.0, b.1).cmp(&key_of(a.0, a.1)));
+        all.extend(v.iter().map(|&(i, o)| key_of(i, o)));
+        lists.push(v);
+    }
+    all.sort_by(|a, b| b.cmp(a));
+    let expect: Vec<i32> = all[..topk].iter().map(|k| (0xFFFF_FF - (k & 0xFFFF_FF)) as i32).collect();
+    // A few invalid (-1) entries padded at the end of each list must be ignored.
+    let mut packed: Vec<u32> = Vec::new();
+    for v in &lists {
+        for &(idx, ord) in v.iter() {
+            packed.push(idx);
+            packed.push(ord);
+        }
+    }
+    let inbox_a = DeviceBuffer::alloc(&g.ctx, n * 8)?;
+    let inbox_b = DeviceBuffer::alloc(&g.ctx, n * 8)?;
+    inbox_a.write(0, bytemuck::cast_slice(&packed[..n * 2]))?;
+    inbox_b.write(0, bytemuck::cast_slice(&packed[n * 2..]))?;
+    let topk_out = DeviceBuffer::alloc(&g.ctx, topk * 4)?;
+    topk_out.zero()?;
+    let state = DeviceBuffer::alloc(&g.ctx, 512)?;
+    state.zero()?;
+    let mut a = cuda::params::NcDsaTopkMergeArgs {
+        state: state.ptr(),
+        remote_inbox_base: inbox_a.ptr(),
+        local_inbox_base: inbox_b.ptr(),
+        remote_flags: state.ptr(),
+        local_flags: state.ptr(),
+        topk_out: topk_out.ptr(),
+        rank: 0,
+        n_ranks: 2,
+        rows: 1,
+        k_local: n as i32,
+        topk: topk as i32,
+        // slot 0 begins at offset 0 for any stride; entries are uint2 (slot_stride/4).
+        slot_stride_elems: (n * 4) as i32,
+        sync_idx: 0,
+        syncs_per_step: 256,
+    };
+    let mut lcfg = LaunchConfig::new([1, 1, 1], [256, 1, 1], &g.stream);
+    lcfg.smem = ((2 + 2) * n * 8) as u32;
+    unsafe { g.kernels.launch("nc_dsa_topk_merge", &lcfg, &mut a)? };
+    g.stream.synchronize()?;
+    let got = read_u32(&topk_out, topk)?;
+    let got: Vec<i32> = got.iter().map(|&t| t as i32).collect();
+    assert_eq!(got, expect, "merged top-k differs from the exact reference");
+
+    // TP4 layout: one shared inbox buffer with `[slot * 4 + rank]` slots of `slot_stride_elems`.
+    let stride = n * 4; // BF16 elems -> n * 8 bytes = n entries of 8 B per rank slot
+    let shared = DeviceBuffer::alloc(&g.ctx, 4 * n * 8)?;
+    let mut lists4: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut all4: Vec<u64> = Vec::new();
+    for l in 0..4usize {
+        let mut idxs: Vec<u32> = (0..n as u32).collect();
+        for i in (1..idxs.len()).rev() {
+            let j = (rnd() as usize) % (i + 1);
+            idxs.swap(i, j);
+        }
+        let mut v: Vec<(u32, u32)> = idxs
+            .iter()
+            .map(|&k| {
+                let idx = k * 3 + (l as u32) * 1024;
+                let ord = rnd() % 24;
+                (idx, ord)
+            })
+            .collect();
+        v.sort_by(|a, b| key_of(b.0, b.1).cmp(&key_of(a.0, a.1)));
+        let mut packed: Vec<u32> = Vec::new();
+        for &(idx, ord) in &v {
+            packed.push(idx);
+            packed.push(ord);
+        }
+        shared.write(l * n * 8, bytemuck::cast_slice(&packed))?;
+        all4.extend(v.iter().map(|&(i, o)| key_of(i, o)));
+        lists4.push(v);
+    }
+    all4.sort_by(|a, b| b.cmp(a));
+    let expect4: Vec<i32> = all4[..topk].iter().map(|k| (0xFFFF_FF - (k & 0xFFFF_FF)) as i32).collect();
+    a.remote_inbox_base = shared.ptr();
+    a.local_inbox_base = 0;
+    a.n_ranks = 4;
+    a.rank = 1;
+    a.slot_stride_elems = stride as i32;
+    lcfg.smem = ((4 + 2) * n * 8) as u32;
+    topk_out.zero()?;
+    unsafe { g.kernels.launch("nc_dsa_topk_merge", &lcfg, &mut a)? };
+    g.stream.synchronize()?;
+    let got4 = read_u32(&topk_out, topk)?;
+    let got4: Vec<i32> = got4.iter().map(|&t| t as i32).collect();
+    assert_eq!(got4, expect4, "TP4 merged top-k differs from the exact reference");
+    let _ = lists4;
+    Ok(())
+}
+
+/// Exact radix top-K selection inside the TP gather (ties by ascending index, output sorted
+/// `(ord desc, idx asc)`), checked against a CPU reference on random coarse scores.
+#[test]
+fn dsa_topk_gather_radix_select_is_exact_and_tie_ordered() -> Result<()> {
+    let Some(g) = maybe_gpu() else {
+        return Ok(());
+    };
+    let n = 30_000usize;
+    let k = 2048usize;
+    let key_off = 1234usize;
+    let mut seed = 0x1234_5678_9ABC_DEF0u64;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let scores: Vec<u16> = (0..n).map(|_| (rnd() % 700) as u16).collect();
+    let mut idxs: Vec<usize> = (0..n).collect();
+    idxs.sort_by(|&x, &y| scores[y].cmp(&scores[x]).then(x.cmp(&y)));
+    let expect: Vec<(u32, u32)> = idxs[..k].iter().map(|&i| ((i + key_off) as u32, scores[i] as u32)).collect();
+    // Many ties at the boundary: check the boundary is the smallest-indexed ties.
+    let thr = scores[idxs[k - 1]];
+    let ties_total = scores.iter().filter(|&&s| s == thr).count();
+    assert!(ties_total > 1, "expected boundary ties");
+
+    let d_scores = DeviceBuffer::alloc(&g.ctx, n * 2)?;
+    let mut bytes = Vec::with_capacity(n * 2);
+    for s in &scores {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    d_scores.write(0, &bytes)?;
+    let stride = (n + 127) / 128 * 128;
+    let _ = stride;
+    let inbox = DeviceBuffer::alloc(&g.ctx, k * 8)?;
+    inbox.zero()?;
+    let flags = DeviceBuffer::alloc(&g.ctx, 4096)?;
+    flags.zero()?;
+    let state = DeviceBuffer::alloc(&g.ctx, 512)?;
+    state.zero()?;
+    let local_topk = DeviceBuffer::alloc(&g.ctx, 16)?;
+    local_topk.zero()?;
+    let mut a = cuda::params::NcDsaTopkGatherArgs {
+        state: state.ptr(),
+        local_topk: local_topk.ptr(),
+        local_scores: d_scores.ptr(),
+        remote_inbox_base: inbox.ptr(),
+        local_inbox_base: 0,
+        remote_flags: flags.ptr(),
+        local_flags: flags.ptr(),
+        rank: 0,
+        n_ranks: 2,
+        rows: 1,
+        k_local: k as i32,
+        score_stride: n as i32,
+        key_offset: key_off as i32,
+        valid_len: n as i32,
+        slot_stride_elems: (k * 4) as i32,
+        sync_idx: 0,
+        syncs_per_step: 256,
+    };
+    unsafe { g.kernels.launch("nc_dsa_topk_gather", &LaunchConfig::new([1, 1, 1], [1024, 1, 1], &g.stream), &mut a)? };
+    g.stream.synchronize()?;
+    let got = read_u32(&inbox, k * 2)?;
+    let got: Vec<(u32, u32)> = got.chunks(2).map(|c| (c[0], c[1])).collect();
+    assert_eq!(got, expect, "gather radix top-K differs from the exact (ord desc, idx asc) reference");
     Ok(())
 }
