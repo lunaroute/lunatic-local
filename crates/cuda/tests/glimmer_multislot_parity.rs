@@ -69,6 +69,35 @@ fn put_kv_bool_arr(out: &mut Vec<u8>, k: &str, vals: &[bool]) {
     }
 }
 
+fn put_kv_bool(out: &mut Vec<u8>, k: &str, v: bool) {
+    put_str(out, k);
+    out.extend_from_slice(&7u32.to_le_bytes());
+    out.push(u8::from(v));
+}
+
+fn put_kv_u32_arr(out: &mut Vec<u8>, k: &str, vals: &[u32]) {
+    put_str(out, k);
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn bf16_bytes(n: usize, seed: u64, span: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n * 2);
+    let mut s = seed ^ 0x517C_C1B7_2722_0A95;
+    for _ in 0..n {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let u = ((s & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0;
+        out.extend_from_slice(&half::bf16::from_f32(u * span).to_bits().to_le_bytes());
+    }
+    out
+}
+
 fn f32_bytes(n: usize, seed: u64, base: f32, span: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(n * 4);
     let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
@@ -399,6 +428,13 @@ fn glimmer_paged_batched_cubins_embedded_for_each_build_target() -> Result<()> {
         for req in [
             "gl_qk_norm_rope_kv_paged_batched",
             "gl_attn_paged_batched_gqa16_tc_part",
+            "gl_df2_gather_bf16_rows",
+            "gl_df2_kv_commit_paged_batched",
+            "gl_df2_init_block_batched",
+            "gl_df2_qkv_prep_batched",
+            "gl_df2_attn_paged_tc_part",
+            "gl_df2_attn_paged_reduce",
+            "gl_df2_attn_paged_noncausal",
         ] {
             assert!(names.contains(req), "{arch} missing {req}");
         }
@@ -754,6 +790,654 @@ fn glimmer_multislot_page_pool_no_leak_and_graceful_exhaustion() -> Result<()> {
             "wave {wave}: page leak after reset_seq_slot"
         );
     }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_glimmer_dflash2_gguf(
+    path: &Path,
+    n_layer: u32,
+    n_embd: u32,
+    n_ff: u32,
+    n_head: u32,
+    n_kv: u32,
+    head_dim: u32,
+    n_swa: u32,
+    vocab: u32,
+    target_layers: &[u32],
+    canon: Canonical,
+) -> Result<()> {
+    const ALIGN: u64 = 32;
+    let rank = 256u32;
+    let group_sz = 16u32;
+    let kern = 2u32;
+    let dyn_dim = 2 * kern * (n_embd / group_sz);
+    let mask_id = vocab - 1;
+
+    let mut kv = Vec::new();
+    let mut n_kv_entries = 0u64;
+    put_kv_u32(&mut kv, "general.alignment", ALIGN as u32);
+    n_kv_entries += 1;
+    put_kv_str(&mut kv, "general.architecture", "dflash");
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.block_count", n_layer);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.context_length", 8192);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.embedding_length", n_embd);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.feed_forward_length", n_ff);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.attention.head_count", n_head);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.attention.head_count_kv", n_kv);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.attention.key_length", head_dim);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.attention.value_length", head_dim);
+    n_kv_entries += 1;
+    put_kv_bool(&mut kv, "dflash.attention.causal", false);
+    n_kv_entries += 1;
+    put_kv_f32(&mut kv, "dflash.rope.freq_base", 500_000.0);
+    n_kv_entries += 1;
+    put_kv_f32(&mut kv, "dflash.attention.layer_norm_rms_epsilon", 1e-5);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.block_size", 16);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.conv_kernel_size", kern);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.conv_group_size", group_sz);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.selector_rank", rank);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.selector_top_k", 16);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "dflash.attention.sliding_window", n_swa);
+    n_kv_entries += 1;
+    put_kv_u32_arr(&mut kv, "dflash.target_layers", target_layers);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "tokenizer.ggml.mask_token_id", mask_id);
+    n_kv_entries += 1;
+
+    let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let push_q = |tensors: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+                  name: &str,
+                  cols: u32,
+                  rows: u32,
+                  c: Canonical,
+                  scale: Option<f32>,
+                  seed: u64| {
+        let be = c.block_elems() as usize;
+        let nb = (cols as usize / be) * rows as usize;
+        tensors.push((
+            format!("{name}.weight"),
+            vec![cols as u64, rows as u64],
+            ggml_type_id(c),
+            realistic_quant_blocks(c, nb, seed),
+        ));
+        if let Some(sc) = scale {
+            tensors.push((format!("{name}.scale"), vec![1], 0, sc.to_le_bytes().to_vec()));
+        }
+    };
+
+    tensors.push((
+        "selector_hidden.weight".into(),
+        vec![n_embd as u64, rank as u64],
+        30,
+        bf16_bytes((n_embd * rank) as usize, 701, 0.05),
+    ));
+    tensors.push((
+        "selector_predecessor.weight".into(),
+        vec![rank as u64, vocab as u64],
+        30,
+        bf16_bytes((rank * vocab) as usize, 702, 0.05),
+    ));
+    tensors.push((
+        "selector_successor.weight".into(),
+        vec![rank as u64, vocab as u64],
+        30,
+        bf16_bytes((rank * vocab) as usize, 703, 0.05),
+    ));
+    let fc_sc = if canon == Canonical::Nvfp4 { Some(1.2e-4) } else { None };
+    push_q(&mut tensors, "fc", n_embd * target_layers.len() as u32, n_embd, canon, fc_sc, 704);
+    tensors.push((
+        "enc.output_norm.weight".into(),
+        vec![n_embd as u64],
+        0,
+        f32_bytes(n_embd as usize, 705, 1.0, 0.1),
+    ));
+    tensors.push((
+        "output_norm.weight".into(),
+        vec![n_embd as u64],
+        0,
+        f32_bytes(n_embd as usize, 706, 1.0, 0.1),
+    ));
+
+    let q_dim = n_head * head_dim;
+    let kv_dim = n_kv * head_dim;
+    for l in 0..n_layer {
+        let p = format!("blk.{l}");
+        let sl = (l as u64 + 1) * 5000;
+        let asc = if canon == Canonical::Nvfp4 { Some(1.7e-4) } else { None };
+        let fsc = if canon == Canonical::Nvfp4 { Some(2.0e-4) } else { None };
+        tensors.push((
+            format!("{p}.attn_norm.weight"),
+            vec![n_embd as u64],
+            0,
+            f32_bytes(n_embd as usize, sl + 1, 1.0, 0.1),
+        ));
+        tensors.push((
+            format!("{p}.ffn_norm.weight"),
+            vec![n_embd as u64],
+            0,
+            f32_bytes(n_embd as usize, sl + 2, 1.0, 0.1),
+        ));
+        tensors.push((
+            format!("{p}.attn_q_norm.weight"),
+            vec![head_dim as u64],
+            0,
+            f32_bytes(head_dim as usize, sl + 3, 1.0, 0.1),
+        ));
+        tensors.push((
+            format!("{p}.attn_k_norm.weight"),
+            vec![head_dim as u64],
+            0,
+            f32_bytes(head_dim as usize, sl + 4, 1.0, 0.1),
+        ));
+        tensors.push((
+            format!("{p}.attn_conv_base"),
+            vec![n_embd as u64, 2, 2],
+            0,
+            f32_bytes((n_embd * 4) as usize, sl + 5, 0.25, 0.1),
+        ));
+        tensors.push((
+            format!("{p}.attn_conv_proj.weight"),
+            vec![n_embd as u64, dyn_dim as u64],
+            30,
+            bf16_bytes((n_embd * dyn_dim) as usize, sl + 6, 0.05),
+        ));
+        tensors.push((
+            format!("{p}.ffn_conv_base"),
+            vec![n_embd as u64, 2, 2],
+            0,
+            f32_bytes((n_embd * 4) as usize, sl + 7, 0.25, 0.1),
+        ));
+        tensors.push((
+            format!("{p}.ffn_conv_proj.weight"),
+            vec![n_embd as u64, dyn_dim as u64],
+            30,
+            bf16_bytes((n_embd * dyn_dim) as usize, sl + 8, 0.05),
+        ));
+
+        push_q(&mut tensors, &format!("{p}.attn_q"), n_embd, q_dim, canon, asc, sl + 10);
+        push_q(&mut tensors, &format!("{p}.attn_k"), n_embd, kv_dim, canon, asc, sl + 11);
+        push_q(&mut tensors, &format!("{p}.attn_v"), n_embd, kv_dim, canon, asc, sl + 12);
+        push_q(&mut tensors, &format!("{p}.attn_output"), q_dim, n_embd, canon, asc, sl + 13);
+        push_q(&mut tensors, &format!("{p}.ffn_gate"), n_embd, n_ff, canon, fsc, sl + 14);
+        push_q(&mut tensors, &format!("{p}.ffn_up"), n_embd, n_ff, canon, fsc, sl + 15);
+        push_q(&mut tensors, &format!("{p}.ffn_down"), n_ff, n_embd, canon, fsc, sl + 16);
+    }
+
+    let mut offs = Vec::with_capacity(tensors.len());
+    let mut off = 0u64;
+    for (_, _, _, data) in &tensors {
+        offs.push(off);
+        off = (off + data.len() as u64).div_ceil(ALIGN) * ALIGN;
+    }
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&n_kv_entries.to_le_bytes());
+    buf.extend_from_slice(&kv);
+    for ((name, dims, ty, _), o) in tensors.iter().zip(&offs) {
+        put_str(&mut buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&o.to_le_bytes());
+    }
+    while buf.len() as u64 % ALIGN != 0 {
+        buf.push(0);
+    }
+    let data_start = buf.len() as u64;
+    for ((_, _, _, data), o) in tensors.iter().zip(&offs) {
+        while buf.len() as u64 - data_start < *o {
+            buf.push(0);
+        }
+        buf.extend_from_slice(data);
+    }
+    std::fs::write(path, buf)?;
+    Ok(())
+}
+
+fn run_multislot_spec_batch(
+    eng: &mut GlimmerCuda,
+    slots: &[usize],
+    prompts: &[Vec<u32>],
+    samples: &[Option<(CudaSampleCfg, u64)>],
+    n_gen: usize,
+) -> Result<(Vec<Vec<u32>>, usize, usize)> {
+    const BATCH_SEED_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+    for &sl in slots {
+        eng.reset_seq_slot(sl)?;
+    }
+    let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = slots
+        .iter()
+        .zip(prompts.iter())
+        .zip(samples.iter())
+        .map(|((&sl, p), &samp)| (sl, p.as_slice(), samp))
+        .collect();
+    let first = eng.prefill_ragged_slots(&reqs)?;
+    assert_eq!(first.len(), slots.len());
+
+    let mut outs: Vec<Vec<u32>> = first.iter().map(|&t| vec![t]).collect();
+    let mut cur_toks = first;
+    let mut cur_pos: Vec<usize> = prompts.iter().map(Vec::len).collect();
+    let mut cur_samples: Vec<Option<(CudaSampleCfg, u64)>> = samples
+        .iter()
+        .map(|s| s.map(|(cfg, seed)| (cfg, seed.wrapping_add(BATCH_SEED_STEP))))
+        .collect();
+    let mut active_idx: Vec<usize> = (0..slots.len()).collect();
+    let mut rounds = 0usize;
+    let mut spec_emitted = 0usize;
+
+    while !active_idx.is_empty() {
+        let b_slots: Vec<usize> = active_idx.iter().map(|&i| slots[i]).collect();
+        let b_toks: Vec<u32> = active_idx.iter().map(|&i| cur_toks[i]).collect();
+        let b_pos: Vec<usize> = active_idx.iter().map(|&i| cur_pos[i]).collect();
+        let b_samp: Vec<Option<(CudaSampleCfg, u64)>> = active_idx.iter().map(|&i| cur_samples[i]).collect();
+
+        assert!(
+            eng.can_batched_spec_with_samples(&b_slots, &b_pos, &b_samp),
+            "expected can_batched_spec_with_samples=true for slots={b_slots:?} pos={b_pos:?}"
+        );
+        let multi = eng.step_batched_spec_slots_with_samples(&b_slots, &b_toks, &b_pos, &b_samp)?;
+        assert_eq!(multi.len(), active_idx.len());
+        rounds += 1;
+
+        let mut next_active = Vec::new();
+        for (&idx, toks) in active_idx.iter().zip(multi.into_iter()) {
+            assert!(!toks.is_empty(), "spec round emitted 0 tokens for slot {}", slots[idx]);
+            spec_emitted += toks.len();
+            let mut used = 0usize;
+            for tok in toks {
+                if outs[idx].len() >= n_gen {
+                    break;
+                }
+                outs[idx].push(tok);
+                cur_toks[idx] = tok;
+                cur_pos[idx] += 1;
+                used += 1;
+            }
+            if let Some((_, ref mut sd)) = cur_samples[idx] {
+                *sd = sd.wrapping_add((used as u64).wrapping_mul(BATCH_SEED_STEP));
+            }
+            if outs[idx].len() < n_gen {
+                next_active.push(idx);
+            } else {
+                eng.reset_seq_slot(slots[idx])?;
+            }
+        }
+        active_idx = next_active;
+    }
+
+    Ok((outs, rounds, spec_emitted))
+}
+
+#[test]
+fn glimmer_multislot_batched_dflash2_greedy_and_sampled_parity() -> Result<()> {
+    let _guard = ENV_LOCK.lock().unwrap();
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_multislot_batched_dflash2_greedy_and_sampled_parity: no CUDA GPU");
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let qsc_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.qsc");
+    let df_p = tmp.path().join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let df_qsc_p = tmp.path().join("dflash-Muse-Glimmer-1.5-30B-NVFP4.qsc");
+
+    let n_embd = 256u32;
+    let vocab = 32u32;
+    let n_swa = 64u32;
+    write_glimmer_gguf(&gguf_p, 8, n_embd, 512, 32, 2, 128, n_swa, vocab, Canonical::Nvfp4, false)?;
+    {
+        let (out_sc_off, out_norm_off, out_norm_len) = {
+            let g_tmp = Gguf::open(&gguf_p)?;
+            let sc_off = g_tmp.tensor_file_location("output.scale")?.1 as usize;
+            let (_, n_off, n_len) = g_tmp.tensor_file_location("output_norm.weight")?;
+            (sc_off, n_off as usize, n_len as usize)
+        };
+        let mut raw_gguf = std::fs::read(&gguf_p)?;
+        raw_gguf[out_sc_off..out_sc_off + 4].copy_from_slice(&0.05f32.to_le_bytes());
+        for ch in raw_gguf[out_norm_off..out_norm_off + out_norm_len].chunks_exact_mut(4) {
+            let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) * 3.0;
+            ch.copy_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&gguf_p, &raw_gguf)?;
+    }
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+
+    let prompts = vec![
+        make_prompt(25, 1, vocab),
+        make_prompt(140, 2, vocab),
+        make_prompt(310, 3, vocab),
+        make_prompt(520, 4, vocab),
+    ];
+    let n_gen = 32usize;
+    let fwd_slots = [0usize, 2, 5, 7];
+    let rev_slots = [7usize, 5, 2, 0];
+
+    let mut single_plain =
+        GlimmerCuda::open_with_tp_and_slots(&g, &sc, 1024, 64, true, None, 0, 1, Some("0"), 1)?;
+    let expected: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| run_single_slot_greedy(&mut single_plain, p, n_gen))
+        .collect::<Result<_>>()?;
+    drop(single_plain);
+
+    write_glimmer_dflash2_gguf(
+        &df_p,
+        5,
+        n_embd,
+        512,
+        32,
+        8,
+        128,
+        n_swa,
+        vocab,
+        &[1, 3, 5, 7, 8],
+        Canonical::Nvfp4,
+    )?;
+    // Plant realistic rank-256 Markov transitions along true target bigram pairs so `16x16` Viterbi DP
+    // proposes multi-token accepted chains (`1 <= acc < W - 1`) without matching every token (`acc < W - 1` tests unaccepted tail KV overwrite!).
+    {
+        let (sh_off, sp_off, ss_off) = {
+            let dg_tmp = Gguf::open(&df_p)?;
+            (
+                dg_tmp.tensor_file_location("selector_hidden.weight")?.1 as usize,
+                dg_tmp.tensor_file_location("selector_predecessor.weight")?.1 as usize,
+                dg_tmp.tensor_file_location("selector_successor.weight")?.1 as usize,
+            )
+        };
+        let mut raw_df = std::fs::read(&df_p)?;
+        let rank = 256usize;
+        let ne = n_embd as usize;
+        let pos_one = half::bf16::from_f32(0.5).to_bits().to_le_bytes();
+        let boost = half::bf16::from_f32(4.0).to_bits().to_le_bytes();
+        for r in 0..16usize {
+            for c in 0..ne {
+                let idx = sh_off + (r * ne + c) * 2;
+                raw_df[idx..idx + 2].copy_from_slice(&pos_one);
+            }
+        }
+        let mut chan = 0usize;
+        for seq in &expected {
+            for pair in seq.windows(2).take(4) {
+                if chan >= 16 {
+                    break;
+                }
+                let prev = pair[0] as usize;
+                let succ = pair[1] as usize;
+                let p_idx = sp_off + (prev * rank + chan) * 2;
+                let s_idx = ss_off + (succ * rank + chan) * 2;
+                raw_df[p_idx..p_idx + 2].copy_from_slice(&boost);
+                raw_df[s_idx..s_idx + 2].copy_from_slice(&boost);
+                chan += 1;
+            }
+        }
+        std::fs::write(&df_p, &raw_df)?;
+    }
+
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    let mut single = GlimmerCuda::open_with_tp_and_slots(
+        &g,
+        &sc,
+        1024,
+        64,
+        true,
+        Some((&dg, &dsc)),
+        15,
+        1,
+        Some("0"),
+        1,
+    )?;
+    let expected_with_df: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| run_single_slot_greedy(&mut single, p, n_gen))
+        .collect::<Result<_>>()?;
+    assert_eq!(expected_with_df, expected);
+
+    let mut multi = GlimmerCuda::open_with_tp_and_slots(
+        &g,
+        &sc,
+        1024,
+        64,
+        true,
+        Some((&dg, &dsc)),
+        15,
+        1,
+        Some("0"),
+        8,
+    )?;
+    assert_eq!(multi.num_slots(), 8);
+    let (glob_free0, glob_tot0) = multi.free_global_kv_pages().expect("global kv pages");
+    let (df2_free0, df2_tot0) = multi.free_draft_kv_pages().expect("draft kv pages");
+    assert_eq!(glob_free0, glob_tot0);
+    assert_eq!(df2_free0, df2_tot0);
+
+    // 1. Default `W = 16` (`B = 4, M = 64`): 100% greedy parity + genuine multi-token DFlash-2 acceptances (`spec_emitted > 4 * rounds`)!
+    let greedy_samps = [None, None, None, None];
+    let (out_w16, rounds_w16, spec_emitted_w16) =
+        run_multislot_spec_batch(&mut multi, &fwd_slots, &prompts, &greedy_samps, n_gen)?;
+    assert_eq!(out_w16, expected, "W=16 batched DFlash-2 greedy output != single-slot greedy");
+    assert!(
+        spec_emitted_w16 > 4 * rounds_w16,
+        "W=16 expected genuine multi-token DFlash-2 acceptances (spec_emitted={spec_emitted_w16} <= 4 * rounds={rounds_w16})"
+    );
+    assert_eq!(multi.free_global_kv_pages(), Some((glob_tot0, glob_tot0)));
+    assert_eq!(multi.free_draft_kv_pages(), Some((df2_tot0, df2_tot0)));
+
+    let (rev_w16, _, _) =
+        run_multislot_spec_batch(&mut multi, &rev_slots, &prompts, &greedy_samps, n_gen)?;
+    assert_eq!(rev_w16, out_w16, "W=16 reversed slot assignment changed tokens");
+
+    // 2. `LUNATIC_GLIMMER_BATCH_DRAFT_W=8` (`B = 4, M = 32`): 100% greedy parity + genuine multi-token acceptances!
+    {
+        let _w8 = ScopedEnvVar::set("LUNATIC_GLIMMER_BATCH_DRAFT_W", "8");
+        let (out_w8, rounds_w8, spec_emitted_w8) =
+            run_multislot_spec_batch(&mut multi, &fwd_slots, &prompts, &greedy_samps, n_gen)?;
+        assert_eq!(out_w8, expected, "W=8 batched DFlash-2 greedy output != single-slot greedy");
+        assert!(
+            spec_emitted_w8 > 4 * rounds_w8,
+            "W=8 expected genuine multi-token DFlash-2 acceptances (spec_emitted={spec_emitted_w8} <= 4 * rounds={rounds_w8})"
+        );
+    }
+
+    // 3. `T = 0.6` seeded sampling (`step_batched_spec_slots_with_samples`), mixed greedy + sampled slots,
+    //    slot-order invariance, and clean retirement + re-admission without Global or Draft KV page leaks!
+    let samp_cfg = CudaSampleCfg {
+        temp: 0.6,
+        top_k: 64,
+        top_p: 0.95,
+        min_p: 0.0,
+    };
+    let samps = [
+        Some((samp_cfg, 0x1111_2222_3333_4444)),
+        None,
+        Some((samp_cfg, 0x5555_6666_7777_8888)),
+        Some((samp_cfg, 0x9999_AAAA_BBBB_CCCC)),
+    ];
+    let (samp_run1, samp_rounds1, samp_emit1) =
+        run_multislot_spec_batch(&mut multi, &fwd_slots, &prompts, &samps, n_gen)?;
+    let (samp_run2, _, _) =
+        run_multislot_spec_batch(&mut multi, &rev_slots, &prompts, &samps, n_gen)?;
+    assert_eq!(samp_run1, samp_run2, "T=0.6 seeded batched DFlash-2 must be deterministic & slot-invariant");
+    assert_eq!(samp_run1[1], expected[1], "greedy slot inside mixed greedy+sampled batch != expected");
+    assert!(
+        samp_emit1 > 4 * samp_rounds1,
+        "T=0.6 expected genuine multi-token DFlash-2 acceptances (spec_emitted={samp_emit1} <= 4 * rounds={samp_rounds1})"
+    );
+    for seq in &samp_run1 {
+        assert_eq!(seq.len(), n_gen);
+        assert!(seq.iter().all(|&t| t < vocab));
+    }
+
+    // 4. All 8 slots active simultaneously (`B = 8, W = 16 -> M = 128`, exercising `W4A4 + BF16` batched verify + page cleanup)!
+    let prompts8: Vec<Vec<u32>> = (0..8).map(|i| make_prompt(40 + i * 35, 50 + i as u32, vocab)).collect();
+    let slots8 = [0usize, 1, 2, 3, 4, 5, 6, 7];
+    let slots8_rev = [7usize, 6, 5, 4, 3, 2, 1, 0];
+    let samps8 = [None; 8];
+    let (out8_fwd, rounds8, emit8) = run_multislot_spec_batch(&mut multi, &slots8, &prompts8, &samps8, 20)?;
+    let (out8_rev, _, _) = run_multislot_spec_batch(&mut multi, &slots8_rev, &prompts8, &samps8, 20)?;
+    assert_eq!(out8_fwd, out8_rev, "B=8 M=128 batched DFlash-2 reversed-slot invariance failed");
+    assert!(emit8 > 8 * rounds8, "B=8 M=128 expected multi-token acceptances");
+
+    assert_eq!(multi.free_global_kv_pages(), Some((glob_tot0, glob_tot0)));
+    assert_eq!(multi.free_draft_kv_pages(), Some((df2_tot0, df2_tot0)));
+    Ok(())
+}
+
+#[test]
+fn glimmer_multislot_c1_interleaving_parity() -> Result<()> {
+    let _guard = ENV_LOCK.lock().unwrap();
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_multislot_c1_interleaving_parity: no CUDA GPU");
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let qsc_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.qsc");
+    let df_p = tmp.path().join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let df_qsc_p = tmp.path().join("dflash-Muse-Glimmer-1.5-30B-NVFP4.qsc");
+
+    let n_embd = 256u32;
+    let vocab = 64u32;
+    let n_swa = 64u32;
+    write_glimmer_gguf(&gguf_p, 8, n_embd, 512, 32, 2, 128, n_swa, vocab, Canonical::Nvfp4, false)?;
+    write_glimmer_dflash2_gguf(
+        &df_p,
+        5,
+        n_embd,
+        512,
+        32,
+        8,
+        128,
+        n_swa,
+        vocab,
+        &[1, 3, 5, 7, 8],
+        Canonical::Nvfp4,
+    )?;
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    let mut c1_ref = GlimmerCuda::open_with_tp_and_slots(
+        &g,
+        &sc,
+        1024,
+        64,
+        true,
+        Some((&dg, &dsc)),
+        15,
+        1,
+        Some("0"),
+        1,
+    )?;
+    let mut multi = GlimmerCuda::open_with_tp_and_slots(
+        &g,
+        &sc,
+        1024,
+        64,
+        true,
+        Some((&dg, &dsc)),
+        15,
+        1,
+        Some("0"),
+        8,
+    )?;
+
+    let c1_prompt = make_prompt(150, 77, vocab);
+    let mm_text_a = make_prompt(40, 81, vocab);
+    let mm_text_b = make_prompt(35, 82, vocab);
+    let img = model::vision::EncodedImage {
+        embds: (0..(16 * n_embd as usize))
+            .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.03)
+            .collect(),
+        n_tokens: 16,
+        nx: 4,
+        ny: 4,
+        is_mrope: false,
+        encode_ms: 0.0,
+    };
+    let mm_segs = [
+        model::vision::InputSegment::Text(&mm_text_a),
+        model::vision::InputSegment::Image(&img),
+        model::vision::InputSegment::Text(&mm_text_b),
+    ];
+
+    c1_ref.reset()?;
+    let (ref_logits, _) = c1_ref.eval_logits(&c1_prompt)?;
+    c1_ref.reset()?;
+    let (ref_chat, _) = c1_ref.chat_stream_with_prediction(&c1_prompt, 20, None, None, &[], &mut |_| true)?;
+    c1_ref.reset()?;
+    let (ref_mm_logits, _) = c1_ref.eval_logits_mm(&mm_segs)?;
+    c1_ref.reset()?;
+    let (ref_mm_chat, _) = c1_ref.chat_stream_mm(&mm_segs, 16, None, &mut |_| true)?;
+
+    // Run C=1 methods BEFORE a multi-slot batched DFlash-2 wave (warming/capturing C=1 graphs):
+    multi.reset()?;
+    let (pre_logits, _) = multi.eval_logits(&c1_prompt)?;
+    assert_eq!(pre_logits, ref_logits, "pre-batch eval_logits mismatch on n_slots=8 engine");
+    multi.reset()?;
+    let (pre_chat, _) = multi.chat_stream_with_prediction(&c1_prompt, 20, None, None, &[], &mut |_| true)?;
+    assert_eq!(pre_chat, ref_chat, "pre-batch C=1 chat_stream_with_prediction mismatch");
+    multi.reset()?;
+    let (pre_mm_logits, _) = multi.eval_logits_mm(&mm_segs)?;
+    assert_eq!(pre_mm_logits, ref_mm_logits, "pre-batch eval_logits_mm mismatch");
+    multi.reset()?;
+    let (pre_mm_chat, _) = multi.chat_stream_mm(&mm_segs, 16, None, &mut |_| true)?;
+    assert_eq!(pre_mm_chat, ref_mm_chat, "pre-batch chat_stream_mm mismatch");
+
+    // Run a 4-slot batched DFlash-2 wave on the SAME engine:
+    let wave_prompts: Vec<Vec<u32>> = (0..4).map(|i| make_prompt(60 + i * 70, 90 + i as u32, vocab)).collect();
+    let (wave_out, _, _) =
+        run_multislot_spec_batch(&mut multi, &[1, 3, 5, 7], &wave_prompts, &[None; 4], 20)?;
+    for (i, p) in wave_prompts.iter().enumerate() {
+        let single_exp = run_single_slot_greedy(&mut c1_ref, p, 20)?;
+        assert_eq!(wave_out[i], single_exp, "interleaved multi-slot wave slot {i} mismatch");
+    }
+
+    // Run all 4 C=1 methods AGAIN AFTER the multi-slot wave (replaying captured C=1 graphs!):
+    multi.reset()?;
+    let (post_logits, _) = multi.eval_logits(&c1_prompt)?;
+    assert_eq!(post_logits, ref_logits, "post-batch eval_logits corrupted by multi-slot wave");
+    multi.reset()?;
+    let (post_chat, _) = multi.chat_stream_with_prediction(&c1_prompt, 20, None, None, &[], &mut |_| true)?;
+    assert_eq!(post_chat, ref_chat, "post-batch C=1 chat_stream_with_prediction corrupted by multi-slot wave");
+    multi.reset()?;
+    let (post_mm_logits, _) = multi.eval_logits_mm(&mm_segs)?;
+    assert_eq!(post_mm_logits, ref_mm_logits, "post-batch eval_logits_mm corrupted by multi-slot wave");
+    multi.reset()?;
+    let (post_mm_chat, _) = multi.chat_stream_mm(&mm_segs, 16, None, &mut |_| true)?;
+    assert_eq!(post_mm_chat, ref_mm_chat, "post-batch chat_stream_mm corrupted by multi-slot wave");
 
     Ok(())
 }

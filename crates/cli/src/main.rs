@@ -659,12 +659,19 @@ fn main() -> Result<()> {
             let no_mmproj = args.iter().any(|a| a == "--no-mmproj");
             let n_draft_opt = flag_opt("--n-draft").map(|v| v as usize);
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
+            let slots_cli = flag_opt("--slots")
+                .or_else(|| std::env::var("LUNATIC_SLOTS").ok().and_then(|s| s.parse::<u64>().ok()))
+                .unwrap_or(1);
             let mut engine = {
                 #[cfg(feature = "cuda")]
                 if model_path.is_dir() && cuda::glimmer_hf::is_glimmer_hf_dir(model_path) {
                     anyhow::ensure!(
                         !kv_fp8 && !kv_bf16,
                         "Glimmer supports FP16 or --kv-q8 KV (pass --bf16 only for HF BF16 import)"
+                    );
+                    anyhow::ensure!(
+                        (1..=64).contains(&slots_cli) && (slots_cli == 1 || tp == 1),
+                        "Muse Glimmer CUDA supports --slots 1..=64 on TP=1 (--tp 1); got --slots {slots_cli} --tp {tp}"
                     );
                 }
                 if !model_path.is_dir() {
@@ -678,7 +685,7 @@ fn main() -> Result<()> {
                             .as_deref()
                             .map(Path::new)
                             .filter(|p| n_draft != 0 && p.is_file());
-                        glimmer::info(&g, ctx, flag("--slots", 1), path, tp as u32)?;
+                        glimmer::info(&g, ctx, slots_cli, path, tp as u32)?;
                     } else {
                         #[cfg(feature = "vulkan")]
                         let skip_v1_for_moe_stream = {

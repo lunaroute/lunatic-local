@@ -795,7 +795,7 @@ impl GlimmerScratch {
         let verify_cap = GLIMMER_MAX_VERIFY_M.max(1);
         let head_rows_cap = GLIMMER_MAX_BURST_M.max(verify_cap).max(extra_head_rows);
         let max_rows = max_rows.max(head_rows_cap);
-        let part_rows_cap = GLIMMER_PART_ROWS_CAP.max(verify_cap * GLIMMER_MAX_SPLIT_K);
+        let part_rows_cap = GLIMMER_PART_ROWS_CAP.max(verify_cap * GLIMMER_MAX_SPLIT_K).max(max_rows);
         let ffn_gu_bytes = (max_rows * 2 * n_ff * 4).max(64);
         let rows_pad = max_rows.next_multiple_of(8);
         // Dedicated scratch holding `x_nvfp4` (`fp4` + `sf` + `outer`) plus up to `4` Split-K partial planes (zero aliasing!).
@@ -922,7 +922,13 @@ impl GlimmerMultiSlotPool {
             (2..=GLIMMER_MAX_SLOTS).contains(&n_slots),
             "GlimmerMultiSlotPool requires 2..={GLIMMER_MAX_SLOTS} slots (got {n_slots})"
         );
-        let swa_ring_len = (cfg.n_swa as usize + 64).next_multiple_of(32);
+        let (_, total_mem) = ctx.mem_info().unwrap_or((0, 0));
+        let swa_extra = if total_mem >= 60 * (1usize << 30) && cfg.n_swa >= 1024 {
+            512usize
+        } else {
+            64usize
+        };
+        let swa_ring_len = (cfg.n_swa as usize + swa_extra).next_multiple_of(32);
         let swa_slot_bytes = cfg.n_swa_layers() * swa_ring_len * 2 * nkv * 64 * 4;
         let swa_total_bytes = (n_slots * swa_slot_bytes).max(64);
         let glob_head_u32 = if glob_kv_q8 { 34usize } else { 64usize };
@@ -956,15 +962,11 @@ impl GlimmerMultiSlotPool {
         } else {
             let pool_budget_bytes = if let Some(rem) = uma_remaining_budget {
                 let after_swa = rem.saturating_sub(swa_total_bytes);
-                let reserve = 14 * GIB + if has_dflash2 { 6 * GIB } else { 0 };
-                after_swa.saturating_sub(reserve).min(52 * GIB)
+                let _ = has_dflash2; // `dflash2` (including its paged draft KV pool) is already subtracted from `rem`.
+                after_swa.saturating_sub(14 * GIB).min(52 * GIB)
             } else {
                 let (free_now, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-                let reserve = if total_vram >= 24 * GIB {
-                    3 * GIB + if has_dflash2 { 2 * GIB } else { 0 }
-                } else {
-                    free_now / 4
-                };
+                let reserve = if total_vram >= 24 * GIB { 3 * GIB } else { free_now / 4 };
                 free_now.saturating_sub(reserve).min(52 * GIB)
             };
             (pool_budget_bytes / page_bytes).clamp(1, max_useful_pages)
@@ -1480,7 +1482,7 @@ impl GlimmerCuda {
         let df2_eff_budget = eff_budget0.map(|b0| b0.saturating_sub(used_before_df2));
 
         let dflash2 = if let Some((dg, dsc)) = draft_gguf.filter(|_| eff_n_draft > 0) {
-            Some(GlimmerDFlash2Cuda::open(
+            Some(GlimmerDFlash2Cuda::open_with_slots(
                 dg,
                 dsc,
                 g,
@@ -1490,6 +1492,8 @@ impl GlimmerCuda {
                 scratch_max_rows.max(GLIMMER_MAX_BURST_M),
                 scratch.d_taps_bf16.ptr(),
                 df2_eff_budget,
+                n_slots,
+                ctx_aligned,
             )?)
         } else {
             None
@@ -1778,8 +1782,12 @@ impl GlimmerCuda {
 
     pub fn backend_summary(&self) -> String {
         let tp_tag = if self.rank1.is_some() { " TP=2" } else { "" };
+        let slots_tag = match &self.mslot {
+            Some(ms) => format!(", slots={} (paged_glob_pages={})", ms.n_slots, ms.total_pages),
+            None => String::new(),
+        };
         format!(
-            "cuda glimmer{tp_tag} ({}) {}, kv=swa_f16+glob_{}",
+            "cuda glimmer{tp_tag} ({}) {}, kv=swa_f16+glob_{}{slots_tag}",
             self.device_name(),
             if self.has_draft() {
                 format!("dflash2(w={})+burst", self.n_draft + 1)
@@ -5210,6 +5218,10 @@ impl GlimmerCuda {
         self.mslot.as_ref().map(|m| (m.free_pages.len(), m.total_pages))
     }
 
+    pub fn free_draft_kv_pages(&self) -> Option<(usize, usize)> {
+        self.dflash2.as_ref().and_then(|d| d.free_mslot_kv_pages())
+    }
+
     #[allow(dead_code)]
     pub(crate) fn taps_bf16_ptr(&self) -> u64 {
         self.scratch.d_taps_bf16.ptr()
@@ -5226,12 +5238,20 @@ impl GlimmerCuda {
             return self.reset();
         };
         ensure!(slot < ms.n_slots, "slot {slot} >= num_slots {}", ms.n_slots);
-        if ms.free_slot_pages_host(slot) {
+        let freed_glob = ms.free_slot_pages_host(slot);
+        let has_df2_mslot = self.dflash2.as_ref().is_some_and(|d| d.has_mslot_pool());
+        if freed_glob || has_df2_mslot {
             self.ctx.bind()?;
+        }
+        if freed_glob {
+            let ms = self.mslot.as_ref().expect("mslot");
             let mp = ms.max_pages_per_slot;
             let slice = &ms.host_page_table[slot * mp..(slot + 1) * mp];
             ms.d_page_table
                 .write_async(slot * mp * 4, bytemuck::cast_slice(slice), &self.stream)?;
+        }
+        if let Some(ref mut df2) = self.dflash2.as_mut().filter(|d| d.has_mslot_pool()) {
+            df2.reset_seq_slot(slot, &self.stream)?;
         }
         Ok(())
     }
@@ -5494,36 +5514,41 @@ impl GlimmerCuda {
         Ok(out_i32[0] as u32)
     }
 
-    fn clone_mslot_kv(&self, dst_slot: usize, src_slot: usize) -> Result<()> {
-        let ms = self.mslot.as_ref().expect("mslot");
+    fn clone_mslot_kv(&mut self, dst_slot: usize, src_slot: usize) -> Result<()> {
         if dst_slot == src_slot {
             return Ok(());
         }
-        if ms.swa_slot_bytes > 0 {
-            copy_dtod_async(
-                ms.d_swa_slots.ptr() + (dst_slot * ms.swa_slot_bytes) as u64,
-                ms.d_swa_slots.ptr() + (src_slot * ms.swa_slot_bytes) as u64,
-                ms.swa_slot_bytes,
-                &self.stream,
-            )?;
-        }
-        if ms.page_bytes > 0 {
-            let src_pages = &ms.slot_pages[src_slot];
-            let dst_pages = &ms.slot_pages[dst_slot];
-            ensure!(
-                src_pages.len() == dst_pages.len(),
-                "clone_mslot_kv page count mismatch: src={} dst={}",
-                src_pages.len(),
-                dst_pages.len()
-            );
-            for (&sp, &dp) in src_pages.iter().zip(dst_pages.iter()) {
+        {
+            let ms = self.mslot.as_ref().expect("mslot");
+            if ms.swa_slot_bytes > 0 {
                 copy_dtod_async(
-                    ms.d_glob_pages.ptr() + (dp as usize * ms.page_bytes) as u64,
-                    ms.d_glob_pages.ptr() + (sp as usize * ms.page_bytes) as u64,
-                    ms.page_bytes,
+                    ms.d_swa_slots.ptr() + (dst_slot * ms.swa_slot_bytes) as u64,
+                    ms.d_swa_slots.ptr() + (src_slot * ms.swa_slot_bytes) as u64,
+                    ms.swa_slot_bytes,
                     &self.stream,
                 )?;
             }
+            if ms.page_bytes > 0 {
+                let src_pages = &ms.slot_pages[src_slot];
+                let dst_pages = &ms.slot_pages[dst_slot];
+                ensure!(
+                    src_pages.len() == dst_pages.len(),
+                    "clone_mslot_kv page count mismatch: src={} dst={}",
+                    src_pages.len(),
+                    dst_pages.len()
+                );
+                for (&sp, &dp) in src_pages.iter().zip(dst_pages.iter()) {
+                    copy_dtod_async(
+                        ms.d_glob_pages.ptr() + (dp as usize * ms.page_bytes) as u64,
+                        ms.d_glob_pages.ptr() + (sp as usize * ms.page_bytes) as u64,
+                        ms.page_bytes,
+                        &self.stream,
+                    )?;
+                }
+            }
+        }
+        if let Some(ref mut df2) = self.dflash2.as_mut().filter(|d| d.has_mslot_pool()) {
+            df2.clone_seq_slot(dst_slot, src_slot, &self.stream)?;
         }
         Ok(())
     }
@@ -5576,6 +5601,11 @@ impl GlimmerCuda {
         }
 
         self.ctx.bind()?;
+        if let Some(ref mut df2) = self.dflash2.as_mut().filter(|d| d.has_mslot_pool()) {
+            for &(sl, _, _) in reqs {
+                df2.reset_seq_slot(sl, &self.stream)?;
+            }
+        }
         {
             let ms = self.mslot.as_mut().expect("mslot");
             let mp = ms.max_pages_per_slot;
@@ -5664,18 +5694,30 @@ impl GlimmerCuda {
                         } else {
                             GlimmerHeadMode::VerifyArgmaxAll
                         };
+                        let has_df2_mslot = self.dflash2.as_ref().is_some_and(|d| d.has_mslot_pool());
                         self.enqueue_paged_batched_forward(
                             &row_slots_buf,
                             &row_pos_buf,
                             &row_toks_buf,
                             head,
-                            false,
+                            has_df2_mslot,
                         )?;
+                        if let Some(ref mut df2) = self.dflash2.as_mut().filter(|d| d.has_mslot_pool()) {
+                            df2.commit_taps_paged_rows(
+                                &self.kernels,
+                                &self.stream,
+                                self.scratch.d_taps_bf16.ptr(),
+                                &row_slots_buf,
+                                &row_pos_buf,
+                                None,
+                            )?;
+                        }
                         let argmaxes = if !any_sampled {
                             Some(self.read_batched_argmax_ids(row_toks_buf.len())?)
                         } else {
                             None
                         };
+                        let mut obs_toks = Vec::new();
                         for &(gj, last_row) in &packed {
                             done_group[gj] = true;
                             let (ids, ref idxs) = groups[gj];
@@ -5686,21 +5728,37 @@ impl GlimmerCuda {
                                 self.clone_mslot_kv(dup_sl, lead_sl)?;
                                 self.mslot.as_mut().expect("mslot").slot_pos[dup_sl] = ids.len();
                             }
+                            obs_toks.extend_from_slice(ids);
                             if let Some(ref preds) = argmaxes {
                                 let t0 = preds[last_row];
+                                obs_toks.push(t0);
                                 for &idx in idxs {
                                     first_toks[idx] = t0;
                                 }
                             } else {
                                 for &idx in idxs {
-                                    first_toks[idx] = self.sample_single_logit_row_gpu(last_row, reqs[idx].2)?;
+                                    let t0 = self.sample_single_logit_row_gpu(last_row, reqs[idx].2)?;
+                                    obs_toks.push(t0);
+                                    first_toks[idx] = t0;
                                 }
                             }
+                        }
+                        if let Some(ref mut df2) = self.dflash2 {
+                            df2.observe_tokens(
+                                &self.kernels,
+                                &self.stream,
+                                self.weights.df2_target_w_out(),
+                                &obs_toks,
+                            )?;
                         }
                     }
                     gi += 1;
                 }
             }
+
+            let has_df2_mslot = self.dflash2.as_ref().is_some_and(|d| d.has_mslot_pool());
+            let df2_win = self.dflash2.as_ref().map_or(0, |d| d.cfg.sliding_window);
+            let tap_row_bytes = (self.target_layers.len() * (self.cfg.n_embd as usize) * 2) as u64;
 
             for (gi, (ids, idxs)) in groups.into_iter().enumerate() {
                 if done_group[gi] {
@@ -5711,6 +5769,11 @@ impl GlimmerCuda {
                 let any_sampled = idxs
                     .iter()
                     .any(|&i| reqs[i].2.is_some_and(|(c, _)| c.temp > 0.0));
+                let tail_start = if df2_win > 0 {
+                    ids.len().saturating_sub(df2_win)
+                } else {
+                    0
+                };
 
                 let mut cur = 0usize;
                 while cur < ids.len() {
@@ -5718,6 +5781,7 @@ impl GlimmerCuda {
                     let max_swa_span = swa_ring_len.saturating_sub(live_hist).max(1);
                     let take = (ids.len() - cur).min(self.chunk).min(max_swa_span);
                     let is_last = cur + take == ids.len();
+                    let need_taps = has_df2_mslot && (cur + take > tail_start);
                     row_slots_buf.clear();
                     row_slots_buf.resize(take, lead_sl);
                     row_pos_buf.clear();
@@ -5734,8 +5798,22 @@ impl GlimmerCuda {
                         &row_pos_buf,
                         &ids[cur..cur + take],
                         head,
-                        false,
+                        need_taps,
                     )?;
+                    if need_taps {
+                        let skip = tail_start.saturating_sub(cur);
+                        let tap_ptr = self.scratch.d_taps_bf16.ptr() + (skip as u64) * tap_row_bytes;
+                        if let Some(ref mut df2) = self.dflash2 {
+                            df2.commit_taps_paged_rows(
+                                &self.kernels,
+                                &self.stream,
+                                tap_ptr,
+                                &row_slots_buf[skip..take],
+                                &row_pos_buf[skip..take],
+                                None,
+                            )?;
+                        }
+                    }
                     cur += take;
                 }
 
@@ -5746,15 +5824,34 @@ impl GlimmerCuda {
                     self.mslot.as_mut().expect("mslot").slot_pos[dup_sl] = ids.len();
                 }
 
+                let mut obs_first = Vec::with_capacity(idxs.len());
                 if !any_sampled {
                     let t0 = self.read_batched_argmax_ids(1)?[0];
+                    obs_first.push(t0);
                     for &idx in &idxs {
                         first_toks[idx] = t0;
                     }
                 } else {
                     for &idx in &idxs {
-                        first_toks[idx] = self.sample_single_logit_row_gpu(0, reqs[idx].2)?;
+                        let t0 = self.sample_single_logit_row_gpu(0, reqs[idx].2)?;
+                        obs_first.push(t0);
+                        first_toks[idx] = t0;
                     }
+                }
+                if let Some(ref mut df2) = self.dflash2 {
+                    let obs_tail = &ids[ids.len().saturating_sub(8192)..];
+                    df2.observe_tokens(
+                        &self.kernels,
+                        &self.stream,
+                        self.weights.df2_target_w_out(),
+                        obs_tail,
+                    )?;
+                    df2.observe_tokens(
+                        &self.kernels,
+                        &self.stream,
+                        self.weights.df2_target_w_out(),
+                        &obs_first,
+                    )?;
                 }
             }
             Ok(first_toks)
@@ -5801,8 +5898,20 @@ impl GlimmerCuda {
         } else {
             GlimmerHeadMode::AllLogitsScaled
         };
-        let record_taps = self.dflash2.is_some();
+        let record_taps = self.dflash2.as_ref().is_some_and(|d| d.has_mslot_pool());
         self.enqueue_paged_batched_forward(slot_ids, positions, toks, head, record_taps)?;
+        if record_taps {
+            if let Some(ref mut df2) = self.dflash2 {
+                df2.commit_taps_paged_rows(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_taps_bf16.ptr(),
+                    slot_ids,
+                    positions,
+                    None,
+                )?;
+            }
+        }
 
         {
             let ms = self.mslot.as_mut().expect("mslot");
@@ -5811,11 +5920,292 @@ impl GlimmerCuda {
             }
         }
 
-        if all_greedy {
-            self.read_batched_argmax_ids(b)
+        let out = if all_greedy {
+            self.read_batched_argmax_ids(b)?
         } else {
-            self.sample_batched_rows_gpu(b, samples)
+            self.sample_batched_rows_gpu(b, samples)?
+        };
+        if let Some(ref mut df2) = self.dflash2 {
+            df2.observe_tokens(&self.kernels, &self.stream, self.weights.df2_target_w_out(), toks)?;
+            df2.observe_tokens(&self.kernels, &self.stream, self.weights.df2_target_w_out(), &out)?;
         }
+        Ok(out)
+    }
+
+    fn select_batched_draft_w(&self, b: usize) -> usize {
+        if b == 0 || !self.has_draft() {
+            return 0;
+        }
+        let Some(ref df2) = self.dflash2 else {
+            return 0;
+        };
+        if !df2.has_mslot_pool() {
+            return 0;
+        }
+        let max_cfg_w = (self.n_draft + 1).min(df2.cfg.block_size).min(16);
+        let max_m = self
+            .scratch
+            .head_rows_cap
+            .min(self.scratch.max_rows)
+            .min(df2.max_batch_rows());
+        let cap_w = (max_m / b).min(max_cfg_w);
+        if cap_w < 2 {
+            return 0;
+        }
+        let env_w = std::env::var("LUNATIC_GLIMMER_BATCH_DRAFT_W")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&w| (2..=16).contains(&w));
+        let raw_w = env_w.unwrap_or(if b <= 16 { 16 } else { 8 }).min(cap_w);
+        if matches!(raw_w, 9..=15) && env_w.is_none() {
+            8
+        } else {
+            raw_w
+        }
+    }
+
+    pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
+        self.can_batched_spec_with_samples(slot_ids, positions, &[])
+    }
+
+    pub fn can_batched_spec_with_samples(
+        &self,
+        slot_ids: &[usize],
+        positions: &[usize],
+        samples: &[Option<(CudaSampleCfg, u64)>],
+    ) -> bool {
+        if self.tp.is_some() || !self.has_draft() {
+            return false;
+        }
+        let Some(ref ms) = self.mslot else {
+            return false;
+        };
+        let Some(ref df2) = self.dflash2 else {
+            return false;
+        };
+        let b = slot_ids.len();
+        if b == 0
+            || b > ms.n_slots
+            || positions.len() != b
+            || (!samples.is_empty() && samples.len() != b)
+        {
+            return false;
+        }
+        let w = self.select_batched_draft_w(b);
+        if w < 2 {
+            return false;
+        }
+        let n_swa = self.cfg.n_swa as usize;
+        let mut seen = [false; GLIMMER_MAX_SLOTS];
+        let mut needed_glob_pages = 0usize;
+        for (&sl, &pos) in slot_ids.iter().zip(positions.iter()) {
+            if sl >= ms.n_slots || seen[sl] || pos + w > ms.slot_ctx_cap {
+                return false;
+            }
+            seen[sl] = true;
+            let max_swa_span = ms.swa_ring_len.saturating_sub(pos.min(n_swa.saturating_sub(1)));
+            if w > max_swa_span {
+                return false;
+            }
+            let want_pages = (pos + w).div_ceil(GLIMMER_KV_PAGE_SIZE);
+            needed_glob_pages += want_pages.saturating_sub(ms.slot_pages[sl].len());
+        }
+        if needed_glob_pages > ms.free_pages.len() {
+            return false;
+        }
+        if let Some((df2_free, _)) = df2.free_mslot_kv_pages() {
+            // Each slot needs at most 2 new 256-token draft pages when crossing a 256-token boundary (`w <= 16`).
+            if df2_free == 0 && b > df2_free {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn step_batched_spec_slots(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+    ) -> Result<Vec<Vec<u32>>> {
+        let samples = vec![None; slot_ids.len()];
+        self.step_batched_spec_slots_with_samples(slot_ids, toks, positions, &samples)
+    }
+
+    /// Single-wave multi-slot paged batched `DFlash-2` speculative step (`M = B * W <= 512`):
+    /// - Runs 1 `[B * W]` `DFlash-2` forward pass + `B` parallel `16x16` Viterbi DP chains (`W in {8, 16}`),
+    /// - Zero-sync pipelines candidate IDs directly into 1 `[B * W]` 52-layer target verification pass
+    ///   recording `[B * W, 5, H]` `BF16` taps,
+    /// - Verifies `T = 0` greedy slots via fused `NVFP4` argmax (`0` `d_logits` DRAM write when all slots are greedy!)
+    ///   and `T > 0` sampled slots via exact on-GPU point-mass Leviathan/Chen speculative verification (`ink2_sample_rows_f32`),
+    /// - Commits each slot's `1..=W` accepted taps into `GlimmerDFlash2Cuda` in 1 batched `w_fc` + `w_kv_commit` wave!
+    pub fn step_batched_spec_slots_with_samples(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+        samples: &[Option<(CudaSampleCfg, u64)>],
+    ) -> Result<Vec<Vec<u32>>> {
+        const SPEC_SEED_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+        let b = slot_ids.len();
+        if b == 0 {
+            return Ok(Vec::new());
+        }
+        ensure!(self.tp.is_none(), "step_batched_spec_slots_with_samples requires TP=1");
+        let (n_slots, slot_ctx_cap, swa_ring_len) = {
+            let ms = self
+                .mslot
+                .as_ref()
+                .context("step_batched_spec_slots_with_samples requires multi-slot GlimmerCuda (n_slots >= 2)")?;
+            (ms.n_slots, ms.slot_ctx_cap, ms.swa_ring_len)
+        };
+        ensure!(
+            toks.len() == b && positions.len() == b && samples.len() == b && b <= n_slots,
+            "step_batched_spec_slots_with_samples length mismatch or b={b} > n_slots={n_slots}"
+        );
+        let w = self.select_batched_draft_w(b);
+        ensure!(w >= 2, "batched DFlash-2 speculative decoding unavailable for b={b}");
+
+        let vocab = self.cfg.vocab_size as usize;
+        let n_swa = self.cfg.n_swa as usize;
+        let mut seen = [false; GLIMMER_MAX_SLOTS];
+        for i in 0..b {
+            let sl = slot_ids[i];
+            let pos = positions[i];
+            ensure!(sl < n_slots && !seen[sl], "invalid or duplicate slot {sl}");
+            seen[sl] = true;
+            ensure!((toks[i] as usize) < vocab, "invalid token {} >= vocab {vocab}", toks[i]);
+            ensure!(
+                pos + w <= slot_ctx_cap,
+                "slot {sl} pos {pos} + w {w} exceeds slot_ctx_cap {slot_ctx_cap}"
+            );
+            let max_swa_span = swa_ring_len.saturating_sub(pos.min(n_swa.saturating_sub(1)));
+            ensure!(w <= max_swa_span, "w={w} exceeds SWA disjointness margin {max_swa_span}");
+        }
+
+        let total_m = b * w;
+        let mut row_slots = Vec::with_capacity(total_m);
+        let mut row_positions = Vec::with_capacity(total_m);
+        for (&sl, &p0) in slot_ids.iter().zip(positions.iter()) {
+            for wi in 0..w {
+                row_slots.push(sl);
+                row_positions.push(p0 + wi);
+            }
+        }
+
+        let max_pos = self.ensure_mslot_pages_for_rows(&row_slots, &row_positions)?;
+        self.ctx.bind()?;
+
+        // 1. Batched `[B * W]` DFlash-2 proposal + `B` parallel `16x16` Viterbi DP chains (no CPU sync):
+        let d_cand_ptr = self
+            .dflash2
+            .as_mut()
+            .context("DFlash-2 drafter missing")?
+            .enqueue_propose_viterbi_batch(
+                &self.kernels,
+                &self.stream,
+                &self.weights.embed_w,
+                self.weights.df2_target_w_out(),
+                slot_ids,
+                toks,
+                positions,
+                w,
+            )?;
+
+        // 2. Zero-sync pipeline `d_cand_ptr -> d_tokens` + 52-layer `[B * W]` target verification:
+        copy_dtod_async(self.scratch.d_tokens.ptr(), d_cand_ptr, total_m * 4, &self.stream)?;
+        let sl_i32: Vec<i32> = row_slots.iter().map(|&s| s as i32).collect();
+        let pos_i32: Vec<i32> = row_positions.iter().map(|&p| p as i32).collect();
+        {
+            let ms = self.mslot.as_ref().expect("mslot");
+            ms.d_row_slots
+                .write_async(0, bytemuck::cast_slice(&sl_i32), &self.stream)?;
+            ms.d_row_positions
+                .write_async(0, bytemuck::cast_slice(&pos_i32), &self.stream)?;
+        }
+        let all_greedy = samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
+        let head = if all_greedy {
+            GlimmerHeadMode::VerifyArgmaxAll
+        } else {
+            GlimmerHeadMode::AllLogitsScaled
+        };
+        {
+            let ms = self.mslot.as_ref().expect("mslot");
+            self.launch_trunk_body_core(total_m, head, true, 0, 0, 0, &[], Some((ms, max_pos)))?;
+        }
+
+        // 3. Read `[B * W]` verified tokens (single GPU-CPU sync!) + proposed chains:
+        let preds = if all_greedy {
+            self.read_batched_argmax_ids(total_m)?
+        } else {
+            let mut row_samples = Vec::with_capacity(total_m);
+            for &samp in samples {
+                for wi in 0..w {
+                    row_samples.push(samp.map(|(cfg, base_seed)| {
+                        (cfg, base_seed.wrapping_add((wi as u64).wrapping_mul(SPEC_SEED_STEP)))
+                    }));
+                }
+            }
+            self.sample_batched_rows_gpu(total_m, &row_samples)?
+        };
+        let mut cand_flat = Vec::new();
+        self.dflash2
+            .as_ref()
+            .expect("dflash2")
+            .read_proposed_batch_flat(total_m, &mut cand_flat)?;
+
+        // 4. Per-slot acceptance & single batched DFlash-2 tap commit:
+        let prop_n = w - 1;
+        let mut out_vecs = Vec::with_capacity(b);
+        let mut commit_slots = Vec::with_capacity(total_m);
+        let mut commit_pos = Vec::with_capacity(total_m);
+        let mut commit_src_rows = Vec::with_capacity(total_m);
+        let mut obs_toks = Vec::with_capacity(total_m + b);
+
+        for bi in 0..b {
+            let base = bi * w;
+            let sl = slot_ids[bi];
+            let p0 = positions[bi];
+            let mut acc = 0usize;
+            while acc < prop_n && preds[base + acc] == cand_flat[base + acc + 1] {
+                acc += 1;
+            }
+            let bonus = preds[base + acc];
+            let kv_consumed = 1 + acc;
+
+            let mut emitted = Vec::with_capacity(kv_consumed);
+            emitted.extend_from_slice(&cand_flat[base + 1..base + 1 + acc]);
+            emitted.push(bonus);
+            out_vecs.push(emitted);
+
+            for k in 0..kv_consumed {
+                commit_slots.push(sl);
+                commit_pos.push(p0 + k);
+                commit_src_rows.push((base + k) as i32);
+            }
+            obs_toks.extend_from_slice(&cand_flat[base..base + kv_consumed]);
+            obs_toks.push(bonus);
+            self.mslot.as_mut().expect("mslot").slot_pos[sl] = p0 + kv_consumed;
+        }
+
+        if let Some(ref mut df2) = self.dflash2 {
+            df2.commit_taps_paged_rows(
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_taps_bf16.ptr(),
+                &commit_slots,
+                &commit_pos,
+                Some(&commit_src_rows),
+            )?;
+            df2.observe_tokens(
+                &self.kernels,
+                &self.stream,
+                self.weights.df2_target_w_out(),
+                &obs_toks,
+            )?;
+        }
+
+        Ok(out_vecs)
     }
 
     /// Batched multi-slot multi-token (`M = sum_i windows[i].len()`, e.g. `B * W`) target greedy

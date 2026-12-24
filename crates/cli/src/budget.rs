@@ -414,9 +414,12 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
     }
     if arch == "muse-glimmer" {
         let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(g)?;
-        anyhow::ensure!(slots == 1 && (tp == 1 || (is_cuda && matches!(tp, 2 | 4))),
-            "Glimmer requires one slot and TP=1 (CUDA Q4_K also supports TP=2 or 4)");
-        let q4k = is_cuda && glimmer_cuda_q4k(g, tp)?;
+        anyhow::ensure!(
+            (slots == 1 || (is_cuda && tp == 1 && (1..=64).contains(&slots)))
+                && (tp == 1 || (is_cuda && matches!(tp, 2 | 4))),
+            "Glimmer requires one slot (or --slots 1..=64 on CUDA TP=1) and TP=1 (CUDA Q4_K also supports TP=2 or 4)"
+        );
+        let q4k = is_cuda && slots == 1 && glimmer_cuda_q4k(g, tp)?;
         let mut weights_bytes = 0u64;
         for t in &g.tensors {
             if t.name == "token_embd.weight" {
@@ -599,6 +602,10 @@ pub fn report_glimmer_hf(
     anyhow::ensure!(
         matches!(tp, 1 | 2),
         "HF Muse Glimmer CUDA supports TP=1 or TP=2 (got TP={tp})"
+    );
+    anyhow::ensure!(
+        slots == 1 || (tp == 1 && (1..=64).contains(&slots)),
+        "HF Muse Glimmer CUDA multi-slot (--slots {slots}) requires TP=1 and 1..=64 slots"
     );
     const GIB: f64 = 1_073_741_824.0;
     let tp_f = f64::from(tp.max(1));

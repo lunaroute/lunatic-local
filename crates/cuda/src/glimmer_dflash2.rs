@@ -25,6 +25,9 @@ const DF2_MAX_TREE_NODES: usize = 64;
 const DF2_TOPK_CHUNKS: usize = 32;
 const DF2_DEFAULT_SHORTLIST: usize = 49_152;
 const DF2_DYNAMIC_RING: usize = 4_096;
+const DF2_KV_PAGE_SIZE: usize = 256;
+const DF2_MAX_SLOTS: usize = 64;
+const DF2_MAX_BATCH_M: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct GlimmerDFlash2Config {
@@ -680,6 +683,8 @@ pub struct GlimmerDFlash2Cuda {
     d_out_block: DeviceBuffer,
     d_tree_parents: DeviceBuffer,
     d_splitk: DeviceBuffer,
+    max_batch_rows: usize,
+    mslot: Option<GlimmerDf2MultiSlotPool>,
 
     fixed_taps_ptr: u64,
     commit_warmed: [bool; DF2_MAX_BLOCK + 1],
@@ -700,6 +705,141 @@ pub struct GlimmerDFlash2Cuda {
     tree64_graph_dst: Option<(u64, u64, u32, u8)>,
 }
 
+struct GlimmerDf2MultiSlotPool {
+    n_slots: usize,
+    max_pages_per_slot: usize,
+    ring_cap: usize,
+    total_pages: usize,
+    page_bytes: usize,
+    free_pages: Vec<i32>,
+    slot_pages: Vec<Vec<i32>>,
+    host_page_table: Vec<i32>,
+    d_pages: DeviceBuffer,
+    d_page_table: DeviceBuffer,
+    d_commit_slots: DeviceBuffer,
+    d_commit_pos: DeviceBuffer,
+    d_gather_rows: DeviceBuffer,
+    d_tap_gather_bf16: DeviceBuffer,
+    d_batch_slots: DeviceBuffer,
+    d_batch_pos: DeviceBuffer,
+    d_batch_anchors: DeviceBuffer,
+}
+
+impl GlimmerDf2MultiSlotPool {
+    #[allow(clippy::too_many_arguments)]
+    fn allocate(
+        ctx: &Context,
+        stream: &Stream,
+        cfg: &GlimmerDFlash2Config,
+        n_slots: usize,
+        slot_ctx_cap: usize,
+        max_commit: usize,
+        max_batch_rows: usize,
+        eff_rem_budget: Option<usize>,
+    ) -> Result<Self> {
+        ensure!(
+            (2..=DF2_MAX_SLOTS).contains(&n_slots),
+            "GlimmerDf2MultiSlotPool requires 2..={DF2_MAX_SLOTS} slots (got {n_slots})"
+        );
+        let max_pages_per_slot = if cfg.sliding_window > 0 {
+            cfg.sliding_window.div_ceil(DF2_KV_PAGE_SIZE) + 1
+        } else {
+            slot_ctx_cap.div_ceil(DF2_KV_PAGE_SIZE).max(1)
+        };
+        let ring_cap = max_pages_per_slot * DF2_KV_PAGE_SIZE;
+        let page_bytes = cfg.n_layer * 2 * DF2_KV_PAGE_SIZE * cfg.nkv * cfg.hd * 2;
+        let max_useful_pages = (n_slots * max_pages_per_slot).max(1);
+        const GIB: usize = 1 << 30;
+        let total_pages = if let Some(p) = std::env::var("LUNATIC_DF2_POOL_PAGES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&p| p > 0)
+        {
+            p
+        } else if page_bytes == 0 {
+            max_useful_pages
+        } else {
+            let budget_bytes = if let Some(rem) = eff_rem_budget {
+                rem.saturating_sub(4 * GIB).min(8 * GIB)
+            } else {
+                let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+                free_now.saturating_sub(2 * GIB).min(8 * GIB)
+            };
+            let min_pages = n_slots.min(max_useful_pages).max(1);
+            (budget_bytes / page_bytes).clamp(min_pages, max_useful_pages)
+        };
+
+        let d_pages = DeviceBuffer::alloc(ctx, (total_pages * page_bytes).max(64))?;
+        d_pages.zero()?;
+        let pt_len = n_slots * max_pages_per_slot;
+        let host_page_table = vec![-1i32; pt_len];
+        let d_page_table = DeviceBuffer::alloc(ctx, (pt_len * 4).max(64))?;
+        d_page_table.write_async(0, bytemuck::cast_slice(&host_page_table), stream)?;
+        let tap_cols = cfg.target_layers.len() * cfg.h;
+        let d_commit_slots = DeviceBuffer::alloc(ctx, (max_commit * 4).max(64))?;
+        let d_commit_pos = DeviceBuffer::alloc(ctx, (max_commit * 4).max(64))?;
+        let d_gather_rows = DeviceBuffer::alloc(ctx, (max_commit * 4).max(64))?;
+        let d_tap_gather_bf16 = DeviceBuffer::alloc(ctx, (max_batch_rows * tap_cols * 2).max(64))?;
+        let d_batch_slots = DeviceBuffer::alloc(ctx, (n_slots * 4).max(64))?;
+        let d_batch_pos = DeviceBuffer::alloc(ctx, (n_slots * 4).max(64))?;
+        let d_batch_anchors = DeviceBuffer::alloc(ctx, (n_slots * 4).max(64))?;
+        stream.synchronize()?;
+
+        let free_pages: Vec<i32> = (0..total_pages as i32).rev().collect();
+        Ok(Self {
+            n_slots,
+            max_pages_per_slot,
+            ring_cap,
+            total_pages,
+            page_bytes,
+            free_pages,
+            slot_pages: vec![Vec::new(); n_slots],
+            host_page_table,
+            d_pages,
+            d_page_table,
+            d_commit_slots,
+            d_commit_pos,
+            d_gather_rows,
+            d_tap_gather_bf16,
+            d_batch_slots,
+            d_batch_pos,
+            d_batch_anchors,
+        })
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.d_pages.len()
+            + self.d_page_table.len()
+            + self.d_commit_slots.len()
+            + self.d_commit_pos.len()
+            + self.d_gather_rows.len()
+            + self.d_tap_gather_bf16.len()
+            + self.d_batch_slots.len()
+            + self.d_batch_pos.len()
+            + self.d_batch_anchors.len()
+    }
+
+    fn free_slot_pages_host(&mut self, slot: usize) -> bool {
+        let pages = &mut self.slot_pages[slot];
+        if pages.is_empty() {
+            return false;
+        }
+        let mp = self.max_pages_per_slot;
+        let base = slot * mp;
+        for (_, phys) in pages.drain(..).enumerate() {
+            self.free_pages.push(phys);
+        }
+        for entry in &mut self.host_page_table[base..base + mp] {
+            *entry = -1;
+        }
+        debug_assert_eq!(
+            self.free_pages.len() + self.slot_pages.iter().map(Vec::len).sum::<usize>(),
+            self.total_pages
+        );
+        true
+    }
+}
+
 impl GlimmerDFlash2Cuda {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
@@ -712,6 +852,35 @@ impl GlimmerDFlash2Cuda {
         max_commit: usize,
         fixed_taps_ptr: u64,
         eff_free_budget: Option<usize>,
+    ) -> Result<Self> {
+        Self::open_with_slots(
+            dg,
+            dsc,
+            g_tgt,
+            ctx,
+            stream,
+            target_w_out,
+            max_commit,
+            fixed_taps_ptr,
+            eff_free_budget,
+            1,
+            8192,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_slots(
+        dg: &Gguf,
+        dsc: &Sidecar,
+        g_tgt: &Gguf,
+        ctx: &Context,
+        stream: &Stream,
+        target_w_out: &QscLinear,
+        max_commit: usize,
+        fixed_taps_ptr: u64,
+        eff_free_budget: Option<usize>,
+        n_slots: usize,
+        slot_ctx_cap: usize,
     ) -> Result<Self> {
         let vocab = target_w_out.rows;
         let cfg = GlimmerDFlash2Config::from_gguf_with_target(dg, Some(g_tgt), vocab)?;
@@ -878,9 +1047,95 @@ impl GlimmerDFlash2Cuda {
         dsc.advise_dontneed_all();
 
         let mc = max_commit.max(DF2_MAX_BLOCK);
-        let bs = DF2_MAX_BLOCK;
-        let max_steps = bs - 1;
+        let bs = if n_slots >= 2 {
+            (n_slots * DF2_MAX_BLOCK).min(DF2_MAX_BATCH_M).max(DF2_MAX_BLOCK)
+        } else {
+            DF2_MAX_BLOCK
+        };
+        let max_steps = if n_slots >= 2 { bs } else { bs - 1 };
         let tap_cols = n_taps * h;
+        let row_cap_sk = mc.max(bs);
+        let max_in_sk = tap_cols.max(inter).max(h);
+        let tc_attn_bytes = bs * 6 * (nh * 128 * 4 + nh * 8);
+        let splitk_bytes = (row_cap_sk.next_multiple_of(8) * max_in_sk * 2
+            + row_cap_sk * h * 4 * 4
+            + 4 * 1024 * 1024)
+            .max(tc_attn_bytes)
+            .max(16 * 1024 * 1024);
+
+        let d_frame = DeviceBuffer::alloc(ctx, 64)?;
+        let d_tap_q8 = DeviceBuffer::alloc(ctx, (mc * tap_cols).max(64))?;
+        let d_tap_ds = DeviceBuffer::alloc(ctx, (mc * (tap_cols / 16) * 8).max(64))?;
+        let d_ctx_f32 = DeviceBuffer::alloc(ctx, (mc * h * 4).max(64))?;
+        let d_ctx_bf16 = DeviceBuffer::alloc(ctx, (mc * h * 2).max(64))?;
+        let d_ctx_q8 = DeviceBuffer::alloc(ctx, (mc * h).max(64))?;
+        let d_ctx_ds = DeviceBuffer::alloc(ctx, (mc * (h / 16) * 8).max(64))?;
+        let d_ctx_kv = DeviceBuffer::alloc(ctx, (mc * 2 * kv_dim * 4).max(64))?;
+        let d_ctx_v = DeviceBuffer::alloc(ctx, (mc * kv_dim * 4).max(64))?;
+
+        let d_blk_h = DeviceBuffer::alloc(ctx, (bs * h * 4).max(64))?;
+        let d_blk_xn_bf16 = DeviceBuffer::alloc(ctx, (bs * h * 2).max(64))?;
+        let d_blk_xn_q8 = DeviceBuffer::alloc(ctx, (bs * h).max(64))?;
+        let d_blk_xn_ds = DeviceBuffer::alloc(ctx, (bs * (h / 16) * 8).max(64))?;
+        let d_blk_conv_bf16 = DeviceBuffer::alloc(ctx, (bs * h * 2).max(64))?;
+        let d_blk_conv_q8 = DeviceBuffer::alloc(ctx, (bs * h).max(64))?;
+        let d_blk_conv_ds = DeviceBuffer::alloc(ctx, (bs * (h / 16) * 8).max(64))?;
+        let d_blk_dyn = DeviceBuffer::alloc(ctx, (bs * dyn_dim * 4).max(64))?;
+        let d_blk_qkv = DeviceBuffer::alloc(ctx, (bs * (q_dim + 2 * kv_dim) * 4).max(64))?;
+        let d_blk_k = DeviceBuffer::alloc(ctx, (bs * kv_dim * 4).max(64))?;
+        let d_blk_v = DeviceBuffer::alloc(ctx, (bs * kv_dim * 4).max(64))?;
+        let d_blk_q_out = DeviceBuffer::alloc(ctx, (bs * q_dim * 4).max(64))?;
+        let d_blk_k_noise = DeviceBuffer::alloc(ctx, (bs * kv_dim * 2).max(64))?;
+        let d_blk_v_noise = DeviceBuffer::alloc(ctx, (bs * kv_dim * 2).max(64))?;
+        let d_blk_attn_bf16 = DeviceBuffer::alloc(ctx, (bs * q_dim * 2).max(64))?;
+        let d_blk_attn_q8 = DeviceBuffer::alloc(ctx, (bs * q_dim).max(64))?;
+        let d_blk_attn_ds = DeviceBuffer::alloc(ctx, (bs * (q_dim / 16) * 8).max(64))?;
+        let d_blk_sub_out = DeviceBuffer::alloc(ctx, (bs * h * 4).max(64))?;
+        let d_blk_ffn_gu = DeviceBuffer::alloc(ctx, (bs * 2 * inter * 4).max(64))?;
+        let d_blk_ffn_up = DeviceBuffer::alloc(ctx, (bs * inter * 4).max(64))?;
+        let d_blk_ffn_bf16 = DeviceBuffer::alloc(ctx, (bs * inter * 2).max(64))?;
+        let d_blk_ffn_q8 = DeviceBuffer::alloc(ctx, (bs * inter).max(64))?;
+        let d_blk_ffn_ds = DeviceBuffer::alloc(ctx, (bs * (inter / 16) * 8).max(64))?;
+
+        let d_mask_embed = DeviceBuffer::alloc(ctx, (h * 2).max(16))?;
+        let d_sel_h = DeviceBuffer::alloc(ctx, (max_steps * rank * 4).max(64))?;
+        let d_logits = DeviceBuffer::alloc(ctx, (max_steps * sl_len * 4).max(64))?;
+        let d_part_vals = DeviceBuffer::alloc(ctx, (max_steps * DF2_TOPK_CHUNKS * 16 * 4).max(64))?;
+        let d_part_ids = DeviceBuffer::alloc(ctx, (max_steps * DF2_TOPK_CHUNKS * 16 * 4).max(64))?;
+        let d_top_vals = DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?;
+        let d_top_ids = DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?;
+        let d_trans = DeviceBuffer::alloc(ctx, (n_slots.max(1) * 16 * 1024).max(16 * 1024))?;
+        let d_tree_frame = DeviceBuffer::alloc(ctx, 1024)?;
+        let d_out_block = DeviceBuffer::alloc(ctx, (bs * 4).max(DF2_MAX_TREE_NODES * 4))?;
+        let d_tree_parents = DeviceBuffer::alloc(ctx, DF2_MAX_TREE_NODES * 4)?;
+        let d_splitk = DeviceBuffer::alloc(ctx, splitk_bytes)?;
+
+        let mslot = if n_slots >= 2 {
+            let base_used = w_fc.device_bytes()
+                + enc_norm.len()
+                + out_norm.len()
+                + layers.iter().map(Df2Layer::allocated_bytes).sum::<usize>()
+                + w_sel_hidden.device_bytes()
+                + pred_book.len()
+                + succ_book.len()
+                + shortlist.as_ref().map_or(0, Df2QscShortlist::allocated_bytes)
+                + d_kv_rings.len()
+                + d_logits.len()
+                + d_splitk.len();
+            let rem = eff_free_budget.map(|b| b.saturating_sub(base_used));
+            Some(GlimmerDf2MultiSlotPool::allocate(
+                ctx,
+                stream,
+                &cfg,
+                n_slots,
+                slot_ctx_cap,
+                mc,
+                bs,
+                rem,
+            )?)
+        } else {
+            None
+        };
 
         Ok(Self {
             cfg,
@@ -895,56 +1150,53 @@ impl GlimmerDFlash2Cuda {
             d_kv_rings,
             kv_rings_bytes,
             max_commit: mc,
-            d_frame: DeviceBuffer::alloc(ctx, 64)?,
-            d_tap_q8: DeviceBuffer::alloc(ctx, (mc * tap_cols).max(64))?,
-            d_tap_ds: DeviceBuffer::alloc(ctx, (mc * (tap_cols / 16) * 8).max(64))?,
-            d_ctx_f32: DeviceBuffer::alloc(ctx, (mc * h * 4).max(64))?,
-            d_ctx_bf16: DeviceBuffer::alloc(ctx, (mc * h * 2).max(64))?,
-            d_ctx_q8: DeviceBuffer::alloc(ctx, (mc * h).max(64))?,
-            d_ctx_ds: DeviceBuffer::alloc(ctx, (mc * (h / 16) * 8).max(64))?,
-            d_ctx_kv: DeviceBuffer::alloc(ctx, (mc * 2 * kv_dim * 4).max(64))?,
-            d_ctx_v: DeviceBuffer::alloc(ctx, (mc * kv_dim * 4).max(64))?,
-
-            d_blk_h: DeviceBuffer::alloc(ctx, (bs * h * 4).max(64))?,
-            d_blk_xn_bf16: DeviceBuffer::alloc(ctx, (bs * h * 2).max(64))?,
-            d_blk_xn_q8: DeviceBuffer::alloc(ctx, (bs * h).max(64))?,
-            d_blk_xn_ds: DeviceBuffer::alloc(ctx, (bs * (h / 16) * 8).max(64))?,
-            d_blk_conv_bf16: DeviceBuffer::alloc(ctx, (bs * h * 2).max(64))?,
-            d_blk_conv_q8: DeviceBuffer::alloc(ctx, (bs * h).max(64))?,
-            d_blk_conv_ds: DeviceBuffer::alloc(ctx, (bs * (h / 16) * 8).max(64))?,
-            d_blk_dyn: DeviceBuffer::alloc(ctx, (bs * dyn_dim * 4).max(64))?,
-            d_blk_qkv: DeviceBuffer::alloc(ctx, (bs * (q_dim + 2 * kv_dim) * 4).max(64))?,
-            d_blk_k: DeviceBuffer::alloc(ctx, (bs * kv_dim * 4).max(64))?,
-            d_blk_v: DeviceBuffer::alloc(ctx, (bs * kv_dim * 4).max(64))?,
-            d_blk_q_out: DeviceBuffer::alloc(ctx, (bs * q_dim * 4).max(64))?,
-            d_blk_k_noise: DeviceBuffer::alloc(ctx, (bs * kv_dim * 2).max(64))?,
-            d_blk_v_noise: DeviceBuffer::alloc(ctx, (bs * kv_dim * 2).max(64))?,
-            d_blk_attn_bf16: DeviceBuffer::alloc(ctx, (bs * q_dim * 2).max(64))?,
-            d_blk_attn_q8: DeviceBuffer::alloc(ctx, (bs * q_dim).max(64))?,
-            d_blk_attn_ds: DeviceBuffer::alloc(ctx, (bs * (q_dim / 16) * 8).max(64))?,
-            d_blk_sub_out: DeviceBuffer::alloc(ctx, (bs * h * 4).max(64))?,
-            d_blk_ffn_gu: DeviceBuffer::alloc(ctx, (bs * 2 * inter * 4).max(64))?,
-            d_blk_ffn_up: DeviceBuffer::alloc(ctx, (bs * inter * 4).max(64))?,
-            d_blk_ffn_bf16: DeviceBuffer::alloc(ctx, (bs * inter * 2).max(64))?,
-            d_blk_ffn_q8: DeviceBuffer::alloc(ctx, (bs * inter).max(64))?,
-            d_blk_ffn_ds: DeviceBuffer::alloc(ctx, (bs * (inter / 16) * 8).max(64))?,
-
-            d_mask_embed: DeviceBuffer::alloc(ctx, (h * 2).max(16))?,
+            d_frame,
+            d_tap_q8,
+            d_tap_ds,
+            d_ctx_f32,
+            d_ctx_bf16,
+            d_ctx_q8,
+            d_ctx_ds,
+            d_ctx_kv,
+            d_ctx_v,
+            d_blk_h,
+            d_blk_xn_bf16,
+            d_blk_xn_q8,
+            d_blk_xn_ds,
+            d_blk_conv_bf16,
+            d_blk_conv_q8,
+            d_blk_conv_ds,
+            d_blk_dyn,
+            d_blk_qkv,
+            d_blk_k,
+            d_blk_v,
+            d_blk_q_out,
+            d_blk_k_noise,
+            d_blk_v_noise,
+            d_blk_attn_bf16,
+            d_blk_attn_q8,
+            d_blk_attn_ds,
+            d_blk_sub_out,
+            d_blk_ffn_gu,
+            d_blk_ffn_up,
+            d_blk_ffn_bf16,
+            d_blk_ffn_q8,
+            d_blk_ffn_ds,
+            d_mask_embed,
             mask_embed_ready: false,
-            d_sel_h: DeviceBuffer::alloc(ctx, (max_steps * rank * 4).max(64))?,
-            d_logits: DeviceBuffer::alloc(ctx, (max_steps * sl_len * 4).max(64))?,
-            d_part_vals: DeviceBuffer::alloc(ctx, (max_steps * DF2_TOPK_CHUNKS * 16 * 4).max(64))?,
-            d_part_ids: DeviceBuffer::alloc(ctx, (max_steps * DF2_TOPK_CHUNKS * 16 * 4).max(64))?,
-            d_top_vals: DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?,
-            d_top_ids: DeviceBuffer::alloc(ctx, (max_steps * 16 * 4).max(64))?,
-            d_trans: DeviceBuffer::alloc(ctx, 16 * 1024)?,
-            d_tree_frame: DeviceBuffer::alloc(ctx, 1024)?,
-            d_out_block: DeviceBuffer::alloc(ctx, DF2_MAX_TREE_NODES * 4)?,
-            d_tree_parents: DeviceBuffer::alloc(ctx, DF2_MAX_TREE_NODES * 4)?,
-            d_splitk: DeviceBuffer::alloc(
-                ctx,
-                (mc.next_multiple_of(8) * n_taps * h * 2 + mc * h * 4 * 4 + 4 * 1024 * 1024).max(16 * 1024 * 1024),
-            )?,
+            d_sel_h,
+            d_logits,
+            d_part_vals,
+            d_part_ids,
+            d_top_vals,
+            d_top_ids,
+            d_trans,
+            d_tree_frame,
+            d_out_block,
+            d_tree_parents,
+            d_splitk,
+            max_batch_rows: bs,
+            mslot,
 
             fixed_taps_ptr,
             commit_warmed: [false; DF2_MAX_BLOCK + 1],
@@ -1043,6 +1295,135 @@ impl GlimmerDFlash2Cuda {
             + self.d_out_block.len()
             + self.d_tree_parents.len()
             + self.d_splitk.len()
+            + self.mslot.as_ref().map_or(0, GlimmerDf2MultiSlotPool::allocated_bytes)
+    }
+
+    pub fn has_mslot_pool(&self) -> bool {
+        self.mslot.is_some()
+    }
+
+    pub fn max_batch_rows(&self) -> usize {
+        self.max_batch_rows
+    }
+
+    pub fn free_mslot_kv_pages(&self) -> Option<(usize, usize)> {
+        self.mslot.as_ref().map(|m| (m.free_pages.len(), m.total_pages))
+    }
+
+    pub fn reset_seq_slot(&mut self, slot: usize, stream: &Stream) -> Result<()> {
+        let Some(ref mut ms) = self.mslot else {
+            ensure!(slot == 0, "DFlash-2 slot {slot} >= num_slots 1");
+            return self.reset(stream);
+        };
+        ensure!(slot < ms.n_slots, "DFlash-2 slot {slot} >= num_slots {}", ms.n_slots);
+        if ms.free_slot_pages_host(slot) {
+            let mp = ms.max_pages_per_slot;
+            let slice = &ms.host_page_table[slot * mp..(slot + 1) * mp];
+            ms.d_page_table
+                .write_async(slot * mp * 4, bytemuck::cast_slice(slice), stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn clone_seq_slot(&mut self, dst_slot: usize, src_slot: usize, stream: &Stream) -> Result<()> {
+        let Some(ref mut ms) = self.mslot else {
+            return Ok(());
+        };
+        ensure!(
+            dst_slot < ms.n_slots && src_slot < ms.n_slots,
+            "clone_seq_slot invalid slots dst={dst_slot} src={src_slot} n_slots={}",
+            ms.n_slots
+        );
+        if dst_slot == src_slot {
+            return Ok(());
+        }
+        ms.free_slot_pages_host(dst_slot);
+        let mp = ms.max_pages_per_slot;
+        let src_lps: Vec<(usize, i32)> = (0..mp)
+            .filter_map(|lp| {
+                let p = ms.host_page_table[src_slot * mp + lp];
+                (p >= 0).then_some((lp, p))
+            })
+            .collect();
+        ensure!(
+            src_lps.len() <= ms.free_pages.len(),
+            "GlimmerDFlash2 draft KV page pool exhausted on clone_seq_slot: need {}, free={}/{}",
+            src_lps.len(),
+            ms.free_pages.len(),
+            ms.total_pages
+        );
+        let dst_base = dst_slot * mp;
+        for (lp, src_phys) in src_lps {
+            let dst_phys = ms.free_pages.pop().expect("prechecked free_pages");
+            ms.slot_pages[dst_slot].push(dst_phys);
+            ms.host_page_table[dst_base + lp] = dst_phys;
+            if ms.page_bytes > 0 {
+                copy_dtod_async(
+                    ms.d_pages.ptr() + (dst_phys as usize * ms.page_bytes) as u64,
+                    ms.d_pages.ptr() + (src_phys as usize * ms.page_bytes) as u64,
+                    ms.page_bytes,
+                    stream,
+                )?;
+            }
+        }
+        let slice = &ms.host_page_table[dst_base..dst_base + mp];
+        ms.d_page_table
+            .write_async(dst_base * 4, bytemuck::cast_slice(slice), stream)?;
+        Ok(())
+    }
+
+    pub fn ensure_mslot_pages_for_rows(
+        &mut self,
+        row_slots: &[usize],
+        row_positions: &[usize],
+        stream: &Stream,
+    ) -> Result<()> {
+        ensure!(
+            row_slots.len() == row_positions.len(),
+            "DFlash-2 ensure_mslot_pages_for_rows length mismatch"
+        );
+        let Some(ref mut ms) = self.mslot else {
+            anyhow::bail!("GlimmerDFlash2Cuda multi-slot pool not initialized");
+        };
+        let mp = ms.max_pages_per_slot;
+        let ring_cap = ms.ring_cap;
+        let mut want_lps: Vec<Vec<usize>> = vec![Vec::new(); ms.n_slots];
+        for (&sl, &pos) in row_slots.iter().zip(row_positions.iter()) {
+            ensure!(sl < ms.n_slots, "DFlash-2 slot {sl} >= n_slots {}", ms.n_slots);
+            let lp = (pos % ring_cap) >> 8;
+            if ms.host_page_table[sl * mp + lp] < 0 && !want_lps[sl].contains(&lp) {
+                want_lps[sl].push(lp);
+            }
+        }
+        let total_add: usize = want_lps.iter().map(Vec::len).sum();
+        if total_add == 0 {
+            return Ok(());
+        }
+        ensure!(
+            total_add <= ms.free_pages.len(),
+            "GlimmerDFlash2 draft KV page pool exhausted: need {total_add}, free={}/{}",
+            ms.free_pages.len(),
+            ms.total_pages
+        );
+        for (sl, lps) in want_lps.into_iter().enumerate() {
+            if lps.is_empty() {
+                continue;
+            }
+            let base = sl * mp;
+            for lp in lps {
+                let phys = ms.free_pages.pop().expect("prechecked free_pages");
+                ms.slot_pages[sl].push(phys);
+                ms.host_page_table[base + lp] = phys;
+            }
+            let slice = &ms.host_page_table[base..base + mp];
+            ms.d_page_table
+                .write_async(base * 4, bytemuck::cast_slice(slice), stream)?;
+        }
+        debug_assert_eq!(
+            ms.free_pages.len() + ms.slot_pages.iter().map(Vec::len).sum::<usize>(),
+            ms.total_pages
+        );
+        Ok(())
     }
 
     pub fn kv_rings_ptr(&self) -> u64 {
@@ -2224,5 +2605,1012 @@ impl GlimmerDFlash2Cuda {
         stream.synchronize()?;
         self.read_proposed_tree(want, out_block, out_parents)?;
         Ok(want)
+    }
+
+    /// Commit `row_slots.len()` target tap rows into the multi-slot paged `DFlash-2` KV pool in one
+    /// batched `w_fc` + `enc_norm` + 5-layer `w_kv_commit` wave per `max_commit` chunk.
+    /// When `gather_src_rows` is `Some(src_rows)`, gathers sparse accepted tap rows from `taps_bf16_ptr`
+    /// on GPU first (`gl_df2_gather_bf16_rows`).
+    pub fn commit_taps_paged_rows(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        taps_bf16_ptr: u64,
+        row_slots: &[usize],
+        row_positions: &[usize],
+        gather_src_rows: Option<&[i32]>,
+    ) -> Result<()> {
+        let count = row_slots.len();
+        if count == 0 {
+            return Ok(());
+        }
+        ensure!(
+            row_positions.len() == count && gather_src_rows.is_none_or(|g| g.len() == count),
+            "commit_taps_paged_rows length mismatch"
+        );
+        self.ensure_mslot_pages_for_rows(row_slots, row_positions, stream)?;
+
+        let h = self.cfg.h;
+        let nkv = self.cfg.nkv;
+        let n_layer = self.cfg.n_layer;
+        let tap_cols = self.cfg.target_layers.len() * h;
+        let tap_row_bytes = (tap_cols * 2) as u64;
+        let use_pdl = false;
+        let sk_scratch = Some((self.d_splitk.ptr(), self.d_splitk.len()));
+
+        let ms = self.mslot.as_ref().context("DFlash-2 multi-slot pool not initialized")?;
+        let pages_ptr = ms.d_pages.ptr();
+        let pt_ptr = ms.d_page_table.ptr();
+        let ring_cap = ms.ring_cap as i32;
+        let mp_slot = ms.max_pages_per_slot as i32;
+        let gather_cap = ms.d_tap_gather_bf16.len() / (tap_cols * 2).max(1);
+        let chunk_cap = if gather_src_rows.is_some() {
+            self.max_commit.min(gather_cap.max(1))
+        } else {
+            self.max_commit
+        };
+
+        let mut cur = 0usize;
+        while cur < count {
+            let take = (count - cur).min(chunk_cap);
+            let sl_i32: Vec<i32> = row_slots[cur..cur + take].iter().map(|&s| s as i32).collect();
+            let pos_u32: Vec<u32> = row_positions[cur..cur + take].iter().map(|&p| p as u32).collect();
+            let ms = self.mslot.as_ref().expect("mslot");
+            ms.d_commit_slots
+                .write_async(0, bytemuck::cast_slice(&sl_i32), stream)?;
+            ms.d_commit_pos
+                .write_async(0, bytemuck::cast_slice(&pos_u32), stream)?;
+
+            let chunk_taps_ptr = if let Some(src_rows) = gather_src_rows {
+                let sub_src = &src_rows[cur..cur + take];
+                let contiguous = sub_src
+                    .windows(2)
+                    .all(|w| w[1] == w[0] + 1)
+                    && sub_src.first().is_some_and(|&r0| r0 >= 0);
+                if contiguous {
+                    taps_bf16_ptr + (sub_src[0] as u64) * tap_row_bytes
+                } else {
+                    ms.d_gather_rows
+                        .write_async(0, bytemuck::cast_slice(sub_src), stream)?;
+                    let mut ga = GlimmerDf2Args {
+                        p0: taps_bf16_ptr,
+                        p1: ms.d_gather_rows.ptr(),
+                        p2: ms.d_tap_gather_bf16.ptr(),
+                        i0: take as i32,
+                        i1: tap_cols as i32,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        kernels.launch(
+                            "gl_df2_gather_bf16_rows",
+                            &pdl_cfg([take as u32, 1, 1], [256, 1, 1], stream, use_pdl),
+                            &mut ga,
+                        )?;
+                    }
+                    ms.d_tap_gather_bf16.ptr()
+                }
+            } else {
+                taps_bf16_ptr + (cur as u64) * tap_row_bytes
+            };
+
+            let need_q8 = !self.w_fc.nvfp4_rep_sm120 || QscLinear::nvfp4_rep_needs_q8(kernels.sm, take);
+            if need_q8 {
+                let mut qa = QscQuantXArgs {
+                    x_bf16: chunk_taps_ptr,
+                    x_q8: self.d_tap_q8.ptr(),
+                    x_ds: self.d_tap_ds.ptr(),
+                    rows: take as i32,
+                    cols: tap_cols as i32,
+                };
+                unsafe {
+                    kernels.launch(
+                        "qsc_quant_x_q8_1_16",
+                        &pdl_cfg([take as u32, 1, 1], [128, 1, 1], stream, use_pdl),
+                        &mut qa,
+                    )?;
+                }
+            }
+
+            self.w_fc.launch_prequant_w4a4(
+                kernels,
+                stream,
+                chunk_taps_ptr,
+                if need_q8 { self.d_tap_q8.ptr() } else { 0 },
+                if need_q8 { self.d_tap_ds.ptr() } else { 0 },
+                self.d_ctx_f32.ptr(),
+                take,
+                1,
+                0.0,
+                0,
+                true,
+                sk_scratch,
+            )?;
+
+            let ctx_q8 = if need_q8 { self.d_ctx_q8.ptr() } else { 0 };
+            let ctx_ds = if need_q8 { self.d_ctx_ds.ptr() } else { 0 };
+            let mut na = GlimmerDf2Args {
+                p0: self.d_ctx_f32.ptr(),
+                p1: self.enc_norm.ptr(),
+                p2: self.d_ctx_bf16.ptr(),
+                p3: ctx_q8,
+                p4: ctx_ds,
+                i0: take as i32,
+                i1: h as i32,
+                f0: self.cfg.rms_eps,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "gl_df2_rmsnorm_q8",
+                    &pdl_cfg([take as u32, 1, 1], [256, 1, 1], stream, use_pdl),
+                    &mut na,
+                )?;
+            }
+
+            for (il, lw) in self.layers.iter().enumerate() {
+                let fused_kv = match &lw.w_qkv {
+                    Df2Qkv::Fused { w_kv_commit, .. } => {
+                        w_kv_commit.launch_prequant_w4a4(
+                            kernels,
+                            stream,
+                            self.d_ctx_bf16.ptr(),
+                            ctx_q8,
+                            ctx_ds,
+                            self.d_ctx_kv.ptr(),
+                            take,
+                            1,
+                            0.0,
+                            0,
+                            false,
+                            sk_scratch,
+                        )?;
+                        true
+                    }
+                    Df2Qkv::Split { w_k, w_v, .. } => {
+                        w_k.launch_prequant_w4a4(
+                            kernels,
+                            stream,
+                            self.d_ctx_bf16.ptr(),
+                            ctx_q8,
+                            ctx_ds,
+                            self.d_ctx_kv.ptr(),
+                            take,
+                            1,
+                            0.0,
+                            0,
+                            false,
+                            sk_scratch,
+                        )?;
+                        w_v.launch_prequant_w4a4(
+                            kernels,
+                            stream,
+                            self.d_ctx_bf16.ptr(),
+                            ctx_q8,
+                            ctx_ds,
+                            self.d_ctx_v.ptr(),
+                            take,
+                            1,
+                            0.0,
+                            0,
+                            false,
+                            sk_scratch,
+                        )?;
+                        false
+                    }
+                };
+
+                let i3_flags = i32::from(fused_kv) | ((il as i32) << 8) | ((n_layer as i32) << 16);
+                let mut ca = GlimmerDf2Args {
+                    p0: self.d_ctx_kv.ptr(),
+                    p1: if fused_kv { 0 } else { self.d_ctx_v.ptr() },
+                    p2: lw.k_norm.ptr(),
+                    p3: pages_ptr,
+                    p4: pt_ptr,
+                    p5: ms.d_commit_slots.ptr(),
+                    p6: ms.d_commit_pos.ptr(),
+                    i0: take as i32,
+                    i1: nkv as i32,
+                    i2: ring_cap,
+                    i3: i3_flags,
+                    i4: mp_slot,
+                    f0: self.cfg.rms_eps,
+                    f1: self.cfg.rope_base,
+                    ..Default::default()
+                };
+                unsafe {
+                    kernels.launch(
+                        "gl_df2_kv_commit_paged_batched",
+                        &pdl_cfg([nkv as u32, take as u32, 1], [128, 1, 1], stream, use_pdl),
+                        &mut ca,
+                    )?;
+                }
+            }
+
+            cur += take;
+        }
+        Ok(())
+    }
+
+    /// Enqueue a single-wave `[B * W]` multi-slot paged `DFlash-2` proposal + parallel `16x16` Viterbi DP
+    /// onto `stream` without host synchronization, returning `d_out_block.ptr()` (`[B * W]` `u32` candidate tokens).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_propose_viterbi_batch(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_embed: &MemBuffer,
+        target_w_out: &QscLinear,
+        slot_ids: &[usize],
+        anchors: &[u32],
+        positions: &[usize],
+        block_w: usize,
+    ) -> Result<u64> {
+        let b = slot_ids.len();
+        ensure!(
+            b >= 1 && anchors.len() == b && positions.len() == b,
+            "enqueue_propose_viterbi_batch invalid lengths: b={b} anchors={} pos={}",
+            anchors.len(),
+            positions.len()
+        );
+        ensure!(
+            (2..=self.cfg.block_size.min(DF2_MAX_BLOCK)).contains(&block_w),
+            "enqueue_propose_viterbi_batch invalid block_w={block_w} (cfg.block_size={})",
+            self.cfg.block_size
+        );
+        let total_m = b * block_w;
+        ensure!(
+            total_m <= self.max_batch_rows,
+            "enqueue_propose_viterbi_batch total_m={total_m} > max_batch_rows={}",
+            self.max_batch_rows
+        );
+
+        if !self.mask_embed_ready {
+            let row_bytes = self.cfg.h * 2;
+            let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
+            copy_dtod_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
+            self.mask_embed_ready = true;
+        }
+
+        let (pages_ptr, pt_ptr, batch_slots_ptr, batch_pos_ptr, batch_anc_ptr, mp_slot) = {
+            let ms = self
+                .mslot
+                .as_ref()
+                .context("enqueue_propose_viterbi_batch requires multi-slot DFlash-2 pool")?;
+            for &sl in slot_ids {
+                ensure!(sl < ms.n_slots, "DFlash-2 slot {sl} >= n_slots {}", ms.n_slots);
+            }
+            let sl_i32: Vec<i32> = slot_ids.iter().map(|&s| s as i32).collect();
+            let pos_u32: Vec<u32> = positions.iter().map(|&p| p as u32).collect();
+            ms.d_batch_slots
+                .write_async(0, bytemuck::cast_slice(&sl_i32), stream)?;
+            ms.d_batch_pos
+                .write_async(0, bytemuck::cast_slice(&pos_u32), stream)?;
+            ms.d_batch_anchors
+                .write_async(0, bytemuck::cast_slice(anchors), stream)?;
+            (
+                ms.d_pages.ptr(),
+                ms.d_page_table.ptr(),
+                ms.d_batch_slots.ptr(),
+                ms.d_batch_pos.ptr(),
+                ms.d_batch_anchors.ptr(),
+                ms.max_pages_per_slot,
+            )
+        };
+
+        let h = self.cfg.h;
+        let inter = self.cfg.inter;
+        let nh = self.cfg.nh;
+        let nkv = self.cfg.nkv;
+        let hd = self.cfg.hd;
+        let steps = block_w - 1;
+        let gsz = self.cfg.conv_group_size as i32;
+        let kq_scale = 1.0f32 / (hd as f32).sqrt();
+
+        let lm_is_rep = match &self.shortlist {
+            Some(sl) => sl.w_short.nvfp4_rep_sm120,
+            None => target_w_out.nvfp4_rep_sm120,
+        };
+        let need_q8 = !self.w_fc.nvfp4_rep_sm120
+            || !lm_is_rep
+            || QscLinear::nvfp4_rep_needs_q8(kernels.sm, total_m);
+        let conv_needs_q8 = lin_needs_q8_acts(&self.w_sel_hidden, kernels.sm, total_m)
+            || self.layers.iter().any(|lw| {
+                lin_needs_q8_acts(&lw.w_attn_conv_proj, kernels.sm, total_m)
+                    || lin_needs_q8_acts(&lw.w_ffn_conv_proj, kernels.sm, total_m)
+            });
+        let xn_needs_q8 = need_q8 || conv_needs_q8;
+        let xn_q8 = if xn_needs_q8 { self.d_blk_xn_q8.ptr() } else { 0 };
+        let xn_ds = if xn_needs_q8 { self.d_blk_xn_ds.ptr() } else { 0 };
+        let conv_q8 = if need_q8 { self.d_blk_conv_q8.ptr() } else { 0 };
+        let conv_ds = if need_q8 { self.d_blk_conv_ds.ptr() } else { 0 };
+        let attn_q8 = if need_q8 { self.d_blk_attn_q8.ptr() } else { 0 };
+        let attn_ds = if need_q8 { self.d_blk_attn_ds.ptr() } else { 0 };
+        let ffn_q8 = if need_q8 { self.d_blk_ffn_q8.ptr() } else { 0 };
+        let ffn_ds = if need_q8 { self.d_blk_ffn_ds.ptr() } else { 0 };
+
+        let use_pdl = false;
+        let mut ia = GlimmerDf2Args {
+            p0: batch_anc_ptr,
+            p1: target_embed.ptr(),
+            p2: self.d_blk_h.ptr(),
+            p3: self.layers[0].attn_norm.ptr(),
+            p4: self.d_blk_xn_bf16.ptr(),
+            p5: xn_q8,
+            p6: xn_ds,
+            p7: self.d_mask_embed.ptr(),
+            i0: total_m as i32,
+            i1: h as i32,
+            i2: block_w as i32,
+            f0: self.cfg.rms_eps,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch(
+                "gl_df2_init_block_batched",
+                &pdl_cfg([total_m as u32, 1, 1], [256, 1, 1], stream, use_pdl),
+                &mut ia,
+            )?;
+        }
+
+        let sk_scratch = Some((self.d_splitk.ptr(), self.d_splitk.len()));
+        let conv0_grid = [(h as u32).div_ceil(256), (total_m as u32).max(2), 1];
+        let conv1_threads: u32 = if h >= 2048 && (h % 512 == 0) { 512 } else { 256 };
+        let n_layer = self.layers.len();
+
+        for (il, lw) in self.layers.iter().enumerate() {
+            lw.w_attn_conv_proj.launch_prequant_ex(
+                kernels,
+                stream,
+                self.d_blk_xn_bf16.ptr(),
+                xn_q8,
+                xn_ds,
+                self.d_blk_dyn.ptr(),
+                total_m,
+                1,
+                0.0,
+                0,
+                sk_scratch,
+            )?;
+            let mut c0 = GlimmerDf2Args {
+                p0: self.d_blk_xn_bf16.ptr(),
+                p1: self.d_blk_dyn.ptr(),
+                p2: lw.attn_conv_base.ptr(),
+                p5: self.d_blk_conv_bf16.ptr(),
+                p6: conv_q8,
+                p7: conv_ds,
+                i0: total_m as i32,
+                i1: h as i32,
+                i2: 0,
+                i3: gsz,
+                i4: block_w as i32,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "gl_df2_dyn_conv2_q8",
+                    &pdl_cfg(conv0_grid, [256, 1, 1], stream, use_pdl),
+                    &mut c0,
+                )?;
+            }
+
+            let fused_qkv = match &lw.w_qkv {
+                Df2Qkv::Fused { w_qkv, .. } => {
+                    w_qkv.launch_prequant_w4a4(
+                        kernels,
+                        stream,
+                        self.d_blk_conv_bf16.ptr(),
+                        conv_q8,
+                        conv_ds,
+                        self.d_blk_qkv.ptr(),
+                        total_m,
+                        1,
+                        0.0,
+                        0,
+                        false,
+                        sk_scratch,
+                    )?;
+                    true
+                }
+                Df2Qkv::Split { w_q, w_k, w_v } => {
+                    w_q.launch_prequant_w4a4(
+                        kernels,
+                        stream,
+                        self.d_blk_conv_bf16.ptr(),
+                        conv_q8,
+                        conv_ds,
+                        self.d_blk_qkv.ptr(),
+                        total_m,
+                        1,
+                        0.0,
+                        0,
+                        false,
+                        sk_scratch,
+                    )?;
+                    w_k.launch_prequant_w4a4(
+                        kernels,
+                        stream,
+                        self.d_blk_conv_bf16.ptr(),
+                        conv_q8,
+                        conv_ds,
+                        self.d_blk_k.ptr(),
+                        total_m,
+                        1,
+                        0.0,
+                        0,
+                        false,
+                        sk_scratch,
+                    )?;
+                    w_v.launch_prequant_w4a4(
+                        kernels,
+                        stream,
+                        self.d_blk_conv_bf16.ptr(),
+                        conv_q8,
+                        conv_ds,
+                        self.d_blk_v.ptr(),
+                        total_m,
+                        1,
+                        0.0,
+                        0,
+                        false,
+                        sk_scratch,
+                    )?;
+                    false
+                }
+            };
+
+            let mut qp = GlimmerDf2Args {
+                p0: self.d_blk_qkv.ptr(),
+                p1: if fused_qkv { 0 } else { self.d_blk_k.ptr() },
+                p2: if fused_qkv { 0 } else { self.d_blk_v.ptr() },
+                p3: lw.qk_norms.ptr(),
+                p4: self.d_blk_q_out.ptr(),
+                p5: self.d_blk_k_noise.ptr(),
+                p6: self.d_blk_v_noise.ptr(),
+                p7: batch_pos_ptr,
+                i0: total_m as i32,
+                i1: nh as i32,
+                i2: nkv as i32,
+                i3: i32::from(fused_qkv),
+                i4: block_w as i32,
+                f0: self.cfg.rms_eps,
+                f1: self.cfg.rope_base,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "gl_df2_qkv_prep_batched",
+                    &pdl_cfg([(nh + nkv) as u32, total_m as u32, 1], [128, 1, 1], stream, use_pdl),
+                    &mut qp,
+                )?;
+
+                let group = nh / nkv.max(1);
+                let row_part_bytes = nh * 128 * 4 + nh * 8;
+                let max_tc_sk = self.d_splitk.len() / (total_m * row_part_bytes).max(1);
+                let use_tc_attn = block_w * group <= 128
+                    && hd == 128
+                    && max_tc_sk >= 1
+                    && !env_flag("LUNATIC_NO_DF2_TC_ATTN");
+                if use_tc_attn {
+                    let target_ctas = (kernels.sm_count as usize * 3).max(96);
+                    let df2_sk = target_ctas
+                        .div_ceil((b * nkv).max(1))
+                        .clamp(1, 24)
+                        .min(max_tc_sk);
+                    let part_o_ptr = self.d_splitk.ptr();
+                    let part_o_bytes = (total_m * df2_sk * nh * 128 * 4) as u64;
+                    let part_ml_ptr = part_o_ptr + part_o_bytes;
+                    let i4_pack = i32::from(self.cfg.causal)
+                        | ((il as i32) << 8)
+                        | ((n_layer as i32) << 16)
+                        | ((b as i32) << 24);
+                    let i5_pack = (df2_sk as i32) | ((mp_slot as i32) << 16);
+                    let mut tc_part = GlimmerDf2Args {
+                        p0: self.d_blk_q_out.ptr(),
+                        p1: pages_ptr,
+                        p2: pt_ptr,
+                        p3: self.d_blk_k_noise.ptr(),
+                        p4: self.d_blk_v_noise.ptr(),
+                        p5: part_o_ptr,
+                        p6: part_ml_ptr,
+                        p7: batch_slots_ptr,
+                        p8: batch_pos_ptr,
+                        i0: block_w as i32,
+                        i1: nh as i32,
+                        i2: nkv as i32,
+                        i3: self.cfg.sliding_window as i32,
+                        i4: i4_pack,
+                        i5: i5_pack,
+                        f0: kq_scale,
+                        ..Default::default()
+                    };
+                    let mut tc_red = GlimmerDf2Args {
+                        p0: part_o_ptr,
+                        p1: part_ml_ptr,
+                        p5: self.d_blk_attn_bf16.ptr(),
+                        p6: attn_q8,
+                        p7: attn_ds,
+                        p8: batch_pos_ptr,
+                        i0: total_m as i32,
+                        i1: nh as i32,
+                        i2: block_w as i32,
+                        i3: self.cfg.sliding_window as i32,
+                        i5: df2_sk as i32,
+                        ..Default::default()
+                    };
+                    kernels.launch(
+                        "gl_df2_attn_paged_tc_part",
+                        &pdl_cfg([b as u32, nkv as u32, df2_sk as u32], [256, 1, 1], stream, use_pdl),
+                        &mut tc_part,
+                    )?;
+                    kernels.launch(
+                        "gl_df2_attn_paged_reduce",
+                        &pdl_cfg([nh as u32, total_m as u32, 1], [128, 1, 1], stream, use_pdl),
+                        &mut tc_red,
+                    )?;
+                } else {
+                    let i4_pack = i32::from(self.cfg.causal)
+                        | ((il as i32) << 8)
+                        | ((n_layer as i32) << 16);
+                    let i5_pack = (block_w as i32) | ((mp_slot as i32) << 16);
+                    let mut att = GlimmerDf2Args {
+                        p0: self.d_blk_q_out.ptr(),
+                        p1: pages_ptr,
+                        p2: pt_ptr,
+                        p3: self.d_blk_k_noise.ptr(),
+                        p4: self.d_blk_v_noise.ptr(),
+                        p5: self.d_blk_attn_bf16.ptr(),
+                        p6: attn_q8,
+                        p7: attn_ds,
+                        p8: batch_pos_ptr,
+                        p9: batch_slots_ptr,
+                        i0: total_m as i32,
+                        i1: nh as i32,
+                        i2: nkv as i32,
+                        i3: self.cfg.sliding_window as i32,
+                        i4: i4_pack,
+                        i5: i5_pack,
+                        f0: kq_scale,
+                        ..Default::default()
+                    };
+                    kernels.launch(
+                        "gl_df2_attn_paged_noncausal",
+                        &pdl_cfg([nkv as u32, total_m as u32, 1], [128, 1, 1], stream, use_pdl),
+                        &mut att,
+                    )?;
+                }
+            }
+
+            lw.w_o.launch_prequant_w4a4(
+                kernels,
+                stream,
+                self.d_blk_attn_bf16.ptr(),
+                attn_q8,
+                attn_ds,
+                self.d_blk_sub_out.ptr(),
+                total_m,
+                1,
+                0.0,
+                0,
+                false,
+                sk_scratch,
+            )?;
+            let mut c1 = GlimmerDf2Args {
+                p0: self.d_blk_sub_out.ptr(),
+                p1: self.d_blk_dyn.ptr(),
+                p2: lw.attn_conv_base.ptr(),
+                p3: self.d_blk_h.ptr(),
+                p4: lw.ffn_norm.ptr(),
+                p5: self.d_blk_xn_bf16.ptr(),
+                p6: xn_q8,
+                p7: xn_ds,
+                i0: total_m as i32,
+                i1: h as i32,
+                i2: 1,
+                i3: gsz,
+                i4: block_w as i32,
+                f0: self.cfg.rms_eps,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "gl_df2_dyn_conv2_q8",
+                    &pdl_cfg([total_m as u32, 1, 1], [conv1_threads, 1, 1], stream, use_pdl),
+                    &mut c1,
+                )?;
+            }
+
+            lw.w_ffn_conv_proj.launch_prequant_ex(
+                kernels,
+                stream,
+                self.d_blk_xn_bf16.ptr(),
+                xn_q8,
+                xn_ds,
+                self.d_blk_dyn.ptr(),
+                total_m,
+                1,
+                0.0,
+                0,
+                sk_scratch,
+            )?;
+            let prequant_gu = if !need_q8 {
+                match &lw.w_ffn_gu {
+                    Df2FfnGu::Fused(w) => w.nvfp4_w4a4_prequant_layout(kernels, total_m, sk_scratch),
+                    Df2FfnGu::Split { w_gate, w_up } => w_gate
+                        .nvfp4_w4a4_prequant_layout(kernels, total_m, sk_scratch)
+                        .filter(|&l| w_up.nvfp4_w4a4_prequant_layout(kernels, total_m, sk_scratch) == Some(l)),
+                }
+            } else {
+                None
+            };
+            if let Some((x_fp4_ptr, x_sf_ptr)) = prequant_gu {
+                let m_pad8 = (total_m + 7) & !7;
+                let n_b64_h = h / 64;
+                let q_threads = if n_b64_h <= 128 {
+                    128u32
+                } else if n_b64_h <= 256 {
+                    256u32
+                } else {
+                    320u32
+                };
+                let mut fc0_fp4 = GlimmerDf2Args {
+                    p0: self.d_blk_xn_bf16.ptr(),
+                    p1: self.d_blk_dyn.ptr(),
+                    p2: lw.ffn_conv_base.ptr(),
+                    p6: x_fp4_ptr,
+                    p7: x_sf_ptr,
+                    i0: total_m as i32,
+                    i1: h as i32,
+                    i2: 0,
+                    i3: gsz,
+                    i4: block_w as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    kernels.launch(
+                        "gl_df2_dyn_conv2_nvfp4_sm120",
+                        &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads, 1, 1], stream, use_pdl),
+                        &mut fc0_fp4,
+                    )?;
+                }
+            } else {
+                let mut fc0 = GlimmerDf2Args {
+                    p0: self.d_blk_xn_bf16.ptr(),
+                    p1: self.d_blk_dyn.ptr(),
+                    p2: lw.ffn_conv_base.ptr(),
+                    p5: self.d_blk_conv_bf16.ptr(),
+                    p6: conv_q8,
+                    p7: conv_ds,
+                    i0: total_m as i32,
+                    i1: h as i32,
+                    i2: 0,
+                    i3: gsz,
+                    i4: block_w as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    kernels.launch(
+                        "gl_df2_dyn_conv2_q8",
+                        &pdl_cfg(conv0_grid, [256, 1, 1], stream, use_pdl),
+                        &mut fc0,
+                    )?;
+                }
+            }
+
+            let gu_x_bf16 = if prequant_gu.is_some() {
+                u64::MAX
+            } else {
+                self.d_blk_conv_bf16.ptr()
+            };
+            let fused_gu = match &lw.w_ffn_gu {
+                Df2FfnGu::Fused(w) => {
+                    w.launch_prequant_w4a4(
+                        kernels,
+                        stream,
+                        gu_x_bf16,
+                        conv_q8,
+                        conv_ds,
+                        self.d_blk_ffn_gu.ptr(),
+                        total_m,
+                        1,
+                        0.0,
+                        0,
+                        true,
+                        sk_scratch,
+                    )?;
+                    true
+                }
+                Df2FfnGu::Split { w_gate, w_up } => {
+                    w_gate.launch_prequant_w4a4(
+                        kernels,
+                        stream,
+                        gu_x_bf16,
+                        conv_q8,
+                        conv_ds,
+                        self.d_blk_ffn_gu.ptr(),
+                        total_m,
+                        1,
+                        0.0,
+                        0,
+                        true,
+                        sk_scratch,
+                    )?;
+                    w_up.launch_prequant_w4a4(
+                        kernels,
+                        stream,
+                        gu_x_bf16,
+                        conv_q8,
+                        conv_ds,
+                        self.d_blk_ffn_up.ptr(),
+                        total_m,
+                        1,
+                        0.0,
+                        0,
+                        true,
+                        sk_scratch,
+                    )?;
+                    false
+                }
+            };
+            let prequant_down = if !need_q8 {
+                lw.w_ffn_down.nvfp4_w4a4_prequant_layout(kernels, total_m, sk_scratch)
+            } else {
+                None
+            };
+            if let Some((x_fp4_ptr, x_sf_ptr)) = prequant_down {
+                let m_pad8 = (total_m + 7) & !7;
+                let n_b64_ff = inter / 64;
+                let q_threads = if n_b64_ff <= 128 {
+                    128u32
+                } else if n_b64_ff <= 256 {
+                    256u32
+                } else {
+                    320u32
+                };
+                let mut sw_fp4 = GlimmerElemArgs {
+                    sub_in: self.d_blk_ffn_gu.ptr(),
+                    post_norm_w: if fused_gu { 0 } else { self.d_blk_ffn_up.ptr() },
+                    out_q8: x_fp4_ptr,
+                    out_ds: x_sf_ptr,
+                    m: total_m as i32,
+                    dim: inter as i32,
+                    tap_or_flags: i32::from(fused_gu),
+                    ..Default::default()
+                };
+                unsafe {
+                    kernels.launch(
+                        "gl_swiglu_quant_nvfp4_sm120",
+                        &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads, 1, 1], stream, use_pdl),
+                        &mut sw_fp4,
+                    )?;
+                }
+            } else {
+                let mut sw = GlimmerElemArgs {
+                    sub_in: self.d_blk_ffn_gu.ptr(),
+                    post_norm_w: if fused_gu { 0 } else { self.d_blk_ffn_up.ptr() },
+                    out_bf16: self.d_blk_ffn_bf16.ptr(),
+                    out_q8: ffn_q8,
+                    out_ds: ffn_ds,
+                    m: total_m as i32,
+                    dim: inter as i32,
+                    tap_or_flags: i32::from(fused_gu),
+                    ..Default::default()
+                };
+                let sw_gx = if !need_q8 && (inter & 3) == 0 && inter > 256 {
+                    (inter as u32).div_ceil(1024)
+                } else {
+                    (inter as u32).div_ceil(256)
+                };
+                unsafe {
+                    kernels.launch(
+                        "gl_swiglu_q8",
+                        &pdl_cfg([sw_gx, total_m as u32, 1], [256, 1, 1], stream, use_pdl),
+                        &mut sw,
+                    )?;
+                }
+            }
+            let down_x_bf16 = if prequant_down.is_some() {
+                u64::MAX
+            } else {
+                self.d_blk_ffn_bf16.ptr()
+            };
+            lw.w_ffn_down.launch_prequant_w4a4(
+                kernels,
+                stream,
+                down_x_bf16,
+                ffn_q8,
+                ffn_ds,
+                self.d_blk_sub_out.ptr(),
+                total_m,
+                1,
+                0.0,
+                0,
+                true,
+                sk_scratch,
+            )?;
+
+            let next_norm = if il + 1 < n_layer {
+                self.layers[il + 1].attn_norm.ptr()
+            } else {
+                self.out_norm.ptr()
+            };
+            let mut fc1 = GlimmerDf2Args {
+                p0: self.d_blk_sub_out.ptr(),
+                p1: self.d_blk_dyn.ptr(),
+                p2: lw.ffn_conv_base.ptr(),
+                p3: self.d_blk_h.ptr(),
+                p4: next_norm,
+                p5: self.d_blk_xn_bf16.ptr(),
+                p6: xn_q8,
+                p7: xn_ds,
+                i0: total_m as i32,
+                i1: h as i32,
+                i2: 1,
+                i3: gsz,
+                i4: block_w as i32,
+                f0: self.cfg.rms_eps,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "gl_df2_dyn_conv2_q8",
+                    &pdl_cfg([total_m as u32, 1, 1], [conv1_threads, 1, 1], stream, use_pdl),
+                    &mut fc1,
+                )?;
+            }
+        }
+
+        // Project all `[B * W]` rows in one aligned GEMM wave; Top-16 & Viterbi index `bi * block_w + 1 + step`.
+        let (lm_head, sl_ids_ptr, sl_len) = match &self.shortlist {
+            Some(sl) => (&sl.w_short, sl.d_sl_ids.ptr(), sl.total_len),
+            None => (target_w_out, 0u64, target_w_out.rows),
+        };
+        let allow_w4a4_head = Self::allow_w4a4_head(kernels.sm);
+        lm_head.launch_prequant_w4a4(
+            kernels,
+            stream,
+            self.d_blk_xn_bf16.ptr(),
+            if need_q8 { self.d_blk_xn_q8.ptr() } else { 0 },
+            if need_q8 { self.d_blk_xn_ds.ptr() } else { 0 },
+            self.d_logits.ptr(),
+            total_m,
+            1,
+            0.0,
+            0,
+            allow_w4a4_head,
+            sk_scratch,
+        )?;
+        self.w_sel_hidden.launch_prequant_ex(
+            kernels,
+            stream,
+            self.d_blk_xn_bf16.ptr(),
+            xn_q8,
+            xn_ds,
+            self.d_sel_h.ptr(),
+            total_m,
+            1,
+            0.0,
+            0,
+            sk_scratch,
+        )?;
+
+        let n_chunks = DF2_TOPK_CHUNKS.min(sl_len.div_ceil(32).max(1));
+        let top_k = self.cfg.selector_top_k as i32;
+        let total_steps = b * steps;
+        let mut t1 = GlimmerDf2Args {
+            p0: self.d_logits.ptr(),
+            p1: sl_ids_ptr,
+            p2: self.d_part_vals.ptr(),
+            p3: self.d_part_ids.ptr(),
+            i0: steps as i32,
+            i1: sl_len as i32,
+            i2: n_chunks as i32,
+            i3: top_k,
+            i4: block_w as i32,
+            f0: self.cfg.logit_scale,
+            f1: self.cfg.final_logit_softcapping,
+            ..Default::default()
+        };
+        let mut t2 = GlimmerDf2Args {
+            p0: self.d_part_vals.ptr(),
+            p1: self.d_part_ids.ptr(),
+            p2: self.d_top_vals.ptr(),
+            p3: self.d_top_ids.ptr(),
+            i0: total_steps as i32,
+            i2: n_chunks as i32,
+            i3: top_k,
+            ..Default::default()
+        };
+        let use_viterbi = std::env::var("LUNATIC_GLIMMER_VITERBI")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        let viterbi_gamma: f32 = std::env::var("LUNATIC_GLIMMER_VITERBI_GAMMA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.20f32)
+            .clamp(0.0, 1.0);
+
+        unsafe {
+            kernels.launch(
+                "gl_df2_topk16_stage1",
+                &pdl_cfg([n_chunks as u32, steps as u32, b as u32], [256, 1, 1], stream, use_pdl),
+                &mut t1,
+            )?;
+            kernels.launch(
+                "gl_df2_topk16_stage2",
+                &pdl_cfg([total_steps as u32, 1, 1], [256, 1, 1], stream, use_pdl),
+                &mut t2,
+            )?;
+            if use_viterbi {
+                let mut trans_args = GlimmerDf2Args {
+                    p0: batch_anc_ptr,
+                    p1: self.d_sel_h.ptr(),
+                    p2: self.pred_book.ptr(),
+                    p3: self.succ_book.ptr(),
+                    p5: self.d_top_ids.ptr(),
+                    p8: self.d_trans.ptr(),
+                    i0: steps as i32,
+                    i1: self.cfg.selector_rank as i32,
+                    i2: top_k,
+                    i3: block_w as i32,
+                    ..Default::default()
+                };
+                kernels.launch(
+                    "gl_df2_transitions",
+                    &pdl_cfg([16, steps as u32, b as u32], [256, 1, 1], stream, use_pdl),
+                    &mut trans_args,
+                )?;
+                let mut svit = GlimmerDf2Args {
+                    p0: batch_anc_ptr,
+                    p4: self.d_top_vals.ptr(),
+                    p5: self.d_top_ids.ptr(),
+                    p6: self.d_out_block.ptr(),
+                    p8: self.d_trans.ptr(),
+                    i0: steps as i32,
+                    i2: top_k,
+                    i3: block_w as i32,
+                    f0: viterbi_gamma,
+                    ..Default::default()
+                };
+                kernels.launch(
+                    "gl_df2_selector_viterbi",
+                    &pdl_cfg([b as u32, 1, 1], [256, 1, 1], stream, use_pdl),
+                    &mut svit,
+                )?;
+            } else {
+                let mut swalk = GlimmerDf2Args {
+                    p0: batch_anc_ptr,
+                    p1: self.d_sel_h.ptr(),
+                    p2: self.pred_book.ptr(),
+                    p3: self.succ_book.ptr(),
+                    p4: self.d_top_vals.ptr(),
+                    p5: self.d_top_ids.ptr(),
+                    p6: self.d_out_block.ptr(),
+                    i0: steps as i32,
+                    i1: self.cfg.selector_rank as i32,
+                    i2: top_k,
+                    i3: block_w as i32,
+                    f0: 1.0,
+                    ..Default::default()
+                };
+                kernels.launch(
+                    "gl_df2_selector_walk",
+                    &pdl_cfg([b as u32, 1, 1], [256, 1, 1], stream, use_pdl),
+                    &mut swalk,
+                )?;
+            }
+        }
+        Ok(self.d_out_block.ptr())
+    }
+
+    pub fn read_proposed_batch_flat(&self, total_m: usize, out_flat: &mut Vec<u32>) -> Result<()> {
+        ensure!(
+            (1..=self.max_batch_rows).contains(&total_m),
+            "read_proposed_batch_flat total_m={total_m} out of 1..={}",
+            self.max_batch_rows
+        );
+        out_flat.resize(total_m, 0);
+        self.d_out_block
+            .read(0, bytemuck::cast_slice_mut(&mut out_flat[..total_m]))?;
+        Ok(())
     }
 }

@@ -77,7 +77,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.reset_seq_slot(slot),
             Self::Qwen4HfTp2(r) => r.reset_seq_slot(slot),
             Self::NemoChonk(r) => r.reset_seq_slot(slot),
-            Self::Glimmer(r) => r.reset(),
+            Self::Glimmer(r) => r.reset_seq_slot(slot),
             Self::NemotronH { runner, .. } => runner.reset(),
             Self::NemotronDecision(_) => Ok(()),
             Self::Hunyuan(r) => r.reset(),
@@ -180,7 +180,8 @@ impl CudaGraph {
             // >1 slot would only route every batched wave into a failing Arm.
             Self::Qwen4HfTp2(_) => 1,
             Self::NemoChonk(r) => r.num_slots(),
-            Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
+            Self::Glimmer(r) => r.num_slots(),
+            Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
             Self::Hunyuan(_) => 1,
         }
     }
@@ -190,7 +191,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.slot_ctx_cap(),
             Self::Qwen4HfTp2(r) => r.slot_ctx_cap(),
             Self::NemoChonk(r) => r.slot_ctx_cap(),
-            Self::Glimmer(r) => r.ctx_cap(),
+            Self::Glimmer(r) => r.slot_ctx_cap(),
             Self::NemotronH { runner, .. } => runner.ctx_cap,
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
             Self::Hunyuan(r) => r.slot_ctx_cap(),
@@ -384,7 +385,8 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
+            Self::Glimmer(r) => r.prefill_ragged_slots(reqs),
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
                 bail!("multi-slot prefill_ragged_slots not supported for this CUDA engine")
             }
         }
@@ -399,15 +401,32 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
+            Self::Glimmer(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
                 bail!("multi-slot step_batched_slots not supported for this CUDA engine")
             }
         }
     }
     pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => false,
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
+            Self::Glimmer(r) => r.can_batched_spec(slot_ids, positions),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => false,
+        }
+    }
+    pub fn can_batched_spec_with_samples(
+        &self,
+        slot_ids: &[usize],
+        positions: &[usize],
+        samples: &[Option<(cuda::CudaSampleCfg, u64)>],
+    ) -> bool {
+        match self {
+            Self::Qwen4Hf(r) => {
+                samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0))
+                    && r.can_batched_spec(slot_ids, positions)
+            }
+            Self::Glimmer(r) => r.can_batched_spec_with_samples(slot_ids, positions, samples),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => false,
         }
     }
     pub fn step_batched_spec_slots(
@@ -417,10 +436,32 @@ impl CudaGraph {
         positions: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
+            Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
+            Self::Glimmer(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
-            Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
+        }
+    }
+    pub fn step_batched_spec_slots_with_samples(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+        samples: &[Option<(cuda::CudaSampleCfg, u64)>],
+    ) -> Result<Vec<Vec<u32>>> {
+        match self {
+            Self::Qwen4Hf(r) => {
+                anyhow::ensure!(
+                    samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0)),
+                    "Qwen4Hf batched spec requires greedy sampling"
+                );
+                r.step_batched_spec_slots(slot_ids, toks, positions)
+            }
+            Self::Glimmer(r) => r.step_batched_spec_slots_with_samples(slot_ids, toks, positions, samples),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
+                anyhow::bail!("batched spec not supported for this CUDA engine")
+            }
         }
     }
 }
@@ -1334,6 +1375,14 @@ impl Engine {
                         .filter(|&p| (1..=8).contains(&p))
                         .unwrap_or(1);
                     anyhow::ensure!(pp_size == 1, "Glimmer does not support pipeline parallelism");
+                    anyhow::ensure!(
+                        (1..=64).contains(&slots),
+                        "Muse Glimmer CUDA supports --slots 1..=64 (got --slots {slots})"
+                    );
+                    anyhow::ensure!(
+                        slots <= 1 || tp_size <= 1,
+                        "Muse Glimmer CUDA multi-slot (--slots {slots}) requires TP=1 (--tp 1, got --tp {tp_size})"
+                    );
                     if tp_size > 1 && mmproj_path.is_some() {
                         anyhow::bail!("Muse Glimmer CUDA multimodal vision requires TP=1 (--tp 1)");
                     }
@@ -1375,7 +1424,7 @@ impl Engine {
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
                     };
-                    let gl = cuda::GlimmerCuda::open_with_tp(
+                    let gl = cuda::GlimmerCuda::open_with_tp_and_slots(
                         &g,
                         &sc,
                         ctx_usize,
@@ -1385,6 +1434,7 @@ impl Engine {
                         n_draft,
                         tp_size,
                         devices_spec,
+                        slots,
                     )?;
                     let extra_stops = ["<|eot|>", "<|eom|>"]
                         .iter()
@@ -1678,8 +1728,20 @@ impl Engine {
                     .filter(|&p| (1..=8).contains(&p))
                     .unwrap_or(1);
                 let is_glimmer = arch == "muse-glimmer";
+                let glimmer_slots = std::env::var("LUNATIC_SLOTS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
                 if is_glimmer {
                     anyhow::ensure!(pp_size == 1, "Glimmer does not support pipeline parallelism");
+                    anyhow::ensure!(
+                        (1..=64).contains(&glimmer_slots),
+                        "Muse Glimmer CUDA supports --slots 1..=64 (got --slots {glimmer_slots})"
+                    );
+                    anyhow::ensure!(
+                        glimmer_slots <= 1 || tp_size <= 1,
+                        "Muse Glimmer CUDA multi-slot (--slots {glimmer_slots}) requires TP=1 (--tp 1, got --tp {tp_size})"
+                    );
                     if tp_size > 1 && mmproj_path.is_some() {
                         anyhow::bail!("Muse Glimmer CUDA multimodal vision requires TP=1 (--tp 1)");
                     }
@@ -1690,7 +1752,11 @@ impl Engine {
                 } else {
                     None
                 };
-                if is_glimmer && (glimmer_vision.is_some() || !cuda::glimmer_q4k::prefer_q4k(&g, tp_size, devices_spec)?) {
+                if is_glimmer
+                    && (glimmer_slots > 1
+                        || glimmer_vision.is_some()
+                        || !cuda::glimmer_q4k::prefer_q4k(&g, tp_size, devices_spec)?)
+                {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                     let sc_path = model.with_extension("qsc");
@@ -1733,7 +1799,7 @@ impl Engine {
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
                     };
-                    let gl = cuda::GlimmerCuda::open_with_tp(
+                    let gl = cuda::GlimmerCuda::open_with_tp_and_slots(
                         &g,
                         &sc,
                         ctx as usize,
@@ -1743,6 +1809,7 @@ impl Engine {
                         n_draft,
                         tp_size,
                         devices_spec,
+                        glimmer_slots,
                     )?;
                     let extra_stops = ["<|eot|>", "<|eom|>"]
                         .iter()
@@ -5235,6 +5302,7 @@ pub fn drain_generation_queue(
                                         to_admit.into_iter().zip(first_toks).zip(admit_samples)
                                     {
                                         if req.stops.contains(&tok0) || req.tx.send(tok0).is_err() || req.max_new <= 1 {
+                                            let _ = runner.reset_seq_slot(sl);
                                             free_slots.push(sl);
                                         } else {
                                             let next_cs = cs.map(|(cfg, s)| (cfg, s.wrapping_add(BATCH_SEED_STEP)));
@@ -5262,9 +5330,14 @@ pub fn drain_generation_queue(
                                     set_gen_error(&req.error_out, &msg);
                                 }
                                 for (sl, _) in &to_admit {
+                                    let _ = runner.reset_seq_slot(*sl);
                                     free_slots.push(*sl);
                                 }
                             }
+                        }
+                    } else {
+                        for (sl, _) in &to_admit {
+                            free_slots.push(*sl);
                         }
                     }
                 }
@@ -5277,16 +5350,16 @@ pub fn drain_generation_queue(
                 let b_toks: Vec<u32> = active.iter().map(|s| s.cur_tok).collect();
                 let b_pos: Vec<usize> = active.iter().map(|s| s.pos).collect();
                 let b_samp: Vec<Option<(cuda::CudaSampleCfg, u64)>> = active.iter().map(|s| s.sample).collect();
-                let all_greedy = b_samp.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
 
-                if all_greedy && spec_cooldown == 0 && runner.can_batched_spec(&b_slots, &b_pos) {
-                    let multi_preds = match runner.step_batched_spec_slots(&b_slots, &b_toks, &b_pos) {
+                if spec_cooldown == 0 && runner.can_batched_spec_with_samples(&b_slots, &b_pos, &b_samp) {
+                    let multi_preds = match runner.step_batched_spec_slots_with_samples(&b_slots, &b_toks, &b_pos, &b_samp) {
                         Ok(p) => p,
                         Err(e) => {
                             let msg = format!("{e:#}");
-                            eprintln!("cuda step_batched_spec_slots failed: {msg}");
+                            eprintln!("cuda step_batched_spec_slots_with_samples failed: {msg}");
                             for st in &active {
                                 set_gen_error(&st.error_out, &msg);
+                                let _ = runner.reset_seq_slot(st.slot);
                             }
                             break;
                         }
@@ -5304,6 +5377,7 @@ pub fn drain_generation_queue(
                     let mut next_active = Vec::with_capacity(active.len());
                     for (mut st, toks) in active.into_iter().zip(multi_preds) {
                         let mut done = false;
+                        let mut emitted_in_round = 0usize;
                         for tok in toks {
                             st.pos += 1;
                             if st.stops.contains(&tok) || st.tx.send(tok).is_err() {
@@ -5311,6 +5385,7 @@ pub fn drain_generation_queue(
                                 break;
                             }
                             st.emitted += 1;
+                            emitted_in_round += 1;
                             st.cur_tok = tok;
                             if st.emitted >= st.max_new || st.pos + 1 >= slot_ctx_cap {
                                 done = true;
@@ -5318,8 +5393,12 @@ pub fn drain_generation_queue(
                             }
                         }
                         if done {
+                            let _ = runner.reset_seq_slot(st.slot);
                             free_slots.push(st.slot);
                         } else {
+                            if let Some((_, ref mut seed)) = st.sample {
+                                *seed = seed.wrapping_add((emitted_in_round as u64).wrapping_mul(BATCH_SEED_STEP));
+                            }
                             next_active.push(st);
                         }
                     }
@@ -5335,6 +5414,7 @@ pub fn drain_generation_queue(
                         eprintln!("cuda step_batched_slots failed: {msg}");
                         for st in &active {
                             set_gen_error(&st.error_out, &msg);
+                            let _ = runner.reset_seq_slot(st.slot);
                         }
                         break;
                     }
@@ -5344,11 +5424,13 @@ pub fn drain_generation_queue(
                 for (mut st, tok) in active.into_iter().zip(preds) {
                     st.pos += 1;
                     if st.stops.contains(&tok) || st.tx.send(tok).is_err() {
+                        let _ = runner.reset_seq_slot(st.slot);
                         free_slots.push(st.slot);
                         continue;
                     }
                     st.emitted += 1;
                     if st.emitted >= st.max_new || st.pos + 1 >= slot_ctx_cap {
+                        let _ = runner.reset_seq_slot(st.slot);
                         free_slots.push(st.slot);
                         continue;
                     }
@@ -5795,5 +5877,78 @@ mod queue_order_tests {
         let cached_out = AtomicUsize::new(0);
         publish_cached_out(Some(&cached_out), 64);
         assert_eq!(cached_out.load(Ordering::Acquire), 64);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn glimmer_cuda_rejects_multislot_with_tp2_or_over_64() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), serde_json::json!(b as u32));
+        }
+        let tok_json = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [{"id": 256, "content": "<|eot|>", "special": true}]
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string())?;
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"muse_glimmer"}"#)?;
+        std::fs::write(dir.path().join("tokenizer_config.json"), r#"{"eos_token":"<|eot|>"}"#)?;
+
+        unsafe { std::env::set_var("LUNATIC_SLOTS", "4") };
+        let tp2_err = match crate::Engine::open_with_all_opts(
+            dir.path(),
+            None,
+            0,
+            8192,
+            None,
+            false,
+            false,
+            false,
+            2,
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("expected --slots 4 --tp 2 on Muse Glimmer to be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            tp2_err.to_string().contains("requires TP=1"),
+            "unexpected error for --slots 4 --tp 2: {tp2_err:#}"
+        );
+
+        unsafe { std::env::set_var("LUNATIC_SLOTS", "65") };
+        let over_err = match crate::Engine::open_with_all_opts(
+            dir.path(),
+            None,
+            0,
+            8192,
+            None,
+            false,
+            false,
+            false,
+            1,
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("expected --slots 65 on Muse Glimmer to be rejected"),
+            Err(e) => e,
+        };
+        unsafe { std::env::remove_var("LUNATIC_SLOTS") };
+        assert!(
+            over_err.to_string().contains("1..=64"),
+            "unexpected error for --slots 65: {over_err:#}"
+        );
+        Ok(())
     }
 }

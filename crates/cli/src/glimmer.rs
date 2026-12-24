@@ -67,8 +67,8 @@ pub fn bench(
 
 pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path>, tp: u32) -> Result<()> {
     ensure!(
-        slots == 1 && (1..=1_048_576).contains(&ctx),
-        "Glimmer requires one slot and 1..1048576 context tokens"
+        (1..=1_048_576).contains(&ctx),
+        "Glimmer requires 1..1048576 context tokens"
     );
     let host = lunatic_local::probe::detect_host();
     let primary = host.primary_gpus();
@@ -79,27 +79,33 @@ pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path
     });
     let cuda = backend == BackendKind::Cuda;
     ensure!(tp == 1 || (cuda && matches!(tp, 2 | 4)), "Glimmer supports TP=1 or CUDA Q4_K TP=2|4");
-    let q4k = cuda && lunatic_local::budget::glimmer_cuda_q4k(g, tp)?;
+    ensure!(
+        slots == 1 || (cuda && tp == 1 && (1..=64).contains(&slots)),
+        "Glimmer requires --slots 1 (or --slots 1..=64 on CUDA TP=1)"
+    );
+    let q4k = cuda && slots == 1 && lunatic_local::budget::glimmer_cuda_q4k(g, tp)?;
     let flag = |key| std::env::var(key).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let force_q8 = flag("LUNATIC_GLIMMER_KV_Q8");
     ensure!(!q4k || !force_q8, "CUDA Glimmer Q4_K requires FP16 KV; remove --kv-q8");
     let budget = host.budget_per_gpu_gib(tp);
     let weights = g.path.metadata()?.len() as f64 / 1_073_741_824.0 / f64::from(tp);
-    let fp16_kv = glimmer_kv_gib(ctx as u32, 1) / f64::from(tp.min(2));
+    let fp16_kv = glimmer_kv_gib(ctx as u32, slots as u32) / f64::from(tp.min(2));
     let force_f16 = flag("LUNATIC_GLIMMER_KV_F16");
     let q8 = match backend {
         BackendKind::Metal | BackendKind::Cpu => force_q8,
         BackendKind::Vulkan => !force_f16,
         BackendKind::Cuda => {
+            let single_fp16 = glimmer_kv_gib(ctx as u32, 1) / f64::from(tp.min(2));
             let roomy = primary.first().is_some_and(|gpu| gpu.vram_total_gib >= 40.0)
-                && budget >= weights + fp16_kv + 6.0;
+                && budget >= weights + single_fp16 + 6.0;
             !q4k && (force_q8 || !(force_f16 || roomy))
         }
     };
     let (kv, kv_kind) = if q8 && cuda {
         // Blackwell always retains FP16 SWA; only the 13 global layers use Q8_0.
-        let global = 13.0 * ctx as f64 * 1024.0 / 1_073_741_824.0;
-        (fp16_kv - global * (1.0 - 272.0 / 512.0), "FP16 SWA + Q8_0 global")
+        let swa_only = 39.0 * (ctx.min(2048 + 64) as f64) * 1024.0 * (if slots > 1 { (slots + 1) as f64 } else { 1.0 }) / 1_073_741_824.0;
+        let global_fp16 = (fp16_kv - swa_only).max(0.0);
+        (swa_only + global_fp16 * (272.0 / 512.0), "FP16 SWA + Q8_0 global")
     } else if q8 {
         (fp16_kv * (272.0 / 512.0), "Q8_0")
     } else {
@@ -107,14 +113,16 @@ pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path
     };
     let mut total = weights + kv + GLIMMER_SCRATCH_GIB;
     if let Some(path) = draft {
-        // Budget for adaptive mode's full 64-token verifier scratch.
-        let assistant = (path.metadata()?.len() + (136 << 20)) as f64 / 1_073_741_824.;
+        let draft_kv_extra = if slots > 1 { ((slots as usize).min(64) * 9 * (5 << 20)).min(6 << 30) } else { 0 };
+        // Budget for adaptive mode's full 64-token verifier scratch (+ multi-slot paged draft KV when slots > 1).
+        let assistant = (path.metadata()?.len() + (136 << 20) + draft_kv_extra as u64) as f64 / 1_073_741_824.;
         println!("DFlash-2 weights + KV/scratch ~{assistant:.2} GiB");
         total += assistant;
     }
     let label = if q4k { "CUDA Q4_K" } else { backend.label() };
+    let slots_note = if slots > 1 { format!(" · {slots} slots (paged Global KV)") } else { String::new() };
     println!(
-        "Muse Glimmer · native {label} · TP={tp} · {ctx} tokens\nweights {weights:.2} GiB/GPU, {kv_kind} KV (39 SWA + 13 global) {kv:.2} GiB/GPU, scratch ~{GLIMMER_SCRATCH_GIB} GiB\nestimated total {total:.2} GiB/GPU / {label} budget {budget:.2} GiB/GPU"
+        "Muse Glimmer · native {label} · TP={tp}{slots_note} · {ctx} tokens\nweights {weights:.2} GiB/GPU, {kv_kind} KV (39 SWA + 13 global) {kv:.2} GiB/GPU, scratch ~{GLIMMER_SCRATCH_GIB} GiB\nestimated total {total:.2} GiB/GPU / {label} budget {budget:.2} GiB/GPU"
     );
     if total > budget {
         eprintln!("warning: exceeds working set; expect paging or allocation failure");

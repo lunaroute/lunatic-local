@@ -517,7 +517,10 @@ pub fn glimmer_hf_budget(
     kv_q8_override: bool,
     bf16: bool,
 ) -> Result<GlimmerHfBudget> {
-    ensure!(slots == 1 && (1..=1_048_576).contains(&ctx), "Glimmer requires 1 slot and 1..=1048576 context tokens");
+    ensure!(
+        (1..=64).contains(&slots) && (1..=1_048_576).contains(&ctx),
+        "Glimmer CUDA supports 1..=64 slots and 1..=1048576 context tokens"
+    );
     let eff_bf16 = effective_bf16_flag(bf16);
     let cfg = GlimmerTargetHfConfig::load(dir)?;
     let headers = scan_hf_headers(dir, false)?;
@@ -570,7 +573,26 @@ pub fn glimmer_hf_budget(
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let glob_kv = if force_q8 { (glob_fp16 * 272) / 512 } else { glob_fp16 };
-    let kv_bytes = swa_kv + glob_kv;
+    let kv_bytes = if slots == 1 {
+        swa_kv + glob_kv
+    } else {
+        let paged_ctx = (ctx as u64).div_ceil(256) * 256;
+        let paged_glob_fp16 = n_global as u64
+            * paged_ctx
+            * 2
+            * cfg.head_count_kv as u64
+            * cfg.head_dim as u64
+            * 2;
+        let paged_glob_per_slot = if force_q8 {
+            (paged_glob_fp16 * 272) / 512
+        } else {
+            paged_glob_fp16
+        };
+        let paged_pool = (paged_glob_per_slot.saturating_mul(slots as u64)).min(52u64 << 30);
+        (swa_kv + glob_kv)
+            .saturating_add(swa_kv.saturating_mul(slots as u64))
+            .saturating_add(paged_pool)
+    };
     let fixed_bytes = 890u64 << 20; // scratch + split-K + prefix banks
 
     Ok(GlimmerHfBudget {

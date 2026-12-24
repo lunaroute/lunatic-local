@@ -165,14 +165,25 @@ const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
     QuantEntry {
         name, weights_gib, recommended: false, min_tp: 1,
         hardware_ids: GLIMMER_MULTI_QUANT_HW,
-        notes: "AtomicChat / Unsloth GGUF; single slot",
+        notes: "AtomicChat / Unsloth GGUF; CUDA TP=1 1..64 slots (single slot on Metal)",
     }
 }
 
-// FP16 K + V, two 128-wide KV heads. Allow one physical microbatch past the SWA window.
+// FP16 K + V, two 128-wide KV heads. For `slots > 1` on CUDA TP=1, `GlimmerCuda` retains the C=1
+// fast-path bank alongside per-slot SWA rings and a shared 256-token paged Global KV pool (capped at 52 GiB).
 pub fn glimmer_kv_gib(ctx: u32, slots: u32) -> f64 {
-    let ctx = f64::from(ctx);
-    (13.0 * ctx + 39.0 * ctx.min(2048.0 + 64.0)) * 1024.0 * f64::from(slots) / 1_073_741_824.0
+    const GIB: f64 = 1_073_741_824.0;
+    let ctx_f = f64::from(ctx);
+    let swa_toks = ctx_f.min(2048.0 + 64.0);
+    let single = (13.0 * ctx_f + 39.0 * swa_toks) * 1024.0 / GIB;
+    if slots <= 1 {
+        single * f64::from(slots)
+    } else {
+        let paged_ctx = f64::from(ctx.div_ceil(256) * 256);
+        let swa_slots = 39.0 * swa_toks * f64::from(slots) * 1024.0 / GIB;
+        let glob_pool = (13.0 * paged_ctx * f64::from(slots) * 1024.0 / GIB).min(52.0);
+        single + swa_slots + glob_pool
+    }
 }
 
 const ALL_HW: &[&str] = &[
@@ -867,14 +878,14 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: true,
-        features: "HF/GGUF NVFP4 (CUDA Blackwell TP=1|2 & DGX Spark GB10 up to 1M ctx), native CUDA TP=1 multimodal vision (HF vision_config & GGUF mmproj, lazy 0 MiB idle), Q4_K/K-quant TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, tree-verified & T>=0 on-GPU DFlash-2, BurstEdit, single-slot",
+        features: "HF/GGUF NVFP4 (CUDA Blackwell TP=1|2 & DGX Spark GB10 up to 1M ctx, TP=1 1..64 slots w/ 256-tok paged Global KV & T>=0 batched DFlash-2), native CUDA TP=1 multimodal vision (HF vision_config & GGUF mmproj, lazy 0 MiB idle), Q4_K/K-quant TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, tree-verified & T>=0 on-GPU DFlash-2, BurstEdit",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
             recommended: false,
             min_tp: 1,
             hardware_ids: GLIMMER_MULTI_QUANT_HW,
-            notes: "AtomicChat IQ2_XS/Q2_K/Q4_K/Q5_K; single slot",
+            notes: "AtomicChat IQ2_XS/Q2_K/Q4_K/Q5_K; CUDA TP=1 1..64 slots (single slot on Metal)",
         },
         glimmer_profile("IQ2_S", 8.51),
         glimmer_profile("IQ2_M", 9.17),
@@ -887,7 +898,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: false,
             min_tp: 1,
             hardware_ids: GLIMMER_MULTI_QUANT_HW,
-            notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; single slot",
+            notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; CUDA TP=1 1..64 slots (single slot on Metal)",
         },
         glimmer_profile("IQ4_XS", 14.18),
         QuantEntry {
@@ -896,7 +907,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: true,
             min_tp: 1,
             hardware_ids: ALL_HW,
-            notes: "Meta QAD native INT4 GGUF (verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s and RTX 3090 CUDA TP=1|2|4)",
+            notes: "Meta QAD native INT4 GGUF (verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s, RTX 3090 CUDA TP=1|2|4, and CUDA TP=1 1..64 slots)",
         },
         QuantEntry {
             name: "NVFP4",
@@ -904,7 +915,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: true,
             min_tp: 1,
             hardware_ids: CUDA_HW,
-            notes: "Direct HF meta-models/Muse-Glimmer-1.5-30B-NVFP4 (+ Muse-Glimmer-1.5-30B-NVFP4-assistant & lazy 50L Tensor-Core CUDA ViT) & unsloth/Muse-Glimmer-1.5-30B-GGUF (+ mmproj*.gguf & 1.75 GiB NVFP4 DFlash-2; tree-verified & T>=0 on-GPU DFlash-2, up to 1M ctx on DGX Spark GB10; Blackwell/GB10 W4A4 FFN + W4A16 Attn)",
+            notes: "Direct HF meta-models/Muse-Glimmer-1.5-30B-NVFP4 (+ Muse-Glimmer-1.5-30B-NVFP4-assistant & lazy 50L Tensor-Core CUDA ViT) & unsloth/Muse-Glimmer-1.5-30B-GGUF (+ mmproj*.gguf & 1.75 GiB NVFP4 DFlash-2; TP=1 1..64 slots paged Global KV + batched DFlash-2, tree-verified C=1 & T>=0 on-GPU DFlash-2, up to 1M ctx on DGX Spark GB10)",
         },
         glimmer_profile("Q4_K_M", 15.78),
         glimmer_profile("Q5_K_M", 18.46),

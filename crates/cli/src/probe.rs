@@ -262,10 +262,19 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         continue;
                     }
                 }
-                if model.arch == "muse-glimmer"
-                    && (opts.slots != 1 || !(1..=1_048_576).contains(&opts.ctx))
-                {
-                    continue;
+                if model.arch == "muse-glimmer" {
+                    let is_cuda_hw = matches!(
+                        target_id,
+                        "nvidia-blackwell" | "nvidia-dgx-spark" | "nvidia-n1x" | "nvidia-ampere"
+                    );
+                    let slots_ok = if is_cuda_hw {
+                        (1..=64).contains(&opts.slots)
+                    } else {
+                        opts.slots == 1
+                    };
+                    if !slots_ok || !(1..=1_048_576).contains(&opts.ctx) {
+                        continue;
+                    }
                 }
                 if model.arch == "nemochonk" && target_id.starts_with("apple") && opts.slots != 1 {
                     continue;
@@ -280,10 +289,14 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
                             matches!(tp, 1 | 2)
                         } else if model.arch == "muse-glimmer" {
-                            tp == 1
-                                || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
-                                || (quant.name == "Q5_K_M" && target_id == "nvidia-blackwell" && matches!(tp, 2 | 4))
-                                || (quant.name == "NVFP4" && target_id == "nvidia-blackwell" && tp == 2)
+                            if opts.slots > 1 {
+                                tp == 1
+                            } else {
+                                tp == 1
+                                    || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
+                                    || (quant.name == "Q5_K_M" && target_id == "nvidia-blackwell" && matches!(tp, 2 | 4))
+                                    || (quant.name == "NVFP4" && target_id == "nvidia-blackwell" && tp == 2)
+                            }
                         } else {
                             tp == 1 || (model.supports_tp && tp != 4)
                         };
@@ -421,7 +434,7 @@ fn build_hint(
     }
     if model.arch == "muse-glimmer" {
         if model.supports_vision_on(target_id) && tp == 1 {
-            parts.push("single-slot; lazy CUDA vision (HF/mmproj, 0 MiB idle, +~3.65 GiB on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
+            parts.push("1..64 slots (paged Global KV + batched DFlash-2); lazy CUDA vision (HF/mmproj, 0 MiB idle, +~3.65 GiB on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else {
             parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
         }
@@ -1726,7 +1739,60 @@ mod tests {
         assert_eq!(q5k.tp, 2);
         assert!(q5k.status.runnable());
         let multi_slot = ProbeOptions { slots: 2, ..opts };
-        assert!(!evaluate_fit(&host, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
+        let ms_entries: Vec<_> = evaluate_fit(&host, &multi_slot)
+            .into_iter()
+            .filter(|e| e.model.arch == "muse-glimmer")
+            .collect();
+        // Multi-slot Glimmer on CUDA requires TP=1 (never TP=2|4); on 16 GiB/card NVFP4 & Q4_K do not fit TP=1,
+        // while compact IQ2_M fits TP=1 at slots=2!
+        assert!(!ms_entries.is_empty());
+        assert!(ms_entries.iter().all(|e| e.tp == 1));
+        assert!(
+            !ms_entries
+                .iter()
+                .find(|e| e.quant.name == "NVFP4")
+                .unwrap()
+                .status
+                .runnable()
+        );
+        assert!(
+            ms_entries
+                .iter()
+                .find(|e| e.quant.name == "IQ2_M")
+                .unwrap()
+                .status
+                .runnable()
+        );
+        // Slots > 64 and non-CUDA multi-slot (Apple Silicon Metal) remain rejected:
+        let over_slots = ProbeOptions { slots: 65, ..opts };
+        assert!(!evaluate_fit(&host, &over_slots).iter().any(|e| e.model.arch == "muse-glimmer"));
+        let mac = mock_mac(128.0, 107.5);
+        assert!(!evaluate_fit(&mac, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
+    }
+
+    #[test]
+    fn glimmer_dgx_spark_multislot_2_to_64_probe_and_catalog_parity() {
+        let spark = mock_cuda_pair("NVIDIA GB10", 128.0, (12, 1), "nvidia-dgx-spark", 1);
+        for slots in [2u32, 4, 8, 16, 32, 64] {
+            let opts = ProbeOptions {
+                ctx: 131_072,
+                slots,
+                show_all: false,
+                ..Default::default()
+            };
+            let entries = evaluate_fit(&spark, &opts);
+            let nv = entries
+                .iter()
+                .find(|e| e.model.id == "muse-glimmer-1.5-30b" && e.quant.name == "NVFP4")
+                .unwrap_or_else(|| panic!("missing muse-glimmer-1.5-30b/NVFP4 on DGX Spark at slots={slots}"));
+            assert_eq!(nv.tp, 1);
+            assert!(
+                nv.status.runnable(),
+                "expected NVFP4 runnable on DGX Spark at slots={slots}, got {:?}",
+                nv.status
+            );
+            assert!(nv.hint.contains("1..64 slots"));
+        }
     }
 
     #[test]
