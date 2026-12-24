@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -72,26 +73,38 @@ class Server:
         self.proc = None
 
     def __enter__(self):
+        try:
+            socket.create_connection((HOST, PORT), timeout=2).close()
+        except OSError:
+            pass
+        else:
+            raise RuntimeError("something is already listening on %s:%d; stop it first" % (HOST, PORT))
         self.log = open(self.log_path, "wb")
-        self.proc = subprocess.Popen(self.cmd, stdout=self.log, stderr=subprocess.STDOUT)
-        deadline = time.time() + 600
-        while time.time() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError("llama-server exited early; see " + self.log_path)
-            try:
-                conn = http.client.HTTPConnection(HOST, PORT, timeout=5)
-                conn.request("GET", "/health")
-                r = conn.getresponse()
-                r.read()
-                conn.close()
-                if r.status == 200:
-                    return self
-            except OSError:
-                pass
-            time.sleep(2)
-        raise RuntimeError("llama-server not ready within 600 s")
+        try:
+            self.proc = subprocess.Popen(self.cmd, stdout=self.log, stderr=subprocess.STDOUT)
+            deadline = time.time() + 600
+            while time.time() < deadline:
+                code = self.proc.poll()
+                if code is not None:
+                    raise RuntimeError("llama-server exited during start-up with status %d; see %s"
+                                       % (code, self.log_path))
+                try:
+                    conn = http.client.HTTPConnection(HOST, PORT, timeout=5)
+                    conn.request("GET", "/health")
+                    r = conn.getresponse()
+                    r.read()
+                    conn.close()
+                    if r.status == 200:
+                        return self
+                except OSError:
+                    pass
+                time.sleep(2)
+            raise RuntimeError("llama-server not ready within 600 s")
+        except BaseException:
+            self._stop()
+            raise
 
-    def __exit__(self, *exc):
+    def _stop(self):
         if self.proc and self.proc.poll() is None:
             self.proc.send_signal(signal.SIGTERM)
             try:
@@ -100,6 +113,9 @@ class Server:
                 self.proc.kill()
                 self.proc.wait()
         self.log.close()
+
+    def __exit__(self, *exc):
+        self._stop()
 
 
 def tokenize(text, parse_special):
