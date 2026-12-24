@@ -119,22 +119,68 @@ fn score(logits: &[f32]) -> (u32, f32) {
     (best, lse)
 }
 
+/// An engine `teacher_force` drives: the CPU reference or the Metal engine.
+trait Forward {
+    /// Names the engine in printed lines.
+    fn label(&self) -> &'static str;
+    /// Clear all state and run at `loops` loops from now on.
+    fn start(&mut self, loops: usize);
+    /// Feed `ids` as one batch; returns the last token's logits.
+    fn batch(&mut self, ids: &[u32]) -> Vec<f32>;
+    /// Feed `ids` in batches starting at `starts` (the fixture's
+    /// `batch_boundaries`, first entry 0); returns the last token's logits.
+    fn prompt(&mut self, ids: &[u32], starts: &[usize]) -> Vec<f32> {
+        assert_eq!(starts.first(), Some(&0), "batch boundaries {starts:?} do not start at 0");
+        let mut bounds = starts.to_vec();
+        bounds.push(ids.len());
+        let mut logits = Vec::new();
+        for w in bounds.windows(2) {
+            logits = self.batch(&ids[w[0]..w[1]]);
+        }
+        logits
+    }
+}
+
+struct CpuRun<'a> {
+    cpu: &'a Dory2Cpu,
+    st: Option<model::dory2::Dory2CpuState>,
+}
+
+impl<'a> CpuRun<'a> {
+    fn new(cpu: &'a Dory2Cpu) -> Self {
+        CpuRun { cpu, st: None }
+    }
+}
+
+impl Forward for CpuRun<'_> {
+    fn label(&self) -> &'static str {
+        "CPU"
+    }
+    fn start(&mut self, loops: usize) {
+        self.st = Some(self.cpu.new_state(loops));
+    }
+    fn batch(&mut self, ids: &[u32]) -> Vec<f32> {
+        self.cpu.eval_last(self.st.as_mut().expect("start first"), ids).unwrap()
+    }
+}
+
 /// Replay the prompt in the fixture's batches, then teacher-force the
 /// first `steps` generated tokens one at a time.
-fn teacher_force(cpu: &Dory2Cpu, c: &Case, steps: usize, near_tie: f32, tol: f32) -> Outcome {
+fn teacher_force(eng: &mut dyn Forward, c: &Case, steps: usize, near_tie: f32, tol: f32) -> Outcome {
+    assert!(steps >= 1 && steps <= c.generated.len(), "{}: {steps} steps of {} generated", c.name, c.generated.len());
+    assert!(c.top.len() >= steps && c.chosen_logprob.len() >= steps, "{}: fixture rows shorter than generated", c.name);
+    let who = eng.label();
     let t0 = Instant::now();
-    let mut st = cpu.new_state(c.loops);
-    let mut bounds = c.batch_boundaries.clone();
-    bounds.push(c.prompt.len());
-    let mut logits = Vec::new();
-    for w in bounds.windows(2) {
-        logits = cpu.eval_last(&mut st, &c.prompt[w[0]..w[1]]).unwrap();
-    }
+    eng.start(c.loops);
+    let mut logits = eng.prompt(&c.prompt, &c.batch_boundaries);
     let t_prompt = t0.elapsed();
     let mut o = Outcome { steps, ..Default::default() };
     for i in 0..steps {
         let want = c.generated[i];
         assert_eq!(c.top[i][0].0, want, "{} step {i}: fixture's chosen token is not its top token", c.name);
+        if let Some(bad) = logits.iter().position(|l| !l.is_finite()) {
+            o.failures.push(format!("step {i}: {who} logit {bad} is {}", logits[bad]));
+        }
         let (best, lse) = score(&logits);
         let lp = logits[want as usize] - lse;
         let top5 = c.top[i].iter().map(|&(id, l)| (logits[id as usize] - lse - l).abs()).fold(0f32, f32::max);
@@ -142,11 +188,12 @@ fn teacher_force(cpu: &Dory2Cpu, c: &Case, steps: usize, near_tie: f32, tol: f32
         o.argmax.push(best);
         o.top5_lp.push(c.top[i].iter().map(|&(id, _)| logits[id as usize] - lse).collect());
         if std::env::var_os("DORY2_TRACE_STEPS").is_some() {
-            println!("  {} step {i}: logprob {lp:.5} fixture {:.5} top5 err {top5:.5}", c.name, c.chosen_logprob[i]);
+            println!("  {} step {i}: {who} logprob {lp:.5} fixture {:.5} top5 err {top5:.5}", c.name, c.chosen_logprob[i]);
         }
         let gap = c.top[i][0].1 - c.top[i][1].1;
         let err = (lp - c.chosen_logprob[i]).abs();
-        if err > o.worst_err {
+        // NaN-safe: a non-finite error is always the worst.
+        if !(err <= o.worst_err) {
             o.worst_err = err;
             o.worst_step = i;
         }
@@ -154,22 +201,23 @@ fn teacher_force(cpu: &Dory2Cpu, c: &Case, steps: usize, near_tie: f32, tol: f32
             o.exact += 1;
         } else if gap < near_tie {
             o.near_ties += 1;
-            println!("  {} step {i}: near tie (gap {gap:.4}), CPU picked {best}, fixture {want}", c.name);
+            println!("  {} step {i}: near tie (gap {gap:.4}), {who} picked {best}, fixture {want}", c.name);
         } else {
-            o.failures.push(format!("step {i}: CPU argmax {best}, fixture {want}, fixture gap {gap:.4}"));
+            o.failures.push(format!("step {i}: {who} argmax {best}, fixture {want}, fixture gap {gap:.4}"));
         }
-        if err > tol {
-            o.failures.push(format!("step {i}: logprob {lp:.5} vs fixture {:.5} (err {err:.5})", c.chosen_logprob[i]));
+        if !(err <= tol) {
+            o.failures.push(format!("step {i}: {who} logprob {lp:.5} vs fixture {:.5} (err {err:.5})", c.chosen_logprob[i]));
         }
         if i == 0 {
-            println!("  {} step 0: CPU logprob {lp:.5}, fixture {:.5}", c.name, c.chosen_logprob[0]);
+            println!("  {} step 0: {who} logprob {lp:.5}, fixture {:.5}", c.name, c.chosen_logprob[0]);
         }
         if i + 1 < steps {
-            logits = cpu.eval_last(&mut st, &[want]).unwrap();
+            logits = eng.batch(&[want]);
         }
     }
+    assert_eq!(o.argmax.len(), steps);
     println!(
-        "{}: {} steps, {} exact, {} near ties, worst |logprob err| {:.5} at step {}, worst top-5 err {:.5}; prompt {:.1}s, total {:.1}s",
+        "{} ({who}): {} steps, {} exact, {} near ties, worst |logprob err| {:.5} at step {}, worst top-5 err {:.5}; prompt {:.1}s, total {:.1}s (busy machine)",
         c.name,
         o.steps,
         o.exact,
@@ -181,7 +229,7 @@ fn teacher_force(cpu: &Dory2Cpu, c: &Case, steps: usize, near_tie: f32, tol: f32
         t0.elapsed().as_secs_f64()
     );
     for f in &o.failures {
-        println!("  FAIL {}: {f}", c.name);
+        println!("  FAIL {} ({who}): {f}", c.name);
     }
     o
 }
@@ -200,7 +248,7 @@ fn dory2_cpu_matches_llama() {
     let mut failed = Vec::new();
     for k in 1..=4 {
         let c = case(&all, &format!("raw_loops{k}"));
-        let o = teacher_force(&cpu, c, c.generated.len(), NEAR_TIE, LOGPROB_TOL);
+        let o = teacher_force(&mut CpuRun::new(&cpu), c, c.generated.len(), NEAR_TIE, LOGPROB_TOL);
         if !o.failures.is_empty() {
             failed.push(c.name.clone());
         }
@@ -230,7 +278,7 @@ fn dory2_cpu_half_prefill_within_tolerance() {
     for name in chat {
         let c = case(&all, name);
         println!("f32 control (fixture logprobs not asserted):");
-        let o = teacher_force(&exact, c, c.generated.len(), NEAR_TIE, f32::INFINITY);
+        let o = teacher_force(&mut CpuRun::new(&exact), c, c.generated.len(), NEAR_TIE, f32::INFINITY);
         assert!(o.failures.is_empty(), "f32 control {name} picks a different token from llama.cpp");
         controls.push(o);
     }
@@ -240,14 +288,14 @@ fn dory2_cpu_half_prefill_within_tolerance() {
     for name in ["raw_loops1", "raw_loops4"] {
         let c = case(&all, name);
         println!("half-operand batches against the fixture:");
-        if !teacher_force(&half, c, c.generated.len(), NEAR_TIE, LOGPROB_TOL).failures.is_empty() {
+        if !teacher_force(&mut CpuRun::new(&half), c, c.generated.len(), NEAR_TIE, LOGPROB_TOL).failures.is_empty() {
             failed.push(c.name.clone());
         }
     }
     for (name, ctl) in chat.into_iter().zip(&controls) {
         let c = case(&all, name);
         println!("half-operand batches (fixture logprobs not asserted):");
-        let o = teacher_force(&half, c, c.generated.len(), NEAR_TIE, f32::INFINITY);
+        let o = teacher_force(&mut CpuRun::new(&half), c, c.generated.len(), NEAR_TIE, f32::INFINITY);
         let mut bad = o.failures.clone();
         let (mut worst, mut worst5) = (0f32, 0f32);
         for i in 0..o.steps {
@@ -273,4 +321,158 @@ fn dory2_cpu_half_prefill_within_tolerance() {
         }
     }
     assert!(failed.is_empty(), "cases outside tolerance with half-operand batches: {failed:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Metal engine against NVIDIA's llama.cpp and the CPU reference.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+struct GpuRun<'a> {
+    gpu: &'a vk::Gpu,
+    e: &'a mut model::dory2_gpu::Dory2Gpu,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl Forward for GpuRun<'_> {
+    fn label(&self) -> &'static str {
+        "Metal"
+    }
+    fn start(&mut self, loops: usize) {
+        self.e.set_loops(self.gpu, loops).unwrap();
+        self.e.reset_state(self.gpu).unwrap();
+        assert_eq!(self.e.n_tokens(), 0);
+    }
+    /// Teacher forcing feeds one token at a time: the engine's `step`.
+    fn batch(&mut self, ids: &[u32]) -> Vec<f32> {
+        assert_eq!(ids.len(), 1, "GpuRun feeds prompts through prefill_partitioned");
+        self.e.step(self.gpu, ids[0]).unwrap()
+    }
+    /// The whole prompt in one `prefill_partitioned` call, cut at the
+    /// fixture's interior boundaries; a decode step is one-token `step`.
+    fn prompt(&mut self, ids: &[u32], starts: &[usize]) -> Vec<f32> {
+        assert_eq!(starts.first(), Some(&0), "batch boundaries {starts:?} do not start at 0");
+        let mut cuts = starts.to_vec();
+        cuts.push(ids.len());
+        // The engine cuts batches longer than its chunk further; the CPU
+        // reference would then see a different partition.
+        for w in cuts.windows(2) {
+            assert!(w[1] - w[0] <= METAL_CHUNK, "fixture batch {w:?} is longer than the engine's chunk {METAL_CHUNK}");
+        }
+        let before = self.e.n_tokens();
+        let logits = self.e.prefill_partitioned(self.gpu, ids, &starts[1..]).unwrap();
+        assert_eq!(self.e.n_tokens(), before + ids.len());
+        logits
+    }
+}
+
+/// Most tokens per Metal prefill batch: the server's default, and at least
+/// the fixture's longest batch (512).
+#[cfg(all(feature = "metal", target_os = "macos"))]
+const METAL_CHUNK: usize = model::dory2::DORY2_DEFAULT_CHUNK;
+
+/// Task 9: the Metal engine on every fixture case, 1-4 loops.
+///
+/// Every case: the Metal argmax equals the fixture's token at every step
+/// except a near tie. Raw cases (5-token prompt, which llama.cpp multiplies
+/// in f32): chosen-token logprob within `LOGPROB_TOL` of the fixture. Chat
+/// cases: chosen-token logprob within `LOGPROB_TOL` of the CPU reference
+/// with `half_operands_in_batches` and the same batch partition, because
+/// llama.cpp's batched multiply rounds activations to bfloat16 and its
+/// logprobs there sit 0.006-0.019 from exact arithmetic (see
+/// `dory2_cpu_half_prefill_within_tolerance`).
+///
+/// The Metal runs come first and the engine is dropped before the CPU
+/// reference opens, so the two never hold the model at the same time.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "needs the real model and a GPU: set DORY2_GGUF"]
+fn dory2_metal_matches_llama() {
+    use model::dory2::Dory2KvMode;
+    use model::dory2_gpu::{Dory2Gpu, Dory2Opts};
+    use sidecar::Sidecar;
+
+    let all = cases();
+    assert_eq!(all.len(), 12, "fixture cases");
+    for c in &all {
+        assert!(!c.generated.is_empty(), "{}: no generated tokens", c.name);
+    }
+    let is_raw = |c: &Case| c.name.starts_with("raw_");
+    assert_eq!(all.iter().filter(|c| is_raw(c)).count(), 4, "raw cases (held to the fixture)");
+
+    let metal: Vec<Outcome> = {
+        let gpu = match vk::Gpu::new() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skip: no GPU ({e})");
+                return;
+            }
+        };
+        let path = PathBuf::from(std::env::var("DORY2_GGUF").expect("DORY2_GGUF"));
+        let g = Gguf::open(&path).unwrap();
+        let qsc = path.with_extension("qsc");
+        if Sidecar::open(&qsc).map_or(true, |s| s.needs_rebuild(&g)) {
+            println!("building sidecar {}", qsc.display());
+            sidecar::build(&g, &qsc, 16384).unwrap();
+        }
+        let sc = Sidecar::open(&qsc).unwrap();
+        let opts = Dory2Opts { ctx: 4096, loops: 1, max_loops: 4, kv_mode: Dory2KvMode::PerLoop, chunk: METAL_CHUNK };
+        let mut e = Dory2Gpu::new(&gpu, &g, &sc, opts).unwrap();
+        let mut out = Vec::new();
+        for c in &all {
+            let tol = if is_raw(c) { LOGPROB_TOL } else { f32::INFINITY };
+            out.push(teacher_force(&mut GpuRun { gpu: &gpu, e: &mut e }, c, c.generated.len(), NEAR_TIE, tol));
+        }
+        out
+    };
+
+    let half = real_cpu(true);
+    let reference: Vec<Outcome> = all
+        .iter()
+        .map(|c| teacher_force(&mut CpuRun::new(&half), c, c.generated.len(), NEAR_TIE, f32::INFINITY))
+        .collect();
+    drop(half);
+
+    println!();
+    println!(
+        "{:<22} {:>5} {:>5} {:>5} {:>9} {:>9} {:>9} {:>6}",
+        "case", "steps", "exact", "ties", "|d fix|", "|d cpu|", "held to", "result"
+    );
+    let mut failed = Vec::new();
+    for ((c, m), r) in all.iter().zip(&metal).zip(&reference) {
+        assert_eq!(m.steps, c.generated.len(), "{}: Metal steps", c.name);
+        assert_eq!(r.steps, m.steps, "{}: CPU reference steps", c.name);
+        let mut bad = m.failures.clone();
+        let mut worst_cpu = 0f32;
+        for i in 0..m.steps {
+            let d = (m.top5_lp[i][0] - r.top5_lp[i][0]).abs();
+            if !(d <= worst_cpu) {
+                worst_cpu = d;
+            }
+            if !is_raw(c) && !(d <= LOGPROB_TOL) {
+                bad.push(format!(
+                    "step {i}: Metal logprob {:.5} vs half-mode CPU {:.5} (diff {d:.5})",
+                    m.top5_lp[i][0], r.top5_lp[i][0]
+                ));
+            }
+        }
+        println!(
+            "{:<22} {:>5} {:>5} {:>5} {:>9.5} {:>9.5} {:>9} {:>6}",
+            c.name,
+            m.steps,
+            m.exact,
+            m.near_ties,
+            m.worst_err,
+            worst_cpu,
+            if is_raw(c) { "fixture" } else { "CPU" },
+            if bad.is_empty() { "pass" } else { "FAIL" }
+        );
+        for b in &bad {
+            println!("  FAIL {}: {b}", c.name);
+        }
+        if !bad.is_empty() {
+            failed.push(c.name.clone());
+        }
+    }
+    assert!(failed.is_empty(), "Metal cases outside tolerance: {failed:?}");
 }
