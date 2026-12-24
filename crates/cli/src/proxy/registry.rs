@@ -510,7 +510,10 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
             dialect: serve::ModelDialect::Dory2,
             is_qwen4: false,
             supports_tools: true,
-            trained_ctx: meta.get_u32("dory2.context_length").unwrap_or(262_144),
+            // `Dory2Config::from_gguf` refuses a file without it, so the proxy must not advertise one.
+            trained_ctx: meta
+                .get_u32("dory2.context_length")
+                .with_context(|| format!("{field}: dory2 GGUF has no dory2.context_length"))?,
         })),
         "nemotron_h" | "nemotron_h_moe" => Ok(Facts::Text(TextFacts {
             dialect: serve::ModelDialect::Qwen,
