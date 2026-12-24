@@ -198,6 +198,8 @@ struct SrvCtx {
     is_qwen4: bool,
     native_qwen4: bool,
     extra_stops: Vec<u32>,
+    /// `(default, max)` per-request loop count; `None` unless the engine is Dory 2.
+    loop_limits: Option<(u8, u8)>,
     default_effort: Option<String>,
     /// Sampling temperature for requests that omit `temperature` (OpenAI / Anthropic default to 1).
     /// `--default-temperature 0` keeps the previous greedy behaviour.
@@ -225,6 +227,7 @@ impl SrvCtx {
             is_qwen4,
             native_qwen4,
             extra_stops,
+            loop_limits,
         ) = {
             let eng = engine.lock().unwrap_or_else(|p| p.into_inner());
             (
@@ -244,6 +247,7 @@ impl SrvCtx {
                     _ => false,
                 },
                 eng.extra_stops.clone(),
+                eng.loop_limits(),
             )
         };
         let supports_tools = !decision_only
@@ -265,6 +269,7 @@ impl SrvCtx {
             is_qwen4,
             native_qwen4,
             extra_stops,
+            loop_limits,
             default_effort,
             default_temperature,
             queue: Mutex::new(VecDeque::new()),
@@ -622,6 +627,9 @@ pub fn format_model_entry(meta: ModelMetadata<'_>) -> Value {
         ]);
         if meta.supports_tools {
             supported_parameters.extend_from_slice(&["tools", "tool_choice"]);
+        }
+        if meta.dialect == ModelDialect::Dory2 {
+            supported_parameters.push("num_loops");
         }
         if supports_reasoning {
             supported_parameters.extend_from_slice(&[
@@ -1197,6 +1205,26 @@ pub fn parse_completion_prompt(
             Ok(CompletionPrompt::Ids(ids))
         }
         _ => Err((StatusCode::BAD_REQUEST, "prompt required (string or token ID array)".into())),
+    }
+}
+
+/// The request's loop count: top-level `num_loops`, else `vllm_xargs.num_loops` (the alias
+/// NVIDIA's vLLM instructions use). `Ok(None)` when the engine has no loop count (`limits` is
+/// `None`, so other engines ignore the field) or the request names none (server default).
+/// Anything but a JSON integer in `1..=max` is a 400 naming the range.
+fn request_num_loops(limits: Option<(u8, u8)>, v: &Value) -> Result<Option<u8>, (StatusCode, String)> {
+    let Some((_, max)) = limits else { return Ok(None) };
+    let (field, raw) = match (v.get("num_loops"), v.get("vllm_xargs").and_then(|x| x.get("num_loops"))) {
+        (Some(n), _) => ("num_loops", n),
+        (None, Some(n)) => ("vllm_xargs.num_loops", n),
+        (None, None) => return Ok(None),
+    };
+    match raw.as_u64() {
+        Some(n) if (1..=u64::from(max)).contains(&n) => Ok(Some(n as u8)),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field} must be an integer in 1..={max}"),
+        )),
     }
 }
 
@@ -2194,6 +2222,7 @@ fn enqueue_prepared(
     max_new: usize,
     sample: Option<(model::sample::SampleCfg, u64)>,
     scores: Option<crate::logprobs::Capture>,
+    num_loops: Option<u8>,
 ) -> Result<(Arc<Job>, mpsc::UnboundedReceiver<u32>), (StatusCode, String)> {
     // Reject an over-context prompt here instead of letting the worker's Err collapse into a 200
     // with empty output: the engines refuse `prompt.len() > ctx`, and a prompt filling ctx leaves
@@ -2266,6 +2295,7 @@ fn enqueue_prepared(
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
         slice: None,
         park: None,
+        num_loops,
     });
     if ctx
         .worker_active
@@ -3346,6 +3376,10 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    let num_loops = match request_num_loops(ctx.loop_limits, &v) {
+        Ok(n) => n,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let prompt = match parse_completion_prompt(&v, ctx.tok.vocab_size()) {
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
@@ -3398,7 +3432,7 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         prompt_hints: prefix_cache::PromptHints::default(),
     };
     let sample = ctx.sample_of(&v);
-    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample, None) {
+    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample, None, num_loops) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -3697,6 +3731,10 @@ async fn chat_completions(
         Ok(prefix) => prefix,
         Err(msg) => return Ok(err_resp(msg, StatusCode::BAD_REQUEST)),
     };
+    let num_loops = match request_num_loops(ctx.loop_limits, &v) {
+        Ok(n) => n,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let (msgs, images) = match parse_messages_mm(&v["messages"]) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
@@ -3754,7 +3792,7 @@ async fn chat_completions(
         Ok(()) => {}
         Err(e) => return Ok(err_resp(&e.to_string(), StatusCode::BAD_REQUEST)),
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, scores.clone()) {
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, scores.clone(), num_loops) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -4124,6 +4162,10 @@ async fn responses_openai(
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    let num_loops = match request_num_loops(ctx.loop_limits, &v) {
+        Ok(n) => n,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     if let Some(pid) = v.get("previous_response_id").and_then(|x| x.as_str()) {
         if !pid.is_empty() {
             return Ok(err_resp(
@@ -4205,7 +4247,7 @@ async fn responses_openai(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None) {
+    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None, num_loops) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -4565,6 +4607,10 @@ async fn messages(
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    let num_loops = match request_num_loops(ctx.loop_limits, &v) {
+        Ok(n) => n,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let max_new = match v.get("max_tokens").and_then(|m| m.as_u64()) {
         Some(m) => clamp_max_tokens(m, ctx.max_model_len),
         None => return Ok(err_resp("max_tokens required", StatusCode::BAD_REQUEST)),
@@ -4615,7 +4661,7 @@ async fn messages(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None) {
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None, num_loops) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -7805,5 +7851,57 @@ mod shadow_view_tests {
         // Default: the multiline prompt contributes the JSON-escaped + unified-diff pair again.
         let (_, on) = with_suffix(None, || build_shadow_views(&tok, &msgs, None));
         assert_eq!(on.len(), 2, "default build derives 2 automatic views from a multiline prompt");
+    }
+}
+
+#[cfg(test)]
+mod num_loops_tests {
+    use super::request_num_loops;
+    use hyper::StatusCode;
+    use serde_json::json;
+
+    const DORY: Option<(u8, u8)> = Some((2, 4));
+
+    fn bad(limits: Option<(u8, u8)>, v: serde_json::Value, max: u8) {
+        let err = request_num_loops(limits, &v).expect_err(&format!("{v} must be rejected"));
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{v}");
+        assert!(err.1.contains('1') && err.1.contains(&max.to_string()), "message must name 1..={max}: {}", err.1);
+        assert!(err.1.contains("num_loops"), "message must name the field: {}", err.1);
+    }
+
+    #[test]
+    fn absent_is_server_default() {
+        assert_eq!(request_num_loops(DORY, &json!({"messages": []})), Ok(None));
+        assert_eq!(request_num_loops(DORY, &json!({"vllm_xargs": {}})), Ok(None));
+    }
+
+    #[test]
+    fn top_level_and_vllm_alias() {
+        assert_eq!(request_num_loops(DORY, &json!({"num_loops": 3})), Ok(Some(3)));
+        assert_eq!(request_num_loops(DORY, &json!({"num_loops": 4})), Ok(Some(4)));
+        assert_eq!(request_num_loops(DORY, &json!({"vllm_xargs": {"num_loops": 1}})), Ok(Some(1)));
+        // The top-level field wins over the alias.
+        assert_eq!(request_num_loops(DORY, &json!({"num_loops": 2, "vllm_xargs": {"num_loops": 4}})), Ok(Some(2)));
+    }
+
+    #[test]
+    fn out_of_range_or_wrong_type_is_400() {
+        for v in [json!(0), json!(5), json!("2"), json!(2.5), json!(-1), json!(null), json!(true), json!(9)] {
+            bad(DORY, json!({"num_loops": v.clone()}), 4);
+            bad(DORY, json!({"vllm_xargs": {"num_loops": v}}), 4);
+        }
+    }
+
+    #[test]
+    fn above_a_lower_server_maximum_is_400() {
+        bad(Some((2, 2)), json!({"num_loops": 3}), 2);
+        assert_eq!(request_num_loops(Some((2, 2)), &json!({"num_loops": 2})), Ok(Some(2)));
+    }
+
+    #[test]
+    fn other_engines_ignore_the_field() {
+        assert_eq!(request_num_loops(None, &json!({"num_loops": 3})), Ok(None));
+        assert_eq!(request_num_loops(None, &json!({"num_loops": "garbage"})), Ok(None));
+        assert_eq!(request_num_loops(None, &json!({"vllm_xargs": {"num_loops": 0}})), Ok(None));
     }
 }

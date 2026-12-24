@@ -1657,6 +1657,10 @@ pub fn evaluate_decisions(
     // Decisions renders its own prefix; clear any chat request's structural hints so they do not
     // leak into `prime_prefix`/`eval_logits` and poison anchors.
     eng.set_prompt_hints(prefix_cache::PromptHints::default());
+    // Decisions always run at the server's loop count, whatever the previous chat request used.
+    if let Err(e) = eng.set_request_loops(None) {
+        return Err(mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
+    }
     if (!input.images.is_empty() || has_box) && !eng.supports_vision() {
         return Err(mk_err(
             StatusCode::UNPROCESSABLE_ENTITY,
