@@ -2854,9 +2854,8 @@ fn glimmer_tree64_uint64_bitmask_fused_nvfp4_argmax_and_short_pf_parity() -> Res
                 "expected 64-token BurstEdit to accept >= 60 tokens in <= 2 rounds, got {st_burst:?}"
             );
 
-            // Band-sized `w_output` (`vocab = 6656 -> gn128 = 52` in `[48, 144)`, `n_embd = 512 -> max_sk = 2`):
-            // previously `sk_raw = 2` rejected fused argmax; `sm121a_sk_band` forces `want_sk = 1` so fused
-            // NVFP4 argmax launches (`eng_band.lm_head_argmax_fused() == true`) and matches sequential `step_m1`!
+            // Half-wave `W4A16` `w_output` (`vocab = 6656 -> gn128 = 52`, `n_embd = 512 -> max_sk = 2`):
+            // preserves Round-2 Split-K (`want_sk = 2`, so `lm_head_argmax_fused() == false`) and matches `step_m1`.
             let band_vocab = 6656u32;
             let band_gguf_p = tmp.path().join("glimmer_nvfp4_band52.gguf");
             let band_qsc_p = tmp.path().join("glimmer_nvfp4_band52.qsc");
@@ -2870,27 +2869,17 @@ fn glimmer_tree64_uint64_bitmask_fused_nvfp4_argmax_and_short_pf_parity() -> Res
             for (pos, &t) in blk16.iter().enumerate() {
                 seq16.push(eng_band.step_m1(t, pos)?);
                 assert!(
-                    eng_band.lm_head_argmax_fused(),
-                    "expected lm_head_argmax_fused() == true on Sm121a for step_m1 with vocab=6656 (gn128=52, max_sk=2)"
+                    !eng_band.lm_head_argmax_fused(),
+                    "expected lm_head_argmax_fused() == false (Split-K sk=2) on Sm121a for step_m1 with vocab=6656 (gn128=52, max_sk=2)"
                 );
             }
             eng_band.reset()?;
             let ver16 = eng_band.verify_block_check_n(&blk16)?;
             assert!(
-                eng_band.lm_head_argmax_fused(),
-                "expected lm_head_argmax_fused() == true on Sm121a for verify_block_check_n(16) with vocab=6656 (gn128=52)"
+                !eng_band.lm_head_argmax_fused(),
+                "expected lm_head_argmax_fused() == false (Split-K sk=2) on Sm121a for verify_block_check_n(16) with vocab=6656 (gn128=52)"
             );
-            assert_eq!(ver16, seq16, "band52 fused argmax verify_block_check_n(16) != sequential step_m1");
-
-            unsafe { std::env::set_var("LUNATIC_NO_FUSED_NVFP4_ARGMAX", "1") };
-            let _g_nf_band = EnvVarGuard("LUNATIC_NO_FUSED_NVFP4_ARGMAX");
-            let mut eng_band_unfused = GlimmerCuda::open_default(&g_band, &sc_band, 256, 128, true, None, 0, Some(0))?;
-            let ver16_unfused = eng_band_unfused.verify_block_check_n(&blk16)?;
-            assert!(
-                !eng_band_unfused.lm_head_argmax_fused(),
-                "expected lm_head_argmax_fused() == false when LUNATIC_NO_FUSED_NVFP4_ARGMAX=1"
-            );
-            assert_eq!(ver16, ver16_unfused, "band52 fused vs unfused argmax mismatch");
+            assert_eq!(ver16, seq16, "band52 Split-K verify_block_check_n(16) != sequential step_m1");
         }
     }
 

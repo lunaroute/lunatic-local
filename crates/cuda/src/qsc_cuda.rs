@@ -217,8 +217,8 @@ pub fn compute_prefill_split_k(gn: u32, gm: u32, max_sk: u32, sm_count: u32, mod
     }
 }
 
-/// On 48-SM integrated `Sm::Sm121a` (`GB10`), force `split_k = 1` across the `[sm_count, 3 * sm_count)`
-/// CTA band (`48..144`) to skip partial-plane writes and `qsc_splitk_reduce_f32`; sub-1-wave and
+/// For the opt-in `Sm::Sm121a` (`GB10`) `W4A4` `smallm64` path (`LUNATIC_W4A4_SMALLM64=1`), force
+/// `split_k = 1` across the `[sm_count, 3 * sm_count)` CTA band (`48..144`); sub-1-wave and
 /// `>= 3 * sm_count` grids keep `sk_raw`.
 pub fn sm121a_sk_band(sm_count: u32, ctas: u32, max_sk: u32, sk_raw: u32) -> u32 {
     let _ = max_sk;
@@ -1494,7 +1494,7 @@ impl QscLinear {
         let tiles = gn128.saturating_mul(gm);
         let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
         let sk_raw = kernels.sm_count.saturating_mul(2).div_ceil(tiles.max(1)).clamp(1, max_sk);
-        let base_sk = if kernels.sm_count >= 128 {
+        let want_sk = if kernels.sm_count >= 128 {
             sk_raw.max(2.min(max_sk))
         } else if sk_raw == 1
             && tiles > kernels.sm_count
@@ -1505,11 +1505,6 @@ impl QscLinear {
             2
         } else {
             sk_raw
-        };
-        let want_sk = if kernels.sm == Sm::Sm121a {
-            sm121a_sk_band(kernels.sm_count, gn128.max(1), max_sk, base_sk)
-        } else {
-            base_sk
         };
         if want_sk > 1 {
             return Ok(false);
@@ -1746,8 +1741,11 @@ impl QscLinear {
                             }
                             let gn32 = (self.rows as u32).div_ceil(32);
                             let gn64 = (self.rows as u32).div_ceil(64);
-                            let allow_smallm64 =
-                                is_sm121a && !crate::runner::env_flag("LUNATIC_NO_W4A4_SMALLM64");
+                            // Keep `smallm64` + its `[sm_count, 3 * sm_count)` `sk=1` band opt-in (`LUNATIC_W4A4_SMALLM64=1`)
+                            // so default `Sm::Sm121a` matches Round-2 `smallm` dispatch byte-for-byte.
+                            let allow_smallm64 = is_sm121a
+                                && crate::runner::env_flag("LUNATIC_W4A4_SMALLM64")
+                                && !crate::runner::env_flag("LUNATIC_NO_W4A4_SMALLM64");
                             // One `sk` per projection across all `m` so the Split-K reduction tree is identical at M=1 and M=64.
                             let ctas_for_sk = if allow_smallm64 { gn64 } else { gn32 };
                             let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
@@ -1762,7 +1760,7 @@ impl QscLinear {
                             } else {
                                 1u32
                             };
-                            let want_sk = if is_sm121a {
+                            let want_sk = if allow_smallm64 {
                                 sm121a_sk_band(kernels.sm_count, ctas_for_sk, max_sk, sk_raw)
                             } else {
                                 sk_raw
@@ -1870,7 +1868,7 @@ impl QscLinear {
                 let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
                 // Wave-aware Split-K across all `has_nvfp4_hw()` Blackwell SMs (`tiles * split_k ≈ 2 * sm_count`).
                 let sk_raw = kernels.sm_count.saturating_mul(2).div_ceil(tiles.max(1)).clamp(1, max_sk);
-                let base_sk = if kernels.sm_count >= 128 {
+                let want_sk = if kernels.sm_count >= 128 {
                     sk_raw.max(2.min(max_sk))
                 } else if sk_raw == 1
                     && tiles > kernels.sm_count
@@ -1881,11 +1879,6 @@ impl QscLinear {
                     2
                 } else {
                     sk_raw
-                };
-                let want_sk = if is_sm121a {
-                    sm121a_sk_band(kernels.sm_count, gn128.max(1), max_sk, base_sk)
-                } else {
-                    base_sk
                 };
                 let plane = m.saturating_mul(self.rows).saturating_mul(4);
                 let (sk, gemm_out) = if want_sk > 1 && plane > 0 {
