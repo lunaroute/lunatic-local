@@ -1107,6 +1107,11 @@ impl PleTable {
         pool.bg_in_flight = true;
     }
 
+    #[inline]
+    pub fn has_prefetch_in_flight(&self) -> bool {
+        self.pool.as_ref().is_some_and(|p| p.bg_in_flight)
+    }
+
     /// Gather and dequantize `rows` into `out` (`rows.len() * row_elems` f32s).
     pub fn gather_into(&mut self, rows: &[u32], out: &mut [f32]) -> Result<()> {
         debug_assert_eq!(out.len(), rows.len() * self.row_elems);
@@ -1289,7 +1294,65 @@ impl PleTable {
 
         let mut scratch = [0u8; 512];
         let re = self.row_elems;
-        if rows.len() >= 32 {
+        if rows.len() >= 256 {
+            let n_workers = 4usize.min(rows.len().div_ceil(128)).max(1);
+            let rows_per = rows.len().div_ceil(n_workers);
+            let tags_ref = &self.tags;
+            let vals_ref = &self.vals;
+            let file_ref = &self.file;
+            let data_off = self.data_offset;
+            let canon = self.canon;
+            let scale = self.scale;
+            let mask_even = self.cache_mask & !1usize;
+            let mut worker_err: Option<anyhow::Error> = None;
+            std::thread::scope(|sc| {
+                let mut handles = Vec::with_capacity(n_workers);
+                for (r_ch, out_ch) in rows.chunks(rows_per).zip(out.chunks_mut(rows_per * re)) {
+                    handles.push(sc.spawn(move || -> Result<()> {
+                        let mut loc_scratch = [0u8; 512];
+                        let mut loc_dedup: std::collections::HashMap<u32, usize> =
+                            std::collections::HashMap::with_capacity(r_ch.len() / 2);
+                        for (i, &r_u32) in r_ch.iter().enumerate() {
+                            if let Some(&first_i) = loc_dedup.get(&r_u32) {
+                                out_ch.copy_within(first_i * re..(first_i + 1) * re, i * re);
+                                continue;
+                            }
+                            loc_dedup.insert(r_u32, i);
+                            let r = r_u32 as u64;
+                            let s0 = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask_even;
+                            let s1 = s0 | 1;
+                            let dst = &mut out_ch[i * re..(i + 1) * re];
+                            if tags_ref[s0] == r {
+                                let off = s0 * rb;
+                                dequant_row(canon, &vals_ref[off..off + rb], dst);
+                            } else if tags_ref[s1] == r {
+                                let off = s1 * rb;
+                                dequant_row(canon, &vals_ref[off..off + rb], dst);
+                            } else {
+                                file_ref.read_exact_at(&mut loc_scratch[..rb], data_off + r * rb as u64)?;
+                                dequant_row(canon, &loc_scratch[..rb], dst);
+                            }
+                            if scale != 1.0 {
+                                for v in dst.iter_mut() {
+                                    *v *= scale;
+                                }
+                            }
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    if let Err(e) = h.join().expect("ple dequant worker panicked") {
+                        if worker_err.is_none() {
+                            worker_err = Some(e);
+                        }
+                    }
+                }
+            });
+            if let Some(e) = worker_err {
+                return Err(e);
+            }
+        } else if rows.len() >= 32 {
             // Per-chunk n-gram row deduplication: dequantize each unique row once and memcpy duplicates in L1!
             self.dedup_first.clear();
             self.dedup_first.reserve(rows.len() / 2);

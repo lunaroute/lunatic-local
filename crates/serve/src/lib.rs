@@ -3343,7 +3343,7 @@ impl Engine {
                             cached = prefix;
                             publish_cached_out(cached_out, cached);
                             let suffix = &ids[prefix..];
-                            let _ = q4.generate_stream_spec(
+                            let st = q4.generate_stream_spec(
                                 gpu,
                                 sc.as_ref(),
                                 suffix,
@@ -3354,6 +3354,12 @@ impl Engine {
                                 eff_views,
                                 &mut s,
                             )?;
+                            if std::env::var("LUNATIC_LOG_SPEC").is_ok() {
+                                eprintln!(
+                                    "lunatic: spec drafted={} accepted={} rounds={} prefill={:.3}s draft={:.3}s verify={:.3}s inject={:.3}s prefix={}",
+                                    st.drafted, st.accepted, st.rounds, st.prefill_secs, st.draft_secs, st.verify_secs, st.inject_secs, cached
+                                );
+                            }
                         }
                         #[cfg(target_os = "macos")]
                         ModelGraph::Glimmer(gl) => {

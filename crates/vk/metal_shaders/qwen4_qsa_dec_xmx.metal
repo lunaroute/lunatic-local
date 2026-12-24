@@ -32,10 +32,10 @@ struct Pc {
 
 constexpr constant uint HD  = 256u;
 constexpr constant uint HD2 = 128u;
-constexpr constant uint SD2 = 128u;
-constexpr constant uint SDH = 256u;
-constexpr constant uint SCH = 32u;
-constexpr constant uint SCF = 32u;
+constexpr constant uint SD2 = 130u;
+constexpr constant uint SDH = 260u;
+constexpr constant uint SCH = 36u;
+constexpr constant uint SCF = 34u;
 
 inline void load_kv256_sg32(device const uint* kv_u, uint kb, uint dst_h2, uint lane32, threadgroup half2* sh_kv) {
 #if SPEC_1 == 0u

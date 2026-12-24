@@ -146,6 +146,15 @@ int lmtl_submit_recorded_pair(
     char* err_out,
     size_t err_cap
 );
+int lmtl_submit_recorded_triple(
+    LmtlDevice* dev,
+    LmtlRecorded* rec_a,
+    LmtlRecorded* rec_b,
+    LmtlRecorded* rec_c,
+    double* out_secs,
+    char* err_out,
+    size_t err_cap
+);
 int lmtl_submit_recorded_pair_async(
     LmtlDevice* dev,
     LmtlRecorded* rec_a,

@@ -25,10 +25,10 @@ constexpr constant uint BR  = 32u;
 constexpr constant uint BC  = 32u;
 constexpr constant uint HD  = 256u;
 constexpr constant uint HD2 = 128u;
-constexpr constant uint SD2 = 128u;
-constexpr constant uint SDH = 256u;
-constexpr constant uint SCH = 32u;
-constexpr constant uint SCF = 32u;
+constexpr constant uint SD2 = 130u;
+constexpr constant uint SDH = 260u;
+constexpr constant uint SCH = 36u;
+constexpr constant uint SCF = 34u;
 constexpr constant uint UNION_STRIDE = 2049u;
 
 inline void load_kv256_sg32(device const uint* kv_u, uint kb, uint dst_h2, uint lane32, threadgroup half2* sh_kv) {
@@ -69,8 +69,7 @@ kernel void main0(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
-    // 30.63 KiB total threadgroup SRAM (< 32 KiB!)
-    threadgroup half2 sh_q[BR * SD2];
+    // 15.25 KiB total threadgroup SRAM (< 16 KiB -> unlocks 2 concurrent 256-thread WGs/core!)
     threadgroup half2 sh_kv16[16u * SD2];
     threadgroup float sh_s[BR * SCF];
     threadgroup half  sh_ph[BR * SCH];
@@ -79,9 +78,10 @@ kernel void main0(
     threadgroup float sh_alpha[BR];
     threadgroup uint  sh_kpos[BC];
     threadgroup uint  sh_kmask[BC];
+    threadgroup uint  sh_need_rescale;
 
-    threadgroup half* sh_qh  = reinterpret_cast<threadgroup half*>(sh_q);
-    threadgroup half* sh_kvh = reinterpret_cast<threadgroup half*>(sh_kv16);
+    threadgroup half*  sh_kvh  = reinterpret_cast<threadgroup half*>(sh_kv16);
+    threadgroup float* sh_s_hi = reinterpret_cast<threadgroup float*>(sh_ph);
 
     uint g = tgid.x;
     uint kvh = tgid.y;
@@ -110,21 +110,42 @@ kernel void main0(
     uint slot_stride = 2u * pc.n_kv * head_u32;
     uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
 
-    for (uint r = sg; r < BR; r += 8u) {
-        uint q_loc = r >> 3u;
-        uint h_loc = r & 7u;
-        uint dst = r * SD2;
-        if (q_loc < q_len && h_loc < gqa && (h0 + h_loc) < pc.n_head) {
-            uint base = ((q0 + q_loc) * pc.n_head + h0 + h_loc) * HD;
-            #pragma unroll
-            for (uint p = 0u; p < 4u; ++p) {
-                uint k2 = p * 32u + lane;
-                sh_q[dst + k2] = half2(float2(qb[base + k2 * 2u], qb[base + k2 * 2u + 1u]) * pc.scale);
+    uint sg_m = sg & 3u; // q_loc (0..3)
+    uint sg_d = sg >> 2u;
+    uint r0 = sg_m * 8u;
+    uint d0 = sg_d * 128u;
+
+    // Hold this simdgroup's 8x128 half-dim slice of Q in 16 `simdgroup_half8x8` registers (16 VGPRs),
+    // eliminating the 16.6 KiB `sh_q` array so 2 threadgroups run concurrently per GPU core!
+    simdgroup_half8x8 q_reg[16];
+    for (uint q_pass = 0u; q_pass < 2u; ++q_pass) {
+        uint r_off = q_pass * 16u;
+        for (uint r_loc = sg; r_loc < 16u; r_loc += 8u) {
+            uint r = r_off + r_loc;
+            uint q_loc = r >> 3u;
+            uint h_loc = r & 7u;
+            uint dst = r_loc * SD2;
+            if (q_loc < q_len && h_loc < gqa && (h0 + h_loc) < pc.n_head) {
+                uint base = ((q0 + q_loc) * pc.n_head + h0 + h_loc) * HD;
+                #pragma unroll
+                for (uint p = 0u; p < 4u; ++p) {
+                    uint k2 = p * 32u + lane;
+                    sh_kv16[dst + k2] = half2(float2(qb[base + k2 * 2u], qb[base + k2 * 2u + 1u]) * pc.scale);
+                }
+            } else {
+                #pragma unroll
+                for (uint p = 0u; p < 4u; ++p) { sh_kv16[dst + p * 32u + lane] = half2(0.0h); }
             }
-        } else {
-            #pragma unroll
-            for (uint p = 0u; p < 4u; ++p) { sh_q[dst + p * 32u + lane] = half2(0.0h); }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((sg_m >> 1u) == q_pass) {
+            uint loc_r0 = (sg_m & 1u) * 8u;
+            #pragma unroll
+            for (uint ks = 0u; ks < 16u; ++ks) {
+                simdgroup_load(q_reg[ks], sh_kvh + loc_r0 * SDH + d0 + ks * 8u, SDH, ulong2(0, 0), false);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid < BR) {
         sh_m[tid] = -3.4e38f;
@@ -132,11 +153,6 @@ kernel void main0(
         sh_alpha[tid] = 1.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint sg_m = sg & 3u; // q_loc (0..3)
-    uint sg_d = sg >> 2u;
-    uint r0 = sg_m * 8u;
-    uint d0 = sg_d * 128u;
 
     simdgroup_float8x8 o_reg[16];
     #pragma unroll
@@ -200,16 +216,31 @@ kernel void main0(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            uint col0 = c_off + sg_d * 8u;
-            simdgroup_float8x8 s_tile = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             #pragma unroll
-            for (uint ks = 0u; ks < 32u; ++ks) {
-                simdgroup_half8x8 ma, mb;
-                simdgroup_load(ma, sh_qh + r0 * SDH + ks * 8u, SDH, ulong2(0, 0), false);
-                simdgroup_load(mb, sh_kvh + (sg_d * 8u) * SDH + ks * 8u, SDH, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(s_tile, ma, mb, s_tile);
+            for (uint ks = 0u; ks < 16u; ++ks) {
+                simdgroup_half8x8 mb0, mb1;
+                simdgroup_load(mb0, sh_kvh + 0u * SDH + d0 + ks * 8u, SDH, ulong2(0, 0), true);
+                simdgroup_load(mb1, sh_kvh + 8u * SDH + d0 + ks * 8u, SDH, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s0, q_reg[ks], mb0, s0);
+                simdgroup_multiply_accumulate(s1, q_reg[ks], mb1, s1);
             }
-            simdgroup_store(s_tile, sh_s + r0 * SCF + col0, SCF, ulong2(0, 0), false);
+            if (sg_d == 0u) {
+                simdgroup_store(s0, sh_s + r0 * SCF + c_off + 0u, SCF, ulong2(0, 0), false);
+                simdgroup_store(s1, sh_s + r0 * SCF + c_off + 8u, SCF, ulong2(0, 0), false);
+            } else {
+                simdgroup_store(s0, sh_s_hi + r0 * 18u + 0u, 18u, ulong2(0, 0), false);
+                simdgroup_store(s1, sh_s_hi + r0 * 18u + 8u, 18u, ulong2(0, 0), false);
+            }
+            if (tid == 0u) { sh_need_rescale = 0u; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            {
+                uint r_add0 = tid >> 4u;
+                uint c_add  = tid & 15u;
+                sh_s[r_add0 * SCF + c_off + c_add]         += sh_s_hi[r_add0 * 18u + c_add];
+                sh_s[(r_add0 + 16u) * SCF + c_off + c_add] += sh_s_hi[(r_add0 + 16u) * 18u + c_add];
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
@@ -230,6 +261,7 @@ kernel void main0(
                 sh_ph[r * SCH + lane] = half(p);
                 if (lane == 0u) {
                     sh_alpha[r] = alpha;
+                    if (alpha != 1.0f) { sh_need_rescale = 1u; }
                     sh_l[r] = sh_l[r] * alpha + l_blk;
                     sh_m[r] = m_new;
                 }
@@ -240,19 +272,21 @@ kernel void main0(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tid < 256u) {
-            uint blk_m = tid >> 6u, sub64 = tid & 63u;
-            uint dr = sub64 >> 3u, dc = sub64 & 7u;
-            sh_s[tid] = (dr == dc) ? sh_alpha[blk_m * 8u + dr] : 0.0f;
+        if (sh_need_rescale != 0u) {
+            if (tid < 256u) {
+                uint blk_m = tid >> 6u, sub64 = tid & 63u;
+                uint dr = sub64 >> 3u, dc = sub64 & 7u;
+                sh_s[tid] = (dr == dc) ? sh_alpha[blk_m * 8u + dr] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            {
+                simdgroup_float8x8 dmat;
+                simdgroup_load(dmat, sh_s + sg_m * 64u, 8u, ulong2(0, 0), false);
+                #pragma unroll
+                for (uint j = 0u; j < 16u; ++j) { simdgroup_multiply(o_reg[j], dmat, o_reg[j]); }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
-            simdgroup_float8x8 dmat;
-            simdgroup_load(dmat, sh_s + sg_m * 64u, 8u, ulong2(0, 0), false);
-            #pragma unroll
-            for (uint j = 0u; j < 16u; ++j) { simdgroup_multiply(o_reg[j], dmat, o_reg[j]); }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint vh_sub = 0u; vh_sub < 2u; ++vh_sub) {
             uint c_off = vh_sub * 16u;

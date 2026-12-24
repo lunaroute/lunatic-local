@@ -155,6 +155,7 @@ pub const PF_OP_MTP_PREP_F16: u32 = 11;
 pub const PF_OP_HC_COMBINE_NORM_F16: u32 = 12;
 pub const PF_OP_IDX_Q_PREP_F16: u32 = 13;
 pub const PF_OP_RMS_NORM_F16: u32 = 14;
+pub const PF_OP_MOE_GATHER_X_F16: u32 = 15;
 
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_pf_op(
@@ -648,19 +649,26 @@ pub fn pipe_q4_moe_mm_ws_acc(
 ) -> Result<Pipe> {
     let use_w32 = gpu.coopmat.f16_m == 16;
     let wg = if cfg!(target_os = "macos") {
-        if bn == 64 {
+        if (bn == 32 || bn == 64) && !gpu.has_nax() && mode == 2 && !f16_acc && fmt != Q4_MOE_NVFP4 {
+            64u32
+        } else if bn == 64 {
             512u32
-        } else if bn == 16 {
+        } else if bn == 32 {
+            256u32
+        } else if bn == 16 || !gpu.has_nax() {
             128u32
         } else {
-            256u32
+            64u32
         }
     } else {
         256u32
     };
+    let bufs_8 = [codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales];
+    let bufs_9 = [codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales, params];
+    let bufs: &[&Buf] = if cfg!(target_os = "macos") { &bufs_9 } else { &bufs_8 };
     gpu.new_pipe_sg(
         if use_w32 { QWEN4_MOE_MM_WMMA_SPV } else { QWEN4_MOE_MM_SPV },
-        &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales],
+        bufs,
         12,
         wg,
         &[(0, mode), (1, fmt), (2, bn), (3, out_f16 as u32), (4, if use_w32 { 0 } else { f16_acc as u32 })],
@@ -690,12 +698,16 @@ pub fn pipe_q4_moe_mm_strided(
 ) -> Result<Pipe> {
     let use_w32 = gpu.coopmat.f16_m == 16;
     let wg = if cfg!(target_os = "macos") {
-        if bn == 64 {
+        if (bn == 32 || bn == 64) && !gpu.has_nax() && mode == 2 && !f16_acc && fmt != Q4_MOE_NVFP4 {
+            64u32
+        } else if bn == 64 {
             512u32
-        } else if bn == 16 {
+        } else if bn == 32 {
+            256u32
+        } else if bn == 16 || !gpu.has_nax() {
             128u32
         } else {
-            256u32
+            64u32
         }
     } else {
         256u32
@@ -714,13 +726,65 @@ pub fn pipe_q4_moe_mm_strided(
             spec.push((7, 1));
         }
     }
+    let bufs_8 = [codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales];
+    let bufs_9 = [codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales, params];
+    let bufs: &[&Buf] = if cfg!(target_os = "macos") { &bufs_9 } else { &bufs_8 };
     gpu.new_pipe_sg(
         if use_w32 { QWEN4_MOE_MM_WMMA_SPV } else { QWEN4_MOE_MM_SPV },
-        &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales],
+        bufs,
         12,
         wg,
         &spec,
         if use_w32 { 32 } else { 16 },
+    )
+}
+
+/// Fused Apple Silicon Metal `MODE = 4` Grouped MoE `Gate + Up + SwiGLU -> BF16` (`BM_OUT = BM / 2` per tensor,
+/// loading `x_f16` into `sh_b` once and handing off FP16 `gate` via `sh_a` SRAM with zero intermediate DRAM traffic).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_moe_gate_up_strided(
+    gpu: &Gpu,
+    fmt: u32,
+    bn: u32,
+    exp_c_bytes: u32,
+    exp_p_bytes: u32,
+    pinned_params: bool,
+    gate_codes: &Buf,
+    gate_params: &Buf,
+    up_codes: &Buf,
+    up_params: &Buf,
+    x_f16: &Buf,
+    sorted_slots: &Buf,
+    tile_table: &Buf,
+    out_bf16: &Buf,
+    exp_scales: &Buf,
+) -> Result<Pipe> {
+    let wg = if (bn == 32 || bn == 64) && !gpu.has_nax() && fmt != Q4_MOE_NVFP4 {
+        64u32
+    } else if bn == 64 {
+        512u32
+    } else if bn == 32 {
+        256u32
+    } else if bn == 16 || !gpu.has_nax() {
+        128u32
+    } else {
+        64u32
+    };
+    let mut spec = vec![(0, 4u32), (1, fmt), (2, bn), (3, 1u32), (4, 0u32)];
+    if exp_c_bytes != 0 {
+        spec.push((5, exp_c_bytes));
+        spec.push((6, exp_p_bytes));
+        if pinned_params {
+            spec.push((7, 1));
+        }
+    }
+    gpu.new_pipe_sg(
+        QWEN4_MOE_MM_SPV,
+        &[gate_codes, gate_params, x_f16, sorted_slots, tile_table, up_codes, out_bf16, exp_scales, up_params],
+        12,
+        wg,
+        &spec,
+        16,
     )
 }
 

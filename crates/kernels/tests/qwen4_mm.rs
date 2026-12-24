@@ -295,7 +295,7 @@ fn qwen4_coopmat_dense_gemm_parity_and_speed() {
             let btt = gpu.alloc((ttab.len() * 4) as u64).unwrap(); gpu.write_buf(&btt, bytemuck::cast_slice(&ttab)).unwrap();
             let brw = gpu.alloc((rw.len() * 4) as u64).unwrap(); gpu.write_buf(&brw, bytemuck::cast_slice(&rw)).unwrap();
             let bgate = gpu.alloc((n_tok * k_exp * n_ff * 2) as u64).unwrap();
-            let bmid = gpu.alloc((n_tok * k_exp * n_ff * 2) as u64).unwrap();
+            let bmid = gpu.alloc(((n_tok * k_exp + 64) * n_ff * 2) as u64).unwrap();
             let bout = gpu.alloc((n_tok * k_exp * n_embd * 4) as u64).unwrap();
 
             let p_g = pipe_q4_moe_mm(&gpu, 0, Q4_MOE_IQ4XS, bn, true, &bgc, &bgp, &bx, &bsl, &btt, &dummy, &bgate).unwrap();
@@ -386,7 +386,7 @@ fn qwen4_coopmat_dense_gemm_parity_and_speed() {
             let bx = gpu.alloc((n_tok * n_embd * 2) as u64).unwrap();
             let brw = gpu.alloc((n_tok * k_exp * 4) as u64).unwrap();
             let bgate = gpu.alloc((n_tok * k_exp * n_ff * 2) as u64).unwrap();
-            let bmid = gpu.alloc((n_tok * k_exp * n_ff * 2) as u64).unwrap();
+            let bmid = gpu.alloc(((n_tok * k_exp + 64) * n_ff * 2) as u64).unwrap();
             let bout = gpu.alloc((n_tok * k_exp * n_embd * 2) as u64).unwrap();
 
             let mut by_e: Vec<Vec<u32>> = vec![Vec::new(); n_exp];

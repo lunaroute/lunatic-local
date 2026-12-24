@@ -637,6 +637,7 @@ pub fn pipe_id_misc_m_tab_r(
     let mut spec = vec![(0, fmt), (1, m)];
     if cfg!(target_os = "macos") {
         let spec4 = match rows_per_sg {
+            8 => 3,
             4 => 2,
             2 => 1,
             _ => 0,

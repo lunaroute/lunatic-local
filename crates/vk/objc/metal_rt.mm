@@ -1782,13 +1782,61 @@ static int submit_recorded_pair_impl_locked(
         if (rc == 0 && out_secs) *out_secs = sa + sb;
         return rc;
     }
-    // `rec_a` (`ReplaySSM` state commit) and `rec_b` (`DFlash-2` tap commit) write strictly disjoint
-    // buffers (`barrier_before_span = false` lets both graphs overlap concurrently in one encoder!).
+    // Note: when tree verification is active, `rec_a` (`ReplaySSM` + `Q4_OP_TREE_COMPACT_KV`) compacts
+    // `i_taps_f16` rows in place before `rec_b` (`DFlash-2` tap commit) reads `i_taps_f16`, so enforce
+    // an intra-encoder barrier between `rec_a` and `rec_b`.
     StepSpan spans[2] = {
         {&rec_a->steps, &rec_a->buf_refs, rec_a->push_bytes.data(), rec_a->push_gpu_base, false},
-        {&rec_b->steps, &rec_b->buf_refs, rec_b->push_bytes.data(), rec_b->push_gpu_base, false},
+        {&rec_b->steps, &rec_b->buf_refs, rec_b->push_bytes.data(), rec_b->push_gpu_base, true},
     };
     return execute_step_spans_locked(dev, spans, 2, out_secs, err_out, err_cap, nullptr, out_async_ticket);
+}
+
+extern "C" int lmtl_submit_recorded_triple(
+    LmtlDevice* dev,
+    LmtlRecorded* rec_a,
+    LmtlRecorded* rec_b,
+    LmtlRecorded* rec_c,
+    double* out_secs,
+    char* err_out,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
+        std::lock_guard<std::mutex> lk(dev->mu);
+        LmtlRecorded* recs[3] = {rec_a, rec_b, rec_c};
+        LmtlRecorded* active[3];
+        uint32_t n = 0;
+        bool any_icb = false;
+        for (uint32_t i = 0; i < 3; ++i) {
+            if (recs[i]) {
+                active[n++] = recs[i];
+                if (recs[i]->icb && recs[i]->n_icb_cmds > 0) any_icb = true;
+            }
+        }
+        if (n == 0) {
+            if (out_secs) *out_secs = 0.0;
+            return 0;
+        }
+        if (n == 1) {
+            return submit_recorded_impl_locked(dev, active[0], out_secs, nullptr, err_out, err_cap);
+        }
+        if (any_icb) {
+            double tot = 0.0;
+            for (uint32_t i = 0; i < n; ++i) {
+                double s = 0.0;
+                if (submit_recorded_impl_locked(dev, active[i], &s, nullptr, err_out, err_cap) != 0) return -1;
+                tot += s;
+            }
+            if (out_secs) *out_secs = tot;
+            return 0;
+        }
+        StepSpan spans[3];
+        for (uint32_t i = 0; i < n; ++i) {
+            spans[i] = {&active[i]->steps, &active[i]->buf_refs, active[i]->push_bytes.data(), active[i]->push_gpu_base, i > 0};
+        }
+        return execute_step_spans_locked(dev, spans, n, out_secs, err_out, err_cap, nullptr, nullptr);
+    }
 }
 
 extern "C" int lmtl_submit_recorded_pair(

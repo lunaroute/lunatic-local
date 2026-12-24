@@ -7,9 +7,14 @@
 // Plus X_F16={0=F32, 1=F16, 2=Q8_0+sa}, OUT_MODE={0=F32, 1=F16, 2=Fused HC_UP_MIX, 3=Fused per-WG Greedy Argmax}, split_k, and F16_ACC={0,1}.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-#if defined(LUNATIC_HAS_NAX) && LUNATIC_HAS_NAX && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+#if (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define HAS_MPP_MATMUL 1
+#else
+#define HAS_MPP_MATMUL 0
+#endif
+#if defined(LUNATIC_HAS_NAX) && LUNATIC_HAS_NAX && HAS_MPP_MATMUL
 #define USE_M5_NAX 1
 #else
 #define USE_M5_NAX 0
@@ -57,11 +62,13 @@ struct Pc {
     uint hc;
 };
 
+#define USE_DIRECT_MPP (HAS_MPP_MATMUL && !USE_M5_NAX && SPEC_1 == 1u && (SPEC_2 == 0u || SPEC_2 == 1u) && (SPEC_3 == 64u && SPEC_4 == 64u && SPEC_5 == 128u))
+
 constexpr constant uint BK       = ((BM == 16u && BN == 16u && WG_SIZE == 128u) || ((BM == 32u || BM == 64u) && BN <= 16u && (WG_SIZE == 128u || WG_SIZE == 64u))) ? 64u : 32u;
-// Pad `BK = 32` tiles with `BM + BN <= 192` (`64x64`, `64x128`, `128x64`, `32x*`) from 32 -> 36 halfs
-// to eliminate 4-way Apple GPU SLM bank conflicts while keeping 3 WGs/core (`64x64`: 9 KiB) and
-// 2 WGs/core (`64x128`/`128x64`: 13.5 KiB) inside the 32 KiB per-core threadgroup budget.
-constexpr constant uint STRIDE_H = (BK == 64u && BM <= 32u) ? 66u : ((BK == 32u && (BM + BN) <= 192u) ? 36u : BK);
+// Pad `BK = 32` tiles with `BM + BN <= 192` or `USE_DIRECT_MPP` from 32 -> 36 halfs
+// to eliminate 4-way Apple GPU SLM bank conflicts while keeping 3 WGs/core (`64x64`/`64x128`: 9 KiB)
+// inside the 32 KiB per-core threadgroup budget.
+constexpr constant uint STRIDE_H = (BK == 64u && BM <= 32u) ? 66u : ((BK == 32u) ? 36u : BK);
 constexpr constant uint STRIDE2  = STRIDE_H >> 1u;
 
 // Native 32-lane Apple simdgroup tiling:
@@ -559,7 +566,29 @@ inline void load_w_tile(
                 sh_a[dst1 + 2u] = half2(0.0h); sh_a[dst1 + 3u] = half2(0.0h);
                 continue;
             }
-#if SPEC_0 == 1u
+#if SPEC_0 == 0u
+            if (k0 + 32u < K) {
+                uint n_blk32 = K >> 5u;
+                uint b32 = row * n_blk32 + (k0 >> 5u);
+                half2 d01 = ((b32 & 1u) == 0u)
+                    ? as_type<half2>(params[b32 >> 1u])
+                    : half2(half(h16_idx(params, b32)), half(h16_idx(params, b32 + 1u)));
+                uint cbase = b32 * 8u + sub * 2u;
+                uint2 qw0 = *reinterpret_cast<device const uint2*>(codes + cbase);
+                uint2 qw1 = *reinterpret_cast<device const uint2*>(codes + cbase + 8u);
+                char4 a0 = as_type<char4>(qw0.x), a1 = as_type<char4>(qw0.y);
+                char4 b0 = as_type<char4>(qw1.x), b1 = as_type<char4>(qw1.y);
+                sh_a[dst0 + 0u] = half2(half(a0.x), half(a0.y)) * d01.x;
+                sh_a[dst0 + 1u] = half2(half(a0.z), half(a0.w)) * d01.x;
+                sh_a[dst0 + 2u] = half2(half(a1.x), half(a1.y)) * d01.x;
+                sh_a[dst0 + 3u] = half2(half(a1.z), half(a1.w)) * d01.x;
+                sh_a[dst1 + 0u] = half2(half(b0.x), half(b0.y)) * d01.y;
+                sh_a[dst1 + 1u] = half2(half(b0.z), half(b0.w)) * d01.y;
+                sh_a[dst1 + 2u] = half2(half(b1.x), half(b1.y)) * d01.y;
+                sh_a[dst1 + 3u] = half2(half(b1.z), half(b1.w)) * d01.y;
+                continue;
+            }
+#elif SPEC_0 == 1u
             if (k0 + 32u < K) {
                 uint n_blk256 = K >> 8u;
                 uint b256 = k0 >> 8u;
@@ -961,8 +990,9 @@ kernel void main0(
     // Ensure `sh_a` holds at least `N_SG * 64` floats (`N_SG * 64` half2s = 8 KiB @ WG=1024)
     // so `sg_stg = reinterpret_cast<threadgroup float*>(sh_a) + sg * 64u` never overflows on `(BM=64, BN=256, WG=1024)`!
     constexpr uint SH_A_H2 = (BM * STRIDE2 >= N_SG * 64u) ? (BM * STRIDE2) : (N_SG * 64u);
+    constexpr uint SH_B_H2_MM = (USE_DIRECT_MPP != 0) ? (BM * STRIDE2) : (BN * STRIDE2);
     threadgroup half2 sh_a[SH_A_H2];
-    threadgroup half2 sh_b[BN * STRIDE2];
+    threadgroup half2 sh_b[SH_B_H2_MM];
     threadgroup half* sh_ah = reinterpret_cast<threadgroup half*>(sh_a);
     threadgroup half* sh_bh = reinterpret_cast<threadgroup half*>(sh_b);
 
@@ -1240,7 +1270,174 @@ kernel void main0(
     }
     return;
 #endif
-#elif 0
+#elif USE_DIRECT_MPP
+    if (n_base < pc.N && k_start < k_end) {
+        bool sg_tok_active = (n_base + n_off < pc.N);
+        device half* x_h_base = reinterpret_cast<device half*>(const_cast<device void*>(x_raw)) + ulong(sg_tok_active ? (n_base + n_off) : n_base) * ulong(pc.K);
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            int(SUB_M), int(SUB_N), int(BK), false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+        );
+        mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+        auto tA_proto = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+            sh_ah, dextents<int32_t, 2>(int(BK), int(SUB_M)), array<int32_t, 2>{1, int(STRIDE_H)}
+        );
+        auto tB_proto = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            x_h_base, dextents<int32_t, 2>(int(BK), int(SUB_N)), array<int32_t, 2>{1, int(pc.K)}
+        );
+        auto cT = op.get_destination_cooperative_tensor<decltype(tA_proto), decltype(tB_proto), float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) { cT[i] = 0.0f; }
+        }
+
+        load_w_tile(tid, lane, r_base, k_start, pc.M, pc.K, codes, params, aux_in_f, sh_a);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        constexpr uint W_ITERS = (WG_SIZE >= BM * 4u) ? 1u : 2u;
+        constexpr uint R_STEP  = WG_SIZE >> 2u;
+        bool w_loader = (tid < BM * 4u);
+        uint sub4   = tid & 3u;
+        uint r_loc0 = tid >> 2u;
+        uint row0   = r_base + r_loc0;
+        uint row1   = row0 + R_STEP;
+        uint n_blk256 = pc.K >> 8u;
+
+        for (uint k0 = k_start, step = 0u; k0 < k_end; k0 += 32u, ++step) {
+            uint k_next = k0 + 32u;
+            bool has_next = (k_next < k_end);
+            threadgroup half*  cur_ah = ((step & 1u) == 0u) ? sh_ah : sh_bh;
+            threadgroup half2* nxt_a2 = ((step & 1u) == 0u) ? sh_b  : sh_a;
+
+            #if SPEC_0 == 0u
+            half d0_pf = 0.0h, d1_pf = 0.0h;
+            uint2 qw0_pf = uint2(0u), qw1_pf = uint2(0u);
+            if (has_next && w_loader && k_next < pc.K) {
+                uint nb32 = pc.K >> 5u, kb = k_next >> 5u;
+                if (row0 < pc.M) { uint b = row0 * nb32 + kb; d0_pf = half(h16_idx(params, b)); qw0_pf = *reinterpret_cast<device const uint2*>(codes + b * 8u + sub4 * 2u); }
+                if (W_ITERS == 2u && row1 < pc.M) { uint b = row1 * nb32 + kb; d1_pf = half(h16_idx(params, b)); qw1_pf = *reinterpret_cast<device const uint2*>(codes + b * 8u + sub4 * 2u); }
+            }
+            #elif SPEC_0 == 2u
+            uint4 pv0_pf = uint4(0u), pv1_pf = uint4(0u);
+            uint2 qw0_pf = uint2(0u), hw0_pf = uint2(0u), qw1_pf = uint2(0u), hw1_pf = uint2(0u);
+            if (has_next && w_loader && k_next < pc.K) {
+                uint b256 = k_next >> 8u, ib = (k_next >> 5u) & 7u;
+                if (row0 < pc.M) {
+                    uint bi = row0 * n_blk256 + b256, cu = bi * 40u;
+                    pv0_pf = *reinterpret_cast<device const uint4*>(params + bi * 4u);
+                    qw0_pf = *reinterpret_cast<device const uint2*>(codes + cu + 8u + (ib >> 1u) * 8u + sub4 * 2u);
+                    hw0_pf = *reinterpret_cast<device const uint2*>(codes + cu + sub4 * 2u);
+                }
+                if (W_ITERS == 2u && row1 < pc.M) {
+                    uint bi = row1 * n_blk256 + b256, cu = bi * 40u;
+                    pv1_pf = *reinterpret_cast<device const uint4*>(params + bi * 4u);
+                    qw1_pf = *reinterpret_cast<device const uint2*>(codes + cu + 8u + (ib >> 1u) * 8u + sub4 * 2u);
+                    hw1_pf = *reinterpret_cast<device const uint2*>(codes + cu + sub4 * 2u);
+                }
+            }
+            #elif SPEC_0 == 4u
+            uint4 u4_0_pf = uint4(0u), u4_1_pf = uint4(0u);
+            if (has_next && w_loader && k_next < pc.K) {
+                if (row0 < pc.M) u4_0_pf = *reinterpret_cast<device const uint4*>(codes + ((row0 * pc.K + k_next) >> 1u) + sub4 * 4u);
+                if (W_ITERS == 2u && row1 < pc.M) u4_1_pf = *reinterpret_cast<device const uint4*>(codes + ((row1 * pc.K + k_next) >> 1u) + sub4 * 4u);
+            }
+            #endif
+
+            if (sg_tok_active) {
+                int valid_n = int(min(uint(SUB_N), pc.N - (n_base + n_off)));
+                auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+                    cur_ah + m_off * STRIDE_H, dextents<int32_t, 2>(int(BK), int(SUB_M)), array<int32_t, 2>{1, int(STRIDE_H)}
+                );
+                auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                    x_h_base + k0, dextents<int32_t, 2>(int(BK), valid_n), array<int32_t, 2>{1, int(pc.K)}
+                );
+                op.run(tA, tB, cT);
+            }
+
+            if (has_next) {
+                #if SPEC_0 == 0u || SPEC_0 == 2u || SPEC_0 == 4u
+                if (w_loader) {
+                #pragma unroll
+                for (uint it = 0u; it < W_ITERS; ++it) {
+                    uint rl  = r_loc0 + it * R_STEP;
+                    uint rm  = (it == 0u) ? row0 : row1;
+                    uint dst = rl * STRIDE2 + sub4 * 4u;
+                    if (rm >= pc.M || k_next >= pc.K) {
+                        nxt_a2[dst + 0u] = half2(0.0h); nxt_a2[dst + 1u] = half2(0.0h);
+                        nxt_a2[dst + 2u] = half2(0.0h); nxt_a2[dst + 3u] = half2(0.0h);
+                    } else {
+                        #if SPEC_0 == 0u
+                        uint2 qwp = (it == 0u) ? qw0_pf : qw1_pf;
+                        half  dp  = (it == 0u) ? d0_pf  : d1_pf;
+                        char4 a0 = as_type<char4>(qwp.x), a1 = as_type<char4>(qwp.y);
+                        nxt_a2[dst + 0u] = half2(half(a0.x), half(a0.y)) * dp;
+                        nxt_a2[dst + 1u] = half2(half(a0.z), half(a0.w)) * dp;
+                        nxt_a2[dst + 2u] = half2(half(a1.x), half(a1.y)) * dp;
+                        nxt_a2[dst + 3u] = half2(half(a1.z), half(a1.w)) * dp;
+                        #elif SPEC_0 == 2u
+                        uint ib = (k_next >> 5u) & 7u;
+                        uint4 pvp = (it == 0u) ? pv0_pf : pv1_pf;
+                        uint2 qwp = (it == 0u) ? qw0_pf : qw1_pf;
+                        uint2 hwp = (it == 0u) ? hw0_pf : hw1_pf;
+                        half2 d_dm = as_type<half2>(pvp.x);
+                        uint sc, mn;
+                        if (ib < 4u) {
+                            uint s8 = ib * 8u;
+                            sc = (pvp.y >> s8) & 63u; mn = (pvp.z >> s8) & 63u;
+                        } else {
+                            uint s8 = (ib - 4u) * 8u;
+                            uint pw = (pvp.w >> s8) & 0xFFu;
+                            sc = (pw & 0xFu) | (((pvp.y >> (s8 + 6u)) & 3u) << 4u);
+                            mn = (pw >> 4u)  | (((pvp.z >> (s8 + 6u)) & 3u) << 4u);
+                        }
+                        uint2 qn = ((qwp >> ((ib & 1u) * 4u)) & 0x0F0F0F0Fu) | (((hwp >> ib) & 0x01010101u) << 4u);
+                        half2 dsh = half2(half(float(d_dm.x) * float(sc))), mdm = half2(half(-float(d_dm.y) * float(mn)));
+                        uchar4 a0 = as_type<uchar4>(qn.x), a1 = as_type<uchar4>(qn.y);
+                        nxt_a2[dst + 0u] = fma(half2(half(a0.x), half(a0.y)), dsh, mdm);
+                        nxt_a2[dst + 1u] = fma(half2(half(a0.z), half(a0.w)), dsh, mdm);
+                        nxt_a2[dst + 2u] = fma(half2(half(a1.x), half(a1.y)), dsh, mdm);
+                        nxt_a2[dst + 3u] = fma(half2(half(a1.z), half(a1.w)), dsh, mdm);
+                        #elif SPEC_0 == 4u
+                        uint4 u4p = (it == 0u) ? u4_0_pf : u4_1_pf;
+                        nxt_a2[dst + 0u] = half2(as_type<float>((u4p.x & 0xFFFFu) << 16u), as_type<float>(u4p.x & 0xFFFF0000u));
+                        nxt_a2[dst + 1u] = half2(as_type<float>((u4p.y & 0xFFFFu) << 16u), as_type<float>(u4p.y & 0xFFFF0000u));
+                        nxt_a2[dst + 2u] = half2(as_type<float>((u4p.z & 0xFFFFu) << 16u), as_type<float>(u4p.z & 0xFFFF0000u));
+                        nxt_a2[dst + 3u] = half2(as_type<float>((u4p.w & 0xFFFFu) << 16u), as_type<float>(u4p.w & 0xFFFF0000u));
+                        #endif
+                    }
+                }
+                }
+                #else
+                load_w_tile(tid, lane, r_base, k_next, pc.M, pc.K, codes, params, aux_in_f, nxt_a2);
+                #endif
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        if (sg_tok_active) {
+            float ws_mpp = (FMT == 7u) ? aux_in_f[0] : 1.0f;
+            uint sk_off_mpp = sk_id * pc.N * pc.M;
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto coords = cT.get_multidimensional_index(i);
+                    uint row = r_base + m_off + uint(coords[1]);
+                    uint tok = n_base + n_off + uint(coords[0]);
+                    if (row < pc.M && tok < pc.N) {
+                        float val = cT[i] * ws_mpp;
+                        #if SPEC_2 == 1u
+                        reinterpret_cast<device half*>(y_raw)[sk_off_mpp + tok * pc.M + row] = half(val);
+                        #else
+                        yf[sk_off_mpp + tok * pc.M + row] = val;
+                        #endif
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
+#if 0
     // Note: on Apple M4 (`Apple9`), `simdgroup_float8x8` is 2x faster than `simdgroup_half8x8`!
     simdgroup_half8x8 acc16[RM8][CN8];
     #pragma unroll
@@ -1331,7 +1528,7 @@ kernel void main0(
         }
     }
 
-#if SPEC_3 == 32u && (SPEC_4 == 16u || SPEC_4 == 8u) && SPEC_5 == 128u && (SPEC_1 == 1u || SPEC_1 == 2u) && (SPEC_0 == 1u || SPEC_0 == 2u || SPEC_0 == 3u || SPEC_0 == 8u)
+#if SPEC_3 == 32u && (SPEC_4 == 16u || SPEC_4 == 8u) && SPEC_5 == 128u && (SPEC_1 == 1u || SPEC_1 == 2u) && (SPEC_0 == 0u || SPEC_0 == 1u || SPEC_0 == 2u || SPEC_0 == 3u || SPEC_0 == 4u || SPEC_0 == 6u || SPEC_0 == 8u)
     // Low-VGPR (`acc` is only 2 tiles = 4 VGPRs -> stays well under 48-VGPR ceiling for 4 WGs/core!)
     // software-pipelined register prefetch for `BK = 64` (`BM = 32, BN = 8/16`): overlaps global DRAM loads of `k_next` with 8 K-steps of `simdgroup_multiply_accumulate`!
     if (k_start < k_end) {
@@ -1366,7 +1563,20 @@ kernel void main0(
                 x_pf = *reinterpret_cast<device const uint4*>(xu + ((tok * pc.K + k_next + sub8 * 8u) >> 1u));
                 #endif
             }
-            #if SPEC_0 == 1u
+            #if SPEC_0 == 0u
+            half2 d01_pf = half2(0.0h);
+            uint2 qw0_pf = uint2(0u), qw1_pf = uint2(0u);
+            if (has_next && row < pc.M && (k_next + 32u) < pc.K) {
+                uint n_blk32 = pc.K >> 5u;
+                uint b32 = row * n_blk32 + (k_next >> 5u);
+                d01_pf = ((b32 & 1u) == 0u)
+                    ? as_type<half2>(params[b32 >> 1u])
+                    : half2(half(h16_idx(params, b32)), half(h16_idx(params, b32 + 1u)));
+                uint cbase = b32 * 8u + sub4 * 2u;
+                qw0_pf = *reinterpret_cast<device const uint2*>(codes + cbase);
+                qw1_pf = *reinterpret_cast<device const uint2*>(codes + cbase + 8u);
+            }
+            #elif SPEC_0 == 1u
             uint4 pv_pf = uint4(0u);
             uint2 qw_pf = uint2(0u);
             if (has_next && row < pc.M && (k_next + 32u) < pc.K) {
@@ -1417,6 +1627,13 @@ kernel void main0(
                 qlb_pf = *reinterpret_cast<device const uint2*>(codes + qlo0 + 8u);
                 qho_pf = *reinterpret_cast<device const uint2*>(codes + qho);
             }
+            #elif SPEC_0 == 4u || SPEC_0 == 6u
+            uint4 u4_0_pf = uint4(0u), u4_1_pf = uint4(0u);
+            if (has_next && row < pc.M && (k_next + 32u) < pc.K) {
+                uint off = ((row * pc.K + k_next) >> 1u) + sub4 * 4u;
+                u4_0_pf = *reinterpret_cast<device const uint4*>(codes + off);
+                u4_1_pf = *reinterpret_cast<device const uint4*>(codes + off + 16u);
+            }
             #endif
 
             // Run 8 K-steps of hardware `simdgroup_multiply_accumulate` while `k_next` DRAM loads are in flight!
@@ -1457,7 +1674,18 @@ kernel void main0(
                 if (row >= pc.M || (k_next + 32u) >= pc.K) {
                     load_w_tile(tid, lane, r_base, k_next, pc.M, pc.K, codes, params, aux_in_f, sh_a);
                 } else {
-                    #if SPEC_0 == 1u
+                    #if SPEC_0 == 0u
+                    char4 a0 = as_type<char4>(qw0_pf.x), a1 = as_type<char4>(qw0_pf.y);
+                    char4 b0 = as_type<char4>(qw1_pf.x), b1 = as_type<char4>(qw1_pf.y);
+                    sh_a[dst0 + 0u] = half2(half(a0.x), half(a0.y)) * d01_pf.x;
+                    sh_a[dst0 + 1u] = half2(half(a0.z), half(a0.w)) * d01_pf.x;
+                    sh_a[dst0 + 2u] = half2(half(a1.x), half(a1.y)) * d01_pf.x;
+                    sh_a[dst0 + 3u] = half2(half(a1.z), half(a1.w)) * d01_pf.x;
+                    sh_a[dst1 + 0u] = half2(half(b0.x), half(b0.y)) * d01_pf.y;
+                    sh_a[dst1 + 1u] = half2(half(b0.z), half(b0.w)) * d01_pf.y;
+                    sh_a[dst1 + 2u] = half2(half(b1.x), half(b1.y)) * d01_pf.y;
+                    sh_a[dst1 + 3u] = half2(half(b1.z), half(b1.w)) * d01_pf.y;
+                    #elif SPEC_0 == 1u
                     uint pair = (k_next >> 6u) & 3u;
                     uint ib0 = pair * 2u, ib1 = ib0 + 1u;
                     half2 d_dm = as_type<half2>(pv_pf.x);
@@ -1557,6 +1785,20 @@ kernel void main0(
                     sh_a[dst1 + 1u] = half2(float2(float(int(b0.z) - 32), float(int(b0.w) - 32)) * ds1_pf);
                     sh_a[dst1 + 2u] = half2(float2(float(int(b1.x) - 32), float(int(b1.y) - 32)) * ds1_pf);
                     sh_a[dst1 + 3u] = half2(float2(float(int(b1.z) - 32), float(int(b1.w) - 32)) * ds1_pf);
+                    #elif SPEC_0 == 4u
+                    sh_a[dst0 + 0u] = half2(as_type<float>((u4_0_pf.x & 0xFFFFu) << 16u), as_type<float>(u4_0_pf.x & 0xFFFF0000u));
+                    sh_a[dst0 + 1u] = half2(as_type<float>((u4_0_pf.y & 0xFFFFu) << 16u), as_type<float>(u4_0_pf.y & 0xFFFF0000u));
+                    sh_a[dst0 + 2u] = half2(as_type<float>((u4_0_pf.z & 0xFFFFu) << 16u), as_type<float>(u4_0_pf.z & 0xFFFF0000u));
+                    sh_a[dst0 + 3u] = half2(as_type<float>((u4_0_pf.w & 0xFFFFu) << 16u), as_type<float>(u4_0_pf.w & 0xFFFF0000u));
+                    sh_a[dst1 + 0u] = half2(as_type<float>((u4_1_pf.x & 0xFFFFu) << 16u), as_type<float>(u4_1_pf.x & 0xFFFF0000u));
+                    sh_a[dst1 + 1u] = half2(as_type<float>((u4_1_pf.y & 0xFFFFu) << 16u), as_type<float>(u4_1_pf.y & 0xFFFF0000u));
+                    sh_a[dst1 + 2u] = half2(as_type<float>((u4_1_pf.z & 0xFFFFu) << 16u), as_type<float>(u4_1_pf.z & 0xFFFF0000u));
+                    sh_a[dst1 + 3u] = half2(as_type<float>((u4_1_pf.w & 0xFFFFu) << 16u), as_type<float>(u4_1_pf.w & 0xFFFF0000u));
+                    #elif SPEC_0 == 6u
+                    sh_a[dst0 + 0u] = as_type<half2>(u4_0_pf.x); sh_a[dst0 + 1u] = as_type<half2>(u4_0_pf.y);
+                    sh_a[dst0 + 2u] = as_type<half2>(u4_0_pf.z); sh_a[dst0 + 3u] = as_type<half2>(u4_0_pf.w);
+                    sh_a[dst1 + 0u] = as_type<half2>(u4_1_pf.x); sh_a[dst1 + 1u] = as_type<half2>(u4_1_pf.y);
+                    sh_a[dst1 + 2u] = as_type<half2>(u4_1_pf.z); sh_a[dst1 + 3u] = as_type<half2>(u4_1_pf.w);
                     #endif
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);

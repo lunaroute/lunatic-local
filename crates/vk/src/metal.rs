@@ -176,6 +176,15 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_cap: usize,
     ) -> i32;
+    fn lmtl_submit_recorded_triple(
+        dev: *mut LmtlDevice,
+        rec_a: *mut LmtlRecorded,
+        rec_b: *mut LmtlRecorded,
+        rec_c: *mut LmtlRecorded,
+        out_secs: *mut f64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
     fn lmtl_submit_recorded_pair_async(
         dev: *mut LmtlDevice,
         rec_a: *mut LmtlRecorded,
@@ -1252,6 +1261,28 @@ impl Gpu {
 
     /// Encode two disjoint pre-recorded command graphs into a single Metal command buffer / encoder
     /// and wait for completion (eliminating inter-graph command-buffer split and wait overhead).
+    /// Encode up to three pre-recorded command graphs (e.g. `[ReplaySSM, df2_commit, df2_propose]`)
+    /// into a single Metal command buffer / encoder with intra-encoder barriers and wait once.
+    pub fn submit_recorded_triple(
+        &self,
+        rec_a: Option<&RecordedCmd>,
+        rec_b: Option<&RecordedCmd>,
+        rec_c: &RecordedCmd,
+    ) -> Result<f64> {
+        self.ensure_imports_resident("Metal")?;
+        let mut secs = 0.0f64;
+        let mut err = [0 as c_char; 1024];
+        let pa = rec_a.map_or(std::ptr::null_mut(), |r| r.raw);
+        let pb = rec_b.map_or(std::ptr::null_mut(), |r| r.raw);
+        let rc = unsafe {
+            lmtl_submit_recorded_triple(self.dev.raw, pa, pb, rec_c.raw, &mut secs, err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 {
+            bail!("Metal submit_recorded_triple failed: {}", err_from_buf(&err));
+        }
+        Ok(secs)
+    }
+
     pub fn submit_recorded_pair(&self, rec_a: &RecordedCmd, rec_b: &RecordedCmd) -> Result<f64> {
         self.ensure_imports_resident("Metal")?;
         let mut secs = 0.0f64;

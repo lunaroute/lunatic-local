@@ -31,6 +31,7 @@ constexpr constant uint PF_OP_MTP_PREP_F16       = 11u;
 constexpr constant uint PF_OP_HC_COMBINE_NORM_F16 = 12u;
 constexpr constant uint PF_OP_IDX_Q_PREP_F16     = 13u;
 constexpr constant uint PF_OP_RMS_NORM_F16       = 14u;
+constexpr constant uint PF_OP_MOE_GATHER_X_F16   = 15u;
 
 struct Pc {
     uint op;
@@ -512,7 +513,13 @@ kernel void main0(
             uint e_off = base_ec + w_ec;
             uint t_off = base_nt + w_nt;
             if (t == 255u) {
-                b3u[0] = base_nt + sm_warp_nt[7];
+                uint nt_tot = base_nt + sm_warp_nt[7];
+                b3u[0] = nt_tot;
+                if (pc.a4 != 0u) {
+                    uint ny = max(nt_tot, 1u);
+                    b4u[0] = pc.a4 & 0xFFFFu; b4u[1] = ny; b4u[2] = 1u;
+                    b4u[4] = pc.a4 >> 16u;    b4u[5] = ny; b4u[6] = 1u;
+                }
             }
             if (t < ne) {
                 uint rem = e_cnt, pos = e_off, ti = t_off;
@@ -877,6 +884,25 @@ kernel void main0(
                 b4f[base + i1] = y1;
             }
         }
+        return;
+    }
+#endif
+
+#if SPEC_0 == 15u || SPEC_0 == 255u
+    // 15: Gather routed token FP16 activations `[N, K]` into expert-sorted contiguous `[total_slots + 32, K]` FP16
+    // (16-byte `uint4` bursts; zeroes trailing 32 padding rows so 32-row device tensor slices never read OOB).
+    // Dispatch: ((K / 8 + 255) / 256, total_slots + 32, 1), WG=256.
+    // b0u=x_f16, b1u=sorted_slots, b2u=out_grouped_f16. Push: a0=total_slots, a1=k_exp, a2=K/8 (uint4s per row).
+    if (op == PF_OP_MOE_GATHER_X_F16) {
+        uint c4   = wg_id.x * 256u + t;
+        uint sidx = wg_id.y;
+        if (c4 >= pc.a2) return;
+        uint4 v = uint4(0u);
+        if (sidx < pc.a0) {
+            uint tok = b1u[sidx] / pc.a1;
+            v = reinterpret_cast<device const uint4*>(b0u)[tok * pc.a2 + c4];
+        }
+        reinterpret_cast<device uint4*>(b2u)[sidx * pc.a2 + c4] = v;
         return;
     }
 #endif
