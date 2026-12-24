@@ -831,7 +831,7 @@ pub fn parse_tool_call_markup(raw: &str) -> Option<(String, Map<String, Value>)>
 /// parameters, injecting keys the model never emitted. The encoder emits every block as
 /// `<parameter=K>\nVALUE\n</parameter>\n`, so the real close is the first candidate followed by
 /// a newline and then either the next `<parameter=` header or the end of the body.
-fn parameter_close(val: &str) -> Option<usize> {
+pub(crate) fn parameter_close(val: &str) -> Option<usize> {
     const CLOSE: &str = "</parameter>";
     let mut from = 0usize;
     while let Some(rel) = val[from..].find(CLOSE) {

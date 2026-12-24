@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use tokenizer::Tokenizer;
 
 pub mod decisions;
+pub mod dory2_chat;
 pub mod http;
 pub mod inkling_chat;
 mod logprobs;
@@ -431,6 +432,21 @@ pub enum ModelDialect {
     Inkling,
     Mistral,
     NemotronDecision,
+    /// NVIDIA Dory 2.0 (`general.architecture == "dory2"`): ChatML with XML tool calls.
+    Dory2,
+}
+
+/// Dialect implied by the tokenizer family once no engine graph has claimed one. The
+/// architecture test comes first: Dory 2.0 ships a Tekken (`pixtral`) tokenizer, which on its own
+/// means Mistral.
+pub(crate) fn tokenizer_family_dialect(tok: &Tokenizer) -> Option<ModelDialect> {
+    if tok.is_dory2() {
+        Some(ModelDialect::Dory2)
+    } else if tok.is_tekken() {
+        Some(ModelDialect::Mistral)
+    } else {
+        None
+    }
 }
 
 pub type VisionImage = model::vision::EncodedImage;
@@ -580,7 +596,11 @@ fn split_prompt_with_images_tokens(
                     text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
                 }
             }
-            ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
+            ModelDialect::Flint
+            | ModelDialect::Hunyuan
+            | ModelDialect::Glimmer
+            | ModelDialect::NemotronDecision
+            | ModelDialect::Dory2 => {}
             ModelDialect::Mistral => {
                 text_strs[i].push_str("[IMG]");
             }
@@ -2558,8 +2578,8 @@ impl Engine {
         }
         if self.is_nemotron_decision() {
             ModelDialect::NemotronDecision
-        } else if self.tok.is_tekken() {
-            ModelDialect::Mistral
+        } else if let Some(d) = tokenizer_family_dialect(&self.tok) {
+            d
         } else if self.is_inkling() {
             ModelDialect::Inkling
         } else if self.is_flint() {
@@ -3050,6 +3070,8 @@ impl Engine {
             Self::render_chat_hunyuan(system, messages)
         } else if self.model_dialect() == ModelDialect::Glimmer {
             Self::render_chat_glimmer_effort(system, messages, reasoning_effort)
+        } else if self.model_dialect() == ModelDialect::Dory2 {
+            dory2_chat::render_simple_string(system, messages, reasoning_effort)
         } else if self.tok.is_tekken() {
             mistral_chat::render_mistral_v15_simple(system, messages, reasoning_effort)
         } else if self.is_inkling() {

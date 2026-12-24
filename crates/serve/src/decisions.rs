@@ -1120,7 +1120,8 @@ fn format_shared_prefix(dialect: ModelDialect, is_qwen4: bool, rendered_state: &
              <|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
-        ModelDialect::Qwen | ModelDialect::NemotronDecision => format!(
+        // Dory 2.0's template opens with the same ChatML system and user blocks.
+        ModelDialect::Qwen | ModelDialect::NemotronDecision | ModelDialect::Dory2 => format!(
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
@@ -1146,6 +1147,8 @@ fn format_assistant_anchor(dialect: ModelDialect, is_qwen4: bool) -> &'static st
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         }
         ModelDialect::Mistral => "[/INST]",
+        // Dory 2.0's thinking-off generation prompt.
+        ModelDialect::Dory2 => "<|im_end|>\n<|im_start|>assistant\n<think></think>",
     }
 }
 
