@@ -73,3 +73,30 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/
 - Context at most 262,144 tokens (the model's trained length).
 - `per_loop` cache mode only.
 - Images are not supported: the server loads no vision encoder for Dory, so a request with an image gets HTTP 422.
+
+## 7. Measured speed
+
+Prefill and decode speed of `lunatic-local` and NVIDIA's llama.cpp build on the same prompt, by loop count. Each cell is the median of three runs, with the minimum to maximum in brackets. Both engines generated 128 tokens in every run.
+
+| Loops | Engine | Prefill (tokens/s) | Decode (tokens/s) | Tokens generated |
+| ---: | :--- | :--- | :--- | ---: |
+| 1 | lunatic-local | 671 (670-674) | 48.2 (47.6-48.8) | 128 (128-128) |
+| 1 | llama.cpp | 1314 (1248-1326) | 53.8 (53.0-53.9) | 128 (128-128) |
+| 2 | lunatic-local | 455 (444-457) | 30.6 (27.5-33.8) | 128 (128-128) |
+| 2 | llama.cpp | 746 (718-860) | 30.3 (27.7-30.6) | 128 (128-128) |
+| 3 | lunatic-local | 345 (345-346) | 25.4 (18.9-26.1) | 128 (128-128) |
+| 3 | llama.cpp | 503 (475-589) | 21.4 (21.0-25.2) | 128 (128-128) |
+| 4 | lunatic-local | 279 (278-279) | 21.3 (21.0-21.4) | 128 (128-128) |
+| 4 | llama.cpp | 542 (484-558) | 23.4 (19.9-23.8) | 128 (128-128) |
+
+These are measured figures, not estimates.
+
+- Machine: Apple M4 Max, 64 GB, macOS 26.7, measured on 2026-12-25.
+- `lunatic-local` 0.7.0 at commit 350ac58, release build with `--features metal`, started with `serve --ctx 4096` and `LUNATIC_DORY_LOOPS=K`.
+- llama.cpp: NVIDIA's fork at commit c7a2009, started with the settings in `tools/dory2_reference/README.md` plus `--cache-type-k f16 --cache-type-v f16 --flash-attn on`, `--ctx-size 4096`, `-b 512 -ub 512`, `--override-kv` for the loop count and `per_loop` cache mode, and `"cache_prompt": false` in each request.
+- Prompt: the 900 token ids of the `chat_long_loops1` case in `crates/model/tests/fixtures/dory2_llama_parity.json`, sent as a token-id array to `/v1/completions` on both engines. Generation: up to 128 new tokens, temperature 0, streamed.
+- Runs: for each loop count the engines alternated run by run (lunatic-local, llama.cpp, three times), with one server process alive at a time and a fresh process for every run. Each process received one 4-token warm-up request with a different prompt before the measured request, so the measured prompt started with no cached prefix.
+- Prefill tokens/s is 900 divided by the time from sending the request to the first streamed token. That time includes request handling and the first decode step. Decode tokens/s is the generated tokens minus one, divided by the time from the first to the last streamed token. Both are measured by the client the same way for both engines.
+- llama.cpp's own reported prompt and generation speeds agree with the client-side figures to within 1.2% for prefill and 0.02% for decode.
+- Load averages (1 minute) read immediately before each run: 3.5 to 5.9. Other work on the machine was not controlled beyond that, and the spread within some cells (for example decode at 2 and 3 loops) reflects it.
+- Reproduce with `tools/dory2_reference/bench.py`.

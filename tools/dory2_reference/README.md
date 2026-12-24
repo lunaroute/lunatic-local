@@ -59,3 +59,7 @@ The output is deterministic: two runs produce byte-identical files.
 - `--no-reasoning-preserve` matches the model's own chat template. This build
   defaults to keeping earlier assistant reasoning in the rendered history,
   which the template does not do.
+
+## Speed benchmark
+
+`bench.py` measures prefill and decode speed of `lunatic-local` and the llama.cpp reference for one loop count (`--k`), alternating engines run by run with a fresh server per run; it appends one JSON line per run to `/tmp/dory-bench/runs.jsonl`. The results are in `recipes/dory2-4b/dory2-4b-apple-silicon.md`, section "Measured speed".
