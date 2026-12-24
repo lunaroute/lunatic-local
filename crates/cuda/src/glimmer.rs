@@ -26,6 +26,7 @@ use model::glimmer_vk::GlimmerConfig;
 use model::suffix::{suffix_enabled, SuffixDrafter};
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 
 #[derive(Clone, Copy, Debug)]
@@ -865,6 +866,7 @@ pub struct GlimmerCuda {
     verify16_logits_warmed: bool,
     verify32_warmed: bool,
     verify64_warmed: bool,
+    lm_head_argmax_fused: AtomicBool,
     vram_baseline_free: usize,
     uma_allocated_bytes: usize,
     tp: Option<GlTpState>,
@@ -1315,6 +1317,7 @@ impl GlimmerCuda {
             verify16_logits_warmed: false,
             verify32_warmed: false,
             verify64_warmed: false,
+            lm_head_argmax_fused: AtomicBool::new(false),
             vram_baseline_free: free_before,
             uma_allocated_bytes,
             tp,
@@ -1329,6 +1332,10 @@ impl GlimmerCuda {
         } else {
             d0
         }
+    }
+
+    pub fn lm_head_argmax_fused(&self) -> bool {
+        self.lm_head_argmax_fused.load(Ordering::Relaxed)
     }
 
     pub fn vram_used_bytes(&self) -> usize {
@@ -2396,9 +2403,14 @@ impl GlimmerCuda {
         let q8_off = (row0 * h) as u64;
         let ds_off = (row0 * (h / 16) * 8) as u64;
 
+        let is_argmax_head = matches!(head, GlimmerHeadMode::LastArgmax | GlimmerHeadMode::VerifyArgmaxAll);
+        if is_argmax_head {
+            self.lm_head_argmax_fused.store(false, Ordering::Relaxed);
+        }
+
         // Fused two-stage greedy `NVFP4` `w_output` argmax (`0` `[M, vocab]` F32 `d_logits` write/read).
         if self.tp.is_none()
-            && matches!(head, GlimmerHeadMode::LastArgmax | GlimmerHeadMode::VerifyArgmaxAll)
+            && is_argmax_head
             && (1..=GLIMMER_MAX_BURST_M).contains(&head_m)
             && self.weights.w_output.nvfp4_rep_sm120
             && self.cfg.logit_scale > 0.0
@@ -2414,6 +2426,7 @@ impl GlimmerCuda {
                 self.scratch.d_next_ids.ptr(),
             )?
         {
+            self.lm_head_argmax_fused.store(true, Ordering::Relaxed);
             return Ok(());
         }
 

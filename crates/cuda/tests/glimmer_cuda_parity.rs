@@ -2833,6 +2833,10 @@ fn glimmer_tree64_uint64_bitmask_fused_nvfp4_argmax_and_short_pf_parity() -> Res
             assert!(st_tr.drafted > 0 && st_tr.rounds > 0);
         }
         if eng.sm == Sm::Sm121a {
+            assert!(
+                eng.lm_head_argmax_fused(),
+                "expected GlimmerCuda::lm_head_argmax_fused() == true on Sm121a NVFP4 head"
+            );
             let mut burst_eng = GlimmerCuda::open_default(&g, &sc, 512, 256, true, Some((&dg, &dsc)), 15, Some(0))?;
             let mut pred_span = prompt40[prompt40.len() - 4..].to_vec();
             pred_span.extend_from_slice(&plain_ids);
@@ -2849,6 +2853,44 @@ fn glimmer_tree64_uint64_bitmask_fused_nvfp4_argmax_and_short_pf_parity() -> Res
                 st_burst.accepted >= 60 && st_burst.rounds <= 2,
                 "expected 64-token BurstEdit to accept >= 60 tokens in <= 2 rounds, got {st_burst:?}"
             );
+
+            // Band-sized `w_output` (`vocab = 6656 -> gn128 = 52` in `[48, 144)`, `n_embd = 512 -> max_sk = 2`):
+            // previously `sk_raw = 2` rejected fused argmax; `sm121a_sk_band` forces `want_sk = 1` so fused
+            // NVFP4 argmax launches (`eng_band.lm_head_argmax_fused() == true`) and matches sequential `step_m1`!
+            let band_vocab = 6656u32;
+            let band_gguf_p = tmp.path().join("glimmer_nvfp4_band52.gguf");
+            let band_qsc_p = tmp.path().join("glimmer_nvfp4_band52.qsc");
+            write_glimmer_gguf(&band_gguf_p, 1, 512, 1024, 32, 2, 128, 64, band_vocab, Canonical::Nvfp4, false)?;
+            let g_band = Gguf::open(&band_gguf_p)?;
+            sidecar::build(&g_band, &band_qsc_p, 4096)?;
+            let sc_band = Sidecar::open(&band_qsc_p)?;
+            let mut eng_band = GlimmerCuda::open_default(&g_band, &sc_band, 256, 128, true, None, 0, Some(0))?;
+            let blk16: Vec<u32> = (0..16u32).map(|i| (i * 41 + 5) % (band_vocab - 16)).collect();
+            let mut seq16 = Vec::with_capacity(16);
+            for (pos, &t) in blk16.iter().enumerate() {
+                seq16.push(eng_band.step_m1(t, pos)?);
+                assert!(
+                    eng_band.lm_head_argmax_fused(),
+                    "expected lm_head_argmax_fused() == true on Sm121a for step_m1 with vocab=6656 (gn128=52, max_sk=2)"
+                );
+            }
+            eng_band.reset()?;
+            let ver16 = eng_band.verify_block_check_n(&blk16)?;
+            assert!(
+                eng_band.lm_head_argmax_fused(),
+                "expected lm_head_argmax_fused() == true on Sm121a for verify_block_check_n(16) with vocab=6656 (gn128=52)"
+            );
+            assert_eq!(ver16, seq16, "band52 fused argmax verify_block_check_n(16) != sequential step_m1");
+
+            unsafe { std::env::set_var("LUNATIC_NO_FUSED_NVFP4_ARGMAX", "1") };
+            let _g_nf_band = EnvVarGuard("LUNATIC_NO_FUSED_NVFP4_ARGMAX");
+            let mut eng_band_unfused = GlimmerCuda::open_default(&g_band, &sc_band, 256, 128, true, None, 0, Some(0))?;
+            let ver16_unfused = eng_band_unfused.verify_block_check_n(&blk16)?;
+            assert!(
+                !eng_band_unfused.lm_head_argmax_fused(),
+                "expected lm_head_argmax_fused() == false when LUNATIC_NO_FUSED_NVFP4_ARGMAX=1"
+            );
+            assert_eq!(ver16, ver16_unfused, "band52 fused vs unfused argmax mismatch");
         }
     }
 

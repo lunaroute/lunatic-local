@@ -217,6 +217,18 @@ pub fn compute_prefill_split_k(gn: u32, gm: u32, max_sk: u32, sm_count: u32, mod
     }
 }
 
+/// On 48-SM integrated `Sm::Sm121a` (`GB10`), force `split_k = 1` across the `[sm_count, 3 * sm_count)`
+/// CTA band (`48..144`) to skip partial-plane writes and `qsc_splitk_reduce_f32`; sub-1-wave and
+/// `>= 3 * sm_count` grids keep `sk_raw`.
+pub fn sm121a_sk_band(sm_count: u32, ctas: u32, max_sk: u32, sk_raw: u32) -> u32 {
+    let _ = max_sk;
+    if sm_count <= ctas && ctas < sm_count.saturating_mul(3) {
+        1
+    } else {
+        sk_raw
+    }
+}
+
 impl QscLinear {
     pub fn from_host_streams(
         ctx: &Context,
@@ -1482,7 +1494,7 @@ impl QscLinear {
         let tiles = gn128.saturating_mul(gm);
         let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
         let sk_raw = kernels.sm_count.saturating_mul(2).div_ceil(tiles.max(1)).clamp(1, max_sk);
-        let want_sk = if kernels.sm_count >= 128 {
+        let base_sk = if kernels.sm_count >= 128 {
             sk_raw.max(2.min(max_sk))
         } else if sk_raw == 1
             && tiles > kernels.sm_count
@@ -1493,6 +1505,11 @@ impl QscLinear {
             2
         } else {
             sk_raw
+        };
+        let want_sk = if kernels.sm == Sm::Sm121a {
+            sm121a_sk_band(kernels.sm_count, gn128.max(1), max_sk, base_sk)
+        } else {
+            base_sk
         };
         if want_sk > 1 {
             return Ok(false);
@@ -1728,17 +1745,27 @@ impl QscLinear {
                                 return Ok(());
                             }
                             let gn32 = (self.rows as u32).div_ceil(32);
+                            let gn64 = (self.rows as u32).div_ceil(64);
+                            let allow_smallm64 =
+                                is_sm121a && !crate::runner::env_flag("LUNATIC_NO_W4A4_SMALLM64");
+                            // One `sk` per projection across all `m` so the Split-K reduction tree is identical at M=1 and M=64.
+                            let ctas_for_sk = if allow_smallm64 { gn64 } else { gn32 };
                             let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
-                            let want_sk = if gn32 < kernels.sm_count.saturating_mul(2) {
+                            let sk_raw = if ctas_for_sk < kernels.sm_count.saturating_mul(2) {
                                 4u32.min(max_sk)
-                            } else if gn32 < kernels.sm_count.saturating_mul(4)
+                            } else if ctas_for_sk < kernels.sm_count.saturating_mul(4)
                                 || (is_sm121a
-                                    && gn32 < kernels.sm_count.saturating_mul(8)
-                                    && !gn32.is_multiple_of(kernels.sm_count))
+                                    && ctas_for_sk < kernels.sm_count.saturating_mul(8)
+                                    && !ctas_for_sk.is_multiple_of(kernels.sm_count))
                             {
                                 2u32.min(max_sk)
                             } else {
                                 1u32
+                            };
+                            let want_sk = if is_sm121a {
+                                sm121a_sk_band(kernels.sm_count, ctas_for_sk, max_sk, sk_raw)
+                            } else {
+                                sk_raw
                             };
                             let plane = m.saturating_mul(self.rows).saturating_mul(4);
                             let sk = if want_sk > 1 && plane > 0 && rem_bytes >= plane * want_sk as usize {
@@ -1748,15 +1775,17 @@ impl QscLinear {
                             };
                             la.out = if sk > 1 { rem_ptr } else { out_ptr };
                             la.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8);
-                            let w4a4_kname = if m > 32 {
-                                "qsc_gemm_nvfp4_w4a4_rep_m64_sm120"
+                            let (w4a4_kname, grid_x, blk_x) = if m <= 32 && allow_smallm64 {
+                                ("qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120", gn64, 128u32)
+                            } else if m > 32 {
+                                ("qsc_gemm_nvfp4_w4a4_rep_m64_sm120", gn32, 64u32)
                             } else {
-                                "qsc_gemm_nvfp4_w4a4_rep_smallm_sm120"
+                                ("qsc_gemm_nvfp4_w4a4_rep_smallm_sm120", gn32, 64u32)
                             };
                             unsafe {
                                 kernels.launch(
                                     w4a4_kname,
-                                    &pdl_cfg([gn32, 1, sk], [64, 1, 1], stream, use_pdl),
+                                    &pdl_cfg([grid_x, 1, sk], [blk_x, 1, 1], stream, use_pdl),
                                     &mut la,
                                 )?;
                             }
@@ -1841,7 +1870,7 @@ impl QscLinear {
                 let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
                 // Wave-aware Split-K across all `has_nvfp4_hw()` Blackwell SMs (`tiles * split_k ≈ 2 * sm_count`).
                 let sk_raw = kernels.sm_count.saturating_mul(2).div_ceil(tiles.max(1)).clamp(1, max_sk);
-                let want_sk = if kernels.sm_count >= 128 {
+                let base_sk = if kernels.sm_count >= 128 {
                     sk_raw.max(2.min(max_sk))
                 } else if sk_raw == 1
                     && tiles > kernels.sm_count
@@ -1852,6 +1881,11 @@ impl QscLinear {
                     2
                 } else {
                     sk_raw
+                };
+                let want_sk = if is_sm121a {
+                    sm121a_sk_band(kernels.sm_count, gn128.max(1), max_sk, base_sk)
+                } else {
+                    base_sk
                 };
                 let plane = m.saturating_mul(self.rows).saturating_mul(4);
                 let (sk, gemm_out) = if want_sk > 1 && plane > 0 {

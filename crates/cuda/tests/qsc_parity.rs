@@ -3967,3 +3967,324 @@ fn qsc_nvfp4_smallm64_bit_exact_vs_smallm() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn qsc_nvfp4_sm121a_sk_band_forces_sk1_on_48_to_143_ctas() {
+    use cuda::qsc_cuda::sm121a_sk_band;
+
+    // GB10 (`sm_count = 48`): `[48, 144)` forces `sk = 1`.
+    assert_eq!(sm121a_sk_band(48, 48, 8, 4), 1);
+    assert_eq!(sm121a_sk_band(48, 52, 8, 2), 1); // w_o W4A16 (gn128 = 52)
+    assert_eq!(sm121a_sk_band(48, 68, 8, 2), 1); // qkvg W4A16 (gn128 = 68)
+    assert_eq!(sm121a_sk_band(48, 104, 8, 2), 1); // ffn_down W4A4 smallm64 (gn64 = 104 across M=1..=64)
+    assert_eq!(sm121a_sk_band(48, 143, 8, 2), 1);
+
+    // Below `sm_count` and `>= 3 * sm_count` preserve `sk_raw`.
+    assert_eq!(sm121a_sk_band(48, 47, 8, 2), 2);
+    assert_eq!(sm121a_sk_band(48, 144, 8, 2), 2);
+    assert_eq!(sm121a_sk_band(48, 208, 8, 2), 2); // ffn_down W4A4 opt-out (gn32 = 208 across M=1..=64)
+
+    // Discrete-class `sm_count` (`170`, `ctas = 68 < sm_count`) preserves `sk_raw`.
+    assert_eq!(sm121a_sk_band(170, 68, 8, 4), 4);
+}
+
+#[test]
+fn qsc_nvfp4_smallm64_dispatch_sk1_on_gb10_rows() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if sm != Sm::Sm121a {
+        eprintln!("skipping qsc_nvfp4_smallm64_dispatch_sk1_on_gb10_rows: device sm={sm:?} != Sm121a");
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let cols = 6656usize;
+    let tsc = 0.03125f32;
+    let max_m = 64usize;
+    let tmp = tempfile::tempdir()?;
+
+    let x_bf: Vec<u16> = (0..max_m * cols)
+        .map(|i| {
+            let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+            bf16::from_f32(v).to_bits()
+        })
+        .collect();
+    let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+    d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+
+    for &rows in &[6656usize, 8704usize] {
+        let gp = tmp.path().join(format!("nvfp4_gb10_sk1_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("nvfp4_gb10_sk1_{rows}x{cols}.qsc"));
+        let nb = (rows * cols) / 64;
+        let raw = finite_quant_blocks(Canonical::Nvfp4, nb, (rows * 53 + cols) as u64 + 0x4742_3130);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        // 1. W4A16 (`allow_w4a4_sm120 = false`, `gn128` in `{52, 68}` -> `[48, 144)` -> `sk = 1`):
+        //    Verify BOTH that ample scratch (`plane * 4` poisoned with `0xA5`) is untouched (proving
+        //    `want_sk == 1`, not scratch-exhaustion fallback) AND that `plane * 1` scratch succeeds.
+        for &m in &[1usize, 32usize] {
+            let plane = m * rows * 4;
+            let d_ref_w4a16 = DeviceBuffer::alloc(&ctx, plane)?;
+            d_ref_w4a16.zero()?;
+            let mut la_ref16 = cuda::params::QscLinearArgs {
+                codes: lin.codes.ptr(),
+                params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                x: d_xbf.ptr(),
+                x_q8_ds: 0,
+                tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                out: d_ref_w4a16.ptr(),
+                m: m as i32,
+                n: rows as i32,
+                k: cols as i32,
+                fmt: lin.fmt,
+                mode: 1 | (1 << 8),
+                softcap: 0.0,
+                unpadded_n: 0,
+                x_is_q8: 0,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_gemm_nvfp4_w4a16_rep_smallm_sm120",
+                    &LaunchConfig::new([(rows as u32).div_ceil(128), 1, 1], [256, 1, 1], &stream),
+                    &mut la_ref16,
+                )?;
+            }
+
+            let poison = vec![0xA5u8; plane * 4];
+            let d_sk_poison = DeviceBuffer::alloc(&ctx, poison.len())?;
+            d_sk_poison.write(0, &poison)?;
+            let d_got_poison = DeviceBuffer::alloc(&ctx, plane)?;
+            d_got_poison.zero()?;
+            lin.launch_prequant_w4a4(
+                &kernels,
+                &stream,
+                d_xbf.ptr(),
+                0,
+                0,
+                d_got_poison.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                false,
+                Some((d_sk_poison.ptr(), d_sk_poison.len())),
+            )?;
+
+            let d_sk_one_plane = DeviceBuffer::alloc(&ctx, plane)?;
+            let d_got_one_plane = DeviceBuffer::alloc(&ctx, plane)?;
+            d_got_one_plane.zero()?;
+            lin.launch_prequant_w4a4(
+                &kernels,
+                &stream,
+                d_xbf.ptr(),
+                0,
+                0,
+                d_got_one_plane.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                false,
+                Some((d_sk_one_plane.ptr(), d_sk_one_plane.len())),
+            )?;
+            stream.synchronize()?;
+
+            let mut after_poison = vec![0u8; poison.len()];
+            d_sk_poison.read(0, &mut after_poison)?;
+            assert!(
+                after_poison.iter().all(|&b| b == 0xA5),
+                "W4A16 rows={rows} m={m} touched split-K partials buffer (expected sk=1 on Sm121a)"
+            );
+            let mut h_ref16 = vec![0.0f32; m * rows];
+            let mut h_got_p = vec![0.0f32; m * rows];
+            let mut h_got_1 = vec![0.0f32; m * rows];
+            d_ref_w4a16.read(0, bytemuck::cast_slice_mut(&mut h_ref16))?;
+            d_got_poison.read(0, bytemuck::cast_slice_mut(&mut h_got_p))?;
+            d_got_one_plane.read(0, bytemuck::cast_slice_mut(&mut h_got_1))?;
+            assert_eq!(h_got_p, h_ref16, "W4A16 rows={rows} m={m} mismatch vs sk=1 reference");
+            assert_eq!(h_got_1, h_ref16, "W4A16 rows={rows} m={m} plane*1 scratch mismatch vs sk=1 reference");
+        }
+
+        // 2. W4A4 (`allow_w4a4_sm120 = true`, `gn64` in `{104, 136}` -> `[48, 144)` -> `sk = 1` across `M = 1..=64`):
+        //    Verify partials sentinel stays `0xA5` at `m = 1`, `m = 32`, AND `m = 64`, `m <= 32` is bit-exact
+        //    vs `smallm` (`sk = 1`), `m = 64` row 0 is bit-exact vs `m = 1` (shared `sk = 1` decision!), and
+        //    `x_need + plane * 1` scratch succeeds cleanly.
+        let mut h_m1_row0 = vec![0.0f32; rows];
+        for &m in &[1usize, 32usize, 64usize] {
+            let m_pad8 = (m + 7) & !7;
+            let fp4_bytes = (m_pad8 * (cols / 2) + 255) & !255;
+            let sf_and_outer = (m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255;
+            let x_need = fp4_bytes + sf_and_outer;
+            let plane = m * rows * 4;
+
+            let d_sk_ample = DeviceBuffer::alloc(&ctx, x_need + plane * 4)?;
+            let poison = vec![0xA5u8; plane * 4];
+            d_sk_ample.write(x_need, &poison)?;
+            let d_got = DeviceBuffer::alloc(&ctx, plane)?;
+            d_got.zero()?;
+            lin.launch_prequant_w4a4(
+                &kernels,
+                &stream,
+                d_xbf.ptr(),
+                0,
+                0,
+                d_got.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                true,
+                Some((d_sk_ample.ptr(), d_sk_ample.len())),
+            )?;
+
+            let d_sk_tight = DeviceBuffer::alloc(&ctx, x_need + plane)?;
+            let d_got_tight = DeviceBuffer::alloc(&ctx, plane)?;
+            d_got_tight.zero()?;
+            lin.launch_prequant_w4a4(
+                &kernels,
+                &stream,
+                d_xbf.ptr(),
+                0,
+                0,
+                d_got_tight.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                true,
+                Some((d_sk_tight.ptr(), d_sk_tight.len())),
+            )?;
+
+            if m <= 32 {
+                let d_ref = DeviceBuffer::alloc(&ctx, plane)?;
+                d_ref.zero()?;
+                let mut la_ref = cuda::params::QscLinearArgs {
+                    codes: lin.codes.ptr(),
+                    params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                    x: d_sk_ample.ptr(),
+                    x_q8_ds: d_sk_ample.ptr() + fp4_bytes as u64,
+                    tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                    out: d_ref.ptr(),
+                    m: m as i32,
+                    n: rows as i32,
+                    k: cols as i32,
+                    fmt: lin.fmt,
+                    mode: 1 | (1 << 8),
+                    softcap: 0.0,
+                    unpadded_n: 0,
+                    x_is_q8: 0,
+                };
+                unsafe {
+                    kernels.launch(
+                        "qsc_gemm_nvfp4_w4a4_rep_smallm_sm120",
+                        &LaunchConfig::new([(rows as u32).div_ceil(32), 1, 1], [64, 1, 1], &stream),
+                        &mut la_ref,
+                    )?;
+                }
+                stream.synchronize()?;
+                let mut h_ref = vec![0.0f32; m * rows];
+                let mut h_got = vec![0.0f32; m * rows];
+                let mut h_tight = vec![0.0f32; m * rows];
+                d_ref.read(0, bytemuck::cast_slice_mut(&mut h_ref))?;
+                d_got.read(0, bytemuck::cast_slice_mut(&mut h_got))?;
+                d_got_tight.read(0, bytemuck::cast_slice_mut(&mut h_tight))?;
+                assert_eq!(h_got, h_ref, "W4A4 rows={rows} m={m} not bit-exact vs smallm sk=1");
+                assert_eq!(h_tight, h_ref, "W4A4 rows={rows} m={m} tight plane*1 scratch not bit-exact vs smallm sk=1");
+                if m == 1 {
+                    h_m1_row0.copy_from_slice(&h_got[..rows]);
+                }
+            } else {
+                stream.synchronize()?;
+                let mut h_got = vec![0.0f32; m * rows];
+                let mut h_tight = vec![0.0f32; m * rows];
+                d_got.read(0, bytemuck::cast_slice_mut(&mut h_got))?;
+                d_got_tight.read(0, bytemuck::cast_slice_mut(&mut h_tight))?;
+                assert_eq!(h_got, h_tight, "W4A4 rows={rows} m={m} tight plane*1 scratch mismatch");
+                assert_eq!(
+                    &h_got[..rows],
+                    &h_m1_row0[..],
+                    "W4A4 rows={rows} m=64 row 0 diverged from m=1 (Split-K sk must match across M=1 and M=64)"
+                );
+            }
+
+            let mut after_poison = vec![0u8; poison.len()];
+            d_sk_ample.read(x_need, &mut after_poison)?;
+            assert!(
+                after_poison.iter().all(|&b| b == 0xA5),
+                "W4A4 rows={rows} m={m} touched split-K partials buffer (expected sk=1 on Sm121a)"
+            );
+        }
+
+        // 3. Opt-out (`LUNATIC_NO_W4A4_SMALLM64=1`): `ctas_for_sk = gn32` (`208` / `272`, `>= 144`)
+        //    resolves to `sk = 2` consistently at BOTH `m = 1` and `m = 64` (partials touched, row 0 bit-exact).
+        struct OptOutGuard;
+        impl Drop for OptOutGuard {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var("LUNATIC_NO_W4A4_SMALLM64") };
+            }
+        }
+        unsafe { std::env::set_var("LUNATIC_NO_W4A4_SMALLM64", "1") };
+        let _g_opt = OptOutGuard;
+        let mut h_opt_m1 = vec![0.0f32; rows];
+        for &m in &[1usize, 64usize] {
+            let m_pad8 = (m + 7) & !7;
+            let fp4_bytes = (m_pad8 * (cols / 2) + 255) & !255;
+            let sf_and_outer = (m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255;
+            let x_need = fp4_bytes + sf_and_outer;
+            let plane = m * rows * 4;
+            let d_sk_opt = DeviceBuffer::alloc(&ctx, x_need + plane * 4)?;
+            let poison = vec![0xA5u8; plane * 2];
+            d_sk_opt.write(x_need, &poison)?;
+            let d_got_opt = DeviceBuffer::alloc(&ctx, plane)?;
+            d_got_opt.zero()?;
+            lin.launch_prequant_w4a4(
+                &kernels,
+                &stream,
+                d_xbf.ptr(),
+                0,
+                0,
+                d_got_opt.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                true,
+                Some((d_sk_opt.ptr(), d_sk_opt.len())),
+            )?;
+            stream.synchronize()?;
+            let mut after_poison = vec![0u8; poison.len()];
+            d_sk_opt.read(x_need, &mut after_poison)?;
+            assert!(
+                after_poison.iter().any(|&b| b != 0xA5),
+                "opt-out LUNATIC_NO_W4A4_SMALLM64=1 rows={rows} m={m} expected sk=2 partials write"
+            );
+            let mut h_got_opt = vec![0.0f32; m * rows];
+            d_got_opt.read(0, bytemuck::cast_slice_mut(&mut h_got_opt))?;
+            if m == 1 {
+                h_opt_m1.copy_from_slice(&h_got_opt[..rows]);
+            } else {
+                assert_eq!(
+                    &h_got_opt[..rows],
+                    &h_opt_m1[..],
+                    "opt-out LUNATIC_NO_W4A4_SMALLM64=1 rows={rows} m=64 row 0 diverged from m=1"
+                );
+            }
+        }
+        drop(_g_opt);
+    }
+    Ok(())
+}
+
+
