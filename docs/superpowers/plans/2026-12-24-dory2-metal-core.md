@@ -149,7 +149,7 @@
   - `loops_change_output`: logits at K=1 and K=2 differ by more than 1e-3 somewhere (guards against the loop being a no-op).
   - `gdp_step_matches_naive`: `cpu_gdp_step` equals a second, deliberately naive implementation written in the test from the spec's nine steps (dense matrices, no reuse of library helpers), max abs diff ≤ 1e-5 over 8 consecutive tokens.
   - `loop0_has_no_entry_norm`: zeroing `loop_entry_norm.weight` in a toy file leaves K=1 logits unchanged and changes K=2 logits.
-  - `exit_gate_prior`: in a toy file with `loop_exit_gate` weight and bias zeroed, K=1 logits are unchanged when `loop_exit_gate.bias` is then set to any constant in a second file where the constant is 0, and change when it is 0.5 (the gate is `1 + linear` at loop 0, a plain linear with no sigmoid).
+  - `exit_gate_is_one_plus_linear_at_loop0`: build toy files with `loop_exit_gate.weight` zeroed. With `loop_exit_gate.bias` all `-1.0` (gate = 0), K=1 logits do not change when a recurrent-block MLP weight is perturbed. With bias all `0.0` (gate = 1), the same perturbation changes them.
   - `output_block_uses_progress_one`: `Dory2CondTables` output-block vector for K equals the recurrent vector of loop K−1.
 - [ ] **Step 2: Run;** expected FAIL.
 - [ ] **Step 3: Implement** the toy writer, `Dory2CondTables::build` (f32, softplus as `x > 20 ? x : ln_1p(exp(x))`), and `Dory2Cpu` exactly per the spec's "Forward pass", "Attention layer" and "DeltaProduct layer" sections. Reuse `nemotron_h::rmsnorm_slice` if its formula is `x * rsqrt(mean(x²)+eps) * w`; otherwise write a private one.
