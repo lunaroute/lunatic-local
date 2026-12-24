@@ -5348,5 +5348,639 @@ fn glimmer_mxfp8_fa3_unaligned_decode_gap_and_prefix_restore_parity() -> Result<
     Ok(())
 }
 
+#[test]
+fn glimmer_bf16_prefill_h_and_q256_fa3_text_mm_parity() -> Result<()> {
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        let mut names = HashSet::new();
+        for &(_, bytes) in tbl {
+            names.extend(cubin_kernel_names(bytes)?);
+        }
+        assert!(
+            names.contains("gl_attn_prefill_mxfp8_q256_sm120"),
+            "{arch} missing gl_attn_prefill_mxfp8_q256_sm120"
+        );
+    }
+
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_bf16_prefill_h_and_q256_fa3_text_mm_parity: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping glimmer_bf16_prefill_h_and_q256_fa3_text_mm_parity: requires sm_120+");
+        return Ok(());
+    }
+
+    let cosine = |a: &[f32], b: &[f32]| -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    };
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+    let argmax = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap()
+    };
+    let gen_f32 = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let u = ((s & 0xFFFF) as f32 / 32767.5) - 1.0;
+            out.push(half::bf16::from_f32(u * scale).to_f32());
+        }
+        out
+    };
+
+    // Part 0: Vectorized BF16 `gl_qk_norm_rope_kv` (`grid.y = m` and 4-tok/CTA `grid.y = ceil(m/4)`)
+    // vs FP32 `gl_qk_norm_rope_kv` across odd `m = 1, 3, 131`, RoPE/NoPE, and SWA/Global:
+    {
+        use cuda::params::GlimmerAttnArgs;
+        use cuda::runtime::{DeviceBuffer, LaunchConfig};
+        let ctx = Context::primary(&dev)?;
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+        let nh = 32usize;
+        let nkv = 2usize;
+        let hd = 128usize;
+        let q_dim = nh * hd;
+        let kv_dim = nkv * hd;
+        let qkvg_stride = q_dim + 2 * kv_dim + q_dim;
+        for &(m, use_rope, is_swa) in &[(1usize, true, true), (3usize, false, false), (131usize, true, true)] {
+            let kv_len = 256usize;
+            let pos0 = 37usize;
+            let qkvg_f32 = gen_f32(m * qkvg_stride, 7100 + m as u64, 0.75);
+            let qkvg_bf16: Vec<u16> = qkvg_f32.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect();
+            let norms_f32 = gen_f32(256, 7200, 1.0);
+
+            let d_qkvg_f = DeviceBuffer::alloc(&ctx, qkvg_f32.len() * 4)?;
+            let d_qkvg_bf = DeviceBuffer::alloc(&ctx, qkvg_bf16.len() * 2)?;
+            let d_norms = DeviceBuffer::alloc(&ctx, 256 * 4)?;
+            let d_frame = DeviceBuffer::alloc(&ctx, 16)?;
+            d_qkvg_f.write(0, bytemuck::cast_slice(&qkvg_f32))?;
+            d_qkvg_bf.write(0, bytemuck::cast_slice(&qkvg_bf16))?;
+            d_norms.write(0, bytemuck::cast_slice(&norms_f32))?;
+            d_frame.write(0, bytemuck::cast_slice(&[pos0 as u32, m as u32, 0u32, 0u32]))?;
+
+            let d_q_ref = DeviceBuffer::alloc(&ctx, m * q_dim * 4)?;
+            let d_kv_ref = DeviceBuffer::alloc(&ctx, kv_len * 2 * nkv * 64 * 4)?;
+            d_kv_ref.zero()?;
+            let base_flags = ((use_rope as i32) << 17) | (1 << 18);
+            let mut aa_f = GlimmerAttnArgs {
+                q_out: d_q_ref.ptr(),
+                qkvg_or_q: d_qkvg_f.ptr(),
+                qk_norms: d_norms.ptr(),
+                kv_cache: d_kv_ref.ptr(),
+                frame: d_frame.ptr(),
+                m: m as i32,
+                layer_slot: 0,
+                kv_len: kv_len as i32,
+                n_head: nh as i32,
+                n_kv: nkv as i32,
+                n_swa: if is_swa { 64 } else { 0 },
+                split_k_and_flags: base_flags,
+                gate_row_stride: qkvg_stride as i32,
+                eps: 1e-5,
+                rope_base: 500_000.0,
+                kq_scale: (hd as f32).powf(-0.5),
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "gl_qk_norm_rope_kv",
+                    &LaunchConfig::new([(nh + nkv) as u32, m as u32, 1], [128, 1, 1], &stream),
+                    &mut aa_f,
+                )?;
+            }
+            stream.synchronize()?;
+            let mut q_ref_f32 = vec![0.0f32; m * q_dim];
+            let mut kv_ref_u32 = vec![0u32; kv_len * 2 * nkv * 64];
+            d_q_ref.read(0, bytemuck::cast_slice_mut(&mut q_ref_f32))?;
+            d_kv_ref.read(0, bytemuck::cast_slice_mut(&mut kv_ref_u32))?;
+            let q_ref_bf16: Vec<u16> = q_ref_f32.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect();
+
+            for gy in [m as u32, (m as u32).div_ceil(4)] {
+                let d_q_got = DeviceBuffer::alloc(&ctx, m * q_dim * 2)?;
+                let d_kv_got = DeviceBuffer::alloc(&ctx, kv_len * 2 * nkv * 64 * 4)?;
+                d_kv_got.zero()?;
+                let mut aa_bf = aa_f;
+                aa_bf.q_out = d_q_got.ptr();
+                aa_bf.qkvg_or_q = d_qkvg_bf.ptr();
+                aa_bf.kv_cache = d_kv_got.ptr();
+                aa_bf.split_k_and_flags = base_flags | 0x10_0000;
+                unsafe {
+                    kernels.launch(
+                        "gl_qk_norm_rope_kv",
+                        &LaunchConfig::new([(nh + nkv) as u32, gy, 1], [128, 1, 1], &stream),
+                        &mut aa_bf,
+                    )?;
+                }
+                stream.synchronize()?;
+                let mut q_got_bf16 = vec![0u16; m * q_dim];
+                let mut kv_got_u32 = vec![0u32; kv_len * 2 * nkv * 64];
+                d_q_got.read(0, bytemuck::cast_slice_mut(&mut q_got_bf16))?;
+                d_kv_got.read(0, bytemuck::cast_slice_mut(&mut kv_got_u32))?;
+                for i in 0..q_got_bf16.len() {
+                    let a = half::bf16::from_bits(q_ref_bf16[i]).to_f32();
+                    let b = half::bf16::from_bits(q_got_bf16[i]).to_f32();
+                    assert!(
+                        (a - b).abs() <= 1e-3,
+                        "gl_qk_norm_rope_kv BF16 Q mismatch at m={m} gy={gy} idx={i}: ref={a} got={b}"
+                    );
+                }
+                for i in 0..kv_got_u32.len() {
+                    let r_lo = half::f16::from_bits((kv_ref_u32[i] & 0xFFFF) as u16).to_f32();
+                    let r_hi = half::f16::from_bits((kv_ref_u32[i] >> 16) as u16).to_f32();
+                    let g_lo = half::f16::from_bits((kv_got_u32[i] & 0xFFFF) as u16).to_f32();
+                    let g_hi = half::f16::from_bits((kv_got_u32[i] >> 16) as u16).to_f32();
+                    assert!(
+                        (r_lo - g_lo).abs() <= 1e-3 && (r_hi - g_hi).abs() <= 1e-3,
+                        "gl_qk_norm_rope_kv BF16 KV mismatch at m={m} gy={gy} u32_idx={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Build 8-layer repacked `NVFP4` Glimmer + `DFlash-2` toy model (`m = 300`, `chunk = 160`, `n_swa = 64`):
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let qsc_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.qsc");
+    let df_p = tmp.path().join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let df_qsc_p = tmp.path().join("dflash-Muse-Glimmer-1.5-30B-NVFP4.qsc");
+
+    let n_embd = 256u32;
+    let vocab = 64u32;
+    let n_swa = 64u32;
+    write_glimmer_gguf(&gguf_p, 8, n_embd, 512, 32, 2, 128, n_swa, vocab, Canonical::Nvfp4, false)?;
+    {
+        let (out_sc_off, out_norm_off, out_norm_len) = {
+            let g_tmp = Gguf::open(&gguf_p)?;
+            let sc_off = g_tmp.tensor_file_location("output.scale")?.1 as usize;
+            let (_, n_off, n_len) = g_tmp.tensor_file_location("output_norm.weight")?;
+            (sc_off, n_off as usize, n_len as usize)
+        };
+        let mut raw_gguf = std::fs::read(&gguf_p)?;
+        raw_gguf[out_sc_off..out_sc_off + 4].copy_from_slice(&0.05f32.to_le_bytes());
+        for ch in raw_gguf[out_norm_off..out_norm_off + out_norm_len].chunks_exact_mut(4) {
+            let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) * 3.0;
+            ch.copy_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&gguf_p, &raw_gguf)?;
+    }
+    write_glimmer_dflash2_gguf(&df_p, 5, n_embd, 512, 32, 8, 128, n_swa, vocab, &[1, 3, 5, 7, 8], Canonical::Nvfp4)?;
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    // Part 1: `BF16` `d_h` prefill vs `LUNATIC_NO_BF16_PREFILL_H=1` (`FP32` `d_h`) on text & multimodal + `32/32` `DFlash-2` tree:
+    let prompt_300: Vec<u32> = (0..300u32).map(|i| (i * 19 + 7) % (vocab - 1)).collect();
+    let mut eng = GlimmerCuda::open_default(&g, &sc, 512, 160, false, Some((&dg, &dsc)), 15, Some(0))?;
+    let (logits_bf16_h, _) = eng.eval_logits(&prompt_300)?;
+    let logits_fp32_h = {
+        unsafe { std::env::set_var("LUNATIC_NO_BF16_PREFILL_H", "1") };
+        let _guard = EnvVarGuard("LUNATIC_NO_BF16_PREFILL_H");
+        eng.reset()?;
+        let (l, _) = eng.eval_logits(&prompt_300)?;
+        l
+    };
+    if sm == Sm::Sm121a {
+        assert_ne!(
+            logits_bf16_h, logits_fp32_h,
+            "BF16 intra-prefill d_h must activate on Sm121a for m >= 128 when LUNATIC_NO_BF16_PREFILL_H is unset"
+        );
+    }
+    let cos_bf16_h = cosine(&logits_bf16_h, &logits_fp32_h);
+    let diff_bf16_h = max_abs(&logits_bf16_h, &logits_fp32_h);
+    eprintln!(
+        "  [glimmer_bf16_prefill_h text m=300 chunk=160] cos={cos_bf16_h:.7} max_abs={diff_bf16_h:.6} top1_eq={}",
+        argmax(&logits_bf16_h) == argmax(&logits_fp32_h)
+    );
+    assert!(cos_bf16_h > 0.9995, "text BF16 d_h vs FP32 d_h cosine={cos_bf16_h} <= 0.9995");
+    assert_eq!(
+        argmax(&logits_bf16_h),
+        argmax(&logits_fp32_h),
+        "text BF16 d_h vs FP32 d_h top-1 mismatch"
+    );
+
+    // Also verify `NVFP4` trunk + `Q8_0` `output.weight` (`final_need_q8 == true` on `m = 300, chunk = 160` -> final chunk `m = 140 >= 128`
+    // where layer N-1 dispatches `gl_postnorm_res_tap_prenorm_q8` reading `BF16` `d_h`):
+    {
+        let gguf_q8h_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4-q8head.gguf");
+        let qsc_q8h_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4-q8head.qsc");
+        write_glimmer_gguf_with_head(
+            &gguf_q8h_p,
+            8,
+            n_embd,
+            512,
+            32,
+            2,
+            128,
+            n_swa,
+            vocab,
+            Canonical::Nvfp4,
+            Canonical::Q8,
+            false,
+        )?;
+        let g_q8h = Gguf::open(&gguf_q8h_p)?;
+        sidecar::build(&g_q8h, &qsc_q8h_p, 4096)?;
+        let sc_q8h = Sidecar::open(&qsc_q8h_p)?;
+        let mut eng_q8h = GlimmerCuda::open_default(&g_q8h, &sc_q8h, 512, 160, false, None, 0, Some(0))?;
+        let (l_bf16_q8h, _) = eng_q8h.eval_logits(&prompt_300)?;
+        let l_fp32_q8h = {
+            unsafe { std::env::set_var("LUNATIC_NO_BF16_PREFILL_H", "1") };
+            let _guard = EnvVarGuard("LUNATIC_NO_BF16_PREFILL_H");
+            eng_q8h.reset()?;
+            let (l, _) = eng_q8h.eval_logits(&prompt_300)?;
+            l
+        };
+        let cos_q8h = cosine(&l_bf16_q8h, &l_fp32_q8h);
+        eprintln!(
+            "  [glimmer_bf16_prefill_h Q8_0 head m=300 chunk=160] cos={cos_q8h:.7} max_abs={:.6}",
+            max_abs(&l_bf16_q8h, &l_fp32_q8h)
+        );
+        assert!(cos_q8h > 0.9995, "Q8_0-head BF16 d_h vs FP32 d_h cosine={cos_q8h} <= 0.9995");
+        assert_eq!(argmax(&l_bf16_q8h), argmax(&l_fp32_q8h));
+    }
+
+    // 32/32 `DFlash-2` tree greedy parity vs `--no-draft` after `300`-token `BF16` `d_h` prefill:
+    let mut plain_eng = GlimmerCuda::open_default(&g, &sc, 512, 160, false, None, 0, Some(0))?;
+    {
+        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        eng.reset()?;
+        let (spec_ids, spec_st) =
+            eng.chat_stream_with_prediction(&prompt_300, 32, None, None, &[], &mut |_| true)?;
+        plain_eng.reset()?;
+        let (plain_ids, _) = plain_eng.generate_stream(&prompt_300, 32, None, &mut |_| true)?;
+        assert_eq!(spec_ids.len(), 32);
+        assert_eq!(spec_ids, plain_ids, "32/32 DFlash-2 tree greedy parity failed after BF16 d_h prefill");
+        assert!(spec_st.drafted > 0 && spec_st.rounds > 0 && spec_st.accepted > 0);
+    }
+
+    // Multimodal `eval_logits_mm` (`[Text(70), Image(80), Text(150)]` unaligned & `[Text(110), Image(90), Text(100)]` straddling `chunk = 160`):
+    let make_img = |seed: u64, ny: usize, nx: usize, amp: f32| -> model::vision::EncodedImage {
+        let n_tokens = ny * nx;
+        let d = n_embd as usize;
+        let noise = gen_f32(n_tokens * d, seed, 0.08);
+        let dir = gen_f32(d, seed ^ 0x55AA_AA55, amp);
+        let mut raw = vec![0.0f32; n_tokens * d];
+        for r in 0..n_tokens {
+            let r_sc = 1.5 + ((r % 5) as f32) * 0.4;
+            for c in 0..d {
+                raw[r * d + c] = dir[c] * r_sc + noise[r * d + c];
+            }
+        }
+        model::vision::EncodedImage {
+            embds: raw,
+            nx,
+            ny,
+            n_tokens,
+            is_mrope: false,
+            encode_ms: 0.2,
+        }
+    };
+    let img_80 = make_img(0xCAFE_1234, 8, 10, 0.55);
+    let img_90 = make_img(0xBEEF_5678, 9, 10, 0.60);
+    for (case_name, t0_len, img, t1_len) in [
+        ("unaligned_70_80_150", 70usize, &img_80, 150usize),
+        ("straddling_110_90_100", 110usize, &img_90, 100usize),
+    ] {
+        let t0: Vec<u32> = (0..t0_len as u32).map(|i| (i * 13 + 3) % (vocab - 1)).collect();
+        let t1: Vec<u32> = (0..t1_len as u32).map(|i| (i * 23 + 11) % (vocab - 1)).collect();
+        let segs = [
+            model::vision::InputSegment::Text(&t0),
+            model::vision::InputSegment::Image(img),
+            model::vision::InputSegment::Text(&t1),
+        ];
+        eng.reset()?;
+        let (mm_bf16_h, hit0) = eng.eval_logits_mm(&segs)?;
+        assert_eq!(hit0, 0);
+        let mm_fp32_h = {
+            unsafe { std::env::set_var("LUNATIC_NO_BF16_PREFILL_H", "1") };
+            let _guard = EnvVarGuard("LUNATIC_NO_BF16_PREFILL_H");
+            eng.reset()?;
+            let (l, _) = eng.eval_logits_mm(&segs)?;
+            l
+        };
+        let mut flat_no_img = t0.clone();
+        flat_no_img.resize(t0.len() + img.n_tokens, vocab - 1);
+        flat_no_img.extend_from_slice(&t1);
+        eng.reset()?;
+        let (no_img_logits, _) = eng.eval_logits(&flat_no_img)?;
+
+        let cos_mm = cosine(&mm_bf16_h, &mm_fp32_h);
+        let diff_mm = max_abs(&mm_bf16_h, &mm_fp32_h);
+        let delta_img = max_abs(&mm_bf16_h, &no_img_logits);
+        eprintln!(
+            "  [glimmer_bf16_prefill_h mm {case_name}] cos={cos_mm:.7} max_abs={diff_mm:.6} img_delta={delta_img:.6} top1_eq={}",
+            argmax(&mm_bf16_h) == argmax(&mm_fp32_h)
+        );
+        assert!(cos_mm > 0.9995, "mm {case_name} BF16 d_h vs FP32 d_h cosine={cos_mm} <= 0.9995");
+        assert_eq!(argmax(&mm_bf16_h), argmax(&mm_fp32_h), "mm {case_name} top-1 mismatch");
+        assert!(delta_img > 5e-2, "mm {case_name} failed to reflect injected BF16 image embeddings");
+
+        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        eng.reset()?;
+        let (mm_spec_ids, mm_st) = eng.chat_stream_mm(&segs, 32, None, &mut |_| true)?;
+        plain_eng.reset()?;
+        let (mm_plain_ids, _) = plain_eng.chat_stream_mm(&segs, 32, None, &mut |_| true)?;
+        assert_eq!(mm_spec_ids.len(), 32);
+        assert_eq!(mm_spec_ids, mm_plain_ids, "mm {case_name} 32/32 DFlash-2 parity failed");
+        assert!(mm_st.drafted > 0 && mm_st.rounds > 0);
+    }
+
+    // Part 2: `gl_attn_prefill_mxfp8_q256_sm120` (`LUNATIC_MXFP8_FA3_Q256=1`) vs `8`-token `gl_attn_prefill_mxfp8_sm120` (`LUNATIC_MXFP8_FA3_Q256=0`)
+    // across odd/tail `m` (`128, 140, 160, 300`, `chunk = 160`, `n_swa = 64` SWA wrap) + 1-layer `cudaEvent` micro-timing at `M = 4096, pos0 = 0..28672`:
+    for &m_len in &[128usize, 140, 160, 300] {
+        let ids: Vec<u32> = (0..m_len as u32).map(|i| (i * 17 + 5) % (vocab - 1)).collect();
+        let logits_q128 = {
+            unsafe { std::env::set_var("LUNATIC_MXFP8_FA3_Q256", "0") };
+            let _guard = EnvVarGuard("LUNATIC_MXFP8_FA3_Q256");
+            eng.reset()?;
+            let (l, _) = eng.eval_logits(&ids)?;
+            l
+        };
+        let logits_q256 = {
+            unsafe { std::env::set_var("LUNATIC_MXFP8_FA3_Q256", "1") };
+            let _guard = EnvVarGuard("LUNATIC_MXFP8_FA3_Q256");
+            eng.reset()?;
+            let (l, _) = eng.eval_logits(&ids)?;
+            l
+        };
+        let cos_q = cosine(&logits_q256, &logits_q128);
+        let diff_q = max_abs(&logits_q256, &logits_q128);
+        eprintln!(
+            "  [glimmer_mxfp8_fa3_q256 vs q128 m={m_len}] cos={cos_q:.7} max_abs={diff_q:.6} top1_eq={}",
+            argmax(&logits_q256) == argmax(&logits_q128)
+        );
+        assert!(cos_q > 0.9999, "q256 vs q128 m={m_len} cosine={cos_q} <= 0.9999");
+        assert!(diff_q < 2e-3, "q256 vs q128 m={m_len} max_abs={diff_q} >= 2e-3");
+        assert_eq!(argmax(&logits_q256), argmax(&logits_q128));
+    }
+
+    // 1-layer `cudaEvent` micro-benchmark (`M = 4096`, `nh = 32`, `nkv = 2`, `hd = 128`, `BF16` I/O) across `pos0 = 0..28672`:
+    {
+        use cuda::params::GlimmerAttnArgs;
+        use cuda::runtime::{DeviceBuffer, Event, LaunchConfig};
+        let ctx = Context::primary(&dev)?;
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+        let nh = 32usize;
+        let nkv = 2usize;
+        let hd = 128usize;
+        let m_bench = 4096usize;
+        let max_kv_len = 32768usize;
+        let d_q = DeviceBuffer::alloc(&ctx, m_bench * nh * hd * 2)?;
+        let d_gate = DeviceBuffer::alloc(&ctx, m_bench * nh * hd * 2)?;
+        let d_mxfp8_kv = DeviceBuffer::alloc(&ctx, (max_kv_len / 32) * nkv * 8448)?;
+        let d_out128 = DeviceBuffer::alloc(&ctx, m_bench * nh * hd * 2)?;
+        let d_out256 = DeviceBuffer::alloc(&ctx, m_bench * nh * hd * 2)?;
+        let d_frame = DeviceBuffer::alloc(&ctx, 16)?;
+        d_q.zero()?;
+        d_gate.zero()?;
+        d_mxfp8_kv.zero()?;
+
+        for &(is_swa, pos0) in &[
+            (true, 0usize),
+            (true, 28672usize),
+            (false, 0usize),
+            (false, 4096usize),
+            (false, 12288usize),
+            (false, 28672usize),
+        ] {
+            let kv_len = if is_swa { 6208usize } else { max_kv_len };
+            d_frame.write(0, bytemuck::cast_slice(&[pos0 as u32, m_bench as u32, 0u32, 0u32]))?;
+            let mut aa128 = GlimmerAttnArgs {
+                q_out: d_q.ptr(),
+                gate_in: d_gate.ptr(),
+                kv_cache: d_mxfp8_kv.ptr(),
+                out_bf16: d_out128.ptr(),
+                frame: d_frame.ptr(),
+                m: m_bench as i32,
+                layer_slot: 0,
+                kv_len: kv_len as i32,
+                n_head: nh as i32,
+                n_kv: nkv as i32,
+                n_swa: if is_swa { 2048 } else { 0 },
+                split_k_and_flags: 0x10_0000,
+                gate_row_stride: (nh * hd) as i32,
+                eps: 1e-5,
+                rope_base: 500_000.0,
+                kq_scale: (hd as f32).powf(-0.5),
+                ..Default::default()
+            };
+            let mut aa256 = aa128;
+            aa256.out_bf16 = d_out256.ptr();
+            let gx128 = (m_bench as u32).div_ceil(8);
+            let gx256 = (m_bench as u32).div_ceil(16);
+            let iters = 8u32;
+
+            for _ in 0..2 {
+                unsafe {
+                    kernels.launch(
+                        "gl_attn_prefill_mxfp8_sm120",
+                        &LaunchConfig::new([gx128, nkv as u32, 1], [256, 1, 1], &stream),
+                        &mut aa128,
+                    )?;
+                    kernels.launch(
+                        "gl_attn_prefill_mxfp8_q256_sm120",
+                        &LaunchConfig::new([gx256, nkv as u32, 1], [512, 1, 1], &stream),
+                        &mut aa256,
+                    )?;
+                }
+            }
+            stream.synchronize()?;
+
+            let ev_s1 = Event::new_timed(&ctx)?;
+            let ev_e1 = Event::new_timed(&ctx)?;
+            ev_s1.record(&stream)?;
+            for _ in 0..iters {
+                unsafe {
+                    kernels.launch(
+                        "gl_attn_prefill_mxfp8_sm120",
+                        &LaunchConfig::new([gx128, nkv as u32, 1], [256, 1, 1], &stream),
+                        &mut aa128,
+                    )?;
+                }
+            }
+            ev_e1.record(&stream)?;
+            ev_e1.synchronize()?;
+            let ms_q128 = ev_e1.elapsed_ms(&ev_s1)? / (iters as f32);
+
+            let ev_s2 = Event::new_timed(&ctx)?;
+            let ev_e2 = Event::new_timed(&ctx)?;
+            ev_s2.record(&stream)?;
+            for _ in 0..iters {
+                unsafe {
+                    kernels.launch(
+                        "gl_attn_prefill_mxfp8_q256_sm120",
+                        &LaunchConfig::new([gx256, nkv as u32, 1], [512, 1, 1], &stream),
+                        &mut aa256,
+                    )?;
+                }
+            }
+            ev_e2.record(&stream)?;
+            ev_e2.synchronize()?;
+            let ms_q256 = ev_e2.elapsed_ms(&ev_s2)? / (iters as f32);
+            eprintln!(
+                "  [MXFP8 FA3 micro-timing M=4096 swa={is_swa} pos0={pos0:5}] q128={ms_q128:.4} ms  q256={ms_q256:.4} ms  speedup={:.3}x",
+                ms_q128 / ms_q256.max(1e-6)
+            );
+        }
+
+        // Also time `BF16` `d_h` vs `FP32` `d_h` (`M = 4096, dim = 6656`) and 4-tok/CTA vectorized `gl_qk_norm_rope_kv` (`M = 4096, 34 heads`):
+        {
+            use cuda::params::GlimmerElemArgs;
+            let dim_30b = 6656usize;
+            let d_h_buf = DeviceBuffer::alloc(&ctx, m_bench * dim_30b * 4)?;
+            let d_y_bf = DeviceBuffer::alloc(&ctx, m_bench * dim_30b * 2)?;
+            let d_pw = DeviceBuffer::alloc(&ctx, dim_30b * 4)?;
+            let d_nw = DeviceBuffer::alloc(&ctx, dim_30b * 4)?;
+            let d_fp4 = DeviceBuffer::alloc(&ctx, m_bench * (dim_30b / 2))?;
+            let d_sf = DeviceBuffer::alloc(&ctx, m_bench * (dim_30b / 16) + m_bench * 4)?;
+            d_h_buf.zero()?;
+            d_y_bf.zero()?;
+            d_pw.zero()?;
+            d_nw.zero()?;
+            for (label, flags) in [("fp32_d_h", 2i32), ("bf16_d_h", 2i32 | (1 << 17))] {
+                let mut ea = GlimmerElemArgs {
+                    h: d_h_buf.ptr(),
+                    sub_in: d_y_bf.ptr(),
+                    post_norm_w: d_pw.ptr(),
+                    pre_norm_w: d_nw.ptr(),
+                    out_q8: d_fp4.ptr(),
+                    out_ds: d_sf.ptr(),
+                    m: m_bench as i32,
+                    dim: dim_30b as i32,
+                    tap_or_flags: flags,
+                    post_eps: 1e-8,
+                    pre_eps: 1e-5,
+                    ..Default::default()
+                };
+                for _ in 0..4 {
+                    unsafe {
+                        kernels.launch(
+                            "gl_postnorm_res_prenorm_nvfp4_sm120",
+                            &LaunchConfig::new([m_bench as u32, 1, 1], [256, 1, 1], &stream),
+                            &mut ea,
+                        )?;
+                    }
+                }
+                stream.synchronize()?;
+                let es = Event::new_timed(&ctx)?;
+                let ee = Event::new_timed(&ctx)?;
+                es.record(&stream)?;
+                for _ in 0..32 {
+                    unsafe {
+                        kernels.launch(
+                            "gl_postnorm_res_prenorm_nvfp4_sm120",
+                            &LaunchConfig::new([m_bench as u32, 1, 1], [256, 1, 1], &stream),
+                            &mut ea,
+                        )?;
+                    }
+                }
+                ee.record(&stream)?;
+                ee.synchronize()?;
+                eprintln!(
+                    "  [postnorm_res_prenorm M=4096 dim=6656 {label}] {:.4} ms/launch (x104/chunk = {:.2} ms)",
+                    ee.elapsed_ms(&es)? / 32.0,
+                    (ee.elapsed_ms(&es)? / 32.0) * 104.0
+                );
+            }
+        }
+    }
+
+    // Part 3: Backward in-place SWA rewind hazard (`step_m1` rewind after `!already_live` `PrefixSlot` restore > `n_swa`):
+    // Assert `mxfp8_shadow_valid_pos().1 == 0` right after backward rewind and exact subsequent prefill parity.
+    {
+        let mut rw_eng = GlimmerCuda::open_default(&g, &sc, 512, 160, true, None, 0, Some(0))?;
+        let pfx_160: Vec<u32> = (0..160u32).map(|i| (i * 11 + 3) % (vocab - 1)).collect();
+        let mid_260: Vec<u32> = (0..260u32).map(|i| (i * 29 + 17) % (vocab - 1)).collect();
+        let ext_160: Vec<u32> = (0..160u32).map(|i| (i * 7 + 23) % (vocab - 1)).collect();
+        let tail_160: Vec<u32> = (0..160u32).map(|i| (i * 13 + 31) % (vocab - 1)).collect();
+
+        // 1. Prefill `pfx_160` (`> n_swa = 64`) and checkpoint into `PrefixSlot`.
+        let _ = rw_eng.eval_logits(&pfx_160)?;
+        rw_eng.save_prefix_ckpt()?;
+
+        // 2. Extend `pfx_160` to `420` tokens (`420 > swa_ring_len = 288`), preserving `gpu_kv_tokens[..160] == pfx_160`
+        //    while wrapping and overwriting MXFP8 SWA shadow `[0..132)` (including `[64..96)`).
+        let mut branch_420 = pfx_160.clone();
+        branch_420.extend_from_slice(&mid_260);
+        let (_, hit_b160) = rw_eng.eval_logits(&branch_420)?;
+        assert_eq!(hit_b160, 160);
+
+        // 3. `!already_live` `PrefixSlot` restore at `hit = 160` + `ext_160` (`[160..320)`):
+        //    `swa_floor = (160 - 64) & !31 = 96`, so MXFP8 SWA shadow `[64..96)` is NOT repacked while `mxfp8_swa_valid_pos` becomes `320`.
+        let mut restore_320 = pfx_160.clone();
+        restore_320.extend_from_slice(&ext_160);
+        let (_, hit_160) = rw_eng.eval_logits(&restore_320)?;
+        assert_eq!(hit_160, 160);
+        if sm == Sm::Sm121a {
+            assert_eq!(rw_eng.mxfp8_shadow_valid_pos(), (320, 320));
+        }
+
+        // 4. Backward in-place `step_m1` rewind to `pos = 135` (`135 - 64 = 71` inside `[64..96)`!):
+        let rewind_tok = pfx_160[135];
+        let _ = rw_eng.step_m1(rewind_tok, 135)?;
+        if sm == Sm::Sm121a {
+            assert_eq!(
+                rw_eng.mxfp8_shadow_valid_pos(),
+                (135, 0),
+                "backward rewind from 320 to 135 must reset mxfp8_swa_valid_pos to 0 (not clamp to 135)"
+            );
+        }
+        rw_eng.save_prefix_ckpt()?;
+
+        // 5. `already_live` continuation `eval_logits` (`[136..296)`, `m = 160 >= 128`) must repack `[64..296)` and match cold FP16 oracle!
+        let mut rewound_296 = pfx_160[..136].to_vec();
+        rewound_296.extend_from_slice(&tail_160);
+        let (logits_rw_got, hit_136) = rw_eng.eval_logits(&rewound_296)?;
+        assert_eq!(hit_136, 136);
+
+        let logits_rw_ref = {
+            unsafe { std::env::set_var("LUNATIC_NO_MXFP8_FA3", "1") };
+            let _guard = EnvVarGuard("LUNATIC_NO_MXFP8_FA3");
+            let mut ref_eng = GlimmerCuda::open_default(&g, &sc, 512, 160, true, None, 0, Some(0))?;
+            let (l, _) = ref_eng.eval_logits(&rewound_296)?;
+            l
+        };
+        let cos_rw = cosine(&logits_rw_got, &logits_rw_ref);
+        let diff_rw = max_abs(&logits_rw_got, &logits_rw_ref);
+        eprintln!(
+            "  [backward SWA rewind 320->135->296] cos={cos_rw:.7} max_abs={diff_rw:.6} top1_eq={}",
+            argmax(&logits_rw_got) == argmax(&logits_rw_ref)
+        );
+        assert!(cos_rw > 0.9995, "backward SWA rewind prefill cosine={cos_rw} <= 0.9995");
+        assert!(diff_rw < 2.5e-2, "backward SWA rewind prefill max_abs={diff_rw} >= 2.5e-2");
+        assert_eq!(argmax(&logits_rw_got), argmax(&logits_rw_ref));
+    }
+
+    Ok(())
+}
+
 
 

@@ -1570,7 +1570,7 @@ impl GlimmerCuda {
         }
         let ps = self.mxfp8_swa_valid_pos.load(Ordering::Relaxed);
         if ps > pos {
-            self.mxfp8_swa_valid_pos.store(pos, Ordering::Relaxed);
+            self.mxfp8_swa_valid_pos.store(0, Ordering::Relaxed);
         }
     }
 
@@ -2199,6 +2199,7 @@ impl GlimmerCuda {
 
         const GL_ATTN_FLAG_BF16_IO: i32 = 0x10_0000;
         const GL_TAP_POSTNORM_BF16_IN: i32 = 1 << 16;
+        const GL_ELEM_FLAG_BF16_H: i32 = 1 << 17;
 
         let w4a4_qkvg_prequant = if self.kernels.sm == Sm::Sm121a
             && m >= 128
@@ -2220,6 +2221,7 @@ impl GlimmerCuda {
             None
         };
         let w4a4_attn_prefill = w4a4_qkvg_prequant.is_some();
+        let bf16_h = w4a4_attn_prefill && !env_flag("LUNATIC_NO_BF16_PREFILL_H");
         let m_pad8 = (m + 7) & !7;
         let q_threads_h = if h >= 4096 || (h / 64) > 128 { 256u32 } else { 128u32 };
 
@@ -2239,7 +2241,7 @@ impl GlimmerCuda {
                 out_ds: x_sf_h_ptr,
                 m: m as i32,
                 dim: h as i32,
-                tap_or_flags: -1,
+                tap_or_flags: if bf16_h { GL_ELEM_FLAG_BF16_H } else { -1 },
                 n_taps,
                 post_eps: self.cfg.post_norm_eps,
                 pre_eps: self.cfg.rms_eps,
@@ -2256,9 +2258,19 @@ impl GlimmerCuda {
                 if span_m == 0 {
                     continue;
                 }
-                self.scratch
-                    .d_h
-                    .write_async(row_off * h * 4, bytemuck::cast_slice(img_f32), &self.stream)?;
+                if bf16_h {
+                    let img_bf16: Vec<u16> = img_f32
+                        .iter()
+                        .map(|&x| half::bf16::from_f32(x).to_bits())
+                        .collect();
+                    self.scratch
+                        .d_h
+                        .write_async(row_off * h * 2, bytemuck::cast_slice(&img_bf16), &self.stream)?;
+                } else {
+                    self.scratch
+                        .d_h
+                        .write_async(row_off * h * 4, bytemuck::cast_slice(img_f32), &self.stream)?;
+                }
                 let mut mm_emb_fp4 = GlimmerElemArgs {
                     tokens: 0,
                     embed_w: 0,
@@ -2272,7 +2284,7 @@ impl GlimmerCuda {
                     out_ds: x_sf_h_ptr,
                     m: m as i32,
                     dim: h as i32,
-                    tap_or_flags: row_off as i32,
+                    tap_or_flags: (row_off as i32) | if bf16_h { GL_ELEM_FLAG_BF16_H } else { 0 },
                     n_taps: span_m as i32,
                     post_eps: self.cfg.post_norm_eps,
                     pre_eps: self.cfg.rms_eps,
@@ -2499,9 +2511,14 @@ impl GlimmerCuda {
             };
 
             unsafe {
+                let qk_gy = if w4a4_attn_prefill && !layer_kv_q8 && m > 1 {
+                    (m as u32).div_ceil(4)
+                } else {
+                    m as u32
+                };
                 self.kernels.launch(
                     "gl_qk_norm_rope_kv",
-                    &pdl_cfg([(nh + nkv) as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
+                    &pdl_cfg([(nh + nkv) as u32, qk_gy, 1], [128, 1, 1], &self.stream, use_pdl),
                     &mut aa,
                 )?;
                 if use_mxfp8_fa3 {
@@ -2531,13 +2548,29 @@ impl GlimmerCuda {
                             &mut pack_args,
                         )?;
                     }
-                    let gx = (m as u32).div_ceil(toks_per_cta as u32);
+                    // GB10 micro-timing (`M = 4096`): 8-tok `2 CTAs/SM` hides `__syncthreads()` across co-resident CTAs (`12-23%` faster than `1 CTA/SM` q256).
+                    let use_mxfp8_fa3_q256 = match std::env::var("LUNATIC_MXFP8_FA3_Q256").ok().as_deref() {
+                        Some("1" | "true" | "on") => true,
+                        Some("0" | "false" | "off") => false,
+                        _ => false,
+                    };
                     aa.kv_cache = shadow_ptr;
-                    self.kernels.launch(
-                        "gl_attn_prefill_mxfp8_sm120",
-                        &LaunchConfig::new([gx, nkv as u32, 1], [256, 1, 1], &self.stream),
-                        &mut aa,
-                    )?;
+                    if use_mxfp8_fa3_q256 {
+                        let toks_per_cta_256 = (256 / group).max(1);
+                        let gx = (m as u32).div_ceil(toks_per_cta_256 as u32);
+                        self.kernels.launch(
+                            "gl_attn_prefill_mxfp8_q256_sm120",
+                            &LaunchConfig::new([gx, nkv as u32, 1], [512, 1, 1], &self.stream),
+                            &mut aa,
+                        )?;
+                    } else {
+                        let gx = (m as u32).div_ceil(toks_per_cta as u32);
+                        self.kernels.launch(
+                            "gl_attn_prefill_mxfp8_sm120",
+                            &LaunchConfig::new([gx, nkv as u32, 1], [256, 1, 1], &self.stream),
+                            &mut aa,
+                        )?;
+                    }
                 } else if use_split_k_path {
                     if wide_q256 {
                         let wide_toks = (256 / group).max(1);
@@ -2655,6 +2688,8 @@ impl GlimmerCuda {
                 _ => None,
             };
             if let Some((x_fp4_ptr, x_sf_ptr)) = prequant_gu {
+                let post_attn_flags = (if w4a4_attn_prefill { 2 } else { 0 })
+                    | (if bf16_h { GL_ELEM_FLAG_BF16_H } else { 0 });
                 let mut post_attn_fp4 = GlimmerElemArgs {
                     tokens: 0,
                     embed_w: 0,
@@ -2668,7 +2703,7 @@ impl GlimmerCuda {
                     out_ds: x_sf_ptr,
                     m: m as i32,
                     dim: h as i32,
-                    tap_or_flags: if w4a4_attn_prefill { 2 } else { -1 },
+                    tap_or_flags: if post_attn_flags != 0 { post_attn_flags } else { -1 },
                     n_taps,
                     post_eps: self.cfg.post_norm_eps,
                     pre_eps: self.cfg.rms_eps,
@@ -2884,7 +2919,9 @@ impl GlimmerCuda {
                     out_ds: next_sf,
                     m: m as i32,
                     dim: h as i32,
-                    tap_or_flags: (lw.tap_slot & 0xFFFF) | GL_TAP_POSTNORM_BF16_IN,
+                    tap_or_flags: (lw.tap_slot & 0xFFFF)
+                        | GL_TAP_POSTNORM_BF16_IN
+                        | if bf16_h { GL_ELEM_FLAG_BF16_H } else { 0 },
                     n_taps,
                     post_eps: self.cfg.post_norm_eps,
                     pre_eps: self.cfg.rms_eps,
@@ -2919,7 +2956,11 @@ impl GlimmerCuda {
                     out_ds: post_ds_ptr,
                     m: m as i32,
                     dim: h as i32,
-                    tap_or_flags: lw.tap_slot,
+                    tap_or_flags: if bf16_h {
+                        (lw.tap_slot & 0xFFFF) | GL_ELEM_FLAG_BF16_H
+                    } else {
+                        lw.tap_slot
+                    },
                     n_taps,
                     post_eps: self.cfg.post_norm_eps,
                     pre_eps: self.cfg.rms_eps,

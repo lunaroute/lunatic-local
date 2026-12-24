@@ -2476,8 +2476,8 @@ pub struct GlimmerAttnArgs {
     pub n_head: i32,
     pub n_kv: i32,
     pub n_swa: i32,            // 0 = global NoPE, >0 = sliding window (2048)
-    pub split_k_and_flags: i32,// [15:0]=split_k, bit 16=kv_q8, bit 17=use_rope, bit 18=fused_qkvg
-    pub gate_row_stride: i32,  // floats between token rows in gate_in
+    pub split_k_and_flags: i32,// [15:0]=split_k, bit 16=kv_q8, bit 17=use_rope, bit 18=fused_qkvg, bit 19=wide_q256, bit 20=bf16_io
+    pub gate_row_stride: i32,  // elements between token rows in gate_in (f32, or bf16 when bit 20 is set)
     pub eps: f32,
     pub rope_base: f32,
     pub kq_scale: f32,

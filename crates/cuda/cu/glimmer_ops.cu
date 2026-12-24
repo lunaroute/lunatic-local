@@ -44,6 +44,7 @@ struct GlimmerElemArgs {
 //                               are `bf16_t*` (with `gate_row_stride` still in elements, e.g. `8704` fused / `4096` split).
 #define GL_ATTN_FLAG_BF16_IO 0x100000
 #define GL_TAP_POSTNORM_BF16_IN (1 << 16)
+#define GL_ELEM_FLAG_BF16_H (1 << 17)
 
 struct GlimmerAttnArgs {
     float* q_out;
@@ -119,6 +120,22 @@ LF_DEV uint32_t gl_pack_bf16x2(float a, float b) {
 
 LF_DEV float gl_bf2_lo(uint32_t w) { return __uint_as_float((w & 0xFFFFu) << 16); }
 LF_DEV float gl_bf2_hi(uint32_t w) { return __uint_as_float(w & 0xFFFF0000u); }
+
+LF_DEV void gl_unpack_bf16x8(uint4 u, float (&v)[8]) {
+    v[0] = gl_bf2_lo(u.x); v[1] = gl_bf2_hi(u.x);
+    v[2] = gl_bf2_lo(u.y); v[3] = gl_bf2_hi(u.y);
+    v[4] = gl_bf2_lo(u.z); v[5] = gl_bf2_hi(u.z);
+    v[6] = gl_bf2_lo(u.w); v[7] = gl_bf2_hi(u.w);
+}
+
+LF_DEV uint4 gl_pack_bf16x8(const float (&v)[8]) {
+    return make_uint4(
+        gl_pack_bf16x2(v[0], v[1]),
+        gl_pack_bf16x2(v[2], v[3]),
+        gl_pack_bf16x2(v[4], v[5]),
+        gl_pack_bf16x2(v[6], v[7])
+    );
+}
 
 LF_DEV void gl_load_q2(const float* q_out, int64_t row_off128, int d, bool bf16_io, float& q0, float& q1) {
     if (bf16_io) {
@@ -592,9 +609,12 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_postnorm_res_tap_prenorm
 
     const float* yrow = a.sub_in + (int64_t)row * a.dim;
     float* hrow = a.h + (int64_t)row * a.dim;
-    bool do_tap = (a.tap_or_flags >= 0) && (a.taps_bf16 != nullptr) && (a.tap_or_flags < a.n_taps);
+    bf16_t* hrow_bf = ((bf16_t*)a.h) + (int64_t)row * a.dim;
+    int tap_slot = (a.tap_or_flags == -1) ? -1 : (int)(int16_t)(a.tap_or_flags & 0xFFFF);
+    bool bf16_h = (a.tap_or_flags != -1) && ((a.tap_or_flags & GL_ELEM_FLAG_BF16_H) != 0);
+    bool do_tap = (tap_slot >= 0) && (a.taps_bf16 != nullptr) && (tap_slot < a.n_taps);
     bf16_t* tap_dst = do_tap
-        ? (a.taps_bf16 + ((int64_t)row * a.n_taps + a.tap_or_flags) * a.dim)
+        ? (a.taps_bf16 + ((int64_t)row * a.n_taps + tap_slot) * a.dim)
         : nullptr;
 
     // Ultra-fast `float4` (`128`-bit `LDG.128` / `STG.128`) register-cached path when `!out_q8` (`bdim == 512, dim <= 8192`)!
@@ -602,6 +622,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_postnorm_res_tap_prenorm
         int n4 = a.dim >> 2;
         const float4* y4 = (const float4*)yrow;
         float4* h4 = (float4*)hrow;
+        uint2* h2_bf = (uint2*)hrow_bf;
         const float4* pw4 = (const float4*)a.post_norm_w;
         const float4* nw4 = (const float4*)a.pre_norm_w;
         uint2* out_u2 = (uint2*)(a.out_bf16 + (int64_t)row * a.dim);
@@ -615,7 +636,13 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_postnorm_res_tap_prenorm
             int i4 = tid + k * 512;
             if (i4 < n4) {
                 float4 yv = __ldg(y4 + i4);
-                float4 hv = __ldg(h4 + i4);
+                float4 hv;
+                if (bf16_h) {
+                    uint2 u = __ldg(h2_bf + i4);
+                    hv = make_float4(gl_bf2_lo(u.x), gl_bf2_hi(u.x), gl_bf2_lo(u.y), gl_bf2_hi(u.y));
+                } else {
+                    hv = __ldg(h4 + i4);
+                }
                 ry[k] = yv;
                 rh[k] = hv;
                 ss_y += yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
@@ -645,9 +672,14 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_postnorm_res_tap_prenorm
                 hv.z = fmaf(ry[k].z * sc_y, pw.z, rh[k].z);
                 hv.w = fmaf(ry[k].w * sc_y, pw.w, rh[k].w);
                 rh[k] = hv;
-                h4[i4] = hv;
+                uint2 packed_h = make_uint2(gl_pack_bf16x2(hv.x, hv.y), gl_pack_bf16x2(hv.z, hv.w));
+                if (bf16_h) {
+                    h2_bf[i4] = packed_h;
+                } else {
+                    h4[i4] = hv;
+                }
                 if (tap_u2) {
-                    tap_u2[i4] = make_uint2(gl_pack_bf16x2(hv.x, hv.y), gl_pack_bf16x2(hv.z, hv.w));
+                    tap_u2[i4] = packed_h;
                 }
                 ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
             }
@@ -686,7 +718,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_postnorm_res_tap_prenorm
             int i = tid + k * 512;
             if (i < a.dim) {
                 float yv = __ldg(yrow + i);
-                float hv = __ldg(hrow + i);
+                float hv = bf16_h ? lf_bf(__ldg(hrow_bf + i)) : __ldg(hrow + i);
                 ry[k] = yv;
                 rh[k] = hv;
                 ss_y += yv * yv;
@@ -711,7 +743,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_postnorm_res_tap_prenorm
             if (i < a.dim) {
                 float hv = rh[k] + ry[k] * sc_y * __ldg(a.post_norm_w + i);
                 rh[k] = hv;
-                hrow[i] = hv;
+                if (bf16_h) hrow_bf[i] = lf_tobf(hv); else hrow[i] = hv;
                 if (tap_dst) tap_dst[i] = lf_tobf(hv);
                 ss_h += hv * hv;
             }
@@ -756,8 +788,9 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_postnorm_res_tap_prenorm
 
     float ss_h = 0.f;
     for (int i = tid; i < a.dim; i += bdim) {
-        float hv = hrow[i] + yrow[i] * sc_y * __ldg(a.post_norm_w + i);
-        hrow[i] = hv;
+        float h_prev = bf16_h ? lf_bf(hrow_bf[i]) : hrow[i];
+        float hv = h_prev + yrow[i] * sc_y * __ldg(a.post_norm_w + i);
+        if (bf16_h) hrow_bf[i] = lf_tobf(hv); else hrow[i] = hv;
         if (tap_dst) tap_dst[i] = lf_tobf(hv);
         ss_h += hv * hv;
     }
@@ -774,7 +807,8 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_postnorm_res_tap_prenorm
     int64_t r_ds = (int64_t)row * (a.dim >> 4);
     for (int b32 = wid; b32 < n_b32; b32 += n_warps) {
         int col = b32 * 32 + lane;
-        float v = hrow[col] * sc_h * __ldg(a.pre_norm_w + col);
+        float hv = bf16_h ? lf_bf(hrow_bf[col]) : hrow[col];
+        float v = hv * sc_h * __ldg(a.pre_norm_w + col);
         gl_warp_store_bf16_q8(v, r_elem + b32 * 32, r_ds + b32 * 2, a.out_bf16, a.out_q8, a.out_ds);
     }
     lf_pdl_launch();
@@ -782,16 +816,11 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_postnorm_res_tap_prenorm
 
 // 3. Per-head `hd = 128` Q/K RMSNorm + conditional normal interleaved RoPE (`(2*i, 2*i+1)`, `theta = 500000`)
 // + KV cache write (uncompressed FP16 when `kv_q8 == false`, `Q8_0` when `kv_q8 == true`).
-// `grid = [n_head + n_kv, M, 1], block = [128, 1, 1]`.
+// `grid = [n_head + n_kv, M (or ceil(M / 4) when bf16_io && !kv_q8), 1], block = [128, 1, 1]`.
 extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv(const __grid_constant__ GlimmerAttnArgs a) {
     lf_pdl_wait();
-    __shared__ float sm_ss[4];
-    __shared__ float sm_vec[128];
-    __shared__ uint32_t sm_sc[4];
-
     int wg = (int)blockIdx.x;
-    int tok = (int)blockIdx.y;
-    if (tok >= a.m || wg >= a.n_head + a.n_kv) { lf_pdl_launch(); return; }
+    if (wg >= a.n_head + a.n_kv || a.m <= 0) { lf_pdl_launch(); return; }
 
     int tid = (int)threadIdx.x; // 0..127
     int wid = tid >> 5;         // 0..3
@@ -800,6 +829,100 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv(const __
     bool use_rope = (a.split_k_and_flags & 0x20000) != 0;
     bool fused = (a.split_k_and_flags & 0x40000) != 0;
     bool bf16_io = (a.split_k_and_flags & GL_ATTN_FLAG_BF16_IO) != 0;
+    int q_dim = a.n_head * 128;
+    int kv_dim = a.n_kv * 128;
+    int qkvg_stride = q_dim + 2 * kv_dim + q_dim;
+
+    // Vectorized warp-only `uint2` (`bf16x4` / `half2x2`) + `float4` (`qk_norms`) fast path (`0` SMEM, `0` `__syncthreads()`!):
+    if (bf16_io && !kv_q8) {
+        bool multi_tok = (int)gridDim.y < a.m;
+        int tok = multi_tok ? ((int)blockIdx.y * 4 + wid) : (int)blockIdx.y;
+        if (tok >= a.m) { lf_pdl_launch(); return; }
+
+        uint32_t pos = a.frame[0] + (uint32_t)tok;
+        uint32_t rope_pos = pos;
+        if (a.frame[2] == 2u) {
+            const uint64_t* masks64 = (const uint64_t*)(a.frame + 4);
+            rope_pos = a.frame[0] + (uint32_t)__popcll(masks64[tok]) - 1u;
+        } else if (a.frame[2] != 0u) {
+            rope_pos = a.frame[0] + (uint32_t)__popc(a.frame[3 + tok]) - 1u;
+        }
+
+        float sn0 = 0.f, cs0 = 1.f, sn1 = 0.f, cs1 = 1.f;
+        if (use_rope && (multi_tok || wid == 0)) {
+            int p0 = 2 * lane;
+            int p1 = 2 * lane + 1;
+            __sincosf((float)rope_pos * powf(a.rope_base, -(float)(p0 * 2) * (1.f / 128.f)), &sn0, &cs0);
+            __sincosf((float)rope_pos * powf(a.rope_base, -(float)(p1 * 2) * (1.f / 128.f)), &sn1, &cs1);
+        }
+
+        if (wg < a.n_head) {
+            if (!multi_tok && wid != 0) { lf_pdl_launch(); return; }
+            int h = wg;
+            int64_t q_off = fused
+                ? ((int64_t)tok * qkvg_stride + h * 128)
+                : (((int64_t)tok * a.n_head + h) * 128);
+            uint2 qu = __ldg(((const uint2*)(((const bf16_t*)a.qkvg_or_q) + q_off)) + lane);
+            float q0 = gl_bf2_lo(qu.x), q1 = gl_bf2_hi(qu.x), q2 = gl_bf2_lo(qu.y), q3 = gl_bf2_hi(qu.y);
+            float ss = lf_warp_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+            float sc = rsqrtf(ss * (1.f / 128.f) + a.eps);
+            float4 nw = __ldg(((const float4*)a.qk_norms) + lane);
+            float x0 = q0 * sc * nw.x, x1 = q1 * sc * nw.y, x2 = q2 * sc * nw.z, x3 = q3 * sc * nw.w;
+            if (use_rope) {
+                float r0 = x0 * cs0 - x1 * sn0, r1 = x0 * sn0 + x1 * cs0;
+                float r2 = x2 * cs1 - x3 * sn1, r3 = x2 * sn1 + x3 * cs1;
+                x0 = r0; x1 = r1; x2 = r2; x3 = r3;
+            }
+            uint2* q_dst2 = (uint2*)(((bf16_t*)a.q_out) + ((int64_t)tok * a.n_head + h) * 128);
+            q_dst2[lane] = make_uint2(gl_pack_bf16x2(x0, x1), gl_pack_bf16x2(x2, x3));
+        } else {
+            int kh = wg - a.n_head;
+            int64_t k_off = fused
+                ? ((int64_t)tok * qkvg_stride + q_dim + kh * 128)
+                : (((int64_t)tok * a.n_kv + kh) * 128);
+            int64_t v_off = fused
+                ? ((int64_t)tok * qkvg_stride + q_dim + kv_dim + kh * 128)
+                : (((int64_t)tok * a.n_kv + kh) * 128);
+            int64_t slot_stride = 2LL * a.n_kv * 64;
+            uint32_t slot = (a.n_swa > 0) ? (pos % (uint32_t)a.kv_len) : pos;
+            uint32_t* k_dst = a.kv_cache + ((int64_t)a.layer_slot * a.kv_len + slot) * slot_stride + (int64_t)kh * 64;
+            uint32_t* v_dst = k_dst + (int64_t)a.n_kv * 64;
+
+            if (multi_tok || wid == 0) {
+                const bf16_t* k_src = (fused ? (const bf16_t*)a.qkvg_or_q : (const bf16_t*)a.k_in) + k_off;
+                uint2 ku = __ldg(((const uint2*)k_src) + lane);
+                float k0 = gl_bf2_lo(ku.x), k1 = gl_bf2_hi(ku.x), k2 = gl_bf2_lo(ku.y), k3 = gl_bf2_hi(ku.y);
+                float ss = lf_warp_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+                float sc = rsqrtf(ss * (1.f / 128.f) + a.eps);
+                float4 nw = __ldg(((const float4*)(a.qk_norms + 128)) + lane);
+                float x0 = k0 * sc * nw.x, x1 = k1 * sc * nw.y, x2 = k2 * sc * nw.z, x3 = k3 * sc * nw.w;
+                if (use_rope) {
+                    float r0 = x0 * cs0 - x1 * sn0, r1 = x0 * sn0 + x1 * cs0;
+                    float r2 = x2 * cs1 - x3 * sn1, r3 = x2 * sn1 + x3 * cs1;
+                    x0 = r0; x1 = r1; x2 = r2; x3 = r3;
+                }
+                ((uint2*)k_dst)[lane] = make_uint2(gl_pack_half2(x0, x1), gl_pack_half2(x2, x3));
+            }
+            if (multi_tok || wid == 1) {
+                const bf16_t* v_src = (fused ? (const bf16_t*)a.qkvg_or_q : (const bf16_t*)a.v_in) + v_off;
+                uint2 vu = __ldg(((const uint2*)v_src) + lane);
+                ((uint2*)v_dst)[lane] = make_uint2(
+                    gl_pack_half2(gl_bf2_lo(vu.x), gl_bf2_hi(vu.x)),
+                    gl_pack_half2(gl_bf2_lo(vu.y), gl_bf2_hi(vu.y))
+                );
+            }
+        }
+        lf_pdl_launch();
+        return;
+    }
+
+    __shared__ float sm_ss[4];
+    __shared__ float sm_vec[128];
+    __shared__ uint32_t sm_sc[4];
+
+    int tok = (int)blockIdx.y;
+    if (tok >= a.m) { lf_pdl_launch(); return; }
+
     uint32_t pos = a.frame[0] + (uint32_t)tok;
     uint32_t rope_pos = pos;
     if (a.frame[2] == 2u) {
@@ -808,10 +931,6 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv(const __
     } else if (a.frame[2] != 0u) {
         rope_pos = a.frame[0] + (uint32_t)__popc(a.frame[3 + tok]) - 1u;
     }
-
-    int q_dim = a.n_head * 128;
-    int kv_dim = a.n_kv * 128;
-    int qkvg_stride = q_dim + 2 * kv_dim + q_dim;
 
     if (wg < a.n_head) {
         int h = wg;
@@ -2663,6 +2782,404 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_attn_prefill_mxfp8_sm120
 #endif
 }
 
+// 5a-mxfp8-q256. `16`-token (`256`-query, `512` threads = `16` warps, `1 CTA/SM`, `16.5 KiB` SMEM, `0` spills)
+// Blackwell `QMMA.MXFP8.16832` GQA-Grouped FlashAttention-3 Prefill, halving MXFP8 KV DRAM/L2 traffic vs `q128`.
+extern "C" __global__ __launch_bounds__(512, 1) void gl_attn_prefill_mxfp8_q256_sm120(
+    const __grid_constant__ GlimmerAttnArgs a
+) {
+#if LF_ARCH < 1200
+    (void)a;
+#else
+    union SharedFa3Mxfp8Q256 {
+        struct {
+            uint32_t k[2][32][32];
+            uint32_t vt[2][128][8];
+            uint32_t ks[2][32];
+            uint8_t vs[2][128];
+        } kv;
+        float out[16][132];
+    };
+    struct SharedInvFa3Q256 {
+        const uint8_t* layer_base;
+        int k_hi;
+        int q_pos_min;
+        int q_pos_max;
+        int total_q;
+        int group;
+        int tok_base;
+        int n_blk32;
+    };
+    __shared__ __align__(128) SharedFa3Mxfp8Q256 sm;
+    __shared__ SharedInvFa3Q256 s_inv;
+
+    int kh = (int)blockIdx.y;
+    if (kh >= a.n_kv || a.m <= 0) return;
+
+    int group_init = a.n_head / a.n_kv;
+    int toks_per_cta = max(1, 256 / group_init);
+    int num_q_blocks = (a.m + toks_per_cta - 1) / toks_per_cta;
+    int q_blk = num_q_blocks - 1 - (int)blockIdx.x;
+    if (q_blk < 0) return;
+    int tok_base_init = q_blk * toks_per_cta;
+    if (tok_base_init >= a.m) return;
+    int n_toks = min(toks_per_cta, a.m - tok_base_init);
+    int total_q_init = n_toks * group_init;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    int base_pos_init = (int)a.frame[0] + tok_base_init;
+    int k_lo_raw = (a.n_swa > 0 && base_pos_init + 1 > a.n_swa) ? (base_pos_init + 1 - a.n_swa) : 0;
+    int k_lo = k_lo_raw & ~31;
+    constexpr int64_t BLK_BYTES = 8448;
+    if (tid == 0) {
+        int nb = a.kv_len >> 5;
+        s_inv.layer_base = ((const uint8_t*)a.kv_cache) + (int64_t)a.layer_slot * nb * a.n_kv * BLK_BYTES;
+        s_inv.k_hi = base_pos_init + n_toks - 1;
+        s_inv.q_pos_min = base_pos_init;
+        s_inv.q_pos_max = base_pos_init + n_toks - 1;
+        s_inv.total_q = total_q_init;
+        s_inv.group = group_init;
+        s_inv.tok_base = tok_base_init;
+        s_inv.n_blk32 = nb;
+    }
+
+    int q_idx_a = wid * 16 + g;
+    int q_idx_b = q_idx_a + 8;
+    constexpr float LOG2E = 1.4426950408889634074f;
+
+    uint32_t q_ra[4][4];
+    uint32_t q_sfa_packed = 0u;
+    {
+        bool bf16_io = (a.split_k_and_flags & GL_ATTN_FLAG_BF16_IO) != 0;
+        int q_tok_a = q_idx_a / group_init;
+        int q_hd_a  = kh * group_init + (q_idx_a - q_tok_a * group_init);
+        int q_tok_b = q_idx_b / group_init;
+        int q_hd_b  = kh * group_init + (q_idx_b - q_tok_b * group_init);
+        int64_t qoff_a = ((int64_t)(tok_base_init + q_tok_a) * a.n_head + q_hd_a) * 128;
+        int64_t qoff_b = ((int64_t)(tok_base_init + q_tok_b) * a.n_head + q_hd_b) * 128;
+        bool has_a = (q_idx_a < total_q_init);
+        bool has_b = (q_idx_b < total_q_init);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            int d0 = 32 * ks + 4 * t;
+            int d1 = d0 + 16;
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+            if (has_a) {
+                gl_load_q2(a.q_out, qoff_a, d0,     bf16_io, a0, a1);
+                gl_load_q2(a.q_out, qoff_a, d0 + 2, bf16_io, a2, a3);
+                gl_load_q2(a.q_out, qoff_a, d1,     bf16_io, a4, a5);
+                gl_load_q2(a.q_out, qoff_a, d1 + 2, bf16_io, a6, a7);
+            }
+            float amax_a = fmaxf(
+                fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3))),
+                fmaxf(fmaxf(fabsf(a4), fabsf(a5)), fmaxf(fabsf(a6), fabsf(a7)))
+            );
+            amax_a = fmaxf(amax_a, __shfl_xor_sync(0xffffffffu, amax_a, 1));
+            amax_a = fmaxf(amax_a, __shfl_xor_sync(0xffffffffu, amax_a, 2));
+            uint32_t ue8_a;
+            float inv_a;
+            gl_ceil_ue8m0_sm120(amax_a, ue8_a, inv_a);
+
+            float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
+            float b4 = 0.f, b5 = 0.f, b6 = 0.f, b7 = 0.f;
+            if (has_b) {
+                gl_load_q2(a.q_out, qoff_b, d0,     bf16_io, b0, b1);
+                gl_load_q2(a.q_out, qoff_b, d0 + 2, bf16_io, b2, b3);
+                gl_load_q2(a.q_out, qoff_b, d1,     bf16_io, b4, b5);
+                gl_load_q2(a.q_out, qoff_b, d1 + 2, bf16_io, b6, b7);
+            }
+            float amax_b = fmaxf(
+                fmaxf(fmaxf(fabsf(b0), fabsf(b1)), fmaxf(fabsf(b2), fabsf(b3))),
+                fmaxf(fmaxf(fabsf(b4), fabsf(b5)), fmaxf(fabsf(b6), fabsf(b7)))
+            );
+            amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, 1));
+            amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, 2));
+            uint32_t ue8_b;
+            float inv_b;
+            gl_ceil_ue8m0_sm120(amax_b, ue8_b, inv_b);
+
+            q_ra[ks][0] = gl_f32x4_to_e4m3x4_sm120(a0 * inv_a, a1 * inv_a, a2 * inv_a, a3 * inv_a);
+            q_ra[ks][1] = gl_f32x4_to_e4m3x4_sm120(b0 * inv_b, b1 * inv_b, b2 * inv_b, b3 * inv_b);
+            q_ra[ks][2] = gl_f32x4_to_e4m3x4_sm120(a4 * inv_a, a5 * inv_a, a6 * inv_a, a7 * inv_a);
+            q_ra[ks][3] = gl_f32x4_to_e4m3x4_sm120(b4 * inv_b, b5 * inv_b, b6 * inv_b, b7 * inv_b);
+            uint32_t sfa_ks = (lane & 1) ? ue8_b : ue8_a;
+            q_sfa_packed |= (sfa_ks & 0xFFu) << (8 * ks);
+        }
+    }
+    __syncthreads();
+
+    float M[2] = {-FLT_MAX, -FLT_MAX};
+    float l[2] = {0.f, 0.f};
+    float o[16][4];
+#pragma unroll
+    for (int dp = 0; dp < 16; ++dp) {
+        o[dp][0] = o[dp][1] = o[dp][2] = o[dp][3] = 0.f;
+    }
+
+    auto issue_mxfp8_kv_stage = [&](int st_i, int k_base) {
+        int blk32 = k_base >> 5;
+        int blk_slot = (a.n_swa > 0) ? (blk32 % s_inv.n_blk32) : blk32;
+        const uint8_t* blk_p = s_inv.layer_base + ((int64_t)blk_slot * a.n_kv + (int)blockIdx.y) * BLK_BYTES;
+        if (tid < 256) {
+            int kr = tid >> 3;
+            int ku4 = tid & 7;
+            gl_cp_async16_pred(&sm.kv.k[st_i][kr][(ku4 ^ (kr & 7)) * 4], blk_p + tid * 16, true);
+        } else {
+            int t2 = tid - 256;
+            int vd = t2 >> 1;
+            int vu4 = t2 & 1;
+            gl_cp_async16_pred(&sm.kv.vt[st_i][vd][(vu4 ^ ((vd >> 2) & 1)) * 4], blk_p + 4096 + t2 * 16, true);
+        }
+        if (tid < 8) {
+            gl_cp_async16_pred(&((uint4*)&sm.kv.ks[st_i][0])[tid], blk_p + 8192 + tid * 16, true);
+        } else if (tid < 16) {
+            int u = tid - 8;
+            gl_cp_async16_pred(&((uint4*)&sm.kv.vs[st_i][0])[u], blk_p + 8320 + u * 16, true);
+        }
+        lf_cp_async_commit();
+    };
+
+    int st = 0;
+    if (k_lo <= s_inv.k_hi) {
+        issue_mxfp8_kv_stage(0, k_lo);
+    }
+
+    for (int k0 = k_lo; k0 <= s_inv.k_hi; k0 += 32) {
+        if (k0 + 32 <= s_inv.k_hi) {
+            issue_mxfp8_kv_stage(st ^ 1, k0 + 32);
+            lf_cp_async_wait<1>();
+        } else {
+            lf_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (wid * 16 < s_inv.total_q) {
+            float s[4][4];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+            }
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                uint32_t sfa = (q_sfa_packed >> (8 * ks)) & 0xFFu;
+                int kc0 = ((2 * ks) ^ g) * 4 + t;
+                int kc1 = ((2 * ks + 1) ^ g) * 4 + t;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    int kr = 8 * nt + g;
+                    uint32_t rb[2] = { sm.kv.k[st][kr][kc0], sm.kv.k[st][kr][kc1] };
+                    uint32_t sfb = (sm.kv.ks[st][kr] >> (8 * ks)) & 0xFFu;
+                    gl_mma_mxfp8_m16n8k32_sm120(s[nt], q_ra[ks], rb, sfa, sfb);
+                }
+            }
+
+            float kq_log2e = a.kq_scale * LOG2E;
+            float m_tile[2] = {-FLT_MAX, -FLT_MAX};
+            bool full_interior = (q_idx_b < s_inv.total_q) && (k0 + 31 <= s_inv.q_pos_min)
+                && (a.n_swa <= 0 || (s_inv.q_pos_max - k0 < a.n_swa));
+            if (full_interior) {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    s[nt][0] *= kq_log2e;
+                    s[nt][1] *= kq_log2e;
+                    s[nt][2] *= kq_log2e;
+                    s[nt][3] *= kq_log2e;
+                    m_tile[0] = fmaxf(m_tile[0], fmaxf(s[nt][0], s[nt][1]));
+                    m_tile[1] = fmaxf(m_tile[1], fmaxf(s[nt][2], s[nt][3]));
+                }
+            } else {
+                int tot_q = s_inv.total_q;
+                int grp = s_inv.group;
+                int bp = s_inv.q_pos_min;
+                bool qv_a = (q_idx_a < tot_q);
+                bool qv_b = (q_idx_b < tot_q);
+                int q_pos_a = bp + (q_idx_a / grp);
+                int q_pos_b = bp + (q_idx_b / grp);
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        int kp = k0 + 8 * nt + 2 * t + (c & 1);
+                        int r = c >> 1;
+                        int qpos = (r == 0) ? q_pos_a : q_pos_b;
+                        bool qok = (r == 0) ? qv_a : qv_b;
+                        bool valid = qok && (kp <= qpos) && (a.n_swa <= 0 || (qpos - kp < a.n_swa));
+                        if (!valid) {
+                            s[nt][c] = -FLT_MAX;
+                        } else {
+                            float sv = s[nt][c] * kq_log2e;
+                            s[nt][c] = sv;
+                            m_tile[r] = fmaxf(m_tile[r], sv);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                m_tile[r] = fmaxf(m_tile[r], __shfl_xor_sync(0xffffffffu, m_tile[r], 1));
+                m_tile[r] = fmaxf(m_tile[r], __shfl_xor_sync(0xffffffffu, m_tile[r], 2));
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                if (m_tile[r] > M[r]) {
+                    float m_new = m_tile[r];
+                    float alpha = (M[r] == -FLT_MAX) ? 0.f : exp2f(M[r] - m_new);
+                    l[r] *= alpha;
+#pragma unroll
+                    for (int dp = 0; dp < 16; ++dp) {
+                        o[dp][2 * r + 0] *= alpha;
+                        o[dp][2 * r + 1] *= alpha;
+                    }
+                    M[r] = m_new;
+                }
+            }
+            float p_sum[2] = {0.f, 0.f};
+            if (full_interior) {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    float p0 = exp2f(s[nt][0] - M[0]);
+                    float p1 = exp2f(s[nt][1] - M[0]);
+                    float p2 = exp2f(s[nt][2] - M[1]);
+                    float p3 = exp2f(s[nt][3] - M[1]);
+                    s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;
+                    p_sum[0] += p0 + p1;
+                    p_sum[1] += p2 + p3;
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        int r = c >> 1;
+                        float sv = s[nt][c];
+                        float pv = (sv > -FLT_MAX) ? exp2f(sv - M[r]) : 0.f;
+                        s[nt][c] = pv;
+                        p_sum[r] += pv;
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                p_sum[r] += __shfl_xor_sync(0xffffffffu, p_sum[r], 1);
+                p_sum[r] += __shfl_xor_sync(0xffffffffu, p_sum[r], 2);
+                l[r] += p_sum[r];
+            }
+
+            bool row0_zero = (m_tile[0] == -FLT_MAX) || (m_tile[0] < M[0] - 19.0f);
+            bool row1_zero = (m_tile[1] == -FLT_MAX) || (m_tile[1] < M[1] - 19.0f);
+            if (!__all_sync(0xffffffffu, row0_zero && row1_zero)) {
+                int src_even = (g << 2) | ((t & 1) << 1);
+                int p_sh = (t & 2) * 8;
+                uint32_t pa[4];
+#pragma unroll
+                for (int hk = 0; hk < 2; ++hk) {
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        uint16_t e_lo = gl_f32x2_to_e4m3x2_sm120(
+                            s[2 * hk + 0][2 * r + 0] * 256.f,
+                            s[2 * hk + 0][2 * r + 1] * 256.f
+                        );
+                        uint16_t e_hi = gl_f32x2_to_e4m3x2_sm120(
+                            s[2 * hk + 1][2 * r + 0] * 256.f,
+                            s[2 * hk + 1][2 * r + 1] * 256.f
+                        );
+                        uint32_t u_pair = (uint32_t)e_lo | ((uint32_t)e_hi << 16);
+                        uint32_t lo2 = (__shfl_sync(0xffffffffu, u_pair, src_even) >> p_sh) & 0xFFFFu;
+                        uint32_t hi2 = (__shfl_sync(0xffffffffu, u_pair, src_even + 1) >> p_sh) & 0xFFFFu;
+                        pa[2 * hk + r] = lo2 | (hi2 << 16);
+                    }
+                }
+                int vt_c0 = (g & 4) + t;
+                int vt_c1 = vt_c0 ^ 4;
+#pragma unroll
+                for (int nt_d = 0; nt_d < 16; ++nt_d) {
+                    int d_col = 8 * nt_d + g;
+                    uint32_t rb[2] = { sm.kv.vt[st][d_col][vt_c0], sm.kv.vt[st][d_col][vt_c1] };
+                    uint32_t sfb = (uint32_t)sm.kv.vs[st][d_col];
+                    gl_mma_mxfp8_m16n8k32_sm120(o[nt_d], pa, rb, 119u, sfb);
+                }
+            }
+        }
+        __syncthreads();
+        st ^= 1;
+    }
+
+    int ep_tot_q = s_inv.total_q;
+    int ep_tok_base = s_inv.tok_base;
+    int ep_group = s_inv.group;
+    int ep_kh = (int)blockIdx.y;
+    if (!a.out_q8 || !a.out_ds) {
+        if (wid * 16 < ep_tot_q) {
+            bool bf16_io = gl_attn_bf16_io_ep(a.split_k_and_flags);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                int qi = wid * 16 + r * 8 + g;
+                if (qi < ep_tot_q) {
+                    int tok_i = ep_tok_base + (qi / ep_group);
+                    int head_i = ep_kh * ep_group + (qi % ep_group);
+                    float inv_l = (l[r] > 0.f) ? (1.f / l[r]) : 0.f;
+                    int64_t goff = (int64_t)tok_i * a.gate_row_stride + head_i * 128;
+                    uint32_t* dst_u32 = (uint32_t*)(a.out_bf16 + ((int64_t)tok_i * a.n_head + head_i) * 128);
+#pragma unroll
+                    for (int nt = 0; nt < 16; ++nt) {
+                        int idx2 = 4 * nt + t;
+                        float2 g2 = gl_load_gate2(a.gate_in, goff, idx2, bf16_io);
+                        float v0 = (o[nt][2 * r + 0] * inv_l) / (1.f + expf(-g2.x));
+                        float v1 = (o[nt][2 * r + 1] * inv_l) / (1.f + expf(-g2.y));
+                        dst_u32[idx2] = gl_pack_bf16x2(v0, v1);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    for (int w_pass = 0; w_pass < 16; ++w_pass) {
+        if (w_pass * 16 >= ep_tot_q) break;
+        if (wid == w_pass) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                int local_r = r * 8 + g;
+                int qi = w_pass * 16 + local_r;
+                if (qi < ep_tot_q) {
+                    float inv_l = (l[r] > 0.f) ? (1.f / l[r]) : 0.f;
+#pragma unroll
+                    for (int nt = 0; nt < 16; ++nt) {
+                        int d = 8 * nt + 2 * t;
+                        sm.out[local_r][d]     = o[nt][2 * r + 0] * inv_l;
+                        sm.out[local_r][d + 1] = o[nt][2 * r + 1] * inv_l;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        bool bf16_io = gl_attn_bf16_io_ep(a.split_k_and_flags);
+        if (wid < 16) {
+            int qi = w_pass * 16 + wid;
+            if (qi < ep_tot_q) {
+                int tok_i = ep_tok_base + (qi / ep_group);
+                int head_i = ep_kh * ep_group + (qi % ep_group);
+                int64_t h_off = ((int64_t)tok_i * a.n_head + head_i) * 128;
+                int64_t ds_off = ((int64_t)tok_i * a.n_head + head_i) * 8;
+                int64_t goff = (int64_t)tok_i * a.gate_row_stride + head_i * 128;
+#pragma unroll
+                for (int b32 = 0; b32 < 4; ++b32) {
+                    int d = b32 * 32 + lane;
+                    float gv = gl_load_gate1(a.gate_in, goff, d, bf16_io);
+                    float gated = sm.out[wid][d] / (1.f + expf(-gv));
+                    gl_warp_store_bf16_q8(gated, h_off + b32 * 32, ds_off + b32 * 2, a.out_bf16, a.out_q8, a.out_ds);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
 // 5a-wide. `16`-token (`256`-query, `512`-thread = `16` warps) GQA-Grouped FlashAttention-2 Tensor-Core
 // (`HMMA.16816.F16` + 2-stage `cp.async.cg`) for Global NoPE uncompressed `FP16` KV (`66.0 KiB` SMEM on `sm_120+`,
 // halving Global KV sweeps across long-context chunks `known_pos0 + m >= 2048`!).
@@ -3812,9 +4329,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_prenorm_nvf
     __shared__ float sm1[16];
     __shared__ float s_wmax[16];
     bool bf16_in = (a.tap_or_flags >= 0) && ((a.tap_or_flags & 2) != 0);
+    bool bf16_h = (a.tap_or_flags >= 0) && ((a.tap_or_flags & GL_ELEM_FLAG_BF16_H) != 0);
     const float4* y4 = (const float4*)(a.sub_in + (int64_t)m_row * a.dim);
     const uint2* y4_bf = (const uint2*)(((const bf16_t*)a.sub_in) + (int64_t)m_row * a.dim);
     float4* h4 = (float4*)(a.h + (int64_t)m_row * a.dim);
+    uint2* h2_bf = (uint2*)(((bf16_t*)a.h) + (int64_t)m_row * a.dim);
     const float4* pw4 = (const float4*)a.post_norm_w;
     const float4* nw4 = (const float4*)a.pre_norm_w;
     int n4 = a.dim >> 2;
@@ -3825,72 +4344,177 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_prenorm_nvf
         }
         return __ldg(y4 + i4);
     };
+    auto load_h4 = [&](int i4) -> float4 {
+        if (bf16_h) {
+            uint2 u = __ldg(h2_bf + i4);
+            return make_float4(gl_bf2_lo(u.x), gl_bf2_hi(u.x), gl_bf2_lo(u.y), gl_bf2_hi(u.y));
+        }
+        return __ldg(h4 + i4);
+    };
 
     // Fast single-read register-cached warp-coalesced path + conflict-free SMEM `64`-elem block transpose
-    // (`dim <= 8192 = 128 * 64`, `dim = 6656` -> `7` `float4`s/thread at `bdim = 256`, `0` global re-reads!).
+    // (`dim <= 8192 = 128 * 64`, `dim = 6656` -> `4` `uint4`s/thread when `bf16_h`, `0` global re-reads!).
     if (n_b64 <= 128 && n_b64 <= bdim && n4 <= 8 * bdim && (a.dim & 63) == 0) {
         __shared__ uint32_t s_bf2[128][33];
-        float4 ry[8];
-        float4 rh[8];
-        float ss_y = 0.f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                float4 yv = load_y4(i4);
-                float4 hv = __ldg(h4 + i4);
-                ry[k] = yv;
-                rh[k] = hv;
-                ss_y += yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
-            } else {
-                ry[k] = make_float4(0.f, 0.f, 0.f, 0.f);
-                rh[k] = make_float4(0.f, 0.f, 0.f, 0.f);
-            }
-        }
-        ss_y = lf_warp_sum(ss_y);
-        if (lane == 0) sm0[wid] = ss_y;
-        __syncthreads();
-        float tot_y = 0.f;
-        for (int w = 0; w < n_warps; ++w) tot_y += sm0[w];
-        float sc_y = rsqrtf(tot_y / (float)a.dim + a.post_eps);
-
-        float ss_h = 0.f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                float4 pw = __ldg(pw4 + i4);
-                float4 hv;
-                hv.x = fmaf(ry[k].x * sc_y, pw.x, rh[k].x);
-                hv.y = fmaf(ry[k].y * sc_y, pw.y, rh[k].y);
-                hv.z = fmaf(ry[k].z * sc_y, pw.z, rh[k].z);
-                hv.w = fmaf(ry[k].w * sc_y, pw.w, rh[k].w);
-                rh[k] = hv;
-                h4[i4] = hv;
-                ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
-            }
-        }
-        ss_h = lf_warp_sum(ss_h);
-        if (lane == 0) sm1[wid] = ss_h;
-        __syncthreads();
-        float tot_h = 0.f;
-        for (int w = 0; w < n_warps; ++w) tot_h += sm1[w];
-        float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
-
         float amax = 0.f;
+        if (bf16_h) {
+            int n8 = a.dim >> 3;
+            const uint4* y_u4_bf = (const uint4*)y4_bf;
+            uint4* h_u4 = (uint4*)h2_bf;
+            uint4 ry_u4[4];
+            uint4 rh_u4[4];
+            float ss_y = 0.f;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                float4 nw = __ldg(nw4 + i4);
-                uint32_t p01 = gl_pack_bf16x2(rh[k].x * sc_h * nw.x, rh[k].y * sc_h * nw.y);
-                uint32_t p23 = gl_pack_bf16x2(rh[k].z * sc_h * nw.z, rh[k].w * sc_h * nw.w);
-                int ks = i4 >> 4;
-                int q2 = (i4 & 15) * 2;
-                s_bf2[ks][q2 + 0] = p01;
-                s_bf2[ks][q2 + 1] = p23;
-                amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
-                amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    uint4 yu;
+                    float yv[8];
+                    if (bf16_in) {
+                        yu = __ldg(y_u4_bf + i8);
+                        gl_unpack_bf16x8(yu, yv);
+                    } else {
+                        float4 ya = __ldg(y4 + 2 * i8);
+                        float4 yb = __ldg(y4 + 2 * i8 + 1);
+                        yv[0] = ya.x; yv[1] = ya.y; yv[2] = ya.z; yv[3] = ya.w;
+                        yv[4] = yb.x; yv[5] = yb.y; yv[6] = yb.z; yv[7] = yb.w;
+                        yu = gl_pack_bf16x8(yv);
+                    }
+                    ry_u4[k] = yu;
+                    rh_u4[k] = __ldg(h_u4 + i8);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) ss_y += yv[j] * yv[j];
+                } else {
+                    ry_u4[k] = make_uint4(0u, 0u, 0u, 0u);
+                    rh_u4[k] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            ss_y = lf_warp_sum(ss_y);
+            if (lane == 0) sm0[wid] = ss_y;
+            __syncthreads();
+            float tot_y = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_y += sm0[w];
+            float sc_y = rsqrtf(tot_y / (float)a.dim + a.post_eps);
+
+            float ss_h = 0.f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    float yv[8], hv[8];
+                    gl_unpack_bf16x8(ry_u4[k], yv);
+                    gl_unpack_bf16x8(rh_u4[k], hv);
+                    float4 pw0 = __ldg(pw4 + 2 * i8);
+                    float4 pw1 = __ldg(pw4 + 2 * i8 + 1);
+                    hv[0] = fmaf(yv[0] * sc_y, pw0.x, hv[0]);
+                    hv[1] = fmaf(yv[1] * sc_y, pw0.y, hv[1]);
+                    hv[2] = fmaf(yv[2] * sc_y, pw0.z, hv[2]);
+                    hv[3] = fmaf(yv[3] * sc_y, pw0.w, hv[3]);
+                    hv[4] = fmaf(yv[4] * sc_y, pw1.x, hv[4]);
+                    hv[5] = fmaf(yv[5] * sc_y, pw1.y, hv[5]);
+                    hv[6] = fmaf(yv[6] * sc_y, pw1.z, hv[6]);
+                    hv[7] = fmaf(yv[7] * sc_y, pw1.w, hv[7]);
+                    uint4 hu = gl_pack_bf16x8(hv);
+                    h_u4[i8] = hu;
+                    rh_u4[k] = hu;
+                    gl_unpack_bf16x8(hu, hv);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) ss_h += hv[j] * hv[j];
+                }
+            }
+            ss_h = lf_warp_sum(ss_h);
+            if (lane == 0) sm1[wid] = ss_h;
+            __syncthreads();
+            float tot_h = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_h += sm1[w];
+            float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    float hv[8];
+                    gl_unpack_bf16x8(rh_u4[k], hv);
+                    float4 nw0 = __ldg(nw4 + 2 * i8);
+                    float4 nw1 = __ldg(nw4 + 2 * i8 + 1);
+                    uint32_t p01 = gl_pack_bf16x2(hv[0] * sc_h * nw0.x, hv[1] * sc_h * nw0.y);
+                    uint32_t p23 = gl_pack_bf16x2(hv[2] * sc_h * nw0.z, hv[3] * sc_h * nw0.w);
+                    uint32_t p45 = gl_pack_bf16x2(hv[4] * sc_h * nw1.x, hv[5] * sc_h * nw1.y);
+                    uint32_t p67 = gl_pack_bf16x2(hv[6] * sc_h * nw1.z, hv[7] * sc_h * nw1.w);
+                    int ks = i8 >> 3;
+                    int q4 = (i8 & 7) * 4;
+                    s_bf2[ks][q4 + 0] = p01;
+                    s_bf2[ks][q4 + 1] = p23;
+                    s_bf2[ks][q4 + 2] = p45;
+                    s_bf2[ks][q4 + 3] = p67;
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p45)), fabsf(gl_bf2_hi(p45))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p67)), fabsf(gl_bf2_hi(p67))));
+                }
+            }
+        } else {
+            float4 ry[8];
+            float4 rh[8];
+            float ss_y = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    float4 yv = load_y4(i4);
+                    float4 hv = __ldg(h4 + i4);
+                    ry[k] = yv;
+                    rh[k] = hv;
+                    ss_y += yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
+                } else {
+                    ry[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+                    rh[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+                }
+            }
+            ss_y = lf_warp_sum(ss_y);
+            if (lane == 0) sm0[wid] = ss_y;
+            __syncthreads();
+            float tot_y = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_y += sm0[w];
+            float sc_y = rsqrtf(tot_y / (float)a.dim + a.post_eps);
+
+            float ss_h = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    float4 pw = __ldg(pw4 + i4);
+                    float4 hv;
+                    hv.x = fmaf(ry[k].x * sc_y, pw.x, rh[k].x);
+                    hv.y = fmaf(ry[k].y * sc_y, pw.y, rh[k].y);
+                    hv.z = fmaf(ry[k].z * sc_y, pw.z, rh[k].z);
+                    hv.w = fmaf(ry[k].w * sc_y, pw.w, rh[k].w);
+                    rh[k] = hv;
+                    h4[i4] = hv;
+                    ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+                }
+            }
+            ss_h = lf_warp_sum(ss_h);
+            if (lane == 0) sm1[wid] = ss_h;
+            __syncthreads();
+            float tot_h = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_h += sm1[w];
+            float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    float4 nw = __ldg(nw4 + i4);
+                    uint32_t p01 = gl_pack_bf16x2(rh[k].x * sc_h * nw.x, rh[k].y * sc_h * nw.y);
+                    uint32_t p23 = gl_pack_bf16x2(rh[k].z * sc_h * nw.z, rh[k].w * sc_h * nw.w);
+                    int ks = i4 >> 4;
+                    int q2 = (i4 & 15) * 2;
+                    s_bf2[ks][q2 + 0] = p01;
+                    s_bf2[ks][q2 + 1] = p23;
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+                }
             }
         }
 #pragma unroll
@@ -3931,13 +4555,19 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_prenorm_nvf
     float ss_h = 0.f;
     for (int i4 = tid; i4 < n4; i4 += bdim) {
         float4 yv = load_y4(i4);
-        float4 hv = __ldg(h4 + i4);
+        float4 hv = load_h4(i4);
         float4 pw = __ldg(pw4 + i4);
         hv.x = fmaf(yv.x * sc_y, pw.x, hv.x);
         hv.y = fmaf(yv.y * sc_y, pw.y, hv.y);
         hv.z = fmaf(yv.z * sc_y, pw.z, hv.z);
         hv.w = fmaf(yv.w * sc_y, pw.w, hv.w);
-        h4[i4] = hv;
+        if (bf16_h) {
+            uint2 hu = make_uint2(gl_pack_bf16x2(hv.x, hv.y), gl_pack_bf16x2(hv.z, hv.w));
+            h2_bf[i4] = hu;
+            hv = make_float4(gl_bf2_lo(hu.x), gl_bf2_hi(hu.x), gl_bf2_lo(hu.y), gl_bf2_hi(hu.y));
+        } else {
+            h4[i4] = hv;
+        }
         ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
     }
     ss_h = lf_warp_sum(ss_h);
@@ -3949,7 +4579,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_prenorm_nvf
 
     float amax = 0.f;
     for (int i4 = tid; i4 < n4; i4 += bdim) {
-        float4 hv = h4[i4];
+        float4 hv = load_h4(i4);
         float4 nw = __ldg(nw4 + i4);
         uint32_t p01 = gl_pack_bf16x2(hv.x * sc_h * nw.x, hv.y * sc_h * nw.y);
         uint32_t p23 = gl_pack_bf16x2(hv.z * sc_h * nw.z, hv.w * sc_h * nw.w);
@@ -3972,11 +4602,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_prenorm_nvf
     if (tid == 0) x_outer[m_row] = outer;
     for (int ks = tid; ks < n_b64; ks += bdim) {
         uint32_t bf2[32];
-        const float4* h4k = h4 + ks * 16;
         const float4* nw4k = nw4 + ks * 16;
 #pragma unroll
         for (int q = 0; q < 16; ++q) {
-            float4 hv = h4k[q];
+            float4 hv = load_h4(ks * 16 + q);
             float4 nw = __ldg(nw4k + q);
             bf2[q * 2 + 0] = gl_pack_bf16x2(hv.x * sc_h * nw.x, hv.y * sc_h * nw.y);
             bf2[q * 2 + 1] = gl_pack_bf16x2(hv.z * sc_h * nw.z, hv.w * sc_h * nw.w);
@@ -4136,67 +4765,146 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_embed_unweighted_rmsnorm
     __shared__ float sm0[16];
     __shared__ float sm1[16];
     __shared__ float s_wmax[16];
+    bool bf16_h = (a.tap_or_flags != -1) && ((a.tap_or_flags & GL_ELEM_FLAG_BF16_H) != 0);
     int tok = a.tokens[m_row];
     const uint2* e_u2 = (const uint2*)(a.embed_w + (int64_t)tok * a.dim);
     float4* h4 = (float4*)(a.h + (int64_t)m_row * a.dim);
+    uint2* h2_bf = (uint2*)(((bf16_t*)a.h) + (int64_t)m_row * a.dim);
     const float4* nw4 = (const float4*)a.pre_norm_w;
     int n4 = a.dim >> 2;
 
     if (n_b64 <= 128 && n_b64 <= bdim && n4 <= 8 * bdim && (a.dim & 63) == 0) {
         __shared__ uint32_t s_bf2[128][33];
-        float4 rh[8];
-        float ss_e = 0.f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                uint2 u = __ldg(e_u2 + i4);
-                float4 ev = make_float4(gl_bf2_lo(u.x), gl_bf2_hi(u.x), gl_bf2_lo(u.y), gl_bf2_hi(u.y));
-                rh[k] = ev;
-                ss_e += ev.x * ev.x + ev.y * ev.y + ev.z * ev.z + ev.w * ev.w;
-            } else {
-                rh[k] = make_float4(0.f, 0.f, 0.f, 0.f);
-            }
-        }
-        ss_e = lf_warp_sum(ss_e);
-        if (lane == 0) sm0[wid] = ss_e;
-        __syncthreads();
-        float tot_e = 0.f;
-        for (int w = 0; w < n_warps; ++w) tot_e += sm0[w];
-        float sc_e = rsqrtf(tot_e / (float)a.dim + a.pre_eps);
-
-        float ss_h = 0.f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                float4 hv = make_float4(rh[k].x * sc_e, rh[k].y * sc_e, rh[k].z * sc_e, rh[k].w * sc_e);
-                rh[k] = hv;
-                h4[i4] = hv;
-                ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
-            }
-        }
-        ss_h = lf_warp_sum(ss_h);
-        if (lane == 0) sm1[wid] = ss_h;
-        __syncthreads();
-        float tot_h = 0.f;
-        for (int w = 0; w < n_warps; ++w) tot_h += sm1[w];
-        float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
-
         float amax = 0.f;
+        if (bf16_h) {
+            int n8 = a.dim >> 3;
+            const uint4* e_u4 = (const uint4*)e_u2;
+            uint4* h_u4 = (uint4*)h2_bf;
+            uint4 re_u4[4];
+            float ss_e = 0.f;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                float4 nw = __ldg(nw4 + i4);
-                uint32_t p01 = gl_pack_bf16x2(rh[k].x * sc_h * nw.x, rh[k].y * sc_h * nw.y);
-                uint32_t p23 = gl_pack_bf16x2(rh[k].z * sc_h * nw.z, rh[k].w * sc_h * nw.w);
-                int ks = i4 >> 4;
-                int q2 = (i4 & 15) * 2;
-                s_bf2[ks][q2 + 0] = p01;
-                s_bf2[ks][q2 + 1] = p23;
-                amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
-                amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    uint4 u = __ldg(e_u4 + i8);
+                    re_u4[k] = u;
+                    float ev[8];
+                    gl_unpack_bf16x8(u, ev);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) ss_e += ev[j] * ev[j];
+                } else {
+                    re_u4[k] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            ss_e = lf_warp_sum(ss_e);
+            if (lane == 0) sm0[wid] = ss_e;
+            __syncthreads();
+            float tot_e = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_e += sm0[w];
+            float sc_e = rsqrtf(tot_e / (float)a.dim + a.pre_eps);
+
+            float ss_h = 0.f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    float hv[8];
+                    gl_unpack_bf16x8(re_u4[k], hv);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) hv[j] *= sc_e;
+                    uint4 hu = gl_pack_bf16x8(hv);
+                    h_u4[i8] = hu;
+                    re_u4[k] = hu;
+                    gl_unpack_bf16x8(hu, hv);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) ss_h += hv[j] * hv[j];
+                }
+            }
+            ss_h = lf_warp_sum(ss_h);
+            if (lane == 0) sm1[wid] = ss_h;
+            __syncthreads();
+            float tot_h = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_h += sm1[w];
+            float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    float hv[8];
+                    gl_unpack_bf16x8(re_u4[k], hv);
+                    float4 nw0 = __ldg(nw4 + 2 * i8);
+                    float4 nw1 = __ldg(nw4 + 2 * i8 + 1);
+                    uint32_t p01 = gl_pack_bf16x2(hv[0] * sc_h * nw0.x, hv[1] * sc_h * nw0.y);
+                    uint32_t p23 = gl_pack_bf16x2(hv[2] * sc_h * nw0.z, hv[3] * sc_h * nw0.w);
+                    uint32_t p45 = gl_pack_bf16x2(hv[4] * sc_h * nw1.x, hv[5] * sc_h * nw1.y);
+                    uint32_t p67 = gl_pack_bf16x2(hv[6] * sc_h * nw1.z, hv[7] * sc_h * nw1.w);
+                    int ks = i8 >> 3;
+                    int q4 = (i8 & 7) * 4;
+                    s_bf2[ks][q4 + 0] = p01;
+                    s_bf2[ks][q4 + 1] = p23;
+                    s_bf2[ks][q4 + 2] = p45;
+                    s_bf2[ks][q4 + 3] = p67;
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p45)), fabsf(gl_bf2_hi(p45))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p67)), fabsf(gl_bf2_hi(p67))));
+                }
+            }
+        } else {
+            float4 rh[8];
+            float ss_e = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    uint2 u = __ldg(e_u2 + i4);
+                    float4 ev = make_float4(gl_bf2_lo(u.x), gl_bf2_hi(u.x), gl_bf2_lo(u.y), gl_bf2_hi(u.y));
+                    rh[k] = ev;
+                    ss_e += ev.x * ev.x + ev.y * ev.y + ev.z * ev.z + ev.w * ev.w;
+                } else {
+                    rh[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+                }
+            }
+            ss_e = lf_warp_sum(ss_e);
+            if (lane == 0) sm0[wid] = ss_e;
+            __syncthreads();
+            float tot_e = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_e += sm0[w];
+            float sc_e = rsqrtf(tot_e / (float)a.dim + a.pre_eps);
+
+            float ss_h = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    float4 hv = make_float4(rh[k].x * sc_e, rh[k].y * sc_e, rh[k].z * sc_e, rh[k].w * sc_e);
+                    rh[k] = hv;
+                    h4[i4] = hv;
+                    ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+                }
+            }
+            ss_h = lf_warp_sum(ss_h);
+            if (lane == 0) sm1[wid] = ss_h;
+            __syncthreads();
+            float tot_h = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_h += sm1[w];
+            float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    float4 nw = __ldg(nw4 + i4);
+                    uint32_t p01 = gl_pack_bf16x2(rh[k].x * sc_h * nw.x, rh[k].y * sc_h * nw.y);
+                    uint32_t p23 = gl_pack_bf16x2(rh[k].z * sc_h * nw.z, rh[k].w * sc_h * nw.w);
+                    int ks = i4 >> 4;
+                    int q2 = (i4 & 15) * 2;
+                    s_bf2[ks][q2 + 0] = p01;
+                    s_bf2[ks][q2 + 1] = p23;
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+                }
             }
         }
 #pragma unroll
@@ -4242,7 +4950,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_embed_unweighted_rmsnorm
             gl_bf2_lo(u.x) * sc_e, gl_bf2_hi(u.x) * sc_e,
             gl_bf2_lo(u.y) * sc_e, gl_bf2_hi(u.y) * sc_e
         );
-        h4[i4] = hv;
+        if (bf16_h) {
+            uint2 hu = make_uint2(gl_pack_bf16x2(hv.x, hv.y), gl_pack_bf16x2(hv.z, hv.w));
+            h2_bf[i4] = hu;
+            hv = make_float4(gl_bf2_lo(hu.x), gl_bf2_hi(hu.x), gl_bf2_lo(hu.y), gl_bf2_hi(hu.y));
+        } else {
+            h4[i4] = hv;
+        }
         ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
     }
     ss_h = lf_warp_sum(ss_h);
@@ -4254,7 +4968,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_embed_unweighted_rmsnorm
 
     float amax = 0.f;
     for (int i4 = tid; i4 < n4; i4 += bdim) {
-        float4 hv = h4[i4];
+        float4 hv = bf16_h
+            ? make_float4(gl_bf2_lo(h2_bf[i4].x), gl_bf2_hi(h2_bf[i4].x), gl_bf2_lo(h2_bf[i4].y), gl_bf2_hi(h2_bf[i4].y))
+            : h4[i4];
         float4 nw = __ldg(nw4 + i4);
         uint32_t p01 = gl_pack_bf16x2(hv.x * sc_h * nw.x, hv.y * sc_h * nw.y);
         uint32_t p23 = gl_pack_bf16x2(hv.z * sc_h * nw.z, hv.w * sc_h * nw.w);
@@ -4277,11 +4993,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_embed_unweighted_rmsnorm
     if (tid == 0) x_outer[m_row] = outer;
     for (int ks = tid; ks < n_b64; ks += bdim) {
         uint32_t bf2[32];
-        const float4* h4k = h4 + ks * 16;
         const float4* nw4k = nw4 + ks * 16;
 #pragma unroll
         for (int q = 0; q < 16; ++q) {
-            float4 hv = h4k[q];
+            int i4 = ks * 16 + q;
+            float4 hv = bf16_h
+                ? make_float4(gl_bf2_lo(h2_bf[i4].x), gl_bf2_hi(h2_bf[i4].x), gl_bf2_lo(h2_bf[i4].y), gl_bf2_hi(h2_bf[i4].y))
+                : h4[i4];
             float4 nw = __ldg(nw4k + q);
             bf2[q * 2 + 0] = gl_pack_bf16x2(hv.x * sc_h * nw.x, hv.y * sc_h * nw.y);
             bf2[q * 2 + 1] = gl_pack_bf16x2(hv.z * sc_h * nw.z, hv.w * sc_h * nw.w);
@@ -4300,7 +5018,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_prenorm_from_h_nvfp4_sm1
 #else
     int local_row = (int)blockIdx.x;
     if (local_row >= a.n_taps || a.dim <= 0) return;
-    int m_row = a.tap_or_flags + local_row;
+    bool bf16_h = (a.tap_or_flags & GL_ELEM_FLAG_BF16_H) != 0;
+    int row_off = a.tap_or_flags & ~GL_ELEM_FLAG_BF16_H;
+    int m_row = row_off + local_row;
     if (m_row < 0 || m_row >= a.m) return;
 
     int m_pad8 = (a.m + 7) & ~7;
@@ -4319,45 +5039,105 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_prenorm_from_h_nvfp4_sm1
     __shared__ float sm0[16];
     __shared__ float s_wmax[16];
     const float4* h4 = (const float4*)(a.h + (int64_t)m_row * a.dim);
+    const uint2* h2_bf = (const uint2*)(((const bf16_t*)a.h) + (int64_t)m_row * a.dim);
     const float4* nw4 = (const float4*)a.pre_norm_w;
     int n4 = a.dim >> 2;
+    auto load_h4 = [&](int i4) -> float4 {
+        if (bf16_h) {
+            uint2 u = __ldg(h2_bf + i4);
+            return make_float4(gl_bf2_lo(u.x), gl_bf2_hi(u.x), gl_bf2_lo(u.y), gl_bf2_hi(u.y));
+        }
+        return __ldg(h4 + i4);
+    };
 
     if (n_b64 <= 128 && n_b64 <= bdim && n4 <= 8 * bdim && (a.dim & 63) == 0) {
         __shared__ uint32_t s_bf2[128][33];
-        float4 rh[8];
-        float ss_h = 0.f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                float4 hv = __ldg(h4 + i4);
-                rh[k] = hv;
-                ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
-            } else {
-                rh[k] = make_float4(0.f, 0.f, 0.f, 0.f);
-            }
-        }
-        ss_h = lf_warp_sum(ss_h);
-        if (lane == 0) sm0[wid] = ss_h;
-        __syncthreads();
-        float tot_h = 0.f;
-        for (int w = 0; w < n_warps; ++w) tot_h += sm0[w];
-        float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
-
         float amax = 0.f;
+        if (bf16_h) {
+            int n8 = a.dim >> 3;
+            const uint4* h_u4 = (const uint4*)h2_bf;
+            uint4 rh_u4[4];
+            float ss_h = 0.f;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                float4 nw = __ldg(nw4 + i4);
-                uint32_t p01 = gl_pack_bf16x2(rh[k].x * sc_h * nw.x, rh[k].y * sc_h * nw.y);
-                uint32_t p23 = gl_pack_bf16x2(rh[k].z * sc_h * nw.z, rh[k].w * sc_h * nw.w);
-                int ks = i4 >> 4;
-                int q2 = (i4 & 15) * 2;
-                s_bf2[ks][q2 + 0] = p01;
-                s_bf2[ks][q2 + 1] = p23;
-                amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
-                amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    uint4 u = __ldg(h_u4 + i8);
+                    rh_u4[k] = u;
+                    float hv[8];
+                    gl_unpack_bf16x8(u, hv);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) ss_h += hv[j] * hv[j];
+                } else {
+                    rh_u4[k] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            ss_h = lf_warp_sum(ss_h);
+            if (lane == 0) sm0[wid] = ss_h;
+            __syncthreads();
+            float tot_h = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_h += sm0[w];
+            float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    float hv[8];
+                    gl_unpack_bf16x8(rh_u4[k], hv);
+                    float4 nw0 = __ldg(nw4 + 2 * i8);
+                    float4 nw1 = __ldg(nw4 + 2 * i8 + 1);
+                    uint32_t p01 = gl_pack_bf16x2(hv[0] * sc_h * nw0.x, hv[1] * sc_h * nw0.y);
+                    uint32_t p23 = gl_pack_bf16x2(hv[2] * sc_h * nw0.z, hv[3] * sc_h * nw0.w);
+                    uint32_t p45 = gl_pack_bf16x2(hv[4] * sc_h * nw1.x, hv[5] * sc_h * nw1.y);
+                    uint32_t p67 = gl_pack_bf16x2(hv[6] * sc_h * nw1.z, hv[7] * sc_h * nw1.w);
+                    int ks = i8 >> 3;
+                    int q4 = (i8 & 7) * 4;
+                    s_bf2[ks][q4 + 0] = p01;
+                    s_bf2[ks][q4 + 1] = p23;
+                    s_bf2[ks][q4 + 2] = p45;
+                    s_bf2[ks][q4 + 3] = p67;
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p45)), fabsf(gl_bf2_hi(p45))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p67)), fabsf(gl_bf2_hi(p67))));
+                }
+            }
+        } else {
+            float4 rh[8];
+            float ss_h = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    float4 hv = __ldg(h4 + i4);
+                    rh[k] = hv;
+                    ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+                } else {
+                    rh[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+                }
+            }
+            ss_h = lf_warp_sum(ss_h);
+            if (lane == 0) sm0[wid] = ss_h;
+            __syncthreads();
+            float tot_h = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_h += sm0[w];
+            float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    float4 nw = __ldg(nw4 + i4);
+                    uint32_t p01 = gl_pack_bf16x2(rh[k].x * sc_h * nw.x, rh[k].y * sc_h * nw.y);
+                    uint32_t p23 = gl_pack_bf16x2(rh[k].z * sc_h * nw.z, rh[k].w * sc_h * nw.w);
+                    int ks = i4 >> 4;
+                    int q2 = (i4 & 15) * 2;
+                    s_bf2[ks][q2 + 0] = p01;
+                    s_bf2[ks][q2 + 1] = p23;
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
+                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+                }
             }
         }
 #pragma unroll
@@ -4385,7 +5165,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_prenorm_from_h_nvfp4_sm1
 
     float ss_h = 0.f;
     for (int i4 = tid; i4 < n4; i4 += bdim) {
-        float4 hv = __ldg(h4 + i4);
+        float4 hv = load_h4(i4);
         ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
     }
     ss_h = lf_warp_sum(ss_h);
@@ -4397,7 +5177,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_prenorm_from_h_nvfp4_sm1
 
     float amax = 0.f;
     for (int i4 = tid; i4 < n4; i4 += bdim) {
-        float4 hv = __ldg(h4 + i4);
+        float4 hv = load_h4(i4);
         float4 nw = __ldg(nw4 + i4);
         uint32_t p01 = gl_pack_bf16x2(hv.x * sc_h * nw.x, hv.y * sc_h * nw.y);
         uint32_t p23 = gl_pack_bf16x2(hv.z * sc_h * nw.z, hv.w * sc_h * nw.w);
@@ -4420,11 +5200,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_prenorm_from_h_nvfp4_sm1
     if (tid == 0) x_outer[m_row] = outer;
     for (int ks = tid; ks < n_b64; ks += bdim) {
         uint32_t bf2[32];
-        const float4* h4k = h4 + ks * 16;
         const float4* nw4k = nw4 + ks * 16;
 #pragma unroll
         for (int q = 0; q < 16; ++q) {
-            float4 hv = __ldg(h4k + q);
+            float4 hv = load_h4(ks * 16 + q);
             float4 nw = __ldg(nw4k + q);
             bf2[q * 2 + 0] = gl_pack_bf16x2(hv.x * sc_h * nw.x, hv.y * sc_h * nw.y);
             bf2[q * 2 + 1] = gl_pack_bf16x2(hv.z * sc_h * nw.z, hv.w * sc_h * nw.w);
@@ -4479,6 +5258,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_tap_prenorm
 
     int tap_slot = (a.tap_or_flags == -1) ? -1 : (int)(int16_t)(a.tap_or_flags & 0xFFFF);
     bool bf16_in = (a.tap_or_flags != -1) && ((a.tap_or_flags & GL_TAP_POSTNORM_BF16_IN) != 0);
+    bool bf16_h = (a.tap_or_flags != -1) && ((a.tap_or_flags & GL_ELEM_FLAG_BF16_H) != 0);
     bool do_tap = (tap_slot >= 0) && (a.taps_bf16 != nullptr) && (tap_slot < a.n_taps);
     uint2* tap_u2 = do_tap ? (uint2*)(a.taps_bf16 + ((int64_t)m_row * a.n_taps + tap_slot) * a.dim) : nullptr;
     uint2* out_u2 = want_bf16 ? (uint2*)(a.out_bf16 + (int64_t)m_row * a.dim) : nullptr;
@@ -4489,6 +5269,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_tap_prenorm
     const float4* y4 = (const float4*)(a.sub_in + (int64_t)m_row * a.dim);
     const uint2* y4_bf = (const uint2*)(((const bf16_t*)a.sub_in) + (int64_t)m_row * a.dim);
     float4* h4 = (float4*)(a.h + (int64_t)m_row * a.dim);
+    uint2* h2_bf = (uint2*)(((bf16_t*)a.h) + (int64_t)m_row * a.dim);
     const float4* pw4 = (const float4*)a.post_norm_w;
     const float4* nw4 = (const float4*)a.pre_norm_w;
     int n4 = a.dim >> 2;
@@ -4499,77 +5280,190 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_tap_prenorm
         }
         return __ldg(y4 + i4);
     };
+    auto load_h4 = [&](int i4) -> float4 {
+        if (bf16_h) {
+            uint2 u = __ldg(h2_bf + i4);
+            return make_float4(gl_bf2_lo(u.x), gl_bf2_hi(u.x), gl_bf2_lo(u.y), gl_bf2_hi(u.y));
+        }
+        return __ldg(h4 + i4);
+    };
 
     if (n_b64 <= 128 && n_b64 <= bdim && n4 <= 8 * bdim && (a.dim & 63) == 0) {
         __shared__ uint32_t s_bf2[128][33];
-        float4 ry[8];
-        float4 rh[8];
-        float ss_y = 0.f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                float4 yv = load_y4(i4);
-                float4 hv = __ldg(h4 + i4);
-                ry[k] = yv;
-                rh[k] = hv;
-                ss_y += yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
-            } else {
-                ry[k] = make_float4(0.f, 0.f, 0.f, 0.f);
-                rh[k] = make_float4(0.f, 0.f, 0.f, 0.f);
-            }
-        }
-        ss_y = lf_warp_sum(ss_y);
-        if (lane == 0) sm0[wid] = ss_y;
-        __syncthreads();
-        float tot_y = 0.f;
-        for (int w = 0; w < n_warps; ++w) tot_y += sm0[w];
-        float sc_y = rsqrtf(tot_y / (float)a.dim + a.post_eps);
-
-        float ss_h = 0.f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                float4 pw = __ldg(pw4 + i4);
-                float4 hv;
-                hv.x = fmaf(ry[k].x * sc_y, pw.x, rh[k].x);
-                hv.y = fmaf(ry[k].y * sc_y, pw.y, rh[k].y);
-                hv.z = fmaf(ry[k].z * sc_y, pw.z, rh[k].z);
-                hv.w = fmaf(ry[k].w * sc_y, pw.w, rh[k].w);
-                rh[k] = hv;
-                h4[i4] = hv;
-                if (tap_u2) {
-                    tap_u2[i4] = make_uint2(gl_pack_bf16x2(hv.x, hv.y), gl_pack_bf16x2(hv.z, hv.w));
-                }
-                ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
-            }
-        }
-        if (!want_prenorm) return;
-
-        ss_h = lf_warp_sum(ss_h);
-        if (lane == 0) sm1[wid] = ss_h;
-        __syncthreads();
-        float tot_h = 0.f;
-        for (int w = 0; w < n_warps; ++w) tot_h += sm1[w];
-        float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
-
         float amax = 0.f;
+        if (bf16_h) {
+            int n8 = a.dim >> 3;
+            const uint4* y_u4_bf = (const uint4*)y4_bf;
+            uint4* h_u4 = (uint4*)h2_bf;
+            uint4* tap_u4 = (uint4*)tap_u2;
+            uint4* out_u4 = (uint4*)out_u2;
+            uint4 ry_u4[4];
+            uint4 rh_u4[4];
+            float ss_y = 0.f;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int i4 = tid + k * bdim;
-            if (i4 < n4) {
-                float4 nw = __ldg(nw4 + i4);
-                uint32_t p01 = gl_pack_bf16x2(rh[k].x * sc_h * nw.x, rh[k].y * sc_h * nw.y);
-                uint32_t p23 = gl_pack_bf16x2(rh[k].z * sc_h * nw.z, rh[k].w * sc_h * nw.w);
-                if (out_u2) out_u2[i4] = make_uint2(p01, p23);
-                if (want_nvfp4) {
-                    int ks = i4 >> 4;
-                    int q2 = (i4 & 15) * 2;
-                    s_bf2[ks][q2 + 0] = p01;
-                    s_bf2[ks][q2 + 1] = p23;
-                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
-                    amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    uint4 yu;
+                    float yv[8];
+                    if (bf16_in) {
+                        yu = __ldg(y_u4_bf + i8);
+                        gl_unpack_bf16x8(yu, yv);
+                    } else {
+                        float4 ya = __ldg(y4 + 2 * i8);
+                        float4 yb = __ldg(y4 + 2 * i8 + 1);
+                        yv[0] = ya.x; yv[1] = ya.y; yv[2] = ya.z; yv[3] = ya.w;
+                        yv[4] = yb.x; yv[5] = yb.y; yv[6] = yb.z; yv[7] = yb.w;
+                        yu = gl_pack_bf16x8(yv);
+                    }
+                    ry_u4[k] = yu;
+                    rh_u4[k] = __ldg(h_u4 + i8);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) ss_y += yv[j] * yv[j];
+                } else {
+                    ry_u4[k] = make_uint4(0u, 0u, 0u, 0u);
+                    rh_u4[k] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            ss_y = lf_warp_sum(ss_y);
+            if (lane == 0) sm0[wid] = ss_y;
+            __syncthreads();
+            float tot_y = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_y += sm0[w];
+            float sc_y = rsqrtf(tot_y / (float)a.dim + a.post_eps);
+
+            float ss_h = 0.f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    float yv[8], hv[8];
+                    gl_unpack_bf16x8(ry_u4[k], yv);
+                    gl_unpack_bf16x8(rh_u4[k], hv);
+                    float4 pw0 = __ldg(pw4 + 2 * i8);
+                    float4 pw1 = __ldg(pw4 + 2 * i8 + 1);
+                    hv[0] = fmaf(yv[0] * sc_y, pw0.x, hv[0]);
+                    hv[1] = fmaf(yv[1] * sc_y, pw0.y, hv[1]);
+                    hv[2] = fmaf(yv[2] * sc_y, pw0.z, hv[2]);
+                    hv[3] = fmaf(yv[3] * sc_y, pw0.w, hv[3]);
+                    hv[4] = fmaf(yv[4] * sc_y, pw1.x, hv[4]);
+                    hv[5] = fmaf(yv[5] * sc_y, pw1.y, hv[5]);
+                    hv[6] = fmaf(yv[6] * sc_y, pw1.z, hv[6]);
+                    hv[7] = fmaf(yv[7] * sc_y, pw1.w, hv[7]);
+                    uint4 hu = gl_pack_bf16x8(hv);
+                    h_u4[i8] = hu;
+                    if (tap_u4) tap_u4[i8] = hu;
+                    rh_u4[k] = hu;
+                    gl_unpack_bf16x8(hu, hv);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) ss_h += hv[j] * hv[j];
+                }
+            }
+            if (!want_prenorm) return;
+
+            ss_h = lf_warp_sum(ss_h);
+            if (lane == 0) sm1[wid] = ss_h;
+            __syncthreads();
+            float tot_h = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_h += sm1[w];
+            float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                int i8 = tid + k * bdim;
+                if (i8 < n8) {
+                    float hv[8];
+                    gl_unpack_bf16x8(rh_u4[k], hv);
+                    float4 nw0 = __ldg(nw4 + 2 * i8);
+                    float4 nw1 = __ldg(nw4 + 2 * i8 + 1);
+                    uint32_t p01 = gl_pack_bf16x2(hv[0] * sc_h * nw0.x, hv[1] * sc_h * nw0.y);
+                    uint32_t p23 = gl_pack_bf16x2(hv[2] * sc_h * nw0.z, hv[3] * sc_h * nw0.w);
+                    uint32_t p45 = gl_pack_bf16x2(hv[4] * sc_h * nw1.x, hv[5] * sc_h * nw1.y);
+                    uint32_t p67 = gl_pack_bf16x2(hv[6] * sc_h * nw1.z, hv[7] * sc_h * nw1.w);
+                    if (out_u4) out_u4[i8] = make_uint4(p01, p23, p45, p67);
+                    if (want_nvfp4) {
+                        int ks = i8 >> 3;
+                        int q4 = (i8 & 7) * 4;
+                        s_bf2[ks][q4 + 0] = p01;
+                        s_bf2[ks][q4 + 1] = p23;
+                        s_bf2[ks][q4 + 2] = p45;
+                        s_bf2[ks][q4 + 3] = p67;
+                        amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
+                        amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+                        amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p45)), fabsf(gl_bf2_hi(p45))));
+                        amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p67)), fabsf(gl_bf2_hi(p67))));
+                    }
+                }
+            }
+        } else {
+            float4 ry[8];
+            float4 rh[8];
+            float ss_y = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    float4 yv = load_y4(i4);
+                    float4 hv = __ldg(h4 + i4);
+                    ry[k] = yv;
+                    rh[k] = hv;
+                    ss_y += yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
+                } else {
+                    ry[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+                    rh[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+                }
+            }
+            ss_y = lf_warp_sum(ss_y);
+            if (lane == 0) sm0[wid] = ss_y;
+            __syncthreads();
+            float tot_y = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_y += sm0[w];
+            float sc_y = rsqrtf(tot_y / (float)a.dim + a.post_eps);
+
+            float ss_h = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    float4 pw = __ldg(pw4 + i4);
+                    float4 hv;
+                    hv.x = fmaf(ry[k].x * sc_y, pw.x, rh[k].x);
+                    hv.y = fmaf(ry[k].y * sc_y, pw.y, rh[k].y);
+                    hv.z = fmaf(ry[k].z * sc_y, pw.z, rh[k].z);
+                    hv.w = fmaf(ry[k].w * sc_y, pw.w, rh[k].w);
+                    rh[k] = hv;
+                    h4[i4] = hv;
+                    if (tap_u2) {
+                        tap_u2[i4] = make_uint2(gl_pack_bf16x2(hv.x, hv.y), gl_pack_bf16x2(hv.z, hv.w));
+                    }
+                    ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+                }
+            }
+            if (!want_prenorm) return;
+
+            ss_h = lf_warp_sum(ss_h);
+            if (lane == 0) sm1[wid] = ss_h;
+            __syncthreads();
+            float tot_h = 0.f;
+            for (int w = 0; w < n_warps; ++w) tot_h += sm1[w];
+            float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int i4 = tid + k * bdim;
+                if (i4 < n4) {
+                    float4 nw = __ldg(nw4 + i4);
+                    uint32_t p01 = gl_pack_bf16x2(rh[k].x * sc_h * nw.x, rh[k].y * sc_h * nw.y);
+                    uint32_t p23 = gl_pack_bf16x2(rh[k].z * sc_h * nw.z, rh[k].w * sc_h * nw.w);
+                    if (out_u2) out_u2[i4] = make_uint2(p01, p23);
+                    if (want_nvfp4) {
+                        int ks = i4 >> 4;
+                        int q2 = (i4 & 15) * 2;
+                        s_bf2[ks][q2 + 0] = p01;
+                        s_bf2[ks][q2 + 1] = p23;
+                        amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p01)), fabsf(gl_bf2_hi(p01))));
+                        amax = fmaxf(amax, fmaxf(fabsf(gl_bf2_lo(p23)), fabsf(gl_bf2_hi(p23))));
+                    }
                 }
             }
         }
@@ -4613,15 +5507,21 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_tap_prenorm
     float ss_h = 0.f;
     for (int i4 = tid; i4 < n4; i4 += bdim) {
         float4 yv = load_y4(i4);
-        float4 hv = __ldg(h4 + i4);
+        float4 hv = load_h4(i4);
         float4 pw = __ldg(pw4 + i4);
         hv.x = fmaf(yv.x * sc_y, pw.x, hv.x);
         hv.y = fmaf(yv.y * sc_y, pw.y, hv.y);
         hv.z = fmaf(yv.z * sc_y, pw.z, hv.z);
         hv.w = fmaf(yv.w * sc_y, pw.w, hv.w);
-        h4[i4] = hv;
+        uint2 hu = make_uint2(gl_pack_bf16x2(hv.x, hv.y), gl_pack_bf16x2(hv.z, hv.w));
+        if (bf16_h) {
+            h2_bf[i4] = hu;
+            hv = make_float4(gl_bf2_lo(hu.x), gl_bf2_hi(hu.x), gl_bf2_lo(hu.y), gl_bf2_hi(hu.y));
+        } else {
+            h4[i4] = hv;
+        }
         if (tap_u2) {
-            tap_u2[i4] = make_uint2(gl_pack_bf16x2(hv.x, hv.y), gl_pack_bf16x2(hv.z, hv.w));
+            tap_u2[i4] = hu;
         }
         ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
     }
@@ -4636,7 +5536,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_tap_prenorm
 
     float amax = 0.f;
     for (int i4 = tid; i4 < n4; i4 += bdim) {
-        float4 hv = h4[i4];
+        float4 hv = load_h4(i4);
         float4 nw = __ldg(nw4 + i4);
         uint32_t p01 = gl_pack_bf16x2(hv.x * sc_h * nw.x, hv.y * sc_h * nw.y);
         uint32_t p23 = gl_pack_bf16x2(hv.z * sc_h * nw.z, hv.w * sc_h * nw.w);
@@ -4664,11 +5564,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_postnorm_res_tap_prenorm
     if (tid == 0) x_outer[m_row] = outer;
     for (int ks = tid; ks < n_b64; ks += bdim) {
         uint32_t bf2[32];
-        const float4* h4k = h4 + ks * 16;
         const float4* nw4k = nw4 + ks * 16;
 #pragma unroll
         for (int q = 0; q < 16; ++q) {
-            float4 hv = h4k[q];
+            float4 hv = load_h4(ks * 16 + q);
             float4 nw = __ldg(nw4k + q);
             bf2[q * 2 + 0] = gl_pack_bf16x2(hv.x * sc_h * nw.x, hv.y * sc_h * nw.y);
             bf2[q * 2 + 1] = gl_pack_bf16x2(hv.z * sc_h * nw.z, hv.w * sc_h * nw.w);
