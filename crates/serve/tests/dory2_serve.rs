@@ -3,7 +3,9 @@
 //! the toy checkpoint, every endpoint, and the per-request loop count.
 //!
 //! The only test in its binary. It reads no environment variables, so the
-//! server runs at the defaults: 2 loops, at most 4.
+//! server runs at the defaults: 2 loops, at most 4, and the server-wide
+//! default temperature (`DEFAULT_TEMPERATURE`, 1.0). Requests whose
+//! assertions need a deterministic answer send `"temperature": 0`.
 
 use serve::Engine;
 use std::collections::HashMap;
@@ -76,7 +78,7 @@ fn dory2_live_http() -> anyhow::Result<()> {
         drop(probe);
         let srv_eng = shared.clone();
         let srv_handle = tokio::spawn(async move {
-            let _ = serve::http::serve_with_opts(srv_eng, addr, None, 0.0).await;
+            let _ = serve::http::serve_with_opts(srv_eng, addr, None, serve::http::DEFAULT_TEMPERATURE).await;
         });
         for _ in 0..50 {
             if tokio::net::TcpStream::connect(addr).await.is_ok() {
@@ -120,6 +122,7 @@ fn dory2_live_http() -> anyhow::Result<()> {
             let mut b = serde_json::json!({
                 "model": "dory2",
                 "max_tokens": 3,
+                "temperature": 0,
                 "reasoning_effort": "none",
                 "messages": [{"role": "user", "content": "Say x."}]
             });
@@ -143,6 +146,19 @@ fn dory2_live_http() -> anyhow::Result<()> {
         eprintln!("1. chat: {c} content={first:?} loops={:?}", loops(&shared));
         assert!(!first.is_empty(), "empty content: {b}");
         assert!(first.contains('x'), "biased toy should answer with x: {b}");
+        assert_eq!(loops(&shared), (2, 2, 4));
+
+        // 1b. A request that omits `temperature` samples at the server default and still
+        // runs at the default loop count.
+        let (c, _, b) = post(
+            "/v1/chat/completions",
+            serde_json::json!({"model": "dory2", "max_tokens": 3, "reasoning_effort": "none",
+                               "messages": [{"role": "user", "content": "Say x."}]}),
+        )
+        .await?;
+        eprintln!("1b. omitted temperature: {c} content={:?} loops={:?}", content(&b), loops(&shared));
+        assert_eq!(c, 200, "{b}");
+        assert!(!content(&b).is_empty(), "empty content: {b}");
         assert_eq!(loops(&shared), (2, 2, 4));
 
         // 2. `num_loops: 4` reaches the engine.
@@ -245,6 +261,7 @@ fn dory2_live_http() -> anyhow::Result<()> {
             serde_json::json!({
                 "model": "dory2",
                 "max_tokens": 3,
+                "temperature": 0,
                 "reasoning_effort": "none",
                 "num_loops": 1,
                 "messages": [{"role": "user", "content": "Say x."}]
@@ -270,6 +287,7 @@ fn dory2_live_http() -> anyhow::Result<()> {
             serde_json::json!({
                 "model": "dory2",
                 "max_output_tokens": 3,
+                "temperature": 0,
                 "reasoning": {"effort": "none"},
                 "num_loops": 1,
                 "input": "Say x."
@@ -283,7 +301,7 @@ fn dory2_live_http() -> anyhow::Result<()> {
         // 9. Legacy completions.
         let (c, _, b) = post(
             "/v1/completions",
-            serde_json::json!({"model": "dory2", "prompt": "Say x.", "max_tokens": 2, "num_loops": 3}),
+            serde_json::json!({"model": "dory2", "prompt": "Say x.", "max_tokens": 2, "temperature": 0, "num_loops": 3}),
         )
         .await?;
         eprintln!("9. completions num_loops 3: {c} text={} loops={:?}", b["choices"][0]["text"], loops(&shared));
