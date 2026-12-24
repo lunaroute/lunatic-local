@@ -133,6 +133,8 @@ KEY `serve` OPTIONS:
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
   --reasoning-effort <LEVEL>      Default reasoning effort: none | minimal | low | medium | high | xhigh | max
+  --default-temperature <T>       Temperature for requests that omit `temperature` [default: 1.0,
+                                  matching OpenAI / Anthropic]; `0` restores greedy decoding
   --served-model-name <NAME>      Override advertised model ID in /v1/models and API responses
   --mmproj <MMPROJ.gguf>          Explicit multimodal ViT projector GGUF (auto-discovered if sibling exists)
   --no-mmproj                     Disable automatic sibling mmproj vision loading
@@ -255,6 +257,8 @@ OPTIONS:
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
+  --default-temperature <T>       Temperature when a request omits `temperature` (default `1.0`, as in
+                                  the OpenAI / Anthropic APIs); `0` keeps greedy decoding
   --served-model-name <NAME>      Override advertised model ID in `/v1/models` and API responses
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
@@ -608,6 +612,7 @@ mod tests {
         assert!(overview.contains("/v1/decisions"));
         assert!(overview.contains("/v1/chat/completions"));
         assert!(render_help(HelpTopic::Serve).contains("--reasoning-effort"));
+        assert!(render_help(HelpTopic::Serve).contains("--default-temperature <T>"));
         assert!(render_help(HelpTopic::Transcribe).contains("--device <N|cpu>"));
     }
 

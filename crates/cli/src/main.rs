@@ -74,10 +74,11 @@ fn check_diarizer(asr_dir: &Path, info: Option<&lunatic_asr::ModelInfo>, diar_di
 fn tokio_main(
     addr: std::net::SocketAddr,
     default_effort: Option<String>,
+    default_temperature: f32,
     engine: std::sync::Arc<std::sync::Mutex<serve::Engine>>,
 ) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort))
+    rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort, default_temperature))
 }
 
 fn main() -> Result<()> {
@@ -639,6 +640,17 @@ fn main() -> Result<()> {
                 }
             }
             let default_effort = flag_str("--reasoning-effort");
+            // Temperature for requests that omit `temperature` (OpenAI / Anthropic default to 1).
+            // `--default-temperature 0` keeps the old greedy-when-omitted behaviour.
+            let default_temperature: f32 = if args.iter().any(|a| a == "--default-temperature") {
+                let s = flag_str("--default-temperature").context("--default-temperature requires a number")?;
+                s.parse()
+                    .ok()
+                    .filter(|t: &f32| t.is_finite() && *t >= 0.0)
+                    .with_context(|| format!("invalid value '{s}' for --default-temperature"))?
+            } else {
+                serve::http::DEFAULT_TEMPERATURE
+            };
             let default_ctx = if model_path.is_dir() { 32_768 } else { 2048 };
             let ctx = flag("--ctx", default_ctx);
             let chunk = flag_opt("--chunk").map(|c| c as usize);
@@ -763,7 +775,7 @@ fn main() -> Result<()> {
                 "serving on {bind_addr} (ctx {ctx}, {summary}{}; /v1/completions, /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)",
                 if has_vision { ", vision=mmproj" } else { "" },
             );
-            tokio_main(bind_addr, default_effort, engine)?;
+            tokio_main(bind_addr, default_effort, default_temperature, engine)?;
         }
         #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
         Some("transcribe") => {

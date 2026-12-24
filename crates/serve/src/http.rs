@@ -199,6 +199,9 @@ struct SrvCtx {
     native_qwen4: bool,
     extra_stops: Vec<u32>,
     default_effort: Option<String>,
+    /// Sampling temperature for requests that omit `temperature` (OpenAI / Anthropic default to 1).
+    /// `--default-temperature 0` keeps the previous greedy behaviour.
+    default_temperature: f32,
     queue: Mutex<VecDeque<QueuedGenReq>>,
     worker_active: AtomicBool,
     /// Set if the generation worker unwinds. The engine mutex is poisoned by then and
@@ -209,7 +212,7 @@ struct SrvCtx {
 }
 
 impl SrvCtx {
-    fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
+    fn new(engine: SharedEngine, default_effort: Option<String>, default_temperature: f32) -> Arc<Self> {
         let (
             tok,
             model_name,
@@ -263,11 +266,17 @@ impl SrvCtx {
             native_qwen4,
             extra_stops,
             default_effort,
+            default_temperature,
             queue: Mutex::new(VecDeque::new()),
             worker_active: AtomicBool::new(false),
             worker_panicked: AtomicBool::new(false),
             started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
         })
+    }
+
+    /// Per-request sampler for this server, honouring `--default-temperature` when the body omits it.
+    fn sample_of(&self, v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
+        sample_of_with_default(v, self.default_temperature)
     }
 
     fn model_meta(&self) -> ModelMetadata<'_> {
@@ -358,7 +367,7 @@ pub fn report_proxy_addr(addr: std::net::SocketAddr) -> anyhow::Result<()> {
 }
 
 pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
-    serve_with_opts(engine, std::net::SocketAddr::from(([127, 0, 0, 1], port)), None).await
+    serve_with_opts(engine, std::net::SocketAddr::from(([127, 0, 0, 1], port)), None, DEFAULT_TEMPERATURE).await
 }
 
 #[cfg(unix)]
@@ -425,10 +434,11 @@ pub async fn serve_with_opts(
     engine: SharedEngine,
     addr: std::net::SocketAddr,
     default_effort: Option<String>,
+    default_temperature: f32,
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     report_proxy_addr(listener.local_addr()?)?;
-    let ctx = SrvCtx::new(engine, default_effort);
+    let ctx = SrvCtx::new(engine, default_effort, default_temperature);
     #[cfg(unix)]
     let mut shutdown_rx = subscribe_shutdown_signal();
     eprintln!(
@@ -1188,8 +1198,18 @@ pub fn parse_completion_prompt(
     }
 }
 
-pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
-    let temp = v.get("temperature").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
+/// Temperature used when a request omits `temperature`, matching the OpenAI and Anthropic APIs
+/// (both document `1` as the default). An explicit `temperature <= 0` always decodes greedily.
+pub const DEFAULT_TEMPERATURE: f32 = 1.0;
+
+/// `sample_of` with the server-wide `--default-temperature` applied to bodies that omit `temperature`.
+/// A non-finite server default falls back to `DEFAULT_TEMPERATURE`.
+pub fn sample_of_with_default(v: &Value, default_temp: f32) -> Option<(model::sample::SampleCfg, u64)> {
+    let temp = match v.get("temperature").and_then(|t| t.as_f64()) {
+        Some(t) => t as f32,
+        None if default_temp.is_finite() => default_temp,
+        None => DEFAULT_TEMPERATURE,
+    };
     if !temp.is_finite() || temp <= 0.0 {
         return None; // greedy speculative fast path
     }
@@ -1207,6 +1227,11 @@ pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
                 .unwrap_or(1)
         });
     Some((model::sample::SampleCfg { temp, top_k, top_p, min_p }, seed))
+}
+
+/// `sample_of` with the standard OpenAI / Anthropic default (`temperature = 1`) for omitted bodies.
+pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
+    sample_of_with_default(v, DEFAULT_TEMPERATURE)
 }
 
 // ---- incremental UTF-8 decoder, stop matcher, and Qwen4 phase tracker ----
@@ -3314,7 +3339,8 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         shadow_views: Vec::new(),
         prompt_hints: prefix_cache::PromptHints::default(),
     };
-    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample_of(&v), None) {
+    let sample = ctx.sample_of(&v);
+    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample, None) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -3581,7 +3607,7 @@ async fn chat_completions(
         messages: msgs,
         system: None, // openai carries system inside messages
         max_new: crate::responses::resolve_max_new(&v, ctx.max_model_len as usize),
-        sample: sample_of(&v),
+        sample: ctx.sample_of(&v),
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
         reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
     };
@@ -4041,7 +4067,7 @@ async fn responses_openai(
         messages: msgs,
         system: None, // instructions ride inside messages
         max_new,
-        sample: sample_of(&v),
+        sample: ctx.sample_of(&v),
         stream,
         reasoning_effort: effort,
     };
@@ -4447,7 +4473,7 @@ async fn messages(
         messages: msgs,
         system,
         max_new,
-        sample: sample_of(&v),
+        sample: ctx.sample_of(&v),
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
         reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
     };

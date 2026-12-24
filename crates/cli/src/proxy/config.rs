@@ -18,6 +18,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--n-draft",
     "--spec-margin",
     "--reasoning-effort",
+    "--default-temperature",
     "--mmproj",
     "--chunk",
     "--tp",
@@ -473,7 +474,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         let cfg = Config::parse(
-            "models:\n  a:\n    path: a.gguf\n    args: [\"--draft\", \"my drafts/d.gguf\", \"--ple\", \"tables/p.gguf\", \"--mmproj\", \"/abs/mmproj.gguf\", \"--no-draft\", \"--kv-q8\", \"--tp\", \"2\", \"--devices\", \"0,1\", \"--quant\", \"q4_1\", \"--device\", \"0\", \"--mode\", \"clean\", \"--cpu\"]\ngroups:\n  g:\n    models: [a]\n",
+            "models:\n  a:\n    path: a.gguf\n    args: [\"--draft\", \"my drafts/d.gguf\", \"--ple\", \"tables/p.gguf\", \"--mmproj\", \"/abs/mmproj.gguf\", \"--no-draft\", \"--kv-q8\", \"--tp\", \"2\", \"--devices\", \"0,1\", \"--quant\", \"q4_1\", \"--device\", \"0\", \"--mode\", \"clean\", \"--default-temperature\", \"0.7\", \"--cpu\"]\ngroups:\n  g:\n    models: [a]\n",
             base,
         )
         .unwrap();
@@ -498,6 +499,8 @@ mod tests {
                 "0",
                 "--mode",
                 "clean",
+                "--default-temperature",
+                "0.7",
                 "--cpu",
             ]
         );
