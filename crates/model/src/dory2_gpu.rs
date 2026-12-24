@@ -983,13 +983,14 @@ impl Dory2Gpu {
     /// Clear every KV cache and DeltaProduct state of the lane, and drop the
     /// anchors (their KV is gone).
     pub fn reset_state(&mut self, gpu: &Gpu) -> Result<()> {
+        // Metadata first: if the fill fails, nothing claims the half-zeroed state.
         self.drop_anchors_beyond(0);
+        self.history.clear();
         let mut items = vec![Item::Fill(&self.kv_pool, 0, self.kv_pool.size, 0, true)];
         for st in &self.gdp_states {
             items.extend(st.zero_items());
         }
         gpu.run_items(&items, 1)?;
-        self.history.clear();
         Ok(())
     }
 
@@ -1037,10 +1038,12 @@ impl Dory2Gpu {
     /// Prefill `ids` as `eval_logits` does, then emit up to `max_new` tokens
     /// to `sink`: greedy without `sample` or at temperature 0, otherwise
     /// sampled from `model::sample` seeded with the given seed. Stops after
-    /// emitting id 2 or 11, after `max_new` tokens, or when `sink` returns
-    /// false. The last token emitted is not fed to the lane. Returns
-    /// `(tokens emitted, tokens reused)`. `ids.len() + max_new` above the
-    /// context is an error before anything changes.
+    /// emitting id 2 or 11, after `max_new` tokens, when `sink` returns
+    /// false, or once the lane holds `ctx` tokens (so at most
+    /// `ctx - ids.len() + 1` are emitted, as NemotronH does). The last token
+    /// emitted is not fed to the lane. Returns `(tokens emitted, tokens
+    /// reused)`. A prompt longer than the context is an error before anything
+    /// changes; a large `max_new` is not.
     pub fn generate_stream(
         &mut self,
         gpu: &Gpu,
@@ -1050,7 +1053,7 @@ impl Dory2Gpu {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(usize, usize)> {
         ensure!(!ids.is_empty(), "empty prompt");
-        self.check_request(ids, max_new)?;
+        self.check_request(ids, 0)?;
         if max_new == 0 {
             return Ok((0, 0));
         }
@@ -1064,7 +1067,7 @@ impl Dory2Gpu {
                 _ => argmax(&logits),
             };
             emitted += 1;
-            if !sink(tok) || STOP_IDS.contains(&tok) || emitted >= max_new {
+            if !sink(tok) || STOP_IDS.contains(&tok) || emitted >= max_new || self.history.len() >= self.opts.ctx {
                 break;
             }
             logits = self.step(gpu, tok)?;
@@ -1179,12 +1182,13 @@ impl Dory2Gpu {
     /// Zero the DeltaProduct states and empty the history; the KV needs no
     /// clearing, as positions at or past the history's end are never read.
     fn clear_states(&mut self, gpu: &Gpu) -> Result<()> {
+        // History first: if the fill fails, the next request runs cold again.
+        self.history.clear();
         let mut items = Vec::with_capacity(2 * self.gdp_states.len());
         for st in &self.gdp_states {
             items.extend(st.zero_items());
         }
         gpu.run_items(&items, 1)?;
-        self.history.clear();
         Ok(())
     }
 
@@ -1236,6 +1240,9 @@ impl Dory2Gpu {
                 .map(|(i, _)| i)
                 .context("every anchor is pinned")?
         };
+        // The slot's old anchor goes before its buffers are overwritten, so a
+        // failed copy leaves no anchor pointing at a half-written snapshot.
+        self.anchors[slot].meta = None;
         let visits = self.cfg.gdp_instances(self.loops);
         while self.anchors[slot].bufs.len() < visits {
             let b = GdpStateBufs::new(gpu, &self.cfg)?;
@@ -1254,10 +1261,9 @@ impl Dory2Gpu {
         let a = &self.anchors[slot];
         let m = a.meta.as_ref().context("restoring an empty anchor slot")?;
         let items: Vec<Item> = a.bufs[..visits].iter().zip(&self.gdp_states).flat_map(|(snap, live)| snap.copy_items(live)).collect();
-        if let Err(e) = gpu.run_items(&items, 1) {
-            self.history.clear();
-            return Err(e);
-        }
+        // History first: if the copy fails, the next request runs cold.
+        self.history.clear();
+        gpu.run_items(&items, 1)?;
         self.history.clone_from(&m.tokens);
         self.tick += 1;
         self.anchors[slot].meta.as_mut().unwrap().tick = self.tick;

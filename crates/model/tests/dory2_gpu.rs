@@ -605,11 +605,11 @@ fn overflow_recovers() {
     assert!(e.eval_logits(&gpu, &long).is_err(), "eval_logits above ctx accepted");
     unchanged(&e, "eval_logits above ctx");
     let mut sunk = 0;
-    let r = e.generate_stream(&gpu, &cat(&a, &[19]), CTX - a.len(), None, &mut |_| {
+    let r = e.generate_stream(&gpu, &long, 4, None, &mut |_| {
         sunk += 1;
         true
     });
-    assert!(r.is_err(), "ids.len() + max_new above ctx accepted");
+    assert!(r.is_err(), "a prompt above ctx accepted by generate_stream");
     assert_eq!(sunk, 0, "a rejected generation emitted tokens");
     unchanged(&e, "generate_stream above ctx");
     assert!(e.prime_prefix(&gpu, &long, true).is_err(), "prime_prefix above ctx accepted");
@@ -688,11 +688,15 @@ fn generate_matches_stepping() {
     assert_eq!((n, seen), (2, 2));
     assert_eq!(e.generate_stream(&gpu, &ids, 0, None, &mut |_| panic!("max_new 0 emitted")).unwrap(), (0, 0));
 
-    // Sampling is fixed by the seed.
+    // Sampling is fixed by the seed, differs from greedy, and depends on the seed.
     let cfg = SampleCfg { temp: 1.5, ..SampleCfg::greedy() };
-    let s1 = generate(&mut engine(&gpu, &t, opts(2, 4, 32)), &gpu, &ids, 6, Some((&cfg, 42))).0;
-    let s2 = generate(&mut engine(&gpu, &t, opts(2, 4, 32)), &gpu, &ids, 6, Some((&cfg, 42))).0;
+    let sampled = |seed: u64| generate(&mut engine(&gpu, &t, opts(2, 4, 32)), &gpu, &ids, 12, Some((&cfg, seed))).0;
+    let greedy12 = generate(&mut engine(&gpu, &t, opts(2, 4, 32)), &gpu, &ids, 12, None).0;
+    let (s1, s2, s3) = (sampled(42), sampled(42), sampled(43));
+    println!("generate_matches_stepping: greedy {greedy12:?}, seed 42 {s1:?}, seed 43 {s3:?}");
     assert_eq!(s1, s2, "the same seed gave different samples");
+    assert_ne!(s1, greedy12, "sampling at temperature 1.5 gave the greedy tokens");
+    assert_ne!(s1, s3, "a different seed gave the same samples");
 }
 
 #[test]
@@ -754,4 +758,47 @@ fn overwritten_anchor_is_dropped() {
     let (l, reused) = e.eval_logits(&gpu, &b).unwrap();
     assert_eq!(reused, 0);
     assert!(max_abs_diff(&l, &engine(&gpu, &t, opts(2, 4, 32)).prefill(&gpu, &b).unwrap()) <= SAME_PARTITION_TOL);
+}
+
+/// As NemotronH: a prompt that fits runs however large `max_new` is, and
+/// generation stops once the lane holds `ctx` tokens, having emitted
+/// `ctx - ids.len() + 1` tokens (the last is not fed).
+#[test]
+fn generation_stops_at_context() {
+    let Some(gpu) = maybe_gpu() else { return };
+    // Bias an ordinary token so greedy generation never picks a stop id.
+    let t = toy_biased(100, 100.0);
+    let a = toks(30, 16);
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    let (got, _) = generate(&mut e, &gpu, &a, 1000, None);
+    assert_eq!(got.len(), CTX - a.len() + 1, "generation did not run to the context limit");
+    assert!(got.iter().all(|&x| x == 100), "the biased token was not generated: {got:?}");
+    assert_eq!(e.n_tokens(), CTX);
+    // A prompt that fills the context emits one token.
+    let full = toks(CTX, 17);
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    let (got, _) = generate(&mut e, &gpu, &full, 5, None);
+    assert_eq!(got.len(), 1);
+    assert_eq!(e.n_tokens(), CTX);
+}
+
+/// Turn 2 of a chat: the anchor at `pre_gen_end` (just after the final
+/// assistant header) serves the next prompt, which re-renders the reply.
+#[test]
+fn pre_gen_end_anchor_serves_next_turn() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let a = toks(30, 18);
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    e.set_prompt_hints(PromptHints { pre_gen_end: Some(24), ..Default::default() });
+    generate(&mut e, &gpu, &a, 4, None);
+    e.set_prompt_hints(PromptHints::default());
+    // Diverges right after position 24.
+    let b = cat(&a[..24], &[276, 277, 278, 279]);
+    assert_eq!(e.reusable_prefix_len(&b), 24);
+    let (l, reused) = e.eval_logits(&gpu, &b).unwrap();
+    assert_eq!(reused, 24, "the pre_gen_end anchor was not reused");
+    let want = engine(&gpu, &t, opts(2, 4, 32)).prefill_partitioned(&gpu, &b, &[24]).unwrap();
+    let d = max_abs_diff(&l, &want);
+    assert!(d <= SAME_PARTITION_TOL, "turn 2 differs from a cold run with the same partition by {d:e}");
 }
