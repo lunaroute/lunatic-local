@@ -633,15 +633,29 @@ fn strip_nl_end(s: &str) -> &str {
     s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
 }
 
+/// `True` / `False` / `None` (exact, case-sensitive, surrounding ASCII whitespace allowed as the
+/// JSON path allows it) → `true` / `false` / `null`: the spellings llama.cpp's
+/// `normalize_quotes_to_json` maps.
+fn python_literal(v: &str) -> Option<Value> {
+    match trim(v) {
+        "True" => Some(Value::Bool(true)),
+        "False" => Some(Value::Bool(false)),
+        "None" => Some(Value::Null),
+        _ => None,
+    }
+}
+
 /// Parse one tool call. `body` is the text between the <tool_call> and </tool_call> tokens.
 ///
 /// Strict: the body must be one `<function=NAME>` block closed by `</function>`, holding only
 /// whitespace and complete `<parameter=ARG>\nVALUE\n</parameter>` blocks. A missing
 /// `</function>`, an unterminated `<parameter=`, an empty name or key, or stray text returns
 /// `None`, so the caller drops the block instead of emitting a call with a lost argument.
-/// Values decode JSON-first with a string fallback, the inverse of the template's
-/// `tojson`-for-structures, raw-for-strings rendering. The name is not checked against the
-/// declared tools.
+/// Values decode JSON-first, then as the Python literals `True`, `False` and `None` (which the
+/// template's `|string` writes for booleans and null), then as a raw string: the inverse of the
+/// template's rendering. As in the reference (llama.cpp's `normalize_quotes_to_json` in
+/// `common/chat-peg-parser.cpp`), a string argument whose whole value is one of those literals is
+/// read as the JSON value, not as the string. The name is not checked against the declared tools.
 pub fn parse_dory2_tool_call(body: &str) -> Option<(String, Map<String, Value>)> {
     const CLOSE_FN: &str = "</function>";
     const CLOSE_P: &str = "</parameter>";
@@ -672,7 +686,10 @@ pub fn parse_dory2_tool_call(body: &str) -> Option<(String, Map<String, Value>)>
         let val_start = strip_nl_start(&after_p[gt + 1..]);
         let end = crate::qwen4_chat::parameter_close(val_start)?;
         let raw_val = strip_nl_end(&val_start[..end]);
-        let val = serde_json::from_str::<Value>(raw_val).unwrap_or_else(|_| Value::String(raw_val.to_string()));
+        let val = serde_json::from_str::<Value>(raw_val)
+            .ok()
+            .or_else(|| python_literal(raw_val))
+            .unwrap_or_else(|| Value::String(raw_val.to_string()));
         args.insert(key.to_string(), val);
         cur = &val_start[end + CLOSE_P.len()..];
     }
@@ -779,10 +796,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dory2_parse_python_literals_exact_spellings_only() {
+        let body = "\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nNone\n</parameter>\n\
+                    <parameter=c>\nTRUE\n</parameter>\n<parameter=d>\nTrue story\n</parameter>\n\
+                    <parameter=e>\nfalse\n</parameter>\n</function>\n";
+        let (_, args) = parse_dory2_tool_call(body).unwrap();
+        assert_eq!(
+            Value::Object(args),
+            json!({"a": true, "b": null, "c": "TRUE", "d": "True story", "e": false})
+        );
+    }
+
+    #[test]
     fn dory2_parse_no_parameters() {
         let (name, args) = parse_dory2_tool_call("\n<function=now>\n</function>\n").unwrap();
         assert_eq!(name, "now");
         assert!(args.is_empty());
+    }
+
+    /// Arguments rendered into history by the template parse back to the same JSON values:
+    /// the template writes booleans and null as `True`/`False`/`None` (`|string`), structures
+    /// as JSON, numbers and strings raw.
+    #[test]
+    fn dory2_history_arguments_round_trip_through_parser() {
+        let args = json!({
+            "flag": true,
+            "off": false,
+            "x": null,
+            "n": 7,
+            "f": 2.5,
+            "s": "line one\nline two",
+            "obj": {"k": [1, {"z": false}], "name": "a b"},
+            "arr": [1, "two", null, true]
+        });
+        let messages = vec![msg("user", "go"), call_msg("f", args.clone()), msg("tool", "done")];
+        let prompt = render_string(&messages, None, &Dory2RenderOpts::default());
+        let body = prompt.split_once(TOOL_CALL_O).unwrap().1.split_once(TOOL_CALL_C).unwrap().0;
+        let (name, parsed) = parse_dory2_tool_call(body).expect("rendered history call parses");
+        assert_eq!(name, "f");
+        assert_eq!(Value::Object(parsed), args, "body {body:?}");
     }
 
     fn count(ids: &[u32], id: u32) -> usize {
