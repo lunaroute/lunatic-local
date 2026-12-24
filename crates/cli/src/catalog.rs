@@ -335,6 +335,11 @@ impl ModelSpec {
         self.id == "whisper-large-v3" || self.id == "nemotron-3.5-transcribe-30b-a4b"
     }
 
+    /// True when multimodal vision input is supported for `self` on hardware target `hw_id`.
+    pub fn supports_vision_on(&self, hw_id: &str) -> bool {
+        self.supports_vision || (self.arch == "muse-glimmer" && CUDA_HW.contains(&hw_id))
+    }
+
     /// False for the speaker diariser, which labels who spoke when and produces no text.
     pub fn transcribes(&self) -> bool {
         self.arch != "nemotron3_diarization"
@@ -862,7 +867,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: true,
-        features: "HF/GGUF NVFP4 (CUDA Blackwell TP=1|2 & DGX Spark GB10 up to 1M ctx), Q4_K/K-quant TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, tree-verified & T>=0 on-GPU DFlash-2, BurstEdit, single-slot text only",
+        features: "HF/GGUF NVFP4 (CUDA Blackwell TP=1|2 & DGX Spark GB10 up to 1M ctx), native CUDA TP=1 multimodal vision (HF vision_config & GGUF mmproj, lazy 0 MiB idle), Q4_K/K-quant TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, tree-verified & T>=0 on-GPU DFlash-2, BurstEdit, single-slot",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
@@ -899,7 +904,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: true,
             min_tp: 1,
             hardware_ids: CUDA_HW,
-            notes: "Direct HF meta-models/Muse-Glimmer-1.5-30B-NVFP4 (+ Muse-Glimmer-1.5-30B-NVFP4-assistant) & unsloth/Muse-Glimmer-1.5-30B-GGUF (+ 1.75 GiB NVFP4 DFlash-2; tree-verified & T>=0 on-GPU DFlash-2, up to 1M ctx on DGX Spark GB10; Blackwell/GB10 W4A4 FFN + W4A16 Attn)",
+            notes: "Direct HF meta-models/Muse-Glimmer-1.5-30B-NVFP4 (+ Muse-Glimmer-1.5-30B-NVFP4-assistant & lazy 50L Tensor-Core CUDA ViT) & unsloth/Muse-Glimmer-1.5-30B-GGUF (+ mmproj*.gguf & 1.75 GiB NVFP4 DFlash-2; tree-verified & T>=0 on-GPU DFlash-2, up to 1M ctx on DGX Spark GB10; Blackwell/GB10 W4A4 FFN + W4A16 Attn)",
         },
         glimmer_profile("Q4_K_M", 15.78),
         glimmer_profile("Q5_K_M", 18.46),
@@ -1520,7 +1525,7 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
                                 "type": m.kind.as_str(),
                                 "arch": m.arch,
                                 "params": m.params,
-                                "vision": m.supports_vision,
+                                "vision": m.supports_vision_on(hw.id),
                                 "supports_tp": m.supports_tp,
                                 "features": m.features,
                                 "supports_translate": m.supports_translate(),

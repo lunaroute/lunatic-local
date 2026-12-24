@@ -420,7 +420,11 @@ fn build_hint(
         parts.push(format!("HF FP8; {ple_mode}, excludes draft; --nvfp4-moe trades precision for memory"));
     }
     if model.arch == "muse-glimmer" {
-        parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
+        if model.supports_vision_on(target_id) && tp == 1 {
+            parts.push("single-slot; lazy CUDA vision (HF/mmproj, 0 MiB idle, +~3.65 GiB on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
+        } else {
+            parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
+        }
         if (target_id == "nvidia-ampere" && quant.name == "Q4_K") || tp > 1 {
             parts.push("FP16 KV; greedy-only DFlash-2".into());
         }
@@ -2430,6 +2434,16 @@ mod tests {
             nv.hint
         );
         assert!(
+            nv.hint.contains("lazy CUDA vision"),
+            "expected CUDA TP=1 probe hint to advertise lazy CUDA vision, got: {}",
+            nv.hint
+        );
+        assert!(
+            nv.model.features.contains("multimodal vision"),
+            "expected multimodal vision in muse-glimmer-1.5-30b features, got: {}",
+            nv.model.features
+        );
+        assert!(
             nv.model.features.contains("1M"),
             "expected 1M context in muse-glimmer-1.5-30b features, got: {}",
             nv.model.features
@@ -2453,6 +2467,7 @@ mod tests {
             let llms = v["hardware"][0]["models"]["llm"].as_array().unwrap();
             assert_eq!(llms.len(), 1);
             assert_eq!(llms[0]["id"], "muse-glimmer-1.5-30b");
+            assert_eq!(llms[0]["vision"], true, "CUDA catalog target {target} must report vision=true");
             let quants = llms[0]["quantizations"].as_array().unwrap();
             assert_eq!(quants.len(), 15);
             let nv_q = quants.iter().find(|q| q["name"] == "NVFP4").unwrap();
@@ -2465,5 +2480,17 @@ mod tests {
                     .contains("meta-models/Muse-Glimmer-1.5-30B-NVFP4")
             );
         }
+        let mac_cat: Value = serde_json::from_str(
+            &crate::catalog::render_catalog(&crate::catalog::CatalogFilter {
+                hardware: Some("apple-silicon".into()),
+                kind: Some(ModelKind::Llm),
+                model: Some("muse-glimmer-1.5-30b".into()),
+                all_quants: false,
+                json: true,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mac_cat["hardware"][0]["models"]["llm"][0]["vision"], false);
     }
 }

@@ -2936,6 +2936,21 @@ impl Engine {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
+        self.chat_tokens_mm_with_cached(text_chunks, images, max_new, sample, None, sink)
+            .map(|(n, _)| n)
+    }
+
+    /// Multimodal streaming generation publishing `cached_prefix_tokens` to `cached_out` before
+    /// token 0 is emitted to `sink` when backed by an image-aware GPU prefix cache (`GlimmerCuda`).
+    pub fn chat_tokens_mm_with_cached(
+        &mut self,
+        text_chunks: &[Vec<u32>],
+        images: &[VisionImage],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        cached_out: Option<&std::sync::atomic::AtomicUsize>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(usize, usize)> {
         let max_new = max_new.min(self.max_model_len as usize);
         let mut segs: Vec<model::vision::InputSegment<'_>> = Vec::with_capacity(text_chunks.len() + images.len());
         for (i, img) in images.iter().enumerate() {
@@ -2953,35 +2968,47 @@ impl Engine {
         }
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
-            Backend::Vulkan { g, gpu, graph, .. } => match graph {
-                ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
-                ModelGraph::Qwen35Metal(qm) => qm.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink),
-                ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
-                ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
-                #[cfg(target_os = "macos")]
-                ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
-                #[cfg(target_os = "macos")]
-                ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
-                #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
-                #[cfg(not(target_os = "macos"))]
-                ModelGraph::Hunyuan(_) => bail!("Hy-MT3 is text only"),
-                ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
-                ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
-                ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
-                ModelGraph::NemotronDecision { .. } => {
-                    anyhow::bail!("model is a decision-only model and does not support vision or generation")
-                }
-            },
+            Backend::Vulkan { g, gpu, graph, .. } => {
+                publish_cached_out(cached_out, 0);
+                let n = match graph {
+                    ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
+                    ModelGraph::Qwen35Metal(qm) => qm.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink),
+                    ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
+                    ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
+                    #[cfg(target_os = "macos")]
+                    ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                    #[cfg(target_os = "macos")]
+                    ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
+                    #[cfg(not(target_os = "macos"))]
+                    ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
+                    #[cfg(not(target_os = "macos"))]
+                    ModelGraph::Hunyuan(_) => bail!("Hy-MT3 is text only"),
+                    ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
+                    ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
+                    ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
+                    ModelGraph::NemotronDecision { .. } => {
+                        anyhow::bail!("model is a decision-only model and does not support vision or generation")
+                    }
+                }?;
+                Ok((n, 0))
+            }
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => {
+                if let CudaGraph::Glimmer(r) = graph {
+                    let hit = r.restore_prefix_mm_or_reset(&segs)?;
+                    publish_cached_out(cached_out, hit);
+                } else {
+                    publish_cached_out(cached_out, 0);
+                }
                 let cuda_sc = sample.map(|(cfg, seed)| cuda_sample(cfg, seed));
                 let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
-                graph.chat_stream_mm(&segs, max_new, sc_ref, sink).map(|(v, _)| v.len())
+                let (v, st) = graph.chat_stream_mm(&segs, max_new, sc_ref, sink)?;
+                publish_cached_out(cached_out, st.cached_tokens);
+                Ok((v.len(), st.cached_tokens))
             }
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => {
-                let _ = (max_new, sample, sink);
+                let _ = (max_new, sample, cached_out, sink);
                 anyhow::bail!("multimodal inference requires CUDA or Vulkan + mmproj")
             }
         }
@@ -4709,6 +4736,24 @@ pub fn drain_generation_queue(
                 let mut first_tok: Option<u128> = None;
                 let mut n_gen = 0usize;
                 let mut mm_prompt_toks = item.ids.len();
+                let mut mm_cached = 0usize;
+                let mm_prefix_report = |prompt_toks: usize, cached: usize| -> prefix_cache::PrefixReport {
+                    if cached > 0 {
+                        prefix_cache::PrefixReport {
+                            prompt_tokens: prompt_toks,
+                            restored_tokens: cached,
+                            best_lcp_tokens: cached,
+                            reason: if cached >= prompt_toks {
+                                prefix_cache::MissReason::ExactHit
+                            } else {
+                                prefix_cache::MissReason::PrefixHit
+                            },
+                            ..Default::default()
+                        }
+                    } else {
+                        prefix_cache::PrefixReport::disabled(prompt_toks)
+                    }
+                };
                 let res = (|| -> Result<usize> {
                     let mut enc_imgs = Vec::with_capacity(img_bytes_list.len());
                     for b in &img_bytes_list {
@@ -4730,26 +4775,51 @@ pub fn drain_generation_queue(
                     if let Some(ref p_out) = item.prompt_tokens_out {
                         p_out.store(mm_prompt_toks, std::sync::atomic::Ordering::Release);
                     }
-                    // Multimodal is a prefix-cache bypass; publish the disabled report and the
-                    // LUNATIC_LOG_PREFIX line here because streaming responses have no header
-                    // channel of their own for it.
+                    if let Some(ref rep_out) = item.prefix_report_out {
+                        *rep_out.lock().unwrap() =
+                            Some(prefix_cache::PrefixReport::disabled(mm_prompt_toks));
+                    }
+                    let mut published_mm_rep = false;
+                    let (n, cached) = eng.chat_tokens_mm_with_cached(
+                        &chunks,
+                        &enc_imgs,
+                        item.max_new,
+                        sample_ref,
+                        item.cached_out.as_deref(),
+                        &mut |t| {
+                            if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                return false;
+                            }
+                            if !published_mm_rep {
+                                published_mm_rep = true;
+                                let pre_cached = item
+                                    .cached_out
+                                    .as_ref()
+                                    .map(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                                    .unwrap_or(0);
+                                if pre_cached > 0 {
+                                    if let Some(ref rep_out) = item.prefix_report_out {
+                                        *rep_out.lock().unwrap() =
+                                            Some(mm_prefix_report(mm_prompt_toks, pre_cached));
+                                    }
+                                }
+                            }
+                            first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
+                            n_gen += 1;
+                            if tx.send(t).is_err() {
+                                cancel.store(true, std::sync::atomic::Ordering::Release);
+                                return false;
+                            }
+                            true
+                        },
+                    )?;
+                    mm_cached = cached;
                     publish_prefix_report(
                         &eng.tok,
-                        prefix_cache::PrefixReport::disabled(mm_prompt_toks),
+                        mm_prefix_report(mm_prompt_toks, cached),
                         &item.prefix_report_out,
                     );
-                    eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
-                        if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
-                            return false;
-                        }
-                        first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
-                        n_gen += 1;
-                        if tx.send(t).is_err() {
-                            cancel.store(true, std::sync::atomic::Ordering::Release);
-                            return false;
-                        }
-                        true
-                    })
+                    Ok(n)
                 })();
                 let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
                 eprintln!(
@@ -4758,7 +4828,7 @@ pub fn drain_generation_queue(
                         unix_ms(),
                         &item.agent,
                         mm_prompt_toks,
-                        0,
+                        mm_cached,
                         first_tok,
                         n_gen,
                         t_run.elapsed().as_millis(),

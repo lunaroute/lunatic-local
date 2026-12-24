@@ -2004,6 +2004,11 @@ impl GlimmerCuda {
         self.restore_prefix_inner(prompt, false)
     }
 
+    pub fn restore_prefix_mm_or_reset(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<usize> {
+        let (flat_ids, mm_digests, _, _) = self.flatten_mm_segments(segs)?;
+        self.restore_prefix_inner_mm(&flat_ids, Some(&mm_digests), false)
+    }
+
     fn use_long_m1_graph(&self, pos0: usize) -> bool {
         self.kernels.sm == Sm::Sm121a
             && pos0 >= GLIMMER_LONG_M1_POS_MIN
