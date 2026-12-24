@@ -113,6 +113,6 @@ pub use qwen4_weights::Qwen4ExpertsPrecision;
 #[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 #[cfg(feature = "cuda")]
-pub use vision::VisionEncoderCuda;
+pub use vision::{glimmer_hf_vision_proj_dim, VisionEncoderCuda};
 #[cfg(feature = "cuda")]
 pub use whisper::WhisperCuda;

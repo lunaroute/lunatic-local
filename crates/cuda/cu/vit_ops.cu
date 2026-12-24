@@ -895,3 +895,503 @@ extern "C" __global__ __launch_bounds__(256, 4) void vit_interp_pos_embd(const _
         dst[i] = w00 * r00[i] + w01 * r01[i] + w10 * r10[i] + w11 * r11[i];
     }
 }
+
+// ============================================================================
+// 5. Meta Muse Glimmer 1.5 (`MuseGlimmer`) 50L Vision Kernels (`Dh = 96`, 32x32 Sparse Windows)
+// ============================================================================
+
+// Closed-form `O(1)` window-tile permutation + `[seg_start, seg_end)` table builder (CUDA-Graph safe).
+// `grid = [ceil((gh * gw) / 256), 1, 1], block = [256, 1, 1]`.
+// b0=perm [N] u32, b1=inv_perm [N] u32, b2=seg_bounds [N] uint2.
+// a0=gh, a1=gw, a2=win_h (pos_emb_h), a3=win_w (pos_emb_w).
+extern "C" __global__ __launch_bounds__(256, 4) void vit_glimmer_build_win_tables(const __grid_constant__ VitOpArgs a) {
+    uint32_t orig = blockIdx.x * 256u + threadIdx.x;
+    uint32_t gh = a.a0, gw = a.a1, wh = a.a2, ww = a.a3;
+    uint32_t n_patches = gh * gw;
+    if (orig >= n_patches) return;
+
+    uint32_t r = orig / gw;
+    uint32_t c = orig - r * gw;
+    uint32_t wr_idx = r / wh;
+    uint32_t r0 = wr_idx * wh;
+    uint32_t lr = r - r0;
+    uint32_t h_len = min(wh, gh - r0);
+
+    uint32_t wc_idx = c / ww;
+    uint32_t c0 = wc_idx * ww;
+    uint32_t lc = c - c0;
+    uint32_t w_len = min(ww, gw - c0);
+
+    uint32_t seg_start = r0 * gw + c0 * h_len;
+    uint32_t seg_end = seg_start + h_len * w_len;
+    uint32_t p = seg_start + lr * w_len + lc;
+
+    uint32_t* perm = (uint32_t*)a.b0;
+    uint32_t* inv_perm = (uint32_t*)a.b1;
+    uint2* seg_bounds = (uint2*)a.b2;
+    perm[p] = orig;
+    inv_perm[orig] = p;
+    seg_bounds[p] = make_uint2(seg_start, seg_end);
+}
+
+// Raster RGB8 `[gh * ps, gw * ps, 3]` -> `[gh * gw, k_patch_pad]` FP16 in `[ch, py, px]` order.
+// `grid = [gh * gw, 1, 1], block = [256, 1, 1]`.
+// b0=rgb_u8, b1=norm_params [6] F32, b2=dst_f16 [N, k_patch_pad].
+// a0=gw, a1=patch_size, a2=k_patch_pad.
+extern "C" __global__ __launch_bounds__(256, 4) void vit_glimmer_rgb8_to_patches_f16(const __grid_constant__ VitOpArgs a) {
+    uint32_t tok = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t gw = a.a0, ps = a.a1, kp = a.a2;
+    uint32_t rw = gw * ps;
+    uint32_t p_area = ps * ps;
+    uint32_t k_patch = 3u * p_area;
+    uint32_t y_p = tok / gw;
+    uint32_t x_p = tok - y_p * gw;
+
+    const uint8_t* rgb = (const uint8_t*)a.b0;
+    const float* np = (const float*)a.b1;
+    float is0 = np[0], is1 = np[1], is2 = np[2];
+    float bi0 = np[3], bi1 = np[4], bi2 = np[5];
+    __half* dst = ((__half*)a.b2) + (int64_t)tok * kp;
+
+    for (uint32_t j = tid; j < kp; j += 256u) {
+        if (j >= k_patch) {
+            dst[j] = __float2half(0.f);
+            continue;
+        }
+        uint32_t ch = j / p_area;
+        uint32_t cell = j - ch * p_area;
+        uint32_t py = cell / ps;
+        uint32_t px = cell - py * ps;
+        uint32_t gy = y_p * ps + py;
+        uint32_t gx = x_p * ps + px;
+        float raw = (float)rgb[((int64_t)gy * rw + gx) * 3 + ch];
+        float inv_s = (ch == 0u) ? is0 : ((ch == 1u) ? is1 : is2);
+        float bias  = (ch == 0u) ? bi0 : ((ch == 1u) ? bi1 : bi2);
+        dst[j] = __float2half(fmaf(raw, inv_s, bias));
+    }
+}
+
+// Adds zero-masked border bilinear `pos_emb` (`_get_pos_emb_layout`, `pos_h x pos_w`) onto patch GEMM output.
+// `grid = [gh * gw, 1, 1], block = [256, 1, 1]`.
+// b0=patch_f16 [N, E] (in/out FP16), b1=pos_table [pos_h * pos_w, E] F32, b3=opt_out_f32 [N, E] F32 (if != 0).
+// a0=E, a1=gh | (gw << 16), a2=pos_h | (pos_w << 16), a3=use_ij_pos_encoding (0 or 1).
+extern "C" __global__ __launch_bounds__(256, 4) void vit_glimmer_add_pos_f16(const __grid_constant__ VitOpArgs a) {
+    uint32_t tok = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t E = a.a0;
+    uint32_t gh = a.a1 & 0xFFFFu;
+    uint32_t gw = a.a1 >> 16;
+    int pos_h = (int)(a.a2 & 0xFFFFu);
+    int pos_w = (int)(a.a2 >> 16);
+    bool use_ij = (a.a3 != 0u);
+
+    uint32_t ri = use_ij ? (tok / gw) : (tok % gh);
+    uint32_t ci = use_ij ? (tok % gw) : (tok / gh);
+    float hy = ((float)ri + 0.5f) * ((float)pos_h / (float)gh) - 0.5f;
+    float wx = ((float)ci + 0.5f) * ((float)pos_w / (float)gw) - 0.5f;
+
+    int yf = (int)floorf(hy), yc = yf + 1;
+    int xf = (int)floorf(wx), xc = xf + 1;
+    float dy = hy - (float)yf;
+    float dx = wx - (float)xf;
+    bool yf_ok = (yf >= 0 && yf < pos_h);
+    bool yc_ok = (yc >= 0 && yc < pos_h);
+    bool xf_ok = (xf >= 0 && xf < pos_w);
+    bool xc_ok = (xc >= 0 && xc < pos_w);
+
+    int yfu = min(max(yf, 0), pos_h - 1);
+    int ycu = min(max(yc, 0), pos_h - 1);
+    int xfu = min(max(xf, 0), pos_w - 1);
+    int xcu = min(max(xc, 0), pos_w - 1);
+
+    float w00 = (yf_ok && xf_ok) ? ((1.f - dy) * (1.f - dx)) : 0.f;
+    float w01 = (yf_ok && xc_ok) ? ((1.f - dy) * dx) : 0.f;
+    float w10 = (yc_ok && xf_ok) ? (dy * (1.f - dx)) : 0.f;
+    float w11 = (yc_ok && xc_ok) ? (dy * dx) : 0.f;
+
+    const float* pe = (const float*)a.b1;
+    const float* r00 = pe + (int64_t)(yfu * pos_w + xfu) * E;
+    const float* r01 = pe + (int64_t)(yfu * pos_w + xcu) * E;
+    const float* r10 = pe + (int64_t)(ycu * pos_w + xfu) * E;
+    const float* r11 = pe + (int64_t)(ycu * pos_w + xcu) * E;
+
+    __half* xh = ((__half*)a.b0) + (int64_t)tok * E;
+    float* out_f32 = a.b3 ? (((float*)a.b3) + (int64_t)tok * E) : nullptr;
+    for (uint32_t i = tid; i < E; i += 256u) {
+        float pos = w00 * r00[i] + w01 * r01[i] + w10 * r10[i] + w11 * r11[i];
+        float v = __half2float(xh[i]) + pos;
+        xh[i] = __float2half(v);
+        if (out_f32) out_f32[i] = v;
+    }
+}
+
+// Permutes `[N, E]` FP16 rows (`dst[row] = src[perm[row]]`, `uint4` vectorized; optional F32 mirror in `b3`).
+// `grid = [N, 1, 1], block = [256, 1, 1]`.
+// b0=src_f16 [N, E], b1=perm [N] u32, b2=dst_f16 [N, E], b3=opt_dst_f32 [N, E] (or 0), b4=opt_src_f32 [N, E] (or 0).
+// a0=E (multiple of 8).
+extern "C" __global__ __launch_bounds__(256, 4) void vit_permute_rows_f16(const __grid_constant__ VitOpArgs a) {
+    uint32_t row = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t E = a.a0;
+    uint32_t src_row = ((const uint32_t*)a.b1)[row];
+
+    uint32_t E8 = E >> 3;
+    const uint4* src8 = ((const uint4*)a.b0) + (int64_t)src_row * E8;
+    uint4* dst8 = ((uint4*)a.b2) + (int64_t)row * E8;
+    for (uint32_t i = tid; i < E8; i += 256u) {
+        dst8[i] = __ldg(src8 + i);
+    }
+
+    if (a.b3 != 0ull) {
+        uint32_t E4 = E >> 2;
+        float4* dst_f4 = ((float4*)a.b3) + (int64_t)row * E4;
+        if (a.b4 != 0ull) {
+            const float4* src_f4 = ((const float4*)a.b4) + (int64_t)src_row * E4;
+            for (uint32_t i = tid; i < E4; i += 256u) {
+                dst_f4[i] = __ldg(src_f4 + i);
+            }
+        } else {
+            const __half* sh = ((const __half*)a.b0) + (int64_t)src_row * E;
+            for (uint32_t i = tid; i < E4; i += 256u) {
+                uint32_t c = i << 2;
+                dst_f4[i] = make_float4(
+                    __half2float(sh[c]),
+                    __half2float(sh[c + 1u]),
+                    __half2float(sh[c + 2u]),
+                    __half2float(sh[c + 3u])
+                );
+            }
+        }
+    }
+}
+
+// Fused QKV split + 1-indexed 2D NeoX half-split RoPE for `MuseGlimmer` (`Dh = 96`).
+// `grid = [N, H, 1], block = [128, 1, 1]`.
+// b0=qkv_f16 [N, 3*H*96], b1=perm [N] u32, b3=Q [H, N, 96] F16, b4=K [H, N, 96] F16, b5=V [H, N, 96] F16.
+// a0=N, a1=H, a2=gw, f0=rope_theta (10000.0).
+extern "C" __global__ __launch_bounds__(128, 6) void vit_glimmer_rope_qkv_f16(const __grid_constant__ VitOpArgs a) {
+    constexpr uint32_t D = 96u;
+    constexpr uint32_t HALF_D = 48u;
+    constexpr uint32_t QTR_D = 24u;
+    uint32_t tok = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+    uint32_t N = a.a0, H = a.a1, gw = a.a2;
+    uint32_t E = H * D;
+
+    int64_t dst_base = ((int64_t)h * N + tok) * D;
+    __half* qo = ((__half*)a.b3) + dst_base;
+    __half* ko = ((__half*)a.b4) + dst_base;
+    __half* vo = ((__half*)a.b5) + dst_base;
+
+    const __half* row = ((const __half*)a.b0) + (int64_t)tok * (3u * E);
+    uint32_t qbase = h * D;
+    if (tid < D) {
+        vo[tid] = row[2u * E + qbase + tid];
+    }
+    if (tid < HALF_D) {
+        uint32_t orig = ((const uint32_t*)a.b1)[tok];
+        float h_1idx = (float)(orig / gw + 1u);
+        float w_1idx = (float)(orig % gw + 1u);
+        float p = (tid < QTR_D) ? w_1idx : h_1idx;
+        uint32_t j = (tid < QTR_D) ? tid : (tid - QTR_D);
+        float ang = p * exp2f(__log2f(a.f0) * (-2.f * (float)j / (float)HALF_D));
+        float s, c;
+        __sincosf(ang, &s, &c);
+        float q0 = __half2float(row[qbase + tid]);
+        float q1 = __half2float(row[qbase + tid + HALF_D]);
+        qo[tid]          = __float2half(q0 * c - q1 * s);
+        qo[tid + HALF_D] = __float2half(q1 * c + q0 * s);
+        float k0 = __half2float(row[E + qbase + tid]);
+        float k1 = __half2float(row[E + qbase + tid + HALF_D]);
+        ko[tid]          = __float2half(k0 * c - k1 * s);
+        ko[tid + HALF_D] = __float2half(k1 * c + k0 * s);
+    }
+}
+
+// Double-buffered `cp.async.cg` `HMMA.16816.F32.F16` FlashAttention-2 for `Dh = 96` (`6 x 16`),
+// supporting both `full_attention` (`b4 == 0`) and `window_attention` (`b4 = const uint2* seg_bounds`).
+// `26.0 KiB` static SMEM (`<= 48 KiB` on sm_86 / sm_120a / sm_121a).
+// `grid = [ceil(N / 64), H, 1], block = [128, 1, 1]`.
+// b0=Q [H, N, 96] F16, b1=K [H, N, 96] F16, b2=V [H, N, 96] F16, b3=out [N, H*96] F16, b4=opt seg_bounds [N] uint2.
+// a0=N, a1=H, f0=scale (1/sqrt(96)).
+extern "C" __global__ __launch_bounds__(128, 2) void vit_fa2_dh96(const __grid_constant__ VitOpArgs a) {
+#if LF_ARCH >= 800
+    constexpr int BQ = 64;
+    constexpr int BK = 32;
+    constexpr int D_PAD = 96;
+    constexpr int D_STR = D_PAD + 8; // 104
+    constexpr int D_K16 = D_PAD / 16; // 6
+    constexpr int D_N8  = D_PAD / 8;  // 12
+    constexpr int VEC8_PER_ROW = D_PAD / 8; // 12
+
+    uint32_t q_tile = blockIdx.x;
+    uint32_t h = blockIdx.y;
+    uint32_t N = a.a0, H = a.a1;
+    uint32_t q0 = q_tile * BQ;
+    if (q0 >= N) return;
+
+    __shared__ __align__(128) union {
+        uint16_t q[BQ][D_STR];
+        struct {
+            uint16_t k[2][BK][D_STR];
+            uint16_t v[2][BK][D_STR];
+        } kv;
+        uint32_t cta_minmax[2];
+    } sm;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+
+    const uint2* seg_b = (const uint2*)a.b4;
+    uint32_t cta_k_min = 0u;
+    uint32_t cta_k_max = N;
+    if (seg_b != nullptr) {
+        if (tid == 0) {
+            sm.cta_minmax[0] = 0xFFFFFFFFu;
+            sm.cta_minmax[1] = 0u;
+        }
+        __syncthreads();
+        if (tid < BQ && (q0 + (uint32_t)tid) < N) {
+            uint2 sb = seg_b[q0 + (uint32_t)tid];
+            atomicMin(&sm.cta_minmax[0], sb.x);
+            atomicMax(&sm.cta_minmax[1], sb.y);
+        }
+        __syncthreads();
+        cta_k_min = sm.cta_minmax[0];
+        cta_k_max = min(sm.cta_minmax[1], N);
+        __syncthreads();
+    }
+
+    const uint16_t* q_h = ((const uint16_t*)a.b0) + (int64_t)h * N * D_PAD;
+    const uint16_t* k_h = ((const uint16_t*)a.b1) + (int64_t)h * N * D_PAD;
+    const uint16_t* v_h = ((const uint16_t*)a.b2) + (int64_t)h * N * D_PAD;
+    uint16_t* o_out = (uint16_t*)a.b3;
+
+    uint32_t qt0 = q0 + (uint32_t)(wid * 16 + g);
+    uint32_t qt1 = qt0 + 8u;
+    if (cta_k_min >= cta_k_max) {
+#pragma unroll
+        for (int dt = 0; dt < D_N8; ++dt) {
+            uint32_t d0 = (uint32_t)(dt * 8 + 2 * t);
+            if (qt0 < N) *(uint32_t*)(o_out + (int64_t)qt0 * (H * D_PAD) + h * D_PAD + d0) = 0u;
+            if (qt1 < N) *(uint32_t*)(o_out + (int64_t)qt1 * (H * D_PAD) + h * D_PAD + d0) = 0u;
+        }
+        return;
+    }
+
+    constexpr int Q_TOT = BQ * VEC8_PER_ROW;
+    for (int idx = tid; idx < Q_TOT; idx += 128) {
+        int r = idx / VEC8_PER_ROW;
+        int c8 = (idx - r * VEC8_PER_ROW) * 8;
+        uint32_t gr = q0 + (uint32_t)r;
+        uint16_t* dst = &sm.q[r][c8];
+        if (gr < N) lf_cp_async16(dst, q_h + (int64_t)gr * D_PAD + c8);
+        else *(uint4*)dst = make_uint4(0u, 0u, 0u, 0u);
+    }
+    lf_cp_async_commit();
+    lf_cp_async_wait<0>();
+    __syncthreads();
+
+    uint32_t qf[D_K16][4];
+#pragma unroll
+    for (int di = 0; di < D_K16; ++di) {
+        vit_ldsm4_a(qf[di], &sm.q[0][0], D_STR, wid * 16, di * 16);
+    }
+    __syncthreads();
+
+    uint2 sb_lo = (qt0 < N) ? (seg_b ? seg_b[qt0] : make_uint2(0u, N)) : make_uint2(0u, 0u);
+    uint2 sb_hi = (qt1 < N) ? (seg_b ? seg_b[qt1] : make_uint2(0u, N)) : make_uint2(0u, 0u);
+
+    constexpr int KV_TOT = BK * VEC8_PER_ROW;
+    auto stage_kv = [&](int buf, uint32_t k0) {
+        for (int idx = tid; idx < KV_TOT; idx += 128) {
+            int r = idx / VEC8_PER_ROW;
+            int c8 = (idx - r * VEC8_PER_ROW) * 8;
+            uint32_t gr = k0 + (uint32_t)r;
+            uint16_t* dk = &sm.kv.k[buf][r][c8];
+            uint16_t* dv = &sm.kv.v[buf][r][c8];
+            if (gr < cta_k_max) {
+                lf_cp_async16(dk, k_h + (int64_t)gr * D_PAD + c8);
+                lf_cp_async16(dv, v_h + (int64_t)gr * D_PAD + c8);
+            } else {
+                *(uint4*)dk = make_uint4(0u, 0u, 0u, 0u);
+                *(uint4*)dv = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        lf_cp_async_commit();
+    };
+
+    float o[D_N8][4];
+#pragma unroll
+    for (int dt = 0; dt < D_N8; ++dt) o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.f;
+    float m_lo = -FLT_MAX, l_lo = 0.f;
+    float m_hi = -FLT_MAX, l_hi = 0.f;
+    float scale_log2 = a.f0 * 1.4426950408889634f;
+
+    uint32_t n_tiles = (cta_k_max - cta_k_min + BK - 1u) / BK;
+    stage_kv(0, cta_k_min);
+    for (uint32_t kt = 0u; kt < n_tiles; ++kt) {
+        int cur = (int)(kt & 1u);
+        uint32_t k0 = cta_k_min + kt * BK;
+        if (kt + 1u < n_tiles) {
+            stage_kv(cur ^ 1, cta_k_min + (kt + 1u) * BK);
+            lf_cp_async_wait<1>();
+        } else {
+            lf_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        float s_reg[4][4] = {{0.f}};
+#pragma unroll
+        for (int di = 0; di < D_K16; ++di) {
+            uint32_t kf0[4], kf1[4];
+            vit_ldsm4_b(kf0, &sm.kv.k[cur][0][0], D_STR, 0,  di * 16);
+            vit_ldsm4_b(kf1, &sm.kv.k[cur][0][0], D_STR, 16, di * 16);
+            vit_mma_f16_m16n8k16(s_reg[0], qf[di], kf0[0], kf0[1]);
+            vit_mma_f16_m16n8k16(s_reg[1], qf[di], kf0[2], kf0[3]);
+            vit_mma_f16_m16n8k16(s_reg[2], qf[di], kf1[0], kf1[1]);
+            vit_mma_f16_m16n8k16(s_reg[3], qf[di], kf1[2], kf1[3]);
+        }
+
+        float mb_lo = -FLT_MAX, mb_hi = -FLT_MAX;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            uint32_t c0 = k0 + (uint32_t)(nt * 8 + 2 * t);
+            uint32_t c1 = c0 + 1u;
+            float v0 = (c0 >= sb_lo.x && c0 < sb_lo.y) ? (s_reg[nt][0] * scale_log2) : -1e30f;
+            float v1 = (c1 >= sb_lo.x && c1 < sb_lo.y) ? (s_reg[nt][1] * scale_log2) : -1e30f;
+            float v2 = (c0 >= sb_hi.x && c0 < sb_hi.y) ? (s_reg[nt][2] * scale_log2) : -1e30f;
+            float v3 = (c1 >= sb_hi.x && c1 < sb_hi.y) ? (s_reg[nt][3] * scale_log2) : -1e30f;
+            s_reg[nt][0] = v0; s_reg[nt][1] = v1; s_reg[nt][2] = v2; s_reg[nt][3] = v3;
+            mb_lo = fmaxf(mb_lo, fmaxf(v0, v1));
+            mb_hi = fmaxf(mb_hi, fmaxf(v2, v3));
+        }
+        mb_lo = fmaxf(mb_lo, __shfl_xor_sync(0xffffffffu, mb_lo, 1));
+        mb_lo = fmaxf(mb_lo, __shfl_xor_sync(0xffffffffu, mb_lo, 2));
+        mb_hi = fmaxf(mb_hi, __shfl_xor_sync(0xffffffffu, mb_hi, 1));
+        mb_hi = fmaxf(mb_hi, __shfl_xor_sync(0xffffffffu, mb_hi, 2));
+
+        bool valid_lo = (mb_lo > -1e29f);
+        bool valid_hi = (mb_hi > -1e29f);
+        float a_lo = 1.f, a_hi = 1.f;
+        if (valid_lo) {
+            float m_lo_new = fmaxf(m_lo, mb_lo);
+            a_lo = (m_lo > -1e29f) ? exp2f(m_lo - m_lo_new) : 0.f;
+            m_lo = m_lo_new;
+        }
+        if (valid_hi) {
+            float m_hi_new = fmaxf(m_hi, mb_hi);
+            a_hi = (m_hi > -1e29f) ? exp2f(m_hi - m_hi_new) : 0.f;
+            m_hi = m_hi_new;
+        }
+
+        float lb_lo = 0.f, lb_hi = 0.f;
+        uint32_t pf[2][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            float p0 = valid_lo ? exp2f(s_reg[nt][0] - m_lo) : 0.f;
+            float p1 = valid_lo ? exp2f(s_reg[nt][1] - m_lo) : 0.f;
+            float p2 = valid_hi ? exp2f(s_reg[nt][2] - m_hi) : 0.f;
+            float p3 = valid_hi ? exp2f(s_reg[nt][3] - m_hi) : 0.f;
+            lb_lo += p0 + p1;
+            lb_hi += p2 + p3;
+            int kp = nt >> 1, kh = nt & 1;
+            pf[kp][kh * 2 + 0] = vit_pack_half2(p0, p1);
+            pf[kp][kh * 2 + 1] = vit_pack_half2(p2, p3);
+        }
+        lb_lo += __shfl_xor_sync(0xffffffffu, lb_lo, 1);
+        lb_lo += __shfl_xor_sync(0xffffffffu, lb_lo, 2);
+        lb_hi += __shfl_xor_sync(0xffffffffu, lb_hi, 1);
+        lb_hi += __shfl_xor_sync(0xffffffffu, lb_hi, 2);
+        l_lo = fmaf(l_lo, a_lo, lb_lo);
+        l_hi = fmaf(l_hi, a_hi, lb_hi);
+        if (a_lo != 1.f || a_hi != 1.f) {
+#pragma unroll
+            for (int dt = 0; dt < D_N8; ++dt) {
+                o[dt][0] *= a_lo; o[dt][1] *= a_lo;
+                o[dt][2] *= a_hi; o[dt][3] *= a_hi;
+            }
+        }
+
+#pragma unroll
+        for (int kp = 0; kp < 2; ++kp) {
+#pragma unroll
+            for (int dp = 0; dp < D_K16; ++dp) {
+                uint32_t vf[4];
+                vit_ldsm4_bt(vf, &sm.kv.v[cur][0][0], D_STR, kp * 16, dp * 16);
+                vit_mma_f16_m16n8k16(o[2 * dp + 0], pf[kp], vf[0], vf[1]);
+                vit_mma_f16_m16n8k16(o[2 * dp + 1], pf[kp], vf[2], vf[3]);
+            }
+        }
+        if (kt + 1u < n_tiles) __syncthreads();
+    }
+
+    float il_lo = (l_lo > 0.f) ? (1.f / l_lo) : 0.f;
+    float il_hi = (l_hi > 0.f) ? (1.f / l_hi) : 0.f;
+#pragma unroll
+    for (int dt = 0; dt < D_N8; ++dt) {
+        uint32_t d0 = (uint32_t)(dt * 8 + 2 * t);
+        if (qt0 < N) *(uint32_t*)(o_out + (int64_t)qt0 * (H * D_PAD) + h * D_PAD + d0) = vit_pack_half2(o[dt][0] * il_lo, o[dt][1] * il_lo);
+        if (qt1 < N) *(uint32_t*)(o_out + (int64_t)qt1 * (H * D_PAD) + h * D_PAD + d0) = vit_pack_half2(o[dt][2] * il_hi, o[dt][3] * il_hi);
+    }
+#else
+    (void)a;
+#endif
+}
+
+// Channel-major `2x2` pixel shuffle `[gh * gw, E] -> [(gh/2)*(gw/2), 4 * E]` FP16 (`dst[y, c * 4 + s]`).
+// `grid = [ceil(E / 256), n_out, 1], block = [256, 1, 1]`.
+// b0=src_f16 [gh * gw, E], b1=dst_f16 [n_out, 4 * E].
+// a0=E, a1=gw, a2=out_w (gw / 2).
+extern "C" __global__ __launch_bounds__(256, 4) void vit_glimmer_pixel_shuffle_f16(const __grid_constant__ VitOpArgs a) {
+    uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    uint32_t y = blockIdx.y;
+    uint32_t E = a.a0, gw = a.a1, out_w = a.a2;
+    if (c >= E) return;
+
+    uint32_t ty = y / out_w;
+    uint32_t tx = y - ty * out_w;
+    uint32_t p00 = (2u * ty) * gw + (2u * tx);
+    uint32_t p01 = p00 + 1u;
+    uint32_t p10 = p00 + gw;
+    uint32_t p11 = p10 + 1u;
+
+    const uint16_t* src = (const uint16_t*)a.b0;
+    uint32_t v0 = (uint32_t)src[(int64_t)p00 * E + c];
+    uint32_t v1 = (uint32_t)src[(int64_t)p01 * E + c];
+    uint32_t v2 = (uint32_t)src[(int64_t)p10 * E + c];
+    uint32_t v3 = (uint32_t)src[(int64_t)p11 * E + c];
+
+    uint2* dst4 = ((uint2*)a.b1) + (int64_t)y * E;
+    dst4[c] = make_uint2(v0 | (v1 << 16), v2 | (v3 << 16));
+}
+
+// Weightless FP32 RMSNorm (`perception_emb_norm`): `y_f32[r, d] = f16_to_f32(x[r, d]) * rsqrtf(mean_sq + eps)`.
+// `grid = [n_out, 1, 1], block = [256, 1, 1]`.
+// b0=src_f16 [n_out, proj_dim], b1=dst_f32 [n_out, proj_dim], a0=proj_dim, f0=eps.
+extern "C" __global__ __launch_bounds__(256, 4) void vit_rmsnorm_weightless_f16_to_f32(const __grid_constant__ VitOpArgs a) {
+    __shared__ float sm_sq[8];
+    uint32_t row = blockIdx.x;
+    uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    uint32_t D = a.a0;
+    const __half* xr = ((const __half*)a.b0) + (int64_t)row * D;
+    float* yr = ((float*)a.b1) + (int64_t)row * D;
+
+    float sq = 0.f;
+    for (uint32_t d = tid; d < D; d += 256u) {
+        float v = __half2float(xr[d]);
+        sq = fmaf(v, v, sq);
+    }
+    sq = lf_warp_sum(sq);
+    if (lane == 0u) sm_sq[wid] = sq;
+    __syncthreads();
+    float mean_sq = ((sm_sq[0] + sm_sq[1]) + (sm_sq[2] + sm_sq[3]) + (sm_sq[4] + sm_sq[5]) + (sm_sq[6] + sm_sq[7])) / (float)D;
+    float inv = rsqrtf(mean_sq + a.f0);
+
+    for (uint32_t d = tid; d < D; d += 256u) {
+        yr[d] = __half2float(xr[d]) * inv;
+    }
+}

@@ -21,6 +21,7 @@ use vk::{Buf, Gpu, Item, Pipe};
 pub enum VisionArch {
     Qwen3Vl,
     Inkling2v,
+    MuseGlimmer,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +44,21 @@ pub struct VisionConfig {
     pub image_std: [f32; 3],
     pub max_pixels: usize,
     pub min_pixels: usize,
+    pub pos_emb_h: usize,
+    pub pos_emb_w: usize,
+    pub use_ij_pos_encoding: bool,
+    pub adapter_dim: usize,
+    pub text_rms_eps: f32,
+    pub max_image_tokens: usize,
+    pub is_full_layer: Vec<bool>,
+}
+
+pub fn default_glimmer_max_image_tokens() -> usize {
+    std::env::var("LUNATIC_GLIMMER_MAX_IMAGE_TOKENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(4096)
 }
 
 impl VisionConfig {
@@ -52,12 +68,14 @@ impl VisionConfig {
             .get_str("clip.projector_type")
             .or_else(|| g.meta.get_str("clip.vision.projector_type"))
             .context("mmproj missing clip.projector_type")?;
-        let arch = match ptype {
+        let (arch, default_use_ij) = match ptype {
             // Qwen2.5-VL ("qwen2.5vl_merger") is NOT accepted: its projector has no
             // v.position_embd.weight, weight-only ln1/ln2/post_ln, split attn q/k/v and a SwiGLU
             // FFN, none of which VisionEncoder::open reads; aliasing it to Qwen3Vl fails mid-load.
-            "qwen3vl_merger" => VisionArch::Qwen3Vl,
-            "inkling2v" => VisionArch::Inkling2v,
+            "qwen3vl_merger" => (VisionArch::Qwen3Vl, true),
+            "inkling2v" => (VisionArch::Inkling2v, true),
+            "muse-glimmer-1.5" => (VisionArch::MuseGlimmer, true),
+            "muse-glimmer" => (VisionArch::MuseGlimmer, false),
             other => bail!("unsupported mmproj projector_type: {other}"),
         };
         let n_layer = g.meta.get_u32("clip.vision.block_count").context("missing block_count")? as usize;
@@ -67,12 +85,29 @@ impl VisionConfig {
         // would truncate to a wrong head dim (or divide by zero) for a non-dividing `n_head`.
         anyhow::ensure!(
             n_head > 0 && n_embd % n_head == 0,
-            "invalid vision head geometry: head_count {n_head} for embedding_length {n_embd}"
+            "invalid vision head geometry: head_count {n_head} for embedding_length {e}",
+            e = n_embd
         );
         let d_head = n_embd / n_head;
         let n_ff = g.meta.get_u32("clip.vision.feed_forward_length").context("missing feed_forward_length")? as usize;
         let n_ff_pad = n_ff.next_multiple_of(32);
-        let proj_dim = g.meta.get_u32("clip.vision.projection_dim").context("missing projection_dim")? as usize;
+        let proj_dim = if let Some(p) = g.meta.get_u32("clip.vision.projection_dim") {
+            p as usize
+        } else if arch == VisionArch::MuseGlimmer {
+            let proj_name = if has_tensor(g, "mm.1.weight") {
+                "mm.2.weight"
+            } else if has_tensor(g, "mm.model.projection.weight") {
+                "mm.model.projection.weight"
+            } else {
+                "mm.4.weight"
+            };
+            tensor_by_name(g, proj_name)
+                .ok()
+                .and_then(|t| t.dims.get(1).copied())
+                .context("missing projection_dim")? as usize
+        } else {
+            bail!("missing projection_dim");
+        };
         let patch_size = g.meta.get_u32("clip.vision.patch_size").context("missing patch_size")? as usize;
         if patch_size == 0 {
             bail!("clip.vision.patch_size is 0");
@@ -82,7 +117,8 @@ impl VisionConfig {
         if n_merge == 0 {
             bail!("clip.vision.spatial_merge_size is 0");
         }
-        let eps = g.meta.get_f32("clip.vision.attention.layer_norm_epsilon").unwrap_or(1e-6);
+        let default_eps = if arch == VisionArch::MuseGlimmer { 1e-5 } else { 1e-6 };
+        let eps = g.meta.get_f32("clip.vision.attention.layer_norm_epsilon").unwrap_or(default_eps);
         let mean_v = g.meta.get_f32_array("clip.vision.image_mean").unwrap_or_else(|| vec![0.5, 0.5, 0.5]);
         let std_v = g.meta.get_f32_array("clip.vision.image_std").unwrap_or_else(|| vec![0.5, 0.5, 0.5]);
         if mean_v.len() < 3 {
@@ -96,15 +132,74 @@ impl VisionConfig {
         }
         let image_mean = [mean_v[0], mean_v[1], mean_v[2]];
         let image_std = [std_v[0], std_v[1], std_v[2]];
-        let use_erf = arch == VisionArch::Inkling2v;
+        let use_erf = matches!(arch, VisionArch::Inkling2v | VisionArch::MuseGlimmer);
+
+        let inferred_pos_side = g
+            .tensors
+            .iter()
+            .find(|t| t.name == "v.position_embd.weight")
+            .and_then(|t| {
+                if n_embd == 0 {
+                    return None;
+                }
+                let n = tensor_numel(t);
+                if n % n_embd != 0 {
+                    return None;
+                }
+                let toks = n / n_embd;
+                let s = (toks as f64).sqrt().round() as usize;
+                (s > 0 && s * s == toks).then_some(s)
+            })
+            .unwrap_or(32);
+        let pos_emb_h = g
+            .meta
+            .get_u32("clip.vision.pos_emb_height")
+            .map(|v| v as usize)
+            .unwrap_or(inferred_pos_side);
+        let pos_emb_w = g
+            .meta
+            .get_u32("clip.vision.pos_emb_width")
+            .map(|v| v as usize)
+            .unwrap_or(inferred_pos_side);
+        let use_ij_pos_encoding = g
+            .meta
+            .get_bool("clip.vision.use_ij_pos_encoding")
+            .unwrap_or(default_use_ij);
+        let adapter_dim = if arch == VisionArch::MuseGlimmer {
+            g.tensors
+                .iter()
+                .find(|t| t.name == "mm.0.weight")
+                .and_then(|t| t.dims.get(1).copied().map(|v| v as usize))
+                .or_else(|| g.meta.get_u32("clip.vision.projector_hidden_size").map(|v| v as usize))
+                .unwrap_or(4096)
+        } else {
+            n_embd * n_merge * n_merge
+        };
+        let text_rms_eps = g.meta.get_f32("clip.vision.text_rms_norm_epsilon").unwrap_or(1e-5);
+        let max_image_tokens = if arch == VisionArch::MuseGlimmer {
+            default_glimmer_max_image_tokens()
+        } else {
+            0
+        };
+        let is_full_layer = if arch == VisionArch::MuseGlimmer {
+            g.meta
+                .get_bool_array("clip.vision.is_full_layer")
+                .filter(|v| v.len() == n_layer)
+                .unwrap_or_else(|| (0..n_layer).map(|l| (l + 1) % 4 == 0 || l + 1 == n_layer).collect())
+        } else {
+            Vec::new()
+        };
+        let factor = patch_size * n_merge;
         // Keep max_pos <= 2305 (768x768 for patch=16 -> 2304 patches = 576 tokens; 640x640..960x960 for patch=20!)
         let max_pixels = match arch {
             VisionArch::Qwen3Vl => 768 * 768,
             VisionArch::Inkling2v => 920 * 920,
+            VisionArch::MuseGlimmer => max_image_tokens.saturating_mul(factor * factor),
         };
         let min_pixels = match arch {
             VisionArch::Qwen3Vl => 64 * 64,
             VisionArch::Inkling2v => 40 * 40,
+            VisionArch::MuseGlimmer => factor * factor,
         };
         Ok(Self {
             arch,
@@ -119,12 +214,19 @@ impl VisionConfig {
             image_size,
             n_merge,
             eps,
-            rope_base: 10_000.0,
+            rope_base: g.meta.get_f32("clip.vision.rope.freq_base").unwrap_or(10_000.0),
             use_erf,
             image_mean,
             image_std,
             max_pixels,
             min_pixels,
+            pos_emb_h,
+            pos_emb_w,
+            use_ij_pos_encoding,
+            adapter_dim,
+            text_rms_eps,
+            max_image_tokens,
+            is_full_layer,
         })
     }
 
@@ -146,7 +248,14 @@ impl VisionConfig {
                 self.n_head
             );
         }
-        if self.d_head > 80 || self.d_head % 4 != 0 {
+        if self.arch == VisionArch::MuseGlimmer {
+            if self.d_head != 96 {
+                bail!("unsupported MuseGlimmer vision head_dim {} (expected 96)", self.d_head);
+            }
+            if self.adapter_dim == 0 {
+                bail!("MuseGlimmer adapter_dim is 0");
+            }
+        } else if self.d_head > 80 || self.d_head % 4 != 0 {
             bail!(
                 "unsupported vision head_dim {} (expected 4..=80 and multiple of 4)",
                 self.d_head
@@ -182,7 +291,7 @@ impl VisionConfig {
         require_optional_numel(g, "v.class_embd", e)?;
         require_optional_numel(g, "v.class_position_embd.weight", e)?;
 
-        if has_tensor(g, "v.pre_ln.weight") {
+        if self.arch == VisionArch::MuseGlimmer || has_tensor(g, "v.pre_ln.weight") {
             require_numel(g, "v.pre_ln.weight", e)?;
             require_numel(g, "v.pre_ln.bias", e)?;
         }
@@ -214,7 +323,7 @@ impl VisionConfig {
             require_optional_numel(g, &pfx("ls2.weight"), e)?;
         }
 
-        if self.arch == VisionArch::Qwen3Vl || has_tensor(g, "v.post_ln.weight") {
+        if matches!(self.arch, VisionArch::Qwen3Vl | VisionArch::MuseGlimmer) || has_tensor(g, "v.post_ln.weight") {
             require_numel(g, "v.post_ln.weight", e)?;
             require_numel(g, "v.post_ln.bias", e)?;
         }
@@ -229,6 +338,25 @@ impl VisionConfig {
             VisionArch::Inkling2v => {
                 require_matrix(g, "mm.1.weight", m_dim, m_dim)?;
                 require_matrix(g, "mm.2.weight", m_dim, self.proj_dim)?;
+            }
+            VisionArch::MuseGlimmer => {
+                require_matrix(g, "mm.0.weight", m_dim, self.adapter_dim)?;
+                require_optional_numel(g, "mm.0.bias", self.adapter_dim)?;
+                if has_tensor(g, "mm.1.weight") {
+                    require_matrix(g, "mm.1.weight", self.adapter_dim, self.adapter_dim)?;
+                    require_optional_numel(g, "mm.1.bias", self.adapter_dim)?;
+                    require_matrix(g, "mm.2.weight", self.adapter_dim, self.proj_dim)?;
+                    require_optional_numel(g, "mm.2.bias", self.proj_dim)?;
+                } else {
+                    require_matrix(g, "mm.2.weight", self.adapter_dim, self.adapter_dim)?;
+                    require_optional_numel(g, "mm.2.bias", self.adapter_dim)?;
+                    let proj_name = if has_tensor(g, "mm.model.projection.weight") {
+                        "mm.model.projection.weight"
+                    } else {
+                        "mm.4.weight"
+                    };
+                    require_matrix(g, proj_name, self.adapter_dim, self.proj_dim)?;
+                }
             }
         }
         Ok(())
@@ -318,10 +446,92 @@ pub fn has_tensor(g: &Gguf, name: &str) -> bool {
     g.tensors.iter().any(|t| t.name == name)
 }
 
+/// Exact `MuseGlimmerImageProcessor._smart_resize(height, width, factor, max_tokens)`:
+/// finds `(cand_h, cand_w)` in `factor = patch_size * merge_size` grid units minimizing
+/// `|cand_h / cand_w - height / width|` subject to `cand_h >= 1, cand_w >= 1, cand_h * cand_w <= max_tokens`,
+/// returning `(cand_h * factor, cand_w * factor)` in pixels.
+pub fn glimmer_smart_resize(
+    height: u32,
+    width: u32,
+    patch_size: usize,
+    merge_size: usize,
+    max_tokens: usize,
+) -> (u32, u32) {
+    let factor = (patch_size.max(1)) * (merge_size.max(1));
+    let max_tok = max_tokens.max(1);
+    let h = height.max(1) as f64;
+    let w = width.max(1) as f64;
+    let orig_ar = h / w;
+
+    let mut gh_f = h / factor as f64;
+    let mut gw_f = w / factor as f64;
+    if gh_f * gw_f > max_tok as f64 {
+        let scale = (max_tok as f64 / (gh_f * gw_f)).sqrt();
+        gh_f *= scale;
+        gw_f *= scale;
+    }
+
+    let hf0 = (gh_f.floor() as usize).clamp(1, max_tok);
+    let hf1 = (gh_f.ceil() as usize).clamp(1, max_tok);
+    let wf0 = (gw_f.floor() as usize).clamp(1, max_tok);
+    let wf1 = (gw_f.ceil() as usize).clamp(1, max_tok);
+    let h_cands = [hf0, hf1, (max_tok / wf0).max(1), 1];
+    let w_cands = [wf0, wf1, (max_tok / hf0).max(1), 1];
+
+    let mut best = (1usize, 1usize);
+    let mut best_diff = f64::INFINITY;
+    for &ch in &h_cands {
+        for &cw in &w_cands {
+            if ch == 0 || cw == 0 || ch.saturating_mul(cw) > max_tok {
+                continue;
+            }
+            let diff = ((ch as f64 / cw as f64) - orig_ar).abs();
+            if diff + 1e-12 < best_diff || ((diff - best_diff).abs() <= 1e-12 && ch * cw > best.0 * best.1) {
+                best_diff = diff;
+                best = (ch, cw);
+            }
+        }
+    }
+    ((best.0 * factor) as u32, (best.1 * factor) as u32)
+}
+
+/// Decode image bytes and Lanczos3-resize to `glimmer_smart_resize` target dimensions, returning
+/// `(rgb8_bytes, gh, gw)` where `(gh, gw)` are in `patch_size` units (`target_h / patch_size`, `target_w / patch_size`).
+pub fn preprocess_glimmer_image_rgb8(
+    bytes: &[u8],
+    patch_size: usize,
+    merge_size: usize,
+    max_tokens: usize,
+) -> Result<(Vec<u8>, usize, usize)> {
+    anyhow::ensure!(patch_size > 0 && merge_size > 0 && max_tokens > 0, "invalid MuseGlimmer resize params");
+    let img = image::load_from_memory(bytes).context("decode image bytes")?;
+    let (orig_w, orig_h) = img.dimensions();
+    let (target_h, target_w) = glimmer_smart_resize(orig_h, orig_w, patch_size, merge_size, max_tokens);
+    let resized = if target_w == orig_w && target_h == orig_h {
+        img.to_rgb8()
+    } else {
+        img.resize_exact(target_w, target_h, FilterType::Lanczos3).to_rgb8()
+    };
+    let gh = target_h as usize / patch_size;
+    let gw = target_w as usize / patch_size;
+    Ok((resized.into_raw(), gh, gw))
+}
+
 /// Shared CPU image decoding + architecture-exact resize returning raw RGB8 bytes `(rw, rh, pw, ph, rgb8)`
-/// (where `rw <= pw, rh <= ph`; for `Qwen3Vl`, `rw == pw` and `rh == ph`; for `Inkling2v`, pixels outside
-/// `(rw, rh)` are padded with `-1.0` before normalization on GPU).
+/// (where `rw <= pw, rh <= ph`; for `Qwen3Vl` and `MuseGlimmer`, `rw == pw` and `rh == ph`; for `Inkling2v`,
+/// pixels outside `(rw, rh)` are padded with `-1.0` before normalization on GPU).
 pub fn preprocess_image_rgb8(cfg: &VisionConfig, bytes: &[u8]) -> Result<(usize, usize, usize, usize, Vec<u8>)> {
+    if cfg.arch == VisionArch::MuseGlimmer {
+        let (rgb, gh, gw) = preprocess_glimmer_image_rgb8(
+            bytes,
+            cfg.patch_size,
+            cfg.n_merge,
+            cfg.max_image_tokens.max(1),
+        )?;
+        let pw = gw * cfg.patch_size;
+        let ph = gh * cfg.patch_size;
+        return Ok((pw, ph, pw, ph, rgb));
+    }
     let img = image::load_from_memory(bytes).context("decode image bytes")?;
     let (orig_w, orig_h) = img.dimensions();
     let (orig_w, orig_h) = (orig_w as usize, orig_h as usize);
@@ -382,6 +592,7 @@ pub fn preprocess_image_rgb8(cfg: &VisionConfig, bytes: &[u8]) -> Result<(usize,
             };
             Ok((rw, rh, pw, ph, rgb.into_raw()))
         }
+        VisionArch::MuseGlimmer => unreachable!("handled above"),
     }
 }
 
@@ -473,6 +684,38 @@ pub fn preprocess_dynamic_image(
                 }
             }
             (pw, ph, out)
+        }
+        VisionArch::MuseGlimmer => {
+            let (target_h, target_w) = glimmer_smart_resize(
+                orig_h as u32,
+                orig_w as u32,
+                cfg.patch_size,
+                cfg.n_merge,
+                cfg.max_image_tokens.max(1),
+            );
+            let (w_bar, h_bar) = (target_w as usize, target_h as usize);
+            let resized = if target_w == orig_w as u32 && target_h == orig_h as u32 {
+                img.to_rgb8()
+            } else {
+                img.resize_exact(target_w, target_h, FilterType::Lanczos3).to_rgb8()
+            };
+            let mut out = vec![0.0f32; w_bar * h_bar * 3];
+            let inv_std = [
+                1.0 / (255.0 * cfg.image_std[0]),
+                1.0 / (255.0 * cfg.image_std[1]),
+                1.0 / (255.0 * cfg.image_std[2]),
+            ];
+            let bias = [
+                -cfg.image_mean[0] / cfg.image_std[0],
+                -cfg.image_mean[1] / cfg.image_std[1],
+                -cfg.image_mean[2] / cfg.image_std[2],
+            ];
+            for (dst, px) in out.chunks_exact_mut(3).zip(resized.pixels()) {
+                dst[0] = (px[0] as f32).mul_add(inv_std[0], bias[0]);
+                dst[1] = (px[1] as f32).mul_add(inv_std[1], bias[1]);
+                dst[2] = (px[2] as f32).mul_add(inv_std[2], bias[2]);
+            }
+            (w_bar, h_bar, out)
         }
     }
 }
@@ -607,6 +850,20 @@ pub fn pack_patches_and_pos(
             }
             (patches_f16, pos_init, pos_wh)
         }
+        VisionArch::MuseGlimmer => {
+            let n_pos = nx_p * ny_p;
+            let mut patches_f16 = vec![0u16; n_pos * kp];
+            let mut pos_wh = Vec::with_capacity(n_pos * 2);
+            for y in 0..ny_p {
+                for x in 0..nx_p {
+                    let idx = y * nx_p + x;
+                    pack_one(y, x, &mut patches_f16[idx * kp..(idx + 1) * kp]);
+                    pos_wh.push((x + 1) as u32);
+                    pos_wh.push((y + 1) as u32);
+                }
+            }
+            (patches_f16, pos_grid, pos_wh)
+        }
     }
 }
 
@@ -718,6 +975,9 @@ impl VisionEncoder {
         }
         let g = Gguf::open(mmproj_path).with_context(|| format!("open mmproj {}", mmproj_path.display()))?;
         let cfg = VisionConfig::from_gguf(&g)?;
+        if cfg.arch == VisionArch::MuseGlimmer {
+            bail!("MuseGlimmer vision is supported on CUDA");
+        }
         let e = cfg.n_embd;
         let nh = cfg.n_head;
         let dh = cfg.d_head;
@@ -732,6 +992,7 @@ impl VisionEncoder {
         let max_pos = match cfg.arch {
             VisionArch::Qwen3Vl => (768 / cfg.patch_size) * (768 / cfg.patch_size), // 2304
             VisionArch::Inkling2v => (920 / cfg.patch_size) * (920 / cfg.patch_size) + 1, // 2117
+            VisionArch::MuseGlimmer => bail!("MuseGlimmer vision is supported on CUDA"),
         };
         let max_merged = max_pos / (cfg.n_merge * cfg.n_merge) + 1;
 
@@ -976,6 +1237,7 @@ impl VisionEncoder {
         let (mm0_name, mm0_b_name, mm1_name, mm1_b_name) = match cfg.arch {
             VisionArch::Qwen3Vl => ("mm.0.weight", Some("mm.0.bias"), "mm.2.weight", Some("mm.2.bias")),
             VisionArch::Inkling2v => ("mm.1.weight", None, "mm.2.weight", None),
+            VisionArch::MuseGlimmer => bail!("MuseGlimmer vision is supported on CUDA"),
         };
         let (c_mm0, _, _) = upload_mat_f16(gpu, &g, &mut keep, mm0_name, m_dim, m_dim)?;
         let pi_mm0 = mk_mm(&mut pipes, &keep, c_mm0, i_xn_f16, i_big)?;
@@ -1232,6 +1494,7 @@ impl VisionEncoder {
                 }
                 (pw, ph, out)
             }
+            VisionArch::MuseGlimmer => preprocess_dynamic_image(&self.cfg, img, orig_w, orig_h),
         }
     }
 
@@ -1355,6 +1618,7 @@ impl VisionEncoder {
                 }
                 (patches_f16, pos_init, pos_wh)
             }
+            VisionArch::MuseGlimmer => (Vec::new(), Vec::new(), Vec::new()),
         }
     }
 }

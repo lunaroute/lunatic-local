@@ -599,6 +599,13 @@ fn vit_rgb8_pack_and_interp_pos_match_cpu() {
             image_std: [0.5, 0.5, 0.5],
             min_pixels: 0,
             max_pixels: 1000000,
+            pos_emb_h: pos_side,
+            pos_emb_w: pos_side,
+            use_ij_pos_encoding: true,
+            adapter_dim: e * n_merge * n_merge,
+            text_rms_eps: 1e-5,
+            max_image_tokens: 0,
+            is_full_layer: Vec::new(),
         };
         // CPU reference
         let mut rgb_f32 = vec![-1.0f32; pw * ph * 3];
