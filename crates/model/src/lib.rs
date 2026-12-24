@@ -11,6 +11,7 @@ pub mod cohere_audio;
 pub mod config;
 pub mod cpu;
 pub mod cpu_lane;
+pub mod dory2;
 pub mod dspark;
 #[cfg(feature = "vulkan")]
 pub mod dflash_gpu;
