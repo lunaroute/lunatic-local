@@ -3869,7 +3869,11 @@ impl NemoChonkMetal {
         }
 
         let rem = &prompt[hit_len..];
-        let pre_think_split = (rem.len() > 2 && rem.ends_with(&[34, 35])).then_some(rem.len() - 2);
+        let pre_think_split = if rem.len() > 2 && rem.ends_with(&[34, 35]) {
+            Some(rem.len() - 2)
+        } else {
+            None
+        };
         self.prefix_ring.will_overwrite_from(hit_len, rem);
         let dim_bytes = (self.cfg.dim * 2) as u64;
         let mut cursor = 0usize;
