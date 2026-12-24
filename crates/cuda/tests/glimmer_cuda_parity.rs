@@ -3309,3 +3309,464 @@ fn glimmer_dflash2_slim_q8_conv_and_fused_dyn_conv_nvfp4_parity() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn glimmer_coalesced_swiglu_postnorm_and_bf16_ffn_gu_prefill_parity() -> Result<()> {
+    use cuda::params::GlimmerElemArgs;
+    use cuda::runtime::{DeviceBuffer, LaunchConfig};
+    use cuda::toy_ckpt::{e2m1_from_f32, e4m3_from_f32, e4m3_to_f32};
+
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_coalesced_swiglu_postnorm_and_bf16_ffn_gu_prefill_parity: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping glimmer_coalesced_swiglu_postnorm_and_bf16_ffn_gu_prefill_parity: requires sm_120+");
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    fn cpu_quant_bf16_rows_to_nvfp4(
+        bf_rows: &[half::bf16],
+        m: usize,
+        dim: usize,
+    ) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+        let m_pad8 = (m + 7) & !7;
+        let n_b64 = dim / 64;
+        let mut fp4_u32 = vec![0u32; (m_pad8 / 8) * n_b64 * 64];
+        let mut sf_u32 = vec![0u32; (m_pad8 / 8) * n_b64 * 8];
+        let mut outer = vec![0.0f32; m_pad8];
+
+        for m_row in 0..m {
+            let mb = m_row / 8;
+            let mr8 = m_row % 8;
+            let row = &bf_rows[m_row * dim..(m_row + 1) * dim];
+            let mut amax = 0.0f32;
+            for &b in row {
+                amax = amax.max(b.to_f32().abs());
+            }
+            let out_sc = if amax > 0.0 {
+                amax * (1.0f32 / (448.0f32 * 6.0f32))
+            } else {
+                1.0f32
+            };
+            let inv_o = if out_sc > 0.0 { 1.0f32 / out_sc } else { 0.0f32 };
+            outer[m_row] = out_sc;
+
+            for ks in 0..n_b64 {
+                let mut q_sub = [(0u32, 0u32); 4];
+                let mut sc_sub = [0u8; 4];
+                for sub in 0..4 {
+                    let mut fv = [0.0f32; 16];
+                    let mut bmax = 0.0f32;
+                    for j in 0..16 {
+                        let v = row[ks * 64 + sub * 16 + j].to_f32() * inv_o;
+                        fv[j] = v;
+                        bmax = bmax.max(v.abs());
+                    }
+                    if bmax > 0.0 {
+                        let sc_f = (bmax * (1.0f32 / 6.0f32)).min(448.0f32);
+                        let mut sb = e4m3_from_f32(sc_f) & 0x7F;
+                        if sb == 0x7F {
+                            sb = 0x7E;
+                        }
+                        let s_val = e4m3_to_f32(sb);
+                        let inv_s = if s_val > 0.0 { 1.0f32 / s_val } else { 0.0f32 };
+                        let pack8 = |slice: &[f32]| -> u32 {
+                            let mut w = 0u32;
+                            for p in 0..4 {
+                                let lo = e2m1_from_f32(slice[2 * p] * inv_s) & 0xF;
+                                let hi = e2m1_from_f32(slice[2 * p + 1] * inv_s) & 0xF;
+                                w |= ((lo | (hi << 4)) as u32) << (p * 8);
+                            }
+                            w
+                        };
+                        q_sub[sub] = (pack8(&fv[0..8]), pack8(&fv[8..16]));
+                        sc_sub[sub] = sb;
+                    }
+                }
+                let u32_base = ((mb * n_b64 + ks) * 32 + (mr8 << 2)) * 2;
+                fp4_u32[u32_base] = q_sub[0].0;
+                fp4_u32[u32_base + 1] = q_sub[2].0;
+                fp4_u32[u32_base + 2] = q_sub[0].1;
+                fp4_u32[u32_base + 3] = q_sub[2].1;
+                fp4_u32[u32_base + 4] = q_sub[1].0;
+                fp4_u32[u32_base + 5] = q_sub[3].0;
+                fp4_u32[u32_base + 6] = q_sub[1].1;
+                fp4_u32[u32_base + 7] = q_sub[3].1;
+                sf_u32[(mb * n_b64 + ks) * 8 + mr8] = u32::from_le_bytes(sc_sub);
+            }
+        }
+        (
+            bytemuck::cast_slice(&fp4_u32).to_vec(),
+            bytemuck::cast_slice(&sf_u32).to_vec(),
+            outer,
+        )
+    }
+
+    let gen_f32 = |n: usize, seed: u64, base: f32, step: f32| -> Vec<f32> {
+        let mut s = seed ^ 0xA5A5_5A5A_F0F0_0F0F;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let k = ((s & 0x7F) as i32) - 64;
+            out.push(base + (k as f32) * step);
+        }
+        out
+    };
+
+    // 1. Direct `gl_postnorm_res_prenorm_nvfp4_sm120` parity (`m = 19`, `m_pad8 = 24`)
+    //    at `dim = 6656` (`104` b64 blocks, `block = [256, 1, 1]`), `dim = 512`, and `dim = 8320` (`130 > 128` fallback).
+    for &dim in &[6656usize, 512, 8320] {
+        let m = 19usize;
+        let m_pad8 = (m + 7) & !7;
+        let post_eps = 1e-8f32;
+        let pre_eps = 1e-5f32;
+        let y_in = gen_f32(m * dim, 1101 + dim as u64, 0.0, 0.0234375);
+        let h_init = gen_f32(m * dim, 2202 + dim as u64, 0.0, 0.03125);
+        let pw = gen_f32(dim, 3303 + dim as u64, 0.5, 0.00390625);
+        let nw = gen_f32(dim, 4404 + dim as u64, 1.0, 0.00390625);
+
+        let mut ref_h = h_init.clone();
+        let mut ref_bf = vec![half::bf16::ZERO; m * dim];
+        for r in 0..m {
+            let yr = &y_in[r * dim..(r + 1) * dim];
+            let hr = &mut ref_h[r * dim..(r + 1) * dim];
+            let ss_y: f64 = yr.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            let sc_y = ((ss_y / (dim as f64) + (post_eps as f64)).sqrt().recip()) as f32;
+            let mut ss_h = 0.0f64;
+            for c in 0..dim {
+                hr[c] = (yr[c] * sc_y).mul_add(pw[c], hr[c]);
+                ss_h += (hr[c] as f64) * (hr[c] as f64);
+            }
+            let sc_h = ((ss_h / (dim as f64) + (pre_eps as f64)).sqrt().recip()) as f32;
+            for c in 0..dim {
+                ref_bf[r * dim + c] = half::bf16::from_f32(hr[c] * sc_h * nw[c]);
+            }
+        }
+        let (ref_fp4, ref_sf, ref_outer) = cpu_quant_bf16_rows_to_nvfp4(&ref_bf, m, dim);
+
+        let d_y = DeviceBuffer::alloc(&ctx, y_in.len() * 4)?;
+        let d_h = DeviceBuffer::alloc(&ctx, h_init.len() * 4)?;
+        let d_pw = DeviceBuffer::alloc(&ctx, pw.len() * 4)?;
+        let d_nw = DeviceBuffer::alloc(&ctx, nw.len() * 4)?;
+        let fp4_bytes = m_pad8 * (dim / 2);
+        let sf_bytes = m_pad8 * (dim / 16);
+        let ds_bytes = sf_bytes + m_pad8 * 4;
+        let d_fp4 = DeviceBuffer::alloc(&ctx, fp4_bytes)?;
+        let d_ds = DeviceBuffer::alloc(&ctx, ds_bytes)?;
+
+        d_y.write(0, bytemuck::cast_slice(&y_in))?;
+        d_h.write(0, bytemuck::cast_slice(&h_init))?;
+        d_pw.write(0, bytemuck::cast_slice(&pw))?;
+        d_nw.write(0, bytemuck::cast_slice(&nw))?;
+        d_fp4.write(0, &vec![0xA5u8; fp4_bytes])?;
+        d_ds.write(0, &vec![0xA5u8; ds_bytes])?;
+
+        let q_threads = if dim >= 4096 { 256u32 } else { 128u32 };
+        let mut args = GlimmerElemArgs {
+            tokens: 0,
+            embed_w: 0,
+            h: d_h.ptr(),
+            sub_in: d_y.ptr(),
+            post_norm_w: d_pw.ptr(),
+            pre_norm_w: d_nw.ptr(),
+            taps_bf16: 0,
+            out_bf16: 0,
+            out_q8: d_fp4.ptr(),
+            out_ds: d_ds.ptr(),
+            m: m as i32,
+            dim: dim as i32,
+            tap_or_flags: -1,
+            n_taps: 0,
+            post_eps,
+            pre_eps,
+        };
+        unsafe {
+            kernels.launch(
+                "gl_postnorm_res_prenorm_nvfp4_sm120",
+                &LaunchConfig::new([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &stream),
+                &mut args,
+            )?;
+        }
+        stream.synchronize()?;
+
+        let mut got_h = vec![0.0f32; m * dim];
+        let mut got_fp4 = vec![0u8; fp4_bytes];
+        let mut got_ds = vec![0u8; ds_bytes];
+        d_h.read(0, bytemuck::cast_slice_mut(&mut got_h))?;
+        d_fp4.read(0, &mut got_fp4)?;
+        d_ds.read(0, &mut got_ds)?;
+        let got_sf = &got_ds[..sf_bytes];
+        let got_outer: &[f32] = bytemuck::cast_slice(&got_ds[sf_bytes..]);
+
+        let max_h_diff = got_h
+            .iter()
+            .zip(&ref_h)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_outer_diff = got_outer
+            .iter()
+            .zip(&ref_outer)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let fp4_diffs = got_fp4.iter().zip(&ref_fp4).filter(|(a, b)| a != b).count();
+        let sf_diffs = got_sf.iter().zip(&ref_sf).filter(|(a, b)| a != b).count();
+        assert!(
+            max_h_diff < 1e-5,
+            "gl_postnorm_res_prenorm_nvfp4_sm120 dim={dim} h max_diff={max_h_diff} >= 1e-5"
+        );
+        assert!(
+            max_outer_diff < 1e-5,
+            "gl_postnorm_res_prenorm_nvfp4_sm120 dim={dim} outer max_diff={max_outer_diff} >= 1e-5"
+        );
+        assert_eq!(
+            fp4_diffs, 0,
+            "gl_postnorm_res_prenorm_nvfp4_sm120 dim={dim} fp4 byte diffs={fp4_diffs}"
+        );
+        assert_eq!(
+            sf_diffs, 0,
+            "gl_postnorm_res_prenorm_nvfp4_sm120 dim={dim} sf byte diffs={sf_diffs}"
+        );
+    }
+
+    // 2. Direct `gl_swiglu_quant_nvfp4_sm120` parity across `m = 19` (`m_pad8 = 24`)
+    //    at `dim = 19968` (`312` b64 blocks), `dim = 512` (`8` b64 blocks), and `dim = 20736` (`324 > 312` fallback)
+    //    for BOTH `FP32` fused (`tap_or_flags = 1`) and `BF16` fused (`tap_or_flags = 3`) inputs!
+    for &dim in &[19968usize, 512, 20736] {
+        let m = 19usize;
+        let m_pad8 = (m + 7) & !7;
+        let raw_gu = gen_f32(m * 2 * dim, 5505 + dim as u64, 0.0, 0.0234375);
+        // Pre-round inputs to BF16 so `FP32` (`tap_or_flags = 1`) and `BF16` (`tap_or_flags = 3`)
+        // compute `silu(bf16(g)) * bf16(u)` over identical numerical inputs!
+        let gu_bf16: Vec<half::bf16> = raw_gu.iter().map(|&v| half::bf16::from_f32(v)).collect();
+        let gu_f32: Vec<f32> = gu_bf16.iter().map(|&b| b.to_f32()).collect();
+
+        let mut ref_bf = vec![half::bf16::ZERO; m * dim];
+        for r in 0..m {
+            let gr = &gu_f32[r * 2 * dim..r * 2 * dim + dim];
+            let ur = &gu_f32[r * 2 * dim + dim..(r + 1) * 2 * dim];
+            for c in 0..dim {
+                let g = gr[c];
+                let sw = (g / (1.0f32 + (-g).exp())) * ur[c];
+                ref_bf[r * dim + c] = half::bf16::from_f32(sw);
+            }
+        }
+        let (ref_fp4, ref_sf, ref_outer) = cpu_quant_bf16_rows_to_nvfp4(&ref_bf, m, dim);
+        let ref_outer_bytes: &[u8] = bytemuck::cast_slice(&ref_outer);
+
+        let n_b64 = dim / 64;
+        let q_threads = if n_b64 <= 128 {
+            128u32
+        } else if n_b64 <= 256 {
+            256u32
+        } else {
+            320u32
+        };
+        let fp4_bytes = m_pad8 * (dim / 2);
+        let sf_bytes = m_pad8 * (dim / 16);
+        let ds_bytes = sf_bytes + m_pad8 * 4;
+        let d_fp4 = DeviceBuffer::alloc(&ctx, fp4_bytes)?;
+        let d_ds = DeviceBuffer::alloc(&ctx, ds_bytes)?;
+
+        for &flags in &[0i32, 1i32, 2i32, 3i32] {
+            let is_fused = (flags & 1) != 0;
+            let is_bf16 = (flags & 2) != 0;
+            let (d_g, d_u_opt) = if is_fused {
+                if !is_bf16 {
+                    let b = DeviceBuffer::alloc(&ctx, gu_f32.len() * 4)?;
+                    b.write(0, bytemuck::cast_slice(&gu_f32))?;
+                    (b, None)
+                } else {
+                    let raw_u16: Vec<u16> = gu_bf16.iter().map(|b| b.to_bits()).collect();
+                    let b = DeviceBuffer::alloc(&ctx, raw_u16.len() * 2)?;
+                    b.write(0, bytemuck::cast_slice(&raw_u16))?;
+                    (b, None)
+                }
+            } else {
+                let mut g_f32 = Vec::with_capacity(m * dim);
+                let mut u_f32 = Vec::with_capacity(m * dim);
+                for r in 0..m {
+                    g_f32.extend_from_slice(&gu_f32[r * 2 * dim..r * 2 * dim + dim]);
+                    u_f32.extend_from_slice(&gu_f32[r * 2 * dim + dim..(r + 1) * 2 * dim]);
+                }
+                if !is_bf16 {
+                    let bg = DeviceBuffer::alloc(&ctx, g_f32.len() * 4)?;
+                    let bu = DeviceBuffer::alloc(&ctx, u_f32.len() * 4)?;
+                    bg.write(0, bytemuck::cast_slice(&g_f32))?;
+                    bu.write(0, bytemuck::cast_slice(&u_f32))?;
+                    (bg, Some(bu))
+                } else {
+                    let g_u16: Vec<u16> = g_f32.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+                    let u_u16: Vec<u16> = u_f32.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+                    let bg = DeviceBuffer::alloc(&ctx, g_u16.len() * 2)?;
+                    let bu = DeviceBuffer::alloc(&ctx, u_u16.len() * 2)?;
+                    bg.write(0, bytemuck::cast_slice(&g_u16))?;
+                    bu.write(0, bytemuck::cast_slice(&u_u16))?;
+                    (bg, Some(bu))
+                }
+            };
+            d_fp4.write(0, &vec![0xA5u8; fp4_bytes])?;
+            d_ds.write(0, &vec![0xA5u8; ds_bytes])?;
+
+            let mut args = GlimmerElemArgs {
+                tokens: 0,
+                embed_w: 0,
+                h: 0,
+                sub_in: d_g.ptr(),
+                post_norm_w: d_u_opt.as_ref().map_or(0, DeviceBuffer::ptr),
+                pre_norm_w: 0,
+                taps_bf16: 0,
+                out_bf16: 0,
+                out_q8: d_fp4.ptr(),
+                out_ds: d_ds.ptr(),
+                m: m as i32,
+                dim: dim as i32,
+                tap_or_flags: flags,
+                n_taps: 0,
+                post_eps: 0.0,
+                pre_eps: 0.0,
+            };
+            unsafe {
+                kernels.launch(
+                    "gl_swiglu_quant_nvfp4_sm120",
+                    &LaunchConfig::new([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &stream),
+                    &mut args,
+                )?;
+            }
+            stream.synchronize()?;
+
+            let mut got_fp4 = vec![0u8; fp4_bytes];
+            let mut got_ds = vec![0u8; ds_bytes];
+            d_fp4.read(0, &mut got_fp4)?;
+            d_ds.read(0, &mut got_ds)?;
+            let got_sf = &got_ds[..sf_bytes];
+            let got_outer_bytes = &got_ds[sf_bytes..];
+
+            let fp4_diffs = got_fp4.iter().zip(&ref_fp4).filter(|(a, b)| a != b).count();
+            let sf_diffs = got_sf.iter().zip(&ref_sf).filter(|(a, b)| a != b).count();
+            let outer_diffs = got_outer_bytes
+                .iter()
+                .zip(ref_outer_bytes)
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                fp4_diffs, 0,
+                "gl_swiglu_quant_nvfp4_sm120 dim={dim} flags={flags} fp4 byte diffs={fp4_diffs}"
+            );
+            assert_eq!(
+                sf_diffs, 0,
+                "gl_swiglu_quant_nvfp4_sm120 dim={dim} flags={flags} sf byte diffs={sf_diffs}"
+            );
+            assert_eq!(
+                outer_diffs, 0,
+                "gl_swiglu_quant_nvfp4_sm120 dim={dim} flags={flags} outer byte diffs={outer_diffs}"
+            );
+        }
+    }
+
+    // 3. Synthetic `NVFP4` `GlimmerCuda` `160`-token prefill (`m >= 128`, exercising `qsc_rep_write_tile_epilogue`
+    //    `base_mode == 0` `BF16` `d_ffn_gu` + `tap_or_flags = 3`) vs `LUNATIC_NO_BF16_FFN_GU=1` (`FP32` `d_ffn_gu`)
+    //    and sequential `M = 1` `step_logits`!
+    let vocab = 512u32;
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("glimmer_bf16_ffn_gu.gguf");
+    let qsc_p = tmp.path().join("glimmer_bf16_ffn_gu.qsc");
+    write_glimmer_gguf(&gguf_p, 4, 256, 512, 32, 2, 128, 64, vocab, Canonical::Nvfp4, false)?;
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+
+    let prompt: Vec<u32> = (0..160u32).map(|i| (i * 17 + 5) % vocab).collect();
+    let mut eng = GlimmerCuda::open_default(&g, &sc, 256, 256, true, None, 0, Some(0))?;
+    let (logits_bf16_gu, _) = eng.eval_logits(&prompt)?;
+
+    let logits_fp32_gu = {
+        unsafe { std::env::set_var("LUNATIC_NO_BF16_FFN_GU", "1") };
+        let _g_nobf = EnvVarGuard("LUNATIC_NO_BF16_FFN_GU");
+        eng.reset()?;
+        let (l, _) = eng.eval_logits(&prompt)?;
+        l
+    };
+
+    eng.reset()?;
+    let mut logits_seq = Vec::new();
+    for (pos, &tok) in prompt.iter().enumerate() {
+        let (_, l) = eng.step_logits(tok, pos)?;
+        if pos + 1 == prompt.len() {
+            logits_seq = l;
+        }
+    }
+
+    let cosine = |a: &[f32], b: &[f32]| -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    };
+    let argmax = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap()
+    };
+
+    let cos_fp32 = cosine(&logits_bf16_gu, &logits_fp32_gu);
+    let cos_seq = cosine(&logits_bf16_gu, &logits_seq);
+    assert!(
+        cos_fp32 >= 0.9995,
+        "160-tok prefill BF16 ffn_gu vs FP32 ffn_gu cosine={cos_fp32} < 0.9995"
+    );
+    assert!(
+        cos_seq >= 0.9995,
+        "160-tok prefill BF16 ffn_gu vs sequential M=1 step_logits cosine={cos_seq} < 0.9995"
+    );
+    assert_eq!(
+        argmax(&logits_bf16_gu),
+        argmax(&logits_fp32_gu),
+        "160-tok prefill BF16 ffn_gu top-1 argmax mismatch vs FP32 ffn_gu"
+    );
+    assert_eq!(
+        argmax(&logits_bf16_gu),
+        argmax(&logits_seq),
+        "160-tok prefill BF16 ffn_gu top-1 argmax mismatch vs sequential M=1 step_logits"
+    );
+
+    // Also verify `distinct_scales = true` (`DevGlimmerFfnGu::Split`) stays on `FP32` `base_mode = 1` at `m = 160`.
+    let split_gguf_p = tmp.path().join("glimmer_split_ffn_gu.gguf");
+    let split_qsc_p = tmp.path().join("glimmer_split_ffn_gu.qsc");
+    write_glimmer_gguf(&split_gguf_p, 4, 256, 512, 32, 2, 128, 64, vocab, Canonical::Nvfp4, true)?;
+    let sg = Gguf::open(&split_gguf_p)?;
+    sidecar::build(&sg, &split_qsc_p, 4096)?;
+    let ssc = Sidecar::open(&split_qsc_p)?;
+    let mut split_eng = GlimmerCuda::open_default(&sg, &ssc, 256, 256, true, None, 0, Some(0))?;
+    let (split_def, _) = split_eng.eval_logits(&prompt)?;
+    let split_nobf = {
+        unsafe { std::env::set_var("LUNATIC_NO_BF16_FFN_GU", "1") };
+        let _g_nobf = EnvVarGuard("LUNATIC_NO_BF16_FFN_GU");
+        split_eng.reset()?;
+        let (l, _) = split_eng.eval_logits(&prompt)?;
+        l
+    };
+    assert_eq!(
+        split_def, split_nobf,
+        "Split w_ffn_gu at m=160 must remain bit-identical under LUNATIC_NO_BF16_FFN_GU"
+    );
+
+    Ok(())
+}
+
+

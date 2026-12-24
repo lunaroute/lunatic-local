@@ -7594,6 +7594,42 @@ LF_DEV void qsc_rep_write_tile_epilogue(
             }
         }
         return;
+    } else if (base_mode == 0 && split_k == 1 && s_ep != nullptr && (n_lim & 3) == 0 && n_cta + 128 <= n_lim) {
+        __syncthreads();
+        bf16_t* out_bf = (bf16_t*)out;
+        int ep_r = tid >> 5;        // 0..7
+        int ep_c4 = (tid & 31) * 4; // 0..124
+        for (int wm_p = 0; wm_p < 2; ++wm_p) {
+            for (int mi = 0; mi < 8; ++mi) {
+                int mr_base = wm_p * 64 + mi * 8;
+                if (m_cta + mr_base >= m_lim) break;
+                if (wm == wm_p) {
+                    int r0 = 2 * t0;
+                    int r1 = r0 + 1;
+                    float s0 = s_x_outer ? (tsc * s_x_outer[mr_base + r0]) : tsc;
+                    float s1 = s_x_outer ? (tsc * s_x_outer[mr_base + r1]) : tsc;
+#pragma unroll
+                    for (int ni = 0; ni < 2; ++ni) {
+                        int c0 = wn * 32 + ni * 16 + g;
+                        s_ep[r0][c0]     = acc[ni][mi][0] * s0;
+                        s_ep[r0][c0 + 8] = acc[ni][mi][2] * s0;
+                        s_ep[r1][c0]     = acc[ni][mi][1] * s1;
+                        s_ep[r1][c0 + 8] = acc[ni][mi][3] * s1;
+                    }
+                }
+                __syncthreads();
+                int mg = m_cta + mr_base + ep_r;
+                if (mg < m_lim) {
+                    uint2 v2 = make_uint2(
+                        qsc_bf16x2_u32(s_ep[ep_r][ep_c4 + 0], s_ep[ep_r][ep_c4 + 1]),
+                        qsc_bf16x2_u32(s_ep[ep_r][ep_c4 + 2], s_ep[ep_r][ep_c4 + 3])
+                    );
+                    *(uint2*)(out_bf + (int64_t)mg * n_lim + n_cta + ep_c4) = v2;
+                }
+                __syncthreads();
+            }
+        }
+        return;
     }
     if (base_mode == 0) {
         bf16_t* out_bf = (bf16_t*)out;

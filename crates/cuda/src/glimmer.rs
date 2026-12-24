@@ -2166,7 +2166,7 @@ impl GlimmerCuda {
             if let Some((x_fp4_ptr, x_sf_ptr)) = prequant_gu {
                 let m_pad8 = (m + 7) & !7;
                 let n_b64_h = h / 64;
-                let q_threads = if n_b64_h <= 128 { 128u32 } else { 256u32 };
+                let q_threads = if h >= 4096 || n_b64_h > 128 { 256u32 } else { 128u32 };
                 let mut post_attn_fp4 = GlimmerElemArgs {
                     tokens: 0,
                     embed_w: 0,
@@ -2221,6 +2221,17 @@ impl GlimmerCuda {
             }
 
             // 5. FFN Gate + Up projections (QAT-trained for Blackwell `sm_120a` W4A4 NVFP4: allow_w4a4_sm120 = true!)
+            let prequant_down = if !need_q8 {
+                lw.w_ffn_down.nvfp4_w4a4_prequant_layout(&self.kernels, m, splitk_scratch)
+            } else {
+                None
+            };
+            let bf16_ffn_gu = matches!(&lw.w_ffn_gu, DevGlimmerFfnGu::Fused(w) if w.nvfp4_rep_sm120)
+                && prequant_down.is_some()
+                && self.kernels.sm == Sm::Sm121a
+                && m >= 128
+                && !env_flag("LUNATIC_NO_BF16_FFN_GU");
+            let gu_mode = if bf16_ffn_gu { 0 } else { 1 };
             let gu_x_bf16 = if prequant_gu.is_some() { u64::MAX } else { self.scratch.d_xn_bf16.ptr() };
             let fused_gu = match &lw.w_ffn_gu {
                 DevGlimmerFfnGu::Fused(w) => {
@@ -2232,7 +2243,7 @@ impl GlimmerCuda {
                         xn_ds_ptr,
                         self.scratch.d_ffn_gu.ptr(),
                         m,
-                        1,
+                        gu_mode,
                         0.0,
                         0,
                         true,
@@ -2255,11 +2266,6 @@ impl GlimmerCuda {
                 }
             };
 
-            let prequant_down = if !need_q8 {
-                lw.w_ffn_down.nvfp4_w4a4_prequant_layout(&self.kernels, m, splitk_scratch)
-            } else {
-                None
-            };
             if let Some((x_fp4_ptr, x_sf_ptr)) = prequant_down {
                 let m_pad8 = (m + 7) & !7;
                 let n_b64_ff = n_ff / 64;
@@ -2270,6 +2276,7 @@ impl GlimmerCuda {
                 } else {
                     320u32
                 };
+                let sw_flags = i32::from(fused_gu) | if bf16_ffn_gu { 2 } else { 0 };
                 let mut sw_fp4 = GlimmerElemArgs {
                     tokens: 0,
                     embed_w: 0,
@@ -2283,7 +2290,7 @@ impl GlimmerCuda {
                     out_ds: x_sf_ptr,
                     m: m as i32,
                     dim: n_ff as i32,
-                    tap_or_flags: i32::from(fused_gu),
+                    tap_or_flags: sw_flags,
                     n_taps: 0,
                     post_eps: 0.0,
                     pre_eps: 0.0,
