@@ -1824,8 +1824,13 @@ impl QscLinear {
                             } else {
                                 1u32
                             };
+                            let l2_swizzle = if crate::runner::env_flag("LUNATIC_NO_L2_SWIZZLE") {
+                                0
+                            } else {
+                                0x10000
+                            };
                             la.out = if sk > 1 { rem_ptr } else { out_ptr };
-                            la.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8);
+                            la.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8) | l2_swizzle;
                             unsafe {
                                 kernels.launch(
                                     "qsc_gemm_imma32_nvfp4_w4a4_rep_128x128_sm120",
@@ -1994,6 +1999,11 @@ impl QscLinear {
                             } else {
                                 1u32
                             };
+                            let l2_swizzle = if crate::runner::env_flag("LUNATIC_NO_L2_SWIZZLE") {
+                                0
+                            } else {
+                                0x10000
+                            };
                             let mut ga = la;
                             ga.codes = w_fp8_ptr;
                             ga.params = ws_ue8_ptr;
@@ -2001,7 +2011,7 @@ impl QscLinear {
                             ga.x_q8_ds = x_ue8_ptr;
                             ga.x_is_q8 = 0;
                             ga.out = if sk > 1 { rem2_ptr } else { out_ptr };
-                            ga.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8);
+                            ga.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8) | l2_swizzle;
                             unsafe {
                                 kernels.launch(
                                     "qsc_gemm_mxfp8_w8a8_rep_128x128_sm120",

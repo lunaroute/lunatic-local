@@ -7703,12 +7703,36 @@ LF_DEV void qsc_rep_write_tile_epilogue(
     }
 }
 
-// 2-stage `cp.async.cg` double-buffered `128x128x64` Blackwell `OMMA.SF.16864` W4A4 Prefill GEMM
-// on pre-repacked `W` + single-pass pre-quantized `X` (`18.5 KiB` SMEM, `0` stack/spill bytes!).
+// L2 Group-M (`GROUP_M = 8`, `1,024` tokens/group) CTA swizzle across `(gridDim.x = M_tiles, gridDim.y = N_tiles)`
+// enabled via `a.mode & 0x10000` (`!LUNATIC_NO_L2_SWIZZLE`) when `gx >= 4 && gy >= 4`.
+LF_DEV void qsc_swizzle_cta_128x128(int bx, int by, int gx, int gy, bool enable, int& tile_m, int& tile_n) {
+    if (enable && gx >= 4 && gy >= 4) {
+        constexpr int GROUP_M = 8;
+        int pid = bx + by * gx;
+        int num_pid_in_group = GROUP_M * gy;
+        int group_id = pid / num_pid_in_group;
+        int first_pid_m = group_id * GROUP_M;
+        int group_size_m = min(gx - first_pid_m, GROUP_M);
+        int pid_in_group = pid % num_pid_in_group;
+        tile_m = first_pid_m + (pid_in_group % group_size_m);
+        tile_n = pid_in_group / group_size_m;
+    } else {
+        tile_m = bx;
+        tile_n = by;
+    }
+}
+
+// 3-stage single-barrier `cp.async.cg` `128x128x64` Blackwell `OMMA.SF.16864` W4A4 Prefill GEMM
+// on pre-repacked `W` + single-pass pre-quantized `X` (`27.5 KiB` SMEM, `2 CTAs/SM`, `0` stack/spill bytes!).
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_nvfp4_w4a4_rep_128x128_sm120(const __grid_constant__ QscLinearArgs a) {
 #if LF_ARCH >= 1200
-    int m_cta = (int)blockIdx.x * 128;
-    int n_cta = (int)blockIdx.y * 128;
+    int tile_m, tile_n;
+    qsc_swizzle_cta_128x128(
+        (int)blockIdx.x, (int)blockIdx.y, (int)gridDim.x, (int)gridDim.y,
+        (a.mode & 0x10000) != 0, tile_m, tile_n
+    );
+    int m_cta = tile_m * 128;
+    int n_cta = tile_n * 128;
     if (n_cta >= a.n || m_cta >= a.m || a.k <= 0) return;
 
     int tid = (int)threadIdx.x;
@@ -7732,10 +7756,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_nvfp4_w4a4_
     int b64_hi = (n_b64 * (sk + 1)) / split_k;
     if (b64_lo >= b64_hi) return;
 
-    __shared__ __align__(16) uint4 s_w_q[4][8][32];
-    __shared__ __align__(16) uint2 s_x_q[4][16][32];
-    __shared__ __align__(16) uint32_t s_ws[4][8][16];
-    __shared__ __align__(16) uint32_t s_xs[4][16][8];
+    __shared__ __align__(16) uint4 s_w_q[3][8][32];
+    __shared__ __align__(16) uint2 s_x_q[3][16][32];
+    __shared__ __align__(16) uint32_t s_ws[3][8][16];
+    __shared__ __align__(16) uint32_t s_xs[3][16][8];
     __shared__ float s_x_outer[128];
 
     const float* x_outer_g = (const float*)((const uint8_t*)a.x_q8_ds + (int64_t)m_pad8 * (a.k >> 4));
@@ -7751,110 +7775,88 @@ extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_nvfp4_w4a4_
     const uint4* x_rep4 = (const uint4*)a.x;
     const uint4* xs_rep4 = (const uint4*)a.x_q8_ds;
 
+    int mt_w = mt_base + wid;
+    bool ok_w = (mt_w < n_tiles16);
+    const uint4* w_base_ptr = ok_w ? (w_rep + (int64_t)mt_w * n_b64 * 32 + lane) : w_rep;
+
+    int mb_x = tid >> 4;
+    int u4_x = tid & 15;
+    int mb_g = mb_base + mb_x;
+    bool ok_x = (mb_g < m_tiles8);
+    const uint4* x_base_ptr = ok_x ? (x_rep4 + (int64_t)mb_g * n_b64 * 16 + u4_x) : x_rep4;
+
+    int w_s = tid >> 2;
+    int u4_ws = tid & 3;
+    int mt_s = mt_base + w_s;
+    bool ok_ws = (tid < 32) && (mt_s < n_tiles16);
+    const uint4* ws_base_ptr = ok_ws ? (ws_rep4 + (int64_t)mt_s * n_b64 * 4 + u4_ws) : ws_rep4;
+
+    int t_xs = tid - 32;
+    int mb_s = t_xs >> 1;
+    int u4_xs = t_xs & 1;
+    int mb_gs = mb_base + mb_s;
+    bool ok_xs = (tid >= 32 && tid < 64) && (mb_gs < m_tiles8);
+    const uint4* xs_base_ptr = ok_xs ? (xs_rep4 + (int64_t)mb_gs * n_b64 * 2 + u4_xs) : xs_rep4;
+
     auto issue_stage = [&](int st, int ks) {
-        int mt_w = mt_base + wid;
-        bool ok_w = (mt_w < n_tiles16);
-        const void* src_wc = ok_w ? (const void*)(w_rep + ((int64_t)mt_w * n_b64 + ks) * 32 + lane) : (const void*)w_rep;
-        qsc_cp_async16_pred(&s_w_q[st][wid][lane], src_wc, ok_w);
-
-        int mb_x = tid >> 4;
-        int u4_x = tid & 15;
-        int mb_g = mb_base + mb_x;
-        bool ok_x = (mb_g < m_tiles8);
-        const void* src_xc = ok_x ? (const void*)(x_rep4 + ((int64_t)mb_g * n_b64 + ks) * 16 + u4_x) : (const void*)x_rep4;
-        qsc_cp_async16_pred(&((uint4*)&s_x_q[st][mb_x][0])[u4_x], src_xc, ok_x);
-
+        qsc_cp_async16_pred(&s_w_q[st][wid][lane], ok_w ? (const void*)(w_base_ptr + (int64_t)ks * 32) : (const void*)w_rep, ok_w);
+        qsc_cp_async16_pred(&((uint4*)&s_x_q[st][mb_x][0])[u4_x], ok_x ? (const void*)(x_base_ptr + (int64_t)ks * 16) : (const void*)x_rep4, ok_x);
         if (tid < 32) {
-            int w_s = tid >> 2;
-            int u4_s = tid & 3;
-            int mt_s = mt_base + w_s;
-            bool ok_ws = (mt_s < n_tiles16);
-            const void* src_ws = ok_ws ? (const void*)(ws_rep4 + ((int64_t)mt_s * n_b64 + ks) * 4 + u4_s) : (const void*)ws_rep4;
-            qsc_cp_async16_pred(&((uint4*)&s_ws[st][w_s][0])[u4_s], src_ws, ok_ws);
+            qsc_cp_async16_pred(&((uint4*)&s_ws[st][w_s][0])[u4_ws], ok_ws ? (const void*)(ws_base_ptr + (int64_t)ks * 4) : (const void*)ws_rep4, ok_ws);
         } else if (tid < 64) {
-            int t_xs = tid - 32;
-            int mb_s = t_xs >> 1;
-            int u4_s = t_xs & 1;
-            int mb_gs = mb_base + mb_s;
-            bool ok_xs = (mb_gs < m_tiles8);
-            const void* src_xs = ok_xs ? (const void*)(xs_rep4 + ((int64_t)mb_gs * n_b64 + ks) * 2 + u4_s) : (const void*)xs_rep4;
-            qsc_cp_async16_pred(&((uint4*)&s_xs[st][mb_s][0])[u4_s], src_xs, ok_xs);
+            qsc_cp_async16_pred(&((uint4*)&s_xs[st][mb_s][0])[u4_xs], ok_xs ? (const void*)(xs_base_ptr + (int64_t)ks * 2) : (const void*)xs_rep4, ok_xs);
         }
         qsc_cp_async_commit();
     };
 
-    auto compute_stage = [&](int st, float (&acc_ref)[2][8][4]) {
+    float acc[2][8][4] = {{{0.f}}};
+    int st = 0;
+    issue_stage(0, b64_lo);
+    if (b64_lo + 1 < b64_hi) {
+        issue_stage(1, b64_lo + 1);
+    }
+#pragma unroll 3
+    for (int ks = b64_lo; ks < b64_hi; ++ks) {
+        if (ks + 1 < b64_hi) {
+            qsc_cp_async_wait1();
+        } else {
+            qsc_cp_async_wait0();
+        }
+        // Single barrier per K=64 tile: makes stage `st` visible AND proves all warps finished reading
+        // `(st + 2) % 3` from `ks - 1` before `issue_stage` refills it with `ks + 2`.
+        __syncthreads();
+
+        // Issue SMEM `LDS.128` loads of stage `st` immediately so `cp.async` issue for `ks + 2` runs in
+        // their ~25-cycle SMEM latency shadow before the 16 `OMMA.16864` instructions fire.
         uint4 q0 = s_w_q[st][wn * 2 + 0][lane];
         uint4 q1 = s_w_q[st][wn * 2 + 1][lane];
-        uint32_t ra0[4] = { q0.x, q0.y, q0.z, q0.w };
-        uint32_t ra1[4] = { q1.x, q1.y, q1.z, q1.w };
         uint32_t sfa0 = s_ws[st][wn * 2 + 0][m_sf];
         uint32_t sfa1 = s_ws[st][wn * 2 + 1][m_sf];
+        uint2 b0 = s_x_q[st][wm * 8][lane];
+        uint32_t sfb0 = s_xs[st][wm * 8][g];
+
+        if (ks + 2 < b64_hi) {
+            int st2 = (st == 0) ? 2 : (st - 1);
+            issue_stage(st2, ks + 2);
+        }
+
+        uint32_t ra0[4] = { q0.x, q0.y, q0.z, q0.w };
+        uint32_t ra1[4] = { q1.x, q1.y, q1.z, q1.w };
+        {
+            uint32_t rb0[2] = { b0.x, b0.y };
+            qsc_mma_nvfp4_m16n8k64_sm120(acc[0][0], ra0, rb0, sfa0, sfb0);
+            qsc_mma_nvfp4_m16n8k64_sm120(acc[1][0], ra1, rb0, sfa1, sfb0);
+        }
 #pragma unroll
-        for (int mi = 0; mi < 8; ++mi) {
+        for (int mi = 1; mi < 8; ++mi) {
             int mb_loc = wm * 8 + mi;
             uint2 b = s_x_q[st][mb_loc][lane];
             uint32_t rb[2] = { b.x, b.y };
             uint32_t sfb = s_xs[st][mb_loc][g];
-            qsc_mma_nvfp4_m16n8k64_sm120(acc_ref[0][mi], ra0, rb, sfa0, sfb);
-            qsc_mma_nvfp4_m16n8k64_sm120(acc_ref[1][mi], ra1, rb, sfa1, sfb);
+            qsc_mma_nvfp4_m16n8k64_sm120(acc[0][mi], ra0, rb, sfa0, sfb);
+            qsc_mma_nvfp4_m16n8k64_sm120(acc[1][mi], ra1, rb, sfa1, sfb);
         }
-    };
-
-    float acc[2][8][4] = {{{0.f}}};
-    int n_pairs = (b64_hi - b64_lo) >> 1;
-    if (n_pairs >= 2) {
-        // `BK = 128` 2-K-block-per-barrier pipeline (`36.5 KiB` SMEM -> 2 CTAs/SM, 50% fewer barriers & cp.async waits!)
-        int st_pair = 0;
-        issue_stage(0, b64_lo);
-        issue_stage(1, b64_lo + 1);
-        for (int p = 0; p < n_pairs; ++p) {
-            int ks = b64_lo + p * 2;
-            int nxt_pair = st_pair ^ 2;
-            if (ks + 3 < b64_hi) {
-                issue_stage(nxt_pair, ks + 2);
-                issue_stage(nxt_pair + 1, ks + 3);
-                qsc_cp_async_wait2();
-            } else if (ks + 2 < b64_hi) {
-                issue_stage(nxt_pair, ks + 2);
-                qsc_cp_async_wait1();
-            } else {
-                qsc_cp_async_wait0();
-            }
-            __syncthreads();
-
-            compute_stage(st_pair, acc);
-            compute_stage(st_pair + 1, acc);
-            __syncthreads();
-            st_pair = nxt_pair;
-        }
-        if ((b64_hi - b64_lo) & 1) {
-            qsc_cp_async_wait0();
-            __syncthreads();
-            compute_stage(st_pair, acc);
-            __syncthreads();
-        }
-    } else {
-        int st = 0;
-        issue_stage(0, b64_lo);
-        if (b64_lo + 1 < b64_hi) {
-            issue_stage(1, b64_lo + 1);
-        }
-        for (int ks = b64_lo; ks < b64_hi; ++ks) {
-            if (ks + 2 < b64_hi) {
-                int st2 = (st == 0) ? 2 : (st - 1);
-                issue_stage(st2, ks + 2);
-                qsc_cp_async_wait2();
-            } else if (ks + 1 < b64_hi) {
-                qsc_cp_async_wait1();
-            } else {
-                qsc_cp_async_wait0();
-            }
-            __syncthreads();
-            compute_stage(st, acc);
-            __syncthreads();
-            st = (st == 2) ? 0 : (st + 1);
-        }
+        st = (st == 2) ? 0 : (st + 1);
     }
 
     qsc_rep_write_tile_epilogue(
@@ -8470,8 +8472,13 @@ extern "C" __global__ __launch_bounds__(256) void qsc_unpack_w_nvfp4_to_mxfp8_sm
 // consuming pre-unpacked L2-resident `W_mxfp8` + `X_mxfp8` (`34 KiB` SMEM, `2 CTAs/SM`, `0` inner-loop ALU!).
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_mxfp8_w8a8_rep_128x128_sm120(const __grid_constant__ QscLinearArgs a) {
 #if LF_ARCH >= 1200
-    int m_cta = (int)blockIdx.x * 128;
-    int n_cta = (int)blockIdx.y * 128;
+    int tile_m, tile_n;
+    qsc_swizzle_cta_128x128(
+        (int)blockIdx.x, (int)blockIdx.y, (int)gridDim.x, (int)gridDim.y,
+        (a.mode & 0x10000) != 0, tile_m, tile_n
+    );
+    int m_cta = tile_m * 128;
+    int n_cta = tile_n * 128;
     if (n_cta >= a.n || m_cta >= a.m || a.k <= 0) return;
 
     int tid = (int)threadIdx.x;

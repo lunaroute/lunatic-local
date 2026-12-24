@@ -4328,4 +4328,630 @@ fn qsc_nvfp4_smallm64_dispatch_sk1_on_gb10_rows() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn qsc_w4a4_128x128_l2_swizzle_and_3stage_bit_exact() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping qsc_w4a4_128x128_l2_swizzle_and_3stage_bit_exact: device sm={sm:?} lacks NVFP4 OMMA");
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    struct L2SwizzleEnvGuard;
+    impl Drop for L2SwizzleEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("LUNATIC_NO_L2_SWIZZLE");
+            }
+        }
+    }
+    let _env_guard = L2SwizzleEnvGuard;
+    unsafe {
+        std::env::remove_var("LUNATIC_NO_L2_SWIZZLE");
+    }
+
+    fn fast_nvfp4_blocks(n_blocks: usize, seed: u64) -> Vec<u8> {
+        const PERIOD: usize = 65_521; // prime -> non-periodic across 6656/8704/19968/39936 rows
+        let base = finite_quant_blocks(Canonical::Nvfp4, n_blocks.min(PERIOD), seed);
+        if n_blocks <= PERIOD {
+            return base;
+        }
+        let total_bytes = n_blocks * 36;
+        let mut out = Vec::with_capacity(total_bytes);
+        while out.len() < total_bytes {
+            let take = (total_bytes - out.len()).min(base.len());
+            out.extend_from_slice(&base[..take]);
+        }
+        out
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+    }
+
+    let tsc = 0.03125f32;
+    let tmp = tempfile::tempdir()?;
+
+    // 1. Small/edge `K` (`64, 128, 192, 256, 512` -> `n_b64 = 1, 2, 3, 4, 8`) across non-multiple & multi-group
+    //    `(M, N)` (`M = 128, 300, 600, 1100`, `N = 560, 640`), both `BF16` (`base_mode == 0`) and
+    //    `FP32` (`base_mode == 1`) epilogues, and explicit `split_k = 1` & `split_k = 2`.
+    let mut edge_fnv1a: u64 = 0xcbf2_9ce4_8422_2325;
+    for &(rows, cols) in &[
+        (560usize, 64usize),
+        (560usize, 128usize),
+        (560usize, 192usize),
+        (560usize, 256usize),
+        (640usize, 512usize),
+    ] {
+        let gp = tmp.path().join(format!("w4a4_edge_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("w4a4_edge_{rows}x{cols}.qsc"));
+        let raw = fast_nvfp4_blocks((rows * cols) / 64, (rows * 97 + cols) as u64 + 0x3132_3858);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let e = sc.tensor("w.weight").unwrap();
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        let max_m = 1100usize;
+        let mut x_bf = Vec::with_capacity(max_m * cols);
+        let mut x_f32 = Vec::with_capacity(max_m * cols);
+        for i in 0..max_m * cols {
+            let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+            let b = bf16::from_f32(v);
+            x_bf.push(b.to_bits());
+            x_f32.push(b.to_f32());
+        }
+        let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+        d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+
+        for &m in &[128usize, 300usize, 600usize, 1100usize] {
+            let m_pad8 = (m + 7) & !7;
+            let fp4_bytes = (m_pad8 * (cols / 2) + 255) & !255;
+            let sf_and_outer = (m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255;
+            let x_need = fp4_bytes + sf_and_outer;
+            let plane = m * rows * 4;
+            let d_scratch = DeviceBuffer::alloc(&ctx, x_need + plane * 4)?;
+
+            // Populate quantized X once via QscLinear (`M >= 128` always runs 128x128 W4A4).
+            for &base_mode in &[0i32, 1i32] {
+                let out_bytes = if base_mode == 0 { m * rows * 2 } else { m * rows * 4 };
+                let d_swz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+                let d_noswz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+
+                unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                d_swz.zero()?;
+                lin.launch_prequant_w4a4(
+                    &kernels, &stream, d_xbf.ptr(), 0, 0, d_swz.ptr(), m, base_mode, 0.0, 0, true,
+                    Some((d_scratch.ptr(), d_scratch.len())),
+                )?;
+
+                unsafe { std::env::set_var("LUNATIC_NO_L2_SWIZZLE", "1") };
+                d_noswz.zero()?;
+                lin.launch_prequant_w4a4(
+                    &kernels, &stream, d_xbf.ptr(), 0, 0, d_noswz.ptr(), m, base_mode, 0.0, 0, true,
+                    Some((d_scratch.ptr(), d_scratch.len())),
+                )?;
+                unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                stream.synchronize()?;
+
+                let mut b_swz = vec![0u8; out_bytes];
+                let mut b_noswz = vec![0u8; out_bytes];
+                d_swz.read(0, &mut b_swz)?;
+                d_noswz.read(0, &mut b_noswz)?;
+                assert_eq!(
+                    b_swz, b_noswz,
+                    "W4A4 128x128 swizzled vs unswizzled mismatch at M={m} N={rows} K={cols} base_mode={base_mode}"
+                );
+                for &byte in &b_swz {
+                    edge_fnv1a ^= byte as u64;
+                    edge_fnv1a = edge_fnv1a.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+
+                // Also verify `qsc_gemm_mxfp8_w8a8_rep_128x128_sm120` (`gm >= 8` at `m = 1100`, `gx = 9 >= 4, gy = 5 >= 4`)
+                // across both `split_k = 1` (tight scratch) and `split_k = 2` (ample scratch) when `cols == 512`.
+                if m == 1100 && cols == 512 {
+                    let mxfp8_x_need = ((m_pad8 * cols + 255) & !255) + ((m_pad8 * (cols / 16) + 255) & !255);
+                    let mxfp8_w_need = (((rows / 16) * (cols / 64) * 1024 + 255) & !255)
+                        + (((rows / 16) * (cols / 64) * 64 + 255) & !255);
+                    let d_mx_sk1 = DeviceBuffer::alloc(&ctx, mxfp8_x_need + mxfp8_w_need)?;
+                    let d_mx_sk2 = DeviceBuffer::alloc(&ctx, mxfp8_x_need + mxfp8_w_need + plane * 4)?;
+                    for (mx_sc, mx_tag) in [(&d_mx_sk1, "sk1"), (&d_mx_sk2, "sk2")] {
+                        let d_mx_swz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+                        let d_mx_noswz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+                        unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                        d_mx_swz.zero()?;
+                        lin.launch_prequant_w4a4(
+                            &kernels, &stream, d_xbf.ptr(), 0, 0, d_mx_swz.ptr(), m, base_mode, 0.0, 0, false,
+                            Some((mx_sc.ptr(), mx_sc.len())),
+                        )?;
+                        unsafe { std::env::set_var("LUNATIC_NO_L2_SWIZZLE", "1") };
+                        d_mx_noswz.zero()?;
+                        lin.launch_prequant_w4a4(
+                            &kernels, &stream, d_xbf.ptr(), 0, 0, d_mx_noswz.ptr(), m, base_mode, 0.0, 0, false,
+                            Some((mx_sc.ptr(), mx_sc.len())),
+                        )?;
+                        unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                        stream.synchronize()?;
+                        let mut mx_b0 = vec![0u8; out_bytes];
+                        let mut mx_b1 = vec![0u8; out_bytes];
+                        d_mx_swz.read(0, &mut mx_b0)?;
+                        d_mx_noswz.read(0, &mut mx_b1)?;
+                        assert_eq!(
+                            mx_b0, mx_b1,
+                            "MXFP8 128x128 ({mx_tag}) swizzled vs unswizzled mismatch at M={m} N={rows} K={cols} base_mode={base_mode}"
+                        );
+                    }
+                }
+
+                // Direct explicit `split_k = 1` and `split_k = 2` (for `K >= 128`) swizzled vs unswizzled check.
+                let sk_list: &[u32] = if cols >= 128 { &[1, 2] } else { &[1] };
+                for &sk in sk_list {
+                    let gm = (m as u32).div_ceil(128);
+                    let gn = (rows as u32).div_ceil(128);
+                    let mut outs = [vec![0u8; out_bytes], vec![0u8; out_bytes]];
+                    for (idx, &swz_bit) in [0i32, 0x10000i32].iter().enumerate() {
+                        let d_out = DeviceBuffer::alloc(&ctx, out_bytes)?;
+                        d_out.zero()?;
+                        let partials_ptr = d_scratch.ptr() + x_need as u64;
+                        let mut la = cuda::params::QscLinearArgs {
+                            codes: lin.codes.ptr(),
+                            params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                            x: d_scratch.ptr(),
+                            x_q8_ds: d_scratch.ptr() + fp4_bytes as u64,
+                            tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                            out: if sk > 1 { partials_ptr } else { d_out.ptr() },
+                            m: m as i32,
+                            n: rows as i32,
+                            k: cols as i32,
+                            fmt: lin.fmt,
+                            mode: (if sk > 1 { 1 } else { base_mode }) | ((sk as i32) << 8) | swz_bit,
+                            softcap: 0.0,
+                            unpadded_n: 0,
+                            x_is_q8: 0,
+                        };
+                        unsafe {
+                            kernels.launch(
+                                "qsc_gemm_imma32_nvfp4_w4a4_rep_128x128_sm120",
+                                &LaunchConfig::new([gm, gn, sk], [256, 1, 1], &stream),
+                                &mut la,
+                            )?;
+                        }
+                        if sk > 1 {
+                            let total = (m * rows) as i32;
+                            let mut ra = cuda::params::QscSplitKReduceArgs {
+                                partials: partials_ptr,
+                                out: d_out.ptr(),
+                                total_elems: total,
+                                split_k: sk as i32,
+                                mode: base_mode,
+                                unpadded_n: 0,
+                                n: rows as i32,
+                                softcap: 0.0,
+                            };
+                            unsafe {
+                                kernels.launch(
+                                    "qsc_splitk_reduce_f32",
+                                    &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream),
+                                    &mut ra,
+                                )?;
+                            }
+                        }
+                        stream.synchronize()?;
+                        d_out.read(0, &mut outs[idx])?;
+                    }
+                    assert_eq!(
+                        outs[0], outs[1],
+                        "direct W4A4 128x128 sk={sk} swizzled vs unswizzled mismatch at M={m} N={rows} K={cols} base_mode={base_mode}"
+                    );
+                    for &byte in &outs[1] {
+                        edge_fnv1a ^= byte as u64;
+                        edge_fnv1a = edge_fnv1a.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+
+                // CPU oracle cosine parity across sampled rows spanning multiple M-tiles & tail rows.
+                let sample_rows = [0usize, 1, 7, 63, 127, m / 2, m - 1];
+                let mut ref_all = Vec::with_capacity(sample_rows.len() * rows);
+                let mut got_all = Vec::with_capacity(sample_rows.len() * rows);
+                for &r in &sample_rows {
+                    let mut y_ref = gemv_ref_f32(
+                        e.canonical,
+                        sc.codes(e),
+                        sc.params(e),
+                        rows as u64,
+                        cols as u64,
+                        &x_f32[r * cols..(r + 1) * cols],
+                    );
+                    for v in &mut y_ref {
+                        *v *= tsc;
+                    }
+                    ref_all.extend_from_slice(&y_ref);
+                    if base_mode == 0 {
+                        let u16s: &[u16] = bytemuck::cast_slice(&b_swz);
+                        for &bits in &u16s[r * rows..(r + 1) * rows] {
+                            got_all.push(bf16::from_bits(bits).to_f32());
+                        }
+                    } else {
+                        let f32s: &[f32] = bytemuck::cast_slice(&b_swz);
+                        got_all.extend_from_slice(&f32s[r * rows..(r + 1) * rows]);
+                    }
+                }
+                let cos = cosine_sim(&got_all, &ref_all);
+                assert!(
+                    cos > 0.995,
+                    "W4A4 128x128 CPU oracle cosine={cos:.6} <= 0.995 at M={m} N={rows} K={cols} base_mode={base_mode}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        edge_fnv1a, 0x9a04_eb72_fb87_cf2a,
+        "W4A4 128x128 3-stage output diverged from baseline d0a6f6d bitwise FNV-1a"
+    );
+
+    // 2. Real Glimmer `qkvg` / `ffn_gu` / `ffn_down` shapes (`M = 128, 300, 4096`, `N = 6656, 8704, 19968`,
+    //    `K = 6656, 19968`), testing both `W4A4` (`128x128`) and `MXFP8` (`128x128`, `gm >= 8` at `M = 4096`),
+    //    both `BF16` & `FP32` epilogues, and `split_k = 1` & `split_k = 2`.
+    for &(label, rows, cols) in &[
+        ("qkvg", 8704usize, 6656usize),
+        ("ffn_gu_half", 19968usize, 6656usize),
+        ("ffn_down", 6656usize, 19968usize),
+    ] {
+        let gp = tmp.path().join(format!("glimmer_{label}_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("glimmer_{label}_{rows}x{cols}.qsc"));
+        let raw = fast_nvfp4_blocks((rows * cols) / 64, (rows * 131 + cols) as u64 + 0x474C_4D52);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let e = sc.tensor("w.weight").unwrap();
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        let max_m = 4096usize;
+        let mut x_bf = Vec::with_capacity(max_m * cols);
+        let mut x_f32 = Vec::with_capacity(max_m * cols);
+        for i in 0..max_m * cols {
+            let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+            let b = bf16::from_f32(v);
+            x_bf.push(b.to_bits());
+            x_f32.push(b.to_f32());
+        }
+        let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+        d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+
+        // Ample scratch for both W4A4 Split-K and MXFP8 pre-unpacked W + X + Split-K.
+        let m_pad8_max = (max_m + 7) & !7;
+        let mxfp8_x_need = ((m_pad8_max * cols + 255) & !255) + ((m_pad8_max * (cols / 16) + 255) & !255);
+        let mxfp8_w_need = (((rows / 16) * (cols / 64) * 1024 + 255) & !255)
+            + (((rows / 16) * (cols / 64) * 64 + 255) & !255);
+        let d_scratch_ample = DeviceBuffer::alloc(&ctx, mxfp8_x_need + mxfp8_w_need + max_m * rows * 4 * 2)?;
+
+        for &m in &[128usize, 300usize, 4096usize] {
+            let m_pad8 = (m + 7) & !7;
+            let w4a4_fp4 = (m_pad8 * (cols / 2) + 255) & !255;
+            let w4a4_sf = (m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255;
+            let w4a4_x_need = w4a4_fp4 + w4a4_sf;
+            let d_scratch_sk1 = DeviceBuffer::alloc(&ctx, w4a4_x_need)?;
+
+            for &allow_w4a4 in &[true, false] {
+                if !allow_w4a4 && m < 256 && sm != Sm::Sm121a {
+                    continue;
+                }
+                // Exercise both `sk = 1` (tight scratch on W4A4, or large M) and `sk = 2` (ample scratch on small M, plus explicit sk=2 on MXFP8).
+                let scratch_modes: &[(&DeviceBuffer, &str)] = if allow_w4a4 && m == 128 {
+                    &[(&d_scratch_sk1, "sk1_tight"), (&d_scratch_ample, "ample")]
+                } else {
+                    &[(&d_scratch_ample, "ample")]
+                };
+                for &(scratch_buf, sc_tag) in scratch_modes {
+                    for &base_mode in &[0i32, 1i32] {
+                        let out_bytes = if base_mode == 0 { m * rows * 2 } else { m * rows * 4 };
+                        let d_swz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+                        let d_noswz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+
+                        unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                        d_swz.zero()?;
+                        lin.launch_prequant_w4a4(
+                            &kernels, &stream, d_xbf.ptr(), 0, 0, d_swz.ptr(), m, base_mode, 0.0, 0,
+                            allow_w4a4, Some((scratch_buf.ptr(), scratch_buf.len())),
+                        )?;
+
+                        unsafe { std::env::set_var("LUNATIC_NO_L2_SWIZZLE", "1") };
+                        d_noswz.zero()?;
+                        lin.launch_prequant_w4a4(
+                            &kernels, &stream, d_xbf.ptr(), 0, 0, d_noswz.ptr(), m, base_mode, 0.0, 0,
+                            allow_w4a4, Some((scratch_buf.ptr(), scratch_buf.len())),
+                        )?;
+                        unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                        stream.synchronize()?;
+
+                        let mut b_swz = vec![0u8; out_bytes];
+                        let mut b_noswz = vec![0u8; out_bytes];
+                        d_swz.read(0, &mut b_swz)?;
+                        d_noswz.read(0, &mut b_noswz)?;
+                        assert_eq!(
+                            b_swz, b_noswz,
+                            "{label} allow_w4a4={allow_w4a4} ({sc_tag}) swizzled vs unswizzled mismatch at M={m} N={rows} K={cols} base_mode={base_mode}"
+                        );
+
+                        // Sampled CPU oracle cosine parity (> 0.995).
+                        let sample_rows = [0usize, 1, 127, m / 2, m - 1];
+                        let mut ref_all = Vec::with_capacity(sample_rows.len() * rows);
+                        let mut got_all = Vec::with_capacity(sample_rows.len() * rows);
+                        for &r in &sample_rows {
+                            let mut y_ref = gemv_ref_f32(
+                                e.canonical,
+                                sc.codes(e),
+                                sc.params(e),
+                                rows as u64,
+                                cols as u64,
+                                &x_f32[r * cols..(r + 1) * cols],
+                            );
+                            for v in &mut y_ref {
+                                *v *= tsc;
+                            }
+                            ref_all.extend_from_slice(&y_ref);
+                            if base_mode == 0 {
+                                let u16s: &[u16] = bytemuck::cast_slice(&b_swz);
+                                for &bits in &u16s[r * rows..(r + 1) * rows] {
+                                    got_all.push(bf16::from_bits(bits).to_f32());
+                                }
+                            } else {
+                                let f32s: &[f32] = bytemuck::cast_slice(&b_swz);
+                                got_all.extend_from_slice(&f32s[r * rows..(r + 1) * rows]);
+                            }
+                        }
+                        let cos = cosine_sim(&got_all, &ref_all);
+                        assert!(
+                            cos > 0.995,
+                            "{label} allow_w4a4={allow_w4a4} CPU oracle cosine={cos:.6} <= 0.995 at M={m} N={rows} K={cols} base_mode={base_mode}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Timed pure-GEMM TFLOPS probe (`cudaEvent`) on full Glimmer `ffn_down` `[M=4096, N=6656, K=19968]`
+    //    and fused `ffn_gu` `[M=4096, N=39936, K=6656]` comparing `LUNATIC_NO_L2_SWIZZLE=1` vs swizzled default.
+    let mut ffn_down_tflops = [0.0f64; 2];
+    for &(label, rows, cols) in &[
+        ("ffn_down", 6656usize, 19968usize),
+        ("ffn_gu", 39936usize, 6656usize),
+    ] {
+        let m = 4096usize;
+        let gp = tmp.path().join(format!("bench_{label}_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("bench_{label}_{rows}x{cols}.qsc"));
+        let raw = fast_nvfp4_blocks((rows * cols) / 64, (rows * 173 + cols) as u64 + 0x5446_4C50);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        let x_bf: Vec<u16> = (0..m * cols)
+            .map(|i| {
+                let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+                bf16::from_f32(v).to_bits()
+            })
+            .collect();
+        let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+        d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+
+        let m_pad8 = (m + 7) & !7;
+        let w4a4_x_need = ((m_pad8 * (cols / 2) + 255) & !255) + ((m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255);
+        let d_scratch = DeviceBuffer::alloc(&ctx, w4a4_x_need + 4096)?;
+        let d_out_swz = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+        let d_out_noswz = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+
+        // Populate pre-quantized NVFP4 X once, then benchmark pure W4A4 128x128 GEMM (`x_bf16_ptr = u64::MAX`).
+        lin.launch_prequant_w4a4(
+            &kernels, &stream, d_xbf.ptr(), 0, 0, d_out_swz.ptr(), m, 0, 0.0, 0, true,
+            Some((d_scratch.ptr(), d_scratch.len())),
+        )?;
+        stream.synchronize()?;
+
+        let flops = 2.0 * (m as f64) * (rows as f64) * (cols as f64);
+        let iters = 20usize;
+        for &(ep_mode, ep_tag, out_bytes) in &[(0i32, "BF16", m * rows * 2), (1i32, "FP32", m * rows * 4)] {
+            let mut tflops = [0.0f64; 2];
+            let mut ms_per = [0.0f64; 2];
+            for (idx, &(no_swz, d_out)) in [(true, &d_out_noswz), (false, &d_out_swz)].iter().enumerate() {
+                if no_swz {
+                    unsafe { std::env::set_var("LUNATIC_NO_L2_SWIZZLE", "1") };
+                } else {
+                    unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                }
+                for _ in 0..5 {
+                    lin.launch_prequant_w4a4(
+                        &kernels, &stream, u64::MAX, 0, 0, d_out.ptr(), m, ep_mode, 0.0, 0, true,
+                        Some((d_scratch.ptr(), d_scratch.len())),
+                    )?;
+                }
+                stream.synchronize()?;
+                let ev_start = cuda::runtime::Event::new_timed(&ctx)?;
+                let ev_end = cuda::runtime::Event::new_timed(&ctx)?;
+                ev_start.record(&stream)?;
+                for _ in 0..iters {
+                    lin.launch_prequant_w4a4(
+                        &kernels, &stream, u64::MAX, 0, 0, d_out.ptr(), m, ep_mode, 0.0, 0, true,
+                        Some((d_scratch.ptr(), d_scratch.len())),
+                    )?;
+                }
+                ev_end.record(&stream)?;
+                ev_end.synchronize()?;
+                let avg_ms = (ev_end.elapsed_ms(&ev_start)? as f64) / (iters as f64);
+                ms_per[idx] = avg_ms;
+                tflops[idx] = flops / (avg_ms * 1e-3) / 1e12;
+            }
+            unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+
+            let mut b_swz = vec![0u8; out_bytes];
+            let mut b_noswz = vec![0u8; out_bytes];
+            d_out_swz.read(0, &mut b_swz)?;
+            d_out_noswz.read(0, &mut b_noswz)?;
+            assert_eq!(b_swz, b_noswz, "bench {label} ({ep_tag}) [M={m}, N={rows}, K={cols}] bit-exact mismatch");
+            eprintln!(
+                "[W4A4-128x128-BENCH] {label} ({ep_tag}) [M={m}, N={rows}, K={cols}]: LUNATIC_NO_L2_SWIZZLE=1 {:.3} ms ({:.1} TFLOPS) -> swizzled {:.3} ms ({:.1} TFLOPS, {:.2}x)",
+                ms_per[0],
+                tflops[0],
+                ms_per[1],
+                tflops[1],
+                tflops[1] / tflops[0].max(1e-9),
+            );
+            if label == "ffn_down" && ep_mode == 0 {
+                ffn_down_tflops = tflops;
+            }
+        }
+
+        // Also log pure-GEMM `MXFP8` (`qsc_gemm_mxfp8_w8a8_rep_128x128_sm120`) L2 swizzle speedup on `ffn_down`.
+        if label == "ffn_down" {
+            let mx_fp8_bytes = (m_pad8 * cols + 255) & !255;
+            let mx_ue8_bytes = (m_pad8 * (cols / 16) + 255) & !255;
+            let mx_x_need = mx_fp8_bytes + mx_ue8_bytes;
+            let n_tiles16 = rows / 16;
+            let n_b64 = cols / 64;
+            let mx_w_fp8 = (n_tiles16 * n_b64 * 1024 + 255) & !255;
+            let mx_ws_ue8 = (n_tiles16 * n_b64 * 64 + 255) & !255;
+            let d_mx_buf = DeviceBuffer::alloc(&ctx, mx_x_need + mx_w_fp8 + mx_ws_ue8)?;
+            let x_fp8_ptr = d_mx_buf.ptr();
+            let x_ue8_ptr = x_fp8_ptr + mx_fp8_bytes as u64;
+            let w_fp8_ptr = x_fp8_ptr + mx_x_need as u64;
+            let ws_ue8_ptr = w_fp8_ptr + mx_w_fp8 as u64;
+
+            let mut qa = cuda::params::QscQuantXArgs {
+                x_bf16: d_xbf.ptr(),
+                x_q8: x_fp8_ptr,
+                x_ds: x_ue8_ptr,
+                rows: m as i32,
+                cols: cols as i32,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_quant_x_mxfp8_sm120",
+                    &LaunchConfig::new([m_pad8 as u32, 1, 1], [512, 1, 1], &stream),
+                    &mut qa,
+                )?;
+            }
+            let mut ua = cuda::params::QscLinearArgs {
+                codes: lin.codes.ptr(),
+                params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                x: w_fp8_ptr,
+                x_q8_ds: ws_ue8_ptr,
+                tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                out: 0,
+                m: m as i32,
+                n: rows as i32,
+                k: cols as i32,
+                fmt: lin.fmt,
+                mode: 0,
+                softcap: 0.0,
+                unpadded_n: 0,
+                x_is_q8: 0,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_unpack_w_nvfp4_to_mxfp8_sm120",
+                    &LaunchConfig::new([n_b64 as u32, (n_tiles16 as u32).div_ceil(8), 1], [256, 1, 1], &stream),
+                    &mut ua,
+                )?;
+            }
+            stream.synchronize()?;
+
+            let gm = (m as u32).div_ceil(128);
+            let gn = (rows as u32).div_ceil(128);
+            let mut mx_tf = [0.0f64; 2];
+            let mut mx_ms = [0.0f64; 2];
+            for (idx, &(swz_bit, d_out)) in [(0i32, &d_out_noswz), (0x10000i32, &d_out_swz)].iter().enumerate() {
+                let mut ga = ua;
+                ga.codes = w_fp8_ptr;
+                ga.params = ws_ue8_ptr;
+                ga.x = x_fp8_ptr;
+                ga.x_q8_ds = x_ue8_ptr;
+                ga.out = d_out.ptr();
+                ga.mode = (1 << 8) | swz_bit;
+                for _ in 0..5 {
+                    unsafe {
+                        kernels.launch(
+                            "qsc_gemm_mxfp8_w8a8_rep_128x128_sm120",
+                            &LaunchConfig::new([gm, gn, 1], [256, 1, 1], &stream),
+                            &mut ga,
+                        )?;
+                    }
+                }
+                stream.synchronize()?;
+                let ev_start = cuda::runtime::Event::new_timed(&ctx)?;
+                let ev_end = cuda::runtime::Event::new_timed(&ctx)?;
+                ev_start.record(&stream)?;
+                for _ in 0..iters {
+                    unsafe {
+                        kernels.launch(
+                            "qsc_gemm_mxfp8_w8a8_rep_128x128_sm120",
+                            &LaunchConfig::new([gm, gn, 1], [256, 1, 1], &stream),
+                            &mut ga,
+                        )?;
+                    }
+                }
+                ev_end.record(&stream)?;
+                ev_end.synchronize()?;
+                let avg_ms = (ev_end.elapsed_ms(&ev_start)? as f64) / (iters as f64);
+                mx_ms[idx] = avg_ms;
+                mx_tf[idx] = flops / (avg_ms * 1e-3) / 1e12;
+            }
+            let mut mx_b0 = vec![0u8; m * rows * 2];
+            let mut mx_b1 = vec![0u8; m * rows * 2];
+            d_out_noswz.read(0, &mut mx_b0)?;
+            d_out_swz.read(0, &mut mx_b1)?;
+            assert_eq!(mx_b0, mx_b1, "MXFP8 bench ffn_down BF16 bit-exact mismatch");
+            eprintln!(
+                "[MXFP8-128x128-BENCH] ffn_down (BF16) [M={m}, N={rows}, K={cols}]: LUNATIC_NO_L2_SWIZZLE=1 {:.3} ms ({:.1} TFLOPS) -> swizzled {:.3} ms ({:.1} TFLOPS, {:.2}x)",
+                mx_ms[0],
+                mx_tf[0],
+                mx_ms[1],
+                mx_tf[1],
+                mx_tf[1] / mx_tf[0].max(1e-9),
+            );
+        }
+    }
+    if sm == Sm::Sm121a {
+        assert!(
+            ffn_down_tflops[1] > ffn_down_tflops[0] * 1.10,
+            "expected GB10 L2 Group-M swizzle speedup > 1.10x on ffn_down [4096, 6656, 19968], got {:.1} vs {:.1} TFLOPS",
+            ffn_down_tflops[1],
+            ffn_down_tflops[0],
+        );
+    }
+
+    Ok(())
+}
+
 
