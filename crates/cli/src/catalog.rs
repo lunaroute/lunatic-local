@@ -1119,6 +1119,30 @@ pub const MODELS: &[ModelSpec] = &[
         ],
     },
     ModelSpec {
+        id: "dory2-4b",
+        name: "Dory-2.0-4B",
+        kind: ModelKind::Llm,
+        arch: "dory2",
+        params: "4B looped DeltaProduct / attention hybrid",
+        // KV for 6 attention layers at the 4-loop cap, f16; fixed_gib holds the DeltaProduct states, prefix
+        // anchors, conditioning table and scratch (`info` on the real file: 7.94 GiB total at ctx 1).
+        kv_bytes_per_tok: 61_440.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.24,
+        replicated_weight_frac: 0.15,
+        supports_vision: false,
+        supports_tp: false,
+        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot",
+        quants: &[QuantEntry {
+            name: "BF16",
+            weights_gib: 7.7,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: APPLE_ONLY_HW,
+            notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26.",
+        }],
+    },
+    ModelSpec {
         id: "nemotron-35-super-120b-a12b",
         name: "Nemotron-3.5-Super-120B-A12B",
         kind: ModelKind::Llm,
@@ -1768,6 +1792,21 @@ mod tests {
         assert!(text.contains("Whisper Large v3 Turbo"));
         assert!(text.contains("Whisper Large v3"));
         assert!(!text.contains("Nemotron"));
+    }
+
+    #[test]
+    fn catalog_lists_dory2_bf16_on_apple_silicon_only() {
+        let m = MODELS.iter().find(|m| m.id == "dory2-4b").expect("Dory 2.0 4B in the catalog");
+        assert_eq!(m.arch, "dory2");
+        assert_eq!(m.kind, ModelKind::Llm);
+        assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26."));
+        assert_eq!(m.quants.len(), 1);
+        assert_eq!(m.quants[0].name, "BF16");
+        assert_eq!(m.quants[0].hardware_ids, ["apple-silicon"]);
+        let text = render_catalog(&CatalogFilter { hardware: Some("apple-silicon".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
+        assert!(text.contains("Dory-2.0-4B"), "{text}");
+        let other = render_catalog(&CatalogFilter { hardware: Some("nvidia-ampere".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
+        assert!(!other.contains("Dory-2.0-4B"));
     }
 
     #[test]

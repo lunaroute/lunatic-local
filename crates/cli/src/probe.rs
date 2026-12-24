@@ -271,6 +271,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if model.arch == "nemochonk" && target_id.starts_with("apple") && opts.slots != 1 {
                     continue;
                 }
+                if model.arch == "dory2" && opts.slots != 1 {
+                    continue;
+                }
                 for quant in model.quants {
                     if !quant.hardware_ids.contains(&target_id) {
                         continue;
@@ -1918,6 +1921,26 @@ mod tests {
             .expect("missing NemoChonk on 128 GiB Apple Silicon");
         assert!(nc.status.runnable());
         assert!(nc.quant.recommended);
+    }
+
+    #[test]
+    fn dory2_runs_on_a_64gb_mac_and_not_on_an_8gb_one() {
+        let big = evaluate_fit(&mock_mac(64.0, 48.0), &ProbeOptions { ctx: 8192, show_all: true, ..Default::default() });
+        let d = big
+            .iter()
+            .find(|e| e.model.id == "dory2-4b" && e.quant.name == "BF16")
+            .expect("Dory 2.0 4B BF16 on a 64 GiB Mac");
+        assert!(d.status.runnable(), "{:?}", d.status);
+        assert_eq!(d.model.arch, "dory2");
+        let small = evaluate_fit(&mock_mac(8.0, 5.0), &ProbeOptions { ctx: 8192, show_all: true, ..Default::default() });
+        let d = small
+            .iter()
+            .find(|e| e.model.id == "dory2-4b" && e.quant.name == "BF16")
+            .expect("Dory 2.0 4B BF16 listed with show_all on an 8 GiB Mac");
+        assert!(!d.status.runnable(), "{:?}", d.status);
+        // One slot only.
+        let two = evaluate_fit(&mock_mac(64.0, 48.0), &ProbeOptions { ctx: 8192, slots: 2, show_all: true, ..Default::default() });
+        assert!(two.iter().all(|e| e.model.id != "dory2-4b"));
     }
 
     #[test]

@@ -77,7 +77,7 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | Task | Model families |
 | :--- | :--- |
 | **Native tool calling** | [Qwen 3.5 / 3.6](recipes/qwen35-qwen36/), [Qwen 3.8](recipes/qwen38-flash-next/), [Qwen4 and Swift-Qwen4](recipes/qwen4-35b-a3b/), [Inkling-2-Mini](recipes/inkling-2-mini/), [Mistral 5 Nano](recipes/nemochonk-95b-a7b/) ([multi-GPU TP=2/4 recipe](recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md)) |
-| **Code generation, reasoning, and summaries** | The models above, plus [Nemotron 3 / 3.5](recipes/nemotron-3.5/), [Flint v1.1](recipes/flint-v1.1/), [Muse Glimmer 1.5](recipes/muse-glimmer-1.5/) |
+| **Code generation, reasoning, and summaries** | The models above, plus [Nemotron 3 / 3.5](recipes/nemotron-3.5/), [Flint v1.1](recipes/flint-v1.1/), [Muse Glimmer 1.5](recipes/muse-glimmer-1.5/), [Dory 2.0 4B](recipes/dory2-4b/dory2-4b-apple-silicon.md) (Apple Silicon Metal) |
 | **Vision** | [Vision-capable Qwen and Inkling-2-Mini checkpoints](recipes/vision-mmproj-rtx3090.md) with a matching `mmproj` projector |
 | **Calibrated decisions** | Every general-purpose language model above, or the dedicated **Nemotron-3.5-Decision-8B** encoder |
 | **Text translation** | [Tencent Hy-MT3-1.8B](recipes/hy-mt3-1.8b/) |
@@ -133,6 +133,7 @@ flowchart TB
 | Dense and mixture-of-experts models with gated delta networks and attention | Qwen 3.5–4 |
 | Hybrid Mamba-2 and attention, with dense or routed experts | Nemotron Nano, Lightning, and Super |
 | Looped transformer | Inkling-2-Mini |
+| Looped hybrid of DeltaProduct, attention and MLP layers | Dory 2.0 4B |
 | Sliding-window and global attention | Flint and Muse Glimmer |
 | Sparse attention and mixture of experts | Mistral 5 Nano (NemoChonk) |
 | Vision transformer and projector | Qwen and Inkling vision encoders |
