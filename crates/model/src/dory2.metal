@@ -10,6 +10,15 @@
 //   OP 2 prep       L2-normalise key and query heads in place; exp(g), beta
 //   OP 3 recur      state recurrence over the chunk's tokens, in order
 //   OP 4 gate_norm  o * silu(z), RMSNorm per key-head group, times ssm_norm
+//
+// The rest of the forward pass (OP 5-11 take `D2Push`, not `GdpFrame`):
+//   OP 5 rmsnorm     RMSNorm, optionally the layer's conditioning scale/shift
+//   OP 6 scale_cols  adapter gate
+//   OP 7 add         y += u (adapter output)
+//   OP 8 relu2       MLP activation
+//   OP 9 residual    x += mixer output, optionally times the layer gate
+//   OP 10 seam_entry loop entry: x_loop, entry norm and conditioning, mixing
+//   OP 11 seam_exit  state update and exit gate
 
 #include <metal_stdlib>
 using namespace metal;
@@ -229,6 +238,206 @@ kernel void main0(
         out[base + i] = y * r * norm_w[grp * gsz + i];
     }
 }
+
+#elif OP >= 5 && OP <= 11
+// ============================================================================
+// Row and elementwise ops of the forward pass (OP 5-11), all f32. Every one
+// takes `D2Push` as its push constants. `n` rows of width `d`, token-major.
+// `tab` is the conditioning table: every per-layer and per-loop vector for
+// every loop count, addressed by the float offsets `off0..off3`.
+// Flag bits: D2_COND (apply conditioning / loop k > 0), D2_MIX (loop input
+// mixing), D2_CLAMP (clamp outputs to +-65504, set when the output feeds the
+// shared batched multiply, whose f16 operands overflow above that).
+// Row ops (OP 5, 10) run one threadgroup per row; the rest one thread per
+// element.
+// ============================================================================
+struct D2Push {
+    uint n;
+    uint d;
+    uint row0;
+    uint flags;
+    uint off0;
+    uint off1;
+    uint off2;
+    uint off3;
+    float eps;
+    float prior;
+    uint pad0;
+    uint pad1;
+};
+
+constant uint D2_COND = 1u;
+constant uint D2_MIX = 2u;
+constant uint D2_CLAMP = 4u;
+constant float D2_F16_MAX = 65504.0f;
+
+inline float d2_out(float x, uint flags) {
+    return (flags & D2_CLAMP) ? clamp(x, -D2_F16_MAX, D2_F16_MAX) : x;
+}
+
+// 1 / sqrt(mean(x^2) + eps) over one row, reduced across the threadgroup.
+inline float d2_row_rscale(device const float* x, uint d, float eps, threadgroup float* part, uint lid, uint tpg) {
+    float ss = 0.0f;
+    for (uint i = lid; i < d; i += tpg) ss += x[i] * x[i];
+    part[lid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tpg / 2; s > 0; s >>= 1) {
+        if (lid < s) part[lid] += part[lid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float total = part[0];
+    return 1.0f / sqrt(total / float(d) + eps);
+}
+
+#if OP == 5
+// OP 5 rmsnorm: y[t] = rmsnorm(x[row0 + t]) * w, then if D2_COND
+// y = y * (1 + tab[off0..]) + tab[off1..] (layer scale and shift).
+// bufs: [0] x, [1] w (d), [2] tab, [3] y. Grid: n threadgroups.
+kernel void main0(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* tab [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant D2Push& p [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    threadgroup float part[1024];
+    if (t >= p.n) return;
+    device const float* xr = x + ulong(p.row0 + t) * p.d;
+    device float* yr = y + ulong(t) * p.d;
+    float r = d2_row_rscale(xr, p.d, p.eps, part, lid, tpg);
+    bool cond = (p.flags & D2_COND) != 0;
+    for (uint i = lid; i < p.d; i += tpg) {
+        float v = xr[i] * r * w[i];
+        if (cond) v = v * (1.0f + tab[p.off0 + i]) + tab[p.off1 + i];
+        yr[i] = d2_out(v, p.flags);
+    }
+}
+
+#elif OP == 6
+// OP 6 scale_cols: a[t][i] *= tab[off0 + i] (the adapter gate).
+// bufs: [0] a (n x d), [1] tab.
+kernel void main0(
+    device float* a [[buffer(0)]],
+    device const float* tab [[buffer(1)]],
+    constant D2Push& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n * p.d) return;
+    a[gid] = d2_out(a[gid] * tab[p.off0 + gid % p.d], p.flags);
+}
+
+#elif OP == 7
+// OP 7 add: y += u. bufs: [0] y, [1] u (both n x d).
+kernel void main0(
+    device float* y [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    constant D2Push& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n * p.d) return;
+    y[gid] = d2_out(y[gid] + u[gid], p.flags);
+}
+
+#elif OP == 8
+// OP 8 relu2: h = relu(h)^2. bufs: [0] h (n x d).
+kernel void main0(
+    device float* h [[buffer(0)]],
+    constant D2Push& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n * p.d) return;
+    float r = max(h[gid], 0.0f);
+    h[gid] = d2_out(r * r, p.flags);
+}
+
+#elif OP == 9
+// OP 9 residual: x += mo, times (1 + tab[off0..]) if D2_COND (layer output
+// gate). bufs: [0] x, [1] mo (both n x d), [2] tab.
+kernel void main0(
+    device float* x [[buffer(0)]],
+    device const float* mo [[buffer(1)]],
+    device const float* tab [[buffer(2)]],
+    constant D2Push& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n * p.d) return;
+    float v = mo[gid];
+    if (p.flags & D2_COND) v *= 1.0f + tab[p.off0 + gid % p.d];
+    x[gid] += v;
+}
+
+#elif OP == 10
+// OP 10 seam_entry, loop entry for one token row:
+//   x_loop = s + h_in;  xl = x_loop (clamped if D2_CLAMP; feeds state_update)
+//   cur = x_loop                                             loop 0
+//   cur = rmsnorm(x_loop) * w * (1 + tab[off0..]) + tab[off1..]
+//         (+ h_in * tab[off2..] if D2_MIX)                    loop k > 0 (D2_COND)
+// bufs: [0] s, [1] h_in, [2] w (loop_entry_norm), [3] tab, [4] cur, [5] xl.
+// Grid: n threadgroups.
+kernel void main0(
+    device const float* s [[buffer(0)]],
+    device const float* h_in [[buffer(1)]],
+    device const float* w [[buffer(2)]],
+    device const float* tab [[buffer(3)]],
+    device float* cur [[buffer(4)]],
+    device float* xl [[buffer(5)]],
+    constant D2Push& p [[buffer(6)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    threadgroup float part[1024];
+    if (t >= p.n) return;
+    ulong base = ulong(t) * p.d;
+    for (uint i = lid; i < p.d; i += tpg) {
+        xl[base + i] = s[base + i] + h_in[base + i];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    // Each thread reads back only the elements it wrote, before any clamp.
+    if (p.flags & D2_COND) {
+        float r = d2_row_rscale(xl + base, p.d, p.eps, part, lid, tpg);
+        for (uint i = lid; i < p.d; i += tpg) {
+            float xv = xl[base + i];
+            float v = xv * r * w[i] * (1.0f + tab[p.off0 + i]) + tab[p.off1 + i];
+            if (p.flags & D2_MIX) v += h_in[base + i] * tab[p.off2 + i];
+            cur[base + i] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    } else {
+        for (uint i = lid; i < p.d; i += tpg) cur[base + i] = xl[base + i];
+    }
+    for (uint i = lid; i < p.d; i += tpg) xl[base + i] = d2_out(xl[base + i], p.flags);
+}
+
+#elif OP == 11
+// OP 11 seam_exit, per element of the loop state s:
+//   beta = sigmoid(su + bias) * alpha        (alpha = softplus(state_alpha))
+//   s_new = s + beta * (cur - s)
+//   s += (tab[off0..] + prior) * (s_new - s)  (exit gate; prior 1 at loop 0)
+// bufs: [0] s, [1] cur, [2] su (state_update(x_loop) without bias),
+//       [3] bias, [4] alpha, [5] tab.
+kernel void main0(
+    device float* s [[buffer(0)]],
+    device const float* cur [[buffer(1)]],
+    device const float* su [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const float* alpha [[buffer(4)]],
+    device const float* tab [[buffer(5)]],
+    constant D2Push& p [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n * p.d) return;
+    uint i = gid % p.d;
+    float sv = s[gid];
+    float beta = d2_sigmoid(su[gid] + bias[i]) * alpha[i];
+    float s_new = sv + beta * (cur[gid] - sv);
+    float gate = tab[p.off0 + i] + p.prior;
+    s[gid] = sv + gate * (s_new - sv);
+}
+#endif
 
 #else
 #error "dory2.metal: unknown OP"

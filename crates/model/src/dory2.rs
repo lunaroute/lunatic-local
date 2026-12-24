@@ -300,6 +300,68 @@ impl Dory2Config {
     }
 }
 
+/// Tokens per prefill batch when the server does not set one; the Metal
+/// engine's per-batch scratch is sized for `min(chunk, ctx)` tokens.
+pub const DORY2_DEFAULT_CHUNK: usize = 512;
+
+/// Memory the Metal engine holds for `cfg` at `ctx` tokens with lanes sized
+/// for `max_loops`, with the default prefill chunk. It counts:
+///
+/// - weights: every BF16 matrix and f32 vector the engine uploads, plus the
+///   token embedding, which stays in the mapped file and is read on the host;
+/// - the f32 conditioning table for every loop count up to `max_loops`;
+/// - the f16 KV pool, one cache per attention visit (`per_loop` mode);
+/// - one DeltaProduct state and convolution tail per DeltaProduct visit;
+/// - the per-batch scratch buffers and the logits row.
+///
+/// The conditioning MLP and head weights are read once at load to build the
+/// table and are not held.
+pub fn dory2_memory_bytes(cfg: &Dory2Config, ctx: usize, max_loops: usize) -> u64 {
+    let c = cfg;
+    let (d, v, ff, r) = (c.n_embd, c.n_vocab, c.n_ff, c.adapter_rank);
+    let (qd, kvd) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+    let m = c.gdp_householder;
+    let (kd, hv) = (c.gdp_key_heads * c.gdp_key_dim, c.gdp_val_heads);
+    let vd = hv * c.gdp_val_dim;
+    let gdp_rows = kd + m * kd + m * vd + vd + hv + m * hv;
+
+    // Weights: matrices as BF16 (2 bytes), vectors as f32 (4 bytes).
+    let mut mat = v * d /* output */ + v * d /* embedding */ + d * d /* state_update */;
+    let mut vecs = 4 * d; // output_norm, loop_entry_norm, state_update bias, state_alpha
+    for (p, kind) in c.layers.iter().enumerate() {
+        vecs += d;
+        if p >= c.n_input {
+            mat += 2 * d * r;
+        }
+        match kind {
+            Dory2LayerKind::Mlp => mat += 2 * d * ff,
+            Dory2LayerKind::Attn => mat += 2 * d * qd + 2 * d * kvd,
+            Dory2LayerKind::Gdp => {
+                mat += d * gdp_rows + vd * d;
+                vecs += 2 * hv + c.conv_dim() * c.gdp_conv_kernel + vd;
+            }
+        }
+    }
+    let weights = (mat * 2 + vecs * 4) as u64;
+
+    let layer_cond = 3 * d + r;
+    let loop_cond = 3 * d + if c.input_mixing { d } else { 0 };
+    let cond: usize = (1..=max_loops).map(|k| k * (c.n_recurrent * layer_cond + loop_cond) + c.n_output * layer_cond).sum();
+
+    let kv = (c.attn_caches(max_loops) * ctx * 2 * kvd * 2) as u64;
+    let state_elems = hv * c.gdp_val_dim * c.gdp_key_dim + c.gdp_conv_kernel.saturating_sub(1) * c.conv_dim();
+    let states = (c.gdp_instances(max_loops) * state_elems * 4) as u64;
+
+    let n = DORY2_DEFAULT_CHUNK.min(ctx).max(1);
+    let scratch_f32 = n * (8 * d + r + ff + qd + 2 * kvd + gdp_rows + c.conv_dim() + hv + m * hv + 2 * vd)
+        + qd /* decode attention output */
+        + 8 * (qd + 2 * c.n_head) /* split-K partials */
+        + d + v /* head input and logits */;
+    let scratch = (scratch_f32 * 4 + n * qd * 2 /* f16 prefill attention output */ + 64) as u64;
+
+    weights + (cond * 4) as u64 + kv + states + scratch
+}
+
 // ---------------------------------------------------------------------------
 // CPU reference forward
 // ---------------------------------------------------------------------------
@@ -467,7 +529,7 @@ fn tensor_info<'a>(g: &'a Gguf, name: &str, dims: &[usize]) -> Result<&'a gguf::
 
 /// A whole tensor widened to f32 (for vectors and the small conditioning
 /// matrices).
-fn tensor_f32(g: &Gguf, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
+pub(crate) fn tensor_f32(g: &Gguf, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
     let t = tensor_info(g, name, dims)?;
     let ty = WType::of(t)?;
     let bytes = g.tensor_bytes(name)?;
@@ -719,7 +781,7 @@ pub struct GdpWeightsF32 {
 }
 
 /// DeltaProduct tensor shapes for one layer: `(name suffix, dims)`.
-fn gdp_dims(cfg: &Dory2Config) -> [(&'static str, Vec<usize>); 11] {
+pub(crate) fn gdp_dims(cfg: &Dory2Config) -> [(&'static str, Vec<usize>); 11] {
     let (d, m) = (cfg.n_embd, cfg.gdp_householder);
     let kd = cfg.gdp_key_heads * cfg.gdp_key_dim;
     let vd = cfg.gdp_val_heads * cfg.gdp_val_dim;

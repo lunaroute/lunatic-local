@@ -1,25 +1,34 @@
 //! Metal engine for NVIDIA Dory 2.0 (see `dory2.rs` for the config and the
-//! CPU reference). This file so far holds the engine-private DeltaProduct
-//! kernels from `dory2.metal` and the per-visit recurrent state buffers.
+//! CPU reference it mirrors step for step).
 //!
-//! The DeltaProduct ops start from the six projected vectors (computed by the
-//! shared multiply kernels) and produce the vector that feeds the output
-//! projection:
+//! [`Dory2Gpu`] runs the forward pass at 1-4 loops in `per_loop` cache mode:
+//! the shared BF16 matrix-vector op for one-token batches (exact f32), the
+//! shared batched multiply for longer ones (f16 operands), the shared KV write
+//! and attention kernels, and the engine-private kernels of `dory2.metal`.
+//!
+//! The DeltaProduct ops start from the six projected vectors and produce the
+//! vector that feeds the output projection:
 //!
 //! - OP 1 `conv`: causal depthwise convolution with SiLU, updating the tail.
 //! - OP 2 `prep`: L2-normalise key and query heads in place; `exp(g)`, `β`.
 //! - OP 3 `recur`: the state recurrence, every token of the chunk in order.
 //! - OP 4 `gate_norm`: `o ⊙ silu(z)`, grouped RMSNorm, times `ssm_norm`.
 //!
-//! All buffers are f32 and token-major. Every dimension travels in
-//! [`GdpFrame`], passed as the push constants of each dispatch.
+//! Their dimensions travel in [`GdpFrame`]; OP 5-11 (norms, conditioning,
+//! activation, residual, loop seam) take [`D2Push`]. Both are push
+//! constants, so a recorded command would replay its recorded token count:
+//! batches are encoded afresh each time.
 
-// The kernels have no caller outside the tests until the engine is added;
-// remove this when it is.
-#![cfg_attr(not(test), allow(dead_code))]
-
-use crate::dory2::{Dory2Config, L2_EPS};
-use anyhow::{ensure, Result};
+use crate::dory2::{
+    gdp_dims, tensor_f32, Dory2CondTables, Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2Visit, DORY2_DEFAULT_CHUNK,
+    L2_EPS,
+};
+use anyhow::{bail, ensure, Context, Result};
+use gguf::Gguf;
+use kernels::nemotron_h::{nh_op_push, pipe_nh_attn, pipe_nh_op, PcNhAttn, NH_OP_KV_WRITE};
+use kernels::qwen4::{pipe_q4_mm_acc, pipe_q4_op, q4_op_push, PcQ4Mm, Q4_MM_BF16, Q4_OP_GEMV_BF16};
+use quant::Canonical;
+use sidecar::Sidecar;
 use vk::{Buf, Gpu, Item, Pipe};
 
 const MSL: &str = include_str!("dory2.metal");
@@ -189,6 +198,19 @@ impl GdpStateBufs {
         Ok(Self { state: alloc_zeroed(state_len)?, conv_tail: alloc_zeroed(tail_len)? })
     }
 
+    /// The device fills that zero this state, for a command list.
+    fn zero_items(&self) -> [Item<'_>; 2] {
+        [
+            Item::Fill(&self.state, 0, self.state.size, 0, true),
+            Item::Fill(&self.conv_tail, 0, self.conv_tail.size, 0, true),
+        ]
+    }
+}
+
+// Snapshots are for prefix anchors, which the engine does not take yet; only
+// the kernel tests call these so far.
+#[cfg_attr(not(test), allow(dead_code))]
+impl GdpStateBufs {
     /// The device copies that make `dst` equal to `self`, for a command list.
     pub(crate) fn copy_items<'a>(&'a self, dst: &'a GdpStateBufs) -> [Item<'a>; 2] {
         [
@@ -215,6 +237,899 @@ impl GdpStateBufs {
     /// Overwrite this state with `src`.
     pub(crate) fn restore_from(&self, gpu: &Gpu, src: &GdpStateBufs) -> Result<()> {
         src.snapshot_into(gpu, self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------
+
+/// Threads per threadgroup for OP 5-11.
+const D2_LOCAL: u32 = 256;
+const D2_COND: u32 = 1;
+const D2_MIX: u32 = 2;
+const D2_CLAMP: u32 = 4;
+/// The shared batched multiply's tile (Nemotron-H's prefill tile on Apple GPUs).
+const MM_TILE: u32 = 64;
+/// Key splits of the shared decode attention.
+const ATTN_SPLIT_K: u32 = 8;
+/// Query rows per threadgroup of the shared prefill attention on Metal.
+const ATTN_PF_ROWS: u32 = 32;
+const LAST_LOOP_UNSUPPORTED: &str = "last_loop cache mode is not supported yet";
+
+/// Push constants of OP 5-11. Matches `struct D2Push` in `dory2.metal`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct D2Push {
+    n: u32,
+    d: u32,
+    row0: u32,
+    flags: u32,
+    off0: u32,
+    off1: u32,
+    off2: u32,
+    off3: u32,
+    eps: f32,
+    prior: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+impl D2Push {
+    fn new(n: usize, d: usize, flags: u32) -> Self {
+        Self { n: n as u32, d: d as u32, flags, ..bytemuck::Zeroable::zeroed() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum D2Op {
+    RmsNorm = 5,
+    ScaleCols = 6,
+    Add = 7,
+    Relu2 = 8,
+    Residual = 9,
+    SeamEntry = 10,
+    SeamExit = 11,
+}
+
+fn d2_pipe(gpu: &Gpu, op: D2Op, bufs: &[&Buf]) -> Result<Pipe> {
+    let src = format!("#define OP {}\n{MSL}", op as u32);
+    gpu.native_pipe(&src, bufs, std::mem::size_of::<D2Push>() as u32, D2_LOCAL)
+        .with_context(|| format!("dory2.metal OP {op:?}"))
+}
+
+/// Engine options. `chunk` is the most tokens per prefill batch; lane
+/// buffers are sized for `max_loops` loops at `ctx` tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dory2Opts {
+    pub ctx: usize,
+    pub loops: usize,
+    pub max_loops: usize,
+    pub kv_mode: Dory2KvMode,
+    pub chunk: usize,
+}
+
+impl Dory2Opts {
+    /// Reads `LUNATIC_DORY_LOOPS` (default 2), `LUNATIC_DORY_MAX_LOOPS`
+    /// (default 4, at most the file's `dory2.num_loops`) and
+    /// `LUNATIC_DORY_KV_MODE` (`per_loop`, the default; `last_loop` is not
+    /// supported yet) through `lookup`, and validates them.
+    pub fn from_lookup(ctx: usize, file_max_loops: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        ensure!(ctx >= 1, "context length must be at least 1");
+        ensure!(file_max_loops >= 1, "the model allows no loops (dory2.num_loops is 0)");
+        let num = |key: &str, default: usize| -> Result<usize> {
+            match lookup(key) {
+                None => Ok(default),
+                Some(v) => v.trim().parse::<usize>().with_context(|| format!("{key}={v:?} is not a whole number")),
+            }
+        };
+        let max_loops = num("LUNATIC_DORY_MAX_LOOPS", 4.min(file_max_loops))?;
+        ensure!(
+            (1..=file_max_loops).contains(&max_loops),
+            "LUNATIC_DORY_MAX_LOOPS={max_loops} is outside 1..={file_max_loops} (the model's dory2.num_loops)"
+        );
+        let loops = num("LUNATIC_DORY_LOOPS", 2.min(max_loops))?;
+        ensure!(
+            (1..=max_loops).contains(&loops),
+            "LUNATIC_DORY_LOOPS={loops} is outside 1..={max_loops} (LUNATIC_DORY_MAX_LOOPS)"
+        );
+        let mode = lookup("LUNATIC_DORY_KV_MODE");
+        let kv_mode = match mode.as_deref().map(str::trim) {
+            None | Some("per_loop") => Dory2KvMode::PerLoop,
+            Some("last_loop") => bail!("LUNATIC_DORY_KV_MODE=last_loop: {LAST_LOOP_UNSUPPORTED}"),
+            Some(other) => bail!("LUNATIC_DORY_KV_MODE={other:?} is not per_loop or last_loop"),
+        };
+        Ok(Self { ctx, loops, max_loops, kv_mode, chunk: DORY2_DEFAULT_CHUNK.min(ctx) })
+    }
+}
+
+fn alloc_f32(gpu: &Gpu, len: usize) -> Result<Buf> {
+    gpu.alloc((len.max(4) * 4) as u64)
+}
+
+fn upload_f32(gpu: &Gpu, v: &[f32]) -> Result<Buf> {
+    let b = alloc_f32(gpu, v.len())?;
+    if !v.is_empty() {
+        gpu.write_buf(&b, bytemuck::cast_slice(v))?;
+    }
+    Ok(b)
+}
+
+/// As ggml's CPU softplus (and `dory2.rs`).
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+/// A BF16 weight matrix `rows × k` from the sidecar.
+struct MatW {
+    codes: Buf,
+    rows: u32,
+    k: u32,
+}
+
+impl MatW {
+    fn upload(gpu: &Gpu, sc: &Sidecar, name: &str, k: usize, rows: usize) -> Result<Self> {
+        let e = sc.tensor(name).with_context(|| format!("missing sidecar tensor {name}"))?;
+        ensure!(
+            e.canonical == Canonical::Bf16,
+            "tensor {name} is {:?} in the sidecar; the Dory 2 engine runs BF16 weights as stored",
+            e.canonical
+        );
+        ensure!(
+            e.dims == [k as u64, rows as u64],
+            "tensor {name} has dims {:?}, expected [{k}, {rows}]",
+            e.dims
+        );
+        let codes = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
+        sc.advise_dontneed(e);
+        Ok(Self { codes, rows: rows as u32, k: k as u32 })
+    }
+}
+
+/// One multiply, bound to its input and output buffers both ways: the
+/// shared matrix-vector op for one-token batches and the shared batched
+/// multiply (f32 output) for longer ones.
+struct Proj {
+    w: MatW,
+    gemv: Pipe,
+    gemv_push: Vec<u8>,
+    gemv_gx: u32,
+    mm: Pipe,
+}
+
+impl Proj {
+    /// `x_dec` / `x_pf` are the decode and prefill inputs (f32, or f16 for
+    /// the prefill input when `pf_f16`); `y` is the f32 output.
+    fn new(gpu: &Gpu, w: MatW, x_dec: &Buf, x_pf: &Buf, pf_f16: bool, y: &Buf, dummy: &Buf) -> Result<Self> {
+        let one_row = w.rows <= 256 && w.k >= 1024;
+        let gemv = pipe_q4_op(gpu, Q4_OP_GEMV_BF16, 1, &w.codes, x_dec, y, dummy, dummy, dummy)?;
+        let gemv_push = q4_op_push(Q4_OP_GEMV_BF16, w.rows, w.k, one_row as u32, 0, 0, 0.0, 0.0);
+        let gemv_gx = if one_row { w.rows } else { w.rows.div_ceil(8) };
+        let mm = pipe_q4_mm_acc(gpu, Q4_MM_BF16, pf_f16, 0, MM_TILE, MM_TILE, false, &w.codes, dummy, x_pf, y, dummy, dummy)?;
+        Ok(Self { w, gemv, gemv_push, gemv_gx, mm })
+    }
+
+    fn simple(gpu: &Gpu, w: MatW, x: &Buf, y: &Buf, dummy: &Buf) -> Result<Self> {
+        Self::new(gpu, w, x, x, false, y, dummy)
+    }
+}
+
+/// Per-batch scratch, sized for `cap` tokens. Token-major.
+struct Scratch {
+    /// The residual stream every layer visit updates in place.
+    x: Buf,
+    h_in: Buf,
+    /// Loop state `s`.
+    s: Buf,
+    /// Normalised (and conditioned) layer input.
+    y: Buf,
+    /// Adapter up-projection output.
+    u: Buf,
+    /// Mixer output.
+    mo: Buf,
+    /// `x_loop`, the state-update input (clamped in prefill).
+    xl: Buf,
+    su: Buf,
+    ad: Buf,
+    hbuf: Buf,
+    q: Buf,
+    k: Buf,
+    v: Buf,
+    /// Prefill attention output, f16.
+    att16: Buf,
+    /// Decode attention output, f32.
+    att32: Buf,
+    part_o: Buf,
+    part_ml: Buf,
+    segs: Buf,
+    frame: Buf,
+    gq: Buf,
+    gk: Buf,
+    gv: Buf,
+    gz: Buf,
+    ga: Buf,
+    gb: Buf,
+    conv: Buf,
+    decay: Buf,
+    beta: Buf,
+    o: Buf,
+    pre: Buf,
+    hn: Buf,
+    logits: Buf,
+}
+
+impl Scratch {
+    fn new(gpu: &Gpu, c: &Dory2Config, cap: usize) -> Result<Self> {
+        let (d, m) = (c.n_embd, c.gdp_householder);
+        let (qd, kvd) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+        let (kd, hv) = (c.gdp_key_heads * c.gdp_key_dim, c.gdp_val_heads);
+        let vd = hv * c.gdp_val_dim;
+        let f = |len: usize| alloc_f32(gpu, cap * len);
+        Ok(Self {
+            x: f(d)?,
+            h_in: f(d)?,
+            s: f(d)?,
+            y: f(d)?,
+            u: f(d)?,
+            mo: f(d)?,
+            xl: f(d)?,
+            su: f(d)?,
+            ad: f(c.adapter_rank)?,
+            hbuf: f(c.n_ff)?,
+            q: f(qd)?,
+            k: f(kvd)?,
+            v: f(kvd)?,
+            att16: gpu.alloc((cap * qd * 2).max(16) as u64)?,
+            att32: alloc_f32(gpu, qd)?,
+            part_o: alloc_f32(gpu, ATTN_SPLIT_K as usize * qd)?,
+            part_ml: alloc_f32(gpu, ATTN_SPLIT_K as usize * c.n_head * 2)?,
+            segs: alloc_f32(gpu, 8)?,
+            frame: alloc_f32(gpu, 4)?,
+            gq: f(kd)?,
+            gk: f(m * kd)?,
+            gv: f(m * vd)?,
+            gz: f(vd)?,
+            ga: f(hv)?,
+            gb: f(m * hv)?,
+            conv: f(c.conv_dim())?,
+            decay: f(hv)?,
+            beta: f(m * hv)?,
+            o: f(vd)?,
+            pre: f(vd)?,
+            hn: alloc_f32(gpu, d)?,
+            logits: alloc_f32(gpu, c.n_vocab)?,
+        })
+    }
+}
+
+/// Offsets (in floats) of one layer visit's conditioning in the table.
+#[derive(Debug, Clone, Copy)]
+struct LayerOff {
+    gamma: u32,
+    beta: u32,
+    gate: u32,
+    adapter_gate: u32,
+}
+
+struct LoopOff {
+    entry_gamma: u32,
+    entry_beta: u32,
+    input_mix: u32,
+    exit_gate: u32,
+    /// One per recurrent-block layer.
+    layers: Vec<LayerOff>,
+}
+
+struct CondOffK {
+    loops: Vec<LoopOff>,
+    /// One per output-block layer.
+    output: Vec<LayerOff>,
+}
+
+struct GdpG {
+    proj: [Proj; 6],
+    out: Proj,
+    conv_w: Buf,
+    _ssm_a: Buf,
+    _dt_bias: Buf,
+    _norm: Buf,
+    prep: Dory2Op,
+    gate_norm: Dory2Op,
+}
+
+enum MixerG {
+    Mlp { up: Proj, down: Proj },
+    Attn { q: Proj, k: Proj, v: Proj, o: Proj },
+    Gdp(Box<GdpG>),
+}
+
+struct LayerG {
+    _norm: Buf,
+    /// OP 5 over `x` into `y` with this layer's norm weight.
+    p_norm: Pipe,
+    /// `(down, up)` for conditioned layers.
+    adapter: Option<(Proj, Proj)>,
+    mixer: MixerG,
+}
+
+/// The ops of one DeltaProduct visit, bound to its own state.
+struct VisitGdp {
+    conv: Dory2Op,
+    recur: Dory2Op,
+}
+
+enum Cmd<'a> {
+    D(&'a Pipe, Vec<u8>, u32, u32, u32),
+    Gdp(&'a Dory2Op),
+    Copy(&'a Buf, &'a Buf, u64),
+}
+
+/// NVIDIA Dory 2.0 on Metal: one lane of KV caches and DeltaProduct states
+/// for the current loop count, sized at load for `max_loops`.
+pub struct Dory2Gpu {
+    cfg: Dory2Config,
+    opts: Dory2Opts,
+    /// Tokens per batch the scratch holds.
+    cap: usize,
+    loops: usize,
+    n_tokens: usize,
+    schedule: Vec<Dory2Visit>,
+    emb_map: std::sync::Arc<memmap2::Mmap>,
+    emb_off: usize,
+    emb_bf16: bool,
+    sc: Scratch,
+    _dummy: Buf,
+    _tab: Buf,
+    cond: Vec<CondOffK>,
+    kv_pool: Buf,
+    gdp_states: Vec<GdpStateBufs>,
+    visit_gdp: Vec<Option<VisitGdp>>,
+    kernels: Dory2Kernels,
+    layers: Vec<LayerG>,
+    state_update: Proj,
+    _vecs: Vec<Buf>,
+    head: Proj,
+    p_scale: Pipe,
+    p_add: Pipe,
+    p_relu2: Pipe,
+    p_resid: Pipe,
+    p_entry: Pipe,
+    p_exit: Pipe,
+    p_head_norm: Pipe,
+    p_kvw: Pipe,
+    p_attn_pf: Pipe,
+    p_attn_d0: Pipe,
+    p_attn_d1: Pipe,
+}
+
+/// The conditioning table: every vector for every loop count up to
+/// `max_loops`, and where each one starts.
+fn build_cond_table(cfg: &Dory2Config, tables: &Dory2CondTables, max_loops: usize) -> (Vec<f32>, Vec<CondOffK>) {
+    let mut tab: Vec<f32> = Vec::new();
+    let mut put = |v: &[f32]| -> u32 {
+        let o = tab.len() as u32;
+        tab.extend_from_slice(v);
+        o
+    };
+    let mut out = Vec::with_capacity(max_loops);
+    for k in 1..=max_loops {
+        let ck = tables.for_loops(k);
+        let mut layer = |l: &crate::dory2::Dory2LayerCond| LayerOff {
+            gamma: put(&l.gamma),
+            beta: put(&l.beta),
+            gate: put(&l.gate),
+            adapter_gate: put(&l.adapter_gate),
+        };
+        let mut loops = Vec::with_capacity(k);
+        for lc in &ck.loops {
+            let layers: Vec<LayerOff> = lc.layers.iter().map(&mut layer).collect();
+            loops.push(LoopOff { entry_gamma: 0, entry_beta: 0, input_mix: 0, exit_gate: 0, layers });
+        }
+        let output: Vec<LayerOff> = ck.output.iter().map(&mut layer).collect();
+        for (lo, lc) in loops.iter_mut().zip(&ck.loops) {
+            lo.entry_gamma = put(&lc.entry_gamma);
+            lo.entry_beta = put(&lc.entry_beta);
+            lo.input_mix = if cfg.input_mixing { put(&lc.input_mix) } else { 0 };
+            lo.exit_gate = put(&lc.exit_gate);
+        }
+        out.push(CondOffK { loops, output });
+    }
+    (tab, out)
+}
+
+impl Dory2Gpu {
+    pub fn new(gpu: &Gpu, g: &Gguf, qsc: &Sidecar, opts: Dory2Opts) -> Result<Self> {
+        if opts.kv_mode == Dory2KvMode::LastLoop {
+            bail!(LAST_LOOP_UNSUPPORTED);
+        }
+        let cfg = Dory2Config::from_gguf(g)?;
+        ensure!(
+            (1..=cfg.max_loops).contains(&opts.max_loops),
+            "max_loops {} is outside 1..={} (the model's dory2.num_loops)",
+            opts.max_loops,
+            cfg.max_loops
+        );
+        ensure!(
+            (1..=opts.max_loops).contains(&opts.loops),
+            "loop count {} is outside 1..={} (max_loops)",
+            opts.loops,
+            opts.max_loops
+        );
+        ensure!(opts.ctx >= 1 && opts.chunk >= 1, "ctx and chunk must be at least 1");
+        ensure!(
+            gpu.coopmat.supported,
+            "the Dory 2 engine needs simdgroup-matrix support for its prefill multiply (Apple7 or later, LUNATIC_WMMA not 0)"
+        );
+        let c = &cfg;
+        let (d, r) = (c.n_embd, c.adapter_rank);
+        let (qd, kvd) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+        let cap = opts.chunk.min(opts.ctx);
+
+        // Token embedding: read on the host from the mapped GGUF.
+        let emb = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("missing tensor token_embd.weight")?;
+        let emb_bf16 = match emb.ty {
+            Some(gguf::GgufType::Bf16) => true,
+            Some(gguf::GgufType::F32) => false,
+            other => bail!("token_embd.weight has type {other:?}; the Dory 2 engine reads BF16 or F32"),
+        };
+        let (shard, emb_off, emb_bytes) = g.tensor_file_location("token_embd.weight")?;
+        ensure!(shard == 0, "token_embd.weight is in shard {shard}; the Dory 2 engine reads single-file GGUFs");
+        let esz = if emb_bf16 { 2 } else { 4 };
+        ensure!(
+            emb_bytes as usize == c.n_vocab * d * esz,
+            "token_embd.weight has {emb_bytes} bytes, expected {}",
+            c.n_vocab * d * esz
+        );
+        let (emb_map, _) = g.primary_mapping();
+
+        let dummy = gpu.alloc(16)?;
+        let sc = Scratch::new(gpu, c, cap)?;
+        let kernels = Dory2Kernels::new(gpu)?;
+
+        let tables = Dory2CondTables::build(g, c)?;
+        let (tab_v, cond) = build_cond_table(c, &tables, opts.max_loops);
+        let tab = upload_f32(gpu, &tab_v)?;
+
+        let kv_bytes = (c.attn_caches(opts.max_loops) * opts.ctx * 2 * kvd * 2).max(16);
+        let kv_pool = gpu.alloc(kv_bytes as u64)?;
+        let mut gdp_states = Vec::with_capacity(c.gdp_instances(opts.max_loops));
+        for _ in 0..c.gdp_instances(opts.max_loops) {
+            gdp_states.push(GdpStateBufs::new(gpu, c)?);
+        }
+
+        let mat = |name: &str, k: usize, rows: usize| MatW::upload(gpu, qsc, name, k, rows);
+        let vec_f32 = |name: &str, len: usize| -> Result<Buf> { upload_f32(gpu, &tensor_f32(g, name, &[len])?) };
+        let mut layers = Vec::with_capacity(c.layers.len());
+        for (p, &kind) in c.layers.iter().enumerate() {
+            let pfx = |s: &str| format!("blk.{p}.{s}");
+            let norm = vec_f32(&pfx("attn_norm.weight"), d)?;
+            let p_norm = d2_pipe(gpu, D2Op::RmsNorm, &[&sc.x, &norm, &tab, &sc.y])?;
+            let adapter = if p >= c.n_input {
+                Some((
+                    Proj::simple(gpu, mat(&pfx("loop_adapter_down.weight"), d, r)?, &sc.y, &sc.ad, &dummy)?,
+                    Proj::simple(gpu, mat(&pfx("loop_adapter_up.weight"), r, d)?, &sc.ad, &sc.u, &dummy)?,
+                ))
+            } else {
+                None
+            };
+            let mixer = match kind {
+                Dory2LayerKind::Mlp => MixerG::Mlp {
+                    up: Proj::simple(gpu, mat(&pfx("ffn_up.weight"), d, c.n_ff)?, &sc.y, &sc.hbuf, &dummy)?,
+                    down: Proj::simple(gpu, mat(&pfx("ffn_down.weight"), c.n_ff, d)?, &sc.hbuf, &sc.mo, &dummy)?,
+                },
+                Dory2LayerKind::Attn => MixerG::Attn {
+                    q: Proj::simple(gpu, mat(&pfx("attn_q.weight"), d, qd)?, &sc.y, &sc.q, &dummy)?,
+                    k: Proj::simple(gpu, mat(&pfx("attn_k.weight"), d, kvd)?, &sc.y, &sc.k, &dummy)?,
+                    v: Proj::simple(gpu, mat(&pfx("attn_v.weight"), d, kvd)?, &sc.y, &sc.v, &dummy)?,
+                    // Prefill attention writes f16; its multiply reads f16 operands.
+                    o: Proj::new(gpu, mat(&pfx("attn_output.weight"), qd, d)?, &sc.att32, &sc.att16, true, &sc.mo, &dummy)?,
+                },
+                Dory2LayerKind::Gdp => {
+                    let dims = gdp_dims(c);
+                    let m = |i: usize, out: &Buf, inp: &Buf| -> Result<Proj> {
+                        let (sfx, dm) = &dims[i];
+                        Proj::simple(gpu, mat(&pfx(sfx), dm[0], dm[1])?, inp, out, &dummy)
+                    };
+                    let v = |i: usize| -> Result<Buf> {
+                        let (sfx, dm) = &dims[i];
+                        upload_f32(gpu, &tensor_f32(g, &pfx(sfx), dm)?)
+                    };
+                    let proj = [
+                        m(0, &sc.gq, &sc.y)?,
+                        m(1, &sc.gk, &sc.y)?,
+                        m(2, &sc.gv, &sc.y)?,
+                        m(3, &sc.gz, &sc.y)?,
+                        m(4, &sc.ga, &sc.y)?,
+                        m(5, &sc.gb, &sc.y)?,
+                    ];
+                    let (ssm_a, dt_bias, conv_w, gnorm) = (v(6)?, v(7)?, v(8)?, v(9)?);
+                    let out = m(10, &sc.mo, &sc.pre)?;
+                    let prep = kernels.prep(gpu, &sc.conv, &sc.ga, &sc.gb, &ssm_a, &dt_bias, &sc.decay, &sc.beta)?;
+                    let gate_norm = kernels.gate_norm(gpu, &sc.o, &sc.gz, &gnorm, &sc.pre)?;
+                    MixerG::Gdp(Box::new(GdpG {
+                        proj,
+                        out,
+                        conv_w,
+                        _ssm_a: ssm_a,
+                        _dt_bias: dt_bias,
+                        _norm: gnorm,
+                        prep,
+                        gate_norm,
+                    }))
+                }
+            };
+            layers.push(LayerG { _norm: norm, p_norm, adapter, mixer });
+        }
+
+        let output_norm = vec_f32("output_norm.weight", d)?;
+        let entry_norm = vec_f32("loop_entry_norm.weight", d)?;
+        let su_bias = vec_f32("state_update.bias", d)?;
+        let alpha: Vec<f32> = tensor_f32(g, "state_alpha.weight", &[d])?.into_iter().map(softplus).collect();
+        let alpha = upload_f32(gpu, &alpha)?;
+        let state_update = Proj::simple(gpu, mat("state_update.weight", d, d)?, &sc.xl, &sc.su, &dummy)?;
+        let head = Proj::simple(gpu, mat("output.weight", d, c.n_vocab)?, &sc.hn, &sc.logits, &dummy)?;
+
+        let p_scale = d2_pipe(gpu, D2Op::ScaleCols, &[&sc.ad, &tab])?;
+        let p_add = d2_pipe(gpu, D2Op::Add, &[&sc.y, &sc.u])?;
+        let p_relu2 = d2_pipe(gpu, D2Op::Relu2, &[&sc.hbuf])?;
+        let p_resid = d2_pipe(gpu, D2Op::Residual, &[&sc.x, &sc.mo, &tab])?;
+        let p_entry = d2_pipe(gpu, D2Op::SeamEntry, &[&sc.s, &sc.h_in, &entry_norm, &tab, &sc.x, &sc.xl])?;
+        let p_exit = d2_pipe(gpu, D2Op::SeamExit, &[&sc.s, &sc.x, &sc.su, &su_bias, &alpha, &tab])?;
+        let p_head_norm = d2_pipe(gpu, D2Op::RmsNorm, &[&sc.x, &output_norm, &tab, &sc.hn])?;
+        let p_kvw = pipe_nh_op(gpu, NH_OP_KV_WRITE, [&sc.k, &sc.v, &kv_pool, &sc.frame, &dummy, &dummy, &dummy, &dummy])?;
+        let hd = c.head_dim as u32;
+        let p_attn_pf = pipe_nh_attn(gpu, hd, 2, [&sc.q, &kv_pool, &sc.att16, &sc.segs, &dummy])?;
+        let p_attn_d0 = pipe_nh_attn(gpu, hd, 0, [&sc.q, &kv_pool, &sc.part_o, &sc.part_ml, &sc.frame])?;
+        let p_attn_d1 = pipe_nh_attn(gpu, hd, 1, [&sc.part_o, &sc.part_ml, &sc.att32, &dummy, &dummy])?;
+
+        let mut e = Self {
+            schedule: Vec::new(),
+            cfg,
+            opts,
+            cap,
+            loops: opts.loops,
+            n_tokens: 0,
+            emb_map,
+            emb_off: emb_off as usize,
+            emb_bf16,
+            sc,
+            _dummy: dummy,
+            _tab: tab,
+            cond,
+            kv_pool,
+            gdp_states,
+            visit_gdp: Vec::new(),
+            kernels,
+            layers,
+            state_update,
+            _vecs: vec![output_norm, entry_norm, su_bias, alpha],
+            head,
+            p_scale,
+            p_add,
+            p_relu2,
+            p_resid,
+            p_entry,
+            p_exit,
+            p_head_norm,
+            p_kvw,
+            p_attn_pf,
+            p_attn_d0,
+            p_attn_d1,
+        };
+        e.bind_schedule(gpu)?;
+        e.reset_state(gpu)?;
+        Ok(e)
+    }
+
+    /// Visit order for the current loop count, and each DeltaProduct visit's
+    /// ops bound to its own state (a slot's layer depends on the loop count).
+    fn bind_schedule(&mut self, gpu: &Gpu) -> Result<()> {
+        self.schedule = self.cfg.schedule(self.loops);
+        let mut visit_gdp: Vec<Option<VisitGdp>> = (0..self.gdp_states.len()).map(|_| None).collect();
+        for v in &self.schedule {
+            if let MixerG::Gdp(w) = &self.layers[v.layer].mixer {
+                let st = &self.gdp_states[v.slot];
+                let sc = &self.sc;
+                visit_gdp[v.slot] = Some(VisitGdp {
+                    conv: self.kernels.conv(gpu, &sc.gv, &sc.gk, &sc.gq, &w.conv_w, &st.conv_tail, &sc.conv)?,
+                    recur: self.kernels.recur(gpu, &sc.conv, &sc.decay, &sc.beta, &st.state, &sc.o)?,
+                });
+            }
+        }
+        self.visit_gdp = visit_gdp;
+        Ok(())
+    }
+
+    pub fn loops(&self) -> usize {
+        self.loops
+    }
+
+    /// The loop count the engine was opened with.
+    pub fn default_loops(&self) -> usize {
+        self.opts.loops
+    }
+
+    pub fn max_loops(&self) -> usize {
+        self.opts.max_loops
+    }
+
+    pub fn n_tokens(&self) -> usize {
+        self.n_tokens
+    }
+
+    /// Switch loop count. A change resets the lane; the same value is a no-op.
+    pub fn set_loops(&mut self, gpu: &Gpu, loops: usize) -> Result<()> {
+        ensure!(
+            (1..=self.opts.max_loops).contains(&loops),
+            "loop count {loops} is outside 1..={} (max_loops)",
+            self.opts.max_loops
+        );
+        if loops == self.loops {
+            return Ok(());
+        }
+        self.loops = loops;
+        self.bind_schedule(gpu)?;
+        self.reset_state(gpu)
+    }
+
+    /// Clear every KV cache and DeltaProduct state of the lane.
+    pub fn reset_state(&mut self, gpu: &Gpu) -> Result<()> {
+        let mut items = vec![Item::Fill(&self.kv_pool, 0, self.kv_pool.size, 0, true)];
+        for st in &self.gdp_states {
+            items.extend(st.zero_items());
+        }
+        gpu.run_items(&items, 1)?;
+        self.n_tokens = 0;
+        Ok(())
+    }
+
+    /// Feed `ids` after the tokens already seen, in batches of at most
+    /// `chunk`; returns the last token's logits.
+    pub fn prefill(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<Vec<f32>> {
+        self.prefill_partitioned(gpu, ids, &[])
+    }
+
+    /// As `prefill`, with batches cut at `bounds` (strictly increasing, each
+    /// inside `1..ids.len()`); a batch longer than `chunk` is cut further.
+    /// A one-token batch takes the exact decode path.
+    pub fn prefill_partitioned(&mut self, gpu: &Gpu, ids: &[u32], bounds: &[usize]) -> Result<Vec<f32>> {
+        ensure!(!ids.is_empty(), "prefill needs at least one token");
+        let mut prev = 0;
+        for &b in bounds {
+            ensure!(b > prev && b < ids.len(), "batch bounds {bounds:?} are not strictly increasing inside 1..{}", ids.len());
+            prev = b;
+        }
+        self.check_ids(ids)?;
+        let mut cuts = vec![0];
+        for &b in bounds.iter().chain(std::iter::once(&ids.len())) {
+            let mut at = *cuts.last().unwrap();
+            while b - at > self.cap {
+                at += self.cap;
+                cuts.push(at);
+            }
+            cuts.push(b);
+        }
+        let mut last = None;
+        for (i, w) in cuts.windows(2).enumerate() {
+            let want = i + 2 == cuts.len();
+            last = self.run_batch(gpu, &ids[w[0]..w[1]], want)?;
+        }
+        last.context("prefill produced no logits")
+    }
+
+    /// One token; returns its logits.
+    pub fn step(&mut self, gpu: &Gpu, tok: u32) -> Result<Vec<f32>> {
+        self.check_ids(&[tok])?;
+        self.run_batch(gpu, &[tok], true)?.context("step produced no logits")
+    }
+
+    fn check_ids(&self, ids: &[u32]) -> Result<()> {
+        if let Some(&bad) = ids.iter().find(|&&id| id as usize >= self.cfg.n_vocab) {
+            bail!("token id {bad} is outside the vocabulary of {}", self.cfg.n_vocab);
+        }
+        ensure!(
+            self.n_tokens + ids.len() <= self.opts.ctx,
+            "{} tokens after {} would exceed the context of {}",
+            ids.len(),
+            self.n_tokens,
+            self.opts.ctx
+        );
+        Ok(())
+    }
+
+    fn embed(&self, ids: &[u32]) -> Vec<f32> {
+        let d = self.cfg.n_embd;
+        let mut x = vec![0f32; ids.len() * d];
+        for (t, &id) in ids.iter().enumerate() {
+            let out = &mut x[t * d..(t + 1) * d];
+            if self.emb_bf16 {
+                let off = self.emb_off + id as usize * d * 2;
+                for (o, b) in out.iter_mut().zip(self.emb_map[off..off + d * 2].as_chunks::<2>().0) {
+                    *o = f32::from_bits((u16::from_le_bytes(*b) as u32) << 16);
+                }
+            } else {
+                let off = self.emb_off + id as usize * d * 4;
+                for (o, b) in out.iter_mut().zip(self.emb_map[off..off + d * 4].as_chunks::<4>().0) {
+                    *o = f32::from_le_bytes(*b);
+                }
+            }
+        }
+        x
+    }
+
+    /// Run one batch of `ids` at position `n_tokens`. One token takes the
+    /// matrix-vector path; more take the batched multiply and prefill
+    /// attention. Returns the last token's logits if `want_logits`.
+    fn run_batch(&mut self, gpu: &Gpu, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
+        let n = ids.len();
+        ensure!(n >= 1 && n <= self.cap, "batch of {n} tokens is outside 1..={}", self.cap);
+        let pos0 = self.n_tokens as u32;
+        gpu.write_buf(&self.sc.x, bytemuck::cast_slice(&self.embed(ids)))?;
+        gpu.write_buf(&self.sc.frame, bytemuck::cast_slice(&[pos0, 0, 0, 0]))?;
+        if n > 1 {
+            // One segment: queries 0..n attend to the cached 0..pos0 and to the batch.
+            let seg = [0u32, n as u32, 0, pos0, pos0, pos0 + n as u32, pos0, 0];
+            gpu.write_buf(&self.sc.segs, bytemuck::cast_slice(&seg))?;
+        }
+        let mut cmds = Vec::with_capacity(32 * self.schedule.len());
+        self.encode(&mut cmds, n, want_logits);
+        let frame = GdpFrame::new(&self.cfg, n);
+        let items: Vec<Item> = cmds
+            .iter()
+            .map(|c| match c {
+                Cmd::D(p, push, gx, gy, gz) => Item::Dispatch3(p, push, *gx, *gy, *gz, true),
+                Cmd::Gdp(op) => op.item(&frame),
+                Cmd::Copy(src, dst, len) => Item::Copy(src, 0, dst, 0, *len),
+            })
+            .collect();
+        gpu.run_items(&items, 1)?;
+        self.n_tokens += n;
+        if !want_logits {
+            return Ok(None);
+        }
+        let mut logits = vec![0f32; self.cfg.n_vocab];
+        gpu.read_buf_at(&self.sc.logits, 0, bytemuck::cast_slice_mut(&mut logits))?;
+        Ok(Some(logits))
+    }
+
+    fn rows(&self, n: usize) -> u32 {
+        n as u32
+    }
+
+    fn mat<'a>(&self, cmds: &mut Vec<Cmd<'a>>, p: &'a Proj, n: usize) {
+        if n == 1 {
+            cmds.push(Cmd::D(&p.gemv, p.gemv_push.clone(), p.gemv_gx, 1, 1));
+        } else {
+            let pc = PcQ4Mm { m: p.w.rows, n: n as u32, k: p.w.k, split_k: 1, hc: 1 };
+            cmds.push(Cmd::D(&p.mm, bytemuck::bytes_of(&pc).to_vec(), p.w.rows.div_ceil(MM_TILE), (n as u32).div_ceil(MM_TILE), 1));
+        }
+    }
+
+    fn row_op<'a>(cmds: &mut Vec<Cmd<'a>>, p: &'a Pipe, push: D2Push) {
+        cmds.push(Cmd::D(p, bytemuck::bytes_of(&push).to_vec(), push.n, 1, 1));
+    }
+
+    fn elem_op<'a>(cmds: &mut Vec<Cmd<'a>>, p: &'a Pipe, push: D2Push) {
+        let groups = (push.n * push.d).div_ceil(D2_LOCAL);
+        cmds.push(Cmd::D(p, bytemuck::bytes_of(&push).to_vec(), groups, 1, 1));
+    }
+
+    /// The whole forward for a batch of `n` tokens, in the design doc's order.
+    fn encode<'a>(&'a self, cmds: &mut Vec<Cmd<'a>>, n: usize, want_logits: bool) {
+        let c = &self.cfg;
+        let d = c.n_embd;
+        // Outputs feeding the batched multiply are clamped to the f16 range;
+        // one-token batches use the f32 matrix-vector op and are not.
+        let clamp = if n > 1 { D2_CLAMP } else { 0 };
+        let ck = &self.cond[self.loops - 1];
+        let mut visits = self.schedule.iter();
+        let bytes = (n * d * 4) as u64;
+
+        for _ in 0..c.n_input {
+            self.encode_layer(cmds, *visits.next().unwrap(), None, n, clamp);
+        }
+        cmds.push(Cmd::Copy(&self.sc.x, &self.sc.h_in, bytes));
+        cmds.push(Cmd::Copy(&self.sc.x, &self.sc.s, bytes));
+        for (k, lo) in ck.loops.iter().enumerate() {
+            let mut flags = clamp;
+            if k > 0 {
+                flags |= D2_COND;
+                if c.input_mixing {
+                    flags |= D2_MIX;
+                }
+            }
+            let push = D2Push {
+                off0: lo.entry_gamma,
+                off1: lo.entry_beta,
+                off2: lo.input_mix,
+                eps: c.rms_eps,
+                ..D2Push::new(n, d, flags)
+            };
+            Self::row_op(cmds, &self.p_entry, push);
+            for lc in &lo.layers {
+                self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp);
+            }
+            self.mat(cmds, &self.state_update, n);
+            let prior = if k == 0 { 1.0 } else { 0.0 };
+            Self::elem_op(cmds, &self.p_exit, D2Push { off0: lo.exit_gate, prior, ..D2Push::new(n, d, 0) });
+        }
+        cmds.push(Cmd::Copy(&self.sc.s, &self.sc.x, bytes));
+        for lc in &ck.output {
+            self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp);
+        }
+        debug_assert!(visits.next().is_none());
+        if want_logits {
+            // The last row only, through the exact matrix-vector op.
+            let push = D2Push { row0: self.rows(n) - 1, eps: c.rms_eps, ..D2Push::new(1, d, 0) };
+            Self::row_op(cmds, &self.p_head_norm, push);
+            self.mat(cmds, &self.head, 1);
+        }
+    }
+
+    fn encode_layer<'a>(&'a self, cmds: &mut Vec<Cmd<'a>>, visit: Dory2Visit, cond: Option<&LayerOff>, n: usize, clamp: u32) {
+        let c = &self.cfg;
+        let d = c.n_embd;
+        let lw = &self.layers[visit.layer];
+        let condf = if cond.is_some() { D2_COND } else { 0 };
+        let off = cond.copied().unwrap_or(LayerOff { gamma: 0, beta: 0, gate: 0, adapter_gate: 0 });
+
+        let push = D2Push { off0: off.gamma, off1: off.beta, eps: c.rms_eps, ..D2Push::new(n, d, condf | clamp) };
+        Self::row_op(cmds, &lw.p_norm, push);
+        if cond.is_some() {
+            let (down, up) = lw.adapter.as_ref().expect("conditioned layer without adapter");
+            self.mat(cmds, down, n);
+            Self::elem_op(cmds, &self.p_scale, D2Push { off0: off.adapter_gate, ..D2Push::new(n, c.adapter_rank, clamp) });
+            self.mat(cmds, up, n);
+            Self::elem_op(cmds, &self.p_add, D2Push::new(n, d, clamp));
+        }
+        match &lw.mixer {
+            MixerG::Mlp { up, down } => {
+                self.mat(cmds, up, n);
+                Self::elem_op(cmds, &self.p_relu2, D2Push::new(n, c.n_ff, clamp));
+                self.mat(cmds, down, n);
+            }
+            MixerG::Attn { q, k, v, o } => {
+                self.mat(cmds, q, n);
+                self.mat(cmds, k, n);
+                self.mat(cmds, v, n);
+                let (slot, nkv, nh) = (visit.slot as u32, c.n_head_kv as u32, c.n_head as u32);
+                let kvw = nh_op_push(NH_OP_KV_WRITE, slot, self.opts.ctx as u32, nkv, c.head_dim as u32, 0, 0.0, 0.0);
+                cmds.push(Cmd::D(&self.p_kvw, bytemuck::cast_slice(&kvw).to_vec(), nkv, n as u32, 1));
+                let pc = PcNhAttn {
+                    layer_slot: slot,
+                    kv_len: self.opts.ctx as u32,
+                    n_head: nh,
+                    n_kv: nkv,
+                    n_segs_or_m: 1,
+                    split_k: if n == 1 { ATTN_SPLIT_K } else { 1 },
+                    scale: 1.0 / (c.head_dim as f32).sqrt(),
+                };
+                let pcb = bytemuck::bytes_of(&pc).to_vec();
+                if n == 1 {
+                    cmds.push(Cmd::D(&self.p_attn_d0, pcb.clone(), ATTN_SPLIT_K, nkv, 1));
+                    cmds.push(Cmd::D(&self.p_attn_d1, pcb, nh, 1, 1));
+                } else {
+                    cmds.push(Cmd::D(&self.p_attn_pf, pcb, (n as u32).div_ceil(ATTN_PF_ROWS), nh, 1));
+                }
+                self.mat(cmds, o, n);
+            }
+            MixerG::Gdp(w) => {
+                for p in &w.proj {
+                    self.mat(cmds, p, n);
+                }
+                let vg = self.visit_gdp[visit.slot].as_ref().expect("DeltaProduct visit without bound ops");
+                cmds.push(Cmd::Gdp(&vg.conv));
+                cmds.push(Cmd::Gdp(&w.prep));
+                cmds.push(Cmd::Gdp(&vg.recur));
+                cmds.push(Cmd::Gdp(&w.gate_norm));
+                self.mat(cmds, &w.out, n);
+            }
+        }
+        Self::elem_op(cmds, &self.p_resid, D2Push { off0: off.gate, ..D2Push::new(n, d, condf) });
     }
 }
 
