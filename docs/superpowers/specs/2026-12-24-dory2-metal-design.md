@@ -250,9 +250,27 @@ kind per layer, read from `dory2.layer_pattern`), added to the server as a new
 ### Numerics
 
 Weights stay BF16 exactly as stored (the sidecar keeps BF16 canonical).
-Activations, DeltaProduct state and conditioning are f32, which matches the
-llama.cpp reference. The KV element type is the builder's call (f16 matches
-the reference default).
+Hidden states, DeltaProduct state and conditioning are held in f32 buffers.
+Attention KV is f16, as in the reference's default.
+
+The shared kernels differ by path:
+
+- **Decode (one token):** the shared BF16 matrix-vector kernel is exact
+  32-bit arithmetic, and decode attention is 32-bit.
+- **Prefill (many tokens):** the shared batched multiply and prefill attention
+  round their operands to 16-bit floats and accumulate in 32 bits. An
+  emulation puts the error near 2e-4 of the output's size per multiply. A
+  16-bit operand overflows above 65,504, so the private `relu²` clamps its
+  output and the loop seam's un-normalised inputs are checked.
+
+Prefill uses the shared kernels if the engine then meets the fixture
+tolerances at 1–4 loops. The CPU reference has a switch that applies the same
+16-bit rounding to every prefill multiply, so this is decided on the CPU
+before the Metal engine is assembled. If it fails, the engine gets a private
+batched multiply with 32-bit operands.
+
+Because prefill rounding depends on where a chunk starts, results are
+compared under the same batch partition, or to 1e-3 where partitions differ.
 
 ### Kernels
 
@@ -300,13 +318,24 @@ turns. The lane therefore keeps **anchors**: snapshots of every DeltaProduct
 instance's state at a token position, with the KV simply truncated to that
 position on restore (about 31 MB per anchor at 2 loops, 52 MB at 4).
 
-- An anchor is taken during prefill at the end of the last user turn, before
-  the assistant header, and at the end of an explicitly primed prefix
-  (`prime_prefix`).
+- The server already tells engines where a prompt's structure lies
+  (`prefix_cache::PromptHints`: the end of the constant system-and-tools
+  block, structural breakpoints, and the end of the prompt before
+  generation). The Dory renderer fills those in and the engine cuts its
+  prefill chunks at them, as the Qwen 3.5 Metal engine does.
+- Anchors are taken at three places: the end of the system-and-tools block,
+  the start of the last user turn, and just after the final assistant
+  header. Measured on the model's template: the last of these is a prefix of
+  the next request for plain chat and tool chains; the start of the last
+  user turn survives the cases where it is not (the `medium_effort` suffix,
+  and an assistant tool-call turn whose thinking is removed once a newer user
+  message exists); the first serves new conversations with the same
+  preamble.
+- An anchor is also taken at the end of an explicitly primed prefix.
 - A new request restores the longest anchor whose tokens are a prefix of the
   new prompt and prefills from there; with none, it prefills from token 0.
-- The lane keeps a small ring of anchors (the builder picks the count; the
-  nemochonk prefix ring keeps 16).
+- The lane keeps a ring of anchors. The system-and-tools anchor is pinned;
+  the others are evicted oldest first.
 
 In `last_loop` mode a restored prefix was built with a different batch split
 from a cold prefill, so warm and cold results can differ. This is the same
@@ -323,8 +352,13 @@ the recipe and the mode keeps prefix reuse.
   `vllm_xargs.num_loops` is accepted as an alias so clients written for
   NVIDIA's vLLM instructions work. Out-of-range values return HTTP 400 naming
   the allowed range. Other engines ignore the field.
-- The value travels as a new optional field on the prepared prompt and the
-  queued request, the way `prediction_tokens` does.
+- A request without the field runs at the server default, never at the
+  previous request's value. The server sets the engine's loop count for
+  every request before it touches the engine, including the decision
+  endpoints (`/v1/decisions`, `/v1/systemone`), which always use the default.
+- The value travels as an optional field on the queued request and reaches
+  the engine through a setter called under the engine lock, the way prompt
+  hints do.
 
 ### Last-loop mode
 
@@ -363,12 +397,20 @@ chunk size and tests set it explicitly.
   in `crates/serve/src/lib.rs`, and the OpenAI streaming driver in
   `crates/serve/src/http.rs`. Each of those must test the dialect before the
   tokenizer type.
-- The shared tokenizer crate merges by token-id rank and ignores the GGUF's
-  merge list; llama.cpp ranks by the merge list. The first implementation
-  task is a parity test over a mixed corpus (digits, mixed case, CJK, code,
-  the chat template's special tokens) against the reference's tokenisation.
-  If they disagree, Dory gets a merge-list mode in the tokenizer crate, used
-  only for this architecture.
+- The shared tokenizer crate needs no change to its encoding. Measured
+  against the reference on the Dory GGUF with special-token parsing on:
+  80 differences in 457,150 text fragments, all on decimal digits added in
+  Unicode 16, which the reference's character table lacks. The two rank
+  merges differently in code, but for this vocabulary that cannot change an
+  id.
+- With special parsing off, the reference still emits the six think and tool
+  markers (ids 12–17) as single tokens and the crate's plain-text encoder
+  does not. The renderer therefore builds the prompt from segments, as the
+  repo's other tool-capable dialects do: template-owned text goes through
+  the protocol-aware encoder, and text from the user or a tool result goes
+  through the plain encoder, so it can never become a control token.
+- The tokenizer gains an `is_dory2` flag, set from the architecture, which
+  switches on the server's existing tool-call token handling.
 - The renderer mirrors `chat_template.jinja` by hand:
   - A system block is always emitted, empty if there is no system message.
   - Tools are listed in the system block in the template's XML form.
@@ -382,8 +424,16 @@ chunk size and tests set it explicitly.
   of `low` or `medium` sets the template's `medium_effort` flag (appends
   `{reasoning effort: efficient}` to the last user message). *Claude's call.*
 - Tool calls are parsed from
-  `<tool_call>\n<function=NAME>\n<parameter=ARG>\nVALUE\n</parameter>\n</function>\n</tool_call>`.
-  If an existing parser in the repo handles exactly this format it is reused.
+  `<tool_call>\n<function=NAME>\n<parameter=ARG>\nVALUE\n</parameter>\n</function>\n</tool_call>`
+  through the server's shared streaming driver, wired the way Qwen 3.x is.
+- Malformed tool-call markup follows the repo's existing convention, which
+  three tests pin for other dialects: a block that does not parse is dropped,
+  with no markup leaking into the content, on streaming and buffered
+  responses alike. It is never a 500 and never a call with a lost argument;
+  the Dory parser is strict, so an unterminated parameter rejects the whole
+  block. Function names are passed through unchecked, as for other dialects.
+  *Claude's call: returning the text instead would mean changing shared code
+  that Qwen uses.*
 - Default sampling when the request gives none: temperature 1.0, top-p 0.95
   (the GGUF's `general.sampling.*`), if the server has a per-model default
   mechanism; otherwise documented in the recipe.
@@ -406,13 +456,21 @@ using the per-token KV and per-instance state sizes above.
    candidates included) from NVIDIA's llama.cpp build at the model card's
    pinned commit, greedy, at `K` 1–4 in `per_loop`, and at `K` 2 and 4 in
    `last_loop`. The build has the prebuilt-UI download switched off and
-   builds only `llama-server`.
+   builds only `llama-server`. Measured on that build: output is identical
+   across requests and across restarts at every loop count, and five
+   candidates are returned per token.
+   - The server runs with `--no-reasoning-preserve`. Without it this build
+     keeps earlier turns' thinking, which differs from the template's own
+     default; with it, the server's rendering is byte-identical to the
+     Hugging Face template for every case tried.
    - `llama-server` splits a prompt at more places than its batch size: by
      default it also breaks at user-message starts and a few tokens before
      the prompt end. The recorder therefore runs it with
-     `--ctx-checkpoints 0 -b N -ub N`, and each fixture stores the exact
-     batch boundaries it used. For `last_loop` the Rust test replays that
-     partition explicitly.
+     `--ctx-checkpoints 0 -b N -ub N`, reads the batch boundaries from the
+     server's progress events, and stores them in each fixture. The Rust
+     tests replay that partition in both cache modes: the split shifts
+     log-probabilities slightly even in `per_loop` (up to 0.002 on the chosen
+     token in one measurement).
    - The Rust tests are `#[ignore]`, read the model from `DORY2_GGUF` and
      feed the fixture's tokens (teacher forcing). At every step the engine's
      top token must equal the reference's, except where the reference's top
@@ -474,13 +532,18 @@ tests do.
 
 ## Left to the builder
 
-- Which shared kernels fit unchanged (BF16 matrix multiply, attention with
-  24/8 heads of 128 and no positional encoding, RMSNorm). Where one does not
-  fit, add a private kernel; do not edit the shared one. Known so far: the
-  shared BF16 multiply has an f32-activation mode that no text engine uses
-  yet, the shared `relu²` writes only f16 or 8-bit output (so Dory needs a
-  private one), and the shared attention kernel indexes KV with 32 bits
-  (enough for one lane at full context, not for two lanes in one pool).
+- Shared kernels are reused unchanged; never edit one. From reading their
+  source: every real Dory shape fits the shared batched multiply (input
+  width must be a multiple of 32), the shared matrix-vector kernel (multiple
+  of 4) and the shared attention and KV-write kernels (head size a multiple
+  of 16; 16 caches of 262,144 tokens fit its 32-bit index, so one lane fits
+  and a second lane needs its own pool). The shared norms and `relu²` emit
+  8- or 16-bit output, so Dory has private f32 versions. The engine rejects
+  at load a width that is not a multiple of 32 or a head size that is not a
+  multiple of 16, because the shared multiply drops columns silently.
+- The synthetic test model uses width 96, attention head size 16, and
+  DeltaProduct heads of 2 × 8 keys and 24 × 4 values, the smallest sizes the
+  shared kernels accept that keep the real model's ratios.
 - KV element type and layout; chunk size; checkpoint storage layout.
 - How fused the conditioning and seam kernels are.
 - Log-probability tolerance for the fixtures, set from the observed spread
