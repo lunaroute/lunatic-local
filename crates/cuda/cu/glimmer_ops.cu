@@ -1757,25 +1757,50 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
         } kv;
         float out[16][132];
     };
+    struct SharedInvFa2 {
+        const uint32_t* k_layer;
+        const uint32_t* v_layer;
+        int64_t slot_stride;
+        int k_hi;
+        int q_pos_min;
+        int q_pos_max;
+        int total_q;
+        int group;
+        int tok_base;
+    };
     __shared__ __align__(128) SharedFa2Fp16 sm;
     __shared__ __align__(16) uint32_t s_q_hi[128][24];
+    __shared__ SharedInvFa2 s_inv;
 
     int kh = (int)blockIdx.y;
     if (kh >= a.n_kv || a.m <= 0) return;
 
-    int group = a.n_head / a.n_kv;
-    int toks_per_cta = max(1, 128 / group);
-    int tok_base = (int)blockIdx.x * toks_per_cta;
-    if (tok_base >= a.m) return;
-    int n_toks = min(toks_per_cta, a.m - tok_base);
-    int total_q = n_toks * group;
+    int group_init = a.n_head / a.n_kv;
+    int toks_per_cta = max(1, 128 / group_init);
+    int tok_base_init = (int)blockIdx.x * toks_per_cta;
+    if (tok_base_init >= a.m) return;
+    int n_toks = min(toks_per_cta, a.m - tok_base_init);
+    int total_q_init = n_toks * group_init;
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
     int g = lane >> 2;
     int t = lane & 3;
-    int base_pos = (int)a.frame[0] + tok_base;
+    int base_pos_init = (int)a.frame[0] + tok_base_init;
+    int k_lo = (a.n_swa > 0 && base_pos_init + 1 > a.n_swa) ? (base_pos_init + 1 - a.n_swa) : 0;
+    if (tid == 0) {
+        int64_t ss = 2LL * a.n_kv * 64;
+        s_inv.slot_stride = ss;
+        s_inv.k_layer = a.kv_cache + (int64_t)a.layer_slot * a.kv_len * ss + (int64_t)kh * 64;
+        s_inv.v_layer = a.kv_cache + (int64_t)a.layer_slot * a.kv_len * ss + (int64_t)(a.n_kv + kh) * 64;
+        s_inv.k_hi = base_pos_init + n_toks - 1;
+        s_inv.q_pos_min = base_pos_init;
+        s_inv.q_pos_max = base_pos_init + n_toks - 1;
+        s_inv.total_q = total_q_init;
+        s_inv.group = group_init;
+        s_inv.tok_base = tok_base_init;
+    }
 
     int q_idx_a = wid * 16 + g;
     int q_idx_b = q_idx_a + 8;
@@ -1785,14 +1810,14 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
     uint32_t qf_lo[5][4];
     {
         bool bf16_io = (a.split_k_and_flags & GL_ATTN_FLAG_BF16_IO) != 0;
-        int q_tok_a = q_idx_a / group;
-        int q_hd_a  = kh * group + (q_idx_a - q_tok_a * group);
-        int q_tok_b = q_idx_b / group;
-        int q_hd_b  = kh * group + (q_idx_b - q_tok_b * group);
-        int64_t qoff_a = ((int64_t)(tok_base + q_tok_a) * a.n_head + q_hd_a) * 128;
-        int64_t qoff_b = ((int64_t)(tok_base + q_tok_b) * a.n_head + q_hd_b) * 128;
-        bool has_a = (q_idx_a < total_q);
-        bool has_b = (q_idx_b < total_q);
+        int q_tok_a = q_idx_a / group_init;
+        int q_hd_a  = kh * group_init + (q_idx_a - q_tok_a * group_init);
+        int q_tok_b = q_idx_b / group_init;
+        int q_hd_b  = kh * group_init + (q_idx_b - q_tok_b * group_init);
+        int64_t qoff_a = ((int64_t)(tok_base_init + q_tok_a) * a.n_head + q_hd_a) * 128;
+        int64_t qoff_b = ((int64_t)(tok_base_init + q_tok_b) * a.n_head + q_hd_b) * 128;
+        bool has_a = (q_idx_a < total_q_init);
+        bool has_b = (q_idx_b < total_q_init);
 #pragma unroll
         for (int ks = 0; ks < 5; ++ks) {
             int d0 = 16 * ks + 2 * t;
@@ -1823,15 +1848,6 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
         __syncthreads();
     }
 
-    int q_pos_min = base_pos;
-    int q_pos_max = base_pos + n_toks - 1;
-    int k_lo = (a.n_swa > 0 && q_pos_min + 1 > a.n_swa) ? (q_pos_min + 1 - a.n_swa) : 0;
-    int k_hi = q_pos_max;
-
-    int64_t slot_stride = 2LL * a.n_kv * 64;
-    const uint32_t* k_layer = a.kv_cache + (int64_t)a.layer_slot * a.kv_len * slot_stride + (int64_t)kh * 64;
-    const uint32_t* v_layer = a.kv_cache + (int64_t)a.layer_slot * a.kv_len * slot_stride + (int64_t)(a.n_kv + kh) * 64;
-
     float M[2] = {-FLT_MAX, -FLT_MAX};
     float l[2] = {0.f, 0.f};
     float o[16][4];
@@ -1841,14 +1857,18 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
     }
 
     auto issue_fp16_kv_stage = [&](int st_i, int k_base) {
+        const uint32_t* kl = s_inv.k_layer;
+        const uint32_t* vl = s_inv.v_layer;
+        int64_t ss = s_inv.slot_stride;
+        int khi = s_inv.k_hi;
         for (int idx = tid; idx < 512; idx += (int)blockDim.x) {
             int kr = idx >> 4;
             int u4_c = idx & 15;
             int kp = k_base + kr;
-            bool ok = (kp <= k_hi);
+            bool ok = (kp <= khi);
             int slot = ok ? ((a.n_swa > 0) ? (kp % a.kv_len) : kp) : 0;
-            const void* sk_p = ok ? (const void*)(k_layer + (int64_t)slot * slot_stride + u4_c * 4) : (const void*)k_layer;
-            const void* sv_p = ok ? (const void*)(v_layer + (int64_t)slot * slot_stride + u4_c * 4) : (const void*)v_layer;
+            const void* sk_p = ok ? (const void*)(kl + (int64_t)slot * ss + u4_c * 4) : (const void*)kl;
+            const void* sv_p = ok ? (const void*)(vl + (int64_t)slot * ss + u4_c * 4) : (const void*)vl;
             gl_cp_async16_pred(&sm.kv.k[st_i][kr][u4_c * 8], sk_p, ok);
             gl_cp_async16_pred(&sm.kv.v[st_i][kr][u4_c * 8], sv_p, ok);
         }
@@ -1856,12 +1876,12 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
     };
 
     int st = 0;
-    if (k_lo <= k_hi) {
+    if (k_lo <= s_inv.k_hi) {
         issue_fp16_kv_stage(0, k_lo);
     }
 
-    for (int k0 = k_lo; k0 <= k_hi; k0 += 32) {
-        if (k0 + 32 <= k_hi) {
+    for (int k0 = k_lo; k0 <= s_inv.k_hi; k0 += 32) {
+        if (k0 + 32 <= s_inv.k_hi) {
             issue_fp16_kv_stage(st ^ 1, k0 + 32);
             lf_cp_async_wait<1>();
         } else {
@@ -1869,7 +1889,7 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
         }
         __syncthreads();
 
-        if (wid * 16 < total_q) {
+        if (wid * 16 < s_inv.total_q) {
             float s[4][4];
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
@@ -1902,8 +1922,8 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
             }
 
             float m_tile[2] = {-FLT_MAX, -FLT_MAX};
-            bool full_interior = (q_idx_b < total_q) && (k0 + 31 <= q_pos_min)
-                && (a.n_swa <= 0 || (q_pos_max - k0 < a.n_swa));
+            bool full_interior = (q_idx_b < s_inv.total_q) && (k0 + 31 <= s_inv.q_pos_min)
+                && (a.n_swa <= 0 || (s_inv.q_pos_max - k0 < a.n_swa));
             if (full_interior) {
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
@@ -1911,10 +1931,14 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
                     m_tile[1] = fmaxf(m_tile[1], fmaxf(s[nt][2], s[nt][3]));
                 }
             } else {
-                bool qv_a = (q_idx_a < total_q);
-                bool qv_b = (q_idx_b < total_q);
-                int q_pos_a = base_pos + (q_idx_a / group);
-                int q_pos_b = base_pos + (q_idx_b / group);
+                int tot_q = s_inv.total_q;
+                int grp;
+                asm volatile("mov.b32 %0, %1;" : "=r"(grp) : "r"(s_inv.group));
+                int bp = s_inv.q_pos_min;
+                bool qv_a = (q_idx_a < tot_q);
+                bool qv_b = (q_idx_b < tot_q);
+                int q_pos_a = bp + (q_idx_a / grp);
+                int q_pos_b = bp + (q_idx_b / grp);
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
@@ -2009,15 +2033,19 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
         st ^= 1;
     }
 
+    int ep_tot_q = s_inv.total_q;
+    int ep_tok_base = s_inv.tok_base;
+    int ep_group = s_inv.group;
+    int ep_kh = (int)blockIdx.y;
     if (!a.out_q8 || !a.out_ds) {
-        if (wid * 16 < total_q) {
-            bool bf16_io = (a.split_k_and_flags & GL_ATTN_FLAG_BF16_IO) != 0;
+        if (wid * 16 < ep_tot_q) {
+            bool bf16_io = gl_attn_bf16_io_ep(a.split_k_and_flags);
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 int qi = wid * 16 + r * 8 + g;
-                if (qi < total_q) {
-                    int tok_i = tok_base + (qi / group);
-                    int head_i = kh * group + (qi % group);
+                if (qi < ep_tot_q) {
+                    int tok_i = ep_tok_base + (qi / ep_group);
+                    int head_i = ep_kh * ep_group + (qi % ep_group);
                     float inv_l = (l[r] > 0.f) ? (1.f / l[r]) : 0.f;
                     int64_t goff = (int64_t)tok_i * a.gate_row_stride + head_i * 128;
                     uint32_t* dst_u32 = (uint32_t*)(a.out_bf16 + ((int64_t)tok_i * a.n_head + head_i) * 128);
@@ -2037,13 +2065,13 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
 
     int n_warps = (int)blockDim.x >> 5;
     for (int w_pass = 0; w_pass < n_warps; ++w_pass) {
-        if (w_pass * 16 >= total_q) break;
+        if (w_pass * 16 >= ep_tot_q) break;
         if (wid == w_pass) {
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 int local_r = r * 8 + g;
                 int qi = w_pass * 16 + local_r;
-                if (qi < total_q) {
+                if (qi < ep_tot_q) {
                     float inv_l = (l[r] > 0.f) ? (1.f / l[r]) : 0.f;
 #pragma unroll
                     for (int nt = 0; nt < 16; ++nt) {
@@ -2055,12 +2083,12 @@ extern "C" __global__ GL_FA2_BOUNDS void gl_attn_prefill_tc(const __grid_constan
             }
         }
         __syncthreads();
-        bool bf16_io = (a.split_k_and_flags & GL_ATTN_FLAG_BF16_IO) != 0;
+        bool bf16_io = gl_attn_bf16_io_ep(a.split_k_and_flags);
         for (int lr = wid; lr < 16; lr += n_warps) {
             int qi = w_pass * 16 + lr;
-            if (qi < total_q) {
-                int tok_i = tok_base + (qi / group);
-                int head_i = kh * group + (qi % group);
+            if (qi < ep_tot_q) {
+                int tok_i = ep_tok_base + (qi / ep_group);
+                int head_i = ep_kh * ep_group + (qi % ep_group);
                 int64_t h_off = ((int64_t)tok_i * a.n_head + head_i) * 128;
                 int64_t ds_off = ((int64_t)tok_i * a.n_head + head_i) * 8;
                 int64_t goff = (int64_t)tok_i * a.gate_row_stride + head_i * 128;
