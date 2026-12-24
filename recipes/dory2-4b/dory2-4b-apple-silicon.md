@@ -64,7 +64,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/
 
 - Thinking is on by default and comes back as `reasoning_content`. `"enable_thinking": false` or `"reasoning_effort": "none"` turns it off. `"reasoning_effort": "low"` or `"medium"` asks the model for efficient reasoning.
 - Tool calling uses the model's own format. A tool-call block that does not parse is dropped.
-- The model card recommends temperature 1.0 and top_p 0.95. The server applies no model-specific default, so pass them in the request.
+- The model card recommends temperature 1.0 and top_p 0.95. A request that omits `temperature` samples at the server's default of 1.0 (start the server with `--default-temperature <T>` to change it; `0` makes such requests greedy). `top_p` defaults to 1.0 and `top_k` to 40 for every request and has no server-wide setting, so send `"top_p": 0.95` in the request, as in the example above.
 
 ## 6. Limits
 

@@ -436,9 +436,11 @@ chunk size and tests set it explicitly.
   the Dory parser is strict, so an unterminated parameter rejects the whole
   block. Function names are passed through unchecked, as for other dialects.
   Dropping the block keeps Dory on the shared parsing path that Qwen uses.
-- Default sampling when the request gives none: temperature 1.0, top-p 0.95
-  (the GGUF's `general.sampling.*`), if the server has a per-model default
-  mechanism; otherwise documented in the recipe.
+- Default sampling when the request gives none: the server-wide default,
+  temperature 1.0 (`serve --default-temperature`), top-p 1.0 and top-k 40.
+  The server has no per-model default, so the model card's top-p 0.95 (the
+  GGUF's `general.sampling.*`) is documented in the recipe for clients to
+  send.
 
 ### Catalog, probe, info
 
