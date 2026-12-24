@@ -1125,7 +1125,8 @@ pub const MODELS: &[ModelSpec] = &[
         arch: "dory2",
         params: "4B looped DeltaProduct / attention hybrid",
         // Fitted to `model::dory2::dory2_memory_bytes` at the 4-loop cap: KV is 61,440 bytes per token
-        // (6 attention layers x 4 loops, f16). `weights_gib` is the BF16 weight bytes the engine counts;
+        // (15 caches, `attn_caches(4)`: 3 recurrent-block attention layers x 4 loops + 3 in the input and
+        // output blocks, each 8 KV heads x 128 x K and V, f16). `weights_gib` is the BF16 weight bytes the engine counts;
         // `fixed_gib` is the rest that does not grow with context (conditioning table, DeltaProduct
         // states, prefix anchors, prefill scratch). A test pins the estimate to the engine's figure.
         kv_bytes_per_tok: 61_440.0,

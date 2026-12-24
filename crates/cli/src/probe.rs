@@ -271,7 +271,8 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if model.arch == "nemochonk" && target_id.starts_with("apple") && opts.slots != 1 {
                     continue;
                 }
-                if model.arch == "dory2" && opts.slots != 1 {
+                // One slot, and at most the trained context (`serve` refuses more at load).
+                if model.arch == "dory2" && (opts.slots != 1 || !(1..=262_144).contains(&opts.ctx)) {
                     continue;
                 }
                 for quant in model.quants {
@@ -1941,6 +1942,10 @@ mod tests {
         // One slot only.
         let two = evaluate_fit(&mock_mac(64.0, 48.0), &ProbeOptions { ctx: 8192, slots: 2, show_all: true, ..Default::default() });
         assert!(two.iter().all(|e| e.model.id != "dory2-4b"));
+        // `serve` refuses a context above the trained 262,144 tokens at load.
+        let at = |ctx| evaluate_fit(&mock_mac(128.0, 96.0), &ProbeOptions { ctx, show_all: true, ..Default::default() });
+        assert!(at(262_144).iter().any(|e| e.model.id == "dory2-4b"), "Dory missing at its trained context");
+        assert!(at(262_145).iter().all(|e| e.model.id != "dory2-4b"), "Dory listed above its trained context");
     }
 
     #[test]
