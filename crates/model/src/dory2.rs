@@ -356,10 +356,9 @@ fn round_f16(v: f32) -> f32 {
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
-    let ca = a.chunks_exact(8);
-    let cb = b.chunks_exact(8);
-    let (ra, rb) = (ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (x, y) in ca.iter().zip(cb) {
         for i in 0..8 {
             acc[i] += x[i] * y[i];
         }
@@ -436,18 +435,18 @@ impl WType {
 fn widen_into(bytes: &[u8], ty: WType, out: &mut [f32]) {
     match ty {
         WType::F32 => {
-            for (o, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-                *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            for (o, c) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *o = f32::from_le_bytes(*c);
             }
         }
         WType::Bf16 => {
-            for (o, c) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-                *o = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
+            for (o, c) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
             }
         }
         WType::F16 => {
-            for (o, c) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-                *o = f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
+            for (o, c) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *o = f16::from_bits(u16::from_le_bytes(*c)).to_f32();
             }
         }
     }
@@ -665,8 +664,7 @@ impl Dory2CondTables {
         let mut fi = 0;
         for (ki, &k) in ks.iter().enumerate() {
             let mut loops = Vec::with_capacity(k);
-            for i in 0..k {
-                let cv = &loop_conds[ki][i];
+            for cv in &loop_conds[ki] {
                 loops.push(Dory2LoopCond {
                     cond: cv.clone(),
                     entry_gamma: apply(&eg, cv),
@@ -1563,10 +1561,10 @@ pub fn write_toy_dory2_gguf(path: &Path, opts: &Dory2ToyOpts) -> Result<Dory2Con
     let (kd, vd) = (HK * DK, HV * DV);
     let cd = M * vd + (M + 1) * kd;
     let bias = opts.logit_bias;
-    if let Some((id, _)) = bias {
-        if id as usize >= VOCAB {
-            bail!("logit_bias token {id} is outside the toy vocabulary of {VOCAB}");
-        }
+    if let Some((id, _)) = bias
+        && id as usize >= VOCAB
+    {
+        bail!("logit_bias token {id} is outside the toy vocabulary of {VOCAB}");
     }
     let keep = bias.is_some();
     const CH0: f32 = 4.0;
@@ -1574,7 +1572,7 @@ pub fn write_toy_dory2_gguf(path: &Path, opts: &Dory2ToyOpts) -> Result<Dory2Con
     let mut w = ToyWriter { seed: opts.seed, tensors: Vec::new() };
     let mut embd = w.uniform("token_embd.weight", D * VOCAB, -1.0, 1.0);
     if keep {
-        for row in embd.chunks_exact_mut(D) {
+        for row in embd.as_chunks_mut::<D>().0 {
             row[0] = CH0;
         }
     }

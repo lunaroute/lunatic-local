@@ -17,8 +17,8 @@
 //! shape at batch 1 and 4 is at or below that.
 //!
 //! Prefill multiply: the shared batched multiply (`pipe_q4_mm_acc`, BF16
-//! weights, f32 activation buffer, f32 output, 64x64 tile), pending Task 5
-//! Step 6. Every listed shape passes the 2e-3 bound at batch 1, 3, 4, 64 and
+//! weights, f32 activation buffer, f32 output, 64x64 tile), kept for
+//! prefill by Task 5 Step 6 (below). Every listed shape passes the 2e-3 bound at batch 1, 3, 4, 64 and
 //! 512; the worst case per shape is at batch 512:
 //!
 //! | k -> rows     | rel     |   | k -> rows  | rel     |
@@ -38,9 +38,17 @@
 //! The whole error is the kernel staging both operands as 16-bit floats:
 //! against a CPU reference whose activations are rounded to f16 first, the
 //! GPU agrees to 1.7e-5 or better at every shape and batch. So prefill
-//! differs from decode by about 1e-3 of rms per multiply. If Task 5 Step 6
-//! finds that too large, Task 7 adds a private batched multiply with f32
-//! operands to `dory2.metal`.
+//! differs from decode by about 1e-3 of rms per multiply.
+//!
+//! Task 5 Step 6 (`dory2_real.rs`, `dory2_cpu_half_prefill_within_tolerance`):
+//! the CPU reference with every batched multiply's operands rounded to f16
+//! stays within the Step 5 tolerances (0.005), so prefill keeps this shared
+//! multiply and Task 7 adds no private f32 one. Over all 48 generated steps:
+//! on the 900-token chat case the chosen token's logprob differs from the
+//! f32 CPU by at most 7.5e-4 at 1 loop and 4.0e-4 at 4 loops, with the same
+//! argmax at every step; on the raw case it is within 1.7e-3 of llama.cpp.
+//! The chat case is not held to llama.cpp's logprobs: its prefill stages
+//! activations as bfloat, and the f32 CPU is itself 0.019 from them there.
 //!
 //! Operand limit: an activation of 65504.0 (the f16 maximum) gives a correct
 //! result (relative error 4.3e-6); an activation of 70000.0 turns every

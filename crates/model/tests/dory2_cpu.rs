@@ -50,22 +50,24 @@ fn patch_tensor(src: &Path, dst: &Path, name: &str, f: impl FnOnce(&mut [f32])) 
     let mut bytes = std::fs::read(src).unwrap();
     let raw = &mut bytes[off as usize..(off + nbytes) as usize];
     let mut vals: Vec<f32> = match ty {
-        GgufType::F32 => raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+        GgufType::F32 => raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
         GgufType::Bf16 => raw
-            .chunks_exact(2)
-            .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| bf16::from_bits(u16::from_le_bytes(*c)).to_f32())
             .collect(),
         other => panic!("cannot patch {other:?}"),
     };
     f(&mut vals);
     match ty {
         GgufType::F32 => {
-            for (c, v) in raw.chunks_exact_mut(4).zip(&vals) {
+            for (c, v) in raw.as_chunks_mut::<4>().0.iter_mut().zip(&vals) {
                 c.copy_from_slice(&v.to_le_bytes());
             }
         }
         _ => {
-            for (c, v) in raw.chunks_exact_mut(2).zip(&vals) {
+            for (c, v) in raw.as_chunks_mut::<2>().0.iter_mut().zip(&vals) {
                 c.copy_from_slice(&bf16::from_f32(*v).to_bits().to_le_bytes());
             }
         }
@@ -78,10 +80,12 @@ fn read_f32(g: &Gguf, name: &str) -> Vec<f32> {
     let info = g.tensors.iter().find(|t| t.name == name).unwrap();
     let raw = g.tensor_bytes(name).unwrap();
     match info.ty.unwrap() {
-        GgufType::F32 => raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+        GgufType::F32 => raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
         GgufType::Bf16 => raw
-            .chunks_exact(2)
-            .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| bf16::from_bits(u16::from_le_bytes(*c)).to_f32())
             .collect(),
         other => panic!("unexpected {other:?}"),
     }
@@ -133,6 +137,8 @@ struct NaiveGdp {
     s: Vec<Vec<Vec<f32>>>,
 }
 
+// Index loops on purpose: this reads like the design doc's formulas.
+#[allow(clippy::needless_range_loop)]
 impl NaiveGdp {
     fn new(cfg: &Dory2Config) -> Self {
         let cd = cfg.conv_dim();
