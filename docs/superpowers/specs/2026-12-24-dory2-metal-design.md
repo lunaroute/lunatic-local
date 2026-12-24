@@ -479,8 +479,10 @@ using the per-token KV and per-instance state sizes above.
      count of exact matches and of near-tie exceptions.
    - Both the CPU reference (short prompts) and the Metal engine are checked
      this way.
-3. **Tokenizer.** The parity corpus described under "Chat", plus the fixture
-   prompts.
+3. **Tokenizer.** A mixed corpus (digits, mixed case, CJK, code, whitespace
+   runs, the template's markers) tokenised by the reference with special
+   parsing on and off, compared with the crate's encoders; and the token ids
+   of every rendered chat fixture.
 4. **Loop-draft.** With greedy decoding in `per_loop` mode on the toy model,
    generated tokens are identical with drafting on and off; this runs in the
    default suite, and rollback is tested by forcing rejections. On the real
