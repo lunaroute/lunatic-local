@@ -204,21 +204,22 @@ fn dory2_live_http() -> anyhow::Result<()> {
         assert!(report.restored_tokens > 0, "engine prefix report shows no reuse: {report:?}");
         assert_eq!(loops(&shared).0, 2);
 
-        // 4. Bad values are 400 naming the range and never reach the engine.
+        // 4. The vLLM alias.
+        let (c, _, b) = chat(serde_json::json!({"vllm_xargs": {"num_loops": 3}})).await?;
+        assert_eq!(c, 200, "{b}");
+        eprintln!("4. vllm_xargs 3: {c} loops={:?}", loops(&shared));
+        assert_eq!(loops(&shared).0, 3);
+
+        // 5. Bad values are 400 naming the range and never reach the engine: the count stays
+        // at 3, where a request that ran (even as one without `num_loops`) would set it to 2.
         for bad in [serde_json::json!(9), serde_json::json!(0), serde_json::json!("2"), serde_json::json!(2.5)] {
             let (c, _, b) = chat(serde_json::json!({"num_loops": bad.clone()})).await?;
             let msg = b["error"]["message"].as_str().unwrap_or("").to_string();
-            eprintln!("4. num_loops {bad}: {c} {msg:?}");
+            eprintln!("5. num_loops {bad}: {c} {msg:?}");
             assert_eq!(c, 400, "{b}");
             assert!(msg.contains("1..=4") || (msg.contains('1') && msg.contains('4')), "{msg}");
         }
-        assert_eq!(loops(&shared).0, 2);
-
-        // 5. The vLLM alias.
-        let (c, _, b) = chat(serde_json::json!({"vllm_xargs": {"num_loops": 3}})).await?;
-        assert_eq!(c, 200, "{b}");
-        eprintln!("5. vllm_xargs 3: {c} loops={:?}", loops(&shared));
-        assert_eq!(loops(&shared).0, 3);
+        assert_eq!(loops(&shared).0, 3, "a rejected num_loops reached the engine");
 
         // 6. Decisions always run at the default, whatever the previous request used.
         let (c, _, b) = post(

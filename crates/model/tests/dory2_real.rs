@@ -402,7 +402,11 @@ fn dory2_metal_matches_llama() {
 
     let metal: Vec<Outcome> = {
         let gpu = match vk::Gpu::new() {
-            Ok(g) => g,
+            Ok(g) if g.coopmat.supported => g,
+            Ok(_) => {
+                eprintln!("skip: no simdgroup-matrix support (LUNATIC_WMMA=0 or pre-Apple7 GPU)");
+                return;
+            }
             Err(e) => {
                 eprintln!("skip: no GPU ({e})");
                 return;

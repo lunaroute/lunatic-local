@@ -2,18 +2,19 @@
 
 //! Dory 2.0 Metal engine (`Dory2Gpu`) on the synthetic toy checkpoint,
 //! against the CPU reference (`Dory2Cpu`). Tests that need a GPU skip when
-//! none is present.
+//! none is present or it lacks simdgroup-matrix support (`LUNATIC_WMMA=0`, or
+//! an Apple GPU family below 7), which the engine requires.
 //!
 //! Single-token calls on both sides are exact f32, so decode is held to 1e-3.
 //! Multi-token batches on the GPU stage multiply operands as f16; there the
 //! CPU reference runs with `half_operands_in_batches` and the same batch
-//! partition, and the bound is 1e-2. Each comparison also prints the
+//! partition, and the bound is [`BATCH_TOL`]. Each comparison also prints the
 //! difference against the exact CPU reference.
 
 use gguf::Gguf;
 use model::dory2::{
     dory2_memory_bytes, write_toy_dory2_gguf, Dory2Config, Dory2Cpu, Dory2CpuOpts, Dory2CpuState,
-    Dory2KvMode, Dory2ToyOpts,
+    Dory2KvMode, Dory2LoopSettings, Dory2ToyOpts, DORY2_DEFAULT_CHUNK,
 };
 use model::dory2_gpu::{Dory2Gpu, Dory2Opts};
 use model::sample::SampleCfg;
@@ -24,11 +25,22 @@ use vk::Gpu;
 
 const CTX: usize = 64;
 const DECODE_TOL: f32 = 1e-3;
-const BATCH_TOL: f32 = 1e-2;
+/// Bound for multi-token batches against the half-mode CPU reference. On the
+/// toy, perturbing one norm weight by 1e-6 moves the half-mode CPU reference
+/// itself by up to 1.05e-2 at 4 loops: single f16 rounding flips carry
+/// through the tiny model. The GPU's worst difference measured on an M4 Max
+/// is 9.0e-3, inside that noise, so another Apple GPU can exceed 1e-2 with
+/// correct arithmetic. Argmax agreement is asserted beside every use.
+const BATCH_TOL: f32 = 3e-2;
 
+/// A GPU the engine can open: present, with simdgroup-matrix support.
 fn maybe_gpu() -> Option<Gpu> {
     match Gpu::new() {
-        Ok(g) => Some(g),
+        Ok(g) if g.coopmat.supported => Some(g),
+        Ok(_) => {
+            eprintln!("skip: no simdgroup-matrix support (LUNATIC_WMMA=0 or pre-Apple7 GPU)");
+            None
+        }
         Err(e) => {
             eprintln!("skip: no GPU ({e})");
             None
@@ -309,34 +321,22 @@ fn last_loop_rejected() {
     assert!(err.to_string().contains("last_loop cache mode is not supported yet"), "{err}");
 }
 
+/// The variable parsing itself is tested beside `Dory2LoopSettings` in
+/// `model::dory2`; this checks what `Dory2Opts` adds.
 #[test]
 fn opts_from_lookup() {
-    let run = |vars: &[(&str, &str)]| {
-        let m: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Dory2Opts::from_lookup(2048, 4, &|k: &str| m.get(k).cloned())
-    };
-    let d = run(&[]).unwrap();
-    assert_eq!((d.ctx, d.loops, d.max_loops, d.kv_mode), (2048, 2, 4, Dory2KvMode::PerLoop));
-    assert!(d.chunk >= 1 && d.chunk <= 2048);
-    assert_eq!(run(&[("LUNATIC_DORY_LOOPS", "3")]).unwrap().loops, 3);
-    assert_eq!(run(&[("LUNATIC_DORY_MAX_LOOPS", "2")]).unwrap().max_loops, 2);
-    assert_eq!(run(&[("LUNATIC_DORY_KV_MODE", "per_loop")]).unwrap().kv_mode, Dory2KvMode::PerLoop);
-    for bad in [
-        &[("LUNATIC_DORY_LOOPS", "0")][..],
-        &[("LUNATIC_DORY_LOOPS", "5")],
-        &[("LUNATIC_DORY_LOOPS", "two")],
-        &[("LUNATIC_DORY_LOOPS", "3"), ("LUNATIC_DORY_MAX_LOOPS", "2")],
-        &[("LUNATIC_DORY_MAX_LOOPS", "0")],
-        &[("LUNATIC_DORY_MAX_LOOPS", "5")],
-        &[("LUNATIC_DORY_KV_MODE", "bogus")],
-    ] {
-        assert!(run(bad).is_err(), "{bad:?} accepted");
-    }
-    let err = run(&[("LUNATIC_DORY_KV_MODE", "last_loop")]).unwrap_err();
+    let vars: HashMap<String, String> = HashMap::from([("LUNATIC_DORY_LOOPS".into(), "3".into())]);
+    let lookup = |k: &str| vars.get(k).cloned();
+    let o = Dory2Opts::from_lookup(2048, 4, &lookup).unwrap();
+    let s = Dory2LoopSettings::from_lookup(4, &lookup).unwrap();
+    assert_eq!((o.ctx, o.loops, o.max_loops, o.kv_mode), (2048, s.loops, s.max_loops, s.kv_mode));
+    assert_eq!(o.loops, 3);
+    assert_eq!(o.chunk, DORY2_DEFAULT_CHUNK.min(2048));
+    assert_eq!(Dory2Opts::from_lookup(100, 4, &|_| None).unwrap().chunk, 100);
+    assert!(Dory2Opts::from_lookup(0, 4, &|_| None).is_err(), "ctx 0 accepted");
+    let last_loop = |k: &str| (k == "LUNATIC_DORY_KV_MODE").then(|| "last_loop".to_string());
+    let err = Dory2Opts::from_lookup(2048, 4, &last_loop).unwrap_err();
     assert!(err.to_string().contains("last_loop cache mode is not supported yet"), "{err}");
-    // A file that allows fewer loops caps the default maximum.
-    let small = Dory2Opts::from_lookup(2048, 2, &|_| None).unwrap();
-    assert_eq!((small.loops, small.max_loops), (2, 2));
 }
 
 #[test]
@@ -419,8 +419,8 @@ const SAME_PARTITION_TOL: f32 = 1e-5;
 /// unpartitioned cold run, so f16 rounding in the batched multiply differs.
 /// On the toy this alone moves logits by 1.5e-3 (one cut at 20 of 25 tokens)
 /// to 4.9e-3 (cuts every 4 tokens, `gpu_matches_cpu_chunked`), so the bound
-/// is the suite's batch tolerance, with argmax required to agree.
-const OTHER_PARTITION_TOL: f32 = BATCH_TOL;
+/// is 1e-2, with argmax required to agree.
+const OTHER_PARTITION_TOL: f32 = 1e-2;
 
 fn hints(base_end: Option<usize>, breakpoints: &[usize]) -> PromptHints {
     PromptHints { base_end, breakpoints: breakpoints.to_vec(), ..Default::default() }
