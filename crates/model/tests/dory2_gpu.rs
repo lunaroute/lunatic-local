@@ -373,3 +373,27 @@ fn f16_overflow_is_clamped() {
         assert!(de > 0.1, "K={k}: no value reached the f16 limit (diff vs exact CPU {de:e})");
     }
 }
+
+#[test]
+fn ctx_above_trained_rejected() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let limit = t.cfg.n_ctx_train;
+    let o = Dory2Opts { ctx: limit, ..opts(2, 4, 32) };
+    Dory2Gpu::new(&gpu, &t.g, &t.sc, o).expect("ctx at the trained context rejected");
+    let o = Dory2Opts { ctx: limit + 1, ..opts(2, 4, 32) };
+    let err = Dory2Gpu::new(&gpu, &t.g, &t.sc, o).err().expect("ctx above the trained context accepted");
+    assert!(err.to_string().contains(&limit.to_string()), "message does not name the limit {limit}: {err}");
+}
+
+/// The shared KV write and attention kernels index the pool in 32-bit u32
+/// words, `n_kv × head_dim` words per position per cache. The real model at
+/// 4 loops has 15 caches of 8 × 128.
+#[test]
+fn kv_index_limit() {
+    use model::dory2_gpu::kv_index_fits;
+    kv_index_fits(15, 262_144, 8, 128).expect("the real model's trained context rejected");
+    kv_index_fits(15, 279_620, 8, 128).expect("the largest addressable context rejected");
+    let err = kv_index_fits(15, 279_621, 8, 128).unwrap_err();
+    assert!(err.to_string().contains("4294967296"), "message does not name the limit: {err}");
+}

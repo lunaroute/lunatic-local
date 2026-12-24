@@ -298,6 +298,26 @@ fn d2_pipe(gpu: &Gpu, op: D2Op, bufs: &[&Buf]) -> Result<Pipe> {
         .with_context(|| format!("dory2.metal OP {op:?}"))
 }
 
+/// Words the shared KV write and attention kernels can address: they index
+/// the KV pool as `(slot * ctx + pos) * n_kv * head_dim` in 32-bit `uint`,
+/// counting u32 words (two f16 each; a position's K and V take
+/// `n_kv * head_dim` words).
+const KV_INDEX_LIMIT: u64 = 1 << 32;
+
+/// Checks that a KV pool of `caches` caches of `ctx` tokens, `n_kv` heads of
+/// `head_dim`, stays below the shared kernels' 32-bit index; above it their
+/// writes would wrap onto other caches.
+pub fn kv_index_fits(caches: usize, ctx: usize, n_kv: usize, head_dim: usize) -> Result<()> {
+    let words = caches as u64 * ctx as u64 * n_kv as u64 * head_dim as u64;
+    ensure!(
+        words < KV_INDEX_LIMIT,
+        "KV pool of {caches} caches x {ctx} tokens x {n_kv} x {head_dim} is {words} u32 words; the shared \
+         attention kernels index it in 32 bits and address fewer than {KV_INDEX_LIMIT} words. Lower the \
+         context length or LUNATIC_DORY_MAX_LOOPS"
+    );
+    Ok(())
+}
+
 /// Engine options. `chunk` is the most tokens per prefill batch; lane
 /// buffers are sized for `max_loops` loops at `ctx` tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,6 +680,13 @@ impl Dory2Gpu {
             opts.max_loops
         );
         ensure!(opts.ctx >= 1 && opts.chunk >= 1, "ctx and chunk must be at least 1");
+        ensure!(
+            opts.ctx <= cfg.n_ctx_train,
+            "context length {} exceeds the model's trained context of {} tokens (dory2.context_length)",
+            opts.ctx,
+            cfg.n_ctx_train
+        );
+        kv_index_fits(cfg.attn_caches(opts.max_loops), opts.ctx, cfg.n_head_kv, cfg.head_dim)?;
         ensure!(
             gpu.coopmat.supported,
             "the Dory 2 engine needs simdgroup-matrix support for its prefill multiply (Apple7 or later, LUNATIC_WMMA not 0)"
