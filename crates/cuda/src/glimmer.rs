@@ -9,7 +9,9 @@
 
 use crate::glimmer_dflash2::{GlimmerDFlash2Config, GlimmerDFlash2Cuda};
 use crate::glimmer_q4k::{GlimmerTpComm, GlimmerTpEndpoints};
-use crate::params::{GlimmerAttnArgs, GlimmerDf2Args, GlimmerElemArgs, GlimmerHeadArgs, Ink2VocabRedArgs};
+use crate::params::{
+    GlimmerAttnArgs, GlimmerDf2Args, GlimmerElemArgs, GlimmerHeadArgs, GlimmerPagedAttnArgs, Ink2VocabRedArgs,
+};
 use crate::qsc_cuda::{pdl_cfg, QscLinear};
 use crate::runner::{
     env_flag, inkling_sample_seed, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats,
@@ -152,6 +154,8 @@ impl Drop for GlRank1Handle {
 pub const GLIMMER_DEFAULT_CHUNK_LARGE_VRAM: usize = 4096;
 pub const GLIMMER_DEFAULT_CHUNK_STD: usize = 512;
 pub const GLIMMER_IMAGE_PATCH_TOKEN_ID: u32 = 200092;
+pub const GLIMMER_KV_PAGE_SIZE: usize = 256;
+pub const GLIMMER_MAX_SLOTS: usize = 64;
 const GLIMMER_MAX_DFLASH_M: usize = 16;
 const GLIMMER_MAX_VERIFY_M: usize = 64;
 const GLIMMER_MAX_BURST_M: usize = 64;
@@ -692,6 +696,8 @@ impl GlimmerWeights {
 
 struct GlimmerScratch {
     max_rows: usize,
+    head_rows_cap: usize,
+    part_rows_cap: usize,
     d_tokens: DeviceBuffer,
     d_frame: DeviceBuffer,
     d_h: DeviceBuffer,
@@ -766,7 +772,14 @@ impl GlimmerScratch {
             + self.d_splitk.len()
     }
 
-    fn allocate(ctx: &Context, cfg: &GlimmerConfig, max_rows: usize, n_taps: usize, local: GlLocal) -> Result<Self> {
+    fn allocate(
+        ctx: &Context,
+        cfg: &GlimmerConfig,
+        max_rows: usize,
+        n_taps: usize,
+        local: GlLocal,
+        extra_head_rows: usize,
+    ) -> Result<Self> {
         let h = cfg.n_embd as usize;
         let n_ff = local.n_ff(cfg);
         let nh = local.nh(cfg);
@@ -780,8 +793,9 @@ impl GlimmerScratch {
         let (_, vocab) = local.vocab_range(cfg);
         let head_parts_cap = vocab.div_ceil(128).max(GLIMMER_HEAD_PARTS);
         let verify_cap = GLIMMER_MAX_VERIFY_M.max(1);
-        let burst_cap = GLIMMER_MAX_BURST_M.max(verify_cap);
-        let max_rows = max_rows.max(burst_cap);
+        let head_rows_cap = GLIMMER_MAX_BURST_M.max(verify_cap).max(extra_head_rows);
+        let max_rows = max_rows.max(head_rows_cap);
+        let part_rows_cap = GLIMMER_PART_ROWS_CAP.max(verify_cap * GLIMMER_MAX_SPLIT_K);
         let ffn_gu_bytes = (max_rows * 2 * n_ff * 4).max(64);
         let rows_pad = max_rows.next_multiple_of(8);
         // Dedicated scratch holding `x_nvfp4` (`fp4` + `sf` + `outer`) plus up to `4` Split-K partial planes (zero aliasing!).
@@ -797,6 +811,8 @@ impl GlimmerScratch {
 
         Ok(Self {
             max_rows,
+            head_rows_cap,
+            part_rows_cap,
             d_tokens: DeviceBuffer::alloc(ctx, (max_rows * 4 * GLIMMER_PF_RING_SLOTS).max(256))?,
             d_frame: DeviceBuffer::alloc(ctx, GLIMMER_FRAME_SLOT_BYTES * GLIMMER_PF_RING_SLOTS)?,
             d_h: DeviceBuffer::alloc(ctx, (max_rows * h * 4).max(64))?,
@@ -808,8 +824,8 @@ impl GlimmerScratch {
             d_v: DeviceBuffer::alloc(ctx, (max_rows * kv_dim * 4).max(64))?,
             d_gate: DeviceBuffer::alloc(ctx, (max_rows * q_dim * 4).max(64))?,
             d_q_out: DeviceBuffer::alloc(ctx, (max_rows * q_dim * 4).max(64))?,
-            d_part_o: DeviceBuffer::alloc(ctx, (GLIMMER_PART_ROWS_CAP.max(verify_cap * GLIMMER_MAX_SPLIT_K) * q_dim * 4).max(64))?,
-            d_part_ml: DeviceBuffer::alloc(ctx, (GLIMMER_PART_ROWS_CAP.max(verify_cap * GLIMMER_MAX_SPLIT_K) * nh * 8).max(64))?,
+            d_part_o: DeviceBuffer::alloc(ctx, (part_rows_cap * q_dim * 4).max(64))?,
+            d_part_ml: DeviceBuffer::alloc(ctx, (part_rows_cap * nh * 8).max(64))?,
             d_attn_bf16: DeviceBuffer::alloc(ctx, (max_rows * q_dim * 2).max(64))?,
             d_attn_q8: DeviceBuffer::alloc(ctx, (max_rows * q_dim).max(64))?,
             d_attn_ds: DeviceBuffer::alloc(ctx, (max_rows * (q_dim / 16) * 8).max(64))?,
@@ -821,13 +837,13 @@ impl GlimmerScratch {
             d_ffn_q8: DeviceBuffer::alloc(ctx, (max_rows * n_ff).max(64))?,
             d_ffn_ds: DeviceBuffer::alloc(ctx, (max_rows * (n_ff / 16) * 8).max(64))?,
             d_taps_bf16: DeviceBuffer::alloc(ctx, (max_rows * n_taps.max(1) * h * 2).max(64))?,
-            d_logits: DeviceBuffer::alloc(ctx, (burst_cap * vocab * 4).max(64))?,
-            d_arg_vals: DeviceBuffer::alloc(ctx, (burst_cap * head_parts_cap * 4).max(64))?,
-            d_arg_idxs: DeviceBuffer::alloc(ctx, (burst_cap * head_parts_cap * 4).max(64))?,
-            d_next_ids: DeviceBuffer::alloc(ctx, (burst_cap * 4).max(64))?,
-            d_sample_temps: DeviceBuffer::alloc(ctx, (burst_cap * 4 * 4).max(64))?,
-            d_sample_seeds: DeviceBuffer::alloc(ctx, (burst_cap * 8).max(64))?,
-            d_sample_ids: DeviceBuffer::alloc(ctx, (burst_cap * 4).max(64))?,
+            d_logits: DeviceBuffer::alloc(ctx, (head_rows_cap * vocab * 4).max(64))?,
+            d_arg_vals: DeviceBuffer::alloc(ctx, (head_rows_cap * head_parts_cap * 4).max(64))?,
+            d_arg_idxs: DeviceBuffer::alloc(ctx, (head_rows_cap * head_parts_cap * 4).max(64))?,
+            d_next_ids: DeviceBuffer::alloc(ctx, (head_rows_cap * 4).max(64))?,
+            d_sample_temps: DeviceBuffer::alloc(ctx, (head_rows_cap * 4 * 4).max(64))?,
+            d_sample_seeds: DeviceBuffer::alloc(ctx, (head_rows_cap * 8).max(64))?,
+            d_sample_ids: DeviceBuffer::alloc(ctx, (head_rows_cap * 4).max(64))?,
             d_q6kp_xabs: DeviceBuffer::alloc(ctx, (16 * (h / 16).max(1) * 4).max(64))?,
             d_q6kp_meta: DeviceBuffer::alloc(ctx, 16 * 32)?,
             d_splitk: DeviceBuffer::alloc(ctx, splitk_bytes)?,
@@ -853,7 +869,7 @@ struct StashedChatGlobKv {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GlimmerHeadMode {
+pub(crate) enum GlimmerHeadMode {
     None,
     LastArgmax,
     LastLogits,
@@ -867,6 +883,153 @@ const GLIMMER_MXFP8_BLK32_HEAD_BYTES: usize = 8448;
 struct GlimmerMxfp8KvShadow {
     d_swa: DeviceBuffer,
     d_glob: DeviceBuffer,
+}
+
+struct GlimmerMultiSlotPool {
+    n_slots: usize,
+    slot_ctx_cap: usize,
+    swa_ring_len: usize,
+    swa_slot_bytes: usize,
+    max_pages_per_slot: usize,
+    total_pages: usize,
+    page_bytes: usize,
+    free_pages: Vec<i32>,
+    slot_pages: Vec<Vec<i32>>,
+    slot_pos: Vec<usize>,
+    host_page_table: Vec<i32>,
+    d_page_table: DeviceBuffer,
+    d_row_slots: DeviceBuffer,
+    d_row_positions: DeviceBuffer,
+    d_swa_slots: DeviceBuffer,
+    d_glob_pages: DeviceBuffer,
+}
+
+impl GlimmerMultiSlotPool {
+    #[allow(clippy::too_many_arguments)]
+    fn allocate(
+        ctx: &Context,
+        stream: &Stream,
+        cfg: &GlimmerConfig,
+        n_slots: usize,
+        slot_ctx_cap: usize,
+        max_rows: usize,
+        glob_kv_q8: bool,
+        nkv: usize,
+        has_dflash2: bool,
+        uma_remaining_budget: Option<usize>,
+    ) -> Result<Self> {
+        ensure!(
+            (2..=GLIMMER_MAX_SLOTS).contains(&n_slots),
+            "GlimmerMultiSlotPool requires 2..={GLIMMER_MAX_SLOTS} slots (got {n_slots})"
+        );
+        let swa_ring_len = (cfg.n_swa as usize + 64).next_multiple_of(32);
+        let swa_slot_bytes = cfg.n_swa_layers() * swa_ring_len * 2 * nkv * 64 * 4;
+        let swa_total_bytes = (n_slots * swa_slot_bytes).max(64);
+        let glob_head_u32 = if glob_kv_q8 { 34usize } else { 64usize };
+        let page_bytes = cfg.n_global_layers() * GLIMMER_KV_PAGE_SIZE * 2 * nkv * glob_head_u32 * 4;
+        let max_pages_per_slot = slot_ctx_cap.div_ceil(GLIMMER_KV_PAGE_SIZE).max(1);
+        let max_useful_pages = (n_slots * max_pages_per_slot).max(1);
+
+        let d_swa_slots = DeviceBuffer::alloc(ctx, swa_total_bytes)?;
+        d_swa_slots.zero()?;
+
+        const GIB: usize = 1 << 30;
+        let total_pages = if let Some(p) = std::env::var("LUNATIC_KV_POOL_PAGES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&p| p > 0)
+        {
+            p
+        } else if let Some(gb) = std::env::var("LUNATIC_KV_POOL_GB")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|&g| g > 0.0 && g.is_finite())
+        {
+            if page_bytes == 0 {
+                max_useful_pages
+            } else {
+                let bytes = (gb * GIB as f64) as usize;
+                (bytes / page_bytes).clamp(1, max_useful_pages)
+            }
+        } else if page_bytes == 0 {
+            max_useful_pages
+        } else {
+            let pool_budget_bytes = if let Some(rem) = uma_remaining_budget {
+                let after_swa = rem.saturating_sub(swa_total_bytes);
+                let reserve = 14 * GIB + if has_dflash2 { 6 * GIB } else { 0 };
+                after_swa.saturating_sub(reserve).min(52 * GIB)
+            } else {
+                let (free_now, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+                let reserve = if total_vram >= 24 * GIB {
+                    3 * GIB + if has_dflash2 { 2 * GIB } else { 0 }
+                } else {
+                    free_now / 4
+                };
+                free_now.saturating_sub(reserve).min(52 * GIB)
+            };
+            (pool_budget_bytes / page_bytes).clamp(1, max_useful_pages)
+        };
+
+        let glob_pool_bytes = (total_pages.saturating_mul(page_bytes)).max(64);
+        let d_glob_pages = DeviceBuffer::alloc(ctx, glob_pool_bytes)?;
+        d_glob_pages.zero()?;
+
+        let pt_len = n_slots * max_pages_per_slot;
+        let host_page_table = vec![-1i32; pt_len];
+        let d_page_table = DeviceBuffer::alloc(ctx, (pt_len * 4).max(64))?;
+        d_page_table.write_async(0, bytemuck::cast_slice(&host_page_table), stream)?;
+        let d_row_slots = DeviceBuffer::alloc(ctx, (max_rows * 4).max(64))?;
+        let d_row_positions = DeviceBuffer::alloc(ctx, (max_rows * 4).max(64))?;
+        stream.synchronize()?;
+
+        let free_pages: Vec<i32> = (0..total_pages as i32).rev().collect();
+        Ok(Self {
+            n_slots,
+            slot_ctx_cap,
+            swa_ring_len,
+            swa_slot_bytes,
+            max_pages_per_slot,
+            total_pages,
+            page_bytes,
+            free_pages,
+            slot_pages: vec![Vec::new(); n_slots],
+            slot_pos: vec![0usize; n_slots],
+            host_page_table,
+            d_page_table,
+            d_row_slots,
+            d_row_positions,
+            d_swa_slots,
+            d_glob_pages,
+        })
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.d_page_table.len()
+            + self.d_row_slots.len()
+            + self.d_row_positions.len()
+            + self.d_swa_slots.len()
+            + self.d_glob_pages.len()
+    }
+
+    fn free_slot_pages_host(&mut self, slot: usize) -> bool {
+        let pages = &mut self.slot_pages[slot];
+        if pages.is_empty() {
+            self.slot_pos[slot] = 0;
+            return false;
+        }
+        let mp = self.max_pages_per_slot;
+        let base = slot * mp;
+        for (lp, phys) in pages.drain(..).enumerate() {
+            self.host_page_table[base + lp] = -1;
+            self.free_pages.push(phys);
+        }
+        self.slot_pos[slot] = 0;
+        debug_assert_eq!(
+            self.free_pages.len() + self.slot_pages.iter().map(Vec::len).sum::<usize>(),
+            self.total_pages
+        );
+        true
+    }
 }
 
 pub struct GlimmerCuda {
@@ -920,6 +1083,7 @@ pub struct GlimmerCuda {
     lm_head_argmax_fused: AtomicBool,
     vram_baseline_free: usize,
     uma_allocated_bytes: usize,
+    mslot: Option<GlimmerMultiSlotPool>,
     tp: Option<GlTpState>,
     rank1: Option<GlRank1Handle>,
 }
@@ -964,12 +1128,50 @@ impl GlimmerCuda {
         tp_size: usize,
         devices_spec: Option<&str>,
     ) -> Result<Self> {
+        Self::open_with_tp_and_slots(
+            g,
+            sc,
+            ctx_len,
+            chunk,
+            kv_bf16,
+            draft_gguf,
+            n_draft,
+            tp_size,
+            devices_spec,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_tp_and_slots(
+        g: &Gguf,
+        sc: &Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        kv_bf16: bool,
+        draft_gguf: Option<(&Gguf, &Sidecar)>,
+        n_draft: usize,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+        n_slots: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=GLIMMER_MAX_SLOTS).contains(&n_slots),
+            "GlimmerCuda n_slots must be in 1..={GLIMMER_MAX_SLOTS} (got {n_slots})"
+        );
         if tp_size <= 1 {
             let ord = devices_spec
                 .and_then(|s| s.split(',').next())
                 .and_then(|s| s.trim().parse::<usize>().ok());
-            return Self::open_default(g, sc, ctx_len, chunk, kv_bf16, draft_gguf, n_draft, ord);
+            let dev = Device::get(ord.unwrap_or(0))?;
+            return Self::open_on_device_tp(
+                dev, g, sc, ctx_len, chunk, kv_bf16, draft_gguf, n_draft, None, None, n_slots,
+            );
         }
+        ensure!(
+            n_slots == 1,
+            "GlimmerCuda multi-slot (n_slots={n_slots}) requires TP=1 (got TP={tp_size})"
+        );
         ensure!(tp_size == 2, "GlimmerCuda supports TP=1 or TP=2 (got TP={tp_size})");
         let devs = crate::tp::resolve_tp_devices(2, devices_spec)?;
         let dev0 = devs[0].clone();
@@ -1019,6 +1221,7 @@ impl GlimmerCuda {
                 _comm_keepalive: comm.clone(),
             }),
             None,
+            1,
         )?;
         let force_slots = rank0.prefix_slots.len();
         let force_glob_q8 = rank0.glob_kv_q8;
@@ -1050,6 +1253,7 @@ impl GlimmerCuda {
                             _comm_keepalive: comm,
                         }),
                         Some((force_slots, force_glob_q8)),
+                        1,
                     )
                 })();
                 let mut r1 = match init {
@@ -1152,7 +1356,7 @@ impl GlimmerCuda {
     ) -> Result<Self> {
         let ord = device_ordinal.unwrap_or(0);
         let dev = Device::get(ord)?;
-        Self::open_on_device_tp(dev, g, sc, ctx_len, chunk, kv_bf16, draft_gguf, n_draft, None, None)
+        Self::open_on_device_tp(dev, g, sc, ctx_len, chunk, kv_bf16, draft_gguf, n_draft, None, None, 1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1167,6 +1371,7 @@ impl GlimmerCuda {
         n_draft: usize,
         tp: Option<GlTpState>,
         rank1_sync: Option<(usize, bool)>, // (force_prefix_slots, force_glob_kv_q8)
+        n_slots: usize,
     ) -> Result<Self> {
         let sm = Sm::from_cc(dev.compute_capability()?);
         let is_uma_sm121a = sm == Sm::Sm121a && dev.is_integrated().unwrap_or(false);
@@ -1258,7 +1463,16 @@ impl GlimmerCuda {
         d_kv_swa.zero()?;
         d_kv_glob.zero()?;
 
-        let scratch = GlimmerScratch::allocate(&ctx, &cfg, eff_chunk, target_layers.len().max(1), local)?;
+        let mslot_spec_cap = if n_slots >= 2 { (n_slots * 16).min(512) } else { 0 };
+        let scratch_max_rows = eff_chunk.max(mslot_spec_cap);
+        let scratch = GlimmerScratch::allocate(
+            &ctx,
+            &cfg,
+            scratch_max_rows,
+            target_layers.len().max(1),
+            local,
+            mslot_spec_cap,
+        )?;
         let used_before_df2 = weights_bytes
             .saturating_add(swa_kv_bytes)
             .saturating_add(glob_kv_bytes)
@@ -1273,7 +1487,7 @@ impl GlimmerCuda {
                 &ctx,
                 &stream,
                 weights.df2_target_w_out(),
-                eff_chunk.max(GLIMMER_MAX_BURST_M),
+                scratch_max_rows.max(GLIMMER_MAX_BURST_M),
                 scratch.d_taps_bf16.ptr(),
                 df2_eff_budget,
             )?)
@@ -1299,7 +1513,7 @@ impl GlimmerCuda {
         );
         const GIB: usize = 1 << 30;
         let slot_snap_bytes = swa_kv_bytes + df2_ring_bytes;
-        let n_prefix_slots = if let Some((forced_slots, _)) = rank1_sync {
+        let raw_prefix_slots = if let Some((forced_slots, _)) = rank1_sync {
             forced_slots
         } else if total_vram >= 48 * GIB && free_after_kv >= 8 * GIB {
             8usize
@@ -1310,6 +1524,7 @@ impl GlimmerCuda {
         } else {
             0usize
         };
+        let n_prefix_slots = if n_slots >= 2 { raw_prefix_slots.min(2) } else { raw_prefix_slots };
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             prefix_slots.push(GlimmerPrefixSlot {
@@ -1350,10 +1565,34 @@ impl GlimmerCuda {
         } else {
             (None, 0usize)
         };
+        let used_before_mslot = used_after_kv
+            .saturating_add(prefix_snap_total)
+            .saturating_add(mxfp8_alloc_bytes);
+        let mslot = if n_slots >= 2 {
+            ensure!(
+                (cfg.n_head / cfg.n_kv) <= 32,
+                "GlimmerMultiSlotPool requires GQA group <= 32 (got {})",
+                cfg.n_head / cfg.n_kv
+            );
+            let uma_rem = eff_budget0.map(|b0| b0.saturating_sub(used_before_mslot));
+            Some(GlimmerMultiSlotPool::allocate(
+                &ctx,
+                &stream,
+                &cfg,
+                n_slots,
+                ctx_aligned,
+                scratch.max_rows,
+                glob_kv_q8,
+                nkv,
+                dflash2.is_some(),
+                uma_rem,
+            )?)
+        } else {
+            None
+        };
+        let mslot_alloc_bytes = mslot.as_ref().map_or(0, GlimmerMultiSlotPool::allocated_bytes);
         let uma_allocated_bytes = if is_uma_sm121a {
-            used_after_kv
-                .saturating_add(prefix_snap_total)
-                .saturating_add(mxfp8_alloc_bytes)
+            used_before_mslot.saturating_add(mslot_alloc_bytes)
         } else {
             0
         };
@@ -1409,6 +1648,7 @@ impl GlimmerCuda {
             lm_head_argmax_fused: AtomicBool::new(false),
             vram_baseline_free: free_before,
             uma_allocated_bytes,
+            mslot,
             tp,
             rank1: None,
         })
@@ -2151,6 +2391,30 @@ impl GlimmerCuda {
         known_pos0: usize,
         mm_overrides: &[(usize, &[f32])],
     ) -> Result<()> {
+        self.launch_trunk_body_core(
+            m,
+            head,
+            record_taps,
+            tok_byte_off,
+            frame_byte_off,
+            known_pos0,
+            mm_overrides,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_trunk_body_core(
+        &self,
+        m: usize,
+        head: GlimmerHeadMode,
+        record_taps: bool,
+        tok_byte_off: u64,
+        frame_byte_off: u64,
+        known_pos0: usize,
+        mm_overrides: &[(usize, &[f32])],
+        paged_batch: Option<(&GlimmerMultiSlotPool, usize)>,
+    ) -> Result<()> {
         let local = self.local();
         let h = self.cfg.n_embd as usize;
         let n_ff = local.n_ff(&self.cfg);
@@ -2368,7 +2632,8 @@ impl GlimmerCuda {
         let kq_scale = 1.0f32 / (hd as f32).sqrt();
         let group = nh / nkv;
         let toks_per_cta = (128 / group).max(1);
-        let use_mxfp8_fa3 = self.kernels.sm == Sm::Sm121a
+        let use_mxfp8_fa3 = paged_batch.is_none()
+            && self.kernels.sm == Sm::Sm121a
             && !self.glob_kv_q8
             && self.cfg.head_dim == 128
             && m >= 128
@@ -2382,7 +2647,7 @@ impl GlimmerCuda {
             let swa_floor = known_pos0.saturating_sub(self.cfg.n_swa as usize) & !31;
             ((g_valid & !31) / 32, ((s_valid & !31).max(swa_floor)) / 32)
         } else {
-            if m > GLIMMER_MAX_VERIFY_M {
+            if paged_batch.is_none() && m > GLIMMER_MAX_VERIFY_M {
                 self.clamp_mxfp8_shadow(known_pos0);
             }
             (0, 0)
@@ -2445,181 +2710,293 @@ impl GlimmerCuda {
                 }
             };
 
-            let (kv_ptr, kv_len, layer_kv_q8, n_swa_arg) = if lw.is_swa {
-                (self.d_kv_swa.ptr(), self.swa_ring_len as i32, false, self.cfg.n_swa as i32)
-            } else {
-                (self.d_kv_glob.ptr(), self.ctx_cap as i32, self.glob_kv_q8, 0)
-            };
-            let wide_q256 = self.kernels.sm.has_nvfp4_hw()
-                && !env_flag("LUNATIC_NO_WIDE_M16_ATTN")
-                && m <= GLIMMER_MAX_VERIFY_M
-                && m * group > 128;
-            // Use Split-K GQA Tensor-Core attention not only for `m <= 32` decode/verify,
-            // but also for long-context (`known_pos0 >= 2048`) Global NoPE tail chunks `32 < m <= 512`
-            // (e.g. `m = 158` at 8K or `m = 69` at 128K where non-Split-K FA2 only launches 18..40 CTAs on 188 SMs!).
-            let tail_global_split_k = if !use_mxfp8_fa3 && !lw.is_swa && m > GLIMMER_MAX_VERIFY_M && m <= 512 && known_pos0 >= 2048 {
-                let base_ctas = m.div_ceil(toks_per_cta) * nkv;
-                let target_ctas = (self.kernels.sm_count as usize).saturating_mul(2).max(128);
-                let max_buf_sk = (GLIMMER_PART_ROWS_CAP / m).min(32);
-                if base_ctas < target_ctas && max_buf_sk >= 2 {
-                    target_ctas.div_ceil(base_ctas.max(1)).clamp(2, max_buf_sk)
+            if let Some((ms, max_pos)) = paged_batch {
+                const GL_ATTN_FLAG_PAGED_BATCHED: i32 = 0x20_0000;
+                let (kv_pool_ptr, n_pool_layers, kv_len, layer_kv_q8, n_swa_arg) = if lw.is_swa {
+                    (
+                        ms.d_swa_slots.ptr(),
+                        self.cfg.n_swa_layers() as i32,
+                        ms.swa_ring_len as i32,
+                        false,
+                        self.cfg.n_swa as i32,
+                    )
                 } else {
-                    1
+                    (
+                        ms.d_glob_pages.ptr(),
+                        self.cfg.n_global_layers() as i32,
+                        GLIMMER_KV_PAGE_SIZE as i32,
+                        self.glob_kv_q8,
+                        0,
+                    )
+                };
+                let max_buf_sk = (self.scratch.part_rows_cap / m.max(1)).max(1);
+                let split_k = if m <= GLIMMER_MAX_VERIFY_M {
+                    self.select_decode_split_k(1, lw.is_swa, max_pos).min(max_buf_sk)
+                } else {
+                    let target_ctas = (self.kernels.sm_count as usize * 4).max(192);
+                    let cap_sk = if lw.is_swa { 8 } else { 24 };
+                    target_ctas
+                        .div_ceil((m * nkv).max(1))
+                        .clamp(1, cap_sk)
+                        .min(max_buf_sk)
+                };
+                let paged_flags = (split_k as i32)
+                    | ((layer_kv_q8 as i32) << 16)
+                    | ((lw.use_rope as i32) << 17)
+                    | ((fused_qkvg as i32) << 18)
+                    | (if w4a4_attn_prefill { GL_ATTN_FLAG_BF16_IO } else { 0 })
+                    | GL_ATTN_FLAG_PAGED_BATCHED;
+                let mut pa = GlimmerPagedAttnArgs {
+                    q_out: self.scratch.d_q_out.ptr(),
+                    qkvg_or_q: self.scratch.d_qkvg.ptr(),
+                    k_in: if fused_qkvg { 0 } else { self.scratch.d_k.ptr() },
+                    v_in: if fused_qkvg { 0 } else { self.scratch.d_v.ptr() },
+                    qk_norms: lw.qk_norms.ptr(),
+                    kv_pool: kv_pool_ptr,
+                    row_slots: ms.d_row_slots.ptr(),
+                    row_positions: ms.d_row_positions.ptr(),
+                    page_table: if lw.is_swa { 0 } else { ms.d_page_table.ptr() },
+                    part_o: self.scratch.d_part_o.ptr(),
+                    part_ml: self.scratch.d_part_ml.ptr(),
+                    m: m as i32,
+                    layer_slot: lw.kv_slot as i32,
+                    n_pool_layers,
+                    kv_len,
+                    max_pages_per_slot: ms.max_pages_per_slot as i32,
+                    n_head: nh as i32,
+                    n_kv: nkv as i32,
+                    n_swa: n_swa_arg,
+                    split_k_and_flags: paged_flags,
+                    eps: self.cfg.rms_eps,
+                    rope_base: self.cfg.rope_base,
+                    kq_scale,
+                };
+                let mut red_aa = GlimmerAttnArgs {
+                    q_out: 0,
+                    qkvg_or_q: 0,
+                    k_in: 0,
+                    v_in: 0,
+                    gate_in: gate_ptr,
+                    qk_norms: 0,
+                    kv_cache: 0,
+                    part_o: self.scratch.d_part_o.ptr(),
+                    part_ml: self.scratch.d_part_ml.ptr(),
+                    out_bf16: self.scratch.d_attn_bf16.ptr(),
+                    out_q8: attn_q8_ptr,
+                    out_ds: attn_ds_ptr,
+                    frame: ms.d_row_positions.ptr(),
+                    m: m as i32,
+                    layer_slot: lw.kv_slot as i32,
+                    kv_len,
+                    n_head: nh as i32,
+                    n_kv: nkv as i32,
+                    n_swa: n_swa_arg,
+                    split_k_and_flags: paged_flags,
+                    gate_row_stride: gate_stride,
+                    eps: self.cfg.rms_eps,
+                    rope_base: self.cfg.rope_base,
+                    kq_scale,
+                    _pad: 0,
+                };
+                unsafe {
+                    let qk_gy = if w4a4_attn_prefill && !layer_kv_q8 && m > 1 {
+                        (m as u32).div_ceil(4)
+                    } else {
+                        m as u32
+                    };
+                    self.kernels.launch(
+                        "gl_qk_norm_rope_kv_paged_batched",
+                        &pdl_cfg([(nh + nkv) as u32, qk_gy, 1], [128, 1, 1], &self.stream, use_pdl),
+                        &mut pa,
+                    )?;
+                    self.kernels.launch(
+                        "gl_attn_paged_batched_gqa16_tc_part",
+                        &pdl_cfg([m as u32, nkv as u32, split_k as u32], [256, 1, 1], &self.stream, use_pdl),
+                        &mut pa,
+                    )?;
+                    self.kernels.launch(
+                        "gl_attn_reduce_gate_q8",
+                        &pdl_cfg([nh as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
+                        &mut red_aa,
+                    )?;
                 }
             } else {
-                1
-            };
-            let use_split_k_path = m <= GLIMMER_MAX_VERIFY_M || tail_global_split_k > 1;
-            let split_k = if m <= GLIMMER_MAX_VERIFY_M {
-                self.select_decode_split_k(m, lw.is_swa, known_pos0)
-            } else {
-                tail_global_split_k
-            };
-            let flags = (split_k as i32)
-                | ((layer_kv_q8 as i32) << 16)
-                | ((lw.use_rope as i32) << 17)
-                | ((fused_qkvg as i32) << 18)
-                | ((wide_q256 as i32) << 19)
-                | if w4a4_attn_prefill { GL_ATTN_FLAG_BF16_IO } else { 0 };
-
-            let mut aa = GlimmerAttnArgs {
-                q_out: self.scratch.d_q_out.ptr(),
-                qkvg_or_q: self.scratch.d_qkvg.ptr(),
-                k_in: if fused_qkvg { 0 } else { self.scratch.d_k.ptr() },
-                v_in: if fused_qkvg { 0 } else { self.scratch.d_v.ptr() },
-                gate_in: gate_ptr,
-                qk_norms: lw.qk_norms.ptr(),
-                kv_cache: kv_ptr,
-                part_o: self.scratch.d_part_o.ptr(),
-                part_ml: self.scratch.d_part_ml.ptr(),
-                out_bf16: self.scratch.d_attn_bf16.ptr(),
-                out_q8: attn_q8_ptr,
-                out_ds: attn_ds_ptr,
-                frame: self.scratch.d_frame.ptr() + frame_byte_off,
-                m: m as i32,
-                layer_slot: lw.kv_slot as i32,
-                kv_len,
-                n_head: nh as i32,
-                n_kv: nkv as i32,
-                n_swa: n_swa_arg,
-                split_k_and_flags: flags,
-                gate_row_stride: gate_stride,
-                eps: self.cfg.rms_eps,
-                rope_base: self.cfg.rope_base,
-                kq_scale,
-                _pad: 0,
-            };
-
-            unsafe {
-                let qk_gy = if w4a4_attn_prefill && !layer_kv_q8 && m > 1 {
-                    (m as u32).div_ceil(4)
+                let (kv_ptr, kv_len, layer_kv_q8, n_swa_arg) = if lw.is_swa {
+                    (self.d_kv_swa.ptr(), self.swa_ring_len as i32, false, self.cfg.n_swa as i32)
                 } else {
-                    m as u32
+                    (self.d_kv_glob.ptr(), self.ctx_cap as i32, self.glob_kv_q8, 0)
                 };
-                self.kernels.launch(
-                    "gl_qk_norm_rope_kv",
-                    &pdl_cfg([(nh + nkv) as u32, qk_gy, 1], [128, 1, 1], &self.stream, use_pdl),
-                    &mut aa,
-                )?;
-                if use_mxfp8_fa3 {
-                    let shadow = self.mxfp8_kv_shadow.as_ref().unwrap();
-                    let (shadow_ptr, blk32_start) = if lw.is_swa {
-                        (shadow.d_swa.ptr(), swa_blk32_start)
+                let wide_q256 = self.kernels.sm.has_nvfp4_hw()
+                    && !env_flag("LUNATIC_NO_WIDE_M16_ATTN")
+                    && m <= GLIMMER_MAX_VERIFY_M
+                    && m * group > 128;
+                // Use Split-K GQA Tensor-Core attention not only for `m <= 32` decode/verify,
+                // but also for long-context (`known_pos0 >= 2048`) Global NoPE tail chunks `32 < m <= 512`
+                // (e.g. `m = 158` at 8K or `m = 69` at 128K where non-Split-K FA2 only launches 18..40 CTAs on 188 SMs!).
+                let tail_global_split_k = if !use_mxfp8_fa3 && !lw.is_swa && m > GLIMMER_MAX_VERIFY_M && m <= 512 && known_pos0 >= 2048 {
+                    let base_ctas = m.div_ceil(toks_per_cta) * nkv;
+                    let target_ctas = (self.kernels.sm_count as usize).saturating_mul(2).max(128);
+                    let max_buf_sk = (GLIMMER_PART_ROWS_CAP / m).min(32);
+                    if base_ctas < target_ctas && max_buf_sk >= 2 {
+                        target_ctas.div_ceil(base_ctas.max(1)).clamp(2, max_buf_sk)
                     } else {
-                        (shadow.d_glob.ptr(), glob_blk32_start)
-                    };
-                    let end_blk32 = pack_end.div_ceil(32);
-                    if end_blk32 > blk32_start {
-                        let num_blks32 = end_blk32 - blk32_start;
-                        let mut pack_args = GlimmerDf2Args {
-                            p0: kv_ptr,
-                            p1: shadow_ptr,
-                            i0: lw.kv_slot as i32,
-                            i1: kv_len,
-                            i2: nkv as i32,
-                            i3: i32::from(lw.is_swa),
-                            i4: blk32_start as i32,
-                            i5: pack_end as i32,
-                            ..Default::default()
-                        };
-                        self.kernels.launch(
-                            "gl_pack_kv_mxfp8_from_fp16_sm120",
-                            &LaunchConfig::new([num_blks32 as u32, nkv as u32, 1], [128, 1, 1], &self.stream),
-                            &mut pack_args,
-                        )?;
+                        1
                     }
-                    // GB10 micro-timing (`M = 4096`): 8-tok `2 CTAs/SM` hides `__syncthreads()` across co-resident CTAs (`12-23%` faster than `1 CTA/SM` q256).
-                    let use_mxfp8_fa3_q256 = match std::env::var("LUNATIC_MXFP8_FA3_Q256").ok().as_deref() {
-                        Some("1" | "true" | "on") => true,
-                        Some("0" | "false" | "off") => false,
-                        _ => false,
+                } else {
+                    1
+                };
+                let use_split_k_path = m <= GLIMMER_MAX_VERIFY_M || tail_global_split_k > 1;
+                let split_k = if m <= GLIMMER_MAX_VERIFY_M {
+                    self.select_decode_split_k(m, lw.is_swa, known_pos0)
+                } else {
+                    tail_global_split_k
+                };
+                let flags = (split_k as i32)
+                    | ((layer_kv_q8 as i32) << 16)
+                    | ((lw.use_rope as i32) << 17)
+                    | ((fused_qkvg as i32) << 18)
+                    | ((wide_q256 as i32) << 19)
+                    | if w4a4_attn_prefill { GL_ATTN_FLAG_BF16_IO } else { 0 };
+
+                let mut aa = GlimmerAttnArgs {
+                    q_out: self.scratch.d_q_out.ptr(),
+                    qkvg_or_q: self.scratch.d_qkvg.ptr(),
+                    k_in: if fused_qkvg { 0 } else { self.scratch.d_k.ptr() },
+                    v_in: if fused_qkvg { 0 } else { self.scratch.d_v.ptr() },
+                    gate_in: gate_ptr,
+                    qk_norms: lw.qk_norms.ptr(),
+                    kv_cache: kv_ptr,
+                    part_o: self.scratch.d_part_o.ptr(),
+                    part_ml: self.scratch.d_part_ml.ptr(),
+                    out_bf16: self.scratch.d_attn_bf16.ptr(),
+                    out_q8: attn_q8_ptr,
+                    out_ds: attn_ds_ptr,
+                    frame: self.scratch.d_frame.ptr() + frame_byte_off,
+                    m: m as i32,
+                    layer_slot: lw.kv_slot as i32,
+                    kv_len,
+                    n_head: nh as i32,
+                    n_kv: nkv as i32,
+                    n_swa: n_swa_arg,
+                    split_k_and_flags: flags,
+                    gate_row_stride: gate_stride,
+                    eps: self.cfg.rms_eps,
+                    rope_base: self.cfg.rope_base,
+                    kq_scale,
+                    _pad: 0,
+                };
+
+                unsafe {
+                    let qk_gy = if w4a4_attn_prefill && !layer_kv_q8 && m > 1 {
+                        (m as u32).div_ceil(4)
+                    } else {
+                        m as u32
                     };
-                    aa.kv_cache = shadow_ptr;
-                    if use_mxfp8_fa3_q256 {
+                    self.kernels.launch(
+                        "gl_qk_norm_rope_kv",
+                        &pdl_cfg([(nh + nkv) as u32, qk_gy, 1], [128, 1, 1], &self.stream, use_pdl),
+                        &mut aa,
+                    )?;
+                    if use_mxfp8_fa3 {
+                        let shadow = self.mxfp8_kv_shadow.as_ref().unwrap();
+                        let (shadow_ptr, blk32_start) = if lw.is_swa {
+                            (shadow.d_swa.ptr(), swa_blk32_start)
+                        } else {
+                            (shadow.d_glob.ptr(), glob_blk32_start)
+                        };
+                        let end_blk32 = pack_end.div_ceil(32);
+                        if end_blk32 > blk32_start {
+                            let num_blks32 = end_blk32 - blk32_start;
+                            let mut pack_args = GlimmerDf2Args {
+                                p0: kv_ptr,
+                                p1: shadow_ptr,
+                                i0: lw.kv_slot as i32,
+                                i1: kv_len,
+                                i2: nkv as i32,
+                                i3: i32::from(lw.is_swa),
+                                i4: blk32_start as i32,
+                                i5: pack_end as i32,
+                                ..Default::default()
+                            };
+                            self.kernels.launch(
+                                "gl_pack_kv_mxfp8_from_fp16_sm120",
+                                &LaunchConfig::new([num_blks32 as u32, nkv as u32, 1], [128, 1, 1], &self.stream),
+                                &mut pack_args,
+                            )?;
+                        }
+                        // GB10 micro-timing (`M = 4096`): 8-tok `2 CTAs/SM` hides `__syncthreads()` across co-resident CTAs (`12-23%` faster than `1 CTA/SM` q256).
+                        let use_mxfp8_fa3_q256 = match std::env::var("LUNATIC_MXFP8_FA3_Q256").ok().as_deref() {
+                            Some("1" | "true" | "on") => true,
+                            Some("0" | "false" | "off") => false,
+                            _ => false,
+                        };
+                        aa.kv_cache = shadow_ptr;
+                        if use_mxfp8_fa3_q256 {
+                            let toks_per_cta_256 = (256 / group).max(1);
+                            let gx = (m as u32).div_ceil(toks_per_cta_256 as u32);
+                            self.kernels.launch(
+                                "gl_attn_prefill_mxfp8_q256_sm120",
+                                &LaunchConfig::new([gx, nkv as u32, 1], [512, 1, 1], &self.stream),
+                                &mut aa,
+                            )?;
+                        } else {
+                            let gx = (m as u32).div_ceil(toks_per_cta as u32);
+                            self.kernels.launch(
+                                "gl_attn_prefill_mxfp8_sm120",
+                                &LaunchConfig::new([gx, nkv as u32, 1], [256, 1, 1], &self.stream),
+                                &mut aa,
+                            )?;
+                        }
+                    } else if use_split_k_path {
+                        if wide_q256 {
+                            let wide_toks = (256 / group).max(1);
+                            let gx = (m as u32).div_ceil(wide_toks as u32);
+                            self.kernels.launch(
+                                "gl_attn_gqa16_tc_part_m16",
+                                &pdl_cfg([gx, nkv as u32, split_k as u32], [512, 1, 1], &self.stream, use_pdl),
+                                &mut aa,
+                            )?;
+                        } else {
+                            let gx = (m as u32).div_ceil(toks_per_cta as u32);
+                            self.kernels.launch(
+                                "gl_attn_gqa16_tc_part",
+                                &pdl_cfg([gx, nkv as u32, split_k as u32], [256, 1, 1], &self.stream, use_pdl),
+                                &mut aa,
+                            )?;
+                        }
+                        self.kernels.launch(
+                            "gl_attn_reduce_gate_q8",
+                            &pdl_cfg([nh as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
+                            &mut aa,
+                        )?;
+                    } else if !lw.is_swa
+                        && !layer_kv_q8
+                        && self.kernels.sm.cc_num() >= 120
+                        && m >= 64
+                        && known_pos0 + m >= 2048
+                        && env_flag("LUNATIC_FA2_Q256")
+                        && !env_flag("LUNATIC_NO_FA2_Q256")
+                    {
                         let toks_per_cta_256 = (256 / group).max(1);
                         let gx = (m as u32).div_ceil(toks_per_cta_256 as u32);
                         self.kernels.launch(
-                            "gl_attn_prefill_mxfp8_q256_sm120",
+                            "gl_attn_prefill_tc_q256",
                             &LaunchConfig::new([gx, nkv as u32, 1], [512, 1, 1], &self.stream),
                             &mut aa,
                         )?;
                     } else {
                         let gx = (m as u32).div_ceil(toks_per_cta as u32);
+                        let pf_kname = if layer_kv_q8 || (known_pos0 == 0 && m < 256) {
+                            "gl_attn_prefill_q8_tc"
+                        } else {
+                            "gl_attn_prefill_tc"
+                        };
                         self.kernels.launch(
-                            "gl_attn_prefill_mxfp8_sm120",
+                            pf_kname,
                             &LaunchConfig::new([gx, nkv as u32, 1], [256, 1, 1], &self.stream),
                             &mut aa,
                         )?;
                     }
-                } else if use_split_k_path {
-                    if wide_q256 {
-                        let wide_toks = (256 / group).max(1);
-                        let gx = (m as u32).div_ceil(wide_toks as u32);
-                        self.kernels.launch(
-                            "gl_attn_gqa16_tc_part_m16",
-                            &pdl_cfg([gx, nkv as u32, split_k as u32], [512, 1, 1], &self.stream, use_pdl),
-                            &mut aa,
-                        )?;
-                    } else {
-                        let gx = (m as u32).div_ceil(toks_per_cta as u32);
-                        self.kernels.launch(
-                            "gl_attn_gqa16_tc_part",
-                            &pdl_cfg([gx, nkv as u32, split_k as u32], [256, 1, 1], &self.stream, use_pdl),
-                            &mut aa,
-                        )?;
-                    }
-                    self.kernels.launch(
-                        "gl_attn_reduce_gate_q8",
-                        &pdl_cfg([nh as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
-                        &mut aa,
-                    )?;
-                } else if !lw.is_swa
-                    && !layer_kv_q8
-                    && self.kernels.sm.cc_num() >= 120
-                    && m >= 64
-                    && known_pos0 + m >= 2048
-                    && env_flag("LUNATIC_FA2_Q256")
-                    && !env_flag("LUNATIC_NO_FA2_Q256")
-                {
-                    let toks_per_cta_256 = (256 / group).max(1);
-                    let gx = (m as u32).div_ceil(toks_per_cta_256 as u32);
-                    self.kernels.launch(
-                        "gl_attn_prefill_tc_q256",
-                        &LaunchConfig::new([gx, nkv as u32, 1], [512, 1, 1], &self.stream),
-                        &mut aa,
-                    )?;
-                } else {
-                    let gx = (m as u32).div_ceil(toks_per_cta as u32);
-                    let pf_kname = if layer_kv_q8 || (known_pos0 == 0 && m < 256) {
-                        "gl_attn_prefill_q8_tc"
-                    } else {
-                        "gl_attn_prefill_tc"
-                    };
-                    self.kernels.launch(
-                        pf_kname,
-                        &LaunchConfig::new([gx, nkv as u32, 1], [256, 1, 1], &self.stream),
-                        &mut aa,
-                    )?;
                 }
             }
 
@@ -3003,30 +3380,51 @@ impl GlimmerCuda {
         // Fused two-stage greedy `NVFP4` `w_output` argmax (`0` `[M, vocab]` F32 `d_logits` write/read).
         if self.tp.is_none()
             && is_argmax_head
-            && (1..=GLIMMER_MAX_BURST_M).contains(&head_m)
+            && (1..=self.scratch.head_rows_cap).contains(&head_m)
             && self.weights.w_output.nvfp4_rep_sm120
             && self.cfg.logit_scale > 0.0
             && self.cfg.final_logit_softcapping >= 0.0
             && !env_flag("LUNATIC_NO_FUSED_NVFP4_ARGMAX")
-            && self.weights.w_output.launch_nvfp4_w4a16_greedy_argmax(
+        {
+            let chunk_cap = if self.kernels.sm == Sm::Sm121a { 64usize } else { 32usize };
+            let first_take = head_m.min(chunk_cap);
+            if self.weights.w_output.launch_nvfp4_w4a16_greedy_argmax(
                 &self.kernels,
                 &self.stream,
                 self.scratch.d_xn_bf16.ptr() + bf_off,
-                head_m,
+                first_take,
                 self.scratch.d_arg_vals.ptr(),
                 self.scratch.d_arg_idxs.ptr(),
                 self.scratch.d_next_ids.ptr(),
-            )?
-        {
-            self.lm_head_argmax_fused.store(true, Ordering::Relaxed);
-            return Ok(());
+            )? {
+                let mut done = first_take;
+                while done < head_m {
+                    let take = (head_m - done).min(chunk_cap);
+                    let ok = self.weights.w_output.launch_nvfp4_w4a16_greedy_argmax(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_xn_bf16.ptr() + bf_off + (done * h * 2) as u64,
+                        take,
+                        self.scratch.d_arg_vals.ptr(),
+                        self.scratch.d_arg_idxs.ptr(),
+                        self.scratch.d_next_ids.ptr() + (done * 4) as u64,
+                    )?;
+                    ensure!(
+                        ok,
+                        "chunked launch_nvfp4_w4a16_greedy_argmax returned false at offset {done}/{head_m}"
+                    );
+                    done += take;
+                }
+                self.lm_head_argmax_fused.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
         }
 
-        // Fast 4-bit `Q6KP` / `Q8P` screened greedy argmax (`M = 1..64`, chunked `<= 16` rows per call).
+        // Fast 4-bit `Q6KP` / `Q8P` screened greedy argmax (`M = 1..head_rows_cap`, chunked `<= 16` rows per call).
         // `softcap * tanh(z * logit_scale / softcap)` is strictly monotonically increasing for `logit_scale > 0`.
         if self.tp.is_none()
             && matches!(head, GlimmerHeadMode::LastArgmax | GlimmerHeadMode::VerifyArgmaxAll)
-            && (1..=GLIMMER_MAX_BURST_M).contains(&head_m)
+            && (1..=self.scratch.head_rows_cap).contains(&head_m)
             && (self.weights.w_output.is_q6kp() || self.weights.w_output.is_q8p())
             && self.cfg.logit_scale > 0.0
             && self.cfg.final_logit_softcapping >= 0.0
@@ -4798,6 +5196,700 @@ impl GlimmerCuda {
         }
         let _ = self.save_prefix_ckpt();
         Ok((emitted, stats))
+    }
+
+    pub fn num_slots(&self) -> usize {
+        self.mslot.as_ref().map_or(1, |m| m.n_slots)
+    }
+
+    pub fn slot_ctx_cap(&self) -> usize {
+        self.mslot.as_ref().map_or(self.ctx_cap, |m| m.slot_ctx_cap)
+    }
+
+    pub fn free_global_kv_pages(&self) -> Option<(usize, usize)> {
+        self.mslot.as_ref().map(|m| (m.free_pages.len(), m.total_pages))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn taps_bf16_ptr(&self) -> u64 {
+        self.scratch.d_taps_bf16.ptr()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn logits_f32_ptr(&self) -> u64 {
+        self.scratch.d_logits.ptr()
+    }
+
+    pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
+        let Some(ref mut ms) = self.mslot else {
+            ensure!(slot == 0, "slot {slot} >= num_slots 1");
+            return self.reset();
+        };
+        ensure!(slot < ms.n_slots, "slot {slot} >= num_slots {}", ms.n_slots);
+        if ms.free_slot_pages_host(slot) {
+            self.ctx.bind()?;
+            let mp = ms.max_pages_per_slot;
+            let slice = &ms.host_page_table[slot * mp..(slot + 1) * mp];
+            ms.d_page_table
+                .write_async(slot * mp * 4, bytemuck::cast_slice(slice), &self.stream)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_mslot_pages_for_rows(
+        &mut self,
+        row_slots: &[usize],
+        row_positions: &[usize],
+    ) -> Result<usize> {
+        let m = row_slots.len();
+        ensure!(
+            m == row_positions.len() && (1..=self.scratch.max_rows).contains(&m),
+            "ensure_mslot_pages_for_rows invalid row count m={m} (pos_len={}, max_rows={})",
+            row_positions.len(),
+            self.scratch.max_rows
+        );
+        ensure!(self.tp.is_none(), "GlimmerCuda multi-slot requires TP=1");
+        let Some(ref mut ms) = self.mslot else {
+            bail!("GlimmerCuda multi-slot pool not initialized (n_slots == 1)");
+        };
+        let mut slot_max_end = [0usize; GLIMMER_MAX_SLOTS];
+        let mut max_pos = 0usize;
+        for (&sl, &pos) in row_slots.iter().zip(row_positions.iter()) {
+            ensure!(sl < ms.n_slots, "slot {sl} >= num_slots {}", ms.n_slots);
+            ensure!(
+                pos < ms.slot_ctx_cap,
+                "slot {sl} position {pos} >= slot_ctx_cap {}",
+                ms.slot_ctx_cap
+            );
+            slot_max_end[sl] = slot_max_end[sl].max(pos + 1);
+            max_pos = max_pos.max(pos);
+        }
+
+        let mut total_add = 0usize;
+        for (sl, &end_len) in slot_max_end[..ms.n_slots].iter().enumerate() {
+            if end_len > 0 {
+                let want_pages = end_len.div_ceil(GLIMMER_KV_PAGE_SIZE);
+                total_add += want_pages.saturating_sub(ms.slot_pages[sl].len());
+            }
+        }
+        ensure!(
+            total_add <= ms.free_pages.len(),
+            "GlimmerCuda Global KV page pool exhausted: need {total_add} page(s) ({} tok/page), free={}/{}",
+            GLIMMER_KV_PAGE_SIZE,
+            ms.free_pages.len(),
+            ms.total_pages
+        );
+
+        if total_add > 0 {
+            self.ctx.bind()?;
+            let mp = ms.max_pages_per_slot;
+            for (sl, &end_len) in slot_max_end[..ms.n_slots].iter().enumerate() {
+                if end_len == 0 {
+                    continue;
+                }
+                let want_pages = end_len.div_ceil(GLIMMER_KV_PAGE_SIZE);
+                let cur_pages = ms.slot_pages[sl].len();
+                if want_pages > cur_pages {
+                    let base = sl * mp;
+                    for lp in cur_pages..want_pages {
+                        let phys = ms.free_pages.pop().expect("prechecked free_pages");
+                        ms.slot_pages[sl].push(phys);
+                        ms.host_page_table[base + lp] = phys;
+                    }
+                    let slice = &ms.host_page_table[base + cur_pages..base + want_pages];
+                    ms.d_page_table.write_async(
+                        (base + cur_pages) * 4,
+                        bytemuck::cast_slice(slice),
+                        &self.stream,
+                    )?;
+                }
+            }
+            debug_assert_eq!(
+                ms.free_pages.len() + ms.slot_pages.iter().map(Vec::len).sum::<usize>(),
+                ms.total_pages
+            );
+        }
+        Ok(max_pos)
+    }
+
+    /// Enqueue a general multi-slot paged target forward pass over `m = row_toks.len()` rows
+    /// `(row_slots[r], row_positions[r], row_toks[r])` (`M = B` plain decode, `M = B * W` batched
+    /// `DFlash-2` verification, or chunked multi-slot prefill).
+    pub(crate) fn enqueue_paged_batched_forward(
+        &mut self,
+        row_slots: &[usize],
+        row_positions: &[usize],
+        row_toks: &[u32],
+        head: GlimmerHeadMode,
+        record_taps: bool,
+    ) -> Result<()> {
+        let m = row_toks.len();
+        ensure!(
+            m == row_slots.len() && m == row_positions.len() && (1..=self.scratch.max_rows).contains(&m),
+            "enqueue_paged_batched_forward invalid lengths: toks={} slots={} pos={} max_rows={}",
+            m,
+            row_slots.len(),
+            row_positions.len(),
+            self.scratch.max_rows
+        );
+        if matches!(
+            head,
+            GlimmerHeadMode::VerifyArgmaxAll | GlimmerHeadMode::VerifyLogitsAll | GlimmerHeadMode::AllLogitsScaled
+        ) {
+            ensure!(
+                m <= self.scratch.head_rows_cap,
+                "enqueue_paged_batched_forward head_m={m} exceeds head_rows_cap={}",
+                self.scratch.head_rows_cap
+            );
+        }
+        let vocab = self.cfg.vocab_size as usize;
+        for &tok in row_toks {
+            ensure!((tok as usize) < vocab, "invalid token id {tok} >= vocab {vocab}");
+        }
+
+        let max_pos = self.ensure_mslot_pages_for_rows(row_slots, row_positions)?;
+        self.ctx.bind()?;
+
+        let tok_i32: Vec<i32> = row_toks.iter().map(|&t| t as i32).collect();
+        let sl_i32: Vec<i32> = row_slots.iter().map(|&s| s as i32).collect();
+        let pos_i32: Vec<i32> = row_positions.iter().map(|&p| p as i32).collect();
+        self.scratch
+            .d_tokens
+            .write_async(0, bytemuck::cast_slice(&tok_i32), &self.stream)?;
+        {
+            let ms = self.mslot.as_ref().expect("mslot");
+            ms.d_row_slots
+                .write_async(0, bytemuck::cast_slice(&sl_i32), &self.stream)?;
+            ms.d_row_positions
+                .write_async(0, bytemuck::cast_slice(&pos_i32), &self.stream)?;
+        }
+        let ms = self.mslot.as_ref().expect("mslot");
+        self.launch_trunk_body_core(m, head, record_taps, 0, 0, 0, &[], Some((ms, max_pos)))
+    }
+
+    pub(crate) fn read_batched_argmax_ids(&self, m: usize) -> Result<Vec<u32>> {
+        ensure!(
+            (1..=self.scratch.head_rows_cap).contains(&m),
+            "read_batched_argmax_ids m={m} out of 1..={}",
+            self.scratch.head_rows_cap
+        );
+        self.stream.synchronize()?;
+        let mut out = vec![0u32; m];
+        self.scratch
+            .d_next_ids
+            .read(0, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+
+    pub(crate) fn sample_batched_rows_gpu(
+        &self,
+        m: usize,
+        samples: &[Option<(CudaSampleCfg, u64)>],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            samples.len() == m && (1..=self.scratch.head_rows_cap).contains(&m),
+            "sample_batched_rows_gpu m={m} samples_len={} cap={}",
+            samples.len(),
+            self.scratch.head_rows_cap
+        );
+        ensure!(self.tp.is_none(), "GlimmerCuda GPU row sampling requires TP=1");
+        let mut params = vec![[0.0f32; 4]; m];
+        let mut seeds = vec![0u64; m];
+        for (i, samp) in samples.iter().enumerate() {
+            if let Some((cfg, seed)) = samp {
+                params[i] = [
+                    cfg.temp,
+                    cfg.top_p,
+                    cfg.min_p,
+                    crate::host::clamp_gpu_sample_top_k_f32(cfg.top_k),
+                ];
+                seeds[i] = inkling_sample_seed(*seed, 0);
+            }
+        }
+        self.scratch
+            .d_sample_temps
+            .write_async(0, bytemuck::cast_slice(&params), &self.stream)?;
+        self.scratch
+            .d_sample_seeds
+            .write_async(0, bytemuck::cast_slice(&seeds), &self.stream)?;
+        let vocab = self.cfg.vocab_size as i32;
+        let mut sa = Ink2VocabRedArgs {
+            logits: self.scratch.d_logits.ptr(),
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: self.scratch.d_sample_ids.ptr(),
+            temp_ptr: self.scratch.d_sample_temps.ptr(),
+            rng_ptr: self.scratch.d_sample_seeds.ptr(),
+            rows: m as i32,
+            vocab_size: vocab,
+            unpadded_vocab: vocab,
+            num_parts: 0,
+        };
+        unsafe {
+            self.kernels.launch(
+                "ink2_sample_rows_f32",
+                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
+                &mut sa,
+            )?;
+        }
+        self.stream.synchronize()?;
+        let mut out_i32 = vec![0i32; m];
+        self.scratch
+            .d_sample_ids
+            .read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        Ok(out_i32.into_iter().map(|v| v as u32).collect())
+    }
+
+    fn sample_single_logit_row_gpu(
+        &self,
+        row_idx: usize,
+        sample: Option<(CudaSampleCfg, u64)>,
+    ) -> Result<u32> {
+        let mut cfg_row = [0.0f32; 4];
+        let mut seed_val = 0u64;
+        if let Some((cfg, seed)) = sample {
+            cfg_row = [
+                cfg.temp,
+                cfg.top_p,
+                cfg.min_p,
+                crate::host::clamp_gpu_sample_top_k_f32(cfg.top_k),
+            ];
+            seed_val = inkling_sample_seed(seed, 0);
+        }
+        self.scratch
+            .d_sample_temps
+            .write_async(0, bytemuck::cast_slice(&cfg_row), &self.stream)?;
+        self.scratch
+            .d_sample_seeds
+            .write_async(0, &seed_val.to_le_bytes(), &self.stream)?;
+        let vocab = self.cfg.vocab_size as usize;
+        let mut sa = Ink2VocabRedArgs {
+            logits: self.scratch.d_logits.ptr() + (row_idx * vocab * 4) as u64,
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: self.scratch.d_sample_ids.ptr(),
+            temp_ptr: self.scratch.d_sample_temps.ptr(),
+            rng_ptr: self.scratch.d_sample_seeds.ptr(),
+            rows: 1,
+            vocab_size: vocab as i32,
+            unpadded_vocab: vocab as i32,
+            num_parts: 0,
+        };
+        unsafe {
+            self.kernels.launch(
+                "ink2_sample_rows_f32",
+                &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream),
+                &mut sa,
+            )?;
+        }
+        self.stream.synchronize()?;
+        let mut out_i32 = [0i32; 1];
+        self.scratch
+            .d_sample_ids
+            .read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        Ok(out_i32[0] as u32)
+    }
+
+    fn clone_mslot_kv(&self, dst_slot: usize, src_slot: usize) -> Result<()> {
+        let ms = self.mslot.as_ref().expect("mslot");
+        if dst_slot == src_slot {
+            return Ok(());
+        }
+        if ms.swa_slot_bytes > 0 {
+            copy_dtod_async(
+                ms.d_swa_slots.ptr() + (dst_slot * ms.swa_slot_bytes) as u64,
+                ms.d_swa_slots.ptr() + (src_slot * ms.swa_slot_bytes) as u64,
+                ms.swa_slot_bytes,
+                &self.stream,
+            )?;
+        }
+        if ms.page_bytes > 0 {
+            let src_pages = &ms.slot_pages[src_slot];
+            let dst_pages = &ms.slot_pages[dst_slot];
+            ensure!(
+                src_pages.len() == dst_pages.len(),
+                "clone_mslot_kv page count mismatch: src={} dst={}",
+                src_pages.len(),
+                dst_pages.len()
+            );
+            for (&sp, &dp) in src_pages.iter().zip(dst_pages.iter()) {
+                copy_dtod_async(
+                    ms.d_glob_pages.ptr() + (dp as usize * ms.page_bytes) as u64,
+                    ms.d_glob_pages.ptr() + (sp as usize * ms.page_bytes) as u64,
+                    ms.page_bytes,
+                    &self.stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prefill_ragged_slots(
+        &mut self,
+        reqs: &[(usize, &[u32], Option<(CudaSampleCfg, u64)>)],
+    ) -> Result<Vec<u32>> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure!(self.tp.is_none(), "GlimmerCuda::prefill_ragged_slots requires TP=1");
+        let (n_slots, slot_ctx_cap, swa_ring_len) = {
+            let Some(ref ms) = self.mslot else {
+                bail!("prefill_ragged_slots requires multi-slot GlimmerCuda (n_slots >= 2)");
+            };
+            (ms.n_slots, ms.slot_ctx_cap, ms.swa_ring_len)
+        };
+        let vocab = self.cfg.vocab_size as usize;
+        let mut seen_slots = [false; GLIMMER_MAX_SLOTS];
+        for &(sl, ids, _) in reqs {
+            ensure!(sl < n_slots, "slot {sl} >= n_slots {n_slots}");
+            ensure!(!seen_slots[sl], "duplicate slot {sl} in prefill_ragged_slots");
+            seen_slots[sl] = true;
+            ensure!(
+                !ids.is_empty() && ids.len() <= slot_ctx_cap,
+                "prompt len {} invalid for slot_ctx_cap {slot_ctx_cap}",
+                ids.len()
+            );
+            for &id in ids {
+                ensure!((id as usize) < vocab, "invalid token id {id} >= vocab {vocab}");
+            }
+        }
+
+        // Atomic pre-check across the entire admission wave BEFORE freeing or allocating any page!
+        {
+            let ms = self.mslot.as_ref().expect("mslot");
+            let reclaimable: usize = reqs.iter().map(|&(sl, _, _)| ms.slot_pages[sl].len()).sum();
+            let total_needed: usize = reqs
+                .iter()
+                .map(|&(_, ids, _)| ids.len().div_ceil(GLIMMER_KV_PAGE_SIZE))
+                .sum();
+            let available = ms.free_pages.len() + reclaimable;
+            ensure!(
+                total_needed <= available,
+                "GlimmerCuda Global KV page pool exhausted on prefill_ragged_slots: need {total_needed} page(s) ({} tok/page), available={available}/{}",
+                GLIMMER_KV_PAGE_SIZE,
+                ms.total_pages
+            );
+        }
+
+        self.ctx.bind()?;
+        {
+            let ms = self.mslot.as_mut().expect("mslot");
+            let mp = ms.max_pages_per_slot;
+            for &(sl, _, _) in reqs {
+                ms.free_slot_pages_host(sl);
+            }
+            for &(sl, ids, _) in reqs {
+                let want_pages = ids.len().div_ceil(GLIMMER_KV_PAGE_SIZE);
+                let base = sl * mp;
+                for lp in 0..want_pages {
+                    let phys = ms.free_pages.pop().expect("prechecked free_pages");
+                    ms.slot_pages[sl].push(phys);
+                    ms.host_page_table[base + lp] = phys;
+                }
+                let slice = &ms.host_page_table[base..base + mp];
+                ms.d_page_table
+                    .write_async(base * 4, bytemuck::cast_slice(slice), &self.stream)?;
+            }
+            debug_assert_eq!(
+                ms.free_pages.len() + ms.slot_pages.iter().map(Vec::len).sum::<usize>(),
+                ms.total_pages
+            );
+        }
+
+        let run_res: Result<Vec<u32>> = (|| {
+            let mut first_toks = vec![0u32; reqs.len()];
+            let mut groups: Vec<(&[u32], Vec<usize>)> = Vec::new();
+            for (idx, &(_, ids, _)) in reqs.iter().enumerate() {
+                if let Some(g) = groups.iter_mut().find(|(p, _)| *p == ids) {
+                    g.1.push(idx);
+                } else {
+                    groups.push((ids, vec![idx]));
+                }
+            }
+
+            let n_swa = self.cfg.n_swa as usize;
+            let trunk_nvfp4_rep = self
+                .weights
+                .layers
+                .first()
+                .is_some_and(|l| l.w_o.nvfp4_rep_sm120);
+            let short_pack_cap = if trunk_nvfp4_rep {
+                32usize.min(self.chunk).min(swa_ring_len).min(self.scratch.head_rows_cap)
+            } else {
+                0
+            };
+
+            let mut done_group = vec![false; groups.len()];
+            let mut row_slots_buf = Vec::new();
+            let mut row_pos_buf = Vec::new();
+            let mut row_toks_buf = Vec::new();
+
+            // Pack multiple short distinct prompts (`<= 32` tokens total on `smallm` NVFP4) into one
+            // ragged `(row_slots, row_positions)` wave with zero cross-row reduction-tree change!
+            if short_pack_cap >= 2 {
+                let mut gi = 0usize;
+                while gi < groups.len() {
+                    if done_group[gi] || groups[gi].0.len() > short_pack_cap {
+                        gi += 1;
+                        continue;
+                    }
+                    row_slots_buf.clear();
+                    row_pos_buf.clear();
+                    row_toks_buf.clear();
+                    let mut packed: Vec<(usize, usize)> = Vec::new(); // (group_idx, last_row_idx)
+                    let mut any_sampled = false;
+                    for (gj, item) in groups.iter().enumerate().skip(gi) {
+                        if done_group[gj]
+                            || item.0.len() > short_pack_cap
+                            || row_toks_buf.len() + item.0.len() > short_pack_cap
+                        {
+                            continue;
+                        }
+                        let lead_sl = reqs[item.1[0]].0;
+                        row_slots_buf.extend(std::iter::repeat_n(lead_sl, item.0.len()));
+                        row_pos_buf.extend(0..item.0.len());
+                        row_toks_buf.extend_from_slice(item.0);
+                        if item.1.iter().any(|&i| reqs[i].2.is_some_and(|(c, _)| c.temp > 0.0)) {
+                            any_sampled = true;
+                        }
+                        packed.push((gj, row_toks_buf.len() - 1));
+                    }
+                    if packed.len() >= 2 {
+                        let head = if any_sampled {
+                            GlimmerHeadMode::AllLogitsScaled
+                        } else {
+                            GlimmerHeadMode::VerifyArgmaxAll
+                        };
+                        self.enqueue_paged_batched_forward(
+                            &row_slots_buf,
+                            &row_pos_buf,
+                            &row_toks_buf,
+                            head,
+                            false,
+                        )?;
+                        let argmaxes = if !any_sampled {
+                            Some(self.read_batched_argmax_ids(row_toks_buf.len())?)
+                        } else {
+                            None
+                        };
+                        for &(gj, last_row) in &packed {
+                            done_group[gj] = true;
+                            let (ids, ref idxs) = groups[gj];
+                            let lead_sl = reqs[idxs[0]].0;
+                            self.mslot.as_mut().expect("mslot").slot_pos[lead_sl] = ids.len();
+                            for &dup_i in &idxs[1..] {
+                                let dup_sl = reqs[dup_i].0;
+                                self.clone_mslot_kv(dup_sl, lead_sl)?;
+                                self.mslot.as_mut().expect("mslot").slot_pos[dup_sl] = ids.len();
+                            }
+                            if let Some(ref preds) = argmaxes {
+                                let t0 = preds[last_row];
+                                for &idx in idxs {
+                                    first_toks[idx] = t0;
+                                }
+                            } else {
+                                for &idx in idxs {
+                                    first_toks[idx] = self.sample_single_logit_row_gpu(last_row, reqs[idx].2)?;
+                                }
+                            }
+                        }
+                    }
+                    gi += 1;
+                }
+            }
+
+            for (gi, (ids, idxs)) in groups.into_iter().enumerate() {
+                if done_group[gi] {
+                    continue;
+                }
+                let lead_i = idxs[0];
+                let lead_sl = reqs[lead_i].0;
+                let any_sampled = idxs
+                    .iter()
+                    .any(|&i| reqs[i].2.is_some_and(|(c, _)| c.temp > 0.0));
+
+                let mut cur = 0usize;
+                while cur < ids.len() {
+                    let live_hist = cur.min(n_swa.saturating_sub(1));
+                    let max_swa_span = swa_ring_len.saturating_sub(live_hist).max(1);
+                    let take = (ids.len() - cur).min(self.chunk).min(max_swa_span);
+                    let is_last = cur + take == ids.len();
+                    row_slots_buf.clear();
+                    row_slots_buf.resize(take, lead_sl);
+                    row_pos_buf.clear();
+                    row_pos_buf.extend(cur..cur + take);
+                    let head = if !is_last {
+                        GlimmerHeadMode::None
+                    } else if any_sampled {
+                        GlimmerHeadMode::LastLogits
+                    } else {
+                        GlimmerHeadMode::LastArgmax
+                    };
+                    self.enqueue_paged_batched_forward(
+                        &row_slots_buf,
+                        &row_pos_buf,
+                        &ids[cur..cur + take],
+                        head,
+                        false,
+                    )?;
+                    cur += take;
+                }
+
+                self.mslot.as_mut().expect("mslot").slot_pos[lead_sl] = ids.len();
+                for &dup_i in &idxs[1..] {
+                    let dup_sl = reqs[dup_i].0;
+                    self.clone_mslot_kv(dup_sl, lead_sl)?;
+                    self.mslot.as_mut().expect("mslot").slot_pos[dup_sl] = ids.len();
+                }
+
+                if !any_sampled {
+                    let t0 = self.read_batched_argmax_ids(1)?[0];
+                    for &idx in &idxs {
+                        first_toks[idx] = t0;
+                    }
+                } else {
+                    for &idx in &idxs {
+                        first_toks[idx] = self.sample_single_logit_row_gpu(0, reqs[idx].2)?;
+                    }
+                }
+            }
+            Ok(first_toks)
+        })();
+
+        if run_res.is_err() {
+            for &(sl, _, _) in reqs {
+                let _ = self.reset_seq_slot(sl);
+            }
+        }
+        run_res
+    }
+
+    pub fn step_batched_slots(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+        samples: &[Option<(CudaSampleCfg, u64)>],
+    ) -> Result<Vec<u32>> {
+        let b = slot_ids.len();
+        if b == 0 {
+            return Ok(Vec::new());
+        }
+        let n_slots = self
+            .mslot
+            .as_ref()
+            .map(|m| m.n_slots)
+            .context("step_batched_slots requires multi-slot GlimmerCuda (n_slots >= 2)")?;
+        ensure!(
+            toks.len() == b && positions.len() == b && samples.len() == b && b <= n_slots,
+            "step_batched_slots length mismatch or b={b} > n_slots={n_slots}"
+        );
+        let mut seen_slots = [false; GLIMMER_MAX_SLOTS];
+        for &sl in slot_ids {
+            ensure!(sl < n_slots, "slot {sl} >= n_slots {n_slots}");
+            ensure!(!seen_slots[sl], "duplicate slot {sl} in step_batched_slots");
+            seen_slots[sl] = true;
+        }
+
+        let all_greedy = samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
+        let head = if all_greedy {
+            GlimmerHeadMode::VerifyArgmaxAll
+        } else {
+            GlimmerHeadMode::AllLogitsScaled
+        };
+        let record_taps = self.dflash2.is_some();
+        self.enqueue_paged_batched_forward(slot_ids, positions, toks, head, record_taps)?;
+
+        {
+            let ms = self.mslot.as_mut().expect("mslot");
+            for (&sl, &pos) in slot_ids.iter().zip(positions.iter()) {
+                ms.slot_pos[sl] = pos + 1;
+            }
+        }
+
+        if all_greedy {
+            self.read_batched_argmax_ids(b)
+        } else {
+            self.sample_batched_rows_gpu(b, samples)
+        }
+    }
+
+    /// Batched multi-slot multi-token (`M = sum_i windows[i].len()`, e.g. `B * W`) target greedy
+    /// verification pass: row `(bi, wi)` writes & causally attends to `base_positions[bi] + wi` of
+    /// `slot_ids[bi]` with zero cross-slot or future-token (`wj > wi`) leakage.
+    pub fn verify_batched_slot_windows_greedy(
+        &mut self,
+        slot_ids: &[usize],
+        base_positions: &[usize],
+        windows: &[&[u32]],
+    ) -> Result<Vec<Vec<u32>>> {
+        let b = slot_ids.len();
+        if b == 0 {
+            return Ok(Vec::new());
+        }
+        let n_slots = self
+            .mslot
+            .as_ref()
+            .map(|m| m.n_slots)
+            .context("verify_batched_slot_windows_greedy requires multi-slot GlimmerCuda (n_slots >= 2)")?;
+        ensure!(
+            base_positions.len() == b && windows.len() == b && b <= n_slots,
+            "verify_batched_slot_windows_greedy length mismatch or b={b} > n_slots={n_slots}"
+        );
+        let n_swa = self.cfg.n_swa as usize;
+        let swa_ring_len = self.mslot.as_ref().expect("mslot").swa_ring_len;
+        let mut seen_slots = [false; GLIMMER_MAX_SLOTS];
+        let mut total_m = 0usize;
+        for i in 0..b {
+            let sl = slot_ids[i];
+            let w = windows[i].len();
+            ensure!(sl < n_slots, "slot {sl} >= n_slots {n_slots}");
+            ensure!(!seen_slots[sl], "duplicate slot {sl} in verify_batched_slot_windows_greedy");
+            seen_slots[sl] = true;
+            ensure!(w > 0, "empty window for slot {sl}");
+            let max_swa_span = swa_ring_len.saturating_sub(base_positions[i].min(n_swa.saturating_sub(1)));
+            ensure!(
+                w <= max_swa_span,
+                "window len {w} exceeds SWA disjointness margin {max_swa_span} at pos {}",
+                base_positions[i]
+            );
+            total_m += w;
+        }
+
+        let mut row_slots = Vec::with_capacity(total_m);
+        let mut row_positions = Vec::with_capacity(total_m);
+        let mut row_toks = Vec::with_capacity(total_m);
+        for i in 0..b {
+            let sl = slot_ids[i];
+            let p0 = base_positions[i];
+            for (wi, &tok) in windows[i].iter().enumerate() {
+                row_slots.push(sl);
+                row_positions.push(p0 + wi);
+                row_toks.push(tok);
+            }
+        }
+
+        let record_taps = self.dflash2.is_some();
+        self.enqueue_paged_batched_forward(
+            &row_slots,
+            &row_positions,
+            &row_toks,
+            GlimmerHeadMode::VerifyArgmaxAll,
+            record_taps,
+        )?;
+        let flat = self.read_batched_argmax_ids(total_m)?;
+        let mut out = Vec::with_capacity(b);
+        let mut off = 0usize;
+        for win in windows {
+            let w = win.len();
+            out.push(flat[off..off + w].to_vec());
+            off += w;
+        }
+        Ok(out)
     }
 }
 

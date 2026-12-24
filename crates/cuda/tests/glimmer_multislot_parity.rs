@@ -1,0 +1,759 @@
+#![cfg(feature = "cuda")]
+
+mod common;
+
+use anyhow::Result;
+use common::finite_quant_blocks;
+use cuda::glimmer::GlimmerCuda;
+use cuda::runner::CudaSampleCfg;
+use cuda::runtime::{cubin_kernel_names, has_cuda_gpu};
+use gguf::Gguf;
+use quant::Canonical;
+use sidecar::Sidecar;
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Mutex;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct ScopedEnvVar(&'static str);
+
+impl ScopedEnvVar {
+    fn set(key: &'static str, val: &str) -> Self {
+        unsafe { std::env::set_var(key, val) };
+        Self(key)
+    }
+}
+
+impl Drop for ScopedEnvVar {
+    fn drop(&mut self) {
+        unsafe { std::env::remove_var(self.0) };
+    }
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn put_kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
+    put_str(out, k);
+    out.extend_from_slice(&8u32.to_le_bytes());
+    put_str(v_out(out), v);
+}
+
+#[inline]
+fn v_out(out: &mut Vec<u8>) -> &mut Vec<u8> {
+    out
+}
+
+fn put_kv_u32(out: &mut Vec<u8>, k: &str, v: u32) {
+    put_str(out, k);
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_kv_f32(out: &mut Vec<u8>, k: &str, v: f32) {
+    put_str(out, k);
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_kv_bool_arr(out: &mut Vec<u8>, k: &str, vals: &[bool]) {
+    put_str(out, k);
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&7u32.to_le_bytes());
+    out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    for &b in vals {
+        out.push(u8::from(b));
+    }
+}
+
+fn f32_bytes(n: usize, seed: u64, base: f32, span: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n * 4);
+    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..n {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let u = ((s & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0;
+        out.extend_from_slice(&(base + u * span).to_le_bytes());
+    }
+    out
+}
+
+fn realistic_quant_blocks(c: Canonical, nb: usize, seed: u64) -> Vec<u8> {
+    let mut data = finite_quant_blocks(c, nb, seed);
+    if c == Canonical::Q8 {
+        // Keep `Q8_0` (`d * int8[-128..127]`) in realistic `1/sqrt(H)` range `[-0.25, 0.25]`
+        // instead of `±4.0` saturating `20 * tanh(x / 20)` to `±20.0` flat asymptotes.
+        let d_bits = half::f16::from_f32(1.0 / 512.0).to_bits().to_le_bytes();
+        for blk in data.chunks_exact_mut(c.block_bytes() as usize) {
+            blk[0..2].copy_from_slice(&d_bits);
+        }
+    }
+    data
+}
+
+fn ggml_type_id(c: Canonical) -> u32 {
+    match c {
+        Canonical::F32 => 0,
+        Canonical::F16 => 1,
+        Canonical::Q8 => 8,
+        Canonical::Q4K => 12,
+        Canonical::Q6K => 14,
+        Canonical::Iq4Xs => 23,
+        Canonical::Bf16 => 30,
+        Canonical::Nvfp4 => 40,
+        _ => panic!("unmapped test type {c:?}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_glimmer_gguf(
+    path: &Path,
+    n_layer: u32,
+    n_embd: u32,
+    n_ff: u32,
+    n_head: u32,
+    n_kv: u32,
+    head_dim: u32,
+    n_swa: u32,
+    vocab: u32,
+    canon: Canonical,
+    distinct_scales: bool,
+) -> Result<()> {
+    const ALIGN: u64 = 32;
+    let is_swa: Vec<bool> = (0..n_layer as usize).map(|i| i % 2 == 0).collect();
+
+    let mut kv = Vec::new();
+    let mut n_kv_entries = 0u64;
+    put_kv_u32(&mut kv, "general.alignment", ALIGN as u32);
+    n_kv_entries += 1;
+    put_kv_str(&mut kv, "general.architecture", "muse-glimmer");
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "muse-glimmer.block_count", n_layer);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "muse-glimmer.context_length", 8192);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "muse-glimmer.embedding_length", n_embd);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "muse-glimmer.feed_forward_length", n_ff);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "muse-glimmer.attention.head_count", n_head);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "muse-glimmer.attention.head_count_kv", n_kv);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "muse-glimmer.attention.key_length", head_dim);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "muse-glimmer.attention.value_length", head_dim);
+    n_kv_entries += 1;
+    put_kv_f32(&mut kv, "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5);
+    n_kv_entries += 1;
+    put_kv_f32(&mut kv, "muse-glimmer.rope.freq_base", 500_000.0);
+    n_kv_entries += 1;
+    put_kv_u32(&mut kv, "muse-glimmer.attention.sliding_window", n_swa);
+    n_kv_entries += 1;
+    put_kv_bool_arr(&mut kv, "muse-glimmer.attention.sliding_window_pattern", &is_swa);
+    n_kv_entries += 1;
+    put_kv_f32(&mut kv, "muse-glimmer.logit_scale", 0.196_116_13);
+    n_kv_entries += 1;
+    put_kv_f32(&mut kv, "muse-glimmer.final_logit_softcapping", 20.0);
+    n_kv_entries += 1;
+
+    let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let push_q = |tensors: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+                  name: &str,
+                  cols: u32,
+                  rows: u32,
+                  c: Canonical,
+                  scale: Option<f32>,
+                  input_scale: Option<f32>,
+                  seed: u64| {
+        let be = c.block_elems() as usize;
+        let nb = (cols as usize / be) * rows as usize;
+        let ty = ggml_type_id(c);
+        tensors.push((
+            format!("{name}.weight"),
+            vec![cols as u64, rows as u64],
+            ty,
+            realistic_quant_blocks(c, nb, seed),
+        ));
+        if let Some(sc) = scale {
+            tensors.push((format!("{name}.scale"), vec![1], 0, sc.to_le_bytes().to_vec()));
+        }
+        if let Some(isc) = input_scale {
+            tensors.push((format!("{name}.input_scale"), vec![1], 0, isc.to_le_bytes().to_vec()));
+        }
+    };
+
+    tensors.push((
+        "token_embd.weight".into(),
+        vec![n_embd as u64, vocab as u64],
+        ggml_type_id(Canonical::Q8),
+        finite_quant_blocks(Canonical::Q8, (n_embd as usize / 32) * vocab as usize, 101),
+    ));
+    let out_sc = if canon == Canonical::Nvfp4 { Some(1.15e-4) } else { None };
+    push_q(&mut tensors, "output", n_embd, vocab, canon, out_sc, None, 202);
+    tensors.push((
+        "output_norm.weight".into(),
+        vec![n_embd as u64],
+        0,
+        f32_bytes(n_embd as usize, 303, 1.0, 0.15),
+    ));
+
+    let q_dim = n_head * head_dim;
+    let kv_dim = n_kv * head_dim;
+    for l in 0..n_layer {
+        let p = format!("blk.{l}");
+        let base_attn_sc = 7.5e-5 + (l as f32) * 1e-6;
+        let (sq, sk, sv, sg, so) = if canon == Canonical::Nvfp4 {
+            if distinct_scales {
+                (
+                    Some(base_attn_sc),
+                    Some(base_attn_sc * 1.15),
+                    Some(base_attn_sc * 0.85),
+                    Some(base_attn_sc * 1.05),
+                    Some(base_attn_sc * 0.95),
+                )
+            } else {
+                (
+                    Some(base_attn_sc),
+                    Some(base_attn_sc),
+                    Some(base_attn_sc),
+                    Some(base_attn_sc),
+                    Some(base_attn_sc),
+                )
+            }
+        } else {
+            (None, None, None, None, None)
+        };
+        let base_ff_sc = 8.2e-5 + (l as f32) * 1e-6;
+        let (sfg, sfu, sfd, isc) = if canon == Canonical::Nvfp4 {
+            if distinct_scales {
+                (
+                    Some(base_ff_sc),
+                    Some(base_ff_sc * 1.25),
+                    Some(base_ff_sc * 1.4),
+                    Some(0.05),
+                )
+            } else {
+                (Some(base_ff_sc), Some(base_ff_sc), Some(base_ff_sc * 1.4), Some(0.05))
+            }
+        } else {
+            (None, None, None, None)
+        };
+
+        let sl = (l as u64 + 1) * 1000;
+        tensors.push((
+            format!("{p}.attn_norm.weight"),
+            vec![n_embd as u64],
+            0,
+            f32_bytes(n_embd as usize, sl + 1, 1.0, 0.1),
+        ));
+        tensors.push((
+            format!("{p}.post_attention_norm.weight"),
+            vec![n_embd as u64],
+            0,
+            f32_bytes(n_embd as usize, sl + 2, 0.5, 0.05),
+        ));
+        tensors.push((
+            format!("{p}.ffn_norm.weight"),
+            vec![n_embd as u64],
+            0,
+            f32_bytes(n_embd as usize, sl + 3, 1.0, 0.1),
+        ));
+        tensors.push((
+            format!("{p}.post_ffw_norm.weight"),
+            vec![n_embd as u64],
+            0,
+            f32_bytes(n_embd as usize, sl + 4, 0.5, 0.05),
+        ));
+        tensors.push((
+            format!("{p}.attn_q_norm.weight"),
+            vec![head_dim as u64],
+            0,
+            f32_bytes(head_dim as usize, sl + 5, 1.0, 0.1),
+        ));
+        tensors.push((
+            format!("{p}.attn_k_norm.weight"),
+            vec![head_dim as u64],
+            0,
+            f32_bytes(head_dim as usize, sl + 6, 1.0, 0.1),
+        ));
+
+        push_q(&mut tensors, &format!("{p}.attn_q"), n_embd, q_dim, canon, sq, None, sl + 10);
+        push_q(&mut tensors, &format!("{p}.attn_k"), n_embd, kv_dim, canon, sk, None, sl + 11);
+        push_q(&mut tensors, &format!("{p}.attn_v"), n_embd, kv_dim, canon, sv, None, sl + 12);
+        push_q(&mut tensors, &format!("{p}.attn_gate"), n_embd, q_dim, canon, sg, None, sl + 13);
+        push_q(&mut tensors, &format!("{p}.attn_output"), q_dim, n_embd, canon, so, None, sl + 14);
+        push_q(&mut tensors, &format!("{p}.ffn_gate"), n_embd, n_ff, canon, sfg, isc, sl + 15);
+        push_q(&mut tensors, &format!("{p}.ffn_up"), n_embd, n_ff, canon, sfu, isc, sl + 16);
+        push_q(&mut tensors, &format!("{p}.ffn_down"), n_ff, n_embd, canon, sfd, isc, sl + 17);
+    }
+
+    let mut offs = Vec::with_capacity(tensors.len());
+    let mut off = 0u64;
+    for (_, _, _, data) in &tensors {
+        offs.push(off);
+        off = (off + data.len() as u64).div_ceil(ALIGN) * ALIGN;
+    }
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&n_kv_entries.to_le_bytes());
+    buf.extend_from_slice(&kv);
+    for ((name, dims, ty, _), o) in tensors.iter().zip(&offs) {
+        put_str(&mut buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&o.to_le_bytes());
+    }
+    while buf.len() as u64 % ALIGN != 0 {
+        buf.push(0);
+    }
+    let data_start = buf.len() as u64;
+    for ((_, _, _, data), o) in tensors.iter().zip(&offs) {
+        while buf.len() as u64 - data_start < *o {
+            buf.push(0);
+        }
+        buf.extend_from_slice(data);
+    }
+    std::fs::write(path, buf)?;
+    Ok(())
+}
+
+fn make_prompt(len: usize, seed: u32, vocab: u32) -> Vec<u32> {
+    (0..len)
+        .map(|i| ((i as u32).wrapping_mul(37).wrapping_add(seed.wrapping_mul(97)) % (vocab - 8)) + 1)
+        .collect()
+}
+
+fn run_single_slot_greedy(eng: &mut GlimmerCuda, prompt: &[u32], n_gen: usize) -> Result<Vec<u32>> {
+    eng.reset()?;
+    let mut out = Vec::with_capacity(n_gen);
+    let mut cur = eng.prefill(prompt)?;
+    out.push(cur);
+    for step in 0..n_gen.saturating_sub(1) {
+        cur = eng.step_m1(cur, prompt.len() + step)?;
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+fn run_multislot_batch(
+    eng: &mut GlimmerCuda,
+    slots: &[usize],
+    prompts: &[Vec<u32>],
+    samples: &[Option<(CudaSampleCfg, u64)>],
+    n_gen: usize,
+) -> Result<Vec<Vec<u32>>> {
+    const BATCH_SEED_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+    for &sl in slots {
+        eng.reset_seq_slot(sl)?;
+    }
+    let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = slots
+        .iter()
+        .zip(prompts.iter())
+        .zip(samples.iter())
+        .map(|((&sl, p), &samp)| (sl, p.as_slice(), samp))
+        .collect();
+    let first = eng.prefill_ragged_slots(&reqs)?;
+    assert_eq!(first.len(), slots.len());
+    let mut outs: Vec<Vec<u32>> = first.iter().map(|&t| vec![t]).collect();
+    let mut cur_toks = first;
+    let mut cur_pos: Vec<usize> = prompts.iter().map(Vec::len).collect();
+    let mut cur_samples: Vec<Option<(CudaSampleCfg, u64)>> = samples
+        .iter()
+        .map(|s| s.map(|(cfg, seed)| (cfg, seed.wrapping_add(BATCH_SEED_STEP))))
+        .collect();
+
+    for _ in 0..n_gen.saturating_sub(1) {
+        let next = eng.step_batched_slots(slots, &cur_toks, &cur_pos, &cur_samples)?;
+        assert_eq!(next.len(), slots.len());
+        for i in 0..slots.len() {
+            outs[i].push(next[i]);
+            cur_toks[i] = next[i];
+            cur_pos[i] += 1;
+            if let Some((_, ref mut sd)) = cur_samples[i] {
+                *sd = sd.wrapping_add(BATCH_SEED_STEP);
+            }
+        }
+    }
+    Ok(outs)
+}
+
+#[test]
+fn glimmer_paged_batched_cubins_embedded_for_each_build_target() -> Result<()> {
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        let mut names = HashSet::new();
+        for &(_, bytes) in tbl {
+            names.extend(cubin_kernel_names(bytes)?);
+        }
+        for req in [
+            "gl_qk_norm_rope_kv_paged_batched",
+            "gl_attn_paged_batched_gqa16_tc_part",
+        ] {
+            assert!(names.contains(req), "{arch} missing {req}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn glimmer_multislot_paged_decode_matches_single_slot_and_is_slot_order_invariant() -> Result<()> {
+    let _guard = ENV_LOCK.lock().unwrap();
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_multislot_paged_decode_matches_single_slot_and_is_slot_order_invariant: no CUDA GPU");
+        return Ok(());
+    }
+
+    let prompts = vec![
+        make_prompt(19, 1, 512),
+        make_prompt(145, 2, 512),
+        make_prompt(520, 3, 512),
+        make_prompt(710, 5, 512),
+    ];
+    let n_gen = 24usize;
+    let fwd_slots = [0usize, 2, 5, 7];
+    let rev_slots = [7usize, 5, 2, 0];
+
+    for &(canon, kv_bf16) in &[
+        (Canonical::Nvfp4, true),
+        (Canonical::Nvfp4, false),
+        (Canonical::Q4K, true),
+        (Canonical::Q4K, false),
+        (Canonical::Q8, true),
+        (Canonical::Q8, false),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let gguf_p = tmp.path().join("glimmer_mslot.gguf");
+        let qsc_p = tmp.path().join("glimmer_mslot.qsc");
+        write_glimmer_gguf(&gguf_p, 4, 256, 512, 32, 2, 128, 64, 512, canon, false)?;
+        let g = Gguf::open(&gguf_p)?;
+        sidecar::build(&g, &qsc_p, 4096)?;
+        let sc = Sidecar::open(&qsc_p)?;
+
+        let mut single = GlimmerCuda::open_with_tp_and_slots(&g, &sc, 1024, 64, kv_bf16, None, 0, 1, Some("0"), 1)?;
+        assert_eq!(single.num_slots(), 1);
+        assert_eq!(single.slot_ctx_cap(), 1024);
+        assert_eq!(single.free_global_kv_pages(), None);
+
+        let expected: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|p| run_single_slot_greedy(&mut single, p, n_gen))
+            .collect::<Result<_>>()?;
+
+        let mut multi = GlimmerCuda::open_with_tp_and_slots(&g, &sc, 1024, 64, kv_bf16, None, 0, 1, Some("0"), 8)?;
+        assert_eq!(multi.num_slots(), 8);
+        assert_eq!(multi.slot_ctx_cap(), 1024);
+        let (free0, total0) = multi.free_global_kv_pages().expect("mslot page pool");
+        assert_eq!(free0, total0);
+        assert!(total0 >= 12);
+
+        let greedy_samples = [None, None, None, None];
+        let fwd_out = run_multislot_batch(&mut multi, &fwd_slots, &prompts, &greedy_samples, n_gen)?;
+        assert_eq!(
+            fwd_out, expected,
+            "{canon:?} kv_bf16={kv_bf16}: forward multi-slot greedy output != single-slot greedy"
+        );
+
+        let rev_out = run_multislot_batch(&mut multi, &rev_slots, &prompts, &greedy_samples, n_gen)?;
+        assert_eq!(
+            rev_out, fwd_out,
+            "{canon:?} kv_bf16={kv_bf16}: reversed slot assignment changed greedy tokens"
+        );
+
+        // Also verify mid-decode 256-token page boundary crossing (`250 -> 274` and `506 -> 530`) vs single-slot!
+        let boundary_prompts = vec![make_prompt(250, 11, 512), make_prompt(506, 12, 512)];
+        let boundary_exp: Vec<Vec<u32>> = boundary_prompts
+            .iter()
+            .map(|p| run_single_slot_greedy(&mut single, p, n_gen))
+            .collect::<Result<_>>()?;
+        let boundary_out = run_multislot_batch(&mut multi, &[1, 6], &boundary_prompts, &[None, None], n_gen)?;
+        assert_eq!(
+            boundary_out, boundary_exp,
+            "{canon:?} kv_bf16={kv_bf16}: mid-decode 256-token page crossing != single-slot"
+        );
+
+        // Also verify packed ragged short-prompt wave (`[7, 11, 5, 9]` = 32 tokens packed into 1 wave)!
+        let short_prompts = vec![
+            make_prompt(7, 31, 512),
+            make_prompt(11, 32, 512),
+            make_prompt(5, 33, 512),
+            make_prompt(9, 34, 512),
+        ];
+        let short_exp: Vec<Vec<u32>> = short_prompts
+            .iter()
+            .map(|p| run_single_slot_greedy(&mut single, p, n_gen))
+            .collect::<Result<_>>()?;
+        let short_out = run_multislot_batch(&mut multi, &fwd_slots, &short_prompts, &greedy_samples, n_gen)?;
+        assert_eq!(
+            short_out, short_exp,
+            "{canon:?} kv_bf16={kv_bf16}: packed ragged short-prompt wave != single-slot"
+        );
+
+        // On NVFP4 + FP16 KV, test T = 0.6 seeded sampling per slot (invariant to slot placement & neighbors)
+        // plus duplicate-prompt DtoD cloning with distinct per-slot seeds, and m >= 128 (`chunk = 256`) W4A4 + BF16_IO!
+        if canon == Canonical::Nvfp4 && kv_bf16 {
+            let samp_cfg = CudaSampleCfg {
+                temp: 0.6,
+                top_k: 20,
+                top_p: 0.95,
+                min_p: 0.0,
+            };
+            let samp_a = [
+                Some((samp_cfg, 0x1111_2222_3333_4444)),
+                None,
+                Some((samp_cfg, 0x5555_6666_7777_8888)),
+                Some((samp_cfg, 0x9999_AAAA_BBBB_CCCC)),
+            ];
+            let sampled_fwd = run_multislot_batch(&mut multi, &fwd_slots, &prompts, &samp_a, n_gen)?;
+            // Permute prompts + seeds across reversed slots AND change neighbor slot 2's seed:
+            // prompts 0, 2, 3 must reproduce bit-for-bit identically regardless of slot ID or neighbor!
+            let perm_prompts = vec![
+                prompts[3].clone(),
+                prompts[0].clone(),
+                make_prompt(88, 99, 512),
+                prompts[2].clone(),
+            ];
+            let perm_samp = [
+                samp_a[3],
+                samp_a[0],
+                Some((samp_cfg, 0xDEAD_BEEF_CAFE_BABE)),
+                samp_a[2],
+            ];
+            let sampled_perm = run_multislot_batch(&mut multi, &rev_slots, &perm_prompts, &perm_samp, n_gen)?;
+            assert_eq!(sampled_perm[1], sampled_fwd[0], "seeded slot reproducibility failed for prompt 0");
+            assert_eq!(sampled_perm[3], sampled_fwd[2], "seeded slot reproducibility failed for prompt 2");
+            assert_eq!(sampled_perm[0], sampled_fwd[3], "seeded slot reproducibility failed for prompt 3");
+
+            // Single-slot `chat_stream_with_prediction` seeded parity on prompt 2 (`520` tokens):
+            single.reset()?;
+            let (c1_sampled, _) = single.chat_stream_with_prediction(
+                &prompts[2],
+                n_gen,
+                Some((&samp_cfg, 0x5555_6666_7777_8888)),
+                None,
+                &[],
+                &mut |_| true,
+            )?;
+            assert_eq!(sampled_fwd[2], c1_sampled, "T=0.6 seeded multi-slot != C=1 chat_stream");
+
+            // Duplicate-prompt burst cloning (`4` identical prompts with `2` greedy + `2` distinct seeds):
+            let dup_prompts = vec![
+                prompts[1].clone(),
+                prompts[1].clone(),
+                prompts[1].clone(),
+                prompts[1].clone(),
+            ];
+            let dup_samps = [
+                None,
+                None,
+                Some((samp_cfg, 0x1234_5678_9ABC_DEF0)),
+                Some((samp_cfg, 0x0FED_CBA9_8765_4321)),
+            ];
+            let dup_out = run_multislot_batch(&mut multi, &[0, 3, 4, 7], &dup_prompts, &dup_samps, n_gen)?;
+            assert_eq!(dup_out[0], expected[1]);
+            assert_eq!(dup_out[1], expected[1]);
+
+            // Exercise `chunk = 256` (`m = 128` at `pos0 = 0` -> W4A4 + BF16 d_h + BF16_IO paged QK-norm/GQA16)!
+            let _no_fa3 = ScopedEnvVar::set("LUNATIC_NO_MXFP8_FA3", "1");
+            let mut multi_w4 =
+                GlimmerCuda::open_with_tp_and_slots(&g, &sc, 1024, 256, true, None, 0, 1, Some("0"), 8)?;
+            let w4_fwd = run_multislot_batch(&mut multi_w4, &fwd_slots, &prompts, &greedy_samples, n_gen)?;
+            let w4_rev = run_multislot_batch(&mut multi_w4, &rev_slots, &prompts, &greedy_samples, n_gen)?;
+            assert_eq!(w4_fwd, w4_rev, "chunk=256 W4A4+BF16_IO reversed slot invariance failed");
+
+            // Also confirm C=1 methods (`eval_logits` and `chat_stream_with_prediction`) still work on the `n_slots = 8` engine!
+            let (c1_on_mslot, _) = multi.chat_stream_with_prediction(&prompts[0], n_gen, None, None, &[], &mut |_| true)?;
+            assert_eq!(c1_on_mslot, expected[0], "C=1 chat_stream on n_slots=8 engine != expected");
+
+            // Verify `M = B * W` (`4 * 8 = 32` rows across SWA wrap `125..133` & 256-tok page boundaries `252..260`, `509..517`)
+            // intra-slot causal isolation AND unaccepted tail overwrite (`acc_len = 3 < 8`) vs single-slot greedy!
+            let bw_lens = [19usize, 125, 252, 509];
+            let bw_prompts: Vec<Vec<u32>> = bw_lens
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| make_prompt(l, 70 + i as u32, 512))
+                .collect();
+            let bw_ref: Vec<Vec<u32>> = bw_prompts
+                .iter()
+                .map(|p| run_single_slot_greedy(&mut single, p, 12))
+                .collect::<Result<_>>()?;
+            for &sl in &fwd_slots {
+                multi.reset_seq_slot(sl)?;
+            }
+            let bw_reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = fwd_slots
+                .iter()
+                .zip(bw_prompts.iter())
+                .map(|(&sl, p)| (sl, p.as_slice(), None))
+                .collect();
+            let bw_first = multi.prefill_ragged_slots(&bw_reqs)?;
+            // Feed `[tok0, true_1, true_2, bogus_3, ..., bogus_7]` (`W = 8`, only first 3 match!)
+            let cand_wins: Vec<[u32; 8]> = (0..4)
+                .map(|i| {
+                    [
+                        bw_first[i],
+                        bw_ref[i][1],
+                        bw_ref[i][2],
+                        (bw_ref[i][3] + 17) % 500 + 1,
+                        411,
+                        412,
+                        413,
+                        414,
+                    ]
+                })
+                .collect();
+            let win_refs: Vec<&[u32]> = cand_wins.iter().map(|w| w.as_slice()).collect();
+            let ver = multi.verify_batched_slot_windows_greedy(&fwd_slots, &bw_lens, &win_refs)?;
+            for i in 0..4 {
+                // Positions 0, 1, 2 see only prefix + true tokens -> predictions 0, 1, 2 must match `bw_ref[i][1..=3]`!
+                assert_eq!(&ver[i][..3], &bw_ref[i][1..=3], "M=B*W causal verify mismatch on slot {i}");
+            }
+            // Advance cursors by `acc_len = 3` (leaving positions `base + 3 .. base + 7` with bogus KV!)
+            // and continue decoding 8 more tokens: bogus unaccepted tail KV must be cleanly overwritten!
+            let mut cur_toks: Vec<u32> = (0..4).map(|i| ver[i][2]).collect();
+            let mut cur_pos: Vec<usize> = bw_lens.iter().map(|&l| l + 3).collect();
+            for step in 4..12 {
+                cur_toks = multi.step_batched_slots(&fwd_slots, &cur_toks, &cur_pos, &greedy_samples)?;
+                for i in 0..4 {
+                    assert_eq!(
+                        cur_toks[i], bw_ref[i][step],
+                        "unaccepted tail KV overwrite corrupted slot {i} at step {step}"
+                    );
+                    cur_pos[i] += 1;
+                }
+            }
+        }
+
+        for sl in 0..8 {
+            multi.reset_seq_slot(sl)?;
+        }
+        assert_eq!(multi.free_global_kv_pages(), Some((total0, total0)));
+    }
+    Ok(())
+}
+
+#[test]
+fn glimmer_multislot_page_pool_no_leak_and_graceful_exhaustion() -> Result<()> {
+    let _guard = ENV_LOCK.lock().unwrap();
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_multislot_page_pool_no_leak_and_graceful_exhaustion: no CUDA GPU");
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("glimmer_pool.gguf");
+    let qsc_p = tmp.path().join("glimmer_pool.qsc");
+    write_glimmer_gguf(&gguf_p, 8, 256, 512, 32, 2, 128, 64, 512, Canonical::Nvfp4, false)?;
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+
+    let prompts_600: Vec<Vec<u32>> = (0..4).map(|i| make_prompt(600, 20 + i, 512)).collect();
+    let extra_600 = make_prompt(600, 99, 512);
+    let n_gen = 8usize;
+
+    let mut single = GlimmerCuda::open_with_tp_and_slots(&g, &sc, 1024, 64, true, None, 0, 1, Some("0"), 1)?;
+    let ref_outs: Vec<Vec<u32>> = prompts_600
+        .iter()
+        .map(|p| run_single_slot_greedy(&mut single, p, n_gen))
+        .collect::<Result<_>>()?;
+
+    let _pool_cap = ScopedEnvVar::set("LUNATIC_KV_POOL_PAGES", "12");
+    let mut multi = GlimmerCuda::open_with_tp_and_slots(&g, &sc, 1024, 64, true, None, 0, 1, Some("0"), 8)?;
+    assert_eq!(multi.free_global_kv_pages(), Some((12, 12)));
+
+    // 10 waves of admitting 4 x 600-tok prompts (3 pages/slot = 12 pages), testing graceful exhaustion
+    // on a 5th 600-tok slot AND stepping across a 256-token boundary without corrupting active slots, then resetting!
+    for wave in 0..10usize {
+        let slots = [
+            wave % 2,
+            2 + (wave % 2),
+            4 + (wave % 2),
+            6 + (wave % 2),
+        ];
+        if wave % 2 == 0 {
+            // 4 x 600 tokens = 3 pages/slot = all 12 pages consumed on admission.
+            let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = slots
+                .iter()
+                .zip(prompts_600.iter())
+                .map(|(&sl, p)| (sl, p.as_slice(), None))
+                .collect();
+            let first = multi.prefill_ragged_slots(&reqs)?;
+            assert_eq!(multi.free_global_kv_pages(), Some((0, 12)), "wave {wave}: expected 0 free pages");
+
+            // Attempting to admit a 5th 600-token slot while 12/12 pages are in use must fail cleanly!
+            let fifth_slot = 1 - (wave % 2);
+            let err = multi
+                .prefill_ragged_slots(&[(fifth_slot, extra_600.as_slice(), None)])
+                .expect_err("5th 600-token slot should fail when 12/12 pages are in use");
+            assert!(
+                err.to_string().contains("exhausted") || err.to_string().contains("page"),
+                "unexpected error message: {err:#}"
+            );
+            assert_eq!(multi.free_global_kv_pages(), Some((0, 12)), "failed admission leaked pages!");
+
+            // The 4 active slots must keep decoding uncorrupted and match single-slot reference!
+            let mut outs: Vec<Vec<u32>> = first.iter().map(|&t| vec![t]).collect();
+            let mut cur_toks = first;
+            let mut cur_pos = [600usize; 4];
+            let no_samp = [None, None, None, None];
+            for _ in 0..(n_gen - 1) {
+                let next = multi.step_batched_slots(&slots, &cur_toks, &cur_pos, &no_samp)?;
+                for i in 0..4 {
+                    outs[i].push(next[i]);
+                    cur_toks[i] = next[i];
+                    cur_pos[i] += 1;
+                }
+            }
+            assert_eq!(outs, ref_outs, "wave {wave}: active slots corrupted after failed 5th admission");
+
+            // Stepping across the 768-token (`page 2 -> page 3`) boundary when 0 pages remain must also fail cleanly!
+            let oom_step = multi.step_batched_slots(&[slots[0]], &[cur_toks[0]], &[768], &[None]);
+            assert!(oom_step.is_err(), "stepping into unallocated 4th page with 0 free pages must fail");
+        } else {
+            // Admit 4 x 508-token prompts (2 pages/slot = 8 pages used, 4 pages free), then step 8 tokens
+            // across the `511 -> 512` (`page 1 -> page 2`) boundary so all 4 slots claim their 3rd page dynamically!
+            let prompts_508: Vec<&[u32]> = prompts_600.iter().map(|p| &p[..508]).collect();
+            let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = slots
+                .iter()
+                .zip(prompts_508.iter())
+                .map(|(&sl, &p)| (sl, p, None))
+                .collect();
+            let mut cur_toks = multi.prefill_ragged_slots(&reqs)?;
+            assert_eq!(multi.free_global_kv_pages(), Some((4, 12)), "wave {wave}: expected 4 free pages at len 508");
+            let mut cur_pos = [508usize; 4];
+            let no_samp = [None, None, None, None];
+            for _ in 0..8 {
+                cur_toks = multi.step_batched_slots(&slots, &cur_toks, &cur_pos, &no_samp)?;
+                for p in &mut cur_pos {
+                    *p += 1;
+                }
+            }
+            assert_eq!(
+                multi.free_global_kv_pages(),
+                Some((0, 12)),
+                "wave {wave}: expected 0 free pages after crossing 512-token boundary"
+            );
+        }
+
+        for &sl in &slots {
+            multi.reset_seq_slot(sl)?;
+        }
+        assert_eq!(
+            multi.free_global_kv_pages(),
+            Some((12, 12)),
+            "wave {wave}: page leak after reset_seq_slot"
+        );
+    }
+
+    Ok(())
+}

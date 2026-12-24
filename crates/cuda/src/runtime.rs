@@ -968,6 +968,7 @@ impl Module {
             || name == "gl_attn_prefill_q8_tc"
             || name == "gl_attn_gqa16_tc_part"
             || name == "gl_attn_gqa16_tc_part_m16"
+            || name == "gl_attn_paged_batched_gqa16_tc_part"
             || name == "ink2_w8a16_hmma_bf16_128x128"
             || name.starts_with("ink2_rows_gemm_nt")
             || name == "ink2_gqa_verify_tc_splitk"

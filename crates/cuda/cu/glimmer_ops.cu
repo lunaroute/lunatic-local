@@ -42,7 +42,9 @@ struct GlimmerElemArgs {
 //   bit  19     (`0x00080000`): `wide_q256` (`M <= 64` 512-thread `gl_attn_gqa16_tc_part_m16`)
 //   bit  20     (`0x00100000`): `GL_ATTN_FLAG_BF16_IO` — `qkvg_or_q`, `k_in`, `v_in`, `q_out`, and `gate_in`
 //                               are `bf16_t*` (with `gate_row_stride` still in elements, e.g. `8704` fused / `4096` split).
+//   bit  21     (`0x00200000`): `GL_ATTN_FLAG_PAGED_BATCHED` — `gl_attn_reduce_gate_q8` reads per-row `q_pos` from `((const int32_t*)a.frame)[m]`.
 #define GL_ATTN_FLAG_BF16_IO 0x100000
+#define GL_ATTN_FLAG_PAGED_BATCHED 0x200000
 #define GL_TAP_POSTNORM_BF16_IN (1 << 16)
 #define GL_ELEM_FLAG_BF16_H (1 << 17)
 
@@ -90,6 +92,33 @@ struct GlimmerHeadArgs {
 static_assert(sizeof(GlimmerElemArgs) == 104, "GlimmerElemArgs ABI mismatch");
 static_assert(sizeof(GlimmerAttnArgs) == 152, "GlimmerAttnArgs ABI mismatch");
 static_assert(sizeof(GlimmerHeadArgs) == 56, "GlimmerHeadArgs ABI mismatch");
+
+struct GlimmerPagedAttnArgs {
+    float* q_out;
+    const float* qkvg_or_q;
+    const float* k_in;
+    const float* v_in;
+    const float* qk_norms;
+    uint32_t* kv_pool;
+    const int32_t* row_slots;
+    const int32_t* row_positions;
+    const int32_t* page_table;
+    float* part_o;
+    float2* part_ml;
+    int32_t m;
+    int32_t layer_slot;
+    int32_t n_pool_layers;
+    int32_t kv_len;
+    int32_t max_pages_per_slot;
+    int32_t n_head;
+    int32_t n_kv;
+    int32_t n_swa;
+    int32_t split_k_and_flags;
+    float eps;
+    float rope_base;
+    float kq_scale;
+};
+static_assert(sizeof(GlimmerPagedAttnArgs) == 136, "GlimmerPagedAttnArgs ABI mismatch");
 
 struct GlimmerDf2Args {
     uint64_t p0;
@@ -1814,17 +1843,25 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_attn_reduce_gate_q8(cons
     int tid = (int)threadIdx.x; // 0..127
     int wid = tid >> 5;         // 0..3
 
-    int group = a.n_head / a.n_kv;
-    int q_cap = ((a.split_k_and_flags & 0x80000) != 0) ? 256 : 128;
-    int toks_per_cta = max(1, q_cap / group);
-    int tok_base = (m / toks_per_cta) * toks_per_cta;
-    int n_toks = min(toks_per_cta, a.m - tok_base);
-    int base_pos = (int)a.frame[0] + tok_base;
-    int q_pos_min = (a.frame[2] != 0) ? (int)a.frame[0] : base_pos;
-    int q_pos_max = base_pos + n_toks - 1;
-    int k_lo_all = (a.n_swa > 0 && q_pos_min + 1 > a.n_swa) ? (q_pos_min + 1 - a.n_swa) : 0;
-    int n_tiles = (q_pos_max - k_lo_all + 32) >> 5;
-    int active_sk = min(split_k, max(1, n_tiles));
+    int active_sk;
+    if ((a.split_k_and_flags & GL_ATTN_FLAG_PAGED_BATCHED) != 0) {
+        int q_pos = max(0, ((const int32_t*)a.frame)[m]);
+        int k_lo_all = (a.n_swa > 0 && q_pos + 1 > a.n_swa) ? (q_pos + 1 - a.n_swa) : 0;
+        int n_tiles = (q_pos - k_lo_all + 32) >> 5;
+        active_sk = min(split_k, max(1, n_tiles));
+    } else {
+        int group = a.n_head / a.n_kv;
+        int q_cap = ((a.split_k_and_flags & 0x80000) != 0) ? 256 : 128;
+        int toks_per_cta = max(1, q_cap / group);
+        int tok_base = (m / toks_per_cta) * toks_per_cta;
+        int n_toks = min(toks_per_cta, a.m - tok_base);
+        int base_pos = (int)a.frame[0] + tok_base;
+        int q_pos_min = (a.frame[2] != 0) ? (int)a.frame[0] : base_pos;
+        int q_pos_max = base_pos + n_toks - 1;
+        int k_lo_all = (a.n_swa > 0 && q_pos_min + 1 > a.n_swa) ? (q_pos_min + 1 - a.n_swa) : 0;
+        int n_tiles = (q_pos_max - k_lo_all + 32) >> 5;
+        active_sk = min(split_k, max(1, n_tiles));
+    }
 
     float m_tot = -INFINITY;
     for (int sk = 0; sk < active_sk; ++sk) {
@@ -1860,6 +1897,629 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_attn_reduce_gate_q8(cons
     );
     lf_pdl_launch();
 }
+
+// 4c. Multi-slot paged batched Q/K RMSNorm + conditional NeoX RoPE + per-slot SWA-2048 ring / 256-token paged Global KV write.
+// Each row `r in 0..m` reads `(slot_id = row_slots[r], pos = row_positions[r])`.
+// `grid = [n_head + n_kv, M (or ceil(M / 4) when bf16_io && !kv_q8), 1], block = [128, 1, 1]`.
+extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv_paged_batched(
+    const __grid_constant__ GlimmerPagedAttnArgs a
+) {
+    lf_pdl_wait();
+    int wg = (int)blockIdx.x;
+    if (wg >= a.n_head + a.n_kv || a.m <= 0) { lf_pdl_launch(); return; }
+
+    int tid = (int)threadIdx.x; // 0..127
+    int wid = tid >> 5;         // 0..3
+    int lane = tid & 31;
+    bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
+    bool use_rope = (a.split_k_and_flags & 0x20000) != 0;
+    bool fused = (a.split_k_and_flags & 0x40000) != 0;
+    bool bf16_io = (a.split_k_and_flags & GL_ATTN_FLAG_BF16_IO) != 0;
+    int q_dim = a.n_head * 128;
+    int kv_dim = a.n_kv * 128;
+    int qkvg_stride = q_dim + 2 * kv_dim + q_dim;
+
+    if (bf16_io && !kv_q8) {
+        bool multi_tok = (int)gridDim.y < a.m;
+        int tok = multi_tok ? ((int)blockIdx.y * 4 + wid) : (int)blockIdx.y;
+        if (tok >= a.m) { lf_pdl_launch(); return; }
+
+        int slot_id = a.row_slots[tok];
+        int pos_i = a.row_positions[tok];
+        if (slot_id < 0 || pos_i < 0) { lf_pdl_launch(); return; }
+        uint32_t pos = (uint32_t)pos_i;
+
+        float sn0 = 0.f, cs0 = 1.f, sn1 = 0.f, cs1 = 1.f;
+        if (use_rope && (multi_tok || wid == 0)) {
+            int p0 = 2 * lane;
+            int p1 = 2 * lane + 1;
+            __sincosf((float)pos * powf(a.rope_base, -(float)(p0 * 2) * (1.f / 128.f)), &sn0, &cs0);
+            __sincosf((float)pos * powf(a.rope_base, -(float)(p1 * 2) * (1.f / 128.f)), &sn1, &cs1);
+        }
+
+        if (wg < a.n_head) {
+            if (!multi_tok && wid != 0) { lf_pdl_launch(); return; }
+            int h = wg;
+            int64_t q_off = fused
+                ? ((int64_t)tok * qkvg_stride + h * 128)
+                : (((int64_t)tok * a.n_head + h) * 128);
+            uint2 qu = __ldg(((const uint2*)(((const bf16_t*)a.qkvg_or_q) + q_off)) + lane);
+            float q0 = gl_bf2_lo(qu.x), q1 = gl_bf2_hi(qu.x), q2 = gl_bf2_lo(qu.y), q3 = gl_bf2_hi(qu.y);
+            float ss = lf_warp_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+            float sc = rsqrtf(ss * (1.f / 128.f) + a.eps);
+            float4 nw = __ldg(((const float4*)a.qk_norms) + lane);
+            float x0 = q0 * sc * nw.x, x1 = q1 * sc * nw.y, x2 = q2 * sc * nw.z, x3 = q3 * sc * nw.w;
+            if (use_rope) {
+                float r0 = x0 * cs0 - x1 * sn0, r1 = x0 * sn0 + x1 * cs0;
+                float r2 = x2 * cs1 - x3 * sn1, r3 = x2 * sn1 + x3 * cs1;
+                x0 = r0; x1 = r1; x2 = r2; x3 = r3;
+            }
+            uint2* q_dst2 = (uint2*)(((bf16_t*)a.q_out) + ((int64_t)tok * a.n_head + h) * 128);
+            q_dst2[lane] = make_uint2(gl_pack_bf16x2(x0, x1), gl_pack_bf16x2(x2, x3));
+        } else {
+            int kh = wg - a.n_head;
+            int64_t k_off = fused
+                ? ((int64_t)tok * qkvg_stride + q_dim + kh * 128)
+                : (((int64_t)tok * a.n_kv + kh) * 128);
+            int64_t v_off = fused
+                ? ((int64_t)tok * qkvg_stride + q_dim + kv_dim + kh * 128)
+                : (((int64_t)tok * a.n_kv + kh) * 128);
+            int64_t slot_stride = 2LL * a.n_kv * 64;
+            uint32_t* k_dst;
+            if (a.n_swa > 0) {
+                uint32_t ring_slot = pos % (uint32_t)a.kv_len;
+                k_dst = a.kv_pool
+                    + (((int64_t)slot_id * a.n_pool_layers + a.layer_slot) * a.kv_len + ring_slot) * slot_stride
+                    + (int64_t)kh * 64;
+            } else {
+                int phys_page = a.page_table[(int64_t)slot_id * a.max_pages_per_slot + (pos >> 8)];
+                if (phys_page < 0) { lf_pdl_launch(); return; }
+                k_dst = a.kv_pool
+                    + (((int64_t)phys_page * a.n_pool_layers + a.layer_slot) * 256 + (pos & 255u)) * slot_stride
+                    + (int64_t)kh * 64;
+            }
+            uint32_t* v_dst = k_dst + (int64_t)a.n_kv * 64;
+
+            if (multi_tok || wid == 0) {
+                const bf16_t* k_src = (fused ? (const bf16_t*)a.qkvg_or_q : (const bf16_t*)a.k_in) + k_off;
+                uint2 ku = __ldg(((const uint2*)k_src) + lane);
+                float k0 = gl_bf2_lo(ku.x), k1 = gl_bf2_hi(ku.x), k2 = gl_bf2_lo(ku.y), k3 = gl_bf2_hi(ku.y);
+                float ss = lf_warp_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+                float sc = rsqrtf(ss * (1.f / 128.f) + a.eps);
+                float4 nw = __ldg(((const float4*)(a.qk_norms + 128)) + lane);
+                float x0 = k0 * sc * nw.x, x1 = k1 * sc * nw.y, x2 = k2 * sc * nw.z, x3 = k3 * sc * nw.w;
+                if (use_rope) {
+                    float r0 = x0 * cs0 - x1 * sn0, r1 = x0 * sn0 + x1 * cs0;
+                    float r2 = x2 * cs1 - x3 * sn1, r3 = x2 * sn1 + x3 * cs1;
+                    x0 = r0; x1 = r1; x2 = r2; x3 = r3;
+                }
+                ((uint2*)k_dst)[lane] = make_uint2(gl_pack_half2(x0, x1), gl_pack_half2(x2, x3));
+            }
+            if (multi_tok || wid == 1) {
+                const bf16_t* v_src = (fused ? (const bf16_t*)a.qkvg_or_q : (const bf16_t*)a.v_in) + v_off;
+                uint2 vu = __ldg(((const uint2*)v_src) + lane);
+                ((uint2*)v_dst)[lane] = make_uint2(
+                    gl_pack_half2(gl_bf2_lo(vu.x), gl_bf2_hi(vu.x)),
+                    gl_pack_half2(gl_bf2_lo(vu.y), gl_bf2_hi(vu.y))
+                );
+            }
+        }
+        lf_pdl_launch();
+        return;
+    }
+
+    __shared__ float sm_ss[4];
+    __shared__ float sm_vec[128];
+    __shared__ uint32_t sm_sc[4];
+
+    int tok = (int)blockIdx.y;
+    if (tok >= a.m) { lf_pdl_launch(); return; }
+    int slot_id = a.row_slots[tok];
+    int pos_i = a.row_positions[tok];
+    if (slot_id < 0 || pos_i < 0) { lf_pdl_launch(); return; }
+    uint32_t pos = (uint32_t)pos_i;
+
+    if (wg < a.n_head) {
+        int h = wg;
+        int64_t q_off = fused
+            ? ((int64_t)tok * qkvg_stride + h * 128)
+            : (((int64_t)tok * a.n_head + h) * 128);
+        float qv = bf16_io
+            ? lf_bf(__ldg(((const bf16_t*)a.qkvg_or_q) + q_off + tid))
+            : a.qkvg_or_q[q_off + tid];
+        float ss = lf_warp_sum(qv * qv);
+        if (lane == 0) sm_ss[wid] = ss;
+        __syncthreads();
+        float sc = rsqrtf((sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3]) * (1.f / 128.f) + a.eps);
+        sm_vec[tid] = qv * sc * __ldg(a.qk_norms + tid);
+        __syncthreads();
+
+        float out_q;
+        if (use_rope) {
+            int pair = tid >> 1;
+            float x0 = sm_vec[pair * 2];
+            float x1 = sm_vec[pair * 2 + 1];
+            float freq = powf(a.rope_base, -(float)(pair * 2) * (1.f / 128.f));
+            float ang = (float)pos * freq;
+            float sn, cs;
+            __sincosf(ang, &sn, &cs);
+            out_q = ((tid & 1) == 0) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+        } else {
+            out_q = sm_vec[tid];
+        }
+        int64_t q_dst_idx = ((int64_t)tok * a.n_head + h) * 128 + tid;
+        if (bf16_io) {
+            ((bf16_t*)a.q_out)[q_dst_idx] = lf_tobf(out_q);
+        } else {
+            a.q_out[q_dst_idx] = out_q;
+        }
+    } else {
+        int kh = wg - a.n_head;
+        int64_t k_off = fused
+            ? ((int64_t)tok * qkvg_stride + q_dim + kh * 128)
+            : (((int64_t)tok * a.n_kv + kh) * 128);
+        int64_t v_off = fused
+            ? ((int64_t)tok * qkvg_stride + q_dim + kv_dim + kh * 128)
+            : (((int64_t)tok * a.n_kv + kh) * 128);
+
+        float kv = bf16_io
+            ? lf_bf(__ldg((fused ? (const bf16_t*)a.qkvg_or_q : (const bf16_t*)a.k_in) + k_off + tid))
+            : (fused ? a.qkvg_or_q[k_off + tid] : a.k_in[k_off + tid]);
+        float ss = lf_warp_sum(kv * kv);
+        if (lane == 0) sm_ss[wid] = ss;
+        __syncthreads();
+        float sc = rsqrtf((sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3]) * (1.f / 128.f) + a.eps);
+        sm_vec[tid] = kv * sc * __ldg(a.qk_norms + 128 + tid);
+        __syncthreads();
+
+        float k_rot;
+        if (use_rope) {
+            int pair = tid >> 1;
+            float x0 = sm_vec[pair * 2];
+            float x1 = sm_vec[pair * 2 + 1];
+            float freq = powf(a.rope_base, -(float)(pair * 2) * (1.f / 128.f));
+            float ang = (float)pos * freq;
+            float sn, cs;
+            __sincosf(ang, &sn, &cs);
+            k_rot = ((tid & 1) == 0) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+        } else {
+            k_rot = sm_vec[tid];
+        }
+        float vv = bf16_io
+            ? lf_bf(__ldg((fused ? (const bf16_t*)a.qkvg_or_q : (const bf16_t*)a.v_in) + v_off + tid))
+            : (fused ? a.qkvg_or_q[v_off + tid] : a.v_in[v_off + tid]);
+
+        int head_u32 = kv_q8 ? 34 : 64;
+        int64_t slot_stride = 2LL * a.n_kv * head_u32;
+        uint32_t* k_dst;
+        if (a.n_swa > 0) {
+            uint32_t ring_slot = pos % (uint32_t)a.kv_len;
+            k_dst = a.kv_pool
+                + (((int64_t)slot_id * a.n_pool_layers + a.layer_slot) * a.kv_len + ring_slot) * slot_stride
+                + (int64_t)kh * head_u32;
+        } else {
+            int phys_page = a.page_table[(int64_t)slot_id * a.max_pages_per_slot + (pos >> 8)];
+            if (phys_page < 0) { lf_pdl_launch(); return; }
+            k_dst = a.kv_pool
+                + (((int64_t)phys_page * a.n_pool_layers + a.layer_slot) * 256 + (pos & 255u)) * slot_stride
+                + (int64_t)kh * head_u32;
+        }
+        uint32_t* v_dst = k_dst + (int64_t)a.n_kv * head_u32;
+
+        gl_store_kv128(k_dst, k_rot, tid, wid, lane, kv_q8, sm_sc);
+        __syncthreads();
+        gl_store_kv128(v_dst, vv, tid, wid, lane, kv_q8, sm_sc);
+    }
+    lf_pdl_launch();
+}
+
+// 4d. Multi-slot paged batched Tensor-Core `HMMA.16816.F32.F16` + 2-stage `cp.async.cg` GQA-16 (`16 Q : 1 KV`) Split-K
+// Decode, Batched `DFlash-2` Verify (`M = B * W`), and Ragged Prefill:
+// CTA `(row_r, kh, sk)` computes all `group` (`16`) GQA query heads of row `row_r` (`100%` `m16n8k16` tile utilization
+// for a single independent row!) against `(slot_id = row_slots[row_r], q_pos = row_positions[row_r])`,
+// reading either per-slot `FP16` SWA-2048 ring or `256`-token paged `FP16`/`Q8_0` Global KV (`36.1 KiB` SMEM, `2 CTAs/SM`, `0` spills).
+// `grid = [M, n_kv, split_k], block = [256, 1, 1]`.
+#if LF_ARCH >= 1200
+#define GL_PAGED_PART_BOUNDS __launch_bounds__(256, 2)
+#define GL_PAGED_QF_CUT 4
+#else
+#define GL_PAGED_PART_BOUNDS __launch_bounds__(256, 1)
+#define GL_PAGED_QF_CUT 5
+#endif
+extern "C" __global__ GL_PAGED_PART_BOUNDS void gl_attn_paged_batched_gqa16_tc_part(
+    const __grid_constant__ GlimmerPagedAttnArgs a
+) {
+    lf_pdl_wait();
+    struct SharedPagedSwz {
+        bf16_t k[2][32][128];
+        bf16_t v[2][32][128];
+    };
+    struct SharedPagedInv {
+        const uint32_t* swa_k_base;
+        const int32_t* slot_page_table;
+        int slot_stride;
+        int v_head_delta;
+        int k_hi;
+        int q_pos;
+        int group;
+    };
+    __shared__ __align__(128) SharedPagedSwz sm_kv;
+    __shared__ __align__(16) uint32_t s_q_hi[32][(8 - GL_PAGED_QF_CUT) * 8];
+    __shared__ SharedPagedInv s_inv;
+
+    int row_r = (int)blockIdx.x;
+    int kh = (int)blockIdx.y;
+    int sk = (int)blockIdx.z;
+    int split_k = a.split_k_and_flags & 0xFFFF;
+    if (row_r >= a.m || kh >= a.n_kv || sk >= split_k || a.m <= 0) { lf_pdl_launch(); return; }
+
+    int slot_id = a.row_slots[row_r];
+    int q_pos = a.row_positions[row_r];
+    if (slot_id < 0 || q_pos < 0) { lf_pdl_launch(); return; }
+
+    int group = min(32, a.n_head / a.n_kv);
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;   // 0..7
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
+
+    int k_lo_all = (a.n_swa > 0 && q_pos + 1 > a.n_swa) ? (q_pos + 1 - a.n_swa) : 0;
+    int k_hi_all = q_pos;
+    int total_keys = k_hi_all - k_lo_all + 1;
+    int n_tiles = (total_keys + 31) >> 5;
+    int active_sk = min(split_k, max(1, n_tiles));
+    if (sk >= active_sk) {
+        lf_pdl_launch();
+        return;
+    }
+    int t_per = (n_tiles + active_sk - 1) / active_sk;
+    int t_lo = sk * t_per;
+    int t_hi = min(n_tiles, t_lo + t_per);
+
+    int q_idx_a = wid * 16 + g;
+    int q_idx_b = q_idx_a + 8;
+
+    if (t_lo >= t_hi) {
+        if (t == 0 && wid * 16 < group) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                int qi = (r == 0) ? q_idx_a : q_idx_b;
+                if (qi < group) {
+                    int head_i = kh * group + qi;
+                    int64_t pidx = ((int64_t)row_r * split_k + sk) * a.n_head + head_i;
+                    a.part_ml[pidx] = make_float2(-INFINITY, 0.f);
+                }
+            }
+        }
+        lf_pdl_launch();
+        return;
+    }
+
+    int k_lo = k_lo_all + t_lo * 32;
+    int k_hi = min(k_hi_all, k_lo_all + t_hi * 32 - 1);
+
+    constexpr float LOG2E = 1.4426950408889634074f;
+    constexpr float LN2 = 0.6931471805599453094f;
+    float q_sc = a.kq_scale * LOG2E;
+
+    uint32_t qf_lo[GL_PAGED_QF_CUT][4];
+    {
+        bool bf16_io = (a.split_k_and_flags & GL_ATTN_FLAG_BF16_IO) != 0;
+        bool has_a = (q_idx_a < group);
+        bool has_b = (q_idx_b < group);
+        int q_hd_a = kh * group + q_idx_a;
+        int q_hd_b = kh * group + q_idx_b;
+        int64_t qoff_a = ((int64_t)row_r * a.n_head + q_hd_a) * 128;
+        int64_t qoff_b = ((int64_t)row_r * a.n_head + q_hd_b) * 128;
+#pragma unroll
+        for (int ks = 0; ks < GL_PAGED_QF_CUT; ++ks) {
+            int d0 = 16 * ks + 2 * t;
+            int d1 = d0 + 8;
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
+            if (has_a) { gl_load_q2(a.q_out, qoff_a, d0, bf16_io, a0, a1); gl_load_q2(a.q_out, qoff_a, d1, bf16_io, a2, a3); }
+            if (has_b) { gl_load_q2(a.q_out, qoff_b, d0, bf16_io, b0, b1); gl_load_q2(a.q_out, qoff_b, d1, bf16_io, b2, b3); }
+            qf_lo[ks][0] = has_a ? gl_pack_half2(a0, a1) : 0u;
+            qf_lo[ks][1] = has_b ? gl_pack_half2(b0, b1) : 0u;
+            qf_lo[ks][2] = has_a ? gl_pack_half2(a2, a3) : 0u;
+            qf_lo[ks][3] = has_b ? gl_pack_half2(b2, b3) : 0u;
+        }
+        if (wid * 16 < group) {
+#pragma unroll
+            for (int ks = GL_PAGED_QF_CUT; ks < 8; ++ks) {
+                int d0 = 16 * ks + 2 * t;
+                int d1 = d0 + 8;
+                int c0 = (ks - GL_PAGED_QF_CUT) * 8 + t;
+                float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+                float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
+                if (has_a) { gl_load_q2(a.q_out, qoff_a, d0, bf16_io, a0, a1); gl_load_q2(a.q_out, qoff_a, d1, bf16_io, a2, a3); }
+                if (has_b) { gl_load_q2(a.q_out, qoff_b, d0, bf16_io, b0, b1); gl_load_q2(a.q_out, qoff_b, d1, bf16_io, b2, b3); }
+                if (q_idx_a < 32) {
+                    s_q_hi[q_idx_a][c0]     = has_a ? gl_pack_half2(a0, a1) : 0u;
+                    s_q_hi[q_idx_a][c0 + 4] = has_a ? gl_pack_half2(a2, a3) : 0u;
+                }
+                if (q_idx_b < 32) {
+                    s_q_hi[q_idx_b][c0]     = has_b ? gl_pack_half2(b0, b1) : 0u;
+                    s_q_hi[q_idx_b][c0 + 4] = has_b ? gl_pack_half2(b2, b3) : 0u;
+                }
+            }
+        }
+        if (tid == 0) {
+            int head_u32 = kv_q8 ? 34 : 64;
+            int slot_stride = 2 * a.n_kv * head_u32;
+            s_inv.swa_k_base = (a.n_swa > 0)
+                ? (a.kv_pool + ((int64_t)slot_id * a.n_pool_layers + a.layer_slot) * a.kv_len * slot_stride + (int64_t)kh * head_u32)
+                : nullptr;
+            s_inv.slot_page_table = (a.n_swa > 0)
+                ? nullptr
+                : (a.page_table + (int64_t)slot_id * a.max_pages_per_slot);
+            s_inv.slot_stride = slot_stride;
+            s_inv.v_head_delta = a.n_kv * head_u32;
+            s_inv.k_hi = k_hi;
+            s_inv.q_pos = q_pos;
+            s_inv.group = group;
+        }
+        __syncthreads();
+    }
+
+    float M[2] = {-FLT_MAX, -FLT_MAX};
+    float l[2] = {0.f, 0.f};
+    float o[16][4];
+#pragma unroll
+    for (int dp = 0; dp < 16; ++dp) {
+        o[dp][0] = o[dp][1] = o[dp][2] = o[dp][3] = 0.f;
+    }
+
+    auto issue_fp16_kv_stage = [&](int st_i, int k_base) {
+        if (a.n_swa > 0) {
+#pragma unroll
+            for (int ht = 0; ht < 2; ++ht) {
+                int idx = tid + ht * 256;
+                int kr = idx >> 4;
+                int u4_c = idx & 15;
+                int swz_col = (u4_c ^ (kr & 7)) * 8;
+                int kp = k_base + kr;
+                bool ok = (kp <= s_inv.k_hi);
+                int ring_slot = ok ? (kp % a.kv_len) : 0;
+                const uint32_t* tk = s_inv.swa_k_base + (int64_t)ring_slot * s_inv.slot_stride + u4_c * 4;
+                const uint32_t* tv = tk + s_inv.v_head_delta;
+                gl_cp_async16_pred(&sm_kv.k[st_i][kr][swz_col], ok ? (const void*)tk : (const void*)a.kv_pool, ok);
+                gl_cp_async16_pred(&sm_kv.v[st_i][kr][swz_col], ok ? (const void*)tv : (const void*)a.kv_pool, ok);
+            }
+        } else {
+            // `k_base` is 32-token aligned (`k_lo_all == 0`), so `[k_base .. k_base + 31]` always lies inside one 256-token page.
+            int phys_page = (k_base <= s_inv.k_hi) ? s_inv.slot_page_table[k_base >> 8] : -1;
+            bool page_ok = (phys_page >= 0);
+            const uint32_t* page_k0 = page_ok
+                ? (a.kv_pool
+                    + (((int64_t)phys_page * a.n_pool_layers + a.layer_slot) * 256 + (k_base & 255)) * s_inv.slot_stride
+                    + (int64_t)kh * 64)
+                : a.kv_pool;
+#pragma unroll
+            for (int ht = 0; ht < 2; ++ht) {
+                int idx = tid + ht * 256;
+                int kr = idx >> 4;
+                int u4_c = idx & 15;
+                int swz_col = (u4_c ^ (kr & 7)) * 8;
+                int kp = k_base + kr;
+                bool ok = page_ok && (kp <= s_inv.k_hi);
+                const uint32_t* tk = page_k0 + (int64_t)kr * s_inv.slot_stride + u4_c * 4;
+                const uint32_t* tv = tk + s_inv.v_head_delta;
+                gl_cp_async16_pred(&sm_kv.k[st_i][kr][swz_col], ok ? (const void*)tk : (const void*)a.kv_pool, ok);
+                gl_cp_async16_pred(&sm_kv.v[st_i][kr][swz_col], ok ? (const void*)tv : (const void*)a.kv_pool, ok);
+            }
+        }
+        lf_cp_async_commit();
+    };
+
+    int st = 0;
+    if (!kv_q8 && k_lo <= s_inv.k_hi) {
+        issue_fp16_kv_stage(0, k_lo);
+    }
+
+    for (int k0 = k_lo; k0 <= s_inv.k_hi; k0 += 32) {
+        if (!kv_q8) {
+            if (k0 + 32 <= s_inv.k_hi) {
+                issue_fp16_kv_stage(st ^ 1, k0 + 32);
+                lf_cp_async_wait<1>();
+            } else {
+                lf_cp_async_wait<0>();
+            }
+        } else {
+            int phys_page = (a.n_swa > 0) ? 0 : ((k0 <= s_inv.k_hi) ? s_inv.slot_page_table[k0 >> 8] : -1);
+            bool page_ok = (a.n_swa > 0) || (phys_page >= 0);
+#pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                int kr = step * 8 + wid;
+                int swz_col = (lane * 4) ^ ((kr & 7) << 3);
+                int kp = k0 + kr;
+                if (page_ok && kp <= s_inv.k_hi) {
+                    const uint32_t* tk = (a.n_swa > 0)
+                        ? (s_inv.swa_k_base + (int64_t)(kp % a.kv_len) * s_inv.slot_stride)
+                        : (a.kv_pool
+                            + (((int64_t)phys_page * a.n_pool_layers + a.layer_slot) * 256 + (kp & 255)) * s_inv.slot_stride
+                            + (int64_t)kh * 34);
+                    float kf[4], vf[4];
+                    gl_warp_load_kv128_f4(tk, lane, true, kf);
+                    gl_warp_load_kv128_f4(tk + s_inv.v_head_delta, lane, true, vf);
+                    *(uint2*)&sm_kv.k[0][kr][swz_col] = make_uint2(gl_pack_half2(kf[0], kf[1]), gl_pack_half2(kf[2], kf[3]));
+                    *(uint2*)&sm_kv.v[0][kr][swz_col] = make_uint2(gl_pack_half2(vf[0], vf[1]), gl_pack_half2(vf[2], vf[3]));
+                } else {
+                    *(uint2*)&sm_kv.k[0][kr][swz_col] = make_uint2(0u, 0u);
+                    *(uint2*)&sm_kv.v[0][kr][swz_col] = make_uint2(0u, 0u);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (wid * 16 < s_inv.group) {
+            float s[4][4];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+            }
+#pragma unroll
+            for (int ks = 0; ks < GL_PAGED_QF_CUT; ++ks) {
+#pragma unroll
+                for (int np = 0; np < 2; ++np) {
+                    uint32_t b[4];
+                    gl_ldsm4_k_swz(b, sm_kv.k[st], 16 * np, 16 * ks);
+                    gl_mma_f16_m16n8k16(s[2 * np], qf_lo[ks], b[0], b[1]);
+                    gl_mma_f16_m16n8k16(s[2 * np + 1], qf_lo[ks], b[2], b[3]);
+                }
+            }
+#pragma unroll
+            for (int ks = GL_PAGED_QF_CUT; ks < 8; ++ks) {
+                int c0 = (ks - GL_PAGED_QF_CUT) * 8 + t;
+                int qa_s = min(q_idx_a, 31);
+                int qb_s = min(q_idx_b, 31);
+                uint32_t qh[4] = {
+                    s_q_hi[qa_s][c0],     s_q_hi[qb_s][c0],
+                    s_q_hi[qa_s][c0 + 4], s_q_hi[qb_s][c0 + 4],
+                };
+#pragma unroll
+                for (int np = 0; np < 2; ++np) {
+                    uint32_t b[4];
+                    gl_ldsm4_k_swz(b, sm_kv.k[st], 16 * np, 16 * ks);
+                    gl_mma_f16_m16n8k16(s[2 * np], qh, b[0], b[1]);
+                    gl_mma_f16_m16n8k16(s[2 * np + 1], qh, b[2], b[3]);
+                }
+            }
+
+            float m_tile[2] = {-FLT_MAX, -FLT_MAX};
+            int qp = s_inv.q_pos;
+            bool full_interior = (q_idx_b < s_inv.group) && (k0 + 31 <= s_inv.k_hi)
+                && (a.n_swa <= 0 || (qp - k0 < a.n_swa));
+            if (full_interior) {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    s[nt][0] *= q_sc; s[nt][1] *= q_sc; s[nt][2] *= q_sc; s[nt][3] *= q_sc;
+                    m_tile[0] = fmaxf(m_tile[0], fmaxf(s[nt][0], s[nt][1]));
+                    m_tile[1] = fmaxf(m_tile[1], fmaxf(s[nt][2], s[nt][3]));
+                }
+            } else {
+                bool qv_a = (q_idx_a < s_inv.group);
+                bool qv_b = (q_idx_b < s_inv.group);
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        int kp = k0 + 8 * nt + 2 * t + (c & 1);
+                        int r = c >> 1;
+                        bool qok = (r == 0) ? qv_a : qv_b;
+                        bool valid = qok && (kp <= s_inv.k_hi) && (kp <= qp) && (a.n_swa <= 0 || (qp - kp < a.n_swa));
+                        if (!valid) {
+                            s[nt][c] = -FLT_MAX;
+                        } else {
+                            float val = s[nt][c] * q_sc; s[nt][c] = val; m_tile[r] = fmaxf(m_tile[r], val);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                m_tile[r] = fmaxf(m_tile[r], __shfl_xor_sync(0xffffffffu, m_tile[r], 1));
+                m_tile[r] = fmaxf(m_tile[r], __shfl_xor_sync(0xffffffffu, m_tile[r], 2));
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                if (m_tile[r] > M[r]) {
+                    float m_new = m_tile[r];
+                    float alpha = (M[r] == -FLT_MAX) ? 0.f : exp2f(M[r] - m_new);
+                    l[r] *= alpha;
+#pragma unroll
+                    for (int dp = 0; dp < 16; ++dp) {
+                        o[dp][2 * r + 0] *= alpha;
+                        o[dp][2 * r + 1] *= alpha;
+                    }
+                    M[r] = m_new;
+                }
+            }
+            float p_sum[2] = {0.f, 0.f};
+            if (full_interior) {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    float p0 = exp2f(s[nt][0] - M[0]);
+                    float p1 = exp2f(s[nt][1] - M[0]);
+                    float p2 = exp2f(s[nt][2] - M[1]);
+                    float p3 = exp2f(s[nt][3] - M[1]);
+                    s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;
+                    p_sum[0] += p0 + p1;
+                    p_sum[1] += p2 + p3;
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        int r = c >> 1;
+                        float sv = s[nt][c];
+                        float pv = (sv > -FLT_MAX) ? exp2f(sv - M[r]) : 0.f;
+                        s[nt][c] = pv;
+                        p_sum[r] += pv;
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                p_sum[r] += __shfl_xor_sync(0xffffffffu, p_sum[r], 1);
+                p_sum[r] += __shfl_xor_sync(0xffffffffu, p_sum[r], 2);
+                l[r] += p_sum[r];
+            }
+            bool tile_all_zero_fp16 = __all_sync(
+                0xffffffffu,
+                (m_tile[0] < M[0] - 25.0f) && (m_tile[1] < M[1] - 25.0f)
+            );
+            if (!tile_all_zero_fp16) {
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    uint32_t pa[4] = {
+                        gl_pack_half2(s[2 * kk][0], s[2 * kk][1]),
+                        gl_pack_half2(s[2 * kk][2], s[2 * kk][3]),
+                        gl_pack_half2(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                        gl_pack_half2(s[2 * kk + 1][2], s[2 * kk + 1][3]),
+                    };
+#pragma unroll
+                    for (int dp = 0; dp < 8; ++dp) {
+                        uint32_t b[4];
+                        gl_ldsm4_vt_swz(b, sm_kv.v[st], 16 * kk, 16 * dp);
+                        gl_mma_f16_m16n8k16(o[2 * dp], pa, b[0], b[1]);
+                        gl_mma_f16_m16n8k16(o[2 * dp + 1], pa, b[2], b[3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (!kv_q8) st ^= 1;
+    }
+
+    if (wid * 16 < s_inv.group) {
+        int ep_split_k = a.split_k_and_flags & 0xFFFF;
+        int ep_kh = (int)blockIdx.y;
+        int ep_sk = (int)blockIdx.z;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            int qi = wid * 16 + r * 8 + g;
+            if (qi < s_inv.group) {
+                int head_i = ep_kh * s_inv.group + qi;
+                int64_t pidx = ((int64_t)row_r * ep_split_k + ep_sk) * a.n_head + head_i;
+                if (t == 0) {
+                    a.part_ml[pidx] = (l[r] > 0.f) ? make_float2(M[r] * LN2, l[r]) : make_float2(-INFINITY, 0.f);
+                }
+                float2* dst2 = (float2*)(a.part_o + pidx * 128);
+#pragma unroll
+                for (int nt = 0; nt < 16; ++nt) {
+                    dst2[4 * nt + t] = make_float2(o[nt][2 * r + 0], o[nt][2 * r + 1]);
+                }
+            }
+        }
+    }
+    lf_pdl_launch();
+}
+#undef GL_PAGED_QF_CUT
+#undef GL_PAGED_PART_BOUNDS
 
 // 5a. GQA-Grouped FlashAttention-2 Tensor-Core (`HMMA.16816.F16` + 2-stage `cp.async.cg`) for uncompressed `FP16` KV
 // (`2 CTAs/SM`, `__launch_bounds__(256, 2)`, `47 KiB` SMEM, `STACK:0, LOCAL:0`!).
