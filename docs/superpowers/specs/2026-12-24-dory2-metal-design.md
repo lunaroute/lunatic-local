@@ -477,8 +477,17 @@ using the per-token KV and per-instance state sizes above.
      two candidates are closer than a stated margin; the log-probability of
      the chosen token must be within a stated tolerance. The test prints the
      count of exact matches and of near-tie exceptions.
-   - Both the CPU reference (short prompts) and the Metal engine are checked
-     this way.
+   - The reference rounds activations to bfloat16 in batched multiplies, on
+     its Metal backend for batches over 8 tokens and on its CPU backend
+     always. Its log-probabilities are therefore exact only for the 5-token
+     raw prompt; for longer prompts they sit 0.006–0.019 from exact
+     arithmetic (measured). So the raw cases are held to the fixture's
+     log-probabilities, and the chat cases are held to the fixture on token
+     choice and to this repo's CPU reference on log-probability.
+   - The CPU reference is checked this way first (measured: the reference's
+     token at every one of 48 steps at each loop count on the raw case, worst
+     log-probability error 0.00095; the reference's token at all 384 chat
+     steps), then the Metal engine.
 3. **Tokenizer.** A mixed corpus (digits, mixed case, CJK, code, whitespace
    runs, the template's markers) tokenised by the reference with special
    parsing on and off, compared with the crate's encoders; and the token ids

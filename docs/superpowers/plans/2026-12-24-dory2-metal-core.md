@@ -297,7 +297,11 @@
 **Files:**
 - Modify: `crates/model/tests/dory2_real.rs`
 
-- [ ] **Step 1: Write ignored test** `dory2_metal_matches_llama`: for all 12 cases, `set_loops(case.loops)`, `prefill_partitioned(prompt_tokens, batch_boundaries)`, then teacher-force `generated`. Same acceptance rule and constants as `dory2_cpu_matches_llama`; print per case the exact-match count, near-tie count and worst log-probability error.
+- [ ] **Step 1: Write ignored test** `dory2_metal_matches_llama`: for all 12 cases, `set_loops(case.loops)`, `prefill_partitioned(prompt_tokens, batch_boundaries)`, then teacher-force `generated`. Acceptance, with the constants from `dory2_cpu_matches_llama`:
+  - every case: the top token equals the fixture's at every step, except where the fixture's top two differ by less than `NEAR_TIE`;
+  - `raw` cases (prompt of 5 tokens, which the reference processes in exact f32): chosen-token log-probability within `LOGPROB_TOL` of the fixture;
+  - `chat_thinking` and `chat_long` cases: chosen-token log-probability within `LOGPROB_TOL` of `Dory2Cpu` opened with `half_operands_in_batches: true` and fed the same partition. The reference rounds activations to bfloat16 in batched multiplies on both its Metal and CPU backends, so its log-probabilities for prompts over 8 tokens sit 0.006–0.019 from exact arithmetic (measured in Task 5) and cannot serve as a tight bound.
+  Print per case the exact-match count, near-tie count and worst log-probability error against both the fixture and the CPU reference.
 - [ ] **Step 2: Run** with the GPU otherwise idle, `--test-threads=1`. Expected PASS on all 12.
 - [ ] **Step 3: If the tolerance is exceeded,** bisect by layer: dump per-layer hidden states from `Dory2Cpu` and the Metal engine for the failing prompt and fix the first layer whose difference exceeds 1e-2. If the cause is the shared prefill multiply's 16-bit operands, add the private f32 batched multiply and switch prefill to it. Widen a constant only when the difference is shown to be accumulation-order rounding, and say so beside it.
 - [ ] **Step 4: Commit** `test(dory2): Metal engine parity with llama.cpp at 1-4 loops`.
