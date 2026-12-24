@@ -100,3 +100,14 @@ These are measured figures, not estimates.
 - llama.cpp's own reported prompt and generation speeds agree with the client-side figures to within 1.2% for prefill and 0.02% for decode.
 - Load averages (1 minute) read immediately before each run: 3.5 to 5.9. Other work on the machine was not controlled beyond that, and the spread within some cells (for example decode at 2 and 3 loops) reflects it.
 - Reproduce with `tools/dory2_reference/bench.py`.
+
+**Apple M4, 16 GB, macOS 26.6** (same prompt, method and `bench.py` settings, `lunatic-local` only, three runs each; the spread within every cell was under 0.5%):
+
+| Loops | Prefill (tokens/s) | Decode (tokens/s) | Time to first token |
+| ---: | ---: | ---: | ---: |
+| 1 | 306 | 13.2 | 2.94 s |
+| 2 | 209 | 9.3 | 4.32 s |
+| 3 | 159 | 7.2 | 5.68 s |
+| 4 | 128 | 5.9 | 7.04 s |
+
+`info` estimates 8.31 GiB at `--ctx 4096`, so the model fits on a 16 GB Mac. Decode runs at about 0.27 of the M4 Max figure, which matches the base M4's memory bandwidth (about 120 GB/s against the Max's 410 GB/s): at 2 loops and above, decode is bound by reading the weights once per loop.
