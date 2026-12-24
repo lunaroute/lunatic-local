@@ -446,7 +446,7 @@ fn qwen4_coopmat_dense_gemm_parity_and_speed() {
 #[test]
 #[cfg(target_os = "macos")]
 fn qwen4_moe_mm_partial_256_block_all_small_block_formats() {
-    let gpu = Gpu::new().unwrap();
+    let Ok(gpu) = Gpu::new() else { return }; // no hardware Metal GPU (paravirtualized CI runner)
     let (n_exp, n_tok, k_exp, k, m) = (4usize, 8usize, 2usize, 640usize, 128usize);
     for (canon, fmt) in [
         (Canonical::Q8, Q4_MOE_Q8),
@@ -532,7 +532,7 @@ fn qwen4_moe_mm_partial_256_block_all_small_block_formats() {
 #[cfg(target_os = "macos")]
 fn qwen4_moe_mm_bn8_verify_tile_partial_256_block_q8() {
     fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(w, v)| w * v).sum() }
-    let gpu = Gpu::new().unwrap();
+    let Ok(gpu) = Gpu::new() else { return }; // no hardware Metal GPU (paravirtualized CI runner)
     let (k_exp, m) = (10usize, 512usize);
     for k in [64usize, 160usize, 640usize] {
         // 512 experts with one or two tokens per tile exercise the column-GEMV path and expert ids up to 511;

@@ -613,7 +613,7 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
 #[test]
 #[cfg(target_os = "macos")]
 fn qwen4_pf_moe_sort_tiles_512_experts() {
-    let gpu = Gpu::new().unwrap();
+    let Ok(gpu) = Gpu::new() else { return }; // no hardware Metal GPU (paravirtualized CI runner)
     for (n_slots, seed) in [(40usize, 1u32), (80, 2), (2048, 3), (4100, 4), (41, 5)] {
         let n_exp = 512usize;
         let mut x = seed.wrapping_mul(2654435761u32);
