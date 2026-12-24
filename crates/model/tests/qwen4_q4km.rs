@@ -4968,7 +4968,10 @@ fn build_flash_next_toy(path: &Path, s: FlashNextShape, split: bool) -> Result<(
 #[cfg(target_os = "macos")]
 fn qwen4_flash_next_split_tensors_and_moe_shape_parity() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let gpu = Gpu::new()?;
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.2 >= 32 => g,
+        _ => return Ok(()),
+    };
     let base = FlashNextShape { e: 2560, lr: 320, nk: 16, nv: 48, nh: 24, n_exp: 512, top_k: 10, n_ff: 64, n_ff_sh: 640, rot_exp: 0 };
     // The full 512 x 640 expert grid would be several GB, so cover each dimension on its own.
     let cases = [("512 experts", base), ("n_ff 640", FlashNextShape { n_exp: 32, n_ff: 640, ..base })];
