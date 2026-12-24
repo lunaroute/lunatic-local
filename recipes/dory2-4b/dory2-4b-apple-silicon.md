@@ -27,7 +27,18 @@ The model is released under the OpenMDW-1.1 licence: <https://openmdw.ai/license
 ./target/release/lunatic-local serve ~/Models/gguf/dory2/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf --port 8080 --ctx 8192
 ```
 
-The first start builds a `.qsc` sidecar beside the file. The weights take about 7.7 GiB of GPU memory. `info` prints the loop settings the server would use and its memory estimate, which includes the weights, the KV cache for the maximum loop count, the DeltaProduct states, the prefix anchors and the scratch buffers. For this file `info` estimates 8.55 GiB at `--ctx 8192` and 15.58 GiB at `--ctx 131072` (4 loops maximum, the default).
+The first start builds a `.qsc` sidecar beside the file. `serve` takes `--ctx` from the command line and defaults to 2048 for a GGUF; the model's context limit is 262,144 tokens, and a larger `--ctx` fails at load.
+
+`info` prints the loop settings the server would use, the model's context limit and a memory estimate covering the weights, the KV cache for the maximum loop count, the DeltaProduct states, the prefix anchors and the scratch buffers. On this file, with the default maximum of 4 loops, `info` estimates:
+
+| `--ctx` | `info` memory estimate |
+| ---: | ---: |
+| 2048 | 8.20 GiB |
+| 8192 | 8.55 GiB |
+| 131072 | 15.58 GiB |
+| 262144 | 23.08 GiB |
+
+With `LUNATIC_DORY_MAX_LOOPS=2`, `info` estimates 12.40 GiB at `--ctx 131072`.
 
 ## 4. Loops
 
@@ -38,7 +49,7 @@ Dory runs 1 to 4 loops per request. The model card recommends 2 as the default, 
 | `LUNATIC_DORY_LOOPS` | Server default loop count. Default 2. |
 | `LUNATIC_DORY_MAX_LOOPS` | Highest loop count the server accepts, and the size of the state it reserves. Default 4. Lowering it reduces memory. |
 | `LUNATIC_DORY_KV_MODE` | Only `per_loop` is accepted. `last_loop` fails at load. |
-| `num_loops` in a request | Loop count for that request: an integer from 1 to `LUNATIC_DORY_MAX_LOOPS`. Accepted on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. `vllm_xargs.num_loops` is accepted as an alias. |
+| `num_loops` in a request | Loop count for that request: an integer from 1 to `LUNATIC_DORY_MAX_LOOPS`. Accepted on `/v1/completions`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. `vllm_xargs.num_loops` is accepted as an alias. |
 
 A request without `num_loops` runs at the server default. A value outside the range, or one that is not an integer, gets HTTP 400. Changing the loop count between requests discards the cached prompt state, so the next request reprocesses its whole prompt. `/v1/decisions` and `/v1/systemone` always run at the server default.
 
@@ -59,5 +70,6 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/
 
 - Apple Silicon Metal only.
 - One slot.
+- Context at most 262,144 tokens (the model's trained length).
 - `per_loop` cache mode only.
 - Images are not supported (HTTP 400).

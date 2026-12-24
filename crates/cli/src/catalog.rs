@@ -1124,18 +1124,20 @@ pub const MODELS: &[ModelSpec] = &[
         kind: ModelKind::Llm,
         arch: "dory2",
         params: "4B looped DeltaProduct / attention hybrid",
-        // KV for 6 attention layers at the 4-loop cap, f16; fixed_gib holds the DeltaProduct states, prefix
-        // anchors, conditioning table and scratch (`info` on the real file: 7.94 GiB total at ctx 1).
+        // Fitted to `model::dory2::dory2_memory_bytes` at the 4-loop cap: KV is 61,440 bytes per token
+        // (6 attention layers x 4 loops, f16). `weights_gib` is the BF16 weight bytes the engine counts;
+        // `fixed_gib` is the rest that does not grow with context (conditioning table, DeltaProduct
+        // states, prefix anchors, prefill scratch). A test pins the estimate to the engine's figure.
         kv_bytes_per_tok: 61_440.0,
         state_bytes_per_slot: 0.0,
-        fixed_gib: 0.24,
+        fixed_gib: 0.59,
         replicated_weight_frac: 0.15,
         supports_vision: false,
         supports_tp: false,
         features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot",
         quants: &[QuantEntry {
             name: "BF16",
-            weights_gib: 7.7,
+            weights_gib: 7.49,
             recommended: true,
             min_tp: 1,
             hardware_ids: APPLE_ONLY_HW,
@@ -1807,6 +1809,32 @@ mod tests {
         assert!(text.contains("Dory-2.0-4B"), "{text}");
         let other = render_catalog(&CatalogFilter { hardware: Some("nvidia-ampere".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
         assert!(!other.contains("Dory-2.0-4B"));
+    }
+
+    /// Dory 2.0 4B's real dimensions (from the GGUF header; layer pattern as in the file).
+    fn dory2_real_config() -> model::dory2::Dory2Config {
+        use model::dory2::Dory2LayerKind::{Attn, Gdp, Mlp};
+        let pattern = "M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M-";
+        let layers: Vec<_> = pattern.chars().map(|c| match c { 'M' => Gdp, '*' => Attn, _ => Mlp }).collect();
+        assert_eq!(layers.len(), 52);
+        model::dory2::Dory2Config {
+            n_embd: 3072, n_vocab: 131072, n_ctx_train: 262144, n_ff: 12288, n_head: 24, n_head_kv: 8,
+            head_dim: 128, rms_eps: 1e-5, layers, n_input: 14, n_recurrent: 24, n_output: 14, max_loops: 4,
+            cond_dim: 256, cond_max_loops: 4, adapter_rank: 256, input_mixing: true, gdp_householder: 3,
+            gdp_key_heads: 8, gdp_key_dim: 64, gdp_val_heads: 96, gdp_val_dim: 32, gdp_conv_kernel: 4,
+            eos_ids: vec![2, 11],
+        }
+    }
+
+    #[test]
+    fn dory2_catalog_estimate_matches_the_engine_memory_figure() {
+        let cfg = dory2_real_config();
+        let m = MODELS.iter().find(|m| m.id == "dory2-4b").unwrap();
+        for ctx in [2048u32, 8192, 262_144] {
+            let want = model::dory2::dory2_memory_bytes(&cfg, ctx as usize, 4) as f64 / 1_073_741_824.0;
+            let got = estimate_mem_gib(m, &m.quants[0], ctx, 1, 1);
+            assert!((got - want).abs() / want < 0.005, "ctx {ctx}: catalog {got:.3} GiB vs engine {want:.3} GiB");
+        }
     }
 
     #[test]

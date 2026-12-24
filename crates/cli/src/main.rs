@@ -127,7 +127,8 @@ fn dory2_info(name: &str, cfg: &model::dory2::Dory2Config, ctx: usize, lookup: &
         cfg.n_embd,
     );
     out += &format!(
-        "\n  loops {loops} (default), max loops {max_loops}, cache mode {kv_mode}\n  ctx {ctx} x 1 slot\n  memory  {gib:6.2} GiB ({bytes} bytes, weights + state + scratch)\n"
+        "\n  loops {loops} (default), max loops {max_loops}, cache mode {kv_mode}\n  ctx {ctx} x 1 slot (model limit {})\n  memory  {gib:6.2} GiB ({bytes} bytes, weights + state + scratch)\n",
+        cfg.n_ctx_train,
     );
     Ok(out)
 }
