@@ -2150,6 +2150,7 @@ impl GlimmerCuda {
                     && self.kernels.sm.cc_num() >= 120
                     && m >= 64
                     && known_pos0 + m >= 2048
+                    && env_flag("LUNATIC_FA2_Q256")
                     && !env_flag("LUNATIC_NO_FA2_Q256")
                 {
                     let toks_per_cta_256 = (256 / group).max(1);

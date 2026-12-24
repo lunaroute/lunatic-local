@@ -594,7 +594,7 @@ fn main() -> anyhow::Result<()> {
 
             let plain_steps = if no_draft { 64usize.max(n_gen) } else { 64usize };
             let (pf_dt, first_tok, spec_tps, spec_rnds, spec_drafted, spec_accepted, spec_dec_n) =
-                if eng.has_draft() && !no_draft {
+                if eng.has_draft() && !no_draft && n_gen > 0 {
                     let mut ttft = 0.0f64;
                     let mut seen = 0usize;
                     let t_all = Instant::now();

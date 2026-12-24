@@ -3886,10 +3886,15 @@ fn glimmer_fa2_q256_global_and_cp_async_q8_long_prefill_parity() -> Result<()> {
             (1024usize, prompt_2200.as_slice()),
             (2300usize, prompt_2205.as_slice()),
         ] {
-            // 1. Default `FP16` Global KV: `gl_attn_prefill_tc_q256` vs `LUNATIC_NO_FA2_Q256=1` (`gl_attn_prefill_tc`)
+            // 1. `FP16` Global KV: opt-in `LUNATIC_FA2_Q256=1` (`gl_attn_prefill_tc_q256`) vs default (`gl_attn_prefill_tc`)
             let mut eng_fp16 = GlimmerCuda::open_default(&g, &sc, 4096, chunk, true, None, 0, Some(0))?;
             assert!(!eng_fp16.is_glob_kv_q8());
-            let (logits_q256, _) = eng_fp16.eval_logits(prompt)?;
+            let logits_q256 = {
+                unsafe { std::env::set_var("LUNATIC_FA2_Q256", "1") };
+                let _g_q256 = EnvVarGuard("LUNATIC_FA2_Q256");
+                let (l, _) = eng_fp16.eval_logits(prompt)?;
+                l
+            };
 
             let logits_q128 = {
                 unsafe { std::env::set_var("LUNATIC_NO_FA2_Q256", "1") };
