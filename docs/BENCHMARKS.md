@@ -839,7 +839,28 @@ Measured on the identical AMD EPYC 7262 + RTX 3090 PCIe host on `unsloth/Qwen3.5
 
 Live HTTP E2E verified on `2× RTX 3090` (`TP=2`, `--ctx 131072`, `10,121 MiB / card` = `9.88 GiB / card`): `/v1/chat/completions`, `/v1/messages`, `/v1/decisions` (`3` Qs in **`611.0 ms`**, **`61.8%`** shared-state prefix cache hit, `disk_full=0.9881`, `action=clean_logs 0.9987`, `severity=0.9946`), and `/v1/systemone` (`2` Qs in **`536.2 ms`**, `sentiment=positive 0.9979`, `escalate=0.0161`).
 
-### 6. Native Speech-to-Text / ASR Audio Models on `1×` RTX 3090 (`sm_86`, `TP=1`, Zero `cuBLAS`)
+### 6. Swift 1.5 Qwen3.8-27B (`qwen35`, `Q8_0` + MTP donor) & Long-Context `TP=2` on `2×` RTX 3090
+
+[`ukisai/Swift-1.5-Qwen3.8-27b`](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27b) is a reasoning-efficient derivative of Qwen3.8-27B and runs on the native `qwen35` engine unchanged. Measured on `2× RTX 3090` (`TP=2`, PCIe `HostMappedPush`, driver `620.70.10`, CUDA `13.5`) with `ukisai/Swift-1.5-Qwen3.8-27B-GGUF:Swift-1.5-Qwen3.8-27B-Q8_0.gguf` (`29.05 GB`, `12.9 GiB` weights per rank) plus the `IQ3_S` `blk.64.nextn.*` donor extracted from `Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` by `scripts/extract_mtp_gguf.py` (`359 MB`), FP16 KV (`Q35_KV_Q8=0`), MTP `n_draft = 1` (greedy parity `64/64` on all three `--verify-mtp-parity` prompts):
+
+| `--ctx` / prompt | prefill (t/s) | decode (t/s) | ms / tok | MTP accept (tok / round) | VRAM / card | decode before this pass |
+|---:|---:|---:|---:|---|---:|---:|
+| `4K` / `19 tok` | — | **`78.9`** | `12.7` | `73.0%` (`1.73`) | `14.9 GiB` | `52.9` (plain `M=1`) |
+| `32K` / `4,096 tok` | **`2,339`** | `49.0` (plain) | `20.4` | — | `14.8 GiB` | — |
+| `32K` / `28,672 tok` | **`1,853`** | **`78.2`** | `12.8` | `100%` (`2.00`) | `15.9 GiB` | `36.5` (plain) |
+| `64K` / `61,440 tok` | **`1,446`** | **`68.4`** | `14.6` | `100%` (`2.00`) | `16.9 GiB` | `43.1` (plain) |
+| `128K` / `126,976 tok` | **`999`** | **`54.3`** | `18.4` | `100%` (`2.00`) | `19.1 GiB` | `17.4` (plain) |
+| `128K` NIAH (`124,881 tok`, `"AMBER-QUARTZ-94812"`) | `1,008` | `53.4` | — | — | `19.1 GiB` | **PASS** |
+
+- **Long-context decode attention:** the dense decode / MTP-draft attention now uses `q4_qsa_decode_gqa_part_v3` with a Split-K sized to ~`128` CTAs (`64` at `n_kv = 2` on `TP=2`) for `ctx >= 16K`; the former `16`-split `q4_qsa_decode_gqa_part` left `32` CTAs on an 82-SM GPU (`8.9 ms` of a `28 ms` token at `28K`). Plain `M=1` decode at `124K` context: `17.4 → 36.1 tok/s` (`14.3 → 32.8` with `Q8_0` KV). Qwen3.5-27B `IQ4_XS` `TP=2` at `28K`: `48.9 → 71.6 tok/s`; its `4K` recipe numbers are unchanged (`84.8 t/s` plain, `2,300 t/s` `pp512`).
+- **Compact-IQ verify GEMVs:** `qsc_gemv_{iq3s,iq3xxs,iq2s,iq2xs,iq2xxs,q2k}_2r_m{1..4}_pf` extend the 2-row-per-warp `L2::256B` prefetch GEMV family to the `IQ3_*` / `IQ2_*` / `Q2_K` tensors of mixed-precision (`GSQ-RCO`) checkpoints. `Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp` at `TP=2`: MTP `M = 2` verify `18.5 → 15.6 ms`, greedy MTP decode `110 → 125–134 tok/s` (`87 t/s` plain); `TP=1` MTP `65.7 → 83.7 tok/s`.
+- **Batched MTP KV priming:** prefill with MTP primes the `nextn` block once per chunk instead of once per token (`993 → 1,853 t/s` at `28K`), bit-identical to the serial path.
+- **Multi-turn prefix cache on `TP=2`:** live `/v1/chat/completions` on a `14K`-token document: cold turn `9.3 s`, follow-up turn **`2.3 s`** (`13,312 / 14,043` prompt tokens cached, `~64 tok/s` end-to-end including TTFT), new conversation on the same document **`1.0 s`**; `32K` prefix test `99.9%` hit, `170 ms` cached TTFT (`91.5×` faster than cold).
+- **Remaining headroom** (`28K`, `M=1`, per token): `qsc_gemv_q8_m1_cs` ×288 over `13.8 GB/rank` `15.6 ms` (~`886 GB/s` per rank, `~95%` of peak), `tp2_push_sum_bf16_fast` ×128 `2.0 ms`, attention + reduce `2.3 ms`, `q8p` LM head `0.4 ms`. Prefill per `1,024`-token chunk: `qsc_gemm_imma32_q8_128x128` `246 ms`, `q4_qsa_prefill_tc` `128 ms` (grows `O(n²)`), FP8 DMA AllReduce `107 ms`. PCIe AllReduce mode sweeps (`LUNATIC_TP_DMA_BF16`, `LUNATIC_TP_FP8_AR`, `LUNATIC_TP_NO_DMA`, chunk `512/2048`) did not beat the default 4-slice FP8 DMA pipe (`1,495 t/s` at `60K`).
+
+Full recipe, checkpoint table, donor extraction and tuning knobs: [`recipes/qwen35-27b/swift-1.5-27b-tp2-rtx3090.md`](../recipes/qwen35-27b/swift-1.5-27b-tp2-rtx3090.md).
+
+### 7. Native Speech-to-Text / ASR Audio Models on `1×` RTX 3090 (`sm_86`, `TP=1`, Zero `cuBLAS`)
 
 Native zero-`cuBLAS` CUDA (`sm_86` + `sm_120a`) speech-to-text inference (`lunatic-local transcribe`, `lunatic-local serve` `/v1/audio/transcriptions`, `perf_cohere_asr`, `perf_nemotron_asr`, `perf_whisper`, `perf_nemotron_transcribe`) loads official HuggingFace `model.safetensors` and NVIDIA `nemotron_h_moe` + `pee` GGUF checkpoints directly with on-the-fly quantization (`bf16`, `f16`, `q8_0`, `q5_0`, `q4_1`, `q4_0`, or `<enc>:<dec>`), automatic `.asrc` / `.qsc` caching, 128B-coalesced double-buffered `cp.async.cg` `HMMA.16816.F32.F16` encoder GEMMs, register-only-softmax Tensor-Core FlashAttention-2, Split-K FlashDecoding cross-attention (`5.2×` speedup on Whisper), register-resident Mamba-2 SSM + un-gated `ReLU^2` MoE (`188 tok/s` 30B-A4B decode!), pure `__dp4a` `L2::256B` decoder GEMVs with fused attention-to-`Q8_0` quantization, exact RNN-T frame word timestamps (Nemotron 0.6B), and full CUDA Graph capture (`STACK:0 LOCAL:0`, `0` `racecheck` hazards).
 
@@ -852,7 +873,7 @@ Native zero-`cuBLAS` CUDA (`sm_86` + `sm_120a`) speech-to-text inference (`lunat
 | **Whisper Large v3 (1.55B)** | **`q4_1` / `q8_0`** | **1.52 / 2.10 GiB** | **119.00 / 131.31 ms** (**84.2× / 76.3×**) | **161.09 / 193.63 ms** (**159.4× / 132.6×**) | **`5.97 / 6.69 s`** (**81.8× / 73.0×** pooled); `q8_0`: **27/28 exact** vs `f16` (**423 tok/s** dec!) | [`whisper-v3-rtx3090.md`](../recipes/whisper-v3/whisper-v3-rtx3090.md) |
 | **Nemotron 3.5 Transcribe 30B-A4B** | **`IQ4_NL` + `F16` PEE** | **19.84 GiB** | **234.64 ms** (**42.7×**, DE→EN: **199.6 ms / 50.2×**) | **439.12 ms** (**58.5×**, **188 tok/s** dec!) | **`11.23 s`** (**43.5×** pooled, 40 langs + speech translation; 63L PEE enc in `8.3–16.6 ms`!) | [`nemotron-3.5-transcribe-rtx3090.md`](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md) |
 
-### 7. Native Multimodal Vision (`mmproj`) on RTX 3090 (`sm_86`, Zero `cuBLAS`)
+### 8. Native Multimodal Vision (`mmproj`) on RTX 3090 (`sm_86`, Zero `cuBLAS`)
 
 Auto-discovers sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` lazily (`0 MiB` VRAM until first image request) across `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.5/3.6/3.8`, and `Inkling-2-Mini` (both GGUF & HF safetensors) on `TP=1`, `TP=2`, and `PP × TP`. 3-stage XOR-swizzled `83.1 TFLOPS` FP32-acc `HMMA.16816` GEMMs + `84.1 TFLOPS` bidirectional FlashAttention-2 + GPU-native RGB8 patch packing & bilinear `pos_embd` interpolation + exact 3D interleaved M-RoPE (`sections = [11, 11, 10, 0]`) + per-resolution CUDA Graphs (`STACK:0 LOCAL:0`, `0` `racecheck` hazards). See [`recipes/vision-mmproj-rtx3090.md`](../recipes/vision-mmproj-rtx3090.md).
 
@@ -862,7 +883,7 @@ Auto-discovers sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` lazily (`0 
 | **Qwen3.5-27B (`IQ4_XS`)** | `Qwen3Vl` 27L (`978 MiB`) | **469 ms** | **25.45 ms** (`14.21 ms` GPU) | **42.79 ms** (`34.42 ms` GPU) | **793 ms** (**228 ms** TTFT) | Decisions **458 ms** (`0.967`/`0.951`); SystemOne **1,118 ms** (`choice` + `box`) |
 | **Inkling-2-Mini (GGUF / HF)** | `Inkling2v` 23L (`692 MiB`) | **264–269 ms** | **10.40–10.46 ms** (`9.81 ms` GPU) | **26.86 ms** (`20.95 ms` GPU) | **322–395 ms** (**137–141 ms** TTFT) | Decisions **317–325 ms** (`1.000`/`1.000`); SystemOne **715–727 ms** (`choice` + `box`) |
 
-### 8. Native `DFlash` & `DFlash 2` Speculative Decoding on `1×` RTX 3090 (`sm_86`, Zero `cuBLAS`)
+### 9. Native `DFlash` & `DFlash 2` Speculative Decoding on `1×` RTX 3090 (`sm_86`, Zero `cuBLAS`)
 
 Unified zero-`cuBLAS` CUDA block-diffusion drafter (`dflash_ops.cu` — 14 kernels, all `STACK:0 LOCAL:0`, `0` `racecheck` hazards; dynamic 57K GPU shortlist LM head; zero-VRAM pinned host 256-rank bilinear Markov selector codebooks; coalesced `M=5..=16` verify GEMV + Swap-AB `IMMA32` `M=9..=16` GEMM + `qsc_gemv_bf16_m16_coal`; read-only recurrent replay `ro_scratch`; per-`M` CUDA Graph `verify_dflash`) wired across `Qwen4Cuda`, `Qwen35Cuda`, `Nemotron35TranscribeCuda`, and `lunatic-local serve` (`--draft` + sibling auto-discovery). See [`recipes/dflash-rtx3090.md`](../recipes/dflash-rtx3090.md).
 
@@ -872,7 +893,7 @@ Unified zero-`cuBLAS` CUDA block-diffusion drafter (`dflash_ops.cu` — 14 kerne
 | **Qwen3.5-27B (`IQ4_XS` Dense) + DFlash (`Q4_K_M`, `B=16`)** | `53.6–62.9 t/s` | **`118.0 t/s`** math · **`84.0 t/s`** py · **`168.1 t/s`** JSON | **2.67×** | `48.4%`–**`68.7%`** (`3.56`–**`10.50 tok/rnd`** / 16) | `/v1/chat`: **`813 ms`** (128 tok JSON = **`157 t/s`** E2E HTTP!), **`17.74 GiB`** |
 | **Nemotron-3.5-Transcribe-30B-A4B + DFlash 2 (`BF16`, `B=16`)** | `42.1×` (10s) / `57.1×` (25s) | **`58.0×–61.0×`** (10s EN) · **`77.7×`** (25.7s EN, ~`333 t/s` dec) | **1.36×–1.44×** E2E | `52.2%`–**`89.3%`** (`7.25`–**`9.67 tok/rnd`**) | `10.02 s` EN in **`164.3 ms`** (`exact=true`), `25.68 s` EN in **`330.4 ms`**, **`20.97 GiB`** |
 
-### 9. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, native consolidated MXFP4+MXFP8) on `4×` RTX 3090 PCIe `TP=4`
+### 10. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, native consolidated MXFP4+MXFP8) on `4×` RTX 3090 PCIe `TP=4`
 
 `NemoChonkCuda` runs the `95.2B` / `6.7B`-active hybrid (40 blocks: `32` GDP linear-attention + `8` DSA sparse-MQA, `28` Latent Shortcut-MoE, depth-3 MTP) tensor-parallel across four 24 GB cards with zero `NCCL`: GDP heads, DSA query heads, dense/shared FFN and the routed-expert hidden dim are sharded; token embeddings, the router `gate/down` and `routed_expert_up_proj` stay replicated; the `262,144 x 3072` LM head is **vocabulary-parallel** (distributed argmax / top-k sampling); shared-expert and routed-latent partials are reduced in **one fused AllReduce**; and decode/verify rows **sequence-shard the DSA indexer** with an exact cross-rank top-K merge. `13.9 GiB` weights/rank (`14.4 GiB` with MTP), `fp8_ds_mla` KV, `--chunk 2048` (1024 at `> 128K`). Driver `620.70.10`, CUDA `13.5`, AMD EPYC 7262 host, `NODE` PCIe topology (no P2P/NVLink). Recipe: [`recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md`](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md).
 

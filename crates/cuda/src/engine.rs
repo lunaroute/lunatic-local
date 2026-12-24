@@ -3041,6 +3041,15 @@ impl CudaEngine {
         }
     }
 
+    /// Prefix anchor count for Qwen3.x engines (other engines report `0`).
+    pub fn prefix_slot_count(&self) -> usize {
+        match self {
+            Self::Qwen35Tp1 { runner, .. } => runner.prefix_slot_count(),
+            Self::Qwen35Tp2(tp) => tp.rank0.prefix_slot_count(),
+            _ => 0,
+        }
+    }
+
     pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
         match self {
             Self::InklingTp1(r) => r.reusable_prefix_len(prompt, r.has_mtp()),

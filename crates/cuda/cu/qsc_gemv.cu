@@ -421,9 +421,9 @@ LF_DEV void qsc_accum_b32_spec(
     } else if constexpr (FMT == QSC_FMT_IQ3S || FMT == QSC_FMT_IQ3XXS || FMT == QSC_FMT_IQ2XXS || FMT == QSC_FMT_IQ4NL || FMT == QSC_FMT_IQ1S || FMT == QSC_FMT_Q5_0) {
         uint32_t w8[8];
         float dl;
-        if constexpr (FMT == QSC_FMT_IQ3S) qsc_iq3s_sub32(rc, rp, b32, tsc, w8, dl);
-        else if constexpr (FMT == QSC_FMT_IQ3XXS) qsc_iq3xxs_sub32(rc, rp, b32, tsc, w8, dl);
-        else if constexpr (FMT == QSC_FMT_IQ2XXS) qsc_iq2xxs_sub32(rc, rp, b32, tsc, w8, dl);
+        if constexpr (FMT == QSC_FMT_IQ3S) qsc_iq3s_sub32_pf<true>(rc, rp, b32, tsc, w8, dl);
+        else if constexpr (FMT == QSC_FMT_IQ3XXS) qsc_iq3xxs_sub32_pf<true>(rc, rp, b32, tsc, w8, dl);
+        else if constexpr (FMT == QSC_FMT_IQ2XXS) qsc_iq2xxs_sub32_pf<true>(rc, rp, b32, tsc, w8, dl);
         else if constexpr (FMT == QSC_FMT_IQ1S) qsc_iq1s_sub32(rc, rp, b32, tsc, w8, dl);
         else if constexpr (FMT == QSC_FMT_Q5_0) qsc_q5_0_sub32(rc, rp, b32, tsc, w8, dl);
         else qsc_iq4nl_sub32(rc, rp, b32, tsc, w8, dl);
@@ -443,7 +443,7 @@ LF_DEV void qsc_accum_b32_spec(
     } else if constexpr (FMT == QSC_FMT_IQ2S || FMT == QSC_FMT_IQ2XS || FMT == QSC_FMT_IQ1M || FMT == QSC_FMT_Q3K) {
         uint32_t w8[8];
         float dl0, dl1;
-        if constexpr (FMT == QSC_FMT_IQ2S) qsc_iq2s_sub32(rc, rp, b32, tsc, w8, dl0, dl1);
+        if constexpr (FMT == QSC_FMT_IQ2S) qsc_iq2s_sub32_pf<true>(rc, rp, b32, tsc, w8, dl0, dl1);
         else if constexpr (FMT == QSC_FMT_IQ2XS) qsc_iq2xs_sub32(rc, rp, b32, tsc, w8, dl0, dl1);
         else if constexpr (FMT == QSC_FMT_Q3K) qsc_q3k_sub32(rc, rp, b32, tsc, w8, dl0, dl1);
         else qsc_iq1m_sub32(rc, rp, b32, tsc, w8, dl0, dl1);
@@ -737,12 +737,13 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemv_q8_2r_m4_pf(const 
 // `Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS` trunk projections in Swift-Qwen4 & Qwen4 during MTP verification!
 template <int FMT, int M>
 LF_DEV void qsc_gemv_spec_2r_impl(const QscLinearArgs& a) {
-    if (a.m != M || a.k <= 0) return;
+    lf_pdl_wait();
+    if (a.m != M || a.k <= 0) { lf_pdl_launch(); return; }
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
     int r0 = (int)blockIdx.x * 8 + wid * 2;
-    if (r0 >= a.n) return;
+    if (r0 >= a.n) { lf_pdl_launch(); return; }
     int r1 = r0 + 1;
     bool has_r1 = (r1 < a.n);
 
@@ -777,7 +778,7 @@ LF_DEV void qsc_gemv_spec_2r_impl(const QscLinearArgs& a) {
 
         // Preload M tokens' `xlo/xhi` + `ds` ONCE in registers and share across both `r0` and `r1`!
         int4 xlo_m[M], xhi_m[M];
-        float dx_m[M], dx1_m[M], sx_m[M];
+        float dx_m[M], dx1_m[M], sx_m[M], sy0_m[M], sy1_m[M];
 #pragma unroll
         for (int p = 0; p < M; ++p) {
             const int32_t* xp = xq4 + (int64_t)p * k4 + s0 * 4;
@@ -790,6 +791,10 @@ LF_DEV void qsc_gemv_spec_2r_impl(const QscLinearArgs& a) {
             }
             if constexpr (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K) {
                 sx_m[p] = d0.y + __ldg(xds + (int64_t)p * k16 + s0 + 1).y;
+            }
+            if constexpr (FMT == QSC_FMT_Q2K) {
+                sy0_m[p] = d0.y;
+                sy1_m[p] = __ldg(xds + (int64_t)p * k16 + s0 + 1).y;
             }
         }
 
@@ -907,6 +912,57 @@ LF_DEV void qsc_gemv_spec_2r_impl(const QscLinearArgs& a) {
                     int id1 = __dp4a((int)w0, xhi_m[p].x, __dp4a((int)w1, xhi_m[p].y, __dp4a((int)w2, xhi_m[p].z, __dp4a((int)w3, xhi_m[p].w, 0))));
                     acc[p] = fmaf(dx_m[p], fmaf(d0, (float)id0[p], d1 * (float)id1), acc[p]);
                 }
+            } else if constexpr (FMT == QSC_FMT_IQ3S) {
+                uint32_t w8[8];
+                float dl;
+                qsc_iq3s_sub32(rc, rp, b32, tsc, w8, dl);
+#pragma unroll
+                for (int p = 0; p < M; ++p) {
+                    int id = __dp4a((int)w8[0], xlo_m[p].x, __dp4a((int)w8[1], xlo_m[p].y, __dp4a((int)w8[2], xlo_m[p].z, __dp4a((int)w8[3], xlo_m[p].w, 0))));
+                    id     = __dp4a((int)w8[4], xhi_m[p].x, __dp4a((int)w8[5], xhi_m[p].y, __dp4a((int)w8[6], xhi_m[p].z, __dp4a((int)w8[7], xhi_m[p].w, id))));
+                    acc[p] = fmaf(dl * dx_m[p], (float)id, acc[p]);
+                }
+            } else if constexpr (FMT == QSC_FMT_IQ3XXS) {
+                uint32_t w8[8];
+                float dl;
+                qsc_iq3xxs_sub32(rc, rp, b32, tsc, w8, dl);
+#pragma unroll
+                for (int p = 0; p < M; ++p) {
+                    int id = __dp4a((int)w8[0], xlo_m[p].x, __dp4a((int)w8[1], xlo_m[p].y, __dp4a((int)w8[2], xlo_m[p].z, __dp4a((int)w8[3], xlo_m[p].w, 0))));
+                    id     = __dp4a((int)w8[4], xhi_m[p].x, __dp4a((int)w8[5], xhi_m[p].y, __dp4a((int)w8[6], xhi_m[p].z, __dp4a((int)w8[7], xhi_m[p].w, id))));
+                    acc[p] = fmaf(dl * dx_m[p], (float)id, acc[p]);
+                }
+            } else if constexpr (FMT == QSC_FMT_IQ2XXS) {
+                uint32_t w8[8];
+                float dl;
+                qsc_iq2xxs_sub32(rc, rp, b32, tsc, w8, dl);
+#pragma unroll
+                for (int p = 0; p < M; ++p) {
+                    int id = __dp4a((int)w8[0], xlo_m[p].x, __dp4a((int)w8[1], xlo_m[p].y, __dp4a((int)w8[2], xlo_m[p].z, __dp4a((int)w8[3], xlo_m[p].w, 0))));
+                    id     = __dp4a((int)w8[4], xhi_m[p].x, __dp4a((int)w8[5], xhi_m[p].y, __dp4a((int)w8[6], xhi_m[p].z, __dp4a((int)w8[7], xhi_m[p].w, id))));
+                    acc[p] = fmaf(dl * dx_m[p], (float)id, acc[p]);
+                }
+            } else if constexpr (FMT == QSC_FMT_IQ2S || FMT == QSC_FMT_IQ2XS) {
+                uint32_t w8[8];
+                float dl0, dl1;
+                if constexpr (FMT == QSC_FMT_IQ2S) qsc_iq2s_sub32(rc, rp, b32, tsc, w8, dl0, dl1);
+                else qsc_iq2xs_sub32_pf<true>(rc, rp, b32, tsc, w8, dl0, dl1);
+#pragma unroll
+                for (int p = 0; p < M; ++p) {
+                    int id0 = __dp4a((int)w8[0], xlo_m[p].x, __dp4a((int)w8[1], xlo_m[p].y, __dp4a((int)w8[2], xlo_m[p].z, __dp4a((int)w8[3], xlo_m[p].w, 0))));
+                    int id1 = __dp4a((int)w8[4], xhi_m[p].x, __dp4a((int)w8[5], xhi_m[p].y, __dp4a((int)w8[6], xhi_m[p].z, __dp4a((int)w8[7], xhi_m[p].w, 0))));
+                    acc[p] = fmaf(dx_m[p], fmaf(dl0, (float)id0, dl1 * (float)id1), acc[p]);
+                }
+            } else if constexpr (FMT == QSC_FMT_Q2K) {
+                uint32_t w8[8];
+                float dl0, ml0, dl1, ml1;
+                qsc_q2k_sub32(rc, rp, b32, tsc, w8, dl0, ml0, dl1, ml1);
+#pragma unroll
+                for (int p = 0; p < M; ++p) {
+                    int id0 = __dp4a((int)w8[0], xlo_m[p].x, __dp4a((int)w8[1], xlo_m[p].y, __dp4a((int)w8[2], xlo_m[p].z, __dp4a((int)w8[3], xlo_m[p].w, 0))));
+                    int id1 = __dp4a((int)w8[4], xhi_m[p].x, __dp4a((int)w8[5], xhi_m[p].y, __dp4a((int)w8[6], xhi_m[p].z, __dp4a((int)w8[7], xhi_m[p].w, 0))));
+                    acc[p] += dx_m[p] * fmaf(dl0, (float)id0, dl1 * (float)id1) - fmaf(ml0, sy0_m[p], ml1 * sy1_m[p]);
+                }
             }
         };
 
@@ -946,6 +1002,30 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q5_0_2r_m4_pf(cons
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_nvfp4_2r_m2_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_NVFP4, 2>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_nvfp4_2r_m3_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_NVFP4, 3>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_nvfp4_2r_m4_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_NVFP4, 4>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq3s_2r_m1_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ3S, 1>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq3s_2r_m2_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ3S, 2>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq3s_2r_m3_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ3S, 3>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq3s_2r_m4_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ3S, 4>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq3xxs_2r_m1_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ3XXS, 1>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq3xxs_2r_m2_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ3XXS, 2>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq3xxs_2r_m3_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ3XXS, 3>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq3xxs_2r_m4_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ3XXS, 4>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2s_2r_m1_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2S, 1>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2s_2r_m2_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2S, 2>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2s_2r_m3_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2S, 3>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2s_2r_m4_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2S, 4>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2xs_2r_m1_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2XS, 1>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2xs_2r_m2_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2XS, 2>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2xs_2r_m3_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2XS, 3>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2xs_2r_m4_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2XS, 4>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2xxs_2r_m1_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2XXS, 1>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2xxs_2r_m2_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2XXS, 2>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2xxs_2r_m3_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2XXS, 3>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq2xxs_2r_m4_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_IQ2XXS, 4>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q2k_2r_m1_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_Q2K, 1>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q2k_2r_m2_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_Q2K, 2>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q2k_2r_m3_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_Q2K, 3>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q2k_2r_m4_pf(const __grid_constant__ QscLinearArgs a) { qsc_gemv_spec_2r_impl<QSC_FMT_Q2K, 4>(a); }
 
 // 100%-Coalesced `L2::256B` Warp-Across-K Verify GEMV for `5 <= m <= 16` (DFlash / DFlash 2 block verification!):
 // 4 warps = 4 output rows/CTA (`grid = [ceil(n / 4), 1, 1], block = [128, 1, 1]`).
