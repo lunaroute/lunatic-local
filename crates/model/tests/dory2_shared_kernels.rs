@@ -103,7 +103,10 @@ const TOY_SHAPES: &[(usize, usize)] = &[
     (32, 96),
 ];
 
-const GEMM_BATCHES: &[usize] = &[1, 3, 4, 64, 512];
+/// Batch sizes for the prefill multiply check. The prefill tile is 64 wide, so 64 and 65
+/// cover a full tile and one row into the next; the engine's 512-token chunk adds only the
+/// scalar CPU reference's time (minutes in a debug build) for no new tile shape.
+const GEMM_BATCHES: &[usize] = &[1, 3, 4, 64, 65];
 const GEMV_BATCHES: &[usize] = &[1, 4];
 
 fn maybe_gpu() -> Option<Gpu> {
