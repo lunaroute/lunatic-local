@@ -5273,6 +5273,13 @@ fn glimmer_mxfp8_fa3_unaligned_decode_gap_and_prefix_restore_parity() -> Result<
     full_a_turn2.extend_from_slice(&turn2_160);
     let (logits_turn2_got, hit_140) = eng.eval_logits(&full_a_turn2)?;
     assert_eq!(hit_140, 140, "Prompt A PrefixSlot must restore at hit=140 after Prompt B batch");
+    if sm == Sm::Sm121a {
+        assert_eq!(
+            eng.mxfp8_shadow_valid_pos(),
+            (full_a_turn2.len(), full_a_turn2.len()),
+            "partial PrefixSlot hit (140 < gpu_kv_tokens=317) must advance MXFP8 watermarks to 300"
+        );
+    }
     let logits_turn2_ref = cold_fp16_oracle(&full_a_turn2)?;
     let cos_turn2 = cosine(&logits_turn2_got, &logits_turn2_ref);
     let diff_turn2 = max_abs(&logits_turn2_got, &logits_turn2_ref);
@@ -5280,16 +5287,63 @@ fn glimmer_mxfp8_fa3_unaligned_decode_gap_and_prefix_restore_parity() -> Result<
     assert!(cos_turn2 > 0.9995, "Prompt A restore 140->300 cosine={cos_turn2} <= 0.9995");
     assert!(diff_turn2 < 2.5e-2, "Prompt A restore 140->300 max_abs={diff_turn2} >= 2.5e-2");
 
-    // 3. Direct `eval_logits` on `Prompt B` (`200` tokens overwriting `pos = 0..200`, `hit = 0`) -> 0 stale Prompt A leakage:
+    // 3. Direct `eval_logits` on `Prompt B` (`200` tokens overwriting `pos = 0..200`, `hit = 0`) -> 0 stale Prompt A leakage,
+    //    followed by multi-chunk `Prompt A2` (`420` tokens = `256 + 164`) -> multi-chunk `Prompt B` (`400` tokens = `256 + 144`)
+    //    -> multi-chunk `Prompt C` (`300` tokens = `256 + 44`), proving `record_kv_written` never clobbers `mxfp8_{glob,swa}_valid_pos`:
     let prompt_b_200: Vec<u32> = (0..200u32).map(|i| (i * 31 + 27) % (vocab - 1)).collect();
     let (logits_b200_got, hit_b) = eng.eval_logits(&prompt_b_200)?;
     assert_eq!(hit_b, 0);
+    if sm == Sm::Sm121a {
+        assert_eq!(
+            eng.mxfp8_shadow_valid_pos(),
+            (prompt_b_200.len(), prompt_b_200.len()),
+            "cache-miss Prompt B (200 < prior gpu_kv_tokens=300) must preserve MXFP8 watermarks at prompt_b_200.len()"
+        );
+    }
     let logits_b200_ref = cold_fp16_oracle(&prompt_b_200)?;
     let cos_b200 = cosine(&logits_b200_got, &logits_b200_ref);
     let diff_b200 = max_abs(&logits_b200_got, &logits_b200_ref);
     eprintln!("  [Prompt B overwrite pos=0..200] cos={cos_b200:.7} max_abs={diff_b200:.6}");
     assert!(cos_b200 > 0.9995, "Prompt B 200-tok overwrite cosine={cos_b200} <= 0.9995");
     assert!(diff_b200 < 2.5e-2, "Prompt B 200-tok overwrite max_abs={diff_b200} >= 2.5e-2");
+
+    let prompt_a_420: Vec<u32> = (0..420u32).map(|i| (i * 19 + 7) % (vocab - 1)).collect();
+    let (_logits_a420, hit_a420) = eng.eval_logits(&prompt_a_420)?;
+    assert_eq!(hit_a420, 0);
+    if sm == Sm::Sm121a {
+        assert_eq!(eng.mxfp8_shadow_valid_pos(), (prompt_a_420.len(), prompt_a_420.len()));
+    }
+
+    let prompt_b_400: Vec<u32> = (0..400u32).map(|i| (i * 37 + 15) % (vocab - 1)).collect();
+    let (logits_b400_got, hit_b400) = eng.eval_logits(&prompt_b_400)?;
+    assert_eq!(hit_b400, 0);
+    if sm == Sm::Sm121a {
+        assert_eq!(
+            eng.mxfp8_shadow_valid_pos(),
+            (prompt_b_400.len(), prompt_b_400.len()),
+            "multi-chunk Prompt B (256+144=400 after 420-tok Prompt A) must end with MXFP8 watermarks == prompt_b.len()"
+        );
+    }
+    let logits_b400_ref = cold_fp16_oracle(&prompt_b_400)?;
+    let cos_b400 = cosine(&logits_b400_got, &logits_b400_ref);
+    let diff_b400 = max_abs(&logits_b400_got, &logits_b400_ref);
+    eprintln!("  [Multi-chunk Prompt B 256+144=400 after 420-tok Prompt A] cos={cos_b400:.7} max_abs={diff_b400:.6}");
+    assert!(cos_b400 > 0.9995, "Prompt B 400-tok multi-chunk cosine={cos_b400} <= 0.9995");
+    assert!(diff_b400 < 2.5e-2, "Prompt B 400-tok multi-chunk max_abs={diff_b400} >= 2.5e-2");
+
+    let prompt_c_300: Vec<u32> = (0..300u32).map(|i| (i * 41 + 21) % (vocab - 1)).collect();
+    let (logits_c300_got, hit_c300) = eng.eval_logits(&prompt_c_300)?;
+    assert_eq!(hit_c300, 0);
+    if sm == Sm::Sm121a {
+        assert_eq!(
+            eng.mxfp8_shadow_valid_pos(),
+            (256, 256),
+            "multi-chunk Prompt C (256+44=300 after 400-tok Prompt B) must retain chunk-0 MXFP8 watermark 256"
+        );
+    }
+    let logits_c300_ref = cold_fp16_oracle(&prompt_c_300)?;
+    assert!(cosine(&logits_c300_got, &logits_c300_ref) > 0.9995);
+    assert!(max_abs(&logits_c300_got, &logits_c300_ref) < 2.5e-2);
 
     Ok(())
 }

@@ -1550,6 +1550,14 @@ impl GlimmerCuda {
         )
     }
 
+    #[doc(hidden)]
+    pub fn mxfp8_shadow_valid_pos(&self) -> (usize, usize) {
+        (
+            self.mxfp8_glob_valid_pos.load(Ordering::Relaxed),
+            self.mxfp8_swa_valid_pos.load(Ordering::Relaxed),
+        )
+    }
+
     fn invalidate_mxfp8_shadow(&self) {
         self.mxfp8_glob_valid_pos.store(0, Ordering::Relaxed);
         self.mxfp8_swa_valid_pos.store(0, Ordering::Relaxed);
@@ -3247,6 +3255,7 @@ impl GlimmerCuda {
         self.scratch.d_tokens.write_async(0, &t_i32.to_le_bytes(), &self.stream)?;
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
 
+        self.note_glob_kv_dirtied(pos, 1);
         self.launch_m1_trunk(pos, want_logits)?;
 
         self.write_tok_hist_at(pos, &[tok], None);
@@ -3356,6 +3365,7 @@ impl GlimmerCuda {
         self.scratch.d_tokens.write_async(0, &t_i32.to_le_bytes(), &self.stream)?;
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
 
+        self.note_glob_kv_dirtied(pos, 1);
         self.launch_m1_trunk(pos, true)?;
 
         self.enqueue_sample_logits_rows_gpu(1, cfg, base_seed, out_idx)?;
@@ -3724,6 +3734,7 @@ impl GlimmerCuda {
             } else {
                 GlimmerHeadMode::LastArgmax
             };
+            self.note_glob_kv_dirtied(pos0, take);
             self.launch_trunk_body_ex(take, head, false, tok_off as u64, frame_off as u64, pos0)?;
             self.write_tok_hist_at(pos0, slice, None);
             self.record_kv_written(pos0, slice);
@@ -3827,6 +3838,7 @@ impl GlimmerCuda {
             } else {
                 GlimmerHeadMode::LastArgmax
             };
+            self.note_glob_kv_dirtied(pos0, take);
             self.launch_trunk_body_ex(take, head, need_taps, tok_off as u64, frame_off as u64, pos0)?;
 
             if need_taps {
@@ -4020,8 +4032,8 @@ impl GlimmerCuda {
         self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&t_i32[..m]), &self.stream)?;
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
 
-        self.launch_trunk_body_ex(m, GlimmerHeadMode::VerifyLogitsAll, self.dflash2.is_some(), 0, 0, pos0)?;
         self.note_glob_kv_dirtied(pos0, m);
+        self.launch_trunk_body_ex(m, GlimmerHeadMode::VerifyLogitsAll, self.dflash2.is_some(), 0, 0, pos0)?;
         self.read_logits_rows(m)
     }
 
@@ -4177,6 +4189,7 @@ impl GlimmerCuda {
             } else {
                 GlimmerHeadMode::LastArgmax
             };
+            self.note_glob_kv_dirtied(pos0, take);
             self.launch_trunk_body_mm(
                 take,
                 head,
