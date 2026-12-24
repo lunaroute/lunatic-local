@@ -594,12 +594,12 @@ mod metal_tests {
                 // On-GPU sampler (greedy / top-k / top-p) must match host per-step sampling.
                 for params in [TtsSampleParams::xvec_default(), TtsSampleParams::greedy()] {
                     for seed in [1u64, 42u64] {
-                        let fast = vulkan.predict_frame(
+                        let fast = metal.predict_frame(
                             c0, &gpu_hd, &c0_emb, &params, &mut TtsRng::new(seed), None,
                         )?;
                         let mut cap2 = Vec::new();
                         let mut rng2 = TtsRng::new(seed);
-                        let slow = vulkan.predict_frame(
+                        let slow = metal.predict_frame(
                             c0, &gpu_hd, &c0_emb, &params, &mut rng2, Some(&mut cap2),
                         )?;
                         assert_eq!(fast, slow, "GPU sampler diverged from host sampling seed={seed}");
