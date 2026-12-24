@@ -67,7 +67,7 @@ layout(push_constant) uniform Params {
 // Workgroup reduction scratch (256 B; shared by every module).
 shared float sh_red[64];
 
-const float NEG_INF = uintBitsToFloat(0xFF800000u);
+const float NEG_INF = -3.4028235e38;
 
 float silu_f(float x) {
     return x / (1.0 + exp(-x));
