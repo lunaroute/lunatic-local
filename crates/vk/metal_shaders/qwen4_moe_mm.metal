@@ -241,7 +241,7 @@ inline void decode_w8_direct(
     uint b256,
     uint ib,
     uint j4,
-    uint n_blk256,
+    uint K,
     device const uint* codes,
     device const uint* params,
     device const uint* tab,
@@ -253,6 +253,8 @@ inline void decode_w8_direct(
     thread half2& w2,
     thread half2& w3
 ) {
+    const uint n_blk32  = K >> 5u; // 32-element steps per row; K need not be a multiple of 256
+    const uint n_blk256 = K >> 8u; // row stride of the 256-superblock formats (their K is a multiple of 256)
     (void)tab; (void)sh_p; (void)sh_ksigns; (void)iq4_lut;
 #if SPEC_1 == 0u
     uint2 p2 = *reinterpret_cast<device const uint2*>(params + (total_row * n_blk256 + b256) * 2u);
@@ -323,10 +325,10 @@ inline void decode_w8_direct(
     w2 = half2(float2(float(int(q1 & 63u) - 32),         float(int((q1 >>  8u) & 63u) - 32)) * sc_half);
     w3 = half2(float2(float(int((q1 >> 16u) & 63u) - 32), float(int((q1 >> 24u) & 63u) - 32)) * sc_half);
 #elif SPEC_1 == 5u
-    uint pw = params[(total_row * n_blk256 + b256) * 4u + (ib >> 1u)];
+    uint pw = params[(total_row * (K >> 5u) + b256 * 8u + ib) >> 1u];
     half2 sp = as_type<half2>(pw);
     float d = float(((ib & 1u) != 0u) ? sp.y : sp.x);
-    uint cb = (total_row * n_blk256 + b256) * 64u + ib * 8u + j4 * 2u;
+    uint cb = total_row * (K >> 2u) + b256 * 64u + ib * 8u + j4 * 2u;
     char4 c0 = as_type<char4>(codes[cb]);
     char4 c1 = as_type<char4>(codes[cb + 1u]);
     w0 = half2(float2(float(c0.x), float(c0.y)) * d);
@@ -468,7 +470,7 @@ inline void decode_w8_direct(
     iq1_octet_reg(g1, g2, dl, dv, w0, w1, w2, w3);
 #elif SPEC_1 >= 15u && SPEC_1 <= 19u
     constexpr uint PB = (FMT == 15u || FMT == 19u) ? 2u : ((FMT == 16u) ? 4u : ((FMT == 17u) ? 6u : 8u));
-    uint blk32 = (total_row * n_blk256 + b256) * 8u + ib;
+    uint blk32 = total_row * (K >> 5u) + b256 * 8u + ib;
     uint pb = blk32 * PB;
     float d = pr_h16_moe(params, pb);
     float m_val = (FMT == 15u) ? (-8.0f * d) : ((FMT == 17u) ? (-16.0f * d) : ((FMT == 19u) ? 0.0f : pr_h16_moe(params, pb + 2u)));
@@ -490,7 +492,7 @@ inline void decode_w8_direct(
         w3 = half2(fma(float(uint(u1.z) | (((hbyte >> 6u) & 1u) << 4u)), d, m_val), fma(float(uint(u1.w) | (((hbyte >> 7u) & 1u) << 4u)), d, m_val));
     }
 #elif SPEC_1 == 20u || SPEC_1 == 21u
-    uint co = (total_row * n_blk256 + b256) * 128u + ib * 16u + j4 * 4u;
+    uint co = total_row * (K >> 1u) + b256 * 128u + ib * 16u + j4 * 4u;
     uint4 wu = *reinterpret_cast<device const uint4*>(codes + co);
     if (FMT == 20u) {
         w0 = half2(as_type<float>((wu.x & 0xFFFFu) << 16u), as_type<float>(wu.x & 0xFFFF0000u));
@@ -504,7 +506,7 @@ inline void decode_w8_direct(
         w3 = as_type<half2>(wu.w);
     }
 #elif SPEC_1 == 23u
-    uint blk32 = (total_row * n_blk256 + b256) * 8u + ib;
+    uint blk32 = total_row * (K >> 5u) + b256 * 8u + ib;
     uint ex = pr8_moe(params, blk32);
     float d = as_type<float>((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
     uint sh = (j4 >> 1u) * 4u;
@@ -514,7 +516,7 @@ inline void decode_w8_direct(
     w2 = half2(float2(e2m1_f(qw.y & 15u),          e2m1_f((qw.y >>  8u) & 15u)) * d);
     w3 = half2(float2(e2m1_f((qw.y >> 16u) & 15u), e2m1_f((qw.y >> 24u) & 15u)) * d);
 #else
-    uint co = (total_row * n_blk256 + b256) * 256u + ib * 32u + j4 * 8u;
+    uint co = total_row * K + b256 * 256u + ib * 32u + j4 * 8u;
     w0 = half2(as_type<float>(codes[co + 0u]), as_type<float>(codes[co + 1u]));
     w1 = half2(as_type<float>(codes[co + 2u]), as_type<float>(codes[co + 3u]));
     w2 = half2(as_type<float>(codes[co + 4u]), as_type<float>(codes[co + 5u]));
@@ -528,12 +530,14 @@ inline void load_b256_params(
     uint r_base,
     uint b256,
     uint M,
-    uint n_blk256,
+    uint K,
     device const uint* gate_params,
     device const uint* up_params,
     threadgroup uint* sh_p,
     threadgroup uint* sh_params
 ) {
+    const uint n_blk32  = K >> 5u; // 32-element steps per row; K need not be a multiple of 256
+    const uint n_blk256 = K >> 8u; // row stride of the 256-superblock formats (their K is a multiple of 256)
     bool is_up = (MODE == 4u) && (tid >= BM_OUT);
     device const uint* params = is_up ? up_params : gate_params;
     uint row_off = is_up ? (tid - BM_OUT) : tid;
@@ -591,6 +595,16 @@ inline void load_b256_params(
         uint2 p2 = *reinterpret_cast<device const uint2*>(params + (total_row * n_blk256 + b256) * 2u);
         sh_p[tid * 4u + 0u] = p2.x;
         sh_p[tid * 4u + 1u] = p2.y;
+    } else if (FMT == 5u) {
+        // One f16 scale per 32 elems. Rows are `K / 32` scales long and `K` need not be a multiple of 256.
+        device const ushort* ps = reinterpret_cast<device const ushort*>(params) + total_row * (K >> 5u) + b256 * 8u;
+        uint n32 = min(8u, (K >> 5u) - b256 * 8u);
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            uint lo = (2u * i < n32) ? uint(ps[2u * i]) : 0u;
+            uint hi = (2u * i + 1u < n32) ? uint(ps[2u * i + 1u]) : 0u;
+            sh_p[tid * 4u + i] = lo | (hi << 16u);
+        }
     } else {
         *reinterpret_cast<threadgroup uint4*>(sh_p + tid * 4u) =
             *reinterpret_cast<device const uint4*>(params + (total_row * n_blk256 + b256) * 4u);
@@ -604,7 +618,7 @@ inline void load_w32(
     uint b256,
     uint ib, // 0..7
     uint M,
-    uint n_blk256,
+    uint K,
     device const uint* gate_codes,
     device const uint* gate_params,
     device const uint* up_codes,
@@ -616,6 +630,8 @@ inline void load_w32(
     threadgroup const uint* sh_params,
     threadgroup half2* sh_a
 ) {
+    const uint n_blk32  = K >> 5u; // 32-element steps per row; K need not be a multiple of 256
+    const uint n_blk256 = K >> 8u; // row stride of the 256-superblock formats (their K is a multiple of 256)
     // 4 threads per row -> R_PER_ITER = 64 for WG=256 (2 iters), 128 for WG=512 (1 iter!)
     constexpr uint R_PER_ITER = WG_MOE >> 2u;
     constexpr uint N_W_ITERS  = BM / R_PER_ITER;
@@ -731,7 +747,7 @@ inline void load_w32(
         uint pw = sh_p[r_loc * 4u + (ib >> 1u)];
         half2 sp = as_type<half2>(pw);
         float d = float(((ib & 1u) != 0u) ? sp.y : sp.x);
-        uint cb = (total_row * n_blk256 + b256) * 64u + ib * 8u + j4 * 2u;
+        uint cb = total_row * (K >> 2u) + b256 * 64u + ib * 8u + j4 * 2u;
         char4 c0 = as_type<char4>(codes[cb]);
         char4 c1 = as_type<char4>(codes[cb + 1u]);
         uint dst = dst_row + j4 * 4u;
@@ -901,7 +917,7 @@ inline void load_w32(
 #elif SPEC_1 >= 15u && SPEC_1 <= 19u
         // FMT == 15 (Q4_0), 16 (Q4_1), 17 (Q5_0), 18 (Q5_1), 19 (IQ4_NL): 8 x 32-elem blocks per 256.
         constexpr uint PB = (FMT == 15u || FMT == 19u) ? 2u : ((FMT == 16u) ? 4u : ((FMT == 17u) ? 6u : 8u));
-        uint blk32 = (total_row * n_blk256 + b256) * 8u + ib;
+        uint blk32 = total_row * (K >> 5u) + b256 * 8u + ib;
         uint pb = blk32 * PB;
         float d = pr_h16_moe(params, pb);
         float m_val = (FMT == 15u) ? (-8.0f * d) : ((FMT == 17u) ? (-16.0f * d) : ((FMT == 19u) ? 0.0f : pr_h16_moe(params, pb + 2u)));
@@ -934,7 +950,7 @@ inline void load_w32(
         }
 #elif SPEC_1 == 20u || SPEC_1 == 21u
         // FMT == 20 (BF16), 21 (F16): 256 elems = 128 u32 words per b256; ib*16 + j4*4 u32 words (8 elems).
-        uint co = (total_row * n_blk256 + b256) * 128u + ib * 16u + j4 * 4u;
+        uint co = total_row * (K >> 1u) + b256 * 128u + ib * 16u + j4 * 4u;
         uint4 wu = *reinterpret_cast<device const uint4*>(codes + co);
         uint dst = dst_row + j4 * 4u;
         if (FMT == 20u) {
@@ -950,7 +966,7 @@ inline void load_w32(
         }
 #elif SPEC_1 == 23u
         // FMT == 23 (MXFP4): 8 x 32-elem blocks per 256 (1B E8M0 scale + 16B E2M1 nibbles).
-        uint blk32 = (total_row * n_blk256 + b256) * 8u + ib;
+        uint blk32 = total_row * (K >> 5u) + b256 * 8u + ib;
         uint ex = pr8_moe(params, blk32);
         float d = as_type<float>((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
         uint sh = (j4 >> 1u) * 4u;
@@ -962,7 +978,7 @@ inline void load_w32(
         sh_a[dst + 3u] = half2(float2(e2m1_f((qw.y >> 16u) & 15u), e2m1_f((qw.y >> 24u) & 15u)) * d);
 #else
         // FMT == 22 (F32): 256 elems = 256 u32 words per b256; ib*32 + j4*8 u32 words (8 floats).
-        uint co = (total_row * n_blk256 + b256) * 256u + ib * 32u + j4 * 8u;
+        uint co = total_row * K + b256 * 256u + ib * 32u + j4 * 8u;
         uint dst = dst_row + j4 * 4u;
         sh_a[dst + 0u] = half2(as_type<float>(codes[co + 0u]), as_type<float>(codes[co + 1u]));
         sh_a[dst + 1u] = half2(as_type<float>(codes[co + 2u]), as_type<float>(codes[co + 3u]));
@@ -1022,7 +1038,7 @@ inline void stage_sg1_w32(
     uint sg_r_base,
     uint step,
     uint M,
-    uint n_blk256,
+    uint K,
     device const uint* my_codes,
     device const uint* my_params,
     device const uint* tab,
@@ -1031,6 +1047,8 @@ inline void stage_sg1_w32(
     threadgroup const float* iq4_lut,
     threadgroup half2* dst_h2
 ) {
+    const uint n_blk32  = K >> 5u; // 32-element steps per row; K need not be a multiple of 256
+    const uint n_blk256 = K >> 8u; // row stride of the 256-superblock formats (their K is a multiple of 256)
     uint r_in8 = lane >> 2u;
     uint j4    = lane & 3u;
     uint b256  = step >> 3u;
@@ -1046,7 +1064,7 @@ inline void stage_sg1_w32(
             dst_h2[dst + 8u] = half2(0.0h); dst_h2[dst + 9u] = half2(0.0h);
         } else {
             half2 w0, w1, w2, w3;
-            decode_w8_direct(eid * M + row, b256, ib, j4, n_blk256, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, w0, w1, w2, w3);
+            decode_w8_direct(eid * M + row, b256, ib, j4, K, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, w0, w1, w2, w3);
             dst_h2[dst + 0u] = w0; dst_h2[dst + 1u] = w1;
             dst_h2[dst + 8u] = w2; dst_h2[dst + 9u] = w3;
         }
@@ -1057,7 +1075,7 @@ inline void stage_sg1_w32(
             dst_h2[dst + 2u] = half2(0.0h); dst_h2[dst + 3u] = half2(0.0h);
         } else {
             half2 w0, w1, w2, w3;
-            decode_w8_direct(eid * M + row, b256, ib, j4, n_blk256, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, w0, w1, w2, w3);
+            decode_w8_direct(eid * M + row, b256, ib, j4, K, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, w0, w1, w2, w3);
             dst_h2[dst + 0u] = w0; dst_h2[dst + 1u] = w1;
             dst_h2[dst + 2u] = w2; dst_h2[dst + 3u] = w3;
         }
@@ -1074,7 +1092,7 @@ inline void run_sg1_mpp_pass(
     uint start_idx,
     uint cnt,
     uint pass_r_base,
-    uint n_blk256,
+    uint K,
     constant Pc& pc,
     device const uint* codes,
     device const uint* params,
@@ -1092,6 +1110,8 @@ inline void run_sg1_mpp_pass(
     threadgroup const float* iq4_lut,
     threadgroup const uint* sh_tok_or_slot
 ) {
+    const uint n_blk32  = K >> 5u; // 32-element steps per row; K need not be a multiple of 256
+    const uint n_blk256 = K >> 8u; // row stride of the 256-superblock formats (their K is a multiple of 256)
     bool is_up = (MODE == 4u) && (sg == 1u);
     uint sg_r_base = pass_r_base + ((MODE == 4u) ? 0u : (sg * 32u));
     device const uint* my_codes  = is_up ? up_codes  : codes;
@@ -1128,9 +1148,9 @@ inline void run_sg1_mpp_pass(
         cT[i] = 0.0f;
     }
 
-    uint total_steps = n_blk256 * 8u;
+    uint total_steps = K >> 5u;
     if (total_steps == 0u) { return; }
-    stage_sg1_w32(lane, eid, sg_r_base, 0u, pc.M, n_blk256, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, my_h2_0);
+    stage_sg1_w32(lane, eid, sg_r_base, 0u, pc.M, K, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, my_h2_0);
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint s = 0u; s < total_steps; ++s) {
@@ -1142,7 +1162,7 @@ inline void run_sg1_mpp_pass(
         }
         if (s + 1u < total_steps) {
             threadgroup half2* nxt_h2 = ((s & 1u) == 0u) ? my_h2_1 : my_h2_0;
-            stage_sg1_w32(lane, eid, sg_r_base, s + 1u, pc.M, n_blk256, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, nxt_h2);
+            stage_sg1_w32(lane, eid, sg_r_base, s + 1u, pc.M, K, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, nxt_h2);
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -1216,7 +1236,7 @@ inline void run_sg1_mpp_pair(
     uint start_idx,
     uint cnt,
     uint pass_r_base,
-    uint n_blk256,
+    uint K,
     constant Pc& pc,
     device const uint* codes,
     device const uint* params,
@@ -1234,6 +1254,8 @@ inline void run_sg1_mpp_pair(
     threadgroup const float* iq4_lut,
     threadgroup const uint* sh_tok_or_slot
 ) {
+    const uint n_blk32  = K >> 5u; // 32-element steps per row; K need not be a multiple of 256
+    const uint n_blk256 = K >> 8u; // row stride of the 256-superblock formats (their K is a multiple of 256)
     bool is_up = (MODE == 4u) && (sg == 1u);
     uint sg_r_base = pass_r_base + ((MODE == 4u) ? 0u : (sg * 32u));
     device const uint* my_codes  = is_up ? up_codes  : codes;
@@ -1280,9 +1302,9 @@ inline void run_sg1_mpp_pair(
     #pragma unroll
     for (uint16_t i = 0; i < cT1.get_capacity(); ++i) { cT1[i] = 0.0f; }
 
-    uint total_steps = n_blk256 * 8u;
+    uint total_steps = K >> 5u;
     if (total_steps == 0u) { return; }
-    stage_sg1_w32(lane, eid, sg_r_base, 0u, pc.M, n_blk256, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, my_h2_0);
+    stage_sg1_w32(lane, eid, sg_r_base, 0u, pc.M, K, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, my_h2_0);
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint s = 0u; s < total_steps; ++s) {
@@ -1297,7 +1319,7 @@ inline void run_sg1_mpp_pair(
         }
         if (s + 1u < total_steps) {
             threadgroup half2* nxt_h2 = ((s & 1u) == 0u) ? my_h2_1 : my_h2_0;
-            stage_sg1_w32(lane, eid, sg_r_base, s + 1u, pc.M, n_blk256, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, nxt_h2);
+            stage_sg1_w32(lane, eid, sg_r_base, s + 1u, pc.M, K, my_codes, my_params, tab, sh_p, sh_ksigns, iq4_lut, nxt_h2);
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -1407,7 +1429,7 @@ template <uint TSUB_M, uint TSUB_N, uint THALF_SG_M>
 inline void run_moe_mpp_tile(
     uint tid, uint sg_m, uint m_off, uint n_off, bool sg_active,
     uint eid, uint logical_eid, uint start_idx, uint cnt, uint cnt_pad8,
-    uint r_base, uint n_blk256,
+    uint r_base, uint K,
     constant Pc& pc,
     device const uint* codes,
     device const uint* params,
@@ -1430,6 +1452,8 @@ inline void run_moe_mpp_tile(
     threadgroup const float* sh_xsc,
     threadgroup const float* sh_inv_xsc
 ) {
+    const uint n_blk32  = K >> 5u; // 32-element steps per row; K need not be a multiple of 256
+    const uint n_blk256 = K >> 8u; // row stride of the 256-superblock formats (their K is a multiple of 256)
     threadgroup half* sh_ah = reinterpret_cast<threadgroup half*>(sh_a);
     threadgroup half* sh_bh = reinterpret_cast<threadgroup half*>(sh_b);
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -1455,13 +1479,13 @@ inline void run_moe_mpp_tile(
     uint r_grp = tid >> 2u;
     uint j4    = tid & 3u;
 
-    for (uint b256 = 0u; b256 < n_blk256; ++b256) {
+    for (uint b256 = 0u; b256 * 8u < n_blk32; ++b256) {
         if (FMT <= 3u || FMT == 5u || MOE_PRELOAD) {
-            load_b256_params(tid, eid, r_base, b256, pc.M, n_blk256, params, up_params, sh_p, sh_params);
+            load_b256_params(tid, eid, r_base, b256, pc.M, pc.K, sh_p, sh_params);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if constexpr (CAN_PF_MOE && WG_MOE == 256u) {
-            load_w32(tid, eid, r_base, b256, 0u, pc.M, n_blk256, codes, params, up_codes, up_params, tab, sh_p, sh_ksigns, iq4_lut, sh_params, sh_a);
+            load_w32(tid, eid, r_base, b256, 0u, pc.M, K, codes, params, up_codes, up_params, tab, sh_p, sh_ksigns, iq4_lut, sh_params, sh_a);
             load_x32(tid, start_idx, cnt, cnt_pad8, b256 * 256u, pc.K, pc.k_exp, xu, sh_tok_or_slot, sh_inv_xsc, sh_b);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1471,7 +1495,7 @@ inline void run_moe_mpp_tile(
             uint blk0 = (eid * pc.M + r0_m) * n_blk256 + b256;
             uint blk1 = (eid * pc.M + r1_m) * n_blk256 + b256;
 
-            for (uint ib = 0u; ib < 8u; ++ib) {
+            for (uint ib = 0u; ib < 8u && b256 * 8u + ib < n_blk32; ++ib) {
                 bool has_next = (ib + 1u < 8u);
                 uint nib = ib + 1u;
                 uint k_next = b256 * 256u + nib * 32u;
@@ -1575,9 +1599,9 @@ inline void run_moe_mpp_tile(
                 }
             }
         } else {
-            for (uint ib = 0u; ib < 8u; ++ib) {
+            for (uint ib = 0u; ib < 8u && b256 * 8u + ib < n_blk32; ++ib) {
                 uint k0 = b256 * 256u + ib * 32u;
-                load_w32(tid, eid, r_base, b256, ib, pc.M, n_blk256, codes, params, up_codes, up_params, tab, sh_p, sh_ksigns, iq4_lut, sh_params, sh_a);
+                load_w32(tid, eid, r_base, b256, ib, pc.M, K, codes, params, up_codes, up_params, tab, sh_p, sh_ksigns, iq4_lut, sh_params, sh_a);
                 load_x32(tid, start_idx, cnt, cnt_pad8, k0, pc.K, pc.k_exp, xu, sh_tok_or_slot, sh_inv_xsc, sh_b);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (sg_active) {
@@ -1671,7 +1695,7 @@ inline void run_moe_sg_tile(
     uint tid, uint lane, uint sg,
     uint sg_m, uint sg_n, uint m_off, uint n_off, bool sg_active,
     uint eid, uint logical_eid, uint start_idx, uint cnt, uint cnt_pad8,
-    uint r_base, uint n_blk256,
+    uint r_base, uint K,
     constant Pc& pc,
     device const uint* codes,
     device const uint* params,
@@ -1694,6 +1718,8 @@ inline void run_moe_sg_tile(
     threadgroup const float* sh_xsc,
     threadgroup const float* sh_inv_xsc
 ) {
+    const uint n_blk32  = K >> 5u; // 32-element steps per row; K need not be a multiple of 256
+    const uint n_blk256 = K >> 8u; // row stride of the 256-superblock formats (their K is a multiple of 256)
     threadgroup half* sh_ah = reinterpret_cast<threadgroup half*>(sh_a);
     threadgroup half* sh_bh = reinterpret_cast<threadgroup half*>(sh_b);
     simdgroup_float8x8 acc[TRM][TCN];
@@ -1705,14 +1731,14 @@ inline void run_moe_sg_tile(
         }
     }
 
-    for (uint b256 = 0u; b256 < n_blk256; ++b256) {
+    for (uint b256 = 0u; b256 * 8u < n_blk32; ++b256) {
         if (FMT <= 3u || FMT == 5u || MOE_PRELOAD) {
-            load_b256_params(tid, eid, r_base, b256, pc.M, n_blk256, params, up_params, sh_p, sh_params);
+            load_b256_params(tid, eid, r_base, b256, pc.M, pc.K, sh_p, sh_params);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        for (uint ib = 0u; ib < 8u; ++ib) {
+        for (uint ib = 0u; ib < 8u && b256 * 8u + ib < n_blk32; ++ib) {
             uint k0 = b256 * 256u + ib * 32u;
-            load_w32(tid, eid, r_base, b256, ib, pc.M, n_blk256, codes, params, up_codes, up_params, tab, sh_p, sh_ksigns, iq4_lut, sh_params, sh_a);
+            load_w32(tid, eid, r_base, b256, ib, pc.M, K, codes, params, up_codes, up_params, tab, sh_p, sh_ksigns, iq4_lut, sh_params, sh_a);
             load_x32(tid, start_idx, cnt, cnt_pad8, k0, pc.K, pc.k_exp, xu, sh_tok_or_slot, sh_inv_xsc, sh_b);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1957,7 +1983,6 @@ kernel void main0(
 
 #if HAS_MPP_MATMUL && !USE_M5_NAX && (SPEC_2 == 32u || SPEC_2 == 64u) && (SPEC_0 == 2u || SPEC_0 == 4u) && SPEC_4 == 0u && SPEC_1 != 3u
     if (cnt == 0u) { return; }
-    uint n_blk256_sg1 = pc.K >> 8u;
     uint r_base_sg1   = tgid.x * BM_OUT;
     constexpr uint PASS_STEP = (MODE == 4u) ? 32u : 64u;
     for (uint pass_m = 0u; pass_m < 2u; ++pass_m) {
@@ -1968,25 +1993,25 @@ kernel void main0(
         }
         if (cnt <= 8u) {
             run_sg1_mpp_pass<8u>(
-                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, n_blk256_sg1, pc,
+                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, pc.K, pc,
                 codes, params, up_codes, up_params, xu, af, of, out_raw, ws, tab,
                 sh_a, sh_p, sh_ksigns, iq4_lut, sh_tok_or_slot
             );
         } else if (cnt <= 16u) {
             run_sg1_mpp_pass<16u>(
-                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, n_blk256_sg1, pc,
+                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, pc.K, pc,
                 codes, params, up_codes, up_params, xu, af, of, out_raw, ws, tab,
                 sh_a, sh_p, sh_ksigns, iq4_lut, sh_tok_or_slot
             );
         } else if (cnt <= 24u) {
             run_sg1_mpp_pass<24u>(
-                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, n_blk256_sg1, pc,
+                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, pc.K, pc,
                 codes, params, up_codes, up_params, xu, af, of, out_raw, ws, tab,
                 sh_a, sh_p, sh_ksigns, iq4_lut, sh_tok_or_slot
             );
         } else if (cnt <= 32u) {
             run_sg1_mpp_pass<32u>(
-                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, n_blk256_sg1, pc,
+                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, pc.K, pc,
                 codes, params, up_codes, up_params, xu, af, of, out_raw, ws, tab,
                 sh_a, sh_p, sh_ksigns, iq4_lut, sh_tok_or_slot
             );
@@ -1994,25 +2019,25 @@ kernel void main0(
         #if SPEC_2 == 64u
         else if (cnt <= 40u) {
             run_sg1_mpp_pair<8u>(
-                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, n_blk256_sg1, pc,
+                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, pc.K, pc,
                 codes, params, up_codes, up_params, xu, af, of, out_raw, ws, tab,
                 sh_a, sh_p, sh_ksigns, iq4_lut, sh_tok_or_slot
             );
         } else if (cnt <= 48u) {
             run_sg1_mpp_pair<16u>(
-                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, n_blk256_sg1, pc,
+                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, pc.K, pc,
                 codes, params, up_codes, up_params, xu, af, of, out_raw, ws, tab,
                 sh_a, sh_p, sh_ksigns, iq4_lut, sh_tok_or_slot
             );
         } else if (cnt <= 56u) {
             run_sg1_mpp_pair<24u>(
-                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, n_blk256_sg1, pc,
+                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, pc.K, pc,
                 codes, params, up_codes, up_params, xu, af, of, out_raw, ws, tab,
                 sh_a, sh_p, sh_ksigns, iq4_lut, sh_tok_or_slot
             );
         } else {
             run_sg1_mpp_pair<32u>(
-                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, n_blk256_sg1, pc,
+                lane, sg, eid, logical_eid, start_idx, cnt, pass_r_base, pc.K, pc,
                 codes, params, up_codes, up_params, xu, af, of, out_raw, ws, tab,
                 sh_a, sh_p, sh_ksigns, iq4_lut, sh_tok_or_slot
             );
@@ -2049,7 +2074,7 @@ kernel void main0(
     uint sg_n = sg / SG_M;
     uint m_off = sg_m * SUB_M;
     uint n_off = sg_n * SUB_N;
-    uint n_blk256 = pc.K >> 8u;
+    uint n_blk32  = pc.K >> 5u;
     bool sg_active = (n_off < cnt);
 
     if (use_col_gemv) {
@@ -2089,17 +2114,17 @@ kernel void main0(
                 acc1[nl] = 0.0f;
             }
 
-            for (uint b256 = 0u; b256 < n_blk256; ++b256) {
+            for (uint b256 = 0u; b256 * 8u < n_blk32; ++b256) {
                 uint xbase = b256 * 128u + ib * 16u;
                 half2 w0, w1, w2, w3;
-                decode_w8_direct(tr0, b256, ib, j4, n_blk256, g_codes, g_params, tab, sh_p, sh_ksigns, iq4_lut, w0, w1, w2, w3);
+                decode_w8_direct(tr0, b256, ib, j4, pc.K, g_codes, g_params, tab, sh_p, sh_ksigns, iq4_lut, w0, w1, w2, w3);
                 float4 wf0 = float4(float(w0.x), float(w0.y), float(w1.x), float(w1.y));
                 float4 wf1 = float4(float(w2.x), float(w2.y), float(w3.x), float(w3.y));
 
                 float4 uf0 = float4(0.0f), uf1 = float4(0.0f);
                 if (has_r1) {
                     half2 u0, u1, u2, u3;
-                    decode_w8_direct(tr1, b256, ib, j4, n_blk256, g_codes, g_params, tab, sh_p, sh_ksigns, iq4_lut, u0, u1, u2, u3);
+                    decode_w8_direct(tr1, b256, ib, j4, pc.K, g_codes, g_params, tab, sh_p, sh_ksigns, iq4_lut, u0, u1, u2, u3);
                     uf0 = float4(float(u0.x), float(u0.y), float(u1.x), float(u1.y));
                     uf1 = float4(float(u2.x), float(u2.y), float(u3.x), float(u3.y));
                 }
@@ -2212,21 +2237,21 @@ kernel void main0(
     if (cnt <= 8u) {
         run_moe_mpp_tile<16u, 8u, 4u>(
             tid, sg, sg * 16u, 0u, cnt > 0u,
-            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, n_blk256, pc,
+            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, pc.K, pc,
             codes, params, up_codes, up_params, xu, af, aux_raw, of, out_raw, ws, tab,
             sh_a, sh_b, sh_p, sh_ksigns, iq4_lut, sh_params, sh_tok_or_slot, sh_xsc, sh_inv_xsc
         );
     } else if (cnt <= 16u) {
         run_moe_mpp_tile<16u, 16u, 4u>(
             tid, sg, sg * 16u, 0u, true,
-            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, n_blk256, pc,
+            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, pc.K, pc,
             codes, params, up_codes, up_params, xu, af, aux_raw, of, out_raw, ws, tab,
             sh_a, sh_b, sh_p, sh_ksigns, iq4_lut, sh_params, sh_tok_or_slot, sh_xsc, sh_inv_xsc
         );
     } else {
         run_moe_mpp_tile<SUB_M, SUB_N, (SG_M >> 1u)>(
             tid, sg_m, m_off, n_off, sg_active,
-            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, n_blk256, pc,
+            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, pc.K, pc,
             codes, params, up_codes, up_params, xu, af, aux_raw, of, out_raw, ws, tab,
             sh_a, sh_b, sh_p, sh_ksigns, iq4_lut, sh_params, sh_tok_or_slot, sh_xsc, sh_inv_xsc
         );
@@ -2235,7 +2260,7 @@ kernel void main0(
 #elif HAS_MPP_MATMUL && SPEC_2 >= 16u && SPEC_4 == 0u
     run_moe_mpp_tile<SUB_M, SUB_N, (SG_M >> 1u)>(
         tid, sg_m, m_off, n_off, sg_active,
-        eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, n_blk256, pc,
+        eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, pc.K, pc,
         codes, params, up_codes, up_params, xu, af, aux_raw, of, out_raw, ws, tab,
         sh_a, sh_b, sh_p, sh_ksigns, iq4_lut, sh_params, sh_tok_or_slot, sh_xsc, sh_inv_xsc
     );
@@ -2258,14 +2283,14 @@ kernel void main0(
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) { cT[i] = 0.0f; }
     }
-    for (uint b256 = 0u; b256 < n_blk256; ++b256) {
+    for (uint b256 = 0u; b256 * 8u < n_blk32; ++b256) {
         if (FMT <= 3u || FMT == 5u || MOE_PRELOAD) {
-            load_b256_params(tid, eid, r_base, b256, pc.M, n_blk256, params, up_params, sh_p, sh_params);
+            load_b256_params(tid, eid, r_base, b256, pc.M, pc.K, sh_p, sh_params);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        for (uint ib = 0u; ib < 8u; ++ib) {
+        for (uint ib = 0u; ib < 8u && b256 * 8u + ib < n_blk32; ++ib) {
             uint k0 = b256 * 256u + ib * 32u;
-            load_w32(tid, eid, r_base, b256, ib, pc.M, n_blk256, codes, params, up_codes, up_params, tab, sh_p, sh_ksigns, iq4_lut, sh_params, sh_a);
+            load_w32(tid, eid, r_base, b256, ib, pc.M, K, codes, params, up_codes, up_params, tab, sh_p, sh_ksigns, iq4_lut, sh_params, sh_a);
             load_x32(tid, start_idx, cnt, cnt_pad8, k0, pc.K, pc.k_exp, xu, sh_tok_or_slot, sh_inv_xsc, sh_b);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg_active) {
@@ -2320,21 +2345,21 @@ kernel void main0(
     if (cnt <= 8u) {
         run_moe_sg_tile<2u, 1u, 4u>(
             tid, lane, sg, sg, 0u, sg * 16u, 0u, cnt > 0u,
-            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, n_blk256, pc,
+            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, pc.K, pc,
             codes, params, up_codes, up_params, xu, af, au, of, ou, ws, tab,
             sh_a, sh_b, sh_p, sh_ksigns, iq4_lut, sh_params, sh_tok_or_slot, sh_xsc, sh_inv_xsc
         );
     } else if (cnt <= 16u) {
         run_moe_sg_tile<2u, 2u, 4u>(
             tid, lane, sg, sg, 0u, sg * 16u, 0u, true,
-            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, n_blk256, pc,
+            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, pc.K, pc,
             codes, params, up_codes, up_params, xu, af, au, of, ou, ws, tab,
             sh_a, sh_b, sh_p, sh_ksigns, iq4_lut, sh_params, sh_tok_or_slot, sh_xsc, sh_inv_xsc
         );
     } else {
         run_moe_sg_tile<RM8, CN8, (SG_M >> 1u)>(
             tid, lane, sg, sg_m, sg_n, m_off, n_off, sg_active,
-            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, n_blk256, pc,
+            eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, pc.K, pc,
             codes, params, up_codes, up_params, xu, af, au, of, ou, ws, tab,
             sh_a, sh_b, sh_p, sh_ksigns, iq4_lut, sh_params, sh_tok_or_slot, sh_xsc, sh_inv_xsc
         );
@@ -2342,7 +2367,7 @@ kernel void main0(
 #else
     run_moe_sg_tile<RM8, CN8, (SG_M >> 1u)>(
         tid, lane, sg, sg_m, sg_n, m_off, n_off, sg_active,
-        eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, n_blk256, pc,
+        eid, logical_eid, start_idx, cnt, cnt_pad8, r_base, pc.K, pc,
         codes, params, up_codes, up_params, xu, af, au, of, ou, ws, tab,
         sh_a, sh_b, sh_p, sh_ksigns, iq4_lut, sh_params, sh_tok_or_slot, sh_xsc, sh_inv_xsc
     );

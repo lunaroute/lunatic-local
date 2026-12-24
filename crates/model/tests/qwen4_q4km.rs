@@ -4773,3 +4773,264 @@ fn qwen4_phase3_hybrid_tree_verify_noncontig_commit_and_async_ple_parity() -> Re
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+/// Shape knobs that differ between Qwen4-35B-A3B and Qwen3.8-Flash-Next.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+struct FlashNextShape {
+    e: usize,
+    lr: usize,
+    nk: usize,
+    nv: usize,
+    nh: usize,
+    n_exp: usize,
+    top_k: usize,
+    n_ff: usize,
+    n_ff_sh: usize,
+    /// Store expert `x` in slot `(x + rot_exp) % n_exp`. Must not change the output.
+    rot_exp: usize,
+}
+
+/// Tiny `qwen4exp` GGUF with Flash-Next's split tensors (`split = true`) or the same weights pre-fused.
+#[cfg(target_os = "macos")]
+fn build_flash_next_toy(path: &Path, s: FlashNextShape, split: bool) -> Result<()> {
+    const VOCAB: usize = 256;
+    const HC: usize = 4;
+    const DS: usize = 128;
+    let hc_dim = HC * s.e;
+    let val_dim = s.nv * DS;
+    let conv_dim = 2 * s.nk * DS + val_dim;
+    let (nkv, hd, idx_h, idx_hd) = (2usize, 256usize, 4usize, 128usize);
+    let ple_hd = 64usize;
+    let ple_vocabs = [37u64, 41, 43, 47, 53, 59, 61, 67];
+    let ple_offs: Vec<u64> = ple_vocabs.iter().scan(0, |a, &v| { let o = *a; *a += v; Some(o) }).collect();
+    let ple_rows: u64 = ple_vocabs.iter().sum();
+    let ple_emb = ple_vocabs.len() * ple_hd;
+
+    // Zero-mean `Q8_0` rows scaled by `1 / sqrt(k)` so activations stay O(1).
+    fn q8(seed: &mut u64, name: String, dims: Vec<u64>) -> TensorDef {
+        *seed += 1;
+        let k = dims[0] as usize;
+        let nb = dims.iter().product::<u64>() as usize / 32;
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let d = f16::from_f32(0.008 / (k as f32).sqrt()).to_le_bytes();
+        let mut bytes = Vec::with_capacity(nb * 34);
+        for _ in 0..nb {
+            bytes.extend_from_slice(&d);
+            for _ in 0..4 {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        TensorDef { name, dims, ty: 8, bytes }
+    }
+    fn f32t(seed: &mut u64, name: String, dims: Vec<u64>, scale: f32, bias: f32) -> TensorDef {
+        *seed += 1;
+        let n = dims.iter().product::<u64>() as usize;
+        let v: Vec<f32> = gen_f32(n, *seed, scale).into_iter().map(|v| v + bias).collect();
+        TensorDef { name, dims, ty: 0, bytes: bytemuck::cast_slice(&v).to_vec() }
+    }
+    // Emit `[a; b]` either as two tensors or as one fused tensor holding the same rows.
+    let pair = |out: &mut Vec<TensorDef>, fused: String, a: TensorDef, b: TensorDef| {
+        if split {
+            out.push(a);
+            out.push(b);
+        } else {
+            assert_eq!(a.ty, b.ty);
+            let dims = vec![a.dims[0], a.dims[1] + b.dims[1]];
+            out.push(TensorDef { name: fused, dims, ty: a.ty, bytes: [a.bytes, b.bytes].concat() });
+        }
+    };
+
+    let is_recr = [true, true, false];
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv { ($f:ident, $k:expr, $v:expr) => {{ $f(&mut kv, $k, $v); n_kv += 1; }}; }
+    kv!(put_kv_str, "general.architecture", "qwen4exp");
+    for (k, v) in [
+        ("block_count", is_recr.len()),
+        ("embedding_length", s.e),
+        ("expert_feed_forward_length", s.n_ff),
+        ("expert_shared_feed_forward_length", s.n_ff_sh),
+        ("expert_count", s.n_exp),
+        ("expert_used_count", s.top_k),
+        ("attention.head_count", s.nh),
+        ("attention.head_count_kv", nkv),
+        ("attention.key_length", hd),
+        ("attention.value_length", hd),
+        ("rope.dimension_count", 64),
+        ("ssm.inner_size", val_dim),
+        ("ssm.state_size", DS),
+        ("ssm.conv_kernel", 4),
+        ("ssm.group_count", s.nk),
+        ("ssm.time_step_rank", s.nv),
+        ("hyper_connection.count", HC),
+        ("hyper_connection.low_rank", s.lr),
+        ("attention.indexer.head_count", idx_h),
+        ("attention.indexer.key_length", idx_hd),
+        ("attention.indexer.top_k", 2048),
+        ("ple.ngram_size", 3),
+        ("ple.heads_per_ngram", 4),
+        ("embedding_length_per_layer_input", ple_hd),
+        ("ple.conv_kernel", 4),
+        ("ple.eos_token_id", 1),
+    ] {
+        kv!(put_kv_u32, &format!("qwen4exp.{k}"), v as u32);
+    }
+    kv!(put_kv_f32, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+    kv!(put_kv_f32, "qwen4exp.rope.freq_base", 10_000_000.0);
+    kv!(put_kv_bool_arr, "qwen4exp.attention.recurrent_layers", &is_recr);
+    kv!(put_kv_u32_arr, "qwen4exp.attention.compress_ratios", &[0, 0, 4]);
+    kv!(put_kv_u32_arr, "qwen4exp.ple.layers", &[1]);
+    kv!(put_kv_u64_arr, "qwen4exp.ple.layer_multipliers", &[17, 31, 53]);
+    kv!(put_kv_u64_arr, "qwen4exp.ple.head_offsets", &ple_offs);
+    kv!(put_kv_u64_arr, "qwen4exp.ple.head_vocab_sizes", &ple_vocabs);
+
+    let mut seed = 3800u64;
+    let sd = &mut seed;
+    let d2 = |a: usize, b: usize| vec![a as u64, b as u64];
+    let mut t = vec![
+        q8(sd, "token_embd.weight".into(), d2(s.e, VOCAB)),
+        f32t(sd, "output_hc_norm.weight".into(), vec![hc_dim as u64], 0.1, 1.0),
+        q8(sd, "output_hc_down.weight".into(), d2(hc_dim, s.lr)),
+        q8(sd, "output_hc_up.weight".into(), d2(s.lr, hc_dim)),
+        q8(sd, "output.weight".into(), d2(s.e, VOCAB)),
+        q8(sd, "per_layer_token_embd.weight".into(), vec![ple_hd as u64, ple_rows]),
+    ];
+    for (il, &recr) in is_recr.iter().enumerate() {
+        let p = |n: &str| format!("blk.{il}.{n}.weight");
+        if il == 1 {
+            t.push(q8(sd, p("ple_key"), d2(ple_emb, hc_dim)));
+            t.push(q8(sd, p("ple_value"), d2(ple_emb, s.e)));
+            for n in ["ple_norm_key", "ple_norm_query", "ple_norm_conv"] {
+                t.push(f32t(sd, p(n), vec![hc_dim as u64], 0.1, 1.0));
+            }
+            t.push(f32t(sd, p("ple_conv1d"), d2(4, hc_dim), 0.05, 0.0));
+        }
+        for part in ["attn", "ffn"] {
+            t.push(f32t(sd, p(&format!("hc_{part}_norm")), vec![hc_dim as u64], 0.1, 1.0));
+            let down = q8(sd, p(&format!("hc_{part}_down")), d2(hc_dim, s.lr));
+            let mut inject = q8(sd, p(&format!("hc_{part}_inject")), d2(hc_dim, HC));
+            // Flash-Next trunks ship F32 `inject` rows beside a `Q8_0` `down`; its MTP block ships both as `Q8_0`.
+            if split && part == "attn" {
+                let mut v = vec![0f32; hc_dim * HC];
+                quant::dequant_row(quant::Canonical::Q8, &inject.bytes, &mut v);
+                inject.ty = 0;
+                inject.bytes = bytemuck::cast_slice(&v).to_vec();
+            }
+            pair(&mut t, p(&format!("hc_{part}_down_inject")), down, inject);
+            t.push(q8(sd, p(&format!("hc_{part}_up")), d2(s.lr, hc_dim)));
+        }
+        if recr {
+            let (a, b) = (q8(sd, p("attn_qkv"), d2(s.e, conv_dim)), q8(sd, p("attn_gate"), d2(s.e, val_dim)));
+            pair(&mut t, p("attn_qkv_gate"), a, b);
+            let (a, b) = (
+                f32t(sd, p("ssm_beta"), d2(s.e, s.nv), 0.02, 0.0),
+                f32t(sd, p("ssm_alpha"), d2(s.e, s.nv), 0.02, 0.0),
+            );
+            pair(&mut t, p("ssm_beta_alpha"), a, b);
+            t.push(f32t(sd, p("ssm_conv1d"), d2(4, conv_dim), 0.05, 0.0));
+            t.push(f32t(sd, format!("blk.{il}.ssm_dt.bias"), vec![s.nv as u64], 0.05, 0.4));
+            t.push(f32t(sd, format!("blk.{il}.ssm_a"), vec![s.nv as u64], 0.05, -1.0));
+            t.push(f32t(sd, p("ssm_norm"), vec![DS as u64], 0.1, 1.0));
+            t.push(q8(sd, p("ssm_out"), d2(val_dim, s.e)));
+        } else {
+            t.push(q8(sd, p("attn_q"), d2(s.e, s.nh * 2 * hd)));
+            t.push(q8(sd, p("attn_k"), d2(s.e, nkv * hd)));
+            t.push(q8(sd, p("attn_v"), d2(s.e, nkv * hd)));
+            t.push(q8(sd, p("attn_output"), d2(s.nh * hd, s.e)));
+            t.push(q8(sd, p("indexer.q_proj"), d2(s.e, idx_h * idx_hd)));
+            t.push(q8(sd, p("indexer.k_proj"), d2(s.e, idx_hd)));
+            for (n, w) in [("attn_q_norm", hd), ("attn_k_norm", hd), ("indexer.q_norm", idx_hd), ("indexer.k_norm", idx_hd)] {
+                t.push(f32t(sd, p(n), vec![w as u64], 0.1, 1.0));
+            }
+        }
+        let rotated = |mut d: TensorDef| {
+            let per_expert = d.bytes.len() / s.n_exp;
+            d.bytes.rotate_right(per_expert * s.rot_exp);
+            d
+        };
+        t.push(rotated(f32t(sd, p("ffn_gate_inp"), d2(s.e, s.n_exp), 0.08, 0.0)));
+        for (n, a, b) in [("ffn_gate_exps", s.e, s.n_ff), ("ffn_up_exps", s.e, s.n_ff), ("ffn_down_exps", s.n_ff, s.e)] {
+            t.push(rotated(q8(sd, p(n), vec![a as u64, b as u64, s.n_exp as u64])));
+        }
+        t.push(f32t(sd, p("ffn_gate_inp_shexp"), vec![s.e as u64], 0.1, 0.0));
+        t.push(q8(sd, p("ffn_gate_shexp"), d2(s.e, s.n_ff_sh)));
+        t.push(q8(sd, p("ffn_up_shexp"), d2(s.e, s.n_ff_sh)));
+        t.push(q8(sd, p("ffn_down_shexp"), d2(s.n_ff_sh, s.e)));
+    }
+    write_gguf(path, &kv, n_kv, &t)
+}
+
+/// Qwen3.8-Flash-Next on Metal: split `down`/`inject`, `qkv`/`gate`, `beta`/`alpha` tensors, 512 experts, top-10,
+/// an expert FFN that is not a multiple of 256, and 12 query heads per KV head.
+#[test]
+#[cfg(target_os = "macos")]
+fn qwen4_flash_next_split_tensors_and_moe_shape_parity() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new()?;
+    let base = FlashNextShape { e: 2560, lr: 320, nk: 16, nv: 48, nh: 24, n_exp: 512, top_k: 10, n_ff: 64, n_ff_sh: 640, rot_exp: 0 };
+    // The full 512 x 640 expert grid would be several GB, so cover each dimension on its own.
+    let cases = [("512 experts", base), ("n_ff 640", FlashNextShape { n_exp: 32, n_ff: 640, ..base })];
+    let tmp = std::env::temp_dir().join(format!("lunatic_flash_next_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let (path, qsc) = (tmp.join("m.gguf"), tmp.join("m.qsc"));
+    let load = |s: FlashNextShape, split: bool| -> Result<Qwen4Gpu> {
+        build_flash_next_toy(&path, s, split)?;
+        let g = Gguf::open(&path)?;
+        sidecar::build(&g, &qsc, 16384)?;
+        let sc = Sidecar::open(&qsc)?;
+        Qwen4Gpu::new(&g, &Qwen4Config::from_gguf(&g)?, &sc, &gpu, 4096, 8, None, false)
+    };
+    let toks: Vec<u32> = (0..2200).map(|i| ((i * 19 + 7) % 230 + 3) as u32).collect();
+    let steps = |eng: &mut Qwen4Gpu, n: usize| -> Result<Vec<Vec<f32>>> {
+        eng.reset_state(&gpu)?;
+        (0..n).map(|i| Ok(eng.step_logits(&gpu, toks[i], i as u32)?.1)).collect()
+    };
+    let mut bad = Vec::new();
+    for (name, s) in cases {
+        let mut check = |what: String, a: &[f32], b: &[f32]| {
+            let c = cosine(a, b);
+            eprintln!("{name}: {what} cosine {c:.5}");
+            if !(c > 0.99) {
+                bad.push(format!("{name}: {what} cosine {c:.5}"));
+            }
+        };
+        let mut eng = load(s, true)?;
+        let m1 = steps(&mut eng, 64)?;
+        for len in [8usize, 33, 64] {
+            eng.reset_state(&gpu)?;
+            check(format!("prefill {len} vs M=1"), &m1[len - 1], &eng.eval_logits(&gpu, &toks[..len])?.0);
+        }
+        for m in [2usize, 4, 8] {
+            eng.reset_state(&gpu)?;
+            let mut lo = Vec::new();
+            eng.step_verify_slice(&gpu, &toks[..m], 0, Some(&mut lo))?;
+            check(format!("verify M={m} vs M=1"), &m1[m - 1], &lo[(m - 1) * 256..m * 256]);
+        }
+        // Past 2048 tokens prefill switches to sparse attention: compare it with M=1 steps from a dense prefix.
+        eng.reset_state(&gpu)?;
+        let long = eng.eval_logits(&gpu, &toks)?.0;
+        eng.reset_state(&gpu)?;
+        eng.eval_logits(&gpu, &toks[..2040])?;
+        let mut last = Vec::new();
+        for i in 2040..toks.len() {
+            last = eng.step_logits(&gpu, toks[i], i as u32)?.1;
+        }
+        check("sparse prefill vs M=1".into(), &last, &long);
+        drop(eng);
+
+        for (what, s, split) in [
+            ("fused tensors", s, false),
+            ("reordered experts", FlashNextShape { rot_exp: s.n_exp / 2, ..s }, true),
+        ] {
+            let got = steps(&mut load(s, split)?, 8)?;
+            for (i, (a, b)) in m1.iter().zip(&got).enumerate() {
+                check(format!("{what}, token {i}"), a, b);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(bad.is_empty(), "{bad:#?}");
+    Ok(())
+}

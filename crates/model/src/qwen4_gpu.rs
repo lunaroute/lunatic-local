@@ -326,7 +326,20 @@ impl DenseW {
         if !allow_concat {
             return Ok(None);
         }
+        Self::upload_concat_rows(gpu, sc, keep, i_dummy, ea, eb).map(Some)
+    }
 
+    /// Concatenate the rows of two same-format, equal-width sidecar tensors into one GPU matrix.
+    fn upload_concat_rows(
+        gpu: &Gpu,
+        sc: &Sidecar,
+        keep: &mut Vec<Buf>,
+        i_dummy: usize,
+        ea: &sidecar::Entry,
+        eb: &sidecar::Entry,
+    ) -> Result<Self> {
+        let k = ea.dims[0] as u32;
+        let rows = (ea.dims[1] + eb.dims[1]) as u32;
         let ca = sc.codes(ea);
         let cb = sc.codes(eb);
         let mut codes = Vec::with_capacity(ca.len() + cb.len());
@@ -354,7 +367,64 @@ impl DenseW {
         };
         sc.advise_dontneed(ea);
         sc.advise_dontneed(eb);
-        Ok(Some(Self { ci, pi, canon: ea.canonical, k, rows }))
+        Ok(Self { ci, pi, canon: ea.canonical, k, rows })
+    }
+
+    /// Upload a fused `[a; b]` matrix from either a pre-fused tensor (`fused_name`) or the split GGUF pair
+    /// (`a_name`, `b_name`) that Qwen3.8-Flash-Next checkpoints ship (`hc_*_down` + `hc_*_inject`,
+    /// `attn_qkv` + `attn_gate`, `ssm_beta` + `ssm_alpha`).
+    ///
+    /// Same-format pairs are joined losslessly. A `Q8_0` `a` with a float `b` (F32 `hc_*_inject`) keeps `a`
+    /// as is and quantizes `b` to `Q8_0`, the format fused checkpoints already use for those rows. Any other
+    /// mix becomes BF16, like the CUDA loader.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_fused_or_split_pair(
+        gpu: &Gpu,
+        g: &Gguf,
+        sc: &Sidecar,
+        keep: &mut Vec<Buf>,
+        i_dummy: usize,
+        fused_name: &str,
+        a_name: &str,
+        b_name: &str,
+    ) -> Result<Self> {
+        if sc.tensor(fused_name).is_some() {
+            return Self::upload(gpu, sc, keep, i_dummy, fused_name);
+        }
+        let ea = sc.tensor(a_name).with_context(|| format!("missing {fused_name} and split {a_name}"))?;
+        let eb = sc.tensor(b_name).with_context(|| format!("missing {fused_name} and split {b_name}"))?;
+        if ea.dims.len() != 2 || eb.dims.len() != 2 || ea.dims[0] != eb.dims[0] {
+            bail!("cannot join split tensors {a_name} {:?} and {b_name} {:?}", ea.dims, eb.dims);
+        }
+        if ea.canonical == eb.canonical {
+            return Self::upload_concat_rows(gpu, sc, keep, i_dummy, ea, eb);
+        }
+
+        let k = ea.dims[0] as usize;
+        let rows_b = eb.dims[1] as usize;
+        let rows = (ea.dims[1] + eb.dims[1]) as u32;
+        let vals_b = dequant_gguf_f32(g, b_name)?;
+        let b_is_float = matches!(eb.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16);
+        let (codes, params, canon) = if ea.canonical == Canonical::Q8 && b_is_float {
+            let (codes_b, params_b) = crate::cohere_asr::quantize_q8_0_rows(&vals_b, rows_b, k);
+            let params_b: &[u8] = bytemuck::cast_slice(&params_b);
+            ([sc.codes(ea), &codes_b].concat(), [sc.params(ea), params_b].concat(), Canonical::Q8)
+        } else {
+            let vals_a = dequant_gguf_f32(g, a_name)?;
+            let bits: Vec<u16> = vals_a.iter().chain(&vals_b).map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+            (bytemuck::cast_slice(&bits).to_vec(), Vec::new(), Canonical::Bf16)
+        };
+        let mut upload = |bytes: &[u8]| -> Result<usize> {
+            let b = gpu.alloc(bytes.len() as u64)?;
+            gpu.write_buf(&b, bytes)?;
+            keep.push(b);
+            Ok(keep.len() - 1)
+        };
+        let ci = upload(&codes)?;
+        let pi = if params.is_empty() { i_dummy } else { upload(&params)? };
+        sc.advise_dontneed(ea);
+        sc.advise_dontneed(eb);
+        Ok(Self { ci, pi, canon, k: k as u32, rows })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -945,7 +1015,8 @@ impl ExpsW {
             n_blocks: nb,
             act_stride_u32: if apply_rw != 0 || m > 1 { self.k / 4 } else { 0 },
             sa_stride: if apply_rw != 0 || m > 1 { self.k / 32 } else { 0 },
-            apply_rw,
+            // Metal maps a gate/up slot to its token row with `slot / top_k` (high byte, 0 = 8).
+            apply_rw: if cfg!(target_os = "macos") && k_exp != 8 { apply_rw | (k_exp << 24) } else { apply_rw },
         };
         let eff_rps = if self.exp_c_bytes != 0 { rows_per_sg.min(2) } else { rows_per_sg };
         Ok((
@@ -1533,6 +1604,16 @@ impl Qwen4Gpu {
         }
         let eps = cfg.rms_eps;
         let inv_hc = 1.0f32 / hc as f32;
+        // Widest MoE shapes the router and batched expert kernels handle (Qwen3.8-Flash-Next: 512 experts, top-10, n_ff 640).
+        let (max_exp, max_k, ff_align) = if cfg!(target_os = "macos") { (512, 16, 32) } else { (256, 8, 256) };
+        if cfg.n_expert > max_exp || cfg.n_expert_used > max_k || cfg.n_ff_exp % ff_align != 0 {
+            bail!(
+                "unsupported qwen4exp MoE shape on this backend: {} experts, top-{}, expert FFN {} (limits: {max_exp} experts, top-{max_k}, FFN a multiple of {ff_align})",
+                cfg.n_expert,
+                cfg.n_expert_used,
+                cfg.n_ff_exp
+            );
+        }
         let k_exp = cfg.n_expert_used as usize;
         let n_exp = cfg.n_expert as usize;
         let n_ff = cfg.n_ff_exp as usize;
@@ -1665,6 +1746,9 @@ impl Qwen4Gpu {
         // ---- Upload weights ----
         let load_block = |bg: &Gguf, bsc: &Sidecar, is_recr: bool, il: usize, gdn_idx: &mut u32, qsa_idx: &mut u32, keep: &mut Vec<Buf>| -> Result<BlockW> {
             let pfx = |s: &str| format!("blk.{il}.{s}");
+            let upload_pair = |keep: &mut Vec<Buf>, fused: &str, a: &str, b: &str| {
+                DenseW::upload_fused_or_split_pair(gpu, bg, bsc, keep, i_dummy, &pfx(fused), &pfx(a), &pfx(b))
+            };
             let ple = if cfg.ple_layer == Some(il as u32) {
                 let w_key = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ple_key.weight"))?;
                 let w_val = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ple_value.weight"))?;
@@ -1680,14 +1764,14 @@ impl Qwen4Gpu {
             };
 
             let i_hc_attn_norm = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("hc_attn_norm.weight"))?)?;
-            let w_hc_attn_down = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_attn_down_inject.weight"))?;
+            let w_hc_attn_down = upload_pair(keep, "hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight")?;
             let w_hc_attn_up = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_attn_up.weight"))?;
 
             let mixer = if is_recr {
                 let gi = *gdn_idx;
                 *gdn_idx += 1;
-                let w_qkvz = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("attn_qkv_gate.weight"))?;
-                let w_ba = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ssm_beta_alpha.weight"))?;
+                let w_qkvz = upload_pair(keep, "attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight")?;
+                let w_ba = upload_pair(keep, "ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight")?;
                 let i_conv_w = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("ssm_conv1d.weight"))?)?;
                 let i_ssm_dt = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("ssm_dt.bias"))?)?;
                 let i_ssm_a = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("ssm_a"))?)?;
@@ -1713,7 +1797,7 @@ impl Qwen4Gpu {
             };
 
             let i_hc_ffn_norm = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("hc_ffn_norm.weight"))?)?;
-            let w_hc_ffn_down = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_ffn_down_inject.weight"))?;
+            let w_hc_ffn_down = upload_pair(keep, "hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight")?;
             let w_hc_ffn_up = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_ffn_up.weight"))?;
 
             let w_router = upload_f32_as_f16(gpu, bg, keep, i_dummy, &pfx("ffn_gate_inp.weight"))?;
@@ -1726,6 +1810,33 @@ impl Qwen4Gpu {
                     ExpsW::upload(gpu, bsc, keep, i_dummy, &pfx("ffn_down_exps.weight"))?,
                 )
             };
+            // `qwen4_moe_mm` / `gemv_id_misc` address expert rows in 256-element groups. A row whose
+            // length is not a multiple of 256 (Qwen3.8-Flash-Next `ffn_down_exps`, K = 640) is only
+            // addressed correctly for the 32-element-block formats below. The other 32-block formats
+            // (IQ4_XS, IQ1_S, IQ1_M, NVFP4) are repacked per 256-element group by the sidecar and would
+            // silently read the wrong rows, so refuse them at load instead.
+            if cfg!(target_os = "macos")
+                && n_ff % 256 != 0
+                && !matches!(
+                    w_down_exps.canon,
+                    Canonical::Q8
+                        | Canonical::Q4_0
+                        | Canonical::Q4_1
+                        | Canonical::Q5_0
+                        | Canonical::Q5_1
+                        | Canonical::Iq4Nl
+                        | Canonical::Mxfp4
+                        | Canonical::Bf16
+                        | Canonical::F16
+                        | Canonical::F32
+                )
+            {
+                bail!(
+                    "unsupported qwen4exp MoE quant {:?} on this backend: ffn_down_exps rows of {} are not a multiple of 256 (use Q8_0, Q4_0/Q4_1, Q5_0/Q5_1, IQ4_NL, MXFP4, BF16, F16 or F32 for the routed experts)",
+                    w_down_exps.canon,
+                    n_ff
+                );
+            }
 
             let i_shexp_gate_w = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("ffn_gate_inp_shexp.weight"))?)?;
             let w_sh_gate_up = DenseW::try_upload_merged_pair(
@@ -7552,7 +7663,8 @@ impl Qwen4Gpu {
             } else if push.len() == 20 {
                 if self.pipes[*pi].n_bufs == 8 {
                     let apply_rw = u32::from_le_bytes(push[16..20].try_into().unwrap());
-                    if apply_rw == 0 { "exps_gate_up" } else { "exps_down" }
+                    // Bits 24..31 may carry the expert top-k (0 = 8); only the low byte selects gate/up vs down.
+                    if apply_rw & 0xFF == 0 { "exps_gate_up" } else { "exps_down" }
                 } else {
                     let m_rows = u32::from_le_bytes(push[0..4].try_into().unwrap());
                     if m_rows >= 100_000 { "mm_lm_head" } else { "mm_dense" }

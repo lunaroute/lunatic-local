@@ -267,7 +267,8 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         let b_state = gpu.alloc((hc_dim * 9 * 4) as u64).unwrap();
         zero_buf(&gpu, &b_state);
 
-        let b_ple_frame = gpu.alloc(16).unwrap();
+        let b_ple_frame = gpu.alloc(64).unwrap(); // the shaders also read the mode/tree words past `fr[3]`
+        zero_buf(&gpu, &b_ple_frame);
         gpu.write_buf(&b_ple_frame, bytemuck::cast_slice(&[0u32, 0u32, 1u32, 0u32])).unwrap();
         let mut cpu_hist = vec![0.0f32; hc_dim * 9];
         for step in 0..12usize {
@@ -327,9 +328,10 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         }
     }
 
-    // ---- 3. 256-expert Softmax router + dedup (M=4) ----
-    {
-        let (m, ne, k) = (4usize, 256usize, 8usize);
+    // ---- 3. Softmax router + dedup (M=4): 256 experts top-8, and 512 experts top-10 (Qwen3.8-Flash-Next; Metal only) ----
+    for (ne, k) in [(256usize, 8usize), (512, 10)] {
+        if ne > 256 && !cfg!(target_os = "macos") { continue; }
+        let m = 4usize;
         let logits: Vec<f32> = (0..m * ne).map(|i| ((i as f32) * 0.173).sin() * 3.0).collect();
         let b_log = upload_f32(&gpu, &logits);
         let b_ids = gpu.alloc((m * k * 4) as u64).unwrap();
@@ -419,8 +421,8 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         }).collect();
 
         // Run M=1 four times
-        let b_fr1 = gpu.alloc(16).unwrap();
-        gpu.write_buf(&b_fr1, bytemuck::cast_slice(&[0u32, 0u32, 1u32, 0u32])).unwrap();
+        let b_fr1 = gpu.alloc(64).unwrap(); // the shaders also read the mode/tree words past `fr[3]`
+        gpu.write_buf(&b_fr1, bytemuck::cast_slice(&[0u32, 0, 1u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).unwrap();
         let b_st1 = gpu.alloc((state_len * 4) as u64).unwrap();
         zero_buf(&gpu, &b_st1);
         let b_qkv1 = gpu.alloc((conv_dim * 4) as u64).unwrap();
@@ -438,8 +440,8 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         let st_m1 = read_f32(&gpu, &b_st1, state_len);
 
         // Run M=4 once (testing ring wrap-around with live_slot=2, n_slots=5!)
-        let b_fr4 = gpu.alloc(16).unwrap();
-        gpu.write_buf(&b_fr4, bytemuck::cast_slice(&[0u32, 0u32, 5u32, 0u32])).unwrap();
+        let b_fr4 = gpu.alloc(64).unwrap(); // the shaders also read the mode/tree words past `fr[3]`
+        gpu.write_buf(&b_fr4, bytemuck::cast_slice(&[0u32, 0, 5u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).unwrap();
         let b_st4 = gpu.alloc((5 * state_len * 4) as u64).unwrap();
         zero_buf(&gpu, &b_st4);
         let b_qkv4 = upload_f32(&gpu, &qkv);
@@ -465,7 +467,8 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         let b_q = gpu.alloc((n_head * hd * 4) as u64).unwrap();
         let b_g = gpu.alloc((n_head * hd * 4) as u64).unwrap();
         let b_kv = gpu.alloc((ctx * 2 * n_kv * hd * 2) as u64).unwrap();
-        let b_frame = gpu.alloc(16).unwrap();
+        let b_frame = gpu.alloc(64).unwrap(); // the shaders also read the mode/tree words past `fr[3]`
+        zero_buf(&gpu, &b_frame);
 
         let b_iq = gpu.alloc((idx_h * idx_hd * 4) as u64).unwrap();
         let b_ik = gpu.alloc((idx_hd * 4) as u64).unwrap();

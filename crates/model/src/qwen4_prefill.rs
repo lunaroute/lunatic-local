@@ -173,6 +173,7 @@ pub(crate) struct Qwen4Prefill {
     n_cap: usize,
     chunk_override: Option<usize>,
     big0_bytes: usize,
+    n_expert: u32,
     n_head: u32,
     n_kv: u32,
     hd: u32,
@@ -902,6 +903,7 @@ impl Qwen4Prefill {
             n_cap,
             chunk_override: None,
             big0_bytes,
+            n_expert: n_exp as u32,
             n_head: nh as u32,
             n_kv: nkv as u32,
             hd: hd as u32,
@@ -961,6 +963,11 @@ impl Qwen4Prefill {
 
     pub(crate) fn max_union_groups(&self) -> usize {
         self.n_cap.div_ceil(4)
+    }
+
+    /// `QsaFaSparse` workgroups along the head axis: one per 8 query heads of each KV head.
+    fn sparse_head_groups(&self) -> u32 {
+        self.n_kv * (self.n_head / self.n_kv).div_ceil(8)
     }
 
     pub(crate) fn allow_sparse(&self) -> bool {
@@ -1238,7 +1245,7 @@ impl Qwen4Prefill {
                                 cur_meta.push((*pi_idx_union, max_seg_grp, 1, n_segs, true));
                                 let pc_sp = PcQ4QsaFaSparse { layer: *qsa_idx, ctx: self.ctx, n_head: self.n_head, n_kv: self.n_kv, n_tokens: 0, top_blk: self.top_blk, scale: 1.0 / (self.hd as f32).sqrt() };
                                 cur_pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                                cur_meta.push((*pi_sparse, max_seg_grp, self.n_kv, n_segs, true));
+                                cur_meta.push((*pi_sparse, max_seg_grp, self.sparse_head_groups(), n_segs, true));
                             } else {
                                 let mut q_off = 0u32;
                                 while q_off < n32 {
@@ -1257,7 +1264,7 @@ impl Qwen4Prefill {
                                 cur_meta.push((*pi_idx_union, n_grp, 1, 1, true));
                                 let pc_sp = PcQ4QsaFaSparse { layer: *qsa_idx, ctx: self.ctx, n_head: self.n_head, n_kv: self.n_kv, n_tokens: n32, top_blk: self.top_blk, scale: 1.0 / (self.hd as f32).sqrt() };
                                 cur_pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                                cur_meta.push((*pi_sparse, n_grp, self.n_kv, 1, true));
+                                cur_meta.push((*pi_sparse, n_grp, self.sparse_head_groups(), 1, true));
                             }
                         }
                     }
@@ -1362,7 +1369,7 @@ impl Qwen4Prefill {
                             let (pi16, pi32, pi64) = pipes_by_src[0];
                             let pi = if use_bn64 { pi64 } else if use_bn16 { pi16 } else { pi32 };
                             let pc = PcQ4MoeMm { m: *m, k: *k, k_exp: *k_exp };
-                            let max_tiles = (256u32 + (n32 * *k_exp) / moe_bn + 1).min(n32 * *k_exp);
+                            let max_tiles = (self.n_expert + (n32 * *k_exp) / moe_bn + 1).min(n32 * *k_exp);
                             pushes.push(bytemuck::bytes_of(&pc).to_vec());
                             meta.push((pi, m.div_ceil(*bm), max_tiles, 1, *bar));
                         }
@@ -1425,7 +1432,7 @@ impl Qwen4Prefill {
                                         scale: 1.0 / (self.hd as f32).sqrt(),
                                     };
                                     pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                                    meta.push((*pi_sparse, max_seg_grp, self.n_kv, n_segs, true));
+                                    meta.push((*pi_sparse, max_seg_grp, self.sparse_head_groups(), n_segs, true));
                                 } else {
                                     let mut q_off = 0u32;
                                     while q_off < n32 {
@@ -1456,7 +1463,7 @@ impl Qwen4Prefill {
                                         scale: 1.0 / (self.hd as f32).sqrt(),
                                     };
                                     pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                                    meta.push((*pi_sparse, n_grp, self.n_kv, 1, true));
+                                    meta.push((*pi_sparse, n_grp, self.sparse_head_groups(), 1, true));
                                 }
                             }
                         }
@@ -1587,7 +1594,7 @@ impl Qwen4Prefill {
                     let (pi16, pi32, pi64) = pipes_by_src[0];
                     let pi = if use_bn64 { pi64 } else if use_bn16 { pi16 } else { pi32 };
                     let pc = PcQ4MoeMm { m: *m, k: *k, k_exp: *k_exp };
-                    let max_tiles = (256u32 + (n32 * *k_exp) / moe_bn + 1).min(n32 * *k_exp);
+                    let max_tiles = (self.n_expert + (n32 * *k_exp) / moe_bn + 1).min(n32 * *k_exp);
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
                     let tag = if *m < *k { "moe_gate_up" } else { "moe_down" };
                     tagged.push((tag, pi, m.div_ceil(*bm), max_tiles, 1, *bar));
@@ -1626,7 +1633,7 @@ impl Qwen4Prefill {
                         tagged.push(("qsa_idx_union", *pi_idx_union, n_grp, 1, 1, true));
                         let pc_sp = PcQ4QsaFaSparse { layer: *qsa_idx, ctx: self.ctx, n_head: self.n_head, n_kv: self.n_kv, n_tokens: n32, top_blk: self.top_blk, scale: 1.0 / (self.hd as f32).sqrt() };
                         pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                        tagged.push(("qsa_fa_sparse", *pi_sparse, n_grp, self.n_kv, 1, true));
+                        tagged.push(("qsa_fa_sparse", *pi_sparse, n_grp, self.sparse_head_groups(), 1, true));
                     }
                 }
                 PfStep::Op { pi, push, gx, gy_is_n, bar } => {

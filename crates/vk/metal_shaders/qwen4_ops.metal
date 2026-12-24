@@ -100,6 +100,75 @@ inline float4 unpack_bf16_or_f16_x4(uint2 u01, bool is_f16) {
     }
 }
 
+// Softmax + top-`k_sel` (<= 16) over `ne <= 32 * NC` router logits, `NC` experts per lane of one simdgroup.
+template <uint NC>
+inline void router_top_k(
+    uint tok_m, uint ne, uint k_sel, uint lane,
+    device const float* logits, device const uint* resident, device uint* ids, device float* weights,
+    float scale, float res_bias, uint bias_from
+) {
+    uint rb = tok_m * ne;
+    uint ob = tok_m * k_sel;
+    uint idx[NC];
+    float l[NC], s_arr[NC], w_sel[16];
+    float mx = -3.4e38f;
+    #pragma unroll
+    for (uint c = 0u; c < NC; ++c) {
+        idx[c] = lane + c * 32u;
+        l[c] = (idx[c] < ne) ? logits[rb + idx[c]] : -3.4e38f;
+        mx = max(mx, l[c]);
+    }
+    mx = simd_max(mx);
+    float psum = 0.0f;
+    #pragma unroll
+    for (uint c = 0u; c < NC; ++c) {
+        float p = (idx[c] < ne) ? exp(l[c] - mx) : 0.0f;
+        s_arr[c] = p;
+        psum += p;
+    }
+    float inv_e = 1.0f / simd_sum(psum);
+    uint res_b[NC];
+    #pragma unroll
+    for (uint c = 0u; c < NC; ++c) {
+        s_arr[c] = (idx[c] < ne) ? (s_arr[c] * inv_e) : -1.0f;
+        res_b[c] = (res_bias > 0.0f && idx[c] < ne)
+            ? ((resident[idx[c] >> 5u] >> (idx[c] & 31u)) & 1u)
+            : 0u;
+    }
+
+    float wsum = 0.0f;
+    float bias_mult = 1.0f + res_bias;
+    for (uint r = 0u; r < k_sel; ++r) {
+        bool use_bias = (res_bias > 0.0f) && (r >= bias_from);
+        float lm = (use_bias && res_b[0] != 0u && s_arr[0] >= 0.0f) ? (s_arr[0] * bias_mult) : s_arr[0];
+        uint  li = idx[0];
+        #pragma unroll
+        for (uint c = 1u; c < NC; ++c) {
+            float sc_c = (use_bias && res_b[c] != 0u && s_arr[c] >= 0.0f) ? (s_arr[c] * bias_mult) : s_arr[c];
+            if (sc_c > lm) { lm = sc_c; li = idx[c]; }
+        }
+        float gm = simd_max(lm);
+        uint cand = simd_min((lm == gm) ? li : 0xFFFFFFFFu);
+        float own_true = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < NC; ++c) {
+            if (idx[c] == cand) { own_true = s_arr[c]; s_arr[c] = -1.0f; }
+        }
+        float true_w = use_bias ? simd_max(own_true) : gm;
+        if (lane == 0u) {
+            ids[ob + r] = cand;
+            wsum += true_w;
+            w_sel[r] = true_w;
+        }
+    }
+    if (lane == 0u) {
+        float inv = scale / max(wsum, 6.103515625e-5f);
+        for (uint r = 0u; r < k_sel; ++r) {
+            weights[ob + r] = w_sel[r] * inv;
+        }
+    }
+}
+
 kernel void main0(
     device float* b0f [[buffer(0)]],
     device float* b1f [[buffer(1)]],
@@ -690,70 +759,16 @@ kernel void main0(
         uint tok_m = fuse_dedup ? warp : wg_id.y;
         uint ne = pc.a0, k_sel = pc.a1;
         if (!fuse_dedup || warp < BATCH_M) {
-            uint rb = tok_m * ne;
-            uint ob = tok_m * k_sel;
-            uint idx[8];
-            float l[8], s_arr[8], w_sel[8];
-            float mx = -3.4e38f;
-            #pragma unroll
-            for (uint c = 0u; c < 8u; ++c) {
-                idx[c] = lane + c * 32u;
-                l[c] = (idx[c] < ne) ? b0f[rb + idx[c]] : -3.4e38f;
-                mx = max(mx, l[c]);
-                w_sel[c] = 0.0f;
-            }
-            mx = simd_max(mx);
-            float psum = 0.0f;
-            #pragma unroll
-            for (uint c = 0u; c < 8u; ++c) {
-                float p = (idx[c] < ne) ? exp(l[c] - mx) : 0.0f;
-                s_arr[c] = p;
-                psum += p;
-            }
-            float inv_e = 1.0f / simd_sum(psum);
-            uint res_b[8];
-            #pragma unroll
-            for (uint c = 0u; c < 8u; ++c) {
-                s_arr[c] = (idx[c] < ne) ? (s_arr[c] * inv_e) : -1.0f;
-                res_b[c] = (pc.f1 > 0.0f && idx[c] < ne)
-                    ? ((b1u[pc.a3 + (idx[c] >> 5u)] >> (idx[c] & 31u)) & 1u)
-                    : 0u;
-            }
-
-            float wsum = 0.0f;
-            float bias_mult = 1.0f + pc.f1;
-            for (uint r = 0u; r < k_sel; ++r) {
-                bool use_bias = (pc.f1 > 0.0f) && (r >= pc.a4);
-                float lm = (use_bias && res_b[0] != 0u && s_arr[0] >= 0.0f) ? (s_arr[0] * bias_mult) : s_arr[0];
-                uint  li = idx[0];
-                #pragma unroll
-                for (uint c = 1u; c < 8u; ++c) {
-                    float sc_c = (use_bias && res_b[c] != 0u && s_arr[c] >= 0.0f) ? (s_arr[c] * bias_mult) : s_arr[c];
-                    if (sc_c > lm) { lm = sc_c; li = idx[c]; }
-                }
-                float gm = simd_max(lm);
-                uint cand = simd_min((lm == gm) ? li : 0xFFFFFFFFu);
-                float own_true = 0.0f;
-                #pragma unroll
-                for (uint c = 0u; c < 8u; ++c) {
-                    if (idx[c] == cand) { own_true = s_arr[c]; s_arr[c] = -1.0f; }
-                }
-                float true_w = use_bias ? simd_max(own_true) : gm;
-                if (lane == 0u) {
-                    b3u[ob + r] = cand;
-                    wsum += true_w;
-                    w_sel[r] = true_w;
-                }
-            }
-            if (lane == 0u) {
-                float inv = pc.f0 / max(wsum, 6.103515625e-5f);
-                for (uint r = 0u; r < k_sel; ++r) {
-                    b4f[ob + r] = w_sel[r] * inv;
-                }
+            // 256-expert models keep 8 experts per lane; Qwen3.8-Flash-Next has 512 (and picks 10).
+            if (ne <= 256u) {
+                router_top_k<8u>(tok_m, ne, k_sel, lane, b0f, b1u + pc.a3, b3u, b4f, pc.f0, pc.f1, pc.a4);
+            } else {
+                router_top_k<16u>(tok_m, ne, k_sel, lane, b0f, b1u + pc.a3, b3u, b4f, pc.f0, pc.f1, pc.a4);
             }
         }
         if (fuse_dedup) {
-            sm_eid[t] = -1;
+            sm_eid[t] = -1; // two `short` slots per word: 512 experts
+            threadgroup short* eid_slot = reinterpret_cast<threadgroup short*>(sm_eid);
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             if (t == 0u) {
                 uint uniq = 0u;
@@ -761,10 +776,10 @@ kernel void main0(
                 uint total_s = BATCH_M * k_sel;
                 for (uint s = 0u; s < total_s; ++s) {
                     uint eid = b3u[s];
-                    int idx = sm_eid[eid];
+                    int idx = eid_slot[eid];
                     if (idx < 0) {
                         uint u = uniq++;
-                        sm_eid[eid] = int(u);
+                        eid_slot[eid] = short(u);
                         uint ub = 1u + u * stride;
                         b5u[ub + 0u] = eid;
                         b5u[ub + 1u] = 1u;
@@ -791,17 +806,18 @@ kernel void main0(
     }
 
     if (op == Q4_OP_ROUTER_DEDUP) {
-        sm_eid[t] = -1;
+        sm_eid[t] = -1; // two `short` slots per word: 512 experts
+        threadgroup short* eid_slot = reinterpret_cast<threadgroup short*>(sm_eid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (t == 0u) {
             uint uniq = 0u;
             uint stride = 2u + BATCH_M;
             for (uint s = 0u; s < pc.a0; ++s) {
                 uint eid = b0u[s];
-                int idx = sm_eid[eid];
+                int idx = eid_slot[eid];
                 if (idx < 0) {
                     uint u = uniq++;
-                    sm_eid[eid] = int(u);
+                    eid_slot[eid] = short(u);
                     uint ub = 1u + u * stride;
                     b1u[ub + 0u] = eid;
                     b1u[ub + 1u] = 1u;

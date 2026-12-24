@@ -440,3 +440,85 @@ fn qwen4_coopmat_dense_gemm_parity_and_speed() {
         }
     }
 }
+
+/// `qwen4_moe_mm` with `K = 640` (Qwen3.8-Flash-Next `ffn_down_exps`), i.e. a row that ends in a partial 256-element
+/// block, for every format whose blocks are smaller than 256.
+#[test]
+#[cfg(target_os = "macos")]
+fn qwen4_moe_mm_partial_256_block_all_small_block_formats() {
+    let gpu = Gpu::new().unwrap();
+    let (n_exp, n_tok, k_exp, k, m) = (4usize, 8usize, 2usize, 640usize, 128usize);
+    for (canon, fmt) in [
+        (Canonical::Q8, Q4_MOE_Q8),
+        (Canonical::Q4_0, Q4_MOE_Q4_0),
+        (Canonical::Q4_1, Q4_MOE_Q4_1),
+        (Canonical::Q5_0, Q4_MOE_Q5_0),
+        (Canonical::Q5_1, Q4_MOE_Q5_1),
+        (Canonical::Iq4Nl, Q4_MOE_IQ4NL),
+        (Canonical::Bf16, Q4_MOE_BF16),
+        (Canonical::F16, Q4_MOE_F16),
+        (Canonical::F32, Q4_MOE_F32),
+    ] {
+        let (be, bb) = (canon.block_elems() as usize, canon.block_bytes() as usize);
+        let rows = n_exp * m;
+        let mut raw = vec![0u8; rows * k / be * bb];
+        for (b, blk) in raw.chunks_exact_mut(bb).enumerate() {
+            let v = 0.01 + 0.002 * (b % 7) as f32;
+            match canon {
+                Canonical::F32 => blk.copy_from_slice(&v.to_le_bytes()),
+                Canonical::Bf16 => blk.copy_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes()),
+                Canonical::F16 => blk.copy_from_slice(&half::f16::from_f32(v).to_le_bytes()),
+                _ => {
+                    for (j, x) in blk.iter_mut().enumerate() { *x = (b * 37 + j * 13) as u8; }
+                    blk[..2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                    if matches!(canon, Canonical::Q4_1 | Canonical::Q5_1) {
+                        blk[2..4].copy_from_slice(&half::f16::from_f32(-0.05).to_le_bytes());
+                    }
+                }
+            }
+        }
+        let (mut codes, mut params) = (Vec::new(), Vec::new());
+        for blk in raw.chunks_exact(bb) {
+            for &(s, st, ln) in segments(canon) {
+                let seg = &blk[st as usize..(st + ln) as usize];
+                if s == STREAM_CODES { codes.extend_from_slice(seg) } else { params.extend_from_slice(seg) }
+            }
+        }
+        params.resize(params.len().max(4), 0);
+        let mut w = vec![0.0f32; rows * k];
+        dequant_row(canon, &raw, &mut w);
+
+        // One tile per expert, `n_tok * k_exp / n_exp` slots each; the input is already in sorted-slot order.
+        let n_slots = n_tok * k_exp;
+        let per_e = n_slots / n_exp;
+        let slots: Vec<u32> = (0..n_slots as u32).collect();
+        let mut tiles = vec![n_exp as u32];
+        for e in 0..n_exp { tiles.extend([e as u32, (e * per_e) as u32, per_e as u32]); }
+        let x: Vec<half::bf16> = (0..n_slots * k).map(|i| half::bf16::from_f32((i as f32 * 0.37).sin())).collect();
+        let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let rw = vec![0.5f32; n_slots];
+        let up = |b: &[u8]| { let g = gpu.alloc(b.len().next_multiple_of(4) as u64).unwrap(); gpu.write_buf(&g, b).unwrap(); g };
+        let (bc, bp, bx) = (up(&codes), up(&params), up(&xb));
+        let (bs, bt, br) = (up(bytemuck::cast_slice(&slots)), up(bytemuck::cast_slice(&tiles)), up(bytemuck::cast_slice(&rw)));
+        let bo = gpu.alloc((n_slots * m * 4) as u64).unwrap();
+        let p = pipe_q4_moe_mm(&gpu, 2, fmt, 32, false, &bc, &bp, &bx, &bs, &bt, &br, &bo).unwrap();
+        let pc = PcQ4MoeMm { m: m as u32, k: k as u32, k_exp: k_exp as u32 };
+        gpu.run_items(&[Item::Dispatch2(&p, bytemuck::bytes_of(&pc), 1, n_exp as u32, false)], 1).unwrap();
+        let mut got = vec![0.0f32; n_slots * m];
+        gpu.read_buf(&bo, bytemuck::cast_slice_mut(&mut got)).unwrap();
+        let mut worst = 0.0f32;
+        for s in 0..n_slots {
+            for r in 0..m {
+                let row = &w[((s / per_e) * m + r) * k..][..k];
+                let (mut acc, mut l1) = (0.0f32, 1e-6f32);
+                for (a, b) in row.iter().zip(&x[s * k..]) {
+                    acc += a * b.to_f32();
+                    l1 += (a * b.to_f32()).abs();
+                }
+                worst = worst.max((got[s * m + r] - acc * 0.5).abs() / (l1 * 0.5));
+            }
+        }
+        eprintln!("{canon:?}: max error relative to L1 {worst:.6}");
+        assert!(worst < 5e-3, "{canon:?}: {worst}");
+    }
+}
