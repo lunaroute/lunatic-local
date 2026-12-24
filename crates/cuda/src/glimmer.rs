@@ -157,6 +157,7 @@ const GLIMMER_MAX_BURST_M: usize = 64;
 const GLIMMER_HEAD_PARTS: usize = 64;
 const GLIMMER_MAX_SPLIT_K: usize = 96;
 const GLIMMER_PART_ROWS_CAP: usize = 6144; // >= 64 * 96 (6144) and covers m <= 512 tail Split-K!
+const GLIMMER_LONG_M1_POS_MIN: usize = 16_384;
 const GLIMMER_PF_RING_SLOTS: usize = 8;
 const GLIMMER_FRAME_SLOT_BYTES: usize = 1024;
 pub const GLIMMER_DEFAULT_TAPS: [usize; 5] = [2, 14, 26, 38, 50];
@@ -853,14 +854,18 @@ pub struct GlimmerCuda {
     gpu_kv_tokens: Vec<u32>,
     stashed_chat_glob: Option<StashedChatGlobKv>,
     graph_m1_argmax: Option<GraphExec>,
+    graph_m1_argmax_long: Option<GraphExec>,
     graph_m1_logits: Option<GraphExec>,
+    graph_m1_logits_long: Option<GraphExec>,
     graph_verify8: Option<GraphExec>,
     graph_verify16: Option<GraphExec>,
     graph_verify16_logits: Option<GraphExec>,
     graph_verify32: Option<GraphExec>,
     graph_verify64: Option<GraphExec>,
     m1_argmax_warmed: bool,
+    m1_argmax_long_warmed: bool,
     m1_logits_warmed: bool,
+    m1_logits_long_warmed: bool,
     verify8_warmed: bool,
     verify16_warmed: bool,
     verify16_logits_warmed: bool,
@@ -1304,14 +1309,18 @@ impl GlimmerCuda {
             gpu_kv_tokens: Vec::new(),
             stashed_chat_glob: None,
             graph_m1_argmax: None,
+            graph_m1_argmax_long: None,
             graph_m1_logits: None,
+            graph_m1_logits_long: None,
             graph_verify8: None,
             graph_verify16: None,
             graph_verify16_logits: None,
             graph_verify32: None,
             graph_verify64: None,
             m1_argmax_warmed: false,
+            m1_argmax_long_warmed: false,
             m1_logits_warmed: false,
+            m1_logits_long_warmed: false,
             verify8_warmed: false,
             verify16_warmed: false,
             verify16_logits_warmed: false,
@@ -1378,6 +1387,10 @@ impl GlimmerCuda {
 
     pub fn is_glob_kv_q8(&self) -> bool {
         self.glob_kv_q8
+    }
+
+    pub fn has_captured_long_m1_graph(&self) -> bool {
+        self.graph_m1_argmax_long.is_some() || self.graph_m1_logits_long.is_some()
     }
 
     pub fn prefix_slot_count(&self) -> usize {
@@ -1861,7 +1874,13 @@ impl GlimmerCuda {
         self.restore_prefix_inner(prompt, false)
     }
 
-    fn select_decode_split_k(&self, m: usize, is_swa: bool) -> usize {
+    fn use_long_m1_graph(&self, pos0: usize) -> bool {
+        self.kernels.sm == Sm::Sm121a
+            && pos0 >= GLIMMER_LONG_M1_POS_MIN
+            && !env_flag("LUNATIC_NO_LONG_M1_SK48")
+    }
+
+    fn select_decode_split_k(&self, m: usize, is_swa: bool, pos0: usize) -> usize {
         let local = self.local();
         let nh = local.nh(&self.cfg);
         let nkv = local.nkv(&self.cfg).max(1);
@@ -1873,31 +1892,33 @@ impl GlimmerCuda {
             && m * group > 128;
         if is_swa {
             if sm_count >= 48 { 8 } else { 4 }
-        } else if m == 1 {
-            if sm_count >= 128 {
+        } else if sm_count >= 128 {
+            if m == 1 {
                 ((sm_count as usize) / nkv).clamp(32, GLIMMER_MAX_SPLIT_K)
-            } else {
-                ((sm_count as usize) / nkv).clamp(16, GLIMMER_MAX_SPLIT_K)
-            }
-        } else if wide_q256 {
-            let wide_toks = (256 / group).max(1);
-            let gx = m.div_ceil(wide_toks).max(1);
-            if sm_count >= 128 {
+            } else if wide_q256 {
+                let wide_toks = (256 / group).max(1);
+                let gx = m.div_ceil(wide_toks).max(1);
                 ((sm_count as usize) / (gx * nkv)).clamp(16, GLIMMER_MAX_SPLIT_K)
             } else {
-                // Keep `split_k` invariant with `m == 1` (`48 / 2 = 24` on GB10 -> `1, 2, 3, 4` exact
-                // 48-SM integer waves across `m = 16, 32, 48, 64` and bit-exact `0.00000` parity!).
-                ((sm_count as usize) / nkv).clamp(16, GLIMMER_MAX_SPLIT_K)
+                32
             }
-        } else if sm_count >= 128 {
-            32
+        } else if m == 1 && self.use_long_m1_graph(pos0) {
+            // `gl_attn_gqa16_tc_part` co-resides at `2 CTAs/SM` on GB10 (`sm_121a`), so `2 * 48 = 96`
+            // CTAs fill `2` full waves across all 48 SMs when Global KV depth >= 16K (`>= 11` tiles/CTA).
+            48
         } else {
-            8
+            // Keep `split_k` invariant across `M = 1` (`pos0 < 16K`), `M = 2..8`, and `wide_q256` `M = 9..64`
+            // (`48 / 2 = 24` on GB10 -> `1, 2, 3, 4` exact 48-SM waves and bit-exact `--gpu-parity`).
+            ((sm_count as usize) / nkv).clamp(16, GLIMMER_MAX_SPLIT_K)
         }
     }
 
     fn launch_trunk_body(&self, m: usize, head: GlimmerHeadMode) -> Result<()> {
         self.launch_trunk_body_ex(m, head, self.dflash2.is_some(), 0, 0, 0)
+    }
+
+    fn launch_m1_body_at(&self, pos: usize, head: GlimmerHeadMode) -> Result<()> {
+        self.launch_trunk_body_ex(1, head, self.dflash2.is_some(), 0, 0, pos)
     }
 
     fn launch_trunk_body_ex(
@@ -2058,7 +2079,7 @@ impl GlimmerCuda {
             };
             let use_split_k_path = m <= GLIMMER_MAX_VERIFY_M || tail_global_split_k > 1;
             let split_k = if m <= GLIMMER_MAX_VERIFY_M {
-                self.select_decode_split_k(m, lw.is_swa)
+                self.select_decode_split_k(m, lw.is_swa, known_pos0)
             } else {
                 tail_global_split_k
             };
@@ -2635,6 +2656,85 @@ impl GlimmerCuda {
         }
     }
 
+    fn launch_m1_trunk(&mut self, pos: usize, want_logits: bool) -> Result<()> {
+        let head = if want_logits {
+            GlimmerHeadMode::LastLogits
+        } else {
+            GlimmerHeadMode::LastArgmax
+        };
+        let long = self.use_long_m1_graph(pos);
+        if env_flag("INK_NO_GRAPH") {
+            return self.launch_m1_body_at(pos, head);
+        }
+        match (want_logits, long) {
+            (true, false) => {
+                if let Some(exec) = &self.graph_m1_logits {
+                    exec.launch(&self.stream)?;
+                } else if !self.m1_logits_warmed {
+                    self.launch_m1_body_at(pos, head)?;
+                    self.m1_logits_warmed = true;
+                } else {
+                    self.graph_m1_logits =
+                        try_capture_graph(&self.stream, || self.launch_m1_body_at(pos, head))?;
+                    if let Some(exec) = &self.graph_m1_logits {
+                        exec.launch(&self.stream)?;
+                    } else {
+                        self.launch_m1_body_at(pos, head)?;
+                    }
+                }
+            }
+            (true, true) => {
+                if let Some(exec) = &self.graph_m1_logits_long {
+                    exec.launch(&self.stream)?;
+                } else if !self.m1_logits_long_warmed {
+                    self.launch_m1_body_at(pos, head)?;
+                    self.m1_logits_long_warmed = true;
+                } else {
+                    self.graph_m1_logits_long =
+                        try_capture_graph(&self.stream, || self.launch_m1_body_at(pos, head))?;
+                    if let Some(exec) = &self.graph_m1_logits_long {
+                        exec.launch(&self.stream)?;
+                    } else {
+                        self.launch_m1_body_at(pos, head)?;
+                    }
+                }
+            }
+            (false, false) => {
+                if let Some(exec) = &self.graph_m1_argmax {
+                    exec.launch(&self.stream)?;
+                } else if !self.m1_argmax_warmed {
+                    self.launch_m1_body_at(pos, head)?;
+                    self.m1_argmax_warmed = true;
+                } else {
+                    self.graph_m1_argmax =
+                        try_capture_graph(&self.stream, || self.launch_m1_body_at(pos, head))?;
+                    if let Some(exec) = &self.graph_m1_argmax {
+                        exec.launch(&self.stream)?;
+                    } else {
+                        self.launch_m1_body_at(pos, head)?;
+                    }
+                }
+            }
+            (false, true) => {
+                if let Some(exec) = &self.graph_m1_argmax_long {
+                    exec.launch(&self.stream)?;
+                } else if !self.m1_argmax_long_warmed {
+                    self.launch_m1_body_at(pos, head)?;
+                    self.m1_argmax_long_warmed = true;
+                } else {
+                    self.graph_m1_argmax_long =
+                        try_capture_graph(&self.stream, || self.launch_m1_body_at(pos, head))?;
+                    if let Some(exec) = &self.graph_m1_argmax_long {
+                        exec.launch(&self.stream)?;
+                    } else {
+                        self.launch_m1_body_at(pos, head)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn advance_m1(&mut self, tok: u32, pos: usize, want_logits: bool) -> Result<u32> {
         ensure!(pos < self.ctx_cap, "GlimmerCuda context overflow: pos={pos} >= ctx_cap={}", self.ctx_cap);
         if let Some(r1) = &self.rank1 {
@@ -2646,39 +2746,7 @@ impl GlimmerCuda {
         self.scratch.d_tokens.write_async(0, &t_i32.to_le_bytes(), &self.stream)?;
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
 
-        let head = if want_logits { GlimmerHeadMode::LastLogits } else { GlimmerHeadMode::LastArgmax };
-        let use_graph = !env_flag("INK_NO_GRAPH");
-        if use_graph {
-            if want_logits {
-                if let Some(exec) = &self.graph_m1_logits {
-                    exec.launch(&self.stream)?;
-                } else if !self.m1_logits_warmed {
-                    self.launch_trunk_body(1, head)?;
-                    self.m1_logits_warmed = true;
-                } else {
-                    self.graph_m1_logits = try_capture_graph(&self.stream, || self.launch_trunk_body(1, head))?;
-                    if let Some(exec) = &self.graph_m1_logits {
-                        exec.launch(&self.stream)?;
-                    } else {
-                        self.launch_trunk_body(1, head)?;
-                    }
-                }
-            } else if let Some(exec) = &self.graph_m1_argmax {
-                exec.launch(&self.stream)?;
-            } else if !self.m1_argmax_warmed {
-                self.launch_trunk_body(1, head)?;
-                self.m1_argmax_warmed = true;
-            } else {
-                self.graph_m1_argmax = try_capture_graph(&self.stream, || self.launch_trunk_body(1, head))?;
-                if let Some(exec) = &self.graph_m1_argmax {
-                    exec.launch(&self.stream)?;
-                } else {
-                    self.launch_trunk_body(1, head)?;
-                }
-            }
-        } else {
-            self.launch_trunk_body(1, head)?;
-        }
+        self.launch_m1_trunk(pos, want_logits)?;
 
         if self.tok_hist.len() > pos {
             self.tok_hist.truncate(pos);
@@ -2792,25 +2860,7 @@ impl GlimmerCuda {
         self.scratch.d_tokens.write_async(0, &t_i32.to_le_bytes(), &self.stream)?;
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
 
-        let head = GlimmerHeadMode::LastLogits;
-        let use_graph = !env_flag("INK_NO_GRAPH");
-        if use_graph {
-            if let Some(exec) = &self.graph_m1_logits {
-                exec.launch(&self.stream)?;
-            } else if !self.m1_logits_warmed {
-                self.launch_trunk_body(1, head)?;
-                self.m1_logits_warmed = true;
-            } else {
-                self.graph_m1_logits = try_capture_graph(&self.stream, || self.launch_trunk_body(1, head))?;
-                if let Some(exec) = &self.graph_m1_logits {
-                    exec.launch(&self.stream)?;
-                } else {
-                    self.launch_trunk_body(1, head)?;
-                }
-            }
-        } else {
-            self.launch_trunk_body(1, head)?;
-        }
+        self.launch_m1_trunk(pos, true)?;
 
         self.enqueue_sample_logits_rows_gpu(1, cfg, base_seed, out_idx)?;
 
@@ -2851,7 +2901,7 @@ impl GlimmerCuda {
                 }
             }
         } else {
-            self.launch_trunk_body(m, GlimmerHeadMode::AllLogitsScaled)?;
+            self.launch_trunk_body_ex(m, GlimmerHeadMode::AllLogitsScaled, self.dflash2.is_some(), 0, 0, pos0)?;
         }
         Ok(())
     }
@@ -2874,10 +2924,10 @@ impl GlimmerCuda {
             "enqueue_verify_tree_preloaded expects 16, 32, 48, or 64, got {tree_m}"
         );
         self.note_glob_kv_dirtied(pos0, tree_m);
-        self.launch_or_capture_verify_argmax(tree_m)
+        self.launch_or_capture_verify_argmax(tree_m, pos0)
     }
 
-    fn launch_or_capture_verify_argmax(&mut self, m: usize) -> Result<()> {
+    fn launch_or_capture_verify_argmax(&mut self, m: usize, pos0: usize) -> Result<()> {
         let use_graph = !env_flag("INK_NO_GRAPH") && matches!(m, 8 | 16 | 32 | 64);
         if use_graph && m == 64 {
             if let Some(exec) = &self.graph_verify64 {
@@ -2944,7 +2994,7 @@ impl GlimmerCuda {
                 }
             }
         } else {
-            self.launch_trunk_body(m, GlimmerHeadMode::VerifyArgmaxAll)?;
+            self.launch_trunk_body_ex(m, GlimmerHeadMode::VerifyArgmaxAll, self.dflash2.is_some(), 0, 0, pos0)?;
         }
         Ok(())
     }
@@ -2992,7 +3042,7 @@ impl GlimmerCuda {
             let frame = [pos0 as u32, m as u32, 0u32, 0u32];
             self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
         }
-        self.launch_or_capture_verify_argmax(m)
+        self.launch_or_capture_verify_argmax(m, pos0)
     }
 
     pub fn verify_batch_greedy(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
@@ -3478,7 +3528,7 @@ impl GlimmerCuda {
         self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&t_i32[..m]), &self.stream)?;
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
 
-        self.launch_trunk_body(m, GlimmerHeadMode::VerifyLogitsAll)?;
+        self.launch_trunk_body_ex(m, GlimmerHeadMode::VerifyLogitsAll, self.dflash2.is_some(), 0, 0, pos0)?;
         self.note_glob_kv_dirtied(pos0, m);
         self.read_logits_rows(m)
     }

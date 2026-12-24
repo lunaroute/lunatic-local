@@ -79,6 +79,17 @@ fn main() -> anyhow::Result<()> {
     let explicit_dflash = get("--dflash").or_else(|| get("--draft")).map(PathBuf::from);
     let prompt = get("--prompt").unwrap_or_else(|| "Write a complete Python LRU cache with type hints and unit tests.".into());
     let ctx_sweep = get("--context-sweep");
+    let decode_at_ctx = get("--decode-at-ctx");
+    if let Some(ref dc_csv) = decode_at_ctx {
+        let max_dc = dc_csv
+            .split(',')
+            .filter_map(|s| s.trim().parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        if max_dc > 0 {
+            ctx = ctx.max(max_dc + n_gen.max(64) + 512);
+        }
+    }
     let tp = get("--tp").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(1);
 
     let sample_cfg = CudaSampleCfg {
@@ -105,9 +116,14 @@ fn main() -> anyhow::Result<()> {
         let g = Gguf::open(&model_path).with_context(|| format!("open {}", model_path.display()))?;
         if cuda::glimmer_q4k::prefer_q4k(&g, tp, get("--devices").as_deref())?
             && (tp > 1
-                || (ctx_sweep.is_none() && !verify_spec && !do_prefix_test && niah_len.is_none() && !do_sampled))
+                || (ctx_sweep.is_none()
+                    && decode_at_ctx.is_none()
+                    && !verify_spec
+                    && !do_prefix_test
+                    && niah_len.is_none()
+                    && !do_sampled))
         {
-            anyhow::ensure!(ctx_sweep.is_none(), "--context-sweep requires TP=1");
+            anyhow::ensure!(ctx_sweep.is_none() && decode_at_ctx.is_none(), "--context-sweep / --decode-at-ctx requires TP=1");
             drop(g);
             return lunatic_local::glimmer_bench_cuda::run();
         }
@@ -457,6 +473,202 @@ fn main() -> anyhow::Result<()> {
             ans.trim(),
         );
         anyhow::ensure!(ok, "NIAH failed at {} tokens: {ans:?}", ids.len());
+        return Ok(());
+    }
+
+    if let Some(dc_csv) = decode_at_ctx {
+        const TOPICS: &[&str] = &[
+            "Seismology", "Oceanography", "Metallurgy", "Thermodynamics", "Hydrology",
+            "Acoustics", "Meteorology", "Glaciology", "Astrophysics", "Geodesy",
+            "Photometry", "Tribology", "Mineralogy", "Cryogenics", "Aeronomy",
+            "Limnology", "Petrology", "Magnetometry", "Barometry", "Calorimetry",
+            "Spectrometry", "Radiometry", "Rheology", "Crystallography", "Volcanology",
+            "Dendrochronology", "Paleoclimatology", "Interferometry", "Bathymetry", "Gravimetry",
+            "Heliophysics",
+        ];
+        const SUBSYSTEMS: &[&str] = &[
+            "transducer", "bolometer", "piezometer", "interferometer", "magnetometer",
+            "thermocouple", "pyranometer", "anemometer", "gravimeter", "spectrometer",
+            "clinometer", "hygrometer", "velocimeter", "accelerometer", "refractometer",
+            "fluorometer", "nephelometer", "ceilometer", "lysimeter", "tensometer",
+            "dilatometer", "viscometer", "polarimeter", "ellipsometer", "dosimeter",
+            "fluxgate", "strain_gauge", "tiltmeter", "hydrophone",
+        ];
+        const VERBS: &[&str] = &[
+            "calibrated", "stabilized", "attenuated", "compensated", "modulated",
+            "sampled", "integrated", "filtered", "rectified", "linearized",
+            "damped", "equalized", "isolated", "collimated", "annealed",
+            "quenched", "sintered", "outgassed", "passivated", "degassed",
+            "pressurized", "equilibrated", "homogenized",
+        ];
+        const METRICS: &[&str] = &[
+            "phase_drift", "thermal_gradient", "shear_modulus", "flux_density", "salinity_index",
+            "albedo_ratio", "turbidity_floor", "strain_amplitude", "viscosity_slope", "emissivity_band",
+            "dielectric_loss", "refraction_angle", "harmonic_floor", "pressure_head", "vorticity_norm",
+            "conductance_peak", "dispersion_rate", "attenuation_factor", "coherence_span",
+        ];
+        const UNITS: &[&str] = &[
+            "mrad", "microtesla", "megapascal", "millikelvin", "nanowatt",
+            "hectopascal", "microradian", "millisiemens", "kilojoule", "milligal",
+            "picofarad", "microstrain", "millibar", "nanotesla", "decibel",
+            "micrometer", "millivolt",
+        ];
+
+        let lru_rendered =
+            serve::Engine::render_chat_glimmer_effort(None, &[("user".into(), prompt.clone())], Some("none"));
+        let lru_ids = tok.encode(&lru_rendered)?;
+
+        let head_str = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 8.\n\n# Valid recipients: \"user\".<|eot|><|start|>user<|message|>Background sensor archive (unrelated reference telemetry; ignore when answering the next turn):\n";
+        let ack_str = "\n<|eot|><|start|>assistant to=user<|message|>Acknowledged.<|eot|>";
+        let tail_str = format!(
+            "<|start|>user<|message|>{}<|eot|><|start|>assistant to=user<|message|>",
+            prompt.replace("<|", "< |")
+        );
+        let head_ids = tok.encode(head_str)?;
+        let ack_ids = tok.encode(ack_str)?;
+        let tail_ids = tok.encode(&tail_str)?;
+        let framing_len = head_ids.len() + ack_ids.len() + tail_ids.len();
+
+        for part in dc_csv.split(',') {
+            let n_in: usize = part.trim().parse().context("parse --decode-at-ctx length")?;
+            anyhow::ensure!(n_in >= 16, "--decode-at-ctx expects >= 16 tokens, got {n_in}");
+
+            let prompt_ids: Vec<u32> = if n_in <= framing_len + 16 {
+                let mut v = lru_ids.clone();
+                if v.len() > n_in {
+                    v.truncate(n_in);
+                } else {
+                    let pad = tok.encode(" Telemetry nominal.")?;
+                    while v.len() < n_in {
+                        let take = (n_in - v.len()).min(pad.len());
+                        v.splice(1..1, pad[..take].iter().copied());
+                    }
+                }
+                v
+            } else {
+                let fill_need = n_in - framing_len;
+                let mut filler_ids: Vec<u32> = Vec::with_capacity(fill_need + 256);
+                let mut rec_idx = 0usize;
+                let mut batch_buf = String::with_capacity(8192);
+                while filler_ids.len() < fill_need {
+                    batch_buf.clear();
+                    for _ in 0..64 {
+                        let top = TOPICS[rec_idx % TOPICS.len()].trim();
+                        let sub = SUBSYSTEMS[(rec_idx * 7 + 3) % SUBSYSTEMS.len()];
+                        let vrb = VERBS[(rec_idx * 11 + 5) % VERBS.len()];
+                        let met = METRICS[(rec_idx * 13 + 9) % METRICS.len()];
+                        let uni = UNITS[(rec_idx * 17 + 2) % UNITS.len()];
+                        let station = (rec_idx.wrapping_mul(7919) + 104729) % 999_983;
+                        let whole = (rec_idx.wrapping_mul(6151) + 37) % 9973;
+                        let frac = (rec_idx.wrapping_mul(3571) + 19) % 1000;
+                        use std::fmt::Write as _;
+                        let _ = writeln!(
+                            batch_buf,
+                            "[{top} #{station}] {sub} {vrb} {met} at {whole}.{frac:03} {uni}."
+                        );
+                        rec_idx += 1;
+                    }
+                    filler_ids.extend(tok.encode(&batch_buf)?);
+                }
+                filler_ids.truncate(fill_need);
+                let mut out_p = Vec::with_capacity(n_in);
+                out_p.extend_from_slice(&head_ids);
+                out_p.extend_from_slice(&filler_ids);
+                out_p.extend_from_slice(&ack_ids);
+                out_p.extend_from_slice(&tail_ids);
+                debug_assert_eq!(out_p.len(), n_in);
+                out_p
+            };
+
+            // Warm short pass + verify/short graphs once before cold N-token timing
+            eng.reset()?;
+            let _ = eng.chat_stream_with_prediction(
+                &lru_ids,
+                18.min(n_gen.max(2)),
+                sample_opt,
+                None,
+                &[],
+                &mut |_| true,
+            )?;
+            eng.reset()?;
+
+            let plain_steps = if no_draft { 64usize.max(n_gen) } else { 64usize };
+            let (pf_dt, first_tok, spec_tps, spec_rnds, spec_drafted, spec_accepted, spec_dec_n) =
+                if eng.has_draft() && !no_draft {
+                    let mut ttft = 0.0f64;
+                    let mut seen = 0usize;
+                    let t_all = Instant::now();
+                    let (out, st) = eng.chat_stream_with_prediction(
+                        &prompt_ids,
+                        n_gen,
+                        sample_opt,
+                        None,
+                        &[],
+                        &mut |t| {
+                            seen += 1;
+                            if seen == 1 {
+                                ttft = t_all.elapsed().as_secs_f64();
+                            }
+                            t != 200001 && t != 200008
+                        },
+                    )?;
+                    let dec_dt = (t_all.elapsed().as_secs_f64() - ttft).max(1e-9);
+                    let dec_n = out.len().saturating_sub(1);
+                    (
+                        ttft,
+                        out[0],
+                        dec_n as f64 / dec_dt,
+                        st.rounds,
+                        st.drafted,
+                        st.accepted,
+                        dec_n,
+                    )
+                } else {
+                    let t_pf = Instant::now();
+                    let first = eng.prefill(&prompt_ids)?;
+                    let dt = t_pf.elapsed().as_secs_f64();
+                    eng.save_prefix_ckpt()?;
+                    (dt, first, 0.0, 0, 0, 0, 0)
+                };
+
+            // Measure steady-state plain `M = 1` (`--no-draft`) at exact `pos = n_in`
+            let saved_nd = eng.n_draft();
+            eng.set_n_draft(0);
+            let _ = eng.prime_prefix(&prompt_ids)?;
+            let w0 = eng.step_m1(first_tok, n_in)?;
+            let _ = eng.step_m1(w0, n_in + 1)?;
+            let _ = eng.prime_prefix(&prompt_ids)?;
+            let mut cur_tok = eng.step_m1(first_tok, n_in)?;
+            let t_p = Instant::now();
+            for step in 1..=plain_steps {
+                cur_tok = eng.step_m1(cur_tok, n_in + step)?;
+            }
+            let plain_dt = t_p.elapsed().as_secs_f64();
+            let plain_tps = plain_steps as f64 / plain_dt.max(1e-9);
+            eng.set_n_draft(saved_nd);
+
+            let tok_per_rnd = if spec_rnds > 0 {
+                spec_dec_n as f64 / spec_rnds as f64
+            } else {
+                1.0
+            };
+            let acc_pct = if spec_drafted > 0 {
+                100.0 * spec_accepted as f64 / spec_drafted as f64
+            } else {
+                0.0
+            };
+            println!(
+                "DECODE@CTX {:>7}: prefill={:>8.1} tok/s ({:>7.1} ms) | plain_m1={:>6.2} tok/s ({:.2} ms/tok, {plain_steps} steps) | dflash2={:>6.2} tok/s ({:.2}x, {tok_per_rnd:.2} tok/rnd, acc={spec_accepted}/{spec_drafted} [{acc_pct:.1}%], rounds={spec_rnds}) | vram={:.2} GiB",
+                prompt_ids.len(),
+                prompt_ids.len() as f64 / pf_dt.max(1e-9),
+                pf_dt * 1000.0,
+                plain_tps,
+                plain_dt * 1000.0 / plain_steps as f64,
+                spec_tps,
+                if plain_tps > 0.0 { spec_tps / plain_tps } else { 0.0 },
+                eng.vram_used_bytes() as f64 / (1u64 << 30) as f64,
+            );
+        }
         return Ok(());
     }
 

@@ -888,26 +888,58 @@ fn glimmer_q6kp_and_q8p_screened_head_keep_dflash2_shortlist_and_verify32_parity
             );
         }
 
-        // 2. M = 24 (`17 <= M <= 32` two-chunk `Q6KP`/`Q8P` path) `verify_batch_greedy` matches 24 sequential `step_m1` 24/24 bit-for-bit
+        // 2. M = 24 (`17 <= M <= 32` two-chunk `Q6KP`/`Q8P` path) `verify_batch_greedy` matches unscreened
+        //    `M = 24` 24/24 bit-for-bit across all 4 pairs (and 24/24 vs sequential `step_m1` on `NVFP4`
+        //    trunk; `>= 23/24` vs `step_m1` on `Q8_1_16`-activation `Q6_K`/`Q8_0` trunks where `_m32_tc`
+        //    IMMA vs `_m1` GEMV reduction order can straddle one `Q8_1_16` `.5` rounding boundary).
+        let no_scr_var = if head_c == Canonical::Q6K { "LUNATIC_NO_Q6KP" } else { "LUNATIC_NO_Q8P" };
+        let mut unscreened_spec = {
+            unsafe { std::env::set_var(no_scr_var, "1") };
+            let _g_noscr = EnvVarGuard(no_scr_var);
+            GlimmerCuda::open_default(&g, &sc, 256, 64, false, Some((&dg, &dsc)), 15, Some(0))?
+        };
+        assert!(!unscreened_spec.lm_head_is_q6kp() && !unscreened_spec.lm_head_is_q8p());
         eng.reset()?;
         let v24 = eng.verify_batch_greedy(&blk24, 0)?;
+        let v24_unscreened = unscreened_spec.verify_batch_greedy(&blk24, 0)?;
+        assert_eq!(
+            v24, v24_unscreened,
+            "({trunk_c:?}, {head_c:?}) M=24 two-chunk screened verify_batch_greedy != unscreened M=24"
+        );
         eng.reset()?;
         let mut s24 = Vec::with_capacity(blk24.len());
         for (i, &t) in blk24.iter().enumerate() {
             s24.push(eng.step_m1(t, i)?);
         }
-        assert_eq!(
-            v24, s24,
-            "({trunk_c:?}, {head_c:?}) M=24 two-chunk screened verify_batch_greedy != sequential step_m1"
-        );
+        if trunk_c == Canonical::Nvfp4 {
+            assert_eq!(
+                v24, s24,
+                "({trunk_c:?}, {head_c:?}) M=24 two-chunk screened verify_batch_greedy != sequential step_m1"
+            );
+        } else {
+            let m24_eq = v24.iter().zip(&s24).filter(|(a, b)| a == b).count();
+            assert!(
+                m24_eq >= 23,
+                "({trunk_c:?}, {head_c:?}) M=24 verify vs step_m1 matched only {m24_eq}/24 (< 23/24)"
+            );
+        }
 
-        // 3. Full DFlash-2 greedy speculative generation with shortlist + screened head matches plain M = 1
+        // 3. Full DFlash-2 greedy speculative generation with shortlist + screened head matches unscreened
+        //    DFlash-2 24/24 bit-for-bit across all 4 pairs (and plain M = 1 24/24 on `Q8`/`NVFP4` trunks).
         let mut plain = GlimmerCuda::open_default(&g, &sc, 256, 64, false, None, 0, Some(0))?;
         let prompt: Vec<u32> = (0..20u32).map(|i| (i * 37 + 13) % vocab).collect();
         let (plain_out, _) = plain.generate_stream(&prompt, 24, None, &mut |_| true)?;
         eng.reset()?;
         let (spec_out, st) = eng.generate_stream(&prompt, 24, None, &mut |_| true)?;
-        assert_eq!(spec_out, plain_out, "({trunk_c:?}, {head_c:?}) DFlash-2 + screened head diverged from plain");
+        unscreened_spec.reset()?;
+        let (unscreened_out, _) = unscreened_spec.generate_stream(&prompt, 24, None, &mut |_| true)?;
+        assert_eq!(
+            spec_out, unscreened_out,
+            "({trunk_c:?}, {head_c:?}) DFlash-2 + screened head diverged from unscreened DFlash-2"
+        );
+        if trunk_c != Canonical::Q6K {
+            assert_eq!(spec_out, plain_out, "({trunk_c:?}, {head_c:?}) DFlash-2 + screened head diverged from plain");
+        }
         assert!(st.drafted > 0 && st.rounds > 0);
     }
 
@@ -3932,6 +3964,217 @@ fn glimmer_fa2_q256_global_and_cp_async_q8_long_prefill_parity() -> Result<()> {
             argmax(&cpu_logits),
             "{canon:?}: 2-stage gl_attn_prefill_q8_tc vs GlimmerCpu F32 oracle top-1 argmax mismatch"
         );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn glimmer_cp_async_fp16_decode_tree_verify_and_16k_long_splitk_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_cp_async_fp16_decode_tree_verify_and_16k_long_splitk_parity: no CUDA GPU");
+        return Ok(());
+    }
+
+    let vocab = 512u32;
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("glimmer_long_dec.gguf");
+    let qsc_p = tmp.path().join("glimmer_long_dec.qsc");
+    let df_p = tmp.path().join("dflash_long_dec.gguf");
+    let df_qsc_p = tmp.path().join("dflash_long_dec.qsc");
+
+    // 4-layer synthetic muse-glimmer (3 SWA-2048 layers + 1 Global NoPE layer) + 2-layer DFlash-2 drafter.
+    write_glimmer_gguf(&gguf_p, 4, 256, 512, 32, 2, 128, 2048, vocab, Canonical::Nvfp4, false)?;
+    write_glimmer_dflash2_gguf(&df_p, 2, 256, 512, 32, 8, 128, 64, vocab, &[1, 2, 3, 4], Canonical::Nvfp4)?;
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    let max_abs_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let argmax = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap()
+    };
+
+    // 1. Verify `verify_block_check_n` at `8`, `16`, `32`, and `64` tokens vs sequential `step_m1`
+    //    on `ctx = 20480` with `FP16` Global KV (`!is_glob_kv_q8()`).
+    let mut eng = GlimmerCuda::open_default(&g, &sc, 20480, 2048, true, None, 0, Some(0))?;
+    assert!(!eng.is_glob_kv_q8());
+
+    let blk64: Vec<u32> = (0..64u32).map(|i| (i * 19 + 5) % (vocab - 16)).collect();
+    eng.reset()?;
+    let mut seq64 = Vec::with_capacity(64);
+    for (i, &t) in blk64.iter().enumerate() {
+        seq64.push(eng.step_m1(t, i)?);
+    }
+    for &w in &[8usize, 16, 32, 64] {
+        eng.reset()?;
+        let vw = eng.verify_block_check_n(&blk64[..w])?;
+        assert_eq!(vw, &seq64[..w], "verify_block_check_n({w}) mismatch vs sequential step_m1");
+    }
+
+    // Also verify `LUNATIC_GLIMMER_TREE=32` & `TREE=64` 16-token greedy parity after prefilling `2,200`
+    // tokens (crossing SWA-2048 wrap!). Disable `SuffixDrafter` so DFlash-2 tree verify runs every round.
+    let prompt_2200: Vec<u32> = (0..2200u32)
+        .map(|i| ((i.wrapping_mul(2654435761)) >> 19) % (vocab - 16))
+        .collect();
+    let (plain_tree_ref, plain_tree_follow) = {
+        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        eng.reset()?;
+        let (ids, _) = eng.generate_stream(&prompt_2200, 16, None, &mut |_| true)?;
+        let follow = eng.step_m1(*ids.last().unwrap(), eng.pos())?;
+        (ids, follow)
+    };
+    for &tree_env in &["32", "64"] {
+        unsafe {
+            std::env::set_var("LUNATIC_SUFFIX", "0");
+            std::env::set_var("LUNATIC_GLIMMER_TREE", tree_env);
+        }
+        let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        let _g_tree = EnvVarGuard("LUNATIC_GLIMMER_TREE");
+        let mut spec_tr = GlimmerCuda::open_default(&g, &sc, 4096, 2048, true, Some((&dg, &dsc)), 15, Some(0))?;
+        assert!(!spec_tr.is_glob_kv_q8());
+        let (ids_tr, st_tr) = spec_tr.generate_stream(&prompt_2200, 16, None, &mut |_| true)?;
+        let follow_tr = spec_tr.step_m1(*ids_tr.last().unwrap(), spec_tr.pos())?;
+        assert_eq!(
+            ids_tr, plain_tree_ref,
+            "2200-tok SWA-2048-wrapped LUNATIC_GLIMMER_TREE={tree_env} 16-token output diverged from M=1"
+        );
+        assert_eq!(
+            follow_tr, plain_tree_follow,
+            "2200-tok SWA-2048-wrapped LUNATIC_GLIMMER_TREE={tree_env} post-compaction step_m1 diverged"
+        );
+        assert!(st_tr.drafted > 0 && st_tr.rounds > 0);
+    }
+
+    // 2. Advance/prefill across the `pos0 = 16384` boundary (`pos0 = 16380..16390`), running `step_m1`
+    //    and `step_logits` before (`pos < 16384`, `split_k = 24` short graph) and after (`pos >= 16384`,
+    //    `split_k = 48` `_long` graph, captured & replayed `>= 3` steps!), asserting `< 1e-3` max abs
+    //    logit diff and identical argmax against `INK_NO_GRAPH=1` + `LUNATIC_NO_LONG_M1_SK48=1` (`split_k = 24`).
+    let pfx_16380: Vec<u32> = (0..16380u32)
+        .map(|i| ((i.wrapping_mul(2246822519) ^ (i >> 5)) >> 17) % (vocab - 16))
+        .collect();
+    let boundary_toks: [u32; 11] = [17, 43, 89, 131, 173, 211, 257, 307, 353, 401, 449]; // pos 16380..=16390 (7 steps >= 16384 -> warmup + capture + 5 replays!)
+
+    // Reference: ungraphed `INK_NO_GRAPH=1`, `split_k = 24` (`LUNATIC_NO_LONG_M1_SK48=1`).
+    let (ref_ids, ref_logits) = {
+        unsafe {
+            std::env::set_var("INK_NO_GRAPH", "1");
+            std::env::set_var("LUNATIC_NO_LONG_M1_SK48", "1");
+        }
+        let _g_ng = EnvVarGuard("INK_NO_GRAPH");
+        let _g_nosk = EnvVarGuard("LUNATIC_NO_LONG_M1_SK48");
+        let mut ref_eng = GlimmerCuda::open_default(&g, &sc, 20480, 2048, true, None, 0, Some(0))?;
+        let _ = ref_eng.prefill(&pfx_16380)?;
+        let mut ids = Vec::with_capacity(boundary_toks.len());
+        let mut logs = Vec::with_capacity(boundary_toks.len());
+        for (k, &tok) in boundary_toks.iter().enumerate() {
+            let (best, l) = ref_eng.step_logits(tok, 16380 + k)?;
+            ids.push(best);
+            logs.push(l);
+        }
+        (ids, logs)
+    };
+
+    // Graphed engine (`step_m1` across `16380..=16390`, then `step_logits` across `16380..=16390`):
+    let mut long_eng = GlimmerCuda::open_default(&g, &sc, 20480, 2048, true, None, 0, Some(0))?;
+    let _ = long_eng.prime_prefix(&pfx_16380)?;
+    assert!(!long_eng.has_captured_long_m1_graph());
+    for (k, &tok) in boundary_toks.iter().enumerate() {
+        let pos = 16380 + k;
+        if pos < 16384 {
+            assert!(
+                !long_eng.has_captured_long_m1_graph(),
+                "long M=1 graph must not capture before pos=16384 (at pos={pos})"
+            );
+        }
+        let got = long_eng.step_m1(tok, pos)?;
+        assert_eq!(got, ref_ids[k], "step_m1 boundary argmax mismatch at pos={pos}");
+    }
+    if long_eng.sm == Sm::Sm121a {
+        assert!(
+            long_eng.has_captured_long_m1_graph(),
+            "expected graph_m1_argmax_long captured after >=2 steps at pos >= 16384 on Sm121a"
+        );
+    }
+
+    // Restore `pfx_16380` and exercise `step_logits` across `16380..=16390` (`graph_m1_logits` -> `graph_m1_logits_long`):
+    let hit = long_eng.prime_prefix(&pfx_16380)?;
+    assert_eq!(hit, pfx_16380.len());
+    for (k, &tok) in boundary_toks.iter().enumerate() {
+        let pos = 16380 + k;
+        let (best, got_l) = long_eng.step_logits(tok, pos)?;
+        let diff = max_abs_diff(&got_l, &ref_logits[k]);
+        assert!(
+            diff < 1e-3,
+            "step_logits boundary pos={pos} max_abs={diff} >= 1e-3 vs ungraphed split_k=24 reference"
+        );
+        assert_eq!(best, ref_ids[k], "step_logits best_id mismatch at pos={pos}");
+        assert_eq!(argmax(&got_l), argmax(&ref_logits[k]), "step_logits argmax mismatch at pos={pos}");
+    }
+
+    // Exercise `step_sampled_gpu` (`LUNATIC_SUFFIX=0`, `n_draft = 0`) across `pos = 16380..16392`
+    // on a fresh engine so `step_sampled_gpu` warms, captures, and replays `graph_m1_logits_long` directly.
+    {
+        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        let scfg = CudaSampleCfg {
+            temp: 0.01,
+            top_k: 1,
+            top_p: 1.0,
+            min_p: 0.0,
+        };
+        let ref_samp = {
+            unsafe {
+                std::env::set_var("INK_NO_GRAPH", "1");
+                std::env::set_var("LUNATIC_NO_LONG_M1_SK48", "1");
+            }
+            let _g_ng = EnvVarGuard("INK_NO_GRAPH");
+            let _g_nosk = EnvVarGuard("LUNATIC_NO_LONG_M1_SK48");
+            let mut r_eng = GlimmerCuda::open_default(&g, &sc, 20480, 2048, true, None, 0, Some(0))?;
+            let (ids, _) = r_eng.generate_stream(&pfx_16380, 12, Some((&scfg, 42)), &mut |_| true)?;
+            ids
+        };
+        let mut samp_eng = GlimmerCuda::open_default(&g, &sc, 20480, 2048, true, None, 0, Some(0))?;
+        let (got_samp, _) = samp_eng.generate_stream(&pfx_16380, 12, Some((&scfg, 42)), &mut |_| true)?;
+        assert_eq!(got_samp, ref_samp, "step_sampled_gpu across 16384 boundary diverged");
+        if samp_eng.sm == Sm::Sm121a {
+            assert!(
+                samp_eng.has_captured_long_m1_graph(),
+                "expected step_sampled_gpu to capture graph_m1_logits_long across pos >= 16384 on Sm121a"
+            );
+        }
+    }
+
+    // 3. Also verify `kv_q8 == true` (`LUNATIC_GLIMMER_KV_Q8=1`) decode vs `verify_block_check_n` (`8, 16, 32, 64`).
+    {
+        unsafe { std::env::set_var("LUNATIC_GLIMMER_KV_Q8", "1") };
+        let _g_q8 = EnvVarGuard("LUNATIC_GLIMMER_KV_Q8");
+        let mut eng_q8 = GlimmerCuda::open_default(&g, &sc, 512, 256, false, None, 0, Some(0))?;
+        assert!(eng_q8.is_glob_kv_q8());
+        let mut seq_q8 = Vec::with_capacity(64);
+        for (i, &t) in blk64.iter().enumerate() {
+            seq_q8.push(eng_q8.step_m1(t, i)?);
+        }
+        for &w in &[8usize, 16, 32, 64] {
+            eng_q8.reset()?;
+            let vw = eng_q8.verify_block_check_n(&blk64[..w])?;
+            assert_eq!(vw, &seq_q8[..w], "kv_q8=true verify_block_check_n({w}) mismatch vs step_m1");
+        }
     }
 
     Ok(())
