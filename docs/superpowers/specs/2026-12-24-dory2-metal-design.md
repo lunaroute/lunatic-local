@@ -422,7 +422,10 @@ chunk size and tests set it explicitly.
     results merged.
 - Thinking follows the server's existing request fields. `reasoning_effort`
   of `low` or `medium` sets the template's `medium_effort` flag (appends
-  `{reasoning effort: efficient}` to the last user message). *Claude's call.*
+  `{reasoning effort: efficient}` to the last user message). The template
+  has one reduced-effort level, so both lower efforts map to it; `high` and
+  above keep full effort, and an explicit `chat_template_kwargs.medium_effort`
+  overrides the mapping.
 - Tool calls are parsed from
   `<tool_call>\n<function=NAME>\n<parameter=ARG>\nVALUE\n</parameter>\n</function>\n</tool_call>`
   through the server's shared streaming driver, wired the way Qwen 3.x is.
@@ -432,8 +435,7 @@ chunk size and tests set it explicitly.
   responses alike. It is never a 500 and never a call with a lost argument;
   the Dory parser is strict, so an unterminated parameter rejects the whole
   block. Function names are passed through unchecked, as for other dialects.
-  *Claude's call: returning the text instead would mean changing shared code
-  that Qwen uses.*
+  Dropping the block keeps Dory on the shared parsing path that Qwen uses.
 - Default sampling when the request gives none: temperature 1.0, top-p 0.95
   (the GGUF's `general.sampling.*`), if the server has a per-model default
   mechanism; otherwise documented in the recipe.
@@ -539,7 +541,8 @@ shows a gap worth closing.
 
 The catalog and recipe state what was tested: Apple M4 Max, macOS 26. Tests
 that need a GPU skip when none is present, as the existing private-kernel
-tests do.
+tests do; tests that open the engine also skip on a GPU without
+simdgroup-matrix support, which the engine requires.
 
 ## Left to the builder
 
@@ -547,8 +550,9 @@ tests do.
   source: every real Dory shape fits the shared batched multiply (input
   width must be a multiple of 32), the shared matrix-vector kernel (multiple
   of 4) and the shared attention and KV-write kernels (head size a multiple
-  of 16; 16 caches of 262,144 tokens fit its 32-bit index, so one lane fits
-  and a second lane needs its own pool). The shared norms and `relu²` emit
+  of 16; the pool must stay below 2^32 u32 words, `caches × ctx × n_kv ×
+  head_dim < 2^32` (`kv_index_fits`), so the 15 caches of the 4-loop cap fit
+  at 262,144 tokens, 16 would not, and a second lane needs its own pool). The shared norms and `relu²` emit
   8- or 16-bit output, so Dory has private f32 versions. The engine rejects
   at load a width that is not a multiple of 32 or a head size that is not a
   multiple of 16, because the shared multiply drops columns silently.

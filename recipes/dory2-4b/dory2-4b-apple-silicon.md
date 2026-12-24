@@ -72,4 +72,4 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/
 - One slot.
 - Context at most 262,144 tokens (the model's trained length).
 - `per_loop` cache mode only.
-- Images are not supported (HTTP 400).
+- Images are not supported: the server loads no vision encoder for Dory, so a request with an image gets HTTP 422.

@@ -225,7 +225,7 @@
   pub struct Dory2Opts { pub ctx: usize, pub loops: usize, pub max_loops: usize,
                          pub kv_mode: Dory2KvMode, pub chunk: usize }
   impl Dory2Opts {
-      /// Reads LUNATIC_DORY_LOOPS / _MAX_LOOPS / _KV_MODE through `lookup`; validates ranges.
+      /// Loop settings from `Dory2LoopSettings::from_lookup`, plus ctx and the default chunk.
       pub fn from_lookup(ctx: usize, file_max_loops: usize,
                          lookup: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Self>;
   }
@@ -245,10 +245,16 @@
   }
   /// Cross-platform (not behind cfg(target_os)): used by `info` and the catalog.
   pub fn dory2_memory_bytes(cfg: &Dory2Config, ctx: usize, max_loops: usize) -> u64;   // in dory2.rs
+  /// Cross-platform, in dory2.rs: reads LUNATIC_DORY_LOOPS / _MAX_LOOPS / _KV_MODE through
+  /// `lookup` and validates ranges; the engine and `info` both call it.
+  pub struct Dory2LoopSettings { pub loops: usize, pub max_loops: usize, pub kv_mode: Dory2KvMode }
+  impl Dory2LoopSettings {
+      pub fn from_lookup(file_max_loops: usize, lookup: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Self>;
+  }
   ```
   New private ops in `dory2.metal`: f32 RMSNorm; layer conditioning (scale/shift, adapter, output gate, from uploaded `Dory2CondTables`); loop seam (entry norm and conditioning, input mixing, state update, exit gate); `relu²` on f32 with output clamped to 65,504. `Dory2KvMode::LastLoop` returns `Err("last_loop cache mode is not supported yet")`. Lane buffers are sized for `max_loops` at `ctx`.
 
-- [ ] **Step 1: Write failing tests** on the toy model, for K in 1..=4: `gpu_matches_cpu_decode` (20 single `step` calls; each step's logits vs CPU, max abs diff ≤ 1e-3, same argmax); `gpu_matches_cpu_prefill` (20 tokens in one batch, compared with a `Dory2Cpu` opened with `half_operands_in_batches` matching the prefill multiply chosen in Tasks 4–5; ≤ 1e-2, same argmax); `gpu_matches_cpu_chunked` (`chunk = 4`, then 6 steps); `set_loops_resets` (`prefill` at K=2, `set_loops(3)`, `n_tokens() == 0`, result equals a fresh engine's at K=3); `set_loops_same_is_noop` (`n_tokens()` unchanged); `max_loops_enforced` (`set_loops(0)`, `set_loops(5)`, and `max_loops = 2` then `set_loops(3)` all error); `last_loop_rejected`; `opts_from_lookup` (defaults 2 / 4 / per_loop; `LUNATIC_DORY_LOOPS=3`; errors for `0`, `5`, loops above max, and `last_loop`).
+- [ ] **Step 1: Write failing tests** on the toy model, for K in 1..=4: `gpu_matches_cpu_decode` (20 single `step` calls; each step's logits vs CPU, max abs diff ≤ 1e-3, same argmax); `gpu_matches_cpu_prefill` (20 tokens in one batch, compared with a `Dory2Cpu` opened with `half_operands_in_batches` matching the prefill multiply chosen in Tasks 4–5; ≤ 3e-2, because a 1e-6 change to one norm weight moves the half-mode reference itself by up to 1.05e-2 on the toy; same argmax); `gpu_matches_cpu_chunked` (`chunk = 4`, then 6 steps); `set_loops_resets` (`prefill` at K=2, `set_loops(3)`, `n_tokens() == 0`, result equals a fresh engine's at K=3); `set_loops_same_is_noop` (`n_tokens()` unchanged); `max_loops_enforced` (`set_loops(0)`, `set_loops(5)`, and `max_loops = 2` then `set_loops(3)` all error); `last_loop_rejected`; `loop_settings_from_lookup` in `dory2.rs`, which runs on every platform (defaults 2 / 4 / per_loop; `LUNATIC_DORY_LOOPS=3`; errors for `0`, `5`, loops above max, and `last_loop`), and `opts_from_lookup` for what `Dory2Opts` adds (ctx, chunk).
 - [ ] **Step 2: Run;** expected FAIL.
 - [ ] **Step 3: Implement** weight upload through the sidecar, cond-table upload, lane buffers, and the forward in the spec's order using `schedule(loops)`. Prefill batches the multiplies over the chunk; DeltaProduct runs token-serial inside OP 3; decode uses the matrix-vector op.
 - [ ] **Step 4: Run;** expected PASS.
