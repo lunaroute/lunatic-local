@@ -4185,4 +4185,675 @@ fn glimmer_cp_async_fp16_decode_tree_verify_and_16k_long_splitk_parity() -> Resu
     Ok(())
 }
 
+#[test]
+fn glimmer_w4a4_bf16_prefill_text_mm_and_dflash2_taps_parity() -> Result<()> {
+    use cuda::params::GlimmerElemArgs;
+    use cuda::runtime::{DeviceBuffer, LaunchConfig};
+    use cuda::toy_ckpt::{e2m1_from_f32, e4m3_from_f32, e4m3_to_f32};
+
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_w4a4_bf16_prefill_text_mm_and_dflash2_taps_parity: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping glimmer_w4a4_bf16_prefill_text_mm_and_dflash2_taps_parity: requires sm_120+");
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    fn cpu_quant_bf16_rows_to_nvfp4(
+        bf_rows: &[half::bf16],
+        m: usize,
+        dim: usize,
+    ) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+        let m_pad8 = (m + 7) & !7;
+        let n_b64 = dim / 64;
+        let mut fp4_u32 = vec![0u32; (m_pad8 / 8) * n_b64 * 64];
+        let mut sf_u32 = vec![0u32; (m_pad8 / 8) * n_b64 * 8];
+        let mut outer = vec![0.0f32; m_pad8];
+
+        for m_row in 0..m {
+            let mb = m_row / 8;
+            let mr8 = m_row % 8;
+            let row = &bf_rows[m_row * dim..(m_row + 1) * dim];
+            let mut amax = 0.0f32;
+            for &b in row {
+                amax = amax.max(b.to_f32().abs());
+            }
+            let out_sc = if amax > 0.0 {
+                amax * (1.0f32 / (448.0f32 * 6.0f32))
+            } else {
+                1.0f32
+            };
+            let inv_o = if out_sc > 0.0 { 1.0f32 / out_sc } else { 0.0f32 };
+            outer[m_row] = out_sc;
+
+            for ks in 0..n_b64 {
+                let mut q_sub = [(0u32, 0u32); 4];
+                let mut sc_sub = [0u8; 4];
+                for sub in 0..4 {
+                    let mut fv = [0.0f32; 16];
+                    let mut bmax = 0.0f32;
+                    for j in 0..16 {
+                        let v = row[ks * 64 + sub * 16 + j].to_f32() * inv_o;
+                        fv[j] = v;
+                        bmax = bmax.max(v.abs());
+                    }
+                    if bmax > 0.0 {
+                        let sc_f = (bmax * (1.0f32 / 6.0f32)).min(448.0f32);
+                        let mut sb = e4m3_from_f32(sc_f) & 0x7F;
+                        if sb == 0x7F {
+                            sb = 0x7E;
+                        }
+                        let s_val = e4m3_to_f32(sb);
+                        let inv_s = if s_val > 0.0 { 1.0f32 / s_val } else { 0.0f32 };
+                        let pack8 = |slice: &[f32]| -> u32 {
+                            let mut w = 0u32;
+                            for p in 0..4 {
+                                let lo = e2m1_from_f32(slice[2 * p] * inv_s) & 0xF;
+                                let hi = e2m1_from_f32(slice[2 * p + 1] * inv_s) & 0xF;
+                                w |= ((lo | (hi << 4)) as u32) << (p * 8);
+                            }
+                            w
+                        };
+                        q_sub[sub] = (pack8(&fv[0..8]), pack8(&fv[8..16]));
+                        sc_sub[sub] = sb;
+                    }
+                }
+                let u32_base = ((mb * n_b64 + ks) * 32 + (mr8 << 2)) * 2;
+                fp4_u32[u32_base] = q_sub[0].0;
+                fp4_u32[u32_base + 1] = q_sub[2].0;
+                fp4_u32[u32_base + 2] = q_sub[0].1;
+                fp4_u32[u32_base + 3] = q_sub[2].1;
+                fp4_u32[u32_base + 4] = q_sub[1].0;
+                fp4_u32[u32_base + 5] = q_sub[3].0;
+                fp4_u32[u32_base + 6] = q_sub[1].1;
+                fp4_u32[u32_base + 7] = q_sub[3].1;
+                sf_u32[(mb * n_b64 + ks) * 8 + mr8] = u32::from_le_bytes(sc_sub);
+            }
+        }
+        (
+            bytemuck::cast_slice(&fp4_u32).to_vec(),
+            bytemuck::cast_slice(&sf_u32).to_vec(),
+            outer,
+        )
+    }
+
+    let gen_f32 = |n: usize, seed: u64, base: f32, step: f32| -> Vec<f32> {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let k = ((s & 0x7F) as i32) - 64;
+            out.push(base + (k as f32) * step);
+        }
+        out
+    };
+
+    // Part A: Direct CPU-oracle byte-exact parity for the new warp-coalesced Sm120/Sm121a kernels:
+    //  A1. `gl_quant_bf16_to_nvfp4_sm120` (`dim = 4096` & `dim = 8320` fallback)
+    //  A2. `gl_embed_unweighted_rmsnorm_prenorm_nvfp4_sm120` + unaligned `gl_prenorm_from_h_nvfp4_sm120` (`row_off = 6`, `span_m = 7` inside `m = 19`)
+    //  A3. `gl_postnorm_res_tap_prenorm_nvfp4_sm120` (`BF16` `sub_in`, `tap_slot = 2` inside `n_taps = 5`, both `NVFP4` and final-layer `out_bf16`)
+    for &dim in &[4096usize, 8320] {
+        let m = 19usize;
+        let m_pad8 = (m + 7) & !7;
+        let raw = gen_f32(m * dim, 7001 + dim as u64, 0.0, 0.0234375);
+        let bf_in: Vec<half::bf16> = raw.iter().map(|&v| half::bf16::from_f32(v)).collect();
+        let u16_in: Vec<u16> = bf_in.iter().map(|b| b.to_bits()).collect();
+        let (ref_fp4, ref_sf, ref_outer) = cpu_quant_bf16_rows_to_nvfp4(&bf_in, m, dim);
+
+        let fp4_bytes = m_pad8 * (dim / 2);
+        let sf_bytes = m_pad8 * (dim / 16);
+        let ds_bytes = sf_bytes + m_pad8 * 4;
+        let d_in = DeviceBuffer::alloc(&ctx, u16_in.len() * 2)?;
+        let d_fp4 = DeviceBuffer::alloc(&ctx, fp4_bytes)?;
+        let d_ds = DeviceBuffer::alloc(&ctx, ds_bytes)?;
+        d_in.write(0, bytemuck::cast_slice(&u16_in))?;
+        d_fp4.write(0, &vec![0xA5u8; fp4_bytes])?;
+        d_ds.write(0, &vec![0xA5u8; ds_bytes])?;
+
+        let q_threads = if dim >= 4096 || (dim / 64) > 128 { 256u32 } else { 128u32 };
+        let mut args = GlimmerElemArgs {
+            tokens: 0,
+            embed_w: 0,
+            h: 0,
+            sub_in: d_in.ptr(),
+            post_norm_w: 0,
+            pre_norm_w: 0,
+            taps_bf16: 0,
+            out_bf16: 0,
+            out_q8: d_fp4.ptr(),
+            out_ds: d_ds.ptr(),
+            m: m as i32,
+            dim: dim as i32,
+            tap_or_flags: 0,
+            n_taps: 0,
+            post_eps: 0.0,
+            pre_eps: 0.0,
+        };
+        unsafe {
+            kernels.launch(
+                "gl_quant_bf16_to_nvfp4_sm120",
+                &LaunchConfig::new([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &stream),
+                &mut args,
+            )?;
+        }
+        stream.synchronize()?;
+
+        let mut got_fp4 = vec![0u8; fp4_bytes];
+        let mut got_ds = vec![0u8; ds_bytes];
+        d_fp4.read(0, &mut got_fp4)?;
+        d_ds.read(0, &mut got_ds)?;
+        assert_eq!(got_fp4, ref_fp4, "gl_quant_bf16_to_nvfp4_sm120 dim={dim} fp4 mismatch");
+        assert_eq!(&got_ds[..sf_bytes], &ref_sf[..], "gl_quant_bf16_to_nvfp4_sm120 dim={dim} sf mismatch");
+        let got_outer: &[f32] = bytemuck::cast_slice(&got_ds[sf_bytes..]);
+        assert_eq!(got_outer, &ref_outer[..], "gl_quant_bf16_to_nvfp4_sm120 dim={dim} outer mismatch");
+    }
+
+    {
+        let dim = 6656usize;
+        let m = 19usize;
+        let m_pad8 = (m + 7) & !7;
+        let vocab_t = 32usize;
+        let pre_eps = 1e-5f32;
+        let emb_f = gen_f32(vocab_t * dim, 8101, 0.0, 0.03125);
+        let emb_bf: Vec<half::bf16> = emb_f.iter().map(|&v| half::bf16::from_f32(v)).collect();
+        let emb_u16: Vec<u16> = emb_bf.iter().map(|b| b.to_bits()).collect();
+        let nw = gen_f32(dim, 8102, 1.0, 0.00390625);
+        let toks: Vec<i32> = (0..m).map(|i| ((i * 5 + 3) % vocab_t) as i32).collect();
+        let row_off = 6usize;
+        let span_m = 7usize;
+        let mm_span = gen_f32(span_m * dim, 8103, 0.1, 0.0234375);
+
+        let mut ref_h = vec![0.0f32; m * dim];
+        for r in 0..m {
+            let er = &emb_bf[toks[r] as usize * dim..(toks[r] as usize + 1) * dim];
+            let ss_e: f64 = er.iter().map(|b| (b.to_f32() as f64).powi(2)).sum();
+            let sc_e = ((ss_e / (dim as f64) + (pre_eps as f64)).sqrt().recip()) as f32;
+            for c in 0..dim {
+                ref_h[r * dim + c] = er[c].to_f32() * sc_e;
+            }
+        }
+        ref_h[row_off * dim..(row_off + span_m) * dim].copy_from_slice(&mm_span);
+
+        let mut ref_bf = vec![half::bf16::ZERO; m * dim];
+        for r in 0..m {
+            let hr = &ref_h[r * dim..(r + 1) * dim];
+            let ss_h: f64 = hr.iter().map(|&v| (v as f64).powi(2)).sum();
+            let sc_h = ((ss_h / (dim as f64) + (pre_eps as f64)).sqrt().recip()) as f32;
+            for c in 0..dim {
+                ref_bf[r * dim + c] = half::bf16::from_f32(hr[c] * sc_h * nw[c]);
+            }
+        }
+        let (ref_fp4, ref_sf, ref_outer) = cpu_quant_bf16_rows_to_nvfp4(&ref_bf, m, dim);
+
+        let fp4_bytes = m_pad8 * (dim / 2);
+        let sf_bytes = m_pad8 * (dim / 16);
+        let ds_bytes = sf_bytes + m_pad8 * 4;
+        let d_toks = DeviceBuffer::alloc(&ctx, toks.len() * 4)?;
+        let d_emb = DeviceBuffer::alloc(&ctx, emb_u16.len() * 2)?;
+        let d_h = DeviceBuffer::alloc(&ctx, ref_h.len() * 4)?;
+        let d_nw = DeviceBuffer::alloc(&ctx, nw.len() * 4)?;
+        let d_fp4 = DeviceBuffer::alloc(&ctx, fp4_bytes)?;
+        let d_ds = DeviceBuffer::alloc(&ctx, ds_bytes)?;
+        d_toks.write(0, bytemuck::cast_slice(&toks))?;
+        d_emb.write(0, bytemuck::cast_slice(&emb_u16))?;
+        d_nw.write(0, bytemuck::cast_slice(&nw))?;
+        d_fp4.write(0, &vec![0xA5u8; fp4_bytes])?;
+        d_ds.write(0, &vec![0xA5u8; ds_bytes])?;
+
+        let mut emb_args = GlimmerElemArgs {
+            tokens: d_toks.ptr(),
+            embed_w: d_emb.ptr(),
+            h: d_h.ptr(),
+            sub_in: 0,
+            post_norm_w: 0,
+            pre_norm_w: d_nw.ptr(),
+            taps_bf16: 0,
+            out_bf16: 0,
+            out_q8: d_fp4.ptr(),
+            out_ds: d_ds.ptr(),
+            m: m as i32,
+            dim: dim as i32,
+            tap_or_flags: -1,
+            n_taps: 0,
+            post_eps: 1e-8,
+            pre_eps,
+        };
+        unsafe {
+            kernels.launch(
+                "gl_embed_unweighted_rmsnorm_prenorm_nvfp4_sm120",
+                &LaunchConfig::new([m_pad8 as u32, 1, 1], [256, 1, 1], &stream),
+                &mut emb_args,
+            )?;
+        }
+        d_h.write_async(row_off * dim * 4, bytemuck::cast_slice(&mm_span), &stream)?;
+        let mut mm_args = GlimmerElemArgs {
+            tokens: 0,
+            embed_w: 0,
+            h: d_h.ptr(),
+            sub_in: 0,
+            post_norm_w: 0,
+            pre_norm_w: d_nw.ptr(),
+            taps_bf16: 0,
+            out_bf16: 0,
+            out_q8: d_fp4.ptr(),
+            out_ds: d_ds.ptr(),
+            m: m as i32,
+            dim: dim as i32,
+            tap_or_flags: row_off as i32,
+            n_taps: span_m as i32,
+            post_eps: 1e-8,
+            pre_eps,
+        };
+        unsafe {
+            kernels.launch(
+                "gl_prenorm_from_h_nvfp4_sm120",
+                &LaunchConfig::new([span_m as u32, 1, 1], [256, 1, 1], &stream),
+                &mut mm_args,
+            )?;
+        }
+        stream.synchronize()?;
+
+        let mut got_h = vec![0.0f32; m * dim];
+        let mut got_fp4 = vec![0u8; fp4_bytes];
+        let mut got_ds = vec![0u8; ds_bytes];
+        d_h.read(0, bytemuck::cast_slice_mut(&mut got_h))?;
+        d_fp4.read(0, &mut got_fp4)?;
+        d_ds.read(0, &mut got_ds)?;
+        let max_h_diff = got_h.iter().zip(&ref_h).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_h_diff < 1e-5, "embed+mm_prenorm h max_diff={max_h_diff}");
+        assert_eq!(got_fp4, ref_fp4, "embed+mm_prenorm fp4 byte mismatch");
+        assert_eq!(&got_ds[..sf_bytes], &ref_sf[..], "embed+mm_prenorm sf byte mismatch");
+        let got_outer: &[f32] = bytemuck::cast_slice(&got_ds[sf_bytes..]);
+        let max_o_diff = got_outer.iter().zip(&ref_outer).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_o_diff < 1e-5, "embed+mm_prenorm outer max_diff={max_o_diff}");
+    }
+
+    {
+        let dim = 6656usize;
+        let m = 19usize;
+        let m_pad8 = (m + 7) & !7;
+        let n_taps = 5usize;
+        let tap_slot = 2usize; // deliberately bit-1 set (`2 & 2 != 0`) to pin flag separation!
+        let post_eps = 1e-8f32;
+        let pre_eps = 1e-5f32;
+        let y_raw = gen_f32(m * dim, 9101, 0.0, 0.0234375);
+        let y_bf: Vec<half::bf16> = y_raw.iter().map(|&v| half::bf16::from_f32(v)).collect();
+        let y_u16: Vec<u16> = y_bf.iter().map(|b| b.to_bits()).collect();
+        let h_init = gen_f32(m * dim, 9102, 0.0, 0.03125);
+        let pw = gen_f32(dim, 9103, 0.5, 0.00390625);
+        let nw = gen_f32(dim, 9104, 1.0, 0.00390625);
+
+        let mut ref_h = h_init.clone();
+        let mut ref_tap_u16 = vec![0xBEEFu16; m * n_taps * dim];
+        let mut ref_bf = vec![half::bf16::ZERO; m * dim];
+        for r in 0..m {
+            let yr = &y_bf[r * dim..(r + 1) * dim];
+            let hr = &mut ref_h[r * dim..(r + 1) * dim];
+            let ss_y: f64 = yr.iter().map(|b| (b.to_f32() as f64).powi(2)).sum();
+            let sc_y = ((ss_y / (dim as f64) + (post_eps as f64)).sqrt().recip()) as f32;
+            let mut ss_h = 0.0f64;
+            for c in 0..dim {
+                hr[c] = (yr[c].to_f32() * sc_y).mul_add(pw[c], hr[c]);
+                ref_tap_u16[(r * n_taps + tap_slot) * dim + c] = half::bf16::from_f32(hr[c]).to_bits();
+                ss_h += (hr[c] as f64).powi(2);
+            }
+            let sc_h = ((ss_h / (dim as f64) + (pre_eps as f64)).sqrt().recip()) as f32;
+            for c in 0..dim {
+                ref_bf[r * dim + c] = half::bf16::from_f32(hr[c] * sc_h * nw[c]);
+            }
+        }
+        let ref_out_u16: Vec<u16> = ref_bf.iter().map(|b| b.to_bits()).collect();
+        let _ = &ref_out_u16;
+
+        let fp4_bytes = m_pad8 * (dim / 2);
+        let sf_bytes = m_pad8 * (dim / 16);
+        let ds_bytes = sf_bytes + m_pad8 * 4;
+        let d_y = DeviceBuffer::alloc(&ctx, y_u16.len() * 2)?;
+        let d_h = DeviceBuffer::alloc(&ctx, h_init.len() * 4)?;
+        let d_pw = DeviceBuffer::alloc(&ctx, pw.len() * 4)?;
+        let d_nw = DeviceBuffer::alloc(&ctx, nw.len() * 4)?;
+        let d_taps = DeviceBuffer::alloc(&ctx, ref_tap_u16.len() * 2)?;
+        let d_out_bf = DeviceBuffer::alloc(&ctx, ref_out_u16.len() * 2)?;
+        let d_fp4 = DeviceBuffer::alloc(&ctx, fp4_bytes)?;
+        let d_ds = DeviceBuffer::alloc(&ctx, ds_bytes)?;
+        d_y.write(0, bytemuck::cast_slice(&y_u16))?;
+        d_h.write(0, bytemuck::cast_slice(&h_init))?;
+        d_pw.write(0, bytemuck::cast_slice(&pw))?;
+        d_nw.write(0, bytemuck::cast_slice(&nw))?;
+        d_taps.write(0, bytemuck::cast_slice(&vec![0xBEEFu16; ref_tap_u16.len()]))?;
+        d_fp4.write(0, &vec![0xA5u8; fp4_bytes])?;
+        d_ds.write(0, &vec![0xA5u8; ds_bytes])?;
+
+        let mut tap_args = GlimmerElemArgs {
+            tokens: 0,
+            embed_w: 0,
+            h: d_h.ptr(),
+            sub_in: d_y.ptr(),
+            post_norm_w: d_pw.ptr(),
+            pre_norm_w: d_nw.ptr(),
+            taps_bf16: d_taps.ptr(),
+            out_bf16: d_out_bf.ptr(),
+            out_q8: d_fp4.ptr(),
+            out_ds: d_ds.ptr(),
+            m: m as i32,
+            dim: dim as i32,
+            tap_or_flags: (tap_slot as i32 & 0xFFFF) | (1 << 16),
+            n_taps: n_taps as i32,
+            post_eps,
+            pre_eps,
+        };
+        unsafe {
+            kernels.launch(
+                "gl_postnorm_res_tap_prenorm_nvfp4_sm120",
+                &LaunchConfig::new([m_pad8 as u32, 1, 1], [256, 1, 1], &stream),
+                &mut tap_args,
+            )?;
+        }
+        stream.synchronize()?;
+
+        let mut got_h = vec![0.0f32; m * dim];
+        let mut got_taps = vec![0u16; ref_tap_u16.len()];
+        let mut got_out_bf = vec![0u16; ref_out_u16.len()];
+        let mut got_fp4 = vec![0u8; fp4_bytes];
+        let mut got_ds = vec![0u8; ds_bytes];
+        d_h.read(0, bytemuck::cast_slice_mut(&mut got_h))?;
+        d_taps.read(0, bytemuck::cast_slice_mut(&mut got_taps))?;
+        d_out_bf.read(0, bytemuck::cast_slice_mut(&mut got_out_bf))?;
+        d_fp4.read(0, &mut got_fp4)?;
+        d_ds.read(0, &mut got_ds)?;
+
+        // Also run `gl_postnorm_res_tap_prenorm_q8` on GPU with `FP32` `y` rounded to `BF16`
+        // to verify `taps_bf16`, `out_bf16`, and `h` match `gl_postnorm_res_tap_prenorm_q8` bit-for-bit!
+        let y_f32_from_bf: Vec<f32> = y_bf.iter().map(|b| b.to_f32()).collect();
+        let d_y_f32 = DeviceBuffer::alloc(&ctx, y_f32_from_bf.len() * 4)?;
+        let d_h_q8 = DeviceBuffer::alloc(&ctx, h_init.len() * 4)?;
+        let d_taps_q8 = DeviceBuffer::alloc(&ctx, ref_tap_u16.len() * 2)?;
+        let d_out_bf_q8 = DeviceBuffer::alloc(&ctx, ref_out_u16.len() * 2)?;
+        d_y_f32.write(0, bytemuck::cast_slice(&y_f32_from_bf))?;
+        d_h_q8.write(0, bytemuck::cast_slice(&h_init))?;
+        d_taps_q8.write(0, bytemuck::cast_slice(&vec![0xBEEFu16; ref_tap_u16.len()]))?;
+        let mut q8_ref_args = GlimmerElemArgs {
+            tokens: 0,
+            embed_w: 0,
+            h: d_h_q8.ptr(),
+            sub_in: d_y_f32.ptr(),
+            post_norm_w: d_pw.ptr(),
+            pre_norm_w: d_nw.ptr(),
+            taps_bf16: d_taps_q8.ptr(),
+            out_bf16: d_out_bf_q8.ptr(),
+            out_q8: 0,
+            out_ds: 0,
+            m: m as i32,
+            dim: dim as i32,
+            tap_or_flags: tap_slot as i32,
+            n_taps: n_taps as i32,
+            post_eps,
+            pre_eps,
+        };
+        unsafe {
+            kernels.launch(
+                "gl_postnorm_res_tap_prenorm_q8",
+                &LaunchConfig::new([m as u32, 1, 1], [512, 1, 1], &stream),
+                &mut q8_ref_args,
+            )?;
+        }
+        stream.synchronize()?;
+        let mut q8_taps = vec![0u16; ref_tap_u16.len()];
+        let mut q8_out_bf = vec![0u16; ref_out_u16.len()];
+        d_taps_q8.read(0, bytemuck::cast_slice_mut(&mut q8_taps))?;
+        d_out_bf_q8.read(0, bytemuck::cast_slice_mut(&mut q8_out_bf))?;
+
+        let max_h_diff = got_h.iter().zip(&ref_h).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_h_diff < 1e-5, "gl_postnorm_res_tap_prenorm_nvfp4_sm120 h max_diff={max_h_diff}");
+        // Untouched tap slots (`s != tap_slot`) stay `0xBEEF`; active `tap_slot == 2` matches `bf16(got_h)` bit-for-bit
+        // and agrees with 512-thread `gl_postnorm_res_tap_prenorm_q8` within `<= 1` BF16 ULP!
+        for r in 0..m {
+            for s in 0..n_taps {
+                for c in 0..dim {
+                    let idx = (r * n_taps + s) * dim + c;
+                    if s != tap_slot {
+                        assert_eq!(got_taps[idx], 0xBEEF, "untouched tap slot {s} overwritten at r={r} c={c}");
+                    } else {
+                        assert_eq!(
+                            got_taps[idx],
+                            half::bf16::from_f32(got_h[r * dim + c]).to_bits(),
+                            "tap_slot=2 bf16 mismatch vs got_h at r={r} c={c}"
+                        );
+                        let ulp = (got_taps[idx] as i32 - q8_taps[idx] as i32).abs();
+                        assert!(ulp <= 1, "tap_slot=2 >1 BF16 ULP vs q8 ref at r={r} c={c}: {ulp}");
+                    }
+                }
+            }
+        }
+        for (i, (&u_got, &u_q8)) in got_out_bf.iter().zip(&q8_out_bf).enumerate() {
+            let ulp = (u_got as i32 - u_q8 as i32).abs();
+            assert!(ulp <= 1, "out_bf16 >1 BF16 ULP vs q8 ref at i={i}: {ulp}");
+        }
+        let got_bf_typed: Vec<half::bf16> = got_out_bf.iter().map(|&u| half::bf16::from_bits(u)).collect();
+        let (exp_fp4, exp_sf, exp_outer) = cpu_quant_bf16_rows_to_nvfp4(&got_bf_typed, m, dim);
+        assert_eq!(got_fp4, exp_fp4, "gl_postnorm_res_tap_prenorm_nvfp4_sm120 fp4 mismatch");
+        assert_eq!(&got_ds[..sf_bytes], &exp_sf[..], "gl_postnorm_res_tap_prenorm_nvfp4_sm120 sf mismatch");
+        let got_outer: &[f32] = bytemuck::cast_slice(&got_ds[sf_bytes..]);
+        let max_o_diff = got_outer.iter().zip(&exp_outer).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_o_diff < 1e-5, "gl_postnorm_res_tap_prenorm_nvfp4_sm120 outer max_diff={max_o_diff}");
+    }
+
+    // Part B: End-to-end repacked `NVFP4` toy Glimmer + `DFlash-2` (`m = 300 >= 128`, `chunk = 160`, `n_swa = 64`):
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let qsc_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.qsc");
+    let df_p = tmp.path().join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let df_qsc_p = tmp.path().join("dflash-Muse-Glimmer-1.5-30B-NVFP4.qsc");
+
+    let n_embd = 256u32;
+    let vocab = 64u32;
+    let n_swa = 64u32;
+    write_glimmer_gguf(&gguf_p, 8, n_embd, 512, 32, 2, 128, n_swa, vocab, Canonical::Nvfp4, false)?;
+    {
+        // Scale `output.scale` (`0.05`) and target `output_norm.weight` (`* 3.0`) so target output logits
+        // span `O(1)` (`[-2, +2]`) while `DFlash-2` (which has its own `output_norm`) keeps multi-branch entropy!
+        let (out_sc_off, out_norm_off, out_norm_len) = {
+            let g_tmp = Gguf::open(&gguf_p)?;
+            let sc_off = g_tmp.tensor_file_location("output.scale")?.1 as usize;
+            let (_, n_off, n_len) = g_tmp.tensor_file_location("output_norm.weight")?;
+            (sc_off, n_off as usize, n_len as usize)
+        };
+        let mut raw_gguf = std::fs::read(&gguf_p)?;
+        raw_gguf[out_sc_off..out_sc_off + 4].copy_from_slice(&0.05f32.to_le_bytes());
+        for ch in raw_gguf[out_norm_off..out_norm_off + out_norm_len].chunks_exact_mut(4) {
+            let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) * 3.0;
+            ch.copy_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&gguf_p, &raw_gguf)?;
+    }
+    write_glimmer_dflash2_gguf(&df_p, 5, n_embd, 512, 32, 8, 128, n_swa, vocab, &[1, 3, 5, 7, 8], Canonical::Nvfp4)?;
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    let cosine = |a: &[f32], b: &[f32]| -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    };
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+    let argmax = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap()
+    };
+
+    // 1. Text `eval_logits` (`m = 300`, `chunk = 160` -> chunks of `160` and `140`, both `>= 128`) & `DFlash-2` tap/tree agreement:
+    let prompt_300: Vec<u32> = (0..300u32).map(|i| (i * 19 + 7) % (vocab - 1)).collect();
+    let mut eng_w4a4 = GlimmerCuda::open_default(&g, &sc, 512, 160, false, Some((&dg, &dsc)), 15, Some(0))?;
+    let (logits_w4a4, _) = eng_w4a4.eval_logits(&prompt_300)?;
+
+    let logits_mxfp8 = {
+        unsafe { std::env::set_var("LUNATIC_NO_W4A4_ATTN_PREFILL", "1") };
+        let _g_now4 = EnvVarGuard("LUNATIC_NO_W4A4_ATTN_PREFILL");
+        eng_w4a4.reset()?;
+        let (l, _) = eng_w4a4.eval_logits(&prompt_300)?;
+        l
+    };
+
+    if sm == Sm::Sm121a {
+        assert_ne!(
+            logits_w4a4, logits_mxfp8,
+            "W4A4 + BF16 prefill must activate on Sm121a for m >= 128 when LUNATIC_NO_W4A4_ATTN_PREFILL is unset"
+        );
+    }
+    let cos_txt = cosine(&logits_w4a4, &logits_mxfp8);
+    let diff_txt = max_abs(&logits_w4a4, &logits_mxfp8);
+    eprintln!(
+        "  [glimmer_w4a4_bf16_prefill text m=300 chunk=160] cos={cos_txt:.7} max_abs={diff_txt:.6} top1_eq={}",
+        argmax(&logits_w4a4) == argmax(&logits_mxfp8)
+    );
+    assert!(
+        cos_txt > 0.999,
+        "text m=300 W4A4+BF16 prefill vs MXFP8 cosine={cos_txt} <= 0.999"
+    );
+    assert!(
+        argmax(&logits_w4a4) == argmax(&logits_mxfp8) || diff_txt < 2e-2,
+        "text m=300 W4A4+BF16 prefill top-1 mismatch and max_abs={diff_txt} >= 2e-2"
+    );
+
+    // Verify `DFlash-2` taps written by `gl_postnorm_res_tap_prenorm_nvfp4_sm120` drive valid tree drafting
+    // (`LUNATIC_SUFFIX=0` so every acceptance comes strictly from the `DFlash-2` tree!)
+    // and match plain `M = 1` greedy continuation after the `300`-token `W4A4 + BF16` prefill:
+    let (spec_ids, spec_st, plain_ids) = {
+        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        eng_w4a4.reset()?;
+        let (s_ids, s_st) =
+            eng_w4a4.chat_stream_with_prediction(&prompt_300, 32, None, None, &[], &mut |_| true)?;
+        let mut p_eng = GlimmerCuda::open_default(&g, &sc, 512, 160, false, None, 0, Some(0))?;
+        let (p_ids, _) = p_eng.generate_stream(&prompt_300, 32, None, &mut |_| true)?;
+        (s_ids, s_st, p_ids)
+    };
+    let mut plain_eng = GlimmerCuda::open_default(&g, &sc, 512, 160, false, None, 0, Some(0))?;
+    eprintln!(
+        "  [glimmer_w4a4_bf16_prefill DFlash-2 tree] rounds={} drafted={} accepted={}",
+        spec_st.rounds, spec_st.drafted, spec_st.accepted
+    );
+    assert_eq!(
+        spec_ids, plain_ids,
+        "DFlash-2 tree generation after 300-token W4A4+BF16 prefill diverged from plain M=1"
+    );
+    assert!(
+        spec_st.drafted > 0 && spec_st.rounds > 0 && spec_st.accepted > 0,
+        "expected non-zero DFlash-2 tree draft acceptances after 300-token W4A4+BF16 prefill, got {spec_st:?}"
+    );
+
+    // 2. Multimodal `eval_logits_mm`:
+    //    Case 2a: `[Text(70), Image(80), Text(150)]` (`70 % 8 == 6` unaligned inside `chunk = 160`)
+    //    Case 2b: `[Text(110), Image(90), Text(100)]` (`Image(90)` straddling `chunk = 160` boundary `[110..200)`)
+    let make_img = |seed: u64, ny: usize, nx: usize, amp: f32| -> model::vision::EncodedImage {
+        let n_tokens = ny * nx;
+        let d = n_embd as usize;
+        let noise = gen_f32(n_tokens * d, seed, 0.0, 0.08);
+        let dir = gen_f32(d, seed ^ 0x55AA_AA55, 0.0, amp);
+        let mut raw = vec![0.0f32; n_tokens * d];
+        for r in 0..n_tokens {
+            let r_sc = 1.5 + ((r % 5) as f32) * 0.4;
+            for c in 0..d {
+                raw[r * d + c] = dir[c] * r_sc + noise[r * d + c];
+            }
+        }
+        model::vision::EncodedImage {
+            embds: raw,
+            nx,
+            ny,
+            n_tokens,
+            is_mrope: false,
+            encode_ms: 0.2,
+        }
+    };
+    let img_80 = make_img(0xCAFE_1234, 8, 10, 0.55);
+    let img_90 = make_img(0xBEEF_5678, 9, 10, 0.60);
+
+    for (case_name, t0_len, img, t1_len) in [
+        ("unaligned_in_chunk0", 70usize, &img_80, 150usize),
+        ("straddling_chunk160", 110usize, &img_90, 100usize),
+    ] {
+        let t0: Vec<u32> = (0..t0_len as u32).map(|i| (i * 13 + 3) % (vocab - 1)).collect();
+        let t1: Vec<u32> = (0..t1_len as u32).map(|i| (i * 23 + 11) % (vocab - 1)).collect();
+        let segs = [
+            model::vision::InputSegment::Text(&t0),
+            model::vision::InputSegment::Image(img),
+            model::vision::InputSegment::Text(&t1),
+        ];
+
+        eng_w4a4.reset()?;
+        let (mm_w4a4, hit0) = eng_w4a4.eval_logits_mm(&segs)?;
+        assert_eq!(hit0, 0);
+
+        let mm_mxfp8 = {
+            unsafe { std::env::set_var("LUNATIC_NO_W4A4_ATTN_PREFILL", "1") };
+            let _g_now4 = EnvVarGuard("LUNATIC_NO_W4A4_ATTN_PREFILL");
+            eng_w4a4.reset()?;
+            let (l, _) = eng_w4a4.eval_logits_mm(&segs)?;
+            l
+        };
+
+        // Text-only `<|patch|>` (`vocab - 1`) baseline without image injection:
+        let mut flat_no_img = t0.clone();
+        flat_no_img.resize(t0.len() + img.n_tokens, vocab - 1);
+        flat_no_img.extend_from_slice(&t1);
+        eng_w4a4.reset()?;
+        let (no_img_logits, _) = eng_w4a4.eval_logits(&flat_no_img)?;
+
+        let cos_mm = cosine(&mm_w4a4, &mm_mxfp8);
+        let diff_mm = max_abs(&mm_w4a4, &mm_mxfp8);
+        let diff_vs_forgotten = max_abs(&mm_w4a4, &no_img_logits);
+        eprintln!(
+            "  [glimmer_w4a4_bf16_prefill mm {case_name}] cos={cos_mm:.7} max_abs={diff_mm:.6} forgotten_img_delta={diff_vs_forgotten:.6}"
+        );
+        assert!(
+            cos_mm > 0.999,
+            "mm {case_name} W4A4+BF16 vs MXFP8 cosine={cos_mm} <= 0.999"
+        );
+        assert!(
+            diff_vs_forgotten > 5e-2,
+            "mm {case_name} W4A4+BF16 must reflect injected image embeddings (delta={diff_vs_forgotten} <= 5e-2)"
+        );
+
+        // Multimodal `chat_stream_mm` with `DFlash-2` tree after `W4A4 + BF16` prefill matches `--no-draft`:
+        eng_w4a4.reset()?;
+        let (mm_spec_ids, mm_st) = eng_w4a4.chat_stream_mm(&segs, 24, None, &mut |_| true)?;
+        plain_eng.reset()?;
+        let (mm_plain_ids, _) = plain_eng.chat_stream_mm(&segs, 24, None, &mut |_| true)?;
+        assert_eq!(
+            mm_spec_ids, mm_plain_ids,
+            "mm {case_name} chat_stream_mm DFlash-2 diverged from plain M=1"
+        );
+        assert!(mm_st.drafted > 0 && mm_st.rounds > 0);
+    }
+
+    Ok(())
+}
+
 

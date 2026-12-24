@@ -1429,6 +1429,32 @@ impl QscLinear {
         }
     }
 
+    /// Launch a repacked `nvfp4_rep_sm120` `W4A4` GEMM whose input was pre-quantized into `splitk_scratch`
+    /// (via `nvfp4_w4a4_prequant_layout`) and write `BF16` (`base_mode == 0`) output directly.
+    pub fn launch_prequant_nvfp4_bf16_out(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        out_bf16_ptr: u64,
+        m: usize,
+        splitk_scratch: Option<(u64, usize)>,
+    ) -> Result<()> {
+        self.launch_prequant_w4a4(
+            kernels,
+            stream,
+            u64::MAX,
+            0,
+            0,
+            out_bf16_ptr,
+            m,
+            0,
+            0.0,
+            0,
+            true,
+            splitk_scratch,
+        )
+    }
+
     /// Fused two-stage greedy `NVFP4` `W4A16` argmax (`1 <= m <= 32` on `Sm::Sm120a`, `1 <= m <= 64` on `Sm::Sm121a`, when `Split-K == 1`)
     /// without writing or re-reading `[m, vocab]` F32 `d_logits`. Returns `Ok(false)` when `Split-K > 1` or non-`NVFP4`.
     #[allow(clippy::too_many_arguments)]
