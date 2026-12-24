@@ -528,7 +528,6 @@ kernel void main0(
                         b4u[4] = pc.a4 >> 16u;    b4u[5] = ny; b4u[6] = 1u;
                     }
                 }
-                }
                 if (e < ne) {
                     uint rem = e_cnt[h], pos = e_off, ti = t_off;
                     while (rem > 0u) {

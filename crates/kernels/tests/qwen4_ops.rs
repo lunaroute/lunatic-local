@@ -607,3 +607,45 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         }
     }
 }
+
+/// `PF_OP_MOE_SORT_TILES` with 512 experts (Qwen3.8-Flash-Next): tiles are expert-ascending, each at most `bn`
+/// slots, with contiguous positions; sorted slots and the inverse map agree with the CPU reference.
+#[test]
+#[cfg(target_os = "macos")]
+fn qwen4_pf_moe_sort_tiles_512_experts() {
+    let gpu = Gpu::new().unwrap();
+    for (n_slots, seed) in [(40usize, 1u32), (80, 2), (2048, 3), (4100, 4), (41, 5)] {
+        let n_exp = 512usize;
+        let mut x = seed.wrapping_mul(2654435761u32);
+        let ids: Vec<u32> = (0..n_slots).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; (x % 64) * 8 + (x >> 8) % 8 }).collect(); // 64 hot experts
+        for bn in [8u32, 16, 32] {
+            let up = |b: &[u32]| { let g = gpu.alloc((b.len() * 4) as u64).unwrap(); gpu.write_buf(&g, bytemuck::cast_slice(b)).unwrap(); g };
+            let (b_eids, b_sslots, b_inv) = (up(&ids), up(&vec![0u32; n_slots]), up(&vec![0u32; n_slots]));
+            let ttab_words = 1 + 3 * n_slots;
+            let (b_ttab, b_ind) = (up(&vec![0u32; ttab_words]), up(&[0u32; 8]));
+            let dummy = up(&[0u32; 4]);
+            let p = pipe_q4_pf_op(&gpu, PF_OP_MOE_SORT_TILES, &b_eids, &b_sslots, &b_inv, &b_ttab, &b_ind, &dummy).unwrap();
+            let push = q4_op_push(PF_OP_MOE_SORT_TILES, n_slots as u32, n_exp as u32, bn, 0, 3 | (7 << 16), 0.0, 0.0);
+            gpu.run_items(&[vk::Item::Dispatch3(&p, &push, 1, 1, 1, false)], 1).unwrap();
+            let mut sslots = vec![0u32; n_slots]; let mut inv = vec![0u32; n_slots]; let mut ttab = vec![0u32; ttab_words]; let mut ind = [0u32; 8];
+            gpu.read_buf(&b_sslots, bytemuck::cast_slice_mut(&mut sslots)).unwrap();
+            gpu.read_buf(&b_inv, bytemuck::cast_slice_mut(&mut inv)).unwrap();
+            gpu.read_buf(&b_ttab, bytemuck::cast_slice_mut(&mut ttab)).unwrap();
+            gpu.read_buf(&b_ind, bytemuck::cast_slice_mut(&mut ind)).unwrap();
+            // CPU reference
+            let mut by_e: Vec<Vec<u32>> = vec![Vec::new(); n_exp];
+            for s in 0..n_slots { by_e[ids[s] as usize].push(s as u32); }
+            let (mut exp_slots, mut exp_ttab) = (Vec::new(), vec![0u32]);
+            for (e, sl) in by_e.iter().enumerate() {
+                for chunk in sl.chunks(bn as usize) { exp_ttab.extend([e as u32, exp_slots.len() as u32, chunk.len() as u32]); exp_slots.extend_from_slice(chunk); }
+            }
+            exp_ttab[0] = ((exp_ttab.len() - 1) / 3) as u32;
+            assert_eq!(ttab[0], exp_ttab[0], "tile count (n_slots {n_slots} bn {bn})");
+            assert_eq!(&ttab[1..1 + exp_ttab.len() - 1], &exp_ttab[1..], "tile table (n_slots {n_slots} bn {bn})");
+            assert_eq!(sslots, exp_slots, "sorted slots (n_slots {n_slots} bn {bn})");
+            let exp_inv: Vec<u32> = exp_slots.iter().enumerate().map(|(pos, s)| (*s, pos as u32)).fold(vec![0; n_slots], |mut v, (s, p)| { v[s as usize] = p; v });
+            assert_eq!(inv, exp_inv, "inverse map (n_slots {n_slots} bn {bn})");
+            assert_eq!(&ind[..3], &[3, exp_ttab[0], 1]); assert_eq!(&ind[4..7], &[7, exp_ttab[0], 1]);
+        }
+    }
+}

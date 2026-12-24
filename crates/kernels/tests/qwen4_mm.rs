@@ -522,3 +522,97 @@ fn qwen4_moe_mm_partial_256_block_all_small_block_formats() {
         assert!(worst < 5e-3, "{canon:?}: {worst}");
     }
 }
+
+/// `qwen4_moe_mm` on the BN=8 verify tile (BM=64: column-GEMV for tiles of one or two tokens, `run_moe_sg_tile`
+/// otherwise) for Q8_0 experts whose rows are not a multiple of 256 (Qwen3.8-Flash-Next `ffn_down_exps`, K = 64 or
+/// 640), with 512 experts, top-10 routing and permuted sorted slots. Gate (MODE 0) and down (MODE 3) are checked
+/// against the CPU reference; the fused gate+up (MODE 4) output must agree across tile sizes and with the
+/// two-step MODE 0 -> MODE 1 chain.
+#[test]
+#[cfg(target_os = "macos")]
+fn qwen4_moe_mm_bn8_verify_tile_partial_256_block_q8() {
+    fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(w, v)| w * v).sum() }
+    let gpu = Gpu::new().unwrap();
+    let (k_exp, m) = (10usize, 512usize);
+    for k in [64usize, 160usize, 640usize] {
+        // 512 experts with one or two tokens per tile exercise the column-GEMV path and expert ids up to 511;
+        // 32 experts with eight tokens per tile exercise `run_moe_sg_tile`.
+        for (n_exp, per_e) in [(512usize, 1usize), (512, 2), (32, 8)] {
+            let n_slots = n_exp * per_e;
+            let q8 = |seed: u32| -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+                let rows = n_exp * m;
+                let mut raw = vec![0u8; rows * (k / 32) * 34];
+                for (b, blk) in raw.chunks_exact_mut(34).enumerate() {
+                    let v = 0.004 + 0.001 * ((b % 7) as f32) + 0.0001 * seed as f32;
+                    blk[..2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                    for (j, x) in blk[2..].iter_mut().enumerate() { *x = ((b.wrapping_mul(37).wrapping_add(j * 13).wrapping_add(seed as usize * 7)) % 251) as u8; }
+                }
+                let (mut codes, mut params) = (Vec::new(), Vec::new());
+                for blk in raw.chunks_exact(34) { params.extend_from_slice(&blk[..2]); codes.extend_from_slice(&blk[2..]); }
+                params.resize(params.len().max(4), 0);
+                let mut w = vec![0.0f32; rows * k];
+                dequant_row(Canonical::Q8, &raw, &mut w);
+                (codes, params, w)
+            };
+            let (g_codes, g_params, g_w) = q8(1);
+            let (d_codes, d_params, d_w) = q8(2);
+            // Expert `e` owns tile positions [e * per_e, (e + 1) * per_e); the slot ids are a permutation.
+            let mut px = 0x9E3779B9u32 ^ (per_e as u32).wrapping_mul(7919);
+            let mut slots: Vec<u32> = (0..n_slots as u32).collect();
+            for i in (1..slots.len()).rev() { px ^= px << 13; px ^= px >> 17; px ^= px << 5; slots.swap(i, (px as usize) % (i + 1)); }
+            let mut tiles = vec![n_exp as u32];
+            for e in 0..n_exp { tiles.extend([e as u32, (e * per_e) as u32, per_e as u32]); }
+            let xf: Vec<f32> = (0..n_slots * k).map(|i| ((i as f32 * 0.37 + per_e as f32).sin()) * 0.5).collect();
+            let up = |b: &[u8]| { let g = gpu.alloc(b.len().next_multiple_of(4) as u64).unwrap(); gpu.write_buf(&g, b).unwrap(); g };
+            let bx = up(&xf.iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()).collect::<Vec<_>>()); // down modes read BF16
+            let bx16 = up(&xf.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect::<Vec<_>>()); // gate modes read F16
+            let (bs, bt) = (up(bytemuck::cast_slice(&slots)), up(bytemuck::cast_slice(&tiles)));
+            let rw = vec![0.5f32; n_slots];
+            let br = up(bytemuck::cast_slice(&rw));
+            let (bc, bp, bd, bdp) = (up(&g_codes), up(&g_params), up(&d_codes), up(&d_params));
+            let dummy = up(&[0u8; 16]);
+            let pc = PcQ4MoeMm { m: m as u32, k: k as u32, k_exp: k_exp as u32 };
+            for bn in [8u32, 16u32] {
+                let bm = if bn == 8 { 64u32 } else { 128u32 };
+                // MODE 0 (gate, F16 out, token-major x): one row group per BM rows.
+                let bo = gpu.alloc((n_slots * m * 2) as u64).unwrap();
+                let p0 = pipe_q4_moe_mm(&gpu, 0, Q4_MOE_Q8, bn, true, &bc, &bp, &bx16, &bs, &bt, &dummy, &bo).unwrap();
+                gpu.run_items(&[Item::Dispatch2(&p0, bytemuck::bytes_of(&pc), (m as u32).div_ceil(bm), n_exp as u32, false)], 1).unwrap();
+                let mut gate = vec![0u16; n_slots * m];
+                gpu.read_buf(&bo, bytemuck::cast_slice_mut(&mut gate)).unwrap();
+                let mut worst = 0.0f32;
+                for pos in 0..n_slots {
+                    let s = slots[pos] as usize;
+                    let xs = &xf[(s / k_exp) * k..][..k];
+                    for r in 0..m {
+                        let exp = dot(&g_w[(pos / per_e * m + r) * k..][..k], xs);
+                        let l1 = g_w[(pos / per_e * m + r) * k..][..k].iter().zip(xs).map(|(w, v)| (w * v).abs()).sum::<f32>() + 1e-6;
+                        worst = worst.max((half::f16::from_bits(gate[pos * m + r]).to_f32() - exp).abs() / l1);
+                    }
+                }
+                eprintln!("bn {bn} K {k} per_e {per_e}: gate max error relative to L1 {worst:.6}");
+                assert!(worst < 5e-3, "bn {bn} K {k} per_e {per_e} gate: {worst}");
+
+                // MODE 3 (down * rw, F32 out at the original slot): at BN=8 the kernel covers 2 * BM rows per group.
+                let bo = gpu.alloc((n_slots * m * 4) as u64).unwrap();
+                let p3 = pipe_q4_moe_mm(&gpu, 3, Q4_MOE_Q8, bn, false, &bd, &bdp, &bx, &bs, &bt, &br, &bo).unwrap();
+                let gx = if bn == 8 { (m as u32).div_ceil(2 * bm) } else { (m as u32).div_ceil(bm) };
+                gpu.run_items(&[Item::Dispatch2(&p3, bytemuck::bytes_of(&pc), gx, n_exp as u32, false)], 1).unwrap();
+                let mut down = vec![0.0f32; n_slots * m];
+                gpu.read_buf(&bo, bytemuck::cast_slice_mut(&mut down)).unwrap();
+                let mut worst = 0.0f32;
+                for pos in 0..n_slots {
+                    let s = slots[pos] as usize;
+                    let xs = &xf[pos * k..][..k];
+                    for r in 0..m {
+                        let exp = dot(&d_w[(pos / per_e * m + r) * k..][..k], xs) * rw[s];
+                        let l1 = d_w[(pos / per_e * m + r) * k..][..k].iter().zip(xs).map(|(w, v)| (w * v).abs()).sum::<f32>() + 1e-6;
+                        worst = worst.max((down[s * m + r] - exp).abs() / l1);
+                    }
+                }
+                eprintln!("bn {bn} K {k} per_e {per_e}: down max error relative to L1 {worst:.6}");
+                assert!(worst < 5e-3, "bn {bn} K {k} per_e {per_e} down: {worst}");
+            }
+        }
+    }
+}

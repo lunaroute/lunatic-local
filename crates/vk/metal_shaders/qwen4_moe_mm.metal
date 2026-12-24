@@ -325,9 +325,11 @@ inline void decode_w8_direct(
     w2 = half2(float2(float(int(q1 & 63u) - 32),         float(int((q1 >>  8u) & 63u) - 32)) * sc_half);
     w3 = half2(float2(float(int((q1 >> 16u) & 63u) - 32), float(int((q1 >> 24u) & 63u) - 32)) * sc_half);
 #elif SPEC_1 == 5u
-    uint pw = params[(total_row * (K >> 5u) + b256 * 8u + ib) >> 1u];
-    half2 sp = as_type<half2>(pw);
-    float d = float(((ib & 1u) != 0u) ? sp.y : sp.x);
+    // One f16 scale per 32-element block; a params word packs blocks (2n, 2n + 1) of the *global* block
+    // index, so a row whose length in blocks is odd does not start on a word boundary (partial 256-group).
+    uint blk32 = total_row * (K >> 5u) + b256 * 8u + ib;
+    half2 sp = as_type<half2>(params[blk32 >> 1u]);
+    float d = float(((blk32 & 1u) != 0u) ? sp.y : sp.x);
     uint cb = total_row * (K >> 2u) + b256 * 64u + ib * 8u + j4 * 2u;
     char4 c0 = as_type<char4>(codes[cb]);
     char4 c1 = as_type<char4>(codes[cb + 1u]);
@@ -1481,7 +1483,7 @@ inline void run_moe_mpp_tile(
 
     for (uint b256 = 0u; b256 * 8u < n_blk32; ++b256) {
         if (FMT <= 3u || FMT == 5u || MOE_PRELOAD) {
-            load_b256_params(tid, eid, r_base, b256, pc.M, pc.K, sh_p, sh_params);
+            load_b256_params(tid, eid, r_base, b256, pc.M, K, params, up_params, sh_p, sh_params);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if constexpr (CAN_PF_MOE && WG_MOE == 256u) {
@@ -1733,7 +1735,7 @@ inline void run_moe_sg_tile(
 
     for (uint b256 = 0u; b256 * 8u < n_blk32; ++b256) {
         if (FMT <= 3u || FMT == 5u || MOE_PRELOAD) {
-            load_b256_params(tid, eid, r_base, b256, pc.M, pc.K, sh_p, sh_params);
+            load_b256_params(tid, eid, r_base, b256, pc.M, K, params, up_params, sh_p, sh_params);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (uint ib = 0u; ib < 8u && b256 * 8u + ib < n_blk32; ++ib) {
@@ -2114,7 +2116,7 @@ kernel void main0(
                 acc1[nl] = 0.0f;
             }
 
-            for (uint b256 = 0u; b256 * 8u < n_blk32; ++b256) {
+            for (uint b256 = 0u; b256 * 8u + ib < n_blk32; ++b256) {
                 uint xbase = b256 * 128u + ib * 16u;
                 half2 w0, w1, w2, w3;
                 decode_w8_direct(tr0, b256, ib, j4, pc.K, g_codes, g_params, tab, sh_p, sh_ksigns, iq4_lut, w0, w1, w2, w3);
@@ -2285,7 +2287,7 @@ kernel void main0(
     }
     for (uint b256 = 0u; b256 * 8u < n_blk32; ++b256) {
         if (FMT <= 3u || FMT == 5u || MOE_PRELOAD) {
-            load_b256_params(tid, eid, r_base, b256, pc.M, pc.K, sh_p, sh_params);
+            load_b256_params(tid, eid, r_base, b256, pc.M, K, params, up_params, sh_p, sh_params);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (uint ib = 0u; ib < 8u && b256 * 8u + ib < n_blk32; ++ib) {
