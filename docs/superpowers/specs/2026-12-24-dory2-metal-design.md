@@ -20,8 +20,11 @@ Sources used for this design:
   `…-BF16` on Hugging Face. Licence OpenMDW-1.1. Only one GGUF is published:
   BF16, 8.2 GB.
 - Reference implementation: llama.cpp fork `shan18/llama.cpp`, branch
-  `nemotron-academia`, commit `957aeb2`, file `src/models/dory2.cpp`
-  (upstream PR ggml-org/llama.cpp#32766).
+  `nemotron-academia`, file `src/models/dory2.cpp` (upstream PR
+  ggml-org/llama.cpp#32766). The model card pins commit
+  `c7a2009584dce855eb7dece379010e89f1ceb521`; fixtures are recorded from that
+  commit. The maths below was read at the branch tip `957aeb2`, where the
+  Dory-specific files have the same last-changed dates as at the pin.
 - Second reference for per-request loop counts and loop-draft:
   `fladhak/vllm`, branch `dory2-rebase-20261103`
   (upstream PR vllm-project/vllm#69214). vLLM needs CUDA, so it cannot be run
@@ -278,6 +281,37 @@ token history they represent.
   is prefilled again. Prefix reuse is only ever within a lane; the prefix
   report shows zero reuse after such a reset.
 - Loop-draft adds one **draft lane** at the draft loop count.
+- The input block (layers 0–13) takes no loop conditioning, so its caches and
+  outputs are the same at every loop count. Sharing them between lanes is an
+  optimisation the builder may take; it is not required.
+
+Lane buffers are allocated at load for `LUNATIC_DORY_MAX_LOOPS` (default 4)
+at the server's context length, and `info` reports memory for that maximum.
+A request above the maximum gets HTTP 400. The server's default context for a
+GGUF is 2,048 tokens, so the default footprint is small; at the full 262,144
+tokens and 4 loops the `per_loop` KV alone is about 15 GiB at f16.
+
+### Prefix reuse
+
+DeltaProduct state cannot be truncated to an earlier position; it can only be
+restored from a snapshot. Chat turns also never extend the previous prompt
+exactly, because the template rewrites the thinking of earlier assistant
+turns. The lane therefore keeps **anchors**: snapshots of every DeltaProduct
+instance's state at a token position, with the KV simply truncated to that
+position on restore (about 31 MB per anchor at 2 loops, 52 MB at 4).
+
+- An anchor is taken during prefill at the end of the last user turn, before
+  the assistant header, and at the end of an explicitly primed prefix
+  (`prime_prefix`).
+- A new request restores the longest anchor whose tokens are a prefix of the
+  new prompt and prefills from there; with none, it prefills from token 0.
+- The lane keeps a small ring of anchors (the builder picks the count; the
+  nemochonk prefix ring keeps 16).
+
+In `last_loop` mode a restored prefix was built with a different batch split
+from a cold prefill, so warm and cold results can differ. This is the same
+dependence on history that the mode has in the reference; it is documented in
+the recipe and the mode keeps prefix reuse.
 
 ### Loop count and cache mode
 
@@ -323,9 +357,18 @@ chunk size and tests set it explicitly.
 
 ### Chat
 
-- New `ModelDialect::Dory2`, selected by `general.architecture == "dory2"`
-  **before** the tokenizer-type check, because Dory's `pixtral` tokenizer
-  type otherwise selects the Mistral template.
+- New `ModelDialect::Dory2`, selected by `general.architecture == "dory2"`.
+  Dory's tokenizer type is `pixtral`, which the server currently treats as
+  "Mistral" in three places: `model_dialect()` and `render_for_model_effort`
+  in `crates/serve/src/lib.rs`, and the OpenAI streaming driver in
+  `crates/serve/src/http.rs`. Each of those must test the dialect before the
+  tokenizer type.
+- The shared tokenizer crate merges by token-id rank and ignores the GGUF's
+  merge list; llama.cpp ranks by the merge list. The first implementation
+  task is a parity test over a mixed corpus (digits, mixed case, CJK, code,
+  the chat template's special tokens) against the reference's tokenisation.
+  If they disagree, Dory gets a merge-list mode in the tokenizer crate, used
+  only for this architecture.
 - The renderer mirrors `chat_template.jinja` by hand:
   - A system block is always emitted, empty if there is no system message.
   - Tools are listed in the system block in the template's XML form.
@@ -359,25 +402,42 @@ using the per-token KV and per-instance state sizes above.
    compared with it per kernel and end to end, at `K` 1–4 and both cache
    modes, including chunked prefill followed by decode.
 2. **llama.cpp fixtures on the real model.** `tools/dory2_reference/` records
-   prompt tokens, generated tokens and per-token log-probabilities from
-   NVIDIA's llama.cpp build at commit `957aeb2`, greedy, at `K` 1–4 in
-   `per_loop`, and at `K` 2 and 4 in `last_loop` with a small batch size so
-   chunking is exercised. Fixtures record the loop count, cache mode and
-   batch size. The Rust tests are `#[ignore]`, read the model from
-   `DORY2_GGUF`, feed the fixture's tokens (teacher forcing) and require the
-   same top token at every step and a log-probability within a stated
-   tolerance. Both the CPU reference (short prompts) and the Metal engine are
-   checked this way.
-3. **Tokenizer.** Tokenising the fixture prompts gives the fixture's prompt
-   tokens.
-4. **Loop-draft.** With greedy decoding in `per_loop` mode, generated tokens
-   are identical with drafting on and off, on the toy model in the default
-   suite and on the real model in an ignored test. Rollback is tested by
-   forcing rejections.
-5. **Lane isolation.** A request at a different loop count after a cached
-   prompt gives the same output as a cold start at that loop count.
+   prompt tokens, generated tokens and per-token log-probabilities (top
+   candidates included) from NVIDIA's llama.cpp build at the model card's
+   pinned commit, greedy, at `K` 1–4 in `per_loop`, and at `K` 2 and 4 in
+   `last_loop`. The build has the prebuilt-UI download switched off and
+   builds only `llama-server`.
+   - `llama-server` splits a prompt at more places than its batch size: by
+     default it also breaks at user-message starts and a few tokens before
+     the prompt end. The recorder therefore runs it with
+     `--ctx-checkpoints 0 -b N -ub N`, and each fixture stores the exact
+     batch boundaries it used. For `last_loop` the Rust test replays that
+     partition explicitly.
+   - The Rust tests are `#[ignore]`, read the model from `DORY2_GGUF` and
+     feed the fixture's tokens (teacher forcing). At every step the engine's
+     top token must equal the reference's, except where the reference's top
+     two candidates are closer than a stated margin; the log-probability of
+     the chosen token must be within a stated tolerance. The test prints the
+     count of exact matches and of near-tie exceptions.
+   - Both the CPU reference (short prompts) and the Metal engine are checked
+     this way.
+3. **Tokenizer.** The parity corpus described under "Chat", plus the fixture
+   prompts.
+4. **Loop-draft.** With greedy decoding in `per_loop` mode on the toy model,
+   generated tokens are identical with drafting on and off; this runs in the
+   default suite, and rollback is tested by forcing rejections. On the real
+   model, batched verification can sum in a different order from single-token
+   decode (`AGENTS.md` records this for other engines), so the ignored test
+   reports the match rate and requires every difference to be a near-tie by
+   the same margin as check 2.
+5. **Lane isolation.** In `per_loop` mode, a request at a different loop
+   count after a cached prompt gives the same output as a cold start at that
+   loop count, and a request that restores an anchor gives the same output as
+   a cold start.
 6. **Batch invariants.** The engine joins the `eval_logits_batch` invariant
-   tests listed in `AGENTS.md` section 5.
+   tests listed in `AGENTS.md` section 5 in `per_loop` mode. `last_loop` is
+   tested for determinism under a fixed partition instead, because its
+   results depend on the partition by design.
 7. **Server.** Live requests against a running server: chat with thinking on
    and off, a tool call round trip, `num_loops` per request, and the 400 for
    an out-of-range value.
@@ -396,13 +456,31 @@ upstream immediately before opening:
 2. `last_loop` cache mode.
 3. Loop-draft, with measured decode speed drafting on and off.
 
-Each PR reports measured prefill and decode speed at `K` 1–4 on the M4 Max.
+Before PR 3 is built, measure on the real model how often the 1-loop model's
+top token agrees with the 2-, 3- and 4-loop model's (teacher-forced over the
+fixture texts). A rough model from tensor sizes puts break-even for 3 drafted
+tokens at about 0.84, 0.73 and 0.65 per-token agreement for 2, 3 and 4 loops.
+If measured agreement is below break-even at every loop count, PR 3 is not
+built and that result is reported instead.
+
+Each PR reports measured prefill and decode speed at `K` 1–4 on the M4 Max,
+next to NVIDIA's llama.cpp build on the same machine. There is no speed
+target; kernels are made correct first and tuned only where the measurement
+shows a gap worth closing.
+
+The catalog and recipe state what was tested: Apple M4 Max, macOS 26. Tests
+that need a GPU skip when none is present, as the existing private-kernel
+tests do.
 
 ## Left to the builder
 
 - Which shared kernels fit unchanged (BF16 matrix multiply, attention with
-  24/8 heads of 128 and no positional encoding, RMSNorm, `relu²`). Where one
-  does not fit, add a private kernel; do not edit the shared one.
+  24/8 heads of 128 and no positional encoding, RMSNorm). Where one does not
+  fit, add a private kernel; do not edit the shared one. Known so far: the
+  shared BF16 multiply has an f32-activation mode that no text engine uses
+  yet, the shared `relu²` writes only f16 or 8-bit output (so Dory needs a
+  private one), and the shared attention kernel indexes KV with 32 bits
+  (enough for one lane at full context, not for two lanes in one pool).
 - KV element type and layout; chunk size; checkpoint storage layout.
 - How fused the conditioning and seam kernels are.
 - Log-probability tolerance for the fixtures, set from the observed spread
