@@ -16,6 +16,8 @@ use model::dory2::{
     Dory2KvMode, Dory2ToyOpts,
 };
 use model::dory2_gpu::{Dory2Gpu, Dory2Opts};
+use model::sample::SampleCfg;
+use prefix_cache::PromptHints;
 use sidecar::Sidecar;
 use std::collections::HashMap;
 use vk::Gpu;
@@ -48,9 +50,18 @@ fn toy() -> Toy {
 /// The toy checkpoint, with `patch(gguf, file bytes)` applied to the file
 /// before it is opened.
 fn toy_with(patch: impl FnOnce(&Gguf, &mut Vec<u8>)) -> Toy {
+    toy_full(None, patch)
+}
+
+/// The toy checkpoint with one output row biased by `bias`.
+fn toy_biased(token: u32, bias: f32) -> Toy {
+    toy_full(Some((token, bias)), |_, _| {})
+}
+
+fn toy_full(logit_bias: Option<(u32, f32)>, patch: impl FnOnce(&Gguf, &mut Vec<u8>)) -> Toy {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("toy.gguf");
-    let cfg = write_toy_dory2_gguf(&path, &Dory2ToyOpts { seed: 7, logit_bias: None }).unwrap();
+    let cfg = write_toy_dory2_gguf(&path, &Dory2ToyOpts { seed: 7, logit_bias }).unwrap();
     let mut bytes = std::fs::read(&path).unwrap();
     patch(&Gguf::open(&path).unwrap(), &mut bytes);
     std::fs::write(&path, bytes).unwrap();
@@ -396,4 +407,351 @@ fn kv_index_limit() {
     kv_index_fits(15, 279_620, 8, 128).expect("the largest addressable context rejected");
     let err = kv_index_fits(15, 279_621, 8, 128).unwrap_err();
     assert!(err.to_string().contains("4294967296"), "message does not name the limit: {err}");
+}
+
+// ---------------------------------------------------------------------------
+// Anchors, prefix reuse, generation, batch evaluation
+// ---------------------------------------------------------------------------
+
+/// Bit-equality bound for runs that take the same batches.
+const SAME_PARTITION_TOL: f32 = 1e-5;
+/// A restored prefix was prefilled in a different batch split from an
+/// unpartitioned cold run, so f16 rounding in the batched multiply differs.
+/// On the toy this alone moves logits by 1.5e-3 (one cut at 20 of 25 tokens)
+/// to 4.9e-3 (cuts every 4 tokens, `gpu_matches_cpu_chunked`), so the bound
+/// is the suite's batch tolerance, with argmax required to agree.
+const OTHER_PARTITION_TOL: f32 = BATCH_TOL;
+
+fn hints(base_end: Option<usize>, breakpoints: &[usize]) -> PromptHints {
+    PromptHints { base_end, breakpoints: breakpoints.to_vec(), ..Default::default() }
+}
+
+/// `n` distinct ordinary token ids (ids 0-17 are control and marker tokens).
+fn toks(n: usize, salt: u32) -> Vec<u32> {
+    (0..n as u32).map(|i| 18 + (i * 7 + salt * 13) % 260).collect()
+}
+
+fn cat(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut v = a.to_vec();
+    v.extend_from_slice(b);
+    v
+}
+
+/// Greedy tokens from `generate_stream`, with the sink accepting everything.
+fn generate(e: &mut Dory2Gpu, gpu: &Gpu, ids: &[u32], max_new: usize, sample: Option<(&SampleCfg, u64)>) -> (Vec<u32>, usize) {
+    let mut out = Vec::new();
+    let (n, cached) = e
+        .generate_stream(gpu, ids, max_new, sample, &mut |t| {
+            out.push(t);
+            true
+        })
+        .unwrap();
+    assert_eq!(n, out.len(), "generate_stream count differs from the tokens sent to the sink");
+    (out, cached)
+}
+
+#[test]
+fn anchor_restore_equals_cold() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let a = toks(30, 1);
+    // The first 20 tokens of `a`, then 5 that differ from a[20..25].
+    let b = cat(&a[..20], &[250, 251, 252, 253, 254]);
+    assert_ne!(a[20], b[20]);
+    for k in [1, 3] {
+        let mut e = engine(&gpu, &t, opts(k, 4, 32));
+        e.set_prompt_hints(hints(None, &[20]));
+        let (_, r0) = e.eval_logits(&gpu, &a).unwrap();
+        assert_eq!(r0, 0, "K={k}: a fresh engine reused tokens");
+        assert_eq!(e.n_tokens(), 30);
+        assert_eq!(e.reusable_prefix_len(&b), 20, "K={k}: reusable_prefix_len");
+        let (warm, reused) = e.eval_logits(&gpu, &b).unwrap();
+        assert_eq!(reused, 20, "K={k}: the anchor at 20 was not reused");
+        assert_eq!(e.last_prefix_report().restored_tokens, 20);
+        assert_eq!(e.n_tokens(), b.len());
+
+        let mut cold = engine(&gpu, &t, opts(k, 4, 32));
+        let cold_part = cold.prefill_partitioned(&gpu, &b, &[20]).unwrap();
+        let cold_one = engine(&gpu, &t, opts(k, 4, 32)).prefill(&gpu, &b).unwrap();
+        let (d_part, d_one) = (max_abs_diff(&warm, &cold_part), max_abs_diff(&warm, &cold_one));
+        println!("anchor_restore_equals_cold K={k}: vs cold [0, 20] {d_part:.3e}, vs cold one batch {d_one:.3e}");
+        assert!(d_part <= SAME_PARTITION_TOL, "K={k}: warm vs cold with the same partition {d_part:e}");
+        assert!(d_one <= OTHER_PARTITION_TOL, "K={k}: warm vs unpartitioned cold {d_one:e}");
+        assert_eq!(argmax(&warm), argmax(&cold_one), "K={k}: argmax differs from the unpartitioned cold run");
+        // The restored recurrent state carries on: the next step agrees too.
+        let tok = 18 + b'z' as u32;
+        let d_step = max_abs_diff(&e.step(&gpu, tok).unwrap(), &cold.step(&gpu, tok).unwrap());
+        assert!(d_step <= SAME_PARTITION_TOL, "K={k}: step after restore {d_step:e}");
+    }
+}
+
+#[test]
+fn no_anchor_means_cold() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let a = toks(30, 2);
+    let c = cat(&a[..10], &[260, 261, 262, 263, 264]);
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    e.eval_logits(&gpu, &a).unwrap();
+    assert_eq!(e.reusable_prefix_len(&c), 0);
+    let (l, reused) = e.eval_logits(&gpu, &c).unwrap();
+    assert_eq!(reused, 0, "reused tokens with no anchor at the shared prefix");
+    let want = engine(&gpu, &t, opts(2, 4, 32)).prefill(&gpu, &c).unwrap();
+    let d = max_abs_diff(&l, &want);
+    assert!(d <= SAME_PARTITION_TOL, "cold path differs from a fresh engine by {d:e}");
+}
+
+/// When the lane's history is a strict prefix of the prompt, only the rest
+/// is prefilled; an exact repeat of the history is not a strict prefix.
+#[test]
+fn history_prefix_continues() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let a = toks(30, 3);
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    e.eval_logits(&gpu, &a[..20]).unwrap();
+    assert_eq!(e.reusable_prefix_len(&a), 20);
+    let (l, reused) = e.eval_logits(&gpu, &a).unwrap();
+    assert_eq!(reused, 20);
+    let want = engine(&gpu, &t, opts(2, 4, 32)).prefill_partitioned(&gpu, &a, &[20]).unwrap();
+    assert!(max_abs_diff(&l, &want) <= SAME_PARTITION_TOL);
+    assert_eq!(e.reusable_prefix_len(&a), 0, "the whole history counted as a strict prefix of itself");
+    let (again, r2) = e.eval_logits(&gpu, &a).unwrap();
+    assert_eq!(r2, 0);
+    let cold = engine(&gpu, &t, opts(2, 4, 32)).prefill(&gpu, &a).unwrap();
+    assert!(max_abs_diff(&again, &cold) <= SAME_PARTITION_TOL);
+}
+
+#[test]
+fn base_anchor_is_pinned() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let base = toks(20, 4);
+    let tail = toks(40, 5);
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    // A growing conversation: prompt i is the base plus 4·i tokens, with its
+    // own breakpoint two tokens before its end. The first prompt also takes
+    // the pinned base anchor; each takes one more structural anchor, so the
+    // ring of 8 overflows and evicts.
+    let mut bps = Vec::new();
+    for i in 1..=10usize {
+        let p = cat(&base, &tail[..4 * i]);
+        let bp = 20 + 4 * i - 2;
+        bps.push(bp);
+        e.set_prompt_hints(hints(Some(20), &[bp]));
+        let (_, reused) = e.eval_logits(&gpu, &p).unwrap();
+        assert_eq!(reused, if i == 1 { 0 } else { 20 + 4 * (i - 1) }, "prompt {i}: the history did not continue");
+    }
+    e.set_prompt_hints(PromptHints::default());
+    // The oldest structural anchors were evicted (prompts 1-3); the fourth survives.
+    let at = |bp: usize| cat(&cat(&base, &tail[..bp - 20]), &[270, 271]);
+    assert_eq!(e.reusable_prefix_len(&at(bps[3])), bps[3], "the anchor of prompt 4 was evicted");
+    assert_eq!(e.reusable_prefix_len(&at(bps[2])), 20, "the anchor of prompt 3 survived 8 newer anchors");
+    // Only the base is shared: the pinned anchor is still there.
+    let fresh = cat(&base, &[272, 273, 274, 275]);
+    assert_eq!(e.reusable_prefix_len(&fresh), 20);
+    let (l, reused) = e.eval_logits(&gpu, &fresh).unwrap();
+    assert_eq!(reused, 20, "the pinned base anchor was evicted");
+    let want = engine(&gpu, &t, opts(2, 4, 32)).prefill_partitioned(&gpu, &fresh, &[20]).unwrap();
+    assert!(max_abs_diff(&l, &want) <= SAME_PARTITION_TOL);
+}
+
+/// Review Focus 2: a request after a loop change runs cold at the new count.
+#[test]
+fn loop_change_is_cold() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let a = toks(30, 6);
+    let h = hints(Some(16), &[20]);
+    let fresh2 = {
+        let mut f = engine(&gpu, &t, opts(2, 4, 32));
+        f.set_prompt_hints(h.clone());
+        f.eval_logits(&gpu, &a).unwrap().0
+    };
+    // Prefill at K=4, then switch to 2.
+    let mut e = engine(&gpu, &t, opts(4, 4, 32));
+    e.set_prompt_hints(h.clone());
+    e.eval_logits(&gpu, &a).unwrap();
+    e.set_loops(&gpu, 2).unwrap();
+    assert_eq!(e.reusable_prefix_len(&a), 0, "anchors taken at K=4 survived set_loops(2)");
+    let (l, reused) = e.eval_logits(&gpu, &a).unwrap();
+    assert_eq!(reused, 0);
+    assert!(max_abs_diff(&l, &fresh2) <= SAME_PARTITION_TOL, "after set_loops(2) differs from a fresh K=2 run");
+
+    // Default 2, a request at 4, then back to the default.
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    e.set_prompt_hints(h.clone());
+    e.eval_logits(&gpu, &a).unwrap();
+    e.set_loops(&gpu, 4).unwrap();
+    assert_eq!(e.eval_logits(&gpu, &a).unwrap().1, 0, "K=2 anchors reused at K=4");
+    e.set_loops(&gpu, 2).unwrap();
+    let (l, reused) = e.eval_logits(&gpu, &a).unwrap();
+    assert_eq!(reused, 0, "K=2 anchors survived a round trip through K=4");
+    assert!(max_abs_diff(&l, &fresh2) <= SAME_PARTITION_TOL, "2 -> 4 -> 2 differs from a fresh K=2 run");
+}
+
+#[test]
+fn overflow_recovers() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let a = toks(30, 7);
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    e.eval_logits(&gpu, &a).unwrap();
+    let long = toks(CTX + 1, 8);
+    let unchanged = |e: &Dory2Gpu, what: &str| {
+        assert_eq!(e.n_tokens(), a.len(), "{what} changed n_tokens");
+        assert_eq!(e.reusable_prefix_len(&cat(&a, &[19])), a.len(), "{what} changed the history");
+    };
+    assert!(e.eval_logits(&gpu, &long).is_err(), "eval_logits above ctx accepted");
+    unchanged(&e, "eval_logits above ctx");
+    let mut sunk = 0;
+    let r = e.generate_stream(&gpu, &cat(&a, &[19]), CTX - a.len(), None, &mut |_| {
+        sunk += 1;
+        true
+    });
+    assert!(r.is_err(), "ids.len() + max_new above ctx accepted");
+    assert_eq!(sunk, 0, "a rejected generation emitted tokens");
+    unchanged(&e, "generate_stream above ctx");
+    assert!(e.prime_prefix(&gpu, &long, true).is_err(), "prime_prefix above ctx accepted");
+    unchanged(&e, "prime_prefix above ctx");
+    assert!(e.eval_logits_batch(&gpu, &a, &[&toks(CTX - a.len() + 1, 9)]).is_err(), "batch above ctx accepted");
+    unchanged(&e, "eval_logits_batch above ctx");
+    assert!(e.eval_logits(&gpu, &cat(&a, &[9999])).is_err(), "a token outside the vocabulary accepted");
+    unchanged(&e, "an out-of-vocabulary token");
+
+    // The lane carries on where it was, and a cold prompt matches a fresh engine.
+    let ax = cat(&a, &[19]);
+    let (l, reused) = e.eval_logits(&gpu, &ax).unwrap();
+    assert_eq!(reused, a.len());
+    let want = engine(&gpu, &t, opts(2, 4, 32)).prefill_partitioned(&gpu, &ax, &[a.len()]).unwrap();
+    assert!(max_abs_diff(&l, &want) <= SAME_PARTITION_TOL);
+    let b = toks(25, 10);
+    let (l, reused) = e.eval_logits(&gpu, &b).unwrap();
+    assert_eq!(reused, 0);
+    assert!(max_abs_diff(&l, &engine(&gpu, &t, opts(2, 4, 32)).prefill(&gpu, &b).unwrap()) <= SAME_PARTITION_TOL);
+}
+
+#[test]
+fn stops_on_eos() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let ids = prompt();
+    for stop in [11u32, 2] {
+        let t = toy_biased(stop, 100.0);
+        let mut e = engine(&gpu, &t, opts(2, 4, 32));
+        let (got, _) = generate(&mut e, &gpu, &ids, 8, None);
+        assert_eq!(got, vec![stop], "greedy generation did not stop after id {stop}");
+        let cfg = SampleCfg { temp: 1.0, ..SampleCfg::greedy() };
+        let mut e = engine(&gpu, &t, opts(2, 4, 32));
+        let (got, _) = generate(&mut e, &gpu, &ids, 8, Some((&cfg, 3)));
+        assert_eq!(got, vec![stop], "sampled generation did not stop after id {stop}");
+    }
+}
+
+/// Greedy `generate_stream` is prefill then argmax-and-step; generated
+/// tokens extend the history; the sink can stop it; a seed fixes sampling.
+#[test]
+fn generate_matches_stepping() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let ids = prompt();
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    let (got, cached) = generate(&mut e, &gpu, &ids, 6, None);
+    assert_eq!(cached, 0);
+    let mut r = engine(&gpu, &t, opts(2, 4, 32));
+    let mut logits = r.prefill(&gpu, &ids).unwrap();
+    let mut want = Vec::new();
+    loop {
+        let tok = argmax(&logits) as u32;
+        want.push(tok);
+        if tok == 2 || tok == 11 || want.len() == 6 {
+            break;
+        }
+        logits = r.step(&gpu, tok).unwrap();
+    }
+    assert_eq!(got, want, "greedy generation differs from prefill + argmax steps");
+    // The emitted tokens but the last went through the lane.
+    assert_eq!(e.n_tokens(), ids.len() + got.len() - 1);
+    let next = cat(&cat(&ids, &got), &[19]);
+    assert_eq!(e.reusable_prefix_len(&next), ids.len() + got.len() - 1);
+    let (_, reused) = e.eval_logits(&gpu, &next).unwrap();
+    assert_eq!(reused, ids.len() + got.len() - 1, "generated tokens did not extend the history");
+
+    // The sink returning false stops generation after that token.
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    let mut seen = 0;
+    let (n, _) = e
+        .generate_stream(&gpu, &ids, 6, None, &mut |_| {
+            seen += 1;
+            seen < 2
+        })
+        .unwrap();
+    assert_eq!((n, seen), (2, 2));
+    assert_eq!(e.generate_stream(&gpu, &ids, 0, None, &mut |_| panic!("max_new 0 emitted")).unwrap(), (0, 0));
+
+    // Sampling is fixed by the seed.
+    let cfg = SampleCfg { temp: 1.5, ..SampleCfg::greedy() };
+    let s1 = generate(&mut engine(&gpu, &t, opts(2, 4, 32)), &gpu, &ids, 6, Some((&cfg, 42))).0;
+    let s2 = generate(&mut engine(&gpu, &t, opts(2, 4, 32)), &gpu, &ids, 6, Some((&cfg, 42))).0;
+    assert_eq!(s1, s2, "the same seed gave different samples");
+}
+
+#[test]
+fn empty_suffix_rejected() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    let p = toks(20, 11);
+    for sufs in [&[&[][..]][..], &[&[19u32, 20][..], &[][..]]] {
+        let err = e.eval_logits_batch(&gpu, &p, sufs).err().expect("empty suffix accepted");
+        assert!(err.to_string().contains("empty suffix in eval_logits_batch"), "{err}");
+    }
+    assert_eq!(e.n_tokens(), 0, "a rejected batch changed the lane");
+    assert_eq!(e.eval_logits_batch(&gpu, &p, &[]).unwrap().0.len(), 0);
+}
+
+/// `prime_prefix` primes `prefix` (or all but its last token without
+/// `allow_exact`) and anchors there; a later prompt restores it.
+#[test]
+fn prime_prefix_anchors() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let p = toks(24, 12);
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    assert_eq!(e.num_slots(), 1);
+    assert_eq!(e.prime_prefix(&gpu, &p, false).unwrap(), p.len() - 1);
+    assert_eq!(e.n_tokens(), p.len() - 1);
+    assert_eq!(e.prime_prefix(&gpu, &p, true).unwrap(), p.len());
+    assert_eq!(e.n_tokens(), p.len());
+    assert_eq!(e.prime_prefix(&gpu, &[], true).unwrap(), 0);
+    // Move the lane past the prefix, then come back to it. (A prompt that
+    // diverges before the anchor overwrites the KV the anchor relies on.)
+    e.eval_logits(&gpu, &cat(&p, &toks(10, 13))).unwrap();
+    let q = cat(&p, &[19, 20, 21]);
+    assert_eq!(e.reusable_prefix_len(&q), p.len());
+    let (l, reused) = e.eval_logits(&gpu, &q).unwrap();
+    assert_eq!(reused, p.len());
+    // Priming exact took [0, 23] then [23, 24].
+    let want = engine(&gpu, &t, opts(2, 4, 32)).prefill_partitioned(&gpu, &q, &[23, 24]).unwrap();
+    assert!(max_abs_diff(&l, &want) <= SAME_PARTITION_TOL);
+}
+
+/// A prompt that diverges before an anchor rewrites the KV under it, so the
+/// anchor goes; restoring it would pair its state with another prompt's KV.
+#[test]
+fn overwritten_anchor_is_dropped() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let a = toks(30, 14);
+    let b = cat(&a[..20], &[250, 251, 252, 253, 254]);
+    let mut e = engine(&gpu, &t, opts(2, 4, 32));
+    e.set_prompt_hints(hints(None, &[20]));
+    e.eval_logits(&gpu, &a).unwrap();
+    e.set_prompt_hints(PromptHints::default());
+    assert_eq!(e.reusable_prefix_len(&b), 20);
+    // Diverges at 10: cold, and its KV replaces a's from position 0.
+    e.eval_logits(&gpu, &cat(&a[..10], &toks(15, 15))).unwrap();
+    assert_eq!(e.reusable_prefix_len(&b), 0, "an anchor survived a rewrite of the KV below it");
+    let (l, reused) = e.eval_logits(&gpu, &b).unwrap();
+    assert_eq!(reused, 0);
+    assert!(max_abs_diff(&l, &engine(&gpu, &t, opts(2, 4, 32)).prefill(&gpu, &b).unwrap()) <= SAME_PARTITION_TOL);
 }

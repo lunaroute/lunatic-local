@@ -304,6 +304,10 @@ impl Dory2Config {
 /// engine's per-batch scratch is sized for `min(chunk, ctx)` tokens.
 pub const DORY2_DEFAULT_CHUNK: usize = 512;
 
+/// Prefix anchors a lane keeps: the pinned system-and-tools anchor and the
+/// newest others.
+pub const DORY2_ANCHOR_RING: usize = 8;
+
 /// Memory the Metal engine holds for `cfg` at `ctx` tokens with lanes sized
 /// for `max_loops`, with the default prefill chunk. It counts:
 ///
@@ -312,6 +316,9 @@ pub const DORY2_DEFAULT_CHUNK: usize = 512;
 /// - the f32 conditioning table for every loop count up to `max_loops`;
 /// - the f16 KV pool, one cache per attention visit (`per_loop` mode);
 /// - one DeltaProduct state and convolution tail per DeltaProduct visit;
+/// - the prefix-anchor ring at its worst case: [`DORY2_ANCHOR_RING`] anchors,
+///   each a copy of every DeltaProduct visit's state and tail at `max_loops`
+///   (allocated lazily, so a fresh engine holds less);
 /// - the per-batch scratch buffers and the logits row.
 ///
 /// The conditioning MLP and head weights are read once at load to build the
@@ -359,7 +366,7 @@ pub fn dory2_memory_bytes(cfg: &Dory2Config, ctx: usize, max_loops: usize) -> u6
         + d + v /* head input and logits */;
     let scratch = (scratch_f32 * 4 + n * qd * 2 /* f16 prefill attention output */ + 64) as u64;
 
-    weights + (cond * 4) as u64 + kv + states + scratch
+    weights + (cond * 4) as u64 + kv + states * (1 + DORY2_ANCHOR_RING as u64) + scratch
 }
 
 // ---------------------------------------------------------------------------
