@@ -2287,12 +2287,12 @@ kernel void main0(
     }
     for (uint b256 = 0u; b256 * 8u < n_blk32; ++b256) {
         if (FMT <= 3u || FMT == 5u || MOE_PRELOAD) {
-            load_b256_params(tid, eid, r_base, b256, pc.M, K, params, up_params, sh_p, sh_params);
+            load_b256_params(tid, eid, r_base, b256, pc.M, pc.K, params, up_params, sh_p, sh_params);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (uint ib = 0u; ib < 8u && b256 * 8u + ib < n_blk32; ++ib) {
             uint k0 = b256 * 256u + ib * 32u;
-            load_w32(tid, eid, r_base, b256, ib, pc.M, K, codes, params, up_codes, up_params, tab, sh_p, sh_ksigns, iq4_lut, sh_params, sh_a);
+            load_w32(tid, eid, r_base, b256, ib, pc.M, pc.K, codes, params, up_codes, up_params, tab, sh_p, sh_ksigns, iq4_lut, sh_params, sh_a);
             load_x32(tid, start_idx, cnt, cnt_pad8, k0, pc.K, pc.k_exp, xu, sh_tok_or_slot, sh_inv_xsc, sh_b);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg_active) {

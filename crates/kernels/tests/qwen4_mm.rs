@@ -593,10 +593,10 @@ fn qwen4_moe_mm_bn8_verify_tile_partial_256_block_q8() {
                 eprintln!("bn {bn} K {k} per_e {per_e}: gate max error relative to L1 {worst:.6}");
                 assert!(worst < 5e-3, "bn {bn} K {k} per_e {per_e} gate: {worst}");
 
-                // MODE 3 (down * rw, F32 out at the original slot): at BN=8 the kernel covers 2 * BM rows per group.
+                // MODE 3 (down * rw, F32 out at the original slot): at BN=8 the kernel covers 2 * BM rows per group off NAX.
                 let bo = gpu.alloc((n_slots * m * 4) as u64).unwrap();
                 let p3 = pipe_q4_moe_mm(&gpu, 3, Q4_MOE_Q8, bn, false, &bd, &bdp, &bx, &bs, &bt, &br, &bo).unwrap();
-                let gx = if bn == 8 { (m as u32).div_ceil(2 * bm) } else { (m as u32).div_ceil(bm) };
+                let gx = if bn == 8 && !gpu.has_nax() { (m as u32).div_ceil(2 * bm) } else { (m as u32).div_ceil(bm) };
                 gpu.run_items(&[Item::Dispatch2(&p3, bytemuck::bytes_of(&pc), gx, n_exp as u32, false)], 1).unwrap();
                 let mut down = vec![0.0f32; n_slots * m];
                 gpu.read_buf(&bo, bytemuck::cast_slice_mut(&mut down)).unwrap();
