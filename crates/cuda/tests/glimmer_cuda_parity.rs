@@ -3769,4 +3769,172 @@ fn glimmer_coalesced_swiglu_postnorm_and_bf16_ffn_gu_prefill_parity() -> Result<
     Ok(())
 }
 
+#[test]
+fn glimmer_fa2_q256_global_and_cp_async_q8_long_prefill_parity() -> Result<()> {
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        let mut names = HashSet::new();
+        for &(_, bytes) in tbl {
+            names.extend(cubin_kernel_names(bytes)?);
+        }
+        assert!(
+            names.contains("gl_attn_prefill_tc_q256"),
+            "{arch} missing gl_attn_prefill_tc_q256"
+        );
+        assert!(
+            names.contains("gl_attn_prefill_q8_tc"),
+            "{arch} missing gl_attn_prefill_q8_tc"
+        );
+    }
+
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_fa2_q256_global_and_cp_async_q8_long_prefill_parity: no CUDA GPU");
+        return Ok(());
+    }
+
+    let vocab = 512u32;
+    let tmp = tempfile::tempdir()?;
+    let max_abs_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let argmax = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap()
+    };
+
+    // Test both `Canonical::Nvfp4` (`out_q8 == null` direct `bf16x2` epilogue) and
+    // `Canonical::Q8` (`out_q8 != null` SMEM `Q8_1_16` epilogue across all 16 warps in `_q256`),
+    // across:
+    //  - 2,200 tokens with `chunk = 2048` (`2048 + 152` -> `pos0 = 0, m = 2048`, `pos0 + m >= 2048`),
+    //  - 2,200 tokens with `chunk = 1024` (`1024 + 1024 + 152` -> `pos0 = 1024, m = 1024` cross-chunk Global KV!),
+    //  - 2,205 tokens with `chunk = 2300` (`pos0 = 0, m = 2205` -> partial tail CTA `2205 % 16 = 13`, `2205 % 8 = 5`).
+    let prompt_2200: Vec<u32> = (0..2200u32).map(|i| (i * 31 + 7) % vocab).collect();
+    let prompt_2205: Vec<u32> = (0..2205u32).map(|i| (i * 29 + 11) % vocab).collect();
+
+    for &canon in &[Canonical::Nvfp4, Canonical::Q8] {
+        let tag = if canon == Canonical::Nvfp4 { "nvfp4" } else { "q8" };
+        let gguf_p = tmp.path().join(format!("glimmer_fa2_q256_{tag}.gguf"));
+        let qsc_p = tmp.path().join(format!("glimmer_fa2_q256_{tag}.qsc"));
+        write_glimmer_gguf(&gguf_p, 4, 256, 512, 32, 2, 128, 64, vocab, canon, false)?;
+        if canon == Canonical::Q8 {
+            // `finite_quant_blocks(Q8)` uses `d = 1/32` (`w in [-4, 4]`, saturating `softcap = 20`);
+            // rescale `Q8_0` block headers to `d = 1/256` (`w in [-0.5, 0.5]`, unsaturated below `softcap = 20`).
+            let g0 = Gguf::open(&gguf_p)?;
+            let q8_locs: Vec<(usize, usize)> = g0
+                .tensors
+                .iter()
+                .filter(|t| t.name != "token_embd.weight" && t.ty_raw == 8)
+                .map(|t| {
+                    let (_, off, len) = g0.tensor_file_location(&t.name).unwrap();
+                    (off as usize, len as usize)
+                })
+                .collect();
+            drop(g0);
+            let mut raw = std::fs::read(&gguf_p)?;
+            let d_bits = half::f16::from_f32(1.0 / 256.0).to_bits().to_le_bytes();
+            for (off, len) in q8_locs {
+                for blk in raw[off..off + len].chunks_exact_mut(34) {
+                    blk[0..2].copy_from_slice(&d_bits);
+                }
+            }
+            std::fs::write(&gguf_p, raw)?;
+        }
+        let g = Gguf::open(&gguf_p)?;
+        sidecar::build(&g, &qsc_p, 4096)?;
+        let sc = Sidecar::open(&qsc_p)?;
+
+        for &(chunk, prompt) in &[
+            (2048usize, prompt_2200.as_slice()),
+            (1024usize, prompt_2200.as_slice()),
+            (2300usize, prompt_2205.as_slice()),
+        ] {
+            // 1. Default `FP16` Global KV: `gl_attn_prefill_tc_q256` vs `LUNATIC_NO_FA2_Q256=1` (`gl_attn_prefill_tc`)
+            let mut eng_fp16 = GlimmerCuda::open_default(&g, &sc, 4096, chunk, true, None, 0, Some(0))?;
+            assert!(!eng_fp16.is_glob_kv_q8());
+            let (logits_q256, _) = eng_fp16.eval_logits(prompt)?;
+
+            let logits_q128 = {
+                unsafe { std::env::set_var("LUNATIC_NO_FA2_Q256", "1") };
+                let _g_no_q256 = EnvVarGuard("LUNATIC_NO_FA2_Q256");
+                eng_fp16.reset()?;
+                let (l, _) = eng_fp16.eval_logits(prompt)?;
+                l
+            };
+
+            let diff_q256 = max_abs_diff(&logits_q256, &logits_q128);
+            assert!(
+                diff_q256 < 1e-3,
+                "{canon:?} chunk={chunk} len={}: gl_attn_prefill_tc_q256 vs gl_attn_prefill_tc max_abs={diff_q256} >= 1e-3",
+                prompt.len()
+            );
+            assert_eq!(
+                argmax(&logits_q256),
+                argmax(&logits_q128),
+                "{canon:?} chunk={chunk} len={}: gl_attn_prefill_tc_q256 top-1 argmax mismatch",
+                prompt.len()
+            );
+
+            // 2. `LUNATIC_GLIMMER_KV_Q8=1` (`Q8_0` Global KV): 2-stage `cp.async` `gl_attn_prefill_q8_tc`
+            //    vs `FP16` Global KV prefill (`< 5e-2`, identical top-1 argmax).
+            let logits_kv_q8 = {
+                unsafe { std::env::set_var("LUNATIC_GLIMMER_KV_Q8", "1") };
+                let _g_kv_q8 = EnvVarGuard("LUNATIC_GLIMMER_KV_Q8");
+                let mut eng_q8 = GlimmerCuda::open_default(&g, &sc, 4096, chunk, false, None, 0, Some(0))?;
+                assert!(eng_q8.is_glob_kv_q8());
+                let (l, _) = eng_q8.eval_logits(prompt)?;
+                l
+            };
+
+            let diff_q8_vs_fp16 = max_abs_diff(&logits_kv_q8, &logits_q256);
+            assert!(
+                diff_q8_vs_fp16 < 5e-2,
+                "{canon:?} chunk={chunk} len={}: 2-stage gl_attn_prefill_q8_tc vs FP16 prefill max_abs={diff_q8_vs_fp16} >= 5e-2",
+                prompt.len()
+            );
+            assert_eq!(
+                argmax(&logits_kv_q8),
+                argmax(&logits_q256),
+                "{canon:?} chunk={chunk} len={}: 2-stage gl_attn_prefill_q8_tc top-1 argmax mismatch vs FP16 prefill",
+                prompt.len()
+            );
+        }
+
+        // 3. Direct `GlimmerCpu` F32 oracle parity on `300` tokens (`> n_swa = 64`, so `3` SWA layers wrap
+        //    and Global layer 3 exercises 10-tile 2-stage `cp.async` `gl_attn_prefill_q8_tc` across both
+        //    even `kh = 0` `0 mod 16` and odd `kh = 1` `8 mod 16` Global `Q8_0` KV heads!).
+        let sub_prompt = &prompt_2205[..300];
+        let cfg = GlimmerConfig::from_gguf(&g)?;
+        let mut cpu = GlimmerCpu::new(cfg);
+        let mut cpu_logits = Vec::new();
+        for &t in sub_prompt {
+            cpu_logits = cpu.step(&g, t)?;
+        }
+        let gpu_q8_logits = {
+            unsafe { std::env::set_var("LUNATIC_GLIMMER_KV_Q8", "1") };
+            let _g_kv_q8 = EnvVarGuard("LUNATIC_GLIMMER_KV_Q8");
+            let mut eng_q8 = GlimmerCuda::open_default(&g, &sc, 4096, 1024, false, None, 0, Some(0))?;
+            let (l, _) = eng_q8.eval_logits(sub_prompt)?;
+            l
+        };
+        let diff_cpu = max_abs_diff(&gpu_q8_logits, &cpu_logits);
+        assert!(
+            diff_cpu < 5e-2,
+            "{canon:?}: 2-stage gl_attn_prefill_q8_tc vs GlimmerCpu F32 oracle max_abs={diff_cpu} >= 5e-2"
+        );
+        assert_eq!(
+            argmax(&gpu_q8_logits),
+            argmax(&cpu_logits),
+            "{canon:?}: 2-stage gl_attn_prefill_q8_tc vs GlimmerCpu F32 oracle top-1 argmax mismatch"
+        );
+    }
+
+    Ok(())
+}
+
 

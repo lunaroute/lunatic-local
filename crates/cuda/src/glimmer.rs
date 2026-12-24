@@ -2124,6 +2124,20 @@ impl GlimmerCuda {
                         &pdl_cfg([nh as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
                         &mut aa,
                     )?;
+                } else if !lw.is_swa
+                    && !layer_kv_q8
+                    && self.kernels.sm.cc_num() >= 120
+                    && m >= 64
+                    && known_pos0 + m >= 2048
+                    && !env_flag("LUNATIC_NO_FA2_Q256")
+                {
+                    let toks_per_cta_256 = (256 / group).max(1);
+                    let gx = (m as u32).div_ceil(toks_per_cta_256 as u32);
+                    self.kernels.launch(
+                        "gl_attn_prefill_tc_q256",
+                        &LaunchConfig::new([gx, nkv as u32, 1], [512, 1, 1], &self.stream),
+                        &mut aa,
+                    )?;
                 } else {
                     let gx = (m as u32).div_ceil(toks_per_cta as u32);
                     let pf_kname = if layer_kv_q8 || (known_pos0 == 0 && m < 256) {
