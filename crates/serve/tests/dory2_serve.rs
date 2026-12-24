@@ -13,6 +13,24 @@ use std::sync::{Arc, Mutex};
 /// Byte token for `x` in the toy vocabulary (byte tokens are `18 + byte`).
 const X_TOKEN: u32 = 18 + b'x' as u32;
 
+/// Prompt for the cold-start comparison. It starts with `z`, a token no request in this test
+/// starts with, so no anchor or lane history is ever a prefix of it.
+fn reference_ids() -> Vec<u32> {
+    b"zq reference prompt for the cold-start check".iter().map(|&b| 18 + b as u32).collect()
+}
+
+/// Full logits after `reference_ids()` at whatever loop count the engine is at now, with no
+/// prompt hints. Both calls are cold and take the same batches: no anchor or history is a
+/// prefix of the prompt (it reuses 0 tokens, asserted), and with default hints prefill cuts no
+/// extra batch, so the partition is the same each time and the logits are bit-comparable.
+fn cold_reference_logits(eng: &Arc<Mutex<Engine>>) -> Vec<f32> {
+    let mut e = eng.lock().unwrap();
+    e.set_prompt_hints(prefix_cache::PromptHints::default());
+    let (logits, reused) = e.eval_logits(&reference_ids()).unwrap();
+    assert_eq!(reused, 0, "the reference evaluation must be cold");
+    logits
+}
+
 /// `(current, default, max)` loop counts of the shared engine.
 fn loops(eng: &Arc<Mutex<Engine>>) -> (u8, u8, u8) {
     eng.lock().unwrap().loop_state().expect("Dory engine has loop state")
@@ -48,6 +66,8 @@ fn dory2_live_http() -> anyhow::Result<()> {
     assert!(eng.backend_summary().contains("dory2"), "{}", eng.backend_summary());
     let shared = Arc::new(Mutex::new(eng));
     assert_eq!(loops(&shared), (2, 2, 4));
+    // Cold start at the default loop count, before any request names `num_loops`.
+    let cold_default = cold_reference_logits(&shared);
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
@@ -130,6 +150,9 @@ fn dory2_live_http() -> anyhow::Result<()> {
         assert_eq!(c, 200, "{b}");
         eprintln!("2. num_loops 4: {c} content={:?} loops={:?}", content(&b), loops(&shared));
         assert_eq!(loops(&shared).0, 4);
+        // The reference prompt can tell the loop counts apart: at 4 loops its logits differ.
+        let cold_at_4 = cold_reference_logits(&shared);
+        assert_ne!(cold_at_4, cold_default, "4-loop logits must differ from 2-loop logits");
 
         // 3. No `num_loops` after 4: back at the default, not the previous value.
         let sys = "You are a terse assistant on a toy model. Answer every question in as few words as you can manage.";
@@ -137,12 +160,24 @@ fn dory2_live_http() -> anyhow::Result<()> {
             {"role": "system", "content": sys},
             {"role": "user", "content": "First question?"}
         ]);
-        let (c, _, b) = chat(serde_json::json!({"messages": turn1})).await?;
+        let (c, _, b) = chat(serde_json::json!({"messages": turn1.clone()})).await?;
         assert_eq!(c, 200, "{b}");
         let reply1 = content(&b);
         eprintln!("3. default after 4: {c} content={reply1:?} loops={:?} usage={}", loops(&shared), b["usage"]);
+        // Same answer as a cold start at the default: the engine evaluates the reference prompt
+        // bit for bit as it did before any request named `num_loops` (full logits, so the toy's
+        // logit bias cannot hide a difference).
+        let after_default = cold_reference_logits(&shared);
+        let max_diff = after_default.iter().zip(&cold_default).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        eprintln!("3. reference logits vs cold start at the default: max |diff| = {max_diff:e}");
+        assert_eq!(after_default, cold_default, "a request without num_loops must match a cold start at the default");
         assert_eq!(loops(&shared).0, 2, "a request without num_loops must run at the server default");
-        assert_eq!(reply1, first, "same answer as the cold start at the default");
+
+        // The cold evaluation above overwrote the lane from position 0 and so dropped its
+        // anchors; send the first turn again so the follow-up has them.
+        let (c, _, b) = chat(serde_json::json!({"messages": turn1.clone()})).await?;
+        assert_eq!(c, 200, "{b}");
+        assert_eq!(content(&b), reply1);
 
         // 3b. The second turn of that conversation reuses a prefix. The assistant turn differs
         // from what the model generated, so the lane's live history is not a prefix of the new
