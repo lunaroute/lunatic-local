@@ -649,10 +649,24 @@ fn main() -> Result<()> {
                         let path = draft.as_deref().map(Path::new).filter(|_| n_draft != 0);
                         glimmer::info(&g, ctx, flag("--slots", 1), path, tp as u32)?;
                     } else {
-                        // Fail before the sidecar pass for layouts only CUDA loads (old-format Inkling).
-                        #[cfg(not(feature = "cuda"))]
-                        if let Some(arch) = g.meta.get_str("general.architecture") {
-                            model::config::ensure_loadable_arch(arch)?;
+                        // Fail before the sidecar pass for layouts only CUDA loads (old-format Inkling),
+                        // unless this process will actually dispatch the GGUF to CUDA. Mirrors
+                        // `prefer_cuda` in `serve::Engine::open_with_all_opts` so `vulkan,cuda`
+                        // builds running on Vulkan still reject the old layout up front.
+                        let cuda_loads = {
+                            #[cfg(feature = "cuda")]
+                            {
+                                !cfg!(feature = "vulkan") || tp > 1 || cuda::runtime::has_cuda_gpu()
+                            }
+                            #[cfg(not(feature = "cuda"))]
+                            {
+                                false
+                            }
+                        };
+                        if !cuda_loads {
+                            if let Some(arch) = g.meta.get_str("general.architecture") {
+                                model::config::ensure_loadable_arch(arch)?;
+                            }
                         }
                         #[cfg(feature = "vulkan")]
                         let skip_v1_for_moe_stream = {
