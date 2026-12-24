@@ -42,9 +42,18 @@ struct Toy {
 }
 
 fn toy() -> Toy {
+    toy_with(|_, _| {})
+}
+
+/// The toy checkpoint, with `patch(gguf, file bytes)` applied to the file
+/// before it is opened.
+fn toy_with(patch: impl FnOnce(&Gguf, &mut Vec<u8>)) -> Toy {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("toy.gguf");
     let cfg = write_toy_dory2_gguf(&path, &Dory2ToyOpts { seed: 7, logit_bias: None }).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    patch(&Gguf::open(&path).unwrap(), &mut bytes);
+    std::fs::write(&path, bytes).unwrap();
     let g = Gguf::open(&path).unwrap();
     sidecar::build(&g, &path.with_extension("qsc"), 16384).unwrap();
     let sc = Sidecar::open(&path.with_extension("qsc")).unwrap();
@@ -154,17 +163,17 @@ fn gpu_matches_cpu_chunked() {
         let ch = cpu_partitioned(&half, &mut sh, &ids, &chunk4);
         let mut se = exact.new_state(k);
         let ce = cpu_partitioned(&exact, &mut se, &ids, &chunk4);
-        // The single-batch partition, to show the chunk size reached the GPU.
-        let one = half.eval_last(&mut half.new_state(k), &ids).unwrap();
-        let (dh, de, d1) = (max_abs_diff(&g, &ch), max_abs_diff(&g, &ce), max_abs_diff(&g, &one));
-        let d_cpu = max_abs_diff(&ch, &one);
-        println!(
-            "gpu_matches_cpu_chunked K={k}: chunk 4 prefill vs half CPU (same partition) {dh:.3e}, vs exact CPU {de:.3e}, \
-             vs half CPU in one batch {d1:.3e} (CPU partitions differ by {d_cpu:.3e})"
-        );
+        let (dh, de) = (max_abs_diff(&g, &ch), max_abs_diff(&g, &ce));
+        println!("gpu_matches_cpu_chunked K={k}: chunk 4 prefill vs half CPU (same partition) {dh:.3e}, vs exact CPU {de:.3e}");
         assert!(dh <= BATCH_TOL, "K={k} chunked prefill: max abs diff {dh:e}");
         assert_eq!(argmax(&g), argmax(&ch), "K={k} chunked prefill: argmax differs");
-        assert!(dh < d1, "K={k}: GPU is no closer to the chunk-4 partition ({dh:e}) than to one batch ({d1:e})");
+        // The chunk size reached the batcher: chunk 4 is the same computation
+        // as explicit cuts every 4 tokens, and not the one-batch prefill.
+        let cut4 = engine(&gpu, &t, opts(k, 4, 32)).prefill_partitioned(&gpu, &ids, &chunk4).unwrap();
+        let one = engine(&gpu, &t, opts(k, 4, 32)).prefill(&gpu, &ids).unwrap();
+        println!("gpu_matches_cpu_chunked K={k}: GPU chunk 4 vs GPU one batch {:.3e}", max_abs_diff(&g, &one));
+        assert!(g == cut4, "K={k}: chunk 4 differs from cuts every 4 tokens");
+        assert!(g != one, "K={k}: chunk 4 gives the one-batch result");
         let mut worst = (0f32, 0f32);
         for (i, &id) in steps.iter().enumerate() {
             let g = e.step(&gpu, id).unwrap();
@@ -177,6 +186,22 @@ fn gpu_matches_cpu_chunked() {
         }
         assert_eq!(e.n_tokens(), ids.len() + steps.len());
         println!("gpu_matches_cpu_chunked K={k}: 6 steps after, worst vs half CPU {:.3e}, vs exact CPU {:.3e}", worst.0, worst.1);
+    }
+}
+
+#[test]
+fn chunk_one_is_stepping() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let ids = prompt();
+    for k in [1, 4] {
+        let pf = engine(&gpu, &t, opts(k, 4, 1)).prefill(&gpu, &ids).unwrap();
+        let mut e = engine(&gpu, &t, opts(k, 4, 32));
+        let mut st = Vec::new();
+        for &id in &ids {
+            st = e.step(&gpu, id).unwrap();
+        }
+        assert!(pf == st, "K={k}: prefill with chunk 1 differs from stepping");
     }
 }
 
@@ -317,4 +342,34 @@ fn memory_bytes_counts_lanes() {
     let lane = (c.attn_caches(4) - c.attn_caches(3)) as u64 * 2048 * kv_tok
         + (c.gdp_instances(4) - c.gdp_instances(3)) as u64 * st;
     assert!(l4 - l3 >= lane && l4 - l3 < lane + (1 << 20), "loop 4 adds {} bytes, lane is {lane}", l4 - l3);
+}
+
+/// A layer whose `relu²` output and the residual stream after it exceed the
+/// f16 range: the batched multiplies that read them get clamped operands, so
+/// the logits stay finite and agree with the half-mode CPU, which clamps the
+/// same way.
+#[test]
+fn f16_overflow_is_clamped() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy_with(|g, bytes| {
+        // Layer 1 is an MLP in the input block.
+        let (_, off, len) = g.tensor_file_location("blk.1.ffn_up.weight").unwrap();
+        for c in bytes[off as usize..(off + len) as usize].chunks_exact_mut(2) {
+            let v = half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32() * 4096.0;
+            c.copy_from_slice(&half::bf16::from_f32(v).to_bits().to_le_bytes());
+        }
+    });
+    let (half, exact) = (cpu(&t, true), cpu(&t, false));
+    let ids = prompt();
+    for k in [1, 2] {
+        let g = engine(&gpu, &t, opts(k, 4, 32)).prefill(&gpu, &ids).unwrap();
+        let ch = half.eval_last(&mut half.new_state(k), &ids).unwrap();
+        let ce = exact.eval_last(&mut exact.new_state(k), &ids).unwrap();
+        let (dh, de) = (max_abs_diff(&g, &ch), max_abs_diff(&g, &ce));
+        println!("f16_overflow_is_clamped K={k}: vs half CPU {dh:.3e}, vs exact CPU {de:.3e}");
+        assert!(dh <= BATCH_TOL, "K={k}: max abs diff vs half-mode CPU {dh:e}");
+        assert_eq!(argmax(&g), argmax(&ch), "K={k}: argmax differs");
+        // Not vacuous: the clamp changed the result (the exact CPU does not clamp).
+        assert!(de > 0.1, "K={k}: no value reached the f16 limit (diff vs exact CPU {de:e})");
+    }
 }

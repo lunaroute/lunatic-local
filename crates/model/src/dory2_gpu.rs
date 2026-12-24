@@ -996,10 +996,6 @@ impl Dory2Gpu {
         Ok(Some(logits))
     }
 
-    fn rows(&self, n: usize) -> u32 {
-        n as u32
-    }
-
     fn mat<'a>(&self, cmds: &mut Vec<Cmd<'a>>, p: &'a Proj, n: usize) {
         if n == 1 {
             cmds.push(Cmd::D(&p.gemv, p.gemv_push.clone(), p.gemv_gx, 1, 1));
@@ -1064,7 +1060,7 @@ impl Dory2Gpu {
         debug_assert!(visits.next().is_none());
         if want_logits {
             // The last row only, through the exact matrix-vector op.
-            let push = D2Push { row0: self.rows(n) - 1, eps: c.rms_eps, ..D2Push::new(1, d, 0) };
+            let push = D2Push { row0: n as u32 - 1, eps: c.rms_eps, ..D2Push::new(1, d, 0) };
             Self::row_op(cmds, &self.p_head_norm, push);
             self.mat(cmds, &self.head, 1);
         }
