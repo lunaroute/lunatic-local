@@ -13,6 +13,8 @@ enum Kv {
     F32(f32),
     Bool(bool),
     StrArr(Vec<String>),
+    /// Remove the key from the file.
+    Absent,
 }
 
 fn put_u32(v: &mut Vec<u8>, x: u32) {
@@ -51,6 +53,7 @@ fn write_meta_gguf(path: &Path, kvs: &[(String, Kv)]) {
                 put_u32(&mut b, 7);
                 b.push(u8::from(*x));
             }
+            Kv::Absent => unreachable!("filtered before writing"),
             Kv::StrArr(a) => {
                 put_u32(&mut b, 9);
                 put_u32(&mut b, 8);
@@ -70,6 +73,7 @@ fn real_kvs() -> Vec<(String, Kv)> {
     let u = |k: &str, v: u32| (format!("dory2.{k}"), Kv::U32(v));
     let mut tokens: Vec<String> = (0..300).map(|i| format!("t{i}")).collect();
     tokens[2] = "</s>".into();
+    tokens[11] = "<|im_end|>".into();
     vec![
         ("general.architecture".into(), Kv::Str("dory2".into())),
         u("block_count", 52),
@@ -106,6 +110,7 @@ fn load(dir: &Path, name: &str, overrides: Vec<(&str, Kv)>) -> anyhow::Result<Do
         let slot = kvs.iter_mut().find(|(kk, _)| kk == k).unwrap_or_else(|| panic!("no key {k}"));
         slot.1 = v;
     }
+    kvs.retain(|(_, v)| !matches!(v, Kv::Absent));
     let path = dir.join(name);
     write_meta_gguf(&path, &kvs);
     let g = Gguf::open(&path)?;
@@ -135,7 +140,7 @@ fn real_values_and_schedule() {
         (c.gdp_householder, c.gdp_key_heads, c.gdp_key_dim, c.gdp_val_heads, c.gdp_val_dim, c.gdp_conv_kernel),
         (3, 8, 64, 96, 32, 4)
     );
-    assert_eq!(c.eos_ids, vec![11, 2]);
+    assert_eq!(c.eos_ids, vec![2, 11]);
     let n = |k| c.layers.iter().filter(|&&l| l == k).count();
     assert_eq!(c.layers.len(), 52);
     assert_eq!(n(Dory2LayerKind::Gdp), 23);
@@ -199,4 +204,38 @@ fn rejects_head_size_not_multiple_of_16() {
 #[test]
 fn rejects_adapter_rank_not_multiple_of_32() {
     rejects(vec![("dory2.loop_adapter_rank", Kv::U32(8))], "dory2.loop_adapter_rank");
+}
+
+fn tokens_with(pairs: &[(usize, &str)]) -> Kv {
+    let mut t: Vec<String> = (0..300).map(|i| format!("t{i}")).collect();
+    for &(i, s) in pairs {
+        t[i] = s.into();
+    }
+    Kv::StrArr(t)
+}
+
+#[test]
+fn stop_tokens_come_from_the_token_list_without_eos_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = load(
+        dir.path(),
+        "eos.gguf",
+        vec![
+            ("tokenizer.ggml.tokens", tokens_with(&[(2, "</s>"), (11, "<|im_end|>")])),
+            ("tokenizer.ggml.eos_token_id", Kv::Absent),
+        ],
+    )
+    .unwrap();
+    assert_eq!(c.eos_ids, vec![2, 11]);
+}
+
+#[test]
+fn rejects_file_with_no_stop_tokens() {
+    rejects(
+        vec![
+            ("tokenizer.ggml.tokens", tokens_with(&[])),
+            ("tokenizer.ggml.eos_token_id", Kv::Absent),
+        ],
+        "tokenizer.ggml.tokens",
+    );
 }

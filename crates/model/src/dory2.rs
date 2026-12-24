@@ -187,15 +187,22 @@ impl Dory2Config {
             .get_str_array("tokenizer.ggml.tokens")
             .context("missing GGUF key tokenizer.ggml.tokens")?;
         let n_vocab = tokens.len();
-        let mut eos_ids = Vec::new();
+        let mut eos_ids: Vec<u32> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| *t == "</s>" || *t == "<|im_end|>")
+            .map(|(i, _)| i as u32)
+            .collect();
         if let Some(e) = m.get_u32("tokenizer.ggml.eos_token_id") {
             eos_ids.push(e);
         }
-        if let Some(i) = tokens.iter().position(|t| t == "</s>") {
-            let i = i as u32;
-            if !eos_ids.contains(&i) {
-                eos_ids.push(i);
-            }
+        eos_ids.sort_unstable();
+        eos_ids.dedup();
+        if eos_ids.is_empty() {
+            bail!(
+                "no stop tokens: tokenizer.ggml.tokens has neither </s> nor <|im_end|> and \
+                 tokenizer.ggml.eos_token_id is absent"
+            );
         }
 
         Ok(Self {
