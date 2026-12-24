@@ -3,7 +3,7 @@
 //! loop-conditioning tables, a plain-CPU f32 reference forward (the oracle for
 //! the Metal engine) and a synthetic toy checkpoint writer.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,6 +307,61 @@ pub const DORY2_DEFAULT_CHUNK: usize = 512;
 /// Prefix anchors a lane keeps: the pinned system-and-tools anchor and the
 /// newest others.
 pub const DORY2_ANCHOR_RING: usize = 8;
+
+/// Why the engine refuses the `last_loop` cache mode.
+pub const DORY2_LAST_LOOP_UNSUPPORTED: &str = "last_loop cache mode is not supported yet";
+
+impl Dory2KvMode {
+    /// The `LUNATIC_DORY_KV_MODE` spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Dory2KvMode::PerLoop => "per_loop",
+            Dory2KvMode::LastLoop => "last_loop",
+        }
+    }
+}
+
+/// Loop and cache-mode settings for a Dory 2 model, read from the
+/// `LUNATIC_DORY_*` variables. The Metal engine (`Dory2Opts::from_lookup`)
+/// and `lunatic-local info` both read them through here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dory2LoopSettings {
+    pub loops: usize,
+    pub max_loops: usize,
+    pub kv_mode: Dory2KvMode,
+}
+
+impl Dory2LoopSettings {
+    /// Reads `LUNATIC_DORY_LOOPS` (default 2), `LUNATIC_DORY_MAX_LOOPS`
+    /// (default 4, at most the file's `dory2.num_loops`, `file_max_loops`)
+    /// and `LUNATIC_DORY_KV_MODE` (`per_loop`, the default; `last_loop` is
+    /// not supported yet) through `lookup`, and validates them.
+    pub fn from_lookup(file_max_loops: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        ensure!(file_max_loops >= 1, "the model allows no loops (dory2.num_loops is 0)");
+        let num = |key: &str, default: usize| -> Result<usize> {
+            match lookup(key) {
+                None => Ok(default),
+                Some(v) => v.trim().parse::<usize>().with_context(|| format!("{key}={v:?} is not a whole number")),
+            }
+        };
+        let max_loops = num("LUNATIC_DORY_MAX_LOOPS", 4.min(file_max_loops))?;
+        ensure!(
+            (1..=file_max_loops).contains(&max_loops),
+            "LUNATIC_DORY_MAX_LOOPS={max_loops} is outside 1..={file_max_loops} (the model's dory2.num_loops)"
+        );
+        let loops = num("LUNATIC_DORY_LOOPS", 2.min(max_loops))?;
+        ensure!(
+            (1..=max_loops).contains(&loops),
+            "LUNATIC_DORY_LOOPS={loops} is outside 1..={max_loops} (LUNATIC_DORY_MAX_LOOPS)"
+        );
+        let kv_mode = match lookup("LUNATIC_DORY_KV_MODE").as_deref().map(str::trim) {
+            None | Some("per_loop") => Dory2KvMode::PerLoop,
+            Some("last_loop") => bail!("LUNATIC_DORY_KV_MODE=last_loop: {DORY2_LAST_LOOP_UNSUPPORTED}"),
+            Some(other) => bail!("LUNATIC_DORY_KV_MODE={other:?} is not per_loop or last_loop"),
+        };
+        Ok(Self { loops, max_loops, kv_mode })
+    }
+}
 
 /// Memory the Metal engine holds for `cfg` at `ctx` tokens with lanes sized
 /// for `max_loops`, with the default prefill chunk. It counts:
@@ -1804,4 +1859,43 @@ pub fn write_toy_dory2_gguf(path: &Path, opts: &Dory2ToyOpts) -> Result<Dory2Con
     write_gguf_file(path, &kvs, &w.tensors)?;
     let g = Gguf::open(path)?;
     Dory2Config::from_gguf(&g)
+}
+
+#[cfg(test)]
+mod loop_settings_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn loop_settings_from_lookup() {
+        let run = |vars: &[(&str, &str)]| {
+            let m: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Dory2LoopSettings::from_lookup(4, &|k: &str| m.get(k).cloned())
+        };
+        let d = run(&[]).unwrap();
+        assert_eq!((d.loops, d.max_loops, d.kv_mode), (2, 4, Dory2KvMode::PerLoop));
+        assert_eq!(run(&[("LUNATIC_DORY_LOOPS", "3")]).unwrap().loops, 3);
+        assert_eq!(run(&[("LUNATIC_DORY_LOOPS", " 3 ")]).unwrap().loops, 3);
+        assert_eq!(run(&[("LUNATIC_DORY_MAX_LOOPS", "2")]).unwrap().max_loops, 2);
+        assert_eq!(run(&[("LUNATIC_DORY_KV_MODE", "per_loop")]).unwrap().kv_mode, Dory2KvMode::PerLoop);
+        for bad in [
+            &[("LUNATIC_DORY_LOOPS", "0")][..],
+            &[("LUNATIC_DORY_LOOPS", "5")],
+            &[("LUNATIC_DORY_LOOPS", "two")],
+            &[("LUNATIC_DORY_LOOPS", "3"), ("LUNATIC_DORY_MAX_LOOPS", "2")],
+            &[("LUNATIC_DORY_MAX_LOOPS", "0")],
+            &[("LUNATIC_DORY_MAX_LOOPS", "5")],
+            &[("LUNATIC_DORY_KV_MODE", "bogus")],
+        ] {
+            assert!(run(bad).is_err(), "{bad:?} accepted");
+        }
+        let err = run(&[("LUNATIC_DORY_KV_MODE", "last_loop")]).unwrap_err();
+        assert!(err.to_string().contains(DORY2_LAST_LOOP_UNSUPPORTED), "{err}");
+        // A file that allows fewer loops caps the default maximum.
+        let small = Dory2LoopSettings::from_lookup(2, &|_| None).unwrap();
+        assert_eq!((small.loops, small.max_loops), (2, 2));
+        let one = Dory2LoopSettings::from_lookup(1, &|_| None).unwrap();
+        assert_eq!((one.loops, one.max_loops), (1, 1));
+        assert!(Dory2LoopSettings::from_lookup(0, &|_| None).is_err(), "a file with no loops accepted");
+    }
 }

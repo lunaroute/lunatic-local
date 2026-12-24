@@ -81,40 +81,14 @@ fn tokio_main(
     rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort, default_temperature))
 }
 
-/// Loop settings `serve` would use for a Dory 2 model, read from the same
-/// `LUNATIC_DORY_*` variables with the same defaults and bounds as the engine
-/// (`model::dory2_gpu::Dory2Opts::from_lookup`, which only exists on macOS, so
-/// `info` cannot call it).
-fn dory2_loop_settings(file_max_loops: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(usize, usize, &'static str)> {
-    let num = |key: &str, default: usize| -> Result<usize> {
-        match lookup(key) {
-            None => Ok(default),
-            Some(v) => v.trim().parse::<usize>().with_context(|| format!("{key}={v:?} is not a whole number")),
-        }
-    };
-    let max_loops = num("LUNATIC_DORY_MAX_LOOPS", 4.min(file_max_loops))?;
-    anyhow::ensure!(
-        (1..=file_max_loops).contains(&max_loops),
-        "LUNATIC_DORY_MAX_LOOPS={max_loops} is outside 1..={file_max_loops} (the model's dory2.num_loops)"
-    );
-    let loops = num("LUNATIC_DORY_LOOPS", 2.min(max_loops))?;
-    anyhow::ensure!(
-        (1..=max_loops).contains(&loops),
-        "LUNATIC_DORY_LOOPS={loops} is outside 1..={max_loops} (LUNATIC_DORY_MAX_LOOPS)"
-    );
-    let mode = match lookup("LUNATIC_DORY_KV_MODE").as_deref().map(str::trim) {
-        None | Some("per_loop") => "per_loop",
-        Some("last_loop") => anyhow::bail!("LUNATIC_DORY_KV_MODE=last_loop is not supported yet; use per_loop"),
-        Some(other) => anyhow::bail!("LUNATIC_DORY_KV_MODE={other:?} is not per_loop or last_loop"),
-    };
-    Ok((loops, max_loops, mode))
-}
-
-/// The `info` report for a Dory 2 GGUF: shape, loop settings and the memory
+/// The `info` report for a Dory 2 GGUF: shape, the loop settings `serve`
+/// would use (`Dory2LoopSettings`, which the engine reads too) and the memory
 /// estimate (`dory2_memory_bytes`) for this context length.
 fn dory2_info(name: &str, cfg: &model::dory2::Dory2Config, ctx: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String> {
     use model::dory2::Dory2LayerKind::*;
-    let (loops, max_loops, kv_mode) = dory2_loop_settings(cfg.max_loops, lookup)?;
+    let model::dory2::Dory2LoopSettings { loops, max_loops, kv_mode } =
+        model::dory2::Dory2LoopSettings::from_lookup(cfg.max_loops, lookup)?;
+    let kv_mode = kv_mode.name();
     let count = |k| cfg.layers.iter().filter(|l| **l == k).count();
     let bytes = model::dory2::dory2_memory_bytes(cfg, ctx, max_loops);
     let gib = bytes as f64 / (1u64 << 30) as f64;
@@ -1082,7 +1056,9 @@ mod tests {
         assert!(text.contains("loops 3 (default), max loops 3"), "{text}");
         assert!(text.contains(&format!("({want} bytes")), "{text}");
         let bad = |k: &str| (k == "LUNATIC_DORY_KV_MODE").then(|| "last_loop".to_string());
-        assert!(dory2_info("toy", &cfg_read, 4096, &bad).is_err());
+        // The same refusal `serve` gives at load.
+        let err = dory2_info("toy", &cfg_read, 4096, &bad).unwrap_err();
+        assert!(err.to_string().contains(model::dory2::DORY2_LAST_LOOP_UNSUPPORTED), "{err}");
         let too_many = |k: &str| (k == "LUNATIC_DORY_LOOPS").then(|| "5".to_string());
         assert!(dory2_info("toy", &cfg_read, 4096, &too_many).is_err());
         std::fs::remove_dir_all(&dir).ok();

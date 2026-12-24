@@ -20,8 +20,8 @@
 //! batches are encoded afresh each time.
 
 use crate::dory2::{
-    gdp_dims, tensor_f32, Dory2CondTables, Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2Visit, DORY2_ANCHOR_RING,
-    DORY2_DEFAULT_CHUNK, L2_EPS,
+    gdp_dims, tensor_f32, Dory2CondTables, Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2LoopSettings, Dory2Visit,
+    DORY2_ANCHOR_RING, DORY2_DEFAULT_CHUNK, DORY2_LAST_LOOP_UNSUPPORTED, L2_EPS,
 };
 use crate::sample::{argmax, sample as sample_tok, Rng, SampleCfg};
 use anyhow::{bail, ensure, Context, Result};
@@ -259,7 +259,6 @@ const MM_TILE: u32 = 64;
 const ATTN_SPLIT_K: u32 = 8;
 /// Query rows per threadgroup of the shared prefill attention on Metal.
 const ATTN_PF_ROWS: u32 = 32;
-const LAST_LOOP_UNSUPPORTED: &str = "last_loop cache mode is not supported yet";
 
 /// Push constants of OP 5-11. Matches `struct D2Push` in `dory2.metal`.
 #[repr(C)]
@@ -334,35 +333,12 @@ pub struct Dory2Opts {
 }
 
 impl Dory2Opts {
-    /// Reads `LUNATIC_DORY_LOOPS` (default 2), `LUNATIC_DORY_MAX_LOOPS`
-    /// (default 4, at most the file's `dory2.num_loops`) and
-    /// `LUNATIC_DORY_KV_MODE` (`per_loop`, the default; `last_loop` is not
-    /// supported yet) through `lookup`, and validates them.
+    /// The loop and cache-mode settings from [`Dory2LoopSettings::from_lookup`]
+    /// (the `LUNATIC_DORY_*` variables, read through `lookup`) at `ctx`
+    /// tokens, with the default prefill chunk.
     pub fn from_lookup(ctx: usize, file_max_loops: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
         ensure!(ctx >= 1, "context length must be at least 1");
-        ensure!(file_max_loops >= 1, "the model allows no loops (dory2.num_loops is 0)");
-        let num = |key: &str, default: usize| -> Result<usize> {
-            match lookup(key) {
-                None => Ok(default),
-                Some(v) => v.trim().parse::<usize>().with_context(|| format!("{key}={v:?} is not a whole number")),
-            }
-        };
-        let max_loops = num("LUNATIC_DORY_MAX_LOOPS", 4.min(file_max_loops))?;
-        ensure!(
-            (1..=file_max_loops).contains(&max_loops),
-            "LUNATIC_DORY_MAX_LOOPS={max_loops} is outside 1..={file_max_loops} (the model's dory2.num_loops)"
-        );
-        let loops = num("LUNATIC_DORY_LOOPS", 2.min(max_loops))?;
-        ensure!(
-            (1..=max_loops).contains(&loops),
-            "LUNATIC_DORY_LOOPS={loops} is outside 1..={max_loops} (LUNATIC_DORY_MAX_LOOPS)"
-        );
-        let mode = lookup("LUNATIC_DORY_KV_MODE");
-        let kv_mode = match mode.as_deref().map(str::trim) {
-            None | Some("per_loop") => Dory2KvMode::PerLoop,
-            Some("last_loop") => bail!("LUNATIC_DORY_KV_MODE=last_loop: {LAST_LOOP_UNSUPPORTED}"),
-            Some(other) => bail!("LUNATIC_DORY_KV_MODE={other:?} is not per_loop or last_loop"),
-        };
+        let Dory2LoopSettings { loops, max_loops, kv_mode } = Dory2LoopSettings::from_lookup(file_max_loops, lookup)?;
         Ok(Self { ctx, loops, max_loops, kv_mode, chunk: DORY2_DEFAULT_CHUNK.min(ctx) })
     }
 }
@@ -729,7 +705,7 @@ fn build_cond_table(cfg: &Dory2Config, tables: &Dory2CondTables, max_loops: usiz
 impl Dory2Gpu {
     pub fn new(gpu: &Gpu, g: &Gguf, qsc: &Sidecar, opts: Dory2Opts) -> Result<Self> {
         if opts.kv_mode == Dory2KvMode::LastLoop {
-            bail!(LAST_LOOP_UNSUPPORTED);
+            bail!(DORY2_LAST_LOOP_UNSUPPORTED);
         }
         let cfg = Dory2Config::from_gguf(g)?;
         ensure!(
@@ -916,17 +892,18 @@ impl Dory2Gpu {
             p_attn_d0,
             p_attn_d1,
         };
-        e.bind_schedule(gpu)?;
+        (e.schedule, e.visit_gdp) = e.bind_schedule(gpu, e.loops)?;
         e.reset_state(gpu)?;
         Ok(e)
     }
 
-    /// Visit order for the current loop count, and each DeltaProduct visit's
-    /// ops bound to its own state (a slot's layer depends on the loop count).
-    fn bind_schedule(&mut self, gpu: &Gpu) -> Result<()> {
-        self.schedule = self.cfg.schedule(self.loops);
+    /// Visit order for `loops`, and each DeltaProduct visit's ops bound to
+    /// its own state (a slot's layer depends on the loop count). Changes
+    /// nothing on the engine, so a failure leaves the bound schedule intact.
+    fn bind_schedule(&self, gpu: &Gpu, loops: usize) -> Result<(Vec<Dory2Visit>, Vec<Option<VisitGdp>>)> {
+        let schedule = self.cfg.schedule(loops);
         let mut visit_gdp: Vec<Option<VisitGdp>> = (0..self.gdp_states.len()).map(|_| None).collect();
-        for v in &self.schedule {
+        for v in &schedule {
             if let MixerG::Gdp(w) = &self.layers[v.layer].mixer {
                 let st = &self.gdp_states[v.slot];
                 let sc = &self.sc;
@@ -936,8 +913,7 @@ impl Dory2Gpu {
                 });
             }
         }
-        self.visit_gdp = visit_gdp;
-        Ok(())
+        Ok((schedule, visit_gdp))
     }
 
     pub fn loops(&self) -> usize {
@@ -964,7 +940,10 @@ impl Dory2Gpu {
 
     /// Switch loop count. A change resets the lane and drops every anchor
     /// (an anchor is valid only at the loop count it was taken at); the same
-    /// value is a no-op.
+    /// value is a no-op. The history and anchors go first and the new loop
+    /// count, schedule and bound ops are stored together once binding has
+    /// succeeded, so a failure leaves the old count with its own ops and no
+    /// state to reuse.
     pub fn set_loops(&mut self, gpu: &Gpu, loops: usize) -> Result<()> {
         ensure!(
             (1..=self.opts.max_loops).contains(&loops),
@@ -975,8 +954,11 @@ impl Dory2Gpu {
             return Ok(());
         }
         self.drop_anchors_beyond(0);
+        self.history.clear();
+        let (schedule, visit_gdp) = self.bind_schedule(gpu, loops)?;
         self.loops = loops;
-        self.bind_schedule(gpu)?;
+        self.schedule = schedule;
+        self.visit_gdp = visit_gdp;
         self.reset_state(gpu)
     }
 
@@ -1408,7 +1390,7 @@ impl Dory2Gpu {
             gpu.write_buf(&self.sc.segs, bytemuck::cast_slice(&seg))?;
         }
         let mut cmds = Vec::with_capacity(32 * self.schedule.len());
-        self.encode(&mut cmds, n, want_logits);
+        self.encode(&mut cmds, n, want_logits)?;
         let frame = GdpFrame::new(&self.cfg, n);
         let items: Vec<Item> = cmds
             .iter()
@@ -1446,7 +1428,7 @@ impl Dory2Gpu {
     }
 
     /// The whole forward for a batch of `n` tokens, in the design doc's order.
-    fn encode<'a>(&'a self, cmds: &mut Vec<Cmd<'a>>, n: usize, want_logits: bool) {
+    fn encode<'a>(&'a self, cmds: &mut Vec<Cmd<'a>>, n: usize, want_logits: bool) -> Result<()> {
         let c = &self.cfg;
         let d = c.n_embd;
         // Outputs feeding the batched multiply are clamped to the f16 range;
@@ -1457,7 +1439,7 @@ impl Dory2Gpu {
         let bytes = (n * d * 4) as u64;
 
         for _ in 0..c.n_input {
-            self.encode_layer(cmds, *visits.next().unwrap(), None, n, clamp);
+            self.encode_layer(cmds, *visits.next().unwrap(), None, n, clamp)?;
         }
         cmds.push(Cmd::Copy(&self.sc.x, &self.sc.h_in, bytes));
         cmds.push(Cmd::Copy(&self.sc.x, &self.sc.s, bytes));
@@ -1478,7 +1460,7 @@ impl Dory2Gpu {
             };
             Self::row_op(cmds, &self.p_entry, push);
             for lc in &lo.layers {
-                self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp);
+                self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp)?;
             }
             self.mat(cmds, &self.state_update, n);
             let prior = if k == 0 { 1.0 } else { 0.0 };
@@ -1486,7 +1468,7 @@ impl Dory2Gpu {
         }
         cmds.push(Cmd::Copy(&self.sc.s, &self.sc.x, bytes));
         for lc in &ck.output {
-            self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp);
+            self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp)?;
         }
         debug_assert!(visits.next().is_none());
         if want_logits {
@@ -1495,9 +1477,17 @@ impl Dory2Gpu {
             Self::row_op(cmds, &self.p_head_norm, push);
             self.mat(cmds, &self.head, 1);
         }
+        Ok(())
     }
 
-    fn encode_layer<'a>(&'a self, cmds: &mut Vec<Cmd<'a>>, visit: Dory2Visit, cond: Option<&LayerOff>, n: usize, clamp: u32) {
+    fn encode_layer<'a>(
+        &'a self,
+        cmds: &mut Vec<Cmd<'a>>,
+        visit: Dory2Visit,
+        cond: Option<&LayerOff>,
+        n: usize,
+        clamp: u32,
+    ) -> Result<()> {
         let c = &self.cfg;
         let d = c.n_embd;
         let lw = &self.layers[visit.layer];
@@ -1548,7 +1538,10 @@ impl Dory2Gpu {
                 for p in &w.proj {
                     self.mat(cmds, p, n);
                 }
-                let vg = self.visit_gdp[visit.slot].as_ref().expect("DeltaProduct visit without bound ops");
+                let vg = self.visit_gdp.get(visit.slot).and_then(Option::as_ref).with_context(|| {
+                    let (slot, layer) = (visit.slot, visit.layer);
+                    format!("DeltaProduct visit {slot} (layer {layer}) has no bound ops at {} loops", self.loops)
+                })?;
                 cmds.push(Cmd::Gdp(&vg.conv));
                 cmds.push(Cmd::Gdp(&w.prep));
                 cmds.push(Cmd::Gdp(&vg.recur));
@@ -1557,6 +1550,7 @@ impl Dory2Gpu {
             }
         }
         Self::elem_op(cmds, &self.p_resid, D2Push { off0: off.gate, ..D2Push::new(n, d, condf) });
+        Ok(())
     }
 }
 
