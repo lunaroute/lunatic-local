@@ -1720,17 +1720,13 @@ mod moe_bn_tests {
         if std::env::var("QWEN4_MOE_BN").is_ok() {
             return; // an explicit override is in force
         }
+        // BN=32 for chunks <= 768, BN=64 (`USE_SG1_MPP` 2x weight reuse on Metal) above it.
+        // `QWEN4_MOE_BN=16` still selects BN=16 on macOS.
+        assert_eq!(moe_bn_for(64), PF_MOE_BN_SMALL);
         assert_eq!(moe_bn_for(768), PF_MOE_BN_SMALL);
-        if cfg!(target_os = "macos") {
-            // M3 Max, pp4096 / pp8192: BN=32 reads 904 / 919 tok/s against BN=64's 826 / 780, with
-            // bit-identical logits (the tile width only groups tokens). Metal never takes BN=64.
-            assert_eq!(moe_bn_for(64), PF_MOE_BN_TINY);
-            assert_eq!(moe_bn_for(769), PF_MOE_BN_SMALL);
-            assert_eq!(moe_bn_for(4096), PF_MOE_BN_SMALL);
-        } else {
-            assert_eq!(moe_bn_for(769), PF_MOE_BN_LARGE);
-            assert_eq!(moe_bn_for(2048), PF_MOE_BN_LARGE);
-        }
+        assert_eq!(moe_bn_for(769), PF_MOE_BN_LARGE);
+        assert_eq!(moe_bn_for(2048), PF_MOE_BN_LARGE);
+        assert_eq!(moe_bn_for(4096), PF_MOE_BN_LARGE);
     }
 
     #[test]
