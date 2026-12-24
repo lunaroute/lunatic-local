@@ -3897,8 +3897,12 @@ fn glimmer_fa2_q256_global_and_cp_async_q8_long_prefill_parity() -> Result<()> {
             };
 
             let logits_q128 = {
-                unsafe { std::env::set_var("LUNATIC_NO_FA2_Q256", "1") };
+                unsafe {
+                    std::env::set_var("LUNATIC_NO_FA2_Q256", "1");
+                    std::env::set_var("LUNATIC_NO_MXFP8_FA3", "1");
+                }
                 let _g_no_q256 = EnvVarGuard("LUNATIC_NO_FA2_Q256");
+                let _g_no_fa3 = EnvVarGuard("LUNATIC_NO_MXFP8_FA3");
                 eng_fp16.reset()?;
                 let (l, _) = eng_fp16.eval_logits(prompt)?;
                 l
@@ -4855,5 +4859,440 @@ fn glimmer_w4a4_bf16_prefill_text_mm_and_dflash2_taps_parity() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn glimmer_mxfp8_fa3_swa_wrap_and_long_global_parity() -> Result<()> {
+    use cuda::params::{GlimmerAttnArgs, GlimmerDf2Args};
+    use cuda::runtime::{DeviceBuffer, LaunchConfig};
+
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_mxfp8_fa3_swa_wrap_and_long_global_parity: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping glimmer_mxfp8_fa3_swa_wrap_and_long_global_parity: requires sm_120+");
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let cosine = |a: &[f32], b: &[f32]| -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    };
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+    let argmax = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap()
+    };
+    let gen_f32 = |n: usize, seed: u64, step: f32| -> Vec<f32> {
+        let mut s = seed ^ 0xA5A5_5A5A_1234_5678;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let k = ((s & 0xFF) as i32) - 128;
+            out.push((k as f32) * step);
+        }
+        out
+    };
+
+    // Part A: Direct 1-layer kernel comparison (`gl_pack_kv_mxfp8_from_fp16_sm120` + `gl_attn_prefill_mxfp8_sm120`
+    // vs `gl_attn_prefill_tc`) across unaligned `pos0 = 37`, SWA wrap (`n_swa = 64`, `kv_len = 256`), Global (`n_swa = 0`),
+    // and both `BF16` I/O (`GL_ATTN_FLAG_BF16_IO`) and `FP32` I/O:
+    for &(is_swa, pos0, m, bf16_io) in &[
+        (false, 0usize, 140usize, true),
+        (false, 37usize, 133usize, false),
+        (true, 94usize, 131usize, true),
+    ] {
+        let nh = 32usize;
+        let nkv = 2usize;
+        let hd = 128usize;
+        let n_swa = if is_swa { 64i32 } else { 0 };
+        let kv_len = if is_swa { 256usize } else { 320usize };
+        let total_pos = pos0 + m;
+
+        let q_f32 = gen_f32(m * nh * hd, 8100 + pos0 as u64, 0.0078125);
+        let g_f32 = gen_f32(m * nh * hd, 8200 + m as u64, 0.015625);
+        let k_f32 = gen_f32(total_pos * nkv * hd, 8300 + (is_swa as u64), 0.0078125);
+        let v_f32 = gen_f32(total_pos * nkv * hd, 8400 + (bf16_io as u64), 0.001953125);
+
+        let slot_stride_u32 = 2 * nkv * 64;
+        // Fill FP16 KV with sentinel noise outside live slots so any out-of-range / stale SWA ring read fails loudly!
+        let mut fp16_kv_u32 = vec![0x6400_6400u32; kv_len * slot_stride_u32];
+        for kp in 0..total_pos {
+            let slot = if is_swa { kp % kv_len } else { kp };
+            for kh in 0..nkv {
+                let k_dst = slot * slot_stride_u32 + kh * 64;
+                let v_dst = slot * slot_stride_u32 + (nkv + kh) * 64;
+                for d2 in 0..64 {
+                    let k0 = half::f16::from_f32(k_f32[((kp * nkv + kh) * hd) + 2 * d2]).to_bits() as u32;
+                    let k1 = half::f16::from_f32(k_f32[((kp * nkv + kh) * hd) + 2 * d2 + 1]).to_bits() as u32;
+                    let v0 = half::f16::from_f32(v_f32[((kp * nkv + kh) * hd) + 2 * d2]).to_bits() as u32;
+                    let v1 = half::f16::from_f32(v_f32[((kp * nkv + kh) * hd) + 2 * d2 + 1]).to_bits() as u32;
+                    fp16_kv_u32[k_dst + d2] = k0 | (k1 << 16);
+                    fp16_kv_u32[v_dst + d2] = v0 | (v1 << 16);
+                }
+            }
+        }
+
+        let d_fp16_kv = DeviceBuffer::alloc(&ctx, fp16_kv_u32.len() * 4)?;
+        d_fp16_kv.write(0, bytemuck::cast_slice(&fp16_kv_u32))?;
+
+        let n_blk32 = kv_len / 32;
+        let shadow_bytes = n_blk32 * nkv * 8448;
+        let d_mxfp8_kv = DeviceBuffer::alloc(&ctx, shadow_bytes)?;
+        d_mxfp8_kv.write(0, &vec![0xFFu8; shadow_bytes])?;
+
+        let pack_start = if is_swa {
+            pos0.saturating_sub(n_swa as usize) & !31
+        } else {
+            0
+        };
+        let blk32_start = pack_start / 32;
+        let num_blks32 = total_pos.div_ceil(32) - blk32_start;
+        let mut pack_args = GlimmerDf2Args {
+            p0: d_fp16_kv.ptr(),
+            p1: d_mxfp8_kv.ptr(),
+            i0: 0,
+            i1: kv_len as i32,
+            i2: nkv as i32,
+            i3: i32::from(is_swa),
+            i4: blk32_start as i32,
+            i5: total_pos as i32,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch(
+                "gl_pack_kv_mxfp8_from_fp16_sm120",
+                &LaunchConfig::new([num_blks32 as u32, nkv as u32, 1], [128, 1, 1], &stream),
+                &mut pack_args,
+            )?;
+        }
+
+        let (d_q, d_gate) = if bf16_io {
+            let qb: Vec<u16> = q_f32.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect();
+            let gb: Vec<u16> = g_f32.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect();
+            let dq = DeviceBuffer::alloc(&ctx, qb.len() * 2)?;
+            let dg = DeviceBuffer::alloc(&ctx, gb.len() * 2)?;
+            dq.write(0, bytemuck::cast_slice(&qb))?;
+            dg.write(0, bytemuck::cast_slice(&gb))?;
+            (dq, dg)
+        } else {
+            let dq = DeviceBuffer::alloc(&ctx, q_f32.len() * 4)?;
+            let dg = DeviceBuffer::alloc(&ctx, g_f32.len() * 4)?;
+            dq.write(0, bytemuck::cast_slice(&q_f32))?;
+            dg.write(0, bytemuck::cast_slice(&g_f32))?;
+            (dq, dg)
+        };
+        let d_frame = DeviceBuffer::alloc(&ctx, 16)?;
+        d_frame.write(0, bytemuck::cast_slice(&[pos0 as u32, m as u32, 0u32, 0u32]))?;
+        let out_elems = m * nh * hd;
+        let d_out_ref = DeviceBuffer::alloc(&ctx, out_elems * 2)?;
+        let d_out_got = DeviceBuffer::alloc(&ctx, out_elems * 2)?;
+        let q8_blocks = out_elems / 16;
+        let d_q8_ref = DeviceBuffer::alloc(&ctx, out_elems)?;
+        let d_ds_ref = DeviceBuffer::alloc(&ctx, q8_blocks * 8)?;
+        let d_q8_got = DeviceBuffer::alloc(&ctx, out_elems)?;
+        let d_ds_got = DeviceBuffer::alloc(&ctx, q8_blocks * 8)?;
+
+        let flags = if bf16_io { 0x10_0000 } else { 0 };
+        let gx = (m as u32).div_ceil(8);
+        let mut aa_ref = GlimmerAttnArgs {
+            q_out: d_q.ptr(),
+            qkvg_or_q: 0,
+            k_in: 0,
+            v_in: 0,
+            gate_in: d_gate.ptr(),
+            qk_norms: 0,
+            kv_cache: d_fp16_kv.ptr(),
+            part_o: 0,
+            part_ml: 0,
+            out_bf16: d_out_ref.ptr(),
+            out_q8: if bf16_io { 0 } else { d_q8_ref.ptr() },
+            out_ds: if bf16_io { 0 } else { d_ds_ref.ptr() },
+            frame: d_frame.ptr(),
+            m: m as i32,
+            layer_slot: 0,
+            kv_len: kv_len as i32,
+            n_head: nh as i32,
+            n_kv: nkv as i32,
+            n_swa,
+            split_k_and_flags: flags,
+            gate_row_stride: (nh * hd) as i32,
+            eps: 1e-5,
+            rope_base: 500_000.0,
+            kq_scale: (hd as f32).powf(-0.5),
+            _pad: 0,
+        };
+        let mut aa_got = aa_ref;
+        aa_got.kv_cache = d_mxfp8_kv.ptr();
+        aa_got.out_bf16 = d_out_got.ptr();
+        aa_got.out_q8 = if bf16_io { 0 } else { d_q8_got.ptr() };
+        aa_got.out_ds = if bf16_io { 0 } else { d_ds_got.ptr() };
+
+        unsafe {
+            kernels.launch(
+                "gl_attn_prefill_tc",
+                &LaunchConfig::new([gx, nkv as u32, 1], [256, 1, 1], &stream),
+                &mut aa_ref,
+            )?;
+            kernels.launch(
+                "gl_attn_prefill_mxfp8_sm120",
+                &LaunchConfig::new([gx, nkv as u32, 1], [256, 1, 1], &stream),
+                &mut aa_got,
+            )?;
+        }
+        stream.synchronize()?;
+
+        let mut ref_u16 = vec![0u16; out_elems];
+        let mut got_u16 = vec![0u16; out_elems];
+        d_out_ref.read(0, bytemuck::cast_slice_mut(&mut ref_u16))?;
+        d_out_got.read(0, bytemuck::cast_slice_mut(&mut got_u16))?;
+        let ref_f: Vec<f32> = ref_u16.iter().map(|&u| half::bf16::from_bits(u).to_f32()).collect();
+        let got_f: Vec<f32> = got_u16.iter().map(|&u| half::bf16::from_bits(u).to_f32()).collect();
+        let cos = cosine(&got_f, &ref_f);
+        let diff = max_abs(&got_f, &ref_f);
+        eprintln!(
+            "  [gl_attn_prefill_mxfp8_sm120 1L swa={is_swa} pos0={pos0} m={m} bf16_io={bf16_io}] cos={cos:.7} max_abs={diff:.6}"
+        );
+        assert!(cos > 0.9988, "1L MXFP8 FA3 cosine={cos} <= 0.9988");
+        assert!(diff < 2.0e-2, "1L MXFP8 FA3 max_abs={diff} >= 2.0e-2");
+    }
+
+    // Part B: 300-token & 384-token multi-chunk prefill (`chunk = 128`, `n_swa = 64` so SWA wraps multiple times
+    // and Global spans 300..384 keys) + `chunk = 160` (`160 + 140`, both chunks >= 128):
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let qsc_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.qsc");
+    let n_embd = 256u32;
+    let vocab = 64u32;
+    let n_swa = 64u32;
+    write_glimmer_gguf(&gguf_p, 8, n_embd, 512, 32, 2, 128, n_swa, vocab, Canonical::Nvfp4, false)?;
+    {
+        let (out_sc_off, out_norm_off, out_norm_len) = {
+            let g_tmp = Gguf::open(&gguf_p)?;
+            let sc_off = g_tmp.tensor_file_location("output.scale")?.1 as usize;
+            let (_, n_off, n_len) = g_tmp.tensor_file_location("output_norm.weight")?;
+            (sc_off, n_off as usize, n_len as usize)
+        };
+        let mut raw_gguf = std::fs::read(&gguf_p)?;
+        raw_gguf[out_sc_off..out_sc_off + 4].copy_from_slice(&0.05f32.to_le_bytes());
+        for ch in raw_gguf[out_norm_off..out_norm_off + out_norm_len].chunks_exact_mut(4) {
+            let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) * 3.0;
+            ch.copy_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&gguf_p, &raw_gguf)?;
+    }
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+
+    for &(chunk_sz, prompt_len) in &[(128usize, 300usize), (128usize, 384usize), (160usize, 300usize)] {
+        let prompt: Vec<u32> = (0..prompt_len as u32).map(|i| (i * 19 + 7) % (vocab - 1)).collect();
+        let mut eng = GlimmerCuda::open_default(&g, &sc, 512, chunk_sz, true, None, 0, Some(0))?;
+        let (logits_fa3, _) = eng.eval_logits(&prompt)?;
+        let logits_fa2 = {
+            unsafe { std::env::set_var("LUNATIC_NO_MXFP8_FA3", "1") };
+            let _guard = EnvVarGuard("LUNATIC_NO_MXFP8_FA3");
+            eng.reset()?;
+            let (l, _) = eng.eval_logits(&prompt)?;
+            l
+        };
+        if sm == Sm::Sm121a {
+            assert_ne!(
+                logits_fa3, logits_fa2,
+                "MXFP8 FA3 must activate on Sm121a for m >= 128 (chunk={chunk_sz} len={prompt_len})"
+            );
+        }
+        let cos = cosine(&logits_fa3, &logits_fa2);
+        let diff = max_abs(&logits_fa3, &logits_fa2);
+        eprintln!(
+            "  [glimmer_mxfp8_fa3 chunk={chunk_sz} len={prompt_len}] cos={cos:.7} max_abs={diff:.6} top1_eq={}",
+            argmax(&logits_fa3) == argmax(&logits_fa2)
+        );
+        assert!(cos > 0.9995, "chunk={chunk_sz} len={prompt_len} cosine={cos} <= 0.9995");
+        assert!(diff < 2.5e-2, "chunk={chunk_sz} len={prompt_len} max_abs={diff} >= 2.5e-2");
+        assert_eq!(
+            argmax(&logits_fa3),
+            argmax(&logits_fa2),
+            "chunk={chunk_sz} len={prompt_len} greedy argmax mismatch"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn glimmer_mxfp8_fa3_unaligned_decode_gap_and_prefix_restore_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_mxfp8_fa3_unaligned_decode_gap_and_prefix_restore_parity: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping glimmer_mxfp8_fa3_unaligned_decode_gap_and_prefix_restore_parity: requires sm_120+");
+        return Ok(());
+    }
+
+    let cosine = |a: &[f32], b: &[f32]| -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    };
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.gguf");
+    let qsc_p = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4.qsc");
+    let vocab = 64u32;
+    let n_swa = 64u32;
+    write_glimmer_gguf(&gguf_p, 8, 256, 512, 32, 2, 128, n_swa, vocab, Canonical::Nvfp4, false)?;
+    {
+        let (out_sc_off, out_norm_off, out_norm_len) = {
+            let g_tmp = Gguf::open(&gguf_p)?;
+            let sc_off = g_tmp.tensor_file_location("output.scale")?.1 as usize;
+            let (_, n_off, n_len) = g_tmp.tensor_file_location("output_norm.weight")?;
+            (sc_off, n_off as usize, n_len as usize)
+        };
+        let mut raw_gguf = std::fs::read(&gguf_p)?;
+        raw_gguf[out_sc_off..out_sc_off + 4].copy_from_slice(&0.05f32.to_le_bytes());
+        for ch in raw_gguf[out_norm_off..out_norm_off + out_norm_len].chunks_exact_mut(4) {
+            let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) * 3.0;
+            ch.copy_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&gguf_p, &raw_gguf)?;
+    }
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+
+    let mut eng = GlimmerCuda::open_default(&g, &sc, 512, 256, true, None, 0, Some(0))?;
+    let cold_fp16_oracle = |ids: &[u32]| -> Result<Vec<f32>> {
+        unsafe { std::env::set_var("LUNATIC_NO_MXFP8_FA3", "1") };
+        let _guard = EnvVarGuard("LUNATIC_NO_MXFP8_FA3");
+        let mut ref_eng = GlimmerCuda::open_default(&g, &sc, 512, 256, true, None, 0, Some(0))?;
+        let (l, _) = ref_eng.eval_logits(ids)?;
+        Ok(l)
+    };
+
+    // 1. Prefill 140 tokens (`Prompt A`), save `PrefixSlot`, decode 17 tokens via `step_m1` (`pos0 = 157`,
+    //    `157 % 32 == 29` with 17 FP16-only decode KV rows), save `PrefixSlot`, then prefill 160 follow-up tokens `[157..317)`:
+    let prompt_a: Vec<u32> = (0..140u32).map(|i| (i * 11 + 3) % (vocab - 1)).collect();
+    let decode_17: Vec<u32> = (0..17u32).map(|i| (i * 7 + 19) % (vocab - 1)).collect();
+    let followup_160: Vec<u32> = (0..160u32).map(|i| (i * 17 + 5) % (vocab - 1)).collect();
+
+    let (_logits_a, hit0) = eng.eval_logits(&prompt_a)?;
+    assert_eq!(hit0, 0);
+    eng.save_prefix_ckpt()?;
+
+    for (i, &tok) in decode_17.iter().enumerate() {
+        let _ = eng.step_m1(tok, 140 + i)?;
+    }
+    eng.save_prefix_ckpt()?;
+
+    let mut full_317 = prompt_a.clone();
+    full_317.extend_from_slice(&decode_17);
+    full_317.extend_from_slice(&followup_160);
+    let (logits_317_got, hit_157) = eng.eval_logits(&full_317)?;
+    assert_eq!(hit_157, 157, "expected PrefixSlot hit at pos0=157 after 17 step_m1 tokens");
+    let logits_317_same_seq_fa2 = {
+        unsafe { std::env::set_var("LUNATIC_NO_MXFP8_FA3", "1") };
+        let _guard = EnvVarGuard("LUNATIC_NO_MXFP8_FA3");
+        let mut seq_eng = GlimmerCuda::open_default(&g, &sc, 512, 256, true, None, 0, Some(0))?;
+        let _ = seq_eng.eval_logits(&prompt_a)?;
+        seq_eng.save_prefix_ckpt()?;
+        for (i, &tok) in decode_17.iter().enumerate() {
+            let _ = seq_eng.step_m1(tok, 140 + i)?;
+        }
+        seq_eng.save_prefix_ckpt()?;
+        let (l, h) = seq_eng.eval_logits(&full_317)?;
+        assert_eq!(h, 157);
+        l
+    };
+    if sm == Sm::Sm121a {
+        assert_ne!(
+            logits_317_got, logits_317_same_seq_fa2,
+            "MXFP8 FA3 must activate on Sm121a for Turn-2 m=160 >= 128"
+        );
+    }
+    let logits_317_ref = cold_fp16_oracle(&full_317)?;
+    let cos_317 = cosine(&logits_317_got, &logits_317_ref);
+    let diff_317 = max_abs(&logits_317_got, &logits_317_ref);
+    eprintln!("  [decode_gap pos0=157->317] cos={cos_317:.7} max_abs={diff_317:.6}");
+    assert!(cos_317 > 0.9995, "decode-gap 157->317 cosine={cos_317} <= 0.9995");
+    assert!(diff_317 < 2.5e-2, "decode-gap 157->317 max_abs={diff_317} >= 2.5e-2");
+
+    // 2. Run an ephemeral multi-question `eval_logits_batch` on a DIFFERENT prompt `Prompt B` (`200` tokens total,
+    //    stashing Prompt A's Global KV, overwriting `pos = 0..200` in both FP16 & MXFP8 shadow, then popping Prompt A's
+    //    Global KV), followed by restoring `Prompt A` (`hit = 140`) + `160`-token Turn 2 (`[140..300)`):
+    let prompt_b_pfx: Vec<u32> = (0..160u32).map(|i| (i * 29 + 41) % (vocab - 1)).collect();
+    let suf_b0: Vec<u32> = (0..40u32).map(|i| (i * 5 + 1) % (vocab - 1)).collect();
+    let suf_b1: Vec<u32> = (0..40u32).map(|i| (i * 13 + 9) % (vocab - 1)).collect();
+    let batch_b = eng.eval_logits_batch(&prompt_b_pfx, &[&suf_b0, &suf_b1])?;
+    let mut full_b0 = prompt_b_pfx.clone();
+    full_b0.extend_from_slice(&suf_b0);
+    let ref_b0 = cold_fp16_oracle(&full_b0)?;
+    assert!(
+        cosine(&batch_b[0], &ref_b0) > 0.9995,
+        "Prompt B batch[0] cosine={} <= 0.9995",
+        cosine(&batch_b[0], &ref_b0)
+    );
+
+    let turn2_160: Vec<u32> = (0..160u32).map(|i| (i * 23 + 13) % (vocab - 1)).collect();
+    let mut full_a_turn2 = prompt_a.clone();
+    full_a_turn2.extend_from_slice(&turn2_160);
+    let (logits_turn2_got, hit_140) = eng.eval_logits(&full_a_turn2)?;
+    assert_eq!(hit_140, 140, "Prompt A PrefixSlot must restore at hit=140 after Prompt B batch");
+    let logits_turn2_ref = cold_fp16_oracle(&full_a_turn2)?;
+    let cos_turn2 = cosine(&logits_turn2_got, &logits_turn2_ref);
+    let diff_turn2 = max_abs(&logits_turn2_got, &logits_turn2_ref);
+    eprintln!("  [PrefixSlot restore Prompt A 140->300 after Prompt B] cos={cos_turn2:.7} max_abs={diff_turn2:.6}");
+    assert!(cos_turn2 > 0.9995, "Prompt A restore 140->300 cosine={cos_turn2} <= 0.9995");
+    assert!(diff_turn2 < 2.5e-2, "Prompt A restore 140->300 max_abs={diff_turn2} >= 2.5e-2");
+
+    // 3. Direct `eval_logits` on `Prompt B` (`200` tokens overwriting `pos = 0..200`, `hit = 0`) -> 0 stale Prompt A leakage:
+    let prompt_b_200: Vec<u32> = (0..200u32).map(|i| (i * 31 + 27) % (vocab - 1)).collect();
+    let (logits_b200_got, hit_b) = eng.eval_logits(&prompt_b_200)?;
+    assert_eq!(hit_b, 0);
+    let logits_b200_ref = cold_fp16_oracle(&prompt_b_200)?;
+    let cos_b200 = cosine(&logits_b200_got, &logits_b200_ref);
+    let diff_b200 = max_abs(&logits_b200_got, &logits_b200_ref);
+    eprintln!("  [Prompt B overwrite pos=0..200] cos={cos_b200:.7} max_abs={diff_b200:.6}");
+    assert!(cos_b200 > 0.9995, "Prompt B 200-tok overwrite cosine={cos_b200} <= 0.9995");
+    assert!(diff_b200 < 2.5e-2, "Prompt B 200-tok overwrite max_abs={diff_b200} >= 2.5e-2");
+
+    Ok(())
+}
+
 
 

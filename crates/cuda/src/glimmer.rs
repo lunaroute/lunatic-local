@@ -9,7 +9,7 @@
 
 use crate::glimmer_dflash2::{GlimmerDFlash2Config, GlimmerDFlash2Cuda};
 use crate::glimmer_q4k::{GlimmerTpComm, GlimmerTpEndpoints};
-use crate::params::{GlimmerAttnArgs, GlimmerElemArgs, GlimmerHeadArgs, Ink2VocabRedArgs};
+use crate::params::{GlimmerAttnArgs, GlimmerDf2Args, GlimmerElemArgs, GlimmerHeadArgs, Ink2VocabRedArgs};
 use crate::qsc_cuda::{pdl_cfg, QscLinear};
 use crate::runner::{
     env_flag, inkling_sample_seed, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats,
@@ -26,7 +26,7 @@ use model::glimmer_vk::GlimmerConfig;
 use model::suffix::{suffix_enabled, SuffixDrafter};
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 
 #[derive(Clone, Copy, Debug)]
@@ -862,6 +862,13 @@ enum GlimmerHeadMode {
     AllLogitsScaled,
 }
 
+const GLIMMER_MXFP8_BLK32_HEAD_BYTES: usize = 8448;
+
+struct GlimmerMxfp8KvShadow {
+    d_swa: DeviceBuffer,
+    d_glob: DeviceBuffer,
+}
+
 pub struct GlimmerCuda {
     dev: Device,
     pub sm: Sm,
@@ -882,6 +889,9 @@ pub struct GlimmerCuda {
     d_kv_swa: DeviceBuffer,
     swa_kv_bytes: usize,
     d_kv_glob: DeviceBuffer,
+    mxfp8_kv_shadow: Option<GlimmerMxfp8KvShadow>,
+    mxfp8_glob_valid_pos: AtomicUsize,
+    mxfp8_swa_valid_pos: AtomicUsize,
     prefix_slots: Vec<GlimmerPrefixSlot>,
     prefix_tick: u64,
     tok_hist: Vec<u32>,
@@ -1071,6 +1081,7 @@ impl GlimmerCuda {
                                 r1.gpu_kv_tokens.truncate(len);
                                 r1.gpu_kv_mm_digests.truncate(len);
                             }
+                            r1.clamp_mxfp8_shadow(len);
                             Ok(())
                         }
                         GlWorkerCmd::StashChatGlob { pfx, max_dirty } => {
@@ -1217,7 +1228,7 @@ impl GlimmerCuda {
         let eff_chunk = chunk.clamp(16, max_ch).min(ctx_aligned).max(16);
         let nkv = local.nkv(&cfg);
         let swa_head_u32 = 64usize; // Local SWA-2048 window is ALWAYS uncompressed FP16 (Spec 5.3)
-        let swa_ring_len = cfg.n_swa as usize + eff_chunk.max(GLIMMER_MAX_BURST_M);
+        let swa_ring_len = (cfg.n_swa as usize + eff_chunk.max(GLIMMER_MAX_BURST_M) + 64).next_multiple_of(32);
         let swa_kv_bytes = (cfg.n_swa_layers() * swa_ring_len * 2 * nkv * swa_head_u32 * 4).max(16);
         let fp16_glob_bytes = cfg.n_global_layers() * ctx_aligned * 2 * nkv * 64 * 4;
         let weights_bytes = weights.allocated_bytes();
@@ -1315,8 +1326,34 @@ impl GlimmerCuda {
                 last_used_tick: 0,
             });
         }
+        let prefix_snap_total = n_prefix_slots.saturating_mul(slot_snap_bytes);
+        let free_after_prefix = free_after_kv.saturating_sub(prefix_snap_total);
+        let swa_shadow_bytes = (cfg.n_swa_layers()
+            * (swa_ring_len / 32)
+            * nkv
+            * GLIMMER_MXFP8_BLK32_HEAD_BYTES)
+            .max(16);
+        let glob_shadow_bytes = (cfg.n_global_layers()
+            * (ctx_aligned / 32)
+            * nkv
+            * GLIMMER_MXFP8_BLK32_HEAD_BYTES)
+            .max(16);
+        let shadow_total_bytes = swa_shadow_bytes.saturating_add(glob_shadow_bytes);
+        let (mxfp8_kv_shadow, mxfp8_alloc_bytes) = if sm == Sm::Sm121a
+            && !glob_kv_q8
+            && cfg.head_dim == 128
+            && free_after_prefix >= shadow_total_bytes.saturating_add(2 * GIB)
+        {
+            let d_swa = DeviceBuffer::alloc(&ctx, swa_shadow_bytes)?;
+            let d_glob = DeviceBuffer::alloc(&ctx, glob_shadow_bytes)?;
+            (Some(GlimmerMxfp8KvShadow { d_swa, d_glob }), shadow_total_bytes)
+        } else {
+            (None, 0usize)
+        };
         let uma_allocated_bytes = if is_uma_sm121a {
-            used_after_kv.saturating_add(n_prefix_slots.saturating_mul(slot_snap_bytes))
+            used_after_kv
+                .saturating_add(prefix_snap_total)
+                .saturating_add(mxfp8_alloc_bytes)
         } else {
             0
         };
@@ -1341,6 +1378,9 @@ impl GlimmerCuda {
             d_kv_swa,
             swa_kv_bytes,
             d_kv_glob,
+            mxfp8_kv_shadow,
+            mxfp8_glob_valid_pos: AtomicUsize::new(0),
+            mxfp8_swa_valid_pos: AtomicUsize::new(0),
             prefix_slots,
             prefix_tick: 0,
             tok_hist: Vec::new(),
@@ -1510,12 +1550,29 @@ impl GlimmerCuda {
         )
     }
 
+    fn invalidate_mxfp8_shadow(&self) {
+        self.mxfp8_glob_valid_pos.store(0, Ordering::Relaxed);
+        self.mxfp8_swa_valid_pos.store(0, Ordering::Relaxed);
+    }
+
+    fn clamp_mxfp8_shadow(&self, pos: usize) {
+        let pg = self.mxfp8_glob_valid_pos.load(Ordering::Relaxed);
+        if pg > pos {
+            self.mxfp8_glob_valid_pos.store(pos, Ordering::Relaxed);
+        }
+        let ps = self.mxfp8_swa_valid_pos.load(Ordering::Relaxed);
+        if ps > pos {
+            self.mxfp8_swa_valid_pos.store(pos, Ordering::Relaxed);
+        }
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         if let Some(r1) = &self.rank1 {
             let (ack_tx, ack_rx) = mpsc::sync_channel(1);
             r1.send(GlWorkerCmd::Reset(ack_tx))?;
             ack_rx.recv().context("GlimmerCuda TP=2 rank-1 reset ack closed")??;
         }
+        self.invalidate_mxfp8_shadow();
         self.tok_hist.clear();
         self.tok_mm_digests.clear();
         self.gpu_kv_tokens.clear();
@@ -1538,12 +1595,14 @@ impl GlimmerCuda {
     }
 
     fn rewind_swa_only(&mut self) {
+        self.mxfp8_swa_valid_pos.store(0, Ordering::Relaxed);
         self.tok_hist.clear();
         self.tok_mm_digests.clear();
         self.last_prefix_hit = 0;
     }
 
     fn rewind_to_zero_local(&mut self) -> Result<()> {
+        self.invalidate_mxfp8_shadow();
         self.rewind_swa_only();
         self.gpu_kv_tokens.clear();
         self.gpu_kv_mm_digests.clear();
@@ -1696,6 +1755,7 @@ impl GlimmerCuda {
         }
         self.gpu_kv_tokens = stashed.saved_tokens;
         self.gpu_kv_mm_digests = stashed.saved_mm_digests;
+        self.invalidate_mxfp8_shadow();
         self.rewind_swa_only();
         for ps in &mut self.prefix_slots {
             if ps.ephemeral
@@ -1729,6 +1789,7 @@ impl GlimmerCuda {
         if self.gpu_kv_tokens.len() > pos0 {
             self.gpu_kv_tokens.truncate(pos0);
             self.gpu_kv_mm_digests.truncate(pos0);
+            self.clamp_mxfp8_shadow(pos0);
         }
     }
 
@@ -1965,7 +2026,9 @@ impl GlimmerCuda {
             let already_live = self.tok_hist.len() == hit
                 && self.tok_hist == prompt[..hit]
                 && self.tok_mm_digests == self.prefix_slots[si].mm_digests[..hit];
+            self.clamp_mxfp8_shadow(hit);
             if !already_live {
+                self.mxfp8_swa_valid_pos.store(0, Ordering::Relaxed);
                 self.ctx.bind()?;
                 copy_dtod_async(
                     self.d_kv_swa.ptr(),
@@ -1991,6 +2054,7 @@ impl GlimmerCuda {
             self.last_prefix_hit = hit;
             Ok(hit)
         } else {
+            self.invalidate_mxfp8_shadow();
             self.rewind_swa_only();
             if let Some(ref mut df2) = self.dflash2 {
                 self.ctx.bind()?;
@@ -2284,6 +2348,25 @@ impl GlimmerCuda {
         let kq_scale = 1.0f32 / (hd as f32).sqrt();
         let group = nh / nkv;
         let toks_per_cta = (128 / group).max(1);
+        let use_mxfp8_fa3 = self.kernels.sm == Sm::Sm121a
+            && !self.glob_kv_q8
+            && self.cfg.head_dim == 128
+            && m >= 128
+            && self.mxfp8_kv_shadow.is_some()
+            && !env_flag("LUNATIC_FA2_Q256")
+            && !env_flag("LUNATIC_NO_MXFP8_FA3");
+        let pack_end = known_pos0 + m;
+        let (glob_blk32_start, swa_blk32_start) = if use_mxfp8_fa3 {
+            let g_valid = self.mxfp8_glob_valid_pos.load(Ordering::Relaxed).min(known_pos0);
+            let s_valid = self.mxfp8_swa_valid_pos.load(Ordering::Relaxed).min(known_pos0);
+            let swa_floor = known_pos0.saturating_sub(self.cfg.n_swa as usize) & !31;
+            ((g_valid & !31) / 32, ((s_valid & !31).max(swa_floor)) / 32)
+        } else {
+            if m > GLIMMER_MAX_VERIFY_M {
+                self.clamp_mxfp8_shadow(known_pos0);
+            }
+            (0, 0)
+        };
 
         for (il, lw) in self.weights.layers.iter().enumerate() {
             // 2. Q, K, V, Gate projections (`Sm121a` `m >= 128` `W4A4 -> BF16`, else W4A16 / MXFP8 / W4A8)
@@ -2354,7 +2437,7 @@ impl GlimmerCuda {
             // Use Split-K GQA Tensor-Core attention not only for `m <= 32` decode/verify,
             // but also for long-context (`known_pos0 >= 2048`) Global NoPE tail chunks `32 < m <= 512`
             // (e.g. `m = 158` at 8K or `m = 69` at 128K where non-Split-K FA2 only launches 18..40 CTAs on 188 SMs!).
-            let tail_global_split_k = if !lw.is_swa && m > GLIMMER_MAX_VERIFY_M && m <= 512 && known_pos0 >= 2048 {
+            let tail_global_split_k = if !use_mxfp8_fa3 && !lw.is_swa && m > GLIMMER_MAX_VERIFY_M && m <= 512 && known_pos0 >= 2048 {
                 let base_ctas = m.div_ceil(toks_per_cta) * nkv;
                 let target_ctas = (self.kernels.sm_count as usize).saturating_mul(2).max(128);
                 let max_buf_sk = (GLIMMER_PART_ROWS_CAP / m).min(32);
@@ -2413,7 +2496,41 @@ impl GlimmerCuda {
                     &pdl_cfg([(nh + nkv) as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
                     &mut aa,
                 )?;
-                if use_split_k_path {
+                if use_mxfp8_fa3 {
+                    let shadow = self.mxfp8_kv_shadow.as_ref().unwrap();
+                    let (shadow_ptr, blk32_start) = if lw.is_swa {
+                        (shadow.d_swa.ptr(), swa_blk32_start)
+                    } else {
+                        (shadow.d_glob.ptr(), glob_blk32_start)
+                    };
+                    let end_blk32 = pack_end.div_ceil(32);
+                    if end_blk32 > blk32_start {
+                        let num_blks32 = end_blk32 - blk32_start;
+                        let mut pack_args = GlimmerDf2Args {
+                            p0: kv_ptr,
+                            p1: shadow_ptr,
+                            i0: lw.kv_slot as i32,
+                            i1: kv_len,
+                            i2: nkv as i32,
+                            i3: i32::from(lw.is_swa),
+                            i4: blk32_start as i32,
+                            i5: pack_end as i32,
+                            ..Default::default()
+                        };
+                        self.kernels.launch(
+                            "gl_pack_kv_mxfp8_from_fp16_sm120",
+                            &LaunchConfig::new([num_blks32 as u32, nkv as u32, 1], [128, 1, 1], &self.stream),
+                            &mut pack_args,
+                        )?;
+                    }
+                    let gx = (m as u32).div_ceil(toks_per_cta as u32);
+                    aa.kv_cache = shadow_ptr;
+                    self.kernels.launch(
+                        "gl_attn_prefill_mxfp8_sm120",
+                        &LaunchConfig::new([gx, nkv as u32, 1], [256, 1, 1], &self.stream),
+                        &mut aa,
+                    )?;
+                } else if use_split_k_path {
                     if wide_q256 {
                         let wide_toks = (256 / group).max(1);
                         let gx = (m as u32).div_ceil(wide_toks as u32);
@@ -2807,6 +2924,11 @@ impl GlimmerCuda {
                     )?;
                 }
             }
+        }
+
+        if use_mxfp8_fa3 {
+            self.mxfp8_glob_valid_pos.store(pack_end, Ordering::Relaxed);
+            self.mxfp8_swa_valid_pos.store(pack_end, Ordering::Relaxed);
         }
 
         if head == GlimmerHeadMode::None {
@@ -3525,6 +3647,7 @@ impl GlimmerCuda {
     fn compact_tree_path(&self, pos: usize, path: &[usize], count: usize) -> Result<()> {
         ensure!(!self.glob_kv_q8, "tree compaction requires FP16 global KV");
         ensure!(count <= 16 && path.len() >= count, "invalid tree path count {count}");
+        self.clamp_mxfp8_shadow(pos);
         if let Some(r1) = &self.rank1 {
             let mut p16 = [0usize; 16];
             p16[..count].copy_from_slice(&path[..count]);
@@ -3851,6 +3974,7 @@ impl GlimmerCuda {
                 if self.gpu_kv_tokens.len() > hit {
                     self.gpu_kv_tokens.truncate(hit);
                     self.gpu_kv_mm_digests.truncate(hit);
+                    self.clamp_mxfp8_shadow(hit);
                     if let Some(r1) = &self.rank1 {
                         r1.send(GlWorkerCmd::TruncateKvHist { len: hit })?;
                     }
