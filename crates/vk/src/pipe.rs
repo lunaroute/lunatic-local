@@ -23,7 +23,7 @@ pub struct RecordedCmd(Arc<Command>);
 struct Command {
     cmd: vk::CommandBuffer,
     pool: vk::CommandPool,
-    device: ash::Device,
+    device: Arc<ash::Device>,
 }
 
 pub struct RecordedChain(Vec<RecordedCmd>);
@@ -65,7 +65,7 @@ pub struct Buf {
     pub host_visible: bool,
     pub owns_memory: bool,
     pub(crate) import: Option<Arc<crate::device::HostImport>>,
-    pub(crate) device: ash::Device,
+    pub(crate) device: Arc<ash::Device>,
 }
 
 impl Drop for Buf {

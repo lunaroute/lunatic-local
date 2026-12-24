@@ -67,6 +67,8 @@ pub mod qwen3_tts;
 pub mod qwen3_tts_audio;
 #[cfg(all(feature = "vulkan", target_os = "macos"))]
 pub mod qwen3_tts_gpu;
+#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+pub mod qwen3_tts_vk;
 pub mod qwen4;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_dflash2_gpu;
@@ -86,3 +88,9 @@ pub mod whisper_gpu;
 
 pub use blocks::{validate, BlockKind, Inventory};
 pub use config::Config;
+
+/// True when the Vulkan device can run the Qwen3-TTS kernels (32-lane subgroups).
+#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+pub fn tts_vulkan_supported(gpu: &vk::Gpu) -> bool {
+    kernels::tts::tts_supported(gpu)
+}

@@ -204,8 +204,17 @@ const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
 
 const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell", "nvidia-ampere"];
 
-// Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, native CUDA on NVIDIA GPUs (`sm_86`/`sm_120a`/`sm_121a`).
-const TTS_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x", "nvidia-ampere"];
+// Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, AMD RDNA Wave32 Vulkan on Linux, native CUDA on
+// NVIDIA GPUs (`sm_86`/`sm_120a`/`sm_121a`).
+const TTS_HW: &[&str] = &[
+    "apple-silicon",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+];
 
 // Nemotron 3.5 Transcribe 30B-A4B: zero-cuBLAS CUDA (IQ4_NL / NVFP4 GGUF) plus the Linux Vulkan
 // AMD RDNA 3/3.5 Wave32 WMMA engine (F16 PEE encoder + IQ4_NL LLM GGUF).
@@ -1411,7 +1420,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "X-vector voice cloning, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / CUDA)",
+        features: "X-vector voice cloning, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / Vulkan / CUDA)",
         quants: &[
             QuantEntry { name: "q8_0", weights_gib: 1.8, recommended: true, min_tp: 1, hardware_ids: TTS_HW, notes: "Q8_0 Talker/CP + F16 Vocoder (561 MiB .ttsc)" },
             QuantEntry { name: "f16", weights_gib: 2.4, recommended: false, min_tp: 1, hardware_ids: TTS_HW, notes: "F16 Talker/CP/Vocoder (1.0 GiB .ttsc)" },
@@ -1429,7 +1438,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "9 preset voices, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / CUDA)",
+        features: "9 preset voices, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / Vulkan / CUDA)",
         quants: &[
             QuantEntry { name: "q8_0", weights_gib: 1.8, recommended: true, min_tp: 1, hardware_ids: TTS_HW, notes: "Q8_0 Talker/CP + F16 Vocoder (561 MiB .ttsc)" },
             QuantEntry { name: "f16", weights_gib: 2.4, recommended: false, min_tp: 1, hardware_ids: TTS_HW, notes: "F16 Talker/CP/Vocoder (1.0 GiB .ttsc)" },
@@ -1447,7 +1456,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "X-vector voice cloning, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / CUDA)",
+        features: "X-vector voice cloning, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / Vulkan / CUDA)",
         quants: &[
             QuantEntry { name: "q8_0", weights_gib: 3.0, recommended: true, min_tp: 1, hardware_ids: TTS_HW, notes: "Q8_0 Talker/CP + F16 Vocoder (1.5 GiB .ttsc)" },
             QuantEntry { name: "f16", weights_gib: 4.5, recommended: false, min_tp: 1, hardware_ids: TTS_HW, notes: "F16 Talker/CP/Vocoder" },
@@ -1465,7 +1474,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "9 preset voices + style instruct, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / CUDA)",
+        features: "9 preset voices + style instruct, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / Vulkan / CUDA)",
         quants: &[
             QuantEntry { name: "q8_0", weights_gib: 3.0, recommended: true, min_tp: 1, hardware_ids: TTS_HW, notes: "Q8_0 Talker/CP + F16 Vocoder (1.5 GiB .ttsc)" },
             QuantEntry { name: "f16", weights_gib: 4.5, recommended: false, min_tp: 1, hardware_ids: TTS_HW, notes: "F16 Talker/CP/Vocoder" },
@@ -1864,7 +1873,7 @@ mod tests {
         assert_eq!(ModelKind::parse("speech").unwrap(), ModelKind::Asr);
         assert_eq!(ModelKind::parse("audio").unwrap(), ModelKind::Asr);
 
-        for hw_id in ["apple-silicon", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"] {
+        for hw_id in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"] {
             let json: Value = serde_json::from_str(&render_catalog(&CatalogFilter {
                 hardware: Some(hw_id.into()),
                 kind: Some(ModelKind::Tts),

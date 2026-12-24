@@ -112,7 +112,7 @@ COMMANDS:
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
                                   --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
   diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
-  speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / NVIDIA CUDA + CPU oracle)
+  speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA Vulkan / NVIDIA CUDA + CPU oracle)
   quickstart                      Print the general agent guide (probe, info, serve, discovery & proxy YAML)
   proxy <config.yaml>             Serve several configured model IDs at one address (--example-config, --check)
   help [command]                  Show general help or detailed help for a specific command

@@ -878,7 +878,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
             continue;
         }
         if kind == ModelKind::Tts && rows.is_empty() && host.matched_target_id.is_some() {
-            out.push_str("  GPU TTS targets Apple Silicon Metal and NVIDIA CUDA (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
+            out.push_str("  GPU TTS targets Apple Silicon Metal, AMD RDNA Vulkan and NVIDIA CUDA (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
             continue;
         }
         if rows.is_empty() {
@@ -1755,6 +1755,34 @@ mod tests {
     }
 
     #[test]
+    fn tts_rows_on_amd_rdna_and_not_intel_arc() {
+        for target in ["amd-rdna-apu", "amd-rdna-dgpu"] {
+            let mut host = mock_mac(32.0, 23.0);
+            host.matched_target_id = Some(target);
+            host.gpus[0].vendor = GpuVendor::Amd;
+            host.gpus[0].backend = BackendKind::Vulkan;
+            let rows = evaluate_fit(
+                &host,
+                &ProbeOptions { kind: Some(ModelKind::Tts), show_all: true, ..Default::default() },
+            );
+            assert_eq!(
+                rows.iter().filter(|e| e.model.kind == ModelKind::Tts).count(),
+                8,
+                "{target} must list the four Qwen3-TTS presets x 2 quants"
+            );
+        }
+        let mut intel = mock_mac(32.0, 23.0);
+        intel.matched_target_id = Some("intel-arc");
+        intel.gpus[0].vendor = GpuVendor::Intel;
+        intel.gpus[0].backend = BackendKind::Vulkan;
+        let rows = evaluate_fit(
+            &intel,
+            &ProbeOptions { kind: Some(ModelKind::Tts), show_all: true, ..Default::default() },
+        );
+        assert!(rows.iter().all(|e| e.model.kind != ModelKind::Tts), "intel-arc has no TTS engine yet");
+    }
+
+    #[test]
     fn glimmer_mac_fit_and_window() {
         let opts = ProbeOptions::default();
         let small = evaluate_fit(&mock_mac(16.0, 12.0), &opts);
@@ -2201,13 +2229,16 @@ mod tests {
         )
         .unwrap();
         assert!(tts_text.contains("Qwen3-TTS-12Hz"), "{tts_text}");
-        // Vulkan targets have no GPU TTS engine yet.
+        // Intel Arc XMX has no 32-lane subgroup TTS engine yet.
         let mut vk = mock_mac(32.0, 23.0);
         vk.matched_target_id = Some("intel-arc");
         vk.gpus[0].vendor = GpuVendor::Intel;
         vk.gpus[0].backend = BackendKind::Vulkan;
         let vk_tts = render_probe(&vk, &ProbeOptions { kind: Some(ModelKind::Tts), ..Default::default() }).unwrap();
-        assert!(vk_tts.contains("GPU TTS targets Apple Silicon Metal and NVIDIA CUDA"), "{vk_tts}");
+        assert!(
+            vk_tts.contains("GPU TTS targets Apple Silicon Metal, AMD RDNA Vulkan and NVIDIA CUDA"),
+            "{vk_tts}"
+        );
     }
 
     #[cfg(target_os = "macos")]

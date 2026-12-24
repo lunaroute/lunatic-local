@@ -14,6 +14,7 @@ fn main() {
             || stem_s == "elementwise"
             || stem_s == "deltarule"
             || stem_s == "attn"
+            || stem_s.starts_with("tts_")
         {
             continue;
         }

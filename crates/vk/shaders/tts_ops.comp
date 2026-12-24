@@ -1,0 +1,891 @@
+#version 460
+// Qwen3-TTS-12Hz Vulkan compute kernels: linear GEMV/GEMM, norms, RoPE+KV, attention, SwiGLU,
+// residual add, embedding/RVQ gathers, activation ops and the last-row copy. Kept free of large
+// static shared-memory arrays so linear pipelines keep full workgroup occupancy.
+#extension GL_GOOGLE_include_directive : require
+#include "tts_common.glsl"
+
+layout(local_size_x_id = 2) in;
+layout(constant_id = 0) const uint OP = 0u;
+
+// OP 30 (fused RoPE + KV write + attention): per-head q scratch, (n_q + n_kv) * 128 floats.
+shared float sh_q[32 * 128];
+
+void main() {
+    // =========================================================================
+    // OP 0: F16 linear / GEMV / small-M GEMM (FP32 accumulation, optional bias)
+    // bufs: [x(f32), w(f16), bias(f32), out(f32)]
+    // n0=in_dim, n1=out_dim, n2=m_rows, n3=has_bias
+    // grid M=1: (ceil(out_dim / 8), 1, 1), wg: 256
+    // grid M>1: (ceil(out_dim / 8), ceil(m_rows / 4), 1), wg: 256
+    // =========================================================================
+    if (OP == 0u) {
+        uint K = pc.n0;
+        uint out_dim = pc.n1;
+        uint m_rows = (pc.n2 == 0xFFFFFFFFu) ? ST_SEQ_LEN : pc.n2;
+        uint row = WGX * NSUB + SG;
+        bool valid_row = row < out_dim;
+        uint wbase = valid_row ? row * K : 0u;
+
+        if (m_rows == 1u) {
+            float acc0 = 0.0;
+            float acc1 = 0.0;
+            float acc2 = 0.0;
+            float acc3 = 0.0;
+            if (valid_row) {
+                uint k4 = ((K & 3u) == 0u) ? K : 0u;
+                uint k = LANE * 4u;
+                for (; k + 384u < k4; k += 512u) {
+                    uvec2 wv0 = v1[(wbase + k + 0u) >> 2u];
+                    uvec2 wv1 = v1[(wbase + k + 128u) >> 2u];
+                    uvec2 wv2 = v1[(wbase + k + 256u) >> 2u];
+                    uvec2 wv3 = v1[(wbase + k + 384u) >> 2u];
+                    vec2 a0 = unpackHalf2x16(wv0.x);
+                    vec2 b0 = unpackHalf2x16(wv0.y);
+                    vec2 a1 = unpackHalf2x16(wv1.x);
+                    vec2 b1 = unpackHalf2x16(wv1.y);
+                    vec2 a2 = unpackHalf2x16(wv2.x);
+                    vec2 b2 = unpackHalf2x16(wv2.y);
+                    vec2 a3 = unpackHalf2x16(wv3.x);
+                    vec2 b3 = unpackHalf2x16(wv3.y);
+                    acc0 += dot(vec4(b0f[k], b0f[k + 1u], b0f[k + 2u], b0f[k + 3u]),
+                                vec4(a0.x, a0.y, b0.x, b0.y));
+                    acc1 += dot(vec4(b0f[k + 128u], b0f[k + 129u], b0f[k + 130u], b0f[k + 131u]),
+                                vec4(a1.x, a1.y, b1.x, b1.y));
+                    acc2 += dot(vec4(b0f[k + 256u], b0f[k + 257u], b0f[k + 258u], b0f[k + 259u]),
+                                vec4(a2.x, a2.y, b2.x, b2.y));
+                    acc3 += dot(vec4(b0f[k + 384u], b0f[k + 385u], b0f[k + 386u], b0f[k + 387u]),
+                                vec4(a3.x, a3.y, b3.x, b3.y));
+                }
+                for (; k < k4; k += 128u) {
+                    uvec2 wv = v1[(wbase + k) >> 2u];
+                    vec2 a0 = unpackHalf2x16(wv.x);
+                    vec2 b0 = unpackHalf2x16(wv.y);
+                    acc0 += dot(vec4(b0f[k], b0f[k + 1u], b0f[k + 2u], b0f[k + 3u]),
+                                vec4(a0.x, a0.y, b0.x, b0.y));
+                }
+                for (uint kk = k4 + LANE; kk < K; kk += 32u) {
+                    acc0 += b0f[kk] * float(h1[wbase + kk]);
+                }
+            }
+            float acc = subgroupAdd((acc0 + acc1) + (acc2 + acc3));
+            if (valid_row && LANE == 0u) {
+                if (pc.n3 != 0u) acc += b2f[row];
+                b3f[row] = acc;
+            }
+            return;
+        }
+
+        uint m0 = WGY * 16u;
+        if (!valid_row || m0 >= m_rows) return;
+        uint m_cnt = min(16u, m_rows - m0);
+        uint k4 = ((K & 3u) == 0u) ? K : 0u;
+        float acc[16];
+        for (uint j = 0u; j < 16u; ++j) acc[j] = 0.0;
+        for (uint k = LANE * 4u; k < k4; k += 128u) {
+            uvec2 wv = v1[(wbase + k) >> 2u];
+            vec2 a0 = unpackHalf2x16(wv.x);
+            vec2 b0 = unpackHalf2x16(wv.y);
+            vec4 wf = vec4(a0.x, a0.y, b0.x, b0.y);
+            for (uint j = 0u; j < 16u; ++j) {
+                if (j < m_cnt) {
+                    uint r = (m0 + j) * K + k;
+                    acc[j] += dot(vec4(b0f[r], b0f[r + 1u], b0f[r + 2u], b0f[r + 3u]), wf);
+                }
+            }
+        }
+        for (uint k = k4 + LANE; k < K; k += 32u) {
+            float wf = float(h1[wbase + k]);
+            for (uint j = 0u; j < 16u; ++j) {
+                if (j < m_cnt) acc[j] += b0f[(m0 + j) * K + k] * wf;
+            }
+        }
+        for (uint j = 0u; j < 16u; ++j) acc[j] = subgroupAdd(acc[j]);
+        if (LANE == 0u) {
+            float b = (pc.n3 != 0u) ? b2f[row] : 0.0;
+            for (uint j = 0u; j < 16u; ++j) {
+                if (j < m_cnt) b3f[(m0 + j) * out_dim + row] = acc[j] + b;
+            }
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 1: Q8_0 linear / GEMV / small-M GEMM (FP32 accumulation, optional bias)
+    // bufs: [x(f32), codes(u8), scales(f16), bias(f32), out(f32)]
+    // n0=in_dim (mult of 32), n1=out_dim, n2=m_rows, n3=has_bias
+    // grid M=1: (ceil(out_dim / 8), 1, 1), wg: 256
+    // grid M>1: (ceil(out_dim / 8), ceil(m_rows / 4), 1), wg: 256
+    // =========================================================================
+    if (OP == 1u) {
+        uint K = pc.n0;
+        uint out_dim = pc.n1;
+        uint m_rows = (pc.n2 == 0xFFFFFFFFu) ? ST_SEQ_LEN : pc.n2;
+        uint nb = K >> 5;
+        uint row = WGX * NSUB + SG;
+        bool valid_row = row < out_dim;
+        uint cbase = valid_row ? row * nb * 8u : 0u;
+        uint sbase = valid_row ? row * nb : 0u;
+        uint sub = LANE & 3u;      // lane within the 4-lane block group
+        uint blk0 = LANE >> 2u;    // initial block index
+
+        if (m_rows == 1u) {
+            float acc0 = 0.0;
+            float acc1 = 0.0;
+            float acc2 = 0.0;
+            float acc3 = 0.0;
+            if (valid_row) {
+                uint vbase = (cbase >> 1u) + sub;
+                uint blk = blk0;
+                for (; blk + 24u < nb; blk += 32u) {
+                    uvec2 wv0 = v1[vbase + (blk + 0u) * 4u];
+                    uvec2 wv1 = v1[vbase + (blk + 8u) * 4u];
+                    uvec2 wv2 = v1[vbase + (blk + 16u) * 4u];
+                    uvec2 wv3 = v1[vbase + (blk + 24u) * 4u];
+                    uint e0 = (blk << 5) + (sub << 3);
+                    float d0 = float(h2[sbase + blk + 0u]);
+                    float d1 = float(h2[sbase + blk + 8u]);
+                    float d2 = float(h2[sbase + blk + 16u]);
+                    float d3 = float(h2[sbase + blk + 24u]);
+                    float p0 = dot(vec4(s8(wv0.x & 0xFFu), s8((wv0.x >> 8u) & 0xFFu),
+                                        s8((wv0.x >> 16u) & 0xFFu), s8((wv0.x >> 24u) & 0xFFu)),
+                                   vec4(b0f[e0], b0f[e0 + 1u], b0f[e0 + 2u], b0f[e0 + 3u]))
+                             + dot(vec4(s8(wv0.y & 0xFFu), s8((wv0.y >> 8u) & 0xFFu),
+                                        s8((wv0.y >> 16u) & 0xFFu), s8((wv0.y >> 24u) & 0xFFu)),
+                                   vec4(b0f[e0 + 4u], b0f[e0 + 5u], b0f[e0 + 6u], b0f[e0 + 7u]));
+                    acc0 = fma(p0, d0, acc0);
+                    uint e1 = e0 + 256u;
+                    float p1 = dot(vec4(s8(wv1.x & 0xFFu), s8((wv1.x >> 8u) & 0xFFu),
+                                        s8((wv1.x >> 16u) & 0xFFu), s8((wv1.x >> 24u) & 0xFFu)),
+                                   vec4(b0f[e1], b0f[e1 + 1u], b0f[e1 + 2u], b0f[e1 + 3u]))
+                             + dot(vec4(s8(wv1.y & 0xFFu), s8((wv1.y >> 8u) & 0xFFu),
+                                        s8((wv1.y >> 16u) & 0xFFu), s8((wv1.y >> 24u) & 0xFFu)),
+                                   vec4(b0f[e1 + 4u], b0f[e1 + 5u], b0f[e1 + 6u], b0f[e1 + 7u]));
+                    acc1 = fma(p1, d1, acc1);
+                    uint e2 = e1 + 256u;
+                    float p2 = dot(vec4(s8(wv2.x & 0xFFu), s8((wv2.x >> 8u) & 0xFFu),
+                                        s8((wv2.x >> 16u) & 0xFFu), s8((wv2.x >> 24u) & 0xFFu)),
+                                   vec4(b0f[e2], b0f[e2 + 1u], b0f[e2 + 2u], b0f[e2 + 3u]))
+                             + dot(vec4(s8(wv2.y & 0xFFu), s8((wv2.y >> 8u) & 0xFFu),
+                                        s8((wv2.y >> 16u) & 0xFFu), s8((wv2.y >> 24u) & 0xFFu)),
+                                   vec4(b0f[e2 + 4u], b0f[e2 + 5u], b0f[e2 + 6u], b0f[e2 + 7u]));
+                    acc2 = fma(p2, d2, acc2);
+                    uint e3 = e2 + 256u;
+                    float p3 = dot(vec4(s8(wv3.x & 0xFFu), s8((wv3.x >> 8u) & 0xFFu),
+                                        s8((wv3.x >> 16u) & 0xFFu), s8((wv3.x >> 24u) & 0xFFu)),
+                                   vec4(b0f[e3], b0f[e3 + 1u], b0f[e3 + 2u], b0f[e3 + 3u]))
+                             + dot(vec4(s8(wv3.y & 0xFFu), s8((wv3.y >> 8u) & 0xFFu),
+                                        s8((wv3.y >> 16u) & 0xFFu), s8((wv3.y >> 24u) & 0xFFu)),
+                                   vec4(b0f[e3 + 4u], b0f[e3 + 5u], b0f[e3 + 6u], b0f[e3 + 7u]));
+                    acc3 = fma(p3, d3, acc3);
+                }
+                for (; blk < nb; blk += 8u) {
+                    uvec2 wv = v1[vbase + blk * 4u];
+                    uint e = (blk << 5) + (sub << 3);
+                    float d = float(h2[sbase + blk]);
+                    float part = dot(vec4(s8(wv.x & 0xFFu), s8((wv.x >> 8u) & 0xFFu),
+                                          s8((wv.x >> 16u) & 0xFFu), s8((wv.x >> 24u) & 0xFFu)),
+                                     vec4(b0f[e], b0f[e + 1u], b0f[e + 2u], b0f[e + 3u]))
+                               + dot(vec4(s8(wv.y & 0xFFu), s8((wv.y >> 8u) & 0xFFu),
+                                          s8((wv.y >> 16u) & 0xFFu), s8((wv.y >> 24u) & 0xFFu)),
+                                     vec4(b0f[e + 4u], b0f[e + 5u], b0f[e + 6u], b0f[e + 7u]));
+                    acc0 = fma(part, d, acc0);
+                }
+            }
+            float acc = subgroupAdd((acc0 + acc1) + (acc2 + acc3));
+            if (valid_row && LANE == 0u) {
+                if (pc.n3 != 0u) acc += b3f[row];
+                b4f[row] = acc;
+            }
+            return;
+        }
+
+        uint m0 = WGY * 16u;
+        if (!valid_row || m0 >= m_rows) return;
+        uint m_cnt = min(16u, m_rows - m0);
+        float acc[16];
+        for (uint j = 0u; j < 16u; ++j) acc[j] = 0.0;
+        uint vbase = (cbase >> 1u) + sub;
+        for (uint blk = blk0; blk < nb; blk += 8u) {
+            uvec2 wv = v1[vbase + blk * 4u];
+            float d = float(h2[sbase + blk]);
+            vec4 wf0 = vec4(s8(wv.x & 0xFFu), s8((wv.x >> 8u) & 0xFFu),
+                            s8((wv.x >> 16u) & 0xFFu), s8((wv.x >> 24u) & 0xFFu)) * d;
+            vec4 wf1 = vec4(s8(wv.y & 0xFFu), s8((wv.y >> 8u) & 0xFFu),
+                            s8((wv.y >> 16u) & 0xFFu), s8((wv.y >> 24u) & 0xFFu)) * d;
+            uint e = (blk << 5) + (sub << 3);
+            for (uint j = 0u; j < 16u; ++j) {
+                if (j < m_cnt) {
+                    uint r = (m0 + j) * K + e;
+                    acc[j] += dot(wf0, vec4(b0f[r], b0f[r + 1u], b0f[r + 2u], b0f[r + 3u]))
+                            + dot(wf1, vec4(b0f[r + 4u], b0f[r + 5u], b0f[r + 6u], b0f[r + 7u]));
+                }
+            }
+        }
+        for (uint j = 0u; j < 16u; ++j) acc[j] = subgroupAdd(acc[j]);
+        if (LANE == 0u) {
+            float b = (pc.n3 != 0u) ? b3f[row] : 0.0;
+            for (uint j = 0u; j < 16u; ++j) {
+                if (j < m_cnt) b4f[(m0 + j) * out_dim + row] = acc[j] + b;
+            }
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 2: RMSNorm (row-wise)
+    // bufs: [x(f32), w(f32), out(f32)]
+    // n0=dim, n1=n_rows, f0=eps
+    // grid: (n_rows, 1, 1), wg: 128
+    // =========================================================================
+    if (OP == 2u) {
+        uint row = WGX;
+        if (row >= ST_SEQ_LEN) return;
+        uint D = pc.n0;
+        float sum_sq = 0.0;
+        for (uint i = TID; i < D; i += WGSZ_X) {
+            float v = b0f[row * D + i];
+            sum_sq += v * v;
+        }
+        float total = wg_sum(sum_sq);
+        float inv = inversesqrt(total / float(D) + pc.f0);
+        for (uint i = TID; i < D; i += WGSZ_X) {
+            b2f[row * D + i] = b0f[row * D + i] * inv * b1f[i];
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 3: Per-head optional QK-RMSNorm + split-half RoPE + KV cache write
+    // One subgroup (32 lanes) per head.
+    // bufs: [qkv(f32), q_out(f32), q_norm(f32), k_norm(f32), k_cache(f16), v_cache(f16)], state@7
+    // n0=n_q, n1=n_kv, n2=head_dim, n3=seq_len, n4=apply_qk_norm, n5=kv_max_pos,
+    // f0=eps, f1=rope_theta
+    // grid: (n_q + n_kv, seq_len, 1), wg: 32
+    // =========================================================================
+    if (OP == 3u) {
+        uint h_idx = WGX;
+        uint t = WGY;
+        uint n_q = pc.n0;
+        uint n_kv = pc.n1;
+        uint hd = pc.n2;
+        uint half_hd = hd >> 1u;
+        if (t >= ST_SEQ_LEN || h_idx >= n_q + n_kv) return;
+
+        uint pos = ST_POS + t;
+        uint q_dim = n_q * hd;
+        uint kv_dim = n_kv * hd;
+        uint qkv_stride = q_dim + 2u * kv_dim;
+        uint row_off = t * qkv_stride;
+        bool is_q = h_idx < n_q;
+        uint local_h = is_q ? h_idx : (h_idx - n_q);
+
+        if (is_q) {
+            uint q_in = row_off + local_h * hd;
+            uint q_out = (t * n_q + local_h) * hd;
+            float inv = 1.0;
+            if (pc.n4 != 0u) {
+                float ss = 0.0;
+                for (uint i = LANE; i < hd; i += 32u) {
+                    float v = b0f[q_in + i];
+                    ss += v * v;
+                }
+                ss = subgroupAdd(ss);
+                inv = inversesqrt(ss / float(hd) + pc.f0);
+            }
+            for (uint i = LANE; i < half_hd; i += 32u) {
+                float x0 = b0f[q_in + i];
+                float x1 = b0f[q_in + i + half_hd];
+                if (pc.n4 != 0u) {
+                    x0 = x0 * inv * b2f[i];
+                    x1 = x1 * inv * b2f[i + half_hd];
+                }
+                float freq = 1.0 / pow(pc.f1, float(2u * i) / float(hd));
+                float ang = float(pos) * freq;
+                float c = cos(ang);
+                float s = sin(ang);
+                b1f[q_out + i] = x0 * c - x1 * s;
+                b1f[q_out + i + half_hd] = x1 * c + x0 * s;
+            }
+        } else {
+            uint slot = ST_HIST_LEN + t;
+            if (slot >= pc.n5) return;
+            uint k_in = row_off + q_dim + local_h * hd;
+            uint v_in = row_off + q_dim + kv_dim + local_h * hd;
+            uint kc = slot * kv_dim + local_h * hd;
+            float inv = 1.0;
+            if (pc.n4 != 0u) {
+                float ss = 0.0;
+                for (uint i = LANE; i < hd; i += 32u) {
+                    float v = b0f[k_in + i];
+                    ss += v * v;
+                }
+                ss = subgroupAdd(ss);
+                inv = inversesqrt(ss / float(hd) + pc.f0);
+            }
+            for (uint i = LANE; i < hd; i += 32u) {
+                h5[kc + i] = float16_t(b0f[v_in + i]);
+            }
+            for (uint i = LANE; i < half_hd; i += 32u) {
+                float x0 = b0f[k_in + i];
+                float x1 = b0f[k_in + i + half_hd];
+                if (pc.n4 != 0u) {
+                    x0 = x0 * inv * b3f[i];
+                    x1 = x1 * inv * b3f[i + half_hd];
+                }
+                float freq = 1.0 / pow(pc.f1, float(2u * i) / float(hd));
+                float ang = float(pos) * freq;
+                float c = cos(ang);
+                float s = sin(ang);
+                h4[kc + i] = float16_t(x0 * c - x1 * s);
+                h4[kc + i + half_hd] = float16_t(x1 * c + x0 * s);
+            }
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 4: Causal / Sliding-Window GQA Attention (register-only online softmax)
+    // One subgroup (32 lanes) per head. head_dim <= 128 (4 regs / lane).
+    // bufs: [q(f32), k_cache(f16), v_cache(f16), out(f32)], state@7
+    // n0=n_q, n1=n_kv, n2=head_dim, n3=seq_len, n4=window, f0=scale
+    // grid: (n_q, seq_len, 1), wg: 32
+    // =========================================================================
+    if (OP == 4u) {
+        uint qh_idx = WGX;
+        uint t = WGY;
+        uint n_q = pc.n0;
+        uint n_kv = pc.n1;
+        uint hd = pc.n2;
+        if (qh_idx >= n_q || t >= ST_SEQ_LEN) return;
+        uint groups = n_q / n_kv;
+        uint kvh = qh_idx / groups;
+        uint kv_dim = n_kv * hd;
+        uint q_vi = ST_HIST_LEN + t;
+        uint k_end = q_vi + 1u;
+        uint k_start = (pc.n4 > 0u && k_end > pc.n4) ? (k_end - pc.n4) : 0u;
+        uint qbase = (t * n_q + qh_idx) * hd;
+
+        float q_reg[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float acc_reg[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        for (uint j = 0u; j < 4u; ++j) {
+            uint idx = LANE + j * 32u;
+            if (idx < hd) q_reg[j] = b0f[qbase + idx];
+        }
+
+        float m_run = NEG_INF;
+        float l_run = 0.0;
+        for (uint ki = k_start; ki < k_end; ++ki) {
+            uint kvbase = ki * kv_dim + kvh * hd;
+            float dotv = 0.0;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint idx = LANE + j * 32u;
+                if (idx < hd) dotv += q_reg[j] * float(h1[kvbase + idx]);
+            }
+            float sc = subgroupAdd(dotv) * pc.f0;
+            float m_new = max(m_run, sc);
+            float alpha = exp(m_run - m_new);
+            float p = exp(sc - m_new);
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint idx = LANE + j * 32u;
+                if (idx < hd) acc_reg[j] = acc_reg[j] * alpha + p * float(h2[kvbase + idx]);
+            }
+        }
+        float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint idx = LANE + j * 32u;
+            if (idx < hd) b3f[qbase + idx] = acc_reg[j] * inv_l;
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 5: SwiGLU from packed GateUp (`out[t, d] = silu(gu[t, d]) * gu[t, inter + d]`)
+    // bufs: [gu(f32 [seq_len, 2*inter]), out(f32 [seq_len, inter])]
+    // n0=inter, n1=seq_len
+    // =========================================================================
+    if (OP == 5u) {
+        uint gid = GIDX;
+        uint total = pc.n0 * ST_SEQ_LEN;
+        if (gid >= total) return;
+        uint t = gid / pc.n0;
+        uint d = gid - t * pc.n0;
+        uint base = t * (2u * pc.n0) + d;
+        b1f[gid] = silu_f(b0f[base]) * b0f[base + pc.n0];
+        return;
+    }
+
+    // =========================================================================
+    // OP 6: Residual add (`x += y`, or `x += scale[i % dim] * y` if n2 != 0)
+    // bufs: [x(f32), y(f32), scale(f32)]
+    // n0=count, n1=dim, n2=has_scale
+    // =========================================================================
+    if (OP == 6u) {
+        uint gid = GIDX;
+        if (gid >= pc.n0) return;
+        float add = b1f[gid];
+        if (pc.n2 != 0u) add *= b2f[gid % pc.n1];
+        b0f[gid] += add;
+        return;
+    }
+
+    // =========================================================================
+    // OP 7: Embed gather + add/replace
+    // dst[out_off + d] (+)= emb[(row_off + tok_buf[n2]) * dim + d]
+    // bufs: [emb(f32), tok_buf(uint), dst(f32)]
+    // n0=dim, n1=overwrite, n2=tok_slot, n3=row_off, n4=out_off
+    // =========================================================================
+    if (OP == 7u) {
+        uint gid = GIDX;
+        if (gid >= pc.n0) return;
+        float v = b0f[(pc.n3 + u1[pc.n2]) * pc.n0 + gid];
+        if (pc.n1 != 0u) b2f[pc.n4 + gid] = v;
+        else b2f[pc.n4 + gid] += v;
+        return;
+    }
+
+    // =========================================================================
+    // OP 8: SplitRVQ codebook gather + sum (1 semantic + n_ac acoustic -> [sem, ac])
+    // bufs: [codes(uint [t, n_q]), sem_cb(f16), ac_cbs(f16 [n_ac, bins, d]), out(f32 [t, 2*d])]
+    // n0=t_frames, n1=rvq_dim, n2=bins, n3=n_ac
+    // grid: (ceil(rvq_dim / 64), t_frames, 1), wg: 64
+    // =========================================================================
+    if (OP == 8u) {
+        uint d = GIDX;
+        uint t = GIDY;
+        uint D = pc.n1;
+        uint bins = pc.n2;
+        uint n_ac = pc.n3;
+        if (d >= D || t >= pc.n0) return;
+        uint n_q = 1u + n_ac;
+        uint c_row = t * n_q;
+        float sem = float(h1[u0[c_row] * D + d]);
+        float ac = 0.0;
+        uint cb_stride = bins * D;
+        for (uint q = 0u; q < n_ac; ++q) {
+            ac += float(h2[q * cb_stride + u0[c_row + q + 1u] * D + d]);
+        }
+        uint o_row = t * (2u * D);
+        b3f[o_row + d] = sem;
+        b3f[o_row + D + d] = ac;
+        return;
+    }
+
+    // =========================================================================
+    // OP 9: Dual RVQ output projection (out = W_sem*sem + b_sem + W_ac*ac + b_ac)
+    // bufs: [rvq_vecs(f32 [t, 2*d]), w_sem(f16), b_sem(f32), w_ac(f16), b_ac(f32), out(f32)]
+    // n0=rvq_dim, n1=out_dim, n2=t_frames
+    // grid: (ceil(out_dim / 4), t_frames, 1), wg: 128
+    // =========================================================================
+    if (OP == 9u) {
+        uint row = WGX * 4u + SG;
+        uint t = WGY;
+        if (row >= pc.n1 || t >= pc.n2) return;
+        uint D = pc.n0;
+        uint sv = t * (2u * D);
+        uint av = sv + D;
+        uint ws = row * D;
+        uint d4 = ((D & 3u) == 0u) ? D : 0u;
+        float acc = 0.0;
+        for (uint i = LANE * 4u; i < d4; i += 128u) {
+            vec4 s4 = vec4(b0f[sv + i], b0f[sv + i + 1u], b0f[sv + i + 2u], b0f[sv + i + 3u]);
+            vec4 a4 = vec4(b0f[av + i], b0f[av + i + 1u], b0f[av + i + 2u], b0f[av + i + 3u]);
+            vec4 wsf = vec4(float(h1[ws + i]), float(h1[ws + i + 1u]),
+                            float(h1[ws + i + 2u]), float(h1[ws + i + 3u]));
+            vec4 waf = vec4(float(h3[ws + i]), float(h3[ws + i + 1u]),
+                            float(h3[ws + i + 2u]), float(h3[ws + i + 3u]));
+            acc += dot(s4, wsf) + dot(a4, waf);
+        }
+        for (uint i = d4 + LANE; i < D; i += 32u) {
+            acc += b0f[sv + i] * float(h1[ws + i]) + b0f[av + i] * float(h3[ws + i]);
+        }
+        acc = subgroupAdd(acc);
+        if (LANE == 0u) {
+            b5f[t * pc.n1 + row] = acc + b2f[row] + b4f[row];
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 13: Channel-wise LayerNorm (eps = 1e-6)
+    // bufs: [x(f32), w(f32), b(f32), out(f32)]
+    // n0=dim, n1=n_rows, f0=eps
+    // grid: (n_rows, 1, 1), wg: 128
+    // =========================================================================
+    if (OP == 13u) {
+        uint row = WGX;
+        if (row >= pc.n1) return;
+        uint D = pc.n0;
+        float s = 0.0;
+        for (uint i = TID; i < D; i += WGSZ_X) s += b0f[row * D + i];
+        float mean = wg_sum(s) / float(D);
+        float vs = 0.0;
+        for (uint i = TID; i < D; i += WGSZ_X) {
+            float d = b0f[row * D + i] - mean;
+            vs += d * d;
+        }
+        float inv = inversesqrt(wg_sum(vs) / float(D) + pc.f0);
+        for (uint i = TID; i < D; i += WGSZ_X) {
+            b3f[row * D + i] = (b0f[row * D + i] - mean) * inv * b1f[i] + b2f[i];
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 14: Exact erf-based GELU (in-place)
+    // bufs: [x(f32)], n0=count
+    // =========================================================================
+    if (OP == 14u) {
+        uint gid = GIDX;
+        if (gid >= pc.n0) return;
+        b0f[gid] = gelu_exact_f(b0f[gid]);
+        return;
+    }
+
+    // =========================================================================
+    // OP 15: SnakeBeta (out[t,c] = x + inv_beta[c] * sin(x * exp_alpha[c])^2)
+    // bufs: [x(f32), exp_alpha(f32), inv_beta(f32), out(f32)], n0=C, n1=t_len
+    // =========================================================================
+    if (OP == 15u) {
+        uint gid = GIDX;
+        uint total = pc.n0 * pc.n1;
+        if (gid >= total) return;
+        uint c = gid % pc.n0;
+        float v = b0f[gid];
+        float s = sin(v * b1f[c]);
+        b3f[gid] = v + b2f[c] * s * s;
+        return;
+    }
+
+    // =========================================================================
+    // OP 18: Clamp [-1.0, 1.0] (in-place)
+    // bufs: [x(f32)], n0=count
+    // =========================================================================
+    if (OP == 18u) {
+        uint gid = GIDX;
+        if (gid >= pc.n0) return;
+        b0f[gid] = clamp(b0f[gid], -1.0, 1.0);
+        return;
+    }
+
+    // =========================================================================
+    // OP 19: Race-free SWA KV tail snapshot into tmp buffer
+    // Copies last `keep = min(hist_len + seq_len, window - 1)` entries into dst.
+    // bufs: [kv(f16), dst(f16)], state@7
+    // n0=kv_dim, n1=window, n2=seq_len
+    // =========================================================================
+    if (OP == 19u) {
+        uint gid = GIDX;
+        uint kv_dim = pc.n0;
+        uint max_keep = pc.n1 - 1u;
+        uint total_k = ST_HIST_LEN + pc.n2;
+        uint keep = min(total_k, max_keep);
+        if (gid >= keep * kv_dim) return;
+        uint drop_n = total_k - keep;
+        h1[gid] = h0[drop_n * kv_dim + gid];
+        return;
+    }
+
+    // =========================================================================
+    // OP 20: Add row-broadcast bias (x[t, c] += bias[c])
+    // bufs: [x(f32), bias(f32)], n0=c, n1=t_len
+    // =========================================================================
+    if (OP == 20u) {
+        uint gid = GIDX;
+        uint total = pc.n0 * pc.n1;
+        if (gid >= total) return;
+        b0f[gid] += b1f[gid % pc.n0];
+        return;
+    }
+
+    // =========================================================================
+    // OP 22: Fused Residual Add + RMSNorm (`x += add; out = rmsnorm(x, w)`)
+    // bufs: [x(f32 in/out), add(f32), w(f32), out(f32)]
+    // n0=dim, n1=seq_len, f0=eps
+    // grid: (seq_len, 1, 1), wg: 128
+    // =========================================================================
+    if (OP == 22u) {
+        uint row = WGX;
+        if (row >= ST_SEQ_LEN) return;
+        uint D = pc.n0;
+        float sum_sq = 0.0;
+        for (uint i = TID; i < D; i += WGSZ_X) {
+            float v = b0f[row * D + i] + b1f[row * D + i];
+            b0f[row * D + i] = v;
+            sum_sq += v * v;
+        }
+        float total = wg_sum(sum_sq);
+        float inv = inversesqrt(total / float(D) + pc.f0);
+        for (uint i = TID; i < D; i += WGSZ_X) {
+            b3f[row * D + i] = b0f[row * D + i] * inv * b2f[i];
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 23: Batched FP32 GEMM + Bias + Optional SiLU (`text_fc1`/`text_fc2`)
+    // bufs: [x(f32 [M, in_dim]), w(f32 [out_dim, in_dim]), bias(f32), out(f32 [M, out_dim])]
+    // n0=in_dim, n1=out_dim, n2=m_rows, n3=apply_silu
+    // grid: (ceil(out_dim / 8), ceil(m_rows / 4), 1), wg: 256
+    // =========================================================================
+    if (OP == 23u) {
+        uint row = WGX * NSUB + SG;
+        uint in_dim = pc.n0;
+        uint out_dim = pc.n1;
+        uint m_rows = pc.n2;
+        if (row >= out_dim) return;
+        uint m_base = WGY * 4u;
+        if (m_base >= m_rows) return;
+        uint bt = min(4u, m_rows - m_base);
+        uint k4 = ((in_dim & 3u) == 0u) ? in_dim : 0u;
+        uint wb = row * in_dim;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint k = LANE * 4u; k < k4; k += 128u) {
+            vec4 wv = vec4(b1f[wb + k], b1f[wb + k + 1u], b1f[wb + k + 2u], b1f[wb + k + 3u]);
+            {
+                uint r = m_base * in_dim + k;
+                a0 += dot(wv, vec4(b0f[r], b0f[r + 1u], b0f[r + 2u], b0f[r + 3u]));
+            }
+            if (bt > 1u) {
+                uint r = (m_base + 1u) * in_dim + k;
+                a1 += dot(wv, vec4(b0f[r], b0f[r + 1u], b0f[r + 2u], b0f[r + 3u]));
+            }
+            if (bt > 2u) {
+                uint r = (m_base + 2u) * in_dim + k;
+                a2 += dot(wv, vec4(b0f[r], b0f[r + 1u], b0f[r + 2u], b0f[r + 3u]));
+            }
+            if (bt > 3u) {
+                uint r = (m_base + 3u) * in_dim + k;
+                a3 += dot(wv, vec4(b0f[r], b0f[r + 1u], b0f[r + 2u], b0f[r + 3u]));
+            }
+        }
+        for (uint k = k4 + LANE; k < in_dim; k += 32u) {
+            float wv = b1f[wb + k];
+            a0 += wv * b0f[m_base * in_dim + k];
+            if (bt > 1u) a1 += wv * b0f[(m_base + 1u) * in_dim + k];
+            if (bt > 2u) a2 += wv * b0f[(m_base + 2u) * in_dim + k];
+            if (bt > 3u) a3 += wv * b0f[(m_base + 3u) * in_dim + k];
+        }
+        a0 = subgroupAdd(a0);
+        a1 = subgroupAdd(a1);
+        a2 = subgroupAdd(a2);
+        a3 = subgroupAdd(a3);
+        if (LANE == 0u) {
+            float b = b2f[row];
+            float v0 = a0 + b;
+            if (pc.n3 != 0u) v0 = silu_f(v0);
+            b3f[m_base * out_dim + row] = v0;
+            if (bt > 1u) {
+                float v1 = a1 + b;
+                if (pc.n3 != 0u) v1 = silu_f(v1);
+                b3f[(m_base + 1u) * out_dim + row] = v1;
+            }
+            if (bt > 2u) {
+                float v2 = a2 + b;
+                if (pc.n3 != 0u) v2 = silu_f(v2);
+                b3f[(m_base + 2u) * out_dim + row] = v2;
+            }
+            if (bt > 3u) {
+                float v3 = a3 + b;
+                if (pc.n3 != 0u) v3 = silu_f(v3);
+                b3f[(m_base + 3u) * out_dim + row] = v3;
+            }
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 24: Fused Talker Next-Step Embedding Accumulation
+    // out[d] = tts_pad[d] + cp_in[c0_off + d] + sum_i cp_emb_packed[(i*vocab + codes[i+1])*h + d]
+    // bufs: [tts_pad(f32), cp_in(f32), cp_emb_packed(f32), codes_out(uint), out(f32)]
+    // n0=h, n1=n_res, n2=cp_vocab, n3=c0_off
+    // grid: (ceil(h / 256), 1, 1), wg: 256
+    // =========================================================================
+    if (OP == 24u) {
+        uint gid = GIDX;
+        uint h = pc.n0;
+        if (gid >= h) return;
+        float acc = b0f[gid] + b1f[pc.n3 + gid];
+        for (uint i = 0u; i < pc.n1; ++i) {
+            uint c = u3[i + 1u];
+            acc += b2f[(i * pc.n2 + c) * h + gid];
+        }
+        b4f[gid] = acc;
+        return;
+    }
+
+    // =========================================================================
+    // OP 28: Copy last row of a [seq_len, dim] buffer into `dst` (state-driven seq_len)
+    // bufs: [src(f32), dst(f32)], state@7
+    // n0=dim
+    // grid: (ceil(dim / 256), 1, 1), wg: 256
+    // =========================================================================
+    if (OP == 28u) {
+        uint gid = GIDX;
+        if (gid >= pc.n0) return;
+        uint seq = ST_SEQ_LEN;
+        if (seq == 0u) return;
+        b1f[gid] = b0f[(seq - 1u) * pc.n0 + gid];
+        return;
+    }
+
+
+
+    // =========================================================================
+    // OP 30: Fused QK-RMSNorm + split-half RoPE + KV write + GQA attention (seq_len == 1).
+    // One workgroup of (n_q + n_kv) 32-lane subgroups; the current-position KV write completes at
+    // the workgroup barrier before any query head attends. head_dim in {64, 128}.
+    // bufs: [qkv(f32), k_cache(f16), v_cache(f16), out(f32), q_norm(f32), k_norm(f32)], state@7
+    // n0=n_q, n1=n_kv, n2=head_dim, n3=apply_qk_norm, n4=window (0 = full causal), n5=kv_max_pos,
+    // f0=eps, f1=rope_theta
+    // grid: (1, 1, 1), wg: 32 * (n_q + n_kv)
+    // =========================================================================
+    if (OP == 30u) {
+        uint n_q = pc.n0;
+        uint n_kv = pc.n1;
+        uint hd = pc.n2;
+        uint half_hd = hd >> 1u;
+        uint h_idx = SG;
+        uint kv_dim = n_kv * hd;
+        uint q_dim = n_q * hd;
+        uint qkv_stride = q_dim + 2u * kv_dim;
+        uint pos = ST_POS;
+        uint hist = ST_HIST_LEN;
+        uint slot = hist;
+        if (slot >= pc.n5) return;
+        bool is_q = h_idx < n_q;
+        uint local_h = is_q ? h_idx : (h_idx - n_q);
+        uint base_in = is_q ? (local_h * hd) : (q_dim + local_h * hd);
+        uint v_in = q_dim + kv_dim + local_h * hd;
+        uint kc = slot * kv_dim + local_h * hd;
+
+        // Lane -> (low index, high index) pairs of the split-half RoPE. Each lane holds at most two
+        // elements of the head vector: for hd=128 lanes 0..63 hold low[LANE] and high[LANE+64];
+        // for hd=64 lanes 0..31 hold low[LANE] and high[LANE+32].
+        // Register loads of the head vector: element idx = LANE + 32*j.
+        float v[4];
+        for (uint j = 0u; j < 4u; ++j) {
+            uint idx = LANE + j * 32u;
+            v[j] = (idx < hd) ? b0f[base_in + idx] : 0.0;
+        }
+        float kx[4];
+        if (!is_q) {
+            for (uint j = 0u; j < 4u; ++j) {
+                uint idx = LANE + j * 32u;
+                kx[j] = (idx < hd) ? b0f[v_in + idx] : 0.0;
+            }
+        }
+        float inv = 1.0;
+        if (pc.n3 != 0u) {
+            float ss = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+            ss = subgroupAdd(ss);
+            inv = inversesqrt(ss / float(hd) + pc.f0);
+        }
+        if (!is_q) {
+            for (uint j = 0u; j < 4u; ++j) {
+                uint idx = LANE + j * 32u;
+                if (idx < hd) h2[kc + idx] = float16_t(kx[j]);
+            }
+        }
+        // RoPE pairs: lane L holds elements L (v[0]), L+32 (v[1]), L+64 (v[2]), L+96 (v[3]).
+        // hd == 128: pair A = (v[0], v[2]) at indices (L, L + 64), pair B = (v[1], v[3]) at
+        // (L + 32, L + 96). hd == 64: single pair (v[0], v[1]) at (L, L + 32).
+        {
+            float loA = v[0];
+            float hiA = (hd == 64u) ? v[1] : v[2];
+            uint iA_lo = LANE;
+            uint iA_hi = LANE + half_hd;
+            if (pc.n3 != 0u) {
+                float nlo = is_q ? b4f[iA_lo] : b5f[iA_lo];
+                float nhi = is_q ? b4f[iA_hi] : b5f[iA_hi];
+                loA *= inv * nlo;
+                hiA *= inv * nhi;
+            }
+            {
+                float fr = 1.0 / pow(pc.f1, float(2u * iA_lo) / float(hd));
+                float a = float(pos) * fr;
+                float cc = cos(a);
+                float sn = sin(a);
+                float r0 = loA * cc - hiA * sn;
+                float r1 = hiA * cc + loA * sn;
+                if (is_q) {
+                    sh_q[SG * 128u + iA_lo] = r0;
+                    sh_q[SG * 128u + iA_hi] = r1;
+                } else {
+                    h1[kc + iA_lo] = float16_t(r0);
+                    h1[kc + iA_hi] = float16_t(r1);
+                }
+            }
+            if (hd == 128u) {
+                uint iB_lo = LANE + 32u;
+                uint iB_hi = LANE + 96u;
+                float loB = v[1];
+                float hiB = v[3];
+                if (pc.n3 != 0u) {
+                    float nlo = is_q ? b4f[iB_lo] : b5f[iB_lo];
+                    float nhi = is_q ? b4f[iB_hi] : b5f[iB_hi];
+                    loB *= inv * nlo;
+                    hiB *= inv * nhi;
+                }
+                float fr = 1.0 / pow(pc.f1, float(2u * iB_lo) / float(hd));
+                float a = float(pos) * fr;
+                float cc = cos(a);
+                float sn = sin(a);
+                float r0 = loB * cc - hiB * sn;
+                float r1 = hiB * cc + loB * sn;
+                if (is_q) {
+                    sh_q[SG * 128u + iB_lo] = r0;
+                    sh_q[SG * 128u + iB_hi] = r1;
+                } else {
+                    h1[kc + iB_lo] = float16_t(r0);
+                    h1[kc + iB_hi] = float16_t(r1);
+                }
+            }
+        }
+        // KV writes are storage-buffer stores: make them visible workgroup-wide before any query
+        // head reads them.
+        memoryBarrierBuffer();
+        barrier();
+        if (!is_q) return;
+        // Attention for this query head over [k_start, hist].
+        uint groups = n_q / n_kv;
+        uint kvh = local_h / groups;
+        float qr[4];
+        for (uint j = 0u; j < 4u; ++j) {
+            uint idx = LANE + j * 32u;
+            qr[j] = (idx < hd) ? sh_q[SG * 128u + idx] : 0.0;
+        }
+        float scale = inversesqrt(float(hd));
+        uint k_end = hist + 1u;
+        uint k_start = (pc.n4 > 0u && k_end > pc.n4) ? (k_end - pc.n4) : 0u;
+        float m_run = NEG_INF;
+        float l_run = 0.0;
+        float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        for (uint ki = k_start; ki < k_end; ++ki) {
+            uint kvbase = ki * kv_dim + kvh * hd;
+            float dotv = 0.0;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint idx = LANE + j * 32u;
+                if (idx < hd) dotv += qr[j] * float(h1[kvbase + idx]);
+            }
+            float sc = subgroupAdd(dotv) * scale;
+            float m_new = max(m_run, sc);
+            float alpha = exp(m_run - m_new);
+            float p = exp(sc - m_new);
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint idx = LANE + j * 32u;
+                if (idx < hd) acc[j] = acc[j] * alpha + p * float(h2[kvbase + idx]);
+            }
+        }
+        float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+        uint obase = local_h * hd;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint idx = LANE + j * 32u;
+            if (idx < hd) b3f[obase + idx] = acc[j] * inv_l;
+        }
+    }
+}

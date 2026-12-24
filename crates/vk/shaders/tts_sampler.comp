@@ -1,0 +1,144 @@
+#version 460
+// Qwen3-TTS-12Hz Vulkan on-GPU exact vocabulary sampler (OP 21): greedy or 1 <= top_k <= 64,
+// vocab <= 2048, lowest-index tie-break matching the CPU `sample_logits`.
+#extension GL_GOOGLE_include_directive : require
+#include "tts_common.glsl"
+
+layout(local_size_x_id = 2) in;
+layout(constant_id = 0) const uint OP = 0u;
+
+// Double-buffered per-subgroup maxima so the top-k loop needs only one barrier per pass.
+shared float s_max[2][8];
+shared uint  s_idx[2][8];
+shared float c_val[64];
+shared uint  c_idx[64];
+
+void main() {
+    // =========================================================================
+    // OP 21: Single-workgroup Exact Vocab Sampler (greedy or 1 <= top_k <= 64, vocab <= 2048)
+    // Lowest-index tie-break matching CPU `sample_logits`.
+    // bufs: [logits(f32), cfg(SampleCfg), rng_u(f32), codes_out(uint)]
+    // n0=step_idx, n1=out_slot
+    // grid: (1, 1, 1), wg: 256
+    // =========================================================================
+    if (OP == 21u) {
+        uint V = min(u1[3], 2048u);
+        uint greedy = u1[4];
+        uint top_k = u1[1];
+        float inv_temp = b1f[0];
+        float top_p = b1f[2];
+
+        // Each of the 256 threads owns up to 8 logits (indices TID + 256*j), kept in registers.
+        float vals[8];
+        for (uint j = 0u; j < 8u; ++j) {
+            uint idx = TID + j * 256u;
+            float v = NEG_INF;
+            if (idx < V) {
+                float x = b0f[idx];
+                v = !(isnan(x) || isinf(x)) ? x : NEG_INF;
+            }
+            vals[j] = v;
+        }
+        uint used_mask = 0u;
+
+        uint passes = (greedy != 0u) ? 1u : clamp(top_k, 1u, min(64u, V));
+        for (uint p = 0u; p < passes; ++p) {
+            float bv = NEG_INF;
+            uint bi = 0xFFFFFFFFu;
+            for (uint j = 0u; j < 8u; ++j) {
+                if ((used_mask & (1u << j)) == 0u) {
+                    float v = vals[j];
+                    uint idx = TID + j * 256u;
+                    if (v > bv || (v == bv && idx < bi)) {
+                        bv = v;
+                        bi = idx;
+                    }
+                }
+            }
+            float sg_max = subgroupMax(bv);
+            uint cand = (bv == sg_max && bi != 0xFFFFFFFFu) ? bi : 0xFFFFFFFFu;
+            uint sg_min_i = subgroupMin(cand);
+            uint buf = p & 1u;
+            if (LANE == 0u) {
+                s_max[buf][SG] = sg_max;
+                s_idx[buf][SG] = sg_min_i;
+            }
+            barrier();
+            float tv = NEG_INF;
+            uint ti = 0xFFFFFFFFu;
+            for (uint s = 0u; s < NSUB; ++s) {
+                float v = s_max[buf][s];
+                uint ii = s_idx[buf][s];
+                if (ii != 0xFFFFFFFFu && (v > tv || (v == tv && ii < ti))) {
+                    tv = v;
+                    ti = ii;
+                }
+            }
+            if (ti != 0xFFFFFFFFu) {
+                if ((ti & 255u) == TID) {
+                    used_mask |= (1u << (ti >> 8u));
+                }
+                if (TID == 0u) {
+                    if (greedy != 0u) {
+                        u3[pc.n1] = ti;
+                    } else {
+                        c_val[p] = tv;
+                        c_idx[p] = ti;
+                    }
+                }
+            } else if (TID == 0u) {
+                u3[pc.n1] = 0u;
+            }
+            // No second barrier: the next pass writes the other buffer, and the pass after that is
+            // ordered behind the next pass's barrier.
+        }
+
+        if (greedy != 0u || TID != 0u) return;
+
+        uint valid = 0u;
+        for (uint k = 0u; k < passes; ++k) {
+            if (c_idx[k] == 0xFFFFFFFFu) break;
+            valid = k + 1u;
+        }
+        if (valid == 0u) {
+            u3[pc.n1] = 0u;
+            return;
+        }
+        float max_l = c_val[0];
+        float total = 0.0;
+        for (uint k = 0u; k < valid; ++k) {
+            float wk = exp((c_val[k] - max_l) * inv_temp);
+            c_val[k] = wk;
+            total += wk;
+        }
+        if (!(total > 0.0 && !(isnan(total) || isinf(total)))) {
+            u3[pc.n1] = c_idx[0];
+            return;
+        }
+        uint keep = valid;
+        if (top_p > 0.0 && top_p < 1.0) {
+            float cum = 0.0;
+            keep = 0u;
+            for (uint k = 0u; k < valid; ++k) {
+                cum += c_val[k] / total;
+                keep = k + 1u;
+                if (cum >= top_p) break;
+            }
+            keep = max(keep, 1u);
+        }
+        float kept_total = 0.0;
+        for (uint k = 0u; k < keep; ++k) kept_total += c_val[k];
+        float u = b2f[pc.n0] * kept_total;
+        float acc = 0.0;
+        uint chosen = c_idx[keep - 1u];
+        for (uint k = 0u; k < keep; ++k) {
+            acc += c_val[k];
+            if (u <= acc) {
+                chosen = c_idx[k];
+                break;
+            }
+        }
+        u3[pc.n1] = chosen;
+        return;
+    }
+}
