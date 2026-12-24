@@ -1779,7 +1779,9 @@ pub fn prepare_prompt(
     }
 
     if dialect == ModelDialect::Dory2 {
-        return prepare_dory2_prompt(tok, extra_stops, req, &images, raw_body, tools_val, enable_thinking, eff);
+        // Dory loads no vision encoder, so every HTTP handler answers an image with 422 before here.
+        debug_assert!(images.is_empty(), "image reached the Dory 2 renderer");
+        return prepare_dory2_prompt(tok, extra_stops, req, raw_body, tools_val, enable_thinking, eff);
     }
 
     if qwen35_tool_family {
@@ -2111,20 +2113,15 @@ pub fn prepare_prompt(
 }
 
 /// Dory 2.0: every request, with or without tools, renders through the model's own template.
-#[allow(clippy::too_many_arguments)]
 fn prepare_dory2_prompt(
     tok: &tokenizer::Tokenizer,
     extra_stops: &[u32],
     req: &GenReq,
-    images: &[Vec<u8>],
     raw_body: Option<&Value>,
     tools_val: Option<&Value>,
     enable_thinking: Option<bool>,
     effort: Option<&str>,
 ) -> Result<PreparedPrompt, (StatusCode, String)> {
-    if !images.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "this model does not accept images".to_string()));
-    }
     let medium_effort = raw_body
         .and_then(|v| v.get("chat_template_kwargs")?.get("medium_effort"))
         .and_then(Value::as_bool);
