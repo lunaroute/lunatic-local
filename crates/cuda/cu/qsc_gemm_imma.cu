@@ -6327,6 +6327,180 @@ extern "C" __global__ __launch_bounds__(64, 8) void qsc_gemm_nvfp4_w4a4_rep_smal
 #endif
 }
 
+// Zero-K-barrier 4-warp (`BN = 64`, `1 <= M <= 32`) `OMMA.SF.16864` W4A4 GEMM (`grid = [ceil(N/64), 1, split_k], block = [128, 1, 1]`).
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120(const __grid_constant__ QscLinearArgs a) {
+#if LF_ARCH >= 1200
+    if ((int)blockIdx.x * 64 >= a.n || a.m <= 0 || a.k <= 0) return;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int mt = (int)blockIdx.x * 4 + wid;
+    bool mt_ok = (mt * 16 < a.n);
+
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t0 = lane & 3;
+    int m_sf = ((lane & 1) << 3) | g;
+
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    int n_b64 = a.k >> 6;
+    int base_mode = a.mode & 0xFF;
+    int split_k = max(1, (a.mode >> 8) & 0xFF);
+    int sk = (int)blockIdx.z;
+    int b64_lo = (n_b64 * sk) / split_k;
+    int b64_hi = (n_b64 * (sk + 1)) / split_k;
+    int m_pad8 = (a.m + 7) & ~7;
+    int n_mb = m_pad8 >> 3; // 1..4
+
+    const uint4* w_rep = mt_ok ? (((const uint4*)a.codes) + (int64_t)mt * n_b64 * 32) : (const uint4*)a.codes;
+    const uint32_t* ws_rep = mt_ok ? (((const uint32_t*)a.params) + (int64_t)mt * n_b64 * 16) : (const uint32_t*)a.params;
+    const uint2* x_fp4 = (const uint2*)a.x;
+    const uint32_t* x_sf = (const uint32_t*)a.x_q8_ds;
+    const float* x_outer = (const float*)((const uint8_t*)a.x_q8_ds + (int64_t)m_pad8 * (a.k >> 4));
+
+    float acc[4][4] = {{0.f}};
+
+    if (mt_ok) {
+        if (n_mb == 1) {
+#pragma unroll 4
+            for (int ks = b64_lo; ks < b64_hi; ++ks) {
+                uint4 q;
+                asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(q.x), "=r"(q.y), "=r"(q.z), "=r"(q.w)
+                    : "l"(w_rep + (int64_t)ks * 32 + lane));
+                uint32_t ra[4] = { q.x, q.y, q.z, q.w };
+                uint32_t sfa = __ldg(ws_rep + (int64_t)ks * 16 + m_sf);
+                uint2 b0 = __ldg(x_fp4 + (int64_t)ks * 32 + lane);
+                uint32_t rb0[2] = { b0.x, b0.y };
+                uint32_t sfb0 = __ldg(x_sf + (int64_t)ks * 8 + g);
+                qsc_mma_nvfp4_m16n8k64_sm120(acc[0], ra, rb0, sfa, sfb0);
+            }
+        } else if (n_mb == 2) {
+            const uint2* x_fp4_1 = x_fp4 + (int64_t)n_b64 * 32;
+            const uint32_t* x_sf_1 = x_sf + (int64_t)n_b64 * 8;
+#pragma unroll 4
+            for (int ks = b64_lo; ks < b64_hi; ++ks) {
+                uint4 q;
+                asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(q.x), "=r"(q.y), "=r"(q.z), "=r"(q.w)
+                    : "l"(w_rep + (int64_t)ks * 32 + lane));
+                uint32_t ra[4] = { q.x, q.y, q.z, q.w };
+                uint32_t sfa = __ldg(ws_rep + (int64_t)ks * 16 + m_sf);
+                uint2 b0 = __ldg(x_fp4 + (int64_t)ks * 32 + lane);
+                uint32_t rb0[2] = { b0.x, b0.y };
+                qsc_mma_nvfp4_m16n8k64_sm120(acc[0], ra, rb0, sfa, __ldg(x_sf + (int64_t)ks * 8 + g));
+                uint2 b1 = __ldg(x_fp4_1 + (int64_t)ks * 32 + lane);
+                uint32_t rb1[2] = { b1.x, b1.y };
+                qsc_mma_nvfp4_m16n8k64_sm120(acc[1], ra, rb1, sfa, __ldg(x_sf_1 + (int64_t)ks * 8 + g));
+            }
+        } else {
+#pragma unroll 2
+            for (int ks = b64_lo; ks < b64_hi; ++ks) {
+                uint4 q;
+                asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(q.x), "=r"(q.y), "=r"(q.z), "=r"(q.w)
+                    : "l"(w_rep + (int64_t)ks * 32 + lane));
+                uint32_t ra[4] = { q.x, q.y, q.z, q.w };
+                uint32_t sfa = __ldg(ws_rep + (int64_t)ks * 16 + m_sf);
+#pragma unroll
+                for (int mb = 0; mb < 4; ++mb) {
+                    if (mb < n_mb) {
+                        uint2 b = __ldg(x_fp4 + ((int64_t)mb * n_b64 + ks) * 32 + lane);
+                        uint32_t rb[2] = { b.x, b.y };
+                        uint32_t sfb = __ldg(x_sf + ((int64_t)mb * n_b64 + ks) * 8 + g);
+                        qsc_mma_nvfp4_m16n8k64_sm120(acc[mb], ra, rb, sfa, sfb);
+                    }
+                }
+            }
+        }
+    }
+
+    int cta_n = (int)blockIdx.x * 64;
+    int n_full = (a.unpadded_n > 0 && split_k == 1) ? min(a.n, a.unpadded_n) : a.n;
+    if (base_mode == 1 && a.m <= 32 && (a.n & 3) == 0 && cta_n + 64 <= n_full) {
+        __shared__ float s_ep4[16][69];
+        int64_t sk_off = (split_k > 1) ? ((int64_t)sk * a.m * a.n) : 0;
+        float* out_f = ((float*)a.out) + sk_off;
+        int c0 = wid * 16 + g;
+        int rows0 = min(16, a.m);
+        if (mt_ok) {
+#pragma unroll
+            for (int mb = 0; mb < 2; ++mb) {
+                if (mb >= n_mb) break;
+                int m0 = mb * 8 + 2 * t0, m1 = m0 + 1;
+                if (m0 < rows0) {
+                    float s0 = tsc * __ldg(x_outer + m0);
+                    s_ep4[m0][c0]     = acc[mb][0] * s0;
+                    s_ep4[m0][c0 + 8] = acc[mb][2] * s0;
+                }
+                if (m1 < rows0) {
+                    float s1 = tsc * __ldg(x_outer + m1);
+                    s_ep4[m1][c0]     = acc[mb][1] * s1;
+                    s_ep4[m1][c0 + 8] = acc[mb][3] * s1;
+                }
+            }
+        }
+        __syncthreads();
+        for (int idx = tid; idx < rows0 * 16; idx += 128) {
+            int mr = idx >> 4;
+            int c4 = (idx & 15) * 4;
+            *(float4*)(out_f + (int64_t)mr * a.n + cta_n + c4) = make_float4(
+                s_ep4[mr][c4 + 0], s_ep4[mr][c4 + 1], s_ep4[mr][c4 + 2], s_ep4[mr][c4 + 3]
+            );
+        }
+        if (a.m > 16) {
+            __syncthreads();
+            int rows1 = a.m - 16;
+            if (mt_ok) {
+#pragma unroll
+                for (int mb = 2; mb < 4; ++mb) {
+                    if (mb >= n_mb) break;
+                    int mr0 = (mb - 2) * 8 + 2 * t0, mr1 = mr0 + 1;
+                    if (mr0 < rows1) {
+                        float s0 = tsc * __ldg(x_outer + 16 + mr0);
+                        s_ep4[mr0][c0]     = acc[mb][0] * s0;
+                        s_ep4[mr0][c0 + 8] = acc[mb][2] * s0;
+                    }
+                    if (mr1 < rows1) {
+                        float s1 = tsc * __ldg(x_outer + 16 + mr1);
+                        s_ep4[mr1][c0]     = acc[mb][1] * s1;
+                        s_ep4[mr1][c0 + 8] = acc[mb][3] * s1;
+                    }
+                }
+            }
+            __syncthreads();
+            for (int idx = tid; idx < rows1 * 16; idx += 128) {
+                int mr = idx >> 4;
+                int c4 = (idx & 15) * 4;
+                *(float4*)(out_f + (int64_t)(16 + mr) * a.n + cta_n + c4) = make_float4(
+                    s_ep4[mr][c4 + 0], s_ep4[mr][c4 + 1], s_ep4[mr][c4 + 2], s_ep4[mr][c4 + 3]
+                );
+            }
+        }
+        return;
+    }
+
+    if (!mt_ok) return;
+    int n0 = mt * 16 + g, n1 = n0 + 8;
+    bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
+    int64_t sk_off = (base_mode == 1 && split_k > 1) ? ((int64_t)sk * a.m * a.n) : 0;
+#pragma unroll
+    for (int mb = 0; mb < 4; ++mb) {
+        if (mb >= n_mb) break;
+        int m0 = mb * 8 + 2 * t0, m1 = m0 + 1;
+        if (m0 < a.m) {
+            float s0 = tsc * __ldg(x_outer + m0);
+            if (ok0) qsc_write_out_elem(a.out, sk_off + (int64_t)m0 * a.n + n0, n0, acc[mb][0] * s0, base_mode, a.softcap, a.unpadded_n);
+            if (ok1) qsc_write_out_elem(a.out, sk_off + (int64_t)m0 * a.n + n1, n1, acc[mb][2] * s0, base_mode, a.softcap, a.unpadded_n);
+        }
+        if (m1 < a.m) {
+            float s1 = tsc * __ldg(x_outer + m1);
+            if (ok0) qsc_write_out_elem(a.out, sk_off + (int64_t)m1 * a.n + n0, n0, acc[mb][1] * s1, base_mode, a.softcap, a.unpadded_n);
+            if (ok1) qsc_write_out_elem(a.out, sk_off + (int64_t)m1 * a.n + n1, n1, acc[mb][3] * s1, base_mode, a.softcap, a.unpadded_n);
+        }
+    }
+#endif
+}
+
 // Zero-SMEM, zero-K-barrier single-sweep `BM = 64` (`33 <= M <= 64`) `OMMA.SF.16864` W4A4 GEMM
 // (`grid = [ceil(N/32), 1, split_k], block = [64, 1, 1]`): reads every weight tile ONCE across all 64 tokens!
 extern "C" __global__ __launch_bounds__(64, 4) void qsc_gemm_nvfp4_w4a4_rep_m64_sm120(const __grid_constant__ QscLinearArgs a) {

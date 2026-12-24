@@ -3767,3 +3767,203 @@ fn qsc_imma32_m32_tc_swap_ab_matches_m1_across_quants() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn qsc_nvfp4_smallm64_bit_exact_vs_smallm() -> Result<()> {
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        let mut names = HashSet::new();
+        for &(_, bytes) in tbl {
+            names.extend(cubin_kernel_names(bytes)?);
+        }
+        assert!(
+            names.contains("qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120"),
+            "{arch} missing qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120"
+        );
+    }
+
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let tsc = 0.03125f32;
+    let ms = [1usize, 8, 16, 24, 32];
+    let max_m = *ms.iter().max().unwrap();
+    let shapes = [
+        (256usize, 256usize),
+        (272, 256),
+        (304, 256),
+        (320, 256),
+        (6656, 6656),
+        (8704, 6656),
+    ];
+    let tmp = tempfile::tempdir()?;
+
+    for &(rows, cols) in &shapes {
+        let gp = tmp.path().join(format!("nvfp4_sm64_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("nvfp4_sm64_{rows}x{cols}.qsc"));
+        let nb = (rows * cols) / 64;
+        let raw = finite_quant_blocks(Canonical::Nvfp4, nb, (rows * 37 + cols) as u64 + 0x534D_3634);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        let x_bf: Vec<u16> = (0..max_m * cols)
+            .map(|i| {
+                let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+                bf16::from_f32(v).to_bits()
+            })
+            .collect();
+        let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+        d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+        let d_splitk = DeviceBuffer::alloc(&ctx, 16 * 1024 * 1024)?;
+        let d_ref = DeviceBuffer::alloc(&ctx, max_m * rows * 4)?;
+        let d_got = DeviceBuffer::alloc(&ctx, max_m * rows * 4)?;
+        let d_partials = DeviceBuffer::alloc(&ctx, 2 * max_m * rows * 4)?;
+        let d_sk2 = DeviceBuffer::alloc(&ctx, max_m * rows * 4)?;
+        let sk_scratch = Some((d_splitk.ptr(), d_splitk.len()));
+
+        let n_b64_q = cols / 64;
+        let q_threads = if n_b64_q <= 128 {
+            128u32
+        } else if n_b64_q <= 256 {
+            256u32
+        } else if n_b64_q <= 320 {
+            320u32
+        } else {
+            512u32
+        };
+
+        for &m in &ms {
+            let (x_fp4_ptr, x_sf_ptr) = lin
+                .nvfp4_w4a4_prequant_layout(&kernels, m, sk_scratch)
+                .expect("expected Some prequant layout");
+            let m_pad8 = (m + 7) & !7;
+            let mut qa_fp4 = cuda::params::QscQuantXArgs {
+                x_bf16: d_xbf.ptr(),
+                x_q8: x_fp4_ptr,
+                x_ds: x_sf_ptr,
+                rows: m as i32,
+                cols: cols as i32,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_quant_x_nvfp4_sm120",
+                    &LaunchConfig::new([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &stream),
+                    &mut qa_fp4,
+                )?;
+            }
+
+            d_ref.zero()?;
+            let mut la_ref = cuda::params::QscLinearArgs {
+                codes: lin.codes.ptr(),
+                params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                x: x_fp4_ptr,
+                x_q8_ds: x_sf_ptr,
+                tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                out: d_ref.ptr(),
+                m: m as i32,
+                n: rows as i32,
+                k: cols as i32,
+                fmt: lin.fmt,
+                mode: 1 | (1 << 8),
+                softcap: 0.0,
+                unpadded_n: 0,
+                x_is_q8: 0,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_gemm_nvfp4_w4a4_rep_smallm_sm120",
+                    &LaunchConfig::new([(rows as u32).div_ceil(32), 1, 1], [64, 1, 1], &stream),
+                    &mut la_ref,
+                )?;
+            }
+
+            d_got.zero()?;
+            let mut la_got = cuda::params::QscLinearArgs {
+                out: d_got.ptr(),
+                ..la_ref
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120",
+                    &LaunchConfig::new([(rows as u32).div_ceil(64), 1, 1], [128, 1, 1], &stream),
+                    &mut la_got,
+                )?;
+            }
+
+            d_partials.zero()?;
+            d_sk2.zero()?;
+            let mut la_sk2 = cuda::params::QscLinearArgs {
+                out: d_partials.ptr(),
+                mode: 1 | (2 << 8),
+                ..la_ref
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120",
+                    &LaunchConfig::new([(rows as u32).div_ceil(64), 1, 2], [128, 1, 1], &stream),
+                    &mut la_sk2,
+                )?;
+            }
+            let total = (m * rows) as i32;
+            let mut ra = cuda::params::QscSplitKReduceArgs {
+                partials: d_partials.ptr(),
+                out: d_sk2.ptr(),
+                total_elems: total,
+                split_k: 2,
+                mode: 1,
+                unpadded_n: 0,
+                n: rows as i32,
+                softcap: 0.0,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_splitk_reduce_f32",
+                    &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream),
+                    &mut ra,
+                )?;
+            }
+
+            stream.synchronize()?;
+            let mut h_ref = vec![0.0f32; m * rows];
+            let mut h_got = vec![0.0f32; m * rows];
+            let mut h_sk2 = vec![0.0f32; m * rows];
+            d_ref.read(0, bytemuck::cast_slice_mut(&mut h_ref))?;
+            d_got.read(0, bytemuck::cast_slice_mut(&mut h_got))?;
+            d_sk2.read(0, bytemuck::cast_slice_mut(&mut h_sk2))?;
+
+            let mut max_abs_diff = 0.0f32;
+            let mut max_sk2_diff = 0.0f32;
+            for i in 0..(m * rows) {
+                assert!(h_got[i].is_finite(), "non-finite smallm64 output at rows={rows} cols={cols} m={m} idx={i}");
+                assert!(h_sk2[i].is_finite(), "non-finite smallm64 sk=2 output at rows={rows} cols={cols} m={m} idx={i}");
+                max_abs_diff = max_abs_diff.max((h_got[i] - h_ref[i]).abs());
+                max_sk2_diff = max_sk2_diff.max((h_sk2[i] - h_got[i]).abs());
+            }
+            assert_eq!(
+                max_abs_diff, 0.0,
+                "smallm64 vs smallm not bit-exact at rows={rows} cols={cols} m={m}: max_abs_diff={max_abs_diff}"
+            );
+            assert!(
+                max_sk2_diff < 1e-3,
+                "smallm64 sk=2 vs sk=1 mismatch at rows={rows} cols={cols} m={m}: max_sk2_diff={max_sk2_diff}"
+            );
+        }
+    }
+    Ok(())
+}
+
