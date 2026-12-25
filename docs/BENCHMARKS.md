@@ -1954,7 +1954,7 @@ Measured on `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf` (`8.24 GiB`, 29 physical
 | `4` | `71` | **`221` / `8.6 tok/s`** (`4.08 s` TTFT) | `188` / **`14.3 tok/s`** | `191` / **`19.2 tok/s`** |
 
 - **Code editing (`BurstEdit`):** With OpenAI `"prediction"` on a 220-token Python refactor at `K = 2` loops, lossless `bf16` reaches **`50.5 tok/s`** warm (`41.9 tok/s` cold including prefill) via `ShadowBurstDrafter` + `BN = 8` (`M <= 8`) `matmul2d` verification (`LUNATIC_NO_BURST=1` opts out).
-- **Exact parity:** Lossless `bf16` matches the `llama.cpp` `dory2` reference implementation **`576/576` greedy tokens across all 12 parity cases** (`K = 1, 2, 4` × 3 prompts + multi-turn prefix reuse + runtime `num_loops` switch; `dory2_metal_matches_llama`).
+- **Exact parity:** Lossless `bf16` matches the `llama.cpp` `dory2` reference implementation **`576/576` greedy tokens across all 12 parity cases** (`K = 1, 2, 4` × 3 prompts + multi-turn prefix reuse + runtime `num_loops` switch; `dory2_gpu_matches_llama`).
 - **Kernel notes (`crates/model/src/dory2.metal`):**
   - **Zero-staging `device bfloat × device half -> float` Metal 4 `MPP` prefill (`OP 13`):** Streams `BF16` weights and `F16` activations directly into `mpp::tensor_ops::matmul2d` (`MPPTensorOpsMatMul2d.h`) without threadgroup staging, `BF16 -> F16` ALU unpacking or K-loop barriers (`LUNATIC_ENABLE_NAX=0` selects the Metal 3 `simdgroup_float8x8` fallback). Fuses the 6 DeltaProduct projections (`[3072 -> 14752]`) and 3 GQA QKV projections (`[3072 -> 5120]`) plus `ReLU²`, adapter scale/add, and gated residual epilogues.
   - **Register-resident rank-3 Householder DeltaProduct recurrence (`OP 3`):** Keeps each `[64, 96]` head state in 2-lane-per-column `8 × float4` registers across the entire prefill chunk (`17.3×` faster than per-step device round-trips).
@@ -1993,6 +1993,27 @@ Long-context sweep & mid-context NIAH on the NVFP4 cache (`K = 2` default, greed
   - **M=1 decode** hits **85%** of GB10's zero-overhead weight-only LPDDR5x ceiling (`10.24 ms` vs `8.68 ms` floor at `K = 1`; `15.07 ms` vs `12.60 ms` at `K = 2`): `Q8` @ `98–102%`, `NVFP4` @ `90–94%` (merged same-format projection groups with deferred `part_scales`), `Q8P` screened `lm_head` @ `104%`, `d2_bf16_gemv_f32x` @ `90%`, `d2_ffn_down_sparse_q8` (`Q8_0` transposed `ReLU²`-sparse MLP), `d2_gdp_recur_m1` (`512` threads, `4.9 µs` L2-bound), `d2_adapter_up_add_q8` (fuses `EMIT` + `Q8` GEMV + `RESID`, eliminating 98 graph nodes/tok at `K = 2`), and `d2_attn_decode_hd128_g3` (`100%` of `233.5 GB/s` on f16 KV at `32K–256K`).
   - **Prefill** runs Blackwell `W4A4` `OMMA.16864` (~`180 TFLOPS`), fused bit-exact `d2_relu2_nvfp4_sm120` (>100% DRAM roof via L2), time-tiled `d2_gdp_conv` (`T = 32`, `92.5%` of DRAM roof), 256-thread `d2_gdp_recur_fast`, single-pass register-cached `DORY2_OP_RESID_NORM`, and 2-stage `cp.async.cg` direct-F16 `HMMA.16816` `gl_attn_prefill_tc` (identity gate).
   - See the [Dory 2.0 4B DGX Spark recipe](../recipes/dory2-4b/dory2-4b-dgx-spark.md).
+
+### Dory 2.0 4B (`dory2`) on AMD Radeon 890M (RDNA 3.5 Vulkan)
+
+The GLSL port of the Dory engine kernels (`crates/vk/shaders/dory2.comp`) on a Ryzen AI 9 HX 370 (60 GiB, Vulkan 1.3, `--ctx 4096`), temperature 0, HTTP `/v1/chat/completions`, fresh server per cell. Prefill uses `GL_KHR_cooperative_matrix` 16x16x16 f16 WMMA tiles over `f16vec2` shared memory (`BM=64, BN=128, WG=256` at 4 WGs/CU, zero-transpose `ColumnMajor` WMMA for `ffn_down`, `SINGLE_MAT=1` fast path, packed `f16vec2` unpack and `packHalf2x16` stores); `M = 2..8` (`BurstEdit` verify and short tails) uses a streaming K-major batched GEMV (avoiding 64-row cache-line thrash on quantized `M <= 8` batches); decode uses vectorized `uvec4`/`uvec2` branch-free GEMVs and `HOST_CACHED` `alloc_readback` logits (streaming at 95–97% of the APU's ~83 GB/s DRAM ceiling).
+
+| Metric (HTTP, `--ctx 4096`, T=0) | Radeon 890M `bf16` | `q8_0` | `q4_1` | Apple M4 16 GB `bf16` (recipe) |
+| :--- | :--- | :--- | :--- | :--- |
+| Decode, 1 / 2 / 4 loops (`num_loops`) | `13.6` / `9.3` / `6.5 tok/s` | `22.8` / `16.3` / `11.0 tok/s` | `35.1` / `25.6` / `16.5 tok/s` | `19.5` / `13.7` / `8.6 tok/s` |
+| Prefill, 1 / 2 / 4 loops (3,655-tok prompt) | `673` / `476` / `290 tok/s` | `801` / `543` / `331 tok/s` | `861` / `571` / `353 tok/s` | `525` / `360` / `221 tok/s` (900-tok) |
+| `BurstEdit` (`"prediction"`, 224-tok edit, K=2) | `47.1 tok/s` | `68.9 tok/s` | `78.4 tok/s` | `50.5 tok/s` |
+| 900-tok fixture TTFT, 1 / 2 / 4 loops | `1.15 s` / `1.68 s` / `2.74 s` | | | `1.71 s` / `2.50 s` / `4.08 s` |
+
+**Against NVIDIA's llama.cpp fork** (`shan18/llama.cpp` `nemotron-academia` @ `957aeb2`, `-DGGML_VULKAN=ON`, both engines on Vulkan, BF16, `--ctx 4096`, the 900-token `chat_long_loops1` fixture prompt and 128 streamed tokens, fresh process per run, three runs per cell with spread under 1%, `tools/dory2_reference/bench.py`):
+
+| Loops | Prefill (tokens/s): lunatic-local / llama.cpp | Decode (tokens/s): lunatic-local / llama.cpp | 128-token request: lunatic-local / llama.cpp |
+| ---: | ---: | ---: | ---: |
+| 1 | `785` / `238` (3.3×) | `13.3` / `9.7` (1.37×) | `10.7 s` / `16.8 s` (1.57×) |
+| 2 | `535` / `164` (3.3×) | `9.4` / `6.8` (1.38×) | `15.2 s` / `24.1 s` (1.59×) |
+| 4 | `328` / `102` (3.2×) | `5.9` / `4.3` (1.37×) | `24.2 s` / `38.5 s` (1.59×) |
+
+Correctness is pinned against NVIDIA's llama.cpp fixtures (`576/576` teacher-forced tokens exact at 1–4 loops, worst |logprob| error `0.019`, same order as the CPU reference) and the toy-checkpoint engine tests against the CPU reference (`cargo test -p model --test dory2_gpu`; decode within `3e-3` on RDNA versus `1e-3` on Apple, argmax equal on every step). Multi-token batches submit in pieces of 128 GPU commands (`DORY2_SUBMIT_ITEMS=<n|0>`) to stay under amdgpu's `2000 ms` `lockup_timeout`.
 
 ## Development & Testing
 

@@ -772,7 +772,6 @@ pub enum ModelGraph {
     Glimmer(Box<model::glimmer::Glimmer>),
     #[cfg(target_os = "macos")]
     NemoChonk(Box<model::nemochonk::NemoChonkMetal>),
-    #[cfg(target_os = "macos")]
     Dory2(Box<model::dory2_gpu::Dory2Gpu>),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
     NemotronDecision {
@@ -2564,30 +2563,20 @@ impl Engine {
                     bail!("NemoChonk GGUF is currently supported on Apple Silicon Metal");
                 }
             } else if arch == "dory2" {
-                #[cfg(target_os = "macos")]
-                {
-                    anyhow::ensure!(tp_size == 1, "Dory 2 does not support tensor parallelism (--tp {tp_size})");
-                    anyhow::ensure!(
-                        draft_path.is_none() && mmproj_path.is_none(),
-                        "Dory 2 is text only without a drafter"
-                    );
-                    let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
-                    let lookup = |k: &str| std::env::var(k).ok();
-                    let opts = model::dory2_gpu::Dory2Opts::from_lookup(ctx as usize, cfg.max_loops, &lookup)?;
-                    let quant = if bf16 {
-                        model::dory2::Dory2Quant::Bf16
-                    } else {
-                        model::dory2::Dory2Quant::from_lookup(&lookup)?
-                    };
-                    let engine = model::dory2_gpu::Dory2Gpu::new_with_quant(&gpu, &g, &sc, opts, quant)?;
-                    // Both of the template's stop ids (`</s>` and `<|im_end|>`), whichever the file
-                    // declares as `eos_token_id`.
-                    (ModelGraph::Dory2(Box::new(engine)), cfg.eos_ids.clone())
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    bail!("Dory 2 GGUF is currently supported on Apple Silicon Metal only");
-                }
+                anyhow::ensure!(tp_size == 1, "Dory 2 does not support tensor parallelism (--tp {tp_size})");
+                anyhow::ensure!(draft_path.is_none() && mmproj_path.is_none(), "Dory 2 is text only without a drafter");
+                let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
+                let lookup = |k: &str| std::env::var(k).ok();
+                let opts = model::dory2_gpu::Dory2Opts::from_lookup(ctx as usize, cfg.max_loops, &lookup)?;
+                let quant = if bf16 {
+                    model::dory2::Dory2Quant::Bf16
+                } else {
+                    model::dory2::Dory2Quant::from_lookup(&lookup)?
+                };
+                let engine = model::dory2_gpu::Dory2Gpu::new_with_quant(&gpu, &g, &sc, opts, quant)?;
+                // Both of the template's stop ids (`</s>` and `<|im_end|>`), whichever the file
+                // declares as `eos_token_id`.
+                (ModelGraph::Dory2(Box::new(engine)), cfg.eos_ids.clone())
             } else if arch == "flint" {
                 let cfg = model::flint::FlintConfig::from_gguf(&g)?;
                 let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -2745,6 +2734,8 @@ impl Engine {
                     ModelGraph::Flint(_) | ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
                     #[cfg(not(target_os = "macos"))]
                     ModelGraph::GlimmerVk(..) | ModelGraph::Hunyuan(_) => 0,
+#[cfg(not(target_os = "macos"))]
+                    ModelGraph::Dory2(_) => 0,
                     #[cfg(target_os = "macos")]
                     ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) | ModelGraph::Dory2(_) => 0,
                 };
@@ -2966,7 +2957,6 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.has_draft(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.has_draft(),
-                #[cfg(target_os = "macos")]
                 ModelGraph::Dory2(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
@@ -3198,7 +3188,6 @@ impl Engine {
                         #[cfg(target_os = "macos")]
                         ModelGraph::NemoChonk(nc) => nc.trained_ctx_len(),
                         // Not reached: the engine requires `dory2.context_length`, which `from_gguf` reads above.
-                        #[cfg(target_os = "macos")]
                         ModelGraph::Dory2(_) => self.max_model_len as usize,
                         ModelGraph::Inkling(_, _) => 262_144,
                         ModelGraph::NemotronDecision { engine, .. } => engine.cfg.ctx_len as usize,
@@ -3386,7 +3375,6 @@ impl Engine {
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
-                #[cfg(target_os = "macos")]
                 ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
@@ -3458,7 +3446,6 @@ impl Engine {
                     ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
                     #[cfg(target_os = "macos")]
                     ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
-                    #[cfg(target_os = "macos")]
                     ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
                     #[cfg(not(target_os = "macos"))]
                     ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
@@ -3509,7 +3496,6 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.prime_prefix(prefix),
-                #[cfg(target_os = "macos")]
                 ModelGraph::Dory2(d) => d.prime_prefix(gpu, prefix, true),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 #[cfg(not(target_os = "macos"))]
@@ -3539,7 +3525,6 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.prime_prefix(prefix),
-                #[cfg(target_os = "macos")]
                 ModelGraph::Dory2(d) => d.prime_prefix(gpu, prefix, true),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 #[cfg(not(target_os = "macos"))]
@@ -3573,7 +3558,6 @@ impl Engine {
                     let logits = nc.eval_logits(ids)?;
                     Ok((logits, nc.last_prefix_hit()))
                 }
-                #[cfg(target_os = "macos")]
                 ModelGraph::Dory2(d) => d.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 #[cfg(not(target_os = "macos"))]
@@ -3619,7 +3603,6 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => return gl.eval_logits_batch(gpu, prefix, suffixes),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => {} // sequential fallback below (prefix cache reuses common prefix)
-                #[cfg(target_os = "macos")]
                 ModelGraph::Dory2(d) => return d.eval_logits_batch(gpu, prefix, suffixes),
             }
         }
@@ -3716,7 +3699,7 @@ impl Engine {
     /// `(current, server default, maximum)` loop count; `None` unless Dory 2.
     pub fn loop_state(&self) -> Option<(u8, u8, u8)> {
         match &self.backend {
-            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Dory2(d), .. } => {
                 Some((d.loops() as u8, d.default_loops() as u8, d.max_loops() as u8))
             }
@@ -3735,7 +3718,7 @@ impl Engine {
     pub fn set_request_loops(&mut self, n: Option<u8>) -> Result<()> {
         let _ = n;
         match &mut self.backend {
-            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Dory2(d), gpu, .. } => {
                 let want = n.map_or(d.default_loops(), usize::from);
                 d.set_loops(gpu, want)
@@ -3770,7 +3753,6 @@ impl Engine {
                 ModelGraph::Glimmer(_) => {}
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => {}
-                #[cfg(target_os = "macos")]
                 ModelGraph::Dory2(d) => d.set_prompt_hints(hints),
             },
             #[cfg(feature = "cuda")]
@@ -3800,7 +3782,6 @@ impl Engine {
                 ModelGraph::Glimmer(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.last_prefix_report(prompt_tokens),
-                #[cfg(target_os = "macos")]
                 ModelGraph::Dory2(d) => d.last_prefix_report(),
             },
             #[cfg(feature = "cuda")]
@@ -3834,7 +3815,6 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.reusable_prefix_len(ids),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.reusable_prefix_len(ids),
-                #[cfg(target_os = "macos")]
                 ModelGraph::Dory2(d) => d.reusable_prefix_len(ids),
             },
             #[cfg(feature = "cuda")]
@@ -4083,7 +4063,6 @@ impl Engine {
                         }
                         // The loop count was set for this request (`set_request_loops`) before
                         // `reusable_prefix_len` was published above. Returns `(emitted, reused)`.
-                        #[cfg(target_os = "macos")]
                         ModelGraph::Dory2(d) => {
                             let (_, c) = d.generate_stream_spec(
                                 gpu,

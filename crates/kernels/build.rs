@@ -82,6 +82,77 @@ fn main() {
             .expect("glslc");
         assert!(ok.success(), "glslc failed for {shader}_{variant}");
     }
+    // Dory 2.0 engine-private kernels (`crates/model/src/dory2_gpu.rs`, GLSL mirror of `dory2.metal`):
+    // one SPIR-V blob per compile-time `OP` and per weight format / tile variant.
+    println!("cargo:rerun-if-changed={}", vk_shaders.join("dory2.comp").display());
+    let dory_src = std::fs::read_to_string(vk_shaders.join("dory2.comp")).expect("dory2.comp");
+    let tmp = format!("{out}/dory2_combined.comp");
+    std::fs::write(&tmp, &dory_src).expect("write dory2 shader");
+    let mut dory_variants: Vec<(String, Vec<String>)> = Vec::new();
+    for op in [1, 2, 3, 4, 5, 10, 11, 14] {
+        dory_variants.push((format!("op{op}"), vec![format!("-DOP={op}")]));
+    }
+    for wf in [0, 1, 2] {
+        for nr in [1, 2] {
+            dory_variants.push((format!("op12_w{wf}_nr{nr}"), vec![format!("-DOP=12"), format!("-DWFMT={wf}"), format!("-DGEMV_NR={nr}")]));
+        }
+        for t in [0, 1] {
+            for bn in [8, 16, 32, 64] {
+                dory_variants.push((
+                    format!("op13_w{wf}_t{t}_bn{bn}"),
+                    vec![format!("-DOP=13"), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"), format!("-DSPEC_BN={bn}")],
+                ));
+            }
+        }
+        dory_variants.push((format!("op15_w{wf}"), vec![format!("-DOP=15"), format!("-DWFMT={wf}")]));
+    }
+    // OP 13 on GPUs with `GL_KHR_cooperative_matrix` (RDNA 3 / 3.5 WMMA): 16x16x16 f16 fragments
+    // (BN=8 pads to a single 16-col B tile so BurstEdit M<=8 verify also uses WMMA).
+    for wf in [0, 1, 2] {
+        for t in [0, 1] {
+            for bn in [8, 16, 32, 64] {
+                let mut fl = vec![format!("-DOP=13"), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"), format!("-DSPEC_BN={bn}"), "-DDORY2_WMMA=1".to_string()];
+                if t == 0 && bn == 8 { fl.push("-DSPEC_WG=256".to_string()); }
+                dory_variants.push((format!("op13_w{wf}_t{t}_bn{bn}_wmma"), fl));
+            }
+            dory_variants.push((
+                format!("op13_w{wf}_t{t}_bn128_wmma"),
+                vec![
+                    "-DOP=13".to_string(), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"),
+                    "-DSPEC_BM=64".to_string(), "-DSPEC_BN=128".to_string(), "-DSPEC_WG=256".to_string(),
+                    "-DDORY2_WMMA=1".to_string(),
+                ],
+            ));
+            if t == 0 {
+                for bn in [8, 16, 32, 64] {
+                    let mut fl = vec![
+                        "-DOP=13".to_string(), format!("-DWFMT={wf}"), "-DW_TRANS=0".to_string(),
+                        format!("-DSPEC_BN={bn}"), "-DSINGLE_MAT=1".to_string(), "-DDORY2_WMMA=1".to_string(),
+                    ];
+                    if bn == 8 { fl.push("-DSPEC_WG=256".to_string()); }
+                    dory_variants.push((format!("op13_w{wf}_t0_bn{bn}_s1_wmma"), fl));
+                }
+                dory_variants.push((
+                    format!("op13_w{wf}_t0_bn128_s1_wmma"),
+                    vec![
+                        "-DOP=13".to_string(), format!("-DWFMT={wf}"), "-DW_TRANS=0".to_string(),
+                        "-DSPEC_BM=64".to_string(), "-DSPEC_BN=128".to_string(), "-DSPEC_WG=256".to_string(),
+                        "-DSINGLE_MAT=1".to_string(), "-DDORY2_WMMA=1".to_string(),
+                    ],
+                ));
+            }
+        }
+    }
+    for (name, flags) in &dory_variants {
+        let ok = Command::new("glslc")
+            .arg(format!("-I{}", vk_shaders.display()))
+            .args(["--target-env=vulkan1.3", "-O"])
+            .args(flags)
+            .args(["-o", &format!("{out}/dory2_{name}.spv"), &tmp])
+            .status()
+            .expect("glslc");
+        assert!(ok.success(), "glslc failed for dory2 {name}");
+    }
 }
 
 #[cfg(target_os = "macos")]
