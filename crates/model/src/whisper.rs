@@ -380,6 +380,14 @@ impl WhisperTokenizer {
             .with_context(|| format!("unknown Whisper token '{piece}'"))
     }
 
+    /// Return Whisper's silence token ID (`<|nospeech|>` in v3/Turbo, `<|nocaptions|>` in v1/v2).
+    pub fn no_speech_token_id(&self) -> Option<u32> {
+        self.piece_to_id
+            .get("<|nospeech|>")
+            .or_else(|| self.piece_to_id.get("<|nocaptions|>"))
+            .copied()
+    }
+
     /// Build the 4-token Whisper prompt: `<|startoftranscript|>`, `<|lang|>`, `<|transcribe|>`, `<|notimestamps|>`.
     /// Defaults to `"en"` if `lang` is `None` or `"auto"`.
     pub fn build_prompt(&self, lang: Option<&str>, task: &str) -> Result<Vec<u32>> {
@@ -419,6 +427,219 @@ impl WhisperTokenizer {
     }
 }
 
+/// Default OpenAI Whisper silence & hallucination-loop thresholds.
+pub const DEFAULT_NO_SPEECH_THRESHOLD: f32 = 0.6;
+pub const DEFAULT_LOG_PROB_THRESHOLD: f32 = -1.0;
+pub const DEFAULT_HIGH_NO_SPEECH_THRESHOLD: f32 = 0.85;
+pub const DEFAULT_HIGH_NO_SPEECH_LOG_PROB_THRESHOLD: f32 = -0.5;
+pub const DEFAULT_COMPRESSION_RATIO_THRESHOLD: f32 = 2.4;
+
+/// Configurable thresholds for Whisper's built-in silence and hallucination-loop gate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WhisperFilterOptions {
+    /// Enable built-in silence/loop suppression (default `true`; metrics are still recorded when `false`).
+    pub enabled: bool,
+    /// Silence probability threshold paired with `log_prob_threshold` (`0.0..=1.0`, default `0.6`; `1.0` disables silence gate).
+    pub no_speech_threshold: f32,
+    /// Mean token log-probability threshold paired with `no_speech_threshold` (`<= 0.0`, default `-1.0`).
+    pub log_prob_threshold: f32,
+    /// LZ77 text compression ratio cutoff for hallucination loops (`> 0.0`, default `2.4`).
+    pub compression_ratio_threshold: f32,
+}
+
+impl Default for WhisperFilterOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            no_speech_threshold: DEFAULT_NO_SPEECH_THRESHOLD,
+            log_prob_threshold: DEFAULT_LOG_PROB_THRESHOLD,
+            compression_ratio_threshold: DEFAULT_COMPRESSION_RATIO_THRESHOLD,
+        }
+    }
+}
+
+impl WhisperFilterOptions {
+    /// True when suppression is active (enabled and `LUNATIC_WHISPER_NO_FILTER` is not `"1"`).
+    pub fn is_active(&self) -> bool {
+        self.enabled && std::env::var("LUNATIC_WHISPER_NO_FILTER").ok().as_deref() != Some("1")
+    }
+}
+
+/// Zero-dependency LZ77 compression ratio (`utf8_len / compressed_len`), calibrated to match
+/// OpenAI Whisper's zlib `compression_ratio` threshold (`2.4`) on normal speech vs repeat loops.
+pub fn compression_ratio(text: &str) -> f32 {
+    let b = text.as_bytes();
+    if b.is_empty() {
+        return 0.0;
+    }
+    let mut out_bytes = 8usize; // framing overhead keeps short phrases below threshold
+    let mut i = 0usize;
+    while i < b.len() {
+        let win_start = i.saturating_sub(1024);
+        let mut best_len = 0usize;
+        let max_len = (b.len() - i).min(258);
+        if max_len >= 3 {
+            let first = b[i];
+            let mut j = win_start;
+            while j < i {
+                if b[j] == first {
+                    let mut len = 1usize;
+                    while len < max_len && b[j + len] == b[i + len] {
+                        len += 1;
+                    }
+                    if len > best_len {
+                        best_len = len;
+                        if best_len == max_len {
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+        }
+        if best_len >= 3 {
+            out_bytes += 2;
+            i += best_len;
+        } else {
+            out_bytes += 1;
+            i += 1;
+        }
+    }
+    b.len() as f32 / out_bytes as f32
+}
+
+/// True when the trailing tokens form an unambiguous hallucination repeat cycle (`>= 24` tokens).
+pub fn has_token_repeat_loop(out_ids: &[u32]) -> bool {
+    let n = out_ids.len();
+    if n < 24 {
+        return false;
+    }
+    for p in 1..=16usize {
+        let min_reps = match p {
+            1 => 12,
+            2..=3 => 6,
+            4..=6 => 5,
+            _ => 4,
+        };
+        let span = p * min_reps;
+        if span > n {
+            continue;
+        }
+        let tail = &out_ids[n - span..];
+        let pat = &tail[span - p..];
+        if tail.chunks_exact(p).all(|c| c == pat) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Apply Whisper's built-in silence and hallucination-loop suppression to a decoded chunk.
+/// Set `opts.enabled = false` or `LUNATIC_WHISPER_NO_FILTER=1` to bypass suppression while still recording metrics.
+pub fn finalize_whisper_chunk(
+    text: String,
+    out_ids: &mut Vec<u32>,
+    no_speech_prob: Option<f32>,
+    sum_logprob: f64,
+    lp_count: usize,
+    loop_detected: bool,
+    opts: &WhisperFilterOptions,
+) -> (String, Option<f32>, Option<f32>, Option<f32>) {
+    let avg_logprob = (lp_count > 0).then(|| (sum_logprob / lp_count as f64) as f32);
+    let comp = (!text.is_empty()).then(|| compression_ratio(&text));
+    if !opts.is_active() {
+        return (text, no_speech_prob, avg_logprob, comp);
+    }
+    let ns_thr = opts.no_speech_threshold;
+    let lp_thr = opts.log_prob_threshold;
+    // Keep the secondary high-confidence silence cutoff no stricter than explicit caller thresholds.
+    let high_ns = DEFAULT_HIGH_NO_SPEECH_THRESHOLD.max(ns_thr);
+    let high_lp = DEFAULT_HIGH_NO_SPEECH_LOG_PROB_THRESHOLD.min(lp_thr + 0.5);
+    let silence_hit = if ns_thr >= 1.0 {
+        false
+    } else {
+        match (no_speech_prob, avg_logprob) {
+            (Some(ns), Some(lp)) => (ns > ns_thr && lp < lp_thr) || (ns > high_ns && lp < high_lp),
+            (Some(ns), None) => ns > high_ns,
+            _ => false,
+        }
+    };
+    let loop_hit = loop_detected
+        || (opts.compression_ratio_threshold > 0.0
+            && text.len() >= 24
+            && comp.is_some_and(|c| c > opts.compression_ratio_threshold));
+    if silence_hit || loop_hit {
+        out_ids.clear();
+        (String::new(), no_speech_prob, avg_logprob, comp)
+    } else {
+        (text, no_speech_prob, avg_logprob, comp)
+    }
+}
+
+/// Aggregate multi-chunk (>30 s) Whisper chunk metrics into `total`.
+pub struct WhisperChunkStats {
+    n_kept: usize,
+    kept_ns_sum: f64,
+    kept_ns_n: usize,
+    kept_lp_sum: f64,
+    kept_lp_n: usize,
+    max_ns: Option<f32>,
+    all_lp_sum: f64,
+    all_lp_n: usize,
+}
+
+impl WhisperChunkStats {
+    pub fn new() -> Self {
+        Self {
+            n_kept: 0,
+            kept_ns_sum: 0.0,
+            kept_ns_n: 0,
+            kept_lp_sum: 0.0,
+            kept_lp_n: 0,
+            max_ns: None,
+            all_lp_sum: 0.0,
+            all_lp_n: 0,
+        }
+    }
+
+    pub fn push(&mut self, tm: &crate::cohere_asr::CohereTiming, kept: bool) {
+        if let Some(ns) = tm.no_speech_prob {
+            self.max_ns = Some(self.max_ns.map_or(ns, |m| m.max(ns)));
+            if kept {
+                self.kept_ns_sum += ns as f64;
+                self.kept_ns_n += 1;
+            }
+        }
+        if let Some(lp) = tm.avg_logprob {
+            self.all_lp_sum += lp as f64;
+            self.all_lp_n += 1;
+            if kept {
+                self.kept_lp_sum += lp as f64;
+                self.kept_lp_n += 1;
+            }
+        }
+        if kept {
+            self.n_kept += 1;
+        }
+    }
+
+    pub fn finish(&self, joined_text: &str, total: &mut crate::cohere_asr::CohereTiming) {
+        total.no_speech_prob = if self.n_kept > 0 && self.kept_ns_n > 0 {
+            Some((self.kept_ns_sum / self.kept_ns_n as f64) as f32)
+        } else {
+            self.max_ns
+        };
+        total.avg_logprob = if self.n_kept > 0 && self.kept_lp_n > 0 {
+            Some((self.kept_lp_sum / self.kept_lp_n as f64) as f32)
+        } else if self.all_lp_n > 0 {
+            Some((self.all_lp_sum / self.all_lp_n as f64) as f32)
+        } else {
+            None
+        };
+        total.compression_ratio = (!joined_text.is_empty()).then(|| compression_ratio(joined_text));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +662,124 @@ mod tests {
             byte_decoder: gpt2_byte_decoder(),
         };
         assert_eq!(tok.decode(&[0, 1, 2]), "Hello café");
+    }
+
+    #[test]
+    fn whisper_no_speech_token_supports_v3_and_v2_names() {
+        let mut v3 = HashMap::new();
+        v3.insert("<|nospeech|>".to_string(), 50363u32);
+        let tok_v3 = WhisperTokenizer {
+            id_to_piece: Vec::new(),
+            piece_to_id: v3,
+            special_ids: HashSet::new(),
+            byte_decoder: HashMap::new(),
+        };
+        assert_eq!(tok_v3.no_speech_token_id(), Some(50363));
+
+        let mut v2 = HashMap::new();
+        v2.insert("<|nocaptions|>".to_string(), 50362u32);
+        let tok_v2 = WhisperTokenizer {
+            id_to_piece: Vec::new(),
+            piece_to_id: v2,
+            special_ids: HashSet::new(),
+            byte_decoder: HashMap::new(),
+        };
+        assert_eq!(tok_v2.no_speech_token_id(), Some(50362));
+    }
+
+    #[test]
+    fn whisper_compression_ratio_separates_prose_from_loops() {
+        let jfk = "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.";
+        let r_jfk = compression_ratio(jfk);
+        assert!(r_jfk > 0.9 && r_jfk < 2.0, "normal speech ratio out of range: {r_jfk}");
+
+        let short = "yeah, okay";
+        assert!(compression_ratio(short) < 1.5);
+
+        let halluc = "Thank you. ".repeat(6);
+        let r_loop = compression_ratio(halluc.trim());
+        assert!(r_loop > DEFAULT_COMPRESSION_RATIO_THRESHOLD, "expected loop ratio > 2.4, got {r_loop}");
+    }
+
+    #[test]
+    fn whisper_token_repeat_loop_catches_cycles_and_ignores_short_sequences() {
+        assert!(!has_token_repeat_loop(&vec![42u32; 23]));
+        assert!(has_token_repeat_loop(&vec![42u32; 24]));
+        let mut cyc3 = vec![1, 2, 3, 4, 5, 6];
+        for _ in 0..6 {
+            cyc3.extend_from_slice(&[100, 200, 300]);
+        }
+        assert!(has_token_repeat_loop(&cyc3));
+        let normal: Vec<u32> = (0..40).collect();
+        assert!(!has_token_repeat_loop(&normal));
+    }
+
+    #[test]
+    fn whisper_finalize_suppresses_silence_and_loops_but_keeps_speech() {
+        let def = WhisperFilterOptions::default();
+
+        // Normal speech kept.
+        let mut ids = vec![10, 11, 12];
+        let (txt, ns, lp, comp) = finalize_whisper_chunk(
+            "yeah, okay".into(), &mut ids, Some(0.15), -0.8, 4, false, &def,
+        );
+        assert_eq!(txt, "yeah, okay");
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ns, Some(0.15));
+        assert!((lp.unwrap() - (-0.2)).abs() < 1e-5);
+        assert!(comp.unwrap() < 1.5);
+
+        // OpenAI standard silence rule: no_speech_prob > 0.6 && avg_logprob < -1.0.
+        let mut ids = vec![10, 11];
+        let (txt, ns, lp, _) = finalize_whisper_chunk(
+            "Thank you.".into(), &mut ids, Some(0.72), -3.6, 3, false, &def,
+        );
+        assert!(txt.is_empty());
+        assert!(ids.is_empty());
+        assert_eq!(ns, Some(0.72));
+        assert!(lp.unwrap() < -1.0);
+
+        // High-confidence silence hallucination ("Thank you." with ns=0.92, avg_lp=-0.65).
+        let mut ids = vec![10, 11];
+        let (txt, _, _, _) = finalize_whisper_chunk(
+            "Thank you.".into(), &mut ids, Some(0.92), -1.95, 3, false, &def,
+        );
+        assert!(txt.is_empty());
+        assert!(ids.is_empty());
+
+        // Raising no_speech_threshold = 0.95 or 1.0 relaxes both primary and high-confidence cutoffs.
+        let relaxed = WhisperFilterOptions { no_speech_threshold: 0.95, ..def };
+        let mut ids = vec![10, 11];
+        let (txt, _, _, _) = finalize_whisper_chunk(
+            "Thank you.".into(), &mut ids, Some(0.92), -1.95, 3, false, &relaxed,
+        );
+        assert_eq!(txt, "Thank you.");
+
+        // Disabling via enabled = false keeps everything while still reporting metrics.
+        let off = WhisperFilterOptions { enabled: false, ..def };
+        let mut ids = vec![10, 11];
+        let (txt, ns, lp, _) = finalize_whisper_chunk(
+            "Thank you.".into(), &mut ids, Some(0.99), -6.0, 3, true, &off,
+        );
+        assert_eq!(txt, "Thank you.");
+        assert_eq!(ns, Some(0.99));
+        assert!((lp.unwrap() - (-2.0)).abs() < 1e-5);
+
+        // Loop hallucination suppressed even with low no_speech_prob.
+        let mut ids = vec![10; 24];
+        let (txt, _, _, comp) = finalize_whisper_chunk(
+            "Thank you. ".repeat(6).trim().to_string(), &mut ids, Some(0.1), -5.0, 25, true, &def,
+        );
+        assert!(txt.is_empty());
+        assert!(ids.is_empty());
+        assert!(comp.unwrap() > DEFAULT_COMPRESSION_RATIO_THRESHOLD);
+
+        // Missing no_speech token (synthetic tiny checkpoints) never misfires on short output.
+        let mut ids = vec![10, 11];
+        let (txt, ns, _, _) = finalize_whisper_chunk(
+            "w10 w11".into(), &mut ids, None, -12.0, 3, false, &def,
+        );
+        assert_eq!(txt, "w10 w11");
+        assert_eq!(ns, None);
     }
 }

@@ -82,6 +82,14 @@ pub struct CohereTiming {
     pub n_tokens: usize,
     pub words: Vec<WordTimestamp>,
     pub timestamps_exact: bool,
+    /// Whisper decoder silence probability at `<|startoftranscript|>` (`None` for non-Whisper or models without `<|nospeech|>`).
+    pub no_speech_prob: Option<f32>,
+    /// Mean log-probability of Whisper generated tokens (including EOS).
+    pub avg_logprob: Option<f32>,
+    /// Text compression ratio for Whisper hallucination-loop detection.
+    pub compression_ratio: Option<f32>,
+    /// Pre-ASR Silero VAD elapsed time in milliseconds (`0.0` when VAD did not run).
+    pub vad_ms: f64,
 }
 
 /// Character-proportional fallback word timestamps over `[offset_s, offset_s + duration_s]`.

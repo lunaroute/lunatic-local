@@ -23,6 +23,22 @@ curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions \
 
 For translation into English through `/v1/audio/translations`, use the full Whisper Large v3 checkpoint (not Turbo) or Nemotron 3.5 Transcribe 30B-A4B. See the [Whisper recipes](../recipes/whisper-v3/).
 
+### Silence filtering and Silero VAD
+
+Whisper models run a built-in silence and hallucination-loop gate across CPU, Metal, Vulkan, and CUDA (`no_speech_prob` at `<|startoftranscript|>`, mean token `avg_logprob`, LZ77 `compression_ratio`, and trailing token-repeat early stopping), and emit `no_speech_prob`, `avg_logprob`, and `compression_ratio` on `verbose_json` `segments[0]`. Tune or disable it via `--no-whisper-filter` (or `LUNATIC_WHISPER_NO_FILTER=1`), `--no-speech-threshold <F>` (default `0.6`; `1.0` disables the silence gate), `--logprob-threshold <F>` (default `-1.0`), and `--compression-ratio-threshold <F>` (default `2.4`), or per request via HTTP/JSONL fields (`whisper_filter`, `no_speech_threshold`, `logprob_threshold` / `log_prob_threshold`, `compression_ratio_threshold`).
+
+For always-on microphones or Whisper Large v3 Turbo (whose distilled 4-layer decoder outputs near-zero `no_speech_prob` on silence), add a pure-Rust CPU **Silero VAD v5/v6** pre-filter by placing `ggml-silero-v6.2.0.bin` / `ggml-silero-v5.1.2.bin` (from `ggml-org/whisper-vad`, ~864 KiB, MIT) or `silero-vad-v5.safetensors` next to the model or binary (or pass `--vad-model <path>` / `LUNATIC_VAD_MODEL`):
+
+```bash
+./lunatic-local serve /path/to/whisper-large-v3 \
+  --vad-model /path/to/ggml-silero-v6.2.0.bin \
+  --vad-threshold 0.5 --vad-min-speech-ms 100 --vad-min-silence-ms 500 --vad-pad-ms 400
+```
+
+- **Defaults:** auto-discovered Silero weights default **on** for Whisper (pass `--no-vad` to turn off by default) and **opt-in** for Cohere / Nemotron (`--vad`, `--vad-model`, or per-request HTTP `vad_filter=true`).
+- **Lock-free multi-mic gating:** HTTP requests run Silero VAD in parallel on CPU *before* taking the ASR engine lock, returning `{"text":""}` immediately on quiet chunks without touching the GPU, and remapping speech word timestamps back onto the original clip timeline.
+- **Per-request overrides:** `/v1/audio/transcriptions`, `/v1/audio/translations`, and `--stdin-jsonl` accept `vad_filter`, `vad_threshold`, `vad_min_speech_ms`, `vad_min_silence_ms`, and `vad_pad_ms` (all flags also work in `proxy` YAML `models.<id>.args`).
+
 ### Nemotron 3.5 Transcribe 30B-A4B
 
 `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` is a 63-layer Parallel Expert Encoder plus a 52-layer hybrid `nemotron_h_moe` LLM. It uses NVIDIA's official GGUF pair (`...-Encoder-F16.gguf` and `...-IQ4_NL.gguf`, about 20 GB) instead of a Hugging Face safetensors directory. It runs on Linux AMD RDNA 3/3.5 Vulkan (~20.9 GiB GPU-resident with MTP) and NVIDIA CUDA, transcribes 40 languages, and translates speech to English through `/v1/audio/translations`. Inline MTP speculative decoding is enabled by default on Vulkan (`NEMOTRON_MTP=0` disables it; see the recipe for tuning). See the [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) and [NVIDIA RTX 3090 CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md):

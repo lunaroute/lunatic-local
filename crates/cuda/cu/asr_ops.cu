@@ -1282,7 +1282,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void asr_cohere_dec_quant_q8(con
     if (i < D) asr_warp_quant_q8(((const float*)a.b0)[i], (int)lane, (int)g, (int32_t*)a.b1, (float2*)a.b2);
 }
 
-// Decoder Argmax over vocab (`float4` vectorized!), optionally advancing `state[0]=best, state[1]+=1` (`a1!=0`).
+// Decoder Argmax over vocab (`float4` vectorized!), optionally advancing `state[0]=best, state[1]+=1` (`a1!=0`),
+// writing chosen token logprob to `b2[a3]` (`a3!=0, a4==0`), or probing softmax probability of token `a4-1`
+// into `b2[a3]` without modifying `b2[a2]` or `state` (`a4!=0`).
 // `grid = [1, 1, 1], block = [256, 1, 1]`.
 extern "C" __global__ __launch_bounds__(256, 4) void asr_cohere_dec_argmax(const __grid_constant__ AsrOpArgs a) {
     __shared__ float sm_v[8];
@@ -1314,16 +1316,69 @@ extern "C" __global__ __launch_bounds__(256, 4) void asr_cohere_dec_argmax(const
     }
     if (lane == 0u) { sm_v[wid] = best_v; sm_i[wid] = best_i; }
     __syncthreads();
+    if (a.a3 == 0u && a.a4 == 0u) {
+        if (tid == 0u) {
+            float gv = sm_v[0]; uint32_t gi = sm_i[0];
+            for (int s = 1; s < 8; ++s) {
+                if (sm_v[s] > gv || (sm_v[s] == gv && sm_i[s] < gi)) { gv = sm_v[s]; gi = sm_i[s]; }
+            }
+            ((uint32_t*)a.b2)[a.a2] = gi;
+            if (a.a1 != 0u) {
+                uint32_t* st = (uint32_t*)a.b1;
+                st[0] = gi;
+                st[1] += 1u;
+            }
+        }
+        return;
+    }
     if (tid == 0u) {
         float gv = sm_v[0]; uint32_t gi = sm_i[0];
         for (int s = 1; s < 8; ++s) {
             if (sm_v[s] > gv || (sm_v[s] == gv && sm_i[s] < gi)) { gv = sm_v[s]; gi = sm_i[s]; }
         }
-        ((uint32_t*)a.b2)[a.a2] = gi;
-        if (a.a1 != 0u) {
-            uint32_t* st = (uint32_t*)a.b1;
-            st[0] = gi;
-            st[1] += 1u;
+        sm_v[0] = gv;
+        sm_i[0] = gi;
+    }
+    __syncthreads();
+    float gv = sm_v[0];
+    uint32_t gi = sm_i[0];
+    float se = 0.0f;
+    for (uint32_t i4 = tid; i4 < V4; i4 += 256u) {
+        float4 v = __ldg(l4 + i4);
+        if (!isnan(v.x)) se += expf(v.x - gv);
+        if (!isnan(v.y)) se += expf(v.y - gv);
+        if (!isnan(v.z)) se += expf(v.z - gv);
+        if (!isnan(v.w)) se += expf(v.w - gv);
+    }
+    for (uint32_t i = (V4 << 2) + tid; i < V; i += 256u) {
+        float v = logits[i];
+        if (!isnan(v)) se += expf(v - gv);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        se += __shfl_down_sync(0xffffffffu, se, off);
+    }
+    __syncthreads();
+    if (lane == 0u) { sm_v[wid] = se; }
+    __syncthreads();
+    if (tid == 0u) {
+        float total_se = 0.0f;
+        for (int s = 0; s < 8; ++s) { total_se += sm_v[s]; }
+        if (a.a4 != 0u) {
+            uint32_t pid = a.a4 - 1u;
+            float prob = (pid < V && total_se > 0.0f) ? (expf(logits[pid] - gv) / total_se) : 0.0f;
+            ((uint32_t*)a.b2)[a.a3] = __float_as_uint(prob);
+        } else {
+            ((uint32_t*)a.b2)[a.a2] = gi;
+            if (a.a3 != 0u) {
+                float lp = (total_se > 0.0f) ? -logf(total_se) : 0.0f;
+                ((uint32_t*)a.b2)[a.a3] = __float_as_uint(lp);
+            }
+            if (a.a1 != 0u) {
+                uint32_t* st = (uint32_t*)a.b1;
+                st[0] = gi;
+                st[1] += 1u;
+            }
         }
     }
 }
