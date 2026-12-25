@@ -1164,7 +1164,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: DORY2_HW,
-                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26.",
+                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; CUDA engine (sm_121a) tested on NVIDIA GB10 with synthetic checkpoints.",
             },
             QuantEntry {
                 name: "NVFP4 (mixed)",
@@ -1833,7 +1833,8 @@ mod tests {
         let m = MODELS.iter().find(|m| m.id == "dory2-4b").expect("Dory 2.0 4B in the catalog");
         assert_eq!(m.arch, "dory2");
         assert_eq!(m.kind, ModelKind::Llm);
-        assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26."));
+        assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26"));
+        assert!(m.quants[0].notes.contains("CUDA engine (sm_121a) tested on NVIDIA GB10 with synthetic checkpoints."));
         assert_eq!(m.quants.len(), 2);
         assert_eq!(m.quants[0].name, "BF16");
         assert!(!m.quants[0].recommended);

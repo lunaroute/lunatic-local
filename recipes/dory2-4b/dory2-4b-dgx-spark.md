@@ -1,0 +1,144 @@
+# Recipe: NVIDIA Nemotron-Labs Dory 2.0 4B on NVIDIA DGX Spark (`GB10`, `sm_121a`)
+
+Dory 2.0 4B is NVIDIA's looped language model: a set of recurrent layers runs 1 to 4 times over the same hidden state, so one set of weights gives a choice between cost and accuracy. `lunatic-local` runs it through a native zero-`cuBLAS` CUDA engine (`crates/cuda/src/dory2.rs` + `crates/cuda/cu/dory2_ops.cu`), reading both NVIDIA's BF16 GGUF and the official NVFP4 Hugging Face directory, with a per-request `num_loops`.
+
+> **Status of the numbers:** the CUDA engine is tested on `GB10` with synthetic checkpoints (`crates/cuda/tests/dory2_cuda.rs`, `crates/serve/tests/dory2_cuda_serve.rs`). The real-model parity tests (`crates/cuda/tests/dory2_real.rs`) and the performance table below were **not measured** on this host — the weights were not downloaded here. Every unmeasured figure says "not measured" and the exact command that produces it; the `probe` output in section 1 and the `info` estimates in section 3 are real.
+
+## 1. Build
+
+```bash
+cargo build --release --locked --no-default-features --features cuda \
+  --bin lunatic-local
+
+./target/release/lunatic-local probe --ctx 32768
+```
+
+`probe` on a `GB10` (`nvidia-dgx-spark`) lists Dory 2.0 4B on both of its quantizations:
+
+```
+Dory-2.0-4B  BF16           10.0 GiB  Fits         NVIDIA GGUF as published (8.2 GB file); ...
+Dory-2.0-4B  NVFP4 (mixed)   5.8 GiB  Recommended  nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4 HF dir ...
+```
+
+The engine is listed on `nvidia-dgx-spark` only; other NVIDIA targets (`sm_86`, `sm_120a`, `n1x`) have no catalog row yet.
+
+## 2. Download
+
+Two inputs are supported. The model is released under the OpenMDW-1.1 licence: <https://openmdw.ai/license/1-1/>.
+
+**BF16 GGUF** (8.2 GB, the only GGUF published; `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`):
+
+```bash
+mkdir -p ~/Models/gguf/dory2
+curl -L -o ~/Models/gguf/dory2/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+  https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/resolve/main/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf
+```
+
+**NVFP4 Hugging Face directory** (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4`, NVFP4 + MXFP8 + BF16 tensors):
+
+```bash
+hf download nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4 \
+  --local-dir ~/Models/dory2-4b-nvfp4
+```
+
+The directory is imported once into a cache pair beside it (`.lunatic-dory2-v1.gguf` + `.lunatic-dory2-v1.qsc`; `--bf16` selects the `.lunatic-dory2-v1-bf16.*` pair). The cache pair is not a loadable GGUF on its own: serve the directory.
+
+## 3. Check memory, then serve
+
+```bash
+# BF16 GGUF: first start builds a .qsc sidecar beside the file
+./target/release/lunatic-local info ~/Models/gguf/dory2/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf --ctx 8192
+./target/release/lunatic-local serve ~/Models/gguf/dory2/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+  --host 127.0.0.1 --port 8080 --ctx 8192
+
+# NVFP4 HF directory: each tensor keeps its own format (NVFP4 / Q8 / BF16)
+./target/release/lunatic-local info ~/Models/dory2-4b-nvfp4 --ctx 8192
+./target/release/lunatic-local serve ~/Models/dory2-4b-nvfp4 \
+  --host 127.0.0.1 --port 8080 --ctx 8192
+```
+
+`serve` takes `--ctx` from the command line and defaults to 2048 for a GGUF; the model's context limit is 262,144 tokens, and a larger `--ctx` fails at load (`dory2.context_length`). One slot; `--slots` > 1, `--tp` > 1, `--draft` and `--mmproj` are refused.
+
+`info` prints the loop settings the server would use, the model's context limit and a memory estimate covering weights, the KV cache for the maximum loop count, the DeltaProduct states, the prefix anchors and the scratch buffers. The estimate is backend-neutral: on the BF16 GGUF `info` prints
+
+| `--ctx` | `info` memory estimate (max loops 4) |
+| ---: | ---: |
+| 2048 | 8.20 GiB |
+| 8192 | 8.55 GiB |
+| 131072 | 15.58 GiB |
+| 262144 | 23.08 GiB |
+
+With `LUNATIC_DORY_MAX_LOOPS=2`, `info` estimates 12.40 GiB at `--ctx 131072`. For the NVFP4 directory `info` replaces the BF16 weight term (`7.49 GiB` engine-counted, catalog row) with the checkpoint's own figure (`3.29 GiB` in the catalog), while the KV term stays `61,440` bytes per token at the 4-loop maximum (`1.88 GiB` at `--ctx 32768`, `15.0 GiB` at `--ctx 262144`). The directory's exact `info` line was **not measured** on this host; run `lunatic-local info ~/Models/dory2-4b-nvfp4 --ctx N`.
+
+## 4. Loops and requests
+
+Dory runs 1 to 4 loops per request. The model card recommends 2 by default, 1 to minimise compute and 4 when accuracy matters most. The settings are the same as on Apple Silicon Metal:
+
+| Setting | Effect |
+| :--- | :--- |
+| `LUNATIC_DORY_LOOPS` | Server default loop count. Default 2. |
+| `LUNATIC_DORY_MAX_LOOPS` | Highest loop count the server accepts, and the size of the state it reserves. Default 4. Lowering it reduces memory. |
+| `LUNATIC_DORY_KV_MODE` | Only `per_loop` is accepted. `last_loop` fails at load. |
+| `--quant` / `LUNATIC_DORY_QUANT` | `native` (default for an HF directory: each tensor keeps its sidecar format — NVFP4, Q8 or BF16) or `bf16` (`--bf16`: the BF16 cache pair of the directory; a BF16 GGUF needs no flag). `q8_0` and `q4_1` are refused on CUDA: there is no on-load re-quantizer. |
+| `num_loops` in a request | Loop count for that request: an integer from 1 to `LUNATIC_DORY_MAX_LOOPS`. Accepted on `/v1/completions`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`; `vllm_xargs.num_loops` is an alias. |
+
+A request without `num_loops` runs at the server default. A value outside the range, or one that is not an integer, gets HTTP 400. Changing the loop count between requests discards the cached prompt state, so the next request reprocesses its whole prompt. `/v1/decisions` and `/v1/systemone` run at the server default. The engine has one KV lane, so a request that does not extend the cached conversation — a decision, or a chat at a different `num_loops` — drops the cached prompt state; the next chat turn reprocesses its whole prompt.
+
+```bash
+# Chat with a per-request loop count
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' -d '{
+  "messages": [{"role": "user", "content": "What is 17 times 23?"}],
+  "num_loops": 4, "temperature": 1.0, "top_p": 0.95, "max_tokens": 512
+}'
+
+# Calibrated decisions over a shared state (runs at the server default loop count)
+curl -s http://127.0.0.1:8080/v1/systemone -H 'content-type: application/json' -d '{
+  "model": "default",
+  "state": {"message": "Our card was charged twice for the same invoice."},
+  "questions": {
+    "is_duplicate": {"type": "noul", "instructions": "Is the user reporting a duplicate charge?"},
+    "owner": {"type": "choice", "instructions": "Which team should handle this?", "criteria": {"billing": "Invoices and refunds", "sales": "New quotes"}}
+  }
+}'
+```
+
+Thinking is on by default; `"enable_thinking": false` or `"reasoning_effort": "none"` turns it off. Tool calls use the model's own format. The model card recommends temperature 1.0 and top_p 0.95; a request that omits `temperature` samples at the server-wide default of 1.0 (`serve --default-temperature <T>` changes it; `0` makes such requests greedy), `top_p` defaults to 1.0 and `top_k` to 40, so send `"top_p": 0.95`.
+
+## 5. Limits
+
+- NVIDIA DGX Spark `GB10` (`sm_121a`) only; no catalog row for other NVIDIA targets.
+- One slot, `TP = 1`, `per_loop` cache mode only (`last_loop` fails at load).
+- Context at most 262,144 tokens (the model's trained length).
+- No `BurstEdit` / prompt-lookup speculation, no drafter, no `ReLU²` column-sparse `ffn_down` (the cache keeps `ffn_down` in its stored layout).
+- No images: a request with one gets HTTP 422.
+- `q8_0` / `q4_1` are refused (`--quant native|bf16`); `LUNATIC_DORY_W8A8` and `LUNATIC_ENABLE_NAX` are Metal-only and ignored here.
+- The CUDA ordinal comes from `--devices` / `LUNATIC_DEVICES` (or 0); `LUNATIC_CUDA_DEVICE` is not consulted.
+
+## 6. Parity and speed
+
+Real-model parity (the llama.cpp fixture at `K = 2` and `4`, and the NVFP4 cache against the BF16 GGUF) and the performance table have **not been measured** on the real weights here. Run them with the weights in place:
+
+```bash
+# llama.cpp greedy fixture at K = 2 and 4 + NVFP4 cache vs BF16 GGUF, 32 greedy tokens
+DORY2_GGUF=~/Models/gguf/dory2/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+DORY2_NVFP4_DIR=~/Models/dory2-4b-nvfp4 \
+LUNATIC_REQUIRE_GPU=1 cargo test --locked --release --no-default-features --features cuda \
+  -p cuda --test dory2_real -- --ignored --nocapture --test-threads=1
+```
+
+- `dory2_cuda_real_greedy_vs_llama_fixture` prints, per fixture case (the three cases at each of `K = 2` and `4`), the exact-match count, the near-tie count (fixture top-two log-probability gap under `0.005`) and the worst `|logprob err|`. Every step must match the fixture's argmax unless it is a near tie.
+- `dory2_cuda_nvfp4_vs_bf16_gguf` prints the identical-token count out of 32 greedy tokens at `K = 2` and `4` (the NVFP4 conversion is lossy, so the count is the figure, not a bound).
+- `dory2_cuda_perf` prints prefill tok/s (512- and 4096-token prompts), plain `M = 1` decode tok/s, cold and warm TTFT at `ctx 32768` for `K = 1..4`, on the BF16 GGUF and the NVFP4 cache.
+
+| Weights | `K` | Prefill 512 (tok/s) | Prefill 4096 (tok/s) | `M = 1` decode (tok/s) | Cold TTFT (ms) | Warm TTFT (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 GGUF | 1 | not measured | not measured | not measured | not measured | not measured |
+| BF16 GGUF | 2 | not measured | not measured | not measured | not measured | not measured |
+| BF16 GGUF | 3 | not measured | not measured | not measured | not measured | not measured |
+| BF16 GGUF | 4 | not measured | not measured | not measured | not measured | not measured |
+| NVFP4 cache | 1 | not measured | not measured | not measured | not measured | not measured |
+| NVFP4 cache | 2 | not measured | not measured | not measured | not measured | not measured |
+| NVFP4 cache | 3 | not measured | not measured | not measured | not measured | not measured |
+| NVFP4 cache | 4 | not measured | not measured | not measured | not measured | not measured |
+
+Repetition the test uses: a fresh engine per loop count at `ctx 32768`; the cold 512-token prefill gives prefill tok/s and cold TTFT; the same prompt plus one token after it gives warm TTFT (the 512 tokens are reused); 64 one-token `step` calls after a 4-token warm-up give plain `M = 1` decode; the 4096-token prompt is a cold prefill in 8 chunks of 512. Prompt ids are the fixture's `chat_long_loops1` prompt (900 tokens) cycled to length. Apple Silicon Metal numbers for comparison are in [`recipes/dory2-4b/dory2-4b-apple-silicon.md`](dory2-4b-apple-silicon.md).
