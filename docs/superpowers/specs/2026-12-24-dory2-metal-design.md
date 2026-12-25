@@ -610,3 +610,22 @@ Per layer `p`:
 | DeltaProduct | `blk.p.ssm_conv1d.weight` | 4 × 11264 |
 | DeltaProduct | `blk.p.ssm_norm.weight` | 3072 |
 | DeltaProduct | `blk.p.ssm_out.weight` | 3072 → 3072 |
+
+## 13. Post-Baseline Metal 4 / M5 NAX Kernel & Speculative Architecture (`dory2.metal`, `dory2_gpu.rs`)
+
+Following initial parity bring-up (`576/576` exact greedy tokens vs. `llama.cpp`), `Dory2Gpu` replaced the shared single-matrix GEMV/GEMM path with engine-private kernels tailored to Dory 2.0's looped hybrid geometry:
+
+1. **Fused multi-matrix projections (`Proj`, `OP 12` GEMV + `OP 13` Metal 4 `MPP` GEMM):**
+   - Coalesces the 6 DeltaProduct projections (`q, k, v, gate, alpha, beta`: `3072 -> 14752`) and 3 GQA QKV projections (`3072 -> 5120`) into single dispatches, and fuses `ReLU²`, loop-adapter scale/add, and gated residual epilogues.
+   - `OP 13` (`WFMT == 0`) uses `MPPTensorOpsMatMul2d.h`'s mixed `device bfloat W × device half X -> float` hardware tensor descriptor (`dynamic_extent` K) on single-matrix tiles, removing threadgroup `sh_w` staging, `BF16 -> F16` unpacking and K-loop barriers (`LUNATIC_ENABLE_NAX=0` compiles `#define DISABLE_D2_MPP 1` to select the Metal 3 `simdgroup_float8x8` fallback).
+2. **Register-resident chunked DeltaProduct recurrence (`OP 3`) & single-pass `gate_norm` (`OP 4`):**
+   - `OP 3` maps 2 lanes per state column (`32` columns × `64` rows = `8 × float4` per thread across `3` simdgroups/head), advancing the rank-3 Householder state in registers across the entire prefill chunk with shared-memory `k, q, v, decay, beta` prefetch.
+   - Decode `M = 1` replays a pre-recorded `RecordedCmd` graph per loop count `K = 1..=max_loops`.
+3. **Exact `ReLU²` column-sparse `ffn_down` (`OP 14 + OP 15`):**
+   - Real Dory 2.0 4B post-`ReLU²` MLP activations are ~`90.1%` exact `0.0` (`83%–98.1%` across all 43–71 layer visits). `ffn_down` is stored transposed (`[n_ff, d]`) once at load: `OP 14` compacts non-zero indices/values via deterministic simdgroup prefix sums, `OP 15` accumulates only active columns during `M = 1` decode, and `OP 13` consumes the same transposed buffer via `transpose_left = true` (`W_TRANS = 1`) during prefill/verify with zero duplicate weight allocation.
+4. **Opt-in on-load quantization (`--quant bf16|q8_0|q4_1` / `LUNATIC_DORY_QUANT`) & M5 NAX `W8A8` (`OP 16 + OP 17`):**
+   - `q8_0` (`4.47 GiB` @ 4K) quantizes matrices to `Q8_0` in parallel on load (or zero-copy imports `.qsc` `Q8_0`); `q4_1` (`3.19 GiB` @ 4K) quantizes trunk mixers/MLPs to `Q4_1` while keeping `output.weight`, `state_update.weight`, and `loop_adapter_{down,up}.weight` in `Q8_0`.
+   - On `Apple10+` M5 Neural Accelerators (`gpu.has_nax()`, or `LUNATIC_DORY_W8A8=1`), `Q8_0` prefill/verify projections run `OP 16` (per-32-block `half -> int8_t + float scale`) + `OP 17` (`int8_t × int8_t -> int32_t` block-32 `matmul2d`, `q8_0+w8a8`).
+5. **Zero-VRAM `BurstEdit` speculative verification (`generate_stream_spec`, `BN = 8`):**
+   - Pairs `ShadowBurstDrafter` + `SpecGovernor` (`M <= 8`, greedy & `T > 0` rejection sampling, OpenAI `"prediction"` shadow views; `LUNATIC_NO_BURST=1` opts out) with `mm8` (`BN = 8`) `matmul2d` verification and lightweight KV cursor + GDP state snapshots.
+
