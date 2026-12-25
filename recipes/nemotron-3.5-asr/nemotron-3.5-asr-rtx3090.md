@@ -65,4 +65,4 @@ hf download nvidia/nemotron-3.5-asr-streaming-0.6b \
 
 ## Verified on RTX 4090 (`sm_89`)
 
-`perf_nemotron_asr`, `--warmup 1 --runs 5`, FLEURS `10.02 s` / `25.68 s` EN clips: `q4_1` **11.70 / 20.10 ms** (`856.3× / 1277.8×`), `q8_0` **12.54 / 21.62 ms**, `f16` **12.01 / 21.82 ms**, `bf16` **18.42 / 27.75 ms**, `q5_0` **12.71 / 22.13 ms**, `q4_0` **12.41 / 21.37 ms**. Also ran inside `lunatic-asr --test live` (2/2 on `sm_89`). Full table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada).
+`perf_nemotron_asr`, `--warmup 1 --runs 5`, FLEURS `10.02 s` / `25.68 s` EN clips: `q4_1` **10.56 / 17.45 ms** (`949.3× / 1472.0×`), `q8_0` **10.67 / 17.67 ms** (`938.8× / 1453.5×`), `f16` **10.54 / 19.07 ms** (`950.8× / 1346.6×`). Also ran inside `lunatic-asr --test live` (2/2 on `sm_89`). Full table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada).

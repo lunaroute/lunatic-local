@@ -64,7 +64,7 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | [Diarize with Nemotron 3](recipes/nemotron-3-diarization/nemotron-3-diarization-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | 100.6 seconds of audio in 15.9 ms, warm model (6,339× real time) |
 | [Speak with Qwen3-TTS 0.6B CustomVoice](docs/BENCHMARKS.md#qwen3-tts-12hz-text-to-speech-06b--17b-on-apple-silicon) | Apple M4 Max | 67 ms to first audio, 5× real time |
 | [Speak with Qwen3-TTS 0.6B CustomVoice](docs/BENCHMARKS.md#qwen3-tts-12hz-text-to-speech-on-nvidia-ampere-cuda-sm_86-rtx-3090) | NVIDIA RTX 3090 | 26–30 ms to first audio, 15× real time |
-| [Transcribe, diarise, translate & speak](docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada) | NVIDIA RTX 4090 | 10 s FLEURS in 30 ms (Cohere Full), 98 min diarised in 0.71 s, 527 tok/s translation, 20 ms to first audio |
+| [Transcribe, diarise, translate & speak](docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada) | NVIDIA RTX 4090 | 10 s FLEURS in 30 ms (Cohere Full), 98 min diarised in 0.66 s, 529 tok/s translation, 20 ms to first audio |
 
 </details>
 

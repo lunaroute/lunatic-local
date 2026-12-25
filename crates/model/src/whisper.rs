@@ -171,34 +171,45 @@ impl WhisperMelFrontend {
                 let (m_slot, m_tail) = max_rest.split_at_mut(1);
                 max_rest = m_tail;
                 s.spawn(move || {
-                    let mut xw = [0.0f32; WHISPER_N_FFT];
-                    let mut tmp_re = [[0.0f32; 16]; 25];
-                    let mut tmp_im = [[0.0f32; 16]; 25];
-                    let mut power = [0.0f32; WHISPER_N_FREQ_BINS];
+                    // Four frames at a time: every lane runs the same scalar operations in the
+                    // same order, so the result is bit-identical frame by frame while LLVM
+                    // vectorises the lane loops (SSE2 baseline, NEON on aarch64).
+                    const LANES: usize = 4;
+                    let mut xw = [[0.0f32; LANES]; WHISPER_N_FFT];
+                    let mut tmp_re = [[[0.0f32; LANES]; 16]; 25];
+                    let mut tmp_im = [[[0.0f32; LANES]; 16]; 25];
+                    let mut power = [[0.0f32; LANES]; WHISPER_N_FREQ_BINS];
                     let mut local_max = f32::NEG_INFINITY;
-                    for lf in 0..cnt {
-                        let start = (f0 + lf) * WHISPER_HOP_LENGTH;
-                        let frame = &padded_ref[start..start + WHISPER_N_FFT];
+                    for lf0 in (0..cnt).step_by(LANES) {
+                        let nb = LANES.min(cnt - lf0);
                         for i in 0..WHISPER_N_FFT {
-                            xw[i] = frame[i] * self.window[i];
+                            let w = self.window[i];
+                            for l in 0..LANES {
+                                let start = (f0 + lf0 + l.min(nb - 1)) * WHISPER_HOP_LENGTH;
+                                xw[i][l] = padded_ref[start + i] * w;
+                            }
                         }
                         // Exact 400-pt Cooley-Tukey FFT (N = 16 * 25):
                         // Step 1: 16 DFTs of length 25 (real input) + twiddle W_400^{k2 * n1}
                         for n1 in 0..16 {
                             for k2 in 0..25 {
-                                let mut re = 0.0f32;
-                                let mut im = 0.0f32;
+                                let mut re = [0.0f32; LANES];
+                                let mut im = [0.0f32; LANES];
                                 let wr = &self.tw25_re[k2];
                                 let wi = &self.tw25_im[k2];
                                 for n2 in 0..25 {
                                     let v = xw[16 * n2 + n1];
-                                    re += v * wr[n2];
-                                    im += v * wi[n2];
+                                    for l in 0..LANES {
+                                        re[l] += v[l] * wr[n2];
+                                        im[l] += v[l] * wi[n2];
+                                    }
                                 }
                                 let tr = self.tw400_re[k2][n1];
                                 let ti = self.tw400_im[k2][n1];
-                                tmp_re[k2][n1] = re * tr - im * ti;
-                                tmp_im[k2][n1] = re * ti + im * tr;
+                                for l in 0..LANES {
+                                    tmp_re[k2][n1][l] = re[l] * tr - im[l] * ti;
+                                    tmp_im[k2][n1][l] = re[l] * ti + im[l] * tr;
+                                }
                             }
                         }
                         // Step 2: Compute bins k = 25*k1 + k2 for k = 0..=200 (only need k1 in 0..=8!)
@@ -209,25 +220,33 @@ impl WhisperMelFrontend {
                             let ti = &tmp_im[k2];
                             let wr = &self.tw16_re[k1];
                             let wi = &self.tw16_im[k1];
-                            let mut re = 0.0f32;
-                            let mut im = 0.0f32;
+                            let mut re = [0.0f32; LANES];
+                            let mut im = [0.0f32; LANES];
                             for n1 in 0..16 {
-                                re += tr[n1] * wr[n1] - ti[n1] * wi[n1];
-                                im += tr[n1] * wi[n1] + ti[n1] * wr[n1];
+                                for l in 0..LANES {
+                                    re[l] += tr[n1][l] * wr[n1] - ti[n1][l] * wi[n1];
+                                    im[l] += tr[n1][l] * wi[n1] + ti[n1][l] * wr[n1];
+                                }
                             }
-                            power[b] = re * re + im * im;
+                            for l in 0..LANES {
+                                power[b][l] = re[l] * re[l] + im[l] * im[l];
+                            }
                         }
-                        let out_row = &mut dst[lf * n_mels..(lf + 1) * n_mels];
                         for m in 0..n_mels {
                             let (sb, eb) = self.mel_ranges[m];
                             let fb_row = &self.mel_fb[m * WHISPER_N_FREQ_BINS..(m + 1) * WHISPER_N_FREQ_BINS];
-                            let mut acc = 0.0f32;
+                            let mut acc = [0.0f32; LANES];
                             for b in sb as usize..eb as usize {
-                                acc += fb_row[b] * power[b];
+                                let fb = fb_row[b];
+                                for l in 0..LANES {
+                                    acc[l] += fb * power[b][l];
+                                }
                             }
-                            let lv = acc.max(1e-10).log10();
-                            if lv > local_max { local_max = lv; }
-                            out_row[m] = lv;
+                            for l in 0..nb {
+                                let lv = acc[l].max(1e-10).log10();
+                                if lv > local_max { local_max = lv; }
+                                dst[(lf0 + l) * n_mels + m] = lv;
+                            }
                         }
                     }
                     m_slot[0] = local_max;
