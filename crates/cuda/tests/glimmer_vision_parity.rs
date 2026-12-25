@@ -940,6 +940,11 @@ fn glimmer_vision_hf_and_gguf_oracle_parity() {
     assert_eq!(glimmer_smart_resize(84, 140, 14, 2, 4096), (84, 140));
     assert_eq!(glimmer_smart_resize(4000, 3000, 14, 2, 4096), (73 * 28, 55 * 28));
 
+    if !cuda::runtime::has_cuda_gpu() {
+        eprintln!("skipping glimmer_vision_hf_and_gguf_oracle_parity GPU execution: no CUDA GPU");
+        return;
+    }
+
     let mut enc_hf = VisionEncoderCuda::open(&hf_dir, Some(0)).expect("open HF MuseGlimmer vision");
     let mut enc_gguf = VisionEncoderCuda::open(&gguf_path, Some(0)).expect("open GGUF MuseGlimmer mmproj");
 
