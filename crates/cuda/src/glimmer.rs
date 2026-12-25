@@ -896,6 +896,7 @@ struct GlimmerMultiSlotPool {
     free_pages: Vec<i32>,
     slot_pages: Vec<Vec<i32>>,
     slot_pos: Vec<usize>,
+    last_avg_emit_x10: u32,
     host_page_table: Vec<i32>,
     d_page_table: DeviceBuffer,
     d_row_slots: DeviceBuffer,
@@ -996,6 +997,7 @@ impl GlimmerMultiSlotPool {
             free_pages,
             slot_pages: vec![Vec::new(); n_slots],
             slot_pos: vec![0usize; n_slots],
+            last_avg_emit_x10: 40,
             host_page_table,
             d_page_table,
             d_row_slots,
@@ -2738,7 +2740,7 @@ impl GlimmerCuda {
                     )
                 };
                 let max_buf_sk = (self.scratch.part_rows_cap / m.max(1)).max(1);
-                let split_k = if m <= GLIMMER_MAX_VERIFY_M {
+                let split_k = if m <= GLIMMER_MAX_VERIFY_M && !(trunk_nvfp4_rep && self.chunk > 64 && m >= 16) {
                     self.select_decode_split_k(1, lw.is_swa, max_pos).min(max_buf_sk)
                 } else {
                     let target_ctas = (self.kernels.sm_count as usize * 4).max(192);
@@ -5608,6 +5610,7 @@ impl GlimmerCuda {
         }
         {
             let ms = self.mslot.as_mut().expect("mslot");
+            ms.last_avg_emit_x10 = 40;
             let mp = ms.max_pages_per_slot;
             for &(sl, _, _) in reqs {
                 ms.free_slot_pages_host(sl);
@@ -5648,7 +5651,12 @@ impl GlimmerCuda {
                 .first()
                 .is_some_and(|l| l.w_o.nvfp4_rep_sm120);
             let short_pack_cap = if trunk_nvfp4_rep {
-                32usize.min(self.chunk).min(swa_ring_len).min(self.scratch.head_rows_cap)
+                let pack_base = if self.chunk <= 64 { 32usize } else { self.chunk };
+                pack_base
+                    .min(self.chunk)
+                    .min(swa_ring_len)
+                    .min(self.scratch.head_rows_cap)
+                    .min(self.scratch.max_rows)
             } else {
                 0
             };
@@ -5956,7 +5964,23 @@ impl GlimmerCuda {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&w| (2..=16).contains(&w));
-        let raw_w = env_w.unwrap_or(if b <= 16 { 16 } else { 8 }).min(cap_w);
+        let default_w = if self.kernels.sm == Sm::Sm121a {
+            let avg_x10 = self.mslot.as_ref().map_or(40, |ms| ms.last_avg_emit_x10);
+            // Keep `B * W` near GB10's 48-SM Tensor-Core arithmetic ridge (`M = 32..256`),
+            // expanding `17 <= B <= 32` to `W = 8` (`M <= 256`) on high-acceptance code waves.
+            if b <= 2 {
+                16
+            } else if b <= 16 || (b <= 32 && avg_x10 >= 26) {
+                8
+            } else {
+                4
+            }
+        } else if b <= 16 {
+            16
+        } else {
+            8
+        };
+        let raw_w = env_w.unwrap_or(default_w).min(cap_w);
         if matches!(raw_w, 9..=15) && env_w.is_none() {
             8
         } else {
@@ -6216,9 +6240,13 @@ impl GlimmerCuda {
 
         {
             let ms = self.mslot.as_mut().expect("mslot");
+            let mut tot_emit = 0usize;
             for (bi, emitted) in out_vecs.iter().enumerate() {
                 ms.slot_pos[slot_ids[bi]] = positions[bi] + emitted.len();
+                tot_emit += emitted.len();
             }
+            let cur_x10 = ((tot_emit * 10) / b.max(1)) as u32;
+            ms.last_avg_emit_x10 = (ms.last_avg_emit_x10 + cur_x10) / 2;
         }
 
         Ok(out_vecs)

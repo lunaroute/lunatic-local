@@ -4650,7 +4650,7 @@ pub fn drain_generation_queue(
             drop(eng);
             let mut prev_len = init_len;
             let mut quiet_ticks = 0u32;
-            for _ in 0..8 {
+            for _ in 0..20 {
                 std::thread::sleep(std::time::Duration::from_millis(2));
                 let cur_len = queue.lock().unwrap().len();
                 if cur_len >= max_slots {
@@ -5365,10 +5365,17 @@ pub fn drain_generation_queue(
                         }
                     };
                     let tot_prod: usize = multi_preds.iter().map(|v| v.len()).sum();
-                    if tot_prod * 10 < multi_preds.len() * 19 {
+                    let is_block_spec = matches!(runner, CudaGraph::Glimmer(_));
+                    let low_round = if is_block_spec {
+                        // Block-4..16 DFlash-2 adds ~15% step latency, breaking even above ~1.15 tok/slot.
+                        tot_prod * 20 < multi_preds.len() * 23
+                    } else {
+                        tot_prod * 10 < multi_preds.len() * 19
+                    };
+                    if low_round {
                         spec_low_streak += 1;
-                        if spec_low_streak >= 3 {
-                            spec_cooldown = 16;
+                        if spec_low_streak >= if is_block_spec { 6 } else { 3 } {
+                            spec_cooldown = if is_block_spec { 4 } else { 16 };
                             spec_low_streak = 0;
                         }
                     } else {

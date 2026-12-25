@@ -1238,31 +1238,31 @@ fn glimmer_multislot_batched_dflash2_greedy_and_sampled_parity() -> Result<()> {
     assert_eq!(glob_free0, glob_tot0);
     assert_eq!(df2_free0, df2_tot0);
 
-    // 1. Default `W = 16` (`B = 4, M = 64`): 100% greedy parity + genuine multi-token DFlash-2 acceptances (`spec_emitted > 4 * rounds`)!
+    // 1. Default adaptive `W` (`B = 4` -> `W = 8` on `Sm121a`, `W = 16` on discrete): 100% greedy parity + multi-token acceptances!
     let greedy_samps = [None, None, None, None];
-    let (out_w16, rounds_w16, spec_emitted_w16) =
+    let (out_def, rounds_def, spec_emitted_def) =
         run_multislot_spec_batch(&mut multi, &fwd_slots, &prompts, &greedy_samps, n_gen)?;
-    assert_eq!(out_w16, expected, "W=16 batched DFlash-2 greedy output != single-slot greedy");
+    assert_eq!(out_def, expected, "default W batched DFlash-2 greedy output != single-slot greedy");
     assert!(
-        spec_emitted_w16 > 4 * rounds_w16,
-        "W=16 expected genuine multi-token DFlash-2 acceptances (spec_emitted={spec_emitted_w16} <= 4 * rounds={rounds_w16})"
+        spec_emitted_def > 4 * rounds_def,
+        "default W expected genuine multi-token DFlash-2 acceptances (spec_emitted={spec_emitted_def} <= 4 * rounds={rounds_def})"
     );
     assert_eq!(multi.free_global_kv_pages(), Some((glob_tot0, glob_tot0)));
     assert_eq!(multi.free_draft_kv_pages(), Some((df2_tot0, df2_tot0)));
 
-    let (rev_w16, _, _) =
+    let (rev_def, _, _) =
         run_multislot_spec_batch(&mut multi, &rev_slots, &prompts, &greedy_samps, n_gen)?;
-    assert_eq!(rev_w16, out_w16, "W=16 reversed slot assignment changed tokens");
+    assert_eq!(rev_def, out_def, "default W reversed slot assignment changed tokens");
 
-    // 2. `LUNATIC_GLIMMER_BATCH_DRAFT_W=8` (`B = 4, M = 32`): 100% greedy parity + genuine multi-token acceptances!
-    {
-        let _w8 = ScopedEnvVar::set("LUNATIC_GLIMMER_BATCH_DRAFT_W", "8");
-        let (out_w8, rounds_w8, spec_emitted_w8) =
+    // 2. Explicit `LUNATIC_GLIMMER_BATCH_DRAFT_W` across `{16, 8, 4}`: 100% greedy parity + genuine multi-token acceptances!
+    for w_override in ["16", "8", "4"] {
+        let _w_env = ScopedEnvVar::set("LUNATIC_GLIMMER_BATCH_DRAFT_W", w_override);
+        let (out_w, rounds_w, spec_emitted_w) =
             run_multislot_spec_batch(&mut multi, &fwd_slots, &prompts, &greedy_samps, n_gen)?;
-        assert_eq!(out_w8, expected, "W=8 batched DFlash-2 greedy output != single-slot greedy");
+        assert_eq!(out_w, expected, "W={w_override} batched DFlash-2 greedy output != single-slot greedy");
         assert!(
-            spec_emitted_w8 > 4 * rounds_w8,
-            "W=8 expected genuine multi-token DFlash-2 acceptances (spec_emitted={spec_emitted_w8} <= 4 * rounds={rounds_w8})"
+            spec_emitted_w > 4 * rounds_w,
+            "W={w_override} expected genuine multi-token DFlash-2 acceptances (spec_emitted={spec_emitted_w} <= 4 * rounds={rounds_w})"
         );
     }
 
@@ -1328,13 +1328,27 @@ fn glimmer_multislot_batched_dflash2_greedy_and_sampled_parity() -> Result<()> {
             multi.reset_seq_slot(sl)?;
         }
     }
+    {
+        // Pin `W = 16` (`B = 8, M = 128` W4A4 + BF16 batched verify) AND default `W = 8` (`B = 8, M = 64`)!
+        let _w16 = ScopedEnvVar::set("LUNATIC_GLIMMER_BATCH_DRAFT_W", "16");
+        let (out8_w16, rounds8_w16, emit8_w16) =
+            run_multislot_spec_batch(&mut multi, &slots8, &prompts8, &samps8, 24)?;
+        let (out8_w16_rev, _, _) =
+            run_multislot_spec_batch(&mut multi, &slots8_rev, &prompts8, &samps8, 24)?;
+        assert_eq!(out8_w16, out8_w16_rev, "B=8 M=128 batched DFlash-2 reversed-slot invariance failed");
+        assert!(emit8_w16 > 8 * rounds8_w16, "B=8 M=128 expected multi-token acceptances");
+        for (i, p) in prompts8.iter().enumerate() {
+            let single_exp = run_single_slot_greedy(&mut single, p, 24)?;
+            assert_eq!(out8_w16[i], single_exp, "B=8 M=128 df2_free==0 slot {i} != single-slot greedy");
+        }
+    }
     let (out8_fwd, rounds8, emit8) = run_multislot_spec_batch(&mut multi, &slots8, &prompts8, &samps8, 24)?;
     let (out8_rev, _, _) = run_multislot_spec_batch(&mut multi, &slots8_rev, &prompts8, &samps8, 24)?;
-    assert_eq!(out8_fwd, out8_rev, "B=8 M=128 batched DFlash-2 reversed-slot invariance failed");
-    assert!(emit8 > 8 * rounds8, "B=8 M=128 expected multi-token acceptances");
+    assert_eq!(out8_fwd, out8_rev, "B=8 default-W batched DFlash-2 reversed-slot invariance failed");
+    assert!(emit8 > 8 * rounds8, "B=8 default-W expected multi-token acceptances");
     for (i, p) in prompts8.iter().enumerate() {
         let single_exp = run_single_slot_greedy(&mut single, p, 24)?;
-        assert_eq!(out8_fwd[i], single_exp, "B=8 M=128 df2_free==0 slot {i} != single-slot greedy");
+        assert_eq!(out8_fwd[i], single_exp, "B=8 default-W df2_free==0 slot {i} != single-slot greedy");
     }
 
     assert_eq!(multi.free_global_kv_pages(), Some((glob_tot0, glob_tot0)));

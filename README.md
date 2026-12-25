@@ -50,7 +50,7 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | Task | Hardware | Measured result |
 | :--- | :--- | :--- |
 | [Edit Rust with Qwen4-35B (`BurstEdit`)](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | 259–288 tokens/s end to end (`300–341` decode); `762` tokens/s across 16 HF `NVFP4` slots |
-| [Run Muse Glimmer 1.5 30B (`NVFP4` & GGUF + `DFlash-2` + CUDA Vision)](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | `100–137` tokens/s text & `90–149` tokens/s multimodal `DFlash-2` tree (`33–168 ms` ViT @ `224–784p`, `4.34k / 3.77k / 2.70k / 1.91k` prefill @ `2K–4K / 32K / 128K / 256K`, `580` `BurstEdit`, `100–105` at `1M` `FP16` ctx) |
+| [Run Muse Glimmer 1.5 30B (`NVFP4` & GGUF + `DFlash-2` + CUDA Vision)](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | `100–137` tokens/s `C=1` & `1,436–1,450` E2E (`1,591–1,615` decode) tokens/s across 64 paged `DFlash-2` slots (`817–877` E2E / `923–934` decode prose; `90–149` multimodal `DFlash-2` tree, `4.61k / 3.97k / 3.46k / 2.76k / 1.95k` prefill @ `2K / 32K / 64K / 128K / 256K`, `580` `BurstEdit`, `100–105` at `1M` `FP16` ctx) |
 | [Run Qwen 3.5 / 3.6 / 3.8 (`NVFP4` & GGUF)](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | Qwen3.5-122B-A10B `18` plain / `28` MTP; Qwen3.6-35B-A3B `78` plain / `106` MTP / `266` JSON DFlash-2 |
 | [Edit Python with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | Apple M4 · 16 GB | 131–134 tokens/s |
 | [Score two questions with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md) | Intel Arc B390 | 568 ms end to end |
