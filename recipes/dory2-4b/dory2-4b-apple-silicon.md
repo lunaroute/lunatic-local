@@ -101,13 +101,13 @@ These are measured figures, not estimates.
 - Load averages (1 minute) read immediately before each run: 3.5 to 5.9. Other work on the machine was not controlled beyond that, and the spread within some cells (for example decode at 2 and 3 loops) reflects it.
 - Reproduce with `tools/dory2_reference/bench.py`.
 
-**Apple M4, 16 GB, macOS 26.6** (same prompt, method and `bench.py` settings, `lunatic-local` only, three runs each; the spread within every cell was under 0.5%):
+**Apple M4, 16 GB, macOS 26.6** (same prompt, method and `bench.py` settings, `lunatic-local` only, three runs each; spread under 1% in every cell; measured after the fused MPP prefill, register-resident DeltaProduct recurrence and recorded decode graph):
 
 | Loops | Prefill (tokens/s) | Decode (tokens/s) | Time to first token |
 | ---: | ---: | ---: | ---: |
-| 1 | 306 | 13.2 | 2.94 s |
-| 2 | 209 | 9.3 | 4.32 s |
-| 3 | 159 | 7.2 | 5.68 s |
-| 4 | 128 | 5.9 | 7.04 s |
+| 1 | 491 (487-491) | 13.6 (13.6-13.7) | 1.83 s |
+| 2 | 336 (336-336) | 9.7 (9.7-9.7) | 2.68 s |
+| 3 | 256 (255-256) | 7.5 (7.5-7.5) | 3.52 s |
+| 4 | 206 (206-206) | 6.1 (6.1-6.1) | 4.36 s |
 
-`info` estimates 8.31 GiB at `--ctx 4096`, so the model fits on a 16 GB Mac. Decode runs at about 0.27 of the M4 Max figure, which matches the base M4's memory bandwidth (about 120 GB/s against the Max's 410 GB/s): at 2 loops and above, decode is bound by reading the weights once per loop.
+`info` estimates 8.31 GiB at `--ctx 4096`, so the model fits on a 16 GB Mac (the M4 Max table above was measured at commit `350ac58` before those kernel changes). Prefill reaches ~92% of the base M4's 10-core matrix FLOP peak (`3.48 TFLOP/s`), and decode reaches ~100 GB/s effective weight bandwidth against the 120 GB/s LPDDR5X ceiling (reading `7.25–16.25 GB` of BF16 weights per token across 1–4 loops).
