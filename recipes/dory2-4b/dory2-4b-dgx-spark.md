@@ -2,7 +2,7 @@
 
 Dory 2.0 4B is NVIDIA's looped language model: a set of recurrent layers runs 1 to 4 times over the same hidden state, so one set of weights gives a choice between cost and accuracy. `lunatic-local` runs it through a native zero-`cuBLAS` CUDA engine (`crates/cuda/src/dory2.rs` + `crates/cuda/cu/dory2_ops.cu`), reading both NVIDIA's BF16 GGUF and the official NVFP4 Hugging Face directory, with a per-request `num_loops`.
 
-> **Status of the numbers:** the CUDA engine is tested on `GB10` with synthetic checkpoints (`crates/cuda/tests/dory2_cuda.rs`, `crates/serve/tests/dory2_cuda_serve.rs`). The real-model parity tests (`crates/cuda/tests/dory2_real.rs`) and the performance table below were **not measured** on this host — the weights were not downloaded here. Every unmeasured figure says "not measured" and the exact command that produces it; the `probe` output in section 1 and the `info` estimates in section 3 are real.
+> **Status of the numbers:** the CUDA engine is tested on `GB10` with synthetic checkpoints (`crates/cuda/tests/dory2_cuda.rs`, `crates/serve/tests/dory2_cuda_serve.rs`). The real-model parity tests (`crates/cuda/tests/dory2_real.rs`) and the performance table below were **not measured** on this host — the weights were not downloaded here. Every unmeasured figure says "not measured" and the exact command that produces it. The `probe` output in section 1 and the BF16 GGUF `info` estimates in section 3 are real; the NVFP4 terms in section 3 are derived from the catalog row and the engine's byte accounting, not measured.
 
 ## 1. Build
 
@@ -41,7 +41,7 @@ hf download nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4 \
   --local-dir ~/Models/dory2-4b-nvfp4
 ```
 
-The directory is imported once into a cache pair beside it (`.lunatic-dory2-v1.gguf` + `.lunatic-dory2-v1.qsc`; `--bf16` selects the `.lunatic-dory2-v1-bf16.*` pair). The cache pair is not a loadable GGUF on its own: serve the directory.
+The directory is imported once into a cache pair beside it (`.lunatic-dory2-v1.gguf` + `.lunatic-dory2-v1.qsc`; `--bf16` selects the `.lunatic-dory2-v1-bf16.*` pair) when the directory is writable; on a read-only directory it goes under `$LUNATIC_QSC_CACHE_DIR`, `$XDG_CACHE_HOME/lunatic-local/qsc-cache` or `/tmp/lunatic-qsc-cache-<uid>`, keyed by the directory's path. The cache pair is not a loadable GGUF on its own: serve the directory.
 
 ## 3. Check memory, then serve
 
@@ -57,7 +57,7 @@ The directory is imported once into a cache pair beside it (`.lunatic-dory2-v1.g
   --host 127.0.0.1 --port 8080 --ctx 8192
 ```
 
-`serve` takes `--ctx` from the command line and defaults to 2048 for a GGUF; the model's context limit is 262,144 tokens, and a larger `--ctx` fails at load (`dory2.context_length`). One slot; `--slots` > 1, `--tp` > 1, `--draft` and `--mmproj` are refused.
+`serve` takes `--ctx` from the command line and defaults to 2048 for a GGUF; the model's context limit is 262,144 tokens, and a larger `--ctx` fails at load (`dory2.context_length`). One slot (`info` refuses `--slots` > 1; `serve` keeps one slot), and `--tp` > 1, `--draft` and `--mmproj` are refused.
 
 `info` prints the loop settings the server would use, the model's context limit and a memory estimate covering weights, the KV cache for the maximum loop count, the DeltaProduct states, the prefix anchors and the scratch buffers. The estimate is backend-neutral: on the BF16 GGUF `info` prints
 
@@ -68,7 +68,7 @@ The directory is imported once into a cache pair beside it (`.lunatic-dory2-v1.g
 | 131072 | 15.58 GiB |
 | 262144 | 23.08 GiB |
 
-With `LUNATIC_DORY_MAX_LOOPS=2`, `info` estimates 12.40 GiB at `--ctx 131072`. For the NVFP4 directory `info` replaces the BF16 weight term (`7.49 GiB` engine-counted, catalog row) with the checkpoint's own figure (`3.29 GiB` in the catalog), while the KV term stays `61,440` bytes per token at the 4-loop maximum (`1.88 GiB` at `--ctx 32768`, `15.0 GiB` at `--ctx 262144`). The directory's exact `info` line was **not measured** on this host; run `lunatic-local info ~/Models/dory2-4b-nvfp4 --ctx N`.
+With `LUNATIC_DORY_MAX_LOOPS=2`, `info` estimates 12.40 GiB at `--ctx 131072`. For the NVFP4 directory `info` sums the weights from the directory's own safetensors headers (`estimate_dory2_hf_budget`), so its weight term is whatever the checkpoint holds (the catalog's `NVFP4 (mixed)` row is `3.29 GiB` for reference; the BF16 row is `7.49 GiB`), while the KV term stays `61,440` bytes per token at the 4-loop maximum (`1.88 GiB` at `--ctx 32768`, `15.0 GiB` at `--ctx 262144`). The directory's exact `info` line was **not measured** on this host; run `lunatic-local info ~/Models/dory2-4b-nvfp4 --ctx N`.
 
 ## 4. Loops and requests
 
@@ -100,6 +100,28 @@ curl -s http://127.0.0.1:8080/v1/systemone -H 'content-type: application/json' -
     "owner": {"type": "choice", "instructions": "Which team should handle this?", "criteria": {"billing": "Invoices and refunds", "sales": "New quotes"}}
   }
 }'
+
+# OpenAI decisions: an ordered questions array over structured input (also server-default loops)
+curl -s http://127.0.0.1:8080/v1/decisions -H 'content-type: application/json' -d '{
+  "model": "default",
+  "input": [
+    {"role": "user", "content": [
+      {"type": "input_text", "text": "Evaluate PR merge readiness."},
+      {"type": "input_json", "data": {"ci_green": true, "approvals": 2, "conflicts": false}}
+    ]}
+  ],
+  "questions": [
+    {"type": "predicate", "name": "can_merge", "instructions": "Are CI checks green with approvals and no conflicts?"},
+    {"type": "choice", "name": "action", "instructions": "Next action", "choices": [
+      {"value": "merge", "description": "Ready to merge"},
+      {"value": "request_changes", "description": "Blocked by CI or conflicts"}
+    ]},
+    {"type": "score", "name": "confidence_tier", "instructions": "Merge safety", "levels": [
+      {"label": "risky"},
+      {"label": "safe", "description": "All checks passing"}
+    ]}
+  ]
+}'
 ```
 
 Thinking is on by default; `"enable_thinking": false` or `"reasoning_effort": "none"` turns it off. Tool calls use the model's own format. The model card recommends temperature 1.0 and top_p 0.95; a request that omits `temperature` samples at the server-wide default of 1.0 (`serve --default-temperature <T>` changes it; `0` makes such requests greedy), `top_p` defaults to 1.0 and `top_k` to 40, so send `"top_p": 0.95`.
@@ -107,12 +129,12 @@ Thinking is on by default; `"enable_thinking": false` or `"reasoning_effort": "n
 ## 5. Limits
 
 - NVIDIA DGX Spark `GB10` (`sm_121a`) only; no catalog row for other NVIDIA targets.
-- One slot, `TP = 1`, `per_loop` cache mode only (`last_loop` fails at load).
+- One slot (`info` refuses `--slots` > 1; `serve` keeps one slot), `TP = 1`, `per_loop` cache mode only (`last_loop` fails at load).
 - Context at most 262,144 tokens (the model's trained length).
 - No `BurstEdit` / prompt-lookup speculation, no drafter, no `ReLU²` column-sparse `ffn_down` (the cache keeps `ffn_down` in its stored layout).
 - No images: a request with one gets HTTP 422.
 - `q8_0` / `q4_1` are refused (`--quant native|bf16`); `LUNATIC_DORY_W8A8` and `LUNATIC_ENABLE_NAX` are Metal-only and ignored here.
-- The CUDA ordinal comes from `--devices` / `LUNATIC_DEVICES` (or 0); `LUNATIC_CUDA_DEVICE` is not consulted.
+- The CUDA ordinal for `serve` comes from `--devices` / `LUNATIC_DEVICES` (or 0); `LUNATIC_CUDA_DEVICE` is not consulted by `serve`. The `dory2_real` tests read `LUNATIC_CUDA_DEVICE` instead.
 
 ## 6. Parity and speed
 
@@ -126,7 +148,7 @@ LUNATIC_REQUIRE_GPU=1 cargo test --locked --release --no-default-features --feat
   -p cuda --test dory2_real -- --ignored --nocapture --test-threads=1
 ```
 
-- `dory2_cuda_real_greedy_vs_llama_fixture` prints, per fixture case (the three cases at each of `K = 2` and `4`), the exact-match count, the near-tie count (fixture top-two log-probability gap under `0.005`) and the worst `|logprob err|`. Every step must match the fixture's argmax unless it is a near tie.
+- `dory2_cuda_real_greedy_vs_llama_fixture` prints, per fixture case (the three cases at each of `K = 2` and `4`), the exact-match count, the near-tie count (fixture top-two log-probability gap under `0.005`) and the worst `|logprob err|`. Every step must match the fixture's argmax unless it is a near tie. The test picks its CUDA device from `LUNATIC_CUDA_DEVICE` (0 if unset), unlike `serve`'s `--devices` / `LUNATIC_DEVICES`.
 - `dory2_cuda_nvfp4_vs_bf16_gguf` prints the identical-token count out of 32 greedy tokens at `K = 2` and `4` (the NVFP4 conversion is lossy, so the count is the figure, not a bound).
 - `dory2_cuda_perf` prints prefill tok/s (512- and 4096-token prompts), plain `M = 1` decode tok/s, cold and warm TTFT at `ctx 32768` for `K = 1..4`, on the BF16 GGUF and the NVFP4 cache.
 

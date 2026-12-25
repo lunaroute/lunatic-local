@@ -29,6 +29,8 @@ fn env_path(key: &str) -> PathBuf {
     PathBuf::from(std::env::var(key).unwrap_or_else(|_| panic!("{key} is not set")))
 }
 
+/// The CUDA ordinal the tests open: `LUNATIC_CUDA_DEVICE`, unlike `serve`, which reads
+/// `--devices` / `LUNATIC_DEVICES`.
 fn device_ord() -> usize {
     std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0)
 }
@@ -52,6 +54,8 @@ fn open_gguf() -> Result<(Gguf, Sidecar)> {
 }
 
 /// Open on `dev` with explicit loop settings: no `LUNATIC_DORY_*` variable takes part.
+/// (`LUNATIC_HF_BF16=1` is still read by `dory2_hf::open_or_build_dory2_hf_cache`; it would
+/// pick the BF16 cache pair and fail the `quant() == Native` assert of the NVFP4 test.)
 fn open_engine(dev: Device, g: &Gguf, sc: &Sidecar, ctx: usize, loops: usize, max_loops: usize) -> Result<Dory2Cuda> {
     let chunk = DORY2_DEFAULT_CHUNK.min(ctx);
     let opts = Dory2Opts { ctx, loops, max_loops, kv_mode: Dory2KvMode::PerLoop, chunk };
@@ -248,6 +252,9 @@ fn greedy_tokens(e: &mut Dory2Cuda, prompt: &[u32], n: usize) -> Result<Vec<u32>
 /// `DORY2_NVFP4_DIR` (the native cache: NVFP4 / Q8 / BF16 per tensor) against `DORY2_GGUF`:
 /// 32 greedy tokens after the fixture's `raw_loopsK` prompt at `K = 2` and `4`.
 ///
+/// The one environment variable that would change the cache pick is `LUNATIC_HF_BF16=1`
+/// (`dory2_hf::effective_bf16_flag`), which builds the BF16 pair and fails `quant() == Native`.
+///
 /// The official NVFP4 conversion is lossy, so the identical-token count is the measured
 /// figure; no ratio is asserted (it has not been measured on the GB10). The one assertion
 /// rejects a cache that shares no token at all with the BF16 output, which a misloaded
@@ -389,7 +396,11 @@ fn perf_rows(label: &str, g: &Gguf, sc: &Sidecar, long: &[u32]) -> Result<Vec<Ro
 fn dory2_cuda_perf() -> Result<()> {
     let all = cases();
     let base = &all.iter().find(|c| c.name == "chat_long_loops1").expect("chat_long_loops1 case").prompt;
-    assert_eq!(base.len(), 900);
+    assert!(
+        base.len() >= 512,
+        "the fixture prompt is {} tokens, need at least 512 for the 512-token prompt",
+        base.len()
+    );
     let long: Vec<u32> = (0..4096).map(|i| base[i % base.len()]).collect();
 
     println!(
