@@ -296,6 +296,16 @@ LF_DEV uint2 qsc_ldcs_l2_256_u2(const uint2* p) {
 #endif
 }
 
+LF_DEV uint32_t qsc_ldcs_l2_256_u32(const uint32_t* p) {
+#if LF_ARCH >= 800
+    uint32_t v;
+    asm volatile("ld.global.cs.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return __ldcs(p);
+#endif
+}
+
 // Warp-broadcast `IQ3_S` decoder when 8 consecutive lanes share one 256-elem superblock (`b32 = blk*8 + (lane & 7)`):
 // Lane `ib32 == 0` loads `d`, `sc32` (all 8 4-bit scales), and `qh0/qh1` (all 8 high-bit bytes) ONCE -> 8x fewer header loads!
 template <bool L2_PF>
@@ -600,6 +610,128 @@ LF_DEV void qsc_q3k_sub32(
     w8[2] = q3_4(qs0.z, hm0.z); w8[3] = q3_4(qs0.w, hm0.w);
     w8[4] = q3_4(qs1.x, hm1.x); w8[5] = q3_4(qs1.y, hm1.y);
     w8[6] = q3_4(qs1.z, hm1.z); w8[7] = q3_4(qs1.w, hm1.w);
+}
+
+// `L2::256B` streaming-weight variants of the compact IQ decoders: identical math, but the weight code
+// stream uses `ld.global.cs.L2::256B` (evict-first + 256B L2 prefetch) so huge dense matrices never pollute
+// the L2 working set (activation row / KV cache) while keeping full 2-row-per-warp ILP (no lane shuffles).
+template <bool L2_PF = true>
+LF_DEV void qsc_iq3s_sub32_pf(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    const uint8_t* pp = rp + (int64_t)blk * 46;
+    const uint8_t* bc = rc + (int64_t)blk * 64 + 8 * ib32;
+    float d = qsc_f16_ua(pp);
+    int sc4 = (pp[42 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 0xF;
+    dl = d * (float)(1 + 2 * sc4) * tsc;
+    uint32_t qhb = __ldg(pp + 2 + ib32);
+    uint2 idx8 = L2_PF ? qsc_ldcs_l2_256_u2((const uint2*)bc) : __ldg((const uint2*)bc);
+    uint32_t sn32 = (uint32_t)qsc_u16_ua(pp + 10 + 4 * ib32)
+                  | ((uint32_t)qsc_u16_ua(pp + 12 + 4 * ib32) << 16);
+    uint32_t x0 = idx8.x, x1 = idx8.y;
+    w8[0] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(x0 & 0xFFu)         | ((qhb << 8) & 0x100u)]), sn32);
+    w8[1] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((x0 >> 8) & 0xFFu)  | ((qhb << 7) & 0x100u)]), sn32 >> 4);
+    w8[2] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((x0 >> 16) & 0xFFu) | ((qhb << 6) & 0x100u)]), sn32 >> 8);
+    w8[3] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(x0 >> 24)           | ((qhb << 5) & 0x100u)]), sn32 >> 12);
+    w8[4] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(x1 & 0xFFu)         | ((qhb << 4) & 0x100u)]), sn32 >> 16);
+    w8[5] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((x1 >> 8) & 0xFFu)  | ((qhb << 3) & 0x100u)]), sn32 >> 20);
+    w8[6] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((x1 >> 16) & 0xFFu) | ((qhb << 2) & 0x100u)]), sn32 >> 24);
+    w8[7] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(x1 >> 24)           | ((qhb << 1) & 0x100u)]), sn32 >> 28);
+}
+
+template <bool L2_PF = true>
+LF_DEV void qsc_iq3xxs_sub32_pf(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    float d = qsc_f16_ua(rp + (int64_t)blk * 2);
+    const uint8_t* bc = rc + (int64_t)blk * 96;
+    uint32_t aux = __ldg((const uint32_t*)(bc + 64 + 4 * ib32));
+    dl = d * (0.5f + (float)(aux >> 28)) * 0.5f * tsc;
+    uint2 idx8 = L2_PF ? qsc_ldcs_l2_256_u2((const uint2*)(bc + 8 * ib32)) : __ldg((const uint2*)(bc + 8 * ib32));
+    uint32_t x0 = idx8.x, x1 = idx8.y;
+    uint8_t s0 = __ldg(&QSC_KSIGNS_IQ2XS[aux & 127u]);
+    uint8_t s1 = __ldg(&QSC_KSIGNS_IQ2XS[(aux >> 7) & 127u]);
+    uint8_t s2 = __ldg(&QSC_KSIGNS_IQ2XS[(aux >> 14) & 127u]);
+    uint8_t s3 = __ldg(&QSC_KSIGNS_IQ2XS[(aux >> 21) & 127u]);
+    w8[0] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[x0 & 0xFFu]),         s0);
+    w8[1] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[(x0 >> 8) & 0xFFu]),  s0 >> 4);
+    w8[2] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[(x0 >> 16) & 0xFFu]), s1);
+    w8[3] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[x0 >> 24]),           s1 >> 4);
+    w8[4] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[x1 & 0xFFu]),         s2);
+    w8[5] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[(x1 >> 8) & 0xFFu]),  s2 >> 4);
+    w8[6] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[(x1 >> 16) & 0xFFu]), s3);
+    w8[7] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[x1 >> 24]),           s3 >> 4);
+}
+
+template <bool L2_PF = true>
+LF_DEV void qsc_iq2xxs_sub32_pf(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    float d = qsc_f16_ua(rp + (int64_t)blk * 2);
+    uint2 q = L2_PF ? qsc_ldcs_l2_256_u2((const uint2*)(rc + (int64_t)blk * 64 + 8 * ib32))
+                    : __ldg((const uint2*)(rc + (int64_t)blk * 64 + 8 * ib32));
+    dl = d * (0.5f + (float)(q.y >> 28)) * 0.25f * tsc;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        uint64_t grid = __ldg(&QSC_IQ2XXS_GRID[(q.x >> (8 * l)) & 0xFFu]);
+        uint8_t s8 = __ldg(&QSC_KSIGNS_IQ2XS[(q.y >> (7 * l)) & 127u]);
+        w8[2 * l + 0] = qsc_apply_signs4((uint32_t)grid,         s8);
+        w8[2 * l + 1] = qsc_apply_signs4((uint32_t)(grid >> 32), s8 >> 4);
+    }
+}
+
+template <bool L2_PF = true>
+LF_DEV void qsc_iq2s_sub32_pf(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl0, float& dl1
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    const uint8_t* pp = rp + (int64_t)blk * 18;
+    const uint8_t* bc = rc + (int64_t)blk * 64;
+    float dt = qsc_f16_ua(pp) * 0.25f * tsc;
+    uint8_t scb = __ldg(pp + 10 + ib32);
+    dl0 = dt * (0.5f + (float)(scb & 0xFu));
+    dl1 = dt * (0.5f + (float)(scb >> 4));
+    uint32_t qhb = __ldg(pp + 2 + ib32);
+    uint32_t qs4 = L2_PF ? qsc_ldcs_l2_256_u32((const uint32_t*)(bc + 4 * ib32)) : __ldg((const uint32_t*)(bc + 4 * ib32));
+    uint32_t sn4 = L2_PF ? qsc_ldcs_l2_256_u32((const uint32_t*)(bc + 32 + 4 * ib32)) : __ldg((const uint32_t*)(bc + 32 + 4 * ib32));
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        uint32_t qidx = ((qs4 >> (8 * l)) & 0xFFu) | ((qhb << (8 - 2 * l)) & 0x300u);
+        uint64_t grid = __ldg(&QSC_IQ2S_GRID[qidx]);
+        uint32_t s8 = (sn4 >> (8 * l)) & 0xFFu;
+        w8[2 * l + 0] = qsc_apply_signs4((uint32_t)grid,         s8);
+        w8[2 * l + 1] = qsc_apply_signs4((uint32_t)(grid >> 32), s8 >> 4);
+    }
+}
+
+template <bool L2_PF = true>
+LF_DEV void qsc_iq2xs_sub32_pf(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl0, float& dl1
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    const uint8_t* pp = rp + (int64_t)blk * 10;
+    const uint8_t* bc = rc + (int64_t)blk * 64;
+    float dt = qsc_f16_ua(pp) * 0.25f * tsc;
+    uint8_t scb = __ldg(pp + 2 + ib32);
+    dl0 = dt * (0.5f + (float)(scb & 0xFu));
+    dl1 = dt * (0.5f + (float)(scb >> 4));
+    uint2 qv4 = L2_PF ? qsc_ldcs_l2_256_u2((const uint2*)(bc + 8 * ib32)) : __ldg((const uint2*)(bc + 8 * ib32));
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        uint32_t qv = (((l < 2) ? qv4.x : qv4.y) >> (16 * (l & 1))) & 0xFFFFu;
+        uint64_t grid = __ldg(&QSC_IQ2XS_GRID[qv & 511u]);
+        uint8_t s8 = __ldg(&QSC_KSIGNS_IQ2XS[qv >> 9]);
+        w8[2 * l + 0] = qsc_apply_signs4((uint32_t)grid,         s8);
+        w8[2 * l + 1] = qsc_apply_signs4((uint32_t)(grid >> 32), s8 >> 4);
+    }
 }
 
 LF_DEV void qsc_q6k_sub32(

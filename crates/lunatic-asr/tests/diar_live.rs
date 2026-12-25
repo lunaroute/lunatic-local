@@ -1,4 +1,4 @@
-//! Live diarisation tests on Metal, Intel Vulkan and CUDA. Paths come from environment variables; a test prints why and
+//! Live diarisation tests on Metal, AMD RDNA / Intel Vulkan and CUDA. Paths come from environment variables; a test prints why and
 //! returns when a variable is unset or its path is missing.
 //!   NEMOTRON_DIAR_DIR   Nemotron-3-Diarization checkpoint directory
 //!   NEMOTRON_DIAR_REF   reference clips root (needs lisp2m/audio.wav)

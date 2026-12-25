@@ -141,6 +141,8 @@ float apply_partial_imrope(float v, uint t, uint pt, uint py, uint px, uint n_ro
 }
 
 uvec3 read_mrope_b7(uint tok_m, uint kv_pos) {
+    bool is_tree = (b7u.u[6] & 0x08000000u) != 0u;
+    uint eff_off = is_tree ? ((b7u.u[9] >> (tok_m * 4u)) & 7u) : tok_m;
     if ((b7u.u[3] & 0x80000000u) != 0u) {
         uint mode = b7u.u[4];
         if (mode == 3u) {
@@ -148,12 +150,16 @@ uvec3 read_mrope_b7(uint tok_m, uint kv_pos) {
             uint fork = (b7u.u[3] >> 16u) & 255u, side = (b7u.u[3] >> 8u) & 255u;
             return uvec3(tok_m < side ? kv_pos : kv_pos - (side - fork));
         } else if (mode == 1u) {
-            uint rp = b7u.u[5] + tok_m;
+            uint rp = b7u.u[5] + eff_off;
             return uvec3(rp, rp, rp);
         } else if (mode == 2u) {
             uint base = 8u + tok_m * 3u;
             return uvec3(b7u.u[base], b7u.u[base + 1u], b7u.u[base + 2u]);
         }
+    }
+    if (is_tree) {
+        uint rp = b7u.u[0] + eff_off;
+        return uvec3(rp, rp, rp);
     }
     return uvec3(kv_pos, kv_pos, kv_pos);
 }
@@ -273,6 +279,53 @@ void main() {
         } else {
             uint raw_layer_off = pc.layer * IDX_RAW_RING * hd2;
             uint pool_layer_off = pc.layer * (pc.ctx >> 2u) * hd2;
+            uint rmode = b7u.u[6];
+            bool replay_commit = (rmode & 0x40000000u) != 0u;
+            bool tree_mode = (rmode & 0x08000000u) != 0u;
+            if (replay_commit) {
+                if (!tree_mode) { return; }
+                uint n_kept = rmode & 0xFFu;
+                uint path = b7u.u[12];
+                for (uint k = 0u; k < n_kept; ++k) {
+                    uint src_s = (path >> (k * 4u)) & 7u;
+                    uint pos = pos0 + k;
+                    if (src_s != k) {
+                        if (t < hd && (t & 1u) == 0u) {
+                            b3u.u[raw_layer_off + (pos & IDX_RAW_MASK) * hd2 + (t >> 1u)] =
+                                b3u.u[raw_layer_off + ((pos0 + src_s) & IDX_RAW_MASK) * hd2 + (t >> 1u)];
+                        }
+                        memoryBarrierBuffer();
+                        barrier();
+                    }
+                    if ((pos & 3u) == 3u) {
+                        uint b_start = pos - 3u;
+                        float avg = 0.0;
+                        if (t < hd) {
+                            uint pair_idx = t >> 1u;
+                            bool is_hi = (t & 1u) != 0u;
+                            for (uint j = 0u; j < 4u; ++j) {
+                                vec2 p = unpackHalf2x16(b3u.u[raw_layer_off + ((b_start + j) & IDX_RAW_MASK) * hd2 + pair_idx]);
+                                avg += is_hi ? p.y : p.x;
+                            }
+                            avg *= 0.25;
+                        }
+                        float ss = warp_sum(avg * avg);
+                        if (lane == 0u) { sm[warp] = ss; }
+                        barrier();
+                        float sc = inversesqrt((sm[0]+sm[1]+sm[2]+sm[3]) / float(hd) + pc.f0);
+                        if (t < hd) { avg = avg * sc * b2f.f[hd + t]; }
+                        uint bp = ((b7u.u[3] & 0x80000000u) != 0u && b7u.u[4] == 1u)
+                            ? ((b7u.u[5] + k >= 3u) ? (b7u.u[5] + k - 3u) : b_start)
+                            : b_start;
+                        avg = apply_partial_imrope(avg, t, bp, bp, bp, pc.n_rot, pc.f1);
+                        float a_hi = subgroupShuffleXor(avg, 1u);
+                        if (t < hd && (t & 1u) == 0u) {
+                            b4u.u[pool_layer_off + (b_start >> 2u) * hd2 + (t >> 1u)] = packHalf2x16(vec2(avg, a_hi));
+                        }
+                    }
+                }
+                return;
+            }
             for (uint m = 0u; m < BATCH_M; ++m) {
                 uint pos = pos0 + m;
                 float kv = (t < hd) ? b1f.f[m * hd + t] : 0.0;
@@ -282,7 +335,7 @@ void main() {
                 }
                 memoryBarrierBuffer();
                 barrier();
-                if ((pos & 3u) == 3u) {
+                if (!tree_mode && (pos & 3u) == 3u) {
                     uint b_start = pos - 3u;
                     float avg = 0.0;
                     if (t < hd) {
@@ -315,8 +368,8 @@ void main() {
     // 2: Score pooled blocks across ALL BATCH_M tokens sharing ONE idx_pool load!
     // Dispatch: (ceil((ctx/4) / 8), 1, 1). 1 warp = 1 pooled block, 8 blocks/WG.
     if (op == QSA_OP_IDX_SCORE) {
-        uint pos_max = b7u.u[0] + BATCH_M - 1u;
-        uint n_pool_max = (pos_max + 1u) >> 2u;
+        bool is_tree = (b7u.u[6] & 0x08000000u) != 0u;
+        uint n_pool_max = is_tree ? (b7u.u[0] >> 2u) : ((b7u.u[0] + BATCH_M) >> 2u);
         if (n_pool_max <= pc.top_blk) { return; }
         uint blk = gl_WorkGroupID.x * 8u + warp;
         if (blk >= n_pool_max) { return; }
@@ -327,7 +380,7 @@ void main() {
         vec2 kp0 = unpackHalf2x16(b1u.u[k_off]);
         vec2 kp1 = unpackHalf2x16(b1u.u[k_off + 1u]);
         for (uint tok_m = 0u; tok_m < BATCH_M; ++tok_m) {
-            uint n_pool = (b7u.u[0] + tok_m + 1u) >> 2u;
+            uint n_pool = is_tree ? n_pool_max : ((b7u.u[0] + tok_m + 1u) >> 2u);
             if (n_pool > pc.top_blk && blk < n_pool) {
                 float score = 0.0;
                 for (uint h = 0u; h < pc.n_head; ++h) {
@@ -350,8 +403,9 @@ void main() {
     // b0=scores [M, ctx/4] f32 (>= 0), b1u=sel_blocks [M, top_blk], b7u=frame.
     if (op == QSA_OP_IDX_TOPK) {
         uint tok_m = gl_WorkGroupID.y;
+        bool is_tree = (b7u.u[6] & 0x08000000u) != 0u;
         uint pos = b7u.u[0] + tok_m;
-        uint n_pool = (pos + 1u) >> 2u;
+        uint n_pool = is_tree ? (b7u.u[0] >> 2u) : ((pos + 1u) >> 2u);
         if (n_pool <= pc.top_blk) { return; }
         uint max_pool = pc.ctx >> 2u;
         uint sbase = tok_m * max_pool;
@@ -471,10 +525,16 @@ void main() {
         float l_sum = 0.0;
         float acc = 0.0;
 
-        uint n_pool = (pos + 1u) >> 2u;
+        uint pos0 = b5u.u[0];
+        bool is_tree = (b5u.u[6] & 0x08000000u) != 0u;
+        uint anc_mask = is_tree ? (((tok_m < 4u ? b5u.u[10] : b5u.u[11]) >> ((tok_m & 3u) * 8u)) & 0xFFu) : 0xFFu;
+        uint m_lim_t = ((b5u.u[6] & 0xFFu) > 0u) ? min(BATCH_M, b5u.u[6] & 0xFFu) : BATCH_M;
+        uint end_pos = is_tree ? (pos0 + m_lim_t - 1u) : pos;
+        uint n_pool = is_tree ? (pos0 >> 2u) : ((pos + 1u) >> 2u);
         if (n_pool <= pc.top_blk) {
-            // Dense causal attention over 0..=pos
-            for (uint p = 0u; p <= pos; ++p) {
+            // Dense causal attention over 0..=end_pos
+            for (uint p = 0u; p <= end_pos; ++p) {
+                if (is_tree && p >= pos0 && (((anc_mask >> (p - pos0)) & 1u) == 0u)) { continue; }
                 uint p_off = p * slot_stride;
                 float kv = load_kv_b2(k_layer_base + p_off, t, warp, hd);
                 float prod = warp_sum(qv * kv);
@@ -529,7 +589,8 @@ void main() {
                 m_max = m_new;
                 barrier();
             }
-            for (uint p = (n_pool << 2u); p <= pos; ++p) {
+            for (uint p = (n_pool << 2u); p <= end_pos; ++p) {
+                if (is_tree && p >= pos0 && (((anc_mask >> (p - pos0)) & 1u) == 0u)) { continue; }
                 uint p_off = p * slot_stride;
                 float kv = load_kv_b2(k_layer_base + p_off, t, warp, hd);
                 float prod = warp_sum(qv * kv);

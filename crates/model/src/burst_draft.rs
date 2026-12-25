@@ -182,8 +182,11 @@ impl ShadowBurstDrafter {
                 }
             }
             let next_src = proposal.source_end_idx + accepted_drafts;
+            let live_resync_end = self.buf.len().saturating_sub(3);
             let after_bonus = if next_src < self.buf.len()
-                && (self.buf[next_src] == bonus_tok || next_src < self.prompt_end)
+                && (self.buf[next_src] == bonus_tok
+                    || next_src < self.prompt_end
+                    || next_src < live_resync_end)
             {
                 next_src + 1
             } else {
@@ -235,7 +238,12 @@ impl ShadowBurstDrafter {
                     });
                 }
             }
-            if cidx < self.prompt_end {
+            let resync_end = if cidx < self.prompt_end {
+                self.prompt_end
+            } else {
+                self.buf.len().saturating_sub(3)
+            };
+            if cidx < resync_end {
                 // 1b. Immediate 1-token substitution bridge at `distance = 0` (`buf[cidx-3..cidx-1] == [t_prev2, t_prev1]`)!
                 if self.cursor_age == 0
                     && cidx >= 3
@@ -250,13 +258,13 @@ impl ShadowBurstDrafter {
                             consistency: 1.0,
                             locked_cursor: true,
                             from_prediction: cidx <= self.pred_end,
-                            from_prompt: true,
+                            from_prompt: cidx <= self.prompt_end,
                             source_end_idx: cidx,
                         });
                     }
                 }
                 // 1c. Local 3-gram resync (`cidx + 1 .. cidx + 16`)
-                let max_scan = (cidx + 16).min(self.prompt_end);
+                let max_scan = (cidx + 16).min(resync_end);
                 for r in (cidx + 1).max(3)..max_scan {
                     if self.buf[r - 1] == pending
                         && self.buf[r - 2] == t_prev1
@@ -270,7 +278,7 @@ impl ShadowBurstDrafter {
                                 consistency: 1.0,
                                 locked_cursor: true,
                                 from_prediction: r <= self.pred_end,
-                                from_prompt: true,
+                                from_prompt: r <= self.prompt_end,
                                 source_end_idx: r,
                             });
                         }
@@ -283,7 +291,7 @@ impl ShadowBurstDrafter {
                 // 1d. Local 2-gram resync (`cidx - 2 .. cidx + 16`) right after a 1..8-token edit/insertion (`cursor_age <= 12`)
                 if self.cursor_age <= 12 {
                     let start2 = cidx.saturating_sub(2).max(2);
-                    let scan2 = (cidx + 16).min(self.prompt_end);
+                    let scan2 = (cidx + 16).min(resync_end);
                     for r in start2..scan2 {
                         if self.buf[r - 1] == pending && self.buf[r - 2] == t_prev1 {
                             let toks = self.collect_slice(r, max_draft.min(7));
@@ -294,7 +302,7 @@ impl ShadowBurstDrafter {
                                     consistency: 1.0,
                                     locked_cursor: true,
                                     from_prediction: r <= self.pred_end,
-                                    from_prompt: true,
+                                    from_prompt: r <= self.prompt_end,
                                     source_end_idx: r,
                                 });
                             }

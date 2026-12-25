@@ -267,7 +267,8 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         let b_state = gpu.alloc((hc_dim * 9 * 4) as u64).unwrap();
         zero_buf(&gpu, &b_state);
 
-        let b_ple_frame = gpu.alloc(16).unwrap();
+        let b_ple_frame = gpu.alloc(64).unwrap(); // the shaders also read the mode/tree words past `fr[3]`
+        zero_buf(&gpu, &b_ple_frame);
         gpu.write_buf(&b_ple_frame, bytemuck::cast_slice(&[0u32, 0u32, 1u32, 0u32])).unwrap();
         let mut cpu_hist = vec![0.0f32; hc_dim * 9];
         for step in 0..12usize {
@@ -327,9 +328,10 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         }
     }
 
-    // ---- 3. 256-expert Softmax router + dedup (M=4) ----
-    {
-        let (m, ne, k) = (4usize, 256usize, 8usize);
+    // ---- 3. Softmax router + dedup (M=4): 256 experts top-8, and 512 experts top-10 (Qwen3.8-Flash-Next; Metal only) ----
+    for (ne, k) in [(256usize, 8usize), (512, 10)] {
+        if ne > 256 && !cfg!(target_os = "macos") { continue; }
+        let m = 4usize;
         let logits: Vec<f32> = (0..m * ne).map(|i| ((i as f32) * 0.173).sin() * 3.0).collect();
         let b_log = upload_f32(&gpu, &logits);
         let b_ids = gpu.alloc((m * k * 4) as u64).unwrap();
@@ -419,8 +421,8 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         }).collect();
 
         // Run M=1 four times
-        let b_fr1 = gpu.alloc(16).unwrap();
-        gpu.write_buf(&b_fr1, bytemuck::cast_slice(&[0u32, 0u32, 1u32, 0u32])).unwrap();
+        let b_fr1 = gpu.alloc(64).unwrap(); // the shaders also read the mode/tree words past `fr[3]`
+        gpu.write_buf(&b_fr1, bytemuck::cast_slice(&[0u32, 0, 1u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).unwrap();
         let b_st1 = gpu.alloc((state_len * 4) as u64).unwrap();
         zero_buf(&gpu, &b_st1);
         let b_qkv1 = gpu.alloc((conv_dim * 4) as u64).unwrap();
@@ -438,8 +440,8 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         let st_m1 = read_f32(&gpu, &b_st1, state_len);
 
         // Run M=4 once (testing ring wrap-around with live_slot=2, n_slots=5!)
-        let b_fr4 = gpu.alloc(16).unwrap();
-        gpu.write_buf(&b_fr4, bytemuck::cast_slice(&[0u32, 0u32, 5u32, 0u32])).unwrap();
+        let b_fr4 = gpu.alloc(64).unwrap(); // the shaders also read the mode/tree words past `fr[3]`
+        gpu.write_buf(&b_fr4, bytemuck::cast_slice(&[0u32, 0, 5u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).unwrap();
         let b_st4 = gpu.alloc((5 * state_len * 4) as u64).unwrap();
         zero_buf(&gpu, &b_st4);
         let b_qkv4 = upload_f32(&gpu, &qkv);
@@ -465,7 +467,8 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         let b_q = gpu.alloc((n_head * hd * 4) as u64).unwrap();
         let b_g = gpu.alloc((n_head * hd * 4) as u64).unwrap();
         let b_kv = gpu.alloc((ctx * 2 * n_kv * hd * 2) as u64).unwrap();
-        let b_frame = gpu.alloc(16).unwrap();
+        let b_frame = gpu.alloc(64).unwrap(); // the shaders also read the mode/tree words past `fr[3]`
+        zero_buf(&gpu, &b_frame);
 
         let b_iq = gpu.alloc((idx_h * idx_hd * 4) as u64).unwrap();
         let b_ik = gpu.alloc((idx_hd * 4) as u64).unwrap();
@@ -601,6 +604,48 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         for mi in 1..m {
             let refm = quant::gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xs[mi]);
             assert!(max_diff(&y4[mi * rows..(mi + 1) * rows], &refm) < 0.1, "{canon:?} M=4 tok {mi} vs ref");
+        }
+    }
+}
+
+/// `PF_OP_MOE_SORT_TILES` with 512 experts (Qwen3.8-Flash-Next): tiles are expert-ascending, each at most `bn`
+/// slots, with contiguous positions; sorted slots and the inverse map agree with the CPU reference.
+#[test]
+#[cfg(target_os = "macos")]
+fn qwen4_pf_moe_sort_tiles_512_experts() {
+    let Ok(gpu) = Gpu::new() else { return }; // no hardware Metal GPU (paravirtualized CI runner)
+    for (n_slots, seed) in [(40usize, 1u32), (80, 2), (2048, 3), (4100, 4), (41, 5)] {
+        let n_exp = 512usize;
+        let mut x = seed.wrapping_mul(2654435761u32);
+        let ids: Vec<u32> = (0..n_slots).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; (x % 64) * 8 + (x >> 8) % 8 }).collect(); // 64 hot experts
+        for bn in [8u32, 16, 32] {
+            let up = |b: &[u32]| { let g = gpu.alloc((b.len() * 4) as u64).unwrap(); gpu.write_buf(&g, bytemuck::cast_slice(b)).unwrap(); g };
+            let (b_eids, b_sslots, b_inv) = (up(&ids), up(&vec![0u32; n_slots]), up(&vec![0u32; n_slots]));
+            let ttab_words = 1 + 3 * n_slots;
+            let (b_ttab, b_ind) = (up(&vec![0u32; ttab_words]), up(&[0u32; 8]));
+            let dummy = up(&[0u32; 4]);
+            let p = pipe_q4_pf_op(&gpu, PF_OP_MOE_SORT_TILES, &b_eids, &b_sslots, &b_inv, &b_ttab, &b_ind, &dummy).unwrap();
+            let push = q4_op_push(PF_OP_MOE_SORT_TILES, n_slots as u32, n_exp as u32, bn, 0, 3 | (7 << 16), 0.0, 0.0);
+            gpu.run_items(&[vk::Item::Dispatch3(&p, &push, 1, 1, 1, false)], 1).unwrap();
+            let mut sslots = vec![0u32; n_slots]; let mut inv = vec![0u32; n_slots]; let mut ttab = vec![0u32; ttab_words]; let mut ind = [0u32; 8];
+            gpu.read_buf(&b_sslots, bytemuck::cast_slice_mut(&mut sslots)).unwrap();
+            gpu.read_buf(&b_inv, bytemuck::cast_slice_mut(&mut inv)).unwrap();
+            gpu.read_buf(&b_ttab, bytemuck::cast_slice_mut(&mut ttab)).unwrap();
+            gpu.read_buf(&b_ind, bytemuck::cast_slice_mut(&mut ind)).unwrap();
+            // CPU reference
+            let mut by_e: Vec<Vec<u32>> = vec![Vec::new(); n_exp];
+            for s in 0..n_slots { by_e[ids[s] as usize].push(s as u32); }
+            let (mut exp_slots, mut exp_ttab) = (Vec::new(), vec![0u32]);
+            for (e, sl) in by_e.iter().enumerate() {
+                for chunk in sl.chunks(bn as usize) { exp_ttab.extend([e as u32, exp_slots.len() as u32, chunk.len() as u32]); exp_slots.extend_from_slice(chunk); }
+            }
+            exp_ttab[0] = ((exp_ttab.len() - 1) / 3) as u32;
+            assert_eq!(ttab[0], exp_ttab[0], "tile count (n_slots {n_slots} bn {bn})");
+            assert_eq!(&ttab[1..1 + exp_ttab.len() - 1], &exp_ttab[1..], "tile table (n_slots {n_slots} bn {bn})");
+            assert_eq!(sslots, exp_slots, "sorted slots (n_slots {n_slots} bn {bn})");
+            let exp_inv: Vec<u32> = exp_slots.iter().enumerate().map(|(pos, s)| (*s, pos as u32)).fold(vec![0; n_slots], |mut v, (s, p)| { v[s as usize] = p; v });
+            assert_eq!(inv, exp_inv, "inverse map (n_slots {n_slots} bn {bn})");
+            assert_eq!(&ind[..3], &[3, exp_ttab[0], 1]); assert_eq!(&ind[4..7], &[7, exp_ttab[0], 1]);
         }
     }
 }

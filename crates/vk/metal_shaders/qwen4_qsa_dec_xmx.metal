@@ -32,10 +32,10 @@ struct Pc {
 
 constexpr constant uint HD  = 256u;
 constexpr constant uint HD2 = 128u;
-constexpr constant uint SD2 = 128u;
-constexpr constant uint SDH = 256u;
-constexpr constant uint SCH = 32u;
-constexpr constant uint SCF = 32u;
+constexpr constant uint SD2 = 130u;
+constexpr constant uint SDH = 260u;
+constexpr constant uint SCH = 36u;
+constexpr constant uint SCF = 34u;
 
 inline void load_kv256_sg32(device const uint* kv_u, uint kb, uint dst_h2, uint lane32, threadgroup half2* sh_kv) {
 #if SPEC_1 == 0u
@@ -152,8 +152,12 @@ kernel void main0(
     uint q_blk = rem_y - kvh * q_blks;
     uint h0    = kvh * gqa + q_blk * 8u;
     uint gqa_n = min(8u, gqa - q_blk * 8u);
-    uint q_pos = b5u[0] + tok_m;
-    uint n_pool = (q_pos + 1u) >> 2u;
+    uint pos0 = b5u[0];
+    bool is_tree = (b5u[6] & 0x08000000u) != 0u;
+    uint anc_mask = is_tree ? (((tok_m < 4u ? b5u[10] : b5u[11]) >> ((tok_m & 3u) * 8u)) & 0xFFu) : 0xFFu;
+    uint m_lim_t = ((b5u[6] & 0xFFu) > 0u) ? min(8u, b5u[6] & 0xFFu) : 8u;
+    uint q_pos = is_tree ? (pos0 + m_lim_t - 1u) : (pos0 + tok_m);
+    uint n_pool = is_tree ? (pos0 >> 2u) : ((q_pos + 1u) >> 2u);
     bool is_sparse = n_pool > pc.top_blk;
 
     uint iter_start = 0u, iter_end = 0u, n_tail = 0u;
@@ -229,11 +233,14 @@ kernel void main0(
                         sh_kpos[tid] = 0xFFFFFFFFu;
                     }
                 } else {
-                    sh_kpos[tid] = (tid < n_tail) ? ((n_pool << 2u) + tid) : 0xFFFFFFFFu;
+                    uint kp = (n_pool << 2u) + tid;
+                    bool ok = (tid < n_tail) && (!is_tree || kp < pos0 || (((anc_mask >> (kp - pos0)) & 1u) != 0u));
+                    sh_kpos[tid] = ok ? kp : 0xFFFFFFFFu;
                 }
             } else {
                 uint kp = (iter_start + step) * 32u + tid;
-                sh_kpos[tid] = (kp <= q_pos) ? kp : 0xFFFFFFFFu;
+                bool ok = (kp <= q_pos) && (!is_tree || kp < pos0 || (((anc_mask >> (kp - pos0)) & 1u) != 0u));
+                sh_kpos[tid] = ok ? kp : 0xFFFFFFFFu;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

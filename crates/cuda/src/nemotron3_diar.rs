@@ -8,7 +8,6 @@
 //! `classifier.out_proj`.
 
 use anyhow::{bail, ensure, Context as _, Result};
-use half::f16;
 use model::cohere_asr::WeightFmt;
 use model::cohere_audio::{mel_frame_count, MelFrontend, N_MELS};
 use model::nemotron3_diar::post::{finalize, DiarOptions, DiarResult, DiarTiming};
@@ -18,13 +17,12 @@ use model::nemotron3_diar::{
 use model::safetensors::Safetensors;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::cohere_asr::{
-    alloc_buf, launch_asr_gemm, resolve_asr_device, upload_asr_mat, upload_f32_buf, AsrMat,
+    alloc_buf, launch_asr_gemm, resolve_asr_device, upload_asr_mat, upload_f32_buf, upload_u16_buf, AsrMat,
 };
-use crate::params::AsrOpArgs;
+use crate::params::{AsrOpArgs, DiarMelArgs};
 use crate::runtime::{
     copy_dtod_async, Context, DeviceBuffer, Event, Graph, GraphExec, Kernels, LaunchConfig, Stream,
 };
@@ -53,7 +51,16 @@ pub struct Nemotron3DiarCuda {
     /// Bytes of weight buffers (part of `gpu_mem_bytes`).
     pub weights_bytes: u64,
     pub device_name: String,
-    mel: Arc<MelFrontend>,
+    i_mel_win: usize,
+    i_mel_tw_re: usize,
+    i_mel_tw_im: usize,
+    i_mel_bitrev: usize,
+    i_mel_up_re: usize,
+    i_mel_up_im: usize,
+    i_mel_fb: usize,
+    i_mel_ranges: usize,
+    i_mel_pcm: usize,
+    mel_pcm_cap: usize,
 
     // Drop CUDA graphs & buffers before stream/context.
     step_graphs: HashMap<(usize, usize), GraphExec>,
@@ -120,13 +127,6 @@ fn reorder_conv1d_k3(raw: &[f32], c_out: usize, c_in: usize) -> Vec<f32> {
         }
     }
     out
-}
-
-/// `rows` log-mel rows of `pcm` from `f0` (multiple of 8), zero-padded and packed to F16.
-fn mel_chunk_f16(mel: &MelFrontend, pcm: &[f32], f0: usize, rows: usize) -> Vec<u16> {
-    let mut stage = mel.extract_raw_frames(pcm, f0, rows);
-    stage.resize(rows * N_MELS, 0.0);
-    stage.iter().map(|&x| f16::from_f32(x).to_bits()).collect()
 }
 
 impl Nemotron3DiarCuda {
@@ -241,6 +241,27 @@ impl Nemotron3DiarCuda {
         let i_mel = alloc_buf(&mut keep, &ctx, cfg.chunk_len * SUBSAMPLE * N_MELS * 2)?;
         let i_chunk_out = alloc_buf(&mut keep, &ctx, cfg.chunk_len * d * 2)?;
 
+        // GPU log-mel tables (from the exact `MelFrontend` used by the CPU frontend).
+        let mel_fe = MelFrontend::new(None, None);
+        let (fb, ranges) = mel_fe.mel_filterbank();
+        let (tw_re, tw_im, bitrev, up_re, up_im) = mel_fe.rfft_tables();
+        let i_mel_win = upload_f32_buf(&mut keep, &ctx, mel_fe.window_padded())?;
+        let i_mel_tw_re = upload_f32_buf(&mut keep, &ctx, &tw_re)?;
+        let i_mel_tw_im = upload_f32_buf(&mut keep, &ctx, &tw_im)?;
+        let i_mel_bitrev = upload_u16_buf(&mut keep, &ctx, &bitrev)?;
+        let i_mel_up_re = upload_f32_buf(&mut keep, &ctx, &up_re)?;
+        let i_mel_up_im = upload_f32_buf(&mut keep, &ctx, &up_im)?;
+        let i_mel_fb = upload_f32_buf(&mut keep, &ctx, fb)?;
+        let mut range_flat = Vec::with_capacity(N_MELS * 2);
+        for &(sb, eb) in ranges {
+            range_flat.push(sb);
+            range_flat.push(eb);
+        }
+        let i_mel_ranges = upload_u16_buf(&mut keep, &ctx, &range_flat)?;
+        let mel_rows_max = cfg.chunk_len * SUBSAMPLE;
+        let mel_pcm_cap = (mel_rows_max.saturating_sub(1)) * 160 + 520;
+        let i_mel_pcm = alloc_buf(&mut keep, &ctx, mel_pcm_cap * 4)?;
+
         let gpu_mem_bytes: u64 = keep.iter().map(|b| b.len() as u64).sum();
         eprintln!(
             "Nemotron3DiarCuda loaded ({device_name} {sm:?}): {}L (d={d}) f16, {:.1} MiB weights, {:.1} MiB VRAM in {:.0} ms",
@@ -254,7 +275,16 @@ impl Nemotron3DiarCuda {
             gpu_mem_bytes,
             weights_bytes,
             device_name,
-            mel: Arc::new(MelFrontend::new(None, None)),
+            i_mel_win,
+            i_mel_tw_re,
+            i_mel_tw_im,
+            i_mel_bitrev,
+            i_mel_up_re,
+            i_mel_up_im,
+            i_mel_fb,
+            i_mel_ranges,
+            i_mel_pcm,
+            mel_pcm_cap,
             step_graphs: HashMap::new(),
             embeds: None,
             embeds_cap: 0,
@@ -308,12 +338,10 @@ impl Nemotron3DiarCuda {
         let mut info = self.begin_embed(pcm.len())?;
         let chunk_mel = self.cfg.chunk_len * SUBSAMPLE;
         for c in 0..info.n_enc.div_ceil(self.cfg.chunk_len) {
-            let t = Instant::now();
-            let stage = mel_chunk_f16(&self.mel, pcm, c * chunk_mel, chunk_mel.min(info.n_enc * SUBSAMPLE - c * chunk_mel));
-            info.mel_ms += t.elapsed().as_secs_f64() * 1e3;
-            let t = Instant::now();
-            self.embed_chunk(&stage, c)?;
-            info.embed_ms += t.elapsed().as_secs_f64() * 1e3;
+            let rows = chunk_mel.min(info.n_enc * SUBSAMPLE - c * chunk_mel);
+            let (mel_ms, embed_ms) = self.embed_chunk_gpu(pcm, c * chunk_mel, rows, c)?;
+            info.mel_ms += mel_ms;
+            info.embed_ms += embed_ms;
         }
         self.n_enc = info.n_enc;
         self.n_enc_valid = info.n_enc_valid;
@@ -345,16 +373,75 @@ impl Nemotron3DiarCuda {
         Ok(EmbedInfo { n_mel, n_mel_valid: n, n_enc, n_enc_valid, mel_ms: 0.0, embed_ms: 0.0 })
     }
 
-    fn embed_chunk(&self, stage_f16: &[u16], c: usize) -> Result<()> {
+    /// Run the GPU log-mel for `rows` mel frames from `f0` into `i_mel` (f16).
+    fn launch_mel(&self, pcm: &[f32], f0: usize, rows: usize) -> Result<()> {
+        ensure!(rows > 0, "empty mel chunk");
+        ensure!(
+            rows <= self.cfg.chunk_len * SUBSAMPLE,
+            "mel chunk rows {rows} exceeds {}",
+            self.cfg.chunk_len * SUBSAMPLE
+        );
+        let base = f0 * 160;
+        let lo = base.saturating_sub(257);
+        let hi = (base + (rows - 1) * 160 + 256).min(pcm.len());
+        let n = hi.saturating_sub(lo);
+        ensure!(n <= self.mel_pcm_cap, "mel pcm slice {n} exceeds cap {}", self.mel_pcm_cap);
+        if n > 0 {
+            self.keep[self.i_mel_pcm].write(0, bytemuck::cast_slice(&pcm[lo..hi]))?;
+        }
+        let mut a = DiarMelArgs {
+            pcm: self.keep[self.i_mel_pcm].ptr(),
+            out: self.keep[self.i_mel].ptr(),
+            window: self.keep[self.i_mel_win].ptr(),
+            tw_re: self.keep[self.i_mel_tw_re].ptr(),
+            tw_im: self.keep[self.i_mel_tw_im].ptr(),
+            bit_rev: self.keep[self.i_mel_bitrev].ptr(),
+            unpack_re: self.keep[self.i_mel_up_re].ptr(),
+            unpack_im: self.keep[self.i_mel_up_im].ptr(),
+            fb: self.keep[self.i_mel_fb].ptr(),
+            ranges: self.keep[self.i_mel_ranges].ptr(),
+            pcm_lo: lo as i64,
+            pcm_len: pcm.len() as i32,
+            f0: f0 as i32,
+            rows: rows as i32,
+            _pad: 0,
+        };
+        let grid = [(rows as u32).div_ceil(8), 1, 1];
+        unsafe {
+            self.kernels.launch(
+                "diar_mel_f16",
+                &LaunchConfig::new(grid, [256, 1, 1], &self.stream),
+                &mut a,
+            )
+        }
+    }
+
+    /// GPU log-mel + embedding projection for chunk `c`; returns `(mel_ms, embed_ms)`.
+    fn embed_chunk_gpu(&self, pcm: &[f32], f0: usize, rows: usize, c: usize) -> Result<(f64, f64)> {
         let d = self.cfg.hidden;
         let embeds = self.embeds.as_ref().context("diariser embeddings buffer missing")?;
-        let frames = stage_f16.len() / (SUBSAMPLE * N_MELS);
-        self.keep[self.i_mel].write(0, bytemuck::cast_slice(stage_f16))?;
+        let frames = rows / SUBSAMPLE;
+        let ev0 = Event::new_timed(&self.ctx)?;
+        let ev1 = Event::new_timed(&self.ctx)?;
+        let ev2 = Event::new_timed(&self.ctx)?;
+        ev0.record(&self.stream)?;
+        self.launch_mel(pcm, f0, rows)?;
+        ev1.record(&self.stream)?;
         launch_asr_gemm(&self.kernels, &self.stream, &self.keep, &self.embed_w, self.i_mel, self.i_chunk_out, frames)?;
         let dst_off = (c * self.cfg.chunk_len * d * 2) as u64;
         copy_dtod_async(embeds.ptr() + dst_off, self.keep[self.i_chunk_out].ptr(), frames * d * 2, &self.stream)?;
+        ev2.record(&self.stream)?;
         self.stream.synchronize()?;
-        Ok(())
+        Ok((ev1.elapsed_ms(&ev0)? as f64, ev2.elapsed_ms(&ev1)? as f64))
+    }
+
+    /// Test helper: run the GPU log-mel over `rows` frames from `f0` and return f16 bits `[rows, 128]`.
+    pub fn mel_chunk_f16_gpu(&self, pcm: &[f32], f0: usize, rows: usize) -> Result<Vec<u16>> {
+        self.launch_mel(pcm, f0, rows)?;
+        self.stream.synchronize()?;
+        let mut out = vec![0u16; rows * N_MELS];
+        self.keep[self.i_mel].read(0, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
     }
 
     fn launch_step_body(&self, l: usize, n_valid: usize, only_kind: Option<&str>) -> Result<()> {
@@ -684,11 +771,7 @@ impl Nemotron3DiarCuda {
         let (n_enc, chunk, right) = (info.n_enc, self.cfg.chunk_len, self.cfg.right_ctx);
         let last_is_pad = info.n_enc_valid < n_enc;
         let chunk_mel = chunk * SUBSAMPLE;
-        let n_chunks = n_enc.div_ceil(chunk);
         let mel_span = |c: usize| (c * chunk_mel, chunk_mel.min(n_enc * SUBSAMPLE - c * chunk_mel));
-        let mel = Arc::clone(&self.mel);
-        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
-        let mut next_mel: Option<(Vec<u16>, f64)> = None;
         let mut embedded = 0;
         let mut cache = SpeakerCache::new(&self.cfg);
         let mut probs: Vec<[f32; N_SPK]> = Vec::with_capacity(SUBSAMPLE * n_enc);
@@ -697,17 +780,10 @@ impl Nemotron3DiarCuda {
             let end = (start + chunk).min(n_enc);
             let ctx_end = (end + right).min(n_enc);
             while embedded < ctx_end.div_ceil(chunk) {
-                let (stage, mel_ms) = match next_mel.take() {
-                    Some(m) => m,
-                    None => {
-                        let (t, (f0, rows)) = (Instant::now(), mel_span(embedded));
-                        (mel_chunk_f16(&mel, pcm, f0, rows), ms(t))
-                    }
-                };
+                let (f0, rows) = mel_span(embedded);
+                let (mel_ms, embed_ms) = self.embed_chunk_gpu(pcm, f0, rows, embedded)?;
                 timing.mel_ms += mel_ms;
-                let t = Instant::now();
-                self.embed_chunk(&stage, embedded)?;
-                timing.embed_ms += ms(t);
+                timing.embed_ms += embed_ms;
                 embedded += 1;
             }
             self.n_enc = (embedded * chunk).min(n_enc);
@@ -718,23 +794,8 @@ impl Nemotron3DiarCuda {
             let l = sources.len();
             let n_valid = if last_is_pad && ctx_end == n_enc { l - 1 } else { l };
             let t = Instant::now();
-            let (out, pre) = std::thread::scope(|s| {
-                let pre = (embedded < n_chunks).then(|| {
-                    let (mel, (f0, rows)) = (&mel, mel_span(embedded));
-                    s.spawn(move || {
-                        let t = Instant::now();
-                        (mel_chunk_f16(mel, pcm, f0, rows), ms(t))
-                    })
-                });
-                let out = self.run_step(&sources, n_valid);
-                timing.steps_ms += ms(t);
-                (out, pre.map(|h| h.join()))
-            });
-            next_mel = match pre {
-                Some(Ok(m)) => Some(m),
-                Some(Err(_)) => bail!("log-mel thread panicked"),
-                None => None,
-            };
+            let out = self.run_step(&sources, n_valid);
+            timing.steps_ms += t.elapsed().as_secs_f64() * 1e3;
             let mut out = out?;
             for row in &mut out.probs80[n_valid..] {
                 *row = [0.0; N_SPK];

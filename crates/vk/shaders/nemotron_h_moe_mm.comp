@@ -470,6 +470,19 @@ void load_w32(uint eid, uint r_base, uint b32) {
                     sh_a[dst + q] = f16vec2(unpackHalf2x16(u));
                 }
             }
+        } else if (FMT == 23u) {
+            uint blk32 = total_row * n_blk32 + b32;
+            uint ex = pr8(blk32);
+            float d = uintBitsToFloat((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
+            uint sh = (j4 >> 1u) * 4u;
+            uint co = blk32 * 4u + (j4 & 1u) * 2u;
+            uint w0 = (cd.codes[co]      >> sh) & 0x0F0F0F0Fu;
+            uint w1 = (cd.codes[co + 1u] >> sh) & 0x0F0F0F0Fu;
+            uint dst = dst_row + j4 * 4u;
+            sh_a[dst + 0u] = f16vec2(vec2(e2m1_f(w0 & 15u),          e2m1_f((w0 >>  8u) & 15u)) * d);
+            sh_a[dst + 1u] = f16vec2(vec2(e2m1_f((w0 >> 16u) & 15u), e2m1_f((w0 >> 24u) & 15u)) * d);
+            sh_a[dst + 2u] = f16vec2(vec2(e2m1_f(w1 & 15u),          e2m1_f((w1 >>  8u) & 15u)) * d);
+            sh_a[dst + 3u] = f16vec2(vec2(e2m1_f((w1 >> 16u) & 15u), e2m1_f((w1 >> 24u) & 15u)) * d);
         } else {
             uint co = (total_row * n_blk32 + b32) * 32u + j4 * 8u;
             uint dst = dst_row + j4 * 4u;
@@ -571,6 +584,7 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[RM];
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
 
+    bool n_active = (n_off < cnt);
     for (uint b32 = 0u; b32 < n_blk32; ++b32) {
         if (FMT <= 2u && (b32 & 7u) == 0u) {
             load_b256_params(eid, r_base, b32 >> 3u);
@@ -580,15 +594,17 @@ void main() {
         load_w32(eid, r_base, b32);
         load_x32(start_idx, cnt, k0);
         barrier();
-        [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
-            uint ko = ks * 8u;
-            [[unroll]] for (uint r = 0u; r < RM; ++r) {
-                coopMatLoad(ma[r], sh_a, (m_off + r * 16u) * STRIDE2 + ko, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
-            }
-            [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
-                coopMatLoad(mb, sh_b, (n_off + c2 * 16u) * STRIDE2 + ko, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+        if (n_active) {
+            [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+                uint ko = ks * 8u;
                 [[unroll]] for (uint r = 0u; r < RM; ++r) {
-                    acc[c2 * RM + r] = coopMatMulAdd(ma[r], mb, acc[c2 * RM + r]);
+                    coopMatLoad(ma[r], sh_a, (m_off + r * 16u) * STRIDE2 + ko, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+                    coopMatLoad(mb, sh_b, (n_off + c2 * 16u) * STRIDE2 + ko, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                        acc[c2 * RM + r] = coopMatMulAdd(ma[r], mb, acc[c2 * RM + r]);
+                    }
                 }
             }
         }

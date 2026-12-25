@@ -691,7 +691,7 @@ fn main() -> Result<()> {
         }
 
         if do_parity || !do_profile && ppl_file.is_none() {
-            let ids = tok.encode("The capital of France is")?;
+            let ids = tok.encode(&flag_str("--text").unwrap_or_else(|| "The capital of France is".to_string()))?;
             q4.reset_state(&gpu)?;
             let mut plain_toks = Vec::new();
             let t_pl = Instant::now();

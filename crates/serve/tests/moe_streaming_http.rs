@@ -262,7 +262,7 @@ fn live_http_moe_streaming_headers_and_sigterm_profile_persistence() -> anyhow::
         drop(probe);
         let srv_eng = shared.clone();
         let srv_handle = tokio::spawn(async move {
-            serve::http::serve_with_opts(srv_eng, addr, None).await
+            serve::http::serve_with_opts(srv_eng, addr, None, 0.0).await
         });
 
         for _ in 0..50 {

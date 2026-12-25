@@ -11,6 +11,7 @@ use tokenizer::Tokenizer;
 pub mod decisions;
 pub mod http;
 pub mod inkling_chat;
+mod logprobs;
 pub mod mistral_chat;
 pub mod qwen4_chat;
 pub mod qwen35_chat;
@@ -47,7 +48,7 @@ pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
     Qwen4HfTp2(Box<cuda::engine::Tp2Qwen4Hf>),
-    NemoChonk(Box<cuda::NemoChonkCuda>),
+    NemoChonk(Box<cuda::NemoChonkEngine>),
     Glimmer(Box<cuda::GlimmerCuda>),
     NemotronH {
         runner: Box<cuda::NemotronHRunner>,
@@ -120,12 +121,7 @@ impl CudaGraph {
                 if r.kv_fp8() { "fp8" } else { "bf16" },
                 r.experts_precision().label()
             ),
-            Self::NemoChonk(r) => format!(
-                "cuda nemochonk ({}) {}, kv={}",
-                r.device_name(),
-                if r.has_draft() { "mtp-d3" } else { "plain" },
-                if r.kv_fp8() { "fp8_ds_mla" } else { "bf16" }
-            ),
+            Self::NemoChonk(r) => r.backend_summary(),
             Self::Glimmer(r) => r.backend_summary(),
             Self::NemotronH { runner, .. } => runner.backend_summary(),
             Self::NemotronDecision(r) => r.backend_summary(),
@@ -202,7 +198,7 @@ impl CudaGraph {
             Self::Engine(r) => r.trained_ctx_len(),
             Self::Qwen4Hf(r) => r.cfg.max_position_embeddings,
             Self::Qwen4HfTp2(r) => r.trained_ctx_len(),
-            Self::NemoChonk(r) => r.cfg.max_position_embeddings,
+            Self::NemoChonk(r) => r.cfg().max_position_embeddings,
             Self::Glimmer(r) => r.cfg.max_ctx as usize,
             Self::NemotronH { runner, .. } => runner.trained_ctx_len(),
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
@@ -1003,9 +999,13 @@ fn resolve_cuda_vision_slot(
             }
         }
     } else {
-        // Lazy CUDA vision residency: validate GGUF header & `proj_dim` now (<1 ms, 0 MiB VRAM),
+        // Lazy CUDA vision residency: validate GGUF header, tensor contract & `proj_dim` now (<1 ms, 0 MiB VRAM),
         // materialize `VisionEncoderCuda` on the first image request!
-        match gguf::Gguf::open(&mp).and_then(|vg| model::vision::VisionConfig::from_gguf(&vg)) {
+        match gguf::Gguf::open(&mp).and_then(|vg| {
+            let vcfg = model::vision::VisionConfig::from_gguf(&vg)?;
+            vcfg.validate_contract(&vg)?;
+            Ok(vcfg)
+        }) {
             Ok(vcfg) if vcfg.proj_dim == expected_proj_dim => {
                 eprintln!(
                     "lunatic-local: registered lazy CUDA vision encoder {} ({:?}, {}L, proj_dim={}, 0 MiB VRAM until first image)",
@@ -1281,19 +1281,30 @@ impl Engine {
                     opts.fp8_prefill_attn_auto = false;
                 }
                 if cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
-                    anyhow::ensure!(tp_size <= 1, "NemoChonk CUDA currently runs single-GPU (TP=1), got --tp {tp_size}");
+                    anyhow::ensure!(matches!(tp_size, 1 | 2 | 4), "NemoChonk CUDA supports TP=1, TP=2 or TP=4, got --tp {tp_size}");
                     let extra_stops = tok.extra_stops().to_vec();
                     let model_name = model
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("NemoChonk-Nano-95B-A7B-Preview")
                         .to_string();
-                    let eff_chunk = chunk.unwrap_or(2048);
-                    let runner = cuda::NemoChonkCuda::open_with_device(
+                    let eff_chunk = chunk.unwrap_or(if tp_size > 1 {
+                        if ctx_usize <= 65_536 {
+                            4096
+                        } else if ctx_usize <= 131_072 {
+                            2048
+                        } else {
+                            1024
+                        }
+                    } else {
+                        2048
+                    });
+                    let runner = cuda::NemoChonkEngine::open(
                         model,
                         ctx_usize,
                         eff_chunk,
                         opts,
+                        tp_size,
                         devices_spec,
                     )?;
                     let max_model_len = runner.slot_ctx_cap() as u32;
@@ -1842,7 +1853,7 @@ impl Engine {
                     let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
-                        let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2) && pp_size == 1 {
+                        let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2 | 4) && pp_size == 1 {
                             cuda::dflash::discover_dflash_gguf(model, draft_path)
                         } else {
                             None
@@ -2047,7 +2058,6 @@ impl Engine {
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(1);
-            let kv_est = (ctx as u64).saturating_mul(slots_est).saturating_mul(16_384);
             let arch_peek = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             #[cfg(target_os = "linux")]
             let plan = plan_vulkan_moe(&g, &gpu, ctx, slots_est as usize, requested_draft.unwrap_or(usize::MAX), draft_path, mmproj_path, no_mmproj, true, None)?;
@@ -2057,7 +2067,28 @@ impl Engine {
             let planned_sc = plan.as_ref().map(|p| model::moe_stream::linux::open_planned_sidecar(&g, p)).transpose()?;
             #[cfg(not(target_os = "linux"))]
             let planned_sc: Option<sidecar::Sidecar> = None;
-            let want_moe_stream = planned_sc.is_none() && matches!(arch_peek, "qwen4exp" | "qwen35moe")
+            let kv_est = if arch_peek == "nemochonk" {
+                #[cfg(target_os = "macos")]
+                {
+                    let cfg_nc = model::nemochonk_config::NemoChonkConfig::from_gguf(&g)?;
+                    model::nemochonk::estimate_gguf_non_weight_reserve(
+                        &cfg_nc,
+                        ctx as usize,
+                        chunk.unwrap_or(512),
+                        !kv_bf16,
+                        true,
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    (ctx as u64).saturating_mul(slots_est).saturating_mul(5_940)
+                }
+            } else {
+                (ctx as u64).saturating_mul(slots_est).saturating_mul(16_384)
+            };
+            let want_moe_stream = planned_sc.is_none()
+                && (matches!(arch_peek, "qwen4exp" | "qwen35moe")
+                    || (cfg!(target_os = "macos") && arch_peek == "nemochonk"))
                 && model::moe_stream::should_stream_moe_gguf(
                     &g,
                     gpu.device_local_heap_bytes(),
@@ -2157,6 +2188,9 @@ impl Engine {
                 #[cfg(target_os = "linux")]
                 let auto_banks = auto_banks && plan.as_ref().is_none_or(|p| p.history);
                 if auto_banks { q4.enable_auto_history_banks(&gpu, 6)?; }
+                if let Err(e) = q4.restore_kv_snapshot(&gpu) {
+                    eprintln!("Qwen4: kv snapshot restore failed: {e:#}");
+                }
                 let final_nd = if q4.dflash2.is_some() {
                     q4.dflash2.as_ref().unwrap().cfg.block_size - 1
                 } else if n_draft == usize::MAX {
@@ -2217,6 +2251,47 @@ impl Engine {
                     }
                 }
                 (ModelGraph::NemotronH(Box::new(nh), use_mtp), stops)
+            } else if arch == "nemochonk" {
+                #[cfg(target_os = "macos")]
+                {
+                    anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "NemoChonk Metal is single-GPU text only");
+                    if let Ok(raw) = std::env::var("LUNATIC_SLOTS") {
+                        if let Ok(n) = raw.parse::<usize>() {
+                            anyhow::ensure!(n <= 1, "NemoChonk Metal supports only 1 slot (got LUNATIC_SLOTS={n})");
+                        }
+                    }
+                    let eff_chunk = chunk.unwrap_or(512);
+                    let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
+                    if bf16 {
+                        opts.fp8_weights = false;
+                    }
+                    if kv_bf16 {
+                        opts.kv_fp8 = false;
+                    }
+                    if n_draft == 0 {
+                        opts.load_mtp = false;
+                    }
+                    let engine_gpu = vk::Gpu::new()?;
+                    let mut engine = model::nemochonk::NemoChonkMetal::open_gguf_with_sidecar(
+                        engine_gpu,
+                        &g,
+                        &sc,
+                        draft_path,
+                        ctx as usize,
+                        eff_chunk,
+                        opts,
+                    )?;
+                    if n_draft == usize::MAX {
+                        engine.set_mtp_depth(None);
+                    } else if n_draft > 0 {
+                        engine.set_mtp_depth(Some(n_draft.min(3)));
+                    }
+                    (ModelGraph::NemoChonk(Box::new(engine)), Vec::new())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    bail!("NemoChonk GGUF is currently supported on Apple Silicon Metal");
+                }
             } else if arch == "flint" {
                 let cfg = model::flint::FlintConfig::from_gguf(&g)?;
                 let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -2389,6 +2464,9 @@ impl Engine {
                         }
                         let vg = gguf::Gguf::open(mp)?;
                         let vcfg = model::vision::VisionConfig::from_gguf(&vg)?;
+                        if vcfg.arch == model::vision::VisionArch::MuseGlimmer {
+                            bail!("MuseGlimmer vision is supported on CUDA");
+                        }
                         vcfg.validate_contract(&vg)?;
                         Ok(vcfg)
                     })();
@@ -2647,6 +2725,8 @@ impl Engine {
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen4(q4, _) => q4.moe_stream_stats(),
                 ModelGraph::Qwen35(q35, _) => q35.moe_stream_stats(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.moe_stream_stats(),
                 _ => None,
             },
             #[cfg(feature = "cuda")]
@@ -2665,6 +2745,23 @@ impl Engine {
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen4(q4, _) => q4.flush_moe_profile(),
                 ModelGraph::Qwen35(q35, _) => q35.flush_moe_profile(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.flush_moe_profile(),
+                _ => Ok(false),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { .. } => Ok(false),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => Ok(false),
+        }
+    }
+
+    /// `--kv-snapshot`: dump the active conversation's KV + recurrent anchors for the next start.
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, gpu, .. } => match graph {
+                ModelGraph::Qwen4(q4, _) => q4.save_kv_snapshot(gpu),
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]
@@ -3326,7 +3423,7 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
                 #[cfg(target_os = "macos")]
-                ModelGraph::NemoChonk(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
+                ModelGraph::NemoChonk(nc) => nc.last_prefix_report(prompt_tokens),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.last_prefix_report(prompt_tokens),
@@ -3358,7 +3455,7 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.reusable_prefix_len(ids),
                 #[cfg(target_os = "macos")]
-                ModelGraph::NemoChonk(_) => 0,
+                ModelGraph::NemoChonk(nc) => nc.reusable_prefix_len(ids),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.reusable_prefix_len(ids),
@@ -3407,6 +3504,21 @@ impl Engine {
         cached_out: Option<&std::sync::atomic::AtomicUsize>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(usize, usize)> {
+        self.chat_tokens_inner(ids, max_new, sample, prediction_tokens, shadow_views, cached_out, None, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chat_tokens_inner(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        cached_out: Option<&std::sync::atomic::AtomicUsize>,
+        scores: Option<(&logprobs::Capture, &[u32])>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(usize, usize)> {
         let max_new = max_new.min(self.max_model_len as usize);
         publish_cached_out(cached_out, self.reusable_prefix_len(ids));
         let _ = (prediction_tokens, shadow_views);
@@ -3415,6 +3527,23 @@ impl Engine {
             count += 1;
             sink(t)
         };
+        // Scored requests take one target step at a time. Speculation only
+        // exposes verified IDs and cannot supply every predicting distribution.
+        if let Some((capture, stops)) = scores {
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), gpu, .. } = &mut self.backend {
+                let cached = q4.restore_prefix_or_reset(gpu, ids, false)?;
+                publish_cached_out(cached_out, cached);
+                q4.generate_stream_observed(
+                    gpu, &ids[cached..], max_new, sample,
+                    Some(&mut |id, logits| capture.record(id, logits, stops)),
+                    &mut s,
+                )?;
+                return Ok((count, cached));
+            }
+            let _ = (capture, stops);
+            bail!("token scores require the native Qwen4 backend");
+        }
         let _ = (ids, max_new, sample, &mut s);
         #[allow(unreachable_code)]
         {
@@ -3515,7 +3644,7 @@ impl Engine {
                             cached = prefix;
                             publish_cached_out(cached_out, cached);
                             let suffix = &ids[prefix..];
-                            let _ = q4.generate_stream_spec(
+                            let st = q4.generate_stream_spec(
                                 gpu,
                                 sc.as_ref(),
                                 suffix,
@@ -3526,6 +3655,12 @@ impl Engine {
                                 eff_views,
                                 &mut s,
                             )?;
+                            if std::env::var("LUNATIC_LOG_SPEC").is_ok() {
+                                eprintln!(
+                                    "lunatic: spec drafted={} accepted={} rounds={} prefill={:.3}s draft={:.3}s verify={:.3}s inject={:.3}s prefix={}",
+                                    st.drafted, st.accepted, st.rounds, st.prefill_secs, st.draft_secs, st.verify_secs, st.inject_secs, cached
+                                );
+                            }
                         }
                         #[cfg(target_os = "macos")]
                         ModelGraph::Glimmer(gl) => {
@@ -3561,8 +3696,10 @@ impl Engine {
                                 )
                             });
                             let sref = nsc.as_ref().map(|(c, seed)| (c, *seed));
+                            publish_cached_out(cached_out, nc.reusable_prefix_len(ids));
                             let st = nc.chat_stream_with_prediction(ids, max_new, sref, prediction_tokens, &mut s)?;
                             cached = st.cached_tokens;
+                            publish_cached_out(cached_out, cached);
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
@@ -3956,6 +4093,8 @@ pub struct QueuedGenReq {
     pub max_new: usize,
     pub sample: Option<(SampleCfg, u64)>,
     pub stops: Vec<u32>,
+    /// Request-owned compact scores, retained across prefill and decode yields.
+    pub scores: Option<logprobs::Capture>,
     pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
     /// The caller (user-agent, or the `LUNATIC_AGENT_HEADER` header), for the `done` line.
     pub agent: String,
@@ -4927,13 +5066,14 @@ pub fn drain_generation_queue(
             } else {
                 None
             };
-            let res = eng.chat_tokens_with_opts_and_cached(
+            let res = eng.chat_tokens_inner(
                 &item.ids,
                 item.max_new,
                 sample_ref,
                 item.prediction_tokens.as_deref(),
                 &item.shadow_views,
                 first_seg_cached_out,
+                item.scores.as_ref().map(|scores| (scores, stops.as_slice())),
                 &mut |t| {
                     if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                         return false;
@@ -5481,12 +5621,30 @@ mod queue_order_tests {
             max_new: 8,
             sample: None,
             stops: Vec::new(),
+            scores: None,
             tx,
             agent: agent.into(),
             slice: None,
             park: None,
         };
         (r, rx)
+    }
+
+    #[test]
+    fn logprobs_follow_the_request_across_slices() {
+        let (mut turn, mut rx) = req("scored", 5);
+        let cap = crate::logprobs::Capture::new(1);
+        turn.scores = Some(cap.clone());
+        let mut q = std::collections::VecDeque::from([turn]);
+        for id in [65, 66] {
+            let item = q.pop_front().unwrap();
+            item.scores.as_ref().unwrap().record(id, &[0.; 265], &[]).unwrap();
+            item.tx.send(id).unwrap();
+            assert_eq!(rx.try_recv().unwrap(), id);
+            q.push_back(item);
+        }
+        let tok = crate::http::tests::test_tokenizer("qwen4");
+        assert_eq!(cap.render(&tok, &[65, 66], 0..2).unwrap()["content"][1]["token"], "B");
     }
 
     #[cfg(feature = "vulkan")]

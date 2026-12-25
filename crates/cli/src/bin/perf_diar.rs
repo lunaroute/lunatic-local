@@ -1,8 +1,8 @@
-//! Benchmark, profile and reference-parity check for Nemotron-3-Diarization on Apple Silicon Metal, Intel Arc Vulkan and NVIDIA CUDA.
+//! Benchmark, profile and reference-parity check for Nemotron-3-Diarization on Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA.
 
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 fn main() {
-    eprintln!("perf_diar needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA");
+    eprintln!("perf_diar needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA");
     std::process::exit(2);
 }
 

@@ -1,0 +1,58 @@
+# lunatic-local proxy configuration (machine-local).
+# Model and diarizer paths below are placeholders: replace them with checkpoints
+# on this machine. Relative paths (including child argument paths) resolve from
+# this file's directory, not the directory you run lunatic-local from.
+# Small machine: also move the `audio` group into `exclusive_pool: large`, so
+# requesting any audio member replaces the resident large LLM with the group.
+# `kv_cache_dir` + `kv_cache: true` let a model save its conversation KV cache
+# when the proxy switches it out and reload it when it switches back (Qwen4 GPU
+# engines today), so the next agent turn skips the cold re-prefill. Models
+# without `kv_cache` are switched off explicitly (`--kv-snapshot off`).
+# Children inherit the proxy environment; there is no YAML env field or variable
+# expansion. Put per-model flags in `args` and set variables such as
+# LUNATIC_CUDA_DEVICE in the parent shell before both --check and startup.
+host: 127.0.0.1
+port: 8080
+default_model: qwen4
+wait_timeout_s: 300
+kv_cache_dir: ./kv-cache
+
+models:
+  qwen4:
+    name: Qwen4 Coding Assistant
+    path: ./models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+    ctx: 65536
+    kv_cache: true
+    args: ["--no-draft"]
+  flint:
+    name: RecursiveSI Flint
+    path: ./models/flint-Q4_K_M.gguf
+    ctx: 32768
+  whisper:
+    path: ./models/whisper-large-v3
+    args: ["--quant", "q4_1"]
+  cohere:
+    path: ./models/cohere-transcribe-2.0-nano
+  hy-mt3:
+    path: ./models/Hy-MT3-1.8B-Q4_K_M.gguf
+    ctx: 8192
+  tts:
+    path: ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice
+    # On hosts without Apple Silicon Metal, add args: ["--cpu"].
+
+groups:
+  audio:
+    models: [whisper, cohere, hy-mt3, tts]
+    startup: eager
+    diarizer:
+      # Auto-attached on Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan (device 0) and NVIDIA Blackwell sm_120a.
+      path: ./models/Nemotron-3-Diarization
+      attach_to: [cohere]
+  coding:
+    models: [qwen4]
+    startup: lazy
+    exclusive_pool: large
+  reasoning:
+    models: [flint]
+    startup: lazy
+    exclusive_pool: large

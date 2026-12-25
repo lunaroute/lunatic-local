@@ -305,7 +305,7 @@ pub struct MelFrontend {
     mel_ranges: [(u16, u16); N_MELS],
     tw_re: Vec<f32>,
     tw_im: Vec<f32>,
-    bit_rev: [u16; N_FFT],
+    bit_rev_256: [u8; N_FFT / 2],
 }
 
 impl MelFrontend {
@@ -340,26 +340,271 @@ impl MelFrontend {
             mel_ranges[m] = if s < e { (s as u16, e as u16) } else { (0, 0) };
         }
 
-        // Precompute radix-2 bit-reversal and twiddle factors for N_FFT = 512
-        let mut bit_rev = [0u16; N_FFT];
-        let log2n = N_FFT.trailing_zeros();
-        for i in 0..N_FFT {
-            bit_rev[i] = (i as u32).reverse_bits().wrapping_shr(32 - log2n) as u16;
+        // Precompute radix-2 bit-reversal and twiddle factors for N_FFT/2 = 256 real-to-complex FFT
+        let mut bit_rev_256 = [0u8; N_FFT / 2];
+        let log2n2 = (N_FFT / 2).trailing_zeros();
+        for (i, slot) in bit_rev_256.iter_mut().enumerate() {
+            *slot = (i as u32).reverse_bits().wrapping_shr(32 - log2n2) as u8;
         }
         let mut tw_re = Vec::with_capacity(N_FFT);
         let mut tw_im = Vec::with_capacity(N_FFT);
         let mut len = 2usize;
         while len <= N_FFT {
             let half = len / 2;
-            let ang = -2.0 * PI / len as f32;
+            let ang = -2.0 * std::f64::consts::PI / len as f64;
             for k in 0..half {
-                let a = ang * k as f32;
-                tw_re.push(a.cos());
-                tw_im.push(a.sin());
+                let a = ang * k as f64;
+                tw_re.push(a.cos() as f32);
+                tw_im.push(a.sin() as f32);
             }
             len <<= 1;
         }
-        Self { window_padded, mel_fb, mel_ranges, tw_re, tw_im, bit_rev }
+        Self {
+            window_padded,
+            mel_fb,
+            mel_ranges,
+            tw_re,
+            tw_im,
+            bit_rev_256,
+        }
+    }
+
+    /// Hann window with the centred zero pad (`[N_FFT]`), as uploaded for the CUDA GPU log-mel kernel.
+    pub fn window_padded(&self) -> &[f32; N_FFT] {
+        &self.window_padded
+    }
+
+    /// Mel filterbank `[N_MELS * N_FREQ_BINS]` and per-mel nonzero `(start, end)` ranges.
+    pub fn mel_filterbank(&self) -> (&[f32], &[(u16, u16); N_MELS]) {
+        (&self.mel_fb, &self.mel_ranges)
+    }
+
+    /// Tables for the CUDA GPU log-mel kernel (`diar_mel_f16`): 256-point complex FFT twiddles
+    /// (`re`, `im`; 255 each for stages `len = 2..=256`), 256-entry bit reversal (`u16`), and the
+    /// `W_512^k` unpack twiddles for bins `0..=N_FFT/2` (`re`, `im`; 257 each).
+    pub fn rfft_tables(&self) -> (Vec<f32>, Vec<f32>, Vec<u16>, Vec<f32>, Vec<f32>) {
+        let tw_re = self.tw_re[..255].to_vec();
+        let tw_im = self.tw_im[..255].to_vec();
+        let bitrev: Vec<u16> = self.bit_rev_256.iter().map(|&b| b as u16).collect();
+        let mut up_re = vec![0.0f32; N_FREQ_BINS];
+        let mut up_im = vec![0.0f32; N_FREQ_BINS];
+        // Stage-512 twiddles live at `tw_re[255 + k]` for k = 0..=255 (`exp(-2*pi*i*k/512)`).
+        up_re[..N_FFT / 2].copy_from_slice(&self.tw_re[255..255 + N_FFT / 2]);
+        up_im[..N_FFT / 2].copy_from_slice(&self.tw_im[255..255 + N_FFT / 2]);
+        up_re[N_FFT / 2] = -1.0;
+        up_im[N_FFT / 2] = 0.0;
+        (tw_re, tw_im, bitrev, up_re, up_im)
+    }
+
+    #[cfg(test)]
+    fn mel_frame_f64_oracle(&self, frame: &[f32], out_row: &mut [f32]) {
+        let mut power = [0.0f64; N_FREQ_BINS];
+        for (k, pk) in power.iter_mut().enumerate() {
+            let ang = -2.0 * std::f64::consts::PI * k as f64 / N_FFT as f64;
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for n in 0..N_FFT {
+                let x = frame[n] as f64 * self.window_padded[n] as f64;
+                let a = ang * n as f64;
+                re += x * a.cos();
+                im += x * a.sin();
+            }
+            *pk = re * re + im * im;
+        }
+        for m in 0..N_MELS {
+            let (sb, eb) = self.mel_ranges[m];
+            let fb_row = &self.mel_fb[m * N_FREQ_BINS..(m + 1) * N_FREQ_BINS];
+            let mut acc = 0.0f64;
+            for b in sb as usize..eb as usize {
+                acc += fb_row[b] as f64 * power[b];
+            }
+            out_row[m] = ((acc + LOG_ZERO_GUARD as f64).ln()) as f32;
+        }
+    }
+
+    #[inline]
+    fn mel_frame_real_256_scalar(&self, frame: &[f32], out_row: &mut [f32]) {
+        const N2: usize = N_FFT / 2;
+        let mut re = [0.0f32; N2];
+        let mut im = [0.0f32; N2];
+        for i in 0..N2 {
+            let j2 = (self.bit_rev_256[i] as usize) * 2;
+            re[i] = frame[j2] * self.window_padded[j2];
+            im[i] = frame[j2 + 1] * self.window_padded[j2 + 1];
+        }
+        let mut tw_off = 0usize;
+        let mut len = 2usize;
+        while len <= N2 {
+            let half = len / 2;
+            let mut i = 0usize;
+            while i < N2 {
+                for k in 0..half {
+                    let wr = self.tw_re[tw_off + k];
+                    let wi = self.tw_im[tw_off + k];
+                    let u_re = re[i + k];
+                    let u_im = im[i + k];
+                    let b_re = re[i + k + half];
+                    let b_im = im[i + k + half];
+                    let v_re = b_re * wr - b_im * wi;
+                    let v_im = b_re * wi + b_im * wr;
+                    re[i + k] = u_re + v_re;
+                    im[i + k] = u_im + v_im;
+                    re[i + k + half] = u_re - v_re;
+                    im[i + k + half] = u_im - v_im;
+                }
+                i += len;
+            }
+            tw_off += half;
+            len <<= 1;
+        }
+        let mut power = [0.0f32; N_FREQ_BINS];
+        let dc = re[0] + im[0];
+        let nyq = re[0] - im[0];
+        power[0] = dc * dc;
+        power[N2] = nyq * nyq;
+        for k in 1..N2 {
+            let nk = N2 - k;
+            let er = 0.5 * (re[k] + re[nk]);
+            let ei = 0.5 * (im[k] - im[nk]);
+            let or_ = 0.5 * (im[k] + im[nk]);
+            let oi = 0.5 * (re[nk] - re[k]);
+            let wr = self.tw_re[255 + k];
+            let wi = self.tw_im[255 + k];
+            let xr = er + (or_ * wr - oi * wi);
+            let xi = ei + (or_ * wi + oi * wr);
+            power[k] = xr * xr + xi * xi;
+        }
+        for m in 0..N_MELS {
+            let (sb, eb) = self.mel_ranges[m];
+            let fb_row = &self.mel_fb[m * N_FREQ_BINS..(m + 1) * N_FREQ_BINS];
+            let mut acc = 0.0f32;
+            for b in sb as usize..eb as usize {
+                acc += fb_row[b] * power[b];
+            }
+            out_row[m] = (acc + LOG_ZERO_GUARD).ln();
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn mel_frame_real_256_avx2(&self, frame: &[f32], out_row: &mut [f32]) {
+        use std::arch::x86_64::*;
+        const N2: usize = N_FFT / 2;
+        let mut re = [0.0f32; N2];
+        let mut im = [0.0f32; N2];
+        for i in 0..N2 {
+            let j2 = (self.bit_rev_256[i] as usize) * 2;
+            re[i] = frame[j2] * self.window_padded[j2];
+            im[i] = frame[j2 + 1] * self.window_padded[j2 + 1];
+        }
+        let mut tw_off = 0usize;
+        let mut len = 2usize;
+        while len <= 8 {
+            let half = len / 2;
+            let mut i = 0usize;
+            while i < N2 {
+                for k in 0..half {
+                    let wr = self.tw_re[tw_off + k];
+                    let wi = self.tw_im[tw_off + k];
+                    let u_re = re[i + k];
+                    let u_im = im[i + k];
+                    let b_re = re[i + k + half];
+                    let b_im = im[i + k + half];
+                    let v_re = b_re.mul_add(wr, -(b_im * wi));
+                    let v_im = b_re.mul_add(wi, b_im * wr);
+                    re[i + k] = u_re + v_re;
+                    im[i + k] = u_im + v_im;
+                    re[i + k + half] = u_re - v_re;
+                    im[i + k + half] = u_im - v_im;
+                }
+                i += len;
+            }
+            tw_off += half;
+            len <<= 1;
+        }
+        unsafe {
+            let tw_re_p = self.tw_re.as_ptr();
+            let tw_im_p = self.tw_im.as_ptr();
+            let re_p = re.as_mut_ptr();
+            let im_p = im.as_mut_ptr();
+            while len <= N2 {
+                let half = len / 2;
+                let mut i = 0usize;
+                while i < N2 {
+                    let mut k = 0usize;
+                    while k < half {
+                        let wr = _mm256_loadu_ps(tw_re_p.add(tw_off + k));
+                        let wi = _mm256_loadu_ps(tw_im_p.add(tw_off + k));
+                        let ur = _mm256_loadu_ps(re_p.add(i + k));
+                        let ui = _mm256_loadu_ps(im_p.add(i + k));
+                        let br = _mm256_loadu_ps(re_p.add(i + k + half));
+                        let bi = _mm256_loadu_ps(im_p.add(i + k + half));
+                        let vr = _mm256_fmsub_ps(br, wr, _mm256_mul_ps(bi, wi));
+                        let vi = _mm256_fmadd_ps(br, wi, _mm256_mul_ps(bi, wr));
+                        _mm256_storeu_ps(re_p.add(i + k), _mm256_add_ps(ur, vr));
+                        _mm256_storeu_ps(im_p.add(i + k), _mm256_add_ps(ui, vi));
+                        _mm256_storeu_ps(re_p.add(i + k + half), _mm256_sub_ps(ur, vr));
+                        _mm256_storeu_ps(im_p.add(i + k + half), _mm256_sub_ps(ui, vi));
+                        k += 8;
+                    }
+                    i += len;
+                }
+                tw_off += half;
+                len <<= 1;
+            }
+        }
+        let mut power = [0.0f32; N_FREQ_BINS];
+        let dc = re[0] + im[0];
+        let nyq = re[0] - im[0];
+        power[0] = dc * dc;
+        power[N2] = nyq * nyq;
+        for k in 1..N2 {
+            let nk = N2 - k;
+            let er = 0.5 * (re[k] + re[nk]);
+            let ei = 0.5 * (im[k] - im[nk]);
+            let or_ = 0.5 * (im[k] + im[nk]);
+            let oi = 0.5 * (re[nk] - re[k]);
+            let wr = self.tw_re[255 + k];
+            let wi = self.tw_im[255 + k];
+            let xr = er + or_.mul_add(wr, -(oi * wi));
+            let xi = ei + or_.mul_add(wi, oi * wr);
+            power[k] = xr.mul_add(xr, xi * xi);
+        }
+        unsafe {
+            let pow_p = power.as_ptr();
+            for m in 0..N_MELS {
+                let (sb, eb) = (self.mel_ranges[m].0 as usize, self.mel_ranges[m].1 as usize);
+                let fb_p = self.mel_fb.as_ptr().add(m * N_FREQ_BINS);
+                let mut b = sb;
+                let mut vacc = _mm256_setzero_ps();
+                while b + 8 <= eb {
+                    let vf = _mm256_loadu_ps(fb_p.add(b));
+                    let vp = _mm256_loadu_ps(pow_p.add(b));
+                    vacc = _mm256_fmadd_ps(vf, vp, vacc);
+                    b += 8;
+                }
+                let hi = _mm256_extractf128_ps(vacc, 1);
+                let lo = _mm256_castps256_ps128(vacc);
+                let s4 = _mm_add_ps(lo, hi);
+                let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+                let mut acc = _mm_cvtss_f32(s1);
+                while b < eb {
+                    acc = (*fb_p.add(b)).mul_add(*pow_p.add(b), acc);
+                    b += 1;
+                }
+                out_row[m] = (acc + LOG_ZERO_GUARD).ln();
+            }
+        }
+    }
+
+    #[inline]
+    fn mel_frame_fast(&self, frame: &[f32], out_row: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            unsafe { self.mel_frame_real_256_avx2(frame, out_row) };
+            return;
+        }
+        self.mel_frame_real_256_scalar(frame, out_row);
     }
 
     /// Compute raw (unnormalized) log-mel spectrogram `[n_frames, 128]` (used by streaming models like Nemotron 3.5 ASR).
@@ -400,64 +645,34 @@ impl MelFrontend {
         } else {
             1
         };
+        if n_threads <= 1 {
+            for lf in 0..n_frames {
+                let start = lf * HOP_LENGTH;
+                self.mel_frame_fast(
+                    &padded[start..start + N_FFT],
+                    &mut mel[lf * N_MELS..(lf + 1) * N_MELS],
+                );
+            }
+            return;
+        }
         let chunk = n_frames.div_ceil(n_threads);
         std::thread::scope(|s| {
             let mut rest = mel;
             for tid in 0..n_threads {
                 let f0 = tid * chunk;
-                if f0 >= n_frames { break; }
+                if f0 >= n_frames {
+                    break;
+                }
                 let cnt = chunk.min(n_frames - f0);
                 let (dst, tail) = rest.split_at_mut(cnt * N_MELS);
                 rest = tail;
-                let padded_ref = padded;
                 s.spawn(move || {
-                    let mut re = [0.0f32; N_FFT];
-                    let mut im = [0.0f32; N_FFT];
-                    let mut power = [0.0f32; N_FREQ_BINS];
                     for lf in 0..cnt {
                         let start = (f0 + lf) * HOP_LENGTH;
-                        let frame = &padded_ref[start..start + N_FFT];
-                        for i in 0..N_FFT {
-                            let j = self.bit_rev[i] as usize;
-                            re[i] = frame[j] * self.window_padded[j];
-                            im[i] = 0.0;
-                        }
-                        let mut tw_off = 0usize;
-                        let mut len = 2usize;
-                        while len <= N_FFT {
-                            let half = len / 2;
-                            let mut i = 0usize;
-                            while i < N_FFT {
-                                for k in 0..half {
-                                    let wr = self.tw_re[tw_off + k];
-                                    let wi = self.tw_im[tw_off + k];
-                                    let u_re = re[i + k];
-                                    let u_im = im[i + k];
-                                    let v_re = re[i + k + half] * wr - im[i + k + half] * wi;
-                                    let v_im = re[i + k + half] * wi + im[i + k + half] * wr;
-                                    re[i + k] = u_re + v_re;
-                                    im[i + k] = u_im + v_im;
-                                    re[i + k + half] = u_re - v_re;
-                                    im[i + k + half] = u_im - v_im;
-                                }
-                                i += len;
-                            }
-                            tw_off += half;
-                            len <<= 1;
-                        }
-                        for b in 0..N_FREQ_BINS {
-                            power[b] = re[b] * re[b] + im[b] * im[b];
-                        }
-                        let out_row = &mut dst[lf * N_MELS..(lf + 1) * N_MELS];
-                        for m in 0..N_MELS {
-                            let (sb, eb) = self.mel_ranges[m];
-                            let fb_row = &self.mel_fb[m * N_FREQ_BINS..(m + 1) * N_FREQ_BINS];
-                            let mut acc = 0.0f32;
-                            for b in sb as usize..eb as usize {
-                                acc += fb_row[b] * power[b];
-                            }
-                            out_row[m] = (acc + LOG_ZERO_GUARD).ln();
-                        }
+                        self.mel_frame_fast(
+                            &padded[start..start + N_FFT],
+                            &mut dst[lf * N_MELS..(lf + 1) * N_MELS],
+                        );
                     }
                 });
             }
@@ -624,6 +839,50 @@ mod tests {
         let chunks = split_audio_chunks(&long);
         assert!(chunks.len() >= 2);
         assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), long.len());
+    }
+
+    #[test]
+    fn real_fft_256_matches_scalar_512_oracle() {
+        let fe = MelFrontend::new(None, None);
+        let mut cases: Vec<[f32; N_FFT]> = Vec::new();
+        // Impulses at even & odd windowed positions, DC, Nyquist, and multi-harmonic waveform.
+        for pos in [56usize, 57, 200, 201, 455] {
+            let mut f = [0.0f32; N_FFT];
+            f[pos] = 1.0;
+            cases.push(f);
+        }
+        cases.push([0.5f32; N_FFT]);
+        let mut nyq = [0.0f32; N_FFT];
+        for (i, v) in nyq.iter_mut().enumerate() {
+            *v = if i % 2 == 0 { 0.4 } else { -0.4 };
+        }
+        cases.push(nyq);
+        let mut speech = [0.0f32; N_FFT];
+        for (i, v) in speech.iter_mut().enumerate() {
+            let t = i as f32;
+            *v = 0.35 * (t * 0.071).sin() + 0.22 * (t * 0.313).cos() + 0.11 * (t * 1.17).sin();
+        }
+        cases.push(speech);
+
+        let mut want = [0.0f32; N_MELS];
+        let mut got = [0.0f32; N_MELS];
+        let mut got_scalar = [0.0f32; N_MELS];
+        for (ci, frame) in cases.iter().enumerate() {
+            fe.mel_frame_f64_oracle(frame, &mut want);
+            fe.mel_frame_fast(frame, &mut got);
+            fe.mel_frame_real_256_scalar(frame, &mut got_scalar);
+            for m in 0..N_MELS {
+                for (tag, val) in [("fast", got[m]), ("scalar256", got_scalar[m])] {
+                    let d = (val - want[m]).abs();
+                    let tol = if want[m] > -8.0 { 2e-5 } else if want[m] > -12.0 { 1e-4 } else { 1e-3 };
+                    assert!(
+                        d <= tol,
+                        "case {ci} bin {m} ({tag}): got {val} vs want {} (diff {d:e} > {tol:e})",
+                        want[m]
+                    );
+                }
+            }
+        }
     }
 
     #[test]

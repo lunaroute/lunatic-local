@@ -329,6 +329,92 @@ fn inkling2_config_parses_looped_gguf_and_dflash_dspark_metadata_cleanly() -> Re
 }
 
 #[test]
+fn qsc_gemv_2r_m1_to_m4_parity_for_compact_iq_formats() -> Result<()> {
+    // Exercises the `qsc_gemv_*_2r_m{1,2,3,4}_pf` fast paths (`cols >= 1024`, `rows >= 512`,
+    // `cols % 256 == 0`) used by dense GDN/Qwen3.x decoders and MTP `M = 2..4` verification.
+    if !has_cuda_gpu() {
+        eprintln!("skipping qsc compact-IQ 2r parity test: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let formats = [
+        Canonical::Iq3S,
+        Canonical::Iq3Xxs,
+        Canonical::Iq2S,
+        Canonical::Iq2Xs,
+        Canonical::Iq2Xxs,
+        Canonical::Q2K,
+        Canonical::Iq4Xs,
+        Canonical::Q4K,
+        Canonical::Q6K,
+    ];
+    let (rows, k) = (512usize, 1024usize);
+    let tmp = tempfile::tempdir()?;
+    let mut specs = Vec::new();
+    for (idx, &c) in formats.iter().enumerate() {
+        let n_blks = rows * k / (c.block_elems() as usize);
+        specs.push((format!("w_{idx}.weight"), c, finite_quant_blocks(c, n_blks, 700 + idx as u64)));
+    }
+    let dims = [k as u64, rows as u64];
+    let tensor_refs: Vec<(&str, &[u64], u32, Vec<u8>)> = specs
+        .iter()
+        .map(|(n, c, b)| (n.as_str(), &dims[..], ggml_type_id(*c), b.clone()))
+        .collect();
+    let gguf_path = tmp.path().join("compact.gguf");
+    let qsc_path = tmp.path().join("compact.qsc");
+    make_gguf(&gguf_path, &tensor_refs);
+    let g = gguf::Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&qsc_path)?;
+
+    for m in [1usize, 2, 3, 4] {
+        let mut x_bf16 = Vec::with_capacity(m * k * 2);
+        let mut x_f32_rows = Vec::with_capacity(m);
+        for r in 0..m {
+            let mut row = Vec::with_capacity(k);
+            for c_i in 0..k {
+                let bf = bf16::from_f32((((r * 53 + c_i) as f32) * 0.07).sin() * 1.1);
+                x_bf16.extend_from_slice(&bf.to_bits().to_le_bytes());
+                row.push(bf.to_f32());
+            }
+            x_f32_rows.push(row);
+        }
+        let d_x = DeviceBuffer::alloc(&ctx, x_bf16.len())?;
+        d_x.write(0, &x_bf16)?;
+        let d_xq = DeviceBuffer::alloc(&ctx, m * k)?;
+        let d_xds = DeviceBuffer::alloc(&ctx, m * (k / 16) * 8)?;
+        let d_out = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+
+        for (idx, &canon) in formats.iter().enumerate() {
+            let name = format!("w_{idx}.weight");
+            let e = sc.tensor(&name).unwrap();
+            let ql = QscLinear::upload_full(&ctx, &sc, &name, None, false)?;
+            ql.launch(&kernels, &stream, d_x.ptr(), (d_xq.ptr(), d_xds.ptr()), d_out.ptr(), m, 1, 0.0, 0)?;
+            stream.synchronize()?;
+            let mut raw = vec![0u8; m * rows * 4];
+            d_out.read(0, &mut raw)?;
+            let got: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            for mr in 0..m {
+                let want = gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, k as u64, &x_f32_rows[mr]);
+                let row_max = want.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
+                let tol = row_max * 3e-3 + 2e-2;
+                for c_i in 0..rows {
+                    let g_v = got[mr * rows + c_i];
+                    let diff = (g_v - want[c_i]).abs();
+                    assert!(diff < tol, "fmt {canon:?} m={m} row={mr} col={c_i}: got {g_v}, want {} (diff {diff}, tol {tol})", want[c_i]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn qsc_scalar_gemv_waits_for_normalized_activations() -> Result<()> {
     use cuda::params::{FlintElemArgs, QscLinearArgs};
     use cuda::runtime::Graph;

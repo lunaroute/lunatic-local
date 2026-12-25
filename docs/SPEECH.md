@@ -2,11 +2,11 @@
 
 [Back to lunatic-local](../README.md) · [Audio API reference](../AGENTS.md) · [Benchmarks](BENCHMARKS.md)
 
-Use the CLI for one recording, `serve` for an HTTP API, or the [embedded libraries](#embed-speech-in-an-application) to process audio in your own app. Each server loads one checkpoint. The examples use different ports so you can run both at once.
+Use the CLI for one recording, `serve` for an HTTP API, or the [embedded libraries](#embed-speech-in-an-application) to process audio in your own app. Each direct `serve` loads one checkpoint; the examples use different ports so you can run both at once. To share one address across ASR, TTS and other models, use [proxy mode](#serve-asr-and-tts-from-one-address).
 
 ## Speech to text
 
-For Cohere Transcribe 2.0, Nemotron 3.5 ASR Streaming, and Whisper Large v3 or Turbo, download the full checkpoint directory with its config, tokenizer, and safetensors. Keep Nemotron's `processor_config.json`. The separate [Nemotron 3.5 Transcribe 30B CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md) uses a pair of GGUF files instead.
+For Cohere Transcribe 2.0, Nemotron 3.5 ASR Streaming, and Whisper Large v3 or Turbo, download the full checkpoint directory with its config, tokenizer, and safetensors. Keep Nemotron's `processor_config.json`. The separate Nemotron 3.5 Transcribe 30B recipes ([AMD RDNA 3.5 Vulkan](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) · [NVIDIA RTX 3090 CUDA](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md)) use a pair of GGUF files instead.
 
 ```bash
 ./lunatic-local probe --type asr
@@ -21,11 +21,23 @@ curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions \
   -F file=@audio.wav -F response_format=verbose_json
 ```
 
-For translation into English through `/v1/audio/translations`, use the full Whisper Large v3 checkpoint, not Turbo. See the [Whisper recipes](../recipes/whisper-v3/).
+For translation into English through `/v1/audio/translations`, use the full Whisper Large v3 checkpoint (not Turbo) or Nemotron 3.5 Transcribe 30B-A4B. See the [Whisper recipes](../recipes/whisper-v3/).
+
+### Nemotron 3.5 Transcribe 30B-A4B
+
+`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` is a 63-layer Parallel Expert Encoder plus a 52-layer hybrid `nemotron_h_moe` LLM. It uses NVIDIA's official GGUF pair (`...-Encoder-F16.gguf` and `...-IQ4_NL.gguf`, about 20 GB) instead of a Hugging Face safetensors directory. It runs on Linux AMD RDNA 3/3.5 Vulkan (~20.9 GiB GPU-resident with MTP) and NVIDIA CUDA, transcribes 40 languages, and translates speech to English through `/v1/audio/translations`. Inline MTP speculative decoding is enabled by default on Vulkan (`NEMOTRON_MTP=0` disables it; see the recipe for tuning). See the [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) and [NVIDIA RTX 3090 CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md):
+
+```bash
+./lunatic-local transcribe /path/to/nemotron-3.5-transcribe-30b-a4b audio.wav --lang en
+./lunatic-local transcribe /path/to/nemotron-3.5-transcribe-30b-a4b german.wav --lang en --task translate
+./lunatic-local serve /path/to/nemotron-3.5-transcribe-30b-a4b --port 18080
+```
+
+On Radeon 890M this transcribes a 10 s English FLEURS clip in 1.1 s (9.0× real time) and 25.7 s in 2.0 s (12.8×); the 28-clip FLEURS sweep runs at 9.6× pooled. GPU transcription currently supports AMD RDNA 3/3.5 Wave32 WMMA (Linux Vulkan) and CUDA; Intel Arc and Apple Metal refuse this model.
 
 ### Speaker diarisation
 
-**Nemotron-3-Diarization** ([Apple Silicon Metal recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md) · [Intel Arc Vulkan recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md) · [NVIDIA Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)) labels who spoke when, up to 8 speakers, over whole recordings. It runs on Apple Silicon Metal, Intel Arc XMX Vulkan (device 0) and NVIDIA Blackwell CUDA (`RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti`) and does not transcribe. Use it on its own (pass `--device <N>` on multi-GPU CUDA hosts), or load it beside Cohere Transcribe 2.0 or Nemotron 3.5 ASR to give each word a speaker:
+**Nemotron-3-Diarization** ([Apple Silicon Metal recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md) · [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-rdna35.md) · [Intel Arc Vulkan recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md) · [NVIDIA Ampere CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-rtx3090.md) · [NVIDIA Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)) labels who spoke when, up to 8 speakers, over whole recordings. It runs on Apple Silicon Metal, AMD RDNA 3/3.5 WMMA Vulkan and Intel Arc XMX Vulkan (device 0), and NVIDIA CUDA (`RTX 3090` Ampere; `RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti` Blackwell) and does not transcribe. Use it on its own (pass `--device <N>` on multi-GPU CUDA hosts), or load it beside Cohere Transcribe 2.0 or Nemotron 3.5 ASR to give each word a speaker:
 
 ```bash
 ./lunatic-local diarize /path/to/nemotron-3-diarization meeting.wav --format rttm
@@ -55,7 +67,7 @@ The runtime selects AVX-512 (including 512-bit AVX-512 VNNI), AVX2 (+ AVX-VNNI /
 
 Use a standard Qwen3-TTS-12Hz 0.6B or 1.7B checkpoint directory (BF16, F16, or F32 safetensors). **CustomVoice** uses preset speakers; the 1.7B version also accepts style instructions. **Base** uses a reference WAV. Use a voice you have permission to reproduce.
 
-These examples use Apple Silicon Metal. Add `--cpu` to `speak` or `serve` to use the FP32 reference implementation instead. GPU synthesis is not available on CUDA or Vulkan.
+GPU synthesis runs natively on **Apple Silicon Metal** (macOS), **AMD RDNA 3/3.5 Wave32 Vulkan** (Linux, e.g. Radeon 890M / Strix Halo / RDNA dGPUs) and **NVIDIA CUDA** (Linux — `sm_86` RTX 3090, `sm_120a` Blackwell, `sm_121a` DGX Spark/N1X; see the [RTX 3090 recipe](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-rtx3090.md)). Add `--cpu` to `speak` or `serve` to use the pure-Rust FP32 reference implementation instead.
 
 ```bash
 ./lunatic-local probe --type tts
@@ -77,6 +89,50 @@ curl -fsS http://127.0.0.1:18081/v1/audio/speech \
 
 For streaming, request `"stream": true` with `"response_format": "pcm"` instead of WAV. See the [speech API examples](../AGENTS.md#36-openai-text-to-speech-post-v1audiospeech) for streaming and reference audio. For a persistent CLI worker, use `--stdin-jsonl`.
 
+## Serve ASR and TTS from one address
+
+Use [`lunatic-local proxy`](../AGENTS.md#6-proxy-mode-lunatic-local-proxy) to put transcription, translation, speech and text models behind one base URL. Create `models.yaml` in the directory above `./models/`; relative paths resolve from the YAML file's directory:
+
+```yaml
+host: 127.0.0.1
+port: 8080
+models:
+  cohere:
+    path: ./models/cohere-transcribe-2.0-nano
+  tts:
+    path: ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice
+    args: ["--cpu"]   # omit on Apple Silicon Metal
+groups:
+  audio:
+    models: [cohere, tts]
+    diarizer:         # optional; omit without a Nemotron-3-Diarization checkpoint
+      path: ./models/Nemotron-3-Diarization
+      attach_to: [cohere]
+```
+
+```bash
+./lunatic-local proxy models.yaml --check   # validates paths, flags and diarizer eligibility
+./lunatic-local proxy models.yaml
+```
+
+`GET /v1/models` reports every configured ID without starting a model. While cold, entries have `status.value: "unloaded"`, and each ASR entry shows `capabilities.audio_diarization` (`{"supported":true}` or `{"supported":false,"reason":"..."}`). The first audio request starts the whole `audio` group, so all its members must fit in memory together. Select the model explicitly:
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/models
+
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@audio.wav -F model=cohere -F response_format=verbose_json
+
+curl -fsS http://127.0.0.1:8080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"tts","input":"Hello from lunatic-local.","voice":"ryan","language":"english","response_format":"wav"}' \
+  --output welcome-http.wav
+```
+
+For speaker labels, first check `GET /v1/models`: only when `capabilities.audio_diarization.supported` is `true` for `cohere`, change its transcription request to `-F response_format=diarized_json` (or `verbose_json` with `-F diarize=true`). Otherwise that request returns `400` before loading a group.
+
+`--check` reports diarizer attachments and copy counts without loading weights or binding the port. Proxy auto-attachment is validated on Apple Silicon Metal, AMD RDNA 3/3.5 and Intel Arc Vulkan (device 0), and NVIDIA Blackwell `sm_120a` (following `--device` and `LUNATIC_CUDA_DEVICE`). On a CPU-only host (or `--device cpu`) the diarizer is skipped (`"reason":"unsupported_backend"`) and ordinary ASR still works. Set inherited variables such as `LUNATIC_CUDA_DEVICE` in the parent shell before both `--check` and startup; there is no YAML environment field.
+
 ## Embed speech in an application
 
 Use `lunatic-asr` or `lunatic-tts` without the HTTP server. Add the dependency you need to `Cargo.toml`. These examples select Apple Silicon Metal:
@@ -87,7 +143,7 @@ lunatic-asr = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.6.
 lunatic-tts = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.6.1", default-features = false, features = ["metal"] }
 ```
 
-On Linux, select `"vulkan"` or `"cuda"` for GPU transcription. For a CPU-only dependency, omit the `features` array, keep `default-features = false`, and use `AsrEngine::load_cpu(model_dir, None)` for Cohere or Whisper, or `TtsEngine::load_cpu(model_dir)` for synthesis.
+On Linux, select `"vulkan"` or `"cuda"` for GPU transcription (ASR), and `"vulkan"` or `"cuda"` for GPU TTS. For a CPU-only dependency, omit the `features` array, keep `default-features = false`, and use `AsrEngine::load_cpu(model_dir, None)` for Cohere or Whisper, or `TtsEngine::load_cpu(model_dir)` for synthesis.
 
 ### Stream a transcript
 

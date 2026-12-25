@@ -33,10 +33,10 @@ constexpr constant uint CB     = SPEC_1;
 constexpr constant uint PB     = SPEC_2;
 constexpr constant uint M      = SPEC_3;
 constexpr constant uint CONTIG = SPEC_4;
-#if SPEC_6 != 0u && (SPEC_0 == 5u || SPEC_0 == 6u)
-constexpr constant uint KQ_TWO = 1u;
+#if SPEC_6 != 0u && (SPEC_0 == 5u || SPEC_0 == 6u || (SPEC_0 == 7u && SPEC_5 != 1u))
+#define KQ_TWO 1u
 #else
-constexpr constant uint KQ_TWO = 0u;
+#define KQ_TWO 0u
 #endif
 
 struct Pc {
@@ -118,13 +118,13 @@ kernel void main0(
     uint AB  = nb * 64u;
     uint ABs = nb * 8u;
     float acc[M];
-#if SPEC_6 != 0u && (SPEC_0 == 5u || SPEC_0 == 6u)
+#if KQ_TWO != 0u
     float acc1[M];
 #endif
     #pragma unroll
     for (uint m0 = 0u; m0 < M; ++m0) {
         acc[m0] = 0.0f;
-#if SPEC_6 != 0u && (SPEC_0 == 5u || SPEC_0 == 6u)
+#if KQ_TWO != 0u
         acc1[m0] = 0.0f;
 #endif
     }
@@ -150,8 +150,10 @@ kernel void main0(
     uint half128 = sub16 >> 3u;
     uint l8      = sub16 & 7u;
     uint h16     = l8 >> 2u;
-    uint cbase_u32 = row * nb * 48u;
-    uint pbase     = row * nb * PB;
+    uint cbase_u32  = row * nb * 48u;
+    uint pbase      = row * nb * PB;
+    uint cbase1_u32 = (row + 1u) * nb * 48u;
+    uint pbase1     = (row + 1u) * nb * PB;
     #endif
 
     for (uint k_tile = 0u; k_tile < nb; k_tile += TILE_K) {
@@ -360,6 +362,27 @@ kernel void main0(
                     float4 w2 = float4(as_type<char4>((((ql0 >> 2u) & 0x3C3C3C3Cu) | (((qhw >> 4u) & 0x03030303u) << 6u)) ^ 0x80808080u));
                     float4 w3 = float4(as_type<char4>((((ql1 >> 2u) & 0x3C3C3C3Cu) | (((qhw >> 6u) & 0x03030303u) << 6u)) ^ 0x80808080u));
                     uint sb_base = half128 * 4u;
+                    #if KQ_TWO != 0u
+                    float ds1_0 = 0.0f, ds1_1 = 0.0f, ds1_2 = 0.0f, ds1_3 = 0.0f;
+                    float4 w10 = float4(0.0f), w11 = float4(0.0f), w12 = float4(0.0f), w13 = float4(0.0f);
+                    if (has1) {
+                        uint pb1 = pbase1 + b * PB;
+                        device const char* ps8_1 = reinterpret_cast<device const char*>(params) + pb1 + half128 * 8u + h16;
+                        float d25_1 = 0.25f * float(*reinterpret_cast<device const half*>(reinterpret_cast<device const uchar*>(params) + pb1 + 16u));
+                        ds1_0 = d25_1 * float(ps8_1[0]);
+                        ds1_1 = d25_1 * float(ps8_1[2]);
+                        ds1_2 = d25_1 * float(ps8_1[4]);
+                        ds1_3 = d25_1 * float(ps8_1[6]);
+                        uint c1_u32 = cbase1_u32 + b * 48u;
+                        uint ql10 = codes[c1_u32 + half128 * 16u + l8];
+                        uint ql11 = codes[c1_u32 + half128 * 16u + 8u + l8];
+                        uint qhw1 = codes[c1_u32 + 32u + half128 * 8u + l8];
+                        w10 = float4(as_type<char4>((((ql10 & 0x0F0F0F0Fu) << 2u) | ((qhw1 & 0x03030303u) << 6u)) ^ 0x80808080u));
+                        w11 = float4(as_type<char4>((((ql11 & 0x0F0F0F0Fu) << 2u) | (((qhw1 >> 2u) & 0x03030303u) << 6u)) ^ 0x80808080u));
+                        w12 = float4(as_type<char4>((((ql10 >> 2u) & 0x3C3C3C3Cu) | (((qhw1 >> 4u) & 0x03030303u) << 6u)) ^ 0x80808080u));
+                        w13 = float4(as_type<char4>((((ql11 >> 2u) & 0x3C3C3C3Cu) | (((qhw1 >> 6u) & 0x03030303u) << 6u)) ^ 0x80808080u));
+                    }
+                    #endif
                     #pragma unroll
                     for (uint m2 = 0u; m2 < M; ++m2) {
                         uint sc_idx = (m2 * tile_blks + tb) * 8u + sb_base;
@@ -368,10 +391,19 @@ kernel void main0(
                         float4 a1 = float4(half4(sh_af[a2_0 + SB_STRIDE + 0u],    sh_af[a2_0 + SB_STRIDE + 1u]));
                         float4 a2 = float4(half4(sh_af[a2_0 + 2u*SB_STRIDE + 0u], sh_af[a2_0 + 2u*SB_STRIDE + 1u]));
                         float4 a3 = float4(half4(sh_af[a2_0 + 3u*SB_STRIDE + 0u], sh_af[a2_0 + 3u*SB_STRIDE + 1u]));
-                        acc[m2] = fma(sh_sa[sc_idx + 0u] * ds0, dot(w0, a0), acc[m2]);
-                        acc[m2] = fma(sh_sa[sc_idx + 1u] * ds1, dot(w1, a1), acc[m2]);
-                        acc[m2] = fma(sh_sa[sc_idx + 2u] * ds2, dot(w2, a2), acc[m2]);
-                        acc[m2] = fma(sh_sa[sc_idx + 3u] * ds3, dot(w3, a3), acc[m2]);
+                        float sa0 = sh_sa[sc_idx + 0u], sa1 = sh_sa[sc_idx + 1u], sa2 = sh_sa[sc_idx + 2u], sa3 = sh_sa[sc_idx + 3u];
+                        acc[m2] = fma(sa0 * ds0, dot(w0, a0), acc[m2]);
+                        acc[m2] = fma(sa1 * ds1, dot(w1, a1), acc[m2]);
+                        acc[m2] = fma(sa2 * ds2, dot(w2, a2), acc[m2]);
+                        acc[m2] = fma(sa3 * ds3, dot(w3, a3), acc[m2]);
+                        #if KQ_TWO != 0u
+                        if (has1) {
+                            acc1[m2] = fma(sa0 * ds1_0, dot(w10, a0), acc1[m2]);
+                            acc1[m2] = fma(sa1 * ds1_1, dot(w11, a1), acc1[m2]);
+                            acc1[m2] = fma(sa2 * ds1_2, dot(w12, a2), acc1[m2]);
+                            acc1[m2] = fma(sa3 * ds1_3, dot(w13, a3), acc1[m2]);
+                        }
+                        #endif
                     }
                     #endif
                 }
@@ -482,7 +514,7 @@ kernel void main0(
     #pragma unroll
     for (uint m2 = 0u; m2 < M; ++m2) {
         acc[m2] = simd_sum(acc[m2]);
-#if SPEC_6 != 0u && (SPEC_0 == 5u || SPEC_0 == 6u)
+#if KQ_TWO != 0u
         if (has1) { acc1[m2] = simd_sum(acc1[m2]); }
 #endif
     }
@@ -490,7 +522,7 @@ kernel void main0(
         if (CONTIG != 0u) {
             for (uint m2 = 0u; m2 < M; ++m2) {
                 o0[m2 * pc.n_rows + row] = acc[m2];
-#if SPEC_6 != 0u && (SPEC_0 == 5u || SPEC_0 == 6u)
+#if KQ_TWO != 0u
                 if (has1) { o0[m2 * pc.n_rows + row + 1u] = acc1[m2]; }
 #endif
             }
@@ -503,7 +535,7 @@ kernel void main0(
             if (M > 5u) o5[row] = acc[min(5u, M - 1u)];
             if (M > 6u) o6[row] = acc[min(6u, M - 1u)];
             if (M > 7u) o7[row] = acc[min(7u, M - 1u)];
-#if SPEC_6 != 0u && (SPEC_0 == 5u || SPEC_0 == 6u)
+#if KQ_TWO != 0u
             if (has1) {
                 o0[row + 1u] = acc1[0];
                 if (M > 1u) o1[row + 1u] = acc1[min(1u, M - 1u)];

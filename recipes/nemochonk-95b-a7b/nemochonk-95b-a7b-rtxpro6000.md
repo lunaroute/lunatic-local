@@ -2,6 +2,8 @@
 
 Run **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, `95.2B` total / `6.7B` active)** directly from Mistral's native consolidated checkpoint (`consolidated-00001..00004.safetensors` + `params.json` + `tekken.json`, zero conversion step) on a single **NVIDIA RTX PRO 6000 (`sm_120a`, 96 GB GDDR7)** at **`228.7 tok/s`** speculative MTP decode (**`247.5 tok/s`** reasoning, **`407.5 tok/s`** `BurstEdit` `"prediction"`, **`4,221 tok/s`** `pp4096`) and up to the full **`1,048,576` (`1M`)** context window.
 
+> **Multi-GPU TP=2 / TP=4:** `NemoChonkCuda` also supports tensor parallelism (`--tp 2` or `--tp 4` on CUDA, including Ampere `sm_86`; see the [multi-GPU RTX 3090 recipe](nemochonk-95b-a7b-rtx3090.md)). On 4× RTX 3090 use `--tp 4` (~15–17 GiB/card at 32K); on 2× A6000 or 2× RTX 5090 use `--tp 2`. `--verify-parity` checks greedy depth-3 MTP against plain `M=1` on the same TP group.
+
 ---
 
 ## 1. Build `lunatic-local` for Blackwell `sm_120a`

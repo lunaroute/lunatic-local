@@ -104,6 +104,9 @@ fn synth_canon_bytes(c: Canonical, n_elems: usize, seed: u64) -> Vec<u8> {
                     blk[j] = 0x18u8 + ((bi + j) as u8 & 0x07u8);
                 }
             }
+            Canonical::Mxfp4 => {
+                blk[0] = 120u8 + (bi as u8 & 0x07u8);
+            }
             Canonical::F16 => {
                 let v = (((bi * 11 + seed as usize) % 31) as f32 - 15.0) * 0.004;
                 blk.copy_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());

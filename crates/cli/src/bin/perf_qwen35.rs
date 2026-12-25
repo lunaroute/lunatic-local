@@ -190,6 +190,31 @@ fn main() -> Result<()> {
             return Ok(());
         }
 
+        if has("--chat-cache-test") {
+            // Emulate the `serve` chat sequence: restore -> generate (MTP) -> save -> restore, with a
+            // shared long prefix and a different trailing question per turn (like multi-turn chat).
+            let filler = tok.encode("In software systems engineering, caching intermediate representations avoids redundant computation across multi-turn sessions. ")?;
+            let plen = prompt_len.max(1024);
+            let mut base = enc_proto("<|im_start|>user\nRead this technical background carefully.\n")?;
+            while base.len() < plen { base.extend_from_slice(&filler); }
+            base.truncate(plen);
+            let t1 = tok.encode("What is the capital of France? One sentence.<|im_end|>\n<|im_start|>assistant\n")?;
+            let t2 = tok.encode("What is the capital of Germany? One sentence.<|im_end|>\n<|im_start|>assistant\n")?;
+            let mut p1 = base.clone(); p1.extend_from_slice(&t1);
+            let mut p2 = base.clone(); p2.extend_from_slice(&t2);
+            eng.reset()?;
+            let (_, st1) = eng.generate_stream(&p1, 16, None, &mut |_| true)?;
+            println!("turn1 pf {:.1} ms", st1.prefill_secs * 1e3);
+            let reuse = eng.reusable_prefix_len(&p2);
+            let hit = eng.restore_prefix_or_reset(&p2, true)?;
+            let (_, st2) = eng.chat_stream(&p2, 16, None, &mut |_| true)?;
+            println!("chat-cache test (len {} -> reusable {} restore hit {}): turn2 pf {:.1} ms", p2.len(), reuse, hit, st2.prefill_secs * 1e3);
+            eng.reset()?;
+            let (_, st3) = eng.generate_stream(&p2, 16, None, &mut |_| true)?;
+            println!("cold turn2 pf {:.1} ms ({:.1}x)", st3.prefill_secs * 1e3, st3.prefill_secs / st2.prefill_secs.max(1e-9));
+            return Ok(());
+        }
+
         if do_niah {
             let target_len = prompt_len.max(4096);
             let needle = " [ARCHIVE RECORD 7741: The secret project passphrase is AMBER-QUARTZ-94812.] ";
@@ -321,8 +346,8 @@ fn main() -> Result<()> {
             100.0 * st.accepted as f64 / st.drafted.max(1) as f64,
             eng.vram_used_bytes() as f64 / (1u64 << 30) as f64
         );
-        if prompt_len == 0 {
-            println!("out_ids ({}): {:?}", out_ids.len(), &out_ids[..out_ids.len().min(32)]);
+        if prompt_len == 0 || std::env::var("Q35_SHOW_OUT").ok().as_deref() == Some("1") {
+            println!("out_ids ({}): {:?}", out_ids.len(), &out_ids[..out_ids.len().min(48)]);
             println!("text: {:?}", tok.decode(&out_ids).unwrap_or_default());
         }
         Ok(())

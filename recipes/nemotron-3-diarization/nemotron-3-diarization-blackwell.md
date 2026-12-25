@@ -4,6 +4,8 @@ Native zero-`cuBLAS` CUDA (`sm_120a`) speaker diarisation ("who spoke when") for
 
 The model labels speakers and does not transcribe. Pair it with Cohere Transcribe 2.0 or Nemotron 3.5 ASR (`--diarizer`) to get speaker-labelled words and turns.
 
+**Ampere (`sm_86`, RTX 3090 / RTX A6000):** the same CUDA engine runs on Ampere; see the [RTX 3090 recipe](nemotron-3-diarization-rtx3090.md).
+
 ---
 
 ## Download

@@ -155,6 +155,7 @@ pub const PF_OP_MTP_PREP_F16: u32 = 11;
 pub const PF_OP_HC_COMBINE_NORM_F16: u32 = 12;
 pub const PF_OP_IDX_Q_PREP_F16: u32 = 13;
 pub const PF_OP_RMS_NORM_F16: u32 = 14;
+pub const PF_OP_MOE_GATHER_X_F16: u32 = 15;
 
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_pf_op(
@@ -472,8 +473,9 @@ pub const Q4_MOE_IQ4NL: u32 = 19;
 pub const Q4_MOE_BF16: u32 = 20;
 pub const Q4_MOE_F16: u32 = 21;
 pub const Q4_MOE_F32: u32 = 22;
+pub const Q4_MOE_MXFP4: u32 = 23;
 
-/// Single source of truth mapping any of the 23 `Canonical` GGUF formats to `qwen4_mm` (`FMT = 0..22`)
+/// Single source of truth mapping any of the 24 `Canonical` GGUF formats to `qwen4_mm`
 /// across BOTH Vulkan CoopMat (`qwen4_mm.comp`) and Metal 4 (`qwen4_mm.metal`).
 pub fn canonical_mm_fmt(c: quant::Canonical) -> u32 {
     use quant::Canonical::*;
@@ -501,10 +503,11 @@ pub fn canonical_mm_fmt(c: quant::Canonical) -> u32 {
         Q5_0 => Q4_MM_Q5_0,
         Q5_1 => Q4_MM_Q5_1,
         Iq4Nl => Q4_MM_IQ4NL,
+        Mxfp4 => Q4_MM_MXFP4,
     }
 }
 
-/// Single source of truth mapping any of the 23 `Canonical` GGUF formats to `qwen4_moe_mm` (`FMT = 0..22`)
+/// Single source of truth mapping any of the 24 `Canonical` GGUF formats to `qwen4_moe_mm` (`FMT = 0..23`)
 /// across BOTH Vulkan CoopMat (`qwen4_moe_mm.comp`) and Metal 4 (`qwen4_moe_mm.metal`).
 pub fn canonical_moe_fmt(c: quant::Canonical) -> u32 {
     use quant::Canonical::*;
@@ -532,10 +535,11 @@ pub fn canonical_moe_fmt(c: quant::Canonical) -> u32 {
         Bf16 => Q4_MOE_BF16,
         F16 => Q4_MOE_F16,
         F32 => Q4_MOE_F32,
+        Mxfp4 => Q4_MOE_MXFP4,
     }
 }
 
-/// Single source of truth mapping 21 `Canonical` formats (`all except F32 & NVFP4`) to `gemv_id_misc` (`FMT = 0..20`)
+/// Single source of truth mapping 22 `Canonical` formats (`all except F32 & NVFP4`) to `gemv_id_misc`
 /// across BOTH Vulkan (`gemv_id_misc.comp`) and Metal 4 (`gemv_id_misc.metal`).
 pub fn canonical_misc_fmt(c: quant::Canonical) -> Option<u32> {
     use crate::inkling::*;
@@ -562,6 +566,7 @@ pub fn canonical_misc_fmt(c: quant::Canonical) -> Option<u32> {
         Iq1M => MISC_IQ1_M,
         Bf16 => MISC_BF16,
         F16 => MISC_F16,
+        Mxfp4 => MISC_MXFP4,
         F32 | Nvfp4 => return None,
     })
 }
@@ -644,19 +649,26 @@ pub fn pipe_q4_moe_mm_ws_acc(
 ) -> Result<Pipe> {
     let use_w32 = gpu.coopmat.f16_m == 16;
     let wg = if cfg!(target_os = "macos") {
-        if bn == 64 {
+        if (bn == 32 || bn == 64) && !gpu.has_nax() && mode == 2 && !f16_acc && fmt != Q4_MOE_NVFP4 {
+            64u32
+        } else if bn == 64 {
             512u32
-        } else if bn == 16 {
+        } else if bn == 32 {
+            256u32
+        } else if bn == 16 || !gpu.has_nax() {
             128u32
         } else {
-            256u32
+            64u32
         }
     } else {
         256u32
     };
+    let bufs_8 = [codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales];
+    let bufs_9 = [codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales, params];
+    let bufs: &[&Buf] = if cfg!(target_os = "macos") { &bufs_9 } else { &bufs_8 };
     gpu.new_pipe_sg(
         if use_w32 { QWEN4_MOE_MM_WMMA_SPV } else { QWEN4_MOE_MM_SPV },
-        &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales],
+        bufs,
         12,
         wg,
         &[(0, mode), (1, fmt), (2, bn), (3, out_f16 as u32), (4, if use_w32 { 0 } else { f16_acc as u32 })],
@@ -686,12 +698,16 @@ pub fn pipe_q4_moe_mm_strided(
 ) -> Result<Pipe> {
     let use_w32 = gpu.coopmat.f16_m == 16;
     let wg = if cfg!(target_os = "macos") {
-        if bn == 64 {
+        if (bn == 32 || bn == 64) && !gpu.has_nax() && mode == 2 && !f16_acc && fmt != Q4_MOE_NVFP4 {
+            64u32
+        } else if bn == 64 {
             512u32
-        } else if bn == 16 {
+        } else if bn == 32 {
+            256u32
+        } else if bn == 16 || !gpu.has_nax() {
             128u32
         } else {
-            256u32
+            64u32
         }
     } else {
         256u32
@@ -710,13 +726,65 @@ pub fn pipe_q4_moe_mm_strided(
             spec.push((7, 1));
         }
     }
+    let bufs_8 = [codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales];
+    let bufs_9 = [codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales, params];
+    let bufs: &[&Buf] = if cfg!(target_os = "macos") { &bufs_9 } else { &bufs_8 };
     gpu.new_pipe_sg(
         if use_w32 { QWEN4_MOE_MM_WMMA_SPV } else { QWEN4_MOE_MM_SPV },
-        &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales],
+        bufs,
         12,
         wg,
         &spec,
         if use_w32 { 32 } else { 16 },
+    )
+}
+
+/// Fused Apple Silicon Metal `MODE = 4` Grouped MoE `Gate + Up + SwiGLU -> BF16` (`BM_OUT = BM / 2` per tensor,
+/// loading `x_f16` into `sh_b` once and handing off FP16 `gate` via `sh_a` SRAM with zero intermediate DRAM traffic).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_moe_gate_up_strided(
+    gpu: &Gpu,
+    fmt: u32,
+    bn: u32,
+    exp_c_bytes: u32,
+    exp_p_bytes: u32,
+    pinned_params: bool,
+    gate_codes: &Buf,
+    gate_params: &Buf,
+    up_codes: &Buf,
+    up_params: &Buf,
+    x_f16: &Buf,
+    sorted_slots: &Buf,
+    tile_table: &Buf,
+    out_bf16: &Buf,
+    exp_scales: &Buf,
+) -> Result<Pipe> {
+    let wg = if (bn == 32 || bn == 64) && !gpu.has_nax() && fmt != Q4_MOE_NVFP4 {
+        64u32
+    } else if bn == 64 {
+        512u32
+    } else if bn == 32 {
+        256u32
+    } else if bn == 16 || !gpu.has_nax() {
+        128u32
+    } else {
+        64u32
+    };
+    let mut spec = vec![(0, 4u32), (1, fmt), (2, bn), (3, 1u32), (4, 0u32)];
+    if exp_c_bytes != 0 {
+        spec.push((5, exp_c_bytes));
+        spec.push((6, exp_p_bytes));
+        if pinned_params {
+            spec.push((7, 1));
+        }
+    }
+    gpu.new_pipe_sg(
+        QWEN4_MOE_MM_SPV,
+        &[gate_codes, gate_params, x_f16, sorted_slots, tile_table, up_codes, out_bf16, exp_scales, up_params],
+        12,
+        wg,
+        &spec,
+        16,
     )
 }
 
@@ -748,6 +816,8 @@ pub const Q4_MM_IQ4NL: u32 = 22;
 pub const Q4_MM_Q4_1_TILE: u32 = 23;
 /// Q4_K with one lossless FP32 scale/offset pair per 256 weights (Glimmer INT4).
 pub const Q4_MM_Q4K_UNIFORM: u32 = 24;
+/// MXFP4 (32-elem blocks: 1-byte E8M0 scale + 16-byte E2M1 nibbles).
+pub const Q4_MM_MXFP4: u32 = 25;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -774,13 +844,20 @@ pub fn pipe_q4_mm_q8(
     sa: &Buf,
 ) -> Result<Pipe> {
     anyhow::ensure!(cfg!(target_os = "macos") && out_mode != 2, "pipe_q4_mm_q8 requires macOS Metal and out_mode != 2");
-    let wg = match (bm, bn) {
-        (128, 256) | (64, 256) => 1024u32,
-        (128, 128) => 512u32,
-        (64, 128) | (128, 64) => 256u32,
-        _ => 128u32,
+    // On Apple10+ (M5/M6+ NAX), `(32, 8)` uses `WG = 64` (2 simdgroups -> `SUB_M = 16, SUB_N = 8`),
+    // keeping 32-row threadgroup granularity for 16..20-core M5/M5 Pro occupancy while satisfying
+    // `SUB_M % 16 == 0` for hardware NAX `matmul2d(16, 8, 64)`! On M1-M4, `WG = 128` (`SG_M = 4`, `8x8`
+    // sub-tile) keeps 4 WGs/core with software-pipelined register prefetch.
+    let (wg, sg_m) = match (bm, bn) {
+        (128, 256) | (64, 256) => (1024u32, 4u32),
+        (128, 128) => (512u32, 4u32),
+        (64, 128) => (256u32, 2u32),
+        (128, 64) => (256u32, 4u32),
+        (32, 8) if gpu.has_nax() && out_mode != 3 => (64u32, 2u32),
+        (64, 16) | (_, 8) => (128u32, 4u32),
+        (128, _) => (128u32, 4u32),
+        _ => (128u32, 2u32),
     };
-    let sg_m = if bm == 128 || (bm == 64 && (bn == 64 || bn == 256)) { 4u32 } else { 2u32 };
     gpu.new_pipe_sg(
         QWEN4_MM_SPV,
         &[codes, params, q8, y, aux_in, sa],
@@ -858,13 +935,16 @@ pub fn pipe_q4_mm_acc(
         );
     }
     if cfg!(target_os = "macos") {
-        let wg = match (bm, bn) {
-            (128, 256) | (64, 256) => 1024u32,
-            (128, 128) => 512u32,
-            (64, 128) | (128, 64) => 256u32,
-            _ => 128u32,
+        let (wg, sg_m) = match (bm, bn) {
+            (128, 256) | (64, 256) => (1024u32, 4u32),
+            (128, 128) => (512u32, 4u32),
+            (64, 128) => (256u32, 2u32),
+            (128, 64) => (256u32, 4u32),
+            (32, 8) if gpu.has_nax() && !f16_acc && out_mode != 3 => (64u32, 2u32),
+            (64, 16) | (_, 8) => (128u32, 4u32),
+            (128, _) => (128u32, 4u32),
+            _ => (128u32, 2u32),
         };
-        let sg_m = if bm == 128 || (bm == 64 && (bn == 64 || bn == 256)) { 4u32 } else { 2u32 };
         return gpu.new_pipe_sg(
             QWEN4_MM_SPV,
             &[codes, params, x, y, aux_in, aux_out],
@@ -935,6 +1015,10 @@ pub const Q4_OP_PACK_TAP_F16: u32 = 22;
 pub const Q4_OP_DF2_SWIGLU_F16: u32 = 23;
 pub const Q4_OP_DF2_INIT_BLOCK: u32 = 24;
 pub const Q4_OP_F16_TO_Q8: u32 = 25;
+pub const Q4_OP_MOE_COMBINE_NORM_Q: u32 = 26;
+pub const Q4_OP_HC_UP_GATE_MIX_Q: u32 = 27;
+pub const Q4_OP_TREE_COMPACT_KV: u32 = 28;
+pub const Q4_RMODE_TREE: u32 = 0x0800_0000;
 
 // qwen4_qsa.comp op codes
 pub const QSA_OP_PREP: u32 = 0;
@@ -1015,10 +1099,29 @@ pub fn pipe_q4_op7(
     b5: &Buf,
     b6: &Buf,
 ) -> Result<Pipe> {
+    pipe_q4_op10(gpu, spec_op, batch_m, b0, b1, b2, b3, b4, b5, b6, b6, b6, b6)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_op10(
+    gpu: &Gpu,
+    spec_op: u32,
+    batch_m: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+    b8: &Buf,
+    b9: &Buf,
+) -> Result<Pipe> {
     if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
         gpu.new_pipe_sg(
             QWEN4_OPS_SPV,
-            &[b0, b1, b2, b3, b4, b5, b6],
+            &[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9],
             32,
             256,
             &[(0, spec_op), (1, batch_m)],
@@ -1027,7 +1130,7 @@ pub fn pipe_q4_op7(
     } else {
         gpu.new_pipe(
             QWEN4_OPS_SPV,
-            &[b0, b1, b2, b3, b4, b5, b6],
+            &[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9],
             32,
             256,
             &[(0, spec_op), (1, batch_m)],

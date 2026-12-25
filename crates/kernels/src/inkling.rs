@@ -89,6 +89,7 @@ pub const MISC_IQ1_M: u32 = 18;
 pub const MISC_BF16: u32 = 19;
 pub const MISC_F16: u32 = 20;
 pub const MISC_F32: u32 = 21;
+pub const MISC_MXFP4: u32 = 22;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -244,7 +245,11 @@ pub fn pipe_kq_contig_m_spec_rows(
     if spec5_nb != 0 {
         spec.push((5, spec5_nb));
     }
-    if cfg!(target_os = "macos") && two_rows && matches!(canon, quant::Canonical::Q4K | quant::Canonical::Q5K) {
+    if cfg!(target_os = "macos")
+        && two_rows
+        && (matches!(canon, quant::Canonical::Q4K | quant::Canonical::Q5K)
+            || (canon == quant::Canonical::Q6K && spec5_nb != 1))
+    {
         spec.push((6, 1));
     }
     gpu.new_pipe(
@@ -632,6 +637,7 @@ pub fn pipe_id_misc_m_tab_r(
     let mut spec = vec![(0, fmt), (1, m)];
     if cfg!(target_os = "macos") {
         let spec4 = match rows_per_sg {
+            8 => 3,
             4 => 2,
             2 => 1,
             _ => 0,

@@ -25,11 +25,11 @@ constexpr constant uint C     = 32u;
 constexpr constant uint C_PAD = 33u;
 constexpr constant uint D     = 128u;
 constexpr constant uint V_BLK = 64u;
-constexpr constant uint SDH   = 128u;
-constexpr constant uint SD2   = 64u;
-constexpr constant uint SVH   = 64u;
-constexpr constant uint SV2   = 32u;
-constexpr constant uint SCH   = 32u;
+constexpr constant uint SDH   = 132u;
+constexpr constant uint SD2   = 66u;
+constexpr constant uint SVH   = 68u;
+constexpr constant uint SV2   = 34u;
+constexpr constant uint SCH   = 36u;
 
 kernel void main0(
     device const void*  qkv_raw [[buffer(0)]],
@@ -43,12 +43,12 @@ kernel void main0(
     uint                sg      [[simdgroup_index_in_threadgroup]],
     uint3               tgid    [[threadgroup_position_in_grid]]
 ) {
-    threadgroup half2 sh_k[C * SD2];     // 8,192 B
-    threadgroup half2 sh_q[C * SD2];     // 8,192 B
-    threadgroup half  sh_m[C * SCH];     // 2,048 B
-    threadgroup uchar sh_scratch[8192];  // 8,192 B
+    threadgroup half2 sh_k[C * SD2];     // 8,448 B
+    threadgroup half2 sh_q[C * SD2];     // 8,448 B
+    threadgroup half  sh_m[C * SCH];     // 2,304 B
+    threadgroup uchar sh_scratch[8448];  // 8,448 B
     threadgroup float sh_G[C];           //   128 B
-    threadgroup float sh_beta[C];        //   128 B -> Total 26,880 B
+    threadgroup float sh_beta[C];        //   128 B -> Total 27,904 B (< 32 KiB)
 
     threadgroup half*  sh_kh  = reinterpret_cast<threadgroup half*>(sh_k);
     threadgroup half*  sh_qh  = reinterpret_cast<threadgroup half*>(sh_q);

@@ -53,6 +53,7 @@ struct LmtlDeviceInfo {
 const LMTL_OP_DISPATCH: u32 = 0;
 const LMTL_OP_COPY: u32 = 1;
 const LMTL_OP_FILL: u32 = 2;
+const LMTL_OP_DISPATCH_INDIRECT: u32 = 3;
 
 #[repr(C)]
 struct LmtlOp {
@@ -163,6 +164,31 @@ unsafe extern "C" {
     fn lmtl_submit_recorded_async(
         dev: *mut LmtlDevice,
         rec: *mut LmtlRecorded,
+        out_ticket: *mut u64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn lmtl_submit_recorded_pair(
+        dev: *mut LmtlDevice,
+        rec_a: *mut LmtlRecorded,
+        rec_b: *mut LmtlRecorded,
+        out_secs: *mut f64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn lmtl_submit_recorded_triple(
+        dev: *mut LmtlDevice,
+        rec_a: *mut LmtlRecorded,
+        rec_b: *mut LmtlRecorded,
+        rec_c: *mut LmtlRecorded,
+        out_secs: *mut f64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn lmtl_submit_recorded_pair_async(
+        dev: *mut LmtlDevice,
+        rec_a: *mut LmtlRecorded,
+        rec_b: *mut LmtlRecorded,
         out_ticket: *mut u64,
         err_out: *mut c_char,
         err_cap: usize,
@@ -289,6 +315,8 @@ pub enum Item<'a> {
     Dispatch2(&'a Pipe, &'a [u8], u32, u32, bool),
     /// 3D compute dispatch (groups_x, groups_y, groups_z, barrier_before)
     Dispatch3(&'a Pipe, &'a [u8], u32, u32, u32, bool),
+    /// Indirect compute dispatch reading `(gx, gy, gz)` (`[u32; 3]`) from `(indirect_buf, byte_offset, barrier_before)`.
+    DispatchIndirect(&'a Pipe, &'a [u8], &'a Buf, u64, bool),
     Copy(&'a Buf, u64, &'a Buf, u64, u64),
     Fill(&'a Buf, u64, u64, u32, bool),
 }
@@ -1058,6 +1086,26 @@ impl Gpu {
                 size: 0,
                 fill_val: 0,
             },
+            Item::DispatchIndirect(pipe, push, ind_buf, ind_off, bar) => LmtlOp {
+                kind: LMTL_OP_DISPATCH_INDIRECT,
+                barrier_before: *bar as u32,
+                pipe: pipe.raw,
+                bufs: pipe.slot_bufs.as_ptr(),
+                n_bufs: pipe.slot_bufs.len() as u32,
+                push_ptr: push.as_ptr(),
+                push_len: push.len() as u32,
+                push_slot: pipe.push_slot,
+                gx: 1,
+                gy: 1,
+                gz: 1,
+                lx: pipe.local_size,
+                src: ind_buf.raw,
+                src_off: *ind_off,
+                dst: std::ptr::null_mut(),
+                dst_off: 0,
+                size: 0,
+                fill_val: 0,
+            },
             Item::Copy(src, src_off, dst, dst_off, size) => LmtlOp {
                 kind: LMTL_OP_COPY,
                 barrier_before: 1,
@@ -1207,6 +1255,58 @@ impl Gpu {
         };
         if rc != 0 {
             bail!("Metal submit_recorded_async failed: {}", err_from_buf(&err));
+        }
+        Ok(crate::GpuCmdTicket(tk))
+    }
+
+    /// Encode two disjoint pre-recorded command graphs into a single Metal command buffer / encoder
+    /// and wait for completion (eliminating inter-graph command-buffer split and wait overhead).
+    /// Encode up to three pre-recorded command graphs (e.g. `[ReplaySSM, df2_commit, df2_propose]`)
+    /// into a single Metal command buffer / encoder with intra-encoder barriers and wait once.
+    pub fn submit_recorded_triple(
+        &self,
+        rec_a: Option<&RecordedCmd>,
+        rec_b: Option<&RecordedCmd>,
+        rec_c: &RecordedCmd,
+    ) -> Result<f64> {
+        self.ensure_imports_resident("Metal")?;
+        let mut secs = 0.0f64;
+        let mut err = [0 as c_char; 1024];
+        let pa = rec_a.map_or(std::ptr::null_mut(), |r| r.raw);
+        let pb = rec_b.map_or(std::ptr::null_mut(), |r| r.raw);
+        let rc = unsafe {
+            lmtl_submit_recorded_triple(self.dev.raw, pa, pb, rec_c.raw, &mut secs, err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 {
+            bail!("Metal submit_recorded_triple failed: {}", err_from_buf(&err));
+        }
+        Ok(secs)
+    }
+
+    pub fn submit_recorded_pair(&self, rec_a: &RecordedCmd, rec_b: &RecordedCmd) -> Result<f64> {
+        self.ensure_imports_resident("Metal")?;
+        let mut secs = 0.0f64;
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_submit_recorded_pair(self.dev.raw, rec_a.raw, rec_b.raw, &mut secs, err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 {
+            bail!("Metal submit_recorded_pair failed: {}", err_from_buf(&err));
+        }
+        Ok(secs)
+    }
+
+    /// Encode two disjoint pre-recorded command graphs into a single Metal command buffer / encoder
+    /// and return immediately without blocking the CPU thread.
+    pub fn submit_recorded_pair_async(&self, rec_a: &RecordedCmd, rec_b: &RecordedCmd) -> Result<crate::GpuCmdTicket> {
+        self.ensure_imports_resident("Metal")?;
+        let mut tk = 0u64;
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_submit_recorded_pair_async(self.dev.raw, rec_a.raw, rec_b.raw, &mut tk, err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 {
+            bail!("Metal submit_recorded_pair_async failed: {}", err_from_buf(&err));
         }
         Ok(crate::GpuCmdTicket(tk))
     }

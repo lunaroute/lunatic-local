@@ -173,7 +173,35 @@ pub fn discover_qwen4_dflash2(model_path: &Path, explicit_draft: Option<&Path>) 
                         .unwrap_or(false)
             })
             .collect();
-        cands.sort();
+        cands.sort_by(|a, b| {
+            let rank = |p: &Path| -> i32 {
+                let n = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mut r = 0i32;
+                if n.contains("inco") {
+                    r += 40;
+                }
+                if n.contains("dflash2") || n.contains("dflash-2") || n.contains("dflash_2") {
+                    r += 20;
+                }
+                if n.contains("bf16") || n.contains("f16") {
+                    r += 8;
+                } else if n.contains("q8_0") || n.contains("q8") {
+                    r += 7;
+                } else if n.contains("q6_k") || n.contains("q6") {
+                    r += 6;
+                } else if n.contains("q5_k") || n.contains("q5") {
+                    r += 5;
+                } else if n.contains("q4_k") || n.contains("q4") {
+                    r += 4;
+                }
+                r
+            };
+            rank(b).cmp(&rank(a)).then_with(|| a.cmp(b))
+        });
         for c in cands {
             if let Ok(dg) = Gguf::open(&c) {
                 if Qwen4DFlash2Config::is_dflash2_gguf(&dg) {
@@ -221,31 +249,7 @@ fn dequant_gguf_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
 }
 
 fn mm_fmt_df2(c: Canonical) -> Result<u32> {
-    Ok(match c {
-        Canonical::Q8 => Q4_MM_Q8,
-        Canonical::Q4K => Q4_MM_Q4K,
-        Canonical::Q5K => Q4_MM_Q5K,
-        Canonical::Q6K => Q4_MM_Q6K,
-        Canonical::Bf16 => Q4_MM_BF16,
-        Canonical::F16 => Q4_MM_F16,
-        Canonical::F32 => Q4_MM_F32,
-        Canonical::Nvfp4 => Q4_MM_NVFP4,
-        Canonical::Iq4Xs => Q4_MM_IQ4XS,
-        Canonical::Iq2S => Q4_MM_IQ2S,
-        Canonical::Iq3Xxs => Q4_MM_IQ3XXS,
-        Canonical::Iq3S => Q4_MM_IQ3S,
-        Canonical::Q2K => Q4_MM_Q2K,
-        Canonical::Q3K => Q4_MM_Q3K,
-        Canonical::Iq2Xs => Q4_MM_IQ2XS,
-        Canonical::Iq2Xxs => Q4_MM_IQ2XXS,
-        Canonical::Iq1S => Q4_MM_IQ1S,
-        Canonical::Iq1M => Q4_MM_IQ1M,
-        Canonical::Q4_0 => Q4_MM_Q4_0,
-        Canonical::Q4_1 => Q4_MM_Q4_1,
-        Canonical::Q5_0 => Q4_MM_Q5_0,
-        Canonical::Q5_1 => Q4_MM_Q5_1,
-        Canonical::Iq4Nl => Q4_MM_IQ4NL,
-    })
+    Ok(kernels::qwen4::canonical_mm_fmt(c))
 }
 
 #[derive(Clone, Copy)]
@@ -341,6 +345,62 @@ struct CommitLayerPipes {
     p_kv_commit: usize,
     k_rows: u32,
     k_k: u32,
+}
+
+/// Best-first rooted verification tree (`1..=8` nodes in topological order `parents[m] < m`,
+/// combining `DFlash-2` bilinear Markov branches with optional `ShadowBurstDrafter` Prompt-Lookup branches).
+#[derive(Debug, Clone, Default)]
+pub struct Df2DraftTree {
+    pub tokens: Vec<u32>,
+    pub parents: Vec<u8>,
+    pub depths: Vec<u8>,
+    pub anc_masks: Vec<u8>,
+    pub cum_probs: Vec<f32>,
+    pub is_linear: bool,
+    pub raw_pred_acc: f32,
+}
+
+impl Df2DraftTree {
+    pub fn clear_with_root(&mut self, root_tok: u32) {
+        self.tokens.clear();
+        self.parents.clear();
+        self.depths.clear();
+        self.anc_masks.clear();
+        self.cum_probs.clear();
+        self.tokens.push(root_tok);
+        self.parents.push(0);
+        self.depths.push(0);
+        self.anc_masks.push(1);
+        self.cum_probs.push(1.0);
+        self.is_linear = true;
+        self.raw_pred_acc = 0.0;
+    }
+
+    /// Pack `(tree_parents, tree_depths, tree_masks_lo, tree_masks_hi)` for `frame[8..12]`,
+    /// padding unused slots `len..b_m` as isolated depth-1 children of root `0`.
+    pub fn pack_frame_words(&self, b_m: usize) -> (u32, u32, u32, u32) {
+        let n = self.tokens.len().min(8);
+        let cap = b_m.clamp(n, 8);
+        let mut p_u32 = 0u32;
+        let mut d_u32 = 0u32;
+        let mut m_lo = 0u32;
+        let mut m_hi = 0u32;
+        for m in 0..cap {
+            let (par, dep, msk) = if m < n {
+                (self.parents[m] as u32 & 7, self.depths[m] as u32 & 7, self.anc_masks[m] as u32)
+            } else {
+                (0u32, 1u32, 1u32 | (1u32 << m))
+            };
+            p_u32 |= par << (m * 4);
+            d_u32 |= dep << (m * 4);
+            if m < 4 {
+                m_lo |= msk << (m * 8);
+            } else {
+                m_hi |= msk << ((m - 4) * 8);
+            }
+        }
+        (p_u32, d_u32, m_lo, m_hi)
+    }
 }
 
 pub struct Qwen4DFlash2Gpu {
@@ -551,19 +611,20 @@ impl Qwen4DFlash2Gpu {
         dg.advise_dontneed();
         dsc.advise_dontneed_all();
 
-        // Build target `lm_head` shortlist (`98,304` default on >=32 GiB heap Macs like M5 Max, `49,152` on <=24 GiB,
-        // ranked across ALL 248,320 vocab tokens by trained `selector_predecessor`/`selector_successor` L2 norm!)
-        // `98,304` ranked shortlist + prompt/history `observe_tokens` gives ~100% prose/Rust/Python recall
-        // while keeping DFlash2's 7-step LM head at ~5.0 ms (vs 7.8 ms on 248K); >=64 GiB Macs use full 248K zero-copy.
-        let default_sl = if gpu.device_local_heap_bytes() >= (64u64 << 30) {
-            full_vocab
-        } else {
-            98_304usize
-        };
-        let req_sl: usize = std::env::var("LUNATIC_DFLASH2_VOCAB")
+        // Build target `lm_head` shortlist (`98,304` default on >=28 GiB heap Macs like M5 Pro 48/64 GB & M5 Max,
+        // `49,152` on <=24 GiB, ranked across ALL 248,320 vocab tokens by trained `selector_predecessor`/`selector_successor` L2 norm;
+        // `LUNATIC_DFLASH2_VOCAB=0` or `248320` selects the full 248K vocabulary).
+        // Match Qwen's narrow draft-vocabulary subset (~96k low ids + trailing specials) on every
+        // supported Mac; the ordered shortlist below keeps all common BPE tokens permanently draftable.
+        let default_sl = 65_536usize;
+        let req_sl: usize = match std::env::var("LUNATIC_DFLASH2_VOCAB")
             .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(default_sl);
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            Some(0) => full_vocab,
+            Some(v) => v,
+            None => default_sl,
+        };
         let codes_row = (lm_ent.codes_len / lm_ent.rows) as usize;
         let params_row = (lm_ent.params_len / lm_ent.rows) as usize;
         let lm_fmt = mm_fmt_df2(lm_ent.canonical)?;
@@ -576,7 +637,7 @@ impl Qwen4DFlash2Gpu {
 
         let (sl_len, i_lm_codes, i_lm_params, i_sl_ids, shortlist) = if can_sl {
             let short_cap = (req_sl & !63usize).min(full_vocab);
-            let dyn_cap = 4096usize.min(short_cap / 8);
+            let dyn_cap = 1024usize.min(short_cap / 8);
             let static_len = short_cap - dyn_cap;
             let src_codes = sc_tgt.codes(lm_ent);
             let src_params = sc_tgt.params(lm_ent);
@@ -589,10 +650,14 @@ impl Qwen4DFlash2Gpu {
                     d2t.push(tid as u32);
                 }
             };
+            // Cover the whole natural-language/code tokenizer prefix (all low ids, like Qwen's
+            // draft-vocabulary subset) plus the trailing special tokens; rank only the dynamic
+            // tail slots from the Markov selector codebooks.
             for tid in full_vocab.saturating_sub(512)..full_vocab {
                 push_tok(tid, &mut d2t, &mut t2d, static_len);
             }
-            for tid in 0..4096.min(full_vocab) {
+            let low_end = static_len.saturating_sub(d2t.len()).min(full_vocab);
+            for tid in 0..low_end {
                 push_tok(tid, &mut d2t, &mut t2d, static_len);
             }
 
@@ -1059,10 +1124,13 @@ impl Qwen4DFlash2Gpu {
                                y_idx: usize,
                                bar: bool|
              -> Result<()> {
-                // On Apple Silicon Metal, small-row K-quant projections (`rows <= 1024`: `w_k 256`, `w_v 256`,
-                // `conv_proj 512`, `selector_hidden 256`) only launch 4..8 threadgroups with `BM=64`, leaving
-                // 60% of M4 and 80..90% of M5 Max idle; `gemv_kq` (`8` rows/WG) launches 32..64 threadgroups!
-                if cfg!(target_os = "macos") && bs32 <= 8 && w.rows <= 1024 && w.k % 256 == 0 {
+                if bar {
+                    last_q8_src = None;
+                }
+                // On Apple7..9 (M1–M4) Metal, small-row K-quant projections (`rows <= 1024`: `w_k 256`, `w_v 256`,
+                // `conv_proj 512`, `selector_hidden 256`) use `gemv_kq` (`8` rows/WG = 32..64 WGs); on Apple10+ (M5+),
+                // hardware NAX `matmul2d(16, 8, 64)` (`eff_bm=32, bn=8`) runs directly on F16 inputs with zero `F16_TO_Q8`!
+                if cfg!(target_os = "macos") && !gpu.has_nax() && bs32 <= 8 && w.rows <= 1024 && w.k % 256 == 0 {
                     if let Some(canon) = kq_canon(w.fmt) {
                         let need_q8 = bar || last_q8_src != Some((x_idx, w.k));
                         let mm_bar = if need_q8 {
@@ -1184,13 +1252,18 @@ impl Qwen4DFlash2Gpu {
                     meta.push((p, w.rows.div_ceil(16), 1, 1, bar));
                     return Ok(());
                 }
+                let eff_bm = if cfg!(target_os = "macos") && w.rows <= 1024 && bn == 8 {
+                    32u32
+                } else {
+                    bm_prop
+                };
                 let p = push_pipe(
                     pipes,
-                    pipe_q4_mm(gpu, w.fmt, true, 0, bm_prop, bn, &keep[w.ci], &keep[w.pi], &keep[x_idx], &keep[y_idx], &keep[i_tab], &keep[i_dummy])?,
+                    pipe_q4_mm(gpu, w.fmt, true, 0, eff_bm, bn, &keep[w.ci], &keep[w.pi], &keep[x_idx], &keep[y_idx], &keep[i_tab], &keep[i_dummy])?,
                 );
                 let pc = PcQ4Mm { m: w.rows, n: bs32, k: w.k, split_k: 1, hc: 1 };
                 pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                meta.push((p, w.rows.div_ceil(bm_prop), bs32.div_ceil(bn), 1, bar));
+                meta.push((p, w.rows.div_ceil(eff_bm), bs32.div_ceil(bn), 1, bar));
                 Ok(())
             };
 
@@ -1412,6 +1485,32 @@ impl Qwen4DFlash2Gpu {
                 && sl_len >= 64;
             if metal_q8_lm {
                 add_mm8(&mut pipes, &mut pushes, &mut meta, &w_sel_h, i_blk_norm_f16, i_sel_h_out, true)?;
+                let w_sel_wrote_q8 = !gpu.has_nax()
+                    && bs32 <= 8
+                    && w_sel_h.rows <= 1024
+                    && w_sel_h.k % 256 == 0
+                    && kq_canon(w_sel_h.fmt).is_some();
+                let lm_bar = if !w_sel_wrote_q8 {
+                    let pq = push_pipe(
+                        &mut pipes,
+                        pipe_q4_op(
+                            gpu,
+                            Q4_OP_F16_TO_Q8,
+                            1,
+                            &keep[i_blk_norm_f16],
+                            &keep[i_blk_q8],
+                            &keep[i_blk_sa],
+                            &keep[i_dummy],
+                            &keep[i_dummy],
+                            &keep[i_dummy],
+                        )?,
+                    );
+                    pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, h as u32, 0, 0, 0, 0, 0.0, 0.0));
+                    meta.push((pq, (h / 256) as u32, bs32, 1, false));
+                    true
+                } else {
+                    false
+                };
                 let p_lm = push_pipe(
                     &mut pipes,
                     pipe_q8_m_mma(
@@ -1430,7 +1529,7 @@ impl Qwen4DFlash2Gpu {
                     mode: 0,
                 };
                 pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
-                meta.push((p_lm, (sl_len as u32).div_ceil(64), 1, 1, false));
+                meta.push((p_lm, (sl_len as u32).div_ceil(64), 1, 1, lm_bar));
             } else if gpu.coop_mat_i8_rdna3 && kq_layout(lm_fmt).is_some() && h % 256 == 0 {
                 let (kq_fmt, cb, pb) = kq_layout(lm_fmt).unwrap();
                 let has_asum = u32::from(lm_fmt == Q4_MM_Q4K);
@@ -1677,19 +1776,54 @@ impl Qwen4DFlash2Gpu {
         Ok(())
     }
 
+    /// Stage `i_commit_frame` and return the pre-recorded small-N (`1..=8`) tap-commit command buffer
+    /// when available, allowing callers to fuse `ReplaySSM` + `DFlash2` tap commit into a single submission!
+    pub fn prepare_commit_staged_taps(&self, gpu: &Gpu, count: usize, start_pos: u32) -> Result<Option<&RecordedCmd>> {
+        if count == 0 {
+            return Ok(None);
+        }
+        ensure!(count <= self.max_commit, "DFlash2 commit count {count} > max_commit {}", self.max_commit);
+        if count < self.cmd_commit_small.len() {
+            if let Some(ref cmd) = self.cmd_commit_small[count] {
+                let frame = [start_pos, count as u32, 0, 0];
+                gpu.write_buf(&self.keep[self.i_commit_frame], bytemuck::cast_slice(&frame))?;
+                return Ok(Some(cmd));
+            }
+        }
+        Ok(None)
+    }
+
     /// Commit `count` verified target tap rows already staged in `self.keep[self.i_taps_f16]` at `start_pos`.
     pub fn commit_staged_taps(&self, gpu: &Gpu, count: usize, start_pos: u32) -> Result<f64> {
+        self.commit_staged_taps_from(gpu, 0, count, start_pos)
+    }
+
+    /// Commit `count` verified target tap rows starting at row `row_off` of `self.keep[self.i_taps_f16]`.
+    pub fn commit_staged_taps_from(
+        &self,
+        gpu: &Gpu,
+        row_off: usize,
+        count: usize,
+        start_pos: u32,
+    ) -> Result<f64> {
         if count == 0 {
             return Ok(0.0);
         }
-        ensure!(count <= self.max_commit, "DFlash2 commit count {count} > max_commit {}", self.max_commit);
-        let frame = [start_pos, count as u32, 0, 0];
-        gpu.write_buf(&self.keep[self.i_commit_frame], bytemuck::cast_slice(&frame))?;
-        if count < self.cmd_commit_small.len() {
-            if let Some(ref cmd) = self.cmd_commit_small[count] {
+        if row_off == 0 {
+            if let Some(cmd) = self.prepare_commit_staged_taps(gpu, count, start_pos)? {
                 return gpu.submit_recorded(cmd);
             }
+        } else {
+            ensure!(
+                row_off + count <= self.max_commit,
+                "DFlash2 commit slice {}..{} > max_commit {}",
+                row_off,
+                row_off + count,
+                self.max_commit
+            );
         }
+        let frame = [start_pos, count as u32, 0, 0];
+        gpu.write_buf(&self.keep[self.i_commit_frame], bytemuck::cast_slice(&frame))?;
         let n32 = count as u32;
         let use_lg = count > 16;
         let bn = if use_lg { 64u32 } else { 16u32 };
@@ -1739,11 +1873,22 @@ impl Qwen4DFlash2Gpu {
             ));
             meta.push((cl.p_kv_commit, self.cfg.nkv as u32, n32, 1, true));
         }
-        let items: Vec<Item> = meta
-            .iter()
-            .enumerate()
-            .map(|(idx, &(pi, gx, gy, gz, bar))| Item::Dispatch3(&self.pipes[pi], &pushes[idx], gx, gy, gz, bar))
-            .collect();
+        let mut items: Vec<Item> = Vec::with_capacity(meta.len() + usize::from(row_off > 0));
+        if row_off > 0 {
+            let row_bytes = (self.fc_k as u64) * 2;
+            items.push(Item::Copy(
+                &self.keep[self.i_taps_f16],
+                (row_off as u64) * row_bytes,
+                &self.keep[self.i_taps_f16],
+                0,
+                (count as u64) * row_bytes,
+            ));
+        }
+        items.extend(
+            meta.iter()
+                .enumerate()
+                .map(|(idx, &(pi, gx, gy, gz, bar))| Item::Dispatch3(&self.pipes[pi], &pushes[idx], gx, gy, gz, bar)),
+        );
         gpu.run_items(&items, 1)
     }
 
@@ -1772,8 +1917,22 @@ impl Qwen4DFlash2Gpu {
         out_block: &mut Vec<u32>,
         out_probs: &mut Vec<f32>,
     ) -> Result<f64> {
+        self.propose_block_probs_with_commit(gpu, anchor_tok, anchor_emb_f32, ctx_pos, None, out_block, out_probs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_block_probs_with_commit(
+        &mut self,
+        gpu: &Gpu,
+        anchor_tok: u32,
+        anchor_emb_f32: &[f32],
+        ctx_pos: u32,
+        pre_commit: Option<(Option<&RecordedCmd>, usize, u32)>,
+        out_block: &mut Vec<u32>,
+        out_probs: &mut Vec<f32>,
+    ) -> Result<f64> {
         gpu.write_buf(self.anchor_buf(), bytemuck::cast_slice(anchor_emb_f32))?;
-        self.propose_staged_probs(gpu, anchor_tok, ctx_pos, out_block, Some(out_probs))
+        self.propose_staged_probs_with_commit(gpu, anchor_tok, ctx_pos, pre_commit, out_block, Some(out_probs))
             .map(|(secs, _)| secs)
     }
 
@@ -1784,14 +1943,15 @@ impl Qwen4DFlash2Gpu {
     pub(crate) fn propose_staged(
         &mut self, gpu: &Gpu, anchor_tok: u32, ctx_pos: u32, out_block: &mut Vec<u32>,
     ) -> Result<(f64, f32)> {
-        self.propose_staged_probs(gpu, anchor_tok, ctx_pos, out_block, None)
+        self.propose_staged_probs_with_commit(gpu, anchor_tok, ctx_pos, None, out_block, None)
     }
 
-    fn propose_staged_probs(
+    fn propose_staged_probs_with_commit(
         &mut self,
         gpu: &Gpu,
         anchor_tok: u32,
         ctx_pos: u32,
+        pre_commit: Option<(Option<&RecordedCmd>, usize, u32)>,
         out_block: &mut Vec<u32>,
         mut out_probs: Option<&mut Vec<f32>>,
     ) -> Result<(f64, f32)> {
@@ -1801,7 +1961,33 @@ impl Qwen4DFlash2Gpu {
         let top_k = self.cfg.selector_top_k;
         let frame = [ctx_pos, anchor_tok, 0, 0];
         gpu.write_buf(&self.keep[self.i_propose_frame], bytemuck::cast_slice(&frame))?;
-        let secs = gpu.submit_recorded(&self.cmd_propose)?;
+        let secs = if let Some((state_cmd, n_kept, start_pos)) = pre_commit {
+            #[cfg(target_os = "macos")]
+            {
+                let df2_cmd = self.prepare_commit_staged_taps(gpu, n_kept, start_pos)?;
+                if df2_cmd.is_some() || n_kept == 0 {
+                    gpu.submit_recorded_triple(state_cmd, df2_cmd, &self.cmd_propose)?
+                } else {
+                    let mut s = 0.0;
+                    if let Some(sc) = state_cmd {
+                        s += gpu.submit_recorded(sc)?;
+                    }
+                    s += self.commit_staged_taps(gpu, n_kept, start_pos)?;
+                    s + gpu.submit_recorded(&self.cmd_propose)?
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut s = 0.0;
+                if let Some(sc) = state_cmd {
+                    s += gpu.submit_recorded(sc)?;
+                }
+                s += self.commit_staged_taps(gpu, n_kept, start_pos)?;
+                s + gpu.submit_recorded(&self.cmd_propose)?
+            }
+        } else {
+            gpu.submit_recorded(&self.cmd_propose)?
+        };
 
         gpu.read_buf(&self.keep[self.i_top_vals], bytemuck::cast_slice_mut(&mut self.top_vals_host))?;
         gpu.read_buf(&self.keep[self.i_top_ids], bytemuck::cast_slice_mut(&mut self.top_ids_host))?;
@@ -1939,9 +2125,9 @@ impl Qwen4DFlash2Gpu {
                     let p_win = if s_best.is_finite() {
                         let mut sum_exp = 0.0f32;
                         for &sc in &step_scores[..eff_tk] {
-                            sum_exp += ((sc - s_best) * 1.25).max(-40.0).exp();
+                            sum_exp += (sc - s_best).max(-40.0).exp();
                         }
-                        let num = ((win_sc - s_best) * 1.25).max(-40.0).exp();
+                        let num = (win_sc - s_best).max(-40.0).exp();
                         if sum_exp > 0.0 { (num / sum_exp).clamp(0.0, 1.0) } else { 0.0 }
                     } else {
                         0.0
@@ -1954,5 +2140,445 @@ impl Qwen4DFlash2Gpu {
             return Ok((secs, margin));
         }
         Ok((secs, 0.0))
+    }
+
+    /// Calibrate raw top-16 candidate probability `q` at proposal depth `pos` (`0..7`) via
+    /// `logit(p) = 0.70 * logit(q) + intercepts[pos] + logit_bias` (preserving high-confidence
+    /// `q -> 1` proposals even when average acceptance drops on prose).
+    #[inline]
+    pub fn calibrate_step_prob(q: f32, pos: usize, logit_bias: f32) -> f32 {
+        const SLOPE: f32 = 0.84;
+        const INTERCEPTS: [f32; 7] = [0.0, -0.20, -0.38, -0.42, -0.48, -0.52, -0.52];
+        let qc = q.clamp(1.0e-6, 1.0 - 1.0e-6);
+        let lq = (qc / (1.0 - qc)).ln();
+        let z = SLOPE * lq + INTERCEPTS[pos.min(6)] + logit_bias;
+        1.0 / (1.0 + (-z).exp())
+    }
+
+    /// Empirical prompt-lookup acceptance rate given match length, proposal depth (`0..`), and
+    /// draft candidate agreement (`0 = Top`, `1 = Candidate`, `2 = Absent`).
+    #[inline]
+    fn lookup_prior_rate(match_len: usize, depth: usize, agreement: usize) -> f32 {
+        const PRIOR: [[[f32; 3]; 5]; 6] = [
+            // match_len == 3
+            [[0.966, 0.214, 0.125], [0.973, 0.307, 0.232], [0.980, 0.516, 0.559], [0.979, 0.652, 0.732], [0.973, 0.569, 0.551]],
+            // match_len 4..=7
+            [[0.975, 0.249, 0.153], [0.980, 0.349, 0.276], [0.985, 0.564, 0.614], [0.984, 0.694, 0.775], [0.980, 0.616, 0.607]],
+            // match_len 8..=15
+            [[0.981, 0.307, 0.163], [0.985, 0.419, 0.292], [0.989, 0.634, 0.633], [0.988, 0.753, 0.789], [0.985, 0.682, 0.626]],
+            // match_len 16..=31
+            [[0.987, 0.327, 0.220], [0.990, 0.441, 0.374], [0.992, 0.655, 0.714], [0.992, 0.770, 0.844], [0.990, 0.702, 0.708]],
+            // match_len 32..=63
+            [[0.995, 0.648, 0.439], [0.996, 0.750, 0.624], [0.997, 0.878, 0.874], [0.997, 0.927, 0.937], [0.996, 0.899, 0.871]],
+            // match_len >= 64
+            [[0.999, 0.955, 0.859], [1.000, 0.972, 0.928], [1.000, 0.988, 0.982], [1.000, 0.993, 0.992], [1.000, 0.990, 0.981]],
+        ];
+        let lb = match match_len {
+            0..=3 => 0,
+            4..=7 => 1,
+            8..=15 => 2,
+            16..=31 => 3,
+            32..=63 => 4,
+            _ => 5,
+        };
+        let db = match depth {
+            0 => 0,
+            1 => 1,
+            2..=3 => 2,
+            4..=7 => 3,
+            _ => 4,
+        };
+        PRIOR[lb][db][agreement.min(2)]
+    }
+
+    /// Propose a best-first hybrid `DFlash-2 + ShadowBurst` verification tree (`1 + k <= 8` nodes)
+    /// in 1 pre-recorded Metal 4 / Vulkan submit + `< 20 us` CPU bilinear Markov & n-gram expansion!
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_tree(
+        &mut self,
+        gpu: &Gpu,
+        anchor_tok: u32,
+        anchor_emb_f32: &[f32],
+        ctx_pos: u32,
+        max_drafts: usize,
+        logit_bias: f32,
+        costs: &[f32; 8],
+        verify_all: bool,
+        allow_tree: bool,
+        burst_alt: Option<(&[u32], usize)>,
+        out_tree: &mut Df2DraftTree,
+    ) -> Result<f64> {
+        self.propose_tree_with_commit(
+            gpu,
+            anchor_tok,
+            anchor_emb_f32,
+            ctx_pos,
+            None,
+            max_drafts,
+            logit_bias,
+            costs,
+            verify_all,
+            allow_tree,
+            burst_alt,
+            out_tree,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_tree_with_commit(
+        &mut self,
+        gpu: &Gpu,
+        anchor_tok: u32,
+        anchor_emb_f32: &[f32],
+        ctx_pos: u32,
+        pre_commit: Option<(Option<&RecordedCmd>, usize, u32)>,
+        max_drafts: usize,
+        logit_bias: f32,
+        costs: &[f32; 8],
+        verify_all: bool,
+        allow_tree: bool,
+        burst_alt: Option<(&[u32], usize)>,
+        out_tree: &mut Df2DraftTree,
+    ) -> Result<f64> {
+        let max_k = max_drafts.min(7).min(self.cfg.block_size.saturating_sub(1));
+        out_tree.clear_with_root(anchor_tok);
+        if max_k == 0 {
+            if let Some((state_cmd, n_kept, start_pos)) = pre_commit {
+                let mut s = 0.0;
+                if let Some(sc) = state_cmd {
+                    s += gpu.submit_recorded(sc)?;
+                }
+                s += self.commit_staged_taps(gpu, n_kept, start_pos)?;
+                return Ok(s);
+            }
+            return Ok(0.0);
+        }
+
+        let mut lin_block = Vec::with_capacity(self.cfg.block_size);
+        let mut lin_probs = Vec::with_capacity(self.cfg.block_size);
+        let secs = self.propose_block_probs_with_commit(
+            gpu,
+            anchor_tok,
+            anchor_emb_f32,
+            ctx_pos,
+            pre_commit,
+            &mut lin_block,
+            &mut lin_probs,
+        )?;
+        let df_toks = if lin_block.len() > 1 { &lin_block[1..] } else { &[] };
+        if df_toks.is_empty() {
+            return Ok(secs);
+        }
+
+        if !allow_tree || max_k <= 1 {
+            let avail_k = df_toks.len().min(max_k);
+            let take = if verify_all || lin_probs.len() < avail_k {
+                avail_k
+            } else {
+                let mut best_k = 0usize;
+                let mut best_rate = 1.0 / costs[0].max(0.40);
+                let mut survive = 1.0f32;
+                let mut exp_acc = 0.0f32;
+                for cand_k in 1..=avail_k {
+                    let p_i = Self::calibrate_step_prob(lin_probs[cand_k - 1], cand_k - 1, logit_bias);
+                    survive *= p_i;
+                    exp_acc += survive;
+                    let rate = (1.0 + exp_acc) / costs[cand_k];
+                    if rate >= best_rate {
+                        best_rate = rate;
+                        best_k = cand_k;
+                    }
+                }
+                best_k
+            };
+            let mut surv = 1.0f32;
+            let mut prior_sum = 0.0f32;
+            let mut prior_surv = 1.0f32;
+            for j in 0..take {
+                let p_raw = lin_probs.get(j).copied().unwrap_or(0.5);
+                prior_surv *= Self::calibrate_step_prob(p_raw, j, 0.0);
+                prior_sum += prior_surv;
+                surv *= Self::calibrate_step_prob(p_raw, j, logit_bias);
+                let m = j + 1;
+                out_tree.tokens.push(df_toks[j]);
+                out_tree.parents.push(j as u8);
+                out_tree.depths.push(m as u8);
+                let prev_m = out_tree.anc_masks[j];
+                out_tree.anc_masks.push(prev_m | (1u8 << m));
+                out_tree.cum_probs.push(surv);
+            }
+            out_tree.raw_pred_acc = prior_sum;
+            out_tree.is_linear = true;
+            return Ok(secs);
+        }
+
+        // Best-First Hybrid `DFlash-2 + ShadowBurst` Tree Construction (`<= 8` nodes)
+        let steps = (self.cfg.block_size - 1).min(7);
+        let rank = self.cfg.selector_rank;
+        let top_k = self.cfg.selector_top_k;
+        let eff_tk = top_k.min(32);
+
+        #[derive(Clone, Copy)]
+        struct NodeMeta {
+            score: f32,
+            raw_cum: f32,
+            on_vit: bool,
+            burst_idx: Option<u8>,
+        }
+        #[derive(Clone, Copy)]
+        struct Cand {
+            score: f32,
+            cal_cum: f32,
+            raw_cum: f32,
+            parent: u8,
+            depth: u8,
+            tok: u32,
+            on_vit: bool,
+            burst_next: Option<u8>,
+        }
+
+        let mut node_meta = Vec::with_capacity(8);
+        node_meta.push(NodeMeta {
+            score: 10.0,
+            raw_cum: 1.0,
+            on_vit: true,
+            burst_idx: burst_alt.map(|_| 0u8),
+        });
+        let mut cands: Vec<Cand> = Vec::with_capacity(32);
+        let mut pred_vec = vec![0.0f32; rank];
+        let mut q_row = vec![0.0f32; rank];
+        let mut succ_vec = vec![0.0f32; rank];
+
+        let mut expand_node = |n_idx: usize,
+                               tree: &Df2DraftTree,
+                               metas: &[NodeMeta],
+                               cands_out: &mut Vec<Cand>| {
+            let d = tree.depths[n_idx] as usize;
+            if d >= steps {
+                return;
+            }
+            let p_tok = tree.tokens[n_idx];
+            let p_cal_cum = tree.cum_probs[n_idx];
+            let p_meta = metas[n_idx];
+
+            self.pred_book.decode_row(p_tok, &mut pred_vec);
+            let h_row = &self.sel_h_host[(1 + d) * rank..(2 + d) * rank];
+            for r in 0..rank {
+                q_row[r] = pred_vec[r] * h_row[r];
+            }
+            let mut step_sc = [(f32::NEG_INFINITY, 0u32); 32];
+            let mut s_best = f32::NEG_INFINITY;
+            for k in 0..eff_tk {
+                let cand = self.top_ids_host[d * top_k + k];
+                let unary = self.top_vals_host[d * top_k + k];
+                self.succ_book.decode_row(cand, &mut succ_vec);
+                let mut dot = 0.0f32;
+                for r in 0..rank {
+                    dot += q_row[r] * succ_vec[r];
+                }
+                let sc = unary + dot;
+                step_sc[k] = (sc, cand);
+                if sc > s_best {
+                    s_best = sc;
+                }
+            }
+            let mut sum_exp = 0.0f32;
+            let mut exps = [0.0f32; 32];
+            if s_best.is_finite() {
+                for k in 0..eff_tk {
+                    let e = (step_sc[k].0 - s_best).max(-40.0).exp();
+                    exps[k] = e;
+                    sum_exp += e;
+                }
+            }
+            let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+
+            // Order this step's candidates by descending Markov score
+            let mut order: [usize; 32] = std::array::from_fn(|i| i);
+            order[..eff_tk].sort_unstable_by(|&a, &b| step_sc[b].0.total_cmp(&step_sc[a].0));
+
+            let vit_tok = df_toks.get(d).copied();
+            let burst_match = match (p_meta.burst_idx, burst_alt) {
+                (Some(bi), Some((btoks, mlen))) if (bi as usize) < btoks.len() => {
+                    let bt = btoks[bi as usize];
+                    let agree = if eff_tk > 0 && step_sc[order[0]].1 == bt {
+                        0usize
+                    } else if (0..eff_tk).any(|i| step_sc[i].1 == bt) {
+                        1usize
+                    } else {
+                        2usize
+                    };
+                    let rate = Self::lookup_prior_rate(mlen, d, agree);
+                    Some((bt, bi + 1, rate))
+                }
+                _ => None,
+            };
+            let chain_rate = burst_match.map_or(0.0f32, |(_, _, r)| r);
+            let mut reserved = chain_rate;
+            let mut left = (1.0 - chain_rate).max(0.0);
+            let mut prev_own = 1.0f32;
+            let mut prev_prior_own = 1.0f32;
+            let mut left_prior = (1.0 - chain_rate).max(0.0);
+            let mut reserved_prior = chain_rate;
+            let mut burst_covered = false;
+            let fanout = if d <= 1 { 4usize } else { 2usize }.min(eff_tk);
+            for &k in &order[..fanout] {
+                let cand_tok = step_sc[k].1;
+                let p_raw = (exps[k] * inv_sum).clamp(0.0, 1.0);
+                let is_vit = p_meta.on_vit && (Some(cand_tok) == vit_tok);
+                let joins_chain = burst_match.is_some_and(|(bt, _, _)| cand_tok == bt);
+                let b_next = if joins_chain {
+                    burst_covered = true;
+                    burst_match.map(|(_, bn, _)| bn)
+                } else {
+                    None
+                };
+
+                let cap = if joins_chain { left + reserved } else { left };
+                let est_cal = Self::calibrate_step_prob(p_raw, d, logit_bias);
+                let raw_own = if joins_chain { est_cal.max(reserved) } else { est_cal };
+                let own = raw_own.min(cap).min(if joins_chain { 1.0 } else { prev_own });
+                if joins_chain {
+                    left = (cap - own).max(0.0);
+                    reserved = 0.0;
+                } else {
+                    left = (left - own).max(0.0);
+                    prev_own = own;
+                }
+
+                let cap_pr = if joins_chain { left_prior + reserved_prior } else { left_prior };
+                let est_pr = Self::calibrate_step_prob(p_raw, d, 0.0);
+                let raw_own_pr = if joins_chain { est_pr.max(reserved_prior) } else { est_pr };
+                let own_pr = raw_own_pr.min(cap_pr).min(if joins_chain { 1.0 } else { prev_prior_own });
+                if joins_chain {
+                    left_prior = (cap_pr - own_pr).max(0.0);
+                    reserved_prior = 0.0;
+                } else {
+                    left_prior = (left_prior - own_pr).max(0.0);
+                    prev_prior_own = own_pr;
+                }
+
+                // Prune low-probability off-Viterbi noise so confident rounds stay compact!
+                if !is_vit && !joins_chain && own < 0.06 {
+                    continue;
+                }
+                let cal_cum = p_cal_cum * own;
+                let raw_cum = p_meta.raw_cum * own_pr;
+                let score = cal_cum.min(p_meta.score - 1e-5);
+                cands_out.push(Cand {
+                    score,
+                    cal_cum,
+                    raw_cum,
+                    parent: n_idx as u8,
+                    depth: (d + 1) as u8,
+                    tok: cand_tok,
+                    on_vit: is_vit,
+                    burst_next: b_next,
+                });
+            }
+            // Make sure the Viterbi primary child is always considered even if outside top `fanout`
+            if p_meta.on_vit {
+                if let Some(vt) = vit_tok {
+                    if !cands_out.iter().any(|c| c.parent == n_idx as u8 && c.tok == vt) {
+                        if let Some(vk) = (0..eff_tk).find(|&k| step_sc[k].1 == vt) {
+                            let p_raw = (exps[vk] * inv_sum).clamp(0.0, 1.0);
+                            let p_cal = Self::calibrate_step_prob(p_raw, d, logit_bias).min(left);
+                            let p_pr = Self::calibrate_step_prob(p_raw, d, 0.0).min(left_prior);
+                            if p_cal > 0.01 {
+                                let cal_cum = p_cal_cum * p_cal;
+                                cands_out.push(Cand {
+                                    score: cal_cum.min(p_meta.score - 1e-5),
+                                    cal_cum,
+                                    raw_cum: p_meta.raw_cum * p_pr,
+                                    parent: n_idx as u8,
+                                    depth: (d + 1) as u8,
+                                    tok: vt,
+                                    on_vit: true,
+                                    burst_next: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            // Inject diverging `ShadowBurst` Prompt-Lookup branch into the same tree!
+            if !burst_covered {
+                if let Some((bt, bn, rate)) = burst_match {
+                    if rate >= 0.08 {
+                        let cal_cum = p_cal_cum * rate;
+                        cands_out.push(Cand {
+                            score: cal_cum.min(p_meta.score - 1e-5),
+                            cal_cum,
+                            raw_cum: p_meta.raw_cum * rate,
+                            parent: n_idx as u8,
+                            depth: (d + 1) as u8,
+                            tok: bt,
+                            on_vit: false,
+                            burst_next: Some(bn),
+                        });
+                    }
+                }
+            }
+        };
+
+        expand_node(0, out_tree, &node_meta, &mut cands);
+        while out_tree.tokens.len() < 1 + max_k && !cands.is_empty() {
+            let mut best_ci = 0usize;
+            for ci in 1..cands.len() {
+                if cands[ci].score > cands[best_ci].score {
+                    best_ci = ci;
+                }
+            }
+            let chosen = cands.swap_remove(best_ci);
+            let dup = (1..out_tree.tokens.len())
+                .any(|m| out_tree.parents[m] == chosen.parent && out_tree.tokens[m] == chosen.tok);
+            if dup {
+                continue;
+            }
+            let new_idx = out_tree.tokens.len();
+            let p_mask = out_tree.anc_masks[chosen.parent as usize];
+            out_tree.tokens.push(chosen.tok);
+            out_tree.parents.push(chosen.parent);
+            out_tree.depths.push(chosen.depth);
+            out_tree.anc_masks.push(p_mask | (1u8 << new_idx));
+            out_tree.cum_probs.push(chosen.cal_cum);
+            node_meta.push(NodeMeta {
+                score: chosen.score,
+                raw_cum: chosen.raw_cum,
+                on_vit: chosen.on_vit,
+                burst_idx: chosen.burst_next,
+            });
+            expand_node(new_idx, out_tree, &node_meta, &mut cands);
+        }
+
+        let built_k = out_tree.tokens.len() - 1;
+        if built_k == 0 {
+            return Ok(secs);
+        }
+        let best_take = if verify_all {
+            built_k
+        } else {
+            let mut best_k = 0usize;
+            let mut best_rate = 1.0 / costs[0].max(0.40);
+            let mut exp_acc = 0.0f32;
+            for cand_k in 1..=built_k {
+                exp_acc += out_tree.cum_probs[cand_k];
+                let rate = (1.0 + exp_acc) / costs[cand_k];
+                if rate >= best_rate {
+                    best_rate = rate;
+                    best_k = cand_k;
+                }
+            }
+            best_k
+        };
+        let keep_len = 1 + best_take;
+        out_tree.tokens.truncate(keep_len);
+        out_tree.parents.truncate(keep_len);
+        out_tree.depths.truncate(keep_len);
+        out_tree.anc_masks.truncate(keep_len);
+        out_tree.cum_probs.truncate(keep_len);
+        out_tree.raw_pred_acc = node_meta[1..keep_len].iter().map(|m| m.raw_cum).sum();
+        out_tree.is_linear = (1..keep_len).all(|m| out_tree.parents[m] as usize == m - 1);
+        Ok(secs)
     }
 }

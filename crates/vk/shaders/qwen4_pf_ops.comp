@@ -47,6 +47,7 @@ const uint PF_OP_MTP_PREP_F16      = 11u;
 const uint PF_OP_HC_COMBINE_NORM_F16 = 12u;
 const uint PF_OP_IDX_Q_PREP_F16    = 13u;
 const uint PF_OP_RMS_NORM_F16      = 14u;
+const uint PF_OP_MOE_GATHER_X_F16  = 15u;
 
 shared float sm0[8];
 shared float sm1[8];
@@ -849,6 +850,27 @@ void main() {
                 b4f.f[base + i0] = y0;
                 b4f.f[base + i1] = y1;
             }
+        }
+        return;
+    }
+
+    if (op == PF_OP_MOE_GATHER_X_F16) {
+        uint c4   = gl_WorkGroupID.x * 256u + t;
+        uint sidx = gl_WorkGroupID.y;
+        if (c4 >= pc.a2) { return; }
+        uint base_out = (sidx * pc.a2 + c4) * 4u;
+        if (sidx < pc.a0) {
+            uint tok = b1u.u[sidx] / pc.a1;
+            uint base_in = (tok * pc.a2 + c4) * 4u;
+            b2u.u[base_out + 0u] = b0u.u[base_in + 0u];
+            b2u.u[base_out + 1u] = b0u.u[base_in + 1u];
+            b2u.u[base_out + 2u] = b0u.u[base_in + 2u];
+            b2u.u[base_out + 3u] = b0u.u[base_in + 3u];
+        } else {
+            b2u.u[base_out + 0u] = 0u;
+            b2u.u[base_out + 1u] = 0u;
+            b2u.u[base_out + 2u] = 0u;
+            b2u.u[base_out + 3u] = 0u;
         }
         return;
     }

@@ -351,6 +351,8 @@ enum BackendEngine {
     Nemotron(model::nemotron_asr_gpu::NemotronAsrGpu, vk::Gpu),
     #[cfg(feature = "gpu")]
     Whisper(model::whisper_gpu::WhisperGpu, vk::Gpu),
+    #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+    NemotronTranscribe30BGpu(model::nemotron_transcribe_gpu::NemotronTranscribeGpu, vk::Gpu),
 }
 
 /// Loaded GPU ASR engine (one instance per loaded model).
@@ -481,7 +483,17 @@ fn load_vulkan_engine(info: &ModelInfo, dir: &Path, quant_s: &str) -> Result<Bac
             BackendEngine::Nemotron(model::nemotron_asr_gpu::NemotronAsrGpu::load(&gpu, dir, q)?, gpu)
         }
         ModelFamily::NemotronTranscribe30B => {
-            bail!("Nemotron 3.5 Transcribe 30B-A4B requires an NVIDIA CUDA GPU (--features cuda)")
+            #[cfg(not(target_os = "macos"))]
+            {
+                let q = WeightFmt::from_str(quant_s)?;
+                let eng = model::nemotron_transcribe_gpu::NemotronTranscribeGpu::load(&gpu, dir, q)?;
+                BackendEngine::NemotronTranscribe30BGpu(eng, gpu)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = (&gpu, quant_s);
+                bail!("Nemotron 3.5 Transcribe 30B-A4B requires Linux Vulkan (AMD RDNA) or an NVIDIA CUDA GPU (--features cuda)")
+            }
         }
         ModelFamily::Whisper => {
             let q = CohereQuant::from_str(quant_s)?;
@@ -511,7 +523,8 @@ impl AsrEngine {
         Ok(Self { info, inner })
     }
 
-    /// Load an ASR model directory (`cohere_asr_v2`, `nemotron3_5_asr`, or `whisper`).
+    /// Load an ASR model directory (`cohere_asr_v2`, `nemotron3_5_asr`, `nemotron_h_moe_transcribe`,
+    /// or `whisper`).
     ///
     /// - `quant`: optional quantization preset (e.g. `"hybrid"`, `"q4_1"`, `"q8_0"`, `"f16"`).
     ///   Defaults to [`ModelInfo::default_quant`].
@@ -521,24 +534,29 @@ impl AsrEngine {
     ///   falls back to CPU.
     pub fn load(dir: &Path, quant: Option<&str>, device: Option<usize>) -> Result<Self> {
         let info = inspect_model(dir)?
-            .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2, nemotron3_5_asr, or whisper)", dir.display()))?;
+            .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2, nemotron3_5_asr, nemotron_h_moe_transcribe, or whisper)", dir.display()))?;
         let quant_s = quant.unwrap_or(info.default_quant);
 
-        if device.is_some() {
+        if let Some(d) = device {
             #[cfg(feature = "cuda")]
+            if cuda::runtime::Device::count().unwrap_or(0) > 0
+                || !cfg!(feature = "gpu")
+                || std::env::var_os("LUNATIC_CUDA_DEVICE").is_some()
             {
-                let inner = load_cuda_engine(&info, dir, quant_s, device)?;
+                let inner = load_cuda_engine(&info, dir, quant_s, Some(d))?;
                 return Ok(Self { info, inner });
             }
-            #[cfg(all(not(feature = "cuda"), feature = "gpu"))]
+            #[cfg(feature = "gpu")]
             {
-                let _ = device;
+                if d != 0 {
+                    bail!("device {d} not found: Metal and Vulkan support only device 0");
+                }
                 let inner = load_vulkan_engine(&info, dir, quant_s)?;
                 return Ok(Self { info, inner });
             }
             #[cfg(not(any(feature = "cuda", feature = "gpu")))]
             {
-                let _ = device;
+                let _ = d;
                 bail!("explicit GPU device requested but lunatic-asr was built without a GPU backend; use --device cpu");
             }
         }
@@ -666,6 +684,10 @@ impl AsrEngine {
             BackendEngine::Whisper(e, gpu) => {
                 e.transcribe(gpu, pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens)
             }
+            #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+            BackendEngine::NemotronTranscribe30BGpu(e, gpu) => {
+                e.transcribe(gpu, pcm_16k_mono, lang, opts.task.as_str(), None, opts.max_tokens)
+            }
         }
     }
 
@@ -759,6 +781,22 @@ mod tests {
         assert_eq!(Task::from_str("transcribe").unwrap(), Task::Transcribe);
         assert_eq!(Task::from_str("translate").unwrap(), Task::Translate);
         assert!(Task::from_str("invalid").is_err());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn explicit_nonzero_vulkan_or_metal_ordinal_is_rejected_without_cuda() {
+        #[cfg(feature = "cuda")]
+        if cuda::runtime::Device::count().unwrap_or(0) > 0 || std::env::var_os("LUNATIC_CUDA_DEVICE").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "nemotron3_5_asr"}"#).unwrap();
+        let err = match AsrEngine::load(dir.path(), None, Some(1)) {
+            Ok(_) => panic!("expected ordinal 1 rejection"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("Metal and Vulkan support only device 0"), "unexpected error: {err}");
     }
 
     #[cfg(all(feature = "gpu", target_os = "macos"))]

@@ -170,7 +170,8 @@ const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
 }
 
 // FP16 K + V, two 128-wide KV heads. For `slots > 1` on CUDA TP=1, `GlimmerCuda` retains the C=1
-// fast-path bank alongside per-slot SWA rings and a shared 256-token paged Global KV pool (capped at 52 GiB).
+// fast-path bank alongside per-slot SWA rings (padded to 2,560 tokens on >= 60 GiB targets) and a
+// shared 256-token paged Global KV pool (capped at 52 GiB).
 pub fn glimmer_kv_gib(ctx: u32, slots: u32) -> f64 {
     const GIB: f64 = 1_073_741_824.0;
     let ctx_f = f64::from(ctx);
@@ -180,7 +181,8 @@ pub fn glimmer_kv_gib(ctx: u32, slots: u32) -> f64 {
         single * f64::from(slots)
     } else {
         let paged_ctx = f64::from(ctx.div_ceil(256) * 256);
-        let swa_slots = 39.0 * swa_toks * f64::from(slots) * 1024.0 / GIB;
+        let slot_swa_toks = 2048.0 + 512.0;
+        let swa_slots = 39.0 * slot_swa_toks * f64::from(slots) * 1024.0 / GIB;
         let glob_pool = (13.0 * paged_ctx * f64::from(slots) * 1024.0 / GIB).min(52.0);
         single + swa_slots + glob_pool
     }
@@ -211,7 +213,42 @@ const ALL_HW_PLUS_CPU: &[&str] = &[
 
 const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
-const DIAR_HW: &[&str] = &["apple-silicon", "intel-arc", "nvidia-blackwell"];
+const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
+
+// NemoChonk consolidated HF checkpoint: Apple Silicon Metal, Blackwell / DGX Spark / N1X and
+// Ampere via CUDA TP=2/4 (single-GPU sm_86 cannot hold the ~52 GiB MXFP4+MXFP8 weights).
+const NEMO_CONSOLIDATED_HW: &[&str] = &[
+    "apple-silicon",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+];
+
+const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell", "nvidia-ampere"];
+
+// Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, AMD RDNA Wave32 Vulkan on Linux, native CUDA on
+// NVIDIA GPUs (`sm_86`/`sm_120a`/`sm_121a`).
+const TTS_HW: &[&str] = &[
+    "apple-silicon",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+];
+
+// Nemotron 3.5 Transcribe 30B-A4B: zero-cuBLAS CUDA (IQ4_NL / NVFP4 GGUF) plus the Linux Vulkan
+// AMD RDNA 3/3.5 Wave32 WMMA engine (F16 PEE encoder + IQ4_NL LLM GGUF).
+const TRANSCRIBE_30B_HW: &[&str] = &[
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+];
 
 const CUDA_HW: &[&str] = &[
     "nvidia-blackwell",
@@ -221,13 +258,6 @@ const CUDA_HW: &[&str] = &[
 ];
 
 const BLACKWELL_HW: &[&str] = &[
-    "nvidia-blackwell",
-    "nvidia-dgx-spark",
-    "nvidia-n1x",
-];
-
-const BLACKWELL_AND_APPLE_HW: &[&str] = &[
-    "apple-silicon",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
     "nvidia-n1x",
@@ -438,7 +468,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "near-lossless 8-bit (Q8P screened LM head on CUDA)",
+                notes: "near-lossless 8-bit (Q8P screened LM head on CUDA; 2x 3090 --tp 2 host PLE / 4x 3090 --tp 4 VramSharded PLE)",
             },
             QuantEntry {
                 name: "UD-IQ3_XXS",
@@ -976,13 +1006,13 @@ pub const MODELS: &[ModelSpec] = &[
         kind: ModelKind::Llm,
         arch: "inkling2_loop",
         params: "Looped Transformer",
-        kv_bytes_per_tok: 49_152.0,
+        kv_bytes_per_tok: 43_008.0,
         state_bytes_per_slot: 0.0,
-        fixed_gib: 0.70,
+        fixed_gib: 1.50,
         replicated_weight_frac: 0.10,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, DSpark speculative, HF safetensors on CUDA",
+        features: "vision, DSpark speculative, HF safetensors on CUDA; TP=2/4 on 24 GiB RTX 3090 (Q6_K/Q8_0)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -994,43 +1024,43 @@ pub const MODELS: &[ModelSpec] = &[
             },
             QuantEntry {
                 name: "BF16 (HF)",
-                weights_gib: 15.2,
+                weights_gib: 17.3,
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: CUDA_HW,
-                notes: "native HF safetensors directory on CUDA",
+                notes: "native HF safetensors directory on CUDA (18.2 GiB file, 17.3 GiB GPU weights + 0.6 GiB mtp.safetensors)",
             },
             QuantEntry {
                 name: "IQ4_XS",
-                weights_gib: 7.4,
+                weights_gib: 14.2,
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "compact 4-bit GGUF",
+                notes: "compact 4-bit GGUF (14.65 GiB file; fits 1x 24 GiB RTX 3090)",
             },
             QuantEntry {
                 name: "Q4_K_M",
-                weights_gib: 8.2,
+                weights_gib: 15.0,
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "balanced 4-bit GGUF",
+                notes: "balanced 4-bit GGUF (15.47 GiB file; fits 1x 24 GiB RTX 3090)",
             },
             QuantEntry {
                 name: "Q6_K",
-                weights_gib: 11.2,
+                weights_gib: 22.3,
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "high precision GGUF",
+                notes: "high precision GGUF (23.0 GiB file, 22.3 GiB GPU weights): TP=2 on 24 GiB RTX 3090",
             },
             QuantEntry {
                 name: "Q8_0",
-                weights_gib: 14.4,
+                weights_gib: 25.0,
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: ALL_HW,
-                notes: "near-lossless 8-bit GGUF",
+                notes: "near-lossless 8-bit GGUF (25.9 GiB file, 25.0 GiB GPU weights): TP=2 on RTX 3090, TP=4 for 256K+ context",
             },
         ],
     },
@@ -1179,18 +1209,62 @@ pub const MODELS: &[ModelSpec] = &[
         kv_bytes_per_tok: 5_940.0,
         state_bytes_per_slot: 30_408_704.0,
         fixed_gib: 1.50,
-        replicated_weight_frac: 0.06,
+        // Token embeddings (1.5 GiB) + router gate/down + routed up_proj + MTP fusion stay
+        // replicated; the LM head is vocabulary-parallel and all FFN/expert weights are sharded.
+        replicated_weight_frac: 0.035,
         supports_vision: false,
-        supports_tp: false,
-        features: "Mistral 5 Nano consolidated MXFP4 ShortcutMoE + GDP + DSA + depth-3 MTP + 1M ctx",
-        quants: &[QuantEntry {
-            name: "MXFP4+MXFP8",
-            weights_gib: 51.9,
-            recommended: true,
-            min_tp: 1,
-            hardware_ids: BLACKWELL_AND_APPLE_HW,
-            notes: "native Mistral consolidated-*.safetensors + depth-3 MTP on 96+ GB Apple Silicon (Metal 4), 96 GB RTX PRO 6000, and 128 GB DGX Spark",
-        }],
+        supports_tp: true,
+        features: "Mistral 5 Nano consolidated MXFP4 & GGUF ShortcutMoE + GDP + DSA + depth-3 MTP + NVMe expert streaming + 1M ctx; CUDA TP=2|4 (2x/4x 3090, A6000, 5090)",
+        quants: &[
+            QuantEntry {
+                name: "DMix-IQ2_XXS",
+                weights_gib: 24.9,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "GGUF (~2.8 GiB pinned Q5_K/Q6_K/Q8_0 trunk + ~21.7 GiB IQ2 routed experts); streams on 16–32 GiB Apple Silicon and runs 100%-resident on 36+ GiB Macs",
+            },
+            QuantEntry {
+                name: "DMix-Q2_K",
+                weights_gib: 28.2,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "48 GB Mac / 32 GB GPU GGUF (KL 0.0924; ~3.35 GiB pinned trunk + ~24.4 GiB Q2_K/IQ2 routed experts); streams on 16–36 GiB Apple Silicon and runs 100%-resident on 48+ GiB Macs",
+            },
+            QuantEntry {
+                name: "UD-Q2_K_XL",
+                weights_gib: 35.7,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "GGUF (~3.2 GiB pinned trunk + ~32.0 GiB routed experts); streams on 24–36 GiB Apple Silicon and runs 100%-resident on 48+ GiB Macs",
+            },
+            QuantEntry {
+                name: "UD-IQ3_XXS",
+                weights_gib: 38.5,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "GGUF (~3.3 GiB pinned trunk + ~34.7 GiB IQ3/MXFP4 routed experts); streams on 24–48 GiB Apple Silicon and runs 100%-resident on 64+ GiB Macs",
+            },
+            QuantEntry {
+                name: "MXFP4_MOE",
+                weights_gib: 49.7,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "GGUF (~4.3 GiB Q8_0 trunk + lossless native MXFP4 routed experts); streams on 32–64 GiB Apple Silicon and runs 100%-resident on 96+ GiB Macs",
+            },
+            QuantEntry {
+                name: "MXFP4+MXFP8",
+                weights_gib: 51.9,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: NEMO_CONSOLIDATED_HW,
+                notes: "native Mistral consolidated-*.safetensors + depth-3 MTP: 96+ GB Apple Silicon (Metal 4), 96 GB RTX PRO 6000, 128 GB DGX Spark; CUDA TP=2/4 on multi-GPU Ampere/Blackwell (4x RTX 3090, 2x A6000/5090)",
+            },
+        ],
     },
     // ── ASR ─────────────────────────────────────────────────────────────────
     ModelSpec {
@@ -1314,15 +1388,15 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "40-language ASR + speech translation, 1-hour audio, zero-cuBLAS CUDA",
+        features: "40-language ASR + speech translation, 1-hour audio; zero-cuBLAS CUDA and AMD RDNA 3/3.5 Vulkan WMMA (F16 PEE encoder + LLM GGUF)",
         quants: &[
             QuantEntry {
                 name: "IQ4_NL",
                 weights_gib: 18.2,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: CUDA_HW,
-                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE)",
+                hardware_ids: TRANSCRIBE_30B_HW,
+                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE) and AMD RDNA iGPUs/dGPUs with Vulkan",
             },
             QuantEntry {
                 name: "NVFP4",
@@ -1347,14 +1421,14 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "speaker diarisation only, does not transcribe: up to 8 speakers, offline whole recordings; Apple Silicon Metal, Intel Arc Vulkan and NVIDIA Blackwell CUDA (diarize, transcribe --diarizer, serve --diarizer)",
+        features: "speaker diarisation only, does not transcribe: up to 8 speakers, offline whole recordings; Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA (Ampere & Blackwell) (diarize, transcribe --diarizer, serve --diarizer)",
         quants: &[QuantEntry {
             name: "f16",
             weights_gib: 0.19,
             recommended: true,
             min_tp: 1,
             hardware_ids: DIAR_HW,
-            notes: "diariser only, use with --diarizer; f16 matrix weights; Apple Silicon Metal, Intel Arc Vulkan & NVIDIA Blackwell CUDA (RTX PRO 6000 / RTX 5090 / RTX 5060 Ti)",
+            notes: "diariser only, use with --diarizer; f16 matrix weights; Apple Silicon Metal, AMD RDNA 3.5 / Intel Arc Vulkan & NVIDIA CUDA (RTX 3090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti)",
         }],
     },
     ModelSpec {
@@ -1369,10 +1443,10 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "X-vector voice cloning, 24 kHz streaming PCM/WAV, .ttsc cache (Metal)",
+        features: "X-vector voice cloning, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / Vulkan / CUDA)",
         quants: &[
-            QuantEntry { name: "q8_0", weights_gib: 1.8, recommended: true, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "Q8_0 Talker/CP + F16 Vocoder (561 MiB .ttsc)" },
-            QuantEntry { name: "f16", weights_gib: 2.4, recommended: false, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "F16 Talker/CP/Vocoder (1.0 GiB .ttsc)" },
+            QuantEntry { name: "q8_0", weights_gib: 1.8, recommended: true, min_tp: 1, hardware_ids: TTS_HW, notes: "Q8_0 Talker/CP + F16 Vocoder (561 MiB .ttsc)" },
+            QuantEntry { name: "f16", weights_gib: 2.4, recommended: false, min_tp: 1, hardware_ids: TTS_HW, notes: "F16 Talker/CP/Vocoder (1.0 GiB .ttsc)" },
         ],
     },
     ModelSpec {
@@ -1387,10 +1461,10 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "9 preset voices, 24 kHz streaming PCM/WAV, .ttsc cache (Metal)",
+        features: "9 preset voices, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / Vulkan / CUDA)",
         quants: &[
-            QuantEntry { name: "q8_0", weights_gib: 1.8, recommended: true, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "Q8_0 Talker/CP + F16 Vocoder (561 MiB .ttsc)" },
-            QuantEntry { name: "f16", weights_gib: 2.4, recommended: false, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "F16 Talker/CP/Vocoder (1.0 GiB .ttsc)" },
+            QuantEntry { name: "q8_0", weights_gib: 1.8, recommended: true, min_tp: 1, hardware_ids: TTS_HW, notes: "Q8_0 Talker/CP + F16 Vocoder (561 MiB .ttsc)" },
+            QuantEntry { name: "f16", weights_gib: 2.4, recommended: false, min_tp: 1, hardware_ids: TTS_HW, notes: "F16 Talker/CP/Vocoder (1.0 GiB .ttsc)" },
         ],
     },
     ModelSpec {
@@ -1405,10 +1479,10 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "X-vector voice cloning, 24 kHz streaming PCM/WAV, .ttsc cache (Metal)",
+        features: "X-vector voice cloning, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / Vulkan / CUDA)",
         quants: &[
-            QuantEntry { name: "q8_0", weights_gib: 3.0, recommended: true, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "Q8_0 Talker/CP + F16 Vocoder (1.5 GiB .ttsc)" },
-            QuantEntry { name: "f16", weights_gib: 4.5, recommended: false, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "F16 Talker/CP/Vocoder" },
+            QuantEntry { name: "q8_0", weights_gib: 3.0, recommended: true, min_tp: 1, hardware_ids: TTS_HW, notes: "Q8_0 Talker/CP + F16 Vocoder (1.5 GiB .ttsc)" },
+            QuantEntry { name: "f16", weights_gib: 4.5, recommended: false, min_tp: 1, hardware_ids: TTS_HW, notes: "F16 Talker/CP/Vocoder" },
         ],
     },
     ModelSpec {
@@ -1423,10 +1497,10 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "9 preset voices + style instruct, 24 kHz streaming PCM/WAV, .ttsc cache (Metal)",
+        features: "9 preset voices + style instruct, 24 kHz streaming PCM/WAV, .ttsc cache (Metal / Vulkan / CUDA)",
         quants: &[
-            QuantEntry { name: "q8_0", weights_gib: 3.0, recommended: true, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "Q8_0 Talker/CP + F16 Vocoder (1.5 GiB .ttsc)" },
-            QuantEntry { name: "f16", weights_gib: 4.5, recommended: false, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "F16 Talker/CP/Vocoder" },
+            QuantEntry { name: "q8_0", weights_gib: 3.0, recommended: true, min_tp: 1, hardware_ids: TTS_HW, notes: "Q8_0 Talker/CP + F16 Vocoder (1.5 GiB .ttsc)" },
+            QuantEntry { name: "f16", weights_gib: 4.5, recommended: false, min_tp: 1, hardware_ids: TTS_HW, notes: "F16 Talker/CP/Vocoder" },
         ],
     },
 ];
@@ -1449,6 +1523,13 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
     if model.arch == "muse-glimmer" {
         let kv_scale = if tp <= 1.0 { 1.0 } else { 0.5 }; // TP>=2 shards/replicates to 1 local KV head
         return weights_per_gpu + glimmer_kv_gib(ctx, slots) * kv_scale + model.fixed_gib;
+    }
+    if model.arch == "nemochonk" {
+        // Single MQA KV head + indexer caches are replicated per rank; GDP state and routed
+        // experts are sharded. Fixed workspace/prefix-ring overhead stays per rank.
+        let kv_gib = model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB;
+        let state_gib = model.state_bytes_per_slot * slots as f64 / GIB / tp;
+        return weights_per_gpu + kv_gib + state_gib + model.fixed_gib;
     }
     if model.kind == ModelKind::Tts {
         return quant.weights_gib + model.fixed_gib;
@@ -1747,8 +1828,12 @@ mod tests {
                 }
                 continue;
             }
-            let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 }
-                + usize::from(matches!(hw.id, "apple-silicon" | "intel-arc" | "nvidia-blackwell"));
+            let has_30b = CUDA_HW.contains(&hw.id) || matches!(hw.id, "amd-rdna-apu" | "amd-rdna-dgpu");
+            let expected = if has_30b { 6 } else { 5 }
+                + usize::from(matches!(
+                    hw.id,
+                    "apple-silicon" | "amd-rdna-apu" | "amd-rdna-dgpu" | "intel-arc" | "nvidia-blackwell" | "nvidia-ampere"
+                ));
             assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
@@ -1756,7 +1841,14 @@ mod tests {
                     continue;
                 }
                 let is_30b = id == "nemotron-3.5-transcribe-30b-a4b";
-                assert_eq!(row["quantizations"].as_array().unwrap().len(), if is_30b { 2 } else { 4 });
+                let want_quants = if !is_30b {
+                    4
+                } else if CUDA_HW.contains(&hw.id) {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(row["quantizations"].as_array().unwrap().len(), want_quants, "{} {id}", hw.id);
                 assert_eq!(row["supports_translate"], id == "whisper-large-v3" || is_30b);
                 let recommended: Vec<_> = row["quantizations"].as_array().unwrap().iter()
                     .filter(|q| q["recommended"] == true).map(|q| q["name"].as_str().unwrap()).collect();
@@ -1766,13 +1858,16 @@ mod tests {
     }
 
     #[test]
-    fn diariser_is_listed_on_apple_intel_and_blackwell() {
+    fn diariser_is_listed_on_apple_amd_intel_and_cuda() {
         for hw in HARDWARE_TARGETS {
             let filter = CatalogFilter { hardware: Some(hw.id.into()), kind: Some(ModelKind::Asr), json: true, ..Default::default() };
             let v: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
             let rows = v["hardware"][0]["models"]["asr"].as_array().unwrap();
             let row = rows.iter().find(|r| r["id"] == "nemotron-3-diarization");
-            if matches!(hw.id, "apple-silicon" | "intel-arc" | "nvidia-blackwell") {
+            if matches!(
+                hw.id,
+                "apple-silicon" | "amd-rdna-apu" | "amd-rdna-dgpu" | "intel-arc" | "nvidia-blackwell" | "nvidia-ampere"
+            ) {
                 let row = row.unwrap_or_else(|| panic!("{} must list the diariser", hw.id));
                 assert_eq!(row["transcribes"], false);
                 assert_eq!(row["supports_translate"], false);
@@ -1800,7 +1895,7 @@ mod tests {
     }
 
     #[test]
-    fn tts_catalog_matches_apple_silicon_scope_and_notes() {
+    fn tts_catalog_matches_apple_silicon_and_cuda_scope_and_notes() {
         assert_eq!(ModelKind::parse("tts").unwrap(), ModelKind::Tts);
         assert_eq!(ModelKind::parse("speak").unwrap(), ModelKind::Tts);
         assert_eq!(ModelKind::parse("voice").unwrap(), ModelKind::Tts);
@@ -1808,19 +1903,21 @@ mod tests {
         assert_eq!(ModelKind::parse("speech").unwrap(), ModelKind::Asr);
         assert_eq!(ModelKind::parse("audio").unwrap(), ModelKind::Asr);
 
-        let apple_json: Value = serde_json::from_str(&render_catalog(&CatalogFilter {
-            hardware: Some("apple-silicon".into()),
-            kind: Some(ModelKind::Tts),
-            json: true,
-            ..Default::default()
-        }).unwrap()).unwrap();
-        assert!(apple_json["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".ttsc"));
-        let rows = apple_json["hardware"][0]["models"]["tts"].as_array().unwrap();
-        assert_eq!(rows.len(), 4);
-        let total_quants: usize = rows.iter().map(|r| r["quantizations"].as_array().unwrap().len()).sum();
-        assert_eq!(total_quants, 8);
+        for hw_id in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"] {
+            let json: Value = serde_json::from_str(&render_catalog(&CatalogFilter {
+                hardware: Some(hw_id.into()),
+                kind: Some(ModelKind::Tts),
+                json: true,
+                ..Default::default()
+            }).unwrap()).unwrap();
+            assert!(json["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".ttsc"));
+            let rows = json["hardware"][0]["models"]["tts"].as_array().unwrap();
+            assert_eq!(rows.len(), 4, "{hw_id}");
+            let total_quants: usize = rows.iter().map(|r| r["quantizations"].as_array().unwrap().len()).sum();
+            assert_eq!(total_quants, 8, "{hw_id}");
+        }
 
-        for hw in HARDWARE_TARGETS.iter().filter(|h| h.id != "apple-silicon") {
+        for hw in HARDWARE_TARGETS.iter().filter(|h| !TTS_HW.contains(&h.id)) {
             let other: Value = serde_json::from_str(&render_catalog(&CatalogFilter {
                 hardware: Some(hw.id.into()),
                 kind: Some(ModelKind::Tts),

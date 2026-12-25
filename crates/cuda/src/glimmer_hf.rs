@@ -565,7 +565,7 @@ pub fn glimmer_hf_budget(
 
     let n_swa = cfg.is_swa.iter().filter(|&&b| b).count();
     let n_global = cfg.n_layers - n_swa;
-    let swa_ring = cfg.sliding_window.saturating_add(32);
+    let swa_ring = cfg.sliding_window.saturating_add(64).next_multiple_of(32);
     let swa_kv = (n_swa * swa_ring * 2 * cfg.head_count_kv * cfg.head_dim * 2) as u64;
     let glob_fp16 = (n_global * (ctx as usize) * 2 * cfg.head_count_kv * cfg.head_dim * 2) as u64;
     let force_q8 = kv_q8_override
@@ -576,6 +576,9 @@ pub fn glimmer_hf_budget(
     let kv_bytes = if slots == 1 {
         swa_kv + glob_kv
     } else {
+        let slot_swa_extra = if cfg.sliding_window >= 1024 { 512 } else { 64 };
+        let slot_swa_ring = cfg.sliding_window.saturating_add(slot_swa_extra).next_multiple_of(32);
+        let slot_swa_kv = (n_swa * slot_swa_ring * 2 * cfg.head_count_kv * cfg.head_dim * 2) as u64;
         let paged_ctx = (ctx as u64).div_ceil(256) * 256;
         let paged_glob_fp16 = n_global as u64
             * paged_ctx
@@ -590,7 +593,7 @@ pub fn glimmer_hf_budget(
         };
         let paged_pool = (paged_glob_per_slot.saturating_mul(slots as u64)).min(52u64 << 30);
         (swa_kv + glob_kv)
-            .saturating_add(swa_kv.saturating_mul(slots as u64))
+            .saturating_add(slot_swa_kv.saturating_mul(slots as u64))
             .saturating_add(paged_pool)
     };
     let fixed_bytes = 890u64 << 20; // scratch + split-K + prefix banks

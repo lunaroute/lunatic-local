@@ -18,16 +18,35 @@ const PF_SPLIT_K: u32 = 4;
 const PF_MOE_BN_TINY: u32 = 16;
 const PF_MOE_BN_SMALL: u32 = 32;
 const PF_MOE_BN_LARGE: u32 = 64;
-const PF_MOE_16_THRESH: usize = 64;
 const PF_MOE_64_THRESH: usize = 768;
 
-/// Effective prefill chunk buffer capacity (`PF_CHUNK = 2048` default; `QWEN4_PF_NCAP=64..=4096` overrides).
+/// Effective prefill chunk buffer capacity (`PF_CHUNK = 2048` default; `4096` on macOS UMA with
+/// >= 3 GiB working-set headroom; `QWEN4_PF_NCAP=64..=4096` overrides).
+#[allow(dead_code)]
 pub fn pf_ncap() -> usize {
     std::env::var("QWEN4_PF_NCAP")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&v| (64..=IDX_RAW_RING).contains(&v))
         .unwrap_or(PF_CHUNK)
+}
+
+pub fn pf_ncap_for(gpu: &Gpu, sc_bytes: u64, is_moe_streaming: bool) -> usize {
+    if let Some(v) = std::env::var("QWEN4_PF_NCAP")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| (64..=IDX_RAW_RING).contains(&v))
+    {
+        return v;
+    }
+    if cfg!(target_os = "macos")
+        && !is_moe_streaming
+        && gpu.device_local_heap_bytes() >= sc_bytes.saturating_add(3072 << 20)
+    {
+        IDX_RAW_RING
+    } else {
+        PF_CHUNK
+    }
 }
 
 /// Cap a prefill chunk starting at `pos` so `PF_OP_IDX_K_POOL` Pass 0 never wraps the `4096`-slot
@@ -47,11 +66,9 @@ fn moe_bn_for(n: usize) -> u32 {
         Some(PF_MOE_BN_TINY) if cfg!(target_os = "macos") => return PF_MOE_BN_TINY,
         _ => {}
     }
-    // Metal: BN=64 is slower than BN=32 at every chunk size measured (M3 Max, 769..4096 tokens).
-    if n > PF_MOE_64_THRESH && !cfg!(target_os = "macos") {
+    // Metal: BN=64 (`USE_SG1_MPP` 2x weight reuse!) for large chunks > 768, BN=32 uniformly for <= 768!
+    if n > PF_MOE_64_THRESH {
         PF_MOE_BN_LARGE
-    } else if cfg!(target_os = "macos") && n <= PF_MOE_16_THRESH {
-        PF_MOE_BN_TINY
     } else {
         PF_MOE_BN_SMALL
     }
@@ -94,6 +111,7 @@ enum PfStep {
         m: u32,
         k: u32,
         k_exp: u32,
+        bm: u32,
         bar: bool,
     },
     /// Chunkwise GDN: (pipe, gdn_idx, bar)
@@ -119,6 +137,8 @@ enum PfStep {
     HcLo { pi: usize, lr: u32, stride: u32, hc: u32, inv_hc: f32, bar: bool },
     /// MOE_SORT_TILES: needs total_slots = n * k_exp in push a0 and adaptive bn in push a2
     MoeSort { pi: usize, k_exp: u32, n_exp: u32, inv_off: u32, bar: bool },
+    /// MOE_GATHER_X_F16: gathers `[n, k]` FP16 into `[n * k_exp + 32, k]` FP16 when `moe_bn == 32`
+    MoeGatherX { pi: usize, k_exp: u32, k: u32, bar: bool },
     /// IDX_K_POOL pass 0 (gx=n) or pass 1 (gx=(n+3)/4 + 1)
     IdxPool { pi: usize, layer: u32, pass: u32, bar: bool },
     /// F32->F16 pack: total_pairs = n * k / 2
@@ -153,6 +173,7 @@ pub(crate) struct Qwen4Prefill {
     n_cap: usize,
     chunk_override: Option<usize>,
     big0_bytes: usize,
+    n_expert: u32,
     n_head: u32,
     n_kv: u32,
     hd: u32,
@@ -191,6 +212,7 @@ impl Qwen4Prefill {
         i_idx_raw: usize,
         i_idx_pool: usize,
         gdn_f16: bool,
+        n_cap_target: usize,
         df2_taps: Option<(&Buf, &[usize])>,
     ) -> Result<Self> {
         let e = cfg.n_embd as usize;
@@ -220,7 +242,7 @@ impl Qwen4Prefill {
         let wave32 = use_qsa_wave32(gpu);
         let allow_sparse = gpu.coopmat.f16_m == 8 || (wave32 && nh == nkv * 8 && hd == 256
             && idx_h == 4 && idx_hd == 128 && top_blk == 512);
-        let cap = if wave32 { pf_ncap().min(512) } else { pf_ncap() };
+        let cap = if wave32 { n_cap_target.min(512) } else { n_cap_target };
         let n_cap = (ctx as usize).min(cap).max(64);
 
         let mut bufs: Vec<Buf> = Vec::new();
@@ -233,18 +255,18 @@ impl Qwen4Prefill {
         let i_pf_res_hc = alloc_f32(&mut bufs, gpu, n_cap * hc_dim)?;
         let i_pf_tok_emb = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_pf_ple_emb = alloc_f32(&mut bufs, gpu, n_cap * cfg.ple_emb_dim().max(1) as usize)?;
-        let i_pf_xn_f16 = alloc_bytes(&mut bufs, gpu, (n_cap * hc_dim * 2) as u64)?;
+        let i_pf_xn_f16 = alloc_bytes(&mut bufs, gpu, ((n_cap + 64) * hc_dim * 2) as u64)?;
         // Adaptive split-K: sk=4 when n<=512 (<= 2048 rows), sk=1 when n>512 (<= n_cap rows)
         let i_pf_lo_part = alloc_f32(&mut bufs, gpu, n_cap.max(PF_SPLIT_K as usize * 512) * (hc_lr + hc))?;
-        let i_pf_lo_f16 = alloc_bytes(&mut bufs, gpu, (n_cap * hc_lr * 2) as u64)?;
+        let i_pf_lo_f16 = alloc_bytes(&mut bufs, gpu, ((n_cap + 64) * hc_lr * 2) as u64)?;
         // Packed [inject_w (0..n_cap*hc) | inv_slots (inv_off..inv_off+n_cap*k_exp)]
         let inv_off = (n_cap * hc) as u32;
         let i_pf_inj_inv = alloc_f32(&mut bufs, gpu, n_cap * hc + n_cap * k_exp)?;
         let i_pf_cur_f32 = alloc_f32(&mut bufs, gpu, n_cap * e)?;
-        let i_pf_cur_f16 = alloc_bytes(&mut bufs, gpu, (n_cap * e * 2) as u64)?;
+        let i_pf_cur_f16 = alloc_bytes(&mut bufs, gpu, ((n_cap + 64) * e * 2) as u64)?;
 
         // Unioned large scratch buffers (reused across PLE / GDN / QSA / MoE / MTP)
-        let big0_elems = n_cap * qkvz_dim.max(hc_dim);
+        let big0_elems = (n_cap * qkvz_dim.max(hc_dim)).max((n_cap * k_exp + 64) * e.div_ceil(2));
         let big0_bytes = big0_elems * 4;
         let i_big0 = alloc_f32(&mut bufs, gpu, big0_elems)?;
         let i_big1 = alloc_f32(&mut bufs, gpu, n_cap * conv_dim.max(hc_dim))?;
@@ -252,13 +274,13 @@ impl Qwen4Prefill {
         let i_med0 = alloc_bytes(
             &mut bufs,
             gpu,
-            (n_cap * k_exp * n_ff * 2)
-                .max(n_cap * (nh * hd).max(val_dim).max(cfg.ple_emb_dim() as usize) * 2) as u64,
+            ((n_cap * k_exp + 64) * n_ff * 2)
+                .max((n_cap + 64) * (nh * hd).max(val_dim).max(cfg.ple_emb_dim() as usize) * 2) as u64,
         )?;
         let i_attn_out = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_k_in = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(2 * n_ff_sh))?;
         let i_v_in = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(n_ff_sh))?;
-        let i_sh_mid_f16 = alloc_bytes(&mut bufs, gpu, (n_cap * n_ff_sh * 2) as u64)?;
+        let i_sh_mid_f16 = alloc_bytes(&mut bufs, gpu, ((n_cap + 64) * n_ff_sh * 2) as u64)?;
         let i_ba = alloc_f32(&mut bufs, gpu, n_cap * 2 * nv)?;
         let i_gb = alloc_f32(&mut bufs, gpu, n_cap * 2 * nv)?;
         let i_idx_k = alloc_f32(&mut bufs, gpu, n_cap * idx_hd)?;
@@ -716,12 +738,59 @@ impl Qwen4Prefill {
                     Ok([pool_p, st0, st1])
                 }
             };
-            let pg = mk_moe_pipes(&mut pipes, 0, &blk.w_gate_exps, &bufs[i_pf_cur_f16], dummy, &bufs[i_big2])?;
-            let pu = mk_moe_pipes(&mut pipes, 1, &blk.w_up_exps, &bufs[i_pf_cur_f16], &bufs[i_big2], &bufs[i_med0])?;
+            let can_fuse_gu = cfg!(target_os = "macos")
+                && !gpu.has_nax()
+                && blk.w_gate_exps.canon == blk.w_up_exps.canon
+                && blk.w_gate_exps.canon != Canonical::Nvfp4
+                && blk.w_gate_exps.exp_c_bytes == blk.w_up_exps.exp_c_bytes
+                && blk.w_gate_exps.exp_p_bytes == blk.w_up_exps.exp_p_bytes
+                && blk.w_gate_exps.pinned_params == blk.w_up_exps.pinned_params
+                && !matches!(std::env::var("LUNATIC_NO_FUSED_MOE_GU").ok().as_deref(), Some("1" | "true"));
+            if can_fuse_gu {
+                let p_gx = push_pipe(
+                    &mut pipes,
+                    pipe_q4_pf_op(gpu, PF_OP_MOE_GATHER_X_F16, &bufs[i_pf_cur_f16], &bufs[i_sslots], &bufs[i_big0], dummy, dummy, dummy)?,
+                );
+                trunk_steps.push(PfStep::MoeGatherX {
+                    pi: p_gx,
+                    k_exp: k_exp as u32,
+                    k: e as u32,
+                    bar: true,
+                });
+                let fmt = moe_fmt(blk.w_gate_exps.canon)?;
+                let wg = &blk.w_gate_exps;
+                let wu = &blk.w_up_exps;
+                let build_gu = |pipes: &mut Vec<Pipe>, gci: usize, gpi: usize, uci: usize, upi: usize| -> Result<(usize, usize, usize)> {
+                    let p32 = push_pipe(pipes, pipe_q4_moe_gate_up_strided(gpu, fmt, PF_MOE_BN_SMALL, wg.exp_c_bytes, wg.exp_p_bytes, wg.pinned_params, &keep[gci], &keep[gpi], &keep[uci], &keep[upi], &bufs[i_big0], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_med0], pf_tab)?);
+                    let p64 = push_pipe(pipes, pipe_q4_moe_gate_up_strided(gpu, fmt, PF_MOE_BN_LARGE, wg.exp_c_bytes, wg.exp_p_bytes, wg.pinned_params, &keep[gci], &keep[gpi], &keep[uci], &keep[upi], &bufs[i_big0], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_med0], pf_tab)?);
+                    let p16 = push_pipe(pipes, pipe_q4_moe_gate_up_strided(gpu, fmt, PF_MOE_BN_TINY, wg.exp_c_bytes, wg.exp_p_bytes, wg.pinned_params, &keep[gci], &keep[gpi], &keep[uci], &keep[upi], &bufs[i_pf_cur_f16], &bufs[i_sslots], &bufs[i_ttab], &bufs[i_med0], pf_tab)?);
+                    Ok((p16, p32, p64))
+                };
+                let pool_gu = build_gu(&mut pipes, wg.ci, wg.pi, wu.ci, wu.pi)?;
+                let pgu = if wg.exp_c_bytes == 0 {
+                    [pool_gu, pool_gu, pool_gu]
+                } else {
+                    let st0 = build_gu(&mut pipes, wg.stage_ci[0], wg.stage_pi[0], wu.stage_ci[0], wu.stage_pi[0])?;
+                    let st1 = if wg.stage_ci[1] == wg.stage_ci[0]
+                        && wg.stage_pi[1] == wg.stage_pi[0]
+                        && wu.stage_ci[1] == wu.stage_ci[0]
+                        && wu.stage_pi[1] == wu.stage_pi[0]
+                    {
+                        st0
+                    } else {
+                        build_gu(&mut pipes, wg.stage_ci[1], wg.stage_pi[1], wu.stage_ci[1], wu.stage_pi[1])?
+                    };
+                    [pool_gu, st0, st1]
+                };
+                trunk_steps.push(PfStep::Moe { layer_idx: il, pipes_by_src: pgu, m: n_ff as u32, k: e as u32, k_exp: k_exp as u32, bm: 64, bar: true });
+            } else {
+                let pg = mk_moe_pipes(&mut pipes, 0, &blk.w_gate_exps, &bufs[i_pf_cur_f16], dummy, &bufs[i_big2])?;
+                let pu = mk_moe_pipes(&mut pipes, 1, &blk.w_up_exps, &bufs[i_pf_cur_f16], &bufs[i_big2], &bufs[i_med0])?;
+                trunk_steps.push(PfStep::Moe { layer_idx: il, pipes_by_src: pg, m: n_ff as u32, k: e as u32, k_exp: k_exp as u32, bm: 128, bar: true });
+                trunk_steps.push(PfStep::Moe { layer_idx: il, pipes_by_src: pu, m: n_ff as u32, k: e as u32, k_exp: k_exp as u32, bm: 128, bar: true });
+            }
             let pd = mk_moe_pipes(&mut pipes, 2, &blk.w_down_exps, &bufs[i_med0], &bufs[i_exp_rw], &bufs[i_big0])?;
-            trunk_steps.push(PfStep::Moe { layer_idx: il, pipes_by_src: pg, m: n_ff as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
-            trunk_steps.push(PfStep::Moe { layer_idx: il, pipes_by_src: pu, m: n_ff as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
-            trunk_steps.push(PfStep::Moe { layer_idx: il, pipes_by_src: pd, m: e as u32, k: n_ff as u32, k_exp: k_exp as u32, bar: true });
+            trunk_steps.push(PfStep::Moe { layer_idx: il, pipes_by_src: pd, m: e as u32, k: n_ff as u32, k_exp: k_exp as u32, bm: 128, bar: true });
 
             // Fused MoE gather-sum + shared-expert gate + HC combine (+ next layer Attn HC_NORM_F16 when no PLE intervenes!)
             let fuse_next = il + 1 < blocks.len() && blocks[il + 1].ple.is_none();
@@ -834,6 +903,7 @@ impl Qwen4Prefill {
             n_cap,
             chunk_override: None,
             big0_bytes,
+            n_expert: n_exp as u32,
             n_head: nh as u32,
             n_kv: nkv as u32,
             hd: hd as u32,
@@ -893,6 +963,11 @@ impl Qwen4Prefill {
 
     pub(crate) fn max_union_groups(&self) -> usize {
         self.n_cap.div_ceil(4)
+    }
+
+    /// `QsaFaSparse` workgroups along the head axis: one per 8 query heads of each KV head.
+    fn sparse_head_groups(&self) -> u32 {
+        self.n_kv * (self.n_head / self.n_kv).div_ceil(8)
     }
 
     pub(crate) fn allow_sparse(&self) -> bool {
@@ -1029,7 +1104,6 @@ impl Qwen4Prefill {
             let n32 = n as u32;
             let moe_bn = moe_bn_for(n);
             let (use_bn16, use_bn64) = (moe_bn == PF_MOE_BN_TINY, moe_bn == PF_MOE_BN_LARGE);
-            let moe_bm = 128u32;
             let hc_sk = if n <= 512 { PF_SPLIT_K } else { 1u32 };
             let max_pool = self.ctx / 4;
             let q_sub_raw = (self.big0_bytes / (max_pool as usize * 2)).min(n).max(32);
@@ -1093,12 +1167,12 @@ impl Qwen4Prefill {
                                 let mut moe_pushes: Vec<Vec<u8>> = Vec::with_capacity(moe_slice.len());
                                 let mut moe_meta: Vec<(usize, u32, u32, bool)> = Vec::with_capacity(moe_slice.len());
                                 for mst in moe_slice {
-                                    if let PfStep::Moe { pipes_by_src, m, k, k_exp, bar, .. } = mst {
+                                    if let PfStep::Moe { pipes_by_src, m, k, k_exp, bm, bar, .. } = mst {
                                         let (pi16, pi32, pi64) = pipes_by_src[src_idx];
                                         let pi = if use_bn64 { pi64 } else if use_bn16 { pi16 } else { pi32 };
                                         let pc = PcQ4MoeMm { m: *m, k: *k, k_exp: *k_exp };
                                         moe_pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                                        moe_meta.push((pi, m.div_ceil(moe_bm), n_active_tiles.max(1), *bar));
+                                        moe_meta.push((pi, m.div_ceil(*bm), n_active_tiles.max(1), *bar));
                                     }
                                 }
                                 let items: Vec<Item> = moe_meta
@@ -1171,7 +1245,7 @@ impl Qwen4Prefill {
                                 cur_meta.push((*pi_idx_union, max_seg_grp, 1, n_segs, true));
                                 let pc_sp = PcQ4QsaFaSparse { layer: *qsa_idx, ctx: self.ctx, n_head: self.n_head, n_kv: self.n_kv, n_tokens: 0, top_blk: self.top_blk, scale: 1.0 / (self.hd as f32).sqrt() };
                                 cur_pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                                cur_meta.push((*pi_sparse, max_seg_grp, self.n_kv, n_segs, true));
+                                cur_meta.push((*pi_sparse, max_seg_grp, self.sparse_head_groups(), n_segs, true));
                             } else {
                                 let mut q_off = 0u32;
                                 while q_off < n32 {
@@ -1190,7 +1264,7 @@ impl Qwen4Prefill {
                                 cur_meta.push((*pi_idx_union, n_grp, 1, 1, true));
                                 let pc_sp = PcQ4QsaFaSparse { layer: *qsa_idx, ctx: self.ctx, n_head: self.n_head, n_kv: self.n_kv, n_tokens: n32, top_blk: self.top_blk, scale: 1.0 / (self.hd as f32).sqrt() };
                                 cur_pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                                cur_meta.push((*pi_sparse, n_grp, self.n_kv, 1, true));
+                                cur_meta.push((*pi_sparse, n_grp, self.sparse_head_groups(), 1, true));
                             }
                         }
                     }
@@ -1206,6 +1280,13 @@ impl Qwen4Prefill {
                     PfStep::MoeSort { pi, k_exp, n_exp, inv_off, bar } => {
                         cur_pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, n32 * *k_exp, *n_exp, moe_bn, *inv_off, 0, 0.0, 0.0));
                         cur_meta.push((*pi, 1, 1, 1, *bar));
+                    }
+                    PfStep::MoeGatherX { pi, k_exp, k, bar } => {
+                        if !use_bn16 {
+                            let c4 = k / 8;
+                            cur_pushes.push(q4_op_push(PF_OP_MOE_GATHER_X_F16, n32 * *k_exp, *k_exp, c4, 0, 0, 0.0, 0.0));
+                            cur_meta.push((*pi, c4.div_ceil(256), n32 * *k_exp + 64, 1, *bar));
+                        }
                     }
                     PfStep::IdxPool { pi, layer, pass, bar } => {
                         if is_seg {
@@ -1266,7 +1347,6 @@ impl Qwen4Prefill {
             let n32 = n as u32;
             let moe_bn = moe_bn_for(n);
             let (use_bn16, use_bn64) = (moe_bn == PF_MOE_BN_TINY, moe_bn == PF_MOE_BN_LARGE);
-            let moe_bm = 128u32;
             let hc_sk = if n <= 512 { PF_SPLIT_K } else { 1u32 };
             let max_pool = self.ctx / 4;
             let q_sub_raw = (self.big0_bytes / (max_pool as usize * 2)).min(n).max(32);
@@ -1285,13 +1365,13 @@ impl Qwen4Prefill {
                             pushes.push(bytemuck::bytes_of(&pc).to_vec());
                             meta.push((p_sel, m.div_ceil(eff_bm), n_eff.div_ceil(eff_bn), eff_sk, *bar));
                         }
-                        PfStep::Moe { pipes_by_src, m, k, k_exp, bar, .. } => {
+                        PfStep::Moe { pipes_by_src, m, k, k_exp, bm, bar, .. } => {
                             let (pi16, pi32, pi64) = pipes_by_src[0];
                             let pi = if use_bn64 { pi64 } else if use_bn16 { pi16 } else { pi32 };
                             let pc = PcQ4MoeMm { m: *m, k: *k, k_exp: *k_exp };
-                            let max_tiles = (256u32 + (n32 * *k_exp) / moe_bn + 1).min(n32 * *k_exp);
+                            let max_tiles = (self.n_expert + (n32 * *k_exp) / moe_bn + 1).min(n32 * *k_exp);
                             pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                            meta.push((pi, m.div_ceil(moe_bm), max_tiles, 1, *bar));
+                            meta.push((pi, m.div_ceil(*bm), max_tiles, 1, *bar));
                         }
                         PfStep::Gdn { pi, gdn_idx, bar } => {
                             let pc = PcQ4GdnChunk {
@@ -1352,7 +1432,7 @@ impl Qwen4Prefill {
                                         scale: 1.0 / (self.hd as f32).sqrt(),
                                     };
                                     pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                                    meta.push((*pi_sparse, max_seg_grp, self.n_kv, n_segs, true));
+                                    meta.push((*pi_sparse, max_seg_grp, self.sparse_head_groups(), n_segs, true));
                                 } else {
                                     let mut q_off = 0u32;
                                     while q_off < n32 {
@@ -1383,7 +1463,7 @@ impl Qwen4Prefill {
                                         scale: 1.0 / (self.hd as f32).sqrt(),
                                     };
                                     pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                                    meta.push((*pi_sparse, n_grp, self.n_kv, 1, true));
+                                    meta.push((*pi_sparse, n_grp, self.sparse_head_groups(), 1, true));
                                 }
                             }
                         }
@@ -1399,6 +1479,13 @@ impl Qwen4Prefill {
                         PfStep::MoeSort { pi, k_exp, n_exp, inv_off, bar } => {
                             pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, n32 * *k_exp, *n_exp, moe_bn, *inv_off, 0, 0.0, 0.0));
                             meta.push((*pi, 1, 1, 1, *bar));
+                        }
+                        PfStep::MoeGatherX { pi, k_exp, k, bar } => {
+                            if !use_bn16 {
+                                let c4 = k / 8;
+                                pushes.push(q4_op_push(PF_OP_MOE_GATHER_X_F16, n32 * *k_exp, *k_exp, c4, 0, 0, 0.0, 0.0));
+                                meta.push((*pi, c4.div_ceil(256), n32 * *k_exp + 64, 1, *bar));
+                            }
                         }
                         PfStep::IdxPool { pi, layer, pass, bar } => {
                             if is_seg {
@@ -1471,7 +1558,6 @@ impl Qwen4Prefill {
         let n32 = n as u32;
         let moe_bn = moe_bn_for(n);
         let (use_bn16, use_bn64) = (moe_bn == PF_MOE_BN_TINY, moe_bn == PF_MOE_BN_LARGE);
-        let moe_bm = 128u32;
         let hc_sk = if n <= 512 { PF_SPLIT_K } else { 1u32 };
         let use_sparse = self.allow_sparse && (pos0 + n) > (self.top_blk as usize * 4 + 2);
         let max_pool = self.ctx / 4;
@@ -1504,14 +1590,14 @@ impl Qwen4Prefill {
                     };
                     tagged.push((tag, p_sel, m.div_ceil(eff_bm), n_eff.div_ceil(eff_bn), eff_sk, *bar));
                 }
-                PfStep::Moe { pipes_by_src, m, k, k_exp, bar, .. } => {
+                PfStep::Moe { pipes_by_src, m, k, k_exp, bm, bar, .. } => {
                     let (pi16, pi32, pi64) = pipes_by_src[0];
                     let pi = if use_bn64 { pi64 } else if use_bn16 { pi16 } else { pi32 };
                     let pc = PcQ4MoeMm { m: *m, k: *k, k_exp: *k_exp };
-                    let max_tiles = (256u32 + (n32 * *k_exp) / moe_bn + 1).min(n32 * *k_exp);
+                    let max_tiles = (self.n_expert + (n32 * *k_exp) / moe_bn + 1).min(n32 * *k_exp);
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
                     let tag = if *m < *k { "moe_gate_up" } else { "moe_down" };
-                    tagged.push((tag, pi, m.div_ceil(moe_bm), max_tiles, 1, *bar));
+                    tagged.push((tag, pi, m.div_ceil(*bm), max_tiles, 1, *bar));
                 }
                 PfStep::Gdn { pi, gdn_idx, bar } => {
                     let pc = PcQ4GdnChunk { block: *gdn_idx, n_v_heads: self.n_v_heads, n_k_heads: self.n_k_heads, conv_dim: self.conv_dim, snap_stride: self.gdn_state_elems, n_tokens: n32 };
@@ -1547,7 +1633,7 @@ impl Qwen4Prefill {
                         tagged.push(("qsa_idx_union", *pi_idx_union, n_grp, 1, 1, true));
                         let pc_sp = PcQ4QsaFaSparse { layer: *qsa_idx, ctx: self.ctx, n_head: self.n_head, n_kv: self.n_kv, n_tokens: n32, top_blk: self.top_blk, scale: 1.0 / (self.hd as f32).sqrt() };
                         pushes.push(bytemuck::bytes_of(&pc_sp).to_vec());
-                        tagged.push(("qsa_fa_sparse", *pi_sparse, n_grp, self.n_kv, 1, true));
+                        tagged.push(("qsa_fa_sparse", *pi_sparse, n_grp, self.sparse_head_groups(), 1, true));
                     }
                 }
                 PfStep::Op { pi, push, gx, gy_is_n, bar } => {
@@ -1572,6 +1658,13 @@ impl Qwen4Prefill {
                 PfStep::MoeSort { pi, k_exp, n_exp, inv_off, bar } => {
                     pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, n32 * *k_exp, *n_exp, moe_bn, *inv_off, 0, 0.0, 0.0));
                     tagged.push(("moe_sort", *pi, 1, 1, 1, *bar));
+                }
+                PfStep::MoeGatherX { pi, k_exp, k, bar } => {
+                    if !use_bn16 {
+                        let c4 = k / 8;
+                        pushes.push(q4_op_push(PF_OP_MOE_GATHER_X_F16, n32 * *k_exp, *k_exp, c4, 0, 0, 0.0, 0.0));
+                        tagged.push(("moe_gather_x", *pi, c4.div_ceil(256), n32 * *k_exp + 64, 1, *bar));
+                    }
                 }
                 PfStep::IdxPool { pi, layer, pass, bar } => {
                     pushes.push(q4_op_push(PF_OP_IDX_K_POOL, *layer, self.ctx, self.idx_hd, self.rope_dims, *pass, self.rms_eps, self.rope_base));
@@ -1634,17 +1727,13 @@ mod moe_bn_tests {
         if std::env::var("QWEN4_MOE_BN").is_ok() {
             return; // an explicit override is in force
         }
+        // BN=32 for chunks <= 768, BN=64 (`USE_SG1_MPP` 2x weight reuse on Metal) above it.
+        // `QWEN4_MOE_BN=16` still selects BN=16 on macOS.
+        assert_eq!(moe_bn_for(64), PF_MOE_BN_SMALL);
         assert_eq!(moe_bn_for(768), PF_MOE_BN_SMALL);
-        if cfg!(target_os = "macos") {
-            // M3 Max, pp4096 / pp8192: BN=32 reads 904 / 919 tok/s against BN=64's 826 / 780, with
-            // bit-identical logits (the tile width only groups tokens). Metal never takes BN=64.
-            assert_eq!(moe_bn_for(64), PF_MOE_BN_TINY);
-            assert_eq!(moe_bn_for(769), PF_MOE_BN_SMALL);
-            assert_eq!(moe_bn_for(4096), PF_MOE_BN_SMALL);
-        } else {
-            assert_eq!(moe_bn_for(769), PF_MOE_BN_LARGE);
-            assert_eq!(moe_bn_for(2048), PF_MOE_BN_LARGE);
-        }
+        assert_eq!(moe_bn_for(769), PF_MOE_BN_LARGE);
+        assert_eq!(moe_bn_for(2048), PF_MOE_BN_LARGE);
+        assert_eq!(moe_bn_for(4096), PF_MOE_BN_LARGE);
     }
 
     #[test]

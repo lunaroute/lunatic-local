@@ -41,6 +41,8 @@ fn usage() -> ! {
   lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
+  lunatic-local quickstart
+  lunatic-local proxy <config.yaml> | lunatic-local proxy <config.yaml> --check | lunatic-local proxy --example-config
 
 Run 'lunatic-local --help' or 'lunatic-local <command> --help' for full options and examples."
     );
@@ -52,9 +54,9 @@ Run 'lunatic-local --help' or 'lunatic-local <command> --help' for full options 
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 fn check_diarizer(asr_dir: &Path, info: Option<&lunatic_asr::ModelInfo>, diar_dir: &Path, device: Option<&str>) {
     let refusal = if !cfg!(any(feature = "cuda", feature = "vulkan")) {
-        Some("diarisation needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA".to_string())
+        Some("diarisation needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA".to_string())
     } else if device.is_some_and(|d| d.trim().eq_ignore_ascii_case("cpu")) {
-        Some("--diarizer needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA (not --device cpu)".to_string())
+        Some("--diarizer needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA (not --device cpu)".to_string())
     } else if let Some(info) = info {
         lunatic_asr::diarization_support(info).err().or_else(|| {
             (!lunatic_asr::is_diarizer_dir(diar_dir))
@@ -72,10 +74,11 @@ fn check_diarizer(asr_dir: &Path, info: Option<&lunatic_asr::ModelInfo>, diar_di
 fn tokio_main(
     addr: std::net::SocketAddr,
     default_effort: Option<String>,
+    default_temperature: f32,
     engine: std::sync::Arc<std::sync::Mutex<serve::Engine>>,
 ) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort))
+    rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort, default_temperature))
 }
 
 fn main() -> Result<()> {
@@ -87,6 +90,35 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{}", lunatic_local::version_string());
         return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("quickstart") {
+        if args.len() != 1 {
+            eprintln!("usage: lunatic-local quickstart");
+            std::process::exit(2);
+        }
+        print!("{}", lunatic_local::render_help(lunatic_local::HelpTopic::Quickstart));
+        return Ok(());
+    }
+    #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+    if args.first().map(String::as_str) == Some("proxy") {
+        match args[1..].iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["--example-config"] => {
+                print!("{}", lunatic_local::proxy::EXAMPLE);
+                return Ok(());
+            }
+            [file, "--check"] => {
+                print!("{}", lunatic_local::proxy::check(Path::new(file))?);
+                return Ok(());
+            }
+            [file] if !file.starts_with('-') => {
+                lunatic_local::proxy::run(Path::new(file))?;
+                return Ok(());
+            }
+            _ => {
+                eprintln!("usage: lunatic-local proxy <config.yaml> | lunatic-local proxy <config.yaml> --check | lunatic-local proxy --example-config");
+                std::process::exit(2);
+            }
+        }
     }
     let flag_opt = |name: &str| -> Option<u64> {
         args.iter()
@@ -187,19 +219,31 @@ fn main() -> Result<()> {
                     let cfg = model::nemochonk_config::NemoChonkConfig::from_dir(model)?;
                     let ctx = flag("--ctx", 131_072) as usize;
                     let slots = flag("--slots", 1) as usize;
+                    let tp = flag("--tp", 1).max(1) as usize;
                     anyhow::ensure!(
                         slots == 1,
                         "native NemoChonk supports only 1 slot (got --slots {slots})"
                     );
+                    #[cfg(all(target_os = "macos", feature = "vulkan"))]
+                    anyhow::ensure!(tp == 1, "native NemoChonk Metal is single-GPU only (TP=1)");
+                    #[allow(unused_variables)]
                     let chunk = flag_opt("--chunk").map(|c| c as usize).unwrap_or(512);
                     let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
                     #[cfg(feature = "cuda")]
-                    if let Ok(dev) = cuda::runtime::Device::get(0) {
-                        if let Ok(total) = dev.total_mem() {
-                            let gib = total as f64 / (1u64 << 30) as f64;
-                            if gib > 1.0 {
-                                heap_gib = gib;
+                    {
+                        let mut min_gib = f64::INFINITY;
+                        for i in 0..tp.max(1) {
+                            if let Ok(dev) = cuda::runtime::Device::get(i) {
+                                if let Ok(total) = dev.total_mem() {
+                                    let gib = total as f64 / (1u64 << 30) as f64;
+                                    if gib > 1.0 {
+                                        min_gib = min_gib.min(gib);
+                                    }
+                                }
                             }
+                        }
+                        if min_gib.is_finite() {
+                            heap_gib = min_gib;
                         }
                     }
                     #[cfg(all(target_os = "macos", feature = "vulkan"))]
@@ -252,8 +296,20 @@ fn main() -> Result<()> {
                         let sb = slots * cfg.num_gdp_blocks()
                             * (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4
                                 + cfg.gdp_conv_dim() * (cfg.gdp_conv_kernel - 1) * 2);
-                        let fb = (640usize << 20) + 16 * sb + 128 * ctx * 2;
-                        (wb, kb, sb, fb)
+                        // Replicated weights: token embeddings, MoE gate/down + routed up_proj and MTP
+                        // fusion; the vocabulary-parallel LM head and GD/DS/FFN/expert/shared weights
+                        // split across TP ranks.
+                        let rep = cfg.vocab_size * cfg.dim * 2
+                            + moe_blocks * ((cfg.moe_num_experts + cfg.moe_latent_dim) * cfg.dim * 2 + lin_b(cfg.moe_latent_dim * cfg.dim))
+                            + mtp_fuse;
+                        let wb_rank = if tp > 1 {
+                            rep + wb.saturating_sub(rep) / tp
+                        } else {
+                            wb
+                        };
+                        let sb_rank = sb / tp.max(1);
+                        let fb = (640usize << 20) + 16 * sb_rank + 128 * ctx * 2;
+                        (wb_rank, kb, sb_rank, fb)
                     };
                     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
                     let total_gib = gib(weights_bytes + kv_bytes + state_bytes + fixed_bytes);
@@ -267,9 +323,10 @@ fn main() -> Result<()> {
                         cfg.mtp_depth,
                     );
                     println!(
-                        "\n  ctx {} x {} slot(s) @ TP=1\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
+                        "\n  ctx {} x {} slot(s) @ TP={}\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
                         ctx,
                         slots,
+                        tp,
                         gib(weights_bytes),
                         gib(kv_bytes),
                         gib(state_bytes),
@@ -452,10 +509,19 @@ fn main() -> Result<()> {
                 ctx, slots, tp, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib
             );
             if arch == "qwen4exp" && g.meta.get_u32_array("qwen4exp.ple.layers").is_some_and(|v| !v.is_empty()) {
+                let ple_note = if b.ple_vram_gib > 0.0 && tp >= 2 {
+                    format!("VramSharded across {tp} GPUs, {:.2} GiB/card included in weights", b.ple_vram_gib)
+                } else if b.ple_vram_gib > 0.0 {
+                    format!("VramFull, {:.2} GiB VRAM included in weights", b.ple_vram_gib)
+                } else if is_cuda {
+                    "host paged, 0 GiB VRAM (HostPread)".to_string()
+                } else {
+                    "zero-copy mmap".to_string()
+                };
                 if g.tensors.iter().any(|t| t.name == "per_layer_token_embd.weight") {
-                    println!("  ple     embedded in {} (zero-copy mmap)", model.display());
+                    println!("  ple     embedded in {} ({ple_note})", model.display());
                 } else if let Some(ple_p) = model::qwen4::default_ple_path(model) {
-                    println!("  ple     {} (zero-copy mmap)", ple_p.display());
+                    println!("  ple     {} ({ple_note})", ple_p.display());
                 } else {
                     println!("  warning: standalone Qwen4 PLE table not found next to model (place engram/*.gguf_file or ngram/*.gguf_file in ./, ./engram/, or ./ngram/, or pass --ple <path>)");
                 }
@@ -587,6 +653,23 @@ fn main() -> Result<()> {
             let served_model_name = flag_str("--served-model-name")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            // `--kv-snapshot <file>` (or `off`), else `LUNATIC_KV_SNAPSHOT_DIR/<model id>.kv`
+            // (proxy children inherit the env var).
+            if let Some(p) = flag_str("--kv-snapshot") {
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_KV_SNAPSHOT", if lunatic_local::kv_snapshot_disabled(&p) { "" } else { &p }) };
+            } else if std::env::var("LUNATIC_KV_SNAPSHOT").map_or(true, |v| v.is_empty()) {
+                let derived = std::env::var("LUNATIC_KV_SNAPSHOT_DIR").ok().filter(|d| !d.trim().is_empty()).map(|d| {
+                    let name = served_model_name.clone().unwrap_or_else(|| {
+                        model_path.file_stem().map_or_else(|| "model".into(), |s| s.to_string_lossy().into_owned())
+                    });
+                    lunatic_local::kv_snapshot_file(Path::new(&d), &name).to_string_lossy().into_owned()
+                });
+                if let Some(p) = derived {
+                    // FIXME: Audit that the environment access only happens in single-threaded code.
+                    unsafe { std::env::set_var("LUNATIC_KV_SNAPSHOT", p) };
+                }
+            }
             let diarizer_dir = flag_str("--diarizer");
             #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
             {
@@ -603,6 +686,7 @@ fn main() -> Result<()> {
                         lunatic_local::asr::AsrDeviceArg::Gpu(n) => Some(n),
                         _ => None,
                     };
+                    serve::http::watch_proxy_parent()?;
                     let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
                     let name = served_model_name.unwrap_or(info.name);
                     let diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
@@ -620,6 +704,7 @@ fn main() -> Result<()> {
                     let dev_raw = flag_str("--device");
                     let use_cpu = args.iter().any(|a| a == "--cpu")
                         || dev_raw.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("cpu"));
+                    serve::http::watch_proxy_parent()?;
                     let engine = if use_cpu {
                         lunatic_tts::TtsEngine::load_cpu(model_path)?
                     } else {
@@ -634,6 +719,17 @@ fn main() -> Result<()> {
                 }
             }
             let default_effort = flag_str("--reasoning-effort");
+            // Temperature for requests that omit `temperature` (OpenAI / Anthropic default to 1).
+            // `--default-temperature 0` keeps the old greedy-when-omitted behaviour.
+            let default_temperature: f32 = if args.iter().any(|a| a == "--default-temperature") {
+                let s = flag_str("--default-temperature").context("--default-temperature requires a number")?;
+                s.parse()
+                    .ok()
+                    .filter(|t: &f32| t.is_finite() && *t >= 0.0)
+                    .with_context(|| format!("invalid value '{s}' for --default-temperature"))?
+            } else {
+                serve::http::DEFAULT_TEMPERATURE
+            };
             let default_ctx = if model_path.is_dir() { 32_768 } else { 2048 };
             let ctx = flag("--ctx", default_ctx);
             let chunk = flag_opt("--chunk").map(|c| c as usize);
@@ -662,6 +758,7 @@ fn main() -> Result<()> {
             let slots_cli = flag_opt("--slots")
                 .or_else(|| std::env::var("LUNATIC_SLOTS").ok().and_then(|s| s.parse::<u64>().ok()))
                 .unwrap_or(1);
+            serve::http::watch_proxy_parent()?;
             let mut engine = {
                 #[cfg(feature = "cuda")]
                 if model_path.is_dir() && cuda::glimmer_hf::is_glimmer_hf_dir(model_path) {
@@ -687,6 +784,25 @@ fn main() -> Result<()> {
                             .filter(|p| n_draft != 0 && p.is_file());
                         glimmer::info(&g, ctx, slots_cli, path, tp as u32)?;
                     } else {
+                        // Fail before the sidecar pass for layouts only CUDA loads (old-format Inkling),
+                        // unless this process will actually dispatch the GGUF to CUDA. Mirrors
+                        // `prefer_cuda` in `serve::Engine::open_with_all_opts` so `vulkan,cuda`
+                        // builds running on Vulkan still reject the old layout up front.
+                        let cuda_loads = {
+                            #[cfg(feature = "cuda")]
+                            {
+                                !cfg!(feature = "vulkan") || tp > 1 || cuda::runtime::has_cuda_gpu()
+                            }
+                            #[cfg(not(feature = "cuda"))]
+                            {
+                                false
+                            }
+                        };
+                        if !cuda_loads {
+                            if let Some(arch) = g.meta.get_str("general.architecture") {
+                                model::config::ensure_loadable_arch(arch)?;
+                            }
+                        }
                         #[cfg(feature = "vulkan")]
                         let skip_v1_for_moe_stream = {
                             let arch = g.meta.get_str("general.architecture").unwrap_or("");
@@ -699,8 +815,32 @@ fn main() -> Result<()> {
                             let deferred = deferred && !cuda::runtime::has_cuda_gpu();
                             let ws = gpu.as_ref().map_or(0, |d| d.device_local_heap_bytes());
                             let sl = flag("--slots", 1);
-                            matches!(arch, "qwen4exp" | "qwen35moe") && tp == 1
-                                && (deferred || model::moe_stream::should_stream_moe_gguf(&g, ws, ctx * sl * 16_384))
+                            let kv_est = if arch == "nemochonk" {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    model::nemochonk_config::NemoChonkConfig::from_gguf(&g)
+                                        .map(|c| {
+                                            model::nemochonk::estimate_gguf_non_weight_reserve(
+                                                &c,
+                                                ctx as usize,
+                                                chunk.unwrap_or(512),
+                                                !kv_bf16,
+                                                true,
+                                            )
+                                        })
+                                        .unwrap_or(ctx * sl * 5_940)
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    ctx * sl * 5_940
+                                }
+                            } else {
+                                ctx * sl * 16_384
+                            };
+                            (matches!(arch, "qwen4exp" | "qwen35moe")
+                                || (cfg!(target_os = "macos") && arch == "nemochonk"))
+                                && tp == 1
+                                && (deferred || model::moe_stream::should_stream_moe_gguf(&g, ws, kv_est))
                         };
                         #[cfg(not(feature = "vulkan"))]
                         let skip_v1_for_moe_stream = false;
@@ -734,7 +874,7 @@ fn main() -> Result<()> {
                 "serving on {bind_addr} (ctx {ctx}, {summary}{}; /v1/completions, /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)",
                 if has_vision { ", vision=mmproj" } else { "" },
             );
-            tokio_main(bind_addr, default_effort, engine)?;
+            tokio_main(bind_addr, default_effort, default_temperature, engine)?;
         }
         #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
         Some("transcribe") => {
@@ -835,7 +975,7 @@ fn main() -> Result<()> {
         }
         #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
         Some("diarize") => {
-            eprintln!("diarize needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA");
+            eprintln!("diarize needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA");
             std::process::exit(2);
         }
         #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]

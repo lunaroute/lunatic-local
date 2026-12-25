@@ -470,10 +470,10 @@ pub fn plan_moe_streaming(g: &Gguf, align: u64, opts: &MoeBundleOpts) -> Result<
                 t.ty_raw
             )
         })?;
-        if t.dims.len() == 3 {
+        if t.dims.len() == 3 || (t.dims.len() == 4 && t.dims[3] == 1) {
             if let Some((il, role)) = parse_moe_exp_tensor(&t.name) {
                 ensure!(t.dims.iter().all(|&n| n > 0 && n <= u32::MAX as u64), "invalid expert dimensions: {}", t.name);
-                let ent = Entry::new(t.name.clone(), canonical, t.dims.clone());
+                let ent = Entry::new(t.name.clone(), canonical, t.dims[..3].to_vec());
                 let slot = layer_exps.entry(il).or_default();
                 match role {
                     "gate" => slot.gate = Some(ent),
@@ -488,7 +488,7 @@ pub fn plan_moe_streaming(g: &Gguf, align: u64, opts: &MoeBundleOpts) -> Result<
         let want_q6kp = prepack_q6kp_out
             && t.name == "output.weight"
             && canonical == Canonical::Q6K
-            && t.dims.len() == 2
+            && (t.dims.len() == 2 || (t.dims.len() == 4 && t.dims[2] == 1 && t.dims[3] == 1))
             && t.dims[1] >= 16_384
             && t.dims[0] % 256 == 0;
         let stored_name = if want_q6kp {
@@ -508,13 +508,18 @@ pub fn plan_moe_streaming(g: &Gguf, align: u64, opts: &MoeBundleOpts) -> Result<
     // Compute total expert codes vs scale params across all layers for format-aware `params_pinned`.
     let mut total_exp_codes = 0u64;
     let mut total_exp_params = 0u64;
+    let mut all_params_u32_aligned = true;
     for raw in layer_exps.values() {
         for ent in [&raw.gate, &raw.up, &raw.gate_up, &raw.down].into_iter().flatten() {
             total_exp_codes += ent.codes_len;
             total_exp_params += ent.params_len;
+            let ne = ent.dims.get(2).copied().unwrap_or(1).max(1);
+            if (ent.params_len / ne) % 4 != 0 {
+                all_params_u32_aligned = false;
+            }
         }
     }
-    let pin_all_params = if opts.direct_gguf {
+    let pin_all_params = if opts.direct_gguf || !all_params_u32_aligned {
         false
     } else {
         opts.pin_params.unwrap_or_else(|| {

@@ -273,6 +273,39 @@ struct NcMoeReduceNormArgs {
 };
 static_assert(sizeof(NcMoeReduceNormArgs) == 48, "NcMoeReduceNormArgs layout");
 
+// Pack `[m, dim]` shared-expert output and `[m, latent]` routed latent into one `[m, dim + latent]`
+// row so a single TP AllReduce reduces both (`dim + latent` elems/row), or unpack after the reduce.
+struct NcMoeFusedArgs {
+    const bf16_t* shared;   // [m, dim]
+    const bf16_t* latent;   // [m, latent_dim]
+    bf16_t* fused;          // [m, dim + latent_dim]
+    int32_t m;
+    int32_t dim;
+    int32_t latent_dim;
+    int32_t pack;           // 1: shared+latent -> fused, 0: fused -> shared+latent
+    int32_t _pad;
+};
+static_assert(sizeof(NcMoeFusedArgs) == 48, "NcMoeFusedArgs layout");
+
+extern "C" __global__ void __launch_bounds__(256) nc_moe_fused_pack(NcMoeFusedArgs a) {
+    int r = (int)blockIdx.y;
+    if (r >= a.m) return;
+    int tid = (int)threadIdx.x;
+    int total = a.dim + a.latent_dim;
+    bf16_t* dst = a.fused + (int64_t)r * total;
+    if (a.pack) {
+        const bf16_t* sh = a.shared + (int64_t)r * a.dim;
+        const bf16_t* la = a.latent + (int64_t)r * a.latent_dim;
+        for (int c = tid; c < a.dim; c += 256) dst[c] = sh[c];
+        for (int c = tid; c < a.latent_dim; c += 256) dst[a.dim + c] = la[c];
+    } else {
+        bf16_t* sh = (bf16_t*)a.shared + (int64_t)r * a.dim;
+        bf16_t* la = (bf16_t*)a.latent + (int64_t)r * a.latent_dim;
+        for (int c = tid; c < a.dim; c += 256) sh[c] = dst[c];
+        for (int c = tid; c < a.latent_dim; c += 256) la[c] = dst[a.dim + c];
+    }
+}
+
 struct NcMtpFuseNormCatArgs {
     const int32_t* tok_ids;
     const bf16_t* embed_w;
@@ -633,6 +666,107 @@ extern "C" __global__ void __launch_bounds__(256) nc_wide_write_read_rmsnorm(NcW
     lf_pdl_launch();
 }
 
+// 1024-thread variant of `nc_wide_write_read_rmsnorm` for `dim <= 4096` (register cache of
+// `<= 4` columns per thread): decode/verify rows are latency-bound on a single CTA, so 4x the
+// threads per row cut the dependent 2-byte stream loads' latency ~3x.
+extern "C" __global__ void __launch_bounds__(1024) nc_wide_write_read_rmsnorm_w(NcWideResArgs a) {
+    int t = (int)blockIdx.x;
+    if (t >= a.num_tokens) return;
+    __shared__ float sm_red[32];
+    __shared__ float sm_w[4];
+    __shared__ float sm_ret[4];
+    __shared__ float sm_rd1[4];
+    __shared__ float sm_rd2[4];
+
+    lf_pdl_wait();
+    int n_res = a.num_residuals;
+    if (threadIdx.x < (unsigned)n_res) {
+        int s = (int)threadIdx.x;
+        sm_w[s] = (a.update && a.write_logit)
+            ? nc_round_bf16(2.0f * nc_sigmoid(lf_bf16_to_f32(a.write_logit[s])))
+            : 0.0f;
+        sm_ret[s] = (a.update && a.retention_logit)
+            ? nc_round_bf16(1.0f - a.max_forget * nc_sigmoid(-lf_bf16_to_f32(a.retention_logit[s])))
+            : 1.0f;
+        sm_rd1[s] = a.read_logit1 ? nc_round_bf16(nc_sigmoid(lf_bf16_to_f32(a.read_logit1[s]))) : 0.0f;
+        sm_rd2[s] = a.read_logit2 ? nc_round_bf16(nc_sigmoid(lf_bf16_to_f32(a.read_logit2[s]))) : 0.0f;
+    }
+    __syncthreads();
+
+    bf16_t* st_t = a.streams + (int64_t)t * n_res * a.dim;
+    const bf16_t* upd_t = a.update ? (a.update + (int64_t)t * a.dim) : nullptr;
+    const bf16_t* ext_t = a.extra_update ? (a.extra_update + (int64_t)t * a.dim) : nullptr;
+
+    float r_x1[4];
+    float r_x2[4];
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        int c = (int)threadIdx.x + idx * 1024;
+        r_x1[idx] = 0.0f;
+        r_x2[idx] = 0.0f;
+        if (c < a.dim) {
+            float u = 0.0f;
+            if (upd_t) {
+                u = lf_bf16_to_f32(upd_t[c]);
+                if (ext_t) u = nc_round_bf16(u + lf_bf16_to_f32(ext_t[c]));
+            }
+            float mix1 = 0.0f;
+            float mix2 = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 3; ++s) {
+                if (s < n_res) {
+                    float ys = lf_bf16_to_f32(st_t[s * a.dim + c]);
+                    if (upd_t) {
+                        ys = nc_round_bf16(ys * sm_ret[s] + u * sm_w[s]);
+                        st_t[s * a.dim + c] = lf_f32_to_bf16(ys);
+                    }
+                    if (a.out1) mix1 += sm_rd1[s] * ys;
+                    if (a.out2) mix2 += sm_rd2[s] * ys;
+                }
+            }
+            if (a.out1) {
+                mix1 = nc_round_bf16(mix1);
+                sq1 += mix1 * mix1;
+                r_x1[idx] = mix1;
+            }
+            if (a.out2) {
+                mix2 = nc_round_bf16(mix2);
+                sq2 += mix2 * mix2;
+                r_x2[idx] = mix2;
+            }
+        }
+    }
+
+    int n_warps = (int)blockDim.x >> 5;
+    float rstd1 = 0.0f;
+    float rstd2 = 0.0f;
+    if (a.out1) {
+        float sum1 = nc_block_reduce_sum(sq1, sm_red, n_warps);
+        rstd1 = rsqrtf(sum1 / (float)a.dim + a.eps);
+    }
+    if (a.out2) {
+        float sum2 = nc_block_reduce_sum(sq2, sm_red, n_warps);
+        rstd2 = rsqrtf(sum2 / (float)a.dim + a.eps);
+    }
+    if (!a.out1 && !a.out2) {
+        lf_pdl_launch();
+        return;
+    }
+    bf16_t* o1_t = a.out1 ? (a.out1 + (int64_t)t * a.dim) : nullptr;
+    bf16_t* o2_t = a.out2 ? (a.out2 + (int64_t)t * a.dim) : nullptr;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        int c = (int)threadIdx.x + idx * 1024;
+        if (c < a.dim) {
+            if (o1_t) o1_t[c] = lf_f32_to_bf16(r_x1[idx] * rstd1 * lf_bf16_to_f32(a.norm_w1[c]));
+            if (o2_t) o2_t[c] = lf_f32_to_bf16(r_x2[idx] * rstd2 * lf_bf16_to_f32(a.norm_w2[c]));
+        }
+    }
+    lf_pdl_launch();
+}
+
 // ============================================================================
 // 2. Clamped Squared ReLU, LayerNorm, MTP Fused Norm+Cat & Plain Residual+RMSNorm
 // ============================================================================
@@ -673,6 +807,27 @@ extern "C" __global__ void __launch_bounds__(256) nc_layernorm_bf16(NcLayerNormA
     for (int c = (int)threadIdx.x; c < a.dim; c += (int)blockDim.x) {
         float v = (lf_bf16_to_f32(row[c]) - mean) * rstd * lf_bf16_to_f32(a.weight[c]) + lf_bf16_to_f32(a.bias[c]);
         dst[c] = lf_f32_to_bf16(v);
+    }
+    lf_pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(256) nc_rmsnorm_bf16(NcLayerNormArgs a) {
+    int r = (int)blockIdx.x;
+    if (r >= a.rows) return;
+    __shared__ float sm_red[8];
+    int n_warps = (int)blockDim.x >> 5;
+    const bf16_t* row = a.inp + (int64_t)r * a.dim;
+    bf16_t* dst = a.out + (int64_t)r * a.dim;
+    lf_pdl_wait();
+
+    float sq = 0.0f;
+    for (int c = (int)threadIdx.x; c < a.dim; c += (int)blockDim.x) {
+        float v = lf_bf16_to_f32(row[c]);
+        sq += v * v;
+    }
+    float rstd = rsqrtf(nc_block_reduce_sum(sq, sm_red, n_warps) / (float)a.dim + a.eps);
+    for (int c = (int)threadIdx.x; c < a.dim; c += (int)blockDim.x) {
+        dst[c] = lf_f32_to_bf16(lf_bf16_to_f32(row[c]) * rstd * lf_bf16_to_f32(a.weight[c]));
     }
     lf_pdl_launch();
 }
@@ -925,6 +1080,115 @@ extern "C" __global__ void __launch_bounds__(32, 8) nc_gdp_h3_recur_s8(NcGdpRecu
 
 #pragma unroll
     for (int j = 0; j < 32; ++j) {
+        st_base[j * 32 + lane] = s[j];
+    }
+    lf_pdl_launch();
+}
+
+// Low-latency 32-way V-sliced 3-Householder GDP recurrence (`grid = [H, 32, 1]`, `block = [32, 1, 1]`):
+// each warp handles 2 `vi` rows with 16 lanes per row (`s[8]` register state, 4 cross-lane shuffles),
+// cutting the per-token K-loop latency ~4x for small local head counts under tensor parallelism.
+extern "C" __global__ void __launch_bounds__(32) nc_gdp_h3_recur_s32(NcGdpRecurArgs a) {
+    int h = (int)blockIdx.x;
+    int H = a.n_heads;
+    if (h >= H) return;
+
+    const int K = 128;
+    const int V = 64;
+    const int U = 3;
+    const int q_dim = H * K;
+    const int k_tot = H * U * K;
+    const int v_tot = H * U * V;
+    const int conv_dim = q_dim + k_tot + v_tot;
+    const int o_dim = H * V;
+
+    int v_slice = (int)blockIdx.y; // 0..31
+    int lane = (int)threadIdx.x;   // 0..31
+    int vi_local = lane >> 4;      // 0..1
+    int sub16 = lane & 15;         // 0..15 (each lane owns 8 K elements)
+    int vi = v_slice * 2 + vi_local;
+
+    __shared__ float sm_vec[128];
+    float s[8];
+    float* st_base = a.gdp_state + ((int64_t)(h * 32 + v_slice) * 256);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        s[j] = st_base[j * 32 + lane];
+    }
+
+    lf_pdl_wait();
+    for (int t = 0; t < a.num_tokens; ++t) {
+        const bf16_t* qkv_t = a.qkv_conv + (int64_t)t * conv_dim;
+        const float* qk_t = a.prep_qk + ((int64_t)t * H + h) * (4 * K);
+        const float* gb_t = a.prep_gb + ((int64_t)t * H + h) * 4;
+        float g = gb_t[0];
+
+        for (int u = 0; u < U; ++u) {
+            const float4* kp4 = (const float4*)(qk_t + u * K);
+            ((float4*)sm_vec)[lane] = kp4[lane];
+            __syncwarp();
+
+            float beta = gb_t[1 + u];
+            float v_val = lf_bf16_to_f32(qkv_t[q_dim + k_tot + (h * U + u) * V + vi]);
+
+            float dot_part = 0.0f;
+            if (u == 0) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float sj = s[j] * g;
+                    s[j] = sj;
+                    dot_part = fmaf(sj, sm_vec[16 * j + sub16], dot_part);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    dot_part = fmaf(s[j], sm_vec[16 * j + sub16], dot_part);
+                }
+            }
+            dot_part += __shfl_xor_sync(0xffffffffu, dot_part, 1);
+            dot_part += __shfl_xor_sync(0xffffffffu, dot_part, 2);
+            dot_part += __shfl_xor_sync(0xffffffffu, dot_part, 4);
+            dot_part += __shfl_xor_sync(0xffffffffu, dot_part, 8);
+            float delta = beta * (v_val - dot_part);
+
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s[j] = fmaf(delta, sm_vec[16 * j + sub16], s[j]);
+            }
+            __syncwarp();
+        }
+
+        ((float4*)sm_vec)[lane] = ((const float4*)(qk_t + 3 * K))[lane];
+        __syncwarp();
+
+        float o_part = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            o_part = fmaf(s[j], sm_vec[16 * j + sub16], o_part);
+        }
+        o_part += __shfl_xor_sync(0xffffffffu, o_part, 1);
+        o_part += __shfl_xor_sync(0xffffffffu, o_part, 2);
+        o_part += __shfl_xor_sync(0xffffffffu, o_part, 4);
+        o_part += __shfl_xor_sync(0xffffffffu, o_part, 8);
+        if (sub16 == 0) {
+            const bf16_t* prj_t = a.proj_all + (int64_t)t * a.proj_stride + conv_dim;
+            float gate_v = lf_bf16_to_f32(prj_t[h * V + vi]);
+            a.o_raw_f32[(int64_t)t * o_dim + h * V + vi] = o_part * nc_silu(gate_v);
+        }
+        __syncwarp();
+
+        if (a.state_ckpts && t + 1 < a.num_tokens) {
+            int64_t slice_stride = (int64_t)H * 32 * 256;
+            float* ck_base = a.state_ckpts + (int64_t)t * slice_stride + ((int64_t)(h * 32 + v_slice) * 256);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                ck_base[j * 32 + lane] = s[j];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
         st_base[j * 32 + lane] = s[j];
     }
     lf_pdl_launch();
@@ -1515,6 +1779,87 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_indexer_scores_u16(NcDs
         total += sm_w[h] * fmaxf(dot, 0.0f);
     }
     dst[(int64_t)m * a.max_seq_kv + s] = nc_float_to_ord_u16(ks * total);
+}
+
+// Ampere-friendly 4-head DSA indexer (`n_heads == 4, head_dim == 128`): each CTA loads a 128-key
+// tile ONCE into bank-conflict-free shared memory (`33` u32 words/row = 132 B) and scores it for
+// up to `4` query rows (`blockIdx.y` = row group), sharing one E4M3->F16 conversion per key word
+// across all 4 heads x 4 rows. Decode (`m = 1`) and MTP verify (`m <= 4`) read the FP8 index
+// cache a single time instead of once per row.
+extern "C" __global__ void __launch_bounds__(128) nc_dsa_indexer_scores_u16_h4(NcDsaIndexerScoreArgs a) {
+    int tid = (int)threadIdx.x;
+    int row0 = (int)blockIdx.y * 4;
+    int nr = min(4, (int)a.num_tokens - row0);
+    if (nr <= 0) return;
+    int base = a.pos_ptr ? a.pos_ptr[0] : a.base_pos;
+    int max_causal = base + row0 + nr - 1;
+
+    __shared__ float sm_q[4][4][128];
+    __shared__ float sm_w[4][4];
+    __shared__ __align__(16) uint32_t sm_k[128][33];
+
+    for (int idx = tid; idx < nr * 512; idx += 128) {
+        int r = idx >> 9;
+        sm_q[r][idx >> 7 & 3][idx & 127] = lf_e4m3_to_f32(a.iq_fp8[(int64_t)(row0 + r) * 512 + (idx & 511)]);
+    }
+    for (int r = 0; r < nr; ++r) {
+        if (tid < 4) sm_w[r][tid] = a.iw_scaled[(int64_t)(row0 + r) * 4 + tid];
+    }
+
+    // `_pad` = global key offset of local key 0 (sequence sharding across TP ranks).
+    int koff = a._pad;
+    int k0 = (int)blockIdx.x * 128;
+    for (int idx = tid; idx < 128 * 33; idx += 128) {
+        int r = idx / 33;
+        int w = idx - r * 33;
+        int s = k0 + r;
+        uint32_t v = 0u;
+        if (s < a.max_seq_kv && s + koff <= max_causal) {
+            v = ((const uint32_t*)(a.idx_cache + (int64_t)(s + koff) * 132))[w];
+        }
+        sm_k[r][w] = v;
+    }
+    __syncthreads();
+
+    int s = k0 + tid;
+    if (s >= a.max_seq_kv) return;
+    float ks = *(const float*)&sm_k[tid][32];
+    const uint32_t* kw = sm_k[tid];
+    // Per-row accumulators for the 4 heads: d[r][h].
+    float d[4][4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        d[r][0] = d[r][1] = d[r][2] = d[r][3] = 0.0f;
+    }
+#pragma unroll 4
+    for (int w = 0; w < 32; ++w) {
+        uint32_t word = kw[w];
+        uint32_t h2a = lf_e4m3x2_to_f16x2_u32((uint16_t)(word & 0xFFFFu));
+        uint32_t h2b = lf_e4m3x2_to_f16x2_u32((uint16_t)(word >> 16));
+        float2 va = __half22float2(*(__half2*)&h2a);
+        float2 vb = __half22float2(*(__half2*)&h2b);
+        int c = w * 4;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float k0v = va.x, k1v = va.y, k2v = vb.x, k3v = vb.y;
+            d[0][h] = fmaf(k0v, sm_q[0][h][c + 0], fmaf(k1v, sm_q[0][h][c + 1], fmaf(k2v, sm_q[0][h][c + 2], fmaf(k3v, sm_q[0][h][c + 3], d[0][h]))));
+            d[1][h] = fmaf(k0v, sm_q[1][h][c + 0], fmaf(k1v, sm_q[1][h][c + 1], fmaf(k2v, sm_q[1][h][c + 2], fmaf(k3v, sm_q[1][h][c + 3], d[1][h]))));
+            d[2][h] = fmaf(k0v, sm_q[2][h][c + 0], fmaf(k1v, sm_q[2][h][c + 1], fmaf(k2v, sm_q[2][h][c + 2], fmaf(k3v, sm_q[2][h][c + 3], d[2][h]))));
+            d[3][h] = fmaf(k0v, sm_q[3][h][c + 0], fmaf(k1v, sm_q[3][h][c + 1], fmaf(k2v, sm_q[3][h][c + 2], fmaf(k3v, sm_q[3][h][c + 3], d[3][h]))));
+        }
+    }
+    uint16_t* dst = (uint16_t*)a.scores_out;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (r >= nr) break;
+        if (s + koff <= base + row0 + r) {
+            float total = ks * (sm_w[r][0] * fmaxf(d[r][0], 0.0f) + sm_w[r][1] * fmaxf(d[r][1], 0.0f)
+                              + sm_w[r][2] * fmaxf(d[r][2], 0.0f) + sm_w[r][3] * fmaxf(d[r][3], 0.0f));
+            dst[(int64_t)(row0 + r) * a.max_seq_kv + s] = nc_float_to_ord_u16(total);
+        } else {
+            dst[(int64_t)(row0 + r) * a.max_seq_kv + s] = 0x007Fu;
+        }
+    }
 }
 
 // `128`-key (`4 x 32`-key subtile) `QMMA.SF.16832` FP8 Tensor-Core DSA Indexer for ALL `m >= 1` (decode AND prefill!),
@@ -2731,7 +3076,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_dsa_sparse_mqa_tc16(NcDs
     int m = (int)blockIdx.y;
     int sp = (int)blockIdx.z;
     int n_splits = (a.num_splits > 1) ? a.num_splits : 1;
-    if (m >= a.num_tokens || sp >= n_splits || a.n_heads != 16 || a.head_dim != 256) return;
+    if (m >= a.num_tokens || sp >= n_splits || a.n_heads < 1 || a.n_heads > 16 || a.head_dim != 256) return;
 
     lf_pdl_wait();
     const int HD = 256;
@@ -2755,7 +3100,9 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_dsa_sparse_mqa_tc16(NcDs
     for (int idx = tid; idx < 16 * HD; idx += 128) {
         int qh = idx >> 8;
         int qd = idx & 255;
-        sm_q[qh][qd] = lf_f32_to_bf16(lf_bf16_to_f32(q_src[idx]) * 0.0625f);
+        sm_q[qh][qd] = (qh < a.n_heads)
+            ? lf_f32_to_bf16(lf_bf16_to_f32(q_src[qh * HD + qd]) * 0.0625f)
+            : lf_f32_to_bf16(0.0f);
         sm_out[qh][qd] = 0.0f;
     }
     __syncthreads();
@@ -2930,19 +3277,21 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_dsa_sparse_mqa_tc16(NcDs
         __syncthreads();
     }
 
-    if (n_splits == 1) {
-        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        for (int d = sh_sub * 32; d < sh_sub * 32 + 32; ++d) {
-            a.attn_out[((int64_t)m * 16 + sh_h) * HD + d] = lf_f32_to_bf16(sm_out[sh_h][d] * inv_l);
-        }
-    } else {
-        int64_t sp_idx = ((int64_t)m * 16 + sh_h) * n_splits + sp;
-        for (int d = sh_sub * 32; d < sh_sub * 32 + 32; ++d) {
-            a.split_acc[sp_idx * HD + d] = sm_out[sh_h][d];
-        }
-        if (sh_sub == 0) {
-            a.split_lse[sp_idx * 2 + 0] = m_max;
-            a.split_lse[sp_idx * 2 + 1] = l_sum;
+    if (sh_h < a.n_heads) {
+        if (n_splits == 1) {
+            float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+            for (int d = sh_sub * 32; d < sh_sub * 32 + 32; ++d) {
+                a.attn_out[((int64_t)m * a.n_heads + sh_h) * HD + d] = lf_f32_to_bf16(sm_out[sh_h][d] * inv_l);
+            }
+        } else {
+            int64_t sp_idx = ((int64_t)m * a.n_heads + sh_h) * n_splits + sp;
+            for (int d = sh_sub * 32; d < sh_sub * 32 + 32; ++d) {
+                a.split_acc[sp_idx * HD + d] = sm_out[sh_h][d];
+            }
+            if (sh_sub == 0) {
+                a.split_lse[sp_idx * 2 + 0] = m_max;
+                a.split_lse[sp_idx * 2 + 1] = l_sum;
+            }
         }
     }
     lf_pdl_launch();
@@ -3619,10 +3968,450 @@ extern "C" __global__ void __launch_bounds__(128) nc_moe_reduce_rmsnorm(NcMoeRed
         dst[d] = lf_f32_to_bf16(y);
         sq += y * y;
     }
+    if (a.norm_w == nullptr) {
+        lf_pdl_launch();
+        return;
+    }
     float rstd = rsqrtf(nc_block_reduce_sum(sq, sm_red, 4) / (float)a.latent_dim + a.eps);
     for (int d = tid; d < a.latent_dim; d += 128) {
         float y = lf_bf16_to_f32(dst[d]);
         dst[d] = lf_f32_to_bf16(y * rstd * lf_bf16_to_f32(a.norm_w[d]));
+    }
+    lf_pdl_launch();
+}
+
+// ============================================================================
+// 6. TP sequence-sharded DSA top-k: per-rank local top-K exchange + global merge
+// ============================================================================
+
+struct NcTpState {
+    uint64_t step_gen;
+};
+
+LF_DEV void nctk_st_release_sys_u64(uint64_t* p, uint64_t v) {
+#if LF_ARCH >= 700
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+#else
+    __threadfence_system();
+    *(volatile uint64_t*)p = v;
+#endif
+}
+LF_DEV uint64_t nctk_ld_acquire_sys_u64(const uint64_t* p) {
+#if LF_ARCH >= 700
+    uint64_t v;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+#else
+    uint64_t v = *(volatile const uint64_t*)p;
+    __threadfence_system();
+    return v;
+#endif
+}
+LF_DEV void nctk_st_wt_u4(uint4* dst, uint4 v) {
+#if LF_ARCH >= 700
+    asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *dst = v;
+#endif
+}
+LF_DEV uint4 nctk_ld_cv_u4(const uint4* src) {
+#if LF_ARCH >= 700
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src) : "memory");
+    return v;
+#else
+    return *src;
+#endif
+}
+
+struct NcDsaTopkGatherArgs {
+    NcTpState* state;
+    const int32_t* local_topk;   // [rows, k_local] local indices (-1 padded)
+    const uint16_t* local_scores; // [rows, score_stride] ord16 scores
+    uint2* remote_inbox_base;    // TP4: shared inbox base (all ranks), TP2: peer inbox base
+    uint2* local_inbox_base;     // TP2: own inbox base, TP4: unused
+    uint64_t* remote_flags;      // TP4: shared flags base, TP2: peer flags
+    const uint64_t* local_flags; // TP2: own flags base
+    int32_t rank;                // this rank
+    int32_t n_ranks;             // 2 or 4
+    int32_t rows;
+    int32_t k_local;
+    int32_t score_stride;
+    int32_t key_offset;
+    int32_t valid_len;
+    int32_t slot_stride_elems;
+    int32_t sync_idx;
+    int32_t syncs_per_step;
+};
+static_assert(sizeof(NcDsaTopkGatherArgs) == 96, "NcDsaTopkGatherArgs layout");
+
+struct NcDsaTopkMergeArgs {
+    NcTpState* state;
+    const uint2* remote_inbox_base;
+    const uint2* local_inbox_base;
+    const uint64_t* remote_flags;
+    const uint64_t* local_flags;
+    int32_t* topk_out;           // [rows, topk] global indices (-1 padded)
+    int32_t rank;
+    int32_t n_ranks;
+    int32_t rows;
+    int32_t k_local;
+    int32_t topk;
+    int32_t slot_stride_elems;
+    int32_t sync_idx;
+    int32_t syncs_per_step;
+};
+static_assert(sizeof(NcDsaTopkMergeArgs) == 80, "NcDsaTopkMergeArgs layout");
+
+LF_DEV uint2* nctk_inbox_ptr(uint2* base, int slot, int r, int stride_elems, int n_ranks) {
+    if (n_ranks == 4) return base + ((int64_t)slot * 4 + r) * ((int64_t)stride_elems / 4);
+    return base + (int64_t)slot * ((int64_t)stride_elems / 4);
+}
+LF_DEV uint64_t* nctk_flag_ptr(uint64_t* base, int slot, int r, int n_ranks) {
+    if (n_ranks == 4) return base + ((int64_t)slot * 4 + r) * 16;
+    return base + slot * 16;
+}
+
+// Bitonic sort of `P` (power of two) u64 keys descending in shared memory.
+LF_DEV void nctk_bitonic_desc(uint64_t* sk, int P, int nthreads) {
+    int tid = (int)threadIdx.x;
+    for (int k = 2; k <= P; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < P; i += nthreads) {
+                int ixj = i ^ j;
+                if (ixj > i) {
+                    bool desc = ((i & k) == 0);
+                    uint64_t a0 = sk[i], b0 = sk[ixj];
+                    if ((a0 < b0) == desc) {
+                        sk[i] = b0;
+                        sk[ixj] = a0;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+LF_DEV uint64_t nctk_key_of(uint2 e) {
+    if ((int32_t)e.x < 0) return 0ull;
+    return ((uint64_t)(e.y & 0xFFFFu) << 24) | (uint64_t)(0xFFFFFFu - (e.x & 0xFFFFFFu)) | (1ull << 40);
+}
+
+// Stage 1 (`grid = [rows, 1, 1]`, `block = [1024, 1, 1]`, 16 KiB static + 8 KiB dynamic smem):
+// exact radix select of this rank's top-K over its `[0, valid_len)` ord16 scores (ties by ascending
+// index), bitonic-sorted `(ord desc, idx asc)`, posted into its ring slot; then one release/acquire.
+// Replaces the 4-kernel 64-SM histogram pipeline for decode/verify rows.
+extern "C" __global__ void __launch_bounds__(1024) nc_dsa_topk_gather(NcDsaTopkGatherArgs a) {
+    __shared__ uint64_t sk[2048];
+    __shared__ uint32_t sm_hist[256];
+    __shared__ uint32_t sm_warp[32];
+    __shared__ uint32_t sm_chunk[32];
+    lf_pdl_wait();
+    int r = (int)blockIdx.x;
+    if (r >= a.rows || a.k_local > 2048) { lf_pdl_launch(); return; }
+    int n_ranks = a.n_ranks;
+    int rank = a.rank;
+    int slot = a.sync_idx & 3;
+    uint64_t seq = a.state->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
+    int tid = (int)threadIdx.x;
+    const int NT = 1024;
+    int K = a.k_local;
+
+    // `valid_len` is row 0's valid local key count (`base + 1 - key_offset`); row `r` adds `r`.
+    int valid_len = a.valid_len + r;
+    const uint16_t* sc = a.local_scores + (int64_t)r * a.score_stride;
+    if (valid_len < 0) valid_len = 0;
+
+    int P = 1;
+    while (P < K) P <<= 1;
+    for (int i = tid; i < P; i += NT) sk[i] = 0ull;
+    for (int i = tid; i < 256; i += NT) sm_hist[i] = 0u;
+    __syncthreads();
+
+    if (valid_len <= K) {
+        // Everything valid is selected: positions follow ascending key index.
+        if (r < a.rows) {
+            for (int i = tid; i < K; i += NT) {
+                int32_t idx = (i < valid_len) ? i : -1;
+                uint2 e = make_uint2(0xFFFFFFFFu, 0u);
+                if (idx >= 0) {
+                    e.x = (uint32_t)(idx + a.key_offset);
+                    e.y = (uint32_t)sc[idx];
+                }
+                sk[i] = nctk_key_of(e);
+            }
+        }
+    } else {
+        // Radix select on the 16-bit ord value: high byte, then low byte.
+        for (int i = tid; i < valid_len; i += NT) {
+            atomicAdd(&sm_hist[sc[i] >> 8], 1u);
+        }
+        __syncthreads();
+        // Exclusive count of keys strictly above each bin, scanning from the top.
+        uint32_t cum = 0u;
+        int b_hi = -1;
+        for (int b = 255; b >= 0; --b) {
+            uint32_t c = sm_hist[b];
+            if (cum + c >= (uint32_t)K) { b_hi = b; break; }
+            cum += c;
+        }
+        // (serial scan by thread 0 would be 256 steps; every thread replicates it cheaply)
+        for (int i = tid; i < 256; i += NT) sm_hist[i] = 0u;
+        __syncthreads();
+        for (int i = tid; i < valid_len; i += NT) {
+            uint16_t v = sc[i];
+            if ((v >> 8) == (uint16_t)b_hi) atomicAdd(&sm_hist[v & 0xFF], 1u);
+        }
+        __syncthreads();
+        uint32_t need_lo = (uint32_t)K - cum; // ties needed from bin b_hi
+        uint32_t cum2 = 0u;
+        int b_lo = -1;
+        for (int b = 255; b >= 0; --b) {
+            uint32_t c = sm_hist[b];
+            if (cum2 + c >= need_lo) { b_lo = b; break; }
+            cum2 += c;
+        }
+        uint32_t strict_above = cum + cum2;       // keys with ord > threshold
+        uint16_t thr = (uint16_t)((b_hi << 8) | b_lo);
+        uint32_t ties_needed = (uint32_t)K - strict_above;
+        __syncthreads();
+
+        // Ordered placement: thread `t` owns the index-ordered chunk [t*CH, (t+1)*CH).
+        int CH = (valid_len + NT - 1) / NT;
+        int lo = tid * CH;
+        int hi = min(valid_len, lo + CH);
+        uint32_t my_strict = 0u, my_ties = 0u;
+        for (int i = lo; i < hi; ++i) {
+            uint16_t v = sc[i];
+            if (v > thr) my_strict++;
+            else if (v == thr) my_ties++;
+        }
+        // strict keys are placed by their own ordered prefix; ties likewise.
+        uint32_t s_prefix = my_strict;
+        uint32_t t_prefix = my_ties;
+        // block-wide exclusive scan of two values (warp scans + smem top level)
+        int lane = tid & 31, wid = tid >> 5;
+        uint32_t s_run = s_prefix, t_run = t_prefix;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            uint32_t s2 = __shfl_up_sync(0xffffffffu, s_run, off);
+            uint32_t t2 = __shfl_up_sync(0xffffffffu, t_run, off);
+            if (lane >= off) { s_run += s2; t_run += t2; }
+        }
+        if (lane == 31) { sm_warp[wid] = s_run; sm_chunk[wid] = t_run; }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc_s = 0u, acc_t = 0u;
+            for (int w = 0; w < NT / 32; ++w) {
+                uint32_t s0 = sm_warp[w], t0 = sm_chunk[w];
+                sm_warp[w] = acc_s;
+                sm_chunk[w] = acc_t;
+                acc_s += s0;
+                acc_t += t0;
+            }
+        }
+        __syncthreads();
+        uint32_t base_s = sm_warp[wid] + s_run - s_prefix;
+        uint32_t base_t = sm_chunk[wid] + t_run - t_prefix;
+        uint32_t pos = base_s;
+        uint32_t tpos = base_t;
+        for (int i = lo; i < hi; ++i) {
+            uint16_t v = sc[i];
+            uint32_t p;
+            if (v > thr) {
+                p = pos++;
+            } else if (v == thr && tpos < ties_needed) {
+                p = strict_above + (tpos++);
+            } else {
+                continue;
+            }
+            if (p < (uint32_t)K) {
+                sk[p] = nctk_key_of(make_uint2((uint32_t)(i + a.key_offset), (uint32_t)v));
+            }
+        }
+        __syncthreads();
+    }
+    // Entries beyond the selection stay 0 (sorted last); sort the selected K keys descending.
+    if (r < a.rows) {
+        nctk_bitonic_desc(sk, P, NT);
+    }
+    uint2* own = nctk_inbox_ptr(a.remote_inbox_base, slot, rank, a.slot_stride_elems, n_ranks) + (int64_t)r * K;
+    uint64_t* own_flag = nctk_flag_ptr(a.remote_flags, slot, rank, n_ranks);
+    if (r < a.rows) {
+        for (int i = 2 * tid; i < K; i += 2 * NT) {
+            uint64_t k0 = sk[i], k1 = (i + 1 < K) ? sk[i + 1] : 0ull;
+            uint2 e0 = (k0 & (1ull << 40)) ? make_uint2((uint32_t)(0xFFFFFFu - (k0 & 0xFFFFFFu)), (uint32_t)(k0 >> 24 & 0xFFFFu)) : make_uint2(0xFFFFFFFFu, 0u);
+            uint2 e1 = (k1 & (1ull << 40)) ? make_uint2((uint32_t)(0xFFFFFFu - (k1 & 0xFFFFFFu)), (uint32_t)(k1 >> 24 & 0xFFFFu)) : make_uint2(0xFFFFFFFFu, 0u);
+            nctk_st_wt_u4((uint4*)(own + i), make_uint4(e0.x, e0.y, e1.x, e1.y));
+        }
+        __syncthreads();
+    }
+    if (tid == 0 && r < a.rows) {
+        __threadfence_system();
+        nctk_st_release_sys_u64(own_flag, seq);
+        if (n_ranks == 4) {
+            for (int src = 0; src < 4; ++src) {
+                if (src == rank) continue;
+                const uint64_t* fl = nctk_flag_ptr(a.remote_flags, slot, src, 4);
+                while (nctk_ld_acquire_sys_u64(fl) < seq) {}
+            }
+        } else {
+            const uint64_t* fl = nctk_flag_ptr((uint64_t*)a.local_flags, slot, 0, 2);
+            while (nctk_ld_acquire_sys_u64(fl) < seq) {}
+        }
+    }
+    __syncthreads();
+    lf_pdl_launch();
+}
+
+// Merge-path position: number `a` of elements taken from sorted-desc `A` among the first `p`
+// merged elements of `(A, B)` (ties prefer `A`). Both lists hold `n` keys.
+LF_DEV int nctk_merge_split(const uint64_t* A, const uint64_t* B, int n, int p) {
+    int lo = max(0, p - n);
+    int hi = min(p, n);
+    while (lo < hi) {
+        int mid = (lo + hi + 1) >> 1;
+        bool ok = (mid == 0) || (p - mid >= n) || (A[mid - 1] >= B[p - mid]);
+        if (ok) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
+
+// Write the top `k_out` of merge(A, B) (both sorted desc, `n` each) into `dst`.
+LF_DEV void nctk_merge2(const uint64_t* A, const uint64_t* B, int n, int k_out, uint64_t* dst, int tid, int nthreads) {
+    for (int j = tid; j < k_out; j += nthreads) {
+        int a = nctk_merge_split(A, B, n, j + 1);
+        int b = j + 1 - a;
+        // The j-th merged element is the smaller of the two lists' last-taken keys
+        // (ties go to `A` at the earlier position, so the last position goes to `B`).
+        uint64_t v;
+        if (a > 0 && (b == 0 || A[a - 1] < B[b - 1])) v = A[a - 1]; else v = B[b - 1];
+        dst[j] = v;
+    }
+    __syncthreads();
+}
+
+// Stage 2 (`grid = [rows, 1, 1]`, `block = [256, 1, 1]`, dynamic smem `(n_ranks + 2) * k_local * 8` bytes):
+// merge-path the ranks' sorted lists into the identical global top-K and emit global key indices.
+extern "C" __global__ void __launch_bounds__(256) nc_dsa_topk_merge(NcDsaTopkMergeArgs a) {
+    extern __shared__ uint64_t sm[];
+    int r = (int)blockIdx.x;
+    if (r >= a.rows) return;
+    int n_ranks = a.n_ranks;
+    int rank = a.rank;
+    int slot = a.sync_idx & 3;
+    int tid = (int)threadIdx.x;
+    int n = a.k_local;                 // entries per rank (power of two, >= topk)
+    uint64_t* lists = sm;             // [n_ranks][n] (reused as the final merged output)
+    uint64_t* t1 = sm + (int64_t)n_ranks * n;           // [n] top-`topk` of merge(L0, L1)
+    uint64_t* t2 = t1 + n;                                 // [n] top-`topk` of merge(L2, L3)
+    uint64_t* out = lists;                                 // final top-`topk` (lists are dead by then)
+
+    lf_pdl_wait();
+    for (int src = 0; src < n_ranks; ++src) {
+        const uint2* base;
+        if (n_ranks == 4) {
+            base = nctk_inbox_ptr((uint2*)a.remote_inbox_base, slot, src, a.slot_stride_elems, 4);
+        } else {
+            // TP2 posted-write rings: this rank pushed its entries into the peer's inbox
+            // (`remote_inbox_base`) and the peer pushed into ours (`local_inbox_base`).
+            base = (src == rank ? a.remote_inbox_base : a.local_inbox_base)
+                + (int64_t)slot * ((int64_t)a.slot_stride_elems / 4);
+        }
+        const uint2* list = base + (int64_t)r * n;
+        uint64_t* dst = lists + (int64_t)src * n;
+        for (int i = tid; i < n; i += 256) {
+            uint4 v = nctk_ld_cv_u4((const uint4*)(list + (i & ~1)));
+            uint2 e = (i & 1) ? make_uint2(v.z, v.w) : make_uint2(v.x, v.y);
+            dst[i] = nctk_key_of(e);
+        }
+        __syncthreads();
+    }
+    // Pad each list to `n` with empty keys (0) — k_local is the padded power of two already.
+    if (n_ranks == 4) {
+        nctk_merge2(lists, lists + n, n, a.topk, t1, tid, 256);
+        nctk_merge2(lists + 2 * n, lists + 3 * n, n, a.topk, t2, tid, 256);
+        // `t1`/`t2` hold `topk` valid keys; pad to `n` for the final merge (n >= topk).
+        for (int i = a.topk + tid; i < n; i += 256) { t1[i] = 0ull; t2[i] = 0ull; }
+        __syncthreads();
+        nctk_merge2(t1, t2, n, a.topk, out, tid, 256);
+    } else {
+        // TP2: write into the spare buffer (the source lists must stay intact while merging).
+        nctk_merge2(lists, lists + n, n, a.topk, t1, tid, 256);
+        out = t1;
+    }
+    int32_t* dst = a.topk_out + (int64_t)r * a.topk;
+    for (int i = tid; i < a.topk; i += 256) {
+        uint64_t key = out[i];
+        dst[i] = (key & (1ull << 40)) ? (int32_t)(0xFFFFFFu - (key & 0xFFFFFFu)) : -1;
+    }
+    lf_pdl_launch();
+}
+
+// MXFP8 (`E4M3` + `UE8M0`) x BF16 GEMV for decode/verify rows (`m <= 4`, `k <= 1024`,
+// `Ink2W8A16GemmArgs`): one output row per warp, 16-byte weight loads per lane, shared F32
+// activations, BF16 output. Small-`k` projections (GDP/DSA `wo`, routed up-proj, shared `w2`) are
+// latency-bound in the 128-row HMMA tile kernel; this path streams them at full bandwidth.
+extern "C" __global__ void __launch_bounds__(256) nc_mxfp8_gemv_rows(Ink2W8A16GemmArgs a) {
+    __shared__ __align__(16) float sm_x[4 * 1024];
+    int n = a.n;
+    int k = a.k;
+    int m = a.m;
+    if (n <= 0 || k <= 0 || m <= 0 || m > 4 || k > 1024 || (k & 31) != 0) return;
+    lf_pdl_wait();
+    int tid = (int)threadIdx.x;
+    int total_x = m * k;
+    for (int i = tid; i < total_x; i += 256) {
+        sm_x[i] = lf_bf16_to_f32(a.x_bf16[i]);
+    }
+    __syncthreads();
+
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int row = (int)blockIdx.x * 8 + wid;
+    if (row >= n) {
+        lf_pdl_launch();
+        return;
+    }
+    const uint4* w16 = (const uint4*)(a.w_codes + (int64_t)row * k);
+    const uint8_t* s_row = (const uint8_t*)a.w_scales + (int64_t)row * (k >> 5);
+    int nchunks = k >> 4;
+    for (int t = 0; t < m; ++t) {
+        const float* x = sm_x + t * k;
+        float acc = 0.0f;
+        for (int ch = lane; ch < nchunks; ch += 32) {
+            uint4 v = nc_ld_evict_first_u4(w16 + ch);
+            float sc = lf_e8m0_value(s_row[ch >> 1]);
+            const uint16_t* wh = (const uint16_t*)&v;
+            const float4* xq = (const float4*)(x + ch * 16);
+            float4 x0 = xq[0];
+            float4 x1 = xq[1];
+            float4 x2 = xq[2];
+            float4 x3 = xq[3];
+            // Two E4M3 values per SIMD conversion (`E4M3x2 -> F16x2 -> F32x2`), F32 accumulate.
+            float2 w2[8];
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                uint32_t h2 = lf_e4m3x2_to_f16x2_u32(wh[q]);
+                w2[q] = __half22float2(*(__half2*)&h2);
+            }
+            float2 w01 = w2[0], w23 = w2[1], w45 = w2[2], w67 = w2[3], w89 = w2[4], wab = w2[5], wcd = w2[6], wef = w2[7];
+            float d = x0.x * w01.x + x0.y * w01.y + x0.z * w23.x + x0.w * w23.y;
+            d = fmaf(x1.x, w45.x, d); d = fmaf(x1.y, w45.y, d); d = fmaf(x1.z, w67.x, d); d = fmaf(x1.w, w67.y, d);
+            d = fmaf(x2.x, w89.x, d); d = fmaf(x2.y, w89.y, d); d = fmaf(x2.z, wab.x, d); d = fmaf(x2.w, wab.y, d);
+            d = fmaf(x3.x, wcd.x, d); d = fmaf(x3.y, wcd.y, d); d = fmaf(x3.z, wef.x, d); d = fmaf(x3.w, wef.y, d);
+            acc = fmaf(d, sc, acc);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0) {
+            ((bf16_t*)a.out)[(int64_t)t * n + row] = lf_f32_to_bf16(acc);
+        }
     }
     lf_pdl_launch();
 }

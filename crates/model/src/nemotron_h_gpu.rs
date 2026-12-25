@@ -398,13 +398,14 @@ impl NhDenseW {
         } else {
             &keep[self.i_ws]
         };
+        let (bm, bn) = mm_tile(gpu);
         let p = pipe_q4_mm_acc(
             gpu,
             fmt,
             true,
             u32::from(out_f16),
-            64,
-            64,
+            bm,
+            bn,
             false,
             &keep[self.ci],
             &keep[self.pi],
@@ -649,7 +650,7 @@ struct NhMtpW {
 /// Template step for prefill / `eval_logits_batch` (runtime-bound grid sizes + Mamba bank/mode).
 #[derive(Clone)]
 enum PfStep {
-    Mm { pi: usize, m: u32, k: u32, bar: bool },
+    Mm { pi: usize, m: u32, k: u32, bm: u32, bn: u32, bar: bool },
     Op { pi: usize, push: [u32; 8], gx: u32, gy_is_n: bool, gy_mul: u32, bar: bool },
     MambaConv { pi: usize, m_idx: u32, d_inner: u32, d_xbc: u32, d_in: u32, n_mamba: u32 },
     MambaScan { pi: usize, pi_ssd: Option<usize>, m_idx: u32, d_inner: u32, a1: u32, a2: u32, n_mamba: u32, gx: u32, gy: u32 },
@@ -755,6 +756,12 @@ pub struct NemotronHGpu {
 
 fn upload_f32_or_panic_row(g: &Gguf, name: &str, bufs: &mut Vec<Buf>, gpu: &Gpu) -> Result<usize> {
     upload_f32(bufs, gpu, &dequant_gguf_f32(g, name)?)
+}
+
+/// Dense/shared/Mamba/attention prefill GEMM tile. RDNA Wave32 WMMA uses a wider 128x128 tile so
+/// each weight block is read once per 128 prompt tokens instead of once per 64.
+fn mm_tile(gpu: &Gpu) -> (u32, u32) {
+    if gpu.coopmat.f16_m == 16 { (128, 128) } else { (64, 64) }
 }
 
 fn meta_word(m_idx: u32, src_bank: u32, dst_mode: u32, ring_save: u32, n_banks: u32, n_mamba: u32) -> u32 {
@@ -872,6 +879,22 @@ impl NemotronHGpu {
         gpu: &Gpu,
         ctx: u32,
         mtp_g_sc: Option<(&Gguf, &Sidecar)>,
+    ) -> Result<Self> {
+        Self::new_with_mtp_vocab(trunk_g, cfg, trunk_sc, gpu, ctx, mtp_g_sc, None)
+    }
+
+    /// Like [`Self::new`], with an explicit MTP draft LM-head vocabulary size
+    /// (`None` reads `NEMOTRON_MTP_VOCAB`; `Some(n)` with `n <= vocab` builds a compact Q4_0
+    /// shortlist head over the first `n` rows; `0` selects the full-precision head).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_mtp_vocab(
+        trunk_g: &Gguf,
+        cfg: &NemotronHConfig,
+        trunk_sc: &Sidecar,
+        gpu: &Gpu,
+        ctx: u32,
+        mtp_g_sc: Option<(&Gguf, &Sidecar)>,
+        mtp_vocab_override: Option<usize>,
     ) -> Result<Self> {
         let e = cfg.n_embd as usize;
         let nh = cfg.n_head as usize;
@@ -1133,14 +1156,16 @@ impl NemotronHGpu {
             None
         };
         let has_mtp = mtp_w.is_some();
-        let req_mtp_vocab = std::env::var("NEMOTRON_MTP_VOCAB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
+        let req_mtp_vocab = mtp_vocab_override.unwrap_or_else(|| {
+            std::env::var("NEMOTRON_MTP_VOCAB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+        });
         let (mtp_draft_head_opt, mtp_draft_vocab) = if has_mtp
             && req_mtp_vocab > 0
             && vocab >= 65_536
-            && req_mtp_vocab < vocab
+            && req_mtp_vocab <= vocab
             && e % 32 == 0
         {
             if let Some((hg, ref hname)) = mtp_head_src {
@@ -1960,6 +1985,7 @@ impl NemotronHGpu {
         let i_pf_kv_pos = alloc_u32(&mut keep, gpu, 1 + n_cap)?;
         let i_mtp_pf_h_all = alloc_f32(&mut keep, gpu, if has_mtp { n_cap * e } else { 4 })?;
 
+        let (mm_bm, mm_bn) = mm_tile(gpu);
         let mut pf_steps: Vec<PfStep> = Vec::new();
         {
             let d = &keep[d_idx];
@@ -1990,7 +2016,7 @@ impl NemotronHGpu {
                 match lyr {
                     NhLayerW::Mamba2 { m: mw, .. } => {
                         let (pin, m_r, k_r) = mw.w_in.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_xn_f16], &keep[i_pf_qkv], false, i_tab)?;
-                        pf_steps.push(PfStep::Mm { pi: pin, m: m_r, k: k_r, bar: true });
+                        pf_steps.push(PfStep::Mm { pi: pin, m: m_r, k: k_r, bm: mm_bm, bn: mm_bn, bar: true });
 
                         let p_cv = push_pipe(
                             &mut pipes,
@@ -2063,15 +2089,15 @@ impl NemotronHGpu {
                         });
 
                         let (pout, m_r, k_r) = mw.w_out.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_big1], &keep[i_pf_sub], false, i_tab)?;
-                        pf_steps.push(PfStep::Mm { pi: pout, m: m_r, k: k_r, bar: true });
+                        pf_steps.push(PfStep::Mm { pi: pout, m: m_r, k: k_r, bm: mm_bm, bn: mm_bn, bar: true });
                     }
                     NhLayerW::Attention { a: aw, .. } => {
                         let (pq, mq, kq) = aw.w_q.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_xn_f16], &keep[i_pf_qkv], false, i_tab)?;
                         let (pk, mk, kk) = aw.w_k.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_xn_f16], &keep[i_pf_k], false, i_tab)?;
                         let (pv, mv, kv) = aw.w_v.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_xn_f16], &keep[i_pf_v], false, i_tab)?;
-                        pf_steps.push(PfStep::Mm { pi: pq, m: mq, k: kq, bar: true });
-                        pf_steps.push(PfStep::Mm { pi: pk, m: mk, k: kk, bar: false });
-                        pf_steps.push(PfStep::Mm { pi: pv, m: mv, k: kv, bar: false });
+                        pf_steps.push(PfStep::Mm { pi: pq, m: mq, k: kq, bm: mm_bm, bn: mm_bn, bar: true });
+                        pf_steps.push(PfStep::Mm { pi: pk, m: mk, k: kk, bm: mm_bm, bn: mm_bn, bar: false });
+                        pf_steps.push(PfStep::Mm { pi: pv, m: mv, k: kv, bm: mm_bm, bn: mm_bn, bar: false });
 
                         let p_kvw = push_pipe(
                             &mut pipes,
@@ -2092,11 +2118,11 @@ impl NemotronHGpu {
                         });
 
                         let (po, mo, ko) = aw.w_o.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_big1], &keep[i_pf_sub], false, i_tab)?;
-                        pf_steps.push(PfStep::Mm { pi: po, m: mo, k: ko, bar: true });
+                        pf_steps.push(PfStep::Mm { pi: po, m: mo, k: ko, bm: mm_bm, bn: mm_bn, bar: true });
                     }
                     NhLayerW::DenseMlp { f: df, .. } => {
                         let (pu, mu, ku) = df.w_up.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_xn_f16], &keep[i_pf_big0], false, i_tab)?;
-                        pf_steps.push(PfStep::Mm { pi: pu, m: mu, k: ku, bar: true });
+                        pf_steps.push(PfStep::Mm { pi: pu, m: mu, k: ku, bm: mm_bm, bn: mm_bn, bar: true });
                         let p_r = push_pipe(
                             &mut pipes,
                             pipe_nh_op(gpu, NH_OP_RELU2_ACT, [&keep[i_pf_big0], &keep[i_pf_big1], d, d, d, d, d, d])?,
@@ -2110,18 +2136,18 @@ impl NemotronHGpu {
                             bar: true,
                         });
                         let (pdn, mdn, kdn) = df.w_down.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_big1], &keep[i_pf_sub], false, i_tab)?;
-                        pf_steps.push(PfStep::Mm { pi: pdn, m: mdn, k: kdn, bar: true });
+                        pf_steps.push(PfStep::Mm { pi: pdn, m: mdn, k: kdn, bm: mm_bm, bn: mm_bn, bar: true });
                     }
                     NhLayerW::Moe { m: mw, .. } => {
                         let (prt, mrt, krt) = mw.w_router.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_xn_f16], &keep[i_pf_router], false, i_tab)?;
                         let (pshu, mshu, kshu) = mw.w_sh_up.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_xn_f16], &keep[i_pf_big0], false, i_tab)?;
-                        pf_steps.push(PfStep::Mm { pi: prt, m: mrt, k: krt, bar: true });
-                        pf_steps.push(PfStep::Mm { pi: pshu, m: mshu, k: kshu, bar: false });
+                        pf_steps.push(PfStep::Mm { pi: prt, m: mrt, k: krt, bm: mm_bm, bn: mm_bn, bar: true });
+                        pf_steps.push(PfStep::Mm { pi: pshu, m: mshu, k: kshu, bm: mm_bm, bn: mm_bn, bar: false });
 
                         let mut exp_x_f16 = i_pf_xn_f16;
                         if let Some(ref ld) = mw.lat_down {
                             let (pld, mld, kld) = ld.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_xn_f16], &keep[i_pf_lat_f16], true, i_tab)?;
-                            pf_steps.push(PfStep::Mm { pi: pld, m: mld, k: kld, bar: false });
+                            pf_steps.push(PfStep::Mm { pi: pld, m: mld, k: kld, bm: mm_bm, bn: mm_bn, bar: false });
                             exp_x_f16 = i_pf_lat_f16;
                         }
                         let p_top = push_pipe(
@@ -2174,7 +2200,7 @@ impl NemotronHGpu {
                         pf_steps.push(PfStep::MoeSort { pi: p_sort, ne: n_exp as u32, k_exp: k_exp as u32 });
 
                         let (pshd, mshd, kshd) = mw.w_sh_down.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_sh_f16], &keep[i_pf_sh_out], false, i_tab)?;
-                        pf_steps.push(PfStep::Mm { pi: pshd, m: mshd, k: kshd, bar: true });
+                        pf_steps.push(PfStep::Mm { pi: pshd, m: mshd, k: kshd, bm: mm_bm, bn: mm_bn, bar: true });
 
                         let pu_mm = mw.w_up_exps.pipe_moe_mm_locked(
                             gpu,
@@ -2246,7 +2272,7 @@ impl NemotronHGpu {
                                 bar: true,
                             });
                             let (plu, mlu, klu) = lu.pipe_mm_locked(gpu, &keep, &mut pipes, &keep[i_pf_lat_f16], &keep[i_pf_big0], false, i_tab)?;
-                            pf_steps.push(PfStep::Mm { pi: plu, m: mlu, k: klu, bar: true });
+                            pf_steps.push(PfStep::Mm { pi: plu, m: mlu, k: klu, bm: mm_bm, bn: mm_bn, bar: true });
                             let p_add = push_pipe(
                                 &mut pipes,
                                 pipe_nh_op(gpu, NH_OP_PACK_OR_ADD, [&keep[i_pf_big0], &keep[i_pf_sh_out], &keep[i_pf_sub], d, d, d, d, d])?,
@@ -2436,7 +2462,7 @@ impl NemotronHGpu {
         Ok(rt)
     }
 
-    fn embed_token(&self, tok: u32, out: &mut [f32]) {
+    pub(crate) fn embed_token(&self, tok: u32, out: &mut [f32]) {
         let row = &self.emb_bytes[tok as usize * self.emb_row_bytes..(tok as usize + 1) * self.emb_row_bytes];
         dequant_row(self.emb_canon, row, out);
     }
@@ -2459,10 +2485,17 @@ impl NemotronHGpu {
         self.mtp_kv_len = 0;
         self.last_prefix_hit = 0;
         self.cur_bank = 0;
-        let zeros_conv = vec![0u8; self.n_banks * self.conv_bank_bytes];
-        gpu.write_buf(&self.keep[self.i_conv_state], &zeros_conv)?;
-        let zeros_ssm = vec![0u8; self.n_banks * self.ssm_bank_bytes];
-        gpu.write_buf(&self.keep[self.i_ssm_state], &zeros_ssm)?;
+        // Only bank 0 is read before being written after a reset: prefill starts from cur_bank = 0
+        // and every multi-token verify round writes each ring bank before any later read.
+        let conv_bytes = self.conv_bank_bytes as u64;
+        let ssm_bytes = self.ssm_bank_bytes as u64;
+        gpu.run_items(
+            &[
+                Item::Fill(&self.keep[self.i_conv_state], 0, conv_bytes, 0, false),
+                Item::Fill(&self.keep[self.i_ssm_state], 0, ssm_bytes, 0, true),
+            ],
+            1,
+        )?;
         Ok(())
     }
 
@@ -2599,10 +2632,12 @@ impl NemotronHGpu {
         Ok(target_len)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_pf_graph(
         &mut self,
         gpu: &Gpu,
         tokens: &[u32],
+        h_override: Option<&[f32]>,
         segs: &[[u32; 8]],
         mamba_segs: &[[u32; 2]],
         kv_pos: &[u32],
@@ -2611,14 +2646,21 @@ impl NemotronHGpu {
         readonly_mamba: bool,
         gather_indices: &[u32],
     ) -> Result<Vec<Vec<f32>>> {
-        let n = tokens.len();
-        anyhow::ensure!(n > 0 && n <= self.n_cap, "run_pf_graph n={n} exceeds n_cap={}", self.n_cap);
         let e = self.cfg.n_embd as usize;
         let vocab = self.cfg.vocab_size as usize;
-
+        let n = match h_override {
+            Some(h) => h.len() / e,
+            None => tokens.len(),
+        };
+        anyhow::ensure!(n > 0 && n <= self.n_cap, "run_pf_graph n={n} exceeds n_cap={}", self.n_cap);
         let mut h_in = vec![0.0f32; n * e];
-        for (i, &tok) in tokens.iter().enumerate() {
-            self.embed_token(tok, &mut h_in[i * e..(i + 1) * e]);
+        if let Some(h) = h_override {
+            anyhow::ensure!(h.len() == n * e, "embedding override length {} != {n}*{e}", h.len());
+            h_in.copy_from_slice(h);
+        } else {
+            for (i, &tok) in tokens.iter().enumerate() {
+                self.embed_token(tok, &mut h_in[i * e..(i + 1) * e]);
+            }
         }
         gpu.write_buf(&self.keep[self.i_pf_h], bytemuck::cast_slice(&h_in))?;
         gpu.write_buf(&self.keep[self.i_pf_segs], bytemuck::cast_slice(segs))?;
@@ -2641,13 +2683,13 @@ impl NemotronHGpu {
         let q_br = if cfg!(target_os = "macos") { 32u32 } else { 16u32 };
         for st in &self.pf_steps {
             match st {
-                PfStep::Mm { pi, m, k, bar } => {
+                PfStep::Mm { pi, m, k, bm, bn, bar } => {
                     let pc = PcQ4Mm { m: *m, n: n as u32, k: *k, hc: 1, split_k: 1 };
                     ow_items.push(OwItem::D2(
                         *pi,
                         bytemuck::bytes_of(&pc).to_vec(),
-                        m.div_ceil(64),
-                        (n as u32).div_ceil(64),
+                        m.div_ceil(*bm),
+                        (n as u32).div_ceil(*bn),
                         *bar,
                     ));
                 }
@@ -2721,12 +2763,13 @@ impl NemotronHGpu {
         gpu.write_buf(&self.keep[self.i_pf_gather], bytemuck::cast_slice(gather_indices))?;
         let push_hn = nh_op_push(NH_OP_RMSNORM_F16, e as u32, 1, 0, 0, 0, self.cfg.rms_eps, 0.0);
         ow_items.push(OwItem::D2(self.pi_pf_out_norm, bytemuck::cast_slice(&push_hn).to_vec(), 1, q as u32, true));
+        let (mm_bm, mm_bn) = mm_tile(gpu);
         let pc_head = PcQ4Mm { m: vocab as u32, n: q as u32, k: e as u32, hc: 1, split_k: 1 };
         ow_items.push(OwItem::D2(
             self.pi_pf_out_head,
             bytemuck::bytes_of(&pc_head).to_vec(),
-            (vocab as u32).div_ceil(64),
-            (q as u32).div_ceil(64),
+            (vocab as u32).div_ceil(mm_bm),
+            (q as u32).div_ceil(mm_bn),
             true,
         ));
         let items: Vec<Item> = ow_items
@@ -2736,10 +2779,13 @@ impl NemotronHGpu {
                 OwItem::D3(pi, p, gx, gy, gz, b) => Item::Dispatch3(&self.pipes[*pi], p, *gx, *gy, *gz, *b),
             })
             .collect();
-        // A 2K prefill past 6K context exceeds Xe's 5s job timeout. Split submissions, not tokens.
+        // Long prefills exceed AMD's 2 s compute lockup timeout (amdgpu default) and Intel Xe's
+        // 5 s job timeout. Split them into watchdog-sized submissions: a host round trip between
+        // small batches costs negligible time next to the prefill itself.
         #[cfg(target_os = "linux")]
-        if gpu.props.vendor_id == 0x8086 && n > 512 {
-            gpu.submit_chain(&gpu.record_chain(&items, 64)?)?;
+        if n > 256 && matches!(gpu.props.vendor_id, 0x8086 | 0x1002) {
+            let batch = (64 * 1024 / n.max(1)).clamp(16, 64);
+            gpu.submit_chain(&gpu.record_chain(&items, batch)?)?;
         } else {
             gpu.run_items(&items, 1)?;
         }
@@ -2788,6 +2834,7 @@ impl NemotronHGpu {
             let logits = self.run_pf_graph(
                 gpu,
                 slice,
+                None,
                 &seg,
                 &mseg,
                 &kv_pos,
@@ -2816,14 +2863,15 @@ impl NemotronHGpu {
                     let pc_k = PcQ4Mm { m: mkv.k_m, n: mn_u32, k: mkv.k_k, hc: 1, split_k: 1 };
                     let pc_v = PcQ4Mm { m: mkv.v_m, n: mn_u32, k: mkv.v_k, hc: 1, split_k: 1 };
                     let push_kvw = nh_op_push(NH_OP_KV_WRITE, mkv.kv_slot, self.ctx, nkv, hd, 1, 0.0, 0.0);
-                    let grid_n = mn_u32.div_ceil(64);
+                    let (mm_bm, mm_bn) = mm_tile(gpu);
+                    let grid_n = mn_u32.div_ceil(mm_bn);
                     let _ = gpu.run_items(
                         &[
                             Item::Dispatch2(&self.pipes[mkv.pi_concat], bytemuck::bytes_of(&push_cat), 1, mn_u32, false),
-                            Item::Dispatch2(&self.pipes[mkv.pi_eh], bytemuck::bytes_of(&pc_eh), mkv.eh_m.div_ceil(64), grid_n, true),
+                            Item::Dispatch2(&self.pipes[mkv.pi_eh], bytemuck::bytes_of(&pc_eh), mkv.eh_m.div_ceil(mm_bm), grid_n, true),
                             Item::Dispatch2(&self.pipes[mkv.pi_norm], bytemuck::bytes_of(&push_n), 1, mn_u32, true),
-                            Item::Dispatch2(&self.pipes[mkv.pi_k], bytemuck::bytes_of(&pc_k), mkv.k_m.div_ceil(64), grid_n, true),
-                            Item::Dispatch2(&self.pipes[mkv.pi_v], bytemuck::bytes_of(&pc_v), mkv.v_m.div_ceil(64), grid_n, false),
+                            Item::Dispatch2(&self.pipes[mkv.pi_k], bytemuck::bytes_of(&pc_k), mkv.k_m.div_ceil(mm_bm), grid_n, true),
+                            Item::Dispatch2(&self.pipes[mkv.pi_v], bytemuck::bytes_of(&pc_v), mkv.v_m.div_ceil(mm_bm), grid_n, false),
                             Item::Dispatch2(&self.pipes[mkv.pi_kvw], bytemuck::bytes_of(&push_kvw), nkv, mn_u32, true),
                         ],
                         1,
@@ -2833,6 +2881,90 @@ impl NemotronHGpu {
             }
             // Copy final trunk hidden state `pf_h[chunk - 1]` into `i_h` so downstream `step` / `mtp` sees it!
             if off + chunk == tokens.len() {
+                gpu.run_items(
+                    &[Item::Copy(
+                        &self.keep[self.i_pf_h],
+                        ((chunk - 1) * e * 4) as u64,
+                        &self.keep[self.i_h],
+                        0,
+                        (e * 4) as u64,
+                    )],
+                    1,
+                )?;
+            }
+            off += chunk;
+        }
+        Ok(last_logits)
+    }
+
+    /// Prefill raw F32 hidden states `[embeds.len() / n_embd, n_embd]` at `pos0` (bypassing token
+    /// embedding lookup, used to splice PEE audio embeddings into a transcribe prompt), mutating
+    /// persistent Mamba-2 & KV state and returning last-row logits when `want_logits`.
+    pub(crate) fn prefill_embeddings(
+        &mut self,
+        gpu: &Gpu,
+        embeds: &[f32],
+        mtp_next_embeds: Option<&[f32]>,
+        pos0: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let e = self.cfg.n_embd as usize;
+        anyhow::ensure!(e > 0 && embeds.len() % e == 0, "embedding buffer length {} is not a multiple of {e}", embeds.len());
+        let n_total = embeds.len() / e;
+        anyhow::ensure!(n_total > 0, "empty embedding prompt");
+        anyhow::ensure!(
+            pos0 as usize + n_total <= self.ctx as usize,
+            "prompt length {} exceeds context limit {}",
+            pos0 as usize + n_total,
+            self.ctx
+        );
+        if let Some(m) = mtp_next_embeds {
+            anyhow::ensure!(
+                m.len() % e == 0 && m.len() / e <= n_total,
+                "MTP next-embedding buffer length {} invalid for {n_total} prompt rows",
+                m.len()
+            );
+        }
+        let mut last_logits = None;
+        let mut off = 0usize;
+        while off < n_total {
+            let chunk = (n_total - off).min(self.n_cap);
+            let p0 = pos0 + off as u32;
+            let seg = [[0u32, chunk as u32, 0u32, p0, p0, p0 + chunk as u32, p0, 0u32]];
+            let mseg = [[0u32, chunk as u32]];
+            let mut kv_pos = Vec::with_capacity(1 + chunk);
+            kv_pos.push(0u32);
+            for i in 0..chunk {
+                kv_pos.push(p0 + i as u32);
+            }
+            let gather = [(chunk - 1) as u32];
+            let src_b = self.cur_bank;
+            let dst_b = src_b ^ 1;
+            let logits = self.run_pf_graph(
+                gpu,
+                &[],
+                Some(&embeds[off * e..(off + chunk) * e]),
+                &seg,
+                &mseg,
+                &kv_pos,
+                src_b,
+                dst_b,
+                false,
+                &gather,
+            )?;
+            self.cur_bank = dst_b;
+            if let Some(mtp_all) = mtp_next_embeds {
+                let m_n = (mtp_all.len() / e).saturating_sub(off).min(chunk);
+                if m_n > 0 {
+                    let slice = &mtp_all[off * e..(off + m_n) * e];
+                    let p0 = pos0 + off as u32;
+                    self.run_mtp_kv_prefill_chunk(gpu, p0, m_n, slice)?;
+                }
+            }
+            if off + chunk == n_total {
+                if want_logits {
+                    last_logits = logits.into_iter().next();
+                }
                 gpu.run_items(
                     &[Item::Copy(
                         &self.keep[self.i_pf_h],
@@ -2878,7 +3010,7 @@ impl NemotronHGpu {
         Ok((logits, hit))
     }
 
-    fn step_argmax(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<u32> {
+    pub(crate) fn step_argmax(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<u32> {
         anyhow::ensure!(pos < self.ctx, "pos {pos} >= ctx {}", self.ctx);
         let e = self.cfg.n_embd as usize;
         let mut emb = vec![0.0f32; e];
@@ -3040,6 +3172,196 @@ impl NemotronHGpu {
         self.reset_state(gpu)?;
         self.last_prefix_hit = 0;
         Ok(0)
+    }
+
+    /// Fill MTP KV for one prefill chunk using materialized F32 embeddings `next_embeds`
+    /// (`m_n * e`, the input embedding of the token/audio feature after each chunk row).
+    fn run_mtp_kv_prefill_chunk(
+        &mut self,
+        gpu: &Gpu,
+        p0: u32,
+        m_n: usize,
+        next_embeds: &[f32],
+    ) -> Result<()> {
+        let Some(mkv) = &self.mtp_kv_prefill else { return Ok(()) };
+        let e = self.cfg.n_embd as usize;
+        let nkv = self.cfg.n_kv;
+        let hd = self.cfg.head_dim;
+        let eps = self.cfg.rms_eps;
+        anyhow::ensure!(next_embeds.len() == m_n * e, "MTP next-embedding slice {} != {m_n}*{e}", next_embeds.len());
+        gpu.write_buf(&self.keep[self.i_pf_sub], bytemuck::cast_slice(next_embeds))?;
+        let mn_u32 = m_n as u32;
+        let push_cat = nh_op_push(NH_OP_MTP_EH_CONCAT, e as u32, 1, 0, 0, 0, eps, 0.0);
+        let pc_eh = PcQ4Mm { m: mkv.eh_m, n: mn_u32, k: mkv.eh_k, hc: 1, split_k: 1 };
+        let push_n = nh_op_push(NH_OP_RMSNORM_F16, e as u32, 0, 0, 0, 0, eps, 0.0);
+        let pc_k = PcQ4Mm { m: mkv.k_m, n: mn_u32, k: mkv.k_k, hc: 1, split_k: 1 };
+        let pc_v = PcQ4Mm { m: mkv.v_m, n: mn_u32, k: mkv.v_k, hc: 1, split_k: 1 };
+        let push_kvw = nh_op_push(NH_OP_KV_WRITE, mkv.kv_slot, self.ctx, nkv, hd, 1, 0.0, 0.0);
+        let (mm_bm, mm_bn) = mm_tile(gpu);
+        let grid_n = mn_u32.div_ceil(mm_bn);
+        let pi_concat = mkv.pi_concat;
+        let pi_eh = mkv.pi_eh;
+        let pi_norm = mkv.pi_norm;
+        let pi_k = mkv.pi_k;
+        let pi_v = mkv.pi_v;
+        let pi_kvw = mkv.pi_kvw;
+        let eh_gx = mkv.eh_m.div_ceil(mm_bm);
+        let k_gx = mkv.k_m.div_ceil(mm_bm);
+        let _ = gpu.run_items(
+            &[
+                Item::Dispatch2(&self.pipes[pi_concat], bytemuck::bytes_of(&push_cat), 1, mn_u32, false),
+                Item::Dispatch2(&self.pipes[pi_eh], bytemuck::bytes_of(&pc_eh), eh_gx, grid_n, true),
+                Item::Dispatch2(&self.pipes[pi_norm], bytemuck::bytes_of(&push_n), 1, mn_u32, true),
+                Item::Dispatch2(&self.pipes[pi_k], bytemuck::bytes_of(&pc_k), k_gx, grid_n, true),
+                Item::Dispatch2(&self.pipes[pi_v], bytemuck::bytes_of(&pc_v), k_gx, grid_n, false),
+                Item::Dispatch2(&self.pipes[pi_kvw], bytemuck::bytes_of(&push_kvw), nkv, mn_u32, true),
+            ],
+            1,
+        )?;
+        self.mtp_kv_len = (p0 as usize) + m_n;
+        Ok(())
+    }
+
+    /// Build up to `n_draft` MTP drafts after a catch-up batch processed at `pos_base`
+    /// (`next_pos = pos_base + catchup.len()`), stopping when fewer than two output slots remain.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_mtp_after(
+        &mut self,
+        gpu: &Gpu,
+        catchup: &[u32],
+        pos_base: u32,
+        next_pos: u32,
+        n_draft: usize,
+        remaining: usize,
+    ) -> Result<Vec<u32>> {
+        let mut drafts = Vec::with_capacity(n_draft.min(self.m_max.saturating_sub(1)));
+        if remaining < 2 || next_pos + 1 >= self.ctx {
+            return Ok(drafts);
+        }
+        let d0 = self.step_mtp_catchup(gpu, catchup, pos_base)?;
+        drafts.push(d0);
+        for r in 1..n_draft {
+            if drafts.len() >= self.m_max - 1
+                || next_pos + (r as u32) + 1 >= self.ctx
+                || remaining <= 1 + drafts.len()
+            {
+                break;
+            }
+            let prev_d = *drafts.last().unwrap();
+            let dr = self.step_mtp_rec(gpu, prev_d, next_pos + (r as u32) - 1)?;
+            drafts.push(dr);
+        }
+        Ok(drafts)
+    }
+
+    /// Greedy decode continuing from an already-prefilled state (`i_h` holds the last prompt
+    /// hidden state, `first_logits` are the last prompt row's logits). Stops at `eos` (not
+    /// emitted) or after `max_new` tokens. With `use_mtp`, drafts with the inline MTP block and
+    /// verifies with the lossless `step_m_verify` batched trunk path.
+    pub(crate) fn greedy_decode_from_prefill(
+        &mut self,
+        gpu: &Gpu,
+        first_logits: &[f32],
+        prompt_len: usize,
+        eos: u32,
+        max_new: usize,
+        use_mtp: bool,
+    ) -> Result<(Vec<u32>, usize, usize)> {
+        self.last_mtp_accepted = 0;
+        self.last_mtp_drafted = 0;
+        let mut out = Vec::with_capacity(max_new.min(256));
+        if max_new == 0 || prompt_len >= self.ctx as usize {
+            return Ok((out, 0, 0));
+        }
+        let mut cur = argmax(first_logits);
+        if cur == eos {
+            return Ok((out, 0, 0));
+        }
+        out.push(cur);
+        if out.len() >= max_new {
+            return Ok((out, 0, 0));
+        }
+        let mtp_active = use_mtp && self.has_mtp;
+        let n_mtp_draft = std::env::var("NEMOTRON_MTP_DRAFT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| self.m_max.saturating_sub(1).max(1))
+            .clamp(1, self.m_max.saturating_sub(1).max(1));
+        let mut pos = prompt_len as u32;
+        let mut mtp_drafts = if mtp_active {
+            self.draft_mtp_after(gpu, &[cur], pos - 1, pos, n_mtp_draft, max_new - out.len())?
+        } else {
+            Vec::new()
+        };
+        while out.len() < max_new && pos < self.ctx {
+            let rem_emit = max_new - out.len();
+            let rem_ctx = (self.ctx - pos) as usize;
+            let max_draft = (self.m_max - 1).min(rem_emit.saturating_sub(1)).min(rem_ctx.saturating_sub(1));
+            if mtp_active && max_draft > 0 && !mtp_drafts.is_empty() {
+                let k = mtp_drafts.len().min(max_draft);
+                let drafts = mtp_drafts[..k].to_vec();
+                let mut batch = Vec::with_capacity(k + 1);
+                batch.push(cur);
+                batch.extend_from_slice(&drafts);
+                let old_pos = pos;
+                let ver = self.step_m_verify(gpu, &batch, old_pos)?;
+                let mut a = 0usize;
+                while a < k && ver[a] == drafts[a] {
+                    a += 1;
+                }
+                let bonus = ver[a];
+                self.last_mtp_drafted += k;
+                self.last_mtp_accepted += a;
+                self.cur_bank = (self.cur_bank + a as u32) % (self.n_banks as u32);
+                let mut stopped = false;
+                for &t in &drafts[..a] {
+                    if t == eos {
+                        stopped = true;
+                        break;
+                    }
+                    out.push(t);
+                    if out.len() >= max_new {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if !stopped {
+                    if bonus == eos {
+                        stopped = true;
+                    } else if out.len() < max_new {
+                        out.push(bonus);
+                    } else {
+                        stopped = true;
+                    }
+                }
+                pos = old_pos + 1 + a as u32;
+                cur = bonus;
+                if stopped || pos >= self.ctx {
+                    break;
+                }
+                mtp_drafts.clear();
+                let mut catchup = Vec::with_capacity(a + 1);
+                catchup.extend_from_slice(&drafts[..a]);
+                catchup.push(bonus);
+                mtp_drafts = self.draft_mtp_after(
+                    gpu,
+                    &catchup,
+                    old_pos,
+                    pos,
+                    n_mtp_draft,
+                    max_new - out.len(),
+                )?;
+                continue;
+            }
+            let next = self.step_argmax(gpu, cur, pos)?;
+            if next == eos {
+                break;
+            }
+            out.push(next);
+            cur = next;
+            pos += 1;
+        }
+        Ok((out, self.last_mtp_accepted, self.last_mtp_drafted))
     }
 
     /// Streaming prefix-cached text generation (`use_mtp` uses batched MTP KV prefill + `M=2` speculative verify when greedy).
@@ -3410,6 +3732,7 @@ impl NemotronHGpu {
             let batch_out = self.run_pf_graph(
                 gpu,
                 &cat_toks,
+                None,
                 &segs,
                 &mamba_segs,
                 &kv_pos,

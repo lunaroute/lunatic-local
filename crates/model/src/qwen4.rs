@@ -374,8 +374,83 @@ pub fn default_ple_path(shard1: &Path) -> Option<PathBuf> {
     cands.into_iter().next().map(|(_, _, _, p)| p)
 }
 
-/// Persistent worker pool with one dedicated channel per worker so all 16 NVMe `pread`s
-/// issue simultaneously with zero lock contention (0.5 ms vs 3.5 ms serialized!).
+struct MmapPool {
+    txs: Vec<std::sync::mpsc::Sender<Vec<(u64, usize)>>>,
+    done: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+}
+
+impl MmapPool {
+    fn new(
+        mmap: std::sync::Arc<memmap2::Mmap>,
+        data_offset: u64,
+        row_bytes: usize,
+        row_elems: usize,
+        canon: Canonical,
+        scale: f32,
+        n_workers: usize,
+    ) -> Self {
+        use std::sync::{Arc, Condvar, Mutex};
+        let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let mut txs = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, usize)>>();
+            txs.push(tx);
+            let mm_c = Arc::clone(&mmap);
+            let done_c = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mmap_bytes: &[u8] = &mm_c;
+                while let Ok(items) = rx.recv() {
+                    for (r, addr) in items {
+                        let dst = unsafe { std::slice::from_raw_parts_mut(addr as *mut f32, row_elems) };
+                        PleTable::dequant_mmap_row(mmap_bytes, data_offset, row_bytes, canon, scale, r, dst);
+                    }
+                    let (lock, cv) = &*done_c;
+                    let mut rem = lock.lock().unwrap();
+                    *rem -= 1;
+                    if *rem == 0 {
+                        cv.notify_all();
+                    }
+                }
+            });
+        }
+        Self { txs, done }
+    }
+
+    fn run(&self, misses: &[(usize, u64, usize)], buf: &mut [f32], row_elems: usize) {
+        if misses.is_empty() {
+            return;
+        }
+        let nw = misses.len().min(self.txs.len());
+        let chunk = misses.len().div_ceil(nw);
+        let base_addr = buf.as_mut_ptr() as usize;
+        let stride_bytes = row_elems * std::mem::size_of::<f32>();
+        let mut jobs = Vec::with_capacity(nw);
+        let mut start = 0usize;
+        while start < misses.len() {
+            let cnt = chunk.min(misses.len() - start);
+            let mut batch = Vec::with_capacity(cnt);
+            for k in start..start + cnt {
+                batch.push((misses[k].1, base_addr + k * stride_bytes));
+            }
+            jobs.push(batch);
+            start += cnt;
+        }
+        let (lock, cv) = &*self.done;
+        *lock.lock().unwrap() = jobs.len();
+        for (i, j) in jobs.into_iter().enumerate() {
+            let _ = self.txs[i].send(j);
+        }
+        let mut rem = lock.lock().unwrap();
+        while *rem > 0 {
+            rem = cv.wait(rem).unwrap();
+        }
+    }
+}
+
+/// Persistent worker pool with one dedicated channel per worker so all 32 NVMe `pread`s
+/// issue simultaneously with zero lock contention (0.25 ms vs 3.5 ms serialized!).
+/// Under `F_NOCACHE` on macOS, aligns reads outward to 4 KiB blocks into a 16 KiB page-aligned
+/// worker buffer so APFS uses its direct NVMe fast path instead of unaligned kernel staging.
 struct PreadPool {
     txs: Vec<std::sync::mpsc::Sender<Vec<(u64, usize)>>>,
     done: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
@@ -396,10 +471,25 @@ impl PreadPool {
             let f_c = Arc::clone(&file);
             let done_c = Arc::clone(&done);
             std::thread::spawn(move || {
+                #[repr(align(16384))]
+                struct Aligned16K([u8; 16384]);
+                let mut aligned = Box::new(Aligned16K([0u8; 16384]));
                 while let Ok(items) = rx.recv() {
                     for (r, addr) in items {
                         let slice = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, row_bytes) };
-                        let _ = f_c.read_exact_at(slice, data_offset + r * row_bytes as u64);
+                        let off = data_offset + r * row_bytes as u64;
+                        if cfg!(target_os = "macos") && row_bytes <= 8192 {
+                            let off_lo = off & !4095u64;
+                            let in_blk = (off - off_lo) as usize;
+                            let read_len = (in_blk + row_bytes).next_multiple_of(4096);
+                            if read_len <= aligned.0.len()
+                                && f_c.read_at(&mut aligned.0[..read_len], off_lo).is_ok_and(|n| n >= in_blk + row_bytes)
+                            {
+                                slice.copy_from_slice(&aligned.0[in_blk..in_blk + row_bytes]);
+                                continue;
+                            }
+                        }
+                        let _ = f_c.read_exact_at(slice, off);
                     }
                     let (lock, cv) = &*done_c;
                     let mut rem = lock.lock().unwrap();
@@ -535,6 +625,7 @@ fn ple_ram_decisions(host_ram: u64, file_len: u64, gpu_trunk_bytes: u64) -> (boo
 pub struct PleTable {
     file: std::sync::Arc<File>,
     mmap: Option<std::sync::Arc<memmap2::Mmap>>,
+    mmap_pool: Option<MmapPool>,
     prewarm_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     data_offset: u64,
     row_bytes: usize,
@@ -551,6 +642,7 @@ pub struct PleTable {
     pool: Option<PreadPool>,
     keepalive: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
     sync_tmp: Vec<u8>,
+    miss_f32_tmp: Vec<f32>,
     dedup_first: std::collections::HashMap<u32, usize>,
     pub hits: u64,
     pub misses: u64,
@@ -774,9 +866,27 @@ impl PleTable {
             let slot_cost = (row_elems * 4 + 8).max(16);
             let raw_slots = (budget / slot_cost).max(1024);
             let n_slots = (raw_slots.next_power_of_two() >> 1).max(1024);
+            let mmap_pool = if !can_prewarm && ple_total_bytes >= (64 << 20) {
+                let nw = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(8)
+                    .clamp(4, 16);
+                Some(MmapPool::new(
+                    std::sync::Arc::clone(&mmap),
+                    data_offset,
+                    row_bytes,
+                    row_elems,
+                    canon,
+                    scale,
+                    nw,
+                ))
+            } else {
+                None
+            };
             return Ok(Self {
                 file,
                 mmap: Some(mmap),
+                mmap_pool,
                 prewarm_stop,
                 data_offset,
                 row_bytes,
@@ -791,6 +901,7 @@ impl PleTable {
                 pool: None,
                 keepalive: None,
                 sync_tmp: Vec::new(),
+                miss_f32_tmp: Vec::new(),
                 dedup_first: std::collections::HashMap::new(),
                 hits: 0,
                 misses: 0,
@@ -852,6 +963,7 @@ impl PleTable {
         Ok(Self {
             file,
             mmap: None,
+            mmap_pool: None,
             prewarm_stop: None,
             data_offset,
             row_bytes,
@@ -866,6 +978,7 @@ impl PleTable {
             pool: Some(pool),
             keepalive,
             sync_tmp: Vec::new(),
+            miss_f32_tmp: Vec::new(),
             dedup_first: std::collections::HashMap::new(),
             hits: 0,
             misses: 0,
@@ -925,65 +1038,34 @@ impl PleTable {
         pool.bg_in_flight = false;
     }
 
-    /// Start non-blocking background prefetch for `rows` so NVMe page-in overlaps with GPU work (e.g. MTP drafting / current prefill chunk).
+    /// Start non-blocking background prefetch for `rows` so NVMe page-in overlaps with GPU work (e.g. DFlash2 / MTP drafting / current prefill chunk).
     pub fn start_prefetch(&mut self, rows: &[u32]) {
         if let Some(ref mmap) = self.mmap {
-            if rows.len() <= 32 {
-                let re = self.row_elems;
-                let rb = self.row_bytes;
-                let doff = self.data_offset;
-                let canon = self.canon;
-                let scale = self.scale;
-                let mask = self.cache_mask;
-                let n_rows = self.n_rows;
-                let mmap_bytes: &[u8] = mmap;
-                for &r_u32 in rows {
+            #[cfg(unix)]
+            unsafe {
+                let ps = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
+                let base_ptr = mmap.as_ptr();
+                let mlen = mmap.len();
+                let mut prev_page = usize::MAX;
+                let step = if rows.len() <= 256 { 1 } else { 4 };
+                for &r_u32 in rows.iter().step_by(step) {
                     let r = r_u32 as u64;
-                    if r >= n_rows {
+                    if r >= self.n_rows {
                         continue;
                     }
-                    let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
-                    if self.tags[slot] != r {
-                        Self::dequant_mmap_row(
-                            mmap_bytes,
-                            doff,
-                            rb,
-                            canon,
-                            scale,
-                            r,
-                            &mut self.f32_vals[slot * re..(slot + 1) * re],
-                        );
-                        self.tags[slot] = r;
-                        self.misses += 1;
+                    let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
+                    if self.tags[slot] == r {
+                        continue;
                     }
-                }
-            } else {
-                #[cfg(unix)]
-                unsafe {
-                    let ps = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
-                    let base_ptr = mmap.as_ptr();
-                    let mlen = mmap.len();
-                    let mut prev_page = usize::MAX;
-                    let step = if rows.len() <= 256 { 1 } else { 4 };
-                    for &r_u32 in rows.iter().step_by(step) {
-                        let r = r_u32 as u64;
-                        if r >= self.n_rows {
-                            continue;
-                        }
-                        let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
-                        if self.tags[slot] == r {
-                            continue;
-                        }
-                        let page = ((self.data_offset + r * self.row_bytes as u64) as usize) & !(ps - 1);
-                        if page != prev_page && page < mlen {
-                            let len = ps.min(mlen - page);
-                            let _ = libc::madvise(
-                                base_ptr.add(page) as *mut libc::c_void,
-                                len,
-                                libc::MADV_WILLNEED,
-                            );
-                            prev_page = page;
-                        }
+                    let page = ((self.data_offset + r * self.row_bytes as u64) as usize) & !(ps - 1);
+                    if page != prev_page && page < mlen {
+                        let len = ps.min(mlen - page);
+                        let _ = libc::madvise(
+                            base_ptr.add(page) as *mut libc::c_void,
+                            len,
+                            libc::MADV_WILLNEED,
+                        );
+                        prev_page = page;
                     }
                 }
             }
@@ -1025,6 +1107,11 @@ impl PleTable {
         pool.bg_in_flight = true;
     }
 
+    #[inline]
+    pub fn has_prefetch_in_flight(&self) -> bool {
+        self.pool.as_ref().is_some_and(|p| p.bg_in_flight)
+    }
+
     /// Gather and dequantize `rows` into `out` (`rows.len() * row_elems` f32s).
     pub fn gather_into(&mut self, rows: &[u32], out: &mut [f32]) -> Result<()> {
         debug_assert_eq!(out.len(), rows.len() * self.row_elems);
@@ -1038,7 +1125,7 @@ impl PleTable {
             let mask = self.cache_mask;
             let n_rows = self.n_rows;
 
-            if rows.len() <= 16 {
+            if rows.len() <= 16 && self.mmap_pool.is_none() {
                 for (i, &r_u32) in rows.iter().enumerate() {
                     let r = r_u32 as u64;
                     if r >= n_rows {
@@ -1088,7 +1175,19 @@ impl PleTable {
 
             if !uniq_misses.is_empty() {
                 let n_miss = uniq_misses.len();
-                if n_miss < 12 {
+                if n_miss >= 2 && self.mmap_pool.is_some() {
+                    if self.miss_f32_tmp.len() < n_miss * re {
+                        self.miss_f32_tmp.resize(n_miss * re, 0.0);
+                    }
+                    self.mmap_pool.as_ref().unwrap().run(&uniq_misses, &mut self.miss_f32_tmp[..n_miss * re], re);
+                    for (j, &(i, r, slot)) in uniq_misses.iter().enumerate() {
+                        let src = &self.miss_f32_tmp[j * re..(j + 1) * re];
+                        out[i * re..(i + 1) * re].copy_from_slice(src);
+                        let c_off = slot * re;
+                        self.f32_vals[c_off..c_off + re].copy_from_slice(src);
+                        self.tags[slot] = r;
+                    }
+                } else if n_miss < 12 {
                     for &(i, r, slot) in &uniq_misses {
                         let dst = &mut out[i * re..(i + 1) * re];
                         Self::dequant_mmap_row(mmap_bytes, doff, rb, canon, scale, r, dst);
@@ -1195,7 +1294,65 @@ impl PleTable {
 
         let mut scratch = [0u8; 512];
         let re = self.row_elems;
-        if rows.len() >= 32 {
+        if rows.len() >= 256 {
+            let n_workers = 4usize.min(rows.len().div_ceil(128)).max(1);
+            let rows_per = rows.len().div_ceil(n_workers);
+            let tags_ref = &self.tags;
+            let vals_ref = &self.vals;
+            let file_ref = &self.file;
+            let data_off = self.data_offset;
+            let canon = self.canon;
+            let scale = self.scale;
+            let mask_even = self.cache_mask & !1usize;
+            let mut worker_err: Option<anyhow::Error> = None;
+            std::thread::scope(|sc| {
+                let mut handles = Vec::with_capacity(n_workers);
+                for (r_ch, out_ch) in rows.chunks(rows_per).zip(out.chunks_mut(rows_per * re)) {
+                    handles.push(sc.spawn(move || -> Result<()> {
+                        let mut loc_scratch = [0u8; 512];
+                        let mut loc_dedup: std::collections::HashMap<u32, usize> =
+                            std::collections::HashMap::with_capacity(r_ch.len() / 2);
+                        for (i, &r_u32) in r_ch.iter().enumerate() {
+                            if let Some(&first_i) = loc_dedup.get(&r_u32) {
+                                out_ch.copy_within(first_i * re..(first_i + 1) * re, i * re);
+                                continue;
+                            }
+                            loc_dedup.insert(r_u32, i);
+                            let r = r_u32 as u64;
+                            let s0 = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask_even;
+                            let s1 = s0 | 1;
+                            let dst = &mut out_ch[i * re..(i + 1) * re];
+                            if tags_ref[s0] == r {
+                                let off = s0 * rb;
+                                dequant_row(canon, &vals_ref[off..off + rb], dst);
+                            } else if tags_ref[s1] == r {
+                                let off = s1 * rb;
+                                dequant_row(canon, &vals_ref[off..off + rb], dst);
+                            } else {
+                                file_ref.read_exact_at(&mut loc_scratch[..rb], data_off + r * rb as u64)?;
+                                dequant_row(canon, &loc_scratch[..rb], dst);
+                            }
+                            if scale != 1.0 {
+                                for v in dst.iter_mut() {
+                                    *v *= scale;
+                                }
+                            }
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    if let Err(e) = h.join().expect("ple dequant worker panicked") {
+                        if worker_err.is_none() {
+                            worker_err = Some(e);
+                        }
+                    }
+                }
+            });
+            if let Some(e) = worker_err {
+                return Err(e);
+            }
+        } else if rows.len() >= 32 {
             // Per-chunk n-gram row deduplication: dequantize each unique row once and memcpy duplicates in L1!
             self.dedup_first.clear();
             self.dedup_first.reserve(rows.len() / 2);

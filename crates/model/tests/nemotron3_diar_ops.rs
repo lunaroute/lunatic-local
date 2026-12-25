@@ -12,7 +12,10 @@ const L: usize = 381;
 fn try_gpu() -> Option<Gpu> {
     match Gpu::new().and_then(|gpu| {
         #[cfg(not(target_os = "macos"))]
-        anyhow::ensure!(gpu.supports_asr() && gpu.props.vendor_id == 0x8086, "requires Intel XMX");
+        anyhow::ensure!(
+            gpu.supports_asr() && matches!(gpu.props.vendor_id, 0x8086 | 0x1002),
+            "requires Intel XMX or AMD RDNA 3/3.5 WMMA"
+        );
         Ok(gpu)
     }) {
         Ok(g) => Some(g),
@@ -238,6 +241,57 @@ fn qkv_rope_matches_cpu() {
     assert_eq!(ev, 0.0, "v must be copied exactly");
 }
 
+/// Fused QKV GEMM + head split + RoPE against the plain GEMM + DIAR_OP_QKV_ROPE_SPLIT sequence,
+/// bit for bit, for both the short-step (64x64) and long-step (128x128) QKV layouts.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn fused_qkv_rope_matches_separate() {
+    let Some(gpu) = try_gpu() else { return };
+    const H: usize = 8;
+    const DH: usize = 64;
+    const D: usize = H * DH;
+    for tokens in [131usize, 684usize] {
+        let mut rng = Rng(70 + tokens as u64);
+        let (w, _) = buf_f16(&gpu, &rng.vec(3 * D * D, -0.2, 0.2));
+        let (x, _) = buf_f16(&gpu, &rng.vec(tokens * D, -1.0, 1.0));
+        let table = rope_table(tokens, DH, 10000.0);
+        let b_tab = buf_f32(&gpu, &table);
+        let lay = diar_mm_layout_for(&gpu, DiarMmRole::Qkv, tokens);
+        let grid = if lay.swap {
+            ((tokens as u32).div_ceil(lay.bn), ((3 * D) as u32).div_ceil(lay.bm), 1)
+        } else {
+            (((3 * D) as u32).div_ceil(lay.bm), (tokens as u32).div_ceil(lay.bn), 1)
+        };
+        let pc = kernels::qwen4::PcQ4Mm { m: (3 * D) as u32, n: tokens as u32, k: D as u32, split_k: 1, hc: 1 };
+        let dm = buf_zero(&gpu, 4);
+        let n = H * tokens * DH;
+
+        // Separate: plain F16 GEMM into an intermediate buffer, then the split+RoPE op.
+        let b_big = buf_zero(&gpu, tokens * 3 * D * 2);
+        let (sq, sk, sv) = (buf_zero(&gpu, n * 2), buf_zero(&gpu, n * 2), buf_zero(&gpu, n * 2));
+        let plain = pipe_diar_mm(&gpu, lay, &w, &x, &b_big, &dm, false, None, None, DiarMmMode::Plain).unwrap();
+        run(&gpu, &plain, bytemuck::bytes_of(&pc), grid);
+        let split = pipe_diar_op(&gpu, DIAR_OP_QKV_ROPE_SPLIT, DIAR_WG_QKV_ROPE_SPLIT, &b_big, &b_tab, &sq, &sk, &sv, &dm, &dm).unwrap();
+        run(&gpu, &split, &diar_push(tokens as u32, H as u32, DH as u32, 0, 0, 0, 0.0, 0.0), (tokens as u32, 1, 1));
+
+        // Fused epilogue: Q/K/V written directly from the GEMM.
+        let (fq, fk, fv) = (buf_zero(&gpu, n * 2), buf_zero(&gpu, n * 2), buf_zero(&gpu, n * 2));
+        let fused = pipe_diar_qkv_rope_mm(&gpu, lay, &w, &x, &fq, &fk, &fv, &b_tab, &dm).unwrap();
+        run(&gpu, &fused, bytemuck::bytes_of(&pc), grid);
+
+        let bits = |b: &Buf| -> Vec<u16> {
+            let mut v = vec![0u16; n];
+            gpu.read_buf(b, bytemuck::cast_slice_mut(&mut v)).unwrap();
+            v
+        };
+        for (name, a, b) in [("Q", fq, sq), ("K", fk, sk), ("V", fv, sv)] {
+            let (ba, bb) = (bits(&a), bits(&b));
+            let diff = ba.iter().zip(&bb).filter(|(x, y)| x != y).count();
+            assert_eq!(diff, 0, "tokens {tokens} {name}: {diff}/{n} F16 values differ from the separate path");
+        }
+    }
+}
+
 #[test]
 fn gelu_erf_matches_cpu() {
     let Some(gpu) = try_gpu() else { return };
@@ -269,7 +323,7 @@ fn gelu_erf_matches_cpu() {
 
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn xmx_fused_fc1_matches_separate_gelu() {
+fn fused_fc1_matches_separate_gelu() {
     let Some(gpu) = try_gpu() else { return };
     let mut rng = Rng(41);
     let (m, n, k) = (256, 131, 512);
@@ -279,9 +333,16 @@ fn xmx_fused_fc1_matches_separate_gelu() {
     let y = buf_zero(&gpu, n * m * 2);
     let dm = buf_zero(&gpu, 4);
     let pc = kernels::qwen4::PcQ4Mm { m: m as u32, n: n as u32, k: k as u32, split_k: 1, hc: 1 };
-    let gemm = |b| {
-        let pipe = pipe_diar_xmx(&gpu, &w, &x, &y, &dm, false, b).unwrap();
-        run(&gpu, &pipe, bytemuck::bytes_of(&pc), (2, 2, 1));
+    let lay = diar_mm_layout(&gpu, DiarMmRole::Fc1);
+    let grid = if lay.swap {
+        ((n as u32).div_ceil(lay.bn), (m as u32).div_ceil(lay.bm), 1)
+    } else {
+        ((m as u32).div_ceil(lay.bm), (n as u32).div_ceil(lay.bn), 1)
+    };
+    let gemm = |b: Option<&Buf>| {
+        let mode = if b.is_some() { DiarMmMode::GeluBias } else { DiarMmMode::Plain };
+        let pipe = pipe_diar_mm(&gpu, lay, &w, &x, &y, &dm, false, b, None, mode).unwrap();
+        run(&gpu, &pipe, bytemuck::bytes_of(&pc), grid);
     };
     gemm(None);
     let act = pipe_diar_op(&gpu, DIAR_OP_BIAS_GELU_ERF_F16, DIAR_WG_ELEMENTWISE, &y, &bias, &dm, &dm, &dm, &dm, &dm).unwrap();
@@ -290,6 +351,56 @@ fn xmx_fused_fc1_matches_separate_gelu() {
     gemm(Some(&bias));
     let fused = read_f16(&gpu, &y, n * m);
     assert!(fused == separate, "fused FC1 differs from separate bias/GELU");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn fused_residual_matches_separate_add() {
+    let Some(gpu) = try_gpu() else { return };
+    let mut rng = Rng(42);
+    let (m, n, k) = (512usize, 131usize, 512usize);
+    let (w, _) = buf_f16(&gpu, &rng.vec(m * k, -0.2, 0.2));
+    let (x, _) = buf_f16(&gpu, &rng.vec(n * k, -1.0, 1.0));
+    let bias_v = rng.vec(m, -0.5, 0.5);
+    let bias = buf_f32(&gpu, &bias_v);
+    let h0 = rng.vec(n * m, -2.0, 2.0);
+    let h_sep = buf_f32(&gpu, &h0);
+    let h_fused = buf_f32(&gpu, &h0);
+    let y = buf_zero(&gpu, n * m * 4);
+    let dm = buf_zero(&gpu, 4);
+    let pc = kernels::qwen4::PcQ4Mm { m: m as u32, n: n as u32, k: k as u32, split_k: 1, hc: 1 };
+    let lay = diar_mm_layout(&gpu, DiarMmRole::O);
+    let grid = if lay.swap {
+        ((n as u32).div_ceil(lay.bn), (m as u32).div_ceil(lay.bm), 1)
+    } else {
+        ((m as u32).div_ceil(lay.bm), (n as u32).div_ceil(lay.bn), 1)
+    };
+    // Separate: plain f32 GEMM into y, then h_sep += y + bias via DIAR_OP_LN_SPLITK-style add
+    // (reuse the bias+residual formula directly on the CPU).
+    let plain = pipe_diar_mm(&gpu, lay, &w, &x, &y, &dm, true, None, None, DiarMmMode::Plain).unwrap();
+    run(&gpu, &plain, bytemuck::bytes_of(&pc), grid);
+    let yv = read_f32(&gpu, &y, n * m);
+    let want: Vec<f32> = (0..n * m).map(|i| h0[i] + bias_v[i % m] + yv[i]).collect();
+    // Fused: h_fused holds the residual and is both output and residual input.
+    let fused = pipe_diar_mm(
+        &gpu,
+        lay,
+        &w,
+        &x,
+        &h_fused,
+        &dm,
+        true,
+        Some(&bias),
+        Some(&h_fused),
+        DiarMmMode::ResidualBias,
+    )
+    .unwrap();
+    run(&gpu, &fused, bytemuck::bytes_of(&pc), grid);
+    let got = read_f32(&gpu, &h_fused, n * m);
+    let err = max_abs(&got, &want.iter().map(|&v| v as f64).collect::<Vec<_>>());
+    println!("fused residual max abs err {err:.3e}");
+    assert!(err <= 2e-5, "fused residual err {err}");
+    let _ = h_sep;
 }
 
 #[test]
@@ -371,11 +482,11 @@ fn head_out_matches_cpu() {
 }
 
 /// Whisper's encoder FlashAttention with the optional key count in push a3 (0 = all T keys,
-/// otherwise keys at index >= a3 are excluded; Metal only), as the diariser uses it for the padded last frame.
+/// otherwise keys at index >= a3 are excluded), as the diariser uses it for the padded last frame.
 /// Q, K, V f16 `[H, T, 64]`, output f16 `[T, H*64]`.
 #[test]
 fn enc_attn_key_count() {
-    use kernels::whisper::{whisp_push, ATTN_ROWS};
+    use kernels::whisper::whisp_push;
     const H: usize = 2;
     const DH: usize = 64;
     let t = L; // 381: neither the 64-row query tile nor the 32-key tile divides it
@@ -401,7 +512,7 @@ fn enc_attn_key_count() {
     let pipe = pipe_diar_attn(&gpu, &b_q, &b_k, &b_v, &b_o, &dummy).unwrap();
     let out_bits = |a3: u32| -> Vec<u16> {
         gpu.write_buf(&b_o, &vec![0u8; t * H * DH * 2]).unwrap();
-        run(&gpu, &pipe, &whisp_push(t as u32, H as u32, 0, a3, 0, 0, scale, 0.0), ((t as u32).div_ceil(ATTN_ROWS), H as u32, 1));
+        run(&gpu, &pipe, &whisp_push(t as u32, H as u32, 0, a3, 0, 0, scale, 0.0), ((t as u32).div_ceil(diar_attn_rows(&gpu)), H as u32, 1));
         let mut bits = vec![0u16; t * H * DH];
         gpu.read_buf(&b_o, bytemuck::cast_slice_mut(&mut bits)).unwrap();
         bits
@@ -444,6 +555,38 @@ fn enc_attn_key_count() {
         assert!(vs_unmasked > 0.5, "keys {nk}: masking had no visible effect ({vs_unmasked})");
     }
     assert!(e_all <= 4e-3, "all keys: err {e_all}");
+
+    // Short (< 16), exact-tile (16), and multi-group (126, 684) sequence lengths with key masking.
+    for (ts, nk) in [(7usize, 5usize), (16, 15), (126, 126), (684, 683)] {
+        let qv = rng.vec(H * ts * DH, -0.5, 1.0);
+        let kv = rng.vec(H * ts * DH, -1.0, 1.0);
+        let vv = rng.vec(H * ts * DH, -1.0, 1.0);
+        let (bq, q) = buf_f16(&gpu, &qv);
+        let (bk, k) = buf_f16(&gpu, &kv);
+        let (bv, v) = buf_f16(&gpu, &vv);
+        let bo = buf_zero(&gpu, ts * H * DH * 2);
+        let p = pipe_diar_attn(&gpu, &bq, &bk, &bv, &bo, &dummy).unwrap();
+        let a3 = if nk == ts { 0 } else { nk as u32 };
+        run(&gpu, &p, &whisp_push(ts as u32, H as u32, 0, a3, 0, 0, scale, 0.0), ((ts as u32).div_ceil(diar_attn_rows(&gpu)), H as u32, 1));
+        let got = read_f16(&gpu, &bo, ts * H * DH);
+        let mut want = vec![0f64; ts * H * DH];
+        for h in 0..H {
+            for i in 0..ts {
+                let qi = &q[(h * ts + i) * DH..][..DH];
+                let s: Vec<f64> = (0..nk)
+                    .map(|j| qi.iter().zip(&k[(h * ts + j) * DH..][..DH]).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() * scale as f64)
+                    .collect();
+                let m = s.iter().cloned().fold(f64::MIN, f64::max);
+                let e: Vec<f64> = s.iter().map(|x| (x - m).exp()).collect();
+                let z: f64 = e.iter().sum();
+                for d in 0..DH {
+                    want[i * H * DH + h * DH + d] = (0..nk).map(|j| e[j] * v[(h * ts + j) * DH + d] as f64).sum::<f64>() / z;
+                }
+            }
+        }
+        let err = max_abs(&got, &want);
+        assert!(err <= 4e-3, "ts {ts} nk {nk}: err {err}");
+    }
 }
 
 /// LayerNorm with the residual add from split-K f32 partials, against an f64 reference for S = 2

@@ -20,7 +20,7 @@ use crate::runtime::{
     copy_dtod_async, copy_uva_async, Context, Device, DeviceBuffer, Event, GraphExec, HostMappedBuffer, Kernels,
     LaunchConfig, MemBuffer, Sm, Stream,
 };
-use crate::tp::{PpLink, PpLinkEnd, PpPleComm, PpPleEndpoint, Tp2Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
+use crate::tp::{PpLink, PpLinkEnd, PpPleComm, PpPleEndpoint, Tp2Comm, Tp4Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::upload_f32s;
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use gguf::Gguf;
@@ -858,21 +858,27 @@ impl Qwen4CudaConfig {
         out
     }
 
-    /// Per-rank trunk dimensions under `tp_size ∈ {1, 2}` (preserving exact GDN `h % nk` pairing and GQA-8 ratio).
+    /// Per-rank trunk dimensions under `tp_size ∈ {1, 2, 4}` (preserving exact GDN `h % nk` pairing and GQA ratio;
+    /// at `TP=4` with `head_count_kv == 2`, KV heads replicate 2-way `[0, 0, 1, 1]` so each rank keeps `1` local KV head).
     pub fn sharded(&self, tp_size: usize) -> Result<Self> {
         if tp_size <= 1 {
             return Ok(self.clone());
         }
-        ensure!(tp_size == 2, "unsupported Qwen4 tp_size {tp_size} (expected 1 or 2)");
         ensure!(
-            self.head_count % 2 == 0
-                && self.head_count_kv % 2 == 0
-                && self.n_group % 2 == 0
-                && self.dt_rank % 2 == 0
+            matches!(tp_size, 2 | 4),
+            "unsupported Qwen4 tp_size {tp_size} (expected 1, 2, or 4)"
+        );
+        let tp = tp_size as u32;
+        let kv_ok = self.head_count_kv % tp == 0 || (tp == 4 && self.head_count_kv == 2);
+        ensure!(
+            self.head_count % tp == 0
+                && kv_ok
+                && self.n_group % tp == 0
+                && self.dt_rank % tp == 0
                 && self.dt_rank % self.n_group == 0
-                && self.n_ff_exp % 2 == 0
-                && self.n_ff_shexp % 2 == 0,
-            "Qwen4 dimensions (nh={}, nkv={}, ng={}, dtr={}, ff={}, shff={}) not divisible for TP=2",
+                && self.n_ff_exp % tp == 0
+                && self.n_ff_shexp % tp == 0,
+            "Qwen4 dimensions (nh={}, nkv={}, ng={}, dtr={}, ff={}, shff={}) not divisible for TP={tp_size}",
             self.head_count,
             self.head_count_kv,
             self.n_group,
@@ -881,13 +887,13 @@ impl Qwen4CudaConfig {
             self.n_ff_shexp
         );
         let mut s = self.clone();
-        s.head_count /= 2;
-        s.head_count_kv /= 2;
-        s.n_group /= 2;
-        s.dt_rank /= 2;
-        s.d_inner /= 2;
-        s.n_ff_exp /= 2;
-        s.n_ff_shexp /= 2;
+        s.head_count /= tp;
+        s.head_count_kv = if self.head_count_kv >= tp { self.head_count_kv / tp } else { 1 };
+        s.n_group /= tp;
+        s.dt_rank /= tp;
+        s.d_inner /= tp;
+        s.n_ff_exp /= tp;
+        s.n_ff_shexp /= tp;
         Ok(s)
     }
 }
@@ -991,11 +997,14 @@ pub struct PlePreadTable {
     scale: f32,
     cache_mask: usize,
     tags: Vec<u64>,
-    vals: Vec<u8>,
+    vals_bf16: Vec<u16>,
     pool: PreadPool,
     sync_tmp: Vec<u8>,
+    misses_tmp: Vec<(u64, usize)>,
     frow_tmp: Vec<f32>,
     scratch_tmp: Vec<u8>,
+    last_rows: Vec<u32>,
+    last_bf16: Vec<u16>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -1027,7 +1036,7 @@ impl PlePreadTable {
         }
 
         let budget = cache_mib.max(1) * (1024 * 1024);
-        let slot_cost = row_bytes + 8;
+        let slot_cost = row_elems * 2 + 8;
         let raw_slots = (budget / slot_cost).max(1024);
         let n_slots = (raw_slots.next_power_of_two() >> 1).max(1024);
 
@@ -1044,14 +1053,42 @@ impl PlePreadTable {
             scale,
             cache_mask: n_slots - 1,
             tags: vec![u64::MAX; n_slots],
-            vals: vec![0u8; n_slots * row_bytes],
+            vals_bf16: vec![0u16; n_slots * row_elems],
             pool,
             sync_tmp: Vec::new(),
+            misses_tmp: Vec::with_capacity(64),
             frow_tmp: vec![0.0f32; row_elems],
             scratch_tmp: vec![0u8; row_bytes],
+            last_rows: Vec::with_capacity(64),
+            last_bf16: Vec::with_capacity(64 * row_elems),
             hits: 0,
             misses: 0,
         })
+    }
+
+    #[inline]
+    fn decode_raw_to_bf16(canon: Canonical, scale: f32, raw: &[u8], frow_tmp: &mut [f32], dst: &mut [u16]) {
+        if canon == Canonical::Q8 && raw.len() == (dst.len() / 32) * 34 && (dst.len() & 31) == 0 {
+            for (b, blk) in raw.chunks_exact(34).enumerate() {
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32() * scale;
+                let out_b = &mut dst[b * 32..(b + 1) * 32];
+                for j in 0..32 {
+                    let q = blk[2 + j] as i8 as f32;
+                    out_b[j] = bf16::from_f32(q * d).to_bits();
+                }
+            }
+            return;
+        }
+        dequant_row(canon, raw, frow_tmp);
+        if scale != 1.0 {
+            for (o, &v) in dst.iter_mut().zip(frow_tmp.iter()) {
+                *o = bf16::from_f32(v * scale).to_bits();
+            }
+        } else {
+            for (o, &v) in dst.iter_mut().zip(frow_tmp.iter()) {
+                *o = bf16::from_f32(v).to_bits();
+            }
+        }
     }
 
     pub fn finish_prefetch(&mut self) {
@@ -1060,9 +1097,13 @@ impl PlePreadTable {
         }
         self.pool.wait();
         let rb = self.row_bytes;
+        let re = self.row_elems;
+        let canon = self.canon;
+        let scale = self.scale;
         for (k, &(r, slot)) in self.pool.bg_rows.iter().enumerate() {
-            let off = slot * rb;
-            self.vals[off..off + rb].copy_from_slice(&self.pool.bg_buf[k * rb..(k + 1) * rb]);
+            let raw = &self.pool.bg_buf[k * rb..(k + 1) * rb];
+            let dst = &mut self.vals_bf16[slot * re..(slot + 1) * re];
+            Self::decode_raw_to_bf16(canon, scale, raw, &mut self.frow_tmp, dst);
             self.tags[slot] = r;
         }
         self.pool.bg_rows.clear();
@@ -1100,10 +1141,19 @@ impl PlePreadTable {
 
     pub fn gather_into_bf16(&mut self, rows: &[u32], out_bf16: &mut [u16]) -> Result<()> {
         debug_assert_eq!(out_bf16.len(), rows.len() * self.row_elems);
+        // TP>=2 peer memo: Rank 1 requests the exact same `rows` slice microseconds after Rank 0!
+        if !rows.is_empty() && rows.len() <= 128 && rows == self.last_rows.as_slice() && self.last_bf16.len() == out_bf16.len() {
+            out_bf16.copy_from_slice(&self.last_bf16);
+            self.hits += rows.len() as u64;
+            return Ok(());
+        }
         self.finish_prefetch();
         let rb = self.row_bytes;
+        let re = self.row_elems;
+        let canon = self.canon;
+        let scale = self.scale;
 
-        let mut misses: Vec<(u64, usize)> = Vec::new();
+        self.misses_tmp.clear();
         for &r_u32 in rows {
             let r = r_u32 as u64;
             ensure!(r < self.n_rows, "PLE row {r} out of range (n_rows={})", self.n_rows);
@@ -1112,53 +1162,47 @@ impl PlePreadTable {
                 self.hits += 1;
             } else {
                 self.misses += 1;
-                if !misses.iter().any(|&(mr, _)| mr == r) {
-                    misses.push((r, slot));
+                if !self.misses_tmp.iter().any(|&(mr, _)| mr == r) {
+                    self.misses_tmp.push((r, slot));
                 }
             }
         }
-        if !misses.is_empty() {
-            let need = misses.len() * rb;
+        if !self.misses_tmp.is_empty() {
+            let need = self.misses_tmp.len() * rb;
             if self.sync_tmp.len() < need {
                 self.sync_tmp.resize(need, 0);
             }
-            if misses.len() == 1 {
-                let (r, _) = misses[0];
+            if self.misses_tmp.len() == 1 {
+                let (r, _) = self.misses_tmp[0];
                 self.file.read_exact_at(&mut self.sync_tmp[..rb], self.data_offset + r * rb as u64)?;
             } else {
-                self.pool.dispatch(&misses, &mut self.sync_tmp[..need], rb);
+                self.pool.dispatch(&self.misses_tmp, &mut self.sync_tmp[..need], rb);
                 self.pool.wait();
             }
-            for (k, &(r, slot)) in misses.iter().enumerate() {
-                let off = slot * rb;
-                self.vals[off..off + rb].copy_from_slice(&self.sync_tmp[k * rb..(k + 1) * rb]);
+            for (k, &(r, slot)) in self.misses_tmp.iter().enumerate() {
+                let raw = &self.sync_tmp[k * rb..(k + 1) * rb];
+                let dst = &mut self.vals_bf16[slot * re..(slot + 1) * re];
+                Self::decode_raw_to_bf16(canon, scale, raw, &mut self.frow_tmp, dst);
                 self.tags[slot] = r;
             }
         }
 
-        let re = self.row_elems;
-        let canon = self.canon;
-        let scale = self.scale;
         for (i, &r_u32) in rows.iter().enumerate() {
             let r = r_u32 as u64;
             let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
+            let dst = &mut out_bf16[i * re..(i + 1) * re];
             if self.tags[slot] == r {
-                let off = slot * rb;
-                dequant_row(canon, &self.vals[off..off + rb], &mut self.frow_tmp);
+                dst.copy_from_slice(&self.vals_bf16[slot * re..(slot + 1) * re]);
             } else {
                 self.file.read_exact_at(&mut self.scratch_tmp[..rb], self.data_offset + r * rb as u64)?;
-                dequant_row(canon, &self.scratch_tmp[..rb], &mut self.frow_tmp);
+                Self::decode_raw_to_bf16(canon, scale, &self.scratch_tmp[..rb], &mut self.frow_tmp, dst);
             }
-            let dst = &mut out_bf16[i * re..(i + 1) * re];
-            if scale != 1.0 {
-                for (o, &v) in dst.iter_mut().zip(&self.frow_tmp) {
-                    *o = bf16::from_f32(v * scale).to_bits();
-                }
-            } else {
-                for (o, &v) in dst.iter_mut().zip(&self.frow_tmp) {
-                    *o = bf16::from_f32(v).to_bits();
-                }
-            }
+        }
+        if rows.len() <= 128 {
+            self.last_rows.clear();
+            self.last_rows.extend_from_slice(rows);
+            self.last_bf16.clear();
+            self.last_bf16.extend_from_slice(out_bf16);
         }
         Ok(())
     }
@@ -2025,7 +2069,8 @@ impl Qwen4Weights {
         is_first_stage: bool,
         is_last_stage: bool,
     ) -> Result<Self> {
-        let dontneed = tp_rank + 1 == tp_size;
+        let dontneed = tp_rank + 1 == tp_size
+            && std::env::var("LUNATIC_PARALLEL_LOAD").ok().as_deref() == Some("0");
         let need_embed = is_first_stage || (is_last_stage && want_mtp);
         let embed_w = if !need_embed {
             MemBuffer::Device(DeviceBuffer::alloc(ctx, 16)?)
@@ -2059,15 +2104,15 @@ impl Qwen4Weights {
             let pfx = |s: &str| format!("blk.{il}.{s}");
             let b_dn = dontneed && b_rank + 1 == b_tp;
             let ple = if full_cfg.ple_layer == Some(il as u32) {
-                let (w_key, w_val) = if b_ple_sharded && b_tp == 2 {
+                let (w_key, w_val) = if b_ple_sharded && matches!(b_tp, 2 | 4) {
                     let full_pdim = full_cfg.ple_emb_dim() as usize;
-                    let half_pdim = full_pdim / 2;
-                    let c0 = b_rank * half_pdim;
+                    let local_pdim = full_pdim / b_tp;
+                    let c0 = b_rank * local_pdim;
                     let key_sc = read_nvfp4_scalar_scale(bg, &pfx("ple_key.weight"))?;
                     let val_sc = read_nvfp4_scalar_scale(bg, &pfx("ple_value.weight"))?;
                     (
-                        QscLinear::upload_submatrix(ctx, bsc, &pfx("ple_key.weight"), 0, full_cfg.hc_dim() as usize, c0, half_pdim, key_sc, b_dn)?,
-                        QscLinear::upload_submatrix(ctx, bsc, &pfx("ple_value.weight"), 0, full_cfg.n_embd as usize, c0, half_pdim, val_sc, b_dn)?,
+                        QscLinear::upload_submatrix(ctx, bsc, &pfx("ple_key.weight"), 0, full_cfg.hc_dim() as usize, c0, local_pdim, key_sc, b_dn)?,
+                        QscLinear::upload_submatrix(ctx, bsc, &pfx("ple_value.weight"), 0, full_cfg.n_embd as usize, c0, local_pdim, val_sc, b_dn)?,
                     )
                 } else {
                     let key_sc = read_nvfp4_scalar_scale(bg, &pfx("ple_key.weight"))?;
@@ -2086,7 +2131,7 @@ impl Qwen4Weights {
                     w_val,
                     norms_cat: upload_f32s(ctx, &norms_cat)?,
                     conv_w: upload_f32s(ctx, &conv_w)?,
-                    sharded_k: b_ple_sharded && b_tp == 2,
+                    sharded_k: b_ple_sharded && matches!(b_tp, 2 | 4),
                 })
             } else {
                 None
@@ -2262,9 +2307,12 @@ impl Qwen4Weights {
                 } else {
                     let lnh = b_cfg.head_count as usize;
                     let lnkv = b_cfg.head_count_kv as usize;
+                    let full_nkv = full_cfg.head_count_kv as usize;
+                    let kv_rep = ((b_tp * lnkv) / full_nkv.max(1)).max(1);
+                    let kv_rank = b_rank / kv_rep;
                     let k_name = pfx("attn_k.weight");
                     let v_name = pfx("attn_v.weight");
-                    let r0 = b_rank * lnkv * hd;
+                    let r0 = kv_rank * lnkv * hd;
                     let nr = lnkv * hd;
                     let merged = if scales_match(k_sc, v_sc) {
                         QscLinear::upload_merged_rows(
@@ -2477,10 +2525,14 @@ impl Qwen4Weights {
             let w_out_hc_down = QscLinear::upload_full(ctx, sc, "output_hc_down.weight", ohc_down_sc, dontneed)?;
             let w_out_hc_up = QscLinear::upload_full(ctx, sc, "output_hc_up.weight", ohc_up_sc, dontneed)?;
             let out_sc = read_nvfp4_scalar_scale(g, "output.weight")?;
-            let (v_off, v_len, w_output) = if tp_size == 2 && vocab >= 32 {
-                let half_v = (vocab / 2) & !15;
-                let v_off = if tp_rank == 0 { 0 } else { half_v };
-                let v_len = if tp_rank == 0 { half_v } else { vocab - half_v };
+            let (v_off, v_len, w_output) = if matches!(tp_size, 2 | 4) && vocab >= tp_size * 32 {
+                let chunk_v = if tp_size == 2 {
+                    (vocab / 2) & !15
+                } else {
+                    (vocab / tp_size) & !31
+                };
+                let v_off = tp_rank * chunk_v;
+                let v_len = if tp_rank + 1 == tp_size { vocab - v_off } else { chunk_v };
                 let wo = QscLinear::upload_submatrix(ctx, sc, "output.weight", v_off, v_len, 0, full_cfg.n_embd as usize, out_sc, dontneed)?;
                 (v_off, v_len, wo)
             } else {
@@ -2521,7 +2573,7 @@ impl Qwen4Weights {
                 eh_norms.extend(gguf_f32(mg, &pfx("nextn.hnorm.weight"))?);
                 let eh_sc = read_nvfp4_scalar_scale(mg, &pfx("nextn.eh_proj.weight"))?;
                 let w_eh_proj = QscLinear::upload_full(ctx, msc, &pfx("nextn.eh_proj.weight"), eh_sc, dontneed)?;
-                let tp_sharded = tp_size == 2 && std::env::var("LUNATIC_TP2_MTP").ok().as_deref() != Some("0");
+                let tp_sharded = matches!(tp_size, 2 | 4) && std::env::var("LUNATIC_TP2_MTP").ok().as_deref() != Some("0");
                 let block = if tp_sharded {
                     load_block(il, mg, msc, &mut gdn_idx, &mut qsa_idx, tp_rank, tp_size, local_cfg, false)?
                 } else {
@@ -2538,16 +2590,18 @@ impl Qwen4Weights {
                     .unwrap_or(98_304)
                     .min(vocab);
                 let (mtp_v_off, mtp_v_rows) = if tp_sharded {
-                    let half = if mtp_vocab >= 64 {
-                        (mtp_vocab / 2).next_multiple_of(32).min(mtp_vocab)
+                    let chunk_mv = if mtp_vocab >= tp_size * 32 {
+                        (mtp_vocab / tp_size).next_multiple_of(32).min(mtp_vocab)
                     } else {
-                        mtp_vocab / 2
+                        mtp_vocab / tp_size
                     };
-                    if tp_rank == 0 {
-                        (0, half)
+                    let off = (tp_rank * chunk_mv).min(mtp_vocab);
+                    let rows = if tp_rank + 1 == tp_size {
+                        mtp_vocab.saturating_sub(off)
                     } else {
-                        (half, mtp_vocab - half)
-                    }
+                        chunk_mv.min(mtp_vocab.saturating_sub(off))
+                    };
+                    (off, rows)
                 } else {
                     (0, mtp_vocab)
                 };
@@ -3172,6 +3226,32 @@ pub fn should_auto_vram_ple_tp1(
     (free_vram_bytes as u64) >= req
 }
 
+/// Auto-enable `VramSharded` PLE at `TP=2` or `TP=4` only when each card safely fits sharded trunk + sharded PLE + KV + scratch.
+pub fn should_auto_vram_ple_tp(
+    tp_size: usize,
+    free_min_bytes: usize,
+    sharded_trunk_bytes: u64,
+    replicated_trunk_bytes: u64,
+    ple_file_bytes: u64,
+    ctx_len: usize,
+) -> bool {
+    const GIB: u64 = 1u64 << 30;
+    let tp = tp_size.max(1) as u64;
+    if tp < 2 || ple_file_bytes == 0 || free_min_bytes == 0 {
+        return false;
+    }
+    let trunk_per_card = sharded_trunk_bytes.div_ceil(tp).saturating_add(replicated_trunk_bytes);
+    let ple_per_card = ple_file_bytes.div_ceil(tp);
+    // Q8_0 KV at TP=2/4 (1 KV head/card x (10 QSA + 1 sharded MTP) + indexer pool) ~ 13.5 KiB/tok, plus scratch/driver headroom.
+    let kv_est_bytes = (ctx_len as u64).saturating_mul(14_336);
+    let margin = if (free_min_bytes as u64) < 20 * GIB { 1536u64 << 20 } else { 2 * GIB };
+    let req = trunk_per_card
+        .saturating_add(ple_per_card)
+        .saturating_add(kv_est_bytes)
+        .saturating_add(margin);
+    (free_min_bytes as u64) >= req
+}
+
 /// Auto-enable `VramSharded` PLE at `TP=2` only when each card safely fits sharded trunk + sharded PLE + KV + scratch.
 /// Unlocks VRAM PLE on dual 16 GiB RTX 5060 Ti for compact trunks (e.g. `IQ2_S`/`IQ3_XXS` + `IQ4_NL` PLE) while
 /// protecting 16/24 GiB cards from OOM on larger trunks (`IQ4_XS` on 16 GiB) or `BF16`/`Q8_0` PLE tables!
@@ -3182,20 +3262,39 @@ pub fn should_auto_vram_ple_tp2(
     ple_file_bytes: u64,
     ctx_len: usize,
 ) -> bool {
-    const GIB: u64 = 1u64 << 30;
-    if ple_file_bytes == 0 || free_min_bytes == 0 {
+    should_auto_vram_ple_tp(2, free_min_bytes, sharded_trunk_bytes, replicated_trunk_bytes, ple_file_bytes, ctx_len)
+}
+
+pub fn should_auto_vram_ple_tp4(
+    free_min_bytes: usize,
+    sharded_trunk_bytes: u64,
+    replicated_trunk_bytes: u64,
+    ple_file_bytes: u64,
+    ctx_len: usize,
+) -> bool {
+    should_auto_vram_ple_tp(4, free_min_bytes, sharded_trunk_bytes, replicated_trunk_bytes, ple_file_bytes, ctx_len)
+}
+
+/// Auto-enable `VramSharded` PLE across a hybrid `PP × TP` cluster only when every card safely fits its share of
+/// the trunk, the PLE table, the stage's QSA KV and 1.5 GiB of scratch/CUDA-context headroom.
+/// Protects 24 GiB RTX 3090 pairs (`Q8_0`/`Q6_K` trunks + `Q8_0` PLE -> `HostPread`), while 4× RTX 3090
+/// `--pp 2 --tp 2` with a `Q8_0` trunk (`~10.6 GiB`/card) + `Q8_0` PLE (`~5.1 GiB`/card) fits and stays VRAM-resident.
+pub fn should_auto_vram_ple_pp(
+    min_free_bytes: usize,
+    per_card_trunk_bytes: u64,
+    ple_file_bytes: u64,
+    kv_per_card_bytes: u64,
+    world_size: usize,
+) -> bool {
+    if ple_file_bytes == 0 || min_free_bytes == 0 || world_size == 0 {
         return false;
     }
-    let trunk_per_card = sharded_trunk_bytes.div_ceil(2).saturating_add(replicated_trunk_bytes);
-    let ple_per_card = ple_file_bytes.div_ceil(2);
-    // Q8_0 KV at TP=2 (1 KV head/card x 10 QSA + 2 KV heads MTP) ~ 13.5 KiB/tok, plus scratch/driver headroom.
-    let kv_est_bytes = (ctx_len as u64).saturating_mul(14_336);
-    let margin = if (free_min_bytes as u64) < 20 * GIB { 1536u64 << 20 } else { 2 * GIB };
-    let req = trunk_per_card
-        .saturating_add(ple_per_card)
-        .saturating_add(kv_est_bytes)
-        .saturating_add(margin);
-    (free_min_bytes as u64) >= req
+    let headroom = 1536u64 << 20;
+    let req = per_card_trunk_bytes
+        .saturating_add(ple_file_bytes / world_size as u64)
+        .saturating_add(kv_per_card_bytes)
+        .saturating_add(headroom);
+    (min_free_bytes as u64) >= req
 }
 
 fn qwen4_trunk_vram_split(g: &Gguf, cfg: &Qwen4CudaConfig) -> (u64, u64) {
@@ -3398,27 +3497,78 @@ impl Qwen4Cuda {
             }
         };
 
-        let w0 = Qwen4Weights::load(&ctx0, g, sc, &full_cfg, &local_cfg, None, 0, 2, want_vram_ple, load_mtp, ext_mtp)?;
-        let w1 = Qwen4Weights::load(&ctx1, g, sc, &full_cfg, &local_cfg, Some(&w0.embed_w), 1, 2, want_vram_ple, load_mtp, ext_mtp)?;
-
-        let (ple0, ple1) = match ple_file {
-            Some(ref p) if want_vram_ple => {
-                let p0 = CudaPleStore::upload_vram_shard(&ctx0, p, &full_cfg, 0, 2)?;
-                let p1 = CudaPleStore::upload_vram_shard(&ctx1, p, &full_cfg, 1, 2)?;
-                (Some(p0), Some(p1))
+        let par_tp2 = devices[0].ordinal() != devices[1].ordinal()
+            && std::env::var("LUNATIC_PARALLEL_LOAD").ok().as_deref() != Some("0");
+        let shared_emb0 = {
+            let emb_bf = gguf_2d_bf16(g, "token_embd.weight")?;
+            MemBuffer::upload_host_mapped_or_device(&ctx0, &emb_bf)?
+        };
+        let host_ple = match (&ple_file, want_vram_ple) {
+            (Some(p), false) => Some(CudaPleStore::open_host(p)?),
+            _ => None,
+        };
+        let clone_host_ple = |hp: &Option<CudaPleStore>| -> Option<CudaPleStore> {
+            match hp {
+                Some(CudaPleStore::HostMmap { table }) => Some(CudaPleStore::HostMmap { table: Arc::clone(table) }),
+                Some(CudaPleStore::HostPread { table }) => Some(CudaPleStore::HostPread { table: Arc::clone(table) }),
+                _ => None,
             }
-            Some(ref p) => match CudaPleStore::open_host(p)? {
-                CudaPleStore::HostMmap { table } => (
-                    Some(CudaPleStore::HostMmap { table: Arc::clone(&table) }),
-                    Some(CudaPleStore::HostMmap { table }),
-                ),
-                CudaPleStore::HostPread { table } => (
-                    Some(CudaPleStore::HostPread { table: Arc::clone(&table) }),
-                    Some(CudaPleStore::HostPread { table }),
-                ),
-                CudaPleStore::VramSharded { .. } => unreachable!(),
-            },
-            None => (None, None),
+        };
+
+        let (w0, ple0, w1, ple1) = if par_tp2 && shared_emb0.is_host_mapped() {
+            let emb_ref = &shared_emb0;
+            let ple_ref = ple_file.as_ref();
+            let cfg_ref = &full_cfg;
+            let lcfg_ref = &local_cfg;
+            let ctx0_ref = &ctx0;
+            let ctx1_ref = &ctx1;
+            let (res0, res1) = std::thread::scope(|scope| {
+                let h0 = scope.spawn(move || -> Result<(Qwen4Weights, Option<CudaPleStore>)> {
+                    ctx0_ref.bind()?;
+                    let w = Qwen4Weights::load(ctx0_ref, g, sc, cfg_ref, lcfg_ref, Some(emb_ref), 0, 2, want_vram_ple, load_mtp, ext_mtp)?;
+                    let p = if want_vram_ple {
+                        match ple_ref {
+                            Some(pf) => Some(CudaPleStore::upload_vram_shard(ctx0_ref, pf, cfg_ref, 0, 2)?),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((w, p))
+                });
+                let h1 = scope.spawn(move || -> Result<(Qwen4Weights, Option<CudaPleStore>)> {
+                    ctx1_ref.bind()?;
+                    let w = Qwen4Weights::load(ctx1_ref, g, sc, cfg_ref, lcfg_ref, Some(emb_ref), 1, 2, want_vram_ple, load_mtp, ext_mtp)?;
+                    let p = if want_vram_ple {
+                        match ple_ref {
+                            Some(pf) => Some(CudaPleStore::upload_vram_shard(ctx1_ref, pf, cfg_ref, 1, 2)?),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((w, p))
+                });
+                (h0.join().expect("TP2 rank0 load thread"), h1.join().expect("TP2 rank1 load thread"))
+            });
+            let (w0, vp0) = res0?;
+            let (w1, vp1) = res1?;
+            let p0 = if want_vram_ple { vp0 } else { clone_host_ple(&host_ple) };
+            let p1 = if want_vram_ple { vp1 } else { host_ple };
+            (w0, p0, w1, p1)
+        } else {
+            let w0 = Qwen4Weights::load(&ctx0, g, sc, &full_cfg, &local_cfg, Some(&shared_emb0), 0, 2, want_vram_ple, load_mtp, ext_mtp)?;
+            let w1 = Qwen4Weights::load(&ctx1, g, sc, &full_cfg, &local_cfg, Some(&w0.embed_w), 1, 2, want_vram_ple, load_mtp, ext_mtp)?;
+            let (ple0, ple1) = if want_vram_ple {
+                let p = ple_file.as_ref().unwrap();
+                (
+                    Some(CudaPleStore::upload_vram_shard(&ctx0, p, &full_cfg, 0, 2)?),
+                    Some(CudaPleStore::upload_vram_shard(&ctx1, p, &full_cfg, 1, 2)?),
+                )
+            } else {
+                (clone_host_ple(&host_ple), host_ple)
+            };
+            (w0, ple0, w1, ple1)
         };
 
         let unique_pinned_embed_bytes = sum_unique_host_mapped_bytes([&w0.embed_w, &w1.embed_w]);
@@ -3464,6 +3614,198 @@ impl Qwen4Cuda {
             per_rank_host_budget,
         )?;
         Ok((r0, r1, comm))
+    }
+
+    /// Open a native 4-GPU Tensor-Parallel (`--tp 4`) Qwen4 engine over PCIe (`Tp4Comm`, zero NCCL, zero cuBLAS):
+    /// - Shards all 40 trunk layers, `blk.40` MTP, `output.weight`, and `VramSharded` 20.5B PLE 4-way across all 4 GPUs!
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_tp4(
+        devices: [Device; 4],
+        g: &Gguf,
+        sc: &Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        batch_m: usize,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+        load_mtp: bool,
+    ) -> Result<([Self; 4], Arc<Tp4Comm>)> {
+        let full_cfg = Qwen4CudaConfig::from_gguf(g)?;
+        let local_cfg = full_cfg.sharded(4)?;
+        let ext_mtp_owned = Self::open_ext_mtp(&g.path, &full_cfg, sc, load_mtp)?;
+        let ext_mtp = ext_mtp_owned.as_ref().map(|(mg, msc)| (mg, msc));
+
+        let mut sms = Vec::with_capacity(4);
+        let mut ctxs = Vec::with_capacity(4);
+        let mut frees = [0usize; 4];
+        let mut min_free = usize::MAX;
+        let mut min_total = usize::MAX;
+        for (i, d) in devices.iter().enumerate() {
+            let sm = Sm::from_cc(d.compute_capability()?);
+            let ctx = Context::primary(d)?;
+            let (fb, tb) = ctx.mem_info().unwrap_or((0, 0));
+            frees[i] = fb;
+            min_free = min_free.min(fb);
+            min_total = min_total.min(tb);
+            sms.push(sm);
+            ctxs.push(ctx);
+        }
+
+        let max_ch = if min_total >= 20 * (1usize << 30) { 2048 } else { 1024 };
+        let eff_chunk = chunk.clamp(16, max_ch);
+        let max_rows = eff_chunk.max(batch_m.max(1));
+        let syncs_per_step = (2 + 2 * full_cfg.n_layer() as usize + 8) as i32;
+        let comm = Arc::new(Tp4Comm::open_auto(
+            [&ctxs[0], &ctxs[1], &ctxs[2], &ctxs[3]],
+            max_rows,
+            full_cfg.hc_dim().max(full_cfg.n_embd) as usize,
+            syncs_per_step.max(TP2_DEFAULT_SYNCS_PER_STEP),
+        )?);
+
+        let ple_file = Self::resolve_ple_path(g, &full_cfg, ple_path)?;
+        let can_shard_ple = ple_file.is_some()
+            && full_cfg.ple_n_heads > 0
+            && full_cfg.ple_n_heads % 4 == 0
+            && (full_cfg.ple_emb_dim() / 4) % 32 == 0;
+        let (sharded_trunk_bytes, replicated_trunk_bytes) = qwen4_trunk_vram_split(g, &full_cfg);
+        let ple_file_bytes = ple_file
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let want_vram_ple = match ple_pref {
+            PleModePref::GpuVram => can_shard_ple,
+            PleModePref::CpuPread => false,
+            PleModePref::Auto => {
+                can_shard_ple
+                    && should_auto_vram_ple_tp(
+                        4,
+                        min_free,
+                        sharded_trunk_bytes,
+                        replicated_trunk_bytes,
+                        ple_file_bytes,
+                        ctx_len,
+                    )
+            }
+        };
+
+        let shared_emb0 = {
+            let emb_bf = gguf_2d_bf16(g, "token_embd.weight")?;
+            MemBuffer::upload_host_mapped_or_device(&ctxs[0], &emb_bf)?
+        };
+        let host_ple = match (&ple_file, want_vram_ple) {
+            (Some(p), false) => Some(CudaPleStore::open_host(p)?),
+            _ => None,
+        };
+        let distinct_devs = {
+            let mut s = std::collections::HashSet::new();
+            devices.iter().all(|d| s.insert(d.ordinal()))
+        };
+        let par_load = distinct_devs
+            && shared_emb0.is_host_mapped()
+            && std::env::var("LUNATIC_PARALLEL_LOAD").ok().as_deref() != Some("0");
+
+        let mut loaded: Vec<(Qwen4Weights, Option<CudaPleStore>)> = Vec::with_capacity(4);
+        if par_load {
+            let emb_ref = &shared_emb0;
+            let ple_ref = ple_file.as_ref();
+            let cfg_ref = &full_cfg;
+            let lcfg_ref = &local_cfg;
+            let ctxs_ref = &ctxs;
+            let res_vec: Vec<Result<(Qwen4Weights, Option<CudaPleStore>)>> = std::thread::scope(|scope| {
+                let mut hs = Vec::with_capacity(4);
+                for r in 0..4 {
+                    hs.push(scope.spawn(move || -> Result<(Qwen4Weights, Option<CudaPleStore>)> {
+                        ctxs_ref[r].bind()?;
+                        let w = Qwen4Weights::load(
+                            &ctxs_ref[r],
+                            g,
+                            sc,
+                            cfg_ref,
+                            lcfg_ref,
+                            Some(emb_ref),
+                            r,
+                            4,
+                            want_vram_ple,
+                            load_mtp,
+                            ext_mtp,
+                        )?;
+                        let p = if want_vram_ple {
+                            match ple_ref {
+                                Some(pf) => Some(CudaPleStore::upload_vram_shard(&ctxs_ref[r], pf, cfg_ref, r, 4)?),
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        Ok((w, p))
+                    }));
+                }
+                hs.into_iter().map(|h| h.join().expect("TP4 rank load thread")).collect()
+            });
+            for r in res_vec {
+                let (w, vp) = r?;
+                let p = if want_vram_ple {
+                    vp
+                } else {
+                    match &host_ple {
+                        Some(CudaPleStore::HostMmap { table }) => Some(CudaPleStore::HostMmap { table: Arc::clone(table) }),
+                        Some(CudaPleStore::HostPread { table }) => Some(CudaPleStore::HostPread { table: Arc::clone(table) }),
+                        _ => None,
+                    }
+                };
+                loaded.push((w, p));
+            }
+        } else {
+            for r in 0..4 {
+                ctxs[r].bind()?;
+                let w = Qwen4Weights::load(&ctxs[r], g, sc, &full_cfg, &local_cfg, Some(&shared_emb0), r, 4, want_vram_ple, load_mtp, ext_mtp)?;
+                let p = if want_vram_ple {
+                    Some(CudaPleStore::upload_vram_shard(&ctxs[r], ple_file.as_ref().unwrap(), &full_cfg, r, 4)?)
+                } else {
+                    match &host_ple {
+                        Some(CudaPleStore::HostMmap { table }) => Some(CudaPleStore::HostMmap { table: Arc::clone(table) }),
+                        Some(CudaPleStore::HostPread { table }) => Some(CudaPleStore::HostPread { table: Arc::clone(table) }),
+                        _ => None,
+                    }
+                };
+                loaded.push((w, p));
+            }
+        }
+
+        let unique_pinned_embed_bytes =
+            sum_unique_host_mapped_bytes(loaded.iter().map(|(w, _)| &w.embed_w));
+        let per_rank_host_budget =
+            crate::runtime::host_prefix_cache_budget_bytes_net(4, unique_pinned_embed_bytes);
+        let cluster_total_vram = min_total;
+        let pp = PpStageSpec::single(full_cfg.n_layer() as usize);
+        let mut runners = Vec::with_capacity(4);
+        for (r, ((w, ple_r), ctx)) in loaded.into_iter().zip(ctxs.into_iter()).enumerate() {
+            ctx.bind()?;
+            let stream = Stream::new(&ctx, 0)?;
+            let kernels = Kernels::load_auto(&ctx, sms[r])?;
+            runners.push(Self::finish_open(
+                devices[r],
+                sms[r],
+                ctx,
+                stream,
+                kernels,
+                full_cfg.clone(),
+                local_cfg.clone(),
+                w,
+                ple_r,
+                ctx_len,
+                eff_chunk,
+                batch_m,
+                Some(comm.endpoints[r].clone()),
+                pp.clone(),
+                frees[r],
+                cluster_total_vram,
+                per_rank_host_budget,
+            )?);
+        }
+        let [r0, r1, r2, r3]: [Self; 4] = runners.try_into().map_err(|_| anyhow!("TP=4 runner count mismatch"))?;
+        Ok(([r0, r1, r2, r3], comm))
     }
 
     /// Open a hybrid Pipeline-Parallel (`pp_stages ∈ 1..=8`) × Tensor-Parallel (`tp_size ∈ 1..=2`) Qwen4 /
@@ -3632,14 +3974,18 @@ impl Qwen4Cuda {
             let bytes_per_tok = 2 * nkv_loc * 272; // Q8_0 KV
             (n_qsa_stage * ctx_len * bytes_per_tok) as u64 + (n_qsa_stage * (ctx_len / 4) * 256) as u64
         };
-        let headroom = 1536u64 << 20; // 1.5 GiB for scratch + CUDA context + graphs
         let want_dist_vram_ple = match ple_pref {
             PleModePref::GpuVram => can_dist_vram_ple,
             PleModePref::CpuPread => false,
             PleModePref::Auto => {
                 can_dist_vram_ple
-                    && (per_card_trunk + ple_file_bytes / world_size as u64 + kv_per_card_est + headroom)
-                        <= min_free_before as u64
+                    && should_auto_vram_ple_pp(
+                        min_free_before,
+                        per_card_trunk,
+                        ple_file_bytes,
+                        kv_per_card_est,
+                        world_size,
+                    )
             }
         };
 
@@ -3959,7 +4305,11 @@ impl Qwen4Cuda {
     ) -> Result<Self> {
         if let Some(ref mut head) = weights.head {
             if !head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)? {
-                let _ = head.w_output.enable_q8p_screen(&ctx, &kernels, &stream)?;
+                let (free_pre_q8p, _) = ctx.mem_info().unwrap_or((0, 0));
+                let q8p_need = (head.w_output.rows * (head.w_output.cols / 2)) + (512usize << 20);
+                if free_pre_q8p >= q8p_need {
+                    let _ = head.w_output.enable_q8p_screen(&ctx, &kernels, &stream)?;
+                }
             }
         }
         if let Some(ref mut mtp) = weights.mtp {
@@ -4008,7 +4358,7 @@ impl Qwen4Cuda {
                 || std::env::var("LUNATIC_ADAPTIVE_K3").ok().as_deref() != Some("0"));
         let allow_ext8 = (has_mtp || pp.pp_stages > 1)
             && m_cap > 1
-            && !weights.head.as_ref().is_some_and(|h| h.w_output.is_q6kp())
+            && !weights.head.as_ref().is_some_and(|h| h.w_output.is_q6kp() || h.w_output.is_q8p())
             && std::env::var("LUNATIC_Q4_SUFFIX_EXT").ok().as_deref() == Some("1")
             && free_now > (1500usize << 20);
         let ext_m = if allow_ext8 { 8usize.max(m_cap) } else { m_cap };
@@ -5250,22 +5600,41 @@ impl Qwen4Cuda {
                 };
             }
             let hc_fast = std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0");
+            let use_512_hc = is_q8_hc && std::env::var("LUNATIC_HC_512").ok().as_deref() != Some("0");
             let hc_v3 = hc_fast
                 && is_q8_hc
                 && lr == 256
                 && std::env::var("LUNATIC_HC_V3").ok().as_deref() != Some("0")
-                && m <= 4
+                && (m <= 4 || (self.dflash.is_some() && m <= 8 && use_512_hc))
                 && hc == 4
                 && (e & 31) == 0;
             if hc_v3 {
-                let dn_k = match m {
-                    1 => "q4_hc_down_q8_m1",
-                    2 => "q4_hc_down_q8_m2",
-                    3 => "q4_hc_down_q8_m3",
-                    _ => "q4_hc_down_q8_m4",
-                };
-                unsafe {
-                    self.kernels.launch(dn_k, &LaunchConfig::new([w_down.rows as u32, 1, 1], [256, 1, 1], &self.stream), &mut hd)?;
+                let use_4r = hc * e == 8192
+                    && is_q8_hc
+                    && std::env::var("LUNATIC_HC_4R").ok().as_deref() != Some("0");
+                if use_4r {
+                    let dn_k = match m {
+                        1 => "q4_hc_down_q8_4r_m1",
+                        2 => "q4_hc_down_q8_4r_m2",
+                        3 => "q4_hc_down_q8_4r_m3",
+                        4 => "q4_hc_down_q8_4r_m4",
+                        _ => "q4_hc_down_q8_4r_m8",
+                    };
+                    let gx = (w_down.rows as u32).div_ceil(4);
+                    unsafe {
+                        self.kernels.launch(dn_k, &crate::qsc_cuda::pdl_cfg([gx, 1, 1], [512, 1, 1], &self.stream, m <= 4), &mut hd)?;
+                    }
+                } else {
+                    let dn_k = match m {
+                        1 => "q4_hc_down_q8_m1",
+                        2 => "q4_hc_down_q8_m2",
+                        3 => "q4_hc_down_q8_m3",
+                        4 => "q4_hc_down_q8_m4",
+                        _ => "q4_hc_down_q8_m8",
+                    };
+                    unsafe {
+                        self.kernels.launch(dn_k, &LaunchConfig::new([w_down.rows as u32, 1, 1], [256, 1, 1], &self.stream), &mut hd)?;
+                    }
                 }
                 let mut hu = Q4HcArgs {
                     tokens: w_up.codes.ptr(),
@@ -5285,6 +5654,18 @@ impl Qwen4Cuda {
                     inv_hc,
                     ..Default::default()
                 };
+                if use_512_hc {
+                    let up_k = match m {
+                        1 => "q4_hc_up_mix_q8_lr256_m1",
+                        2 => "q4_hc_up_mix_q8_lr256_m2",
+                        3 => "q4_hc_up_mix_q8_lr256_m3",
+                        4 => "q4_hc_up_mix_q8_lr256_m4",
+                        _ => "q4_hc_up_mix_q8_lr256_m8",
+                    };
+                    return unsafe {
+                        self.kernels.launch(up_k, &crate::qsc_cuda::pdl_cfg([(e as u32) / 32, 1, 1], [512, 1, 1], &self.stream, m <= 4), &mut hu)
+                    };
+                }
                 let up_k = match m {
                     1 => "q4_hc_up_mix_q8_u4_m1",
                     2 => "q4_hc_up_mix_q8_u4_m2",
@@ -5824,7 +6205,14 @@ impl Qwen4Cuda {
                 if m == 1 && ds == 128 {
                     unsafe {
                         self.kernels.launch("q4_gdn_prep_m1", &self.lcfg([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream, 1), &mut ga)?;
-                        self.kernels.launch("q4_gdn_state_norm_gate_m1", &self.lcfg([nv as u32, 1, 1], [512, 1, 1], &self.stream, 1), &mut ga)?;
+                        if nv <= 8 && use_gdn_fast && std::env::var("LUNATIC_GDN_M1_PAR").ok().as_deref() != Some("0") {
+                            // TP=4 (`nv == 8`): 8-CTA `state_norm_gate_m1` uses <10% of 82 SMs; `[8, 16] = 128` CTAs saturates all SMs!
+                            ga.flags = 1;
+                            self.kernels.launch("q4_gdn_state_step_256", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            self.kernels.launch("q4_gdn_norm_gate_q8", &self.lcfg([nv as u32, 1, 1], [128, 1, 1], &self.stream, 1), &mut ga)?;
+                        } else {
+                            self.kernels.launch("q4_gdn_state_norm_gate_m1", &self.lcfg([nv as u32, 1, 1], [512, 1, 1], &self.stream, 1), &mut ga)?;
+                        }
                     }
                 } else if use_gdn_fast && m <= 8 && ds == 128 {
                     ga.flags = 1; // pre-exponentiated `dec` in `gb`
@@ -6224,57 +6612,80 @@ impl Qwen4Cuda {
         }
         end_mark(&mut prof, mixer_lbl, t_mix)?;
 
-        // AllReduce #1 (Mixer output at TP=2)
-        let t_ar1 = mark(&mut prof)?;
-        if let Some(ep) = tp_ep {
-            ep.launch_allreduce_bf16(
-                &self.kernels,
-                &self.stream,
-                (2 + 2 * il) as i32,
-                self.scratch.d_attn_out.ptr(),
-                0,
-                0,
-                self.scratch.d_attn_out.ptr(),
-                0,
-                0,
-                0,
-                m,
-                e,
-                eps,
-            )?;
-        }
-        end_mark(&mut prof, "ar1_mixer", t_ar1)?;
-
-        // 4. Fused HC Combine (Attn -> res_hc) + FFN HC Norm + Pre-Mix
-        let t_hc2 = mark(&mut prof)?;
+        // AllReduce #1 (Mixer output at TP=2/4) + Fused HC Combine (Attn -> res_hc) + FFN HC Norm + Pre-Mix
         let fused_hc_enabled = std::env::var("LUNATIC_FUSED_HC_Q8").ok().as_deref() != Some("0");
         let skip_xn_bf16 = blk.w_hc_ffn_down.canonical == Canonical::Q8
             || (m <= 8
                 && fused_hc_enabled
                 && self.full_cfg.hc_low_rank == 256
                 && matches!(blk.w_hc_ffn_down.canonical, Canonical::Q5K | Canonical::Q4K));
-        let mut cn = Q4HcArgs {
-            res_hc: res_ptr,
-            sub_in: self.scratch.d_attn_out.ptr(),
-            norm_w: blk.hc_ffn_norm.ptr(),
-            inject_w: self.scratch.d_inject_w.ptr(),
-            out_f32: self.scratch.d_xn_f32.ptr(),
-            out_bf16: if skip_xn_bf16 { 0 } else { self.scratch.d_xn_bf16.ptr() },
-            out_q8: self.scratch.d_xn_q8.ptr(),
-            out_ds: self.scratch.d_xn_ds.ptr(),
-            m: m as i32,
-            n_embd: e as i32,
-            hc: hc as i32,
-            flags: i32::from(tp_ep.is_some()) | (if self.hc_xn_bf16_prefill(m) { 2 } else { 0 }),
-            eps,
-            ..Default::default()
-        };
         let hc_v4 = (e & 127) == 0 && e > 0 && e <= 4096 && std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0");
-        unsafe {
-            if hc_v4 {
-                self.kernels.launch("q4_hc_combine_norm_q8_v4", &LaunchConfig::new([hc as u32, m as u32, 1], [(e / 4) as u32, 1, 1], &self.stream), &mut cn)?;
-            } else {
-                self.kernels.launch("q4_hc_combine_norm_q8", &self.lcfg([hc as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut cn)?;
+        let t_ar1 = mark(&mut prof)?;
+        let mut ar1_fused = false;
+        if let Some(ep) = tp_ep {
+            if prof.is_none() && hc_v4 && !self.hc_xn_bf16_prefill(m) {
+                ar1_fused = ep.launch_allreduce_hc_combine_norm_q8(
+                    &self.kernels,
+                    &self.stream,
+                    (2 + 2 * il) as i32,
+                    self.scratch.d_attn_out.ptr(),
+                    self.scratch.d_inject_w.ptr(),
+                    res_ptr,
+                    blk.hc_ffn_norm.ptr(),
+                    self.scratch.d_xn_f32.ptr(),
+                    if skip_xn_bf16 { 0 } else { self.scratch.d_xn_bf16.ptr() },
+                    self.scratch.d_xn_q8.ptr(),
+                    self.scratch.d_xn_ds.ptr(),
+                    m,
+                    e,
+                    hc,
+                    eps,
+                )?;
+            }
+            if !ar1_fused {
+                ep.launch_allreduce_bf16(
+                    &self.kernels,
+                    &self.stream,
+                    (2 + 2 * il) as i32,
+                    self.scratch.d_attn_out.ptr(),
+                    0,
+                    0,
+                    self.scratch.d_attn_out.ptr(),
+                    0,
+                    0,
+                    0,
+                    m,
+                    e,
+                    eps,
+                )?;
+            }
+        }
+        end_mark(&mut prof, "ar1_mixer", t_ar1)?;
+
+        let t_hc2 = mark(&mut prof)?;
+        if !ar1_fused {
+            let mut cn = Q4HcArgs {
+                res_hc: res_ptr,
+                sub_in: self.scratch.d_attn_out.ptr(),
+                norm_w: blk.hc_ffn_norm.ptr(),
+                inject_w: self.scratch.d_inject_w.ptr(),
+                out_f32: self.scratch.d_xn_f32.ptr(),
+                out_bf16: if skip_xn_bf16 { 0 } else { self.scratch.d_xn_bf16.ptr() },
+                out_q8: self.scratch.d_xn_q8.ptr(),
+                out_ds: self.scratch.d_xn_ds.ptr(),
+                m: m as i32,
+                n_embd: e as i32,
+                hc: hc as i32,
+                flags: i32::from(tp_ep.is_some()) | (if self.hc_xn_bf16_prefill(m) { 2 } else { 0 }),
+                eps,
+                ..Default::default()
+            };
+            unsafe {
+                if hc_v4 {
+                    self.kernels.launch("q4_hc_combine_norm_q8_v4", &self.lcfg([hc as u32, m as u32, 1], [(e / 4) as u32, 1, 1], &self.stream, m), &mut cn)?;
+                } else {
+                    self.kernels.launch("q4_hc_combine_norm_q8", &self.lcfg([hc as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut cn)?;
+                }
             }
         }
         let need_moe_bf16 = Self::linear_needs_bf16_x(&blk.w_router)
@@ -6471,73 +6882,98 @@ impl Qwen4Cuda {
         }
         end_mark(&mut prof, "moe", t_moe)?;
 
-        // AllReduce #2 (MoE + ShExp combined output at TP=2) + HC Combine (+ Next-Layer Norm)
+        // AllReduce #2 (MoE + ShExp combined output at TP=2/4) + HC Combine (+ Next-Layer Norm)
         let t_ar2 = mark(&mut prof)?;
         if let Some(ep) = tp_ep {
-            ep.launch_allreduce_bf16(
-                &self.kernels,
-                &self.stream,
-                (2 + 2 * il + 1) as i32,
-                self.scratch.d_moe_bf16_part.ptr(),
-                0,
-                0,
-                self.scratch.d_moe_bf16_part.ptr(),
-                0,
-                0,
-                0,
-                m,
-                e,
-                eps,
-            )?;
-            end_mark(&mut prof, "ar2_moe", t_ar2)?;
-            let t_hcp = mark(&mut prof)?;
-            if next_norm_w != 0 {
-                let next_down = self.weights.blocks.get(il + 1).map(|nb| nb.w_hc_attn_down.canonical);
-                let skip_next_bf16 = next_down == Some(Canonical::Q8)
-                    || (m <= 8
-                        && fused_hc_enabled
-                        && self.full_cfg.hc_low_rank == 256
-                        && matches!(next_down, Some(Canonical::Q5K | Canonical::Q4K)));
-                let mut hcn = Q4HcArgs {
-                    res_hc: res_ptr,
-                    sub_in: self.scratch.d_moe_bf16_part.ptr(),
-                    norm_w: next_norm_w,
-                    inject_w: self.scratch.d_inject_w.ptr(),
-                    out_f32: self.scratch.d_xn_f32.ptr(),
-                    out_bf16: if skip_next_bf16 { 0 } else { self.scratch.d_xn_bf16.ptr() },
-                    out_q8: self.scratch.d_xn_q8.ptr(),
-                    out_ds: self.scratch.d_xn_ds.ptr(),
-                    m: m as i32,
-                    n_embd: e as i32,
-                    hc: hc as i32,
-                    flags: 1 | (if self.hc_xn_bf16_prefill(m) { 2 } else { 0 }), // BF16 sub_in (+ BF16 d_xn in prefill)
+            let next_down = self.weights.blocks.get(il + 1).map(|nb| nb.w_hc_attn_down.canonical);
+            let skip_next_bf16 = next_norm_w == 0
+                || next_down == Some(Canonical::Q8)
+                || (m <= 8
+                    && fused_hc_enabled
+                    && self.full_cfg.hc_low_rank == 256
+                    && matches!(next_down, Some(Canonical::Q5K | Canonical::Q4K)));
+            let ar2_fused = if prof.is_none() && hc_v4 && !self.hc_xn_bf16_prefill(m) {
+                ep.launch_allreduce_hc_combine_norm_q8(
+                    &self.kernels,
+                    &self.stream,
+                    (2 + 2 * il + 1) as i32,
+                    self.scratch.d_moe_bf16_part.ptr(),
+                    self.scratch.d_inject_w.ptr(),
+                    res_ptr,
+                    next_norm_w,
+                    if next_norm_w != 0 { self.scratch.d_xn_f32.ptr() } else { 0 },
+                    if next_norm_w != 0 && !skip_next_bf16 { self.scratch.d_xn_bf16.ptr() } else { 0 },
+                    if next_norm_w != 0 { self.scratch.d_xn_q8.ptr() } else { 0 },
+                    if next_norm_w != 0 { self.scratch.d_xn_ds.ptr() } else { 0 },
+                    m,
+                    e,
+                    hc,
                     eps,
-                    ..Default::default()
-                };
-                let hc_v4 = (e & 127) == 0 && e > 0 && e <= 4096 && std::env::var("LUNATIC_HC_FAST").ok().as_deref() != Some("0");
-                unsafe {
-                    if hc_v4 {
-                        self.kernels.launch("q4_hc_combine_norm_q8_v4", &LaunchConfig::new([hc as u32, m as u32, 1], [(e / 4) as u32, 1, 1], &self.stream), &mut hcn)?;
-                    } else {
-                        self.kernels.launch("q4_hc_combine_norm_q8", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut hcn)?;
+                )?
+            } else {
+                false
+            };
+            if !ar2_fused {
+                ep.launch_allreduce_bf16(
+                    &self.kernels,
+                    &self.stream,
+                    (2 + 2 * il + 1) as i32,
+                    self.scratch.d_moe_bf16_part.ptr(),
+                    0,
+                    0,
+                    self.scratch.d_moe_bf16_part.ptr(),
+                    0,
+                    0,
+                    0,
+                    m,
+                    e,
+                    eps,
+                )?;
+                end_mark(&mut prof, "ar2_moe", t_ar2)?;
+                let t_hcp = mark(&mut prof)?;
+                if next_norm_w != 0 {
+                    let mut hcn = Q4HcArgs {
+                        res_hc: res_ptr,
+                        sub_in: self.scratch.d_moe_bf16_part.ptr(),
+                        norm_w: next_norm_w,
+                        inject_w: self.scratch.d_inject_w.ptr(),
+                        out_f32: self.scratch.d_xn_f32.ptr(),
+                        out_bf16: if skip_next_bf16 { 0 } else { self.scratch.d_xn_bf16.ptr() },
+                        out_q8: self.scratch.d_xn_q8.ptr(),
+                        out_ds: self.scratch.d_xn_ds.ptr(),
+                        m: m as i32,
+                        n_embd: e as i32,
+                        hc: hc as i32,
+                        flags: 1 | (if self.hc_xn_bf16_prefill(m) { 2 } else { 0 }), // BF16 sub_in (+ BF16 d_xn in prefill)
+                        eps,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        if hc_v4 {
+                            self.kernels.launch("q4_hc_combine_norm_q8_v4", &self.lcfg([hc as u32, m as u32, 1], [(e / 4) as u32, 1, 1], &self.stream, m), &mut hcn)?;
+                        } else {
+                            self.kernels.launch("q4_hc_combine_norm_q8", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut hcn)?;
+                        }
+                    }
+                } else {
+                    let mut hcb = Q4HcArgs {
+                        res_hc: res_ptr,
+                        sub_in: self.scratch.d_moe_bf16_part.ptr(),
+                        inject_w: self.scratch.d_inject_w.ptr(),
+                        m: m as i32,
+                        n_embd: e as i32,
+                        hc: hc as i32,
+                        flags: 1, // BF16 sub_in
+                        ..Default::default()
+                    };
+                    unsafe {
+                        self.kernels.launch("q4_hc_combine", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut hcb)?;
                     }
                 }
+                end_mark(&mut prof, "hc_post", t_hcp)?;
             } else {
-                let mut hcb = Q4HcArgs {
-                    res_hc: res_ptr,
-                    sub_in: self.scratch.d_moe_bf16_part.ptr(),
-                    inject_w: self.scratch.d_inject_w.ptr(),
-                    m: m as i32,
-                    n_embd: e as i32,
-                    hc: hc as i32,
-                    flags: 1, // BF16 sub_in
-                    ..Default::default()
-                };
-                unsafe {
-                    self.kernels.launch("q4_hc_combine", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut hcb)?;
-                }
+                end_mark(&mut prof, "ar2_moe", t_ar2)?;
             }
-            end_mark(&mut prof, "hc_post", t_hcp)?;
         } else {
             end_mark(&mut prof, "ar2_moe", t_ar2)?;
         }
@@ -7167,7 +7603,10 @@ impl Qwen4Cuda {
         }
         if head.w_output.is_q8p() && tail_rows <= 16 {
             if let Some(ep) = &self.tp_ep {
-                head.w_output.launch_q8p_screened_argmax(
+                let base_sync = (2 + 2 * self.weights.blocks.len()) as i32;
+                let sync_thr = tail_rows <= 4
+                    && std::env::var("LUNATIC_Q8P_NO_SYNC_THR").ok().as_deref() != Some("1");
+                head.w_output.launch_q8p_screened_argmax_tp(
                     &self.kernels,
                     &self.stream,
                     self.scratch.d_cur_q8.ptr(),
@@ -7179,11 +7618,13 @@ impl Qwen4Cuda {
                     am_idxs_ptr,
                     tail_rows,
                     0,
+                    if sync_thr { Some((ep, base_sync)) } else { None },
                 )?;
+                let am_sync = if sync_thr { base_sync + 1 } else { base_sync };
                 return ep.launch_vocab_argmax_ex(
                     &self.kernels,
                     &self.stream,
-                    (2 + 2 * self.weights.blocks.len()) as i32,
+                    am_sync,
                     am_vals_ptr,
                     am_idxs_ptr,
                     argmax_ptr,
@@ -7894,6 +8335,11 @@ impl Qwen4Cuda {
             }
         }
 
+        // Overlap `HostPread` PLE fetch for `bonus` (`block[0]` of next round) while the GPU executes `blk.40` MTP!
+        if self.tp_ep.as_ref().map_or(true, |e| e.rank == 0) {
+            self.start_ple_prefetch(bonus, pos_next);
+        }
+
         if k_draft > 0 {
             self.stream.synchronize()?;
             let mut ids_i32 = [0i32; 4];
@@ -8157,7 +8603,7 @@ impl Qwen4Cuda {
             if with_mtp && self.has_mtp {
                 let tp_mtp = self.weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) && self.tp_ep.is_some();
                 let skip_r1 = !tp_mtp
-                    && self.tp_ep.as_ref().is_some_and(|e| e.rank == 1)
+                    && self.tp_ep.as_ref().is_some_and(|e| e.rank > 0)
                     && std::env::var("LUNATIC_RANK1_SKIP_MTP").ok().as_deref() != Some("0");
                 if !skip_r1 {
                     let batch_mtp = std::env::var("LUNATIC_BATCH_MTP_PREFILL").ok().as_deref() != Some("0");
@@ -9115,7 +9561,7 @@ impl Qwen4Cuda {
             if with_mtp && self.has_mtp {
                 let tp_mtp = self.weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) && self.tp_ep.is_some();
                 let skip_r1 = !tp_mtp
-                    && self.tp_ep.as_ref().is_some_and(|e| e.rank == 1)
+                    && self.tp_ep.as_ref().is_some_and(|e| e.rank > 0)
                     && std::env::var("LUNATIC_RANK1_SKIP_MTP").ok().as_deref() != Some("0");
                 if !skip_r1 {
                     let batch_mtp = std::env::var("LUNATIC_BATCH_MTP_PREFILL").ok().as_deref() != Some("0");

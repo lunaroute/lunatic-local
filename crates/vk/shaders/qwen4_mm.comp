@@ -32,6 +32,11 @@
 #extension GL_GOOGLE_include_directive : require
 #include "diar_gelu.glsl"
 #endif
+// DIAR_RESIDUAL: F32-output epilogue adds the previous residual (binding 5, same buffer as y) and
+// a bias (binding 4), so the next LayerNorm reads only h (used by the RDNA diariser).
+#ifdef DIAR_RESIDUAL
+layout(binding = 5) buffer AuxOutF { float f[]; } aux_out_f;
+#endif
 
 layout(local_size_x_id = 5) in;
 
@@ -43,6 +48,9 @@ layout(constant_id = 4) const uint BN = 256u;
 layout(constant_id = 5) const uint WG_SIZE = 512u;
 layout(constant_id = 6) const uint F16_ACC = 0u;
 layout(constant_id = 7) const uint SG_M = 4u;
+// 0: x = M tiles, y = N tiles (default). 1: x = N tiles, y = M tiles, so all N tiles of one
+// weight block are dispatched consecutively and reuse it from L2 (helps small-L2 integrated GPUs).
+layout(constant_id = 8) const uint SWAP_GRID = 0u;
 
 layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
@@ -50,9 +58,19 @@ layout(binding = 2) readonly buffer Xf { float f[]; } xf;
 layout(binding = 2) readonly buffer Xu { uint  u[]; } xu;
 layout(binding = 3) buffer Yf { float f[]; } yf;
 layout(binding = 3) buffer Yu { uint  u[]; } yu;
+#ifdef DIAR_GELU
+layout(binding = 3) buffer Yh { float16_t h[]; } yh;
+#endif
 layout(binding = 4) readonly buffer AuxIn  { uint  u[]; } aux_in;
 layout(binding = 4) readonly buffer AuxInF { float f[]; } aux_in_f;
 layout(binding = 5) writeonly buffer AuxOut { uint u[]; } aux_out;
+#ifdef DIAR_QKV_ROPE
+// Fused QKV+RoPE epilogue outputs: Q/K/V [heads, tokens, 64] F16 and the RoPE cos/sin table.
+layout(binding = 6) buffer Qh { float16_t hq[]; };
+layout(binding = 7) buffer Kh { float16_t hk[]; };
+layout(binding = 8) buffer Vh { float16_t hv[]; };
+layout(binding = 9) readonly buffer Rope { float rf[]; };
+#endif
 
 layout(push_constant) uniform PC {
     uint M;
@@ -68,6 +86,11 @@ const uint STRIDE2 = 20u; // 16 f16vec2 (32 f16s) + 4 f16vec2 pad = 80 B (16B al
 // 30 KiB SLM for Large (128x256), 7.5 KiB for Medium (64x64), 5.6 KiB for SmallM (32x64)!
 shared f16vec2 sh_a[BM * STRIDE2];
 shared f16vec2 sh_b[BN * STRIDE2];
+#if defined(DIAR_QKV_ROPE) && defined(RDNA3_WMMA)
+// One 16-token slice per SG_N group; the four SG_M subgroups cover the tile's BM rows.
+const uint QKV_SG_N = (WG_SIZE >> 5u) / SG_M;
+shared float16_t qkv_ex[QKV_SG_N * BM * 16u];
+#endif
 
 uint p8(uint off) { return (p.params[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
 float pi8f(uint v) { return float(int(v) - (int(v & 0x80u) << 1)); }
@@ -494,6 +517,19 @@ void load_w_tile(uint r_base, uint k0, uint total_rows) {
                 sh_a[dst + 2u] = f16vec2(vec2(f4, f5) * d + mv);
                 sh_a[dst + 3u] = f16vec2(vec2(f6, f7) * d + mv);
             }
+        } else if (FMT == 25u) {
+            // 25=MXFP4 (32-elem blocks: 1B E8M0 scale + 16B E2M1 nibbles)
+            uint b32 = row * n_blk32 + blk32;
+            uint ex = p8(b32);
+            float d = uintBitsToFloat((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
+            uint sh = (sub >> 1u) * 4u;
+            uint co = b32 * 4u + (sub & 1u) * 2u;
+            uint w0 = (c.codes[co]      >> sh) & 0x0F0F0F0Fu;
+            uint w1 = (c.codes[co + 1u] >> sh) & 0x0F0F0F0Fu;
+            sh_a[dst + 0u] = f16vec2(vec2(e2m1_f(w0 & 15u),          e2m1_f((w0 >>  8u) & 15u)) * d);
+            sh_a[dst + 1u] = f16vec2(vec2(e2m1_f((w0 >> 16u) & 15u), e2m1_f((w0 >> 24u) & 15u)) * d);
+            sh_a[dst + 2u] = f16vec2(vec2(e2m1_f(w1 & 15u),          e2m1_f((w1 >>  8u) & 15u)) * d);
+            sh_a[dst + 3u] = f16vec2(vec2(e2m1_f((w1 >> 16u) & 15u), e2m1_f((w1 >> 24u) & 15u)) * d);
         } else {
             uint off = row * pc.K + k0 + sub * 8u;
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
@@ -552,8 +588,10 @@ void main() {
     uint lane = tid & 15u;
 #endif
 
-    uint r_base = gl_WorkGroupID.x * BM;
-    uint n_base = gl_WorkGroupID.y * BN;
+    uint wg_m = SWAP_GRID != 0u ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint wg_n = SWAP_GRID != 0u ? gl_WorkGroupID.x : gl_WorkGroupID.y;
+    uint r_base = wg_m * BM;
+    uint n_base = wg_n * BN;
     uint sk_id = gl_WorkGroupID.z;
     uint sk = max(pc.split_k, 1u);
 
@@ -651,23 +689,83 @@ void main() {
     [[unroll]] for (uint i = 0u; i < RM * CN; ++i) {
         sums[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     }
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cache_a;
+    // Keep the RM A fragments of one K slice in registers so each B fragment loads once per slice.
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cache_a[RM];
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cache_b;
     for (uint k0 = k_start; k0 < k_end; k0 += BK) {
         load_w_tile(r_base, k0, pc.M);
         load_x_tile(n_base, k0);
         barrier();
         [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
-            [[unroll]] for (uint r = 0u; r < RM; ++r) {
-                coopMatLoad(cache_a, sh_a, (m_off + r * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
-                [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
-                    coopMatLoad(cache_b, sh_b, (n_off + c2 * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
-                    sums[c2 * RM + r] = coopMatMulAdd(cache_a, cache_b, sums[c2 * RM + r]);
-                }
+            [[unroll]] for (uint r = 0u; r < RM; ++r)
+                coopMatLoad(cache_a[r], sh_a, (m_off + r * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+                // Skip N tiles entirely past the token count (uniform branch, no epilogue writes).
+                if (n_base + n_off + c2 * 16u >= pc.N) { continue; }
+                coopMatLoad(cache_b, sh_b, (n_off + c2 * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint r = 0u; r < RM; ++r)
+                    sums[c2 * RM + r] = coopMatMulAdd(cache_a[r], cache_b, sums[c2 * RM + r]);
             }
         }
         barrier();
     }
+#ifdef DIAR_QKV_ROPE
+    // Fused QKV projection epilogue: split rows into Q/K/V heads (64 rows each), apply RoPE to Q
+    // and K, and write directly to the [head, token, 64] buffers (no intermediate qkv buffer).
+    {
+        uint head_dim = pc.M / 3u;
+        uint section = r_base / head_dim;  // 0 = Q, 1 = K, 2 = V
+        uint head_base = (r_base - section * head_dim) / 64u;
+        const uint heads = BM / 64u;
+        const uint total_pairs = QKV_SG_N * 16u * heads * 32u;
+        for (uint c2 = 0u; c2 < CN; ++c2) {
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                uint idx = c2 * RM + r;
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                    uint row_tile = m_off + r * 16u + 2u * e + row_half;
+                    float v = sums[idx][e];
+                    // Match the generic F16 epilogue's packHalf2x16 (truncating on RADV) rounding.
+                    float rv = unpackHalf2x16(packHalf2x16(vec2(v, v))).x;
+                    qkv_ex[(sg_n * BM + row_tile) * 16u + col] = float16_t(rv);
+                }
+            }
+            barrier();
+            for (uint j = tid; j < total_pairs; j += WG_SIZE) {
+                uint i = j % 32u;
+                uint h = (j / 32u) % heads;
+                uint t = (j / (32u * heads)) % 16u;
+                uint sgn = j / (32u * heads * 16u);
+                uint ex = (sgn * BM + h * 64u) * 16u + t;
+                float lo = float(qkv_ex[ex + i * 16u]);
+                float hi = float(qkv_ex[ex + (i + 32u) * 16u]);
+                uint gtok = n_base + sgn * (CN * 16u) + c2 * 16u + t;
+                if (gtok < pc.N) {
+                    if (section < 2u) {
+                        uint ri = (gtok * 32u + i) * 2u;
+                        float co = rf[ri], si = rf[ri + 1u];
+                        float x = lo * co - hi * si;
+                        float y = hi * co + lo * si;
+                        lo = x;
+                        hi = y;
+                    }
+                    uint o = ((head_base + h) * pc.N + gtok) * 64u + i;
+                    if (section == 0u) {
+                        hq[o] = float16_t(lo);
+                        hq[o + 32u] = float16_t(hi);
+                    } else if (section == 1u) {
+                        hk[o] = float16_t(lo);
+                        hk[o + 32u] = float16_t(hi);
+                    } else {
+                        hv[o] = float16_t(lo);
+                        hv[o + 32u] = float16_t(hi);
+                    }
+                }
+            }
+            barrier();
+        }
+        return;
+    }
+#else
     if (FMT == 7u) {
         float ws = aux_in_f.f[0];
         [[unroll]] for (uint i = 0u; i < RM * CN; ++i) { sums[i] *= ws; }
@@ -683,7 +781,13 @@ void main() {
                     uint obase = sk_off + tok * pc.M + row0;
                     [[unroll]] for (uint e = 0u; e < 8u; ++e) {
                         uint rr = row_half + 2u * e;
-                        if (row0 + rr < pc.M) { yf.f[obase + rr] = sums[idx][e]; }
+                        if (row0 + rr < pc.M) {
+                            float v = sums[idx][e];
+#ifdef DIAR_RESIDUAL
+                            v += aux_out_f.f[obase + rr] + aux_in_f.f[row0 + rr];
+#endif
+                            yf.f[obase + rr] = v;
+                        }
                     }
                 } else {
                     uint out_p = (sk_off + tok * pc.M + row0) >> 1u;
@@ -691,7 +795,24 @@ void main() {
                         float v0 = sums[idx][e];
                         float v1 = subgroupShuffleXor(v0, 16u);
                         if (row_half == 0u && row0 + 2u * e + 1u < pc.M) {
+#ifdef DIAR_GELU
+                            // Match the separate diar ops bit for bit: round the projection exactly
+                            // like the generic F16 GEMM epilogue (packHalf2x16), add bias and run
+                            // erf GELU in f32, then store with float16_t so the final conversion
+                            // rounds to nearest (packHalf2x16 truncates on RADV).
+                            uint b = row0 + 2u * e;
+                            vec2 v = unpackHalf2x16(packHalf2x16(vec2(v0, v1)))
+                                + vec2(aux_in_f.f[b], aux_in_f.f[b + 1u]);
+                            uint out_h = (sk_off + tok * pc.M + row0) + 2u * e;
+                            yh.h[out_h] = float16_t(gelu(v.x));
+                            yh.h[out_h + 1u] = float16_t(gelu(v.y));
+#elif defined(DIAR_F16_RNE)
+                            // Round to nearest even (CUDA __float2half / torch F16) instead of
+                            // RADV's truncating packHalf2x16; the stored value is already exact.
+                            yu.u[out_p + e] = packHalf2x16(vec2(float(float16_t(v0)), float(float16_t(v1))));
+#else
                             yu.u[out_p + e] = packHalf2x16(vec2(v0, v1));
+#endif
                         }
                     }
                 }
@@ -699,6 +820,7 @@ void main() {
         }
     }
     return;
+#endif
 #else
     const uint N_SG = WG_SIZE >> 4u;
     const uint SG_N = N_SG / SG_M;
@@ -867,6 +989,67 @@ void main() {
         barrier();
     }
 
+#ifdef DIAR_QKV_ROPE
+    {
+        // Reuse dead sh_a (sg_n < 2) and sh_b (sg_n >= 2) so total SLM stays 20 KiB (<= 32 KiB -> 2x WG/Xe-core)!
+        uint head_dim = pc.M / 3u;
+        uint section = r_base / head_dim;
+        uint head_base = (r_base - section * head_dim) / 64u;
+        const uint QKV_SG_N = (WG_SIZE >> 4u) / SG_M;
+        const uint HALF_BM = BM >> 1u;
+        const uint heads = BM / 64u;
+        const uint total_pairs = QKV_SG_N * 16u * heads * 32u;
+        for (uint c2 = 0u; c2 < CN; ++c2) {
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                uint idx = c2 * RM + r;
+                [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
+                    uint pair_row = (m_off >> 1u) + r * 4u + p2;
+                    f16vec2 rv = f16vec2(unpackHalf2x16(packHalf2x16(vec2(sums[idx][p2 * 2u], sums[idx][p2 * 2u + 1u]))));
+                    uint dst = ((sg_n & 1u) * HALF_BM + pair_row) * 16u + lane;
+                    if (sg_n < 2u) sh_a[dst] = rv;
+                    else sh_b[dst] = rv;
+                }
+            }
+            barrier();
+            for (uint j = tid; j < total_pairs; j += WG_SIZE) {
+                uint i = j & 31u;
+                uint h = (j >> 5u) % heads;
+                uint t = (j / (32u * heads)) & 15u;
+                uint sgn = j / (32u * heads * 16u);
+                uint base_ex = ((sgn & 1u) * HALF_BM + h * 32u + (i >> 1u)) * 16u + t;
+                uint comp = i & 1u;
+                f16vec2 plo = sgn < 2u ? sh_a[base_ex] : sh_b[base_ex];
+                f16vec2 phi = sgn < 2u ? sh_a[base_ex + 256u] : sh_b[base_ex + 256u];
+                float lo = float(comp == 0u ? plo.x : plo.y);
+                float hi = float(comp == 0u ? phi.x : phi.y);
+                uint gtok = n_base + sgn * (CN * 16u) + c2 * 16u + t;
+                if (gtok < pc.N) {
+                    if (section < 2u) {
+                        uint ri = (gtok * 32u + i) * 2u;
+                        float co = rf[ri], si = rf[ri + 1u];
+                        float x = lo * co - hi * si;
+                        float y = hi * co + lo * si;
+                        lo = x;
+                        hi = y;
+                    }
+                    uint o = ((head_base + h) * pc.N + gtok) * 64u + i;
+                    if (section == 0u) {
+                        hq[o] = float16_t(lo);
+                        hq[o + 32u] = float16_t(hi);
+                    } else if (section == 1u) {
+                        hk[o] = float16_t(lo);
+                        hk[o + 32u] = float16_t(hi);
+                    } else {
+                        hv[o] = float16_t(lo);
+                        hv[o + 32u] = float16_t(hi);
+                    }
+                }
+            }
+            barrier();
+        }
+        return;
+    }
+#else
     if (FMT == 7u) {
         float ws = aux_in_f.f[0];
         [[unroll]] for (uint i = 0u; i < RM * CN; ++i) {
@@ -875,6 +1058,7 @@ void main() {
     }
 
     uint sk_off = sk_id * pc.N * pc.M;
+#ifndef DIAR_RESIDUAL
     // Direct hardware coopMatStore on interior F32 tiles (zero SLM!)
     if (OUT_MODE == 0u && (r_base + BM <= pc.M) && (n_base + BN <= pc.N)) {
         [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
@@ -886,6 +1070,25 @@ void main() {
         }
         return;
     }
+#else
+    if (OUT_MODE == 0u && (r_base + BM <= pc.M) && (n_base + BN <= pc.N)) {
+        [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+            uint tok0 = n_base + n_off + c2 * 16u;
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                uint row0 = r_base + m_off + r * 8u;
+                uint off = sk_off + tok0 * pc.M + row0;
+                uint idx = c2 * RM + r;
+                coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> res;
+                coopMatLoad(res, aux_out_f.f, off, pc.M, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                    sums[idx][e] += res[e] + aux_in_f.f[row0 + e];
+                }
+                coopMatStore(sums[idx], yf.f, off, pc.M, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+        }
+        return;
+    }
+#endif
 
     // Boundary / F16 epilogue: direct register store (no sh_c SLM!)
     [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
@@ -897,7 +1100,13 @@ void main() {
                 if (OUT_MODE == 0u) {
                     uint obase = sk_off + tok * pc.M + row0;
                     [[unroll]] for (uint e = 0u; e < 8u; ++e) {
-                        if (row0 + e < pc.M) { yf.f[obase + e] = sums[idx][e]; }
+                        if (row0 + e < pc.M) {
+                            float v = sums[idx][e];
+#ifdef DIAR_RESIDUAL
+                            v += aux_out_f.f[obase + e] + aux_in_f.f[row0 + e];
+#endif
+                            yf.f[obase + e] = v;
+                        }
                     }
                 } else {
                     uint out_p = (sk_off + tok * pc.M + row0) >> 1u;
@@ -917,5 +1126,6 @@ void main() {
             }
         }
     }
+#endif
 #endif
 }

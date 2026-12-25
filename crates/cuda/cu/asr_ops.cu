@@ -27,6 +27,12 @@ struct AsrGemmArgs {
     int32_t _pad;
 };
 
+struct DiarMelArgs {
+    uint64_t pcm, out, window, tw_re, tw_im, bit_rev, unpack_re, unpack_im, fb, ranges;
+    int64_t pcm_lo;
+    int32_t pcm_len, f0, rows, _pad;
+};
+
 struct AsrOpArgs {
     uint64_t b0;
     uint64_t b1;
@@ -53,6 +59,108 @@ enum AsrWeightFmt : int {
     ASR_FMT_Q4_1 = 4,
     ASR_FMT_Q4_0 = 5,
 };
+
+// GPU log-mel (pre-emphasis, centred pad, Hann window, packed 256-pt rFFT, Slaney mel, log, f16).
+// One warp per mel frame; 8 frames per 256-thread block. Mirrors `MelFrontend::mel_frames`.
+extern "C" __global__ __launch_bounds__(256, 2) void diar_mel_f16(const __grid_constant__ DiarMelArgs a) {
+    constexpr int M = 256, NFFT = 512, HB = 257, N_MELS = 128, NW = 8;
+    __shared__ float s_re[NW][M];
+    __shared__ float s_im[NW][M];
+    __shared__ float s_pw[NW][HB];
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5, lane = tid & 31;
+    int lf = (int)blockIdx.x * NW + wid;
+    if (lf >= a.rows) return;
+    uint16_t* out_row = (uint16_t*)a.out + (size_t)lf * N_MELS;
+    // Rows past the recording's `mel_frame_count(pcm_len) = pcm_len / 160` are zero-padded
+    // (mirrors `mel_chunk_f16`'s `stage.resize(rows * N_MELS, 0.0)`).
+    if (a.f0 + lf >= a.pcm_len / 160) {
+        for (int m = lane; m < N_MELS; m += 32) out_row[m] = 0;
+        return;
+    }
+    const float* pcm = (const float*)a.pcm;
+    const float* window = (const float*)a.window;
+    const float* tw_re = (const float*)a.tw_re;
+    const float* tw_im = (const float*)a.tw_im;
+    const uint16_t* bitrev = (const uint16_t*)a.bit_rev;
+    const float* up_re = (const float*)a.unpack_re;
+    const float* up_im = (const float*)a.unpack_im;
+    const float* fb = (const float*)a.fb;
+    const uint16_t* ranges = (const uint16_t*)a.ranges;
+    float* re = s_re[wid];
+    float* im = s_im[wid];
+    float* pw = s_pw[wid];
+    int64_t base_p = (int64_t)(a.f0 + lf) * 160;
+    // padded_global(p) = pcm[i] - 0.97*pcm[i-1] with i = p - 256 (pcm[0] at i == 0, 0 outside).
+    auto padded = [&](int64_t p) -> float {
+        int64_t gi = p - 256;
+        if (gi < 0 || gi >= (int64_t)a.pcm_len) return 0.0f;
+        int64_t i = gi - a.pcm_lo;
+        float cur = pcm[i];
+        if (gi == 0) return cur;
+        return __fsub_rn(cur, __fmul_rn(0.97f, pcm[i - 1]));
+    };
+    for (int i = lane; i < M; i += 32) {
+        int j = (int)bitrev[i];
+        float e = padded(base_p + 2 * j);
+        float o = padded(base_p + 2 * j + 1);
+        re[i] = __fmul_rn(e, window[2 * j]);
+        im[i] = __fmul_rn(o, window[2 * j + 1]);
+    }
+    __syncwarp();
+    int tw_off = 0;
+    for (int len = 2; len <= M; len <<= 1) {
+        int half = len >> 1;
+        for (int idx = lane; idx < (M >> 1); idx += 32) {
+            int blk = idx / half;
+            int k = idx - blk * half;
+            int i0 = blk * len + k;
+            int i1 = i0 + half;
+            float wr = tw_re[tw_off + k], wi = tw_im[tw_off + k];
+            float u_re = re[i0], u_im = im[i0];
+            float v_re = __fsub_rn(__fmul_rn(re[i1], wr), __fmul_rn(im[i1], wi));
+            float v_im = __fadd_rn(__fmul_rn(re[i1], wi), __fmul_rn(im[i1], wr));
+            re[i0] = __fadd_rn(u_re, v_re);
+            im[i0] = __fadd_rn(u_im, v_im);
+            re[i1] = __fsub_rn(u_re, v_re);
+            im[i1] = __fsub_rn(u_im, v_im);
+        }
+        __syncwarp();
+        tw_off += half;
+    }
+    for (int k = lane; k < HB; k += 32) {
+        float p;
+        if (k == 0) {
+            float s = __fadd_rn(re[0], im[0]);
+            p = __fmul_rn(s, s);
+        } else if (k == M) {
+            float s = __fsub_rn(re[0], im[0]);
+            p = __fmul_rn(s, s);
+        } else {
+            int mk = M - k;
+            float zr = re[k], zi = im[k];
+            float cr = re[mk], ci = -im[mk];
+            float e_re = __fmul_rn(0.5f, __fadd_rn(zr, cr));
+            float e_im = __fmul_rn(0.5f, __fadd_rn(zi, ci));
+            float o_re = __fmul_rn(0.5f, __fsub_rn(zi, ci));
+            float o_im = __fmul_rn(-0.5f, __fsub_rn(zr, cr));
+            float wr = up_re[k], wi = up_im[k];
+            float x_re = __fadd_rn(e_re, __fsub_rn(__fmul_rn(wr, o_re), __fmul_rn(wi, o_im)));
+            float x_im = __fadd_rn(e_im, __fadd_rn(__fmul_rn(wr, o_im), __fmul_rn(wi, o_re)));
+            p = __fadd_rn(__fmul_rn(x_re, x_re), __fmul_rn(x_im, x_im));
+        }
+        pw[k] = p;
+    }
+    __syncwarp();
+    for (int m = lane; m < N_MELS; m += 32) {
+        int sb = (int)ranges[m * 2], eb = (int)ranges[m * 2 + 1];
+        const float* row = fb + (size_t)m * HB;
+        float acc = 0.0f;
+        for (int b = sb; b < eb; ++b) acc = __fadd_rn(acc, __fmul_rn(row[b], pw[b]));
+        float lg = logf(__fadd_rn(acc, 1.0f / 16777216.0f));
+        out_row[m] = __half_as_ushort(__float2half_rn(lg));
+    }
+}
 
 // ===================== Shared Device Helpers =====================
 

@@ -55,6 +55,12 @@ uint ld_p(uint idx) { return p.params[g_p_off + idx]; }
 
 uint p8(uint off) { return (ld_p(off >> 2u) >> ((off & 3u) * 8u)) & 0xFFu; }
 float pi8f(uint v) { return float(int(v) - (int(v & 0x80u) << 1)); }
+float mxfp4_k(uint nib) {
+    uint mag = nib & 7u;
+    uint e = mag >> 1u;
+    int iv = (e == 0u) ? int(mag) : ((2 + int(mag & 1u)) << (e - 1u));
+    return float(((nib & 8u) != 0u) ? -iv : iv);
+}
 float h16_p(uint off) {
     uint lo = p8(off);
     uint hi = p8(off + 1u);
@@ -949,6 +955,27 @@ void main() {
                 }
                 FOR_SLOTS(BF16_STEP)
                 #undef BF16_STEP
+            }
+        }
+    } else if (FMT == 22u) {
+        // FMT == 22u: MXFP4 (32 elems = 4 u32 words codes + 1B E8M0 scale per blk)
+        uint cbase = total_row * pc.n_blocks * 4u, pbase = total_row * pc.n_blocks;
+        for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
+            uint ex = p8(pbase + blk);
+            float d = uintBitsToFloat((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
+            uint cb = cbase + blk * 4u;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint vui = ld_c(cb + j), vhi = vui >> 4u;
+                vec4 wl = vec4(mxfp4_k(vui & 15u), mxfp4_k((vui >> 8u) & 15u), mxfp4_k((vui >> 16u) & 15u), mxfp4_k((vui >> 24u) & 15u)) * d;
+                vec4 wh = vec4(mxfp4_k(vhi & 15u), mxfp4_k((vhi >> 8u) & 15u), mxfp4_k((vhi >> 16u) & 15u), mxfp4_k((vhi >> 24u) & 15u)) * d;
+                #define MXFP4_STEP(K) { \
+                    int a0 = act.a[ao##K + blk * 8u + j], a1 = act.a[ao##K + blk * 8u + 4u + j]; \
+                    vec4 fa0 = vec4(float(bitfieldExtract(a0, 0, 8)), float(bitfieldExtract(a0, 8, 8)), float(bitfieldExtract(a0, 16, 8)), float(bitfieldExtract(a0, 24, 8))); \
+                    vec4 fa1 = vec4(float(bitfieldExtract(a1, 0, 8)), float(bitfieldExtract(a1, 8, 8)), float(bitfieldExtract(a1, 16, 8)), float(bitfieldExtract(a1, 24, 8))); \
+                    acc##K += asc.s[so##K + blk] * (dot(wl, fa0) + dot(wh, fa1)); \
+                }
+                FOR_SLOTS(MXFP4_STEP)
+                #undef MXFP4_STEP
             }
         }
     } else {

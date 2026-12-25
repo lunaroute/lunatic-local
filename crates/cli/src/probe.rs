@@ -253,6 +253,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 .unwrap_or(MemoryModel::Unified);
             let uma = matches!(target_id, "intel-arc" | "amd-rdna-apu")
                 && host.primary_gpus().first().is_some_and(|g| g.is_integrated);
+            let n_gpus = host.primary_gpus().len();
             for model in MODELS {
                 if model.kind == ModelKind::Asr && !gpu_asr {
                     continue;
@@ -288,6 +289,8 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                     for &tp in &tp_degrees {
                         let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
                             matches!(tp, 1 | 2)
+                        } else if model.arch == "qwen4exp" {
+                            matches!(tp, 1 | 2 | 4)
                         } else if model.arch == "muse-glimmer" {
                             if opts.slots > 1 {
                                 tp == 1
@@ -297,6 +300,10 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                                     || (quant.name == "Q5_K_M" && target_id == "nvidia-blackwell" && matches!(tp, 2 | 4))
                                     || (quant.name == "NVFP4" && target_id == "nvidia-blackwell" && tp == 2)
                             }
+                        } else if model.arch == "inkling2_loop" {
+                            matches!(tp, 1 | 2 | 4)
+                        } else if model.arch == "nemochonk" {
+                            matches!(tp, 1 | 2 | 4)
                         } else {
                             tp == 1 || (model.supports_tp && tp != 4)
                         };
@@ -321,14 +328,24 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                             FitStatus::Tight
                         } else if tp == 1
                             && (target_id == "apple-silicon" || uma)
-                            && matches!(model.arch, "qwen4exp" | "qwen35moe")
-                            && quant.name != "MXFP8"
+                            && matches!(model.arch, "qwen4exp" | "qwen35moe" | "nemochonk")
+                            && !matches!(quant.name, "MXFP8" | "MXFP4+MXFP8")
+                            && !(model.arch == "nemochonk" && target_id != "apple-silicon")
                         {
                             // Catalog estimate only: info validates the actual scales, strides and verify width.
                             let non_weight_gib = (est - quant.weights_gib).max(0.4);
-                            let pinned_trunk_gib = quant.weights_gib * 0.18;
-                            let routed_gib = quant.weights_gib * 0.82;
-                            let min_pool_gib = if uma { 0.5 } else { (routed_gib * 0.25).max(1.0) };
+                            let (trunk_frac, min_pool_frac) = if model.arch == "nemochonk" {
+                                (0.115, 0.22)
+                            } else {
+                                (0.18, 0.25)
+                            };
+                            let pinned_trunk_gib = quant.weights_gib * trunk_frac;
+                            let routed_gib = quant.weights_gib * (1.0 - trunk_frac);
+                            let min_pool_gib = if uma && model.arch != "nemochonk" {
+                                0.5
+                            } else {
+                                (routed_gib * min_pool_frac).max(1.0)
+                            };
                             let min_stream_gib = pinned_trunk_gib + non_weight_gib + min_pool_gib;
                             if budget > 0.0 && min_stream_gib <= budget * 0.95 {
                                 FitStatus::StreamingMoe
@@ -338,7 +355,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         } else {
                             FitStatus::TooLarge
                         };
-                        let hint = build_hint(model, quant, target_id, tp, est, budget, status);
+                        let hint = build_hint(model, quant, target_id, tp, n_gpus, est, budget, status);
                         let entry = FitEntry {
                             model,
                             quant,
@@ -395,7 +412,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 } else {
                     FitStatus::TooLarge
                 };
-                let hint = build_hint(model, quant, "x86-cpu", 1, est, budget, status);
+                let hint = build_hint(model, quant, "x86-cpu", 1, 0, est, budget, status);
                 let entry = FitEntry {
                     model,
                     quant,
@@ -423,6 +440,7 @@ fn build_hint(
     quant: &QuantEntry,
     target_id: &str,
     tp: u32,
+    n_gpus: usize,
     est: f64,
     budget: f64,
     status: FitStatus,
@@ -431,6 +449,22 @@ fn build_hint(
     if model.arch == "qwen4exp" && quant.name == "MXFP8" {
         let ple_mode = if tp == 1 && budget >= 75.0 { "auto GPU PLE" } else { "host PLE" };
         parts.push(format!("HF FP8; {ple_mode}, excludes draft; --nvfp4-moe trades precision for memory"));
+    }
+    // Qwen4 trunks whose shard-2 PLE cannot stay VRAM-resident at TP=2 need the host-paged table.
+    if model.arch == "qwen4exp" && tp == 2 && matches!(quant.name, "Q8_0" | "Q6_K" | "Q4_K_M") {
+        parts.push("host paged PLE (--ple-cpu) when half-PLE does not fit".into());
+    }
+    if model.arch == "qwen4exp" && tp == 4 {
+        parts.push("auto 4-way VramSharded PLE".into());
+    }
+    // Native TP=4 + hybrid PP x TP scaling hints for Qwen4 / Qwen3.8 when 4+ cards are present.
+    if model.arch == "qwen4exp" && tp == 2 && n_gpus >= 4 {
+        if model.id == "qwen4-35b-a3b" {
+            parts.push("or --tp 4 for 4 GPUs (VramSharded PLE)".into());
+        } else {
+            let pp = (n_gpus / 2).min(8);
+            parts.push(format!("or --pp {pp} --tp 2 for {} GPUs", pp * 2));
+        }
     }
     if model.arch == "muse-glimmer" {
         if model.supports_vision_on(target_id) && tp == 1 {
@@ -448,6 +482,13 @@ fn build_hint(
     if tp > 1 {
         let devs: Vec<String> = (0..tp).map(|i| i.to_string()).collect();
         parts.push(format!("--tp {tp} --devices {}", devs.join(",")));
+    }
+    if model.arch == "qwen4exp" && quant.name == "Q8_0" && target_id == "nvidia-ampere" {
+        if tp == 1 {
+            parts.push("2x 3090: --tp 2; 4x 3090: --tp 4".into());
+        } else if tp == 2 && n_gpus < 4 {
+            parts.push("4x 3090 instead: --tp 4".into());
+        }
     }
     match status {
         FitStatus::TooLarge => {
@@ -857,8 +898,8 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
             out.push_str("  ASR unavailable on the selected GPU. Vulkan requires SIMD32 and compatible XMX or WMMA tiles.\n");
             continue;
         }
-        if kind == ModelKind::Tts && rows.is_empty() && host.matched_target_id != Some("apple-silicon") {
-            out.push_str("  GPU TTS currently targets Apple Silicon Metal (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
+        if kind == ModelKind::Tts && rows.is_empty() && host.matched_target_id.is_some() {
+            out.push_str("  GPU TTS targets Apple Silicon Metal, AMD RDNA Vulkan and NVIDIA CUDA (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
             continue;
         }
         if rows.is_empty() {
@@ -1634,7 +1675,31 @@ mod tests {
     }
 
     #[test]
-    fn diariser_is_runnable_on_apple_intel_and_blackwell() {
+    fn transcribe_30b_is_runnable_on_amd_rdna() {
+        let mut host = mock_mac(64.0, 48.0);
+        host.matched_target_id = Some("amd-rdna-apu");
+        host.gpus[0].vendor = GpuVendor::Amd;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].supports_asr = true;
+        host.gpus[0].is_integrated = true;
+        host.gpus[0].effective_budget_gib = 52.43;
+        host.gpus[0].uma_heap_gib = Some(36.29);
+        host.ram_available_gib = Some(50.0);
+        let opts = ProbeOptions { kind: Some(ModelKind::Asr), show_all: true, ..Default::default() };
+        let rows = evaluate_fit(&host, &opts);
+        let row = rows
+            .iter()
+            .find(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b")
+            .expect("Nemotron 3.5 Transcribe 30B must be listed on AMD RDNA APU");
+        assert_eq!(row.quant.name, "IQ4_NL");
+        assert!(row.status.runnable(), "status {:?} est {:.2} GiB", row.status, row.est_mem_per_gpu_gib);
+        host.gpus[0].supports_asr = false;
+        let rows = evaluate_fit(&host, &opts);
+        assert!(!rows.iter().any(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b"));
+    }
+
+    #[test]
+    fn diariser_is_runnable_on_apple_amd_intel_and_cuda() {
         let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
         let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
         assert!(row.status.runnable());
@@ -1661,6 +1726,17 @@ mod tests {
             assert!(marked(&bw_text, "Nemotron-3-Diarization"), "{name}:\n{bw_text}");
         }
 
+        // Ampere (RTX 3090): the same CUDA engine runs on sm_86.
+        for (name, vram, count) in [("NVIDIA GeForce RTX 3090", 24.0, 1), ("NVIDIA GeForce RTX 3090", 24.0, 4)] {
+            let amp = mock_cuda_pair(name, vram, (8, 6), "nvidia-ampere", count);
+            let rows = evaluate_fit(&amp, &ProbeOptions::default());
+            let row = rows
+                .iter()
+                .find(|e| e.model.id == "nemotron-3-diarization")
+                .unwrap_or_else(|| panic!("diariser must be listed on {name} (x{count})"));
+            assert!(row.status.runnable(), "{name} (x{count})");
+        }
+
         let mut host = mock_mac(32.0, 23.0);
         host.matched_target_id = Some("intel-arc");
         host.gpus[0].vendor = GpuVendor::Intel;
@@ -1668,17 +1744,63 @@ mod tests {
         host.gpus[0].supports_asr = true;
         let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
         assert!(rows.iter().any(|e| e.model.id == "nemotron-3-diarization" && e.status.runnable()));
-        host.matched_target_id = Some("amd-rdna-apu");
-        host.gpus[0].vendor = GpuVendor::Amd;
-        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
-        assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"));
-        for (target, cc) in [("nvidia-ampere", (8, 6)), ("nvidia-dgx-spark", (12, 1))] {
+        for target in ["amd-rdna-apu", "amd-rdna-dgpu"] {
+            host.matched_target_id = Some(target);
+            host.gpus[0].vendor = GpuVendor::Amd;
+            host.gpus[0].supports_asr = true;
+            let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+            assert!(
+                rows.iter().any(|e| e.model.id == "nemotron-3-diarization" && e.status.runnable()),
+                "{target} must list a runnable diariser"
+            );
+            // Without Wave32 WMMA ASR support the diariser is hidden with the rest of the GPU ASR rows.
+            host.gpus[0].supports_asr = false;
+            let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+            assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"), "{target} without ASR");
+            host.gpus[0].supports_asr = true;
+        }
+        let mut text_host = mock_mac(32.0, 23.0);
+        text_host.matched_target_id = Some("amd-rdna-apu");
+        text_host.gpus[0].vendor = GpuVendor::Amd;
+        text_host.gpus[0].backend = BackendKind::Vulkan;
+        text_host.gpus[0].supports_asr = true;
+        let amd_text = render_probe(&text_host, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() }).unwrap();
+        assert!(marked(&amd_text, "Nemotron-3-Diarization"), "AMD diariser row must carry the marker:\n{amd_text}");
+        for (target, cc) in [("nvidia-dgx-spark", (12, 1)), ("nvidia-n1x", (12, 1))] {
             let cuda = mock_cuda_pair("CUDA", 24.0, cc, target, 1);
             let rows = evaluate_fit(&cuda, &ProbeOptions { show_all: true, ..Default::default() });
             assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"), "{target}");
         }
         let cpu = evaluate_fit(&cpu_only_host(32.0), &ProbeOptions { show_all: true, ..Default::default() });
         assert!(!cpu.iter().any(|e| e.model.id == "nemotron-3-diarization"));
+    }
+
+    #[test]
+    fn tts_rows_on_amd_rdna_and_not_intel_arc() {
+        for target in ["amd-rdna-apu", "amd-rdna-dgpu"] {
+            let mut host = mock_mac(32.0, 23.0);
+            host.matched_target_id = Some(target);
+            host.gpus[0].vendor = GpuVendor::Amd;
+            host.gpus[0].backend = BackendKind::Vulkan;
+            let rows = evaluate_fit(
+                &host,
+                &ProbeOptions { kind: Some(ModelKind::Tts), show_all: true, ..Default::default() },
+            );
+            assert_eq!(
+                rows.iter().filter(|e| e.model.kind == ModelKind::Tts).count(),
+                8,
+                "{target} must list the four Qwen3-TTS presets x 2 quants"
+            );
+        }
+        let mut intel = mock_mac(32.0, 23.0);
+        intel.matched_target_id = Some("intel-arc");
+        intel.gpus[0].vendor = GpuVendor::Intel;
+        intel.gpus[0].backend = BackendKind::Vulkan;
+        let rows = evaluate_fit(
+            &intel,
+            &ProbeOptions { kind: Some(ModelKind::Tts), show_all: true, ..Default::default() },
+        );
+        assert!(rows.iter().all(|e| e.model.kind != ModelKind::Tts), "intel-arc has no TTS engine yet");
     }
 
     #[test]
@@ -1719,7 +1841,9 @@ mod tests {
             let host = mock_cuda_pair("RTX 3090", budget, (8, 6), "nvidia-ampere", 8);
             assert_eq!(host.supported_tp_degrees(), [1, 2, 4, 8]);
             let entries = evaluate_fit(&host, &opts);
-            assert!(entries.iter().all(|e| e.tp != 4 || e.model.arch == "muse-glimmer"));
+            assert!(entries
+                .iter()
+                .all(|e| e.tp != 4 || matches!(e.model.arch, "muse-glimmer" | "qwen4exp" | "inkling2_loop" | "nemochonk")));
             let glimmer = entries.iter().filter(|e| e.model.arch == "muse-glimmer");
             assert!(glimmer.clone().all(|e| e.tp == 1 || e.quant.name == "Q4_K"));
             let rows: Vec<_> = glimmer.filter(|e| e.quant.name == "Q4_K").collect();
@@ -1768,6 +1892,25 @@ mod tests {
         assert!(!evaluate_fit(&host, &over_slots).iter().any(|e| e.model.arch == "muse-glimmer"));
         let mac = mock_mac(128.0, 107.5);
         assert!(!evaluate_fit(&mac, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
+
+        // Qwen4-35B-A3B Q8_0 (~36.2 GiB trunk) fits on 2x RTX 3090 (TP=2) and scales to 4x RTX 3090 (--tp 4)
+        // or fits directly at TP=4 on 4x 16 GiB cards.
+        let host_4x3090 = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 4);
+        let q8_3090 = evaluate_fit(&host_4x3090, &opts)
+            .into_iter()
+            .find(|e| e.model.arch == "qwen4exp" && e.quant.name == "Q8_0")
+            .expect("missing Qwen4-35B-A3B Q8_0 on 4x RTX 3090");
+        assert!(q8_3090.status.runnable());
+        assert_eq!(q8_3090.tp, 2);
+        assert!(q8_3090.hint.contains("--tp 4"), "expected --tp 4 hint on 4-GPU host, got: {}", q8_3090.hint);
+
+        let host_4x16 = mock_cuda_pair("RTX 4060 Ti", 16.0, (8, 9), "nvidia-ampere", 4);
+        let q8_4x16 = evaluate_fit(&host_4x16, &opts)
+            .into_iter()
+            .find(|e| e.model.arch == "qwen4exp" && e.quant.name == "Q8_0")
+            .expect("missing Qwen4-35B-A3B Q8_0 on 4x 16 GiB");
+        assert_eq!(q8_4x16.tp, 4);
+        assert!(q8_4x16.status.runnable());
     }
 
     #[test]
@@ -1796,6 +1939,46 @@ mod tests {
     }
 
     #[test]
+    fn inkling_q6k_q8_0_need_tp2_or_tp4_on_rtx_3090() {
+        let opts = ProbeOptions { show_all: true, ..Default::default() };
+        // 1x RTX 3090: Q6_K / Q8_0 do not fit at TP=1; IQ4_XS does.
+        let one = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 1);
+        let e1 = evaluate_fit(&one, &opts);
+        let find = |e: &[FitEntry], q: &str| -> FitEntry {
+            e.iter()
+                .find(|x| x.model.arch == "inkling2_loop" && x.quant.name == q)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing inkling {q}"))
+        };
+        assert_eq!(find(&e1, "IQ4_XS").tp, 1);
+        assert!(find(&e1, "IQ4_XS").status.runnable());
+        for q in ["Q6_K", "Q8_0"] {
+            let row = find(&e1, q);
+            assert_eq!(row.tp, 1, "{q}");
+            assert_eq!(row.status, FitStatus::TooLarge, "{q} on 1x 3090 must not fit");
+        }
+        // 2x RTX 3090: Q6_K and Q8_0 fit at TP=2.
+        let two = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 2);
+        let e2 = evaluate_fit(&two, &opts);
+        for q in ["Q6_K", "Q8_0"] {
+            let row = find(&e2, q);
+            assert_eq!(row.tp, 2, "{q}");
+            assert!(row.status.runnable(), "{q} on 2x 3090: {:?}", row.status);
+        }
+        // 4x RTX 3090 @ 512K: Q8_0 needs TP=4.
+        let four = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 4);
+        let e4 = evaluate_fit(&four, &ProbeOptions { ctx: 524_288, show_all: true, ..Default::default() });
+        let row = find(&e4, "Q8_0");
+        assert_eq!(row.tp, 4);
+        assert!(row.status.runnable(), "Q8_0 on 4x 3090 @ 512K: {:?}", row.status);
+        // Single 96 GiB Blackwell card fits Q6_K at TP=1 (string is not Ampere-only).
+        let bw = mock_cuda_pair("RTX PRO 6000 Blackwell", 96.0, (12, 0), "nvidia-blackwell", 1);
+        let eb = evaluate_fit(&bw, &opts);
+        assert_eq!(find(&eb, "Q6_K").tp, 1);
+        assert!(find(&eb, "Q6_K").status.runnable());
+    }
+
+    #[test]
     fn mac_128gb_fits_nemochonk() {
         let host = mock_mac(128.0, 107.5);
         let entries = evaluate_fit(&host, &ProbeOptions { ctx: 32_768, ..Default::default() });
@@ -1811,11 +1994,52 @@ mod tests {
     fn mac_64gb_too_small_for_nemochonk() {
         let host = mock_mac(64.0, 48.0);
         let entries = evaluate_fit(&host, &ProbeOptions { show_all: true, ctx: 32_768, ..Default::default() });
+        let nc_native = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "MXFP4+MXFP8")
+            .expect("expected consolidated NemoChonk entry when show_all=true");
+        assert!(!nc_native.status.runnable());
+        let nc_gguf = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "UD-IQ3_XXS")
+            .expect("expected GGUF NemoChonk entry on 64 GiB Mac");
+        assert!(nc_gguf.status.runnable());
+    }
+
+    #[test]
+    fn rtx3090_tp4_fits_nemochonk_consolidated() {
+        let host = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 4);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 32_768, ..Default::default() });
         let nc = entries
             .iter()
-            .find(|e| e.model.id == "nemochonk-nano-95b-a7b")
-            .expect("expected NemoChonk entry when show_all=true");
-        assert!(!nc.status.runnable());
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "MXFP4+MXFP8")
+            .expect("expected NemoChonk consolidated entry on 4x RTX 3090");
+        assert_eq!(nc.tp, 4);
+        assert!(nc.status.runnable(), "4x 3090 NemoChonk TP=4 should fit: {:?}", nc.status);
+    }
+
+    #[test]
+    fn a6000_tp2_fits_nemochonk_consolidated() {
+        let host = mock_cuda_pair("RTX A6000", 48.0, (8, 6), "nvidia-ampere", 2);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 32_768, ..Default::default() });
+        let nc = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "MXFP4+MXFP8")
+            .expect("expected NemoChonk consolidated entry on 2x A6000");
+        assert_eq!(nc.tp, 2);
+        assert!(nc.status.runnable(), "2x A6000 NemoChonk TP=2 should fit: {:?}", nc.status);
+    }
+
+    #[test]
+    fn mac_16gb_streams_nemochonk_dmix_iq2_xxs() {
+        let host = mock_mac(16.0, 10.67);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 8_192, ..Default::default() });
+        let nc = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "DMix-IQ2_XXS")
+            .expect("16 GiB Apple Silicon should stream NemoChonk DMix-IQ2_XXS");
+        assert_eq!(nc.status, FitStatus::StreamingMoe);
+        assert!(nc.status.runnable());
     }
 
     #[test]
@@ -1855,6 +2079,51 @@ mod tests {
                 assert!(f.hint.contains("host PLE"), "48GB/2x24GB MXFP8 hint must report host PLE: {}", f.hint);
             }
         }
+    }
+
+    #[test]
+    fn dual_and_quad_3090_run_qwen4_q8_tp2_and_tp4() {
+        let two = mock_cuda_pair("RTX 3090", 23.58, (8, 6), "nvidia-ampere", 2);
+        let entries = evaluate_fit(&two, &ProbeOptions { ctx: 32768, ..Default::default() });
+        let q8 = entries
+            .iter()
+            .find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0")
+            .expect("Qwen4 Q8_0 should be offered on 2x RTX 3090");
+        assert_eq!(q8.tp, 2);
+        assert!(q8.status.runnable(), "{:?} ({} GiB/card)", q8.status, q8.est_mem_per_gpu_gib);
+        assert!(q8.hint.contains("--tp 2"), "{}", q8.hint);
+        assert!(q8.hint.contains("--ple-cpu"), "{}", q8.hint);
+        assert!(q8.hint.contains("--tp 4"), "{}", q8.hint);
+
+        // On 4x RTX 3090 at 32K, TP=2 fits and hints `--tp 4`; at 128K, TP=4 is auto-selected directly!
+        let four = mock_cuda_pair("RTX 3090", 23.58, (8, 6), "nvidia-ampere", 4);
+        let entries_32k = evaluate_fit(&four, &ProbeOptions { ctx: 32768, ..Default::default() });
+        let q8_32k = entries_32k
+            .iter()
+            .find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0")
+            .expect("Qwen4 Q8_0 should be offered on 4x RTX 3090 @ 32K");
+        assert!(q8_32k.status.runnable());
+        assert!(q8_32k.hint.contains("--tp 4"), "{}", q8_32k.hint);
+
+        let entries_128k = evaluate_fit(&four, &ProbeOptions { ctx: 131072, ..Default::default() });
+        let q8_128k = entries_128k
+            .iter()
+            .find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0")
+            .expect("Qwen4 Q8_0 should auto-select TP=4 on 4x RTX 3090 @ 128K");
+        assert_eq!(q8_128k.tp, 4);
+        assert!(q8_128k.status.runnable());
+        assert!(q8_128k.hint.contains("--tp 4"), "{}", q8_128k.hint);
+
+        // A single RTX 3090 cannot hold the 36.8 GiB Q8_0 trunk alone; `--show-all` still explains the multi-GPU options.
+        let one = mock_cuda_pair("RTX 3090", 23.58, (8, 6), "nvidia-ampere", 1);
+        let entries = evaluate_fit(&one, &ProbeOptions { ctx: 32768, show_all: true, ..Default::default() });
+        let q8 = entries
+            .iter()
+            .find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0")
+            .expect("Qwen4 Q8_0 should be listed with --show-all on 1x RTX 3090");
+        assert_eq!(q8.tp, 1);
+        assert!(!q8.status.runnable());
+        assert!(q8.hint.contains("--tp 2") && q8.hint.contains("--tp 4"), "{}", q8.hint);
     }
 
     #[test]
@@ -2099,7 +2368,17 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(tts_text.contains("GPU TTS currently targets Apple Silicon Metal"));
+        assert!(tts_text.contains("Qwen3-TTS-12Hz"), "{tts_text}");
+        // Intel Arc XMX has no 32-lane subgroup TTS engine yet.
+        let mut vk = mock_mac(32.0, 23.0);
+        vk.matched_target_id = Some("intel-arc");
+        vk.gpus[0].vendor = GpuVendor::Intel;
+        vk.gpus[0].backend = BackendKind::Vulkan;
+        let vk_tts = render_probe(&vk, &ProbeOptions { kind: Some(ModelKind::Tts), ..Default::default() }).unwrap();
+        assert!(
+            vk_tts.contains("GPU TTS targets Apple Silicon Metal, AMD RDNA Vulkan and NVIDIA CUDA"),
+            "{vk_tts}"
+        );
     }
 
     #[cfg(target_os = "macos")]

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 use tokenizer::Tokenizer;
 
-pub(crate) const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_IMG_DIM: u32 = 280;
 const MAX_IMG_DIM: u32 = 1568;

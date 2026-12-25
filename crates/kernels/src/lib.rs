@@ -10,11 +10,14 @@ pub mod cohere_asr;
 pub mod nemotron_asr;
 pub mod whisper;
 pub mod nemotron3_diar;
+pub mod nemotron_pee;
 pub mod nemotron_decision;
 pub mod nemotron_h;
 pub mod elementwise;
 #[cfg(not(target_os = "macos"))]
 pub mod hunyuan;
+#[cfg(not(target_os = "macos"))]
+pub mod tts;
 #[cfg(not(target_os = "macos"))]
 pub const DFLASH35_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dflash35.spv"));
 pub mod flint;
@@ -78,6 +81,7 @@ pub fn layout(c: Canonical) -> Option<(u32, u32, u32, u32)> {
         Q5_1 => (20, 16, 8, 32),
         Iq1S => (21, 32, 18, 256),
         Iq1M => (22, 32, 24, 256),
+        Mxfp4 => (23, 16, 1, 32),
     })
 }
 

@@ -411,6 +411,38 @@ impl QscLinear {
         m: usize,
         vocab_off: usize,
     ) -> Result<()> {
+        self.launch_q8p_screened_argmax_tp(
+            kernels,
+            stream,
+            x_q8_ptr,
+            x_ds_ptr,
+            x_abs_ptr,
+            upper_ptr,
+            meta_ptr,
+            out_vals_ptr,
+            out_idxs_ptr,
+            m,
+            vocab_off,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_q8p_screened_argmax_tp(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        x_abs_ptr: u64,
+        upper_ptr: u64,
+        meta_ptr: u64,
+        out_vals_ptr: u64,
+        out_idxs_ptr: u64,
+        m: usize,
+        vocab_off: usize,
+        tp_sync: Option<(&crate::tp::TpRankEndpoints, i32)>,
+    ) -> Result<()> {
         let Some(ref hi4) = self.q8p_hi4 else {
             return Err(anyhow::anyhow!("Q8P screen requires a repacked Q8P weight"));
         };
@@ -449,6 +481,13 @@ impl QscLinear {
                 kernels.launch(sk, &pdl_cfg([gm, 1, 1], [128, 1, 1], stream, true), &mut sa)?;
             }
             kernels.launch("qsc_q8p_seed", &pdl_cfg([m as u32, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
+        }
+        if let Some((ep, sync_idx)) = tp_sync {
+            if m <= 4 && std::env::var("LUNATIC_Q8P_NO_SYNC_THR").ok().as_deref() != Some("1") {
+                ep.launch_sync_q8p_thr(kernels, stream, sync_idx, meta_ptr, m)?;
+            }
+        }
+        unsafe {
             kernels.launch("qsc_q8p_rescore", &pdl_cfg([kernels.sm_count.max(36), m as u32, 1], [128, 1, 1], stream, true), &mut sa)?;
             kernels.launch("qsc_q6kp_finalize", &pdl_cfg([1, 1, 1], [32, 1, 1], stream, true), &mut sa)?;
         }
@@ -2514,25 +2553,33 @@ impl QscLinear {
                 };
             }
             // 2-row/warp ILP M=1 specialized GEMV (`8` rows/CTA, 2x less x_q8 L1 traffic, 2x GDDR6X MLP!)
-            // Gate on `rows >= 512` (or `>= 256` for long-K `>= 2048`) so tiny matrices keep high CTA count!
-            if m == 1 && !is_scalar && (self.cols & 31) == 0 && (self.rows >= 512 || (self.rows >= 256 && self.cols >= 2048)) {
+            // Gate on `cols >= 1024` (`n_b32 >= 32`) so narrow-K matrices (`cols = 128..512`, e.g. `w_sh_down`)
+            // use subwarp `qsc_gemv_*_m4` (`grp_lanes = 8` or `16`) instead of leaving 50–87.5% of warp lanes idle!
+            if m == 1
+                && !is_scalar
+                && (self.cols & 31) == 0
+                && self.cols >= 1024
+                && (self.rows >= 512 || (self.rows >= 256 && self.cols >= 2048))
+            {
+                let use_q8_cs = std::env::var("LUNATIC_Q8_CS").ok().as_deref() != Some("0");
                 let k2row = match self.canonical {
                     Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq4xs_m1"),
                     Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_m1"),
                     Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemv_q4k_m1"),
                     Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemv_q5k_m1"),
                     Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_m1"),
+                    Canonical::Q8 if use_q8_cs => Some("qsc_gemv_q8_m1_cs"),
                     Canonical::Q8 => Some("qsc_gemv_q8_m1"),
                     Canonical::Iq1S if (self.cols & 255) == 0 => Some("qsc_gemv_iq1s_m1"),
                     Canonical::Iq1M if (self.cols & 255) == 0 => Some("qsc_gemv_iq1m_m1"),
-                    Canonical::Iq2Xxs if (self.cols & 255) == 0 => Some("qsc_gemv_iq2xxs_m1"),
-                    Canonical::Iq2Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq2xs_m1"),
-                    Canonical::Iq2S if (self.cols & 255) == 0 => Some("qsc_gemv_iq2s_m1"),
-                    Canonical::Iq3Xxs if (self.cols & 255) == 0 => Some("qsc_gemv_iq3xxs_m1"),
-                    Canonical::Iq3S if (self.cols & 255) == 0 => Some("qsc_gemv_iq3s_m1"),
+                    Canonical::Iq2Xxs if (self.cols & 255) == 0 => Some("qsc_gemv_iq2xxs_2r_m1_pf"),
+                    Canonical::Iq2Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq2xs_2r_m1_pf"),
+                    Canonical::Iq2S if (self.cols & 255) == 0 => Some("qsc_gemv_iq2s_2r_m1_pf"),
+                    Canonical::Iq3Xxs if (self.cols & 255) == 0 => Some("qsc_gemv_iq3xxs_2r_m1_pf"),
+                    Canonical::Iq3S if (self.cols & 255) == 0 => Some("qsc_gemv_iq3s_2r_m1_pf"),
                     Canonical::Iq4Nl => Some("qsc_gemv_iq4nl_m1"),
                     Canonical::Q5_0 => Some("qsc_gemv_q5_0_m1"),
-                    Canonical::Q2K if (self.cols & 255) == 0 => Some("qsc_gemv_q2k_m1"),
+                    Canonical::Q2K if (self.cols & 255) == 0 => Some("qsc_gemv_q2k_2r_m1_pf"),
                     Canonical::Q3K if (self.cols & 255) == 0 => Some("qsc_gemv_q3k_m1"),
                     _ => None,
                 };
@@ -2546,7 +2593,7 @@ impl QscLinear {
             // R2-1 + Wave 4D: 2-row/warp compile-time-M + `L2::256B` prefetch GEMV for M in {2,3,4} on wide matrices!
             if matches!(m, 2 | 3 | 4)
                 && (self.cols & 31) == 0
-                && self.rows >= 512
+                && (self.rows >= 512 || (self.canonical == Canonical::Q8 && self.rows >= 256))
                 && self.cols >= 1024
                 && std::env::var("LUNATIC_GEMV_M4_FAST").ok().as_deref() != Some("0")
             {
@@ -2579,6 +2626,24 @@ impl QscLinear {
                     (Canonical::Nvfp4, 2, _) if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_2r_m2_pf"),
                     (Canonical::Nvfp4, 3, _) if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_2r_m3_pf"),
                     (Canonical::Nvfp4, _, _) if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_2r_m4_pf"),
+                    (Canonical::Iq3S, 2, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq3s_2r_m2_pf"),
+                    (Canonical::Iq3S, 3, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq3s_2r_m3_pf"),
+                    (Canonical::Iq3S, _, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq3s_2r_m4_pf"),
+                    (Canonical::Iq3Xxs, 2, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq3xxs_2r_m2_pf"),
+                    (Canonical::Iq3Xxs, 3, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq3xxs_2r_m3_pf"),
+                    (Canonical::Iq3Xxs, _, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq3xxs_2r_m4_pf"),
+                    (Canonical::Iq2S, 2, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq2s_2r_m2_pf"),
+                    (Canonical::Iq2S, 3, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq2s_2r_m3_pf"),
+                    (Canonical::Iq2S, _, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq2s_2r_m4_pf"),
+                    (Canonical::Iq2Xs, 2, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq2xs_2r_m2_pf"),
+                    (Canonical::Iq2Xs, 3, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq2xs_2r_m3_pf"),
+                    (Canonical::Iq2Xs, _, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq2xs_2r_m4_pf"),
+                    (Canonical::Iq2Xxs, 2, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq2xxs_2r_m2_pf"),
+                    (Canonical::Iq2Xxs, 3, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq2xxs_2r_m3_pf"),
+                    (Canonical::Iq2Xxs, _, _) if (self.cols & 255) == 0 => Some("qsc_gemv_iq2xxs_2r_m4_pf"),
+                    (Canonical::Q2K, 2, _) if (self.cols & 255) == 0 => Some("qsc_gemv_q2k_2r_m2_pf"),
+                    (Canonical::Q2K, 3, _) if (self.cols & 255) == 0 => Some("qsc_gemv_q2k_2r_m3_pf"),
+                    (Canonical::Q2K, _, _) if (self.cols & 255) == 0 => Some("qsc_gemv_q2k_2r_m4_pf"),
                     _ => None,
                 };
                 if let Some(kname) = k2r_m {
@@ -2591,7 +2656,7 @@ impl QscLinear {
             // Keep `rows_per_cta = 4` (32-lane warp) on `NVFP4` so narrow-K `M=2..4` matches `M=1` warp reduction bit-for-bit!
             let rows_per_cta: u32 = if !is_scalar && (self.cols & 31) == 0 && self.canonical != Canonical::Nvfp4 {
                 let nb32 = self.cols / 32;
-                if nb32 <= 8 { 16 } else if nb32 <= 16 { 8 } else { 4 }
+                if nb32 <= 4 { 32 } else if nb32 <= 8 { 16 } else if nb32 <= 16 { 8 } else { 4 }
             } else {
                 4
             };
@@ -2805,6 +2870,7 @@ pub struct QscMoeExperts {
 }
 
 impl QscMoeExperts {
+    /// Upload this rank's uniform `intermediate_size / tp_size` shard (all callers except Inkling TP=4).
     #[allow(clippy::too_many_arguments)]
     pub fn upload(
         ctx: &Context,
@@ -2820,16 +2886,41 @@ impl QscMoeExperts {
         tp_size: usize,
         dontneed: bool,
     ) -> Result<Self> {
-        ensure!(tp_size == 1 || tp_size == 2, "unsupported tp_size {tp_size}");
+        ensure!(matches!(tp_size, 1 | 2 | 4), "unsupported tp_size {tp_size}");
         ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
         ensure!(full_inter % tp_size == 0, "inter {full_inter} not divisible by tp_size {tp_size}");
+        let local_inter = full_inter / tp_size;
+        let inter_off = tp_rank * local_inter;
+        Self::upload_with_split(
+            ctx, sc, w13_name, w13_scales, w2_name, w2_scales, n_experts, full_inter, hidden,
+            inter_off, local_inter, dontneed,
+        )
+    }
+
+    /// Upload an explicit `[inter_off, inter_off + local_inter)` intermediate shard (supports Inkling's
+    /// uneven 64-block TP=4 split such as `[320, 320, 256, 256]` of `1152`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_with_split(
+        ctx: &Context,
+        sc: &Sidecar,
+        w13_name: &str,
+        w13_scales: Option<&[f32]>,
+        w2_name: &str,
+        w2_scales: Option<&[f32]>,
+        n_experts: usize,
+        full_inter: usize,
+        hidden: usize,
+        inter_off: usize,
+        local_inter: usize,
+        dontneed: bool,
+    ) -> Result<Self> {
+        ensure!(local_inter > 0 && inter_off + local_inter <= full_inter,
+            "invalid MoE inter split [{inter_off}, {}) of {full_inter}", inter_off + local_inter);
 
         let e13 = sc.tensor(w13_name).with_context(|| format!("missing .qsc tensor {w13_name}"))?;
         let e2 = sc.tensor(w2_name).with_context(|| format!("missing .qsc tensor {w2_name}"))?;
-        let local_inter = full_inter / tp_size;
-        let inter_off = tp_rank * local_inter;
 
-        let (w13_canon, w13_c, w13_p, w2_canon, w2_c, w2_p) = if tp_size == 1 {
+        let (w13_canon, w13_c, w13_p, w2_canon, w2_c, w2_p) = if inter_off == 0 && local_inter == full_inter {
             (
                 e13.canonical,
                 sc.codes(e13).to_vec(),
@@ -2933,7 +3024,7 @@ impl QscMoeExperts {
         tp_size: usize,
         dontneed: bool,
     ) -> Result<Self> {
-        ensure!(tp_size == 1 || tp_size == 2, "unsupported tp_size {tp_size}");
+        ensure!(matches!(tp_size, 1 | 2 | 4), "unsupported tp_size {tp_size}");
         ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
         ensure!(full_inter % tp_size == 0, "inter {full_inter} not divisible by tp_size {tp_size}");
 
@@ -3257,8 +3348,15 @@ impl QscMoeExperts {
         {
             if let Some(k13_m1) = m1_k13 {
                 let g13 = [top_k as u32, (self.inter as u32) / 16, 1];
+                let use_q8_512 = self.w13_canonical == Canonical::Q8
+                    && std::env::var("LUNATIC_MOE_512").ok().as_deref() == Some("1");
+                let (k13_name, b13) = if use_q8_512 {
+                    ("qsc_moe_w13_q8_m1_512", 512u32)
+                } else {
+                    (k13_m1, 256u32)
+                };
                 unsafe {
-                    kernels.launch(k13_m1, &pdl_cfg(g13, [256, 1, 1], stream, true), &mut ma)?;
+                    kernels.launch(k13_name, &pdl_cfg(g13, [b13, 1, 1], stream, true), &mut ma)?;
                 }
             } else {
                 let g13 = [total_pairs as u32, (self.inter as u32).div_ceil(32), 1];
@@ -3267,13 +3365,17 @@ impl QscMoeExperts {
                 }
             }
             if let Some(k2_m1) = m1_k2 {
+                let use_q8_64r = self.w2_canonical == Canonical::Q8
+                    && matches!(self.inter, 128 | 256)
+                    && (act_kind & 0x100) != 0
+                    && std::env::var("LUNATIC_MOE_ILP").ok().as_deref() != Some("0");
                 let use_4l = self.w2_canonical == Canonical::Q4K
                     && self.inter > 0
                     && (self.inter & 255) == 0
                     && (act_kind & 0x100) != 0
                     && std::env::var("LUNATIC_MOE_ILP").ok().as_deref() != Some("0");
                 let nb32_w2 = self.inter / 32;
-                let w2_rows_per_cta: u32 = if use_4l {
+                let w2_rows_per_cta: u32 = if use_4l || use_q8_64r {
                     64
                 } else if is_m1_w2_8l {
                     32
@@ -3285,10 +3387,10 @@ impl QscMoeExperts {
                     8
                 };
                 let g2 = [top_k as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
-                let k2_name = if use_4l && self.w2_canonical == Canonical::Q4K {
+                let k2_name = if use_q8_64r {
+                    "qsc_moe_w2_q8_m1_64r"
+                } else if use_4l {
                     "qsc_moe_w2_q4k_m1_4l"
-                } else if use_4l && self.w2_canonical == Canonical::Q5K {
-                    "qsc_moe_w2_q5k_m1_4l"
                 } else {
                     k2_m1
                 };
@@ -3352,7 +3454,8 @@ impl QscMoeExperts {
                     || ((self.inter & 63) == 0 && self.w2_canonical == Canonical::Nvfp4));
             let nb32_w2 = self.inter / 32;
             let use_pdl = tokens <= 4;
-            let w2_rows_per_cta: u32 = if use_w2_4l {
+            let use_q8_4l_lpt = use_w2_8l_lpt && self.w2_canonical == Canonical::Q8 && self.inter == 128;
+            let w2_rows_per_cta: u32 = if use_w2_4l || use_q8_4l_lpt {
                 64
             } else if use_w2_8l_lpt {
                 32
@@ -3432,6 +3535,7 @@ impl QscMoeExperts {
                 Canonical::Q6K if use_w2_8l_lpt => "qsc_moe_w2_q6k_o1_8l_lpt",
                 Canonical::Iq1S if use_w2_8l_lpt => "qsc_moe_w2_iq1s_o1_8l_lpt",
                 Canonical::Iq1M if use_w2_8l_lpt => "qsc_moe_w2_iq1m_o1_8l_lpt",
+                Canonical::Q8 if use_q8_4l_lpt => "qsc_moe_w2_q8_o1_4l_lpt",
                 Canonical::Q8 if use_w2_8l_lpt => "qsc_moe_w2_q8_o1_8l_lpt",
                 Canonical::Nvfp4 if use_w2_8l_lpt => "qsc_moe_w2_nvfp4_o1_8l_lpt",
                 Canonical::Iq3S => "qsc_moe_w2_iq3s_dp4a",

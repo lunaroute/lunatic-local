@@ -1,6 +1,8 @@
-# Recipe: `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`Mistral 5 Nano`) on Apple Silicon (`>= 96 GiB` UMA)
+# Recipe: `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`Mistral 5 Nano`) on Apple Silicon (`16–512 GiB` UMA)
 
-Run **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, `95.2B` total / `6.7B` active)** directly from Mistral's native consolidated checkpoint (`consolidated-00001..00004.safetensors` + `params.json` + `tekken.json`, zero conversion step) on **Apple Silicon (`>= 96 GiB` unified memory, Metal 4 / Metal 3)** using MXFP4 routed experts, MXFP8 dense projections, `fp8_ds_mla` sparse KV cache, built-in depth-3 MTP speculative decoding, and Metal 4 `RecordedCmd` graph replay.
+Run **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, `95.2B` total / `6.7B` active)** on **Apple Silicon (Metal 4 / Metal 3)** in two modes:
+- **GGUF + Shortcut-MoE NVMe Expert Streaming (`16–36 GiB` UMA, e.g. `16 GiB` Apple M4 Mac Mini)** or **Full-Resident GGUF `.qsc` + optional `mtp-*.gguf` (`>= 48 GiB` UMA)** across all 24 canonical `.qsc` formats (including `MXFP4`, `DMix-IQ2_XXS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`). On `16 GiB` M4 (`DMix-IQ2_XXS`, `24.9 GiB` GGUF), the `2.78 GiB` trunk pins in GPU memory alongside a `~6.8 GiB` wired `ExpertSlotPool` (`~4,458–4,508` expert slots) while `token_embd.weight` stays demand-paged on host and Shortcut-MoE overlaps `[Ready Hit Experts + GDP/DSA Mixer + Shared Expert]` with async `F_NOCACHE` NVMe expert DMA (`13.5 tok/s` warm `perf_nemochonk` TG64 @ `90.7%` hit rate, `0` OS swapouts).
+- **Native Consolidated Safetensors (`>= 96 GiB` UMA)** directly from Mistral's checkpoint (`consolidated-00001..00004.safetensors` + `params.json` + `tekken.json`, zero conversion step) using MXFP4 routed experts, MXFP8 dense projections, `fp8_ds_mla` sparse KV cache, built-in depth-3 MTP speculative decoding, and Metal 4 `RecordedCmd` graph replay.
 
 ---
 
@@ -16,7 +18,29 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools MACOSX_DEPLOYMENT_TARGET=15.0 
 
 ---
 
-## 2. Download Checkpoint (`~58.9 GiB`)
+## 2. Choose Your Checkpoint (`GGUF` for `16–96+ GiB` Macs or Native Consolidated for `>= 96 GiB` Macs)
+
+### Option A: GGUF (`16–36 GiB` NVMe Expert Streaming & `48–128+ GiB` Full-Resident `.qsc`)
+
+`lunatic-local` runs standard `nemochonk` GGUF quantizations across all 24 `.qsc` formats (including `MXFP4`, `DMix-IQ2_XXS`, `DMix-Q2_K`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `Q4_K_XL`, `Q8_K_XL`):
+- **16–36 GiB Macs (automatic Shortcut-MoE NVMe streaming):** `lunatic-local` automatically builds a compact trunk-only `<model>.moe.qsc` (`~2.8–4.3 GiB`), keeps `token_embd.weight` (`262,144 × 3,072`) demand-paged on host (`0 GiB` wired GPU VRAM), wires the rest of the Metal working set as a GPU `ExpertSlotPool` seeded from `<model>.moe.prof`, and overlaps `[Ready Hit Experts + GDP/DSA Mixer + Shared Expert]` with async `F_NOCACHE` NVMe expert reads (`0` OS swapouts).
+- **48–128+ GiB Macs (automatic full-resident `.qsc` + optional `mtp-*.gguf`):** When the full GGUF fits the Metal working set (`30.7G-DMix-Q2_K` on 48 GiB Macs, `41.4G-DMix-Q3_K_S` / `UD-IQ3_XXS` on 64 GiB Macs, `MXFP4.gguf` / `UD-Q4_K_XL` on 96+ GiB Macs), `lunatic-local` zero-copy imports all experts from `<model>.qsc`, enables full Metal 4 `RecordedCmd` replay, and auto-discovers inline or sibling `mtp-*.gguf` depth-3 speculative decoding.
+
+```bash
+# Check memory & NVMe streaming fit on your Mac
+./target/release/lunatic-local info /path/to/NemoChonk-Nano-95B-A7B-Preview-30.7G-DMix-Q2_K.gguf --ctx 8192 --slots 1
+
+# Serve over HTTP (/v1/chat/completions, /v1/responses, /v1/messages, /v1/decisions, /v1/systemone)
+./target/release/lunatic-local serve /path/to/NemoChonk-Nano-95B-A7B-Preview-30.7G-DMix-Q2_K.gguf \
+  --host 127.0.0.1 --port 8080 --ctx 8192
+
+# Standalone Metal 4 benchmark
+./target/release/perf_nemochonk \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-30.7G-DMix-Q2_K.gguf \
+  --ctx 8192 --chunk 512 --n-gen 128 --runs 2 --warmup 1
+```
+
+### Option B: Native Consolidated Checkpoint (`~58.9 GiB`, `>= 96 GiB` UMA)
 
 Ensure the checkpoint directory contains Mistral's 7 consolidated files:
 
@@ -110,7 +134,20 @@ Directly measured on **Apple M4 Max (128 GiB UMA, macOS 27.2)** with `chunk=512`
   --niah 65536
 ```
 
+---
+
+## 5. Direct Silicon Benchmarks on `16 GiB` Apple M4 Mac Mini (Shortcut-MoE NVMe Streaming)
+
+Directly measured on **Apple M4 Mac Mini (`16.0 GiB` UMA, `11.84 GiB` Metal 4 working set, internal Apple NVMe SSD, macOS 26.6.2)** at `--ctx 8192 --chunk 512` (`kv=fp8_ds_mla`, `total_alloc = 10.10 GiB`, **`0` OS swapouts** across startup + 5-endpoint live HTTP serving):
+
+| Checkpoint (`Me-Daniel/NemoChonk-Nano-95B-A7B-Preview-GGUF`) | Quality (`KL` / `GSM8K`) | Disk (`.gguf` + `.moe.qsc`) | Pinned Trunk + Wired Pool | Warm Load | `PP128` / `PP512` | Warm `TG64` / `TG128` (`perf_nemochonk`) | Live HTTP SSE (`serve`) | Swapouts |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| **`26.8G-DMix-IQ2_XXS.gguf`** | `0.127` / `95.0%` | `24.92` + `2.78 GiB` | `2.78` + `6.78 GiB` (`4,444` / `14,336` slots = `31.0%`) | **`4.07 s`** | `46.6` / **`105.5 tok/s`** | **`13.5`** (`90.7%` hit) / **`11.4 tok/s`** (`84.4%` hit) | `8.0–9.8+ tok/s` | **`0`** |
+| **`30.7G-DMix-Q2_K.gguf`** *(48 GB Mac tier)* | **`0.0924`** / **`96.5%`** | `28.21` + `3.35 GiB` | `3.35` + `6.21 GiB` (`3,617` / `14,336` slots = `25.2%`) | **`3.67 s`** | `35.5` / **`88.0 tok/s`** | **`11.7`** / **`10.5 tok/s`** (`81.4%` hit) | `6.2–8.5 tok/s` | **`0`** |
+
 ### Hardware Notes & Diagnostics
-- Requires `>= 96 GiB` unified memory (not runnable on 64 GiB or smaller Macs).
+- **16–36 GiB Macs:** Use GGUF (`26.8G-DMix-IQ2_XXS` or `30.7G-DMix-Q2_K`); `--moe-stream auto` enables Shortcut-MoE NVMe expert streaming automatically with `0` swapouts.
+- **48–64 GiB Macs:** `30.7G-DMix-Q2_K` (`28.2 GiB`) fits 48 GiB Macs 100%-resident; `41.4G-DMix-Q3_K_S` / `UD-IQ3_XXS` (`~38.5 GiB`) fits 64 GiB Macs 100%-resident.
+- **96+ GiB Macs:** Run either full-fidelity `MXFP4.gguf` / `UD-Q4_K_XL` (+ optional `mtp-*.gguf`) or Mistral's native consolidated safetensors directory (`>= 96 GiB` required for consolidated safetensors).
 - On M5 Max (`Apple10` / NAX), Metal 4 MPP paths in `OP 10`/`OP 12` use `SUB_M=16, SUB_N=16` and `(N, M)` cooperative tensor output coordinates; M5 hardware itself has not yet been benchmarked.
 - Diagnostic env vars: `LUNATIC_NEMOCHONK_NO_RECORD=1` (disable `RecordedCmd` graph replay), `LUNATIC_NEMOCHONK_MPP=0|1` (force `simdgroup_float8x8` vs Metal 4 MPP), `LUNATIC_NEMOCHONK_PROFILE=1` (per-stage GPU timing breakdown).

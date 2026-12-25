@@ -94,6 +94,11 @@ const PRE_PIXTRAL: &[&str] = &[
     "\\p{N}",
 ];
 
+/// Tekken v15 (`tekken-num3`, Mistral 5 Nano / NemoChonk) pre-tokenizer splitting digits into right-aligned groups of 3.
+const PRE_TEKKEN_NUM3: &[&str] = &[
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+];
+
 pub struct Tokenizer {
     /// byte-encoded token text -> id
     id_of: HashMap<String, u32>,
@@ -190,38 +195,45 @@ impl Tokenizer {
         let m = &g.meta;
         let tokens = m.get_str_array("tokenizer.ggml.tokens")
             .ok_or_else(|| anyhow::anyhow!("missing tokenizer.ggml.tokens"))?;
-        let mut id_of = HashMap::with_capacity(tokens.len());
-        for (id, t) in tokens.iter().enumerate() {
-            id_of.insert(t.clone(), id as u32);
-        }
-        let mut rank_of = HashMap::new();
-        if let Some(merges) = m.get_str_array("tokenizer.ggml.merges") {
-            for (i, entry) in merges.iter().enumerate() {
-                if let Some(sep) = entry.as_bytes()[1..].iter().position(|&c| c == b' ') {
-                    let sep = sep + 1;
-                    let (l, r) = (&entry[..sep], &entry[sep + 1..]);
-                    rank_of.insert((l.to_string(), r.to_string()), i as u32);
-                }
-            }
-        }
-        let types = m.get_i32_array("tokenizer.ggml.token_type");
-        let mut specials = Vec::new();
-        let mut special_id_of = HashMap::new();
-        for (id, t) in tokens.iter().enumerate() {
-            let ty = types.as_ref().and_then(|v| v.get(id)).copied().unwrap_or(1);
-            // ggml token types: 1=normal, 2=unknown, 3=control, 4=user-defined
-            if ty >= 3 && t.len() > 2 {
-                specials.push((t.clone(), id as u32));
-                special_id_of.insert(t.clone(), id as u32);
-            }
-        }
-        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         let arch = m.get_str("general.architecture").unwrap_or("");
         let pre_name = match m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35") {
             // AtomicChat labels the identical Meta Glimmer vocabulary/merges llama4.
             "llama4" if arch == "muse-glimmer" => "inkling2",
             name => name,
         };
+        let is_tekken = matches!(pre_name, "pixtral" | "tekken" | "tekken-num3") || arch == "nemochonk";
+        let types = m.get_i32_array("tokenizer.ggml.token_type");
+        let mut id_of = HashMap::with_capacity(tokens.len());
+        for (id, t) in tokens.iter().enumerate() {
+            let ty = types.as_ref().and_then(|v| v.get(id)).copied().unwrap_or(1);
+            if !(is_tekken && ty >= 3) {
+                id_of.insert(t.clone(), id as u32);
+            }
+        }
+        let mut rank_of = HashMap::new();
+        if !is_tekken {
+            if let Some(merges) = m.get_str_array("tokenizer.ggml.merges") {
+                for (i, entry) in merges.iter().enumerate() {
+                    if let Some(sep) = entry.as_bytes()[1..].iter().position(|&c| c == b' ') {
+                        let sep = sep + 1;
+                        let (l, r) = (&entry[..sep], &entry[sep + 1..]);
+                        rank_of.entry((l.to_string(), r.to_string())).or_insert(i as u32);
+                    }
+                }
+            }
+        }
+        let mut specials = Vec::new();
+        let mut special_id_of = HashMap::new();
+        for (id, t) in tokens.iter().enumerate() {
+            let ty = types.as_ref().and_then(|v| v.get(id)).copied().unwrap_or(1);
+            // ggml token types: 1=normal, 2=unknown, 3=control, 4=user-defined
+            let keep_special = if is_tekken { ty >= 3 && !t.is_empty() } else { ty >= 3 && t.len() > 2 };
+            if keep_special {
+                specials.push((t.clone(), id as u32));
+                special_id_of.insert(t.clone(), id as u32);
+            }
+        }
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         let is_qwen4 = pre_name == "qwen4" || arch == "qwen4exp";
         let is_qwen35 = arch == "qwen35" || arch == "qwen35moe";
         let (pre, ignore_merges) = match pre_name {
@@ -231,11 +243,13 @@ impl Tokenizer {
             "flint" => (PRE_FLINT, false),
             "hunyuan-dense" => (PRE_HUNYUAN, false),
             "pixtral" | "tekken" => (PRE_PIXTRAL, true),
+            "tekken-num3" => (PRE_TEKKEN_NUM3, true),
             // Missing/unrecognized `tokenizer.ggml.pre`: fall back to the architecture instead
-            // of silently selecting the Qwen3.5 pre-tokenizer for Inkling/Flint weights.
+            // of silently selecting the Qwen3.5 pre-tokenizer for Inkling/Flint/NemoChonk weights.
             _ => match arch {
                 "inkling2_loop" | "inkling2" | "muse-glimmer" => (PRE_GPT4O, true),
                 "flint" => (PRE_FLINT, false),
+                "nemochonk" => (PRE_TEKKEN_NUM3, true),
                 _ => (PRE_QWEN35, is_qwen4),
             },
         };
@@ -265,8 +279,21 @@ impl Tokenizer {
             .iter()
             .map(|p| fancy_regex::Regex::new(p))
             .collect::<std::result::Result<_, _>>()?;
-        let (raw_id_of, byte_ids, has_all_byte_ids, pair_merge, tok_raw) =
+        let (mut raw_id_of, byte_ids, has_all_byte_ids, pair_merge, mut tok_raw) =
             Self::build_fast_tables(&tokens, &id_of, &rank_of);
+        if is_tekken {
+            for (id, t) in tokens.iter().enumerate() {
+                let ty = types.as_ref().and_then(|v| v.get(id)).copied().unwrap_or(1);
+                if ty >= 3 {
+                    if let Some(raw) = Self::decode_gpt2_piece(t) {
+                        if raw_id_of.get(raw.as_slice()) == Some(&(id as u32)) {
+                            raw_id_of.remove(raw.as_slice());
+                        }
+                    }
+                    tok_raw[id] = t.as_bytes().to_vec().into_boxed_slice();
+                }
+            }
+        }
         let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
         let protocol_markers = Self::resolve_protocol_markers(&special_id_of, &id_of);
         Ok(Self {
@@ -287,7 +314,7 @@ impl Tokenizer {
             extra_stops,
             is_qwen4,
             is_qwen35,
-            is_tekken: false,
+            is_tekken,
             is_gpt4o_pre: std::ptr::eq(pre, PRE_GPT4O),
             res,
             ignore_merges,
@@ -2150,5 +2177,19 @@ mod tests {
         // `PRE_GPT4O` splits `\p{N}{1,3}`, so `"94812"` resolves directly to `[256 ("948"), 257 ("12")]`
         // instead of 5 single-digit byte tokens under `PRE_QWEN35` (`\p{N}`).
         assert_eq!(tok.encode("94812").unwrap(), vec![256, 257]);
+    }
+
+    #[test]
+    fn tekken_gguf_uses_tiktoken_rank_by_id_without_gguf_merges_corruption() {
+        let gg_path = std::path::Path::new("../../models/NemoChonk-Nano-95B-A7B-Preview-26.8G-DMix-IQ2_XXS.gguf");
+        if gg_path.is_file() {
+            let g = gguf::Gguf::open(gg_path).unwrap();
+            let t_gguf = Tokenizer::from_gguf(&g).unwrap();
+            assert!(t_gguf.is_tekken());
+            assert!(t_gguf.rank_of.is_empty(), "Tekken GGUF must use Tiktoken rank-by-id, not GGUF merges");
+            let snippet = "pub struct CacheStats {\n    pub hits: u64,\n    pub misses: u64,\n    pub bytes_read: u64,\n}\n";
+            let ids = t_gguf.encode(snippet).unwrap();
+            assert_eq!(t_gguf.decode(&ids).unwrap(), snippet);
+        }
     }
 }

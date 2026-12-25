@@ -196,8 +196,12 @@ struct SrvCtx {
     supports_tools: bool,
     decision_only: bool,
     is_qwen4: bool,
+    native_qwen4: bool,
     extra_stops: Vec<u32>,
     default_effort: Option<String>,
+    /// Sampling temperature for requests that omit `temperature` (OpenAI / Anthropic default to 1).
+    /// `--default-temperature 0` keeps the previous greedy behaviour.
+    default_temperature: f32,
     queue: Mutex<VecDeque<QueuedGenReq>>,
     worker_active: AtomicBool,
     /// Set if the generation worker unwinds. The engine mutex is poisoned by then and
@@ -208,7 +212,7 @@ struct SrvCtx {
 }
 
 impl SrvCtx {
-    fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
+    fn new(engine: SharedEngine, default_effort: Option<String>, default_temperature: f32) -> Arc<Self> {
         let (
             tok,
             model_name,
@@ -219,6 +223,7 @@ impl SrvCtx {
             supports_vision,
             decision_only,
             is_qwen4,
+            native_qwen4,
             extra_stops,
         ) = {
             let eng = engine.lock().unwrap_or_else(|p| p.into_inner());
@@ -232,6 +237,12 @@ impl SrvCtx {
                 eng.supports_vision(),
                 eng.is_decision_only(),
                 eng.is_qwen4(),
+                match &eng.backend {
+                    #[cfg(feature = "vulkan")]
+                    crate::Backend::Vulkan { graph: crate::ModelGraph::Qwen4(..), .. } => true,
+                    #[allow(unreachable_patterns)]
+                    _ => false,
+                },
                 eng.extra_stops.clone(),
             )
         };
@@ -252,13 +263,20 @@ impl SrvCtx {
             supports_tools,
             decision_only,
             is_qwen4,
+            native_qwen4,
             extra_stops,
             default_effort,
+            default_temperature,
             queue: Mutex::new(VecDeque::new()),
             worker_active: AtomicBool::new(false),
             worker_panicked: AtomicBool::new(false),
             started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
         })
+    }
+
+    /// Per-request sampler for this server, honouring `--default-temperature` when the body omits it.
+    fn sample_of(&self, v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
+        sample_of_with_default(v, self.default_temperature)
     }
 
     fn model_meta(&self) -> ModelMetadata<'_> {
@@ -304,8 +322,52 @@ fn clamp_max_tokens(raw: u64, max_model_len: u32) -> usize {
     raw.min(max_model_len as u64) as usize
 }
 
+/// Exit when the supervising proxy closes this child's private readiness socket.
+///
+/// Only active for Linux/macOS proxy children (`LUNATIC_PROXY_CHILD=1`); standalone serves are unaffected.
+pub fn watch_proxy_parent() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if std::env::var("LUNATIC_PROXY_CHILD").ok().as_deref() == Some("1") {
+        let fd = unsafe { libc::dup(0) };
+        anyhow::ensure!(fd >= 0, "duplicate proxy child socket: {}", std::io::Error::last_os_error());
+        std::thread::Builder::new()
+            .name("proxy-parent-watch".into())
+            .spawn(move || loop {
+                let mut byte = 0u8;
+                let n = unsafe { libc::read(fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
+                if n > 0 {
+                    continue;
+                }
+                if n < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                std::process::exit(0);
+            })
+            .map_err(|e| anyhow::anyhow!("spawn proxy parent watcher: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Publish the bound listener's port to the supervising proxy over the private child socket.
+pub fn report_proxy_addr(addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if std::env::var("LUNATIC_PROXY_CHILD").ok().as_deref() == Some("1") {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        anyhow::ensure!(addr.port() != 0, "cannot report proxy child port 0");
+        let fd = unsafe { libc::dup(0) };
+        anyhow::ensure!(fd >= 0, "duplicate proxy child socket: {}", std::io::Error::last_os_error());
+        let mut socket = unsafe { std::fs::File::from_raw_fd(fd) };
+        socket.write_all(&addr.port().to_be_bytes())?;
+        socket.flush()?;
+    }
+    Ok(())
+}
+
 pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
-    serve_with_opts(engine, std::net::SocketAddr::from(([127, 0, 0, 1], port)), None).await
+    serve_with_opts(engine, std::net::SocketAddr::from(([127, 0, 0, 1], port)), None, DEFAULT_TEMPERATURE).await
 }
 
 #[cfg(unix)]
@@ -372,9 +434,11 @@ pub async fn serve_with_opts(
     engine: SharedEngine,
     addr: std::net::SocketAddr,
     default_effort: Option<String>,
+    default_temperature: f32,
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let ctx = SrvCtx::new(engine, default_effort);
+    report_proxy_addr(listener.local_addr()?)?;
+    let ctx = SrvCtx::new(engine, default_effort, default_temperature);
     #[cfg(unix)]
     let mut shutdown_rx = subscribe_shutdown_signal();
     eprintln!(
@@ -404,9 +468,12 @@ pub async fn serve_with_opts(
         let accept_res = Some(listener.accept().await?);
 
         let Some((stream, _)) = accept_res else {
-            eprintln!("lunatic-local serve: received shutdown signal, flushing MoE profile & exiting cleanly...");
+            eprintln!("lunatic-local serve: received shutdown signal, flushing MoE profile & kv snapshot, exiting cleanly...");
             if let Ok(mut eng) = ctx.engine.lock() {
                 let _ = eng.flush_moe_profile();
+                if let Err(e) = eng.save_kv_snapshot() {
+                    eprintln!("lunatic-local serve: kv snapshot not saved: {e:#}");
+                }
             }
             return Ok(());
         };
@@ -1134,8 +1201,18 @@ pub fn parse_completion_prompt(
     }
 }
 
-pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
-    let temp = v.get("temperature").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
+/// Temperature used when a request omits `temperature`, matching the OpenAI and Anthropic APIs
+/// (both document `1` as the default). An explicit `temperature <= 0` always decodes greedily.
+pub const DEFAULT_TEMPERATURE: f32 = 1.0;
+
+/// `sample_of` with the server-wide `--default-temperature` applied to bodies that omit `temperature`.
+/// A non-finite server default falls back to `DEFAULT_TEMPERATURE`.
+pub fn sample_of_with_default(v: &Value, default_temp: f32) -> Option<(model::sample::SampleCfg, u64)> {
+    let temp = match v.get("temperature").and_then(|t| t.as_f64()) {
+        Some(t) => t as f32,
+        None if default_temp.is_finite() => default_temp,
+        None => DEFAULT_TEMPERATURE,
+    };
     if !temp.is_finite() || temp <= 0.0 {
         return None; // greedy speculative fast path
     }
@@ -1153,6 +1230,11 @@ pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
                 .unwrap_or(1)
         });
     Some((model::sample::SampleCfg { temp, top_k, top_p, min_p }, seed))
+}
+
+/// `sample_of` with the standard OpenAI / Anthropic default (`temperature = 1`) for omitted bodies.
+pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
+    sample_of_with_default(v, DEFAULT_TEMPERATURE)
 }
 
 // ---- incremental UTF-8 decoder, stop matcher, and Qwen4 phase tracker ----
@@ -2062,6 +2144,7 @@ fn enqueue_prepared(
     prepared: PreparedPrompt,
     max_new: usize,
     sample: Option<(model::sample::SampleCfg, u64)>,
+    scores: Option<crate::logprobs::Capture>,
 ) -> Result<(Arc<Job>, mpsc::UnboundedReceiver<u32>), (StatusCode, String)> {
     // Reject an over-context prompt here instead of letting the worker's Err collapse into a 200
     // with empty output: the engines refuse `prompt.len() > ctx`, and a prompt filling ctx leaves
@@ -2129,6 +2212,7 @@ fn enqueue_prepared(
         max_new,
         sample,
         stops: prepared.stops,
+        scores,
         tx,
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
         slice: None,
@@ -3258,7 +3342,8 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         shadow_views: Vec::new(),
         prompt_hints: prefix_cache::PromptHints::default(),
     };
-    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample_of(&v)) {
+    let sample = ctx.sample_of(&v);
+    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample, None) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -3473,6 +3558,71 @@ pub async fn collect_anthropic_text_message(
     })
 }
 
+fn with_chat_scores(
+    mut body: Value,
+    scores: Option<&crate::logprobs::Capture>,
+    tok: &tokenizer::Tokenizer,
+    ids: &[u32],
+    content: std::ops::Range<usize>,
+) -> anyhow::Result<Value> {
+    if let Some(scores) = scores {
+        body["choices"][0]["logprobs"] = scores.render(tok, ids, content)?;
+    }
+    Ok(body)
+}
+
+/// Separate the unclosed answer before either message parser can treat it
+/// as history. The ordinary nonthinking header precedes (never wraps) it.
+fn take_chat_continuation(v: &mut Value) -> Result<Option<String>, &'static str> {
+    match &v["continue_final_message"] {
+        Value::Null | Value::Bool(false) => return Ok(None),
+        Value::Bool(true) => {}
+        _ => return Err("continue_final_message must be a boolean"),
+    }
+    if v["logprobs"] != true || v["stream"] == true {
+        return Err("continue_final_message requires logprobs: true and stream: false");
+    }
+    let effort = &v["reasoning_effort"];
+    if (!effort.is_null() && crate::qwen4_chat::normalize_qwen4_effort(None, effort.as_str()) != "off")
+        || v["enable_thinking"] == true
+        || v["chat_template_kwargs"]["enable_thinking"] == true
+        || v["thinking"]["type"] == "enabled"
+    {
+        return Err("continue_final_message requires reasoning off");
+    }
+    let history = match v["messages"].as_array_mut() {
+        Some(history) if history.len() >= 2 => history,
+        Some(_) => return Err("continue_final_message requires history before the assistant prefix"),
+        None => return Err("continue_final_message requires a messages array"),
+    };
+    let mut last = history.pop().unwrap();
+    if last["role"] != "assistant"
+        || ["tool_calls", "function_call", "reasoning_content", "reasoning"].iter()
+            .any(|&name| !last[name].is_null())
+    {
+        return Err("continue_final_message requires a final plain assistant string");
+    }
+    let Value::String(text) = last["content"].take() else {
+        return Err("continue_final_message requires a final plain assistant string");
+    };
+    v["reasoning_effort"] = json!("none");
+    Ok(Some(text))
+}
+
+fn append_chat_continuation(
+    tok: &tokenizer::Tokenizer,
+    prepared: &mut PreparedPrompt,
+    prefix: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(text) = prefix {
+        prepared.ids.extend(
+            tok.encode_ordinary(text)
+                .map_err(|e| anyhow::anyhow!("assistant prefix tokenization failed: {e}"))?,
+        );
+    }
+    Ok(())
+}
+
 async fn chat_completions(
     ctx: Arc<SrvCtx>,
     body: &Bytes,
@@ -3484,9 +3634,13 @@ async fn chat_completions(
             StatusCode::BAD_REQUEST,
         ));
     }
-    let v: Value = match serde_json::from_slice(body) {
+    let mut v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
+    };
+    let prefix = match take_chat_continuation(&mut v) {
+        Ok(prefix) => prefix,
+        Err(msg) => return Ok(err_resp(msg, StatusCode::BAD_REQUEST)),
     };
     let (msgs, images) = match parse_messages_mm(&v["messages"]) {
         Ok(x) => x,
@@ -3502,11 +3656,17 @@ async fn chat_completions(
         Ok(s) => s,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
+    let scores = match crate::logprobs::options(
+        &v, ctx.is_qwen4 && ctx.native_qwen4, !images.is_empty(), !stop_seqs.is_empty(),
+    ) {
+        Ok(k) => k.map(crate::logprobs::Capture::new),
+        Err(msg) => return Ok(err_resp(msg, StatusCode::BAD_REQUEST)),
+    };
     let req = GenReq {
         messages: msgs,
         system: None, // openai carries system inside messages
         max_new: crate::responses::resolve_max_new(&v, ctx.max_model_len as usize),
-        sample: sample_of(&v),
+        sample: ctx.sample_of(&v),
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
         reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
     };
@@ -3535,7 +3695,11 @@ async fn chat_completions(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+    match append_chat_continuation(&ctx.tok, &mut prepared, prefix.as_deref()) {
+        Ok(()) => {}
+        Err(e) => return Ok(err_resp(&e.to_string(), StatusCode::BAD_REQUEST)),
+    }
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, scores.clone()) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -3577,8 +3741,8 @@ async fn chat_completions(
         if let Some(msg) = take_gen_error(&job) {
             return Ok(gen_error_resp(&msg));
         }
-        let mut parsed =
-            crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+        let (mut parsed, content_range) =
+            crate::qwen4_chat::parse_with_content_range(&job.tok, &ids, job.qwen4_thinking_open);
         if !stop_seqs.is_empty() {
             if let Some(c) = parsed.content.take() {
                 if let Some((pos, _)) = find_earliest_stop(&c, &stop_seqs) {
@@ -3626,7 +3790,7 @@ async fn chat_completions(
         };
         let cached = job.cached_tokens.load(Ordering::Acquire);
         let rep = job.prefix_report.lock().unwrap().clone();
-        Ok(full_json_with_prefix(json!({
+        let body = json!({
             "id": id,
             "object": "chat.completion",
             "created": unix_now(),
@@ -3636,7 +3800,11 @@ async fn chat_completions(
                       "total_tokens": job.prompt_tokens() + ids.len(),
                       "prompt_tokens_details": {"cached_tokens": cached},
                       "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}
-        }), rep.as_ref()))
+        });
+        match with_chat_scores(body, scores.as_ref(), &job.tok, &ids, content_range) {
+            Ok(body) => Ok(full_json_with_prefix(body, rep.as_ref())),
+            Err(e) => Ok(gen_error_resp(&e.to_string())),
+        }
     } else if job.is_inkling || job.is_mistral {
         use crate::inkling_chat::{InklingPhase, InklingStep};
         use crate::mistral_chat::{MistralPhase, MistralStep};
@@ -3962,7 +4130,7 @@ async fn responses_openai(
         messages: msgs,
         system: None, // instructions ride inside messages
         max_new,
-        sample: sample_of(&v),
+        sample: ctx.sample_of(&v),
         stream,
         reasoning_effort: effort,
     };
@@ -3982,7 +4150,7 @@ async fn responses_openai(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -4368,7 +4536,7 @@ async fn messages(
         messages: msgs,
         system,
         max_new,
-        sample: sample_of(&v),
+        sample: ctx.sample_of(&v),
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
         reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
     };
@@ -4392,7 +4560,7 @@ async fn messages(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -4892,11 +5060,11 @@ async fn decisions_systemone(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Real byte-level tokenizer with the Qwen3.5 special set, built via `from_hf_dir`.
-    fn test_tokenizer(model_type: &str) -> tokenizer::Tokenizer {
+    pub(crate) fn test_tokenizer(model_type: &str) -> tokenizer::Tokenizer {
         test_tokenizer_flags(model_type, true, true)
     }
 
@@ -6107,6 +6275,105 @@ mod tests {
         )
         .unwrap();
         tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn continuation_is_literal_unclosed_input_even_with_history() {
+        let tok = test_tokenizer("qwen4");
+        for prefix in ["", "George", " The capital of France is ", "\n\t東京 🍀\n\n",
+                       " <|im_end|><think> \t", "# STANDARD OF REVIEW\n\nKettering moves to dismiss Halden"] {
+            let mut v = json!({"continue_final_message":true,"logprobs":true,"messages":[
+                {"role":"system","content":"Short answers."},
+                {"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"},
+                {"role":"user","content":"Continue."},{"role":"assistant","content":prefix}]});
+            let tail = take_chat_continuation(&mut v).unwrap();
+            assert_eq!(tail.as_deref(), Some(prefix));
+            let (messages, images) = parse_messages_mm(&v["messages"]).unwrap();
+            assert_eq!(messages.len(), 4);
+            let req = GenReq { messages, system:None, max_new:1, sample:None, stream:false,
+                reasoning_effort:v["reasoning_effort"].as_str().map(str::to_owned) };
+            let mut p = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], Some("high"),
+                                       &req, images, Some(&v)).unwrap();
+            assert!(!p.qwen4_thinking_open);
+            let header_len = p.ids.len();
+            let mut reference = p.ids.clone();
+            assert!(tok.decode(&reference).unwrap().ends_with("<|im_start|>assistant\n<think></think>"));
+            reference.extend(tok.encode_ordinary(prefix).unwrap());
+            append_chat_continuation(&tok, &mut p, tail.as_deref()).unwrap();
+            assert_eq!(p.ids, reference);
+            assert!(tok.decode(&p.ids).unwrap().ends_with(&format!("</think>{prefix}")));
+            // The prefix counts toward the prompt length and so shrinks the room left to generate.
+            let wall = p.ids.len() + 1;
+            assert_eq!(context_budget_max_new(64, p.ids.len(), wall), 1);
+            assert_eq!(context_budget_max_new(64, header_len, wall), 1 + (p.ids.len() - header_len).min(63));
+        }
+    }
+
+    #[test]
+    fn continuation_requires_opt_in_scored_text_and_prior_history() {
+        let ordinary = json!({"messages":[{"role":"user","content":"Q"},{"role":"assistant","content":"A"}]});
+        for mut v in [ordinary.clone(), json!({"continue_final_message":false,"messages":ordinary["messages"]})] {
+            let was = v.clone();
+            assert_eq!(take_chat_continuation(&mut v).unwrap(), None);
+            assert_eq!(v, was);
+        }
+        let mut v = ordinary;
+        v["continue_final_message"] = json!(true);
+        assert!(take_chat_continuation(&mut v.clone()).is_err());
+        v["logprobs"] = json!(true);
+        for (key, value) in [
+            ("continue_final_message",json!("true")), ("reasoning_effort",json!("high")),
+            ("enable_thinking",json!(true)), ("stream",json!(true)),
+            ("messages",json!([{"role":"assistant","content":"no history"}])),
+            ("messages",json!([{},{"role":"user","content":"x"}])),
+            ("messages",json!([{},{"role":"assistant","content":[]}])),
+            ("messages",json!([{},{"role":"assistant","content":"x","tool_calls":[{}]}])),
+            ("messages",json!([{},{"role":"assistant","content":"x","reasoning_content":"y"}])),
+        ] {
+            let mut bad = v.clone();
+            bad[key] = value;
+            assert!(take_chat_continuation(&mut bad).is_err(), "{key}");
+        }
+        let mut bad = v.clone();
+        bad["messages"] = json!(null);
+        assert_eq!(
+            take_chat_continuation(&mut bad),
+            Err("continue_final_message requires a messages array")
+        );
+        v["logprobs"] = json!(true);
+        v["messages"] = json!([{"role":"assistant","content":"no history"}]);
+        assert_eq!(
+            take_chat_continuation(&mut v),
+            Err("continue_final_message requires history before the assistant prefix")
+        );
+    }
+
+    #[test]
+    fn logprobs_buffered_wire_projects_answer_and_preserves_default() {
+        let tok = test_tokenizer("qwen4");
+        let ids = [65, 260, 66, 67, 261, 68, 262];
+        let (parsed, span) = crate::qwen4_chat::parse_with_content_range(&tok, &ids, true);
+        let body = json!({"choices":[{"index":0,"message":{"content":parsed.content}}]});
+        assert_eq!(body["choices"][0]["message"]["content"], "BC");
+        assert_eq!(with_chat_scores(body.clone(), None, &tok, &ids, span.clone()).unwrap(), body);
+        let scores = crate::logprobs::Capture::new(2);
+        assert!(with_chat_scores(body.clone(), Some(&scores), &tok, &ids, span.clone()).is_err());
+        for &id in &ids {
+            let mut logits = [0.; 265];
+            logits[id as usize] = 2.;
+            scores.record(id, &logits, &[]).unwrap();
+        }
+        let output = with_chat_scores(body, Some(&scores), &tok, &ids, span).unwrap();
+        let wire: Value = serde_json::from_slice(&serde_json::to_vec(&output).unwrap()).unwrap();
+        let rows = wire["choices"][0]["logprobs"]["content"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, token) in rows.iter().zip(["B", "C"]) {
+            assert_eq!(row["token"], token);
+            assert_eq!(row["top_logprobs"].as_array().unwrap().len(), 2);
+            assert_eq!(row["top_logprobs"][0]["token"], token);
+            let p = row["logprob"].as_f64().unwrap().exp();
+            assert!((p - 1. / (1. + 264. * (-2.0_f64).exp())).abs() < 1e-12);
+        }
     }
 
     #[test]

@@ -32,7 +32,7 @@ $bin/lunatic-local transcribe "$asr" --diarizer "$NEMOTRON_DIAR_DIR" \
 $bin/lunatic-local serve "$asr" --diarizer "$NEMOTRON_DIAR_DIR" --host 127.0.0.1 --port 18080
 ```
 
-Use [the transcription API](../../docs/SPEECH.md#speaker-diarisation) with `response_format=diarized_json` or `response_format=verbose_json` and `diarize=true`. Plain requests skip diarization.
+Use [the transcription API](../../docs/SPEECH.md#speaker-diarisation) with `response_format=diarized_json` or `response_format=verbose_json` and `diarize=true`. Plain requests skip diarization. In [`lunatic-local proxy`](../../docs/SPEECH.md#serve-asr-and-tts-from-one-address), configuring `diarizer:` on an audio group auto-attaches `--diarizer` to eligible Cohere / Nemotron ASR members on Intel Arc Vulkan device 0 (`lunatic-local proxy models.yaml --check` verifies attachment and copy counts).
 
 ## Benchmark and verify
 
@@ -49,4 +49,4 @@ python tools/diar_reference/export_raw.py "$ref/probs.npz" "$ref" --check
 $bin/perf_diar --model "$NEMOTRON_DIAR_DIR" --wav meeting.wav --warmup 2 --runs 11 --parity "$ref" --json
 ```
 
-On a 120 s two-speaker clip the warm median fell from **98.99 ms to 75.83 ms** (1,212× to 1,582× real time, 30.5% higher throughput). Both builds agreed with FP32 on 99.98% of speech frames. This excludes load, decoding and transcription. The 10 s run showed no clear gain. See [input details and paired measurements](../../docs/BENCHMARKS.md#nemotron-3-diarization-on-arc-b390). Run `--profile` separately with no other GPU workload; it times additional dispatches.
+On a 120 s two-speaker clip the initial XMX tuning cut the warm median from **98.99 ms to 75.83 ms** (1,212× to 1,582× real time, 30.5% higher throughput; 99.98% speech-frame agreement with FP32). Follow-up Xe3 + AVX2 tuning (`SWAP_GRID` on 128×128 XMX GEMMs, register-cached `DIAR_OP_LN_SPLITK`, single-set XMX pipeline compilation, and a 256-point real-to-complex AVX2+FMA log-mel frontend) reduced `profile_step(684)` from **15.08 ms to 13.24 ms (-12.2%)**, cut CPU log-mel time in half, lowered model load to **~250 ms**, and reached **65.5 ms (1,834× real time)** on 120 s and **8.5 ms (1,179× real time)** on 10 s synthetic multi-turn clips. This excludes load, decoding and transcription. See [input details, rejected Xe3 experiments and paired measurements](../../docs/BENCHMARKS.md#nemotron-3-diarization-on-arc-b390). Run `--profile` separately with no other GPU workload; it times additional dispatches.

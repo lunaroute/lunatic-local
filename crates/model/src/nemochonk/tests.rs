@@ -1355,3 +1355,175 @@ fn op_moe_grouped_deterministic_17_and_18_pairs() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn e2e_gguf_qsc_and_nvme_streaming_shortcut_moe_match_cpu_and_persist_profile() -> Result<()> {
+    use crate::nemochonk_config::{cpu_nemochonk_gguf_forward_logits, write_toy_nemochonk_gguf};
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("toy-nemochonk.gguf");
+    let _cfg = write_toy_nemochonk_gguf(&gguf_path)?;
+    let g = gguf::Gguf::open(&gguf_path)?;
+
+    let prompt_short: Vec<u32> = vec![1, 3, 9, 4]; // M = 4 (GEMV prefill)
+    let prompt_wide: Vec<u32> = vec![1, 3, 7, 8, 9, 10, 11, 12, 13, 14, 4]; // M = 11 (CoopMat/simdgroup_matrix prefill!)
+    let cpu_short = cpu_nemochonk_gguf_forward_logits(&g, &prompt_short)?;
+    let cpu_wide = cpu_nemochonk_gguf_forward_logits(&g, &prompt_wide)?;
+
+    // 1. 100%-resident `.qsc` mode (`RecordedCmd` active)
+    let sc_v1_path = gguf_path.with_extension("qsc");
+    sidecar::build(&g, &sc_v1_path, 16_384)?;
+    let sc_v1 = sidecar::Sidecar::open(&sc_v1_path)?;
+    let Some(gpu0) = maybe_gpu() else {
+        return Ok(());
+    };
+    let opts = NemoChonkMetalOpts::default();
+    let mut res_eng = NemoChonkMetal::open_gguf_with_sidecar(
+        gpu0,
+        &g,
+        &sc_v1,
+        None,
+        256,
+        64,
+        opts,
+    )?;
+    assert!(res_eng.moe_stream_stats().is_none());
+
+    let gpu_m1 = res_eng.eval_logits(&[1])?;
+    let cpu_m1 = cpu_nemochonk_gguf_forward_logits(&g, &[1])?;
+    let scale_m1 = cpu_m1.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+    let rel_m1 = gpu_m1.iter().zip(cpu_m1.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) / scale_m1;
+    assert!(rel_m1 < 2e-3, "GGUF resident M=1 rel_err={rel_m1}");
+
+    res_eng.clear_prefix_cache();
+    let gpu_short = res_eng.eval_logits(&prompt_short)?;
+    let scale_short = cpu_short.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+    let rel_short = gpu_short
+        .iter()
+        .zip(cpu_short.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max)
+        / scale_short;
+    assert!(
+        rel_short < 2e-3,
+        "GGUF resident M=4 logits vs CPU rel_err={rel_short}"
+    );
+
+    res_eng.clear_prefix_cache();
+    let gpu_wide = res_eng.eval_logits(&prompt_wide)?;
+    let scale_wide = cpu_wide.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+    let rel_wide = gpu_wide
+        .iter()
+        .zip(cpu_wide.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max)
+        / scale_wide;
+    assert!(rel_wide < 2e-3, "GGUF resident M=11 prefill rel_err={rel_wide}");
+    let prompt_80: Vec<u32> = (0..80).map(|i| 7 + ((i * 5 + 3) % 50) as u32).collect();
+    let cpu_80 = cpu_nemochonk_gguf_forward_logits(&g, &prompt_80)?;
+    res_eng.clear_prefix_cache();
+    let gpu_80 = res_eng.eval_logits(&prompt_80)?;
+    let scale_80 = cpu_80.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+    let rel_80 = gpu_80
+        .iter()
+        .zip(cpu_80.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max)
+        / scale_80;
+    assert!(rel_80 < 2e-3, "GGUF resident M=80 prefill rel_err={rel_80}");
+
+    let mut res_gen = Vec::new();
+    res_eng.clear_prefix_cache();
+    res_eng.generate_stream(&prompt_wide, 12, None, &mut |t| {
+        res_gen.push(t);
+        true
+    })?;
+    assert_eq!(res_gen.len(), 12);
+
+    // BurstEdit (`M = 2..4` verify) on resident `.qsc` must match plain `M = 1` 100% token-exact!
+    let mut pred_seed = vec![res_gen[0]];
+    pred_seed.extend_from_slice(&res_gen[..8]);
+    let mut res_burst = Vec::new();
+    res_eng.clear_prefix_cache();
+    let bst = res_eng.chat_stream_with_prediction(&prompt_wide, 12, None, Some(&pred_seed), &mut |t| {
+        res_burst.push(t);
+        true
+    })?;
+    assert_eq!(res_burst, res_gen, "resident BurstEdit must match M=1");
+    assert!(bst.accepted > 0, "expected BurstEdit speculative acceptances");
+
+    // 2. Overlapped Shortcut-MoE NVMe Streaming: test BOTH bundled `.moe.qsc` AND `direct_gguf = true`!
+    // Force `LUNATIC_MOE_CACHE_SLOTS=3` (equal to `top_k = 3`, smaller than `8` experts/layer!)
+    // so every layer triggers `SplitHitMiss` evictions and micro-staged prefill chunks!
+    unsafe { std::env::set_var("LUNATIC_MOE_CACHE_SLOTS", "3") };
+    for direct_gguf in [false, true] {
+        let moe_sc_path = tmp.path().join(if direct_gguf {
+            "toy-direct.moe.qsc"
+        } else {
+            "toy-bundled.moe.qsc"
+        });
+        sidecar::build_moe_streaming(
+            &g,
+            &moe_sc_path,
+            16_384,
+            sidecar::MoeBundleOpts {
+                pin_params: Some(false),
+                disk_orders: None,
+                direct_gguf,
+            },
+        )?;
+        let sc_moe = sidecar::Sidecar::open(&moe_sc_path)?;
+        let mut st_eng = NemoChonkMetal::open_gguf_with_sidecar(
+            Gpu::new()?,
+            &g,
+            &sc_moe,
+            None,
+            256,
+            64,
+            opts,
+        )?;
+        assert!(st_eng.moe_stream_stats().is_some(), "streaming engine must activate ModelMoeStreamer");
+
+        let st_wide = st_eng.eval_logits(&prompt_wide)?;
+        let pf_diff = st_wide
+            .iter()
+            .zip(gpu_wide.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            pf_diff < 1e-5,
+            "streaming (direct_gguf={direct_gguf}) M=11 prefill vs resident max_diff={pf_diff}"
+        );
+
+        let mut st_gen = Vec::new();
+        st_eng.clear_prefix_cache();
+        st_eng.generate_stream(&prompt_wide, 12, None, &mut |t| {
+            st_gen.push(t);
+            true
+        })?;
+        assert_eq!(
+            st_gen, res_gen,
+            "streaming (direct_gguf={direct_gguf}) M=1 decode must match resident token-for-token"
+        );
+
+        let mut st_burst = Vec::new();
+        st_eng.clear_prefix_cache();
+        let st_bst = st_eng.chat_stream_with_prediction(&prompt_wide, 12, None, Some(&pred_seed), &mut |t| {
+            st_burst.push(t);
+            true
+        })?;
+        assert_eq!(
+            st_burst, res_gen,
+            "streaming (direct_gguf={direct_gguf}) BurstEdit M=2..4 verify must match resident token-for-token"
+        );
+        assert!(st_bst.accepted > 0);
+        let stats = st_eng.moe_stream_stats().unwrap();
+        assert!(stats.misses > 0 && stats.bytes_read > 0, "expected real disk reads under tight 3-slot pool");
+        drop(st_eng);
+    }
+    unsafe { std::env::remove_var("LUNATIC_MOE_CACHE_SLOTS") };
+
+    let prof_path = Path::new(&format!("{}.moe.prof", gguf_path.display())).to_path_buf();
+    assert!(prof_path.is_file(), "expected persistent routing profile {}", prof_path.display());
+    Ok(())
+}

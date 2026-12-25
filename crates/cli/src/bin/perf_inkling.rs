@@ -621,7 +621,7 @@ OPTIONS:
   --iters <N>                     Tokens to decode [default: 128]
   --pp <N>                        Prompt prefill benchmark token count
   --ctx <TOKENS>                  Context capacity [default: 32768 on CUDA]
-  --tp <1|2>                      CUDA tensor-parallel GPU count [default: 1]
+  --tp <1|2|4>                    CUDA tensor-parallel GPU count [default: 1]
   --devices <d0[,d1]>             CUDA device ordinals
   --ppl <TEXT_FILE>               Evaluate perplexity over a text file
   --niah <TOKENS>                 Run long-context Needle-In-A-Haystack evaluation

@@ -410,8 +410,9 @@ fn check_qwen35(head: Head) -> Result<Vec<f32>> {
         let mut extended = history.clone();
         extended.extend_from_slice(&turn2);
         let (reused, stats) = eng_tp1_plain.chat_stream(&extended, 8, None, &mut |_| true)?;
-        // 4 slots (>= 40 GiB) also keep the prompt-end anchor; 1–2 slot cards keep only the interior chunk anchor.
-        let want = if total >= 40 * (1usize << 30) { history.len() } else { 2 * chunk };
+        // >= 3 slots also keep the prompt-end anchor; 1–2 slot cards keep only the interior chunk anchor.
+        let keep_prompt_end = eng_tp1_plain.prefix_slot_count() >= 3 || total >= 40 * (1usize << 30);
+        let want = if keep_prompt_end { history.len() } else { 2 * chunk };
         assert_eq!(stats.cached_tokens, want);
         eng_tp1_plain.reset()?;
         let (fresh, _) = eng_tp1_plain.generate_stream(&extended, 8, None, &mut |_| true)?;
@@ -494,7 +495,8 @@ fn qwen35_burst_verify_without_mtp_matches_m1_bit_exact() -> Result<()> {
     extended.extend_from_slice(&[9, 15, 21, 27]);
     let (t2_ext_burst, ext_st) = eng.chat_stream_with_prediction(&extended, 10, None, Some(&pred_buf), &[], &mut |_| true)?;
     let total = Device::get(0)?.total_mem()?;
-    let want = if total >= 40 * (1usize << 30) { history.len() } else { 2 * chunk };
+    let keep_prompt_end = eng.prefix_slot_count() >= 3 || total >= 40 * (1usize << 30);
+    let want = if keep_prompt_end { history.len() } else { 2 * chunk };
     assert_eq!(ext_st.cached_tokens, want);
     eng.reset()?;
     let (t2_ext_cold, _) = eng.generate_stream(&extended, 10, None, &mut |_| true)?;

@@ -1,6 +1,23 @@
 use anyhow::{bail, Context, Result};
 use gguf::{Gguf, Value};
 
+/// Reject GGUF layouts that the Metal / Vulkan engines recognise but cannot run, with the fix.
+///
+/// `inkling2` is the Inkling-2 layout from before the `inkling2_loop` conversion. Unsloth keeps
+/// those files under `Old_Support/` in unsloth/Inkling-2-Mini-GGUF; only the CUDA engine loads
+/// them. Without this check they fall through to the qwen35 engine and fail with
+/// "this engine speaks qwen35 only", and `serve` first spends a pass over the weights building
+/// a `.qsc` sidecar.
+pub fn ensure_loadable_arch(arch: &str) -> Result<()> {
+    if arch == "inkling2" {
+        bail!(
+            "this Inkling GGUF predates the `inkling2_loop` format; download the current file from \
+             unsloth/Inkling-2-Mini-GGUF (the root files, not Old_Support/)"
+        );
+    }
+    Ok(())
+}
+
 /// Hyperparameters of one qwen35 model, straight from GGUF metadata.
 /// Field names follow llama.cpp's hparams where there is a 1:1 mapping.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +55,7 @@ impl Config {
             #[cfg(not(feature = "vulkan"))]
             bail!("unsupported architecture {arch:?}: Hy-MT3 needs the Vulkan or Metal GPU backend");
         }
+        ensure_loadable_arch(arch)?;
         if arch != "qwen35" {
             bail!("unsupported architecture {arch:?}: this engine speaks qwen35 only");
         }

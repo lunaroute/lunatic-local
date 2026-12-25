@@ -1,4 +1,5 @@
-//! Intel Vulkan and Apple Silicon Metal engine for Nemotron-3-Diarization (Streaming Sortformer): embedding of a whole
+//! Vulkan (Intel Arc XMX and AMD RDNA 3/3.5 Wave32 WMMA) and Apple Silicon Metal engine for
+//! Nemotron-3-Diarization (Streaming Sortformer): embedding of a whole
 //! file and one offline step (speaker-cache + FIFO + chunk + look-ahead rows through the 31-layer
 //! encoder, the upsampler and the classification head).
 //!
@@ -19,7 +20,7 @@ use half::f16;
 use kernels::nemotron3_diar::*;
 use kernels::qwen4::{pipe_q4_mm_acc, PcQ4Mm};
 use kernels::whisper::{
-    pipe_whisp_op, whisp_push, ATTN_ROWS, WHISP_OP_ENC_LAYERNORM_F16, WHISP_OP_IM2COL_F16,
+    pipe_whisp_op, whisp_push, WHISP_OP_ENC_LAYERNORM_F16, WHISP_OP_IM2COL_F16,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -35,10 +36,17 @@ use crate::nemotron3_diar::{Nemotron3DiarConfig, SpeakerCache, N_SPK, SILENCE, S
 use crate::safetensors::Safetensors;
 use crate::whisper_gpu::reorder_conv1d_k3;
 
-const MM_TILE: u32 = DIAR_MM_TILE;
-/// Split the narrow 512-row projections for occupancy. Two FC2 slices on Xe avoid extra partials.
-const SPLIT_K_O: u32 = 2;
-const SPLIT_K_FC2: u32 = if cfg!(target_os = "macos") { 4 } else { 2 };
+/// Split-K slices for the narrow 512-row residual projections. Metal keeps four FC2 slices and two
+/// for o_proj; Xe XMX uses two for both (48 workgroups at 128x128); RDNA Wave32 runs one slice.
+fn split_k(gpu: &Gpu) -> (u32, u32) {
+    if cfg!(target_os = "macos") {
+        (2, 4)
+    } else if gpu.coopmat.f16_m == 16 {
+        (1, 1)
+    } else {
+        (2, 2)
+    }
+}
 const LN_WG: u32 = 256;
 const LN_EPS: f32 = 1e-5;
 const IM2COL_WG: u32 = 256;
@@ -120,6 +128,22 @@ pub struct Nemotron3DiarGpu {
     i_logits: usize,
     i_probs: usize,
     embed_w: W16,
+    /// Per-role GEMM tile/grid layouts for long steps.
+    layouts: Layouts,
+    /// Per-role GEMM layouts for steps shorter than `DIAR_SHORT_STEP_ROWS`.
+    layouts_short: Layouts,
+    /// Pipeline set for the short-step layouts.
+    layer_pipes_short: Vec<LayerPipes>,
+    tail_short: TailPipes,
+    /// Split-K slices for o_proj and fc2.
+    split_o: u32,
+    split_fc2: u32,
+    /// RDNA: o_proj/fc2 add the residual and bias in the GEMM epilogue and LayerNorm reads only h.
+    fuse_residual: bool,
+    /// Vulkan (Xe XMX & RDNA WMMA): QKV GEMM fuses the head split and RoPE in its epilogue.
+    fuse_qkv_rope: bool,
+    /// Queries per workgroup of the attention kernel.
+    attn_rows: u32,
     sh: StepShapes,
     /// Bytes of the weight buffers (part of `gpu_mem_bytes`).
     pub weights_bytes: u64,
@@ -151,15 +175,16 @@ fn read(st: &Safetensors, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
     st.read_f32(name)
 }
 
-/// Push constants and grid of `y[n, m] = x[n, k] @ w[m, k]^T` with the `MM_TILE` square tile.
-fn gemm((m, k): (u32, u32), n: u32) -> (Vec<u8>, (u32, u32, u32)) {
-    gemm_sk((m, k), n, 1)
+/// Push constants and grid of `y[n, m] = x[n, k] @ w[m, k]^T` with layout `l`.
+fn gemm(l: DiarMmL, (m, k): (u32, u32), n: u32) -> (Vec<u8>, (u32, u32, u32)) {
+    gemm_sk(l, (m, k), n, 1)
 }
 
 /// As [`gemm`] with the K range split over `sk` slices, slice s written at `y + s * n * m`.
-fn gemm_sk((m, k): (u32, u32), n: u32, sk: u32) -> (Vec<u8>, (u32, u32, u32)) {
+fn gemm_sk(l: DiarMmL, (m, k): (u32, u32), n: u32, sk: u32) -> (Vec<u8>, (u32, u32, u32)) {
     let push = bytemuck::bytes_of(&PcQ4Mm { m, n, k, split_k: sk, hc: 1 }).to_vec();
-    (push, (m.div_ceil(MM_TILE), n.div_ceil(MM_TILE), sk))
+    let (mx, ny) = (m.div_ceil(l.bm), n.div_ceil(l.bn));
+    (push, if l.swap { (ny, mx, sk) } else { (mx, ny, sk) })
 }
 
 /// `rows` log-mel rows of `pcm` from row `f0` (`rows` a multiple of 8): the extractor's extra last
@@ -173,7 +198,10 @@ fn mel_chunk(mel: &MelFrontend, pcm: &[f32], f0: usize, rows: usize) -> Vec<f32>
 impl Nemotron3DiarGpu {
     pub fn load(gpu: &Gpu, dir: &Path) -> Result<Self> {
         #[cfg(not(target_os = "macos"))]
-        anyhow::ensure!(gpu.supports_asr() && gpu.props.vendor_id == 0x8086, "diarisation requires Intel Arc XMX on Vulkan");
+        anyhow::ensure!(
+            gpu.supports_asr() && matches!(gpu.props.vendor_id, 0x8086 | 0x1002),
+            "diarisation requires Intel Arc XMX or AMD RDNA 3/3.5 WMMA on Vulkan"
+        );
         let t0 = Instant::now();
         let cfg = Nemotron3DiarConfig::from_dir(dir)?;
         let (d, ffn, hh) = (cfg.hidden, cfg.ffn, cfg.head_hidden);
@@ -187,6 +215,10 @@ impl Nemotron3DiarGpu {
         let max_l = cfg.max_step_frames();
         let k_emb = SUBSAMPLE * cfg.n_mels;
 
+        let (split_o, split_fc2) = split_k(gpu);
+        let is_rdna = cfg!(not(target_os = "macos")) && gpu.coopmat.f16_m == 16;
+        let fuse_residual = is_rdna;
+        let fuse_qkv_rope = is_rdna;
         let mut keep = Vec::new();
         let i_dummy = alloc(&mut keep, gpu, 64)?;
         let at = "model.audio_tower";
@@ -239,7 +271,7 @@ impl Nemotron3DiarGpu {
         let i_norm = alloc(&mut keep, gpu, max_l * d * 2)?;
         let i_big = alloc(&mut keep, gpu, max_l * (3 * d).max(ffn).max(up) * 2)?; // qkv / fc1 / upsampler out
         // o / fc2 f32 partial sums, added to the residual by the next LN.
-        let i_part = alloc(&mut keep, gpu, SPLIT_K_O.max(SPLIT_K_FC2) as usize * max_l * d * 4)?;
+        let i_part = alloc(&mut keep, gpu, split_o.max(split_fc2) as usize * max_l * d * 4)?;
         let i_q = alloc(&mut keep, gpu, max_l * d * 2)?;
         let i_k = alloc(&mut keep, gpu, max_l * d * 2)?;
         let i_v = alloc(&mut keep, gpu, max_l * d * 2)?;
@@ -255,58 +287,160 @@ impl Nemotron3DiarGpu {
         let i_chunk_out = alloc(&mut keep, gpu, cfg.chunk_len * d * 4)?;
 
         let fmt = WeightFmt::F16.mm_fmt();
+        let make_layouts = |tokens: usize| Layouts {
+            qkv: diar_mm_layout_for(gpu, DiarMmRole::Qkv, tokens),
+            o: diar_mm_layout_for(gpu, DiarMmRole::O, tokens),
+            fc1: diar_mm_layout_for(gpu, DiarMmRole::Fc1, tokens),
+            fc2: diar_mm_layout_for(gpu, DiarMmRole::Fc2, tokens),
+            proj: diar_mm_layout_for(gpu, DiarMmRole::Proj, tokens),
+            conv: diar_mm_layout_for(gpu, DiarMmRole::Conv, tokens),
+            dense: diar_mm_layout_for(gpu, DiarMmRole::Dense, tokens),
+            embed: diar_mm_layout_for(gpu, DiarMmRole::Embed, tokens),
+        };
+        let layouts = make_layouts(usize::MAX);
+        let layouts_short = make_layouts(0);
         let k = &keep;
         let dm = &k[i_dummy];
-        let mm = |w: &W16, x: usize, y: usize, gelu_bias: Option<usize>| -> Result<Pipe> {
+        let mm = |l: DiarMmL,
+                  w: &W16,
+                  x: usize,
+                  y: usize,
+                  mode: DiarMmMode,
+                  bias: Option<usize>,
+                  residual: Option<usize>|
+         -> Result<Pipe> {
             #[cfg(not(target_os = "macos"))]
-            return pipe_diar_xmx(gpu, &k[w.buf], &k[x], &k[y], dm, y == i_part, gelu_bias.map(|b| &k[b]));
+            return pipe_diar_mm(
+                gpu,
+                l,
+                &k[w.buf],
+                &k[x],
+                &k[y],
+                dm,
+                residual.is_some() || y == i_part,
+                bias.map(|b| &k[b]),
+                residual.map(|r| &k[r]),
+                mode,
+            );
             #[cfg(target_os = "macos")]
             {
-                let _ = gelu_bias; // Metal applies bias and GELU in a separate dispatch.
-                pipe_q4_mm_acc(gpu, fmt, true, u32::from(y != i_part), MM_TILE, MM_TILE, false, &k[w.buf], dm, &k[x], &k[y], dm, dm)
+                // Metal applies bias and GELU in a separate dispatch and never fuses the residual.
+                let _ = (l.wg, l.sg_m, l.swap, mode, bias, residual);
+                pipe_q4_mm_acc(gpu, fmt, true, u32::from(y != i_part), l.bm, l.bn, false, &k[w.buf], dm, &k[x], &k[y], dm, dm)
             }
         };
         // LayerNorm of the residual after adding the partials and `bias` (Whisper's, with no add, for
         // the first layer).
+        let ln_cache = cfg!(not(target_os = "macos")) && d <= 512;
         let ln = |w: usize, b: usize, bias: Option<usize>| -> Result<Pipe> {
             match bias {
+                // On RDNA the residual and bias are already folded into h by the GEMM epilogue.
+                Some(_) if fuse_residual && ln_cache => pipe_diar_op(gpu, DIAR_OP_LN_CACHE, DIAR_WG_LN_SPLITK, &k[i_h], &k[w], &k[b], &k[i_norm], dm, dm, dm),
+                Some(_) if fuse_residual => pipe_whisp_op(gpu, WHISP_OP_ENC_LAYERNORM_F16, LN_WG, &k[i_h], &k[w], &k[b], &k[i_norm], dm, dm, dm),
                 Some(rb) => pipe_diar_op(gpu, DIAR_OP_LN_SPLITK, DIAR_WG_LN_SPLITK, &k[i_h], &k[w], &k[b], &k[i_norm], &k[i_part], &k[rb], dm),
+                None if ln_cache => pipe_diar_op(gpu, DIAR_OP_LN_CACHE, DIAR_WG_LN_SPLITK, &k[i_h], &k[w], &k[b], &k[i_norm], dm, dm, dm),
                 None => pipe_whisp_op(gpu, WHISP_OP_ENC_LAYERNORM_F16, LN_WG, &k[i_h], &k[w], &k[b], &k[i_norm], dm, dm, dm),
             }
         };
-        let embed_pipe =
-            pipe_q4_mm_acc(gpu, fmt, false, 0, MM_TILE, MM_TILE, false, &k[embed_w.buf], dm, &k[i_mel], &k[i_chunk_out], dm, dm)?;
-        let mut pipes = Vec::new();
-        let mut push = |p: Pipe| -> usize {
-            pipes.push(p);
+        let embed_pipe = pipe_q4_mm_acc(
+            gpu,
+            fmt,
+            false,
+            0,
+            layouts.embed.bm,
+            layouts.embed.bn,
+            false,
+            &k[embed_w.buf],
+            dm,
+            &k[i_mel],
+            &k[i_chunk_out],
+            dm,
+            dm,
+        )?;
+        let mut pipes: Vec<Pipe> = Vec::new();
+        let p_rope = {
+            pipes.push(pipe_diar_op(gpu, DIAR_OP_QKV_ROPE_SPLIT, DIAR_WG_QKV_ROPE_SPLIT, &k[i_big], &k[i_rope], &k[i_q], &k[i_k], &k[i_v], dm, dm)?);
             pipes.len() - 1
         };
-        let p_rope = push(pipe_diar_op(gpu, DIAR_OP_QKV_ROPE_SPLIT, DIAR_WG_QKV_ROPE_SPLIT, &k[i_big], &k[i_rope], &k[i_q], &k[i_k], &k[i_v], dm, dm)?);
-        let p_attn = push(pipe_diar_attn(gpu, &k[i_q], &k[i_k], &k[i_v], &k[i_attn], dm)?);
-        let mut layer_pipes = Vec::with_capacity(cfg.layers);
-        for (l, ly) in layers.iter().enumerate() {
-            let prev_fc2_b = (l > 0).then(|| layers[l - 1].fc2_b);
-            layer_pipes.push(LayerPipes {
-                ln1: push(ln(ly.ln1_w, ly.ln1_b, prev_fc2_b)?),
-                qkv: push(mm(&ly.qkv, i_norm, i_big, None)?),
-                o: push(mm(&ly.o, i_attn, i_part, None)?),
-                ln2: push(ln(ly.ln2_w, ly.ln2_b, Some(ly.o_b))?),
-                fc1: push(mm(&ly.fc1, i_norm, i_big, Some(ly.fc1_b))?),
-                #[cfg(target_os = "macos")]
-                gelu: push(pipe_diar_op(gpu, DIAR_OP_BIAS_GELU_ERF_F16, DIAR_WG_ELEMENTWISE, &k[i_big], &k[ly.fc1_b], dm, dm, dm, dm, dm)?),
-                fc2: push(mm(&ly.fc2, i_big, i_part, None)?),
-            });
-        }
+        let p_attn = {
+            pipes.push(pipe_diar_attn(gpu, &k[i_q], &k[i_k], &k[i_v], &k[i_attn], dm)?);
+            pipes.len() - 1
+        };
         let last_fc2_b = layers.last().unwrap().fc2_b;
-        let tail = TailPipes {
-            final_ln: push(ln(i_fin_ln_w, i_fin_ln_b, Some(last_fc2_b))?),
-            proj: push(mm(&proj_w, i_norm, i_proj, None)?),
-            proj_bias: push(pipe_diar_op(gpu, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE, &k[i_proj], &k[i_proj_b], dm, dm, dm, dm, dm)?),
-            im2col: push(pipe_whisp_op(gpu, WHISP_OP_IM2COL_F16, IM2COL_WG, &k[i_proj], &k[i_im2col], dm, dm, dm, dm, dm)?),
-            conv: push(mm(&conv_w, i_im2col, i_big, None)?),
-            conv_bias_relu: push(pipe_diar_op(gpu, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE, &k[i_big], &k[i_conv_b], dm, dm, dm, dm, dm)?),
-            dense: push(mm(&dense_w, i_big, i_dense, None)?),
-            head_out: push(pipe_diar_op(gpu, DIAR_OP_HEAD_OUT, DIAR_WG_HEAD_OUT, &k[i_dense], &k[i_dense_b], &k[i_out_w], &k[i_out_b], &k[i_logits], &k[i_probs], dm)?),
+        let build = |layouts: &Layouts, pipes: &mut Vec<Pipe>| -> Result<(Vec<LayerPipes>, TailPipes)> {
+            let mut push = |p: Pipe| -> usize {
+                pipes.push(p);
+                pipes.len() - 1
+            };
+            let mut layer_pipes = Vec::with_capacity(cfg.layers);
+            for (l, ly) in layers.iter().enumerate() {
+                let prev_fc2_b = (l > 0 && !fuse_residual).then(|| layers[l - 1].fc2_b);
+                let (o_y, o_bias, o_resid) = if fuse_residual { (i_h, Some(ly.o_b), Some(i_h)) } else { (i_part, None, None) };
+                let (fc2_y, fc2_bias, fc2_resid) = if fuse_residual { (i_h, Some(ly.fc2_b), Some(i_h)) } else { (i_part, None, None) };
+                #[cfg(not(target_os = "macos"))]
+                let qkv_fused = fuse_qkv_rope && (d as u32) % layouts.qkv.bm == 0 && layouts.qkv.bm % 64 == 0;
+                #[cfg(not(target_os = "macos"))]
+                let qkv_pipe = if qkv_fused {
+                    pipe_diar_qkv_rope_mm(
+                        gpu,
+                        layouts.qkv,
+                        &k[ly.qkv.buf],
+                        &k[i_norm],
+                        &k[i_q],
+                        &k[i_k],
+                        &k[i_v],
+                        &k[i_rope],
+                        dm,
+                    )?
+                } else {
+                    mm(layouts.qkv, &ly.qkv, i_norm, i_big, DiarMmMode::Plain, None, None)?
+                };
+                #[cfg(target_os = "macos")]
+                let qkv_pipe = mm(layouts.qkv, &ly.qkv, i_norm, i_big, DiarMmMode::Plain, None, None)?;
+                layer_pipes.push(LayerPipes {
+                    ln1: push(ln(ly.ln1_w, ly.ln1_b, prev_fc2_b)?),
+                    qkv: push(qkv_pipe),
+                    o: push(mm(
+                        layouts.o,
+                        &ly.o,
+                        i_attn,
+                        o_y,
+                        if fuse_residual { DiarMmMode::ResidualBias } else { DiarMmMode::Plain },
+                        o_bias,
+                        o_resid,
+                    )?),
+                    ln2: push(ln(ly.ln2_w, ly.ln2_b, if fuse_residual { None } else { Some(ly.o_b) })?),
+                    fc1: push(mm(layouts.fc1, &ly.fc1, i_norm, i_big, DiarMmMode::GeluBias, Some(ly.fc1_b), None)?),
+                    #[cfg(target_os = "macos")]
+                    gelu: push(pipe_diar_op(gpu, DIAR_OP_BIAS_GELU_ERF_F16, DIAR_WG_ELEMENTWISE, &k[i_big], &k[ly.fc1_b], dm, dm, dm, dm, dm)?),
+                    fc2: push(mm(
+                        layouts.fc2,
+                        &ly.fc2,
+                        i_big,
+                        fc2_y,
+                        if fuse_residual { DiarMmMode::ResidualBias } else { DiarMmMode::Plain },
+                        fc2_bias,
+                        fc2_resid,
+                    )?),
+                });
+            }
+            let tail = TailPipes {
+                final_ln: push(ln(i_fin_ln_w, i_fin_ln_b, if fuse_residual { None } else { Some(last_fc2_b) })?),
+                proj: push(mm(layouts.proj, &proj_w, i_norm, i_proj, DiarMmMode::Plain, None, None)?),
+                proj_bias: push(pipe_diar_op(gpu, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE, &k[i_proj], &k[i_proj_b], dm, dm, dm, dm, dm)?),
+                im2col: push(pipe_whisp_op(gpu, WHISP_OP_IM2COL_F16, IM2COL_WG, &k[i_proj], &k[i_im2col], dm, dm, dm, dm, dm)?),
+                conv: push(mm(layouts.conv, &conv_w, i_im2col, i_big, DiarMmMode::Plain, None, None)?),
+                conv_bias_relu: push(pipe_diar_op(gpu, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE, &k[i_big], &k[i_conv_b], dm, dm, dm, dm, dm)?),
+                dense: push(mm(layouts.dense, &dense_w, i_big, i_dense, DiarMmMode::Plain, None, None)?),
+                head_out: push(pipe_diar_op(gpu, DIAR_OP_HEAD_OUT, DIAR_WG_HEAD_OUT, &k[i_dense], &k[i_dense_b], &k[i_out_w], &k[i_out_b], &k[i_logits], &k[i_probs], dm)?),
+            };
+            Ok((layer_pipes, tail))
+        };
+        let (layer_pipes, tail) = build(&layouts, &mut pipes)?;
+        let (layer_pipes_short, tail_short) = if is_rdna {
+            build(&layouts_short, &mut pipes)?
+        } else {
+            (Vec::new(), TailPipes { final_ln: tail.final_ln, proj: tail.proj, proj_bias: tail.proj_bias, im2col: tail.im2col, conv: tail.conv, conv_bias_relu: tail.conv_bias_relu, dense: tail.dense, head_out: tail.head_out })
         };
         // Every layer has the same shapes; the step's GEMM pushes need them.
         let sh = StepShapes {
@@ -354,10 +488,30 @@ impl Nemotron3DiarGpu {
             i_logits,
             i_probs,
             embed_w,
+            layouts,
+            layouts_short,
+            layer_pipes_short,
+            tail_short,
+            split_o,
+            split_fc2,
+            fuse_residual,
+            fuse_qkv_rope,
+            attn_rows: diar_attn_rows(gpu),
             sh,
             weights_bytes,
         })
     }
+}
+
+struct Layouts {
+    qkv: DiarMmL,
+    o: DiarMmL,
+    fc1: DiarMmL,
+    fc2: DiarMmL,
+    proj: DiarMmL,
+    conv: DiarMmL,
+    dense: DiarMmL,
+    embed: DiarMmL,
 }
 
 struct StepShapes {
@@ -379,14 +533,24 @@ impl Nemotron3DiarGpu {
     /// `chunk_len * 8` log-mel rows at a time (the feature-stacking projection on the GPU, f32 in and
     /// out). Replaces the previous file's embeddings.
     pub fn embed(&mut self, gpu: &Gpu, pcm: &[f32]) -> Result<EmbedInfo> {
+        const MEL_BATCH_CHUNKS: usize = 8; // <= 11.1 MiB mel scratch even on multi-hour audio
         let mut info = self.begin_embed(gpu, pcm.len())?;
         let chunk_mel = self.cfg.chunk_len * SUBSAMPLE;
-        for c in 0..info.n_enc.div_ceil(self.cfg.chunk_len) {
+        let total_mel = info.n_enc * SUBSAMPLE;
+        let n_chunks = info.n_enc.div_ceil(self.cfg.chunk_len);
+        for b0 in (0..n_chunks).step_by(MEL_BATCH_CHUNKS) {
+            let b_end = (b0 + MEL_BATCH_CHUNKS).min(n_chunks);
+            let f0 = b0 * chunk_mel;
+            let batch_rows = ((b_end - b0) * chunk_mel).min(total_mel - f0);
             let t = Instant::now();
-            let stage = mel_chunk(&self.mel, pcm, c * chunk_mel, chunk_mel.min(info.n_enc * SUBSAMPLE - c * chunk_mel));
+            let stage = mel_chunk(&self.mel, pcm, f0, batch_rows);
             info.mel_ms += t.elapsed().as_secs_f64() * 1e3;
             let t = Instant::now();
-            self.embed_chunk(gpu, &stage, c)?;
+            for c in b0..b_end {
+                let rel = (c - b0) * chunk_mel;
+                let rows = chunk_mel.min(total_mel - c * chunk_mel);
+                self.embed_chunk(gpu, &stage[rel * N_MELS..(rel + rows) * N_MELS], c)?;
+            }
             info.embed_ms += t.elapsed().as_secs_f64() * 1e3;
         }
         self.n_enc = info.n_enc;
@@ -446,7 +610,7 @@ impl Nemotron3DiarGpu {
         let embeds = self.embeds.as_ref().context("diariser embeddings buffer missing")?;
         gpu.write_buf(&self.keep[self.i_mel], bytemuck::cast_slice(stage))?;
         let frames = (stage.len() / (SUBSAMPLE * N_MELS)) as u32;
-        let (push, (gx, gy, gz)) = gemm((self.embed_w.rows, self.embed_w.k), frames);
+        let (push, (gx, gy, gz)) = gemm(self.layouts.embed, (self.embed_w.rows, self.embed_w.k), frames);
         let bytes = frames as u64 * (d * 4) as u64;
         gpu.run_items(
             &[
@@ -502,50 +666,67 @@ impl Nemotron3DiarGpu {
         let keys = if n_valid == l { 0 } else { n_valid as u32 };
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let elem_gx = |cols: u32| (cols / 4).div_ceil(DIAR_WG_ELEMENTWISE);
+        let short_step = !self.layer_pipes_short.is_empty() && l < DIAR_SHORT_STEP_ROWS;
+        let (layouts, layer_pipes, tail) = if short_step {
+            (&self.layouts_short, &self.layer_pipes_short, &self.tail_short)
+        } else {
+            (&self.layouts, &self.layer_pipes, &self.tail)
+        };
         let sh = &self.sh;
+        let l = layouts;
         let mut ops: Vec<StepOp> = Vec::new();
         let mut op = |kind: &'static str, pipe: Option<usize>, (push, grid): (Vec<u8>, (u32, u32, u32))| {
             ops.push(StepOp { kind, pipe, push, grid })
         };
         op("gather_ln", None, (diar_push(l32, d32, 0, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
-        for (li, lp) in self.layer_pipes.iter().enumerate() {
+        for (li, lp) in layer_pipes.iter().enumerate() {
             // The first layer's LayerNorm has no residual add; every later one adds fc2's partials.
-            let ln1_push = if li == 0 {
-                whisp_push(d32, 0, 0, 0, 0, 0, LN_EPS, 0.0)
+            let ln1_push = if li == 0 || self.fuse_residual {
+                diar_push(d32, 0, 0, 0, 0, 0, LN_EPS, 0.0)
             } else {
-                diar_push(d32, SPLIT_K_FC2, l32, 0, 0, 0, LN_EPS, 0.0)
+                diar_push(d32, self.split_fc2, l32, 0, 0, 0, LN_EPS, 0.0)
             };
             op("ln", Some(lp.ln1), (ln1_push, (l32, 1, 1)));
-            op("qkv_gemm", Some(lp.qkv), gemm(sh.qkv, l32));
-            op("rope_split", Some(self.p_rope), (diar_push(l32, h32, dh32, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
+            op("qkv_gemm", Some(lp.qkv), gemm(l.qkv, sh.qkv, l32));
+            // Vulkan fuses the head split and RoPE into the QKV GEMM epilogue.
+            let qkv_fused = self.fuse_qkv_rope && (c.hidden as u32) % l.qkv.bm == 0 && l.qkv.bm % 64 == 0;
+            if !qkv_fused {
+                op("rope_split", Some(self.p_rope), (diar_push(l32, h32, dh32, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
+            }
             op(
                 "attn",
                 Some(self.p_attn),
-                (whisp_push(l32, h32, 0, keys, 0, 0, scale, 0.0), (l32.div_ceil(ATTN_ROWS), h32, 1)),
+                (whisp_push(l32, h32, 0, keys, 0, 0, scale, 0.0), (l32.div_ceil(self.attn_rows), h32, 1)),
             );
-            op("o_gemm", Some(lp.o), gemm_sk(sh.o, l32, SPLIT_K_O));
-            op("ln", Some(lp.ln2), (diar_push(d32, SPLIT_K_O, l32, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
-            op("fc1_gemm", Some(lp.fc1), gemm(sh.fc1, l32));
+            op("o_gemm", Some(lp.o), gemm_sk(l.o, sh.o, l32, self.split_o));
+            let ln2_push = if self.fuse_residual {
+                diar_push(d32, 0, 0, 0, 0, 0, LN_EPS, 0.0)
+            } else {
+                diar_push(d32, self.split_o, l32, 0, 0, 0, LN_EPS, 0.0)
+            };
+            op("ln", Some(lp.ln2), (ln2_push, (l32, 1, 1)));
+            op("fc1_gemm", Some(lp.fc1), gemm(l.fc1, sh.fc1, l32));
             #[cfg(target_os = "macos")]
             op(
                 "gelu",
                 Some(lp.gelu),
                 (diar_push(sh.fc1.0, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(sh.fc1.0), l32, 1)),
             );
-            op("fc2_gemm", Some(lp.fc2), gemm_sk(sh.fc2, l32, SPLIT_K_FC2));
+            op("fc2_gemm", Some(lp.fc2), gemm_sk(l.fc2, sh.fc2, l32, self.split_fc2));
         }
-        let t = &self.tail;
-        op("final_ln", Some(t.final_ln), (diar_push(d32, SPLIT_K_FC2, l32, 0, 0, 0, LN_EPS, 0.0), (l32, 1, 1)));
-        op("proj_gemm", Some(t.proj), gemm(sh.proj, l32));
+        let t = tail;
+        let final_ln_push = diar_push(d32, if self.fuse_residual { 0 } else { self.split_fc2 }, l32, 0, 0, 0, LN_EPS, 0.0);
+        op("final_ln", Some(t.final_ln), (final_ln_push, (l32, 1, 1)));
+        op("proj_gemm", Some(t.proj), gemm(l.proj, sh.proj, l32));
         op("proj_bias", Some(t.proj_bias), (diar_push(hh32, l32, 0, 0, 0, 0, 0.0, 0.0), (elem_gx(hh32), l32, 1)));
         op("im2col", Some(t.im2col), (whisp_push(l32, hh32, 1, 1, 0, 0, 0.0, 0.0), (hh32.div_ceil(IM2COL_WG), l32, 1)));
-        op("conv_gemm", Some(t.conv), gemm(sh.conv, l32));
+        op("conv_gemm", Some(t.conv), gemm(l.conv, sh.conv, l32));
         op(
             "conv_bias_relu",
             Some(t.conv_bias_relu),
             (diar_push(sh.conv.0, l32, 1, 0, 0, 0, 0.0, 0.0), (elem_gx(sh.conv.0), l32, 1)),
         );
-        op("dense_gemm", Some(t.dense), gemm(sh.dense, SUBSAMPLE as u32 * l32));
+        op("dense_gemm", Some(t.dense), gemm(l.dense, sh.dense, SUBSAMPLE as u32 * l32));
         op("head_out", Some(t.head_out), (diar_push(l32, hh32, 0, 0, 0, 0, 0.0, 0.0), (l32, 1, 1)));
         ops
     }
@@ -646,16 +827,28 @@ impl Nemotron3DiarGpu {
         let mut embedded = 0;
         let mut cache = SpeakerCache::new(&self.cfg);
         let mut probs: Vec<[f32; N_SPK]> = Vec::with_capacity(SUBSAMPLE * n_enc);
+        // Batch initial critical-path chunks (0 and 1, needed before step 0 when right > 0) into one
+        // parallel mel pass while the GPU is idle; later chunks prefetch concurrently during run_step.
+        let mut init_chunks: Vec<Vec<f32>> = Vec::new();
+        if n_chunks >= 2 && right > 0 {
+            let t = Instant::now();
+            let rows01 = (2 * chunk_mel).min(n_enc * SUBSAMPLE);
+            let both = mel_chunk(&mel, pcm, 0, rows01);
+            timing.mel_ms += ms(t);
+            init_chunks.push(both[chunk_mel * N_MELS..].to_vec());
+            init_chunks.push(both[..chunk_mel * N_MELS].to_vec());
+        }
         for start in (0..n_enc).step_by(chunk) {
             let end = (start + chunk).min(n_enc);
             let ctx_end = (end + right).min(n_enc);
             while embedded < ctx_end.div_ceil(chunk) {
-                let (stage, mel_ms) = match next_mel.take() {
-                    Some(m) => m,
-                    None => {
-                        let (t, (f0, rows)) = (Instant::now(), mel_span(embedded));
-                        (mel_chunk(&mel, pcm, f0, rows), ms(t))
-                    }
+                let (stage, mel_ms) = if let Some(s) = init_chunks.pop() {
+                    (s, 0.0)
+                } else if let Some(m) = next_mel.take() {
+                    m
+                } else {
+                    let (t, (f0, rows)) = (Instant::now(), mel_span(embedded));
+                    (mel_chunk(&mel, pcm, f0, rows), ms(t))
                 };
                 timing.mel_ms += mel_ms;
                 let t = Instant::now();

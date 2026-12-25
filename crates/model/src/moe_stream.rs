@@ -56,7 +56,7 @@ pub fn split_gguf_moe_bytes(g: &Gguf) -> (u64, u64) {
         if has_separate_output && t.name == "token_embd.weight" {
             continue;
         }
-        let is_routed = t.dims.len() == 3
+        let is_routed = (t.dims.len() == 3 || (t.dims.len() == 4 && t.dims[3] == 1))
             && t.name.starts_with("blk.")
             && (t.name.ends_with(".ffn_gate_exps.weight")
                 || t.name.ends_with(".ffn_up_exps.weight")
@@ -273,6 +273,7 @@ fn split_raw_blocks_into_slot(raw: &[u8], canon: Canonical, dst_codes: &mut [u8]
         Canonical::Iq4Xs => return split_fixed_params_codes::<8, 128>(raw, dst_codes, dst_params),
         Canonical::Q8 => return split_fixed_params_codes::<2, 32>(raw, dst_codes, dst_params),
         Canonical::Q4_0 | Canonical::Iq4Nl => return split_fixed_params_codes::<2, 16>(raw, dst_codes, dst_params),
+        Canonical::Mxfp4 => return split_fixed_params_codes::<1, 16>(raw, dst_codes, dst_params),
         Canonical::Q4_1 => return split_fixed_params_codes::<4, 16>(raw, dst_codes, dst_params),
         Canonical::Nvfp4 => return split_fixed_params_codes::<4, 32>(raw, dst_codes, dst_params),
         Canonical::Q3K => return split_fixed_codes_params::<96, 14>(raw, dst_codes, dst_params),
@@ -988,15 +989,46 @@ impl ModelMoeStreamer {
         kv_reserve_bytes: u64,
         #[cfg(target_os = "linux")] load_plan: Option<&linux::LoadPlan>,
     ) -> Result<Self> {
+        let moe_layers: Vec<u32> = (0..n_layers as u32).collect();
+        Self::new_for_moe_layers(
+            gpu,
+            g,
+            sc,
+            keep,
+            i_dummy,
+            &moe_layers,
+            k_exp,
+            m_cap,
+            kv_reserve_bytes,
+            #[cfg(target_os = "linux")]
+            load_plan,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_moe_layers(
+        gpu: &Gpu,
+        g: &Gguf,
+        sc: &Sidecar,
+        keep: &mut Vec<Buf>,
+        i_dummy: usize,
+        moe_layer_ids: &[u32],
+        k_exp: usize,
+        m_cap: usize,
+        kv_reserve_bytes: u64,
+        #[cfg(target_os = "linux")] load_plan: Option<&linux::LoadPlan>,
+    ) -> Result<Self> {
         ensure!(!sc.bundles().is_empty(), "Sidecar {} has no v2 MoE bundles", sc.path().display());
+        let n_layers = moe_layer_ids.len();
+        ensure!(n_layers > 0, "new_for_moe_layers requires at least 1 MoE layer");
 
         let mut layer_groups = Vec::with_capacity(n_layers);
         let mut max_experts = 1u32;
         let mut max_layer_bytes = 16_384u64;
-        for il in 0..n_layers {
+        for &blk_id in moe_layer_ids {
             let grp = sc
-                .bundle_for_layer(il as u32)
-                .with_context(|| format!("missing .moe.qsc bundle for blk.{il}"))?
+                .bundle_for_layer(blk_id)
+                .with_context(|| format!("missing .moe.qsc bundle for blk.{blk_id}"))?
                 .clone();
             max_experts = max_experts.max(grp.n_experts);
             max_layer_bytes = max_layer_bytes.max((grp.n_experts as u64) * grp.bundle_stride);

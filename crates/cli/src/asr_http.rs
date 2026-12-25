@@ -52,7 +52,7 @@ pub fn diar_refusal(req: DiarRequest, info: &ModelInfo, have_diarizer: bool) -> 
     (!have_diarizer).then(|| NO_DIARIZER.to_string())
 }
 
-/// The loaded diariser, if any. Diarisation runs on Apple Silicon Metal, Intel Arc Vulkan and NVIDIA CUDA.
+/// The loaded diariser, if any. Diarisation runs on Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA.
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub type DiarSlot = Option<lunatic_asr::Diarizer>;
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
@@ -65,7 +65,7 @@ pub fn load_diar_slot(dir: Option<&Path>, device: Option<usize>) -> Result<DiarS
 }
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 pub fn load_diar_slot(dir: Option<&Path>, _device: Option<usize>) -> Result<DiarSlot> {
-    anyhow::ensure!(dir.is_none(), "diarisation needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA");
+    anyhow::ensure!(dir.is_none(), "diarisation needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA");
     Ok(())
 }
 
@@ -85,7 +85,7 @@ pub fn run_diar(slot: &mut DiarSlot, pcm: &[f32]) -> Result<DiarResult> {
 }
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 pub fn run_diar(_slot: &mut DiarSlot, _pcm: &[f32]) -> Result<DiarResult> {
-    bail!("diarisation needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA")
+    bail!("diarisation needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA")
 }
 
 /// Both engines behind the server's one lock, so requests run one at a time.
@@ -103,18 +103,20 @@ fn log_value(v: Option<&str>) -> String {
     }
 }
 
+pub(crate) const MAX_ASR_BODY_BYTES: usize = 256 * 1024 * 1024; // 256 MiB (~2 hours of 16 kHz PCM)
+
 /// Transcription request settings from the query string, overridden by multipart form fields.
 /// OpenAI's `chunking_strategy`, `known_speaker_names[]` and `known_speaker_references[]` are accepted
 /// and ignored (no speaker naming).
-struct RequestFields {
+pub(crate) struct RequestFields {
     lang: Option<String>,
-    response_format: String,
     mode: String,
-    task: Option<String>,
     max_tokens: usize,
     leading_space_words: bool,
-    diarize: Option<String>,
-    request_model: Option<String>,
+    pub(crate) response_format: String,
+    pub(crate) task: Option<String>,
+    pub(crate) diarize: Option<String>,
+    pub(crate) request_model: Option<String>,
 }
 
 fn is_yes(v: &str) -> bool {
@@ -122,7 +124,7 @@ fn is_yes(v: &str) -> bool {
 }
 
 impl RequestFields {
-    fn from_query(q: &HashMap<String, String>, default_mode: &str, default_max_tokens: usize) -> Self {
+    pub(crate) fn from_query(q: &HashMap<String, String>, default_mode: &str, default_max_tokens: usize) -> Self {
         let response_format = q
             .get("response_format")
             .cloned()
@@ -151,7 +153,7 @@ impl RequestFields {
         }
     }
 
-    fn apply_multipart(&mut self, fields: &HashMap<String, &[u8]>) {
+    pub(crate) fn apply_multipart(&mut self, fields: &HashMap<String, &[u8]>) {
         let text = |k: &str| fields.get(k).and_then(|v| std::str::from_utf8(v).ok()).map(str::trim);
         let nonempty = |k: &str| text(k).filter(|s| !s.is_empty()).map(str::to_string);
         let lang = fields.get("language").or_else(|| fields.get("lang"));
@@ -182,7 +184,7 @@ impl RequestFields {
     }
 }
 
-fn request_task(path: &str, requested: Option<&str>, supports_translate: bool) -> Result<Task> {
+pub(crate) fn request_task(path: &str, requested: Option<&str>, supports_translate: bool) -> Result<Task> {
     let translations = path == "/v1/audio/translations";
     let task = Task::from_str(requested.unwrap_or(if translations { "translate" } else { "transcribe" }))?;
     anyhow::ensure!(!translations || task == Task::Translate, "translations require task=translate");
@@ -346,6 +348,7 @@ pub fn serve_asr_http(
     default_max_tokens: usize,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr).with_context(|| format!("bind {bind_addr}"))?;
+    serve::http::report_proxy_addr(listener.local_addr()?)?;
     let info = Arc::new(engine.info().clone());
     let have_diarizer = diar_loaded(&diarizer);
     let engines = Arc::new(Mutex::new(Engines { asr: engine, diar: diarizer }));
@@ -565,7 +568,6 @@ fn write_http(stream: &mut TcpStream, status: u16, reason: &str, ct: &str, body:
 }
 
 fn read_http_body<R: BufRead>(reader: &mut R, headers: &HashMap<String, String>) -> Result<Vec<u8>> {
-    const MAX_BODY: usize = 256 * 1024 * 1024; // 256 MiB (~2 hours of 16 kHz PCM)
     if headers
         .get("transfer-encoding")
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
@@ -582,7 +584,7 @@ fn read_http_body<R: BufRead>(reader: &mut R, headers: &HashMap<String, String>)
                 let _ = reader.read_line(&mut trailer);
                 break;
             }
-            if out.len().saturating_add(sz) > MAX_BODY {
+            if out.len().saturating_add(sz) > MAX_ASR_BODY_BYTES {
                 bail!("request body exceeds 256 MiB limit");
             }
             let start = out.len();
@@ -597,7 +599,7 @@ fn read_http_body<R: BufRead>(reader: &mut R, headers: &HashMap<String, String>)
         .get("content-length")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    if len > MAX_BODY {
+    if len > MAX_ASR_BODY_BYTES {
         bail!("content-length {len} exceeds 256 MiB limit");
     }
     let mut buf = vec![0u8; len];
@@ -660,7 +662,7 @@ pub fn format_asr_model_entry(model_name: &str, supports_translate: bool) -> Val
     })
 }
 
-fn parse_query(q: &str) -> HashMap<String, String> {
+pub(crate) fn parse_query(q: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for pair in q.split('&').filter(|s| !s.is_empty()) {
         if let Some((k, v)) = pair.split_once('=') {

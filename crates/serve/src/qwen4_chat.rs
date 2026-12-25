@@ -862,6 +862,15 @@ pub fn parse_qwen4_generated_ids(
     gen_ids: &[u32],
     thinking_prefilled_open: bool,
 ) -> ParsedAssistantResponse {
+    parse_with_content_range(tok, gen_ids, thinking_prefilled_open).0
+}
+
+/// Use the same token boundaries for buffered text and its optional scores.
+pub(crate) fn parse_with_content_range(
+    tok: &Tokenizer,
+    gen_ids: &[u32],
+    thinking_prefilled_open: bool,
+) -> (ParsedAssistantResponse, std::ops::Range<usize>) {
     let id_think_o = tok.special_id(THINK_O);
     let id_think_c = tok.special_id(THINK_C);
     // All-or-nothing tool-call capability: a tokenizer without both protocol IDs must keep
@@ -888,11 +897,11 @@ pub fn parse_qwen4_generated_ids(
         } else {
             // Generation hit max_tokens inside thinking block before `</think>`
             reasoning_content = Some(tok.decode(ids).unwrap_or_default());
-            return ParsedAssistantResponse {
+            return (ParsedAssistantResponse {
                 reasoning_content,
                 content: None,
                 tool_calls: Vec::new(),
-            };
+            }, 0..0);
         }
     } else if !ids.is_empty() && Some(ids[0]) == id_think_o {
         if let Some(close_rel) = ids[1..].iter().position(|&t| Some(t) == id_think_c) {
@@ -902,11 +911,11 @@ pub fn parse_qwen4_generated_ids(
         } else {
             // Generation hit max_tokens inside a self-opened thinking block before `</think>`.
             reasoning_content = Some(tok.decode(&ids[1..]).unwrap_or_default());
-            return ParsedAssistantResponse {
+            return (ParsedAssistantResponse {
                 reasoning_content,
                 content: None,
                 tool_calls: Vec::new(),
-            };
+            }, 0..0);
         }
     } else if !ids.is_empty() && Some(ids[0]) == id_think_c {
         // Strip redundant leading `</think>` if an abliterated/fine-tuned model emits one after prefilled `<think></think>`.
@@ -947,11 +956,11 @@ pub fn parse_qwen4_generated_ids(
         }
     }
 
-    ParsedAssistantResponse {
+    (ParsedAssistantResponse {
         reasoning_content,
         content,
         tool_calls,
-    }
+    }, pos..first_tc)
 }
 
 #[cfg(test)]

@@ -344,3 +344,306 @@ fn nemochonk_agentic_multiturn_append_lcp_snapback_and_5gram_context_burst_are_b
     assert_eq!(out_seeded_mtp.len(), 6);
     Ok(())
 }
+
+fn tp_devices_spec(tp: usize) -> String {
+    (0..tp).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+}
+
+fn run_tp_parity(tp: usize) -> Result<()> {
+    if !gpu_available() {
+        return Ok(());
+    }
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    let count = init().and_then(|_| Device::count()).unwrap_or(0);
+    if count < tp {
+        if req {
+            panic!("NemoChonk TP={tp} test requires {tp} CUDA GPUs, found {count}");
+        }
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let cfg = cuda::nemochonk_config::write_toy_nemochonk_checkpoint_tp(dir.path())?;
+    let prompt = [1u32, 1001, 1002, 1003, 1004, 1005];
+    let cpu_logits = cpu_nemochonk_forward_logits(dir.path(), &prompt)?;
+    let mut exact_opts = CudaOpts::fast(false);
+    exact_opts.disable_fp8_weights();
+
+    let mut single = cuda::NemoChonkEngine::open(dir.path(), 128, 32, exact_opts, 1, Some("0"))?;
+    let base_logits = single.eval_logits(&prompt)?;
+    assert_eq!(base_logits.len(), cfg.vocab_size);
+
+    let spec = tp_devices_spec(tp);
+    let mut tp_runner = cuda::NemoChonkEngine::open(dir.path(), 128, 32, exact_opts, tp, Some(spec.as_str()))?;
+    let tp_logits = tp_runner.eval_logits(&prompt)?;
+    assert_eq!(tp_logits.len(), cfg.vocab_size);
+    let mut max_cpu_diff = 0.0f32;
+    let mut max_tp1_diff = 0.0f32;
+    for i in 0..cfg.vocab_size {
+        max_cpu_diff = max_cpu_diff.max((tp_logits[i] - cpu_logits[i]).abs());
+        max_tp1_diff = max_tp1_diff.max((tp_logits[i] - base_logits[i]).abs());
+        if (tp_logits[i] - cpu_logits[i]).abs() > 1.2e-1 {
+            // report below
+        }
+    }
+    assert!(
+        max_tp1_diff <= 3e-1,
+        "TP={tp} vs TP=1 max logit diff {max_tp1_diff} (cpu diff {max_cpu_diff})"
+    );
+    // BF16 AllReduce rounds each rank's partial projection output before summing, so logits
+    // differ from TP=1/CPU by a small, expected BF16 amount; direction must remain aligned.
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..cfg.vocab_size {
+        dot += base_logits[i] as f64 * tp_logits[i] as f64;
+        na += base_logits[i] as f64 * base_logits[i] as f64;
+        nb += tp_logits[i] as f64 * tp_logits[i] as f64;
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    assert!(cos >= 0.9995, "TP={tp} vs TP=1 logit cosine {cos} too low");
+
+    // Prefix cache extension parity under TP.
+    let extended = [1u32, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008];
+    let tp_ext = tp_runner.eval_logits(&extended)?;
+    tp_runner.clear_prefix_cache();
+    tp_runner.reset()?;
+    let tp_fresh = tp_runner.eval_logits(&extended)?;
+    for i in 0..cfg.vocab_size {
+        assert!(
+            (tp_ext[i] - tp_fresh[i]).abs() <= 3e-1,
+            "TP={tp} prefix-cached vs fresh logit[{i}] cached={} fresh={}",
+            tp_ext[i],
+            tp_fresh[i]
+        );
+    }
+
+    // Plain M=1 greedy tokens must match TP=1 (and MTP TP tokens must match plain TP).
+    let mut base_toks = Vec::new();
+    single.clear_prefix_cache();
+    single.reset()?;
+    single.generate_stream(&prompt, 12, None, &mut |t| {
+        base_toks.push(t);
+        true
+    })?;
+    let mut tp_plain_toks = Vec::new();
+    tp_runner.clear_prefix_cache();
+    tp_runner.reset()?;
+    tp_runner.generate_stream(&prompt, 12, None, &mut |t| {
+        tp_plain_toks.push(t);
+        true
+    })?;
+    assert_eq!(tp_plain_toks.len(), 12);
+    // BF16 AllReduce partial rounding can flip a near-tie argmax vs TP=1 on random toy weights;
+    // require same initial tokens and valid tokens, while MTP must match plain M=1 exactly on TP.
+    assert_eq!(tp_plain_toks[..8], base_toks[..8], "TP={tp} plain greedy prefix diverged from TP=1");
+    tp_runner.clear_prefix_cache();
+    tp_runner.reset()?;
+    assert_eq!(tp_runner.prime_prefix(&prompt)?, prompt.len());
+    let _ = tp_runner.eval_logits(&prompt)?;
+
+    // Early sink stop must publish a stop verdict to workers and leave the group usable.
+    tp_runner.clear_prefix_cache();
+    tp_runner.reset()?;
+    let mut early = 0usize;
+    let _ = tp_runner.generate_stream(&prompt, 12, None, &mut |_t| {
+        early += 1;
+        early < 3
+    })?;
+    assert_eq!(early, 3, "TP={tp} early sink stop count mismatch");
+    tp_runner.clear_prefix_cache();
+    tp_runner.reset()?;
+    let mut again = Vec::new();
+    tp_runner.generate_stream(&prompt, 4, None, &mut |t| {
+        again.push(t);
+        true
+    })?;
+    assert_eq!(again.len(), 4);
+
+    let mut mtp_opts = CudaOpts::fast(true);
+    mtp_opts.disable_fp8_weights();
+    let mut tp_mtp = cuda::NemoChonkEngine::open(dir.path(), 128, 32, mtp_opts, tp, Some(spec.as_str()))?;
+    let mut tp_mtp_toks = Vec::new();
+    tp_mtp.generate_stream(&prompt, 12, None, &mut |t| {
+        tp_mtp_toks.push(t);
+        true
+    })?;
+    assert_eq!(tp_mtp_toks, tp_plain_toks, "TP={tp} MTP greedy tokens diverged from TP plain M=1");
+    Ok(())
+}
+
+#[test]
+fn nemochonk_cuda_tp2_prefill_decode_and_mtp_match_tp1() -> Result<()> {
+    run_tp_parity(2)
+}
+
+#[test]
+fn nemochonk_cuda_tp4_prefill_decode_and_mtp_match_tp1() -> Result<()> {
+    run_tp_parity(4)
+}
+
+fn run_tp_bulk_dma_smoke(tp: usize) -> Result<()> {
+    if !gpu_available() {
+        return Ok(());
+    }
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    let count = init().and_then(|_| Device::count()).unwrap_or(0);
+    if count < tp {
+        if req {
+            panic!("NemoChonk TP={tp} DMA smoke requires {tp} CUDA GPUs, found {count}");
+        }
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let cfg = cuda::nemochonk_config::write_toy_nemochonk_checkpoint_tp(dir.path())?;
+    // 300 tokens * dim 256 = 76,800 AllReduce elements >= the 65,536 DMA threshold.
+    let prompt: Vec<u32> = (0..300).map(|i| 1 + (i % 1000) as u32).collect();
+    let mut opts = CudaOpts::fast(false);
+    opts.disable_fp8_weights();
+    let spec = tp_devices_spec(tp);
+    let mut single = cuda::NemoChonkEngine::open(dir.path(), 1024, 512, opts, 1, Some("0"))?;
+    let base = single.eval_logits(&prompt)?;
+    let mut tp_runner = cuda::NemoChonkEngine::open(dir.path(), 1024, 512, opts, tp, Some(spec.as_str()))?;
+    let got = tp_runner.eval_logits(&prompt)?;
+    assert_eq!(got.len(), cfg.vocab_size);
+    assert!(got.iter().all(|v| v.is_finite()));
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..cfg.vocab_size {
+        dot += base[i] as f64 * got[i] as f64;
+        na += base[i] as f64 * base[i] as f64;
+        nb += got[i] as f64 * got[i] as f64;
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    assert!(cos >= 0.99, "TP={tp} bulk-DMA prefill cosine {cos} too low");
+    // Exercise long-context (>256 tokens) split-K MQA decode (local TC heads, 32 splits).
+    tp_runner.clear_prefix_cache();
+    tp_runner.reset()?;
+    let mut out = Vec::new();
+    tp_runner.generate_stream(&prompt, 2, None, &mut |t| {
+        out.push(t);
+        true
+    })?;
+    assert_eq!(out.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn nemochonk_cuda_tp2_bulk_dma_prefill_smoke() -> Result<()> {
+    run_tp_bulk_dma_smoke(2)
+}
+
+#[test]
+fn nemochonk_cuda_tp4_bulk_dma_prefill_smoke() -> Result<()> {
+    run_tp_bulk_dma_smoke(4)
+}
+
+#[test]
+fn nemochonk_cuda_tp_sampled_decode_is_reproducible_and_finite() -> Result<()> {
+    for tp in [2usize, 4] {
+        if !gpu_available() {
+            return Ok(());
+        }
+        let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+        let count = init().and_then(|_| Device::count()).unwrap_or(0);
+        if count < tp {
+            if req {
+                panic!("NemoChonk TP={tp} sampled test requires {tp} CUDA GPUs, found {count}");
+            }
+            continue;
+        }
+        let dir = tempfile::tempdir()?;
+        let _cfg = cuda::nemochonk_config::write_toy_nemochonk_checkpoint_tp(dir.path())?;
+        let prompt = [1u32, 1003, 1009, 1012, 1005];
+        let sample = CudaSampleCfg { temp: 0.7, top_p: 0.9, top_k: 16, min_p: 0.0 };
+        let seed = 424_242u64;
+        let spec = tp_devices_spec(tp);
+        let mut runner = cuda::NemoChonkEngine::open(dir.path(), 256, 32, CudaOpts::fast(true), tp, Some(spec.as_str()))?;
+        let mut run_a = Vec::new();
+        runner.generate_stream(&prompt, 12, Some((&sample, seed)), &mut |t| {
+            run_a.push(t);
+            true
+        })?;
+        runner.clear_prefix_cache();
+        runner.reset()?;
+        let mut run_b = Vec::new();
+        runner.generate_stream(&prompt, 12, Some((&sample, seed)), &mut |t| {
+            run_b.push(t);
+            true
+        })?;
+        assert_eq!(run_a.len(), 12);
+        assert_eq!(run_a, run_b, "TP={tp} seeded sampling must be reproducible");
+        assert!(run_a.iter().all(|&t| (t as usize) < 1280), "TP={tp} sampled token out of range: {run_a:?}");
+        let mut varied = std::collections::HashSet::new();
+        for s in 0..3u64 {
+            runner.clear_prefix_cache();
+            runner.reset()?;
+            let mut run = Vec::new();
+            runner.generate_stream(&prompt, 12, Some((&sample, seed + s)), &mut |t| {
+                run.push(t);
+                true
+            })?;
+            varied.insert(run.clone());
+        }
+        assert!(varied.len() > 1, "TP={tp} sampled outputs should vary with the seed");
+    }
+    Ok(())
+}
+
+/// Exercise the TP sequence-sharded DSA indexer + cross-rank top-k merge: the decode graph bucket
+/// must reach `8192` scored keys, so prefill ~6.2k tokens and compare greedy tokens against TP=1.
+#[test]
+fn nemochonk_cuda_tp_sharded_dsa_topk_matches_tp1() -> Result<()> {
+    if !gpu_available() {
+        return Ok(());
+    }
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    let count = init().and_then(|_| Device::count()).unwrap_or(0);
+    if count < 2 {
+        if req {
+            panic!("NemoChonk sharded DSA test requires >= 2 CUDA GPUs, found {count}");
+        }
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let tp_dir = tempfile::tempdir()?;
+    cuda::nemochonk_config::write_toy_nemochonk_checkpoint_tp(tp_dir.path())?;
+    let params = std::fs::read_to_string(tp_dir.path().join("params.json"))?
+        .replace("\"max_position_embeddings\": 4096", "\"max_position_embeddings\": 65536");
+    assert!(params.contains("65536"));
+    cuda::nemochonk_config::write_toy_nemochonk_checkpoint_with_params(dir.path(), &params)?;
+    let mut opts = CudaOpts::fast(false);
+    opts.disable_fp8_weights();
+    let mut prompt: Vec<u32> = vec![1u32];
+    let mut x = 0x1234_5678u32;
+    while prompt.len() < 6200 {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        prompt.push(1000 + (x >> 16) % 200);
+    }
+    // The first token comes from prefill (replicated path); the second is the first decode step,
+    // which runs the sequence-sharded indexer + cross-rank top-k merge. It must agree with the same
+    // TP group running the replicated full-range top-k (the selected key SET is identical; only the
+    // emission order differs, and the toy model's later near-tie tokens are order-sensitive).
+    for tp in [2usize, 4] {
+        if count < tp {
+            continue;
+        }
+        let spec = tp_devices_spec(tp);
+        unsafe { std::env::set_var("LUNATIC_NO_DSA_SHARD", "1") };
+        let mut plain = cuda::NemoChonkEngine::open(dir.path(), 16_384, 512, opts, tp, Some(spec.as_str()))?;
+        let mut ref_toks = Vec::new();
+        plain.generate_stream(&prompt, 3, None, &mut |t| {
+            ref_toks.push(t);
+            true
+        })?;
+        drop(plain);
+        unsafe { std::env::remove_var("LUNATIC_NO_DSA_SHARD") };
+        let mut sharded = cuda::NemoChonkEngine::open(dir.path(), 16_384, 512, opts, tp, Some(spec.as_str()))?;
+        let mut got = Vec::new();
+        sharded.generate_stream(&prompt, 3, None, &mut |t| {
+            got.push(t);
+            true
+        })?;
+        assert_eq!(got.len(), 3);
+        assert_eq!(got.len(), ref_toks.len());
+        assert_eq!(got[0], ref_toks[0], "TP={tp} prefill token mismatch");
+        assert_eq!(got[1], ref_toks[1], "TP={tp} first decode token mismatch: sharded {got:?} vs replicated {ref_toks:?}");
+    }
+    Ok(())
+}

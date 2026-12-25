@@ -645,7 +645,7 @@ impl DenseW {
                 let metal_two = cfg!(target_os = "macos")
                     && !nb1_q6k
                     && m >= 1
-                    && matches!(self.canon, Canonical::Q4K | Canonical::Q5K)
+                    && matches!(self.canon, Canonical::Q4K | Canonical::Q5K | Canonical::Q6K)
                     && self.rows >= 512;
                 let spec5_m1 = if m == 1 && (self.k / 256) <= 16 { self.k / 256 } else { 0 };
                 let p = if metal_nb1 {
@@ -736,6 +736,14 @@ impl DenseW {
                         && matches!(
                             other,
                             Canonical::Iq4Xs
+                                | Canonical::Iq4Nl
+                                | Canonical::Iq3S
+                                | Canonical::Iq3Xxs
+                                | Canonical::Q2K
+                                | Canonical::Q3K
+                                | Canonical::Q4_0
+                                | Canonical::Q4_1
+                                | Canonical::Q5_0
                                 | Canonical::Iq2S
                                 | Canonical::Iq2Xs
                                 | Canonical::Iq2Xxs
@@ -976,9 +984,18 @@ impl ExpsW {
             && matches!(
                 self.canon,
                 Canonical::Iq4Xs
+                    | Canonical::Iq4Nl
+                    | Canonical::Iq3S
+                    | Canonical::Iq3Xxs
+                    | Canonical::Q2K
+                    | Canonical::Q3K
                     | Canonical::Q4K
                     | Canonical::Q5K
                     | Canonical::Q6K
+                    | Canonical::Q8
+                    | Canonical::Q4_0
+                    | Canonical::Q4_1
+                    | Canonical::Q5_0
                     | Canonical::Iq2S
                     | Canonical::Iq2Xs
                     | Canonical::Iq2Xxs

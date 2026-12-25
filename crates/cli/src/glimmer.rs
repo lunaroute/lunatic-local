@@ -103,7 +103,13 @@ pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path
     };
     let (kv, kv_kind) = if q8 && cuda {
         // Blackwell always retains FP16 SWA; only the 13 global layers use Q8_0.
-        let swa_only = 39.0 * (ctx.min(2048 + 64) as f64) * 1024.0 * (if slots > 1 { (slots + 1) as f64 } else { 1.0 }) / 1_073_741_824.0;
+        let single_swa = 39.0 * (ctx.min(2048 + 64) as f64) * 1024.0 / 1_073_741_824.0;
+        let multi_swa = if slots > 1 {
+            39.0 * 2560.0 * (slots as f64) * 1024.0 / 1_073_741_824.0
+        } else {
+            0.0
+        };
+        let swa_only = single_swa + multi_swa;
         let global_fp16 = (fp16_kv - swa_only).max(0.0);
         (swa_only + global_fp16 * (272.0 / 512.0), "FP16 SWA + Q8_0 global")
     } else if q8 {

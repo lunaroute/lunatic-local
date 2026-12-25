@@ -15,6 +15,7 @@
   <a href="#everyday-performance">Performance</a> ·
   <a href="#supported-models">Models</a> ·
   <a href="#one-model-two-inference-modes">Decisions</a> ·
+  <a href="#serve-several-models-from-one-address">Proxy</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="recipes/">Recipes</a>
 </p>
@@ -41,6 +42,7 @@
 | [NVIDIA DGX Spark · GB10 128 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | **75 / 205–248** | Code & JSON, plain / DFlash-2 (`267` `UD-IQ2_M`) | `UD-IQ4_XS` |
 | [GeForce RTX 5060 Ti · 16 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md) | **124 / 202** | 128 tokens, plain / MTP | `UD-IQ2_M` |
 | [GeForce RTX 3090 · 24 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx3090.md) | **176 / 256** | 128 tokens, plain / MTP | `UD-IQ4_XS` |
+| [2× / 4× GeForce RTX 3090 · 48 / 96 GB](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx3090.md#4-q8_0-trunk-on-2--4-rtx-3090---tp-2---tp-4---pp-2---tp-2---pp-4---tp-1) | **224 / 318–578** (`2×`) · **284 / 394–782** (`4×`) | Plain / MTP–DFlash-2 (`--tp 2` / `--tp 4`) | `Q8_0` |
 
 NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or MTP). Prompts, quantization, and sampling vary across machines, so these figures aren't a head-to-head comparison.
 
@@ -57,7 +59,9 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | [Translate with Hy-MT3-1.8B](recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) | AMD Radeon 890M | 286 tokens/s total across 16 requests in 8 languages |
 | [Transcribe with Cohere Nano](recipes/asr-arc-b390.md) | Intel Arc B390 | 11 seconds of audio in 52 ms, warm model |
 | [Diarize with Nemotron 3](recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md) | Intel Arc B390 | 120 seconds of audio in 75.83 ms, warm model (1,582× real time) |
+| [Diarize with Nemotron 3](recipes/nemotron-3-diarization/nemotron-3-diarization-rdna35.md) | AMD Radeon 890M | 120 seconds of audio in 169.6 ms, warm model (707× real time) |
 | [Speak with Qwen3-TTS 0.6B CustomVoice](docs/BENCHMARKS.md#qwen3-tts-12hz-text-to-speech-06b--17b-on-apple-silicon) | Apple M4 Max | 67 ms to first audio, 5× real time |
+| [Speak with Qwen3-TTS 0.6B CustomVoice](docs/BENCHMARKS.md#qwen3-tts-12hz-text-to-speech-on-nvidia-ampere-cuda-sm_86-rtx-3090) | NVIDIA RTX 3090 | 26–30 ms to first audio, 15× real time |
 
 </details>
 
@@ -73,14 +77,14 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 
 | Task | Model families |
 | :--- | :--- |
-| **Native tool calling** | [Qwen 3.5 / 3.6](recipes/qwen35-qwen36/), [Qwen 3.8](recipes/qwen38-flash-next/), [Qwen4 and Swift-Qwen4](recipes/qwen4-35b-a3b/), [Inkling-2-Mini](recipes/inkling-2-mini/), [Mistral 5 Nano](recipes/nemochonk-95b-a7b/) |
+| **Native tool calling** | [Qwen 3.5 / 3.6](recipes/qwen35-qwen36/), [Qwen 3.8](recipes/qwen38-flash-next/), [Qwen4 and Swift-Qwen4](recipes/qwen4-35b-a3b/), [Inkling-2-Mini](recipes/inkling-2-mini/), [Mistral 5 Nano](recipes/nemochonk-95b-a7b/) ([multi-GPU TP=2/4 recipe](recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md)) |
 | **Code generation, reasoning, and summaries** | The models above, plus [Nemotron 3 / 3.5](recipes/nemotron-3.5/), [Flint v1.1](recipes/flint-v1.1/), [Muse Glimmer 1.5](recipes/muse-glimmer-1.5/) |
 | **Vision** | [Muse Glimmer 1.5 30B on CUDA](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md#33-native-cuda-multimodal-vision-museglimmer-50-layer-tensor-core-vit--dflash-2-32-node-tree-tp--1) (direct HF safetensors or `mmproj*.gguf`, lazy `0 MiB` idle), plus [vision-capable Qwen and Inkling-2-Mini checkpoints](recipes/vision-mmproj-rtx3090.md) with a matching `mmproj` projector |
 | **Calibrated decisions** | Every general-purpose language model above, or the dedicated **Nemotron-3.5-Decision-8B** encoder |
 | **Text translation** | [Tencent Hy-MT3-1.8B](recipes/hy-mt3-1.8b/) |
 | **Speech to text** | [Cohere Transcribe 2.0 Nano and Full](recipes/cohere-transcribe-2.0/), [Whisper Large v3 and Turbo](recipes/whisper-v3/), [Nemotron 3.5 ASR Streaming](recipes/nemotron-3.5-asr/), [Nemotron 3.5 Transcribe 30B](recipes/nemotron-3.5-transcribe/) |
-| **Speaker diarisation** | [Nemotron-3-Diarization](recipes/nemotron-3-diarization/) on Apple Silicon Metal, Intel Arc Vulkan and NVIDIA Blackwell CUDA (`RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti`): who spoke when, and speaker-labelled transcripts with Cohere Transcribe 2.0 or Nemotron 3.5 ASR ([guide](docs/SPEECH.md#speaker-diarisation)) |
-| **Text to speech** | [Qwen3-TTS-12Hz](docs/SPEECH.md#text-to-speech) 0.6B and 1.7B, with preset voices (CustomVoice) or a reference recording (Base) |
+| **Speaker diarisation** | [Nemotron-3-Diarization](recipes/nemotron-3-diarization/) on Apple Silicon Metal, AMD RDNA 3.5 and Intel Arc Vulkan, and NVIDIA CUDA (`RTX 3090`, `RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti`): who spoke when, and speaker-labelled transcripts with Cohere Transcribe 2.0 or Nemotron 3.5 ASR ([guide](docs/SPEECH.md#speaker-diarisation)) |
+| **Text to speech** | [Qwen3-TTS-12Hz](docs/SPEECH.md#text-to-speech) 0.6B and 1.7B on Apple Silicon Metal, AMD RDNA Vulkan and NVIDIA CUDA, with preset voices (CustomVoice) or a reference recording (Base) ([RTX 3090 recipe](recipes/qwen3-tts-12hz/qwen3-tts-12hz-rtx3090.md)) |
 
 Use `./lunatic-local catalog` to browse model and quantization presets by hardware. `./lunatic-local probe` estimates which ones fit **your** machine. Neither command downloads weights.
 
@@ -152,7 +156,7 @@ Depending on the model and backend, MTP, DFlash, or DSpark propose several token
 | Intel Arc | Vulkan | Xe2 and Xe3, including Panther Lake |
 | CPU | Native speech kernels | Cohere Transcribe 2.0 and Whisper Large v3 / Turbo on x86-64; Qwen3-TTS has a CPU reference mode |
 
-Support varies by model. For example, Qwen3-TTS GPU acceleration requires Apple Silicon, and Nemotron 3.5 Transcribe 30B requires CUDA.
+Support varies by model. For example, Qwen3-TTS GPU acceleration requires Apple Silicon Metal, AMD RDNA Wave32 Vulkan or NVIDIA CUDA (other Vulkan GPUs fall back to the CPU reference), and Nemotron 3.5 Transcribe 30B requires CUDA or AMD RDNA 3/3.5 Vulkan.
 
 ## Quick start
 
@@ -174,11 +178,13 @@ model=./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 
 For a smaller memory budget, see the [16 GB Mac](https://github.com/lunaroute/lunatic-local/blob/main/recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) or [16 GB RTX 5060 Ti](https://github.com/lunaroute/lunatic-local/blob/main/recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md) recipe. Match the agent’s context limit to the server’s `--ctx`.
 
-**Larger MoE models with less RAM:** `serve` can stream routed experts from NVMe for `qwen4exp` and `qwen35moe` GGUFs without lowering the quantization. `--moe-stream auto` is the default; `off` disables streaming and `on` forces it. A positive `--moe-cache-mb <MiB>` also forces streaming under `auto` and caps **expert slots only**, not process RAM. Keep `--moe-cache-bias 0` (default) for lossless routing. `--moe-profile` / `--no-moe-profile` control `<model>.moe.prof`. Keep the first load’s `<model>.moe.qsc` for subsequent starts.
+**Larger MoE models with less RAM:** `serve` can stream routed experts from NVMe for `qwen4exp`, `qwen35moe`, and Apple Silicon `nemochonk` (Mistral 5 Nano 95B) GGUFs without lowering the quantization. `--moe-stream auto` is the default; `off` disables streaming and `on` forces it. A positive `--moe-cache-mb <MiB>` also forces streaming under `auto` and caps **expert slots only**, not process RAM. Keep `--moe-cache-bias 0` (default) for lossless routing. `--moe-profile` / `--no-moe-profile` control `<model>.moe.prof`. Keep the first load’s `<model>.moe.qsc` for subsequent starts.
 
-On Linux integrated Vulkan, run `lunatic-local info model.gguf --ctx 1024 --slots 1` in the same memory scope and with the same options as `serve`. `probe` is an estimate. The loader reserves space for the trunk, context, scratch and staging, then splits large expert pools across Vulkan buffers. Under pressure it can omit extra history banks, an automatic drafter or a sibling vision projector; check the startup report. Bundled sidecars need substantial additional disk space. `LUNATIC_MOE_DIRECT_GGUF=1` selects a smaller sidecar **at creation**, not direct I/O. See [Linux AMD Strix Point measurements](docs/BENCHMARKS.md#linux-vulkan-moe-streaming-on-amd-strix-point), [Linux Arc B390 measurements](docs/BENCHMARKS.md#linux-vulkan-moe-streaming-on-arc-b390) and [16 GiB Apple M4 measurements](docs/BENCHMARKS.md#moe-nvme-expert-streaming-on-16-gib-apple-silicon).
+On Linux integrated Vulkan, run `lunatic-local info model.gguf --ctx 1024 --slots 1` in the same memory scope and with the same options as `serve`. `probe` is an estimate. The loader reserves space for the trunk, context, scratch and staging, then splits large expert pools across Vulkan buffers. Under pressure it can omit extra history banks, an automatic drafter or a sibling vision projector; check the startup report. Bundled sidecars need substantial additional disk space. `LUNATIC_MOE_DIRECT_GGUF=1` selects a smaller sidecar **at creation**, not direct I/O. See [Linux AMD Strix Point measurements](docs/BENCHMARKS.md#linux-vulkan-moe-streaming-on-amd-strix-point), [Linux Arc B390 measurements](docs/BENCHMARKS.md#linux-vulkan-moe-streaming-on-arc-b390), [16 GiB Apple M4 measurements](docs/BENCHMARKS.md#moe-nvme-expert-streaming-on-16-gib-apple-silicon), and the [Mistral 5 Nano Apple Silicon recipe](recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-apple-silicon.md).
 
 **Drafting with streamed experts on Arc B390:** Qwen4 supports [DFlash-2 and prediction-based lookup](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#drafting-with-nvme-expert-streaming). With an 8 GiB expert budget, DFlash-2 improved short Mix-33G Python and JSON decode by 29% and 45% over `--no-draft`, but not prose. [Streamed MTP results](docs/BENCHMARKS.md#qwen4-drafting-with-streamed-experts) are experimental; the Linux Vulkan server disables native MTP when streaming experts.
+
+**Serving several models at one address?** `lunatic-local proxy models.yaml` keeps one base URL for multiple configured model IDs (chat, decisions, transcription, translation and speech). Groups start and stop as a unit so large models can take turns. Direct `serve` instructions above are unchanged; run `lunatic-local quickstart` or `lunatic-local proxy --help`, and see [Serve several models from one address](#serve-several-models-from-one-address).
 
 **3. Run a read-only task with Claude Code.** With the `claude` CLI installed, open a second terminal in a trusted project that has a `README.md`. Check that the server lists your model, then start the agent:
 
@@ -249,6 +255,120 @@ cargo build --release --locked --no-default-features --features cuda --bin lunat
 Use `./target/release/lunatic-local` instead of `./lunatic-local` in the examples.
 
 </details>
+
+## Serve several models from one address
+
+`lunatic-local proxy` serves several configured model IDs at one address, so an agent can use the same base URL for chat, decisions, transcription, translation and speech and choose a model by ID. Each model runs as a supervised `lunatic-local serve` child. A group starts and stops as a unit; groups that share an `exclusive_pool` take turns so large models do not need to fit in memory at once. Direct `lunatic-local serve` instructions are unchanged.
+
+```bash
+./lunatic-local quickstart                           # general agent guide
+# --example-config prints annotated YAML to stdout and writes no file itself.
+# Refuse to overwrite an existing file, then edit paths, flags and groups for this machine:
+(set -o noclobber; ./lunatic-local proxy --example-config > models.yaml) || echo "models.yaml already exists"
+./lunatic-local proxy models.yaml --check
+./lunatic-local proxy models.yaml
+```
+
+`proxy --example-config` needs no config file, hardware probe or installed models. `proxy models.yaml --check` runs the same validation as startup and prints resolved groups, diarizer attachments/copies and warnings; it exits zero on warnings and nonzero on errors. It does not load weights, build `.qsc` / `.asrc` sidecars, bind the configured port or promise the combination fits. Check memory with `lunatic-local info <model> --ctx N` for each model and `probe` for your hardware before serving.
+
+A worked, tested 16 GiB Apple Silicon config — Qwen4, Muse Glimmer, Cohere and Nemotron ASR with diarization, Qwen3-TTS and Hy-MT3 — is at [`recipes/proxy/apple-silicon-m4-16gb.yaml`](recipes/proxy/apple-silicon-m4-16gb.yaml); checkpoint sources and request examples are in [`recipes/proxy/README.md`](recipes/proxy/README.md).
+
+Children inherit the proxy process environment. There is no YAML environment field or variable expansion: put per-model flags in `args`, and set shared variables in the parent shell so `--check` and startup use the same values (for example `LUNATIC_CUDA_DEVICE`, which `--check` also reads for diarizer device eligibility):
+
+```bash
+LUNATIC_CUDA_DEVICE=0 ./lunatic-local proxy models.yaml --check
+LUNATIC_CUDA_DEVICE=0 ./lunatic-local proxy models.yaml
+```
+
+### Configuration (`models.yaml`)
+
+| Field | Default | Meaning |
+| :--- | :--- | :--- |
+| `host` | `127.0.0.1` | IP address to bind. Binding off loopback logs a warning: there is no authentication layer. |
+| `port` | `8080` | Public port, `1`–`65535`. |
+| `default_model` | none | Optional existing model ID used when a request omits `model` or sends `default`. |
+| `wait_timeout_s` | `300` | Positive integer. Caps each request's pre-dispatch wait (queueing, draining and loading) and each group launch. Request wait expiry returns `504`; a group launch timeout returns `503` to waiters. A live response is never cut off to meet this deadline. |
+| `kv_cache_dir` | none | Optional directory for per-model KV cache snapshots (see `models.<id>.kv_cache`). Relative paths resolve from the YAML directory; it is created on demand, so point it at a disk or tmpfs with room for a few hundred MiB per cached model. |
+| `models` | required | Nonempty mapping of model IDs to model settings (`name`, `path`, `ctx`, `args`, `kv_cache`). |
+| `groups` | required | Nonempty mapping of group names to group settings (`models`, `startup`, `exclusive_pool`, `diarizer`). |
+
+Model fields: `path` (required) is a GGUF file or checkpoint directory that the proxy can inspect without loading weights (see the supported types below); `name` is free-form display text and defaults to the ID; `ctx` is an optional positive `u32` for text and decision models (omit to inherit `serve`'s defaults: `2048` for GGUF, `32768` for a directory); `args` is an optional array of `serve` flags, one argument per element (for example `["--tp", "2", "--devices", "0,1"]`). ASR and TTS models do not accept `ctx`. `kv_cache: true` (default `false`, text and decision models only, needs `kv_cache_dir`) makes the child save its conversation KV cache to `<kv_cache_dir>/<id>.kv` when the proxy stops it and reload it when it starts, so switching back to the model skips the cold re-prefill of the agent's history (Qwen4 GPU engines today; see KV Snapshot in `AGENTS.md`). With `kv_cache_dir` set the YAML is authoritative: text children without `kv_cache` get `--kv-snapshot off` even if the parent shell exports `LUNATIC_KV_SNAPSHOT_DIR`.
+
+Group fields: `models` is a nonempty ordered list of model IDs; `startup` is `lazy` (default) or `eager`; `exclusive_pool` is an optional nonblank pool name independent of device names; `diarizer` is optional (`path` to a Nemotron-3-Diarization checkpoint, plus optional `attach_to`).
+
+Rules and validation:
+
+- Keys are unique, nonblank and case-sensitive. Model IDs travel in CLI arguments, URLs and headers, so each is one or more `/`-separated segments matching `[A-Za-z0-9][A-Za-z0-9._:+-]*` (for example `team/qwen4:fast`). `default` is reserved. Group and pool names are arbitrary internal labels.
+- Every model ID belongs to exactly one group. At most one eager group may use an `exclusive_pool`.
+- Paths, including relative paths in child arguments (`--draft`, `--ple`, `--mmproj`, `--moe-profile`, `--kv-snapshot`), resolve from the YAML file's directory, not the caller's working directory. There is no shell or variable expansion. Explicitly configured `--draft`, `--ple` and `--mmproj` paths must exist even alongside `--no-draft` or `--no-mmproj`, so omit disabled input paths. `--moe-profile` and `--kv-snapshot` values `0`, `off`, `false` or `none` pass through unchanged as `serve`'s disable sentinel instead of paths; `--kv-snapshot` and `--moe-profile` need not exist beforehand because the child creates them at shutdown.
+- `args` accepts known `serve` options and their arity only. Extra positionals, duplicates, missing values, `--help` / `--version`, other modes and overrides of `--host`, `--port`, `--served-model-name`, `--ctx` or `--diarizer` are rejected. Backend-specific weight and runtime validation stays in `serve`.
+- `path` must be inspectable without loading weights: ASR (Cohere, Whisper or Nemotron 3.5), TTS (Qwen3-TTS), a NemoChonk directory, a Qwen4 or Inkling HF directory, or a GGUF architecture `mistral3` (Nemotron-3.5-Decision), `qwen4` / `qwen4exp`, `qwen35` / `qwen35moe`, `flint`, `muse-glimmer`, `hunyuan-dense`, `nemotron_h` / `nemotron_h_moe` or `inkling2` / `inkling2_loop`. Other paths — for example a NemoChonk GGUF or a Qwen3.5 HF directory — are rejected by `--check` and startup even when `serve` can load them directly.
+- Unknown fields, duplicate keys, multiple YAML documents and broken references are errors. Diagnostics name the field and offending ID.
+
+### Groups, pools, memory and diarizers
+
+- Members of a group start in listed order; requests wait until every child is ready. A partial launch, startup timeout or invalid readiness reply stops and reaps the whole attempted group, marks it `failed` and returns `503` to its waiters. A later request can retry from cold.
+- A request holds a lease on its whole group through the last response byte. A switch waits for every lease, then stops and reaps all old children before starting the replacement. Groups in one pool never overlap, a live response is never interrupted to meet a switch deadline, and queued requests are served fairly in arrival order (if switch waiters cancel or time out, the resident group resumes without restarting).
+- An unpooled group stays resident after its first lazy load; there is no idle eviction. Put a group in an `exclusive_pool` to let another group reclaim its memory. `eager` loads at proxy start, but a pooled eager group can still be replaced by a later request.
+- The proxy does not estimate memory or schedule groups automatically. Plan the simultaneous footprint of each group (members start together) with `info` and choose `ctx`, quantization and flags for this machine. A pooled switch frees the old process's memory before the replacement loads; `.qsc`, `.asrc`, TTS caches and profiles stay on disk, so only process-local KV and warm state are lost.
+- **Small-machine setup:** in the sample config, move the `audio` group into `exclusive_pool: large` so requesting any audio member replaces the resident large LLM with the whole audio group.
+- `diarizer` is optional on any group. `path` must be a valid Nemotron-3-Diarization checkpoint. Omitting `attach_to` considers every ASR member; `attach_to` must be a nonempty list of distinct ASR IDs from that group and narrows eligibility. Non-ASR targets, out-of-group IDs and bad checkpoints are configuration errors.
+- Each eligible selected ASR child loads its own separate diarizer copy; `--check` reports the copy count so you can limit it with `attach_to`. Automatic attachment is validated on Apple Silicon Metal, AMD RDNA 3/3.5 and Intel Arc Vulkan (device 0), and NVIDIA Blackwell `sm_120a` (following `serve` device selection, including `--device` and `LUNATIC_CUDA_DEVICE`). On a CPU-only host (or `--device cpu`) the configured diarizer is skipped with `unsupported_backend`. Incompatible or unconfirmed devices log a warning and skip attachment; ordinary ASR remains available unless the child itself fails to load, which fails the group.
+- Effective configuration appears under each ASR model's `capabilities.audio_diarization` even before first load: `{"supported":true}` or `{"supported":false,"reason":"..."}` with `estimated_word_timestamps`, `not_configured`, `not_selected`, `unsupported_backend` or `unvalidated_device`. Supported means configured, not resident. A diarised request is `response_format=diarized_json`, or `verbose_json` with `diarize=true`, `1` or `yes` (same as `asr_http`). Unsupported diarisation requests return `400` before switching groups.
+
+### Discovery and selection
+
+- `GET /v1/models` and `/models` list all configured IDs in stable order with the existing list envelope, first/last IDs, display name, context where applicable, surfaces and known capabilities. Single-ID routes (`GET /v1/models/{id}`, `/models/{id}`, percent-decoded) are preserved; `GET /v1/models/default` (also `/models/default`) resolves `default_model` or the sole model, otherwise `404`. File paths and raw child flags are never exposed.
+- `status.value` is `unloaded`, `loading`, `loaded`, `draining` or `failed`. Cold entries come from ASR/TTS inspectors and GGUF/checkpoint metadata; live entries use the child's `/v1/models` and overlay the public ID, display name, proxy state and effective diarization. Runtime-only claims are discarded on unload. GETs never start a model.
+- `GET /props` and `/v1/props` describe the default text model (or the sole text-like model when no text default exists), using the configured default only if it supports text. Known properties are returned while cold, live child properties when ready, and only `{"models_autoload":true}` when ambiguous or audio-only. `models_autoload` is always `true` here. Decision-only models count as text-like for `/props`. `/props` never picks the most recently loaded model or starts one.
+- `GET /health` reports proxy liveness, not whether every lazy model is running: `starting` during eager activation, `degraded` after group failures, otherwise `ok` (HTTP 200 while accepting requests). Failures do not block unrelated groups.
+- POST paths: `/v1/completions`, `/v1/chat/completions`, `/v1/responses`, `/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/decisions`, `/decisions`, `/v1/systemone`, `/systemone`, `/v1/audio/transcriptions`, `/v1/audio/translations` and `/v1/audio/speech`. Unknown routes return `404`; there is no generic forwarding.
+- Selectors: the JSON top-level `model`; the SystemOne multipart `request` JSON's `model`; the audio multipart form field `model`; ASR raw audio also accepts query `model`, with a nonempty form field overriding it. Explicit unknown ID → `404`; wrong surface or malformed selector → `400`. Omitted or `default` chooses `default_model` if it supports the endpoint, otherwise the sole compatible model; if ambiguous or none, `400` asks for a model ID. The proxy never substitutes a different model.
+- Route, body size, framing needed for routing, selector, surface and ASR task/diarisation compatibility are validated before eviction. Endpoint-specific validation stays in the child: a bad prompt, voice, codec, streaming option or audio file can still cause a switch and a child-side `4xx`.
+
+### Limits, relay, failures and shutdown
+
+- Admission limits: at most `64` concurrent POST requests and `512 MiB` of concurrently reserved upload bytes (a request reserves its `Content-Length`, or the endpoint cap for chunked bodies). Exhausted admission returns `503`. Request body caps are `32 MiB` for text/decisions, `256 MiB` for ASR transcriptions/translations and `16 MiB` for TTS; oversize bodies return `413`. `wait_timeout_s` applies only before dispatch (`504` on request wait expiry, `503` on group launch timeout); no new proxy generation timeout runs after dispatch.
+- The proxy relays the original body bytes, path and query with a recomputed `Content-Length`. It forwards `Content-Type` (including multipart boundaries), `X-Session-Id`, `X-Lunatic-Session` and `Typesafe-Danger-Zone-Images`; it strips connection-specific headers, caller credentials and `Host`. Status, end-to-end headers (including prefix-cache metrics) and body stream back immediately; SSE and PCM stream with backpressure and the proxy never replays inference. Broken upstream before headers → `502`; broken stream after headers stays an error. A clean HTTP EOF stays clean (no SSE terminator is synthesized).
+- Client half-close is not supported: a client FIN cancels the connection even before upstream response headers, so do not half-close the write side before reading a response.
+- A crashed child makes its group unavailable: drain live responses, then clean up siblings. If a text worker fails while its HTTP listener stays up, an upstream `503` or unexpected transport failure checks that same child's `/health` with a short timeout; the original result is forwarded, and a failed health check is handled as a crash after draining. Stale checks from an old child are ignored. Ordinary application errors do not trigger background polling or restarts.
+- Children are launched as the current executable with `serve <path> --host 127.0.0.1 --port 0 --served-model-name <id>` plus resolved flags and inherit the proxy process environment (for example `LUNATIC_CUDA_DEVICE`). There is no YAML environment mapping; requests cannot set flags, paths, ports, executables or environment variables. Configuration is local and trusted.
+- `SIGINT` or `SIGTERM` stops admission, rejects queued requests with `503`, allows a bounded drain, then terminates and reaps every child (including those still loading). Bounds: HTTP connections get up to `2 s` for graceful shutdown and up to `2 s` more to finish connection cleanup, a group with live leases gets at most a `30 s` lease grace, and each child gets `SIGTERM` with up to `10 s` before `SIGKILL`. If an exit cannot be confirmed, the pool blocks rather than risking overlapping groups. Children also exit if the parent disappears.
+- Lifecycle logs go to stderr: group loading/loaded/stopped/failed transitions with elapsed times, child exit causes and the received signal. Prompts, uploads, credentials and full child argv are never logged.
+
+### Try the proxy
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/models    # status.value: unloaded / loading / loaded / draining / failed
+
+# First request loads the coding group and chats with qwen4.
+curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"qwen4", "temperature":0, "max_tokens":64,
+  "messages":[{"role":"user","content":"Say hello."}]
+}'
+
+# Transcribe with cohere (add -F response_format=diarized_json for speaker labels).
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@audio.wav -F model=cohere
+
+# Speech synthesis with the configured TTS model (add --cpu to its args on hosts without Metal).
+curl -fsS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' -d '{
+  "model":"tts", "input":"Hello from lunatic-local.", "voice":"ryan", "language":"english", "response_format":"wav"
+}' --output welcome.wav
+
+# HY-MT3 translation uses chat completions, not /v1/audio/translations.
+curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"hy-mt3", "temperature":0, "max_tokens":256,
+  "messages":[{"role":"user","content":"Translate into English: ..."}]
+}'
+
+# Switching to flint drains qwen4 after its live response finishes, then replaces it.
+curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"flint", "temperature":0, "max_tokens":64,
+  "messages":[{"role":"user","content":"Say hello."}]
+}'
+curl -fsS http://127.0.0.1:8080/v1/models
+```
 
 ## Guides and reference
 

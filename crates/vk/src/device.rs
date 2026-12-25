@@ -3,7 +3,7 @@ use ash::vk;
 use crate::pipe::Buf;
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub(crate) type PipeKey = (u64, usize, u32, u32, Option<u32>, Vec<(u32, u32)>);
 
@@ -21,7 +21,7 @@ pub struct CoopMatCaps {
 pub struct Gpu {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
-    pub device: ash::Device,
+    pub device: Arc<ash::Device>,
     pub physical: vk::PhysicalDevice,
     pub queue: vk::Queue,
     pub queue_family: u32,
@@ -319,7 +319,7 @@ impl Gpu {
                     dev_info = dev_info.push_next(&mut af_enable);
                 }
             }
-            let device = instance.create_device(physical, &dev_info, None)?;
+            let device = Arc::new(instance.create_device(physical, &dev_info, None)?);
             let queue = device.get_device_queue(queue_family, 0);
 
             let cmd_pool = device.create_command_pool(
@@ -380,6 +380,10 @@ impl Gpu {
 
     pub fn is_integrated(&self) -> bool {
         self.props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+    }
+
+    pub fn device_name(&self) -> String {
+        cstr(&self.props.device_name)
     }
 
     pub fn info(&self) -> String {
@@ -556,7 +560,7 @@ fn import_size(enabled: bool, flags: vk::ExternalMemoryFeatureFlags, size: u64, 
 
 // Own both Vulkan objects and the mapping, including during partial construction.
 pub(crate) struct HostImport {
-    device: ash::Device,
+    device: Arc<ash::Device>,
     buffer: vk::Buffer,
     mem: vk::DeviceMemory,
     mapping: Option<(usize, usize)>,

@@ -10,11 +10,28 @@ pub mod diar;
 pub mod diar_format;
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 pub mod tts_http;
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+pub mod proxy;
 pub mod budget;
 pub mod catalog;
 #[cfg(feature = "cuda")]
 pub mod glimmer_bench_cuda;
 pub mod probe;
+
+/// File `serve --kv-snapshot` uses for `model_id` under `dir` (the proxy's `kv_cache_dir`, or
+/// `LUNATIC_KV_SNAPSHOT_DIR`): IDs may contain `/` and `:`, which file names cannot.
+pub fn kv_snapshot_file(dir: &std::path::Path, model_id: &str) -> std::path::PathBuf {
+    let safe: String = model_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    dir.join(format!("{safe}.kv"))
+}
+
+/// `serve` treats these `--kv-snapshot` values as disabled instead of a path.
+pub fn kv_snapshot_disabled(value: &str) -> bool {
+    matches!(value.trim(), "0" | "off" | "false" | "none")
+}
 
 pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
@@ -55,6 +72,8 @@ pub enum HelpTopic {
     Diarize,
     Speak,
     Sidecar,
+    Quickstart,
+    Proxy,
 }
 
 fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
@@ -68,6 +87,8 @@ fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
         "diarize" => Some(HelpTopic::Diarize),
         "speak" => Some(HelpTopic::Speak),
         "sidecar" => Some(HelpTopic::Sidecar),
+        "quickstart" => Some(HelpTopic::Quickstart),
+        "proxy" => Some(HelpTopic::Proxy),
         _ => None,
     }
 }
@@ -104,9 +125,11 @@ COMMANDS:
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
-                                  --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / Intel Vulkan / Blackwell CUDA)
-  diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / Intel Vulkan / Blackwell CUDA)
-  speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal + CPU oracle)
+                                  --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
+  diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
+  speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA Vulkan / NVIDIA CUDA + CPU oracle)
+  quickstart                      Print the general agent guide (probe, info, serve, discovery & proxy YAML)
+  proxy <config.yaml>             Serve several configured model IDs at one address (--example-config, --check)
   help [command]                  Show general help or detailed help for a specific command
 
 GLOBAL OPTIONS:
@@ -125,6 +148,8 @@ KEY `serve` OPTIONS:
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
   --reasoning-effort <LEVEL>      Default reasoning effort: none | minimal | low | medium | high | xhigh | max
+  --default-temperature <T>       Temperature for requests that omit `temperature` [default: 1.0,
+                                  matching OpenAI / Anthropic]; `0` restores greedy decoding
   --served-model-name <NAME>      Override advertised model ID in /v1/models and API responses
   --mmproj <MMPROJ.gguf>          Explicit multimodal ViT projector GGUF (auto-discovered if sibling exists)
   --no-mmproj                     Disable automatic sibling mmproj vision loading
@@ -143,6 +168,8 @@ KEY `serve` OPTIONS:
   --moe-cache-bias <FLOAT>        Optional tail-rank (ranks 5..8) residency tie-breaker (e.g. 0.35; 0 = lossless) [default: 0]
   --moe-profile <PATH>            Explicit persistent MoE routing stats profile path [default: <model>.moe.prof]
   --no-moe-profile                Disable reading and writing persistent <model>.moe.prof routing telemetry
+  --kv-snapshot <PATH>           Qwen4 GPU: save the active conversation's KV cache + anchors to PATH at shutdown and reload it at startup
+                                  (off disables; or set LUNATIC_KV_SNAPSHOT_DIR for <dir>/<model name>.kv; proxy: kv_cache_dir + kv_cache)
 
 HTTP ENDPOINTS (`lunatic-local serve`):
   GET  /v1/models                 Active model ID, supported surfaces (`chat`, `decisions`, `systemone`), vision status
@@ -236,7 +263,7 @@ DESCRIPTION:
   (not Turbo) also supports /v1/audio/translations to English. Check GET /v1/models for surfaces.
   ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>,
   --device <N|cpu> (CPU Cohere Nano works on x86_64 without a GPU).
-  --diarizer <diar_dir> (Apple Silicon Metal, Intel Arc Vulkan or NVIDIA Blackwell CUDA; Cohere or Nemotron ASR) also loads
+  --diarizer <diar_dir> (Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan or NVIDIA CUDA; Cohere or Nemotron ASR) also loads
   Nemotron-3-Diarization: response_format=diarized_json, or verbose_json with diarize=true, labels words
   and turns with speakers.
 
@@ -247,6 +274,8 @@ OPTIONS:
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
+  --default-temperature <T>       Temperature when a request omits `temperature` (default `1.0`, as in
+                                  the OpenAI / Anthropic APIs); `0` keeps greedy decoding
   --served-model-name <NAME>      Override advertised model ID in `/v1/models` and API responses
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
@@ -312,8 +341,8 @@ USAGE:
 
 DESCRIPTION:
   Synthesizes 24 kHz mono PCM16 WAV speech using Qwen3-TTS-12Hz (0.6B/1.7B Base X-vector
-  voice cloning or CustomVoice preset speakers). Currently accelerated on Apple Silicon Metal
-  with a pure-Rust CPU FP32 reference oracle (`--cpu`).
+  voice cloning or CustomVoice preset speakers). Accelerated on Apple Silicon Metal (macOS)
+  and NVIDIA CUDA (Linux), with a pure-Rust CPU FP32 reference oracle (`--cpu`).
 
 OPTIONS:
   --out <FILE>                    Output WAV file path [default: out.wav]
@@ -377,7 +406,7 @@ OPTIONS:
                       Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
   --mode <mode>       Cohere: verbatim (default) or clean
   --max-tokens <N>    Cohere / Whisper: maximum generated tokens per chunk (default 448)
-  --diarizer <dir>    Apple Silicon Metal / Intel Vulkan / NVIDIA Blackwell CUDA: label speakers with Nemotron-3-Diarization
+  --diarizer <dir>    Apple Silicon Metal / AMD RDNA / Intel Arc Vulkan / NVIDIA CUDA: label speakers with Nemotron-3-Diarization
                       (Cohere and Nemotron ASR only; Whisper word times are estimated)
   --response-format <f>  With --diarizer: text (`Speaker A:` turns, default),
                       verbose_json or diarized_json
@@ -391,7 +420,7 @@ USAGE:
 
 DESCRIPTION:
   Finds who spoke when with Nemotron-3-Diarization (up to 8 speakers, lettered A, B, ...) on
-  Apple Silicon Metal, Intel Arc Vulkan and NVIDIA Blackwell CUDA (RTX PRO 6000 / RTX 5090 / RTX 5060 Ti). Decodes
+  Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA (RTX 3090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti). Decodes
   audio the same way `transcribe` does (WAV at any rate or channel count; MP3, M4A, OGG, Opus
   and WebM through ffmpeg). Prints timing to stderr and the speaker segments to stdout. For a
   transcript with speakers, use `lunatic-local transcribe <asr_dir> --diarizer <diar_dir> <audio>`.
@@ -404,6 +433,48 @@ OPTIONS:
                                   nobody reaches S keeps its main speaker [default: 5]
   --probs-out <FILE>              Also write per-frame speaker probabilities as NPY (`<f4`, shape (n, 8))
   --threshold and --min-speaker-s apply to `diarize` only; `transcribe` and `serve` use the defaults.
+"
+        ),
+        HelpTopic::Quickstart => format!(
+            "{ver} — Agent quickstart
+
+GENERAL WORKFLOW:
+  lunatic-local probe [--json]                Detect this machine's hardware and runnable models
+  lunatic-local catalog                       List supported models and quantizations
+  lunatic-local info <model> --ctx N          Check the memory budget before loading
+  lunatic-local serve <model> --port 8080 --ctx 8192
+                                              Serve one model; poll GET /v1/models (or /props) until HTTP 200
+  GET /v1/models reports the model ID, context window, surfaces and capabilities.
+
+PROXY MODE (one address, several configured model IDs):
+  (set -o noclobber; lunatic-local proxy --example-config > models.yaml)   # new file only, refuses overwrite; edit it first
+  lunatic-local proxy models.yaml --check             # validate paths, metadata, flags and diarizer eligibility
+  lunatic-local proxy models.yaml                     # serve the configured models
+  YAML fields: models, groups, startup (lazy|eager), exclusive_pool, diarizer, default_model,
+  host (default 127.0.0.1), port (default 8080) and wait_timeout_s (default 300).
+  Request a model by its configured ID; GET /v1/models never starts a model.
+  Children inherit the proxy environment (no YAML env field); set variables such as
+  LUNATIC_CUDA_DEVICE in the parent shell before both --check and startup.
+"
+        ),
+        HelpTopic::Proxy => format!(
+            "{ver} — `proxy` command
+
+USAGE:
+  lunatic-local proxy <config.yaml> --check
+  lunatic-local proxy --example-config
+  lunatic-local proxy <config.yaml>
+
+DESCRIPTION:
+  Serve several configured model IDs at one address. `--example-config` prints one annotated YAML
+  document to stdout and needs no config file, hardware probe or installed models. `--check`
+  validates the same YAML, paths and flags as startup and reports resolved groups, diarizer
+  attachments/copies and warnings without loading weights, building sidecars or binding ports.
+  YAML fields: models, groups, startup (lazy|eager), exclusive_pool, diarizer, default_model,
+  host (default 127.0.0.1), port (default 8080) and wait_timeout_s (default 300).
+  Request a model by its configured ID; GET /v1/models reports residency and never starts a
+  model. Children inherit the proxy environment (no YAML env field); set variables such as
+  LUNATIC_CUDA_DEVICE in the parent shell before both --check and startup.
 "
         ),
         HelpTopic::Bench => format!(
@@ -558,6 +629,7 @@ mod tests {
         assert!(overview.contains("/v1/decisions"));
         assert!(overview.contains("/v1/chat/completions"));
         assert!(render_help(HelpTopic::Serve).contains("--reasoning-effort"));
+        assert!(render_help(HelpTopic::Serve).contains("--default-temperature <T>"));
         assert!(render_help(HelpTopic::Transcribe).contains("--device <N|cpu>"));
     }
 
@@ -577,5 +649,22 @@ mod tests {
         let t = render_help(HelpTopic::Transcribe);
         assert!(t.contains("--diarizer <dir>") && t.contains("--response-format"));
         assert!(render_help(HelpTopic::Serve).contains("--diarizer <diar_dir>"));
+    }
+
+    #[test]
+    fn quickstart_is_guidance() {
+        use super::{detect_help_topic, render_help, HelpTopic};
+        let v = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
+        assert_eq!(detect_help_topic(&v(&["quickstart", "--help"])), Some(HelpTopic::Quickstart));
+        assert_eq!(detect_help_topic(&v(&["proxy", "--help"])), Some(HelpTopic::Proxy));
+        assert_eq!(detect_help_topic(&v(&["help", "proxy"])), Some(HelpTopic::Proxy));
+        let guide = render_help(HelpTopic::Quickstart);
+        assert!(guide.contains("probe") && guide.contains("serve") && guide.contains("proxy --example-config"));
+        assert!(guide.contains("/v1/models"));
+        for field in ["models", "groups", "startup", "exclusive_pool", "diarizer"] {
+            assert!(guide.contains(field), "quickstart lacks {field}");
+        }
+        assert!(render_help(HelpTopic::Proxy).contains("--check"));
+        assert!(render_help(HelpTopic::Overview).contains("proxy <config.yaml>"));
     }
 }

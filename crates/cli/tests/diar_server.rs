@@ -1,4 +1,4 @@
-//! Live `lunatic-local serve --diarizer` test on Metal, Intel Vulkan and CUDA. Needs COHERE_DIR (Cohere Transcribe 2.0 Full),
+//! Live `lunatic-local serve --diarizer` test on Metal, AMD RDNA / Intel Vulkan and CUDA. Needs COHERE_DIR (Cohere Transcribe 2.0 Full),
 //! NEMOTRON_DIAR_DIR (model) and NEMOTRON_DIAR_REF (reference clips root with lisp2m/audio.wav); prints
 //! `SKIP: <VAR> unset` and returns when one is unset.
 #![cfg(any(feature = "cuda", feature = "vulkan"))]

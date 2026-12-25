@@ -522,3 +522,45 @@ fn reembed_longer_file_clears_graphs() -> Result<()> {
     assert!(r2.probs.iter().flatten().all(|p| p.is_finite()));
     Ok(())
 }
+
+/// GPU log-mel (`diar_mel_f16`) must match `MelFrontend::extract_raw_frames` in F16.
+#[test]
+fn gpu_mel_matches_cpu_frontend() -> Result<()> {
+    let Some((dev, _, _, _)) = maybe_gpu() else { return Ok(()); };
+    let Some(model_dir) = env_model_dir() else { return Ok(()); };
+    let eng = Nemotron3DiarCuda::load(&model_dir, Some(dev.ordinal()))?;
+    let mel = model::cohere_audio::MelFrontend::new(None, None);
+    // 1.5 s deterministic pseudo-speech with silence at the start (exercises centre padding).
+    let pcm: Vec<f32> = (0usize..1_600_000usize)
+        .map(|i| {
+            let t = i as f32 / 16_000.0;
+            let env = if i < 1_600 || i > 1_590_000 { 0.0 } else { 0.5 };
+            env * ((t * 440.0 * 2.0 * std::f32::consts::PI).sin() * 0.6
+                + (t * 1_237.0 * 2.0 * std::f32::consts::PI).sin() * 0.3
+                + ((i.wrapping_mul(2_654_435_761) >> 16) as i16 as f32 / 32_768.0) * 0.2)
+        })
+        .collect();
+    let cases = [(0usize, 150usize), (0, 34), (340, 200), (1_207, 293), (2_400, 100), (0, 2_720), (2_720, 2_720), (5_440, 2_720), (8_160, 1_000), (9_900, 300)];
+    for (f0, rows) in cases {
+        let mut cpu_f32 = mel.extract_raw_frames(&pcm, f0, rows);
+        cpu_f32.resize(rows * 128, 0.0); // engine pads missing tail rows with zeros
+        assert_eq!(cpu_f32.len(), rows * 128, "case f0={f0} rows={rows}");
+        let cpu_bits: Vec<u16> = cpu_f32.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
+        let gpu_bits = eng.mel_chunk_f16_gpu(&pcm, f0, rows)?;
+        assert_eq!(gpu_bits.len(), cpu_bits.len());
+        let mut worst = 0.0f32;
+        let mut worst_at = 0usize;
+        let mut ndiff = 0usize;
+        for (i, (c, g)) in cpu_bits.iter().zip(&gpu_bits).enumerate() {
+            let d = (f16::from_bits(*c).to_f32() - f16::from_bits(*g).to_f32()).abs();
+            if d > worst {
+                worst = d;
+                worst_at = i;
+            }
+            if cpu_bits[i] != gpu_bits[i] { ndiff += 1; }
+        }
+        println!("mel f0={f0} rows={rows}: max |diff| {worst:.6} at {worst_at} ndiff={ndiff}/{}", cpu_bits.len());
+        assert!(worst < 2e-2, "GPU mel vs CPU f0={f0} rows={rows}: max abs diff {worst} at {worst_at}");
+    }
+    Ok(())
+}

@@ -74,6 +74,7 @@ pub fn serve_tts_http(
     engine: TtsEngine,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr).with_context(|| format!("bind {bind_addr}"))?;
+    serve::http::report_proxy_addr(listener.local_addr()?)?;
     let info = Arc::new(engine.info().clone());
     let engine = Arc::new(Mutex::new(engine));
     println!(

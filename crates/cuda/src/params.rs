@@ -2040,6 +2040,58 @@ const _: () = assert!(std::mem::size_of::<AsrOpArgs>() == 88);
 
 impl_kargs!(AsrGemmArgs, AsrOpArgs);
 
+/// `diar_mel_f16` (GPU log-mel rFFT frontend for Nemotron-3-Diarization) kernel arguments.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiarMelArgs {
+    pub pcm: DPtr,       // const float* (uploaded pcm slice starting at `pcm_lo`)
+    pub out: DPtr,       // uint16_t* f16 log-mel [rows, 128]
+    pub window: DPtr,    // const float* [512]
+    pub tw_re: DPtr,     // const float* [255]  (256-pt complex FFT twiddles)
+    pub tw_im: DPtr,     // const float* [255]
+    pub bit_rev: DPtr,   // const uint16_t* [256]
+    pub unpack_re: DPtr, // const float* [257]  (W_512^k)
+    pub unpack_im: DPtr, // const float* [257]
+    pub fb: DPtr,        // const float* [128, 257]
+    pub ranges: DPtr,    // const uint16_t* [128, 2]
+    pub pcm_lo: i64,     // global sample index of pcm[0]
+    pub pcm_len: i32,    // full recording sample count
+    pub f0: i32,         // first mel frame index (global)
+    pub rows: i32,       // mel frames in this chunk
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<DiarMelArgs>() == 104);
+
+/// Generic Qwen3-TTS CUDA kernel argument struct (`tts_ops.cu`): 8 pointers, 8 u32, 4 f32.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TtsOpArgs {
+    pub b0: DPtr,
+    pub b1: DPtr,
+    pub b2: DPtr,
+    pub b3: DPtr,
+    pub b4: DPtr,
+    pub b5: DPtr,
+    pub b6: DPtr,
+    pub b7: DPtr,
+    pub a0: u32,
+    pub a1: u32,
+    pub a2: u32,
+    pub a3: u32,
+    pub a4: u32,
+    pub a5: u32,
+    pub a6: u32,
+    pub a7: u32,
+    pub f0: f32,
+    pub f1: f32,
+    pub f2: f32,
+    pub f3: f32,
+}
+const _: () = assert!(std::mem::size_of::<TtsOpArgs>() == 112);
+
+impl_kargs!(TtsOpArgs);
+impl_kargs!(DiarMelArgs);
+
 // ===================== NemoChonk (`Mistral 5` / `nc_*`) Kernel Argument Structs =====================
 
 #[repr(C)]
@@ -2341,6 +2393,63 @@ const _: () = assert!(std::mem::size_of::<NcMoeReduceNormArgs>() == 48);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct NcDsaTopkGatherArgs {
+    pub state: DPtr,
+    pub local_topk: DPtr,    // const i32* [rows, k_local]
+    pub local_scores: DPtr,  // const u16* [rows, score_stride]
+    pub remote_inbox_base: DPtr, // uint2* (TP4 shared inbox / TP2 peer inbox)
+    pub local_inbox_base: DPtr,  // uint2* (TP2 own inbox)
+    pub remote_flags: DPtr,
+    pub local_flags: DPtr,
+    pub rank: i32,
+    pub n_ranks: i32,
+    pub rows: i32,
+    pub k_local: i32,
+    pub score_stride: i32,
+    pub key_offset: i32,
+    pub valid_len: i32,
+    pub slot_stride_elems: i32,
+    pub sync_idx: i32,
+    pub syncs_per_step: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcDsaTopkGatherArgs>() == 96);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcDsaTopkMergeArgs {
+    pub state: DPtr,
+    pub remote_inbox_base: DPtr,
+    pub local_inbox_base: DPtr,
+    pub remote_flags: DPtr,
+    pub local_flags: DPtr,
+    pub topk_out: DPtr, // i32* [rows, topk]
+    pub rank: i32,
+    pub n_ranks: i32,
+    pub rows: i32,
+    pub k_local: i32,
+    pub topk: i32,
+    pub slot_stride_elems: i32,
+    pub sync_idx: i32,
+    pub syncs_per_step: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcDsaTopkMergeArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeFusedArgs {
+    pub shared: DPtr,  // const bf16* [m, dim] (dst when unpacking)
+    pub latent: DPtr,  // const bf16* [m, latent_dim] (dst when unpacking)
+    pub fused: DPtr,   // bf16* [m, dim + latent]
+    pub m: i32,
+    pub dim: i32,
+    pub latent_dim: i32,
+    pub pack: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeFusedArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct NcMtpFuseNormCatArgs {
     pub tok_ids: DPtr,   // const i32* [num_tokens] (if 0, uses tok_slot)
     pub embed_w: DPtr,   // const bf16* [vocab_size, dim]
@@ -2422,6 +2531,9 @@ impl_kargs!(
     NcMoeMxfp4Args,
     NcBf16QscaleMxfp8Args,
     NcMoeReduceNormArgs,
+    NcMoeFusedArgs,
+    NcDsaTopkGatherArgs,
+    NcDsaTopkMergeArgs,
     NcMtpFuseNormCatArgs,
     NcPlainAddRmsNormArgs,
     NcMoeDedupBuildArgs,
@@ -2477,7 +2589,7 @@ pub struct GlimmerAttnArgs {
     pub n_head: i32,
     pub n_kv: i32,
     pub n_swa: i32,            // 0 = global NoPE, >0 = sliding window (2048)
-    pub split_k_and_flags: i32,// [15:0]=split_k, bit 16=kv_q8, bit 17=use_rope, bit 18=fused_qkvg, bit 19=wide_q256, bit 20=bf16_io
+    pub split_k_and_flags: i32,// [15:0]=split_k, bit 16=kv_q8, bit 17=use_rope, bit 18=fused_qkvg, bit 19=wide_q256, bit 20=bf16_io, bit 21=paged_batched
     pub gate_row_stride: i32,  // elements between token rows in gate_in (f32, or bf16 when bit 20 is set)
     pub eps: f32,
     pub rope_base: f32,

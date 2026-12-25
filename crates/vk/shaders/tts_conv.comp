@@ -1,0 +1,613 @@
+#version 460
+// Qwen3-TTS-12Hz Vulkan convolution kernels: tiled causal conv1d (OP 25), tiled overlap-add /
+// stateless transposed convs (OP 26/27), depthwise conv1d (OP 12), history tail snapshot (OP 11)
+// and the legacy untiled conv/convt ops (OP 10/16/17).
+#extension GL_GOOGLE_include_directive : require
+#include "tts_common.glsl"
+
+layout(local_size_x_id = 2) in;
+layout(constant_id = 0) const uint OP = 0u;
+
+// x tile: transposed [c][r] with stride 192 for OP 25, stride 40 for OP 26, stride 32 for OP 27.
+shared float shf[5120];
+// Weight tiles (vec4 = 4 consecutive output channels, one aligned f16x4 global load each):
+// OP 25 uses 2 * 16 * k * 4 vec4 (k <= 8 -> 1024), OP 26 uses 2 * 32 * 8 = 512, OP 27 uses 32 * 8 = 256.
+shared vec4 shw4[1024];
+
+void main() {
+    // =========================================================================
+    // OP 10: Race-free Causal Conv1d step (reads immutable hist + x, writes out)
+    // w layout: REPACKED [out_c, k, in_c] in f16. BT=4 timesteps per subgroup.
+    // bufs: [hist(f32 [pad, in_c]), x(f32 [t, in_c]), w(f16), bias(f32), out(f32 [t, out_c])]
+    // n0=in_c, n1=out_c, n2=k, n3=dilation, n4=t_len, n5=pad
+    // grid: (ceil(out_c / 4), ceil(t_len / 4), 1), wg: 128
+    // =========================================================================
+    if (OP == 10u) {
+        uint o = WGX * 4u + SG;
+        uint t_base = WGY * 4u;
+        uint in_c = pc.n0;
+        uint out_c = pc.n1;
+        uint k = pc.n2;
+        uint dil = pc.n3;
+        uint t_len = pc.n4;
+        uint pad = pc.n5;
+        if (o >= out_c || t_base >= t_len) return;
+        uint m_cnt = min(4u, t_len - t_base);
+        uint ic4 = ((in_c & 3u) == 0u) ? in_c : 0u;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint ki = 0u; ki < k; ++ki) {
+            // channel-major weight layout: w[(ic * k + ki) * out_c + o]
+            uint wk = ki * out_c + o;
+            uint s0 = t_base + ki * dil;
+            uint s1 = s0 + 1u;
+            uint s2 = s0 + 2u;
+            uint s3 = s0 + 3u;
+            for (uint ic = LANE * 4u; ic < ic4; ic += 128u) {
+                uint wb = wk + ic * k * out_c;
+                vec4 wf = vec4(float(h2[wb]), float(h2[wb + k * out_c]),
+                               float(h2[wb + 2u * k * out_c]), float(h2[wb + 3u * k * out_c]));
+                if (s0 < pad) {
+                    uint b = s0 * in_c + ic;
+                    a0 += dot(wf, vec4(b0f[b], b0f[b + 1u], b0f[b + 2u], b0f[b + 3u]));
+                } else {
+                    uint b = (s0 - pad) * in_c + ic;
+                    a0 += dot(wf, vec4(b1f[b], b1f[b + 1u], b1f[b + 2u], b1f[b + 3u]));
+                }
+                if (m_cnt > 1u) {
+                    if (s1 < pad) {
+                        uint b = s1 * in_c + ic;
+                        a1 += dot(wf, vec4(b0f[b], b0f[b + 1u], b0f[b + 2u], b0f[b + 3u]));
+                    } else {
+                        uint b = (s1 - pad) * in_c + ic;
+                        a1 += dot(wf, vec4(b1f[b], b1f[b + 1u], b1f[b + 2u], b1f[b + 3u]));
+                    }
+                }
+                if (m_cnt > 2u) {
+                    if (s2 < pad) {
+                        uint b = s2 * in_c + ic;
+                        a2 += dot(wf, vec4(b0f[b], b0f[b + 1u], b0f[b + 2u], b0f[b + 3u]));
+                    } else {
+                        uint b = (s2 - pad) * in_c + ic;
+                        a2 += dot(wf, vec4(b1f[b], b1f[b + 1u], b1f[b + 2u], b1f[b + 3u]));
+                    }
+                }
+                if (m_cnt > 3u) {
+                    if (s3 < pad) {
+                        uint b = s3 * in_c + ic;
+                        a3 += dot(wf, vec4(b0f[b], b0f[b + 1u], b0f[b + 2u], b0f[b + 3u]));
+                    } else {
+                        uint b = (s3 - pad) * in_c + ic;
+                        a3 += dot(wf, vec4(b1f[b], b1f[b + 1u], b1f[b + 2u], b1f[b + 3u]));
+                    }
+                }
+            }
+            for (uint ic = ic4 + LANE; ic < in_c; ic += 32u) {
+                float wf = float(h2[wk + ic * k * out_c]);
+                a0 += wf * ((s0 < pad) ? b0f[s0 * in_c + ic] : b1f[(s0 - pad) * in_c + ic]);
+                if (m_cnt > 1u) a1 += wf * ((s1 < pad) ? b0f[s1 * in_c + ic] : b1f[(s1 - pad) * in_c + ic]);
+                if (m_cnt > 2u) a2 += wf * ((s2 < pad) ? b0f[s2 * in_c + ic] : b1f[(s2 - pad) * in_c + ic]);
+                if (m_cnt > 3u) a3 += wf * ((s3 < pad) ? b0f[s3 * in_c + ic] : b1f[(s3 - pad) * in_c + ic]);
+            }
+        }
+        a0 = subgroupAdd(a0);
+        a1 = subgroupAdd(a1);
+        a2 = subgroupAdd(a2);
+        a3 = subgroupAdd(a3);
+        if (LANE == 0u) {
+            float b = b3f[o];
+            b4f[t_base * out_c + o] = a0 + b;
+            if (m_cnt > 1u) b4f[(t_base + 1u) * out_c + o] = a1 + b;
+            if (m_cnt > 2u) b4f[(t_base + 2u) * out_c + o] = a2 + b;
+            if (m_cnt > 3u) b4f[(t_base + 3u) * out_c + o] = a3 + b;
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 11: Race-free history tail snapshot (last `pad` rows of [hist, x] -> hist_out)
+    // bufs: [hist(f32 [pad, c]), x(f32 [t, c]), hist_out(f32 [pad, c])]
+    // n0=c, n1=t_len, n2=pad
+    // =========================================================================
+    if (OP == 11u) {
+        uint gid = GIDX;
+        uint c = pc.n0;
+        uint pad = pc.n2;
+        uint total_elems = pad * c;
+        if (gid >= total_elems) return;
+        uint dst_t = gid / c;
+        uint ch = gid - dst_t * c;
+        uint src_t = pc.n1 + dst_t;
+        b2f[gid] = (src_t < pad) ? b0f[src_t * c + ch] : b1f[(src_t - pad) * c + ch];
+        return;
+    }
+
+    // =========================================================================
+    // OP 12: Race-free Causal Depthwise Conv1d step (groups = C)
+    // w layout: [C, k] in f16.
+    // bufs: [hist(f32 [pad, C]), x(f32 [t, C]), w(f16), bias(f32), out(f32 [t, C])]
+    // n0=C, n1=k, n2=t_len, n3=pad
+    // grid: (ceil(C / 64), t_len, 1), wg: 64
+    // =========================================================================
+    if (OP == 12u) {
+        uint c = GIDX;
+        uint t = GIDY;
+        uint C = pc.n0;
+        uint k = pc.n1;
+        uint pad = pc.n3;
+        if (c >= C || t >= pc.n2) return;
+        float acc = b3f[c];
+        for (uint ki = 0u; ki < k; ++ki) {
+            uint src_t = t + ki;
+            float v = (src_t < pad) ? b0f[src_t * C + c] : b1f[(src_t - pad) * C + c];
+            acc += float(h2[c * k + ki]) * v;
+        }
+        b4f[t * C + c] = acc;
+        return;
+    }
+
+    // =========================================================================
+    // OP 16: Stateless Causal Transpose Conv1d (k == stride)
+    // w layout: REPACKED [k, out_c, in_c] in f16. BT=4 input timesteps per subgroup.
+    // bufs: [x(f32 [t, in_c]), w(f16), bias(f32), out(f32 [t*s, out_c])]
+    // n0=in_c, n1=out_c, n2=stride, n3=t_len
+    // grid: (ceil(out_c / 4), ceil(t_len / 4), stride), wg: 128
+    // =========================================================================
+    if (OP == 16u) {
+        uint o = WGX * 4u + SG;
+        uint ti_base = WGY * 4u;
+        uint ki = WGZ;
+        uint in_c = pc.n0;
+        uint out_c = pc.n1;
+        uint s = pc.n2;
+        uint t_len = pc.n3;
+        if (o >= out_c || ti_base >= t_len || ki >= s) return;
+        uint m_cnt = min(4u, t_len - ti_base);
+        uint ic4 = ((in_c & 3u) == 0u) ? in_c : 0u;
+        uint wk = ki * in_c * out_c + o;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint ic = LANE * 4u; ic < ic4; ic += 128u) {
+            uint wb = wk + ic * out_c;
+            vec4 wf = vec4(float(h1[wb]), float(h1[wb + out_c]),
+                           float(h1[wb + 2u * out_c]), float(h1[wb + 3u * out_c]));
+            uint b0 = ti_base * in_c + ic;
+            a0 += dot(wf, vec4(b0f[b0], b0f[b0 + 1u], b0f[b0 + 2u], b0f[b0 + 3u]));
+            if (m_cnt > 1u) {
+                uint b1 = (ti_base + 1u) * in_c + ic;
+                a1 += dot(wf, vec4(b0f[b1], b0f[b1 + 1u], b0f[b1 + 2u], b0f[b1 + 3u]));
+            }
+            if (m_cnt > 2u) {
+                uint b2 = (ti_base + 2u) * in_c + ic;
+                a2 += dot(wf, vec4(b0f[b2], b0f[b2 + 1u], b0f[b2 + 2u], b0f[b2 + 3u]));
+            }
+            if (m_cnt > 3u) {
+                uint b3 = (ti_base + 3u) * in_c + ic;
+                a3 += dot(wf, vec4(b0f[b3], b0f[b3 + 1u], b0f[b3 + 2u], b0f[b3 + 3u]));
+            }
+        }
+        for (uint ic = ic4 + LANE; ic < in_c; ic += 32u) {
+            float wf = float(h1[wk + ic * out_c]);
+            a0 += wf * b0f[ti_base * in_c + ic];
+            if (m_cnt > 1u) a1 += wf * b0f[(ti_base + 1u) * in_c + ic];
+            if (m_cnt > 2u) a2 += wf * b0f[(ti_base + 2u) * in_c + ic];
+            if (m_cnt > 3u) a3 += wf * b0f[(ti_base + 3u) * in_c + ic];
+        }
+        a0 = subgroupAdd(a0);
+        a1 = subgroupAdd(a1);
+        a2 = subgroupAdd(a2);
+        a3 = subgroupAdd(a3);
+        if (LANE == 0u) {
+            float b = b2f[o];
+            b3f[(ti_base * s + ki) * out_c + o] = a0 + b;
+            if (m_cnt > 1u) b3f[((ti_base + 1u) * s + ki) * out_c + o] = a1 + b;
+            if (m_cnt > 2u) b3f[((ti_base + 2u) * s + ki) * out_c + o] = a2 + b;
+            if (m_cnt > 3u) b3f[((ti_base + 3u) * s + ki) * out_c + o] = a3 + b;
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 17: Race-free Overlap-Add Causal Transpose Conv1d (k == 2 * stride)
+    // Reads immutable carry_in [stride, out_c], writes out [t*s, out_c] and
+    // bias-excluded carry_out [stride, out_c].
+    // w layout: REPACKED [k, out_c, in_c] in f16. BT=4 output blocks per subgroup.
+    // bufs: [x(f32 [t, in_c]), w(f16), bias(f32), carry_in(f32), out(f32), carry_out(f32)]
+    // n0=in_c, n1=out_c, n2=stride, n3=t_len
+    // grid: (ceil(out_c / 4), ceil((t_len + 1) / 4), stride), wg: 128
+    // =========================================================================
+    if (OP == 17u) {
+        uint o = WGX * 4u + SG;
+        uint ti_base = WGY * 4u;
+        uint rem = WGZ;
+        uint in_c = pc.n0;
+        uint out_c = pc.n1;
+        uint s = pc.n2;
+        uint t_len = pc.n3;
+        uint total_ti = t_len + 1u;
+        if (o >= out_c || ti_base >= total_ti || rem >= s) return;
+        uint ic4 = ((in_c & 3u) == 0u) ? in_c : 0u;
+
+        uint w0b = rem * in_c * out_c + o;
+        uint w1b = (rem + s) * in_c * out_c + o;
+
+        bool v0 = ti_base < total_ti;
+        bool v1 = (ti_base + 1u) < total_ti;
+        bool v2 = (ti_base + 2u) < total_ti;
+        bool v3 = (ti_base + 3u) < total_ti;
+        bool c0 = ti_base < t_len;
+        bool c1 = (ti_base + 1u) < t_len;
+        bool c2 = (ti_base + 2u) < t_len;
+        bool c3 = (ti_base + 3u) < t_len;
+        bool p0 = (ti_base >= 1u) && ((ti_base - 1u) < t_len);
+        bool p1 = c0;
+        bool p2 = c1;
+        bool p3 = c2;
+
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint ic = LANE * 4u; ic < ic4; ic += 128u) {
+            uint b0w = w0b + ic * out_c;
+            uint b1w = w1b + ic * out_c;
+            vec4 w0f = vec4(float(h1[b0w]), float(h1[b0w + out_c]),
+                            float(h1[b0w + 2u * out_c]), float(h1[b0w + 3u * out_c]));
+            vec4 w1f = vec4(float(h1[b1w]), float(h1[b1w + out_c]),
+                            float(h1[b1w + 2u * out_c]), float(h1[b1w + 3u * out_c]));
+            if (p0) {
+                uint b = (ti_base - 1u) * in_c + ic;
+                a0 += dot(vec4(b0f[b], b0f[b + 1u], b0f[b + 2u], b0f[b + 3u]), w1f);
+            }
+            if (c0) {
+                uint b = ti_base * in_c + ic;
+                vec4 x0 = vec4(b0f[b], b0f[b + 1u], b0f[b + 2u], b0f[b + 3u]);
+                a0 += dot(x0, w0f);
+                if (v1) a1 += dot(x0, w1f);
+            }
+            if (c1) {
+                uint b = (ti_base + 1u) * in_c + ic;
+                vec4 x1 = vec4(b0f[b], b0f[b + 1u], b0f[b + 2u], b0f[b + 3u]);
+                a1 += dot(x1, w0f);
+                if (v2) a2 += dot(x1, w1f);
+            }
+            if (c2) {
+                uint b = (ti_base + 2u) * in_c + ic;
+                vec4 x2 = vec4(b0f[b], b0f[b + 1u], b0f[b + 2u], b0f[b + 3u]);
+                a2 += dot(x2, w0f);
+                if (v3) a3 += dot(x2, w1f);
+            }
+            if (c3) {
+                uint b = (ti_base + 3u) * in_c + ic;
+                a3 += dot(vec4(b0f[b], b0f[b + 1u], b0f[b + 2u], b0f[b + 3u]), w0f);
+            }
+        }
+        for (uint ic = ic4 + LANE; ic < in_c; ic += 32u) {
+            float w0f = float(h1[w0b + ic * out_c]);
+            float w1f = float(h1[w1b + ic * out_c]);
+            if (p0) a0 += b0f[(ti_base - 1u) * in_c + ic] * w1f;
+            if (c0) {
+                float x0 = b0f[ti_base * in_c + ic];
+                a0 += x0 * w0f;
+                if (v1) a1 += x0 * w1f;
+            }
+            if (c1) {
+                float x1 = b0f[(ti_base + 1u) * in_c + ic];
+                a1 += x1 * w0f;
+                if (v2) a2 += x1 * w1f;
+            }
+            if (c2) {
+                float x2 = b0f[(ti_base + 2u) * in_c + ic];
+                a2 += x2 * w0f;
+                if (v3) a3 += x2 * w1f;
+            }
+            if (c3) a3 += b0f[(ti_base + 3u) * in_c + ic] * w0f;
+        }
+
+        a0 = subgroupAdd(a0);
+        a1 = subgroupAdd(a1);
+        a2 = subgroupAdd(a2);
+        a3 = subgroupAdd(a3);
+        if (LANE == 0u) {
+            float b = b2f[o];
+            if (v0) {
+                float cv = (ti_base == 0u) ? b3f[rem * out_c + o] : 0.0;
+                if (ti_base < t_len) b4f[(ti_base * s + rem) * out_c + o] = a0 + b + cv;
+                else b5f[rem * out_c + o] = a0 + cv;
+            }
+            if (v1) {
+                uint ti = ti_base + 1u;
+                if (ti < t_len) b4f[(ti * s + rem) * out_c + o] = a1 + b;
+                else b5f[rem * out_c + o] = a1;
+            }
+            if (v2) {
+                uint ti = ti_base + 2u;
+                if (ti < t_len) b4f[(ti * s + rem) * out_c + o] = a2 + b;
+                else b5f[rem * out_c + o] = a2;
+            }
+            if (v3) {
+                uint ti = ti_base + 3u;
+                if (ti < t_len) b4f[(ti * s + rem) * out_c + o] = a3 + b;
+                else b5f[rem * out_c + o] = a3;
+            }
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 25: Tiled Causal Conv1d (non-depthwise), wg = 512
+    // Workgroup tile: TM=256 timesteps x TN=16 output channels over TC=16 inputs; each thread owns
+    // 2 timesteps and 4 consecutive output channels. Weights are channel-major [in_c][k][out_c],
+    // staged as vec4 (one aligned f16x4 global load per vec4).
+    // bufs: [hist(f32 [pad, in_c]), x(f32 [t, in_c]), w(f16 [in_c, k, out_c]), bias(f32), out(f32)]
+    // n0=in_c, n1=out_c, n2=k, n3=dilation, n4=t_len, n5=pad
+    // grid: (ceil(out_c / 16), ceil(t_len / 256), 1)
+    // constraint: k <= 8 and (k - 1) * dilation <= 64
+    // =========================================================================
+    if (OP == 25u) {
+        uint in_c = pc.n0;
+        uint out_c = pc.n1;
+        uint k = pc.n2;
+        uint dil = pc.n3;
+        uint t_len = pc.n4;
+        uint pad = pc.n5;
+        uint o_base = WGX * 32u;
+        uint t_base = WGY * 256u;
+        uint t_half = TID / 4u;          // 0..127
+        uint o_group = TID % 4u;         // 4 x 4 channels, two tiles (0 / 16)
+        uint o_local_t = o_group * 4u;
+        uint t_rem = min(256u, t_len - t_base);
+        uint rows = t_rem + (k - 1u) * dil;
+        bool do2 = t_rem > 128u;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0;
+        float c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0;
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        for (uint ic0 = 0u; ic0 < in_c; ic0 += 16u) {
+            uint tc = min(16u, in_c - ic0);
+            // x tile: shf[c * 320 + r] (r < rows <= 320). Coalesced reads along c.
+            for (uint i = TID; i < 16u * 320u; i += 512u) {
+                uint c = i / 320u;
+                uint r = i - c * 320u;
+                float v = 0.0;
+                uint tf = t_base + r;
+                if (c < tc && r < rows) {
+                    if (tf < pad) v = b0f[tf * in_c + ic0 + c];
+                    else if (tf - pad < t_len) v = b1f[(tf - pad) * in_c + ic0 + c];
+                }
+                shf[i] = v;
+            }
+            // w tile: shw4[((otile * 16 + c) * k + ki) * 4 + o_group], otile in {0, 1}.
+            for (uint i = TID; i < 2u * 16u * k * 4u; i += 512u) {
+                uint og = i & 3u;
+                uint rem = i >> 2u;
+                uint ki = rem % k;
+                uint rest = rem / k;
+                uint c = rest & 15u;
+                uint otile = rest >> 4u;
+                vec4 wv = vec4(0.0);
+                uint o0 = o_base + otile * 16u + og * 4u;
+                if (c < tc && o0 < out_c) {
+                    uvec2 wraw = v2[(((ic0 + c) * k + ki) * out_c + o0) >> 2u];
+                    vec2 lo = unpackHalf2x16(wraw.x);
+                    vec2 hi = unpackHalf2x16(wraw.y);
+                    wv = vec4(lo.x, lo.y, hi.x, hi.y);
+                }
+                shw4[i] = wv;
+            }
+            barrier();
+            if (t_base + t_half < t_len) {
+                for (uint ki = 0u; ki < k; ++ki) {
+                    uint xr0 = t_half + ki * dil;
+                    uint xr1 = xr0 + 128u;
+                    for (uint c = 0u; c < tc; ++c) {
+                        float xv0 = shf[(c * 320u) + xr0];
+                        vec4 wA = shw4[(((0u * 16u + c) * k + ki) * 4u) + o_group];
+                        vec4 wB = shw4[(((1u * 16u + c) * k + ki) * 4u) + o_group];
+                        a0 += xv0 * wA.x; a1 += xv0 * wA.y; a2 += xv0 * wA.z; a3 += xv0 * wA.w;
+                        c0 += xv0 * wB.x; c1 += xv0 * wB.y; c2 += xv0 * wB.z; c3 += xv0 * wB.w;
+                        if (do2) {
+                            float xv1 = shf[(c * 320u) + xr1];
+                            b0 += xv1 * wA.x; b1 += xv1 * wA.y; b2 += xv1 * wA.z; b3 += xv1 * wA.w;
+                            d0 += xv1 * wB.x; d1 += xv1 * wB.y; d2 += xv1 * wB.z; d3 += xv1 * wB.w;
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+        uint o = o_base + o_local_t;
+        if (o < out_c) {
+            if (t_base + t_half < t_len) {
+                uint ob = (t_base + t_half) * out_c + o;
+                b4f[ob] = a0 + b3f[o];
+                if (o + 1u < out_c) b4f[ob + 1u] = a1 + b3f[o + 1u];
+                if (o + 2u < out_c) b4f[ob + 2u] = a2 + b3f[o + 2u];
+                if (o + 3u < out_c) b4f[ob + 3u] = a3 + b3f[o + 3u];
+                if (o + 16u < out_c) {
+                    uint ob2 = ob + 16u;
+                    b4f[ob2] = c0 + b3f[o + 16u];
+                    if (o + 17u < out_c) b4f[ob2 + 1u] = c1 + b3f[o + 17u];
+                    if (o + 18u < out_c) b4f[ob2 + 2u] = c2 + b3f[o + 18u];
+                    if (o + 19u < out_c) b4f[ob2 + 3u] = c3 + b3f[o + 19u];
+                }
+            }
+            if (t_base + t_half + 128u < t_len) {
+                uint ob = (t_base + t_half + 128u) * out_c + o;
+                b4f[ob] = b0 + b3f[o];
+                if (o + 1u < out_c) b4f[ob + 1u] = b1 + b3f[o + 1u];
+                if (o + 2u < out_c) b4f[ob + 2u] = b2 + b3f[o + 2u];
+                if (o + 3u < out_c) b4f[ob + 3u] = b3 + b3f[o + 3u];
+                if (o + 16u < out_c) {
+                    uint ob2 = ob + 16u;
+                    b4f[ob2] = d0 + b3f[o + 16u];
+                    if (o + 17u < out_c) b4f[ob2 + 1u] = d1 + b3f[o + 17u];
+                    if (o + 18u < out_c) b4f[ob2 + 2u] = d2 + b3f[o + 18u];
+                    if (o + 19u < out_c) b4f[ob2 + 3u] = d3 + b3f[o + 19u];
+                }
+            }
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 26: Tiled Overlap-Add Causal Transpose Conv1d (k == 2 * stride), wg = 256
+    // Workgroup tile: TM=32 output blocks x TN=32 output channels over TC=32 inputs; each thread
+    // owns one output block and 4 consecutive output channels for ONE kernel offset `rem`
+    // (z dimension). Weights are channel-major [k][in_c][out_c] (aligned f16x4 loads).
+    // bufs: [x(f32 [t, in_c]), w(f16 [2s][in_c, out_c]), bias(f32), carry_in(f32),
+    //        out(f32 [t*s, out_c]), carry_out(f32)]
+    // n0=in_c, n1=out_c, n2=stride, n3=t_len
+    // grid: (ceil(out_c / 32), ceil((t_len + 1) / 32), stride)
+    // =========================================================================
+    if (OP == 26u) {
+        uint in_c = pc.n0;
+        uint out_c = pc.n1;
+        uint s = pc.n2;
+        uint t_len = pc.n3;
+        uint total_ti = t_len + 1u;
+        uint o_base = WGX * 32u;
+        uint ti_base = WGY * 32u;
+        uint rem = WGZ;
+        uint ti_local = TID % 32u;
+        uint o_group = TID / 32u;        // 0..7 -> 4 channels each (32 channels)
+        uint o_local_t = o_group * 4u;
+        uint ti = ti_base + ti_local;
+        bool valid_out = (o_base + o_local_t < out_c) && (ti < total_ti);
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint ic0 = 0u; ic0 < in_c; ic0 += 32u) {
+            uint tc = min(32u, in_c - ic0);
+            // 33 input rows: row r holds x[ti_base + r - 1]; coalesced reads along c.
+            for (uint i = TID; i < 33u * 32u; i += 256u) {
+                uint c = i & 31u;
+                uint r = i >> 5u;
+                float v = 0.0;
+                if (c < tc) {
+                    uint trow = ti_base + r;
+                    if (trow >= 1u) {
+                        uint xi = trow - 1u;
+                        if (xi < t_len) v = b0f[xi * in_c + ic0 + c];
+                    }
+                }
+                shf[c * 40u + r] = v;
+            }
+            // w tile: shw4[((kk * 32 + c) * 8) + o_group], kk in {0, 1} (rows rem and s + rem).
+            // 512 threads: thread t loads og = t & 7, c = (t >> 3) & 31 for kk = 0 then kk = 1.
+            {
+                uint og = TID & 7u;
+                uint c = (TID >> 3u) & 31u;
+                uint o0 = o_base + og * 4u;
+                for (uint kk = 0u; kk < 2u; ++kk) {
+                    vec4 wv = vec4(0.0);
+                    if (c < tc && o0 < out_c) {
+                        uint ki = rem + kk * s;
+                        uvec2 wraw = v1[((ki * in_c + ic0 + c) * out_c + o0) >> 2u];
+                        vec2 lo = unpackHalf2x16(wraw.x);
+                        vec2 hi = unpackHalf2x16(wraw.y);
+                        wv = vec4(lo.x, lo.y, hi.x, hi.y);
+                    }
+                    shw4[(kk * 32u + c) * 8u + og] = wv;
+                }
+            }
+            barrier();
+            if (valid_out) {
+                uint xr_cur = ti_local + 1u;
+                for (uint c = 0u; c < tc; ++c) {
+                    float xc = shf[c * 40u + xr_cur];
+                    float xp = shf[c * 40u + ti_local];
+                    vec4 w0 = shw4[(c * 8u) + o_group];
+                    vec4 w1 = shw4[(32u * 8u) + c * 8u + o_group];
+                    a0 += xc * w0.x + xp * w1.x;
+                    a1 += xc * w0.y + xp * w1.y;
+                    a2 += xc * w0.z + xp * w1.z;
+                    a3 += xc * w0.w + xp * w1.w;
+                }
+            }
+            barrier();
+        }
+        if (valid_out) {
+            uint o = o_base + o_local_t;
+            if (ti < t_len) {
+                float cv = (ti == 0u) ? 1.0 : 0.0;
+                uint ob = (ti * s + rem) * out_c + o;
+                b4f[ob] = a0 + b2f[o] + cv * b3f[rem * out_c + o];
+                if (o + 1u < out_c) b4f[ob + 1u] = a1 + b2f[o + 1u] + cv * b3f[rem * out_c + o + 1u];
+                if (o + 2u < out_c) b4f[ob + 2u] = a2 + b2f[o + 2u] + cv * b3f[rem * out_c + o + 2u];
+                if (o + 3u < out_c) b4f[ob + 3u] = a3 + b2f[o + 3u] + cv * b3f[rem * out_c + o + 3u];
+            } else {
+                float cv = (ti == 0u) ? 1.0 : 0.0;
+                uint p = rem * out_c + o;
+                b5f[p] = a0 + cv * b3f[p];
+                if (o + 1u < out_c) b5f[p + 1u] = a1 + cv * b3f[p + 1u];
+                if (o + 2u < out_c) b5f[p + 2u] = a2 + cv * b3f[p + 2u];
+                if (o + 3u < out_c) b5f[p + 3u] = a3 + cv * b3f[p + 3u];
+            }
+        }
+        return;
+    }
+
+    // =========================================================================
+    // OP 27: Tiled Stateless Causal Transpose Conv1d (k == stride), wg = 256
+    // Workgroup tile: TM=32 timesteps x TN=32 output channels over TC=32 inputs; each thread owns
+    // one timestep and 4 consecutive output channels for ONE kernel offset (z dimension).
+    // bufs: [x(f32 [t, in_c]), w(f16 [s][in_c, out_c]), bias(f32), out(f32 [t*s, out_c])]
+    // n0=in_c, n1=out_c, n2=stride, n3=t_len
+    // grid: (ceil(out_c / 32), ceil(t_len / 32), stride)
+    // =========================================================================
+    if (OP == 27u) {
+        uint in_c = pc.n0;
+        uint out_c = pc.n1;
+        uint s = pc.n2;
+        uint t_len = pc.n3;
+        uint o_base = WGX * 32u;
+        uint ti_base = WGY * 32u;
+        uint ki = WGZ;
+        uint ti_local = TID % 32u;
+        uint o_group = TID / 32u;
+        uint o_local_t = o_group * 4u;
+        bool valid_out = (o_base + o_local_t < out_c) && (ti_base + ti_local < t_len);
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint ic0 = 0u; ic0 < in_c; ic0 += 32u) {
+            uint tc = min(32u, in_c - ic0);
+            for (uint i = TID; i < 32u * 32u; i += 256u) {
+                uint c = i & 31u;
+                uint r = i >> 5u;
+                uint trow = ti_base + r;
+                float v = 0.0;
+                if (c < tc && trow < t_len) v = b0f[trow * in_c + ic0 + c];
+                shf[c * 32u + r] = v;
+            }
+            {
+                uint og = TID & 7u;
+                uint c = (TID >> 3u) & 31u;
+                uint o0 = o_base + og * 4u;
+                vec4 wv = vec4(0.0);
+                if (c < tc && o0 < out_c) {
+                    uvec2 wraw = v1[((ki * in_c + ic0 + c) * out_c + o0) >> 2u];
+                    vec2 lo = unpackHalf2x16(wraw.x);
+                    vec2 hi = unpackHalf2x16(wraw.y);
+                    wv = vec4(lo.x, lo.y, hi.x, hi.y);
+                }
+                shw4[c * 8u + og] = wv;
+            }
+            barrier();
+            if (valid_out) {
+                for (uint c = 0u; c < tc; ++c) {
+                    float xv = shf[c * 32u + ti_local];
+                    vec4 wv = shw4[c * 8u + o_group];
+                    a0 += xv * wv.x;
+                    a1 += xv * wv.y;
+                    a2 += xv * wv.z;
+                    a3 += xv * wv.w;
+                }
+            }
+            barrier();
+        }
+        if (valid_out) {
+            uint o = o_base + o_local_t;
+            uint ob = ((ti_base + ti_local) * s + ki) * out_c + o;
+            b3f[ob] = a0 + b2f[o];
+            if (o + 1u < out_c) b3f[ob + 1u] = a1 + b2f[o + 1u];
+            if (o + 2u < out_c) b3f[ob + 2u] = a2 + b2f[o + 2u];
+            if (o + 3u < out_c) b3f[ob + 3u] = a3 + b2f[o + 3u];
+        }
+        return;
+    }
+
+
+}

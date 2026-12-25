@@ -17,6 +17,7 @@ prefix-cache = { path = "../prefix-cache" }
 quant = { path = "../quant" }
 kernels = { path = "../kernels", optional = true }
 sidecar = { path = "../sidecar" }
+tokenizer = { path = "../tokenizer" }
 vk = { path = "../vk", optional = true }
 anyhow = "1"
 half.workspace = true

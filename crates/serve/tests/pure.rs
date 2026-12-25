@@ -353,7 +353,7 @@ fn cuda_live_http_anthropic_stream_reports_cached_tokens_in_message_start() -> a
                 drop(probe);
                 let srv_eng = shared.clone();
                 let srv_handle = tokio::spawn(async move {
-                    let _ = serve::http::serve_with_opts(srv_eng, addr, None).await;
+                    let _ = serve::http::serve_with_opts(srv_eng, addr, None, 0.0).await;
                 });
                 for _ in 0..50 {
                     if tokio::net::TcpStream::connect(addr).await.is_ok() {
@@ -711,6 +711,33 @@ fn sample_of_honors_seed_and_min_p() {
     .unwrap();
     assert_eq!(cfg2.min_p, 1.0);
     assert_eq!(seed2, u64::MAX);
+}
+
+/// Issue #181: an omitted `temperature` must sample (OpenAI / Anthropic default to 1), not decode
+/// greedily; only an explicit `temperature <= 0` is greedy. `--default-temperature 0` restores the
+/// old behaviour.
+#[test]
+fn sample_of_defaults_to_sampling_when_temperature_omitted() {
+    let (cfg, _) = serve::http::sample_of(&serde_json::json!({"messages": []})).unwrap();
+    assert!((cfg.temp - 1.0).abs() < 1e-6);
+    assert_eq!(cfg.top_k, 40);
+    assert!((cfg.top_p - 1.0).abs() < 1e-6);
+
+    assert!(serve::http::sample_of(&serde_json::json!({"temperature": 0})).is_none());
+    assert!(serve::http::sample_of(&serde_json::json!({"temperature": 0.0})).is_none());
+    assert!(serve::http::sample_of(&serde_json::json!({"temperature": -0.5})).is_none());
+    // `"temperature": null` is the same as omitting the field.
+    let (cfg, _) = serve::http::sample_of(&serde_json::json!({"temperature": null})).unwrap();
+    assert!((cfg.temp - 1.0).abs() < 1e-6);
+    assert!(serve::http::sample_of_with_default(&serde_json::json!({}), 0.0).is_none());
+    let (cfg, _) = serve::http::sample_of_with_default(&serde_json::json!({}), 0.6).unwrap();
+    assert!((cfg.temp - 0.6).abs() < 1e-6);
+    // A non-finite server default falls back to the standard default instead of going greedy.
+    let (cfg, _) = serve::http::sample_of_with_default(&serde_json::json!({}), f32::NAN).unwrap();
+    assert!((cfg.temp - 1.0).abs() < 1e-6);
+    // An explicit request temperature always wins over the server default.
+    let (cfg, _) = serve::http::sample_of_with_default(&serde_json::json!({"temperature": 0.2}), 0.6).unwrap();
+    assert!((cfg.temp - 0.2).abs() < 1e-6);
 }
 
 #[test]
@@ -1813,7 +1840,7 @@ fn issue27_live_http_qwen4_messages_and_tcp_disconnect_cancels_generation() -> a
         drop(probe);
         let srv_eng = shared.clone();
         let srv_handle = tokio::spawn(async move {
-            let _ = serve::http::serve_with_opts(srv_eng, addr, None).await;
+            let _ = serve::http::serve_with_opts(srv_eng, addr, None, 0.0).await;
         });
         // Wait for server bind
         for _ in 0..50 {
@@ -2629,7 +2656,7 @@ fn live_http_prefix_cache_multi_turn_attribution_and_anthropic_usage() -> anyhow
         drop(probe);
         let srv_eng = shared.clone();
         let srv_handle = tokio::spawn(async move {
-            let _ = serve::http::serve_with_opts(srv_eng, addr, None).await;
+            let _ = serve::http::serve_with_opts(srv_eng, addr, None, 0.0).await;
         });
         for _ in 0..50 {
             if tokio::net::TcpStream::connect(addr).await.is_ok() {

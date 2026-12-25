@@ -252,6 +252,7 @@ fn gemv_id_misc_all_formats_match_cpu_ref() {
         (MISC_IQ2_XXS, Canonical::Iq2Xxs),
         (MISC_IQ1_S, Canonical::Iq1S),
         (MISC_IQ1_M, Canonical::Iq1M),
+        (MISC_MXFP4, Canonical::Mxfp4),
     ];
 
     let mut failures: Vec<String> = Vec::new();
@@ -263,7 +264,11 @@ fn gemv_id_misc_all_formats_match_cpu_ref() {
             let bb = canon.block_bytes() as usize;
             let nb = k / be;
             let mut raw = det_bytes(n_exp * rows * nb * bb, 0xCAFE + fmt_id as u64 * 17 + k as u64);
-            if matches!(canon, Canonical::Iq2Xs | Canonical::Iq2S | Canonical::Iq2Xxs | Canonical::Iq3Xxs) {
+            if canon == Canonical::Mxfp4 {
+                for block in raw.chunks_exact_mut(bb) {
+                    block[0] = 120u8 + (block[0] & 0x07u8);
+                }
+            } else if matches!(canon, Canonical::Iq2Xs | Canonical::Iq2S | Canonical::Iq2Xxs | Canonical::Iq3Xxs) {
                 // Only d is a half. Keep all bits of the random indices and signs.
                 for block in raw.chunks_exact_mut(bb) {
                     sanitize_halves(&mut block[..2]);

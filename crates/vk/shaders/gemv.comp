@@ -466,6 +466,23 @@ float dot_block(uint cb, uint pb, uint ab, uint be) {
             }
         }
 
+    } else if (FORMAT == 23u) {   // MXFP4: 32-elem blocks; codes = 16 B; params = 1 x E8M0 scale (1 B)
+        uint ex = p8(pb);
+        float d = uintBitsToFloat((ex < 2u) ? (0x00200000u << ex) : ((ex - 1u) << 23u));
+        for (uint i = 0u; i < 16u; ++i) {
+            uint v = c8(cb + i);
+            uint n0 = v & 15u;
+            uint n1 = v >> 4u;
+            uint m0 = n0 & 7u; uint e0 = m0 >> 1u;
+            int iv0 = (e0 == 0u) ? int(m0) : ((2 + int(m0 & 1u)) << (e0 - 1u));
+            float f0 = float(((n0 & 8u) != 0u) ? -iv0 : iv0);
+            uint m1 = n1 & 7u; uint e1 = m1 >> 1u;
+            int iv1 = (e1 == 0u) ? int(m1) : ((2 + int(m1 & 1u)) << (e1 - 1u));
+            float f1 = float(((n1 & 8u) != 0u) ? -iv1 : iv1);
+            acc += d * f0 * xv(ab + i);
+            acc += d * f1 * xv(ab + i + 16u);
+        }
+
     } else {
         acc = 0.0;   // unreachable: every canonical format has a branch
     }
