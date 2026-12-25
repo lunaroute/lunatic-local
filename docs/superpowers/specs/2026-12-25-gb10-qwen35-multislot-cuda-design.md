@@ -31,8 +31,8 @@ traffic. This is the single biggest gap against Metal / Vulkan / discrete-CUDA e
      `eval_logits_batch` (`Qwen35Cuda::eval_logits_batch`) on the same per-row plumbing.
 
 ### Non-Goals
-- `TP > 1` / `PP > 1` multi-slot; Metal/Vulkan shaders; `--slots > 1` with MTP or DFlash-2 attached
-  (P1/P2 refuse and log; fall back to `--slots 1`).
+- `TP > 1` / `PP > 1` multi-slot; Metal/Vulkan shaders; MTP or DFlash-2 speculation on batched
+  waves (`B >= 2`) — a loaded draft stays active on the c=1 path only (§4.1).
 - Paged KV in P1/P2 (see §4.4 for the trade-off).
 
 ### Anti-Goals
@@ -66,7 +66,9 @@ traffic. This is the single biggest gap against Metal / Vulkan / discrete-CUDA e
 - `n_slots` read from `LUNATIC_SLOTS` (same as Inkling/Glimmer; `cli --slots` already sets it) in
   `Qwen35Cuda::open_on_device_with_path`. `n_slots == 1` ⇒ today's code path unchanged.
 - `n_slots >= 2`:
-  - `state_slots = n_slots` (replaces the `Q35_STATE_SLOTS = 5` speculation ring; no MTP/DFlash).
+  - `state_slots = max(n_slots, Q35_STATE_SLOTS)` — the 5-slot speculation ring stays available so
+    the lone-request `M = 1` path keeps working unchanged (my call: two extra GDN/conv state slots
+    cost < 1 MiB).
   - `d_conv_state` / `d_gdn_state` sized `[layer][state_slot]` (existing `frame[2] = state_slots`).
   - `d_kv_cache` sized `n_slots * kv_bytes` with layout `[slot][layer][ctx][2*nkv][kv_head_u32]`;
     `frame[1]`/`kv_slot` selects the slot base.
@@ -75,8 +77,14 @@ traffic. This is the single biggest gap against Metal / Vulkan / discrete-CUDA e
     KV is gated causally by `pos`, so it need not be zeroed.
   - Per-slot bookkeeping vector `slot_pos: Vec<usize>` replaces the single implicit cursor; `pos`
     passed to `step_batched_slots` is authoritative (as in Glimmer/Qwen4).
-  - Refuse (bail with a clear message, or log + disable) MTP priming, DFlash-2 attach, and GPU
-    prefix anchors while `n_slots >= 2`.
+  - **The lone-request (`q_len == 1`) fast path stays alive in multi-slot mode** (my call, same
+    split as `GlimmerCuda`): it keeps KV base 0, the GDN ring, prefix anchors, and a loaded draft
+    (MTP / DFlash-2) — but the draft and GPU prefix anchors are used **only** by that single-stream
+    path, never by a batched wave (`B >= 2`). Admission: `serve`'s engine lock already serialises
+    the single-stream path against the batcher, so the one cross-over rule is that
+    `reset_seq_slot(0)` (and any batched admission of slot 0) invalidates the c=1 prefix anchors.
+    A log line states `multi-slot: draft active on C=1 only` when a draft is loaded with
+    `--slots >= 2`.
 
 ### 4.2 ABI: per-row slot/pos (`crates/cuda/src/params.rs` + `crates/cuda/cu/qwen4_ops.cu`)
 
@@ -95,7 +103,24 @@ Kernel edits (all in `crates/cuda/cu/qwen4_ops.cu`; each is a 2–5 line pick + 
 | `q4_qsa_prefill_tc` | KV base += `frame[1] * kv_slot_stride` only (one sequence, rows consecutive) |
 | `q4_gdn_prep_m1`, `q4_gdn_state_norm_gate_m1` | drop the `a.m != 1` guard when `row_slot != nullptr`; launch with `grid.y = B`; `sl = row_slot[m]` selects the conv-state snapshot and GDN state |
 | `q4_gdn_conv_silu`, `q4_gdn_state_step`, `q4_gdn_norm_gate_q8` | `row_slot != nullptr` ⇒ `ring = false`, each row is an independent 1-token step in `sl = row_slot[m]` (conv tail read/write and GDN state both indexed by `sl`) |
+| `q4_qsc_ple_conv_add`, `q4_gdn_prep_m4`, `q4_gdn_state_step_256` (qwen4exp only) | same per-row `sl` pick; **in P2 scope** (my call: without these `qwen4exp` would produce wrong outputs, so they convert with the rest) |
 | `q4_qsa_attn_reduce_gate_q8`, all `launch_prequant` GEMM/MoE/norm/rope/DFlash-free kernels | **unchanged** (already row-independent) |
+
+### 4.2b Batched-wave dispatch, buffers and heads (my calls)
+
+- **Attention dispatch switches on `row_slot != nullptr`, not on `m`**: independent-row waves use
+  the decode split-K kernels (`q4_qsa_decode_gqa_part_v3` / `q4_qsa_attn_splitk_part`) at every
+  bucket size; `q4_qsa_prefill_tc` keeps the single-sequence prefill path only (it assumes
+  consecutive positions and reads `frame[0]`/`frame[1]`). Split-K shrinks with `B` to keep total
+  CTAs near ~128 (`sk = max(1, 128 / (n_kv * B))`).
+- **Buffer caps grown from 4/16 to `max_rows` (64)**: `d_part_o`/`d_part_ml` (indexed
+  `[m][split_k][head]`), `d_am_vals`/`d_am_idxs`, `d_argmax`, and `d_logits` (`max_rows * vocab * 4`
+  ≈ 39 MB at `B = 64`, needed for sampled rows anyway).
+- **New `Head::AllArgmax`**: per-row greedy argmax without writing full-vocab logits. The screened
+  `Q6KP`/`Q8P` argmax head stays gated on `head_m <= 16`; rows above that use the unscreened argmax
+  (same rule as today). `Head::LastArgmax` keeps `head_m = 1` for the single-stream path only.
+- **`sample_logits_rows_gpu` `m <= 16` cap raised to `max_rows`**: P1 ships greedy + sampled up to
+  `B = 8`; P2 raises the cap to 64 (sampled `B = 64` is a P2 acceptance item, not P1).
 
 ### 4.3 Host methods (`crates/cuda/src/qwen35.rs`, `crates/cuda/src/engine.rs`)
 
@@ -138,7 +163,11 @@ OOM at load.
    - Sampled decode (`T > 0`, fixed seeds) is deterministic under fixed seed and runs without
      errors across slot retirement/re-admission.
    - `--slots 1` (default) regression: existing `qwen35_nvfp4_and_spec` suite unchanged and green.
-3. **Live `sparky1` (GB10) check on `ggml-org-Qwen3.6-35B-A3B`:** `lunatic-local serve --slots 8
+3. **Lone-request regression under `--slots 8`:** a single `C = 1` request on a `--slots 8` server
+   must still take the c=1 path (prefix anchor hit on turn 2, draft active when a draft is loaded)
+   and match a `--slots 1` run token-for-token; a following batched wave must start from clean
+   slot-0 state (anchors invalidated).
+4. **Live `sparky1` (GB10) check on `ggml-org-Qwen3.6-35B-A3B`:** `lunatic-local serve --slots 8
    --ctx 32768`, concurrent `C = 1, 2, 4, 8` requests with `temperature: 0` and explicit
    `max_tokens`; record TTFT and aggregate `tok/s` (P1: correctness only; P2: numbers into
    `recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md`, `docs/BENCHMARKS.md`, `AGENTS.md`).
@@ -154,3 +183,6 @@ OOM at load.
 - Which `serve` path sets `positions` per slot (confirm `drain_generation_queue` passes the
   per-request cursor the way Glimmer/Qwen4 expect).
 - Graph bucket set and whether `m <= 4` PDL paths should stay enabled in batched mode.
+- Exact split-K schedule per bucket (`B = 2..64`) once measured on GB10.
+- Whether duplicate-prompt slot cloning (a cheap `DtoD` copy of one slot's KV + state, as in
+  `Qwen4Cuda::clone_seq_slot`) is worth adding in P2.
