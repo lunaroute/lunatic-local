@@ -477,7 +477,6 @@ impl Dory2Scratch {
         let caches = cfg.attn_caches(max_loops);
         let kv_bytes = caches * ctx_len * 2 * kvd * 2;
         let kv = alloc(kv_bytes.max(256))?;
-        kv.zero()?;
 
         Ok(Self {
             tokens: alloc(cap * 4)?,

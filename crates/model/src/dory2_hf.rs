@@ -522,7 +522,7 @@ fn dir_path_hash(dir: &Path) -> String {
     sha256_hex(&h.finalize()[..8])
 }
 
-/// Checkpoint dir when writable, else `$LUNATIC_QSC_CACHE_DIR` / XDG / `/tmp` (as `glimmer_hf`).
+/// `$LUNATIC_QSC_CACHE_DIR` when set, else the checkpoint dir when writable, else XDG / `/tmp` (as `glimmer_hf`).
 fn resolve_cache_dir(dir: &Path) -> Result<PathBuf> {
     if let Ok(override_dir) = std::env::var("LUNATIC_QSC_CACHE_DIR") {
         if !override_dir.trim().is_empty() {

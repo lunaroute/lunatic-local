@@ -215,7 +215,8 @@ const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
 const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
 
-// Dory 2.0 4B: Apple Silicon Metal plus the zero-`cuBLAS` CUDA engine on `nvidia-dgx-spark` (`sm_121a`).
+// Dory 2.0 4B BF16: Apple Silicon Metal plus the zero-`cuBLAS` CUDA engine on `nvidia-dgx-spark`
+// (`sm_121a`). The NVFP4 HF directory loads only on the CUDA engine (`nvidia-dgx-spark`).
 const DORY2_HW: &[&str] = &["apple-silicon", "nvidia-dgx-spark"];
 
 // NemoChonk consolidated HF checkpoint: Apple Silicon Metal, Blackwell / DGX Spark / N1X and
@@ -1171,7 +1172,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 3.29,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: DORY2_HW,
+                hardware_ids: &["nvidia-dgx-spark"],
                 notes: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4 HF dir (NVFP4 + MXFP8 + BF16)",
             },
         ],
@@ -1841,7 +1842,7 @@ mod tests {
         assert_eq!(m.quants[0].hardware_ids, ["apple-silicon", "nvidia-dgx-spark"]);
         let nvfp4 = m.quants.iter().find(|q| q.name == "NVFP4 (mixed)").expect("NVFP4 (mixed) quant");
         assert_eq!(nvfp4.weights_gib, 3.29);
-        assert_eq!(nvfp4.hardware_ids, ["apple-silicon", "nvidia-dgx-spark"]);
+        assert_eq!(nvfp4.hardware_ids, ["nvidia-dgx-spark"]);
         assert!(nvfp4.notes.contains("NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4"));
         assert_eq!(m.quants.iter().filter(|q| q.recommended).map(|q| q.name).collect::<Vec<_>>(), ["NVFP4 (mixed)"]);
         for needle in ["sm_121a", "QscLinear", "num_loops", "per_loop", "no BurstEdit", "no last_loop", "single slot"] {
@@ -1849,7 +1850,7 @@ mod tests {
         }
         let text = render_catalog(&CatalogFilter { hardware: Some("apple-silicon".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
         assert!(text.contains("Dory-2.0-4B"), "{text}");
-        assert!(text.contains("NVFP4 (mixed)*"), "{text}");
+        assert!(!text.contains("NVFP4 (mixed)"), "{text}");
         let gb10 = render_catalog(&CatalogFilter { hardware: Some("nvidia-dgx-spark".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
         assert!(gb10.contains("Dory-2.0-4B"), "{gb10}");
         assert!(gb10.contains("NVFP4 (mixed)*"), "{gb10}");

@@ -1739,9 +1739,10 @@ impl Engine {
                         }
                     };
                     // A GGUF keeps its sidecar formats when it holds NVFP4 tensors, where `--bf16`
-                    // cannot apply; `q8_0`/`q4_1` are refused here.
+                    // cannot apply; `q8_0`/`q4_1` are refused here. The engine derives the precision
+                    // from the loaded weights, so only validate the requested `--quant` value.
                     let nvfp4 = g.tensors.iter().any(|t| t.ty == Some(gguf::GgufType::Nvfp4));
-                    let quant = dory2_quant(bf16, &|k| std::env::var(k).ok(), false, nvfp4)?;
+                    dory2_quant(bf16, &|k| std::env::var(k).ok(), false, nvfp4)?;
                     let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
                     let eng = cuda::dory2::Dory2Cuda::open_default(
                         &g,
@@ -1750,12 +1751,6 @@ impl Engine {
                         chunk.unwrap_or(model::dory2::DORY2_DEFAULT_CHUNK),
                         first_cuda_device_ordinal(devices_spec).unwrap_or(0) as u32,
                     )?;
-                    anyhow::ensure!(
-                        quant != model::dory2::Dory2Quant::Native
-                            || eng.quant() == model::dory2::Dory2Quant::Native,
-                        "Dory 2 GGUF loaded as {} although its tensors are NVFP4",
-                        eng.quant().name()
-                    );
                     let max_model_len = eng.slot_ctx_cap() as u32;
                     return Ok(Self {
                         backend: Backend::Cuda {
