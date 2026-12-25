@@ -1710,6 +1710,30 @@ mod tests {
     }
 
     #[test]
+    fn ada_rtx_4090_matches_ampere_audio_rows() {
+        let host = mock_cuda_pair("NVIDIA GeForce RTX 4090", 23.54, (8, 9), "nvidia-ampere", 1);
+        let rows = evaluate_fit(&host, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() });
+        for id in [
+            "cohere-transcribe-2.0",
+            "cohere-transcribe-2.0-nano",
+            "whisper-large-v3",
+            "whisper-large-v3-turbo",
+            "nemotron-3.5-asr",
+            "nemotron-3-diarization",
+        ] {
+            let row = rows.iter().find(|e| e.model.id == id).unwrap_or_else(|| panic!("{id} must be listed on RTX 4090"));
+            assert!(row.status.runnable(), "{id} on RTX 4090: {:?}", row.status);
+        }
+        let tts = evaluate_fit(&host, &ProbeOptions { kind: Some(ModelKind::Tts), show_all: true, ..Default::default() });
+        assert_eq!(
+            tts.iter().filter(|e| e.model.kind == ModelKind::Tts).count(),
+            8,
+            "RTX 4090 must list the four Qwen3-TTS presets x 2 quants"
+        );
+        assert!(evaluate_fit(&host, &ProbeOptions::default()).iter().any(|e| e.model.arch == "hunyuan-dense" && e.status.runnable()));
+    }
+
+    #[test]
     fn diariser_is_runnable_on_apple_amd_intel_and_cuda() {
         let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
         let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");

@@ -65,3 +65,8 @@ hf download nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF \
 ./target/release/perf_nemotron_transcribe \
   --model /path/to/nemotron-3.5-transcribe-30b-a4b --wav audio.wav --lang en --runs 5 --warmup 1 --device 0
 ```
+
+
+## Verified on RTX 4090 (`sm_89`)
+
+Same `IQ4_NL` + `F16` PEE pair (`19.84 GiB`, `20.97 GiB` with the `DFlash-2` `BF16` drafter), FLEURS clips, `--warmup 1 --runs 5`: plain `10.02 s` EN **195.16 ms** (`51.3×`, decode `163.0 tok/s`), `25.68 s` EN **349.77 ms** (`73.4×`), `10.02 s` DE **226.37 ms** (`44.3×`), DE→EN **166.55 ms** (`60.2×`); with `DFlash-2`: **119.80 ms** (`83.6×`, `26/45` accepted, `9.67 tok/rnd`), **231.53 ms** (`110.9×`), **163.01 ms** (`61.5×`), **156.41 ms** (`64.1×`). All 28 FLEURS clips (`488.4 s`): `9.26 s` plain (`52.8×`) and `6.42 s` with `DFlash-2` (`76.0×`). Plain 30B decode (`160–171 tok/s`) sits slightly under the RTX 3090's `188 tok/s`; PEE (`5.5–10.0 ms`) and total latency are faster. Full table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada).

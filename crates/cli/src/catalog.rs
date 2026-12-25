@@ -331,12 +331,12 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
     },
     HardwareTarget {
         id: "nvidia-ampere",
-        name: "NVIDIA Ampere (RTX 3090 / RTX A6000 · sm_86)",
+        name: "NVIDIA Ampere / Ada (RTX 3090 / RTX A6000 / RTX 4090 · sm_86 / sm_89)",
         os: "Linux x86_64",
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Discrete,
         tp_modes: &[1, 2, 4, 8],
-        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|8, native Muse Glimmer Q4_K TP=1|2|4 + DFlash-2",
+        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|8, native Muse Glimmer Q4_K TP=1|2|4 + DFlash-2; sm_89 (RTX 4090) runs the sm_86 cubins",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -1465,7 +1465,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: true,
             min_tp: 1,
             hardware_ids: DIAR_HW,
-            notes: "diariser only, use with --diarizer; f16 matrix weights; Apple Silicon Metal, AMD RDNA 3.5 / Intel Arc Vulkan & NVIDIA CUDA (RTX 3090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti / DGX Spark GB10)",
+            notes: "diariser only, use with --diarizer; f16 matrix weights; Apple Silicon Metal, AMD RDNA 3.5 / Intel Arc Vulkan & NVIDIA CUDA (RTX 3090 / RTX 4090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti / DGX Spark GB10)",
         }],
     },
     ModelSpec {

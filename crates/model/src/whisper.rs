@@ -154,7 +154,7 @@ impl WhisperMelFrontend {
 
         let n_mels = self.n_mels;
         let mut mel = vec![0.0f32; n_frames * n_mels];
-        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
         let chunk = n_frames.div_ceil(n_threads);
         let mut chunk_maxes = vec![f32::NEG_INFINITY; n_threads];
 

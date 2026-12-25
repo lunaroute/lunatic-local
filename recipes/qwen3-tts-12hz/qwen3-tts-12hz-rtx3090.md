@@ -90,3 +90,8 @@ All figures below were **measured** on Ubuntu 24.04 (Linux 6.8, `--release --loc
 - **Checked and left as-is (measured, no net gain):** fusing residual-add+RMSNorm into the decode GEMVs via a last-block atomic epilogue (neutral: last-block epilogue tail + fence/atomic ≈ separate 2.8 µs kernel), wider-lane GEMV variants (8-code Q8 / 16-half F16: within ±10%), a 1-barrier double-buffered sampler rewrite (30 vs 25 µs at `top_k=25` — extra per-thread merge work exceeds the saved barrier), and a Q8 `tile32` prefill heuristic without vectorized staging.
 
 *Validated on `0.6B-CustomVoice` (this host). `Base` uses the same CUDA engine with the CPU FP32 X-vector encoder and `xvec_speaker` prefill; `1.7B` uses the same kernels with the `small_to_mtp_projection` path and 2048-wide Talker hidden — both are unmeasured here.*
+
+
+## Verified on RTX 4090 (`sm_89`)
+
+`perf_tts`, `--chunk-frames 4`, warm `.ttsc`, 5 runs (`3` for 1.7B): `0.6B q8_0` TTFA **20.3 ms**, `"Hello there."` `27` frames in **114.0 ms** (`RTF 0.053`, `18.95×`, `236.9 fps`), long sentence `81` frames in **334.4 ms** (`RTF 0.052`, `19.38×`); `0.6B f16` `RTF 0.070–0.071` (`14.1×`, TTFA `23.8 ms`); `1.7B q8_0` `RTF 0.068–0.075` (`13.4–14.8×`, TTFA `28.5 ms`); `1.7B f16` `RTF 0.103` (`9.69×`, TTFA `33.5 ms`). `perf_tts --asr-model cohere-transcribe-2.0-nano` round-trips **exactly** for both 0.6B and 1.7B (`The quick brown fox jumps over the lazy dog.`); peak RSS `3.18 GiB` (0.6B) and `3.93–6.17 GiB` (1.7B). `qwen3_tts_cuda` 4/4 and `lunatic-tts cuda_live` 3/3 pass on `sm_89`. Full table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada).
