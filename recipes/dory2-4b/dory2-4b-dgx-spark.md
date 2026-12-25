@@ -2,7 +2,7 @@
 
 Dory 2.0 4B is NVIDIA's looped language model: a set of recurrent layers runs 1 to 4 times over the same hidden state, so one set of weights gives a choice between cost and accuracy. `lunatic-local` runs it through a native zero-`cuBLAS` CUDA engine (`crates/cuda/src/dory2.rs` + `crates/cuda/cu/dory2_ops.cu`), reading both NVIDIA's BF16 GGUF and the official NVFP4 Hugging Face directory, with a per-request `num_loops`.
 
-> **Status of the numbers:** the CUDA engine is tested on `GB10` with synthetic checkpoints (`crates/cuda/tests/dory2_cuda.rs`, `crates/serve/tests/dory2_cuda_serve.rs`). The real-model parity tests (`crates/cuda/tests/dory2_real.rs`) and the performance table below were **not measured** on this host — the weights were not downloaded here. Every unmeasured figure says "not measured" and the exact command that produces it. The `probe` output in section 1 and the BF16 GGUF `info` estimates in section 3 are real; the NVFP4 terms in section 3 are derived from the catalog row and the engine's byte accounting, not measured.
+> **Status of the numbers:** measured on one `NVIDIA GB10` (`sm_121a`, 48 SMs, driver `580.196.07`, CUDA 13.0) with `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` (BF16, 7.7 GiB) and `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` (3.3 GiB), plus the synthetic-checkpoint tests (`crates/cuda/tests/dory2_cuda.rs`, `crates/serve/tests/dory2_cuda_serve.rs`, all passing). Parity: **287/288** greedy steps match NVIDIA's `llama.cpp` fixture across the six cases at `K = 2` and `4` — the one miss is `raw_loops4` step 11 (CUDA `1319`, fixture `4906`, fixture top-two gap `0.0119` against the `0.005` near-tie margin); worst `|logprob err|` is `0.018` on the raw prompts and `0.007–0.015` on the chat prompts. The NVFP4 cache shares `9/32` greedy tokens with the BF16 GGUF at `K = 2` and `32/32` at `K = 4` (the NVFP4 checkpoint is a separate 4-bit quantization of the model, so exact agreement is not expected).
 
 ## 1. Build
 
@@ -68,7 +68,7 @@ The directory is imported once into a cache pair (`.lunatic-dory2-v1.gguf` + `.l
 | 131072 | 15.58 GiB |
 | 262144 | 23.08 GiB |
 
-With `LUNATIC_DORY_MAX_LOOPS=2`, `info` estimates 12.40 GiB at `--ctx 131072`. For the NVFP4 directory `info` sums the weights from the directory's own safetensors headers (`estimate_dory2_hf_budget`), so its weight term is whatever the checkpoint holds (the catalog's `NVFP4 (mixed)` row is `3.29 GiB` for reference; the BF16 row is `7.49 GiB`), while the KV term stays `61,440` bytes per token at the 4-loop maximum (`1.88 GiB` at `--ctx 32768`, `15.0 GiB` at `--ctx 262144`). The directory's exact `info` line was **not measured** on this host; run `lunatic-local info ~/Models/dory2-4b-nvfp4 --ctx N`.
+With `LUNATIC_DORY_MAX_LOOPS=2`, `info` estimates 12.40 GiB at `--ctx 131072`. For the NVFP4 directory `info` sums the weights from the directory's own safetensors headers (`estimate_dory2_hf_budget`), so its weight term is whatever the checkpoint holds (the catalog's `NVFP4 (mixed)` row is `3.29 GiB` for reference; the BF16 row is `7.49 GiB`), while the KV term stays `61,440` bytes per token at the 4-loop maximum (`1.88 GiB` at `--ctx 32768`, `15.0 GiB` at `--ctx 262144`). On the real NVFP4 directory `info --ctx 32768` prints `weights 3.26 GiB (HF, NVFP4 mixed)` and `memory 5.72 GiB` (the BF16 GGUF prints `memory 9.96 GiB` at the same context).
 
 ## 4. Loops and requests
 
@@ -138,7 +138,7 @@ Thinking is on by default; `"enable_thinking": false` or `"reasoning_effort": "n
 
 ## 6. Parity and speed
 
-Real-model parity (the llama.cpp fixture at `K = 2` and `4`, and the NVFP4 cache against the BF16 GGUF) and the performance table have **not been measured** on the real weights here. Run them with the weights in place:
+Measured on the real weights (both checkpoints in `~/models/dory2-gb10/`). Reproduce with:
 
 ```bash
 # llama.cpp greedy fixture at K = 2 and 4 + NVFP4 cache vs BF16 GGUF, 32 greedy tokens
@@ -154,13 +154,13 @@ LUNATIC_REQUIRE_GPU=1 cargo test --locked --release --no-default-features --feat
 
 | Weights | `K` | Prefill 512 (tok/s) | Prefill 4096 (tok/s) | `M = 1` decode (tok/s) | Cold TTFT (ms) | Warm TTFT (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BF16 GGUF | 1 | not measured | not measured | not measured | not measured | not measured |
-| BF16 GGUF | 2 | not measured | not measured | not measured | not measured | not measured |
-| BF16 GGUF | 3 | not measured | not measured | not measured | not measured | not measured |
-| BF16 GGUF | 4 | not measured | not measured | not measured | not measured | not measured |
-| NVFP4 cache | 1 | not measured | not measured | not measured | not measured | not measured |
-| NVFP4 cache | 2 | not measured | not measured | not measured | not measured | not measured |
-| NVFP4 cache | 3 | not measured | not measured | not measured | not measured | not measured |
-| NVFP4 cache | 4 | not measured | not measured | not measured | not measured | not measured |
+| BF16 GGUF (11.5 GiB) | 1 | 1684 | 1503 | 30.6 | 304 | 35 |
+| BF16 GGUF (11.5 GiB) | 2 | 1147 | 1027 | 21.7 | 446 | 49 |
+| BF16 GGUF (11.5 GiB) | 3 | 876 | 772 | 16.9 | 585 | 62 |
+| BF16 GGUF (11.5 GiB) | 4 | 701 | 625 | 13.7 | 731 | 77 |
+| NVFP4 cache (6.9 GiB) | 1 | 1855 | 1641 | 69.6 | 276 | 15 |
+| NVFP4 cache (6.9 GiB) | 2 | 1264 | 1112 | 48.6 | 405 | 23 |
+| NVFP4 cache (6.9 GiB) | 3 | 958 | 838 | 37.4 | 535 | 30 |
+| NVFP4 cache (6.9 GiB) | 4 | 769 | 674 | 30.3 | 665 | 36 |
 
 Repetition the test uses: a fresh engine per loop count at `ctx 32768`; the cold 512-token prefill gives prefill tok/s and cold TTFT; the same prompt plus one token after it gives warm TTFT (the 512 tokens are reused); 64 one-token `step` calls after a 4-token warm-up give plain `M = 1` decode; the 4096-token prompt is a cold prefill in 8 chunks of 512. Prompt ids are the fixture's `chat_long_loops1` prompt (900 tokens) cycled to length. Apple Silicon Metal numbers for comparison are in [`recipes/dory2-4b/dory2-4b-apple-silicon.md`](dory2-4b-apple-silicon.md).
