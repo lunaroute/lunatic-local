@@ -65,6 +65,64 @@ Cold prefill (`--agentic-bench`, chunk 2048): 16K **2,539 tok/s**, 32K **2,489**
 
 Active-context run: `14.4 GiB` weights/rank, `22.6 / 23.6 GiB` VRAM at `--ctx 1048576`.
 
+## 4.1 Re-measured short & long context on 4× RTX 3090 (2026-12-25)
+
+Host: `4× NVIDIA GeForce RTX 3090` (`24 GB`, `sm_86`, `936 GB/s`, `NODE` PCIe topology, no P2P/NVLink),
+AMD EPYC 7262, driver `620.70.10`, CUDA `13.5`, `fp8_ds_mla` KV, checkpoint
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` (consolidated `59.0 GiB`, `13.91 GiB` weights/rank plain /
+`14.36 GiB` with MTP, load `31–36 s`). Commands: `perf_nemochonk --tp 4 --devices 0,1,2,3` with
+`--pp 1024|4096`, `--agentic-bench 16384,32768,131072 --n-gen 64`, `--maxctx-bench 131072,...,1048576 --n-gen 128`.
+
+**Short context (`--ctx 8192 --chunk 1024`):**
+
+| Workload | Result |
+|---|---|
+| Prefill `pp1024` | **`2,582 tok/s`** (`0.40 s`) |
+| Prefill `pp4096` | **`2,662 tok/s`** (`1.54 s`) |
+| Plain `M=1` decode (`tg128`, 4.7 ms/tok) | **`212.0 tok/s`** |
+| MTP depth-3 decode (`tg128`, `1.49 tok/verify`) | **`219.5 tok/s`** |
+
+**Long context (`--chunk 2048`, real full prefill, `--agentic-bench`):**
+
+| ctx | Cold prefill | Cold TTFT | Decode plain (`--no-draft`) | Decode MTP depth-3 | Warm append-hit TTFT | Branch-hit TTFT |
+|---:|---:|---:|---:|---:|---:|---:|
+| `16384` | `2,530 tok/s` | `6.48 s` | `170.2 tok/s` | `163.3 tok/s` (`1.68 tok/verify`) | `77 ms` (`84×`) | `135 ms` |
+| `32768` | `2,489 tok/s` | `13.17 s` | `172.0 tok/s` | `158.3 tok/s` (`1.38 tok/verify`) | `83 ms` (`158×`) | `147 ms` |
+| `131072` | `1,934 tok/s` (plain `2,065`) | `67.8 s` (`63.5 s`) | `167.3 tok/s` | `159.2 tok/s` (`1.55 tok/verify`) | `98 ms` (`692×`) | `202 ms` |
+
+**Very long active context (`--ctx 1048576 --chunk 1024`, synthetic seeded state, 29-token append):**
+
+| active ctx | Append-hit TTFT (MTP / plain) | Decode MTP depth-3 | Decode plain |
+|---:|---:|---:|---:|
+| `131072` | `77 ms` / `72 ms` | `181.1 tok/s` (`1.94 tok/verify`) | `168.8 tok/s` |
+| `262144` | `75 ms` / `70 ms` | `188.3 tok/s` (`2.07 tok/verify`) | `159.1 tok/s` |
+| `524288` | `93 ms` / `86 ms` | `149.5 tok/s` (`1.62 tok/verify`) | `143.4 tok/s` |
+| `1048576` | `112 ms` / `103 ms` | `137.7 tok/s` (`1.97 tok/verify`) | `111.2 tok/s` |
+
+VRAM: `14.90 GiB`/card at 8K, `15.91` at 128K (chunk 2048), `21.78` (MTP) / `20.20` (plain) at 1M
+(24 GB cards, `23.58 GiB` heap). Long-context retrieval verified: `--niah 16384` and `--niah 131072`
+both **PASS** (see section 4.2 for the sharded DSA top-K fix that made 128K retrieval work).
+
+
+### 4.2 TP sharded DSA top-K: causal `valid_len` from the device position
+
+The TP sequence-sharded DSA indexer top-K (`nc_dsa_topk_gather` + `nc_dsa_topk_merge`, active for
+`m <= 4` decode/verify rows and `seq_cap >= 8192`) had two bugs in the causal length of each rank's
+shard:
+
+1. `valid_len` was `base_pos + 1 - key_offset` unclamped, so at long contexts the radix scan read
+   past the rank's local shard (`len` keys) and past `dsa_scores_local`, selecting garbage keys
+   (this produced an `illegal address` once workspace layout shifted).
+2. `valid_len` was computed on the host and baked into the CUDA-graph-captured `M=1` decode step, so
+   every graph replay reused the capture-time value instead of the current position.
+
+`NcDsaTopkGatherArgs` now carries `pos_ptr` (device position) + `shard_len`, and the kernel computes
+`valid_len = clamp(pos + 1 - key_offset + r, 0, shard_len)` — graph-replay safe and bounded.
+`--niah 131072` passes with the sharded path enabled (it previously only passed with
+`LUNATIC_NO_DSA_SHARD=1`). Regression tests: `crates/cuda/tests/dsa_shard_exchange.rs` (4-GPU
+gather/merge exchange with the device-position replay path) and
+`nemochonk_kernels::dsa_indexer_u16_h4_shard_slice_matches_full_range`.
+
 ## 5. GGUF quants on RTX 3090 (`--tp 2` / `--tp 4`)
 
 The `nemochonk` GGUF quants (`Me-Daniel/NemoChonk-Nano-95B-A7B-Preview-GGUF`: `DMix-IQ2_XXS`,

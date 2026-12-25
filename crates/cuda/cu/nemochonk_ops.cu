@@ -4303,8 +4303,12 @@ struct NcDsaTopkGatherArgs {
     int32_t slot_stride_elems;
     int32_t sync_idx;
     int32_t syncs_per_step;
+    int32_t shard_len;     // local shard key count (`[key_offset, key_offset + shard_len)`)
+    const int32_t* pos_ptr; // device decode position (0 => `base_pos`); graph-replay safe
+    int32_t base_pos;
+    int32_t _pad_vl;
 };
-static_assert(sizeof(NcDsaTopkGatherArgs) == 96, "NcDsaTopkGatherArgs layout");
+static_assert(sizeof(NcDsaTopkGatherArgs) == 120, "NcDsaTopkGatherArgs layout");
 
 struct NcDsaTopkMergeArgs {
     NcTpState* state;
@@ -4379,10 +4383,14 @@ extern "C" __global__ void __launch_bounds__(1024) nc_dsa_topk_gather(NcDsaTopkG
     const int NT = 1024;
     int K = a.k_local;
 
-    // `valid_len` is row 0's valid local key count (`base + 1 - key_offset`); row `r` adds `r`.
-    int valid_len = a.valid_len + r;
+    // Valid local key count for row `r`: `pos + 1 - key_offset + r`, read from the device
+    // position when available so CUDA-graph replays (which bake host args at capture time) stay
+    // exact, and clamped to this rank's local shard so the radix scan never reads past it.
+    int base = a.pos_ptr ? a.pos_ptr[0] : a.base_pos;
+    int valid_len = base + 1 - a.key_offset + r;
     const uint16_t* sc = a.local_scores + (int64_t)r * a.score_stride;
     if (valid_len < 0) valid_len = 0;
+    if (valid_len > a.shard_len) valid_len = a.shard_len;
 
     int P = 1;
     while (P < K) P <<= 1;

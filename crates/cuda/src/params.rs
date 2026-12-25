@@ -2436,8 +2436,15 @@ pub struct NcDsaTopkGatherArgs {
     pub slot_stride_elems: i32,
     pub sync_idx: i32,
     pub syncs_per_step: i32,
+    /// Local shard key count (`[key_offset, key_offset + shard_len)`); clamps `valid_len + row`.
+    pub shard_len: i32,
+    /// Device position (`const i32* [1]`, 0 => use `base_pos`) so graph-captured decode steps
+    /// recompute the causal `valid_len` per replay instead of reusing the capture-time value.
+    pub pos_ptr: DPtr,
+    pub base_pos: i32,
+    pub _pad_vl: i32,
 }
-const _: () = assert!(std::mem::size_of::<NcDsaTopkGatherArgs>() == 96);
+const _: () = assert!(std::mem::size_of::<NcDsaTopkGatherArgs>() == 120);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
