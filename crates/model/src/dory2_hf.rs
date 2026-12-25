@@ -1,6 +1,7 @@
 //! NVIDIA `Dory2.0-4B-NVFP4` HF checkpoint importer: directory detection,
 //! header-only scan, the synthetic GGUF metadata the Dory 2 engine reads, and
-//! the `--bf16` GGUF + `.qsc` cache pair.
+//! the two GGUF + `.qsc` cache pairs (native: canonical NVFP4 / MXFP8 → Q8_0 /
+//! BF16; `--bf16`: everything BF16).
 
 use crate::dory2::{self, Dory2Config, Dory2LayerKind};
 use crate::nemochonk_config::{e4m3_to_f32, mxfp4_e2m1_to_f32, ue8m0_to_f32};
@@ -409,7 +410,7 @@ pub fn estimate_dory2_hf_budget(dir: &Path, ctx: usize, bf16: bool) -> Result<Do
     let headers = scan_hf_headers(dir)?;
     let cfg = config_from_headers(dir, &headers)?;
     let eff_bf16 = effective_bf16_flag(bf16);
-    let planned = plan_tensors(&headers)?;
+    let planned = plan_tensors(&headers, false)?;
     let mut weights_bytes = 0u64;
     let mut nvfp4 = false;
     if eff_bf16 {
@@ -441,10 +442,11 @@ pub fn estimate_dory2_hf_budget(dir: &Path, ctx: usize, bf16: bool) -> Result<Do
 }
 
 // ---------------------------------------------------------------------------
-// `--bf16` cache pair
+// Cache pairs
 // ---------------------------------------------------------------------------
 
 const CACHE_TAG_BF16: &str = "bf16";
+const CACHE_TAG_NATIVE: &str = "native";
 const CACHE_STEM: &str = ".lunatic-dory2-v1";
 const SIDECAR_ALIGN: u64 = 4096;
 const GGUF_ALIGN: u64 = 32;
@@ -460,10 +462,8 @@ pub fn dory2_hf_cache_paths(dir: &Path, bf16: bool) -> Result<(PathBuf, PathBuf)
 /// Open an up-to-date Dory 2 HF cache pair, or build it from `dir`.
 pub fn open_or_build_dory2_hf_cache(dir: &Path, bf16: bool) -> Result<(Gguf, Sidecar)> {
     let eff_bf16 = effective_bf16_flag(bf16);
-    if !eff_bf16 {
-        bail!("native NVFP4 cache is not implemented yet");
-    }
-    let fingerprint = cache_fingerprint(dir, CACHE_TAG_BF16, eff_bf16)?;
+    let tag = if eff_bf16 { CACHE_TAG_BF16 } else { CACHE_TAG_NATIVE };
+    let fingerprint = cache_fingerprint(dir, tag, eff_bf16)?;
     let fp_hex = sha256_hex(&fingerprint);
     let (gguf_path, qsc_path) = dory2_hf_cache_paths(dir, eff_bf16)?;
 
@@ -477,7 +477,7 @@ pub fn open_or_build_dory2_hf_cache(dir: &Path, bf16: bool) -> Result<(Gguf, Sid
 
     let headers = scan_hf_headers(dir)?;
     let st = Safetensors::open_dir(dir)?;
-    let plan = plan_bf16(dir, &headers, &fp_hex)?;
+    let plan = plan_cache(dir, &headers, &fp_hex, !eff_bf16)?;
     write_cache_files(&st, &plan, &fingerprint, &gguf_path, &qsc_path)?;
     let g = Gguf::open(&gguf_path).with_context(|| format!("open {}", gguf_path.display()))?;
     let sc = Sidecar::open(&qsc_path).with_context(|| format!("open {}", qsc_path.display()))?;
@@ -731,7 +731,10 @@ fn gguf_header_body(kv: &[u8], kv_n: u64, plans: &[GgufPlan], file_len: u64) -> 
             h.extend_from_slice(&d.to_le_bytes());
         }
         let ty_id = match p.ty {
-            GgufType::Bf16 => 30u32,
+            GgufType::F32 => 0u32,
+            GgufType::Q8_0 => 8,
+            GgufType::Bf16 => 30,
+            GgufType::Nvfp4 => 40,
             other => panic!("unsupported cache GGUF tensor type {}", other.name()),
         };
         h.extend_from_slice(&ty_id.to_le_bytes());
@@ -741,12 +744,24 @@ fn gguf_header_body(kv: &[u8], kv_n: u64, plans: &[GgufPlan], file_len: u64) -> 
     h
 }
 
+/// What the cache stores for one planned tensor.
+#[derive(Clone, Copy)]
+enum PlannedKind {
+    /// Sidecar matrix in this canonical format; header-only in the GGUF.
+    Sidecar(Canonical),
+    /// Real BF16 GGUF payload (non-matrix tensor, or a quantized tensor the
+    /// engine reads through `tensor_f32`).
+    GgufBf16,
+    /// F32 `<stem>.scale` holding an NVFP4 `weight_scale_2`.
+    Nvfp4Scale,
+}
+
 struct Planned {
     hf: String,
     gguf: String,
     /// GGUF dims (`[cols, rows]` for a matrix).
     dims: Vec<u64>,
-    sidecar: bool,
+    kind: PlannedKind,
     /// HF `[cd, 1, K]` → GGUF `[K, cd]`.
     conv1d: bool,
 }
@@ -757,16 +772,18 @@ struct CachePlan {
     planned: Vec<Planned>,
 }
 
-fn plan_bf16(dir: &Path, headers: &HfHeaders, fp_hex: &str) -> Result<CachePlan> {
+fn plan_cache(dir: &Path, headers: &HfHeaders, fp_hex: &str, native: bool) -> Result<CachePlan> {
     let mut kvs = hf_metadata(dir, headers)?;
     kvs.push(("lunatic.hf_fingerprint".to_string(), Kv::Str(fp_hex.to_string())));
     let (kv, kv_n) = encode_kv(&kvs);
-    Ok(CachePlan { kv, kv_n, planned: plan_tensors(headers)? })
+    Ok(CachePlan { kv, kv_n, planned: plan_tensors(headers, native)? })
 }
 
 /// Every HF tensor the cache holds (the `weight_scale` / `weight_scale_2`
-/// companions are folded into their matrix) with its GGUF dims.
-fn plan_tensors(headers: &HfHeaders) -> Result<Vec<Planned>> {
+/// companions are folded into their matrix, or become a `<stem>.scale` entry)
+/// with its GGUF dims. `native` keeps the checkpoint's own formats (NVFP4,
+/// MXFP8 → Q8_0, BF16); otherwise every sidecar matrix is BF16.
+fn plan_tensors(headers: &HfHeaders, native: bool) -> Result<Vec<Planned>> {
     let mut planned: Vec<Planned> = Vec::new();
     for (hf, hdr) in &headers.map {
         if hf.ends_with(".weight_scale") || hf.ends_with(".weight_scale_2") {
@@ -800,17 +817,43 @@ fn plan_tensors(headers: &HfHeaders) -> Result<Vec<Planned>> {
             let cols = if hdr.shape.len() == 2 { Some(hdr.shape[1]) } else { None };
             (dims, cols)
         };
-        if sidecar {
+        let kind = if sidecar {
             let cols = cols.with_context(|| format!("{hf}: sidecar tensor is not a matrix"))?;
-            ensure!(cols % 32 == 0, "{hf}: matrix width {cols} is not a multiple of 32");
+            match hdr.dtype {
+                Dtype::U8 if native => {
+                    ensure!(cols % 64 == 0, "{hf}: NVFP4 matrix width {cols} is not a multiple of 64");
+                    PlannedKind::Sidecar(Canonical::Nvfp4)
+                }
+                Dtype::F8E4M3 if native => {
+                    ensure!(cols % 32 == 0, "{hf}: matrix width {cols} is not a multiple of 32");
+                    PlannedKind::Sidecar(Canonical::Q8)
+                }
+                _ => {
+                    ensure!(cols % 32 == 0, "{hf}: matrix width {cols} is not a multiple of 32");
+                    PlannedKind::Sidecar(Canonical::Bf16)
+                }
+            }
+        } else {
+            PlannedKind::GgufBf16
+        };
+        let nvfp4_scale = native && matches!(kind, PlannedKind::Sidecar(Canonical::Nvfp4));
+        planned.push(Planned { hf: hf.clone(), gguf: gguf.clone(), dims, kind, conv1d });
+        if nvfp4_scale {
+            let stem = gguf.strip_suffix(".weight").unwrap_or(&gguf);
+            planned.push(Planned {
+                hf: hf.clone(),
+                gguf: format!("{stem}.scale"),
+                dims: vec![1],
+                kind: PlannedKind::Nvfp4Scale,
+                conv1d: false,
+            });
         }
-        planned.push(Planned { hf: hf.clone(), gguf, dims, sidecar, conv1d });
     }
     Ok(planned)
 }
 
-/// ModelOpt NVFP4 (`e2m1[code] * e4m3(scale_byte) * weight_scale_2`) row-major f32 values.
-fn dequant_nvfp4(st: &Safetensors, hf: &str, shape: &[usize]) -> Result<Vec<f32>> {
+/// ModelOpt NVFP4 codes/scales of one matrix: `(rows, cols, codes, scales)`.
+fn nvfp4_streams<'a>(st: &'a Safetensors, hf: &str, shape: &[usize]) -> Result<(usize, usize, &'a [u8], &'a [u8])> {
     ensure!(shape.len() == 2, "{hf}: NVFP4 weight is not a matrix");
     let (rows, cols) = (shape[0], shape[1] * 2);
     ensure!(cols % 16 == 0, "{hf}: NVFP4 width {cols} is not a multiple of 16");
@@ -827,6 +870,13 @@ fn dequant_nvfp4(st: &Safetensors, hf: &str, shape: &[usize]) -> Result<Vec<f32>
         sv.shape,
         cols / 16
     );
+    ensure!(codes.len() >= rows * (cols / 2), "{hf}: truncated NVFP4 codes");
+    Ok((rows, cols, codes, scales))
+}
+
+/// The scalar global NVFP4 scale `weight_scale_2` of the matrix named `hf`.
+fn read_nvfp4_scale_2(st: &Safetensors, hf: &str) -> Result<f32> {
+    let base = hf.strip_suffix(".weight").unwrap_or(hf);
     let (s2v, s2_raw) = st
         .raw(&format!("{base}.weight_scale_2"))
         .with_context(|| format!("{hf}: missing NVFP4 weight_scale_2"))?;
@@ -837,7 +887,13 @@ fn dequant_nvfp4(st: &Safetensors, hf: &str, shape: &[usize]) -> Result<Vec<f32>
         s2v.shape
     );
     ensure!(s2_raw.len() >= 4, "{base}.weight_scale_2 is truncated");
-    let s2 = f32::from_le_bytes(s2_raw[..4].try_into().unwrap());
+    Ok(f32::from_le_bytes(s2_raw[..4].try_into().unwrap()))
+}
+
+/// ModelOpt NVFP4 (`e2m1[code] * e4m3(scale_byte) * weight_scale_2`) row-major f32 values.
+fn dequant_nvfp4(st: &Safetensors, hf: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    let (rows, cols, codes, scales) = nvfp4_streams(st, hf, shape)?;
+    let s2 = read_nvfp4_scale_2(st, hf)?;
     let mut out = vec![0f32; rows * cols];
     for r in 0..rows {
         for g in 0..cols / 16 {
@@ -877,6 +933,93 @@ fn dequant_mxfp8(st: &Safetensors, hf: &str, shape: &[usize]) -> Result<Vec<f32>
         .enumerate()
         .map(|(i, &b)| e4m3_to_f32(b) * ue8m0_to_f32(scales[i / 32]))
         .collect())
+}
+
+/// ModelOpt NVFP4 row → canonical 64-weight blocks: per 16-weight group one
+/// F8 scale byte (sign bit masked) and 8 code bytes (`lo` = weight `j`, `hi` =
+/// weight `j + 8` of the group). Copied from `glimmer_hf::pack_modelopt_nvfp4_row_streams`.
+#[inline]
+fn pack_modelopt_nvfp4_row_streams(
+    w_row: &[u8],
+    s_row: &[u8],
+    cols: usize,
+    dst_codes: &mut [u8],
+    dst_params: &mut [u8],
+) {
+    for g in 0..cols / 16 {
+        dst_params[g] = s_row[g] & 0x7F;
+        let pg = &w_row[g * 8..g * 8 + 8];
+        let dst = &mut dst_codes[g * 8..g * 8 + 8];
+        for j in 0..8 {
+            let sh = (j & 1) * 4;
+            let e_lo = (pg[j / 2] >> sh) & 0x0F;
+            let e_hi = (pg[4 + j / 2] >> sh) & 0x0F;
+            dst[j] = e_lo | (e_hi << 4);
+        }
+    }
+}
+
+/// Canonical `Canonical::Nvfp4` codes/params of one ModelOpt NVFP4 matrix.
+/// The global `weight_scale_2` stays out of the blocks; it becomes `<stem>.scale`.
+fn pack_nvfp4(st: &Safetensors, hf: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (v, _) = st.raw(hf)?;
+    let shape = v.shape.clone();
+    let (rows, cols, w_raw, s_raw) = nvfp4_streams(st, hf, &shape)?;
+    ensure!(cols % 64 == 0, "{hf}: NVFP4 matrix width {cols} is not a multiple of 64");
+    let bpr = cols / 64;
+    let mut codes = vec![0u8; rows * bpr * 32];
+    let mut params = vec![0u8; rows * bpr * 4];
+    for r in 0..rows {
+        let w_row = &w_raw[r * (cols / 2)..][..cols / 2];
+        let s_row = &s_raw[r * (cols / 16)..][..cols / 16];
+        pack_modelopt_nvfp4_row_streams(
+            w_row,
+            s_row,
+            cols,
+            &mut codes[r * bpr * 32..][..bpr * 32],
+            &mut params[r * bpr * 4..][..bpr * 4],
+        );
+    }
+    Ok((codes, params))
+}
+
+/// Canonical `Canonical::Q8` codes/params of one MXFP8 matrix: decode to f32,
+/// then per-32 Q8_0 with f16 scale `amax * (1 / 127)` and round-to-nearest-even
+/// (the rounding of `dory2_gpu::quantize_bf16_bytes`).
+fn pack_mxfp8_q8(st: &Safetensors, hf: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (v, _) = st.raw(hf)?;
+    let shape = v.shape.clone();
+    ensure!(shape.len() == 2, "{hf}: MXFP8 weight is not a matrix");
+    let (rows, cols) = (shape[0], shape[1]);
+    ensure!(cols % 32 == 0, "{hf}: matrix width {cols} is not a multiple of 32");
+    let vals = dequant_mxfp8(st, hf, &shape)?;
+    let nb = cols / 32;
+    let mut codes = vec![0u8; rows * cols];
+    let mut params = vec![0u8; rows * nb * 2];
+    for r in 0..rows {
+        for b in 0..nb {
+            let blk = &vals[r * cols + b * 32..][..32];
+            let amax = blk.iter().fold(0f32, |m, &x| m.max(x.abs()));
+            let d_h = half::f16::from_f32(amax * (1.0 / 127.0));
+            params[(r * nb + b) * 2..][..2].copy_from_slice(&d_h.to_bits().to_le_bytes());
+            let d = d_h.to_f32();
+            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let cb = &mut codes[r * cols + b * 32..][..32];
+            for j in 0..32 {
+                cb[j] = (blk[j] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+            }
+        }
+    }
+    Ok((codes, params))
+}
+
+fn sidecar_gguf_type(c: Canonical) -> GgufType {
+    match c {
+        Canonical::Bf16 => GgufType::Bf16,
+        Canonical::Q8 => GgufType::Q8_0,
+        Canonical::Nvfp4 => GgufType::Nvfp4,
+        other => panic!("unsupported sidecar canonical {}", other.name()),
+    }
 }
 
 /// GGUF-layout BF16 bytes of one planned tensor.
@@ -920,11 +1063,16 @@ fn write_cache_files(
     let mut gguf_plans: Vec<GgufPlan> = Vec::with_capacity(plan.planned.len());
     for p in &plan.planned {
         let elems: u64 = p.dims.iter().product();
+        let (ty, payload_len) = match p.kind {
+            PlannedKind::Sidecar(c) => (sidecar_gguf_type(c), None),
+            PlannedKind::GgufBf16 => (GgufType::Bf16, Some(elems as usize * 2)),
+            PlannedKind::Nvfp4Scale => (GgufType::F32, Some(4)),
+        };
         gguf_plans.push(GgufPlan {
             name: p.gguf.clone(),
             dims: p.dims.clone(),
-            ty: GgufType::Bf16,
-            payload_len: (!p.sidecar).then_some(elems as usize * 2),
+            ty,
+            payload_len,
             offset: 0,
         });
     }
@@ -941,8 +1089,10 @@ fn write_cache_files(
         tensors: plan
             .planned
             .iter()
-            .filter(|p| p.sidecar)
-            .map(|p| Entry::new(p.gguf.clone(), Canonical::Bf16, p.dims.clone()))
+            .filter_map(|p| match p.kind {
+                PlannedKind::Sidecar(c) => Some(Entry::new(p.gguf.clone(), c, p.dims.clone())),
+                _ => None,
+            })
             .collect(),
         bundles: Vec::new(),
     };
@@ -954,9 +1104,15 @@ fn write_cache_files(
         e.codes_off = codes_at;
         codes_at += e.codes_len;
     }
-    let params_at = align_up(codes_at, SIDECAR_ALIGN);
+    let mut params_at = align_up(codes_at, SIDECAR_ALIGN);
     for e in hdr.tensors.iter_mut() {
-        e.params_off = params_at;
+        if e.params_len > 0 {
+            params_at = align_up(params_at, SIDECAR_ALIGN);
+            e.params_off = params_at;
+            params_at += e.params_len;
+        } else {
+            e.params_off = params_at;
+        }
     }
     let qsc_total = align_up(codes_at.max(params_at), SIDECAR_ALIGN);
 
@@ -986,22 +1142,39 @@ fn write_cache_files(
 
         let mut sc_i = 0usize;
         for (p, gp) in plan.planned.iter().zip(&gguf_plans) {
-            let bytes = load_bf16_bytes(st, p)?;
-            if p.sidecar {
-                let e = &hdr.tensors[sc_i];
-                ensure!(
-                    bytes.len() as u64 == e.codes_len,
-                    "{}: {} BF16 bytes for sidecar entry {} ({} dims {:?})",
-                    p.hf,
-                    bytes.len(),
-                    e.name,
-                    e.codes_len,
-                    e.dims
-                );
-                fq.write_all_at(&bytes, e.codes_off)?;
-                sc_i += 1;
-            } else {
-                fg.write_all_at(&bytes, gg_data_start + gp.offset)?;
+            match p.kind {
+                PlannedKind::GgufBf16 => {
+                    let bytes = load_bf16_bytes(st, p)?;
+                    fg.write_all_at(&bytes, gg_data_start + gp.offset)?;
+                }
+                PlannedKind::Nvfp4Scale => {
+                    let s2 = read_nvfp4_scale_2(st, &p.hf)?;
+                    fg.write_all_at(&s2.to_le_bytes(), gg_data_start + gp.offset)?;
+                }
+                PlannedKind::Sidecar(canon) => {
+                    let (codes, params) = match canon {
+                        Canonical::Bf16 => (load_bf16_bytes(st, p)?, Vec::new()),
+                        Canonical::Q8 => pack_mxfp8_q8(st, &p.hf)?,
+                        Canonical::Nvfp4 => pack_nvfp4(st, &p.hf)?,
+                        other => bail!("{}: unsupported sidecar canonical {}", p.hf, other.name()),
+                    };
+                    let e = &hdr.tensors[sc_i];
+                    ensure!(
+                        codes.len() as u64 == e.codes_len && params.len() as u64 == e.params_len,
+                        "{}: {} code / {} param bytes for sidecar entry {} (expected {}, {})",
+                        p.hf,
+                        codes.len(),
+                        params.len(),
+                        e.name,
+                        e.codes_len,
+                        e.params_len
+                    );
+                    fq.write_all_at(&codes, e.codes_off)?;
+                    if !params.is_empty() {
+                        fq.write_all_at(&params, e.params_off)?;
+                    }
+                    sc_i += 1;
+                }
             }
         }
         fq.sync_all()?;

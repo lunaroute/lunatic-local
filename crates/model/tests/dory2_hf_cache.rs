@@ -1,11 +1,14 @@
-//! `--bf16` Dory 2.0 HF checkpoint cache importer (`open_or_build_dory2_hf_cache`).
+//! Dory 2.0 HF checkpoint cache importer (`open_or_build_dory2_hf_cache`):
+//! the `--bf16` pair and the native pair (canonical NVFP4, MXFP8 → Q8_0).
 //! No GPU, no real model: every fixture is a toy HF directory.
 
+use gguf::GgufType;
 use half::bf16;
 use model::dory2::{toy_hf_dequant, write_toy_dory2_hf_dir, Dory2Config, Dory2ToyOpts, ToyHfKind};
 use model::dory2_hf::{dory2_hf_cache_paths, estimate_dory2_hf_budget, open_or_build_dory2_hf_cache};
-use model::safetensors::write_safetensors;
-use quant::Canonical;
+use model::safetensors::{write_safetensors, Safetensors};
+use quant::{dequant_row, Canonical};
+use sidecar::{Entry, Sidecar};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -337,4 +340,122 @@ fn budget_sums_the_headers() {
     assert_eq!(native.weights_bytes, (raw.len() - 8 - hlen) as u64, "the shards' stored bytes");
     assert_eq!(native.kv_bytes, bf16.kv_bytes);
     assert_eq!(native.fixed_bytes, bf16.fixed_bytes);
+
+    // The native pair builds from the same toy, with one `<stem>.scale` per
+    // NVFP4 sidecar entry (non-sidecar NVFP4 matrices are dequantized payloads).
+    let (ng, nsc) = open_or_build_dory2_hf_cache(dir.path(), false).unwrap();
+    assert_eq!(Dory2Config::from_gguf(&ng).unwrap().layers, cfg.layers);
+    let scales = ng.tensors.iter().filter(|t| t.name.ends_with(".scale")).count();
+    let nvfp4_entries = nsc.tensors().iter().filter(|e| e.canonical == Canonical::Nvfp4).count();
+    assert!(nvfp4_entries > 0);
+    assert_eq!(scales, nvfp4_entries);
+}
+
+/// Layer 0 GDP (`M`): all three source formats side by side, BF16 elsewhere.
+fn three_format_kind(name: &str) -> ToyHfKind {
+    match name {
+        "blk.0.attn_q.weight" => ToyHfKind::Nvfp4,
+        "blk.0.attn_k.weight" => ToyHfKind::Mxfp8,
+        _ => ToyHfKind::Bf16,
+    }
+}
+
+/// One sidecar entry decoded through `quant::dequant_row` (blocks re-interleaved
+/// params + codes, as the canonical decoder takes them).
+fn sidecar_decode(sc: &Sidecar, e: &Entry) -> Vec<f32> {
+    let (be, bb) = (e.canonical.block_elems() as usize, e.canonical.block_bytes() as usize);
+    let n_blocks = (e.dims.iter().product::<u64>() / be as u64) as usize;
+    let (codes, params) = (sc.codes(e), sc.params(e));
+    let (cb, pb) = (codes.len() / n_blocks, params.len() / n_blocks);
+    let mut buf = Vec::with_capacity(n_blocks * bb);
+    for b in 0..n_blocks {
+        buf.extend_from_slice(&params[b * pb..][..pb]);
+        buf.extend_from_slice(&codes[b * cb..][..cb]);
+    }
+    let mut out = vec![0f32; n_blocks * be];
+    dequant_row(e.canonical, &buf, &mut out);
+    out
+}
+
+#[test]
+fn native_cache_keeps_the_three_formats() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    write_toy_dory2_hf_dir(dir.path(), &Dory2ToyOpts { seed: 7, logit_bias: None }, &three_format_kind).unwrap();
+
+    let (g, sc) = open_or_build_dory2_hf_cache(dir.path(), false).unwrap();
+
+    for (name, want) in [
+        ("blk.0.attn_q.weight", Canonical::Nvfp4),
+        ("blk.0.attn_k.weight", Canonical::Q8),
+        ("blk.0.attn_v.weight", Canonical::Bf16),
+    ] {
+        let e = sc.tensor(name).unwrap_or_else(|| panic!("missing sidecar entry {name}"));
+        assert_eq!(e.canonical, want, "{name}");
+    }
+
+    // An NVFP4 matrix is header-only in the GGUF; its global scale is the F32
+    // tensor `<stem>.scale` holding the source `weight_scale_2`.
+    let t = g.tensors.iter().find(|t| t.name == "blk.0.attn_q.weight").unwrap();
+    assert_eq!(t.ty, Some(GgufType::Nvfp4));
+    let s = g.tensors.iter().find(|t| t.name == "blk.0.attn_q.scale").unwrap();
+    assert_eq!(s.ty, Some(GgufType::F32));
+    assert_eq!(s.dims, vec![1]);
+    let raw = g.tensor_bytes("blk.0.attn_q.scale").unwrap();
+    let got = f32::from_le_bytes(raw.try_into().unwrap());
+    let st = Safetensors::open_dir(dir.path()).unwrap();
+    let (_, s2_raw) = st.raw("model.layers.0.mixer.q_proj.weight_scale_2").unwrap();
+    let want = f32::from_le_bytes(s2_raw[..4].try_into().unwrap());
+    assert_eq!(got, want);
+}
+
+#[test]
+fn native_nvfp4_decodes_like_the_source() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    write_toy_dory2_hf_dir(dir.path(), &Dory2ToyOpts { seed: 8, logit_bias: None }, &three_format_kind).unwrap();
+
+    let (g, sc) = open_or_build_dory2_hf_cache(dir.path(), false).unwrap();
+    let e = sc.tensor("blk.0.attn_q.weight").unwrap();
+    let raw = g.tensor_bytes("blk.0.attn_q.scale").unwrap();
+    let scale = f32::from_le_bytes(raw.try_into().unwrap());
+    let got: Vec<f32> = sidecar_decode(&sc, e).into_iter().map(|v| v * scale).collect();
+
+    let (logical, want) = toy_hf_dequant(dir.path(), "model.layers.0.mixer.q_proj").unwrap();
+    assert_eq!(logical, vec![e.dims[1] as usize, e.dims[0] as usize]);
+    assert_eq!(got.len(), want.len());
+    for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+        assert!((g - w).abs() <= 1e-6, "blk.0.attn_q.weight[{i}]: got {g}, want {w}");
+    }
+}
+
+#[test]
+fn native_mxfp8_q8_is_within_tolerance() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    write_toy_dory2_hf_dir(dir.path(), &Dory2ToyOpts { seed: 9, logit_bias: None }, &three_format_kind).unwrap();
+
+    let (_g, sc) = open_or_build_dory2_hf_cache(dir.path(), false).unwrap();
+    let e = sc.tensor("blk.0.attn_k.weight").unwrap();
+    let got = sidecar_decode(&sc, e);
+
+    let (_logical, want) = toy_hf_dequant(dir.path(), "model.layers.0.mixer.k_proj").unwrap();
+    assert_eq!(got.len(), want.len());
+    for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+        assert!((g - w).abs() <= 1e-2 * w.abs() + 1e-3, "blk.0.attn_k.weight[{i}]: got {g}, want {w}");
+    }
+}
+
+#[test]
+fn nvfp4_width_must_be_multiple_of_64() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Stored width 80 weights (U8 `[8, 40]`): 64-weight blocks do not divide it.
+    let dir = minimal_dir(&[
+        ("model.layers.0.mixer.up_proj.weight", "U8", &[8, 40], &vec![0u8; 8 * 40]),
+        ("model.layers.0.mixer.up_proj.weight_scale", "F8_E4M3", &[8, 5], &vec![0u8; 8 * 5]),
+        ("model.layers.0.mixer.up_proj.weight_scale_2", "F32", &[1], &1.0f32.to_le_bytes()),
+    ]);
+    let err = open_or_build_dory2_hf_cache(dir.path(), false).err().expect("expected an error").to_string();
+    assert!(err.contains("model.layers.0.mixer.up_proj.weight"), "{err}");
+    assert!(err.contains("64"), "{err}");
 }
