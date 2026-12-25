@@ -155,13 +155,25 @@ LUNATIC_REQUIRE_GPU=1 cargo test --locked --release --no-default-features --feat
 
 | Weights | `K` | Prefill 512 (tok/s) | Prefill 4096 (tok/s) | `M = 1` decode (tok/s) | Cold TTFT (ms) | Warm TTFT (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BF16 GGUF (11.5 GiB) | 1 | 1682 | 1518 | 36.1 | 304 | 30 |
-| BF16 GGUF (11.5 GiB) | 2 | 1146 | 1029 | 25.6 | 447 | 42 |
-| BF16 GGUF (11.5 GiB) | 3 | 876 | 776 | 19.8 | 585 | 55 |
-| BF16 GGUF (11.5 GiB) | 4 | 701 | 624 | 16.1 | 731 | 67 |
-| NVFP4 cache (6.9 GiB) | 1 | 1859 | 1644 | 74.7 | 276 | 15 |
-| NVFP4 cache (6.9 GiB) | 2 | 1260 | 1111 | 52.0 | 406 | 22 |
-| NVFP4 cache (6.9 GiB) | 3 | 956 | 840 | 39.8 | 536 | 30 |
-| NVFP4 cache (6.9 GiB) | 4 | 770 | 674 | 32.2 | 665 | 35 |
+| BF16 GGUF (11.5 GiB) | 1 | 1701 | 1718 | 36.0 | 301 | 30 |
+| BF16 GGUF (11.5 GiB) | 2 | 1166 | 1164 | 25.5 | 439 | 42 |
+| BF16 GGUF (11.5 GiB) | 3 | 890 | 884 | 19.7 | 576 | 55 |
+| BF16 GGUF (11.5 GiB) | 4 | 712 | 711 | 16.1 | 719 | 67 |
+| NVFP4 cache (6.9 GiB) | 1 | 1881 | 1881 | 74.6 | 272 | 15 |
+| NVFP4 cache (6.9 GiB) | 2 | 1281 | 1270 | 52.1 | 400 | 22 |
+| NVFP4 cache (6.9 GiB) | 3 | 968 | 962 | 39.8 | 529 | 29 |
+| NVFP4 cache (6.9 GiB) | 4 | 780 | 773 | 32.2 | 657 | 35 |
+
+Longer contexts (NVFP4 cache, greedy, 8 decode steps after the prefill; BF16 GGUF at 32 K in parentheses):
+
+| Context (`--ctx`) | `K` | Prefill tok/s | Prefill time | `M = 1` decode @ ctx tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 2 | 1254 | 6.5 s | 40.9 |
+| 16,384 | 2 | 1211 | 13.5 s | 34.6 |
+| 32,768 | 1 | 1668 | 19.6 s | 38.4 |
+| 32,768 | 2 | 1128 (1043) | 29.0 s (31.4 s) | 26.3 (17.2) |
+| 32,768 | 4 | 683 | 47.9 s | 16.2 |
+
+Prefill is linear in the prompt length now: the attention uses the shared Tensor-Core FlashAttention kernel `fl_attn_prefill_tc` (`bf16` mma, `f16` KV, `-1e30` sinks, no RoPE or QK norm — `LUNATIC_DORY_OLD_ATTN=1` selects the scalar per-warp kernel), and the 512- and 4096-token columns above are equal. Decode at long context is bounded by the KV reads (`3 + 3K` f16 caches, `4096` bytes per token each).
 
 Repetition the test uses: a fresh engine per loop count at `ctx 32768`; the cold 512-token prefill gives prefill tok/s and cold TTFT; the same prompt plus one token after it gives warm TTFT (the 512 tokens are reused); 64 one-token `step` calls after a 4-token warm-up give plain `M = 1` decode; the 4096-token prompt is a cold prefill in 8 chunks of 512. Prompt ids are the fixture's `chat_long_loops1` prompt (900 tokens) cycled to length. Apple Silicon Metal numbers for comparison are in [`recipes/dory2-4b/dory2-4b-apple-silicon.md`](dory2-4b-apple-silicon.md).

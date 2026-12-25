@@ -847,3 +847,17 @@ LF_KERNEL(d2_bf16_gemv_f32x, Dory2GemvArgs) {
 }
 
 
+
+/// Copy the `q` part of the fused QKV projection into a contiguous
+/// `[rows, n_head * head_dim]` F32 buffer (`a.q` -> `a.out`), for the
+/// Tensor-Core FlashAttention prefill kernel (`fl_attn_prefill_tc`).
+LF_KERNEL(d2_q_pack, Dory2AttnArgs) {
+    const uint row = blockIdx.x;
+    const uint tid = (uint)threadIdx.x;
+    const uint n = (uint)tid + (uint)blockIdx.y * (uint)blockDim.x;
+    const uint qd = (uint)(a.n_head * a.head_dim);
+    if (row >= (uint)a.rows) return;
+    const float* src = a.q + (int64_t)row * a.q_stride;
+    float* dst = a.out + (int64_t)row * qd;
+    for (uint c = n; c < qd; c += (uint)blockDim.x * gridDim.y) dst[c] = src[c];
+}

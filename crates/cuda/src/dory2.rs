@@ -539,6 +539,8 @@ struct Dory2Scratch {
     ad: Act,
     hbuf: Act,
     attn_o: Act,
+    /// Contiguous `[rows, n_head * head_dim]` F32 copy of `q` for the Tensor-Core prefill kernel.
+    q_contig: DeviceBuffer,
     part_o: DeviceBuffer,
     part_ml: DeviceBuffer,
     hn: Act,
@@ -591,6 +593,7 @@ impl Dory2Scratch {
             ad: Act::new(ctx, cap, cfg.adapter_rank, quant)?,
             hbuf: Act::new(ctx, cap, cfg.n_ff, quant)?,
             attn_o: Act::new(ctx, cap, qd, quant)?,
+            q_contig: alloc(cap * qd * 4)?,
             part_o: alloc(D2_ATTN_SPLIT_K as usize * cfg.n_head * cfg.head_dim * 4)?,
             part_ml: alloc(D2_ATTN_SPLIT_K as usize * cfg.n_head * 2 * 4)?,
             hn: Act::new(ctx, 1, d, quant)?,
@@ -700,6 +703,10 @@ pub struct Dory2Cuda {
     cond_offs: Vec<CondOffK>,
     /// `LUNATIC_DORY_F32X=0` disables the exact `bf16 × f32` `M = 1` GEMV for BF16 weights.
     f32x_off: bool,
+    /// `-1e30` per head: no attention sink for the Tensor-Core prefill kernel.
+    d_sinks: DeviceBuffer,
+    /// `LUNATIC_DORY_OLD_ATTN=1` forces the scalar per-warp prefill attention kernel.
+    old_attn: bool,
 }
 
 impl Dory2Cuda {
@@ -812,6 +819,7 @@ impl Dory2Cuda {
             t0.elapsed().as_secs_f64() * 1e3,
         );
 
+        let d_sinks = upload_f32s(&ctx, &vec![-1.0e30f32; cfg.n_head])?;
         let e = Self {
             dev,
             sm,
@@ -839,6 +847,8 @@ impl Dory2Cuda {
             d_cond,
             cond_offs,
             f32x_off: std::env::var("LUNATIC_DORY_F32X").ok().as_deref() == Some("0"),
+            d_sinks,
+            old_attn: std::env::var("LUNATIC_DORY_OLD_ATTN").ok().as_deref() == Some("1"),
         };
         e.zero_lane()?;
         Ok(e)
@@ -1549,6 +1559,7 @@ impl Dory2Cuda {
             )?;
         }
         aa.out = self.sc.attn_o.f32.ptr();
+        let mut emit = true;
         if rows == 1 {
             aa.split_k = D2_ATTN_SPLIT_K;
             aa.part_o = self.sc.part_o.ptr();
@@ -1565,6 +1576,61 @@ impl Dory2Cuda {
                     &mut aa,
                 )?;
             }
+        } else if hd == 128 && !self.old_attn {
+            // Tensor-Core FlashAttention prefill (`fl_attn_prefill_tc`, bf16 mma, f16 KV):
+            // writes `attn_o.bf16` (and the `Q8_1_16` copy when the engine quantizes).
+            let q_src = if aa.q_stride as usize == qd {
+                aa.q
+            } else {
+                let mut qa = Dory2AttnArgs {
+                    q: aa.q,
+                    out: self.sc.q_contig.ptr(),
+                    q_stride: aa.q_stride,
+                    rows: rows as i32,
+                    n_head: nh as i32,
+                    head_dim: hd as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "d2_q_pack",
+                        &LaunchConfig::new([rows as u32, 4, 1], [D2_ATTN_BLOCK, 1, 1], &self.stream),
+                        &mut qa,
+                    )?;
+                }
+                self.sc.q_contig.ptr()
+            };
+            let group = (nh / nkv).max(1);
+            let toks_per_cta = (128 / group).max(1) as u32;
+            let quant = self.sc.attn_o.quant;
+            let mut fa = crate::params::FlintAttnArgs {
+                q: q_src,
+                sinks: self.d_sinks.ptr(),
+                kv_cache: self.sc.kv.ptr(),
+                out_bf16: self.sc.attn_o.bf16.ptr(),
+                out_q8: if quant { self.sc.attn_o.q8.ptr() } else { 0 },
+                out_ds: if quant { self.sc.attn_o.ds.ptr() } else { 0 },
+                frame: self.sc.pos.ptr(),
+                m: rows as i32,
+                layer_slot: slot as i32,
+                kv_len: self.ctx_cap as i32,
+                n_head: nh as i32,
+                n_kv: nkv as i32,
+                n_swa: 0,
+                split_k_and_flags: 0,
+                eps: 0.0,
+                rope_base: 0.0,
+                kq_scale: aa.scale,
+                ..Default::default()
+            };
+            unsafe {
+                self.kernels.launch(
+                    "fl_attn_prefill_tc",
+                    &LaunchConfig::new([(rows as u32).div_ceil(toks_per_cta), nkv as u32, 1], [256, 1, 1], &self.stream),
+                    &mut fa,
+                )?;
+            }
+            emit = false;
         } else {
             let warps = rows * nh;
             let blocks = (warps as u32).div_ceil(8);
@@ -1576,11 +1642,14 @@ impl Dory2Cuda {
                 )?;
             }
         }
-        // Quantize the attention output for the output projection.
-        let mut e = self.elem_args(DORY2_OP_EMIT, rows, qd);
-        e.x = self.sc.attn_o.f32.ptr();
-        (e.out_bf16, e.out_q8, e.out_ds) = self.sc.attn_o.x_ptrs(0);
-        self.launch_elem(&mut e, [rows as u32, 1, 1])
+        if emit {
+            // Quantize the attention output for the output projection.
+            let mut e = self.elem_args(DORY2_OP_EMIT, rows, qd);
+            e.x = self.sc.attn_o.f32.ptr();
+            (e.out_bf16, e.out_q8, e.out_ds) = self.sc.attn_o.x_ptrs(0);
+            self.launch_elem(&mut e, [rows as u32, 1, 1])?;
+        }
+        Ok(())
     }
 
     fn run_gdp(&self, w: &GdpW, slot: usize, rows: usize) -> Result<()> {
