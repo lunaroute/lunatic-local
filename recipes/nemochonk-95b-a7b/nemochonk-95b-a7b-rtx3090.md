@@ -1,6 +1,6 @@
 # Recipe: `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`Mistral 5 Nano`) on multi-GPU RTX 3090 (Ampere)
 
-`NemoChonkCuda` supports **TP=1** (96 GB RTX PRO 6000 `sm_120a` / DGX Spark) and **TP=2 / TP=4** (Ampere `sm_86` RTX 3090 / A6000 and Blackwell). The native consolidated HF directory is ~`51.9 GiB` of weights, so on 24 GB cards use **4× RTX 3090 at `--tp 4`** (~15–17 GiB/card). 2× RTX 3090 does not have enough VRAM for the consolidated checkpoint; use 2× A6000 (48 GB) or 2× RTX 5090 (32 GB) for `--tp 2`. GGUF Shortcut-MoE streaming checkpoints remain Apple Silicon Metal only.
+`NemoChonkCuda` supports **TP=1** (96 GB RTX PRO 6000 `sm_120a` / DGX Spark) and **TP=2 / TP=4** (Ampere `sm_86` RTX 3090 / A6000 and Blackwell). The native consolidated HF directory is ~`51.9 GiB` of weights, so on 24 GB cards use **4× RTX 3090 at `--tp 4`** (~15–17 GiB/card). 2× RTX 3090 does not have enough VRAM for the consolidated checkpoint; use 2× A6000 (48 GB) or 2× RTX 5090 (32 GB) for `--tp 2`, or the GGUF quants below (~13–20 GiB/card on 2× RTX 3090). GGUF checkpoints run resident from their `.qsc` sidecar on CUDA (`--tp 1|2|4`, section 5); only NVMe expert streaming (`.moe.qsc` / `.moe.prof`) stays Apple Silicon Metal + integrated-Vulkan UMA.
 
 Design & attribution: [`docs/superpowers/specs/2026-12-24-nemochonk-tp4-rtx3090-design.md`](../../docs/superpowers/specs/2026-12-24-nemochonk-tp4-rtx3090-design.md).
 
@@ -64,3 +64,72 @@ Decode after this round (previous build in parentheses):
 Cold prefill (`--agentic-bench`, chunk 2048): 16K **2,539 tok/s**, 32K **2,489**, 64K **2,218**, 128K **1,935 tok/s** (unchanged from the previous build; replicate the shared experts for ~+3%).
 
 Active-context run: `14.4 GiB` weights/rank, `22.6 / 23.6 GiB` VRAM at `--ctx 1048576`.
+
+## 5. GGUF quants on RTX 3090 (`--tp 2` / `--tp 4`)
+
+The `nemochonk` GGUF quants (`Me-Daniel/NemoChonk-Nano-95B-A7B-Preview-GGUF`: `DMix-IQ2_XXS`,
+`DMix-Q2_K`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `MXFP4_MOE`) load as **resident `.qsc`** canonical weights on
+CUDA — all 23 canonical relayout formats (`IQ2_XXS`, `IQ2_S`, `IQ2_XS`, `Q2_K`, `Q3_K`, `Q4_K`,
+`Q4_1`, `Q4_0`, `Q5_K`, `Q5_0`, `Q5_1`, `Q6_K`, `Q8_0`, `IQ3_*`, `IQ4_*`, `IQ1_*`, `NVFP4`,
+`MXFP4`, `BF16`/`F16`/`F32`).
+
+| Quant | Weights | Fits |
+|---|---:|---|
+| `DMix-IQ2_XXS` (`26.8G-DMix-IQ2_XXS.gguf`) | 24.9 GiB | 1× 24 GB (tight) / **2× 3090 `--tp 2`** |
+| `DMix-Q2_K` | 28.2 GiB | **2× 3090 `--tp 2`** |
+| `UD-Q2_K_XL` | 35.7 GiB | **2× 3090 `--tp 2`** (tight at 8K) |
+| `UD-IQ3_XXS` | 38.5 GiB | 2× 3090 `--tp 2` / **4× 3090 `--tp 4`** |
+| `MXFP4_MOE` | 49.7 GiB | **4× 3090 `--tp 4`** |
+
+```bash
+# First load builds the resident `.qsc` sidecar next to the GGUF (expect ~weights size on disk);
+# `info` performs the same build and prints the per-card estimate.
+./target/release/lunatic-local info models/NemoChonk-26.8G-DMix-IQ2_XXS.gguf --ctx 32768 --tp 2
+./target/release/lunatic-local serve models/NemoChonk-26.8G-DMix-IQ2_XXS.gguf \
+  --host 127.0.0.1 --port 8080 --ctx 32768 --tp 2 --devices 0,1
+```
+
+### 5.1 How the GGUF layout maps onto the CUDA kernels
+
+- **Pre-activated hyper-connections:** GGUF stores `hc_*_read` / `hc_*_write` as F32
+  `sigmoid(read)` / `2*sigmoid(write)` and `hc_*_mix` as a full `3x3` matrix
+  (`1 - max_forget*sigmoid(-ret)` on the diagonal). `nc_wide_write_read_rmsnorm(_w)` takes
+  `NcWideResArgs.flags = 1|2|4` (pre-activated, F32 buffers, full 3x3 mix) so the update is
+  `stream_s' = sum_k mix[s][k]*stream_k + write[s]*update` — exactly the GGUF/llama.cpp math.
+- **GDP linear attention:** GGUF `attn_k` / `attn_v` / `ssm_beta` / `ssm_conv1d` are update-major
+  (`[u, h, dim]`), `ssm_a.weight` is pre-negated `-exp(A_log)` F32 and `beta = sigmoid(...)`. The
+  `nc_gdp_prep_tokens` / `nc_gdp_h3_recur_*` kernels take `flags = 3` (u-major + F32 params) and
+  `decay_min` (`nemochonk.ssm.decay_min`), and the `.qsc` GDP projections are uploaded in the same
+  u-major order (per-head row ranges for `TP >= 2`).
+- **Routed experts:** `ffn_up_exps` / `ffn_down_exps` are flattened 3D `.qsc` tensors sharded on
+  `moe_expert_hidden_dim`; the flow mirrors `nemotron_h` — `nt_router_matmul_f32` (F32
+  `ffn_gate_inp`) -> `nh_moe_router_topk` (`sigmoid + exp_probs_b.bias`, top-10, normalised,
+  `* expert_weights_scale`) -> `ffn_latent_down` -> `qsc_quant_x_q8_1_16` ->
+  clamped-`ReLU^2` up (`nh_moe_up_relu2c_*_m1` / `nt_moe_up_relu2c_*_batch`, `clamp_scale = 16`) ->
+  `qsc_moe_w2_*` down -> `nc_moe_reduce_rmsnorm`.
+- **Stacked projections with mixed formats** (GDP `[q|k|v|gate|alpha|beta]`, DSA `[q|k|v]`, indexer
+  `[wk|weights_proj]`): each GGUF tensor becomes its own `QscLinear` (`NemoLinear::QscMulti`) whose
+  BF16 output row block is packed by `nc_pack_bf16_rows`.
+- **LM head:** vocabulary-parallel row slice of `output.weight` (or the tied `token_embd.weight`),
+  F32 logits through `QscLinear` (`mode = 1`) + `q4_argmax_stage1/2` (TP: `tp{2,4}_vocab_argmax_reduce`).
+
+### 5.2 Differences vs the consolidated HF checkpoint
+
+- No MXFP8/MXFP4 native path: activations are quantized to `q8_0` per 16 elements for every `.qsc`
+  projection, so logits differ from the f32 CPU oracle by ~1e-3 relative (greedy tokens match).
+- `.qsc` weights are resident in VRAM (no NVMe expert streaming on CUDA); `LUNATIC_SLOTS > 1` is rejected.
+- External `--draft` / sibling `mtp-*.gguf` depth-3 drafters are loaded when present (the inline
+  `blk.{n_trunk}.nextn.*` block is used automatically); drafts are verified by the trunk.
+
+### 5.3 Tests
+
+```bash
+CUDA_SM=sm_86 cargo test --release --locked --no-default-features --features cuda \
+  -p cuda --test nemochonk_gguf_parity -- --test-threads=1
+```
+
+Covers `eval_logits` vs the CPU GGUF reference (pre-activated hyper-connections, update-major GDP,
+clamped-`ReLU^2` experts, `MXFP4` / `IQ2_*` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` sidecars), greedy
+decode parity, prefix-cache extension and `TP=2` vs `TP=1` logits on the synthetic
+`write_toy_nemochonk_gguf` / `write_toy_nemochonk_gguf_tp` checkpoints. Real-weight RTX 3090 numbers
+for the `DMix-*` quants are still to be measured.

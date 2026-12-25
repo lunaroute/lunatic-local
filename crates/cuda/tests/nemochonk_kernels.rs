@@ -216,7 +216,8 @@ fn wide_residual_write_dual_read_rmsnorm_matches_cpu() -> Result<()> {
         num_residuals: n_res as i32,
         max_forget: 0.1,
         eps: 1e-5,
-        _pad: 0,
+        flags: 0,
+        mix3: 0,
     };
     unsafe {
         h.kernels.launch(
@@ -422,6 +423,8 @@ fn gdp_conv1d_and_h3_recurrence_multi_step_match_cpu() -> Result<()> {
             n_heads: n_heads as i32,
             proj_stride: proj_stride as i32,
             eps: 1e-5,
+            flags: 0,
+            decay_min: 0.0,
         };
         unsafe {
             h.kernels.launch(
@@ -1348,6 +1351,8 @@ fn tc16_mqa_prequant_moe_64_and_8slice_prepped_gdp_match_oracle() -> Result<()> 
         n_heads: gh as i32,
         proj_stride: proj_stride as i32,
         eps: 1e-5,
+        flags: 0,
+        decay_min: 0.0,
     };
     unsafe {
         h.kernels.launch(
@@ -1372,7 +1377,9 @@ fn tc16_mqa_prequant_moe_64_and_8slice_prepped_gdp_match_oracle() -> Result<()> 
         num_tokens: gm as i32,
         n_heads: gh as i32,
         proj_stride: proj_stride as i32,
-        _pad: 0,
+        flags: 0,
+        decay_min: 0.0,
+        _pad2: 0,
     };
     let mut r8 = r4;
     r8.gdp_state = d_st8.ptr();

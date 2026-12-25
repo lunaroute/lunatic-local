@@ -215,6 +215,16 @@ const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
 const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
 
+// NemoChonk GGUF (+ resident `.qsc` sidecar): Apple Silicon Metal and zero-cuBLAS CUDA
+// (`sm_86` RTX 3090 TP=2/4 for the small quants, `sm_120a`/`sm_121a` Blackwell TP=1 or TP=4).
+const NEMO_GGUF_HW: &[&str] = &[
+    "apple-silicon",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+];
+
 // NemoChonk consolidated HF checkpoint: Apple Silicon Metal, Blackwell / DGX Spark / N1X and
 // Ampere via CUDA TP=2/4 (single-GPU sm_86 cannot hold the ~52 GiB MXFP4+MXFP8 weights).
 const NEMO_CONSOLIDATED_HW: &[&str] = &[
@@ -1241,47 +1251,47 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.035,
         supports_vision: false,
         supports_tp: true,
-        features: "Mistral 5 Nano consolidated MXFP4 & GGUF ShortcutMoE + GDP + DSA + depth-3 MTP + NVMe expert streaming + 1M ctx; CUDA TP=2|4 (2x/4x 3090, A6000, 5090)",
+        features: "Mistral 5 Nano consolidated MXFP4 & GGUF resident .qsc + GDP + DSA + depth-3 MTP + NVMe expert streaming + 1M ctx; CUDA GGUF runs TP=1|2|4 (2x/4x 3090), consolidated TP=2|4",
         quants: &[
             QuantEntry {
                 name: "DMix-IQ2_XXS",
                 weights_gib: 24.9,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: APPLE_ONLY_HW,
-                notes: "GGUF (~2.8 GiB pinned Q5_K/Q6_K/Q8_0 trunk + ~21.7 GiB IQ2 routed experts); streams on 16–32 GiB Apple Silicon and runs 100%-resident on 36+ GiB Macs",
+                hardware_ids: NEMO_GGUF_HW,
+                notes: "GGUF (~2.8 GiB pinned Q5_K/Q6_K/Q8_0 trunk + ~21.7 GiB IQ2 routed experts); streams on 16–32 GiB Apple Silicon, 100%-resident on 36+ GiB Macs and 2x 24 GiB RTX 3090 (TP=2)",
             },
             QuantEntry {
                 name: "DMix-Q2_K",
                 weights_gib: 28.2,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: APPLE_ONLY_HW,
-                notes: "48 GB Mac / 32 GB GPU GGUF (KL 0.0924; ~3.35 GiB pinned trunk + ~24.4 GiB Q2_K/IQ2 routed experts); streams on 16–36 GiB Apple Silicon and runs 100%-resident on 48+ GiB Macs",
+                hardware_ids: NEMO_GGUF_HW,
+                notes: "48 GB Mac / 32 GB GPU GGUF (KL 0.0924; ~3.35 GiB pinned trunk + ~24.4 GiB Q2_K/IQ2 routed experts); streams on 16–36 GiB Apple Silicon, resident on 48+ GiB Macs and 2x 24 GiB RTX 3090 (TP=2)",
             },
             QuantEntry {
                 name: "UD-Q2_K_XL",
                 weights_gib: 35.7,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: APPLE_ONLY_HW,
-                notes: "GGUF (~3.2 GiB pinned trunk + ~32.0 GiB routed experts); streams on 24–36 GiB Apple Silicon and runs 100%-resident on 48+ GiB Macs",
+                hardware_ids: NEMO_GGUF_HW,
+                notes: "GGUF (~3.2 GiB pinned trunk + ~32.0 GiB routed experts); streams on 24–36 GiB Apple Silicon, resident on 48+ GiB Macs and 2x/4x RTX 3090 (TP=2/4)",
             },
             QuantEntry {
                 name: "UD-IQ3_XXS",
                 weights_gib: 38.5,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: APPLE_ONLY_HW,
-                notes: "GGUF (~3.3 GiB pinned trunk + ~34.7 GiB IQ3/MXFP4 routed experts); streams on 24–48 GiB Apple Silicon and runs 100%-resident on 64+ GiB Macs",
+                hardware_ids: NEMO_GGUF_HW,
+                notes: "GGUF (~3.3 GiB pinned trunk + ~34.7 GiB IQ3/MXFP4 routed experts); streams on 24–48 GiB Apple Silicon, resident on 64+ GiB Macs and 2x/4x RTX 3090 (TP=2/4)",
             },
             QuantEntry {
                 name: "MXFP4_MOE",
                 weights_gib: 49.7,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: APPLE_ONLY_HW,
-                notes: "GGUF (~4.3 GiB Q8_0 trunk + lossless native MXFP4 routed experts); streams on 32–64 GiB Apple Silicon and runs 100%-resident on 96+ GiB Macs",
+                hardware_ids: NEMO_GGUF_HW,
+                notes: "GGUF (~4.3 GiB Q8_0 trunk + lossless native MXFP4 routed experts); streams on 32–64 GiB Apple Silicon, resident on 96+ GiB Macs and 4x RTX 3090 (TP=4)",
             },
             QuantEntry {
                 name: "MXFP4+MXFP8",

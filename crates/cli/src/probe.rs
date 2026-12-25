@@ -277,7 +277,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         continue;
                     }
                 }
-                if model.arch == "nemochonk" && target_id.starts_with("apple") && opts.slots != 1 {
+                if model.arch == "nemochonk" && opts.slots != 1 {
                     continue;
                 }
                 // One slot, and at most the trained context (`serve` refuses more at load).
@@ -486,6 +486,13 @@ fn build_hint(
     if tp > 1 {
         let devs: Vec<String> = (0..tp).map(|i| i.to_string()).collect();
         parts.push(format!("--tp {tp} --devices {}", devs.join(",")));
+    }
+    if model.arch == "nemochonk" && target_id == "nvidia-ampere" {
+        if tp == 1 && matches!(status, FitStatus::TooLarge) {
+            parts.push("2x 3090: --tp 2 (DMix-* GGUF) or 4x 3090: --tp 4".into());
+        } else if tp == 2 {
+            parts.push("4x 3090: --tp 4".into());
+        }
     }
     if model.arch == "qwen4exp" && quant.name == "Q8_0" && target_id == "nvidia-ampere" {
         if tp == 1 {
@@ -2048,6 +2055,20 @@ mod tests {
             .expect("expected NemoChonk consolidated entry on 4x RTX 3090");
         assert_eq!(nc.tp, 4);
         assert!(nc.status.runnable(), "4x 3090 NemoChonk TP=4 should fit: {:?}", nc.status);
+    }
+
+    #[test]
+    fn rtx3090_tp2_runs_nemochonk_gguf_quants() {
+        let host = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 2);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 8_192, ..Default::default() });
+        for quant in ["DMix-IQ2_XXS", "DMix-Q2_K"] {
+            let nc = entries
+                .iter()
+                .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == quant)
+                .unwrap_or_else(|| panic!("expected NemoChonk GGUF {quant} on 2x RTX 3090"));
+            assert_eq!(nc.tp, 2, "{quant} should pick TP=2 on 2x 3090");
+            assert!(nc.status.runnable(), "2x 3090 {quant} should fit: {:?}", nc.status);
+        }
     }
 
     #[test]

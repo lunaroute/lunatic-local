@@ -2126,9 +2126,27 @@ pub struct NcWideResArgs {
     pub num_residuals: i32,
     pub max_forget: f32,
     pub eps: f32,
-    pub _pad: i32,
+    /// Bit 0: GGUF pre-activated hyper-connection coefficients (`sigmoid(read)`,
+    /// `2*sigmoid(write)`, `diag(1 - max_forget*sigmoid(-ret))`). Bit 1: F32 coefficient buffers.
+    /// Bit 2: full `num_residuals x num_residuals` `mix3` matrix (GGUF) instead of diagonal retention.
+    pub flags: i32,
+    /// const f32* [num_residuals * num_residuals] full mix matrix (GGUF, `flags & 4`).
+    pub mix3: DPtr,
 }
-const _: () = assert!(std::mem::size_of::<NcWideResArgs>() == 112);
+const _: () = assert!(std::mem::size_of::<NcWideResArgs>() == 120);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct NcPackRowsArgs {
+    pub src: DPtr,
+    pub dst: DPtr,
+    pub m: i32,
+    pub cols: i32,
+    pub dst_stride: i32,
+    pub dst_off: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcPackRowsArgs>() == 32);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2174,16 +2192,20 @@ const _: () = assert!(std::mem::size_of::<NcGdpConvArgs>() == 56);
 pub struct NcGdpPrepArgs {
     pub qkv_conv: DPtr,    // const bf16* [num_tokens, conv_dim]
     pub proj_all: DPtr,    // const bf16* [num_tokens, proj_stride]
-    pub a_log: DPtr,       // const bf16* [n_heads]
-    pub dt_bias: DPtr,     // const bf16* [n_heads]
+    pub a_log: DPtr,       // const bf16* [n_heads] (HF) or pre-negated f32 [n_heads] (GGUF)
+    pub dt_bias: DPtr,     // const bf16* [n_heads] (HF) or f32 [n_heads] (GGUF)
     pub prep_qk_out: DPtr, // f32* [num_tokens, n_heads, 4, 128] ([k0, k1, k2, q_scaled])
     pub prep_gb_out: DPtr, // f32* [num_tokens, n_heads, 4] ([g, beta0, beta1, beta2])
     pub num_tokens: i32,
     pub n_heads: i32,
     pub proj_stride: i32,
-    pub _pad: i32,
+    /// Bit 0: GGUF update-major (`u * H + h`) K/V/beta layout. Bit 1: f32 `a_log`/`dt_bias`.
+    pub flags: i32,
+    /// GGUF `ssm.decay_min` lower bound (`< 0` enables the clamp).
+    pub decay_min: f32,
+    pub _pad2: i32,
 }
-const _: () = assert!(std::mem::size_of::<NcGdpPrepArgs>() == 64);
+const _: () = assert!(std::mem::size_of::<NcGdpPrepArgs>() == 72);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2203,8 +2225,11 @@ pub struct NcGdpRecurArgs {
     pub n_heads: i32,
     pub proj_stride: i32,
     pub eps: f32,
+    /// Bit 0: GGUF update-major (`u * H + h`) V layout. Bit 1: f32 `a_log`/`dt_bias`.
+    pub flags: i32,
+    pub decay_min: f32,
 }
-const _: () = assert!(std::mem::size_of::<NcGdpRecurArgs>() == 104);
+const _: () = assert!(std::mem::size_of::<NcGdpRecurArgs>() == 112);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2515,6 +2540,7 @@ const _: () = assert!(std::mem::size_of::<NcMoeMxfp4DedupArgs>() == 88);
 impl_kargs!(
     NcEmbedWideArgs,
     NcWideResArgs,
+    NcPackRowsArgs,
     NcClampRelu2Args,
     NcLayerNormArgs,
     NcGdpConvArgs,

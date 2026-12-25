@@ -863,10 +863,19 @@ extern "C" __global__ __launch_bounds__(256, 4) void nt_router_matmul_f32(const 
     if (lane == 0u) ((float*)a.b2)[(int64_t)t * E + e] = acc;
 }
 
+// Clamped `ReLU^2` up-projection activation: `relu(bf16(clamp * tanh(x / clamp)))^2` (NemoChonk
+// `squared_relu_tanh_clamp_scale`, passed through `QscMoeArgs.gate_cap`; `0` = plain `ReLU^2`).
+template <bool CLAMP>
+LF_DEV float qsc_up_relu2_act(float x, float clamp) {
+    if (x <= 0.f) return 0.f;
+    if constexpr (CLAMP) x = lf_bf(lf_tobf(clamp * __tanhf(x / clamp)));
+    return x * x;
+}
+
 // Fast `M == 1` Ungated `ReLU^2` MoE Up-Projection (`ffn_up_exps` [hidden, inter, E]) -> Q8_1 `(mid_q8, mid_ds)`!
 // Exact `(mid_q8, mid_ds)` 16-element layout consumed directly by `qsc_moe_w2_*_m1`!
 // `grid = [top_k, inter / 16, 1], block = [256, 1, 1]` (8 warps -> 2 rows/warp = 16 rows/CTA -> 1 Q8_1 sub-block!).
-template <int FMT>
+template <int FMT, bool CLAMP = false>
 LF_DEV void nt_moe_up_relu2_m1_impl(const QscMoeArgs& a) {
     __shared__ float s_out[16];
     int tid = (int)threadIdx.x;
@@ -960,8 +969,7 @@ LF_DEV void nt_moe_up_relu2_m1_impl(const QscMoeArgs& a) {
 
     if (wid == 0 && lane < 16) {
         int col = inter_base + lane;
-        float r = fmaxf(s_out[lane], 0.f);
-        float v = r * r; // ReLU^2!
+        float v = qsc_up_relu2_act<CLAMP>(s_out[lane], a.gate_cap);
         float amax = v;
 #pragma unroll
         for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFu, amax, off));
@@ -981,12 +989,13 @@ LF_DEV void nt_moe_up_relu2_m1_impl(const QscMoeArgs& a) {
 extern "C" __global__ __launch_bounds__(256, 4) void nt_moe_up_relu2_iq4nl_m1(const __grid_constant__ QscMoeArgs a)   { nt_moe_up_relu2_m1_impl<QSC_FMT_IQ4NL>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void nt_moe_up_relu2_nvfp4_m1(const __grid_constant__ QscMoeArgs a)   { nt_moe_up_relu2_m1_impl<QSC_FMT_NVFP4>(a); }
 extern "C" __global__ LF_LB_SM121(256, 4, 2) void nt_moe_up_relu2_generic_m1(const __grid_constant__ QscMoeArgs a) { nt_moe_up_relu2_m1_impl<-1>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void nt_moe_up_relu2c_generic_m1(const __grid_constant__ QscMoeArgs a) { nt_moe_up_relu2_m1_impl<-1, true>(a); }
 
 // 32-row/CTA (`8 warps x 4 rows/warp`) M=1 Ungated ReLU^2 MoE Up-Projection with exact 32-element
 // group Q8_1 quantization (`nt_warp_quant_q8_16`): 2x less x_q8 L1 traffic AND 100% bit-exact parity
 // with `nt_moe_up_relu2_*_batch` for lossless MTP / ShadowBurst speculative verification!
 // `grid = [top_k, inter / 32, 1], block = [256, 1, 1]`.
-template <int FMT>
+template <int FMT, bool CLAMP = false>
 LF_DEV void nh_moe_up_relu2_m1_32_impl(const QscMoeArgs& a) {
     __shared__ float s_out[32];
     int tid = (int)threadIdx.x;
@@ -1093,8 +1102,7 @@ LF_DEV void nh_moe_up_relu2_m1_32_impl(const QscMoeArgs& a) {
     __syncthreads();
 
     if (wid == 0) {
-        float x = fmaxf(s_out[lane], 0.f);
-        float v = x * x;
+        float v = qsc_up_relu2_act<CLAMP>(s_out[lane], a.gate_cap);
         int64_t g32 = (int64_t)slot * (a.inter >> 5) + (int64_t)(inter_base >> 5);
         nt_warp_quant_q8_16(v, (uint32_t)lane, g32, a.mid_q8, a.mid_ds);
     }
@@ -1106,12 +1114,18 @@ extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_q5_0_m1(con
 extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_q5_1_m1(const __grid_constant__ QscMoeArgs a)    { nh_moe_up_relu2_m1_32_impl<QSC_FMT_Q5_1>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void nh_moe_up_relu2_nvfp4_m1(const __grid_constant__ QscMoeArgs a)   { nh_moe_up_relu2_m1_32_impl<QSC_FMT_NVFP4>(a); }
 extern "C" __global__ LF_LB_SM121(256, 4, 2) void nh_moe_up_relu2_generic_m1(const __grid_constant__ QscMoeArgs a) { nh_moe_up_relu2_m1_32_impl<-1>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void nh_moe_up_relu2c_iq4nl_m1(const __grid_constant__ QscMoeArgs a)   { nh_moe_up_relu2_m1_32_impl<QSC_FMT_IQ4NL, true>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void nh_moe_up_relu2c_q4_0_m1(const __grid_constant__ QscMoeArgs a)    { nh_moe_up_relu2_m1_32_impl<QSC_FMT_Q4_0, true>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void nh_moe_up_relu2c_q5_0_m1(const __grid_constant__ QscMoeArgs a)    { nh_moe_up_relu2_m1_32_impl<QSC_FMT_Q5_0, true>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void nh_moe_up_relu2c_q5_1_m1(const __grid_constant__ QscMoeArgs a)    { nh_moe_up_relu2_m1_32_impl<QSC_FMT_Q5_1, true>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void nh_moe_up_relu2c_nvfp4_m1(const __grid_constant__ QscMoeArgs a)   { nh_moe_up_relu2_m1_32_impl<QSC_FMT_NVFP4, true>(a); }
+extern "C" __global__ LF_LB_SM121(256, 4, 2) void nh_moe_up_relu2c_generic_m1(const __grid_constant__ QscMoeArgs a) { nh_moe_up_relu2_m1_32_impl<-1, true>(a); }
 
 // Batched Prefill Ungated `ReLU^2` MoE Up-Projection (grouped by expert, 8-token weight reuse!).
 // Uses CSR `expert_offsets[0..n_experts]` + `dst2src` and 32-element group Q8_1 quantization
 // (`mid_ds[2*b32].x == mid_ds[2*b32+1].x == d32`), matching `qsc_moe_w2_*_imma32` & `_dp4a`!
 // `grid = [inter / 32, grid_batches, 1], block = [256, 1, 1]`.
-template <int FMT>
+template <int FMT, bool CLAMP = false>
 LF_DEV void nt_moe_up_relu2_batch_impl(const QscMoeArgs& a) {
     __shared__ int32_t s_off[513];
     __shared__ int32_t s_tpf[513];
@@ -1250,8 +1264,7 @@ LF_DEV void nt_moe_up_relu2_batch_impl(const QscMoeArgs& a) {
         if (wid < n_m) {
             int pid = s_pids[wid];
             int col = inter_base + lane;
-            float r = fmaxf(s_out[wid][lane], 0.f);
-            float v = r * r; // ReLU^2!
+            float v = qsc_up_relu2_act<CLAMP>(s_out[wid][lane], a.gate_cap);
             float amax = lf_warp_max(v);
             float d = amax * (1.f / 127.f);
             float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
@@ -1276,6 +1289,12 @@ extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_q5_0_batch(
 extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_q5_1_batch(const __grid_constant__ QscMoeArgs a)    { nt_moe_up_relu2_batch_impl<QSC_FMT_Q5_1>(a); }
 extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_nvfp4_batch(const __grid_constant__ QscMoeArgs a)   { nt_moe_up_relu2_batch_impl<QSC_FMT_NVFP4>(a); }
 extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2_generic_batch(const __grid_constant__ QscMoeArgs a) { nt_moe_up_relu2_batch_impl<-1>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2c_iq4nl_batch(const __grid_constant__ QscMoeArgs a)   { nt_moe_up_relu2_batch_impl<QSC_FMT_IQ4NL, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2c_q4_0_batch(const __grid_constant__ QscMoeArgs a)    { nt_moe_up_relu2_batch_impl<QSC_FMT_Q4_0, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2c_q5_0_batch(const __grid_constant__ QscMoeArgs a)    { nt_moe_up_relu2_batch_impl<QSC_FMT_Q5_0, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2c_q5_1_batch(const __grid_constant__ QscMoeArgs a)    { nt_moe_up_relu2_batch_impl<QSC_FMT_Q5_1, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2c_nvfp4_batch(const __grid_constant__ QscMoeArgs a)   { nt_moe_up_relu2_batch_impl<QSC_FMT_NVFP4, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void nt_moe_up_relu2c_generic_batch(const __grid_constant__ QscMoeArgs a) { nt_moe_up_relu2_batch_impl<-1, true>(a); }
 
 // MoE Reduce + Shared Expert + Residual Add:
 // h[t, d] += bf16_to_f32(shexp[t, d]) + sum_{k=0..top_k-1} partials[(t * top_k + k) * D + d].

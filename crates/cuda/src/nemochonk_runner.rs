@@ -13,8 +13,8 @@ use crate::host::inkling_sample_seed;
 use crate::nemochonk_config::{NemoChonkConfig, NemoMixerKind};
 use crate::nemochonk_tp::NemoTpShard;
 use crate::nemochonk_weights::{
-    NemoChonkWeights, NemoDsaGpu, NemoFfnGpu, NemoGdpGpu, NemoLatentMoEGpu, NemoMixerGpu,
-    NemoMtpGpu,
+    NemoChonkWeights, NemoDsaGpu, NemoFfnGpu, NemoGdpGpu, NemoLatentMoEGpu, NemoLinear, NemoMixerGpu,
+    NemoMtpGpu, NemoRoutedExpertsGpu,
 };
 use crate::params::*;
 use crate::runner::{align256, env_flag, CudaOpts, CudaSampleCfg, CudaSpecStats};
@@ -34,6 +34,73 @@ const MOE_FUSED_AR_MAX_M: usize = 64;
 const DSA_SHARD_MIN_SEQ: usize = 8192;
 const DSA_SCORE_STRIP_M: usize = 128; // strip-mines `ws.dsa_scores` (`256 MiB` vs `8.00 GiB` @ 1M ctx!)
 const DSA_PAR_TOPK_M: usize = 16; // 64-SM parallel `u16` top-k batch width (`4 MiB` L2-resident `hist16`)
+
+
+/// `M == 1` down-projection kernel + rows/CTA for a routed-expert `.qsc` format (mirrors the
+/// `nemotron_h` dispatch table). `None` falls back to CSR + the `dp4a` kernels.
+fn qsc_moe_down_m1_kernel(c: quant::Canonical, inter: usize) -> Option<(&'static str, u32)> {
+    use quant::Canonical::*;
+    match c {
+        Iq4Nl => Some(("qsc_moe_w2_iq4nl_m1_8l", 32)),
+        Iq4Xs if (inter & 255) == 0 => Some(("qsc_moe_w2_iq4xs_m1_8l", 32)),
+        Q5K if (inter & 255) == 0 => Some(("qsc_moe_w2_q5k_m1_8l", 32)),
+        Q8 => Some(("qsc_moe_w2_q8_m1_8l", 32)),
+        Q4_0 => Some(("qsc_moe_w2_q4_0_m1", 8)),
+        Q5_0 => Some(("qsc_moe_w2_q5_0_m1", 8)),
+        Q5_1 => Some(("qsc_moe_w2_q5_1_m1", 8)),
+        Iq3S if (inter & 255) == 0 => Some(("qsc_moe_w2_iq3s_m1_8l", 32)),
+        Iq3Xxs if (inter & 255) == 0 => Some(("qsc_moe_w2_iq3xxs_m1_8l", 32)),
+        Iq2S if (inter & 255) == 0 => Some(("qsc_moe_w2_iq2s_m1_8l", 32)),
+        Iq2Xs if (inter & 255) == 0 => Some(("qsc_moe_w2_iq2xs_m1_8l", 32)),
+        Iq2Xxs if (inter & 255) == 0 => Some(("qsc_moe_w2_iq2xxs_m1_8l", 32)),
+        Iq1S if (inter & 255) == 0 => Some(("qsc_moe_w2_iq1s_m1_8l", 32)),
+        Iq1M if (inter & 255) == 0 => Some(("qsc_moe_w2_iq1m_m1_8l", 32)),
+        Nvfp4 if (inter & 63) == 0 => Some(("qsc_moe_w2_nvfp4_m1_8l", 32)),
+        Nvfp4 => Some(("qsc_moe_w2_nvfp4_m1", 8)),
+        Q4K if (inter & 255) == 0 => Some(("qsc_moe_w2_q4k_m1", 8)),
+        Q6K if (inter & 255) == 0 => Some(("qsc_moe_w2_q6k_m1", 8)),
+        _ => None,
+    }
+}
+
+/// Generic `dp4a` down-projection kernel (CSR layout, all formats via `qsc_unpack_sub16_s8`).
+fn qsc_moe_down_dp4a_kernel(c: quant::Canonical, inter: usize) -> &'static str {
+    use quant::Canonical::*;
+    match c {
+        Nvfp4 => "qsc_moe_w2_nvfp4_dp4a",
+        Q4K if (inter & 255) == 0 => "qsc_moe_w2_q4k_dp4a",
+        Q2K if (inter & 255) == 0 => "qsc_moe_w2_q2k_dp4a",
+        Q3K if (inter & 255) == 0 => "qsc_moe_w2_q3k_dp4a",
+        _ => "qsc_moe_w2_dp4a",
+    }
+}
+
+/// Bit-identical 8-lane LPT down-projection for `<= 128` pairs (MTP / small prefills).
+fn qsc_moe_down_lpt_kernel(c: quant::Canonical, inter: usize) -> Option<&'static str> {
+    use quant::Canonical::*;
+    Some(match c {
+        Iq4Nl => "qsc_moe_w2_iq4nl_o1_8l_lpt",
+        Iq4Xs if (inter & 255) == 0 => "qsc_moe_w2_iq4xs_o1_8l_lpt",
+        Q5K if (inter & 255) == 0 => "qsc_moe_w2_q5k_o1_8l_lpt",
+        Q8 => "qsc_moe_w2_q8_o1_8l_lpt",
+        Iq3S if (inter & 255) == 0 => "qsc_moe_w2_iq3s_o1_8l_lpt",
+        Iq3Xxs if (inter & 255) == 0 => "qsc_moe_w2_iq3xxs_o1_8l_lpt",
+        Iq2S if (inter & 255) == 0 => "qsc_moe_w2_iq2s_o1_8l_lpt",
+        Iq2Xs if (inter & 255) == 0 => "qsc_moe_w2_iq2xs_o1_8l_lpt",
+        Iq2Xxs if (inter & 255) == 0 => "qsc_moe_w2_iq2xxs_o1_8l_lpt",
+        Iq1S if (inter & 255) == 0 => "qsc_moe_w2_iq1s_o1_8l_lpt",
+        Iq1M if (inter & 255) == 0 => "qsc_moe_w2_iq1m_o1_8l_lpt",
+        Nvfp4 if (inter & 63) == 0 => "qsc_moe_w2_nvfp4_o1_8l_lpt",
+        _ => return None,
+    })
+}
+
+/// Where `NemoChonkCuda` loads its weights from: the consolidated HF checkpoint directory or a
+/// `nemochonk` GGUF + resident `.qsc` sidecar.
+enum NemoWeightSource<'a> {
+    Dir(&'a Path),
+    Gguf { path: &'a Path, mtp: Option<&'a Path> },
+}
 
 #[inline]
 fn graph_seq_bucket(target_len: usize, max_ctx: usize) -> usize {
@@ -406,6 +473,20 @@ struct NemoWorkspace {
     mxfp8_s_main: DeviceBuffer,
     mxfp8_q_moe: DeviceBuffer,
     mxfp8_s_moe: DeviceBuffer,
+    // QSC (GGUF) activation quant scratch (`qsc_quant_x_q8_1_16`, separate for main & moe streams)
+    qsc_xq_main: DeviceBuffer,
+    qsc_xds_main: DeviceBuffer,
+    qsc_xq_moe: DeviceBuffer,
+    qsc_xds_moe: DeviceBuffer,
+    // QSC routed-expert scratch (`ReLU^2` mid activations per top-k pair, `[pairs, local_moe_hid]`)
+    moe_mid_q8: DeviceBuffer,
+    moe_mid_ds: DeviceBuffer,
+    moe_router_f32: DeviceBuffer, // f32 [max_batch, E] (GGUF router logits)
+    moe_qsc_lat: DeviceBuffer,    // bf16 [max_batch, latent_dim] (`ffn_latent_down` output)
+    qsc_part_tmp: DeviceBuffer,   // bf16 [max_batch, max stacked `.qsc` part rows]
+    // Router top-k side channel (`[E + 1 + top_k]`, slot `E+1+k` holds the `m == 1` expert id)
+    moe_eoff: DeviceBuffer,
+    moe_dst2src: DeviceBuffer,
     // MTP workspace
     d_mtp_pos: DeviceBuffer,     // i32 [1]
     mtp_cat: DeviceBuffer,       // bf16 [max_batch, 2 * dim]
@@ -488,8 +569,71 @@ impl NemoChonkCuda {
         Self::open_rank(dir, max_ctx, chunk_size, opts, dev, NemoTpShard::single(), None)
     }
 
+    /// Open a `nemochonk` GGUF + `.qsc` sidecar on one GPU (`--tp 1`).
+    pub fn open_gguf(
+        path: &Path,
+        mtp: Option<&Path>,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+    ) -> Result<Self> {
+        Self::open_gguf_with_device(path, mtp, max_ctx, chunk_size, opts, None)
+    }
+
+    pub fn open_gguf_with_device(
+        path: &Path,
+        mtp: Option<&Path>,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        crate::runtime::init()?;
+        let dev_ordinal = devices_spec
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let dev = Device::get(dev_ordinal)?;
+        Self::open_rank_gguf(path, mtp, max_ctx, chunk_size, opts, dev, NemoTpShard::single(), None)
+    }
+
     pub fn open_rank(
         dir: &Path,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+        dev: Device,
+        shard: NemoTpShard,
+        tp_ep: Option<TpRankEndpoints>,
+    ) -> Result<Self> {
+        Self::open_rank_source(NemoWeightSource::Dir(dir), max_ctx, chunk_size, opts, dev, shard, tp_ep)
+    }
+
+    /// Open a `nemochonk` GGUF + resident `.qsc` sidecar (all GGUF quants) on one CUDA rank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_rank_gguf(
+        gguf_path: &Path,
+        mtp_path: Option<&Path>,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+        dev: Device,
+        shard: NemoTpShard,
+        tp_ep: Option<TpRankEndpoints>,
+    ) -> Result<Self> {
+        Self::open_rank_source(
+            NemoWeightSource::Gguf { path: gguf_path, mtp: mtp_path },
+            max_ctx,
+            chunk_size,
+            opts,
+            dev,
+            shard,
+            tp_ep,
+        )
+    }
+
+    fn open_rank_source(
+        src: NemoWeightSource<'_>,
         max_ctx: usize,
         chunk_size: usize,
         opts: CudaOpts,
@@ -509,7 +653,13 @@ impl NemoChonkCuda {
         let ev_join = Event::new_disable_timing(&ctx)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
 
-        let cfg = NemoChonkConfig::from_dir(dir)?;
+        let cfg = match &src {
+            NemoWeightSource::Dir(dir) => NemoChonkConfig::from_dir(dir)?,
+            NemoWeightSource::Gguf { path, .. } => {
+                let g = gguf::Gguf::open(path).with_context(|| format!("open GGUF {}", path.display()))?;
+                NemoChonkConfig::from_gguf(&g)?
+            }
+        };
         let shard = if shard.n_ranks == 1 && shard.gdp_heads == 0 {
             NemoTpShard::new(&cfg, 0, 1)?
         } else {
@@ -532,8 +682,51 @@ impl NemoChonkCuda {
         let max_ctx = max_ctx.max(64).min(cfg.max_position_embeddings);
         let chunk_size = chunk_size.max(16).min(max_ctx).max(MAX_SPEC_W);
 
-        let weights = NemoChonkWeights::load(&ctx, &stream_main, &kernels, dir, &cfg, opts, &shard)
-            .with_context(|| format!("load NemoChonk weights from {}", dir.display()))?;
+        let weights = match &src {
+            NemoWeightSource::Dir(dir) => {
+                NemoChonkWeights::load(&ctx, &stream_main, &kernels, dir, &cfg, opts, &shard)
+                    .with_context(|| format!("load NemoChonk weights from {}", dir.display()))?
+            }
+            NemoWeightSource::Gguf { path, mtp } => {
+                let g = gguf::Gguf::open(path).with_context(|| format!("open GGUF {}", path.display()))?;
+                let sc_path = path.with_extension("qsc");
+                let sc = sidecar::Sidecar::open(&sc_path).with_context(|| {
+                    format!(
+                        "open .qsc sidecar {} (it is built on first load; run `lunatic-local info {}` to create it)",
+                        sc_path.display(),
+                        path.display()
+                    )
+                })?;
+                ensure!(
+                    !sc.needs_rebuild(&g),
+                    ".qsc sidecar {} is stale for {}; rebuild it by deleting the .qsc file and reloading",
+                    sc_path.display(),
+                    path.display()
+                );
+                let mtp_src = match mtp {
+                    Some(mp) => {
+                        let mg = gguf::Gguf::open(mp).with_context(|| format!("open MTP GGUF {}", mp.display()))?;
+                        let msc_path = mp.with_extension("qsc");
+                        let msc = sidecar::Sidecar::open(&msc_path)
+                            .with_context(|| format!("open MTP .qsc sidecar {}", msc_path.display()))?;
+                        Some((mg, msc))
+                    }
+                    None => None,
+                };
+                let mtp_ref = mtp_src.as_ref().map(|(mg, msc)| (mg, msc));
+                NemoChonkWeights::load_gguf(
+                    &ctx,
+                    &stream_main,
+                    &g,
+                    &sc,
+                    &cfg,
+                    &shard,
+                    mtp_ref,
+                    opts.load_mtp,
+                )
+                .with_context(|| format!("load NemoChonk GGUF weights from {}", path.display()))?
+            }
+        };
 
         // Allocate GDP state slots with this rank's local head count.
         let mut gdp_slots = Vec::with_capacity(cfg.num_gdp_blocks());
@@ -690,12 +883,31 @@ impl NemoChonkCuda {
             .max(cfg.hidden_dim)
             .max(cfg.n_heads * cfg.head_dim)
             .max(2 * dim);
+        let max_k_qsc = max_k_mxfp8
+            .max(max_ffn_h)
+            .max(cfg.moe_latent_dim)
+            .max(shard.moe_hidden)
+            .max(cfg.gdp_o_dim())
+            .max(cfg.dsa_n_heads * cfg.dsa_head_dim)
+            .max(cfg.dsa_head_dim + cfg.dsa_n_heads)
+            .max(cfg.hidden_dim);
         let max_topk = cfg.dsa_topk.max(cfg.mtp_dsa_topk).max(1);
         let local_vocab_rows = shard.lm_head_rows(cfg).1.max(16);
         let num_tiles_vocab = local_vocab_rows.div_ceil(16);
         let argmax_bytes = align256(MAX_SPEC_W * num_tiles_vocab * 4) * 2;
         // Packed stage-1 sampler buffers (`512` u32 per row) live after the argmax parts.
         let argmax_bytes = argmax_bytes + align256(MAX_SPEC_W * 512 * 4) + MAX_SPEC_W * 64;
+        let max_stacked_part = if shard.is_tp() && shard.replicate_shared {
+            cfg.gdp_k_dim()
+        } else {
+            cfg.gdp_k_dim()
+                .max(cfg.gdp_q_dim())
+                .max(cfg.gdp_v_dim())
+                .max(cfg.gdp_o_dim())
+                .max(shard.dsa_heads.max(1) * cfg.head_dim)
+                .max(cfg.dsa_n_heads * cfg.dsa_head_dim)
+                .max(cfg.dsa_head_dim + cfg.dsa_n_heads)
+        };
         let max_pairs = (max_batch * cfg.moe_top_k).max(1);
         let local_moe_hid = shard.moe_hidden.max(1);
 
@@ -759,6 +971,17 @@ impl NemoChonkCuda {
             mxfp8_s_main: a(max_batch * (max_k_mxfp8 / 32).max(1))?,
             mxfp8_q_moe: a(max_batch * max_k_mxfp8)?,
             mxfp8_s_moe: a(max_batch * (max_k_mxfp8 / 32).max(1))?,
+            qsc_xq_main: a(max_batch * max_k_qsc)?,
+            qsc_xds_main: a(max_batch * (max_k_qsc / 16).max(1) * 8)?,
+            qsc_xq_moe: a(max_batch * max_k_qsc)?,
+            qsc_xds_moe: a(max_batch * (max_k_qsc / 16).max(1) * 8)?,
+            moe_mid_q8: a(max_pairs * local_moe_hid)?,
+            moe_mid_ds: a(max_pairs * (local_moe_hid / 16).max(1) * 8)?,
+            moe_router_f32: a(max_batch * cfg.moe_num_experts * 4)?,
+            moe_qsc_lat: a(max_batch * cfg.moe_latent_dim.max(1) * 2)?,
+            qsc_part_tmp: a(max_batch * max_stacked_part * 2)?,
+            moe_eoff: a((cfg.moe_num_experts + 2 + cfg.moe_top_k.max(16)) * 4)?,
+            moe_dst2src: a(max_pairs * 4)?,
             d_mtp_pos: a(16)?,
             mtp_cat: a(max_batch * 2 * dim * 2)?,
             mtp_res: a(max_batch * dim * 2)?,
@@ -995,9 +1218,21 @@ impl NemoChonkCuda {
         true
     }
 
+    fn qsc_x_scratch(&self, on_moe_stream: bool) -> (u64, u64) {
+        if on_moe_stream {
+            (self.ws.qsc_xq_moe.ptr(), self.ws.qsc_xds_moe.ptr())
+        } else {
+            (self.ws.qsc_xq_main.ptr(), self.ws.qsc_xds_main.ptr())
+        }
+    }
+
+    /// Project `x [m, k]` (BF16) through a `NemoLinear` writing BF16 rows (`mode = 0`).
+    /// `Dev` keeps the MXFP8/BF16 kernels; `Qsc` quantizes `x` to `q8/ds` and runs the
+    /// all-format `QscLinear` path (M=1 GEMV, IMMA32/HMMA prefill).
+    #[allow(clippy::too_many_arguments)]
     fn launch_linear_bf16(
         &self,
-        w: &crate::weights::LinearWeight,
+        w: &NemoLinear,
         stream: &Stream,
         x_ptr: u64,
         out_ptr: u64,
@@ -1006,6 +1241,94 @@ impl NemoChonkCuda {
         k: usize,
         on_moe_stream: bool,
     ) -> Result<()> {
+        match w {
+            NemoLinear::Qsc(q) => {
+                ensure!(
+                    q.rows == n && q.cols == k,
+                    "QscLinear shape {}x{} != requested {n}x{k}",
+                    q.rows,
+                    q.cols
+                );
+                return q.launch(
+                    &self.kernels,
+                    stream,
+                    x_ptr,
+                    self.qsc_x_scratch(on_moe_stream),
+                    out_ptr,
+                    m,
+                    0,
+                    0.0,
+                    0,
+                );
+            }
+            NemoLinear::QscMulti { parts, rows, cols } => {
+                ensure!(
+                    *rows == n && *cols == k,
+                    "QscMulti shape {rows}x{cols} != requested {n}x{k}"
+                );
+                let tmp = self.ws.qsc_part_tmp.ptr();
+                // Quantize the activation `q8/ds` ONCE and share it across every part (scalar
+                // `F32`/`F16`/`BF16` parts still read `x_ptr` directly inside `launch_prequant`).
+                let (xq, xds) = self.qsc_x_scratch(on_moe_stream);
+                let need_q8 = parts
+                    .iter()
+                    .any(|p| !matches!(p.linear.canonical, quant::Canonical::F32 | quant::Canonical::F16 | quant::Canonical::Bf16));
+                if need_q8 {
+                    let mut qa = QscQuantXArgs {
+                        x_bf16: x_ptr,
+                        x_q8: xq,
+                        x_ds: xds,
+                        rows: m as i32,
+                        cols: k as i32,
+                    };
+                    unsafe {
+                        self.kernels.launch(
+                            "qsc_quant_x_q8_1_16",
+                            &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], stream),
+                            &mut qa,
+                        )?;
+                    }
+                }
+                let mut off = 0usize;
+                for p in parts {
+                    p.linear.launch_prequant(
+                        &self.kernels,
+                        stream,
+                        x_ptr,
+                        if need_q8 { xq } else { 0 },
+                        if need_q8 { xds } else { 0 },
+                        tmp,
+                        m,
+                        0,
+                        0.0,
+                        0,
+                    )?;
+                    let mut pk = NcPackRowsArgs {
+                        src: tmp,
+                        dst: out_ptr,
+                        m: m as i32,
+                        cols: p.rows as i32,
+                        dst_stride: n as i32,
+                        dst_off: off as i32,
+                    };
+                    let total = (m * p.rows).max(1) as u32;
+                    unsafe {
+                        self.kernels.launch(
+                            "nc_pack_bf16_rows",
+                            &LaunchConfig::new([total.div_ceil(256).min(1024), 1, 1], [256, 1, 1], stream),
+                            &mut pk,
+                        )?;
+                    }
+                    off += p.rows;
+                }
+                return Ok(());
+            }
+            NemoLinear::Dev(_) => {}
+        }
+        let w = match w {
+            NemoLinear::Dev(w) => w,
+            _ => unreachable!(),
+        };
         let scratch = if on_moe_stream {
             self.mxfp8_moe_scratch()
         } else {
@@ -1076,6 +1399,22 @@ impl NemoChonkCuda {
         }
     }
 
+    /// Wide-residual kernel for the hyper-connection sublayer boundary. GGUF needs the
+    /// `_mix3` variant (pre-activated F32 coefficients + full `3x3` mix); the consolidated HF
+    /// path keeps the tighter `_w` kernel (`31` registers -> 2 CTAs/SM at 1024 threads).
+    #[inline]
+    fn wide_res_kernel(&self) -> &'static str {
+        if self.cfg.dim <= 4096 {
+            if self.weights.is_gguf {
+                "nc_wide_write_read_rmsnorm_w_mix3"
+            } else {
+                "nc_wide_write_read_rmsnorm_w"
+            }
+        } else {
+            "nc_wide_write_read_rmsnorm"
+        }
+    }
+
     #[inline]
     fn cfg_pdl<'a>(&self, grid: [u32; 3], block: [u32; 3], stream: &'a Stream, m: usize) -> LaunchConfig<'a> {
         let mut lc = LaunchConfig::new(grid, block, stream);
@@ -1135,6 +1474,8 @@ impl NemoChonkCuda {
             )?;
         }
 
+        let gdp_flags: i32 = if self.weights.is_gguf { 3 } else { 0 };
+        let gdp_decay_min: f32 = if self.weights.is_gguf { self.cfg.gdp_decay_min } else { 0.0 };
         let mut p_args = NcGdpPrepArgs {
             qkv_conv: self.ws.gdp_qkv_conv.ptr(),
             proj_all: self.ws.gdp_proj.ptr(),
@@ -1145,7 +1486,9 @@ impl NemoChonkCuda {
             num_tokens: m as i32,
             n_heads: local_heads as i32,
             proj_stride: proj_stride as i32,
-            _pad: 0,
+            flags: gdp_flags,
+            decay_min: gdp_decay_min,
+            _pad2: 0,
         };
         let mut r_args = NcGdpRecurArgs {
             qkv_conv: self.ws.gdp_qkv_conv.ptr(),
@@ -1163,6 +1506,8 @@ impl NemoChonkCuda {
             n_heads: local_heads as i32,
             proj_stride: proj_stride as i32,
             eps: self.cfg.norm_eps,
+            flags: gdp_flags,
+            decay_min: gdp_decay_min,
         };
         unsafe {
             self.kernels.launch(
@@ -1589,8 +1934,39 @@ impl NemoChonkCuda {
         Ok(())
     }
 
-    /// Router + routed MXFP4 experts + weighted latent reduction (pre-norm under TP) into `lat_out`.
+    /// Router + routed experts + weighted latent reduction (pre-norm under TP) into `lat_out`.
     fn launch_routed_moe_experts(
+        &self,
+        moe: &NemoLatentMoEGpu,
+        stream: &Stream,
+        routed_in_ptr: u64,
+        lat_out_ptr: u64,
+        m: usize,
+        on_moe_stream: bool,
+    ) -> Result<()> {
+        match &moe.experts {
+            NemoRoutedExpertsGpu::Mxfp4 { .. } => {
+                self.launch_routed_moe_experts_mxfp4(moe, stream, routed_in_ptr, lat_out_ptr, m, on_moe_stream)
+            }
+            NemoRoutedExpertsGpu::Qsc { up, down, up_exp_scales, down_exp_scales } => {
+                self.launch_routed_moe_experts_qsc(
+                    moe,
+                    up,
+                    down,
+                    up_exp_scales.as_ref(),
+                    down_exp_scales.as_ref(),
+                    stream,
+                    routed_in_ptr,
+                    lat_out_ptr,
+                    m,
+                    on_moe_stream,
+                )
+            }
+        }
+    }
+
+    /// Consolidated HF `MXFP4` (`E2M1` + `UE8M0`) routed experts.
+    fn launch_routed_moe_experts_mxfp4(
         &self,
         moe: &NemoLatentMoEGpu,
         stream: &Stream,
@@ -1603,9 +1979,17 @@ impl NemoChonkCuda {
         let lat = self.cfg.moe_latent_dim;
         let hid = self.tp_shard.moe_hidden;
         let top_k = self.cfg.moe_top_k;
+        let (experts_w1, experts_w1_scale, experts_w2, experts_w2_scale) = match &moe.experts {
+            NemoRoutedExpertsGpu::Mxfp4 { w1, w1_scale, w2, w2_scale } => (w1, w1_scale, w2, w2_scale),
+            NemoRoutedExpertsGpu::Qsc { .. } => unreachable!(),
+        };
+        let gate_and_down = moe
+            .gate_and_down
+            .as_ref()
+            .context("consolidated NemoChonk MoE is missing `gate_and_down`")?;
 
         self.launch_linear_bf16(
-            &moe.gate_and_down,
+            gate_and_down,
             stream,
             routed_in_ptr,
             self.ws.moe_gate_down.ptr(),
@@ -1639,8 +2023,8 @@ impl NemoChonkCuda {
         if m <= 8 && !env_flag("LUNATIC_MOE_DEDUP") {
             let mut m1 = NcMoeMxfp4Args {
                 inp_f32: self.ws.moe_z.ptr(),
-                weights_u8: moe.experts_w1.ptr(),
-                scales_u8: moe.experts_w1_scale.ptr(),
+                weights_u8: experts_w1.ptr(),
+                scales_u8: experts_w1_scale.ptr(),
                 top_ids: self.ws.moe_top_ids.ptr(),
                 sorted_pairs: 0,
                 expert_offsets: 0,
@@ -1665,8 +2049,8 @@ impl NemoChonkCuda {
             }
             let mut m2 = NcMoeMxfp4Args {
                 inp_f32: self.ws.moe_inter.ptr(),
-                weights_u8: moe.experts_w2.ptr(),
-                scales_u8: moe.experts_w2_scale.ptr(),
+                weights_u8: experts_w2.ptr(),
+                scales_u8: experts_w2_scale.ptr(),
                 top_ids: self.ws.moe_top_ids.ptr(),
                 sorted_pairs: 0,
                 expert_offsets: 0,
@@ -1711,8 +2095,8 @@ impl NemoChonkCuda {
             }
             let mut m1 = NcMoeMxfp4DedupArgs {
                 inp_f32: self.ws.moe_z.ptr(),
-                weights_u8: moe.experts_w1.ptr(),
-                scales_u8: moe.experts_w1_scale.ptr(),
+                weights_u8: experts_w1.ptr(),
+                scales_u8: experts_w1_scale.ptr(),
                 unique_eids: self.ws.moe_uniq_eids.ptr(),
                 unique_cnts: self.ws.moe_uniq_cnts.ptr(),
                 unique_pairs: self.ws.moe_uniq_pairs.ptr(),
@@ -1734,8 +2118,8 @@ impl NemoChonkCuda {
             }
             let mut m2 = NcMoeMxfp4DedupArgs {
                 inp_f32: self.ws.moe_inter.ptr(),
-                weights_u8: moe.experts_w2.ptr(),
-                scales_u8: moe.experts_w2_scale.ptr(),
+                weights_u8: experts_w2.ptr(),
+                scales_u8: experts_w2_scale.ptr(),
                 unique_eids: self.ws.moe_uniq_eids.ptr(),
                 unique_cnts: self.ws.moe_uniq_cnts.ptr(),
                 unique_pairs: self.ws.moe_uniq_pairs.ptr(),
@@ -1782,8 +2166,8 @@ impl NemoChonkCuda {
             };
             let mut m1 = NcMoeMxfp4Args {
                 inp_f32: self.ws.moe_z.ptr(),
-                weights_u8: moe.experts_w1.ptr(),
-                scales_u8: moe.experts_w1_scale.ptr(),
+                weights_u8: experts_w1.ptr(),
+                scales_u8: experts_w1_scale.ptr(),
                 top_ids: self.ws.moe_top_ids.ptr(),
                 sorted_pairs: self.ws.moe_sorted.ptr(),
                 expert_offsets: self.ws.moe_offsets.ptr(),
@@ -1820,8 +2204,8 @@ impl NemoChonkCuda {
             };
             let mut m2 = NcMoeMxfp4Args {
                 inp_f32: self.ws.moe_inter.ptr(),
-                weights_u8: moe.experts_w2.ptr(),
-                scales_u8: moe.experts_w2_scale.ptr(),
+                weights_u8: experts_w2.ptr(),
+                scales_u8: experts_w2_scale.ptr(),
                 top_ids: self.ws.moe_top_ids.ptr(),
                 sorted_pairs: self.ws.moe_sorted.ptr(),
                 expert_offsets: self.ws.moe_offsets.ptr(),
@@ -1851,6 +2235,252 @@ impl NemoChonkCuda {
             }
         }
 
+        let mut rn = NcMoeReduceNormArgs {
+            partials_f32: self.ws.moe_partials.ptr(),
+            top_weights: self.ws.moe_top_wts.ptr(),
+            norm_w: if self.tp_is_tp() { 0 } else { moe.routed_expert_norm_w.ptr() },
+            out_bf16: lat_out_ptr,
+            num_tokens: m as i32,
+            top_k: top_k as i32,
+            latent_dim: lat as i32,
+            eps: if self.tp_is_tp() { 0.0 } else { self.cfg.norm_eps },
+        };
+        unsafe {
+            self.kernels.launch(
+                "nc_moe_reduce_rmsnorm",
+                &self.cfg_pdl([m as u32, 1, 1], [128, 1, 1], stream, m),
+                &mut rn,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// GGUF (`.qsc`) routed `ReLU^2` experts: separate F32 router (`ffn_gate_inp.weight`),
+    /// `ffn_latent_down` projection and all-format grouped expert GEMMs (mirrors `nemotron_h`).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_routed_moe_experts_qsc(
+        &self,
+        moe: &NemoLatentMoEGpu,
+        up: &crate::qsc_cuda::QscLinear,
+        down: &crate::qsc_cuda::QscLinear,
+        up_exp_scales: Option<&DeviceBuffer>,
+        down_exp_scales: Option<&DeviceBuffer>,
+        stream: &Stream,
+        routed_in_ptr: u64,
+        lat_out_ptr: u64,
+        m: usize,
+        on_moe_stream: bool,
+    ) -> Result<()> {
+        let e_cnt = self.cfg.moe_num_experts;
+        let lat = self.cfg.moe_latent_dim;
+        let hid = self.tp_shard.moe_hidden;
+        let top_k = self.cfg.moe_top_k;
+        ensure!(
+            e_cnt <= 512,
+            "GGUF NemoChonk routed MoE requires <= 512 experts (got {e_cnt})"
+        );
+        ensure!(
+            (hid & 31) == 0 && (lat & 15) == 0,
+            "GGUF NemoChonk routed MoE requires 32-aligned expert hidden ({hid}) and 16-aligned latent ({lat})"
+        );
+        let w_router = moe
+            .w_router
+            .as_ref()
+            .context("GGUF NemoChonk MoE is missing `ffn_gate_inp.weight`")?;
+        let lat_down = moe
+            .lat_down
+            .as_ref()
+            .context("GGUF NemoChonk MoE is missing `ffn_latent_down.weight`")?;
+
+        // 1. Router logits `[m, E]` F32 (`BF16 x @ F32 w^T`).
+        let mut rmm = AsrOpArgs {
+            b0: routed_in_ptr,
+            b1: w_router.ptr(),
+            b2: self.ws.moe_router_f32.ptr(),
+            a0: self.cfg.dim as u32,
+            a1: e_cnt as u32,
+            ..Default::default()
+        };
+        unsafe {
+            self.kernels.launch(
+                "nt_router_matmul_f32",
+                &LaunchConfig::new([m as u32, (e_cnt as u32).div_ceil(8), 1], [256, 1, 1], stream),
+                &mut rmm,
+            )?;
+        }
+
+        // 2. Sigmoid + bias top-k (`m == 1` also writes `eoff[E + 1 + slot] = id`).
+        let mut rk = AsrOpArgs {
+            b0: self.ws.moe_router_f32.ptr(),
+            b1: moe.router_biases.ptr(),
+            b2: self.ws.moe_top_ids.ptr(),
+            b3: self.ws.moe_top_wts.ptr(),
+            b4: if m == 1 { self.ws.moe_eoff.ptr() } else { 0 },
+            a0: e_cnt as u32,
+            a1: top_k as u32,
+            a2: 1,
+            f0: self.cfg.moe_routed_scale,
+            ..Default::default()
+        };
+        unsafe {
+            self.kernels.launch(
+                "nh_moe_router_topk",
+                &self.cfg_pdl([m as u32, 1, 1], [256, 1, 1], stream, m),
+                &mut rk,
+            )?;
+        }
+
+        // 3. `ffn_latent_down` -> latent BF16 `z`, then `q8/ds` for the expert GEMMs.
+        self.launch_linear_bf16(
+            lat_down,
+            stream,
+            routed_in_ptr,
+            self.ws.moe_qsc_lat.ptr(),
+            m,
+            lat,
+            self.cfg.dim,
+            on_moe_stream,
+        )?;
+        let (xq, xds) = self.qsc_x_scratch(on_moe_stream);
+        let mut qx = QscQuantXArgs {
+            x_bf16: self.ws.moe_qsc_lat.ptr(),
+            x_q8: xq,
+            x_ds: xds,
+            rows: m as i32,
+            cols: lat as i32,
+        };
+        unsafe {
+            self.kernels.launch(
+                "qsc_quant_x_q8_1_16",
+                &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], stream),
+                &mut qx,
+            )?;
+        }
+
+        // 4. CSR grouping over the top-k pairs (`m == 1` needs only the offset table).
+        let total_pairs = m * top_k;
+        let mut csr = AsrOpArgs {
+            b0: self.ws.moe_top_ids.ptr(),
+            b1: self.ws.moe_eoff.ptr(),
+            b2: self.ws.moe_dst2src.ptr(),
+            a0: if m == 1 { top_k } else { total_pairs } as u32,
+            a1: e_cnt as u32,
+            a2: if m == 1 { 0 } else { 1 },
+            ..Default::default()
+        };
+        unsafe {
+            self.kernels.launch(
+                "nt_moe_sort_csr",
+                &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream),
+                &mut csr,
+            )?;
+        }
+
+        let mut ma = QscMoeArgs {
+            x_bf16: self.ws.moe_qsc_lat.ptr(),
+            x_q8: xq,
+            x_ds: xds,
+            dst2src: self.ws.moe_dst2src.ptr(),
+            expert_offsets: self.ws.moe_eoff.ptr(),
+            weights: self.ws.moe_top_wts.ptr(),
+            w13_codes: up.codes.ptr(),
+            w13_params: up.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            w13_exp_scale: up_exp_scales.map_or(0, DeviceBuffer::ptr),
+            w2_codes: down.codes.ptr(),
+            w2_params: down.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            w2_exp_scale: down_exp_scales.map_or(0, DeviceBuffer::ptr),
+            mid_q8: self.ws.moe_mid_q8.ptr(),
+            mid_ds: self.ws.moe_mid_ds.ptr(),
+            partials: self.ws.moe_partials.ptr(),
+            tokens: m as i32,
+            hidden: lat as i32,
+            inter: hid as i32,
+            top_k: top_k as i32,
+            n_experts: e_cnt as i32,
+            w13_fmt: sidecar::canonical_id(up.canonical) as i32,
+            w2_fmt: sidecar::canonical_id(down.canonical) as i32,
+            act_kind: if m == 1 { 0x100 } else { 0 },
+            // Clamped `ReLU^2` (`squared_relu_tanh_clamp_scale`, 0 = plain `ReLU^2`).
+            gate_cap: self.cfg.clamp_scale,
+            up_cap: 0.0,
+            w3_codes: 0,
+            w3_params: 0,
+            w3_fmt: -1,
+            _pad_w3: 0,
+        };
+
+        let k_up_m1 = match up.canonical {
+            quant::Canonical::Iq4Nl => "nh_moe_up_relu2c_iq4nl_m1",
+            quant::Canonical::Q4_0 => "nh_moe_up_relu2c_q4_0_m1",
+            quant::Canonical::Q5_0 => "nh_moe_up_relu2c_q5_0_m1",
+            quant::Canonical::Q5_1 => "nh_moe_up_relu2c_q5_1_m1",
+            quant::Canonical::Nvfp4 => "nh_moe_up_relu2c_nvfp4_m1",
+            _ => "nh_moe_up_relu2c_generic_m1",
+        };
+        let k_up_batch = match up.canonical {
+            quant::Canonical::Iq4Nl => "nt_moe_up_relu2c_iq4nl_batch",
+            quant::Canonical::Q4_0 => "nt_moe_up_relu2c_q4_0_batch",
+            quant::Canonical::Q5_0 => "nt_moe_up_relu2c_q5_0_batch",
+            quant::Canonical::Q5_1 => "nt_moe_up_relu2c_q5_1_batch",
+            quant::Canonical::Nvfp4 => "nt_moe_up_relu2c_nvfp4_batch",
+            _ => "nt_moe_up_relu2c_generic_batch",
+        };
+
+        if m == 1 {
+            let g_up = [top_k as u32, (hid as u32 / 32).max(1), 1];
+            if let Some((k_dn, rows_per_cta)) = qsc_moe_down_m1_kernel(down.canonical, hid) {
+                unsafe {
+                    self.kernels.launch(k_up_m1, &self.cfg_pdl(g_up, [256, 1, 1], stream, m), &mut ma)?;
+                    self.kernels.launch(
+                        k_dn,
+                        &self.cfg_pdl(
+                            [top_k as u32, (lat as u32).div_ceil(rows_per_cta), 1],
+                            [256, 1, 1],
+                            stream,
+                            m,
+                        ),
+                        &mut ma,
+                    )?;
+                }
+            } else {
+                let k_dn = qsc_moe_down_dp4a_kernel(down.canonical, hid);
+                let g_dn = [top_k as u32, (lat as u32).div_ceil(8), 1];
+                unsafe {
+                    self.kernels.launch(k_up_m1, &self.cfg_pdl(g_up, [256, 1, 1], stream, m), &mut ma)?;
+                    self.kernels.launch(k_dn, &self.cfg_pdl(g_dn, [256, 1, 1], stream, m), &mut ma)?;
+                }
+            }
+        } else {
+            let grid_b = total_pairs.clamp(32, 256) as u32;
+            unsafe {
+                self.kernels.launch(
+                    k_up_batch,
+                    &LaunchConfig::new([(hid as u32 / 32).max(1), grid_b, 1], [256, 1, 1], stream),
+                    &mut ma,
+                )?;
+            }
+            if total_pairs <= 128 {
+                if let Some(k_lpt) = qsc_moe_down_lpt_kernel(down.canonical, hid) {
+                    let g_dn = [(lat as u32).div_ceil(32), total_pairs.min(e_cnt) as u32, 1];
+                    unsafe {
+                        self.kernels.launch(k_lpt, &LaunchConfig::new(g_dn, [256, 1, 1], stream), &mut ma)?;
+                    }
+                } else {
+                    let k_dn = qsc_moe_down_dp4a_kernel(down.canonical, hid);
+                    let g_dn = [total_pairs.min(e_cnt) as u32, (lat as u32).div_ceil(8), 1];
+                    unsafe {
+                        self.kernels.launch(k_dn, &LaunchConfig::new(g_dn, [256, 1, 1], stream), &mut ma)?;
+                    }
+                }
+            } else {
+                let g_dn = [grid_b, (lat as u32).div_ceil(64), 1];
+                unsafe {
+                    self.kernels.launch("qsc_moe_w2_imma", &LaunchConfig::new(g_dn, [128, 1, 1], stream), &mut ma)?;
+                }
+            }
+        }
+
+        // 5. Weighted partial sum + RMSNorm (`routed_expert_norm_w`) -> `lat_out` (BF16).
         let mut rn = NcMoeReduceNormArgs {
             partials_f32: self.ws.moe_partials.ptr(),
             top_weights: self.ws.moe_top_wts.ptr(),
@@ -1992,8 +2622,8 @@ impl NemoChonkCuda {
 
     fn launch_clamped_mlp(
         &self,
-        w1: &crate::weights::LinearWeight,
-        w2: &crate::weights::LinearWeight,
+        w1: &NemoLinear,
+        w2: &NemoLinear,
         x_ptr: u64,
         out_ptr: u64,
         m: usize,
@@ -2056,6 +2686,7 @@ impl NemoChonkCuda {
         let mut pending_ext: u64 = 0;
         let mut pending_wl: u64 = 0;
         let mut pending_rl: u64 = 0;
+        let mut pending_mx: u64 = 0;
 
         for (bi, blk) in self.weights.blocks.iter().enumerate() {
             let has_shortcut_moe = matches!(&blk.ffn, NemoFfnGpu::LatentMoE { .. }) && self.cfg.moe_shortcut;
@@ -2076,6 +2707,7 @@ impl NemoChonkCuda {
                 extra_update: pending_ext,
                 write_logit: pending_wl,
                 retention_logit: pending_rl,
+                mix3: pending_mx,
                 read_logit1: blk.attn_conn.read_logit.ptr(),
                 norm_w1: blk.attn_norm_w.ptr(),
                 out1: self.ws.x_mixer.ptr(),
@@ -2087,11 +2719,11 @@ impl NemoChonkCuda {
                 num_residuals: self.cfg.num_residuals as i32,
                 max_forget: self.cfg.max_forget,
                 eps: self.cfg.norm_eps,
-                _pad: 0,
+                flags: if self.weights.is_gguf { 7 } else { 0 },
             };
             unsafe {
                 self.kernels.launch(
-                    if self.cfg.dim <= 4096 { "nc_wide_write_read_rmsnorm_w" } else { "nc_wide_write_read_rmsnorm" },
+                    self.wide_res_kernel(),
                     &self.cfg_pdl([m as u32, 1, 1], [if self.cfg.dim <= 4096 { 1024 } else { 256 }, 1, 1], &self.stream_main, m),
                     &mut w_pre,
                 )?;
@@ -2153,6 +2785,7 @@ impl NemoChonkCuda {
                     pending_ext = 0;
                     pending_wl = blk.attn_conn.write_logit.ptr();
                     pending_rl = blk.attn_conn.retention_logit.ptr();
+                    pending_mx = blk.attn_conn.mix3.as_ref().map_or(0, DeviceBuffer::ptr);
                 }
                 NemoFfnGpu::Dense { norm_w, conn, mlp } => {
                     let mut w_mid = NcWideResArgs {
@@ -2161,6 +2794,7 @@ impl NemoChonkCuda {
                         extra_update: 0,
                         write_logit: blk.attn_conn.write_logit.ptr(),
                         retention_logit: blk.attn_conn.retention_logit.ptr(),
+                        mix3: blk.attn_conn.mix3.as_ref().map_or(0, DeviceBuffer::ptr),
                         read_logit1: conn.read_logit.ptr(),
                         norm_w1: norm_w.ptr(),
                         out1: self.ws.x_ffn.ptr(),
@@ -2172,11 +2806,11 @@ impl NemoChonkCuda {
                         num_residuals: self.cfg.num_residuals as i32,
                         max_forget: self.cfg.max_forget,
                         eps: self.cfg.norm_eps,
-                        _pad: 0,
+                        flags: if self.weights.is_gguf { 7 } else { 0 },
                     };
                     unsafe {
                         self.kernels.launch(
-                            if self.cfg.dim <= 4096 { "nc_wide_write_read_rmsnorm_w" } else { "nc_wide_write_read_rmsnorm" },
+                            self.wide_res_kernel(),
                             &LaunchConfig::new([m as u32, 1, 1], [if self.cfg.dim <= 4096 { 1024 } else { 256 }, 1, 1], &self.stream_main),
                             &mut w_mid,
                         )?;
@@ -2204,6 +2838,7 @@ impl NemoChonkCuda {
                     pending_ext = 0;
                     pending_wl = conn.write_logit.ptr();
                     pending_rl = conn.retention_logit.ptr();
+                    pending_mx = conn.mix3.as_ref().map_or(0, DeviceBuffer::ptr);
                 }
                 NemoFfnGpu::LatentMoE { norm_w, conn, moe } => {
                     let mut w_mid = NcWideResArgs {
@@ -2212,6 +2847,7 @@ impl NemoChonkCuda {
                         extra_update: 0,
                         write_logit: blk.attn_conn.write_logit.ptr(),
                         retention_logit: blk.attn_conn.retention_logit.ptr(),
+                        mix3: blk.attn_conn.mix3.as_ref().map_or(0, DeviceBuffer::ptr),
                         read_logit1: conn.read_logit.ptr(),
                         norm_w1: norm_w.ptr(),
                         out1: self.ws.x_ffn.ptr(),
@@ -2223,11 +2859,11 @@ impl NemoChonkCuda {
                         num_residuals: self.cfg.num_residuals as i32,
                         max_forget: self.cfg.max_forget,
                         eps: self.cfg.norm_eps,
-                        _pad: 0,
+                        flags: if self.weights.is_gguf { 7 } else { 0 },
                     };
                     unsafe {
                         self.kernels.launch(
-                            if self.cfg.dim <= 4096 { "nc_wide_write_read_rmsnorm_w" } else { "nc_wide_write_read_rmsnorm" },
+                            self.wide_res_kernel(),
                             &LaunchConfig::new([m as u32, 1, 1], [if self.cfg.dim <= 4096 { 1024 } else { 256 }, 1, 1], &self.stream_main),
                             &mut w_mid,
                         )?;
@@ -2267,6 +2903,7 @@ impl NemoChonkCuda {
                     pending_ext = shared_ptr;
                     pending_wl = conn.write_logit.ptr();
                     pending_rl = conn.retention_logit.ptr();
+                    pending_mx = conn.mix3.as_ref().map_or(0, DeviceBuffer::ptr);
                 }
             }
         }
@@ -2278,6 +2915,7 @@ impl NemoChonkCuda {
             extra_update: pending_ext,
             write_logit: pending_wl,
             retention_logit: pending_rl,
+            mix3: pending_mx,
             read_logit1: self.weights.final_read_logit.ptr(),
             norm_w1: self.weights.final_norm_w.ptr(),
             out1: self.ws.normed_out.ptr(),
@@ -2289,11 +2927,11 @@ impl NemoChonkCuda {
             num_residuals: self.cfg.num_residuals as i32,
             max_forget: self.cfg.max_forget,
             eps: self.cfg.norm_eps,
-            _pad: 0,
+            flags: if self.weights.is_gguf { 7 } else { 0 },
         };
         unsafe {
             self.kernels.launch(
-                if self.cfg.dim <= 4096 { "nc_wide_write_read_rmsnorm_w" } else { "nc_wide_write_read_rmsnorm" },
+                self.wide_res_kernel(),
                 &self.cfg_pdl([m as u32, 1, 1], [if self.cfg.dim <= 4096 { 1024 } else { 256 }, 1, 1], &self.stream_main, m),
                 &mut w_end,
             )
@@ -2487,6 +3125,89 @@ impl NemoChonkCuda {
     // LM-Head Argmax / Seeded T > 0 Sampling & GDP Checkpoint Rollback
     // ========================================================================
 
+    /// LM head over `n` rows (`m` tokens) writing F32 logits (`mode = 1` for `.qsc`).
+    fn launch_lm_head_f32(
+        &self,
+        w: &NemoLinear,
+        x_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        match w {
+            NemoLinear::Dev(lw) => lw.as_ref().gemm_f32_ex(
+                &self.kernels,
+                &self.stream_main,
+                x_ptr,
+                out_ptr,
+                m,
+                n,
+                k,
+                self.mxfp8_main_scratch(),
+            ),
+            NemoLinear::Qsc(q) => {
+                ensure!(
+                    q.rows == n && q.cols == k,
+                    "QscLinear LM head shape {}x{} != {n}x{k}",
+                    q.rows,
+                    q.cols
+                );
+                q.launch(
+                    &self.kernels,
+                    &self.stream_main,
+                    x_ptr,
+                    self.qsc_x_scratch(false),
+                    out_ptr,
+                    m,
+                    1,
+                    0.0,
+                    0,
+                )
+            }
+            NemoLinear::QscMulti { .. } => {
+                anyhow::bail!("QscMulti LM head is not supported; the output head must be one tensor")
+            }
+        }
+    }
+
+    /// Exact greedy argmax over F32 logits `[m, vocab]` (`q4_argmax_stage1/2`).
+    fn launch_f32_argmax(
+        &self,
+        logits_ptr: u64,
+        out_tok_ptr: u64,
+        m: usize,
+        vocab: usize,
+    ) -> Result<()> {
+        let num_parts = 64usize.min(vocab.max(1));
+        let vals_bytes = align256(m * num_parts.max(1) * 4);
+        let part_vals = self.ws.argmax_scratch.ptr();
+        let part_idxs = part_vals + vals_bytes as u64;
+        let mut aa = Q4ArgmaxArgs {
+            logits: logits_ptr,
+            part_vals,
+            part_idxs,
+            out_toks: out_tok_ptr,
+            m: m as i32,
+            vocab: vocab as i32,
+            num_parts: num_parts as i32,
+            _pad: 0,
+        };
+        unsafe {
+            self.kernels.launch(
+                "q4_argmax_stage1",
+                &LaunchConfig::new([num_parts as u32, m as u32, 1], [256, 1, 1], &self.stream_main),
+                &mut aa,
+            )?;
+            self.kernels.launch(
+                "q4_argmax_stage2",
+                &LaunchConfig::new([1, m as u32, 1], [64, 1, 1], &self.stream_main),
+                &mut aa,
+            )?;
+        }
+        Ok(())
+    }
+
     fn enqueue_select_tokens_vocab(
         &self,
         h_ptr: u64,
@@ -2500,31 +3221,40 @@ impl NemoChonkCuda {
         if let Some(ep) = &self.tp_ep {
             return self.enqueue_select_tokens_tp(ep, h_ptr, out_tok_ptr, m, base_pos, vocab_cap, sample);
         }
-        if greedy && self.cfg.dim >= 128 && self.cfg.dim.is_multiple_of(128) {
-            return self.weights.lm_head.as_ref().launch_greedy_argmax(
-                &self.kernels,
-                &self.stream_main,
-                h_ptr,
-                self.ws.argmax_scratch.ptr(),
-                out_tok_ptr,
-                m,
-                vocab_cap,
-                self.cfg.dim,
-                0.0,
-                vocab_cap,
-            );
+        if let NemoLinear::Dev(lw) = &self.weights.lm_head {
+            if greedy && self.cfg.dim >= 128 && self.cfg.dim.is_multiple_of(128) {
+                return lw.as_ref().launch_greedy_argmax(
+                    &self.kernels,
+                    &self.stream_main,
+                    h_ptr,
+                    self.ws.argmax_scratch.ptr(),
+                    out_tok_ptr,
+                    m,
+                    vocab_cap,
+                    self.cfg.dim,
+                    0.0,
+                    vocab_cap,
+                );
+            }
         }
 
-        self.weights.lm_head.as_ref().gemm_f32_ex(
-            &self.kernels,
-            &self.stream_main,
+        let logits_n = if greedy && matches!(self.weights.lm_head, NemoLinear::Qsc(_)) {
+            vocab_cap
+        } else {
+            self.cfg.vocab_size
+        };
+        self.launch_lm_head_f32(
+            &self.weights.lm_head,
             h_ptr,
             self.ws.logits_f32.ptr(),
             m,
-            self.cfg.vocab_size,
+            logits_n,
             self.cfg.dim,
-            self.mxfp8_main_scratch(),
         )?;
+        if greedy && matches!(self.weights.lm_head, NemoLinear::Qsc(_)) {
+            self.launch_f32_argmax(self.ws.logits_f32.ptr(), out_tok_ptr, m, vocab_cap)?;
+            return Ok(());
+        }
 
         let mut params = [[0.0f32; 4]; MAX_SPEC_W];
         let mut seeds = [0u64; MAX_SPEC_W];
@@ -2607,9 +3337,58 @@ impl NemoChonkCuda {
             "TP syncs_per_step {} too small for the vocab exchange",
             ep.syncs_per_step
         );
-        let local_row0 = cap_off.saturating_sub(self.tp_shard.vocab_offset);
-        let head = self.weights.lm_head.slice_rows(local_row0, self.cfg.dim);
         let sampling = sample.filter(|(c, _)| c.temp > 0.0);
+        if let NemoLinear::Qsc(_) = &self.weights.lm_head {
+            // `.qsc` head: this rank holds its vocabulary slice, so always score all local rows
+            // (`vocab_cap` only narrows MTP drafting; the full-vocab proposal is lossless).
+            let (local_off, local_len) = self.tp_shard.lm_head_rows(&self.cfg);
+            ensure!(local_len > 0, "QSC TP LM head requires rows on every rank");
+            self.launch_lm_head_f32(
+                &self.weights.lm_head,
+                h_ptr,
+                self.ws.logits_f32.ptr(),
+                m,
+                local_len,
+                self.cfg.dim,
+            )?;
+            if let Some((sc, seed)) = sampling {
+                for r in 0..m {
+                    self.write_tp_sample_cfg(sc, inkling_sample_seed(seed, base_pos + r), r)?;
+                    ep.launch_vocab_sample(
+                        &self.kernels,
+                        &self.stream_main,
+                        VOCAB_SYNC_BASE + r as i32,
+                        self.ws.logits_f32.ptr() + (r * local_len * 4) as u64,
+                        self.tp_packed(r),
+                        self.tp_cfg(r),
+                        out_tok_ptr + (r * 4) as u64,
+                        local_len,
+                        local_off,
+                        self.cfg.vocab_size,
+                    )?;
+                }
+                return Ok(());
+            }
+            return ep.launch_vocab_argmax_ex(
+                &self.kernels,
+                &self.stream_main,
+                VOCAB_SYNC_BASE,
+                self.ws.logits_f32.ptr(),
+                0,
+                out_tok_ptr,
+                m,
+                local_len,
+                local_off,
+                self.cfg.vocab_size,
+                0.0,
+                0,
+            );
+        }
+        let local_row0 = cap_off.saturating_sub(self.tp_shard.vocab_offset);
+        let head = match &self.weights.lm_head {
+            NemoLinear::Dev(lw) => lw.slice_rows(local_row0, self.cfg.dim),
+            _ => unreachable!(),
+        };
         if sampling.is_none() {
             // Greedy: fused GEMV + per-tile argmax over this rank's rows, then exchange.
             let vals_bytes = align256(m * num_tiles.max(1) * 4);
@@ -3059,15 +3838,13 @@ impl NemoChonkCuda {
         let keep_primed = self.primed_prefix_len.is_some_and(|plen| plen < prompt.len());
         let _ = self.prefill_internal(prompt, None, !keep_primed)?;
         let (_, v_len) = self.tp_shard.lm_head_rows(&self.cfg);
-        self.weights.lm_head.as_ref().gemm_f32_ex(
-            &self.kernels,
-            &self.stream_main,
+        self.launch_lm_head_f32(
+            &self.weights.lm_head,
             self.ws.mtp_prev_h.ptr(),
             self.ws.logits_f32.ptr(),
             1,
             v_len,
             self.cfg.dim,
-            self.mxfp8_main_scratch(),
         )?;
         self.stream_main.synchronize()?;
         let mut out = vec![0.0f32; v_len];

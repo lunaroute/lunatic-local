@@ -2598,6 +2598,16 @@ pub fn cpu_nemochonk_gguf_forward_logits(g: &gguf::Gguf, tokens: &[u32]) -> Resu
 /// exercising `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4`, `F32`,
 /// `tekken-num3`, `GDP`, `DSA`, `Dense` FFN, and `Shortcut-MoE` (both full-resident & NVMe streaming).
 pub fn write_toy_nemochonk_gguf(path: &Path) -> Result<NemoChonkConfig> {
+    write_toy_nemochonk_gguf_sized(path, 256, 256)
+}
+
+/// Toy `nemochonk` GGUF with 256-aligned dense FFN / expert hidden sizes (`512`), so `TP=2`
+/// column slices (`local = 256`) stay block-aligned for the 256-element K-quant / IQ formats.
+pub fn write_toy_nemochonk_gguf_tp(path: &Path) -> Result<NemoChonkConfig> {
+    write_toy_nemochonk_gguf_sized(path, 512, 512)
+}
+
+fn write_toy_nemochonk_gguf_sized(path: &Path, ffn_hidden: usize, exp_hidden: usize) -> Result<NemoChonkConfig> {
     use half::f16;
     use quant::Canonical;
 
@@ -2606,7 +2616,7 @@ pub fn write_toy_nemochonk_gguf(path: &Path) -> Result<NemoChonkConfig> {
     }
 
     let dim = 256usize;
-    let hidden_dim = 256usize;
+    let hidden_dim = ffn_hidden;
     let head_dim = 256usize;
     let n_heads = 2usize;
     let dsa_n_heads = 4usize;
@@ -2620,7 +2630,7 @@ pub fn write_toy_nemochonk_gguf(path: &Path) -> Result<NemoChonkConfig> {
     let n_exp = 8usize;
     let top_k = 3usize;
     let lat_dim = 256usize;
-    let exp_hid = 256usize;
+    let exp_hid = exp_hidden;
     let vocab_size = 64usize;
 
     // 4 blocks:

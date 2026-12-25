@@ -954,6 +954,32 @@ Cold prefill (`--agentic-bench`, chunk `2048`): `16K` **`2,539 tok/s`**, `32K` *
 Per-token decode kernel budget at `128K` (`nsys`, one rank): MXFP8 projection GEMVs `~2.3 ms` (near the `~1.5 GB/token` weight-stream floor), `~72` BF16 AllReduce collectives `~0.8 ms` (`~11 µs` each, PCIe latency-bound), routed MXFP4 experts `~0.8 ms`, DSA indexer + sharded top-K exchange `~1.0 ms`, wide-residual/norm `~0.7 ms`, vocabulary-parallel LM head `~0.4 ms`. Tuning knobs: `LUNATIC_NEMO_TP_REPLICATE_SHARED=1` (replicated shared experts: `+3%` prefill, `-7%` decode), `LUNATIC_NO_DSA_SHARD=1`, `LUNATIC_NEMO_TP_PUSH=1` (exact BF16 push for prefill AllReduce, `-40%` prefill), `LUNATIC_NO_NCGEMV=1`, `LUNATIC_NO_AMP_INDEXER=1`.
 
 
+### 10.1 NemoChonk GGUF (`.qsc`) on CUDA — `DMix-*` quants on `2×` / `4×` RTX 3090
+
+The `nemochonk` GGUF quants load as **resident `.qsc`** canonical weights on CUDA (`--tp 1|2|4`),
+so `DMix-IQ2_XXS` (`24.9 GiB`), `DMix-Q2_K` (`28.2 GiB`) and `UD-Q2_K_XL` (`35.7 GiB`) fit **2× 24 GiB
+RTX 3090** (`--tp 2`) and `UD-IQ3_XXS` (`38.5 GiB`) / `MXFP4_MOE` (`49.7 GiB`) run at `--tp 2/4`
+(NVMe expert streaming, `.moe.qsc` / `.moe.prof`, stays Apple Silicon Metal + integrated-Vulkan UMA).
+GGUF semantics are handled in-kernel: pre-activated F32 hyper-connections with the **full `3x3` mix**
+(`nc_wide_write_read_rmsnorm_w_mix3`, `flags = 1|2|4|7`), update-major GDP (`u_major`), F32
+pre-negated `ssm_a`/`ssm_dt` + `ssm.decay_min`, `1.0*sigmoid` beta, and clamped-`ReLU^2` routed
+experts (`{nh,nt}_moe_up_relu2c_*`, `clamp_scale = 16`). `QSC_FMT_MXFP4` (ggml type 39) was added to
+the CUDA `.qsc` decoders for `MXFP4_MOE`.
+
+Validation (synthetic `write_toy_nemochonk_gguf` / `_tp`, `crates/cuda/tests/nemochonk_gguf_parity.rs`):
+`eval_logits` within `5e-3` relative of the f32 CPU GGUF reference (activations are `q8_0` per 16, no
+BF16 path; Greedy tokens **exact**), prefix-cache extension, `TP=2` vs `TP=1` within `2e-3`, and
+`TP=1`/`TP=2` toy `tg16` SHA-256 identical (`c9ded81c…`). Real-weight `DMix-*` throughput on 2×/4×
+RTX 3090 is **not yet measured**; remaining decode headroom is clamped `imma32` MoE-up specialisations
+for `IQ2_XXS`/`Q2_K`/`IQ3_XXS`/`MXFP4` (today those go through the generic clamped batch kernels).
+
+Performance impact on existing paths (`ptxas -v`, `sm_86`): the consolidated HF `_w` kernel is
+unchanged (`31` regs, `2` CTAs/SM at 1024 threads); `qsc_moe_w13_act_imma` `113 -> 127` regs (0
+spills, same occupancy) from the `MXFP4` decoder case; sharing one `qsc_quant_x_q8_1_16` across
+stacked `.qsc` parts took the GGUF toy `tg16` from `3193 -> 3579 tok/s` (TP=1, `2899 -> 3236` TP=2).
+Recipe: [`recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md`](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md) §5.
+
+
 ## Benchmarks (NVIDIA RTX A6000 `sm_86`, `1×` 48 GB & `2×` 96 GB PCIe / NVLink 3.0, Zero `cuBLAS` / Zero `NCCL`)
 
 Measured live on full-power `300 W` `2× NVIDIA RTX A6000` (`sm_86`, 84 SMs, 48 GB GDDR6/card, un-nerfed `154.1 TFLOPS` BF16→FP32 / `308.6 TOPS` INT8, PCIe Gen4 x16 & `NV4` NVLink 3.0 `112.5 GB/s`) against clean upstream `llama.cpp` `3a4d304` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86`). Dynamic 48/96 GiB VRAM policies (auto `TP=1` VRAM PLE, VRAM `token_embd`, auto `chunk=2048` MoE / `1024` dense, `4` GPU `PrefixSlot`s), `ink2_w8a16_hmma_bf16_128x128` + bit-exact `NVFP4→BF16` HMMA MoE (`+73%` Inkling `pp4096`), header-cached 2-stage `IMMA.16832`, single-buffered `cp.async.cg` `qsc_moe_w13_nvfp4_hmma`, single-wave `3 CTAs/SM` `q4_gdn_chunk16_tc`, NVLink-first device pairing + 3-way `DirectPush`/`PeerDmaBf16`/`PeerDmaFp8` auto-selection, and dense PCIe Copy-Engine DMA overlap run out of the box with zero env flags. See [`docs/superpowers/specs/2026-12-09-rtx-a6000-sm86-benchmarks.md`](./superpowers/specs/2026-12-09-rtx-a6000-sm86-benchmarks.md) and [`recipes/*/*-rtx-a6000.md`](../recipes/flint-v1.1/flint-v1.1-rtx-a6000.md).

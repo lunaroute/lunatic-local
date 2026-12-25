@@ -28,6 +28,7 @@ enum QscFmt : int32_t {
     QSC_FMT_Q5_1   = 20,
     QSC_FMT_IQ1S   = 21,
     QSC_FMT_IQ1M   = 22,
+    QSC_FMT_MXFP4  = 23, // ggml type 39: 32 elems / 1B E8M0 + 16B E2M1 (low nibble = elems 0..15)
 };
 
 struct QscLinearArgs {
@@ -165,6 +166,12 @@ LF_DEV int qsc_q3k_scale6(const uint8_t* sraw, int is) {
     return (int)(low4 | (hi2 << 4));
 }
 
+// Bit-identical to `quant::dequant::ue8m0_to_fp32_half` (folds the `*0.5` for doubled `E2M1`).
+LF_DEV float qsc_e8m0_half(uint8_t x) {
+    uint32_t bits = (x < 2) ? (0x00200000u << x) : ((uint32_t)(x - 1) << 23);
+    return __uint_as_float(bits);
+}
+
 LF_DEV void qsc_fmt_geom(int fmt, int& block_elems, int& cpb, int& ppb) {
     switch (fmt) {
         case QSC_FMT_F32:    block_elems = 1;   cpb = 4;   ppb = 0;  break;
@@ -177,6 +184,7 @@ LF_DEV void qsc_fmt_geom(int fmt, int& block_elems, int& cpb, int& ppb) {
         case QSC_FMT_Q5_1:   block_elems = 32;  cpb = 16;  ppb = 8;  break;
         case QSC_FMT_IQ4NL:  block_elems = 32;  cpb = 16;  ppb = 2;  break;
         case QSC_FMT_NVFP4:  block_elems = 64;  cpb = 32;  ppb = 4;  break;
+        case QSC_FMT_MXFP4:  block_elems = 32;  cpb = 16;  ppb = 1;  break;
         case QSC_FMT_Q2K:    block_elems = 256; cpb = 64;  ppb = 20; break;
         case QSC_FMT_Q3K:    block_elems = 256; cpb = 96;  ppb = 14; break;
         case QSC_FMT_Q4K:    block_elems = 256; cpb = 128; ppb = 16; break;
@@ -829,6 +837,22 @@ LF_DEV void qsc_unpack_sub16_s8(
             q4[2] = lf_unpack_e2m1x4_to_s8x4(pack4((v.x >> 4) & 0x0F0F0F0Fu));
             q4[3] = lf_unpack_e2m1x4_to_s8x4(pack4((v.y >> 4) & 0x0F0F0F0Fu));
             return;
+        }
+        case QSC_FMT_MXFP4: {
+            // ggml type 39: `1B` E8M0 scale + `16B` E2M1 nibbles; low nibbles hold elements
+            // `0..15` and high nibbles elements `16..31`. `qsc_e8m0_half` folds the `*0.5` that
+            // compensates for the doubled `2 * E2M1` integer codes below.
+            int blk = sub16_idx >> 1;
+            int half = sub16_idx & 1;
+            d_16 = qsc_e8m0_half(row_params[blk]) * tensor_scale;
+            const uint8_t* cp = row_codes + (int64_t)blk * 16;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                uint8_t b = cp[j];
+                uint8_t nib = half ? (b >> 4) : (b & 0xFu);
+                qb[j] = (int8_t)__float2int_rn(2.0f * lf_e2m1_to_f32(nib));
+            }
+            break;
         }
         case QSC_FMT_IQ4XS: {
             int blk = sub16_idx >> 4;
