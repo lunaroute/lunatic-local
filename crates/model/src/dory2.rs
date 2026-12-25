@@ -363,6 +363,28 @@ impl Dory2LoopSettings {
     }
 }
 
+/// Engine options. `chunk` is the most tokens per prefill batch; lane
+/// buffers are sized for `max_loops` loops at `ctx` tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dory2Opts {
+    pub ctx: usize,
+    pub loops: usize,
+    pub max_loops: usize,
+    pub kv_mode: Dory2KvMode,
+    pub chunk: usize,
+}
+
+impl Dory2Opts {
+    /// The loop and cache-mode settings from [`Dory2LoopSettings::from_lookup`]
+    /// (the `LUNATIC_DORY_*` variables, read through `lookup`) at `ctx`
+    /// tokens, with the default prefill chunk.
+    pub fn from_lookup(ctx: usize, file_max_loops: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        ensure!(ctx >= 1, "context length must be at least 1");
+        let Dory2LoopSettings { loops, max_loops, kv_mode } = Dory2LoopSettings::from_lookup(file_max_loops, lookup)?;
+        Ok(Self { ctx, loops, max_loops, kv_mode, chunk: DORY2_DEFAULT_CHUNK.min(ctx) })
+    }
+}
+
 /// The weight bytes [`dory2_memory_bytes`] counts for `cfg`: matrices as BF16
 /// (2 bytes), vectors as f32 (4 bytes), plus the token embedding. A checkpoint
 /// that keeps its own formats (`dory2_hf::estimate_dory2_hf_budget`) swaps this
@@ -444,12 +466,15 @@ pub fn dory2_memory_bytes(cfg: &Dory2Config, ctx: usize, max_loops: usize) -> u6
 /// - `Q8_0`: 8-bit block-32 symmetric (`34 B / 32` weights).
 /// - `Q4_1`: 4-bit block-32 asymmetric (`20 B / 32` weights) on trunk mixers/MLPs,
 ///   with `output.weight`, `state_update` and loop adapters kept in `Q8_0`.
+/// - `Native`: take each tensor's sidecar format (`Nvfp4` / `Q8` / `Bf16`), as
+///   a Hugging Face cache keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dory2Quant {
     #[default]
     Bf16,
     Q8_0,
     Q4_1,
+    Native,
 }
 
 impl Dory2Quant {
@@ -458,6 +483,7 @@ impl Dory2Quant {
             Self::Bf16 => "bf16",
             Self::Q8_0 => "q8_0",
             Self::Q4_1 => "q4_1",
+            Self::Native => "native",
         }
     }
 
@@ -466,7 +492,8 @@ impl Dory2Quant {
             "" | "bf16" => Ok(Self::Bf16),
             "q8_0" | "q8" => Ok(Self::Q8_0),
             "q4_1" | "q4" => Ok(Self::Q4_1),
-            other => bail!("unsupported Dory 2 --quant / LUNATIC_DORY_QUANT {other:?} (expected bf16, q8_0 or q4_1)"),
+            "native" => Ok(Self::Native),
+            other => bail!("unsupported Dory 2 --quant / LUNATIC_DORY_QUANT {other:?} (expected bf16, q8_0, q4_1 or native)"),
         }
     }
 
@@ -479,10 +506,12 @@ impl Dory2Quant {
 }
 
 /// Memory estimate matching [`dory2_memory_bytes`] for `Bf16`, or the reduced
-/// GPU weight footprint when quantized on load to `Q8_0` or `Q4_1`.
+/// GPU weight footprint when quantized on load to `Q8_0` or `Q4_1`. `Native`
+/// takes the sidecar formats, whose sizes `cfg` does not show, so it gives the
+/// BF16 figure; callers with a cache pass the sidecar figure.
 pub fn dory2_memory_bytes_quant(cfg: &Dory2Config, ctx: usize, max_loops: usize, quant: Dory2Quant) -> u64 {
     let base = dory2_memory_bytes(cfg, ctx, max_loops);
-    if quant == Dory2Quant::Bf16 {
+    if matches!(quant, Dory2Quant::Bf16 | Dory2Quant::Native) {
         return base;
     }
     let c = cfg;
@@ -511,7 +540,7 @@ pub fn dory2_memory_bytes_quant(cfg: &Dory2Config, ctx: usize, max_loops: usize,
     // `token_embd` is demand-paged on the host (only active vocabulary rows fault in).
     let emb_working = ((v * d * 2) as u64).min(64 << 20);
     let new_mat_bytes = match quant {
-        Dory2Quant::Bf16 => old_mat_bytes,
+        Dory2Quant::Bf16 | Dory2Quant::Native => old_mat_bytes,
         Dory2Quant::Q8_0 => q8_bytes(q8_elems + trunk_elems) + emb_working,
         Dory2Quant::Q4_1 => q8_bytes(q8_elems) + q41_bytes(trunk_elems) + emb_working,
     };
@@ -915,6 +944,65 @@ impl Dory2CondTables {
     pub fn max_loops(&self) -> usize {
         self.per_k.len()
     }
+}
+
+/// Offsets (in floats) of one layer visit's conditioning in the table.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LayerOff {
+    pub(crate) gamma: u32,
+    pub(crate) beta: u32,
+    pub(crate) gate: u32,
+    pub(crate) adapter_gate: u32,
+}
+
+pub(crate) struct LoopOff {
+    pub(crate) entry_gamma: u32,
+    pub(crate) entry_beta: u32,
+    pub(crate) input_mix: u32,
+    pub(crate) exit_gate: u32,
+    /// One per recurrent-block layer.
+    pub(crate) layers: Vec<LayerOff>,
+}
+
+pub(crate) struct CondOffK {
+    pub(crate) loops: Vec<LoopOff>,
+    /// One per output-block layer.
+    pub(crate) output: Vec<LayerOff>,
+}
+
+/// The conditioning table: every vector for every loop count up to
+/// `max_loops`, and where each one starts.
+pub(crate) fn build_cond_table(cfg: &Dory2Config, tables: &Dory2CondTables, max_loops: usize) -> (Vec<f32>, Vec<CondOffK>) {
+    let mut tab: Vec<f32> = Vec::new();
+    let mut put = |v: &[f32]| -> u32 {
+        let o = tab.len() as u32;
+        tab.extend_from_slice(v);
+        o
+    };
+    let mut out = Vec::with_capacity(max_loops);
+    for k in 1..=max_loops {
+        let ck = tables.for_loops(k);
+        let mut layer = |l: &crate::dory2::Dory2LayerCond| LayerOff {
+            gamma: put(&l.gamma),
+            beta: put(&l.beta),
+            gate: put(&l.gate),
+            adapter_gate: put(&l.adapter_gate),
+        };
+        let mut loops = Vec::with_capacity(k);
+        for lc in &ck.loops {
+            let layers: Vec<LayerOff> = lc.layers.iter().map(&mut layer).collect();
+            loops.push(LoopOff { entry_gamma: 0, entry_beta: 0, input_mix: 0, exit_gate: 0, layers });
+        }
+        let output: Vec<LayerOff> = ck.output.iter().map(&mut layer).collect();
+        for (lo, lc) in loops.iter_mut().zip(&ck.loops) {
+            lo.entry_gamma = put(&lc.entry_gamma);
+            lo.entry_beta = put(&lc.entry_beta);
+            lo.input_mix = if cfg.input_mixing { put(&lc.input_mix) } else { 0 };
+            lo.exit_gate = put(&lc.exit_gate);
+        }
+        out.push(CondOffK { loops, output });
+    }
+    (tab, out)
 }
 
 /// One DeltaProduct layer's weights widened to f32, row-major `out × in`.
@@ -2423,5 +2511,52 @@ mod loop_settings_tests {
         let one = Dory2LoopSettings::from_lookup(1, &|_| None).unwrap();
         assert_eq!((one.loops, one.max_loops), (1, 1));
         assert!(Dory2LoopSettings::from_lookup(0, &|_| None).is_err(), "a file with no loops accepted");
+    }
+}
+
+#[cfg(test)]
+mod cond_table_tests {
+    use super::*;
+
+    /// `build_cond_table` covers every vector of every loop count once, in
+    /// loop-count order, with contiguous offsets.
+    #[test]
+    fn cond_table_offsets_are_contiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("toy.gguf");
+        let cfg = write_toy_dory2_gguf(&path, &Dory2ToyOpts::default()).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let tables = Dory2CondTables::build(&g, &cfg).unwrap();
+        let (tab, offs) = build_cond_table(&cfg, &tables, 2);
+        assert_eq!(offs.len(), 2);
+        let d = cfg.n_embd as u32;
+        let r = cfg.adapter_rank as u32;
+        for (ki, off) in offs.iter().enumerate() {
+            assert_eq!(off.loops.len(), ki + 1);
+            assert_eq!(off.output.len(), cfg.n_output);
+            for lo in &off.loops {
+                assert_eq!(lo.layers.len(), cfg.n_recurrent);
+                for lc in &lo.layers {
+                    assert_eq!((lc.beta, lc.gate, lc.adapter_gate), (lc.gamma + d, lc.gamma + 2 * d, lc.gamma + 3 * d));
+                    assert!(lc.adapter_gate + r <= tab.len() as u32);
+                }
+                assert!(lo.exit_gate + d <= tab.len() as u32);
+                if cfg.input_mixing {
+                    assert_eq!(lo.input_mix, lo.entry_beta + d);
+                } else {
+                    assert_eq!(lo.input_mix, 0);
+                }
+            }
+            for lc in &off.output {
+                assert!(lc.adapter_gate + r <= tab.len() as u32);
+            }
+            let last = off.loops.last().unwrap();
+            if ki + 1 == offs.len() {
+                assert_eq!(last.exit_gate + d, tab.len() as u32);
+            }
+        }
+        let loop_cond = 3 * d + if cfg.input_mixing { d } else { 0 };
+        let per_k = |k: u32| (k * cfg.n_recurrent as u32 + cfg.n_output as u32) * (3 * d + r) + k * loop_cond;
+        assert_eq!(per_k(1) + per_k(2), tab.len() as u32);
     }
 }

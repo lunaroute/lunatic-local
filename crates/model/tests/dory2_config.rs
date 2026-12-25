@@ -2,7 +2,10 @@
 //! load-time rejections. The GGUF files are metadata-only.
 
 use gguf::Gguf;
-use model::dory2::{is_dory2_gguf, Dory2Config, Dory2LayerKind};
+use model::dory2::{
+    dory2_memory_bytes_quant, is_dory2_gguf, Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2Opts, Dory2Quant,
+    DORY2_DEFAULT_CHUNK,
+};
 use std::path::Path;
 
 const PATTERN: &str = "M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M-";
@@ -227,6 +230,36 @@ fn stop_tokens_come_from_the_token_list_without_eos_key() {
     )
     .unwrap();
     assert_eq!(c.eos_ids, vec![2, 11]);
+}
+
+#[test]
+fn quant_native_spelling_and_name() {
+    let none = |_: &str| None;
+    assert_eq!(Dory2Quant::from_lookup(&none).unwrap(), Dory2Quant::Bf16);
+    let native = |k: &str| (k == "LUNATIC_DORY_QUANT").then(|| "native".to_string());
+    assert_eq!(Dory2Quant::from_lookup(&native).unwrap(), Dory2Quant::Native);
+    assert_eq!(Dory2Quant::Native.name(), "native");
+    let bad = |k: &str| (k == "LUNATIC_DORY_QUANT").then(|| "q4_1".to_string());
+    assert_eq!(Dory2Quant::from_lookup(&bad).unwrap(), Dory2Quant::Q4_1);
+}
+
+#[test]
+fn quant_native_memory_matches_bf16() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = load(dir.path(), "ok.gguf", vec![]).unwrap();
+    assert_eq!(
+        dory2_memory_bytes_quant(&c, 4096, 4, Dory2Quant::Native),
+        dory2_memory_bytes_quant(&c, 4096, 4, Dory2Quant::Bf16)
+    );
+}
+
+#[test]
+fn opts_and_default_chunk_live_in_dory2() {
+    let o = Dory2Opts::from_lookup(2048, 4, &|_| None).unwrap();
+    assert_eq!((o.ctx, o.loops, o.max_loops, o.kv_mode), (2048, 2, 4, Dory2KvMode::PerLoop));
+    assert_eq!(o.chunk, DORY2_DEFAULT_CHUNK.min(2048));
+    assert_eq!(Dory2Opts::from_lookup(100, 4, &|_| None).unwrap().chunk, 100);
+    assert!(Dory2Opts::from_lookup(0, 4, &|_| None).is_err());
 }
 
 #[test]
