@@ -36,6 +36,28 @@ use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 const MSL: &str = include_str!("dory2.metal");
 
+/// Compile one private kernel for `header` (the engine's `#define` lines) over `bufs`: from the MSL source on
+/// Metal, from the prebuilt SPIR-V variant of `crates/vk/shaders/dory2.comp` on Vulkan (`local` is the MSL
+/// workgroup size; the Vulkan blob carries its own).
+#[cfg(target_os = "macos")]
+fn dory2_pipe(gpu: &Gpu, header: &str, bufs: &[&Buf], push_size: u32, local: u32) -> Result<Pipe> {
+    gpu.native_pipe(&format!("{header}{MSL}"), bufs, push_size, local)
+}
+#[cfg(not(target_os = "macos"))]
+fn dory2_pipe(gpu: &Gpu, header: &str, bufs: &[&Buf], push_size: u32, _local: u32) -> Result<Pipe> {
+    kernels::dory2::pipe(gpu, header, bufs, push_size)
+}
+
+/// The M5 NAX W8A8 kernels (OP 16 / 17) only exist as MSL; the engine never asks for them off Metal.
+#[cfg(target_os = "macos")]
+fn dory2_native_pipe(gpu: &Gpu, src: &str, bufs: &[&Buf], push_size: u32, local: u32) -> Result<Pipe> {
+    gpu.native_pipe(src, bufs, push_size, local)
+}
+#[cfg(not(target_os = "macos"))]
+fn dory2_native_pipe(_gpu: &Gpu, _src: &str, _bufs: &[&Buf], _push_size: u32, _local: u32) -> Result<Pipe> {
+    bail!("Dory 2 W8A8 prefill is Metal-only")
+}
+
 fn gdp_local(op: GdpOp) -> u32 {
     match op {
         GdpOp::Conv | GdpOp::GateNorm => 256,
@@ -45,8 +67,7 @@ fn gdp_local(op: GdpOp) -> u32 {
 }
 
 fn compile_op(gpu: &Gpu, op: GdpOp, bufs: &[&Buf]) -> Result<Pipe> {
-    let src = format!("#define OP {}\n{MSL}", op as u32);
-    gpu.native_pipe(&src, bufs, std::mem::size_of::<GdpFrame>() as u32, gdp_local(op))
+    dory2_pipe(gpu, &format!("#define OP {}\n", op as u32), bufs, std::mem::size_of::<GdpFrame>() as u32, gdp_local(op))
 }
 
 /// Dimensions and chunk length for one DeltaProduct dispatch. Matches
@@ -272,8 +293,11 @@ const D2_CLAMP: u32 = 4;
 const MM_BM: u32 = 64;
 /// Key splits of the shared decode attention.
 const ATTN_SPLIT_K: u32 = 8;
-/// Query rows per threadgroup of the shared prefill attention on Metal.
+/// Query rows per threadgroup of the shared prefill attention (`BR` of the shader: 32 on Metal, 16 on Vulkan).
+#[cfg(target_os = "macos")]
 const ATTN_PF_ROWS: u32 = 32;
+#[cfg(not(target_os = "macos"))]
+const ATTN_PF_ROWS: u32 = 16;
 
 /// Push constants of OP 5, 10, 11. Matches `struct D2Push` in `dory2.metal`.
 #[repr(C)]
@@ -307,9 +331,8 @@ enum D2Op {
 }
 
 fn d2_pipe(gpu: &Gpu, op: D2Op, bufs: &[&Buf]) -> Result<Pipe> {
-    let src = format!("#define OP {}\n{MSL}", op as u32);
-    gpu.native_pipe(&src, bufs, std::mem::size_of::<D2Push>() as u32, D2_LOCAL)
-        .with_context(|| format!("dory2.metal OP {op:?}"))
+    dory2_pipe(gpu, &format!("#define OP {}\n", op as u32), bufs, std::mem::size_of::<D2Push>() as u32, D2_LOCAL)
+        .with_context(|| format!("dory2 kernel OP {op:?}"))
 }
 
 /// Push constants of OP 12 (GEMV) and OP 13 (prefill GEMM). Matches `struct MmPush` in `dory2.metal`.
@@ -698,19 +721,19 @@ impl Proj {
 
         let (gemv, gemv_gx) = if transposed {
             let (nz_idx, nz_val, nz_cnt) = sparse_nz.expect("transposed Proj requires sparse_nz buffers");
-            let src = format!("{mpp_hdr}#define OP 15\n#define WFMT {wf}u\n{MSL}");
+            let src = format!("{mpp_hdr}#define OP 15\n#define WFMT {wf}u\n");
             let binds = [w_bufs[0], p_bufs[0], nz_idx, nz_val, nz_cnt, tab, outs[0]];
-            let pipe = gpu.native_pipe(&src, &binds, push_sz, 256)?;
+            let pipe = dory2_pipe(gpu, &src, &binds, push_sz, 256)?;
             (pipe, cum.div_ceil(64).max(1))
         } else {
             let (gemv_nr, gemv_local) = if cum <= 512 { (1u32, 128u32) } else { (2u32, 256u32) };
-            let gemv_src = format!("{mpp_hdr}#define OP 12\n#define WFMT {wf}u\n#define GEMV_NR {gemv_nr}u\n{MSL}");
+            let gemv_src = format!("{mpp_hdr}#define OP 12\n#define WFMT {wf}u\n#define GEMV_NR {gemv_nr}u\n");
             let dec_binds = [
                 w_bufs[0], w_bufs[1], w_bufs[2], w_bufs[3], w_bufs[4], w_bufs[5],
                 p_bufs[0], p_bufs[1], p_bufs[2], p_bufs[3], p_bufs[4], p_bufs[5],
                 x_dec, tab, outs[0], outs[1], outs[2],
             ];
-            let pipe = gpu.native_pipe(&gemv_src, &dec_binds, push_sz, gemv_local)?;
+            let pipe = dory2_pipe(gpu, &gemv_src, &dec_binds, push_sz, gemv_local)?;
             let rows_per_wg = (gemv_local / 32) * gemv_nr;
             (pipe, cum.div_ceil(rows_per_wg).max(1))
         };
@@ -718,7 +741,7 @@ impl Proj {
         let use_w8a8 = !disable_mpp && !transposed && wfmt == Wfmt::Q8_0 && w8a8_bufs.is_some() && mm_scope != MmScope::None;
         let q8_act = if let (true, Some((xq8, xsc))) = (use_w8a8, w8a8_bufs) {
             let qsrc = format!("{mpp_hdr}#define OP 16\n{MSL}");
-            Some(gpu.native_pipe(&qsrc, &[x_pf, xq8, xsc], std::mem::size_of::<Q8ActPush>() as u32, 256)?)
+            Some(dory2_native_pipe(gpu, &qsrc, &[x_pf, xq8, xsc], std::mem::size_of::<Q8ActPush>() as u32, 256)?)
         } else {
             None
         };
@@ -731,7 +754,7 @@ impl Proj {
                     xq8, xsc, tab, outs[0], outs[1], outs[2],
                 ];
                 let src = format!("{mpp_hdr}#define OP 17\n#define WFMT 1u\n#define SPEC_BN {bn}u\n{MSL}");
-                gpu.native_pipe(&src, &binds, push_sz, 128)
+                dory2_native_pipe(gpu, &src, &binds, push_sz, 128)
             } else {
                 let pf_binds = [
                     w_bufs[0], w_bufs[1], w_bufs[2], w_bufs[3], w_bufs[4], w_bufs[5],
@@ -739,8 +762,8 @@ impl Proj {
                     x_pf, tab, outs[0], outs[1], outs[2],
                 ];
                 let wt = u32::from(transposed);
-                let src = format!("{mpp_hdr}#define OP 13\n#define WFMT {wf}u\n#define W_TRANS {wt}u\n#define SPEC_BN {bn}u\n{MSL}");
-                gpu.native_pipe(&src, &pf_binds, push_sz, 128)
+                let src = format!("{mpp_hdr}#define OP 13\n#define WFMT {wf}u\n#define W_TRANS {wt}u\n#define SPEC_BN {bn}u\n");
+                dory2_pipe(gpu, &src, &pf_binds, push_sz, 128)
             }
         };
 
@@ -912,6 +935,44 @@ enum Cmd<'a> {
     Copy(&'a Buf, &'a Buf, u64),
 }
 
+/// Commands per GPU submission for multi-token batches on Vulkan. Each submission is a sync point, so
+/// splitting between commands (which never rely on `bar == false` across a split: the remainder
+/// tiles that use it write disjoint token ranges) only costs the submit. One 512-token batch runs
+/// ~3 s as a single job, past the amdgpu `lockup_timeout` default of 2000 ms that resets the GPU.
+#[cfg(not(target_os = "macos"))]
+const BATCH_SUBMIT_ITEMS: usize = 32;
+
+/// One submission for the whole batch. `DORY2_DEBUG_STEP=1` submits the commands one at a time and
+/// logs each, so a GPU fault names the kernel that caused it.
+fn run_batch(gpu: &Gpu, items: &[Item], n: usize) -> Result<f64> {
+    let step = std::env::var("DORY2_DEBUG_STEP").ok().as_deref() == Some("1");
+    // `DORY2_SUBMIT_ITEMS=<n>` overrides the chunk size (`0`: one submission) for A/B timing.
+    let per_submit = if step {
+        1
+    } else if cfg!(target_os = "macos") || n <= MAX_VERIFY {
+        items.len().max(1)
+    } else {
+        match std::env::var("DORY2_SUBMIT_ITEMS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(0) => items.len().max(1),
+            Some(v) => v.max(1),
+            None => BATCH_SUBMIT_ITEMS,
+        }
+    };
+    let mut secs = 0.0;
+    for (i, chunk) in items.chunks(per_submit.max(1)).enumerate() {
+        if step {
+            let what = match &chunk[0] {
+                Item::Dispatch3(_, _, gx, gy, gz, _) => format!("dispatch {gx}x{gy}x{gz}"),
+                Item::Copy(_, _, _, _, n) => format!("copy {n} B"),
+                _ => "other".into(),
+            };
+            eprintln!("dory2 batch item {i}/{}: {what}", items.len());
+        }
+        secs += gpu.run_items(chunk, 1)?;
+    }
+    Ok(secs)
+}
+
 /// What an anchor holds besides its snapshot.
 struct AnchorMeta {
     /// The tokens from position 0 up to the anchor; their KV is in the pool.
@@ -1056,7 +1117,8 @@ impl Dory2Gpu {
     }
 
     pub fn new_with_quant(gpu: &Gpu, g: &Gguf, qsc: &Sidecar, opts: Dory2Opts, quant: Dory2Quant) -> Result<Self> {
-        let disable_mpp = std::env::var("LUNATIC_ENABLE_NAX").ok().as_deref() == Some("0");
+        let disable_mpp = cfg!(not(target_os = "macos"))
+            || std::env::var("LUNATIC_ENABLE_NAX").ok().as_deref() == Some("0");
         let w8a8_override = match std::env::var("LUNATIC_DORY_W8A8").ok().as_deref() {
             Some("0") => Some(false),
             Some("1") => Some(true),
@@ -1099,6 +1161,7 @@ impl Dory2Gpu {
             cfg.n_ctx_train
         );
         kv_index_fits(cfg.attn_caches(opts.max_loops), opts.ctx, cfg.n_head_kv, cfg.head_dim)?;
+        #[cfg(target_os = "macos")]
         ensure!(
             gpu.coopmat.supported,
             "the Dory 2 engine needs simdgroup-matrix support for its prefill multiply (Apple7 or later, LUNATIC_WMMA not 0)"
@@ -1369,8 +1432,9 @@ impl Dory2Gpu {
         let p_attn_pf = pipe_nh_attn(gpu, hd, 2, [&sc.q, &kv_pool, &sc.att16, &sc.segs, &dummy])?;
         let p_attn_d0 = pipe_nh_attn(gpu, hd, 0, [&sc.q, &kv_pool, &sc.part_o, &sc.part_ml, &sc.frame])?;
         let p_attn_d1 = pipe_nh_attn(gpu, hd, 1, [&sc.part_o, &sc.part_ml, &sc.att32, &dummy, &dummy])?;
-        let p_compact_nz = gpu.native_pipe(
-            &format!("#define OP 14\n{MSL}"),
+        let p_compact_nz = dory2_pipe(
+            gpu,
+            "#define OP 14\n",
             &[&sc.hbuf, &sc.nz_idx, &sc.nz_val, &sc.nz_cnt],
             4,
             256,
@@ -1797,7 +1861,7 @@ impl Dory2Gpu {
                 Cmd::Copy(src, dst, len) => Item::Copy(src, 0, dst, 0, *len),
             })
             .collect();
-        gpu.run_items(&items, 1)?;
+        run_batch(gpu, &items, n)?;
         let mut logits = vec![0f32; n * self.cfg.n_vocab];
         gpu.read_buf_at(&self.sc.logits, 0, bytemuck::cast_slice_mut(&mut logits))?;
         Ok(logits)
@@ -2173,7 +2237,7 @@ impl Dory2Gpu {
                 Cmd::Copy(src, dst, len) => Item::Copy(src, 0, dst, 0, *len),
             })
             .collect();
-        gpu.run_items(&items, 1)?;
+        run_batch(gpu, &items, n)?;
         if !want_logits {
             return Ok(None);
         }

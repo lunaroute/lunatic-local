@@ -1916,6 +1916,21 @@ Measured on `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf` (`8.24 GiB`, 29 physical
   - **Apple M5 Neural Accelerator (`Apple10+`) `W8A8` prefill (`OP 16 + OP 17`):** Under `--quant q8_0`, `gpu.has_nax()` automatically enables block-32 `int8_t × int8_t -> int32_t` `matmul2d` prefill (`q8_0+w8a8`; override with `LUNATIC_DORY_W8A8=0|1`).
   - See the [Dory 2.0 4B Apple Silicon recipe](../recipes/dory2-4b/dory2-4b-apple-silicon.md) (which also records the earlier M4 Max 64 GB head-to-head against NVIDIA's `llama.cpp` fork).
 
+### Dory 2.0 4B (`dory2`, BF16) on AMD Radeon 890M (RDNA 3.5 Vulkan)
+
+The GLSL port of the Dory engine kernels (`crates/vk/shaders/dory2.comp`; scalar f32-accumulating prefill GEMM instead of Metal 4 `MPP`, 32-lane subgroups) on a Ryzen AI 9 HX 370 (60 GiB, Vulkan 1.3, `--ctx 4096`), temperature 0, HTTP `/v1/chat/completions`:
+
+| | Radeon 890M (`bf16`) | Apple M4 16 GB (`bf16`, recipe above) |
+| :--- | :--- | :--- |
+| Startup to `GET /v1/models` | `2.1 s` | |
+| Decode, 2 loops (server default) | `8.6 tok/s` | `13.7 tok/s` |
+| Decode, 1 loop | `13.7 tok/s` | `19.5 tok/s` |
+| Prefill, 2 loops (3,655-token prompt) | `34.4 s` (`106 tok/s`) | `360 tok/s` (900-token fixture prompt) |
+| 900-token fixture prompt, 1 / 4 loops | `5.8 s` / `13.7 s` | `1.7 s` / `4.1 s` |
+| `--quant q8_0` decode, 2 loops | `10.5–11.3 tok/s` | `22.8 tok/s` |
+
+Correctness is pinned against NVIDIA's llama.cpp fixtures (`576/576` teacher-forced tokens exact at 1–4 loops, worst |logprob| error `0.022`, same order as the CPU reference) and the toy-checkpoint engine tests against the CPU reference (`cargo test -p model --test dory2_gpu`; decode within `3e-3` on RDNA versus `1e-3` on Apple, argmax equal on every step). Multi-token batches are submitted in pieces of 32 GPU commands: a single 512-token prefill job runs ~3 s, past the amdgpu `lockup_timeout` default of 2000 ms, which otherwise shows up as intermittent garbage logits and `ring comp_*.timeout` resets in the kernel log.
+
 ## Development & Testing
 
 ```bash

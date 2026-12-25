@@ -82,6 +82,40 @@ fn main() {
             .expect("glslc");
         assert!(ok.success(), "glslc failed for {shader}_{variant}");
     }
+    // Dory 2.0 engine-private kernels (`crates/model/src/dory2_gpu.rs`, GLSL mirror of `dory2.metal`):
+    // one SPIR-V blob per compile-time `OP` and per weight format / tile variant.
+    println!("cargo:rerun-if-changed={}", vk_shaders.join("dory2.comp").display());
+    let dory_src = std::fs::read_to_string(vk_shaders.join("dory2.comp")).expect("dory2.comp");
+    let tmp = format!("{out}/dory2_combined.comp");
+    std::fs::write(&tmp, &dory_src).expect("write dory2 shader");
+    let mut dory_variants: Vec<(String, Vec<String>)> = Vec::new();
+    for op in [1, 2, 3, 4, 5, 10, 11, 14] {
+        dory_variants.push((format!("op{op}"), vec![format!("-DOP={op}")]));
+    }
+    for wf in [0, 1, 2] {
+        for nr in [1, 2] {
+            dory_variants.push((format!("op12_w{wf}_nr{nr}"), vec![format!("-DOP=12"), format!("-DWFMT={wf}"), format!("-DGEMV_NR={nr}")]));
+        }
+        for t in [0, 1] {
+            for bn in [8, 16, 32, 64] {
+                dory_variants.push((
+                    format!("op13_w{wf}_t{t}_bn{bn}"),
+                    vec![format!("-DOP=13"), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"), format!("-DSPEC_BN={bn}")],
+                ));
+            }
+        }
+        dory_variants.push((format!("op15_w{wf}"), vec![format!("-DOP=15"), format!("-DWFMT={wf}")]));
+    }
+    for (name, flags) in &dory_variants {
+        let ok = Command::new("glslc")
+            .arg(format!("-I{}", vk_shaders.display()))
+            .args(["--target-env=vulkan1.3", "-O"])
+            .args(flags)
+            .args(["-o", &format!("{out}/dory2_{name}.spv"), &tmp])
+            .status()
+            .expect("glslc");
+        assert!(ok.success(), "glslc failed for dory2 {name}");
+    }
 }
 
 #[cfg(target_os = "macos")]

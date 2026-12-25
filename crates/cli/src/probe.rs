@@ -1628,6 +1628,24 @@ mod tests {
     }
 
     #[test]
+    fn dory2_runs_on_rdna_vulkan_with_one_slot() {
+        let mut host = mock_mac(60.4, 52.4);
+        host.os = "Linux".into();
+        host.arch = "x86_64".into();
+        host.matched_target_id = Some("amd-rdna-apu");
+        host.gpus[0].name = "AMD Radeon 890M Graphics (RADV STRIX1)".into();
+        host.gpus[0].vendor = GpuVendor::Amd;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        let d = evaluate_fit(&host, &ProbeOptions { ctx: 8192, ..Default::default() })
+            .into_iter()
+            .find(|e| e.model.id == "dory2-4b")
+            .expect("Dory 2.0 4B on RDNA 3.5");
+        assert!(d.status.runnable(), "{:?}", d.status);
+        let two = evaluate_fit(&host, &ProbeOptions { ctx: 8192, slots: 2, ..Default::default() });
+        assert!(two.iter().all(|e| e.model.id != "dory2-4b"), "Dory 2 is single-slot");
+    }
+
+    #[test]
     fn amd_strix_uma_streaming_estimate() {
         let mut host = mock_mac(60.4, 52.4);
         host.os = "Linux".into();

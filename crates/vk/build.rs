@@ -15,6 +15,8 @@ fn main() {
             || stem_s == "deltarule"
             || stem_s == "attn"
             || stem_s.starts_with("tts_")
+            // Compiled per `#define OP` by `crates/kernels/build.rs`.
+            || stem_s == "dory2"
         {
             continue;
         }

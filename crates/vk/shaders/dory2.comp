@@ -1,0 +1,925 @@
+// Engine-private Vulkan kernels for NVIDIA Dory 2.0 (`dory2_gpu.rs`): the GLSL mirror of
+// `crates/model/src/dory2.metal`, selected at compile time via `#define OP <id>`.
+//
+// DeltaProduct layer, from the fused 6-way projection `gproj` (`v|k|q|z|a|b`)
+// to the input of the output projection:
+//   OP 1 conv         causal depthwise conv1d + SiLU, updates tail
+//   OP 2 prep         subgroup L2-norm on key/query heads; exp(g), beta
+//   OP 3 recur        register-resident 2-lane-per-col state recurrence over chunk
+//   OP 4 gate_norm    subgroup o * silu(z) grouped RMSNorm * ssm_norm
+//
+// Norms and loop seam (`D2Push`):
+//   OP 5  rmsnorm     subgroup RMSNorm + optional conditioning, writes f32 and/or half
+//   OP 10 seam_entry  loop entry norm, conditioning and input mixing
+//   OP 11 seam_exit   state update and exit gate
+//
+// Fused multi-matrix kernels (`MmPush`, `WFMT` 0=BF16, 1=Q8_0, 2=Q4_1):
+//   OP 12 gemv        M=1 K-tiled sh_x GEMV with fused epilogues
+//   OP 13 gemm        M>1 f32-accumulating shared-memory tiled GEMM (BM 64, BN = SPEC_BN)
+//   OP 14 compact_nz  deterministic subgroup-prefix compaction of non-zero ReLU² activations
+//   OP 15 sparse_down Column-sparse M=1 ffn_down GEMV + gated residual over active ReLU² neurons
+//
+// OP 16/17 (`quant_q8`, `gemm_w8a8`, M5 NAX W8A8) have no Vulkan counterpart: the engine
+// disables them off Metal.
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+const float D2_F16_MAX = 65504.0;
+
+float d2_sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float d2_silu(float x) { return x / (1.0 + exp(-x)); }
+// As ggml's CPU softplus.
+float d2_softplus(float x) { return x > 20.0 ? x : log(1.0 + exp(x)); }
+float d2_clamp_h(float x) { return clamp(x, -D2_F16_MAX, D2_F16_MAX); }
+
+// Signed byte `sh / 8` of word `w`.
+int d2_i8(uint w, uint sh) { return ((int((w >> sh) & 0xFFu)) << 24) >> 24; }
+
+#ifndef OP
+#error "dory2.comp: define OP"
+#endif
+
+// ---------------------------------------------------------------------------
+// DeltaProduct frame (Rust `GdpFrame`)
+// ---------------------------------------------------------------------------
+#if OP == 1 || OP == 2 || OP == 3 || OP == 4
+layout(push_constant) uniform GdpFrame {
+    uint num_tokens;
+    uint conv_dim;
+    uint conv_kernel;
+    uint householder;
+    uint key_heads;
+    uint key_dim;
+    uint val_heads;
+    uint val_dim;
+    float rms_eps;
+    float l2_eps;
+    uint proj_stride;
+    uint write_f16;
+} f;
+#endif
+
+#if OP == 1
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer B0 { float v[]; } gproj;
+layout(binding = 1) readonly buffer B1 { float v[]; } conv_w;
+layout(binding = 2) buffer B2 { float v[]; } tail;
+layout(binding = 3) buffer B3 { float v[]; } outb;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= f.conv_dim || f.num_tokens == 0u) { return; }
+    uint cd = f.conv_dim;
+    uint ps = f.proj_stride;
+    if (f.conv_kernel == 4u) {
+        float w0 = conv_w.v[c * 4u + 0u], w1 = conv_w.v[c * 4u + 1u];
+        float w2 = conv_w.v[c * 4u + 2u], w3 = conv_w.v[c * 4u + 3u];
+        float h0 = tail.v[0u * cd + c];
+        float h1 = tail.v[1u * cd + c];
+        float h2 = tail.v[2u * cd + c];
+        for (uint t = 0u; t < f.num_tokens; ++t) {
+            float x = gproj.v[t * ps + c];
+            float acc = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
+            outb.v[t * cd + c] = d2_silu(acc);
+            h0 = h1; h1 = h2; h2 = x;
+        }
+        tail.v[0u * cd + c] = h0;
+        tail.v[1u * cd + c] = h1;
+        tail.v[2u * cd + c] = h2;
+    } else {
+        uint hist = f.conv_kernel - 1u;
+        for (uint t = 0u; t < f.num_tokens; ++t) {
+            float acc = 0.0;
+            for (uint i = 0u; i < f.conv_kernel; ++i) {
+                uint p = t + i;
+                float s = p < hist ? tail.v[p * cd + c] : gproj.v[(p - hist) * ps + c];
+                acc += conv_w.v[c * f.conv_kernel + i] * s;
+            }
+            outb.v[t * cd + c] = d2_silu(acc);
+        }
+        for (uint j = 0u; j < hist; ++j) {
+            uint p = f.num_tokens + j;
+            tail.v[j * cd + c] = p < hist ? tail.v[p * cd + c] : gproj.v[(p - hist) * ps + c];
+        }
+    }
+}
+
+#elif OP == 2
+layout(local_size_x = 128) in;
+layout(binding = 0) buffer B0 { float v[]; } conv;
+layout(binding = 1) readonly buffer B1 { float v[]; } gproj;
+layout(binding = 2) readonly buffer B2 { float v[]; } ssm_a;
+layout(binding = 3) readonly buffer B3 { float v[]; } dt_bias;
+layout(binding = 4) buffer B4 { float v[]; } decay;
+layout(binding = 5) buffer B5 { float v[]; } beta;
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    if (t >= f.num_tokens) { return; }
+    uint tid = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint m = f.householder, hv = f.val_heads;
+    uint vd = hv * f.val_dim;
+    uint heads_per_tok = (m + 1u) * f.key_heads;
+    uint head_wgs = (heads_per_tok + 3u) >> 2u;
+    if (gl_WorkGroupID.x < head_wgs) {
+        uint head = gl_WorkGroupID.x * 4u + sg;
+        if (head >= heads_per_tok) { return; }
+        uint x0 = t * f.conv_dim + m * vd + head * f.key_dim;
+        float ss = 0.0;
+        for (uint i = lane; i < f.key_dim; i += 32u) {
+            float v = conv.v[x0 + i];
+            ss += v * v;
+        }
+        float r = inversesqrt(subgroupAdd(ss) + f.l2_eps);
+        for (uint i = lane; i < f.key_dim; i += 32u) { conv.v[x0 + i] *= r; }
+    } else {
+        uint ab0 = t * f.proj_stride + f.conv_dim + vd;
+        uint dec_t = t * hv;
+        uint bet_t = t * m * hv;
+        for (uint h = tid; h < hv; h += 128u) {
+            decay.v[dec_t + h] = exp(ssm_a.v[h] * d2_softplus(gproj.v[ab0 + h] + dt_bias.v[h]));
+        }
+        uint nb = m * hv;
+        for (uint j = tid; j < nb; j += 128u) {
+            beta.v[bet_t + j] = d2_sigmoid(gproj.v[ab0 + hv + j]);
+        }
+    }
+}
+
+#elif OP == 3
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer B0 { float v[]; } conv;
+layout(binding = 1) readonly buffer B1 { float v[]; } decay;
+layout(binding = 2) readonly buffer B2 { float v[]; } beta;
+layout(binding = 3) buffer B3 { float v[]; } state;
+layout(binding = 4) buffer B4 { float v[]; } ob;
+
+shared vec4 sm_kq[64];
+shared float sm_v[96];
+shared float sm_gb[4];
+
+void main() {
+    uint hv = f.val_heads, dv = f.val_dim, dk = f.key_dim, m = f.householder;
+    uint kd = f.key_heads * dk;
+    uint vd = hv * dv;
+    float scale = inversesqrt(float(dk));
+    uint tid = gl_LocalInvocationIndex;
+
+    if (dk == 64u && m == 3u && (dv & 31u) == 0u) {
+        uint pair = tid >> 1u;
+        uint sub2 = tid & 1u;
+        uint col_base = gl_WorkGroupID.x * 32u;
+        if (col_base >= vd) { return; }
+        uint row_id = col_base + pair;
+        uint h = row_id / dv;
+        uint kh = h / (hv / f.key_heads);
+        // This thread holds float4 lanes `sub2 + 2i` (i = 0..7) of the state row: float offset 4*sub2 + 8*i.
+        uint s0 = row_id * 64u + sub2 * 4u;
+        #define S4(i) vec4(state.v[s0 + (i) * 8u], state.v[s0 + (i) * 8u + 1u], state.v[s0 + (i) * 8u + 2u], state.v[s0 + (i) * 8u + 3u])
+        vec4 s0r = S4(0), s1r = S4(1), s2r = S4(2), s3r = S4(3);
+        vec4 s4r = S4(4), s5r = S4(5), s6r = S4(6), s7r = S4(7);
+        #undef S4
+
+        for (uint t = 0u; t < f.num_tokens; ++t) {
+            uint x = t * f.conv_dim;
+            uint which = tid >> 4u;
+            uint idx4 = tid & 15u;
+            {
+                uint o = x + 3u * vd + which * kd + kh * 64u + idx4 * 4u;
+                sm_kq[tid] = vec4(conv.v[o], conv.v[o + 1u], conv.v[o + 2u], conv.v[o + 3u]);
+            }
+            sm_v[tid] = conv.v[x + (tid >> 5u) * vd + col_base + (tid & 31u)];
+            if (tid < 32u) {
+                sm_v[64u + tid] = conv.v[x + 2u * vd + col_base + tid];
+            } else if (tid == 32u) {
+                sm_gb[0] = decay.v[t * hv + h];
+                uint bb = t * 3u * hv + h;
+                sm_gb[1] = beta.v[bb];
+                sm_gb[2] = beta.v[bb + hv];
+                sm_gb[3] = beta.v[bb + 2u * hv];
+            }
+            barrier();
+
+            float g = sm_gb[0];
+            s0r *= g; s1r *= g; s2r *= g; s3r *= g;
+            s4r *= g; s5r *= g; s6r *= g; s7r *= g;
+
+            for (uint j = 0u; j < 3u; ++j) {
+                uint jb = j * 16u + sub2;
+                vec4 k0 = sm_kq[jb + 0u], k1 = sm_kq[jb + 2u], k2 = sm_kq[jb + 4u], k3 = sm_kq[jb + 6u];
+                vec4 k4 = sm_kq[jb + 8u], k5 = sm_kq[jb + 10u], k6 = sm_kq[jb + 12u], k7 = sm_kq[jb + 14u];
+                float u = (dot(s0r, k0) + dot(s1r, k1) + dot(s2r, k2) + dot(s3r, k3))
+                        + (dot(s4r, k4) + dot(s5r, k5) + dot(s6r, k6) + dot(s7r, k7));
+                u += subgroupShuffleXor(u, 1u);
+                float delta = (sm_v[j * 32u + pair] - u) * sm_gb[1u + j];
+                s0r = fma(k0, vec4(delta), s0r); s1r = fma(k1, vec4(delta), s1r); s2r = fma(k2, vec4(delta), s2r); s3r = fma(k3, vec4(delta), s3r);
+                s4r = fma(k4, vec4(delta), s4r); s5r = fma(k5, vec4(delta), s5r); s6r = fma(k6, vec4(delta), s6r); s7r = fma(k7, vec4(delta), s7r);
+            }
+
+            uint qb = 48u + sub2;
+            vec4 q0 = sm_kq[qb + 0u], q1 = sm_kq[qb + 2u], q2 = sm_kq[qb + 4u], q3 = sm_kq[qb + 6u];
+            vec4 q4 = sm_kq[qb + 8u], q5 = sm_kq[qb + 10u], q6 = sm_kq[qb + 12u], q7 = sm_kq[qb + 14u];
+            float acc = (dot(s0r, q0) + dot(s1r, q1) + dot(s2r, q2) + dot(s3r, q3))
+                      + (dot(s4r, q4) + dot(s5r, q5) + dot(s6r, q6) + dot(s7r, q7));
+            acc += subgroupShuffleXor(acc, 1u);
+            if (sub2 == 0u) { ob.v[t * vd + row_id] = acc * scale; }
+            if (t + 1u < f.num_tokens) { barrier(); }
+        }
+
+        #define W4(i, sv) do { state.v[s0 + (i) * 8u] = sv.x; state.v[s0 + (i) * 8u + 1u] = sv.y; state.v[s0 + (i) * 8u + 2u] = sv.z; state.v[s0 + (i) * 8u + 3u] = sv.w; } while (false)
+        W4(0, s0r); W4(1, s1r); W4(2, s2r); W4(3, s3r);
+        W4(4, s4r); W4(5, s5r); W4(6, s6r); W4(7, s7r);
+        #undef W4
+        return;
+    }
+
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= vd) { return; }
+    uint h = gid / dv;
+    uint c = gid % dv;
+    uint kh = h / (hv / f.key_heads);
+    uint sg_base = gid * dk;
+    if (dk <= 64u) {
+        float s_loc[64];
+        for (uint i = 0u; i < dk; ++i) { s_loc[i] = state.v[sg_base + i]; }
+        for (uint t = 0u; t < f.num_tokens; ++t) {
+            uint x = t * f.conv_dim;
+            float g = decay.v[t * hv + h];
+            for (uint i = 0u; i < dk; ++i) { s_loc[i] *= g; }
+            for (uint j = 0u; j < m; ++j) {
+                uint kj = x + m * vd + j * kd + kh * dk;
+                float u = 0.0;
+                for (uint i = 0u; i < dk; ++i) { u += s_loc[i] * conv.v[kj + i]; }
+                float vj = conv.v[x + j * vd + h * dv + c];
+                float delta = (vj - u) * beta.v[t * m * hv + j * hv + h];
+                for (uint i = 0u; i < dk; ++i) { s_loc[i] += conv.v[kj + i] * delta; }
+            }
+            uint qh = x + m * vd + m * kd + kh * dk;
+            float acc = 0.0;
+            for (uint i = 0u; i < dk; ++i) { acc += s_loc[i] * conv.v[qh + i]; }
+            ob.v[t * vd + h * dv + c] = acc * scale;
+        }
+        for (uint i = 0u; i < dk; ++i) { state.v[sg_base + i] = s_loc[i]; }
+    } else {
+        for (uint t = 0u; t < f.num_tokens; ++t) {
+            uint x = t * f.conv_dim;
+            float g = decay.v[t * hv + h];
+            for (uint i = 0u; i < dk; ++i) { state.v[sg_base + i] *= g; }
+            for (uint j = 0u; j < m; ++j) {
+                uint kj = x + m * vd + j * kd + kh * dk;
+                float u = 0.0;
+                for (uint i = 0u; i < dk; ++i) { u += state.v[sg_base + i] * conv.v[kj + i]; }
+                float vj = conv.v[x + j * vd + h * dv + c];
+                float delta = (vj - u) * beta.v[t * m * hv + j * hv + h];
+                for (uint i = 0u; i < dk; ++i) { state.v[sg_base + i] += conv.v[kj + i] * delta; }
+            }
+            uint qh = x + m * vd + m * kd + kh * dk;
+            float acc = 0.0;
+            for (uint i = 0u; i < dk; ++i) { acc += state.v[sg_base + i] * conv.v[qh + i]; }
+            ob.v[t * vd + h * dv + c] = acc * scale;
+        }
+    }
+}
+
+#elif OP == 4
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer B0 { float v[]; } ob;
+layout(binding = 1) readonly buffer B1 { float v[]; } gproj;
+layout(binding = 2) readonly buffer B2 { float v[]; } norm_w;
+layout(binding = 3) buffer O32 { float v[]; } out32;
+layout(binding = 3) buffer O16 { float16_t v[]; } out16;
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint grp = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (t >= f.num_tokens || grp >= f.key_heads) { return; }
+    uint lane = gl_SubgroupInvocationID;
+    uint vd = f.val_heads * f.val_dim;
+    uint gsz = vd / f.key_heads;
+    uint g_off = grp * gsz;
+    uint o_row = t * vd + g_off;
+    uint z_row = t * f.proj_stride + f.conv_dim + g_off;
+    uint out_base = t * vd + g_off;
+
+    if (gsz <= 512u) {
+        float y_reg[16];
+        float ss = 0.0;
+        for (uint k = 0u, i = lane; i < gsz; i += 32u, ++k) {
+            float y = ob.v[o_row + i] * d2_silu(gproj.v[z_row + i]);
+            y_reg[k] = y;
+            ss += y * y;
+        }
+        float r = inversesqrt(subgroupAdd(ss) / float(gsz) + f.rms_eps);
+        if (f.write_f16 != 0u) {
+            for (uint k = 0u, i = lane; i < gsz; i += 32u, ++k) {
+                out16.v[out_base + i] = float16_t(d2_clamp_h(y_reg[k] * r * norm_w.v[g_off + i]));
+            }
+        } else {
+            for (uint k = 0u, i = lane; i < gsz; i += 32u, ++k) {
+                out32.v[out_base + i] = y_reg[k] * r * norm_w.v[g_off + i];
+            }
+        }
+    } else {
+        float ss = 0.0;
+        for (uint i = lane; i < gsz; i += 32u) {
+            float y = ob.v[o_row + i] * d2_silu(gproj.v[z_row + i]);
+            ss += y * y;
+        }
+        float r = inversesqrt(subgroupAdd(ss) / float(gsz) + f.rms_eps);
+        for (uint i = lane; i < gsz; i += 32u) {
+            float y = ob.v[o_row + i] * d2_silu(gproj.v[z_row + i]);
+            float v = y * r * norm_w.v[g_off + i];
+            if (f.write_f16 != 0u) { out16.v[out_base + i] = float16_t(d2_clamp_h(v)); }
+            else { out32.v[out_base + i] = v; }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Norms and loop seam (Rust `D2Push`)
+// ---------------------------------------------------------------------------
+#elif OP == 5 || OP == 10 || OP == 11
+layout(push_constant) uniform D2Push {
+    uint n;
+    uint d;
+    uint row0;
+    uint flags;
+    uint off0;
+    uint off1;
+    uint off2;
+    uint off3;
+    float eps;
+    float prior;
+    uint pad0;
+    uint pad1;
+} p;
+
+const uint D2_COND = 1u;
+const uint D2_MIX = 2u;
+const uint D2_CLAMP = 4u;
+
+shared float d2_sm[32];
+float d2_sub_rscale(float ss, uint d, float eps, uint sg, uint lane, uint nsg) {
+    ss = subgroupAdd(ss);
+    if (lane == 0u) { d2_sm[sg] = ss; }
+    barrier();
+    float total = 0.0;
+    if (sg == 0u) {
+        total = lane < nsg ? d2_sm[lane] : 0.0;
+        total = subgroupAdd(total);
+        if (lane == 0u) { d2_sm[0] = inversesqrt(total / float(d) + eps); }
+    }
+    barrier();
+    return d2_sm[0];
+}
+
+#if OP == 5
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer B0 { float v[]; } x;
+layout(binding = 1) readonly buffer B1 { float v[]; } w;
+layout(binding = 2) readonly buffer B2 { float v[]; } tab;
+layout(binding = 3) buffer B3 { float v[]; } y32;
+layout(binding = 4) buffer B4h { float16_t v[]; } y16;
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= p.n) { return; }
+    uint lid = gl_LocalInvocationIndex;
+    uint tpg = 256u;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint xr = (p.row0 + t) * p.d;
+    float ss = 0.0;
+    for (uint i = lid; i < p.d; i += tpg) {
+        float v = x.v[xr + i];
+        ss += v * v;
+    }
+    float r = d2_sub_rscale(ss, p.d, p.eps, sg, lane, tpg >> 5u);
+    bool cond = (p.flags & D2_COND) != 0u;
+    bool pf = (p.flags & D2_CLAMP) != 0u;
+    uint ob = t * p.d;
+    if (pf) {
+        for (uint i = lid; i < p.d; i += tpg) {
+            float v = x.v[xr + i] * r * w.v[i];
+            if (cond) {
+                v = v * (1.0 + tab.v[p.off0 + i]) + tab.v[p.off1 + i];
+                y32.v[ob + i] = v;
+            }
+            y16.v[ob + i] = float16_t(d2_clamp_h(v));
+        }
+    } else {
+        for (uint i = lid; i < p.d; i += tpg) {
+            float v = x.v[xr + i] * r * w.v[i];
+            if (cond) { v = v * (1.0 + tab.v[p.off0 + i]) + tab.v[p.off1 + i]; }
+            y32.v[ob + i] = v;
+        }
+    }
+}
+
+#elif OP == 10
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer B0 { float v[]; } s;
+layout(binding = 1) readonly buffer B1 { float v[]; } h_in;
+layout(binding = 2) readonly buffer B2 { float v[]; } w;
+layout(binding = 3) readonly buffer B3 { float v[]; } tab;
+layout(binding = 4) buffer B4 { float v[]; } cur;
+layout(binding = 5) buffer B5 { float vf[]; } xl32;
+layout(binding = 5) buffer B5h { float16_t vh[]; } xl16;
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= p.n) { return; }
+    uint lid = gl_LocalInvocationIndex;
+    uint tpg = 256u;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint base = t * p.d;
+    bool cond = (p.flags & D2_COND) != 0u;
+    bool mix = (p.flags & D2_MIX) != 0u;
+    bool pf = (p.flags & D2_CLAMP) != 0u;
+    float r = 0.0;
+    if (cond) {
+        float ss = 0.0;
+        for (uint i = lid; i < p.d; i += tpg) {
+            float xv = s.v[base + i] + h_in.v[base + i];
+            ss += xv * xv;
+        }
+        r = d2_sub_rscale(ss, p.d, p.eps, sg, lane, tpg >> 5u);
+    }
+    for (uint i = lid; i < p.d; i += tpg) {
+        float hi = h_in.v[base + i];
+        float xv = s.v[base + i] + hi;
+        if (cond) {
+            float v = xv * r * w.v[i] * (1.0 + tab.v[p.off0 + i]) + tab.v[p.off1 + i];
+            if (mix) { v += hi * tab.v[p.off2 + i]; }
+            cur.v[base + i] = v;
+        } else {
+            cur.v[base + i] = xv;
+        }
+        if (pf) { xl16.vh[base + i] = float16_t(d2_clamp_h(xv)); }
+        else { xl32.vf[base + i] = xv; }
+    }
+}
+
+#elif OP == 11
+layout(local_size_x = 256) in;
+layout(binding = 0) buffer B0 { float v[]; } s;
+layout(binding = 1) readonly buffer B1 { float v[]; } cur;
+layout(binding = 2) readonly buffer B2 { float v[]; } su;
+layout(binding = 3) readonly buffer B3 { float v[]; } bias;
+layout(binding = 4) readonly buffer B4 { float v[]; } alpha;
+layout(binding = 5) readonly buffer B5 { float v[]; } tab;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.n * p.d) { return; }
+    uint i = gid % p.d;
+    float sv = s.v[gid];
+    float beta = d2_sigmoid(su.v[gid] + bias.v[i]) * alpha.v[i];
+    float s_new = sv + beta * (cur.v[gid] - sv);
+    float gate = tab.v[p.off0 + i] + p.prior;
+    s.v[gid] = sv + gate * (s_new - sv);
+}
+#endif
+
+#elif OP == 14
+// Deterministic subgroup-prefix compaction of non-zero activations (256 threads = 8 subgroups).
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer B0 { float v[]; } hbuf;
+layout(binding = 1) buffer B1 { uint v[]; } nz_idx;
+layout(binding = 2) buffer B2 { float v[]; } nz_val;
+layout(binding = 3) buffer B3 { uint v[]; } nz_cnt;
+layout(push_constant) uniform Pc { uint n_ff; } pc;
+shared uint warp_totals[8];
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint out_pos = 0u;
+    for (uint base = 0u; base < pc.n_ff; base += 256u) {
+        uint j = base + tid;
+        float v = j < pc.n_ff ? hbuf.v[j] : 0.0;
+        uint act = v != 0.0 ? 1u : 0u;
+        uint prefix = subgroupExclusiveAdd(act);
+        uint wsum = subgroupAdd(act);
+        if (lane == 0u) { warp_totals[sg] = wsum; }
+        barrier();
+        uint wbase = 0u;
+        for (uint w = 0u; w < sg; ++w) { wbase += warp_totals[w]; }
+        uint bsum = wbase;
+        for (uint w = sg; w < 8u; ++w) { bsum += warp_totals[w]; }
+        if (act != 0u) {
+            uint dst = out_pos + wbase + prefix;
+            nz_idx.v[dst] = j;
+            nz_val.v[dst] = v;
+        }
+        out_pos += bsum;
+        barrier();
+    }
+    if (tid == 0u) { nz_cnt.v[0] = out_pos; }
+}
+
+// ---------------------------------------------------------------------------
+// Fused multi-matrix kernels (Rust `MmPush`)
+// ---------------------------------------------------------------------------
+#elif OP == 12 || OP == 13 || OP == 15
+#ifndef WFMT
+#define WFMT 0u
+#endif
+
+layout(push_constant) uniform MmPush {
+    uint n;
+    uint k;
+    uint total_rows;
+    uint mode;
+    uint tab_off;
+    uint flags;
+    uint r0;
+    uint r1;
+    uint r2;
+    uint r3;
+    uint r4;
+    uint tok0;
+} pc;
+
+const uint MM_PLAIN_F32 = 0u;
+const uint MM_SCALE_OUT = 2u;
+const uint MM_ADD_TO_Y = 3u;
+const uint MM_RELU2_OUT = 4u;
+const uint MM_RESID_ADD = 5u;
+const uint MM_SPLIT3_F32 = 6u;
+const uint MM_FLAG_GATED = 1u;
+const uint MM_FLAG_W_TRANSPOSED = 2u;
+
+// The matrix (0..=5) holding output row `row`, and the row's index inside it.
+uint d2_pick_mat(uint row) {
+    if (row < pc.r0) { return 0u; }
+    if (row < pc.r1) { return 1u; }
+    if (row < pc.r2) { return 2u; }
+    if (row < pc.r3) { return 3u; }
+    if (row < pc.r4) { return 4u; }
+    return 5u;
+}
+uint d2_local_row(uint row) {
+    if (row < pc.r0) { return row; }
+    if (row < pc.r1) { return row - pc.r0; }
+    if (row < pc.r2) { return row - pc.r1; }
+    if (row < pc.r3) { return row - pc.r2; }
+    if (row < pc.r4) { return row - pc.r3; }
+    return row - pc.r4;
+}
+
+// `ushort` weight-parameter arrays are bound as `uint` words: element `i` lives in half `i & 1`.
+#define D2_PARAM_H(PARAMS, i) unpackHalf2x16(((i) & 1u) != 0u ? ((PARAMS).v[(i) >> 1u] >> 16) : ((PARAMS).v[(i) >> 1u] & 0xFFFFu)).x
+
+// Eight weights of row `row` starting at column `c8 * 8` from the sidecar codes + params buffers
+// `CODES` / `PARAMS` (WFMT 0=BF16, 1=Q8_0, 2=Q4_1). GLSL cannot pass unsized arrays, so this is a macro.
+#define D2_UNPACK8(CODES, PARAMS, row, c8, row_len, w0, w1) { \
+    uint row_ = (row), c8_ = (c8), len_ = (row_len); \
+    vec4 w0_, w1_; \
+    if (WFMT == 0u) { \
+        uint o_ = (row_ * (len_ >> 3u) + c8_) * 4u; \
+        uvec4 u_ = uvec4((CODES).v[o_], (CODES).v[o_ + 1u], (CODES).v[o_ + 2u], (CODES).v[o_ + 3u]); \
+        w0_ = vec4(uintBitsToFloat(u_.x << 16u), uintBitsToFloat(u_.x & 0xFFFF0000u), uintBitsToFloat(u_.y << 16u), uintBitsToFloat(u_.y & 0xFFFF0000u)); \
+        w1_ = vec4(uintBitsToFloat(u_.z << 16u), uintBitsToFloat(u_.z & 0xFFFF0000u), uintBitsToFloat(u_.w << 16u), uintBitsToFloat(u_.w & 0xFFFF0000u)); \
+    } else if (WFMT == 1u) { \
+        uint blk_ = row_ * (len_ >> 5u) + (c8_ >> 2u); \
+        float d_ = D2_PARAM_H(PARAMS, blk_); \
+        uint o_ = (blk_ * 4u + (c8_ & 3u)) * 2u; \
+        w0_ = vec4(ivec4(d2_i8((CODES).v[o_], 0u), d2_i8((CODES).v[o_], 8u), d2_i8((CODES).v[o_], 16u), d2_i8((CODES).v[o_], 24u))) * d_; \
+        w1_ = vec4(ivec4(d2_i8((CODES).v[o_ + 1u], 0u), d2_i8((CODES).v[o_ + 1u], 8u), d2_i8((CODES).v[o_ + 1u], 16u), d2_i8((CODES).v[o_ + 1u], 24u))) * d_; \
+    } else { \
+        uint blk_ = row_ * (len_ >> 5u) + (c8_ >> 2u); \
+        uint sub_ = c8_ & 3u; \
+        vec2 dm_ = unpackHalf2x16((PARAMS).v[blk_]); /* Q4_1 params: one half2 (d, m) per block */ \
+        uint sh_ = (sub_ >> 1u) * 4u; \
+        uint o_ = (blk_ * 2u + (sub_ & 1u)) * 2u; \
+        uvec2 qw_ = (uvec2((CODES).v[o_], (CODES).v[o_ + 1u]) >> sh_) & uvec2(0x0F0F0F0Fu); \
+        vec4 a_ = vec4(uvec4(qw_.x & 0xFFu, (qw_.x >> 8u) & 0xFFu, (qw_.x >> 16u) & 0xFFu, qw_.x >> 24u)); \
+        vec4 b_ = vec4(uvec4(qw_.y & 0xFFu, (qw_.y >> 8u) & 0xFFu, (qw_.y >> 16u) & 0xFFu, qw_.y >> 24u)); \
+        w0_ = fma(a_, vec4(dm_.x), vec4(dm_.y)); \
+        w1_ = fma(b_, vec4(dm_.x), vec4(dm_.y)); \
+    } \
+    w0 = w0_; \
+    w1 = w1_; \
+}
+
+// Epilogue over the aliased f32 / f16 output bindings (globals `tab`, `o0f`.. `o2f` of OP 12 / 13).
+#define D2_EPILOGUE(tok, row, val, is_pf) do { \
+    uint idx_ = (tok) * pc.total_rows + (row); \
+    float val_ = (val); \
+    if (pc.mode == MM_PLAIN_F32) { \
+        o0f.v[idx_] = val_; \
+    } else if (pc.mode == MM_SCALE_OUT) { \
+        float v_ = val_ * tab.v[pc.tab_off + (row)]; \
+        if (is_pf) { o0h.v[idx_] = float16_t(d2_clamp_h(v_)); } else { o0f.v[idx_] = v_; } \
+    } else if (pc.mode == MM_ADD_TO_Y) { \
+        float sum_ = o0f.v[idx_] + val_; \
+        if (is_pf) { o1h.v[idx_] = float16_t(d2_clamp_h(sum_)); } else { o0f.v[idx_] = sum_; } \
+    } else if (pc.mode == MM_RELU2_OUT) { \
+        float r_ = max(val_, 0.0); \
+        float v_ = r_ * r_; \
+        if (is_pf) { o0h.v[idx_] = float16_t(d2_clamp_h(v_)); } else { o0f.v[idx_] = v_; } \
+    } else if (pc.mode == MM_RESID_ADD) { \
+        float g_ = (pc.flags & MM_FLAG_GATED) != 0u ? (1.0 + tab.v[pc.tab_off + (row)]) : 1.0; \
+        o0f.v[idx_] += val_ * g_; \
+    } else if (pc.mode == MM_SPLIT3_F32) { \
+        if ((row) < pc.r0) { \
+            o0f.v[(tok) * pc.r0 + (row)] = val_; \
+        } else if ((row) < pc.r1) { \
+            uint d1_ = pc.r1 - pc.r0; \
+            o1f.v[(tok) * d1_ + ((row) - pc.r0)] = val_; \
+        } else { \
+            uint d2_ = pc.total_rows - pc.r1; \
+            o2f.v[(tok) * d2_ + ((row) - pc.r1)] = val_; \
+        } \
+    } \
+} while (false)
+
+#if OP == 12
+#ifndef GEMV_NR
+#define GEMV_NR 2u
+#endif
+#if GEMV_NR == 1
+layout(local_size_x = 128) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+layout(binding = 0) readonly buffer W0 { uint v[]; } w0;
+layout(binding = 1) readonly buffer W1 { uint v[]; } w1;
+layout(binding = 2) readonly buffer W2 { uint v[]; } w2;
+layout(binding = 3) readonly buffer W3 { uint v[]; } w3;
+layout(binding = 4) readonly buffer W4 { uint v[]; } w4;
+layout(binding = 5) readonly buffer W5 { uint v[]; } w5;
+layout(binding = 6) readonly buffer P0 { uint v[]; } p0;
+layout(binding = 7) readonly buffer P1 { uint v[]; } p1;
+layout(binding = 8) readonly buffer P2 { uint v[]; } p2;
+layout(binding = 9) readonly buffer P3 { uint v[]; } p3;
+layout(binding = 10) readonly buffer P4 { uint v[]; } p4;
+layout(binding = 11) readonly buffer P5 { uint v[]; } p5;
+layout(binding = 12) readonly buffer B12 { vec4 v[]; } x4;
+layout(binding = 13) readonly buffer B13 { float v[]; } tab;
+layout(binding = 14) buffer O0f { float v[]; } o0f;
+layout(binding = 14) buffer O0h { float16_t v[]; } o0h;
+layout(binding = 15) buffer O1f { float v[]; } o1f;
+layout(binding = 15) buffer O1h { float16_t v[]; } o1h;
+layout(binding = 16) buffer O2f { float v[]; } o2f;
+shared vec4 sh_x[768];
+#define D2_UNPACK_MAT(m, lrow, c8v, row_len, a, b) do {     if ((m) == 0u) { D2_UNPACK8(w0, p0, lrow, c8v, row_len, a, b); }     else if ((m) == 1u) { D2_UNPACK8(w1, p1, lrow, c8v, row_len, a, b); }     else if ((m) == 2u) { D2_UNPACK8(w2, p2, lrow, c8v, row_len, a, b); }     else if ((m) == 3u) { D2_UNPACK8(w3, p3, lrow, c8v, row_len, a, b); }     else if ((m) == 4u) { D2_UNPACK8(w4, p4, lrow, c8v, row_len, a, b); }     else { D2_UNPACK8(w5, p5, lrow, c8v, row_len, a, b); } } while (false)
+
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint tpg = GEMV_NR == 1u ? 128u : 256u;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint nsg = tpg >> 5u;
+    uint row0 = (gl_WorkGroupID.x * nsg + sg) * GEMV_NR;
+    uint k4 = pc.k >> 2u;
+
+    uint mat[GEMV_NR];
+    uint lrow[GEMV_NR];
+    float acc[GEMV_NR];
+    for (uint r = 0u; r < GEMV_NR; ++r) {
+        acc[r] = 0.0;
+        uint row = row0 + r;
+        mat[r] = d2_pick_mat(min(row, pc.total_rows - 1u));
+        lrow[r] = row < pc.total_rows ? d2_local_row(row) : 0xFFFFFFFFu;   // sentinel: row beyond the output
+    }
+
+    for (uint k0 = 0u; k0 < k4; k0 += 768u) {
+        uint tile_k4 = min(768u, k4 - k0);
+        for (uint idx = tid; idx < tile_k4; idx += tpg) { sh_x[idx] = x4.v[k0 + idx]; }
+        barrier();
+
+        uint pairs = tile_k4 >> 1u;
+        uint kb8 = k0 >> 1u;
+        for (uint pr = lane; pr < pairs; pr += 32u) {
+            vec4 xv0 = sh_x[pr * 2u];
+            vec4 xv1 = sh_x[pr * 2u + 1u];
+            for (uint r = 0u; r < GEMV_NR; ++r) {
+                if (lrow[r] != 0xFFFFFFFFu) {
+                    vec4 wv0, wv1;
+                    D2_UNPACK_MAT(mat[r], lrow[r], kb8 + pr, pc.k, wv0, wv1);
+                    acc[r] += dot(wv0, xv0) + dot(wv1, xv1);
+                }
+            }
+        }
+        if (k0 + 768u < k4) { barrier(); }
+    }
+
+    for (uint r = 0u; r < GEMV_NR; ++r) {
+        float s = subgroupAdd(acc[r]);
+        uint row = row0 + r;
+        if (lane == 0u && row < pc.total_rows) {
+            D2_EPILOGUE(0u, row, s, false);
+        }
+    }
+}
+
+#elif OP == 13
+#ifndef SPEC_BN
+#define SPEC_BN 64u
+#endif
+#ifndef W_TRANS
+#define W_TRANS 0u
+#endif
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer W0 { uint v[]; } w0;
+layout(binding = 1) readonly buffer W1 { uint v[]; } w1;
+layout(binding = 2) readonly buffer W2 { uint v[]; } w2;
+layout(binding = 3) readonly buffer W3 { uint v[]; } w3;
+layout(binding = 4) readonly buffer W4 { uint v[]; } w4;
+layout(binding = 5) readonly buffer W5 { uint v[]; } w5;
+layout(binding = 6) readonly buffer P0 { uint v[]; } p0;
+layout(binding = 7) readonly buffer P1 { uint v[]; } p1;
+layout(binding = 8) readonly buffer P2 { uint v[]; } p2;
+layout(binding = 9) readonly buffer P3 { uint v[]; } p3;
+layout(binding = 10) readonly buffer P4 { uint v[]; } p4;
+layout(binding = 11) readonly buffer P5 { uint v[]; } p5;
+layout(binding = 12) readonly buffer B12 { float16_t v[]; } xb;
+layout(binding = 13) readonly buffer B13 { float v[]; } tab;
+layout(binding = 14) buffer O0f { float v[]; } o0f;
+layout(binding = 14) buffer O0h { float16_t v[]; } o0h;
+layout(binding = 15) buffer O1f { float v[]; } o1f;
+layout(binding = 15) buffer O1h { float16_t v[]; } o1h;
+layout(binding = 16) buffer O2f { float v[]; } o2f;
+
+// f32 tiles: `sh_a[64][36]` weights (or transposed weights), `sh_b[BN][36]` activations.
+const uint BM = 64u, BN = SPEC_BN, BK = 32u, STRIDE = 36u;
+shared float sh_a[BM * STRIDE];
+shared float sh_b[BN * STRIDE];
+#define D2_UNPACK_MAT(m, lrow, c8v, row_len, a, b) do {     if ((m) == 0u) { D2_UNPACK8(w0, p0, lrow, c8v, row_len, a, b); }     else if ((m) == 1u) { D2_UNPACK8(w1, p1, lrow, c8v, row_len, a, b); }     else if ((m) == 2u) { D2_UNPACK8(w2, p2, lrow, c8v, row_len, a, b); }     else if ((m) == 3u) { D2_UNPACK8(w3, p3, lrow, c8v, row_len, a, b); }     else if ((m) == 4u) { D2_UNPACK8(w4, p4, lrow, c8v, row_len, a, b); }     else { D2_UNPACK8(w5, p5, lrow, c8v, row_len, a, b); } } while (false)
+
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint n_base = pc.tok0 + gl_WorkGroupID.x * BN;
+    uint r_base = gl_WorkGroupID.y * BM;
+    if (r_base >= pc.total_rows || n_base >= pc.n) { return; }
+    const bool w_trans = W_TRANS != 0u;
+
+    uint r_a = tid >> 2u;
+    uint r_b = r_a + 32u;
+    uint c8 = tid & 3u;
+    uint ma = 0u, la = 0xFFFFFFFFu, mb = 0u, lb = 0xFFFFFFFFu;   // sentinel row: beyond the output
+    if (!w_trans) {
+        if (r_base + r_a < pc.total_rows) {
+            ma = d2_pick_mat(r_base + r_a);
+            la = d2_local_row(r_base + r_a);
+        }
+        if (r_base + r_b < pc.total_rows) {
+            mb = d2_pick_mat(r_base + r_b);
+            lb = d2_local_row(r_base + r_b);
+        }
+    }
+    const uint HN = BN >> 1u;
+    // Two threads per output row, each covering half the tile's columns (`col0 + c`); the
+    // accumulator index is only the unrollable loop variable, never a runtime base.
+    uint col0 = (tid & 1u) * HN;
+    float acc[HN];
+    for (uint c = 0u; c < HN; ++c) { acc[c] = 0.0; }
+    uint kc_a = tid >> 3u;
+    uint kc_b = kc_a + 16u;
+    uint r8 = tid & 7u;
+    uint r_loc_t = r8 * 8u;
+    bool ok_rt = r_base + r_loc_t < pc.total_rows;
+    uint c8_wt = (r_base + r_loc_t) >> 3u;
+
+    for (uint k0 = 0u; k0 < pc.k; k0 += BK) {
+        // Stage the weight tile (rows r_a / r_b, or transposed rows k).
+        vec4 fa0 = vec4(0.0), fa1 = vec4(0.0), fb0 = vec4(0.0), fb1 = vec4(0.0);
+        if (!w_trans) {
+            if (k0 + c8 * 8u < pc.k) {
+                uint kb8 = (k0 >> 3u) + c8;
+                if (la != 0xFFFFFFFFu) { D2_UNPACK_MAT(ma, la, kb8, pc.k, fa0, fa1); }
+                if (lb != 0xFFFFFFFFu) { D2_UNPACK_MAT(mb, lb, kb8, pc.k, fb0, fb1); }
+            }
+        } else if (ok_rt) {
+            if (k0 + kc_a < pc.k) { D2_UNPACK8(w0, p0, k0 + kc_a, c8_wt, pc.total_rows, fa0, fa1); }
+            if (k0 + kc_b < pc.k) { D2_UNPACK8(w0, p0, k0 + kc_b, c8_wt, pc.total_rows, fb0, fb1); }
+        }
+        // Uninitialised padding columns ([32, 36)) are never read: the k loop covers < BK only.
+        if (!w_trans) {
+            sh_a[r_a * STRIDE + c8 * 8u + 0u] = fa0.x; sh_a[r_a * STRIDE + c8 * 8u + 1u] = fa0.y;
+            sh_a[r_a * STRIDE + c8 * 8u + 2u] = fa0.z; sh_a[r_a * STRIDE + c8 * 8u + 3u] = fa0.w;
+            sh_a[r_a * STRIDE + c8 * 8u + 4u] = fa1.x; sh_a[r_a * STRIDE + c8 * 8u + 5u] = fa1.y;
+            sh_a[r_a * STRIDE + c8 * 8u + 6u] = fa1.z; sh_a[r_a * STRIDE + c8 * 8u + 7u] = fa1.w;
+            sh_a[r_b * STRIDE + c8 * 8u + 0u] = fb0.x; sh_a[r_b * STRIDE + c8 * 8u + 1u] = fb0.y;
+            sh_a[r_b * STRIDE + c8 * 8u + 2u] = fb0.z; sh_a[r_b * STRIDE + c8 * 8u + 3u] = fb0.w;
+            sh_a[r_b * STRIDE + c8 * 8u + 4u] = fb1.x; sh_a[r_b * STRIDE + c8 * 8u + 5u] = fb1.y;
+            sh_a[r_b * STRIDE + c8 * 8u + 6u] = fb1.z; sh_a[r_b * STRIDE + c8 * 8u + 7u] = fb1.w;
+        } else {
+            for (uint z = 0u; z < 4u; ++z) {
+                sh_a[(r_loc_t + z + 0u) * STRIDE + kc_a] = fa0[z];
+                sh_a[(r_loc_t + z + 4u) * STRIDE + kc_a] = fa1[z];
+                sh_a[(r_loc_t + z + 0u) * STRIDE + kc_b] = fb0[z];
+                sh_a[(r_loc_t + z + 4u) * STRIDE + kc_b] = fb1[z];
+            }
+        }
+        // Stage the activation tile (f16 rows `tok`, columns `k0 + c8 * 8`).
+        for (uint idx = tid; idx < BN * 4u; idx += 128u) {
+            uint tn = idx >> 2u;
+            uint xc8 = idx & 3u;
+            uint tok = n_base + tn;
+            float d[8];
+            if (tok < pc.n && k0 + xc8 * 8u < pc.k) {
+                for (uint z = 0u; z < 8u; ++z) {
+                    d[z] = k0 + xc8 * 8u + z < pc.k ? float(xb.v[tok * pc.k + k0 + xc8 * 8u + z]) : 0.0;
+                }
+            } else {
+                for (uint z = 0u; z < 8u; ++z) { d[z] = 0.0; }
+            }
+            for (uint z = 0u; z < 8u; ++z) { sh_b[tn * STRIDE + xc8 * 8u + z] = d[z]; }
+        }
+        barrier();
+
+        // Two threads per output row, each covering half the tile's columns.
+        uint row = tid >> 1u;
+        for (uint kk = 0u; kk < BK; ++kk) {
+            float a = sh_a[row * STRIDE + kk];
+            for (uint c = 0u; c < HN; ++c) {
+                acc[c] = fma(a, sh_b[(col0 + c) * STRIDE + kk], acc[c]);
+            }
+        }
+        barrier();
+    }
+
+    uint row = tid >> 1u;
+    if (r_base + row < pc.total_rows) {
+        for (uint c = 0u; c < HN; ++c) {
+            uint tok = n_base + col0 + c;
+            if (tok < pc.n) {
+                D2_EPILOGUE(tok, r_base + row, acc[c], true);
+            }
+        }
+    }
+}
+
+#elif OP == 15
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer W0 { uint v[]; } w_t;
+layout(binding = 1) readonly buffer P0 { uint v[]; } p_t;
+layout(binding = 2) readonly buffer B2 { uint v[]; } nz_idx;
+layout(binding = 3) readonly buffer B3 { float v[]; } nz_val;
+layout(binding = 4) readonly buffer B4 { uint v[]; } nz_cnt;
+layout(binding = 5) readonly buffer B5 { float v[]; } tab;
+layout(binding = 6) buffer B6 { float v[]; } x_resid;
+shared vec4 sm0[32][8];
+shared vec4 sm1[32][8];
+
+void main() {
+    uint nnz = nz_cnt.v[0];
+    if (nnz == 0u) { return; }
+    uint tid = gl_LocalInvocationIndex;
+    uint c8 = tid & 7u;
+    uint worker = tid >> 3u;
+    uint out_col = gl_WorkGroupID.x * 64u + c8 * 8u;
+    bool valid_col = out_col < pc.total_rows;
+    uint c8_wt = out_col >> 3u;
+
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+    if (valid_col) {
+        for (uint idx = worker; idx < nnz; idx += 32u) {
+            uint k_row = nz_idx.v[idx];
+            float hv = nz_val.v[idx];
+            vec4 wv0, wv1;
+            D2_UNPACK8(w_t, p_t, k_row, c8_wt, pc.total_rows, wv0, wv1);
+            acc0 = fma(wv0, vec4(hv), acc0);
+            acc1 = fma(wv1, vec4(hv), acc1);
+        }
+    }
+    sm0[worker][c8] = acc0;
+    sm1[worker][c8] = acc1;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (worker < s) {
+            sm0[worker][c8] += sm0[worker + s][c8];
+            sm1[worker][c8] += sm1[worker + s][c8];
+        }
+        barrier();
+    }
+    if (worker == 0u && valid_col) {
+        vec4 r0 = sm0[0][c8], r1 = sm1[0][c8];
+        bool gated = (pc.flags & MM_FLAG_GATED) != 0u;
+        float vals[8] = float[8](r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w);
+        for (uint z = 0u; z < 8u; ++z) {
+            uint col = out_col + z;
+            if (col < pc.total_rows) {
+                float g = gated ? (1.0 + tab.v[pc.tab_off + col]) : 1.0;
+                x_resid.v[col] += vals[z] * g;
+            }
+        }
+    }
+}
+#endif
+
+#else
+#error "dory2.comp: unknown OP"
+#endif

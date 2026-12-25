@@ -79,8 +79,8 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 
 | Task | Model families |
 | :--- | :--- |
-| **Native tool calling** | [Qwen 3.5 / 3.6](recipes/qwen35-qwen36/), [Qwen 3.8](recipes/qwen38-flash-next/), [Qwen4 and Swift-Qwen4](recipes/qwen4-35b-a3b/), [Inkling-2-Mini](recipes/inkling-2-mini/), [Mistral 5 Nano](recipes/nemochonk-95b-a7b/) ([multi-GPU TP=2/4 recipe](recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md)), [Dory 2.0 4B](recipes/dory2-4b/dory2-4b-apple-silicon.md) (Apple Silicon Metal) |
-| **Code generation, reasoning, and summaries** | The models above, plus [Nemotron 3 / 3.5](recipes/nemotron-3.5/), [Flint v1.1](recipes/flint-v1.1/), [Muse Glimmer 1.5](recipes/muse-glimmer-1.5/), [Dory 2.0 4B](recipes/dory2-4b/dory2-4b-apple-silicon.md) (Apple Silicon Metal) |
+| **Native tool calling** | [Qwen 3.5 / 3.6](recipes/qwen35-qwen36/), [Qwen 3.8](recipes/qwen38-flash-next/), [Qwen4 and Swift-Qwen4](recipes/qwen4-35b-a3b/), [Inkling-2-Mini](recipes/inkling-2-mini/), [Mistral 5 Nano](recipes/nemochonk-95b-a7b/) ([multi-GPU TP=2/4 recipe](recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md)), [Dory 2.0 4B](recipes/dory2-4b/dory2-4b-apple-silicon.md) (Apple Silicon Metal, AMD RDNA 3/3.5 Vulkan) |
+| **Code generation, reasoning, and summaries** | The models above, plus [Nemotron 3 / 3.5](recipes/nemotron-3.5/), [Flint v1.1](recipes/flint-v1.1/), [Muse Glimmer 1.5](recipes/muse-glimmer-1.5/), [Dory 2.0 4B](recipes/dory2-4b/dory2-4b-apple-silicon.md) (Apple Silicon Metal, AMD RDNA 3/3.5 Vulkan) |
 | **Vision** | [Muse Glimmer 1.5 30B on CUDA](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md#33-native-cuda-multimodal-vision-museglimmer-50-layer-tensor-core-vit--dflash-2-32-node-tree-tp--1) (direct HF safetensors or `mmproj*.gguf`, lazy `0 MiB` idle), plus [vision-capable Qwen and Inkling-2-Mini checkpoints](recipes/vision-mmproj-rtx3090.md) with a matching `mmproj` projector |
 | **Calibrated decisions** | Every general-purpose language model above, or the dedicated **Nemotron-3.5-Decision-8B** encoder |
 | **Text translation** | [Tencent Hy-MT3-1.8B](recipes/hy-mt3-1.8b/) |

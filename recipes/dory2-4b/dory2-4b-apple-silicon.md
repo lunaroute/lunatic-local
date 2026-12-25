@@ -129,3 +129,23 @@ These are measured figures, not estimates.
 On M5 (`has_nax == true`), two additional hardware paths activate automatically:
 1. **`bf16` direct NAX DMA (`OP 13`):** `mpp::tensor_ops::matmul2d` streams `device bfloat` weights × `device half` activations directly into the per-core Neural Accelerators with zero shared-memory staging or K-loop barriers (compare default vs `LUNATIC_ENABLE_NAX=0`).
 2. **`--quant q8_0` `W8A8` INT8 NAX prefill (`OP 16 + OP 17`, startup banner `q8_0+w8a8`):** quantizes prefill activations per 32-element block and runs `int8_t × int8_t -> int32_t` `matmul2d` (~2× FP16/BF16 throughput on M5 NAX; compare default vs `LUNATIC_DORY_W8A8=0`).
+
+### Linux: AMD Radeon 890M (RDNA 3.5 Vulkan, `amd-rdna-apu` / `amd-rdna-dgpu`)
+
+The same BF16 GGUF and server flags run on Linux Vulkan with 32-lane subgroups: the engine's private
+Metal kernels have a GLSL mirror (`crates/vk/shaders/dory2.comp`) that `crates/kernels/build.rs`
+prebuilds per op, weight format (`bf16`, `--quant q8_0`, `--quant q4_1`) and tile shape. The M5 NAX
+W8A8 prefill and the Metal 4 `MPP` matmul have no Vulkan counterpart; prefill uses a scalar
+f32-accumulating tiled GEMM. Measured on a Ryzen AI 9 HX 370 (60 GiB) with `--ctx 4096`, temperature 0:
+
+| Precision | Startup | Decode, 2 loops (default) | Decode, 1 loop | Prefill, 2 loops | Next turn with a cached prefix |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `bf16` | `2.1 s` | `8.6 tok/s` | `13.7 tok/s` (`73 ms/token`) | `106 tok/s` (3,655 tokens in `34.4 s`) | `1.3 s` (`cached_tokens=3658`) |
+| `--quant q8_0` | `4.2 s` (on-load quantization) | `10.5–11.3 tok/s` | | | |
+
+Correctness: the Vulkan engine reproduces NVIDIA's llama.cpp fixtures (`tests/fixtures/dory2_llama_parity.json`)
+`576/576` teacher-forced tokens at 1-4 loops with a worst |logprob| error of `0.022`, the same order as
+the f32 CPU reference's; run `DORY2_GGUF=<gguf> cargo test --release --locked -p model --test dory2_real dory2_gpu_matches_llama -- --ignored --nocapture`.
+Multi-token batches are submitted in pieces of 32 GPU commands because a single 512-token prefill job
+runs about 3 s, past the amdgpu `lockup_timeout` default of 2000 ms (raise the module parameter or set
+`DORY2_SUBMIT_ITEMS=0` to submit whole batches again).

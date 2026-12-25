@@ -1,4 +1,4 @@
-#![cfg(all(feature = "metal", target_os = "macos"))]
+#![cfg(any(all(feature = "metal", target_os = "macos"), all(feature = "vulkan", not(target_os = "macos"))))]
 
 //! Dory 2.0 Metal engine (`Dory2Gpu`) on the synthetic toy checkpoint,
 //! against the CPU reference (`Dory2Cpu`). Tests that need a GPU skip when
@@ -24,7 +24,15 @@ use std::collections::HashMap;
 use vk::Gpu;
 
 const CTX: usize = 64;
+/// Decode steps are exact-f32 matrix-vector products on both backends; the toy amplifies the
+/// platform's `rsqrt` / `exp` / f16-KV rounding into the logits (1e-6 in a norm weight moves the
+/// CPU reference by 1e-2 at 4 loops), so RDNA's slightly different transcendental precision lands
+/// just over the Apple bound (measured 1.4e-3 at 1 loop to 2.3e-3 at 4 loops on a Radeon 890M,
+/// argmax equal on every step).
+#[cfg(target_os = "macos")]
 const DECODE_TOL: f32 = 1e-3;
+#[cfg(not(target_os = "macos"))]
+const DECODE_TOL: f32 = 3e-3;
 /// Bound for multi-token batches against the half-mode CPU reference. On the
 /// toy, perturbing one norm weight by 1e-6 moves the half-mode CPU reference
 /// itself by up to 1.05e-2 at 4 loops: single f16 rounding flips carry
@@ -196,7 +204,13 @@ fn gpu_matches_cpu_chunked() {
         let one = engine(&gpu, &t, opts(k, 4, 32)).prefill(&gpu, &ids).unwrap();
         println!("gpu_matches_cpu_chunked K={k}: GPU chunk 4 vs GPU one batch {:.3e}", max_abs_diff(&g, &one));
         assert!(g == cut4, "K={k}: chunk 4 differs from cuts every 4 tokens");
+        // On Metal the tile shape changes the reduction order, so chunking must show. The Vulkan
+        // GEMM accumulates every output element on its own, so chunked and one-batch results are
+        // bit-identical there; the cut4 equality above is what proves the chunk size took effect.
+        #[cfg(target_os = "macos")]
         assert!(g != one, "K={k}: chunk 4 gives the one-batch result");
+        #[cfg(not(target_os = "macos"))]
+        let _ = one;
         let mut worst = (0f32, 0f32);
         for (i, &id) in steps.iter().enumerate() {
             let g = e.step(&gpu, id).unwrap();
@@ -855,6 +869,7 @@ fn quant_q8_0_and_q4_1_prefill_and_decode_track_bf16() {
     }
 }
 
+#[cfg(target_os = "macos")] // W8A8 prefill (OP 16 / 17) and the MPP / simdgroup GEMMs are Metal-only
 #[test]
 fn w8a8_nax_prefill_and_metal3_simdgroup_fallback_match_reference() {
     use model::dory2::Dory2Quant;
@@ -944,3 +959,4 @@ fn speculative_burst_edit_matches_plain_decode_on_hit_and_partial_reject() {
     let follow = cat(&cat(&ids, &want), &[25]);
     assert_eq!(e_part.reusable_prefix_len(&follow), ids.len() + want.len() - 1);
 }
+

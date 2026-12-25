@@ -214,6 +214,8 @@ const ALL_HW_PLUS_CPU: &[&str] = &[
 const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
 const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
+/// Dory 2.0: native Metal kernels on Apple Silicon, their GLSL mirror (`dory2.comp`) on 32-lane RDNA Vulkan.
+const DORY2_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu"];
 
 // NemoChonk GGUF (+ resident `.qsc` sidecar): Apple Silicon Metal and zero-cuBLAS CUDA
 // (`sm_86` RTX 3090 TP=2/4 for the small quants, `sm_120a`/`sm_121a` Blackwell TP=1 or TP=4).
@@ -1169,8 +1171,8 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 7.49,
             recommended: true,
             min_tp: 1,
-            hardware_ids: APPLE_ONLY_HW,
-            notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26.",
+            hardware_ids: DORY2_HW,
+            notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max (macOS 26) and AMD Radeon 890M (RDNA 3.5 Vulkan).",
         }],
     },
     ModelSpec {
@@ -1826,18 +1828,22 @@ mod tests {
     }
 
     #[test]
-    fn catalog_lists_dory2_bf16_on_apple_silicon_only() {
+    fn catalog_lists_dory2_bf16_on_apple_silicon_and_rdna() {
         let m = MODELS.iter().find(|m| m.id == "dory2-4b").expect("Dory 2.0 4B in the catalog");
         assert_eq!(m.arch, "dory2");
         assert_eq!(m.kind, ModelKind::Llm);
-        assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26."));
+        assert!(m.quants[0].notes.contains("Tested on Apple M4 Max (macOS 26) and AMD Radeon 890M"));
         assert_eq!(m.quants.len(), 1);
         assert_eq!(m.quants[0].name, "BF16");
-        assert_eq!(m.quants[0].hardware_ids, ["apple-silicon"]);
-        let text = render_catalog(&CatalogFilter { hardware: Some("apple-silicon".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
-        assert!(text.contains("Dory-2.0-4B"), "{text}");
-        let other = render_catalog(&CatalogFilter { hardware: Some("nvidia-ampere".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
-        assert!(!other.contains("Dory-2.0-4B"));
+        assert_eq!(m.quants[0].hardware_ids, ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu"]);
+        for hw in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu"] {
+            let text = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
+            assert!(text.contains("Dory-2.0-4B"), "{hw}: {text}");
+        }
+        for hw in ["nvidia-ampere", "intel-arc"] {
+            let other = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
+            assert!(!other.contains("Dory-2.0-4B"), "{hw}");
+        }
     }
 
     /// Dory 2.0 4B's real dimensions (from the GGUF header; layer pattern as in the file).
