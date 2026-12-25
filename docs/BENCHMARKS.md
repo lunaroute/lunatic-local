@@ -1929,6 +1929,14 @@ The GLSL port of the Dory engine kernels (`crates/vk/shaders/dory2.comp`) on a R
 | 900-token fixture prompt, 1 / 2 / 4 loops | `1.5 s` / `2.2 s` / `3.5 s` | | | `1.7 s` / `2.5 s` / `4.1 s` |
 | Second turn with the cached prefix | `1.3 s` (`cached_tokens=3658`) | | | |
 
+**Against NVIDIA's llama.cpp fork** (`shan18/llama.cpp` `nemotron-academia` @ `957aeb2`, `-DGGML_VULKAN=ON`, both engines on Vulkan, BF16, `--ctx 4096`, the 900-token `chat_long_loops1` fixture prompt and 128 streamed tokens, fresh process per run, three runs per cell with spread under 1%, `tools/dory2_reference/bench.py`):
+
+| Loops | Prefill (tokens/s): lunatic-local / llama.cpp | Decode (tokens/s): lunatic-local / llama.cpp | 128-token request: lunatic-local / llama.cpp |
+| ---: | ---: | ---: | ---: |
+| 1 | `612` / `238` (2.6×) | `12.6` / `9.7` (1.3×) | `11.7 s` / `16.8 s` (1.44×) |
+| 2 | `418` / `164` (2.5×) | `9.0` / `6.8` (1.3×) | `16.5 s` / `24.1 s` (1.46×) |
+| 4 | `256` / `102` (2.5×) | `5.7` / `4.3` (1.3×) | `26.1 s` / `38.5 s` (1.48×) |
+
 Correctness is pinned against NVIDIA's llama.cpp fixtures (`576/576` teacher-forced tokens exact at 1–4 loops, worst |logprob| error `0.022`, same order as the CPU reference) and the toy-checkpoint engine tests against the CPU reference (`cargo test -p model --test dory2_gpu`; decode within `3e-3` on RDNA versus `1e-3` on Apple, argmax equal on every step). Multi-token batches are submitted in pieces of 32 GPU commands: a single 512-token prefill job runs ~3 s, past the amdgpu `lockup_timeout` default of 2000 ms, which otherwise shows up as intermittent garbage logits and `ring comp_*.timeout` resets in the kernel log.
 
 ## Development & Testing

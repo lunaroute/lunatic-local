@@ -146,6 +146,8 @@ on a Ryzen AI 9 HX 370 (60 GiB) with `--ctx 4096`, temperature 0, over HTTP at t
 | `--quant q8_0` | `4.2 s` (on-load quantization) | `12.7 tok/s` | | | `376 tok/s` |
 | `--quant q4_1` | | `20.9 tok/s` | | | `443 tok/s` |
 
+Against NVIDIA's llama.cpp fork on Vulkan (same machine, 900-token fixture prompt, 128 streamed tokens, `tools/dory2_reference/bench.py`, three runs per cell): lunatic-local prefills `2.5-2.6×` faster (`612` / `418` / `256` vs `238` / `164` / `102 tok/s` at 1 / 2 / 4 loops) and decodes `1.3×` faster (`12.6` / `9.0` / `5.7` vs `9.7` / `6.8` / `4.3 tok/s`); a 128-token request at 2 loops takes `16.5 s` against `24.1 s`.
+
 `num_loops` is set per request (top-level or `vllm_xargs.num_loops`, 1-4; out of range is HTTP 400).
 A second turn on the same conversation reuses the prefix (`cached_tokens=3658`, `1.3 s`).
 
