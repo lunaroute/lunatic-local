@@ -2522,7 +2522,9 @@ impl Engine {
                 ModelGraph::Qwen4(q4, _) => q4.save_kv_snapshot(gpu),
                 _ => Ok(false),
             },
-            #[cfg(not(feature = "vulkan"))]
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { .. } => Ok(false),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => Ok(false),
         }
     }
