@@ -2,7 +2,7 @@
 
 `NemoChonkCuda` supports **TP=1** (96 GB RTX PRO 6000 `sm_120a` / DGX Spark) and **TP=2 / TP=4** (Ampere `sm_86` RTX 3090 / A6000 and Blackwell). The native consolidated HF directory is ~`51.9 GiB` of weights, so on 24 GB cards use **4× RTX 3090 at `--tp 4`** (~15–17 GiB/card). 2× RTX 3090 does not have enough VRAM for the consolidated checkpoint; use 2× A6000 (48 GB) or 2× RTX 5090 (32 GB) for `--tp 2`, or the GGUF quants below (~13–20 GiB/card on 2× RTX 3090). GGUF checkpoints run resident from their `.qsc` sidecar on CUDA (`--tp 1|2|4`, section 5); only NVMe expert streaming (`.moe.qsc` / `.moe.prof`) stays Apple Silicon Metal + integrated-Vulkan UMA.
 
-Design & attribution: [`docs/superpowers/specs/2026-12-24-nemochonk-tp4-rtx3090-design.md`](../../docs/superpowers/specs/2026-12-24-nemochonk-tp4-rtx3090-design.md).
+Design & attribution: [`docs/superpowers/specs/2026-12-24-nemochonk-tp4-rtx3090-design.md`](../../docs/superpowers/specs/2026-12-24-nemochonk-tp4-rtx3090-design.md) (TP=2/4 engine), [`docs/superpowers/specs/2026-12-25-nemochonk-tp4-rtx3090-context-benchmarks-and-dsa-shard-fix.md`](../../docs/superpowers/specs/2026-12-25-nemochonk-tp4-rtx3090-context-benchmarks-and-dsa-shard-fix.md) (short/long-context measurements + sharded DSA top-K fix), [`docs/superpowers/specs/2026-12-25-nemochonk-gguf-cuda-rtx3090-design.md`](../../docs/superpowers/specs/2026-12-25-nemochonk-gguf-cuda-rtx3090-design.md) (CUDA GGUF).
 
 ## 1. Build
 
@@ -102,6 +102,7 @@ AMD EPYC 7262, driver `620.70.10`, CUDA `13.5`, `fp8_ds_mla` KV, checkpoint
 VRAM: `14.90 GiB`/card at 8K, `15.91` at 128K (chunk 2048), `21.78` (MTP) / `20.20` (plain) at 1M
 (24 GB cards, `23.58 GiB` heap). Long-context retrieval verified: `--niah 16384` and `--niah 131072`
 both **PASS** (see section 4.2 for the sharded DSA top-K fix that made 128K retrieval work).
+Full method, evidence and invariants: [`docs/superpowers/specs/2026-12-25-nemochonk-tp4-rtx3090-context-benchmarks-and-dsa-shard-fix.md`](../../docs/superpowers/specs/2026-12-25-nemochonk-tp4-rtx3090-context-benchmarks-and-dsa-shard-fix.md).
 
 
 ### 4.2 TP sharded DSA top-K: causal `valid_len` from the device position
