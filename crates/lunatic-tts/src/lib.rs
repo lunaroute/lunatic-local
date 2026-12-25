@@ -92,7 +92,7 @@ pub fn devices() -> Vec<DeviceInfo> {
             for ord in 0..count {
                 if let Ok(dev) = cuda::runtime::Device::get(ord) {
                     let cc = dev.compute_capability().ok();
-                    if !matches!(cc, Some((8, 6)) | Some((12, 0)) | Some((12, 1))) {
+                    if !matches!(cc, Some((8, 6)) | Some((8, 9)) | Some((12, 0)) | Some((12, 1))) {
                         continue;
                     }
                     out.push(DeviceInfo {

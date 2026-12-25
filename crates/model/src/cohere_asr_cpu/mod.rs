@@ -2379,6 +2379,7 @@ impl CohereAsrCpu {
                 n_tokens: out_ids.len(),
                 words,
                 timestamps_exact,
+                ..Default::default()
             },
         ))
     }

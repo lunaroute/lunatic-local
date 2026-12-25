@@ -53,7 +53,7 @@ fn maybe_gpu() -> Option<(Device, Context, Stream, Kernels)> {
         let count = Device::count().unwrap_or(0);
         (0..count)
             .filter_map(|i| Device::get(i).ok())
-            .find(|d| matches!(d.compute_capability().ok(), Some((12, 0 | 1) | (8, 6))))
+            .find(|d| matches!(d.compute_capability().ok(), Some((12, 0 | 1) | (8, 6 | 9))))
     };
     let Some(dev) = dev else {
         if require {

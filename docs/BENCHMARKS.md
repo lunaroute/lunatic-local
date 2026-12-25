@@ -918,6 +918,39 @@ Native zero-`cuBLAS` CUDA (`sm_86` + `sm_120a`) speech-to-text inference (`lunat
 | **Whisper Large v3 (1.55B)** | **`q4_1` / `q8_0`** | **1.52 / 2.10 GiB** | **119.00 / 131.31 ms** (**84.2× / 76.3×**) | **161.09 / 193.63 ms** (**159.4× / 132.6×**) | **`5.97 / 6.69 s`** (**81.8× / 73.0×** pooled); `q8_0`: **27/28 exact** vs `f16` (**423 tok/s** dec!) | [`whisper-v3-rtx3090.md`](../recipes/whisper-v3/whisper-v3-rtx3090.md) |
 | **Nemotron 3.5 Transcribe 30B-A4B** | **`IQ4_NL` + `F16` PEE** | **19.84 GiB** | **234.64 ms** (**42.7×**, DE→EN: **199.6 ms / 50.2×**) | **439.12 ms** (**58.5×**, **188 tok/s** dec!) | **`11.23 s`** (**43.5×** pooled, 40 langs + speech translation; 63L PEE enc in `8.3–16.6 ms`!) | [`nemotron-3.5-transcribe-rtx3090.md`](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md) |
 
+### 7b. Native ASR, Diarisation, Translation & TTS on `1×` RTX 4090 (`sm_89`, Ada)
+
+Measured on Ubuntu 22.04, `--release --locked --no-default-features --features cuda` (default dual-arch `sm_120a + sm_86` cubins; the 4090 loads the `sm_86` cubin through the same-major fallback), CUDA `13.1`, driver `620.73.04`, **`1× NVIDIA GeForce RTX 4090`** (`24 GB`, `450 W`, `sm_89`, `128 SMs`), i9-10900K host (20 threads). Audio clips are the official Cohere FLEURS test clips (`en_us-1671__row_000110` = `10.02 s`, `en_us-1852__row_000300` = `25.68 s`); `--warmup 1 --runs 5`, medians. First run on driver `610.57.04` measured the same within noise.
+
+- **No native `sm_89` cubin needed:** a `CUDA_ARCHS=sm_89` build is within noise of the shipped `sm_86` fallback on every engine (Cohere Full `q8_0` `30.02` vs `29.82 ms`, Whisper v3 `q8_0` `101.68` vs `103.54 ms`, Nemotron Transcribe 30B `195.94` vs `195.16 ms`), so the release keeps the two-arch cubin set (`sm_120a` 37 MB + `sm_86` 27 MB). `0` `ptxas` spills in `asr_ops.cu` (73 kernels) and `tts_ops.cu` (50); pre-existing spills remain in `flint_ops.cu` (`fl_attn_prefill_tc` 16 B stack / 48 B spill) and `nemotron_h.cu` (`nh_moe_up_relu2c_{generic,nvfp4}_m1` 56 B / 88 B).
+- **Optimisations landed from the 4090 runs:**
+  - Whisper and Nemotron log-mel frontends now compute **4 frames per thread with lane-wise arrays** (bit-identical output per frame, `whisper_mel_*` / `nemotron35_mel` FNV hashes unchanged) and cap at 16 threads: Whisper 30 s mel `12.4 → 1.5 ms` (576-frame dynamic `5.2 → 0.57 ms`), Nemotron 30B mel for `10.02 s` audio `17.9 → 2.4 ms`. These were 28 % of Whisper Turbo and 15 % of 30B-A4B `DFlash-2` latency.
+  - Whisper cross-attention `CROSS_ATTN_SPLITS` `8 → 16` (`7.94 → 5.23 µs/layer`, `−2 %` decode).
+  - Qwen3-TTS `m = 1` GEMVs use split-K=2 (`tts_gemv_{q8_0,f16}_warp_sk`, 2 warps/row, 4 rows/block): Talker/Predictor `−1 to −3 %`.
+  - Stream re-anchor fallback for estimated (Whisper) word timestamps (fixes `whisper-large-v3-turbo` streaming dropping words), and `proxy` diariser eligibility for `sm_89`.
+- **Parity on the 4090:** Cohere 28-clip FLEURS transcripts vs the repo's PyTorch references: Full `q8_0` **27/28** exact (`0.13 %` word diff), Nano `q8_0` **27/28**, both `q4_1` **21/28** — identical counts to the RTX 3090 run. Whisper `no_speech_prob` vs `--device cpu`: `0.0273` vs `0.0263` (`jfk`), `0.7039` vs `0.7041` (5 s silence), `0.1193` vs `0.1191` (5 s room tone); `avg_logprob` within `0.02`, `compression_ratio` identical; the silence gate still fires at `--no-speech-threshold 0.65 --logprob-threshold -0.3`. Silero VAD v6.2.0 at `--vad-threshold 0.15 --vad-min-speech-ms 0 --vad-min-silence-ms 1000 --vad-pad-ms 400` returns `""` in `0` ASR ms for silence/room tone (VAD runs on CPU before `engines.lock()`).
+- **Tests on `sm_89` (`LUNATIC_REQUIRE_GPU=1`):** `asr_cuda_parity` 8/8 (the `diar_qkv_rope` vs `nt_pee_qkv_norm_rope` test now tolerates the 1 f16 ULP that `ptxas` FMA-contraction ordering produces between the two kernels — 1 of 18,944 values), `nemotron3_diar_cuda` 9/9, `qwen3_tts_cuda` 4/4 (+5 micro-benches ignored), `lunatic-tts cuda_live` 3/3, `hunyuan_parity` 2/2, `hunyuan_q8p_parity` 1/1, `lunatic-asr live` 2/2 (`--features cuda,gpu`), `lunatic-local --lib` 123/123, `lunatic-asr stream` 11/11, `model --lib` 168/168.
+
+**ASR** (`perf_cohere_asr`, `perf_whisper`, `perf_nemotron_asr`, `perf_nemotron_transcribe`):
+
+| Model (`1×` RTX 4090) | `--quant` | `10.02 s` EN (`total` / RTFx) | `25.68 s` EN (`total` / RTFx) | RTX 3090 `10.02 s` |
+|---|---|---:|---:|---:|
+| Cohere Transcribe 2.0 Nano | `q4_1` / `q8_0` | **12.06 / 13.33 ms** (830.9× / 751.7×) | 22.69 / 25.22 ms (1131.6× / 1018.4×) | 17.70 / 19.68 ms |
+| Cohere Transcribe 2.0 Full | `q4_1` / `q8_0` | **26.37 / 29.97 ms** (380.0× / 334.3×) | 47.59 / 51.78 ms (539.6× / 496.0×) | 40.44 / 45.06 ms |
+| Whisper Large v3 Turbo | `q4_1` / `q8_0` / `f16` | **30.49 / 32.32 / 34.28 ms** (328.7× / 310.1× / 292.3×) | 35.33 / 38.48 / 42.96 ms (726.9× / 667.4× / 597.7×) | 60.03 / 63.40 ms |
+| Whisper Large v3 | `q4_1` / `q8_0` / `f16` | **76.52 / 86.84 / 104.09 ms** (130.9× / 115.4× / 96.3×) | 110.44 / 136.05 / 168.60 ms (232.5× / 188.8× / 152.3×) | 119.00 / 131.31 ms |
+| Nemotron 3.5 ASR Streaming 0.6B | `q4_1` / `q8_0` / `f16` | **10.56 / 10.67 / 10.54 ms** (949.3× / 938.8× / 950.8×) | 17.45 / 17.67 / 19.07 ms (1472.0× / 1453.5× / 1346.6×) | 17.91 / 20.93 (`q4_1`/`f16`) |
+
+`WHISPER_DYNAMIC=1` (Turbo `q4_1`): `17.03 ms` (**588.4×**) at `10.02 s` (`576` frames) and `33.39 ms` (**769.1×**) at `25.68 s` (`1,344` frames). Whisper token decode: Large v3 `q8_0` **393–436 tok/s**, Turbo `q4_1` **3,403–3,992 tok/s**. Whisper encoder (`1500` frames): GEMM `18.3 ms` (98 TFLOPS q8), non-GEMM `4.1 ms` (`WHISP_PROFILE=1`).
+
+**Nemotron 3.5 Transcribe 30B-A4B** (`IQ4_NL` + `F16` PEE, `19.84 GiB` VRAM; `NT_DEBUG=1` splits LLM prefill `4,390 tok/s` and decode **214 tok/s** on the 4090 vs `2,653 tok/s` / `188 tok/s` on the 3090 — the `dec=` column below is prefill+decode): plain `10.02 s` EN **178.12 ms** (**56.3×**), `25.68 s` EN **317.57 ms** (`80.9×`), `10.02 s` DE **210.06 ms** (`47.7×`), DE→EN **150.28 ms** (`66.7×`); with the `DFlash-2` `BF16` drafter (`20.97 GiB`): **102.55 ms** (`97.7×`, `26/45` accepted, `9.67 tok/rnd`), **196.89 ms** (`130.4×`), **145.51 ms** (`68.9×`), **139.66 ms** (`71.7×`). All 28 FLEURS clips (`488.4 s`): `8.56 s` plain (`57.0×` pooled) and `5.72 s` with `DFlash-2` (`85.4×` pooled). RTX 3090 baseline: `234.6 ms` plain, `164.3 ms` with `DFlash-2`, `11.23 s` pooled.
+
+**Diarisation** (`nvidia/Nemotron-3-Diarization`): `97.6 s` 7-speaker demo clip `10.26 ms` (**9,513×** RTFx, 4 steps, 7 speakers), `99.67 min` tiled stress clip (`5,980 s`, 220 steps, 8 speakers) **660.4 ms** (**9,055×** RTFx; steps `567.0 ms`, mel `52.9 ms`); RTX 3090 was `20.4 ms` / `1.19 s`. `0.20–0.28 GiB` VRAM.
+
+**Translation** (`tencent/Hy-MT3-1.8B-GGUF`, `perf_hy`): `Q4_K_M` **529.0 tok/s** plain M=1 (`1.89 ms/tok`), **1,483.6 tok/s** BurstEdit, `pp512` **35.2k tok/s**, NIAH 4K pass, prefix `99.4 %` hit and `5.4×` TTFT, `--parity` cos `0.999723`, `2.39 GiB` VRAM @ 8K; `Q8_0` **418.7 tok/s** plain, **1,210.1 tok/s** BurstEdit, `pp512` **36.9k tok/s**, cos `0.999763`, `3.00 GiB` VRAM. RTX 3090: `453 / 360 tok/s` plain, `1,019 / 932` BurstEdit, `16.3k / 19.1k` pp512.
+
+**TTS** (`Qwen3-TTS-12Hz` CustomVoice, `voice=ryan`, `--chunk-frames 4`, warm `.ttsc`, 5 runs, greedy): `0.6B q8_0` TTFA `19.8–20.4 ms`, `"Hello there."` (27 frames) `110.9 ms` (`RTF 0.051`, `19.5×`, `243 fps`), long sentence (81 frames) `325.4 ms` (`RTF 0.050`, `19.9×`, `249 fps`); `0.6B f16` `RTF 0.070` (`14.2–14.3×`); `1.7B q8_0` `RTF 0.068–0.074` (`13.6–14.8×`, TTFA `27.5 ms`), `1.7B f16` `0.099–0.102` (`9.8–10.1×`). Both sizes round-trip exactly through `cohere-transcribe-2.0-nano`. RTX 3090 `0.6B q8_0` was `RTF 0.064–0.069` (`14.5–15.5×`, TTFA `25.7–29.9 ms`).
+
 ### 8. Native Multimodal Vision (`mmproj`) on RTX 3090 (`sm_86`, Zero `cuBLAS`)
 
 Auto-discovers sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` lazily (`0 MiB` VRAM until first image request) across `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.5/3.6/3.8`, and `Inkling-2-Mini` (both GGUF & HF safetensors) on `TP=1`, `TP=2`, and `PP × TP`. 3-stage XOR-swizzled `83.1 TFLOPS` FP32-acc `HMMA.16816` GEMMs + `84.1 TFLOPS` bidirectional FlashAttention-2 + GPU-native RGB8 patch packing & bilinear `pos_embd` interpolation + exact 3D interleaved M-RoPE (`sections = [11, 11, 10, 0]`) + per-resolution CUDA Graphs (`STACK:0 LOCAL:0`, `0` `racecheck` hazards). See [`recipes/vision-mmproj-rtx3090.md`](../recipes/vision-mmproj-rtx3090.md).
@@ -978,6 +1011,19 @@ unchanged (`31` regs, `2` CTAs/SM at 1024 threads); `qsc_moe_w13_act_imma` `113 
 spills, same occupancy) from the `MXFP4` decoder case; sharing one `qsc_quant_x_q8_1_16` across
 stacked `.qsc` parts took the GGUF toy `tg16` from `3193 -> 3579 tok/s` (TP=1, `2899 -> 3236` TP=2).
 Recipe: [`recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md`](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md) §5.
+
+
+**Re-measured short/long context (4× RTX 3090 `TP=4`, consolidated checkpoint, 2026-12-25):**
+`pp1024 2,582` / `pp4096 2,662 tok/s`, plain `tg128 212.0 tok/s` (`4.7 ms/tok`), MTP depth-3 `tg128 219.5 tok/s`;
+cold `--agentic-bench` prefill `16K 2,530` / `32K 2,489` / `128K 1,934 tok/s` (`67.8 s` TTFT) with decode
+`170/172/167 tok/s` plain and `163/158/159 tok/s` MTP depth-3 and warm append-hit TTFT `77/83/98 ms`;
+`--maxctx-bench` decode `128K 181.1 (MTP) / 168.8 (plain)`, `256K 188.3 / 159.1`, `512K 149.5 / 143.4`,
+`1M 137.7 / 111.2 tok/s` (`21.78`/`20.20 GiB` per card at 1M). `--niah 16384` and `--niah 131072` PASS.
+Long-context retrieval needed a **DSA sharded top-K fix**: `nc_dsa_topk_gather` took an unclamped,
+host-baked `valid_len` (OOB past `dsa_scores_local`, and stale on CUDA-graph replays) — it now derives
+`valid_len = clamp(pos + 1 - key_offset + row, 0, shard_len)` from the device position. Full tables and analysis:
+[`recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md`](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md) §4.1–4.2 and
+[`docs/superpowers/specs/2026-12-25-nemochonk-tp4-rtx3090-context-benchmarks-and-dsa-shard-fix.md`](./superpowers/specs/2026-12-25-nemochonk-tp4-rtx3090-context-benchmarks-and-dsa-shard-fix.md).
 
 
 ## Benchmarks (NVIDIA RTX A6000 `sm_86`, `1×` 48 GB & `2×` 96 GB PCIe / NVLink 3.0, Zero `cuBLAS` / Zero `NCCL`)
@@ -1915,6 +1961,38 @@ Measured on `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf` (`8.24 GiB`, 29 physical
   - **Exact `ReLU²` column-sparse `ffn_down` (`OP 14 + OP 15`):** Exploits Dory 2.0's measured ~`90.1%` exact-zero post-`ReLU²` MLP activations during `M = 1` decode by transposing `ffn_down` once at load (`[12288, 3072]`, shared with `OP 13` `transpose_left = true` prefill at zero extra memory) and reading only non-zero columns.
   - **Apple M5 Neural Accelerator (`Apple10+`) `W8A8` prefill (`OP 16 + OP 17`):** Under `--quant q8_0`, `gpu.has_nax()` automatically enables block-32 `int8_t × int8_t -> int32_t` `matmul2d` prefill (`q8_0+w8a8`; override with `LUNATIC_DORY_W8A8=0|1`).
   - See the [Dory 2.0 4B Apple Silicon recipe](../recipes/dory2-4b/dory2-4b-apple-silicon.md) (which also records the earlier M4 Max 64 GB head-to-head against NVIDIA's `llama.cpp` fork).
+
+#### NVIDIA DGX Spark (`GB10`, 128 GB UMA, `sm_121a`, 48 SMs, `233.5 GB/s` LPDDR5x)
+
+Measured via `crates/cuda/tests/dory2_real.rs` (`--ctx 32768`, `chunk 512`, `temperature: 0`, 1 slot, `per_loop` KV) on NVIDIA's `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf` (`7.7 GiB`) and official `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` HF directory (`3.3 GiB`, mixed `NVFP4`/`MXFP8`/`BF16`, imported once into `.lunatic-dory2-v2.{gguf,qsc}`).
+
+| Weights (VRAM @ 32K) | `K` | Prefill 512 / 4096 (tok/s) | `M = 1` decode full-logits / greedy `Q8P` (tok/s) | Cold / warm TTFT (ms) |
+|---|---:|---:|---:|---:|
+| BF16 GGUF (`11.5 GiB`) | `1` | `4,876` / **`5,010`** | **`40.0`** | `105` / `26` |
+| BF16 GGUF (`11.5 GiB`) | `2` | `3,351` / **`3,433`** | **`28.4`** | `153` / `38` |
+| BF16 GGUF (`11.5 GiB`) | `3` | `2,518` / **`2,565`** | **`22.0`** | `203` / `48` |
+| BF16 GGUF (`11.5 GiB`) | `4` | `2,071` / **`2,011`** | **`17.8`** | `247` / `59` |
+| NVFP4 cache (`6.3 GiB`) | `1` | `8,544` / **`8,894`** | `89.2` / **`97.6`** | `60` / `13` |
+| NVFP4 cache (`6.3 GiB`) | `2` | `5,765` / **`5,575`** | `60.2` / **`66.4`** | `89` / `17` |
+| NVFP4 cache (`6.3 GiB`) | `3` | `4,383` / **`4,443`** | `48.3` / **`50.3`** | `117` / `23` |
+| NVFP4 cache (`6.3 GiB`) | `4` | `3,482` / **`3,546`** | `39.2` / **`40.5`** | `147` / `29` |
+
+Long-context sweep & mid-context NIAH on the NVFP4 cache (`K = 2` default, greedy `Q8P`, `16` decode steps after prefill):
+
+| Context (`--ctx`) | Prompt tokens | `K` | Prefill tok/s | Prefill time | `M = 1` decode @ ctx (tok/s) | NIAH |
+|---:|---:|---:|---:|---:|---:|---|
+| `8,192` | `7,261` | `2` | `5,370` | `1.35 s` | `59.8` | PASS |
+| `16,384` | `15,261` | `2` | `5,201` | `2.93 s` | `55.6` | PASS |
+| `32,768` | `31,261` | `1` / `2` / `4` | `7,084` / `4,696` / `2,777` | `4.41` / `6.66` / `11.26 s` | `71.7` / `48.8` / `29.8` | PASS |
+| `65,536` | `63,261` | `2` | `3,953` | `16.00 s` | `39.4` | PASS |
+| `131,072` | `127,261` | `2` | `3,018` | `42.17 s` | `28.1` | PASS |
+| `262,144` | `255,261` | `2` | `2,111` | `120.92 s` | `17.9` | PASS |
+
+- **Exact parity:** BF16 GGUF matches NVIDIA's `llama.cpp` fixture **`288/288` greedy steps across `K = 2, 4`** (`0` failures, `0` near ties, worst `|logprob err| = 0.0100`); NVFP4 cache passes **8/8 NIAH** through the full `262,144`-token trained limit and matches `32/32` greedy tokens on the 900-token `chat_long_loops2` prompt.
+- **Hardware-wall roofline (`crates/cuda/src/dory2.rs` + `crates/cuda/cu/dory2_ops.cu`, 0 `ptxas` spills across all 20 kernels on `sm_86`/`sm_120a`/`sm_121a`):**
+  - **M=1 decode** hits **85%** of GB10's zero-overhead weight-only LPDDR5x ceiling (`10.24 ms` vs `8.68 ms` floor at `K = 1`; `15.07 ms` vs `12.60 ms` at `K = 2`): `Q8` @ `98–102%`, `NVFP4` @ `90–94%` (merged same-format projection groups with deferred `part_scales`), `Q8P` screened `lm_head` @ `104%`, `d2_bf16_gemv_f32x` @ `90%`, `d2_ffn_down_sparse_q8` (`Q8_0` transposed `ReLU²`-sparse MLP), `d2_gdp_recur_m1` (`512` threads, `4.9 µs` L2-bound), `d2_adapter_up_add_q8` (fuses `EMIT` + `Q8` GEMV + `RESID`, eliminating 98 graph nodes/tok at `K = 2`), and `d2_attn_decode_hd128_g3` (`100%` of `233.5 GB/s` on f16 KV at `32K–256K`).
+  - **Prefill** runs Blackwell `W4A4` `OMMA.16864` (~`180 TFLOPS`), fused bit-exact `d2_relu2_nvfp4_sm120` (>100% DRAM roof via L2), time-tiled `d2_gdp_conv` (`T = 32`, `92.5%` of DRAM roof), 256-thread `d2_gdp_recur_fast`, single-pass register-cached `DORY2_OP_RESID_NORM`, and 2-stage `cp.async.cg` direct-F16 `HMMA.16816` `gl_attn_prefill_tc` (identity gate).
+  - See the [Dory 2.0 4B DGX Spark recipe](../recipes/dory2-4b/dory2-4b-dgx-spark.md).
 
 ### Dory 2.0 4B (`dory2`) on AMD Radeon 890M (RDNA 3.5 Vulkan)
 

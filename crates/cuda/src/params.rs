@@ -2436,8 +2436,15 @@ pub struct NcDsaTopkGatherArgs {
     pub slot_stride_elems: i32,
     pub sync_idx: i32,
     pub syncs_per_step: i32,
+    /// Local shard key count (`[key_offset, key_offset + shard_len)`); clamps `valid_len + row`.
+    pub shard_len: i32,
+    /// Device position (`const i32* [1]`, 0 => use `base_pos`) so graph-captured decode steps
+    /// recompute the causal `valid_len` per replay instead of reusing the capture-time value.
+    pub pos_ptr: DPtr,
+    pub base_pos: i32,
+    pub _pad_vl: i32,
 }
-const _: () = assert!(std::mem::size_of::<NcDsaTopkGatherArgs>() == 96);
+const _: () = assert!(std::mem::size_of::<NcDsaTopkGatherArgs>() == 120);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2692,3 +2699,148 @@ pub struct GlimmerDf2Args {
     pub f1: f32,
 }
 const _: () = assert!(std::mem::size_of::<GlimmerDf2Args>() == 112);
+
+// ---------------------------------------------------------------------------
+// Dory 2 CUDA engine (`dory2_ops.cu`): kernel argument structs.
+// ---------------------------------------------------------------------------
+
+/// `d2_embed` and the `d2_elem` operation switch. Pointers are f32 rows
+/// `[rows, dim]` unless the operation says otherwise; `out_bf16`, `out_q8` and
+/// `out_ds` carry the `QscLinear` activation copies (0 = not written).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dory2ElemArgs {
+    pub x: DPtr,        // primary input (f32 rows, or token ids for `d2_embed`)
+    pub y: DPtr,        // second input: h_in (NORM mixing), s (RESID/SEAM), z (GATE_NORM), bf16 table (embed)
+    pub z: DPtr,        // third input: cur (SEAM_UPDATE)
+    pub w: DPtr,        // f32 vector [dim]: norm weight / state_update bias / exit gate / gate / ssm_norm
+    pub w2: DPtr,       // f32 vector [dim]: gamma (NORM cond) / softplus(state_alpha) / gate
+    pub w3: DPtr,       // f32 vector [dim]: beta (NORM cond)
+    pub w4: DPtr,       // f32 vector [dim]: input_mix (NORM mixing)
+    pub out: DPtr,      // f32 output [rows, dim] (0 = none)
+    pub out_bf16: DPtr, // bf16 output [rows, dim] (0 = none)
+    pub out_q8: DPtr,   // int8 output [rows, dim] (0 = none)
+    pub out_ds: DPtr,   // float2 output [rows, dim/16] (0 = none)
+    pub rows: i32,
+    pub dim: i32,
+    pub op: i32,        // `DORY2_OP_*`
+    pub flags: i32,     // NORM: bit 0 = cond (`y`/`w2`/`w3`), bit 1 = mixing (`y`/`w4`); RESID: bit 0 = gate `y` by `1 + w`
+    pub group: i32,     // GATE_NORM: group width (`vd / key_heads`)
+    pub eps: f32,
+    pub prior: f32,     // SEAM_EXIT: 1 at loop 0, else 0
+    pub y_stride: i32,  // GATE_NORM: row stride of `y` in f32 elements (0 = `dim`)
+}
+const _: () = assert!(std::mem::size_of::<Dory2ElemArgs>() == 120);
+
+/// DeltaProduct ops (`d2_gdp_conv`, `d2_gdp_prep`, `d2_gdp_recur`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dory2GdpArgs {
+    /// `[v | k | q | z | a | b]` row-0 pointers of the fused DeltaProduct
+    /// projection (each part's column offset folded in).
+    pub proj: [DPtr; 6],
+    pub conv_w: DPtr,   // f32 [conv_dim, conv_kernel]
+    pub tail: DPtr,     // f32 [(conv_kernel - 1) * conv_dim], oldest first, updated in place
+    pub conv: DPtr,     // f32 [rows, conv_dim]
+    pub ssm_a: DPtr,
+    pub dt_bias: DPtr,
+    pub decay: DPtr,    // f32 [rows, val_heads]
+    pub beta: DPtr,     // f32 [rows, householder * val_heads]
+    pub state: DPtr,    // f32 [val_heads * val_dim * key_dim], value-major
+    pub o: DPtr,        // f32 [rows, val_heads * val_dim]
+    pub pstride: [i32; 6], // f32 row strides of the six projection parts
+    pub rows: i32,
+    pub conv_dim: i32,
+    pub conv_kernel: i32,
+    pub householder: i32,
+    pub key_heads: i32,
+    pub key_dim: i32,
+    pub val_heads: i32,
+    pub val_dim: i32,
+    /// Per-part output scales (`1.0` unless the part was merged into a shared
+    /// unscaled NVFP4 matrix so its `weight_scale_2` is deferred to the consumer).
+    pub pscale: [f32; 6],
+}
+const _: () = assert!(std::mem::size_of::<Dory2GdpArgs>() == 200);
+
+/// Attention ops (`d2_kv_write`, `d2_attn_decode`, `d2_attn_reduce`, `d2_attn_prefill`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dory2AttnArgs {
+    pub q: DPtr,        // f32 [rows, ...], row stride `q_stride`
+    pub k: DPtr,        // f32, row stride `k_stride` (part offset folded in)
+    pub v: DPtr,        // f32, row stride `v_stride` (part offset folded in)
+    pub kv_cache: DPtr, // f16 pool `[slot][pos][2][n_kv][head_dim]`
+    pub out: DPtr,      // f32 output [rows, n_head * head_dim]
+    pub part_o: DPtr,   // decode partial outputs [split_k * n_head, head_dim]
+    pub part_ml: DPtr,  // decode partial (max, sum) [split_k * n_head, 2]
+    pub pos: DPtr,      // `const int32_t*`: absolute position of row 0, read on the device so the captured M=1 graph replays at any position
+    pub rows: i32,
+    pub q_stride: i32,
+    pub k_stride: i32,
+    pub v_stride: i32,
+    pub slot: i32,
+    pub kv_len: i32,    // ctx: tokens per KV cache
+    pub n_head: i32,
+    pub n_kv: i32,
+    pub head_dim: i32,
+    pub split_k: i32,
+    pub scale: f32,
+    pub k_scale: f32,
+    pub v_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<Dory2AttnArgs>() == 120);
+
+impl_kargs!(Dory2ElemArgs, Dory2GdpArgs, Dory2AttnArgs, Dory2SparseArgs, Dory2GemvArgs);
+
+/// `ReLU²`-sparse `ffn_down` for `M = 1` decode (`d2_sparse_compact` / `d2_ffn_down_sparse`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dory2SparseArgs {
+    pub x: DPtr,       // f32 [n_ff] (compact input)
+    pub out: DPtr,     // f32 [dim] (gemv output)
+    pub out_idx: DPtr, // u32 [n_ff] active input indices
+    pub out_val: DPtr, // f32 [n_ff] active values
+    pub cnt: DPtr,     // u32 [1] active count
+    pub w: DPtr,       // bf16 or i8 [n_ff, dim] transposed `ffn_down`
+    pub w_scales: DPtr,// f16 [n_ff, dim/32] block scales (Q8_0 sparse path; 0 for BF16)
+    pub part: DPtr,    // f32 [sk, dim] split-K partials (when `sk > 1`)
+    pub dim: i32,      // output width `d`
+    pub n_ff: i32,     // compact input length / transposed row count
+    pub sk: i32,       // split-K over the active list (1 = direct write)
+    pub pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Dory2SparseArgs>() == 80);
+
+/// `y = W x` with `W` a raw BF16 matrix (`[n, k]`) and an F32 activation row
+/// (`d2_bf16_gemv_f32x`, the `M = 1` exact-precision path for BF16 weights).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dory2GemvArgs {
+    pub w: DPtr,   // bf16 [n, k], row-major
+    pub x: DPtr,   // f32 [k]
+    pub out: DPtr, // f32 [n]
+    pub n: i32,
+    pub k: i32,
+}
+const _: () = assert!(std::mem::size_of::<Dory2GemvArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Dory2AdapterArgs {
+    pub ad_raw: u64,       // f32 [rank]
+    pub gate: u64,         // f32 [rank]
+    pub y_in: u64,         // f32 [dim]
+    pub codes: u64,        // i8 [dim, rank] (Q8_0)
+    pub params: u64,       // f16 [dim, rank/32]
+    pub tensor_sc: u64,    // optional f32 [1]
+    pub out_f32: u64,      // optional f32 [dim]
+    pub out_bf16: u64,     // optional bf16 [dim]
+    pub out_q8: u64,       // optional i8 [dim]
+    pub out_ds: u64,       // optional float2 [dim/16]
+    pub dim: i32,
+    pub rank: i32,
+}
+const _: () = assert!(std::mem::size_of::<Dory2AdapterArgs>() == 88);
+unsafe impl KernelArgs for Dory2AdapterArgs {}
+

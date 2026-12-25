@@ -1303,10 +1303,10 @@ fn detect_linux() -> HostInfo {
                                 Some(target)
                             }
                             Some((12, _)) => Some("nvidia-blackwell"),
-                            Some((8, 6)) => Some("nvidia-ampere"),
+                            Some((8, 6 | 9)) => Some("nvidia-ampere"),
                             Some((maj, min)) => {
                                 notes.push(format!(
-                                    "Detected NVIDIA {name} (sm_{maj}{min}), but native CUDA kernels target sm_86, sm_120a, and sm_121a."
+                                    "Detected NVIDIA {name} (sm_{maj}{min}), but native CUDA kernels target sm_86, sm_89, sm_120a, and sm_121a."
                                 ));
                                 None
                             }
@@ -1327,7 +1327,7 @@ fn detect_linux() -> HostInfo {
                         uma_heap_gib: None,
                         detail,
                         cuda_cc: cc,
-                        supports_asr: matches!(cc, Some((12, 0 | 1) | (8, 6))),
+                        supports_asr: matches!(cc, Some((12, 0 | 1) | (8, 6 | 9))),
                     });
                 }
             }
@@ -1728,6 +1728,30 @@ mod tests {
     }
 
     #[test]
+    fn ada_rtx_4090_matches_ampere_audio_rows() {
+        let host = mock_cuda_pair("NVIDIA GeForce RTX 4090", 23.54, (8, 9), "nvidia-ampere", 1);
+        let rows = evaluate_fit(&host, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() });
+        for id in [
+            "cohere-transcribe-2.0",
+            "cohere-transcribe-2.0-nano",
+            "whisper-large-v3",
+            "whisper-large-v3-turbo",
+            "nemotron-3.5-asr",
+            "nemotron-3-diarization",
+        ] {
+            let row = rows.iter().find(|e| e.model.id == id).unwrap_or_else(|| panic!("{id} must be listed on RTX 4090"));
+            assert!(row.status.runnable(), "{id} on RTX 4090: {:?}", row.status);
+        }
+        let tts = evaluate_fit(&host, &ProbeOptions { kind: Some(ModelKind::Tts), show_all: true, ..Default::default() });
+        assert_eq!(
+            tts.iter().filter(|e| e.model.kind == ModelKind::Tts).count(),
+            8,
+            "RTX 4090 must list the four Qwen3-TTS presets x 2 quants"
+        );
+        assert!(evaluate_fit(&host, &ProbeOptions::default()).iter().any(|e| e.model.arch == "hunyuan-dense" && e.status.runnable()));
+    }
+
+    #[test]
     fn diariser_is_runnable_on_apple_amd_intel_and_cuda() {
         let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
         let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
@@ -2045,6 +2069,40 @@ mod tests {
         let at = |ctx| evaluate_fit(&mock_mac(128.0, 96.0), &ProbeOptions { ctx, show_all: true, ..Default::default() });
         assert!(at(262_144).iter().any(|e| e.model.id == "dory2-4b"), "Dory missing at its trained context");
         assert!(at(262_145).iter().all(|e| e.model.id != "dory2-4b"), "Dory listed above its trained context");
+    }
+
+    #[test]
+    fn dory2_runs_on_dgx_spark_and_matches_the_catalog() {
+        let gb10 = mock_sm121_host("NVIDIA GB10", 128.0, 115.2, "nvidia-dgx-spark");
+        for ctx in [32_768, 262_144] {
+            let entries = evaluate_fit(&gb10, &ProbeOptions { ctx, ..Default::default() });
+            let row = |quant: &str| {
+                entries
+                    .iter()
+                    .find(|e| e.model.id == "dory2-4b" && e.quant.name == quant)
+                    .unwrap_or_else(|| panic!("missing dory2-4b/{quant} on DGX Spark at ctx={ctx}"))
+            };
+            let nv = row("NVFP4 (mixed)");
+            assert_eq!(nv.status, FitStatus::Recommended, "NVFP4 (mixed) at ctx={ctx}: {:?}", nv.status);
+            assert_eq!(nv.tp, 1);
+            let bf16 = row("BF16");
+            assert!(bf16.status.runnable(), "BF16 at ctx={ctx}: {:?}", bf16.status);
+            assert_ne!(bf16.status, FitStatus::StreamingMoe);
+            assert_eq!(bf16.tp, 1);
+        }
+        // The catalog rows and this probe stay in lockstep: only `apple-silicon` and
+        // `nvidia-dgx-spark` list Dory 2.0.
+        let n1x = mock_sm121_host("NVIDIA N1X", 128.0, 115.2, "nvidia-n1x");
+        let ampere = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 1);
+        let blackwell = mock_cuda_pair("RTX PRO 6000 Blackwell", 96.0, (12, 0), "nvidia-blackwell", 1);
+        for host in [&n1x, &ampere, &blackwell] {
+            let entries = evaluate_fit(host, &ProbeOptions { ctx: 32_768, show_all: true, ..Default::default() });
+            assert!(
+                entries.iter().all(|e| e.model.id != "dory2-4b"),
+                "dory2-4b listed on {}",
+                host.matched_target_id.unwrap_or("?")
+            );
+        }
     }
 
     #[test]

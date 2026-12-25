@@ -81,17 +81,31 @@ fn tokio_main(
     rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort, default_temperature))
 }
 
-/// The `info` report for a Dory 2 GGUF: shape, the loop settings `serve`
+/// The `info` report for a Dory 2 model: shape, the loop settings `serve`
 /// would use (`Dory2LoopSettings`, which the engine reads too) and the memory
-/// estimate (`dory2_memory_bytes`) for this context length.
-fn dory2_info(name: &str, cfg: &model::dory2::Dory2Config, ctx: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+/// estimate (`dory2_memory_bytes`) for this context length. `weights_bytes`
+/// is the weight figure of a HF checkpoint directory, which keeps its own
+/// formats, in place of the engine's BF16 copies.
+fn dory2_info(
+    name: &str,
+    cfg: &model::dory2::Dory2Config,
+    ctx: usize,
+    weights_bytes: Option<u64>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<String> {
     use model::dory2::{Dory2LayerKind::*, Dory2Quant};
     let model::dory2::Dory2LoopSettings { loops, max_loops, kv_mode } =
         model::dory2::Dory2LoopSettings::from_lookup(cfg.max_loops, lookup)?;
     let quant = Dory2Quant::from_lookup(lookup)?;
     let kv_mode = kv_mode.name();
     let count = |k| cfg.layers.iter().filter(|l| **l == k).count();
-    let bytes = model::dory2::dory2_memory_bytes_quant(cfg, ctx, max_loops, quant);
+    let bytes = match weights_bytes {
+        None => model::dory2::dory2_memory_bytes_quant(cfg, ctx, max_loops, quant),
+        // A HF checkpoint's weights replace the engine's BF16 weight term.
+        Some(w) => {
+            model::dory2::dory2_memory_bytes(cfg, ctx, max_loops) - model::dory2::dory2_weight_bytes(cfg) + w
+        }
+    };
     let gib = bytes as f64 / (1u64 << 30) as f64;
     let q_note = if quant == Dory2Quant::Bf16 { String::new() } else { format!(", quant {}", quant.name()) };
     let mut out = format!(
@@ -103,9 +117,16 @@ fn dory2_info(name: &str, cfg: &model::dory2::Dory2Config, ctx: usize, lookup: &
         cfg.n_embd,
     );
     out += &format!(
-        "\n  loops {loops} (default), max loops {max_loops}, cache mode {kv_mode}{q_note}\n  ctx {ctx} x 1 slot (model limit {})\n  memory  {gib:6.2} GiB ({bytes} bytes, weights + state + scratch)\n",
+        "\n  loops {loops} (default), max loops {max_loops}, cache mode {kv_mode}{q_note}\n  ctx {ctx} x 1 slot (model limit {})\n",
         cfg.n_ctx_train,
     );
+    if let Some(w) = weights_bytes {
+        // The HF cache pair the budget priced: `--bf16` / `--quant bf16` or
+        // `LUNATIC_HF_BF16=1` selects the BF16 copy.
+        let hf = if lookup("LUNATIC_HF_BF16").as_deref() == Some("1") { "BF16" } else { "NVFP4 mixed" };
+        out += &format!("  weights {:6.2} GiB (HF, {hf})\n", w as f64 / (1u64 << 30) as f64);
+    }
+    out += &format!("  memory  {gib:6.2} GiB ({bytes} bytes, weights + state + scratch)\n");
     Ok(out)
 }
 
@@ -243,6 +264,30 @@ fn main() -> Result<()> {
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?);
             if model.is_dir() {
+                if model::dory2_hf::is_dory2_hf_dir(model) {
+                    let ctx = flag("--ctx", 8192) as usize;
+                    let slots = flag("--slots", 1) as usize;
+                    anyhow::ensure!(slots == 1, "Dory 2 supports only 1 slot (got --slots {slots})");
+                    let quant_cli = flag_str("--quant");
+                    // `--bf16` (or `--quant bf16`) prices the BF16 cache pair, as `serve` picks it.
+                    let hf_bf16 = bf16 || quant_cli.as_deref() == Some("bf16");
+                    let budget = model::dory2_hf::estimate_dory2_hf_budget(model, ctx, hf_bf16)?;
+                    let cfg = model::dory2_hf::hf_config(model)?;
+                    let lookup = |k: &str| {
+                        if k == "LUNATIC_DORY_QUANT" && quant_cli.is_some() {
+                            quant_cli.clone()
+                        } else if k == "LUNATIC_HF_BF16" && hf_bf16 {
+                            Some("1".to_string())
+                        } else {
+                            std::env::var(k).ok()
+                        }
+                    };
+                    print!(
+                        "{}",
+                        dory2_info(&model.display().to_string(), &cfg, ctx, Some(budget.weights_bytes), &lookup)?
+                    );
+                    return Ok(());
+                }
                 if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
                     let cfg = model::nemochonk_config::NemoChonkConfig::from_dir(model)?;
                     let ctx = flag("--ctx", 131_072) as usize;
@@ -489,7 +534,7 @@ fn main() -> Result<()> {
                         std::env::var(k).ok()
                     }
                 };
-                print!("{}", dory2_info(&model.display().to_string(), &cfg, ctx, &lookup)?);
+                print!("{}", dory2_info(&model.display().to_string(), &cfg, ctx, None, &lookup)?);
                 return Ok(());
             }
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
@@ -726,15 +771,33 @@ fn main() -> Result<()> {
                 if let Some(info) = info {
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
+                    let vad_flag = args.iter().any(|a| a == "--vad");
+                    let no_vad_flag = args.iter().any(|a| a == "--no-vad");
+                    let vad_model = flag_str("--vad-model");
+                    let vad_opts = lunatic_local::asr::parse_vad_options(&args)?;
+                    let whisper_filter = lunatic_local::asr::parse_whisper_filter_options(&args)?;
                     let diar_device = match lunatic_local::asr::parse_device_arg(device.as_deref())? {
                         lunatic_local::asr::AsrDeviceArg::Gpu(n) => Some(n),
                         _ => None,
                     };
                     serve::http::watch_proxy_parent()?;
+                    let (vad_m, vad_default) = lunatic_local::asr::load_vad(
+                        model_path,
+                        info.family,
+                        vad_flag,
+                        no_vad_flag,
+                        vad_model.as_deref(),
+                    )?;
+                    let vad_cfg = lunatic_local::asr_http::VadConfig {
+                        model: vad_m,
+                        default_enabled: vad_default,
+                        default_options: vad_opts,
+                        default_whisper_filter: whisper_filter,
+                    };
                     let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
                     let name = served_model_name.unwrap_or(info.name);
                     let diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
-                    return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, diar, mode, max_tokens);
+                    return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, diar, vad_cfg, mode, max_tokens);
                 }
             }
             if diarizer_dir.is_some() {
@@ -935,10 +998,16 @@ fn main() -> Result<()> {
             let max_tokens = flag("--max-tokens", 448) as usize;
             let device = flag_str("--device");
             let stdin_jsonl = args.iter().any(|a| a == "--stdin-jsonl");
+            let vad_flag = args.iter().any(|a| a == "--vad");
+            let no_vad_flag = args.iter().any(|a| a == "--no-vad");
+            let vad_model = flag_str("--vad-model");
+            let vad_opts = lunatic_local::asr::parse_vad_options(&args)?;
+            let whisper_filter = lunatic_local::asr::parse_whisper_filter_options(&args)?;
             let diarizer_dir = flag_str("--diarizer");
             let response_format = flag_str("--response-format");
+            let model_info = lunatic_asr::inspect_model(model_dir)?;
             if let Some(d) = &diarizer_dir {
-                check_diarizer(model_dir, lunatic_asr::inspect_model(model_dir)?.as_ref(), Path::new(d), device.as_deref());
+                check_diarizer(model_dir, model_info.as_ref(), Path::new(d), device.as_deref());
                 let refusal = if stdin_jsonl {
                     Some("--diarizer does not work with --stdin-jsonl".to_string())
                 } else {
@@ -960,17 +1029,54 @@ fn main() -> Result<()> {
                 _ => None,
             };
             let mut engine = lunatic_local::asr::load_engine(model_dir, quant_opt.as_deref(), device.as_deref())?;
+            let (vad_m, vad_default) = lunatic_local::asr::load_vad(
+                model_dir,
+                engine.info().family,
+                vad_flag,
+                no_vad_flag,
+                vad_model.as_deref(),
+            )?;
+            let vad_cfg = lunatic_local::asr_http::VadConfig {
+                model: vad_m,
+                default_enabled: vad_default,
+                default_options: vad_opts,
+                default_whisper_filter: whisper_filter,
+            };
             let mut diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
             if stdin_jsonl {
-                run_stdin_jsonl(&mut engine, lang.as_deref(), &mode, max_tokens)?;
+                run_stdin_jsonl(&mut engine, &vad_cfg, lang.as_deref(), &mode, max_tokens)?;
             } else {
                 let wav_path = Path::new(positional.get(2).context("WAV audio path required (or pass --stdin-jsonl)")?);
                 let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
-                let (text, tm) = engine.transcribe(&pcm, &lunatic_asr::TranscribeOptions {
-                    language: lang.clone(), task, mode, max_tokens, ..Default::default()
-                })?;
+                let (text, tm) = if vad_cfg.default_enabled {
+                    let filtered = vad_cfg.model.as_ref().unwrap().filter_speech(&pcm, &vad_cfg.default_options);
+                    if !filtered.speech_detected() {
+                        (String::new(), filtered.silent_timing())
+                    } else {
+                        let (text, mut tm) = engine.transcribe(&filtered.speech_pcm, &lunatic_asr::TranscribeOptions {
+                            language: lang.clone(),
+                            task,
+                            mode,
+                            max_tokens,
+                            whisper_filter: vad_cfg.default_whisper_filter,
+                            ..Default::default()
+                        })?;
+                        filtered.remap_timing(&text, &mut tm);
+                        (text, tm)
+                    }
+                } else {
+                    engine.transcribe(&pcm, &lunatic_asr::TranscribeOptions {
+                        language: lang.clone(),
+                        task,
+                        mode,
+                        max_tokens,
+                        whisper_filter: vad_cfg.default_whisper_filter,
+                        ..Default::default()
+                    })?
+                };
+                let vad_str = if tm.vad_ms > 0.0 { format!(" vad={:.2}ms", tm.vad_ms) } else { String::new() };
                 eprintln!(
-                    "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",
+                    "transcribed {:.2}s in {:.2} ms ({:.1}x RT |{vad_str} mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",
                     tm.audio_s, tm.total_ms, tm.rtfx(), tm.mel_ms, tm.enc_ms, tm.dec_ms, tm.n_tokens
                 );
                 if diarizer_dir.is_some() {
@@ -1154,26 +1260,46 @@ mod tests {
         let cfg_read = model::dory2::Dory2Config::from_gguf(&g).unwrap();
         assert_eq!(cfg_read.layers.len(), cfg.layers.len());
         let none = |_: &str| None;
-        let text = dory2_info("toy", &cfg_read, 4096, &none).unwrap();
+        let text = dory2_info("toy", &cfg_read, 4096, None, &none).unwrap();
         let want = model::dory2::dory2_memory_bytes(&cfg_read, 4096, 4);
         assert!(text.contains("loops 2 (default), max loops 4, cache mode per_loop"), "{text}");
         assert!(text.contains(&format!("({want} bytes")), "{text}");
         assert!(text.contains("ctx 4096 x 1 slot"), "{text}");
+        assert!(!text.contains("(HF"), "{text}");
         let env = |k: &str| match k {
             "LUNATIC_DORY_LOOPS" => Some("3".to_string()),
             "LUNATIC_DORY_MAX_LOOPS" => Some("3".to_string()),
             _ => None,
         };
-        let text = dory2_info("toy", &cfg_read, 4096, &env).unwrap();
+        let text = dory2_info("toy", &cfg_read, 4096, None, &env).unwrap();
         let want = model::dory2::dory2_memory_bytes(&cfg_read, 4096, 3);
         assert!(text.contains("loops 3 (default), max loops 3"), "{text}");
         assert!(text.contains(&format!("({want} bytes")), "{text}");
         let bad = |k: &str| (k == "LUNATIC_DORY_KV_MODE").then(|| "last_loop".to_string());
         // The same refusal `serve` gives at load.
-        let err = dory2_info("toy", &cfg_read, 4096, &bad).unwrap_err();
+        let err = dory2_info("toy", &cfg_read, 4096, None, &bad).unwrap_err();
         assert!(err.to_string().contains(model::dory2::DORY2_LAST_LOOP_UNSUPPORTED), "{err}");
         let too_many = |k: &str| (k == "LUNATIC_DORY_LOOPS").then(|| "5".to_string());
-        assert!(dory2_info("toy", &cfg_read, 4096, &too_many).is_err());
+        assert!(dory2_info("toy", &cfg_read, 4096, None, &too_many).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dory2_info_reports_weights_from_the_hf_dir() {
+        let dir = std::env::temp_dir().join(format!("dory2-info-hf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("toy.gguf");
+        model::dory2::write_toy_dory2_gguf(&path, &model::dory2::Dory2ToyOpts { seed: 1, logit_bias: None }).unwrap();
+        let g = gguf::Gguf::open(&path).unwrap();
+        let cfg = model::dory2::Dory2Config::from_gguf(&g).unwrap();
+        let none = |_: &str| None;
+        let text = dory2_info("toy", &cfg, 4096, Some(1 << 30), &none).unwrap();
+        assert!(text.contains("1.00 GiB (HF, NVFP4 mixed)"), "{text}");
+        let want = model::dory2::dory2_memory_bytes(&cfg, 4096, 4) - model::dory2::dory2_weight_bytes(&cfg) + (1 << 30);
+        assert!(text.contains(&format!("({want} bytes")), "{text}");
+        let hf_bf16 = |k: &str| (k == "LUNATIC_HF_BF16").then(|| "1".to_string());
+        let text = dory2_info("toy", &cfg, 4096, Some(1 << 30), &hf_bf16).unwrap();
+        assert!(text.contains("1.00 GiB (HF, BF16)"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

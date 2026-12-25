@@ -1788,7 +1788,12 @@ impl NemoChonkCuda {
             }
         }
 
-        if let Some((ep, off, _, stride)) = shard {
+        if let Some((ep, off, len, stride)) = shard {
+            // The gather kernel derives row `r`'s valid local key count as
+            // `clamp(pos + 1 - key_offset + r, 0, shard_len)` from the *device* position (so
+            // CUDA-graph replays stay exact) — reading `sc[0..valid_len + r]` from a
+            // `score_stride`-wide u16 row. Without the `shard_len` clamp the radix scan runs past
+            // the local shard (and past `dsa_scores_local`) at long contexts.
             // Exchange the local top-K lists and merge them into the identical global top-K.
             let mut ga = NcDsaTopkGatherArgs {
                 state: ep.state_ptr,
@@ -1804,10 +1809,14 @@ impl NemoChonkCuda {
                 k_local: topk as i32,
                 score_stride: stride as i32,
                 key_offset: off as i32,
-                valid_len: (base_pos + 1) as i32 - off as i32,
+                valid_len: (base_pos as i64 + 1 - off as i64) as i32,
                 slot_stride_elems: ep.slot_stride_elems as i32,
                 sync_idx,
                 syncs_per_step: ep.syncs_per_step,
+                shard_len: len as i32,
+                pos_ptr,
+                base_pos: base_pos as i32,
+                _pad_vl: 0,
             };
             unsafe {
                 self.kernels.launch(
@@ -3909,6 +3918,8 @@ impl NemoChonkCuda {
         Ok(next_tok[0] as u32)
     }
 
+    /// Propose up to `max_draft` (`1..=3`) tokens using `mtp_layers.0` unrolled across depth `1..=3`,
+    /// refreshing any previously accepted draft slots with exact teacher-forced target hidden states first.
     /// Propose up to `max_draft` (`1..=3`) tokens using `mtp_layers.0` unrolled across depth `1..=3`,
     /// refreshing any previously accepted draft slots with exact teacher-forced target hidden states first.
     fn draft_mtp_tokens(&mut self, cur_tok: u32, max_draft: usize, refresh_toks: &[u32]) -> Result<Vec<u32>> {
