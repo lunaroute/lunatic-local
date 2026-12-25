@@ -980,6 +980,18 @@ stacked `.qsc` parts took the GGUF toy `tg16` from `3193 -> 3579 tok/s` (TP=1, `
 Recipe: [`recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md`](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md) §5.
 
 
+**Re-measured short/long context (4× RTX 3090 `TP=4`, consolidated checkpoint, 2026-12-25):**
+`pp1024 2,582` / `pp4096 2,662 tok/s`, plain `tg128 212.0 tok/s` (`4.7 ms/tok`), MTP depth-3 `tg128 219.5 tok/s`;
+cold `--agentic-bench` prefill `16K 2,530` / `32K 2,489` / `128K 1,934 tok/s` (`67.8 s` TTFT) with decode
+`170/172/167 tok/s` plain and `163/158/159 tok/s` MTP depth-3 and warm append-hit TTFT `77/83/98 ms`;
+`--maxctx-bench` decode `128K 181.1 (MTP) / 168.8 (plain)`, `256K 188.3 / 159.1`, `512K 149.5 / 143.4`,
+`1M 137.7 / 111.2 tok/s` (`21.78`/`20.20 GiB` per card at 1M). `--niah 16384` and `--niah 131072` PASS.
+Long-context retrieval needed a **DSA sharded top-K fix**: `nc_dsa_topk_gather` took an unclamped,
+host-baked `valid_len` (OOB past `dsa_scores_local`, and stale on CUDA-graph replays) — it now derives
+`valid_len = clamp(pos + 1 - key_offset + row, 0, shard_len)` from the device position. Full tables:
+[`recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md`](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md) §4.1–4.2.
+
+
 ## Benchmarks (NVIDIA RTX A6000 `sm_86`, `1×` 48 GB & `2×` 96 GB PCIe / NVLink 3.0, Zero `cuBLAS` / Zero `NCCL`)
 
 Measured live on full-power `300 W` `2× NVIDIA RTX A6000` (`sm_86`, 84 SMs, 48 GB GDDR6/card, un-nerfed `154.1 TFLOPS` BF16→FP32 / `308.6 TOPS` INT8, PCIe Gen4 x16 & `NV4` NVLink 3.0 `112.5 GB/s`) against clean upstream `llama.cpp` `3a4d304` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86`). Dynamic 48/96 GiB VRAM policies (auto `TP=1` VRAM PLE, VRAM `token_embd`, auto `chunk=2048` MoE / `1024` dense, `4` GPU `PrefixSlot`s), `ink2_w8a16_hmma_bf16_128x128` + bit-exact `NVFP4→BF16` HMMA MoE (`+73%` Inkling `pp4096`), header-cached 2-stage `IMMA.16832`, single-buffered `cp.async.cg` `qsc_moe_w13_nvfp4_hmma`, single-wave `3 CTAs/SM` `q4_gdn_chunk16_tc`, NVLink-first device pairing + 3-way `DirectPush`/`PeerDmaBf16`/`PeerDmaFp8` auto-selection, and dense PCIe Copy-Engine DMA overlap run out of the box with zero env flags. See [`docs/superpowers/specs/2026-12-09-rtx-a6000-sm86-benchmarks.md`](./superpowers/specs/2026-12-09-rtx-a6000-sm86-benchmarks.md) and [`recipes/*/*-rtx-a6000.md`](../recipes/flint-v1.1/flint-v1.1-rtx-a6000.md).
