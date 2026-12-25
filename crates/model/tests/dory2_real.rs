@@ -371,6 +371,20 @@ impl Forward for GpuRun<'_> {
 #[cfg(feature = "vulkan")]
 const METAL_CHUNK: usize = model::dory2::DORY2_DEFAULT_CHUNK;
 
+/// The one case and step of `dory2_metal_matches_llama` held to
+/// `ROUNDED_STEP_TOL` against the CPU reference instead of `LOGPROB_TOL`.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+const ROUNDED_STEP: (&str, usize) = ("chat_thinking_loops1", 0);
+/// Limit for `ROUNDED_STEP`. The step follows a 27-token batch whose multiplies
+/// round operands to f16, so harmless changes move it. Measured on an M4 Max
+/// with two other implementations of the recurrence, its output scaled by 1 to
+/// 64 float steps (64 draws each): sd up to 0.00197, mean 0.0027 from the CPU
+/// value, largest miss 0.0081. 0.0027 + 3.7 sd = 0.010. The engine at 44172ec
+/// measures 0.0046. `dory2_metal_steps_match_cpu` holds the same prompt at
+/// 0.001 without the rounding.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+const ROUNDED_STEP_TOL: f32 = 0.010;
+
 /// Task 9: the Metal engine on every fixture case, 1-4 loops.
 ///
 /// Every case: the Metal argmax equals the fixture's token at every step
@@ -380,7 +394,8 @@ const METAL_CHUNK: usize = model::dory2::DORY2_DEFAULT_CHUNK;
 /// with `half_operands_in_batches` and the same batch partition, because
 /// llama.cpp's batched multiply rounds activations to bfloat16 and its
 /// logprobs there sit 0.006-0.019 from exact arithmetic (see
-/// `dory2_cpu_half_prefill_within_tolerance`).
+/// `dory2_cpu_half_prefill_within_tolerance`). One step, `ROUNDED_STEP`, is
+/// held to `ROUNDED_STEP_TOL` instead.
 ///
 /// The Metal runs come first and the engine is dropped before the CPU
 /// reference opens, so the two never hold the model at the same time.
@@ -443,17 +458,27 @@ fn dory2_gpu_matches_llama() {
         "case", "steps", "exact", "ties", "|d fix|", "|d cpu|", "held to", "result"
     );
     let mut failed = Vec::new();
+    let mut exceptions = 0;
     for ((c, m), r) in all.iter().zip(&metal).zip(&reference) {
         assert_eq!(m.steps, c.generated.len(), "{}: Metal steps", c.name);
         assert_eq!(r.steps, m.steps, "{}: CPU reference steps", c.name);
         let mut bad = m.failures.clone();
         let mut worst_cpu = 0f32;
+        let mut exception = None;
         for i in 0..m.steps {
             let d = (m.top5_lp[i][0] - r.top5_lp[i][0]).abs();
+            let mut tol = LOGPROB_TOL;
+            if (c.name.as_str(), i) == ROUNDED_STEP {
+                assert!(!is_raw(c), "{}: raw cases are held to the fixture", c.name);
+                assert_eq!((c.prompt.len(), &c.batch_boundaries[..]), (27, &[0][..]), "{}: prompt batch", c.name);
+                tol = ROUNDED_STEP_TOL;
+                exceptions += 1;
+                exception = Some(d);
+            }
             if !(d <= worst_cpu) {
                 worst_cpu = d;
             }
-            if !is_raw(c) && !(d <= LOGPROB_TOL) {
+            if !is_raw(c) && !(d <= tol) {
                 bad.push(format!(
                     "step {i}: Metal logprob {:.5} vs half-mode CPU {:.5} (diff {d:.5})",
                     m.top5_lp[i][0], r.top5_lp[i][0]
@@ -471,6 +496,9 @@ fn dory2_gpu_matches_llama() {
             if is_raw(c) { "fixture" } else { "CPU" },
             if bad.is_empty() { "pass" } else { "FAIL" }
         );
+        if let Some(d) = exception {
+            println!("  exception: step {} |d cpu| {d:.5} held to {ROUNDED_STEP_TOL}, other steps to {LOGPROB_TOL}", ROUNDED_STEP.1);
+        }
         for b in &bad {
             println!("  FAIL {}: {b}", c.name);
         }
@@ -478,6 +506,7 @@ fn dory2_gpu_matches_llama() {
             failed.push(c.name.clone());
         }
     }
+    assert_eq!(exceptions, 1, "{ROUNDED_STEP:?} must match exactly one step");
     assert!(failed.is_empty(), "Metal cases outside tolerance: {failed:?}");
 }
 
