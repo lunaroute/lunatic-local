@@ -2081,8 +2081,14 @@ impl Engine {
                         "Dory 2 is text only without a drafter"
                     );
                     let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
-                    let opts = model::dory2_gpu::Dory2Opts::from_lookup(ctx as usize, cfg.max_loops, &|k| std::env::var(k).ok())?;
-                    let engine = model::dory2_gpu::Dory2Gpu::new(&gpu, &g, &sc, opts)?;
+                    let lookup = |k: &str| std::env::var(k).ok();
+                    let opts = model::dory2_gpu::Dory2Opts::from_lookup(ctx as usize, cfg.max_loops, &lookup)?;
+                    let quant = if bf16 {
+                        model::dory2::Dory2Quant::Bf16
+                    } else {
+                        model::dory2::Dory2Quant::from_lookup(&lookup)?
+                    };
+                    let engine = model::dory2_gpu::Dory2Gpu::new_with_quant(&gpu, &g, &sc, opts, quant)?;
                     // Both of the template's stop ids (`</s>` and `<|im_end|>`), whichever the file
                     // declares as `eos_token_id`.
                     (ModelGraph::Dory2(Box::new(engine)), cfg.eos_ids.clone())
@@ -2405,7 +2411,11 @@ impl Engine {
                         return nc.backend_summary();
                     }
                     if let ModelGraph::Dory2(d) = graph {
-                        return format!("{rt} (dory2/per_loop, {} loops, max {})", d.default_loops(), d.max_loops());
+                        let q = d.quant();
+                        if q == model::dory2::Dory2Quant::Bf16 {
+                            return format!("{rt} (dory2/per_loop, {} loops, max {})", d.default_loops(), d.max_loops());
+                        }
+                        return format!("{rt} (dory2/per_loop, {}, {} loops, max {})", q.name(), d.default_loops(), d.max_loops());
                     }
                     return rt.into();
                 }

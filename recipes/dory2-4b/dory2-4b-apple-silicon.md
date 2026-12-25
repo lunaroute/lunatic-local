@@ -49,6 +49,7 @@ Dory runs 1 to 4 loops per request. The model card recommends 2 as the default, 
 | `LUNATIC_DORY_LOOPS` | Server default loop count. Default 2. |
 | `LUNATIC_DORY_MAX_LOOPS` | Highest loop count the server accepts, and the size of the state it reserves. Default 4. Lowering it reduces memory. |
 | `LUNATIC_DORY_KV_MODE` | Only `per_loop` is accepted. `last_loop` fails at load. |
+| `--quant` / `LUNATIC_DORY_QUANT` | Execution weight precision: `bf16` (default, exact as stored), `q8_0` (8-bit on-load quantization, `4.47 GiB` at 4K, `~2.3×` decode) or `q4_1` (4-bit trunk + `Q8_0` head/adapters, `3.19 GiB` at 4K, `~3.3×` decode). |
 | `num_loops` in a request | Loop count for that request: an integer from 1 to `LUNATIC_DORY_MAX_LOOPS`. Accepted on `/v1/completions`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. `vllm_xargs.num_loops` is accepted as an alias. |
 
 A request without `num_loops` runs at the server default. A value outside the range, or one that is not an integer, gets HTTP 400. Changing the loop count between requests discards the cached prompt state, so the next request reprocesses its whole prompt. `/v1/decisions` and `/v1/systemone` always run at the server default. The engine has one KV lane, so a request that does not extend the cached conversation — a decision, or a chat at a different `num_loops` — drops the cached prompt state; the next chat turn reprocesses its whole prompt. A harness that interleaves decisions between turns therefore gets no prefix reuse on this model.
@@ -101,13 +102,21 @@ These are measured figures, not estimates.
 - Load averages (1 minute) read immediately before each run: 3.5 to 5.9. Other work on the machine was not controlled beyond that, and the spread within some cells (for example decode at 2 and 3 loops) reflects it.
 - Reproduce with `tools/dory2_reference/bench.py`.
 
-**Apple M4, 16 GB, macOS 26.6** (same prompt, method and `bench.py` settings, `lunatic-local` only, three runs each; spread under 1% in every cell; measured after the fused MPP prefill, register-resident DeltaProduct recurrence and recorded decode graph):
+**Apple M4, 16 GB, macOS 26.6** (same prompt, method and `bench.py` settings, `lunatic-local` only, three runs per cell; spread under 1.5% in every cell; measured with fused Metal 4 `MPP` prefill, register-resident DeltaProduct recurrence, recorded decode graph, exact `ReLU²` column-sparse `ffn_down` and `--quant`):
 
-| Loops | Prefill (tokens/s) | Decode (tokens/s) | Time to first token |
-| ---: | ---: | ---: | ---: |
-| 1 | 491 (487-491) | 13.6 (13.6-13.7) | 1.83 s |
-| 2 | 336 (336-336) | 9.7 (9.7-9.7) | 2.68 s |
-| 3 | 256 (255-256) | 7.5 (7.5-7.5) | 3.52 s |
-| 4 | 206 (206-206) | 6.1 (6.1-6.1) | 4.36 s |
+| Loops | Precision (`--ctx 4096` memory) | Prefill (tokens/s) | Decode (tokens/s) | Time to first token |
+| ---: | :--- | :--- | :--- | ---: |
+| 1 | `bf16` (`8.31 GiB`) | 454 (454-454) | 16.9 (16.9-16.9) | 1.98 s |
+| 2 | `bf16` (`8.31 GiB`) | 311 (311-311) | 11.9 (11.9-11.9) | 2.89 s |
+| 3 | `bf16` (`8.31 GiB`) | 236 (236-236) | 9.2 (9.2-9.2) | 3.81 s |
+| 4 | `bf16` (`8.31 GiB`) | 191 (191-191) | 7.5 (7.5-7.5) | 4.72 s |
+| 1 | `--quant q8_0` (`4.47 GiB`) | 445 (442-445) | 30.1 (30.0-30.2) | 2.02 s |
+| 2 | `--quant q8_0` (`4.47 GiB`) | 304 (304-305) | 21.2 (21.1-21.3) | 2.96 s |
+| 3 | `--quant q8_0` (`4.47 GiB`) | 232 (232-232) | 16.4 (16.3-16.4) | 3.89 s |
+| 4 | `--quant q8_0` (`4.47 GiB`) | 187 (187-187) | 13.3 (13.3-13.3) | 4.82 s |
+| 1 | `--quant q4_1` (`3.19 GiB`) | 453 (453-453) | 42.9 (42.8-43.0) | 1.99 s |
+| 2 | `--quant q4_1` (`3.19 GiB`) | 310 (310-310) | 30.8 (30.5-30.8) | 2.90 s |
+| 3 | `--quant q4_1` (`3.19 GiB`) | 236 (236-236) | 23.8 (23.8-24.1) | 3.82 s |
+| 4 | `--quant q4_1` (`3.19 GiB`) | 190 (190-190) | 19.7 (19.5-19.7) | 4.74 s |
 
-`info` estimates 8.31 GiB at `--ctx 4096`, so the model fits on a 16 GB Mac (the M4 Max table above was measured at commit `350ac58` before those kernel changes). Prefill reaches ~92% of the base M4's 10-core matrix FLOP peak (`3.48 TFLOP/s`), and decode reaches ~100 GB/s effective weight bandwidth against the 120 GB/s LPDDR5X ceiling (reading `7.25–16.25 GB` of BF16 weights per token across 1–4 loops).
+(The M4 Max table above was measured at commit `350ac58` before those kernel changes.) Exact `ReLU²` column-sparse `ffn_down` skips the ~90% zero MLP channels in `M=1` decode across all three precisions, raising lossless `bf16` decode by 28% (`9.3 -> 11.9 tok/s` at 2 loops) while `--quant q8_0` (`21.2 tok/s`, `2.28×`) and `--quant q4_1` (`30.8 tok/s`, `3.31×`) cut DRAM weight traffic and unified memory (`4.47` / `3.19 GiB`).

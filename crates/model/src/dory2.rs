@@ -424,6 +424,85 @@ pub fn dory2_memory_bytes(cfg: &Dory2Config, ctx: usize, max_loops: usize) -> u6
     weights + (cond * 4) as u64 + kv + states * (1 + DORY2_ANCHOR_RING as u64) + scratch
 }
 
+/// Execution weight precision for [`crate::dory2_gpu::Dory2Gpu`]:
+/// - `Bf16`: exact BF16 as stored (default).
+/// - `Q8_0`: 8-bit block-32 symmetric (`34 B / 32` weights).
+/// - `Q4_1`: 4-bit block-32 asymmetric (`20 B / 32` weights) on trunk mixers/MLPs,
+///   with `output.weight`, `state_update` and loop adapters kept in `Q8_0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dory2Quant {
+    #[default]
+    Bf16,
+    Q8_0,
+    Q4_1,
+}
+
+impl Dory2Quant {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Q8_0 => "q8_0",
+            Self::Q4_1 => "q4_1",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "bf16" => Ok(Self::Bf16),
+            "q8_0" | "q8" => Ok(Self::Q8_0),
+            "q4_1" | "q4" => Ok(Self::Q4_1),
+            other => bail!("unsupported Dory 2 --quant / LUNATIC_DORY_QUANT {other:?} (expected bf16, q8_0 or q4_1)"),
+        }
+    }
+
+    pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        match lookup("LUNATIC_DORY_QUANT") {
+            None => Ok(Self::Bf16),
+            Some(v) => Self::parse(&v),
+        }
+    }
+}
+
+/// Memory estimate matching [`dory2_memory_bytes`] for `Bf16`, or the reduced
+/// GPU weight footprint when quantized on load to `Q8_0` or `Q4_1`.
+pub fn dory2_memory_bytes_quant(cfg: &Dory2Config, ctx: usize, max_loops: usize, quant: Dory2Quant) -> u64 {
+    let base = dory2_memory_bytes(cfg, ctx, max_loops);
+    if quant == Dory2Quant::Bf16 {
+        return base;
+    }
+    let c = cfg;
+    let (d, v, ff, r) = (c.n_embd, c.n_vocab, c.n_ff, c.adapter_rank);
+    let (qd, kvd) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+    let m = c.gdp_householder;
+    let (kd, hv) = (c.gdp_key_heads * c.gdp_key_dim, c.gdp_val_heads);
+    let vd = hv * c.gdp_val_dim;
+    let gdp_rows = kd + m * kd + m * vd + vd + hv + m * hv;
+
+    let mut q8_elems = v * d /* output */ + d * d /* state_update */;
+    let mut trunk_elems = 0usize;
+    for (p, kind) in c.layers.iter().enumerate() {
+        if p >= c.n_input {
+            q8_elems += 2 * d * r;
+        }
+        match kind {
+            Dory2LayerKind::Mlp => trunk_elems += 2 * d * ff,
+            Dory2LayerKind::Attn => trunk_elems += 2 * d * qd + 2 * d * kvd,
+            Dory2LayerKind::Gdp => trunk_elems += d * gdp_rows + vd * d,
+        }
+    }
+    let old_mat_bytes = ((q8_elems + trunk_elems + v * d) * 2) as u64;
+    let q8_bytes = |elems: usize| ((elems / 32) * 34) as u64;
+    let q41_bytes = |elems: usize| ((elems / 32) * 20) as u64;
+    // `token_embd` is demand-paged on the host (only active vocabulary rows fault in).
+    let emb_working = ((v * d * 2) as u64).min(64 << 20);
+    let new_mat_bytes = match quant {
+        Dory2Quant::Bf16 => old_mat_bytes,
+        Dory2Quant::Q8_0 => q8_bytes(q8_elems + trunk_elems) + emb_working,
+        Dory2Quant::Q4_1 => q8_bytes(q8_elems) + q41_bytes(trunk_elems) + emb_working,
+    };
+    base.saturating_sub(old_mat_bytes) + new_mat_bytes
+}
+
 // ---------------------------------------------------------------------------
 // CPU reference forward
 // ---------------------------------------------------------------------------

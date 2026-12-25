@@ -802,3 +802,55 @@ fn pre_gen_end_anchor_serves_next_turn() {
     let d = max_abs_diff(&l, &want);
     assert!(d <= SAME_PARTITION_TOL, "turn 2 differs from a cold run with the same partition by {d:e}");
 }
+
+#[test]
+fn quant_q8_0_and_q4_1_prefill_and_decode_track_bf16() {
+    use model::dory2::{dory2_memory_bytes_quant, Dory2Quant};
+
+    assert_eq!(Dory2Quant::parse("bf16").unwrap(), Dory2Quant::Bf16);
+    assert_eq!(Dory2Quant::parse("q8_0").unwrap(), Dory2Quant::Q8_0);
+    assert_eq!(Dory2Quant::parse("q4_1").unwrap(), Dory2Quant::Q4_1);
+    assert!(Dory2Quant::parse("bogus").is_err());
+
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let b16 = dory2_memory_bytes_quant(&t.cfg, 2048, 4, Dory2Quant::Bf16);
+    let bq8 = dory2_memory_bytes_quant(&t.cfg, 2048, 4, Dory2Quant::Q8_0);
+    let bq4 = dory2_memory_bytes_quant(&t.cfg, 2048, 4, Dory2Quant::Q4_1);
+    assert!(b16 > bq8 && bq8 > bq4, "expected Bf16 ({b16}) > Q8_0 ({bq8}) > Q4_1 ({bq4})");
+
+    let ids = prompt();
+    let mut e_bf = Dory2Gpu::new_with_quant(&gpu, &t.g, &t.sc, opts(2, 4, 32), Dory2Quant::Bf16).unwrap();
+    let bf_pf = e_bf.prefill(&gpu, &ids).unwrap();
+    let bf_st = e_bf.step(&gpu, 25).unwrap();
+
+    let cosine = |a: &[f32], b: &[f32]| -> f32 {
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        (dot / (na.sqrt() * nb.sqrt())) as f32
+    };
+
+    for (q, min_cos) in [(Dory2Quant::Q8_0, 0.995f32), (Dory2Quant::Q4_1, 0.75)] {
+        let mut eq = Dory2Gpu::new_with_quant(&gpu, &t.g, &t.sc, opts(2, 4, 32), q).unwrap();
+        assert_eq!(eq.quant(), q);
+        let q_pf = eq.prefill(&gpu, &ids).unwrap();
+        let q_st = eq.step(&gpu, 25).unwrap();
+
+        // Step-by-step decode (`OP 12` + `OP 14/15` sparse `ffn_down`) must agree with prefill (`OP 13`).
+        let mut eq_dec = Dory2Gpu::new_with_quant(&gpu, &t.g, &t.sc, opts(2, 4, 32), q).unwrap();
+        let mut dec_last = Vec::new();
+        for &tok in &ids {
+            dec_last = eq_dec.step(&gpu, tok).unwrap();
+        }
+        let d_self = max_abs_diff(&q_pf, &dec_last);
+        let cos_pf = cosine(&q_pf, &bf_pf);
+        let cos_st = cosine(&q_st, &bf_st);
+        println!("{q:?}: self prefill-vs-step diff {d_self:.3e}, cos vs BF16 prefill {cos_pf:.5} step {cos_st:.5}");
+        assert!(d_self <= BATCH_TOL, "{q:?}: prefill vs step diff {d_self:e} > {BATCH_TOL:e}");
+        assert!(cos_pf >= min_cos && cos_st >= min_cos, "{q:?}: cosine vs BF16 ({cos_pf}, {cos_st}) < {min_cos}");
+    }
+}

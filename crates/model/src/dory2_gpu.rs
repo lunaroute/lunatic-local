@@ -20,8 +20,9 @@
 //! batches are encoded afresh each time.
 
 use crate::dory2::{
-    gdp_dims, tensor_f32, Dory2CondTables, Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2LoopSettings, Dory2Visit,
-    DORY2_ANCHOR_RING, DORY2_DEFAULT_CHUNK, DORY2_LAST_LOOP_UNSUPPORTED, L2_EPS,
+    dory2_memory_bytes, gdp_dims, tensor_f32, Dory2CondTables, Dory2Config, Dory2KvMode, Dory2LayerKind,
+    Dory2LoopSettings, Dory2Quant, Dory2Visit, DORY2_ANCHOR_RING, DORY2_DEFAULT_CHUNK, DORY2_LAST_LOOP_UNSUPPORTED,
+    L2_EPS,
 };
 use crate::sample::{argmax, sample as sample_tok, Rng, SampleCfg};
 use anyhow::{bail, ensure, Context, Result};
@@ -331,6 +332,16 @@ const MM_RELU2_OUT: u32 = 4;
 const MM_RESID_ADD: u32 = 5;
 const MM_SPLIT3_F32: u32 = 6;
 
+const MM_FLAG_GATED: u32 = 1;
+const MM_FLAG_W_TRANSPOSED: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wfmt {
+    Bf16 = 0,
+    Q8_0 = 1,
+    Q4_1 = 2,
+}
+
 /// Words the shared KV write and attention kernels can address: they index
 /// the KV pool as `(slot * ctx + pos) * n_kv * head_dim` in 32-bit `uint`,
 /// counting u32 words (two f16 each; a position's K and V take
@@ -399,42 +410,225 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
-/// A BF16 weight matrix `rows × k` from the sidecar.
+/// Tiled parallel transpose of a `[rows, k]` BF16 byte slice (`rows * k * 2` bytes) into `[k, rows]`.
+fn transpose_bf16_bytes(src: &[u8], rows: usize, k: usize) -> Vec<u8> {
+    assert_eq!(src.len(), rows * k * 2);
+    let mut dst = vec![0u8; rows * k * 2];
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(12);
+    let chunk_k = k.div_ceil(n_threads).max(32);
+    std::thread::scope(|s| {
+        let mut rem = dst.as_mut_slice();
+        let mut k0 = 0usize;
+        while k0 < k {
+            let cnt = chunk_k.min(k - k0);
+            let (out_slice, rest) = rem.split_at_mut(cnt * rows * 2);
+            rem = rest;
+            s.spawn(move || {
+                const T: usize = 32;
+                for rb in (0..rows).step_by(T) {
+                    let r_end = (rb + T).min(rows);
+                    for cb in (0..cnt).step_by(T) {
+                        let c_end = (cb + T).min(cnt);
+                        for r in rb..r_end {
+                            let s_row = r * k;
+                            for c_loc in cb..c_end {
+                                let c = k0 + c_loc;
+                                let si = (s_row + c) * 2;
+                                let di = (c_loc * rows + r) * 2;
+                                out_slice[di] = src[si];
+                                out_slice[di + 1] = src[si + 1];
+                            }
+                        }
+                    }
+                }
+            });
+            k0 += cnt;
+        }
+    });
+    dst
+}
+
+/// Parallel quantization of `[st_rows, st_cols]` BF16 little-endian bytes (`st_cols % 32 == 0`)
+/// into `.qsc`-layout `Q8_0` or `Q4_1` `(codes, params)` without allocating an f32 matrix.
+fn quantize_bf16_bytes(src: &[u8], st_rows: usize, st_cols: usize, wfmt: Wfmt) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(src.len(), st_rows * st_cols * 2);
+    assert!(st_cols.is_multiple_of(32));
+    let nb = st_cols / 32;
+    let (code_row_b, param_row_u16) = match wfmt {
+        Wfmt::Q8_0 => (st_cols, nb),
+        Wfmt::Q4_1 => (st_cols / 2, nb * 2),
+        Wfmt::Bf16 => unreachable!(),
+    };
+    let mut codes = vec![0u8; st_rows * code_row_b];
+    let mut params = vec![0u16; st_rows * param_row_u16];
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(12);
+    let chunk_r = st_rows.div_ceil(n_threads).max(1);
+    std::thread::scope(|s| {
+        let mut c_rest = codes.as_mut_slice();
+        let mut p_rest = params.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < st_rows {
+            let cnt = chunk_r.min(st_rows - r0);
+            let (cc, ct) = c_rest.split_at_mut(cnt * code_row_b);
+            let (pc, pt) = p_rest.split_at_mut(cnt * param_row_u16);
+            c_rest = ct;
+            p_rest = pt;
+            let s_slice = &src[r0 * st_cols * 2..(r0 + cnt) * st_cols * 2];
+            s.spawn(move || {
+                let mut sb = [0.0f32; 32];
+                for r in 0..cnt {
+                    let sr = &s_slice[r * st_cols * 2..(r + 1) * st_cols * 2];
+                    let cr = &mut cc[r * code_row_b..(r + 1) * code_row_b];
+                    let pr = &mut pc[r * param_row_u16..(r + 1) * param_row_u16];
+                    for b in 0..nb {
+                        let blk = &sr[b * 64..(b + 1) * 64];
+                        for (j, pair) in blk.as_chunks::<2>().0.iter().enumerate() {
+                            sb[j] = f32::from_bits((u16::from_le_bytes(*pair) as u32) << 16);
+                        }
+                        if wfmt == Wfmt::Q8_0 {
+                            let mut amax = 0.0f32;
+                            for &v in &sb {
+                                amax = amax.max(v.abs());
+                            }
+                            let d_h = half::f16::from_f32(amax * (1.0 / 127.0));
+                            pr[b] = d_h.to_bits();
+                            let d = d_h.to_f32();
+                            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                            let cb = &mut cr[b * 32..(b + 1) * 32];
+                            for j in 0..32 {
+                                cb[j] = (sb[j] * inv_d).round().clamp(-127.0, 127.0) as i8 as u8;
+                            }
+                        } else {
+                            let mut vmin = f32::INFINITY;
+                            let mut vmax = f32::NEG_INFINITY;
+                            for &v in &sb {
+                                vmin = vmin.min(v);
+                                vmax = vmax.max(v);
+                            }
+                            let d_h = half::f16::from_f32((vmax - vmin) * (1.0 / 15.0));
+                            let m_h = half::f16::from_f32(vmin);
+                            pr[b * 2] = d_h.to_bits();
+                            pr[b * 2 + 1] = m_h.to_bits();
+                            let d = d_h.to_f32();
+                            let m = m_h.to_f32();
+                            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                            let cb = &mut cr[b * 16..(b + 1) * 16];
+                            for j in 0..16 {
+                                let q0 = ((sb[j] - m) * inv_d).round().clamp(0.0, 15.0) as u8;
+                                let q1 = ((sb[j + 16] - m) * inv_d).round().clamp(0.0, 15.0) as u8;
+                                cb[j] = q0 | (q1 << 4);
+                            }
+                        }
+                    }
+                }
+            });
+            r0 += cnt;
+        }
+    });
+    let param_bytes = bytemuck::cast_slice::<u16, u8>(&params).to_vec();
+    (codes, param_bytes)
+}
+
+/// A weight matrix `rows × k` (stored `[rows, k]` or transposed `[k, rows]`), in `BF16`, `Q8_0` or `Q4_1`.
 struct MatW {
     codes: Buf,
+    params: Option<Buf>,
     rows: u32,
     k: u32,
+    wfmt: Wfmt,
+    transposed: bool,
 }
 
 impl MatW {
-    fn upload(gpu: &Gpu, sc: &Sidecar, name: &str, k: usize, rows: usize) -> Result<Self> {
-        ensure!(k.is_multiple_of(8), "tensor {name} has k={k}, expected a multiple of 8");
+    fn upload(gpu: &Gpu, sc: &Sidecar, name: &str, k: usize, rows: usize, wfmt: Wfmt, transposed: bool) -> Result<Self> {
+        ensure!(k.is_multiple_of(8) && rows.is_multiple_of(8), "tensor {name} ({rows}x{k}) must be 8-aligned");
+        let st_cols = if transposed { rows } else { k };
+        if wfmt != Wfmt::Bf16 {
+            ensure!(st_cols.is_multiple_of(32), "quantized tensor {name} stored width {st_cols} must be a multiple of 32");
+        }
         let e = sc.tensor(name).with_context(|| format!("missing sidecar tensor {name}"))?;
-        ensure!(
-            e.canonical == Canonical::Bf16,
-            "tensor {name} is {:?} in the sidecar; the Dory 2 engine runs BF16 weights as stored",
-            e.canonical
-        );
         ensure!(
             e.dims == [k as u64, rows as u64],
             "tensor {name} has dims {:?}, expected [{k}, {rows}]",
             e.dims
         );
-        let codes = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
+
+        let upload_bytes = |bytes: &[u8]| -> Result<Buf> {
+            let len = bytes.len().max(16).next_multiple_of(4);
+            let b = gpu.alloc(len as u64)?;
+            if !bytes.is_empty() {
+                gpu.write_buf(&b, bytes)?;
+            }
+            Ok(b)
+        };
+
+        // Direct zero-copy sidecar import when format and orientation already match.
+        match (e.canonical, wfmt, transposed) {
+            (Canonical::Bf16, Wfmt::Bf16, false) => {
+                let codes = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
+                sc.advise_dontneed(e);
+                return Ok(Self { codes, params: None, rows: rows as u32, k: k as u32, wfmt, transposed });
+            }
+            (Canonical::Q8, Wfmt::Q8_0, false) | (Canonical::Q4_1, Wfmt::Q4_1, false) => {
+                let codes = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
+                let params = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+                sc.advise_dontneed(e);
+                return Ok(Self { codes, params: Some(params), rows: rows as u32, k: k as u32, wfmt, transposed });
+            }
+            (Canonical::Q8, _, false) if wfmt == Wfmt::Bf16 => {
+                let codes = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
+                let params = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+                sc.advise_dontneed(e);
+                return Ok(Self { codes, params: Some(params), rows: rows as u32, k: k as u32, wfmt: Wfmt::Q8_0, transposed: false });
+            }
+            (Canonical::Q4_1, _, false) if wfmt == Wfmt::Bf16 => {
+                let codes = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
+                let params = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
+                sc.advise_dontneed(e);
+                return Ok(Self { codes, params: Some(params), rows: rows as u32, k: k as u32, wfmt: Wfmt::Q4_1, transposed: false });
+            }
+            _ => {}
+        }
+
+        ensure!(
+            e.canonical == Canonical::Bf16,
+            "tensor {name} is {:?} in the sidecar; the Dory 2 engine reads BF16, Q8_0 or Q4_1 weights",
+            e.canonical
+        );
+        let raw = sc.codes(e);
+        let out = if wfmt == Wfmt::Bf16 {
+            debug_assert!(transposed);
+            let tr = transpose_bf16_bytes(raw, rows, k);
+            let codes = upload_bytes(&tr)?;
+            Self { codes, params: None, rows: rows as u32, k: k as u32, wfmt, transposed: true }
+        } else if transposed {
+            let tr = transpose_bf16_bytes(raw, rows, k);
+            let (c_bytes, p_bytes) = quantize_bf16_bytes(&tr, k, rows, wfmt);
+            drop(tr);
+            let codes = upload_bytes(&c_bytes)?;
+            let params = upload_bytes(&p_bytes)?;
+            Self { codes, params: Some(params), rows: rows as u32, k: k as u32, wfmt, transposed: true }
+        } else {
+            let (c_bytes, p_bytes) = quantize_bf16_bytes(raw, rows, k, wfmt);
+            let codes = upload_bytes(&c_bytes)?;
+            let params = upload_bytes(&p_bytes)?;
+            Self { codes, params: Some(params), rows: rows as u32, k: k as u32, wfmt, transposed: false }
+        };
         sc.advise_dontneed(e);
-        Ok(Self { codes, rows: rows as u32, k: k as u32 })
+        Ok(out)
     }
 }
 
-/// Fused 1..=6 BF16 weight matrices sharing input `x`, bound for both `M = 1`
-/// decode (OP 12) and `M > 1` prefill (OP 13, `BN = 16` and `BN = 64`), with
-/// optional fused scale / add / ReLU² / residual / 3-way split epilogue.
+/// Fused 1..=6 weight matrices sharing input `x`, bound for `M = 1` decode
+/// (OP 12 dense or OP 15 ReLU²-sparse when `transposed`) and `M > 1` prefill
+/// (OP 13, `BN = 16/32/64`), across `BF16`, `Q8_0` and `Q4_1`.
 struct Proj {
     _weights: Vec<MatW>,
     k: u32,
     total_rows: u32,
     r: [u32; 5],
     mode: u32,
+    transposed: bool,
     gemv: Pipe,
     gemv_gx: u32,
     mm16: Option<Pipe>,
@@ -451,16 +645,22 @@ impl Proj {
         x_pf: &Buf,
         tab: &Buf,
         outs: [&Buf; 3],
+        sparse_nz: Option<(&Buf, &Buf, &Buf)>,
         dummy: &Buf,
         mode: u32,
         need_mm: bool,
     ) -> Result<Self> {
         ensure!((1..=6).contains(&weights.len()), "Proj expects 1..=6 matrices");
         let k = weights[0].k;
+        let wfmt = weights[0].wfmt;
+        let transposed = weights[0].transposed;
+        if transposed {
+            ensure!(weights.len() == 1 && mode == MM_RESID_ADD, "transposed Proj supports single-matrix MM_RESID_ADD");
+        }
         let mut r = [0u32; 5];
         let mut cum = 0u32;
         for (i, w) in weights.iter().enumerate() {
-            ensure!(w.k == k, "mismatched k in fused Proj: {} vs {k}", w.k);
+            ensure!(w.k == k && w.wfmt == wfmt && w.transposed == transposed, "mismatched matrix in fused Proj");
             cum += w.rows;
             if i < 5 {
                 r[i] = cum;
@@ -470,26 +670,39 @@ impl Proj {
             *slot = cum;
         }
         let w_bufs: [&Buf; 6] = std::array::from_fn(|i| weights.get(i).map_or(dummy, |w| &w.codes));
+        let p_bufs: [&Buf; 6] = std::array::from_fn(|i| weights.get(i).and_then(|w| w.params.as_ref()).unwrap_or(dummy));
         let push_sz = std::mem::size_of::<MmPush>() as u32;
+        let wf = wfmt as u32;
 
-        let (gemv_nr, gemv_local) = if cum <= 512 { (1u32, 128u32) } else { (2u32, 256u32) };
-        let gemv_src = format!("#define OP 12\n#define GEMV_NR {gemv_nr}u\n{MSL}");
-        let dec_binds = [
-            w_bufs[0], w_bufs[1], w_bufs[2], w_bufs[3], w_bufs[4], w_bufs[5],
-            x_dec, tab, outs[0], outs[1], outs[2],
-        ];
-        let gemv = gpu.native_pipe(&gemv_src, &dec_binds, push_sz, gemv_local)?;
-        let rows_per_wg = (gemv_local / 32) * gemv_nr;
-        let gemv_gx = cum.div_ceil(rows_per_wg).max(1);
+        let (gemv, gemv_gx) = if transposed {
+            let (nz_idx, nz_val, nz_cnt) = sparse_nz.expect("transposed Proj requires sparse_nz buffers");
+            let src = format!("#define OP 15\n#define WFMT {wf}u\n{MSL}");
+            let binds = [w_bufs[0], p_bufs[0], nz_idx, nz_val, nz_cnt, tab, outs[0]];
+            let pipe = gpu.native_pipe(&src, &binds, push_sz, 256)?;
+            (pipe, cum.div_ceil(64).max(1))
+        } else {
+            let (gemv_nr, gemv_local) = if cum <= 512 { (1u32, 128u32) } else { (2u32, 256u32) };
+            let gemv_src = format!("#define OP 12\n#define WFMT {wf}u\n#define GEMV_NR {gemv_nr}u\n{MSL}");
+            let dec_binds = [
+                w_bufs[0], w_bufs[1], w_bufs[2], w_bufs[3], w_bufs[4], w_bufs[5],
+                p_bufs[0], p_bufs[1], p_bufs[2], p_bufs[3], p_bufs[4], p_bufs[5],
+                x_dec, tab, outs[0], outs[1], outs[2],
+            ];
+            let pipe = gpu.native_pipe(&gemv_src, &dec_binds, push_sz, gemv_local)?;
+            let rows_per_wg = (gemv_local / 32) * gemv_nr;
+            (pipe, cum.div_ceil(rows_per_wg).max(1))
+        };
 
         let (mm16, mm32, mm64) = if need_mm {
             let pf_binds = [
                 w_bufs[0], w_bufs[1], w_bufs[2], w_bufs[3], w_bufs[4], w_bufs[5],
+                p_bufs[0], p_bufs[1], p_bufs[2], p_bufs[3], p_bufs[4], p_bufs[5],
                 x_pf, tab, outs[0], outs[1], outs[2],
             ];
-            let s16 = format!("#define OP 13\n#define SPEC_BN 16u\n{MSL}");
-            let s32 = format!("#define OP 13\n#define SPEC_BN 32u\n{MSL}");
-            let s64 = format!("#define OP 13\n#define SPEC_BN 64u\n{MSL}");
+            let wt = u32::from(transposed);
+            let s16 = format!("#define OP 13\n#define WFMT {wf}u\n#define W_TRANS {wt}u\n#define SPEC_BN 16u\n{MSL}");
+            let s32 = format!("#define OP 13\n#define WFMT {wf}u\n#define W_TRANS {wt}u\n#define SPEC_BN 32u\n{MSL}");
+            let s64 = format!("#define OP 13\n#define WFMT {wf}u\n#define W_TRANS {wt}u\n#define SPEC_BN 64u\n{MSL}");
             (
                 Some(gpu.native_pipe(&s16, &pf_binds, push_sz, 128)?),
                 Some(gpu.native_pipe(&s32, &pf_binds, push_sz, 128)?),
@@ -498,7 +711,7 @@ impl Proj {
         } else {
             (None, None, None)
         };
-        Ok(Self { _weights: weights, k, total_rows: cum, r, mode, gemv, gemv_gx, mm16, mm32, mm64 })
+        Ok(Self { _weights: weights, k, total_rows: cum, r, mode, transposed, gemv, gemv_gx, mm16, mm32, mm64 })
     }
 }
 
@@ -519,6 +732,10 @@ struct Scratch {
     ad: Buf,
     /// `relu²(ffn_up)` activation (f32 in decode, clamped f16 in prefill).
     hbuf: Buf,
+    /// Compact active `(index, value, count)` of `hbuf` for `M = 1` column-sparse `ffn_down`.
+    nz_idx: Buf,
+    nz_val: Buf,
+    nz_cnt: Buf,
     q: Buf,
     k: Buf,
     v: Buf,
@@ -560,6 +777,9 @@ impl Scratch {
             su: f(d)?,
             ad: fh(c.adapter_rank)?,
             hbuf: fh(c.n_ff)?,
+            nz_idx: alloc_f32(gpu, c.n_ff)?,
+            nz_val: alloc_f32(gpu, c.n_ff)?,
+            nz_cnt: alloc_f32(gpu, 4)?,
             q: f(qd)?,
             k: f(kvd)?,
             v: f(kvd)?,
@@ -706,6 +926,7 @@ const STOP_IDS: [u32; 2] = [2, 11];
 pub struct Dory2Gpu {
     cfg: Dory2Config,
     opts: Dory2Opts,
+    quant: Dory2Quant,
     /// Tokens per batch the scratch holds.
     cap: usize,
     loops: usize,
@@ -738,6 +959,7 @@ pub struct Dory2Gpu {
     p_attn_pf: Pipe,
     p_attn_d0: Pipe,
     p_attn_d1: Pipe,
+    p_compact_nz: Pipe,
     /// Pre-recorded `M = 1` decode command buffer for the current `loops`.
     decode_cmd: Option<RecordedCmd>,
 }
@@ -779,6 +1001,10 @@ fn build_cond_table(cfg: &Dory2Config, tables: &Dory2CondTables, max_loops: usiz
 
 impl Dory2Gpu {
     pub fn new(gpu: &Gpu, g: &Gguf, qsc: &Sidecar, opts: Dory2Opts) -> Result<Self> {
+        Self::new_with_quant(gpu, g, qsc, opts, Dory2Quant::Bf16)
+    }
+
+    pub fn new_with_quant(gpu: &Gpu, g: &Gguf, qsc: &Sidecar, opts: Dory2Opts, quant: Dory2Quant) -> Result<Self> {
         if opts.kv_mode == Dory2KvMode::LastLoop {
             bail!(DORY2_LAST_LOOP_UNSUPPORTED);
         }
@@ -844,8 +1070,25 @@ impl Dory2Gpu {
             gdp_states.push(GdpStateBufs::new(gpu, c)?);
         }
 
-        let mat = |name: &str, k: usize, rows: usize| MatW::upload(gpu, qsc, name, k, rows);
+        let trunk_wf = match quant {
+            Dory2Quant::Bf16 => Wfmt::Bf16,
+            Dory2Quant::Q8_0 => Wfmt::Q8_0,
+            Dory2Quant::Q4_1 => Wfmt::Q4_1,
+        };
+        // Keep small adapters, `state_update` and `output.weight` in Q8_0 under `--quant q4_1`.
+        let fine_wf = match quant {
+            Dory2Quant::Bf16 => Wfmt::Bf16,
+            Dory2Quant::Q8_0 | Dory2Quant::Q4_1 => Wfmt::Q8_0,
+        };
+        let n_mlp = c.layers.iter().filter(|&&k| k == Dory2LayerKind::Mlp).count();
+        let down_bf16_bytes = (n_mlp * d * c.n_ff * 2) as u64;
+        let sparse_mlp = d.is_multiple_of(32)
+            && (quant != Dory2Quant::Bf16
+                || dory2_memory_bytes(c, opts.ctx, opts.max_loops) + down_bf16_bytes <= gpu.device_local_heap_bytes());
+
+        let mat = |name: &str, k: usize, rows: usize, wf: Wfmt, tr: bool| MatW::upload(gpu, qsc, name, k, rows, wf, tr);
         let vec_f32 = |name: &str, len: usize| -> Result<Buf> { upload_f32(gpu, &tensor_f32(g, name, &[len])?) };
+        let nz_binds = Some((&sc.nz_idx, &sc.nz_val, &sc.nz_cnt));
         let mut layers = Vec::with_capacity(c.layers.len());
         for (p, &kind) in c.layers.iter().enumerate() {
             let pfx = |s: &str| format!("blk.{p}.{s}");
@@ -855,22 +1098,24 @@ impl Dory2Gpu {
                 Some((
                     Proj::build(
                         gpu,
-                        vec![mat(&pfx("loop_adapter_down.weight"), d, r)?],
+                        vec![mat(&pfx("loop_adapter_down.weight"), d, r, fine_wf, false)?],
                         &sc.y,
                         &sc.y16,
                         &tab,
                         [&sc.ad, &dummy, &dummy],
+                        None,
                         &dummy,
                         MM_SCALE_OUT,
                         true,
                     )?,
                     Proj::build(
                         gpu,
-                        vec![mat(&pfx("loop_adapter_up.weight"), r, d)?],
+                        vec![mat(&pfx("loop_adapter_up.weight"), r, d, fine_wf, false)?],
                         &sc.ad,
                         &sc.ad,
                         &tab,
                         [&sc.y, &sc.y16, &dummy],
+                        None,
                         &dummy,
                         MM_ADD_TO_Y,
                         true,
@@ -883,22 +1128,24 @@ impl Dory2Gpu {
                 Dory2LayerKind::Mlp => MixerG::Mlp {
                     up: Proj::build(
                         gpu,
-                        vec![mat(&pfx("ffn_up.weight"), d, c.n_ff)?],
+                        vec![mat(&pfx("ffn_up.weight"), d, c.n_ff, trunk_wf, false)?],
                         &sc.y,
                         &sc.y16,
                         &tab,
                         [&sc.hbuf, &dummy, &dummy],
+                        None,
                         &dummy,
                         MM_RELU2_OUT,
                         true,
                     )?,
                     down: Proj::build(
                         gpu,
-                        vec![mat(&pfx("ffn_down.weight"), c.n_ff, d)?],
+                        vec![mat(&pfx("ffn_down.weight"), c.n_ff, d, trunk_wf, sparse_mlp)?],
                         &sc.hbuf,
                         &sc.hbuf,
                         &tab,
                         [&sc.x, &dummy, &dummy],
+                        if sparse_mlp { nz_binds } else { None },
                         &dummy,
                         MM_RESID_ADD,
                         true,
@@ -908,25 +1155,27 @@ impl Dory2Gpu {
                     qkv: Proj::build(
                         gpu,
                         vec![
-                            mat(&pfx("attn_q.weight"), d, qd)?,
-                            mat(&pfx("attn_k.weight"), d, kvd)?,
-                            mat(&pfx("attn_v.weight"), d, kvd)?,
+                            mat(&pfx("attn_q.weight"), d, qd, trunk_wf, false)?,
+                            mat(&pfx("attn_k.weight"), d, kvd, trunk_wf, false)?,
+                            mat(&pfx("attn_v.weight"), d, kvd, trunk_wf, false)?,
                         ],
                         &sc.y,
                         &sc.y16,
                         &tab,
                         [&sc.q, &sc.k, &sc.v],
+                        None,
                         &dummy,
                         MM_SPLIT3_F32,
                         true,
                     )?,
                     o: Proj::build(
                         gpu,
-                        vec![mat(&pfx("attn_output.weight"), qd, d)?],
+                        vec![mat(&pfx("attn_output.weight"), qd, d, trunk_wf, false)?],
                         &sc.att32,
                         &sc.att16,
                         &tab,
                         [&sc.x, &dummy, &dummy],
+                        None,
                         &dummy,
                         MM_RESID_ADD,
                         true,
@@ -936,7 +1185,7 @@ impl Dory2Gpu {
                     let dims = gdp_dims(c);
                     let mw = |i: usize| -> Result<MatW> {
                         let (sfx, dm) = &dims[i];
-                        mat(&pfx(sfx), dm[0], dm[1])
+                        mat(&pfx(sfx), dm[0], dm[1], trunk_wf, false)
                     };
                     let v = |i: usize| -> Result<Buf> {
                         let (sfx, dm) = &dims[i];
@@ -950,6 +1199,7 @@ impl Dory2Gpu {
                         &sc.y16,
                         &tab,
                         [&sc.gproj, &dummy, &dummy],
+                        None,
                         &dummy,
                         MM_PLAIN_F32,
                         true,
@@ -958,11 +1208,12 @@ impl Dory2Gpu {
                     let (_, out_dm) = &dims[10];
                     let out = Proj::build(
                         gpu,
-                        vec![mat(&pfx(dims[10].0), out_dm[0], out_dm[1])?],
+                        vec![mat(&pfx(dims[10].0), out_dm[0], out_dm[1], trunk_wf, false)?],
                         &sc.pre,
                         &sc.pre,
                         &tab,
                         [&sc.x, &dummy, &dummy],
+                        None,
                         &dummy,
                         MM_RESID_ADD,
                         true,
@@ -991,22 +1242,24 @@ impl Dory2Gpu {
         let alpha = upload_f32(gpu, &alpha)?;
         let state_update = Proj::build(
             gpu,
-            vec![mat("state_update.weight", d, d)?],
+            vec![mat("state_update.weight", d, d, fine_wf, false)?],
             &sc.xl,
             &sc.xl,
             &tab,
             [&sc.su, &dummy, &dummy],
+            None,
             &dummy,
             MM_PLAIN_F32,
             true,
         )?;
         let head = Proj::build(
             gpu,
-            vec![mat("output.weight", d, c.n_vocab)?],
+            vec![mat("output.weight", d, c.n_vocab, fine_wf, false)?],
             &sc.hn,
             &dummy,
             &tab,
             [&sc.logits, &dummy, &dummy],
+            None,
             &dummy,
             MM_PLAIN_F32,
             false,
@@ -1020,11 +1273,18 @@ impl Dory2Gpu {
         let p_attn_pf = pipe_nh_attn(gpu, hd, 2, [&sc.q, &kv_pool, &sc.att16, &sc.segs, &dummy])?;
         let p_attn_d0 = pipe_nh_attn(gpu, hd, 0, [&sc.q, &kv_pool, &sc.part_o, &sc.part_ml, &sc.frame])?;
         let p_attn_d1 = pipe_nh_attn(gpu, hd, 1, [&sc.part_o, &sc.part_ml, &sc.att32, &dummy, &dummy])?;
+        let p_compact_nz = gpu.native_pipe(
+            &format!("#define OP 14\n{MSL}"),
+            &[&sc.hbuf, &sc.nz_idx, &sc.nz_val, &sc.nz_cnt],
+            4,
+            256,
+        )?;
 
         let mut e = Self {
             schedule: Vec::new(),
             cfg,
             opts,
+            quant,
             cap,
             loops: opts.loops,
             history: Vec::new(),
@@ -1054,6 +1314,7 @@ impl Dory2Gpu {
             p_attn_pf,
             p_attn_d0,
             p_attn_d1,
+            p_compact_nz,
             decode_cmd: None,
         };
         (e.schedule, e.visit_gdp) = e.bind_schedule(gpu, e.loops)?;
@@ -1098,6 +1359,10 @@ impl Dory2Gpu {
 
     pub fn loops(&self) -> usize {
         self.loops
+    }
+
+    pub fn quant(&self) -> Dory2Quant {
+        self.quant
     }
 
     /// The loop count the engine was opened with.
@@ -1752,11 +2017,16 @@ impl Dory2Gpu {
             self.mat(cmds, down, n, off.adapter_gate, 0);
             self.mat(cmds, up, n, 0, 0);
         }
-        let resid_flags = u32::from(cond.is_some());
+        let resid_flags = if cond.is_some() { MM_FLAG_GATED } else { 0 };
         match &lw.mixer {
             MixerG::Mlp { up, down } => {
                 self.mat(cmds, up, n, 0, 0);
-                self.mat(cmds, down, n, off.gate, resid_flags);
+                if n == 1 && down.transposed {
+                    let nff = c.n_ff as u32;
+                    cmds.push(Cmd::D(&self.p_compact_nz, bytemuck::bytes_of(&nff).to_vec(), 1, 1, 1, true));
+                }
+                let df = resid_flags | if down.transposed { MM_FLAG_W_TRANSPOSED } else { 0 };
+                self.mat(cmds, down, n, off.gate, df);
             }
             MixerG::Attn { qkv, o } => {
                 self.mat(cmds, qkv, n, 0, 0);
