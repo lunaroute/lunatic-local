@@ -40,9 +40,20 @@ struct NcWideResArgs {
     int32_t num_residuals;
     float max_forget;
     float eps;
-    int32_t _pad;
+    int32_t flags; // bit0: GGUF pre-activated coefficients, bit1: F32 buffers, bit2: full mix3 matrix
+    const float* mix3; // GGUF `num_residuals x num_residuals` hyper-connection mix matrix
 };
-static_assert(sizeof(NcWideResArgs) == 112, "NcWideResArgs layout");
+static_assert(sizeof(NcWideResArgs) == 120, "NcWideResArgs layout");
+
+struct NcPackRowsArgs {
+    const bf16_t* src;
+    bf16_t* dst;
+    int32_t m;
+    int32_t cols;
+    int32_t dst_stride;
+    int32_t dst_off;
+};
+static_assert(sizeof(NcPackRowsArgs) == 32, "NcPackRowsArgs layout");
 
 struct NcClampRelu2Args {
     const bf16_t* inp;
@@ -80,16 +91,18 @@ static_assert(sizeof(NcGdpConvArgs) == 56, "NcGdpConvArgs layout");
 struct NcGdpPrepArgs {
     const bf16_t* qkv_conv;
     const bf16_t* proj_all;
-    const bf16_t* a_log;
-    const bf16_t* dt_bias;
+    const void* a_log;   // bf16 [H] (HF) or pre-negated f32 [H] (GGUF, flags & 2)
+    const void* dt_bias; // bf16 [H] (HF) or f32 [H] (GGUF, flags & 2)
     float* prep_qk_out;
     float* prep_gb_out;
     int32_t num_tokens;
     int32_t n_heads;
     int32_t proj_stride;
-    int32_t _pad;
+    int32_t flags;       // bit0: u_major (GGUF), bit1: f32 a_log/dt_bias (GGUF)
+    float decay_min;     // GGUF `ssm.decay_min` (`< 0` enables the lower bound)
+    int32_t _pad2;
 };
-static_assert(sizeof(NcGdpPrepArgs) == 64, "NcGdpPrepArgs layout");
+static_assert(sizeof(NcGdpPrepArgs) == 72, "NcGdpPrepArgs layout");
 
 struct NcGdpRecurArgs {
     const bf16_t* qkv_conv;
@@ -107,8 +120,10 @@ struct NcGdpRecurArgs {
     int32_t n_heads;
     int32_t proj_stride;
     float eps;
+    int32_t flags;     // bit0: u_major (GGUF update-major K/V layout), bit1: f32 a_log/dt_bias
+    float decay_min;   // GGUF `ssm.decay_min` lower bound (`< 0` enables it)
 };
-static_assert(sizeof(NcGdpRecurArgs) == 104, "NcGdpRecurArgs layout");
+static_assert(sizeof(NcGdpRecurArgs) == 112, "NcGdpRecurArgs layout");
 
 struct NcDsaKvWriteArgs {
     const bf16_t* qkv;
@@ -510,19 +525,42 @@ extern "C" __global__ void __launch_bounds__(256) nc_wide_write_read_rmsnorm(NcW
     __shared__ float sm_ret[4];
     __shared__ float sm_rd1[4];
     __shared__ float sm_rd2[4];
+    __shared__ float sm_mix[16];
 
     lf_pdl_wait();
     int n_res = a.num_residuals;
+    const bool full_mix = (a.flags & 4) != 0 && a.mix3 != nullptr;
     if (threadIdx.x < (unsigned)n_res) {
         int s = (int)threadIdx.x;
-        sm_w[s] = (a.update && a.write_logit)
-            ? nc_round_bf16(2.0f * nc_sigmoid(lf_bf16_to_f32(a.write_logit[s])))
-            : 0.0f;
-        sm_ret[s] = (a.update && a.retention_logit)
-            ? nc_round_bf16(1.0f - a.max_forget * nc_sigmoid(-lf_bf16_to_f32(a.retention_logit[s])))
-            : 1.0f;
-        sm_rd1[s] = a.read_logit1 ? nc_round_bf16(nc_sigmoid(lf_bf16_to_f32(a.read_logit1[s]))) : 0.0f;
-        sm_rd2[s] = a.read_logit2 ? nc_round_bf16(nc_sigmoid(lf_bf16_to_f32(a.read_logit2[s]))) : 0.0f;
+        if (a.flags & 1) {
+            // GGUF: coefficients are already `sigmoid(read)`, `2*sigmoid(write)` and
+            // `diag(1 - max_forget*sigmoid(-ret))`; bit 1 selects F32 coefficient buffers.
+            const bool f32c = (a.flags & 2) != 0;
+            const float* wf = (const float*)a.write_logit;
+            const float* rf = (const float*)a.retention_logit;
+            const float* r1f = (const float*)a.read_logit1;
+            const float* r2f = (const float*)a.read_logit2;
+            sm_w[s] = (a.update && a.write_logit)
+                ? (f32c ? wf[s] : lf_bf16_to_f32(a.write_logit[s]))
+                : 0.0f;
+            sm_ret[s] = (a.update && a.retention_logit)
+                ? (f32c ? rf[s] : lf_bf16_to_f32(a.retention_logit[s]))
+                : 1.0f;
+            sm_rd1[s] = a.read_logit1 ? (f32c ? r1f[s] : lf_bf16_to_f32(a.read_logit1[s])) : 0.0f;
+            sm_rd2[s] = a.read_logit2 ? (f32c ? r2f[s] : lf_bf16_to_f32(a.read_logit2[s])) : 0.0f;
+        } else {
+            sm_w[s] = (a.update && a.write_logit)
+                ? nc_round_bf16(2.0f * nc_sigmoid(lf_bf16_to_f32(a.write_logit[s])))
+                : 0.0f;
+            sm_ret[s] = (a.update && a.retention_logit)
+                ? nc_round_bf16(1.0f - a.max_forget * nc_sigmoid(-lf_bf16_to_f32(a.retention_logit[s])))
+                : 1.0f;
+            sm_rd1[s] = a.read_logit1 ? nc_round_bf16(nc_sigmoid(lf_bf16_to_f32(a.read_logit1[s]))) : 0.0f;
+            sm_rd2[s] = a.read_logit2 ? nc_round_bf16(nc_sigmoid(lf_bf16_to_f32(a.read_logit2[s]))) : 0.0f;
+        }
+        if (full_mix) {
+            for (int k = 0; k < n_res; ++k) sm_mix[s * n_res + k] = a.mix3[s * n_res + k];
+        }
     }
     __syncthreads();
 
@@ -552,12 +590,28 @@ extern "C" __global__ void __launch_bounds__(256) nc_wide_write_read_rmsnorm(NcW
                 }
                 float mix1 = 0.0f;
                 float mix2 = 0.0f;
+                float old_s[3] = {0.0f, 0.0f, 0.0f};
+                if (full_mix) {
+#pragma unroll
+                    for (int s = 0; s < 3; ++s) {
+                        if (s < n_res) old_s[s] = lf_bf16_to_f32(st_t[s * a.dim + c]);
+                    }
+                }
 #pragma unroll
                 for (int s = 0; s < 3; ++s) {
                     if (s < n_res) {
-                        float ys = lf_bf16_to_f32(st_t[s * a.dim + c]);
+                        float ys = full_mix ? old_s[s] : lf_bf16_to_f32(st_t[s * a.dim + c]);
                         if (upd_t) {
-                            ys = nc_round_bf16(ys * sm_ret[s] + u * sm_w[s]);
+                            if (full_mix) {
+                                float mixed = 0.0f;
+#pragma unroll
+                                for (int k = 0; k < 3; ++k) {
+                                    if (k < n_res) mixed += sm_mix[s * n_res + k] * old_s[k];
+                                }
+                                ys = nc_round_bf16(mixed + u * sm_w[s]);
+                            } else {
+                                ys = nc_round_bf16(ys * sm_ret[s] + u * sm_w[s]);
+                            }
                             st_t[s * a.dim + c] = lf_f32_to_bf16(ys);
                         }
                         if (a.out1) mix1 += sm_rd1[s] * ys;
@@ -585,12 +639,28 @@ extern "C" __global__ void __launch_bounds__(256) nc_wide_write_read_rmsnorm(NcW
             }
             float mix1 = 0.0f;
             float mix2 = 0.0f;
+            float old_s[3] = {0.0f, 0.0f, 0.0f};
+            if (full_mix) {
+#pragma unroll
+                for (int s = 0; s < 3; ++s) {
+                    if (s < n_res) old_s[s] = lf_bf16_to_f32(st_t[s * a.dim + c]);
+                }
+            }
 #pragma unroll
             for (int s = 0; s < 3; ++s) {
                 if (s < n_res) {
-                    float ys = lf_bf16_to_f32(st_t[s * a.dim + c]);
+                    float ys = full_mix ? old_s[s] : lf_bf16_to_f32(st_t[s * a.dim + c]);
                     if (upd_t) {
-                        ys = nc_round_bf16(ys * sm_ret[s] + u * sm_w[s]);
+                        if (full_mix) {
+                            float mixed = 0.0f;
+#pragma unroll
+                            for (int k = 0; k < 3; ++k) {
+                                if (k < n_res) mixed += sm_mix[s * n_res + k] * old_s[k];
+                            }
+                            ys = nc_round_bf16(mixed + u * sm_w[s]);
+                        } else {
+                            ys = nc_round_bf16(ys * sm_ret[s] + u * sm_w[s]);
+                        }
                         st_t[s * a.dim + c] = lf_f32_to_bf16(ys);
                     }
                     if (a.out1) mix1 += sm_rd1[s] * ys;
@@ -770,6 +840,165 @@ extern "C" __global__ void __launch_bounds__(1024) nc_wide_write_read_rmsnorm_w(
 // ============================================================================
 // 2. Clamped Squared ReLU, LayerNorm, MTP Fused Norm+Cat & Plain Residual+RMSNorm
 // ============================================================================
+
+
+// GGUF (`.qsc`) variant of `nc_wide_write_read_rmsnorm_w`: pre-activated F32 hyper-connection
+// coefficients and the full `num_residuals x num_residuals` `mix3` matrix.
+extern "C" __global__ void __launch_bounds__(1024) nc_wide_write_read_rmsnorm_w_mix3(NcWideResArgs a) {
+    int t = (int)blockIdx.x;
+    if (t >= a.num_tokens) return;
+    __shared__ float sm_red[32];
+    __shared__ float sm_w[4];
+    __shared__ float sm_ret[4];
+    __shared__ float sm_rd1[4];
+    __shared__ float sm_rd2[4];
+    __shared__ float sm_mix[16];
+
+    lf_pdl_wait();
+    int n_res = a.num_residuals;
+    const bool full_mix = (a.flags & 4) != 0 && a.mix3 != nullptr;
+    if (threadIdx.x < (unsigned)n_res) {
+        int s = (int)threadIdx.x;
+        if (a.flags & 1) {
+            // GGUF: coefficients are already `sigmoid(read)`, `2*sigmoid(write)` and
+            // `diag(1 - max_forget*sigmoid(-ret))`; bit 1 selects F32 coefficient buffers.
+            const bool f32c = (a.flags & 2) != 0;
+            const float* wf = (const float*)a.write_logit;
+            const float* rf = (const float*)a.retention_logit;
+            const float* r1f = (const float*)a.read_logit1;
+            const float* r2f = (const float*)a.read_logit2;
+            sm_w[s] = (a.update && a.write_logit)
+                ? (f32c ? wf[s] : lf_bf16_to_f32(a.write_logit[s]))
+                : 0.0f;
+            sm_ret[s] = (a.update && a.retention_logit)
+                ? (f32c ? rf[s] : lf_bf16_to_f32(a.retention_logit[s]))
+                : 1.0f;
+            sm_rd1[s] = a.read_logit1 ? (f32c ? r1f[s] : lf_bf16_to_f32(a.read_logit1[s])) : 0.0f;
+            sm_rd2[s] = a.read_logit2 ? (f32c ? r2f[s] : lf_bf16_to_f32(a.read_logit2[s])) : 0.0f;
+        } else {
+            sm_w[s] = (a.update && a.write_logit)
+                ? nc_round_bf16(2.0f * nc_sigmoid(lf_bf16_to_f32(a.write_logit[s])))
+                : 0.0f;
+            sm_ret[s] = (a.update && a.retention_logit)
+                ? nc_round_bf16(1.0f - a.max_forget * nc_sigmoid(-lf_bf16_to_f32(a.retention_logit[s])))
+                : 1.0f;
+            sm_rd1[s] = a.read_logit1 ? nc_round_bf16(nc_sigmoid(lf_bf16_to_f32(a.read_logit1[s]))) : 0.0f;
+            sm_rd2[s] = a.read_logit2 ? nc_round_bf16(nc_sigmoid(lf_bf16_to_f32(a.read_logit2[s]))) : 0.0f;
+        }
+        if (full_mix) {
+            for (int k = 0; k < n_res; ++k) sm_mix[s * n_res + k] = a.mix3[s * n_res + k];
+        }
+    }
+    __syncthreads();
+
+    bf16_t* st_t = a.streams + (int64_t)t * n_res * a.dim;
+    const bf16_t* upd_t = a.update ? (a.update + (int64_t)t * a.dim) : nullptr;
+    const bf16_t* ext_t = a.extra_update ? (a.extra_update + (int64_t)t * a.dim) : nullptr;
+
+    float r_x1[4];
+    float r_x2[4];
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        int c = (int)threadIdx.x + idx * 1024;
+        r_x1[idx] = 0.0f;
+        r_x2[idx] = 0.0f;
+        if (c < a.dim) {
+            float u = 0.0f;
+            if (upd_t) {
+                u = lf_bf16_to_f32(upd_t[c]);
+                if (ext_t) u = nc_round_bf16(u + lf_bf16_to_f32(ext_t[c]));
+            }
+            float mix1 = 0.0f;
+            float mix2 = 0.0f;
+            float old_s[3] = {0.0f, 0.0f, 0.0f};
+            if (full_mix) {
+#pragma unroll
+                for (int s = 0; s < 3; ++s) {
+                    if (s < n_res) old_s[s] = lf_bf16_to_f32(st_t[s * a.dim + c]);
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < 3; ++s) {
+                if (s < n_res) {
+                    float ys = full_mix ? old_s[s] : lf_bf16_to_f32(st_t[s * a.dim + c]);
+                    if (upd_t) {
+                        if (full_mix) {
+                            float mixed = 0.0f;
+#pragma unroll
+                            for (int k = 0; k < 3; ++k) {
+                                if (k < n_res) mixed += sm_mix[s * n_res + k] * old_s[k];
+                            }
+                            ys = nc_round_bf16(mixed + u * sm_w[s]);
+                        } else {
+                            ys = nc_round_bf16(ys * sm_ret[s] + u * sm_w[s]);
+                        }
+                        st_t[s * a.dim + c] = lf_f32_to_bf16(ys);
+                    }
+                    if (a.out1) mix1 += sm_rd1[s] * ys;
+                    if (a.out2) mix2 += sm_rd2[s] * ys;
+                }
+            }
+            if (a.out1) {
+                mix1 = nc_round_bf16(mix1);
+                sq1 += mix1 * mix1;
+                r_x1[idx] = mix1;
+            }
+            if (a.out2) {
+                mix2 = nc_round_bf16(mix2);
+                sq2 += mix2 * mix2;
+                r_x2[idx] = mix2;
+            }
+        }
+    }
+
+    int n_warps = (int)blockDim.x >> 5;
+    float rstd1 = 0.0f;
+    float rstd2 = 0.0f;
+    if (a.out1) {
+        float sum1 = nc_block_reduce_sum(sq1, sm_red, n_warps);
+        rstd1 = rsqrtf(sum1 / (float)a.dim + a.eps);
+    }
+    if (a.out2) {
+        float sum2 = nc_block_reduce_sum(sq2, sm_red, n_warps);
+        rstd2 = rsqrtf(sum2 / (float)a.dim + a.eps);
+    }
+    if (!a.out1 && !a.out2) {
+        lf_pdl_launch();
+        return;
+    }
+    bf16_t* o1_t = a.out1 ? (a.out1 + (int64_t)t * a.dim) : nullptr;
+    bf16_t* o2_t = a.out2 ? (a.out2 + (int64_t)t * a.dim) : nullptr;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        int c = (int)threadIdx.x + idx * 1024;
+        if (c < a.dim) {
+            if (o1_t) o1_t[c] = lf_f32_to_bf16(r_x1[idx] * rstd1 * lf_bf16_to_f32(a.norm_w1[c]));
+            if (o2_t) o2_t[c] = lf_f32_to_bf16(r_x2[idx] * rstd2 * lf_bf16_to_f32(a.norm_w2[c]));
+        }
+    }
+    lf_pdl_launch();
+}
+
+// ============================================================================
+// 2. Clamped Squared ReLU, LayerNorm, MTP Fused Norm+Cat & Plain Residual+RMSNorm
+// ============================================================================
+
+// Copy BF16 rows `[m, cols]` into `dst[t * dst_stride + dst_off .. +cols]` (used to assemble
+// heterogeneous-format stacked `.qsc` projections, e.g. GDP `[q|k|v|gate|decay|beta]`).
+extern "C" __global__ void nc_pack_bf16_rows(NcPackRowsArgs a) {
+    int total = a.m * a.cols;
+    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int stride = (int)(gridDim.x * blockDim.x);
+    lf_pdl_wait();
+    for (int i = idx; i < total; i += stride) {
+        int t = i / a.cols;
+        int c = i - t * a.cols;
+        a.dst[(int64_t)t * a.dst_stride + a.dst_off + c] = a.src[i];
+    }
+    lf_pdl_launch();
+}
 
 extern "C" __global__ void nc_clamped_relu2_bf16(NcClampRelu2Args a) {
     int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
@@ -957,9 +1186,12 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_prep_tokens(NcGdpPrepAr
     const bf16_t* qkv_t = a.qkv_conv + (int64_t)t * conv_dim;
     const bf16_t* prj_t = a.proj_all + (int64_t)t * a.proj_stride + conv_dim;
     float* qk_dst = a.prep_qk_out + ((int64_t)t * H + h) * (4 * K);
+    const bool u_major = (a.flags & 1) != 0;
+    const bool f32_ab = (a.flags & 2) != 0;
 
     for (int u = 0; u < U; ++u) {
-        float kv = lf_bf16_to_f32(qkv_t[q_dim + (h * U + u) * K + tid]);
+        int ku = u_major ? (u * H + h) : (h * U + u);
+        float kv = lf_bf16_to_f32(qkv_t[q_dim + ku * K + tid]);
         float k_sq = nc_block_reduce_sum(kv * kv, sm_red, 4);
         qk_dst[u * K + tid] = kv * rsqrtf(k_sq + 1e-6f);
     }
@@ -969,14 +1201,26 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_prep_tokens(NcGdpPrepAr
     qk_dst[3 * K + tid] = qv * rsqrtf(q_sq + 1e-6f) * (1.0f / 11.313708498984761f);
 
     if (wid == 0 && lane == 0) {
-        float a_exp = expf(lf_bf16_to_f32(a.a_log[h]));
-        float dt_b = lf_bf16_to_f32(a.dt_bias[h]);
         float dec_raw = lf_bf16_to_f32(prj_t[o_dim + h]);
         float* gb_dst = a.prep_gb_out + ((int64_t)t * H + h) * 4;
-        gb_dst[0] = expf(-a_exp * nc_softplus(dec_raw + dt_b));
-        gb_dst[1] = 2.0f * nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + h * U + 0]));
-        gb_dst[2] = 2.0f * nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + h * U + 1]));
-        gb_dst[3] = 2.0f * nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + h * U + 2]));
+        if (u_major) {
+            // GGUF: `ssm_a` is pre-negated `-exp(A_log)` (f32) and `beta = sigmoid(...)`.
+            float a_neg = f32_ab ? ((const float*)a.a_log)[h] : lf_bf16_to_f32(((const bf16_t*)a.a_log)[h]);
+            float dt_b = f32_ab ? ((const float*)a.dt_bias)[h] : lf_bf16_to_f32(((const bf16_t*)a.dt_bias)[h]);
+            float g_log = a_neg * nc_softplus(dec_raw + dt_b);
+            if (a.decay_min < 0.0f) g_log = fmaxf(g_log, a.decay_min);
+            gb_dst[0] = expf(g_log);
+            gb_dst[1] = nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + 0 * H + h]));
+            gb_dst[2] = nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + 1 * H + h]));
+            gb_dst[3] = nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + 2 * H + h]));
+        } else {
+            float a_exp = expf(lf_bf16_to_f32(((const bf16_t*)a.a_log)[h]));
+            float dt_b = lf_bf16_to_f32(((const bf16_t*)a.dt_bias)[h]);
+            gb_dst[0] = expf(-a_exp * nc_softplus(dec_raw + dt_b));
+            gb_dst[1] = 2.0f * nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + h * U + 0]));
+            gb_dst[2] = 2.0f * nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + h * U + 1]));
+            gb_dst[3] = 2.0f * nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + h * U + 2]));
+        }
     }
     lf_pdl_launch();
 }
@@ -1024,7 +1268,8 @@ extern "C" __global__ void __launch_bounds__(32, 8) nc_gdp_h3_recur_s8(NcGdpRecu
             __syncwarp();
 
             float beta = gb_t[1 + u];
-            float v_val = lf_bf16_to_f32(qkv_t[q_dim + k_tot + (h * U + u) * V + vi]);
+            int vu = ((a.flags & 1) != 0) ? (u * H + h) : (h * U + u);
+            float v_val = lf_bf16_to_f32(qkv_t[q_dim + k_tot + vu * V + vi]);
 
             float dot_part = 0.0f;
             if (u == 0) {
@@ -1129,7 +1374,8 @@ extern "C" __global__ void __launch_bounds__(32) nc_gdp_h3_recur_s32(NcGdpRecurA
             __syncwarp();
 
             float beta = gb_t[1 + u];
-            float v_val = lf_bf16_to_f32(qkv_t[q_dim + k_tot + (h * U + u) * V + vi]);
+            int vu = ((a.flags & 1) != 0) ? (u * H + h) : (h * U + u);
+            float v_val = lf_bf16_to_f32(qkv_t[q_dim + k_tot + vu * V + vi]);
 
             float dot_part = 0.0f;
             if (u == 0) {
@@ -1252,7 +1498,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_gdp_h3_recur(NcGdpRecurA
                 sm_vec[lane * 4 + 3] = k3 * k_inv;
                 __syncwarp();
 
-                float v_val = lf_bf16_to_f32(qkv_t[q_dim + k_tot + (h * U + u) * V + vi]);
+                int vu = ((a.flags & 1) != 0) ? (u * H + h) : (h * U + u);
+            float v_val = lf_bf16_to_f32(qkv_t[q_dim + k_tot + vu * V + vi]);
                 float beta = 2.0f * nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + h * U + u]));
                 float part = 0.0f;
 #pragma unroll
@@ -1330,8 +1577,10 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_gdp_h3_recur(NcGdpRecurA
         s[j] = st_base[j * 128 + tid];
     }
 
-    float a_exp = expf(lf_bf16_to_f32(a.a_log[h]));
-    float dt_b = lf_bf16_to_f32(a.dt_bias[h]);
+    const bool u_major = (a.flags & 1) != 0;
+    const bool f32_ab = (a.flags & 2) != 0;
+    float a_exp = f32_ab ? ((const float*)a.a_log)[h] : expf(lf_bf16_to_f32(((const bf16_t*)a.a_log)[h]));
+    float dt_b = f32_ab ? ((const float*)a.dt_bias)[h] : lf_bf16_to_f32(((const bf16_t*)a.dt_bias)[h]);
     float o_nw = lf_bf16_to_f32(a.o_norm_w[h * V + vi]);
 
     for (int t = 0; t < a.num_tokens; ++t) {
@@ -1339,20 +1588,30 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_gdp_h3_recur(NcGdpRecurA
         const bf16_t* prj_t = a.proj_all + (int64_t)t * a.proj_stride + conv_dim;
 
         float dec_raw = lf_bf16_to_f32(prj_t[o_dim + h]);
-        float g = expf(-a_exp * nc_softplus(dec_raw + dt_b));
+        float g;
+        if (u_major) {
+            float g_log = a_exp * nc_softplus(dec_raw + dt_b);
+            if (a.decay_min < 0.0f) g_log = fmaxf(g_log, a.decay_min);
+            g = expf(g_log);
+        } else {
+            g = expf(-a_exp * nc_softplus(dec_raw + dt_b));
+        }
 
         // 3 sequential rank-1 Householder updates (exponential decay `g` ONLY on u == 0)
         for (int u = 0; u < U; ++u) {
-            float kv = lf_bf16_to_f32(qkv_t[q_dim + (h * U + u) * K + tid]);
+            int ku = u_major ? (u * H + h) : (h * U + u);
+            float kv = lf_bf16_to_f32(qkv_t[q_dim + ku * K + tid]);
             float k_sq = nc_block_reduce_sum(kv * kv, sm_red, 4);
             float k_inv = rsqrtf(k_sq + 1e-6f);
             sm_vec[tid] = kv * k_inv;
             if (tid < V) {
-                sm_v[tid] = lf_bf16_to_f32(qkv_t[q_dim + k_tot + (h * U + u) * V + tid]);
+                sm_v[tid] = lf_bf16_to_f32(qkv_t[q_dim + k_tot + ku * V + tid]);
             }
             __syncthreads();
 
-            float beta = 2.0f * nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + h * U + u]));
+            float beta = u_major
+                ? nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + ku]))
+                : 2.0f * nc_sigmoid(lf_bf16_to_f32(prj_t[o_dim + H + ku]));
             float part = 0.0f;
 #pragma unroll
             for (int j = 0; j < 64; ++j) {
@@ -4044,8 +4303,12 @@ struct NcDsaTopkGatherArgs {
     int32_t slot_stride_elems;
     int32_t sync_idx;
     int32_t syncs_per_step;
+    int32_t shard_len;     // local shard key count (`[key_offset, key_offset + shard_len)`)
+    const int32_t* pos_ptr; // device decode position (0 => `base_pos`); graph-replay safe
+    int32_t base_pos;
+    int32_t _pad_vl;
 };
-static_assert(sizeof(NcDsaTopkGatherArgs) == 96, "NcDsaTopkGatherArgs layout");
+static_assert(sizeof(NcDsaTopkGatherArgs) == 120, "NcDsaTopkGatherArgs layout");
 
 struct NcDsaTopkMergeArgs {
     NcTpState* state;
@@ -4120,10 +4383,14 @@ extern "C" __global__ void __launch_bounds__(1024) nc_dsa_topk_gather(NcDsaTopkG
     const int NT = 1024;
     int K = a.k_local;
 
-    // `valid_len` is row 0's valid local key count (`base + 1 - key_offset`); row `r` adds `r`.
-    int valid_len = a.valid_len + r;
+    // Valid local key count for row `r`: `pos + 1 - key_offset + r`, read from the device
+    // position when available so CUDA-graph replays (which bake host args at capture time) stay
+    // exact, and clamped to this rank's local shard so the radix scan never reads past it.
+    int base = a.pos_ptr ? a.pos_ptr[0] : a.base_pos;
+    int valid_len = base + 1 - a.key_offset + r;
     const uint16_t* sc = a.local_scores + (int64_t)r * a.score_stride;
     if (valid_len < 0) valid_len = 0;
+    if (valid_len > a.shard_len) valid_len = a.shard_len;
 
     int P = 1;
     while (P < K) P <<= 1;

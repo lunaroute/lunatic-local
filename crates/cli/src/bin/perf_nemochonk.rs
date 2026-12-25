@@ -99,7 +99,27 @@ fn main() -> Result<()> {
             "perf_nemochonk --model <nemochonk_dir> [--ctx 131072] [--chunk 2048] [--pp N] [--n-gen 256]\n  \
              [--no-draft] [--n-draft 1..3] [--verify-parity] [--niah CTX] [--agentic-bench L1,L2,...]\n  \
              [--maxctx-bench 131072,262144,524288,1048576] [--temp F] [--seed U64] [--runs 3] [--warmup 1]\n  \
-             [--devices 0] [--tp 1|2|4] [--prompt \"...\"]"
+             [--devices 0] [--tp 1|2|4] [--prompt \"...\"] [--write-toy DIR] [--write-toy-gguf FILE]"
+        );
+        return Ok(());
+    }
+
+    if let Some(toy_path) = parse_arg::<PathBuf>(&args, "--write-toy-gguf") {
+        let toy_tp = parse_arg::<usize>(&args, "--tp").unwrap_or(1);
+        let cfg = if toy_tp > 1 {
+            cuda::nemochonk_config::write_toy_nemochonk_gguf_tp(&toy_path)?
+        } else {
+            cuda::nemochonk_config::write_toy_nemochonk_gguf(&toy_path)?
+        };
+        let g = gguf::Gguf::open(&toy_path)?;
+        let sc_path = toy_path.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 4096)?;
+        println!(
+            "Wrote synthetic NemoChonk GGUF ({} blocks, vocab {}) to {} (+ {})",
+            cfg.blocks.len(),
+            cfg.vocab_size,
+            toy_path.display(),
+            sc_path.display()
         );
         return Ok(());
     }
@@ -142,8 +162,14 @@ fn main() -> Result<()> {
     let devices: Option<String> = parse_arg(&args, "--devices");
     let prompt_str: Option<String> = parse_arg(&args, "--prompt");
 
-    let tok = tokenizer::Tokenizer::from_hf_dir(Path::new(&model_dir))
-        .with_context(|| format!("load Tekken tokenizer from {}", model_dir.display()))?;
+    let tok = if model_dir.is_dir() {
+        tokenizer::Tokenizer::from_hf_dir(Path::new(&model_dir))
+            .with_context(|| format!("load Tekken tokenizer from {}", model_dir.display()))?
+    } else {
+        let g = gguf::Gguf::open(&model_dir)?;
+        tokenizer::Tokenizer::from_gguf(&g)
+            .with_context(|| format!("load Tekken GGUF tokenizer from {}", model_dir.display()))?
+    };
 
     let max_agentic = agentic_lens.iter().copied().max().unwrap_or(0);
     let max_mc = maxctx_lens.iter().copied().max().unwrap_or(0);

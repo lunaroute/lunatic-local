@@ -277,7 +277,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         continue;
                     }
                 }
-                if model.arch == "nemochonk" && target_id.starts_with("apple") && opts.slots != 1 {
+                if model.arch == "nemochonk" && opts.slots != 1 {
                     continue;
                 }
                 // One slot, and at most the trained context (`serve` refuses more at load).
@@ -486,6 +486,13 @@ fn build_hint(
     if tp > 1 {
         let devs: Vec<String> = (0..tp).map(|i| i.to_string()).collect();
         parts.push(format!("--tp {tp} --devices {}", devs.join(",")));
+    }
+    if model.arch == "nemochonk" && target_id == "nvidia-ampere" {
+        if tp == 1 && matches!(status, FitStatus::TooLarge) {
+            parts.push("2x 3090: --tp 2 (DMix-* GGUF) or 4x 3090: --tp 4".into());
+        } else if tp == 2 {
+            parts.push("4x 3090: --tp 4".into());
+        }
     }
     if model.arch == "qwen4exp" && quant.name == "Q8_0" && target_id == "nvidia-ampere" {
         if tp == 1 {
@@ -1296,10 +1303,10 @@ fn detect_linux() -> HostInfo {
                                 Some(target)
                             }
                             Some((12, _)) => Some("nvidia-blackwell"),
-                            Some((8, 6)) => Some("nvidia-ampere"),
+                            Some((8, 6 | 9)) => Some("nvidia-ampere"),
                             Some((maj, min)) => {
                                 notes.push(format!(
-                                    "Detected NVIDIA {name} (sm_{maj}{min}), but native CUDA kernels target sm_86, sm_120a, and sm_121a."
+                                    "Detected NVIDIA {name} (sm_{maj}{min}), but native CUDA kernels target sm_86, sm_89, sm_120a, and sm_121a."
                                 ));
                                 None
                             }
@@ -1320,7 +1327,7 @@ fn detect_linux() -> HostInfo {
                         uma_heap_gib: None,
                         detail,
                         cuda_cc: cc,
-                        supports_asr: matches!(cc, Some((12, 0 | 1) | (8, 6))),
+                        supports_asr: matches!(cc, Some((12, 0 | 1) | (8, 6 | 9))),
                     });
                 }
             }
@@ -1703,6 +1710,30 @@ mod tests {
     }
 
     #[test]
+    fn ada_rtx_4090_matches_ampere_audio_rows() {
+        let host = mock_cuda_pair("NVIDIA GeForce RTX 4090", 23.54, (8, 9), "nvidia-ampere", 1);
+        let rows = evaluate_fit(&host, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() });
+        for id in [
+            "cohere-transcribe-2.0",
+            "cohere-transcribe-2.0-nano",
+            "whisper-large-v3",
+            "whisper-large-v3-turbo",
+            "nemotron-3.5-asr",
+            "nemotron-3-diarization",
+        ] {
+            let row = rows.iter().find(|e| e.model.id == id).unwrap_or_else(|| panic!("{id} must be listed on RTX 4090"));
+            assert!(row.status.runnable(), "{id} on RTX 4090: {:?}", row.status);
+        }
+        let tts = evaluate_fit(&host, &ProbeOptions { kind: Some(ModelKind::Tts), show_all: true, ..Default::default() });
+        assert_eq!(
+            tts.iter().filter(|e| e.model.kind == ModelKind::Tts).count(),
+            8,
+            "RTX 4090 must list the four Qwen3-TTS presets x 2 quants"
+        );
+        assert!(evaluate_fit(&host, &ProbeOptions::default()).iter().any(|e| e.model.arch == "hunyuan-dense" && e.status.runnable()));
+    }
+
+    #[test]
     fn diariser_is_runnable_on_apple_amd_intel_and_cuda() {
         let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
         let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
@@ -2082,6 +2113,20 @@ mod tests {
             .expect("expected NemoChonk consolidated entry on 4x RTX 3090");
         assert_eq!(nc.tp, 4);
         assert!(nc.status.runnable(), "4x 3090 NemoChonk TP=4 should fit: {:?}", nc.status);
+    }
+
+    #[test]
+    fn rtx3090_tp2_runs_nemochonk_gguf_quants() {
+        let host = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 2);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 8_192, ..Default::default() });
+        for quant in ["DMix-IQ2_XXS", "DMix-Q2_K"] {
+            let nc = entries
+                .iter()
+                .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == quant)
+                .unwrap_or_else(|| panic!("expected NemoChonk GGUF {quant} on 2x RTX 3090"));
+            assert_eq!(nc.tp, 2, "{quant} should pick TP=2 on 2x 3090");
+            assert!(nc.status.runnable(), "2x 3090 {quant} should fit: {:?}", nc.status);
+        }
     }
 
     #[test]

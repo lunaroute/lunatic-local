@@ -1763,6 +1763,91 @@ impl Engine {
                         extra_stops: cfg.eos_ids,
                     });
                 }
+                if arch == "nemochonk" {
+                    anyhow::ensure!(
+                        matches!(tp_size, 1 | 2 | 4),
+                        "NemoChonk CUDA supports TP=1, TP=2 or TP=4, got --tp {tp_size}"
+                    );
+                    anyhow::ensure!(mmproj_path.is_none(), "NemoChonk is text only (no vision projector)");
+                    if let Ok(raw) = std::env::var("LUNATIC_SLOTS") {
+                        if let Ok(n) = raw.parse::<usize>() {
+                            anyhow::ensure!(n <= 1, "NemoChonk CUDA supports only 1 slot (got LUNATIC_SLOTS={n})");
+                        }
+                    }
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+                    let sc_path = model.with_extension("qsc");
+                    let sc = match sidecar::Sidecar::open(&sc_path) {
+                        Ok(s) if !s.needs_rebuild(&g) => s,
+                        _ => {
+                            sidecar::build(&g, &sc_path, 4096)?;
+                            sidecar::Sidecar::open(&sc_path)?
+                        }
+                    };
+                    drop(sc);
+                    // Optional external `mtp-*.gguf` (sibling / `MTP/`) depth-3 drafter.
+                    let mtp_path: Option<std::path::PathBuf> = if n_draft == 0 {
+                        None
+                    } else {
+                        draft_path.map(|p| p.to_path_buf()).or_else(|| model::nemotron_h::discover_mtp_gguf(model))
+                    };
+                    if let Some(mp) = &mtp_path {
+                        let mg = gguf::Gguf::open(mp)?;
+                        let msc_path = mp.with_extension("qsc");
+                        let stale = match sidecar::Sidecar::open(&msc_path) {
+                            Ok(s) => s.needs_rebuild(&mg),
+                            Err(_) => true,
+                        };
+                        if stale {
+                            sidecar::build(&mg, &msc_path, 4096)?;
+                        }
+                    }
+                    let mut opts = cuda::CudaOpts::fast(n_draft > 0);
+                    if bf16 {
+                        opts.disable_fp8_weights();
+                    }
+                    if kv_bf16 {
+                        opts.kv_fp8 = false;
+                        opts.fp8_prefill_attn_auto = false;
+                    }
+                    let ctx_usize = ctx as usize;
+                    let eff_chunk = chunk.unwrap_or(if tp_size > 1 {
+                        if ctx_usize <= 65_536 {
+                            4096
+                        } else if ctx_usize <= 131_072 {
+                            2048
+                        } else {
+                            1024
+                        }
+                    } else {
+                        2048
+                    });
+                    let mut runner = cuda::NemoChonkEngine::open_gguf(
+                        model,
+                        mtp_path.as_deref(),
+                        ctx_usize,
+                        eff_chunk,
+                        opts,
+                        tp_size,
+                        devices_spec,
+                    )?;
+                    if n_draft == usize::MAX {
+                        runner.set_mtp_depth(None);
+                    } else if n_draft > 0 {
+                        runner.set_mtp_depth(Some(n_draft.min(3)));
+                    }
+                    let max_model_len = runner.slot_ctx_cap() as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::NemoChonk(Box::new(runner)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops: Vec::new(),
+                    });
+                }
                 if arch == "hunyuan-dense" {
                     anyhow::ensure!(tp_size <= 1, "Hy-MT3 CUDA currently runs single-GPU (TP=1), got --tp {tp_size}");
                     anyhow::ensure!(draft_path.is_none() && mmproj_path.is_none(), "Hy-MT3 is text only without a drafter");

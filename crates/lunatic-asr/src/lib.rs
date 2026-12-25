@@ -30,6 +30,8 @@ pub use model::cohere_asr::{
     WeightFmt, WordTimestamp,
 };
 pub use model::cohere_audio::{decode_audio_16k_mono, decode_wav_16k_mono, load_wav_16k_mono, SAMPLE_RATE};
+pub use model::silero_vad::{discover_vad_model, SileroVad, VadFiltered, VadOptions, VadSegment};
+pub use model::whisper::WhisperFilterOptions;
 use model::cohere_asr::CohereAsrConfig;
 use model::whisper::WhisperConfig;
 use model::whisper_cpu::WhisperCpu;
@@ -319,6 +321,8 @@ pub struct TranscribeOptions {
     pub punctuation: bool,
     /// Maximum generated tokens per audio chunk (default `448`).
     pub max_tokens: usize,
+    /// Whisper built-in silence & hallucination-loop suppression thresholds.
+    pub whisper_filter: WhisperFilterOptions,
 }
 
 impl Default for TranscribeOptions {
@@ -329,6 +333,7 @@ impl Default for TranscribeOptions {
             mode: "verbatim".to_string(),
             punctuation: true,
             max_tokens: 448,
+            whisper_filter: WhisperFilterOptions::default(),
         }
     }
 }
@@ -394,7 +399,7 @@ fn choose_auto_backend(
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn select_cuda_ordinal(caps: &[Option<(i32, i32)>], env: Option<&str>) -> Option<usize> {
     let supported =
-        |cc: Option<(i32, i32)>| matches!(cc, Some((8, 6)) | Some((12, 0)) | Some((12, 1)));
+        |cc: Option<(i32, i32)>| matches!(cc, Some((8, 6)) | Some((8, 9)) | Some((12, 0)) | Some((12, 1)));
     if let Some(raw) = env {
         let ord: usize = raw.trim().parse().ok()?;
         return (ord < caps.len() && supported(caps[ord])).then_some(ord);
@@ -658,7 +663,7 @@ impl AsrEngine {
                 e.transcribe(pcm_16k_mono, lang, &opts.mode, opts.punctuation, opts.max_tokens)
             }
             BackendEngine::WhisperCpu(e) => {
-                e.transcribe(pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens)
+                e.transcribe_with_filter(pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens, &opts.whisper_filter)
             }
             #[cfg(feature = "cuda")]
             BackendEngine::CohereCuda(e) => {
@@ -672,7 +677,7 @@ impl AsrEngine {
             }
             #[cfg(feature = "cuda")]
             BackendEngine::WhisperCuda(e) => {
-                e.transcribe(pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens)
+                e.transcribe_with_filter(pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens, &opts.whisper_filter)
             }
             #[cfg(feature = "gpu")]
             BackendEngine::Cohere(e, gpu) => {
@@ -682,7 +687,7 @@ impl AsrEngine {
             BackendEngine::Nemotron(e, gpu) => e.transcribe(gpu, pcm_16k_mono, lang),
             #[cfg(feature = "gpu")]
             BackendEngine::Whisper(e, gpu) => {
-                e.transcribe(gpu, pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens)
+                e.transcribe_with_filter(gpu, pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens, &opts.whisper_filter)
             }
             #[cfg(all(feature = "gpu", not(target_os = "macos")))]
             BackendEngine::NemotronTranscribe30BGpu(e, gpu) => {
@@ -763,6 +768,7 @@ mod tests {
         assert_eq!(select_cuda_ordinal(&caps, Some("9")), None);
         assert_eq!(select_cuda_ordinal(&caps, Some("x")), None);
         assert_eq!(select_cuda_ordinal(&[Some((7, 5))], None), None);
+        assert_eq!(select_cuda_ordinal(&[Some((8, 9))], None), Some(0));
     }
 
     #[test]

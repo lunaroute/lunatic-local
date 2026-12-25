@@ -176,3 +176,8 @@ HY_MT3_GGUF=/path/to/Hy-MT3-1.8B-Q4_K_M.gguf \
 ```
 
 Unit/manual checks in `perf_hy --parity` show `cos(prefill, decode) = 0.99975` and matching argmax; `--parity` also exercises the prefill/decode path switch.
+
+
+## Verified on RTX 4090 (`sm_89`)
+
+`perf_hy`: `Q4_K_M` **529.0 tok/s** plain M=1 decode (`1.89 ms/tok`), **1,483.6 tok/s** with `BurstEdit`, `pp512` **35.2k tok/s**, 4K NIAH pass (`22.8k` prefill / `499.6 tok/s` decode), prefix cache `99.4 %` hit and `5.4×` TTFT, `--parity` cos `0.999723`, `2.39 GiB` VRAM @ 8K; `Q8_0` **418.7 tok/s** plain (`2.39 ms/tok`), **1,210.1 tok/s** `BurstEdit`, `pp512` **36.9k tok/s**, cos `0.999763`, `3.00 GiB` VRAM. `hunyuan_parity` 2/2 and `hunyuan_q8p_parity` 1/1 pass on `sm_89`. Full table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada).

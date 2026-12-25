@@ -510,6 +510,7 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
         Canonical::Q5_0,
         Canonical::Q5_1,
         Canonical::Nvfp4,
+        Canonical::Mxfp4,
         Canonical::Iq4Xs,
         Canonical::Iq4Nl,
         Canonical::Q2K,
@@ -548,6 +549,7 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
     let sc = sidecar::Sidecar::open(&qsc_path)?;
 
     // Test `M = 1` (`qsc_gemv_*_m1`), `M = 4` (`qsc_gemv_*_m4`), `M = 7` (`m8`/dp4a), `M = 16` (`64x32`), and `M = 64` (`128x128`)
+    // (`Canonical::Mxfp4` / ggml type 39 is decoded by the generic `qsc_unpack_sub16_s8` path).
     for m in [1usize, 4usize, 7usize, 16usize, 64usize] {
         let mut x_bf16 = Vec::with_capacity(m * k * 2);
         let mut x_f32_rows = Vec::with_capacity(m);

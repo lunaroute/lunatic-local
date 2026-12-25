@@ -216,7 +216,8 @@ fn wide_residual_write_dual_read_rmsnorm_matches_cpu() -> Result<()> {
         num_residuals: n_res as i32,
         max_forget: 0.1,
         eps: 1e-5,
-        _pad: 0,
+        flags: 0,
+        mix3: 0,
     };
     unsafe {
         h.kernels.launch(
@@ -422,6 +423,8 @@ fn gdp_conv1d_and_h3_recurrence_multi_step_match_cpu() -> Result<()> {
             n_heads: n_heads as i32,
             proj_stride: proj_stride as i32,
             eps: 1e-5,
+            flags: 0,
+            decay_min: 0.0,
         };
         unsafe {
             h.kernels.launch(
@@ -1348,6 +1351,8 @@ fn tc16_mqa_prequant_moe_64_and_8slice_prepped_gdp_match_oracle() -> Result<()> 
         n_heads: gh as i32,
         proj_stride: proj_stride as i32,
         eps: 1e-5,
+        flags: 0,
+        decay_min: 0.0,
     };
     unsafe {
         h.kernels.launch(
@@ -1372,7 +1377,9 @@ fn tc16_mqa_prequant_moe_64_and_8slice_prepped_gdp_match_oracle() -> Result<()> 
         num_tokens: gm as i32,
         n_heads: gh as i32,
         proj_stride: proj_stride as i32,
-        _pad: 0,
+        flags: 0,
+        decay_min: 0.0,
+        _pad2: 0,
     };
     let mut r8 = r4;
     r8.gdp_state = d_st8.ptr();
@@ -1794,6 +1801,167 @@ fn dsa_topk_merge_selects_exact_global_topk_from_sorted_rank_lists() -> Result<(
 /// Exact radix top-K selection inside the TP gather (ties by ascending index, output sorted
 /// `(ord desc, idx asc)`), checked against a CPU reference on random coarse scores.
 #[test]
+fn dsa_indexer_u16_h4_shard_slice_matches_full_range() -> Result<()> {
+    let Some(h) = maybe_gpu() else { return Ok(()); };
+    let total = 20_000usize;
+    let off = 13_312usize;
+    let len = 4_224usize;
+    let dsa_h = 4usize;
+    let dsa_hd = 128usize;
+    let pos = total - 1;
+    let mut iq_u8 = vec![0u8; dsa_h * dsa_hd];
+    for (i, b) in iq_u8.iter_mut().enumerate() {
+        *b = f32_to_e4m3_rtne((((i as f32) * 0.17).sin()) * 8.0);
+    }
+    let iw_f: Vec<f32> = (0..dsa_h).map(|i| ((i as f32) * 0.31).cos() * 0.5).collect();
+    let mut idx_cache = vec![0u8; total * 132];
+    for s in 0..total {
+        let row: Vec<f32> = (0..dsa_hd).map(|d| (((s * 131 + d) as f32) * 0.09).sin() * 4.0).collect();
+        let packed = cpu_pack_dsa_indexer_key_row(&row);
+        idx_cache[s * 132..(s + 1) * 132].copy_from_slice(&packed);
+    }
+    let d_iq = DeviceBuffer::alloc(&h.ctx, iq_u8.len())?;
+    d_iq.write(0, &iq_u8)?;
+    let d_iw = DeviceBuffer::alloc(&h.ctx, iw_f.len() * 4)?;
+    d_iw.write(0, bytemuck::cast_slice(&iw_f))?;
+    let d_idx = DeviceBuffer::alloc(&h.ctx, idx_cache.len())?;
+    d_idx.write(0, &idx_cache)?;
+    let d_pos = DeviceBuffer::alloc(&h.ctx, 4)?;
+    d_pos.write(0, &(pos as i32).to_le_bytes())?;
+    let d_full = DeviceBuffer::alloc(&h.ctx, (total + 128) * 2)?;
+    let d_shard = DeviceBuffer::alloc(&h.ctx, len * 2)?;
+    d_full.zero()?;
+    d_shard.zero()?;
+    let mut a_full = NcDsaIndexerScoreArgs {
+        iq_fp8: d_iq.ptr(),
+        iw_scaled: d_iw.ptr(),
+        idx_cache: d_idx.ptr(),
+        scores_out: d_full.ptr(),
+        pos_ptr: d_pos.ptr(),
+        base_pos: pos as i32,
+        num_tokens: 1,
+        max_seq_kv: total as i32,
+        dsa_n_heads: dsa_h as i32,
+        dsa_head_dim: dsa_hd as i32,
+        _pad: 0,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_indexer_scores_u16_h4",
+            &LaunchConfig::new([(total as u32).div_ceil(128), 1, 1], [128, 1, 1], &h.stream),
+            &mut a_full,
+        )?;
+    }
+    let mut a_sh = NcDsaIndexerScoreArgs {
+        scores_out: d_shard.ptr(),
+        max_seq_kv: len as i32,
+        _pad: off as i32,
+        ..a_full
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_indexer_scores_u16_h4",
+            &LaunchConfig::new([(len as u32).div_ceil(128), 1, 1], [128, 1, 1], &h.stream),
+            &mut a_sh,
+        )?;
+    }
+    h.stream.synchronize()?;
+    let mut full = vec![0u8; (total + 128) * 2];
+    let mut shard = vec![0u8; len * 2];
+    d_full.read(0, &mut full)?;
+    d_shard.read(0, &mut shard)?;
+    let mut mism = 0usize;
+    let mut first = None;
+    for i in 0..len.min(pos + 1 - off) {
+        let a = u16::from_le_bytes([full[(off + i) * 2], full[(off + i) * 2 + 1]]);
+        let b = u16::from_le_bytes([shard[i * 2], shard[i * 2 + 1]]);
+        if a != b {
+            mism += 1;
+            if first.is_none() { first = Some((i, a, b)); }
+        }
+    }
+    assert_eq!(mism, 0, "u16_h4 shard scores differ from full range at {mism} keys (first {first:?})");
+    Ok(())
+}
+
+#[test]
+fn dsa_topk_merge_tp4_full_size_matches_cpu() -> Result<()> {
+    let Some(g) = maybe_gpu() else { return Ok(()); };
+    let n = 2048usize;
+    let topk = 2048usize;
+    let mut seed = 0xDEAD_BEEF_1234_5678u64;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 24) as u32
+    };
+    let key_of = |idx: u32, ord: u32| -> u64 {
+        ((ord as u64 & 0xFFFF) << 24) | (0xFFFF_FF - (idx as u64 & 0xFFFF_FF)) | (1u64 << 40)
+    };
+    // 4 rank lists of length `n`, sorted descending by (ord, ascending idx), disjoint index ranges.
+    let mut lists: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut all: Vec<u64> = Vec::new();
+    for l in 0..4u32 {
+        let mut v: Vec<(u32, u32)> = (0..n as u32)
+            .map(|i| (l * n as u32 + i, rnd() % 60000))
+            .collect();
+        v.sort_by(|a, b| key_of(b.0, b.1).cmp(&key_of(a.0, a.1)));
+        all.extend(v.iter().map(|&(i, o)| key_of(i, o)));
+        lists.push(v);
+    }
+    all.sort_by(|a, b| b.cmp(a));
+    let expect: Vec<i32> = all[..topk].iter().map(|k| (0xFFFF_FF - (k & 0xFFFF_FF)) as i32).collect();
+
+    // Inbox layout for TP=4: [4 slots][4 ranks][slot_stride_elems/4 uint2]; slot 0 used.
+    let slot_stride_elems = 8 * n; // uint2 per (slot, rank) = 2n
+    let per_rank_u2 = slot_stride_elems / 4;
+    let total_u2 = 4 * 4 * per_rank_u2;
+    let inbox = DeviceBuffer::alloc(&g.ctx, total_u2 * 8)?;
+    inbox.zero()?;
+    for (l, v) in lists.iter().enumerate() {
+        let mut packed: Vec<u32> = Vec::with_capacity(n * 2);
+        for &(idx, ord) in v {
+            packed.push(idx);
+            packed.push(ord);
+        }
+        let byte_off = (0 * 4 + l) * per_rank_u2 * 8;
+        inbox.write(byte_off, bytemuck::cast_slice(&packed))?;
+    }
+    let topk_out = DeviceBuffer::alloc(&g.ctx, topk * 4)?;
+    topk_out.zero()?;
+    let state = DeviceBuffer::alloc(&g.ctx, 512)?;
+    state.zero()?;
+    let smem = (4 + 2) * topk * 8;
+    let mut a = cuda::params::NcDsaTopkMergeArgs {
+        state: state.ptr(),
+        remote_inbox_base: inbox.ptr(),
+        local_inbox_base: 0,
+        remote_flags: state.ptr(),
+        local_flags: state.ptr(),
+        topk_out: topk_out.ptr(),
+        rank: 0,
+        n_ranks: 4,
+        rows: 1,
+        k_local: n as i32,
+        topk: topk as i32,
+        slot_stride_elems: slot_stride_elems as i32,
+        sync_idx: 0,
+        syncs_per_step: 256,
+    };
+    let mut lcfg = LaunchConfig::new([1, 1, 1], [256, 1, 1], &g.stream);
+    lcfg.smem = smem as u32;
+    unsafe { g.kernels.launch("nc_dsa_topk_merge", &lcfg, &mut a)? };
+    g.stream.synchronize()?;
+    let got: Vec<i32> = {
+        let mut raw = vec![0u8; topk * 4];
+        topk_out.read(0, &mut raw)?;
+        raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    };
+    let mism = got.iter().zip(expect.iter()).filter(|(a, b)| a != b).count();
+    assert_eq!(mism, 0, "TP=4 merge mismatch: {mism}/{topk} (first got={:?} expect={:?})", &got[..8], &expect[..8]);
+    Ok(())
+}
+
+#[test]
 fn dsa_topk_gather_radix_select_is_exact_and_tie_ordered() -> Result<()> {
     let Some(g) = maybe_gpu() else {
         return Ok(());
@@ -1849,6 +2017,10 @@ fn dsa_topk_gather_radix_select_is_exact_and_tie_ordered() -> Result<()> {
         slot_stride_elems: (k * 4) as i32,
         sync_idx: 0,
         syncs_per_step: 256,
+        shard_len: n as i32,
+        pos_ptr: 0,
+        base_pos: (n + key_off - 1) as i32,
+        _pad_vl: 0,
     };
     unsafe { g.kernels.launch("nc_dsa_topk_gather", &LaunchConfig::new([1, 1, 1], [1024, 1, 1], &g.stream), &mut a)? };
     g.stream.synchronize()?;

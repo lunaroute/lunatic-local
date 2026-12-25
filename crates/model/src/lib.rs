@@ -79,6 +79,7 @@ pub mod qwen4_dflash2_gpu;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_gpu;
 pub mod safetensors;
+pub mod silero_vad;
 pub mod suffix;
 #[cfg(feature = "vulkan")]
 mod qwen4_prefill;

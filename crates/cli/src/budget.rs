@@ -268,15 +268,48 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         });
     }
     if arch == "nemochonk" {
-        anyhow::ensure!(tp == 1, "NemoChonk GGUF currently runs single-GPU (TP=1), got --tp {tp}");
+        anyhow::ensure!(
+            matches!(tp, 1 | 2 | 4),
+            "NemoChonk GGUF runs on TP=1, TP=2 or TP=4, got --tp {tp}"
+        );
         anyhow::ensure!(slots == 1, "NemoChonk GGUF supports only 1 slot (got --slots {slots})");
         let cfg = model::nemochonk_config::NemoChonkConfig::from_gguf(g)?;
-        let gpu_weights: u64 = g
-            .tensors
-            .iter()
-            .filter(|t| t.name != "token_embd.weight")
-            .map(|t| t.nbytes)
-            .sum();
+        // Per-rank weights: mixers (`attn_q/k/v/output/gate`, `ssm_alpha/beta`), dense FFN, shared
+        // experts, routed experts (`ffn_{up,down}_exps`) and the vocab-parallel LM head are sharded;
+        // norms / hyper-connections / router / latent projections / `token_embd` are replicated.
+        let emb_bytes = (cfg.vocab_size as u64) * (cfg.dim as u64) * 2;
+        let mut sharded: u64 = 0;
+        let mut replicated: u64 = 0;
+        for t in &g.tensors {
+            if t.name == "token_embd.weight" {
+                replicated += emb_bytes;
+                if cfg.tied_embeddings {
+                    sharded += t.nbytes;
+                }
+                continue;
+            }
+            let is_sharded = t.name == "output.weight"
+                || t.name.ends_with(".attn_q.weight")
+                || t.name.ends_with(".attn_k.weight")
+                || t.name.ends_with(".attn_v.weight")
+                || t.name.ends_with(".attn_output.weight")
+                || t.name.ends_with(".attn_gate.weight")
+                || t.name.ends_with(".ssm_alpha.weight")
+                || t.name.ends_with(".ssm_beta.weight")
+                || t.name.ends_with(".ffn_up.weight")
+                || t.name.ends_with(".ffn_down.weight")
+                || t.name.ends_with(".ffn_up_shexp.weight")
+                || t.name.ends_with(".ffn_down_shexp.weight")
+                || t.name.ends_with(".ffn_up_exps.weight")
+                || t.name.ends_with(".ffn_down_exps.weight");
+            if is_sharded {
+                sharded += t.nbytes;
+            } else {
+                replicated += t.nbytes;
+            }
+        }
+        let tp_f = tp as f64;
+        let gpu_weights = replicated + (sharded as f64 / tp_f) as u64;
         let kv_row = if cfg.dsa_fp8_kv_cache {
             (2 * cfg.head_dim + 16) as u64
         } else {
@@ -286,7 +319,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let kv_bytes = (cfg.num_dsa_blocks() as u64) * (ctx as u64) * (kv_row + idx_row);
         let gdp_one = (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4
             + cfg.gdp_conv_dim() * (cfg.gdp_conv_kernel - 1) * 2) as u64;
-        let state_bytes = (cfg.num_gdp_blocks() as u64) * gdp_one;
+        let state_bytes = ((cfg.num_gdp_blocks() as u64) * gdp_one) / (tp as u64);
         let weights_gib = (gpu_weights as f64) / GIB;
         let kv_gib = (kv_bytes as f64) / GIB;
         let state_gib = (state_bytes as f64) / GIB;

@@ -16,8 +16,9 @@ use model::asr_cache::Cache;
 use model::cohere_asr::{CohereQuant, CohereTiming, WeightFmt};
 use model::safetensors::Safetensors;
 use model::whisper::{
-    WhisperConfig, WhisperMelFrontend, WhisperTokenizer, WHISPER_CHUNK_FRAMES, WHISPER_CHUNK_SAMPLES,
-    WHISPER_SAMPLE_RATE,
+    finalize_whisper_chunk, has_token_repeat_loop, WhisperChunkStats, WhisperConfig,
+    WhisperFilterOptions, WhisperMelFrontend, WhisperTokenizer, WHISPER_CHUNK_FRAMES,
+    WHISPER_CHUNK_SAMPLES, WHISPER_SAMPLE_RATE,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,7 +33,9 @@ use crate::runtime::{Context, DeviceBuffer, Event, Graph, GraphExec, Kernels, La
 
 const DEC_BATCH_K: usize = 4;
 const PROMPT_LEN_FIXED: usize = 4;
-const CROSS_ATTN_SPLITS: usize = 8;
+// 16 splits = 320 CTAs for 20 heads: 4 blocks/SM on sm_89 (128 SMs) while the 64-thread reduce kernel
+// keeps the larger combine cheap. Measured on RTX 4090: 7.94 -> 5.23 us per layer (8 -> 16).
+const CROSS_ATTN_SPLITS: usize = 16;
 
 fn reorder_conv1d_k3(raw: &[f32], c_out: usize, c_in: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; c_out * 3 * c_in];
@@ -354,7 +357,8 @@ impl WhisperCuda {
 
         let i_state = alloc_buf(&mut keep, &ctx, 16)?;
         let i_prompt_buf = alloc_buf(&mut keep, &ctx, 64)?;
-        let i_out_toks = alloc_buf(&mut keep, &ctx, DEC_BATCH_K * 4)?;
+        // Layout: [0..K] token ids, [K..2*K] f32 logprobs, [2*K] f32 no_speech_prob.
+        let i_out_toks = alloc_buf(&mut keep, &ctx, 64)?;
         let i_dec_h = alloc_buf(&mut keep, &ctx, d_m * 4)?;
         let i_dec_x = alloc_buf(&mut keep, &ctx, d_m * 4)?;
         let max_q8 = cfg.dec_ffn_dim.max(d_m);
@@ -598,6 +602,11 @@ impl WhisperCuda {
     fn launch_dec_prompt_prefill(&self) -> Result<()> {
         let d32 = self.cfg.d_model as u32;
         let emb_gx = d32.div_ceil(256);
+        let want_q8 = u32::from(matches!(
+            self.quant.dec,
+            WeightFmt::Q8_0 | WeightFmt::Q5_0 | WeightFmt::Q4_1 | WeightFmt::Q4_0
+        ));
+        let no_speech_id = self.tok.no_speech_token_id().filter(|&id| (id as usize) < self.cfg.vocab_size);
         for p_idx in 0..(PROMPT_LEN_FIXED - 1) {
             let mut ea = AsrOpArgs {
                 b0: self.keep[self.i_embed_f16].ptr(),
@@ -610,6 +619,35 @@ impl WhisperCuda {
             };
             unsafe { self.kernels.launch("asr_whisp_dec_embed", &LaunchConfig::new([emb_gx, 1, 1], [256, 1, 1], &self.stream), &mut ea)?; }
             self.launch_dec_layer_body()?;
+            if p_idx == 0 {
+                if let Some(ns_id) = no_speech_id {
+                    let mut dln = AsrOpArgs {
+                        b0: self.keep[self.i_dec_h].ptr(),
+                        b1: self.keep[self.i_dec_ln_w].ptr(),
+                        b2: self.keep[self.i_dec_ln_b].ptr(),
+                        b3: self.keep[self.i_dec_x].ptr(),
+                        b4: self.keep[self.i_dec_q8].ptr(),
+                        b5: self.dec_sa_ptr(),
+                        b6: self.keep[self.i_dec_sub].ptr(),
+                        a0: d32, a1: 1, a2: want_q8, f0: 1e-5,
+                        ..Default::default()
+                    };
+                    unsafe { self.kernels.launch("asr_whisp_dec_layernorm_q8", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut dln)?; }
+                    self.launch_dec_gemv(&self.lm_head, self.i_dec_x, self.i_dec_logits, None)?;
+                    let mut am = AsrOpArgs {
+                        b0: self.keep[self.i_dec_logits].ptr(),
+                        b1: self.keep[self.i_state].ptr(),
+                        b2: self.keep[self.i_out_toks].ptr(),
+                        a0: self.cfg.vocab_size as u32,
+                        a1: 0,
+                        a2: 0,
+                        a3: (2 * DEC_BATCH_K) as u32,
+                        a4: ns_id + 1,
+                        ..Default::default()
+                    };
+                    unsafe { self.kernels.launch("asr_cohere_dec_argmax", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut am)?; }
+                }
+            }
         }
         Ok(())
     }
@@ -652,7 +690,10 @@ impl WhisperCuda {
                 b0: self.keep[self.i_dec_logits].ptr(),
                 b1: self.keep[self.i_state].ptr(),
                 b2: self.keep[self.i_out_toks].ptr(),
-                a0: self.cfg.vocab_size as u32, a1: 1, a2: slot as u32,
+                a0: self.cfg.vocab_size as u32,
+                a1: 1,
+                a2: slot as u32,
+                a3: (DEC_BATCH_K + slot) as u32,
                 ..Default::default()
             };
             unsafe { self.kernels.launch("asr_cohere_dec_argmax", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut am)?; }
@@ -820,6 +861,17 @@ impl WhisperCuda {
         task: &str,
         max_tokens: usize,
     ) -> Result<(String, Vec<u32>, CohereTiming)> {
+        self.transcribe_chunk_with_filter(pcm, lang, task, max_tokens, &WhisperFilterOptions::default())
+    }
+
+    pub fn transcribe_chunk_with_filter(
+        &mut self,
+        pcm: &[f32],
+        lang: Option<&str>,
+        task: &str,
+        max_tokens: usize,
+        filter: &WhisperFilterOptions,
+    ) -> Result<(String, Vec<u32>, CohereTiming)> {
         let t_all = Instant::now();
         let audio_s = pcm.len() as f64 / WHISPER_SAMPLE_RATE as f64;
 
@@ -881,12 +933,22 @@ impl WhisperCuda {
             self.launch_dec_prompt_prefill()?;
         }
         self.stream.synchronize()?;
+        let has_ns = self.tok.no_speech_token_id().is_some_and(|id| (id as usize) < self.cfg.vocab_size);
+        let mut out_words = [0u32; DEC_BATCH_K * 2 + 1];
+        let no_speech_prob = if has_ns {
+            self.keep[self.i_out_toks].read(0, bytemuck::cast_slice_mut(&mut out_words))?;
+            Some(f32::from_bits(out_words[2 * DEC_BATCH_K]))
+        } else {
+            None
+        };
 
         let st_gen: [u32; 4] = [prompt[PROMPT_LEN_FIXED - 1], (PROMPT_LEN_FIXED - 1) as u32, t_enc32, 0];
         self.keep[self.i_state].write(0, bytemuck::cast_slice(&st_gen))?;
 
         let mut out_ids = Vec::with_capacity(max_gen.min(128));
-        let mut batch_toks = [0u32; DEC_BATCH_K];
+        let mut sum_logprob = 0.0f64;
+        let mut lp_count = 0usize;
+        let mut loop_detected = false;
         'gen_loop: while out_ids.len() < max_gen {
             if let Some(ref g) = self.dec_batch_graph {
                 g.launch(&self.stream)?;
@@ -894,23 +956,52 @@ impl WhisperCuda {
                 self.launch_dec_batch()?;
             }
             self.stream.synchronize()?;
-            self.keep[self.i_out_toks].read(0, bytemuck::cast_slice_mut(&mut batch_toks))?;
-            for &next_tok in &batch_toks {
-                if next_tok == self.cfg.eos_token_id || out_ids.len() >= max_gen {
+            self.keep[self.i_out_toks].read(0, bytemuck::cast_slice_mut(&mut out_words[..DEC_BATCH_K * 2]))?;
+            for s in 0..DEC_BATCH_K {
+                if out_ids.len() >= max_gen {
+                    break 'gen_loop;
+                }
+                let next_tok = out_words[s];
+                let next_lp = f32::from_bits(out_words[DEC_BATCH_K + s]);
+                sum_logprob += next_lp as f64;
+                lp_count += 1;
+                if next_tok == self.cfg.eos_token_id {
                     break 'gen_loop;
                 }
                 out_ids.push(next_tok);
+                if filter.is_active() && has_token_repeat_loop(&out_ids) {
+                    loop_detected = true;
+                    break 'gen_loop;
+                }
             }
         }
         let dec_ms = t_dec_start.elapsed().as_secs_f64() * 1e3;
         let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
-        let text = self.tok.decode(&out_ids);
+        let raw_text = self.tok.decode(&out_ids);
+        let (text, no_speech_prob, avg_logprob, compression_ratio) = finalize_whisper_chunk(
+            raw_text,
+            &mut out_ids,
+            no_speech_prob,
+            sum_logprob,
+            lp_count,
+            loop_detected,
+            filter,
+        );
 
         Ok((
             text,
             out_ids.clone(),
             CohereTiming {
-                audio_s, mel_ms, enc_ms, dec_ms, total_ms, enc_frames: t_enc, n_tokens: out_ids.len(),
+                audio_s,
+                mel_ms,
+                enc_ms,
+                dec_ms,
+                total_ms,
+                enc_frames: t_enc,
+                n_tokens: out_ids.len(),
+                no_speech_prob,
+                avg_logprob,
+                compression_ratio,
                 ..Default::default()
             },
         ))
@@ -923,17 +1014,31 @@ impl WhisperCuda {
         task: &str,
         max_tokens: usize,
     ) -> Result<(String, CohereTiming)> {
+        self.transcribe_with_filter(pcm, lang, task, max_tokens, &WhisperFilterOptions::default())
+    }
+
+    pub fn transcribe_with_filter(
+        &mut self,
+        pcm: &[f32],
+        lang: Option<&str>,
+        task: &str,
+        max_tokens: usize,
+        filter: &WhisperFilterOptions,
+    ) -> Result<(String, CohereTiming)> {
         if pcm.len() <= WHISPER_CHUNK_SAMPLES {
-            let (txt, _, tm) = self.transcribe_chunk(pcm, lang, task, max_tokens)?;
+            let (txt, _, tm) = self.transcribe_chunk_with_filter(pcm, lang, task, max_tokens, filter)?;
             return Ok((txt, tm));
         }
         let mut texts = Vec::new();
         let mut total = CohereTiming { audio_s: pcm.len() as f64 / WHISPER_SAMPLE_RATE as f64, ..Default::default() };
+        let mut stats = WhisperChunkStats::new();
         for ch in pcm.chunks(WHISPER_CHUNK_SAMPLES) {
-            let (txt, _, tm) = self.transcribe_chunk(ch, lang, task, max_tokens)?;
-            if !txt.is_empty() {
+            let (txt, _, tm) = self.transcribe_chunk_with_filter(ch, lang, task, max_tokens, filter)?;
+            let kept = !txt.is_empty();
+            if kept {
                 texts.push(txt);
             }
+            stats.push(&tm, kept);
             total.mel_ms += tm.mel_ms;
             total.enc_ms += tm.enc_ms;
             total.dec_ms += tm.dec_ms;
@@ -941,7 +1046,9 @@ impl WhisperCuda {
             total.enc_frames += tm.enc_frames;
             total.n_tokens += tm.n_tokens;
         }
-        Ok((texts.join(" "), total))
+        let joined = texts.join(" ");
+        stats.finish(&joined, &mut total);
+        Ok((joined, total))
     }
 
     fn profile_encoder(&self, t_enc: usize) -> Result<()> {

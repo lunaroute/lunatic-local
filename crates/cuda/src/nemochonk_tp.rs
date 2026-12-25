@@ -414,8 +414,39 @@ impl NemoChonkTp {
         tp_size: usize,
         devices_spec: Option<&str>,
     ) -> Result<Self> {
-        ensure!(matches!(tp_size, 2 | 4), "NemoChonk TP supports TP=2 or TP=4 (got TP={tp_size})");
         let cfg = NemoChonkConfig::from_dir(dir)?;
+        Self::open_cfg(dir, None, None, cfg, max_ctx, chunk_size, opts, tp_size, devices_spec)
+    }
+
+    /// Open a `nemochonk` GGUF + resident `.qsc` sidecar across `TP=2` / `TP=4` ranks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_gguf(
+        path: &Path,
+        mtp: Option<&Path>,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let g = gguf::Gguf::open(path).with_context(|| format!("open GGUF {}", path.display()))?;
+        let cfg = NemoChonkConfig::from_gguf(&g)?;
+        Self::open_cfg(path, Some(path), mtp, cfg, max_ctx, chunk_size, opts, tp_size, devices_spec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_cfg(
+        dir: &Path,
+        gguf: Option<&Path>,
+        mtp: Option<&Path>,
+        cfg: NemoChonkConfig,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        ensure!(matches!(tp_size, 2 | 4), "NemoChonk TP supports TP=2 or TP=4 (got TP={tp_size})");
         let devices = resolve_tp_devices(tp_size, devices_spec)?;
         let max_ctx = max_ctx.max(64).min(cfg.max_position_embeddings);
         let chunk = chunk_size.max(16).min(max_ctx).max(4);
@@ -437,8 +468,11 @@ impl NemoChonkTp {
         let mut dev_names = Vec::with_capacity(tp_size);
         for (r, dev) in devices.iter().enumerate() {
             let shard = NemoTpShard::new(&cfg, r, tp_size)?.with_replicate_shared(replicate_shared);
-            let runner = NemoChonkCuda::open_rank(dir, max_ctx, chunk, opts, *dev, shard, Some(eps[r].clone()))
-                .with_context(|| format!("open NemoChonk TP rank {r}/{tp_size}"))?;
+            let runner = match gguf {
+                Some(path) => NemoChonkCuda::open_rank_gguf(path, mtp, max_ctx, chunk, opts, *dev, shard, Some(eps[r].clone())),
+                None => NemoChonkCuda::open_rank(dir, max_ctx, chunk, opts, *dev, shard, Some(eps[r].clone())),
+            }
+            .with_context(|| format!("open NemoChonk TP rank {r}/{tp_size}"))?;
             dev_names.push(runner.device_name().to_string());
             runners.push(runner);
         }
@@ -723,8 +757,32 @@ pub enum NemoChonkEngine {
 }
 
 impl NemoChonkEngine {
+    /// Open either the consolidated checkpoint directory or a `nemochonk` GGUF (+ `.qsc`).
     pub fn open(
-        dir: &Path,
+        path: &Path,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        if path.is_dir() {
+            if tp_size <= 1 {
+                Ok(Self::Single(NemoChonkCuda::open_with_device(path, max_ctx, chunk_size, opts, devices_spec)?))
+            } else {
+                ensure!(matches!(tp_size, 2 | 4), "NemoChonk CUDA supports TP=1, TP=2 or TP=4 (got TP={tp_size})");
+                Ok(Self::Tp(Box::new(NemoChonkTp::open(path, max_ctx, chunk_size, opts, tp_size, devices_spec)?)))
+            }
+        } else {
+            Self::open_gguf(path, None, max_ctx, chunk_size, opts, tp_size, devices_spec)
+        }
+    }
+
+    /// Open a `nemochonk` GGUF + resident `.qsc` sidecar (`--tp 1|2|4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_gguf(
+        path: &Path,
+        mtp: Option<&Path>,
         max_ctx: usize,
         chunk_size: usize,
         opts: CudaOpts,
@@ -732,10 +790,25 @@ impl NemoChonkEngine {
         devices_spec: Option<&str>,
     ) -> Result<Self> {
         if tp_size <= 1 {
-            Ok(Self::Single(NemoChonkCuda::open_with_device(dir, max_ctx, chunk_size, opts, devices_spec)?))
+            Ok(Self::Single(NemoChonkCuda::open_gguf_with_device(
+                path,
+                mtp,
+                max_ctx,
+                chunk_size,
+                opts,
+                devices_spec,
+            )?))
         } else {
             ensure!(matches!(tp_size, 2 | 4), "NemoChonk CUDA supports TP=1, TP=2 or TP=4 (got TP={tp_size})");
-            Ok(Self::Tp(Box::new(NemoChonkTp::open(dir, max_ctx, chunk_size, opts, tp_size, devices_spec)?)))
+            Ok(Self::Tp(Box::new(NemoChonkTp::open_gguf(
+                path,
+                mtp,
+                max_ctx,
+                chunk_size,
+                opts,
+                tp_size,
+                devices_spec,
+            )?)))
         }
     }
 
