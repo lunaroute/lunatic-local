@@ -74,3 +74,8 @@ hf download openai/whisper-large-v3-turbo --local-dir /path/to/whisper-large-v3-
 ./target/release/perf_whisper --model /path/to/whisper-large-v3-turbo \
   --wav audio.wav --lang en --quant q8_0 --runs 5 --warmup 1 --device 0
 ```
+
+
+## Verified on RTX 4090 (`sm_89`)
+
+Same dual-arch (`sm_120a + sm_86`) build, `sm_86` cubin fallback, `--warmup 1 --runs 5` on the FLEURS `10.02 s` / `25.68 s` EN clips: Turbo `q4_1` **30.49 / 35.33 ms** (`328.7× / 726.9×`, `3,403–3,992 tok/s` decode), Turbo `q8_0` **32.32 / 38.48 ms**, Turbo `f16` **34.28 / 42.96 ms**, Large v3 `q4_1` **76.52 / 110.44 ms**, `q8_0` **86.84 / 136.05 ms** (`393–436 tok/s` decode), `f16` **104.09 / 168.60 ms**; `WHISPER_DYNAMIC=1` Turbo `q4_1`: **17.03 / 33.39 ms** (`588.4× / 769.1×`). Changes from these runs: the 400-pt log-mel now evaluates 4 frames per thread with lane-wise arrays (bit-identical output; 30 s mel `12.4 → 1.5 ms`, 576-frame `5.2 → 0.57 ms`, thread cap 16), `CROSS_ATTN_SPLITS` `8 → 16` (`7.94 → 5.23 µs/layer`, `−2 %` decode). `no_speech_prob` matches `--device cpu` within `0.001` (`jfk`, 5 s silence, 5 s room tone: `0.0273/0.0263`, `0.7039/0.7041`, `0.1193/0.1191`), `compression_ratio` identical, and the silence gate suppresses at `--no-speech-threshold 0.65 --logprob-threshold -0.3`. Full table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada).

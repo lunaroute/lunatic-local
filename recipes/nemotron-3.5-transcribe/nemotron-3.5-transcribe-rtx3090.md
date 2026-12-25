@@ -65,3 +65,8 @@ hf download nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF \
 ./target/release/perf_nemotron_transcribe \
   --model /path/to/nemotron-3.5-transcribe-30b-a4b --wav audio.wav --lang en --runs 5 --warmup 1 --device 0
 ```
+
+
+## Verified on RTX 4090 (`sm_89`)
+
+Same `IQ4_NL` + `F16` PEE pair (`19.84 GiB`, `20.97 GiB` with the `DFlash-2` `BF16` drafter), FLEURS clips, `--warmup 1 --runs 5`: plain `10.02 s` EN **178.12 ms** (`56.3×`), `25.68 s` EN **317.57 ms** (`80.9×`), `10.02 s` DE **210.06 ms** (`47.7×`), DE→EN **150.28 ms** (`66.7×`); with `DFlash-2`: **102.55 ms** (`97.7×`, `26/45` accepted, `9.67 tok/rnd`), **196.89 ms** (`130.4×`), **145.51 ms** (`68.9×`), **139.66 ms** (`71.7×`). All 28 FLEURS clips (`488.4 s`): `8.56 s` plain (`57.0×` pooled) and `5.72 s` with `DFlash-2` (`85.4×` pooled). `NT_DEBUG=1`: PEE encoder `5.24 ms`, LLM prefill `4,390 tok/s`, decode **214 tok/s** (RTX 3090: `2,653 tok/s` / `188 tok/s`). The NeMo log-mel now evaluates 4 frames per thread with f64 lane arrays (bit-identical; `17.9 → 2.4 ms` for `10.02 s`, `35 → 6.1 ms` for `25.68 s`) and caps at 16 threads. Full table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada).

@@ -61,3 +61,8 @@ hf download nvidia/nemotron-3.5-asr-streaming-0.6b \
 
 - **Implemented & GPU-verified on RTX 3090 (`sm_86`) and Blackwell (`sm_120a`):** `Nemotron35TranscribeConfig` (`crates/model/src/nemotron_transcribe.rs`) and native CUDA Mamba-2 SSM single-token decode kernel **`asr_nem_mamba2_step`** (`crates/cuda/cu/asr_ops.cu`, SMEM-staged `B`/`C`, `REG:48 STACK:0 LOCAL:0`, verified `< 1e-5` max error vs `mamba2_step_cpu` in `crates/cuda/tests/asr_cuda_parity.rs` for `H=64, P=64, N_state=128, G=8`, `0` `racecheck` hazards).
 - **Remaining:** Full 52-layer `nemotron_h` hybrid Mamba-2 + MoE + Attention runner + 32L ASR encoder + `mmproj` loader (same status as Apple Silicon Metal).
+
+
+## Verified on RTX 4090 (`sm_89`)
+
+`perf_nemotron_asr`, `--warmup 1 --runs 5`, FLEURS `10.02 s` / `25.68 s` EN clips: `q4_1` **10.56 / 17.45 ms** (`949.3× / 1472.0×`), `q8_0` **10.67 / 17.67 ms** (`938.8× / 1453.5×`), `f16` **10.54 / 19.07 ms** (`950.8× / 1346.6×`). Also ran inside `lunatic-asr --test live` (2/2 on `sm_89`). Full table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada).

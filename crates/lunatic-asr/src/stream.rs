@@ -86,15 +86,34 @@ impl AgreementState {
         let mut matches = words.iter().enumerate().filter(|(_, w)| {
             (w.end - last.end).abs() <= 1.0 && normalize_word(&w.word) == key
         });
-        if let Some((i, boundary)) = matches.next() {
-            if !key.is_empty()
+        let window_words: Vec<&str> = text.split_whitespace().collect();
+        let anchor = match matches.next() {
+            Some((i, boundary)) => (!key.is_empty()
                 && matches.next().is_none()
                 && boundary.end <= last.end - 0.10
-                && end > last.end
-            {
-                let tail = text.split_whitespace().skip(i + 1).collect::<Vec<_>>().join(" ");
-                return estimate_word_timestamps(&tail, last.end, end - last.end);
+                && end > last.end)
+                .then_some(i + 1),
+            // On a short trimmed window the character-proportional estimates can slide
+            // more than 1 s from the previous ones; fall back to the committed word suffix
+            // so the new words still start at `last.end` instead of before it.
+            None if !key.is_empty() && end > last.end => {
+                let max_k = self.committed_words.len().min(window_words.len());
+                (1..=max_k).rev().find_map(|k| {
+                    self.committed_words[self.committed_words.len() - k..]
+                        .iter()
+                        .zip(window_words.iter())
+                        .all(|(a, b)| {
+                            let nb = normalize_word(b);
+                            !nb.is_empty() && normalize_word(&a.word) == nb
+                        })
+                        .then_some(k)
+                })
             }
+            None => None,
+        };
+        if let Some(skip) = anchor {
+            let tail = window_words.into_iter().skip(skip).collect::<Vec<_>>().join(" ");
+            return estimate_word_timestamps(&tail, last.end, end - last.end);
         }
         words
     }
@@ -516,6 +535,19 @@ mod tests {
         assert_eq!(u.committed_words[0].start, 4.19);
         assert_eq!(u.committed_words.last().unwrap().end, 6.0);
         assert!(u.committed_words.iter().all(|w| w.start < w.end));
+    }
+
+    #[test]
+    fn estimated_overlap_falls_back_to_text_anchor_when_estimates_drift_far() {
+        // Trimmed window with few words over 4.46 s: the previous "Ask" ends at 4.19 s but
+        // the character-proportional estimate now puts it at 2.18 s (> 1 s away).
+        let mut state = AgreementState::new(2, 2.0, 20.0);
+        state.buffer_offset_s = 1.54;
+        state.committed_words = vec![wt("Americans,", 2.0, 3.54), wt("Ask", 3.58, 4.19)];
+        state.committed_text = "Americans, Ask".into();
+        let words = state.estimate_window("ask not what your country", 4.46);
+        let (u, _) = state.ingest_hypothesis(words, 4.46, true);
+        assert_eq!(u.committed_delta, " not what your country");
     }
 
     #[test]

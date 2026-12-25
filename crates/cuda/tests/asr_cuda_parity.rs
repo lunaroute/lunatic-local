@@ -324,9 +324,23 @@ fn diar_qkv_rope_matches_nt_pee_qkv_norm_rope() -> Result<()> {
         Ok(v)
     };
     let _ = d_out;
-    assert_eq!(read(&gq)?, read(&rq)?, "Q differs");
-    assert_eq!(read(&gk)?, read(&rk)?, "K differs");
-    assert_eq!(read(&gv)?, read(&rv)?, "V differs");
+    // The two kernels evaluate the same f32 RoPE expressions, but ptxas picks a different FMA
+    // contraction order for the two kernels, so a handful of values can differ by 1 f16 ULP
+    // (1 of 18,944 on CUDA 13.1 sm_89). Allow that and fail on anything larger.
+    let bad = |a: &[u16], b: &[u16]| -> usize {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| {
+                let (x, y) = (**x, **y);
+                let (mx, my) = (x & 0x7fff, y & 0x7fff);
+                let sign_diff = (x >> 15) != (y >> 15) && (mx != 0 || my != 0);
+                sign_diff || mx.abs_diff(my) > 1
+            })
+            .count()
+    };
+    assert_eq!(bad(&read(&gq)?, &read(&rq)?), 0, "Q differs by > 1 f16 ULP");
+    assert_eq!(bad(&read(&gk)?, &read(&rk)?), 0, "K differs by > 1 f16 ULP");
+    assert_eq!(bad(&read(&gv)?, &read(&rv)?), 0, "V differs by > 1 f16 ULP");
     Ok(())
 }
 

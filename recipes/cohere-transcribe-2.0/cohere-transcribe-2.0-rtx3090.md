@@ -92,3 +92,8 @@ hf download CohereLabs/cohere-transcribe-2.0 --local-dir ./models/cohere-transcr
 ./target/release/perf_cohere_asr \
   --model ./models/cohere-transcribe-2.0 --wav path/to/audio.wav --lang en --quant q4_1 --warmup 1 --runs 5 --device 0
 ```
+
+
+## Verified on RTX 4090 (`sm_89`)
+
+The same dual-arch (`sm_120a + sm_86`) build runs on RTX 4090 through the `sm_86` cubin fallback (`--warmup 1 --runs 5`, official FLEURS `10.02 s` / `25.68 s` EN clips; a native `CUDA_ARCHS=sm_89` build measures the same within noise): Nano `q4_1` **12.06 / 22.69 ms** (`830.9× / 1131.6×`), Nano `q8_0` **13.33 / 25.22 ms** (`751.7× / 1018.4×`), Full `q4_1` **26.37 / 47.59 ms** (`380.0× / 539.6×`), Full `q8_0` **29.97 / 51.78 ms** (`334.3× / 496.0×`). The 28-clip FLEURS transcript check against the repo PyTorch references is unchanged from the 3090 run (Full `q8_0` 27/28 exact, Nano `q8_0` 27/28, both `q4_1` 21/28), and `asr_cuda_parity` passes 8/8 on `sm_89`. Full table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada).

@@ -445,7 +445,7 @@ impl Nemotron35MelFrontend {
         let n_threads = std::thread::available_parallelism()
             .map(|x| x.get())
             .unwrap_or(4)
-            .clamp(1, 8)
+            .clamp(1, 16)
             .min(n_frames.max(1));
         let chunk_frames = n_frames.div_ceil(n_threads);
         let n_mels = self.n_mels;
@@ -466,15 +466,24 @@ impl Nemotron35MelFrontend {
                 let f_cnt = out_chunk.len() / n_mels;
                 let padded_ref = &padded;
                 s.spawn(move || {
-                    let mut re = vec![0.0f64; n_fft];
-                    let mut im = vec![0.0f64; n_fft];
-                    for lf in 0..f_cnt {
-                        let f = f_start + lf;
-                        let offset = f * hop;
-                        re.fill(0.0);
-                        im.fill(0.0);
+                    // Four frames at a time: each lane runs the same f64 ops in the same order,
+                    // so the result stays bit-identical while LLVM vectorises the lane loops.
+                    const LANES: usize = 4;
+                    let mut re = vec![[0.0f64; LANES]; n_fft];
+                    let mut im = vec![[0.0f64; LANES]; n_fft];
+                    for lf0 in (0..f_cnt).step_by(LANES) {
+                        let nb = LANES.min(f_cnt - lf0);
+                        let mut out_idx = [0usize; LANES];
+                        for l in 0..LANES {
+                            out_idx[l] = f_start + lf0 + l.min(nb - 1);
+                        }
+                        re[win_len..].fill([0.0f64; LANES]);
+                        im.fill([0.0f64; LANES]);
                         for i in 0..win_len {
-                            re[i] = (padded_ref[offset + i] as f64) * window[i];
+                            let w = window[i];
+                            for l in 0..LANES {
+                                re[i][l] = (padded_ref[out_idx[l] * hop + i] as f64) * w;
+                            }
                         }
                         for &(a, b) in swaps {
                             re.swap(a, b);
@@ -489,30 +498,40 @@ impl Nemotron35MelFrontend {
                                 for k in 0..h {
                                     let wr = tw_re[off + k];
                                     let wi = tw_im[off + k];
-                                    let ur = re[i + k];
-                                    let ui = im[i + k];
-                                    let vr = re[i + k + h] * wr - im[i + k + h] * wi;
-                                    let vi = re[i + k + h] * wi + im[i + k + h] * wr;
-                                    re[i + k] = ur + vr;
-                                    im[i + k] = ui + vi;
-                                    re[i + k + h] = ur - vr;
-                                    im[i + k + h] = ui - vi;
+                                    for l in 0..LANES {
+                                        let ur = re[i + k][l];
+                                        let ui = im[i + k][l];
+                                        let br = re[i + k + h][l];
+                                        let bi = im[i + k + h][l];
+                                        let vr = br * wr - bi * wi;
+                                        let vi = br * wi + bi * wr;
+                                        re[i + k][l] = ur + vr;
+                                        im[i + k][l] = ui + vi;
+                                        re[i + k + h][l] = ur - vr;
+                                        im[i + k + h][l] = ui - vi;
+                                    }
                                 }
                                 i += len;
                             }
                             len <<= 1;
                         }
                         for k in 0..n_bins {
-                            re[k] = re[k] * re[k] + im[k] * im[k];
+                            for l in 0..LANES {
+                                re[k][l] = re[k][l] * re[k][l] + im[k][l] * im[k][l];
+                            }
                         }
-                        let dst = &mut out_chunk[lf * n_mels..(lf + 1) * n_mels];
                         for m in 0..n_mels {
                             let basis = &mel_basis[m * n_bins..(m + 1) * n_bins];
-                            let mut acc = 0.0f64;
+                            let mut acc = [0.0f64; LANES];
                             for k in 0..n_bins {
-                                acc += (basis[k] as f64) * re[k];
+                                let b = basis[k] as f64;
+                                for ll in 0..LANES {
+                                    acc[ll] += b * re[k][ll];
+                                }
                             }
-                            dst[m] = (acc + log_guard).ln() as f32;
+                            for l in 0..nb {
+                                out_chunk[(lf0 + l) * n_mels + m] = (acc[l] + log_guard).ln() as f32;
+                            }
                         }
                     }
                 });

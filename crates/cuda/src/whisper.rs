@@ -33,7 +33,9 @@ use crate::runtime::{Context, DeviceBuffer, Event, Graph, GraphExec, Kernels, La
 
 const DEC_BATCH_K: usize = 4;
 const PROMPT_LEN_FIXED: usize = 4;
-const CROSS_ATTN_SPLITS: usize = 8;
+// 16 splits = 320 CTAs for 20 heads: 4 blocks/SM on sm_89 (128 SMs) while the 64-thread reduce kernel
+// keeps the larger combine cheap. Measured on RTX 4090: 7.94 -> 5.23 us per layer (8 -> 16).
+const CROSS_ATTN_SPLITS: usize = 16;
 
 fn reorder_conv1d_k3(raw: &[f32], c_out: usize, c_in: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; c_out * 3 * c_in];

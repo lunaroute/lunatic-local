@@ -2616,7 +2616,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void asr_whisp_enc_attn_d64(cons
 
 // Diariser QKV split + RoPE: [T, 3*64] F16 -> Q, K, V [H, T, 64] F16 with the precomputed [T][32]
 // (cos, sin) table built by `diar_rope_table`. One warp per (t, head): lane i rotates the pair (i, i+32)
-// with the same f32 expressions as `nt_pee_qkv_norm_rope` (bit-identical), copies V verbatim.
+// with the same f32 expressions as `nt_pee_qkv_norm_rope` (FMA contraction can differ by 1 f16 ULP), copies V verbatim.
 // `grid = [ceil(T*H / 4), 1, 1], block = [128, 1, 1]`. a0=T, a1=H, a2=Dh.
 extern "C" __global__ __launch_bounds__(128, 4) void diar_qkv_rope(const __grid_constant__ AsrOpArgs a) {
     uint32_t wid = (uint32_t)threadIdx.x >> 5, lane = (uint32_t)threadIdx.x & 31;
