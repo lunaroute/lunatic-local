@@ -11,6 +11,7 @@
 
 use anyhow::Result;
 use cuda::dory2::Dory2Cuda;
+use cuda::runner::CudaSampleCfg;
 use cuda::runtime::{init, Device};
 use gguf::Gguf;
 use model::dory2::{
@@ -91,14 +92,20 @@ struct Toy {
     cfg: Dory2Config,
 }
 
-fn toy() -> Toy {
+/// The toy with an optional `+100` bias on one token's logit; without it the
+/// logits are an ordinary distribution (so seeded sampling has choices to make).
+fn toy_with(logit_bias: Option<(u32, f32)>) -> Toy {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("toy.gguf");
-    let cfg = write_toy_dory2_gguf(&path, &Dory2ToyOpts { seed: 11, logit_bias: Some((X_TOKEN, 100.0)) }).unwrap();
+    let cfg = write_toy_dory2_gguf(&path, &Dory2ToyOpts { seed: 11, logit_bias }).unwrap();
     let g = Gguf::open(&path).unwrap();
     sidecar::build(&g, &path.with_extension("qsc"), 4096).unwrap();
     let sc = Sidecar::open(&path.with_extension("qsc")).unwrap();
     Toy { _dir: dir, g, sc, cfg }
+}
+
+fn toy() -> Toy {
+    toy_with(Some((X_TOKEN, 100.0)))
 }
 
 fn opts(ctx: usize, loops: usize, max_loops: usize, chunk: usize) -> Dory2Opts {
@@ -720,5 +727,76 @@ fn dory2_cuda_prefill_and_step_paths_agree() -> Result<()> {
     let st = c.step(p[3])?;
     assert_eq!(argmax(&st), X_TOKEN as usize);
     assert_matches("prefill(3) + step vs eval_logits(4)", &st, &ev, STEP_ABS, STEP_REL, true);
+    Ok(())
+}
+
+#[test]
+fn greedy_matches_eval_logits_and_seeded_sampling_repeats() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let t = toy();
+    let p = prompt();
+
+    // Greedy `generate_stream` over 8 tokens equals the `argmax` chain of `step()`.
+    let mut e = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let mut seen = Vec::new();
+    let (greedy, stats) = e.generate_stream(&p, 8, None, &mut |tok| {
+        seen.push(tok);
+        true
+    })?;
+    assert_eq!(greedy.len(), 8, "eight tokens requested");
+    assert_eq!(seen, greedy, "the sink sees every emitted token in order");
+    assert!(
+        greedy.iter().all(|&tok| tok == X_TOKEN),
+        "the +100 bias must win every greedy token, got {greedy:?}"
+    );
+    assert_eq!(stats.cached_tokens, 0, "a fresh lane reuses no prompt tokens");
+    assert_eq!(stats.rounds, 7, "eight tokens take seven M=1 decode steps");
+
+    let mut r = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (mut logits, _) = r.eval_logits(&p)?;
+    let mut chain = Vec::new();
+    for i in 0..8 {
+        let tok = argmax(&logits) as u32;
+        chain.push(tok);
+        if i + 1 < 8 {
+            logits = r.step(tok)?;
+        }
+    }
+    assert_eq!(greedy, chain, "greedy generate_stream must follow the eval_logits/step argmax chain");
+
+    // The next decode step after the generation still attends the whole 28-token
+    // history, so it matches a fresh engine's one-batch `eval_logits` of the same
+    // tokens (catches a captured graph that baked the position in as a host value).
+    let mut full = p.clone();
+    full.extend_from_slice(&greedy);
+    let next = e.step(greedy[7])?;
+    let mut fresh = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (cold, hit) = fresh.eval_logits(&full)?;
+    assert_eq!(hit, 0);
+    assert_eq!(argmax(&next), X_TOKEN as usize);
+    assert_matches("greedy tail step vs fresh full-batch eval", &next, &cold, STEP_ABS, STEP_REL, true);
+
+    // Sampled (temp 0.6, top_k 20, top_p 0.95): the same seed on a fresh lane
+    // repeats, and a different seed draws different tokens.
+    let t2 = toy_with(None);
+    let cfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let run = |seed: u64| -> Result<Vec<u32>> {
+        let mut s = engine(ord, &t2, opts(CTX, 2, 4, 32))?;
+        let mut emitted = Vec::new();
+        let (out, _) = s.generate_stream(&p, 8, Some((&cfg, seed)), &mut |tok| {
+            emitted.push(tok);
+            true
+        })?;
+        assert_eq!(emitted, out, "the sink sees every sampled token");
+        Ok(out)
+    };
+    let a = run(42)?;
+    let b = run(42)?;
+    assert_eq!(a, b, "the same seed on a fresh lane must repeat: {a:?} vs {b:?}");
+    let c = run(43)?;
+    assert_ne!(a, c, "a different seed must change the sampled tokens: {a:?} vs {c:?}");
     Ok(())
 }

@@ -83,8 +83,8 @@ struct Dory2AttnArgs {
     float* out;
     float* part_o;
     float* part_ml;
+    const int32_t* pos;   // absolute position of row 0 (device memory: an M=1 launch list is graph-captured)
     int32_t rows;
-    int32_t pos0;
     int32_t q_stride;
     int32_t k_stride;
     int32_t v_stride;
@@ -96,7 +96,7 @@ struct Dory2AttnArgs {
     int32_t split_k;
     float scale;
 };
-static_assert(sizeof(Dory2AttnArgs) == 104, "Dory2AttnArgs ABI mismatch");
+static_assert(sizeof(Dory2AttnArgs) == 112, "Dory2AttnArgs ABI mismatch");
 
 // As ggml's CPU softplus.
 LF_DEV float d2_softplus(float x) { return x > 20.f ? x : log1pf(expf(x)); }
@@ -523,7 +523,7 @@ LF_KERNEL(d2_kv_write, Dory2AttnArgs) {
     const int t = (int)blockIdx.y;
     const int d = (int)threadIdx.x;
     if (t >= a.rows || d >= a.head_dim || kh >= a.n_kv) return;
-    const int pos = a.pos0 + t;
+    const int pos = *a.pos + t;
     const int64_t tok_elems = (int64_t)2 * a.n_kv * a.head_dim;
     const int64_t base = ((int64_t)a.slot * a.kv_len + pos) * tok_elems;
     const int in = kh * a.head_dim + d;
@@ -605,7 +605,7 @@ LF_KERNEL(d2_attn_decode, Dory2AttnArgs) {
     const int nkv = a.n_kv;
     if (kh >= nkv || sp >= a.split_k) return;
     const int group = nh / nkv;
-    const int len = a.pos0 + 1;
+    const int len = *a.pos + 1;
     const int per = (len + a.split_k - 1) / a.split_k;
     const int start = sp * per;
     if (start >= len) {
@@ -670,7 +670,7 @@ LF_KERNEL(d2_attn_prefill, Dory2AttnArgs) {
     const int t = wg / nh;
     const int h = wg - t * nh;
     const int kh = h / (nh / nkv);
-    const int len = a.pos0 + t + 1;
+    const int len = *a.pos + t + 1;
     const int64_t tok_elems = (int64_t)2 * nkv * hd;
     const uint16_t* kbase = a.kv_cache + ((int64_t)a.slot * a.kv_len) * tok_elems + kh * hd;
     const uint16_t* vbase = kbase + nkv * hd;

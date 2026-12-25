@@ -2738,8 +2738,8 @@ pub struct Dory2AttnArgs {
     pub out: DPtr,      // f32 output [rows, n_head * head_dim]
     pub part_o: DPtr,   // decode partial outputs [split_k * n_head, head_dim]
     pub part_ml: DPtr,  // decode partial (max, sum) [split_k * n_head, 2]
+    pub pos: DPtr,      // `const int32_t*`: absolute position of row 0, read on the device so the captured M=1 graph replays at any position
     pub rows: i32,
-    pub pos0: i32,
     pub q_stride: i32,
     pub k_stride: i32,
     pub v_stride: i32,
@@ -2751,6 +2751,6 @@ pub struct Dory2AttnArgs {
     pub split_k: i32,
     pub scale: f32,
 }
-const _: () = assert!(std::mem::size_of::<Dory2AttnArgs>() == 104);
+const _: () = assert!(std::mem::size_of::<Dory2AttnArgs>() == 112);
 
 impl_kargs!(Dory2ElemArgs, Dory2GdpArgs, Dory2AttnArgs);

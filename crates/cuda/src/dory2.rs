@@ -19,8 +19,9 @@
 
 use crate::params::{Dory2AttnArgs, Dory2ElemArgs, Dory2GdpArgs};
 use crate::qsc_cuda::QscLinear;
+use crate::runner::{env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, Context, Device, DeviceBuffer, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
+    copy_dtod_async, Context, Device, DeviceBuffer, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
 };
 use crate::weights::upload_f32s;
 use anyhow::{bail, ensure, Context as _, Result};
@@ -29,6 +30,7 @@ use model::dory2::{
     build_cond_table, CondOffK, Dory2CondTables, Dory2Config, Dory2LayerKind, Dory2KvMode, Dory2Opts,
     Dory2Quant, Dory2Visit, DORY2_ANCHOR_RING, DORY2_LAST_LOOP_UNSUPPORTED,
 };
+use model::sample::argmax;
 use prefix_cache::{AnchorKind, PrefixReport, PromptHints, MIN_ANCHOR_LEN};
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
@@ -426,6 +428,9 @@ impl Act {
 
 struct Dory2Scratch {
     tokens: DeviceBuffer,
+    /// Absolute position of row 0 of the current batch, read by the attention
+    /// kernels on the device so a captured M=1 graph replays at any position.
+    pos: DeviceBuffer,
     /// Residual stream of the input and output blocks (the loop's working
     /// residual is the same buffer: the input block's output is copied to
     /// `h_in` and `s` before the first loop).
@@ -476,6 +481,7 @@ impl Dory2Scratch {
 
         Ok(Self {
             tokens: alloc(cap * 4)?,
+            pos: alloc(16)?,
             x: f(d)?,
             h_in: f(d)?,
             s: f(d)?,
@@ -584,6 +590,8 @@ pub struct Dory2Cuda {
     hints: PromptHints,
     report: PrefixReport,
     last_prefix_hit: usize,
+    graph_m1: Vec<Option<GraphExec>>,
+    m1_warmed: Vec<bool>,
     weights: Dory2Weights,
     sc: Dory2Scratch,
     d_cond: DeviceBuffer,
@@ -720,6 +728,8 @@ impl Dory2Cuda {
             hints: PromptHints::default(),
             report: PrefixReport::default(),
             last_prefix_hit: 0,
+            graph_m1: (0..opts.max_loops).map(|_| None).collect(),
+            m1_warmed: vec![false; opts.max_loops],
             weights,
             sc: scratch,
             d_cond,
@@ -1053,13 +1063,52 @@ impl Dory2Cuda {
         }
     }
 
-    fn run_batch_inner(&self, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
-        let c = &self.cfg;
+    fn run_batch_inner(&mut self, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
         let n = ids.len();
-        let d = c.n_embd;
-        let pos0 = self.history.len();
         let toks: Vec<i32> = ids.iter().map(|&t| t as i32).collect();
         self.sc.tokens.write_async(0, bytemuck::cast_slice(&toks), &self.stream)?;
+        // The attention kernels read the position from the device, so a
+        // captured M=1 launch list replays at any position.
+        self.sc.pos.write_async(0, &(self.history.len() as i32).to_le_bytes(), &self.stream)?;
+        if n == 1 && want_logits {
+            self.launch_m1_logits()?;
+        } else {
+            self.launch_batch_body(n, want_logits)?;
+        }
+        if !want_logits {
+            return Ok(None);
+        }
+        self.stream.synchronize()?;
+        let mut logits = vec![0f32; self.cfg.n_vocab];
+        self.sc.logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+        Ok(Some(logits))
+    }
+
+    /// The `M=1` decode launch list, captured per loop count into `graph_m1`
+    /// (`try_capture_graph`), like `HunyuanCuda::advance_m1`. The token and
+    /// position are written before the launch, so a replay reads them from
+    /// device memory. `LUNATIC_NO_GRAPH=1` runs the launch list directly.
+    fn launch_m1_logits(&mut self) -> Result<()> {
+        let slot = self.loops - 1;
+        if env_flag("LUNATIC_NO_GRAPH") {
+            return self.launch_batch_body(1, true);
+        }
+        if let Some(exec) = self.graph_m1[slot].as_ref() {
+            exec.launch(&self.stream)?;
+        } else if !self.m1_warmed[slot] {
+            self.launch_batch_body(1, true)?;
+            self.m1_warmed[slot] = true;
+        } else {
+            self.graph_m1[slot] = try_capture_graph(&self.stream, || self.launch_batch_body(1, true))?;
+        }
+        Ok(())
+    }
+
+    /// Launch one batch of `n` tokens (`tokens` holds the ids, `pos` the start
+    /// position) through the output projection when `want_logits`.
+    fn launch_batch_body(&self, n: usize, want_logits: bool) -> Result<()> {
+        let c = &self.cfg;
+        let d = c.n_embd;
 
         // 1. Embedding gather -> `x`.
         let mut em = Dory2ElemArgs { rows: n as i32, dim: d as i32, ..Default::default() };
@@ -1079,7 +1128,7 @@ impl Dory2Cuda {
         let mut visits = schedule.iter();
         for _ in 0..c.n_input {
             let v = *visits.next().expect("schedule covers the input block");
-            self.run_layer(v, None, n, &self.sc.x, pos0)?;
+            self.run_layer(v, None, n, &self.sc.x)?;
         }
         self.copy_f32(self.sc.x.ptr(), self.sc.h_in.ptr(), n * d)?;
         self.copy_f32(self.sc.x.ptr(), self.sc.s.ptr(), n * d)?;
@@ -1115,7 +1164,7 @@ impl Dory2Cuda {
             }
             for lc in &lo.layers {
                 let v = *visits.next().expect("schedule covers the recurrent block");
-                self.run_layer(v, Some(lc), n, &self.sc.x, pos0)?;
+                self.run_layer(v, Some(lc), n, &self.sc.x)?;
             }
             // Loop seam: `beta = sigmoid(state_update(xl) + b) * softplus(alpha)`,
             // `s_new = s + beta * (x - s)`, `s += (exit_gate + [k == 0]) * (s_new - s)`.
@@ -1145,26 +1194,22 @@ impl Dory2Cuda {
         self.copy_f32(self.sc.s.ptr(), self.sc.x.ptr(), n * d)?;
         for lc in &ck.output {
             let v = *visits.next().expect("schedule covers the output block");
-            self.run_layer(v, Some(lc), n, &self.sc.x, pos0)?;
+            self.run_layer(v, Some(lc), n, &self.sc.x)?;
         }
         debug_assert!(visits.next().is_none());
 
-        if !want_logits {
-            return Ok(None);
+        if want_logits {
+            // 5. Final norm of the last row, then the output projection (M=1).
+            let last = ((n - 1) * d * 4) as u64;
+            let mut e = self.elem_args(DORY2_OP_NORM, 1, d);
+            e.x = self.sc.x.ptr() + last;
+            e.w = self.weights.output_norm.ptr();
+            e.out = self.sc.hn.f32.ptr();
+            (e.out_bf16, e.out_q8, e.out_ds) = self.sc.hn.x_ptrs(0);
+            self.launch_elem(&mut e, [1, 1, 1])?;
+            self.launch_proj(&self.weights.output, &self.sc.hn, 0, self.sc.logits.ptr(), 1)?;
         }
-        // 5. Final norm of the last row, then the output projection (M=1).
-        let last = ((n - 1) * d * 4) as u64;
-        let mut e = self.elem_args(DORY2_OP_NORM, 1, d);
-        e.x = self.sc.x.ptr() + last;
-        e.w = self.weights.output_norm.ptr();
-        e.out = self.sc.hn.f32.ptr();
-        (e.out_bf16, e.out_q8, e.out_ds) = self.sc.hn.x_ptrs(0);
-        self.launch_elem(&mut e, [1, 1, 1])?;
-        self.launch_proj(&self.weights.output, &self.sc.hn, 0, self.sc.logits.ptr(), 1)?;
-        self.stream.synchronize()?;
-        let mut logits = vec![0f32; c.n_vocab];
-        self.sc.logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
-        Ok(Some(logits))
+        Ok(())
     }
 
     fn elem_args(&self, op: i32, rows: usize, dim: usize) -> Dory2ElemArgs {
@@ -1232,7 +1277,6 @@ impl Dory2Cuda {
         cond: Option<&model::dory2::LayerOff>,
         rows: usize,
         residual: &DeviceBuffer,
-        pos0: usize,
     ) -> Result<()> {
         let c = &self.cfg;
         let d = c.n_embd;
@@ -1281,7 +1325,7 @@ impl Dory2Cuda {
             }
             MixerW::Attn { qkv, o } => {
                 self.launch_group(qkv, &self.sc.y, 0, rows)?;
-                self.run_attention(qkv, visit.slot, rows, pos0)?;
+                self.run_attention(qkv, visit.slot, rows)?;
                 self.launch_proj(o, &self.sc.attn_o, 0, self.sc.mo.ptr(), rows)?;
             }
             MixerW::Gdp(w) => {
@@ -1303,13 +1347,12 @@ impl Dory2Cuda {
         self.launch_elem(&mut e, [rows as u32, 1, 1])
     }
 
-    fn run_attention(&self, qkv: &ProjGroup, slot: usize, rows: usize, pos0: usize) -> Result<()> {
+    fn run_attention(&self, qkv: &ProjGroup, slot: usize, rows: usize) -> Result<()> {
         let c = &self.cfg;
         let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
         let qd = nh * hd;
         let mut aa = Dory2AttnArgs {
             rows: rows as i32,
-            pos0: pos0 as i32,
             slot: slot as i32,
             kv_len: self.ctx_cap as i32,
             n_head: nh as i32,
@@ -1318,6 +1361,7 @@ impl Dory2Cuda {
             scale: 1.0 / (hd as f32).sqrt(),
             ..Default::default()
         };
+        aa.pos = self.sc.pos.ptr();
         aa.q = qkv.part_ptr(0, 0);
         aa.q_stride = qkv.part_stride(0) as i32;
         aa.k = qkv.part_ptr(1, 0);
@@ -1464,6 +1508,53 @@ impl Dory2Cuda {
             self.ctx_cap
         );
         self.run_batch(&[tok], true)?.context("decode step produced no logits")
+    }
+
+    /// Generate at most `max_new` tokens after `ids`: greedy (`sample = None`)
+    /// or sampled with `sample_host_logits` and the given seed, stopping after
+    /// any `eos_ids` token, when `sink` returns `false`, at `max_new` tokens or
+    /// at the context limit. No speculation: `stats.cached_tokens` and
+    /// `prefill_secs` describe the prompt prefill, `rounds` and `verify_secs`
+    /// the `M = 1` decode steps.
+    pub fn generate_stream(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        ensure!(!ids.is_empty(), "empty prompt");
+        self.check_request(ids)?;
+        let mut out = Vec::with_capacity(max_new.min(256));
+        let mut stats = CudaSpecStats::default();
+        if max_new == 0 {
+            return Ok((out, stats));
+        }
+        let t0 = Instant::now();
+        let (mut logits, hit) = self.eval_logits(ids)?;
+        stats.cached_tokens = hit;
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
+        let mut rng = sample.map(|(_, seed)| seed.max(1)).unwrap_or(1);
+        loop {
+            let tok = match sampling {
+                Some((cfg, _)) => sample_host_logits(&logits, cfg, &mut rng),
+                None => argmax(&logits),
+            };
+            out.push(tok);
+            if !sink(tok)
+                || self.cfg.eos_ids.contains(&tok)
+                || out.len() >= max_new
+                || self.history.len() >= self.ctx_cap
+            {
+                break;
+            }
+            let tv = Instant::now();
+            logits = self.step(tok)?;
+            stats.rounds += 1;
+            stats.verify_secs += tv.elapsed().as_secs_f64();
+        }
+        Ok((out, stats))
     }
 
     /// Evaluate `ids`, reusing the longest history or anchor that is a strict
