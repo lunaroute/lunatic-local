@@ -2,6 +2,14 @@
 
 Ready-to-adapt `lunatic-local proxy` configurations. Paths in a config resolve from the YAML file's own directory, so these recipes reference the repo-root `models/` folder as `../../models/...`. Run them from the repo root (or copy the YAML to the repo root and change the prefix to `./models/...`). Check any config before serving with `lunatic-local proxy <file> --check`; see [Section 6 of `AGENTS.md`](../../AGENTS.md#6-proxy-mode-lunatic-local-proxy) and the [README](../../README.md#serve-several-models-from-one-address) for the full schema and lifecycle rules.
 
+## KV cache across model switches
+
+Add `kv_cache_dir: kv-cache` (relative to the YAML file; created on demand) and `kv_cache: true` to the
+large models in an `exclusive_pool` (Qwen4 on Metal / Vulkan today) to let a model save its conversation
+KV cache when the proxy switches it out and reload it when it switches back, so the next agent turn
+skips the cold re-prefill. `kv_cache: false` (the default) keeps a model from writing snapshots; see
+[AGENTS.md](../../AGENTS.md#kv-snapshot-across-proxy-model-switches-serve---kv-snapshot-qwen4-gpu-banks).
+
 ## `apple-silicon-m4-16gb.yaml`
 
 Tested together on macOS 26.6.2 / Apple M4 (10-core GPU) / 16 GiB UMA / native Metal 4 (`--features metal`):

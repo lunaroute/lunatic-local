@@ -140,6 +140,13 @@ For speech, use a **checkpoint directory** with `config.json`, tokenizer and saf
   xattr -dr com.apple.quarantine .
   ```
 
+### KV Snapshot Across Proxy Model Switches (`serve --kv-snapshot`, Qwen4 GPU banks)
+
+- `serve <qwen4 gguf> --kv-snapshot <file>` (`off` disables it; or set `LUNATIC_KV_SNAPSHOT_DIR` for `<dir>/<model name>.kv`; in a proxy use `kv_cache_dir` + `kv_cache`) dumps the most recently used prompt-history bank at graceful `SIGTERM` — its `[0..len)` trunk + MTP KV and index pool plus up to 3 recurrent anchors (`PinnedBase`, `PromptEnd`/`Structural`, `GenEnd`, newest first) — to `<file>.tmp` and atomically renames it onto `<file>`; at startup a header-matching file (model file name hash, size, mtime, `ctx`, KV quant, geometry, MTP/DFlash2 presence) is loaded into bank 0, so the next request restores from the anchor instead of re-prefilling. A mismatch, corrupt file or missing file logs a warning and starts cold.
+- Measured on Radeon 890M (RDNA 3.5 Vulkan, `tmpfs`): 8K conversation `194.7 MiB` dumped in `59 ms`, restored in `122 ms`; 32K `485 MiB` dumped in `136 ms`, restored in `251 ms`. Through `lunatic-local proxy` (`exclusive_pool`, `LUNATIC_KV_SNAPSHOT_DIR=/dev/shm/lunatic-kv`), switching Qwen4 → Qwen3.8 → back reloaded Qwen4 in `5.9 s` and the next agent turn hit `cached_tokens=7759` (`1.4 s`) where a cold switch-back re-prefilled `7.7K` tokens in `14.4 s`.
+- shortcut: Qwen4 GPU banks only, no DFlash-2 KV (runs with a DFlash-2 drafter start cold), no exact-prompt logits, one conversation; CUDA and other engines need their own dump/restore before this helps them.
+- Benchmark with `python3 scripts/bench_kv_snapshot.py --port 8081 --tokens 8000 --restart --snapshot /dev/shm/q4.kv` (standalone `serve`) or `--model qwen4 --switch-model qwen3.8` against a proxy. Parity: greedy text can differ between runs because the Vulkan kernels are not run-to-run deterministic (cold prefill twice differs by ~0.25 max logit); `LUNATIC_TEST_MODEL=<qwen4 gguf> cargo test --release --locked -p model --lib kv_snapshot -- --ignored --nocapture --test-threads=1` checks the restored bank, pool and anchors byte-for-byte.
+
 ---
 
 ## 2. Recommended Agent Workflow (Step-by-Step)
@@ -623,6 +630,8 @@ LUNATIC_CUDA_DEVICE=0 lunatic-local proxy models.yaml --check
 LUNATIC_CUDA_DEVICE=0 lunatic-local proxy models.yaml
 ```
 
+To carry a main agent's conversation across model switches in an `exclusive_pool`, set `kv_cache_dir` in the YAML and `kv_cache: true` on the models that should keep their KV cache when evicted and reload it when their group comes back (Qwen4 GPU banks only; see [KV Snapshot](#kv-snapshot-across-proxy-model-switches-serve---kv-snapshot-qwen4-gpu-banks)). Alternatively, without any YAML changes, export `LUNATIC_KV_SNAPSHOT_DIR=<dir>` before `proxy`: every text child then saves to `<dir>/<model id>.kv`. `args: ["--kv-snapshot", "<file>"]` picks a file explicitly.
+
 ### YAML fields, defaults and rules
 
 | Field | Default | Meaning |
@@ -631,14 +640,15 @@ LUNATIC_CUDA_DEVICE=0 lunatic-local proxy models.yaml
 | `port` | `8080` | Public port `1..=65535`. |
 | `default_model` | none | Existing model ID used for omitted/`default` selectors. |
 | `wait_timeout_s` | `300` | Positive integer. Caps each request's pre-dispatch wait (queueing/draining/loading) and each group launch; request wait expiry returns `504` and a group launch timeout returns `503`. Never interrupts a live response. |
+| `kv_cache_dir` | none | Directory for per-model KV cache snapshots (`kv_cache` below); created on demand. |
 | `models` | required | Nonempty mapping ID -> model settings. |
 | `groups` | required | Nonempty mapping name -> group settings. |
 
-- **Model fields:** `path` (required GGUF file or checkpoint directory the proxy can inspect without loading weights; see supported types below); `name` (optional display text, defaults to ID); `ctx` (optional positive `u32` only for text/decision models; omit for `serve` defaults, currently `2048` for a GGUF file and `32768` for a directory); `args` (optional string array of `serve` flags, one per element, e.g. `["--tp", "2", "--devices", "0,1"]`).
+- **Model fields:** `path` (required GGUF file or checkpoint directory the proxy can inspect without loading weights; see supported types below); `name` (optional display text, defaults to ID); `ctx` (optional positive `u32` only for text/decision models; omit for `serve` defaults, currently `2048` for a GGUF file and `32768` for a directory); `kv_cache` (optional boolean, default `false`, text/decision models only, needs `kv_cache_dir`: the child gets `--kv-snapshot <kv_cache_dir>/<id>.kv`, so an evicted model dumps its conversation KV cache and reloads it when it comes back — see [KV Snapshot](#kv-snapshot-across-proxy-model-switches-serve---kv-snapshot-qwen4-gpu-banks); with `kv_cache_dir` set, text children without `kv_cache` get `--kv-snapshot off` and ignore `LUNATIC_KV_SNAPSHOT_DIR`); `args` (optional string array of `serve` flags, one per element, e.g. `["--tp", "2", "--devices", "0,1"]`).
 - **Group fields:** `models` (required nonempty ordered list); `startup` (`lazy` default or `eager`); `exclusive_pool` (optional nonblank pool label, unrelated to device names); `diarizer` (optional `path` to a valid Nemotron-3-Diarization checkpoint and optional `attach_to` list).
 - Keys are unique, nonblank and case-sensitive. Model IDs appear in argv, URLs and headers: one or more `/`-separated segments matching `[A-Za-z0-9][A-Za-z0-9._:+-]*` (e.g. `team/qwen4:fast`); `default` is reserved. Group/pool names are arbitrary internal labels.
 - Every model ID belongs to exactly one group; at most one eager group may use an `exclusive_pool`.
-- Paths (including relative paths in child `args` for `--draft`, `--ple`, `--mmproj`, `--moe-profile`) resolve from the YAML directory, not the caller's cwd; no shell or variable expansion. Explicitly configured `--draft`, `--ple` and `--mmproj` paths must exist even alongside `--no-draft` or `--no-mmproj`, so omit disabled input paths. `--moe-profile` values `0`, `off`, `false` or `none` pass through unchanged as `serve`'s disable sentinel instead of paths.
+- Paths (including relative paths in child `args` for `--draft`, `--ple`, `--mmproj`, `--moe-profile`, `--kv-snapshot`) resolve from the YAML directory, not the caller's cwd; no shell or variable expansion. Explicitly configured `--draft`, `--ple` and `--mmproj` paths must exist even alongside `--no-draft` or `--no-mmproj`, so omit disabled input paths. `--moe-profile` and `--kv-snapshot` values `0`, `off`, `false` or `none` pass through unchanged as `serve`'s disable sentinel instead of paths, and their paths need not exist beforehand (the child creates them at shutdown).
 - `path` must be inspectable without loading weights: ASR (Cohere, Whisper or Nemotron 3.5), TTS (Qwen3-TTS), a NemoChonk directory, a Qwen4 or Inkling HF directory, or a GGUF architecture `mistral3` (Nemotron-3.5-Decision), `qwen4` / `qwen4exp`, `qwen35` / `qwen35moe`, `flint`, `muse-glimmer`, `hunyuan-dense`, `nemotron_h` / `nemotron_h_moe` or `inkling2` / `inkling2_loop`. Other paths — for example a NemoChonk GGUF or a Qwen3.5 HF directory — are rejected by `--check` and startup even when `serve` can load them directly.
 - `args` accepts known `serve` options and their arity only. Reject extra positionals, duplicates, missing values, `--help`/`--version`, other modes and overrides of `--host`, `--port`, `--served-model-name`, `--ctx` or `--diarizer`. Backend weight/runtime checks stay in `serve`.
 - Unknown fields, duplicate keys, multiple YAML documents and broken references are errors; diagnostics name the field and offending ID.

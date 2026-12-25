@@ -29,6 +29,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--moe-cache-mb",
     "--moe-cache-bias",
     "--moe-profile",
+    "--kv-snapshot",
     "--quant",
     "--device",
     "--mode",
@@ -51,8 +52,9 @@ const SWITCH_FLAGS: &[&str] = &[
     "--cpu",
 ];
 
-/// Options with relative paths resolved from the YAML directory.
-pub(crate) const PATH_FLAGS: &[&str] = &["--draft", "--ple", "--mmproj", "--moe-profile"];
+/// Options with relative paths resolved from the YAML directory. `--moe-profile` and `--kv-snapshot` are
+/// outputs the child creates at shutdown, so they need not exist beforehand.
+pub(crate) const PATH_FLAGS: &[&str] = &["--draft", "--ple", "--mmproj", "--moe-profile", "--kv-snapshot"];
 
 /// `serve` treats these `--moe-profile` values as disabled instead of a path.
 pub(crate) fn moe_profile_disabled(value: &str) -> bool {
@@ -67,6 +69,8 @@ pub struct Config {
     pub addr: SocketAddr,
     pub default_model: Option<String>,
     pub wait: Duration,
+    /// `kv_cache_dir`: directory for the per-model KV cache snapshots of `models.<id>.kv_cache`.
+    pub kv_cache_dir: Option<PathBuf>,
     pub models: BTreeMap<String, Model>,
     pub groups: BTreeMap<String, Group>,
 }
@@ -77,6 +81,9 @@ pub struct Model {
     pub path: PathBuf,
     pub ctx: Option<u32>,
     pub args: Vec<String>,
+    /// `kv_cache: true`: the `--kv-snapshot` file the child dumps its conversation state to when the
+    /// proxy stops it and reloads when it starts, so a switch back skips the cold re-prefill.
+    pub kv_snapshot: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -124,13 +131,21 @@ impl Config {
             "wait_timeout_s: {wait_raw} seconds is not a representable deadline"
         );
 
+        let kv_cache_dir = match optional_string(&root, "kv_cache_dir", "")? {
+            Some(raw) => {
+                ensure!(!raw.trim().is_empty(), "kv_cache_dir: must not be blank");
+                Some(resolve_path(&raw, "kv_cache_dir", base)?)
+            }
+            None => None,
+        };
+
         let models_node = root.get("models").context("models: required field is missing")?;
         let models_map = entries(models_node, "models")?;
         ensure!(!models_map.is_empty(), "models: must not be empty");
         let mut models = BTreeMap::new();
         for (id, node) in &models_map {
             validate_model_id(id, "models")?;
-            models.insert(id.clone(), parse_model(id, node, base)?);
+            models.insert(id.clone(), parse_model(id, node, base, kv_cache_dir.as_deref())?);
         }
 
         let default_model = optional_string(&root, "default_model", "")?;
@@ -179,15 +194,15 @@ impl Config {
 
         check_unknown(
             &root,
-            &["host", "port", "default_model", "wait_timeout_s", "models", "groups"],
+            &["host", "port", "default_model", "wait_timeout_s", "kv_cache_dir", "models", "groups"],
             "",
         )?;
 
-        Ok(Config { addr, default_model, wait, models, groups })
+        Ok(Config { addr, default_model, wait, kv_cache_dir, models, groups })
     }
 }
 
-fn parse_model(id: &str, node: &Yaml, base: &Path) -> Result<Model> {
+fn parse_model(id: &str, node: &Yaml, base: &Path, kv_cache_dir: Option<&Path>) -> Result<Model> {
     let parent = format!("models.{id}");
     let map = entries(node, &parent)?;
 
@@ -212,8 +227,21 @@ fn parse_model(id: &str, node: &Yaml, base: &Path) -> Result<Model> {
         }
     };
 
-    check_unknown(&map, &["name", "path", "ctx", "args"], &parent)?;
-    Ok(Model { name, path, ctx, args })
+    let kv_snapshot = if optional_bool(&map, "kv_cache", &parent)?.unwrap_or(false) {
+        ensure!(
+            !args.windows(2).any(|w| w[0] == "--kv-snapshot"),
+            "{parent}.kv_cache: conflicts with args --kv-snapshot"
+        );
+        Some(crate::kv_snapshot_file(
+            kv_cache_dir.with_context(|| format!("{parent}.kv_cache: needs kv_cache_dir"))?,
+            id,
+        ))
+    } else {
+        None
+    };
+
+    check_unknown(&map, &["name", "path", "ctx", "args", "kv_cache"], &parent)?;
+    Ok(Model { name, path, ctx, args, kv_snapshot })
 }
 
 fn parse_group(
@@ -380,6 +408,14 @@ fn required_string(map: &BTreeMap<String, &Yaml>, key: &str, parent: &str) -> Re
     optional_string(map, key, parent)?.with_context(|| format!("{}: required field is missing", field_path(parent, key)))
 }
 
+fn optional_bool(map: &BTreeMap<String, &Yaml>, key: &str, parent: &str) -> Result<Option<bool>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Yaml::Boolean(b)) => Ok(Some(*b)),
+        Some(_) => bail!("{}: expected true or false", field_path(parent, key)),
+    }
+}
+
 fn optional_i64(map: &BTreeMap<String, &Yaml>, key: &str, parent: &str) -> Result<Option<i64>> {
     match map.get(key) {
         None => Ok(None),
@@ -447,6 +483,10 @@ mod tests {
         assert_eq!(demo.models["qwen4"].name, "Qwen4 Coding Assistant");
         assert_eq!(demo.models["qwen4"].ctx, Some(65536));
         assert_eq!(demo.models["qwen4"].args, ["--no-draft"]);
+        let kv_dir = Path::new(BASE).join("kv-cache");
+        assert_eq!(demo.kv_cache_dir, Some(kv_dir.clone()));
+        assert_eq!(demo.models["qwen4"].kv_snapshot, Some(kv_dir.join("qwen4.kv")));
+        assert_eq!(demo.models["flint"].kv_snapshot, None);
         assert!(demo.groups["audio"].eager);
         assert!(!demo.groups["coding"].eager);
         assert_eq!(demo.groups["coding"].pool.as_deref(), Some("large"));
@@ -891,6 +931,31 @@ mod tests {
                 "ctx fractional",
                 doc("", "  a: {path: a.gguf, ctx: 1.5}\n", OK_GROUPS),
                 "ctx",
+            ),
+            // KV cache snapshots.
+            (
+                "kv_cache_dir blank",
+                doc("kv_cache_dir: \"  \"\n", OK_MODELS, OK_GROUPS),
+                "kv_cache_dir: must not be blank",
+            ),
+            (
+                "kv_cache without kv_cache_dir",
+                doc("", "  a: {path: a.gguf, kv_cache: true}\n", OK_GROUPS),
+                "models.a.kv_cache: needs kv_cache_dir",
+            ),
+            (
+                "kv_cache not a boolean",
+                doc("kv_cache_dir: kv\n", "  a: {path: a.gguf, kv_cache: yes}\n", OK_GROUPS),
+                "models.a.kv_cache: expected true or false",
+            ),
+            (
+                "kv_cache with args --kv-snapshot",
+                doc(
+                    "kv_cache_dir: kv\n",
+                    "  a: {path: a.gguf, kv_cache: true, args: [\"--kv-snapshot\", \"x.kv\"]}\n",
+                    OK_GROUPS,
+                ),
+                "models.a.kv_cache: conflicts with args --kv-snapshot",
             ),
             // Malformed and reserved args.
             (

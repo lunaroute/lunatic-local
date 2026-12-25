@@ -2,6 +2,7 @@
 
 use crate::asr::{AsrDeviceArg, parse_device_arg};
 use crate::asr_http::format_asr_model_entry;
+use crate::kv_snapshot_disabled;
 use crate::proxy::config::{Config, Model, PATH_FLAGS, moe_profile_disabled};
 use crate::tts_http::format_tts_model_entry;
 use anyhow::{Context, Result, bail, ensure};
@@ -257,6 +258,7 @@ impl Registry {
 
         let created = unix_now();
         let mut entries = BTreeMap::new();
+        let mut kv_warnings = Vec::new();
         for (id, model) in &config.models {
             let group_id = id_group[id].clone();
             let fact = &facts[id];
@@ -266,6 +268,18 @@ impl Registry {
                 Facts::Asr(_) | Facts::Tts(_) => None,
             };
             let mut argv = build_argv(id, model, ctx)?;
+            // Only text engines snapshot; with a `kv_cache_dir` configured the YAML is authoritative, so a model
+            // without `kv_cache` (or an explicit `args: --kv-snapshot`) is switched off even if the parent shell
+            // exports `LUNATIC_KV_SNAPSHOT_DIR`.
+            let text = !matches!(kind, Kind::Asr { .. } | Kind::Tts);
+            if let Some(path) = model.kv_snapshot.as_ref().filter(|_| text) {
+                argv.push("--kv-snapshot".to_string());
+                argv.push(lexical_absolute(path, &format!("models.{id}.kv_cache"))?.to_string_lossy().into_owned());
+            } else if model.kv_snapshot.is_some() {
+                kv_warnings.push(format!("models.{id}.kv_cache: ignored for audio models"));
+            } else if text && config.kv_cache_dir.is_some() && !has_kv_snapshot_arg(model) {
+                argv.extend(["--kv-snapshot".to_string(), "off".to_string()]);
+            }
             let mut diar_cap = None;
             if let Facts::Asr(info) = fact {
                 let (attached, reason) = diar_state(id, &group_id, info, model, &diar_groups, &host)?;
@@ -288,6 +302,7 @@ impl Registry {
         }
 
         let mut warnings = Vec::new();
+        warnings.extend(kv_warnings);
         if !config.addr.ip().is_loopback() {
             warnings.push(format!(
                 "binding to {} is not loopback: the proxy has no authentication layer",
@@ -324,6 +339,9 @@ impl Registry {
             out.push_str(&format!("default_model: {d}\n"));
         }
         out.push_str(&format!("wait_timeout_s: {}\n", self.config.wait.as_secs()));
+        if let Some(d) = &self.config.kv_cache_dir {
+            out.push_str(&format!("kv_cache_dir: {}\n", d.display()));
+        }
 
         out.push_str("\ngroups:\n");
         for (gid, group) in &self.config.groups {
@@ -357,6 +375,9 @@ impl Registry {
         out.push_str("\nmodels:\n");
         for (id, entry) in &self.entries {
             let mut line = format!("  {id} (group {}, {})", entry.group, kind_label(entry.kind));
+            if entry.argv.windows(2).any(|w| w[0] == "--kv-snapshot" && !kv_snapshot_disabled(&w[1])) {
+                line.push_str(", kv cache");
+            }
             if matches!(entry.kind, Kind::Asr { .. }) {
                 let cap = &entry.cold["capabilities"]["audio_diarization"];
                 if is_diar_supported(&entry.cold) {
@@ -564,6 +585,10 @@ fn text_ctx(model: &Model) -> (u32, usize) {
     (ctx, slots)
 }
 
+fn has_kv_snapshot_arg(model: &Model) -> bool {
+    model.args.windows(2).any(|w| w[0] == "--kv-snapshot")
+}
+
 fn build_argv(id: &str, model: &Model, ctx: Option<u32>) -> Result<Vec<String>> {
     let field = format!("models.{id}");
     let path = lexical_absolute(&model.path, &format!("{field}.path"))?;
@@ -595,7 +620,7 @@ fn build_argv(id: &str, model: &Model, ctx: Option<u32>) -> Result<Vec<String>> 
             continue;
         }
         let resolved = lexical_absolute(Path::new(&raw), &format!("{field}.args"))?;
-        if flag != "--moe-profile" {
+        if !matches!(flag.as_str(), "--moe-profile" | "--kv-snapshot") {
             ensure!(
                 resolved.exists(),
                 "{field}.args: {flag} path '{}' does not exist",
@@ -753,9 +778,21 @@ mod tests {
         let ctx: Vec<&str> = argv[8..10].iter().map(String::as_str).collect();
         assert_eq!(ctx, ["--ctx", "65536"]);
         assert!(argv.contains(&"--no-draft".to_string()));
+        // `kv_cache: true` names the snapshot file; other text models are switched off explicitly and
+        // audio children get nothing.
+        let kv = |id: &str| -> Option<String> {
+            let a = &reg.entries[id].argv;
+            a.windows(2).find(|w| w[0] == "--kv-snapshot").map(|w| w[1].clone())
+        };
+        assert_eq!(kv("qwen4").as_deref(), Some(dir.path().join("kv-cache/qwen4.kv").to_str().unwrap()));
+        assert_eq!(kv("flint").as_deref(), Some("off"));
+        assert_eq!(kv("hy-mt3").as_deref(), Some("off"));
+        assert_eq!(kv("whisper"), None);
+        assert_eq!(kv("tts"), None);
 
         assert!(!dir.path().join("models/flint-Q4_K_M.qsc").exists());
         let report = reg.report();
+        assert!(report.contains("kv_cache_dir: ") && report.contains("qwen4 (group coding, text), kv cache"), "{report}");
         assert!(report.contains("diarizer copies: 1"), "{report}");
         assert!(report.contains("audio") && report.contains("cohere"), "{report}");
 
@@ -784,7 +821,7 @@ groups:
 
         let yaml = r#"
 models:
-  q: {path: ./models/../models/flint-Q4_K_M.gguf, args: ["--moe-profile", "out.prof"]}
+  q: {path: ./models/../models/flint-Q4_K_M.gguf, args: ["--moe-profile", "out.prof", "--kv-snapshot", "kv/model.kv"]}
 groups:
   g: {models: [q]}
 "#;
@@ -794,6 +831,9 @@ groups:
         let profile = dir.path().join("out.prof").to_string_lossy().into_owned();
         assert!(argv.windows(2).any(|w| w[0] == "--moe-profile" && w[1] == profile));
         assert!(!dir.path().join("out.prof").exists());
+        let kv = dir.path().join("kv/model.kv").to_string_lossy().into_owned();
+        assert!(argv.windows(2).any(|w| w[0] == "--kv-snapshot" && w[1] == kv));
+        assert!(!dir.path().join("kv").exists());
 
         let yaml = r#"
 models:

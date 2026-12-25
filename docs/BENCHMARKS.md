@@ -1812,6 +1812,17 @@ microbenchmark, composed bandwidth was 385.4 GB/s for stock (`IQ4_XS` kernels: 4
 for Cyber. See the [M2 Ultra recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-m2-ultra.md) for checkpoint
 links, Metal head discovery, memory budgets, accuracy and observed greedy output differences.
 
+### KV Cache Snapshot Across Proxy Model Switches (`--kv-snapshot`, Qwen4-35B-A3B UD-IQ4_XS on AMD Radeon 890M RDNA 3.5 Vulkan)
+
+`serve --kv-snapshot` (proxy: `kv_cache_dir` + `kv_cache: true`) dumps the newest conversation bank at `SIGTERM` and reloads it at startup, so a model switched out for a subagent skips the cold re-prefill of the main agent's history when it comes back. Method: `python3 scripts/bench_kv_snapshot.py --port 8081 --tokens N --restart --snapshot /dev/shm/lunatic-kv/q4.kv` against a standalone server (`--restart --snapshot` restarts it with the flag and sends turn 2 first), and `--model qwen4 --switch-model qwen3.8` against a two-model `exclusive_pool` proxy. Turn 2 appends the assistant reply, a tool result and a new user message. Radeon 890M (`Ryzen AI 9 HX 370`, 60 GiB, `tmpfs` snapshot directory), `--ctx 32768`, temperature 0, reasoning off; cold = first request of a fresh process.
+
+| Conversation | Cold prefill | Dump at `SIGTERM` | Restore at start | Next turn after switch-back |
+| :--- | :--- | :--- | :--- | :--- |
+| 7.7K tokens | 14.4–15.5 s | 194.7 MiB, 59 ms | 122 ms | `cached_tokens=7759`, 1.4 s (warm in-process: 1.35 s) |
+| 31.8K tokens | 47–60 s | 485 MiB, 136 ms | 251 ms | `cached_tokens=31839`, first token 374 ms |
+
+Proxy round trip Qwen4 → Qwen3.8-27B → Qwen4: evicting Qwen4 (including the dump) took 0.38 s, the switch back loaded weights in 5.9 s plus a 115 ms restore, and the next turn reused the full prefix where a cold switch-back re-prefilled 7.7K tokens in 14.4 s. Restoring is as fast as the in-process warm turn (1.39 s vs 1.35 s at 8K, 1.33 s vs 1.32 s at 32K). Restoring from a snapshot twice into fresh state, or running the same cold prefill twice, differs by up to 0.25 max logit on this Vulkan backend (the kernels are not run-to-run deterministic), so the parity oracle is the byte-exact bank / pool / anchor comparison in `kv_snapshot_round_trip_is_byte_exact` (`LUNATIC_TEST_MODEL=<qwen4 gguf> cargo test --release --locked -p model --lib kv_snapshot -- --ignored --nocapture --test-threads=1`), not greedy text.
+
 ## Development & Testing
 
 ```bash

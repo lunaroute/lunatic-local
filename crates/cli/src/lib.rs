@@ -18,6 +18,21 @@ pub mod catalog;
 pub mod glimmer_bench_cuda;
 pub mod probe;
 
+/// File `serve --kv-snapshot` uses for `model_id` under `dir` (the proxy's `kv_cache_dir`, or
+/// `LUNATIC_KV_SNAPSHOT_DIR`): IDs may contain `/` and `:`, which file names cannot.
+pub fn kv_snapshot_file(dir: &std::path::Path, model_id: &str) -> std::path::PathBuf {
+    let safe: String = model_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    dir.join(format!("{safe}.kv"))
+}
+
+/// `serve` treats these `--kv-snapshot` values as disabled instead of a path.
+pub fn kv_snapshot_disabled(value: &str) -> bool {
+    matches!(value.trim(), "0" | "off" | "false" | "none")
+}
+
 pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
 }
@@ -153,6 +168,8 @@ KEY `serve` OPTIONS:
   --moe-cache-bias <FLOAT>        Optional tail-rank (ranks 5..8) residency tie-breaker (e.g. 0.35; 0 = lossless) [default: 0]
   --moe-profile <PATH>            Explicit persistent MoE routing stats profile path [default: <model>.moe.prof]
   --no-moe-profile                Disable reading and writing persistent <model>.moe.prof routing telemetry
+  --kv-snapshot <PATH>           Qwen4 GPU: save the active conversation's KV cache + anchors to PATH at shutdown and reload it at startup
+                                  (off disables; or set LUNATIC_KV_SNAPSHOT_DIR for <dir>/<model name>.kv; proxy: kv_cache_dir + kv_cache)
 
 HTTP ENDPOINTS (`lunatic-local serve`):
   GET  /v1/models                 Active model ID, supported surfaces (`chat`, `decisions`, `systemone`), vision status

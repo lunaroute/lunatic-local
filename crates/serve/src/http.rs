@@ -468,9 +468,12 @@ pub async fn serve_with_opts(
         let accept_res = Some(listener.accept().await?);
 
         let Some((stream, _)) = accept_res else {
-            eprintln!("lunatic-local serve: received shutdown signal, flushing MoE profile & exiting cleanly...");
+            eprintln!("lunatic-local serve: received shutdown signal, flushing MoE profile & kv snapshot, exiting cleanly...");
             if let Ok(mut eng) = ctx.engine.lock() {
                 let _ = eng.flush_moe_profile();
+                if let Err(e) = eng.save_kv_snapshot() {
+                    eprintln!("lunatic-local serve: kv snapshot not saved: {e:#}");
+                }
             }
             return Ok(());
         };
