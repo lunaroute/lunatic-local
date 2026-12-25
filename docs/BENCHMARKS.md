@@ -1918,26 +1918,24 @@ Measured on `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf` (`8.24 GiB`, 29 physical
 
 ### Dory 2.0 4B (`dory2`) on AMD Radeon 890M (RDNA 3.5 Vulkan)
 
-The GLSL port of the Dory engine kernels (`crates/vk/shaders/dory2.comp`) on a Ryzen AI 9 HX 370 (60 GiB, Vulkan 1.3, `--ctx 4096`), temperature 0, HTTP `/v1/chat/completions`, fresh server per cell. Prefill: `GL_KHR_cooperative_matrix` 16x16x16 f16 WMMA tiles with f32 accumulators (BF16 weights convert exactly; activations are the engine's clamped f16), 128-thread workgroups, BM 64 / BN 16-64 / BK 32, `4.7 TFLOPS` on a 512x12288x3072 GEMM versus `1.1 TFLOPS` for the scalar f32 kernel. Decode: K-tiled BF16 GEMV streaming weights at ~83 GB/s, i.e. the APU's DRAM ceiling, so weight bytes set the rate.
+The GLSL port of the Dory engine kernels (`crates/vk/shaders/dory2.comp`) on a Ryzen AI 9 HX 370 (60 GiB, Vulkan 1.3, `--ctx 4096`), temperature 0, HTTP `/v1/chat/completions`, fresh server per cell. Prefill uses `GL_KHR_cooperative_matrix` 16x16x16 f16 WMMA tiles over `f16vec2` shared memory (`BM=64, BN=128, WG=256` at 4 WGs/CU, zero-transpose `ColumnMajor` WMMA for `ffn_down`, `SINGLE_MAT=1` fast path, packed `f16vec2` unpack and `packHalf2x16` stores); `M = 2..8` (`BurstEdit` verify and short tails) uses a streaming K-major batched GEMV (avoiding 64-row cache-line thrash on quantized `M <= 8` batches); decode uses vectorized `uvec4`/`uvec2` branch-free GEMVs and `HOST_CACHED` `alloc_readback` logits (streaming at 95–97% of the APU's ~83 GB/s DRAM ceiling).
 
-| | Radeon 890M `bf16` | `q8_0` | `q4_1` | Apple M4 16 GB `bf16` (recipe) |
+| Metric (HTTP, `--ctx 4096`, T=0) | Radeon 890M `bf16` | `q8_0` | `q4_1` | Apple M4 16 GB `bf16` (recipe) |
 | :--- | :--- | :--- | :--- | :--- |
-| Startup to `GET /v1/models` | `2.1 s` | `4.2 s` | | |
-| Decode, 2 loops (server default) | `9.5 tok/s` | `12.7 tok/s` | `20.9 tok/s` | `13.7 tok/s` |
-| Decode, 1 loop / 4 loops (`num_loops`) | `12.6` / `5.6 tok/s` | | | `19.5` / `8.6 tok/s` |
-| Prefill, 2 loops (3,655-token prompt) | `370 tok/s` (`9.9 s`) | `376 tok/s` | `443 tok/s` | `360 tok/s` (900-token prompt) |
-| 900-token fixture prompt, 1 / 2 / 4 loops | `1.5 s` / `2.2 s` / `3.5 s` | | | `1.7 s` / `2.5 s` / `4.1 s` |
-| Second turn with the cached prefix | `1.3 s` (`cached_tokens=3658`) | | | |
+| Decode, 1 / 2 / 4 loops (`num_loops`) | `13.6` / `9.3` / `6.5 tok/s` | `22.8` / `16.3` / `11.0 tok/s` | `35.1` / `25.6` / `16.5 tok/s` | `19.5` / `13.7` / `8.6 tok/s` |
+| Prefill, 1 / 2 / 4 loops (3,655-tok prompt) | `673` / `476` / `290 tok/s` | `801` / `543` / `331 tok/s` | `861` / `571` / `353 tok/s` | `525` / `360` / `221 tok/s` (900-tok) |
+| `BurstEdit` (`"prediction"`, 224-tok edit, K=2) | `47.1 tok/s` | `68.9 tok/s` | `78.4 tok/s` | `50.5 tok/s` |
+| 900-tok fixture TTFT, 1 / 2 / 4 loops | `1.15 s` / `1.68 s` / `2.74 s` | | | `1.71 s` / `2.50 s` / `4.08 s` |
 
 **Against NVIDIA's llama.cpp fork** (`shan18/llama.cpp` `nemotron-academia` @ `957aeb2`, `-DGGML_VULKAN=ON`, both engines on Vulkan, BF16, `--ctx 4096`, the 900-token `chat_long_loops1` fixture prompt and 128 streamed tokens, fresh process per run, three runs per cell with spread under 1%, `tools/dory2_reference/bench.py`):
 
 | Loops | Prefill (tokens/s): lunatic-local / llama.cpp | Decode (tokens/s): lunatic-local / llama.cpp | 128-token request: lunatic-local / llama.cpp |
 | ---: | ---: | ---: | ---: |
-| 1 | `612` / `238` (2.6×) | `12.6` / `9.7` (1.3×) | `11.7 s` / `16.8 s` (1.44×) |
-| 2 | `418` / `164` (2.5×) | `9.0` / `6.8` (1.3×) | `16.5 s` / `24.1 s` (1.46×) |
-| 4 | `256` / `102` (2.5×) | `5.7` / `4.3` (1.3×) | `26.1 s` / `38.5 s` (1.48×) |
+| 1 | `785` / `238` (3.3×) | `13.3` / `9.7` (1.37×) | `10.7 s` / `16.8 s` (1.57×) |
+| 2 | `535` / `164` (3.3×) | `9.4` / `6.8` (1.38×) | `15.2 s` / `24.1 s` (1.59×) |
+| 4 | `328` / `102` (3.2×) | `5.9` / `4.3` (1.37×) | `24.2 s` / `38.5 s` (1.59×) |
 
-Correctness is pinned against NVIDIA's llama.cpp fixtures (`576/576` teacher-forced tokens exact at 1–4 loops, worst |logprob| error `0.022`, same order as the CPU reference) and the toy-checkpoint engine tests against the CPU reference (`cargo test -p model --test dory2_gpu`; decode within `3e-3` on RDNA versus `1e-3` on Apple, argmax equal on every step). Multi-token batches are submitted in pieces of 32 GPU commands: a single 512-token prefill job runs ~3 s, past the amdgpu `lockup_timeout` default of 2000 ms, which otherwise shows up as intermittent garbage logits and `ring comp_*.timeout` resets in the kernel log.
+Correctness is pinned against NVIDIA's llama.cpp fixtures (`576/576` teacher-forced tokens exact at 1–4 loops, worst |logprob| error `0.019`, same order as the CPU reference) and the toy-checkpoint engine tests against the CPU reference (`cargo test -p model --test dory2_gpu`; decode within `3e-3` on RDNA versus `1e-3` on Apple, argmax equal on every step). Multi-token batches submit in pieces of 128 GPU commands (`DORY2_SUBMIT_ITEMS=<n|0>`) to stay under amdgpu's `2000 ms` `lockup_timeout`.
 
 ## Development & Testing
 

@@ -669,6 +669,7 @@ struct Proj {
     mm16: Option<Pipe>,
     mm32: Option<Pipe>,
     mm64: Option<Pipe>,
+    mm128: Option<Pipe>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -762,17 +763,28 @@ impl Proj {
                     x_pf, tab, outs[0], outs[1], outs[2],
                 ];
                 let wt = u32::from(transposed);
-                let src = format!("{mpp_hdr}#define OP 13\n#define WFMT {wf}u\n#define W_TRANS {wt}u\n#define SPEC_BN {bn}u\n");
+                let s1 = u32::from(weights.len() == 1);
+                let src = format!("{mpp_hdr}#define OP 13\n#define WFMT {wf}u\n#define W_TRANS {wt}u\n#define SPEC_BN {bn}u\n#define SINGLE_MAT {s1}u\n");
                 dory2_pipe(gpu, &src, &pf_binds, push_sz, 128)
             }
         };
 
-        let (mm8, mm16, mm32, mm64) = match mm_scope {
-            MmScope::None => (None, None, None, None),
-            MmScope::Verify8Only => (Some(mk_mm(8)?), None, None, None),
-            MmScope::All => (Some(mk_mm(8)?), Some(mk_mm(16)?), Some(mk_mm(32)?), Some(mk_mm(64)?)),
+        let use_mm128 = cfg!(not(target_os = "macos"))
+            && gpu.coopmat.supported
+            && std::env::var("DORY2_NO_WMMA").ok().as_deref() != Some("1")
+            && mm_scope == MmScope::All;
+        let (mm8, mm16, mm32, mm64, mm128) = match mm_scope {
+            MmScope::None => (None, None, None, None, None),
+            MmScope::Verify8Only => (Some(mk_mm(8)?), None, None, None, None),
+            MmScope::All => (
+                Some(mk_mm(8)?),
+                Some(mk_mm(16)?),
+                Some(mk_mm(32)?),
+                Some(mk_mm(64)?),
+                if use_mm128 { Some(mk_mm(128)?) } else { None },
+            ),
         };
-        Ok(Self { _weights: weights, k, total_rows: cum, r, mode, transposed, gemv, gemv_gx, q8_act, mm8, mm16, mm32, mm64 })
+        Ok(Self { _weights: weights, k, total_rows: cum, r, mode, transposed, gemv, gemv_gx, q8_act, mm8, mm16, mm32, mm64, mm128 })
     }
 }
 
@@ -866,7 +878,8 @@ impl Scratch {
             xsc: alloc_f32(gpu, if alloc_w8a8 { cap.max(MAX_VERIFY) * (max_k / 32).max(1) } else { 4 })?,
             hn: alloc_f32(gpu, d)?,
             hn16: gpu.alloc((n_head_max * d * 2).max(16) as u64)?,
-            logits: alloc_f32(gpu, n_head_max * c.n_vocab)?,
+            // Read back to the CPU on every step: use HOST_CACHED memory on UMA APUs (RADV WC reads are ~0.25 GB/s).
+            logits: gpu.alloc_readback((n_head_max * c.n_vocab * 4).max(16) as u64)?,
         })
     }
 }
@@ -940,7 +953,7 @@ enum Cmd<'a> {
 /// across a split: the remainder tiles that use it write disjoint token ranges) only costs the submit.
 /// One 512-token batch runs ~3 s as a single job, past the amdgpu `lockup_timeout` default of
 /// 2000 ms that resets the GPU.
-const BATCH_SUBMIT_ITEMS: usize = 32;
+const BATCH_SUBMIT_ITEMS: usize = 128;
 
 /// One submission for the whole batch. `DORY2_DEBUG_STEP=1` submits the commands one at a time and
 /// logs each, so a GPU fault names the kernel that caused it.
@@ -2273,6 +2286,33 @@ impl Dory2Gpu {
             let total_blocks = (n as u32) * (p.k >> 5);
             let qpc = Q8ActPush { total_blocks, pad0: 0 };
             cmds.push(Cmd::D(qa, bytemuck::bytes_of(&qpc).to_vec(), total_blocks.div_ceil(8).max(1), 1, 1, true));
+        }
+        // On Vulkan WMMA, tile large prefills with 128x128 (256-thread WG, SG_M=4 SG_N=2 -> RM=2 CN=4:
+        // 2x weight & activation reuse with low VGPR count), finishing <128 tails with disjoint dispatches.
+        if let Some(mm128) = p.mm128.as_ref().filter(|_| n >= 128 && p.total_rows >= 1024) {
+            let full128 = n & !127;
+            cmds.push(Cmd::D(mm128, mk_pc(0), (full128 / 128) as u32, gy, 1, true));
+            let mut off = full128;
+            let mut left = n - full128;
+            if left >= 64 {
+                let mm64 = p.mm64.as_ref().expect("prefill mm64");
+                cmds.push(Cmd::D(mm64, mk_pc(off as u32), 1, gy, 1, false));
+                off += 64;
+                left -= 64;
+            }
+            if left > 0 {
+                let tail = if left <= 8 {
+                    p.mm8.as_ref().expect("prefill mm8")
+                } else if left <= 16 {
+                    p.mm16.as_ref().expect("prefill mm16")
+                } else if left <= 32 {
+                    p.mm32.as_ref().expect("prefill mm32")
+                } else {
+                    p.mm64.as_ref().expect("prefill mm64")
+                };
+                cmds.push(Cmd::D(tail, mk_pc(off as u32), 1, gy, 1, false));
+            }
+            return;
         }
         let full64 = n & !63;
         let rem = n - full64;

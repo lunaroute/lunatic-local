@@ -107,13 +107,38 @@ fn main() {
         dory_variants.push((format!("op15_w{wf}"), vec![format!("-DOP=15"), format!("-DWFMT={wf}")]));
     }
     // OP 13 on GPUs with `GL_KHR_cooperative_matrix` (RDNA 3 / 3.5 WMMA): 16x16x16 f16 fragments
-    // need BN >= 16; the BN 8 remainder tile keeps the scalar kernel.
+    // (BN=8 pads to a single 16-col B tile so BurstEdit M<=8 verify also uses WMMA).
     for wf in [0, 1, 2] {
         for t in [0, 1] {
-            for bn in [16, 32, 64] {
+            for bn in [8, 16, 32, 64] {
+                let mut fl = vec![format!("-DOP=13"), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"), format!("-DSPEC_BN={bn}"), "-DDORY2_WMMA=1".to_string()];
+                if t == 0 && bn == 8 { fl.push("-DSPEC_WG=256".to_string()); }
+                dory_variants.push((format!("op13_w{wf}_t{t}_bn{bn}_wmma"), fl));
+            }
+            dory_variants.push((
+                format!("op13_w{wf}_t{t}_bn128_wmma"),
+                vec![
+                    "-DOP=13".to_string(), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"),
+                    "-DSPEC_BM=64".to_string(), "-DSPEC_BN=128".to_string(), "-DSPEC_WG=256".to_string(),
+                    "-DDORY2_WMMA=1".to_string(),
+                ],
+            ));
+            if t == 0 {
+                for bn in [8, 16, 32, 64] {
+                    let mut fl = vec![
+                        "-DOP=13".to_string(), format!("-DWFMT={wf}"), "-DW_TRANS=0".to_string(),
+                        format!("-DSPEC_BN={bn}"), "-DSINGLE_MAT=1".to_string(), "-DDORY2_WMMA=1".to_string(),
+                    ];
+                    if bn == 8 { fl.push("-DSPEC_WG=256".to_string()); }
+                    dory_variants.push((format!("op13_w{wf}_t0_bn{bn}_s1_wmma"), fl));
+                }
                 dory_variants.push((
-                    format!("op13_w{wf}_t{t}_bn{bn}_wmma"),
-                    vec![format!("-DOP=13"), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"), format!("-DSPEC_BN={bn}"), "-DDORY2_WMMA=1".to_string()],
+                    format!("op13_w{wf}_t0_bn128_s1_wmma"),
+                    vec![
+                        "-DOP=13".to_string(), format!("-DWFMT={wf}"), "-DW_TRANS=0".to_string(),
+                        "-DSPEC_BM=64".to_string(), "-DSPEC_BN=128".to_string(), "-DSPEC_WG=256".to_string(),
+                        "-DSINGLE_MAT=1".to_string(), "-DDORY2_WMMA=1".to_string(),
+                    ],
                 ));
             }
         }

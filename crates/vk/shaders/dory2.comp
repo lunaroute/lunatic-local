@@ -27,6 +27,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #ifdef DORY2_WMMA
+#extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_cooperative_matrix : require
 #endif
@@ -158,9 +159,11 @@ void main() {
 #elif OP == 3
 layout(local_size_x = 64) in;
 layout(binding = 0) readonly buffer B0 { float v[]; } conv;
+layout(binding = 0) readonly buffer B0v4 { vec4 v[]; } conv4;
 layout(binding = 1) readonly buffer B1 { float v[]; } decay;
 layout(binding = 2) readonly buffer B2 { float v[]; } beta;
 layout(binding = 3) buffer B3 { float v[]; } state;
+layout(binding = 3) buffer B3v4 { vec4 v[]; } state4;
 layout(binding = 4) buffer B4 { float v[]; } ob;
 
 shared vec4 sm_kq[64];
@@ -183,20 +186,15 @@ void main() {
         uint h = row_id / dv;
         uint kh = h / (hv / f.key_heads);
         // This thread holds float4 lanes `sub2 + 2i` (i = 0..7) of the state row: float offset 4*sub2 + 8*i.
-        uint s0 = row_id * 64u + sub2 * 4u;
-        #define S4(i) vec4(state.v[s0 + (i) * 8u], state.v[s0 + (i) * 8u + 1u], state.v[s0 + (i) * 8u + 2u], state.v[s0 + (i) * 8u + 3u])
-        vec4 s0r = S4(0), s1r = S4(1), s2r = S4(2), s3r = S4(3);
-        vec4 s4r = S4(4), s5r = S4(5), s6r = S4(6), s7r = S4(7);
-        #undef S4
+        uint s40 = row_id * 16u + sub2;
+        vec4 s0r = state4.v[s40 + 0u],  s1r = state4.v[s40 + 2u],  s2r = state4.v[s40 + 4u],  s3r = state4.v[s40 + 6u];
+        vec4 s4r = state4.v[s40 + 8u],  s5r = state4.v[s40 + 10u], s6r = state4.v[s40 + 12u], s7r = state4.v[s40 + 14u];
 
         for (uint t = 0u; t < f.num_tokens; ++t) {
             uint x = t * f.conv_dim;
             uint which = tid >> 4u;
             uint idx4 = tid & 15u;
-            {
-                uint o = x + 3u * vd + which * kd + kh * 64u + idx4 * 4u;
-                sm_kq[tid] = vec4(conv.v[o], conv.v[o + 1u], conv.v[o + 2u], conv.v[o + 3u]);
-            }
+            sm_kq[tid] = conv4.v[((x + 3u * vd + which * kd + kh * 64u) >> 2u) + idx4];
             sm_v[tid] = conv.v[x + (tid >> 5u) * vd + col_base + (tid & 31u)];
             if (tid < 32u) {
                 sm_v[64u + tid] = conv.v[x + 2u * vd + col_base + tid];
@@ -235,10 +233,8 @@ void main() {
             if (t + 1u < f.num_tokens) { barrier(); }
         }
 
-        #define W4(i, sv) do { state.v[s0 + (i) * 8u] = sv.x; state.v[s0 + (i) * 8u + 1u] = sv.y; state.v[s0 + (i) * 8u + 2u] = sv.z; state.v[s0 + (i) * 8u + 3u] = sv.w; } while (false)
-        W4(0, s0r); W4(1, s1r); W4(2, s2r); W4(3, s3r);
-        W4(4, s4r); W4(5, s5r); W4(6, s6r); W4(7, s7r);
-        #undef W4
+        state4.v[s40 + 0u]  = s0r; state4.v[s40 + 2u]  = s1r; state4.v[s40 + 4u]  = s2r; state4.v[s40 + 6u]  = s3r;
+        state4.v[s40 + 8u]  = s4r; state4.v[s40 + 10u] = s5r; state4.v[s40 + 12u] = s6r; state4.v[s40 + 14u] = s7r;
         return;
     }
 
@@ -655,12 +651,18 @@ layout(local_size_x = 128) in;
 #else
 layout(local_size_x = 256) in;
 #endif
-layout(binding = 0) readonly buffer W0 { uint v[]; } w0;
-layout(binding = 1) readonly buffer W1 { uint v[]; } w1;
-layout(binding = 2) readonly buffer W2 { uint v[]; } w2;
-layout(binding = 3) readonly buffer W3 { uint v[]; } w3;
-layout(binding = 4) readonly buffer W4 { uint v[]; } w4;
-layout(binding = 5) readonly buffer W5 { uint v[]; } w5;
+layout(binding = 0) readonly buffer W0u4 { uvec4 v[]; } w0u4;
+layout(binding = 1) readonly buffer W1u4 { uvec4 v[]; } w1u4;
+layout(binding = 2) readonly buffer W2u4 { uvec4 v[]; } w2u4;
+layout(binding = 3) readonly buffer W3u4 { uvec4 v[]; } w3u4;
+layout(binding = 4) readonly buffer W4u4 { uvec4 v[]; } w4u4;
+layout(binding = 5) readonly buffer W5u4 { uvec4 v[]; } w5u4;
+layout(binding = 0) readonly buffer W0u2 { uvec2 v[]; } w0u2;
+layout(binding = 1) readonly buffer W1u2 { uvec2 v[]; } w1u2;
+layout(binding = 2) readonly buffer W2u2 { uvec2 v[]; } w2u2;
+layout(binding = 3) readonly buffer W3u2 { uvec2 v[]; } w3u2;
+layout(binding = 4) readonly buffer W4u2 { uvec2 v[]; } w4u2;
+layout(binding = 5) readonly buffer W5u2 { uvec2 v[]; } w5u2;
 layout(binding = 6) readonly buffer P0 { uint v[]; } p0;
 layout(binding = 7) readonly buffer P1 { uint v[]; } p1;
 layout(binding = 8) readonly buffer P2 { uint v[]; } p2;
@@ -675,8 +677,98 @@ layout(binding = 15) buffer O1f { float v[]; } o1f;
 layout(binding = 15) buffer O1h { float16_t v[]; } o1h;
 layout(binding = 16) buffer O2f { float v[]; } o2f;
 shared vec4 sh_x[768];
-#define D2_UNPACK_MAT(m, lrow, c8v, row_len, a, b) do {     if ((m) == 0u) { D2_UNPACK8(w0, p0, lrow, c8v, row_len, a, b); }     else if ((m) == 1u) { D2_UNPACK8(w1, p1, lrow, c8v, row_len, a, b); }     else if ((m) == 2u) { D2_UNPACK8(w2, p2, lrow, c8v, row_len, a, b); }     else if ((m) == 3u) { D2_UNPACK8(w3, p3, lrow, c8v, row_len, a, b); }     else if ((m) == 4u) { D2_UNPACK8(w4, p4, lrow, c8v, row_len, a, b); }     else { D2_UNPACK8(w5, p5, lrow, c8v, row_len, a, b); } } while (false)
 
+// Inner K-tile accumulation for one matrix (`WU4`/`WU2` codes, `PM` params) over `GEMV_NR`
+// consecutive rows starting at `lrow0`. Matrix rows are multiples of 8 (enforced at upload), so
+// `GEMV_NR` (1, 2 or 4) rows in one subgroup always lie in one matrix: no branch inside the K-loop.
+#if WFMT == 0
+#define D2_GEMV_TILE(WU4, WU2, PM) do { \
+    uint stride8_ = pc.k >> 3u; \
+    uint pairs_ = tile_k4 >> 1u; \
+    uint kb8_ = k0 >> 1u; \
+    for (uint pr_ = lane; pr_ < pairs_; pr_ += 32u) { \
+        vec4 xv0_ = sh_x[pr_ * 2u]; \
+        vec4 xv1_ = sh_x[pr_ * 2u + 1u]; \
+        uvec4 u_[GEMV_NR]; \
+        for (uint r_ = 0u; r_ < GEMV_NR; ++r_) { u_[r_] = (WU4).v[(lrow0 + r_) * stride8_ + kb8_ + pr_]; } \
+        for (uint r_ = 0u; r_ < GEMV_NR; ++r_) { \
+            vec4 wv0_ = vec4(uintBitsToFloat(u_[r_].x << 16u), uintBitsToFloat(u_[r_].x & 0xFFFF0000u), \
+                             uintBitsToFloat(u_[r_].y << 16u), uintBitsToFloat(u_[r_].y & 0xFFFF0000u)); \
+            vec4 wv1_ = vec4(uintBitsToFloat(u_[r_].z << 16u), uintBitsToFloat(u_[r_].z & 0xFFFF0000u), \
+                             uintBitsToFloat(u_[r_].w << 16u), uintBitsToFloat(u_[r_].w & 0xFFFF0000u)); \
+            acc[r_] += dot(wv0_, xv0_) + dot(wv1_, xv1_); \
+        } \
+    } \
+} while (false)
+#elif WFMT == 1
+// Q8_0: 128-bit `uvec4` loads (16 signed int8 weights = half a 32-weight block per lane, 2 lanes/block,
+// halving K-loop iterations vs uvec2) with all rows' loads issued before unpacking to hide latency.
+#define D2_GEMV_TILE(WU4, WU2, PM) do { \
+    uint nb32_ = pc.k >> 5u; \
+    uint n_hb_ = tile_k4 >> 2u; \
+    uint blk_base_ = k0 >> 3u; \
+    for (uint hb_ = lane; hb_ < n_hb_; hb_ += 32u) { \
+        uint x4_ = hb_ * 4u; \
+        vec4 xv0_ = sh_x[x4_],      xv1_ = sh_x[x4_ + 1u]; \
+        vec4 xv2_ = sh_x[x4_ + 2u], xv3_ = sh_x[x4_ + 3u]; \
+        uint blk_ = blk_base_ + (hb_ >> 1u); \
+        uint sub2_ = hb_ & 1u; \
+        uvec4 q_[GEMV_NR]; \
+        float d_[GEMV_NR]; \
+        for (uint r_ = 0u; r_ < GEMV_NR; ++r_) { \
+            uint rblk_ = (lrow0 + r_) * nb32_ + blk_; \
+            q_[r_] = (WU4).v[rblk_ * 2u + sub2_]; \
+            d_[r_] = D2_PARAM_H(PM, rblk_); \
+        } \
+        for (uint r_ = 0u; r_ < GEMV_NR; ++r_) { \
+            vec4 a0_ = vec4(bitfieldExtract(int(q_[r_].x), 0, 8), bitfieldExtract(int(q_[r_].x), 8, 8), \
+                            bitfieldExtract(int(q_[r_].x), 16, 8), bitfieldExtract(int(q_[r_].x), 24, 8)); \
+            vec4 a1_ = vec4(bitfieldExtract(int(q_[r_].y), 0, 8), bitfieldExtract(int(q_[r_].y), 8, 8), \
+                            bitfieldExtract(int(q_[r_].y), 16, 8), bitfieldExtract(int(q_[r_].y), 24, 8)); \
+            vec4 a2_ = vec4(bitfieldExtract(int(q_[r_].z), 0, 8), bitfieldExtract(int(q_[r_].z), 8, 8), \
+                            bitfieldExtract(int(q_[r_].z), 16, 8), bitfieldExtract(int(q_[r_].z), 24, 8)); \
+            vec4 a3_ = vec4(bitfieldExtract(int(q_[r_].w), 0, 8), bitfieldExtract(int(q_[r_].w), 8, 8), \
+                            bitfieldExtract(int(q_[r_].w), 16, 8), bitfieldExtract(int(q_[r_].w), 24, 8)); \
+            float dp_ = (dot(a0_, xv0_) + dot(a1_, xv1_)) + (dot(a2_, xv2_) + dot(a3_, xv3_)); \
+            acc[r_] = fma(dp_, d_[r_], acc[r_]); \
+        } \
+    } \
+} while (false)
+#elif WFMT == 2
+// Q4_1: each 8-byte `uvec2` holds 16 weights (8 low + 8 high nibbles); issue all rows' loads before unpack.
+#define D2_GEMV_TILE(WU4, WU2, PM) do { \
+    uint nb32_ = pc.k >> 5u; \
+    uint n_hb_ = tile_k4 >> 2u; \
+    uint blk_base_ = k0 >> 3u; \
+    for (uint hb_ = lane; hb_ < n_hb_; hb_ += 32u) { \
+        uint b_loc_ = hb_ >> 1u; \
+        uint sub2_ = hb_ & 1u; \
+        uint x_lo_ = b_loc_ * 8u + sub2_ * 2u; \
+        vec4 x_lo0_ = sh_x[x_lo_],      x_lo1_ = sh_x[x_lo_ + 1u]; \
+        vec4 x_hi0_ = sh_x[x_lo_ + 4u], x_hi1_ = sh_x[x_lo_ + 5u]; \
+        vec4 xs_ = (x_lo0_ + x_lo1_) + (x_hi0_ + x_hi1_); \
+        float x_sum_ = (xs_.x + xs_.y) + (xs_.z + xs_.w); \
+        uint blk_ = blk_base_ + b_loc_; \
+        uvec2 qw_[GEMV_NR]; \
+        uint pw_[GEMV_NR]; \
+        for (uint r_ = 0u; r_ < GEMV_NR; ++r_) { \
+            uint rblk_ = (lrow0 + r_) * nb32_ + blk_; \
+            qw_[r_] = (WU2).v[rblk_ * 2u + sub2_]; \
+            pw_[r_] = (PM).v[rblk_]; \
+        } \
+        for (uint r_ = 0u; r_ < GEMV_NR; ++r_) { \
+            vec2 dm_ = unpackHalf2x16(pw_[r_]); \
+            uvec2 qlo_ = qw_[r_] & uvec2(0x0F0F0F0Fu); \
+            uvec2 qhi_ = (qw_[r_] >> 4u) & uvec2(0x0F0F0F0Fu); \
+            float dp_ = (dot(vec4(qlo_.x & 15u, (qlo_.x >> 8u) & 15u, (qlo_.x >> 16u) & 15u, qlo_.x >> 24u), x_lo0_) \
+                       + dot(vec4(qlo_.y & 15u, (qlo_.y >> 8u) & 15u, (qlo_.y >> 16u) & 15u, qlo_.y >> 24u), x_lo1_)) \
+                      + (dot(vec4(qhi_.x & 15u, (qhi_.x >> 8u) & 15u, (qhi_.x >> 16u) & 15u, qhi_.x >> 24u), x_hi0_) \
+                       + dot(vec4(qhi_.y & 15u, (qhi_.y >> 8u) & 15u, (qhi_.y >> 16u) & 15u, qhi_.y >> 24u), x_hi1_)); \
+            acc[r_] = fma(dp_, dm_.x, fma(x_sum_, dm_.y, acc[r_])); \
+        } \
+    } \
+} while (false)
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationIndex;
@@ -687,60 +779,68 @@ void main() {
     uint row0 = (gl_WorkGroupID.x * nsg + sg) * GEMV_NR;
     uint k4 = pc.k >> 2u;
 
-    uint mat[GEMV_NR];
-    uint lrow[GEMV_NR];
+    bool valid = row0 < pc.total_rows;
+    uint mat = valid ? d2_pick_mat(row0) : 0u;
+    uint lrow0 = valid ? d2_local_row(row0) : 0u;
     float acc[GEMV_NR];
-    for (uint r = 0u; r < GEMV_NR; ++r) {
-        acc[r] = 0.0;
-        uint row = row0 + r;
-        mat[r] = d2_pick_mat(min(row, pc.total_rows - 1u));
-        lrow[r] = row < pc.total_rows ? d2_local_row(row) : 0xFFFFFFFFu;   // sentinel: row beyond the output
-    }
+    for (uint r = 0u; r < GEMV_NR; ++r) { acc[r] = 0.0; }
 
     for (uint k0 = 0u; k0 < k4; k0 += 768u) {
         uint tile_k4 = min(768u, k4 - k0);
         for (uint idx = tid; idx < tile_k4; idx += tpg) { sh_x[idx] = x4.v[k0 + idx]; }
         barrier();
 
-        uint pairs = tile_k4 >> 1u;
-        uint kb8 = k0 >> 1u;
-        for (uint pr = lane; pr < pairs; pr += 32u) {
-            vec4 xv0 = sh_x[pr * 2u];
-            vec4 xv1 = sh_x[pr * 2u + 1u];
-            for (uint r = 0u; r < GEMV_NR; ++r) {
-                if (lrow[r] != 0xFFFFFFFFu) {
-                    vec4 wv0, wv1;
-                    D2_UNPACK_MAT(mat[r], lrow[r], kb8 + pr, pc.k, wv0, wv1);
-                    acc[r] += dot(wv0, xv0) + dot(wv1, xv1);
-                }
-            }
+        if (valid) {
+            if (mat == 0u) { D2_GEMV_TILE(w0u4, w0u2, p0); }
+            else if (mat == 1u) { D2_GEMV_TILE(w1u4, w1u2, p1); }
+            else if (mat == 2u) { D2_GEMV_TILE(w2u4, w2u2, p2); }
+            else if (mat == 3u) { D2_GEMV_TILE(w3u4, w3u2, p3); }
+            else if (mat == 4u) { D2_GEMV_TILE(w4u4, w4u2, p4); }
+            else { D2_GEMV_TILE(w5u4, w5u2, p5); }
         }
         if (k0 + 768u < k4) { barrier(); }
     }
 
-    for (uint r = 0u; r < GEMV_NR; ++r) {
-        float s = subgroupAdd(acc[r]);
-        uint row = row0 + r;
-        if (lane == 0u && row < pc.total_rows) {
-            D2_EPILOGUE(0u, row, s, false);
+    if (valid) {
+        for (uint r = 0u; r < GEMV_NR; ++r) {
+            float s = subgroupAdd(acc[r]);
+            if (lane == 0u) { D2_EPILOGUE(0u, row0 + r, s, false); }
         }
     }
 }
 
 #elif OP == 13
+#ifndef SPEC_BM
+#define SPEC_BM 64u
+#endif
 #ifndef SPEC_BN
 #define SPEC_BN 64u
+#endif
+#ifndef SPEC_WG
+#define SPEC_WG 128u
 #endif
 #ifndef W_TRANS
 #define W_TRANS 0u
 #endif
-layout(local_size_x = 128) in;
+layout(local_size_x = SPEC_WG) in;
 layout(binding = 0) readonly buffer W0 { uint v[]; } w0;
 layout(binding = 1) readonly buffer W1 { uint v[]; } w1;
 layout(binding = 2) readonly buffer W2 { uint v[]; } w2;
 layout(binding = 3) readonly buffer W3 { uint v[]; } w3;
 layout(binding = 4) readonly buffer W4 { uint v[]; } w4;
 layout(binding = 5) readonly buffer W5 { uint v[]; } w5;
+layout(binding = 0) readonly buffer W0u4 { uvec4 v[]; } w0u4;
+layout(binding = 1) readonly buffer W1u4 { uvec4 v[]; } w1u4;
+layout(binding = 2) readonly buffer W2u4 { uvec4 v[]; } w2u4;
+layout(binding = 3) readonly buffer W3u4 { uvec4 v[]; } w3u4;
+layout(binding = 4) readonly buffer W4u4 { uvec4 v[]; } w4u4;
+layout(binding = 5) readonly buffer W5u4 { uvec4 v[]; } w5u4;
+layout(binding = 0) readonly buffer W0u2 { uvec2 v[]; } w0u2;
+layout(binding = 1) readonly buffer W1u2 { uvec2 v[]; } w1u2;
+layout(binding = 2) readonly buffer W2u2 { uvec2 v[]; } w2u2;
+layout(binding = 3) readonly buffer W3u2 { uvec2 v[]; } w3u2;
+layout(binding = 4) readonly buffer W4u2 { uvec2 v[]; } w4u2;
+layout(binding = 5) readonly buffer W5u2 { uvec2 v[]; } w5u2;
 layout(binding = 6) readonly buffer P0 { uint v[]; } p0;
 layout(binding = 7) readonly buffer P1 { uint v[]; } p1;
 layout(binding = 8) readonly buffer P2 { uint v[]; } p2;
@@ -748,27 +848,469 @@ layout(binding = 9) readonly buffer P3 { uint v[]; } p3;
 layout(binding = 10) readonly buffer P4 { uint v[]; } p4;
 layout(binding = 11) readonly buffer P5 { uint v[]; } p5;
 layout(binding = 12) readonly buffer B12 { float16_t v[]; } xb;
+layout(binding = 12) readonly buffer B12u4 { uvec4 v[]; } xbu4;
 layout(binding = 13) readonly buffer B13 { float v[]; } tab;
 layout(binding = 14) buffer O0f { float v[]; } o0f;
 layout(binding = 14) buffer O0h { float16_t v[]; } o0h;
+layout(binding = 14) buffer O0u { uint v[]; } o0u;
 layout(binding = 15) buffer O1f { float v[]; } o1f;
 layout(binding = 15) buffer O1h { float16_t v[]; } o1h;
+layout(binding = 15) buffer O1u { uint v[]; } o1u;
 layout(binding = 16) buffer O2f { float v[]; } o2f;
 
-// f32 tiles: `sh_a[64][36]` weights (or transposed weights), `sh_b[BN][36]` activations.
-const uint BM = 64u, BN = SPEC_BN, BK = 32u, STRIDE = 36u;
-#ifdef DORY2_WMMA
-// RDNA 3 / 3.5 WMMA: f16 operands (BF16 weights convert exactly; activations are already clamped
-// f16), f32 accumulators, 16x16x16 fragments per 32-lane subgroup, so BN is a multiple of 16.
-shared float16_t sh_a[BM * STRIDE];
-shared float16_t sh_b[BN * STRIDE];
+const uint BM = SPEC_BM, BN = SPEC_BN, BK = 32u, WG_SIZE = SPEC_WG;
+
+#if defined(DORY2_WMMA) && W_TRANS == 0 && SPEC_BN == 8
+// Streaming K-major batched GEMV for `M = 2..8` (BurstEdit verify + small tails).
+// `64x16` WMMA reads only 16-64 B per row across 64 strided rows per WG, thrashing LPDDR5X/L2 on
+// Q8_0/Q4_1 (~7-10 GB/s). Streaming 16 contiguous weights/lane along K hits ~80 GB/s while reusing
+// each weight across all `n <= 8` tokens staged in 8 KB `sh_x`.
+shared f16vec2 sh_x8[8u * 256u]; // [tok 0..7][k/2 0..255] = 8 tokens x 512 f16s = 8 KB
+
+#if WFMT == 0
+#define D2_BGEMV_ROW(WU4, WU2, PM, lrow, k0_tile, tile_k, n_tok) do { \
+    uint stride8_ = pc.k >> 3u; \
+    uint c8a_ = ((k0_tile) >> 3u) + lane * 2u; \
+    bool ok0_ = (lane * 16u < (tile_k)); \
+    bool ok1_ = (lane * 16u + 8u < (tile_k)); \
+    vec4 w0_ = vec4(0.0), w1_ = vec4(0.0), w2_ = vec4(0.0), w3_ = vec4(0.0); \
+    if (ok0_) { \
+        uvec4 u_ = (WU4).v[(lrow) * stride8_ + c8a_]; \
+        w0_ = vec4(uintBitsToFloat(u_.x << 16u), uintBitsToFloat(u_.x & 0xFFFF0000u), uintBitsToFloat(u_.y << 16u), uintBitsToFloat(u_.y & 0xFFFF0000u)); \
+        w1_ = vec4(uintBitsToFloat(u_.z << 16u), uintBitsToFloat(u_.z & 0xFFFF0000u), uintBitsToFloat(u_.w << 16u), uintBitsToFloat(u_.w & 0xFFFF0000u)); \
+    } \
+    if (ok1_) { \
+        uvec4 u_ = (WU4).v[(lrow) * stride8_ + c8a_ + 1u]; \
+        w2_ = vec4(uintBitsToFloat(u_.x << 16u), uintBitsToFloat(u_.x & 0xFFFF0000u), uintBitsToFloat(u_.y << 16u), uintBitsToFloat(u_.y & 0xFFFF0000u)); \
+        w3_ = vec4(uintBitsToFloat(u_.z << 16u), uintBitsToFloat(u_.z & 0xFFFF0000u), uintBitsToFloat(u_.w << 16u), uintBitsToFloat(u_.w & 0xFFFF0000u)); \
+    } \
+    uint x2_ = lane * 8u; \
+    for (uint t_ = 0u; t_ < (n_tok); ++t_) { \
+        uint xb_ = t_ * 256u + x2_; \
+        if (ok0_) { \
+            vec4 xv0_ = vec4(vec2(sh_x8[xb_ + 0u]), vec2(sh_x8[xb_ + 1u])); \
+            vec4 xv1_ = vec4(vec2(sh_x8[xb_ + 2u]), vec2(sh_x8[xb_ + 3u])); \
+            acc[t_] += dot(w0_, xv0_) + dot(w1_, xv1_); \
+        } \
+        if (ok1_) { \
+            vec4 xv2_ = vec4(vec2(sh_x8[xb_ + 4u]), vec2(sh_x8[xb_ + 5u])); \
+            vec4 xv3_ = vec4(vec2(sh_x8[xb_ + 6u]), vec2(sh_x8[xb_ + 7u])); \
+            acc[t_] += dot(w2_, xv2_) + dot(w3_, xv3_); \
+        } \
+    } \
+} while (false)
+#elif WFMT == 1
+#define D2_BGEMV_ROW(WU4, WU2, PM, lrow, k0_tile, tile_k, n_tok) do { \
+    if (lane * 16u < (tile_k)) { \
+        uint nb32_ = pc.k >> 5u; \
+        uint blk_ = ((k0_tile) >> 5u) + (lane >> 1u); \
+        uint rblk_ = (lrow) * nb32_ + blk_; \
+        uvec4 q_ = (WU4).v[rblk_ * 2u + (lane & 1u)]; \
+        float d_ = D2_PARAM_H(PM, rblk_); \
+        vec4 a0_ = vec4(bitfieldExtract(int(q_.x), 0, 8), bitfieldExtract(int(q_.x), 8, 8), bitfieldExtract(int(q_.x), 16, 8), bitfieldExtract(int(q_.x), 24, 8)); \
+        vec4 a1_ = vec4(bitfieldExtract(int(q_.y), 0, 8), bitfieldExtract(int(q_.y), 8, 8), bitfieldExtract(int(q_.y), 16, 8), bitfieldExtract(int(q_.y), 24, 8)); \
+        vec4 a2_ = vec4(bitfieldExtract(int(q_.z), 0, 8), bitfieldExtract(int(q_.z), 8, 8), bitfieldExtract(int(q_.z), 16, 8), bitfieldExtract(int(q_.z), 24, 8)); \
+        vec4 a3_ = vec4(bitfieldExtract(int(q_.w), 0, 8), bitfieldExtract(int(q_.w), 8, 8), bitfieldExtract(int(q_.w), 16, 8), bitfieldExtract(int(q_.w), 24, 8)); \
+        uint x2_ = lane * 8u; \
+        for (uint t_ = 0u; t_ < (n_tok); ++t_) { \
+            uint xb_ = t_ * 256u + x2_; \
+            vec4 xv0_ = vec4(vec2(sh_x8[xb_ + 0u]), vec2(sh_x8[xb_ + 1u])); \
+            vec4 xv1_ = vec4(vec2(sh_x8[xb_ + 2u]), vec2(sh_x8[xb_ + 3u])); \
+            vec4 xv2_ = vec4(vec2(sh_x8[xb_ + 4u]), vec2(sh_x8[xb_ + 5u])); \
+            vec4 xv3_ = vec4(vec2(sh_x8[xb_ + 6u]), vec2(sh_x8[xb_ + 7u])); \
+            float dp_ = (dot(a0_, xv0_) + dot(a1_, xv1_)) + (dot(a2_, xv2_) + dot(a3_, xv3_)); \
+            acc[t_] = fma(dp_, d_, acc[t_]); \
+        } \
+    } \
+} while (false)
+#elif WFMT == 2
+#define D2_BGEMV_ROW(WU4, WU2, PM, lrow, k0_tile, tile_k, n_tok) do { \
+    if (lane * 16u < (tile_k)) { \
+        uint nb32_ = pc.k >> 5u; \
+        uint b_loc_ = lane >> 1u; \
+        uint sub2_ = lane & 1u; \
+        uint rblk_ = (lrow) * nb32_ + ((k0_tile) >> 5u) + b_loc_; \
+        uvec2 qw_ = (WU2).v[rblk_ * 2u + sub2_]; \
+        vec2 dm_ = unpackHalf2x16((PM).v[rblk_]); \
+        uvec2 qlo_ = qw_ & uvec2(0x0F0F0F0Fu); \
+        uvec2 qhi_ = (qw_ >> 4u) & uvec2(0x0F0F0F0Fu); \
+        vec4 wl0_ = vec4(qlo_.x & 15u, (qlo_.x >> 8u) & 15u, (qlo_.x >> 16u) & 15u, qlo_.x >> 24u); \
+        vec4 wl1_ = vec4(qlo_.y & 15u, (qlo_.y >> 8u) & 15u, (qlo_.y >> 16u) & 15u, qlo_.y >> 24u); \
+        vec4 wh0_ = vec4(qhi_.x & 15u, (qhi_.x >> 8u) & 15u, (qhi_.x >> 16u) & 15u, qhi_.x >> 24u); \
+        vec4 wh1_ = vec4(qhi_.y & 15u, (qhi_.y >> 8u) & 15u, (qhi_.y >> 16u) & 15u, qhi_.y >> 24u); \
+        uint x_lo_ = b_loc_ * 16u + sub2_ * 4u; \
+        for (uint t_ = 0u; t_ < (n_tok); ++t_) { \
+            uint xb_ = t_ * 256u + x_lo_; \
+            vec4 xl0_ = vec4(vec2(sh_x8[xb_ + 0u]), vec2(sh_x8[xb_ + 1u])); \
+            vec4 xl1_ = vec4(vec2(sh_x8[xb_ + 2u]), vec2(sh_x8[xb_ + 3u])); \
+            vec4 xh0_ = vec4(vec2(sh_x8[xb_ + 8u]), vec2(sh_x8[xb_ + 9u])); \
+            vec4 xh1_ = vec4(vec2(sh_x8[xb_ + 10u]), vec2(sh_x8[xb_ + 11u])); \
+            vec4 xs_ = (xl0_ + xl1_) + (xh0_ + xh1_); \
+            float x_sum_ = (xs_.x + xs_.y) + (xs_.z + xs_.w); \
+            float dp_ = (dot(wl0_, xl0_) + dot(wl1_, xl1_)) + (dot(wh0_, xh0_) + dot(wh1_, xh1_)); \
+            acc[t_] = fma(dp_, dm_.x, fma(x_sum_, dm_.y, acc[t_])); \
+        } \
+    } \
+} while (false)
+#endif
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint n_base = pc.tok0 + gl_WorkGroupID.x * BN;
+    uint r_base = gl_WorkGroupID.y * BM;
+    if (r_base >= pc.total_rows || n_base >= pc.n) { return; }
+    uint n_tok = min(BN, pc.n - n_base);
+    uint k8_stride = pc.k >> 3u;
+
+    // 8 subgroups (WG=256) x 8 rows/subgroup = 64 rows/WG (`BM = 64`). One row per wave at a time
+    // keeps `acc[8]` in 8 VGPRs while every weight row streams sequentially once; `x` (`<=48 KB`) hits L2.
+    uint row_sg0 = r_base + sg * 8u;
+    for (uint r_off = 0u; r_off < 8u; ++r_off) {
+        uint row = row_sg0 + r_off;
+        bool valid = row < pc.total_rows;
+#if SINGLE_MAT == 0
+        uint mat = valid ? d2_pick_mat(row) : 0u;
+        uint lrow = valid ? d2_local_row(row) : 0u;
 #else
-// f32 tiles: `sh_a[64][36]` weights (or transposed weights), `sh_b[BN][36]` activations.
+        uint lrow = row;
+#endif
+        float acc[8];
+        for (uint t = 0u; t < 8u; ++t) { acc[t] = 0.0; }
+
+        for (uint k0 = 0u; k0 < pc.k; k0 += 512u) {
+            uint tile_k = min(512u, pc.k - k0);
+            uint tile_k8 = tile_k >> 3u;
+            // All 256 threads load `n_tok x tile_k` f16s into `sh_x8` (128-bit `uvec4` loads).
+            uint total_c8 = n_tok * tile_k8;
+            for (uint idx = tid; idx < total_c8; idx += WG_SIZE) {
+                uint t = idx / tile_k8;
+                uint c8 = idx - t * tile_k8;
+                uvec4 xv = xbu4.v[(n_base + t) * k8_stride + (k0 >> 3u) + c8];
+                uint dst = t * 256u + c8 * 4u;
+                sh_x8[dst + 0u] = f16vec2(unpackHalf2x16(xv.x));
+                sh_x8[dst + 1u] = f16vec2(unpackHalf2x16(xv.y));
+                sh_x8[dst + 2u] = f16vec2(unpackHalf2x16(xv.z));
+                sh_x8[dst + 3u] = f16vec2(unpackHalf2x16(xv.w));
+            }
+            barrier();
+
+            if (valid) {
+#if SINGLE_MAT != 0
+                D2_BGEMV_ROW(w0u4, w0u2, p0, lrow, k0, tile_k, n_tok);
+#else
+                if (mat == 0u)      { D2_BGEMV_ROW(w0u4, w0u2, p0, lrow, k0, tile_k, n_tok); }
+                else if (mat == 1u) { D2_BGEMV_ROW(w1u4, w1u2, p1, lrow, k0, tile_k, n_tok); }
+                else if (mat == 2u) { D2_BGEMV_ROW(w2u4, w2u2, p2, lrow, k0, tile_k, n_tok); }
+                else if (mat == 3u) { D2_BGEMV_ROW(w3u4, w3u2, p3, lrow, k0, tile_k, n_tok); }
+                else if (mat == 4u) { D2_BGEMV_ROW(w4u4, w4u2, p4, lrow, k0, tile_k, n_tok); }
+                else                { D2_BGEMV_ROW(w5u4, w5u2, p5, lrow, k0, tile_k, n_tok); }
+#endif
+            }
+            barrier();
+        }
+
+        if (valid) {
+            for (uint t = 0u; t < n_tok; ++t) {
+                float s = subgroupAdd(acc[t]);
+                if (lane == 0u) { D2_EPILOGUE(n_base + t, row, s, true); }
+            }
+        }
+    }
+}
+
+#elif defined(DORY2_WMMA)
+// RDNA 3 / 3.5 WMMA: 16x16x16 f16 fragments, f32 accumulators, 32-bit `f16vec2` shared tiles
+// (no half-rate ds_write_b16, no bank conflicts). For `W_TRANS=1` (`ffn_down`), `w0` is already
+// `[K, M]` column-major for A, so we stage `[BK][BM/2]` directly and let `coopMatLoad` read
+// `ColumnMajor` in hardware with zero LDS transpose.
+const uint BN_SH = (BN < 16u) ? 16u : BN;
+const uint STRIDE2 = 18u;                  // 36 float16_t per row (BK=32 + 4 pad)
+const uint T_STRIDE2 = (BM >> 1u) + 2u;    // BM + 4 float16_t per K-row for transposed weights
+#if W_TRANS != 0
+shared f16vec2 sh_a[BK * T_STRIDE2];
+#else
+shared f16vec2 sh_a[BM * STRIDE2];
+#endif
+shared f16vec2 sh_b[BN_SH * STRIDE2];
+
+
+#ifndef SINGLE_MAT
+#define SINGLE_MAT 0
+#endif
+
+// Unpack 8 raw weights into `sh_a[dst..dst+3]` using packed f16vec2 ops (v_pk_mul_f16 / v_pk_fma_f16).
+#if WFMT == 0
+#define D2_UNPACK_A_SH(u_, pw_, sub_, dst_) do { \
+    sh_a[(dst_) + 0u] = f16vec2(uintBitsToFloat((u_).x << 16u), uintBitsToFloat((u_).x & 0xFFFF0000u)); \
+    sh_a[(dst_) + 1u] = f16vec2(uintBitsToFloat((u_).y << 16u), uintBitsToFloat((u_).y & 0xFFFF0000u)); \
+    sh_a[(dst_) + 2u] = f16vec2(uintBitsToFloat((u_).z << 16u), uintBitsToFloat((u_).z & 0xFFFF0000u)); \
+    sh_a[(dst_) + 3u] = f16vec2(uintBitsToFloat((u_).w << 16u), uintBitsToFloat((u_).w & 0xFFFF0000u)); \
+} while (false)
+#elif WFMT == 1
+#define D2_UNPACK_A_SH(q2_, d_, sub_, dst_) do { \
+    f16vec2 dh_ = f16vec2(float16_t(d_)); \
+    sh_a[(dst_) + 0u] = f16vec2(bitfieldExtract(int((q2_).x),  0, 8), bitfieldExtract(int((q2_).x),  8, 8)) * dh_; \
+    sh_a[(dst_) + 1u] = f16vec2(bitfieldExtract(int((q2_).x), 16, 8), bitfieldExtract(int((q2_).x), 24, 8)) * dh_; \
+    sh_a[(dst_) + 2u] = f16vec2(bitfieldExtract(int((q2_).y),  0, 8), bitfieldExtract(int((q2_).y),  8, 8)) * dh_; \
+    sh_a[(dst_) + 3u] = f16vec2(bitfieldExtract(int((q2_).y), 16, 8), bitfieldExtract(int((q2_).y), 24, 8)) * dh_; \
+} while (false)
+#elif WFMT == 2
+#define D2_UNPACK_A_SH(q2_, pw_, sub_, dst_) do { \
+    vec2 dm_ = unpackHalf2x16(pw_); \
+    f16vec2 dh_ = f16vec2(float16_t(dm_.x)), mh_ = f16vec2(float16_t(dm_.y)); \
+    uint sh_ = ((sub_) >> 1u) * 4u; \
+    uvec2 qw_ = ((q2_) >> sh_) & uvec2(0x0F0F0F0Fu); \
+    sh_a[(dst_) + 0u] = fma(f16vec2(qw_.x & 15u,         (qw_.x >>  8u) & 15u), dh_, mh_); \
+    sh_a[(dst_) + 1u] = fma(f16vec2((qw_.x >> 16u) & 15u, qw_.x >> 24u       ), dh_, mh_); \
+    sh_a[(dst_) + 2u] = fma(f16vec2(qw_.y & 15u,         (qw_.y >>  8u) & 15u), dh_, mh_); \
+    sh_a[(dst_) + 3u] = fma(f16vec2((qw_.y >> 16u) & 15u, qw_.y >> 24u       ), dh_, mh_); \
+} while (false)
+#endif
+
+#if WFMT == 0
+#define D2_LOAD_A_W0(row, c8, row_len, dst) do { \
+    uvec4 u_ = w0u4.v[(row) * ((row_len) >> 3u) + (c8)]; \
+    D2_UNPACK_A_SH(u_, 0u, 0u, dst); \
+} while (false)
+#elif WFMT == 1
+#define D2_LOAD_A_W0(row, c8, row_len, dst) do { \
+    uint blk_ = (row) * ((row_len) >> 5u) + ((c8) >> 2u); \
+    uint sub_ = (c8) & 3u; \
+    float d_ = D2_PARAM_H(p0, blk_); \
+    uvec2 q2_ = w0u2.v[blk_ * 4u + sub_]; \
+    D2_UNPACK_A_SH(q2_, d_, sub_, dst); \
+} while (false)
+#elif WFMT == 2
+#define D2_LOAD_A_W0(row, c8, row_len, dst) do { \
+    uint blk_ = (row) * ((row_len) >> 5u) + ((c8) >> 2u); \
+    uint sub_ = (c8) & 3u; \
+    uint pw_ = p0.v[blk_]; \
+    uvec2 q2_ = w0u2.v[blk_ * 2u + (sub_ & 1u)]; \
+    D2_UNPACK_A_SH(q2_, pw_, sub_, dst); \
+} while (false)
+#endif
+
+#if SINGLE_MAT == 0 && W_TRANS == 0
+// Multi-matrix select: load only raw words per matrix, then unpack once (keeps register pressure low).
+#if WFMT == 0
+#define D2_LOAD_A_MULTI(m, row, c8, row_len, dst) do { \
+    uint m_ = (m), idx_ = (row) * ((row_len) >> 3u) + (c8); \
+    uvec4 u_; \
+    if (m_ == 0u)      { u_ = w0u4.v[idx_]; } \
+    else if (m_ == 1u) { u_ = w1u4.v[idx_]; } \
+    else if (m_ == 2u) { u_ = w2u4.v[idx_]; } \
+    else if (m_ == 3u) { u_ = w3u4.v[idx_]; } \
+    else if (m_ == 4u) { u_ = w4u4.v[idx_]; } \
+    else               { u_ = w5u4.v[idx_]; } \
+    D2_UNPACK_A_SH(u_, 0u, 0u, dst); \
+} while (false)
+#elif WFMT == 1
+#define D2_LOAD_A_MULTI(m, row, c8, row_len, dst) do { \
+    uint m_ = (m), blk_ = (row) * ((row_len) >> 5u) + ((c8) >> 2u), sub_ = (c8) & 3u, ci_ = blk_ * 4u + sub_; \
+    uvec2 q2_; float d_; \
+    if (m_ == 0u)      { q2_ = w0u2.v[ci_]; d_ = D2_PARAM_H(p0, blk_); } \
+    else if (m_ == 1u) { q2_ = w1u2.v[ci_]; d_ = D2_PARAM_H(p1, blk_); } \
+    else if (m_ == 2u) { q2_ = w2u2.v[ci_]; d_ = D2_PARAM_H(p2, blk_); } \
+    else if (m_ == 3u) { q2_ = w3u2.v[ci_]; d_ = D2_PARAM_H(p3, blk_); } \
+    else if (m_ == 4u) { q2_ = w4u2.v[ci_]; d_ = D2_PARAM_H(p4, blk_); } \
+    else               { q2_ = w5u2.v[ci_]; d_ = D2_PARAM_H(p5, blk_); } \
+    D2_UNPACK_A_SH(q2_, d_, sub_, dst); \
+} while (false)
+#elif WFMT == 2
+#define D2_LOAD_A_MULTI(m, row, c8, row_len, dst) do { \
+    uint m_ = (m), blk_ = (row) * ((row_len) >> 5u) + ((c8) >> 2u), sub_ = (c8) & 3u, ci_ = blk_ * 2u + (sub_ & 1u); \
+    uvec2 q2_; uint pw_; \
+    if (m_ == 0u)      { q2_ = w0u2.v[ci_]; pw_ = p0.v[blk_]; } \
+    else if (m_ == 1u) { q2_ = w1u2.v[ci_]; pw_ = p1.v[blk_]; } \
+    else if (m_ == 2u) { q2_ = w2u2.v[ci_]; pw_ = p2.v[blk_]; } \
+    else if (m_ == 3u) { q2_ = w3u2.v[ci_]; pw_ = p3.v[blk_]; } \
+    else if (m_ == 4u) { q2_ = w4u2.v[ci_]; pw_ = p4.v[blk_]; } \
+    else               { q2_ = w5u2.v[ci_]; pw_ = p5.v[blk_]; } \
+    D2_UNPACK_A_SH(q2_, pw_, sub_, dst); \
+} while (false)
+#endif
+#endif
+
+#define D2_ZERO_A4(dst) do { \
+    sh_a[(dst) + 0u] = f16vec2(0.0); sh_a[(dst) + 1u] = f16vec2(0.0); \
+    sh_a[(dst) + 2u] = f16vec2(0.0); sh_a[(dst) + 3u] = f16vec2(0.0); \
+} while (false)
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint n_base = pc.tok0 + gl_WorkGroupID.x * BN;
+    uint r_base = gl_WorkGroupID.y * BM;
+    if (r_base >= pc.total_rows || n_base >= pc.n) { return; }
+
+    const uint N_SG = WG_SIZE >> 5u;
+    // Keep RM*CN <= 4 (<=32 VGPRs for accumulators -> high RDNA 3.5 occupancy):
+    // 64x16/8 -> (SG_M=4,SG_N=1,RM=1,CN=1); 64x32 -> (2,2,2,1); 64x64 -> (2,2,2,2); 64x128 WG=256 -> (2,4,2,2).
+    const uint SG_N = (BN_SH == 16u) ? 1u : ((N_SG == 8u && BN_SH >= 128u) ? 4u : 2u);
+    const uint SG_M = N_SG / SG_N;
+    const uint RM = (BM / SG_M) >> 4u;
+    const uint CN = (BN_SH / SG_N) >> 4u;
+
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint col = lane & 15u;
+    uint row_half = lane >> 4u;
+    uint sg_m = sg % SG_M;
+    uint sg_n = sg / SG_M;
+    uint m_off = sg_m * (RM * 16u);
+    uint n_off = sg_n * (CN * 16u);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sums[RM * CN];
+    [[unroll]] for (uint i = 0u; i < RM * CN; ++i) {
+        sums[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cache_a[RM];
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cache_b;
+
+#if W_TRANS == 0
+    uint c8 = tid & 3u;
+    uint r_grp = tid >> 2u;
+    const uint r_step = WG_SIZE >> 2u;
+#else
+    const uint M8 = BM >> 3u;
+    uint r8 = tid & (M8 - 1u);
+    uint kc_grp = tid / M8;
+    const uint kc_step = WG_SIZE / M8;
+    uint c8_wt = (r_base + r8 * 8u) >> 3u;
+    bool ok_rt = (r_base + r8 * 8u) < pc.total_rows;
+#endif
+    uint k8_stride = pc.k >> 3u;
+
+    for (uint k0 = 0u; k0 < pc.k; k0 += BK) {
+        // 1. Stage A tile into `sh_a` as `f16vec2`.
+#if W_TRANS == 0
+        uint kb8 = (k0 >> 3u) + c8;
+        [[unroll]] for (uint rl = r_grp; rl < BM; rl += r_step) {
+            uint dst = rl * STRIDE2 + c8 * 4u;
+            uint row = r_base + rl;
+            if (row < pc.total_rows) {
+#if SINGLE_MAT != 0
+                D2_LOAD_A_W0(row, kb8, pc.k, dst);
+#else
+                D2_LOAD_A_MULTI(d2_pick_mat(row), d2_local_row(row), kb8, pc.k, dst);
+#endif
+            } else {
+                D2_ZERO_A4(dst);
+            }
+        }
+#else
+        [[unroll]] for (uint kc = kc_grp; kc < BK; kc += kc_step) {
+            uint dst = kc * T_STRIDE2 + r8 * 4u;
+            if (ok_rt && (k0 + kc) < pc.k) { D2_LOAD_A_W0(k0 + kc, c8_wt, pc.total_rows, dst); }
+            else { D2_ZERO_A4(dst); }
+        }
+#endif
+
+        // 2. Stage B tile (`xb` f16 activations -> `sh_b` as `f16vec2`, 128-bit `uvec4` loads).
+        for (uint idx = tid; idx < BN_SH * 4u; idx += WG_SIZE) {
+            uint tn = idx >> 2u;
+            uint xc8 = idx & 3u;
+            uint dst = tn * STRIDE2 + xc8 * 4u;
+            uint tok = n_base + tn;
+            if (tn < BN && tok < pc.n) {
+                uvec4 xv = xbu4.v[tok * k8_stride + (k0 >> 3u) + xc8];
+                sh_b[dst + 0u] = f16vec2(unpackHalf2x16(xv.x));
+                sh_b[dst + 1u] = f16vec2(unpackHalf2x16(xv.y));
+                sh_b[dst + 2u] = f16vec2(unpackHalf2x16(xv.z));
+                sh_b[dst + 3u] = f16vec2(unpackHalf2x16(xv.w));
+            } else {
+                sh_b[dst + 0u] = f16vec2(0.0); sh_b[dst + 1u] = f16vec2(0.0);
+                sh_b[dst + 2u] = f16vec2(0.0); sh_b[dst + 3u] = f16vec2(0.0);
+            }
+        }
+        barrier();
+
+        // 3. Hardware 16x16x16 WMMA across both 16-K slices of `BK = 32`.
+        [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+#if W_TRANS == 0
+                coopMatLoad(cache_a[r], sh_a, (m_off + r * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
+#else
+                coopMatLoad(cache_a[r], sh_a, (ks * 16u) * T_STRIDE2 + ((m_off + r * 16u) >> 1u), T_STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+            }
+            [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+                if (n_base + n_off + c2 * 16u >= pc.n) { continue; }
+                coopMatLoad(cache_b, sh_b, (n_off + c2 * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                    sums[c2 * RM + r] = coopMatMulAdd(cache_a[r], cache_b, sums[c2 * RM + r]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // 4. Fused epilogue directly from WMMA accumulator registers (zero extra LDS -> keeps 4 WGs/CU).
+    // For f16 output modes (`RELU2_OUT`, `SCALE_OUT`, `ADD_TO_Y`), pair row `2e` (row_half=0) with
+    // `2e+1` (row_half=1) via `subgroupShuffleXor(..., 16u)` into one 32-bit store (total_rows % 8 == 0).
+    if (pc.mode == MM_RELU2_OUT || pc.mode == MM_SCALE_OUT || pc.mode == MM_ADD_TO_Y) {
+        [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+            uint n_loc = n_off + c2 * 16u + col;
+            uint tok = n_base + n_loc;
+            bool ok_t = (n_loc < BN && tok < pc.n);
+            [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                uint row0 = r_base + m_off + r * 16u;
+                uint idx = c2 * RM + r;
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                    uint row = row0 + row_half + 2u * e;
+                    float v = 0.0;
+                    if (ok_t && row < pc.total_rows) {
+                        float x = sums[idx][e];
+                        if (pc.mode == MM_RELU2_OUT) {
+                            float rr = max(x, 0.0);
+                            v = d2_clamp_h(rr * rr);
+                        } else if (pc.mode == MM_SCALE_OUT) {
+                            v = d2_clamp_h(x * tab.v[pc.tab_off + row]);
+                        } else {
+                            v = d2_clamp_h(o0f.v[tok * pc.total_rows + row] + x);
+                        }
+                    }
+                    float v1 = subgroupShuffleXor(v, 16u);
+                    if (ok_t && row_half == 0u && row + 1u < pc.total_rows) {
+                        uint p_idx = (tok * pc.total_rows + row) >> 1u;
+                        uint pk = packHalf2x16(vec2(float(float16_t(v)), float(float16_t(v1))));
+                        if (pc.mode == MM_ADD_TO_Y) { o1u.v[p_idx] = pk; } else { o0u.v[p_idx] = pk; }
+                    }
+                }
+            }
+        }
+    } else {
+        [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+            uint n_loc = n_off + c2 * 16u + col;
+            uint tok = n_base + n_loc;
+            if (n_loc < BN && tok < pc.n) {
+                [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                    uint row0 = r_base + m_off + r * 16u;
+                    uint idx = c2 * RM + r;
+                    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                        uint rr = row_half + 2u * e;
+                        if (row0 + rr < pc.total_rows) { D2_EPILOGUE(tok, row0 + rr, sums[idx][e], true); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#else
+// Portable scalar f32 fallback (when `GL_KHR_cooperative_matrix` is unavailable or `DORY2_NO_WMMA=1`).
+const uint STRIDE = 36u;
 shared float sh_a[BM * STRIDE];
 shared float sh_b[BN * STRIDE];
-#endif
-#define D2_UNPACK_MAT(m, lrow, c8v, row_len, a, b) do {     if ((m) == 0u) { D2_UNPACK8(w0, p0, lrow, c8v, row_len, a, b); }     else if ((m) == 1u) { D2_UNPACK8(w1, p1, lrow, c8v, row_len, a, b); }     else if ((m) == 2u) { D2_UNPACK8(w2, p2, lrow, c8v, row_len, a, b); }     else if ((m) == 3u) { D2_UNPACK8(w3, p3, lrow, c8v, row_len, a, b); }     else if ((m) == 4u) { D2_UNPACK8(w4, p4, lrow, c8v, row_len, a, b); }     else { D2_UNPACK8(w5, p5, lrow, c8v, row_len, a, b); } } while (false)
-
+#define D2_UNPACK_MAT(m, lrow, c8v, row_len, a, b) do { \
+    if ((m) == 0u) { D2_UNPACK8(w0, p0, lrow, c8v, row_len, a, b); } \
+    else if ((m) == 1u) { D2_UNPACK8(w1, p1, lrow, c8v, row_len, a, b); } \
+    else if ((m) == 2u) { D2_UNPACK8(w2, p2, lrow, c8v, row_len, a, b); } \
+    else if ((m) == 3u) { D2_UNPACK8(w3, p3, lrow, c8v, row_len, a, b); } \
+    else if ((m) == 4u) { D2_UNPACK8(w4, p4, lrow, c8v, row_len, a, b); } \
+    else { D2_UNPACK8(w5, p5, lrow, c8v, row_len, a, b); } \
+} while (false)
 
 void main() {
     uint tid = gl_LocalInvocationIndex;
@@ -780,41 +1322,15 @@ void main() {
     uint r_a = tid >> 2u;
     uint r_b = r_a + 32u;
     uint c8 = tid & 3u;
-    uint ma = 0u, la = 0xFFFFFFFFu, mb = 0u, lb = 0xFFFFFFFFu;   // sentinel row: beyond the output
+    uint ma = 0u, la = 0xFFFFFFFFu, mb = 0u, lb = 0xFFFFFFFFu;
     if (!w_trans) {
-        if (r_base + r_a < pc.total_rows) {
-            ma = d2_pick_mat(r_base + r_a);
-            la = d2_local_row(r_base + r_a);
-        }
-        if (r_base + r_b < pc.total_rows) {
-            mb = d2_pick_mat(r_base + r_b);
-            lb = d2_local_row(r_base + r_b);
-        }
+        if (r_base + r_a < pc.total_rows) { ma = d2_pick_mat(r_base + r_a); la = d2_local_row(r_base + r_a); }
+        if (r_base + r_b < pc.total_rows) { mb = d2_pick_mat(r_base + r_b); lb = d2_local_row(r_base + r_b); }
     }
-#ifdef DORY2_WMMA
-    const uint SG_N = BN >> 4u;
-    const uint SG_M = 4u / SG_N;
-    const uint RM = (BM / SG_M) >> 4u;
-    uint sg = gl_SubgroupID;
-    uint lane = gl_SubgroupInvocationID;
-    uint col = lane & 15u;
-    uint row_half = lane >> 4u;
-    uint sg_m = sg % SG_M;
-    uint sg_n = sg / SG_M;
-    uint m_off = sg_m * (RM * 16u);
-    uint n_off = sg_n * 16u;
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sums[RM];
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cache_a[RM];
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cache_b;
-    for (uint r = 0u; r < RM; ++r) { sums[r] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0); }
-#else
     const uint HN = BN >> 1u;
-    // Two threads per output row, each covering half the tile's columns (`col0 + c`); the
-    // accumulator index is only the unrollable loop variable, never a runtime base.
     uint col0 = (tid & 1u) * HN;
     float acc[HN];
     for (uint c = 0u; c < HN; ++c) { acc[c] = 0.0; }
-#endif
     uint kc_a = tid >> 3u;
     uint kc_b = kc_a + 16u;
     uint r8 = tid & 7u;
@@ -822,16 +1338,7 @@ void main() {
     bool ok_rt = r_base + r_loc_t < pc.total_rows;
     uint c8_wt = (r_base + r_loc_t) >> 3u;
 
-#ifdef DORY2_WMMA
-#define SH_A(i, v) sh_a[i] = float16_t(v)
-#define SH_B(i, v) sh_b[i] = float16_t(v)
-#else
-#define SH_A(i, v) sh_a[i] = (v)
-#define SH_B(i, v) sh_b[i] = (v)
-#endif
-    for (uint kk0 = 0u; kk0 < pc.k; kk0 += BK) {
-        uint k0 = kk0;
-        // Stage the weight tile (rows r_a / r_b, or transposed rows k).
+    for (uint k0 = 0u; k0 < pc.k; k0 += BK) {
         vec4 fa0 = vec4(0.0), fa1 = vec4(0.0), fb0 = vec4(0.0), fb1 = vec4(0.0);
         if (!w_trans) {
             if (k0 + c8 * 8u < pc.k) {
@@ -843,25 +1350,23 @@ void main() {
             if (k0 + kc_a < pc.k) { D2_UNPACK8(w0, p0, k0 + kc_a, c8_wt, pc.total_rows, fa0, fa1); }
             if (k0 + kc_b < pc.k) { D2_UNPACK8(w0, p0, k0 + kc_b, c8_wt, pc.total_rows, fb0, fb1); }
         }
-        // Uninitialised padding columns ([32, 36)) are never read: the k loop covers < BK only.
         if (!w_trans) {
-            SH_A(r_a * STRIDE + c8 * 8u + 0u, fa0.x); SH_A(r_a * STRIDE + c8 * 8u + 1u, fa0.y);
-            SH_A(r_a * STRIDE + c8 * 8u + 2u, fa0.z); SH_A(r_a * STRIDE + c8 * 8u + 3u, fa0.w);
-            SH_A(r_a * STRIDE + c8 * 8u + 4u, fa1.x); SH_A(r_a * STRIDE + c8 * 8u + 5u, fa1.y);
-            SH_A(r_a * STRIDE + c8 * 8u + 6u, fa1.z); SH_A(r_a * STRIDE + c8 * 8u + 7u, fa1.w);
-            SH_A(r_b * STRIDE + c8 * 8u + 0u, fb0.x); SH_A(r_b * STRIDE + c8 * 8u + 1u, fb0.y);
-            SH_A(r_b * STRIDE + c8 * 8u + 2u, fb0.z); SH_A(r_b * STRIDE + c8 * 8u + 3u, fb0.w);
-            SH_A(r_b * STRIDE + c8 * 8u + 4u, fb1.x); SH_A(r_b * STRIDE + c8 * 8u + 5u, fb1.y);
-            SH_A(r_b * STRIDE + c8 * 8u + 6u, fb1.z); SH_A(r_b * STRIDE + c8 * 8u + 7u, fb1.w);
+            sh_a[r_a * STRIDE + c8 * 8u + 0u] = fa0.x; sh_a[r_a * STRIDE + c8 * 8u + 1u] = fa0.y;
+            sh_a[r_a * STRIDE + c8 * 8u + 2u] = fa0.z; sh_a[r_a * STRIDE + c8 * 8u + 3u] = fa0.w;
+            sh_a[r_a * STRIDE + c8 * 8u + 4u] = fa1.x; sh_a[r_a * STRIDE + c8 * 8u + 5u] = fa1.y;
+            sh_a[r_a * STRIDE + c8 * 8u + 6u] = fa1.z; sh_a[r_a * STRIDE + c8 * 8u + 7u] = fa1.w;
+            sh_a[r_b * STRIDE + c8 * 8u + 0u] = fb0.x; sh_a[r_b * STRIDE + c8 * 8u + 1u] = fb0.y;
+            sh_a[r_b * STRIDE + c8 * 8u + 2u] = fb0.z; sh_a[r_b * STRIDE + c8 * 8u + 3u] = fb0.w;
+            sh_a[r_b * STRIDE + c8 * 8u + 4u] = fb1.x; sh_a[r_b * STRIDE + c8 * 8u + 5u] = fb1.y;
+            sh_a[r_b * STRIDE + c8 * 8u + 6u] = fb1.z; sh_a[r_b * STRIDE + c8 * 8u + 7u] = fb1.w;
         } else {
             for (uint z = 0u; z < 4u; ++z) {
-                SH_A((r_loc_t + z + 0u) * STRIDE + kc_a, fa0[z]);
-                SH_A((r_loc_t + z + 4u) * STRIDE + kc_a, fa1[z]);
-                SH_A((r_loc_t + z + 0u) * STRIDE + kc_b, fb0[z]);
-                SH_A((r_loc_t + z + 4u) * STRIDE + kc_b, fb1[z]);
+                sh_a[(r_loc_t + z + 0u) * STRIDE + kc_a] = fa0[z];
+                sh_a[(r_loc_t + z + 4u) * STRIDE + kc_a] = fa1[z];
+                sh_a[(r_loc_t + z + 0u) * STRIDE + kc_b] = fb0[z];
+                sh_a[(r_loc_t + z + 4u) * STRIDE + kc_b] = fb1[z];
             }
         }
-        // Stage the activation tile (f16 rows `tok`, columns `k0 + c8 * 8`).
         for (uint idx = tid; idx < BN * 4u; idx += 128u) {
             uint tn = idx >> 2u;
             uint xc8 = idx & 3u;
@@ -874,28 +1379,9 @@ void main() {
             } else {
                 for (uint z = 0u; z < 8u; ++z) { d[z] = 0.0; }
             }
-            for (uint z = 0u; z < 8u; ++z) { SH_B(tn * STRIDE + xc8 * 8u + z, d[z]); }
+            for (uint z = 0u; z < 8u; ++z) { sh_b[tn * STRIDE + xc8 * 8u + z] = d[z]; }
         }
         barrier();
-#ifdef DORY2_WMMA
-        for (uint r = 0u; r < RM; ++r) {
-            coopMatLoad(cache_a[r], sh_a, (m_off + r * 16u) * STRIDE, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        }
-        for (uint ks = 0u; ks < 2u; ++ks) {
-            if (ks == 1u) {
-                for (uint r = 0u; r < RM; ++r) {
-                    coopMatLoad(cache_a[r], sh_a, (m_off + r * 16u) * STRIDE + 16u, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-                }
-            }
-            coopMatLoad(cache_b, sh_b, n_off * STRIDE + ks * 16u, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-            for (uint r = 0u; r < RM; ++r) { sums[r] = coopMatMulAdd(cache_a[r], cache_b, sums[r]); }
-        }
-        barrier();
-        continue;
-#endif
-
-        // Two threads per output row, each covering half the tile's columns.
-#ifndef DORY2_WMMA
         uint row = tid >> 1u;
         for (uint kk = 0u; kk < BK; ++kk) {
             float a = sh_a[row * STRIDE + kk];
@@ -903,45 +1389,31 @@ void main() {
                 acc[c] = fma(a, sh_b[(col0 + c) * STRIDE + kk], acc[c]);
             }
         }
-#endif
         barrier();
     }
 
-#ifdef DORY2_WMMA
-    for (uint r = 0u; r < RM; ++r) {
-        uint row0 = r_base + m_off + r * 16u;
-        uint tok = n_base + n_off + col;
-        if (tok < pc.n) {
-            for (uint e = 0u; e < 8u; ++e) {
-                uint rr = row_half + 2u * e;
-                if (row0 + rr < pc.total_rows) { D2_EPILOGUE(tok, row0 + rr, sums[r][e], true); }
-            }
-        }
-    }
-#else
     uint row = tid >> 1u;
     if (r_base + row < pc.total_rows) {
         for (uint c = 0u; c < HN; ++c) {
             uint tok = n_base + col0 + c;
-            if (tok < pc.n) {
-                D2_EPILOGUE(tok, r_base + row, acc[c], true);
-            }
+            if (tok < pc.n) { D2_EPILOGUE(tok, r_base + row, acc[c], true); }
         }
     }
-#endif
 }
+#endif
 
 #elif OP == 15
 layout(local_size_x = 256) in;
-layout(binding = 0) readonly buffer W0 { uint v[]; } w_t;
+layout(binding = 0) readonly buffer W0u4 { uvec4 v[]; } w_u4;
+layout(binding = 0) readonly buffer W0u2 { uvec2 v[]; } w_u2;
 layout(binding = 1) readonly buffer P0 { uint v[]; } p_t;
 layout(binding = 2) readonly buffer B2 { uint v[]; } nz_idx;
 layout(binding = 3) readonly buffer B3 { float v[]; } nz_val;
 layout(binding = 4) readonly buffer B4 { uint v[]; } nz_cnt;
 layout(binding = 5) readonly buffer B5 { float v[]; } tab;
 layout(binding = 6) buffer B6 { float v[]; } x_resid;
-shared vec4 sm0[32][8];
-shared vec4 sm1[32][8];
+shared vec4 sm0[8][8];
+shared vec4 sm1[8][8];
 
 void main() {
     uint nnz = nz_cnt.v[0];
@@ -949,33 +1421,82 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     uint c8 = tid & 7u;
     uint worker = tid >> 3u;
+    uint sg = gl_SubgroupID;
+    uint w_in_sg = (tid >> 3u) & 3u;
     uint out_col = gl_WorkGroupID.x * 64u + c8 * 8u;
     bool valid_col = out_col < pc.total_rows;
     uint c8_wt = out_col >> 3u;
 
     vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
     if (valid_col) {
+#if WFMT == 0
+        uint stride8 = pc.total_rows >> 3u;
         for (uint idx = worker; idx < nnz; idx += 32u) {
             uint k_row = nz_idx.v[idx];
             float hv = nz_val.v[idx];
-            vec4 wv0, wv1;
-            D2_UNPACK8(w_t, p_t, k_row, c8_wt, pc.total_rows, wv0, wv1);
+            uvec4 u = w_u4.v[k_row * stride8 + c8_wt];
+            vec4 wv0 = vec4(uintBitsToFloat(u.x << 16u), uintBitsToFloat(u.x & 0xFFFF0000u),
+                            uintBitsToFloat(u.y << 16u), uintBitsToFloat(u.y & 0xFFFF0000u));
+            vec4 wv1 = vec4(uintBitsToFloat(u.z << 16u), uintBitsToFloat(u.z & 0xFFFF0000u),
+                            uintBitsToFloat(u.w << 16u), uintBitsToFloat(u.w & 0xFFFF0000u));
             acc0 = fma(wv0, vec4(hv), acc0);
             acc1 = fma(wv1, vec4(hv), acc1);
         }
-    }
-    sm0[worker][c8] = acc0;
-    sm1[worker][c8] = acc1;
-    barrier();
-    for (uint s = 16u; s > 0u; s >>= 1u) {
-        if (worker < s) {
-            sm0[worker][c8] += sm0[worker + s][c8];
-            sm1[worker][c8] += sm1[worker + s][c8];
+#elif WFMT == 1
+        uint nb32 = pc.total_rows >> 5u;
+        uint blk_c = c8_wt >> 2u;
+        uint sub4 = c8_wt & 3u;
+        uint leader4 = gl_SubgroupInvocationID & ~3u;
+        for (uint idx = worker; idx < nnz; idx += 32u) {
+            uint k_row = nz_idx.v[idx];
+            float hv = nz_val.v[idx];
+            uint rblk = k_row * nb32 + blk_c;
+            float d = (sub4 == 0u) ? D2_PARAM_H(p_t, rblk) : 0.0;
+            d = subgroupShuffle(d, leader4);
+            float hvd = hv * d;
+            uvec2 q2 = w_u2.v[rblk * 4u + sub4];
+            vec4 wv0 = vec4(bitfieldExtract(int(q2.x), 0, 8), bitfieldExtract(int(q2.x), 8, 8),
+                            bitfieldExtract(int(q2.x), 16, 8), bitfieldExtract(int(q2.x), 24, 8));
+            vec4 wv1 = vec4(bitfieldExtract(int(q2.y), 0, 8), bitfieldExtract(int(q2.y), 8, 8),
+                            bitfieldExtract(int(q2.y), 16, 8), bitfieldExtract(int(q2.y), 24, 8));
+            acc0 = fma(wv0, vec4(hvd), acc0);
+            acc1 = fma(wv1, vec4(hvd), acc1);
         }
-        barrier();
+#elif WFMT == 2
+        uint nb32 = pc.total_rows >> 5u;
+        uint blk_c = c8_wt >> 2u;
+        uint sub4 = c8_wt & 3u;
+        uint sh = (sub4 >> 1u) * 4u;
+        uint sub2 = sub4 & 1u;
+        uint leader4 = gl_SubgroupInvocationID & ~3u;
+        for (uint idx = worker; idx < nnz; idx += 32u) {
+            uint k_row = nz_idx.v[idx];
+            float hv = nz_val.v[idx];
+            uint rblk = k_row * nb32 + blk_c;
+            uint pw = (sub4 == 0u) ? p_t.v[rblk] : 0u;
+            pw = subgroupShuffle(pw, leader4);
+            vec2 dm = unpackHalf2x16(pw);
+            uvec2 qw = (w_u2.v[rblk * 2u + sub2] >> sh) & uvec2(0x0F0F0F0Fu);
+            vec4 a = vec4(qw.x & 15u, (qw.x >> 8u) & 15u, (qw.x >> 16u) & 15u, qw.x >> 24u);
+            vec4 b = vec4(qw.y & 15u, (qw.y >> 8u) & 15u, (qw.y >> 16u) & 15u, qw.y >> 24u);
+            acc0 = fma(fma(a, vec4(dm.x), vec4(dm.y)), vec4(hv), acc0);
+            acc1 = fma(fma(b, vec4(dm.x), vec4(dm.y)), vec4(hv), acc1);
+        }
+#endif
     }
+    // 4 workers per subgroup share the same `c8`: reduce in registers, then across the 8 subgroups.
+    acc0 += subgroupShuffleXor(acc0, 8u);
+    acc1 += subgroupShuffleXor(acc1, 8u);
+    acc0 += subgroupShuffleXor(acc0, 16u);
+    acc1 += subgroupShuffleXor(acc1, 16u);
+    if (w_in_sg == 0u) {
+        sm0[sg][c8] = acc0;
+        sm1[sg][c8] = acc1;
+    }
+    barrier();
     if (worker == 0u && valid_col) {
-        vec4 r0 = sm0[0][c8], r1 = sm1[0][c8];
+        vec4 r0 = sm0[0][c8] + sm0[1][c8] + sm0[2][c8] + sm0[3][c8] + sm0[4][c8] + sm0[5][c8] + sm0[6][c8] + sm0[7][c8];
+        vec4 r1 = sm1[0][c8] + sm1[1][c8] + sm1[2][c8] + sm1[3][c8] + sm1[4][c8] + sm1[5][c8] + sm1[6][c8] + sm1[7][c8];
         bool gated = (pc.flags & MM_FLAG_GATED) != 0u;
         float vals[8] = float[8](r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w);
         for (uint z = 0u; z < 8u; ++z) {

@@ -47,7 +47,69 @@ fn variant(header: &str, wmma: bool) -> Result<(&'static [u8], u32)> {
         }
         13 => {
             let bn = get("SPEC_BN").unwrap_or(64);
-            let blob = match (get("WFMT").unwrap_or(0), get("W_TRANS").unwrap_or(0), bn) {
+            let wf = get("WFMT").unwrap_or(0);
+            let wt = get("W_TRANS").unwrap_or(0);
+            let s1 = get("SINGLE_MAT").unwrap_or(0) != 0;
+            // The WMMA tiles (16-wide fragments) replace the scalar kernel wherever the GPU has
+            // `GL_KHR_cooperative_matrix`; `DORY2_NO_WMMA=1` forces the scalar kernel for A/B.
+            if wmma && std::env::var("DORY2_NO_WMMA").ok().as_deref() != Some("1") {
+                if bn == 128 {
+                    let blob = match (wf, wt, s1) {
+                        (0, 0, true) => spv!("op13_w0_t0_bn128_s1_wmma"),
+                        (1, 0, true) => spv!("op13_w1_t0_bn128_s1_wmma"),
+                        (2, 0, true) => spv!("op13_w2_t0_bn128_s1_wmma"),
+                        (0, 0, false) => spv!("op13_w0_t0_bn128_wmma"),
+                        (0, 1, _) => spv!("op13_w0_t1_bn128_wmma"),
+                        (1, 0, _) => spv!("op13_w1_t0_bn128_wmma"),
+                        (1, 1, _) => spv!("op13_w1_t1_bn128_wmma"),
+                        (2, 0, _) => spv!("op13_w2_t0_bn128_wmma"),
+                        (2, 1, _) => spv!("op13_w2_t1_bn128_wmma"),
+                        (w, t, _) => bail!("dory2 OP 13 WMMA 128 variant WFMT {w} W_TRANS {t}"),
+                    };
+                    return Ok((blob, 256));
+                }
+                let blob = match (wf, wt, bn) {
+                    (0, 0, 8) if s1 => spv!("op13_w0_t0_bn8_s1_wmma"),
+                    (0, 0, 8) => spv!("op13_w0_t0_bn8_wmma"),
+                    (0, 0, 16) if s1 => spv!("op13_w0_t0_bn16_s1_wmma"),
+                    (0, 0, 16) => spv!("op13_w0_t0_bn16_wmma"),
+                    (0, 0, 32) if s1 => spv!("op13_w0_t0_bn32_s1_wmma"),
+                    (0, 0, 32) => spv!("op13_w0_t0_bn32_wmma"),
+                    (0, 0, 64) if s1 => spv!("op13_w0_t0_bn64_s1_wmma"),
+                    (0, 0, 64) => spv!("op13_w0_t0_bn64_wmma"),
+                    (0, 1, 8) => spv!("op13_w0_t1_bn8_wmma"),
+                    (0, 1, 16) => spv!("op13_w0_t1_bn16_wmma"),
+                    (0, 1, 32) => spv!("op13_w0_t1_bn32_wmma"),
+                    (0, 1, 64) => spv!("op13_w0_t1_bn64_wmma"),
+                    (1, 0, 8) if s1 => spv!("op13_w1_t0_bn8_s1_wmma"),
+                    (1, 0, 8) => spv!("op13_w1_t0_bn8_wmma"),
+                    (1, 0, 16) if s1 => spv!("op13_w1_t0_bn16_s1_wmma"),
+                    (1, 0, 16) => spv!("op13_w1_t0_bn16_wmma"),
+                    (1, 0, 32) if s1 => spv!("op13_w1_t0_bn32_s1_wmma"),
+                    (1, 0, 32) => spv!("op13_w1_t0_bn32_wmma"),
+                    (1, 0, 64) if s1 => spv!("op13_w1_t0_bn64_s1_wmma"),
+                    (1, 0, 64) => spv!("op13_w1_t0_bn64_wmma"),
+                    (1, 1, 8) => spv!("op13_w1_t1_bn8_wmma"),
+                    (1, 1, 16) => spv!("op13_w1_t1_bn16_wmma"),
+                    (1, 1, 32) => spv!("op13_w1_t1_bn32_wmma"),
+                    (1, 1, 64) => spv!("op13_w1_t1_bn64_wmma"),
+                    (2, 0, 8) if s1 => spv!("op13_w2_t0_bn8_s1_wmma"),
+                    (2, 0, 8) => spv!("op13_w2_t0_bn8_wmma"),
+                    (2, 0, 16) if s1 => spv!("op13_w2_t0_bn16_s1_wmma"),
+                    (2, 0, 16) => spv!("op13_w2_t0_bn16_wmma"),
+                    (2, 0, 32) if s1 => spv!("op13_w2_t0_bn32_s1_wmma"),
+                    (2, 0, 32) => spv!("op13_w2_t0_bn32_wmma"),
+                    (2, 0, 64) if s1 => spv!("op13_w2_t0_bn64_s1_wmma"),
+                    (2, 0, 64) => spv!("op13_w2_t0_bn64_wmma"),
+                    (2, 1, 8) => spv!("op13_w2_t1_bn8_wmma"),
+                    (2, 1, 16) => spv!("op13_w2_t1_bn16_wmma"),
+                    (2, 1, 32) => spv!("op13_w2_t1_bn32_wmma"),
+                    (2, 1, 64) => spv!("op13_w2_t1_bn64_wmma"),
+                    (w, t, b) => bail!("dory2 OP 13 WMMA variant WFMT {w} W_TRANS {t} SPEC_BN {b}"),
+                };
+                return Ok((blob, if wt == 0 && bn == 8 { 256 } else { 128 }));
+            }
+            let blob = match (wf, wt, bn) {
                 (0, 0, 8) => spv!("op13_w0_t0_bn8"),
                 (0, 0, 16) => spv!("op13_w0_t0_bn16"),
                 (0, 0, 32) => spv!("op13_w0_t0_bn32"),
@@ -74,34 +136,6 @@ fn variant(header: &str, wmma: bool) -> Result<(&'static [u8], u32)> {
                 (2, 1, 64) => spv!("op13_w2_t1_bn64"),
                 (w, t, b) => bail!("dory2 OP 13 variant WFMT {w} W_TRANS {t} SPEC_BN {b}"),
             };
-            // The WMMA tiles (16-wide fragments) replace the scalar kernel wherever BN allows and the
-            // GPU has `GL_KHR_cooperative_matrix`; `DORY2_NO_WMMA=1` forces the scalar kernel for A/B.
-            if wmma && bn >= 16 && std::env::var("DORY2_NO_WMMA").ok().as_deref() != Some("1") {
-                return Ok((
-                    match (get("WFMT").unwrap_or(0), get("W_TRANS").unwrap_or(0), bn) {
-                        (0, 0, 16) => spv!("op13_w0_t0_bn16_wmma"),
-                        (0, 0, 32) => spv!("op13_w0_t0_bn32_wmma"),
-                        (0, 0, 64) => spv!("op13_w0_t0_bn64_wmma"),
-                        (0, 1, 16) => spv!("op13_w0_t1_bn16_wmma"),
-                        (0, 1, 32) => spv!("op13_w0_t1_bn32_wmma"),
-                        (0, 1, 64) => spv!("op13_w0_t1_bn64_wmma"),
-                        (1, 0, 16) => spv!("op13_w1_t0_bn16_wmma"),
-                        (1, 0, 32) => spv!("op13_w1_t0_bn32_wmma"),
-                        (1, 0, 64) => spv!("op13_w1_t0_bn64_wmma"),
-                        (1, 1, 16) => spv!("op13_w1_t1_bn16_wmma"),
-                        (1, 1, 32) => spv!("op13_w1_t1_bn32_wmma"),
-                        (1, 1, 64) => spv!("op13_w1_t1_bn64_wmma"),
-                        (2, 0, 16) => spv!("op13_w2_t0_bn16_wmma"),
-                        (2, 0, 32) => spv!("op13_w2_t0_bn32_wmma"),
-                        (2, 0, 64) => spv!("op13_w2_t0_bn64_wmma"),
-                        (2, 1, 16) => spv!("op13_w2_t1_bn16_wmma"),
-                        (2, 1, 32) => spv!("op13_w2_t1_bn32_wmma"),
-                        (2, 1, 64) => spv!("op13_w2_t1_bn64_wmma"),
-                        (w, t, b) => bail!("dory2 OP 13 WMMA variant WFMT {w} W_TRANS {t} SPEC_BN {b}"),
-                    },
-                    128,
-                ));
-            }
             (blob, 128)
         }
         15 => {
@@ -149,5 +183,6 @@ mod tests {
         assert!(variant("#define OP 16\n", false).is_err());
         assert!(variant("#define OP 17\n#define WFMT 1u\n", true).is_err());
         assert!(variant("#define OP 13\n#define WFMT 0u\n#define W_TRANS 0u\n#define SPEC_BN 32u\n", true).unwrap().0.len() > 1000);
+        assert_eq!(variant("#define OP 13\n#define WFMT 0u\n#define W_TRANS 0u\n#define SPEC_BN 128u\n", true).unwrap().1, 256);
     }
 }
