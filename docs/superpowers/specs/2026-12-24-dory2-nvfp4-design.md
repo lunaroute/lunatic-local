@@ -145,9 +145,17 @@ Cache files, next to the checkpoint when writable, else `$LUNATIC_QSC_CACHE_DIR`
 (same resolution as `glimmer_hf::resolve_cache_dir`, `LUNATIC_QSC_CACHE=0`
 bypasses): `.lunatic-dory2-v1.{gguf,qsc}` and, for `--bf16`,
 `.lunatic-dory2-v1-bf16.{gguf,qsc}`. Written via pid-unique temp siblings and
-renamed, as the two CUDA importers do. Fingerprint: sha256 of `config.json`
-bytes plus every shard's name, size and raw header bytes; stored as GGUF
-metadata `lunatic.hf_fingerprint` and checked on open.
+renamed, as the two CUDA importers do. Fingerprint: sha256 of `config.json`,
+`tokenizer.json` (the cache embeds the vocabulary) and every shard's name,
+size and raw header bytes, plus a format tag (`native` / `bf16`) — the same
+inputs `glimmer_hf::cache_fingerprint` uses; stored as GGUF metadata
+`lunatic.hf_fingerprint` and checked on open. The importer needs `sha2`
+added to `crates/model/Cargo.toml` (not a dependency there today).
+
+The directory is the only public input. The cache files are an implementation
+detail: the Native `.gguf` is header-only and cannot be served as a plain
+GGUF; opening it as a file fails in `MatW::upload` with the sidecar format
+mismatch, which is acceptable.
 
 Per-tensor planning from the safetensors headers:
 
@@ -187,9 +195,12 @@ Rule for the two kinds (state it once, apply uniformly):
   (round-to-nearest-even, f16 scale = amax/127) so it matches what
   `sidecar::build` does for GGUF `F8_E4M3` tensors.
 - **`--bf16`**: dequantize NVFP4 and MXFP8 to BF16 (f32 → BF16 rounding), all
-  tensors BF16, everything (including matrices) into the GGUF payload — the
-  existing `Dory2Quant::Bf16` path then runs unchanged. This pair is the
-  numeric oracle and never needs `Wfmt::Nvfp4`.
+  tensors BF16. It uses the same layout as the Native pair: matrices stay
+  header-only in the GGUF and their payloads live in the `.qsc` sidecar (that
+  is the only place `MatW::upload` reads them), with the existing
+  `Dory2Quant::Bf16` path running unchanged. This pair is the numeric oracle
+  and never needs `Wfmt::Nvfp4`. The importer writes both files itself; it
+  never calls `sidecar::build`.
 
 Synthetic GGUF metadata: `general.architecture = "dory2"`, all `dory2.*` keys
 and `tokenizer.ggml.{tokens,eos_token_id}` derived as in the appendix;
@@ -217,13 +228,23 @@ rebuilt from `tokenizer.json` (`added_tokens` appended, as
   `pc.scales[m]`. OP 15 (sparse transposed GEMV) has no NVFP4 arm and is not
   reachable for NVFP4 (see below).
 - **Mixed formats in a fused group.** `Proj::build` keeps its single-`wfmt`
-  contract. The call sites build a *set*: partition the named matrices by
-  `wfmt` in first-appearance order, one `Proj` per format, each with its
-  `y_off` set to the cumulative row count of the preceding parts so the parts
-  write disjoint row slices of the same output buffers (`r[0..5]` restart at 0
-  in each part). Consumers keep reading the same rows at the same offsets. A
-  group whose members all share a format stays exactly one `Proj` and one
-  dispatch. Dispatch count per layer grows by at most 2.
+  contract and its cumulative `r[0..5]` row table. The call sites build a
+  *set*: split the named matrices into **maximal contiguous runs of equal
+  `wfmt`**, in the order the group already fuses them (`[v|k|q|z|a|b]` for the
+  Gdp projection, `[q|k|v]` for attention). Each run becomes one `Proj` with
+  `y_off` = the run's first output row and `r[0..5]` restarting at 0, so parts
+  write disjoint row slices of the same output buffers and consumers keep
+  reading the same rows at the same offsets. A group whose members all share a
+  format stays exactly one `Proj` and one dispatch.
+
+  The allocation is not contiguous per format: measured on the real checkpoint,
+  the two fused groups split into 1–5 runs (Gdp: 1 run ×1, 2 ×6, 3 ×5, 4 ×5,
+  5 ×6 layers; attention: 1 ×1, 2 ×1, 3 ×4), never 6, so a layer visit grows by
+  at most 4 dispatches for the Gdp group and 2 for attention.
+- **NVFP4 alignment.** An NVFP4 sidecar tensor needs a stored width that is a
+  multiple of 64 (block = 64 weights). The current `MatW::upload` check is
+  `% 32`; extend it to `% 64` when either side is NVFP4. All real Dory matrix
+  widths (3072, 12288, 1024, 512, 1536, 9216, 256) qualify.
 - **`ffn_down` stays untransposed** for a pre-quantized source:
   `sparse_mlp` is false whenever the sidecar entry is not BF16, so OP 14/15
   are skipped and `ffn_down` runs OP 12/13. Say so in the recipe; the cost
@@ -246,8 +267,22 @@ rebuilt from `tokenizer.json` (`added_tokens` appended, as
   `if model.is_dir() && model::dory2_hf::is_dory2_hf_dir(model)` → build/get
   `(g, sc)` with `open_or_build_dory2_hf_cache(model, bf16)`, tokenizer from
   `Tokenizer::from_hf_dir(model)`, and fall into the existing `arch == "dory2"`
-  branch with `Dory2Quant::Native` (or `Bf16` when `--bf16`). A `--quant
-  q8_0|q4_1` flag on the directory is a load error.
+  branch. Which quant a directory gets:
+
+  | Invocation (directory input) | Cache | Engine quant |
+  |---|---|---|
+  | no flag, no `LUNATIC_DORY_QUANT` | native | `Native` |
+  | `--bf16` | bf16 | `Bf16` |
+  | `--quant bf16` | bf16 | `Bf16` |
+  | `--quant native` / `LUNATIC_DORY_QUANT=native` | native | `Native` |
+  | `--quant q8_0` / `q4_1` | error | — |
+
+  `Dory2Quant::from_lookup` gains the `native` spelling and a default that
+  depends on the input: `Native` when the model is a directory, `Bf16` for a
+  GGUF file (so the existing `serve model.gguf` behaviour is untouched). The
+  error for `q8_0`/`q4_1` on a directory names the allowed choices: `--bf16`
+  (or `--quant bf16`) and `native` / omit. `--bf16` still wins over
+  `LUNATIC_DORY_QUANT` and `--quant bf16`, as it does today.
 - `crates/cli/src/main.rs` `info`: a `model.is_dir() && is_dory2_hf_dir` branch
   printing the existing `dory2_info` shape with the HF weight figure.
 - `crates/cli/src/catalog.rs`: add a `BF16 → NVFP4 (mixed)` entry for
@@ -270,8 +305,8 @@ matrix, not the whole checkpoint.
 1. **Toy NVFP4 round trip (default suite, no downloads).** Extend `dory2.rs`'s
    toy writer with a toy HF directory: `config.json` (`model_type: "dory2"`,
    the toy layer pattern) plus a safetensors file whose matrices carry NVFP4,
-   MXFP8 and BF16 tensors (the smallest sizes the engine accepts: width 96,
-   attention head 16, GDP 2×8 keys / 24×4 values). Quantize the toy BF16
+   MXFP8 and BF16 tensors (the smallest sizes the engine accepts, width 128
+   for the NVFP4 toy, attention head 16, GDP 2×8 keys / 24×4 values). Quantize the toy BF16
    weights with a test-only ModelOpt packer and decode them in the test with
    an independent decoder written from the format description. Then:
    - the importer's sidecar NVFP4 values decode to the same f32 as the
@@ -284,7 +319,11 @@ matrix, not the whole checkpoint.
 2. **Metal parity (existing dory2 GPU tests, run when a GPU is present).**
    Toy NVFP4 import, engine with `Dory2Quant::Native`, logits compared with
    that of the `--bf16` import on the same toy weights: max abs diff under a
-   tolerance set from the BF16 rounding of the oracle (a few 1e-3 on logits);
+   tolerance set from the BF16 rounding of the oracle (a few 1e-3 on logits).
+   The NVFP4 toy needs a width that is a multiple of 64 (e.g. 128); the
+   existing width-96 toy is not usable with NVFP4 blocks. The per-tensor scale
+   may be applied per weight or to the accumulator (`gemv_nvfp4_id.metal`'s
+   rounding) — both are in range; the test states which one it pins;
    greedy tokens identical at `K` 1–4; chunked prefill then decode; reverse
    loop counts; mixed-format `Proj` sets exercised (at least one fused group
    split into NVFP4 + Q8 parts, and one NVFP4 + BF16).
