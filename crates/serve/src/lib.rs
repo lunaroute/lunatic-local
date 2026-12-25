@@ -49,6 +49,7 @@ fn cuda_request_keeps_sampling_parameters_and_seed() {
 /// defaults to `Native` unless `--bf16`; a GGUF is `Native` only when its tensors
 /// are NVFP4 (`nvfp4_sidecar`). `LUNATIC_DORY_QUANT` names it explicitly; `q8_0`
 /// and `q4_1` are refused because the CUDA engine has no on-load quantizer.
+#[cfg(feature = "cuda")]
 pub(crate) fn dory2_quant(
     bf16: bool,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -1370,9 +1371,16 @@ impl Engine {
             }
             #[cfg(feature = "cuda")]
             {
-                let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
+                let is_dory2 = model::dory2_hf::is_dory2_hf_dir(model);
+                let mut tok = Tokenizer::from_hf_dir(model)?;
+                // `tokenizer.json` and `tekken.json` carry no architecture: mark Dory 2.0's here so
+                // the tool-call parser and protocol token ids match the model.
+                if is_dory2 {
+                    tok.set_dory2(true);
+                }
+                let tok = Arc::new(tok);
                 let ctx_usize = ctx as usize;
-                if model::dory2_hf::is_dory2_hf_dir(model) {
+                if is_dory2 {
                     anyhow::ensure!(tp_size == 1, "Dory 2 does not support tensor parallelism");
                     anyhow::ensure!(
                         draft_path.is_none() && mmproj_path.is_none(),
@@ -1730,10 +1738,10 @@ impl Engine {
                             sidecar::Sidecar::open(&sc_path)?
                         }
                     };
-                    // A GGUF keeps its sidecar formats when they are NVFP4; `--bf16` cannot
-                    // turn it into a BF16 file, and `q8_0`/`q4_1` are refused here.
+                    // A GGUF keeps its sidecar formats when it holds NVFP4 tensors, where `--bf16`
+                    // cannot apply; `q8_0`/`q4_1` are refused here.
                     let nvfp4 = g.tensors.iter().any(|t| t.ty == Some(gguf::GgufType::Nvfp4));
-                    dory2_quant(bf16, &|k| std::env::var(k).ok(), false, nvfp4)?;
+                    let quant = dory2_quant(bf16, &|k| std::env::var(k).ok(), false, nvfp4)?;
                     let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
                     let eng = cuda::dory2::Dory2Cuda::open_default(
                         &g,
@@ -1742,6 +1750,12 @@ impl Engine {
                         chunk.unwrap_or(model::dory2::DORY2_DEFAULT_CHUNK),
                         first_cuda_device_ordinal(devices_spec).unwrap_or(0) as u32,
                     )?;
+                    anyhow::ensure!(
+                        quant != model::dory2::Dory2Quant::Native
+                            || eng.quant() == model::dory2::Dory2Quant::Native,
+                        "Dory 2 GGUF loaded as {} although its tensors are NVFP4",
+                        eng.quant().name()
+                    );
                     let max_model_len = eng.slot_ctx_cap() as u32;
                     return Ok(Self {
                         backend: Backend::Cuda {

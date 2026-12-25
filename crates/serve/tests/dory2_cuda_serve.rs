@@ -67,6 +67,9 @@ fn dory2_cuda_live_http() -> anyhow::Result<()> {
     let summary = gguf_eng.backend_summary();
     eprintln!("1. GGUF: {summary}");
     assert!(summary.contains("dory2") && summary.contains("bf16"), "GGUF summary {summary:?}");
+    // The GGUF carries `general.architecture = dory2`, so its tokenizer knows the tool protocol.
+    assert!(gguf_eng.tok.is_dory2(), "a Dory 2 GGUF tokenizer must claim the architecture");
+    assert!(gguf_eng.tok.qwen_tool_call_ids().is_some(), "tool calls need the `<tool_call>` pair");
 
     // 2. An NVFP4 HF directory keeps the checkpoint's own formats.
     let hf_dir = dir.path().join("dory2-hf");
@@ -77,6 +80,10 @@ fn dory2_cuda_live_http() -> anyhow::Result<()> {
     let summary = eng.backend_summary();
     eprintln!("2. HF dir: {summary}");
     assert!(summary.contains("dory2") && summary.contains("native"), "HF dir summary {summary:?}");
+    // `tokenizer.json` names no architecture: serve marks the tokenizer so the tool-call parser
+    // and the protocol token ids match the model (`<tool_call>`/`</tool_call>` are toy tokens).
+    assert!(eng.tok.is_dory2(), "a Dory 2 HF directory tokenizer must claim the architecture");
+    assert!(eng.tok.qwen_tool_call_ids().is_some(), "tool calls need the `<tool_call>` pair");
 
     let shared = Arc::new(Mutex::new(eng));
     assert_eq!(loops(&shared), (2, 2, 4));
