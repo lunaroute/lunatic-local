@@ -988,8 +988,9 @@ cold `--agentic-bench` prefill `16K 2,530` / `32K 2,489` / `128K 1,934 tok/s` (`
 `1M 137.7 / 111.2 tok/s` (`21.78`/`20.20 GiB` per card at 1M). `--niah 16384` and `--niah 131072` PASS.
 Long-context retrieval needed a **DSA sharded top-K fix**: `nc_dsa_topk_gather` took an unclamped,
 host-baked `valid_len` (OOB past `dsa_scores_local`, and stale on CUDA-graph replays) — it now derives
-`valid_len = clamp(pos + 1 - key_offset + row, 0, shard_len)` from the device position. Full tables:
-[`recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md`](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md) §4.1–4.2.
+`valid_len = clamp(pos + 1 - key_offset + row, 0, shard_len)` from the device position. Full tables and analysis:
+[`recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md`](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md) §4.1–4.2 and
+[`docs/superpowers/specs/2026-12-25-nemochonk-tp4-rtx3090-context-benchmarks-and-dsa-shard-fix.md`](./superpowers/specs/2026-12-25-nemochonk-tp4-rtx3090-context-benchmarks-and-dsa-shard-fix.md).
 
 
 ## Benchmarks (NVIDIA RTX A6000 `sm_86`, `1×` 48 GB & `2×` 96 GB PCIe / NVLink 3.0, Zero `cuBLAS` / Zero `NCCL`)
