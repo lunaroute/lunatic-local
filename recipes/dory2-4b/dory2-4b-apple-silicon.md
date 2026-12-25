@@ -1,0 +1,131 @@
+# Recipe: NVIDIA Nemotron-Labs Dory 2.0 4B on Apple Silicon
+
+Dory 2.0 4B is NVIDIA's looped language model. A set of recurrent layers runs several times over the same hidden state, so one set of weights gives you a choice between cost and accuracy. `lunatic-local` runs it natively on Apple Silicon Metal. It was tested on an Apple M4 Max with macOS 26.
+
+## 1. Build
+
+```bash
+cargo build --release --locked --features metal -p lunatic-local --bin lunatic-local
+```
+
+## 2. Download
+
+The only published GGUF is the BF16 file (8.2 GB) in the Hugging Face repository `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`:
+
+```bash
+mkdir -p ~/Models/gguf/dory2
+curl -L -o ~/Models/gguf/dory2/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+  https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/resolve/main/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf
+```
+
+The model is released under the OpenMDW-1.1 licence: <https://openmdw.ai/license/1-1/>.
+
+## 3. Check memory, then serve
+
+```bash
+./target/release/lunatic-local info ~/Models/gguf/dory2/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf --ctx 8192
+./target/release/lunatic-local serve ~/Models/gguf/dory2/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf --port 8080 --ctx 8192
+```
+
+The first start builds a `.qsc` sidecar beside the file. `serve` takes `--ctx` from the command line and defaults to 2048 for a GGUF; the model's context limit is 262,144 tokens, and a larger `--ctx` fails at load.
+
+`info` prints the loop settings the server would use, the model's context limit and a memory estimate covering the weights, the KV cache for the maximum loop count, the DeltaProduct states, the prefix anchors and the scratch buffers. On this file, with the default maximum of 4 loops, `info` estimates:
+
+| `--ctx` | `info` memory estimate |
+| ---: | ---: |
+| 2048 | 8.20 GiB |
+| 8192 | 8.55 GiB |
+| 131072 | 15.58 GiB |
+| 262144 | 23.08 GiB |
+
+With `LUNATIC_DORY_MAX_LOOPS=2`, `info` estimates 12.40 GiB at `--ctx 131072`.
+
+## 4. Loops
+
+Dory runs 1 to 4 loops per request. The model card recommends 2 as the default, 1 to minimise compute, and 4 when accuracy matters most.
+
+| Setting | Effect |
+| :--- | :--- |
+| `LUNATIC_DORY_LOOPS` | Server default loop count. Default 2. |
+| `LUNATIC_DORY_MAX_LOOPS` | Highest loop count the server accepts, and the size of the state it reserves. Default 4. Lowering it reduces memory. |
+| `LUNATIC_DORY_KV_MODE` | Only `per_loop` is accepted. `last_loop` fails at load. |
+| `--quant` / `LUNATIC_DORY_QUANT` | Execution weight precision: `bf16` (default, exact as stored, zero-staging `device bfloat × device half` `MPP` prefill), `q8_0` (8-bit on-load quantization, `4.47 GiB` at 4K, `~2.5×` decode; auto-enables `int8_t × int8_t -> int32_t` `W8A8` NAX prefill on M5+) or `q4_1` (4-bit trunk + `Q8_0` head/adapters, `3.19 GiB` at 4K, `~3.2×` decode). |
+| `LUNATIC_DORY_W8A8` | `1` forces `int8_t × int8_t -> int32_t` `W8A8` prefill under `--quant q8_0` (`0` disables; default: enabled automatically on `Apple10+` M5 Neural Accelerators). |
+| `LUNATIC_ENABLE_NAX` | `0` disables Metal 4 `MPP` / M5 NAX `matmul2d` and selects the Metal 3 `simdgroup_float8x8` prefill path (for A/B benchmarking on M5). |
+| `LUNATIC_NO_BURST` | `1` disables zero-VRAM `ShadowBurstDrafter` + `M <= 8` `BurstEdit` verification. |
+| `num_loops` in a request | Loop count for that request: an integer from 1 to `LUNATIC_DORY_MAX_LOOPS`. Accepted on `/v1/completions`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. `vllm_xargs.num_loops` is accepted as an alias. |
+
+A request without `num_loops` runs at the server default. A value outside the range, or one that is not an integer, gets HTTP 400. Changing the loop count between requests discards the cached prompt state, so the next request reprocesses its whole prompt. `/v1/decisions` and `/v1/systemone` always run at the server default. The engine has one KV lane, so a request that does not extend the cached conversation — a decision, or a chat at a different `num_loops` — drops the cached prompt state; the next chat turn reprocesses its whole prompt. A harness that interleaves decisions between turns therefore gets no prefix reuse on this model.
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' -d '{
+  "messages": [{"role": "user", "content": "What is 17 times 23?"}],
+  "num_loops": 4, "temperature": 1.0, "top_p": 0.95, "max_tokens": 512
+}'
+```
+
+## 5. Thinking, tools and sampling
+
+- Thinking is on by default and comes back as `reasoning_content`. `"enable_thinking": false` or `"reasoning_effort": "none"` turns it off. `"reasoning_effort": "low"` or `"medium"` asks the model for efficient reasoning.
+- Tool calling uses the model's own format. A tool-call block that does not parse is dropped.
+- The model card recommends temperature 1.0 and top_p 0.95. A request that omits `temperature` samples at the server's default of 1.0 (start the server with `--default-temperature <T>` to change it; `0` makes such requests greedy). `top_p` defaults to 1.0 and `top_k` to 40 for every request and has no server-wide setting, so send `"top_p": 0.95` in the request, as in the example above.
+
+## 6. Limits
+
+- Apple Silicon Metal only.
+- One slot.
+- Context at most 262,144 tokens (the model's trained length).
+- `per_loop` cache mode only.
+- Images are not supported: the server loads no vision encoder for Dory, so a request with an image gets HTTP 422.
+
+## 7. Measured speed
+
+Prefill and decode speed of `lunatic-local` and NVIDIA's llama.cpp build on the same prompt, by loop count. Each cell is the median of three runs, with the minimum to maximum in brackets. Both engines generated 128 tokens in every run.
+
+| Loops | Engine | Prefill (tokens/s) | Decode (tokens/s) | Tokens generated |
+| ---: | :--- | :--- | :--- | ---: |
+| 1 | lunatic-local | 671 (670-674) | 48.2 (47.6-48.8) | 128 (128-128) |
+| 1 | llama.cpp | 1314 (1248-1326) | 53.8 (53.0-53.9) | 128 (128-128) |
+| 2 | lunatic-local | 455 (444-457) | 30.6 (27.5-33.8) | 128 (128-128) |
+| 2 | llama.cpp | 746 (718-860) | 30.3 (27.7-30.6) | 128 (128-128) |
+| 3 | lunatic-local | 345 (345-346) | 25.4 (18.9-26.1) | 128 (128-128) |
+| 3 | llama.cpp | 503 (475-589) | 21.4 (21.0-25.2) | 128 (128-128) |
+| 4 | lunatic-local | 279 (278-279) | 21.3 (21.0-21.4) | 128 (128-128) |
+| 4 | llama.cpp | 542 (484-558) | 23.4 (19.9-23.8) | 128 (128-128) |
+
+These are measured figures, not estimates.
+
+- Machine: Apple M4 Max, 64 GB, macOS 26.7, measured on 2026-12-25.
+- `lunatic-local` 0.7.0 at commit 350ac58, release build with `--features metal`, started with `serve --ctx 4096` and `LUNATIC_DORY_LOOPS=K`.
+- llama.cpp: NVIDIA's fork at commit c7a2009, started with the settings in `tools/dory2_reference/README.md` plus `--cache-type-k f16 --cache-type-v f16 --flash-attn on`, `--ctx-size 4096`, `-b 512 -ub 512`, `--override-kv` for the loop count and `per_loop` cache mode, and `"cache_prompt": false` in each request.
+- Prompt: the 900 token ids of the `chat_long_loops1` case in `crates/model/tests/fixtures/dory2_llama_parity.json`, sent as a token-id array to `/v1/completions` on both engines. Generation: up to 128 new tokens, temperature 0, streamed.
+- Runs: for each loop count the engines alternated run by run (lunatic-local, llama.cpp, three times), with one server process alive at a time and a fresh process for every run. Each process received one 4-token warm-up request with a different prompt before the measured request, so the measured prompt started with no cached prefix.
+- Prefill tokens/s is 900 divided by the time from sending the request to the first streamed token. That time includes request handling and the first decode step. Decode tokens/s is the generated tokens minus one, divided by the time from the first to the last streamed token. Both are measured by the client the same way for both engines.
+- llama.cpp's own reported prompt and generation speeds agree with the client-side figures to within 1.2% for prefill and 0.02% for decode.
+- Load averages (1 minute) read immediately before each run: 3.5 to 5.9. Other work on the machine was not controlled beyond that, and the spread within some cells (for example decode at 2 and 3 loops) reflects it.
+- Reproduce with `tools/dory2_reference/bench.py`.
+
+**Apple M4, 16 GB, macOS 26.6** (same prompt, method and `bench.py` settings, `lunatic-local` only, three runs per cell; spread under 1.5% in every cell; measured with zero-staging `device bfloat × device half` Metal 4 `MPP` prefill, register-resident DeltaProduct recurrence, recorded decode graph, exact `ReLU²` column-sparse `ffn_down`, `BurstEdit` `M <= 8` verification and `--quant`):
+
+| Loops | Precision (`--ctx 4096` memory) | Prefill (tokens/s) | Decode (tokens/s) | Time to first token |
+| ---: | :--- | :--- | :--- | ---: |
+| 1 | `bf16` (`8.31 GiB`) | 525 (525-525) | 19.5 (19.5-19.5) | 1.71 s |
+| 2 | `bf16` (`8.31 GiB`) | 360 (360-360) | 13.7 (13.7-13.7) | 2.50 s |
+| 3 | `bf16` (`8.31 GiB`) | 274 (274-274) | 10.6 (10.6-10.6) | 3.29 s |
+| 4 | `bf16` (`8.31 GiB`) | 221 (220-221) | 8.6 (8.6-8.6) | 4.08 s |
+| 1 | `--quant q8_0` (`4.47 GiB`) | 447 (447-447) | 32.6 (32.6-32.7) | 2.01 s |
+| 2 | `--quant q8_0` (`4.47 GiB`) | 306 (306-306) | 22.8 (22.7-22.9) | 2.94 s |
+| 3 | `--quant q8_0` (`4.47 GiB`) | 233 (233-233) | 17.6 (17.6-17.7) | 3.87 s |
+| 4 | `--quant q8_0` (`4.47 GiB`) | 188 (187-188) | 14.3 (14.3-14.3) | 4.80 s |
+| 1 | `--quant q4_1` (`3.19 GiB`) | 455 (455-455) | 42.5 (42.3-42.6) | 1.98 s |
+| 2 | `--quant q4_1` (`3.19 GiB`) | 312 (311-312) | 29.1 (28.9-30.8) | 2.89 s |
+| 3 | `--quant q4_1` (`3.19 GiB`) | 237 (237-237) | 23.5 (23.4-23.8) | 3.80 s |
+| 4 | `--quant q4_1` (`3.19 GiB`) | 191 (191-191) | 19.2 (19.1-19.7) | 4.70 s |
+
+(The M4 Max table above was measured at commit `350ac58` before those kernel changes.) With OpenAI `"prediction"` (`BurstEdit`) on a 220-token Python refactor at 2 loops, lossless `bf16` reaches **`50.5 tok/s`** warm (`41.9 tok/s` cold including prefill) on the same 16 GB M4.
+
+### Benchmarking on Apple M5 / M5 Pro / M5 Max (`Apple10+` Neural Accelerators)
+
+On M5 (`has_nax == true`), two additional hardware paths activate automatically:
+1. **`bf16` direct NAX DMA (`OP 13`):** `mpp::tensor_ops::matmul2d` streams `device bfloat` weights × `device half` activations directly into the per-core Neural Accelerators with zero shared-memory staging or K-loop barriers (compare default vs `LUNATIC_ENABLE_NAX=0`).
+2. **`--quant q8_0` `W8A8` INT8 NAX prefill (`OP 16 + OP 17`, startup banner `q8_0+w8a8`):** quantizes prefill activations per 32-element block and runs `int8_t × int8_t -> int32_t` `matmul2d` (~2× FP16/BF16 throughput on M5 NAX; compare default vs `LUNATIC_DORY_W8A8=0`).

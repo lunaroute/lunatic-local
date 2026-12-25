@@ -1,0 +1,281 @@
+{"text": "0"}
+{"text": "7"}
+{"text": "42"}
+{"text": "123"}
+{"text": "1234"}
+{"text": "12345"}
+{"text": "1234567890"}
+{"text": "3.14159265358979323846"}
+{"text": "1,000,000.50"}
+{"text": "2026-12-24T22:51:00Z"}
+{"text": "0x1F4A9 0b1010 1e-9 6.022e23"}
+{"text": "+64 21 555 0100"}
+{"text": "99999999999999999999999999999999"}
+{"text": "The year 2024 had 366 days; 2025 has 365."}
+{"text": "١٢٣٤٥ １２３ ²³ ½ Ⅻ"}
+{"text": "v1.2.3-rc.4+build.567"}
+{"text": "192.168.0.1:8384"}
+{"text": "x1y22z333w4444"}
+{"text": "Hello, World!"}
+{"text": "hello world"}
+{"text": "HELLO WORLD"}
+{"text": "hElLo WoRlD"}
+{"text": "camelCaseIdentifier snake_case_identifier SCREAMING_SNAKE_CASE kebab-case-name PascalCase"}
+{"text": "McDonald's iPhone eBay NVIDIA's GGUFs"}
+{"text": "The quick brown fox jumps over the lazy dog."}
+{"text": "I'm sure you're right; don't worry, we'll see, they've gone, it's fine, I'd say."}
+{"text": "DON'T WE'LL IT'S I'M THEY'RE"}
+{"text": "XMLHttpRequest parseHTMLString getURLFor IOError"}
+{"text": "ABCdef GHIjkl mnoPQR stuVWXyz"}
+{"text": "Mr. Smith went to Washington, D.C. on Jan. 5th."}
+{"text": "The Tekken tokenizer, used by Mistral's Pixtral and NVIDIA's Dory 2.0 models, is a byte-level BPE with 131,072 entries; 1,000 of them are reserved control tokens. Whether two implementations agree on every input is an empirical question, not something to assume."}
+{"text": "你好，世界！"}
+{"text": "こんにちは世界"}
+{"text": "안녕하세요 세계"}
+{"text": "日本語のテキストとEnglishの混在"}
+{"text": "中文和English混合123测试"}
+{"text": "繁體中文測試：「引號」與、頓號。"}
+{"text": "ｶﾀｶﾅ ﾊﾝｶｸ ＦＵＬＬｗｉｄｔｈ"}
+{"text": "東京都千代田区１−１−１"}
+{"text": "😀"}
+{"text": "👍🏽"}
+{"text": "👨‍👩‍👧‍👦"}
+{"text": "🇳🇿 🇯🇵"}
+{"text": "I ❤️ Rust 🦀"}
+{"text": "🔥🔥🔥"}
+{"text": "✅ done ❌ failed ⚠️ warning"}
+{"text": "text😀with🎉emoji👍inside"}
+{"text": "café"}
+{"text": "naïve façade déjà vu"}
+{"text": "Zürich, Köln, Århus, Ærø"}
+{"text": "Škoda Łódź Đorđe Ångström"}
+{"text": "São Paulo, Curaçao, Côte d'Ivoire"}
+{"text": "crème brûlée"}
+{"text": "École ÉCOLE éCOLE ÀÉÎÕÜ àéîõü"}
+{"text": "straße STRASSE ẞ ß"}
+{"text": "café niño Ångström"}
+{"text": "Ελληνικά ΕΛΛΗΝΙΚΑ ελληνικά"}
+{"text": "Русский РУССКИЙ текст"}
+{"text": "ǅ ǈ ǋ ǲ ᾈ ǅungla"}
+{"text": "नमस्ते दुनिया"}
+{"text": "สวัสดีชาวโลก"}
+{"text": "مَرْحَبًا بالعالم"}
+{"text": "שָׁלוֹם עולם"}
+{"text": "Tiếng Việt có dấu"}
+{"text": "ﬁ ﬂ ﬀ ℃ ™ № ª º"}
+{"text": "Māori: Tēnā koe, Aotearoa, whānau"}
+{"text": "fn main() {\n    println!(\"Hello, {}!\", name);\n}"}
+{"text": "impl<T: Clone> Foo<T> for Bar<'a> where T: Send + Sync {}"}
+{"text": "let x: Vec<u8> = vec![0u8; 16];"}
+{"text": "pub fn encode(&self, text: &str) -> Vec<u32> { self.inner.encode(text).unwrap_or_default() }"}
+{"text": "#[derive(Debug, Clone, PartialEq)]\npub struct Token { id: u32, text: String }"}
+{"text": "match x { Some(v) if v > 0 => v, _ => 0 }"}
+{"text": "def f(x):\n    return x**2 + 1  # comment"}
+{"text": "for i in range(10):\n\tprint(i)"}
+{"text": "import numpy as np\narr = np.zeros((3, 4), dtype=np.float32)"}
+{"text": "class Foo(Bar):\n    def __init__(self, *args, **kwargs):\n        super().__init__(*args, **kwargs)"}
+{"text": "{\"name\": \"value\", \"list\": [1, 2, 3], \"nested\": {\"a\": null, \"b\": true}}"}
+{"text": "{\"text\":\"line1\\nline2\\t\\\"quoted\\\"\"}"}
+{"text": "[{\"id\":1},{\"id\":2}]"}
+{"text": "#include <stdio.h>\nint main(void) { return 0; }"}
+{"text": "SELECT * FROM users WHERE id = 42 AND name LIKE '%foo%';"}
+{"text": "<div class=\"foo\" id='bar'>baz</div><!-- comment -->"}
+{"text": "ls -la | grep foo && echo \"done\" > /dev/null 2>&1"}
+{"text": "a = b ? c : d; x += 1; y <<= 2; z != w; p->q; r::s; t..=u"}
+{"text": "if (a == b || c != d && !e) { return a >= b ? a : b; }"}
+{"text": "C:\\Users\\name\\file.txt"}
+{"text": "regex: ^\\s*(\\w+)\\s*=\\s*\"([^\"]*)\"$"}
+{"text": "x.//y ../.. // a/b/c !!/x"}
+{"text": " a"}
+{"text": "  a"}
+{"text": "    a"}
+{"text": "a "}
+{"text": "a  "}
+{"text": " hello  world   foo    bar "}
+{"text": "a\tb"}
+{"text": "a\t\tb"}
+{"text": "\t"}
+{"text": "\t\t\t\t"}
+{"text": "a\nb"}
+{"text": "a\n\nb"}
+{"text": "a\n\n\nb"}
+{"text": "\n"}
+{"text": "\n\n"}
+{"text": "\n\n\n\n"}
+{"text": "a\r\nb\r\n"}
+{"text": "a \n b"}
+{"text": "line1\n  indented\n\ttabbed\n"}
+{"text": " \n"}
+{"text": "\n "}
+{"text": "\t\n \t"}
+{"text": "end of line.\nNext line.\n\nNew paragraph.\n"}
+{"text": "a b　c d​e﻿f"}
+{"text": "x \t y\t z"}
+{"text": "aaaa"}
+{"text": "aaaaaaaaaaaaaaaa"}
+{"text": "===="}
+{"text": "========"}
+{"text": "------"}
+{"text": "----------------"}
+{"text": "......"}
+{"text": "!!!!!!"}
+{"text": "????"}
+{"text": "######"}
+{"text": "******"}
+{"text": "______"}
+{"text": "~~~~~~"}
+{"text": "////"}
+{"text": "\\\\\\\\"}
+{"text": "0000000000"}
+{"text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+{"text": "ababababab"}
+{"text": "hahahahaha"}
+{"text": "=== Title ===\n--- sep ---\n*** bold ***"}
+{"text": "((((()))))"}
+{"text": "<<<<>>>>"}
+{"text": "AAAAAAAAAAAA"}
+{"text": "\"\"\"\"\"\""}
+{"text": "''''''"}
+{"text": "```rust\ncode\n```"}
+{"text": "https://example.com/path/to/page?query=1&other=two#frag"}
+{"text": "http://localhost:8080/v1/chat/completions"}
+{"text": "www.github.com/rust-lang/rust/issues/12345"}
+{"text": "user.name+tag@example.co.nz"}
+{"text": "ftp://ftp.example.org/pub/file.tar.gz"}
+{"text": "file:///Users/someone/My%20Documents/a.txt"}
+{"text": "https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16/resolve/main/tokenizer.json"}
+{"text": "See https://en.wikipedia.org/wiki/Byte_pair_encoding (BPE)."}
+{"text": "<|im_start|>"}
+{"text": "<|im_end|>"}
+{"text": "<think>"}
+{"text": "</think>"}
+{"text": "<tool_call>"}
+{"text": "</tool_call>"}
+{"text": "<tool_response>"}
+{"text": "</tool_response>"}
+{"text": "a<|im_start|>b"}
+{"text": "a<|im_end|>b"}
+{"text": "a<think>b"}
+{"text": "a</think>b"}
+{"text": "a<tool_call>b"}
+{"text": "a</tool_call>b"}
+{"text": "a<tool_response>b"}
+{"text": "a</tool_response>b"}
+{"text": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"}
+{"text": "<think>\nLet me reason.\n</think>\n\nThe answer is 42."}
+{"text": " <think> "}
+{"text": "<think><think></think></think>"}
+{"text": "<thin"}
+{"text": "<|im_start"}
+{"text": "think>"}
+{"text": "<THINK>"}
+{"text": "< think >"}
+{"text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Wellington\"}}\n</tool_call>"}
+{"text": "<tool_response>\n{\"temp_c\": 17}\n</tool_response>"}
+{"text": "text <think>inner</think> text"}
+{"text": "<|im_end|><|im_start|>"}
+{"text": "<s>[INST] Hi [/INST] Hello</s>"}
+{"text": "<unk><pad><s></s>"}
+{"text": "<|im_start|>assistant\n<think>\n"}
+{"text": "  <|im_end|>  \n"}
+{"text": "Use <think> tags, e.g. `<think>...</think>`, then call <tool_call>."}
+{"text": "a b"}
+{"text": "a  b"}
+{"text": "a   b"}
+{"text": "a    b"}
+{"text": "a     b"}
+{"text": "a      b"}
+{"text": "a       b"}
+{"text": "a        b"}
+{"text": "a         b"}
+{"text": "a          b"}
+{"text": "a           b"}
+{"text": "a            b"}
+{"text": "a             b"}
+{"text": "a              b"}
+{"text": "a               b"}
+{"text": "a                b"}
+{"text": " "}
+{"text": "  "}
+{"text": "   "}
+{"text": "    "}
+{"text": "     "}
+{"text": "      "}
+{"text": "       "}
+{"text": "        "}
+{"text": "            "}
+{"text": "                "}
+{"text": " the the"}
+{"text": "ionion"}
+{"text": " in in"}
+{"text": "entent"}
+{"text": " of of"}
+{"text": " de de"}
+{"text": " to to"}
+{"text": " and and"}
+{"text": " th th"}
+{"text": ".\n\n.\n\n"}
+{"text": " re re"}
+{"text": "。\n\n。\n\n"}
+{"text": "ationation"}
+{"text": "estest"}
+{"text": " ال ال"}
+{"text": " con con"}
+{"text": " st st"}
+{"text": " for for"}
+{"text": " is is"}
+{"text": "terter"}
+{"text": "erere"}
+{"text": "atata"}
+{"text": "````"}
+{"text": "`````"}
+{"text": "esese"}
+{"text": "adada"}
+{"text": "textext"}
+{"text": "avava"}
+{"text": "aaaaa"}
+{"text": "aaaaaaa"}
+{"text": "====="}
+{"text": "======="}
+{"text": "-----"}
+{"text": "ababa"}
+{"text": "abababa"}
+{"text": "hahahah"}
+{"text": ". . . . ."}
+{"text": "\n\n\n"}
+{"text": " \n \n "}
+{"text": "0 0 0 00 000"}
+{"text": "<|im_start|>assistant\n<think></think>"}
+{"text": "<think>\n"}
+{"text": "\n</think>\n\n"}
+{"text": "x <tool_call> y </tool_call> z"}
+{"text": "<<think>>"}
+{"text": "<think"}
+{"text": "</think"}
+{"text": "<|im_end|>>"}
+{"text": "<|im_start|"}
+{"text": "[INST] [/INST] [TOOL_CALLS] [AVAILABLE_TOOLS] [TOOL_RESULTS]"}
+{"text": "<SPECIAL_18> <SPECIAL_999> <SPECIAL_1000>"}
+{"text": "a\u001cb\u001d\u001e\u001fc"}
+{"text": "ab c"}
+{"text": "x\u000by\fz"}
+{"text": "   a   b"}
+{"text": "tab\t \tmix \t"}
+{"text": "\r"}
+{"text": "\r\r\n\n"}
+{"text": "a\rb"}
+{"text": " \r\n "}
+{"text": "　　全角スペース"}
+{"text": "﻿BOM at start"}
+{"text": "ÉCOLE ÀÉÎ ÑANDÚ ñandú Ñandú"}
+{"text": "ΑΒΓ αβγ ΑβΓ αΒγ"}
+{"text": "ДОМ дом Дом дОМ"}
+{"text": "İstanbul ıi IĲ ĳ"}
+{"text": "́abc á́ é̂"}
+{"text": "abc123def 1a2b3c"}
+{"text": "٣٤ ２０２６年 x²+y² H₂O ①②③"}
+{"text": "pneumonoultramicroscopicsilicovolcanoconiosis Donaudampfschifffahrtsgesellschaftskapitän"}
+{"text": "foo.\n\nbar end./\n a.//b !!\r\n path/to/ ://\n"}
+{"text": "ＡＢＣ ａｂｃ ＡｂＣ"}
+{"text": "ẞ ǅ ǆ Ǆ ᾳ ᾼ"}
+{"text": "A tokenizer parity check compares two implementations on the same input and reports every place where their output differs. The inputs here were chosen to cover ordinary prose, numbers such as 1,234,567.89 and 2026-12-24, identifiers like snake_case_name and CamelCaseName, punctuation runs (---, ===, ...), and whitespace of several kinds. A check of this sort proves agreement only on what it was given; it says nothing about inputs outside the set, which is why the set also contains cases built from the vocabulary itself: tokens that can be assembled from their parts in more than one way, and strings in which the same token could be formed at two overlapping positions. When two tokenizers agree on all of those as well, the remaining risk sits in character classes: which code points count as letters, digits, marks or spaces. That part depends on the Unicode tables each implementation ships, and the tables are not guaranteed to be the same version. The practical consequence is small for text a model has seen often, and larger for rare scripts, where a different split changes nothing only because no merged token exists to tell the difference. This paragraph is deliberately longer than 1,024 bytes so that it also exercises the path that caches long segments between calls."}

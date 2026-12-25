@@ -6,6 +6,7 @@
 //! - `Qwen35MetalEngine` / `GpuPrefill` (Dense macOS Metal 4)
 //! - `FlintGpu` (SWA-wrap + global NoPE + MoE)
 //! - `InklingGpu` (SWA-wrap + full-attn + short-conv + `prime_prefix` / `eval_logits` cache reuse)
+//! - `Dory2Gpu` (sequential batch path over DeltaProduct anchors, macOS Metal)
 
 use anyhow::Result;
 use gguf::Gguf;
@@ -1065,5 +1066,138 @@ fn synth_batch_speedup_bench() -> Result<()> {
         println!("[Synth FlintGpu] warm ctx={prefix_len} Q={q_count} suf={suf_len}: seq={sm:.2}ms bat={bm:.2}ms ({:.2}x)", sm / bm);
     }
 
+    Ok(())
+}
+
+/// `Dory2Gpu` on the toy Dory 2.0 checkpoint: the engine's batch path is
+/// sequential (prime the prefix, then restore its anchor and prefill each
+/// suffix), so it is held to the same partition as a primed `eval_logits`.
+/// A cold `eval_logits(prefix ++ s)` prefills in one batch instead, which on
+/// the toy moves logits by up to about 5e-3 through f16 rounding alone; that
+/// comparison is bounded at 1e-2 with argmax required to agree, and the cold
+/// run with the batch's own partition at 1e-5.
+#[cfg(target_os = "macos")]
+#[test]
+fn dory2_eval_logits_batch_parity_order_and_interleave() -> Result<()> {
+    use model::dory2::{write_toy_dory2_gguf, Dory2KvMode, Dory2ToyOpts};
+    use model::dory2_gpu::{Dory2Gpu, Dory2Opts};
+    let Some(gpu) = hardware_gpu() else { return Ok(()); };
+    if !gpu.coopmat.supported {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let gp = tmp.path().join("dory2-batch.gguf");
+    write_toy_dory2_gguf(&gp, &Dory2ToyOpts { seed: 7, logit_bias: None })?;
+    let g = Gguf::open(&gp)?;
+    sidecar::build(&g, &gp.with_extension("qsc"), 16384)?;
+    let sc = Sidecar::open(&gp.with_extension("qsc"))?;
+    let ctx = 96usize;
+    // Chunk 8: the prefix and the longer suffixes take several batches.
+    let opts = Dory2Opts { ctx, loops: 2, max_loops: 4, kv_mode: Dory2KvMode::PerLoop, chunk: 8 };
+    let new = || Dory2Gpu::new(&gpu, &g, &sc, opts);
+
+    // Ids 0-17 are control and marker tokens.
+    let tok = |i: usize, salt: usize| (18 + (i * 7 + salt * 13) % 260) as u32;
+    // 22 is not a multiple of the chunk, so a cold one-split prefill of
+    // `prefix ++ s` cuts at 8, 16, 24 where the batch path cuts at 8, 16, 22.
+    let prefix: Vec<u32> = (0..22).map(|i| tok(i, 1)).collect();
+    let s0: Vec<u32> = (0..9).map(|i| tok(i, 2)).collect();
+    let s1: Vec<u32> = (0..12).map(|i| tok(i, 3)).collect();
+    let s2: Vec<u32> = (0..3).map(|i| tok(i, 4)).collect();
+    let s3: Vec<u32> = vec![tok(0, 5)];
+    let s4: Vec<u32> = (0..8).map(|i| tok(i, 6)).collect();
+    let suffixes: [&[u32]; 5] = [&s0, &s1, &s2, &s3, &s4];
+    let rev_suffixes: [&[u32]; 5] = [&s4, &s3, &s2, &s1, &s0];
+    let full = |s: &[u32]| [prefix.as_slice(), s].concat();
+    let p = prefix.len();
+    let q = suffixes.len();
+
+    let mut eng = new()?;
+    // Cold sequential references, one batch split as the cold path takes it
+    // and one with the batch's own split at the prefix.
+    let mut cold = Vec::new();
+    let mut cold_split = Vec::new();
+    for &s in &suffixes {
+        cold.push(new()?.eval_logits(&gpu, &full(s))?.0);
+        cold_split.push(new()?.prefill_partitioned(&gpu, &full(s), &[p])?);
+    }
+
+    // Primed sequential reference: eval_logits restores the prefix anchor.
+    assert_eq!(eng.prime_prefix(&gpu, &prefix, true)?, p);
+    let mut seq = Vec::new();
+    for &s in &suffixes {
+        let (l, hit) = eng.eval_logits(&gpu, &full(s))?;
+        assert_eq!(hit, p, "Dory2 primed eval_logits did not reuse the prefix");
+        seq.push(l);
+    }
+
+    // 1. Sequential parity; 2. order invariance.
+    let (bat_fwd, hit_fwd) = eng.eval_logits_batch(&gpu, &prefix, &suffixes)?;
+    assert_eq!(hit_fwd, q * p);
+    let (bat_rev, hit_rev) = eng.eval_logits_batch(&gpu, &prefix, &rev_suffixes)?;
+    assert_eq!(hit_rev, q * p);
+    for (i, suf) in suffixes.iter().enumerate() {
+        let d_seq = max_abs_diff(&seq[i], &bat_fwd[i]);
+        let d_split = max_abs_diff(&cold_split[i], &bat_fwd[i]);
+        let d_cold = max_abs_diff(&cold[i], &bat_fwd[i]);
+        let d_ord = max_abs_diff(&bat_fwd[i], &bat_rev[q - 1 - i]);
+        println!("Dory2 suf[{i}] len {}: vs primed seq {d_seq:.3e}, vs cold same split {d_split:.3e}, vs cold one split {d_cold:.3e}, order {d_ord:.3e}", suf.len());
+        assert!(d_seq < 1e-3, "Dory2 suf[{i}] (len={}) seq diff={d_seq}", suf.len());
+        assert!(d_split < 1e-5, "Dory2 suf[{i}] (len={}) cold same-split diff={d_split}", suf.len());
+        assert!(d_cold < 1e-2, "Dory2 suf[{i}] (len={}) cold diff={d_cold}", suf.len());
+        assert_eq!(argmax(&cold[i]), argmax(&bat_fwd[i]), "Dory2 suf[{i}] argmax differs from cold");
+        assert_eq!(d_ord, 0.0, "Dory2 suf[{i}] order diff={d_ord}");
+    }
+
+    // 3. Prefix immutability: a repeated suffix gives the same logits
+    // wherever it sits, and the prefix anchor is still whole afterwards.
+    let (rep, _) = eng.eval_logits_batch(&gpu, &prefix, &[&s1, &s0, &s4, &s1])?;
+    assert_eq!(max_abs_diff(&rep[0], &rep[3]), 0.0, "Dory2 repeated suffix differs");
+    assert!(max_abs_diff(&rep[0], &bat_fwd[1]) < 1e-5, "Dory2 suffix differs across calls");
+    let (post, post_hit) = eng.eval_logits(&gpu, &full(&s0))?;
+    assert_eq!(post_hit, p);
+    assert!(max_abs_diff(&post, &bat_fwd[0]) < 1e-5, "Dory2 eval_logits after batches differs");
+
+    // 4. Edge cases.
+    assert_eq!(eng.eval_logits_batch(&gpu, &prefix, &[])?, (Vec::new(), 0));
+    let (one, one_hit) = eng.eval_logits_batch(&gpu, &prefix, &[&s3])?;
+    assert_eq!(one_hit, p);
+    assert!(max_abs_diff(&one[0], &seq[3]) < 1e-5, "Dory2 Q=1 differs");
+    let err = eng.eval_logits_batch(&gpu, &prefix, &[&s0, &[]]).unwrap_err();
+    assert!(err.to_string().contains("empty suffix in eval_logits_batch"), "{err}");
+    assert!(eng.eval_logits_batch(&gpu, &vec![19u32; ctx - 4], &[&[20, 21, 22, 23, 24]]).is_err());
+    assert_eq!(eng.reusable_prefix_len(&full(&s2)), p, "a rejected batch changed the lane");
+    let (ep, ep_hit) = eng.eval_logits_batch(&gpu, &[], &[&s2, &s1])?;
+    assert_eq!(ep_hit, 0);
+    assert!(max_abs_diff(&ep[0], &new()?.eval_logits(&gpu, &s2)?.0) < 1e-5, "Dory2 empty-prefix batch differs");
+    assert!(max_abs_diff(&ep[1], &new()?.eval_logits(&gpu, &s1)?.0) < 1e-5, "Dory2 empty-prefix batch differs");
+
+    // 5. Chat interleave: generation sharing the prefix restores its anchor
+    // and matches a cold run with the same split; one that breaks the prefix
+    // runs cold and matches a fresh engine.
+    let _ = eng.eval_logits_batch(&gpu, &prefix, &suffixes)?;
+    let chat = full(&[tok(0, 7), tok(1, 7), tok(2, 7), tok(3, 7), tok(4, 7)]);
+    let mut got = Vec::new();
+    let (_, chat_hit) = eng.generate_stream(&gpu, &chat, 6, None, &mut |t| { got.push(t); true })?;
+    assert_eq!(chat_hit, p);
+    let mut r = new()?;
+    let mut logits = r.prefill_partitioned(&gpu, &chat, &[p])?;
+    let mut want = Vec::new();
+    loop {
+        let t = argmax(&logits) as u32;
+        want.push(t);
+        if t == 2 || t == 11 || want.len() == 6 {
+            break;
+        }
+        logits = r.step(&gpu, t)?;
+    }
+    assert_eq!(got, want, "Dory2 post-batch chat drifted");
+    let broken = [&prefix[..10], &s1[..]].concat();
+    let mut got = Vec::new();
+    let (_, broken_hit) = eng.generate_stream(&gpu, &broken, 6, None, &mut |t| { got.push(t); true })?;
+    assert_eq!(broken_hit, 0);
+    let mut want = Vec::new();
+    new()?.generate_stream(&gpu, &broken, 6, None, &mut |t| { want.push(t); true })?;
+    assert_eq!(got, want, "Dory2 chat breaking the prefix differs from cold");
     Ok(())
 }

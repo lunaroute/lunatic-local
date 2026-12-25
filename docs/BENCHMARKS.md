@@ -1852,6 +1852,28 @@ links, Metal head discovery, memory budgets, accuracy and observed greedy output
 
 Proxy round trip Qwen4 → Qwen3.8-27B → Qwen4: evicting Qwen4 (including the dump) took 0.38 s, the switch back loaded weights in 5.9 s plus a 115 ms restore, and the next turn reused the full prefix where a cold switch-back re-prefilled 7.7K tokens in 14.4 s. Restoring is as fast as the in-process warm turn (1.39 s vs 1.35 s at 8K, 1.33 s vs 1.32 s at 32K). Restoring from a snapshot twice into fresh state, or running the same cold prefill twice, differs by up to 0.25 max logit on this Vulkan backend (the kernels are not run-to-run deterministic), so the parity oracle is the byte-exact bank / pool / anchor comparison in `kv_snapshot_round_trip_is_byte_exact` (`LUNATIC_TEST_MODEL=<qwen4 gguf> cargo test --release --locked -p model --lib kv_snapshot -- --ignored --nocapture --test-threads=1`), not greedy text.
 
+### NVIDIA Nemotron-Labs Dory 2.0 4B (`dory2`, Looped Hybrid on Apple Silicon Metal)
+
+Measured on `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf` (`8.24 GiB`, 29 physical layers: 14 prelude + 14 recurrent layers looped `K = 1..4` times per token + 1 coda; 10 Gated DeltaProduct + 4 NoPE GQA + 15 `ReLU²` MLP) via `tools/dory2_reference/bench.py` (`--ctx 4096`, `temperature: 0`, ~900-token deterministic prompt, 128 generated tokens, fresh prefix per run, median of 3 runs per cell; spread `< 1.5%`).
+
+#### Apple M4 (10-core GPU, 16 GB UMA, macOS 26.6)
+
+| Loops (`K`) | Physical layer visits / tok | `bf16` (`8.31 GiB`, lossless) Prefill / Decode | `--quant q8_0` (`4.47 GiB`) Prefill / Decode | `--quant q4_1` (`3.19 GiB`) Prefill / Decode |
+|---:|---:|---:|---:|---:|
+| `1` | `29` | **`525` / `19.5 tok/s`** (`1.71 s` TTFT) | `447` / **`32.6 tok/s`** | `455` / **`42.5 tok/s`** |
+| `2` *(default)* | `43` | **`360` / `13.7 tok/s`** (`2.50 s` TTFT) | `306` / **`22.8 tok/s`** | `312` / **`29.1 tok/s`** |
+| `3` | `57` | **`274` / `10.6 tok/s`** (`3.29 s` TTFT) | `233` / **`17.6 tok/s`** | `237` / **`23.5 tok/s`** |
+| `4` | `71` | **`221` / `8.6 tok/s`** (`4.08 s` TTFT) | `188` / **`14.3 tok/s`** | `191` / **`19.2 tok/s`** |
+
+- **Code editing (`BurstEdit`):** With OpenAI `"prediction"` on a 220-token Python refactor at `K = 2` loops, lossless `bf16` reaches **`50.5 tok/s`** warm (`41.9 tok/s` cold including prefill) via `ShadowBurstDrafter` + `BN = 8` (`M <= 8`) `matmul2d` verification (`LUNATIC_NO_BURST=1` opts out).
+- **Exact parity:** Lossless `bf16` matches the `llama.cpp` `dory2` reference implementation **`576/576` greedy tokens across all 12 parity cases** (`K = 1, 2, 4` × 3 prompts + multi-turn prefix reuse + runtime `num_loops` switch; `dory2_metal_matches_llama`).
+- **Kernel notes (`crates/model/src/dory2.metal`):**
+  - **Zero-staging `device bfloat × device half -> float` Metal 4 `MPP` prefill (`OP 13`):** Streams `BF16` weights and `F16` activations directly into `mpp::tensor_ops::matmul2d` (`MPPTensorOpsMatMul2d.h`) without threadgroup staging, `BF16 -> F16` ALU unpacking or K-loop barriers (`LUNATIC_ENABLE_NAX=0` selects the Metal 3 `simdgroup_float8x8` fallback). Fuses the 6 DeltaProduct projections (`[3072 -> 14752]`) and 3 GQA QKV projections (`[3072 -> 5120]`) plus `ReLU²`, adapter scale/add, and gated residual epilogues.
+  - **Register-resident rank-3 Householder DeltaProduct recurrence (`OP 3`):** Keeps each `[64, 96]` head state in 2-lane-per-column `8 × float4` registers across the entire prefill chunk (`17.3×` faster than per-step device round-trips).
+  - **Exact `ReLU²` column-sparse `ffn_down` (`OP 14 + OP 15`):** Exploits Dory 2.0's measured ~`90.1%` exact-zero post-`ReLU²` MLP activations during `M = 1` decode by transposing `ffn_down` once at load (`[12288, 3072]`, shared with `OP 13` `transpose_left = true` prefill at zero extra memory) and reading only non-zero columns.
+  - **Apple M5 Neural Accelerator (`Apple10+`) `W8A8` prefill (`OP 16 + OP 17`):** Under `--quant q8_0`, `gpu.has_nax()` automatically enables block-32 `int8_t × int8_t -> int32_t` `matmul2d` prefill (`q8_0+w8a8`; override with `LUNATIC_DORY_W8A8=0|1`).
+  - See the [Dory 2.0 4B Apple Silicon recipe](../recipes/dory2-4b/dory2-4b-apple-silicon.md) (which also records the earlier M4 Max 64 GB head-to-head against NVIDIA's `llama.cpp` fork).
+
 ## Development & Testing
 
 ```bash

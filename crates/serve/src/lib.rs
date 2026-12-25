@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use tokenizer::Tokenizer;
 
 pub mod decisions;
+pub mod dory2_chat;
 pub mod http;
 pub mod inkling_chat;
 mod logprobs;
@@ -471,6 +472,21 @@ pub enum ModelDialect {
     Inkling,
     Mistral,
     NemotronDecision,
+    /// NVIDIA Dory 2.0 (`general.architecture == "dory2"`): ChatML with XML tool calls.
+    Dory2,
+}
+
+/// Dialect implied by the tokenizer family once no engine graph has claimed one. The
+/// architecture test comes first: Dory 2.0 ships a Tekken (`pixtral`) tokenizer, which on its own
+/// means Mistral.
+pub(crate) fn tokenizer_family_dialect(tok: &Tokenizer) -> Option<ModelDialect> {
+    if tok.is_dory2() {
+        Some(ModelDialect::Dory2)
+    } else if tok.is_tekken() {
+        Some(ModelDialect::Mistral)
+    } else {
+        None
+    }
 }
 
 pub type VisionImage = model::vision::EncodedImage;
@@ -624,7 +640,7 @@ fn split_prompt_with_images_tokens(
                 text_strs[i].push_str("<|image_start|>");
                 text_strs[i + 1].insert_str(0, "<|image_end|>");
             }
-            ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::NemotronDecision => {}
+            ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::NemotronDecision | ModelDialect::Dory2 => {}
             ModelDialect::Mistral => {
                 text_strs[i].push_str("[IMG]");
             }
@@ -668,6 +684,8 @@ pub enum ModelGraph {
     Glimmer(Box<model::glimmer::Glimmer>),
     #[cfg(target_os = "macos")]
     NemoChonk(Box<model::nemochonk::NemoChonkMetal>),
+    #[cfg(target_os = "macos")]
+    Dory2(Box<model::dory2_gpu::Dory2Gpu>),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
     NemotronDecision {
         engine: Box<model::nemotron_decision_gpu::NemotronDecisionGpu>,
@@ -2292,6 +2310,31 @@ impl Engine {
                 {
                     bail!("NemoChonk GGUF is currently supported on Apple Silicon Metal");
                 }
+            } else if arch == "dory2" {
+                #[cfg(target_os = "macos")]
+                {
+                    anyhow::ensure!(tp_size == 1, "Dory 2 does not support tensor parallelism (--tp {tp_size})");
+                    anyhow::ensure!(
+                        draft_path.is_none() && mmproj_path.is_none(),
+                        "Dory 2 is text only without a drafter"
+                    );
+                    let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
+                    let lookup = |k: &str| std::env::var(k).ok();
+                    let opts = model::dory2_gpu::Dory2Opts::from_lookup(ctx as usize, cfg.max_loops, &lookup)?;
+                    let quant = if bf16 {
+                        model::dory2::Dory2Quant::Bf16
+                    } else {
+                        model::dory2::Dory2Quant::from_lookup(&lookup)?
+                    };
+                    let engine = model::dory2_gpu::Dory2Gpu::new_with_quant(&gpu, &g, &sc, opts, quant)?;
+                    // Both of the template's stop ids (`</s>` and `<|im_end|>`), whichever the file
+                    // declares as `eos_token_id`.
+                    (ModelGraph::Dory2(Box::new(engine)), cfg.eos_ids.clone())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    bail!("Dory 2 GGUF is currently supported on Apple Silicon Metal only");
+                }
             } else if arch == "flint" {
                 let cfg = model::flint::FlintConfig::from_gguf(&g)?;
                 let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -2432,7 +2475,7 @@ impl Engine {
             #[cfg(not(target_os = "linux"))]
             let selected: Option<Option<std::path::PathBuf>> = None;
             let resolved_mmproj = if let Some(path) = selected { path }
-            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer") || is_nd || is_nh {
+            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer" | "dory2") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -2450,7 +2493,7 @@ impl Engine {
                     #[cfg(not(target_os = "macos"))]
                     ModelGraph::GlimmerVk(..) | ModelGraph::Hunyuan(_) => 0,
                     #[cfg(target_os = "macos")]
-                    ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) => 0,
+                    ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) | ModelGraph::Dory2(_) => 0,
                 };
                 if cfg!(target_os = "macos") {
                     // Lazy UMA vision residency: validate the projector header, its full tensor
@@ -2608,6 +2651,14 @@ impl Engine {
                     if let ModelGraph::NemoChonk(nc) = graph {
                         return nc.backend_summary();
                     }
+                    if let ModelGraph::Dory2(d) = graph {
+                        let q = d.quant();
+                        let w8 = if d.is_w8a8() { "+w8a8" } else { "" };
+                        if q == model::dory2::Dory2Quant::Bf16 {
+                            return format!("{rt} (dory2/per_loop, {} loops, max {})", d.default_loops(), d.max_loops());
+                        }
+                        return format!("{rt} (dory2/per_loop, {}{w8}, {} loops, max {})", q.name(), d.default_loops(), d.max_loops());
+                    }
                     return rt.into();
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -2662,6 +2713,8 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.has_draft(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.has_draft(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -2818,8 +2871,8 @@ impl Engine {
         }
         if self.is_nemotron_decision() {
             ModelDialect::NemotronDecision
-        } else if self.tok.is_tekken() {
-            ModelDialect::Mistral
+        } else if let Some(d) = tokenizer_family_dialect(&self.tok) {
+            d
         } else if self.is_inkling() {
             ModelDialect::Inkling
         } else if self.is_flint() {
@@ -2887,6 +2940,9 @@ impl Engine {
                         ModelGraph::Glimmer(_) => 1_048_576,
                         #[cfg(target_os = "macos")]
                         ModelGraph::NemoChonk(nc) => nc.trained_ctx_len(),
+                        // Not reached: the engine requires `dory2.context_length`, which `from_gguf` reads above.
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::Dory2(_) => self.max_model_len as usize,
                         ModelGraph::Inkling(_, _) => 262_144,
                         ModelGraph::NemotronDecision { engine, .. } => engine.cfg.ctx_len as usize,
                     }
@@ -3073,6 +3129,8 @@ impl Engine {
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                 #[cfg(not(target_os = "macos"))]
@@ -3143,6 +3201,8 @@ impl Engine {
                     ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
                     #[cfg(target_os = "macos")]
                     ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
+                    #[cfg(target_os = "macos")]
+                    ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
                     #[cfg(not(target_os = "macos"))]
                     ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                     #[cfg(not(target_os = "macos"))]
@@ -3192,6 +3252,8 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.prime_prefix(prefix),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.prime_prefix(gpu, prefix, true),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => hy.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
@@ -3220,6 +3282,8 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.prime_prefix(prefix),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.prime_prefix(gpu, prefix, true),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => hy.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
@@ -3252,6 +3316,8 @@ impl Engine {
                     let logits = nc.eval_logits(ids)?;
                     Ok((logits, nc.last_prefix_hit()))
                 }
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g.as_ref().expect("gguf"), gpu, ids)?, 0)),
@@ -3296,6 +3362,8 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => return gl.eval_logits_batch(gpu, prefix, suffixes),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => {} // sequential fallback below (prefix cache reuses common prefix)
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => return d.eval_logits_batch(gpu, prefix, suffixes),
             }
         }
         #[cfg(feature = "cuda")]
@@ -3351,6 +3419,8 @@ impl Engine {
             Self::render_chat_hunyuan(system, messages)
         } else if self.model_dialect() == ModelDialect::Glimmer {
             Self::render_chat_glimmer_effort(system, messages, reasoning_effort)
+        } else if self.model_dialect() == ModelDialect::Dory2 {
+            dory2_chat::render_simple_string(system, messages, reasoning_effort)
         } else if self.tok.is_tekken() {
             mistral_chat::render_mistral_v15_simple(system, messages, reasoning_effort)
         } else if self.is_inkling() {
@@ -3376,6 +3446,40 @@ impl Engine {
             .map(|(n, _)| n)
     }
 
+    /// `(server default, maximum)` loop count for engines that take a per-request
+    /// `num_loops` (Dory 2); `None` for every other engine.
+    pub fn loop_limits(&self) -> Option<(u8, u8)> {
+        self.loop_state().map(|(_, default, max)| (default, max))
+    }
+
+    /// `(current, server default, maximum)` loop count; `None` unless Dory 2.
+    pub fn loop_state(&self) -> Option<(u8, u8, u8)> {
+        match &self.backend {
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            Backend::Vulkan { graph: ModelGraph::Dory2(d), .. } => {
+                Some((d.loops() as u8, d.default_loops() as u8, d.max_loops() as u8))
+            }
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// Set the loop count for the next request: `None` is the server default, never the
+    /// previous request's value. Call under the engine lock before anything reads the
+    /// engine's prefix state. A no-op for engines without a loop count.
+    pub fn set_request_loops(&mut self, n: Option<u8>) -> Result<()> {
+        let _ = n;
+        match &mut self.backend {
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            Backend::Vulkan { graph: ModelGraph::Dory2(d), gpu, .. } => {
+                let want = n.map_or(d.default_loops(), usize::from);
+                d.set_loops(gpu, want)
+            }
+            #[allow(unreachable_patterns)]
+            _ => Ok(()),
+        }
+    }
+
     /// Supply structural prompt boundary hints (`base_end`, `cache_control` breakpoints, session affinity)
     /// for the next prefix-cached prefill call.
     pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
@@ -3396,6 +3500,8 @@ impl Engine {
                 ModelGraph::Glimmer(_) => {}
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => {}
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.set_prompt_hints(hints),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.set_prompt_hints(hints),
@@ -3424,6 +3530,8 @@ impl Engine {
                 ModelGraph::Glimmer(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.last_prefix_report(prompt_tokens),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.last_prefix_report(),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.last_prefix_report(prompt_tokens),
@@ -3456,6 +3564,8 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.reusable_prefix_len(ids),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.reusable_prefix_len(ids),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.reusable_prefix_len(ids),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.reusable_prefix_len(ids),
@@ -3700,6 +3810,21 @@ impl Engine {
                             let st = nc.chat_stream_with_prediction(ids, max_new, sref, prediction_tokens, &mut s)?;
                             cached = st.cached_tokens;
                             publish_cached_out(cached_out, cached);
+                        }
+                        // The loop count was set for this request (`set_request_loops`) before
+                        // `reusable_prefix_len` was published above. Returns `(emitted, reused)`.
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::Dory2(d) => {
+                            let (_, c) = d.generate_stream_spec(
+                                gpu,
+                                ids,
+                                max_new,
+                                sample,
+                                prediction_tokens,
+                                shadow_views,
+                                &mut s,
+                            )?;
+                            cached = c;
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
@@ -4103,6 +4228,8 @@ pub struct QueuedGenReq {
     /// The park this request owns while its answer is parked (`LUNATIC_DECODE_SLICE`): freed when it
     /// resumes or its caller leaves. The pin lasts exactly as long as this lease is held.
     pub park: Option<prefix_cache::ParkLease>,
+    /// Per-request loop count (`num_loops`, Dory 2); `None` runs at the server default.
+    pub num_loops: Option<u8>,
 }
 
 /// Reserve complete KV ranges before dequeueing. Never skip an incompatible
@@ -4926,6 +5053,15 @@ pub fn drain_generation_queue(
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(Some(item.cancel.clone()));
             }
+            // Every request sets the loop count (its own, or the server default) before anything
+            // reads the engine's prefix state, so it never runs at the previous request's value.
+            if let Err(e) = eng.set_request_loops(item.num_loops) {
+                let msg = format!("{e:#}");
+                eprintln!("chat error: {msg}");
+                exit_if_device_lost(&e);
+                set_gen_error(&item.error_out, &msg);
+                continue;
+            }
             let sample = item.sample.clone();
             let sample_ref = sample.as_ref().map(|(c, s)| (c, *s));
             let stops = item.stops.clone();
@@ -5626,6 +5762,7 @@ mod queue_order_tests {
             agent: agent.into(),
             slice: None,
             park: None,
+            num_loops: None,
         };
         (r, rx)
     }

@@ -81,6 +81,34 @@ fn tokio_main(
     rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort, default_temperature))
 }
 
+/// The `info` report for a Dory 2 GGUF: shape, the loop settings `serve`
+/// would use (`Dory2LoopSettings`, which the engine reads too) and the memory
+/// estimate (`dory2_memory_bytes`) for this context length.
+fn dory2_info(name: &str, cfg: &model::dory2::Dory2Config, ctx: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    use model::dory2::{Dory2LayerKind::*, Dory2Quant};
+    let model::dory2::Dory2LoopSettings { loops, max_loops, kv_mode } =
+        model::dory2::Dory2LoopSettings::from_lookup(cfg.max_loops, lookup)?;
+    let quant = Dory2Quant::from_lookup(lookup)?;
+    let kv_mode = kv_mode.name();
+    let count = |k| cfg.layers.iter().filter(|l| **l == k).count();
+    let bytes = model::dory2::dory2_memory_bytes_quant(cfg, ctx, max_loops, quant);
+    let gib = bytes as f64 / (1u64 << 30) as f64;
+    let q_note = if quant == Dory2Quant::Bf16 { String::new() } else { format!(", quant {}", quant.name()) };
+    let mut out = format!(
+        "{name}: {} blocks ({} attention, {} DeltaProduct, {} MLP), hidden {}, arch dory2 (looped)\n",
+        cfg.layers.len(),
+        count(Attn),
+        count(Gdp),
+        count(Mlp),
+        cfg.n_embd,
+    );
+    out += &format!(
+        "\n  loops {loops} (default), max loops {max_loops}, cache mode {kv_mode}{q_note}\n  ctx {ctx} x 1 slot (model limit {})\n  memory  {gib:6.2} GiB ({bytes} bytes, weights + state + scratch)\n",
+        cfg.n_ctx_train,
+    );
+    Ok(out)
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(topic) = lunatic_local::detect_help_topic(&args) {
@@ -448,6 +476,22 @@ fn main() -> Result<()> {
                 }
             }
             let g = gguf::Gguf::open(model)?;
+            if model::dory2::is_dory2_gguf(&g) {
+                let ctx = flag("--ctx", 8192) as usize;
+                let slots = flag("--slots", 1) as usize;
+                anyhow::ensure!(slots == 1, "Dory 2 supports only 1 slot (got --slots {slots})");
+                let quant_cli = flag_str("--quant");
+                let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
+                let lookup = |k: &str| {
+                    if k == "LUNATIC_DORY_QUANT" && quant_cli.is_some() {
+                        quant_cli.clone()
+                    } else {
+                        std::env::var(k).ok()
+                    }
+                };
+                print!("{}", dory2_info(&model.display().to_string(), &cfg, ctx, &lookup)?);
+                return Ok(());
+            }
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             if glimmer::matches(&g) {
                 let draft = flag_str("--draft");
@@ -749,6 +793,10 @@ fn main() -> Result<()> {
             if let Some(sm) = flag_str("--spec-margin") {
                 // FIXME: Audit that the environment access only happens in single-threaded code.
                 unsafe { std::env::set_var("INK_SPEC_MARGIN", sm) };
+            }
+            if let Some(q) = flag_str("--quant") {
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_DORY_QUANT", q) };
             }
             let draft = flag_str("--draft");
             let mmproj = flag_str("--mmproj");
@@ -1090,4 +1138,42 @@ fn main() -> Result<()> {
         _ => usage(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dory2_info_reports_loops_mode_and_the_engine_memory_figure() {
+        let dir = std::env::temp_dir().join(format!("dory2-info-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("toy.gguf");
+        let cfg = model::dory2::write_toy_dory2_gguf(&path, &model::dory2::Dory2ToyOpts { seed: 1, logit_bias: None }).unwrap();
+        let g = gguf::Gguf::open(&path).unwrap();
+        let cfg_read = model::dory2::Dory2Config::from_gguf(&g).unwrap();
+        assert_eq!(cfg_read.layers.len(), cfg.layers.len());
+        let none = |_: &str| None;
+        let text = dory2_info("toy", &cfg_read, 4096, &none).unwrap();
+        let want = model::dory2::dory2_memory_bytes(&cfg_read, 4096, 4);
+        assert!(text.contains("loops 2 (default), max loops 4, cache mode per_loop"), "{text}");
+        assert!(text.contains(&format!("({want} bytes")), "{text}");
+        assert!(text.contains("ctx 4096 x 1 slot"), "{text}");
+        let env = |k: &str| match k {
+            "LUNATIC_DORY_LOOPS" => Some("3".to_string()),
+            "LUNATIC_DORY_MAX_LOOPS" => Some("3".to_string()),
+            _ => None,
+        };
+        let text = dory2_info("toy", &cfg_read, 4096, &env).unwrap();
+        let want = model::dory2::dory2_memory_bytes(&cfg_read, 4096, 3);
+        assert!(text.contains("loops 3 (default), max loops 3"), "{text}");
+        assert!(text.contains(&format!("({want} bytes")), "{text}");
+        let bad = |k: &str| (k == "LUNATIC_DORY_KV_MODE").then(|| "last_loop".to_string());
+        // The same refusal `serve` gives at load.
+        let err = dory2_info("toy", &cfg_read, 4096, &bad).unwrap_err();
+        assert!(err.to_string().contains(model::dory2::DORY2_LAST_LOOP_UNSUPPORTED), "{err}");
+        let too_many = |k: &str| (k == "LUNATIC_DORY_LOOPS").then(|| "5".to_string());
+        assert!(dory2_info("toy", &cfg_read, 4096, &too_many).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -198,6 +198,8 @@ struct SrvCtx {
     is_qwen4: bool,
     native_qwen4: bool,
     extra_stops: Vec<u32>,
+    /// `(default, max)` per-request loop count; `None` unless the engine is Dory 2.
+    loop_limits: Option<(u8, u8)>,
     default_effort: Option<String>,
     /// Sampling temperature for requests that omit `temperature` (OpenAI / Anthropic default to 1).
     /// `--default-temperature 0` keeps the previous greedy behaviour.
@@ -225,6 +227,7 @@ impl SrvCtx {
             is_qwen4,
             native_qwen4,
             extra_stops,
+            loop_limits,
         ) = {
             let eng = engine.lock().unwrap_or_else(|p| p.into_inner());
             (
@@ -244,11 +247,12 @@ impl SrvCtx {
                     _ => false,
                 },
                 eng.extra_stops.clone(),
+                eng.loop_limits(),
             )
         };
         let supports_tools = !decision_only
             && (is_qwen4
-                || matches!(dialect, ModelDialect::Inkling | ModelDialect::Mistral)
+                || matches!(dialect, ModelDialect::Inkling | ModelDialect::Mistral | ModelDialect::Dory2)
                 || (dialect == ModelDialect::Qwen && tok.is_qwen35() && tok.qwen_tool_call_ids().is_some()));
         Arc::new(Self {
             engine,
@@ -265,6 +269,7 @@ impl SrvCtx {
             is_qwen4,
             native_qwen4,
             extra_stops,
+            loop_limits,
             default_effort,
             default_temperature,
             queue: Mutex::new(VecDeque::new()),
@@ -539,6 +544,8 @@ pub fn reasoning_effort_levels_for(dialect: ModelDialect, is_qwen4: bool, decisi
         ModelDialect::Glimmer => &["none", "low", "medium", "high", "xhigh", "max"],
         ModelDialect::Qwen | ModelDialect::Flint => &["none", "medium", "high"],
         ModelDialect::Hunyuan | ModelDialect::NemotronDecision => &[],
+        // `none` turns thinking off; `low`/`medium` set the template's `medium_effort` flag.
+        ModelDialect::Dory2 => &["none", "low", "medium", "high"],
     }
 }
 
@@ -623,6 +630,9 @@ pub fn format_model_entry(meta: ModelMetadata<'_>) -> Value {
         ]);
         if meta.supports_tools {
             supported_parameters.extend_from_slice(&["tools", "tool_choice"]);
+        }
+        if meta.dialect == ModelDialect::Dory2 {
+            supported_parameters.push("num_loops");
         }
         if supports_reasoning {
             supported_parameters.extend_from_slice(&[
@@ -1201,6 +1211,26 @@ pub fn parse_completion_prompt(
     }
 }
 
+/// The request's loop count: top-level `num_loops`, else `vllm_xargs.num_loops` (the alias
+/// NVIDIA's vLLM instructions use). `Ok(None)` when the engine has no loop count (`limits` is
+/// `None`, so other engines ignore the field) or the request names none (server default).
+/// Anything but a JSON integer in `1..=max` is a 400 naming the range.
+fn request_num_loops(limits: Option<(u8, u8)>, v: &Value) -> Result<Option<u8>, (StatusCode, String)> {
+    let Some((_, max)) = limits else { return Ok(None) };
+    let (field, raw) = match (v.get("num_loops"), v.get("vllm_xargs").and_then(|x| x.get("num_loops"))) {
+        (Some(n), _) => ("num_loops", n),
+        (None, Some(n)) => ("vllm_xargs.num_loops", n),
+        (None, None) => return Ok(None),
+    };
+    match raw.as_u64() {
+        Some(n) if (1..=u64::from(max)).contains(&n) => Ok(Some(n as u8)),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field} must be an integer in 1..={max}"),
+        )),
+    }
+}
+
 /// Temperature used when a request omits `temperature`, matching the OpenAI and Anthropic APIs
 /// (both document `1` as the default). An explicit `temperature <= 0` always decodes greedily.
 pub const DEFAULT_TEMPERATURE: f32 = 1.0;
@@ -1751,6 +1781,12 @@ pub fn prepare_prompt(
         });
     }
 
+    if dialect == ModelDialect::Dory2 {
+        // Dory loads no vision encoder, so every HTTP handler answers an image with 422 before here.
+        debug_assert!(images.is_empty(), "image reached the Dory 2 renderer");
+        return prepare_dory2_prompt(tok, extra_stops, req, raw_body, tools_val, enable_thinking, eff);
+    }
+
     if qwen35_tool_family {
         let tools_norm = crate::qwen4_chat::normalize_tools(tools_val);
         // Structural pre-check so tool-free Qwen3.x requests never allocate a cloned
@@ -1970,7 +2006,7 @@ pub fn prepare_prompt(
             Some("low" | "medium" | "high" | "xhigh" | "max")
         );
     let prompt = match dialect {
-        ModelDialect::Inkling | ModelDialect::Mistral => unreachable!(),
+        ModelDialect::Inkling | ModelDialect::Mistral | ModelDialect::Dory2 => unreachable!(),
         ModelDialect::NemotronDecision => {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -2079,6 +2115,47 @@ pub fn prepare_prompt(
     })
 }
 
+/// Dory 2.0: every request, with or without tools, renders through the model's own template.
+fn prepare_dory2_prompt(
+    tok: &tokenizer::Tokenizer,
+    extra_stops: &[u32],
+    req: &GenReq,
+    raw_body: Option<&Value>,
+    tools_val: Option<&Value>,
+    enable_thinking: Option<bool>,
+    effort: Option<&str>,
+) -> Result<PreparedPrompt, (StatusCode, String)> {
+    let medium_effort = raw_body
+        .and_then(|v| v.get("chat_template_kwargs")?.get("medium_effort"))
+        .and_then(Value::as_bool);
+    let opts = crate::dory2_chat::Dory2RenderOpts::from_request(enable_thinking, effort, medium_effort);
+    let rich = qwen_rich_messages(raw_body, req.system.as_deref(), &req.messages);
+    let (ids, mut prompt_hints) = crate::dory2_chat::render_tokens_with_hints(tok, &rich, tools_val, &opts)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+    if let Some(sk) = explicit_session_key(raw_body, None) {
+        prompt_hints.session_key = Some(sk);
+    }
+    let pred_text = parse_prediction_text(raw_body);
+    let (prediction_tokens, shadow_views) = build_shadow_views(tok, &req.messages, pred_text.as_deref());
+    // The model ends a turn with `<|im_end|>` and the file declares `</s>`; stop on both.
+    let mut stops = vec![tok.eos()];
+    stops.extend_from_slice(extra_stops);
+    stops.extend(["<|im_end|>", "</s>"].iter().filter_map(|t| tok.special_id(t)));
+    let mut seen = std::collections::HashSet::new();
+    stops.retain(|t| seen.insert(*t));
+    Ok(PreparedPrompt {
+        ids,
+        mm: None,
+        mm_protocol_tokens: false,
+        stops,
+        qwen4_thinking_open: opts.enable_thinking,
+        inkling_thinking_open: false,
+        prediction_tokens,
+        shadow_views,
+        prompt_hints,
+    })
+}
+
 struct Job {
     max_new: usize,
     /// Real prompt token count. The vision path only knows it once the worker has encoded the
@@ -2145,6 +2222,7 @@ fn enqueue_prepared(
     max_new: usize,
     sample: Option<(model::sample::SampleCfg, u64)>,
     scores: Option<crate::logprobs::Capture>,
+    num_loops: Option<u8>,
 ) -> Result<(Arc<Job>, mpsc::UnboundedReceiver<u32>), (StatusCode, String)> {
     // Reject an over-context prompt here instead of letting the worker's Err collapse into a 200
     // with empty output: the engines refuse `prompt.len() > ctx`, and a prompt filling ctx leaves
@@ -2185,7 +2263,7 @@ fn enqueue_prepared(
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
         is_qwen4: ctx.is_qwen4,
-        split_reasoning: matches!(ctx.dialect, ModelDialect::Qwen | ModelDialect::Flint),
+        split_reasoning: matches!(ctx.dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Dory2),
         qwen4_thinking_open: prepared.qwen4_thinking_open,
         is_inkling: ctx.dialect == ModelDialect::Inkling,
         inkling_thinking_open: prepared.inkling_thinking_open,
@@ -2217,6 +2295,7 @@ fn enqueue_prepared(
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
         slice: None,
         park: None,
+        num_loops,
     });
     if ctx
         .worker_active
@@ -2601,7 +2680,13 @@ async fn drive_openai_chat_stream_inner(
 ) -> (usize, usize, &'static str, Option<String>) {
     use crate::inkling_chat::{InklingBlock, InklingPhase, InklingStep};
     use crate::mistral_chat::{MistralBlock, MistralPhase, MistralStep};
-    let is_mistral = tok.is_tekken();
+    // Dory 2.0's tokenizer is Tekken too, but it speaks the Qwen-style tool protocol.
+    let is_mistral = tok.is_tekken() && !tok.is_dory2();
+    let parse_tool_call: fn(&str) -> Option<(String, serde_json::Map<String, Value>)> = if tok.is_dory2() {
+        crate::dory2_chat::parse_dory2_tool_call
+    } else {
+        crate::qwen4_chat::parse_tool_call_markup
+    };
     let is_glimmer_recip = qwen4_thinking_open
         && !split_reasoning
         && !is_inkling
@@ -3069,7 +3154,7 @@ async fn drive_openai_chat_stream_inner(
                     if let Some(rem) = tc_dec.flush() {
                         tc_buf.push_str(&rem);
                     }
-                    if let Some((name, args)) = crate::qwen4_chat::parse_tool_call_markup(&tc_buf) {
+                    if let Some((name, args)) = parse_tool_call(&tc_buf) {
                         let ok = emit(OpenAiDelta::ToolCall {
                             index: tc_count,
                             name,
@@ -3147,7 +3232,7 @@ async fn drive_openai_chat_stream_inner(
             if let Some(rem) = tc_dec.flush() {
                 tc_buf.push_str(&rem);
             }
-            if let Some((name, args)) = crate::qwen4_chat::parse_tool_call_markup(&tc_buf) {
+            if let Some((name, args)) = parse_tool_call(&tc_buf) {
                 let _ = emit(OpenAiDelta::ToolCall {
                     index: tc_count,
                     name,
@@ -3291,6 +3376,10 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    let num_loops = match request_num_loops(ctx.loop_limits, &v) {
+        Ok(n) => n,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let prompt = match parse_completion_prompt(&v, ctx.tok.vocab_size()) {
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
@@ -3343,7 +3432,7 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         prompt_hints: prefix_cache::PromptHints::default(),
     };
     let sample = ctx.sample_of(&v);
-    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample, None) {
+    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample, None, num_loops) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -3642,6 +3731,10 @@ async fn chat_completions(
         Ok(prefix) => prefix,
         Err(msg) => return Ok(err_resp(msg, StatusCode::BAD_REQUEST)),
     };
+    let num_loops = match request_num_loops(ctx.loop_limits, &v) {
+        Ok(n) => n,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let (msgs, images) = match parse_messages_mm(&v["messages"]) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
@@ -3699,7 +3792,7 @@ async fn chat_completions(
         Ok(()) => {}
         Err(e) => return Ok(err_resp(&e.to_string(), StatusCode::BAD_REQUEST)),
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, scores.clone()) {
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, scores.clone(), num_loops) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -4069,6 +4162,10 @@ async fn responses_openai(
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    let num_loops = match request_num_loops(ctx.loop_limits, &v) {
+        Ok(n) => n,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     if let Some(pid) = v.get("previous_response_id").and_then(|x| x.as_str()) {
         if !pid.is_empty() {
             return Ok(err_resp(
@@ -4150,7 +4247,7 @@ async fn responses_openai(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None) {
+    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None, num_loops) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -4510,6 +4607,10 @@ async fn messages(
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    let num_loops = match request_num_loops(ctx.loop_limits, &v) {
+        Ok(n) => n,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let max_new = match v.get("max_tokens").and_then(|m| m.as_u64()) {
         Some(m) => clamp_max_tokens(m, ctx.max_model_len),
         None => return Ok(err_resp("max_tokens required", StatusCode::BAD_REQUEST)),
@@ -4560,7 +4661,7 @@ async fn messages(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None) {
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None, num_loops) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -5659,6 +5760,156 @@ pub(crate) mod tests {
                 assert_eq!(msg["content"], "Checking", "{label}");
             });
         }
+    }
+
+    /// Dory 2.0 token stream: optional reasoning (thinking prefilled open), `</think>`, content,
+    /// then one `<tool_call>` block with `body` (closed by `</tool_call>` when `close`).
+    fn dory2_stream_ids(tok: &tokenizer::Tokenizer, body: &str, close: bool) -> Vec<u32> {
+        let mut ids = tok.encode_ordinary("The user wants weather.\n").unwrap();
+        ids.push(tok.special_id("</think>").unwrap());
+        ids.extend(tok.encode_ordinary("Let me check.\n").unwrap());
+        ids.push(tok.special_id("<tool_call>").unwrap());
+        ids.extend(tok.encode_ordinary(body).unwrap());
+        if close {
+            ids.push(tok.special_id("</tool_call>").unwrap());
+        }
+        ids
+    }
+
+    /// What each transport hands the client for one Dory token stream: (reasoning, content,
+    /// tool calls as (name, arguments)), buffered `/v1/chat/completions`, streaming, and buffered
+    /// `/v1/messages`.
+    #[allow(clippy::type_complexity)]
+    fn dory2_transports(
+        tok: &Arc<tokenizer::Tokenizer>,
+        ids: &[u32],
+    ) -> (
+        (String, String, Vec<(String, Value)>),
+        (String, String, Vec<(String, Value)>),
+        Value,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let feed = || {
+            let (tx, rx) = mpsc::unbounded_channel::<u32>();
+            for &t in ids {
+                tx.send(t).unwrap();
+            }
+            drop(tx);
+            rx
+        };
+        let buffered = rt.block_on(async {
+            let job = test_job_with_thinking_open(tok.clone(), 256, true);
+            let (n, _rn, _finish, _matched, reasoning, text, tool_calls) = collect_chat_text(&job, Vec::new(), feed()).await;
+            assert_eq!(n, ids.len());
+            (reasoning, text, tool_calls.into_iter().map(|(_, name, args)| (name, args)).collect())
+        });
+        let streamed = rt.block_on(async {
+            let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+            let (_n, _finish) = drive_openai_chat_stream(tok, true, true, false, false, 256, vec![], feed(), &mut |d| {
+                match d {
+                    OpenAiDelta::Content(s) => content.push_str(&s),
+                    OpenAiDelta::Reasoning(s) => reasoning.push_str(&s),
+                    OpenAiDelta::ToolCall { name, arguments, .. } => {
+                        calls.push((name, parse_tool_call_arguments(&arguments)))
+                    }
+                }
+                true
+            })
+            .await;
+            (reasoning, content, calls)
+        });
+        let anthropic = rt.block_on(collect_anthropic_text_message(tok, true, true, 256, vec![], feed()));
+        (buffered, streamed, anthropic)
+    }
+
+    #[test]
+    fn dory2_stream_well_formed_tool_call_on_every_transport() {
+        let tok = Arc::new(crate::dory2_chat::tests::toy_dory2_tokenizer());
+        let ids = dory2_stream_ids(
+            &tok,
+            "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n",
+            true,
+        );
+        let (buffered, streamed, anthropic) = dory2_transports(&tok, &ids);
+        let want_calls = vec![("get_weather".to_string(), json!({"city": "Paris"}))];
+        assert_eq!(buffered.0, "The user wants weather.\n");
+        assert_eq!(buffered.1, "Let me check.\n");
+        assert_eq!(buffered.2, want_calls);
+        assert_eq!(streamed, buffered, "SSE and buffered disagree");
+        let blocks = anthropic["content"].as_array().unwrap();
+        let uses: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
+        assert_eq!(uses.len(), 1, "{anthropic}");
+        assert_eq!(uses[0]["name"], "get_weather");
+        assert_eq!(uses[0]["input"], json!({"city": "Paris"}));
+    }
+
+    /// Review Focus 4: a Dory tool-call block that does not parse is dropped on every transport:
+    /// no call (least of all one missing an argument), no markup in the content, no error.
+    #[test]
+    fn dory2_stream_malformed_tool_call_is_dropped_on_every_transport() {
+        let tok = Arc::new(crate::dory2_chat::tests::toy_dory2_tokenizer());
+        let cases = [
+            ("closed, unterminated parameter", "\n<function=get_weather>\n<parameter=city>\nParis\n</function>\n", true),
+            ("closed, missing </function>", "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n", true),
+            ("closed, not a call", "not-a-function-call", true),
+            ("unclosed, unterminated parameter", "\n<function=get_weather>\n<parameter=city>\nPar", false),
+            (
+                "unclosed, second parameter cut",
+                "\n<function=f>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n2\n</function>\n",
+                false,
+            ),
+        ];
+        for (label, body, close) in cases {
+            let ids = dory2_stream_ids(&tok, body, close);
+            let (buffered, streamed, anthropic) = dory2_transports(&tok, &ids);
+            assert_eq!(buffered.0, "The user wants weather.\n", "{label}");
+            assert_eq!(buffered.1, "Let me check.\n", "{label}: markup leaked into content");
+            assert!(buffered.2.is_empty(), "{label}: no call may be emitted, got {:?}", buffered.2);
+            assert_eq!(streamed, buffered, "{label}: SSE and buffered disagree");
+            let msg = buffered_chat_assistant_message(buffered.1.clone(), &buffered.0, Vec::new());
+            assert_eq!(msg["content"], "Let me check.\n", "{label}");
+            let a = anthropic.to_string();
+            assert!(!a.contains("tool_use") && !a.contains("<function") && !a.contains("<parameter"), "{label}: {a}");
+        }
+    }
+
+    #[test]
+    fn dory2_prepare_prompt_renders_thinking_off_and_on() {
+        let tok = crate::dory2_chat::tests::toy_dory2_tokenizer();
+        let raw = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let off = prepare_prompt(&tok, ModelDialect::Dory2, false, &[], Some("none"), &gen_req(None), vec![], Some(&raw))
+            .unwrap();
+        assert_eq!(
+            tok.decode(&off.ids).unwrap(),
+            "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+        assert!(!off.qwen4_thinking_open);
+        let kw_off = json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"enable_thinking": false}});
+        let kw = prepare_prompt(&tok, ModelDialect::Dory2, false, &[], None, &gen_req(None), vec![], Some(&kw_off)).unwrap();
+        assert_eq!(kw.ids, off.ids);
+
+        let on = prepare_prompt(&tok, ModelDialect::Dory2, false, &[], Some("high"), &gen_req(None), vec![], Some(&raw))
+            .unwrap();
+        let text = tok.decode(&on.ids).unwrap();
+        assert!(text.ends_with("<|im_start|>assistant\n<think>\n"), "{text:?}");
+        assert!(on.qwen4_thinking_open);
+        let p = on.prompt_hints.pre_gen_end;
+        assert_eq!(p, Some(on.ids.len() - tok.encode("<think>\n").unwrap().len()), "{:?}", on.prompt_hints);
+
+        let med = prepare_prompt(&tok, ModelDialect::Dory2, false, &[], Some("medium"), &gen_req(None), vec![], Some(&raw))
+            .unwrap();
+        assert!(tok.decode(&med.ids).unwrap().contains("hi\n\n{reasoning effort: efficient}<|im_end|>"));
+
+        // The model's stop tokens: `</s>` (2) and `<|im_end|>` (11).
+        assert!(on.stops.contains(&2) && on.stops.contains(&11), "{:?}", on.stops);
+        // Tools render and are not rejected.
+        let tools = json!({
+            "messages": [{"role": "user", "content": "weather?"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+            "tool_choice": "required"
+        });
+        let t = prepare_prompt(&tok, ModelDialect::Dory2, false, &[], None, &gen_req(None), vec![], Some(&tools)).unwrap();
+        assert!(tok.decode(&t.ids).unwrap().contains("<name>get_weather</name>"));
     }
 
     #[test]
@@ -7600,5 +7851,57 @@ mod shadow_view_tests {
         // Default: the multiline prompt contributes the JSON-escaped + unified-diff pair again.
         let (_, on) = with_suffix(None, || build_shadow_views(&tok, &msgs, None));
         assert_eq!(on.len(), 2, "default build derives 2 automatic views from a multiline prompt");
+    }
+}
+
+#[cfg(test)]
+mod num_loops_tests {
+    use super::request_num_loops;
+    use hyper::StatusCode;
+    use serde_json::json;
+
+    const DORY: Option<(u8, u8)> = Some((2, 4));
+
+    fn bad(limits: Option<(u8, u8)>, v: serde_json::Value, max: u8) {
+        let err = request_num_loops(limits, &v).expect_err(&format!("{v} must be rejected"));
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{v}");
+        assert!(err.1.contains('1') && err.1.contains(&max.to_string()), "message must name 1..={max}: {}", err.1);
+        assert!(err.1.contains("num_loops"), "message must name the field: {}", err.1);
+    }
+
+    #[test]
+    fn absent_is_server_default() {
+        assert_eq!(request_num_loops(DORY, &json!({"messages": []})), Ok(None));
+        assert_eq!(request_num_loops(DORY, &json!({"vllm_xargs": {}})), Ok(None));
+    }
+
+    #[test]
+    fn top_level_and_vllm_alias() {
+        assert_eq!(request_num_loops(DORY, &json!({"num_loops": 3})), Ok(Some(3)));
+        assert_eq!(request_num_loops(DORY, &json!({"num_loops": 4})), Ok(Some(4)));
+        assert_eq!(request_num_loops(DORY, &json!({"vllm_xargs": {"num_loops": 1}})), Ok(Some(1)));
+        // The top-level field wins over the alias.
+        assert_eq!(request_num_loops(DORY, &json!({"num_loops": 2, "vllm_xargs": {"num_loops": 4}})), Ok(Some(2)));
+    }
+
+    #[test]
+    fn out_of_range_or_wrong_type_is_400() {
+        for v in [json!(0), json!(5), json!("2"), json!(2.5), json!(-1), json!(null), json!(true), json!(9)] {
+            bad(DORY, json!({"num_loops": v.clone()}), 4);
+            bad(DORY, json!({"vllm_xargs": {"num_loops": v}}), 4);
+        }
+    }
+
+    #[test]
+    fn above_a_lower_server_maximum_is_400() {
+        bad(Some((2, 2)), json!({"num_loops": 3}), 2);
+        assert_eq!(request_num_loops(Some((2, 2)), &json!({"num_loops": 2})), Ok(Some(2)));
+    }
+
+    #[test]
+    fn other_engines_ignore_the_field() {
+        assert_eq!(request_num_loops(None, &json!({"num_loops": 3})), Ok(None));
+        assert_eq!(request_num_loops(None, &json!({"num_loops": "garbage"})), Ok(None));
+        assert_eq!(request_num_loops(None, &json!({"vllm_xargs": {"num_loops": 0}})), Ok(None));
     }
 }
