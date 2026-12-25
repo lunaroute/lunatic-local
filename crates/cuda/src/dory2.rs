@@ -1570,7 +1570,18 @@ impl Dory2Cuda {
             if a.group <= 512 { 64 } else { 128 }
         } else {
             let chunks = (a.dim as u32) >> 3;
-            if chunks <= 128 { 128 } else if chunks % 256 == 0 { 256 } else if chunks % 128 == 0 { 128 } else { D2_BLOCK }
+            // Register-cached single-pass `n_iter == 1` for NORM / RESID_NORM (`dim=3072 -> 384 threads`).
+            if (a.op == DORY2_OP_NORM || a.op == DORY2_OP_RESID_NORM) && chunks <= 512 {
+                chunks.div_ceil(32).max(1) * 32
+            } else if chunks <= 128 {
+                128
+            } else if chunks % 256 == 0 {
+                256
+            } else if chunks % 128 == 0 {
+                128
+            } else {
+                D2_BLOCK
+            }
         };
         unsafe {
             self.kernels.launch(
@@ -1761,23 +1772,55 @@ impl Dory2Cuda {
         if let Some(off) = cond {
             let (down, up) = lw.adapter.as_ref().expect("conditioned layer without a loop adapter");
             self.launch_proj(down, &self.sc.y, 0, self.sc.ad_raw.ptr(), rows)?;
-            let mut e = self.elem_args(DORY2_OP_EMIT, rows, c.adapter_rank);
-            e.x = self.sc.ad_raw.ptr();
-            e.w = self.cond_ptr(off.adapter_gate);
-            (e.out, e.out_bf16, e.out_q8, e.out_ds) = self.emit_ptrs(
-                &self.sc.ad,
-                self.lin_uses_f32x(up, rows),
-                self.lin_needs_bf16(up, rows),
-                self.lin_needs_q8(up, rows),
-            );
-            self.launch_elem(&mut e, [rows as u32, 1, 1])?;
-            self.launch_proj(up, &self.sc.ad, 0, self.sc.mo.ptr(), rows)?;
-            let mut e = self.elem_args(DORY2_OP_RESID, rows, d);
-            e.x = self.sc.y.f32.ptr();
-            e.y = self.sc.mo.ptr();
-            (e.out, e.out_bf16, e.out_q8, e.out_ds) =
-                self.emit_ptrs(&self.sc.y, mix_f32, mix_bf16, mix_q8);
-            self.launch_elem(&mut e, [rows as u32, 1, 1])?;
+            let fuse_q8_up = rows == 1
+                && up.canonical == Canonical::Q8
+                && (up.cols & 31) == 0
+                && up.cols <= 1024
+                && (up.rows & 31) == 0
+                && up.params.is_some();
+            if fuse_q8_up {
+                let (out_f32, out_bf16, out_q8, out_ds) =
+                    self.emit_ptrs(&self.sc.y, mix_f32, mix_bf16, mix_q8);
+                let mut aa = crate::params::Dory2AdapterArgs {
+                    ad_raw: self.sc.ad_raw.ptr(),
+                    gate: self.cond_ptr(off.adapter_gate),
+                    y_in: self.sc.y.f32.ptr(),
+                    codes: up.codes.ptr(),
+                    params: up.params.as_ref().unwrap().ptr(),
+                    tensor_sc: up.tensor_scale.as_ref().map_or(0, |b| b.ptr()),
+                    out_f32,
+                    out_bf16,
+                    out_q8,
+                    out_ds,
+                    dim: d as i32,
+                    rank: c.adapter_rank as i32,
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "d2_adapter_up_add_q8",
+                        &LaunchConfig::new([(d as u32).div_ceil(32), 1, 1], [256, 1, 1], &self.stream),
+                        &mut aa,
+                    )?;
+                }
+            } else {
+                let mut e = self.elem_args(DORY2_OP_EMIT, rows, c.adapter_rank);
+                e.x = self.sc.ad_raw.ptr();
+                e.w = self.cond_ptr(off.adapter_gate);
+                (e.out, e.out_bf16, e.out_q8, e.out_ds) = self.emit_ptrs(
+                    &self.sc.ad,
+                    self.lin_uses_f32x(up, rows),
+                    self.lin_needs_bf16(up, rows),
+                    self.lin_needs_q8(up, rows),
+                );
+                self.launch_elem(&mut e, [rows as u32, 1, 1])?;
+                self.launch_proj(up, &self.sc.ad, 0, self.sc.mo.ptr(), rows)?;
+                let mut e = self.elem_args(DORY2_OP_RESID, rows, d);
+                e.x = self.sc.y.f32.ptr();
+                e.y = self.sc.mo.ptr();
+                (e.out, e.out_bf16, e.out_q8, e.out_ds) =
+                    self.emit_ptrs(&self.sc.y, mix_f32, mix_bf16, mix_q8);
+                self.launch_elem(&mut e, [rows as u32, 1, 1])?;
+            }
         }
 
         match &lw.mixer {
@@ -1848,16 +1891,60 @@ impl Dory2Cuda {
                         self.launch_proj(down, &self.sc.hbuf, 0, self.sc.mo.ptr(), 1)?;
                     }
                 } else {
-                    let mut e = self.elem_args(DORY2_OP_RELU2, rows, c.n_ff);
-                    e.x = self.sc.hbuf.f32.ptr();
-                    (e.out, e.out_bf16, e.out_q8, e.out_ds) = self.emit_ptrs(
-                        &self.sc.hbuf,
-                        false,
-                        self.lin_needs_bf16(down, rows),
-                        self.lin_needs_q8(down, rows),
-                    );
-                    self.launch_elem(&mut e, [rows as u32, 1, 1])?;
-                    self.launch_proj(down, &self.sc.hbuf, 0, self.sc.mo.ptr(), rows)?;
+                    let sk = Some((self.sc.splitk.ptr(), self.sc.splitk.len()));
+                    let prequant_nvfp4 = if rows >= 65
+                        && self.allow_w4a4
+                        && c.n_ff % 64 == 0
+                        && (c.n_ff / 64) <= 256
+                    {
+                        down.nvfp4_w4a4_prequant_layout(&self.kernels, rows, sk)
+                    } else {
+                        None
+                    };
+                    if let Some((x_fp4, x_sf)) = prequant_nvfp4 {
+                        let m_pad8 = ((rows + 7) & !7) as u32;
+                        let n_b64 = (c.n_ff / 64) as u32;
+                        let blk = n_b64.div_ceil(32).max(1) * 32;
+                        let mut qa = crate::params::QscQuantXArgs {
+                            x_bf16: self.sc.hbuf.f32.ptr(),
+                            x_q8: x_fp4,
+                            x_ds: x_sf,
+                            rows: rows as i32,
+                            cols: c.n_ff as i32,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "d2_relu2_nvfp4_sm120",
+                                &LaunchConfig::new([m_pad8, 1, 1], [blk, 1, 1], &self.stream),
+                                &mut qa,
+                            )?;
+                        }
+                        down.launch_prequant_w4a4(
+                            &self.kernels,
+                            &self.stream,
+                            u64::MAX,
+                            0,
+                            0,
+                            self.sc.mo.ptr(),
+                            rows,
+                            1,
+                            0.0,
+                            0,
+                            true,
+                            sk,
+                        )?;
+                    } else {
+                        let mut e = self.elem_args(DORY2_OP_RELU2, rows, c.n_ff);
+                        e.x = self.sc.hbuf.f32.ptr();
+                        (e.out, e.out_bf16, e.out_q8, e.out_ds) = self.emit_ptrs(
+                            &self.sc.hbuf,
+                            false,
+                            self.lin_needs_bf16(down, rows),
+                            self.lin_needs_q8(down, rows),
+                        );
+                        self.launch_elem(&mut e, [rows as u32, 1, 1])?;
+                        self.launch_proj(down, &self.sc.hbuf, 0, self.sc.mo.ptr(), rows)?;
+                    }
                 }
             }
             MixerW::Attn { qkv, o } => {
@@ -2072,9 +2159,14 @@ impl Dory2Cuda {
         }
         let cd = c.conv_dim();
         unsafe {
+            let conv_ty = if c.gdp_conv_kernel == 4 && rows >= 32 {
+                (rows as u32).div_ceil(32)
+            } else {
+                1
+            };
             self.kernels.launch(
                 "d2_gdp_conv",
-                &LaunchConfig::new([(cd as u32).div_ceil(D2_BLOCK), 1, 1], [D2_BLOCK, 1, 1], &self.stream),
+                &LaunchConfig::new([(cd as u32).div_ceil(D2_BLOCK), conv_ty, 1], [D2_BLOCK, 1, 1], &self.stream),
                 &mut ga,
             )?;
             self.kernels.launch(
@@ -2083,11 +2175,19 @@ impl Dory2Cuda {
                 &mut ga,
             )?;
             if m == 3 && c.gdp_key_dim == 64 && c.gdp_val_dim == 32 {
-                self.kernels.launch(
-                    "d2_gdp_recur_fast",
-                    &LaunchConfig::new([hv as u32, 1, 1], [128, 1, 1], &self.stream),
-                    &mut ga,
-                )?;
+                if rows <= 4 {
+                    self.kernels.launch(
+                        "d2_gdp_recur_m1",
+                        &LaunchConfig::new([hv as u32, 1, 1], [512, 1, 1], &self.stream),
+                        &mut ga,
+                    )?;
+                } else {
+                    self.kernels.launch(
+                        "d2_gdp_recur_fast",
+                        &LaunchConfig::new([hv as u32, 1, 1], [256, 1, 1], &self.stream),
+                        &mut ga,
+                    )?;
+                }
             } else {
                 let smem = ((m + 1) * c.gdp_key_dim + m * c.gdp_val_dim + m) * 4;
                 let mut lc = LaunchConfig::new([hv as u32, 1, 1], [D2_BLOCK, 1, 1], &self.stream);

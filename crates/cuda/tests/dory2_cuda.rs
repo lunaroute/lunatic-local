@@ -877,7 +877,7 @@ fn dory2_fast_kernels_match_generic_and_step_greedy() -> Result<()> {
             kernels.launch("d2_gdp_recur", &lc_ref, &mut a_ref)?;
             kernels.launch(
                 "d2_gdp_recur_fast",
-                &cuda::runtime::LaunchConfig::new([hv as u32, 1, 1], [128, 1, 1], &stream),
+                &cuda::runtime::LaunchConfig::new([hv as u32, 1, 1], [256, 1, 1], &stream),
                 &mut a_fast,
             )?;
         }
@@ -894,6 +894,26 @@ fn dory2_fast_kernels_match_generic_and_step_greedy() -> Result<()> {
         let s_diff = sr.iter().zip(&sf).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(o_diff <= 1e-5, "d2_gdp_recur_fast output max diff {o_diff:e} > 1e-5");
         assert!(s_diff <= 1e-5, "d2_gdp_recur_fast state max diff {s_diff:e} > 1e-5");
+
+        let s_m1 = cuda::weights::upload_f32s(&ctx, &init_s)?;
+        let o_m1 = cuda::runtime::DeviceBuffer::alloc(&ctx, rows * vd * 4)?;
+        let mut a_m1 = mk_args(s_m1.ptr(), o_m1.ptr());
+        unsafe {
+            kernels.launch(
+                "d2_gdp_recur_m1",
+                &cuda::runtime::LaunchConfig::new([hv as u32, 1, 1], [512, 1, 1], &stream),
+                &mut a_m1,
+            )?;
+        }
+        stream.synchronize()?;
+        let mut vm1 = vec![0f32; rows * vd];
+        let mut sm1 = vec![0f32; hv * dv * kd];
+        o_m1.read(0, bytemuck::cast_slice_mut(&mut vm1))?;
+        s_m1.read(0, bytemuck::cast_slice_mut(&mut sm1))?;
+        let om1 = vr.iter().zip(&vm1).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let sm1d = sr.iter().zip(&sm1).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(om1 <= 1e-5, "d2_gdp_recur_m1 output max diff {om1:e} > 1e-5");
+        assert!(sm1d <= 1e-5, "d2_gdp_recur_m1 state max diff {sm1d:e} > 1e-5");
     }
 
     // 2. `d2_attn_decode_hd128_g3` vs `d2_attn_decode` at real dims (nh=24, nkv=8, hd=128, len=137).
@@ -1019,6 +1039,128 @@ fn dory2_fast_kernels_match_generic_and_step_greedy() -> Result<()> {
         oq_dev.read(0, bytemuck::cast_slice_mut(&mut vq))?;
         let diff = vb.iter().zip(&vq).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(diff <= 2e-2, "d2_ffn_down_sparse_q8 max diff vs BF16 {diff:e} > 2e-2");
+    }
+
+    // 2c. `d2_adapter_up_add_q8` matches exact host `y_in + W_q8 * (ad_raw * gate)`.
+    {
+        let (dim, rank) = (128usize, 256usize);
+        let nb32 = rank / 32;
+        let ad_raw = det(rank, 401, 0.7);
+        let gate = det(rank, 402, 0.5);
+        let y_in = det(dim, 403, 0.6);
+        let w_f32 = det(dim * rank, 404, 0.4);
+        let mut qcodes = vec![0u8; dim * rank];
+        let mut qscales = vec![0u16; dim * nb32];
+        for r in 0..dim {
+            for b in 0..nb32 {
+                let sb = &w_f32[r * rank + b * 32..r * rank + (b + 1) * 32];
+                let amax = sb.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let dh = half::f16::from_f32(amax * (1.0 / 127.0));
+                qscales[r * nb32 + b] = dh.to_bits();
+                let inv = if dh.to_f32() > 0.0 { 1.0 / dh.to_f32() } else { 0.0 };
+                for j in 0..32 {
+                    qcodes[r * rank + b * 32 + j] = (sb[j] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                }
+            }
+        }
+        let d_ad = cuda::weights::upload_f32s(&ctx, &ad_raw)?;
+        let d_g = cuda::weights::upload_f32s(&ctx, &gate)?;
+        let d_y = cuda::weights::upload_f32s(&ctx, &y_in)?;
+        let d_c = cuda::weights::upload_bytes(&ctx, &qcodes)?;
+        let d_p = cuda::weights::upload_bytes(&ctx, bytemuck::cast_slice(&qscales))?;
+        let d_of = cuda::runtime::DeviceBuffer::alloc(&ctx, dim * 4)?;
+        let d_ob = cuda::runtime::DeviceBuffer::alloc(&ctx, dim * 2)?;
+        let d_oq = cuda::runtime::DeviceBuffer::alloc(&ctx, dim)?;
+        let d_od = cuda::runtime::DeviceBuffer::alloc(&ctx, (dim / 16) * 8)?;
+        let mut aa = cuda::params::Dory2AdapterArgs {
+            ad_raw: d_ad.ptr(),
+            gate: d_g.ptr(),
+            y_in: d_y.ptr(),
+            codes: d_c.ptr(),
+            params: d_p.ptr(),
+            tensor_sc: 0,
+            out_f32: d_of.ptr(),
+            out_bf16: d_ob.ptr(),
+            out_q8: d_oq.ptr(),
+            out_ds: d_od.ptr(),
+            dim: dim as i32,
+            rank: rank as i32,
+        };
+        unsafe {
+            kernels.launch(
+                "d2_adapter_up_add_q8",
+                &cuda::runtime::LaunchConfig::new([(dim as u32).div_ceil(32), 1, 1], [256, 1, 1], &stream),
+                &mut aa,
+            )?;
+        }
+        stream.synchronize()?;
+        let mut got = vec![0f32; dim];
+        d_of.read(0, bytemuck::cast_slice_mut(&mut got))?;
+        let mut max_err = 0.0f32;
+        for r in 0..dim {
+            let mut acc = y_in[r];
+            for b in 0..nb32 {
+                let dl = half::f16::from_bits(qscales[r * nb32 + b]).to_f32();
+                for j in 0..32 {
+                    let c = b * 32 + j;
+                    let xv = half::bf16::from_f32(ad_raw[c] * gate[c]).to_f32();
+                    acc += dl * (qcodes[r * rank + c] as i8 as f32) * xv;
+                }
+            }
+            max_err = max_err.max((got[r] - acc).abs());
+        }
+        assert!(max_err <= 2e-2, "d2_adapter_up_add_q8 max err {max_err:e} > 2e-2");
+    }
+
+    // 2d. `d2_relu2_nvfp4_sm120` is bit-exact with `d2_elem(RELU2)` -> `qsc_quant_x_nvfp4_sm120` on sm_120+.
+    if kernels.sm.has_nvfp4_hw() {
+        let (rows, cols) = (17usize, 512usize);
+        let m_pad8 = (rows + 7) & !7;
+        let x_f32 = det(rows * cols, 501, 1.2);
+        let d_x = cuda::weights::upload_f32s(&ctx, &x_f32)?;
+        let d_bf = cuda::runtime::DeviceBuffer::alloc(&ctx, rows * cols * 2)?;
+        let fp4_bytes = m_pad8 * (cols / 2);
+        let sf_bytes = m_pad8 * (cols / 16) + m_pad8 * 4;
+        let d_fp4_a = cuda::runtime::DeviceBuffer::alloc(&ctx, fp4_bytes)?;
+        let d_sf_a = cuda::runtime::DeviceBuffer::alloc(&ctx, sf_bytes)?;
+        let d_fp4_b = cuda::runtime::DeviceBuffer::alloc(&ctx, fp4_bytes)?;
+        let d_sf_b = cuda::runtime::DeviceBuffer::alloc(&ctx, sf_bytes)?;
+        let mut ea = cuda::params::Dory2ElemArgs {
+            x: d_x.ptr(),
+            out_bf16: d_bf.ptr(),
+            rows: rows as i32,
+            dim: cols as i32,
+            op: 3, // DORY2_OP_RELU2
+            ..Default::default()
+        };
+        let mut qa = cuda::params::QscQuantXArgs {
+            x_bf16: d_bf.ptr(),
+            x_q8: d_fp4_a.ptr(),
+            x_ds: d_sf_a.ptr(),
+            rows: rows as i32,
+            cols: cols as i32,
+        };
+        let mut qb = cuda::params::QscQuantXArgs {
+            x_bf16: d_x.ptr(),
+            x_q8: d_fp4_b.ptr(),
+            x_ds: d_sf_b.ptr(),
+            rows: rows as i32,
+            cols: cols as i32,
+        };
+        unsafe {
+            kernels.launch("d2_elem", &cuda::runtime::LaunchConfig::new([rows as u32, 1, 1], [64, 1, 1], &stream), &mut ea)?;
+            kernels.launch("qsc_quant_x_nvfp4_sm120", &cuda::runtime::LaunchConfig::new([m_pad8 as u32, 1, 1], [32, 1, 1], &stream), &mut qa)?;
+            kernels.launch("d2_relu2_nvfp4_sm120", &cuda::runtime::LaunchConfig::new([m_pad8 as u32, 1, 1], [32, 1, 1], &stream), &mut qb)?;
+        }
+        stream.synchronize()?;
+        let (mut fa, mut fb) = (vec![0u8; fp4_bytes], vec![0u8; fp4_bytes]);
+        let (mut sa, mut sb) = (vec![0u8; sf_bytes], vec![0u8; sf_bytes]);
+        d_fp4_a.read(0, &mut fa)?;
+        d_fp4_b.read(0, &mut fb)?;
+        d_sf_a.read(0, &mut sa)?;
+        d_sf_b.read(0, &mut sb)?;
+        assert_eq!(fa, fb, "d2_relu2_nvfp4_sm120 fp4 codes must be bit-exact with RELU2 + qsc_quant_x_nvfp4_sm120");
+        assert_eq!(sa, sb, "d2_relu2_nvfp4_sm120 scales must be bit-exact with RELU2 + qsc_quant_x_nvfp4_sm120");
     }
 
     // 3. `step_greedy` matches `argmax(&step())` on the toy engine.

@@ -2792,3 +2792,22 @@ pub struct Dory2GemvArgs {
 }
 const _: () = assert!(std::mem::size_of::<Dory2GemvArgs>() == 32);
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Dory2AdapterArgs {
+    pub ad_raw: u64,       // f32 [rank]
+    pub gate: u64,         // f32 [rank]
+    pub y_in: u64,         // f32 [dim]
+    pub codes: u64,        // i8 [dim, rank] (Q8_0)
+    pub params: u64,       // f16 [dim, rank/32]
+    pub tensor_sc: u64,    // optional f32 [1]
+    pub out_f32: u64,      // optional f32 [dim]
+    pub out_bf16: u64,     // optional bf16 [dim]
+    pub out_q8: u64,       // optional i8 [dim]
+    pub out_ds: u64,       // optional float2 [dim/16]
+    pub dim: i32,
+    pub rank: i32,
+}
+const _: () = assert!(std::mem::size_of::<Dory2AdapterArgs>() == 88);
+unsafe impl KernelArgs for Dory2AdapterArgs {}
+
