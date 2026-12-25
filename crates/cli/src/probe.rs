@@ -2023,6 +2023,40 @@ mod tests {
     }
 
     #[test]
+    fn dory2_runs_on_dgx_spark_and_matches_the_catalog() {
+        let gb10 = mock_sm121_host("NVIDIA GB10", 128.0, 115.2, "nvidia-dgx-spark");
+        for ctx in [32_768, 262_144] {
+            let entries = evaluate_fit(&gb10, &ProbeOptions { ctx, ..Default::default() });
+            let row = |quant: &str| {
+                entries
+                    .iter()
+                    .find(|e| e.model.id == "dory2-4b" && e.quant.name == quant)
+                    .unwrap_or_else(|| panic!("missing dory2-4b/{quant} on DGX Spark at ctx={ctx}"))
+            };
+            let nv = row("NVFP4 (mixed)");
+            assert_eq!(nv.status, FitStatus::Recommended, "NVFP4 (mixed) at ctx={ctx}: {:?}", nv.status);
+            assert_eq!(nv.tp, 1);
+            let bf16 = row("BF16");
+            assert!(bf16.status.runnable(), "BF16 at ctx={ctx}: {:?}", bf16.status);
+            assert_ne!(bf16.status, FitStatus::StreamingMoe);
+            assert_eq!(bf16.tp, 1);
+        }
+        // The catalog rows and this probe stay in lockstep: only `apple-silicon` and
+        // `nvidia-dgx-spark` list Dory 2.0.
+        let n1x = mock_sm121_host("NVIDIA N1X", 128.0, 115.2, "nvidia-n1x");
+        let ampere = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 1);
+        let blackwell = mock_cuda_pair("RTX PRO 6000 Blackwell", 96.0, (12, 0), "nvidia-blackwell", 1);
+        for host in [&n1x, &ampere, &blackwell] {
+            let entries = evaluate_fit(host, &ProbeOptions { ctx: 32_768, show_all: true, ..Default::default() });
+            assert!(
+                entries.iter().all(|e| e.model.id != "dory2-4b"),
+                "dory2-4b listed on {}",
+                host.matched_target_id.unwrap_or("?")
+            );
+        }
+    }
+
+    #[test]
     fn mac_64gb_too_small_for_nemochonk() {
         let host = mock_mac(64.0, 48.0);
         let entries = evaluate_fit(&host, &ProbeOptions { show_all: true, ctx: 32_768, ..Default::default() });
