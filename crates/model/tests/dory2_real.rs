@@ -481,3 +481,69 @@ fn dory2_gpu_matches_llama() {
     assert!(failed.is_empty(), "Metal cases outside tolerance: {failed:?}");
 }
 
+/// Largest allowed |Metal - CPU| logprob of the fixture's token after a prompt
+/// fed one token at a time.
+#[cfg(feature = "vulkan")]
+const STEP_LOGPROB_TOL: f32 = 0.001;
+
+/// The `chat_thinking` prompts fed one token at a time. One-token batches use
+/// f32 matrix-vector multiplies in both engines, so unlike batched prefill no
+/// f16 operand rounding separates them and the limit can be tighter.
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "needs the real model and a GPU: set DORY2_GGUF"]
+fn dory2_metal_steps_match_cpu() {
+    use model::dory2::Dory2KvMode;
+    use model::dory2_gpu::{Dory2Gpu, Dory2Opts};
+    use sidecar::Sidecar;
+
+    let all = cases();
+    let chosen: Vec<&Case> = all.iter().filter(|c| c.name.starts_with("chat_thinking_")).collect();
+    assert_eq!(chosen.iter().map(|c| c.loops).collect::<Vec<_>>(), [1, 2, 3, 4], "chat_thinking cases");
+    let last_logprob = |eng: &mut dyn Forward, c: &Case| -> f32 {
+        eng.start(c.loops);
+        let mut logits = Vec::new();
+        for &id in &c.prompt {
+            logits = eng.batch(&[id]);
+        }
+        logits[c.generated[0] as usize] - score(&logits).1
+    };
+
+    // The engine is dropped before the CPU reference opens the model.
+    let metal: Vec<f32> = {
+        let gpu = match vk::Gpu::new() {
+            Ok(g) if g.coopmat.supported => g,
+            Ok(_) => {
+                eprintln!("skip: no simdgroup-matrix support (LUNATIC_WMMA=0 or pre-Apple7 GPU)");
+                return;
+            }
+            Err(e) => {
+                eprintln!("skip: no GPU ({e})");
+                return;
+            }
+        };
+        let path = PathBuf::from(std::env::var("DORY2_GGUF").expect("DORY2_GGUF"));
+        let g = Gguf::open(&path).unwrap();
+        let qsc = path.with_extension("qsc");
+        if Sidecar::open(&qsc).map_or(true, |s| s.needs_rebuild(&g)) {
+            println!("building sidecar {}", qsc.display());
+            sidecar::build(&g, &qsc, 16384).unwrap();
+        }
+        let sc = Sidecar::open(&qsc).unwrap();
+        let opts = Dory2Opts { ctx: 1024, loops: 1, max_loops: 4, kv_mode: Dory2KvMode::PerLoop, chunk: METAL_CHUNK };
+        let mut e = Dory2Gpu::new(&gpu, &g, &sc, opts).unwrap();
+        chosen.iter().map(|c| last_logprob(&mut GpuRun { gpu: &gpu, e: &mut e }, c)).collect()
+    };
+
+    let cpu = real_cpu(true);
+    let mut failed = Vec::new();
+    for (c, &m) in chosen.iter().zip(&metal) {
+        let r = last_logprob(&mut CpuRun::new(&cpu), c);
+        let d = (m - r).abs();
+        println!("{} ({} steps): Metal logprob {m:.6}, CPU {r:.6}, diff {d:.6}", c.name, c.prompt.len());
+        if !(d <= STEP_LOGPROB_TOL) {
+            failed.push(c.name.clone());
+        }
+    }
+    assert!(failed.is_empty(), "one-token steps outside {STEP_LOGPROB_TOL}: {failed:?}");
+}
