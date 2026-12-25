@@ -24,7 +24,7 @@ use crate::dory2::{
     dory2_memory_bytes, gdp_dims, tensor_f32, Dory2CondTables, Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2Quant,
     Dory2Visit, DORY2_ANCHOR_RING, DORY2_LAST_LOOP_UNSUPPORTED, L2_EPS,
 };
-pub(crate) use crate::dory2::{build_cond_table, CondOffK, LayerOff, LoopOff};
+pub(crate) use crate::dory2::{build_cond_table, CondOffK, LayerOff};
 pub use crate::dory2::{Dory2Opts, DORY2_DEFAULT_CHUNK};
 use crate::sample::{accept_or_resample_f32, argmax, sample as sample_tok, Rng, SampleCfg};
 use anyhow::{bail, ensure, Context, Result};
@@ -996,6 +996,7 @@ impl Dory2Gpu {
         if opts.kv_mode == Dory2KvMode::LastLoop {
             bail!(DORY2_LAST_LOOP_UNSUPPORTED);
         }
+        ensure!(quant != Dory2Quant::Native, "Dory 2 --quant native is only supported by the CUDA engine");
         let cfg = Dory2Config::from_gguf(g)?;
         ensure!(
             (1..=cfg.max_loops).contains(&opts.max_loops),
@@ -1063,13 +1064,13 @@ impl Dory2Gpu {
         }
 
         let trunk_wf = match quant {
-            Dory2Quant::Bf16 => Wfmt::Bf16,
+            Dory2Quant::Bf16 | Dory2Quant::Native => Wfmt::Bf16,
             Dory2Quant::Q8_0 => Wfmt::Q8_0,
             Dory2Quant::Q4_1 => Wfmt::Q4_1,
         };
         // Keep small adapters, `state_update` and `output.weight` in Q8_0 under `--quant q4_1`.
         let fine_wf = match quant {
-            Dory2Quant::Bf16 => Wfmt::Bf16,
+            Dory2Quant::Bf16 | Dory2Quant::Native => Wfmt::Bf16,
             Dory2Quant::Q8_0 | Dory2Quant::Q4_1 => Wfmt::Q8_0,
         };
         let n_mlp = c.layers.iter().filter(|&&k| k == Dory2LayerKind::Mlp).count();

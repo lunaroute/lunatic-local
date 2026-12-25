@@ -948,31 +948,31 @@ impl Dory2CondTables {
 
 /// Offsets (in floats) of one layer visit's conditioning in the table.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LayerOff {
-    pub(crate) gamma: u32,
-    pub(crate) beta: u32,
-    pub(crate) gate: u32,
-    pub(crate) adapter_gate: u32,
+pub struct LayerOff {
+    pub gamma: u32,
+    pub beta: u32,
+    pub gate: u32,
+    pub adapter_gate: u32,
 }
 
-pub(crate) struct LoopOff {
-    pub(crate) entry_gamma: u32,
-    pub(crate) entry_beta: u32,
-    pub(crate) input_mix: u32,
-    pub(crate) exit_gate: u32,
+pub struct LoopOff {
+    pub entry_gamma: u32,
+    pub entry_beta: u32,
+    pub input_mix: u32,
+    pub exit_gate: u32,
     /// One per recurrent-block layer.
-    pub(crate) layers: Vec<LayerOff>,
+    pub layers: Vec<LayerOff>,
 }
 
-pub(crate) struct CondOffK {
-    pub(crate) loops: Vec<LoopOff>,
+pub struct CondOffK {
+    pub loops: Vec<LoopOff>,
     /// One per output-block layer.
-    pub(crate) output: Vec<LayerOff>,
+    pub output: Vec<LayerOff>,
 }
 
 /// The conditioning table: every vector for every loop count up to
 /// `max_loops`, and where each one starts.
-pub(crate) fn build_cond_table(cfg: &Dory2Config, tables: &Dory2CondTables, max_loops: usize) -> (Vec<f32>, Vec<CondOffK>) {
+pub fn build_cond_table(cfg: &Dory2Config, tables: &Dory2CondTables, max_loops: usize) -> (Vec<f32>, Vec<CondOffK>) {
     let mut tab: Vec<f32> = Vec::new();
     let mut put = |v: &[f32]| -> u32 {
         let o = tab.len() as u32;
@@ -2558,5 +2558,12 @@ mod cond_table_tests {
         let loop_cond = 3 * d + if cfg.input_mixing { d } else { 0 };
         let per_k = |k: u32| (k * cfg.n_recurrent as u32 + cfg.n_output as u32) * (3 * d + r) + k * loop_cond;
         assert_eq!(per_k(1) + per_k(2), tab.len() as u32);
+        // The offsets index the f32 vectors they were built from.
+        let first = &tables.for_loops(1).loops[0].layers[0];
+        let off = offs[0].loops[0].layers[0];
+        assert_eq!(&tab[off.gamma as usize..][..d as usize], first.gamma.as_slice());
+        assert_eq!(&tab[off.beta as usize..][..d as usize], first.beta.as_slice());
+        assert_eq!(&tab[off.gate as usize..][..d as usize], first.gate.as_slice());
+        assert_eq!(&tab[off.adapter_gate as usize..][..r as usize], first.adapter_gate.as_slice());
     }
 }
