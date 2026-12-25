@@ -51,6 +51,14 @@ fn loops(eng: &Arc<Mutex<Engine>>) -> (u8, u8, u8) {
 
 #[test]
 fn dory2_cuda_live_http() -> anyhow::Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        assert!(
+            std::env::var("LUNATIC_REQUIRE_GPU").is_err(),
+            "LUNATIC_REQUIRE_GPU is set, but no CUDA GPU is available"
+        );
+        eprintln!("skipping dory2_cuda_live_http: no CUDA GPU available");
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     let opts = Dory2ToyOpts { seed: 11, logit_bias: Some((X_TOKEN, 100.0)) };
 
