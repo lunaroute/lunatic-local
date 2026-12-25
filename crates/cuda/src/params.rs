@@ -2753,7 +2753,7 @@ pub struct Dory2AttnArgs {
 }
 const _: () = assert!(std::mem::size_of::<Dory2AttnArgs>() == 112);
 
-impl_kargs!(Dory2ElemArgs, Dory2GdpArgs, Dory2AttnArgs, Dory2SparseArgs);
+impl_kargs!(Dory2ElemArgs, Dory2GdpArgs, Dory2AttnArgs, Dory2SparseArgs, Dory2GemvArgs);
 
 /// `ReLU²`-sparse `ffn_down` for `M = 1` decode (`d2_sparse_compact` / `d2_ffn_down_sparse`).
 #[repr(C)]
@@ -2762,7 +2762,7 @@ pub struct Dory2SparseArgs {
     pub x: DPtr,       // f32 [n_ff] (compact input)
     pub out: DPtr,     // f32 [dim] (gemv output)
     pub out_idx: DPtr, // u32 [n_ff] active input indices
-    pub out_val: DPtr, // bf16 [n_ff] active values
+    pub out_val: DPtr, // f32 [n_ff] active values
     pub cnt: DPtr,     // u32 [1] active count
     pub w: DPtr,       // bf16 [n_ff, dim] transposed `ffn_down`
     pub part: DPtr,    // f32 [sk, dim] split-K partials (when `sk > 1`)
@@ -2772,3 +2772,17 @@ pub struct Dory2SparseArgs {
     pub pad: i32,
 }
 const _: () = assert!(std::mem::size_of::<Dory2SparseArgs>() == 72);
+
+/// `y = W x` with `W` a raw BF16 matrix (`[n, k]`) and an F32 activation row
+/// (`d2_bf16_gemv_f32x`, the `M = 1` exact-precision path for BF16 weights).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dory2GemvArgs {
+    pub w: DPtr,   // bf16 [n, k], row-major
+    pub x: DPtr,   // f32 [k]
+    pub out: DPtr, // f32 [n]
+    pub n: i32,
+    pub k: i32,
+}
+const _: () = assert!(std::mem::size_of::<Dory2GemvArgs>() == 32);
+

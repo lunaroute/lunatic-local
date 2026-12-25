@@ -102,7 +102,7 @@ struct Dory2SparseArgs {
     const float* x;       // f32 [n_ff] (compact input)
     float* out;           // f32 [dim] (gemv output)
     uint32_t* out_idx; // u32 [n_ff] active indices
-    bf16_t* out_val;   // bf16 [n_ff] active values
+    float* out_val;    // f32 [n_ff] active values
     uint32_t* cnt;        // u32 [1] active count
     const bf16_t* w;      // bf16 [n_ff, dim] transposed `ffn_down`
     float* part;          // f32 [sk, dim] split-K partials
@@ -112,6 +112,16 @@ struct Dory2SparseArgs {
     int32_t pad;
 };
 static_assert(sizeof(Dory2SparseArgs) == 72, "Dory2SparseArgs ABI mismatch");
+
+struct Dory2GemvArgs {
+    const bf16_t* w; // bf16 [n, k]
+    const float* x;  // f32 [k]
+    float* out;      // f32 [n]
+    int32_t n;
+    int32_t k;
+};
+static_assert(sizeof(Dory2GemvArgs) == 32, "Dory2GemvArgs ABI mismatch");
+
 
 // As ggml's CPU softplus.
 LF_DEV float d2_softplus(float x) { return x > 20.f ? x : log1pf(expf(x)); }
@@ -765,7 +775,7 @@ LF_KERNEL(d2_sparse_compact, Dory2SparseArgs) {
         if (nz) {
             const uint pos = running + off + (uint)__popc(mask & ((1u << lane) - 1u));
             a.out_idx[pos] = i;
-            a.out_val[pos] = lf_tobf(v);
+            a.out_val[pos] = v;
         }
         running += total;
         __syncthreads();
@@ -789,7 +799,7 @@ LF_KERNEL(d2_ffn_down_sparse, Dory2SparseArgs) {
     const int64_t d = a.dim;
     const bf16_t* wt = a.w;
     const uint32_t* idx = a.out_idx;
-    const bf16_t* val = a.out_val;
+    const float* val = a.out_val;
     float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
     uint k = k0;
     for (; k + 3u < k1; k += 4u) {
@@ -798,13 +808,13 @@ LF_KERNEL(d2_ffn_down_sparse, Dory2SparseArgs) {
         const bf16_t w1 = wt[(int64_t)r1 * d + c];
         const bf16_t w2 = wt[(int64_t)r2 * d + c];
         const bf16_t w3 = wt[(int64_t)r3 * d + c];
-        acc0 = fmaf(lf_bf(w0), lf_bf(val[k]), acc0);
-        acc1 = fmaf(lf_bf(w1), lf_bf(val[k + 1u]), acc1);
-        acc2 = fmaf(lf_bf(w2), lf_bf(val[k + 2u]), acc2);
-        acc3 = fmaf(lf_bf(w3), lf_bf(val[k + 3u]), acc3);
+        acc0 = fmaf(lf_bf(w0), val[k], acc0);
+        acc1 = fmaf(lf_bf(w1), val[k + 1u], acc1);
+        acc2 = fmaf(lf_bf(w2), val[k + 2u], acc2);
+        acc3 = fmaf(lf_bf(w3), val[k + 3u], acc3);
     }
     for (; k < k1; ++k) {
-        acc0 = fmaf(lf_bf(wt[(int64_t)idx[k] * d + c]), lf_bf(val[k]), acc0);
+        acc0 = fmaf(lf_bf(wt[(int64_t)idx[k] * d + c]), val[k], acc0);
     }
     const float acc = (acc0 + acc1) + (acc2 + acc3);
     if (sk == 1u) a.out[c] = acc;
@@ -819,3 +829,21 @@ LF_KERNEL(d2_sparse_reduce, Dory2SparseArgs) {
     for (int s = 0; s < a.sk; ++s) acc += a.part[(int64_t)s * a.dim + c];
     a.out[c] = acc;
 }
+
+
+/// `out[n] = Σ_k w[n, k] * x[k]` with a raw BF16 weight matrix and an F32
+/// activation row (exact `bf16 × f32 -> f32`), one warp per output row.
+LF_KERNEL(d2_bf16_gemv_f32x, Dory2GemvArgs) {
+    const uint n = (uint)a.n;
+    const uint kdim = (uint)a.k;
+    const uint wid = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    const uint lane = (uint)threadIdx.x & 31u;
+    if (wid >= n) return;
+    const bf16_t* w = a.w + (int64_t)wid * kdim;
+    float acc = 0.f;
+    for (uint k = lane; k < kdim; k += 32u) acc = fmaf(lf_bf(w[k]), a.x[k], acc);
+    acc = lf_warp_sum(acc);
+    if (lane == 0u) a.out[wid] = acc;
+}
+
+

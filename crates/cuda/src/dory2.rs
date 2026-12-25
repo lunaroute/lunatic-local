@@ -506,6 +506,10 @@ impl Act {
     }
 
     /// `(bf16, q8, ds)` pointers for row `row0` (q8/ds are 0 when unused).
+    fn x_f32(&self, row0: usize) -> u64 {
+        self.f32.ptr() + (row0 * self.cols * 4) as u64
+    }
+
     fn x_ptrs(&self, row0: usize) -> (u64, u64, u64) {
         let bf = self.bf16.ptr() + (row0 * self.cols * 2) as u64;
         if self.quant {
@@ -598,7 +602,7 @@ impl Dory2Scratch {
             pre: Act::new(ctx, cap, vd, quant)?,
             splitk: alloc(D2_SPLITK_BYTES)?,
             sp_idx: alloc(cfg.n_ff * 4)?,
-            sp_val: alloc(cfg.n_ff * 2)?,
+            sp_val: alloc(cfg.n_ff * 4)?,
             sp_cnt: alloc(16)?,
             sp_part: alloc(D2_SPARSE_SK as usize * d * 4)?,
             gdp_state: alloc((instances * gdp_state_stride * 4).max(16))?,
@@ -694,6 +698,8 @@ pub struct Dory2Cuda {
     sc: Dory2Scratch,
     d_cond: DeviceBuffer,
     cond_offs: Vec<CondOffK>,
+    /// `LUNATIC_DORY_F32X=0` disables the exact `bf16 × f32` `M = 1` GEMV for BF16 weights.
+    f32x_off: bool,
 }
 
 impl Dory2Cuda {
@@ -832,6 +838,7 @@ impl Dory2Cuda {
             sc: scratch,
             d_cond,
             cond_offs,
+            f32x_off: std::env::var("LUNATIC_DORY_F32X").ok().as_deref() == Some("0"),
         };
         e.zero_lane()?;
         Ok(e)
@@ -1361,29 +1368,38 @@ impl Dory2Cuda {
         if need_q8 { (b, q, d) } else { (b, 0, 0) }
     }
 
-    fn launch_proj(&self, w: &QscLinear, act: &Act, row0: usize, out: u64, m: usize) -> Result<()> {
+    /// One matrix `y = W x`. At `M = 1` a BF16 weight takes the exact `bf16 × f32`
+    /// GEMV (`d2_bf16_gemv_f32x`, F32 activations, no BF16 rounding); every other
+    /// format/m goes through `QscLinear::launch_prequant_ex`.
+    fn launch_linear(&self, w: &QscLinear, act: &Act, row0: usize, out: u64, m: usize) -> Result<()> {
+        if m == 1 && w.canonical == Canonical::Bf16 && !self.f32x_off {
+            let mut ga = crate::params::Dory2GemvArgs {
+                w: w.codes.ptr(),
+                x: act.x_f32(row0),
+                out,
+                n: w.rows as i32,
+                k: w.cols as i32,
+            };
+            return unsafe {
+                self.kernels.launch(
+                    "d2_bf16_gemv_f32x",
+                    &LaunchConfig::new([(w.rows as u32).div_ceil(8), 1, 1], [256, 1, 1], &self.stream),
+                    &mut ga,
+                )
+            };
+        }
         let (b, q, d) = self.act_q8(w, act, row0, m);
         let sk = Some((self.sc.splitk.ptr(), self.sc.splitk.len()));
         w.launch_prequant_ex(&self.kernels, &self.stream, b, q, d, out, m, 1, 0.0, 0, sk)
     }
 
+    fn launch_proj(&self, w: &QscLinear, act: &Act, row0: usize, out: u64, m: usize) -> Result<()> {
+        self.launch_linear(w, act, row0, out, m)
+    }
+
     fn launch_group(&self, g: &ProjGroup, act: &Act, row0: usize, m: usize) -> Result<()> {
-        let sk = Some((self.sc.splitk.ptr(), self.sc.splitk.len()));
         for (i, lin) in g.linears.iter().enumerate() {
-            let (b, q, d) = self.act_q8(lin, act, row0, m);
-            lin.launch_prequant_ex(
-                &self.kernels,
-                &self.stream,
-                b,
-                q,
-                d,
-                g.outs[i].ptr(),
-                m,
-                1,
-                0.0,
-                0,
-                sk,
-            )?;
+            self.launch_linear(lin, act, row0, g.outs[i].ptr(), m)?;
         }
         Ok(())
     }
