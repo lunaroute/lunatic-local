@@ -935,11 +935,11 @@ enum Cmd<'a> {
     Copy(&'a Buf, &'a Buf, u64),
 }
 
-/// Commands per GPU submission for multi-token batches on Vulkan. Each submission is a sync point, so
-/// splitting between commands (which never rely on `bar == false` across a split: the remainder
-/// tiles that use it write disjoint token ranges) only costs the submit. One 512-token batch runs
-/// ~3 s as a single job, past the amdgpu `lockup_timeout` default of 2000 ms that resets the GPU.
-#[cfg(not(target_os = "macos"))]
+/// Commands per GPU submission for multi-token batches on Vulkan (Metal submits the whole batch).
+/// Each submission is a sync point, so splitting between commands (which never rely on `bar == false`
+/// across a split: the remainder tiles that use it write disjoint token ranges) only costs the submit.
+/// One 512-token batch runs ~3 s as a single job, past the amdgpu `lockup_timeout` default of
+/// 2000 ms that resets the GPU.
 const BATCH_SUBMIT_ITEMS: usize = 32;
 
 /// One submission for the whole batch. `DORY2_DEBUG_STEP=1` submits the commands one at a time and
