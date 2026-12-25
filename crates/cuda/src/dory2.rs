@@ -824,7 +824,8 @@ impl Dory2Cuda {
     }
 
     /// What the last `eval_logits`, `eval_logits_batch` or `prime_prefix`
-    /// reused.
+    /// reused. After `eval_logits_batch` it describes the prefix prime, not the
+    /// last suffix.
     pub fn last_prefix_report(&self) -> PrefixReport {
         self.report.clone()
     }
@@ -897,11 +898,12 @@ impl Dory2Cuda {
     }
 
     /// Prime the lane with all of `prefix` and make sure an anchor holds it;
-    /// returns the tokens reused.
+    /// returns the tokens reused. Like Metal's `prime`, the prompt hints place
+    /// anchors inside the primed prefix too; the prefix end is anchored below.
     fn prime(&mut self, prefix: &[u32]) -> Result<usize> {
         let start = self.begin(prefix, true)?;
         if start < prefix.len() {
-            let _ = self.feed(&prefix[start..], false)?;
+            let _ = self.prefill_from(prefix, start, true, false)?;
         }
         let pinned = self.hints.base_end == Some(prefix.len());
         self.take_anchor(pinned)?;

@@ -44,7 +44,8 @@ const TOL_REL: f32 = 2e-2;
 /// (E=128, FF=256) the worst measured difference is 0.66 absolute (0.116 scaled)
 /// at K=2 for one token and 0.62 absolute (0.054 scaled) for four tokens at K=1;
 /// the `--bf16` cache against the same oracle measures 0.18 / 0.094. Every
-/// comparison also asserts the argmax is the +100-biased token.
+/// comparison also asserts the argmax is the +100-biased token; on its own that
+/// only guards catastrophic error (the +100 bias dominates the row).
 const NATIVE_ABS: f32 = 1.0;
 const NATIVE_REL: f32 = 0.15;
 /// Bound between the `native` and the `--bf16` cache of the same toy: the two
@@ -676,6 +677,21 @@ fn dory2_cuda_prefix_anchors_restore_and_report() -> Result<()> {
     let mut cold3 = engine(ord, &t, opts(CTX, 2, 4, 4))?;
     let (cold_div, _) = cold3.eval_logits(&div)?;
     assert_identical("base_end anchor vs cold start", &lg_div, &cold_div);
+
+    // The same hint anchors inside a primed prefix: `prime_prefix` cuts at
+    // `base_end` and keeps the pinned anchor, so a later prompt sharing only
+    // the leading block restores it instead of running cold.
+    let mut e4 = engine(ord, &t, opts(CTX, 2, 4, 4))?;
+    e4.set_prompt_hints(PromptHints { base_end: Some(20), ..PromptHints::default() });
+    assert_eq!(e4.prime_prefix(&long, false)?, long.len() - 1);
+    assert_eq!(e4.reusable_prefix_len(&long), long.len() - 1);
+    let (lg_p, hit) = e4.eval_logits(&div)?;
+    assert_eq!(hit, 20, "prime_prefix must keep the pinned base_end anchor");
+    let report = e4.last_prefix_report();
+    assert_eq!(report.restored_tokens, 20);
+    let mut cold4 = engine(ord, &t, opts(CTX, 2, 4, 4))?;
+    let (cold_p, _) = cold4.eval_logits(&div)?;
+    assert_identical("base_end anchor after prime_prefix vs cold start", &lg_p, &cold_p);
     Ok(())
 }
 
