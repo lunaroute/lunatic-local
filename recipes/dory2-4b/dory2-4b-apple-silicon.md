@@ -84,26 +84,27 @@ Prefill and decode speed of `lunatic-local` and NVIDIA's llama.cpp build on the 
 
 | Loops | Engine | Prefill (tokens/s) | Decode (tokens/s) | Tokens generated |
 | ---: | :--- | :--- | :--- | ---: |
-| 1 | lunatic-local | 671 (670-674) | 48.2 (47.6-48.8) | 128 (128-128) |
-| 1 | llama.cpp | 1314 (1248-1326) | 53.8 (53.0-53.9) | 128 (128-128) |
-| 2 | lunatic-local | 455 (444-457) | 30.6 (27.5-33.8) | 128 (128-128) |
-| 2 | llama.cpp | 746 (718-860) | 30.3 (27.7-30.6) | 128 (128-128) |
-| 3 | lunatic-local | 345 (345-346) | 25.4 (18.9-26.1) | 128 (128-128) |
-| 3 | llama.cpp | 503 (475-589) | 21.4 (21.0-25.2) | 128 (128-128) |
-| 4 | lunatic-local | 279 (278-279) | 21.3 (21.0-21.4) | 128 (128-128) |
-| 4 | llama.cpp | 542 (484-558) | 23.4 (19.9-23.8) | 128 (128-128) |
+| 1 | lunatic-local | 1908 (1897-1921) | 66.6 (66.6-68.0) | 128 (128-128) |
+| 1 | llama.cpp | 1311 (1304-1318) | 53.1 (52.5-53.9) | 128 (128-128) |
+| 2 | lunatic-local | 1318 (1306-1319) | 46.8 (46.1-46.9) | 128 (128-128) |
+| 2 | llama.cpp | 913 (906-915) | 38.3 (37.3-38.3) | 128 (128-128) |
+| 3 | lunatic-local | 993 (993-996) | 35.6 (35.0-35.8) | 128 (128-128) |
+| 3 | llama.cpp | 691 (687-697) | 29.0 (28.8-29.0) | 128 (128-128) |
+| 4 | lunatic-local | 807 (804-810) | 29.4 (29.4-29.5) | 128 (128-128) |
+| 4 | llama.cpp | 561 (560-562) | 23.9 (23.9-24.1) | 128 (128-128) |
 
 These are measured figures, not estimates.
 
-- Machine: Apple M4 Max, 64 GB, macOS 26.7, measured on 2026-12-25.
-- `lunatic-local` 0.7.0 at commit 350ac58, release build with `--features metal`, started with `serve --ctx 4096` and `LUNATIC_DORY_LOOPS=K`.
+- Machine: Apple M4 Max (40-core GPU), 64 GB, macOS 26.7, High Power mode on a 94 W charger, measured on 2026-12-25.
+- `lunatic-local` 0.7.0 at commit 44172ec in `bf16`, release build with `--features metal`, started with `serve --ctx 4096` and `LUNATIC_DORY_LOOPS=K`.
 - llama.cpp: NVIDIA's fork at commit c7a2009, started with the settings in `tools/dory2_reference/README.md` plus `--cache-type-k f16 --cache-type-v f16 --flash-attn on`, `--ctx-size 4096`, `-b 512 -ub 512`, `--override-kv` for the loop count and `per_loop` cache mode, and `"cache_prompt": false` in each request.
 - Prompt: the 900 token ids of the `chat_long_loops1` case in `crates/model/tests/fixtures/dory2_llama_parity.json`, sent as a token-id array to `/v1/completions` on both engines. Generation: up to 128 new tokens, temperature 0, streamed.
 - Runs: for each loop count the engines alternated run by run (lunatic-local, llama.cpp, three times), with one server process alive at a time and a fresh process for every run. Each process received one 4-token warm-up request with a different prompt before the measured request, so the measured prompt started with no cached prefix.
 - Prefill tokens/s is 900 divided by the time from sending the request to the first streamed token. That time includes request handling and the first decode step. Decode tokens/s is the generated tokens minus one, divided by the time from the first to the last streamed token. Both are measured by the client the same way for both engines.
-- llama.cpp's own reported prompt and generation speeds agree with the client-side figures to within 1.2% for prefill and 0.02% for decode.
-- Load averages (1 minute) read immediately before each run: 3.5 to 5.9. Other work on the machine was not controlled beyond that, and the spread within some cells (for example decode at 2 and 3 loops) reflects it.
-- Reproduce with `tools/dory2_reference/bench.py`.
+- llama.cpp's own reported prompt and generation speeds agree with the client-side figures to within 0.8% for prefill and 0.2% for decode.
+- GPU clock: a run counts if the GPU averaged at least 1500 MHz over the measured request, sampled every 0.25 s (full clock 1578 MHz). The rule is the same for both engines. macOS lowered the clock in 10 of 34 runs (4 of `lunatic-local`, 6 of llama.cpp), to averages of 804 to 1480 MHz; those runs were repeated afterwards, outside the alternation. The 24 runs in the table averaged 1560 to 1578 MHz.
+- Load averages (1 minute) read immediately before each run: 2.7 to 19.7. Other work on the machine was not controlled. Runs were 75 to 90 seconds apart.
+- Reproduce with `tools/dory2_reference/bench.py`, which waits while the load average is above 6; that limit was lifted for these runs. It does not record the GPU clock.
 
 **Apple M4, 16 GB, macOS 26.6** (same prompt, method and `bench.py` settings, `lunatic-local` only, three runs per cell; spread under 1.5% in every cell; measured with zero-staging `device bfloat × device half` Metal 4 `MPP` prefill, register-resident DeltaProduct recurrence, recorded decode graph, exact `ReLU²` column-sparse `ffn_down`, `BurstEdit` `M <= 8` verification and `--quant`):
 
@@ -122,7 +123,7 @@ These are measured figures, not estimates.
 | 3 | `--quant q4_1` (`3.19 GiB`) | 237 (237-237) | 23.5 (23.4-23.8) | 3.80 s |
 | 4 | `--quant q4_1` (`3.19 GiB`) | 191 (191-191) | 19.2 (19.1-19.7) | 4.70 s |
 
-(The M4 Max table above was measured at commit `350ac58` before those kernel changes.) With OpenAI `"prediction"` (`BurstEdit`) on a 220-token Python refactor at 2 loops, lossless `bf16` reaches **`50.5 tok/s`** warm (`41.9 tok/s` cold including prefill) on the same 16 GB M4.
+With OpenAI `"prediction"` (`BurstEdit`) on a 220-token Python refactor at 2 loops, lossless `bf16` reaches **`50.5 tok/s`** warm (`41.9 tok/s` cold including prefill) on the same 16 GB M4.
 
 ### Benchmarking on Apple M5 / M5 Pro / M5 Max (`Apple10+` Neural Accelerators)
 
