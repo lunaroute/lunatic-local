@@ -447,7 +447,7 @@ pub fn estimate_dory2_hf_budget(dir: &Path, ctx: usize, bf16: bool) -> Result<Do
 
 const CACHE_TAG_BF16: &str = "bf16";
 const CACHE_TAG_NATIVE: &str = "native";
-const CACHE_STEM: &str = ".lunatic-dory2-v1";
+const CACHE_STEM: &str = ".lunatic-dory2-v2";
 const SIDECAR_ALIGN: u64 = 4096;
 const GGUF_ALIGN: u64 = 32;
 

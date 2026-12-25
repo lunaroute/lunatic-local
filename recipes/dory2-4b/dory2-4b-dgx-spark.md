@@ -41,7 +41,7 @@ hf download nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4 \
   --local-dir ~/Models/dory2-4b-nvfp4
 ```
 
-The directory is imported once into a cache pair (`.lunatic-dory2-v1.gguf` + `.lunatic-dory2-v1.qsc`; `--bf16` selects the `.lunatic-dory2-v1-bf16.*` pair). `$LUNATIC_QSC_CACHE_DIR` is checked first, so it overrides even a writable directory and the pair goes under `$LUNATIC_QSC_CACHE_DIR/<hash>`; otherwise the pair is written beside the directory when it is writable, and on a read-only directory it goes under `$XDG_CACHE_HOME/lunatic-local/qsc-cache` or `/tmp/lunatic-qsc-cache-<uid>`, keyed by the directory's path. The cache pair is not a loadable GGUF on its own: serve the directory.
+The directory is imported once into a cache pair (`.lunatic-dory2-v2.gguf` + `.lunatic-dory2-v2.qsc`; `--bf16` selects the `.lunatic-dory2-v2-bf16.*` pair). `$LUNATIC_QSC_CACHE_DIR` is checked first, so it overrides even a writable directory and the pair goes under `$LUNATIC_QSC_CACHE_DIR/<hash>`; otherwise the pair is written beside the directory when it is writable, and on a read-only directory it goes under `$XDG_CACHE_HOME/lunatic-local/qsc-cache` or `/tmp/lunatic-qsc-cache-<uid>`, keyed by the directory's path. The cache pair is not a loadable GGUF on its own: serve the directory.
 
 ## 3. Check memory, then serve
 
