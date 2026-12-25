@@ -2666,3 +2666,91 @@ pub struct GlimmerDf2Args {
     pub f1: f32,
 }
 const _: () = assert!(std::mem::size_of::<GlimmerDf2Args>() == 112);
+
+// ---------------------------------------------------------------------------
+// Dory 2 CUDA engine (`dory2_ops.cu`): kernel argument structs.
+// ---------------------------------------------------------------------------
+
+/// `d2_embed` and the `d2_elem` operation switch. Pointers are f32 rows
+/// `[rows, dim]` unless the operation says otherwise; `out_bf16`, `out_q8` and
+/// `out_ds` carry the `QscLinear` activation copies (0 = not written).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dory2ElemArgs {
+    pub x: DPtr,        // primary input (f32 rows, or token ids for `d2_embed`)
+    pub y: DPtr,        // second input: h_in (NORM mixing), s (RESID/SEAM), z (GATE_NORM), bf16 table (embed)
+    pub z: DPtr,        // third input: cur (SEAM_UPDATE)
+    pub w: DPtr,        // f32 vector [dim]: norm weight / state_update bias / exit gate / gate / ssm_norm
+    pub w2: DPtr,       // f32 vector [dim]: gamma (NORM cond) / softplus(state_alpha) / gate
+    pub w3: DPtr,       // f32 vector [dim]: beta (NORM cond)
+    pub w4: DPtr,       // f32 vector [dim]: input_mix (NORM mixing)
+    pub out: DPtr,      // f32 output [rows, dim] (0 = none)
+    pub out_bf16: DPtr, // bf16 output [rows, dim] (0 = none)
+    pub out_q8: DPtr,   // int8 output [rows, dim] (0 = none)
+    pub out_ds: DPtr,   // float2 output [rows, dim/16] (0 = none)
+    pub rows: i32,
+    pub dim: i32,
+    pub op: i32,        // `DORY2_OP_*`
+    pub flags: i32,     // NORM: bit 0 = cond (`y`/`w2`/`w3`), bit 1 = mixing (`y`/`w4`); RESID: bit 0 = gate `y` by `1 + w`
+    pub group: i32,     // GATE_NORM: group width (`vd / key_heads`)
+    pub eps: f32,
+    pub prior: f32,     // SEAM_EXIT: 1 at loop 0, else 0
+    pub y_stride: i32,  // GATE_NORM: row stride of `y` in f32 elements (0 = `dim`)
+}
+const _: () = assert!(std::mem::size_of::<Dory2ElemArgs>() == 120);
+
+/// DeltaProduct ops (`d2_gdp_conv`, `d2_gdp_prep`, `d2_gdp_recur`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dory2GdpArgs {
+    /// `[v | k | q | z | a | b]` row-0 pointers of the fused DeltaProduct
+    /// projection (each part's column offset folded in).
+    pub proj: [DPtr; 6],
+    pub conv_w: DPtr,   // f32 [conv_dim, conv_kernel]
+    pub tail: DPtr,     // f32 [(conv_kernel - 1) * conv_dim], oldest first, updated in place
+    pub conv: DPtr,     // f32 [rows, conv_dim]
+    pub ssm_a: DPtr,
+    pub dt_bias: DPtr,
+    pub decay: DPtr,    // f32 [rows, val_heads]
+    pub beta: DPtr,     // f32 [rows, householder * val_heads]
+    pub state: DPtr,    // f32 [val_heads * val_dim * key_dim], value-major
+    pub o: DPtr,        // f32 [rows, val_heads * val_dim]
+    pub pstride: [i32; 6], // f32 row strides of the six projection parts
+    pub rows: i32,
+    pub conv_dim: i32,
+    pub conv_kernel: i32,
+    pub householder: i32,
+    pub key_heads: i32,
+    pub key_dim: i32,
+    pub val_heads: i32,
+    pub val_dim: i32,
+}
+const _: () = assert!(std::mem::size_of::<Dory2GdpArgs>() == 176);
+
+/// Attention ops (`d2_kv_write`, `d2_attn_decode`, `d2_attn_reduce`, `d2_attn_prefill`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dory2AttnArgs {
+    pub q: DPtr,        // f32 [rows, ...], row stride `q_stride`
+    pub k: DPtr,        // f32, row stride `k_stride` (part offset folded in)
+    pub v: DPtr,        // f32, row stride `v_stride` (part offset folded in)
+    pub kv_cache: DPtr, // f16 pool `[slot][pos][2][n_kv][head_dim]`
+    pub out: DPtr,      // f32 output [rows, n_head * head_dim]
+    pub part_o: DPtr,   // decode partial outputs [split_k * n_head, head_dim]
+    pub part_ml: DPtr,  // decode partial (max, sum) [split_k * n_head, 2]
+    pub rows: i32,
+    pub pos0: i32,
+    pub q_stride: i32,
+    pub k_stride: i32,
+    pub v_stride: i32,
+    pub slot: i32,
+    pub kv_len: i32,    // ctx: tokens per KV cache
+    pub n_head: i32,
+    pub n_kv: i32,
+    pub head_dim: i32,
+    pub split_k: i32,
+    pub scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<Dory2AttnArgs>() == 104);
+
+impl_kargs!(Dory2ElemArgs, Dory2GdpArgs, Dory2AttnArgs);

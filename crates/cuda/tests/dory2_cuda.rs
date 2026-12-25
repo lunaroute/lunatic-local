@@ -1,0 +1,340 @@
+//! Synthetic parity suite for the native CUDA Dory 2.0 engine (`Dory2Cuda`) on
+//! the toy BF16 checkpoint, against the plain-CPU f32 reference (`Dory2Cpu`).
+//!
+//! Single-token calls compare against the exact CPU reference (`half_operands_in_batches:
+//! false`); multi-token batches run the CPU reference in half mode under the same batch
+//! partition and use a batch bound, as the Metal suite does. The `QscLinear` M=1
+//! path stages activations as BF16, so even a single token differs from the exact
+//! reference by up to `TOL_ABS + TOL_REL * |logit|`; every comparison
+//! asserts argmax agreement as well.
+#![cfg(feature = "cuda")]
+
+use anyhow::Result;
+use cuda::dory2::Dory2Cuda;
+use cuda::runtime::{init, Device};
+use gguf::Gguf;
+use model::dory2::{
+    write_toy_dory2_gguf, Dory2Config, Dory2Cpu, Dory2CpuOpts, Dory2CpuState, Dory2KvMode, Dory2Opts,
+    Dory2ToyOpts,
+};
+use sidecar::Sidecar;
+
+const CTX: usize = 64;
+/// Every layer's projection output token: the toy biases this token's logit by +100,
+/// so both engines must return it at every position.
+const X_TOKEN: u32 = 106;
+/// Parity bound against the CPU reference: `|gpu - cpu| <= TOL_ABS + TOL_REL *
+/// |cpu|`. Unlike the Metal engine's private f32-activation GEMV, every CUDA
+/// projection goes through `QscLinear`, whose BF16 path stages its activation
+/// vector as BF16 (2^-9 relative), so even a single token is not the CPU's
+/// exact-f32 arithmetic. On this 52-layer, width-96 toy that staging compounds
+/// to a measured worst difference of 0.15 (1 token, on a logit biased to ~82),
+/// 0.42 (20-token batch, logit ~117) and `|gpu - cpu| / (1 + |cpu|)` 3.6e-2 on
+/// near-zero logits; every comparison prints its measured figures. A real
+/// kernel error (the convolution tail stride, once) showed up at ~7.0 absolute.
+const TOL_ABS: f32 = 1e-1;
+const TOL_REL: f32 = 2e-2;
+/// Bound between two GPU runs that should be arithmetically identical (a cold
+/// engine vs one whose lane was reset, same batch partition).
+const EXACT_TOL: f32 = 1e-6;
+
+fn test_device_ord() -> Option<usize> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    let ord = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    if let Err(e) = init() {
+        if req {
+            panic!("CUDA required: {e}");
+        }
+        return None;
+    }
+    match Device::get(ord) {
+        Ok(_) => Some(ord),
+        Err(e) => {
+            if req {
+                panic!("CUDA device required: {e}");
+            }
+            None
+        }
+    }
+}
+
+struct Toy {
+    _dir: tempfile::TempDir,
+    g: Gguf,
+    sc: Sidecar,
+    cfg: Dory2Config,
+}
+
+fn toy() -> Toy {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("toy.gguf");
+    let cfg = write_toy_dory2_gguf(&path, &Dory2ToyOpts { seed: 11, logit_bias: Some((X_TOKEN, 100.0)) }).unwrap();
+    let g = Gguf::open(&path).unwrap();
+    sidecar::build(&g, &path.with_extension("qsc"), 4096).unwrap();
+    let sc = Sidecar::open(&path.with_extension("qsc")).unwrap();
+    Toy { _dir: dir, g, sc, cfg }
+}
+
+fn opts(ctx: usize, loops: usize, max_loops: usize, chunk: usize) -> Dory2Opts {
+    Dory2Opts { ctx, loops, max_loops, kv_mode: Dory2KvMode::PerLoop, chunk }
+}
+
+fn engine(ord: usize, t: &Toy, o: Dory2Opts) -> Result<Dory2Cuda> {
+    Dory2Cuda::open_on_device(Device::get(ord)?, &t.g, &t.sc, o.ctx, o.chunk, o)
+}
+
+fn cpu(t: &Toy, half: bool) -> Dory2Cpu {
+    Dory2Cpu::open(&t.g, Dory2CpuOpts { half_operands_in_batches: half }).unwrap()
+}
+
+fn argmax(v: &[f32]) -> usize {
+    v.iter().enumerate().fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &x)| if x > bv { (i, x) } else { (bi, bv) }).0
+}
+
+/// `(max |gpu - cpu|, max |gpu - cpu| / (1 + |cpu|))`, asserting every GPU
+/// logit is finite and the row lengths agree.
+fn diff_stats(what: &str, gpu: &[f32], cpu: &[f32]) -> (f32, f32) {
+    assert_eq!(gpu.len(), cpu.len(), "{what}: logit row lengths differ");
+    let mut abs = 0f32;
+    let mut scaled = 0f32;
+    for (i, (&g, &c)) in gpu.iter().zip(cpu).enumerate() {
+        assert!(g.is_finite(), "{what}: GPU logit {i} = {g}");
+        abs = abs.max((g - c).abs());
+        scaled = scaled.max((g - c).abs() / (1.0 + c.abs()));
+    }
+    (abs, scaled)
+}
+
+/// Assert `|gpu - cpu| <= abs_tol + rel_tol * |cpu|` elementwise (and by
+/// argmax when asked), printing the measured absolute and relative figures.
+fn assert_matches(what: &str, gpu: &[f32], cpu: &[f32], abs_tol: f32, rel_tol: f32, argmax_eq: bool) {
+    let (abs, scaled) = diff_stats(what, gpu, cpu);
+    eprintln!("{what}: max |gpu - cpu| = {abs:.6}, max |gpu - cpu|/(1+|cpu|) = {scaled:.6}");
+    if argmax_eq {
+        assert_eq!(argmax(gpu), argmax(cpu), "{what}: argmax differs ({:?} vs {:?})", argmax(gpu), argmax(cpu));
+    }
+    let worst = gpu
+        .iter()
+        .zip(cpu)
+        .fold(f32::NEG_INFINITY, |m, (&g, &c)| m.max((g - c).abs() - rel_tol * c.abs()));
+    assert!(
+        worst <= abs_tol,
+        "{what}: |gpu - cpu| - {rel_tol} * |cpu| = {worst:.6} exceeds {abs_tol:.3} (abs {abs:.6}, scaled {scaled:.6})"
+    );
+}
+
+/// Two GPU runs of the same arithmetic (same batch partition, same loop count,
+/// one cold engine vs one whose lane was reset) must agree exactly.
+fn assert_identical(what: &str, a: &[f32], b: &[f32]) {
+    let (abs, _) = diff_stats(what, a, b);
+    eprintln!("{what}: max |a - b| = {abs:.6}");
+    assert_eq!(argmax(a), argmax(b), "{what}: argmax differs");
+    assert!(abs <= EXACT_TOL, "{what}: max |a - b| = {abs:.6} exceeds {EXACT_TOL:e}");
+}
+
+fn cpu_last(c: &Dory2Cpu, st: &mut Dory2CpuState, ids: &[u32]) -> Vec<f32> {
+    c.eval_last(st, ids).unwrap()
+}
+
+/// Feed `ids` to the CPU reference in the batches given by the interior `bounds`.
+fn cpu_partitioned(c: &Dory2Cpu, st: &mut Dory2CpuState, ids: &[u32], bounds: &[usize]) -> Vec<f32> {
+    let mut cuts = vec![0];
+    cuts.extend_from_slice(bounds);
+    cuts.push(ids.len());
+    let mut last = Vec::new();
+    for w in cuts.windows(2) {
+        last = cpu_last(c, st, &ids[w[0]..w[1]]);
+    }
+    last
+}
+
+/// Twenty byte-token ids (ids 0-17 are control and marker tokens).
+fn prompt() -> Vec<u32> {
+    b"The quick brown fox!".iter().map(|&b| 18 + b as u32).collect()
+}
+
+/// A different short prompt sharing no prefix with [`prompt`].
+fn other_prompt() -> Vec<u32> {
+    b"Zzz".iter().map(|&b| 18 + b as u32).collect()
+}
+
+#[test]
+fn dory2_cuda_eval_logits_matches_cpu_at_each_loop_count() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let t = toy();
+    let p = prompt();
+    let exact = cpu(&t, false);
+    let half = cpu(&t, true);
+    let mut worst_dec = 0f32;
+    let mut worst_batch = 0f32;
+    for k in 1..=4usize {
+        let mut e = engine(ord, &t, opts(CTX, k, 4, 32))?;
+        // Single token: the exact M=1 decode path against the exact CPU reference.
+        let mut st_exact = exact.new_state(k);
+        let (lg1, reused) = e.eval_logits(&p[..1])?;
+        assert_eq!(reused, 0, "K={k}: first token must be cold");
+        let c1 = cpu_last(&exact, &mut st_exact, &p[..1]);
+        assert_matches(&format!("K={k} 1 token"), &lg1, &c1, TOL_ABS, TOL_REL, true);
+        assert_eq!(argmax(&lg1), X_TOKEN as usize, "K={k} 1 token: biased token must win");
+        worst_dec = worst_dec.max(diff_stats("1 tok", &lg1, &c1).1);
+
+        // Six tokens in one batch against the half-mode CPU reference, same partition.
+        e.reset_state()?;
+        let mut st_half = half.new_state(k);
+        let (lg6, reused) = e.eval_logits(&p[..6])?;
+        assert_eq!(reused, 0, "K={k}: after reset_state the prompt must be cold");
+        let c6 = cpu_last(&half, &mut st_half, &p[..6]);
+        assert_matches(&format!("K={k} 6 tokens"), &lg6, &c6, TOL_ABS, TOL_REL, true);
+        assert_eq!(argmax(&lg6), X_TOKEN as usize, "K={k} 6 tokens: biased token must win");
+        worst_batch = worst_batch.max(diff_stats("6 tok", &lg6, &c6).0);
+        assert_eq!(e.loops(), k);
+        assert_eq!(e.max_loops(), 4);
+        assert_eq!(e.slot_ctx_cap(), CTX);
+    }
+    eprintln!("measured: worst 1-token scaled diff {worst_dec:.6}, worst 6-token abs diff {worst_batch:.6}");
+    Ok(())
+}
+
+#[test]
+fn dory2_cuda_chunked_prefill_carries_state_and_kv() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let t = toy();
+    let p = prompt(); // 20 tokens
+    assert_eq!(p.len(), 20);
+    let half = cpu(&t, true);
+    let k = 2usize;
+
+    // Engine A: chunk 8 -> batches 8, 8, 4. Engine B: chunk 32 -> one batch of 20.
+    let mut a = engine(ord, &t, opts(CTX, k, 4, 8))?;
+
+    let mut st_chunked = half.new_state(k);
+    let (mut logits_a, _) = a.eval_logits(&p)?;
+    let mut cpu_a = cpu_partitioned(&half, &mut st_chunked, &p, &[8, 16]);
+    assert_matches("K=2 chunked 20-token prompt", &logits_a, &cpu_a, TOL_ABS, TOL_REL, true);
+
+    let mut b = Dory2Cuda::open_default(&t.g, &t.sc, CTX, 32, ord as u32)?;
+    b.set_loops(k)?;
+    let mut st_one = half.new_state(k);
+    let (mut logits_b, hit) = b.eval_logits(&p)?;
+    assert_eq!(hit, 0, "one-part engine must start cold");
+    let mut cpu_b = cpu_partitioned(&half, &mut st_one, &p, &[]);
+    assert_matches("K=2 one-part 20-token prompt", &logits_b, &cpu_b, TOL_ABS, TOL_REL, true);
+
+    // Chunked and one-part prefill of the same tokens agree (partitions differ, so
+    // the bound is the partition tolerance; argmax must match).
+    assert_matches("K=2 chunked vs one-part prefill", &logits_a, &logits_b, TOL_ABS, TOL_REL, true);
+
+    // Decode two more tokens on both engines and on both CPU partitions.
+    for step in 0..2 {
+        let tok = argmax(&logits_a) as u32;
+        assert_eq!(tok as usize, X_TOKEN as usize, "step {step}: biased token must win");
+        logits_a = a.step(tok)?;
+        cpu_a = cpu_last(&half, &mut st_chunked, &[tok]);
+        assert_matches(&format!("chunked decode step {step}"), &logits_a, &cpu_a, TOL_ABS, TOL_REL, true);
+
+        logits_b = b.step(tok)?;
+        cpu_b = cpu_last(&half, &mut st_one, &[tok]);
+        assert_matches(&format!("one-part decode step {step}"), &logits_b, &cpu_b, TOL_ABS, TOL_REL, true);
+
+        assert_matches(
+            &format!("chunked vs one-part decode step {step}"),
+            &logits_a,
+            &logits_b,
+            TOL_ABS,
+            TOL_REL,
+            true,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dory2_cuda_set_loops_resets_the_lane() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let t = toy();
+    let p = prompt();
+    let mut e = engine(ord, &t, opts(CTX, 4, 4, 32))?;
+    let (warm, _) = e.eval_logits(&p[..6])?;
+    assert_eq!(argmax(&warm), X_TOKEN as usize, "K=4 warm prompt: biased token must win");
+
+    // A different K resets the lane: the next request is cold and equals a fresh K=2 engine.
+    e.set_loops(2)?;
+    let (after, reused) = e.eval_logits(&p[6..12])?;
+    assert_eq!(reused, 0, "a loop-count change must drop the lane (reused == 0)");
+
+    let mut fresh = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (cold, reused) = fresh.eval_logits(&p[6..12])?;
+    assert_eq!(reused, 0);
+    assert_identical("K=2 after set_loops vs fresh K=2 engine", &after, &cold);
+
+    // The same K is a no-op: the cached prompt is still reusable as a prefix
+    // of a longer prompt (a repeated prompt itself reuses 0: the DeltaProduct
+    // state at the prompt end cannot be truncated to an earlier position).
+    e.set_loops(2)?;
+    let reused = e.eval_logits(&p[6..12])?.1;
+    assert_eq!(reused, 0, "a repeated prompt keeps no state to truncate to");
+    let mut probe = p[6..12].to_vec();
+    probe.push(p[12]);
+    let (_, reused) = e.eval_logits(&probe)?;
+    assert_eq!(reused, 6, "the same K must keep the lane's cached prefix");
+    e.set_loops(2)?;
+    assert_eq!(e.loops(), 2);
+
+    assert!(e.set_loops(5).is_err(), "loop count above max_loops must be an error");
+    assert!(e.set_loops(0).is_err(), "loop count 0 must be an error");
+    assert_eq!(e.loops(), 2, "a rejected loop count leaves the lane's K intact");
+    Ok(())
+}
+
+#[test]
+fn dory2_cuda_context_limit_is_enforced_at_load_and_at_eval() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let t = toy();
+    // Load-time check against the model's trained context (`dory2.context_length`).
+    let over = t.cfg.n_ctx_train + 1;
+    let err = engine(ord, &t, opts(over, 2, 4, 32)).err().expect("ctx above dory2.context_length must fail at open");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("dory2.context_length"), "open error must name dory2.context_length, got: {msg}");
+    // The trained length itself is accepted (a small chunk keeps the scratch small).
+    let _ = engine(ord, &t, opts(t.cfg.n_ctx_train, 1, 4, 8))?;
+
+    // A prompt that would reach past `ctx` errors and leaves the lane's state intact.
+    let mut e = engine(ord, &t, opts(32, 2, 4, 8))?;
+    let p = prompt();
+    let (before, _) = e.eval_logits(&p[..16])?;
+    assert_eq!(argmax(&before), X_TOKEN as usize);
+    let long: Vec<u32> = (0..40).map(|i| 18 + (i % 60) as u32).collect();
+    let err = e.eval_logits(&long).err().expect("a prompt longer than ctx must error");
+    assert!(format!("{err:#}").to_lowercase().contains("context"), "eval error must mention the context: {err:#}");
+    // The history was not touched: a 17-token prompt with the cached 16 tokens
+    // as its prefix still reuses all 16.
+    let mut probe = p[..16].to_vec();
+    probe.push(18);
+    let (_, reused) = e.eval_logits(&probe)?;
+    assert_eq!(reused, 16, "a rejected prompt must leave the cached history intact");
+    // And a prompt sharing no prefix with the lane runs cold.
+    let (after, reused) = e.eval_logits(&p[6..12])?;
+    assert_eq!(reused, 0);
+    assert_eq!(argmax(&after), X_TOKEN as usize);
+    // And a different prompt runs cold and equals a fresh engine (no corrupted KV/state).
+    let mut fresh = engine(ord, &t, opts(32, 2, 4, 8))?;
+    let q = other_prompt();
+    assert_ne!(q[0], p[0], "the second prompt must share no prefix token");
+    let (gpu_q, reused) = e.eval_logits(&q)?;
+    assert_eq!(reused, 0, "an unrelated prompt must run cold");
+    let (fresh_q, _) = fresh.eval_logits(&q)?;
+    assert_identical("eval after a rejected prompt vs a fresh engine", &gpu_q, &fresh_q);
+    Ok(())
+}
