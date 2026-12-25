@@ -225,7 +225,7 @@ const NEMO_CONSOLIDATED_HW: &[&str] = &[
     "nvidia-ampere",
 ];
 
-const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell", "nvidia-ampere"];
+const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell", "nvidia-ampere", "nvidia-dgx-spark", "nvidia-n1x"];
 
 // Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, AMD RDNA Wave32 Vulkan on Linux, native CUDA on
 // NVIDIA GPUs (`sm_86`/`sm_120a`/`sm_121a`).
@@ -1448,14 +1448,14 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "speaker diarisation only, does not transcribe: up to 8 speakers, offline whole recordings; Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA (Ampere & Blackwell) (diarize, transcribe --diarizer, serve --diarizer)",
+        features: "speaker diarisation only, does not transcribe: up to 8 speakers, offline whole recordings; Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA (Ampere, Blackwell & DGX Spark GB10 / N1X) (diarize, transcribe --diarizer, serve --diarizer)",
         quants: &[QuantEntry {
             name: "f16",
             weights_gib: 0.19,
             recommended: true,
             min_tp: 1,
             hardware_ids: DIAR_HW,
-            notes: "diariser only, use with --diarizer; f16 matrix weights; Apple Silicon Metal, AMD RDNA 3.5 / Intel Arc Vulkan & NVIDIA CUDA (RTX 3090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti)",
+            notes: "diariser only, use with --diarizer; f16 matrix weights; Apple Silicon Metal, AMD RDNA 3.5 / Intel Arc Vulkan & NVIDIA CUDA (RTX 3090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti / DGX Spark GB10)",
         }],
     },
     ModelSpec {
@@ -1897,11 +1897,7 @@ mod tests {
                 continue;
             }
             let has_30b = CUDA_HW.contains(&hw.id) || matches!(hw.id, "amd-rdna-apu" | "amd-rdna-dgpu");
-            let expected = if has_30b { 6 } else { 5 }
-                + usize::from(matches!(
-                    hw.id,
-                    "apple-silicon" | "amd-rdna-apu" | "amd-rdna-dgpu" | "intel-arc" | "nvidia-blackwell" | "nvidia-ampere"
-                ));
+            let expected = if has_30b { 6 } else { 5 } + usize::from(DIAR_HW.contains(&hw.id));
             assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
@@ -1932,10 +1928,7 @@ mod tests {
             let v: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
             let rows = v["hardware"][0]["models"]["asr"].as_array().unwrap();
             let row = rows.iter().find(|r| r["id"] == "nemotron-3-diarization");
-            if matches!(
-                hw.id,
-                "apple-silicon" | "amd-rdna-apu" | "amd-rdna-dgpu" | "intel-arc" | "nvidia-blackwell" | "nvidia-ampere"
-            ) {
+            if DIAR_HW.contains(&hw.id) {
                 let row = row.unwrap_or_else(|| panic!("{} must list the diariser", hw.id));
                 assert_eq!(row["transcribes"], false);
                 assert_eq!(row["supports_translate"], false);

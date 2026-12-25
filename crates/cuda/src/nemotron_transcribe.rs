@@ -660,9 +660,9 @@ impl Nemotron35TranscribeCuda {
             b4: self.keep[self.i_pee_big2].ptr(),
             b5: self.keep[self.i_h].ptr(), // zero bias!
             a0: d32, a1: 1, f0: ln_eps,
-            ..Default::default()
+            a2: t32, ..Default::default()
         };
-        unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t32, 1, 1], [256, 1, 1], &self.stream), &mut eln)?; }
+        unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut eln)?; }
         // Now `i_pee_norm` holds `embed_norm(pre_proj)` in F16! Copy it into `i_pee_h` (F32) as layer 0 residual input!
         let mut init_h = AsrOpArgs {
             b0: self.keep[self.i_pee_norm].ptr(),
@@ -686,9 +686,9 @@ impl Nemotron35TranscribeCuda {
                 b4: if l > 0 { self.keep[self.i_pee_big2].ptr() } else { 0 },
                 b5: if l > 0 { self.keep[br.layers[l - 1].ff_out_b].ptr() } else { 0 },
                 a0: d32, a1: u32::from(l > 0), f0: ln_eps,
-                ..Default::default()
+                a2: t32, ..Default::default()
             };
-            unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t32, 1, 1], [256, 1, 1], &self.stream), &mut ln1)?; }
+            unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut ln1)?; }
 
             launch_asr_gemm(&self.kernels, &self.stream, &self.keep, &bl.w_qkv, self.i_pee_norm, self.i_pee_big1, t_enc)?;
             let mut qkv_op = AsrOpArgs {
@@ -722,9 +722,9 @@ impl Nemotron35TranscribeCuda {
                 b4: self.keep[self.i_pee_big2].ptr(),
                 b5: self.keep[bl.out_b].ptr(),
                 a0: d32, a1: 1, f0: ln_eps,
-                ..Default::default()
+                a2: t32, ..Default::default()
             };
-            unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t32, 1, 1], [256, 1, 1], &self.stream), &mut ln2)?; }
+            unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut ln2)?; }
             launch_asr_gemm(&self.kernels, &self.stream, &self.keep, &bl.ff_in, self.i_pee_norm, self.i_pee_big1, t_enc)?;
             let mut ge = AsrOpArgs {
                 b0: self.keep[self.i_pee_big1].ptr(),
@@ -746,9 +746,9 @@ impl Nemotron35TranscribeCuda {
             b4: self.keep[self.i_pee_big2].ptr(),
             b5: self.keep[last.ff_out_b].ptr(),
             a0: d32, a1: 1, f0: ln_eps,
-            ..Default::default()
+            a2: t32, ..Default::default()
         };
-        unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t32, 1, 1], [256, 1, 1], &self.stream), &mut fln) }
+        unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut fln) }
     }
 
     /// Encode one window (`t_mel <= PEE_MAX_WIN_FRAMES * 8`) -> returns `[t_enc, 2688]` F32 embeddings on host.

@@ -1773,7 +1773,11 @@ mod tests {
         for (target, cc) in [("nvidia-dgx-spark", (12, 1)), ("nvidia-n1x", (12, 1))] {
             let cuda = mock_cuda_pair("CUDA", 24.0, cc, target, 1);
             let rows = evaluate_fit(&cuda, &ProbeOptions { show_all: true, ..Default::default() });
-            assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"), "{target}");
+            let row = rows
+                .iter()
+                .find(|e| e.model.id == "nemotron-3-diarization")
+                .unwrap_or_else(|| panic!("diariser must be listed on {target}"));
+            assert!(row.status.runnable(), "{target}");
         }
         let cpu = evaluate_fit(&cpu_only_host(32.0), &ProbeOptions { show_all: true, ..Default::default() });
         assert!(!cpu.iter().any(|e| e.model.id == "nemotron-3-diarization"));

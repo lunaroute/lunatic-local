@@ -420,7 +420,7 @@ USAGE:
 
 DESCRIPTION:
   Finds who spoke when with Nemotron-3-Diarization (up to 8 speakers, lettered A, B, ...) on
-  Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA (RTX 3090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti). Decodes
+  Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA (RTX 3090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti / DGX Spark GB10). Decodes
   audio the same way `transcribe` does (WAV at any rate or channel count; MP3, M4A, OGG, Opus
   and WebM through ffmpeg). Prints timing to stderr and the speaker segments to stdout. For a
   transcript with speakers, use `lunatic-local transcribe <asr_dir> --diarizer <diar_dir> <audio>`.

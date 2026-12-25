@@ -168,6 +168,17 @@ LF_DEV float asr_silu(float x) {
     return x / (1.0f + __expf(-x));
 }
 
+// L1-cached 16B async copy: encoder GEMM tiles are re-read by several CTAs on the same SM
+// (activation rows by every weight block, weight rows by every token block), so `.ca` beats `.cg`
+// on GB10 (sm_121a) where `.cg` bypasses L1 and caps staging at ~25 GB/s/SM.
+LF_DEV void asr_cp_async16_ca(void* smem, const void* g) {
+#if LF_ARCH >= 800
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(lf_smem_u32(smem)), "l"(g) : "memory");
+#else
+    *(int4*)smem = *(const int4*)g;
+#endif
+}
+
 LF_DEV uint32_t asr_pack_half2(float a, float b) {
     __half2 h2 = __floats2half2_rn(a, b);
     return *(const uint32_t*)&h2;
@@ -275,7 +286,7 @@ LF_DEV void asr_warp_quant_q8(float y, int lane, int grp_idx, int32_t* q8_out, f
 // ============================================================================
 // 1. Universal Native Zero-cuBLAS Encoder Tensor-Core GEMM (`HMMA.16816.F32.F16`)
 //    Computes `out[n, m] = sum_k X[n, k] * W[m, k]` (A=X[BN,BK], B=W[BM,BK] -> coalesced half2 stores!)
-//    Double-buffered `cp.async.cg`, `BM=64`, `BN in {32, 64}`, `BK=64`, `128` threads (`4` warps).
+//    Double-buffered `cp.async` (`ca` for F16), `BM=64`, `BN in {32, 64}`, `BK=64`, `128` threads (`4` warps).
 //    Supports ALL 6 ASR WeightFmts (`F16, BF16, Q8_0, Q5_0, Q4_1, Q4_0`) and any `k % 32 == 0`!
 //    `grid = [ceil(m_rows / 64), ceil(n_tok / BN), 1], block = [128, 1, 1]`.
 // ============================================================================
@@ -328,7 +339,8 @@ LF_DEV void asr_gemm_hmma_f16_impl(const AsrGemmArgs& a) {
             int n_row = n_cta + xr;
             uint16_t* dst = &s_x[buf][xr][xc8];
             if (n_row < a.n_tok && (k0 + xc8) < a.k) {
-                lf_cp_async16(dst, x_base + (int64_t)n_row * a.k + k0 + xc8);
+                if constexpr (FMT == ASR_FMT_F16) asr_cp_async16_ca(dst, x_base + (int64_t)n_row * a.k + k0 + xc8);
+                else lf_cp_async16(dst, x_base + (int64_t)n_row * a.k + k0 + xc8);
             } else {
                 *(uint4*)dst = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -346,7 +358,7 @@ LF_DEV void asr_gemm_hmma_f16_impl(const AsrGemmArgs& a) {
                 int m_r = m_cta + wrow_l;
                 uint16_t* dst = &s_w[buf][wrow_l][xc8];
                 if (m_r < a.m_rows && (k0 + xc8) < a.k) {
-                    lf_cp_async16(dst, ((const uint16_t*)wc_base) + (int64_t)m_r * a.k + k0 + xc8);
+                    asr_cp_async16_ca(dst, ((const uint16_t*)wc_base) + (int64_t)m_r * a.k + k0 + xc8);
                 } else {
                     *(uint4*)dst = make_uint4(0u, 0u, 0u, 0u);
                 }
@@ -2268,13 +2280,20 @@ extern "C" __global__ __launch_bounds__(256, 4) void asr_whisp_enc_layernorm_f16
     __shared__ float sm_s[8];
     __shared__ float sm_sq[8];
     uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    uint32_t t = blockIdx.x, D = a.a0, D4 = D >> 2;
+    uint32_t D = a.a0, D4 = D >> 2;
+    // Two rows per 256-thread block: warps 0-3 handle row 2*blockIdx.x, warps 4-7 row +1 (a.a2 = rows).
+    // Each row keeps the original 4-warp (128-thread, one float4 per thread) reduction, `((w0+w1)+(w2+w3))`,
+    // so results are bit-identical to the 8-warp-per-row form whose upper 4 warps summed zeros.
+    bool active = blockIdx.x * 2u + (wid >> 2) < a.a2;
+    uint32_t t = active ? blockIdx.x * 2u + (wid >> 2) : a.a2 - 1u;
+    uint32_t tid4 = tid & 127u;
+    uint32_t wb = wid & 4u;
     float4* x4 = ((float4*)a.b0) + (int64_t)t * D4;
     float s = 0.f, sq = 0.f;
     if (a.a1 != 0u) {
         const uint2* rh4 = ((const uint2*)a.b4) + (int64_t)t * D4;
         const float4* rb4 = (const float4*)a.b5;
-        for (uint32_t i = tid; i < D4; i += 256u) {
+        for (uint32_t i = tid4; i < D4; i += 128u) {
             uint2 ru = rh4[i];
             float2 rlo = asr_unpack_half2(ru.x), rhi = asr_unpack_half2(ru.y);
             float4 b = __ldg(rb4 + i);
@@ -2285,7 +2304,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void asr_whisp_enc_layernorm_f16
             sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
         }
     } else {
-        for (uint32_t i = tid; i < D4; i += 256u) {
+        for (uint32_t i = tid4; i < D4; i += 128u) {
             float4 v = x4[i];
             s += (v.x + v.y) + (v.z + v.w);
             sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
@@ -2295,13 +2314,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void asr_whisp_enc_layernorm_f16
     sq = lf_warp_sum(sq);
     if (lane == 0u) { sm_s[wid] = s; sm_sq[wid] = sq; }
     __syncthreads();
-    float mean = ((sm_s[0]+sm_s[1]) + (sm_s[2]+sm_s[3]) + (sm_s[4]+sm_s[5]) + (sm_s[6]+sm_s[7])) / (float)D;
-    float var  = ((sm_sq[0]+sm_sq[1]) + (sm_sq[2]+sm_sq[3]) + (sm_sq[4]+sm_sq[5]) + (sm_sq[6]+sm_sq[7])) / (float)D - mean * mean;
+    float mean = ((sm_s[wb] + sm_s[wb + 1]) + (sm_s[wb + 2] + sm_s[wb + 3])) / (float)D;
+    float var  = ((sm_sq[wb] + sm_sq[wb + 1]) + (sm_sq[wb + 2] + sm_sq[wb + 3])) / (float)D - mean * mean;
     float inv_std = rsqrtf(fmaxf(var, 0.f) + a.f0);
+    if (!active) return;
     uint2* out4 = ((uint2*)a.b3) + (int64_t)t * D4;
     const float4* w4 = (const float4*)a.b1;
     const float4* bb4 = (const float4*)a.b2;
-    for (uint32_t i = tid; i < D4; i += 256u) {
+    for (uint32_t i = tid4; i < D4; i += 128u) {
         float4 x = x4[i], w = __ldg(w4 + i), b = __ldg(bb4 + i);
         out4[i] = make_uint2(
             asr_pack_half2((x.x - mean) * inv_std * w.x + b.x, (x.y - mean) * inv_std * w.y + b.y),
@@ -2413,8 +2433,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void asr_whisp_enc_attn_d64(cons
             int c8 = (idx8 & 7) << 3;
             if ((uint32_t)r < k_len) {
                 int64_t off = (int64_t)(k0 + (uint32_t)r) * D + c8;
-                lf_cp_async16(&sm.kv.k[buf][r][c8], k_in + off);
-                lf_cp_async16(&sm.kv.v[buf][r][c8], v_in + off);
+                asr_cp_async16_ca(&sm.kv.k[buf][r][c8], k_in + off);
+                asr_cp_async16_ca(&sm.kv.v[buf][r][c8], v_in + off);
             } else {
                 *(uint4*)&sm.kv.k[buf][r][c8] = make_uint4(0u, 0u, 0u, 0u);
                 *(uint4*)&sm.kv.v[buf][r][c8] = make_uint4(0u, 0u, 0u, 0u);
@@ -2537,6 +2557,48 @@ extern "C" __global__ __launch_bounds__(128, 4) void asr_whisp_enc_attn_d64(cons
 #else
     (void)a;
 #endif
+}
+
+// Diariser QKV split + RoPE: [T, 3*64] F16 -> Q, K, V [H, T, 64] F16 with the precomputed [T][32]
+// (cos, sin) table built by `diar_rope_table`. One warp per (t, head): lane i rotates the pair (i, i+32)
+// with the same f32 expressions as `nt_pee_qkv_norm_rope` (bit-identical), copies V verbatim.
+// `grid = [ceil(T*H / 4), 1, 1], block = [128, 1, 1]`. a0=T, a1=H, a2=Dh.
+extern "C" __global__ __launch_bounds__(128, 4) void diar_qkv_rope(const __grid_constant__ AsrOpArgs a) {
+    uint32_t wid = (uint32_t)threadIdx.x >> 5, lane = (uint32_t)threadIdx.x & 31;
+    uint32_t unit = blockIdx.x * 4u + wid;
+    uint32_t T = a.a0, H = a.a1, Dh = a.a2;
+    if (unit >= T * H) return;
+    uint32_t t = unit / H, h = unit - t * H;
+    uint32_t half_r = Dh >> 1;
+    uint32_t D = H * Dh;
+    const uint16_t* row = (const uint16_t*)a.b0 + (int64_t)t * (3u * D);
+    int64_t out_base = ((int64_t)h * T + t) * Dh;
+    uint32_t hd = h * Dh + lane;
+    float q0 = __half2float(__ushort_as_half(row[hd]));
+    float q1 = __half2float(__ushort_as_half(row[hd + half_r]));
+    float k0 = __half2float(__ushort_as_half(row[D + hd]));
+    float k1 = __half2float(__ushort_as_half(row[D + hd + half_r]));
+    float2 cs = ((const float2*)a.b1)[(size_t)t * half_r + lane];
+    ((uint16_t*)a.b2)[out_base + lane]             = __half_as_ushort(__float2half(q0 * cs.x - q1 * cs.y));
+    ((uint16_t*)a.b2)[out_base + lane + half_r]    = __half_as_ushort(__float2half(q0 * cs.y + q1 * cs.x));
+    ((uint16_t*)a.b3)[out_base + lane]             = __half_as_ushort(__float2half(k0 * cs.x - k1 * cs.y));
+    ((uint16_t*)a.b3)[out_base + lane + half_r]    = __half_as_ushort(__float2half(k0 * cs.y + k1 * cs.x));
+    uint32_t v = ((const uint32_t*)(row + 2u * D + h * Dh))[lane];
+    ((uint32_t*)((uint16_t*)a.b4 + out_base))[lane] = v;
+}
+
+// RoPE cos/sin table for `diar_qkv_rope`: [max_t][rot/2] float2 (cos, sin), built once on the GPU with
+// the same f32 `powf` + `__sincosf` that `nt_pee_qkv_norm_rope` evaluates per element, so RoPE stays
+// bit-identical while skipping the per-layer SFU work. `grid = [max_t, rot/2, 1], block = [1, 1, 1]`.
+extern "C" __global__ void diar_rope_table(const __grid_constant__ AsrOpArgs a) {
+    uint32_t t = blockIdx.x, j = blockIdx.y;
+    uint32_t rot = a.a1;
+    uint32_t half_r = rot >> 1;
+    float inv_freq = powf(a.f1, -(2.f * (float)j) / (float)rot);
+    float ang = (float)t * inv_freq;
+    float cs, sn;
+    __sincosf(ang, &sn, &cs);
+    ((float2*)a.b0)[(size_t)t * half_r + j] = make_float2(cs, sn);
 }
 
 // Cross-Attention KV split: [T, 2*D] F16 -> cross_K [H, T, 64] & cross_V [H, T, 64] F16 (+ v_bias).

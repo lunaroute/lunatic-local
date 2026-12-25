@@ -1,4 +1,4 @@
-//! Native zero-`cuBLAS` CUDA (`sm_120a` Blackwell & `sm_86` Ampere) engine for
+//! Native zero-`cuBLAS` CUDA (`sm_120a` Blackwell, `sm_121a` DGX Spark GB10 / N1X & `sm_86` Ampere) engine for
 //! **`nvidia/Nemotron-3-Diarization`** (Streaming Sortformer): whole-file chunked embedding and
 //! graphed offline encoder + sub-pixel upsampler + speaker classification head.
 //!
@@ -60,6 +60,7 @@ pub struct Nemotron3DiarCuda {
     i_mel_fb: usize,
     i_mel_ranges: usize,
     i_mel_pcm: usize,
+    i_rope: usize,
     mel_pcm_cap: usize,
 
     // Drop CUDA graphs & buffers before stream/context.
@@ -262,6 +263,27 @@ impl Nemotron3DiarCuda {
         let mel_pcm_cap = (mel_rows_max.saturating_sub(1)) * 160 + 520;
         let i_mel_pcm = alloc_buf(&mut keep, &ctx, mel_pcm_cap * 4)?;
 
+        // RoPE cos/sin table for positions 0..max_step_frames, read by `diar_qkv_rope`. Built on the GPU
+        // with the same f32 powf + sincos `nt_pee_qkv_norm_rope` used per element, so the table stays
+        // bit-identical across backends.
+        let half_r = cfg.head_dim / 2;
+        let i_rope = alloc_buf(&mut keep, &ctx, max_l * half_r * 8)?;
+        let mut rtab = AsrOpArgs {
+            b0: keep[i_rope].ptr(),
+            a0: max_l as u32,
+            a1: cfg.head_dim as u32,
+            f1: cfg.rope_theta,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch(
+                "diar_rope_table",
+                &LaunchConfig::new([max_l as u32, half_r as u32, 1], [1, 1, 1], &stream),
+                &mut rtab,
+            )?;
+        }
+        stream.synchronize()?;
+
         let gpu_mem_bytes: u64 = keep.iter().map(|b| b.len() as u64).sum();
         eprintln!(
             "Nemotron3DiarCuda loaded ({device_name} {sm:?}): {}L (d={d}) f16, {:.1} MiB weights, {:.1} MiB VRAM in {:.0} ms",
@@ -284,6 +306,7 @@ impl Nemotron3DiarCuda {
             i_mel_fb,
             i_mel_ranges,
             i_mel_pcm,
+            i_rope,
             mel_pcm_cap,
             step_graphs: HashMap::new(),
             embeds: None,
@@ -483,10 +506,11 @@ impl Nemotron3DiarCuda {
                     a0: d32,
                     a1: u32::from(li > 0),
                     f0: LN_EPS,
+                    a2: l32,
                     ..Default::default()
                 };
                 unsafe {
-                    self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([l32, 1, 1], [256, 1, 1], &self.stream), &mut ln1)?;
+                    self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([l32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut ln1)?;
                 }
             }
             if want("qkv_gemm") {
@@ -495,20 +519,21 @@ impl Nemotron3DiarCuda {
             if want("rope_split") {
                 let mut rp = AsrOpArgs {
                     b0: self.keep[self.i_big1].ptr(),
-                    b1: 0,
+                    b1: self.keep[self.i_rope].ptr(),
                     b2: self.keep[self.i_q].ptr(),
                     b3: self.keep[self.i_k].ptr(),
                     b4: self.keep[self.i_v].ptr(),
                     a0: l32,
                     a1: h32,
                     a2: dh32,
-                    a3: dh32,
-                    f0: LN_EPS,
-                    f1: c.rope_theta,
                     ..Default::default()
                 };
                 unsafe {
-                    self.kernels.launch("nt_pee_qkv_norm_rope", &LaunchConfig::new([l32, h32, 1], [128, 1, 1], &self.stream), &mut rp)?;
+                    self.kernels.launch(
+                        "diar_qkv_rope",
+                        &LaunchConfig::new([(l32 * h32).div_ceil(4), 1, 1], [128, 1, 1], &self.stream),
+                        &mut rp,
+                    )?;
                 }
             }
             if want("attn") {
@@ -545,10 +570,11 @@ impl Nemotron3DiarCuda {
                     a0: d32,
                     a1: 1,
                     f0: LN_EPS,
+                    a2: l32,
                     ..Default::default()
                 };
                 unsafe {
-                    self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([l32, 1, 1], [256, 1, 1], &self.stream), &mut ln2)?;
+                    self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([l32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut ln2)?;
                 }
             }
             if want("fc1_gemm") {
@@ -586,10 +612,11 @@ impl Nemotron3DiarCuda {
                 a0: d32,
                 a1: 1,
                 f0: LN_EPS,
+                a2: l32,
                 ..Default::default()
             };
             unsafe {
-                self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([l32, 1, 1], [256, 1, 1], &self.stream), &mut fln)?;
+                self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([l32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut fln)?;
             }
         }
         if want("proj_gemm") {

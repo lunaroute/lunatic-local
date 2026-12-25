@@ -735,9 +735,9 @@ impl WhisperCuda {
                 b4: if l > 0 { self.keep[self.i_enc_big2].ptr() } else { 0 },
                 b5: if l > 0 { self.keep[self.enc_layers[l - 1].fc2_b].ptr() } else { 0 },
                 a0: d32, a1: u32::from(l > 0), f0: ln_eps,
-                ..Default::default()
+                a2: t_enc32, ..Default::default()
             };
-            unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t_enc32, 1, 1], [256, 1, 1], &self.stream), &mut ln1)?; }
+            unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t_enc32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut ln1)?; }
             launch_asr_gemm(&self.kernels, &self.stream, &self.keep, &el.qkv, self.i_enc_norm, self.i_enc_big1, t_enc)?;
             let mut qkv_sp = AsrOpArgs {
                 b0: self.keep[self.i_enc_big1].ptr(),
@@ -769,9 +769,9 @@ impl WhisperCuda {
                 b4: self.keep[self.i_enc_big2].ptr(),
                 b5: self.keep[el.o_b].ptr(),
                 a0: d32, a1: 1, f0: ln_eps,
-                ..Default::default()
+                a2: t_enc32, ..Default::default()
             };
-            unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t_enc32, 1, 1], [256, 1, 1], &self.stream), &mut ln2)?; }
+            unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t_enc32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut ln2)?; }
             launch_asr_gemm(&self.kernels, &self.stream, &self.keep, &el.fc1, self.i_enc_norm, self.i_enc_big1, t_enc)?;
             let mut gelu = AsrOpArgs {
                 b0: self.keep[self.i_enc_big1].ptr(),
@@ -793,9 +793,9 @@ impl WhisperCuda {
             b4: self.keep[self.i_enc_big2].ptr(),
             b5: self.keep[last_enc.fc2_b].ptr(),
             a0: d32, a1: 1, f0: ln_eps,
-            ..Default::default()
+            a2: t_enc32, ..Default::default()
         };
-        unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t_enc32, 1, 1], [256, 1, 1], &self.stream), &mut eln)?; }
+        unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t_enc32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut eln)?; }
 
         for l in 0..self.cfg.dec_layers {
             let dl = &self.dec_layers[l];
@@ -986,9 +986,9 @@ impl WhisperCuda {
             let mut ln = AsrOpArgs {
                 b0: self.keep[self.i_enc_h].ptr(), b1: self.keep[el.ln2_w].ptr(), b2: self.keep[el.ln2_b].ptr(),
                 b3: self.keep[self.i_enc_norm].ptr(), b4: self.keep[self.i_enc_big2].ptr(), b5: self.keep[el.o_b].ptr(),
-                a0: d32, a1: 1, f0: 1e-5, ..Default::default()
+                a0: d32, a1: 1, f0: 1e-5, a2: t32, ..Default::default()
             };
-            unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t32, 1, 1], [256, 1, 1], &self.stream), &mut ln) }
+            unsafe { self.kernels.launch("asr_whisp_enc_layernorm_f16", &LaunchConfig::new([t32.div_ceil(2), 1, 1], [256, 1, 1], &self.stream), &mut ln) }
         })?;
         let t_ge = time_fn(&|| {
             let mut ge = AsrOpArgs {

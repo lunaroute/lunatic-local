@@ -244,6 +244,93 @@ fn asr_encoder_gemm_all_6_formats_match_cpu() -> Result<()> {
 }
 
 #[test]
+fn diar_qkv_rope_matches_nt_pee_qkv_norm_rope() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else { return Ok(()); };
+    // The diariser's table-driven `diar_qkv_rope` must be bit-identical to the f32 powf/sincos
+    // `nt_pee_qkv_norm_rope` (b1 = 0: no QK norm) it replaces.
+    let (t_len, h, dh) = (37usize, 8usize, 64usize);
+    let d = h * dh;
+    let qkv = gen_f32(t_len * 3 * d, 3, 1.0);
+    let qkv_f16: Vec<u16> = qkv.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+    let d_in = DeviceBuffer::alloc(&ctx, qkv_f16.len() * 2)?;
+    d_in.write(0, bytemuck::cast_slice(&qkv_f16))?;
+    let n = h * t_len * dh;
+    let d_out = |b: &DeviceBuffer| b.ptr();
+    let (rq, rk, rv) = (
+        DeviceBuffer::alloc(&ctx, n * 2)?,
+        DeviceBuffer::alloc(&ctx, n * 2)?,
+        DeviceBuffer::alloc(&ctx, n * 2)?,
+    );
+    let (gq, gk, gv) = (
+        DeviceBuffer::alloc(&ctx, n * 2)?,
+        DeviceBuffer::alloc(&ctx, n * 2)?,
+        DeviceBuffer::alloc(&ctx, n * 2)?,
+    );
+    let half_r = dh / 2;
+    let d_tab = DeviceBuffer::alloc(&ctx, t_len * half_r * 8)?;
+    let mut tab = AsrOpArgs {
+        b0: d_tab.ptr(),
+        a0: t_len as u32,
+        a1: dh as u32,
+        f1: 10_000.0,
+        ..Default::default()
+    };
+    unsafe {
+        kernels.launch(
+            "diar_rope_table",
+            &LaunchConfig::new([t_len as u32, half_r as u32, 1], [1, 1, 1], &stream),
+            &mut tab,
+        )?;
+        let mut old = AsrOpArgs {
+            b0: d_in.ptr(),
+            b1: 0,
+            b2: rq.ptr(),
+            b3: rk.ptr(),
+            b4: rv.ptr(),
+            a0: t_len as u32,
+            a1: h as u32,
+            a2: dh as u32,
+            a3: dh as u32,
+            f0: 1e-5,
+            f1: 10_000.0,
+            ..Default::default()
+        };
+        kernels.launch(
+            "nt_pee_qkv_norm_rope",
+            &LaunchConfig::new([t_len as u32, h as u32, 1], [128, 1, 1], &stream),
+            &mut old,
+        )?;
+        let mut newk = AsrOpArgs {
+            b0: d_in.ptr(),
+            b1: d_tab.ptr(),
+            b2: gq.ptr(),
+            b3: gk.ptr(),
+            b4: gv.ptr(),
+            a0: t_len as u32,
+            a1: h as u32,
+            a2: dh as u32,
+            ..Default::default()
+        };
+        kernels.launch(
+            "diar_qkv_rope",
+            &LaunchConfig::new([(t_len as u32 * h as u32).div_ceil(4), 1, 1], [128, 1, 1], &stream),
+            &mut newk,
+        )?;
+    }
+    stream.synchronize()?;
+    let read = |b: &DeviceBuffer| -> Result<Vec<u16>> {
+        let mut v = vec![0u16; n];
+        b.read(0, bytemuck::cast_slice_mut(&mut v))?;
+        Ok(v)
+    };
+    let _ = d_out;
+    assert_eq!(read(&gq)?, read(&rq)?, "Q differs");
+    assert_eq!(read(&gk)?, read(&rk)?, "K differs");
+    assert_eq!(read(&gv)?, read(&rv)?, "V differs");
+    Ok(())
+}
+
+#[test]
 fn asr_decoder_gemv_all_6_formats_match_cpu() -> Result<()> {
     let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else { return Ok(()); };
     let (rows, k) = (96usize, 3072usize);

@@ -2,7 +2,7 @@
 
 Native zero-`cuBLAS` CUDA (`sm_86`) speaker diarisation ("who spoke when") for **`nvidia/Nemotron-3-Diarization`** (31-layer bidirectional Transformer encoder `d=512`, 8 heads, RoPE, Tensor-Core HMMA sub-pixel upsampling head, up to 8 speakers, licence OpenMDW-1.1). It runs offline over whole recordings of any length using 340-frame chunks with 40 frames of look-ahead, a 264-frame streaming speaker cache, and per-shape CUDA Graph capture.
 
-This is the same `Nemotron3DiarCuda` engine that runs on Blackwell (`sm_120a`, [Blackwell recipe](nemotron-3-diarization-blackwell.md)): every kernel is standard `sm_80+` HMMA, compiled into the dual-arch (`sm_120a + sm_86`) cubins. `--device <N>` / `LUNATIC_CUDA_DEVICE` selects a GPU on multi-GPU hosts, and multi-card hosts work with identical per-card results.
+This is the same `Nemotron3DiarCuda` engine that runs on Blackwell (`sm_120a`, [Blackwell recipe](nemotron-3-diarization-blackwell.md)) and DGX Spark (`sm_121a`, [DGX Spark recipe](nemotron-3-diarization-dgx-spark.md)): every kernel is standard `sm_80+` HMMA, compiled into the dual-arch (`sm_120a + sm_86`) cubins. `--device <N>` / `LUNATIC_CUDA_DEVICE` selects a GPU on multi-GPU hosts, and multi-card hosts work with identical per-card results.
 
 The model labels speakers and does not transcribe. Pair it with Cohere Transcribe 2.0 or Nemotron 3.5 ASR (`--diarizer`) to get speaker-labelled words and turns.
 

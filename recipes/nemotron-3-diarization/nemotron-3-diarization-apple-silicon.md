@@ -4,7 +4,7 @@ Native Apple Silicon Metal speaker diarisation ("who spoke when") for **`nvidia/
 
 The model labels speakers and does not transcribe. Pair it with Cohere Transcribe 2.0 or Nemotron 3.5 ASR (`--diarizer`) to get speaker-labelled words and turns.
 
-**This guide covers Apple Silicon Metal.** For Linux, see the [AMD RDNA 3.5 Vulkan recipe](nemotron-3-diarization-rdna35.md), [Intel Arc Vulkan recipe](nemotron-3-diarization-arc-b390.md), [NVIDIA Ampere CUDA recipe](nemotron-3-diarization-rtx3090.md) or [NVIDIA Blackwell CUDA recipe](nemotron-3-diarization-blackwell.md).
+**This guide covers Apple Silicon Metal.** For Linux, see the [AMD RDNA 3.5 Vulkan recipe](nemotron-3-diarization-rdna35.md), [Intel Arc Vulkan recipe](nemotron-3-diarization-arc-b390.md), [NVIDIA Ampere CUDA recipe](nemotron-3-diarization-rtx3090.md), [NVIDIA Blackwell CUDA recipe](nemotron-3-diarization-blackwell.md) or [NVIDIA DGX Spark recipe](nemotron-3-diarization-dgx-spark.md).
 
 ---
 

@@ -6,6 +6,8 @@ The model labels speakers and does not transcribe. Pair it with Cohere Transcrib
 
 **Ampere (`sm_86`, RTX 3090 / RTX A6000):** the same CUDA engine runs on Ampere; see the [RTX 3090 recipe](nemotron-3-diarization-rtx3090.md).
 
+**DGX Spark (`sm_121a`, GB10 / N1X):** the same CUDA engine runs on the DGX Spark; see the [DGX Spark recipe](nemotron-3-diarization-dgx-spark.md).
+
 ---
 
 ## Download
