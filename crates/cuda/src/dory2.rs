@@ -1253,16 +1253,25 @@ impl Dory2Cuda {
         self.launch_elem(&mut e, [rows as u32, 1, 1])
     }
 
-    fn launch_proj(&self, w: &QscLinear, act: &Act, row0: usize, out: u64, m: usize) -> Result<()> {
+    /// `Q8_1_16` pointers for one projection: a repacked `sm_120a`/`sm_121a` NVFP4 weight
+    /// reads `BF16` activations unless `nvfp4_rep_needs_q8` says otherwise; every other
+    /// weight (Q8, BF16, un-repacked NVFP4) reads the quantized copy.
+    fn act_q8(&self, w: &QscLinear, act: &Act, row0: usize, m: usize) -> (u64, u64, u64) {
         let (b, q, d) = act.x_ptrs(row0);
+        let need_q8 = !w.nvfp4_rep_sm120 || QscLinear::nvfp4_rep_needs_q8(self.kernels.sm, m);
+        if need_q8 { (b, q, d) } else { (b, 0, 0) }
+    }
+
+    fn launch_proj(&self, w: &QscLinear, act: &Act, row0: usize, out: u64, m: usize) -> Result<()> {
+        let (b, q, d) = self.act_q8(w, act, row0, m);
         let sk = Some((self.sc.splitk.ptr(), self.sc.splitk.len()));
         w.launch_prequant_ex(&self.kernels, &self.stream, b, q, d, out, m, 1, 0.0, 0, sk)
     }
 
     fn launch_group(&self, g: &ProjGroup, act: &Act, row0: usize, m: usize) -> Result<()> {
-        let (b, q, d) = act.x_ptrs(row0);
         let sk = Some((self.sc.splitk.ptr(), self.sc.splitk.len()));
         for (i, lin) in g.linears.iter().enumerate() {
+            let (b, q, d) = self.act_q8(lin, act, row0, m);
             lin.launch_prequant_ex(
                 &self.kernels,
                 &self.stream,

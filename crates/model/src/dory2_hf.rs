@@ -762,8 +762,6 @@ struct Planned {
     /// GGUF dims (`[cols, rows]` for a matrix).
     dims: Vec<u64>,
     kind: PlannedKind,
-    /// HF `[cd, 1, K]` → GGUF `[K, cd]`.
-    conv1d: bool,
 }
 
 struct CachePlan {
@@ -837,7 +835,7 @@ fn plan_tensors(headers: &HfHeaders, native: bool) -> Result<Vec<Planned>> {
             PlannedKind::GgufBf16
         };
         let nvfp4_scale = native && matches!(kind, PlannedKind::Sidecar(Canonical::Nvfp4));
-        planned.push(Planned { hf: hf.clone(), gguf: gguf.clone(), dims, kind, conv1d });
+        planned.push(Planned { hf: hf.clone(), gguf: gguf.clone(), dims, kind });
         if nvfp4_scale {
             let stem = gguf.strip_suffix(".weight").unwrap_or(&gguf);
             planned.push(Planned {
@@ -845,7 +843,6 @@ fn plan_tensors(headers: &HfHeaders, native: bool) -> Result<Vec<Planned>> {
                 gguf: format!("{stem}.scale"),
                 dims: vec![1],
                 kind: PlannedKind::Nvfp4Scale,
-                conv1d: false,
             });
         }
     }
@@ -1031,16 +1028,13 @@ fn load_bf16_bytes(st: &Safetensors, p: &Planned) -> Result<Vec<u8>> {
         Dtype::F8E4M3 => dequant_mxfp8(st, &p.hf, &v.shape)?,
         other => bail!("{}: unsupported tensor dtype {other:?}", p.hf),
     };
-    let vals: Vec<f32> = if p.conv1d {
-        let (cd, k) = (v.shape[0], v.shape[2]);
-        let mut out = Vec::with_capacity(vals.len());
-        for kk in 0..k {
-            for c in 0..cd {
-                out.push(vals[c * k + kk]);
-            }
-        }
-        out
+    let vals: Vec<f32> = if p.hf.ends_with(".mixer.A_log") {
+        // The GGUF stores `ssm_a = -exp(A_log)`; the HF checkpoint `A_log`.
+        vals.into_iter().map(|v| -v.exp()).collect()
     } else {
+        // `mixer.conv1d.weight` is `[cd, 1, K]` in HF and `[K, cd]` in the GGUF, but the
+        // official GGUF keeps the HF flat order (channel-major, `c * K + k`), so the bytes
+        // are copied verbatim.
         vals
     };
     ensure!(

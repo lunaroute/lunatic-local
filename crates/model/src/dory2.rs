@@ -2313,6 +2313,8 @@ pub fn write_toy_dory2_hf_dir(
         let shape: Vec<usize> = t.dims.iter().map(|&d| d as usize).collect();
         let vals = toy_tensor_f32(t);
         let conv = t.name.ends_with("ssm_conv1d.weight");
+        // The HF checkpoint stores `A_log`, the GGUF `ssm_a = -exp(A_log)`.
+        let vals: Vec<f32> = if t.name.ends_with(".ssm_a") { vals.iter().map(|&v| (-v).ln()).collect() } else { vals };
         if shape.len() == 2 && !conv {
             // GGUF `[cols, rows]` → HF `[rows, cols]`, same row-major values.
             let (rows, cols) = (shape[1], shape[0]);

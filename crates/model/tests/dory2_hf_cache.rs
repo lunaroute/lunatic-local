@@ -239,9 +239,10 @@ fn odd_width_and_unknown_dtype_are_errors() {
 }
 
 #[test]
-fn conv1d_is_transposed_from_cd1k_to_kcd() {
+fn conv1d_keeps_the_hf_flat_order_under_kcd_dims() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // HF `[cd, 1, K]` flat `c*K + k` → GGUF `[K, cd]` flat `k*cd + c`.
+    // HF `[cd, 1, K]` flat `c*K + k` → GGUF `[K, cd]` dims, values copied verbatim (the
+    // official GGUF keeps the channel-major order).
     let (cd, k) = (4usize, 3usize);
     let vals: Vec<f32> = (0..cd * k).map(|i| i as f32).collect();
     let conv = bf16_bytes(&vals);
@@ -255,13 +256,7 @@ fn conv1d_is_transposed_from_cd1k_to_kcd() {
     let t = g.tensors.iter().find(|t| t.name == "blk.0.ssm_conv1d.weight").expect("blk.0.ssm_conv1d.weight");
     assert_eq!(t.dims, vec![k as u64, cd as u64]);
     let got = sidecar_f32(g.tensor_bytes("blk.0.ssm_conv1d.weight").unwrap());
-    let mut want = Vec::new();
-    for kk in 0..k {
-        for c in 0..cd {
-            want.push((c * k + kk) as f32);
-        }
-    }
-    assert_eq!(got, want);
+    assert_eq!(got, vals);
 }
 
 #[test]
@@ -458,4 +453,34 @@ fn nvfp4_width_must_be_multiple_of_64() {
     let err = open_or_build_dory2_hf_cache(dir.path(), false).err().expect("expected an error").to_string();
     assert!(err.contains("model.layers.0.mixer.up_proj.weight"), "{err}");
     assert!(err.contains("64"), "{err}");
+}
+
+/// The payload tensors that need a convention fix-up between the HF checkpoint and the
+/// GGUF: `ssm_a = -exp(A_log)` and a verbatim `ssm_conv1d` (the official GGUF keeps the
+/// HF channel-major flat order under `[K, cd]` dims).
+#[test]
+fn payload_tensors_follow_the_gguf_conventions() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    write_toy_dory2_hf_dir(dir.path(), &Dory2ToyOpts { seed: 7, logit_bias: None }, &|_: &str| ToyHfKind::Bf16).unwrap();
+    let (g, _sc) = open_or_build_dory2_hf_cache(dir.path(), true).unwrap();
+    let hf = Safetensors::open_dir(dir.path()).unwrap();
+    let a_log = hf.read_f32("model.layers.0.mixer.A_log").unwrap();
+    let got: Vec<f32> = g
+        .tensor_bytes("blk.0.ssm_a")
+        .unwrap()
+        .chunks_exact(2)
+        .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+        .collect();
+    assert_eq!(got.len(), a_log.len());
+    for (i, (&x, &a)) in got.iter().zip(a_log.iter()).enumerate() {
+        let want = -a.exp();
+        assert!(
+            (x - want).abs() <= want.abs() * 0.01 + 1e-4,
+            "ssm_a[{i}] = {x}, want -exp({a}) = {want}"
+        );
+    }
+    assert!(got.iter().all(|v| *v < 0.0), "ssm_a must be negative (a decay)");
+    let (_, raw) = hf.raw("model.layers.0.mixer.conv1d.weight").unwrap();
+    assert_eq!(g.tensor_bytes("blk.0.ssm_conv1d.weight").unwrap(), raw, "conv1d bytes must be copied verbatim");
 }
