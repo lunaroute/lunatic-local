@@ -3,7 +3,7 @@
 
 use half::bf16;
 use model::dory2::{toy_hf_dequant, write_toy_dory2_hf_dir, Dory2Config, Dory2ToyOpts, ToyHfKind};
-use model::dory2_hf::{dory2_hf_cache_paths, open_or_build_dory2_hf_cache};
+use model::dory2_hf::{dory2_hf_cache_paths, estimate_dory2_hf_budget, open_or_build_dory2_hf_cache};
 use model::safetensors::write_safetensors;
 use quant::Canonical;
 use std::path::Path;
@@ -277,4 +277,64 @@ fn nvfp4_scale_2_accepts_a_zero_dim_scalar() {
     let e = sc.tensor("blk.0.ssm_alpha.weight").expect("blk.0.ssm_alpha.weight");
     assert_eq!(e.dims, vec![32, 8]);
     assert!(sidecar_f32(sc.codes(e)).iter().all(|&v| v == 1.0));
+}
+
+/// Native-friendly toy: every matrix whose stored width is a multiple of 64
+/// (d 128, ff 256, rank 64) is NVFP4; the 96-wide `ssm_out` / `attn_output`
+/// and the 16/32-wide conditioning matrices stay BF16.
+fn nvfp4_where_wide(name: &str) -> ToyHfKind {
+    const BF16: &[&str] = &[
+        "attn_output.weight",
+        "ssm_out.weight",
+        "loop_adapter_gate.weight",
+        "loop_gamma.weight",
+        "loop_beta.weight",
+        "loop_gate.weight",
+        "loop_cond_up.weight",
+        "loop_cond_down.weight",
+        "loop_entry_gamma.weight",
+        "loop_entry_beta.weight",
+        "loop_exit_gate.weight",
+        "loop_input_mix.weight",
+    ];
+    if BF16.iter().any(|s| name.ends_with(s)) {
+        ToyHfKind::Bf16
+    } else {
+        ToyHfKind::Nvfp4
+    }
+}
+
+#[test]
+fn budget_sums_the_headers() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    write_toy_dory2_hf_dir(dir.path(), &Dory2ToyOpts { seed: 4, logit_bias: None }, &nvfp4_where_wide).unwrap();
+
+    // `--bf16`: the cache holds every tensor as BF16, so the weight figure is
+    // the bytes it stores.
+    let bf16 = estimate_dory2_hf_budget(dir.path(), 4096, true).unwrap();
+    assert!(!bf16.nvfp4);
+    let (g, sc) = open_or_build_dory2_hf_cache(dir.path(), true).unwrap();
+    let stored: u64 = sc.tensors().iter().map(|e| e.codes_len).sum::<u64>()
+        + g.tensors.iter().filter(|t| sc.tensor(&t.name).is_none()).map(|t| t.nbytes).sum::<u64>();
+    assert_eq!(bf16.weights_bytes, stored);
+
+    // Only the weight term of `dory2_memory_bytes` is replaced.
+    let cfg = Dory2Config::from_gguf(&g).unwrap();
+    let hf_cfg = model::dory2_hf::hf_config(dir.path()).unwrap();
+    assert_eq!(format!("{hf_cfg:?}"), format!("{cfg:?}"), "hf_config matches the cache GGUF's config");
+    let loops = cfg.max_loops;
+    let rest = model::dory2::dory2_memory_bytes(&cfg, 4096, loops) - model::dory2::dory2_weight_bytes(&cfg);
+    assert_eq!(bf16.kv_bytes + bf16.state_bytes + bf16.fixed_bytes, rest);
+    assert_eq!(bf16.kv_bytes, (cfg.attn_caches(loops) * 4096 * 2 * cfg.n_head_kv * cfg.head_dim * 2) as u64);
+
+    // Native keeps the shards' own formats: smaller, and flagged NVFP4.
+    let native = estimate_dory2_hf_budget(dir.path(), 4096, false).unwrap();
+    assert!(native.nvfp4);
+    assert!(native.weights_bytes < bf16.weights_bytes, "{} vs {}", native.weights_bytes, bf16.weights_bytes);
+    let raw = std::fs::read(dir.path().join("model.safetensors")).unwrap();
+    let hlen = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+    assert_eq!(native.weights_bytes, (raw.len() - 8 - hlen) as u64, "the shards' stored bytes");
+    assert_eq!(native.kv_bytes, bf16.kv_bytes);
+    assert_eq!(native.fixed_bytes, bf16.fixed_bytes);
 }

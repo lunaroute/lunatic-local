@@ -1154,14 +1154,24 @@ pub const MODELS: &[ModelSpec] = &[
         supports_vision: false,
         supports_tp: false,
         features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot",
-        quants: &[QuantEntry {
-            name: "BF16",
-            weights_gib: 7.49,
-            recommended: true,
-            min_tp: 1,
-            hardware_ids: APPLE_ONLY_HW,
-            notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26.",
-        }],
+        quants: &[
+            QuantEntry {
+                name: "BF16",
+                weights_gib: 7.49,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26.",
+            },
+            QuantEntry {
+                name: "NVFP4 (mixed)",
+                weights_gib: 3.29,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: APPLE_ONLY_HW,
+                notes: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4 HF dir (NVFP4 + MXFP8 + BF16)",
+            },
+        ],
     },
     ModelSpec {
         id: "nemotron-35-super-120b-a12b",
@@ -1821,11 +1831,18 @@ mod tests {
         assert_eq!(m.arch, "dory2");
         assert_eq!(m.kind, ModelKind::Llm);
         assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26."));
-        assert_eq!(m.quants.len(), 1);
+        assert_eq!(m.quants.len(), 2);
         assert_eq!(m.quants[0].name, "BF16");
+        assert!(!m.quants[0].recommended);
         assert_eq!(m.quants[0].hardware_ids, ["apple-silicon"]);
+        let nvfp4 = m.quants.iter().find(|q| q.name == "NVFP4 (mixed)").expect("NVFP4 (mixed) quant");
+        assert_eq!(nvfp4.weights_gib, 3.29);
+        assert_eq!(nvfp4.hardware_ids, ["apple-silicon"]);
+        assert!(nvfp4.notes.contains("NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4"));
+        assert_eq!(m.quants.iter().filter(|q| q.recommended).map(|q| q.name).collect::<Vec<_>>(), ["NVFP4 (mixed)"]);
         let text = render_catalog(&CatalogFilter { hardware: Some("apple-silicon".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
         assert!(text.contains("Dory-2.0-4B"), "{text}");
+        assert!(text.contains("NVFP4 (mixed)*"), "{text}");
         let other = render_catalog(&CatalogFilter { hardware: Some("nvidia-ampere".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
         assert!(!other.contains("Dory-2.0-4B"));
     }

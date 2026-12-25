@@ -363,6 +363,38 @@ impl Dory2LoopSettings {
     }
 }
 
+/// The weight bytes [`dory2_memory_bytes`] counts for `cfg`: matrices as BF16
+/// (2 bytes), vectors as f32 (4 bytes), plus the token embedding. A checkpoint
+/// that keeps its own formats (`dory2_hf::estimate_dory2_hf_budget`) swaps this
+/// term for its header-derived figure.
+pub fn dory2_weight_bytes(cfg: &Dory2Config) -> u64 {
+    let c = cfg;
+    let (d, v, ff, r) = (c.n_embd, c.n_vocab, c.n_ff, c.adapter_rank);
+    let (qd, kvd) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+    let m = c.gdp_householder;
+    let (kd, hv) = (c.gdp_key_heads * c.gdp_key_dim, c.gdp_val_heads);
+    let vd = hv * c.gdp_val_dim;
+    let gdp_rows = kd + m * kd + m * vd + vd + hv + m * hv;
+
+    let mut mat = v * d /* output */ + v * d /* embedding */ + d * d /* state_update */;
+    let mut vecs = 4 * d; // output_norm, loop_entry_norm, state_update bias, state_alpha
+    for (p, kind) in c.layers.iter().enumerate() {
+        vecs += d;
+        if p >= c.n_input {
+            mat += 2 * d * r;
+        }
+        match kind {
+            Dory2LayerKind::Mlp => mat += 2 * d * ff,
+            Dory2LayerKind::Attn => mat += 2 * d * qd + 2 * d * kvd,
+            Dory2LayerKind::Gdp => {
+                mat += d * gdp_rows + vd * d;
+                vecs += 2 * hv + c.conv_dim() * c.gdp_conv_kernel + vd;
+            }
+        }
+    }
+    (mat * 2 + vecs * 4) as u64
+}
+
 /// Memory the Metal engine holds for `cfg` at `ctx` tokens with lanes sized
 /// for `max_loops`, with the default prefill chunk. It counts:
 ///
@@ -387,24 +419,7 @@ pub fn dory2_memory_bytes(cfg: &Dory2Config, ctx: usize, max_loops: usize) -> u6
     let vd = hv * c.gdp_val_dim;
     let gdp_rows = kd + m * kd + m * vd + vd + hv + m * hv;
 
-    // Weights: matrices as BF16 (2 bytes), vectors as f32 (4 bytes).
-    let mut mat = v * d /* output */ + v * d /* embedding */ + d * d /* state_update */;
-    let mut vecs = 4 * d; // output_norm, loop_entry_norm, state_update bias, state_alpha
-    for (p, kind) in c.layers.iter().enumerate() {
-        vecs += d;
-        if p >= c.n_input {
-            mat += 2 * d * r;
-        }
-        match kind {
-            Dory2LayerKind::Mlp => mat += 2 * d * ff,
-            Dory2LayerKind::Attn => mat += 2 * d * qd + 2 * d * kvd,
-            Dory2LayerKind::Gdp => {
-                mat += d * gdp_rows + vd * d;
-                vecs += 2 * hv + c.conv_dim() * c.gdp_conv_kernel + vd;
-            }
-        }
-    }
-    let weights = (mat * 2 + vecs * 4) as u64;
+    let weights = dory2_weight_bytes(c);
 
     let layer_cond = 3 * d + r;
     let loop_cond = 3 * d + if c.input_mixing { d } else { 0 };

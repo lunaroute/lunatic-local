@@ -2,6 +2,7 @@
 //! header-only scan, the synthetic GGUF metadata the Dory 2 engine reads, and
 //! the `--bf16` GGUF + `.qsc` cache pair.
 
+use crate::dory2::{self, Dory2Config, Dory2LayerKind};
 use crate::nemochonk_config::{e4m3_to_f32, mxfp4_e2m1_to_f32, ue8m0_to_f32};
 use crate::safetensors::{Dtype, Safetensors};
 use anyhow::{bail, ensure, Context, Result};
@@ -170,19 +171,82 @@ fn cfg_str(root: &Value, key: &str) -> Result<String> {
         .with_context(|| format!("config.json: missing or non-string {key}"))
 }
 
+/// The `Dory2Config` for a HF checkpoint directory, read from `config.json` and
+/// the shard headers alone (the same config `Dory2Config::from_gguf` builds
+/// from the cache GGUF).
+pub fn hf_config(dir: &Path) -> Result<Dory2Config> {
+    let headers = scan_hf_headers(dir)?;
+    config_from_headers(dir, &headers)
+}
+
+fn config_from_headers(dir: &Path, headers: &HfHeaders) -> Result<Dory2Config> {
+    let root = read_config_json(dir)?;
+    let tokens = read_tokenizer_tokens(dir)?;
+    config_from_parts(&root, headers, &tokens)
+}
+
+fn read_config_json(dir: &Path) -> Result<Value> {
+    let cfg_path = dir.join("config.json");
+    let raw = std::fs::read_to_string(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("{}: invalid config.json", cfg_path.display()))
+}
+
+fn config_from_parts(root: &Value, headers: &HfHeaders, tokens: &[String]) -> Result<Dory2Config> {
+    let n_layers = cfg_u32(root, "num_hidden_layers")? as usize;
+    let layers = derive_layer_pattern(headers, n_layers)?
+        .chars()
+        .map(|c| match c {
+            'M' => Ok(Dory2LayerKind::Gdp),
+            '*' => Ok(Dory2LayerKind::Attn),
+            '-' => Ok(Dory2LayerKind::Mlp),
+            other => bail!("dory2.layer_pattern has unknown layer character {other:?}"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut eos_ids: Vec<u32> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| *t == "</s>" || *t == "<|im_end|>")
+        .map(|(i, _)| i as u32)
+        .collect();
+    if let Some(e) = eos_token_id(root) {
+        eos_ids.push(e);
+    }
+    eos_ids.sort_unstable();
+    eos_ids.dedup();
+    Ok(Dory2Config {
+        n_embd: cfg_u32(root, "hidden_size")? as usize,
+        n_vocab: tokens.len(),
+        n_ctx_train: cfg_u32(root, "max_position_embeddings")? as usize,
+        n_ff: cfg_u32(root, "intermediate_size")? as usize,
+        n_head: cfg_u32(root, "num_attention_heads")? as usize,
+        n_head_kv: cfg_u32(root, "num_key_value_heads")? as usize,
+        head_dim: cfg_u32(root, "head_dim")? as usize,
+        rms_eps: cfg_f32(root, "rms_norm_eps")?,
+        layers,
+        n_input: cfg_u32(root, "n_input_layers")? as usize,
+        n_recurrent: cfg_u32(root, "n_recurrent_layers")? as usize,
+        n_output: cfg_u32(root, "n_output_layers")? as usize,
+        max_loops: cfg_u32(root, "n_recurrent_loops")? as usize,
+        cond_dim: cfg_u32(root, "loop_conditioning_hidden_size")? as usize,
+        cond_max_loops: cfg_u32(root, "loop_conditioning_max_loops")? as usize,
+        adapter_rank: cfg_u32(root, "loop_adapter_rank")? as usize,
+        input_mixing: cfg_bool(root, "loop_input_mixing")?,
+        gdp_householder: cfg_u32(root, "linear_num_householder")? as usize,
+        gdp_key_heads: cfg_u32(root, "linear_num_key_heads")? as usize,
+        gdp_key_dim: cfg_u32(root, "linear_key_head_dim")? as usize,
+        gdp_val_heads: cfg_u32(root, "linear_num_value_heads")? as usize,
+        gdp_val_dim: cfg_u32(root, "linear_value_head_dim")? as usize,
+        gdp_conv_kernel: cfg_u32(root, "linear_conv_kernel_dim")? as usize,
+        eos_ids,
+    })
+}
+
 /// The GGUF metadata keys the Dory 2 engine reads, all from `config.json`
 /// plus the `layer_pattern` derived from the shard headers.
 pub(crate) fn hf_metadata(dir: &Path, headers: &HfHeaders) -> Result<Vec<(String, Kv)>> {
-    let cfg_path = dir.join("config.json");
-    let raw = std::fs::read_to_string(&cfg_path)
-        .with_context(|| format!("read {}", cfg_path.display()))?;
-    let root: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("{}: invalid config.json", cfg_path.display()))?;
-
-    let n_layers = cfg_u32(&root, "num_hidden_layers")?;
-    let val_heads = cfg_u32(&root, "linear_num_value_heads")?;
-    let inner_size = val_heads * cfg_u32(&root, "linear_value_head_dim")?;
-    let pattern = derive_layer_pattern(headers, n_layers as usize)?;
+    let root = read_config_json(dir)?;
+    let tokens = read_tokenizer_tokens(dir)?;
+    let cfg = config_from_parts(&root, headers, &tokens)?;
     let name = root
         .get("name")
         .and_then(Value::as_str)
@@ -193,96 +257,47 @@ pub(crate) fn hf_metadata(dir: &Path, headers: &HfHeaders) -> Result<Vec<(String
                 .unwrap_or("dory2")
                 .to_string()
         });
+    let pattern: String = cfg
+        .layers
+        .iter()
+        .map(|k| match k {
+            Dory2LayerKind::Gdp => 'M',
+            Dory2LayerKind::Attn => '*',
+            Dory2LayerKind::Mlp => '-',
+        })
+        .collect();
 
     let mut kv: Vec<(String, Kv)> = Vec::new();
     let mut push = |k: &str, v: Kv| kv.push((k.to_string(), v));
     push("general.architecture", Kv::Str("dory2".into()));
     push("general.name", Kv::Str(name));
-    push("dory2.block_count", Kv::U32(n_layers));
-    push(
-        "dory2.context_length",
-        Kv::U32(cfg_u32(&root, "max_position_embeddings")?),
-    );
-    push(
-        "dory2.embedding_length",
-        Kv::U32(cfg_u32(&root, "hidden_size")?),
-    );
-    push(
-        "dory2.feed_forward_length",
-        Kv::U32(cfg_u32(&root, "intermediate_size")?),
-    );
-    push(
-        "dory2.attention.head_count",
-        Kv::U32(cfg_u32(&root, "num_attention_heads")?),
-    );
-    push(
-        "dory2.attention.head_count_kv",
-        Kv::U32(cfg_u32(&root, "num_key_value_heads")?),
-    );
-    let head_dim = cfg_u32(&root, "head_dim")?;
-    push("dory2.attention.key_length", Kv::U32(head_dim));
-    push("dory2.attention.value_length", Kv::U32(head_dim));
-    push(
-        "dory2.attention.layer_norm_rms_epsilon",
-        Kv::F32(cfg_f32(&root, "rms_norm_eps")?),
-    );
-    push(
-        "dory2.input_layer_count",
-        Kv::U32(cfg_u32(&root, "n_input_layers")?),
-    );
-    push(
-        "dory2.recurrent_layer_count",
-        Kv::U32(cfg_u32(&root, "n_recurrent_layers")?),
-    );
-    push(
-        "dory2.output_layer_count",
-        Kv::U32(cfg_u32(&root, "n_output_layers")?),
-    );
-    push("dory2.num_loops", Kv::U32(cfg_u32(&root, "n_recurrent_loops")?));
+    push("dory2.block_count", Kv::U32(cfg.layers.len() as u32));
+    push("dory2.context_length", Kv::U32(cfg.n_ctx_train as u32));
+    push("dory2.embedding_length", Kv::U32(cfg.n_embd as u32));
+    push("dory2.feed_forward_length", Kv::U32(cfg.n_ff as u32));
+    push("dory2.attention.head_count", Kv::U32(cfg.n_head as u32));
+    push("dory2.attention.head_count_kv", Kv::U32(cfg.n_head_kv as u32));
+    push("dory2.attention.key_length", Kv::U32(cfg.head_dim as u32));
+    push("dory2.attention.value_length", Kv::U32(cfg.head_dim as u32));
+    push("dory2.attention.layer_norm_rms_epsilon", Kv::F32(cfg.rms_eps));
+    push("dory2.input_layer_count", Kv::U32(cfg.n_input as u32));
+    push("dory2.recurrent_layer_count", Kv::U32(cfg.n_recurrent as u32));
+    push("dory2.output_layer_count", Kv::U32(cfg.n_output as u32));
+    push("dory2.num_loops", Kv::U32(cfg.max_loops as u32));
     push("dory2.layer_pattern", Kv::Str(pattern));
-    push(
-        "dory2.recurrent_kv_cache_mode",
-        Kv::Str(cfg_str(&root, "recurrent_kv_cache_mode")?),
-    );
-    push(
-        "dory2.loop_conditioning.hidden_size",
-        Kv::U32(cfg_u32(&root, "loop_conditioning_hidden_size")?),
-    );
-    push(
-        "dory2.loop_conditioning.max_loops",
-        Kv::U32(cfg_u32(&root, "loop_conditioning_max_loops")?),
-    );
-    push(
-        "dory2.loop_adapter_rank",
-        Kv::U32(cfg_u32(&root, "loop_adapter_rank")?),
-    );
-    push(
-        "dory2.loop_input_mixing",
-        Kv::Bool(cfg_bool(&root, "loop_input_mixing")?),
-    );
-    push(
-        "dory2.ssm.conv_kernel",
-        Kv::U32(cfg_u32(&root, "linear_conv_kernel_dim")?),
-    );
-    push("dory2.ssm.inner_size", Kv::U32(inner_size));
-    push(
-        "dory2.ssm.state_size",
-        Kv::U32(cfg_u32(&root, "linear_key_head_dim")?),
-    );
-    push("dory2.ssm.time_step_rank", Kv::U32(val_heads));
-    push(
-        "dory2.ssm.group_count",
-        Kv::U32(cfg_u32(&root, "linear_num_key_heads")?),
-    );
-    push(
-        "dory2.ssm.householder_count",
-        Kv::U32(cfg_u32(&root, "linear_num_householder")?),
-    );
-    push(
-        "tokenizer.ggml.tokens",
-        Kv::StrArr(read_tokenizer_tokens(dir)?),
-    );
-    if let Some(eos) = eos_token_id(dir) {
+    push("dory2.recurrent_kv_cache_mode", Kv::Str(cfg_str(&root, "recurrent_kv_cache_mode")?));
+    push("dory2.loop_conditioning.hidden_size", Kv::U32(cfg.cond_dim as u32));
+    push("dory2.loop_conditioning.max_loops", Kv::U32(cfg.cond_max_loops as u32));
+    push("dory2.loop_adapter_rank", Kv::U32(cfg.adapter_rank as u32));
+    push("dory2.loop_input_mixing", Kv::Bool(cfg.input_mixing));
+    push("dory2.ssm.conv_kernel", Kv::U32(cfg.gdp_conv_kernel as u32));
+    push("dory2.ssm.inner_size", Kv::U32((cfg.gdp_val_heads * cfg.gdp_val_dim) as u32));
+    push("dory2.ssm.state_size", Kv::U32(cfg.gdp_key_dim as u32));
+    push("dory2.ssm.time_step_rank", Kv::U32(cfg.gdp_val_heads as u32));
+    push("dory2.ssm.group_count", Kv::U32(cfg.gdp_key_heads as u32));
+    push("dory2.ssm.householder_count", Kv::U32(cfg.gdp_householder as u32));
+    push("tokenizer.ggml.tokens", Kv::StrArr(tokens));
+    if let Some(eos) = eos_token_id(&root) {
         push("tokenizer.ggml.eos_token_id", Kv::U32(eos));
     }
     Ok(kv)
@@ -367,12 +382,62 @@ fn read_tokenizer_tokens(dir: &Path) -> Result<Vec<String>> {
 }
 
 /// `config.json`'s `eos_token_id`; a list uses its first entry.
-fn eos_token_id(dir: &Path) -> Option<u32> {
-    let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
-    let root: Value = serde_json::from_str(&raw).ok()?;
+fn eos_token_id(root: &Value) -> Option<u32> {
     let v = root.get("eos_token_id")?;
     let id = v.as_u64().or_else(|| v.as_array()?.first()?.as_u64())?;
     u32::try_from(id).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Header-only memory budget
+// ---------------------------------------------------------------------------
+
+/// Footprint of a HF checkpoint directory, priced from the shard headers alone
+/// (no conversion): `weights_bytes` counts the formats the chosen cache keeps,
+/// the other fields are the non-weight part of `dory2::dory2_memory_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dory2HfBudget {
+    pub weights_bytes: u64,
+    pub kv_bytes: u64,
+    pub state_bytes: u64,
+    pub fixed_bytes: u64,
+    /// The chosen cache holds at least one NVFP4 matrix.
+    pub nvfp4: bool,
+}
+
+pub fn estimate_dory2_hf_budget(dir: &Path, ctx: usize, bf16: bool) -> Result<Dory2HfBudget> {
+    let headers = scan_hf_headers(dir)?;
+    let cfg = config_from_headers(dir, &headers)?;
+    let eff_bf16 = effective_bf16_flag(bf16);
+    let planned = plan_tensors(&headers)?;
+    let mut weights_bytes = 0u64;
+    let mut nvfp4 = false;
+    if eff_bf16 {
+        // Every tensor becomes one BF16 copy of its logical elements.
+        for p in &planned {
+            weights_bytes += p.dims.iter().product::<u64>() * 2;
+        }
+    } else {
+        // The shards' own bytes: NVFP4 codes + scales + global scale, MXFP8
+        // codes + UE8M0 scales, BF16, F32 vectors.
+        for hdr in headers.map.values() {
+            weights_bytes += (hdr.shape.iter().product::<usize>() * hdr.dtype.size_bytes()) as u64;
+        }
+        nvfp4 = planned.iter().any(|p| headers.get(&p.hf).is_some_and(|h| h.dtype == Dtype::U8));
+    }
+    let loops = cfg.max_loops;
+    let rest = dory2::dory2_memory_bytes(&cfg, ctx, loops).saturating_sub(dory2::dory2_weight_bytes(&cfg));
+    let kv_bytes = (cfg.attn_caches(loops) * ctx * 2 * cfg.n_head_kv * cfg.head_dim * 2) as u64;
+    let state_elems =
+        cfg.gdp_val_heads * cfg.gdp_val_dim * cfg.gdp_key_dim + cfg.gdp_conv_kernel.saturating_sub(1) * cfg.conv_dim();
+    let state_bytes = (cfg.gdp_instances(loops) * state_elems * 4) as u64;
+    Ok(Dory2HfBudget {
+        weights_bytes,
+        kv_bytes,
+        state_bytes,
+        fixed_bytes: rest.saturating_sub(kv_bytes).saturating_sub(state_bytes),
+        nvfp4,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -696,7 +761,12 @@ fn plan_bf16(dir: &Path, headers: &HfHeaders, fp_hex: &str) -> Result<CachePlan>
     let mut kvs = hf_metadata(dir, headers)?;
     kvs.push(("lunatic.hf_fingerprint".to_string(), Kv::Str(fp_hex.to_string())));
     let (kv, kv_n) = encode_kv(&kvs);
+    Ok(CachePlan { kv, kv_n, planned: plan_tensors(headers)? })
+}
 
+/// Every HF tensor the cache holds (the `weight_scale` / `weight_scale_2`
+/// companions are folded into their matrix) with its GGUF dims.
+fn plan_tensors(headers: &HfHeaders) -> Result<Vec<Planned>> {
     let mut planned: Vec<Planned> = Vec::new();
     for (hf, hdr) in &headers.map {
         if hf.ends_with(".weight_scale") || hf.ends_with(".weight_scale_2") {
@@ -736,7 +806,7 @@ fn plan_bf16(dir: &Path, headers: &HfHeaders, fp_hex: &str) -> Result<CachePlan>
         }
         planned.push(Planned { hf: hf.clone(), gguf, dims, sidecar, conv1d });
     }
-    Ok(CachePlan { kv, kv_n, planned })
+    Ok(planned)
 }
 
 /// ModelOpt NVFP4 (`e2m1[code] * e4m3(scale_byte) * weight_scale_2`) row-major f32 values.
