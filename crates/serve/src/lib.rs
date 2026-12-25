@@ -3523,7 +3523,7 @@ impl Engine {
     /// `(current, server default, maximum)` loop count; `None` unless Dory 2.
     pub fn loop_state(&self) -> Option<(u8, u8, u8)> {
         match &self.backend {
-            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Dory2(d), .. } => {
                 Some((d.loops() as u8, d.default_loops() as u8, d.max_loops() as u8))
             }
@@ -3538,7 +3538,7 @@ impl Engine {
     pub fn set_request_loops(&mut self, n: Option<u8>) -> Result<()> {
         let _ = n;
         match &mut self.backend {
-            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Dory2(d), gpu, .. } => {
                 let want = n.map_or(d.default_loops(), usize::from);
                 d.set_loops(gpu, want)

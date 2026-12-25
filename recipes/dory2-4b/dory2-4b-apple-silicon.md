@@ -134,18 +134,25 @@ On M5 (`has_nax == true`), two additional hardware paths activate automatically:
 
 The same BF16 GGUF and server flags run on Linux Vulkan with 32-lane subgroups: the engine's private
 Metal kernels have a GLSL mirror (`crates/vk/shaders/dory2.comp`) that `crates/kernels/build.rs`
-prebuilds per op, weight format (`bf16`, `--quant q8_0`, `--quant q4_1`) and tile shape. The M5 NAX
-W8A8 prefill and the Metal 4 `MPP` matmul have no Vulkan counterpart; prefill uses a scalar
-f32-accumulating tiled GEMM. Measured on a Ryzen AI 9 HX 370 (60 GiB) with `--ctx 4096`, temperature 0:
+prebuilds per op, weight format (`bf16`, `--quant q8_0`, `--quant q4_1`) and tile shape. Prefill
+uses `GL_KHR_cooperative_matrix` 16x16x16 f16 WMMA tiles (`4.7 TFLOPS` on a 12288x3072 GEMM) in place
+of Metal 4 `MPP`; the M5 NAX W8A8 prefill has no Vulkan counterpart. Decode is bound by DRAM
+bandwidth (the BF16 GEMV streams weights at ~83 GB/s), so quantized weights are its lever. Measured
+on a Ryzen AI 9 HX 370 (60 GiB) with `--ctx 4096`, temperature 0, over HTTP at the default 2 loops:
 
-| Precision | Startup | Decode, 2 loops (default) | Decode, 1 loop | Prefill, 2 loops | Next turn with a cached prefix |
+| Precision | Startup | Decode | 1 loop | 4 loops | Prefill (3,655-token prompt) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `bf16` | `2.1 s` | `8.6 tok/s` | `13.7 tok/s` (`73 ms/token`) | `106 tok/s` (3,655 tokens in `34.4 s`) | `1.3 s` (`cached_tokens=3658`) |
-| `--quant q8_0` | `4.2 s` (on-load quantization) | `10.5–11.3 tok/s` | | | |
+| `bf16` | `2.1 s` | `9.5 tok/s` | `12.6 tok/s` | `5.6 tok/s` | `370 tok/s` (`9.9 s`) |
+| `--quant q8_0` | `4.2 s` (on-load quantization) | `12.7 tok/s` | | | `376 tok/s` |
+| `--quant q4_1` | | `20.9 tok/s` | | | `443 tok/s` |
+
+`num_loops` is set per request (top-level or `vllm_xargs.num_loops`, 1-4; out of range is HTTP 400).
+A second turn on the same conversation reuses the prefix (`cached_tokens=3658`, `1.3 s`).
 
 Correctness: the Vulkan engine reproduces NVIDIA's llama.cpp fixtures (`tests/fixtures/dory2_llama_parity.json`)
 `576/576` teacher-forced tokens at 1-4 loops with a worst |logprob| error of `0.022`, the same order as
 the f32 CPU reference's; run `DORY2_GGUF=<gguf> cargo test --release --locked -p model --test dory2_real dory2_gpu_matches_llama -- --ignored --nocapture`.
-Multi-token batches are submitted in pieces of 32 GPU commands because a single 512-token prefill job
-runs about 3 s, past the amdgpu `lockup_timeout` default of 2000 ms (raise the module parameter or set
+`DORY2_NO_WMMA=1` selects the scalar f32 prefill GEMM (`1.1 TFLOPS`) for A/B. Multi-token batches are
+submitted in pieces of 32 GPU commands because a single 512-token prefill job runs about 3 s, past
+the amdgpu `lockup_timeout` default of 2000 ms (raise the module parameter or set
 `DORY2_SUBMIT_ITEMS=0` to submit whole batches again).

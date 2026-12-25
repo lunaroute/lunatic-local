@@ -13,7 +13,7 @@ macro_rules! spv {
 
 /// `(SPIR-V, workgroup size)` for a header of `#define NAME value` lines as the engine builds it
 /// for `dory2.metal` (`OP`, `WFMT`, `GEMV_NR`, `W_TRANS`, `SPEC_BN`; `DISABLE_D2_MPP` is ignored).
-fn variant(header: &str) -> Result<(&'static [u8], u32)> {
+fn variant(header: &str, wmma: bool) -> Result<(&'static [u8], u32)> {
     let mut get = |name: &str| -> Option<u32> {
         header.lines().find_map(|l| {
             let l = l.trim();
@@ -74,6 +74,34 @@ fn variant(header: &str) -> Result<(&'static [u8], u32)> {
                 (2, 1, 64) => spv!("op13_w2_t1_bn64"),
                 (w, t, b) => bail!("dory2 OP 13 variant WFMT {w} W_TRANS {t} SPEC_BN {b}"),
             };
+            // The WMMA tiles (16-wide fragments) replace the scalar kernel wherever BN allows and the
+            // GPU has `GL_KHR_cooperative_matrix`; `DORY2_NO_WMMA=1` forces the scalar kernel for A/B.
+            if wmma && bn >= 16 && std::env::var("DORY2_NO_WMMA").ok().as_deref() != Some("1") {
+                return Ok((
+                    match (get("WFMT").unwrap_or(0), get("W_TRANS").unwrap_or(0), bn) {
+                        (0, 0, 16) => spv!("op13_w0_t0_bn16_wmma"),
+                        (0, 0, 32) => spv!("op13_w0_t0_bn32_wmma"),
+                        (0, 0, 64) => spv!("op13_w0_t0_bn64_wmma"),
+                        (0, 1, 16) => spv!("op13_w0_t1_bn16_wmma"),
+                        (0, 1, 32) => spv!("op13_w0_t1_bn32_wmma"),
+                        (0, 1, 64) => spv!("op13_w0_t1_bn64_wmma"),
+                        (1, 0, 16) => spv!("op13_w1_t0_bn16_wmma"),
+                        (1, 0, 32) => spv!("op13_w1_t0_bn32_wmma"),
+                        (1, 0, 64) => spv!("op13_w1_t0_bn64_wmma"),
+                        (1, 1, 16) => spv!("op13_w1_t1_bn16_wmma"),
+                        (1, 1, 32) => spv!("op13_w1_t1_bn32_wmma"),
+                        (1, 1, 64) => spv!("op13_w1_t1_bn64_wmma"),
+                        (2, 0, 16) => spv!("op13_w2_t0_bn16_wmma"),
+                        (2, 0, 32) => spv!("op13_w2_t0_bn32_wmma"),
+                        (2, 0, 64) => spv!("op13_w2_t0_bn64_wmma"),
+                        (2, 1, 16) => spv!("op13_w2_t1_bn16_wmma"),
+                        (2, 1, 32) => spv!("op13_w2_t1_bn32_wmma"),
+                        (2, 1, 64) => spv!("op13_w2_t1_bn64_wmma"),
+                        (w, t, b) => bail!("dory2 OP 13 WMMA variant WFMT {w} W_TRANS {t} SPEC_BN {b}"),
+                    },
+                    128,
+                ));
+            }
             (blob, 128)
         }
         15 => {
@@ -96,7 +124,7 @@ fn variant(header: &str) -> Result<(&'static [u8], u32)> {
 /// with stride 32, 32-lane reductions): the pipeline requires a 32-lane subgroup instead of RDNA's
 /// default Wave64.
 pub fn pipe(gpu: &Gpu, header: &str, bufs: &[&Buf], push_size: u32) -> Result<Pipe> {
-    let (blob, local) = variant(header)?;
+    let (blob, local) = variant(header, gpu.coopmat.supported)?;
     gpu.new_pipe_sg(blob, bufs, push_size, local, &[], 32)
 }
 
@@ -115,10 +143,11 @@ mod tests {
             ("#define OP 15\n#define WFMT 0u\n", 256),
             ("#define OP 14\n", 256),
         ] {
-            let (_, got) = variant(hdr).unwrap_or_else(|e| panic!("{hdr:?}: {e}"));
+            let (_, got) = variant(hdr, false).unwrap_or_else(|e| panic!("{hdr:?}: {e}"));
             assert_eq!(got, local, "{hdr:?}");
         }
-        assert!(variant("#define OP 16\n").is_err());
-        assert!(variant("#define OP 17\n#define WFMT 1u\n").is_err());
+        assert!(variant("#define OP 16\n", false).is_err());
+        assert!(variant("#define OP 17\n#define WFMT 1u\n", true).is_err());
+        assert!(variant("#define OP 13\n#define WFMT 0u\n#define W_TRANS 0u\n#define SPEC_BN 32u\n", true).unwrap().0.len() > 1000);
     }
 }

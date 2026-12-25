@@ -2237,7 +2237,11 @@ impl Dory2Gpu {
                 Cmd::Copy(src, dst, len) => Item::Copy(src, 0, dst, 0, *len),
             })
             .collect();
+        let t0 = std::time::Instant::now();
         run_batch(gpu, &items, n)?;
+        if std::env::var("DORY2_DEBUG_STEP").ok().as_deref() == Some("batch") {
+            eprintln!("dory2 batch n={n} pos={pos0}: {} items in {:.1} ms", items.len(), t0.elapsed().as_secs_f64() * 1e3);
+        }
         if !want_logits {
             return Ok(None);
         }

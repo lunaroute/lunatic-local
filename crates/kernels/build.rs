@@ -106,6 +106,18 @@ fn main() {
         }
         dory_variants.push((format!("op15_w{wf}"), vec![format!("-DOP=15"), format!("-DWFMT={wf}")]));
     }
+    // OP 13 on GPUs with `GL_KHR_cooperative_matrix` (RDNA 3 / 3.5 WMMA): 16x16x16 f16 fragments
+    // need BN >= 16; the BN 8 remainder tile keeps the scalar kernel.
+    for wf in [0, 1, 2] {
+        for t in [0, 1] {
+            for bn in [16, 32, 64] {
+                dory_variants.push((
+                    format!("op13_w{wf}_t{t}_bn{bn}_wmma"),
+                    vec![format!("-DOP=13"), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"), format!("-DSPEC_BN={bn}"), "-DDORY2_WMMA=1".to_string()],
+                ));
+            }
+        }
+    }
     for (name, flags) in &dory_variants {
         let ok = Command::new("glslc")
             .arg(format!("-I{}", vk_shaders.display()))

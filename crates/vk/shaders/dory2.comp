@@ -26,6 +26,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef DORY2_WMMA
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : require
+#endif
 
 const float D2_F16_MAX = 65504.0;
 
@@ -753,8 +757,16 @@ layout(binding = 16) buffer O2f { float v[]; } o2f;
 
 // f32 tiles: `sh_a[64][36]` weights (or transposed weights), `sh_b[BN][36]` activations.
 const uint BM = 64u, BN = SPEC_BN, BK = 32u, STRIDE = 36u;
+#ifdef DORY2_WMMA
+// RDNA 3 / 3.5 WMMA: f16 operands (BF16 weights convert exactly; activations are already clamped
+// f16), f32 accumulators, 16x16x16 fragments per 32-lane subgroup, so BN is a multiple of 16.
+shared float16_t sh_a[BM * STRIDE];
+shared float16_t sh_b[BN * STRIDE];
+#else
+// f32 tiles: `sh_a[64][36]` weights (or transposed weights), `sh_b[BN][36]` activations.
 shared float sh_a[BM * STRIDE];
 shared float sh_b[BN * STRIDE];
+#endif
 #define D2_UNPACK_MAT(m, lrow, c8v, row_len, a, b) do {     if ((m) == 0u) { D2_UNPACK8(w0, p0, lrow, c8v, row_len, a, b); }     else if ((m) == 1u) { D2_UNPACK8(w1, p1, lrow, c8v, row_len, a, b); }     else if ((m) == 2u) { D2_UNPACK8(w2, p2, lrow, c8v, row_len, a, b); }     else if ((m) == 3u) { D2_UNPACK8(w3, p3, lrow, c8v, row_len, a, b); }     else if ((m) == 4u) { D2_UNPACK8(w4, p4, lrow, c8v, row_len, a, b); }     else { D2_UNPACK8(w5, p5, lrow, c8v, row_len, a, b); } } while (false)
 
 
@@ -779,12 +791,30 @@ void main() {
             lb = d2_local_row(r_base + r_b);
         }
     }
+#ifdef DORY2_WMMA
+    const uint SG_N = BN >> 4u;
+    const uint SG_M = 4u / SG_N;
+    const uint RM = (BM / SG_M) >> 4u;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint col = lane & 15u;
+    uint row_half = lane >> 4u;
+    uint sg_m = sg % SG_M;
+    uint sg_n = sg / SG_M;
+    uint m_off = sg_m * (RM * 16u);
+    uint n_off = sg_n * 16u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sums[RM];
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cache_a[RM];
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cache_b;
+    for (uint r = 0u; r < RM; ++r) { sums[r] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0); }
+#else
     const uint HN = BN >> 1u;
     // Two threads per output row, each covering half the tile's columns (`col0 + c`); the
     // accumulator index is only the unrollable loop variable, never a runtime base.
     uint col0 = (tid & 1u) * HN;
     float acc[HN];
     for (uint c = 0u; c < HN; ++c) { acc[c] = 0.0; }
+#endif
     uint kc_a = tid >> 3u;
     uint kc_b = kc_a + 16u;
     uint r8 = tid & 7u;
@@ -792,7 +822,15 @@ void main() {
     bool ok_rt = r_base + r_loc_t < pc.total_rows;
     uint c8_wt = (r_base + r_loc_t) >> 3u;
 
-    for (uint k0 = 0u; k0 < pc.k; k0 += BK) {
+#ifdef DORY2_WMMA
+#define SH_A(i, v) sh_a[i] = float16_t(v)
+#define SH_B(i, v) sh_b[i] = float16_t(v)
+#else
+#define SH_A(i, v) sh_a[i] = (v)
+#define SH_B(i, v) sh_b[i] = (v)
+#endif
+    for (uint kk0 = 0u; kk0 < pc.k; kk0 += BK) {
+        uint k0 = kk0;
         // Stage the weight tile (rows r_a / r_b, or transposed rows k).
         vec4 fa0 = vec4(0.0), fa1 = vec4(0.0), fb0 = vec4(0.0), fb1 = vec4(0.0);
         if (!w_trans) {
@@ -807,20 +845,20 @@ void main() {
         }
         // Uninitialised padding columns ([32, 36)) are never read: the k loop covers < BK only.
         if (!w_trans) {
-            sh_a[r_a * STRIDE + c8 * 8u + 0u] = fa0.x; sh_a[r_a * STRIDE + c8 * 8u + 1u] = fa0.y;
-            sh_a[r_a * STRIDE + c8 * 8u + 2u] = fa0.z; sh_a[r_a * STRIDE + c8 * 8u + 3u] = fa0.w;
-            sh_a[r_a * STRIDE + c8 * 8u + 4u] = fa1.x; sh_a[r_a * STRIDE + c8 * 8u + 5u] = fa1.y;
-            sh_a[r_a * STRIDE + c8 * 8u + 6u] = fa1.z; sh_a[r_a * STRIDE + c8 * 8u + 7u] = fa1.w;
-            sh_a[r_b * STRIDE + c8 * 8u + 0u] = fb0.x; sh_a[r_b * STRIDE + c8 * 8u + 1u] = fb0.y;
-            sh_a[r_b * STRIDE + c8 * 8u + 2u] = fb0.z; sh_a[r_b * STRIDE + c8 * 8u + 3u] = fb0.w;
-            sh_a[r_b * STRIDE + c8 * 8u + 4u] = fb1.x; sh_a[r_b * STRIDE + c8 * 8u + 5u] = fb1.y;
-            sh_a[r_b * STRIDE + c8 * 8u + 6u] = fb1.z; sh_a[r_b * STRIDE + c8 * 8u + 7u] = fb1.w;
+            SH_A(r_a * STRIDE + c8 * 8u + 0u, fa0.x); SH_A(r_a * STRIDE + c8 * 8u + 1u, fa0.y);
+            SH_A(r_a * STRIDE + c8 * 8u + 2u, fa0.z); SH_A(r_a * STRIDE + c8 * 8u + 3u, fa0.w);
+            SH_A(r_a * STRIDE + c8 * 8u + 4u, fa1.x); SH_A(r_a * STRIDE + c8 * 8u + 5u, fa1.y);
+            SH_A(r_a * STRIDE + c8 * 8u + 6u, fa1.z); SH_A(r_a * STRIDE + c8 * 8u + 7u, fa1.w);
+            SH_A(r_b * STRIDE + c8 * 8u + 0u, fb0.x); SH_A(r_b * STRIDE + c8 * 8u + 1u, fb0.y);
+            SH_A(r_b * STRIDE + c8 * 8u + 2u, fb0.z); SH_A(r_b * STRIDE + c8 * 8u + 3u, fb0.w);
+            SH_A(r_b * STRIDE + c8 * 8u + 4u, fb1.x); SH_A(r_b * STRIDE + c8 * 8u + 5u, fb1.y);
+            SH_A(r_b * STRIDE + c8 * 8u + 6u, fb1.z); SH_A(r_b * STRIDE + c8 * 8u + 7u, fb1.w);
         } else {
             for (uint z = 0u; z < 4u; ++z) {
-                sh_a[(r_loc_t + z + 0u) * STRIDE + kc_a] = fa0[z];
-                sh_a[(r_loc_t + z + 4u) * STRIDE + kc_a] = fa1[z];
-                sh_a[(r_loc_t + z + 0u) * STRIDE + kc_b] = fb0[z];
-                sh_a[(r_loc_t + z + 4u) * STRIDE + kc_b] = fb1[z];
+                SH_A((r_loc_t + z + 0u) * STRIDE + kc_a, fa0[z]);
+                SH_A((r_loc_t + z + 4u) * STRIDE + kc_a, fa1[z]);
+                SH_A((r_loc_t + z + 0u) * STRIDE + kc_b, fb0[z]);
+                SH_A((r_loc_t + z + 4u) * STRIDE + kc_b, fb1[z]);
             }
         }
         // Stage the activation tile (f16 rows `tok`, columns `k0 + c8 * 8`).
@@ -836,11 +874,28 @@ void main() {
             } else {
                 for (uint z = 0u; z < 8u; ++z) { d[z] = 0.0; }
             }
-            for (uint z = 0u; z < 8u; ++z) { sh_b[tn * STRIDE + xc8 * 8u + z] = d[z]; }
+            for (uint z = 0u; z < 8u; ++z) { SH_B(tn * STRIDE + xc8 * 8u + z, d[z]); }
         }
         barrier();
+#ifdef DORY2_WMMA
+        for (uint r = 0u; r < RM; ++r) {
+            coopMatLoad(cache_a[r], sh_a, (m_off + r * 16u) * STRIDE, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (uint ks = 0u; ks < 2u; ++ks) {
+            if (ks == 1u) {
+                for (uint r = 0u; r < RM; ++r) {
+                    coopMatLoad(cache_a[r], sh_a, (m_off + r * 16u) * STRIDE + 16u, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                }
+            }
+            coopMatLoad(cache_b, sh_b, n_off * STRIDE + ks * 16u, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            for (uint r = 0u; r < RM; ++r) { sums[r] = coopMatMulAdd(cache_a[r], cache_b, sums[r]); }
+        }
+        barrier();
+        continue;
+#endif
 
         // Two threads per output row, each covering half the tile's columns.
+#ifndef DORY2_WMMA
         uint row = tid >> 1u;
         for (uint kk = 0u; kk < BK; ++kk) {
             float a = sh_a[row * STRIDE + kk];
@@ -848,9 +903,22 @@ void main() {
                 acc[c] = fma(a, sh_b[(col0 + c) * STRIDE + kk], acc[c]);
             }
         }
+#endif
         barrier();
     }
 
+#ifdef DORY2_WMMA
+    for (uint r = 0u; r < RM; ++r) {
+        uint row0 = r_base + m_off + r * 16u;
+        uint tok = n_base + n_off + col;
+        if (tok < pc.n) {
+            for (uint e = 0u; e < 8u; ++e) {
+                uint rr = row_half + 2u * e;
+                if (row0 + rr < pc.total_rows) { D2_EPILOGUE(tok, row0 + rr, sums[r][e], true); }
+            }
+        }
+    }
+#else
     uint row = tid >> 1u;
     if (r_base + row < pc.total_rows) {
         for (uint c = 0u; c < HN; ++c) {
@@ -860,6 +928,7 @@ void main() {
             }
         }
     }
+#endif
 }
 
 #elif OP == 15
