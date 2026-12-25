@@ -2,7 +2,11 @@
 //! independent ModelOpt NVFP4 / MXFP8 / BF16 reference decoder
 //! (`toy_hf_dequant`). No GPU, no real model.
 
-use model::dory2::{toy_hf_dequant, write_toy_dory2_hf_dir, Dory2ToyOpts, ToyHfKind};
+use gguf::{Gguf, GgufType};
+use model::dory2::{
+    toy_hf_dequant, write_toy_dory2_hf_dir, write_toy_dory2_oracle_gguf, Dory2Config, Dory2Cpu, Dory2CpuOpts,
+    Dory2ToyOpts, ToyHfKind,
+};
 use model::dory2_hf::is_dory2_hf_dir;
 use model::safetensors::{Dtype, Safetensors};
 
@@ -50,6 +54,48 @@ fn toy_dir_matches_its_config() {
     assert_eq!(cfg.n_ctx_train, 4096);
     assert!(!cfg.eos_ids.is_empty());
     assert!(is_dory2_hf_dir(dir.path()));
+}
+
+#[test]
+fn oracle_gguf_runs_in_the_cpu_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    // NVFP4 where width allows, BF16 elsewhere (same closure as the other toy tests).
+    let kind = |name: &str| {
+        if name.contains("loop_") || name.ends_with("attn_output.weight") {
+            ToyHfKind::Bf16
+        } else if name.ends_with("ssm_out.weight") {
+            ToyHfKind::Mxfp8
+        } else {
+            ToyHfKind::Nvfp4
+        }
+    };
+    write_toy_dory2_hf_dir(dir.path(), &Dory2ToyOpts { seed: 13, logit_bias: None }, &kind).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().join("oracle.gguf");
+    let cfg = write_toy_dory2_oracle_gguf(dir.path(), &path).unwrap();
+    let g = Gguf::open(&path).unwrap();
+    assert!(g.tensors.iter().all(|t| t.ty == Some(GgufType::F32)), "all tensors F32");
+    assert_eq!(cfg, Dory2Config::from_gguf(&g).unwrap());
+    let cpu = Dory2Cpu::open(&g, Dory2CpuOpts { half_operands_in_batches: false }).unwrap();
+    let mut st = cpu.new_state(2);
+    let logits = cpu.eval(&mut st, &[5u32, 7, 9]).unwrap();
+    assert_eq!(logits.len(), 3);
+    assert!(logits.iter().flatten().all(|v| v.is_finite()), "oracle logits finite");
+
+    // An NVFP4 matrix in the oracle is the independent ModelOpt decoder's values.
+    let (_, want) = toy_hf_dequant(dir.path(), "model.layers.0.mixer.q_proj").unwrap();
+    let got: Vec<f32> = g
+        .tensor_bytes("blk.0.attn_q.weight")
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(got.len(), want.len());
+    for (i, (gv, wv)) in got.iter().zip(&want).enumerate() {
+        assert!((gv - wv).abs() <= 1e-6, "blk.0.attn_q.weight[{i}]: got {gv} want {wv}");
+    }
 }
 
 #[test]

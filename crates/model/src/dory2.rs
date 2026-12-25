@@ -22,7 +22,7 @@ pub enum Dory2KvMode {
     LastLoop,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Dory2Config {
     pub n_embd: usize,
     pub n_vocab: usize,
@@ -2385,6 +2385,107 @@ pub fn write_toy_dory2_hf_dir(
     std::fs::write(&tok_path, serde_json::to_string(&serde_json::json!({ "model": { "vocab": vocab } }))?)
         .with_context(|| format!("writing {}", tok_path.display()))?;
     Ok(toy_config(dims))
+}
+
+/// The `<stem>.scale` F32 value the native cache stores beside an NVFP4 matrix.
+fn oracle_nvfp4_scale(g: &Gguf, weight: &str) -> Result<f32> {
+    let name = format!("{}.scale", weight.strip_suffix(".weight").unwrap_or(weight));
+    let b = g.tensor_bytes(&name).with_context(|| format!("NVFP4 weight {weight} has no {name}"))?;
+    ensure!(b.len() >= 4, "{name}: truncated F32 scale");
+    Ok(f32::from_le_bytes(b[..4].try_into().unwrap()))
+}
+
+/// An F32 oracle GGUF at `to_path` built from the toy HF directory's native
+/// cache pair: the cache's metadata (minus `lunatic.hf_fingerprint`) and every
+/// tensor as an F32 payload, the sidecar matrices dequantized block by block
+/// (NVFP4 multiplied by its `<stem>.scale`). Only tests use it: the CPU
+/// reference reads plain F32/F16/BF16 payloads.
+pub fn write_toy_dory2_oracle_gguf(from_dir: &Path, to_path: &Path) -> Result<Dory2Config> {
+    let (g, sc) = crate::dory2_hf::open_or_build_dory2_hf_cache(from_dir, false)?;
+    let mut entries: Vec<(&String, &gguf::Value)> = g.meta.entries().collect();
+    entries.sort_by_key(|(k, _)| k.as_str());
+    let mut kvs: Vec<(&str, ToyKv)> = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        if k == "lunatic.hf_fingerprint" {
+            continue;
+        }
+        let kv = match v {
+            gguf::Value::Str(s) => ToyKv::Str(s.clone()),
+            gguf::Value::U32(x) => ToyKv::U32(*x),
+            gguf::Value::F32(x) => ToyKv::F32(*x),
+            gguf::Value::Bool(x) => ToyKv::Bool(*x),
+            gguf::Value::Arr(items) => ToyKv::StrArr(
+                items
+                    .iter()
+                    .map(|it| match it {
+                        gguf::Value::Str(s) => Ok(s.clone()),
+                        other => bail!("meta {k}: array element {other:?} is not a string"),
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+            other => bail!("meta {k}: unsupported value {other:?}"),
+        };
+        kvs.push((k.as_str(), kv));
+    }
+
+    let mut tensors: Vec<ToyTensor> = Vec::with_capacity(g.tensors.len());
+    for t in &g.tensors {
+        let dims = t.dims.clone();
+        let elems = dims.iter().product::<u64>() as usize;
+        let mut vals = vec![0f32; elems];
+        if let Some(e) = sc.tensor(&t.name) {
+            let c = e.canonical;
+            let segs = quant::segments(c);
+            let stream_len = |want: u8| -> usize { segs.iter().filter(|s| s.0 == want).map(|s| s.2 as usize).sum() };
+            let (cpb, ppb) = (stream_len(quant::STREAM_CODES), stream_len(quant::STREAM_PARAMS));
+            let (codes, params) = (sc.codes(e), sc.params(e));
+            let (bb, be) = (c.block_bytes() as usize, c.block_elems() as usize);
+            let n_blocks = elems / be;
+            ensure!(
+                codes.len() == n_blocks * cpb && params.len() == n_blocks * ppb,
+                "{}: sidecar streams are {:?} bytes for {n_blocks} blocks of {} ({cpb}, {ppb} bytes/block)",
+                t.name,
+                (codes.len(), params.len()),
+                c.name()
+            );
+            let mut inter = vec![0u8; n_blocks * bb];
+            for (b, blk) in inter.chunks_exact_mut(bb).enumerate() {
+                let (mut co, mut po) = (0usize, 0usize);
+                for &(stream, start, len) in segs {
+                    let (start, len) = (start as usize, len as usize);
+                    let (src, off) = if stream == quant::STREAM_CODES {
+                        let off = b * cpb + co;
+                        co += len;
+                        (codes, off)
+                    } else {
+                        let off = b * ppb + po;
+                        po += len;
+                        (params, off)
+                    };
+                    blk[start..start + len].copy_from_slice(&src[off..off + len]);
+                }
+            }
+            quant::dequant_row(c, &inter, &mut vals);
+            if c == quant::Canonical::Nvfp4 {
+                let scale = oracle_nvfp4_scale(&g, &t.name)?;
+                for v in &mut vals {
+                    *v *= scale;
+                }
+            }
+        } else {
+            let ty = WType::of(t)?;
+            widen_into(g.tensor_bytes(&t.name)?, ty, &mut vals);
+        }
+        tensors.push(ToyTensor {
+            name: t.name.clone(),
+            dims,
+            ggml_type: 0,
+            data: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        });
+    }
+    write_gguf_file(to_path, &kvs, &tensors)?;
+    let g = Gguf::open(to_path)?;
+    Dory2Config::from_gguf(&g)
 }
 
 /// E2M1 nibble → value: the low 3 bits index the table, bit 3 is the sign.
