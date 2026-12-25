@@ -58,6 +58,9 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--json",
     "--leading-space-words",
     "--cpu",
+    "--vad",
+    "--no-vad",
+    "--no-whisper-filter",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,8 +264,14 @@ DESCRIPTION:
   OpenAI, Anthropic, and SystemOne decision endpoints.
   For a speech checkpoint directory, serves /v1/audio/transcriptions instead. Whisper Large v3
   (not Turbo) also supports /v1/audio/translations to English. Check GET /v1/models for surfaces.
-  ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>,
-  --device <N|cpu> (CPU Cohere Nano works on x86_64 without a GPU).
+  ASR options: --quant <format> (default q4_1), --mode verbatim|clean (default verbatim), --max-tokens <N>,
+  --device <N|cpu> (CPU Cohere Nano / Whisper work on x86_64 without a GPU),
+  --vad / --no-vad / --vad-model <path> / --vad-threshold <F> / --vad-min-speech-ms <MS> /
+  --vad-min-silence-ms <MS> / --vad-pad-ms <MS> (Silero VAD v5/v6 CPU pre-filter; auto-enabled
+  for Whisper when weights are present, opt-in for Cohere; HTTP accepts vad_filter, vad_threshold,
+  vad_min_speech_ms, vad_min_silence_ms, vad_pad_ms),
+  --no-whisper-filter / --no-speech-threshold <F> / --logprob-threshold <F> /
+  --compression-ratio-threshold <F> (Whisper built-in silence/loop gate; overridable per HTTP/JSONL request).
   --diarizer <diar_dir> (Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan or NVIDIA CUDA; Cohere or Nemotron ASR) also loads
   Nemotron-3-Diarization: response_format=diarized_json, or verbose_json with diarize=true, labels words
   and turns with speakers.
@@ -406,6 +415,17 @@ OPTIONS:
                       Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
   --mode <mode>       Cohere: verbatim (default) or clean
   --max-tokens <N>    Cohere / Whisper: maximum generated tokens per chunk (default 448)
+  --vad               Enable Silero VAD v5/v6 speech filter before ASR (auto-discovered or --vad-model)
+  --no-vad            Disable Silero VAD even if weights are discovered (Whisper default)
+  --vad-model <path>  Path to ggml-silero-v5/v6*.bin or silero-vad*.safetensors
+  --vad-threshold <F> Speech probability threshold [default: 0.5]
+  --vad-min-speech-ms <MS>   Minimum speech span in ms [default: 100]
+  --vad-min-silence-ms <MS>  Minimum silence split in ms [default: 500]
+  --vad-pad-ms <MS>          Pre/post-roll speech padding in ms [default: 400]
+  --no-whisper-filter        Disable Whisper built-in silence/loop suppression
+  --no-speech-threshold <F>  Whisper silence cutoff paired with logprob (0..=1, 1 disables) [default: 0.6]
+  --logprob-threshold <F>    Whisper mean token logprob cutoff (<= 0) [default: -1.0]
+  --compression-ratio-threshold <F>  Whisper hallucination-loop ratio cutoff (> 0) [default: 2.4]
   --diarizer <dir>    Apple Silicon Metal / AMD RDNA / Intel Arc Vulkan / NVIDIA CUDA: label speakers with Nemotron-3-Diarization
                       (Cohere and Nemotron ASR only; Whisper word times are estimated)
   --response-format <f>  With --diarizer: text (`Speaker A:` turns, default),

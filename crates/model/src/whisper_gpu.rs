@@ -22,8 +22,9 @@ use crate::cohere_asr::{
 };
 use crate::safetensors::Safetensors;
 use crate::whisper::{
-    WhisperConfig, WhisperMelFrontend, WhisperTokenizer, WHISPER_CHUNK_FRAMES, WHISPER_CHUNK_SAMPLES,
-    WHISPER_SAMPLE_RATE,
+    finalize_whisper_chunk, has_token_repeat_loop, WhisperChunkStats, WhisperConfig,
+    WhisperFilterOptions, WhisperMelFrontend, WhisperTokenizer, WHISPER_CHUNK_FRAMES,
+    WHISPER_CHUNK_SAMPLES, WHISPER_SAMPLE_RATE,
 };
 
 const DEC_BATCH_K: usize = 4;
@@ -464,7 +465,8 @@ impl WhisperGpu {
 
         let i_state = alloc_bytes(&mut keep, gpu, 16)?;
         let i_prompt_buf = alloc_bytes(&mut keep, gpu, 64)?;
-        let i_out_toks = alloc_bytes(&mut keep, gpu, (DEC_BATCH_K * 4) as u64)?;
+        // Layout: [0..K] token ids, [K..2*K] f32 logprobs, [2*K] f32 no_speech_prob.
+        let i_out_toks = alloc_bytes(&mut keep, gpu, 64)?;
         let i_dec_h = alloc_bytes(&mut keep, gpu, (d_m * 4) as u64)?;
         let i_dec_x = alloc_bytes(&mut keep, gpu, (d_m * 4) as u64)?;
         let max_q8 = cfg.dec_ffn_dim.max(d_m);
@@ -600,17 +602,32 @@ impl WhisperGpu {
         )?);
 
         let emb_gx = d32.div_ceil(256);
+        let no_speech_id = tok.no_speech_token_id().filter(|&id| (id as usize) < cfg.vocab_size);
         let mut prompt_meta: Vec<(usize, Vec<u8>, u32, u32, u32, bool)> = Vec::new();
         for p_idx in 0..(PROMPT_LEN_FIXED - 1) {
             prompt_meta.push((p_demb, whisp_push(d32, p_idx as u32, 1, 0, 0, 0, 0.0, 0.0), emb_gx, 1, 1, p_idx > 0));
             prompt_meta.extend_from_slice(&layer_body);
+            if p_idx == 0 {
+                if let Some(ns_id) = no_speech_id {
+                    prompt_meta.extend_from_slice(&lm_tail);
+                    prompt_meta.push((
+                        p_am,
+                        whisp_push(cfg.vocab_size as u32, 0, 0, (2 * DEC_BATCH_K) as u32, ns_id + 1, 0, 0.0, 0.0),
+                        1, 1, 1, true,
+                    ));
+                }
+            }
         }
         let mut batch_meta: Vec<(usize, Vec<u8>, u32, u32, u32, bool)> = Vec::new();
         for slot in 0..DEC_BATCH_K {
             batch_meta.push((p_demb, whisp_push(d32, 0, 0, 0, 0, 0, 0.0, 0.0), emb_gx, 1, 1, slot > 0));
             batch_meta.extend_from_slice(&layer_body);
             batch_meta.extend_from_slice(&lm_tail);
-            batch_meta.push((p_am, whisp_push(cfg.vocab_size as u32, 1, slot as u32, 0, 0, 0, 0.0, 0.0), 1, 1, 1, true));
+            batch_meta.push((
+                p_am,
+                whisp_push(cfg.vocab_size as u32, 1, slot as u32, (DEC_BATCH_K + slot) as u32, 0, 0, 0.0, 0.0),
+                1, 1, 1, true,
+            ));
         }
 
         let record = |meta: &[(usize, Vec<u8>, u32, u32, u32, bool)]| -> Result<RecordedCmd> {
@@ -761,6 +778,18 @@ impl WhisperGpu {
         task: &str,
         max_tokens: usize,
     ) -> Result<(String, Vec<u32>, CohereTiming)> {
+        self.transcribe_chunk_with_filter(gpu, pcm, lang, task, max_tokens, &WhisperFilterOptions::default())
+    }
+
+    pub fn transcribe_chunk_with_filter(
+        &mut self,
+        gpu: &Gpu,
+        pcm: &[f32],
+        lang: Option<&str>,
+        task: &str,
+        max_tokens: usize,
+        filter: &WhisperFilterOptions,
+    ) -> Result<(String, Vec<u32>, CohereTiming)> {
         let t_all = Instant::now();
         let audio_s = pcm.len() as f64 / WHISPER_SAMPLE_RATE as f64;
 
@@ -811,25 +840,55 @@ impl WhisperGpu {
         let st_init: [u32; 4] = [prompt[0], 0, t_enc32, 0];
         gpu.write_buf(&self.keep[self.i_state], bytemuck::cast_slice(&st_init))?;
         let _ = gpu.submit_recorded(&self.dec_prompt_cmd)?;
+        let has_ns = self.tok.no_speech_token_id().is_some_and(|id| (id as usize) < self.cfg.vocab_size);
+        let mut out_words = [0u32; DEC_BATCH_K * 2 + 1];
+        let no_speech_prob = if has_ns {
+            gpu.read_buf(&self.keep[self.i_out_toks], bytemuck::cast_slice_mut(&mut out_words))?;
+            Some(f32::from_bits(out_words[2 * DEC_BATCH_K]))
+        } else {
+            None
+        };
 
         let st_gen: [u32; 4] = [prompt[PROMPT_LEN_FIXED - 1], (PROMPT_LEN_FIXED - 1) as u32, t_enc32, 0];
         gpu.write_buf(&self.keep[self.i_state], bytemuck::cast_slice(&st_gen))?;
 
         let mut out_ids = Vec::with_capacity(max_gen.min(128));
-        let mut batch_toks = [0u32; DEC_BATCH_K];
+        let mut sum_logprob = 0.0f64;
+        let mut lp_count = 0usize;
+        let mut loop_detected = false;
         'r#gen: while out_ids.len() < max_gen {
             let _ = gpu.submit_recorded(&self.dec_batch_cmd)?;
-            gpu.read_buf(&self.keep[self.i_out_toks], bytemuck::cast_slice_mut(&mut batch_toks))?;
-            for &next_tok in &batch_toks {
-                if next_tok == self.cfg.eos_token_id || out_ids.len() >= max_gen {
+            gpu.read_buf(&self.keep[self.i_out_toks], bytemuck::cast_slice_mut(&mut out_words[..DEC_BATCH_K * 2]))?;
+            for s in 0..DEC_BATCH_K {
+                if out_ids.len() >= max_gen {
+                    break 'r#gen;
+                }
+                let next_tok = out_words[s];
+                let next_lp = f32::from_bits(out_words[DEC_BATCH_K + s]);
+                sum_logprob += next_lp as f64;
+                lp_count += 1;
+                if next_tok == self.cfg.eos_token_id {
                     break 'r#gen;
                 }
                 out_ids.push(next_tok);
+                if filter.is_active() && has_token_repeat_loop(&out_ids) {
+                    loop_detected = true;
+                    break 'r#gen;
+                }
             }
         }
         let dec_ms = t_dec_start.elapsed().as_secs_f64() * 1e3;
         let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
-        let text = self.tok.decode(&out_ids);
+        let raw_text = self.tok.decode(&out_ids);
+        let (text, no_speech_prob, avg_logprob, compression_ratio) = finalize_whisper_chunk(
+            raw_text,
+            &mut out_ids,
+            no_speech_prob,
+            sum_logprob,
+            lp_count,
+            loop_detected,
+            filter,
+        );
 
         Ok((
             text,
@@ -842,6 +901,9 @@ impl WhisperGpu {
                 total_ms,
                 enc_frames: t_enc,
                 n_tokens: out_ids.len(),
+                no_speech_prob,
+                avg_logprob,
+                compression_ratio,
                 ..Default::default()
             },
         ))
@@ -855,17 +917,32 @@ impl WhisperGpu {
         task: &str,
         max_tokens: usize,
     ) -> Result<(String, CohereTiming)> {
+        self.transcribe_with_filter(gpu, pcm, lang, task, max_tokens, &WhisperFilterOptions::default())
+    }
+
+    pub fn transcribe_with_filter(
+        &mut self,
+        gpu: &Gpu,
+        pcm: &[f32],
+        lang: Option<&str>,
+        task: &str,
+        max_tokens: usize,
+        filter: &WhisperFilterOptions,
+    ) -> Result<(String, CohereTiming)> {
         if pcm.len() <= WHISPER_CHUNK_SAMPLES {
-            let (txt, _, tm) = self.transcribe_chunk(gpu, pcm, lang, task, max_tokens)?;
+            let (txt, _, tm) = self.transcribe_chunk_with_filter(gpu, pcm, lang, task, max_tokens, filter)?;
             return Ok((txt, tm));
         }
         let mut texts = Vec::new();
         let mut total = CohereTiming { audio_s: pcm.len() as f64 / WHISPER_SAMPLE_RATE as f64, ..Default::default() };
+        let mut stats = WhisperChunkStats::new();
         for ch in pcm.chunks(WHISPER_CHUNK_SAMPLES) {
-            let (txt, _, tm) = self.transcribe_chunk(gpu, ch, lang, task, max_tokens)?;
-            if !txt.is_empty() {
+            let (txt, _, tm) = self.transcribe_chunk_with_filter(gpu, ch, lang, task, max_tokens, filter)?;
+            let kept = !txt.is_empty();
+            if kept {
                 texts.push(txt);
             }
+            stats.push(&tm, kept);
             total.mel_ms += tm.mel_ms;
             total.enc_ms += tm.enc_ms;
             total.dec_ms += tm.dec_ms;
@@ -873,7 +950,9 @@ impl WhisperGpu {
             total.enc_frames += tm.enc_frames;
             total.n_tokens += tm.n_tokens;
         }
-        Ok((texts.join(" "), total))
+        let joined = texts.join(" ");
+        stats.finish(&joined, &mut total);
+        Ok((joined, total))
     }
 
     fn profile_encoder(&self, gpu: &Gpu, t_enc: usize) -> Result<()> {

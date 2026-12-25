@@ -32,7 +32,7 @@ fn cuda_devices_are_enumerated() {
     let devs = lunatic_tts::devices();
     let cuda_devs: Vec<_> = devs.iter().filter(|d| d.backend == lunatic_tts::BackendKind::Cuda).collect();
     if let Ok(cc) = cuda::runtime::Device::get(0).and_then(|d| d.compute_capability()) {
-        if matches!(cc, (8, 6) | (12, 0) | (12, 1)) {
+        if matches!(cc, (8, 6) | (8, 9) | (12, 0) | (12, 1)) {
             assert!(!cuda_devs.is_empty(), "supported CUDA GPU not reported by devices(): {devs:?}");
             assert!(cuda_devs.iter().all(|d| d.memory_bytes > 0 && !d.name.is_empty()));
         }

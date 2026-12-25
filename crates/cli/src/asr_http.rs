@@ -13,7 +13,31 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::diar_format::{format_diarized_json, format_verbose_json_diarized, label_words, Labelled};
-use lunatic_asr::{diarization_support, AsrEngine as Engine, DiarResult, ModelInfo, Task, TranscribeOptions};
+use lunatic_asr::{
+    diarization_support, AsrEngine as Engine, DiarResult, ModelInfo, SileroVad, Task,
+    TranscribeOptions, VadOptions, WhisperFilterOptions,
+};
+
+/// Server-wide optional Silero VAD + Whisper filter configuration. `SileroVad` is immutable
+/// (`Send + Sync`) so HTTP worker threads run speech gating in parallel on CPU before acquiring
+/// the ASR engine lock.
+pub struct VadConfig {
+    pub model: Option<SileroVad>,
+    pub default_enabled: bool,
+    pub default_options: VadOptions,
+    pub default_whisper_filter: WhisperFilterOptions,
+}
+
+impl Default for VadConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            default_enabled: false,
+            default_options: VadOptions::default(),
+            default_whisper_filter: WhisperFilterOptions::default(),
+        }
+    }
+}
 
 /// Whether a request asks for speaker labels, and in which response shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +137,15 @@ pub(crate) struct RequestFields {
     mode: String,
     max_tokens: usize,
     leading_space_words: bool,
+    vad_filter: Option<String>,
+    vad_threshold: Option<String>,
+    vad_min_speech_ms: Option<String>,
+    vad_min_silence_ms: Option<String>,
+    vad_pad_ms: Option<String>,
+    whisper_filter: Option<String>,
+    no_speech_threshold: Option<String>,
+    logprob_threshold: Option<String>,
+    compression_ratio_threshold: Option<String>,
     pub(crate) response_format: String,
     pub(crate) task: Option<String>,
     pub(crate) diarize: Option<String>,
@@ -121,6 +154,17 @@ pub(crate) struct RequestFields {
 
 fn is_yes(v: &str) -> bool {
     matches!(v, "1" | "true" | "TRUE" | "yes")
+}
+
+fn parse_bool_field(name: &str, v: &str) -> Result<bool> {
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("true") || t == "1" || t.eq_ignore_ascii_case("yes") {
+        Ok(true)
+    } else if t.eq_ignore_ascii_case("false") || t == "0" || t.eq_ignore_ascii_case("no") {
+        Ok(false)
+    } else {
+        bail!("invalid boolean '{v}' for '{name}' (expected true or false)")
+    }
 }
 
 impl RequestFields {
@@ -148,6 +192,18 @@ impl RequestFields {
             task: q.get("task").cloned(),
             max_tokens: q.get("max_tokens").and_then(|s| s.parse::<usize>().ok()).unwrap_or(default_max_tokens),
             leading_space_words,
+            vad_filter: q.get("vad_filter").cloned(),
+            vad_threshold: q.get("vad_threshold").cloned(),
+            vad_min_speech_ms: q.get("vad_min_speech_ms").cloned(),
+            vad_min_silence_ms: q.get("vad_min_silence_ms").cloned(),
+            vad_pad_ms: q.get("vad_pad_ms").cloned(),
+            whisper_filter: q.get("whisper_filter").cloned(),
+            no_speech_threshold: q.get("no_speech_threshold").cloned(),
+            logprob_threshold: q
+                .get("logprob_threshold")
+                .or_else(|| q.get("log_prob_threshold"))
+                .cloned(),
+            compression_ratio_threshold: q.get("compression_ratio_threshold").cloned(),
             diarize: q.get("diarize").cloned(),
             request_model: q.get("model").cloned(),
         }
@@ -175,12 +231,106 @@ impl RequestFields {
         if let Some(s) = text("leading_space_words") {
             self.leading_space_words = is_yes(s);
         }
+        if let Some(s) = nonempty("vad_filter") {
+            self.vad_filter = Some(s);
+        }
+        if let Some(s) = nonempty("vad_threshold") {
+            self.vad_threshold = Some(s);
+        }
+        if let Some(s) = nonempty("vad_min_speech_ms") {
+            self.vad_min_speech_ms = Some(s);
+        }
+        if let Some(s) = nonempty("vad_min_silence_ms") {
+            self.vad_min_silence_ms = Some(s);
+        }
+        if let Some(s) = nonempty("vad_pad_ms") {
+            self.vad_pad_ms = Some(s);
+        }
+        if let Some(s) = nonempty("whisper_filter") {
+            self.whisper_filter = Some(s);
+        }
+        if let Some(s) = nonempty("no_speech_threshold") {
+            self.no_speech_threshold = Some(s);
+        }
+        if let Some(s) = nonempty("logprob_threshold").or_else(|| nonempty("log_prob_threshold")) {
+            self.logprob_threshold = Some(s);
+        }
+        if let Some(s) = nonempty("compression_ratio_threshold") {
+            self.compression_ratio_threshold = Some(s);
+        }
         if let Some(s) = text("diarize") {
             self.diarize = Some(s.to_string());
         }
         if let Some(s) = nonempty("model") {
             self.request_model = Some(s);
         }
+    }
+
+    pub(crate) fn resolve_vad(&self, cfg: &VadConfig) -> Result<(bool, VadOptions)> {
+        let enabled = match self.vad_filter.as_deref() {
+            Some(s) => parse_bool_field("vad_filter", s)?,
+            None => cfg.default_enabled,
+        };
+        let mut opts = cfg.default_options.clone();
+        if let Some(s) = self.vad_threshold.as_deref() {
+            opts.threshold = s
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+                .with_context(|| format!("invalid vad_threshold '{s}' (expected 0 < F < 1)"))?;
+        }
+        if let Some(s) = self.vad_min_speech_ms.as_deref() {
+            opts.min_speech_ms = s
+                .trim()
+                .parse::<u32>()
+                .with_context(|| format!("invalid vad_min_speech_ms '{s}' (expected integer >= 0)"))?;
+        }
+        if let Some(s) = self.vad_min_silence_ms.as_deref() {
+            opts.min_silence_ms = s
+                .trim()
+                .parse::<u32>()
+                .with_context(|| format!("invalid vad_min_silence_ms '{s}' (expected integer >= 0)"))?;
+        }
+        if let Some(s) = self.vad_pad_ms.as_deref() {
+            opts.speech_pad_ms = s
+                .trim()
+                .parse::<u32>()
+                .with_context(|| format!("invalid vad_pad_ms '{s}' (expected integer >= 0)"))?;
+        }
+        Ok((enabled, opts))
+    }
+
+    pub(crate) fn resolve_whisper_filter(&self, base: &WhisperFilterOptions) -> Result<WhisperFilterOptions> {
+        let mut opts = *base;
+        if let Some(s) = self.whisper_filter.as_deref() {
+            opts.enabled = parse_bool_field("whisper_filter", s)?;
+        }
+        if let Some(s) = self.no_speech_threshold.as_deref() {
+            opts.no_speech_threshold = s
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                .with_context(|| format!("invalid no_speech_threshold '{s}' (expected 0.0..=1.0)"))?;
+        }
+        if let Some(s) = self.logprob_threshold.as_deref() {
+            opts.log_prob_threshold = s
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v <= 0.0)
+                .with_context(|| format!("invalid logprob_threshold '{s}' (expected finite <= 0.0)"))?;
+        }
+        if let Some(s) = self.compression_ratio_threshold.as_deref() {
+            opts.compression_ratio_threshold = s
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .with_context(|| format!("invalid compression_ratio_threshold '{s}' (expected finite > 0.0)"))?;
+        }
+        Ok(opts)
     }
 }
 
@@ -237,6 +387,37 @@ fn format_response(text: &str, tm: &CohereTiming, lang: Option<&str>, response_f
                 })
                 .collect();
             let dur = (tm.audio_s * 1000.0).round() / 1000.0;
+            let mut seg = json!({
+                "id": 0,
+                "start": 0.0,
+                "end": dur,
+                "text": text,
+            });
+            if let Some(obj) = seg.as_object_mut() {
+                if let Some(v) = tm.no_speech_prob {
+                    obj.insert("no_speech_prob".to_string(), json!(((v as f64) * 10_000.0).round() / 10_000.0));
+                }
+                if let Some(v) = tm.avg_logprob {
+                    obj.insert("avg_logprob".to_string(), json!(((v as f64) * 10_000.0).round() / 10_000.0));
+                }
+                if let Some(v) = tm.compression_ratio {
+                    obj.insert("compression_ratio".to_string(), json!(((v as f64) * 10_000.0).round() / 10_000.0));
+                }
+            }
+            let mut usage = json!({
+                "audio_s": dur,
+                "elapsed_ms": (tm.total_ms * 100.0).round() / 100.0,
+                "rtfx": (tm.rtfx() * 10.0).round() / 10.0,
+                "mel_ms": (tm.mel_ms * 100.0).round() / 100.0,
+                "enc_ms": (tm.enc_ms * 100.0).round() / 100.0,
+                "dec_ms": (tm.dec_ms * 100.0).round() / 100.0,
+                "tokens": tm.n_tokens,
+            });
+            if tm.vad_ms > 0.0 {
+                if let Some(obj) = usage.as_object_mut() {
+                    obj.insert("vad_ms".to_string(), json!((tm.vad_ms * 100.0).round() / 100.0));
+                }
+            }
             let body = json!({
                 "task": task.as_str(),
                 "language": lang.unwrap_or("auto"),
@@ -244,21 +425,8 @@ fn format_response(text: &str, tm: &CohereTiming, lang: Option<&str>, response_f
                 "text": text,
                 "words": words_json,
                 "timestamps_exact": tm.timestamps_exact,
-                "segments": [{
-                    "id": 0,
-                    "start": 0.0,
-                    "end": dur,
-                    "text": text,
-                }],
-                "usage": {
-                    "audio_s": dur,
-                    "elapsed_ms": (tm.total_ms * 100.0).round() / 100.0,
-                    "rtfx": (tm.rtfx() * 10.0).round() / 10.0,
-                    "mel_ms": (tm.mel_ms * 100.0).round() / 100.0,
-                    "enc_ms": (tm.enc_ms * 100.0).round() / 100.0,
-                    "dec_ms": (tm.dec_ms * 100.0).round() / 100.0,
-                    "tokens": tm.n_tokens,
-                }
+                "segments": [seg],
+                "usage": usage,
             });
             (body.to_string(), "application/json")
         }
@@ -272,6 +440,7 @@ fn format_response(text: &str, tm: &CohereTiming, lang: Option<&str>, response_f
 ///          or `{"pcm_s16le_base64": "...", "language": "en"}`
 pub fn run_stdin_jsonl(
     engine: &mut Engine,
+    vad: &VadConfig,
     default_lang: Option<&str>,
     default_mode: &str,
     default_max_tokens: usize,
@@ -285,7 +454,7 @@ pub fn run_stdin_jsonl(
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match handle_jsonl_line(engine, trimmed, default_lang, default_mode, default_max_tokens) {
+        let resp = match handle_jsonl_line(engine, vad, trimmed, default_lang, default_mode, default_max_tokens) {
             Ok(v) => v,
             Err(e) => json!({ "error": e.to_string() }),
         };
@@ -297,6 +466,7 @@ pub fn run_stdin_jsonl(
 
 fn handle_jsonl_line(
     engine: &mut Engine,
+    vad: &VadConfig,
     line: &str,
     default_lang: Option<&str>,
     default_mode: &str,
@@ -314,6 +484,64 @@ fn handle_jsonl_line(
         .and_then(|x| x.as_u64())
         .map(|x| x as usize)
         .unwrap_or(default_max_tokens);
+    let use_vad = match v.get("vad_filter") {
+        Some(x) => x.as_bool().context("'vad_filter' must be a boolean")?,
+        None => vad.default_enabled,
+    };
+    let mut vad_opts = vad.default_options.clone();
+    if let Some(x) = v.get("vad_threshold") {
+        vad_opts.threshold = x
+            .as_f64()
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite() && *n > 0.0 && *n < 1.0)
+            .context("'vad_threshold' must be a number in (0, 1)")?;
+    }
+    if let Some(x) = v.get("vad_min_speech_ms") {
+        vad_opts.min_speech_ms = u32::try_from(
+            x.as_u64().context("'vad_min_speech_ms' must be a non-negative integer")?,
+        )
+        .context("'vad_min_speech_ms' out of range")?;
+    }
+    if let Some(x) = v.get("vad_min_silence_ms") {
+        vad_opts.min_silence_ms = u32::try_from(
+            x.as_u64().context("'vad_min_silence_ms' must be a non-negative integer")?,
+        )
+        .context("'vad_min_silence_ms' out of range")?;
+    }
+    if let Some(x) = v.get("vad_pad_ms") {
+        vad_opts.speech_pad_ms = u32::try_from(
+            x.as_u64().context("'vad_pad_ms' must be a non-negative integer")?,
+        )
+        .context("'vad_pad_ms' out of range")?;
+    }
+    let mut whisper_filter = vad.default_whisper_filter;
+    if let Some(x) = v.get("whisper_filter") {
+        whisper_filter.enabled = x.as_bool().context("'whisper_filter' must be a boolean")?;
+    }
+    if let Some(x) = v.get("no_speech_threshold") {
+        whisper_filter.no_speech_threshold = x
+            .as_f64()
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite() && (0.0..=1.0).contains(n))
+            .context("'no_speech_threshold' must be a number in [0, 1]")?;
+    }
+    if let Some(x) = v.get("logprob_threshold").or_else(|| v.get("log_prob_threshold")) {
+        whisper_filter.log_prob_threshold = x
+            .as_f64()
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite() && *n <= 0.0)
+            .context("'logprob_threshold' must be a number <= 0")?;
+    }
+    if let Some(x) = v.get("compression_ratio_threshold") {
+        whisper_filter.compression_ratio_threshold = x
+            .as_f64()
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .context("'compression_ratio_threshold' must be a number > 0")?;
+    }
+    if use_vad && vad.model.is_none() {
+        bail!("vad_filter=true requested but no Silero VAD model is loaded (pass --vad-model <path>)");
+    }
 
     let pcm = if let Some(p) = v.get("wav").and_then(|x| x.as_str()) {
         load_wav_16k_mono(Path::new(p))?.0
@@ -330,9 +558,30 @@ fn handle_jsonl_line(
         bail!("JSON line must include 'wav', 'wav_base64', 'pcm_s16le_base64', or 'pcm_f32le_base64'");
     };
 
-    let (text, tm) = engine.transcribe(&pcm, &TranscribeOptions {
-        language: lang.map(str::to_owned), mode: mode.to_owned(), max_tokens, ..Default::default()
-    })?;
+    let (text, tm) = if use_vad {
+        let filtered = vad.model.as_ref().unwrap().filter_speech(&pcm, &vad_opts);
+        if !filtered.speech_detected() {
+            (String::new(), filtered.silent_timing())
+        } else {
+            let (text, mut tm) = engine.transcribe(&filtered.speech_pcm, &TranscribeOptions {
+                language: lang.map(str::to_owned),
+                mode: mode.to_owned(),
+                max_tokens,
+                whisper_filter,
+                ..Default::default()
+            })?;
+            filtered.remap_timing(&text, &mut tm);
+            (text, tm)
+        }
+    } else {
+        engine.transcribe(&pcm, &TranscribeOptions {
+            language: lang.map(str::to_owned),
+            mode: mode.to_owned(),
+            max_tokens,
+            whisper_filter,
+            ..Default::default()
+        })?
+    };
     let (body, _) = format_transcription_response(&text, &tm, lang, "verbose_json");
     Ok(serde_json::from_str(&body)?)
 }
@@ -344,6 +593,7 @@ pub fn serve_asr_http(
     model_name: String,
     engine: Engine,
     diarizer: DiarSlot,
+    vad: VadConfig,
     default_mode: String,
     default_max_tokens: usize,
 ) -> Result<()> {
@@ -351,19 +601,26 @@ pub fn serve_asr_http(
     serve::http::report_proxy_addr(listener.local_addr()?)?;
     let info = Arc::new(engine.info().clone());
     let have_diarizer = diar_loaded(&diarizer);
+    let vad = Arc::new(vad);
     let engines = Arc::new(Mutex::new(Engines { asr: engine, diar: diarizer }));
+    let vad_note = match (&vad.model, vad.default_enabled) {
+        (Some(_), true) => format!(", vad=silero (default=on, thr={:.2})", vad.default_options.threshold),
+        (Some(_), false) => format!(", vad=silero (default=off, thr={:.2})", vad.default_options.threshold),
+        (None, _) => String::new(),
+    };
     println!(
-        "serving ASR on http://{bind_addr} (model={model_name}{}; POST /v1/audio/transcriptions, GET /v1/models, GET /health)",
+        "serving ASR on http://{bind_addr} (model={model_name}{}{vad_note}; POST /v1/audio/transcriptions, GET /v1/models, GET /health)",
         if have_diarizer { ", diarizer loaded" } else { "" }
     );
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let eng = Arc::clone(&engines);
         let info = Arc::clone(&info);
+        let vad = Arc::clone(&vad);
         let mname = model_name.clone();
         let dmode = default_mode.clone();
         std::thread::spawn(move || {
-            let _ = handle_conn(stream, &mname, &info, &eng, have_diarizer, &dmode, default_max_tokens);
+            let _ = handle_conn(stream, &mname, &info, &eng, &vad, have_diarizer, &dmode, default_max_tokens);
         });
     }
     Ok(())
@@ -374,6 +631,7 @@ fn handle_conn(
     model_name: &str,
     info: &ModelInfo,
     engines: &Arc<Mutex<Engines>>,
+    vad: &VadConfig,
     have_diarizer: bool,
     default_mode: &str,
     default_max_tokens: usize,
@@ -482,6 +740,30 @@ fn handle_conn(
                 return write_http(&mut stream, 400, "Bad Request", "application/json", err.as_bytes());
             }
 
+            let (use_vad, vad_opts) = match rf.resolve_vad(vad) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = json!({ "error": { "message": e.to_string() } }).to_string();
+                    return write_http(&mut stream, 400, "Bad Request", "application/json", err.as_bytes());
+                }
+            };
+            let whisper_filter = match rf.resolve_whisper_filter(&vad.default_whisper_filter) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = json!({ "error": { "message": e.to_string() } }).to_string();
+                    return write_http(&mut stream, 400, "Bad Request", "application/json", err.as_bytes());
+                }
+            };
+            if use_vad && vad.model.is_none() {
+                let err = json!({
+                    "error": {
+                        "message": "vad_filter=true requested but this server has no Silero VAD model loaded (pass --vad-model <path>)"
+                    }
+                })
+                .to_string();
+                return write_http(&mut stream, 400, "Bad Request", "application/json", err.as_bytes());
+            }
+
             let pcm_res = if let Some(fields) = &fields {
                 if let Some(audio_bytes) = fields.get("file").or_else(|| fields.get("audio_file")) {
                     decode_audio_16k_mono(audio_bytes).map(|(p, _)| p)
@@ -512,17 +794,52 @@ fn handle_conn(
             };
 
             let RequestFields { lang, response_format, mode, max_tokens, leading_space_words, .. } = rf;
-            let res: Result<(String, CohereTiming, Option<Labelled>)> = {
+
+            // Run Silero VAD lock-free on CPU BEFORE acquiring the GPU engine mutex so silent
+            // chunks from always-on mic streams never contend on the GPU lock.
+            let vad_filtered = if use_vad {
+                Some(vad.model.as_ref().unwrap().filter_speech(&pcm, &vad_opts))
+            } else {
+                None
+            };
+
+            let res: Result<(String, CohereTiming, Option<Labelled>)> = if let Some(ref f) = vad_filtered
+                && !f.speech_detected()
+            {
+                let labelled = match diar {
+                    DiarRequest::Off => None,
+                    _ => Some(Labelled {
+                        words: Vec::new(),
+                        speakers: Vec::new(),
+                        turns: Vec::new(),
+                        n_speakers: 0,
+                        diar_ms: 0.0,
+                    }),
+                };
+                Ok((String::new(), f.silent_timing(), labelled))
+            } else {
+                let asr_pcm: &[f32] = match &vad_filtered {
+                    Some(f) => &f.speech_pcm,
+                    None => &pcm,
+                };
                 let mut guard = engines
                     .lock()
                     .map_err(|_| anyhow::anyhow!("ASR engine lock poisoned"))?;
                 let g = &mut *guard;
                 g.asr
-                    .transcribe(&pcm, &TranscribeOptions {
-                        language: lang.clone(), mode, task, max_tokens, ..Default::default()
+                    .transcribe(asr_pcm, &TranscribeOptions {
+                        language: lang.clone(),
+                        mode,
+                        task,
+                        max_tokens,
+                        whisper_filter,
+                        ..Default::default()
                     })
-                    .and_then(|(text, tm)| {
-                        // The same decoded PCM the ASR engine just transcribed, under the same lock.
+                    .and_then(|(text, mut tm)| {
+                        if let Some(ref f) = vad_filtered {
+                            f.remap_timing(&text, &mut tm);
+                        }
+                        // Diarise the original PCM (word timestamps were already remapped back onto it).
                         let labelled = match diar {
                             DiarRequest::Off => None,
                             _ => Some(label_words(&text, &tm, &run_diar(&mut g.diar, &pcm)?)),
@@ -977,5 +1294,247 @@ mod tests {
         let whisper = format_asr_model_entry("whisper-large-v3", true);
         assert_eq!(whisper["surfaces"], json!(["audio/transcriptions", "audio/translations"]));
         assert_eq!(whisper["capabilities"]["audio_translation"]["supported"], true);
+    }
+
+    #[test]
+    fn verbose_json_emits_whisper_metrics_and_vad_ms_when_present() {
+        let tm = CohereTiming {
+            audio_s: 5.0,
+            mel_ms: 1.0,
+            enc_ms: 15.0,
+            dec_ms: 8.0,
+            total_ms: 26.5,
+            enc_frames: 1500,
+            n_tokens: 3,
+            no_speech_prob: Some(0.12345),
+            avg_logprob: Some(-0.23456),
+            compression_ratio: Some(1.11111),
+            vad_ms: 2.5,
+            ..Default::default()
+        };
+        let (s, _) = format_transcription_response("yeah, okay", &tm, Some("en"), "verbose_json");
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["segments"][0]["no_speech_prob"], json!(0.1235));
+        assert_eq!(v["segments"][0]["avg_logprob"], json!(-0.2346));
+        assert_eq!(v["segments"][0]["compression_ratio"], json!(1.1111));
+        assert_eq!(v["usage"]["vad_ms"], json!(2.5));
+    }
+
+    #[test]
+    fn request_fields_parse_vad_query_and_multipart() {
+        let mut rf = RequestFields::from_query(
+            &parse_query(
+                "vad_filter=false&vad_threshold=0.35&vad_min_speech_ms=80&vad_min_silence_ms=300&vad_pad_ms=250&whisper_filter=false&no_speech_threshold=0.8&logprob_threshold=-1.5&compression_ratio_threshold=2.8",
+            ),
+            "verbatim",
+            448,
+        );
+        let cfg = VadConfig::default();
+        let (on, vo) = rf.resolve_vad(&cfg).unwrap();
+        assert!(!on);
+        assert!((vo.threshold - 0.35).abs() < 1e-6);
+        assert_eq!(vo.min_speech_ms, 80);
+        assert_eq!(vo.min_silence_ms, 300);
+        assert_eq!(vo.speech_pad_ms, 250);
+        let wf = rf.resolve_whisper_filter(&WhisperFilterOptions::default()).unwrap();
+        assert!(!wf.enabled);
+        assert!((wf.no_speech_threshold - 0.8).abs() < 1e-6);
+        assert!((wf.log_prob_threshold - (-1.5)).abs() < 1e-6);
+        assert!((wf.compression_ratio_threshold - 2.8).abs() < 1e-6);
+
+        // Multipart overrides query (including `log_prob_threshold` alias).
+        let mut mp = HashMap::new();
+        mp.insert("vad_filter".to_string(), &b"true"[..]);
+        mp.insert("vad_threshold".to_string(), &b"0.6"[..]);
+        mp.insert("vad_pad_ms".to_string(), &b"500"[..]);
+        mp.insert("whisper_filter".to_string(), &b"true"[..]);
+        mp.insert("log_prob_threshold".to_string(), &b"-0.75"[..]);
+        rf.apply_multipart(&mp);
+        let (on2, vo2) = rf.resolve_vad(&cfg).unwrap();
+        assert!(on2);
+        assert!((vo2.threshold - 0.6).abs() < 1e-6);
+        assert_eq!(vo2.speech_pad_ms, 500);
+        let wf2 = rf.resolve_whisper_filter(&WhisperFilterOptions::default()).unwrap();
+        assert!(wf2.enabled);
+        assert!((wf2.log_prob_threshold - (-0.75)).abs() < 1e-6);
+
+        // Invalid threshold values error cleanly (surfaced as HTTP 400).
+        let bad = RequestFields::from_query(&parse_query("vad_threshold=50"), "verbatim", 448);
+        assert!(bad.resolve_vad(&cfg).is_err());
+        let bad_wf = RequestFields::from_query(&parse_query("no_speech_threshold=2.0"), "verbatim", 448);
+        assert!(bad_wf.resolve_whisper_filter(&WhisperFilterOptions::default()).is_err());
+    }
+
+    #[test]
+    fn http_vad_rejects_missing_model_and_skips_silence_without_taking_engine_lock() {
+        use std::io::Read;
+
+        // Build a tiny synthetic Whisper CPU checkpoint and a silent-output synthetic Silero VAD.
+        let dir = tempfile::tempdir().unwrap();
+        let vad_path = dir.path().join("silero-vad-v5.safetensors");
+        {
+            let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+            let mut add = |name: &str, shape: Vec<usize>, val: f32| {
+                let ne: usize = shape.iter().product();
+                let mut bytes = Vec::with_capacity(ne * 4);
+                for _ in 0..ne {
+                    bytes.extend_from_slice(&val.to_le_bytes());
+                }
+                owned.push((name.to_string(), shape, bytes));
+            };
+            add("stft.conv.weight", vec![258, 1, 256], 0.0);
+            add("encoder.0.conv.weight", vec![128, 129, 3], 0.0);
+            add("encoder.0.conv.bias", vec![128], 0.0);
+            add("encoder.1.conv.weight", vec![64, 128, 3], 0.0);
+            add("encoder.1.conv.bias", vec![64], 0.0);
+            add("encoder.2.conv.weight", vec![64, 64, 3], 0.0);
+            add("encoder.2.conv.bias", vec![64], 0.0);
+            add("encoder.3.conv.weight", vec![128, 64, 3], 0.0);
+            add("encoder.3.conv.bias", vec![128], 0.0);
+            add("decoder.lstm.weight_ih_l0", vec![512, 128], 0.0);
+            add("decoder.lstm.weight_hh_l0", vec![512, 128], 0.0);
+            add("decoder.lstm.bias_ih_l0", vec![512], 0.0);
+            add("decoder.lstm.bias_hh_l0", vec![512], 0.0);
+            add("decoder.output.weight", vec![1, 128, 1], 0.0);
+            add("decoder.output.bias", vec![1], -6.0);
+            let refs: Vec<(&str, &str, &[usize], &[u8])> = owned
+                .iter()
+                .map(|(n, s, v)| (n.as_str(), "F32", s.as_slice(), v.as_slice()))
+                .collect();
+            model::safetensors::write_safetensors(&vad_path, &refs).unwrap();
+        }
+        let vad = SileroVad::load(&vad_path).unwrap();
+
+        // Tiny synthetic Whisper CPU checkpoint for the Engines mutex.
+        let ckpt = dir.path().join("whisper");
+        std::fs::create_dir_all(&ckpt).unwrap();
+        let (d, ffn, vocab, mel_bins) = (32usize, 64usize, 32usize, 80usize);
+        std::fs::write(
+            ckpt.join("config.json"),
+            json!({
+                "model_type": "whisper", "d_model": d, "encoder_layers": 1,
+                "encoder_attention_heads": 1, "encoder_ffn_dim": ffn, "decoder_layers": 1,
+                "decoder_attention_heads": 1, "decoder_ffn_dim": ffn, "num_mel_bins": mel_bins,
+                "max_source_positions": 1500, "max_target_positions": 16, "vocab_size": vocab,
+                "eos_token_id": 5, "decoder_start_token_id": 0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut map = serde_json::Map::new();
+        let mut added = Vec::new();
+        for (i, p) in ["<|startoftranscript|>", "<|en|>", "<|transcribe|>", "<|translate|>", "<|notimestamps|>", "<|endoftext|>"]
+            .iter()
+            .enumerate()
+        {
+            map.insert((*p).into(), json!(i));
+            added.push(json!({"id": i, "content": p, "special": true}));
+        }
+        for i in 6..vocab {
+            map.insert(format!("Ġw{i}"), json!(i));
+        }
+        std::fs::write(ckpt.join("tokenizer.json"), json!({"model": {"vocab": map}, "added_tokens": added}).to_string()).unwrap();
+        let mut wt: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push = |n: &str, s: Vec<usize>| {
+            let ne: usize = s.iter().product();
+            wt.push((n.to_string(), s, vec![0u8; ne * 4]));
+        };
+        push("model.encoder.conv1.weight", vec![d, mel_bins, 3]);
+        push("model.encoder.conv1.bias", vec![d]);
+        push("model.encoder.conv2.weight", vec![d, d, 3]);
+        push("model.encoder.conv2.bias", vec![d]);
+        push("model.encoder.embed_positions.weight", vec![1500, d]);
+        for p in ["model.encoder.layers.0"] {
+            for k in ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.out_proj.weight"] {
+                push(&format!("{p}.{k}"), vec![d, d]);
+            }
+            for k in ["self_attn.q_proj.bias", "self_attn.v_proj.bias", "self_attn.out_proj.bias", "self_attn_layer_norm.weight", "self_attn_layer_norm.bias", "final_layer_norm.weight", "final_layer_norm.bias", "fc2.bias"] {
+                push(&format!("{p}.{k}"), vec![d]);
+            }
+            push(&format!("{p}.fc1.weight"), vec![ffn, d]);
+            push(&format!("{p}.fc1.bias"), vec![ffn]);
+            push(&format!("{p}.fc2.weight"), vec![d, ffn]);
+        }
+        push("model.encoder.layer_norm.weight", vec![d]);
+        push("model.encoder.layer_norm.bias", vec![d]);
+        for p in ["model.decoder.layers.0"] {
+            for k in [
+                "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.out_proj.weight",
+                "encoder_attn.q_proj.weight", "encoder_attn.k_proj.weight", "encoder_attn.v_proj.weight", "encoder_attn.out_proj.weight",
+            ] {
+                push(&format!("{p}.{k}"), vec![d, d]);
+            }
+            for k in [
+                "self_attn.q_proj.bias", "self_attn.v_proj.bias", "self_attn.out_proj.bias",
+                "encoder_attn.q_proj.bias", "encoder_attn.v_proj.bias", "encoder_attn.out_proj.bias",
+                "self_attn_layer_norm.weight", "self_attn_layer_norm.bias",
+                "encoder_attn_layer_norm.weight", "encoder_attn_layer_norm.bias",
+                "final_layer_norm.weight", "final_layer_norm.bias", "fc2.bias",
+            ] {
+                push(&format!("{p}.{k}"), vec![d]);
+            }
+            push(&format!("{p}.fc1.weight"), vec![ffn, d]);
+            push(&format!("{p}.fc1.bias"), vec![ffn]);
+            push(&format!("{p}.fc2.weight"), vec![d, ffn]);
+        }
+        push("model.decoder.layer_norm.weight", vec![d]);
+        push("model.decoder.layer_norm.bias", vec![d]);
+        push("model.decoder.embed_positions.weight", vec![16, d]);
+        push("model.decoder.embed_tokens.weight", vec![vocab, d]);
+        let refs: Vec<(&str, &str, &[usize], &[u8])> = wt
+            .iter()
+            .map(|(n, s, v)| (n.as_str(), "F32", s.as_slice(), v.as_slice()))
+            .collect();
+        model::safetensors::write_safetensors(&ckpt.join("model.safetensors"), &refs).unwrap();
+
+        let eng = Engine::load_cpu(&ckpt, Some("f16")).unwrap();
+        let info = Arc::new(eng.info().clone());
+        let diar = load_diar_slot(None, None).unwrap();
+        let engines = Arc::new(Mutex::new(Engines { asr: eng, diar }));
+
+        // Helper to send a raw PCM silence POST to `handle_conn` over loopback.
+        let post = |path: &str, vad_cfg: Arc<VadConfig>| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let engines_c = Arc::clone(&engines);
+            let info_c = Arc::clone(&info);
+            let t = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                handle_conn(s, "whisper", &info_c, &engines_c, &vad_cfg, false, "verbatim", 16).unwrap();
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let body = vec![0u8; 16_000 * 2]; // 1 s s16le silence
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: audio/pcm\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            client.write_all(&body).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            t.join().unwrap();
+            resp
+        };
+
+        // 1. vad_filter=true with no VAD model loaded -> 400 Bad Request.
+        let r400 = post("/v1/audio/transcriptions?vad_filter=true", Arc::new(VadConfig::default()));
+        assert!(r400.starts_with("HTTP/1.1 400"), "expected 400, got {r400}");
+
+        // 2. Hold `engines.lock()` on this thread and send silent audio with VAD enabled:
+        //    proves silent chunks return 200 OK {"text":""} WITHOUT ever taking the engine mutex!
+        let _hold_engine_lock = engines.lock().unwrap();
+        let vad_cfg = Arc::new(VadConfig {
+            model: Some(vad),
+            default_enabled: true,
+            default_options: VadOptions::default(),
+            default_whisper_filter: WhisperFilterOptions::default(),
+        });
+        let r200 = post("/v1/audio/transcriptions?response_format=verbose_json", vad_cfg);
+        assert!(r200.starts_with("HTTP/1.1 200"), "expected 200, got {r200}");
+        let body = r200.split("\r\n\r\n").nth(1).unwrap();
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["text"], "");
+        assert!(v["usage"]["vad_ms"].as_f64().unwrap() >= 0.0);
+        drop(_hold_engine_lock);
     }
 }

@@ -20,7 +20,7 @@ fn try_gpu() -> Option<(Device, Context, Stream, Kernels)> {
         Device::get(ord).ok()
     } else {
         (0..Device::count().unwrap_or(0)).filter_map(|i| Device::get(i).ok()).find(|d| {
-            matches!(d.compute_capability().ok(), Some((12, 0 | 1) | (8, 6)))
+            matches!(d.compute_capability().ok(), Some((12, 0 | 1) | (8, 6 | 9)))
         })
     };
     let Some(dev) = dev else {

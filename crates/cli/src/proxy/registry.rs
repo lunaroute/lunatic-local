@@ -185,7 +185,7 @@ pub(super) fn diar_device(
 }
 
 fn select_cuda_ordinal(caps: &[Option<(i32, i32)>], env: Option<&str>) -> Option<usize> {
-    let supported = |cc: Option<(i32, i32)>| matches!(cc, Some((8, 6)) | Some((12, 0)) | Some((12, 1)));
+    let supported = |cc: Option<(i32, i32)>| matches!(cc, Some((8, 6)) | Some((8, 9)) | Some((12, 0)) | Some((12, 1)));
     if let Some(raw) = env {
         let ord: usize = raw.trim().parse().ok()?;
         return (ord < caps.len() && supported(caps[ord])).then_some(ord);

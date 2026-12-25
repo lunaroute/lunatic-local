@@ -842,8 +842,10 @@ kernel void main0(
     }
 
     // -------------------------------------------------------------------------
-    // 19: Decoder Argmax over vocab (<= 65536), stores into out_toks[a2] and advances state[0]=best, state[1]+=1
-    // Grid: (1, 1, 1), WG=256. b0=logits [V] F32, b1=state [4] u32, b2=out_toks [K] u32. pc: a0=V, a1=advance, a2=slot.
+    // 19: Decoder Argmax over vocab (<= 65536), optionally writing logprob (`a3!=0`) or probing
+    // softmax probability of token `a4-1` (`a4!=0`, without advancing state).
+    // Grid: (1, 1, 1), WG=256. b0=logits [V] F32, b1=state [4] u32, b2=out_toks [>= 2*K+1] u32.
+    // pc: a0=V, a1=advance, a2=tok_slot, a3=score_slot, a4=probe_id_plus_1.
     // -------------------------------------------------------------------------
     if (OP == WHISP_OP_DEC_ARGMAX) {
         threadgroup float sm_v[8];
@@ -867,11 +869,45 @@ kernel void main0(
             for (uint s = 1u; s < 8u; ++s) {
                 if (sm_v[s] > gv || (sm_v[s] == gv && sm_i[s] < gi)) { gv = sm_v[s]; gi = sm_i[s]; }
             }
-            reinterpret_cast<device uint*>(b2)[pc.a2] = gi;
-            if (pc.a1 != 0u) {
-                device uint* st = reinterpret_cast<device uint*>(b1);
-                st[0] = gi;
-                st[1] += 1u;
+            sm_v[0] = gv;
+            sm_i[0] = gi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gv = sm_v[0];
+        uint  gi = sm_i[0];
+        float total_se = 1.0f;
+        if (pc.a3 != 0u || pc.a4 != 0u) {
+            float se = 0.0f;
+            for (uint i = tid; i < V; i += 256u) {
+                se += exp(b0[i] - gv);
+            }
+            for (uint off = 16u; off > 0u; off >>= 1u) {
+                se += simd_shuffle_down(se, off);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0u) { sm_v[sg] = se; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                total_se = 0.0f;
+                for (uint s = 0u; s < 8u; ++s) { total_se += sm_v[s]; }
+            }
+        }
+        if (tid == 0u) {
+            if (pc.a4 != 0u) {
+                uint pid = pc.a4 - 1u;
+                float prob = (pid < V && total_se > 0.0f) ? (exp(b0[pid] - gv) / total_se) : 0.0f;
+                reinterpret_cast<device uint*>(b2)[pc.a3] = as_type<uint>(prob);
+            } else {
+                reinterpret_cast<device uint*>(b2)[pc.a2] = gi;
+                if (pc.a3 != 0u) {
+                    float lp = (total_se > 0.0f) ? -log(total_se) : 0.0f;
+                    reinterpret_cast<device uint*>(b2)[pc.a3] = as_type<uint>(lp);
+                }
+                if (pc.a1 != 0u) {
+                    device uint* st = reinterpret_cast<device uint*>(b1);
+                    st[0] = gi;
+                    st[1] += 1u;
+                }
             }
         }
         return;

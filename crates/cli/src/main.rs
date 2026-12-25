@@ -726,15 +726,33 @@ fn main() -> Result<()> {
                 if let Some(info) = info {
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
+                    let vad_flag = args.iter().any(|a| a == "--vad");
+                    let no_vad_flag = args.iter().any(|a| a == "--no-vad");
+                    let vad_model = flag_str("--vad-model");
+                    let vad_opts = lunatic_local::asr::parse_vad_options(&args)?;
+                    let whisper_filter = lunatic_local::asr::parse_whisper_filter_options(&args)?;
                     let diar_device = match lunatic_local::asr::parse_device_arg(device.as_deref())? {
                         lunatic_local::asr::AsrDeviceArg::Gpu(n) => Some(n),
                         _ => None,
                     };
                     serve::http::watch_proxy_parent()?;
+                    let (vad_m, vad_default) = lunatic_local::asr::load_vad(
+                        model_path,
+                        info.family,
+                        vad_flag,
+                        no_vad_flag,
+                        vad_model.as_deref(),
+                    )?;
+                    let vad_cfg = lunatic_local::asr_http::VadConfig {
+                        model: vad_m,
+                        default_enabled: vad_default,
+                        default_options: vad_opts,
+                        default_whisper_filter: whisper_filter,
+                    };
                     let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
                     let name = served_model_name.unwrap_or(info.name);
                     let diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
-                    return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, diar, mode, max_tokens);
+                    return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, diar, vad_cfg, mode, max_tokens);
                 }
             }
             if diarizer_dir.is_some() {
@@ -935,10 +953,16 @@ fn main() -> Result<()> {
             let max_tokens = flag("--max-tokens", 448) as usize;
             let device = flag_str("--device");
             let stdin_jsonl = args.iter().any(|a| a == "--stdin-jsonl");
+            let vad_flag = args.iter().any(|a| a == "--vad");
+            let no_vad_flag = args.iter().any(|a| a == "--no-vad");
+            let vad_model = flag_str("--vad-model");
+            let vad_opts = lunatic_local::asr::parse_vad_options(&args)?;
+            let whisper_filter = lunatic_local::asr::parse_whisper_filter_options(&args)?;
             let diarizer_dir = flag_str("--diarizer");
             let response_format = flag_str("--response-format");
+            let model_info = lunatic_asr::inspect_model(model_dir)?;
             if let Some(d) = &diarizer_dir {
-                check_diarizer(model_dir, lunatic_asr::inspect_model(model_dir)?.as_ref(), Path::new(d), device.as_deref());
+                check_diarizer(model_dir, model_info.as_ref(), Path::new(d), device.as_deref());
                 let refusal = if stdin_jsonl {
                     Some("--diarizer does not work with --stdin-jsonl".to_string())
                 } else {
@@ -960,17 +984,54 @@ fn main() -> Result<()> {
                 _ => None,
             };
             let mut engine = lunatic_local::asr::load_engine(model_dir, quant_opt.as_deref(), device.as_deref())?;
+            let (vad_m, vad_default) = lunatic_local::asr::load_vad(
+                model_dir,
+                engine.info().family,
+                vad_flag,
+                no_vad_flag,
+                vad_model.as_deref(),
+            )?;
+            let vad_cfg = lunatic_local::asr_http::VadConfig {
+                model: vad_m,
+                default_enabled: vad_default,
+                default_options: vad_opts,
+                default_whisper_filter: whisper_filter,
+            };
             let mut diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
             if stdin_jsonl {
-                run_stdin_jsonl(&mut engine, lang.as_deref(), &mode, max_tokens)?;
+                run_stdin_jsonl(&mut engine, &vad_cfg, lang.as_deref(), &mode, max_tokens)?;
             } else {
                 let wav_path = Path::new(positional.get(2).context("WAV audio path required (or pass --stdin-jsonl)")?);
                 let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
-                let (text, tm) = engine.transcribe(&pcm, &lunatic_asr::TranscribeOptions {
-                    language: lang.clone(), task, mode, max_tokens, ..Default::default()
-                })?;
+                let (text, tm) = if vad_cfg.default_enabled {
+                    let filtered = vad_cfg.model.as_ref().unwrap().filter_speech(&pcm, &vad_cfg.default_options);
+                    if !filtered.speech_detected() {
+                        (String::new(), filtered.silent_timing())
+                    } else {
+                        let (text, mut tm) = engine.transcribe(&filtered.speech_pcm, &lunatic_asr::TranscribeOptions {
+                            language: lang.clone(),
+                            task,
+                            mode,
+                            max_tokens,
+                            whisper_filter: vad_cfg.default_whisper_filter,
+                            ..Default::default()
+                        })?;
+                        filtered.remap_timing(&text, &mut tm);
+                        (text, tm)
+                    }
+                } else {
+                    engine.transcribe(&pcm, &lunatic_asr::TranscribeOptions {
+                        language: lang.clone(),
+                        task,
+                        mode,
+                        max_tokens,
+                        whisper_filter: vad_cfg.default_whisper_filter,
+                        ..Default::default()
+                    })?
+                };
+                let vad_str = if tm.vad_ms > 0.0 { format!(" vad={:.2}ms", tm.vad_ms) } else { String::new() };
                 eprintln!(
-                    "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",
+                    "transcribed {:.2}s in {:.2} ms ({:.1}x RT |{vad_str} mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",
                     tm.audio_s, tm.total_ms, tm.rtfx(), tm.mel_ms, tm.enc_ms, tm.dec_ms, tm.n_tokens
                 );
                 if diarizer_dir.is_some() {

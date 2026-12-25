@@ -1303,10 +1303,10 @@ fn detect_linux() -> HostInfo {
                                 Some(target)
                             }
                             Some((12, _)) => Some("nvidia-blackwell"),
-                            Some((8, 6)) => Some("nvidia-ampere"),
+                            Some((8, 6 | 9)) => Some("nvidia-ampere"),
                             Some((maj, min)) => {
                                 notes.push(format!(
-                                    "Detected NVIDIA {name} (sm_{maj}{min}), but native CUDA kernels target sm_86, sm_120a, and sm_121a."
+                                    "Detected NVIDIA {name} (sm_{maj}{min}), but native CUDA kernels target sm_86, sm_89, sm_120a, and sm_121a."
                                 ));
                                 None
                             }
@@ -1327,7 +1327,7 @@ fn detect_linux() -> HostInfo {
                         uma_heap_gib: None,
                         detail,
                         cuda_cc: cc,
-                        supports_asr: matches!(cc, Some((12, 0 | 1) | (8, 6))),
+                        supports_asr: matches!(cc, Some((12, 0 | 1) | (8, 6 | 9))),
                     });
                 }
             }

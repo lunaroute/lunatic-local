@@ -739,6 +739,7 @@ impl NemotronAsrGpu {
                 n_tokens: out_ids.len(),
                 words,
                 timestamps_exact: true,
+                ..Default::default()
             },
         ))
     }
