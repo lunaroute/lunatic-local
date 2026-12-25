@@ -19,14 +19,17 @@
 
 use crate::params::{Dory2AttnArgs, Dory2ElemArgs, Dory2GdpArgs};
 use crate::qsc_cuda::QscLinear;
-use crate::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, MemBuffer, Sm, Stream};
+use crate::runtime::{
+    copy_dtod_async, Context, Device, DeviceBuffer, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
+};
 use crate::weights::upload_f32s;
 use anyhow::{bail, ensure, Context as _, Result};
 use gguf::Gguf;
 use model::dory2::{
     build_cond_table, CondOffK, Dory2CondTables, Dory2Config, Dory2LayerKind, Dory2KvMode, Dory2Opts,
-    Dory2Quant, Dory2Visit, DORY2_LAST_LOOP_UNSUPPORTED,
+    Dory2Quant, Dory2Visit, DORY2_ANCHOR_RING, DORY2_LAST_LOOP_UNSUPPORTED,
 };
+use prefix_cache::{AnchorKind, PrefixReport, PromptHints, MIN_ANCHOR_LEN};
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
 use std::time::Instant;
@@ -504,12 +507,63 @@ impl Dory2Scratch {
 }
 
 // ---------------------------------------------------------------------------
+// Prefix anchors
+// ---------------------------------------------------------------------------
+
+/// What an anchor holds besides its snapshot.
+struct AnchorMeta {
+    /// The tokens from position 0 up to the anchor; their KV is in the pool.
+    tokens: Vec<u32>,
+    /// The system-and-tools anchor; never evicted while pinned.
+    pinned: bool,
+    /// Last taken or used, for oldest-first eviction.
+    tick: u64,
+}
+
+/// One ring entry: a copy of the lane's DeltaProduct states and convolution
+/// tails at the anchor position, allocated the first time the slot is used.
+struct AnchorSlot {
+    state: Option<DeviceBuffer>,
+    tail: Option<DeviceBuffer>,
+    meta: Option<AnchorMeta>,
+}
+
+/// How a request starts from the lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    /// Nothing reusable: zero the recurrent state, prefill from token 0.
+    Cold,
+    /// The lane's history is a prefix of the prompt: carry on from its end.
+    Live(usize),
+    /// Restore ring slot `.0`, whose anchor holds the first `.1` tokens.
+    Anchor(usize, usize),
+}
+
+impl Reuse {
+    fn len(self) -> usize {
+        match self {
+            Reuse::Cold => 0,
+            Reuse::Live(n) | Reuse::Anchor(_, n) => n,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
 
 /// NVIDIA Dory 2.0 4B on CUDA: one target lane (per-loop KV caches and
 /// DeltaProduct states) for the current loop count, sized at load for
-/// `max_loops`.
+/// `max_loops`, plus a ring of [`DORY2_ANCHOR_RING`] prefix anchors.
+///
+/// An anchor is a snapshot of every DeltaProduct visit's state and conv tail
+/// at a token position, with the tokens up to it. Restoring one copies the
+/// snapshot back and cuts the history (and so the KV, which is never read at
+/// or past the history's end) to that position. The KV below an anchor is the
+/// live pool's, so every write at position `p` drops the anchors longer than
+/// `p`; every anchor left is therefore a prefix of what the pool holds. The
+/// ring's worst case is eight snapshots of the `max_loops` state and tail; a
+/// slot's storage is allocated the first time the slot is used.
 pub struct Dory2Cuda {
     pub dev: Device,
     pub sm: Sm,
@@ -525,6 +579,11 @@ pub struct Dory2Cuda {
     chunk: usize,
     schedule: Vec<Dory2Visit>,
     history: Vec<u32>,
+    anchors: Vec<AnchorSlot>,
+    tick: u64,
+    hints: PromptHints,
+    report: PrefixReport,
+    last_prefix_hit: usize,
     weights: Dory2Weights,
     sc: Dory2Scratch,
     d_cond: DeviceBuffer,
@@ -656,6 +715,11 @@ impl Dory2Cuda {
             chunk: cap,
             schedule,
             history: Vec::new(),
+            anchors: Vec::new(),
+            tick: 0,
+            hints: PromptHints::default(),
+            report: PrefixReport::default(),
+            last_prefix_hit: 0,
             weights,
             sc: scratch,
             d_cond,
@@ -727,11 +791,14 @@ impl Dory2Cuda {
     }
 
     pub fn reset_state(&mut self) -> Result<()> {
+        self.drop_anchors_beyond(0);
+        self.last_prefix_hit = 0;
         self.clear_states()
     }
 
     /// Switch the lane's loop count. A different `K` resets the lane: its
-    /// states are zeroed and its history dropped, so the next request is cold.
+    /// states are zeroed, its anchors and history dropped, so the next request
+    /// is cold.
     pub fn set_loops(&mut self, loops: usize) -> Result<()> {
         ensure!(
             (1..=self.max_loops).contains(&loops),
@@ -741,11 +808,35 @@ impl Dory2Cuda {
         if loops == self.loops {
             return Ok(());
         }
+        self.drop_anchors_beyond(0);
+        self.last_prefix_hit = 0;
         self.history.clear();
         self.zero_lane()?;
         self.loops = loops;
         self.schedule = self.cfg.schedule(loops);
         Ok(())
+    }
+
+    /// Structural positions of the next prompt (from the server's renderer);
+    /// prefill cuts its batches at them and anchors there.
+    pub fn set_prompt_hints(&mut self, hints: PromptHints) {
+        self.hints = hints;
+    }
+
+    /// What the last `eval_logits`, `eval_logits_batch` or `prime_prefix`
+    /// reused.
+    pub fn last_prefix_report(&self) -> PrefixReport {
+        self.report.clone()
+    }
+
+    /// Tokens of the last restore that reused cached state (0 on a miss).
+    pub fn last_prefix_hit(&self) -> usize {
+        self.last_prefix_hit
+    }
+
+    /// Tokens of `ids` that `eval_logits` would reuse now. Changes nothing.
+    pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
+        self.plan_reuse(ids, false).len()
     }
 
     fn check_vocab(&self, ids: &[u32]) -> Result<()> {
@@ -766,37 +857,198 @@ impl Dory2Cuda {
         Ok(())
     }
 
-    /// The longest reusable start of `ids`: the lane's history when it is a
-    /// prefix of `ids`, at most `ids.len() - 1` so a token remains to run.
-    fn reusable_prefix(&self, ids: &[u32]) -> usize {
-        let limit = ids.len().saturating_sub(1);
-        if self.history.len() <= limit && ids.starts_with(&self.history) {
-            self.history.len()
-        } else {
-            0
+    /// The longest reusable start of `ids`: the history if it is a prefix, or
+    /// the longest anchor that is, of at most `ids.len()` tokens with
+    /// `allow_exact` and fewer otherwise.
+    fn plan_reuse(&self, ids: &[u32], allow_exact: bool) -> Reuse {
+        let limit = if allow_exact { ids.len() } else { ids.len().saturating_sub(1) };
+        let h = &self.history;
+        let live = if h.len() <= limit && ids.starts_with(h) { h.len() } else { 0 };
+        let best = self
+            .anchors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| a.meta.as_ref().map(|m| (i, m.tokens.len(), &m.tokens)))
+            .filter(|(_, l, t)| *l <= limit && ids.starts_with(t))
+            .max_by_key(|&(_, l, _)| l);
+        match best {
+            Some((i, l, _)) if l > live => Reuse::Anchor(i, l),
+            _ if live > 0 => Reuse::Live(live),
+            _ => Reuse::Cold,
         }
     }
 
-    /// Put the lane at the reusable start of `ids`; a cold start zeroes every
-    /// DeltaProduct state and drops the history.
-    fn begin(&mut self, ids: &[u32]) -> Result<usize> {
-        let live = self.reusable_prefix(ids);
-        if live == 0 {
-            self.clear_states()?;
+    /// Put the lane at the reusable start of `ids` and record the report;
+    /// returns its length.
+    fn begin(&mut self, ids: &[u32], allow_exact: bool) -> Result<usize> {
+        let plan = self.plan_reuse(ids, allow_exact);
+        let entries: Vec<&[u32]> = std::iter::once(self.history.as_slice())
+            .chain(self.anchors.iter().filter_map(|a| a.meta.as_ref().map(|m| m.tokens.as_slice())))
+            .collect();
+        let report = prefix_cache::build_simple_report(ids, plan.len(), entries, false, false, false);
+        match plan {
+            Reuse::Cold => self.clear_states()?,
+            Reuse::Live(_) => {}
+            Reuse::Anchor(slot, _) => self.restore(slot)?,
         }
-        Ok(live)
+        self.report = report;
+        self.last_prefix_hit = plan.len();
+        Ok(plan.len())
+    }
+
+    /// Prime the lane with all of `prefix` and make sure an anchor holds it;
+    /// returns the tokens reused.
+    fn prime(&mut self, prefix: &[u32]) -> Result<usize> {
+        let start = self.begin(prefix, true)?;
+        if start < prefix.len() {
+            let _ = self.feed(&prefix[start..], false)?;
+        }
+        let pinned = self.hints.base_end == Some(prefix.len());
+        self.take_anchor(pinned)?;
+        Ok(start)
+    }
+
+    /// Drop every anchor longer than `pos` tokens.
+    fn drop_anchors_beyond(&mut self, pos: usize) {
+        for a in &mut self.anchors {
+            if a.meta.as_ref().is_some_and(|m| m.tokens.len() > pos) {
+                a.meta = None;
+            }
+        }
+    }
+
+    fn anchor_slot_of(&self, tokens: &[u32]) -> Option<usize> {
+        self.anchors.iter().position(|a| a.meta.as_ref().is_some_and(|m| m.tokens == tokens))
+    }
+
+    /// Anchor the lane's current history, pinned or not. An anchor of the same
+    /// tokens is reused; otherwise a free ring entry, a new one while the ring
+    /// is short of [`DORY2_ANCHOR_RING`], or the oldest unpinned. A new pinned
+    /// anchor unpins the previous one.
+    fn take_anchor(&mut self, pinned: bool) -> Result<()> {
+        if self.history.is_empty() {
+            return Ok(());
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        if pinned {
+            for m in self.anchors.iter_mut().filter_map(|a| a.meta.as_mut()) {
+                m.pinned = false;
+            }
+        }
+        if let Some(i) = self.anchor_slot_of(&self.history) {
+            let m = self.anchors[i].meta.as_mut().unwrap();
+            m.tick = tick;
+            m.pinned |= pinned;
+            return Ok(());
+        }
+        let slot = if let Some(i) = self.anchors.iter().position(|a| a.meta.is_none()) {
+            i
+        } else if self.anchors.len() < DORY2_ANCHOR_RING {
+            self.anchors.push(AnchorSlot { state: None, tail: None, meta: None });
+            self.anchors.len() - 1
+        } else {
+            self.anchors
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.meta.as_ref().is_some_and(|m| !m.pinned))
+                .min_by_key(|(_, a)| a.meta.as_ref().unwrap().tick)
+                .map(|(i, _)| i)
+                .context("every anchor is pinned")?
+        };
+        // The slot's old anchor goes first, so a failed copy leaves no anchor
+        // pointing at a half-written snapshot.
+        self.anchors[slot].meta = None;
+        let a = &mut self.anchors[slot];
+        if a.state.is_none() {
+            a.state = Some(DeviceBuffer::alloc(&self.ctx, self.sc.gdp_state.len())?);
+            a.tail = Some(DeviceBuffer::alloc(&self.ctx, self.sc.gdp_tail.len())?);
+        }
+        let (state, tail) = (a.state.as_ref().unwrap().ptr(), a.tail.as_ref().unwrap().ptr());
+        copy_dtod_async(state, self.sc.gdp_state.ptr(), self.sc.gdp_state.len(), &self.stream)?;
+        copy_dtod_async(tail, self.sc.gdp_tail.ptr(), self.sc.gdp_tail.len(), &self.stream)?;
+        self.stream.synchronize()?;
+        self.anchors[slot].meta = Some(AnchorMeta { tokens: self.history.clone(), pinned, tick });
+        Ok(())
+    }
+
+    /// Copy ring slot `slot`'s snapshot back and cut the history to it.
+    fn restore(&mut self, slot: usize) -> Result<()> {
+        let (tokens, state, tail) = {
+            let a = &self.anchors[slot];
+            let m = a.meta.as_ref().context("restoring an empty anchor slot")?;
+            let state = a.state.as_ref().context("anchor slot has no snapshot")?.ptr();
+            let tail = a.tail.as_ref().context("anchor slot has no snapshot")?.ptr();
+            (m.tokens.clone(), state, tail)
+        };
+        // History first: if the copy fails, the next request runs cold.
+        self.history.clear();
+        copy_dtod_async(self.sc.gdp_state.ptr(), state, self.sc.gdp_state.len(), &self.stream)?;
+        copy_dtod_async(self.sc.gdp_tail.ptr(), tail, self.sc.gdp_tail.len(), &self.stream)?;
+        self.stream.synchronize()?;
+        self.history = tokens;
+        self.tick += 1;
+        self.anchors[slot].meta.as_mut().unwrap().tick = self.tick;
+        Ok(())
+    }
+
+    /// Anchor targets strictly inside `(start, len)`: `base_end` (pinned),
+    /// each breakpoint and `pre_gen_end`, as `plan_prefill_anchors` places
+    /// them without periodic checkpoints.
+    fn anchor_targets(&self, len: usize, start: usize) -> Vec<(usize, AnchorKind)> {
+        let mut targets = self.hints.plan_prefill_anchors(len, start, 1, MIN_ANCHOR_LEN, 0);
+        if let Some(p) = self.hints.pre_gen_end {
+            if p >= MIN_ANCHOR_LEN && p > start && p < len {
+                if let Some(t) = targets.iter_mut().find(|(q, _)| *q == p) {
+                    t.1 = t.1.max(AnchorKind::PromptEnd);
+                } else {
+                    targets.push((p, AnchorKind::PromptEnd));
+                    targets.sort_unstable_by_key(|&(q, _)| q);
+                }
+            }
+        }
+        targets
+    }
+
+    /// Prefill `ids[start..]` after a history equal to `ids[..start]`. With
+    /// `anchored`, batches are cut at the hint targets and an anchor is taken
+    /// at each. Returns the last token's logits if `want_logits`.
+    fn prefill_from(&mut self, ids: &[u32], start: usize, anchored: bool, want_logits: bool) -> Result<Option<Vec<f32>>> {
+        debug_assert!(start < ids.len());
+        debug_assert_eq!(self.history.len(), start);
+        debug_assert!(ids.starts_with(&self.history));
+        let targets = if anchored { self.anchor_targets(ids.len(), start) } else { Vec::new() };
+        let mut at = start;
+        for &(p, kind) in &targets {
+            let _ = self.feed(&ids[at..p], false)?;
+            self.take_anchor(kind == AnchorKind::PinnedBase)?;
+            at = p;
+        }
+        self.feed(&ids[at..], want_logits)
     }
 
     /// Feed `ids` starting after the lane's history and return the last token's
     /// logits when `want_logits`.
     fn run_batch(&mut self, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
         ensure!(!ids.is_empty() && ids.len() <= self.chunk, "batch of {} tokens is outside 1..={}", ids.len(), self.chunk);
+        self.drop_anchors_beyond(self.history.len());
         let r = self.run_batch_inner(ids, want_logits);
-        match &r {
-            Ok(_) => self.history.extend_from_slice(ids),
-            Err(_) => self.history.clear(),
+        match r {
+            Ok(v) => {
+                self.history.extend_from_slice(ids);
+                Ok(v)
+            }
+            Err(e) => {
+                self.history.clear();
+                // A failed batch can leave the DeltaProduct states and conv
+                // tails at mixed positions; zero them so the lane is a cold
+                // start rather than a mix of old and new.
+                if let Err(ze) = self.zero_lane() {
+                    eprintln!("Dory2Cuda: zeroing the lane after a failed batch also failed: {ze:#}");
+                }
+                Err(e)
+            }
         }
-        r
     }
 
     fn run_batch_inner(&self, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
@@ -1212,15 +1464,67 @@ impl Dory2Cuda {
         self.run_batch(&[tok], true)?.context("decode step produced no logits")
     }
 
-    /// Evaluate `ids`, reusing the longest prefix already in the lane. Returns
-    /// `(last-token logits, reused prefix tokens)`.
+    /// Evaluate `ids`, reusing the longest history or anchor that is a strict
+    /// prefix. Returns `(last-token logits, reused prefix tokens)`.
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         ensure!(!ids.is_empty(), "empty prompt");
         self.check_request(ids)?;
-        let start = self.begin(ids)?;
+        let start = self.begin(ids, false)?;
         let logits = self
-            .feed(&ids[start..], true)?
+            .prefill_from(ids, start, true, true)?
             .context("prefill produced no logits")?;
         Ok((logits, start))
+    }
+
+    /// Prime the lane with `prefix` (all of it with `allow_exact`, otherwise
+    /// all but its last token, so that `eval_logits(prefix)` still has a token
+    /// to run) and anchor at its end. Returns the tokens primed.
+    pub fn prime_prefix(&mut self, prefix: &[u32], allow_exact: bool) -> Result<usize> {
+        self.check_request(prefix)?;
+        let target = if allow_exact { prefix.len() } else { prefix.len().saturating_sub(1) };
+        if target == 0 {
+            return Ok(0);
+        }
+        self.prime(&prefix[..target])?;
+        Ok(target)
+    }
+
+    /// Logits after `prefix ++ s` for each suffix `s`: the prefix is primed
+    /// once (an exact anchor match is allowed) and each suffix starts from its
+    /// anchor, so every suffix takes the same batches wherever it is in the
+    /// list. Returns `(logits per suffix, prompt tokens reused)`, where a
+    /// suffix after the first reuses the whole prefix.
+    pub fn eval_logits_batch(&mut self, prefix: &[u32], suffixes: &[&[u32]]) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        ensure!(!suffixes.iter().any(|s| s.is_empty()), "empty suffix in eval_logits_batch");
+        self.check_vocab(prefix)?;
+        for s in suffixes {
+            self.check_vocab(s)?;
+        }
+        let longest = suffixes.iter().map(|s| s.len()).max().unwrap_or(0);
+        ensure!(
+            prefix.len() + longest <= self.ctx_cap,
+            "prompt of {} tokens plus a {longest}-token suffix exceeds the context of {}",
+            prefix.len(),
+            self.ctx_cap
+        );
+        let mut out = Vec::with_capacity(suffixes.len());
+        if prefix.is_empty() {
+            for s in suffixes {
+                self.clear_states()?;
+                out.push(self.feed(s, true)?.context("prefill produced no logits")?);
+            }
+            return Ok((out, 0));
+        }
+        let reused = self.prime(prefix)?;
+        let slot = self.anchor_slot_of(prefix).context("primed prefix has no anchor")?;
+        for s in suffixes {
+            self.restore(slot)?;
+            self.last_prefix_hit = prefix.len();
+            out.push(self.feed(s, true)?.context("prefill produced no logits")?);
+        }
+        Ok((out, reused + (suffixes.len() - 1) * prefix.len()))
     }
 }

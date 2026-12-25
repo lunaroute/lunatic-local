@@ -14,9 +14,11 @@ use cuda::dory2::Dory2Cuda;
 use cuda::runtime::{init, Device};
 use gguf::Gguf;
 use model::dory2::{
-    write_toy_dory2_gguf, Dory2Config, Dory2Cpu, Dory2CpuOpts, Dory2CpuState, Dory2KvMode, Dory2Opts,
-    Dory2ToyOpts,
+    write_toy_dory2_gguf, write_toy_dory2_hf_dir, write_toy_dory2_oracle_gguf, Dory2Config, Dory2Cpu,
+    Dory2CpuOpts, Dory2CpuState, Dory2KvMode, Dory2Opts, Dory2Quant, Dory2ToyOpts, ToyHfKind,
 };
+use model::dory2_hf::open_or_build_dory2_hf_cache;
+use prefix_cache::PromptHints;
 use sidecar::Sidecar;
 
 const CTX: usize = 64;
@@ -34,6 +36,29 @@ const X_TOKEN: u32 = 106;
 /// kernel error (the convolution tail stride, once) showed up at ~7.0 absolute.
 const TOL_ABS: f32 = 1e-1;
 const TOL_REL: f32 = 2e-2;
+/// Parity bound of the native-cache engine against the exact-f32 CPU reference
+/// on its F32 oracle GGUF (`half_operands_in_batches: false`): `|gpu - cpu| <=
+/// NATIVE_ABS + NATIVE_REL * |cpu|`. The oracle holds the cache's own dequantized
+/// weights, so the figure is the GPU's quantized activation staging (BF16 and
+/// `Q8_1_16`), which compounds through 52 layers and up to 4 loops. On this toy
+/// (E=128, FF=256) the worst measured difference is 0.66 absolute (0.116 scaled)
+/// at K=2 for one token and 0.62 absolute (0.054 scaled) for four tokens at K=1;
+/// the `--bf16` cache against the same oracle measures 0.18 / 0.094. Every
+/// comparison also asserts the argmax is the +100-biased token.
+const NATIVE_ABS: f32 = 1.0;
+const NATIVE_REL: f32 = 0.15;
+/// Bound between the `native` and the `--bf16` cache of the same toy: the two
+/// hold different weights (NVFP4 / Q8 vs lossless BF16), so the figure is the
+/// checkpoint's quantization error. Measured worst: 0.78 absolute, 0.098 scaled
+/// over four tokens at K=2.
+const QUANT_ABS: f32 = 1.0;
+const QUANT_REL: f32 = 2e-2;
+/// Bound between two GPU paths of the same arithmetic (a 4-token batch vs a
+/// 3-token batch plus an M=1 decode step): the GEMM tile shapes may differ.
+/// Measured on the toy: 0.000000 (today's kernels agree bit for bit); the bound
+/// stays loose enough for a kernel dispatch change that is not bit-exact.
+const STEP_ABS: f32 = 1e-1;
+const STEP_REL: f32 = 2e-2;
 /// Bound between two GPU runs that should be arithmetically identical (a cold
 /// engine vs one whose lane was reset, same batch partition).
 const EXACT_TOL: f32 = 1e-6;
@@ -218,8 +243,7 @@ fn dory2_cuda_chunked_prefill_carries_state_and_kv() -> Result<()> {
     let mut cpu_a = cpu_partitioned(&half, &mut st_chunked, &p, &[8, 16]);
     assert_matches("K=2 chunked 20-token prompt", &logits_a, &cpu_a, TOL_ABS, TOL_REL, true);
 
-    let mut b = Dory2Cuda::open_default(&t.g, &t.sc, CTX, 32, ord as u32)?;
-    b.set_loops(k)?;
+    let mut b = engine(ord, &t, opts(CTX, k, 4, 32))?;
     let mut st_one = half.new_state(k);
     let (mut logits_b, hit) = b.eval_logits(&p)?;
     assert_eq!(hit, 0, "one-part engine must start cold");
@@ -336,5 +360,349 @@ fn dory2_cuda_context_limit_is_enforced_at_load_and_at_eval() -> Result<()> {
     assert_eq!(reused, 0, "an unrelated prompt must run cold");
     let (fresh_q, _) = fresh.eval_logits(&q)?;
     assert_identical("eval after a rejected prompt vs a fresh engine", &gpu_q, &fresh_q);
+    Ok(())
+}
+
+/// The toy HF checkpoint's stored formats: NVFP4 on the 128-wide (and the
+/// 64-wide `loop_adapter_up`) sidecar matrices, MXFP8 on the 96-wide
+/// `attn_output` / `ssm_out`, BF16 on the embedding and the conditioning
+/// matrices the importer keeps in the GGUF.
+fn hf_toy_kind(name: &str) -> ToyHfKind {
+    if name.ends_with("attn_output.weight") || name.ends_with("ssm_out.weight") {
+        ToyHfKind::Mxfp8
+    } else if name == "output.weight"
+        || name == "state_update.weight"
+        || name.ends_with(".attn_q.weight")
+        || name.ends_with(".attn_k.weight")
+        || name.ends_with(".attn_v.weight")
+        || name.ends_with(".attn_gate.weight")
+        || name.ends_with(".ffn_up.weight")
+        || name.ends_with(".ffn_down.weight")
+        || name.ends_with(".ssm_alpha.weight")
+        || name.ends_with(".ssm_beta.weight")
+        || name.ends_with(".loop_adapter_down.weight")
+        || name.ends_with(".loop_adapter_up.weight")
+    {
+        ToyHfKind::Nvfp4
+    } else {
+        ToyHfKind::Bf16
+    }
+}
+
+/// A toy HF checkpoint directory (`write_toy_dory2_hf_dir`, biased like the
+/// BF16 toy) plus the F32 oracle GGUF written from its native cache.
+struct HfToy {
+    _dir: tempfile::TempDir,
+    hf: std::path::PathBuf,
+    oracle: Gguf,
+}
+
+fn hf_toy() -> HfToy {
+    let dir = tempfile::tempdir().unwrap();
+    let hf = dir.path().join("hf");
+    write_toy_dory2_hf_dir(
+        &hf,
+        &Dory2ToyOpts { seed: 11, logit_bias: Some((X_TOKEN, 100.0)) },
+        &hf_toy_kind,
+    )
+    .unwrap();
+    let path = dir.path().join("oracle.gguf");
+    write_toy_dory2_oracle_gguf(&hf, &path).unwrap();
+    let oracle = Gguf::open(&path).unwrap();
+    HfToy { _dir: dir, hf, oracle }
+}
+
+#[test]
+fn dory2_cuda_native_cache_matches_oracle() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let h = hf_toy();
+    let p = prompt();
+    // Exact-f32 CPU reference on the dequantized weights of the cache, so the
+    // measured figure is the GPU's activation staging, not CPU f16 rounding.
+    let cpu = Dory2Cpu::open(&h.oracle, Dory2CpuOpts { half_operands_in_batches: false })?;
+    let (g, sc) = open_or_build_dory2_hf_cache(&h.hf, false)?;
+    let mut worst1 = 0f32;
+    let mut worst4 = 0f32;
+    for k in 1..=4usize {
+        let mut e = Dory2Cuda::open_on_device(Device::get(ord)?, &g, &sc, CTX, 32, opts(CTX, k, 4, 32))?;
+        assert_eq!(e.quant(), Dory2Quant::Native, "K={k}: the native cache must report quant native");
+        let summary = e.backend_summary();
+        assert!(
+            summary.contains("dory2") && summary.contains("native"),
+            "K={k}: backend summary {summary:?} must name dory2 and native"
+        );
+
+        // One token against the exact CPU reference.
+        let mut st1 = cpu.new_state(k);
+        let (lg1, reused) = e.eval_logits(&p[..1])?;
+        assert_eq!(reused, 0, "K={k}: first token must be cold");
+        let c1 = cpu_last(&cpu, &mut st1, &p[..1]);
+        assert_eq!(argmax(&lg1), X_TOKEN as usize, "K={k} 1 token: biased token must win");
+        assert_matches(&format!("native K={k} 1 token"), &lg1, &c1, NATIVE_ABS, NATIVE_REL, true);
+        worst1 = worst1.max(diff_stats("1 tok", &lg1, &c1).0);
+
+        // Four tokens in one batch against the same exact reference.
+        e.reset_state()?;
+        let mut st4 = cpu.new_state(k);
+        let (lg4, reused) = e.eval_logits(&p[..4])?;
+        assert_eq!(reused, 0, "K={k}: after reset_state the prompt must be cold");
+        let c4 = cpu_last(&cpu, &mut st4, &p[..4]);
+        assert_eq!(argmax(&lg4), X_TOKEN as usize, "K={k} 4 tokens: biased token must win");
+        assert_matches(&format!("native K={k} 4 tokens"), &lg4, &c4, NATIVE_ABS, NATIVE_REL, true);
+        worst4 = worst4.max(diff_stats("4 tok", &lg4, &c4).0);
+    }
+    eprintln!("native cache vs oracle: worst 1-token abs diff {worst1:.6}, worst 4-token abs diff {worst4:.6}");
+
+    // The `--bf16` cache of the same checkpoint opened as Dory2Quant::Bf16
+    // matches the same oracle.
+    let (gb, scb) = open_or_build_dory2_hf_cache(&h.hf, true)?;
+    let mut eb = Dory2Cuda::open_on_device(Device::get(ord)?, &gb, &scb, CTX, 32, opts(CTX, 2, 4, 32))?;
+    assert_eq!(eb.quant(), Dory2Quant::Bf16);
+    let summary = eb.backend_summary();
+    assert!(summary.contains("dory2") && summary.contains("bf16"), "backend summary {summary:?}");
+    let mut stb = cpu.new_state(2);
+    let (lgb, _) = eb.eval_logits(&p[..4])?;
+    let cb = cpu_last(&cpu, &mut stb, &p[..4]);
+    assert_matches("bf16 cache K=2 4 tokens", &lgb, &cb, NATIVE_ABS, NATIVE_REL, true);
+    Ok(())
+}
+
+#[test]
+fn dory2_cuda_native_and_bf16_caches_agree() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let h = hf_toy();
+    let p = prompt();
+    let (gn, scn) = open_or_build_dory2_hf_cache(&h.hf, false)?;
+    let (gb, scb) = open_or_build_dory2_hf_cache(&h.hf, true)?;
+    let mut en = Dory2Cuda::open_on_device(Device::get(ord)?, &gn, &scn, CTX, 32, opts(CTX, 2, 4, 32))?;
+    let mut eb = Dory2Cuda::open_on_device(Device::get(ord)?, &gb, &scb, CTX, 32, opts(CTX, 2, 4, 32))?;
+    assert_eq!(en.quant(), Dory2Quant::Native);
+    assert_eq!(eb.quant(), Dory2Quant::Bf16);
+    let (ln, _) = en.eval_logits(&p[..4])?;
+    let (lb, _) = eb.eval_logits(&p[..4])?;
+    assert_eq!(argmax(&ln), X_TOKEN as usize, "native: biased token must win");
+    assert_eq!(argmax(&lb), X_TOKEN as usize, "bf16: biased token must win");
+    // The two caches store different weights (NVFP4 / Q8 vs lossless BF16), so
+    // this difference is the quantization error of the checkpoint itself.
+    let (abs, scaled) = diff_stats("native vs bf16", &ln, &lb);
+    eprintln!(
+        "native vs bf16 cache: max |native - bf16| = {abs:.6}, max |native - bf16|/(1+|bf16|) = {scaled:.6} (the quantization figure)"
+    );
+    let worst = ln
+        .iter()
+        .zip(&lb)
+        .fold(f32::NEG_INFINITY, |m, (&n, &b)| m.max((n - b).abs() - QUANT_REL * b.abs()));
+    assert!(worst <= QUANT_ABS, "native vs bf16: |native - bf16| - {QUANT_REL} * |bf16| = {worst:.6} exceeds {QUANT_ABS}");
+    Ok(())
+}
+
+#[test]
+fn dory2_cuda_eval_logits_batch_invariants() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let t = toy();
+    let prefix = prompt(); // 20 tokens
+    let suffixes: Vec<Vec<u32>> = [b"core".as_slice(), b"few".as_slice(), b"semantics".as_slice(), b"Z".as_slice()]
+        .iter()
+        .map(|s| s.iter().map(|&b| 18 + b as u32).collect())
+        .collect();
+    let refs: Vec<&[u32]> = suffixes.iter().map(|s| s.as_slice()).collect();
+
+    let mut e = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (rows, reused) = e.eval_logits_batch(&prefix, &refs)?;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(reused, 3 * prefix.len(), "every suffix after the first reuses the whole prefix");
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(argmax(row), X_TOKEN as usize, "suffix {i}: the biased token must win");
+    }
+
+    // Each suffix equals a cold engine's single-suffix batch bit-exactly: the
+    // prefix and the suffix take the same batches.
+    for (i, s) in refs.iter().enumerate() {
+        let mut fresh = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+        let (one, hit) = fresh.eval_logits_batch(&prefix, &[s])?;
+        assert_eq!(hit, 0, "suffix {i}: a fresh engine primes the prefix cold");
+        assert_identical(&format!("batch suffix {i} vs one-suffix batch"), &rows[i], &one[0]);
+    }
+
+    // The chat turn after the batch still reuses the prefix (Review Focus 3).
+    let mut chat = prefix.clone();
+    chat.extend(b"q!9".iter().map(|&b| 18 + b as u32));
+    let (chat_logits, hit) = e.eval_logits(&chat)?;
+    assert_eq!(hit, prefix.len(), "the batch must leave the prefix anchor restorable");
+    assert_eq!(argmax(&chat_logits), X_TOKEN as usize);
+    // A cold engine runs that turn as one batch, so the bound is the partition
+    // tolerance rather than exactness.
+    let mut fresh = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (cold_chat, cold_hit) = fresh.eval_logits(&chat)?;
+    assert_eq!(cold_hit, 0);
+    assert_matches("chat turn after a batch vs cold", &chat_logits, &cold_chat, TOL_ABS, TOL_REL, true);
+
+    // Reverse order: no cross-suffix leakage (0.00000000).
+    let mut reversed: Vec<&[u32]> = refs.clone();
+    reversed.reverse();
+    let mut rev = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (rev_rows, rev_reused) = rev.eval_logits_batch(&prefix, &reversed)?;
+    assert_eq!(rev_reused, 3 * prefix.len());
+    for (i, row) in rev_rows.iter().enumerate() {
+        assert_identical(&format!("reversed suffix {i}"), row, &rows[refs.len() - 1 - i]);
+    }
+
+    // Repeating a batch on the same engine reuses the primed prefix in full.
+    let (again, hit) = e.eval_logits_batch(&prefix, &refs[..1])?;
+    assert_eq!(hit, prefix.len(), "the primed prefix anchor is still there");
+    assert_identical("repeated batch suffix 0", &again[0], &rows[0]);
+
+    // Q = 0 returns nothing and changes nothing.
+    let (none, zero_hit) = e.eval_logits_batch(&prefix, &[])?;
+    assert!(none.is_empty());
+    assert_eq!(zero_hit, 0);
+
+    // An empty prefix starts every suffix cold: each equals eval_logits(suffix).
+    let mut bare = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (bare_rows, bare_hit) = bare.eval_logits_batch(&[], &refs[..2])?;
+    assert_eq!(bare_hit, 0);
+    for (i, s) in refs[..2].iter().enumerate() {
+        let mut fresh = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+        let (lg, _) = fresh.eval_logits(s)?;
+        assert_identical(&format!("empty prefix suffix {i}"), &bare_rows[i], &lg);
+    }
+
+    // An empty suffix is rejected before anything changes.
+    let err = e.eval_logits_batch(&prefix, &[refs[0], &[]]).err().expect("an empty suffix must error");
+    assert!(
+        format!("{err:#}").contains("empty suffix in eval_logits_batch"),
+        "error must name the empty suffix: {err:#}"
+    );
+
+    // A suffix that would reach past ctx errors, names the context, and leaves
+    // the cached history and anchors intact (Review Focus 4).
+    let long: Vec<u32> = (0..50).map(|i| 18 + (i % 60) as u32).collect();
+    assert!(prefix.len() + long.len() > CTX);
+    let err = e.eval_logits_batch(&prefix, &[&long]).err().expect("a suffix past ctx must error");
+    assert!(format!("{err:#}").to_lowercase().contains("context"), "error must name the context: {err:#}");
+    let mut probe = prefix.clone();
+    probe.extend_from_slice(&suffixes[0]);
+    probe.push(18);
+    let (_, hit) = e.eval_logits(&probe)?;
+    assert_eq!(
+        hit,
+        prefix.len() + suffixes[0].len(),
+        "a rejected batch must leave the cached history intact"
+    );
+    let q = other_prompt();
+    let (after, hit) = e.eval_logits(&q)?;
+    assert_eq!(hit, 0, "an unrelated prompt must run cold");
+    let (cold_q, _) = fresh.eval_logits(&q)?;
+    assert_identical("eval after a rejected batch vs a fresh engine", &after, &cold_q);
+    Ok(())
+}
+
+#[test]
+fn dory2_cuda_prefix_anchors_restore_and_report() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let t = toy();
+    let p = &prompt()[..8];
+    // chunk 4: the prefix and every suffix are whole batches, so a restored
+    // anchor and a cold start of the same tokens take identical batches.
+    let mut e = engine(ord, &t, opts(CTX, 2, 4, 4))?;
+    assert_eq!(e.prime_prefix(p, true)?, p.len());
+    assert_eq!(e.last_prefix_hit(), 0, "a cold prime reuses nothing");
+    // The anchor is the prompt tip: `reusable_prefix_len` holds one token back.
+    assert_eq!(e.reusable_prefix_len(p), 0, "an exact match leaves no token to run");
+    let mut tip = p.to_vec();
+    tip.push(18);
+    assert_eq!(e.reusable_prefix_len(&tip), p.len());
+
+    // Priming the same prefix again hits the anchor instead of re-taking it.
+    assert_eq!(e.prime_prefix(p, true)?, p.len());
+    assert_eq!(e.last_prefix_hit(), p.len());
+
+    // A prompt that extends the primed prefix reuses the live history and
+    // matches a cold engine (same batches: 4 / 4 / 2).
+    let mut full_a = p.to_vec();
+    full_a.extend(b"ab".iter().map(|&b| 18 + b as u32));
+    let (lg_a, hit) = e.eval_logits(&full_a)?;
+    assert_eq!(hit, p.len());
+    let mut fresh = engine(ord, &t, opts(CTX, 2, 4, 4))?;
+    let (cold_a, cold_hit) = fresh.eval_logits(&full_a)?;
+    assert_eq!(cold_hit, 0);
+    assert_identical("live history vs cold start", &lg_a, &cold_a);
+
+    // A prompt whose tail diverges after the anchor restores the anchor at 8
+    // and matches a cold engine's logits too.
+    let mut full_b = p.to_vec();
+    full_b.extend(b"cd".iter().map(|&b| 18 + b as u32));
+    let (lg_b, hit) = e.eval_logits(&full_b)?;
+    assert_eq!(hit, p.len(), "the diverged tail must restore the anchor at 8");
+    let report = e.last_prefix_report();
+    assert_eq!(report.prompt_tokens, full_b.len());
+    assert_eq!(report.restored_tokens, p.len());
+    assert_eq!(e.last_prefix_hit(), p.len());
+    let mut cold_engine = engine(ord, &t, opts(CTX, 2, 4, 4))?;
+    let (cold_b, cold_hit) = cold_engine.eval_logits(&full_b)?;
+    assert_eq!(cold_hit, 0);
+    assert_identical("restored anchor vs cold start", &lg_b, &cold_b);
+
+    // `prime_prefix` without `allow_exact` primes all but the last token, and
+    // `reusable_prefix_len` reports exactly the primed length.
+    let mut e2 = engine(ord, &t, opts(CTX, 2, 4, 4))?;
+    let primed = e2.prime_prefix(p, false)?;
+    assert_eq!(primed, p.len() - 1);
+    assert_eq!(e2.reusable_prefix_len(p), primed);
+
+    // A `base_end` prompt hint anchors (pinned) at its offset (20, the minimum
+    // anchor length is 16): a prompt that shares only that leading block
+    // restores the anchor there.
+    let mut e3 = engine(ord, &t, opts(CTX, 2, 4, 4))?;
+    e3.set_prompt_hints(PromptHints { base_end: Some(20), ..PromptHints::default() });
+    let long: Vec<u32> = (0..24).map(|i| 18 + (i % 60) as u32).collect();
+    assert_eq!(e3.eval_logits(&long)?.1, 0);
+    let mut div = long[..20].to_vec();
+    div.extend((0..4).map(|i| 18 + 40 + i as u32));
+    let (lg_div, hit) = e3.eval_logits(&div)?;
+    assert_eq!(hit, 20, "the base_end hint anchor must be restored");
+    let mut cold3 = engine(ord, &t, opts(CTX, 2, 4, 4))?;
+    let (cold_div, _) = cold3.eval_logits(&div)?;
+    assert_identical("base_end anchor vs cold start", &lg_div, &cold_div);
+    Ok(())
+}
+
+#[test]
+fn dory2_cuda_prefill_and_step_paths_agree() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let t = toy();
+    let p = prompt();
+    // `prefill` is what `eval_logits` runs on a cold lane.
+    let mut a = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let pre = a.prefill(&p[..4])?;
+    let mut b = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (ev, hit) = b.eval_logits(&p[..4])?;
+    assert_eq!(hit, 0);
+    assert_identical("prefill vs eval_logits", &pre, &ev);
+
+    // A 3-token prefill plus a 1-token decode step runs the batched prefill
+    // kernels and then the M=1 decode path: the last token's logits must still
+    // match a 4-token batch (argmax and a tight bound, not bit-exactness, as
+    // the two paths reduce their GEMMs in different tile shapes).
+    let mut c = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let _ = c.prefill(&p[..3])?;
+    let st = c.step(p[3])?;
+    assert_eq!(argmax(&st), X_TOKEN as usize);
+    assert_matches("prefill(3) + step vs eval_logits(4)", &st, &ev, STEP_ABS, STEP_REL, true);
     Ok(())
 }
