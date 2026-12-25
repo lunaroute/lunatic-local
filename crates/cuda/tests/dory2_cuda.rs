@@ -741,6 +741,7 @@ fn greedy_matches_eval_logits_and_seeded_sampling_repeats() -> Result<()> {
 
     // Greedy `generate_stream` over 8 tokens equals the `argmax` chain of `step()`.
     let mut e = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    assert!(!e.m1_graph_captured(2), "a fresh engine has captured no M=1 graph");
     let mut seen = Vec::new();
     let (greedy, stats) = e.generate_stream(&p, 8, None, &mut |tok| {
         seen.push(tok);
@@ -754,6 +755,10 @@ fn greedy_matches_eval_logits_and_seeded_sampling_repeats() -> Result<()> {
     );
     assert_eq!(stats.cached_tokens, 0, "a fresh lane reuses no prompt tokens");
     assert_eq!(stats.rounds, 7, "eight tokens take seven M=1 decode steps");
+    assert!(
+        e.m1_graph_captured(2),
+        "the M=1 decode graph for K=2 must be captured after seven decode steps"
+    );
 
     let mut r = engine(ord, &t, opts(CTX, 2, 4, 32))?;
     let (mut logits, _) = r.eval_logits(&p)?;

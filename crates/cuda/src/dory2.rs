@@ -782,6 +782,17 @@ impl Dory2Cuda {
         self.ctx_cap
     }
 
+    /// The model's trained context length (`dory2.context_length`).
+    pub fn trained_ctx_len(&self) -> usize {
+        self.cfg.n_ctx_train
+    }
+
+    /// Whether the `M = 1` decode graph for `loops` is captured: the first decode
+    /// step at a loop count warms the launch list, the second captures it.
+    pub fn m1_graph_captured(&self, loops: usize) -> bool {
+        loops >= 1 && self.graph_m1.get(loops - 1).is_some_and(|g| g.is_some())
+    }
+
     fn cond_ptr(&self, off: u32) -> u64 {
         self.d_cond.ptr() + off as u64 * 4
     }
