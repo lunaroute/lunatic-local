@@ -56,6 +56,7 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | [Run Qwen 3.5 / 3.6 / 3.8 (`NVFP4` & GGUF)](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | Qwen3.5-122B-A10B `18` plain / `28` MTP; Qwen3.6-35B-A3B `78` plain / `106` MTP / `266` JSON DFlash-2 |
 | [Edit Python with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | Apple M4 · 16 GB | 131–134 tokens/s |
 | [Run looped Dory 2.0 4B (`1–4` loops)](recipes/dory2-4b/dory2-4b-apple-silicon.md) | Apple M4 · 16 GB | 360 tokens/s prefill (`bf16` 2-loop); `13.7` plain / `50.5` `BurstEdit` `bf16`, `22.8` `q8_0`, `29.1` `q4_1` decode |
+| [Run looped Dory 2.0 4B (`1–4` loops)](recipes/dory2-4b/dory2-4b-apple-silicon.md#linux-amd-radeon-890m-rdna-35-vulkan-amd-rdna-apu--amd-rdna-dgpu) | AMD Radeon 890M · 60 GB | 535 tokens/s prefill (`bf16` 2-loop, 3.3× llama.cpp Vulkan); `9.4` plain / `47.1` `BurstEdit` `bf16`, `16.3` / `68.9` `q8_0`, `25.6` / `78.4` `q4_1` decode |
 | [Score two questions with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md) | Intel Arc B390 | 568 ms end to end |
 | [Translate with Hy-MT3-1.8B](recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) | AMD Radeon 890M | 286 tokens/s total across 16 requests in 8 languages |
 | [Transcribe with Cohere Nano](recipes/asr-arc-b390.md) | Intel Arc B390 | 11 seconds of audio in 52 ms, warm model |
