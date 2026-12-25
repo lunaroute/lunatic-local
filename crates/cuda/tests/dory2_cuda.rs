@@ -955,6 +955,72 @@ fn dory2_fast_kernels_match_generic_and_step_greedy() -> Result<()> {
         assert!(diff <= 1e-5, "d2_attn_decode_hd128_g3 max diff {diff:e} > 1e-5");
     }
 
+    // 2b. `d2_ffn_down_sparse_q8` matches `d2_ffn_down_sparse` (BF16) on synthetic active rows.
+    {
+        let (n_ff, dim, sk) = (256usize, 128usize, 4i32);
+        let w_f32 = det(n_ff * dim, 301, 0.5);
+        let w_bf16: Vec<u16> = w_f32.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+        let nb32 = dim / 32;
+        let mut qcodes = vec![0u8; n_ff * dim];
+        let mut qscales = vec![0u16; n_ff * nb32];
+        for r in 0..n_ff {
+            for b in 0..nb32 {
+                let sb = &w_f32[r * dim + b * 32..r * dim + (b + 1) * 32];
+                let amax = sb.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let dh = half::f16::from_f32(amax * (1.0 / 127.0));
+                qscales[r * nb32 + b] = dh.to_bits();
+                let inv = if dh.to_f32() > 0.0 { 1.0 / dh.to_f32() } else { 0.0 };
+                for j in 0..32 {
+                    qcodes[r * dim + b * 32 + j] = (sb[j] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                }
+            }
+        }
+        let x_raw: Vec<f32> = det(n_ff, 302, 1.0).into_iter().map(|v| if v > 0.6 { v } else { -v.abs() }).collect();
+        let x_dev = cuda::weights::upload_f32s(&ctx, &x_raw)?;
+        let wb_dev = cuda::weights::upload_bytes(&ctx, bytemuck::cast_slice(&w_bf16))?;
+        let wq_dev = cuda::weights::upload_bytes(&ctx, &qcodes)?;
+        let ws_dev = cuda::weights::upload_bytes(&ctx, bytemuck::cast_slice(&qscales))?;
+        let idx_dev = cuda::runtime::DeviceBuffer::alloc(&ctx, n_ff * 4)?;
+        let val_dev = cuda::runtime::DeviceBuffer::alloc(&ctx, n_ff * 4)?;
+        let cnt_dev = cuda::runtime::DeviceBuffer::alloc(&ctx, 16)?;
+        let part_dev = cuda::runtime::DeviceBuffer::alloc(&ctx, sk as usize * dim * 4)?;
+        let ob_dev = cuda::runtime::DeviceBuffer::alloc(&ctx, dim * 4)?;
+        let oq_dev = cuda::runtime::DeviceBuffer::alloc(&ctx, dim * 4)?;
+        let mut sa = cuda::params::Dory2SparseArgs {
+            x: x_dev.ptr(),
+            out: ob_dev.ptr(),
+            out_idx: idx_dev.ptr(),
+            out_val: val_dev.ptr(),
+            cnt: cnt_dev.ptr(),
+            w: wb_dev.ptr(),
+            w_scales: 0,
+            part: part_dev.ptr(),
+            dim: dim as i32,
+            n_ff: n_ff as i32,
+            sk,
+            pad: 0,
+        };
+        unsafe {
+            kernels.launch("d2_sparse_compact", &cuda::runtime::LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut sa)?;
+            kernels.launch("d2_ffn_down_sparse", &cuda::runtime::LaunchConfig::new([((dim / 8) as u32).div_ceil(128), sk as u32, 1], [128, 1, 1], &stream), &mut sa)?;
+            kernels.launch("d2_sparse_reduce", &cuda::runtime::LaunchConfig::new([((dim / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream), &mut sa)?;
+        }
+        sa.out = oq_dev.ptr();
+        sa.w = wq_dev.ptr();
+        sa.w_scales = ws_dev.ptr();
+        unsafe {
+            kernels.launch("d2_ffn_down_sparse_q8", &cuda::runtime::LaunchConfig::new([((dim / 16) as u32).div_ceil(64), sk as u32, 1], [64, 1, 1], &stream), &mut sa)?;
+            kernels.launch("d2_sparse_reduce", &cuda::runtime::LaunchConfig::new([((dim / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream), &mut sa)?;
+        }
+        stream.synchronize()?;
+        let mut vb = vec![0f32; dim];
+        let mut vq = vec![0f32; dim];
+        ob_dev.read(0, bytemuck::cast_slice_mut(&mut vb))?;
+        oq_dev.read(0, bytemuck::cast_slice_mut(&mut vq))?;
+        let diff = vb.iter().zip(&vq).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(diff <= 2e-2, "d2_ffn_down_sparse_q8 max diff vs BF16 {diff:e} > 2e-2");
+    }
+
     // 3. `step_greedy` matches `argmax(&step())` on the toy engine.
     {
         let t = toy();

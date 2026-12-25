@@ -2724,8 +2724,11 @@ pub struct Dory2GdpArgs {
     pub key_dim: i32,
     pub val_heads: i32,
     pub val_dim: i32,
+    /// Per-part output scales (`1.0` unless the part was merged into a shared
+    /// unscaled NVFP4 matrix so its `weight_scale_2` is deferred to the consumer).
+    pub pscale: [f32; 6],
 }
-const _: () = assert!(std::mem::size_of::<Dory2GdpArgs>() == 176);
+const _: () = assert!(std::mem::size_of::<Dory2GdpArgs>() == 200);
 
 /// Attention ops (`d2_kv_write`, `d2_attn_decode`, `d2_attn_reduce`, `d2_attn_prefill`).
 #[repr(C)]
@@ -2750,8 +2753,10 @@ pub struct Dory2AttnArgs {
     pub head_dim: i32,
     pub split_k: i32,
     pub scale: f32,
+    pub k_scale: f32,
+    pub v_scale: f32,
 }
-const _: () = assert!(std::mem::size_of::<Dory2AttnArgs>() == 112);
+const _: () = assert!(std::mem::size_of::<Dory2AttnArgs>() == 120);
 
 impl_kargs!(Dory2ElemArgs, Dory2GdpArgs, Dory2AttnArgs, Dory2SparseArgs, Dory2GemvArgs);
 
@@ -2764,14 +2769,15 @@ pub struct Dory2SparseArgs {
     pub out_idx: DPtr, // u32 [n_ff] active input indices
     pub out_val: DPtr, // f32 [n_ff] active values
     pub cnt: DPtr,     // u32 [1] active count
-    pub w: DPtr,       // bf16 [n_ff, dim] transposed `ffn_down`
+    pub w: DPtr,       // bf16 or i8 [n_ff, dim] transposed `ffn_down`
+    pub w_scales: DPtr,// f16 [n_ff, dim/32] block scales (Q8_0 sparse path; 0 for BF16)
     pub part: DPtr,    // f32 [sk, dim] split-K partials (when `sk > 1`)
     pub dim: i32,      // output width `d`
     pub n_ff: i32,     // compact input length / transposed row count
     pub sk: i32,       // split-K over the active list (1 = direct write)
     pub pad: i32,
 }
-const _: () = assert!(std::mem::size_of::<Dory2SparseArgs>() == 72);
+const _: () = assert!(std::mem::size_of::<Dory2SparseArgs>() == 80);
 
 /// `y = W x` with `W` a raw BF16 matrix (`[n, k]`) and an F32 activation row
 /// (`d2_bf16_gemv_f32x`, the `M = 1` exact-precision path for BF16 weights).

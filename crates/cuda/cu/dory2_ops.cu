@@ -27,6 +27,7 @@ enum {
     D2_OP_SEAM_EXIT = 5,
     D2_OP_EMIT = 6,
     D2_OP_GATE_NORM = 7,
+    D2_OP_RESID_NORM = 8,
 };
 
 struct Dory2ElemArgs {
@@ -72,8 +73,9 @@ struct Dory2GdpArgs {
     int32_t key_dim;
     int32_t val_heads;
     int32_t val_dim;
+    float pscale[6];
 };
-static_assert(sizeof(Dory2GdpArgs) == 176, "Dory2GdpArgs ABI mismatch");
+static_assert(sizeof(Dory2GdpArgs) == 200, "Dory2GdpArgs ABI mismatch");
 
 struct Dory2AttnArgs {
     const float* q;
@@ -95,8 +97,10 @@ struct Dory2AttnArgs {
     int32_t head_dim;
     int32_t split_k;
     float scale;
+    float k_scale;
+    float v_scale;
 };
-static_assert(sizeof(Dory2AttnArgs) == 112, "Dory2AttnArgs ABI mismatch");
+static_assert(sizeof(Dory2AttnArgs) == 120, "Dory2AttnArgs ABI mismatch");
 
 struct Dory2SparseArgs {
     const float* x;       // f32 [n_ff] (compact input)
@@ -104,14 +108,15 @@ struct Dory2SparseArgs {
     uint32_t* out_idx; // u32 [n_ff] active indices
     float* out_val;    // f32 [n_ff] active values
     uint32_t* cnt;        // u32 [1] active count
-    const bf16_t* w;      // bf16 [n_ff, dim] transposed `ffn_down`
+    const void* w;        // bf16 or i8 [n_ff, dim] transposed `ffn_down`
+    const uint16_t* w_scales; // f16 [n_ff, dim/32] block scales (Q8_0 sparse path)
     float* part;          // f32 [sk, dim] split-K partials
     int32_t dim;
     int32_t n_ff;
     int32_t sk;           // split-K over the active list (1 = direct write)
     int32_t pad;
 };
-static_assert(sizeof(Dory2SparseArgs) == 72, "Dory2SparseArgs ABI mismatch");
+static_assert(sizeof(Dory2SparseArgs) == 80, "Dory2SparseArgs ABI mismatch");
 
 struct Dory2GemvArgs {
     const bf16_t* w; // bf16 [n, k]
@@ -230,6 +235,7 @@ LF_KERNEL(d2_elem, Dory2ElemArgs) {
         const int ys = a.y_stride > 0 ? a.y_stride : dim;
         const int64_t row_base = (int64_t)row * dim + gbase;
         const int64_t z_base = (int64_t)row * ys + gbase;
+        const float zsc = (a.prior != 0.f) ? a.prior : 1.f;
         float ss = 0.f;
         for (int it = 0; it < n_iter; ++it) {
             const int c = it * nthreads + tid;
@@ -241,7 +247,7 @@ LF_KERNEL(d2_elem, Dory2ElemArgs) {
                 d2_load8(a.y, zoff, zv);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    float gv = xv[i] * d2_silu(zv[i]);
+                    float gv = xv[i] * d2_silu(zv[i] * zsc);
                     ss = fmaf(gv, gv, ss);
                 }
             }
@@ -265,7 +271,7 @@ LF_KERNEL(d2_elem, Dory2ElemArgs) {
                 d2_load8(a.w, col, wv);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    v[i] = (xv[i] * d2_silu(zv[i])) * r * wv[i];
+                    v[i] = (xv[i] * d2_silu(zv[i] * zsc)) * r * wv[i];
                 }
             } else {
 #pragma unroll
@@ -319,6 +325,71 @@ LF_KERNEL(d2_elem, Dory2ElemArgs) {
                     float y = xv[i] * r * wv[i];
                     if (cond) y = y * (1.f + g2[i]) + g3[i];
                     if (mix) y += yv[i] * g4[i];
+                    v[i] = y;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) v[i] = 0.f;
+            }
+            d2_emit8(v, off, valid, a.out, a.out_bf16, a.out_q8, a.out_ds);
+        }
+        return;
+    }
+
+    if (a.op == D2_OP_RESID_NORM) {
+        // Fused end-of-layer `x += mo * (1 + prev_gate)` + next-layer `RMSNorm(x; z)` with optional cond.
+        // `flags`: bit 0 = prev_gate (`w`), bit 1 = next_cond (`w2`, `w3`). `a.x` updated in-place.
+        float ss = 0.f;
+        const bool prev_gate = (a.flags & 1) != 0;
+        for (int it = 0; it < n_iter; ++it) {
+            const int c = it * nthreads + tid;
+            if (c < n_chunks) {
+                const int64_t off = base + (int64_t)c * 8;
+                const int64_t col = (int64_t)c * 8;
+                float xv[8], yv[8];
+                d2_load8(a.x, off, xv);
+                d2_load8(a.y, off, yv);
+                if (prev_gate) {
+                    float gw[8];
+                    d2_load8(a.w, col, gw);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        xv[i] += yv[i] * (1.f + gw[i]);
+                        ss = fmaf(xv[i], xv[i], ss);
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        xv[i] += yv[i];
+                        ss = fmaf(xv[i], xv[i], ss);
+                    }
+                }
+                float* xw = (float*)a.x + off;
+                *(float4*)xw       = make_float4(xv[0], xv[1], xv[2], xv[3]);
+                *(float4*)(xw + 4) = make_float4(xv[4], xv[5], xv[6], xv[7]);
+            }
+        }
+        ss = lf_warp_sum(ss);
+        if (lane == 0) sm[warp] = ss;
+        __syncthreads();
+        const float tot = (lane < nwarps) ? sm[lane] : 0.f;
+        const float r = rsqrtf(lf_warp_sum(tot) / (float)dim + a.eps);
+        const bool next_cond = (a.flags & 2) != 0;
+        for (int it = 0; it < n_iter; ++it) {
+            const int c = it * nthreads + tid;
+            const bool valid = c < n_chunks;
+            const int64_t off = base + (int64_t)c * 8;
+            const int64_t col = (int64_t)c * 8;
+            float v[8];
+            if (valid) {
+                float xv[8], wv[8], g2[8], g3[8];
+                d2_load8(a.x, off, xv);
+                d2_load8(a.z, col, wv);
+                if (next_cond) { d2_load8(a.w2, col, g2); d2_load8(a.w3, col, g3); }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float y = xv[i] * r * wv[i];
+                    if (next_cond) y = y * (1.f + g2[i]) + g3[i];
                     v[i] = y;
                 }
             } else {
@@ -425,19 +496,24 @@ LF_KERNEL(d2_gdp_conv, Dory2GdpArgs) {
     const float* src;
     int stride;
     int off;
+    float ps;
     if (c < mv) {
         src = a.proj[0];
         stride = a.pstride[0];
         off = c;
+        ps = a.pscale[0];
     } else if (c < mv + mk) {
         src = a.proj[1];
         stride = a.pstride[1];
         off = c - mv;
+        ps = a.pscale[1];
     } else {
         src = a.proj[2];
         stride = a.pstride[2];
         off = c - mv - mk;
+        ps = a.pscale[2];
     }
+    if (ps == 0.f) ps = 1.f;
     src += off;
 
     const float* w = a.conv_w + (int64_t)c * ker;
@@ -447,7 +523,7 @@ LF_KERNEL(d2_gdp_conv, Dory2GdpArgs) {
         const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
         float h0 = tail[0], h1 = tail[cd], h2 = tail[2 * cd];
         for (int t = 0; t < a.rows; ++t) {
-            const float xv = src[(int64_t)t * stride];
+            const float xv = src[(int64_t)t * stride] * ps;
             const float acc = fmaf(w3, xv, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
             out[(int64_t)t * cd] = d2_silu(acc);
             h0 = h1;
@@ -464,14 +540,14 @@ LF_KERNEL(d2_gdp_conv, Dory2GdpArgs) {
         float acc = 0.f;
         for (int i = 0; i < ker; ++i) {
             const int p = t + i;
-            const float xv = (p < hist) ? tail[p * cd] : src[(int64_t)(p - hist) * stride];
+            const float xv = (p < hist) ? tail[p * cd] : (src[(int64_t)(p - hist) * stride] * ps);
             acc += w[i] * xv;
         }
         out[(int64_t)t * cd] = d2_silu(acc);
     }
     for (int j = 0; j < hist; ++j) {
         const int p = a.rows + j;
-        tail[j * cd] = (p < hist) ? tail[p * cd] : src[(int64_t)(p - hist) * stride];
+        tail[j * cd] = (p < hist) ? tail[p * cd] : (src[(int64_t)(p - hist) * stride] * ps);
     }
 }
 
@@ -505,11 +581,13 @@ LF_KERNEL(d2_gdp_prep, Dory2GdpArgs) {
     const float* bp = a.proj[5] + (int64_t)t * a.pstride[5];
     float* dec = a.decay + (int64_t)t * hv;
     float* bet = a.beta + (int64_t)t * m * hv;
+    const float asc = (a.pscale[4] != 0.f) ? a.pscale[4] : 1.f;
+    const float bsc = (a.pscale[5] != 0.f) ? a.pscale[5] : 1.f;
     for (int h = tid; h < hv; h += nthreads) {
-        dec[h] = expf(a.ssm_a[h] * d2_softplus(ap[h] + a.dt_bias[h]));
+        dec[h] = expf(a.ssm_a[h] * d2_softplus(ap[h] * asc + a.dt_bias[h]));
     }
     const int nb = m * hv;
-    for (int j = tid; j < nb; j += nthreads) bet[j] = d2_sigmoid(bp[j]);
+    for (int j = tid; j < nb; j += nthreads) bet[j] = d2_sigmoid(bp[j] * bsc);
 }
 
 // DeltaProduct recurrence: one CTA per value head, chunk tokens in order.
@@ -656,10 +734,15 @@ extern "C" __global__ __launch_bounds__(128, 4) void d2_gdp_recur_fast(const __g
                         s[q].x *= dec; s[q].y *= dec; s[q].z *= dec; s[q].w *= dec;
                     }
                 }
-                float u = fmaf(s[0].x, k0.x, fmaf(s[0].y, k0.y, fmaf(s[0].z, k0.z, s[0].w * k0.w)));
-                u = fmaf(s[1].x, k1.x, fmaf(s[1].y, k1.y, fmaf(s[1].z, k1.z, fmaf(s[1].w, k1.w, u))));
-                u = fmaf(s[2].x, k2.x, fmaf(s[2].y, k2.y, fmaf(s[2].z, k2.z, fmaf(s[2].w, k2.w, u))));
-                u = fmaf(s[3].x, k3.x, fmaf(s[3].y, k3.y, fmaf(s[3].z, k3.z, fmaf(s[3].w, k3.w, u))));
+                float u0 = fmaf(s[0].x, k0.x, s[0].y * k0.y);
+                float u1 = fmaf(s[0].z, k0.z, s[0].w * k0.w);
+                float u2 = fmaf(s[1].x, k1.x, s[1].y * k1.y);
+                float u3 = fmaf(s[1].z, k1.z, s[1].w * k1.w);
+                u0 = fmaf(s[2].x, k2.x, fmaf(s[2].y, k2.y, u0));
+                u1 = fmaf(s[2].z, k2.z, fmaf(s[2].w, k2.w, u1));
+                u2 = fmaf(s[3].x, k3.x, fmaf(s[3].y, k3.y, u2));
+                u3 = fmaf(s[3].z, k3.z, fmaf(s[3].w, k3.w, u3));
+                float u = (u0 + u1) + (u2 + u3);
                 u += __shfl_xor_sync(0xffffffffu, u, 1);
                 u += __shfl_xor_sync(0xffffffffu, u, 2);
                 const float delta = (sv[bt][j][vi] - u) * sb[bt][j];
@@ -677,10 +760,15 @@ extern "C" __global__ __launch_bounds__(128, 4) void d2_gdp_recur_fast(const __g
             const float4 q1 = qp4[sub4 * 4 + 1];
             const float4 q2 = qp4[sub4 * 4 + 2];
             const float4 q3 = qp4[sub4 * 4 + 3];
-            float acc = fmaf(s[0].x, q0.x, fmaf(s[0].y, q0.y, fmaf(s[0].z, q0.z, s[0].w * q0.w)));
-            acc = fmaf(s[1].x, q1.x, fmaf(s[1].y, q1.y, fmaf(s[1].z, q1.z, fmaf(s[1].w, q1.w, acc))));
-            acc = fmaf(s[2].x, q2.x, fmaf(s[2].y, q2.y, fmaf(s[2].z, q2.z, fmaf(s[2].w, q2.w, acc))));
-            acc = fmaf(s[3].x, q3.x, fmaf(s[3].y, q3.y, fmaf(s[3].z, q3.z, fmaf(s[3].w, q3.w, acc))));
+            float qd0 = fmaf(s[0].x, q0.x, s[0].y * q0.y);
+            float qd1 = fmaf(s[0].z, q0.z, s[0].w * q0.w);
+            float qd2 = fmaf(s[1].x, q1.x, s[1].y * q1.y);
+            float qd3 = fmaf(s[1].z, q1.z, s[1].w * q1.w);
+            qd0 = fmaf(s[2].x, q2.x, fmaf(s[2].y, q2.y, qd0));
+            qd1 = fmaf(s[2].z, q2.z, fmaf(s[2].w, q2.w, qd1));
+            qd2 = fmaf(s[3].x, q3.x, fmaf(s[3].y, q3.y, qd2));
+            qd3 = fmaf(s[3].z, q3.z, fmaf(s[3].w, q3.w, qd3));
+            float acc = (qd0 + qd1) + (qd2 + qd3);
             acc += __shfl_xor_sync(0xffffffffu, acc, 1);
             acc += __shfl_xor_sync(0xffffffffu, acc, 2);
             if (sub4 == 0) so[bt][vi] = acc * 0.125f;
@@ -714,9 +802,11 @@ LF_KERNEL(d2_kv_write, Dory2AttnArgs) {
     const int64_t tok_elems = (int64_t)2 * a.n_kv * a.head_dim;
     const int64_t base = ((int64_t)a.slot * a.kv_len + pos) * tok_elems;
     const int in = kh * a.head_dim + d;
-    a.kv_cache[base + in] = __half_as_ushort(__float2half_rn(a.k[(int64_t)t * a.k_stride + in]));
+    const float ksc = (a.k_scale != 0.f) ? a.k_scale : 1.f;
+    const float vsc = (a.v_scale != 0.f) ? a.v_scale : 1.f;
+    a.kv_cache[base + in] = __half_as_ushort(__float2half_rn(a.k[(int64_t)t * a.k_stride + in] * ksc));
     a.kv_cache[base + a.n_kv * a.head_dim + in] =
-        __half_as_ushort(__float2half_rn(a.v[(int64_t)t * a.v_stride + in]));
+        __half_as_ushort(__float2half_rn(a.v[(int64_t)t * a.v_stride + in] * vsc));
 }
 
 // Attention online softmax over keys `[start, end)` of one (kv head, split) for
@@ -1133,6 +1223,54 @@ extern "C" __global__ __launch_bounds__(128, 4) void d2_ffn_down_sparse(const __
     float* dst = (sk == 1u) ? a.out : (a.part + (int64_t)sid * a.dim);
     *(float4*)(dst + (c8 << 3u))      = make_float4(a0, a1, a2, a3);
     *(float4*)(dst + (c8 << 3u) + 4u) = make_float4(a4, a5, a6, a7);
+}
+
+/// Vectorized `uint4` (`16` `int8` outputs/thread + `f16` block-32 scale)
+/// `ReLU²`-sparse `ffn_down` GEMV for quantized checkpoints (`1.88x` less VRAM
+/// and DRAM traffic than BF16 `down_t`). `grid = [ceil(dim/16 / 64), sk]`, `block = [64]`.
+extern "C" __global__ __launch_bounds__(64, 8) void d2_ffn_down_sparse_q8(const __grid_constant__ Dory2SparseArgs a) {
+    const uint c16 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint dim16 = (uint)a.dim >> 4u;
+    if (c16 >= dim16) return;
+    const uint sk = (a.sk > 0) ? (uint)a.sk : 1u;
+    const uint sid = blockIdx.y;
+    const uint cnt = a.cnt[0];
+    const uint k0 = (uint)((uint64_t)cnt * sid / sk);
+    const uint k1 = (uint)((uint64_t)cnt * (sid + 1u) / sk);
+    const int64_t d16 = dim16;
+    const int64_t d32 = dim16 >> 1;
+    const uint b32 = c16 >> 1u;
+    const uint4* w16 = (const uint4*)a.w;
+    const uint16_t* wsc = a.w_scales;
+    const uint32_t* idx = a.out_idx;
+    const float* val = a.out_val;
+    float acc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.f;
+    for (uint k = k0; k < k1; ++k) {
+        const uint row = idx[k];
+        const uint4 w = __ldcs(w16 + (int64_t)row * d16 + c16);
+        const float d = __half2float(__ushort_as_half(wsc[(int64_t)row * d32 + b32]));
+        const float sv = val[k] * d;
+        const char4 c0 = *reinterpret_cast<const char4*>(&w.x);
+        const char4 c1 = *reinterpret_cast<const char4*>(&w.y);
+        const char4 c2 = *reinterpret_cast<const char4*>(&w.z);
+        const char4 c3 = *reinterpret_cast<const char4*>(&w.w);
+        acc[0]  = fmaf((float)c0.x, sv, acc[0]);  acc[1]  = fmaf((float)c0.y, sv, acc[1]);
+        acc[2]  = fmaf((float)c0.z, sv, acc[2]);  acc[3]  = fmaf((float)c0.w, sv, acc[3]);
+        acc[4]  = fmaf((float)c1.x, sv, acc[4]);  acc[5]  = fmaf((float)c1.y, sv, acc[5]);
+        acc[6]  = fmaf((float)c1.z, sv, acc[6]);  acc[7]  = fmaf((float)c1.w, sv, acc[7]);
+        acc[8]  = fmaf((float)c2.x, sv, acc[8]);  acc[9]  = fmaf((float)c2.y, sv, acc[9]);
+        acc[10] = fmaf((float)c2.z, sv, acc[10]); acc[11] = fmaf((float)c2.w, sv, acc[11]);
+        acc[12] = fmaf((float)c3.x, sv, acc[12]); acc[13] = fmaf((float)c3.y, sv, acc[13]);
+        acc[14] = fmaf((float)c3.z, sv, acc[14]); acc[15] = fmaf((float)c3.w, sv, acc[15]);
+    }
+    float* dst = (sk == 1u) ? a.out : (a.part + (int64_t)sid * a.dim);
+    float4* dst4 = (float4*)(dst + (c16 << 4u));
+    dst4[0] = make_float4(acc[0],  acc[1],  acc[2],  acc[3]);
+    dst4[1] = make_float4(acc[4],  acc[5],  acc[6],  acc[7]);
+    dst4[2] = make_float4(acc[8],  acc[9],  acc[10], acc[11]);
+    dst4[3] = make_float4(acc[12], acc[13], acc[14], acc[15]);
 }
 
 /// Sum the `sk` split-K partials of `d2_ffn_down_sparse` into `out [dim]` via `float4`.

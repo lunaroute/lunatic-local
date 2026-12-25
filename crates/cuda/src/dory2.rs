@@ -44,6 +44,7 @@ const DORY2_OP_SEAM_UPDATE: i32 = 4;
 const DORY2_OP_SEAM_EXIT: i32 = 5;
 const DORY2_OP_EMIT: i32 = 6;
 const DORY2_OP_GATE_NORM: i32 = 7;
+const DORY2_OP_RESID_NORM: i32 = 8;
 
 /// Threads per CTA of the elementwise and DeltaProduct kernels.
 const D2_BLOCK: u32 = 256;
@@ -119,6 +120,9 @@ fn gguf_2d_bf16(g: &Gguf, name: &str) -> Result<Vec<u8>> {
 /// kernel reads a part with its own row stride and column offset.
 struct ProjGroup {
     parts: Vec<(usize, usize)>,
+    /// Deferred per-part output scale (`1.0` unless the part was merged into an
+    /// unscaled NVFP4 matrix so its `weight_scale_2` is applied by the consumer).
+    part_scales: Vec<f32>,
     linears: Vec<QscLinear>,
     outs: Vec<DeviceBuffer>,
 }
@@ -144,13 +148,18 @@ struct GdpW {
     norm: DeviceBuffer,
 }
 
+enum SparseDown {
+    Bf16(DeviceBuffer),
+    Q8 { codes: DeviceBuffer, scales: DeviceBuffer },
+}
+
 enum MixerW {
     Mlp {
         up: QscLinear,
         down: QscLinear,
-        /// Transposed BF16 `ffn_down` (`[n_ff, d]`) for the `M = 1` `ReLU²`-sparse
-        /// decode path; `None` when disabled (`LUNATIC_DORY_SPARSE=0`).
-        down_t: Option<DeviceBuffer>,
+        /// Transposed `ffn_down` (`[n_ff, d]`, BF16 for BF16 weights, Q8_0 for
+        /// quantized weights) for the `M = 1` `ReLU²`-sparse decode path.
+        down_t: Option<SparseDown>,
     },
     Attn { qkv: ProjGroup, o: QscLinear },
     Gdp(Box<GdpW>),
@@ -273,6 +282,121 @@ impl Dory2Weights {
         crate::weights::upload_bytes(ctx, &bytes)
     }
 
+    /// Transposed `Q8_0` copy (`codes: i8 [cols, rows]`, `scales: f16 [cols, rows/32]`)
+    /// of one quantized `ffn_down` matrix (`1.88x` smaller VRAM & bandwidth than BF16).
+    fn transposed_q8(
+        ctx: &Context,
+        sc: &Sidecar,
+        g: &Gguf,
+        name: &str,
+        cols: usize,
+        rows: usize,
+    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+        let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+        ensure!(
+            e.dims[0] as usize == cols && e.rows as usize == rows && rows % 32 == 0,
+            "{name}: dims {:?} != [{cols}, {rows}] (rows must be 32-aligned)",
+            e.dims
+        );
+        let scale = crate::qwen35::read_nvfp4_scalar_scale(g, name)?.unwrap_or(1.0);
+        let canon = e.canonical;
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        ensure!(cols % be == 0, "{name}: width {cols} is not a multiple of the block size {be}");
+        let nb = cols / be;
+        let nblk = rows * nb;
+        let cpb = sc.codes(e);
+        let ppb = sc.params(e);
+        let clen = cpb.len() / nblk;
+        let plen = if ppb.is_empty() { 0 } else { ppb.len() / nblk };
+        // Dequantize + transpose into f32 `[cols, rows]`, then quantize each row per 32.
+        let mut trans = vec![0f32; cols * rows];
+        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
+        let rows_per = rows.div_ceil(n_threads).max(1);
+        #[derive(Clone, Copy)]
+        struct F32Ptr(*mut f32);
+        unsafe impl Send for F32Ptr {}
+        impl F32Ptr {
+            fn set(self, i: usize, v: f32) {
+                unsafe { *self.0.add(i) = v };
+            }
+        }
+        let dst = F32Ptr(trans.as_mut_ptr());
+        std::thread::scope(|scope| {
+            for r0 in (0..rows).step_by(rows_per) {
+                let r1 = (r0 + rows_per).min(rows);
+                scope.spawn(move || {
+                    let mut blk = vec![0u8; bb];
+                    let mut vals = vec![0f32; be];
+                    for r in r0..r1 {
+                        for b in 0..nb {
+                            let i = r * nb + b;
+                            blk.iter_mut().for_each(|x| *x = 0);
+                            let cb = &cpb[i * clen..(i + 1) * clen];
+                            let pb = if plen > 0 { &ppb[i * plen..(i + 1) * plen] } else { &ppb[..0] };
+                            let (mut co, mut po) = (0usize, 0usize);
+                            for &(stream, off, len) in quant::segments(canon) {
+                                let (off, len) = (off as usize, len as usize);
+                                if stream == 0 {
+                                    blk[off..off + len].copy_from_slice(&cb[co..co + len]);
+                                    co += len;
+                                } else {
+                                    blk[off..off + len].copy_from_slice(&pb[po..po + len]);
+                                    po += len;
+                                }
+                            }
+                            quant::dequant_row(canon, &blk, &mut vals);
+                            for j in 0..be {
+                                dst.set((b * be + j) * rows + r, vals[j] * scale);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let nb32 = rows / 32;
+        let mut qcodes = vec![0u8; cols * rows];
+        let mut qscales = vec![0u16; cols * nb32];
+        let cols_per = cols.div_ceil(n_threads).max(1);
+        std::thread::scope(|scope| {
+            let mut c_rest = qcodes.as_mut_slice();
+            let mut s_rest = qscales.as_mut_slice();
+            let mut k0 = 0usize;
+            while k0 < cols {
+                let cnt = cols_per.min(cols - k0);
+                let (cc, ct) = c_rest.split_at_mut(cnt * rows);
+                let (sc_sl, st) = s_rest.split_at_mut(cnt * nb32);
+                c_rest = ct;
+                s_rest = st;
+                let src = &trans[k0 * rows..(k0 + cnt) * rows];
+                scope.spawn(move || {
+                    for lr in 0..cnt {
+                        let sr = &src[lr * rows..(lr + 1) * rows];
+                        let cr = &mut cc[lr * rows..(lr + 1) * rows];
+                        let pr = &mut sc_sl[lr * nb32..(lr + 1) * nb32];
+                        for b in 0..nb32 {
+                            let sb = &sr[b * 32..(b + 1) * 32];
+                            let mut amax = 0.0f32;
+                            for &v in sb { amax = amax.max(v.abs()); }
+                            let dh = half::f16::from_f32(amax * (1.0 / 127.0));
+                            pr[b] = dh.to_bits();
+                            let d = dh.to_f32();
+                            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                            let cb = &mut cr[b * 32..(b + 1) * 32];
+                            for j in 0..32 {
+                                cb[j] = (sb[j] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                            }
+                        }
+                    }
+                });
+                k0 += cnt;
+            }
+        });
+        let codes_dev = crate::weights::upload_bytes(ctx, &qcodes)?;
+        let scales_dev = crate::weights::upload_bytes(ctx, bytemuck::cast_slice(&qscales))?;
+        Ok((codes_dev, scales_dev))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn upload_group(
         ctx: &Context,
@@ -301,25 +425,41 @@ impl Dory2Weights {
             scale.push(crate::qwen35::read_nvfp4_scalar_scale(g, name)?);
         }
         let mut parts: Vec<(usize, usize)> = Vec::with_capacity(names.len());
+        let mut part_scales: Vec<f32> = Vec::with_capacity(names.len());
         let mut linears: Vec<QscLinear> = Vec::new();
         let mut i = 0usize;
         while i < names.len() {
-            // Maximal contiguous run sharing canonical format and global scale.
+            // Maximal contiguous run sharing canonical format. For NVFP4, parts
+            // with different positive `weight_scale_2` still merge into one
+            // unscaled matrix and defer their linear scale to `part_scales`
+            // (exact: `(s * W) x == s * (W x)`). Only merge when the merged row
+            // count preserves 16-row alignment for `sm_120a`/`sm_121a` repack.
             let mut j = i + 1;
+            let mut sum_rows = rows[i];
+            let scale_ok = |s: Option<f32>| s.map_or(true, |v| v.is_finite() && v > 0.0);
             while j < names.len()
                 && canon[j] == canon[i]
-                && crate::qwen35::scales_match(scale[i], scale[j])
+                && (crate::qwen35::scales_match(scale[i], scale[j])
+                    || (canon[i] == Canonical::Nvfp4 && scale_ok(scale[i]) && scale_ok(scale[j])))
             {
+                // Avoid merging an aligned NVFP4 tensor with a non-16-aligned one (toy dims).
+                if canon[i] == Canonical::Nvfp4 && (sum_rows & 15) == 0 && (rows[j] & 15) != 0 {
+                    break;
+                }
+                sum_rows += rows[j];
                 j += 1;
             }
             if j - i > 1 {
+                let same_sc = (i + 1..j).all(|p| crate::qwen35::scales_match(scale[i], scale[p]));
+                let merged_sc = if same_sc { scale[i] } else { None };
                 let refs: Vec<(&str, usize, usize)> =
                     (i..j).map(|p| (names[p].as_str(), 0, rows[p])).collect();
-                if let Some(merged) = QscLinear::upload_merged_rows(ctx, sc, &refs, cols, scale[i], true)? {
+                if let Some(merged) = QscLinear::upload_merged_rows(ctx, sc, &refs, cols, merged_sc, true)? {
                     let lin = linears.len();
                     let mut off = 0usize;
                     for p in i..j {
                         parts.push((lin, off));
+                        part_scales.push(if same_sc { 1.0 } else { scale[p].unwrap_or(1.0) });
                         off += rows[p];
                     }
                     linears.push(merged);
@@ -331,6 +471,7 @@ impl Dory2Weights {
                 let lin = linears.len();
                 linears.push(QscLinear::upload_full(ctx, sc, &names[p], scale[p], true)?);
                 parts.push((lin, 0));
+                part_scales.push(1.0);
             }
             i = j;
         }
@@ -344,7 +485,7 @@ impl Dory2Weights {
         for lin in &linears {
             outs.push(DeviceBuffer::alloc(ctx, (cap * lin.rows * 4).max(16))?);
         }
-        Ok(ProjGroup { parts, linears, outs })
+        Ok(ProjGroup { parts, part_scales, linears, outs })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -394,15 +535,25 @@ impl Dory2Weights {
                 None
             };
             let mixer = match kind {
-                Dory2LayerKind::Mlp => MixerW::Mlp {
-                    up: Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ffn_up.weight"), enable_rep)?,
-                    down: Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ffn_down.weight"), enable_rep)?,
-                    down_t: if sparse {
-                        Some(Self::transposed_bf16(ctx, sc, g, &pfx("ffn_down.weight"), cfg.n_ff, d)?)
+                Dory2LayerKind::Mlp => {
+                    let up = Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ffn_up.weight"), enable_rep)?;
+                    let down = Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ffn_down.weight"), enable_rep)?;
+                    let down_t = if sparse {
+                        if down.canonical == Canonical::Bf16 {
+                            Some(SparseDown::Bf16(Self::transposed_bf16(
+                                ctx, sc, g, &pfx("ffn_down.weight"), cfg.n_ff, d,
+                            )?))
+                        } else {
+                            let (codes, scales) = Self::transposed_q8(
+                                ctx, sc, g, &pfx("ffn_down.weight"), cfg.n_ff, d,
+                            )?;
+                            Some(SparseDown::Q8 { codes, scales })
+                        }
                     } else {
                         None
-                    },
-                },
+                    };
+                    MixerW::Mlp { up, down, down_t }
+                }
                 Dory2LayerKind::Attn => {
                     let qkv = Self::upload_group(
                         ctx,
@@ -718,8 +869,8 @@ pub struct Dory2Cuda {
     cond_offs: Vec<CondOffK>,
     /// `LUNATIC_DORY_F32X=0` disables the exact `bf16 × f32` `M = 1` GEMV for BF16 weights.
     f32x_off: bool,
-    /// `-1e30` per head: no attention sink for the Tensor-Core prefill kernel.
-    d_sinks: DeviceBuffer,
+    /// `100.0f` per element (`[n_head * 128]`): identity sigmoid gate (`1/(1+e^-100) == 1.0`) for `gl_attn_prefill_tc`.
+    d_gate_open: DeviceBuffer,
     /// `LUNATIC_DORY_OLD_ATTN=1` forces the scalar per-warp prefill/decode attention kernels.
     old_attn: bool,
     /// Decode attention Split-K, auto-sized to saturate `kernels.sm_count`.
@@ -840,7 +991,7 @@ impl Dory2Cuda {
             t0.elapsed().as_secs_f64() * 1e3,
         );
 
-        let d_sinks = upload_f32s(&ctx, &vec![-1.0e30f32; cfg.n_head])?;
+        let d_gate_open = upload_f32s(&ctx, &vec![100.0f32; cfg.n_head * cfg.head_dim])?;
         let attn_split_k = (((kernels.sm_count as usize * 4) / cfg.n_head_kv.max(1)).clamp(8, D2_ATTN_SPLIT_K_MAX as usize)) as i32;
         let sparse_ctas_x = (cfg.n_embd / 8).div_ceil(128).max(1);
         let sparse_sk = ((kernels.sm_count as usize * 2) / sparse_ctas_x).clamp(4, D2_SPARSE_SK_MAX as usize) as u32;
@@ -873,7 +1024,7 @@ impl Dory2Cuda {
             d_cond,
             cond_offs,
             f32x_off: std::env::var("LUNATIC_DORY_F32X").ok().as_deref() == Some("0"),
-            d_sinks,
+            d_gate_open,
             old_attn: std::env::var("LUNATIC_DORY_OLD_ATTN").ok().as_deref() == Some("1"),
             attn_split_k,
             sparse_sk,
@@ -1298,11 +1449,9 @@ impl Dory2Cuda {
 
         // 2. Input block, then `h_in = x` and `s = x`.
         let schedule = self.schedule.clone();
-        let mut visits = schedule.iter();
-        for _ in 0..c.n_input {
-            let v = *visits.next().expect("schedule covers the input block");
-            self.run_layer(v, None, n, &self.sc.x)?;
-        }
+        let mut cursor = 0usize;
+        self.run_block(&schedule[cursor..cursor + c.n_input], None, n, &self.sc.x)?;
+        cursor += c.n_input;
         self.copy_f32(self.sc.x.ptr(), self.sc.h_in.ptr(), n * d)?;
         self.copy_f32(self.sc.x.ptr(), self.sc.s.ptr(), n * d)?;
 
@@ -1336,10 +1485,9 @@ impl Dory2Cuda {
                 e.out = self.sc.x.ptr();
                 self.launch_elem(&mut e, [n as u32, 1, 1])?;
             }
-            for lc in &lo.layers {
-                let v = *visits.next().expect("schedule covers the recurrent block");
-                self.run_layer(v, Some(lc), n, &self.sc.x)?;
-            }
+            let nr = lo.layers.len();
+            self.run_block(&schedule[cursor..cursor + nr], Some(&lo.layers), n, &self.sc.x)?;
+            cursor += nr;
             // Loop seam: `beta = sigmoid(state_update(xl) + b) * softplus(alpha)`,
             // `s_new = s + beta * (x - s)`, `s += (exit_gate + [k == 0]) * (s_new - s)`.
             self.launch_proj(&self.weights.state_update, &self.sc.xl, 0, self.sc.su.ptr(), n)?;
@@ -1366,11 +1514,10 @@ impl Dory2Cuda {
 
         // 4. Output block on `x = s`.
         self.copy_f32(self.sc.s.ptr(), self.sc.x.ptr(), n * d)?;
-        for lc in &ck.output {
-            let v = *visits.next().expect("schedule covers the output block");
-            self.run_layer(v, Some(lc), n, &self.sc.x)?;
-        }
-        debug_assert!(visits.next().is_none());
+        let no = ck.output.len();
+        self.run_block(&schedule[cursor..cursor + no], Some(&ck.output), n, &self.sc.x)?;
+        cursor += no;
+        debug_assert_eq!(cursor, schedule.len());
 
         if head != 0 {
             // 5. Final norm of the last row, then the output projection (M=1).
@@ -1527,19 +1674,8 @@ impl Dory2Cuda {
         Ok(())
     }
 
-    /// One layer visit on the f32 residual stream `residual` `[rows, d]`.
-    fn run_layer(
-        &self,
-        visit: Dory2Visit,
-        cond: Option<&model::dory2::LayerOff>,
-        rows: usize,
-        residual: &DeviceBuffer,
-    ) -> Result<()> {
-        let c = &self.cfg;
-        let d = c.n_embd;
-        let lw = &self.weights.layers[visit.layer];
-
-        let (mix_f32, mix_bf16, mix_q8) = match &lw.mixer {
+    fn layer_mix_needs(&self, lw: &LayerW, rows: usize) -> (bool, bool, bool) {
+        match &lw.mixer {
             MixerW::Mlp { up, .. } => (
                 self.lin_uses_f32x(up, rows),
                 self.lin_needs_bf16(up, rows),
@@ -1555,28 +1691,72 @@ impl Dory2Cuda {
                 self.group_needs_bf16(&w.proj, rows),
                 self.group_needs_q8(&w.proj, rows),
             ),
-        };
+        }
+    }
 
-        // `y = RMSNorm(x; attn_norm)`, with the layer conditioning when present.
-        let mut e = self.elem_args(DORY2_OP_NORM, rows, d);
-        e.x = residual.ptr();
-        e.w = lw.norm.ptr();
-        if let Some(off) = cond {
-            e.flags = 1;
-            e.w2 = self.cond_ptr(off.gamma);
-            e.w3 = self.cond_ptr(off.beta);
+    fn layer_norm_emit_ptrs(&self, lw: &LayerW, cond: Option<&model::dory2::LayerOff>, rows: usize) -> (u64, u64, u64, u64) {
+        if cond.is_some() {
             let (down, _) = lw.adapter.as_ref().expect("conditioned layer without a loop adapter");
-            (e.out, e.out_bf16, e.out_q8, e.out_ds) = self.emit_ptrs(
+            self.emit_ptrs(
                 &self.sc.y,
                 true,
                 self.lin_needs_bf16(down, rows),
                 self.lin_needs_q8(down, rows),
-            );
+            )
         } else {
-            (e.out, e.out_bf16, e.out_q8, e.out_ds) =
-                self.emit_ptrs(&self.sc.y, mix_f32, mix_bf16, mix_q8);
+            let (f, b, q) = self.layer_mix_needs(lw, rows);
+            self.emit_ptrs(&self.sc.y, f, b, q)
         }
+    }
+
+    /// Run a contiguous slice of layers, fusing each layer's residual add with
+    /// the following layer's `RMSNorm` (`DORY2_OP_RESID_NORM`).
+    fn run_block(
+        &self,
+        visits: &[Dory2Visit],
+        conds: Option<&[model::dory2::LayerOff]>,
+        rows: usize,
+        residual: &DeviceBuffer,
+    ) -> Result<()> {
+        if visits.is_empty() {
+            return Ok(());
+        }
+        let d = self.cfg.n_embd;
+        // Entry norm for the first layer in the block.
+        let lw0 = &self.weights.layers[visits[0].layer];
+        let c0 = conds.map(|cs| &cs[0]);
+        let mut e = self.elem_args(DORY2_OP_NORM, rows, d);
+        e.x = residual.ptr();
+        e.w = lw0.norm.ptr();
+        if let Some(off) = c0 {
+            e.flags = 1;
+            e.w2 = self.cond_ptr(off.gamma);
+            e.w3 = self.cond_ptr(off.beta);
+        }
+        (e.out, e.out_bf16, e.out_q8, e.out_ds) = self.layer_norm_emit_ptrs(lw0, c0, rows);
         self.launch_elem(&mut e, [rows as u32, 1, 1])?;
+
+        for (i, &visit) in visits.iter().enumerate() {
+            let cond = conds.map(|cs| &cs[i]);
+            let next = visits.get(i + 1).map(|nv| (&self.weights.layers[nv.layer], conds.map(|cs| &cs[i + 1])));
+            self.run_layer_body(visit, cond, next, rows, residual)?;
+        }
+        Ok(())
+    }
+
+    /// Adapter + mixer + residual add (fused with next layer's `RMSNorm` when `next` is `Some`).
+    fn run_layer_body(
+        &self,
+        visit: Dory2Visit,
+        cond: Option<&model::dory2::LayerOff>,
+        next: Option<(&LayerW, Option<&model::dory2::LayerOff>)>,
+        rows: usize,
+        residual: &DeviceBuffer,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let d = c.n_embd;
+        let lw = &self.weights.layers[visit.layer];
+        let (mix_f32, mix_bf16, mix_q8) = self.layer_mix_needs(lw, rows);
 
         if let Some(off) = cond {
             let (down, up) = lw.adapter.as_ref().expect("conditioned layer without a loop adapter");
@@ -1606,13 +1786,18 @@ impl Dory2Cuda {
                 if rows == 1 {
                     if let Some(wt) = down_t {
                         // Fused `ReLU²` + `float4` compact + `uint4` split-K sparse GEMV.
+                        let (w_ptr, ws_ptr, is_q8) = match wt {
+                            SparseDown::Bf16(b) => (b.ptr(), 0u64, false),
+                            SparseDown::Q8 { codes, scales } => (codes.ptr(), scales.ptr(), true),
+                        };
                         let mut sa = crate::params::Dory2SparseArgs {
                             x: self.sc.hbuf.f32.ptr(),
                             out: self.sc.mo.ptr(),
                             out_idx: self.sc.sp_idx.ptr(),
                             out_val: self.sc.sp_val.ptr(),
                             cnt: self.sc.sp_cnt.ptr(),
-                            w: wt.ptr(),
+                            w: w_ptr,
+                            w_scales: ws_ptr,
                             part: self.sc.sp_part.ptr(),
                             dim: c.n_embd as i32,
                             n_ff: c.n_ff as i32,
@@ -1620,7 +1805,6 @@ impl Dory2Cuda {
                             pad: 0,
                         };
                         let cmp_block: u32 = if c.n_ff >= 2048 { 512 } else { 256 };
-                        let dim8_ctas = ((c.n_embd / 8) as u32).div_ceil(128);
                         let dim4_ctas = ((c.n_embd / 4) as u32).div_ceil(256);
                         unsafe {
                             self.kernels.launch(
@@ -1628,11 +1812,21 @@ impl Dory2Cuda {
                                 &LaunchConfig::new([1, 1, 1], [cmp_block, 1, 1], &self.stream),
                                 &mut sa,
                             )?;
-                            self.kernels.launch(
-                                "d2_ffn_down_sparse",
-                                &LaunchConfig::new([dim8_ctas, self.sparse_sk, 1], [128, 1, 1], &self.stream),
-                                &mut sa,
-                            )?;
+                            if is_q8 {
+                                let dim16_ctas = ((c.n_embd / 16) as u32).div_ceil(64);
+                                self.kernels.launch(
+                                    "d2_ffn_down_sparse_q8",
+                                    &LaunchConfig::new([dim16_ctas, self.sparse_sk, 1], [64, 1, 1], &self.stream),
+                                    &mut sa,
+                                )?;
+                            } else {
+                                let dim8_ctas = ((c.n_embd / 8) as u32).div_ceil(128);
+                                self.kernels.launch(
+                                    "d2_ffn_down_sparse",
+                                    &LaunchConfig::new([dim8_ctas, self.sparse_sk, 1], [128, 1, 1], &self.stream),
+                                    &mut sa,
+                                )?;
+                            }
                             if self.sparse_sk > 1 {
                                 self.kernels.launch(
                                     "d2_sparse_reduce",
@@ -1678,16 +1872,34 @@ impl Dory2Cuda {
             }
         }
 
-        // `x += mixer_out`, gated by `1 + loop_gate` on conditioned layers.
-        let mut e = self.elem_args(DORY2_OP_RESID, rows, d);
-        e.x = residual.ptr();
-        e.y = self.sc.mo.ptr();
-        if let Some(off) = cond {
-            e.flags = 1;
-            e.w = self.cond_ptr(off.gate);
+        // `x += mixer_out` (gated by `1 + loop_gate`), fused with the next layer's `RMSNorm` when present.
+        if let Some((next_lw, next_cond)) = next {
+            let mut e = self.elem_args(DORY2_OP_RESID_NORM, rows, d);
+            e.x = residual.ptr();
+            e.y = self.sc.mo.ptr();
+            if let Some(off) = cond {
+                e.flags |= 1;
+                e.w = self.cond_ptr(off.gate);
+            }
+            e.z = next_lw.norm.ptr();
+            if let Some(noff) = next_cond {
+                e.flags |= 2;
+                e.w2 = self.cond_ptr(noff.gamma);
+                e.w3 = self.cond_ptr(noff.beta);
+            }
+            (e.out, e.out_bf16, e.out_q8, e.out_ds) = self.layer_norm_emit_ptrs(next_lw, next_cond, rows);
+            self.launch_elem(&mut e, [rows as u32, 1, 1])
+        } else {
+            let mut e = self.elem_args(DORY2_OP_RESID, rows, d);
+            e.x = residual.ptr();
+            e.y = self.sc.mo.ptr();
+            if let Some(off) = cond {
+                e.flags = 1;
+                e.w = self.cond_ptr(off.gate);
+            }
+            e.out = residual.ptr();
+            self.launch_elem(&mut e, [rows as u32, 1, 1])
         }
-        e.out = residual.ptr();
-        self.launch_elem(&mut e, [rows as u32, 1, 1])
     }
 
     fn run_attention(&self, qkv: &ProjGroup, o: &QscLinear, slot: usize, rows: usize) -> Result<()> {
@@ -1701,7 +1913,9 @@ impl Dory2Cuda {
             n_head: nh as i32,
             n_kv: nkv as i32,
             head_dim: hd as i32,
-            scale: 1.0 / (hd as f32).sqrt(),
+            scale: qkv.part_scales[0] / (hd as f32).sqrt(),
+            k_scale: qkv.part_scales[1],
+            v_scale: qkv.part_scales[2],
             ..Default::default()
         };
         aa.pos = self.sc.pos.ptr();
@@ -1766,12 +1980,14 @@ impl Dory2Cuda {
                 }
                 self.sc.q_contig.ptr()
             };
+            // 2-stage `cp.async.cg` direct-F16 `HMMA.16816.F32.F16` FlashAttention-2 (`gl_attn_prefill_tc`),
+            // identity gate (`gate_in = 100.0f`, `gate_row_stride = 0`), zero F16->BF16 conversion.
             let group = (nh / nkv).max(1);
             let toks_per_cta = (128 / group).max(1) as u32;
             let quant = self.lin_needs_q8(o, rows);
-            let mut fa = crate::params::FlintAttnArgs {
-                q: q_src,
-                sinks: self.d_sinks.ptr(),
+            let mut fa = crate::params::GlimmerAttnArgs {
+                q_out: q_src,
+                gate_in: self.d_gate_open.ptr(),
                 kv_cache: self.sc.kv.ptr(),
                 out_bf16: self.sc.attn_o.bf16.ptr(),
                 out_q8: if quant { self.sc.attn_o.q8.ptr() } else { 0 },
@@ -1784,14 +2000,13 @@ impl Dory2Cuda {
                 n_kv: nkv as i32,
                 n_swa: 0,
                 split_k_and_flags: 0,
-                eps: 0.0,
-                rope_base: 0.0,
+                gate_row_stride: 0,
                 kq_scale: aa.scale,
                 ..Default::default()
             };
             unsafe {
                 self.kernels.launch(
-                    "fl_attn_prefill_tc",
+                    "gl_attn_prefill_tc",
                     &LaunchConfig::new([(rows as u32).div_ceil(toks_per_cta), nkv as u32, 1], [256, 1, 1], &self.stream),
                     &mut fa,
                 )?;
@@ -1853,6 +2068,7 @@ impl Dory2Cuda {
         for i in 0..6 {
             ga.proj[i] = w.proj.part_ptr(i, 0);
             ga.pstride[i] = w.proj.part_stride(i) as i32;
+            ga.pscale[i] = w.proj.part_scales[i];
         }
         let cd = c.conv_dim();
         unsafe {
@@ -1886,6 +2102,7 @@ impl Dory2Cuda {
         e.y_stride = w.proj.part_stride(3) as i32;
         e.w = w.norm.ptr();
         e.group = gsz as i32;
+        e.prior = w.proj.part_scales[3];
         (e.out, e.out_bf16, e.out_q8, e.out_ds) = self.emit_ptrs(
             &self.sc.pre,
             self.lin_uses_f32x(&w.out, rows),
