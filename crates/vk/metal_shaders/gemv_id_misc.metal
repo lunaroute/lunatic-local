@@ -643,8 +643,11 @@ kernel void main0(
     }
 
     uint rw_lo = pc.apply_rw & 0xFFu;
-    uint act_ov = pc.apply_rw >> 8u;
-    uint as0 = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[0] >> 3u) : sl[0]);
+    uint act_ov = (pc.apply_rw >> 8u) & 0xFFFFu;
+    // Experts per token (`slot / top_k` = token row of the gate/up activations); 0 means 8.
+    uint top_k = pc.apply_rw >> 24u;
+    top_k = (top_k == 0u) ? 8u : top_k;
+    uint as0 = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[0] / top_k) : sl[0]);
     uint ao0 = as0 * pc.act_stride_u32;
     uint so0 = as0 * pc.sa_stride;
 
@@ -745,7 +748,7 @@ kernel void main0(
     if (single_tile) {
         uint t_words = pc.n_blocks * 8u;
         for (uint k = 0u; k < cnt; ++k) {
-            uint ask_k = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] >> 3u) : sl[k]);
+            uint ask_k = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] / top_k) : sl[k]);
             uint aok = ask_k * pc.act_stride_u32;
             uint sok = ask_k * pc.sa_stride;
             for (uint i = tid; i < t_words; i += WG) { sh_ai8[k * t_words + i] = act[aok + i]; }
@@ -765,7 +768,7 @@ kernel void main0(
             uint t_len = min(tile_blks, pc.n_blocks - b_tile);
             uint t_words = t_len * 8u;
             for (uint k = 0u; k < cnt; ++k) {
-                uint ask_k = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] >> 3u) : sl[k]);
+                uint ask_k = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] / top_k) : sl[k]);
                 uint aok = ask_k * pc.act_stride_u32 + b_tile * 8u;
                 uint sok = ask_k * pc.sa_stride + b_tile;
                 for (uint i = tid; i < t_words; i += WG) { sh_ai8[k * t_words + i] = act[aok + i]; }
@@ -878,7 +881,7 @@ kernel void main0(
         for (uint i = tid; i < k_sc; i += 256u) sh_sa[i] = asc[so0 + i];
     } else if (use_sh_multi) {
         for (uint k = 0u; k < cnt; ++k) {
-            uint ask = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] >> 3u) : sl[k]);
+            uint ask = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] / top_k) : sl[k]);
             uint aok = ask * pc.act_stride_u32;
             uint sok = ask * pc.sa_stride;
             for (uint i = tid; i < k_u32; i += 256u) {
@@ -899,7 +902,7 @@ kernel void main0(
         }
     } else if (use_sh_i8) {
         for (uint k = 0u; k < cnt; ++k) {
-            uint ask = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] >> 3u) : sl[k]);
+            uint ask = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] / top_k) : sl[k]);
             uint aok = ask * pc.act_stride_u32;
             uint sok = ask * pc.sa_stride;
             for (uint i = tid; i < k_u32; i += 256u) sh_ai8[k * k_u32 + i] = act[aok + i];
@@ -1081,7 +1084,7 @@ kernel void main0(
     uint ao[M], so[M];
     #pragma unroll
     for (uint k = 0u; k < M; ++k) {
-        uint ask = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] >> 3u) : sl[k]);
+        uint ask = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] / top_k) : sl[k]);
         ao[k] = ask * pc.act_stride_u32;
         so[k] = ask * pc.sa_stride;
     }

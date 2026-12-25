@@ -16,13 +16,14 @@ use crate::qwen4::{default_ple_path, PleTable, Qwen4Config};
 use crate::qwen4_dflash2_gpu::{discover_qwen4_dflash2, Df2DraftTree, Qwen4DFlash2Gpu};
 use crate::qwen4_prefill::{pf_ncap_for, safe_idx_ring_chunk, Qwen4Prefill, PF_CHUNK, PF_MAX_SEGS};
 use crate::sample::{accept_or_resample_f32, sample as sample_logits, Rng, SampleCfg};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use gguf::Gguf;
 use kernels::inkling::*;
 use kernels::qwen4::*;
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 /// Static or indirect step: (pipe_idx, push_bytes, gx, gy, barrier_before, indirect_buf_and_byte_off)
@@ -62,6 +63,152 @@ fn upload_f32(keep: &mut Vec<Buf>, gpu: &Gpu, data: &[f32]) -> Result<usize> {
     }
     keep.push(b);
     Ok(keep.len() - 1)
+}
+
+// ---------------------------------------------------------------------------------------------
+// KV snapshot file (`serve --kv-snapshot`): one conversation bank plus up to
+// `KV_SNAPSHOT_MAX_ANCHORS` recurrent anchors, dumped at shutdown and reloaded at startup.
+// shortcut: Qwen4 GPU banks only, no DFlash2 KV and no exact-prompt logits (such runs start cold); upgrade when a
+// second engine needs it.
+
+const KV_SNAPSHOT_MAGIC: u32 = 0x3152_4B51; // "QKR1"
+const KV_SNAPSHOT_VERSION: u32 = 1;
+const KV_SNAPSHOT_MAX_ANCHORS: usize = 3;
+
+/// `(model file name hash, size, mtime)`: rejects a snapshot written for a different model file.
+fn kv_snapshot_ident(path: &Path) -> [u64; 3] {
+    let md = std::fs::metadata(path).ok();
+    let name = path.file_name().map_or(&b""[..], |n| n.as_encoded_bytes());
+    let mtime = md
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    [prefix_cache::fnv1a64(name), md.as_ref().map_or(0, |m| m.len()), mtime]
+}
+
+fn put_u64(w: &mut Vec<u8>, v: u64) {
+    w.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Run `items` (GPU copies into `stage`), then append the first `bytes` of the staging buffer to `out`.
+fn snapshot_read_out<W: std::io::Write>(
+    gpu: &Gpu,
+    stage: &Buf,
+    buf: &mut [u8],
+    items: &[Item<'_>],
+    bytes: u64,
+    out: &mut W,
+) -> Result<()> {
+    gpu.run_items(items, 1)?;
+    gpu.read_buf_at(stage, 0, &mut buf[..bytes as usize])?;
+    out.write_all(&buf[..bytes as usize])?;
+    Ok(())
+}
+
+struct SnapCursor<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapCursor<'a> {
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+        let s = self.b.get(self.pos..self.pos.saturating_add(n)).context("truncated snapshot")?;
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.bytes(8)?.try_into()?))
+    }
+
+    fn tokens(&mut self, n: usize) -> Result<Vec<u32>> {
+        Ok(self.bytes(n * 4)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+}
+
+struct SnapshotAnchor {
+    kind: prefix_cache::AnchorKind,
+    tokens: Vec<u32>,
+    has_mtp: bool,
+    session: u64,
+    tick: u64,
+    tail_base: u64,
+    /// `[gdn state | gdn conv | ple conv | raw index tail | mtp hidden if has_mtp]`.
+    bufs: Vec<Vec<u8>>,
+}
+
+struct KvSnapshot {
+    len: usize,
+    mtp_kv_len: usize,
+    last_prompt_len: usize,
+    tick: u64,
+    tokens: Vec<u32>,
+    /// Per QSA layer (MTP last): `[len KV rows | len/4 index-pool blocks]`.
+    layers: Vec<Vec<u8>>,
+    anchors: Vec<SnapshotAnchor>,
+}
+
+fn parse_kv_snapshot(q4: &Qwen4Gpu, bytes: &[u8], ident: [u64; 3]) -> Result<KvSnapshot> {
+    use prefix_cache::AnchorKind;
+    let header = q4.kv_snapshot_header(ident);
+    let mut c = SnapCursor { b: bytes, pos: 0 };
+    ensure!(c.bytes(header.len())? == header.as_slice(), "written for a different model, context or KV geometry");
+    macro_rules! field {
+        () => {
+            c.u64()? as usize
+        };
+    }
+    let cap = field!();
+    let len = field!();
+    let mtp_kv_len = field!();
+    let last_prompt_len = field!();
+    let tick = c.u64()?;
+    ensure!(
+        len >= prefix_cache::MIN_ANCHOR_LEN
+            && len <= q4.ctx_rows()
+            && cap >= len
+            && cap % 4 == 0
+            && mtp_kv_len <= len
+            && last_prompt_len <= len,
+        "bank holds {len} tokens in {cap} rows (ctx {})",
+        q4.ctx_rows()
+    );
+    let tokens = c.tokens(len)?;
+    let idx_bytes = q4.cfg.idx_head_dim as usize * 2;
+    let layer_bytes = len * q4.kv_token_bytes as usize + (len / 4) * idx_bytes;
+    let layers = (0..q4.n_qsa_total).map(|_| Ok(c.bytes(layer_bytes)?.to_vec())).collect::<Result<_>>()?;
+    let n_anchors = field!();
+    ensure!(n_anchors <= KV_SNAPSHOT_MAX_ANCHORS, "{n_anchors} anchors");
+    let mut anchors = Vec::with_capacity(n_anchors);
+    for _ in 0..n_anchors {
+        let kind = match c.u64()? {
+            0 => AnchorKind::GenEnd,
+            1 => AnchorKind::Periodic,
+            2 => AnchorKind::Structural,
+            3 => AnchorKind::PromptEnd,
+            4 => AnchorKind::PinnedBase,
+            k => bail!("anchor kind {k}"),
+        };
+        let has_mtp = c.u64()? == 1;
+        let session = c.u64()?;
+        let tick = c.u64()?;
+        let tail_base = c.u64()?;
+        let tok_len = field!();
+        let tokens = c.tokens(tok_len)?;
+        let sizes = [
+            q4.gdn_state_bytes,
+            q4.gdn_conv_bytes,
+            q4.ple_conv_bytes,
+            q4.n_qsa_total * 4 * idx_bytes,
+            if has_mtp { q4.cfg.hc_dim() as usize * 4 } else { 0 },
+        ];
+        let bufs = sizes.iter().map(|&n| Ok(c.bytes(n)?.to_vec())).collect::<Result<_>>()?;
+        ensure!(tok_len >= prefix_cache::MIN_ANCHOR_LEN && tok_len <= len, "anchor holds {tok_len} of {len} tokens");
+        anchors.push(SnapshotAnchor { kind, tokens, has_mtp, session, tick, tail_base, bufs });
+    }
+    ensure!(c.pos == bytes.len(), "{} trailing bytes", bytes.len() - c.pos);
+    Ok(KvSnapshot { len, mtp_kv_len, last_prompt_len, tick, tokens, layers, anchors })
 }
 
 fn dequant_gguf_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
@@ -326,7 +473,20 @@ impl DenseW {
         if !allow_concat {
             return Ok(None);
         }
+        Self::upload_concat_rows(gpu, sc, keep, i_dummy, ea, eb).map(Some)
+    }
 
+    /// Concatenate the rows of two same-format, equal-width sidecar tensors into one GPU matrix.
+    fn upload_concat_rows(
+        gpu: &Gpu,
+        sc: &Sidecar,
+        keep: &mut Vec<Buf>,
+        i_dummy: usize,
+        ea: &sidecar::Entry,
+        eb: &sidecar::Entry,
+    ) -> Result<Self> {
+        let k = ea.dims[0] as u32;
+        let rows = (ea.dims[1] + eb.dims[1]) as u32;
         let ca = sc.codes(ea);
         let cb = sc.codes(eb);
         let mut codes = Vec::with_capacity(ca.len() + cb.len());
@@ -354,7 +514,64 @@ impl DenseW {
         };
         sc.advise_dontneed(ea);
         sc.advise_dontneed(eb);
-        Ok(Some(Self { ci, pi, canon: ea.canonical, k, rows }))
+        Ok(Self { ci, pi, canon: ea.canonical, k, rows })
+    }
+
+    /// Upload a fused `[a; b]` matrix from either a pre-fused tensor (`fused_name`) or the split GGUF pair
+    /// (`a_name`, `b_name`) that Qwen3.8-Flash-Next checkpoints ship (`hc_*_down` + `hc_*_inject`,
+    /// `attn_qkv` + `attn_gate`, `ssm_beta` + `ssm_alpha`).
+    ///
+    /// Same-format pairs are joined losslessly. A `Q8_0` `a` with a float `b` (F32 `hc_*_inject`) keeps `a`
+    /// as is and quantizes `b` to `Q8_0`, the format fused checkpoints already use for those rows. Any other
+    /// mix becomes BF16, like the CUDA loader.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_fused_or_split_pair(
+        gpu: &Gpu,
+        g: &Gguf,
+        sc: &Sidecar,
+        keep: &mut Vec<Buf>,
+        i_dummy: usize,
+        fused_name: &str,
+        a_name: &str,
+        b_name: &str,
+    ) -> Result<Self> {
+        if sc.tensor(fused_name).is_some() {
+            return Self::upload(gpu, sc, keep, i_dummy, fused_name);
+        }
+        let ea = sc.tensor(a_name).with_context(|| format!("missing {fused_name} and split {a_name}"))?;
+        let eb = sc.tensor(b_name).with_context(|| format!("missing {fused_name} and split {b_name}"))?;
+        if ea.dims.len() != 2 || eb.dims.len() != 2 || ea.dims[0] != eb.dims[0] {
+            bail!("cannot join split tensors {a_name} {:?} and {b_name} {:?}", ea.dims, eb.dims);
+        }
+        if ea.canonical == eb.canonical {
+            return Self::upload_concat_rows(gpu, sc, keep, i_dummy, ea, eb);
+        }
+
+        let k = ea.dims[0] as usize;
+        let rows_b = eb.dims[1] as usize;
+        let rows = (ea.dims[1] + eb.dims[1]) as u32;
+        let vals_b = dequant_gguf_f32(g, b_name)?;
+        let b_is_float = matches!(eb.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16);
+        let (codes, params, canon) = if ea.canonical == Canonical::Q8 && b_is_float {
+            let (codes_b, params_b) = crate::cohere_asr::quantize_q8_0_rows(&vals_b, rows_b, k);
+            let params_b: &[u8] = bytemuck::cast_slice(&params_b);
+            ([sc.codes(ea), &codes_b].concat(), [sc.params(ea), params_b].concat(), Canonical::Q8)
+        } else {
+            let vals_a = dequant_gguf_f32(g, a_name)?;
+            let bits: Vec<u16> = vals_a.iter().chain(&vals_b).map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+            (bytemuck::cast_slice(&bits).to_vec(), Vec::new(), Canonical::Bf16)
+        };
+        let mut upload = |bytes: &[u8]| -> Result<usize> {
+            let b = gpu.alloc(bytes.len() as u64)?;
+            gpu.write_buf(&b, bytes)?;
+            keep.push(b);
+            Ok(keep.len() - 1)
+        };
+        let ci = upload(&codes)?;
+        let pi = if params.is_empty() { i_dummy } else { upload(&params)? };
+        sc.advise_dontneed(ea);
+        sc.advise_dontneed(eb);
+        Ok(Self { ci, pi, canon, k: k as u32, rows })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -945,7 +1162,8 @@ impl ExpsW {
             n_blocks: nb,
             act_stride_u32: if apply_rw != 0 || m > 1 { self.k / 4 } else { 0 },
             sa_stride: if apply_rw != 0 || m > 1 { self.k / 32 } else { 0 },
-            apply_rw,
+            // Metal maps a gate/up slot to its token row with `slot / top_k` (high byte, 0 = 8).
+            apply_rw: if cfg!(target_os = "macos") && k_exp != 8 { apply_rw | (k_exp << 24) } else { apply_rw },
         };
         let eff_rps = if self.exp_c_bytes != 0 { rows_per_sg.min(2) } else { rows_per_sg };
         Ok((
@@ -1289,6 +1507,9 @@ pub struct Qwen4Gpu {
     i_la_rw: usize,
     pub ple_io_secs: f64,
     pub elide_barriers: bool,
+    /// `LUNATIC_KV_SNAPSHOT` (`serve --kv-snapshot`): dump the newest conversation bank here at shutdown and
+    /// reload it at startup. Holds `(path, [name hash, size, mtime])` to reject snapshots of another model file.
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
 }
 
 fn check_metal_slots(slots: usize, used: u64, heap: u64, per_slot: u64) -> Result<()> {
@@ -1312,6 +1533,83 @@ fn metal_slot_budget_reserves_working_set_headroom() {
     assert!(check_metal_slots(5, 550, 1000, 100).is_err());
     assert!(check_metal_slots(2, 1100, 1000, 100).is_err());
     assert!(check_metal_slots(usize::MAX, 0, 1000, 100).is_err());
+}
+
+/// `LUNATIC_TEST_MODEL=<qwen4 gguf> cargo test --release -p model --lib kv_snapshot -- --ignored --nocapture --test-threads=1`
+/// (`--test-threads=1`: the test sets `LUNATIC_KV_SNAPSHOT`). Logits cannot be the oracle here: the Vulkan
+/// kernels are not run-to-run deterministic, so a restored bank must instead be byte-identical to the live one.
+#[cfg(test)]
+#[test]
+#[ignore = "requires LUNATIC_TEST_MODEL=<qwen4 gguf> on GPU"]
+fn kv_snapshot_round_trip_is_byte_exact() -> Result<()> {
+    let model_path = std::env::var("LUNATIC_TEST_MODEL")?;
+    let snap = std::env::temp_dir().join(format!("qwen4-kv-snapshot-unit-{}.kv", std::process::id()));
+    // SAFETY: single-threaded test run, see the ignore reason.
+    unsafe { std::env::set_var("LUNATIC_KV_SNAPSHOT", &snap) };
+    let path = Path::new(&model_path);
+    let g = Gguf::open(path)?;
+    let sc = Sidecar::open(&path.with_extension("qsc"))?;
+    let gpu = Gpu::new()?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut q4 = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 8192, 8, None, true, None, 1)?;
+    q4.enable_auto_history_banks(&gpu, 2)?;
+    let prompt: Vec<u32> = (0..3000u32).map(|i| i % 18_000 + 100).collect();
+    let _ = q4.prefill_fast(&gpu, &prompt, true)?; // chat-style prefill: primes MTP KV alongside the trunk
+    q4.save_prefix_ckpt(&gpu, true)?;
+
+    // Host copies of bank 0's `[0..len)` KV + index pool and of its prompt-end anchor's recurrent state.
+    let grab = |q4: &Qwen4Gpu| -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+        let (bi, len) = (0usize, q4.attn_banks[0].tokens.len());
+        let cap = q4.attn_banks[bi].cap as u64;
+        let idx_bytes = (q4.cfg.idx_head_dim as u64) * 2;
+        let (kv_b, pool_b) = (len as u64 * q4.kv_token_bytes, (len / 4) as u64 * idx_bytes);
+        let mut bank = Vec::with_capacity(q4.n_qsa_total);
+        for l in 0..q4.n_qsa_total as u64 {
+            let mut v = vec![0u8; (kv_b + pool_b) as usize];
+            gpu.read_buf_at(&q4.attn_banks[bi].kv, l * cap * q4.kv_token_bytes, &mut v[..kv_b as usize])?;
+            gpu.read_buf_at(&q4.attn_banks[bi].pool, l * (cap / 4) * idx_bytes, &mut v[kv_b as usize..])?;
+            bank.push(v);
+        }
+        let ps = q4
+            .prefix_slots
+            .iter()
+            .find(|ps| ps.bank == AnchorBank::Bank(bi) && ps.tokens.len() == len)
+            .context("no anchor on bank 0")?;
+        let idx_tail_bytes = (q4.n_qsa_total * 4 * q4.cfg.idx_head_dim as usize * 2) as u64;
+        let sizes = [
+            (ps.i_gdn, q4.gdn_state_bytes as u64),
+            (ps.i_gconv, q4.gdn_conv_bytes as u64),
+            (ps.i_pconv, q4.ple_conv_bytes as u64),
+            (ps.i_idx_tail, idx_tail_bytes),
+            (ps.i_mtp_h, if ps.has_mtp { q4.cfg.hc_dim() as u64 * 4 } else { 0 }),
+        ];
+        let mut anchor = Vec::new();
+        for (i, n) in sizes {
+            let mut v = vec![0u8; n as usize];
+            gpu.read_buf_at(&q4.keep[i], 0, &mut v)?;
+            anchor.push(v);
+        }
+        ensure!(len == prompt.len() && anchor.last().unwrap().len() > 0, "prompt-end anchor lacks MTP state");
+        Ok((bank, anchor))
+    };
+    let (live_bank, live_anchor) = grab(&q4)?;
+    assert!(q4.save_kv_snapshot(&gpu)?);
+    q4.reset_state(&gpu)?;
+    assert!(q4.attn_banks[0].tokens.is_empty());
+    assert!(q4.restore_kv_snapshot(&gpu)?);
+    let (restored_bank, restored_anchor) = grab(&q4)?;
+    assert_eq!(live_bank, restored_bank, "restored KV / index pool differs from the live bank");
+    assert_eq!(live_anchor, restored_anchor, "restored recurrent anchor differs from the live one");
+
+    // A snapshot of another model file (or a corrupt one) is refused and leaves the cache cold.
+    let mut bytes = std::fs::read(&snap)?;
+    bytes[8] ^= 0xff;
+    std::fs::write(&snap, &bytes)?;
+    q4.reset_state(&gpu)?;
+    assert!(!q4.restore_kv_snapshot(&gpu)?);
+    assert!(q4.attn_banks[0].tokens.is_empty() && q4.prefix_slots.iter().all(|ps| ps.tokens.is_empty()));
+    std::fs::remove_file(&snap).ok();
+    Ok(())
 }
 
 fn clear_ephemeral_slots(slots: &mut [PrefixSlot]) {
@@ -1533,6 +1831,16 @@ impl Qwen4Gpu {
         }
         let eps = cfg.rms_eps;
         let inv_hc = 1.0f32 / hc as f32;
+        // Widest MoE shapes the router and batched expert kernels handle (Qwen3.8-Flash-Next: 512 experts, top-10, n_ff 640).
+        let (max_exp, max_k, ff_align) = if cfg!(target_os = "macos") { (512, 16, 32) } else { (256, 8, 256) };
+        if cfg.n_expert > max_exp || cfg.n_expert_used > max_k || cfg.n_ff_exp % ff_align != 0 {
+            bail!(
+                "unsupported qwen4exp MoE shape on this backend: {} experts, top-{}, expert FFN {} (limits: {max_exp} experts, top-{max_k}, FFN a multiple of {ff_align})",
+                cfg.n_expert,
+                cfg.n_expert_used,
+                cfg.n_ff_exp
+            );
+        }
         let k_exp = cfg.n_expert_used as usize;
         let n_exp = cfg.n_expert as usize;
         let n_ff = cfg.n_ff_exp as usize;
@@ -1665,6 +1973,9 @@ impl Qwen4Gpu {
         // ---- Upload weights ----
         let load_block = |bg: &Gguf, bsc: &Sidecar, is_recr: bool, il: usize, gdn_idx: &mut u32, qsa_idx: &mut u32, keep: &mut Vec<Buf>| -> Result<BlockW> {
             let pfx = |s: &str| format!("blk.{il}.{s}");
+            let upload_pair = |keep: &mut Vec<Buf>, fused: &str, a: &str, b: &str| {
+                DenseW::upload_fused_or_split_pair(gpu, bg, bsc, keep, i_dummy, &pfx(fused), &pfx(a), &pfx(b))
+            };
             let ple = if cfg.ple_layer == Some(il as u32) {
                 let w_key = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ple_key.weight"))?;
                 let w_val = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ple_value.weight"))?;
@@ -1680,14 +1991,14 @@ impl Qwen4Gpu {
             };
 
             let i_hc_attn_norm = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("hc_attn_norm.weight"))?)?;
-            let w_hc_attn_down = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_attn_down_inject.weight"))?;
+            let w_hc_attn_down = upload_pair(keep, "hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight")?;
             let w_hc_attn_up = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_attn_up.weight"))?;
 
             let mixer = if is_recr {
                 let gi = *gdn_idx;
                 *gdn_idx += 1;
-                let w_qkvz = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("attn_qkv_gate.weight"))?;
-                let w_ba = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ssm_beta_alpha.weight"))?;
+                let w_qkvz = upload_pair(keep, "attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight")?;
+                let w_ba = upload_pair(keep, "ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight")?;
                 let i_conv_w = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("ssm_conv1d.weight"))?)?;
                 let i_ssm_dt = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("ssm_dt.bias"))?)?;
                 let i_ssm_a = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("ssm_a"))?)?;
@@ -1713,7 +2024,7 @@ impl Qwen4Gpu {
             };
 
             let i_hc_ffn_norm = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("hc_ffn_norm.weight"))?)?;
-            let w_hc_ffn_down = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_ffn_down_inject.weight"))?;
+            let w_hc_ffn_down = upload_pair(keep, "hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight")?;
             let w_hc_ffn_up = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_ffn_up.weight"))?;
 
             let w_router = upload_f32_as_f16(gpu, bg, keep, i_dummy, &pfx("ffn_gate_inp.weight"))?;
@@ -1726,6 +2037,33 @@ impl Qwen4Gpu {
                     ExpsW::upload(gpu, bsc, keep, i_dummy, &pfx("ffn_down_exps.weight"))?,
                 )
             };
+            // `qwen4_moe_mm` / `gemv_id_misc` address expert rows in 256-element groups. A row whose
+            // length is not a multiple of 256 (Qwen3.8-Flash-Next `ffn_down_exps`, K = 640) is only
+            // addressed correctly for the 32-element-block formats below. The other 32-block formats
+            // (IQ4_XS, IQ1_S, IQ1_M, NVFP4) are repacked per 256-element group by the sidecar and would
+            // silently read the wrong rows, so refuse them at load instead.
+            if cfg!(target_os = "macos")
+                && n_ff % 256 != 0
+                && !matches!(
+                    w_down_exps.canon,
+                    Canonical::Q8
+                        | Canonical::Q4_0
+                        | Canonical::Q4_1
+                        | Canonical::Q5_0
+                        | Canonical::Q5_1
+                        | Canonical::Iq4Nl
+                        | Canonical::Mxfp4
+                        | Canonical::Bf16
+                        | Canonical::F16
+                        | Canonical::F32
+                )
+            {
+                bail!(
+                    "unsupported qwen4exp MoE quant {:?} on this backend: ffn_down_exps rows of {} are not a multiple of 256 (use Q8_0, Q4_0/Q4_1, Q5_0/Q5_1, IQ4_NL, MXFP4, BF16, F16 or F32 for the routed experts)",
+                    w_down_exps.canon,
+                    n_ff
+                );
+            }
 
             let i_shexp_gate_w = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("ffn_gate_inp_shexp.weight"))?)?;
             let w_sh_gate_up = DenseW::try_upload_merged_pair(
@@ -3766,6 +4104,10 @@ impl Qwen4Gpu {
             i_la_rw,
             ple_io_secs: 0.0,
             elide_barriers: true,
+            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| (PathBuf::from(s), kv_snapshot_ident(&g.path))),
         };
         this.reset_state(gpu)?;
         if cfg!(target_os = "macos")
@@ -4032,38 +4374,7 @@ impl Qwen4Gpu {
                 if u_now.saturating_add(anchor_b) > anchor_soft_cap {
                     break;
                 }
-                let i_gdn = alloc_bytes(&mut self.keep, gpu, self.gdn_state_bytes as u64)?;
-                let i_gconv = alloc_bytes(&mut self.keep, gpu, self.gdn_conv_bytes as u64)?;
-                let i_pconv = alloc_bytes(&mut self.keep, gpu, self.ple_conv_bytes as u64)?;
-                let i_mtp_h = alloc_bytes(&mut self.keep, gpu, hc_bytes)?;
-                let i_res_end = alloc_bytes(&mut self.keep, gpu, hc_bytes)?;
-                let i_idx_tail = alloc_bytes(&mut self.keep, gpu, idx_tail_bytes)?;
-                let i_df2_kv = if let Some(nb) = df2_snap_bytes {
-                    Some(alloc_bytes(&mut self.keep, gpu, nb)?)
-                } else {
-                    None
-                };
-                self.prefix_slots.push(PrefixSlot {
-                    bank: AnchorBank::Unbanked,
-                    tokens: Vec::new(),
-                    has_mtp: false,
-                    has_df2: false,
-                    kind: prefix_cache::AnchorKind::GenEnd,
-                    session_key: None,
-                    last_used_tick: 0,
-                    i_gdn,
-                    i_gconv,
-                    i_pconv,
-                    i_mtp_h,
-                    i_res_end,
-                    i_idx_tail,
-                    i_df2_kv,
-                    tail_base_slot: 0,
-                    has_res_end: false,
-                    exact_pred: None,
-                    exact_logits: None,
-                    park: prefix_cache::ParkPin::default(),
-                });
+                self.push_empty_prefix_slot(gpu)?;
             }
         }
         Ok(())
@@ -5296,6 +5607,265 @@ impl Qwen4Gpu {
         self.mrope_delta = 0;
         self.last_prefix_hit = l;
         Ok(l)
+    }
+
+    /// Reload the conversation bank dumped by the previous process ([`Self::save_kv_snapshot`]). A missing
+    /// file is an ordinary cold start; a header mismatch or a corrupt file is logged and ignored.
+    pub fn restore_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else { return Ok(false) };
+        let t0 = std::time::Instant::now();
+        let Ok(bytes) = std::fs::read(&path) else { return Ok(false) };
+        let snap = match parse_kv_snapshot(self, &bytes, ident) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Qwen4: kv snapshot {} ignored: {e:#}", path.display());
+                return Ok(false);
+            }
+        };
+        if !self.banked() {
+            eprintln!("Qwen4: kv snapshot ignored: no prompt history banks");
+            return Ok(false);
+        }
+        let bi = 0;
+        self.grow_bank(gpu, bi, snap.len, 0)?;
+        let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
+        let kv_layer = snap.len as u64 * self.kv_token_bytes;
+        let cap = self.attn_banks[bi].cap as u64;
+        for (l, layer) in snap.layers.iter().enumerate() {
+            gpu.write_buf_at(&self.attn_banks[bi].kv, l as u64 * cap * self.kv_token_bytes, &layer[..kv_layer as usize])?;
+            gpu.write_buf_at(&self.attn_banks[bi].pool, l as u64 * (cap / 4) * idx_bytes, &layer[kv_layer as usize..])?;
+        }
+        let n_anchors = snap.anchors.len();
+        let tick = snap.tick;
+        {
+            let b = &mut self.attn_banks[bi];
+            b.tokens = snap.tokens;
+            b.mtp_kv_len = snap.mtp_kv_len;
+            b.last_prompt_len = snap.last_prompt_len;
+            b.last_used_tick = tick;
+        }
+        for a in snap.anchors {
+            let si = self.push_empty_prefix_slot(gpu)?;
+            let ps = &self.prefix_slots[si];
+            let dsts = [ps.i_gdn, ps.i_gconv, ps.i_pconv, ps.i_idx_tail, ps.i_mtp_h];
+            for (buf, dst) in a.bufs.iter().zip(dsts) {
+                gpu.write_buf_at(&self.keep[dst], 0, buf)?;
+            }
+            let ps = &mut self.prefix_slots[si];
+            ps.bank = AnchorBank::Bank(bi);
+            ps.tokens = a.tokens;
+            ps.has_mtp = a.has_mtp;
+            ps.kind = a.kind;
+            ps.session_key = (a.session != 0).then_some(a.session);
+            ps.last_used_tick = a.tick;
+            ps.tail_base_slot = a.tail_base as u32;
+        }
+        self.cache_tick = snap.tick;
+        eprintln!(
+            "Qwen4: restored kv snapshot {} ({} tokens, {n_anchors} anchors, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            snap.len,
+            bytes.len() as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Dump the newest conversation bank (`[0..len)` trunk + MTP KV and index pool) with up to
+    /// `KV_SNAPSHOT_MAX_ANCHORS` of its anchors to `<path>.tmp`, then atomically rename it onto `<path>`.
+    pub fn save_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else { return Ok(false) };
+        let t0 = std::time::Instant::now();
+        let Some(bi) = self
+            .attn_banks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.tokens.len() >= prefix_cache::MIN_ANCHOR_LEN)
+            .max_by_key(|(_, b)| (b.last_used_tick, b.tokens.len()))
+            .map(|(bi, _)| bi)
+        else {
+            eprintln!("Qwen4: kv snapshot skipped: no conversation bank is populated");
+            return Ok(false);
+        };
+        // One anchor per kind in eviction-priority order, so the newest base, prompt-end and generation-end
+        // checkpoints always make the cap before periodic ones.
+        let mut anchors: Vec<usize> = Vec::new();
+        for kind in [
+            prefix_cache::AnchorKind::PinnedBase,
+            prefix_cache::AnchorKind::PromptEnd,
+            prefix_cache::AnchorKind::Structural,
+            prefix_cache::AnchorKind::GenEnd,
+            prefix_cache::AnchorKind::Periodic,
+        ] {
+            if anchors.len() == KV_SNAPSHOT_MAX_ANCHORS {
+                break;
+            }
+            if let Some(si) = self
+                .prefix_slots
+                .iter()
+                .enumerate()
+                .filter(|(si, ps)| {
+                    ps.bank == AnchorBank::Bank(bi) && ps.kind == kind && !ps.tokens.is_empty() && !anchors.contains(si)
+                })
+                .max_by_key(|(_, ps)| ps.last_used_tick)
+                .map(|(si, _)| si)
+            {
+                anchors.push(si);
+            }
+        }
+
+        let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
+        let hc_bytes = self.cfg.hc_dim() as u64 * 4;
+        let idx_tail_bytes = self.n_qsa_total as u64 * 4 * idx_bytes;
+        let anchor_bytes = (self.gdn_state_bytes + self.gdn_conv_bytes + self.ple_conv_bytes) as u64 + idx_tail_bytes + hc_bytes;
+        let kv_layer = self.attn_banks[bi].tokens.len() as u64 * self.kv_token_bytes;
+        let pool_layer = (self.attn_banks[bi].tokens.len() / 4) as u64 * idx_bytes;
+        let stage_bytes = (kv_layer + pool_layer).max(anchor_bytes);
+        // GPU -> HOST_CACHED staging: CPU reads straight from the write-combined banks are ~100x slower on RADV.
+        let stage = gpu.alloc_readback(stage_bytes)?;
+        let mut buf = vec![0u8; stage.size as usize];
+        let tmp = path.with_extension("tmp");
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut out = std::io::BufWriter::new(file);
+        let mut w = Vec::with_capacity(64);
+        out.write_all(&self.kv_snapshot_header(ident))?;
+        let b = &self.attn_banks[bi];
+        let cap = b.cap as u64;
+        let bank_len = b.tokens.len();
+        for v in [cap, b.tokens.len() as u64, b.mtp_kv_len as u64, b.last_prompt_len as u64, b.last_used_tick] {
+            put_u64(&mut w, v);
+        }
+        out.write_all(&w)?;
+        out.write_all(bytemuck::cast_slice(&b.tokens))?;
+        for l in 0..self.n_qsa_total as u64 {
+            snapshot_read_out(
+                gpu,
+                &stage,
+                &mut buf,
+                &[
+                    Item::Copy(&b.kv, l * cap * self.kv_token_bytes, &stage, 0, kv_layer),
+                    Item::Copy(&b.pool, l * (cap / 4) * idx_bytes, &stage, kv_layer, pool_layer),
+                ],
+                kv_layer + pool_layer,
+                &mut out,
+            )?;
+        }
+        w.clear();
+        put_u64(&mut w, anchors.len() as u64);
+        out.write_all(&w)?;
+        for &si in &anchors {
+            let ps = &self.prefix_slots[si];
+            w.clear();
+            for v in [
+                ps.kind as u64,
+                ps.has_mtp as u64,
+                ps.session_key.unwrap_or(0),
+                ps.last_used_tick,
+                ps.tail_base_slot as u64,
+                ps.tokens.len() as u64,
+            ] {
+                put_u64(&mut w, v);
+            }
+            out.write_all(&w)?;
+            out.write_all(bytemuck::cast_slice(&ps.tokens))?;
+            let srcs = [
+                (&self.keep[ps.i_gdn], self.gdn_state_bytes as u64),
+                (&self.keep[ps.i_gconv], self.gdn_conv_bytes as u64),
+                (&self.keep[ps.i_pconv], self.ple_conv_bytes as u64),
+                (&self.keep[ps.i_idx_tail], idx_tail_bytes),
+                (&self.keep[ps.i_mtp_h], if ps.has_mtp { hc_bytes } else { 0 }),
+            ];
+            let mut items = Vec::new();
+            let (mut off, mut total) = (0u64, 0u64);
+            for (src, bytes) in srcs {
+                if bytes > 0 {
+                    items.push(Item::Copy(src, 0, &stage, off, bytes));
+                    off += bytes;
+                }
+                total += bytes;
+            }
+            snapshot_read_out(gpu, &stage, &mut buf, &items, total, &mut out)?;
+        }
+        out.flush()?;
+        drop(out);
+        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        std::fs::rename(&tmp, &path)?;
+        drop(stage);
+        drop(buf);
+        gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "Qwen4: wrote kv snapshot {} ({bank_len} tokens, {} anchors, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            anchors.len(),
+            size as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// One more GPU-resident recurrent anchor slot (same layout as the startup slots).
+    fn push_empty_prefix_slot(&mut self, gpu: &Gpu) -> Result<usize> {
+        let hc_bytes = (self.cfg.hc_dim() as u64) * 4;
+        let idx_tail_bytes = (self.n_qsa_total as u64) * 4 * (self.cfg.idx_head_dim as u64) * 2;
+        let df2_snap_bytes = self.dflash2.as_ref().map(|d| d.kv_snapshot_bytes());
+        let i_gdn = alloc_bytes(&mut self.keep, gpu, self.gdn_state_bytes as u64)?;
+        let i_gconv = alloc_bytes(&mut self.keep, gpu, self.gdn_conv_bytes as u64)?;
+        let i_pconv = alloc_bytes(&mut self.keep, gpu, self.ple_conv_bytes as u64)?;
+        let i_mtp_h = alloc_bytes(&mut self.keep, gpu, hc_bytes)?;
+        let i_res_end = alloc_bytes(&mut self.keep, gpu, hc_bytes)?;
+        let i_idx_tail = alloc_bytes(&mut self.keep, gpu, idx_tail_bytes)?;
+        let i_df2_kv = match df2_snap_bytes {
+            Some(nb) => Some(alloc_bytes(&mut self.keep, gpu, nb)?),
+            None => None,
+        };
+        self.prefix_slots.push(PrefixSlot {
+            bank: AnchorBank::Unbanked,
+            tokens: Vec::new(),
+            has_mtp: false,
+            has_df2: false,
+            kind: prefix_cache::AnchorKind::GenEnd,
+            session_key: None,
+            last_used_tick: 0,
+            i_gdn,
+            i_gconv,
+            i_pconv,
+            i_mtp_h,
+            i_res_end,
+            i_idx_tail,
+            i_df2_kv,
+            tail_base_slot: 0,
+            has_res_end: false,
+            exact_pred: None,
+            exact_logits: None,
+            park: prefix_cache::ParkPin::default(),
+        });
+        Ok(self.prefix_slots.len() - 1)
+    }
+
+    /// Header every snapshot starts with; a byte-for-byte match is required to restore.
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> Vec<u8> {
+        let mut w = Vec::with_capacity(8 * 16);
+        put_u64(&mut w, KV_SNAPSHOT_MAGIC as u64 | (KV_SNAPSHOT_VERSION as u64) << 32);
+        for v in ident.into_iter().chain([
+            self.ctx as u64,
+            self.kv_q8 as u64,
+            self.gdn_f16 as u64,
+            self.n_qsa_total as u64,
+            self.kv_token_bytes,
+            self.cfg.idx_head_dim as u64,
+            self.gdn_state_bytes as u64,
+            self.gdn_conv_bytes as u64,
+            self.ple_conv_bytes as u64,
+            self.cfg.hc_dim() as u64,
+            self.has_mtp as u64,
+            self.dflash2.is_some() as u64,
+        ]) {
+            put_u64(&mut w, v);
+        }
+        w
     }
 
     fn embed_token(&self, tok: u32, out: &mut [f32]) {
@@ -7552,7 +8122,8 @@ impl Qwen4Gpu {
             } else if push.len() == 20 {
                 if self.pipes[*pi].n_bufs == 8 {
                     let apply_rw = u32::from_le_bytes(push[16..20].try_into().unwrap());
-                    if apply_rw == 0 { "exps_gate_up" } else { "exps_down" }
+                    // Bits 24..31 may carry the expert top-k (0 = 8); only the low byte selects gate/up vs down.
+                    if apply_rw & 0xFF == 0 { "exps_gate_up" } else { "exps_down" }
                 } else {
                     let m_rows = u32::from_le_bytes(push[0..4].try_into().unwrap());
                     if m_rows >= 100_000 { "mm_lm_head" } else { "mm_dense" }

@@ -450,14 +450,18 @@ kernel void main0(
 
 #if SPEC_0 == 6u || SPEC_0 == 255u
     if (op == PF_OP_MOE_SORT_TILES) {
-        threadgroup uint sm_wh[8][256]; // 8 KiB per-warp deterministic histograms / scatter cursors (zero atomics!)
-        threadgroup uint sm_warp_ec[8];
-        threadgroup uint sm_warp_nt[8];
+        threadgroup uint sm_wh[8][512]; // 16 KiB per-warp deterministic histograms / scatter cursors (zero atomics!)
+        threadgroup uint sm_warp_ec[16];
+        threadgroup uint sm_warp_nt[16];
         uint total = pc.a0, ne = pc.a1, bn = pc.a2;
 
-        if (ne <= 256u) {
-            #pragma unroll
-            for (uint w = 0u; w < 8u; ++w) sm_wh[w][t] = 0u;
+        if (ne <= 512u) {
+            // Thread `t` owns experts `t` and (for 512-expert models) `t + 256`.
+            uint n_half = (ne + 255u) >> 8u;
+            for (uint h = 0u; h < n_half; ++h) {
+                #pragma unroll
+                for (uint w = 0u; w < 8u; ++w) sm_wh[w][h * 256u + t] = 0u;
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             uint n_chunks = (total + 31u) >> 5u;
@@ -485,59 +489,63 @@ kernel void main0(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             // Pass 1.5: Parallel 256-thread prefix sums for expert offsets & tile table emission
-            uint c_w[8];
-            uint e_cnt = 0u;
-            #pragma unroll
-            for (uint w = 0u; w < 8u; ++w) {
-                uint cw = (t < ne) ? sm_wh[w][t] : 0u;
-                c_w[w] = cw;
-                e_cnt += cw;
-            }
-            uint my_nt = (t < ne) ? ((e_cnt + bn - 1u) / bn) : 0u;
-            uint w_ec = simd_prefix_exclusive_sum(e_cnt);
-            uint w_nt = simd_prefix_exclusive_sum(my_nt);
-            if (lane == 31u) {
-                sm_warp_ec[warp] = w_ec + e_cnt;
-                sm_warp_nt[warp] = w_nt + my_nt;
+            uint c_w[2][8];
+            uint e_cnt[2], w_ec[2], w_nt[2];
+            for (uint h = 0u; h < n_half; ++h) {
+                uint e = h * 256u + t;
+                e_cnt[h] = 0u;
+                #pragma unroll
+                for (uint w = 0u; w < 8u; ++w) {
+                    uint cw = (e < ne) ? sm_wh[w][e] : 0u;
+                    c_w[h][w] = cw;
+                    e_cnt[h] += cw;
+                }
+                uint my_nt = (e_cnt[h] + bn - 1u) / bn;
+                w_ec[h] = simd_prefix_exclusive_sum(e_cnt[h]);
+                w_nt[h] = simd_prefix_exclusive_sum(my_nt);
+                if (lane == 31u) {
+                    sm_warp_ec[h * 8u + warp] = w_ec[h] + e_cnt[h];
+                    sm_warp_nt[h * 8u + warp] = w_nt[h] + my_nt;
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            uint base_ec = 0u, base_nt = 0u;
-            #pragma unroll
-            for (uint w = 0u; w < 8u; ++w) {
-                if (w < warp) {
-                    base_ec += sm_warp_ec[w];
-                    base_nt += sm_warp_nt[w];
+            uint base_ec = 0u, base_nt = 0u, seen = 0u;
+            for (uint h = 0u; h < n_half; ++h) {
+                for (; seen < h * 8u + warp; ++seen) {
+                    base_ec += sm_warp_ec[seen];
+                    base_nt += sm_warp_nt[seen];
                 }
-            }
-            uint e_off = base_ec + w_ec;
-            uint t_off = base_nt + w_nt;
-            if (t == 255u) {
-                uint nt_tot = base_nt + sm_warp_nt[7];
-                b3u[0] = nt_tot;
-                if (pc.a4 != 0u) {
-                    uint ny = max(nt_tot, 1u);
-                    b4u[0] = pc.a4 & 0xFFFFu; b4u[1] = ny; b4u[2] = 1u;
-                    b4u[4] = pc.a4 >> 16u;    b4u[5] = ny; b4u[6] = 1u;
+                uint e = h * 256u + t;
+                uint e_off = base_ec + w_ec[h];
+                uint t_off = base_nt + w_nt[h];
+                if (t == 255u && h + 1u == n_half) {
+                    uint nt_tot = base_nt + sm_warp_nt[h * 8u + 7u];
+                    b3u[0] = nt_tot;
+                    if (pc.a4 != 0u) {
+                        uint ny = max(nt_tot, 1u);
+                        b4u[0] = pc.a4 & 0xFFFFu; b4u[1] = ny; b4u[2] = 1u;
+                        b4u[4] = pc.a4 >> 16u;    b4u[5] = ny; b4u[6] = 1u;
+                    }
                 }
-            }
-            if (t < ne) {
-                uint rem = e_cnt, pos = e_off, ti = t_off;
-                while (rem > 0u) {
-                    uint c = min(rem, bn);
-                    uint tb = 1u + ti * 3u;
-                    b3u[tb + 0u] = t;
-                    b3u[tb + 1u] = pos;
-                    b3u[tb + 2u] = c;
-                    ti += 1u;
-                    pos += c;
-                    rem -= c;
-                }
-                uint run_w = e_off;
-                #pragma unroll
-                for (uint w = 0u; w < 8u; ++w) {
-                    sm_wh[w][t] = run_w;
-                    run_w += c_w[w];
+                if (e < ne) {
+                    uint rem = e_cnt[h], pos = e_off, ti = t_off;
+                    while (rem > 0u) {
+                        uint c = min(rem, bn);
+                        uint tb = 1u + ti * 3u;
+                        b3u[tb + 0u] = e;
+                        b3u[tb + 1u] = pos;
+                        b3u[tb + 2u] = c;
+                        ti += 1u;
+                        pos += c;
+                        rem -= c;
+                    }
+                    uint run_w = e_off;
+                    #pragma unroll
+                    for (uint w = 0u; w < 8u; ++w) {
+                        sm_wh[w][e] = run_w;
+                        run_w += c_w[h][w];
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -567,7 +575,7 @@ kernel void main0(
             return;
         }
 
-        // General `ne > 256` fallback (e.g. 512-expert models)
+        // General `ne > 512` fallback
         if (t == 0u) {
             uint run = 0u, n_tiles = 0u;
             for (uint e = 0u; e < ne; ++e) {

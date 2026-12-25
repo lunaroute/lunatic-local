@@ -84,7 +84,7 @@ kernel void main0(
     threadgroup float* sh_s_hi = reinterpret_cast<threadgroup float*>(sh_ph);
 
     uint g = tgid.x;
-    uint kvh = tgid.y;
+    uint y_idx = tgid.y; // [n_kv * q_blks]: each group handles up to 8 of the query heads sharing a KV head
     uint pos0 = fr[0];
     uint n_segs = ((fr[3] & 0x40000000u) != 0u) ? fr[5] : 0u;
     uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr[3] & 0x0FFFFFFFu);
@@ -105,7 +105,11 @@ kernel void main0(
     uint q0 = seg_off + q_local;
     uint q_pos_base = pos0 + q_local;
     uint gqa = max(pc.n_head / max(pc.n_kv, 1u), 1u);
-    uint h0 = kvh * gqa;
+    uint q_blks = (gqa + 7u) >> 3u;
+    uint kvh = y_idx / q_blks;
+    uint q_blk = y_idx - kvh * q_blks;
+    uint h0 = kvh * gqa + q_blk * 8u;
+    uint gqa_n = min(8u, gqa - q_blk * 8u);
     uint head_u32 = (KV_Q8 != 0u) ? 68u : HD2;
     uint slot_stride = 2u * pc.n_kv * head_u32;
     uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
@@ -125,7 +129,7 @@ kernel void main0(
             uint q_loc = r >> 3u;
             uint h_loc = r & 7u;
             uint dst = r_loc * SD2;
-            if (q_loc < q_len && h_loc < gqa && (h0 + h_loc) < pc.n_head) {
+            if (q_loc < q_len && h_loc < gqa_n && (h0 + h_loc) < pc.n_head) {
                 uint base = ((q0 + q_loc) * pc.n_head + h0 + h_loc) * HD;
                 #pragma unroll
                 for (uint p = 0u; p < 4u; ++p) {
@@ -328,7 +332,7 @@ kernel void main0(
             uint p2    = lane & 3u;
             uint r     = r0 + h_sub;
             uint h     = h0 + h_sub;
-            if (h_sub < gqa && h < pc.n_head) {
+            if (h_sub < gqa_n && h < pc.n_head) {
                 uint col0  = d0 + j * 8u + p2 * 2u;
                 float inv_l = (sh_l[r] > 0.0f) ? (1.0f / sh_l[r]) : 0.0f;
                 float g0 = gb[(tok * pc.n_head + h) * HD + col0 + 0u];

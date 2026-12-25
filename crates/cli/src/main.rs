@@ -635,6 +635,23 @@ fn main() -> Result<()> {
             let served_model_name = flag_str("--served-model-name")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            // `--kv-snapshot <file>` (or `off`), else `LUNATIC_KV_SNAPSHOT_DIR/<model id>.kv`
+            // (proxy children inherit the env var).
+            if let Some(p) = flag_str("--kv-snapshot") {
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_KV_SNAPSHOT", if lunatic_local::kv_snapshot_disabled(&p) { "" } else { &p }) };
+            } else if std::env::var("LUNATIC_KV_SNAPSHOT").map_or(true, |v| v.is_empty()) {
+                let derived = std::env::var("LUNATIC_KV_SNAPSHOT_DIR").ok().filter(|d| !d.trim().is_empty()).map(|d| {
+                    let name = served_model_name.clone().unwrap_or_else(|| {
+                        model_path.file_stem().map_or_else(|| "model".into(), |s| s.to_string_lossy().into_owned())
+                    });
+                    lunatic_local::kv_snapshot_file(Path::new(&d), &name).to_string_lossy().into_owned()
+                });
+                if let Some(p) = derived {
+                    // FIXME: Audit that the environment access only happens in single-threaded code.
+                    unsafe { std::env::set_var("LUNATIC_KV_SNAPSHOT", p) };
+                }
+            }
             let diarizer_dir = flag_str("--diarizer");
             #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
             {

@@ -1971,6 +1971,9 @@ impl Engine {
                 #[cfg(target_os = "linux")]
                 let auto_banks = auto_banks && plan.as_ref().is_none_or(|p| p.history);
                 if auto_banks { q4.enable_auto_history_banks(&gpu, 6)?; }
+                if let Err(e) = q4.restore_kv_snapshot(&gpu) {
+                    eprintln!("Qwen4: kv snapshot restore failed: {e:#}");
+                }
                 let final_nd = if q4.dflash2.is_some() {
                     q4.dflash2.as_ref().unwrap().cfg.block_size - 1
                 } else if n_draft == usize::MAX {
@@ -2559,6 +2562,21 @@ impl Engine {
                 ModelGraph::Qwen35(q35, _) => q35.flush_moe_profile(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.flush_moe_profile(),
+                _ => Ok(false),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { .. } => Ok(false),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => Ok(false),
+        }
+    }
+
+    /// `--kv-snapshot`: dump the active conversation's KV + recurrent anchors for the next start.
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, gpu, .. } => match graph {
+                ModelGraph::Qwen4(q4, _) => q4.save_kv_snapshot(gpu),
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]
