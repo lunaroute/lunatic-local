@@ -2753,4 +2753,22 @@ pub struct Dory2AttnArgs {
 }
 const _: () = assert!(std::mem::size_of::<Dory2AttnArgs>() == 112);
 
-impl_kargs!(Dory2ElemArgs, Dory2GdpArgs, Dory2AttnArgs);
+impl_kargs!(Dory2ElemArgs, Dory2GdpArgs, Dory2AttnArgs, Dory2SparseArgs);
+
+/// `ReLU²`-sparse `ffn_down` for `M = 1` decode (`d2_sparse_compact` / `d2_ffn_down_sparse`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dory2SparseArgs {
+    pub x: DPtr,       // f32 [n_ff] (compact input)
+    pub out: DPtr,     // f32 [dim] (gemv output)
+    pub out_idx: DPtr, // u32 [n_ff] active input indices
+    pub out_val: DPtr, // bf16 [n_ff] active values
+    pub cnt: DPtr,     // u32 [1] active count
+    pub w: DPtr,       // bf16 [n_ff, dim] transposed `ffn_down`
+    pub part: DPtr,    // f32 [sk, dim] split-K partials (when `sk > 1`)
+    pub dim: i32,      // output width `d`
+    pub n_ff: i32,     // compact input length / transposed row count
+    pub sk: i32,       // split-K over the active list (1 = direct write)
+    pub pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Dory2SparseArgs>() == 72);

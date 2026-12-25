@@ -53,6 +53,8 @@ const D2_ATTN_SPLIT_K: i32 = 16;
 const D2_ATTN_BLOCK: u32 = 128;
 /// Deterministic Split-K partial scratch for `QscLinear::launch_prequant_ex`.
 const D2_SPLITK_BYTES: usize = 64 << 20;
+/// Split-K over the active list of the `M = 1` `ReLU²`-sparse `ffn_down` GEMV.
+const D2_SPARSE_SK: u32 = 6;
 
 fn softplus(x: f32) -> f32 {
     if x > 20.0 {
@@ -143,7 +145,13 @@ struct GdpW {
 }
 
 enum MixerW {
-    Mlp { up: QscLinear, down: QscLinear },
+    Mlp {
+        up: QscLinear,
+        down: QscLinear,
+        /// Transposed BF16 `ffn_down` (`[n_ff, d]`) for the `M = 1` `ReLU²`-sparse
+        /// decode path; `None` when disabled (`LUNATIC_DORY_SPARSE=0`).
+        down_t: Option<DeviceBuffer>,
+    },
     Attn { qkv: ProjGroup, o: QscLinear },
     Gdp(Box<GdpW>),
 }
@@ -187,6 +195,82 @@ impl Dory2Weights {
             lin.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
         }
         Ok(lin)
+    }
+
+    /// Transposed BF16 copy (`[cols, rows]`) of one matrix for the `M = 1`
+    /// `ReLU²`-sparse `ffn_down` kernel (`d2_ffn_down_sparse`).
+    fn transposed_bf16(ctx: &Context, sc: &Sidecar, g: &Gguf, name: &str, cols: usize, rows: usize) -> Result<DeviceBuffer> {
+        let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+        ensure!(
+            e.dims[0] as usize == cols && e.rows as usize == rows,
+            "{name}: dims {:?} != [{cols}, {rows}]",
+            e.dims
+        );
+        let scale = crate::qwen35::read_nvfp4_scalar_scale(g, name)?.unwrap_or(1.0);
+        let canon = e.canonical;
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        ensure!(cols % be == 0, "{name}: width {cols} is not a multiple of the block size {be}");
+        let nb = cols / be;
+        let nblk = rows * nb;
+        let cpb = sc.codes(e);
+        let ppb = sc.params(e);
+        ensure!(cpb.len() == nblk * (cpb.len() / nblk.max(1)), "{name}: codes length");
+        let clen = cpb.len() / nblk;
+        let plen = if ppb.is_empty() { 0 } else { ppb.len() / nblk };
+        let mut out = vec![0u16; cols * rows];
+        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
+        let rows_per = rows.div_ceil(n_threads).max(1);
+        // Threads handle disjoint output rows, so their scattered transposed cells
+        // `(k, row)` are disjoint.
+        #[derive(Clone, Copy)]
+        struct OutPtr(*mut u16);
+        unsafe impl Send for OutPtr {}
+        impl OutPtr {
+            fn set(self, i: usize, v: u16) {
+                unsafe { *self.0.add(i) = v };
+            }
+        }
+        let dst = OutPtr(out.as_mut_ptr());
+        std::thread::scope(|scope| {
+            for (ti, chunk) in (0..rows).step_by(rows_per).enumerate() {
+                let _ = ti;
+                let r0 = chunk;
+                let r1 = (r0 + rows_per).min(rows);
+                let dst = dst;
+                scope.spawn(move || {
+                    let mut blk = vec![0u8; bb];
+                    let mut vals = vec![0f32; be];
+                    for r in r0..r1 {
+                        for b in 0..nb {
+                            let i = r * nb + b;
+                            blk.iter_mut().for_each(|x| *x = 0);
+                            let cb = &cpb[i * clen..(i + 1) * clen];
+                            let pb = if plen > 0 { &ppb[i * plen..(i + 1) * plen] } else { &ppb[..0] };
+                            let (mut co, mut po) = (0usize, 0usize);
+                            for &(stream, off, len) in quant::segments(canon) {
+                                let (off, len) = (off as usize, len as usize);
+                                if stream == 0 {
+                                    blk[off..off + len].copy_from_slice(&cb[co..co + len]);
+                                    co += len;
+                                } else {
+                                    blk[off..off + len].copy_from_slice(&pb[po..po + len]);
+                                    po += len;
+                                }
+                            }
+                            quant::dequant_row(canon, &blk, &mut vals);
+                            for j in 0..be {
+                                let k = b * be + j;
+                                let v = half::bf16::from_f32(vals[j] * scale).to_bits();
+                                dst.set(k * rows + r, v);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let bytes: Vec<u8> = out.iter().flat_map(|&b| b.to_le_bytes()).collect();
+        crate::weights::upload_bytes(ctx, &bytes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -275,6 +359,7 @@ impl Dory2Weights {
     ) -> Result<Self> {
         let d = cfg.n_embd;
         let enable_rep = matches!(kernels.sm, Sm::Sm120a | Sm::Sm121a);
+        let sparse = std::env::var("LUNATIC_DORY_SPARSE").ok().as_deref() != Some("0");
         let embed_bytes = gguf_2d_bf16(g, "token_embd.weight")?;
         let embed = MemBuffer::upload_host_mapped_or_device(ctx, &embed_bytes)?;
         let output_norm = upload_f32s(ctx, &tensor_f32(g, "output_norm.weight", &[d])?)?;
@@ -305,6 +390,11 @@ impl Dory2Weights {
                 Dory2LayerKind::Mlp => MixerW::Mlp {
                     up: Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ffn_up.weight"), enable_rep)?,
                     down: Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ffn_down.weight"), enable_rep)?,
+                    down_t: if sparse {
+                        Some(Self::transposed_bf16(ctx, sc, g, &pfx("ffn_down.weight"), cfg.n_ff, d)?)
+                    } else {
+                        None
+                    },
                 },
                 Dory2LayerKind::Attn => {
                     let qkv = Self::upload_group(
@@ -364,7 +454,7 @@ impl Dory2Weights {
             }
             let group_quant = |g: &ProjGroup| g.linears.iter().any(is_quant);
             match &lw.mixer {
-                MixerW::Mlp { up, down } => needs_q8 |= is_quant(up) || is_quant(down),
+                MixerW::Mlp { up, down, .. } => needs_q8 |= is_quant(up) || is_quant(down),
                 MixerW::Attn { qkv, o } => needs_q8 |= group_quant(qkv) || is_quant(o),
                 MixerW::Gdp(w) => needs_q8 |= group_quant(&w.proj) || is_quant(&w.out),
             }
@@ -455,6 +545,11 @@ struct Dory2Scratch {
     gdp_o: DeviceBuffer,
     pre: Act,
     splitk: DeviceBuffer,
+    /// `ReLU²`-sparse `ffn_down`: active indices, values and count.
+    sp_idx: DeviceBuffer,
+    sp_val: DeviceBuffer,
+    sp_cnt: DeviceBuffer,
+    sp_part: DeviceBuffer,
     gdp_state: DeviceBuffer,
     gdp_tail: DeviceBuffer,
     kv: DeviceBuffer,
@@ -502,6 +597,10 @@ impl Dory2Scratch {
             gdp_o: f(vd)?,
             pre: Act::new(ctx, cap, vd, quant)?,
             splitk: alloc(D2_SPLITK_BYTES)?,
+            sp_idx: alloc(cfg.n_ff * 4)?,
+            sp_val: alloc(cfg.n_ff * 2)?,
+            sp_cnt: alloc(16)?,
+            sp_part: alloc(D2_SPARSE_SK as usize * d * 4)?,
             gdp_state: alloc((instances * gdp_state_stride * 4).max(16))?,
             gdp_tail: alloc((instances * gdp_tail_stride * 4).max(16))?,
             kv,
@@ -1333,14 +1432,52 @@ impl Dory2Cuda {
         }
 
         match &lw.mixer {
-            MixerW::Mlp { up, down } => {
+            MixerW::Mlp { up, down, down_t } => {
                 self.launch_proj(up, &self.sc.y, 0, self.sc.hbuf.f32.ptr(), rows)?;
                 let mut e = self.elem_args(DORY2_OP_RELU2, rows, c.n_ff);
                 e.x = self.sc.hbuf.f32.ptr();
                 e.out = self.sc.hbuf.f32.ptr();
                 (e.out_bf16, e.out_q8, e.out_ds) = self.sc.hbuf.x_ptrs(0);
                 self.launch_elem(&mut e, [rows as u32, 1, 1])?;
-                self.launch_proj(down, &self.sc.hbuf, 0, self.sc.mo.ptr(), rows)?;
+                let mut sparse_done = false;
+                if rows == 1 {
+                    if let Some(wt) = down_t {
+                        let mut sa = crate::params::Dory2SparseArgs {
+                            x: self.sc.hbuf.f32.ptr(),
+                            out: self.sc.mo.ptr(),
+                            out_idx: self.sc.sp_idx.ptr(),
+                            out_val: self.sc.sp_val.ptr(),
+                            cnt: self.sc.sp_cnt.ptr(),
+                            w: wt.ptr(),
+                            part: self.sc.sp_part.ptr(),
+                            dim: c.n_embd as i32,
+                            n_ff: c.n_ff as i32,
+                            sk: D2_SPARSE_SK as i32,
+                            pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "d2_sparse_compact",
+                                &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream),
+                                &mut sa,
+                            )?;
+                            self.kernels.launch(
+                                "d2_ffn_down_sparse",
+                                &LaunchConfig::new([c.n_embd.div_ceil(128) as u32, D2_SPARSE_SK, 1], [128, 1, 1], &self.stream),
+                                &mut sa,
+                            )?;
+                            self.kernels.launch(
+                                "d2_sparse_reduce",
+                                &LaunchConfig::new([(c.n_embd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
+                                &mut sa,
+                            )?;
+                        }
+                        sparse_done = true;
+                    }
+                }
+                if !sparse_done {
+                    self.launch_proj(down, &self.sc.hbuf, 0, self.sc.mo.ptr(), rows)?;
+                }
             }
             MixerW::Attn { qkv, o } => {
                 self.launch_group(qkv, &self.sc.y, 0, rows)?;

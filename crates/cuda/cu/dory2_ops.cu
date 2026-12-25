@@ -98,6 +98,21 @@ struct Dory2AttnArgs {
 };
 static_assert(sizeof(Dory2AttnArgs) == 112, "Dory2AttnArgs ABI mismatch");
 
+struct Dory2SparseArgs {
+    const float* x;       // f32 [n_ff] (compact input)
+    float* out;           // f32 [dim] (gemv output)
+    uint32_t* out_idx; // u32 [n_ff] active indices
+    bf16_t* out_val;   // bf16 [n_ff] active values
+    uint32_t* cnt;        // u32 [1] active count
+    const bf16_t* w;      // bf16 [n_ff, dim] transposed `ffn_down`
+    float* part;          // f32 [sk, dim] split-K partials
+    int32_t dim;
+    int32_t n_ff;
+    int32_t sk;           // split-K over the active list (1 = direct write)
+    int32_t pad;
+};
+static_assert(sizeof(Dory2SparseArgs) == 72, "Dory2SparseArgs ABI mismatch");
+
 // As ggml's CPU softplus.
 LF_DEV float d2_softplus(float x) { return x > 20.f ? x : log1pf(expf(x)); }
 LF_DEV float d2_sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
@@ -717,4 +732,90 @@ LF_KERNEL(d2_attn_prefill, Dory2AttnArgs) {
         const int d = lane + 32 * r;
         if (d < hd) oh[d] = acc[r] * inv;
     }
+}
+
+// ---------------------------------------------------------------------------
+// `ReLU²`-sparse `ffn_down` for `M = 1` decode.
+// ---------------------------------------------------------------------------
+
+/// Compact the non-zeros of the f32 `ReLU²` MLP activation `x [n_ff]` into
+/// `out_idx` / `out_val` (`bf16`) and write the active count to `cnt[0]`.
+/// One CTA: every thread walks the same chunk boundaries.
+LF_KERNEL(d2_sparse_compact, Dory2SparseArgs) {
+    const uint n = (uint)a.n_ff;
+    const uint tid = (uint)threadIdx.x;
+    const uint lane = tid & 31u;
+    const uint wid = tid >> 5u;
+    const uint nwarps = (uint)(blockDim.x >> 5u);
+    __shared__ uint wcnt[32];
+    uint running = 0u;
+    for (uint base = 0u; base < n; base += (uint)blockDim.x) {
+        const uint i = base + tid;
+        const float v = (i < n) ? a.x[i] : 0.f;
+        const bool nz = (i < n) && (v > 0.f);
+        const uint mask = __ballot_sync(0xffffffffu, nz);
+        if (lane == 0u) wcnt[wid] = (uint)__popc(mask);
+        __syncthreads();
+        uint off = 0u;
+        uint total = 0u;
+        for (uint w = 0u; w < nwarps; ++w) {
+            if (w < wid) off += wcnt[w];
+            total += wcnt[w];
+        }
+        if (nz) {
+            const uint pos = running + off + (uint)__popc(mask & ((1u << lane) - 1u));
+            a.out_idx[pos] = i;
+            a.out_val[pos] = lf_tobf(v);
+        }
+        running += total;
+        __syncthreads();
+    }
+    if (tid == 0u) a.cnt[0] = running;
+}
+
+/// `out[c] = Σ_{k active} w_t[row_k, c] * val_k`, `w_t` a transposed BF16
+/// `ffn_down` (`[n_ff, dim]`). One thread per output channel, split-K over the
+/// active list (`grid = [ceil(dim / 128), sk]`) with 4 active rows in flight so
+/// the random row loads overlap; the active count is read from device memory so
+/// a captured `M = 1` graph is valid.
+LF_KERNEL(d2_ffn_down_sparse, Dory2SparseArgs) {
+    const uint c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= (uint)a.dim) return;
+    const uint sk = (a.sk > 0) ? (uint)a.sk : 1u;
+    const uint sid = blockIdx.y;
+    const uint cnt = a.cnt[0];
+    const uint k0 = (uint)((uint64_t)cnt * sid / sk);
+    const uint k1 = (uint)((uint64_t)cnt * (sid + 1u) / sk);
+    const int64_t d = a.dim;
+    const bf16_t* wt = a.w;
+    const uint32_t* idx = a.out_idx;
+    const bf16_t* val = a.out_val;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    uint k = k0;
+    for (; k + 3u < k1; k += 4u) {
+        const uint r0 = idx[k], r1 = idx[k + 1u], r2 = idx[k + 2u], r3 = idx[k + 3u];
+        const bf16_t w0 = wt[(int64_t)r0 * d + c];
+        const bf16_t w1 = wt[(int64_t)r1 * d + c];
+        const bf16_t w2 = wt[(int64_t)r2 * d + c];
+        const bf16_t w3 = wt[(int64_t)r3 * d + c];
+        acc0 = fmaf(lf_bf(w0), lf_bf(val[k]), acc0);
+        acc1 = fmaf(lf_bf(w1), lf_bf(val[k + 1u]), acc1);
+        acc2 = fmaf(lf_bf(w2), lf_bf(val[k + 2u]), acc2);
+        acc3 = fmaf(lf_bf(w3), lf_bf(val[k + 3u]), acc3);
+    }
+    for (; k < k1; ++k) {
+        acc0 = fmaf(lf_bf(wt[(int64_t)idx[k] * d + c]), lf_bf(val[k]), acc0);
+    }
+    const float acc = (acc0 + acc1) + (acc2 + acc3);
+    if (sk == 1u) a.out[c] = acc;
+    else a.part[(int64_t)sid * d + c] = acc;
+}
+
+/// Sum the `sk` split-K partials of `d2_ffn_down_sparse` into `out [dim]`.
+LF_KERNEL(d2_sparse_reduce, Dory2SparseArgs) {
+    const uint c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= (uint)a.dim) return;
+    float acc = 0.f;
+    for (int s = 0; s < a.sk; ++s) acc += a.part[(int64_t)s * a.dim + c];
+    a.out[c] = acc;
 }
