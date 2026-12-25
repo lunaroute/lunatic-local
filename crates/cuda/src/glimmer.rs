@@ -6013,11 +6013,10 @@ impl GlimmerCuda {
         if needed_glob_pages > ms.free_pages.len() {
             return false;
         }
-        if let Some((df2_free, _)) = df2.free_mslot_kv_pages() {
-            // Each slot needs at most 2 new 256-token draft pages when crossing a 256-token boundary (`w <= 16`).
-            if df2_free == 0 && b > df2_free {
-                return false;
-            }
+        if let Some((df2_free, _)) = df2.free_mslot_kv_pages()
+            && df2.needed_mslot_pages_for_windows(slot_ids, positions, w) > df2_free
+        {
+            return false;
         }
         true
     }
@@ -6090,6 +6089,17 @@ impl GlimmerCuda {
             for wi in 0..w {
                 row_slots.push(sl);
                 row_positions.push(p0 + wi);
+            }
+        }
+
+        {
+            let df2 = self.dflash2.as_ref().context("DFlash-2 drafter missing")?;
+            if let Some((df2_free, df2_tot)) = df2.free_mslot_kv_pages() {
+                let needed_df2 = df2.needed_mslot_pages_for_windows(slot_ids, positions, w);
+                ensure!(
+                    needed_df2 <= df2_free,
+                    "GlimmerDFlash2 draft KV page pool exhausted: need {needed_df2}, free={df2_free}/{df2_tot}"
+                );
             }
         }
 
@@ -6185,7 +6195,6 @@ impl GlimmerCuda {
             }
             obs_toks.extend_from_slice(&cand_flat[base..base + kv_consumed]);
             obs_toks.push(bonus);
-            self.mslot.as_mut().expect("mslot").slot_pos[sl] = p0 + kv_consumed;
         }
 
         if let Some(ref mut df2) = self.dflash2 {
@@ -6203,6 +6212,13 @@ impl GlimmerCuda {
                 self.weights.df2_target_w_out(),
                 &obs_toks,
             )?;
+        }
+
+        {
+            let ms = self.mslot.as_mut().expect("mslot");
+            for (bi, emitted) in out_vecs.iter().enumerate() {
+                ms.slot_pos[slot_ids[bi]] = positions[bi] + emitted.len();
+            }
         }
 
         Ok(out_vecs)

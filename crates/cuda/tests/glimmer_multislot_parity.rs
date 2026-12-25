@@ -1295,18 +1295,119 @@ fn glimmer_multislot_batched_dflash2_greedy_and_sampled_parity() -> Result<()> {
         assert!(seq.iter().all(|&t| t < vocab));
     }
 
-    // 4. All 8 slots active simultaneously (`B = 8, W = 16 -> M = 128`, exercising `W4A4 + BF16` batched verify + page cleanup)!
-    let prompts8: Vec<Vec<u32>> = (0..8).map(|i| make_prompt(40 + i * 35, 50 + i as u32, vocab)).collect();
+    // 4. All 8 slots active simultaneously (`B = 8, W = 16 -> M = 128`, exercising `W4A4 + BF16` batched verify + page cleanup)
+    //    with prompt lengths >= 260 whose trailing `n_swa = 64` windows each straddle a 256-token boundary so all `16/16`
+    //    ring draft pages are mapped (`df2_free == 0`)!
+    let lens8 = [260usize, 268, 276, 284, 292, 300, 518, 528];
+    let prompts8: Vec<Vec<u32>> = lens8
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| make_prompt(len, 50 + i as u32, vocab))
+        .collect();
     let slots8 = [0usize, 1, 2, 3, 4, 5, 6, 7];
     let slots8_rev = [7usize, 6, 5, 4, 3, 2, 1, 0];
     let samps8 = [None; 8];
-    let (out8_fwd, rounds8, emit8) = run_multislot_spec_batch(&mut multi, &slots8, &prompts8, &samps8, 20)?;
-    let (out8_rev, _, _) = run_multislot_spec_batch(&mut multi, &slots8_rev, &prompts8, &samps8, 20)?;
+    let pos8: Vec<usize> = prompts8.iter().map(Vec::len).collect();
+    {
+        let reqs8: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = slots8
+            .iter()
+            .zip(prompts8.iter())
+            .map(|(&sl, p)| (sl, p.as_slice(), None))
+            .collect();
+        let _ = multi.prefill_ragged_slots(&reqs8)?;
+        assert_eq!(
+            multi.free_draft_kv_pages(),
+            Some((0, df2_tot0)),
+            "all 16/16 ring draft KV pages must be mapped across 8 slots (len >= 260)"
+        );
+        assert!(
+            multi.can_batched_spec_with_samples(&slots8, &pos8, &samps8),
+            "can_batched_spec_with_samples must remain true at df2_free == 0 when all ring pages are already mapped"
+        );
+        for &sl in &slots8 {
+            multi.reset_seq_slot(sl)?;
+        }
+    }
+    let (out8_fwd, rounds8, emit8) = run_multislot_spec_batch(&mut multi, &slots8, &prompts8, &samps8, 24)?;
+    let (out8_rev, _, _) = run_multislot_spec_batch(&mut multi, &slots8_rev, &prompts8, &samps8, 24)?;
     assert_eq!(out8_fwd, out8_rev, "B=8 M=128 batched DFlash-2 reversed-slot invariance failed");
     assert!(emit8 > 8 * rounds8, "B=8 M=128 expected multi-token acceptances");
+    for (i, p) in prompts8.iter().enumerate() {
+        let single_exp = run_single_slot_greedy(&mut single, p, 24)?;
+        assert_eq!(out8_fwd[i], single_exp, "B=8 M=128 df2_free==0 slot {i} != single-slot greedy");
+    }
 
     assert_eq!(multi.free_global_kv_pages(), Some((glob_tot0, glob_tot0)));
     assert_eq!(multi.free_draft_kv_pages(), Some((df2_tot0, df2_tot0)));
+
+    // 5. Tight draft KV pool (`1 <= df2_free < needed`): `can_batched_spec_with_samples` returns `false` cleanly
+    //    when 8 slots at `pos = 256` (`[256..272)` entering unmapped `lp = 1`) need 8 pages with only 2 free,
+    //    while 2 slots (`needed = 2 <= df2_free = 2`) still succeed, and direct `step_batched_spec_slots_with_samples`
+    //    bails out atomically before allocating Global KV pages or mutating state!
+    {
+        let _tight_env = ScopedEnvVar::set("LUNATIC_DF2_POOL_PAGES", "10");
+        let mut tight = GlimmerCuda::open_with_tp_and_slots(
+            &g,
+            &sc,
+            1024,
+            64,
+            true,
+            Some((&dg, &dsc)),
+            15,
+            1,
+            Some("0"),
+            8,
+        )?;
+        assert_eq!(tight.free_draft_kv_pages(), Some((10, 10)));
+        let prompts_tight: Vec<Vec<u32>> = (0..8)
+            .map(|i| make_prompt(256, 120 + i as u32, vocab))
+            .collect();
+        let reqs_tight: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = slots8
+            .iter()
+            .zip(prompts_tight.iter())
+            .map(|(&sl, p)| (sl, p.as_slice(), None))
+            .collect();
+        let first_tight = tight.prefill_ragged_slots(&reqs_tight)?;
+        assert_eq!(
+            tight.free_draft_kv_pages(),
+            Some((2, 10)),
+            "8 slots at len=256 ([192..256)) must map 1 draft page each, leaving df2_free=2"
+        );
+        let glob_before = tight.free_global_kv_pages();
+        assert!(
+            !tight.can_batched_spec_with_samples(&slots8, &[256; 8], &samps8),
+            "expected false when 1 <= df2_free (2) < needed (8)"
+        );
+        assert!(
+            tight.can_batched_spec_with_samples(&slots8[..2], &[256, 256], &samps8[..2]),
+            "expected true when needed (2) <= df2_free (2)"
+        );
+        let err = tight
+            .step_batched_spec_slots_with_samples(&slots8, &first_tight, &[256; 8], &samps8)
+            .expect_err("direct step_batched_spec_slots_with_samples must fail when needed (8) > df2_free (2)");
+        assert!(
+            err.to_string().contains("draft KV page pool exhausted"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            tight.free_global_kv_pages(),
+            glob_before,
+            "failed step_batched_spec_slots_with_samples must not allocate Global KV pages"
+        );
+        assert_eq!(tight.free_draft_kv_pages(), Some((2, 10)));
+        let two_out = tight.step_batched_spec_slots_with_samples(
+            &slots8[..2],
+            &first_tight[..2],
+            &[256, 256],
+            &samps8[..2],
+        )?;
+        assert_eq!(two_out.len(), 2);
+        assert_eq!(tight.free_draft_kv_pages(), Some((0, 10)));
+        for &sl in &slots8 {
+            tight.reset_seq_slot(sl)?;
+        }
+        assert_eq!(tight.free_draft_kv_pages(), Some((10, 10)));
+    }
     Ok(())
 }
 

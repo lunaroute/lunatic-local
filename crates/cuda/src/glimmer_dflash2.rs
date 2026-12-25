@@ -1372,6 +1372,62 @@ impl GlimmerDFlash2Cuda {
         Ok(())
     }
 
+    pub fn needed_mslot_pages_for_windows(
+        &self,
+        slot_ids: &[usize],
+        positions: &[usize],
+        w: usize,
+    ) -> usize {
+        if w == 0 {
+            return 0;
+        }
+        let Some(ref ms) = self.mslot else {
+            return 0;
+        };
+        let mp = ms.max_pages_per_slot;
+        if mp == 0 {
+            return 0;
+        }
+        let ring_cap = ms.ring_cap;
+        let mut seen_slot = [false; DF2_MAX_SLOTS];
+        let mut dup_seen: Vec<(usize, usize)> = Vec::new();
+        let mut has_dup_slot = false;
+        for &sl in slot_ids.iter().take(positions.len()) {
+            if sl < ms.n_slots {
+                if seen_slot[sl] {
+                    has_dup_slot = true;
+                    break;
+                }
+                seen_slot[sl] = true;
+            }
+        }
+        let mut needed = 0usize;
+        for (&sl, &pos) in slot_ids.iter().zip(positions.iter()) {
+            if sl >= ms.n_slots {
+                continue;
+            }
+            let base = sl * mp;
+            let first_page = pos >> 8;
+            let last_page = pos.saturating_add(w - 1) >> 8;
+            let span = (last_page - first_page + 1).min(if ring_cap > 0 { mp } else { usize::MAX });
+            for k in 0..span {
+                let p = (first_page + k) << 8;
+                let lp = if ring_cap > 0 { (p % ring_cap) >> 8 } else { p >> 8 };
+                if lp < mp && ms.host_page_table[base + lp] < 0 {
+                    if has_dup_slot {
+                        if !dup_seen.contains(&(sl, lp)) {
+                            dup_seen.push((sl, lp));
+                            needed += 1;
+                        }
+                    } else {
+                        needed += 1;
+                    }
+                }
+            }
+        }
+        needed
+    }
+
     pub fn ensure_mslot_pages_for_rows(
         &mut self,
         row_slots: &[usize],
@@ -1390,7 +1446,7 @@ impl GlimmerDFlash2Cuda {
         let mut want_lps: Vec<Vec<usize>> = vec![Vec::new(); ms.n_slots];
         for (&sl, &pos) in row_slots.iter().zip(row_positions.iter()) {
             ensure!(sl < ms.n_slots, "DFlash-2 slot {sl} >= n_slots {}", ms.n_slots);
-            let lp = (pos % ring_cap) >> 8;
+            let lp = if ring_cap > 0 { (pos % ring_cap) >> 8 } else { pos >> 8 };
             if ms.host_page_table[sl * mp + lp] < 0 && !want_lps[sl].contains(&lp) {
                 want_lps[sl].push(lp);
             }

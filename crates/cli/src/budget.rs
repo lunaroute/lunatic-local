@@ -436,11 +436,40 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let fp16 = cfg.head_dim as f64 * 2.0;
         let q8 = 34.0 * 4.0; // Q8_0 per 128-wide head
         let swa_bytes_per_head = if is_cuda { fp16 } else { q8 };
-        let glob_bytes_per_head = if q4k { fp16 } else { q8 };
         let swa_ring = cfg.n_swa as f64 + if is_cuda && !q4k && limit_gib >= 40.0 { 2048.0 } else { 256.0 };
         let swa_kv = cfg.n_swa_layers() as f64 * swa_ring * 2.0 * local_nkv * swa_bytes_per_head;
+        let fp16_glob_1 = cfg.n_global_layers() as f64 * ctx as f64 * 2.0 * local_nkv * fp16;
+        let force_q8 = std::env::var("LUNATIC_GLIMMER_KV_Q8")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let force_f16 = std::env::var("LUNATIC_GLIMMER_KV_F16")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let roomy_fp16 = is_cuda
+            && limit_gib >= 40.0
+            && limit_gib >= weights_gib + (swa_kv + fp16_glob_1) / GIB + 6.0;
+        let glob_bytes_per_head =
+            if q4k || (is_cuda && !force_q8 && (force_f16 || roomy_fp16)) { fp16 } else { q8 };
         let glob_kv = cfg.n_global_layers() as f64 * ctx as f64 * 2.0 * local_nkv * glob_bytes_per_head;
-        let kv_gib = (swa_kv + glob_kv) * slots as f64 / GIB;
+        let kv_gib = if slots <= 1 {
+            (swa_kv + glob_kv) * slots as f64 / GIB
+        } else {
+            let slot_swa_ring =
+                cfg.n_swa as f64 + if limit_gib >= 60.0 && cfg.n_swa >= 1024 { 512.0 } else { 64.0 };
+            let slot_swa_kv = cfg.n_swa_layers() as f64
+                * slot_swa_ring
+                * 2.0
+                * local_nkv
+                * swa_bytes_per_head
+                * slots as f64;
+            let paged_ctx = (ctx.div_ceil(256) * 256) as f64;
+            let glob_pool = (cfg.n_global_layers() as f64
+                * paged_ctx
+                * 2.0
+                * local_nkv
+                * glob_bytes_per_head
+                * slots as f64)
+                .min(52.0 * GIB);
+            (swa_kv + glob_kv + slot_swa_kv + glob_pool) / GIB
+        };
         let state_gib = 0.25;
         let fixed_gib = DRIVER_GIB;
         let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
@@ -639,7 +668,13 @@ pub fn report_glimmer_hf(
             } else {
                 dp.metadata().map(|m| m.len()).unwrap_or(0)
             };
-            let df_gib = (raw_bytes.saturating_add(136 << 20) as f64) / GIB;
+            let draft_kv_extra = if slots > 1 {
+                ((slots as u64).min(64) * 9 * (5 << 20)).min(8 << 30)
+            } else {
+                0
+            };
+            let df_gib =
+                (raw_bytes.saturating_add(136 << 20).saturating_add(draft_kv_extra) as f64) / GIB;
             (dp, df_gib)
         })
     } else {
@@ -821,4 +856,13 @@ fn nemotron_h_and_decision_budgets_use_architecture_specific_paths() {
     assert_eq!(tp4.weights_gib * 2.0, tp2.weights_gib);
     assert_eq!(tp4.kv_gib, tp2.kv_gib);
     assert!(report_gguf_tp_backend(&g_gl, 8192, 1, 8, 24.0, true).is_err());
+    for t in &mut g_gl.tensors {
+        t.ty = Some(gguf::GgufType::Nvfp4);
+    }
+    let ms64 = report_gguf_tp_backend(&g_gl, 131_072, 64, 1, 120.0, true).unwrap();
+    assert!(
+        ms64.kv_gib > 0.0 && ms64.kv_gib < 60.0,
+        "multi-slot Glimmer GGUF KV pool must cap paged Global KV at 52 GiB (got {} GiB)",
+        ms64.kv_gib
+    );
 }
