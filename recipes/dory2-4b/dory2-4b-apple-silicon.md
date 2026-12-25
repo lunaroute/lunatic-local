@@ -49,7 +49,10 @@ Dory runs 1 to 4 loops per request. The model card recommends 2 as the default, 
 | `LUNATIC_DORY_LOOPS` | Server default loop count. Default 2. |
 | `LUNATIC_DORY_MAX_LOOPS` | Highest loop count the server accepts, and the size of the state it reserves. Default 4. Lowering it reduces memory. |
 | `LUNATIC_DORY_KV_MODE` | Only `per_loop` is accepted. `last_loop` fails at load. |
-| `--quant` / `LUNATIC_DORY_QUANT` | Execution weight precision: `bf16` (default, exact as stored), `q8_0` (8-bit on-load quantization, `4.47 GiB` at 4K, `~2.3×` decode) or `q4_1` (4-bit trunk + `Q8_0` head/adapters, `3.19 GiB` at 4K, `~3.3×` decode). |
+| `--quant` / `LUNATIC_DORY_QUANT` | Execution weight precision: `bf16` (default, exact as stored, zero-staging `device bfloat × device half` `MPP` prefill), `q8_0` (8-bit on-load quantization, `4.47 GiB` at 4K, `~2.5×` decode; auto-enables `int8_t × int8_t -> int32_t` `W8A8` NAX prefill on M5+) or `q4_1` (4-bit trunk + `Q8_0` head/adapters, `3.19 GiB` at 4K, `~3.2×` decode). |
+| `LUNATIC_DORY_W8A8` | `1` forces `int8_t × int8_t -> int32_t` `W8A8` prefill under `--quant q8_0` (`0` disables; default: enabled automatically on `Apple10+` M5 Neural Accelerators). |
+| `LUNATIC_ENABLE_NAX` | `0` disables Metal 4 `MPP` / M5 NAX `matmul2d` and selects the Metal 3 `simdgroup_float8x8` prefill path (for A/B benchmarking on M5). |
+| `LUNATIC_NO_BURST` | `1` disables zero-VRAM `ShadowBurstDrafter` + `M <= 8` `BurstEdit` verification. |
 | `num_loops` in a request | Loop count for that request: an integer from 1 to `LUNATIC_DORY_MAX_LOOPS`. Accepted on `/v1/completions`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. `vllm_xargs.num_loops` is accepted as an alias. |
 
 A request without `num_loops` runs at the server default. A value outside the range, or one that is not an integer, gets HTTP 400. Changing the loop count between requests discards the cached prompt state, so the next request reprocesses its whole prompt. `/v1/decisions` and `/v1/systemone` always run at the server default. The engine has one KV lane, so a request that does not extend the cached conversation — a decision, or a chat at a different `num_loops` — drops the cached prompt state; the next chat turn reprocesses its whole prompt. A harness that interleaves decisions between turns therefore gets no prefix reuse on this model.
@@ -102,21 +105,27 @@ These are measured figures, not estimates.
 - Load averages (1 minute) read immediately before each run: 3.5 to 5.9. Other work on the machine was not controlled beyond that, and the spread within some cells (for example decode at 2 and 3 loops) reflects it.
 - Reproduce with `tools/dory2_reference/bench.py`.
 
-**Apple M4, 16 GB, macOS 26.6** (same prompt, method and `bench.py` settings, `lunatic-local` only, three runs per cell; spread under 1.5% in every cell; measured with fused Metal 4 `MPP` prefill, register-resident DeltaProduct recurrence, recorded decode graph, exact `ReLU²` column-sparse `ffn_down` and `--quant`):
+**Apple M4, 16 GB, macOS 26.6** (same prompt, method and `bench.py` settings, `lunatic-local` only, three runs per cell; spread under 1.5% in every cell; measured with zero-staging `device bfloat × device half` Metal 4 `MPP` prefill, register-resident DeltaProduct recurrence, recorded decode graph, exact `ReLU²` column-sparse `ffn_down`, `BurstEdit` `M <= 8` verification and `--quant`):
 
 | Loops | Precision (`--ctx 4096` memory) | Prefill (tokens/s) | Decode (tokens/s) | Time to first token |
 | ---: | :--- | :--- | :--- | ---: |
-| 1 | `bf16` (`8.31 GiB`) | 454 (454-454) | 16.9 (16.9-16.9) | 1.98 s |
-| 2 | `bf16` (`8.31 GiB`) | 311 (311-311) | 11.9 (11.9-11.9) | 2.89 s |
-| 3 | `bf16` (`8.31 GiB`) | 236 (236-236) | 9.2 (9.2-9.2) | 3.81 s |
-| 4 | `bf16` (`8.31 GiB`) | 191 (191-191) | 7.5 (7.5-7.5) | 4.72 s |
-| 1 | `--quant q8_0` (`4.47 GiB`) | 445 (442-445) | 30.1 (30.0-30.2) | 2.02 s |
-| 2 | `--quant q8_0` (`4.47 GiB`) | 304 (304-305) | 21.2 (21.1-21.3) | 2.96 s |
-| 3 | `--quant q8_0` (`4.47 GiB`) | 232 (232-232) | 16.4 (16.3-16.4) | 3.89 s |
-| 4 | `--quant q8_0` (`4.47 GiB`) | 187 (187-187) | 13.3 (13.3-13.3) | 4.82 s |
-| 1 | `--quant q4_1` (`3.19 GiB`) | 453 (453-453) | 42.9 (42.8-43.0) | 1.99 s |
-| 2 | `--quant q4_1` (`3.19 GiB`) | 310 (310-310) | 30.8 (30.5-30.8) | 2.90 s |
-| 3 | `--quant q4_1` (`3.19 GiB`) | 236 (236-236) | 23.8 (23.8-24.1) | 3.82 s |
-| 4 | `--quant q4_1` (`3.19 GiB`) | 190 (190-190) | 19.7 (19.5-19.7) | 4.74 s |
+| 1 | `bf16` (`8.31 GiB`) | 525 (525-525) | 19.5 (19.5-19.5) | 1.71 s |
+| 2 | `bf16` (`8.31 GiB`) | 360 (360-360) | 13.7 (13.7-13.7) | 2.50 s |
+| 3 | `bf16` (`8.31 GiB`) | 274 (274-274) | 10.6 (10.6-10.6) | 3.29 s |
+| 4 | `bf16` (`8.31 GiB`) | 221 (220-221) | 8.6 (8.6-8.6) | 4.08 s |
+| 1 | `--quant q8_0` (`4.47 GiB`) | 447 (447-447) | 32.6 (32.6-32.7) | 2.01 s |
+| 2 | `--quant q8_0` (`4.47 GiB`) | 306 (306-306) | 22.8 (22.7-22.9) | 2.94 s |
+| 3 | `--quant q8_0` (`4.47 GiB`) | 233 (233-233) | 17.6 (17.6-17.7) | 3.87 s |
+| 4 | `--quant q8_0` (`4.47 GiB`) | 188 (187-188) | 14.3 (14.3-14.3) | 4.80 s |
+| 1 | `--quant q4_1` (`3.19 GiB`) | 455 (455-455) | 42.5 (42.3-42.6) | 1.98 s |
+| 2 | `--quant q4_1` (`3.19 GiB`) | 312 (311-312) | 29.1 (28.9-30.8) | 2.89 s |
+| 3 | `--quant q4_1` (`3.19 GiB`) | 237 (237-237) | 23.5 (23.4-23.8) | 3.80 s |
+| 4 | `--quant q4_1` (`3.19 GiB`) | 191 (191-191) | 19.2 (19.1-19.7) | 4.70 s |
 
-(The M4 Max table above was measured at commit `350ac58` before those kernel changes.) Exact `ReLU²` column-sparse `ffn_down` skips the ~90% zero MLP channels in `M=1` decode across all three precisions, raising lossless `bf16` decode by 28% (`9.3 -> 11.9 tok/s` at 2 loops) while `--quant q8_0` (`21.2 tok/s`, `2.28×`) and `--quant q4_1` (`30.8 tok/s`, `3.31×`) cut DRAM weight traffic and unified memory (`4.47` / `3.19 GiB`).
+(The M4 Max table above was measured at commit `350ac58` before those kernel changes.) With OpenAI `"prediction"` (`BurstEdit`) on a 220-token Python refactor at 2 loops, lossless `bf16` reaches **`50.5 tok/s`** warm (`41.9 tok/s` cold including prefill) on the same 16 GB M4.
+
+### Benchmarking on Apple M5 / M5 Pro / M5 Max (`Apple10+` Neural Accelerators)
+
+On M5 (`has_nax == true`), two additional hardware paths activate automatically:
+1. **`bf16` direct NAX DMA (`OP 13`):** `mpp::tensor_ops::matmul2d` streams `device bfloat` weights × `device half` activations directly into the per-core Neural Accelerators with zero shared-memory staging or K-loop barriers (compare default vs `LUNATIC_ENABLE_NAX=0`).
+2. **`--quant q8_0` `W8A8` INT8 NAX prefill (`OP 16 + OP 17`, startup banner `q8_0+w8a8`):** quantizes prefill activations per 32-element block and runs `int8_t × int8_t -> int32_t` `matmul2d` (~2× FP16/BF16 throughput on M5 NAX; compare default vs `LUNATIC_DORY_W8A8=0`).

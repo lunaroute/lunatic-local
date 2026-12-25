@@ -854,3 +854,93 @@ fn quant_q8_0_and_q4_1_prefill_and_decode_track_bf16() {
         assert!(cos_pf >= min_cos && cos_st >= min_cos, "{q:?}: cosine vs BF16 ({cos_pf}, {cos_st}) < {min_cos}");
     }
 }
+
+#[test]
+fn w8a8_nax_prefill_and_metal3_simdgroup_fallback_match_reference() {
+    use model::dory2::Dory2Quant;
+
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let ids = prompt(); // 20 tokens -> exercises `mm32`
+    let short = &ids[..7]; // 7 tokens -> exercises `mm8`
+
+    // 1. Metal 3 `simdgroup_float8x8` `#else` fallback (`disable_mpp = true`, i.e. `LUNATIC_ENABLE_NAX=0`)
+    //    must match Metal 4 `MPP` (`device bfloat x device half`) within `BATCH_TOL`.
+    let mut e_mpp = Dory2Gpu::new_with_flags(&gpu, &t.g, &t.sc, opts(2, 4, 32), Dory2Quant::Bf16, None, false).unwrap();
+    let mut e_sg = Dory2Gpu::new_with_flags(&gpu, &t.g, &t.sc, opts(2, 4, 32), Dory2Quant::Bf16, None, true).unwrap();
+    let l_mpp = e_mpp.prefill(&gpu, &ids).unwrap();
+    let l_sg = e_sg.prefill(&gpu, &ids).unwrap();
+    let d_fb = max_abs_diff(&l_mpp, &l_sg);
+    println!("MPP vs Metal3 simdgroup_float8x8 fallback diff: {d_fb:.3e}");
+    assert!(d_fb <= 2e-3, "Metal 3 fallback diff {d_fb:e}");
+    assert_eq!(argmax(&l_mpp), argmax(&l_sg));
+
+    // 2. M5 NAX `W8A8` (`OP 16 + OP 17` `int8_t x int8_t -> int32_t`) prefill & `BN=8` verify must match FP16 `Q8_0`.
+    let mut e_q8_f16 = Dory2Gpu::new_with_flags(&gpu, &t.g, &t.sc, opts(2, 4, 32), Dory2Quant::Q8_0, Some(false), false).unwrap();
+    let mut e_q8_i8 = Dory2Gpu::new_with_flags(&gpu, &t.g, &t.sc, opts(2, 4, 32), Dory2Quant::Q8_0, Some(true), false).unwrap();
+    assert!(!e_q8_f16.is_w8a8() && e_q8_i8.is_w8a8());
+    for slice in [&ids[..], short] {
+        e_q8_f16.reset_state(&gpu).unwrap();
+        e_q8_i8.reset_state(&gpu).unwrap();
+        let lf = e_q8_f16.prefill(&gpu, slice).unwrap();
+        let li = e_q8_i8.prefill(&gpu, slice).unwrap();
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in lf.iter().zip(&li) {
+            assert!(b.is_finite());
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+        }
+        let cos = (dot / (na.sqrt() * nb.sqrt())) as f32;
+        let diff = max_abs_diff(&lf, &li);
+        println!("W8A8 NAX n={}: max diff vs Q8_0 FP16 {diff:.3e}, cosine {cos:.6}", slice.len());
+        assert!(cos >= 0.998, "W8A8 cosine {cos} < 0.998 (diff {diff:e})");
+    }
+}
+
+#[test]
+fn speculative_burst_edit_matches_plain_decode_on_hit_and_partial_reject() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let ids = prompt();
+
+    // Baseline greedy tokens from `generate_stream`.
+    let mut e_ref = engine(&gpu, &t, opts(2, 4, 32));
+    let (want, _) = generate(&mut e_ref, &gpu, &ids, 10, None);
+    assert_eq!(want.len(), 10);
+
+    // 1. Exact prediction hit (`[ids[len-2..], want]` gives an immediate 3-gram lock into multi-token bursts!).
+    let mut pred_exact = ids[ids.len() - 2..].to_vec();
+    pred_exact.extend_from_slice(&want);
+    let mut e_hit = engine(&gpu, &t, opts(2, 4, 32));
+    let mut got_hit = Vec::new();
+    let (n_hit, c_hit) = e_hit
+        .generate_stream_spec(&gpu, &ids, 10, None, Some(&pred_exact), &[], &mut |tok| {
+            got_hit.push(tok);
+            true
+        })
+        .unwrap();
+    assert_eq!((n_hit, c_hit), (10, 0));
+    assert_eq!(got_hit, want, "100%-accepted BurstEdit diverged from greedy decode");
+    assert_eq!(e_hit.n_tokens(), ids.len() + want.len() - 1);
+
+    // 2. Partial prediction mismatch (corrupt token 3 and token 7 to force mid-burst rollback + merged replay!).
+    let mut pred_part = pred_exact.clone();
+    pred_part[2 + 3] ^= 1;
+    pred_part[2 + 7] ^= 1;
+    let mut e_part = engine(&gpu, &t, opts(2, 4, 32));
+    let mut got_part = Vec::new();
+    let (n_part, _) = e_part
+        .generate_stream_spec(&gpu, &ids, 10, None, Some(&pred_part), &[], &mut |tok| {
+            got_part.push(tok);
+            true
+        })
+        .unwrap();
+    assert_eq!(n_part, 10);
+    assert_eq!(got_part, want, "partially-rejected BurstEdit diverged after rollback");
+    assert_eq!(e_part.n_tokens(), ids.len() + want.len() - 1);
+
+    // Follow-up turn reuses the exact post-burst lane history!
+    let follow = cat(&cat(&ids, &want), &[25]);
+    assert_eq!(e_part.reusable_prefix_len(&follow), ids.len() + want.len() - 1);
+}

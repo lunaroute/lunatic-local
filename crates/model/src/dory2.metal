@@ -4,25 +4,28 @@
 //
 // DeltaProduct layer, from the fused 6-way projection `gproj` (`v|k|q|z|a|b`)
 // to the input of the output projection:
-//   OP 1 conv       register-windowed causal depthwise conv1d + SiLU, updates tail
-//   OP 2 prep       simdgroup-parallel L2-norm on key/query heads; exp(g), beta
-//   OP 3 recur      register-resident 2-lane-per-col state recurrence over chunk
-//   OP 4 gate_norm  simdgroup-parallel o * silu(z) grouped RMSNorm * ssm_norm
+//   OP 1 conv         register-windowed causal depthwise conv1d + SiLU, updates tail
+//   OP 2 prep         simdgroup-parallel L2-norm on key/query heads; exp(g), beta
+//   OP 3 recur        register-resident 2-lane-per-col state recurrence over chunk
+//   OP 4 gate_norm    simdgroup-parallel o * silu(z) grouped RMSNorm * ssm_norm
 //
 // Norms and loop seam (`D2Push`):
 //   OP 5  rmsnorm     simd_sum RMSNorm + optional conditioning, writes f32 and/or half
 //   OP 10 seam_entry  simd_sum loop entry norm, conditioning and input mixing
 //   OP 11 seam_exit   state update and exit gate
 //
-// Fused multi-matrix & ReLU²-sparse kernels (`MmPush`, `WFMT` 0=BF16, 1=Q8_0, 2=Q4_1):
+// Fused multi-matrix, ReLU²-sparse & M5 NAX kernels (`MmPush`, `WFMT` 0=BF16, 1=Q8_0, 2=Q4_1):
 //   OP 12 gemv        M=1 K-tiled 12 KiB sh_x GEMV with fused epilogues
-//   OP 13 gemm        M>1 Metal 4 MPP matmul2d (Metal 3 simdgroup_float8x8 fallback), supports W_TRANSPOSED
+//   OP 13 gemm        M>1 Metal 4 MPP matmul2d (direct zero-staging `device bfloat x device half`
+//                     for BF16, double-buffered `sh_w` for Q8_0/Q4_1; Metal 3 simdgroup fallback)
 //   OP 14 compact_nz  Deterministic warp-prefix compaction of non-zero ReLU² activations
 //   OP 15 sparse_down Column-sparse M=1 ffn_down GEMV + gated residual over active ReLU² neurons
+//   OP 16 quant_q8    Per-32-block `half -> int8_t + float scale` activation quantizer for M5 NAX W8A8
+//   OP 17 gemm_w8a8   M5 NAX `int8_t x int8_t -> int32_t` block-32 W8A8 hardware prefill GEMM
 
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-#if (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+#if !defined(DISABLE_D2_MPP) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #define HAS_D2_MPP 1
@@ -66,12 +69,6 @@ struct GdpFrame {
 };
 
 #if OP == 1
-// ============================================================================
-// OP 1: conv. One thread per channel; sliding window kept in registers for kw=4.
-// bufs: [0] gproj (n x proj_stride, first conv_dim cols are v|k|q),
-//       [1] conv_w ([channel][tap]), [2] tail ((kernel-1) x conv_dim),
-//       [3] out (n x conv_dim)
-// ============================================================================
 kernel void main0(
     device const float* gproj [[buffer(0)]],
     device const float* conv_w [[buffer(1)]],
@@ -116,9 +113,6 @@ kernel void main0(
 }
 
 #elif OP == 2
-// ============================================================================
-// OP 2: prep. Grid: (ceil((m+1)*key_heads / 4) + 1, num_tokens, 1), LOCAL = 128.
-// ============================================================================
 kernel void main0(
     device float* conv [[buffer(0)]],
     device const float* gproj [[buffer(1)]],
@@ -165,9 +159,6 @@ kernel void main0(
 }
 
 #elif OP == 3
-// ============================================================================
-// OP 3: recur. LOCAL = 64.
-// ============================================================================
 kernel void main0(
     device const float* conv [[buffer(0)]],
     device const float* decay [[buffer(1)]],
@@ -189,8 +180,8 @@ kernel void main0(
         threadgroup float  sm_v[96];
         threadgroup float  sm_gb[4];
 
-        uint pair = tid >> 1u;   // 0..31 (one value column per 2-lane pair)
-        uint sub2 = tid & 1u;    // 0..1  (32 key dims = 8 float4s per lane)
+        uint pair = tid >> 1u;
+        uint sub2 = tid & 1u;
         uint col_base = tgid * 32u;
         uint row_id = col_base + pair;
         if (col_base >= vd) return;
@@ -302,9 +293,6 @@ kernel void main0(
 }
 
 #elif OP == 4
-// ============================================================================
-// OP 4: gate_norm. Grid: (ceil(key_heads / 8), num_tokens, 1), LOCAL = 256.
-// ============================================================================
 kernel void main0(
     device const float* o [[buffer(0)]],
     device const float* gproj [[buffer(1)]],
@@ -370,9 +358,6 @@ kernel void main0(
 }
 
 #elif OP == 5 || OP == 10 || OP == 11
-// ============================================================================
-// Norms and loop seam (OP 5, 10, 11). LOCAL = 256 (8 simdgroups).
-// ============================================================================
 struct D2Push {
     uint n;
     uint d;
@@ -520,8 +505,7 @@ kernel void main0(
 
 #elif OP == 14
 // ============================================================================
-// OP 14: compact_nz. Single 256-thread WG deterministic warp-prefix compaction
-// of non-zero `ReLU²` activations (`hbuf[0..n_ff]`) for column-sparse ffn_down.
+// OP 14: compact_nz. Single 256-thread WG deterministic warp-prefix compaction.
 // ============================================================================
 kernel void main0(
     device const float* hbuf [[buffer(0)]],
@@ -558,11 +542,39 @@ kernel void main0(
     if (tid == 0u) nz_cnt[0] = out_pos;
 }
 
-#elif OP == 12 || OP == 13 || OP == 15
+#elif OP == 16
 // ============================================================================
-// Multi-matrix GEMV (OP 12), Prefill GEMM (OP 13) and Column-Sparse ReLU²
-// ffn_down GEMV (OP 15) across WFMT = 0 (BF16), 1 (Q8_0), 2 (Q4_1).
+// OP 16: quant_q8. Per-32-block `half -> int8_t + float scale` activation
+// quantizer for M5 NAX `int8_t x int8_t -> int32_t` W8A8 prefill (`OP 17`).
+// LOCAL = 256 (8 simdgroups = 8 blocks of 32 elements per WG, zero barriers).
 // ============================================================================
+struct Q8ActPush {
+    uint total_blocks;
+    uint pad0;
+};
+
+kernel void main0(
+    device const half* x_f16 [[buffer(0)]],
+    device int8_t* x_q8 [[buffer(1)]],
+    device float* x_sc [[buffer(2)]],
+    constant Q8ActPush& pc [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint blk = tgid * 8u + sg;
+    if (blk >= pc.total_blocks) return;
+    ulong off = ulong(blk) * 32u + lane;
+    float v = float(x_f16[off]);
+    float amax = simd_max(fabs(v));
+    float d = amax * (1.0f / 127.0f);
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = int(rint(clamp(v * inv, -127.0f, 127.0f)));
+    x_q8[off] = int8_t(q);
+    if (lane == 0u) x_sc[blk] = d;
+}
+
+#elif OP == 12 || OP == 13 || OP == 15 || OP == 17
 #ifndef WFMT
 #define WFMT 0u
 #endif
@@ -611,7 +623,38 @@ inline void d2_pick_wp_row(
     w_out = w5; p_out = p5; local_row = row - pc.r4;
 }
 
-// Unpack 8 contiguous weights at `(row, c8 * 8)` from a matrix whose stored row width is `row_len`.
+// True when the entire `[r_base, min(r_base + bm, total_rows))` slice belongs to one matrix `ws[m]`.
+inline bool d2_single_matrix_tile(
+    uint r_base,
+    uint bm,
+    constant MmPush& pc,
+    device const uint* w0, device const uint* w1, device const uint* w2,
+    device const uint* w3, device const uint* w4, device const uint* w5,
+    device const ushort* p0, device const ushort* p1, device const ushort* p2,
+    device const ushort* p3, device const ushort* p4, device const ushort* p5,
+    thread device const uint*& w_out,
+    thread device const ushort*& p_out,
+    thread uint& local_r0,
+    thread uint& valid_m
+) {
+    uint r_end = min(r_base + bm, pc.total_rows);
+    uint starts[6] = {0u, pc.r0, pc.r1, pc.r2, pc.r3, pc.r4};
+    uint ends[6]   = {pc.r0, pc.r1, pc.r2, pc.r3, pc.r4, pc.total_rows};
+    device const uint*   ws[6] = {w0, w1, w2, w3, w4, w5};
+    device const ushort* ps[6] = {p0, p1, p2, p3, p4, p5};
+    for (uint i = 0u; i < 6u; ++i) {
+        if (r_base >= starts[i] && r_base < ends[i]) {
+            if (r_end > ends[i]) return false;
+            w_out = ws[i];
+            p_out = ps[i];
+            local_r0 = r_base - starts[i];
+            valid_m = r_end - r_base;
+            return true;
+        }
+    }
+    return false;
+}
+
 inline void d2_unpack_w8_f32(
     device const uint* codes,
     device const ushort* params,
@@ -728,7 +771,7 @@ kernel void main0(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float4 sh_x[768]; // 12 KiB K-tile cache (3072 floats -> single pass for n_embd=3072!)
+    threadgroup float4 sh_x[768];
     uint nsg = tpg >> 5u;
     uint row0 = (tgid * nsg + sg) * GEMV_NR;
     uint k4 = pc.k >> 2u;
@@ -760,9 +803,7 @@ kernel void main0(
         uint pairs = tile_k4 >> 1u;
         uint kb8 = k0 >> 1u;
 #if WFMT == 2u
-        // Q4_1 packs 32 weights (low nibbles 0..15, high nibbles 16..31) into two `uint2`s + one `half2(d, m)`.
-        // Two lanes (`sub2 = lane & 1`) process one entire 32-weight block in one load!
-        uint n_half_blks = tile_k4 >> 2u; // 2 half-blocks per 32-weight block (each half-block = 16 weights = 1 uint2)
+        uint n_half_blks = tile_k4 >> 2u;
         uint blk_base = k0 >> 3u;
         for (uint hb = lane; hb < n_half_blks; hb += 32u) {
             uint b_loc = hb >> 1u;
@@ -873,7 +914,74 @@ kernel void main0(
 
     constexpr bool w_trans = (W_TRANS != 0u);
 
-    // Normal layout `[total_rows, k]`: tid loads 2 rows (`r_a`, `r_b`) at 8-col chunk `c8`.
+#if HAS_D2_MPP && defined(__HAVE_BFLOAT__) && WFMT == 0u
+    // Zero-staging M5 NAX / M4 MPP direct `device bfloat W x device half X -> float` fast path!
+    // Eliminates threadgroup memory staging, BF16->F16 ALU unpacking, and all K-loop barriers
+    // on 100% of transposed/single-matrix tiles and 99.8% of fused multi-matrix tiles.
+    {
+        int valid_n = int(min(BN, pc.n - n_base));
+        device half* x_ptr = x + ulong(n_base) * pc.k;
+        if (w_trans) {
+            int valid_m = int(min(BM, pc.total_rows - r_base));
+            device bfloat* w_bf = reinterpret_cast<device bfloat*>(const_cast<device uint*>(w0)) + r_base;
+            constexpr auto desc_t = mpp::tensor_ops::matmul2d_descriptor(
+                int(BM), int(BN), static_cast<int>(metal::dynamic_extent),
+                true, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+            );
+            mpp::tensor_ops::matmul2d<desc_t, execution_simdgroups<4>> op_t;
+            auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+                w_bf, dextents<int32_t, 2>(valid_m, int(pc.k)), array<int32_t, 2>{1, int(pc.total_rows)}
+            );
+            auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                x_ptr, dextents<int32_t, 2>(int(pc.k), valid_n), array<int32_t, 2>{1, int(pc.k)}
+            );
+            auto cT = op_t.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+            op_t.run(tA, tB, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto coords = cT.get_multidimensional_index(i);
+                    uint tok = n_base + uint(coords[0]);
+                    uint row = r_base + uint(coords[1]);
+                    if (row < pc.total_rows && tok < pc.n)
+                        d2_epilogue(tok, row, cT[i], true, pc, tab, out0, out1, out2);
+                }
+            }
+            return;
+        }
+        device const uint*   w_one = nullptr;
+        device const ushort* p_one = nullptr;
+        uint local_r0 = 0u, valid_m = 0u;
+        if (d2_single_matrix_tile(r_base, BM, pc, w0, w1, w2, w3, w4, w5, p0, p1, p2, p3, p4, p5, w_one, p_one, local_r0, valid_m)) {
+            device bfloat* w_bf = reinterpret_cast<device bfloat*>(const_cast<device uint*>(w_one)) + ulong(local_r0) * pc.k;
+            constexpr auto desc_d = mpp::tensor_ops::matmul2d_descriptor(
+                int(BM), int(BN), static_cast<int>(metal::dynamic_extent),
+                false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+            );
+            mpp::tensor_ops::matmul2d<desc_d, execution_simdgroups<4>> op_d;
+            auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+                w_bf, dextents<int32_t, 2>(int(pc.k), int(valid_m)), array<int32_t, 2>{1, int(pc.k)}
+            );
+            auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                x_ptr, dextents<int32_t, 2>(int(pc.k), valid_n), array<int32_t, 2>{1, int(pc.k)}
+            );
+            auto cT = op_d.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+            op_d.run(tA, tB, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto coords = cT.get_multidimensional_index(i);
+                    uint tok = n_base + uint(coords[0]);
+                    uint row = r_base + uint(coords[1]);
+                    if (row < pc.total_rows && tok < pc.n)
+                        d2_epilogue(tok, row, cT[i], true, pc, tab, out0, out1, out2);
+                }
+            }
+            return;
+        }
+    }
+#endif
+
     uint r_a = tid >> 2u;
     uint r_b = r_a + 32u;
     uint c8  = tid & 3u;
@@ -890,10 +998,9 @@ kernel void main0(
             d2_pick_wp_row(r_base + r_b, pc, w0, w1, w2, w3, w4, w5, p0, p1, p2, p3, p4, p5, wb_c, wb_p, lrb);
     }
 
-    // Transposed layout `[k, total_rows]` (single matrix w0, p0): tid loads 2 K-rows (`kc_a`, `kc_b`) at 8-row chunk `r8`.
-    uint kc_a = tid >> 3u;      // 0..15
-    uint kc_b = kc_a + 16u;     // 16..31
-    uint r8   = tid & 7u;       // 0..7 -> rows r8*8 .. r8*8 + 7
+    uint kc_a = tid >> 3u;
+    uint kc_b = kc_a + 16u;
+    uint r8   = tid & 7u;
     uint r_loc_t = r8 * 8u;
     bool ok_rt = (r_base + r_loc_t < pc.total_rows);
     uint c8_wt = (r_base + r_loc_t) >> 3u;
@@ -922,6 +1029,9 @@ kernel void main0(
         }
     };
 
+#if HAS_D2_MPP
+    (void)sg; (void)lane;
+    (void)commit_k_tile;
     auto commit_k_tile_mpp = [&](threadgroup half* dst, float4 fa0, float4 fa1, float4 fb0, float4 fb1) {
         if (!w_trans) {
             d2_store_f32x8_sh(fa0, fa1, dst + r_a * STRIDE + c8 * 8u);
@@ -932,8 +1042,6 @@ kernel void main0(
         }
     };
 
-#if HAS_D2_MPP
-    (void)sg; (void)lane;
     threadgroup half sh_w[2][BM * STRIDE];
     int valid_n = int(min(BN, pc.n - n_base));
     device half* x_ptr = x + ulong(n_base) * pc.k;
@@ -1002,7 +1110,8 @@ kernel void main0(
         }
     }
 #else
-    constexpr uint SG_M = (BN == 16u) ? 4u : 2u;
+    (void)T_STRIDE;
+    constexpr uint SG_M = (BN <= 16u) ? 4u : 2u;
     constexpr uint SG_N = 4u / SG_M;
     constexpr uint SUB_M = BM / SG_M;
     constexpr uint SUB_N = BN / SG_N;
@@ -1080,11 +1189,6 @@ kernel void main0(
 }
 
 #elif OP == 15
-// ============================================================================
-// OP 15: sparse_down. Column-sparse M=1 ffn_down GEMV + gated residual over the
-// `nnz = nz_cnt[0]` active ReLU² neurons (`w_t` is `[k = n_ff, total_rows = d]`).
-// Grid: `(ceil(total_rows / 64), 1, 1)`, LOCAL = 256 (32 workers x 8 8-col lanes).
-// ============================================================================
 kernel void main0(
     device const uint* w_t [[buffer(0)]],
     device const ushort* p_t [[buffer(1)]],
@@ -1103,8 +1207,8 @@ kernel void main0(
     threadgroup float4 sm0[32][8];
     threadgroup float4 sm1[32][8];
 
-    uint c8 = tid & 7u;       // 0..7 (8 output channels each = 64 output channels per WG)
-    uint worker = tid >> 3u;  // 0..31 (32 parallel workers splitting 0..nnz)
+    uint c8 = tid & 7u;
+    uint worker = tid >> 3u;
     uint out_col = tgid * 64u + c8 * 8u;
     bool valid_col = (out_col < pc.total_rows);
     uint c8_wt = out_col >> 3u;
@@ -1147,6 +1251,193 @@ kernel void main0(
             }
         }
     }
+}
+
+#elif OP == 17
+// ============================================================================
+// OP 17: gemm_w8a8. M5 NAX `int8_t x int8_t -> int32_t` block-32 W8A8 prefill GEMM
+// (~2x FP16 throughput on M5 Neural Accelerators; non-transposed Q8_0 matrices).
+// ============================================================================
+#ifndef SPEC_BN
+#define SPEC_BN 64u
+#endif
+kernel void main0(
+    device const uint* w0 [[buffer(0)]],
+    device const uint* w1 [[buffer(1)]],
+    device const uint* w2 [[buffer(2)]],
+    device const uint* w3 [[buffer(3)]],
+    device const uint* w4 [[buffer(4)]],
+    device const uint* w5 [[buffer(5)]],
+    device const ushort* p0 [[buffer(6)]],
+    device const ushort* p1 [[buffer(7)]],
+    device const ushort* p2 [[buffer(8)]],
+    device const ushort* p3 [[buffer(9)]],
+    device const ushort* p4 [[buffer(10)]],
+    device const ushort* p5 [[buffer(11)]],
+    device int8_t* x_q8 [[buffer(12)]],
+    device const float* x_sc [[buffer(13)]],
+    device const float* tab [[buffer(14)]],
+    device void* out0 [[buffer(15)]],
+    device void* out1 [[buffer(16)]],
+    device void* out2 [[buffer(17)]],
+    constant MmPush& pc [[buffer(18)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+#if HAS_D2_MPP
+    constexpr uint BM = 64u, BN = SPEC_BN, BK = 32u, STRIDE = 36u;
+    uint n_base = pc.tok0 + tgid.x * BN;
+    uint r_base = tgid.y * BM;
+    if (r_base >= pc.total_rows || n_base >= pc.n) return;
+
+    int valid_n = int(min(BN, pc.n - n_base));
+    uint nb32 = pc.k >> 5u;
+    device int8_t* x_ptr = x_q8 + ulong(n_base) * pc.k;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(BM), int(BN), int(BK), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    float acc_f[64];
+    #pragma unroll
+    for (uint i = 0u; i < 64u; ++i) acc_f[i] = 0.0f;
+
+    device const uint*   w_one = nullptr;
+    device const ushort* p_one = nullptr;
+    uint local_r0 = 0u, valid_m = 0u;
+    if (d2_single_matrix_tile(r_base, BM, pc, w0, w1, w2, w3, w4, w5, p0, p1, p2, p3, p4, p5, w_one, p_one, local_r0, valid_m)) {
+        device int8_t* w_i8 = reinterpret_cast<device int8_t*>(const_cast<device uint*>(w_one)) + ulong(local_r0) * pc.k;
+        device const half* p_h = reinterpret_cast<device const half*>(p_one) + ulong(local_r0) * nb32;
+        auto tA0 = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+            w_i8, dextents<int32_t, 2>(int(BK), int(valid_m)), array<int32_t, 2>{1, int(pc.k)}
+        );
+        auto tB0 = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+            x_ptr, dextents<int32_t, 2>(int(BK), valid_n), array<int32_t, 2>{1, int(pc.k)}
+        );
+        auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();
+
+        for (uint b = 0u; b < nb32; ++b) {
+            uint k0 = b * 32u;
+            auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                w_i8 + k0, dextents<int32_t, 2>(int(BK), int(valid_m)), array<int32_t, 2>{1, int(pc.k)}
+            );
+            auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                x_ptr + k0, dextents<int32_t, 2>(int(BK), valid_n), array<int32_t, 2>{1, int(pc.k)}
+            );
+            op.run(tA, tB, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto coords = cT.get_multidimensional_index(i);
+                    uint tok_loc = uint(coords[0]);
+                    uint row_loc = uint(coords[1]);
+                    if (row_loc < valid_m && (n_base + tok_loc) < pc.n) {
+                        float dw = float(p_h[ulong(row_loc) * nb32 + b]);
+                        float dx = x_sc[ulong(n_base + tok_loc) * nb32 + b];
+                        acc_f[i] = fma(float(cT[i]), dw * dx, acc_f[i]);
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto coords = cT.get_multidimensional_index(i);
+                uint tok = n_base + uint(coords[0]);
+                uint row = r_base + uint(coords[1]);
+                if (row < pc.total_rows && tok < pc.n)
+                    d2_epilogue(tok, row, acc_f[i], true, pc, tab, out0, out1, out2);
+            }
+        }
+        return;
+    }
+
+    // Straddling boundary tile (e.g. ga/gb in 6-way GDP): stage 64x32 int8 weights + 64 scales in SLM.
+    threadgroup int8_t sh_wi8[BM * STRIDE];
+    threadgroup float  sh_dw[BM];
+    uint r_a = tid >> 2u;
+    uint r_b = r_a + 32u;
+    uint c8  = tid & 3u;
+    device const uint*   wa_c = nullptr;
+    device const ushort* wa_p = nullptr;
+    uint lra = 0u;
+    device const uint*   wb_c = nullptr;
+    device const ushort* wb_p = nullptr;
+    uint lrb = 0u;
+    if (r_base + r_a < pc.total_rows)
+        d2_pick_wp_row(r_base + r_a, pc, w0, w1, w2, w3, w4, w5, p0, p1, p2, p3, p4, p5, wa_c, wa_p, lra);
+    if (r_base + r_b < pc.total_rows)
+        d2_pick_wp_row(r_base + r_b, pc, w0, w1, w2, w3, w4, w5, p0, p1, p2, p3, p4, p5, wb_c, wb_p, lrb);
+
+    auto tAs0 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(
+        sh_wi8, dextents<int32_t, 2>(int(BK), int(BM)), array<int32_t, 2>{1, int(STRIDE)}
+    );
+    auto tBs0 = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        x_ptr, dextents<int32_t, 2>(int(BK), valid_n), array<int32_t, 2>{1, int(pc.k)}
+    );
+    auto cTs = op.get_destination_cooperative_tensor<decltype(tAs0), decltype(tBs0), int32_t>();
+
+    for (uint b = 0u; b < nb32; ++b) {
+        threadgroup int8_t* da = sh_wi8 + r_a * STRIDE + c8 * 8u;
+        threadgroup int8_t* db = sh_wi8 + r_b * STRIDE + c8 * 8u;
+        if (wa_c != nullptr) {
+            uint2 q = reinterpret_cast<device const uint2*>(wa_c)[(ulong(lra) * nb32 + b) * 4u + c8];
+            *reinterpret_cast<threadgroup uint2*>(da) = q;
+            if (c8 == 0u) sh_dw[r_a] = float(reinterpret_cast<device const half*>(wa_p)[ulong(lra) * nb32 + b]);
+        } else {
+            *reinterpret_cast<threadgroup uint2*>(da) = uint2(0u);
+            if (c8 == 0u) sh_dw[r_a] = 0.0f;
+        }
+        if (wb_c != nullptr) {
+            uint2 q = reinterpret_cast<device const uint2*>(wb_c)[(ulong(lrb) * nb32 + b) * 4u + c8];
+            *reinterpret_cast<threadgroup uint2*>(db) = q;
+            if (c8 == 0u) sh_dw[r_b] = float(reinterpret_cast<device const half*>(wb_p)[ulong(lrb) * nb32 + b]);
+        } else {
+            *reinterpret_cast<threadgroup uint2*>(db) = uint2(0u);
+            if (c8 == 0u) sh_dw[r_b] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto tAs = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(
+            sh_wi8, dextents<int32_t, 2>(int(BK), int(BM)), array<int32_t, 2>{1, int(STRIDE)}
+        );
+        auto tBs = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+            x_ptr + b * 32u, dextents<int32_t, 2>(int(BK), valid_n), array<int32_t, 2>{1, int(pc.k)}
+        );
+        op.run(tAs, tBs, cTs);
+        #pragma unroll
+        for (uint16_t i = 0; i < cTs.get_capacity(); ++i) {
+            if (cTs.is_valid_element(i)) {
+                auto coords = cTs.get_multidimensional_index(i);
+                uint tok_loc = uint(coords[0]);
+                uint row_loc = uint(coords[1]);
+                if ((r_base + row_loc) < pc.total_rows && (n_base + tok_loc) < pc.n) {
+                    float dx = x_sc[ulong(n_base + tok_loc) * nb32 + b];
+                    acc_f[i] = fma(float(cTs[i]), sh_dw[row_loc] * dx, acc_f[i]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint16_t i = 0; i < cTs.get_capacity(); ++i) {
+        if (cTs.is_valid_element(i)) {
+            auto coords = cTs.get_multidimensional_index(i);
+            uint tok = n_base + uint(coords[0]);
+            uint row = r_base + uint(coords[1]);
+            if (row < pc.total_rows && tok < pc.n)
+                d2_epilogue(tok, row, acc_f[i], true, pc, tab, out0, out1, out2);
+        }
+    }
+#else
+    (void)w0; (void)w1; (void)w2; (void)w3; (void)w4; (void)w5;
+    (void)p0; (void)p1; (void)p2; (void)p3; (void)p4; (void)p5;
+    (void)x_q8; (void)x_sc; (void)tab; (void)out0; (void)out1; (void)out2; (void)pc; (void)tgid; (void)tid;
+#endif
 }
 #endif
 

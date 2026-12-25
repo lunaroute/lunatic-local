@@ -2412,10 +2412,11 @@ impl Engine {
                     }
                     if let ModelGraph::Dory2(d) = graph {
                         let q = d.quant();
+                        let w8 = if d.is_w8a8() { "+w8a8" } else { "" };
                         if q == model::dory2::Dory2Quant::Bf16 {
                             return format!("{rt} (dory2/per_loop, {} loops, max {})", d.default_loops(), d.max_loops());
                         }
-                        return format!("{rt} (dory2/per_loop, {}, {} loops, max {})", q.name(), d.default_loops(), d.max_loops());
+                        return format!("{rt} (dory2/per_loop, {}{w8}, {} loops, max {})", q.name(), d.default_loops(), d.max_loops());
                     }
                     return rt.into();
                 }
@@ -3517,7 +3518,15 @@ impl Engine {
                         // `reusable_prefix_len` was published above. Returns `(emitted, reused)`.
                         #[cfg(target_os = "macos")]
                         ModelGraph::Dory2(d) => {
-                            let (_, c) = d.generate_stream(gpu, ids, max_new, sample, &mut s)?;
+                            let (_, c) = d.generate_stream_spec(
+                                gpu,
+                                ids,
+                                max_new,
+                                sample,
+                                prediction_tokens,
+                                shadow_views,
+                                &mut s,
+                            )?;
                             cached = c;
                         }
                         ModelGraph::Flint(fl) => {
