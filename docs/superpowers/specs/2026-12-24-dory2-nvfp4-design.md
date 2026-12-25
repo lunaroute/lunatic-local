@@ -136,7 +136,7 @@ Public surface, mirroring `glimmer_hf`:
 - `pub fn open_or_build_dory2_hf_cache(dir: &Path, bf16: bool) -> Result<(Gguf, Sidecar)>`
   — returns the synthetic GGUF + sidecar pair, building it when the cache is
   missing or its `lunatic.hf_fingerprint` does not match.
-- `pub fn estimate_dory2_hf_budget(dir: &Path, ctx: usize, max_loops: usize) -> Result<Dory2HfBudget>`
+- `pub fn estimate_dory2_hf_budget(dir: &Path, ctx: usize, bf16: bool) -> Result<Dory2HfBudget>`
   — weight bytes from the shard headers alone (no conversion), KV/state/scratch
   from the existing `dory2::dory2_memory_bytes*` pieces, for `info`.
 
