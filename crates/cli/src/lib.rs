@@ -115,7 +115,7 @@ pub fn render_help(topic: HelpTopic) -> String {
         HelpTopic::Overview => format!(
             "{ver} — High-throughput local LLM/VLM inference & calibrated decision server
 Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86/sm_121a (Linux)
-Architectures: nemochonk (Mistral 5 Nano), hunyuan-dense (Hy-MT3-1.8B, Metal, Vulkan & CUDA), muse-glimmer (Muse Glimmer 1.5, CUDA, Metal & Vulkan), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, dory2 (Dory 2.0 4B, Metal), mmproj ViT
+Architectures: nemochonk (Mistral 5 Nano), hunyuan-dense (Hy-MT3-1.8B, Metal, Vulkan & CUDA), muse-glimmer (Muse Glimmer 1.5, CUDA, Metal & Vulkan), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, dory2 (Dory 2.0 4B, Metal & CUDA), mmproj ViT
 
 USAGE:
   lunatic-local <COMMAND> [OPTIONS]

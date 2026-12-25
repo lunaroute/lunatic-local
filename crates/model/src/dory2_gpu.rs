@@ -21,10 +21,11 @@
 
 use crate::burst_draft::{ShadowBurstDrafter, SpecGovernor};
 use crate::dory2::{
-    dory2_memory_bytes, gdp_dims, tensor_f32, Dory2CondTables, Dory2Config, Dory2KvMode, Dory2LayerKind,
-    Dory2LoopSettings, Dory2Quant, Dory2Visit, DORY2_ANCHOR_RING, DORY2_DEFAULT_CHUNK, DORY2_LAST_LOOP_UNSUPPORTED,
-    L2_EPS,
+    dory2_memory_bytes, gdp_dims, tensor_f32, Dory2CondTables, Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2Quant,
+    Dory2Visit, DORY2_ANCHOR_RING, DORY2_LAST_LOOP_UNSUPPORTED, L2_EPS,
 };
+pub(crate) use crate::dory2::{build_cond_table, CondOffK, LayerOff};
+pub use crate::dory2::{Dory2Opts, DORY2_DEFAULT_CHUNK};
 use crate::sample::{accept_or_resample_f32, argmax, sample as sample_tok, Rng, SampleCfg};
 use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
@@ -370,28 +371,6 @@ pub fn kv_index_fits(caches: usize, ctx: usize, n_kv: usize, head_dim: usize) ->
          context length or LUNATIC_DORY_MAX_LOOPS"
     );
     Ok(())
-}
-
-/// Engine options. `chunk` is the most tokens per prefill batch; lane
-/// buffers are sized for `max_loops` loops at `ctx` tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Dory2Opts {
-    pub ctx: usize,
-    pub loops: usize,
-    pub max_loops: usize,
-    pub kv_mode: Dory2KvMode,
-    pub chunk: usize,
-}
-
-impl Dory2Opts {
-    /// The loop and cache-mode settings from [`Dory2LoopSettings::from_lookup`]
-    /// (the `LUNATIC_DORY_*` variables, read through `lookup`) at `ctx`
-    /// tokens, with the default prefill chunk.
-    pub fn from_lookup(ctx: usize, file_max_loops: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
-        ensure!(ctx >= 1, "context length must be at least 1");
-        let Dory2LoopSettings { loops, max_loops, kv_mode } = Dory2LoopSettings::from_lookup(file_max_loops, lookup)?;
-        Ok(Self { ctx, loops, max_loops, kv_mode, chunk: DORY2_DEFAULT_CHUNK.min(ctx) })
-    }
 }
 
 fn alloc_f32(gpu: &Gpu, len: usize) -> Result<Buf> {
@@ -848,32 +827,6 @@ impl Scratch {
     }
 }
 
-/// Offsets (in floats) of one layer visit's conditioning in the table.
-#[derive(Debug, Clone, Copy)]
-struct LayerOff {
-    gamma: u32,
-    beta: u32,
-    gate: u32,
-    adapter_gate: u32,
-}
-
-struct LoopOff {
-    entry_gamma: u32,
-    entry_beta: u32,
-    input_mix: u32,
-    exit_gate: u32,
-    /// One per recurrent-block layer.
-    layers: Vec<LoopLayerOff>,
-}
-
-type LoopLayerOff = LayerOff;
-
-struct CondOffK {
-    loops: Vec<LoopOff>,
-    /// One per output-block layer.
-    output: Vec<LayerOff>,
-}
-
 struct GdpG {
     proj: Proj,
     out: Proj,
@@ -1015,41 +968,6 @@ pub struct Dory2Gpu {
     spec_gov: SpecGovernor,
 }
 
-/// The conditioning table: every vector for every loop count up to
-/// `max_loops`, and where each one starts.
-fn build_cond_table(cfg: &Dory2Config, tables: &Dory2CondTables, max_loops: usize) -> (Vec<f32>, Vec<CondOffK>) {
-    let mut tab: Vec<f32> = Vec::new();
-    let mut put = |v: &[f32]| -> u32 {
-        let o = tab.len() as u32;
-        tab.extend_from_slice(v);
-        o
-    };
-    let mut out = Vec::with_capacity(max_loops);
-    for k in 1..=max_loops {
-        let ck = tables.for_loops(k);
-        let mut layer = |l: &crate::dory2::Dory2LayerCond| LayerOff {
-            gamma: put(&l.gamma),
-            beta: put(&l.beta),
-            gate: put(&l.gate),
-            adapter_gate: put(&l.adapter_gate),
-        };
-        let mut loops = Vec::with_capacity(k);
-        for lc in &ck.loops {
-            let layers: Vec<LayerOff> = lc.layers.iter().map(&mut layer).collect();
-            loops.push(LoopOff { entry_gamma: 0, entry_beta: 0, input_mix: 0, exit_gate: 0, layers });
-        }
-        let output: Vec<LayerOff> = ck.output.iter().map(&mut layer).collect();
-        for (lo, lc) in loops.iter_mut().zip(&ck.loops) {
-            lo.entry_gamma = put(&lc.entry_gamma);
-            lo.entry_beta = put(&lc.entry_beta);
-            lo.input_mix = if cfg.input_mixing { put(&lc.input_mix) } else { 0 };
-            lo.exit_gate = put(&lc.exit_gate);
-        }
-        out.push(CondOffK { loops, output });
-    }
-    (tab, out)
-}
-
 impl Dory2Gpu {
     pub fn new(gpu: &Gpu, g: &Gguf, qsc: &Sidecar, opts: Dory2Opts) -> Result<Self> {
         Self::new_with_quant(gpu, g, qsc, opts, Dory2Quant::Bf16)
@@ -1078,6 +996,7 @@ impl Dory2Gpu {
         if opts.kv_mode == Dory2KvMode::LastLoop {
             bail!(DORY2_LAST_LOOP_UNSUPPORTED);
         }
+        ensure!(quant != Dory2Quant::Native, "Dory 2 --quant native is only supported by the CUDA engine");
         let cfg = Dory2Config::from_gguf(g)?;
         ensure!(
             (1..=cfg.max_loops).contains(&opts.max_loops),
@@ -1145,13 +1064,13 @@ impl Dory2Gpu {
         }
 
         let trunk_wf = match quant {
-            Dory2Quant::Bf16 => Wfmt::Bf16,
+            Dory2Quant::Bf16 | Dory2Quant::Native => Wfmt::Bf16,
             Dory2Quant::Q8_0 => Wfmt::Q8_0,
             Dory2Quant::Q4_1 => Wfmt::Q4_1,
         };
         // Keep small adapters, `state_update` and `output.weight` in Q8_0 under `--quant q4_1`.
         let fine_wf = match quant {
-            Dory2Quant::Bf16 => Wfmt::Bf16,
+            Dory2Quant::Bf16 | Dory2Quant::Native => Wfmt::Bf16,
             Dory2Quant::Q8_0 | Dory2Quant::Q4_1 => Wfmt::Q8_0,
         };
         let n_mlp = c.layers.iter().filter(|&&k| k == Dory2LayerKind::Mlp).count();

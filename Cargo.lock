@@ -676,6 +676,7 @@ dependencies = [
  "quant",
  "serde",
  "serde_json",
+ "sha2",
  "sidecar",
  "tempfile",
  "tokenizer",
