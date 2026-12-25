@@ -1890,6 +1890,38 @@ Measured on `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf` (`8.24 GiB`, 29 physical
   - **Apple M5 Neural Accelerator (`Apple10+`) `W8A8` prefill (`OP 16 + OP 17`):** Under `--quant q8_0`, `gpu.has_nax()` automatically enables block-32 `int8_t × int8_t -> int32_t` `matmul2d` prefill (`q8_0+w8a8`; override with `LUNATIC_DORY_W8A8=0|1`).
   - See the [Dory 2.0 4B Apple Silicon recipe](../recipes/dory2-4b/dory2-4b-apple-silicon.md) (which also records the earlier M4 Max 64 GB head-to-head against NVIDIA's `llama.cpp` fork).
 
+#### NVIDIA DGX Spark (`GB10`, 128 GB UMA, `sm_121a`, 48 SMs, `233.5 GB/s` LPDDR5x)
+
+Measured via `crates/cuda/tests/dory2_real.rs` (`--ctx 32768`, `chunk 512`, `temperature: 0`, 1 slot, `per_loop` KV) on NVIDIA's `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf` (`7.7 GiB`) and official `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` HF directory (`3.3 GiB`, mixed `NVFP4`/`MXFP8`/`BF16`, imported once into `.lunatic-dory2-v2.{gguf,qsc}`).
+
+| Weights (VRAM @ 32K) | `K` | Prefill 512 / 4096 (tok/s) | `M = 1` decode full-logits / greedy `Q8P` (tok/s) | Cold / warm TTFT (ms) |
+|---|---:|---:|---:|---:|
+| BF16 GGUF (`11.5 GiB`) | `1` | `4,876` / **`5,010`** | **`40.0`** | `105` / `26` |
+| BF16 GGUF (`11.5 GiB`) | `2` | `3,351` / **`3,433`** | **`28.4`** | `153` / `38` |
+| BF16 GGUF (`11.5 GiB`) | `3` | `2,518` / **`2,565`** | **`22.0`** | `203` / `48` |
+| BF16 GGUF (`11.5 GiB`) | `4` | `2,071` / **`2,011`** | **`17.8`** | `247` / `59` |
+| NVFP4 cache (`6.3 GiB`) | `1` | `8,544` / **`8,894`** | `89.2` / **`97.6`** | `60` / `13` |
+| NVFP4 cache (`6.3 GiB`) | `2` | `5,765` / **`5,575`** | `60.2` / **`66.4`** | `89` / `17` |
+| NVFP4 cache (`6.3 GiB`) | `3` | `4,383` / **`4,443`** | `48.3` / **`50.3`** | `117` / `23` |
+| NVFP4 cache (`6.3 GiB`) | `4` | `3,482` / **`3,546`** | `39.2` / **`40.5`** | `147` / `29` |
+
+Long-context sweep & mid-context NIAH on the NVFP4 cache (`K = 2` default, greedy `Q8P`, `16` decode steps after prefill):
+
+| Context (`--ctx`) | Prompt tokens | `K` | Prefill tok/s | Prefill time | `M = 1` decode @ ctx (tok/s) | NIAH |
+|---:|---:|---:|---:|---:|---:|---|
+| `8,192` | `7,261` | `2` | `5,370` | `1.35 s` | `59.8` | PASS |
+| `16,384` | `15,261` | `2` | `5,201` | `2.93 s` | `55.6` | PASS |
+| `32,768` | `31,261` | `1` / `2` / `4` | `7,084` / `4,696` / `2,777` | `4.41` / `6.66` / `11.26 s` | `71.7` / `48.8` / `29.8` | PASS |
+| `65,536` | `63,261` | `2` | `3,953` | `16.00 s` | `39.4` | PASS |
+| `131,072` | `127,261` | `2` | `3,018` | `42.17 s` | `28.1` | PASS |
+| `262,144` | `255,261` | `2` | `2,111` | `120.92 s` | `17.9` | PASS |
+
+- **Exact parity:** BF16 GGUF matches NVIDIA's `llama.cpp` fixture **`288/288` greedy steps across `K = 2, 4`** (`0` failures, `0` near ties, worst `|logprob err| = 0.0100`); NVFP4 cache passes **8/8 NIAH** through the full `262,144`-token trained limit and matches `32/32` greedy tokens on the 900-token `chat_long_loops2` prompt.
+- **Hardware-wall roofline (`crates/cuda/src/dory2.rs` + `crates/cuda/cu/dory2_ops.cu`, 0 `ptxas` spills across all 20 kernels on `sm_86`/`sm_120a`/`sm_121a`):**
+  - **M=1 decode** hits **85%** of GB10's zero-overhead weight-only LPDDR5x ceiling (`10.24 ms` vs `8.68 ms` floor at `K = 1`; `15.07 ms` vs `12.60 ms` at `K = 2`): `Q8` @ `98–102%`, `NVFP4` @ `90–94%` (merged same-format projection groups with deferred `part_scales`), `Q8P` screened `lm_head` @ `104%`, `d2_bf16_gemv_f32x` @ `90%`, `d2_ffn_down_sparse_q8` (`Q8_0` transposed `ReLU²`-sparse MLP), `d2_gdp_recur_m1` (`512` threads, `4.9 µs` L2-bound), `d2_adapter_up_add_q8` (fuses `EMIT` + `Q8` GEMV + `RESID`, eliminating 98 graph nodes/tok at `K = 2`), and `d2_attn_decode_hd128_g3` (`100%` of `233.5 GB/s` on f16 KV at `32K–256K`).
+  - **Prefill** runs Blackwell `W4A4` `OMMA.16864` (~`180 TFLOPS`), fused bit-exact `d2_relu2_nvfp4_sm120` (>100% DRAM roof via L2), time-tiled `d2_gdp_conv` (`T = 32`, `92.5%` of DRAM roof), 256-thread `d2_gdp_recur_fast`, single-pass register-cached `DORY2_OP_RESID_NORM`, and 2-stage `cp.async.cg` direct-F16 `HMMA.16816` `gl_attn_prefill_tc` (identity gate).
+  - See the [Dory 2.0 4B DGX Spark recipe](../recipes/dory2-4b/dory2-4b-dgx-spark.md).
+
 ## Development & Testing
 
 ```bash

@@ -1165,7 +1165,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: DORY2_HW,
-                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; CUDA engine (sm_121a) tested on NVIDIA GB10 with synthetic checkpoints.",
+                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; CUDA engine (sm_121a) verified on NVIDIA GB10 (288/288 llama.cpp parity).",
             },
             QuantEntry {
                 name: "NVFP4 (mixed)",
@@ -1835,7 +1835,7 @@ mod tests {
         assert_eq!(m.arch, "dory2");
         assert_eq!(m.kind, ModelKind::Llm);
         assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26"));
-        assert!(m.quants[0].notes.contains("CUDA engine (sm_121a) tested on NVIDIA GB10 with synthetic checkpoints."));
+        assert!(m.quants[0].notes.contains("CUDA engine (sm_121a) verified on NVIDIA GB10 (288/288 llama.cpp parity)."));
         assert_eq!(m.quants.len(), 2);
         assert_eq!(m.quants[0].name, "BF16");
         assert!(!m.quants[0].recommended);
