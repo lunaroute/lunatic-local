@@ -1,14 +1,21 @@
 //! NVIDIA `Dory2.0-4B-NVFP4` HF checkpoint importer: directory detection,
-//! header-only scan and the synthetic GGUF metadata the Dory 2 engine reads.
+//! header-only scan, the synthetic GGUF metadata the Dory 2 engine reads, and
+//! the `--bf16` GGUF + `.qsc` cache pair.
 
-use anyhow::{bail, Context, Result};
+use crate::nemochonk_config::{e4m3_to_f32, mxfp4_e2m1_to_f32, ue8m0_to_f32};
+use crate::safetensors::{Dtype, Safetensors};
+use anyhow::{bail, ensure, Context, Result};
+use gguf::{Gguf, GgufType};
+use half::bf16;
+use quant::Canonical;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sidecar::{Entry, Sidecar, SidecarHeader, MAGIC, VERSION};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
-
-use crate::safetensors::Dtype;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
 
 /// `config.json` with `model_type == "dory2"` or a `Dory2ForCausalLM` architecture entry.
 pub fn is_dory2_hf_dir(dir: &Path) -> bool {
@@ -366,6 +373,583 @@ fn eos_token_id(dir: &Path) -> Option<u32> {
     let v = root.get("eos_token_id")?;
     let id = v.as_u64().or_else(|| v.as_array()?.first()?.as_u64())?;
     u32::try_from(id).ok()
+}
+
+// ---------------------------------------------------------------------------
+// `--bf16` cache pair
+// ---------------------------------------------------------------------------
+
+const CACHE_TAG_BF16: &str = "bf16";
+const CACHE_STEM: &str = ".lunatic-dory2-v1";
+const SIDECAR_ALIGN: u64 = 4096;
+const GGUF_ALIGN: u64 = 32;
+
+/// Cache paths the `bf16` flag selects for `dir` (the files are an implementation detail).
+pub fn dory2_hf_cache_paths(dir: &Path, bf16: bool) -> Result<(PathBuf, PathBuf)> {
+    let cache_dir = resolve_cache_dir(dir)?;
+    let eff_bf16 = effective_bf16_flag(bf16);
+    let stem = if eff_bf16 { format!("{CACHE_STEM}-bf16") } else { CACHE_STEM.to_string() };
+    Ok((cache_dir.join(format!("{stem}.gguf")), cache_dir.join(format!("{stem}.qsc"))))
+}
+
+/// Open an up-to-date Dory 2 HF cache pair, or build it from `dir`.
+pub fn open_or_build_dory2_hf_cache(dir: &Path, bf16: bool) -> Result<(Gguf, Sidecar)> {
+    let eff_bf16 = effective_bf16_flag(bf16);
+    if !eff_bf16 {
+        bail!("native NVFP4 cache is not implemented yet");
+    }
+    let fingerprint = cache_fingerprint(dir, CACHE_TAG_BF16, eff_bf16)?;
+    let fp_hex = sha256_hex(&fingerprint);
+    let (gguf_path, qsc_path) = dory2_hf_cache_paths(dir, eff_bf16)?;
+
+    if let Ok(g) = Gguf::open(&gguf_path) {
+        if g.meta.get_str("lunatic.hf_fingerprint") == Some(fp_hex.as_str()) {
+            if let Ok(sc) = Sidecar::open(&qsc_path) {
+                return Ok((g, sc));
+            }
+        }
+    }
+
+    let headers = scan_hf_headers(dir)?;
+    let st = Safetensors::open_dir(dir)?;
+    let plan = plan_bf16(dir, &headers, &fp_hex)?;
+    write_cache_files(&st, &plan, &fingerprint, &gguf_path, &qsc_path)?;
+    let g = Gguf::open(&gguf_path).with_context(|| format!("open {}", gguf_path.display()))?;
+    let sc = Sidecar::open(&qsc_path).with_context(|| format!("open {}", qsc_path.display()))?;
+    Ok((g, sc))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn align_up(v: u64, a: u64) -> u64 {
+    v.div_ceil(a) * a
+}
+
+fn tmp_sibling(path: &Path) -> PathBuf {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("cache");
+    path.with_file_name(format!("{name}.pid-{}-{seq}.tmp", std::process::id()))
+}
+
+fn dir_writable(dir: &Path) -> bool {
+    if std::fs::metadata(dir).map(|m| m.permissions().readonly()).unwrap_or(true) {
+        return false;
+    }
+    static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = dir.join(format!(".lunatic-write-probe-{}-{seq}", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn dir_path_hash(dir: &Path) -> String {
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut h = Sha256::new();
+    h.update(canon.to_string_lossy().as_bytes());
+    sha256_hex(&h.finalize()[..8])
+}
+
+/// Checkpoint dir when writable, else `$LUNATIC_QSC_CACHE_DIR` / XDG / `/tmp` (as `glimmer_hf`).
+fn resolve_cache_dir(dir: &Path) -> Result<PathBuf> {
+    if let Ok(override_dir) = std::env::var("LUNATIC_QSC_CACHE_DIR") {
+        if !override_dir.trim().is_empty() {
+            let p = PathBuf::from(override_dir).join(dir_path_hash(dir));
+            std::fs::create_dir_all(&p).with_context(|| format!("create {}", p.display()))?;
+            return Ok(p);
+        }
+    }
+    if dir_writable(dir) {
+        return Ok(dir.to_path_buf());
+    }
+    let base = match std::env::var("XDG_CACHE_HOME") {
+        Ok(x) if !x.trim().is_empty() => PathBuf::from(x).join("lunatic-local").join("qsc-cache"),
+        _ => {
+            let uid = unsafe { libc::getuid() };
+            PathBuf::from(format!("/tmp/lunatic-qsc-cache-{uid}"))
+        }
+    };
+    let p = base.join(dir_path_hash(dir));
+    std::fs::create_dir_all(&p).with_context(|| format!("create {}", p.display()))?;
+    Ok(p)
+}
+
+fn effective_bf16_flag(bf16: bool) -> bool {
+    bf16 || std::env::var("LUNATIC_HF_BF16").ok().as_deref() == Some("1")
+}
+
+/// SHA-256 over `config.json`, `tokenizer.json` and every `*.safetensors` `(name, len, mtime_ns)`,
+/// plus the format tag and the bf16 bit (same inputs as `glimmer_hf::cache_fingerprint`).
+fn cache_fingerprint(dir: &Path, format_tag: &str, eff_bf16: bool) -> Result<[u8; 32]> {
+    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read model dir {}", dir.display()))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != "config.json" && name != "tokenizer.json" && !name.ends_with(".safetensors") {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        let mtime_ns =
+            (meta.mtime() as u128) * 1_000_000_000 + (meta.mtime_nsec() as u128).clamp(0, 999_999_999);
+        entries.push((name, meta.len(), mtime_ns));
+    }
+    ensure!(!entries.is_empty(), "{}: no config.json or *.safetensors", dir.display());
+    entries.sort();
+    let mut h = Sha256::new();
+    h.update(format_tag.as_bytes());
+    h.update([u8::from(eff_bf16)]);
+    for (name, len, mtime) in entries {
+        h.update((name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
+        h.update(len.to_le_bytes());
+        h.update(mtime.to_le_bytes());
+    }
+    Ok(h.finalize().into())
+}
+
+/// Appendix A: HF tensor name → GGUF tensor name.
+fn gguf_tensor_name(hf: &str) -> Option<String> {
+    const GLOBAL: &[(&str, &str)] = &[
+        ("model.embed_tokens.weight", "token_embd.weight"),
+        ("lm_head.weight", "output.weight"),
+        ("model.norm_f.weight", "output_norm.weight"),
+        ("model.loop_conditioner.mlp.0.weight", "loop_cond_up.weight"),
+        ("model.loop_conditioner.mlp.0.bias", "loop_cond_up.bias"),
+        ("model.loop_conditioner.mlp.2.weight", "loop_cond_down.weight"),
+        ("model.loop_conditioner.mlp.2.bias", "loop_cond_down.bias"),
+        ("model.loop_seam.entry_norm.weight", "loop_entry_norm.weight"),
+        ("model.loop_seam.entry_gamma.weight", "loop_entry_gamma.weight"),
+        ("model.loop_seam.entry_gamma.bias", "loop_entry_gamma.bias"),
+        ("model.loop_seam.entry_beta.weight", "loop_entry_beta.weight"),
+        ("model.loop_seam.entry_beta.bias", "loop_entry_beta.bias"),
+        ("model.loop_seam.exit_gate.weight", "loop_exit_gate.weight"),
+        ("model.loop_seam.exit_gate.bias", "loop_exit_gate.bias"),
+        ("model.loop_seam.input_mix.weight", "loop_input_mix.weight"),
+        ("model.loop_seam.input_mix.bias", "loop_input_mix.bias"),
+        ("model.state_update.proj.weight", "state_update.weight"),
+        ("model.state_update.proj.bias", "state_update.bias"),
+        ("model.state_update.base_alpha_raw", "state_alpha.weight"),
+    ];
+    const LAYER_TAILS: &[(&str, &str)] = &[
+        ("norm.weight", "attn_norm.weight"),
+        ("mixer.q_proj.weight", "attn_q.weight"),
+        ("mixer.k_proj.weight", "attn_k.weight"),
+        ("mixer.v_proj.weight", "attn_v.weight"),
+        ("mixer.o_proj.weight", "attn_output.weight"),
+        ("mixer.z_proj.weight", "attn_gate.weight"),
+        ("mixer.up_proj.weight", "ffn_up.weight"),
+        ("mixer.down_proj.weight", "ffn_down.weight"),
+        ("mixer.out_proj.weight", "ssm_out.weight"),
+        ("mixer.a_proj.weight", "ssm_alpha.weight"),
+        ("mixer.b_proj.weight", "ssm_beta.weight"),
+        ("mixer.A_log", "ssm_a"),
+        ("mixer.dt_bias", "ssm_dt.bias"),
+        ("mixer.conv1d.weight", "ssm_conv1d.weight"),
+        ("mixer.norm.weight", "ssm_norm.weight"),
+        ("loop_conditioning.gamma_head.weight", "loop_gamma.weight"),
+        ("loop_conditioning.gamma_head.bias", "loop_gamma.bias"),
+        ("loop_conditioning.beta_head.weight", "loop_beta.weight"),
+        ("loop_conditioning.beta_head.bias", "loop_beta.bias"),
+        ("loop_conditioning.gate_head.weight", "loop_gate.weight"),
+        ("loop_conditioning.gate_head.bias", "loop_gate.bias"),
+        ("loop_conditioning.adapter_gate.weight", "loop_adapter_gate.weight"),
+        ("loop_conditioning.adapter_gate.bias", "loop_adapter_gate.bias"),
+        ("loop_conditioning.down_proj.weight", "loop_adapter_down.weight"),
+        ("loop_conditioning.up_proj.weight", "loop_adapter_up.weight"),
+    ];
+    if let Some(&(_, g)) = GLOBAL.iter().find(|(h, _)| *h == hf) {
+        return Some(g.to_string());
+    }
+    let rest = hf.strip_prefix("model.layers.")?;
+    let (p, tail) = rest.split_once('.')?;
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let &(_, g) = LAYER_TAILS.iter().find(|(h, _)| *h == tail)?;
+    Some(format!("blk.{p}.{g}"))
+}
+
+/// Matrices `MatW::upload` reads: they live in the `.qsc` sidecar. Everything else the
+/// engine reads through `tensor_f32` or the host mapping is a GGUF payload.
+fn is_sidecar_matrix(gguf: &str) -> bool {
+    if matches!(gguf, "output.weight" | "state_update.weight") {
+        return true;
+    }
+    let Some(rest) = gguf.strip_prefix("blk.") else {
+        return false;
+    };
+    let Some((_, tail)) = rest.split_once('.') else {
+        return false;
+    };
+    matches!(
+        tail,
+        "attn_q.weight"
+            | "attn_k.weight"
+            | "attn_v.weight"
+            | "attn_output.weight"
+            | "attn_gate.weight"
+            | "ssm_out.weight"
+            | "ssm_alpha.weight"
+            | "ssm_beta.weight"
+            | "ffn_up.weight"
+            | "ffn_down.weight"
+            | "loop_adapter_down.weight"
+            | "loop_adapter_up.weight"
+    )
+}
+
+fn encode_kv(kvs: &[(String, Kv)]) -> (Vec<u8>, u64) {
+    fn put_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    let mut buf = Vec::new();
+    for (key, val) in kvs {
+        put_str(&mut buf, key);
+        match val {
+            Kv::Str(s) => {
+                buf.extend_from_slice(&8u32.to_le_bytes());
+                put_str(&mut buf, s);
+            }
+            Kv::U32(x) => {
+                buf.extend_from_slice(&4u32.to_le_bytes());
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            Kv::F32(x) => {
+                buf.extend_from_slice(&6u32.to_le_bytes());
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            Kv::Bool(x) => {
+                buf.extend_from_slice(&7u32.to_le_bytes());
+                buf.push(u8::from(*x));
+            }
+            Kv::StrArr(vals) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&8u32.to_le_bytes());
+                buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+                for s in vals {
+                    put_str(&mut buf, s);
+                }
+            }
+        }
+    }
+    (buf, kvs.len() as u64)
+}
+
+struct GgufPlan {
+    name: String,
+    dims: Vec<u64>,
+    ty: GgufType,
+    payload_len: Option<usize>,
+    offset: u64,
+}
+
+fn gguf_header_body(kv: &[u8], kv_n: u64, plans: &[GgufPlan], file_len: u64) -> Vec<u8> {
+    let mut h = Vec::new();
+    h.extend_from_slice(b"GGUF");
+    h.extend_from_slice(&3u32.to_le_bytes());
+    h.extend_from_slice(&(plans.len() as u64).to_le_bytes());
+    h.extend_from_slice(&kv_n.to_le_bytes());
+    h.extend_from_slice(kv);
+    for p in plans {
+        h.extend_from_slice(&(p.name.len() as u64).to_le_bytes());
+        h.extend_from_slice(p.name.as_bytes());
+        h.extend_from_slice(&(p.dims.len() as u32).to_le_bytes());
+        for &d in &p.dims {
+            h.extend_from_slice(&d.to_le_bytes());
+        }
+        let ty_id = match p.ty {
+            GgufType::Bf16 => 30u32,
+            other => panic!("unsupported cache GGUF tensor type {}", other.name()),
+        };
+        h.extend_from_slice(&ty_id.to_le_bytes());
+        let off = if p.payload_len.is_some() { p.offset } else { file_len };
+        h.extend_from_slice(&off.to_le_bytes());
+    }
+    h
+}
+
+struct Planned {
+    hf: String,
+    gguf: String,
+    /// GGUF dims (`[cols, rows]` for a matrix).
+    dims: Vec<u64>,
+    sidecar: bool,
+    /// HF `[cd, 1, K]` → GGUF `[K, cd]`.
+    conv1d: bool,
+}
+
+struct CachePlan {
+    kv: Vec<u8>,
+    kv_n: u64,
+    planned: Vec<Planned>,
+}
+
+fn plan_bf16(dir: &Path, headers: &HfHeaders, fp_hex: &str) -> Result<CachePlan> {
+    let mut kvs = hf_metadata(dir, headers)?;
+    kvs.push(("lunatic.hf_fingerprint".to_string(), Kv::Str(fp_hex.to_string())));
+    let (kv, kv_n) = encode_kv(&kvs);
+
+    let mut planned: Vec<Planned> = Vec::new();
+    for (hf, hdr) in &headers.map {
+        if hf.ends_with(".weight_scale") || hf.ends_with(".weight_scale_2") {
+            continue;
+        }
+        let gguf = gguf_tensor_name(hf).with_context(|| format!("{hf}: unrecognised HF tensor"))?;
+        if !matches!(hdr.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32 | Dtype::U8 | Dtype::F8E4M3) {
+            bail!("{hf}: unsupported tensor dtype {:?}", hdr.dtype);
+        }
+        let sidecar = is_sidecar_matrix(&gguf);
+        let conv1d = hf.ends_with(".mixer.conv1d.weight");
+        let (dims, cols) = if conv1d {
+            ensure!(
+                hdr.shape.len() == 3 && hdr.shape[1] == 1,
+                "{hf}: conv1d weight has shape {:?}, expected [cd, 1, K]",
+                hdr.shape
+            );
+            (vec![hdr.shape[2] as u64, hdr.shape[0] as u64], None)
+        } else if hdr.dtype == Dtype::U8 {
+            // NVFP4 stores two weights per byte.
+            ensure!(hdr.shape.len() == 2, "{hf}: NVFP4 weight has shape {:?}, not a matrix", hdr.shape);
+            let cols = hdr.shape[1] * 2;
+            (vec![cols as u64, hdr.shape[0] as u64], Some(cols))
+        } else {
+            ensure!(
+                (1..=2).contains(&hdr.shape.len()),
+                "{hf}: unexpected tensor shape {:?}",
+                hdr.shape
+            );
+            let dims = hdr.shape.iter().rev().map(|&d| d as u64).collect();
+            let cols = if hdr.shape.len() == 2 { Some(hdr.shape[1]) } else { None };
+            (dims, cols)
+        };
+        if sidecar {
+            let cols = cols.with_context(|| format!("{hf}: sidecar tensor is not a matrix"))?;
+            ensure!(cols % 32 == 0, "{hf}: matrix width {cols} is not a multiple of 32");
+        }
+        planned.push(Planned { hf: hf.clone(), gguf, dims, sidecar, conv1d });
+    }
+    Ok(CachePlan { kv, kv_n, planned })
+}
+
+/// ModelOpt NVFP4 (`e2m1[code] * e4m3(scale_byte) * weight_scale_2`) row-major f32 values.
+fn dequant_nvfp4(st: &Safetensors, hf: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    ensure!(shape.len() == 2, "{hf}: NVFP4 weight is not a matrix");
+    let (rows, cols) = (shape[0], shape[1] * 2);
+    ensure!(cols % 16 == 0, "{hf}: NVFP4 width {cols} is not a multiple of 16");
+    let base = hf.strip_suffix(".weight").unwrap_or(hf);
+    let (v, codes) = st.raw(hf)?;
+    ensure!(v.dtype == Dtype::U8, "{hf}: NVFP4 weight is {:?}, not U8", v.dtype);
+    let (sv, scales) = st
+        .raw(&format!("{base}.weight_scale"))
+        .with_context(|| format!("{hf}: missing NVFP4 weight_scale"))?;
+    ensure!(sv.dtype == Dtype::F8E4M3, "{base}.weight_scale is {:?}, not F8_E4M3", sv.dtype);
+    ensure!(
+        sv.shape == [rows, cols / 16],
+        "{base}.weight_scale has shape {:?}, expected [{rows}, {}]",
+        sv.shape,
+        cols / 16
+    );
+    let (s2v, s2_raw) = st
+        .raw(&format!("{base}.weight_scale_2"))
+        .with_context(|| format!("{hf}: missing NVFP4 weight_scale_2"))?;
+    ensure!(s2v.dtype == Dtype::F32, "{base}.weight_scale_2 is {:?}, not F32", s2v.dtype);
+    ensure!(
+        s2v.shape.is_empty() || s2v.shape == [1],
+        "{base}.weight_scale_2 has shape {:?}, expected a scalar",
+        s2v.shape
+    );
+    ensure!(s2_raw.len() >= 4, "{base}.weight_scale_2 is truncated");
+    let s2 = f32::from_le_bytes(s2_raw[..4].try_into().unwrap());
+    let mut out = vec![0f32; rows * cols];
+    for r in 0..rows {
+        for g in 0..cols / 16 {
+            let sc = e4m3_to_f32(scales[r * (cols / 16) + g]) * s2;
+            let pg = &codes[r * (cols / 2) + g * 8..][..8];
+            for k in 0..4 {
+                out[r * cols + g * 16 + 2 * k] = mxfp4_e2m1_to_f32(pg[k] & 0xF) * sc;
+                out[r * cols + g * 16 + 2 * k + 1] = mxfp4_e2m1_to_f32(pg[k] >> 4) * sc;
+                out[r * cols + g * 16 + 8 + 2 * k] = mxfp4_e2m1_to_f32(pg[4 + k] & 0xF) * sc;
+                out[r * cols + g * 16 + 9 + 2 * k] = mxfp4_e2m1_to_f32(pg[4 + k] >> 4) * sc;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// MXFP8 (`e4m3[code] * 2^(ue8m0 - 127)`) row-major f32 values.
+fn dequant_mxfp8(st: &Safetensors, hf: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    ensure!(shape.len() == 2, "{hf}: MXFP8 weight is not a matrix");
+    let (rows, cols) = (shape[0], shape[1]);
+    ensure!(cols % 32 == 0, "{hf}: MXFP8 width {cols} is not a multiple of 32");
+    let base = hf.strip_suffix(".weight").unwrap_or(hf);
+    let (v, codes) = st.raw(hf)?;
+    ensure!(v.dtype == Dtype::F8E4M3, "{hf}: MXFP8 weight is {:?}, not F8_E4M3", v.dtype);
+    let (sv, scales) = st
+        .raw(&format!("{base}.weight_scale"))
+        .with_context(|| format!("{hf}: missing MXFP8 weight_scale"))?;
+    ensure!(sv.dtype == Dtype::U8, "{base}.weight_scale is {:?}, not U8", sv.dtype);
+    ensure!(
+        sv.shape == [rows, cols / 32],
+        "{base}.weight_scale has shape {:?}, expected [{rows}, {}]",
+        sv.shape,
+        cols / 32
+    );
+    Ok(codes
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| e4m3_to_f32(b) * ue8m0_to_f32(scales[i / 32]))
+        .collect())
+}
+
+/// GGUF-layout BF16 bytes of one planned tensor.
+fn load_bf16_bytes(st: &Safetensors, p: &Planned) -> Result<Vec<u8>> {
+    let (v, _) = st.raw(&p.hf).with_context(|| format!("read HF tensor {}", p.hf))?;
+    let vals = match v.dtype {
+        Dtype::Bf16 | Dtype::F16 | Dtype::F32 => st.read_f32(&p.hf)?,
+        Dtype::U8 => dequant_nvfp4(st, &p.hf, &v.shape)?,
+        Dtype::F8E4M3 => dequant_mxfp8(st, &p.hf, &v.shape)?,
+        other => bail!("{}: unsupported tensor dtype {other:?}", p.hf),
+    };
+    let vals: Vec<f32> = if p.conv1d {
+        let (cd, k) = (v.shape[0], v.shape[2]);
+        let mut out = Vec::with_capacity(vals.len());
+        for kk in 0..k {
+            for c in 0..cd {
+                out.push(vals[c * k + kk]);
+            }
+        }
+        out
+    } else {
+        vals
+    };
+    ensure!(
+        vals.len() as u64 == p.dims.iter().product::<u64>(),
+        "{}: {} values for dims {:?}",
+        p.hf,
+        vals.len(),
+        p.dims
+    );
+    Ok(vals.iter().flat_map(|&x| bf16::from_f32(x).to_bits().to_le_bytes()).collect())
+}
+
+fn write_cache_files(
+    st: &Safetensors,
+    plan: &CachePlan,
+    fingerprint: &[u8; 32],
+    gguf_path: &Path,
+    qsc_path: &Path,
+) -> Result<()> {
+    let mut gguf_plans: Vec<GgufPlan> = Vec::with_capacity(plan.planned.len());
+    for p in &plan.planned {
+        let elems: u64 = p.dims.iter().product();
+        gguf_plans.push(GgufPlan {
+            name: p.gguf.clone(),
+            dims: p.dims.clone(),
+            ty: GgufType::Bf16,
+            payload_len: (!p.sidecar).then_some(elems as usize * 2),
+            offset: 0,
+        });
+    }
+    let mut hdr = SidecarHeader {
+        magic: MAGIC,
+        version: VERSION,
+        align: SIDECAR_ALIGN,
+        data_start: 0,
+        src_size: 0,
+        src_mtime_ns: 0,
+        src_inode: 0,
+        src_sha256: *fingerprint,
+        hparams_fp: *fingerprint,
+        tensors: plan
+            .planned
+            .iter()
+            .filter(|p| p.sidecar)
+            .map(|p| Entry::new(p.gguf.clone(), Canonical::Bf16, p.dims.clone()))
+            .collect(),
+        bundles: Vec::new(),
+    };
+    let sc_data_start = align_up(hdr.to_bytes().len() as u64, SIDECAR_ALIGN);
+    hdr.data_start = sc_data_start;
+    let mut codes_at = sc_data_start;
+    for e in hdr.tensors.iter_mut() {
+        codes_at = align_up(codes_at, SIDECAR_ALIGN);
+        e.codes_off = codes_at;
+        codes_at += e.codes_len;
+    }
+    let params_at = align_up(codes_at, SIDECAR_ALIGN);
+    for e in hdr.tensors.iter_mut() {
+        e.params_off = params_at;
+    }
+    let qsc_total = align_up(codes_at.max(params_at), SIDECAR_ALIGN);
+
+    let probe_hdr_len = gguf_header_body(&plan.kv, plan.kv_n, &gguf_plans, 0).len() as u64;
+    let gg_data_start = align_up(probe_hdr_len, GGUF_ALIGN);
+    let mut cursor = 0u64;
+    for p in gguf_plans.iter_mut() {
+        if let Some(len) = p.payload_len {
+            cursor = align_up(cursor, GGUF_ALIGN);
+            p.offset = cursor;
+            cursor += len as u64;
+        }
+    }
+    let gguf_file_len = gg_data_start + align_up(cursor, GGUF_ALIGN);
+    let mut gguf_header = gguf_header_body(&plan.kv, plan.kv_n, &gguf_plans, gguf_file_len);
+    gguf_header.resize(gg_data_start as usize, 0);
+
+    let qsc_tmp = tmp_sibling(qsc_path);
+    let gguf_tmp = tmp_sibling(gguf_path);
+    let res = (|| -> Result<()> {
+        let fq = File::create(&qsc_tmp).with_context(|| format!("create {}", qsc_tmp.display()))?;
+        fq.set_len(qsc_total)?;
+        fq.write_all_at(&hdr.to_bytes(), 0)?;
+        let fg = File::create(&gguf_tmp).with_context(|| format!("create {}", gguf_tmp.display()))?;
+        fg.set_len(gguf_file_len)?;
+        fg.write_all_at(&gguf_header, 0)?;
+
+        let mut sc_i = 0usize;
+        for (p, gp) in plan.planned.iter().zip(&gguf_plans) {
+            let bytes = load_bf16_bytes(st, p)?;
+            if p.sidecar {
+                let e = &hdr.tensors[sc_i];
+                ensure!(
+                    bytes.len() as u64 == e.codes_len,
+                    "{}: {} BF16 bytes for sidecar entry {} ({} dims {:?})",
+                    p.hf,
+                    bytes.len(),
+                    e.name,
+                    e.codes_len,
+                    e.dims
+                );
+                fq.write_all_at(&bytes, e.codes_off)?;
+                sc_i += 1;
+            } else {
+                fg.write_all_at(&bytes, gg_data_start + gp.offset)?;
+            }
+        }
+        fq.sync_all()?;
+        fg.sync_all()?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            std::fs::rename(&qsc_tmp, qsc_path).with_context(|| format!("rename {}", qsc_path.display()))?;
+            std::fs::rename(&gguf_tmp, gguf_path).with_context(|| format!("rename {}", gguf_path.display()))?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&qsc_tmp);
+            let _ = std::fs::remove_file(&gguf_tmp);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
