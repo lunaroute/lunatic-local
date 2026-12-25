@@ -170,8 +170,11 @@ Rule for the two kinds (state it once, apply uniformly):
 
 - **Sidecar tensors** are exactly the ones `MatW::upload` reads: the per-layer
   `attn_q/k/v/output`, `attn_gate`, `ssm_out`, `ssm_alpha`, `ssm_beta`,
-  `ffn_up`, `ffn_down`, `loop_adapter_{down,up}`, `state_update`,
-  `output.weight`. Everything else is written as an ordinary GGUF payload:
+  `ffn_up`, `ffn_down`, `output.weight`. (`state_update.weight` and
+  `loop_adapter_{down,up}.weight` look like matrices but the engine reads them
+  through `tensor_f32` (`dory2.rs:808-836`, `dory2_gpu.rs:1336`), so they are
+  GGUF payloads, like the conditioning tensors below.) Everything else is
+  written as an ordinary GGUF payload:
   - `token_embd.weight` — BF16 payload (the engine reads it from the host
     mapping).
   - All 1-D tensors, biases, `ssm_conv1d.weight`, `state_alpha.weight` —
