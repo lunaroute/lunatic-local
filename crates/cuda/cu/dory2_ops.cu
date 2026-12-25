@@ -128,12 +128,19 @@ LF_DEV float d2_softplus(float x) { return x > 20.f ? x : log1pf(expf(x)); }
 LF_DEV float d2_sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
 LF_DEV float d2_silu(float x) { return x / (1.f + expf(-x)); }
 
+LF_DEV void d2_load8(const float* p, int64_t off, float (&o)[8]) {
+    const float4 a0 = *(const float4*)(p + off);
+    const float4 a1 = *(const float4*)(p + off + 4);
+    o[0] = a0.x; o[1] = a0.y; o[2] = a0.z; o[3] = a0.w;
+    o[4] = a1.x; o[5] = a1.y; o[6] = a1.z; o[7] = a1.w;
+}
+
 // Write one 8-element chunk: optional f32 value, BF16, and the `Q8_1_16`
 // activation layout `QscLinear` reads (one `(d, d * sum16)` `float2` per 16
 // elements; the amax of the enclosing 32-element block is shared by the four
 // lanes that hold it). `off` is the flat element offset (multiple of 8); with
-// `valid` false every store is skipped, but the warp shuffles still run so a
-// partial block converges.
+// `valid` false every store is skipped, while warp shuffles only run when
+// `dst_q8 && dst_ds` (uniform across the warp).
 LF_DEV void d2_emit8(
     const float (&v)[8],
     int64_t off,
@@ -143,17 +150,15 @@ LF_DEV void d2_emit8(
     int8_t* dst_q8,
     float2* dst_ds
 ) {
-    bf16_t b[8];
-    float f[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        b[i] = lf_tobf(v[i]);
-        f[i] = lf_bf(b[i]);
-    }
     if (valid && dst_f32) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) dst_f32[off + i] = v[i];
+        *(float4*)(dst_f32 + off)     = make_float4(v[0], v[1], v[2], v[3]);
+        *(float4*)(dst_f32 + off + 4) = make_float4(v[4], v[5], v[6], v[7]);
     }
+    const bool want_q8 = (dst_q8 != nullptr) && (dst_ds != nullptr);
+    if (!dst_bf16 && !want_q8) return;
+    bf16_t b[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) b[i] = lf_tobf(v[i]);
     if (valid && dst_bf16) {
         uint4 p;
         p.x = (uint32_t)__bfloat16_as_ushort(b[0]) | ((uint32_t)__bfloat16_as_ushort(b[1]) << 16);
@@ -162,9 +167,14 @@ LF_DEV void d2_emit8(
         p.w = (uint32_t)__bfloat16_as_ushort(b[6]) | ((uint32_t)__bfloat16_as_ushort(b[7]) << 16);
         *(uint4*)(dst_bf16 + off) = p;
     }
+    if (!want_q8) return;
+    float f[8];
     float amax = 0.f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(f[i]));
+    for (int i = 0; i < 8; ++i) {
+        f[i] = lf_bf(b[i]);
+        amax = fmaxf(amax, fabsf(f[i]));
+    }
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
     float d = amax / 127.f;
@@ -177,7 +187,7 @@ LF_DEV void d2_emit8(
         s16 += q[i];
     }
     s16 += __shfl_xor_sync(0xffffffffu, s16, 1);
-    if (!(valid && dst_q8 && dst_ds)) return;
+    if (!valid) return;
     uint2 u;
     u.x = (uint32_t)(uint8_t)q[0] | ((uint32_t)(uint8_t)q[1] << 8) | ((uint32_t)(uint8_t)q[2] << 16)
         | ((uint32_t)(uint8_t)q[3] << 24);
@@ -226,9 +236,12 @@ LF_KERNEL(d2_elem, Dory2ElemArgs) {
             if (c < n_chunks) {
                 const int64_t off = row_base + (int64_t)c * 8;
                 const int64_t zoff = z_base + (int64_t)c * 8;
+                float xv[8], zv[8];
+                d2_load8(a.x, off, xv);
+                d2_load8(a.y, zoff, zv);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    float gv = a.x[off + i] * d2_silu(a.y[zoff + i]);
+                    float gv = xv[i] * d2_silu(zv[i]);
                     ss = fmaf(gv, gv, ss);
                 }
             }
@@ -246,10 +259,13 @@ LF_KERNEL(d2_elem, Dory2ElemArgs) {
             const int64_t col = gbase + (int64_t)c * 8;
             float v[8];
             if (valid) {
+                float xv[8], zv[8], wv[8];
+                d2_load8(a.x, off, xv);
+                d2_load8(a.y, zoff, zv);
+                d2_load8(a.w, col, wv);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    float gv = a.x[off + i] * d2_silu(a.y[zoff + i]);
-                    v[i] = gv * r * a.w[col + i];
+                    v[i] = (xv[i] * d2_silu(zv[i])) * r * wv[i];
                 }
             } else {
 #pragma unroll
@@ -273,12 +289,10 @@ LF_KERNEL(d2_elem, Dory2ElemArgs) {
         for (int it = 0; it < n_iter; ++it) {
             const int c = it * nthreads + tid;
             if (c < n_chunks) {
-                const int64_t off = base + (int64_t)c * 8;
+                float xv[8];
+                d2_load8(a.x, base + (int64_t)c * 8, xv);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    float v = a.x[off + i];
-                    ss = fmaf(v, v, ss);
-                }
+                for (int i = 0; i < 8; ++i) ss = fmaf(xv[i], xv[i], ss);
             }
         }
         ss = lf_warp_sum(ss);
@@ -295,12 +309,16 @@ LF_KERNEL(d2_elem, Dory2ElemArgs) {
             const int64_t col = (int64_t)c * 8;
             float v[8];
             if (valid) {
+                float xv[8], wv[8], g2[8], g3[8], yv[8], g4[8];
+                d2_load8(a.x, off, xv);
+                d2_load8(a.w, col, wv);
+                if (cond) { d2_load8(a.w2, col, g2); d2_load8(a.w3, col, g3); }
+                if (mix) { d2_load8(a.y, off, yv); d2_load8(a.w4, col, g4); }
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int64_t j = col + i;
-                    float y = a.x[off + i] * r * a.w[j];
-                    if (cond) y = y * (1.f + a.w2[j]) + a.w3[j];
-                    if (mix) y += a.y[off + i] * a.w4[j];
+                    float y = xv[i] * r * wv[i];
+                    if (cond) y = y * (1.f + g2[i]) + g3[i];
+                    if (mix) y += yv[i] * g4[i];
                     v[i] = y;
                 }
             } else {
@@ -321,39 +339,62 @@ LF_KERNEL(d2_elem, Dory2ElemArgs) {
         if (valid) {
             if (a.op == D2_OP_RESID) {
                 const bool gate = a.w && (a.flags & 1) != 0;
+                float xv[8];
+                d2_load8(a.x, off, xv);
+                if (a.y) {
+                    float yv[8];
+                    d2_load8(a.y, off, yv);
+                    if (gate) {
+                        float wv[8];
+                        d2_load8(a.w, col, wv);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    float sub = a.y ? a.y[off + i] : 0.f;
-                    if (gate) sub *= 1.f + a.w[col + i];
-                    v[i] = a.x[off + i] + sub;
+                        for (int i = 0; i < 8; ++i) v[i] = xv[i] + yv[i] * (1.f + wv[i]);
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) v[i] = xv[i] + yv[i];
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) v[i] = xv[i];
                 }
             } else if (a.op == D2_OP_RELU2) {
+                float xv[8];
+                d2_load8(a.x, off, xv);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    float t = fmaxf(a.x[off + i], 0.f);
+                    float t = fmaxf(xv[i], 0.f);
                     v[i] = t * t;
                 }
             } else if (a.op == D2_OP_SEAM_UPDATE) {
+                float xv[8], yv[8], zv[8], wv[8], w2v[8];
+                d2_load8(a.x, off, xv);
+                d2_load8(a.y, off, yv);
+                d2_load8(a.z, off, zv);
+                d2_load8(a.w, col, wv);
+                d2_load8(a.w2, col, w2v);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int64_t j = col + i;
-                    const float s0 = a.y[off + i];
-                    const float beta = d2_sigmoid(a.x[off + i] + a.w[j]) * a.w2[j];
-                    v[i] = s0 + beta * (a.z[off + i] - s0);
+                    const float beta = d2_sigmoid(xv[i] + wv[i]) * w2v[i];
+                    v[i] = yv[i] + beta * (zv[i] - yv[i]);
                 }
             } else if (a.op == D2_OP_SEAM_EXIT) {
+                float xv[8], yv[8], wv[8];
+                d2_load8(a.x, off, xv);
+                d2_load8(a.y, off, yv);
+                d2_load8(a.w, col, wv);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int64_t j = col + i;
-                    const float s0 = a.x[off + i];
-                    const float s1 = a.y[off + i];
-                    v[i] = s0 + (a.w[j] + a.prior) * (s1 - s0);
-                }
+                for (int i = 0; i < 8; ++i) v[i] = xv[i] + (wv[i] + a.prior) * (yv[i] - xv[i]);
             } else if (a.op == D2_OP_EMIT) {
+                float xv[8];
+                d2_load8(a.x, off, xv);
+                if (a.w) {
+                    float wv[8];
+                    d2_load8(a.w, col, wv);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int64_t j = col + i;
-                    v[i] = a.x[off + i] * (a.w ? a.w[j] : 1.f);
+                    for (int i = 0; i < 8; ++i) v[i] = xv[i] * wv[i];
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) v[i] = xv[i];
                 }
             } else {
 #pragma unroll
@@ -542,6 +583,127 @@ LF_KERNEL(d2_gdp_recur, Dory2GdpArgs) {
     }
 }
 
+// Register-resident DeltaProduct recurrence for the real Dory 2.0 geometry
+// (`val_dim == 32, key_dim == 64, householder == 3`): 4 warps = 128 threads,
+// 8 value rows per warp, 4 lanes per row (`sub4 = lane & 3`, 16 state elements
+// per lane in registers), only 2 warp shuffles per step (10x fewer than 32-lane
+// reductions), 4x float4 SMEM broadcast loads, 8-token SMEM tiling.
+extern "C" __global__ __launch_bounds__(128, 4) void d2_gdp_recur_fast(const __grid_constant__ Dory2GdpArgs a) {
+    __shared__ __align__(16) float sk[8][4][64];
+    __shared__ float sv[8][3][32];
+    __shared__ float so[8][32];
+    __shared__ float sb[8][3];
+    __shared__ float sdec[8];
+
+    const int h = (int)blockIdx.x;
+    const int hv = a.val_heads;
+    if (h >= hv || a.rows <= 0) return;
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;
+    const int vi = warp * 8 + (lane >> 2); // 0..31 (value row owned by this 4-lane group)
+    const int sub4 = lane & 3;             // 0..3 (quarter of K=64 -> 16 contiguous elements)
+    const int vd = hv * 32;
+    const int dk = a.key_heads * 64;
+    const int kh = h / (hv / a.key_heads);
+    float* S = a.state + (int64_t)h * 2048;
+
+    float4 s[4];
+    {
+        const float4* srow = (const float4*)(S + vi * 64);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) s[q] = srow[sub4 * 4 + q];
+    }
+
+    for (int t0 = 0; t0 < a.rows; t0 += 8) {
+        const int n_tile = min(8, a.rows - t0);
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int bt = warp + pass * 4;
+            if (bt < n_tile) {
+                const int t = t0 + bt;
+                const float* cv = a.conv + (int64_t)t * a.conv_dim;
+                const float* kv_base = cv + (int64_t)3 * vd + (int64_t)kh * 64;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float* src = kv_base + (int64_t)j * dk;
+                    sk[bt][j][lane] = src[lane];
+                    sk[bt][j][lane + 32] = src[lane + 32];
+                }
+#pragma unroll
+                for (int j = 0; j < 3; ++j) {
+                    sv[bt][j][lane] = cv[(int64_t)j * vd + (int64_t)h * 32 + lane];
+                }
+                if (lane < 3) sb[bt][lane] = a.beta[((int64_t)t * 3 + lane) * hv + h];
+                if (lane == 0) sdec[bt] = a.decay[(int64_t)t * hv + h];
+            }
+        }
+        __syncthreads();
+
+        for (int bt = 0; bt < n_tile; ++bt) {
+            const float dec = sdec[bt];
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                const float4* kp4 = (const float4*)sk[bt][j];
+                const float4 k0 = kp4[sub4 * 4 + 0];
+                const float4 k1 = kp4[sub4 * 4 + 1];
+                const float4 k2 = kp4[sub4 * 4 + 2];
+                const float4 k3 = kp4[sub4 * 4 + 3];
+                if (j == 0) {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        s[q].x *= dec; s[q].y *= dec; s[q].z *= dec; s[q].w *= dec;
+                    }
+                }
+                float u = fmaf(s[0].x, k0.x, fmaf(s[0].y, k0.y, fmaf(s[0].z, k0.z, s[0].w * k0.w)));
+                u = fmaf(s[1].x, k1.x, fmaf(s[1].y, k1.y, fmaf(s[1].z, k1.z, fmaf(s[1].w, k1.w, u))));
+                u = fmaf(s[2].x, k2.x, fmaf(s[2].y, k2.y, fmaf(s[2].z, k2.z, fmaf(s[2].w, k2.w, u))));
+                u = fmaf(s[3].x, k3.x, fmaf(s[3].y, k3.y, fmaf(s[3].z, k3.z, fmaf(s[3].w, k3.w, u))));
+                u += __shfl_xor_sync(0xffffffffu, u, 1);
+                u += __shfl_xor_sync(0xffffffffu, u, 2);
+                const float delta = (sv[bt][j][vi] - u) * sb[bt][j];
+                s[0].x = fmaf(k0.x, delta, s[0].x); s[0].y = fmaf(k0.y, delta, s[0].y);
+                s[0].z = fmaf(k0.z, delta, s[0].z); s[0].w = fmaf(k0.w, delta, s[0].w);
+                s[1].x = fmaf(k1.x, delta, s[1].x); s[1].y = fmaf(k1.y, delta, s[1].y);
+                s[1].z = fmaf(k1.z, delta, s[1].z); s[1].w = fmaf(k1.w, delta, s[1].w);
+                s[2].x = fmaf(k2.x, delta, s[2].x); s[2].y = fmaf(k2.y, delta, s[2].y);
+                s[2].z = fmaf(k2.z, delta, s[2].z); s[2].w = fmaf(k2.w, delta, s[2].w);
+                s[3].x = fmaf(k3.x, delta, s[3].x); s[3].y = fmaf(k3.y, delta, s[3].y);
+                s[3].z = fmaf(k3.z, delta, s[3].z); s[3].w = fmaf(k3.w, delta, s[3].w);
+            }
+            const float4* qp4 = (const float4*)sk[bt][3];
+            const float4 q0 = qp4[sub4 * 4 + 0];
+            const float4 q1 = qp4[sub4 * 4 + 1];
+            const float4 q2 = qp4[sub4 * 4 + 2];
+            const float4 q3 = qp4[sub4 * 4 + 3];
+            float acc = fmaf(s[0].x, q0.x, fmaf(s[0].y, q0.y, fmaf(s[0].z, q0.z, s[0].w * q0.w)));
+            acc = fmaf(s[1].x, q1.x, fmaf(s[1].y, q1.y, fmaf(s[1].z, q1.z, fmaf(s[1].w, q1.w, acc))));
+            acc = fmaf(s[2].x, q2.x, fmaf(s[2].y, q2.y, fmaf(s[2].z, q2.z, fmaf(s[2].w, q2.w, acc))));
+            acc = fmaf(s[3].x, q3.x, fmaf(s[3].y, q3.y, fmaf(s[3].z, q3.z, fmaf(s[3].w, q3.w, acc))));
+            acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+            acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+            if (sub4 == 0) so[bt][vi] = acc * 0.125f;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int bt = warp + pass * 4;
+            if (bt < n_tile) {
+                a.o[(int64_t)(t0 + bt) * vd + (int64_t)h * 32 + lane] = so[bt][lane];
+            }
+        }
+        if (t0 + 8 < a.rows) __syncthreads();
+    }
+
+    {
+        float4* srow = (float4*)(S + vi * 64);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) srow[sub4 * 4 + q] = s[q];
+    }
+}
+
 // f16 KV store: `kv[(slot * kv_len + pos) * 2 * n_kv * head_dim]`, keys then values.
 LF_KERNEL(d2_kv_write, Dory2AttnArgs) {
     const int kh = (int)blockIdx.x;
@@ -657,6 +819,122 @@ LF_KERNEL(d2_attn_decode, Dory2AttnArgs) {
     d2_attn_slice(a, kh, sp, start, end, group);
 }
 
+// Vectorized GQA-3 `M = 1` decode attention for `head_dim == 128`:
+// all 4 warps share the key range strided by 4, each warp evaluates all 3
+// query heads of KV head `kh` on ONE streaming `uint2` (`__ldcs`, 8 B/lane =
+// 256 B/warp) K load and ONE streaming V load, then merges the 4 warps in SMEM.
+extern "C" __global__ __launch_bounds__(128, 4) void d2_attn_decode_hd128_g3(const __grid_constant__ Dory2AttnArgs a) {
+    __shared__ float sm_m[4][3];
+    __shared__ float sm_l[4][3];
+    __shared__ float4 sm_o[4][3][32];
+
+    const int kh = (int)blockIdx.x;
+    const int sp = (int)blockIdx.y;
+    const int nh = a.n_head;
+    const int nkv = a.n_kv;
+    if (kh >= nkv || sp >= a.split_k) return;
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int len = *a.pos + 1;
+    const int per = (len + a.split_k - 1) / a.split_k;
+    const int start = sp * per;
+    if (start >= len) {
+        if (warp < 3) {
+            const int64_t pi = (int64_t)sp * nh + kh * 3 + warp;
+            if (lane == 0) {
+                a.part_ml[pi * 2] = -INFINITY;
+                a.part_ml[pi * 2 + 1] = 0.f;
+            }
+            ((float4*)(a.part_o + pi * 128))[lane] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        return;
+    }
+    const int end = min(len, start + per);
+    const int64_t tok_elems = (int64_t)2 * nkv * 128;
+    const uint16_t* kbase = a.kv_cache + ((int64_t)a.slot * a.kv_len) * tok_elems + (int64_t)kh * 128;
+    const uint16_t* vbase = kbase + (int64_t)nkv * 128;
+
+    const float sc = a.scale;
+    float4 q0 = ((const float4*)(a.q + (int64_t)(kh * 3 + 0) * 128))[lane];
+    float4 q1 = ((const float4*)(a.q + (int64_t)(kh * 3 + 1) * 128))[lane];
+    float4 q2 = ((const float4*)(a.q + (int64_t)(kh * 3 + 2) * 128))[lane];
+    q0.x *= sc; q0.y *= sc; q0.z *= sc; q0.w *= sc;
+    q1.x *= sc; q1.y *= sc; q1.z *= sc; q1.w *= sc;
+    q2.x *= sc; q2.y *= sc; q2.z *= sc; q2.w *= sc;
+
+    float4 o0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 o1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 o2 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY;
+    float l0 = 0.f, l1 = 0.f, l2 = 0.f;
+
+    for (int j = start + warp; j < end; j += 4) {
+        const uint2 kr = __ldcs(((const uint2*)(kbase + (int64_t)j * tok_elems)) + lane);
+        const float2 k01 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
+        const float2 k23 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
+        float d0 = fmaf(q0.x, k01.x, fmaf(q0.y, k01.y, fmaf(q0.z, k23.x, q0.w * k23.y)));
+        float d1 = fmaf(q1.x, k01.x, fmaf(q1.y, k01.y, fmaf(q1.z, k23.x, q1.w * k23.y)));
+        float d2 = fmaf(q2.x, k01.x, fmaf(q2.y, k01.y, fmaf(q2.z, k23.x, q2.w * k23.y)));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            d0 += __shfl_xor_sync(0xffffffffu, d0, off);
+            d1 += __shfl_xor_sync(0xffffffffu, d1, off);
+            d2 += __shfl_xor_sync(0xffffffffu, d2, off);
+        }
+        const uint2 vr = __ldcs(((const uint2*)(vbase + (int64_t)j * tok_elems)) + lane);
+        const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x));
+        const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
+
+        if (d0 > m0) { float c = expf(m0 - d0); o0.x *= c; o0.y *= c; o0.z *= c; o0.w *= c; l0 *= c; m0 = d0; }
+        { float p = expf(d0 - m0); l0 += p; o0.x = fmaf(p, v01.x, o0.x); o0.y = fmaf(p, v01.y, o0.y); o0.z = fmaf(p, v23.x, o0.z); o0.w = fmaf(p, v23.y, o0.w); }
+
+        if (d1 > m1) { float c = expf(m1 - d1); o1.x *= c; o1.y *= c; o1.z *= c; o1.w *= c; l1 *= c; m1 = d1; }
+        { float p = expf(d1 - m1); l1 += p; o1.x = fmaf(p, v01.x, o1.x); o1.y = fmaf(p, v01.y, o1.y); o1.z = fmaf(p, v23.x, o1.z); o1.w = fmaf(p, v23.y, o1.w); }
+
+        if (d2 > m2) { float c = expf(m2 - d2); o2.x *= c; o2.y *= c; o2.z *= c; o2.w *= c; l2 *= c; m2 = d2; }
+        { float p = expf(d2 - m2); l2 += p; o2.x = fmaf(p, v01.x, o2.x); o2.y = fmaf(p, v01.y, o2.y); o2.z = fmaf(p, v23.x, o2.z); o2.w = fmaf(p, v23.y, o2.w); }
+    }
+
+    if (lane == 0) {
+        sm_m[warp][0] = m0; sm_m[warp][1] = m1; sm_m[warp][2] = m2;
+        sm_l[warp][0] = l0; sm_l[warp][1] = l1; sm_l[warp][2] = l2;
+    }
+    sm_o[warp][0][lane] = o0;
+    sm_o[warp][1][lane] = o1;
+    sm_o[warp][2][lane] = o2;
+    __syncthreads();
+
+    if (warp < 3) {
+        const int g = warp;
+        float M = fmaxf(fmaxf(sm_m[0][g], sm_m[1][g]), fmaxf(sm_m[2][g], sm_m[3][g]));
+        float ltot = 0.f;
+        float4 otot = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (M > -INFINITY) {
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float mw = sm_m[w][g];
+                if (mw > -INFINITY) {
+                    const float c = expf(mw - M);
+                    ltot += sm_l[w][g] * c;
+                    const float4 ow = sm_o[w][g][lane];
+                    otot.x = fmaf(ow.x, c, otot.x);
+                    otot.y = fmaf(ow.y, c, otot.y);
+                    otot.z = fmaf(ow.z, c, otot.z);
+                    otot.w = fmaf(ow.w, c, otot.w);
+                }
+            }
+        }
+        const int64_t pi = (int64_t)sp * nh + kh * 3 + g;
+        if (lane == 0) {
+            a.part_ml[pi * 2] = M;
+            a.part_ml[pi * 2 + 1] = ltot;
+        }
+        ((float4*)(a.part_o + pi * 128))[lane] = otot;
+    }
+}
+
 // Merge the decode Split-K partials: `grid = [n_head, 1, 1]`.
 LF_KERNEL(d2_attn_reduce, Dory2AttnArgs) {
     const int h = (int)blockIdx.x;
@@ -745,37 +1023,51 @@ LF_KERNEL(d2_attn_prefill, Dory2AttnArgs) {
 }
 
 // ---------------------------------------------------------------------------
-// `ReLU²`-sparse `ffn_down` for `M = 1` decode.
+// `ReLU²`-sparse `ffn_down` for `M = 1` decode + exact `bf16 x f32` GEMV.
 // ---------------------------------------------------------------------------
 
-/// Compact the non-zeros of the f32 `ReLU²` MLP activation `x [n_ff]` into
-/// `out_idx` / `out_val` (`bf16`) and write the active count to `cnt[0]`.
-/// One CTA: every thread walks the same chunk boundaries.
+/// Fused `ReLU²` + compact for `M = 1` MLP: reads raw `ffn_up` f32 output
+/// `x [n_ff]` via `float4` (4 floats/thread = 2048 floats/iter at 512 threads),
+/// writes active `(idx, v * v)` into `out_idx` / `out_val` and `cnt[0]`.
 LF_KERNEL(d2_sparse_compact, Dory2SparseArgs) {
-    const uint n = (uint)a.n_ff;
+    const uint n4 = (uint)a.n_ff >> 2u;
     const uint tid = (uint)threadIdx.x;
     const uint lane = tid & 31u;
     const uint wid = tid >> 5u;
     const uint nwarps = (uint)(blockDim.x >> 5u);
     __shared__ uint wcnt[32];
+    const float4* x4 = (const float4*)a.x;
     uint running = 0u;
-    for (uint base = 0u; base < n; base += (uint)blockDim.x) {
-        const uint i = base + tid;
-        const float v = (i < n) ? a.x[i] : 0.f;
-        const bool nz = (i < n) && (v > 0.f);
-        const uint mask = __ballot_sync(0xffffffffu, nz);
-        if (lane == 0u) wcnt[wid] = (uint)__popc(mask);
+    for (uint base = 0u; base < n4; base += (uint)blockDim.x) {
+        const uint i4 = base + tid;
+        float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+        uint cnt_t = 0u;
+        if (i4 < n4) {
+            const float4 q = x4[i4];
+            v0 = q.x; v1 = q.y; v2 = q.z; v3 = q.w;
+            cnt_t = (uint)(v0 > 0.f) + (uint)(v1 > 0.f) + (uint)(v2 > 0.f) + (uint)(v3 > 0.f);
+        }
+        uint psum = cnt_t;
+#pragma unroll
+        for (uint off = 1u; off < 32u; off <<= 1u) {
+            const uint nval = __shfl_up_sync(0xffffffffu, psum, off);
+            if (lane >= off) psum += nval;
+        }
+        if (lane == 31u) wcnt[wid] = psum;
         __syncthreads();
-        uint off = 0u;
+        uint woff = 0u;
         uint total = 0u;
         for (uint w = 0u; w < nwarps; ++w) {
-            if (w < wid) off += wcnt[w];
+            if (w < wid) woff += wcnt[w];
             total += wcnt[w];
         }
-        if (nz) {
-            const uint pos = running + off + (uint)__popc(mask & ((1u << lane) - 1u));
-            a.out_idx[pos] = i;
-            a.out_val[pos] = v;
+        if (cnt_t > 0u) {
+            uint pos = running + woff + (psum - cnt_t);
+            const uint i0 = i4 << 2u;
+            if (v0 > 0.f) { a.out_idx[pos] = i0;      a.out_val[pos] = v0 * v0; ++pos; }
+            if (v1 > 0.f) { a.out_idx[pos] = i0 + 1u; a.out_val[pos] = v1 * v1; ++pos; }
+            if (v2 > 0.f) { a.out_idx[pos] = i0 + 2u; a.out_val[pos] = v2 * v2; ++pos; }
+            if (v3 > 0.f) { a.out_idx[pos] = i0 + 3u; a.out_val[pos] = v3 * v3; ++pos; }
         }
         running += total;
         __syncthreads();
@@ -783,70 +1075,107 @@ LF_KERNEL(d2_sparse_compact, Dory2SparseArgs) {
     if (tid == 0u) a.cnt[0] = running;
 }
 
-/// `out[c] = Σ_{k active} w_t[row_k, c] * val_k`, `w_t` a transposed BF16
-/// `ffn_down` (`[n_ff, dim]`). One thread per output channel, split-K over the
-/// active list (`grid = [ceil(dim / 128), sk]`) with 4 active rows in flight so
-/// the random row loads overlap; the active count is read from device memory so
-/// a captured `M = 1` graph is valid.
-LF_KERNEL(d2_ffn_down_sparse, Dory2SparseArgs) {
-    const uint c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= (uint)a.dim) return;
+/// Vectorized `uint4` (`8` BF16 outputs/thread) `ReLU²`-sparse `ffn_down` GEMV:
+/// `out[c] = Σ_{k active} w_t[row_k, c] * val_k`, split-K over the active list
+/// (`grid = [ceil(dim / 8 / 128), sk]`) with streaming `__ldcs` row loads.
+extern "C" __global__ __launch_bounds__(128, 4) void d2_ffn_down_sparse(const __grid_constant__ Dory2SparseArgs a) {
+    const uint c8 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint dim8 = (uint)a.dim >> 3u;
+    if (c8 >= dim8) return;
     const uint sk = (a.sk > 0) ? (uint)a.sk : 1u;
     const uint sid = blockIdx.y;
     const uint cnt = a.cnt[0];
     const uint k0 = (uint)((uint64_t)cnt * sid / sk);
     const uint k1 = (uint)((uint64_t)cnt * (sid + 1u) / sk);
-    const int64_t d = a.dim;
-    const bf16_t* wt = a.w;
+    const int64_t d8 = dim8;
+    const uint4* wt8 = (const uint4*)a.w;
     const uint32_t* idx = a.out_idx;
     const float* val = a.out_val;
-    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
     uint k = k0;
-    for (; k + 3u < k1; k += 4u) {
-        const uint r0 = idx[k], r1 = idx[k + 1u], r2 = idx[k + 2u], r3 = idx[k + 3u];
-        const bf16_t w0 = wt[(int64_t)r0 * d + c];
-        const bf16_t w1 = wt[(int64_t)r1 * d + c];
-        const bf16_t w2 = wt[(int64_t)r2 * d + c];
-        const bf16_t w3 = wt[(int64_t)r3 * d + c];
-        acc0 = fmaf(lf_bf(w0), val[k], acc0);
-        acc1 = fmaf(lf_bf(w1), val[k + 1u], acc1);
-        acc2 = fmaf(lf_bf(w2), val[k + 2u], acc2);
-        acc3 = fmaf(lf_bf(w3), val[k + 3u], acc3);
+    for (; k + 1u < k1; k += 2u) {
+        const uint r0 = idx[k];
+        const uint r1 = idx[k + 1u];
+        const float v0 = val[k];
+        const float v1 = val[k + 1u];
+        const uint4 w0 = __ldcs(wt8 + (int64_t)r0 * d8 + c8);
+        const uint4 w1 = __ldcs(wt8 + (int64_t)r1 * d8 + c8);
+        a0 = fmaf(__uint_as_float(w0.x << 16), v0, a0);
+        a1 = fmaf(__uint_as_float(w0.x & 0xFFFF0000u), v0, a1);
+        a2 = fmaf(__uint_as_float(w0.y << 16), v0, a2);
+        a3 = fmaf(__uint_as_float(w0.y & 0xFFFF0000u), v0, a3);
+        a4 = fmaf(__uint_as_float(w0.z << 16), v0, a4);
+        a5 = fmaf(__uint_as_float(w0.z & 0xFFFF0000u), v0, a5);
+        a6 = fmaf(__uint_as_float(w0.w << 16), v0, a6);
+        a7 = fmaf(__uint_as_float(w0.w & 0xFFFF0000u), v0, a7);
+        a0 = fmaf(__uint_as_float(w1.x << 16), v1, a0);
+        a1 = fmaf(__uint_as_float(w1.x & 0xFFFF0000u), v1, a1);
+        a2 = fmaf(__uint_as_float(w1.y << 16), v1, a2);
+        a3 = fmaf(__uint_as_float(w1.y & 0xFFFF0000u), v1, a3);
+        a4 = fmaf(__uint_as_float(w1.z << 16), v1, a4);
+        a5 = fmaf(__uint_as_float(w1.z & 0xFFFF0000u), v1, a5);
+        a6 = fmaf(__uint_as_float(w1.w << 16), v1, a6);
+        a7 = fmaf(__uint_as_float(w1.w & 0xFFFF0000u), v1, a7);
     }
-    for (; k < k1; ++k) {
-        acc0 = fmaf(lf_bf(wt[(int64_t)idx[k] * d + c]), val[k], acc0);
+    if (k < k1) {
+        const float v0 = val[k];
+        const uint4 w0 = __ldcs(wt8 + (int64_t)idx[k] * d8 + c8);
+        a0 = fmaf(__uint_as_float(w0.x << 16), v0, a0);
+        a1 = fmaf(__uint_as_float(w0.x & 0xFFFF0000u), v0, a1);
+        a2 = fmaf(__uint_as_float(w0.y << 16), v0, a2);
+        a3 = fmaf(__uint_as_float(w0.y & 0xFFFF0000u), v0, a3);
+        a4 = fmaf(__uint_as_float(w0.z << 16), v0, a4);
+        a5 = fmaf(__uint_as_float(w0.z & 0xFFFF0000u), v0, a5);
+        a6 = fmaf(__uint_as_float(w0.w << 16), v0, a6);
+        a7 = fmaf(__uint_as_float(w0.w & 0xFFFF0000u), v0, a7);
     }
-    const float acc = (acc0 + acc1) + (acc2 + acc3);
-    if (sk == 1u) a.out[c] = acc;
-    else a.part[(int64_t)sid * d + c] = acc;
+    float* dst = (sk == 1u) ? a.out : (a.part + (int64_t)sid * a.dim);
+    *(float4*)(dst + (c8 << 3u))      = make_float4(a0, a1, a2, a3);
+    *(float4*)(dst + (c8 << 3u) + 4u) = make_float4(a4, a5, a6, a7);
 }
 
-/// Sum the `sk` split-K partials of `d2_ffn_down_sparse` into `out [dim]`.
+/// Sum the `sk` split-K partials of `d2_ffn_down_sparse` into `out [dim]` via `float4`.
 LF_KERNEL(d2_sparse_reduce, Dory2SparseArgs) {
-    const uint c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= (uint)a.dim) return;
-    float acc = 0.f;
-    for (int s = 0; s < a.sk; ++s) acc += a.part[(int64_t)s * a.dim + c];
-    a.out[c] = acc;
+    const uint c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint dim4 = (uint)a.dim >> 2u;
+    if (c4 >= dim4) return;
+    const float4* p4 = (const float4*)a.part;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int s = 0; s < a.sk; ++s) {
+        const float4 v = p4[(int64_t)s * dim4 + c4];
+        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+    }
+    ((float4*)a.out)[c4] = acc;
 }
 
-
-/// `out[n] = Σ_k w[n, k] * x[k]` with a raw BF16 weight matrix and an F32
-/// activation row (exact `bf16 × f32 -> f32`), one warp per output row.
-LF_KERNEL(d2_bf16_gemv_f32x, Dory2GemvArgs) {
+/// Vectorized `uint4` (`8` BF16s/lane) `out[n] = Σ_k w[n, k] * x[k]` with a raw
+/// BF16 weight matrix and an F32 activation row (exact `bf16 x f32 -> f32`).
+extern "C" __global__ __launch_bounds__(256, 2) void d2_bf16_gemv_f32x(const __grid_constant__ Dory2GemvArgs a) {
     const uint n = (uint)a.n;
-    const uint kdim = (uint)a.k;
+    const uint k8 = (uint)a.k >> 3u;
     const uint wid = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
     const uint lane = (uint)threadIdx.x & 31u;
     if (wid >= n) return;
-    const bf16_t* w = a.w + (int64_t)wid * kdim;
+    const uint4* w8 = (const uint4*)(a.w + (int64_t)wid * a.k);
+    const float4* x4 = (const float4*)a.x;
     float acc = 0.f;
-    for (uint k = lane; k < kdim; k += 32u) acc = fmaf(lf_bf(w[k]), a.x[k], acc);
+    for (uint b = lane; b < k8; b += 32u) {
+        const uint4 w = __ldcs(w8 + b);
+        const float4 x0 = x4[b * 2u];
+        const float4 x1 = x4[b * 2u + 1u];
+        acc = fmaf(__uint_as_float(w.x << 16), x0.x, acc);
+        acc = fmaf(__uint_as_float(w.x & 0xFFFF0000u), x0.y, acc);
+        acc = fmaf(__uint_as_float(w.y << 16), x0.z, acc);
+        acc = fmaf(__uint_as_float(w.y & 0xFFFF0000u), x0.w, acc);
+        acc = fmaf(__uint_as_float(w.z << 16), x1.x, acc);
+        acc = fmaf(__uint_as_float(w.z & 0xFFFF0000u), x1.y, acc);
+        acc = fmaf(__uint_as_float(w.w << 16), x1.z, acc);
+        acc = fmaf(__uint_as_float(w.w & 0xFFFF0000u), x1.w, acc);
+    }
     acc = lf_warp_sum(acc);
     if (lane == 0u) a.out[wid] = acc;
 }
-
-
 
 /// Copy the `q` part of the fused QKV projection into a contiguous
 /// `[rows, n_head * head_dim]` F32 buffer (`a.q` -> `a.out`), for the

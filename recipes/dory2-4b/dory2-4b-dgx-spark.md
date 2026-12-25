@@ -2,7 +2,7 @@
 
 Dory 2.0 4B is NVIDIA's looped language model: a set of recurrent layers runs 1 to 4 times over the same hidden state, so one set of weights gives a choice between cost and accuracy. `lunatic-local` runs it through a native zero-`cuBLAS` CUDA engine (`crates/cuda/src/dory2.rs` + `crates/cuda/cu/dory2_ops.cu`), reading both NVIDIA's BF16 GGUF and the official NVFP4 Hugging Face directory, with a per-request `num_loops`.
 
-> **Status of the numbers:** measured on one `NVIDIA GB10` (`sm_121a`, 48 SMs, driver `580.196.07`, CUDA 13.0) with `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` (BF16, 7.7 GiB) and `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` (3.3 GiB), plus the synthetic-checkpoint tests (`crates/cuda/tests/dory2_cuda.rs`, `crates/serve/tests/dory2_cuda_serve.rs`, all passing). Parity: **288/288** greedy steps match NVIDIA's `llama.cpp` fixture across the six cases at `K = 2` and `4` (worst `|logprob err|` `0.0099`); the `M = 1` decode uses an exact `bf16 × f32` GEMV for BF16 weights (`LUNATIC_DORY_F32X=0` disables it, costing the `K = 4` raw-prompt parity). The NVFP4 cache shares `2/32` greedy tokens with the BF16 GGUF at `K = 2` and `4/32` at `K = 4` (the NVFP4 checkpoint is a separate 4-bit quantization of the model, so exact agreement is not expected).
+> **Status of the numbers:** measured on one `NVIDIA GB10` (`sm_121a`, 48 SMs, driver `580.196.07`, CUDA 13.0) with `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` (BF16, 7.7 GiB) and `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` (3.3 GiB), plus the synthetic-checkpoint tests (`crates/cuda/tests/dory2_cuda.rs`, `crates/serve/tests/dory2_cuda_serve.rs`, all passing). Parity: **288/288** greedy steps match NVIDIA's `llama.cpp` fixture across the six cases at `K = 2` and `4` (worst `|logprob err|` `0.0133`); the `M = 1` decode uses a vectorized `uint4` exact `bf16 × f32` GEMV for BF16 weights (`LUNATIC_DORY_F32X=0` disables it, costing the `K = 4` raw-prompt parity). The NVFP4 cache shares `4/32` greedy tokens with the BF16 GGUF at `K = 2` and `12/32` at `K = 4` (and `32/32` on the 900-token `chat_long_loops2` prompt, plus exact NIAH pass from `8K` through `128K`) (the NVFP4 checkpoint is a separate 4-bit quantization of the model, so exact agreement is not expected).
 
 ## 1. Build
 
@@ -132,7 +132,10 @@ Thinking is on by default; `"enable_thinking": false` or `"reasoning_effort": "n
 - One slot (`info` refuses `--slots` > 1; `serve` keeps one slot), `TP = 1`, `per_loop` cache mode only (`last_loop` fails at load).
 - Context at most 262,144 tokens (the model's trained length).
 - No `BurstEdit` / prompt-lookup speculation, no drafter.
-- `ReLU²`-sparse `ffn_down` runs for `M = 1` decode only: at load the engine keeps a transposed BF16 `ffn_down` per MLP layer (`≈ 1.7 GiB` extra) and compacts the ~90 % zero `ReLU²` activations into an active-row gather (split-K over the active list). Prefill keeps the dense quantized `ffn_down`. `LUNATIC_DORY_SPARSE=0` disables the copy and the sparse path.
+- `ReLU²`-sparse `ffn_down` runs for `M = 1` decode only (gated automatically on available memory headroom; `LUNATIC_DORY_SPARSE=0|1` overrides): at load the engine keeps a transposed BF16 `ffn_down` per MLP layer (`≈ 1.7 GiB` extra), fuses `ReLU²` + `float4` compaction, and runs a `uint4` streaming split-K active-row GEMV (`sparse_sk` auto-sized from `sm_count`).
+- Decode attention (`d2_attn_decode_hd128_g3`, `attn_split_k` auto-sized from `sm_count`) shares each streaming `uint2` KV load across all 3 query heads per KV head; `LUNATIC_DORY_OLD_ATTN=1` reverts to the scalar kernels.
+- DeltaProduct recurrence (`d2_gdp_recur_fast`) keeps each head's `32×64` state register-resident (`4` warps, `8` value rows/warp, `2` shuffles/step, `8`-token SMEM tiling) with zero global state traffic inside the token loop.
+- NVFP4 prefill (`m >= 65`) uses FP4×FP4 `W4A4` (`OMMA.16864`) on `sm_120a`/`sm_121a` (`LUNATIC_DORY_W4A4=0` selects MXFP8 activations); greedy `generate_stream` / `step_greedy` uses bit-exact `Q8P` screened `lm_head` argmax (`LUNATIC_NO_Q8P=1` disables it).
 - No images: a request with one gets HTTP 422.
 - `q8_0` / `q4_1` are refused (`--quant native|bf16`); `LUNATIC_DORY_W8A8` and `LUNATIC_ENABLE_NAX` are Metal-only and ignored here.
 - The CUDA ordinal for `serve` comes from `--devices` / `LUNATIC_DEVICES` (or 0); `LUNATIC_CUDA_DEVICE` is not consulted by `serve`. The `dory2_real` tests read `LUNATIC_CUDA_DEVICE` instead.
@@ -155,25 +158,27 @@ LUNATIC_REQUIRE_GPU=1 cargo test --locked --release --no-default-features --feat
 
 | Weights | `K` | Prefill 512 (tok/s) | Prefill 4096 (tok/s) | `M = 1` decode (tok/s) | Cold TTFT (ms) | Warm TTFT (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BF16 GGUF (11.5 GiB) | 1 | 1701 | 1718 | 36.0 | 301 | 30 |
-| BF16 GGUF (11.5 GiB) | 2 | 1166 | 1164 | 25.5 | 439 | 42 |
-| BF16 GGUF (11.5 GiB) | 3 | 890 | 884 | 19.7 | 576 | 55 |
-| BF16 GGUF (11.5 GiB) | 4 | 712 | 711 | 16.1 | 719 | 67 |
-| NVFP4 cache (6.9 GiB) | 1 | 1881 | 1881 | 74.6 | 272 | 15 |
-| NVFP4 cache (6.9 GiB) | 2 | 1281 | 1270 | 52.1 | 400 | 22 |
-| NVFP4 cache (6.9 GiB) | 3 | 968 | 962 | 39.8 | 529 | 29 |
-| NVFP4 cache (6.9 GiB) | 4 | 780 | 773 | 32.2 | 657 | 35 |
+| BF16 GGUF (11.5 GiB) | 1 | 4787 | 4827 | 39.6 | 107 | 27 |
+| BF16 GGUF (11.5 GiB) | 2 | 3266 | 3279 | 28.1 | 157 | 38 |
+| BF16 GGUF (11.5 GiB) | 3 | 2498 | 2487 | 21.8 | 205 | 50 |
+| BF16 GGUF (11.5 GiB) | 4 | 2031 | 1998 | 17.8 | 252 | 60 |
+| NVFP4 cache (7.1 GiB) | 1 | 7776 | 7766 | 83.9 (`90.8` Q8P) | 66 | 13 |
+| NVFP4 cache (7.1 GiB) | 2 | 5212 | 5197 | 58.6 (`61.7` Q8P) | 98 | 19 |
+| NVFP4 cache (7.1 GiB) | 3 | 3965 | 3887 | 45.0 (`46.7` Q8P) | 129 | 26 |
+| NVFP4 cache (7.1 GiB) | 4 | 3196 | 3122 | 36.4 (`37.5` Q8P) | 160 | 31 |
 
-Longer contexts (NVFP4 cache, greedy, 8 decode steps after the prefill; BF16 GGUF at 32 K in parentheses):
+Longer contexts (NVFP4 cache, greedy `Q8P`, `16` decode steps after prefill, mid-context needle retrieval):
 
-| Context (`--ctx`) | `K` | Prefill tok/s | Prefill time | `M = 1` decode @ ctx tok/s |
-| ---: | ---: | ---: | ---: | ---: |
-| 8,192 | 2 | 1254 | 6.5 s | 40.9 |
-| 16,384 | 2 | 1211 | 13.5 s | 34.6 |
-| 32,768 | 1 | 1668 | 19.6 s | 38.4 |
-| 32,768 | 2 | 1128 (1043) | 29.0 s (31.4 s) | 26.3 (17.2) |
-| 32,768 | 4 | 683 | 47.9 s | 16.2 |
+| Context (`--ctx`) | Prompt tokens | `K` | Prefill tok/s | Prefill time | `M = 1` decode @ ctx (tok/s) | NIAH |
+| ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| 8,192 | 7,261 | 2 | 4872 | 1.49 s | 57.7 | PASS |
+| 16,384 | 15,261 | 2 | 4349 | 3.51 s | 53.6 | PASS |
+| 32,768 | 31,261 | 1 | 5176 | 6.04 s | 70.3 | PASS |
+| 32,768 | 31,261 | 2 | 3435 | 9.10 s | 47.4 | PASS |
+| 32,768 | 31,261 | 4 | 2059 | 15.19 s | 28.8 | PASS |
+| 65,536 | 63,261 | 2 | 2407 | 26.29 s | 38.5 | PASS |
+| 131,072 | 127,261 | 2 | 1499 | 84.87 s | 27.5 | PASS |
 
-Prefill is linear in the prompt length now: the attention uses the shared Tensor-Core FlashAttention kernel `fl_attn_prefill_tc` (`bf16` mma, `f16` KV, `-1e30` sinks, no RoPE or QK norm — `LUNATIC_DORY_OLD_ATTN=1` selects the scalar per-warp kernel), and the 512- and 4096-token columns above are equal. Decode at long context is bounded by the KV reads (`3 + 3K` f16 caches, `4096` bytes per token each).
+Decode attention (`d2_attn_decode_hd128_g3`) reaches the full `233.5 GB/s` GB10 bus ceiling on the f16 KV reads (`5.12 ms/tok` incremental at `32K`, `K = 2` for `9 × 32K × 4096 B = 1.21 GB`).
 
 Repetition the test uses: a fresh engine per loop count at `ctx 32768`; the cold 512-token prefill gives prefill tok/s and cold TTFT; the same prompt plus one token after it gives warm TTFT (the 512 tokens are reused); 64 one-token `step` calls after a 4-token warm-up give plain `M = 1` decode; the 4096-token prompt is a cold prefill in 8 chunks of 512. Prompt ids are the fixture's `chat_long_loops1` prompt (900 tokens) cycled to length. Apple Silicon Metal numbers for comparison are in [`recipes/dory2-4b/dory2-4b-apple-silicon.md`](dory2-4b-apple-silicon.md).

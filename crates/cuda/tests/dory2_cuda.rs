@@ -805,3 +805,172 @@ fn greedy_matches_eval_logits_and_seeded_sampling_repeats() -> Result<()> {
     assert_ne!(a, c, "a different seed must change the sampled tokens: {a:?} vs {c:?}");
     Ok(())
 }
+
+/// Direct kernel parity for the real-geometry fast paths (`d2_gdp_recur_fast` vs
+/// `d2_gdp_recur` at `dv=32, kd=64, m=3`; `d2_attn_decode_hd128_g3` vs
+/// `d2_attn_decode` at `nh=24, nkv=8, hd=128`), plus `step_greedy` vs `argmax(step)`.
+#[test]
+fn dory2_fast_kernels_match_generic_and_step_greedy() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let dev = Device::get(ord)?;
+    let ctx = cuda::runtime::Context::primary(&dev)?;
+    let kernels = cuda::runtime::Kernels::load_auto(&ctx, dev.sm()?)?;
+    let stream = cuda::runtime::Stream::new(&ctx, 0)?;
+
+    let det = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * scale
+            })
+            .collect()
+    };
+
+    // 1. `d2_gdp_recur_fast` vs `d2_gdp_recur` at real Dory 2.0 dims (hv=96, dv=32, kh=8, kd=64, m=3, rows=19).
+    {
+        let (rows, hv, dv, kh, kd, m) = (19usize, 96usize, 32usize, 8usize, 64usize, 3usize);
+        let vd = hv * dv;
+        let cd = m * vd + (m + 1) * kh * kd;
+        let conv = cuda::weights::upload_f32s(&ctx, &det(rows * cd, 101, 0.25))?;
+        let decay = cuda::weights::upload_f32s(
+            &ctx,
+            &det(rows * hv, 102, 1.0).into_iter().map(|v| (0.5 + 0.4 * v).clamp(0.05, 0.99)).collect::<Vec<_>>(),
+        )?;
+        let beta = cuda::weights::upload_f32s(
+            &ctx,
+            &det(rows * m * hv, 103, 1.0).into_iter().map(|v| (0.5 + 0.4 * v).clamp(0.05, 0.95)).collect::<Vec<_>>(),
+        )?;
+        let init_s = det(hv * dv * kd, 104, 0.1);
+        let s_ref = cuda::weights::upload_f32s(&ctx, &init_s)?;
+        let s_fast = cuda::weights::upload_f32s(&ctx, &init_s)?;
+        let o_ref = cuda::runtime::DeviceBuffer::alloc(&ctx, rows * vd * 4)?;
+        let o_fast = cuda::runtime::DeviceBuffer::alloc(&ctx, rows * vd * 4)?;
+
+        let mk_args = |state: u64, o: u64| cuda::params::Dory2GdpArgs {
+            rows: rows as i32,
+            conv_dim: cd as i32,
+            conv_kernel: 4,
+            householder: m as i32,
+            key_heads: kh as i32,
+            key_dim: kd as i32,
+            val_heads: hv as i32,
+            val_dim: dv as i32,
+            conv: conv.ptr(),
+            decay: decay.ptr(),
+            beta: beta.ptr(),
+            state,
+            o,
+            ..Default::default()
+        };
+        let mut a_ref = mk_args(s_ref.ptr(), o_ref.ptr());
+        let mut a_fast = mk_args(s_fast.ptr(), o_fast.ptr());
+        let smem = ((m + 1) * kd + m * dv + m) * 4;
+        let mut lc_ref = cuda::runtime::LaunchConfig::new([hv as u32, 1, 1], [256, 1, 1], &stream);
+        lc_ref.smem = smem as u32;
+        unsafe {
+            kernels.launch("d2_gdp_recur", &lc_ref, &mut a_ref)?;
+            kernels.launch(
+                "d2_gdp_recur_fast",
+                &cuda::runtime::LaunchConfig::new([hv as u32, 1, 1], [128, 1, 1], &stream),
+                &mut a_fast,
+            )?;
+        }
+        stream.synchronize()?;
+        let mut vr = vec![0f32; rows * vd];
+        let mut vf = vec![0f32; rows * vd];
+        o_ref.read(0, bytemuck::cast_slice_mut(&mut vr))?;
+        o_fast.read(0, bytemuck::cast_slice_mut(&mut vf))?;
+        let mut sr = vec![0f32; hv * dv * kd];
+        let mut sf = vec![0f32; hv * dv * kd];
+        s_ref.read(0, bytemuck::cast_slice_mut(&mut sr))?;
+        s_fast.read(0, bytemuck::cast_slice_mut(&mut sf))?;
+        let o_diff = vr.iter().zip(&vf).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let s_diff = sr.iter().zip(&sf).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(o_diff <= 1e-5, "d2_gdp_recur_fast output max diff {o_diff:e} > 1e-5");
+        assert!(s_diff <= 1e-5, "d2_gdp_recur_fast state max diff {s_diff:e} > 1e-5");
+    }
+
+    // 2. `d2_attn_decode_hd128_g3` vs `d2_attn_decode` at real dims (nh=24, nkv=8, hd=128, len=137).
+    {
+        let (nh, nkv, hd, len, sk) = (24usize, 8usize, 128usize, 137usize, 24i32);
+        let q = cuda::weights::upload_f32s(&ctx, &det(nh * hd, 201, 0.5))?;
+        let kv_f32 = det(len * 2 * nkv * hd, 202, 0.5);
+        let kv_f16: Vec<u16> = kv_f32.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
+        let kv = cuda::weights::upload_bytes(&ctx, bytemuck::cast_slice(&kv_f16))?;
+        let pos_i = (len - 1) as i32;
+        let pos = cuda::weights::upload_bytes(&ctx, bytemuck::bytes_of(&pos_i))?;
+        let part_o = cuda::runtime::DeviceBuffer::alloc(&ctx, sk as usize * nh * hd * 4)?;
+        let part_ml = cuda::runtime::DeviceBuffer::alloc(&ctx, sk as usize * nh * 2 * 4)?;
+        let out_ref = cuda::runtime::DeviceBuffer::alloc(&ctx, nh * hd * 4)?;
+        let out_fast = cuda::runtime::DeviceBuffer::alloc(&ctx, nh * hd * 4)?;
+
+        let run_one = |kname: &str, out: u64| -> Result<Vec<f32>> {
+            let mut aa = cuda::params::Dory2AttnArgs {
+                q: q.ptr(),
+                kv_cache: kv.ptr(),
+                out,
+                part_o: part_o.ptr(),
+                part_ml: part_ml.ptr(),
+                pos: pos.ptr(),
+                rows: 1,
+                slot: 0,
+                kv_len: len as i32,
+                n_head: nh as i32,
+                n_kv: nkv as i32,
+                head_dim: hd as i32,
+                split_k: sk,
+                scale: 1.0 / (hd as f32).sqrt(),
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    kname,
+                    &cuda::runtime::LaunchConfig::new([nkv as u32, sk as u32, 1], [128, 1, 1], &stream),
+                    &mut aa,
+                )?;
+                kernels.launch(
+                    "d2_attn_reduce",
+                    &cuda::runtime::LaunchConfig::new([nh as u32, 1, 1], [128, 1, 1], &stream),
+                    &mut aa,
+                )?;
+            }
+            stream.synchronize()?;
+            let mut v = vec![0f32; nh * hd];
+            if out == out_ref.ptr() {
+                out_ref.read(0, bytemuck::cast_slice_mut(&mut v))?;
+            } else {
+                out_fast.read(0, bytemuck::cast_slice_mut(&mut v))?;
+            }
+            Ok(v)
+        };
+        let vr = run_one("d2_attn_decode", out_ref.ptr())?;
+        let vf = run_one("d2_attn_decode_hd128_g3", out_fast.ptr())?;
+        let diff = vr.iter().zip(&vf).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(diff <= 1e-5, "d2_attn_decode_hd128_g3 max diff {diff:e} > 1e-5");
+    }
+
+    // 3. `step_greedy` matches `argmax(&step())` on the toy engine.
+    {
+        let t = toy();
+        let p = prompt();
+        let mut a = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+        let mut b = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+        let (la, _) = a.eval_logits(&p)?;
+        let (lb, _) = b.eval_logits(&p)?;
+        let mut tok = argmax(&la) as u32;
+        assert_eq!(tok, argmax(&lb) as u32);
+        for _ in 0..4 {
+            let ta = argmax(&a.step(tok)?) as u32;
+            let tb = b.step_greedy(tok)?;
+            assert_eq!(ta, tb, "step_greedy must match argmax(step)");
+            tok = ta;
+        }
+    }
+    Ok(())
+}
