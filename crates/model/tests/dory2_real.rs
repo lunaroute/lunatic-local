@@ -371,9 +371,9 @@ impl Forward for GpuRun<'_> {
 #[cfg(feature = "vulkan")]
 const METAL_CHUNK: usize = model::dory2::DORY2_DEFAULT_CHUNK;
 
-/// The one case and step of `dory2_metal_matches_llama` held to
+/// The one case and step of `dory2_gpu_matches_llama` held to
 /// `ROUNDED_STEP_TOL` against the CPU reference instead of `LOGPROB_TOL`.
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 const ROUNDED_STEP: (&str, usize) = ("chat_thinking_loops1", 0);
 /// Limit for `ROUNDED_STEP`. The step follows a 27-token batch whose multiplies
 /// round operands to f16, so harmless changes move it. Measured on an M4 Max
@@ -382,7 +382,7 @@ const ROUNDED_STEP: (&str, usize) = ("chat_thinking_loops1", 0);
 /// value, largest miss 0.0081. 0.0027 + 3.7 sd = 0.010. The engine at 44172ec
 /// measures 0.0046. `dory2_metal_steps_match_cpu` holds the same prompt at
 /// 0.001 without the rounding.
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 const ROUNDED_STEP_TOL: f32 = 0.010;
 
 /// Task 9: the Metal engine on every fixture case, 1-4 loops.
