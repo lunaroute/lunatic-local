@@ -1645,6 +1645,21 @@ pub const MODELS: &[ModelSpec] = &[
             QuantEntry { name: "f16", weights_gib: 4.5, recommended: false, min_tp: 1, hardware_ids: TTS_HW, notes: "F16 Talker/CP/Vocoder" },
         ],
     },
+    ModelSpec {
+        id: "caramel-2",
+        name: "Caramel-2 1.1B",
+        kind: ModelKind::Tts,
+        arch: "caramel2",
+        params: "1.1B flow-matching TTS + conv vocoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.25,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "2 voices, 6 tones, pause tags, best-of-N, 48 kHz streaming PCM/WAV, zero-copy BF16 safetensors (Apple Silicon Metal only)",
+        quants: &[QuantEntry { name: "bf16", weights_gib: 2.05, recommended: true, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "BF16 safetensors imported zero-copy; no sidecar" }],
+    },
 ];
 
 pub fn find_hardware(id: &str) -> Option<&'static HardwareTarget> {
@@ -1882,6 +1897,21 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caramel2_catalog_row_lists_apple_silicon_only() {
+        let spec = MODELS.iter().find(|m| m.id == "caramel-2").expect("caramel-2 row");
+        assert_eq!(spec.arch, "caramel2");
+        assert_eq!(spec.quants.len(), 1);
+        assert_eq!(spec.quants[0].name, "bf16");
+        assert_eq!(spec.quants[0].hardware_ids, &["apple-silicon"]);
+        let text = render_catalog(&CatalogFilter { hardware: Some("apple-silicon".into()), kind: Some(ModelKind::Tts), model: None, all_quants: false, json: false }).unwrap();
+        assert!(text.contains("Caramel-2"), "{text}");
+        for hw in ["amd-rdna-apu", "nvidia-blackwell", "x86-cpu"] {
+            let json = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Tts), model: None, all_quants: false, json: true }).unwrap();
+            assert!(!json.contains("caramel-2"), "{hw}: {json}");
+        }
+    }
 
     #[test]
     fn catalog_covers_all_hardware_and_both_model_kinds() {

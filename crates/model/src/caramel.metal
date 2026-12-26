@@ -5,11 +5,6 @@
 // offsets, integer data (ids, slots) in a second buffer. Every op is compiled once per weight
 // tensor (or once for weightless ops).
 
-#if defined(LUNATIC_HAS_NAX) && LUNATIC_HAS_NAX && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
-#define CARAMEL_USE_MPP 1
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-#endif
 #include <metal_stdlib>
 using namespace metal;
 
@@ -46,112 +41,22 @@ inline float silu(float x) { return x / (1.0f + exp(-x)); }
 // tg=256; grid = ceil(N/8) when M == 1, else ceil(N/64)
 // =========================================================================
 #if OP == 0
-kernel void main0(device float *A [[buffer(0)]], device const uchar *w [[buffer(1)]],
-                  device const float *bias [[buffer(2)]], constant Params &p [[buffer(3)]],
-                  uint t [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
-    // Activations tile [m][k] (rows of KCH halves); weights tile [k][n] so the MMA loads B directly.
-    // M == 1 path tiles (one activation row, 8 output rows per simdgroup).
-    threadgroup half xrow[KCH];
-    threadgroup half wrow[8][KCH];
-#if !defined(CARAMEL_USE_MPP)
-    threadgroup half xs[MT][KCH];
-    threadgroup half ws[KCH][NT];
-#endif
+/// MMA GEMM over BN activation rows per pass (called by OP 0 for M > 1).
+template <uint BN>
+inline void caramel_linear_mma(device float *A, device const uchar *w, device const float *bias, constant Params &p,
+                               uint t, uint r_base, uint sg, uint lane,
+                               threadgroup half *sh_a, threadgroup half *sh_b) {
+    const uint M = p.n2, N = p.n1, K = p.n0;
     device const float *x = A + p.o0;
     device float *out = A + p.o1;
-    const uint K = p.n0, N = p.n1, M = p.n2, nl = t / 4, sub = t % 4;
-    if (M == 1) {
-        // One simdgroup per output row: lane sums K elements l, l+32, ... then simd_sum.
-        const uint r = tg.x * 8 + (t >> 5), lane = t & 31, r0 = tg.x * 8;
-        float acc = 0.0f;
-        for (uint c = 0; c < K; c += KCH) {
-            const uint kc = min(KCH, K - c);
-            for (uint i = t; i < 8 * KCH; i += 256) wrow[i / KCH][i % KCH] = half(bf(*reinterpret_cast<device const ushort *>(w + (((size_t)(r0 + i / KCH)) * K + c + i % KCH) * 2)));
-            for (uint i = t; i < KCH; i += 256) xrow[i] = half(x[c + i]);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint rn = t >> 5;
-            for (uint k = lane; k < kc; k += 32) acc += float(wrow[rn][k]) * float(xrow[k]);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        acc = simd_sum(acc);
-        if (lane == 0 && r < N) {
-            const float v = acc + ((p.n3 & 1u) ? bias[p.o2 + r] : 0.0f);
-            out[r] = (p.n3 & 2u) ? out[r] + v : v; // bit 1: accumulate into out
-        }
-        return;
-    }
-    // MMA path (dory2.metal OP 13 idiom): A = weight rows [RW][k], B = activations [BN][k]
-    // (loaded transposed), acc[rw][tok]. One threadgroup = 8 simdgroups covering 32 weight
-    // rows x 64 token rows; token blocks of 64 are looped inside the kernel.
-    constexpr uint RW = 32;  // weight rows per threadgroup
-    constexpr uint BN = 64;  // activation rows per pass
-    constexpr uint SG_M = 2, SG_N = 4; // simdgroup grid over (weight rows, tokens)
+    constexpr uint RW = 32;
+    constexpr uint SG_M = 2, SG_N = 4;
     constexpr uint SUB_M = RW / SG_M, SUB_N = BN / SG_N;
     constexpr uint RM8 = SUB_M / 8, CN8 = SUB_N / 8;
     constexpr uint STRIDE = KCH;
-    threadgroup half sh_b[BN * STRIDE];
-#if !defined(CARAMEL_USE_MPP)
-    threadgroup half sh_a[RW * STRIDE];
-#else
-    // Per-simdgroup column-major weight tiles (16 rows x 32 k), double buffered for the MPP op.
-    threadgroup half wcol[8][2][16 * 32];
-#endif
-    const uint sg = t >> 5, lane = t & 31;
-    const uint r_base = tg.x * RW;
     for (uint n_base = 0; n_base < M; n_base += BN) {
         const uint m_off = (sg % SG_M) * SUB_M;   // weight-row offset of this simdgroup
         const uint n_off = (sg / SG_M) * SUB_N;   // token offset of this simdgroup
-#if defined(CARAMEL_USE_MPP)
-        constexpr uint TROWS = SUB_N, COLS = SUB_M, DEPTH = 32;
-        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(int(TROWS), int(COLS), int(DEPTH), false, true, false,
-                                                                   mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-        mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
-        // Activation rows of this simdgroup: [k][row] view with row stride STRIDE, sliced per depth step.
-        auto a_view = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sh_b + n_off * STRIDE, dextents<int32_t, 2>{int(K), int(TROWS)}, array<int32_t, 2>{1, int(STRIDE)});
-        auto acc = op.template get_destination_cooperative_tensor<
-            decltype(a_view.template slice<DEPTH, int(TROWS)>(0, 0)),
-            decltype(tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(wcol[0][0], dextents<int32_t, 2>{int(DEPTH), int(COLS)}, array<int32_t, 2>{1, int(DEPTH)})), float>();
-        for (uint16_t j = 0; j < acc.get_capacity(); ++j)
-            if (acc.is_valid_element(j))
-                acc[j] = 0.0f;
-        for (uint k0 = 0; k0 < K; k0 += KCH) {
-            const uint kc = min(KCH, K - k0);
-            for (uint i = t; i < BN * KCH; i += 256) {
-                const uint m = i / KCH, k = i % KCH;
-                sh_b[m * STRIDE + k] = (n_base + m < M && k < kc) ? half(x[(size_t)(n_base + m) * p.n4 + k0 + k]) : 0.0h;
-            }
-            // Column-major weight tiles: wcol[simdgroup][tile][k + col * DEPTH].
-            for (uint i = lane; i < COLS * KCH; i += 32) {
-                const uint col = i / KCH, k = i % KCH, tile = k / DEPTH, kk = k % DEPTH;
-                wcol[sg][tile][kk + col * DEPTH] = (r_base + m_off + col < N && k < kc)
-                    ? half(bf(*reinterpret_cast<device const ushort *>(w + (((size_t)(r_base + m_off + col)) * K + k0 + k) * 2)))
-                    : 0.0h;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint ks = 0; ks < KCH / DEPTH; ++ks) {
-                auto aslice = a_view.template slice<DEPTH, int(TROWS)>(int(k0 + ks * DEPTH), 0);
-                auto bview = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(wcol[sg][ks], dextents<int32_t, 2>{int(DEPTH), int(COLS)}, array<int32_t, 2>{1, int(DEPTH)});
-                auto bslice = bview.template slice<DEPTH, int(COLS)>(0, 0);
-                op.run(aslice, bslice, acc);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        // Write the 16 x 16 block: coords[0] = activation row, coords[1] = weight row.
-        for (uint16_t j = 0; j < acc.get_capacity(); ++j) {
-            if (!acc.is_valid_element(j))
-                continue;
-            auto coords = acc.get_multidimensional_index(j);
-            const uint tok = n_base + n_off + uint(coords[0]);
-            const uint row = r_base + m_off + uint(coords[1]);
-            if (tok < M && row < N) {
-                float v = acc[j] + ((p.n3 & 1u) ? bias[p.o2 + row] : 0.0f);
-                device float *o = out + (size_t)tok * p.n5 + row;
-                if (p.n3 & 2u) *o += v; else *o = v;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        continue;
-#else
         simdgroup_float8x8 acc[RM8][CN8];
         #pragma unroll
         for (uint r = 0; r < RM8; ++r)
@@ -214,7 +119,56 @@ kernel void main0(device float *A [[buffer(0)]], device const uchar *w [[buffer(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 #endif
+
+#if OP == 0
+kernel void main0(device float *A [[buffer(0)]], device const uchar *w [[buffer(1)]],
+                  device const float *bias [[buffer(2)]], constant Params &p [[buffer(3)]],
+                  uint t [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+    // Activations tile [m][k] (rows of KCH halves); weights tile [k][n] so the MMA loads B directly.
+    // M == 1 path tiles (one activation row, 8 output rows per simdgroup).
+    threadgroup half xrow[KCH];
+    threadgroup half wrow[8][KCH];
+    threadgroup half xs[MT][KCH];
+    threadgroup half ws[KCH][NT];
+    device const float *x = A + p.o0;
+    device float *out = A + p.o1;
+    const uint K = p.n0, N = p.n1, M = p.n2, nl = t / 4, sub = t % 4;
+    if (M == 1) {
+        // One simdgroup per output row: lane sums K elements l, l+32, ... then simd_sum.
+        const uint r = tg.x * 8 + (t >> 5), lane = t & 31, r0 = tg.x * 8;
+        float acc = 0.0f;
+        for (uint c = 0; c < K; c += KCH) {
+            const uint kc = min(KCH, K - c);
+            for (uint i = t; i < 8 * KCH; i += 256) wrow[i / KCH][i % KCH] = half(bf(*reinterpret_cast<device const ushort *>(w + (((size_t)(r0 + i / KCH)) * K + c + i % KCH) * 2)));
+            for (uint i = t; i < KCH; i += 256) xrow[i] = half(x[c + i]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint rn = t >> 5;
+            for (uint k = lane; k < kc; k += 32) acc += float(wrow[rn][k]) * float(xrow[k]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        acc = simd_sum(acc);
+        if (lane == 0 && r < N) {
+            const float v = acc + ((p.n3 & 1u) ? bias[p.o2 + r] : 0.0f);
+            out[r] = (p.n3 & 2u) ? out[r] + v : v; // bit 1: accumulate into out
+        }
+        return;
+    }
+    // MMA path (dory2.metal OP 13 idiom): A = weight rows [32][k], B = activations [BN][k] loaded
+    // transposed, acc[rw][tok]. One threadgroup = 8 simdgroups covering 32 weight rows x BN token
+    // rows; activation blocks of BN are looped inside the kernel. BN = 32 for small M wastes less
+    // MMA work than 64.
+    const uint sg = t >> 5, lane = t & 31;
+    const uint r_base = tg.x * 32;
+    threadgroup half sh_a[32 * KCH];
+    if (M <= 32) {
+        threadgroup half sh_b[32 * KCH];
+        caramel_linear_mma<32>(A, w, bias, p, t, r_base, sg, lane, sh_a, sh_b);
+    } else {
+        threadgroup half sh_b2[64 * KCH];
+        caramel_linear_mma<64>(A, w, bias, p, t, r_base, sg, lane, sh_a, sh_b2);
     }
 }
 

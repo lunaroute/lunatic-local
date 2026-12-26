@@ -823,6 +823,49 @@ impl CaramelGpu {
         Ok((takes, decoded, timing, best))
     }
 
+    /// Streaming synthesis: one take, unmastered vocoder output in whole-patch chunks through `on_chunk`.
+    pub fn stream<F: FnMut(&[f32]) -> Result<bool>>(&mut self, req: &CaramelRequest, mut on_chunk: F) -> Result<CaramelResult> {
+        let start = Instant::now();
+        let one = CaramelRequest { best_of: 1, steps: if req.steps == 0 { 7 } else { req.steps }, ..req.clone() };
+        let ref_len = self.weights.voice_len(one.voice)?;
+        let plan = Plan::for_request(one.text_ids.len(), ref_len, one.max_patches, self.cfg().max_length)?;
+        let noise = inject_or_draw_noise(one.seed, 1, plan.cap, None);
+        let (takes, mut timing) = match self.run_takes(&one, 1, &noise) {
+            Ok(v) => v,
+            Err(e) if e.to_string() == "cancelled" => return Ok(early_stop(CaramelStop::Cancelled, start)),
+            Err(e) if e.to_string() == "deadline exceeded" => return Ok(early_stop(CaramelStop::Deadline, start)),
+            Err(e) => return Err(e),
+        };
+        let take = &takes[0];
+        let patches = take.0.len() / 256;
+        let per_chunk = (one.chunk_frames.max(4) / 4).min(patches.max(1));
+        let mut state = crate::caramel::vocoder::VocoderState::new(&self.vocoder.weights);
+        let mut vocoder_ms = 0.0;
+        let mut ttfa_ms = 0.0;
+        let mut sent = 0;
+        let mut stop = stop_of(take, patches, &one);
+        while sent < patches {
+            let n = per_chunk.min(patches - sent);
+            let t = Instant::now();
+            let wav = self.vocoder.decode(&take.0[sent * 256..(sent + n) * 256], Some(&mut state))?;
+            vocoder_ms += t.elapsed().as_secs_f64() * 1e3;
+            if ttfa_ms == 0.0 {
+                ttfa_ms = start.elapsed().as_secs_f64() * 1e3;
+            }
+            sent += n;
+            if !on_chunk(&wav)? {
+                stop = CaramelStop::ConsumerClosed;
+                break;
+            }
+        }
+        timing.vocoder_ms = vocoder_ms;
+        timing.ttfa_ms = ttfa_ms;
+        Ok(CaramelResult { pcm: Vec::new(), sample_rate: 48_000, timing, best: None, patches: sent, stop })
+    }
+}
+
+fn early_stop(stop: CaramelStop, start: Instant) -> CaramelResult {
+    CaramelResult { pcm: Vec::new(), sample_rate: 48_000, timing: CaramelTiming { ttfa_ms: start.elapsed().as_secs_f64() * 1e3, ..Default::default() }, best: None, patches: 0, stop }
 }
 
 /// Parity hooks used by the engine tests.

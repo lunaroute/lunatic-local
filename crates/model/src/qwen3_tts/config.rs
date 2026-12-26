@@ -9,6 +9,8 @@ use std::path::Path;
 pub enum TtsModelType {
     Base,
     CustomVoice,
+    /// Caramel-2 (flow-matching TTS); see `model::caramel`.
+    Caramel2,
 }
 
 impl TtsModelType {
@@ -16,6 +18,7 @@ impl TtsModelType {
         match self {
             Self::Base => "base",
             Self::CustomVoice => "custom_voice",
+            Self::Caramel2 => "caramel2",
         }
     }
 }

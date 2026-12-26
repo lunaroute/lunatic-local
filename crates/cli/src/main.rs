@@ -1429,6 +1429,10 @@ fn main() -> Result<()> {
             let top_k: usize = parse_flag(flag_str("--top-k"), "--top-k", 25)?;
             let top_p: f32 = parse_flag(flag_str("--top-p"), "--top-p", 0.9)?;
             let rep_penalty: f32 = parse_flag(flag_str("--rep-penalty"), "--rep-penalty", 1.5)?;
+            let tone = flag_str("--tone");
+            let schedule = flag_str("--schedule");
+            let steps: usize = parse_flag(flag_str("--steps"), "--steps", 0)?;
+            let best_of: usize = parse_flag(flag_str("--best-of"), "--best-of", 0)?;
             let dev_raw = flag_str("--device");
             let use_cpu = args.iter().any(|a| a == "--cpu")
                 || dev_raw.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("cpu"));
@@ -1451,6 +1455,10 @@ fn main() -> Result<()> {
                     language: &lang,
                     voice: voice.as_deref(),
                     instruct: instruct.as_deref(),
+                    tone: tone.as_deref(),
+                    steps: if steps > 0 { Some(steps) } else { None },
+                    best_of: if best_of > 0 { Some(best_of) } else { None },
+                    schedule: schedule.as_deref(),
                     ref_wav: ref_wav_bytes.as_deref(),
                     max_tokens,
                     chunk_frames,
@@ -1471,6 +1479,7 @@ fn main() -> Result<()> {
                     }
                     None => None,
                 };
+                let caramel = engine.info().family == lunatic_tts::ModelFamily::Caramel2;
                 let (pcm, tm) = engine.synthesize(
                     text,
                     &lunatic_tts::SynthesizeOptions {
@@ -1478,6 +1487,10 @@ fn main() -> Result<()> {
                         voice: voice.as_deref(),
                         speaker: spk.as_ref(),
                         instruct: instruct.as_deref(),
+                        tone: if caramel { tone.as_deref().or(instruct.as_deref()) } else { None },
+                        steps: if caramel { Some(if steps > 0 { steps } else { 16 }) } else { None },
+                        best_of: if caramel { Some(if best_of > 0 { best_of } else { 4 }) } else { None },
+                        schedule: if caramel { Some(schedule.as_deref().unwrap_or("cosine125_180")) } else { None },
                         max_tokens,
                         temperature,
                         top_k,
@@ -1500,7 +1513,7 @@ fn main() -> Result<()> {
                     tm.frames,
                     pcm.len(),
                 );
-                let wav = lunatic_tts::encode_wav_pcm16_24k(&pcm);
+                let wav = lunatic_tts::encode_wav_pcm16(&pcm, engine.info().sample_rate);
                 std::fs::write(&out_path, &wav).with_context(|| format!("write {out_path}"))?;
                 eprintln!(
                     "synthesized {:.2}s ({} frames) in {:.1} ms (ttfa={:.1}ms rtf={:.3} {:.2}x RT stop={}) -> {out_path}",

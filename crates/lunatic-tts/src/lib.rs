@@ -113,12 +113,15 @@ pub fn devices() -> Vec<DeviceInfo> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelFamily {
     Qwen3Tts12Hz,
+    /// Caramel-2 (Cloudy): flow-matching TTS, 48 kHz, two voices, BF16 safetensors.
+    Caramel2,
 }
 
 impl ModelFamily {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Qwen3Tts12Hz => "qwen3_tts",
+            Self::Caramel2 => "caramel2",
         }
     }
 }
@@ -148,6 +151,9 @@ pub fn inspect_model(dir: &Path) -> Result<Option<ModelInfo>> {
     }
     let cfg_txt = std::fs::read_to_string(&cfg_path)
         .with_context(|| format!("read {}", cfg_path.display()))?;
+    if cfg_txt.contains("\"caramel-2\"") {
+        return Ok(Some(caramel_info(dir)));
+    }
     if !cfg_txt.contains("\"qwen3_tts\"") {
         return Ok(None);
     }
@@ -172,6 +178,34 @@ pub fn inspect_model(dir: &Path) -> Result<Option<ModelInfo>> {
         default_quant: "q8_0",
     }))
 }
+
+/// Static facts about a Caramel-2 checkpoint directory (no weights are read).
+pub fn caramel_info(dir: &Path) -> ModelInfo {
+    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("caramel-2").to_string();
+    ModelInfo {
+        name,
+        family: ModelFamily::Caramel2,
+        arch: "caramel2",
+        variant: TtsModelType::Caramel2,
+        model_size: "1b1".to_string(),
+        sample_rate: 48_000,
+        languages: vec!["english".to_string()],
+        speakers: model::caramel::CARAMEL_VOICES.iter().map(|s| s.to_string()).collect(),
+        supports_voice_cloning: false,
+        supports_instruct: true,
+        supports_streaming: true,
+        default_quant: "bf16",
+    }
+}
+
+/// Tone names Caramel-2 accepts (`SynthesizeOptions::tone`).
+pub fn caramel_tones() -> Vec<&'static str> {
+    model::caramel::tone_names().collect()
+}
+
+/// Schedule names Caramel-2 accepts (`SynthesizeOptions::schedule`).
+pub const CARAMEL_SCHEDULES: [&str; 4] = model::caramel::CARAMEL_SCHEDULES;
+pub const CARAMEL_VOICES: [&str; 2] = model::caramel::CARAMEL_VOICES;
 
 /// Opaque X-vector speaker embedding tagged with its producing model identity and dimension.
 #[derive(Debug, Clone)]
@@ -205,6 +239,16 @@ pub struct SynthesizeOptions<'a> {
     pub speaker: Option<&'a SpeakerEmbedding>,
     /// Style/emotion instruction (`1.7B CustomVoice` only).
     pub instruct: Option<&'a str>,
+    /// Caramel-2 tone: `normal`, `thinking`, `happy`, `excited`, `serious`, `shout`.
+    pub tone: Option<&'a str>,
+    /// Caramel-2 flow steps (`2..=64`; default 16).
+    pub steps: Option<usize>,
+    /// Caramel-2 parallel candidates (`1..=4`; default 4 for WAV, forced 1 when streaming).
+    pub best_of: Option<usize>,
+    /// Caramel-2 guidance schedule (`cosine125_180`, `cosine130_185`, `linear120_185`, `flat125`).
+    pub schedule: Option<&'a str>,
+    /// Caramel-2 streaming: one unmastered take in `streaming_chunk_frames` (25 Hz) chunks.
+    pub unmastered_stream: bool,
     /// Maximum codec frames (`12.5 Hz`, e.g. `64..=320` for 5.1s–25.6s).
     pub max_tokens: usize,
     /// Sampling temperature (`0.0` = greedy argmax).
@@ -232,6 +276,11 @@ impl Default for SynthesizeOptions<'_> {
             voice: None,
             speaker: None,
             instruct: None,
+            tone: None,
+            steps: None,
+            best_of: None,
+            schedule: None,
+            unmastered_stream: false,
             max_tokens: 320,
             temperature: 0.6,
             top_k: 25,
@@ -260,6 +309,7 @@ pub fn format_instruct_text(instruct: &str) -> String {
 
 enum BackendEngine {
     Cpu(Box<Qwen3TtsCpu>),
+    Caramel(CaramelBackend),
     #[cfg(all(feature = "gpu", target_os = "macos"))]
     Metal(Box<model::qwen3_tts_gpu::Qwen3TtsMetal>),
     #[cfg(all(feature = "gpu", not(target_os = "macos"), not(feature = "cuda")))]
@@ -268,7 +318,42 @@ enum BackendEngine {
     Cuda(Box<cuda::Qwen3TtsCuda>),
 }
 
-/// Loaded Qwen3-TTS engine (one instance per loaded checkpoint).
+/// The Caramel-2 engine: Metal on Apple Silicon (`gpu` feature), the CPU engine elsewhere,
+/// or the CPU engine when `load_cpu` was requested.
+pub enum CaramelBackend {
+    Cpu(Box<model::caramel::cpu::CaramelCpu>),
+    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    Metal(Box<model::caramel_gpu::CaramelGpu>),
+}
+
+impl CaramelBackend {
+    pub fn is_cpu(&self) -> bool {
+        matches!(self, Self::Cpu(_))
+    }
+    pub fn encode(&mut self, text: &str, tone: &str) -> Result<Vec<u32>> {
+        match self {
+            Self::Cpu(e) => model::caramel::cpu::CaramelCpu::encode(e, text, tone),
+            #[cfg(all(feature = "gpu", target_os = "macos"))]
+            Self::Metal(e) => model::caramel_gpu::CaramelGpu::encode(e, text, tone),
+        }
+    }
+    pub fn generate(&mut self, req: &model::caramel::cpu::CaramelRequest) -> Result<model::caramel::cpu::CaramelResult> {
+        match self {
+            Self::Cpu(e) => model::caramel::cpu::CaramelCpu::generate(e, req),
+            #[cfg(all(feature = "gpu", target_os = "macos"))]
+            Self::Metal(e) => model::caramel_gpu::CaramelGpu::generate(e, req),
+        }
+    }
+    pub fn stream<F: FnMut(&[f32]) -> Result<bool>>(&mut self, req: &model::caramel::cpu::CaramelRequest, on_chunk: F) -> Result<model::caramel::cpu::CaramelResult> {
+        match self {
+            Self::Cpu(e) => model::caramel::cpu::CaramelCpu::stream(e, req, on_chunk),
+            #[cfg(all(feature = "gpu", target_os = "macos"))]
+            Self::Metal(e) => model::caramel_gpu::CaramelGpu::stream(e, req, on_chunk),
+        }
+    }
+}
+
+/// Loaded Qwen3-TTS / Caramel-2 engine (one instance per loaded checkpoint).
 pub struct TtsEngine {
     info: ModelInfo,
     tokenizer: tokenizer::Tokenizer,
@@ -279,7 +364,11 @@ impl TtsEngine {
     /// Load the pure-CPU FP32 reference oracle (works on all platforms without GPU features).
     pub fn load_cpu(dir: &Path) -> Result<Self> {
         let info = inspect_model(dir)?
-            .with_context(|| format!("unsupported TTS model in {} (expected qwen3_tts)", dir.display()))?;
+            .with_context(|| format!("unsupported TTS model in {} (expected qwen3_tts or caramel-2)", dir.display()))?;
+        if info.family == ModelFamily::Caramel2 {
+            let engine = model::caramel::cpu::CaramelCpu::load(dir)?;
+            return Ok(Self { info, tokenizer: tokenizer::Tokenizer::from_hf_dir(dir)?, inner: BackendEngine::Caramel(CaramelBackend::Cpu(Box::new(engine))) });
+        }
         let tok = tokenizer::Tokenizer::from_hf_dir(dir)?;
         let engine = Qwen3TtsCpu::load(dir)?;
         Ok(Self {
@@ -289,10 +378,33 @@ impl TtsEngine {
         })
     }
 
+    /// Load a Caramel-2 checkpoint (Metal on Apple Silicon, else the CPU engine); `quant` must be
+    /// `bf16`/`f16` or None (weights are used as stored).
+    fn load_caramel(dir: &Path, info: ModelInfo, quant: Option<&str>) -> Result<Self> {
+        if let Some(q) = quant.filter(|q| *q != "bf16" && *q != "f16") {
+            bail!("Caramel-2 loads its BF16 safetensors as stored; quantisation '{q}' is not supported");
+        }
+        let tok = tokenizer::Tokenizer::from_hf_dir(dir)?;
+        #[cfg(all(feature = "gpu", target_os = "macos"))]
+        {
+            let gpu = vk::Gpu::new()?;
+            let engine = model::caramel_gpu::CaramelGpu::load(gpu, dir)?;
+            return Ok(Self { info, tokenizer: tok, inner: BackendEngine::Caramel(CaramelBackend::Metal(Box::new(engine))) });
+        }
+        #[cfg(not(all(feature = "gpu", target_os = "macos")))]
+        {
+            let engine = model::caramel::cpu::CaramelCpu::load(dir)?;
+            Ok(Self { info, tokenizer: tok, inner: BackendEngine::Caramel(CaramelBackend::Cpu(Box::new(engine))) })
+        }
+    }
+
     /// Load the native GPU TTS engine (Apple Silicon Metal on macOS, AMD RDNA Vulkan or NVIDIA CUDA on Linux).
     pub fn load(dir: &Path, quant: Option<&str>, _device: Option<usize>) -> Result<Self> {
         let info = inspect_model(dir)?
-            .with_context(|| format!("unsupported TTS model in {} (expected qwen3_tts)", dir.display()))?;
+            .with_context(|| format!("unsupported TTS model in {} (expected qwen3_tts or caramel-2)", dir.display()))?;
+        if info.family == ModelFamily::Caramel2 {
+            return Self::load_caramel(dir, info, quant);
+        }
         let q = TtsQuant::from_str(quant.unwrap_or(info.default_quant))?;
         #[cfg(all(feature = "gpu", target_os = "macos"))]
         {
@@ -346,11 +458,27 @@ impl TtsEngine {
     }
 
     pub fn is_cpu(&self) -> bool {
-        matches!(self.inner, BackendEngine::Cpu(_))
+        match &self.inner {
+            BackendEngine::Cpu(_) => true,
+            BackendEngine::Caramel(c) => c.is_cpu(),
+            _ => false,
+        }
+    }
+
+    fn is_caramel(&self) -> bool {
+        self.info.family == ModelFamily::Caramel2
+    }
+
+    fn caramel_engine(&mut self) -> &mut CaramelBackend {
+        match &mut self.inner {
+            BackendEngine::Caramel(c) => c,
+            _ => unreachable!("caramel engine expected"),
+        }
     }
 
     fn model_config(&self) -> &Qwen3TtsConfig {
         match &self.inner {
+            BackendEngine::Caramel(_) => unreachable!("caramel models have no Qwen3-TTS config"),
             BackendEngine::Cpu(e) => &e.cfg,
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             BackendEngine::Metal(e) => e.config(),
@@ -368,6 +496,11 @@ impl TtsEngine {
         text: &str,
         opts: &SynthesizeOptions<'_>,
     ) -> Result<usize> {
+        if self.is_caramel() {
+            // The budget check is the request validation itself (patch cap <= 4096, text fits max_length).
+            ensure!(opts.max_tokens <= 4096, "max_tokens {} exceeds the Caramel-2 patch cap (4096)", opts.max_tokens);
+            return Ok(0);
+        }
         let (chat_ids, instruct_ids) = self.validate_and_tokenize(text, opts)?;
         let prefill_len = expected_prefill_len(
             self.model_config(),
@@ -388,6 +521,10 @@ impl TtsEngine {
     /// Extract a reusable X-vector speaker embedding from 24 kHz mono PCM (`Base` models only).
     pub fn encode_speaker(&self, pcm_24k_mono: &[f32]) -> Result<SpeakerEmbedding> {
         ensure!(
+            !self.is_caramel(),
+            "Caramel-2 has two fixed voices and does not clone voices; omit ref_audio"
+        );
+        ensure!(
             self.info.supports_voice_cloning,
             "model '{}' ({}) does not support X-vector voice cloning (use a Base checkpoint)",
             self.info.name,
@@ -398,6 +535,7 @@ impl TtsEngine {
             "reference audio contains NaN/Inf samples"
         );
         let data = match &self.inner {
+            BackendEngine::Caramel(_) => bail!("Caramel-2 has two fixed voices and does not clone voices"),
             BackendEngine::Cpu(e) => e.encode_speaker_24k(pcm_24k_mono)?,
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             BackendEngine::Metal(e) => e.encode_speaker_24k(pcm_24k_mono)?,
@@ -449,6 +587,7 @@ impl TtsEngine {
         }
 
         match self.info.variant {
+            TtsModelType::Caramel2 => return Ok((Vec::new(), None)),
             TtsModelType::Base => {
                 if opts.voice.is_some() {
                     bail!("Base models have no preset voices; omit 'voice' and pass a SpeakerEmbedding");
@@ -516,6 +655,9 @@ impl TtsEngine {
     where
         F: FnMut(&[f32]) -> Result<bool>,
     {
+        if self.is_caramel() {
+            return self.caramel_synthesize_stream(text, opts, on_chunk);
+        }
         let (chat_ids, instruct_ids) = self.validate_and_tokenize(text, opts)?;
         let prefill_len = expected_prefill_len(
             self.model_config(),
@@ -550,6 +692,7 @@ impl TtsEngine {
             cancel: opts.cancel.as_deref(),
         };
         match &mut self.inner {
+            BackendEngine::Caramel(_) => unreachable!("caramel requests are routed before tokenization"),
             BackendEngine::Cpu(e) => e.synthesize_stream(&req, on_chunk),
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             BackendEngine::Metal(e) => e.synthesize_stream(&req, on_chunk),
@@ -558,6 +701,76 @@ impl TtsEngine {
             #[cfg(feature = "cuda")]
             BackendEngine::Cuda(e) => e.synthesize_stream(&req, on_chunk),
         }
+    }
+
+    /// Caramel-2 path of [`Self::synthesize_stream`]: validates the request, encodes the text,
+    /// runs `generate` (mastered, scored) or the unmastered streaming take, and reports timing.
+    fn caramel_synthesize_stream<F: FnMut(&[f32]) -> Result<bool>>(&mut self, text: &str, opts: &SynthesizeOptions<'_>, mut on_chunk: F) -> Result<TtsTiming> {
+        use model::caramel::cpu::{CaramelRequest, CaramelStop};
+        let tone = match (opts.tone, opts.instruct) {
+            (Some(t), _) => Some(t),
+            (None, Some(i)) if !i.trim().is_empty() => Some(i),
+            _ => None,
+        };
+        let tone = tone.unwrap_or("normal");
+        let voice = opts.voice.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(model::caramel::CARAMEL_VOICES[0]);
+        let voice = model::caramel::CARAMEL_VOICES.iter().position(|v| *v == voice).with_context(|| {
+            format!("unknown voice '{voice}' (available: {})", model::caramel::CARAMEL_VOICES.join(", "))
+        })?;
+        anyhow::ensure!(model::caramel::tone_text(tone).is_ok(), "unknown tone '{tone}' (available: {})", caramel_tones().join(", "));
+        anyhow::ensure!(opts.language.eq_ignore_ascii_case("auto") || opts.language.eq_ignore_ascii_case("en") || opts.language.eq_ignore_ascii_case("english"), "Caramel-2 speaks English only");
+        anyhow::ensure!(opts.speaker.is_none(), "Caramel-2 does not clone voices; omit the speaker embedding");
+        let schedule = opts.schedule.unwrap_or("cosine125_180");
+        anyhow::ensure!(CARAMEL_SCHEDULES.contains(&schedule), "unknown schedule '{schedule}' (available: {})", CARAMEL_SCHEDULES.join(", "));
+        let steps = opts.steps.unwrap_or(if opts.unmastered_stream { 7 } else { 16 });
+        anyhow::ensure!((2..=64).contains(&steps), "steps must be in 2..=64");
+        let best_of = opts.best_of.unwrap_or(4).min(if opts.unmastered_stream { 1 } else { 4 });
+        anyhow::ensure!((1..=4).contains(&best_of), "best_of must be in 1..=4");
+        let ids = self.caramel_engine().encode(text, tone)?;
+        let req = CaramelRequest {
+            text_ids: ids,
+            voice,
+            seed: opts.seed,
+            steps,
+            best_of,
+            schedule: schedule.to_string(),
+            max_patches: opts.max_tokens.min(4096),
+            chunk_frames: opts.streaming_chunk_frames.max(4) & !3,
+            deadline: opts.deadline,
+            cancel: opts.cancel.clone(),
+        };
+        let t0 = std::time::Instant::now();
+        let (tm, frames, stop) = if opts.unmastered_stream {
+            let mut frames = 0usize;
+            let res = self.caramel_engine().stream(&req, |chunk| {
+                frames += chunk.len() / 1920;
+                on_chunk(chunk)
+            })?;
+            (res.timing, frames, res.stop)
+        } else {
+            let res = self.caramel_engine().generate(&req)?;
+            let keep = on_chunk(&res.pcm)?;
+            (res.timing, res.pcm.len() / 1920, if keep { res.stop } else { CaramelStop::ConsumerClosed })
+        };
+        // The shared timing helpers count 1920 samples per frame (25 Hz frames at 48 kHz).
+        Ok(TtsTiming {
+            ttfa_ms: if opts.unmastered_stream { tm.ttfa_ms } else { t0.elapsed().as_secs_f64() * 1e3 },
+            prep_ms: tm.prep_ms,
+            prefill_ms: tm.prefill_ms,
+            talker_ms: tm.lm_ms,
+            predictor_ms: tm.flow_ms,
+            vocoder_ms: tm.vocoder_ms,
+            total_ms: t0.elapsed().as_secs_f64() * 1e3,
+            prefix_cache_hit_tokens: 0,
+            frames,
+            sample_rate: 48_000,
+            stop_reason: match stop {
+                CaramelStop::Eos => StopReason::Eos,
+                CaramelStop::MaxPatches => StopReason::MaxTokens,
+                CaramelStop::Cancelled | CaramelStop::Deadline | CaramelStop::ConsumerClosed => StopReason::Cancelled,
+            },
+            eos_hit: stop == CaramelStop::Eos,
+        })
     }
 
     /// Convenience helper returning the complete buffered 24 kHz mono PCM waveform.
