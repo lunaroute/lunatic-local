@@ -96,7 +96,7 @@ fn synth_canon_bytes(c: Canonical, n_elems: usize, seed: u64) -> Vec<u8> {
     };
     for (bi, blk) in out.chunks_exact_mut(bb).enumerate() {
         match c {
-            Canonical::Q8 => blk[0..2].copy_from_slice(&scale_for(0.0008, bi)),
+            Canonical::Q8 | Canonical::Iq4Nl => blk[0..2].copy_from_slice(&scale_for(0.0008, bi)),
             Canonical::Q4_0 => blk[0..2].copy_from_slice(&scale_for(0.015, bi)),
             Canonical::Q4_1 => {
                 blk[0..2].copy_from_slice(&scale_for(0.012, bi));
@@ -679,6 +679,7 @@ fn nemotron_h_moe_and_mtp_parity() -> Result<()> {
         Canonical::Q8,
         Canonical::Q4_0,
         Canonical::Q5_0,
+        Canonical::Iq4Nl,
     ] {
         let p = dir.join(format!("moe_{q:?}.gguf"));
         build_moe_gguf(&p, q, 320, true)?;
@@ -711,7 +712,7 @@ fn nemotron_h_moe_and_mtp_parity() -> Result<()> {
         assert!(mad_mtp < 0.15, "moe {q:?} mtp mad={mad_mtp}");
         assert_eq!(argmax(&cpu_mtp), argmax(&gpu_mtp), "moe {q:?} mtp argmax mismatch");
 
-        if q == Canonical::Q8 {
+        if matches!(q, Canonical::Q8 | Canonical::Iq4Nl) {
             let (toks_nomtp, acc0, dr0) = rt.generate_greedy(&gpu, &prompt, 12, false)?;
             let (toks_mtp, acc1, dr1) = rt.generate_greedy(&gpu, &prompt, 12, true)?;
             println!(
@@ -719,6 +720,18 @@ fn nemotron_h_moe_and_mtp_parity() -> Result<()> {
             );
             assert_eq!(toks_nomtp, toks_mtp, "MTP greedy tokens diverged from trunk greedy!");
             assert!(dr1 > 0, "expected MTP to propose drafts");
+        }
+        if q == Canonical::Iq4Nl {
+            // Exercise all SG1 TROWS buckets (<=8, 9..16, 17..24, 25..32) across 8 experts (top-2).
+            for n_tok in [19usize, 53usize, 105usize] {
+                let long_p: Vec<u32> = (0..n_tok).map(|i| ((i * 37 + 13) % 256) as u32).collect();
+                let (cpu_lg, _, _) = cpu.eval_sequence(&g, None, &long_p, None)?;
+                rt.reset_state(&gpu)?;
+                let gpu_lg = rt.prefill_range(&gpu, &long_p, 0, true)?.unwrap();
+                let (c, m) = cos_and_mad(&cpu_lg, &gpu_lg);
+                println!("moe Iq4Nl long prefill N={n_tok}: cos={c:.6} mad={m:.6}");
+                assert!(c >= 0.999 && m < 0.05, "moe Iq4Nl N={n_tok} cos={c} mad={m}");
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

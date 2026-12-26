@@ -117,6 +117,25 @@ pub fn pipe_nh_moe_mm(
     } else {
         NEMOTRON_H_MOE_MM_SPV
     };
+    #[cfg(target_os = "macos")]
+    {
+        use crate::qwen4::Q4_MOE_IQ4NL;
+        let use_sg1 = gpu.has_mpp_matmul() && fmt == Q4_MOE_IQ4NL;
+        let wg = if use_sg1 {
+            if mode == 1 { 64 } else { 128 }
+        } else {
+            256
+        };
+        return gpu.new_pipe_sg(
+            spv,
+            &bufs,
+            12,
+            wg,
+            &[(0, mode), (1, fmt), (2, out_f16), (3, u32::from(use_sg1))],
+            32,
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
     gpu.new_pipe_sg(
         spv,
         &bufs,
