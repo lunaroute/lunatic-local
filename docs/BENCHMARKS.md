@@ -1871,6 +1871,25 @@ On the B390 above, the [greedy HTTP recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a
 
 The prototype kept block 40 resident, including 528 MiB of Q5_K expert projections, while streaming the 40 trunk layers. Sampled DRM GTT residency rose from about 3.29 to 4.02 GiB. This counter does not measure total RAM. Simply enabling MTP left the draft input zero after batched prefill. The prototype ran the missing MTP KV update and checked that all 32,768 bytes of the staged hidden state matched the trunk's final row. The shipping path now includes the MTP prefill steps in the streaming chunk graph and keeps the MTP layer's expert weights resident in the sidecar (verified on Radeon 890M: `spec drafted=12 accepted=12`, matching `--no-draft` output). This does not establish full KV or rollback correctness. See [Linux Vulkan streamed MTP design](./superpowers/specs/2026-12-25-linux-vulkan-streamed-mtp-design.md).
 
+**Qwen3.6-35B-A3B-MTP validation (Radeon 890M, 10 GiB scope, compact sidecar):** `Qwen3.6-35B-A3B-MTP-UD-IQ2_M.gguf` with `--ctx 1024 --moe-stream on --moe-cache-mb 2048` reached 16/16 accepted MTP rounds (`spec mtp proposed=1 accepted=1`) and matched `--no-draft` output with both `--n-draft 1` (`1,551 ms` vs `1,653 ms`, `non-pool` `3,095` vs `2,773 MiB`) and automatic MTP (`1,300 ms`). Multi-turn prefix cache with streamed MTP restored `cached_tokens=20` on Qwen3.6 and `cached_tokens=36` (plus `34` with `--slots 2` A→B→A) on Qwen4 bundled `O_DIRECT`, with MTP accepted and output parity vs `--no-draft`. Further streamed-MTP smoke checks on the same host: Qwen4 bundled `O_DIRECT` `--n-draft 2` ran greedy, `T=0.6` sampled and `"prediction"` requests with MTP (`drafted/accepted` 20/14, 20/14, 21/20); Qwen3.6 bundled `O_DIRECT` ran 16/16 accepted rounds with the same output; `LUNATIC_SPEC_AUTO=1` selected `Plain` then `Mtp` without errors.
+
+#### Streamed MTP three-trial check (AMD Radeon 890M, 10 GiB scope)
+
+Fresh `systemd-run --user --scope -p MemoryMax=10G -p MemorySwapMax=0` process per trial (3 trials), `--ctx 1024 --moe-stream on --moe-cache-mb 2048 --no-mmproj --no-moe-profile`, greedy (`temperature=0`, `reasoning_effort=none`), 48 output tokens from the prompt “List the numbers 1 through 40 separated by spaces.” `--n-draft 1` vs `--no-draft`. TTFT is server `first_ms`; decode is `(48 − 1) / (total − first)`.
+
+| Model / sidecar | Draft | Median TTFT | Median total | Decode tok/s | MTP accepted | `non-pool` |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B `UD-IQ4_XS` / compact | `--no-draft` | 516 ms | 2,766 ms | 20.9 | — | 4,536 MiB |
+| Qwen4-35B-A3B `UD-IQ4_XS` / compact | `--n-draft 1` | 505 ms | **2,040 ms** | **30.6** | 24/24 rounds | 4,680 MiB |
+| Qwen4-35B-A3B `UD-IQ4_XS` / bundled TTM + `O_DIRECT` | `--no-draft` | 1,283 ms | 4,866 ms | 13.1 | — | 4,536 MiB |
+| Qwen4-35B-A3B `UD-IQ4_XS` / bundled TTM + `O_DIRECT` | `--n-draft 1` | 1,262 ms | **3,984 ms** | **17.3** | 24/24 rounds | 4,680 MiB |
+| Qwen3.6-35B-A3B-MTP `UD-IQ2_M` / compact | `--no-draft` | 506 ms | 2,148 ms | 28.6 | — | 2,773 MiB |
+| Qwen3.6-35B-A3B-MTP `UD-IQ2_M` / compact | `--n-draft 1` | 504 ms | **1,635 ms** | **41.6** | 24/24 rounds | 3,095 MiB |
+| Qwen3.6-35B-A3B-MTP `UD-IQ2_M` / bundled TTM + `O_DIRECT` | `--no-draft` | 976 ms | 3,113 ms | 22.0 | — | 3,064 MiB |
+| Qwen3.6-35B-A3B-MTP `UD-IQ2_M` / bundled TTM + `O_DIRECT` | `--n-draft 1` | 983 ms | **2,575 ms** | **29.5** | 24/24 rounds | 3,386 MiB |
+
+The result is a controlled single-prompt smoke benchmark, not a general prose/code comparison; MTP wastes work on low-acceptance prompts. `non-pool` rises by the resident MTP layer and verify state (Qwen4 +144 MiB, Qwen3.6 +322 MiB).
+
 **DFlash-2 vs plain.** Python ranged from 17.39 to 23.32 tok/s with DFlash-2 versus 16.58–16.65 plain. Median total time fell from 4,466 to 3,589 ms on Python and 4,592 to 3,458 ms on JSON, but rose from 4,177 to 4,259 ms on prose. The SSD-cost prototype kept the existing adaptive policy but assigned fixed relative costs of 1, 1.68 and 2.85 to 2-, 4- and 8-row verification. It did not measure SSD speed online.
 
 **Smaller cache, exploratory only.** One instrumented process per mode, **512 MiB** of expert slots in a 10 GiB no-swap scope. Forcing all rows also bypassed the neural governor. Larger blocks can fetch more distinct experts even when the first proposal is rejected.
