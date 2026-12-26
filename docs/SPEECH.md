@@ -115,7 +115,7 @@ The runtime selects AVX-512 (including 512-bit AVX-512 VNNI), AVX2 (+ AVX-VNNI /
 
 Use a standard Qwen3-TTS-12Hz 0.6B or 1.7B checkpoint directory (BF16, F16, or F32 safetensors). **CustomVoice** uses preset speakers; the 1.7B version also accepts style instructions. **Base** uses a reference WAV. Use a voice you have permission to reproduce.
 
-GPU synthesis runs natively on **Apple Silicon Metal** (macOS), **AMD RDNA 3/3.5 Wave32 Vulkan** (Linux, e.g. Radeon 890M / Strix Halo / RDNA dGPUs) and **NVIDIA CUDA** (Linux — `sm_86` RTX 3090, `sm_89` RTX 4090 running the `sm_86` cubin, `sm_120a` Blackwell, `sm_121a` DGX Spark/N1X; see the [RTX 3090 recipe](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-rtx3090.md)). Add `--cpu` to `speak` or `serve` to use the pure-Rust FP32 reference implementation instead.
+GPU synthesis runs natively on **Apple Silicon Metal** (macOS), **32-lane Vulkan** (Linux — AMD RDNA 3/3.5 Wave32 such as Radeon 890M / Strix Halo / RDNA dGPUs, and Intel Arc Xe2/Xe3 such as Arc B390 through ANV `subgroupSizeControl`; see the [AMD recipe](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-rdna35.md) and the [Intel Arc recipe](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-arc-b390.md)) and **NVIDIA CUDA** (Linux — `sm_86` RTX 3090, `sm_89` RTX 4090 running the `sm_86` cubin, `sm_120a` Blackwell, `sm_121a` DGX Spark/N1X; see the [RTX 3090 recipe](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-rtx3090.md)). Add `--cpu` to `speak` or `serve` to use the pure-Rust FP32 reference implementation instead.
 
 ```bash
 ./lunatic-local probe --type tts

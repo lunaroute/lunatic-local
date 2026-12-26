@@ -497,6 +497,24 @@ Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M Graphics (RADV STRIX1, Vulkan 
 - **Parity (F16 Vulkan vs CPU FP32 oracle):** greedy 4-frame WAV max sample diff **`1e-6`** on the real 0.6B CustomVoice checkpoint; fused OP 30 attention == split OP 3 + OP 4 (bit-exact KV, ≤1e-6 attention); Code Predictor fast chain == per-step fallback; GPU sampler == host `sample_logits` for greedy and `top_k/top_p`; vocoder chunked output deterministic across 8 repeats; prefix cache (`prefix_hit=9`) returns bit-identical PCM; cancellation aborts with `StopReason::Cancelled`.
 - **Tests:** `cargo test --locked -p model --lib qwen3_tts_vk::tests` (fused attention parity), `cargo test --locked -p lunatic-tts --test live vulkan_tests` (3/3: 32-lane device enumeration, all-ops shader compile, synthetic checkpoint F16/Q8 parity + CP fast-chain/sampler equivalence + end-to-end prefix cache, skipped cleanly on non-Vulkan/unsupported GPUs) and `QWEN3_TTS_DIR=<checkpoint> cargo test --release --locked -p lunatic-tts --test live vulkan_tests::vulkan_real_checkpoint_greedy_matches_cpu_oracle -- --ignored --nocapture`. Requires 32-lane subgroups (RDNA Wave32, or Intel Arc Xe2/Xe3 via ANV `subgroupSizeControl`; the 890M reaches RTF ~0.47 and the Arc B390 ~0.42 at `q8_0`, greedy parity `1e-6` on both). Design, optimization history and remaining headroom: [docs/superpowers/specs/2026-12-23-amd-strix-qwen3-tts-design.md](./superpowers/specs/2026-12-23-amd-strix-qwen3-tts-design.md). Recipe: [recipes/qwen3-tts-12hz/qwen3-tts-12hz-rdna35.md](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-rdna35.md).
 
+### Qwen3-TTS-12Hz Text-to-Speech on Intel Arc Xe3 Vulkan (Arc B390 / Panther Lake)
+
+Native Vulkan engine (`crates/model/src/qwen3_tts_vk.rs`, shaders `crates/vk/shaders/tts_{common.glsl,ops.comp,conv.comp,sampler.comp}`) on Intel Arc through the ANV driver. The kernels only need 32-lane subgroups, which ANV provides via `subgroupSizeControl`, so Intel Arc runs the same shaders as the Radeon path with no XMX-specific variant. A frame is one GPU submission on the fast path: the Code Predictor's 15-step chain followed by the Talker decode, with both samplers on the GPU (OP 21 for the Code Predictor, OP 31 for the Talker's 3,072-word C0 vocabulary with the suppression window and repetition penalty) and OP 32 advancing the Talker position on the device. `catalog` / `probe` list `intel-arc` for the four Qwen3-TTS presets. Recipe: [Intel Arc B390](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-arc-b390.md).
+
+Measured on **Intel Core Ultra X7 358H / Arc B390 (`Xe3`, ANV Vulkan 1.4.363)** (Framework Laptop 13 Pro, Linux, 30.9 GiB LPDDR5x), `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`, `voice=ryan`, `--lang english`, warm `.ttsc`:
+
+| Input / quant | `--chunk-frames` | Total | Frames | Audio | **RTF (RTFx)** | TTFA |
+|---|---:|---:|---:|---:|---:|---:|
+| "Hello there, this is a test of the Intel Arc Vulkan Qwen3 TTS engine." · `q8_0` | 4 | 3.45 s | 106 | 8.48 s | **0.407 (2.46×)** | ~230 ms |
+| same sentence · `q8_0` greedy (`--temp 0`) | 4 | 2.35 s | 73 | 5.84 s | **0.403 (2.48×)** | ~216 ms |
+| 20-word sentence · `q8_0` | 8 | 4.04 s | 127 | 10.16 s | **0.397 (2.52×)** | ~375 ms |
+
+- **Per-frame structure:** Code Predictor chain + Talker decode in one submission; `LUNATIC_TTS_TIMING=1` on `speak` prints prep / prefill / Talker+Predictor / vocoder milliseconds. Folding the Talker decode into the Code Predictor's submission took RTF `0.418 → 0.401` and TTFA ~`0.42 → 0.36` s on the 20-word sentence (fresh builds, 3 runs each).
+- **Parity:** real-checkpoint greedy WAV vs the CPU FP32 oracle max sample diff **`1e-6`**; synthetic-checkpoint F16/Q8 PCM frame-for-frame identical to the oracle (cosine `0.999999`); OP 31 greedy exact vs `apply_talker_masks` + `sample_logits`.
+- **Not worth it on this hardware:** an XMX cooperative-matrix GEMV for the linear layers measured 5–13× slower than the scalar GEMV at `M = 1` (single-token decode is bandwidth-bound at ~70 GB/s), and removing the per-token logits readback alone did not change RTF.
+- **Tests:** `cargo test --locked -p model --lib qwen3_tts_vk::tests`, `LUNATIC_REQUIRE_GPU=1 cargo test --locked -p lunatic-tts --test live vulkan_tests`, and the real-checkpoint greedy parity test (all skip cleanly without a 32-lane Vulkan GPU).
+
+
 ---
 
 ## Benchmarks (NVIDIA RTX PRO 6000 — 96 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)

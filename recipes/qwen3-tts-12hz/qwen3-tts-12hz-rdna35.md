@@ -2,7 +2,7 @@
 
 Native Vulkan (`Wave32`) text-to-speech for **Qwen3-TTS-12Hz** (`Qwen/Qwen3-TTS-12Hz-0.6B-Base`, `1.7B-Base`, `0.6B-CustomVoice`, `1.7B-CustomVoice`). The engine (`crates/model/src/qwen3_tts_vk.rs`, op wrappers in `crates/kernels/src/tts.rs`, shaders `crates/vk/shaders/tts_{common.glsl,ops.comp,conv.comp,sampler.comp}`) is a direct port of the Apple Silicon Metal engine and shares the backend-neutral `.lunatic-tts-<quant>-v1.ttsc` packed-weight cache and the CPU FP32 ECAPA-TDNN speaker encoder.
 
-`catalog` lists the Vulkan targets `amd-rdna-apu` (RDNA 3.5 APU), `amd-rdna-dgpu` (RDNA 3/4 dGPU) and `intel-arc` (Xe2/Xe3, forced SIMD32 through ANV `subgroupSizeControl`) for the four Qwen3-TTS presets. The kernels require **32-lane subgroups** (`subgroupSizeControl`); other Vulkan devices are rejected with an explicit error and are not listed for TTS. On Intel Arc B390 the same checkpoint measures RTF ~0.42 at `q8_0` (2.37× real time, TTFA ~0.19–0.29 s, ~34 ms/frame) with greedy parity `1e-6`.
+`catalog` lists the Vulkan targets `amd-rdna-apu` (RDNA 3.5 APU), `amd-rdna-dgpu` (RDNA 3/4 dGPU) and `intel-arc` (Xe2/Xe3, forced SIMD32 through ANV `subgroupSizeControl`, see the [Intel Arc recipe](qwen3-tts-12hz-arc-b390.md)) for the four Qwen3-TTS presets. The kernels require **32-lane subgroups** (`subgroupSizeControl`); other Vulkan devices are rejected with an explicit error and are not listed for TTS. On Intel Arc B390 the same checkpoint measures RTF ~0.42 at `q8_0` (2.37× real time, TTFA ~0.19–0.29 s, ~34 ms/frame) with greedy parity `1e-6`.
 
 ---
 
