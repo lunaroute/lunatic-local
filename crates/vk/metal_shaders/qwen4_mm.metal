@@ -989,8 +989,13 @@ kernel void main0(
     // 30 KiB max (128x256), 24 KiB (64x256 WG=1024), 6.4 KiB (64x64), 4.8 KiB (32x64) — fits in 32 KiB Apple threadgroup SRAM!
     // Ensure `sh_a` holds at least `N_SG * 64` floats (`N_SG * 64` half2s = 8 KiB @ WG=1024)
     // so `sg_stg = reinterpret_cast<threadgroup float*>(sh_a) + sg * 64u` never overflows on `(BM=64, BN=256, WG=1024)`!
+#if USE_DIRECT_MPP && SPEC_0 == 6u
+    constexpr uint SH_A_H2    = 1u;
+    constexpr uint SH_B_H2_MM = 1u;
+#else
     constexpr uint SH_A_H2 = (BM * STRIDE2 >= N_SG * 64u) ? (BM * STRIDE2) : (N_SG * 64u);
     constexpr uint SH_B_H2_MM = (USE_DIRECT_MPP != 0) ? (BM * STRIDE2) : (BN * STRIDE2);
+#endif
     threadgroup half2 sh_a[SH_A_H2];
     threadgroup half2 sh_b[SH_B_H2_MM];
     threadgroup half* sh_ah = reinterpret_cast<threadgroup half*>(sh_a);
@@ -1204,6 +1209,50 @@ kernel void main0(
 #endif
 #elif USE_DIRECT_MPP
 #define QMM_NAX_RETURNS 1
+#if SPEC_0 == 6u
+    // Zero-SLM direct `device half x device half` Metal 4 `matmul2d` over the full K slice (no barriers!).
+    if (r_base < pc.M && n_base < pc.N && k_start < k_end) {
+        int valid_m = int(min(uint(BM), pc.M - r_base));
+        int valid_n = int(min(uint(BN), pc.N - n_base));
+        int k_len   = int(k_end - k_start);
+        device half* w_h = reinterpret_cast<device half*>(const_cast<device uint*>(codes))
+            + ulong(r_base) * ulong(pc.K) + ulong(k_start);
+        device half* x_h = reinterpret_cast<device half*>(const_cast<device void*>(x_raw))
+            + ulong(n_base) * ulong(pc.K) + ulong(k_start);
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            int(BM), int(BN), static_cast<int>(metal::dynamic_extent),
+            false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+        );
+        mpp::tensor_ops::matmul2d<desc, execution_simdgroups<N_SG>> op;
+        auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            w_h, dextents<int32_t, 2>(k_len, valid_m), array<int32_t, 2>{1, int(pc.K)}
+        );
+        auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            x_h, dextents<int32_t, 2>(k_len, valid_n), array<int32_t, 2>{1, int(pc.K)}
+        );
+        auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+        op.run(tA, tB, cT);
+        uint sk_off_mpp = sk_id * pc.N * pc.M;
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto coords = cT.get_multidimensional_index(i);
+                uint row = r_base + uint(coords[1]);
+                uint tok = n_base + uint(coords[0]);
+                if (row < pc.M && tok < pc.N) {
+                    float val = cT[i];
+                    #if SPEC_2 == 1u
+                    reinterpret_cast<device half*>(y_raw)[sk_off_mpp + tok * pc.M + row] = half(clamp(val, -65504.0f, 65504.0f));
+                    #else
+                    yf[sk_off_mpp + tok * pc.M + row] = val;
+                    #endif
+                }
+            }
+        }
+    }
+    return;
+#else
     if (n_base < pc.N && k_start < k_end) {
         bool sg_tok_active = (n_base + n_off < pc.N);
         device half* x_h_base = reinterpret_cast<device half*>(const_cast<device void*>(x_raw)) + ulong(sg_tok_active ? (n_base + n_off) : n_base) * ulong(pc.K);
@@ -1369,6 +1418,7 @@ kernel void main0(
         }
     }
     return;
+#endif
 #endif
 #if defined(QMM_NAX_RETURNS)
     // The NAX block above already returned; compiling the simdgroup path too would redeclare its locals.
