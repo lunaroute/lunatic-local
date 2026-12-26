@@ -27,9 +27,24 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{Signal, SignalKind};
 use tokio::sync::oneshot;
 
-/// An HTTP status and message produced while validating or discovering a proxy route.
+/// An HTTP status, message and optional machine-readable code produced while validating or
+/// discovering a proxy route.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Problem(pub(crate) StatusCode, pub(crate) String);
+pub(crate) struct Problem {
+    pub(crate) status: StatusCode,
+    pub(crate) message: String,
+    pub(crate) code: Option<&'static str>,
+}
+
+impl Problem {
+    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Problem { status, message: message.into(), code: None }
+    }
+
+    pub(crate) fn coded(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Problem { status, message: message.into(), code: Some(code) }
+    }
+}
 
 /// Annotated sample configuration printed by `proxy --example-config`.
 pub const EXAMPLE: &str = include_str!("example.yaml");

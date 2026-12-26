@@ -50,7 +50,7 @@ pub(super) struct Views {
 }
 
 fn not_found(message: &str) -> Problem {
-    Problem(StatusCode::NOT_FOUND, message.to_string())
+    Problem::new(StatusCode::NOT_FOUND, message.to_string())
 }
 
 fn live_for<'a>(entry: &Entry, views: &'a Views) -> Option<&'a Live> {
@@ -449,13 +449,13 @@ groups:
         let decoded = get(&reg, &views, "/v1/models/team%2Fqwen4:fast").unwrap();
         assert_eq!(decoded["id"], "team/qwen4:fast");
         assert_eq!(get(&reg, &views, "/models/team/qwen4:fast").unwrap()["id"], "team/qwen4:fast");
-        assert_eq!(get(&reg, &views, "/v1/models/default").unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(get(&reg, &views, "/v1/models/default").unwrap_err().status, StatusCode::NOT_FOUND);
         let props = get(&reg, &views, "/props").unwrap();
         assert_eq!(props["model_alias"], "team/qwen4:fast");
         assert_eq!(props["models_autoload"], true);
-        assert_eq!(get(&reg, &views, "/v1/models/nope").unwrap_err().0, StatusCode::NOT_FOUND);
-        assert_eq!(get(&reg, &views, "/v1/other").unwrap_err().0, StatusCode::NOT_FOUND);
-        assert_eq!(get(&reg, &views, "/models/").unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(get(&reg, &views, "/v1/models/nope").unwrap_err().status, StatusCode::NOT_FOUND);
+        assert_eq!(get(&reg, &views, "/v1/other").unwrap_err().status, StatusCode::NOT_FOUND);
+        assert_eq!(get(&reg, &views, "/models/").unwrap_err().status, StatusCode::NOT_FOUND);
 
         // Audio-only sole model: /models/default resolves it, /props only autoload.
         let audio_only = r#"
@@ -477,7 +477,7 @@ groups:
   g: {models: [q4, ink]}
 "#;
         let (_d3, two_reg) = registry(Some(two_text));
-        assert_eq!(get(&two_reg, &views, "/v1/models/default").unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(get(&two_reg, &views, "/v1/models/default").unwrap_err().status, StatusCode::NOT_FOUND);
         assert_eq!(get(&two_reg, &views, "/props").unwrap(), json!({"models_autoload": true}));
     }
 }

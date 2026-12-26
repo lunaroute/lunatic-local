@@ -879,3 +879,165 @@ async fn upstream_failure() {
     proxy.stop().await;
     assert_eq!(fixtures::remaining_children(fx.path()), 0);
 }
+
+const VOICE_EVICT_YAML: &str = r#"
+models:
+  ve-text: {path: ./models/qwen4-hf}
+  ve-asr: {path: ./models/cohere-transcribe-2.0-nano}
+groups:
+  ve-coding: {models: [ve-text], startup: lazy, exclusive_pool: ve-large}
+  ve-audio:
+    models: [ve-asr]
+    startup: lazy
+    exclusive_pool: ve-large
+    diarizer: {path: ./models/Nemotron-3-Diarization}
+    speaker_model: {path: ./models/ecapa-tdnn-voxceleb}
+"#;
+
+fn voice_multipart(boundary: &str, parts: &[(&str, &str)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (name, value) in parts {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[tokio::test]
+async fn voice_id_pre_eviction_error_does_not_evict_resident_pooled_group() {
+    let fx = Harness::new(VOICE_EVICT_YAML);
+    let proxy = Proxy::start(fx.reg.clone()).await;
+    let json = "application/json";
+
+    // Warm the pooled LLM group.
+    let (status, _, _) = call(
+        proxy.addr,
+        post(proxy.addr, "/v1/chat/completions", &[("content-type", json)], br#"{"model":"ve-text"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let residents = fx.start_pids("ve-text");
+    assert_eq!(residents.len(), 1);
+
+    // A malformed Voice ID transcription must fail 400 with a code before touching the pool.
+    let ct = "multipart/form-data; boundary=B";
+    let body = voice_multipart(
+        "B",
+        &[
+            ("file", "RIFF"),
+            ("model", "ve-asr"),
+            ("response_format", "diarized_json"),
+            ("identify_speakers", "true"),
+            ("candidates", "not-json"),
+            ("accept_threshold", "0.5"),
+            ("ambiguity_margin", "0.1"),
+        ],
+    );
+    let (status, _, response) = call(
+        proxy.addr,
+        post(proxy.addr, "/v1/audio/transcriptions", &[("content-type", ct)], &body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&response));
+    let error: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_candidates", "{error}");
+    assert!(error["error"]["message"].is_string(), "{error}");
+
+    // The resident group is still loaded and was never restarted; the ASR group never started.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(fx.start_pids("ve-text"), residents);
+    assert_eq!(fixtures::event_count(fx.path(), "ve-text", "exit"), 0);
+    assert!(fx.start_pids("ve-asr").is_empty());
+    let (status, _, models) = call(proxy.addr, get(proxy.addr, "/v1/models")).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let models: Value = serde_json::from_slice(&models).unwrap();
+    let status_of = |id: &str| -> String {
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id)
+            .unwrap()["status"]["value"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(status_of("ve-text"), "loaded");
+    assert_eq!(status_of("ve-asr"), "unloaded");
+
+    proxy.stop().await;
+    assert_eq!(fixtures::remaining_children(fx.path()), 0);
+}
+
+const VOICE_RELAY_YAML: &str = r#"
+models:
+  vr-speaker: {path: ./models/ecapa-tdnn-voxceleb}
+groups:
+  vr-voice: {models: [vr-speaker], startup: lazy}
+"#;
+
+#[tokio::test]
+async fn speaker_endpoints_relay_and_strip_credentials() {
+    let fx = Harness::new(VOICE_RELAY_YAML);
+    let proxy = Proxy::start(fx.reg.clone()).await;
+    let info = fx.reg.entries["vr-speaker"].speaker_info.as_ref().unwrap();
+    let candidates = format!(
+        r#"[{{"id":"p1","name":"Alex","model_key":"{}","embeddings":[[{}]]}}]"#,
+        info.model_key,
+        vec!["0.25"; info.dimension].join(",")
+    );
+    let ct = "multipart/form-data; boundary=B";
+    let embed_body = voice_multipart("B", &[("model", "vr-speaker"), ("file", "RIFF")]);
+    let identify_body = voice_multipart(
+        "B",
+        &[
+            ("model", "vr-speaker"),
+            ("file", "RIFF"),
+            ("candidates", &candidates),
+            ("accept_threshold", "0.5"),
+            ("ambiguity_margin", "0.1"),
+        ],
+    );
+
+    for (target, body) in [
+        ("/v1/audio/embeddings", embed_body.as_slice()),
+        ("/v1/audio/voiceprints/identify", identify_body.as_slice()),
+    ] {
+        let (status, _, response) = call(
+            proxy.addr,
+            post(
+                proxy.addr,
+                target,
+                &[
+                    ("content-type", ct),
+                    ("authorization", "Bearer secret"),
+                    ("x-api-key", "k"),
+                ],
+                body,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{target}: {}", String::from_utf8_lossy(&response));
+        let last = fx.requests("vr-speaker").pop().unwrap();
+        let headers = last["headers"].as_object().unwrap();
+        assert_eq!(last["target"], target);
+        assert_eq!(last["method"], "POST");
+        assert_eq!(last["bytes"], body.len(), "{target}");
+        assert_eq!(fixtures::last_body(fx.path(), "vr-speaker"), body, "{target}");
+        assert!(headers.get("authorization").is_none(), "{target}");
+        assert!(headers.get("x-api-key").is_none(), "{target}");
+        assert_eq!(headers["content-type"], ct, "{target}");
+    }
+    assert_eq!(fx.start_pids("vr-speaker").len(), 1);
+
+    proxy.stop().await;
+    assert_eq!(fixtures::remaining_children(fx.path()), 0);
+}
