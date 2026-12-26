@@ -344,7 +344,7 @@ impl CaramelCpu {
         let vocoder_ms = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
         let cands: Vec<crate::caramel::score::ScoreCandidate> = decoded.iter().map(|d| crate::caramel::score::ScoreCandidate { patches: &d.patches, wav: &d.wav, stopped: d.stopped }).collect();
-        let best = crate::caramel::score::score_candidates(&cands, &self.ref_vecs[req.voice], 48_000);
+        let best = crate::caramel::score::score_candidates(&cands, &self.ref_vecs[req.voice], 48_000)?;
         let score_ms = t.elapsed().as_secs_f64() * 1e3;
         let timing = CaramelTiming {
             prep_ms: tt.prefill_ms,

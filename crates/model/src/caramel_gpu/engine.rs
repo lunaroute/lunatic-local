@@ -667,7 +667,7 @@ impl CaramelGpu {
         cmd(&mut ar, &self.norm_enc, p, g);
         let (p, g) = lin(hs, 2048, b, lay.enc_in, 5 * hs, lay.emb, 2048, self.bias(2), false);
         cmd(&mut ar, &self.enc_to_lm, p, g);
-        let p = CaramelParams::new(b, 2048, 0, u32::MAX as usize).offsets(lay.step_x, lay.emb, 0, 1, 0);
+        let p = CaramelParams::new(b, 2048, 0, u32::MAX as usize).offsets(lay.step_x, lay.emb, 1, 1, 0);
         cmd(&mut ar, &self.copy, p, (b * 2048 / 256) as u32);
         for (li, t) in self.base.iter().enumerate() {
             block(&mut ar, t, &self.copy, &self.swiglu_p, eps_b, hidden, inter_b, b, lay.step_x, lay.qkv, lay.attn_out, lay.gate_up,
@@ -691,10 +691,10 @@ impl CaramelGpu {
         }
         let (p, g) = norm(hidden, b, eps_b, lay.res_x);
         cmd(&mut ar, &self.norm_res, p, g);
-        let p = CaramelParams::new(b, 2048, 0, u32::MAX as usize).offsets(lay.res_h, lay.res_x, 0, 1, 0);
+        let p = CaramelParams::new(b, 2048, 0, u32::MAX as usize).offsets(lay.res_h, lay.res_x, 1, 1, 0);
         cmd(&mut ar, &self.copy, p, (b * 2048 / 256) as u32);
         // patches[b][patch][256]: per-take stride `cap`, destination row selected by the patch index.
-        let p = CaramelParams::new(b, 256, 0, AUX_PATCH + 0x8000_0000).offsets(lay.patches, lay.x, 0, self.patches_cap, 0);
+        let p = CaramelParams::new(b, 256, 0, AUX_PATCH + 0x8000_0000).offsets(lay.patches, lay.x, self.patches_cap, 1, 0);
         cmd(&mut ar, &self.copy, p, (b * 256 / 256) as u32);
         let _ = (ne, nf);
         let record = |cmds: &[Cmd<'_>]| -> Result<RecordedCmd> {
@@ -707,6 +707,7 @@ impl CaramelGpu {
 
     /// Generate `b` takes; returns each take's patches `[T][256]` and whether it stopped.
     fn run_takes(&mut self, req: &CaramelRequest, b: usize, noise: &[Vec<f32>]) -> Result<(Vec<(Vec<f32>, bool)>, CaramelTiming)> {
+        anyhow::ensure!((2..=64).contains(&req.steps), "steps must be in 2..=64, got {}", req.steps);
         let t0 = Instant::now();
         let cfg = self.cfg().clone();
         let ref_len = self.weights.voice_len(req.voice)?;
@@ -826,30 +827,30 @@ impl CaramelGpu {
         } else {
             let mut takes = Vec::with_capacity(b);
             let mut acc = CaramelTiming::default();
+            let mut prefill_ms: f64 = 0.0;
             let mut finished_lens: Vec<usize> = Vec::new();
             let start = Instant::now();
             for k in 0..b {
-                // Shared deadline and the reference's runaway rule across the batch: once half the
-                // takes finished, the rest are cut at median * 1.35 + 4 patches.
                 let mut one = req.clone();
-                // Requests carry an absolute deadline; the per-take request inherits the remaining time.
                 if let Some(d) = req.deadline {
                     let elapsed = start.elapsed();
-                    one.deadline = Some(if d > elapsed { d - elapsed } else { std::time::Duration::from_millis(1) });
+                    anyhow::ensure!(elapsed < d, "deadline exceeded");
+                    one.deadline = Some(d - elapsed);
                 }
                 if finished_lens.len() >= (b + 1) / 2 {
                     let mut sorted = finished_lens.clone();
                     sorted.sort_unstable();
-                    let med = sorted[sorted.len() / 2] as f64;
+                    let med = if sorted.len() % 2 == 1 { sorted[sorted.len() / 2] as f64 } else { (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) as f64 / 2.0 };
                     one.max_patches = plan.cap.min(((med * 1.35 + 4.0) as usize).max(1));
                 }
                 let (t, tm) = self.run_takes(&one, 1, &noise[k..k + 1])?;
                 if let Some(t0) = t.first() { if t0.1 { finished_lens.push(t0.0.len() / 256); } }
                 takes.extend(t);
-                acc.prep_ms += tm.prep_ms;
+                prefill_ms = prefill_ms.max(tm.prefill_ms);
                 acc.flow_ms += tm.flow_ms;
                 acc.lm_ms += tm.lm_ms;
             }
+            acc.prefill_ms = prefill_ms;
             (takes, acc)
         };
         let t = Instant::now();
@@ -860,7 +861,7 @@ impl CaramelGpu {
         timing.vocoder_ms = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
         let cands: Vec<crate::caramel::score::ScoreCandidate> = decoded.iter().map(|d| crate::caramel::score::ScoreCandidate { patches: &d.patches, wav: &d.wav, stopped: d.stopped }).collect();
-        let best = crate::caramel::score::score_candidates(&cands, &self.ref_vecs[req.voice], 48_000);
+        let best = crate::caramel::score::score_candidates(&cands, &self.ref_vecs[req.voice], 48_000)?;
         timing.score_ms = t.elapsed().as_secs_f64() * 1e3;
         Ok((takes, decoded, timing, best))
     }
@@ -958,7 +959,7 @@ impl CaramelGpu {
         self.gpu.run_items(&[Item::Fill(&self.act, (self.lay.x * 4) as u64, (b * 256 * 4) as u64, 0, true)], 1)?;
         self.gpu.submit_recorded(&self.rec[0].0)?;
         write_u32_at(&self.gpu, &self.aux, AUX_PATCH, &[patch as u32])?;
-        let p = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(self.lay.x, self.lay.noise, 0, self.patches_cap, 0);
+        let p = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(self.lay.x, self.lay.noise, 1, self.patches_cap, 0);
         let noise_copy = self.gpu.record_items(&[dispatch(&self.copy, &p, b as u32)])?;
         self.gpu.submit_recorded(&noise_copy)?;
         write_u32_at(&self.gpu, &self.aux, AUX_STEP, &[step as u32])?;
@@ -1014,7 +1015,7 @@ impl CaramelGpu {
         self.gpu.run_items(&[Item::Fill(&self.act, (self.lay.x * 4) as u64, (b * 256 * 4) as u64, 0, true)], 1)?;
         self.gpu.submit_recorded(&self.rec[0].0)?;
         write_u32_at(&self.gpu, &self.aux, AUX_PATCH, &[patch as u32])?;
-        let p = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(self.lay.x, self.lay.noise, 0, self.patches_cap, 0);
+        let p = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(self.lay.x, self.lay.noise, 1, self.patches_cap, 0);
         let noise_copy = self.gpu.record_items(&[dispatch(&self.copy, &p, b as u32)])?;
         self.gpu.submit_recorded(&noise_copy)?;
         Ok(())

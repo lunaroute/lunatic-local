@@ -151,7 +151,9 @@ pub fn inspect_model(dir: &Path) -> Result<Option<ModelInfo>> {
     }
     let cfg_txt = std::fs::read_to_string(&cfg_path)
         .with_context(|| format!("read {}", cfg_path.display()))?;
-    if cfg_txt.contains("\"caramel-2\"") {
+    // Caramel-2 directories carry `"model": "caramel-2"`; detection parses the config strictly so an
+    // unsupported or malformed config fails here (proxy `--check`) instead of at load time.
+    if cfg_txt.contains("\"caramel-2\"") && model::caramel::config::CaramelConfig::from_dir(dir).is_ok() {
         return Ok(Some(caramel_info(dir)));
     }
     if !cfg_txt.contains("\"qwen3_tts\"") {

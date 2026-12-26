@@ -241,7 +241,7 @@ kernel void main0(device const float *A0 [[buffer(0)]], device float *B1 [[buffe
 // grid = M * 16 (one simdgroup per head), tg = 32
 // =========================================================================
 #elif OP == 4
-kernel void main0(device const float *A0 [[buffer(0)]], device const float *B1 [[buffer(1)]],
+kernel void main0(device float *A0 [[buffer(0)]], device const float *B1 [[buffer(1)]],
                   device const float *B2 [[buffer(2)]], device const uint *U [[buffer(3)]],
                   constant Params &p [[buffer(4)]], uint lane [[thread_index_in_threadgroup]],
                   uint g [[threadgroup_position_in_grid]]) {
@@ -273,7 +273,7 @@ kernel void main0(device const float *A0 [[buffer(0)]], device const float *B1 [
         for (uint i = 0; i < HD; i++) acc[i] += e * vr[i];
     }
     const float inv = 1.0f / simd_sum(total);
-    device float *o = const_cast<device float *>(A0) + p.o2 + (size_t)m * 2048 + h * HD;
+    device float *o = A0 + p.o2 + (size_t)m * 2048 + h * HD;
     for (uint i = 0; i < HD; i++) o[i] = simd_sum(acc[i]) * inv;
 }
 

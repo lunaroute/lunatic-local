@@ -55,7 +55,7 @@ pub fn score_components(c: &ScoreCandidate<'_>, ref_vec: &[f64], med_dur: f64, s
     let mut frms: Vec<f64> = fr.iter().map(|f| rms(f)).collect();
     let p90 = {
         let mut s = frms.clone();
-        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        s.sort_by(|a, b| a.total_cmp(b));
         percentile(&s, 90.0)
     } + 1e-8;
     let voiced: Vec<&[f64]> = fr.iter().zip(&frms).filter(|(_, r)| **r > 0.012f64.max(0.25 * p90)).map(|(f, _)| *f).collect();
@@ -96,18 +96,18 @@ pub fn score_components(c: &ScoreCandidate<'_>, ref_vec: &[f64], med_dur: f64, s
     let mrms: Vec<f64> = frames(&mid, win, hop).iter().map(|f| rms(f)).collect();
     let inner = if mrms.len() > 40 { &mrms[15..mrms.len() - 15] } else { &mrms[..] };
     let mut sorted = inner.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted.sort_by(|a, b| a.total_cmp(b));
     let mp90 = percentile(&sorted, 90.0) + 1e-8;
     let p35 = percentile(&sorted, 35.0);
     let mut quiet: Vec<f64> = inner.iter().copied().filter(|v| *v <= p35).collect();
-    let bleed = if quiet.is_empty() { 0.0 } else { quiet.sort_by(|a, b| a.partial_cmp(b).unwrap()); percentile(&quiet, 75.0) / mp90 };
+    let bleed = if quiet.is_empty() { 0.0 } else { quiet.sort_by(|a, b| a.total_cmp(b)); percentile(&quiet, 75.0) / mp90 };
     let bleed_pen = (bleed - 0.03).max(0.0);
     // 3. Speaker similarity in patch space.
     let rows: Vec<&[f32]> = c.patches.chunks(64).collect();
     let norms: Vec<f64> = rows.iter().map(|r| (r.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()).sqrt()).collect();
     let active: Vec<&[f32]> = if rows.len() > 4 {
         let mut s = norms.clone();
-        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        s.sort_by(|a, b| a.total_cmp(b));
         let p25 = percentile(&s, 25.0);
         rows.iter().zip(&norms).filter(|(_, n)| **n >= p25).map(|(r, _)| *r).collect()
     } else {
@@ -132,15 +132,18 @@ pub fn score_components(c: &ScoreCandidate<'_>, ref_vec: &[f64], med_dur: f64, s
 }
 
 /// Index of the best take; the first wins ties, as in the reference (`score > best` only).
-pub fn score_candidates<'a>(cs: &[ScoreCandidate<'a>], ref_vec: &[f64], sr: u32) -> usize {
+pub fn score_candidates<'a>(cs: &[ScoreCandidate<'a>], ref_vec: &[f64], sr: u32) -> anyhow::Result<usize> {
+    if cs.is_empty() {
+        anyhow::bail!("score_candidates needs at least one take");
+    }
     if cs.len() == 1 {
-        return 0;
+        return Ok(0);
     }
     let durs: Vec<f64> = cs.iter().map(|c| c.wav.len() as f64 / sr as f64).collect();
     let clean: Vec<f64> = cs.iter().zip(&durs).filter(|(c, _)| c.stopped).map(|(_, d)| *d).collect();
     let pool = if clean.is_empty() { &durs } else { &clean };
     let mut sorted = pool.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted.sort_by(|a, b| a.total_cmp(b));
     let med_dur = if sorted.len() % 2 == 1 { sorted[sorted.len() / 2] } else { (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2.0 };
     let mut best = 0usize;
     let mut best_score = f64::NEG_INFINITY;
@@ -151,7 +154,7 @@ pub fn score_candidates<'a>(cs: &[ScoreCandidate<'a>], ref_vec: &[f64], sr: u32)
             best = i;
         }
     }
-    best
+    Ok(best)
 }
 
 #[allow(unused)]

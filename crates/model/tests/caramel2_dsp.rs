@@ -90,7 +90,7 @@ fn score_picks_reference_take() -> Result<()> {
             assert!((g - w).abs() < 1e-3, "take {k} {name}: {g} vs {w}");
         }
     }
-    assert_eq!(score::score_candidates(&cands, &ref_vec, 48_000), meta["best"].as_u64().unwrap() as usize);
+    assert_eq!(score::score_candidates(&cands, &ref_vec, 48_000)?, meta["best"].as_u64().unwrap() as usize);
     Ok(())
 }
 
@@ -147,7 +147,7 @@ fn score_skips_takes_shorter_than_four_frames() -> Result<()> {
         score::ScoreCandidate { patches: &patches, wav: &wav, stopped: true },
         score::ScoreCandidate { patches: &patches, wav: &wav, stopped: false },
     ];
-    let idx = score::score_candidates(&cands, &[0.0; 64], 48_000);
+    let idx = score::score_candidates(&cands, &[0.0; 64], 48_000)?;
     assert_eq!(idx, 0, "the stopped take wins once both are unscoreable");
     Ok(())
 }

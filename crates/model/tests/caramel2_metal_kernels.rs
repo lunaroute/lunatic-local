@@ -393,12 +393,19 @@ fn linear_bench() -> Result<()> {
         let w = rng.bf16_bytes(n * k);
         let xb = upload_f32(&gpu, &x)?;
         let wb = upload_bytes(&gpu, &w)?;
-        let out = alloc_f32(&gpu, m * n)?;
-        let pipe = compile_op(&gpu, COps::Linear, &[&xb, &wb, &xb], "")?;
-        let mut p = CaramelParams::new(k, n, m, 0);
+        // One arena holds x (m*k floats) then the output (m*n floats); the pipe binds the arena
+        // as both activation and output buffer with o0 = 0 and o1 = m*k.
+        let ar = Arena::new(&gpu)?;
+        ar.put(&gpu, 0, &x)?;
+        let wb = upload_bytes(&gpu, &w)?;
+        let pipe = compile_op(&gpu, COps::Linear, &[&ar.a, &wb, &ar.a], "")?;
+        let mut p = CaramelParams::new(k, n, m, 0).offsets(0, m * k, 0, 0, 0);
         p.n4 = k as u32;
         p.n5 = n as u32;
         let ms = gpu.run_items(&[dispatch(&pipe, &p, linear_groups(m, n))], 20)? * 1e3;
+        let got = ar.get(&gpu, m * k, m * n)?;
+        let want = cpu_linear(&x, &w, None, m, k, n);
+        assert!(rel_rms(&got, &want) < 1e-3, "linear m={m} k={k} n={n}");
         let gflops = 2.0 * m as f64 * k as f64 * n as f64 / 1e9;
         eprintln!("linear m={m} k={k} n={n}: {ms:.3} ms  ({:.1} GFLOP/s)", gflops / (ms / 1e3));
     }
