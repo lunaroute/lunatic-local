@@ -11,7 +11,8 @@ use crate::params::{FlintElemArgs, FlintMoeArgs, Ink2VocabRedArgs, Q4ArgmaxArgs,
 use crate::qsc_cuda::{pdl_cfg, QscLinear, QscMoeExperts, QscMoeScratch};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
+    copy_dtod_async, memset_zero_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig,
+    MemBuffer, Sm, Stream,
 };
 use crate::tp::{Tp2Comm, TpBulkMode, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::upload_f32s;
@@ -29,6 +30,8 @@ const Q35_SPLIT_K: usize = 16;
 /// Upper bound for the dense decode attention Split-K (long-context TP=2 needs ~128 CTAs to fill the GPU).
 const Q35_MAX_SPLIT_K: usize = 64;
 const Q35_STATE_SLOTS: usize = 5;
+/// Upper bound on the batched-arena slot count (`LUNATIC_SLOTS` clamp, `row_slot`/`row_pos` buffer cap).
+pub const MAX_BATCH_ROWS: usize = 64;
 
 /// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB),
 /// keep FP16 KV up to `128K` on `>= 80 GiB` cards (e.g. 96 GiB RTX PRO 6000),
@@ -1218,6 +1221,13 @@ pub struct Qwen35Cuda {
     next_prefix_evict: usize,
     prompt_hints: prefix_cache::PromptHints,
     last_prefix_report: prefix_cache::PrefixReport,
+    // Optional multi-slot batched arena (`LUNATIC_SLOTS >= 2`, TP = 1): own KV, GDN conv and GDN state
+    // so a batched wave never touches the c=1 buffers above. `n_batch_slots == 0` allocates nothing.
+    n_batch_slots: usize,
+    kv_slot_stride_batch: i64,
+    d_conv_batch: Option<DeviceBuffer>,
+    d_gdn_batch: Option<DeviceBuffer>,
+    d_kv_batch: Option<DeviceBuffer>,
     // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
     dflash: Option<Q35DFlashState>,
     // Captured CUDA Graphs
@@ -1238,6 +1248,24 @@ enum Head {
     VerifyAll,
     LastLogits,
     AllLogits,
+}
+
+/// Which KV / GDN-state arena `launch_trunk_body_ex` runs against: the c=1 buffers or the batched one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Q35Arena {
+    C1,
+    Batch,
+}
+
+/// `LUNATIC_SLOTS` -> batched slot count: `0` on `TP = 2`, `0` for unset / `1` / unparsable, else `2..=MAX_BATCH_ROWS`.
+fn parse_batch_slots(tp: bool, raw: Option<&str>) -> usize {
+    if tp {
+        return 0;
+    }
+    match raw.and_then(|v| v.parse::<usize>().ok()) {
+        Some(v) if v >= 2 => v.min(MAX_BATCH_ROWS),
+        _ => 0,
+    }
 }
 
 fn q35_effective_free(ctx: &Context, sm: Sm, dev: Device) -> usize {
@@ -1470,6 +1498,14 @@ impl Qwen35Cuda {
             }
         };
         let has_mtp = weights.mtp.is_some();
+        let n_batch_slots = {
+            let raw = std::env::var("LUNATIC_SLOTS").ok();
+            let n = parse_batch_slots(tp_ep.is_some(), raw.as_deref());
+            if tp_ep.is_some() && raw.is_some() {
+                eprintln!("Qwen35 CUDA: LUNATIC_SLOTS is ignored at TP=2");
+            }
+            n
+        };
         let n_slots = if has_mtp || tp_ep.is_none() { Q35_STATE_SLOTS } else { 1 };
         let n_gdn = full_cfg.n_gdn_layers();
         let n_attn = full_cfg.n_attn_layers();
@@ -1495,6 +1531,24 @@ impl Qwen35Cuda {
         let kv_bytes = (n_attn * ctx_aligned * 2 * nkv * kv_head_u32 * 4).max(16);
         let d_kv_cache = DeviceBuffer::alloc(&ctx, kv_bytes)?;
         d_kv_cache.zero()?;
+
+        // Multi-slot batched arena: its own KV, conv and GDN state, sized `n_batch_slots` slots.
+        let (d_conv_batch, d_gdn_batch, d_kv_batch, kv_slot_stride_batch) = if n_batch_slots > 0 {
+            let conv = DeviceBuffer::alloc(&ctx, conv_slot_bytes * n_batch_slots)
+                .with_context(|| format!("multi-slot arena conv state {n_batch_slots} x {conv_slot_bytes} B"))?;
+            let gdn = DeviceBuffer::alloc(&ctx, gdn_slot_bytes * n_batch_slots)
+                .with_context(|| format!("multi-slot arena GDN state {n_batch_slots} x {gdn_slot_bytes} B"))?;
+            let kv = DeviceBuffer::alloc(&ctx, kv_bytes * n_batch_slots)
+                .with_context(|| format!("multi-slot arena KV {n_batch_slots} x {kv_bytes} B (ctx {ctx_aligned})"))?;
+            conv.zero()?;
+            gdn.zero()?;
+            kv.zero()?;
+            let stride = (kv_bytes / 4) as i64;
+            eprintln!("Qwen35 CUDA: multi-slot arena {n_batch_slots} slot(s), KV stride {stride} u32");
+            (Some(conv), Some(gdn), Some(kv), stride)
+        } else {
+            (None, None, None, 0)
+        };
 
         let d_mtp_kv_cache = if has_mtp {
             let b = (ctx_aligned * 2 * nkv * kv_head_u32 * 4).max(16);
@@ -1588,6 +1642,11 @@ impl Qwen35Cuda {
             next_prefix_evict: 0,
             prompt_hints: prefix_cache::PromptHints::default(),
             last_prefix_report: prefix_cache::PrefixReport::default(),
+            n_batch_slots,
+            kv_slot_stride_batch,
+            d_conv_batch,
+            d_gdn_batch,
+            d_kv_batch,
             dflash: None,
             graph_m1: [None, None],
             graph_verify: [None, None, None],
@@ -1753,6 +1812,31 @@ impl Qwen35Cuda {
             ps.df_kv_copy = None;
         }
         Ok(())
+    }
+
+    /// Batched-arena slot count (`1` when `LUNATIC_SLOTS` is unset).
+    pub fn num_slots(&self) -> usize {
+        self.n_batch_slots.max(1)
+    }
+
+    pub fn slot_ctx_cap(&self) -> usize {
+        self.ctx_cap
+    }
+
+    /// Zero batched-arena `slot`'s GDN conv + recurrent state. On a single-slot engine (`--slots 1`) this
+    /// is the old `reset()` (`n_batch_slots == 0` allocates no arena).
+    pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
+        if self.n_batch_slots == 0 {
+            ensure!(slot == 0, "slot {slot} >= num_slots 1");
+            return self.reset();
+        }
+        ensure!(slot < self.n_batch_slots, "slot {slot} >= num_slots {}", self.n_batch_slots);
+        self.ctx.bind()?;
+        let conv = self.d_conv_batch.as_ref().expect("batched arena conv");
+        let gdn = self.d_gdn_batch.as_ref().expect("batched arena GDN");
+        memset_zero_async(conv.ptr() + (slot * self.conv_slot_bytes) as u64, self.conv_slot_bytes, &self.stream)?;
+        memset_zero_async(gdn.ptr() + (slot * self.gdn_slot_bytes) as u64, self.gdn_slot_bytes, &self.stream)?;
+        self.stream.synchronize()
     }
 
     /// Empty the live working state for a cold start while keeping every `prefix_slots` anchor tag
@@ -1997,12 +2081,29 @@ impl Qwen35Cuda {
         Ok(())
     }
 
+    /// Batched-arena frame for a serial prefill into `slot`: `[pos0, slot, n_slots, commit_ring, 0, 0, 0, 0]`.
+    /// 1D RoPE only; the zeroed tail keeps stale M-RoPE state from an earlier multimodal request out of
+    /// batched rows, and the slot count is the arena's own (not the c=1 ring).
+    fn write_frame_slot(&self, pos0: usize, slot: usize, commit_ring: u32) -> Result<()> {
+        let fr = [
+            pos0 as u32,
+            slot as u32,
+            self.n_batch_slots.max(1) as u32,
+            commit_ring,
+            0,
+            0,
+            0,
+            0,
+        ];
+        self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)
+    }
+
     fn launch_trunk_body(&self, m: usize, head: Head, save_last_h: bool) -> Result<()> {
-        self.launch_trunk_body_ex(m, head, save_last_h, false, false, false)
+        self.launch_trunk_body_ex(m, head, save_last_h, false, false, false, Q35Arena::C1)
     }
 
     fn launch_trunk_body_inner(&self, m: usize, head: Head, save_last_h: bool, skip_embed: bool) -> Result<()> {
-        self.launch_trunk_body_ex(m, head, save_last_h, skip_embed, false, false)
+        self.launch_trunk_body_ex(m, head, save_last_h, skip_embed, false, false, Q35Arena::C1)
     }
 
     fn launch_trunk_body_ex(
@@ -2013,7 +2114,17 @@ impl Qwen35Cuda {
         skip_embed: bool,
         capture_taps: bool,
         save_gdn_replay: bool,
+        arena: Q35Arena,
     ) -> Result<()> {
+        let (conv_state, gdn_state, kv_cache) = match arena {
+            Q35Arena::C1 => (self.d_conv_state.ptr(), self.d_gdn_state.ptr(), self.d_kv_cache.ptr()),
+            Q35Arena::Batch => (
+                self.d_conv_batch.as_ref().expect("LUNATIC_SLOTS batched arena").ptr(),
+                self.d_gdn_batch.as_ref().expect("LUNATIC_SLOTS batched arena").ptr(),
+                self.d_kv_batch.as_ref().expect("LUNATIC_SLOTS batched arena").ptr(),
+            ),
+        };
+        let kv_slot_stride = if arena == Q35Arena::Batch { self.kv_slot_stride_batch } else { 0 };
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -2141,12 +2252,12 @@ impl Qwen35Cuda {
                         qkvz: self.scratch.d_qkv.ptr(),
                         ba: self.scratch.d_ba.ptr(),
                         conv_w: conv_w.ptr(),
-                        conv_state: self.d_conv_state.ptr(),
+                        conv_state,
                         qkv_silu: self.scratch.d_qkv_silu.ptr(),
                         ssm_dt: ssm_dt.ptr(),
                         ssm_a: ssm_a.ptr(),
                         gb: self.scratch.d_gb.ptr(),
-                        gdn_state: self.d_gdn_state.ptr(),
+                        gdn_state,
                         delta_out: self.scratch.d_delta_out.ptr(),
                         ssm_norm: ssm_norm.ptr(),
                         out_bf16: self.scratch.d_gdn_bf16.ptr(),
@@ -2256,7 +2367,7 @@ impl Qwen35Cuda {
                         qk_norms: qk_norms.ptr(),
                         q_out: self.scratch.d_q.ptr(),
                         gate_out: self.scratch.d_gate.ptr(),
-                        kv_cache: self.d_kv_cache.ptr(),
+                        kv_cache,
                         part_o: self.scratch.d_part_o.ptr(),
                         part_ml: self.scratch.d_part_ml.ptr(),
                         out_bf16: self.scratch.d_attn_bf16.ptr(),
@@ -2275,6 +2386,7 @@ impl Qwen35Cuda {
                         eps,
                         rope_base: self.full_cfg.rope_base,
                         kq_scale: (hd as f32).sqrt().recip(),
+                        kv_slot_stride,
                         ..Default::default()
                     };
                     let gqa_rep = nh / nkv;
@@ -2285,7 +2397,7 @@ impl Qwen35Cuda {
                         } else if gqa_rep <= 8 {
                             let sk = self.attn_split_k;
                             qa.split_k_and_flags = (sk as i32) | if self.kv_q8 { 0x10000 } else { 0 };
-                            if env_flag("LUNATIC_Q35_QSA_OLD") {
+                            if arena == Q35Arena::C1 && env_flag("LUNATIC_Q35_QSA_OLD") {
                                 self.kernels.launch("q4_qsa_decode_gqa_part", &pdl_cfg([nkv as u32, sk as u32, m as u32], [256, 1, 1], &self.stream, true), &mut qa)?;
                             } else {
                                 self.kernels.launch("q4_qsa_decode_gqa_part_v3", &LaunchConfig::new([nkv as u32, sk as u32, m as u32], [256, 1, 1], &self.stream), &mut qa)?;
@@ -3288,7 +3400,7 @@ impl Qwen35Cuda {
             let head = if is_last { last_head } else { Head::Skip };
             // `save_last_h` would copy rows `[m-n_save..m]` into `d_mtp_last_h` rows `[0..n_save]`, putting
             // `h[pos0+m-n_save]` in row 0 where the first MTP draft reads `h[N-1]`; copy that row alone below.
-            self.launch_trunk_body_ex(m, head, false, false, has_df, false)?;
+            self.launch_trunk_body_ex(m, head, false, false, has_df, false, Q35Arena::C1)?;
             if is_last {
                 self.last_head_row0 = m - 1;
             }
@@ -3366,6 +3478,76 @@ impl Qwen35Cuda {
             self.scratch.d_argmax.read(0, bytemuck::bytes_of_mut(&mut next_tok))?;
         }
         Ok(next_tok)
+    }
+
+    /// Serial slot-aware prefill of one prompt into the batched arena's `slot`; returns the last row's
+    /// greedy argmax (`Head::LastLogits` leaves the logits in `scratch.d_logits` row 0 instead).
+    fn prefill_batched_slot_head(&mut self, slot: usize, ids: &[u32], last_head: Head) -> Result<u32> {
+        ensure!(self.n_batch_slots > 0, "batched prefill requires LUNATIC_SLOTS >= 2");
+        ensure!(slot < self.n_batch_slots, "slot {slot} >= num_slots {}", self.n_batch_slots);
+        ensure!(!ids.is_empty(), "empty prefill prompt");
+        ensure!(ids.len() <= self.ctx_cap, "prompt {} exceeds slot ctx_cap {}", ids.len(), self.ctx_cap);
+        self.ctx.bind()?;
+        let mut off = 0usize;
+        while off < ids.len() {
+            cancel::check_single_rank(false)?;
+            let m = (ids.len() - off).min(self.chunk);
+            let is_last = off + m == ids.len();
+            let slice = &ids[off..off + m];
+            self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(slice), &self.stream)?;
+            self.write_frame_slot(off, slot, 0)?;
+            let head = if is_last { last_head } else { Head::Skip };
+            // No `tok_hist`, `gpu_kv_tokens`, prefix anchor, MTP or DFlash bookkeeping: the batched arena is
+            // invisible to the c=1 prefix cache and draft state.
+            self.launch_trunk_body_ex(m, head, false, false, false, false, Q35Arena::Batch)?;
+            self.stream.synchronize()?;
+            off += m;
+        }
+        let mut next_tok = 0u32;
+        if last_head != Head::LastLogits {
+            self.scratch.d_argmax.read(0, bytemuck::bytes_of_mut(&mut next_tok))?;
+        }
+        Ok(next_tok)
+    }
+
+    fn prefill_batched_slot(&mut self, slot: usize, ids: &[u32]) -> Result<u32> {
+        self.prefill_batched_slot_head(slot, ids, Head::LastArgmax)
+    }
+
+    fn prefill_batched_slot_logits(&mut self, slot: usize, ids: &[u32]) -> Result<()> {
+        self.prefill_batched_slot_head(slot, ids, Head::LastLogits)?;
+        Ok(())
+    }
+
+    /// Serial per-slot prefill of the batched requests: greedy rows read `d_argmax`, sampled rows draw from
+    /// `scratch.d_logits` row 0 with `ink2_sample_rows_f32` (1 row).
+    pub fn prefill_ragged_slots(
+        &mut self,
+        reqs: &[(usize, &[u32], Option<(CudaSampleCfg, u64)>)],
+    ) -> Result<Vec<u32>> {
+        let mut first = Vec::with_capacity(reqs.len());
+        for &(slot, ids, sample) in reqs {
+            let tok = match sample {
+                None => self.prefill_batched_slot(slot, ids)?,
+                Some((cfg, seed)) => {
+                    self.prefill_batched_slot_logits(slot, ids)?;
+                    self.sample_logits_rows_gpu(self.scratch.d_logits.ptr(), 1, &cfg, seed, 0)?[0]
+                }
+            };
+            first.push(tok);
+        }
+        Ok(first)
+    }
+
+    /// Batched decode wave across `B` independent slots (filled in by the batched-wave task).
+    pub fn step_batched_slots(
+        &mut self,
+        _slot_ids: &[usize],
+        _toks: &[u32],
+        _positions: &[usize],
+        _samples: &[Option<(CudaSampleCfg, u64)>],
+    ) -> Result<Vec<u32>> {
+        bail!("Qwen35Cuda step_batched_slots: not implemented")
     }
 
     fn sample_logits_rows_gpu(
@@ -3518,10 +3700,10 @@ impl Qwen35Cuda {
             g.launch(&self.stream)?;
         } else if use_graph && self.verify_logits_warmed[slot] {
             self.graph_verify_logits[slot] = try_capture_graph(&self.stream, || {
-                self.launch_trunk_body_ex(m, Head::AllLogits, save_mtp, false, false, false)
+                self.launch_trunk_body_ex(m, Head::AllLogits, save_mtp, false, false, false, Q35Arena::C1)
             })?;
         } else {
-            self.launch_trunk_body_ex(m, Head::AllLogits, save_mtp, false, false, false)?;
+            self.launch_trunk_body_ex(m, Head::AllLogits, save_mtp, false, false, false, Q35Arena::C1)?;
             self.verify_logits_warmed[slot] = true;
         }
         let logits_ptr = self.dflash.as_ref().map_or(self.scratch.d_logits.ptr(), |df| df.d_logits.ptr());
@@ -3573,7 +3755,7 @@ impl Qwen35Cuda {
             };
             if !cached {
                 let cap = crate::runtime::Graph::begin_capture_relaxed(&self.stream)?;
-                self.launch_trunk_body_ex(m, head, false, false, true, true)?;
+                self.launch_trunk_body_ex(m, head, false, false, true, true, Q35Arena::C1)?;
                 let ge = cap.end()?.instantiate(0)?;
                 ge.upload(&self.stream)?;
                 let df = self.dflash.as_mut().unwrap();
@@ -3591,7 +3773,7 @@ impl Qwen35Cuda {
             };
             ge.launch(&self.stream)?;
         } else {
-            self.launch_trunk_body_ex(m, head, false, false, true, true)?;
+            self.launch_trunk_body_ex(m, head, false, false, true, true, Q35Arena::C1)?;
         }
         self.last_head_row0 = 0;
         if let Some((cfg, seed, start_out_idx)) = row_sample {

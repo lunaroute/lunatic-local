@@ -2939,6 +2939,7 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.num_slots(),
             Self::InklingTpN(tp) => tp.rank0.num_slots(),
+            Self::Qwen35Tp1 { runner, .. } => runner.num_slots(),
             _ => 1,
         }
     }
@@ -4335,6 +4336,7 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r0.and(r1)
             }
+            Self::Qwen35Tp1 { runner, .. } => runner.reset_seq_slot(slot),
             _ => self.reset(),
         }
     }
@@ -4356,6 +4358,7 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::Qwen35Tp1 { runner, .. } => runner.prefill_ragged_slots(reqs),
             _ => bail!("multi-slot ragged prefill is only supported on InklingCuda"),
         }
     }
@@ -4381,6 +4384,7 @@ impl CudaEngine {
                 r1?;
                 r0
             }
+            Self::Qwen35Tp1 { runner, .. } => runner.step_batched_slots(slots, toks, pos, samp),
             _ => bail!("multi-slot batched decode is only supported on InklingCuda"),
         }
     }
