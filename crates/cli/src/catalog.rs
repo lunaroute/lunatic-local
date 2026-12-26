@@ -2286,9 +2286,10 @@ mod tests {
             }).unwrap()).unwrap();
             assert!(json["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".ttsc"));
             let rows = json["hardware"][0]["models"]["tts"].as_array().unwrap();
-            assert_eq!(rows.len(), 4, "{hw_id}");
+            let caramel = usize::from(hw_id == "apple-silicon");
+            assert_eq!(rows.len(), 4 + caramel, "{hw_id}");
             let total_quants: usize = rows.iter().map(|r| r["quantizations"].as_array().unwrap().len()).sum();
-            assert_eq!(total_quants, 8, "{hw_id}");
+            assert_eq!(total_quants, 8 + caramel, "{hw_id}");
         }
 
         for hw in HARDWARE_TARGETS.iter().filter(|h| !TTS_HW.contains(&h.id)) {
