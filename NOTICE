@@ -3,3 +3,10 @@ Copyright 2026 LunaRoute, Inc.
 
 This product includes software developed by LunaRoute, Inc.
 (https://github.com/lunaroute/lunatic-local).
+
+Caramel-2
+Copyright 2026 Cloudy Softwares Inc. (https://cloudy.so)
+
+This product includes the Caramel-2 model architecture and inference design as published by
+Cloudy (https://github.com/naklecha/caramel-2), Apache License 2.0. The model weights are not
+redistributed with lunatic-local; download them from https://huggingface.co/naklecha/caramel-2.
