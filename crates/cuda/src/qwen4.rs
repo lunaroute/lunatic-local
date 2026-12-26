@@ -17,8 +17,8 @@ use crate::qsc_cuda::{qsc_pdl_enabled, stream_bytes_per_block, QscLinear, QscMoe
 use crate::qwen35::{read_nvfp4_expert_scales, read_nvfp4_scalar_scale, scales_match};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, copy_uva_async, Context, Device, DeviceBuffer, Event, GraphExec, HostMappedBuffer, Kernels,
-    LaunchConfig, MemBuffer, Sm, Stream,
+    copy_dtod_async, copy_uva_async, host_kv_budget_bytes_net, Context, Device, DeviceBuffer, Event,
+    GraphExec, HostKvMode, HostMappedBuffer, Kernels, KvBuf, LaunchConfig, MemBuffer, Sm, Stream,
 };
 use crate::tp::{PpLink, PpLinkEnd, PpPleComm, PpPleEndpoint, Tp2Comm, Tp4Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::upload_f32s;
@@ -562,6 +562,55 @@ pub struct Qwen4PpBundle {
 /// Dynamic QSA decode Split-K factor (`32` on 128+ SM GPUs like 170-SM RTX 5090 for 4x KV MLP, `8` on 36–84 SM GPUs).
 pub fn default_qsa_split_k(sm_count: u32) -> usize {
     if sm_count >= 128 { 32 } else { QSA_SPLIT_K }
+}
+
+pub(crate) fn plan_gguf_kv_tier(
+    mode: HostKvMode,
+    is_integrated: bool,
+    kv_bytes_needed: usize,
+    avail_vram_for_kv: usize,
+    per_rank_host_kv_budget: usize,
+) -> Result<bool> {
+    const GIB: f64 = (1u64 << 30) as f64;
+    match mode {
+        HostKvMode::ForceOff => Ok(false),
+        HostKvMode::ForceOn => {
+            ensure!(
+                kv_bytes_needed <= per_rank_host_kv_budget,
+                "Qwen4 host KV cache needs {:.2} GiB/rank, exceeding host KV budget {:.2} GiB/rank; lower --ctx or raise LUNATIC_HOST_KV_MB",
+                kv_bytes_needed as f64 / GIB,
+                per_rank_host_kv_budget as f64 / GIB,
+            );
+            Ok(true)
+        }
+        HostKvMode::Auto => {
+            if is_integrated || kv_bytes_needed <= avail_vram_for_kv {
+                Ok(false)
+            } else if kv_bytes_needed <= per_rank_host_kv_budget {
+                Ok(true)
+            } else {
+                bail!(
+                    "Qwen4 KV cache needs {:.2} GiB/rank (avail VRAM {:.2} GiB, host KV budget {:.2} GiB); lower --ctx or raise LUNATIC_HOST_KV_MB",
+                    kv_bytes_needed as f64 / GIB,
+                    avail_vram_for_kv as f64 / GIB,
+                    per_rank_host_kv_budget as f64 / GIB,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn effective_prefix_host_budget_after_host_kv(
+    per_rank_prefix_budget: usize,
+    per_rank_host_kv_budget: usize,
+    use_host_kv: bool,
+    geom_host_kv_bytes: usize,
+) -> usize {
+    if use_host_kv {
+        per_rank_prefix_budget.min(per_rank_host_kv_budget.saturating_sub(geom_host_kv_bytes))
+    } else {
+        per_rank_prefix_budget
+    }
 }
 
 /// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB),
@@ -3126,8 +3175,10 @@ pub struct Qwen4Cuda {
     gdn_conv_bytes: usize,
     d_ple_conv: DeviceBuffer,
     ple_conv_bytes: usize,
-    d_kv_cache: DeviceBuffer,
-    d_mtp_kv_cache: Option<DeviceBuffer>,
+    d_kv_cache: KvBuf,
+    d_mtp_kv_cache: Option<KvBuf>,
+    host_kv_enabled: bool,
+    host_kv_bytes: usize,
     d_idx_raw: DeviceBuffer,
     d_idx_pool: DeviceBuffer,
     n_gdn_local: usize,
@@ -3406,6 +3457,7 @@ impl Qwen4Cuda {
         let unique_pinned_embed_bytes = sum_unique_host_mapped_bytes([&weights.embed_w]);
         let per_rank_host_budget =
             crate::runtime::host_prefix_cache_budget_bytes_net(1, unique_pinned_embed_bytes);
+        let per_rank_host_kv_budget = host_kv_budget_bytes_net(1, unique_pinned_embed_bytes);
         let pp = PpStageSpec::single(full_cfg.n_layer() as usize);
         Self::finish_open(
             dev,
@@ -3425,6 +3477,9 @@ impl Qwen4Cuda {
             free_before,
             total_vram,
             per_rank_host_budget,
+            None,
+            per_rank_host_kv_budget,
+            HostKvMode::from_env(),
         )
     }
 
@@ -3574,6 +3629,13 @@ impl Qwen4Cuda {
         let unique_pinned_embed_bytes = sum_unique_host_mapped_bytes([&w0.embed_w, &w1.embed_w]);
         let per_rank_host_budget =
             crate::runtime::host_prefix_cache_budget_bytes_net(2, unique_pinned_embed_bytes);
+        let per_rank_host_kv_budget = host_kv_budget_bytes_net(2, unique_pinned_embed_bytes);
+        let cluster_free_after_w = ctx0
+            .mem_info()
+            .unwrap_or((0, 0))
+            .0
+            .min(ctx1.mem_info().unwrap_or((0, 0)).0);
+        let host_kv_mode = HostKvMode::from_env();
         let pp = PpStageSpec::single(full_cfg.n_layer() as usize);
         let r0 = Self::finish_open(
             devices[0],
@@ -3593,6 +3655,9 @@ impl Qwen4Cuda {
             free0_before,
             cluster_total_vram,
             per_rank_host_budget,
+            Some(cluster_free_after_w),
+            per_rank_host_kv_budget,
+            host_kv_mode,
         )?;
         let r1 = Self::finish_open(
             devices[1],
@@ -3612,6 +3677,9 @@ impl Qwen4Cuda {
             free1_before,
             cluster_total_vram,
             per_rank_host_budget,
+            Some(cluster_free_after_w),
+            per_rank_host_kv_budget,
+            host_kv_mode,
         )?;
         Ok((r0, r1, comm))
     }
@@ -3777,6 +3845,13 @@ impl Qwen4Cuda {
             sum_unique_host_mapped_bytes(loaded.iter().map(|(w, _)| &w.embed_w));
         let per_rank_host_budget =
             crate::runtime::host_prefix_cache_budget_bytes_net(4, unique_pinned_embed_bytes);
+        let per_rank_host_kv_budget = host_kv_budget_bytes_net(4, unique_pinned_embed_bytes);
+        let cluster_free_after_w = ctxs
+            .iter()
+            .map(|c| c.mem_info().unwrap_or((0, 0)).0)
+            .min()
+            .unwrap_or(0);
+        let host_kv_mode = HostKvMode::from_env();
         let cluster_total_vram = min_total;
         let pp = PpStageSpec::single(full_cfg.n_layer() as usize);
         let mut runners = Vec::with_capacity(4);
@@ -3802,6 +3877,9 @@ impl Qwen4Cuda {
                 frees[r],
                 cluster_total_vram,
                 per_rank_host_budget,
+                Some(cluster_free_after_w),
+                per_rank_host_kv_budget,
+                host_kv_mode,
             )?);
         }
         let [r0, r1, r2, r3]: [Self; 4] = runners.try_into().map_err(|_| anyhow!("TP=4 runner count mismatch"))?;
@@ -4216,6 +4294,13 @@ impl Qwen4Cuda {
             sum_unique_host_mapped_bytes(flat_loaded.iter().map(|r| &r.w.embed_w));
         let per_rank_host_budget =
             crate::runtime::host_prefix_cache_budget_bytes_net(world_size, unique_pinned_embed_bytes);
+        let per_rank_host_kv_budget = host_kv_budget_bytes_net(world_size, unique_pinned_embed_bytes);
+        let cluster_free_after_w = flat_loaded
+            .iter()
+            .map(|r| r.ctx.mem_info().unwrap_or((0, 0)).0)
+            .min()
+            .unwrap_or(0);
+        let host_kv_mode = HostKvMode::from_env();
         let mut stages_out: Vec<Vec<Qwen4Cuda>> = Vec::with_capacity(pp_stages);
         let mut it = flat_loaded.into_iter();
         for _ in 0..pp_stages {
@@ -4241,6 +4326,9 @@ impl Qwen4Cuda {
                     item.free_b,
                     min_total_vram,
                     per_rank_host_budget,
+                    Some(cluster_free_after_w),
+                    per_rank_host_kv_budget,
+                    host_kv_mode,
                 )?;
                 stage_ranks.push(eng);
             }
@@ -4302,6 +4390,9 @@ impl Qwen4Cuda {
         free_before: usize,
         cluster_total_vram: usize,
         per_rank_host_budget: usize,
+        cluster_free_after_w: Option<usize>,
+        per_rank_host_kv_budget: usize,
+        host_kv_mode: HostKvMode,
     ) -> Result<Self> {
         if let Some(ref mut head) = weights.head {
             if !head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)? {
@@ -4398,22 +4489,46 @@ impl Qwen4Cuda {
 
         let kv_head_u32 = if kv_q8 { 68usize } else { hd / 2 };
         let kv_tok_bytes = 2 * nkv_local * kv_head_u32 * 4;
-        let d_kv_cache = DeviceBuffer::alloc(&ctx, (n_qsa_trunk.max(1) * ctx_aligned * kv_tok_bytes).max(16))?;
         let mtp_nkv = if weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) {
             nkv_local
         } else {
             nkv_full
         };
         let mtp_kv_tok_bytes = if has_mtp { 2 * mtp_nkv * kv_head_u32 * 4 } else { 0 };
-        let d_mtp_kv_cache = if has_mtp {
-            Some(DeviceBuffer::alloc(&ctx, (ctx_aligned * mtp_kv_tok_bytes).max(16))?)
-        } else {
-            None
-        };
         let d_idx_raw = DeviceBuffer::alloc(&ctx, (n_qsa_total.max(1) * IDX_RAW_RING * (idx_hd / 2) * 4).max(16))?;
         let d_idx_pool = DeviceBuffer::alloc(&ctx, (n_qsa_total.max(1) * (ctx_aligned / 4) * (idx_hd / 2) * 4).max(16))?;
         d_idx_raw.zero()?;
         d_idx_pool.zero()?;
+
+        let idx_fp16_tc = full_cfg.idx_n_head == 4
+            && full_cfg.idx_head_dim == 128
+            && kernels.sm.has_imma_s8()
+            && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0");
+        let need_xn_bf16 = weights
+            .blocks
+            .iter()
+            .any(|b| b.w_hc_attn_down.canonical != Canonical::Q8 || b.w_hc_ffn_down.canonical != Canonical::Q8)
+            || weights.head.as_ref().is_some_and(|h| h.w_out_hc_down.canonical != Canonical::Q8)
+            || weights.mtp.as_ref().is_some_and(|m| {
+                m.block.w_hc_attn_down.canonical != Canonical::Q8
+                    || m.block.w_hc_ffn_down.canonical != Canonical::Q8
+                    || m.w_hc_head_down.canonical != Canonical::Q8
+            });
+        let scratch = Q4Scratch::allocate(
+            &ctx,
+            &full_cfg,
+            &local_cfg,
+            ctx_aligned,
+            max_rows,
+            m_cap.max(8),
+            qsa_split_k,
+            weights.local_vocab,
+            mtp_vocab,
+            has_ple_block,
+            weights.head.is_some() || has_mtp,
+            idx_fp16_tc,
+            need_xn_bf16,
+        )?;
 
         let idx_tail_bytes = (n_qsa_total.max(1) * 4 * idx_hd * 2).max(16);
         let hc_bytes = hc_dim * 4;
@@ -4449,11 +4564,87 @@ impl Qwen4Cuda {
             (trunk_b + mtp_b + pool_b).max(256)
         };
         let n_vram_slots = crate::runtime::default_prefix_slots(cluster_total_vram, ctx_aligned);
+
+        // Decide VRAM vs UVA pinned host-RAM KV using cluster-uniform geometry so all TP/PP ranks agree.
+        let is_integrated = dev.is_integrated().unwrap_or(false) || matches!(sm, Sm::Sm121a);
+        let stage_qsa_trunk_max = geom_n_qsa_trunk.div_ceil(pp.pp_stages.max(1)).max(1);
+        let stage_qsa_total_max = stage_qsa_trunk_max + usize::from(geom_has_mtp);
+        let stage_gdn_max = geom_n_gdn.div_ceil(pp.pp_stages.max(1));
+        let geom_kv_bytes_needed = (stage_qsa_trunk_max * ctx_aligned * kv_tok_bytes).max(16)
+            + if geom_has_mtp { (ctx_aligned * geom_mtp_kv_tok_bytes).max(16) } else { 0 };
+        let vram_anchor_est = n_vram_slots
+            * (gdn_state_bytes + gdn_conv_bytes + ple_conv_bytes + hc_bytes + idx_tail_bytes);
+        let vram_headroom = if cluster_total_vram > 0 && cluster_total_vram <= 18 * (1usize << 30) {
+            512usize << 20
+        } else {
+            1024usize << 20
+        };
+        let avail_vram_for_kv = match cluster_free_after_w {
+            None => {
+                let (raw_free_post_non_kv, _) = ctx.mem_info().unwrap_or((0, 0));
+                let free_post_non_kv = effective_auto_ple_free_bytes(
+                    is_integrated,
+                    raw_free_post_non_kv,
+                    ctx.memory_for_slots().ok(),
+                );
+                free_post_non_kv.saturating_sub(vram_anchor_est + vram_headroom)
+            }
+            Some(min_free_after_w) => {
+                // Cluster-uniform non-KV reserve (identical across TP ranks and PP stages).
+                let stage_gdn_s = (stage_gdn_max * nv * ds * ds * if gdn_fp16 { 2 } else { 4 }).max(16);
+                let stage_gdn_c = (stage_gdn_max * conv_dim * (full_cfg.conv_kernel as usize - 1) * 4).max(16);
+                let stage_idx_raw = (stage_qsa_total_max * IDX_RAW_RING * (idx_hd / 2) * 4).max(16);
+                let stage_idx_pool = (stage_qsa_total_max * (ctx_aligned / 4) * (idx_hd / 2) * 4).max(16);
+                let stage_anchors = n_vram_slots
+                    * (stage_gdn_s + stage_gdn_c + geom_ple_conv_bytes + hc_bytes + (stage_qsa_total_max * 4 * idx_hd * 2).max(16));
+                let scratch_and_screen_est = 768usize << 20;
+                let cluster_non_kv = n_state_slots * (stage_gdn_s + stage_gdn_c + geom_ple_conv_bytes)
+                    + stage_idx_raw
+                    + stage_idx_pool
+                    + stage_anchors
+                    + scratch_and_screen_est;
+                min_free_after_w.saturating_sub(cluster_non_kv + vram_headroom)
+            }
+        };
+        let use_host_kv = plan_gguf_kv_tier(
+            host_kv_mode,
+            is_integrated,
+            geom_kv_bytes_needed,
+            avail_vram_for_kv,
+            per_rank_host_kv_budget,
+        )?;
+        let trunk_kv_len = (n_qsa_trunk.max(1) * ctx_aligned * kv_tok_bytes).max(16);
+        let d_kv_cache = KvBuf::alloc(&ctx, trunk_kv_len, use_host_kv)?;
+        let d_mtp_kv_cache = if has_mtp {
+            Some(KvBuf::alloc(&ctx, (ctx_aligned * mtp_kv_tok_bytes).max(16), use_host_kv)?)
+        } else {
+            None
+        };
+        let host_kv_bytes = if use_host_kv {
+            d_kv_cache.len() + d_mtp_kv_cache.as_ref().map_or(0, |b| b.len())
+        } else {
+            0
+        };
+        if use_host_kv && tp_ep.as_ref().map_or(true, |e| e.rank == 0) && pp.is_first() {
+            eprintln!(
+                "Qwen4Cuda(GGUF): host_kv=true ({:.2} GiB/rank pinned UVA, ctx={}, kv_q8={})",
+                host_kv_bytes as f64 / (1u64 << 30) as f64,
+                ctx_aligned,
+                kv_q8,
+            );
+        }
+
+        let effective_prefix_host_budget = effective_prefix_host_budget_after_host_kv(
+            per_rank_host_budget,
+            per_rank_host_kv_budget,
+            use_host_kv,
+            geom_kv_bytes_needed,
+        );
         let host_slots_override = std::env::var("LUNATIC_HOST_PREFIX_SLOTS")
             .ok()
             .map(|v| v.trim().parse::<usize>().unwrap_or(0).min(32));
         let (n_host_slots, n_conv_banks, has_base_bank, host_bank_max_tokens) = plan_q4_host_prefix_tier(
-            per_rank_host_budget,
+            effective_prefix_host_budget,
             anchor_host_bytes,
             page_bytes,
             ctx_aligned,
@@ -4503,35 +4694,6 @@ impl Qwen4Cuda {
             );
         }
 
-        let idx_fp16_tc = full_cfg.idx_n_head == 4
-            && full_cfg.idx_head_dim == 128
-            && kernels.sm.has_imma_s8()
-            && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0");
-        let need_xn_bf16 = weights
-            .blocks
-            .iter()
-            .any(|b| b.w_hc_attn_down.canonical != Canonical::Q8 || b.w_hc_ffn_down.canonical != Canonical::Q8)
-            || weights.head.as_ref().is_some_and(|h| h.w_out_hc_down.canonical != Canonical::Q8)
-            || weights.mtp.as_ref().is_some_and(|m| {
-                m.block.w_hc_attn_down.canonical != Canonical::Q8
-                    || m.block.w_hc_ffn_down.canonical != Canonical::Q8
-                    || m.w_hc_head_down.canonical != Canonical::Q8
-            });
-        let scratch = Q4Scratch::allocate(
-            &ctx,
-            &full_cfg,
-            &local_cfg,
-            ctx_aligned,
-            max_rows,
-            m_cap.max(8),
-            qsa_split_k,
-            weights.local_vocab,
-            mtp_vocab,
-            has_ple_block,
-            weights.head.is_some() || has_mtp,
-            idx_fp16_tc,
-            need_xn_bf16,
-        )?;
         let stream_aux = Stream::new(&ctx, 0)?;
         let ple_stream = Stream::new(&ctx, 0)?;
         let ev_fork = Event::new_disable_timing(&ctx)?;
@@ -4581,6 +4743,8 @@ impl Qwen4Cuda {
             ple_conv_bytes,
             d_kv_cache,
             d_mtp_kv_cache,
+            host_kv_enabled: use_host_kv,
+            host_kv_bytes,
             d_idx_raw,
             d_idx_pool,
             n_gdn_local: n_gdn,
@@ -4678,6 +4842,14 @@ impl Qwen4Cuda {
         } else {
             total.saturating_sub(free_now)
         }
+    }
+
+    pub fn host_kv_enabled(&self) -> bool {
+        self.host_kv_enabled
+    }
+
+    pub fn host_kv_bytes(&self) -> usize {
+        self.host_kv_bytes
     }
 
     pub fn pos(&self) -> usize {
@@ -11351,5 +11523,61 @@ mod tests {
         st.push_tokens(&[1, 2, 3, 10, 20, 30, 40, 50]);
         let (mlen2, nd2) = st.try_draft_upto(60, 6, &mut drafts);
         assert_eq!((mlen2, nd2), (0, 0));
+    }
+
+    #[test]
+    fn gguf_kv_plan_stays_in_vram_when_kv_fits() {
+        const GIB: usize = 1usize << 30;
+        let use_host = plan_gguf_kv_tier(HostKvMode::Auto, false, 2 * GIB, 4 * GIB, 32 * GIB).unwrap();
+        assert!(!use_host);
+    }
+
+    #[test]
+    fn gguf_kv_plan_auto_spills_when_vram_tight_and_host_fits() {
+        const GIB: usize = 1usize << 30;
+        let use_host = plan_gguf_kv_tier(HostKvMode::Auto, false, 11 * GIB, 2 * GIB, 32 * GIB).unwrap();
+        assert!(use_host);
+    }
+
+    #[test]
+    fn gguf_kv_plan_never_auto_spills_on_integrated_uma() {
+        const GIB: usize = 1usize << 30;
+        let auto_use = plan_gguf_kv_tier(HostKvMode::Auto, true, 11 * GIB, 2 * GIB, 64 * GIB).unwrap();
+        assert!(!auto_use);
+        let forced_use = plan_gguf_kv_tier(HostKvMode::ForceOn, true, 11 * GIB, 2 * GIB, 64 * GIB).unwrap();
+        assert!(forced_use);
+    }
+
+    #[test]
+    fn gguf_kv_plan_errors_cleanly_when_exceeds_both_vram_and_host_budget() {
+        const GIB: usize = 1usize << 30;
+        let auto_err = plan_gguf_kv_tier(HostKvMode::Auto, false, 11 * GIB, 1 * GIB, 4 * GIB).unwrap_err();
+        let auto_msg = format!("{auto_err:#}");
+        assert!(auto_msg.contains("11.00") && auto_msg.contains("4.00"), "unexpected err: {auto_msg}");
+
+        let forced_err = plan_gguf_kv_tier(HostKvMode::ForceOn, false, 11 * GIB, 20 * GIB, 4 * GIB).unwrap_err();
+        assert!(format!("{forced_err:#}").to_ascii_lowercase().contains("host kv"));
+    }
+
+    #[test]
+    fn gguf_host_kv_reduces_prefix_cache_host_budget() {
+        const GIB: usize = 1usize << 30;
+        // 24 GiB host: prefix cache budget = 4 GiB, host KV budget = 12 GiB.
+        // With 11 GiB live host KV, remaining host headroom is 1 GiB -> prefix cache shrinks to 1 GiB
+        // so live host KV + prefix cache never exceeds 12 GiB.
+        assert_eq!(
+            effective_prefix_host_budget_after_host_kv(4 * GIB, 12 * GIB, true, 11 * GIB),
+            1 * GIB
+        );
+        // On a 128 GiB host (prefix=8 GiB, host_kv_budget=64 GiB), 11 GiB live KV leaves 53 GiB -> prefix keeps 8 GiB.
+        assert_eq!(
+            effective_prefix_host_budget_after_host_kv(8 * GIB, 64 * GIB, true, 11 * GIB),
+            8 * GIB
+        );
+        // When live KV stays in VRAM, prefix cache budget is untouched.
+        assert_eq!(
+            effective_prefix_host_budget_after_host_kv(4 * GIB, 12 * GIB, false, 11 * GIB),
+            4 * GIB
+        );
     }
 }
