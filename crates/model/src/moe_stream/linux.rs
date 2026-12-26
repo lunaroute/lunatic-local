@@ -24,10 +24,12 @@ struct LoadInputs {
     direct_device: bool,
 }
 
-/// Qualified Linux integrated-Vulkan UMA devices where imported `O_DIRECT` bundle streaming
-/// is validated (Intel Arc B390 `8086:b082` and AMD Strix Point Radeon 880M/890M `1002:150e`).
+/// Linux integrated-Vulkan UMA devices where automatic `O_DIRECT` bundle streaming is used:
+/// Intel Arc B390 (`8086:b082`) and AMD (`1002:*`; the TTM bounce path in
+/// `Gpu::alloc_expert_storage` and the four `O_DIRECT` readers are vendor-generic across
+/// Strix Point / Strix Halo / RDNA APUs). Callers additionally require `Gpu::is_integrated()`.
 pub fn supports_direct_bundle_io(vendor_id: u32, device_id: u32) -> bool {
-    matches!((vendor_id, device_id), (0x8086, 0xb082) | (0x1002, 0x150e))
+    matches!((vendor_id, device_id), (0x8086, 0xb082)) || vendor_id == 0x1002
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -269,7 +271,7 @@ pub struct LoadPlan {
     pub available: u64,
     pub non_pool: u64,
     pub start_allocated: u64,
-    // Only oversized bundled loads on the qualified PCI ID may attempt direct I/O.
+    // Only oversized bundled loads on a supported direct-IO device may attempt direct I/O.
     pub(super) direct_candidate: bool,
     pub draft_path: Option<std::path::PathBuf>,
     pub projector: Option<std::path::PathBuf>,
@@ -782,7 +784,8 @@ mod tests {
     fn moe_linux_selection() -> Result<()> {
         assert!(supports_direct_bundle_io(0x8086, 0xb082));
         assert!(supports_direct_bundle_io(0x1002, 0x150e));
-        assert!(!supports_direct_bundle_io(0x1002, 0x744c));
+        assert!(supports_direct_bundle_io(0x1002, 0x1586));
+        assert!(!supports_direct_bundle_io(0x10de, 0x2684));
         assert!(!supports_direct_bundle_io(0x8086, 0x56a0));
         let mut i = oversized();
         let c = select_load(i)?;

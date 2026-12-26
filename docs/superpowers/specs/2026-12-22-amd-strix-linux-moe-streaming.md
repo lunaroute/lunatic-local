@@ -80,3 +80,9 @@ During `cold_bundle_import` verification on Btrfs (`FS_NOCOMP_FL`), reading `O_D
 ### First-Boot Sidecar Construction (`MemoryMax=10G`, `MemorySwapMax=0`)
 - `Qwen3.6-35B-A3B-UD-IQ4_XS`: **`3.82 s`** (`1.88 GiB` compact `.moe.qsc`) vs **`70.37 s`** (`16.01 GiB` bundled `.moe.qsc`).
 - `Qwen4-35B-A3B-UD-IQ4_XS`: **`7.22 s`** (`2.01 GiB` compact `.moe.qsc`) vs **`88.22 s`** (`18.78 GiB` bundled `.moe.qsc`).
+
+---
+
+## Addendum: direct-IO gate widened to all AMD integrated Vulkan
+
+The TTM expert storage (`Gpu::alloc_expert_storage`, `vendor_id == 0x1002`) and the four `O_DIRECT` bounce readers are vendor-generic, not specific to Strix Point. `supports_direct_bundle_io` now accepts any AMD device (`vendor_id == 0x1002`) alongside Intel Arc B390 (`8086:b082`), with callers still requiring `Gpu::is_integrated()`. This enables automatic `O_DIRECT` bundle streaming on Strix Halo (`1002:1586`) and other integrated AMD RDNA APUs; only Strix Point (Radeon 890M) is benchmarked above, and any `O_DIRECT` open failure still falls back to async buffered reads.
