@@ -1653,12 +1653,13 @@ pub fn estimate_mem_gib(
     }
     if matches!(model.arch, "qwen35" | "qwen35moe") && cuda && tp <= 1.0 {
         // Two-arena CUDA `TP = 1` accounting (`serve --slots 2..64`): the c=1 arena always holds 1 KV
-        // slot and the 5-bank FP32 GDN ring, and each batched slot adds 1 KV slot and an FP16 bank.
-        // Metal/Vulkan keep the generic `slots` accounting (mirrors `budget.rs`).
+        // slot and the 5-bank FP32 GDN ring, and each batched slot adds 1 KV slot, an FP16 bank and an
+        // equal-sized prefix snapshot copy. Metal/Vulkan keep the generic `slots` accounting (mirrors
+        // `budget.rs`).
         let arena = if slots > 1 { slots.min(QWEN35_MAX_SLOTS as u32) } else { 0 };
         let arena = f64::from(arena);
         let kv_gib = model.kv_bytes_per_tok * ctx as f64 * (1.0 + arena) / GIB;
-        let state_gib = (5.0 * model.state_bytes_per_slot + arena * model.state_bytes_per_slot / 2.0) / GIB;
+        let state_gib = (5.0 * model.state_bytes_per_slot + arena * model.state_bytes_per_slot / 2.0 * 2.0) / GIB;
         return weights_per_gpu + kv_gib + state_gib + model.fixed_gib;
     }
     let kv_gib = (model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB) / tp.min(2.0);
@@ -2120,16 +2121,17 @@ mod tests {
             let one = estimate_mem_gib(m, q, ctx, 1, 1, true);
             let want1 = q.weights_gib + kv_slot + 5.0 * state + m.fixed_gib;
             assert!((one - want1).abs() < 1e-9, "{}: {one} vs {want1}", m.id);
-            // `--slots 8`: c=1 arena + 8 batched slots — 9 KV slots, 5 FP32 c=1 banks + 8 FP16 banks.
+            // `--slots 8`: c=1 arena + 8 batched slots — 9 KV slots, 5 FP32 c=1 banks + 8 batched
+            // (FP16 bank + prefix snapshot).
             let eight = estimate_mem_gib(m, q, ctx, 8, 1, true);
-            let want8 = q.weights_gib + 9.0 * kv_slot + (5.0 * state + 8.0 * state / 2.0) + m.fixed_gib;
+            let want8 = q.weights_gib + 9.0 * kv_slot + (5.0 * state + 8.0 * state) + m.fixed_gib;
             assert!((eight - want8).abs() < 1e-9, "{}: {eight} vs {want8}", m.id);
             assert!(
-                (eight - one - (8.0 * kv_slot + 8.0 * state / 2.0)).abs() < 1e-9,
+                (eight - one - (8.0 * kv_slot + 8.0 * state)).abs() < 1e-9,
                 "{}: delta {} vs {}",
                 m.id,
                 eight - one,
-                8.0 * kv_slot + 4.0 * state
+                8.0 * kv_slot + 8.0 * state
             );
             // Clamped at the engine cap (`MAX_BATCH_ROWS = 64`).
             let sixtyfour = estimate_mem_gib(m, q, ctx, 64, 1, true);

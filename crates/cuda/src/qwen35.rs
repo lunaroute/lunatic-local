@@ -35,6 +35,9 @@ pub const MAX_BATCH_ROWS: usize = 64;
 /// Batched decode wave sizes that get a captured CUDA graph (per `(B, greedy)` bucket); any other `B`
 /// runs the trunk body directly on every step.
 const BATCH_GRAPH_BUCKETS: [usize; 6] = [2, 4, 8, 16, 32, 64];
+/// Shortest cached batched-slot prompt that is worth a prefix restore (a snapshot copy of the GDN state
+/// costs more than prefilling a handful of tokens).
+const Q35_BATCH_PREFIX_MIN: usize = 16;
 
 /// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB),
 /// keep FP16 KV up to `128K` on `>= 80 GiB` cards (e.g. 96 GiB RTX PRO 6000),
@@ -1178,6 +1181,15 @@ struct Q35PrefixSlot {
     df_kv_copy: Option<crate::dflash::DFlashKvSnapshot>,
 }
 
+/// Per batched-slot snapshot of the arena GDN conv + recurrent state taken after that slot's last
+/// prefill, so a follow-up turn whose prompt extends `tokens` restores it and prefills only the suffix.
+/// The slot's KV `[0..tokens.len())` stays in the batched arena KV and is reused without a copy.
+struct Q35BatchSlotCache {
+    tokens: Vec<u32>,
+    conv_copy: DeviceBuffer,
+    gdn_copy: DeviceBuffer,
+}
+
 struct Q35DFlashState {
     dflash: crate::dflash::DFlashCuda,
     dflash_w_out: Option<QscLinear>,
@@ -1245,6 +1257,9 @@ pub struct Qwen35Cuda {
     d_conv_batch: Option<DeviceBuffer>,
     d_gdn_batch: Option<DeviceBuffer>,
     d_kv_batch: Option<DeviceBuffer>,
+    // One prefix snapshot per batched slot (empty when `LUNATIC_NO_BATCH_PREFIX=1` or `--slots 1`).
+    batch_cache: Vec<Q35BatchSlotCache>,
+    last_batch_prefix_hit: usize,
     // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
     dflash: Option<Q35DFlashState>,
     // Captured CUDA Graphs
@@ -1579,9 +1594,15 @@ impl Qwen35Cuda {
         let d_kv_cache = DeviceBuffer::alloc(&ctx, kv_bytes)?;
         d_kv_cache.zero()?;
 
-        // Multi-slot batched arena: its own KV, conv and GDN state, sized `n_batch_slots` slots.
+        // Multi-slot batched arena: its own KV, conv and GDN state, sized `n_batch_slots` slots, plus one
+        // per-slot prefix snapshot (a second copy of that slot's conv + GDN state).
+        let batch_prefix_cache = n_batch_slots > 0 && !env_flag("LUNATIC_NO_BATCH_PREFIX");
         let (d_conv_batch, d_gdn_batch, d_kv_batch, kv_slot_stride_batch) = if n_batch_slots > 0 {
-            let need = n_batch_slots * (kv_bytes + conv_slot_bytes + gdn_slot_bytes_batch);
+            let per_slot = kv_bytes
+                + conv_slot_bytes
+                + gdn_slot_bytes_batch
+                + if batch_prefix_cache { conv_slot_bytes + gdn_slot_bytes_batch } else { 0 };
+            let need = n_batch_slots * per_slot;
             let avail = q35_effective_free(&ctx, sm, dev);
             if avail == 0 {
                 eprintln!("Qwen35 CUDA: free memory unknown; skipping LUNATIC_SLOTS={n_batch_slots} fit check");
@@ -1598,11 +1619,25 @@ impl Qwen35Cuda {
             gdn.zero()?;
             kv.zero()?;
             let stride = (kv_bytes / 4) as i64;
-            eprintln!("Qwen35 CUDA: multi-slot arena {n_batch_slots} slot(s), KV stride {stride} u32");
+            eprintln!(
+                "Qwen35 CUDA: multi-slot arena {n_batch_slots} slot(s), KV stride {stride} u32, prefix cache {}",
+                if batch_prefix_cache { "on" } else { "off" }
+            );
             (Some(conv), Some(gdn), Some(kv), stride)
         } else {
             (None, None, None, 0)
         };
+        let n_cache_slots = if batch_prefix_cache { n_batch_slots } else { 0 };
+        let mut batch_cache = Vec::with_capacity(n_cache_slots);
+        for _ in 0..n_cache_slots {
+            batch_cache.push(Q35BatchSlotCache {
+                tokens: Vec::new(),
+                conv_copy: DeviceBuffer::alloc(&ctx, conv_slot_bytes)
+                    .context("multi-slot prefix cache conv snapshot")?,
+                gdn_copy: DeviceBuffer::alloc(&ctx, gdn_slot_bytes_batch)
+                    .context("multi-slot prefix cache GDN snapshot")?,
+            });
+        }
 
         let d_mtp_kv_cache = if has_mtp {
             let b = (ctx_aligned * 2 * nkv * kv_head_u32 * 4).max(16);
@@ -1711,6 +1746,8 @@ impl Qwen35Cuda {
             d_conv_batch,
             d_gdn_batch,
             d_kv_batch,
+            batch_cache,
+            last_batch_prefix_hit: 0,
             dflash: None,
             graph_m1: [None, None],
             graph_verify: [None, None, None],
@@ -1894,6 +1931,27 @@ impl Qwen35Cuda {
     /// arena never uses the draft; the draft stays on the c=1 path).
     pub fn batched_sampling_with_draft(&self) -> bool {
         self.n_batch_slots > 0
+    }
+
+    /// Length of the longest prefix of the most recent batched prefill that was restored from
+    /// `batch_cache` (`0` = the prompt was prefilled in full).
+    pub fn last_batch_prefix_hit(&self) -> usize {
+        self.last_batch_prefix_hit
+    }
+
+    /// The free slot in `candidates` whose cached prompt is the longest non-empty proper prefix of `ids`
+    /// (`>= Q35_BATCH_PREFIX_MIN` tokens), so its batched prefill can restore the snapshot and process
+    /// only the suffix. `None` when no candidate has a usable prefix.
+    pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
+        candidates
+            .iter()
+            .filter_map(|&slot| {
+                let cached = &self.batch_cache.get(slot)?.tokens;
+                (cached.len() >= Q35_BATCH_PREFIX_MIN && ids.len() > cached.len() && ids.starts_with(cached))
+                    .then_some((slot, cached.len()))
+            })
+            .max_by_key(|&(_, len)| len)
+            .map(|(slot, _)| slot)
     }
 
     pub fn slot_ctx_cap(&self) -> usize {
@@ -3647,7 +3705,33 @@ impl Qwen35Cuda {
         ensure!(!ids.is_empty(), "empty prefill prompt");
         ensure!(ids.len() <= self.ctx_cap, "prompt {} exceeds slot ctx_cap {}", ids.len(), self.ctx_cap);
         self.ctx.bind()?;
-        let mut off = 0usize;
+        let conv_base = self.d_conv_batch.as_ref().expect("batched arena conv").ptr();
+        let gdn_base = self.d_gdn_batch.as_ref().expect("batched arena GDN").ptr();
+        let conv_off = (slot * self.conv_slot_bytes) as u64;
+        let gdn_off = (slot * self.gdn_slot_bytes_batch) as u64;
+        // The snapshot is the slot's arena state after its last prefill, so it is only valid when the
+        // cached tokens are a proper prefix of `ids`; otherwise the slot's stale state is zeroed first.
+        let reuse = self
+            .batch_cache
+            .get(slot)
+            .filter(|c| {
+                c.tokens.len() >= Q35_BATCH_PREFIX_MIN && ids.len() > c.tokens.len() && ids.starts_with(&c.tokens)
+            })
+            .map(|c| c.tokens.len());
+        let mut off = match reuse {
+            Some(pos0) => {
+                let c = &self.batch_cache[slot];
+                copy_dtod_async(conv_base + conv_off, c.conv_copy.ptr(), self.conv_slot_bytes, &self.stream)?;
+                copy_dtod_async(gdn_base + gdn_off, c.gdn_copy.ptr(), self.gdn_slot_bytes_batch, &self.stream)?;
+                pos0
+            }
+            None => {
+                memset_zero_async(conv_base + conv_off, self.conv_slot_bytes, &self.stream)?;
+                memset_zero_async(gdn_base + gdn_off, self.gdn_slot_bytes_batch, &self.stream)?;
+                0
+            }
+        };
+        self.last_batch_prefix_hit = off;
         while off < ids.len() {
             cancel::check_single_rank(false)?;
             let m = (ids.len() - off).min(self.chunk);
@@ -3661,6 +3745,13 @@ impl Qwen35Cuda {
             self.launch_trunk_body_ex(m, head, false, false, false, false, Q35Arena::Batch)?;
             self.stream.synchronize()?;
             off += m;
+        }
+        if let Some(c) = self.batch_cache.get_mut(slot) {
+            // Save the post-prefill state so a later turn whose prompt extends `ids` reuses it.
+            copy_dtod_async(c.conv_copy.ptr(), conv_base + conv_off, self.conv_slot_bytes, &self.stream)?;
+            copy_dtod_async(c.gdn_copy.ptr(), gdn_base + gdn_off, self.gdn_slot_bytes_batch, &self.stream)?;
+            self.stream.synchronize()?;
+            c.tokens = ids.to_vec();
         }
         let mut next_tok = 0u32;
         if last_head != Head::LastLogits {

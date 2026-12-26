@@ -935,3 +935,147 @@ fn batched_fp16_state_default_runs() -> Result<()> {
     }
     Ok(())
 }
+
+/// Prompts for the batched per-slot prefix-reuse tests: `A` is `24 >= Q35_BATCH_PREFIX_MIN` tokens,
+/// `B = A ++ 8` tokens, and `C` differs from `A` at token 3.
+fn prefix_prompts() -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let a: Vec<u32> = (0..24).map(|i| ((5 + i * 11) % 512) as u32).collect();
+    let mut b = a.clone();
+    b.extend((0..8).map(|i| ((29 + i * 7) % 512) as u32));
+    let mut c = a.clone();
+    c[3] = (c[3] + 1) % 512;
+    (a, b, c)
+}
+
+/// A second turn on the same batched slot whose prompt extends the cached one must restore the
+/// per-slot GDN snapshot, prefill only the new suffix, and match a full c=1 prefill + decode of `B`.
+#[test]
+fn batch_prefix_reuse_matches_full_prefill() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
+    let _no_off = EnvGuard::unset("LUNATIC_NO_BATCH_PREFIX");
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let (a, b, _c) = prefix_prompts();
+
+    // c=1 reference: 5 tokens (prefill token + 4 decode steps) from the full prompt `B`.
+    let mut want = Vec::new();
+    {
+        let mut eng = open_c1(&path, false)?;
+        eng.reset()?;
+        eng.generate_stream(&b, 5, None, &mut |t| {
+            want.push(t);
+            true
+        })?;
+    }
+
+    let mut eng = open_batch(&path, "2")?;
+    // Turn 1 on slot 0: prefill `A`, decode 3 tokens, then release the slot the way `serve` does
+    // (`reset_seq_slot` before the next request is admitted).
+    let first_a = eng.prefill_ragged_slots(&[(0, a.as_slice(), None)])?;
+    let mut tok = first_a[0];
+    for i in 0..3 {
+        tok = eng.step_batched_slots(&[0], &[tok], &[a.len() + i], &[None])?[0];
+    }
+    eng.reset_seq_slot(0)?;
+    // Turn 2 on the same slot: `B` extends the cached prompt `A`, so prefill starts at `a.len()`.
+    let first_b = eng.prefill_ragged_slots(&[(0, b.as_slice(), None)])?;
+    assert_eq!(
+        eng.last_batch_prefix_hit(),
+        a.len(),
+        "B extends the cached prompt A, so the batched prefill must reuse all 24 tokens"
+    );
+    let mut got = vec![first_b[0]];
+    let mut t = first_b[0];
+    for i in 0..4 {
+        t = eng.step_batched_slots(&[0], &[t], &[b.len() + i], &[None])?[0];
+        got.push(t);
+    }
+    assert_eq!(got, want, "a prefix-reused batched prefill must match the full c=1 prefill of B");
+    Ok(())
+}
+
+/// A different prompt on a slot (differing at token 3) must miss the cache, zero the slot's arena
+/// state and match a fresh c=1 run.
+#[test]
+fn batch_prefix_miss_on_different_prompt() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
+    let _no_off = EnvGuard::unset("LUNATIC_NO_BATCH_PREFIX");
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let (a, _b, c) = prefix_prompts();
+
+    let mut want = Vec::new();
+    {
+        let mut eng = open_c1(&path, false)?;
+        eng.reset()?;
+        eng.generate_stream(&c, 1, None, &mut |t| {
+            want.push(t);
+            true
+        })?;
+    }
+
+    let mut eng = open_batch(&path, "2")?;
+    eng.prefill_ragged_slots(&[(0, a.as_slice(), None)])?;
+    eng.reset_seq_slot(0)?;
+    let first_c = eng.prefill_ragged_slots(&[(0, c.as_slice(), None)])?;
+    assert_eq!(eng.last_batch_prefix_hit(), 0, "C differs from A at token 3: no prefix reuse");
+    assert_eq!(first_c, want, "a cache-miss prefill on a reused slot must equal a fresh c=1 run");
+    Ok(())
+}
+
+/// `batched_slot_hint` offers only the free slots whose cached prompt is a proper, non-empty prefix of
+/// the incoming prompt (`>= Q35_BATCH_PREFIX_MIN` tokens), longest such.
+#[test]
+fn batched_slot_hint_picks_prefix_slot() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
+    let _no_off = EnvGuard::unset("LUNATIC_NO_BATCH_PREFIX");
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let (a, b, c) = prefix_prompts();
+    let d: Vec<u32> = (0..20).map(|i| ((41 + i * 5) % 512) as u32).collect();
+    let mut d_ext = d.clone();
+    d_ext.extend([7u32, 8, 9]);
+    let short: Vec<u32> = (0..8).map(|i| ((60 + i * 3) % 512) as u32).collect();
+    let mut short_ext = short.clone();
+    short_ext.extend([11u32, 12, 13]);
+
+    let mut eng = open_batch(&path, "2")?;
+    eng.prefill_ragged_slots(&[(0, a.as_slice(), None), (1, d.as_slice(), None)])?;
+    assert_eq!(eng.batched_slot_hint(&b, &[0, 1]), Some(0), "slot 0 holds A, a prefix of B");
+    assert_eq!(eng.batched_slot_hint(&d_ext, &[0, 1]), Some(1), "slot 1 holds D, a prefix of D++extra");
+    assert_eq!(eng.batched_slot_hint(&c, &[0, 1]), None, "C extends neither cached prompt");
+    assert_eq!(eng.batched_slot_hint(&b, &[1]), None, "only candidate slots are considered");
+    assert_eq!(eng.batched_slot_hint(&a, &[0, 1]), None, "an exact match is not a proper prefix");
+    // A cached prompt shorter than `Q35_BATCH_PREFIX_MIN` is never offered.
+    eng.reset_seq_slot(0)?;
+    eng.prefill_ragged_slots(&[(0, short.as_slice(), None)])?;
+    assert_eq!(
+        eng.batched_slot_hint(&short_ext, &[0, 1]),
+        None,
+        "an 8-token cached prompt is below the 16-token minimum"
+    );
+    Ok(())
+}

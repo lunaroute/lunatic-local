@@ -3078,3 +3078,15 @@ fn cuda_batched_sampling_with_draft_is_allowed_for_slots_gt_1() {
     assert!(serve::cuda_sampled_needs_batch(false, false, false));
     assert!(serve::cuda_sampled_needs_batch(false, true, false));
 }
+
+#[test]
+fn pick_batched_slot_honours_prefix_hint() {
+    // `free_slots` is `(0..max_slots).rev()`, so a hint-less admission pops the last (slot 0 first).
+    let mut free = vec![3, 2, 1, 0];
+    assert_eq!(serve::pick_batched_slot(&mut free, Some(2)), 2);
+    assert_eq!(free, vec![3, 1, 0]);
+    assert_eq!(serve::pick_batched_slot(&mut free, Some(3)), 3);
+    assert_eq!(free, vec![1, 0]);
+    assert_eq!(serve::pick_batched_slot(&mut free, None), 0);
+    assert_eq!(free, vec![1]);
+}

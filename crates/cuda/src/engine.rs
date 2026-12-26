@@ -2928,6 +2928,14 @@ impl CudaEngine {
         }
     }
 
+    /// Free batched slot whose cached prompt is the longest usable prefix of `ids` (`Qwen35Tp1` only).
+    pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
+        match self {
+            Self::Qwen35Tp1 { runner, .. } => runner.batched_slot_hint(ids, candidates),
+            _ => None,
+        }
+    }
+
     pub fn kv_fp8(&self) -> bool {
         match self {
             Self::InklingTp1(r) => r.kv_fp8(),

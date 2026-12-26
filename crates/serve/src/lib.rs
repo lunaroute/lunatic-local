@@ -117,6 +117,18 @@ pub fn cuda_sampled_needs_batch(has_draft: bool, batched_sampling_with_draft: bo
     !has_draft || (batched_sampling_with_draft && queued_more)
 }
 
+/// Take the admission slot for the next batched request from `free_slots`: the hinted slot when the
+/// engine has a per-slot prefix hit there, else the last free slot (the pre-existing order).
+pub fn pick_batched_slot(free_slots: &mut Vec<usize>, hint: Option<usize>) -> usize {
+    match hint {
+        Some(s) => {
+            let i = free_slots.iter().position(|&x| x == s).expect("batched slot hint must be free");
+            free_slots.remove(i)
+        }
+        None => free_slots.pop().expect("free batched slot"),
+    }
+}
+
 #[cfg(feature = "cuda")]
 pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
@@ -177,6 +189,12 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.batched_sampling_with_draft(),
             _ => false,
+        }
+    }
+    pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
+        match self {
+            Self::Engine(r) => r.batched_slot_hint(ids, candidates),
+            _ => None,
         }
     }
     pub fn kv_fp8(&self) -> bool {
@@ -5867,7 +5885,8 @@ pub fn drain_generation_queue(
                             continue;
                         }
                         publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
-                        let sl = free_slots.pop().unwrap();
+                        let hint = runner.batched_slot_hint(req.ids.as_slice(), &free_slots);
+                        let sl = pick_batched_slot(&mut free_slots, hint);
                         to_admit.push((sl, req));
                     }
                 }
