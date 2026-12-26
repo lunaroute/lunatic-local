@@ -43,6 +43,10 @@ pub fn score_components(c: &ScoreCandidate<'_>, ref_vec: &[f64], med_dur: f64, s
     let dur = c.wav.len() as f64 / sr;
     let win = (0.030 * sr) as usize;
     let hop = (0.010 * sr) as usize;
+    // As in the reference: takes shorter than four 30 ms frames cannot be scored.
+    if c.wav.len() < win * 4 {
+        return ScoreComponents { hnr: 0.0, fry_frac: 1.0, bleed_pen: 0.0, sim: 0.0, dur_dev: (dur - med_dur).abs() / med_dur.max(1.0), stop_pen: if c.stopped { 0.0 } else { 3.5 }, score: -100.0 };
+    }
     let (lag_lo, lag_hi, fry_lag) = ((sr / 400.0) as usize, (sr / 65.0) as usize, (sr / 79.0) as usize);
     let x: Vec<f64> = c.wav.iter().map(|&v| v as f64).collect();
     // 1. Harmonic clarity (HNR) and vocal fry.
@@ -81,7 +85,7 @@ pub fn score_components(c: &ScoreCandidate<'_>, ref_vec: &[f64], med_dur: f64, s
                 fry += 1;
             }
         }
-        peaks.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        peaks.sort_by(|a, b| a.total_cmp(b));
         let hnr = if peaks.len() % 2 == 1 { peaks[peaks.len() / 2] } else { (peaks[peaks.len() / 2 - 1] + peaks[peaks.len() / 2]) / 2.0 };
         (hnr, fry as f64 / voiced.len() as f64)
     } else {

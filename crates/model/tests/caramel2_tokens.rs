@@ -92,3 +92,18 @@ fn plan_rejects_text_beyond_max_length() {
     let err = caramel::config::plan(8130, 61, 0, 8192).unwrap_err().to_string();
     assert!(err.contains("max_length"), "{err}");
 }
+
+#[test]
+fn pause_tags_with_tone_are_rejected_as_empty() {
+    let tok = caramel::tokenize::CaramelTokenizer::empty_for_tests();
+    let err = encode_text(&tok, " <p:500> ", "happy").unwrap_err().to_string();
+    assert!(err.contains("text must not be empty"), "{err}");
+    assert!(encode_text(&tok, "hi <p:500> there", "happy").is_ok());
+}
+
+#[test]
+fn plan_clamps_requested_cap_and_reports_cpu_overflow() {
+    let p = caramel::config::plan(12, 61, 10_000, 8192).unwrap();
+    assert_eq!(p.cap, 4096);
+    assert_eq!(p.cache_len, 8192);
+}

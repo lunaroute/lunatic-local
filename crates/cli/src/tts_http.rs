@@ -123,12 +123,14 @@ pub struct JsonlDefaults<'a> {
 
 /// Wall-clock deadline for a Caramel-2 request: takes run one at a time on Metal (~0.3 s per patch at
 /// 16 steps), so budget from the automatic patch cap, `best_of` and `steps`, with a 120 s floor.
-fn caramel_deadline(req: &SpeechRequest) -> Duration {
+fn caramel_deadline(req: &SpeechRequest, is_cpu: bool) -> Duration {
     let steps = req.steps.unwrap_or(16).max(2) as u64;
     let best_of = req.best_of.unwrap_or(4).max(1) as u64;
     let cap = if req.max_tokens == DEFAULT_MAX_TOKENS { (6 * (req.input.len() as u64 / 4 + 1) + 10).min(4096) } else { req.max_tokens as u64 };
     let per_patch_ms = 20 * steps; // ~20 ms per flow step per patch, single take
-    Duration::from_millis((120_000 + cap * per_patch_ms * best_of).min(3_600_000))
+    // The CPU oracle is roughly 30x slower than the Metal engine per patch.
+    let cpu_factor: u64 = if is_cpu { 30 } else { 1 };
+    Duration::from_millis((120_000 + cap * per_patch_ms * best_of * cpu_factor).min(3_600_000 * cpu_factor))
 }
 
 /// Persistent warm-model JSON-lines worker on `stdin`/`stdout`.
@@ -263,8 +265,9 @@ fn handle_jsonl_line(
         }
         None => None,
     };
-    let deadline = if engine.info().family == lunatic_tts::ModelFamily::Caramel2 { Some(caramel_deadline(&req)) } else { wall_deadline(req.max_tokens, engine.is_cpu()) };
-    let opts = synth_options(&req, engine.info(), deadline, None);
+    let deadline = if engine.info().family == lunatic_tts::ModelFamily::Caramel2 { Some(caramel_deadline(&req, engine.is_cpu())) } else { wall_deadline(req.max_tokens, engine.is_cpu()) };
+    let mut opts = synth_options(&req, engine.info(), deadline, None);
+    opts.speaker = spk.as_ref();
     let (pcm, tm) = engine.synthesize(&req.input, &opts)?;
     ensure!(
         tm.stop_reason == StopReason::Eos && !pcm.is_empty() && rms_f32(&pcm) >= 1e-4,
@@ -618,7 +621,7 @@ fn handle_conn(
             return send_response(&mut stream, 500, "Internal Server Error", "application/json", msg.as_bytes());
         }
     };
-    let deadline = if info.family == lunatic_tts::ModelFamily::Caramel2 { Some(caramel_deadline(&req)) } else { wall_deadline(req.max_tokens, guard.is_cpu()) };
+    let deadline = if info.family == lunatic_tts::ModelFamily::Caramel2 { Some(caramel_deadline(&req, guard.is_cpu())) } else { wall_deadline(req.max_tokens, guard.is_cpu()) };
     let precheck_opts = synth_options(&req, info, deadline, None);
     if let Err(e) = guard.validate_request_budget(&req.input, &precheck_opts) {
         drop(guard);
@@ -1212,7 +1215,8 @@ mod tests {
         let mut explicit = buffered.clone();
         explicit.max_tokens = 40;
         assert_eq!(synth_options(&explicit, &info, None, None).max_tokens, 40);
-        assert!(caramel_deadline(&explicit) >= Duration::from_secs(120));
+        assert!(caramel_deadline(&explicit, false) >= Duration::from_secs(120));
+        assert!(caramel_deadline(&explicit, true) > caramel_deadline(&explicit, false));
     }
 
     #[test]

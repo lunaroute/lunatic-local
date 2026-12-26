@@ -330,7 +330,7 @@ impl CaramelBackend {
     pub fn is_cpu(&self) -> bool {
         matches!(self, Self::Cpu(_))
     }
-    pub fn encode(&mut self, text: &str, tone: &str) -> Result<Vec<u32>> {
+    pub fn encode(&self, text: &str, tone: &str) -> Result<Vec<u32>> {
         match self {
             Self::Cpu(e) => model::caramel::cpu::CaramelCpu::encode(e, text, tone),
             #[cfg(all(feature = "gpu", target_os = "macos"))]
@@ -469,6 +469,13 @@ impl TtsEngine {
         self.info.family == ModelFamily::Caramel2
     }
 
+    fn caramel_backend(&self) -> &CaramelBackend {
+        match &self.inner {
+            BackendEngine::Caramel(c) => c,
+            _ => unreachable!("caramel engine expected"),
+        }
+    }
+
     fn caramel_engine(&mut self) -> &mut CaramelBackend {
         match &mut self.inner {
             BackendEngine::Caramel(c) => c,
@@ -497,8 +504,7 @@ impl TtsEngine {
         opts: &SynthesizeOptions<'_>,
     ) -> Result<usize> {
         if self.is_caramel() {
-            // The budget check is the request validation itself (patch cap <= 4096, text fits max_length).
-            ensure!(opts.max_tokens <= 4096, "max_tokens {} exceeds the Caramel-2 patch cap (4096)", opts.max_tokens);
+            self.validate_caramel(text, opts)?;
             return Ok(0);
         }
         let (chat_ids, instruct_ids) = self.validate_and_tokenize(text, opts)?;
@@ -705,31 +711,57 @@ impl TtsEngine {
 
     /// Caramel-2 path of [`Self::synthesize_stream`]: validates the request, encodes the text,
     /// runs `generate` (mastered, scored) or the unmastered streaming take, and reports timing.
-    fn caramel_synthesize_stream<F: FnMut(&[f32]) -> Result<bool>>(&mut self, text: &str, opts: &SynthesizeOptions<'_>, mut on_chunk: F) -> Result<TtsTiming> {
-        use model::caramel::cpu::{CaramelRequest, CaramelStop};
-        let tone = match (opts.tone, opts.instruct) {
+    /// Caramel-2 request validation (no generation): names, limits, text rules and token budget.
+    pub fn validate_caramel(&self, text: &str, opts: &SynthesizeOptions<'_>) -> Result<()> {
+        self.caramel_request_parts(text, opts).map(|_| ())
+    }
+
+    /// Validated Caramel-2 request pieces: (voice index, token ids, tone, steps, best_of, schedule).
+    #[allow(clippy::type_complexity)]
+    fn caramel_request_parts(&self, text: &str, opts: &SynthesizeOptions<'_>) -> Result<(usize, Vec<u32>, &'static str, usize, usize, &'static str)> {
+        // The SentencePiece BPE merge loop is quadratic in a word's length; cap the text up front.
+        ensure!(text.chars().count() <= 4000, "Caramel-2 accepts at most 4000 characters per request");
+        let tone_name = match (opts.tone, opts.instruct) {
             (Some(t), _) => Some(t),
             (None, Some(i)) if !i.trim().is_empty() => Some(i),
             _ => None,
         };
-        // The SentencePiece BPE merge loop is quadratic in a word's length; cap the text up front
-        // (the Metal prefill pass is limited to 256 tokens anyway).
-        ensure!(text.chars().count() <= 4000, "Caramel-2 accepts at most 4000 characters per request");
-        let tone = tone.unwrap_or("normal");
-        let voice = opts.voice.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(model::caramel::CARAMEL_VOICES[0]);
-        let voice = model::caramel::CARAMEL_VOICES.iter().position(|v| *v == voice).with_context(|| {
-            format!("unknown voice '{voice}' (available: {})", model::caramel::CARAMEL_VOICES.join(", "))
+        let tone_name = tone_name.unwrap_or("normal");
+        let tone = model::caramel::CARAMEL_TONES.iter().find(|(n, _)| *n == tone_name).map(|(n, _)| *n)
+            .with_context(|| format!("unknown tone '{tone_name}' (available: {})", caramel_tones().join(", ")))?;
+        ensure!(opts.language.eq_ignore_ascii_case("auto") || opts.language.eq_ignore_ascii_case("en") || opts.language.eq_ignore_ascii_case("english"), "Caramel-2 speaks English only");
+        ensure!(opts.speaker.is_none(), "Caramel-2 has two fixed voices and does not clone voices; omit the speaker embedding");
+        let voice_name = opts.voice.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(model::caramel::CARAMEL_VOICES[0]);
+        let voice = model::caramel::CARAMEL_VOICES.iter().position(|v| *v == voice_name).with_context(|| {
+            format!("unknown voice '{voice_name}' (available: {})", model::caramel::CARAMEL_VOICES.join(", "))
         })?;
-        anyhow::ensure!(model::caramel::tone_text(tone).is_ok(), "unknown tone '{tone}' (available: {})", caramel_tones().join(", "));
-        anyhow::ensure!(opts.language.eq_ignore_ascii_case("auto") || opts.language.eq_ignore_ascii_case("en") || opts.language.eq_ignore_ascii_case("english"), "Caramel-2 speaks English only");
-        anyhow::ensure!(opts.speaker.is_none(), "Caramel-2 does not clone voices; omit the speaker embedding");
         let schedule = opts.schedule.unwrap_or("cosine125_180");
-        anyhow::ensure!(CARAMEL_SCHEDULES.contains(&schedule), "unknown schedule '{schedule}' (available: {})", CARAMEL_SCHEDULES.join(", "));
+        let schedule = CARAMEL_SCHEDULES.iter().find(|s| **s == schedule).copied()
+            .with_context(|| format!("unknown schedule '{schedule}' (available: {})", CARAMEL_SCHEDULES.join(", ")))?;
         let steps = opts.steps.unwrap_or(if opts.unmastered_stream { 7 } else { 16 });
-        anyhow::ensure!((2..=64).contains(&steps), "steps must be in 2..=64");
-        let best_of = opts.best_of.unwrap_or(4).min(if opts.unmastered_stream { 1 } else { 4 });
-        anyhow::ensure!((1..=4).contains(&best_of), "best_of must be in 1..=4");
-        let ids = self.caramel_engine().encode(text, tone)?;
+        ensure!((2..=64).contains(&steps), "steps must be in 2..=64, got {steps}");
+        let best_of = match opts.best_of {
+            Some(n) if !(1..=4).contains(&n) => bail!("best_of must be in 1..=4, got {n}"),
+            Some(n) if opts.unmastered_stream && n != 1 => n.min(1),
+            Some(n) => n,
+            None => 4,
+        };
+        // Caramel-2 generates from seeded noise; Qwen3-TTS sampling controls do not apply.
+        ensure!(
+            opts.temperature == 0.6 && opts.top_k == 25 && opts.top_p == 0.9 && opts.repetition_penalty == 1.5,
+            "temperature, top_k, top_p and repetition_penalty are not supported by Caramel-2 (generation uses seeded noise); omit them"
+        );
+        let ids = self.caramel_backend().encode(text, tone)?;
+        ensure!(ids.len() <= 256, "text of {} tokens exceeds the 256-token Caramel-2 limit", ids.len());
+        ensure!(opts.max_tokens <= 4096, "max_tokens {} exceeds the Caramel-2 patch cap (4096)", opts.max_tokens);
+        Ok((voice, ids, tone, steps, best_of, schedule))
+    }
+
+    /// Caramel-2 path of [`Self::synthesize_stream`]: validates the request, encodes the text,
+    /// runs `generate` (mastered, scored) or the unmastered streaming take, and reports timing.
+    fn caramel_synthesize_stream<F: FnMut(&[f32]) -> Result<bool>>(&mut self, text: &str, opts: &SynthesizeOptions<'_>, mut on_chunk: F) -> Result<TtsTiming> {
+        use model::caramel::cpu::{CaramelRequest, CaramelStop};
+        let (voice, ids, tone, steps, best_of, schedule) = self.caramel_request_parts(text, opts)?;
         let req = CaramelRequest {
             text_ids: ids,
             voice,
@@ -742,6 +774,7 @@ impl TtsEngine {
             deadline: opts.deadline,
             cancel: opts.cancel.clone(),
         };
+        let _ = tone;
         let t0 = std::time::Instant::now();
         let (tm, frames, stop) = if opts.unmastered_stream {
             let mut frames = 0usize;

@@ -423,7 +423,7 @@ fn block<'a>(
     attn_out: usize,
     gate_up: usize,
     rope: Option<(&'a Pipe, usize)>,
-    kv: (&'a Pipe, usize, usize, usize),
+    kv: (&'a Pipe, usize, usize, usize, usize), // pipe, k cache, v cache, per-row cache stride (0 = shared)
     attn: (&'a Pipe, usize, usize, usize, usize, usize), // pipe, k cache, v cache, stride, rows per sequence, max-key aux
 ) {
     // q is always 16 heads x 128 = 2048 wide (also for the 1024-hidden stacks); k/v are 256 wide.
@@ -445,8 +445,9 @@ fn block<'a>(
         let p = CaramelParams::new(m, 0, 0, 0).offsets(q_off, k_off, pos_aux, 0, 0);
         cmd(items, pipe, p, (m * 18) as u32);
     }
-    let (pipe, cache_off, v_cache_off, slots_aux) = kv;
-    let p = CaramelParams::new(0, 0, 0, 0).offsets(k_off, v_off, cache_off, v_cache_off, slots_aux);
+    let (pipe, cache_off, v_cache_off, slots_aux, cache_stride) = kv;
+    let mut p = CaramelParams::new(0, cache_stride, 1, 0).offsets(k_off, v_off, cache_off, v_cache_off, slots_aux);
+    p.n1 = cache_stride as u32;
     cmd(items, pipe, p, m as u32);
     let (pipe, cache_off, v_cache_off, stride, rows_per_seq, max_aux) = attn;
     let p = CaramelParams::new(m, stride, rows_per_seq, 0).offsets(q_off, cache_off, attn_out, v_cache_off, max_aux);
@@ -492,6 +493,7 @@ impl CaramelGpu {
             self.cache = Some((kvwrite, attn));
             self.cache_len = cache_len;
         }
+        self.gpu.ensure_imports_resident("caramel-2")?;
         Ok(())
     }
 
@@ -544,7 +546,7 @@ impl CaramelGpu {
         let per = c * 256;
         for (li, t) in self.base.iter().enumerate() {
             block(&mut items, t, &self.copy, &self.swiglu_p, eps, hidden, inter, l, lay.text, lay.text_qkv, lay.text_attn, lay.text_gu,
-                  Some((&self.rope_lm, AUX_TEXTPOS)), (kvw, li * per, li * per, AUX_TEXTSLOT), (attn, li * per, li * per, 0, 1, AUX_TEXTPOS));
+                  Some((&self.rope_lm, AUX_TEXTPOS)), (kvw, li * per, li * per, AUX_TEXTSLOT, 0), (attn, li * per, li * per, 0, 1, AUX_TEXTPOS));
         }
         let (p, gg) = norm(hidden, l, eps, lay.text);
         cmd(&mut items, &self.norm_base, p, gg);
@@ -560,7 +562,7 @@ impl CaramelGpu {
         cmd(&mut items, &self.fusion, p, gg);
         for (li, t) in self.res.iter().enumerate() {
             block(&mut items, t, &self.copy, &self.swiglu_p, eps, hidden, inter, l, lay.text_res, lay.text_qkv, lay.text_attn, lay.text_gu,
-                  None, (kvw, (nb + li) * per, (nb + li) * per, AUX_TEXTSLOT), (attn, (nb + li) * per, (nb + li) * per, 0, 1, AUX_TEXTPOS));
+                  None, (kvw, (nb + li) * per, (nb + li) * per, AUX_TEXTSLOT, 0), (attn, (nb + li) * per, (nb + li) * per, 0, 1, AUX_TEXTPOS));
         }
         let (p, gg) = norm(hidden, l, eps, lay.text_res);
         cmd(&mut items, &self.norm_res, p, gg);
@@ -628,7 +630,7 @@ impl CaramelGpu {
         let m = rows_f;
         for t in &self.flow {
             block(&mut flow, t, &self.copy, &self.swiglu_p, eps_s, hs, inter_s, m, lay.seq, lay.text_qkv, lay.text_attn, lay.text_gu,
-                  Some((&self.rope_local, AUX_FLOWPOS)), (&self.kvwrite_local, lay.kv_flow, lay.kv_flow + rows_f * 256, AUX_FLOWKV),
+                  Some((&self.rope_local, AUX_FLOWPOS)), (&self.kvwrite_local, lay.kv_flow, lay.kv_flow + rows_f * 256, AUX_FLOWKV, 0),
                   (&self.attn_local, lay.kv_flow, lay.kv_flow + rows_f * 256, 11 * 256, 11, AUX_FLOWMAX));
         }
         let (p, g) = norm(hs, m, eps_s, lay.seq);
@@ -658,7 +660,7 @@ impl CaramelGpu {
         cmd(&mut ar, &self.build_rows, p, (b * 5) as u32);
         for t in &self.enc {
             block(&mut ar, t, &self.copy, &self.swiglu_p, eps_s, hs, inter_s, rows_e, lay.enc_in, lay.text_qkv, lay.text_attn, lay.text_gu,
-                  Some((&self.rope_local, AUX_ENCPOS)), (&self.kvwrite_local, lay.kv_enc, lay.kv_enc + rows_e * 256, AUX_ENCKV),
+                  Some((&self.rope_local, AUX_ENCPOS)), (&self.kvwrite_local, lay.kv_enc, lay.kv_enc + rows_e * 256, AUX_ENCKV, 0),
                   (&self.attn_local, lay.kv_enc, lay.kv_enc + rows_e * 256, 5 * 256, 5, AUX_ENCMAX));
         }
         let (p, g) = norm(hs, rows_e, eps_s, lay.enc_in);
@@ -669,7 +671,7 @@ impl CaramelGpu {
         cmd(&mut ar, &self.copy, p, (b * 2048 / 256) as u32);
         for (li, t) in self.base.iter().enumerate() {
             block(&mut ar, t, &self.copy, &self.swiglu_p, eps_b, hidden, inter_b, b, lay.step_x, lay.qkv, lay.attn_out, lay.gate_up,
-                  Some((&self.rope_lm, AUX_LMPOS)), (kvw, li * per, li * per, AUX_LMSLOT), (attn, li * per, li * per, cache_stride, 1, AUX_LMPOS));
+                  Some((&self.rope_lm, AUX_LMPOS)), (kvw, li * per, li * per, AUX_LMSLOT, cache_stride), (attn, li * per, li * per, cache_stride, 1, AUX_LMPOS));
         }
         let (p, g) = norm(hidden, b, eps_b, lay.step_x);
         cmd(&mut ar, &self.norm_base, p, g);
@@ -685,7 +687,7 @@ impl CaramelGpu {
         cmd(&mut ar, &self.fusion, p, g);
         for (li, t) in self.res.iter().enumerate() {
             block(&mut ar, t, &self.copy, &self.swiglu_p, eps_b, hidden, inter_b, b, lay.res_x, lay.qkv, lay.attn_out, lay.gate_up,
-                  None, (kvw, (nb + li) * per, (nb + li) * per, AUX_LMSLOT), (attn, (nb + li) * per, (nb + li) * per, cache_stride, 1, AUX_LMPOS));
+                  None, (kvw, (nb + li) * per, (nb + li) * per, AUX_LMSLOT, cache_stride), (attn, (nb + li) * per, (nb + li) * per, cache_stride, 1, AUX_LMPOS));
         }
         let (p, g) = norm(hidden, b, eps_b, lay.res_x);
         cmd(&mut ar, &self.norm_res, p, g);
@@ -824,8 +826,25 @@ impl CaramelGpu {
         } else {
             let mut takes = Vec::with_capacity(b);
             let mut acc = CaramelTiming::default();
+            let mut finished_lens: Vec<usize> = Vec::new();
+            let start = Instant::now();
             for k in 0..b {
-                let (t, tm) = self.run_takes(req, 1, &noise[k..k + 1])?;
+                // Shared deadline and the reference's runaway rule across the batch: once half the
+                // takes finished, the rest are cut at median * 1.35 + 4 patches.
+                let mut one = req.clone();
+                // Requests carry an absolute deadline; the per-take request inherits the remaining time.
+                if let Some(d) = req.deadline {
+                    let elapsed = start.elapsed();
+                    one.deadline = Some(if d > elapsed { d - elapsed } else { std::time::Duration::from_millis(1) });
+                }
+                if finished_lens.len() >= (b + 1) / 2 {
+                    let mut sorted = finished_lens.clone();
+                    sorted.sort_unstable();
+                    let med = sorted[sorted.len() / 2] as f64;
+                    one.max_patches = plan.cap.min(((med * 1.35 + 4.0) as usize).max(1));
+                }
+                let (t, tm) = self.run_takes(&one, 1, &noise[k..k + 1])?;
+                if let Some(t0) = t.first() { if t0.1 { finished_lens.push(t0.0.len() / 256); } }
                 takes.extend(t);
                 acc.prep_ms += tm.prep_ms;
                 acc.flow_ms += tm.flow_ms;
@@ -938,7 +957,7 @@ impl CaramelGpu {
         // Loop order for the first patch: zero x, prep (cond from x = 0), noise copy, then the flow step.
         self.gpu.run_items(&[Item::Fill(&self.act, (self.lay.x * 4) as u64, (b * 256 * 4) as u64, 0, true)], 1)?;
         self.gpu.submit_recorded(&self.rec[0].0)?;
-        write_u32_at(&self.gpu, &self.aux, AUX_PATCH, &[patch])?;
+        write_u32_at(&self.gpu, &self.aux, AUX_PATCH, &[patch as u32])?;
         let p = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(self.lay.x, self.lay.noise, 0, self.patches_cap, 0);
         let noise_copy = self.gpu.record_items(&[dispatch(&self.copy, &p, b as u32)])?;
         self.gpu.submit_recorded(&noise_copy)?;
@@ -963,6 +982,8 @@ impl CaramelGpu {
         write_f32_at(&self.gpu, &self.act, self.lay.temb, &self.host.time_table(steps, &req.schedule)?.concat())?;
         let flat: Vec<f32> = noise.iter().flatten().copied().collect();
         write_f32_at(&self.gpu, &self.act, self.lay.noise, &flat)?;
+        anyhow::ensure!((2..=64).contains(&steps), "steps must be in 2..=64, got {steps}");
+        anyhow::ensure!(plan.cap <= 4096, "patch cap {} exceeds 4096", plan.cap);
         self.prefill(&req.text_ids, req.voice, b, &plan)?;
         self.record(b, plan.cap, steps)?;
         self.rec = std::mem::take(&mut self.rec_tmp);
@@ -984,5 +1005,38 @@ impl CaramelGpu {
         let p = CaramelParams::new(b, 1024, 0, AUX_STEP).offsets(self.lay.seq, self.lay.mu, self.lay.temb, self.lay.cond, self.lay.xp);
         self.gpu.run_items(&[dispatch(&self.seq_build, &p, rows_f as u32)], 1)?;
         read_f32_at(&self.gpu, &self.act, self.lay.seq, rows_f * 11 * 1024)
+    }
+}
+
+impl CaramelGpu {
+    #[doc(hidden)]
+    pub fn debug_prep_copy(&mut self, b: usize, patch: u64) -> Result<()> {
+        self.gpu.run_items(&[Item::Fill(&self.act, (self.lay.x * 4) as u64, (b * 256 * 4) as u64, 0, true)], 1)?;
+        self.gpu.submit_recorded(&self.rec[0].0)?;
+        write_u32_at(&self.gpu, &self.aux, AUX_PATCH, &[patch as u32])?;
+        let p = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(self.lay.x, self.lay.noise, 0, self.patches_cap, 0);
+        let noise_copy = self.gpu.record_items(&[dispatch(&self.copy, &p, b as u32)])?;
+        self.gpu.submit_recorded(&noise_copy)?;
+        Ok(())
+    }
+    #[doc(hidden)]
+    pub fn debug_regions_raw(&self, name: &str) -> Result<Vec<f32>> {
+        let (off, len) = match name {
+            "mu" => (self.lay.mu, 4 * 2048),
+            "noise1" => (self.lay.noise + self.patches_cap * 256, 4), "cond" => (self.lay.cond, 16 * 1024), "xp" => (self.lay.xp, 16 * 1024), "x" => (self.lay.x, 4 * 256),
+            _ => anyhow::bail!("unknown {name}"),
+        };
+        read_f32_at(&self.gpu, &self.act, off, len)
+    }
+}
+
+impl CaramelGpu {
+    #[doc(hidden)]
+    pub fn debug_cap(&self) -> usize { self.patches_cap }
+
+    #[doc(hidden)]
+    pub fn debug_fill_only(&mut self, b: usize) -> Result<Vec<f32>> {
+        self.gpu.run_items(&[Item::Fill(&self.act, (self.lay.x * 4) as u64, (b * 256 * 4) as u64, 0, true)], 1)?;
+        self.debug_regions_raw("x")
     }
 }

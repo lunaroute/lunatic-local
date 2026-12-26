@@ -305,11 +305,16 @@ impl CaramelModel {
     /// Text prefill for one voice, mirroring `_prepare_prefix`. Intermediate activations of the
     /// last call are kept in [`Self::taps`] for parity tests.
     pub fn prefill(&self, text_ids: &[u32], voice: usize) -> Result<PrefillState> {
+        self.prefill_with_cap(text_ids, voice, 0)
+    }
+
+    /// Prefill sized for a patch cap (`0` = automatic cap); the KV cache must hold `cap` patches.
+    pub fn prefill_with_cap(&self, text_ids: &[u32], voice: usize, requested_cap: usize) -> Result<PrefillState> {
         let mut taps: Vec<Vec<f32>> = Vec::new();
         let cfg = &self.weights.cfg;
         let b = &cfg.backbone;
         let ref_len = self.weights.voice_len(voice)?;
-        let plan = crate::caramel::config::plan(text_ids.len(), ref_len, 0, cfg.max_length)?;
+        let plan = crate::caramel::config::plan(text_ids.len(), ref_len, requested_cap, cfg.max_length)?;
         let (l, prefix_len, cache_len) = (text_ids.len(), plan.prefix_len, plan.cache_len);
         let cap = plan.cap;
         let _ = cap;

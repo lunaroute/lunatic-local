@@ -56,6 +56,9 @@ impl CaramelConfig {
 
     /// The kernels assume the published geometry; anything else is refused rather than mis-run.
     fn validate(&self) -> Result<()> {
+        anyhow::ensure!(self.backbone.residual_no_rope, "backbone.residual_no_rope must be true for this engine");
+        anyhow::ensure!(self.backbone.hidden_size == 2048 && self.backbone.intermediate_size == 3072 && self.backbone.residual_layers == 4, "unsupported backbone sizes");
+        anyhow::ensure!(self.fsq_dim == 512 && self.fsq_scale == 9.0, "unsupported FSQ ({} / {})", self.fsq_dim, self.fsq_scale);
         if self.sample_rate != 48_000 {
             bail!("unsupported sample_rate {} (expected 48000)", self.sample_rate);
         }
@@ -67,7 +70,8 @@ impl CaramelConfig {
         }
         let backbone_kv = self.backbone.num_kv_heads.context("backbone.num_kv_heads is missing")?;
         self.backbone.rms_eps.context("backbone.rms_eps is missing")?;
-        for (name, s) in [("backbone", &self.backbone), ("encoder", &self.encoder), ("flow", &self.flow)] {
+        for (name, s, hidden, inter) in [("backbone", &self.backbone, 2048usize, 3072usize), ("encoder", &self.encoder, 1024, 4096), ("flow", &self.flow, 1024, 4096)] {
+        anyhow::ensure!(s.hidden_size == hidden && s.intermediate_size == inter, "{name}: unsupported hidden/intermediate sizes");
             let kv = s.num_kv_heads.unwrap_or(backbone_kv);
             if s.num_heads != 16 || kv != 2 || s.head_dim != 128 {
                 bail!("{name}: unsupported geometry num_heads {} num_kv_heads {kv} head_dim {} (expected 16 / 2 / 128)",
@@ -103,12 +107,12 @@ pub struct Plan {
 pub fn plan(text_len: usize, ref_len: usize, requested_cap: usize, max_length: usize) -> Result<Plan> {
     let prefix_len = ref_len.checked_add(text_len).context("prefix length overflow")?;
     let auto_cap = 6 * text_len.saturating_sub(1) + 10;
-    let cap = if requested_cap > 0 { requested_cap } else { auto_cap.min(4096) };
-    if prefix_len + 4 > max_length {
+    let cap = if requested_cap > 0 { requested_cap.min(4096) } else { auto_cap.min(4096) };
+    if prefix_len.saturating_add(4) > max_length {
         bail!("prompt is {prefix_len} tokens; Caramel-2's max_length is {max_length} (text plus voice prefix must leave room for at least one patch)");
     }
     let mut cache_len = 512usize;
-    while cache_len < prefix_len + cap + 4 {
+    while cache_len < prefix_len.saturating_add(cap).saturating_add(4) {
         cache_len = cache_len.checked_mul(2).context("cache length overflow")?;
     }
     cache_len = cache_len.min(max_length);

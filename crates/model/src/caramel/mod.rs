@@ -49,6 +49,14 @@ pub fn tone_text(tone: &str) -> Result<&'static str> {
 pub fn encode_text(tok: &tokenize::CaramelTokenizer, text: &str, tone: &str) -> Result<Vec<u32>> {
     let collapsed: String = text.split(|c: char| c.is_whitespace()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     let style = tone_text(tone)?;
+    let has_text = collapsed.split(|c: char| c.is_whitespace()).filter(|s| !s.is_empty()).any(|w| {
+        let mut rest = w.to_string();
+        for (tag, _) in PAUSE_TOKENS {
+            rest = rest.replace(tag, "");
+        }
+        !rest.trim().is_empty()
+    });
+    anyhow::ensure!(has_text, "text must not be empty (only pause tags or whitespace)");
     let prompt = if style.is_empty() { collapsed } else { format!("({style}){collapsed}") };
     let mut ids = vec![BOS_ID];
     let mut rest = prompt.as_str();

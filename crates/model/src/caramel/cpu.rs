@@ -142,9 +142,11 @@ pub fn run_takes_timed(
     let t = Instant::now();
     let ref_len = m.voice_len(voice)?;
     let plan = Plan::for_request(text_ids.len(), ref_len, max_patches, cfg.max_length)?;
+    anyhow::ensure!((2..=64).contains(&steps), "steps must be in 2..=64, got {steps}");
+    anyhow::ensure!(plan.cap <= 4096, "patch cap {} exceeds 4096", plan.cap);
     let sched: FlowSchedule = tables::guidance_schedule(steps, schedule)?;
     let t_embs = m.time_table(steps, schedule)?;
-    let prefix = m.prefill(text_ids, voice)?;
+    let prefix = m.prefill_with_cap(text_ids, voice, max_patches)?;
     timing.prefill_ms = t.elapsed().as_secs_f64() * 1e3;
     let best_of = noise.len().max(1);
     let mut finished: Vec<Option<usize>> = vec![None; best_of];

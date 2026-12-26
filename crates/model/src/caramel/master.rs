@@ -13,11 +13,12 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     if std::env::var_os("LUNATIC_CARAMEL_NO_FFMPEG").as_deref() == Some(std::ffi::OsStr::new("1")) {
         return None;
     }
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let p = dir.join("ffmpeg");
-        if p.is_file() {
-            return Some(p);
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join("ffmpeg");
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
     let brew = Path::new("/opt/homebrew/bin/ffmpeg");

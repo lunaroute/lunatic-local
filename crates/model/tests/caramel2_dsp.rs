@@ -138,3 +138,16 @@ fn master_ffmpeg_round_trip_does_not_deadlock_on_long_audio() -> Result<()> {
     assert!(out.iter().all(|v| v.is_finite()) && out.iter().fold(0.0f32, |m, v| m.max(v.abs())) <= 0.87);
     Ok(())
 }
+
+#[test]
+fn score_skips_takes_shorter_than_four_frames() -> Result<()> {
+    let (_, patches) = read_npy(&fx("take0_patches.npy"))?;
+    let wav: Vec<f32> = vec![0.0; 1000]; // < 1440 samples
+    let cands = [
+        score::ScoreCandidate { patches: &patches, wav: &wav, stopped: true },
+        score::ScoreCandidate { patches: &patches, wav: &wav, stopped: false },
+    ];
+    let idx = score::score_candidates(&cands, &[0.0; 64], 48_000);
+    assert_eq!(idx, 0, "the stopped take wins once both are unscoreable");
+    Ok(())
+}

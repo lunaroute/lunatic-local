@@ -68,8 +68,11 @@ fn caramel_generate_and_stream() -> Result<()> {
 #[test]
 #[ignore = "needs CARAMEL_DIR and LUNATIC_TEST_ASR_DIR"]
 fn caramel_asr_round_trip_matches_reference_words() -> Result<()> {
-    let dir = std::path::PathBuf::from(std::env::var_os("CARAMEL_DIR").unwrap());
-    let asr_dir = std::path::PathBuf::from(std::env::var_os("LUNATIC_TEST_ASR_DIR").unwrap());
+    let (Some(dir), Some(asr_dir)) = (std::env::var_os("CARAMEL_DIR"), std::env::var_os("LUNATIC_TEST_ASR_DIR")) else {
+        eprintln!("skipping: set CARAMEL_DIR and LUNATIC_TEST_ASR_DIR");
+        return Ok(());
+    };
+    let (dir, asr_dir) = (std::path::PathBuf::from(dir), std::path::PathBuf::from(asr_dir));
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/tests/fixtures/caramel2");
     let read_npy = |name: &str| -> Result<Vec<f32>> {
         let bytes = std::fs::read(fixtures.join(name))?;

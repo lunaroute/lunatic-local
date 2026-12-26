@@ -87,3 +87,14 @@ fn cpu_stream_cancel_stops_promptly() -> Result<()> {
     assert!(err.contains("cancelled"), "{err}");
     Ok(())
 }
+
+#[test]
+#[ignore = "needs CARAMEL_DIR"]
+fn cpu_generate_with_large_patch_cap_uses_a_matching_cache() -> Result<()> {
+    let mut engine = CaramelCpu::load(&dir())?;
+    let r = CaramelRequest { steps: 2, ..req(ids(&engine, "Hey."), 1000) };
+    let out = engine.generate(&r)?;
+    assert!(out.patches >= 1 && out.patches < 1000, "patches {}", out.patches);
+    assert!(out.pcm.iter().all(|v| v.is_finite()));
+    Ok(())
+}

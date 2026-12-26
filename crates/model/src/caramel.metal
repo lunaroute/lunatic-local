@@ -220,15 +220,17 @@ kernel void main0(device float *A [[buffer(0)]], device const float *c [[buffer(
 
 // =========================================================================
 // OP 3: write k,v rows [M][256] (arena A0 at o0 / o1) into caches: k -> B1[o2 + slot*256],
-//       v -> B2[o3 + slot*256], slot = U[o4 + m]. bufs: [A0, B1, B2, U]. grid = M, tg = 256
+//       v -> B2[o3 + slot*256], slot = U[o4 + m]; rows g share cache blocks of n2 rows at stride n1
+//       (n1 = 0 for a single shared block). bufs: [A0, B1, B2, U]. grid = M, tg = 256
 // =========================================================================
 #elif OP == 3
 kernel void main0(device const float *A0 [[buffer(0)]], device float *B1 [[buffer(1)]], device float *B2 [[buffer(2)]],
                   device const uint *U [[buffer(3)]], constant Params &p [[buffer(4)]],
                   uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
-    const size_t dst = p.o2 + (size_t)U[p.o4 + g] * 256;
-    B1[dst + t] = A0[p.o0 + (size_t)g * 256 + t];
-    B2[p.o3 + (size_t)U[p.o4 + g] * 256 + t] = A0[p.o1 + (size_t)g * 256 + t];
+    // n2 = rows per cache block (1 for the per-take LM step), n1 = bytes... per-row cache stride.
+    const size_t blk = (size_t)(g / max(p.n2, 1u)) * p.n1;
+    B1[p.o2 + blk + (size_t)U[p.o4 + g] * 256 + t] = A0[p.o0 + (size_t)g * 256 + t];
+    B2[p.o3 + blk + (size_t)U[p.o4 + g] * 256 + t] = A0[p.o1 + (size_t)g * 256 + t];
 }
 
 // =========================================================================

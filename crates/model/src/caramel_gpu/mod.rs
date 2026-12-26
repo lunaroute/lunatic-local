@@ -135,14 +135,6 @@ pub fn read_f32_at(gpu: &Gpu, b: &Buf, elem_off: usize, len: usize) -> Result<Ve
     Ok(out)
 }
 
-/// Import a tensor's bytes from its safetensors file without a copy.
-pub fn import_tensor(gpu: &Gpu, w: &CaramelWeights, name: &str) -> Result<Buf> {
-    let (path, off, len) = w.file_range(name)?;
-    let file = std::fs::File::open(&path)?;
-    let mmap = unsafe { memmap2::Mmap::map(&file)? };
-    gpu.import_from_mmap(&mmap, off, len)
-        .with_context(|| format!("import {name}"))
-}
 
 /// RoPE tables `(cos, sin)` as device buffers for `cache_len` rows.
 pub fn upload_rope(gpu: &Gpu, cache_len: usize, cfg: &CaramelConfig) -> Result<(Buf, Buf)> {

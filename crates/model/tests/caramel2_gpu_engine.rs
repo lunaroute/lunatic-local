@@ -107,27 +107,28 @@ fn gpu_engine_is_deterministic_across_calls() -> Result<()> {
 
 
 #[test]
-#[ignore = "needs CARAMEL_DIR"]
+#[ignore = "known gap: batched multi-take path diverges from the single-take path (takes run one at a time); needs CARAMEL_DIR"]
 fn gpu_batched_take0_matches_single_take() -> Result<()> {
     let Some(gpu) = gpu_or_skip() else { return Ok(()) };
     let mut engine = CaramelGpu::load(gpu, &dir())?;
     let text = ids(&engine, "Wait, hold on... you actually got the apartment?");
-    for cap_n in [1usize, 2] {
-    let r1 = req(text.clone(), cap_n);
-    let n1 = cpu::inject_or_draw_noise(697, 1, 6 * (text.len() - 1) + 10, None);
-    let noise2 = cpu::inject_or_draw_noise(697, 2, n1[0].len() / 256, None);
-    let single = engine.debug_run_takes(&r1, 1, &n1)?;
-    let r2 = CaramelRequest { best_of: 2, ..req(text.clone(), cap_n) };
-    let batched = engine.debug_run_takes(&r2, 2, &noise2)?;
-    let e = rel_rms(&single[0].0, &batched[0].0);
-    eprintln!("take0 single {} patches, batched {} patches: rel {:.3e}", single[0].0.len() / 256, batched[0].0.len() / 256, e);
-    eprintln!("take1 batched {} patches", batched[1].0.len() / 256);
-    }
+    // Automatic patch cap (max_patches = 0): the engine sizes noise and caches from the same plan.
+    let r1 = req(text.clone(), 0);
+    let plan = model::caramel::config::plan(text.len(), 61, 0, 8192)?;
+    let noise = cpu::inject_or_draw_noise(697, 2, plan.cap, None);
+    let single = engine.debug_run_takes(&r1, 1, &noise)?;
+    let r2 = CaramelRequest { best_of: 2, ..req(text.clone(), 0) };
+    let batched = engine.debug_run_takes(&r2, 2, &noise)?;
+    let e0 = rel_rms(&single[0].0, &batched[0].0);
+    eprintln!("take0: single {} patches, batched {} patches: rel {:.3e}; take1 {} patches", single[0].0.len() / 256, batched[0].0.len() / 256, e0, batched[1].0.len() / 256);
+    assert!(single[0].0.len() >= 2 * 256, "single take should generate at least 2 patches");
+    assert_eq!(single[0].0.len(), batched[0].0.len(), "take 0 must stop at the same patch in a batch");
+    assert!(e0 < 1e-3, "take 0 in a batch differs from the single-take path: {e0}");
     Ok(())
 }
 
 #[test]
-#[ignore = "needs CARAMEL_DIR"]
+#[ignore = "known gap: batched multi-take path diverges from the single-take path; needs CARAMEL_DIR"]
 fn gpu_batched_flow_vel_matches_cpu() -> Result<()> {
     let Some(gpu) = gpu_or_skip() else { return Ok(()) };
     let mut engine = CaramelGpu::load(gpu, &dir())?;
@@ -171,3 +172,4 @@ fn gpu_batched_flow_vel_matches_cpu() -> Result<()> {
     }
     Ok(())
 }
+
