@@ -190,6 +190,26 @@ groups:
 
 ## 6. Calibration (Milestone D) — pending external datasets
 
+**Run the calibration on an NVIDIA GPU.** The harness does not run the model itself: it spawns `embed-voice` per clip or talks to a running `serve <spk_dir>`, and both use the native CUDA engine when the binary was built with `--features cuda` and a GPU is present. Embedding is the whole cost of a calibration (LibriSpeech `test-clean` alone is 2,620 clips / 5.4 h; the EER and 1:N sweeps themselves are cheap CPU math), so the GPU turns hours into minutes. Per clip, measured on an RTX 3090 vs the 8-core x86 CPU of the same host:
+
+| | CPU engine | RTX 3090 CUDA |
+|---|---:|---:|
+| one 7 s clip (LibriSpeech average) | ~3 s | ~11 ms |
+| `test-clean`, 2,620 clips (estimated from the measured per-clip rates: 5 s / 15 s clips take 1.9 s / 7.2 s on the CPU and 10.5 ms / 15 ms on the GPU) | ~2.5 h | **~1 min** |
+
+Use `--serve`: in the per-clip mode every `embed-voice` process also pays CUDA context creation (~1.4 s), which would dominate the GPU run; against a running server each embedding costs ~10 ms.
+
+**Manifests.** `tools/voice_id_reference/build_librispeech_manifest.py` builds the speaker manifest below from an unpacked LibriSpeech tree (sorted utterances per speaker, the first `--enroll` enroll and the rest test; `--unknown-subset` turns a subset into unknown probes; `--decode` writes 16 kHz mono WAVs with `ffmpeg`; `--self-test` needs no dataset). Calibrate on `test-clean` enrolled speakers with `test-other` as unknown probes, then swap the two for the harder condition.
+
+```bash
+python3 tools/voice_id_reference/build_librispeech_manifest.py --self-test
+python3 tools/voice_id_reference/build_librispeech_manifest.py --root /data/LibriSpeech \
+  --subsets test-clean,test-other --unknown-subset test-other --enroll 1 \
+  --decode --wav-dir /data/librispeech-wav --out /data/librispeech/speakers.json
+```
+
+**Compatibility keys are tied to the export.** `model_key` ends in the first 16 hex digits of the `model.safetensors` SHA-256, and the file's header is not byte-reproducible across `safetensors` library versions: an export made with a different version than the documented one can carry a different key (`e980bb75f097ab8e` instead of `1e730b868567dc6b` on an otherwise identical 233-tensor checkpoint). Embeddings are unaffected, but candidate profiles are rejected with `model_incompatible` under a different key, so enroll candidates with the same exported directory that will serve them (or re-enroll after re-exporting), and record the key with the calibration report.
+
 **`operating_point` is intentionally absent from `tools/voice_id_reference/export_ecapa.py`'s `OPERATING_POINT`.** Until it is calibrated on licensed/consented datasets, `identify` / `identify_speakers` fail closed with `400 model_uncalibrated` unless the request supplies **both** `accept_threshold` and `ambiguity_margin` (or the CLI supplies `--threshold`/`--margin` or `--accept-threshold`/`--margin`). No dataset numbers have been measured yet; do not publish target values as measured.
 
 `tools/voice_id_reference/eval_voice_id.py` is the calibration harness (needs only `python3` + `numpy`, plus a built `lunatic-local`; `--self-test` checks the math without a model or dataset). It computes 1:1 verification EER/FAR/FRR on LibriSpeech (`test-clean`, `test-other`), open-set 1:N false-ID and recall at `N = 5, 20, 50, 100, 1000` (centroid vs max-sample scoring), diarized attribution accuracy/coverage on VoxConverse/AMI, and a recommended `operating_point` targeting `< 1%` open-set 1:N false-ID at `N <= 50`.
@@ -212,15 +232,18 @@ Speaker manifest (`speakers.json`) and diarization manifest (`recordings.json`):
 (`recordings[]` may carry inline `"segments": [{"start": 0.0, "end": 2.5, "speaker": "1089"}]` instead of `rttm`.) Clips must be 16 kHz mono WAVs (or another format `ffmpeg` decodes; LibriSpeech FLAC therefore needs `ffmpeg` installed). `unknown-*` speakers with `enroll: []` contribute unknown test probes; gallery sizes are capped to the enrolled speaker count (minimum 2).
 
 ```bash
-# Build the release binary once.
-cargo build --release --locked --no-default-features --features cpu \
+# Build the release binary once (CUDA engine on NVIDIA GPUs; --features cpu for a CPU-only host).
+cargo build --release --locked --no-default-features --features cuda \
   --bin lunatic-local --bin perf_voice_id
 
-# 1:1 + 1:N calibration (uses embed-voice once per clip; --cache stores vectors for re-scoring).
+# 1:1 + 1:N calibration. Start the speaker server (GPU) once and point the harness at it
+# (--serve); --cache stores vectors so re-scoring never re-runs the model. Without a GPU,
+# drop --serve and the harness spawns `embed-voice` once per clip.
+./target/release/lunatic-local serve models/ecapa-tdnn-voxceleb --host 127.0.0.1 --port 18082 --device 0 &
 python3 tools/voice_id_reference/eval_voice_id.py \
   --speaker-model models/ecapa-tdnn-voxceleb \
   --manifest /data/librispeech/speakers.json \
-  --lunatic-local ./target/release/lunatic-local \
+  --serve http://127.0.0.1:18082 \
   --cache /tmp/voice-id-librispeech-cache.json \
   --gallery-sizes 5,20,50,100,1000 \
   --out /tmp/voice-id-librispeech-report.json
@@ -237,7 +260,7 @@ python3 tools/voice_id_reference/eval_voice_id.py \
   --out /tmp/voice-id-report.json
 ```
 
-`--serve http://127.0.0.1:18082` reads embeddings from a running `serve <spk_dir>` instead of spawning `embed-voice` per clip. The report's `recommended_operating_point` is the candidate (`accept_threshold`, `ambiguity_margin`, `min_speech_ms`, plus `overlap_threshold` from the diarized sweep) that meets the target; paste it into `OPERATING_POINT` in `tools/voice_id_reference/export_ecapa.py` and re-run the exporter so `config.json` carries the calibrated values. The harness compares centroid vs max-sample scoring and untrimmed `embed-voice` enrollment vs diarized clean-span queries in the same report. `--cache` files contain raw embedding vectors, like the API response; keep them local and delete them when done.
+`--serve http://127.0.0.1:18082` reads embeddings from a running `serve <spk_dir>` instead of spawning `embed-voice` per clip (the GPU path: ~10 ms per clip; the per-clip CLI mode pays ~1.4 s of CUDA context creation each). The diarized command below spawns `lunatic-local diarize` per recording (diariser and speaker model both on the GPU via the ASR `--device`); `--serve` then covers only the enrollment clips. The report's `recommended_operating_point` is the candidate (`accept_threshold`, `ambiguity_margin`, `min_speech_ms`, plus `overlap_threshold` from the diarized sweep) that meets the target; paste it into `OPERATING_POINT` in `tools/voice_id_reference/export_ecapa.py` and re-run the exporter so `config.json` carries the calibrated values. The harness compares centroid vs max-sample scoring and untrimmed `embed-voice` enrollment vs diarized clean-span queries in the same report. `--cache` files contain raw embedding vectors, like the API response; keep them local and delete them when done.
 
 ## 7. CPU benchmarks and parity
 
