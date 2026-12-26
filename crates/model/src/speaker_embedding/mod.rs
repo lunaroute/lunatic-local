@@ -70,8 +70,12 @@
 //!    `x * scale + shift`), and `InputNormalization` std clamp `1e-10`.
 //! 4. L2-normalize the final `[DIM]` embedding (a zero norm is an error, never `NaN`).
 
+pub mod ecapa;
 pub mod fbank;
 
+pub use ecapa::EcapaTdnn;
+#[doc(hidden)]
+pub use ecapa::write_tiny_ecapa_dir;
 pub use fbank::{FbankConfig, FbankFrontend};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
