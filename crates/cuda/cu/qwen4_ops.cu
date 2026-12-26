@@ -2543,41 +2543,52 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_gdn_state_step_256(const
 
 // Fused `M == 1` GDN prep: `conv1d + SiLU + conv_state update` + in-register `Q/K L2-norm` + `(dec, beta)` in 1 launch!
 // Replaces `q4_gdn_conv_silu` + `q4_gdn_qk_norm_gb` (-48 launches/tok on Qwen3.5, -30 on Qwen4, zero Q/K HBM RMW!).
-// `grid = [2 * n_k_heads + n_v_heads + 1, 1, 1], block = [128, 1, 1]` (`d_state == 128`).
+// `grid = [2 * n_k_heads + n_v_heads + 1, m, 1], block = [128, 1, 1]` (`d_state == 128`). With `row_slot` set
+// each `blockIdx.y` row is an independent sequence (multi-slot decode); `d_state & 0x40000` = split `ba` layout.
 LF_KERNEL(q4_gdn_prep_m1, Q4GdnArgs) {
     __shared__ float sm[4];
     lf_pdl_wait();
     int wg = (int)blockIdx.x;
+    int row = (int)blockIdx.y;
     int nk = a.n_k_heads;
     int nv = a.n_v_heads;
     int n_heads_tot = 2 * nk + nv;
-    if (wg > n_heads_tot || a.m != 1 || (a.d_state & 0xFFFF) != 128) { lf_pdl_launch(); return; }
+    bool batched_row = a.row_slot != nullptr;
+    if (wg > n_heads_tot || !(a.m == 1 || batched_row) || (a.d_state & 0xFFFF) != 128) { lf_pdl_launch(); return; }
+    if (row >= a.m) { lf_pdl_launch(); return; }
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
+    bool split_qkvz = (a.d_state & 0x10000) != 0;
+    bool split_ba = (a.d_state & 0x40000) != 0;
+    uint32_t sl = batched_row ? (uint32_t)__ldg(a.row_slot + row) : a.frame[1];
 
     if (wg == n_heads_tot) {
         if (tid < nv) {
-            float b_raw = a.ba[tid];
-            float a_raw = a.ba[nv + tid] + a.ssm_dt[tid];
+            // `split_ba` stores `[m, nv]` beta then `[m, nv]` alpha; fused stores `[m, 2 * nv]`.
+            int64_t b_off = split_ba ? (int64_t)row * nv : (int64_t)row * 2 * nv;
+            int64_t a_off = split_ba ? (int64_t)(a.m + row) * nv : (int64_t)row * 2 * nv + nv;
+            float b_raw = a.ba[b_off + tid];
+            float a_raw = a.ba[a_off + tid] + a.ssm_dt[tid];
             float sp = (a_raw > 20.f) ? a_raw : log1pf(expf(a_raw));
-            a.gb[tid] = __expf(a.ssm_a[tid] * sp); // pre-exponentiated decay `dec`!
-            a.gb[nv + tid] = lf_sigmoid(b_raw);    // beta
+            int64_t gb_off = (int64_t)row * 2 * nv;
+            a.gb[gb_off + tid] = __expf(a.ssm_a[tid] * sp); // pre-exponentiated decay `dec`!
+            a.gb[gb_off + nv + tid] = lf_sigmoid(b_raw);    // beta
         }
         lf_pdl_launch();
         return;
     }
 
     int conv_dim = n_heads_tot * 128;
+    int qkvz_dim = split_qkvz ? conv_dim : (conv_dim + nv * 128);
     int c = wg * 128 + tid;
-    uint32_t src_slot = a.frame[1];
     int64_t snap_stride = (int64_t)a.n_gdn * conv_dim * 3;
-    int64_t sso = (int64_t)src_slot * snap_stride + (int64_t)a.gdn_idx * conv_dim * 3 + (int64_t)c * 3;
+    int64_t sso = (int64_t)sl * snap_stride + (int64_t)a.gdn_idx * conv_dim * 3 + (int64_t)c * 3;
 
     float h0 = a.conv_state[sso + 0], h1 = a.conv_state[sso + 1], h2 = a.conv_state[sso + 2];
     const float* cw = a.conv_w + (int64_t)c * 4;
-    float x = a.qkvz[c];
+    float x = a.qkvz[(int64_t)row * qkvz_dim + c];
     float y = lf_silu(h0 * cw[0] + h1 * cw[1] + h2 * cw[2] + x * cw[3]);
     a.conv_state[sso + 0] = h1;
     a.conv_state[sso + 1] = h2;
@@ -2590,19 +2601,23 @@ LF_KERNEL(q4_gdn_prep_m1, Q4GdnArgs) {
         float inv = rsqrtf(sm[0] + sm[1] + sm[2] + sm[3] + fabsf(a.eps));
         y *= inv;
     }
-    a.qkv_silu[c] = y;
+    a.qkv_silu[(int64_t)row * conv_dim + c] = y;
     lf_pdl_launch();
 }
 
 // Mega-fused `M == 1` GDN state update (`FP16` or `FP32` state) + per-head `RMSNorm * gate(z)` + `out_bf16 / Q8_1_16`!
 // Replaces `q4_gdn_state_step` + `q4_gdn_norm_gate_q8` (-48 launches/tok on Qwen3.5, -30 on Qwen4, ZERO `delta_out` HBM traffic!).
-// `grid = [n_v_heads, 1, 1], block = [512, 1, 1]` (16 warps x 8 rows/warp = all 128 rows of V-head `h` in 1 CTA!).
+// `grid = [n_v_heads, m, 1], block = [512, 1, 1]` (16 warps x 8 rows/warp = all 128 rows of V-head `h` in 1 CTA!);
+// with `row_slot` set each `blockIdx.y` row is an independent sequence (multi-slot decode).
 extern "C" __global__ __launch_bounds__(512, 2) void q4_gdn_state_norm_gate_m1(const __grid_constant__ Q4GdnArgs a) {
     __shared__ float s_o[128];
     __shared__ float sm[4];
     lf_pdl_wait();
     int h = (int)blockIdx.x;
-    if (h >= a.n_v_heads || a.m != 1 || (a.d_state & 0xFFFF) != 128) { lf_pdl_launch(); return; }
+    int row = (int)blockIdx.y;
+    bool batched_row = a.row_slot != nullptr;
+    if (h >= a.n_v_heads || !(a.m == 1 || batched_row) || (a.d_state & 0xFFFF) != 128) { lf_pdl_launch(); return; }
+    if (row >= a.m) { lf_pdl_launch(); return; }
 
     int tid = (int)threadIdx.x;
     int warp = tid >> 5; // 0..15
@@ -2615,18 +2630,19 @@ extern "C" __global__ __launch_bounds__(512, 2) void q4_gdn_state_norm_gate_m1(c
     int conv_dim = 2 * key_dim + val_dim;
     float scale = rsqrtf(128.f);
 
-    uint32_t src_slot = a.frame[1];
+    uint32_t sl = batched_row ? (uint32_t)__ldg(a.row_slot + row) : a.frame[1];
     int64_t snap_stride4 = (int64_t)a.n_gdn * a.n_v_heads * 128 * 32;
-    int64_t base4 = (int64_t)src_slot * snap_stride4 + ((int64_t)a.gdn_idx * a.n_v_heads + h) * 128 * 32;
+    int64_t base4 = (int64_t)sl * snap_stride4 + ((int64_t)a.gdn_idx * a.n_v_heads + h) * 128 * 32;
 
-    const float4* qkv4 = (const float4*)a.qkv_silu;
+    const float* qkv_silu_row = a.qkv_silu + (int64_t)row * conv_dim;
+    const float4* qkv4 = (const float4*)qkv_silu_row;
     float4 qv = qkv4[(khead * 128 >> 2) + lane];
     float4 kv = qkv4[((key_dim + khead * 128) >> 2) + lane];
-    float dec = a.gb[h];              // already expf(g) from `q4_gdn_prep_m1`!
-    float beta = a.gb[a.n_v_heads + h];
+    float dec = a.gb[(int64_t)row * 2 * a.n_v_heads + h];              // already expf(g) from `q4_gdn_prep_m1`!
+    float beta = a.gb[(int64_t)row * 2 * a.n_v_heads + a.n_v_heads + h];
 
     int j_start = warp * 8;
-    const float* v_head = a.qkv_silu + 2 * key_dim + h * 128;
+    const float* v_head = qkv_silu_row + 2 * key_dim + h * 128;
     float4 v0 = __ldg((const float4*)(v_head + j_start));
     float4 v1 = __ldg((const float4*)(v_head + j_start + 4));
     float v_arr[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
@@ -2677,12 +2693,12 @@ extern "C" __global__ __launch_bounds__(512, 2) void q4_gdn_state_norm_gate_m1(c
         float pos_eps = fabsf(a.eps);
         float sc = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.f / 128.f) + pos_eps);
         float zv = split_qkvz
-            ? a.qkvz[(int64_t)h * 128 + tid]
-            : a.qkvz[(int64_t)conv_dim + (int64_t)h * 128 + tid];
+            ? a.qkvz[(int64_t)row * val_dim + (int64_t)h * 128 + tid]
+            : a.qkvz[(int64_t)row * (conv_dim + val_dim) + (int64_t)conv_dim + (int64_t)h * 128 + tid];
         float gate_val = use_silu_gate ? lf_silu(zv) : lf_sigmoid(zv);
         float y = (s_o[tid] * sc * a.ssm_norm[tid]) * gate_val;
-        int64_t d_off = (int64_t)h * 128;
-        int64_t ds_off = (int64_t)h * 8 + warp * 2;
+        int64_t d_off = ((int64_t)row * a.n_v_heads + h) * 128;
+        int64_t ds_off = ((int64_t)row * a.n_v_heads + h) * 8 + warp * 2;
         q4_warp_store_bf16_q8(y, d_off + warp * 32, ds_off, a.out_bf16, a.out_q8, a.out_ds);
     }
     lf_pdl_launch();

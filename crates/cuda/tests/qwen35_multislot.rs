@@ -1,11 +1,14 @@
 #![cfg(feature = "cuda")]
-//! Task 2: multi-slot batched arena — `num_slots()` and `prefill_ragged_slots()` into per-slot KV/GDN
-//! state must reproduce the c=1 (`LUNATIC_SLOTS` unset) first token of each prompt.
+//! Multi-slot batched arena: `num_slots()` / `prefill_ragged_slots()` into per-slot KV/GDN state and
+//! batched decode waves (`step_batched_slots`, per-row GDN m1, chunked screened heads) must reproduce
+//! the c=1 (`LUNATIC_SLOTS` unset) tokens of each prompt.
 
 use anyhow::Result;
+mod common;
 use cuda::qwen35::Qwen35Cuda;
 use cuda::runtime::{init, Device};
 use cuda::CudaSampleCfg;
+use quant::Canonical;
 use std::path::Path;
 
 fn put_u32(v: &mut Vec<u8>, x: u32) {
@@ -28,6 +31,25 @@ fn put_kv_u32(v: &mut Vec<u8>, k: &str, val: u32) {
     put_u32(v, 4);
     put_u32(v, val);
 }
+fn put_kv_u32_arr(v: &mut Vec<u8>, k: &str, vals: &[u32]) {
+    put_str(v, k);
+    put_u32(v, 9);
+    put_u32(v, 4);
+    put_u64(v, vals.len() as u64);
+    for &x in vals {
+        put_u32(v, x);
+    }
+}
+fn put_kv_bool_arr(v: &mut Vec<u8>, k: &str, vals: &[bool]) {
+    put_str(v, k);
+    put_u32(v, 9);
+    put_u32(v, 7);
+    put_u64(v, vals.len() as u64);
+    for &b in vals {
+        v.push(u8::from(b));
+    }
+}
+
 fn put_kv_f32(v: &mut Vec<u8>, k: &str, val: f32) {
     put_str(v, k);
     put_u32(v, 6);
@@ -97,6 +119,12 @@ fn f32_bytes(ne: usize, seed: u64, scale: f32, bias: f32) -> Vec<u8> {
     bytemuck::cast_slice(&vals).to_vec()
 }
 
+fn qbytes(c: Canonical, ne: usize, seed: u64) -> Vec<u8> {
+    let be = c.block_elems() as usize;
+    assert_eq!(ne % be, 0, "ne={ne} not divisible by block_elems={be}");
+    common::finite_quant_blocks(c, ne / be, seed)
+}
+
 fn push_mat(
     ts: &mut Vec<TensorDef>,
     sd: &mut u64,
@@ -112,6 +140,8 @@ fn push_mat(
     match ty {
         0 => ts.push(TensorDef { name, dims, ty: 0, bytes: f32_bytes(ne, *sd, scale, 0.0) }),
         30 => ts.push(TensorDef { name, dims, ty: 30, bytes: bf16_bytes(ne, *sd, scale) }),
+        8 => ts.push(TensorDef { name, dims, ty: 8, bytes: qbytes(Canonical::Q8, ne, *sd) }),
+        14 => ts.push(TensorDef { name, dims, ty: 14, bytes: qbytes(Canonical::Q6K, ne, *sd) }),
         other => panic!("unsupported toy matrix ty {other}"),
     }
 }
@@ -168,7 +198,7 @@ fn push_t3_trunk_norm_and_gdn(
     push_vec(ts, sd, pfx("post_attention_norm.weight"), h, 0.1, 1.0);
 }
 
-fn build_dense_qwen35_toy(path: &Path, vocab: usize) -> Result<()> {
+fn build_dense_qwen35_toy(path: &Path, vocab: usize, out_ty: u32) -> Result<()> {
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
     macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
@@ -196,7 +226,7 @@ fn build_dense_qwen35_toy(path: &Path, vocab: usize) -> Result<()> {
     let mut sd = 3000u64;
     push_mat(&mut ts, &mut sd, "token_embd.weight".into(), vocab, T3_H, 30, 0.12);
     push_vec(&mut ts, &mut sd, "output_norm.weight".into(), T3_H, 0.1, 1.0);
-    push_mat(&mut ts, &mut sd, "output.weight".into(), vocab, T3_H, 0, 20.0);
+    push_mat(&mut ts, &mut sd, "output.weight".into(), vocab, T3_H, out_ty, 20.0);
     let h = T3_H;
     for il in 0..T3_LAYERS {
         let pfx = |s: &str| format!("blk.{il}.{s}");
@@ -234,6 +264,10 @@ impl Drop for EnvGuard {
     }
 }
 
+/// `LUNATIC_SLOTS` is process-wide and the tests in this binary run in parallel; every test that opens
+/// an engine takes this lock for its whole body.
+static SLOTS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn gpu_ready(req: bool) -> bool {
     if let Err(e) = init() {
         if req {
@@ -256,9 +290,10 @@ fn prefill_ragged_two_slots_matches_c1_first_token() -> Result<()> {
     if !gpu_ready(req) {
         return Ok(());
     }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("toy.gguf");
-    build_dense_qwen35_toy(&path, 512)?;
+    build_dense_qwen35_toy(&path, 512, 0)?;
     let g = gguf::Gguf::open(&path)?;
     let sc_path = path.with_extension("qsc");
     sidecar::build(&g, &sc_path, 4096)?;
@@ -303,5 +338,433 @@ fn prefill_ragged_two_slots_matches_c1_first_token() -> Result<()> {
     eng.reset_seq_slot(1)?;
     let got_d = eng.prefill_ragged_slots(&[(1, prompt_d.as_slice(), Some((sample, seed)))])?;
     assert_eq!(got_d, vec![ref_d], "sampled row in a reused slot must equal the c=1 sampled first token");
+    Ok(())
+}
+
+fn build_sidecar(path: &Path) -> Result<()> {
+    let g = gguf::Gguf::open(path)?;
+    let sc_path = path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    Ok(())
+}
+
+fn build_dflash_toy(path: &Path, h: usize, n_ff: usize, target_layers: &[u32], block_size: usize) -> Result<()> {
+    let nh = 2usize;
+    let nkv = 1usize;
+    let hd = 128usize;
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "dflash"));
+    kv!(put_kv_u32(&mut kv, "dflash.block_count", 1));
+    kv!(put_kv_u32(&mut kv, "dflash.embedding_length", h as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.feed_forward_length", n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.head_count", nh as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.head_count_kv", nkv as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.rope.dimension_count", 64));
+    kv!(put_kv_f32(&mut kv, "dflash.rope.freq_base", 1_000_000.0));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.sliding_window", 64));
+    kv!(put_kv_bool_arr(&mut kv, "dflash.attention.sliding_window_pattern", &[true]));
+    kv!(put_kv_u32(&mut kv, "dflash.block_size", block_size as u32));
+    kv!(put_kv_u32_arr(&mut kv, "dflash.target_layers", target_layers));
+    kv!(put_kv_u32(&mut kv, "tokenizer.ggml.mask_token_id", 3));
+
+    let mut ts = Vec::new();
+    let mut sd = 6000u64;
+    let taps = target_layers.len() * h;
+    push_mat(&mut ts, &mut sd, "fc.weight".into(), h, taps, 0, 0.05);
+    push_vec(&mut ts, &mut sd, "enc.output_norm.weight".into(), h, 0.1, 1.0);
+    push_vec(&mut ts, &mut sd, "output_norm.weight".into(), h, 0.1, 1.0);
+    let pfx = |s: &str| format!("blk.0.{s}");
+    push_vec(&mut ts, &mut sd, pfx("attn_norm.weight"), h, 0.1, 1.0);
+    push_vec(&mut ts, &mut sd, pfx("ffn_norm.weight"), h, 0.1, 1.0);
+    push_vec(&mut ts, &mut sd, pfx("attn_q_norm.weight"), hd, 0.1, 1.0);
+    push_vec(&mut ts, &mut sd, pfx("attn_k_norm.weight"), hd, 0.1, 1.0);
+    push_mat(&mut ts, &mut sd, pfx("attn_q.weight"), nh * hd, h, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("attn_k.weight"), nkv * hd, h, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("attn_v.weight"), nkv * hd, h, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("attn_output.weight"), h, nh * hd, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("ffn_gate.weight"), n_ff, h, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("ffn_up.weight"), n_ff, h, 0, 0.05);
+    push_mat(&mut ts, &mut sd, pfx("ffn_down.weight"), h, n_ff, 0, 0.05);
+    write_gguf(path, &kv, n_kv, &ts)
+}
+
+/// Three prompts of lengths `[7, 33, 120]` so a prefill crosses `chunk = 32` twice; each prompt's
+/// token stream is distinct.
+fn t3_prompts() -> Vec<Vec<u32>> {
+    [7usize, 33, 120]
+        .iter()
+        .map(|&n| (0..n).map(|i| ((3 + i * 7 + n * 11) % 512) as u32).collect())
+        .collect()
+}
+
+fn open_c1(path: &Path, with_mtp: bool) -> Result<Qwen35Cuda> {
+    let _one = EnvGuard::unset("LUNATIC_SLOTS");
+    let g = gguf::Gguf::open(path)?;
+    let sc = sidecar::Sidecar::open(&path.with_extension("qsc"))?;
+    Qwen35Cuda::open_on_device_with_path(Device::get(0)?, &g, &sc, 512, 32, with_mtp, Some(path))
+}
+
+fn open_batch(path: &Path, slots: &str) -> Result<Qwen35Cuda> {
+    let _n = EnvGuard::set("LUNATIC_SLOTS", slots);
+    let g = gguf::Gguf::open(path)?;
+    let sc = sidecar::Sidecar::open(&path.with_extension("qsc"))?;
+    Qwen35Cuda::open_on_device_with_path(Device::get(0)?, &g, &sc, 512, 32, false, Some(path))
+}
+
+/// Run `t3_prompts()` through one batched wave: prefill the three slots in `prefill_order`, then run
+/// `n_steps` greedy batched decode steps in `step_order`. Returns the per-slot token sequences
+/// (`1 + n_steps` tokens each, indexed by slot).
+fn batched_three_slot_sequences(
+    path: &Path,
+    prefill_order: [usize; 3],
+    step_order: [usize; 3],
+    n_steps: usize,
+) -> Result<Vec<Vec<u32>>> {
+    let prompts = t3_prompts();
+    let mut eng = open_batch(path, "4")?;
+    let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> =
+        prefill_order.iter().map(|&s| (s, prompts[s].as_slice(), None)).collect();
+    let first = eng.prefill_ragged_slots(&reqs)?;
+    let mut seqs: Vec<Vec<u32>> = vec![Vec::new(); 3];
+    let mut toks = vec![0u32; 3];
+    let mut pos = vec![0usize; 3];
+    for (i, &s) in prefill_order.iter().enumerate() {
+        seqs[s].push(first[i]);
+    }
+    for s in 0..3 {
+        toks[s] = seqs[s][0];
+        pos[s] = prompts[s].len();
+    }
+    for _ in 0..n_steps {
+        let slots = step_order.to_vec();
+        let row_toks: Vec<u32> = step_order.iter().map(|&s| toks[s]).collect();
+        let row_pos: Vec<usize> = step_order.iter().map(|&s| pos[s]).collect();
+        let next = eng.step_batched_slots(&slots, &row_toks, &row_pos, &[None; 3])?;
+        for (i, &s) in step_order.iter().enumerate() {
+            seqs[s].push(next[i]);
+            toks[s] = next[i];
+            pos[s] += 1;
+        }
+    }
+    Ok(seqs)
+}
+
+/// Three prompt slots of lengths `[7, 33, 120]` through 16 batched decode steps must emit the exact
+/// c=1 `generate_stream(prompt, 17, None, …)` sequence for every slot.
+#[test]
+fn batched_decode_matches_c1_greedy() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let prompts = t3_prompts();
+    let mut refs: Vec<Vec<u32>> = Vec::new();
+    {
+        let mut eng = open_c1(&path, false)?;
+        assert_eq!(eng.num_slots(), 1);
+        for p in &prompts {
+            eng.reset()?;
+            let mut out = Vec::new();
+            eng.generate_stream(p, 17, None, &mut |t| {
+                out.push(t);
+                true
+            })?;
+            assert_eq!(out.len(), 17);
+            refs.push(out);
+        }
+    }
+    let got = batched_three_slot_sequences(&path, [0, 1, 2], [0, 1, 2], 16)?;
+    for (s, p) in prompts.iter().enumerate() {
+        assert_eq!(
+            got[s], refs[s],
+            "slot {s} (prompt len {}) batched wave must match the c=1 greedy sequence",
+            p.len()
+        );
+    }
+    Ok(())
+}
+
+/// Prefilling in order `[2,0,1]` and stepping in order `[1,2,0]` must not change any slot's tokens.
+#[test]
+fn batched_decode_permutation_invariance() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let a = batched_three_slot_sequences(&path, [0, 1, 2], [0, 1, 2], 16)?;
+    let b = batched_three_slot_sequences(&path, [2, 0, 1], [1, 2, 0], 16)?;
+    assert_eq!(a, b, "slot order must not change any token");
+    Ok(())
+}
+
+/// A slot re-admitted after `reset_seq_slot` must behave like a fresh c=1 run of its new prompt.
+#[test]
+fn slot_reset_and_reuse() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let prompts = t3_prompts();
+    let new_prompt: Vec<u32> = (0..45).map(|i| ((17 + i * 13) % 512) as u32).collect();
+
+    let batched_seq = {
+        let mut eng = open_batch(&path, "4")?;
+        let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> =
+            (0..3).map(|s| (s, prompts[s].as_slice(), None)).collect();
+        let mut toks = eng.prefill_ragged_slots(&reqs)?;
+        let mut pos: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+        for _ in 0..4 {
+            toks = eng.step_batched_slots(&[0, 1, 2], &toks, &pos, &[None; 3])?;
+            for p in pos.iter_mut() {
+                *p += 1;
+            }
+        }
+        eng.reset_seq_slot(1)?;
+        let f = eng.prefill_ragged_slots(&[(1, new_prompt.as_slice(), None)])?;
+        let mut seq = vec![f[0]];
+        let mut tok = f[0];
+        let mut p1 = new_prompt.len();
+        for _ in 0..4 {
+            let next = eng.step_batched_slots(&[1], &[tok], &[p1], &[None])?;
+            seq.push(next[0]);
+            tok = next[0];
+            p1 += 1;
+        }
+        seq
+    };
+
+    let fresh = {
+        let mut eng = open_c1(&path, false)?;
+        eng.reset()?;
+        let mut out = Vec::new();
+        eng.generate_stream(&new_prompt, 5, None, &mut |t| {
+            out.push(t);
+            true
+        })?;
+        out
+    };
+    assert_eq!(batched_seq, fresh, "reused slot 1 must match a fresh c=1 run of the new prompt");
+    Ok(())
+}
+
+/// `samples = [None, Some(cfg), None]` waves are deterministic from the same seeds, and the greedy
+/// rows equal the same wave when the sampled row is given `temp: 0.0` (both take `Head::AllLogits`).
+fn mixed_wave(path: &Path, sample_cfg: CudaSampleCfg) -> Result<Vec<Vec<u32>>> {
+    let prompts = t3_prompts();
+    let seed = 42u64;
+    let samples = vec![None, Some((sample_cfg, seed)), None];
+    let mut eng = open_batch(path, "4")?;
+    let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = vec![
+        (0, prompts[0].as_slice(), None),
+        (1, prompts[1].as_slice(), Some((sample_cfg, seed))),
+        (2, prompts[2].as_slice(), None),
+    ];
+    let first = eng.prefill_ragged_slots(&reqs)?;
+    let mut seqs: Vec<Vec<u32>> = (0..3).map(|s| vec![first[s]]).collect();
+    let mut toks = first;
+    let mut pos: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+    for _ in 0..8 {
+        let next = eng.step_batched_slots(&[0, 1, 2], &toks, &pos, &samples)?;
+        for s in 0..3 {
+            seqs[s].push(next[s]);
+        }
+        toks = next;
+        for p in pos.iter_mut() {
+            *p += 1;
+        }
+    }
+    Ok(seqs)
+}
+
+#[test]
+fn mixed_greedy_and_sampled_rows() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let sampled = CudaSampleCfg { temp: 0.8, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let a = mixed_wave(&path, sampled)?;
+    let b = mixed_wave(&path, sampled)?;
+    assert_eq!(a, b, "same seeds must reproduce the same mixed greedy/sampled wave");
+    let greedy = CudaSampleCfg { temp: 0.0, ..sampled };
+    let c = mixed_wave(&path, greedy)?;
+    assert_eq!(a[0], c[0], "greedy row 0 must match the temp-0.0 AllLogits wave");
+    assert_eq!(a[2], c[2], "greedy row 2 must match the temp-0.0 AllLogits wave");
+    Ok(())
+}
+
+/// A batched wave must not clobber the c=1 arena: a lone greedy request keeps its prefix anchor and
+/// its DFlash draft after batched waves ran beside it.
+#[test]
+fn c1_prefix_and_draft_survive_batched_wave() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    let draft_path = tmp.path().join("dflash.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_dflash_toy(&draft_path, T3_H, T3_FF, &[1], 8)?;
+    build_sidecar(&path)?;
+
+    let g = gguf::Gguf::open(&path)?;
+    let sc = sidecar::Sidecar::open(&path.with_extension("qsc"))?;
+    let mut eng = {
+        let _n = EnvGuard::set("LUNATIC_SLOTS", "4");
+        Qwen35Cuda::open_on_device_with_path(Device::get(0)?, &g, &sc, 512, 32, false, Some(&path))?
+    };
+    eng.attach_dflash(&draft_path, &g, &sc)?;
+
+    let prompts = t3_prompts();
+    let run_batched_wave = |eng: &mut Qwen35Cuda| -> Result<()> {
+        let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> =
+            vec![(0, prompts[0].as_slice(), None), (1, prompts[2].as_slice(), None)];
+        let mut toks = eng.prefill_ragged_slots(&reqs)?;
+        let mut pos = vec![prompts[0].len(), prompts[2].len()];
+        for _ in 0..4 {
+            toks = eng.step_batched_slots(&[0, 1], &toks, &pos, &[None, None])?;
+            for p in pos.iter_mut() {
+                *p += 1;
+            }
+        }
+        Ok(())
+    };
+
+    run_batched_wave(&mut eng)?;
+
+    let p1: Vec<u32> = (0..24).map(|i| ((5 + i * 11) % 512) as u32).collect();
+    let hit0 = eng.restore_prefix_or_reset(&p1, false)?;
+    assert_eq!(hit0, 0, "cold c=1 turn must miss the prefix cache after a batched wave");
+    let mut out1 = Vec::new();
+    eng.generate_stream(&p1, 4, None, &mut |t| {
+        out1.push(t);
+        true
+    })?;
+    assert_eq!(out1.len(), 4);
+
+    run_batched_wave(&mut eng)?;
+
+    let mut p2 = p1.clone();
+    p2.extend_from_slice(&[77, 88, 91, 101, 123, 145]);
+    let hit = eng.restore_prefix_or_reset(&p2, false)?;
+    assert_eq!(eng.last_prefix_hit, hit);
+    assert!(hit > 0, "c=1 prefix anchor must survive a batched wave (hit={hit})");
+    let mut out2 = Vec::new();
+    let st = eng.generate_stream(&p2[hit..], 4, None, &mut |t| {
+        out2.push(t);
+        true
+    })?;
+    assert_eq!(out2.len(), 4);
+    assert!(st.drafted > 0, "the DFlash draft must stay attached to c=1 after a batched wave");
+    Ok(())
+}
+
+/// A `Q8_0` (`Q8P`) and a `Q6_K` (`Q6KP`) lm head at 20 batched rows: the chunked screened greedy
+/// head (16-row screen chunks) and the 4-row chunked `Head::AllLogits` head must match c=1 `step_m1`.
+#[test]
+fn screened_q8p_and_q6kp_batched_head_matches_m1() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _no_q6kp = EnvGuard::unset("LUNATIC_NO_Q6KP");
+    let _no_q8p = EnvGuard::unset("LUNATIC_NO_Q8P");
+    let tmp = tempfile::tempdir()?;
+    for (out_ty, label, expect_q8) in [(8u32, "q8p", true), (14u32, "q6kp", false)] {
+        let dir = tmp.path().join(label);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("toy.gguf");
+        build_dense_qwen35_toy(&path, 16384, out_ty)?;
+        build_sidecar(&path)?;
+        let prompts: Vec<Vec<u32>> = (0..20)
+            .map(|s| (0..(6 + s % 5)).map(|i| ((3 + s * 97 + i * 131) % 16384) as u32).collect())
+            .collect();
+
+        // c=1 references: prefill each prompt cold, then one `step_m1`.
+        let mut refs = Vec::with_capacity(prompts.len());
+        {
+            let mut eng = open_c1(&path, false)?;
+            if expect_q8 {
+                assert!(eng.lm_head_is_q8p(), "{label}: Q8P should be enabled");
+            } else {
+                assert!(eng.lm_head_is_q6kp(), "{label}: Q6KP should be enabled");
+            }
+            for p in &prompts {
+                eng.reset()?;
+                let t0 = eng.prefill(p, false)?;
+                refs.push(eng.step_m1(t0, p.len())?);
+            }
+        }
+
+        let mut eng = open_batch(&path, "20")?;
+        assert_eq!(eng.num_slots(), 20);
+        if expect_q8 {
+            assert!(eng.lm_head_is_q8p(), "{label}: Q8P should be enabled");
+        } else {
+            assert!(eng.lm_head_is_q6kp(), "{label}: Q6KP should be enabled");
+        }
+        let slots: Vec<usize> = (0..20).collect();
+        let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> =
+            prompts.iter().enumerate().map(|(s, p)| (s, p.as_slice(), None)).collect();
+        let first = eng.prefill_ragged_slots(&reqs)?;
+        let pos: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+        let next = eng.step_batched_slots(&slots, &first, &pos, &vec![None; 20])?;
+        for s in 0..20 {
+            assert_eq!(
+                next[s], refs[s],
+                "{label}: slot {s} chunked screened argmax must equal the c=1 `step_m1` argmax"
+            );
+        }
+
+        // All-sampled 8-row wave (`temp: 0.0` draws the argmax): exercises `Head::AllLogits` on the
+        // repacked head, which chunks `w_output` GEMMs by 4 rows.
+        let cfg = CudaSampleCfg { temp: 0.0, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        for s in 0..8 {
+            eng.reset_seq_slot(s)?;
+        }
+        let reqs8: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = prompts[..8]
+            .iter()
+            .enumerate()
+            .map(|(s, p)| (s, p.as_slice(), Some((cfg, 7u64 + s as u64))))
+            .collect();
+        let first8 = eng.prefill_ragged_slots(&reqs8)?;
+        let slots8: Vec<usize> = (0..8).collect();
+        let pos8: Vec<usize> = prompts[..8].iter().map(|p| p.len()).collect();
+        let samples8: Vec<Option<(CudaSampleCfg, u64)>> =
+            (0..8).map(|s| Some((cfg, 7u64 + s as u64))).collect();
+        let next8 = eng.step_batched_slots(&slots8, &first8, &pos8, &samples8)?;
+        for s in 0..8 {
+            assert_eq!(
+                next8[s], refs[s],
+                "{label}: temp-0.0 sampled row {s} (chunked `Head::AllLogits`) must equal c=1 `step_m1`"
+            );
+        }
+    }
     Ok(())
 }
