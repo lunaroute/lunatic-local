@@ -455,6 +455,8 @@ impl CaramelModel {
         Ok(vel)
     }
 
+    /// Test hook: one block of `prefix` on caller-supplied rows with fresh caches; returns
+
     /// Patch encoder + `enc_to_lm_proj`: the LM input embedding for one predicted patch `[4*64]`.
     pub fn patch_embedding(&self, pred: &[f32]) -> Result<Vec<f32>> {
         let e = &self.weights.cfg.encoder;
@@ -541,7 +543,6 @@ impl CaramelModel {
         Ok(ArStep { stop_logits, lm_h: nlm_q.clone(), res_h: r, emb, nlm_q })
     }
 }
-
 
 #[cfg(test)]
 mod tests {

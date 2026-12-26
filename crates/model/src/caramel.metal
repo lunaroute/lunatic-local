@@ -35,55 +35,118 @@ inline float silu(float x) { return x / (1.0f + exp(-x)); }
 
 // =========================================================================
 // OP 0: out = x . W^T (+ bias) with x at A[o0] (rows M, stride n4), out at A[o1] (stride n5),
-// bias at A[o2]. bufs: [A(f32 arena), W(bf16), A again as the bias binding],
-// push: n0=K n1=N n2=M n3=has_bias n4=x_stride n5=out_stride o0=x o1=out o2=bias
+// bias at A[o2]. n3 bit 0: has bias; bit 1: accumulate into out (x += ...).
+// bufs: [A(f32 arena), W(bf16), A again as the bias binding],
+// push: n0=K n1=N n2=M n3=flags n4=x_stride n5=out_stride o0=x o1=out o2=bias
 // tg=256; grid = ceil(N/8) when M == 1, else ceil(N/64)
 // =========================================================================
 #if OP == 0
 kernel void main0(device float *A [[buffer(0)]], device const uchar *w [[buffer(1)]],
                   device const float *bias [[buffer(2)]], constant Params &p [[buffer(3)]],
                   uint t [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+    // Activations tile [m][k] (rows of KCH halves); weights tile [k][n] so the MMA loads B directly.
     threadgroup half xs[MT][KCH];
-    threadgroup ushort ws[NT][KCH];
+    threadgroup half ws[KCH][NT];
     device const float *x = A + p.o0;
     device float *out = A + p.o1;
     const uint K = p.n0, N = p.n1, M = p.n2, nl = t / 4, sub = t % 4;
     if (M == 1) {
-        // One simdgroup per output row: lane sums K elements l, l+32, ..., then simd_sum.
+        // One simdgroup per output row: lane sums K elements l, l+32, ... then simd_sum.
         const uint r = tg.x * 8 + (t >> 5), lane = t & 31, r0 = tg.x * 8;
         float acc = 0.0f;
         for (uint c = 0; c < K; c += KCH) {
             const uint kc = min(KCH, K - c);
-            for (uint i = t; i < 8 * KCH; i += 256) ws[i / KCH][i % KCH] = *reinterpret_cast<device const ushort *>(w + (((size_t)(r0 + i / KCH)) * K + c + i % KCH) * 2);
+            for (uint i = t; i < 8 * KCH; i += 256) ws[i % KCH][i / KCH] = half(bf(*reinterpret_cast<device const ushort *>(w + (((size_t)(r0 + i / KCH)) * K + c + i % KCH) * 2)));
             for (uint i = t; i < KCH; i += 256) xs[0][i] = half(x[c + i]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            threadgroup const ushort *wr = ws[t >> 5];
-            for (uint k = lane; k < kc; k += 32) acc += bf(wr[k]) * float(xs[0][k]);
+            const uint rn = t >> 5;
+            for (uint k = lane; k < kc; k += 32) acc += float(ws[k][rn]) * float(xs[0][k]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         acc = simd_sum(acc);
-        if (lane == 0 && r < N) out[r] = acc + ((p.n3 & 1u) ? bias[p.o2 + r] : 0.0f);
+        if (lane == 0 && r < N) {
+            const float v = acc + ((p.n3 & 1u) ? bias[p.o2 + r] : 0.0f);
+            out[r] = (p.n3 & 2u) ? out[r] + v : v; // bit 1: accumulate into out
+        }
         return;
     }
-    const uint n0 = tg.x * NT;
-    float acc[(MT + 3) / 4];
-    for (uint m = sub; m < M; m += 4) acc[(m - sub) / 4] = ((p.n3 & 1u) && n0 + nl < N) ? bias[p.o2 + n0 + nl] : 0.0f;
-    for (uint c = 0; c < K; c += KCH) {
-        const uint kc = min(KCH, K - c);
-        for (uint i = t; i < NT * KCH; i += 256) ws[i / KCH][i % KCH] = *reinterpret_cast<device const ushort *>(w + (((size_t)(n0 + i / KCH)) * K + c + i % KCH) * 2);
-        for (uint i = t; i < M * KCH; i += 256) xs[i / KCH][i % KCH] = (i % KCH < kc) ? half(x[(size_t)(i / KCH) * p.n4 + c + i % KCH]) : 0.0h;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint m = sub; m < M; m += 4) {
-            float a = 0.0f;
-            threadgroup const half *xr = xs[m];
-            threadgroup const ushort *wr = ws[nl];
-            for (uint k = 0; k < kc; k++) a += bf(wr[k]) * float(xr[k]);
-            acc[(m - sub) / 4] += a;
+    // MMA path (dory2.metal OP 13 idiom): A = weight rows [RW][k], B = activations [BN][k]
+    // (loaded transposed), acc[rw][tok]. One threadgroup = 8 simdgroups covering 32 weight
+    // rows x 64 token rows; token blocks of 64 are looped inside the kernel.
+    constexpr uint RW = 32;  // weight rows per threadgroup
+    constexpr uint BN = 64;  // activation rows per pass
+    constexpr uint SG_M = 2, SG_N = 4; // simdgroup grid over (weight rows, tokens)
+    constexpr uint SUB_M = RW / SG_M, SUB_N = BN / SG_N;
+    constexpr uint RM8 = SUB_M / 8, CN8 = SUB_N / 8;
+    constexpr uint STRIDE = KCH;
+    threadgroup half sh_a[RW * STRIDE];
+    threadgroup half sh_b[BN * STRIDE];
+    const uint sg = t >> 5, lane = t & 31;
+    const uint r_base = tg.x * RW;
+    for (uint n_base = 0; n_base < M; n_base += BN) {
+        const uint m_off = (sg % SG_M) * SUB_M;   // weight-row offset of this simdgroup
+        const uint n_off = (sg / SG_M) * SUB_N;   // token offset of this simdgroup
+        simdgroup_float8x8 acc[RM8][CN8];
+        #pragma unroll
+        for (uint r = 0; r < RM8; ++r)
+            #pragma unroll
+            for (uint c = 0; c < CN8; ++c)
+                acc[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint k0 = 0; k0 < K; k0 += KCH) {
+            const uint kc = min(KCH, K - k0);
+            // Weights: 32 rows (n) x KCH, bf16 -> half.
+            for (uint i = t; i < RW * KCH; i += 256) {
+                const uint n = i / KCH, k = i % KCH;
+                sh_a[n * STRIDE + k] = (r_base + n < N && k < kc) ? half(bf(*reinterpret_cast<device const ushort *>(w + (((size_t)(r_base + n)) * K + k0 + k) * 2))) : 0.0h;
+            }
+            // Activations: BN rows (m) x KCH.
+            for (uint i = t; i < BN * KCH; i += 256) {
+                const uint m = i / KCH, k = i % KCH;
+                sh_b[m * STRIDE + k] = (n_base + m < M && k < kc) ? half(x[(size_t)(n_base + m) * p.n4 + k0 + k]) : 0.0h;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint ks = 0; ks < KCH / 8; ++ks) {
+                simdgroup_half8x8 ma[RM8];
+                #pragma unroll
+                for (uint r = 0; r < RM8; ++r)
+                    simdgroup_load(ma[r], sh_a + (m_off + r * 8u) * STRIDE + ks * 8u, STRIDE, ulong2(0, 0), false);
+                #pragma unroll
+                for (uint c = 0; c < CN8; ++c) {
+                    simdgroup_half8x8 mb;
+                    simdgroup_load(mb, sh_b + (n_off + c * 8u) * STRIDE + ks * 8u, STRIDE, ulong2(0, 0), true);
+                    #pragma unroll
+                    for (uint r = 0; r < RM8; ++r)
+                        simdgroup_multiply_accumulate(acc[r][c], ma[r], mb, acc[r][c]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup float *sg_stg = reinterpret_cast<threadgroup float *>(sh_a) + sg * 64u;
+        const uint sub_col = lane >> 2u;
+        const uint sub_r2 = (lane & 3u) * 2u;
+        for (uint c = 0; c < CN8; ++c) {
+            const uint tok = n_base + n_off + c * 8u + sub_col;
+            for (uint r = 0; r < RM8; ++r) {
+                simdgroup_store(acc[r][c], sg_stg, 8u, ulong2(0, 0), true);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (tok < M) {
+                    const uint row0 = r_base + m_off + r * 8u + sub_r2;
+                    if (row0 < N) {
+                        const float v = sg_stg[sub_col * 8u + sub_r2] + ((p.n3 & 1u) ? bias[p.o2 + row0] : 0.0f);
+                        device float *o = out + (size_t)tok * p.n5 + row0;
+                        if (p.n3 & 2u) *o += v; else *o = v;
+                    }
+                    if (row0 + 1u < N) {
+                        const float v = sg_stg[sub_col * 8u + sub_r2 + 1u] + ((p.n3 & 1u) ? bias[p.o2 + row0 + 1u] : 0.0f);
+                        device float *o = out + (size_t)tok * p.n5 + row0 + 1u;
+                        if (p.n3 & 2u) *o += v; else *o = v;
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (n0 + nl < N) {
-        for (uint m = sub; m < M; m += 4) out[(size_t)m * p.n5 + n0 + nl] = acc[(m - sub) / 4];
     }
 }
 
@@ -133,33 +196,36 @@ kernel void main0(device float *A [[buffer(0)]], device const float *c [[buffer(
 }
 
 // =========================================================================
-// OP 3: write k,v rows [M][256] at A[o0], A[o1] into caches at A[o2], A[o3] at slots U[o4 + m]
-// grid = M, tg = 256
+// OP 3: write k,v rows [M][256] (arena A0 at o0 / o1) into caches: k -> B1[o2 + slot*256],
+//       v -> B2[o3 + slot*256], slot = U[o4 + m]. bufs: [A0, B1, B2, U]. grid = M, tg = 256
 // =========================================================================
 #elif OP == 3
-kernel void main0(device float *A [[buffer(0)]], device const uint *U [[buffer(1)]],
-                  constant Params &p [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
-                  uint t [[thread_index_in_threadgroup]]) {
-    const size_t dst = (size_t)U[p.o4 + g] * 256;
-    A[p.o2 + dst + t] = A[p.o0 + (size_t)g * 256 + t];
-    A[p.o3 + dst + t] = A[p.o1 + (size_t)g * 256 + t];
+kernel void main0(device const float *A0 [[buffer(0)]], device float *B1 [[buffer(1)]], device float *B2 [[buffer(2)]],
+                  device const uint *U [[buffer(3)]], constant Params &p [[buffer(4)]],
+                  uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    const size_t dst = p.o2 + (size_t)U[p.o4 + g] * 256;
+    B1[dst + t] = A0[p.o0 + (size_t)g * 256 + t];
+    B2[p.o3 + (size_t)U[p.o4 + g] * 256 + t] = A0[p.o1 + (size_t)g * 256 + t];
 }
 
 // =========================================================================
-// OP 4: causal attention over a cache. q[M][2048] at A[o0]; row i attends keys j <= U[o4 + i]
-// in kc at A[o1] / vc at A[o2] ([slots][256]); out[M][2048] at A[o3]. push: n0=M
+// OP 4: causal attention over a cache. q[M][2048] at A0[o0]; row i attends keys j <= U[o4 + i]
+//       in kc = B1[o1 + (i/n2)*n1 + j*256], vc = B2[o3 + (i/n2)*n1 + j*256]; out[M][2048] at A0[o2].
+//       bufs: [A0, B1, B2, U], push: n0=M n1=per-sequence cache stride n2=rows per sequence (0/1 = one each)
+//       o1=k cache offset o3=v cache offset o4=aux slots index
 // grid = M * 16 (one simdgroup per head), tg = 32
 // =========================================================================
 #elif OP == 4
-kernel void main0(device float *A [[buffer(0)]], device const uint *U [[buffer(1)]],
-                  constant Params &p [[buffer(2)]], uint lane [[thread_index_in_threadgroup]],
+kernel void main0(device const float *A0 [[buffer(0)]], device const float *B1 [[buffer(1)]],
+                  device const float *B2 [[buffer(2)]], device const uint *U [[buffer(3)]],
+                  constant Params &p [[buffer(4)]], uint lane [[thread_index_in_threadgroup]],
                   uint g [[threadgroup_position_in_grid]]) {
     const uint m = g / 16, h = g % 16, kh = h / 8;
-    device const float *qr = A + p.o0 + (size_t)m * 2048 + h * HD;
-    device const float *kc = A + p.o1, *vc = A + p.o2;
+    device const float *qr = A0 + p.o0 + (size_t)m * 2048 + h * HD;
+    // Rows sharing one sequence (tokens of the same take/branch) share one cache block.
+    device const float *kc = B1 + p.o1 + (size_t)(m / max(p.n2, 1u)) * p.n1, *vc = B2 + p.o3 + (size_t)(m / max(p.n2, 1u)) * p.n1;
     const uint n = U[p.o4 + m] + 1;
     const float scale = 1.0f / sqrt(128.0f);
-    // Lanes split the keys; each lane computes the full 128-dim dot for its keys.
     float best = -INFINITY;
     for (uint j = lane; j < n; j += 32) {
         device const float *kr = kc + (size_t)j * 256 + kh * HD;
@@ -181,9 +247,8 @@ kernel void main0(device float *A [[buffer(0)]], device const uint *U [[buffer(1
         device const float *vr = vc + (size_t)j * 256 + kh * HD;
         for (uint i = 0; i < HD; i++) acc[i] += e * vr[i];
     }
-    // Each lane holds the value sum over its keys; reduce across the 32 lanes.
     const float inv = 1.0f / simd_sum(total);
-    device float *o = A + p.o3 + (size_t)m * 2048 + h * HD;
+    device float *o = const_cast<device float *>(A0) + p.o2 + (size_t)m * 2048 + h * HD;
     for (uint i = 0; i < HD; i++) o[i] = simd_sum(acc[i]) * inv;
 }
 
@@ -225,15 +290,18 @@ kernel void main0(device float *A [[buffer(0)]], constant Params &p [[buffer(1)]
 }
 
 // =========================================================================
-// OP 9: flow update per take: x[B][256] at A[o0] -= f1 * (neg*st + f0 * (pos - neg*st)),
-//       pos at A[o1], neg at A[o2], st = sum(pos*neg)/(sum(neg*neg)+1e-8) per take. grid = B
+// OP 9: flow update per take b < n0: x[b][256] at A[o0] -= dt * (neg*st + w * (pos - neg*st)),
+//       st = sum(pos*neg)/(sum(neg*neg)+1e-8) per take. pos = A[o1 + b*stride + base + i] (positive
+//       branch row), neg = A[o1 + (n0+b)*stride + base + i]; w, dt = A[n4 + 2*j], A[n4 + 2*j + 1]
+//       with j = U[n3] (flow step index); stride = n1, base = n5. grid = n0
 // =========================================================================
 #elif OP == 9
-kernel void main0(device float *A [[buffer(0)]], constant Params &p [[buffer(1)]],
+kernel void main0(device float *A [[buffer(0)]], device const uint *U [[buffer(1)]], constant Params &p [[buffer(2)]],
                   uint t [[thread_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) {
     threadgroup float red[512];
     device float *xr = A + p.o0 + (size_t)g * 256;
-    device const float *pr = A + p.o1 + (size_t)g * 256, *nr = A + p.o2 + (size_t)g * 256;
+    device const float *pr = A + p.o1 + (size_t)g * p.n1 + p.n5;
+    device const float *nr = A + p.o1 + (size_t)(p.n0 + g) * p.n1 + p.n5;
     float pn = 0.0f, nn = 0.0f;
     for (uint i = t; i < 256; i += 256) { pn += pr[i] * nr[i]; nn += nr[i] * nr[i]; }
     red[t] = pn; red[t + 256] = nn;
@@ -244,7 +312,8 @@ kernel void main0(device float *A [[buffer(0)]], constant Params &p [[buffer(1)]
         red[0] = a / (b + 1e-8f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float st = red[0], w = p.f0, dt = p.f1;
+    const uint j = U[p.n3];
+    const float st = red[0], w = A[p.n4 + 2 * j], dt = A[p.n4 + 2 * j + 1];
     for (uint i = t; i < 256; i += 256) {
         const float base = nr[i] * st;
         xr[i] -= dt * (base + w * (pr[i] - base));
@@ -254,17 +323,17 @@ kernel void main0(device float *A [[buffer(0)]], constant Params &p [[buffer(1)]
 // =========================================================================
 // OP 10: build flow input rows dst[R][11][H] at A[o0], R = 2B: [mu(2) | t(1) | cond(4) | xp(4)];
 //       mu[B][2][H] at A[o1] (zeros for the negative rows), t_emb[H] at A[o2],
-//       cond[B][4][H] at A[o3], xp[B][4][H] at A[o4]. push: n0=B n1=H. grid = R*11
+//       cond[B][4][H] at A[o3], xp[B][4][H] at A[o4]; the t_emb row is U[n3]. push: n0=B n1=H n3=aux idx. grid = R*11
 // =========================================================================
 #elif OP == 10
-kernel void main0(device float *A [[buffer(0)]], constant Params &p [[buffer(1)]],
+kernel void main0(device float *A [[buffer(0)]], device const uint *U [[buffer(1)]], constant Params &p [[buffer(2)]],
                   uint t [[thread_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) {
     const uint H = p.n1, r = g / 11, tok = g % 11, b = (r < p.n0) ? r : r - p.n0;
     device float *d = A + p.o0 + (size_t)g * H;
     for (uint i = t; i < H; i += 256) {
         float v = 0.0f;
         if (tok < 2) { if (r < p.n0) v = A[p.o1 + ((size_t)b * 2 + tok) * H + i]; }
-        else if (tok == 2) v = A[p.o2 + i];
+        else if (tok == 2) v = A[p.o2 + (size_t)U[p.n3] * H + i];
         else if (tok < 7) v = A[p.o3 + ((size_t)b * 4 + tok - 3) * H + i];
         else v = A[p.o4 + ((size_t)b * 4 + tok - 7) * H + i];
         d[i] = v;
@@ -281,6 +350,54 @@ kernel void main0(device float *A [[buffer(0)]], constant Params &p [[buffer(1)]
     device const float *src = A + ((g < p.n0) ? p.o0 + (size_t)g * p.n2 : p.o1 + (size_t)(g - p.n0) * p.n2);
     device float *d = A + p.o2 + (size_t)g * p.n2;
     for (uint i = t; i < p.n2; i += 256) d[i] = src[i];
+}
+
+// =========================================================================
+// OP 13: per-take row build: dst[B][n1][H] at A[o0]; rows t < n0 come from the shared
+// table at A[o2 + t*H], rows t >= n0 from the per-take block at A[o3 + b*(n1-n0) + (t-n0)]*H.
+// push: n0=n_shared n1=rows_per_take n2=B n3=H    grid = B * n1
+// =========================================================================
+#elif OP == 13
+kernel void main0(device float *A [[buffer(0)]], constant Params &p [[buffer(1)]],
+                  uint t [[thread_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) {
+    const uint b = g / p.n1, tok = g % p.n1, H = p.n3;
+    device const float *src = (tok < p.n0) ? A + p.o2 + (size_t)tok * H : A + p.o3 + ((size_t)b * (p.n1 - p.n0) + (tok - p.n0)) * H;
+    device float *d = A + p.o0 + (size_t)g * H;
+    for (uint i = t; i < H; i += 256) d[i] = src[i];
+}
+
+// =========================================================================
+// OP 14: per-row concat: dst[B][2H] at A[o2] = [a[b*H] | c[b*H]] with a at A[o0], c at A[o1].
+// push: n0=B n1=H    grid = B * 2 (one threadgroup per 1024 floats, tg = 256: n2 = tg-per-row)
+// =========================================================================
+#elif OP == 14
+kernel void main0(device float *A [[buffer(0)]], constant Params &p [[buffer(1)]], uint3 c [[thread_position_in_grid]]) {
+    // grid = B * 2 * ceil(H/256): flatten: idx = c.x; row = idx / (2*ceil(H/256)) ...
+    const uint per_row = (p.n1 + 255) / 256;
+    const uint row = c.x / (2 * per_row), part = (c.x / per_row) % 2, k = (c.x % per_row) * 256 + 0;
+    if (row < p.n0) {
+        device const float *src = A + ((part == 0) ? p.o0 + (size_t)row * p.n1 : p.o1 + (size_t)row * p.n1);
+        device float *d = A + p.o2 + (size_t)row * p.n1 * 2 + (size_t)part * p.n1;
+        for (uint i = k; i < min(k + 256, p.n1); i++) d[i] = src[i];
+    }
+}
+
+// =========================================================================
+// OP 15: per-take strided copy: dst[A[o0] + b*o2*n1] = src[A[o1] + (b*o3 + sel)*n1], length n1,
+//       b < n0; sel = U[n3] when n3 != 0xffffffff (selects e.g. the patch of a noise table).
+// grid = ceil(n0*n1/256)
+// =========================================================================
+#elif OP == 15
+kernel void main0(device float *A [[buffer(0)]], device const uint *U [[buffer(1)]], constant Params &p [[buffer(2)]], uint3 c [[thread_position_in_grid]]) {
+    if (c.x < p.n0 * p.n1) {
+        const uint b = c.x / p.n1, i = c.x % p.n1;
+        // n3 == 0xffffffff: plain strided copy; n3 < 0x80000000: U[n3] indexes the SOURCE row
+        // (noise[patch]); otherwise U[n3 - 0x80000000] indexes the DESTINATION row (patches[patch]).
+        uint sel_src = 0u, sel_dst = 0u;
+        if (p.n3 < 0x80000000u) sel_src = U[p.n3];
+        else if (p.n3 < 0xffffffffu) sel_dst = U[p.n3 - 0x80000000u];
+        A[p.o0 + ((size_t)b * p.o2 + sel_dst) * p.n1 + i] = A[p.o1 + ((size_t)b * p.o3 + sel_src) * p.n1 + i];
+    }
 }
 
 // =========================================================================

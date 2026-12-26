@@ -4,10 +4,13 @@
 
 use crate::caramel::{config::CaramelConfig, tables, weights::CaramelWeights};
 use anyhow::{Context, Result};
+
+mod engine;
+pub use engine::CaramelGpu;
 use std::path::Path;
 use vk::{Buf, Gpu, Item, Pipe};
 
-pub const MSL: &str = include_str!("caramel.metal");
+pub const MSL: &str = include_str!("../caramel.metal");
 
 /// Push constants shared by every op (see `Params` in `caramel.metal`).
 #[repr(C)]
@@ -60,6 +63,9 @@ pub enum COps {
     SeqBuild = 10,
     Concat2 = 11,
     Embed = 12,
+    BuildRows = 13,
+    Concat2Rows = 14,
+    CopyStrided = 15,
 }
 
 impl COps {
@@ -144,12 +150,14 @@ pub fn upload_rope(gpu: &Gpu, cache_len: usize, cfg: &CaramelConfig) -> Result<(
     Ok((upload_f32(gpu, &cos)?, upload_f32(gpu, &sin)?))
 }
 
-/// Threadgroups for a `Linear` dispatch: 8 output rows per group when `m == 1`, else 64.
+/// Threadgroups for a `Linear` dispatch: 8 output rows per group when `m == 1`, else 32.
 pub fn linear_groups(m: usize, n: usize) -> u32 {
-    (n as u32).div_ceil(if m == 1 { 8 } else { 64 })
+    (n as u32).div_ceil(if m == 1 { 8 } else { 32 })
 }
 
 /// Dispatch an op with its push constants.
 pub fn dispatch<'a>(pipe: &'a Pipe, p: &'a CaramelParams, groups: u32) -> Item<'a> {
     Item::Dispatch(pipe, bytemuck::bytes_of(p), groups)
 }
+
+
