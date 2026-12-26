@@ -749,6 +749,7 @@ pub struct NemotronHGpu {
     gpu_kv_tokens: Vec<u32>,
     mtp_kv_len: usize,
     pub last_prefix_hit: usize,
+    last_prefix_report: prefix_cache::PrefixReport,
     mtp_kv_prefill: Option<MtpKvPrefill>,
     last_mtp_accepted: usize,
     last_mtp_drafted: usize,
@@ -2453,6 +2454,7 @@ impl NemotronHGpu {
             gpu_kv_tokens: Vec::new(),
             mtp_kv_len: 0,
             last_prefix_hit: 0,
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             mtp_kv_prefill,
             last_mtp_accepted: 0,
             last_mtp_drafted: 0,
@@ -2477,6 +2479,49 @@ impl NemotronHGpu {
 
     pub fn set_prediction_tokens(&mut self, toks: Option<Vec<u32>>) {
         self.prediction_tokens = toks;
+    }
+
+    pub fn last_prefix_report(&self) -> prefix_cache::PrefixReport {
+        self.last_prefix_report.clone()
+    }
+
+    /// Tokens of `ids` that the next `generate_stream` would reuse from the live state or
+    /// saved prefix checkpoints (CPU-only; changes nothing).
+    pub fn reusable_prefix_len(&self, ids: &[u32], require_mtp_kv: bool) -> usize {
+        let max_len = ids.len().saturating_sub(1);
+        if max_len == 0 {
+            return 0;
+        }
+        if !self.tok_hist.is_empty()
+            && self.tok_hist.len() <= max_len
+            && ids.starts_with(&self.tok_hist)
+            && self.gpu_kv_tokens.len() >= self.tok_hist.len()
+            && self.gpu_kv_tokens[..self.tok_hist.len()] == self.tok_hist[..]
+            && (!require_mtp_kv || self.mtp_kv_len >= self.tok_hist.len())
+        {
+            return self.tok_hist.len();
+        }
+        self.prefix_slots
+            .iter()
+            .filter(|ps| {
+                let l = ps.tokens.len();
+                l > 0
+                    && l <= max_len
+                    && ps.tokens == ids[..l]
+                    && self.gpu_kv_tokens.len() >= l
+                    && self.gpu_kv_tokens[..l] == ids[..l]
+                    && (!require_mtp_kv || self.mtp_kv_len >= l)
+            })
+            .map(|ps| ps.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn set_prefix_report(&mut self, prompt: &[u32], restored: usize) {
+        let entries: Vec<&[u32]> = std::iter::once(self.tok_hist.as_slice())
+            .chain(self.prefix_slots.iter().map(|ps| ps.tokens.as_slice()))
+            .collect();
+        self.last_prefix_report = prefix_cache::build_simple_report(prompt, restored, entries, false, false, false);
     }
 
     pub fn reset_state(&mut self, gpu: &Gpu) -> Result<()> {
@@ -2517,6 +2562,7 @@ impl NemotronHGpu {
     /// Prime the GPU-resident prefix cache (`allow_exact = true` for `eval_logits_batch`).
     pub fn prime_prefix(&mut self, gpu: &Gpu, prefix: &[u32], allow_exact: bool) -> Result<usize> {
         if prefix.is_empty() || prefix.len() > self.ctx as usize {
+            self.set_prefix_report(prefix, 0);
             self.reset_state(gpu)?;
             return Ok(0);
         }
@@ -2526,6 +2572,7 @@ impl NemotronHGpu {
             && self.gpu_kv_tokens.len() >= target_len
             && self.gpu_kv_tokens[..target_len] == prefix[..target_len]
         {
+            self.set_prefix_report(prefix, target_len);
             if let Some(ref mut ck) = self.batch_ckpt {
                 ck.tokens.clear();
                 ck.tokens.extend_from_slice(&prefix[..target_len]);
@@ -2564,6 +2611,7 @@ impl NemotronHGpu {
         if let Some(si) = best_idx {
             let i_cc = self.prefix_slots[si].i_conv_copy;
             let i_sc = self.prefix_slots[si].i_ssm_copy;
+            self.set_prefix_report(prefix, best_len);
             if self.cfg.n_mamba_layers > 0 {
                 self.cur_bank = 0;
                 gpu.run_items(
@@ -2579,6 +2627,7 @@ impl NemotronHGpu {
             self.gpu_kv_tokens.truncate(best_len);
             start = best_len;
         } else {
+            self.set_prefix_report(prefix, 0);
             self.reset_state(gpu)?;
         }
 
@@ -3119,6 +3168,7 @@ impl NemotronHGpu {
     ) -> Result<usize> {
         let max_len = ids.len().saturating_sub(1);
         if max_len == 0 {
+            self.set_prefix_report(ids, 0);
             self.reset_state(gpu)?;
             self.last_prefix_hit = 0;
             return Ok(0);
@@ -3131,6 +3181,7 @@ impl NemotronHGpu {
             && (!require_mtp_kv || self.mtp_kv_len >= self.tok_hist.len())
         {
             let l = self.tok_hist.len();
+            self.set_prefix_report(ids, l);
             self.last_prefix_hit = l;
             return Ok(l);
         }
@@ -3151,6 +3202,7 @@ impl NemotronHGpu {
             }
         }
         if let Some(si) = best_idx {
+            self.set_prefix_report(ids, best_len);
             if self.cfg.n_mamba_layers > 0 {
                 self.cur_bank = 0;
                 let i_cc = self.prefix_slots[si].i_conv_copy;
@@ -3169,6 +3221,7 @@ impl NemotronHGpu {
             self.last_prefix_hit = best_len;
             return Ok(best_len);
         }
+        self.set_prefix_report(ids, 0);
         self.reset_state(gpu)?;
         self.last_prefix_hit = 0;
         Ok(0)

@@ -844,6 +844,18 @@ fn nemotron_h_eval_logits_batch_all_5_invariants() -> Result<()> {
             let max_diff = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
             assert!(max_diff < 1e-5, "[{label}] chat interleaving contaminated q={qi}: {max_diff}");
         }
+
+        // 6. Prefix reporting: primed prefix is visible to CPU-only reuse and report queries.
+        let follow: Vec<u32> = prefix.iter().copied().chain([200u32]).collect();
+        assert_eq!(
+            rt.reusable_prefix_len(&follow, false),
+            prefix.len(),
+            "[{label}] live primed prefix must be reported reusable"
+        );
+        assert_eq!(rt.reusable_prefix_len(&prefix, false), 0, "[{label}] a full prompt is not a strict prefix");
+        rt.prime_prefix(&gpu, &prefix, true)?;
+        assert_eq!(rt.last_prefix_report().restored_tokens, prefix.len(), "[{label}] exact primed report");
+        assert!(rt.last_prefix_report().best_lcp_tokens >= prefix.len());
     }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

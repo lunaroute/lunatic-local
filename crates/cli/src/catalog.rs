@@ -146,6 +146,17 @@ pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 
 // The general TP=1 engine remains available for mixed quantizations.
 const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x", "nvidia-ampere"];
+// Linux Vulkan `GlimmerGpu` prefills through `pipe_gemm_kq`, which accepts only the K-quants
+// (Q2_K..Q6_K, including mixed K_M files). IQ*/Q8 remain CUDA/Apple-only.
+const GLIMMER_K_QUANT_HW: &[&str] = &[
+    "apple-silicon",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+];
 
 // Hy-MT3-1.8B: native Metal on Apple Silicon, native Vulkan WMMA on AMD RDNA / Intel Arc, plus the
 // zero-`cuBLAS` CUDA engine on `sm_86` (RTX 3090) and `sm_120a` (Blackwell). TP=1 only.
@@ -161,12 +172,18 @@ const HY_MT3_HW: &[&str] = &[
 ];
 
 // AtomicChat results.json checkpoint sizes, not nominal bits per weight.
-const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
+const fn glimmer_profile_hw(name: &'static str, weights_gib: f64, hardware_ids: &'static [&'static str]) -> QuantEntry {
     QuantEntry {
         name, weights_gib, recommended: false, min_tp: 1,
-        hardware_ids: GLIMMER_MULTI_QUANT_HW,
-        notes: "AtomicChat / Unsloth GGUF; CUDA TP=1 1..64 slots (single slot on Metal)",
+        hardware_ids,
+        notes: "AtomicChat / Unsloth GGUF; CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
     }
+}
+const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
+    glimmer_profile_hw(name, weights_gib, GLIMMER_MULTI_QUANT_HW)
+}
+const fn glimmer_k_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
+    glimmer_profile_hw(name, weights_gib, GLIMMER_K_QUANT_HW)
 }
 
 // FP16 K + V, two 128-wide KV heads. For `slots > 1` on CUDA TP=1, `GlimmerCuda` retains the C=1
@@ -284,12 +301,14 @@ const METAL_AND_VULKAN_HW: &[&str] = &[
     "intel-arc",
 ];
 
+// Qwen3.8-Flash-Next uses 512 experts / top-10 / n_ff 640, which `Qwen4Gpu` rejects on Linux
+// Vulkan (256 experts / top-8 / FFN multiple of 256). Apple Metal and CUDA load it, so AMD is
+// excluded until the Vulkan MoE kernels are widened.
 const UMA_AND_LARGE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-dgx-spark",
     "nvidia-n1x",
     "nvidia-ampere",
-    "amd-rdna-apu",
 ];
 
 pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
@@ -514,7 +533,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.06,
         supports_vision: false,
         supports_tp: true,
-        features: "HF/GGUF NVFP4, mmap Engram PLE, TP=8 on 24 GiB Ampere, 128+ GiB UMA",
+        features: "HF/GGUF NVFP4, mmap Engram PLE, TP=8 on 24 GiB Ampere, 128+ GiB UMA (512-expert/top-10/n_ff=640 shape: Apple Metal & CUDA only)",
         quants: &[
             QuantEntry {
                 name: "UD-IQ2_XS",
@@ -933,7 +952,7 @@ pub const MODELS: &[ModelSpec] = &[
         },
         glimmer_profile("IQ2_S", 8.51),
         glimmer_profile("IQ2_M", 9.17),
-        glimmer_profile("Q2_K", 9.96),
+        glimmer_k_profile("Q2_K", 9.96),
         glimmer_profile("IQ3_XXS", 10.38),
         glimmer_profile("IQ3_S", 11.67),
         QuantEntry {
@@ -941,8 +960,8 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 12.74,
             recommended: false,
             min_tp: 1,
-            hardware_ids: GLIMMER_MULTI_QUANT_HW,
-            notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; CUDA TP=1 1..64 slots (single slot on Metal)",
+            hardware_ids: GLIMMER_K_QUANT_HW,
+            notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
         },
         glimmer_profile("IQ4_XS", 14.18),
         QuantEntry {
@@ -961,9 +980,9 @@ pub const MODELS: &[ModelSpec] = &[
             hardware_ids: CUDA_HW,
             notes: "Direct HF meta-models/Muse-Glimmer-1.5-30B-NVFP4 (+ Muse-Glimmer-1.5-30B-NVFP4-assistant & lazy 50L Tensor-Core CUDA ViT) & unsloth/Muse-Glimmer-1.5-30B-GGUF (+ mmproj*.gguf & 1.75 GiB NVFP4 DFlash-2; TP=1 1..64 slots paged Global KV + batched DFlash-2, tree-verified C=1 & T>=0 on-GPU DFlash-2, up to 1M ctx on DGX Spark GB10)",
         },
-        glimmer_profile("Q4_K_M", 15.78),
-        glimmer_profile("Q5_K_M", 18.46),
-        glimmer_profile("Q6_K", 21.30),
+        glimmer_k_profile("Q4_K_M", 15.78),
+        glimmer_k_profile("Q5_K_M", 18.46),
+        glimmer_k_profile("Q6_K", 21.30),
         glimmer_profile("Q8_0", 27.58)],
     },
     ModelSpec {
@@ -1837,6 +1856,28 @@ mod tests {
         assert!(text.contains("Whisper Large v3 Turbo"));
         assert!(text.contains("Whisper Large v3"));
         assert!(!text.contains("Nemotron"));
+    }
+
+    #[test]
+    fn catalog_excludes_unloadable_vulkan_shapes_and_lists_glimmer_k_quants_on_amd() {
+        let flash = MODELS.iter().find(|m| m.id == "qwen38-flash-next").unwrap();
+        for q in flash.quants {
+            assert!(!q.hardware_ids.contains(&"amd-rdna-apu"), "qwen38-flash-next/{} must not list AMD Vulkan", q.name);
+        }
+        let gl = MODELS.iter().find(|m| m.id == "muse-glimmer-1.5-30b").unwrap();
+        for q in gl.quants {
+            let on_amd = q.hardware_ids.contains(&"amd-rdna-apu");
+            let is_k = matches!(q.name, "Q2_K" | "Q3_K_M" | "Q4_K" | "Q4_K_M" | "Q5_K_M" | "Q6_K");
+            assert_eq!(on_amd, is_k, "muse-glimmer-1.5-30b/{} AMD listing", q.name);
+        }
+        let amd = render_catalog(&CatalogFilter {
+            hardware: Some("amd-rdna-apu".into()),
+            kind: Some(ModelKind::Llm),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!amd.contains("Qwen3.8-Flash-Next"), "{amd}");
+        assert!(amd.contains("Muse Glimmer 1.5 30B"), "{amd}");
     }
 
     #[test]
