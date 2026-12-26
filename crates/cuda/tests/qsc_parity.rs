@@ -4208,8 +4208,18 @@ fn qsc_nvfp4_smallm64_dispatch_sk1_on_gb10_rows() -> Result<()> {
             assert_eq!(h_got_p, h_ref16, "W4A16 rows={rows} m={m} mismatch vs sk=2 reference");
         }
 
-        // 2. Default W4A4 (`LUNATIC_W4A4_SMALLM64` unset): `ctas_for_sk = gn32` (`208` / `272`)
+        // 2. Opt-out legacy W4A4 (`LUNATIC_NO_W4A4_SMALLM64=1`): `ctas_for_sk = gn32` (`208` / `272`)
         //    preserves Round-2 `smallm` + `sk = 2` consistently across `m = 1` and `m = 64`.
+        struct OptOutGuard;
+        impl Drop for OptOutGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    std::env::remove_var("LUNATIC_NO_W4A4_SMALLM64");
+                }
+            }
+        }
+        unsafe { std::env::set_var("LUNATIC_NO_W4A4_SMALLM64", "1") };
+        let _g_out = OptOutGuard;
         let mut h_def_m1 = vec![0.0f32; rows];
         for &m in &[1usize, 64usize] {
             let m_pad8 = (m + 7) & !7;
@@ -4241,7 +4251,7 @@ fn qsc_nvfp4_smallm64_dispatch_sk1_on_gb10_rows() -> Result<()> {
             d_sk_def.read(x_need, &mut after_poison)?;
             assert!(
                 after_poison.iter().any(|&b| b != 0xA5),
-                "default W4A4 rows={rows} m={m} expected Round-2 sk=2 partials write"
+                "opt-out W4A4 rows={rows} m={m} expected Round-2 sk=2 partials write"
             );
             let mut h_got_def = vec![0.0f32; m * rows];
             d_got_def.read(0, bytemuck::cast_slice_mut(&mut h_got_def))?;
@@ -4251,12 +4261,13 @@ fn qsc_nvfp4_smallm64_dispatch_sk1_on_gb10_rows() -> Result<()> {
                 assert_eq!(
                     &h_got_def[..rows],
                     &h_def_m1[..],
-                    "default W4A4 rows={rows} m=64 row 0 diverged from m=1"
+                    "opt-out W4A4 rows={rows} m=64 row 0 diverged from m=1"
                 );
             }
         }
+        drop(_g_out);
 
-        // 3. Opt-in W4A4 `smallm64` (`LUNATIC_W4A4_SMALLM64=1`, `gn64` in `{104, 136}` -> `[48, 144)` -> `sk = 1`
+        // 3. Default `Sm::Sm121a` W4A4 `smallm64` (`gn64` in `{104, 136}` -> `[48, 144)` -> `sk = 1`
         //    across `M = 1..=64`): partials sentinel stays `0xA5` at `m = 1`, `m = 32`, AND `m = 64`, `m <= 32` is
         //    bit-exact vs `smallm` (`sk = 1`), `m = 64` row 0 is bit-exact vs `m = 1`, and `x_need + plane` succeeds.
         struct OptInGuard;
@@ -4268,7 +4279,7 @@ fn qsc_nvfp4_smallm64_dispatch_sk1_on_gb10_rows() -> Result<()> {
                 }
             }
         }
-        unsafe { std::env::set_var("LUNATIC_W4A4_SMALLM64", "1") };
+        unsafe { std::env::remove_var("LUNATIC_NO_W4A4_SMALLM64") };
         let _g_in = OptInGuard;
 
         let mut h_m1_row0 = vec![0.0f32; rows];

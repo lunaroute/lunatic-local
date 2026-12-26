@@ -993,6 +993,14 @@ impl Module {
         check(unsafe { sys::cuModuleGetFunction(&mut raw, self.inner.raw, cname.as_ptr()) }, name)?;
         let needs_100k_smem = name.starts_with("qsc_gemm_hmma_bf16_")
             || name.starts_with("qsc_gemm_imma32_")
+            || name.starts_with("qsc_gemm_mxfp8_")
+            || name.starts_with("qsc_gemm_nvfp4_w4a16_rep_")
+            || name.starts_with("qsc_gemm_nvfp4_w4a4_rep_")
+            || name == "gl_swiglu_quant_nvfp4_sm120"
+            || name.starts_with("gl_postnorm_res_")
+            || name.starts_with("gl_embed_")
+            || name.starts_with("gl_attn_prefill_mxfp8_")
+            || name == "gl_df2_attn_paged_tc_part"
             || ((name.starts_with("qsc_moe_w13_") || name.starts_with("qsc_moe_w2_"))
                 && (name.contains("_imma") || name.contains("_hmma")))
             || name == "q4_gdn_chunk16_tc"

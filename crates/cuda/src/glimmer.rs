@@ -404,6 +404,7 @@ struct DevGlimmerLayer {
     w_o: QscLinear,
     w_ffn_gu: DevGlimmerFfnGu,
     w_ffn_down: QscLinear,
+    ffn_down_input_scale: Option<f32>,
 }
 
 impl DevGlimmerLayer {
@@ -608,6 +609,7 @@ impl GlimmerWeights {
                 w_o,
                 w_ffn_gu,
                 w_ffn_down,
+                ffn_down_input_scale: None,
             });
         }
 
@@ -792,7 +794,7 @@ impl GlimmerScratch {
         let max_in_dim = h.max(q_dim).max(n_ff);
         let max_out_dim = qkvg_dim.max(2 * n_ff).max(h);
         let (_, vocab) = local.vocab_range(cfg);
-        let head_parts_cap = vocab.div_ceil(128).max(GLIMMER_HEAD_PARTS);
+        let head_parts_cap = vocab.div_ceil(64).max(GLIMMER_HEAD_PARTS);
         let verify_cap = GLIMMER_MAX_VERIFY_M.max(1);
         let head_rows_cap = GLIMMER_MAX_BURST_M.max(verify_cap).max(extra_head_rows);
         let max_rows = max_rows.max(head_rows_cap);
@@ -898,6 +900,9 @@ struct GlimmerMultiSlotPool {
     slot_pages: Vec<Vec<i32>>,
     slot_pos: Vec<usize>,
     last_avg_emit_x10: u32,
+    batch_spec_round: u32,
+    batch_probe_sum_x10: u32,
+    batch_locked_tree_v: u8,
     host_page_table: Vec<i32>,
     d_page_table: DeviceBuffer,
     d_row_slots: DeviceBuffer,
@@ -1005,7 +1010,10 @@ impl GlimmerMultiSlotPool {
             free_pages,
             slot_pages: vec![Vec::new(); n_slots],
             slot_pos: vec![0usize; n_slots],
-            last_avg_emit_x10: 40,
+            last_avg_emit_x10: 75,
+            batch_spec_round: 0,
+            batch_probe_sum_x10: 0,
+            batch_locked_tree_v: 0,
             host_page_table,
             d_page_table,
             d_row_slots,
@@ -1481,7 +1489,7 @@ impl GlimmerCuda {
         d_kv_swa.zero()?;
         d_kv_glob.zero()?;
 
-        let mslot_spec_cap = if n_slots >= 2 { (n_slots * 16).min(512) } else { 0 };
+        let mslot_spec_cap = if n_slots >= 2 { (n_slots * 32).min(512) } else { 0 };
         let scratch_max_rows = eff_chunk.max(mslot_spec_cap);
         let scratch = GlimmerScratch::allocate(
             &ctx,
@@ -1737,6 +1745,17 @@ impl GlimmerCuda {
 
     pub fn prefix_slot_count(&self) -> usize {
         self.prefix_slots.len()
+    }
+
+    /// Loads calibrated per-layer `mlp.down_proj.input_scale` values from an official ModelOpt /
+    /// compressed-tensors `NVFP4` HF checkpoint directory so `m >= 128` `w_ffn_gu` fuses `SwiGLU + NVFP4`
+    /// quantization directly in its epilogue without a separate `row_amax` pass.
+    pub fn load_hf_input_scales(&mut self, hf_dir: &std::path::Path) {
+        if let Some(scales) = crate::glimmer_hf::read_glimmer_hf_ffn_down_input_scales(hf_dir, self.weights.layers.len()) {
+            for (lw, sc) in self.weights.layers.iter_mut().zip(scales) {
+                lw.ffn_down_input_scale = Some(sc);
+            }
+        }
     }
 
     pub fn shortlist_len(&self) -> Option<usize> {
@@ -2439,7 +2458,7 @@ impl GlimmerCuda {
         frame_byte_off: u64,
         known_pos0: usize,
         mm_overrides: &[(usize, &[f32])],
-        paged_batch: Option<(&GlimmerMultiSlotPool, usize, u64)>,
+        paged_batch: Option<(&GlimmerMultiSlotPool, usize, u64, usize)>,
     ) -> Result<()> {
         let local = self.local();
         let h = self.cfg.n_embd as usize;
@@ -2511,6 +2530,37 @@ impl GlimmerCuda {
             None
         };
         let w4a4_attn_prefill = w4a4_qkvg_prequant.is_some();
+        let two_term_qkvg_layout = if w4a4_attn_prefill
+            && ((224..=256).contains(&m) || ((192..=256).contains(&m) && env_flag("LUNATIC_2TERM_QKVG_M192")))
+            && !env_flag("LUNATIC_NO_2TERM_QKVG")
+        {
+            match &self.weights.layers[0].w_qkvg {
+                DevGlimmerQkvg::Fused(wq) => wq.nvfp4_w4a4_2term_prequant_layout(&self.kernels, m, splitk_scratch),
+                DevGlimmerQkvg::Split { .. } => None,
+            }
+        } else {
+            None
+        };
+        let two_term_qkvg = two_term_qkvg_layout.is_some();
+        let glob_only_2term = env_flag("LUNATIC_2TERM_QKVG_GLOB_ONLY");
+        let layer0_2term_qkvg = two_term_qkvg
+            && (!glob_only_2term || !self.weights.layers.first().is_some_and(|l| l.is_swa));
+        let fused_post_2term_qkvg = two_term_qkvg
+            && h <= 8192
+            && (h & 63) == 0
+            && !env_flag("LUNATIC_NO_FUSED_POST_2TERM");
+        let two_term_wo = w4a4_attn_prefill
+            && (128..=256).contains(&m)
+            && env_flag("LUNATIC_2TERM_WO");
+        let w4a16_qkvg_verify = !two_term_qkvg
+            && w4a4_attn_prefill
+            && m <= 192
+            && env_flag("LUNATIC_W4A16_QKVG_VERIFY");
+        let w4a16_wo_verify = !two_term_wo
+            && w4a4_attn_prefill
+            && m <= 192
+            && env_flag("LUNATIC_W4A16_WO_VERIFY");
+        let need_bf16_xn = (two_term_qkvg && !fused_post_2term_qkvg) || w4a16_qkvg_verify;
         let bf16_h = w4a4_attn_prefill && !env_flag("LUNATIC_NO_BF16_PREFILL_H");
         let m_pad8 = (m + 7) & !7;
         let q_threads_h = if h >= 4096 || (h / 64) > 128 { 256u32 } else { 128u32 };
@@ -2526,7 +2576,11 @@ impl GlimmerCuda {
                 post_norm_w: 0,
                 pre_norm_w: self.weights.layers[0].attn_norm.ptr(),
                 taps_bf16: 0,
-                out_bf16: 0,
+                out_bf16: if layer0_2term_qkvg || w4a16_qkvg_verify {
+                    self.scratch.d_xn_bf16.ptr()
+                } else {
+                    0
+                },
                 out_q8: x_fp4_h_ptr,
                 out_ds: x_sf_h_ptr,
                 m: m as i32,
@@ -2681,7 +2735,44 @@ impl GlimmerCuda {
 
         for (il, lw) in self.weights.layers.iter().enumerate() {
             // 2. Q, K, V, Gate projections (`Sm121a` `m >= 128` `W4A4 -> BF16`, else W4A16 / MXFP8 / W4A8)
+            let layer_2term_qkvg = two_term_qkvg && (!glob_only_2term || !lw.is_swa);
             let (fused_qkvg, gate_ptr, gate_stride) = match &lw.w_qkvg {
+                DevGlimmerQkvg::Fused(w) if layer_2term_qkvg => {
+                    let qkvg_x_in = if il > 0 && fused_post_2term_qkvg {
+                        u64::MAX
+                    } else {
+                        self.scratch.d_xn_bf16.ptr()
+                    };
+                    let ok = w.launch_nvfp4_w4a4_2term_bf16_out(
+                        &self.kernels,
+                        &self.stream,
+                        qkvg_x_in,
+                        self.scratch.d_qkvg.ptr(),
+                        m,
+                        splitk_scratch,
+                    )?;
+                    ensure!(ok, "launch_nvfp4_w4a4_2term_bf16_out failed on w_qkvg");
+                    let g_off = ((q_dim + 2 * kv_dim) * 2) as u64;
+                    (true, self.scratch.d_qkvg.ptr() + g_off, qkvg_dim as i32)
+                }
+                DevGlimmerQkvg::Fused(w) if w4a16_qkvg_verify => {
+                    w.launch_prequant_w4a4(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_xn_bf16.ptr(),
+                        0,
+                        0,
+                        self.scratch.d_qkvg.ptr(),
+                        m,
+                        0,
+                        0.0,
+                        0,
+                        false,
+                        splitk_scratch,
+                    )?;
+                    let g_off = ((q_dim + 2 * kv_dim) * 2) as u64;
+                    (true, self.scratch.d_qkvg.ptr() + g_off, qkvg_dim as i32)
+                }
                 DevGlimmerQkvg::Fused(w) if w4a4_attn_prefill => {
                     w.launch_prequant_nvfp4_bf16_out(
                         &self.kernels,
@@ -2736,7 +2827,7 @@ impl GlimmerCuda {
                 }
             };
 
-            if let Some((ms, max_pos, row_tree_masks_ptr)) = paged_batch {
+            if let Some((ms, max_pos, row_tree_masks_ptr, req_rows_per_cta)) = paged_batch {
                 const GL_ATTN_FLAG_PAGED_BATCHED: i32 = 0x20_0000;
                 let (kv_pool_ptr, n_pool_layers, kv_len, layer_kv_q8, n_swa_arg) = if lw.is_swa {
                     (
@@ -2766,17 +2857,45 @@ impl GlimmerCuda {
                         .clamp(1, cap_sk)
                         .min(max_buf_sk)
                 };
-                let paged_flags = (split_k as i32)
+                let eff_rows_per_cta = if split_k == 1
+                    && req_rows_per_cta > 1
+                    && !env_flag("LUNATIC_NO_PAGED_ATTN_PACK")
+                {
+                    req_rows_per_cta.min((64 / group.max(1)).clamp(1, 4))
+                } else {
+                    1usize
+                };
+                let fused_paged_gate = split_k == 1
+                    && w4a4_attn_prefill
+                    && fused_qkvg
+                    && attn_q8_ptr == 0
+                    && !env_flag("LUNATIC_NO_FUSED_PAGED_GATE");
+                let paged_flags_base = (split_k as i32)
                     | ((layer_kv_q8 as i32) << 16)
                     | ((lw.use_rope as i32) << 17)
                     | ((fused_qkvg as i32) << 18)
                     | (if w4a4_attn_prefill { GL_ATTN_FLAG_BF16_IO } else { 0 })
                     | GL_ATTN_FLAG_PAGED_BATCHED;
+                let paged_flags = paged_flags_base
+                    | (if fused_paged_gate { 0x80_0000 } else { 0 })
+                    | ((eff_rows_per_cta as i32) << 24);
                 let mut pa = GlimmerPagedAttnArgs {
                     q_out: self.scratch.d_q_out.ptr(),
                     qkvg_or_q: self.scratch.d_qkvg.ptr(),
-                    k_in: if fused_qkvg { 0 } else { self.scratch.d_k.ptr() },
-                    v_in: if fused_qkvg { 0 } else { self.scratch.d_v.ptr() },
+                    k_in: if fused_paged_gate {
+                        gate_ptr
+                    } else if fused_qkvg {
+                        0
+                    } else {
+                        self.scratch.d_k.ptr()
+                    },
+                    v_in: if fused_paged_gate {
+                        self.scratch.d_attn_bf16.ptr()
+                    } else if fused_qkvg {
+                        0
+                    } else {
+                        self.scratch.d_v.ptr()
+                    },
                     qk_norms: lw.qk_norms.ptr(),
                     kv_pool: kv_pool_ptr,
                     row_slots: ms.d_row_slots.ptr(),
@@ -2818,7 +2937,7 @@ impl GlimmerCuda {
                     n_head: nh as i32,
                     n_kv: nkv as i32,
                     n_swa: n_swa_arg,
-                    split_k_and_flags: paged_flags,
+                    split_k_and_flags: paged_flags_base,
                     gate_row_stride: gate_stride,
                     eps: self.cfg.rms_eps,
                     rope_base: self.cfg.rope_base,
@@ -2831,6 +2950,7 @@ impl GlimmerCuda {
                     } else {
                         m as u32
                     };
+                    let part_gx = m.div_ceil(eff_rows_per_cta) as u32;
                     self.kernels.launch(
                         "gl_qk_norm_rope_kv_paged_batched",
                         &pdl_cfg([(nh + nkv) as u32, qk_gy, 1], [128, 1, 1], &self.stream, use_pdl),
@@ -2838,14 +2958,16 @@ impl GlimmerCuda {
                     )?;
                     self.kernels.launch(
                         "gl_attn_paged_batched_gqa16_tc_part",
-                        &pdl_cfg([m as u32, nkv as u32, split_k as u32], [256, 1, 1], &self.stream, use_pdl),
+                        &pdl_cfg([part_gx, nkv as u32, split_k as u32], [256, 1, 1], &self.stream, use_pdl),
                         &mut pa,
                     )?;
-                    self.kernels.launch(
-                        "gl_attn_reduce_gate_q8",
-                        &pdl_cfg([nh as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
-                        &mut red_aa,
-                    )?;
+                    if !fused_paged_gate {
+                        self.kernels.launch(
+                            "gl_attn_reduce_gate_q8",
+                            &pdl_cfg([nh as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
+                            &mut red_aa,
+                        )?;
+                    }
                 }
             } else {
                 let (kv_ptr, kv_len, layer_kv_q8, n_swa_arg) = if lw.is_swa {
@@ -2966,6 +3088,41 @@ impl GlimmerCuda {
                                 &LaunchConfig::new([gx, nkv as u32, 1], [512, 1, 1], &self.stream),
                                 &mut aa,
                             )?;
+                        } else if self.kernels.sm == Sm::Sm121a
+                            && !lw.is_swa
+                            && known_pos0 + m > 114_688
+                            && m <= self.scratch.part_rows_cap
+                            && env_flag("LUNATIC_MXFP8_FA3_SLAB")
+                            && !env_flag("LUNATIC_NO_MXFP8_FA3_SLAB")
+                        {
+                            let gx = (m as u32).div_ceil(toks_per_cta as u32);
+                            let n_slabs = (known_pos0 + m).div_ceil(65_536);
+                            for kh in 0..nkv {
+                                for slab_idx in 0..n_slabs {
+                                    let mut aa_slab = aa;
+                                    aa_slab.part_o = self.scratch.d_part_o.ptr();
+                                    aa_slab.part_ml = self.scratch.d_part_ml.ptr();
+                                    aa_slab._pad = ((slab_idx as i32) << 8) | (kh as i32);
+                                    self.kernels.launch(
+                                        "gl_attn_prefill_mxfp8_slab_sm120",
+                                        &LaunchConfig::new([gx, 1, 1], [256, 1, 1], &self.stream),
+                                        &mut aa_slab,
+                                    )?;
+                                }
+                            }
+                        } else if self.kernels.sm == Sm::Sm121a
+                            && !lw.is_swa
+                            && m >= 256
+                            && !env_flag("LUNATIC_NO_MXFP8_PER_QHEAD")
+                        {
+                            let mut aa_qh = aa;
+                            aa_qh._pad = 1;
+                            let gx = (m as u32).div_ceil(128);
+                            self.kernels.launch(
+                                "gl_attn_prefill_mxfp8_sm120",
+                                &LaunchConfig::new([gx, nh as u32, 1], [256, 1, 1], &self.stream),
+                                &mut aa_qh,
+                            )?;
                         } else {
                             let gx = (m as u32).div_ceil(toks_per_cta as u32);
                             self.kernels.launch(
@@ -3029,43 +3186,66 @@ impl GlimmerCuda {
 
             // 3. Attention output projection (`Sm121a` `m >= 128` warp-coalesced quant + `W4A4 -> BF16`, else W4A16 / MXFP8 / W4A8)
             if w4a4_attn_prefill {
-                let (wo_fp4_ptr, wo_sf_ptr) = lw
-                    .w_o
-                    .nvfp4_w4a4_prequant_layout(&self.kernels, m, splitk_scratch)
-                    .unwrap();
-                let q_threads_q = if q_dim >= 4096 || (q_dim / 64) > 128 { 256u32 } else { 128u32 };
-                let mut q_wo = GlimmerElemArgs {
-                    tokens: 0,
-                    embed_w: 0,
-                    h: 0,
-                    sub_in: self.scratch.d_attn_bf16.ptr(),
-                    post_norm_w: 0,
-                    pre_norm_w: 0,
-                    taps_bf16: 0,
-                    out_bf16: 0,
-                    out_q8: wo_fp4_ptr,
-                    out_ds: wo_sf_ptr,
-                    m: m as i32,
-                    dim: q_dim as i32,
-                    tap_or_flags: 0,
-                    n_taps: 0,
-                    post_eps: 0.0,
-                    pre_eps: 0.0,
-                };
-                unsafe {
-                    self.kernels.launch(
-                        "gl_quant_bf16_to_nvfp4_sm120",
-                        &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads_q, 1, 1], &self.stream, use_pdl),
-                        &mut q_wo,
+                if two_term_wo {
+                    let ok = lw.w_o.launch_nvfp4_w4a4_2term_bf16_out(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_attn_bf16.ptr(),
+                        sub_proj_ptr,
+                        m,
+                        splitk_scratch,
+                    )?;
+                    ensure!(ok, "launch_nvfp4_w4a4_2term_bf16_out failed on w_o");
+                } else if w4a16_wo_verify {
+                    lw.w_o.launch_prequant_w4a4(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_attn_bf16.ptr(),
+                        0,
+                        0,
+                        sub_proj_ptr,
+                        m,
+                        0,
+                        0.0,
+                        0,
+                        false,
+                        splitk_scratch,
+                    )?;
+                } else {
+                    let (wo_fp4_ptr, wo_sf_ptr) = lw
+                        .w_o
+                        .nvfp4_w4a4_prequant_layout(&self.kernels, m, splitk_scratch)
+                        .unwrap();
+                    let n_b64_q = q_dim / 64;
+                    let q_threads_q = if n_b64_q <= 64 {
+                        64u32
+                    } else if n_b64_q <= 128 {
+                        128u32
+                    } else {
+                        256u32
+                    };
+                    let mut qa_wo = crate::params::QscQuantXArgs {
+                        x_bf16: self.scratch.d_attn_bf16.ptr(),
+                        x_q8: wo_fp4_ptr,
+                        x_ds: wo_sf_ptr,
+                        rows: m as i32,
+                        cols: q_dim as i32,
+                    };
+                    unsafe {
+                        self.kernels.launch(
+                            "qsc_quant_x_nvfp4_sm120",
+                            &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads_q, 1, 1], &self.stream, use_pdl),
+                            &mut qa_wo,
+                        )?;
+                    }
+                    lw.w_o.launch_prequant_nvfp4_bf16_out(
+                        &self.kernels,
+                        &self.stream,
+                        sub_proj_ptr,
+                        m,
+                        splitk_scratch,
                     )?;
                 }
-                lw.w_o.launch_prequant_nvfp4_bf16_out(
-                    &self.kernels,
-                    &self.stream,
-                    sub_proj_ptr,
-                    m,
-                    splitk_scratch,
-                )?;
             } else {
                 lw.w_o.launch_prequant_w4a4(
                     &self.kernels,
@@ -3156,9 +3336,34 @@ impl GlimmerCuda {
             let bf16_ffn_gu = matches!(&lw.w_ffn_gu, DevGlimmerFfnGu::Fused(w) if w.nvfp4_rep_sm120)
                 && prequant_down.is_some()
                 && self.kernels.sm == Sm::Sm121a
-                && m >= 128
+                && (m >= 128 || m <= 32)
                 && !env_flag("LUNATIC_NO_BF16_FFN_GU");
-            let gu_mode = if bf16_ffn_gu { 0 } else { 1 };
+            let fused_gu_swiglu = bf16_ffn_gu
+                && matches!(&lw.w_ffn_gu, DevGlimmerFfnGu::Fused(w)
+                    if w.can_fused_gu_swiglu_bf16_sm121a(&self.kernels, m, n_ff, splitk_scratch));
+            let gu_nvfp4_scale = lw.ffn_down_input_scale.filter(|&s| {
+                s > 0.0
+                    && fused_gu_swiglu
+                    && m == 256
+                    && (n_ff & 63) == 0
+                    && !env_flag("LUNATIC_NO_FUSED_SWIGLU_NVFP4")
+                    && lw.w_ffn_down.nvfp4_w4a4_prequant_layout(
+                        &self.kernels,
+                        m,
+                        Some((self.scratch.d_ffn_gu.ptr(), self.scratch.d_ffn_gu.len())),
+                    ).is_some()
+            });
+            let fused_gu_nvfp4 = gu_nvfp4_scale.is_some();
+            let gu_softcap = gu_nvfp4_scale.unwrap_or(0.0);
+            let gu_mode = if fused_gu_nvfp4 {
+                7
+            } else if fused_gu_swiglu {
+                3
+            } else if bf16_ffn_gu && m >= 128 {
+                0
+            } else {
+                1
+            };
             let gu_x_bf16 = if prequant_gu.is_some() { u64::MAX } else { self.scratch.d_xn_bf16.ptr() };
             let fused_gu = match &lw.w_ffn_gu {
                 DevGlimmerFfnGu::Fused(w) => {
@@ -3171,7 +3376,7 @@ impl GlimmerCuda {
                         self.scratch.d_ffn_gu.ptr(),
                         m,
                         gu_mode,
-                        0.0,
+                        gu_softcap,
                         0,
                         true,
                         splitk_scratch,
@@ -3203,31 +3408,51 @@ impl GlimmerCuda {
                 } else {
                     320u32
                 };
-                let sw_flags = i32::from(fused_gu) | if bf16_ffn_gu { 2 } else { 0 };
-                let mut sw_fp4 = GlimmerElemArgs {
-                    tokens: 0,
-                    embed_w: 0,
-                    h: 0,
-                    sub_in: self.scratch.d_ffn_gu.ptr(),
-                    post_norm_w: if fused_gu { 0 } else { self.scratch.d_ffn_up.ptr() },
-                    pre_norm_w: 0,
-                    taps_bf16: 0,
-                    out_bf16: 0,
-                    out_q8: x_fp4_ptr,
-                    out_ds: x_sf_ptr,
-                    m: m as i32,
-                    dim: n_ff as i32,
-                    tap_or_flags: sw_flags,
-                    n_taps: 0,
-                    post_eps: 0.0,
-                    pre_eps: 0.0,
-                };
-                unsafe {
-                    self.kernels.launch(
-                        "gl_swiglu_quant_nvfp4_sm120",
-                        &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &self.stream, use_pdl),
-                        &mut sw_fp4,
-                    )?;
+                if fused_gu_nvfp4 {
+                    // `w_ffn_gu` (`mode = 7`) already quantized `SwiGLU` directly into `d_ffn_gu` (`x_fp4 + x_sf + x_outer`)!
+                } else if fused_gu_swiglu {
+                    let mut qa = crate::params::QscQuantXArgs {
+                        x_bf16: self.scratch.d_ffn_gu.ptr(),
+                        x_q8: x_fp4_ptr,
+                        x_ds: x_sf_ptr,
+                        rows: m as i32,
+                        cols: n_ff as i32,
+                    };
+                    unsafe {
+                        self.kernels.launch(
+                            "qsc_quant_x_nvfp4_sm120",
+                            &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &self.stream, use_pdl),
+                            &mut qa,
+                        )?;
+                    }
+                } else {
+                    let sw_flags = i32::from(fused_gu)
+                        | if bf16_ffn_gu && m >= 128 { 2 } else { 0 };
+                    let mut sw_fp4 = GlimmerElemArgs {
+                        tokens: 0,
+                        embed_w: 0,
+                        h: 0,
+                        sub_in: self.scratch.d_ffn_gu.ptr(),
+                        post_norm_w: if fused_gu { 0 } else { self.scratch.d_ffn_up.ptr() },
+                        pre_norm_w: 0,
+                        taps_bf16: 0,
+                        out_bf16: 0,
+                        out_q8: x_fp4_ptr,
+                        out_ds: x_sf_ptr,
+                        m: m as i32,
+                        dim: n_ff as i32,
+                        tap_or_flags: sw_flags,
+                        n_taps: 0,
+                        post_eps: 0.0,
+                        pre_eps: 0.0,
+                    };
+                    unsafe {
+                        self.kernels.launch(
+                            "gl_swiglu_quant_nvfp4_sm120",
+                            &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &self.stream, use_pdl),
+                            &mut sw_fp4,
+                        )?;
+                    }
                 }
             } else {
                 let mut sw = GlimmerElemArgs {
@@ -3263,6 +3488,11 @@ impl GlimmerCuda {
             }
 
             // 6. FFN Down projection (QAT-trained for Blackwell `sm_120a` W4A4 NVFP4: allow_w4a4_sm120 = true!)
+            let down_scratch = if fused_gu_nvfp4 {
+                Some((self.scratch.d_ffn_gu.ptr(), self.scratch.d_ffn_gu.len()))
+            } else {
+                splitk_scratch
+            };
             let is_last_layer = il + 1 == n_layer;
             let bf16_ffn_down = w4a4_attn_prefill && !(is_last_layer && final_need_q8);
             if bf16_ffn_down {
@@ -3271,7 +3501,7 @@ impl GlimmerCuda {
                     &self.stream,
                     sub_proj_ptr,
                     m,
-                    splitk_scratch,
+                    down_scratch,
                 )?;
             } else {
                 let down_x_bf16 = if prequant_down.is_some() { u64::MAX } else { self.scratch.d_ffn_bf16.ptr() };
@@ -3287,7 +3517,7 @@ impl GlimmerCuda {
                     0.0,
                     0,
                     true,
-                    splitk_scratch,
+                    down_scratch,
                 )?;
             }
             self.tp_allreduce_sub((2 * il + 1) as i32, m)?;
@@ -3299,43 +3529,80 @@ impl GlimmerCuda {
                 self.weights.out_norm.ptr()
             };
             if bf16_ffn_down {
-                let (x_fp4_h_ptr, x_sf_h_ptr) = w4a4_qkvg_prequant.unwrap();
-                let (next_fp4, next_sf, final_bf16, grid_m) = if !is_last_layer {
-                    (x_fp4_h_ptr, x_sf_h_ptr, 0u64, m_pad8 as u32)
-                } else {
-                    let out_bf = if head != GlimmerHeadMode::None {
-                        self.scratch.d_xn_bf16.ptr()
-                    } else {
-                        0
+                let next_2term_qkvg = !is_last_layer
+                    && two_term_qkvg
+                    && (!glob_only_2term || !self.weights.layers[il + 1].is_swa);
+                if next_2term_qkvg && fused_post_2term_qkvg {
+                    let (x_fp4_2t, x_sf_2t) = two_term_qkvg_layout.unwrap();
+                    let m_pad4 = ((m + 3) & !3) as u32;
+                    let mut post_2t = GlimmerElemArgs {
+                        tokens: 0,
+                        embed_w: 0,
+                        h: self.scratch.d_h.ptr(),
+                        sub_in: self.scratch.d_sub_out.ptr(),
+                        post_norm_w: lw.post_ffn_norm.ptr(),
+                        pre_norm_w: next_pre,
+                        taps_bf16: if record_taps { self.scratch.d_taps_bf16.ptr() } else { 0 },
+                        out_bf16: 0,
+                        out_q8: x_fp4_2t,
+                        out_ds: x_sf_2t,
+                        m: m as i32,
+                        dim: h as i32,
+                        tap_or_flags: (lw.tap_slot & 0xFFFF)
+                            | GL_TAP_POSTNORM_BF16_IN
+                            | if bf16_h { GL_ELEM_FLAG_BF16_H } else { 0 },
+                        n_taps,
+                        post_eps: self.cfg.post_norm_eps,
+                        pre_eps: self.cfg.rms_eps,
                     };
-                    (0u64, 0u64, out_bf, m as u32)
-                };
-                let mut post_ffn_fp4 = GlimmerElemArgs {
-                    tokens: 0,
-                    embed_w: 0,
-                    h: self.scratch.d_h.ptr(),
-                    sub_in: self.scratch.d_sub_out.ptr(),
-                    post_norm_w: lw.post_ffn_norm.ptr(),
-                    pre_norm_w: next_pre,
-                    taps_bf16: if record_taps { self.scratch.d_taps_bf16.ptr() } else { 0 },
-                    out_bf16: final_bf16,
-                    out_q8: next_fp4,
-                    out_ds: next_sf,
-                    m: m as i32,
-                    dim: h as i32,
-                    tap_or_flags: (lw.tap_slot & 0xFFFF)
-                        | GL_TAP_POSTNORM_BF16_IN
-                        | if bf16_h { GL_ELEM_FLAG_BF16_H } else { 0 },
-                    n_taps,
-                    post_eps: self.cfg.post_norm_eps,
-                    pre_eps: self.cfg.rms_eps,
-                };
-                unsafe {
-                    self.kernels.launch(
-                        "gl_postnorm_res_tap_prenorm_nvfp4_sm120",
-                        &pdl_cfg([grid_m, 1, 1], [q_threads_h, 1, 1], &self.stream, use_pdl),
-                        &mut post_ffn_fp4,
-                    )?;
+                    unsafe {
+                        self.kernels.launch(
+                            "gl_postnorm_res_tap_prenorm_nvfp4_2term_sm120",
+                            &pdl_cfg([m_pad4, 1, 1], [q_threads_h, 1, 1], &self.stream, use_pdl),
+                            &mut post_2t,
+                        )?;
+                    }
+                } else {
+                    let (x_fp4_h_ptr, x_sf_h_ptr) = w4a4_qkvg_prequant.unwrap();
+                    let (next_fp4, next_sf, final_bf16, grid_m) = if !is_last_layer && !need_bf16_xn {
+                        (x_fp4_h_ptr, x_sf_h_ptr, 0u64, m_pad8 as u32)
+                    } else if !is_last_layer {
+                        (0u64, 0u64, self.scratch.d_xn_bf16.ptr(), m as u32)
+                    } else {
+                        let out_bf = if head != GlimmerHeadMode::None {
+                            self.scratch.d_xn_bf16.ptr()
+                        } else {
+                            0
+                        };
+                        (0u64, 0u64, out_bf, m as u32)
+                    };
+                    let mut post_ffn_fp4 = GlimmerElemArgs {
+                        tokens: 0,
+                        embed_w: 0,
+                        h: self.scratch.d_h.ptr(),
+                        sub_in: self.scratch.d_sub_out.ptr(),
+                        post_norm_w: lw.post_ffn_norm.ptr(),
+                        pre_norm_w: next_pre,
+                        taps_bf16: if record_taps { self.scratch.d_taps_bf16.ptr() } else { 0 },
+                        out_bf16: final_bf16,
+                        out_q8: next_fp4,
+                        out_ds: next_sf,
+                        m: m as i32,
+                        dim: h as i32,
+                        tap_or_flags: (lw.tap_slot & 0xFFFF)
+                            | GL_TAP_POSTNORM_BF16_IN
+                            | if bf16_h { GL_ELEM_FLAG_BF16_H } else { 0 },
+                        n_taps,
+                        post_eps: self.cfg.post_norm_eps,
+                        pre_eps: self.cfg.rms_eps,
+                    };
+                    unsafe {
+                        self.kernels.launch(
+                            "gl_postnorm_res_tap_prenorm_nvfp4_sm120",
+                            &pdl_cfg([grid_m, 1, 1], [q_threads_h, 1, 1], &self.stream, use_pdl),
+                            &mut post_ffn_fp4,
+                        )?;
+                    }
                 }
             } else {
                 let (post_q8_ptr, post_ds_ptr) = if is_last_layer {
@@ -3416,6 +3683,24 @@ impl GlimmerCuda {
         {
             let chunk_cap = 512usize;
             let first_take = head_m.min(chunk_cap);
+            let used_2term_head = if head_m == first_take {
+                self.weights.w_output.launch_nvfp4_w4a4_2term_greedy_argmax(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_xn_bf16.ptr() + bf_off,
+                    first_take,
+                    self.scratch.d_arg_vals.ptr(),
+                    self.scratch.d_next_ids.ptr(),
+                    0,
+                    splitk_scratch,
+                )?
+            } else {
+                false
+            };
+            if used_2term_head {
+                self.lm_head_argmax_fused.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
             if self.weights.w_output.launch_nvfp4_w4a16_greedy_argmax(
                 &self.kernels,
                 &self.stream,
@@ -4873,6 +5158,13 @@ impl GlimmerCuda {
         let mut block: Vec<u32> = Vec::with_capacity(GLIMMER_MAX_BURST_M);
         let prof = env_flag("GLIMMER_PROFILE");
         let (mut t_prop_s, mut t_ver_s, mut t_com_s) = (0.0f64, 0.0f64, 0.0f64);
+        let adaptive_c1_tree = matches!(self.kernels.sm, Sm::Sm121a)
+            && std::env::var("LUNATIC_GLIMMER_TREE").is_err()
+            && !env_flag("LUNATIC_NO_ADAPTIVE_TREE");
+        let mut c1_in_thinking = self.weights.w_output.rows >= 200_000
+            && self.tok_hist.iter().rev().take(8).any(|&t| t == 200_022)
+            && !self.tok_hist.iter().rev().take(8).any(|&t| t == 200_024);
+        let mut tree_ema_x10: u32 = if c1_in_thinking { 50 } else { 75 };
 
         while emitted.len() < max_new && self.pos() < self.ctx_cap {
             let rem_gen = max_new - emitted.len();
@@ -4913,19 +5205,31 @@ impl GlimmerCuda {
                     let want_tree = self.tree_decode_nodes();
                     let use_tree = greedy && want_nd == 15 && rem_ctx >= 16 && want_tree > 0;
                     if use_tree {
-                        let eff_tree_m = if want_tree >= 64 && rem_ctx >= 64 {
+                        let adapt_want = if adaptive_c1_tree && want_tree == 32 && tree_ema_x10 >= 75 {
+                            16
+                        } else {
+                            want_tree
+                        };
+                        let eff_tree_m = if adapt_want >= 64 && rem_ctx >= 64 {
                             64
-                        } else if want_tree >= 48 && rem_ctx >= 48 {
+                        } else if adapt_want >= 48 && rem_ctx >= 48 {
                             48
-                        } else if want_tree >= 32 && rem_ctx >= 32 {
+                        } else if adapt_want >= 32 && rem_ctx >= 32 {
                             32
                         } else {
                             16
                         };
                         self.ctx.bind()?;
                         if !prof && self.rank1.is_none() {
+                            let c1_tree_temp = if matches!(self.kernels.sm, Sm::Sm121a)
+                                && !env_flag("LUNATIC_NO_ADAPTIVE_TREE_TEMP")
+                            {
+                                Some(if c1_in_thinking || tree_ema_x10 < 66 { 1.15f32 } else { 0.65f32 })
+                            } else {
+                                None
+                            };
                             if let Some(ref mut df2) = self.dflash2 {
-                                let want = df2.enqueue_propose_tree_block(
+                                let want = df2.enqueue_propose_tree_block_with_temp(
                                     &self.kernels,
                                     &self.stream,
                                     &self.weights.embed_w,
@@ -4935,6 +5239,7 @@ impl GlimmerCuda {
                                     eff_tree_m,
                                     self.scratch.d_tokens.ptr(),
                                     self.scratch.d_frame.ptr(),
+                                    c1_tree_temp,
                                 )?;
                                 df2_pipelined_tree = Some(want);
                                 have_block = true;
@@ -5177,9 +5482,13 @@ impl GlimmerCuda {
                 })?;
             }
             self.commit_hist_local(cur_pos, committed_slice);
+            if c1_in_thinking && committed_slice.contains(&200_024) {
+                c1_in_thinking = false;
+            }
 
             if let Some((path, _)) = tree_path {
                 self.compact_tree_path(cur_pos, &path, kv_consumed)?;
+                tree_ema_x10 = (tree_ema_x10 * 2 + (kv_consumed as u32 * 10)) / 3;
             }
             if let Some(ref mut d) = sam {
                 for &t in committed_slice {
@@ -5403,8 +5712,19 @@ impl GlimmerCuda {
             ms.d_row_positions
                 .write_async(0, bytemuck::cast_slice(&pos_i32), &self.stream)?;
         }
+        let group = (self.local().nh(&self.cfg) / self.local().nkv(&self.cfg).max(1)).max(1);
+        let max_rpc = (64 / group).clamp(1, 4);
+        let mut rows_per_cta = 1usize;
+        for r in (2..=max_rpc).rev() {
+            if m.is_multiple_of(r)
+                && row_slots.chunks_exact(r).all(|ch| ch.iter().all(|&s| s == ch[0]))
+            {
+                rows_per_cta = r;
+                break;
+            }
+        }
         let ms = self.mslot.as_ref().expect("mslot");
-        self.launch_trunk_body_core(m, head, record_taps, 0, 0, 0, &[], Some((ms, max_pos, 0)))
+        self.launch_trunk_body_core(m, head, record_taps, 0, 0, 0, &[], Some((ms, max_pos, 0, rows_per_cta)))
     }
 
     pub(crate) fn read_batched_argmax_ids(&self, m: usize) -> Result<Vec<u32>> {
@@ -5627,8 +5947,16 @@ impl GlimmerCuda {
             }
         }
         {
+            let thinking_open_batch = self.weights.w_output.rows >= 200_000
+                && !reqs.is_empty()
+                && reqs.iter().all(|&(_, ids, _)| {
+                    ids.len() >= 2 && ids[ids.len() - 2] >= 200_000 && ids[ids.len() - 1] < 200_000
+                });
             let ms = self.mslot.as_mut().expect("mslot");
-            ms.last_avg_emit_x10 = 40;
+            ms.last_avg_emit_x10 = if thinking_open_batch { 55 } else { 75 };
+            ms.batch_spec_round = 0;
+            ms.batch_probe_sum_x10 = 0;
+            ms.batch_locked_tree_v = if thinking_open_batch { 12 } else { 16 };
             let mp = ms.max_pages_per_slot;
             for &(sl, _, _) in reqs {
                 ms.free_slot_pages_host(sl);
@@ -5998,6 +6326,65 @@ impl GlimmerCuda {
         }
     }
 
+    fn select_batched_tree_v(&self, b: usize, draft_w: usize, all_greedy: bool) -> Option<usize> {
+        if b == 0
+            || !all_greedy
+            || self.glob_kv_q8
+            || !self.kernels.sm.has_nvfp4_hw()
+            || !matches!(draft_w, 8 | 16)
+            || self.n_draft < draft_w - 1
+            || self.tree_decode_nodes() == 0
+            || env_flag("LUNATIC_NO_BATCH_TREE")
+        {
+            return None;
+        }
+        let df2_out_cap = self.dflash2.as_ref().map_or(0, |d| d.max_tree_batch_rows());
+        let max_m = self
+            .scratch
+            .head_rows_cap
+            .min(self.scratch.max_rows)
+            .min(df2_out_cap);
+        let cap_v = (max_m / b).min(32);
+        if cap_v < 2 {
+            return None;
+        }
+        let env_v = std::env::var("LUNATIC_GLIMMER_BATCH_TREE")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| (2..=32).contains(&v));
+        let want_v = env_v.unwrap_or_else(|| {
+            if draft_w == 8 {
+                8
+            } else if b >= 8 && matches!(self.kernels.sm, Sm::Sm121a) {
+                if env_flag("LUNATIC_NO_ADAPTIVE_TREE") {
+                    12
+                } else if let Some(ref ms) = self.mslot {
+                    if ms.batch_locked_tree_v != 0 {
+                        ms.batch_locked_tree_v as usize
+                    } else {
+                        16
+                    }
+                } else {
+                    16
+                }
+            } else if b >= 3 {
+                draft_w
+            } else {
+                let avg_x10 = self.mslot.as_ref().map_or(55, |ms| ms.last_avg_emit_x10);
+                if matches!(self.kernels.sm, Sm::Sm121a)
+                    && std::env::var("LUNATIC_GLIMMER_TREE").is_err()
+                    && !env_flag("LUNATIC_NO_ADAPTIVE_TREE")
+                    && avg_x10 >= 75
+                {
+                    16
+                } else {
+                    self.tree_decode_nodes().min(32)
+                }
+            }
+        });
+        Some(want_v.clamp(2, cap_v))
+    }
+
     pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
         self.can_batched_spec_with_samples(slot_ids, positions, &[])
     }
@@ -6029,19 +6416,21 @@ impl GlimmerCuda {
         if w < 2 {
             return false;
         }
+        let all_greedy = samples.is_empty() || samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
+        let verify_w = self.select_batched_tree_v(b, w, all_greedy).unwrap_or(w);
         let n_swa = self.cfg.n_swa as usize;
         let mut seen = [false; GLIMMER_MAX_SLOTS];
         let mut needed_glob_pages = 0usize;
         for (&sl, &pos) in slot_ids.iter().zip(positions.iter()) {
-            if sl >= ms.n_slots || seen[sl] || pos + w > ms.slot_ctx_cap {
+            if sl >= ms.n_slots || seen[sl] || pos + verify_w > ms.slot_ctx_cap {
                 return false;
             }
             seen[sl] = true;
             let max_swa_span = ms.swa_ring_len.saturating_sub(pos.min(n_swa.saturating_sub(1)));
-            if w > max_swa_span {
+            if verify_w > max_swa_span {
                 return false;
             }
-            let want_pages = (pos + w).div_ceil(GLIMMER_KV_PAGE_SIZE);
+            let want_pages = (pos + verify_w).div_ceil(GLIMMER_KV_PAGE_SIZE);
             needed_glob_pages += want_pages.saturating_sub(ms.slot_pages[sl].len());
         }
         if needed_glob_pages > ms.free_pages.len() {
@@ -6106,6 +6495,10 @@ impl GlimmerCuda {
         );
         let w = self.select_batched_draft_w(b);
         ensure!(w >= 2, "batched DFlash-2 speculative decoding unavailable for b={b}");
+        let all_greedy = samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
+        let tree_v = self.select_batched_tree_v(b, w, all_greedy);
+        let use_batch_tree = tree_v.is_some();
+        let verify_w = tree_v.unwrap_or(w);
 
         let vocab = self.cfg.vocab_size as usize;
         let n_swa = self.cfg.n_swa as usize;
@@ -6117,18 +6510,18 @@ impl GlimmerCuda {
             seen[sl] = true;
             ensure!((toks[i] as usize) < vocab, "invalid token {} >= vocab {vocab}", toks[i]);
             ensure!(
-                pos + w <= slot_ctx_cap,
-                "slot {sl} pos {pos} + w {w} exceeds slot_ctx_cap {slot_ctx_cap}"
+                pos + verify_w <= slot_ctx_cap,
+                "slot {sl} pos {pos} + verify_w {verify_w} exceeds slot_ctx_cap {slot_ctx_cap}"
             );
             let max_swa_span = swa_ring_len.saturating_sub(pos.min(n_swa.saturating_sub(1)));
-            ensure!(w <= max_swa_span, "w={w} exceeds SWA disjointness margin {max_swa_span}");
+            ensure!(verify_w <= max_swa_span, "verify_w={verify_w} exceeds SWA disjointness margin {max_swa_span}");
         }
 
-        let total_m = b * w;
+        let total_m = b * verify_w;
         let mut row_slots = Vec::with_capacity(total_m);
         let mut row_positions = Vec::with_capacity(total_m);
         for (&sl, &p0) in slot_ids.iter().zip(positions.iter()) {
-            for wi in 0..w {
+            for wi in 0..verify_w {
                 row_slots.push(sl);
                 row_positions.push(p0 + wi);
             }
@@ -6148,14 +6541,6 @@ impl GlimmerCuda {
         let max_pos = self.ensure_mslot_pages_for_rows(&row_slots, &row_positions)?;
         self.ctx.bind()?;
 
-        let all_greedy = samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
-        let use_batch_tree = all_greedy
-            && !self.glob_kv_q8
-            && self.kernels.sm.has_nvfp4_hw()
-            && matches!(w, 8 | 16)
-            && self.n_draft >= w - 1
-            && self.tree_decode_nodes() > 0
-            && !env_flag("LUNATIC_NO_BATCH_TREE");
         self.last_batch_tree = use_batch_tree;
         self.last_batch_compacted = 0;
         let row_tree_masks_ptr = if use_batch_tree {
@@ -6164,7 +6549,7 @@ impl GlimmerCuda {
             0
         };
 
-        // 1. Batched `[B * W]` DFlash-2 proposal (either `B` best-first trees or `B` Viterbi chains, no CPU sync):
+        // 1. Batched DFlash-2 proposal (`[B * W]` draft -> `[B * verify_w]` trees or Viterbi chains, no CPU sync):
         let d_cand_ptr = if use_batch_tree {
             self.dflash2
                 .as_mut()
@@ -6178,6 +6563,7 @@ impl GlimmerCuda {
                     toks,
                     positions,
                     w,
+                    verify_w,
                     row_tree_masks_ptr,
                 )?
         } else {
@@ -6196,7 +6582,7 @@ impl GlimmerCuda {
                 )?
         };
 
-        // 2. Zero-sync pipeline `d_cand_ptr -> d_tokens` + 52-layer `[B * W]` target verification:
+        // 2. Zero-sync pipeline `d_cand_ptr -> d_tokens` + 52-layer `[B * verify_w]` target verification:
         copy_dtod_async(self.scratch.d_tokens.ptr(), d_cand_ptr, total_m * 4, &self.stream)?;
         let sl_i32: Vec<i32> = row_slots.iter().map(|&s| s as i32).collect();
         let pos_i32: Vec<i32> = row_positions.iter().map(|&p| p as i32).collect();
@@ -6213,17 +6599,35 @@ impl GlimmerCuda {
             GlimmerHeadMode::AllLogitsScaled
         };
         {
+            let group = (self.local().nh(&self.cfg) / self.local().nkv(&self.cfg).max(1)).max(1);
+            let max_rpc = (64 / group).clamp(1, 4);
+            let mut rows_per_cta = 1usize;
+            for r in (2..=max_rpc).rev() {
+                if verify_w.is_multiple_of(r) {
+                    rows_per_cta = r;
+                    break;
+                }
+            }
             let ms = self.mslot.as_ref().expect("mslot");
-            self.launch_trunk_body_core(total_m, head, true, 0, 0, 0, &[], Some((ms, max_pos, row_tree_masks_ptr)))?;
+            self.launch_trunk_body_core(
+                total_m,
+                head,
+                true,
+                0,
+                0,
+                0,
+                &[],
+                Some((ms, max_pos, row_tree_masks_ptr, rows_per_cta)),
+            )?;
         }
 
-        // 3. Read `[B * W]` verified tokens (single GPU-CPU sync!) + proposed trees/chains:
+        // 3. Read `[B * verify_w]` verified tokens (single GPU-CPU sync!) + proposed trees/chains:
         let preds = if all_greedy {
             self.read_batched_argmax_ids(total_m)?
         } else {
             let mut row_samples = Vec::with_capacity(total_m);
             for &samp in samples {
-                for wi in 0..w {
+                for wi in 0..verify_w {
                     row_samples.push(samp.map(|(cfg, base_seed)| {
                         (cfg, base_seed.wrapping_add((wi as u64).wrapping_mul(SPEC_SEED_STEP)))
                     }));
@@ -6248,21 +6652,21 @@ impl GlimmerCuda {
         // 4. Per-slot acceptance, paged tree KV compaction, & single batched DFlash-2 tap commit:
         let prop_n = w - 1;
         let mut out_vecs = Vec::with_capacity(b);
-        let mut commit_slots = Vec::with_capacity(total_m);
-        let mut commit_pos = Vec::with_capacity(total_m);
-        let mut commit_src_rows = Vec::with_capacity(total_m);
-        let mut obs_toks = Vec::with_capacity(total_m + b);
+        let mut commit_slots = Vec::with_capacity(b * w);
+        let mut commit_pos = Vec::with_capacity(b * w);
+        let mut commit_src_rows = Vec::with_capacity(b * w);
+        let mut obs_toks = Vec::with_capacity(b * (w + 1));
         let mut compact_recs: Vec<GlimmerPagedTreeCompactRec> = Vec::new();
 
         if use_batch_tree {
             let max_depth = prop_n.min(15);
             for bi in 0..b {
-                let base = bi * w;
+                let base = bi * verify_w;
                 let sl = slot_ids[bi];
                 let p0 = positions[bi];
-                let mut path = [0usize; 16];
+                let mut path = [0usize; 32];
                 let mut n = 0usize;
-                for wi in 1..w {
+                for wi in 1..verify_w {
                     let prev = path[n];
                     if parents_flat[base + wi] as usize != prev {
                         continue;
@@ -6392,7 +6796,7 @@ impl GlimmerCuda {
                 tot_emit += emitted.len();
             }
             let cur_x10 = ((tot_emit * 10) / b.max(1)) as u32;
-            ms.last_avg_emit_x10 = (ms.last_avg_emit_x10 + cur_x10) / 2;
+            ms.last_avg_emit_x10 = (ms.last_avg_emit_x10 * 3 + cur_x10) / 4;
         }
 
         Ok(out_vecs)

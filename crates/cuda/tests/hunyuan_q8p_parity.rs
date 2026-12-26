@@ -77,6 +77,7 @@ fn hunyuan_q8p_screen_bound_sound_and_argmax_exact() -> Result<()> {
         q4kp_lo2_off: 0,
         nvfp4_rep_sm120: false,
         q8p_hi4: None,
+        mxfp8_q8_sm120: None,
     };
     assert!(lin.enable_q8p_screen(&ctx, &kernels, &stream)?, "Q8P repack should be enabled");
 

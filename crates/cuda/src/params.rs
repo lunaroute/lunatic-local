@@ -2141,7 +2141,6 @@ pub struct NcWideResArgs {
 }
 const _: () = assert!(std::mem::size_of::<NcWideResArgs>() == 120);
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct NcPackRowsArgs {

@@ -82,7 +82,24 @@ Because 39 of Glimmer 1.5's 52 layers use `SWA-2048` (`0.16 GiB` fixed ring) and
 | **`65,536`** | **`3,350.4–3,463.7 tok/s`** (`18.92–19.56 s`, **`+4.8%` vs P2**) | `13.28–13.46 tok/s` | — | `416.0 tok/s` | `26.32 GiB` (`@69K` cap) | **Beats `TensorFold` (`3,355.1`) & `PlusTen-AI` (`3,010`, `+15.1%`)** |
 | **`131,072`** | **`2,673.7–2,758.7 tok/s`** (`47.75–49.02 s`, **`+3.6%` vs P2**) | **`12.67–12.87 tok/s`** (`77.7–78.9 ms/tok`) | **`70.02–76.27 tok/s`** (`5.46×–5.95×`, `7.08–7.73 tok/rnd`) | `386.8 tok/s` | `27.49–27.56 GiB` (`@132–135K` cap) | **`--niah 131072` (`125,191` tok): `PASS`** (**`45.38 s`, `2,758.7 tok/s`**, `AMBER-QUARTZ-94812`) · **beats `TensorFold` (`2,617.1`) & `PlusTen-AI` (`2,405`)** |
 | **`262,144` (`256K`)** | **`1,930.3–1,948.9 tok/s`** (`134.51–135.81 s`) | `11.23–11.40 tok/s` | — | — | **`26.52–30.02 GiB`** (`@266K` cap) | **Beats `TensorFold` (`1,828.0`, `+6.6%`)** · `2.24 min` full `256K` cold prefill |
+| **`262,144` (`256K`)** | **`1,930.3–1,948.9 tok/s`** (`134.51–135.81 s`) | `11.23–11.40 tok/s` | — | — | **`26.52–30.02 GiB`** (`@266K` cap) | **Beats `TensorFold` (`1,828.0`, `+6.6%`)** · `2.24 min` full `256K` cold prefill |
+| **`449,777` (`450K`)** | **`1,681.4–1,689.6 tok/s`** (`266.2–267.5 s`) | `10.11 tok/s` | — | — | **`33.71 GiB`** (`@460.8K` cap) | Per-query-head token-coherent `MXFP8` FA3 + V-permuted shadow (**beats `TensorFold` `1,542`, `+9.0%–9.6%`**) |
 | **`1,048,576` (`1M`)** | `chunk = 4,096` | `14.7 tok/s` *(short prompt)* | **`99.81–104.60 tok/s`** *(LRU-512 @ `68` tok inside `1M` `FP16` KV, 32-node tree)* | — | **`37.88–38.41 GiB`** (`31.82 GiB` `--kv-q8`) | Full `1M` `FP16` Global KV + 32-node tree resident on single 128 GB GB10 |
+
+#### Official `4K–450K` Cold Prefill & `×1` / `16×` Batched Tree Head-to-Head (`HF NVFP4` + `-NVFP4-assistant`, `kv=swa_f16+glob_f16`, `--ctx 460800 --slots 16`)
+
+Measured on `sparky1` (`1× GB10`) with lossless `FP16` Global NoPE KV (`kv=swa_f16+glob_f16`), `perf_glimmer --ctx 460800 --n-gen 0 --context-sweep 4125,32823,105990,449777`, and unmodified `bench_openai.py` / `bench_concurrent.py` (`--temperatures 0 --tokens 256 --reps 3`, `24/24` identical replies vs `--no-draft` on `scripts/glimmer_quality.py`, `64/64` `--gpu-parity`, `32K` & `128K` NIAH `PASS`):
+
+| Benchmark Metric (`Muse-Glimmer-1.5-30B-NVFP4` + `-NVFP4-assistant`) | TensorFold `release-v2` (`GB10`) | `lunatic-local` (`GB10`, `FP16` Global KV) | Delta |
+|---|---:|---:|---:|
+| **Cold Prefill `4K`** (`4,125` tok) | `3,324 tok/s` | **`4,282.6 tok/s`** (`0.963 s`) | **`+28.8%`** |
+| **Cold Prefill `32K`** (`32,823` tok) | `3,279 tok/s` | **`4,104.5 tok/s`** (`7.997 s`) | **`+25.2%`** |
+| **Cold Prefill `106K`** (`105,990` tok) | `2,512 tok/s` | **`3,276.0–3,324.1 tok/s`** (`32.35 s`) | **`+30.4%–32.3%`** |
+| **Cold Prefill `450K`** (`449,777` tok) | `1,542 tok/s` | **`1,681.4–1,689.6 tok/s`** (`267.50 s`, `33.71 GiB`) | **`+9.0%–9.6%`** |
+| **`Code ×1`** (`fibonacci-raw`, `T = 0`, `256` tok) | `103.92 tok/s` (`82.4 ms` TTFT) | **`107.56–107.96 tok/s`** (`81.7–82.0 ms` TTFT, `8.533 tok/chunk`) | **`+3.5%–3.9%`** |
+| **`Chat ×1`** (`gpu-chat-no-think`, `T = 0`, `256` tok) | `59.32 tok/s` (`184.3 ms` TTFT) | **`69.30–69.47 tok/s`** (`183.1–184.2 ms` TTFT, `5.689 tok/chunk`) | **`+16.8%–17.1%`** |
+| **`16× Code`** (`fibonacci-raw`, `T = 0`, `--slots 16`) | `1,090.1 agg / 1,191.9 steady / 1,069.7 e2e` (`0.38 s` max TTFT) | **`1,237.7–1,239.7 agg / 1,233.2–1,235.3 steady / 1,208.1–1,209.7 e2e`** (`0.10 s` max TTFT) | **`+13.5% agg / +3.5% steady / +12.9% e2e`** |
+| **`16× Chat`** (`gpu-chat-no-think`, `T = 0`, `--slots 16`) | `694.4 agg / 684.1 steady / 581.2 e2e` (`1.18 s` max TTFT) | **`783.8–789.8 agg / 759.7–765.3 steady / 756.4–761.7 e2e`** (`0.21–0.22 s` max TTFT) | **`+12.9% agg / +11.1% steady / +30.2% e2e`** |
 
 ### 3.2 Live HTTP Server Benchmarks (`lunatic-local serve`, `HF NVFP4`, `--ctx 131072`)
 

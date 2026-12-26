@@ -6451,6 +6451,195 @@ fn df2_topk16_stage1_vectorized_matches_cpu_reference() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn mxfp8_fa3_slabbed_matches_single_pass_across_unaligned_slab_boundaries() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping mxfp8_fa3_slabbed_matches_single_pass_across_unaligned_slab_boundaries: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping mxfp8_fa3_slabbed test on {sm:?}");
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let nh = 32usize;
+    let nkv = 2usize;
+    let hd = 128usize;
+    let kv_len = 135_168usize; // 3 x 65,536-key slabs (`0..65536`, `65536..131072`, `131072..135168`)
+    let pos0 = 131_069usize;   // non-multiple-of-8: CTA `q_blk` straddles `131071 -> 131072` mid-CTA!
+    let m = 256usize;
+    let total_pos = pos0 + m;
+
+    // Build a non-periodic 4096-row FP16 KV tile + perturb every 4096-row block so all 3 slabs carry distinct keys/values.
+    let tile_rows = 4096usize;
+    let slot_stride_u32 = 2 * nkv * 64;
+    let mut rng = 0x51AB_FA30_1234_5678u64;
+    let mut next_f = |scale: f32| -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (((rng >> 32) as i32) as f32 / (i32::MAX as f32)) * scale
+    };
+    let d_fp16_kv = cuda::runtime::DeviceBuffer::alloc(&ctx, kv_len * slot_stride_u32 * 4)?;
+    for blk in 0..(kv_len / tile_rows) {
+        let mut tile_u32 = vec![0u32; tile_rows * slot_stride_u32];
+        let k_scale = 0.25 + (blk as f32) * 0.015;
+        let v_scale = 0.30 + ((blk * 7 % 11) as f32) * 0.03;
+        for r in 0..tile_rows {
+            for kh in 0..nkv {
+                let k_dst = r * slot_stride_u32 + kh * 64;
+                let v_dst = r * slot_stride_u32 + (nkv + kh) * 64;
+                for d2 in 0..64 {
+                    let k0 = half::f16::from_f32(next_f(k_scale)).to_bits() as u32;
+                    let k1 = half::f16::from_f32(next_f(k_scale)).to_bits() as u32;
+                    let v0 = half::f16::from_f32(next_f(v_scale)).to_bits() as u32;
+                    let v1 = half::f16::from_f32(next_f(v_scale)).to_bits() as u32;
+                    tile_u32[k_dst + d2] = k0 | (k1 << 16);
+                    tile_u32[v_dst + d2] = v0 | (v1 << 16);
+                }
+            }
+        }
+        d_fp16_kv.write(blk * tile_rows * slot_stride_u32 * 4, bytemuck::cast_slice(&tile_u32))?;
+    }
+
+    let n_blk32 = kv_len / 32;
+    let d_mxfp8_kv = cuda::runtime::DeviceBuffer::alloc(&ctx, n_blk32 * nkv * 8448)?;
+    let num_blks32 = total_pos.div_ceil(32);
+    let mut pack_args = cuda::params::GlimmerDf2Args {
+        p0: d_fp16_kv.ptr(),
+        p1: d_mxfp8_kv.ptr(),
+        i0: 0,
+        i1: kv_len as i32,
+        i2: nkv as i32,
+        i3: 0,
+        i4: 0,
+        i5: total_pos as i32,
+        ..Default::default()
+    };
+    unsafe {
+        kernels.launch(
+            "gl_pack_kv_mxfp8_from_fp16_sm120",
+            &cuda::runtime::LaunchConfig::new([num_blks32 as u32, nkv as u32, 1], [128, 1, 1], &stream),
+            &mut pack_args,
+        )?;
+    }
+
+    let out_elems = m * nh * hd;
+    let q_f32: Vec<f32> = (0..out_elems).map(|_| next_f(0.35)).collect();
+    let g_f32: Vec<f32> = (0..out_elems).map(|_| next_f(1.25)).collect();
+    let d_frame = cuda::runtime::DeviceBuffer::alloc(&ctx, 16)?;
+    d_frame.write(0, bytemuck::cast_slice(&[pos0 as u32, m as u32, 0u32, 0u32]))?;
+    let d_part_o = cuda::runtime::DeviceBuffer::alloc(&ctx, out_elems * 4)?;
+    let d_part_ml = cuda::runtime::DeviceBuffer::alloc(&ctx, m * nh * 8)?;
+
+    for &bf16_io in &[true, false] {
+        let (d_q, d_gate) = if bf16_io {
+            let qb: Vec<u16> = q_f32.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect();
+            let gb: Vec<u16> = g_f32.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect();
+            let dq = cuda::runtime::DeviceBuffer::alloc(&ctx, qb.len() * 2)?;
+            let dg = cuda::runtime::DeviceBuffer::alloc(&ctx, gb.len() * 2)?;
+            dq.write(0, bytemuck::cast_slice(&qb))?;
+            dg.write(0, bytemuck::cast_slice(&gb))?;
+            (dq, dg)
+        } else {
+            let dq = cuda::runtime::DeviceBuffer::alloc(&ctx, q_f32.len() * 4)?;
+            let dg = cuda::runtime::DeviceBuffer::alloc(&ctx, g_f32.len() * 4)?;
+            dq.write(0, bytemuck::cast_slice(&q_f32))?;
+            dg.write(0, bytemuck::cast_slice(&g_f32))?;
+            (dq, dg)
+        };
+        let d_out_ref = cuda::runtime::DeviceBuffer::alloc(&ctx, out_elems * 2)?;
+        let d_out_got = cuda::runtime::DeviceBuffer::alloc(&ctx, out_elems * 2)?;
+        // Poison output buffer with sentinel NaNs so any omitted straddling row fails immediately!
+        d_out_got.write(0, &vec![0xFFu8; out_elems * 2])?;
+        let q8_blocks = out_elems / 16;
+        let d_q8_ref = cuda::runtime::DeviceBuffer::alloc(&ctx, out_elems)?;
+        let d_ds_ref = cuda::runtime::DeviceBuffer::alloc(&ctx, q8_blocks * 8)?;
+        let d_q8_got = cuda::runtime::DeviceBuffer::alloc(&ctx, out_elems)?;
+        let d_ds_got = cuda::runtime::DeviceBuffer::alloc(&ctx, q8_blocks * 8)?;
+
+        let flags = if bf16_io { 0x10_0000 } else { 0 };
+        let gx = (m as u32).div_ceil(8);
+        let kq_scale = 1.0f32 / (hd as f32).sqrt();
+        let mut aa_ref = cuda::params::GlimmerAttnArgs {
+            q_out: d_q.ptr(),
+            qkvg_or_q: 0,
+            k_in: 0,
+            v_in: 0,
+            gate_in: d_gate.ptr(),
+            qk_norms: 0,
+            kv_cache: d_mxfp8_kv.ptr(),
+            part_o: 0,
+            part_ml: 0,
+            out_bf16: d_out_ref.ptr(),
+            out_q8: if bf16_io { 0 } else { d_q8_ref.ptr() },
+            out_ds: if bf16_io { 0 } else { d_ds_ref.ptr() },
+            frame: d_frame.ptr(),
+            m: m as i32,
+            layer_slot: 0,
+            kv_len: kv_len as i32,
+            n_head: nh as i32,
+            n_kv: nkv as i32,
+            n_swa: 0,
+            split_k_and_flags: flags,
+            gate_row_stride: (nh * hd) as i32,
+            eps: 1e-5,
+            rope_base: 500_000.0,
+            kq_scale,
+            _pad: 0,
+        };
+        unsafe {
+            kernels.launch(
+                "gl_attn_prefill_mxfp8_sm120",
+                &cuda::runtime::LaunchConfig::new([gx, nkv as u32, 1], [256, 1, 1], &stream),
+                &mut aa_ref,
+            )?;
+        }
+
+        let n_slabs = total_pos.div_ceil(65_536);
+        assert_eq!(n_slabs, 3);
+        for kh in 0..nkv {
+            for slab_idx in 0..n_slabs {
+                let mut aa_slab = aa_ref;
+                aa_slab.part_o = d_part_o.ptr();
+                aa_slab.part_ml = d_part_ml.ptr();
+                aa_slab.out_bf16 = d_out_got.ptr();
+                aa_slab.out_q8 = if bf16_io { 0 } else { d_q8_got.ptr() };
+                aa_slab.out_ds = if bf16_io { 0 } else { d_ds_got.ptr() };
+                aa_slab._pad = ((slab_idx as i32) << 8) | (kh as i32);
+                unsafe {
+                    kernels.launch(
+                        "gl_attn_prefill_mxfp8_slab_sm120",
+                        &cuda::runtime::LaunchConfig::new([gx, 1, 1], [256, 1, 1], &stream),
+                        &mut aa_slab,
+                    )?;
+                }
+            }
+        }
+        stream.synchronize()?;
+
+        let mut ref_u16 = vec![0u16; out_elems];
+        let mut got_u16 = vec![0u16; out_elems];
+        d_out_ref.read(0, bytemuck::cast_slice_mut(&mut ref_u16))?;
+        d_out_got.read(0, bytemuck::cast_slice_mut(&mut got_u16))?;
+        let mut max_diff = 0.0f32;
+        for i in 0..out_elems {
+            let rf = half::bf16::from_bits(ref_u16[i]).to_f32();
+            let gf = half::bf16::from_bits(got_u16[i]).to_f32();
+            assert!(gf.is_finite(), "non-finite slabbed FA3 output at idx {i} (row {})", i / (nh * hd));
+            max_diff = max_diff.max((rf - gf).abs());
+        }
+        assert!(
+            max_diff < 1e-2,
+            "slabbed MXFP8 FA3 mismatch (bf16_io={bf16_io}): max_abs_diff={max_diff}"
+        );
+    }
+    Ok(())
+}
+
 
 
 

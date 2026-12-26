@@ -167,6 +167,9 @@ fn main() -> anyhow::Result<()> {
         tp,
         get("--devices").as_deref(),
     )?;
+    if is_hf_dir {
+        eng.load_hf_input_scales(&model_path);
+    }
     eprintln!(
         "Loaded {} in {:.2}s | ctx={} chunk={} VRAM={:.2} GiB",
         eng.backend_summary(),

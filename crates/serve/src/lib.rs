@@ -1637,7 +1637,7 @@ impl Engine {
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
                     };
-                    let gl = cuda::GlimmerCuda::open_with_tp_and_slots(
+                    let mut gl = cuda::GlimmerCuda::open_with_tp_and_slots(
                         &g,
                         &sc,
                         ctx_usize,
@@ -1649,6 +1649,7 @@ impl Engine {
                         devices_spec,
                         slots,
                     )?;
+                    gl.load_hf_input_scales(model);
                     let extra_stops = ["<|eot|>", "<|eom|>"]
                         .iter()
                         .filter_map(|s| tok.special_id(s))
@@ -5399,6 +5400,47 @@ pub fn drain_generation_queue(
         // if there is no draft head AND no reusable cached prefix (never discard a prefix hit!), and
         // with a draft the sampled arm only fires once another request is queued (a lone request
         // stays on c=1 with its draft and prefix anchors).
+        if max_slots > 1 {
+            // Micro-coalesce simultaneous bursts arriving across Tokio HTTP tasks (`0.25 ms` check
+            // when `q == 1`, up to `2.5 ms` if peers are actively arriving) so a 16-stream wave
+            // enters `prefill_ragged_slots` together instead of staggering Slot 0 on `c = 1`.
+            let init_len = {
+                let q = queue.lock().unwrap();
+                if q.is_empty() || q.len() >= max_slots || q.iter().any(|r| r.mm.is_some()) {
+                    0
+                } else {
+                    q.len()
+                }
+            };
+            if init_len > 0 {
+                let mut prev_len = init_len;
+                let mut quiet_polls = 0usize;
+                for poll in 0..50 {
+                    std::thread::sleep(std::time::Duration::from_micros(if prev_len < 2 { 350 } else { 500 }));
+                    let cur_len = queue.lock().unwrap().len();
+                    if cur_len >= max_slots {
+                        break;
+                    }
+                    if cur_len < 2 {
+                        // Solo request: wait at most ~1.05 ms (3 x 350 us) for a concurrent peer
+                        // (e.g. Python ThreadPoolExecutor + 170-tok chat tokenize) before running c=1.
+                        if poll >= 2 {
+                            break;
+                        }
+                        continue;
+                    }
+                    if cur_len == prev_len {
+                        quiet_polls += 1;
+                        if quiet_polls >= 8 {
+                            break;
+                        }
+                    } else {
+                        prev_len = cur_len;
+                        quiet_polls = 0;
+                    }
+                }
+            }
+        }
         let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_inkling) = {
             let mut q = queue.lock().unwrap();
             // Drop dead (disconnected/cancelled) entries before counting so a lone live request
@@ -6072,32 +6114,77 @@ pub fn drain_generation_queue(
                     } else {
                         spec_low_streak = 0;
                     }
-                    let mut next_active = Vec::with_capacity(active.len());
+                    let batch_n = active.len();
+                    let mut next_active = Vec::with_capacity(batch_n);
+                    let mut deferred_finals: Vec<(tokio::sync::mpsc::UnboundedSender<u32>, Option<u32>, usize)> = Vec::new();
                     for (mut st, toks) in active.into_iter().zip(multi_preds) {
+                        let mut valid_toks = Vec::with_capacity(toks.len());
                         let mut done = false;
-                        let mut emitted_in_round = 0usize;
                         for tok in toks {
                             st.pos += 1;
-                            if st.stops.contains(&tok) || st.tx.send(tok).is_err() {
+                            if st.stops.contains(&tok) {
                                 done = true;
                                 break;
                             }
                             st.emitted += 1;
-                            emitted_in_round += 1;
                             st.cur_tok = tok;
+                            valid_toks.push(tok);
                             if st.emitted >= st.max_new || st.pos + 1 >= slot_ctx_cap {
                                 done = true;
                                 break;
                             }
                         }
-                        if done {
-                            let _ = runner.reset_seq_slot(st.slot);
-                            free_slots.push(st.slot);
-                        } else {
-                            if let Some((_, ref mut seed)) = st.sample {
-                                *seed = seed.wrapping_add((emitted_in_round as u64).wrapping_mul(BATCH_SEED_STEP));
+                        let emitted_in_round = valid_toks.len();
+                        if done && batch_n >= 2 && valid_toks.len() >= 2 {
+                            let last_tok = valid_toks.pop();
+                            let mut closed = false;
+                            for t in valid_toks {
+                                if st.tx.send(t).is_err() {
+                                    closed = true;
+                                    break;
+                                }
                             }
-                            next_active.push(st);
+                            deferred_finals.push((st.tx, if closed { None } else { last_tok }, st.slot));
+                        } else if done {
+                            for t in valid_toks {
+                                if st.tx.send(t).is_err() {
+                                    break;
+                                }
+                            }
+                            deferred_finals.push((st.tx, None, st.slot));
+                        } else {
+                            let mut closed = false;
+                            for t in valid_toks {
+                                if st.tx.send(t).is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            if closed {
+                                deferred_finals.push((st.tx, None, st.slot));
+                            } else {
+                                if let Some((_, ref mut seed)) = st.sample {
+                                    *seed = seed.wrapping_add((emitted_in_round as u64).wrapping_mul(BATCH_SEED_STEP));
+                                }
+                                next_active.push(st);
+                            }
+                        }
+                    }
+                    if !deferred_finals.is_empty() {
+                        if next_active.is_empty() && deferred_finals.iter().any(|(_, lt, _)| lt.is_some()) {
+                            std::thread::sleep(std::time::Duration::from_millis(4));
+                        }
+                        let mut to_reset = Vec::with_capacity(deferred_finals.len());
+                        for (tx, last_tok, slot) in deferred_finals {
+                            if let Some(lt) = last_tok {
+                                let _ = tx.send(lt);
+                            }
+                            drop(tx);
+                            to_reset.push(slot);
+                        }
+                        for slot in to_reset {
+                            let _ = runner.reset_seq_slot(slot);
+                            free_slots.push(slot);
                         }
                     }
                     active = next_active;

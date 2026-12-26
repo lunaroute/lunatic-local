@@ -509,6 +509,35 @@ fn cache_paths(cache_dir: &Path, stem_base: &str, eff_bf16: bool) -> (PathBuf, P
     (cache_dir.join(format!("{stem}.gguf")), cache_dir.join(format!("{stem}.qsc")))
 }
 
+/// Reads per-layer calibrated `model.layers.{il}.mlp.down_proj.input_scale` (`amax / (448 * 6)`)
+/// from a ModelOpt / compressed-tensors `NVFP4` Muse Glimmer HF directory, returning `Some(scales)`
+/// when all `n_layer` layers carry finite positive scales.
+pub fn read_glimmer_hf_ffn_down_input_scales(dir: &Path, n_layer: usize) -> Option<Vec<f32>> {
+    if !dir.is_dir() || n_layer == 0 {
+        return None;
+    }
+    let cfg_v = config_json(dir)?;
+    let compressed_tensors = cfg_v
+        .get("quantization_config")
+        .and_then(|q| q.get("quant_method"))
+        .and_then(Value::as_str)
+        == Some("compressed-tensors");
+    let headers = scan_hf_headers(dir, false).ok()?;
+    let st = Safetensors::open_dir(dir).ok()?;
+    let mut out = Vec::with_capacity(n_layer);
+    for il in 0..n_layer {
+        let name = format!("model.layers.{il}.mlp.down_proj.input_scale");
+        let hdr = headers.get(&name)?;
+        let raw = st.read_f32(&hdr.raw).ok()?;
+        let &v = raw.first()?;
+        if !v.is_finite() || v <= 0.0 {
+            return None;
+        }
+        out.push(if compressed_tensors { 1.0 / v } else { v });
+    }
+    Some(out)
+}
+
 /// Header-only memory budget estimate for a Muse Glimmer HF checkpoint directory.
 pub fn glimmer_hf_budget(
     dir: &Path,

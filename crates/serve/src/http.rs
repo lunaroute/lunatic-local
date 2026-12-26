@@ -686,6 +686,7 @@ pub fn format_model_entry(meta: ModelMetadata<'_>) -> Value {
         "max": { "supported": has_level("max") },
         "levels": levels
     });
+    let is_glimmer_dialect = matches!(meta.dialect, ModelDialect::Glimmer);
     let capabilities_val = json!({
         "chat": { "supported": !meta.decision_only },
         "decisions": { "supported": true },
@@ -702,6 +703,8 @@ pub fn format_model_entry(meta: ModelMetadata<'_>) -> Value {
         "async_tools": { "supported": false },
         "server_tools": { "supported": false },
         "context_management": { "supported": false },
+        "thinking_switch": supports_reasoning,
+        "thinking_applicable": supports_reasoning && !is_glimmer_dialect,
         "thinking": thinking_caps,
         "effort": effort_caps
     });
@@ -1996,7 +1999,13 @@ pub fn prepare_prompt(
             "forced tool_choice is not supported for this model architecture; use a Qwen3.5/3.6/3.8, Qwen4, Inkling, or Mistral model for tool calling".to_string(),
         ));
     }
-    let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
+    let effort = if enable_thinking == Some(false) {
+        Some("none")
+    } else if eff.is_none() && dialect == ModelDialect::Glimmer {
+        Some("xhigh")
+    } else {
+        eff
+    };
     let effort_off = matches!(
         effort.map(str::trim),
         Some("none") | Some("off") | Some("0") | Some("0.0")
@@ -2418,10 +2427,18 @@ async fn drive_text_stream_inner(
         } else {
             rx.recv().await
         };
-        let Some(t) = maybe_t else { break };
-        count += 1;
-        if let Some(delta) = dec.push_token(tok, t) {
-            let (keep_going, hit) = apply_stop_step(&mut matcher, &delta, emit);
+        let Some(t0) = maybe_t else { break };
+        let mut batch_delta = String::new();
+        let mut cur_t = Some(t0);
+        while let Some(t) = cur_t {
+            count += 1;
+            if let Some(d) = dec.push_token(tok, t) {
+                batch_delta.push_str(&d);
+            }
+            cur_t = rx.try_recv().ok();
+        }
+        if !batch_delta.is_empty() {
+            let (keep_going, hit) = apply_stop_step(&mut matcher, &batch_delta, emit);
             if let Some(sx) = sx_opt {
                 if !sx.flush().await {
                     closed = true;
@@ -2800,70 +2817,101 @@ async fn drive_openai_chat_stream_inner(
             rx.recv().await
         };
         let Some(t) = maybe_t else { break };
-        count += 1;
         if let Some(gp) = gl_parser.as_mut() {
-            let mut chunks: Vec<String> = Vec::new();
-            if Some(t) == gl_id_start {
-                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
-                chunks.push("<|start|>".into());
-            } else if Some(t) == gl_id_msg {
-                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
-                chunks.push("<|message|>".into());
-            } else if Some(t) == gl_id_eom {
-                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
-                chunks.push("<|eom|>".into());
-            } else if Some(t) == gl_id_eot || t == tok.eos() {
-                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
-                chunks.push("<|eot|>".into());
-            } else if let Some(d) = c_dec.push_token(tok, t) {
-                chunks.push(d);
-            }
-            let mut emitted_gl_reasoning = false;
-            for ch in chunks {
-                for delta in gp.push_chunk(&ch) {
-                    match delta {
-                        OpenAiDelta::Reasoning(r) => {
-                            if !r.is_empty() {
-                                emitted_gl_reasoning = true;
+            let mut pend_r = String::new();
+            let mut pend_c = String::new();
+            let mut cur_t = Some(t);
+            while let Some(t) = cur_t {
+                count += 1;
+                let mut chunks: Vec<String> = Vec::new();
+                if Some(t) == gl_id_start {
+                    if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                    chunks.push("<|start|>".into());
+                } else if Some(t) == gl_id_msg {
+                    if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                    chunks.push("<|message|>".into());
+                } else if Some(t) == gl_id_eom {
+                    if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                    chunks.push("<|eom|>".into());
+                } else if Some(t) == gl_id_eot || t == tok.eos() {
+                    if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                    chunks.push("<|eot|>".into());
+                } else if let Some(d) = c_dec.push_token(tok, t) {
+                    chunks.push(d);
+                }
+                let mut emitted_gl_reasoning = false;
+                for ch in chunks {
+                    for delta in gp.push_chunk(&ch) {
+                        match delta {
+                            OpenAiDelta::Reasoning(r) => {
+                                if !r.is_empty() {
+                                    emitted_gl_reasoning = true;
+                                    if !pend_c.is_empty() {
+                                        let pc = std::mem::take(&mut pend_c);
+                                        if !emit(OpenAiDelta::Content(pc)) {
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                    pend_r.push_str(&r);
+                                }
                             }
-                            if !emit(OpenAiDelta::Reasoning(r)) {
-                                closed = true;
-                                break;
+                            OpenAiDelta::Content(c) => {
+                                if !pend_r.is_empty() {
+                                    let pr = std::mem::take(&mut pend_r);
+                                    if !emit(OpenAiDelta::Reasoning(pr)) {
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                                let (keep_going, hit) =
+                                    apply_stop_step(&mut matcher, &c, &mut |s| {
+                                        pend_c.push_str(&s);
+                                        true
+                                    });
+                                if let Some(s) = hit {
+                                    matched = Some(s);
+                                    break;
+                                }
+                                if !keep_going {
+                                    closed = true;
+                                    break;
+                                }
                             }
+                            OpenAiDelta::ToolCall { .. } => {}
                         }
-                        OpenAiDelta::Content(c) => {
-                            let (keep_going, hit) =
-                                apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
-                            if let Some(s) = hit {
-                                matched = Some(s);
-                                break;
-                            }
-                            if !keep_going {
-                                closed = true;
-                                break;
-                            }
-                        }
-                        OpenAiDelta::ToolCall { .. } => {}
                     }
-                    if let Some(sx) = sx_opt {
-                        if !sx.flush().await {
-                            closed = true;
-                            break;
-                        }
+                    if closed || matched.is_some() || gp.is_done() {
+                        break;
                     }
+                }
+                if emitted_gl_reasoning {
+                    reasoning_count += 1;
                 }
                 if closed || matched.is_some() || gp.is_done() {
                     break;
                 }
+                cur_t = rx.try_recv().ok();
             }
-            if emitted_gl_reasoning {
-                reasoning_count += 1;
+            if !closed && !pend_r.is_empty() && !emit(OpenAiDelta::Reasoning(pend_r)) {
+                closed = true;
+            }
+            if !closed && !pend_c.is_empty() && !emit(OpenAiDelta::Content(pend_c)) {
+                closed = true;
+            }
+            if !closed {
+                if let Some(sx) = sx_opt {
+                    if !sx.flush().await {
+                        closed = true;
+                    }
+                }
             }
             if closed || matched.is_some() || gp.is_done() {
                 break;
             }
             continue;
         }
+        count += 1;
         if let Some(mp) = mis.as_mut() {
             match mp.step(t) {
                 MistralStep::Skip => continue,
@@ -3483,9 +3531,27 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
 
+    let add_special_tokens = v
+        .get("add_special_tokens")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(true);
+    let bos_opt = ctx.tok.bos().or_else(|| {
+        (ctx.dialect == ModelDialect::Glimmer)
+            .then(|| ctx.tok.special_id("<|begin_of_text|>"))
+            .flatten()
+    });
     let (ids, echo_text) = match prompt {
         CompletionPrompt::Text(s) => match ctx.tok.encode(&s) {
-            Ok(ids) => (ids, s),
+            Ok(mut ids) => {
+                if add_special_tokens
+                    && !ids.is_empty()
+                    && let Some(bos) = bos_opt
+                    && ids.first().copied() != Some(bos)
+                {
+                    ids.insert(0, bos);
+                }
+                (ids, s)
+            }
             Err(e) => return Ok(err_resp(&format!("tokenization failed: {e}"), StatusCode::BAD_REQUEST)),
         },
         CompletionPrompt::Ids(ids) => {
