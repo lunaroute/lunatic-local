@@ -6105,6 +6105,112 @@ fn glimmer_bf16_prefill_h_and_q256_fa3_text_mm_parity() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn nvfp4_w4a16_greedy_argmax_single_launch_m256_matches_m1_row_by_row() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping nvfp4_w4a16_greedy_argmax_single_launch_m256_matches_m1_row_by_row: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping nvfp4_w4a16_greedy_argmax_single_launch_m256_matches_m1_row_by_row: {sm:?} has no NVFP4 hw");
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let vocab = 25088u32;
+    let unpadded_n = 25013usize;
+    let cols = 512usize;
+    let max_m = 256usize;
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("argmax_m256_nvfp4.gguf");
+    let qsc_p = tmp.path().join("argmax_m256_nvfp4.qsc");
+    write_glimmer_gguf(&gguf_p, 1, cols as u32, 1024, 32, 2, 128, 64, vocab, Canonical::Nvfp4, false)?;
+
+    // Ensure padded tail rows `unpadded_n..vocab` have huge positive weights so masking is exercised across all M.
+    {
+        let g0 = Gguf::open(&gguf_p)?;
+        let abs_off = g0.tensor_file_location("output.weight")?.1 as usize;
+        let n_blocks = cols / 64;
+        let row_bytes = n_blocks * 36;
+        drop(g0);
+        let mut raw = std::fs::read(&gguf_p)?;
+        for r in unpadded_n..(vocab as usize) {
+            let r_off = abs_off + r * row_bytes;
+            for b in 0..n_blocks {
+                let b_off = r_off + b * 36;
+                raw[b_off..b_off + 4].fill(0x58);
+                raw[b_off + 4..b_off + 36].fill(0x77);
+            }
+        }
+        std::fs::write(&gguf_p, raw)?;
+    }
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+    let mut w_out = QscLinear::upload_full(&ctx, &sc, "output.weight", Some(1.15e-4), false)?;
+    w_out.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    let x_host: Vec<u16> = (0..max_m * cols)
+        .map(|_| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let f = (((rng >> 32) as i32) as f32 / (i32::MAX as f32)) * 1.5;
+            half::bf16::from_f32(f).to_bits()
+        })
+        .collect();
+    let d_x = cuda::runtime::DeviceBuffer::alloc(&ctx, x_host.len() * 2)?;
+    d_x.write(0, bytemuck::cast_slice(&x_host))?;
+    let gn128 = (vocab as usize).div_ceil(128);
+    let d_pv = cuda::runtime::DeviceBuffer::alloc(&ctx, max_m * gn128 * 4)?;
+    let d_pi = cuda::runtime::DeviceBuffer::alloc(&ctx, max_m * gn128 * 4)?;
+    let d_ids = cuda::runtime::DeviceBuffer::alloc(&ctx, max_m * 4)?;
+
+    let mut ref_ids = vec![0u32; max_m];
+    for r in 0..max_m {
+        let ok = w_out.launch_nvfp4_w4a16_greedy_argmax_unpadded(
+            &kernels,
+            &stream,
+            d_x.ptr() + (r * cols * 2) as u64,
+            1,
+            d_pv.ptr(),
+            d_pi.ptr(),
+            d_ids.ptr(),
+            unpadded_n,
+        )?;
+        assert!(ok, "m=1 argmax failed to launch at row {r}");
+        stream.synchronize()?;
+        let mut one = [0u32; 1];
+        d_ids.read(0, bytemuck::cast_slice_mut(&mut one))?;
+        assert!((one[0] as usize) < unpadded_n, "unpadded_n mask failed at row {r}: got {}", one[0]);
+        ref_ids[r] = one[0];
+    }
+
+    for &m in &[1usize, 32, 33, 64, 130, 256] {
+        d_ids.zero()?;
+        let ok = w_out.launch_nvfp4_w4a16_greedy_argmax_unpadded(
+            &kernels,
+            &stream,
+            d_x.ptr(),
+            m,
+            d_pv.ptr(),
+            d_pi.ptr(),
+            d_ids.ptr(),
+            unpadded_n,
+        )?;
+        assert!(ok, "expected single-launch argmax to succeed at m={m}");
+        stream.synchronize()?;
+        let mut got = vec![0u32; m];
+        d_ids.read(0, bytemuck::cast_slice_mut(&mut got))?;
+        assert_eq!(got, ref_ids[..m], "single-launch argmax mismatch vs m=1 at m={m}");
+    }
+    Ok(())
+}
+
 
 
 

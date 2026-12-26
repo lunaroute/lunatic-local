@@ -3387,7 +3387,8 @@ impl GlimmerCuda {
             self.lm_head_argmax_fused.store(false, Ordering::Relaxed);
         }
 
-        // Fused two-stage greedy `NVFP4` `w_output` argmax (`0` `[M, vocab]` F32 `d_logits` write/read).
+        // Fused two-stage greedy `NVFP4` `w_output` argmax (`0` `[M, vocab]` F32 `d_logits` write/read,
+        // single L2-Group-M swizzled launch up to `M = 512`).
         if self.tp.is_none()
             && is_argmax_head
             && (1..=self.scratch.head_rows_cap).contains(&head_m)
@@ -3396,7 +3397,7 @@ impl GlimmerCuda {
             && self.cfg.final_logit_softcapping >= 0.0
             && !env_flag("LUNATIC_NO_FUSED_NVFP4_ARGMAX")
         {
-            let chunk_cap = if self.kernels.sm == Sm::Sm121a { 64usize } else { 32usize };
+            let chunk_cap = 512usize;
             let first_take = head_m.min(chunk_cap);
             if self.weights.w_output.launch_nvfp4_w4a16_greedy_argmax(
                 &self.kernels,

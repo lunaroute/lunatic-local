@@ -1742,9 +1742,9 @@ impl QscLinear {
         out_ids_ptr: u64,
         unpadded_n: usize,
     ) -> Result<bool> {
-        let w4a16_max_m = if kernels.sm == Sm::Sm121a { 64usize } else { 32usize };
+        let w4a16_argmax_max_m = 512usize;
         if m == 0
-            || m > w4a16_max_m
+            || m > w4a16_argmax_max_m
             || self.rows == 0
             || self.cols == 0
             || self.cols % 64 != 0
@@ -1770,7 +1770,9 @@ impl QscLinear {
         let tiles = gn128.saturating_mul(gm);
         let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
         let sk_raw = kernels.sm_count.saturating_mul(2).div_ceil(tiles.max(1)).clamp(1, max_sk);
-        let want_sk = if kernels.sm_count >= 128 {
+        let want_sk = if m > 64 && tiles >= kernels.sm_count.saturating_mul(2) {
+            1u32
+        } else if kernels.sm_count >= 128 {
             sk_raw.max(2.min(max_sk))
         } else if sk_raw == 1
             && tiles > kernels.sm_count
@@ -1785,6 +1787,11 @@ impl QscLinear {
         if want_sk > 1 {
             return Ok(false);
         }
+        let l2_swizzle = if use_m64 && gm > 1 && !crate::runner::env_flag("LUNATIC_NO_L2_SWIZZLE") {
+            0x10000
+        } else {
+            0
+        };
         let mut la = QscLinearArgs {
             codes: self.codes.ptr(),
             params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
@@ -1796,7 +1803,7 @@ impl QscLinear {
             n: self.rows as i32,
             k: self.cols as i32,
             fmt: self.fmt,
-            mode: 5 | (1 << 8),
+            mode: 5 | (1 << 8) | l2_swizzle,
             softcap: 0.0,
             unpadded_n: unpadded_n as i32,
             x_is_q8: 0,
