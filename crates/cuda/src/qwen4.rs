@@ -5194,9 +5194,27 @@ impl Qwen4Cuda {
         Ok(())
     }
 
+    fn refresh_prefill_stage_from_free_vram(&mut self) {
+        if !self.host_kv_enabled || env_flag("LUNATIC_NO_KV_PREFILL_STAGE") {
+            return;
+        }
+        let free_now = self.ctx.mem_info().unwrap_or((0, 0)).0;
+        let cap = choose_gguf_prefill_stage_tok_cap(true, self.ctx_cap, self.kv_tok_bytes, free_now);
+        if cap > 0 {
+            if let Ok(buf) = DeviceBuffer::alloc(&self.ctx, cap * self.kv_tok_bytes) {
+                self.d_kv_stage = Some(buf);
+                self.kv_stage_tok_cap = cap;
+            }
+        }
+    }
+
     pub fn attach_dflash(&mut self, draft_path: &Path, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
         ensure!(self.pp.pp_stages == 1, "Qwen4Cuda DFlash requires PP=1");
         self.ctx.bind()?;
+        // Yield optional 1-layer prefill staging VRAM while loading DFlash so tight cards never OOM,
+        // then re-allocate from actual remaining free VRAM afterward.
+        self.d_kv_stage = None;
+        self.kv_stage_tok_cap = 0;
         let dflash = crate::dflash::DFlashCuda::open_from_path(
             &self.ctx,
             draft_path,
@@ -5255,11 +5273,17 @@ impl Qwen4Cuda {
         } else {
             None
         };
-        self.prepare_dflash_rank_state(max_b, g_tgt, sc_tgt, Some(dflash), dflash_w_out)
+        let res = self.prepare_dflash_rank_state(max_b, g_tgt, sc_tgt, Some(dflash), dflash_w_out);
+        self.refresh_prefill_stage_from_free_vram();
+        res
     }
 
     pub fn attach_dflash_tp2_worker(&mut self, max_b: usize, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
-        self.prepare_dflash_rank_state(max_b, g_tgt, sc_tgt, None, None)
+        self.d_kv_stage = None;
+        self.kv_stage_tok_cap = 0;
+        let res = self.prepare_dflash_rank_state(max_b, g_tgt, sc_tgt, None, None);
+        self.refresh_prefill_stage_from_free_vram();
+        res
     }
 
 

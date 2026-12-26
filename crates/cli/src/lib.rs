@@ -52,6 +52,8 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--kv-bf16",
     "--kv-fp8",
     "--kv-q8",
+    "--host-kv",
+    "--no-host-kv",
     "--ple-gpu",
     "--ple-cpu",
     "--no-moe-profile",
@@ -169,6 +171,7 @@ KEY `serve` OPTIONS:
   --no-mmproj                     Disable automatic sibling mmproj vision loading
   --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
   --kv-q8                         Use Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
+  --host-kv | --no-host-kv        Force or disable CUDA UVA pinned host-RAM KV spill for Qwen4 (default: auto)
   --bf16                          Prefer BF16 where supported (not Qwen4 HF routed experts)
   --nvfp4-moe                     CUDA Qwen4 HF: down-quantize FP8 experts to NVFP4 instead of MXFP8
   --chunk <TOKENS>                Prefill chunk size override
@@ -321,6 +324,7 @@ OPTIONS:
                                   BF16/F32 experts still use NVFP4 RTN with a warning.
   --kv-bf16 | --kv-fp8            KV cache precision override
   --kv-q8                         Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
+  --host-kv | --no-host-kv        Force or disable CUDA UVA pinned host-RAM KV spill for Qwen4 (default: auto)
   --tp <1|2|4>                    CUDA tensor parallelism degree (model-dependent) [default: 1]
   --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
   --devices <d0[,d1,...]>         Explicit CUDA GPU indices (e.g. `0`, `0,1` or `0,1,2,3`)
@@ -644,6 +648,18 @@ mod tests {
         .collect();
         let pos = super::parse_positional(&args, super::BOOL_FLAGS);
         assert_eq!(pos, vec!["serve", "/models/Inkling-2-Mini"]);
+    }
+
+    #[test]
+    fn parse_positional_handles_host_kv_bool_flags_before_model() {
+        for flag in ["--host-kv", "--no-host-kv"] {
+            let args: Vec<String> = ["serve", flag, "/models/Qwen4-35B-A3B-NVFP4", "--port", "8080"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let pos = super::parse_positional(&args, super::BOOL_FLAGS);
+            assert_eq!(pos, vec!["serve", "/models/Qwen4-35B-A3B-NVFP4"], "flag={flag}");
+        }
     }
 
     #[test]

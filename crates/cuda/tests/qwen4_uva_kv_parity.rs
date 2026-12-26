@@ -88,14 +88,20 @@ fn qwen4_hf_uva_host_kv_matches_vram_exact() -> Result<()> {
         }
         long_p.extend_from_slice(&tail);
 
-        let run_wrap = |mode: HostKvMode| -> Result<(Vec<u32>, Vec<u32>)> {
+        let run_wrap = |mode: HostKvMode, no_stage: bool| -> Result<(Vec<u32>, Vec<u32>)> {
             unsafe {
                 std::env::set_var("LUNATIC_SLOTS", "1");
                 std::env::set_var("LUNATIC_HOST_KV_HOT_CAP", "128");
+                if no_stage {
+                    std::env::set_var("LUNATIC_NO_KV_PREFILL_STAGE", "1");
+                } else {
+                    std::env::remove_var("LUNATIC_NO_KV_PREFILL_STAGE");
+                }
             }
             let mut opts = cuda::CudaOpts::fast(draft.is_some());
             opts.host_kv_mode = mode;
-            let mut r = cuda::Qwen4Cuda::open(&dir, draft.as_deref(), 4096, 128, opts)?;
+            let chunk = if no_stage { 256 } else { 128 };
+            let mut r = cuda::Qwen4Cuda::open(&dir, draft.as_deref(), 4096, chunk, opts)?;
             r.reset()?;
             let mut o1 = Vec::new();
             let _ = r.generate_stream(&long_p, 48, None, &mut |t| {
@@ -112,20 +118,25 @@ fn qwen4_hf_uva_host_kv_matches_vram_exact() -> Result<()> {
                 o2.push(t);
                 true
             })?;
-            unsafe { std::env::remove_var("LUNATIC_HOST_KV_HOT_CAP") };
+            unsafe {
+                std::env::remove_var("LUNATIC_HOST_KV_HOT_CAP");
+                std::env::remove_var("LUNATIC_NO_KV_PREFILL_STAGE");
+            }
             Ok((o1, o2))
         };
 
-        let (v1, v2) = run_wrap(HostKvMode::ForceOff)?;
-        let (h1, h2) = run_wrap(HostKvMode::ForceOn)?;
-        assert_eq!(v1, h1, "HF hot-ring wrap-around Turn-1 mismatch");
-        assert_eq!(v2, h2, "HF hot-ring rollback Turn-2 mismatch");
-        eprintln!(
-            "HF hot-ring wrap-around (hot_cap=128, prompt={}) + rollback: 100% bit-exact (t1={}, t2={})",
-            long_p.len(),
-            h1.len(),
-            h2.len()
-        );
+        for no_stage in [false, true] {
+            let (v1, v2) = run_wrap(HostKvMode::ForceOff, no_stage)?;
+            let (h1, h2) = run_wrap(HostKvMode::ForceOn, no_stage)?;
+            assert_eq!(v1, h1, "HF hot-ring wrap-around Turn-1 mismatch (no_stage={no_stage})");
+            assert_eq!(v2, h2, "HF hot-ring rollback Turn-2 mismatch (no_stage={no_stage})");
+            eprintln!(
+                "HF hot-ring wrap-around (hot_cap=128, no_stage={no_stage}, prompt={}) + rollback: 100% bit-exact (t1={}, t2={})",
+                long_p.len(),
+                h1.len(),
+                h2.len()
+            );
+        }
     }
 
     // 2. Multi-slot (`slots=4`) including `clone_slot` (2 identical prompts + 2 distinct)
