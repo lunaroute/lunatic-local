@@ -263,7 +263,7 @@ pub fn attribute_diarized_speakers(
             .unwrap_or_default();
         let speech_ms = ms_from_samples(clean_pcm.len());
 
-        if speech_ms < min_speech_ms {
+        if clean_pcm.is_empty() || speech_ms < min_speech_ms {
             if candidates.is_some() {
                 identities.push(SpeakerIdentity {
                     speaker: letter.clone(),
@@ -515,6 +515,35 @@ mod tests {
                 (id.voiceprint_id.as_deref(), id.name.as_deref()),
                 (None, None)
             );
+        }
+    }
+
+    #[test]
+    fn empty_clean_span_with_zero_min_speech_is_insufficient_audio() {
+        let (_tmp, engine) = engine();
+        // Both speakers are always overlapped, so neither has a clean frame.
+        let probs = vec![[0.9f32, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; 100];
+        let pcm = tone(100 * FRAME, 16_000, 220.0, 0.3);
+        let d = diar_from(probs, 2);
+        let op = OperatingPoint {
+            accept_threshold: 0.5,
+            ambiguity_margin: 0.1,
+            min_speech_ms: 0,
+            overlap_threshold: 0.3,
+        };
+        let attr = attribute_diarized_speakers(&pcm, &d, &engine, Some(&[]), Some(&op), true)
+            .expect("empty clean spans must be per-speaker InsufficientAudio, not an error");
+        let ids = attr.identities.expect("identities requested");
+        assert_eq!(ids.len(), 2);
+        for id in &ids {
+            assert_eq!(id.status, RecognitionOutcome::InsufficientAudio, "{id:?}");
+        }
+        let embs = attr.embeddings.expect("embeddings requested");
+        assert_eq!(embs.len(), 2);
+        for emb in &embs {
+            assert_eq!(emb.status, EmbeddingStatus::InsufficientAudio);
+            assert_eq!(emb.speech_ms, 0);
+            assert!(emb.embedding.is_none());
         }
     }
 

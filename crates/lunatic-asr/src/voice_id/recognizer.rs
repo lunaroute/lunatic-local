@@ -97,12 +97,23 @@ impl RecognitionOutcome {
 }
 
 /// Recognition result without raw vectors or candidate rankings.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RecognitionResult {
     pub outcome: RecognitionOutcome,
     pub voiceprint_id: Option<String>,
     pub name: Option<String>,
     pub speech_ms: u32,
+}
+
+impl std::fmt::Debug for RecognitionResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecognitionResult")
+            .field("outcome", &self.outcome)
+            .field("voiceprint_id", &self.voiceprint_id)
+            .field("name", &self.name.as_ref().map(|_| "<redacted>"))
+            .field("speech_ms", &self.speech_ms)
+            .finish()
+    }
 }
 
 fn invalid_candidates(message: impl Into<String>) -> VoiceIdError {
@@ -392,6 +403,24 @@ impl SpeakerRecognizer {
         candidates: &[CandidateProfile],
         op: &OperatingPoint,
     ) -> Result<RecognitionResult, VoiceIdError> {
+        if emb.vector.is_empty() || emb.vector.len() != emb.dimension {
+            return Err(VoiceIdError::new(
+                VoiceIdErrorCode::InvalidAudio,
+                "embedding vector is empty or does not match its dimension",
+            ));
+        }
+        if !emb.vector.iter().all(|x| x.is_finite()) {
+            return Err(VoiceIdError::new(
+                VoiceIdErrorCode::InvalidAudio,
+                "embedding vector contains non-finite values",
+            ));
+        }
+        if normalize(&emb.vector).is_none() {
+            return Err(VoiceIdError::new(
+                VoiceIdErrorCode::InvalidAudio,
+                "embedding vector has zero norm",
+            ));
+        }
         if emb.speech_ms < op.min_speech_ms {
             return Ok(RecognitionResult {
                 outcome: RecognitionOutcome::InsufficientAudio,
@@ -802,6 +831,48 @@ mod tests {
             "insufficient_audio"
         );
         assert_eq!(RecognitionOutcome::Unavailable.as_str(), "unavailable");
+    }
+
+    #[test]
+    fn match_embedding_rejects_invalid_query_vectors() {
+        let op = op();
+        let cands = vec![candidate("a", Some("Alice"), vec![vec![1.0, 0.0]])];
+        // A NaN query sorts first under total_cmp; it must fail closed, never match.
+        let mut wrong_dim = embedding(vec![1.0, 0.0], 1_000);
+        wrong_dim.dimension = 3;
+        for bad in [
+            embedding(vec![f32::NAN, 0.0], 1_000),
+            embedding(vec![f32::INFINITY, 0.0], 1_000),
+            embedding(vec![0.0, 0.0], 1_000),
+            embedding(vec![], 1_000),
+            wrong_dim,
+            embedding(vec![f32::NAN, 0.0], 1),
+        ] {
+            assert_eq!(
+                SpeakerRecognizer::match_embedding(&bad, &cands, &op)
+                    .unwrap_err()
+                    .code,
+                VoiceIdErrorCode::InvalidAudio
+            );
+        }
+    }
+
+    #[test]
+    fn recognition_result_debug_redacts_name() {
+        let op = op();
+        let cands = vec![candidate("a", Some("Alice"), vec![vec![1.0, 0.0]])];
+        let result = SpeakerRecognizer::match_embedding(
+            &embedding(vec![1.0, 0.0], 1_000),
+            &cands,
+            &op,
+        )
+        .unwrap();
+        assert_eq!(result.name.as_deref(), Some("Alice"));
+        let dbg = format!("{result:?}");
+        assert!(dbg.contains("RecognitionResult"), "{dbg}");
+        assert!(dbg.contains("outcome: Matched"), "{dbg}");
+        assert!(dbg.contains("name: Some(\"<redacted>\")"), "{dbg}");
+        assert!(!dbg.contains("Alice"), "{dbg}");
     }
 
     #[test]

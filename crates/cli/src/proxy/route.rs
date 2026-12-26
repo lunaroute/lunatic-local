@@ -334,7 +334,11 @@ pub(super) fn select<'a>(
                 if matches!(name.as_str(), "file" | "audio_file") {
                     continue;
                 }
-                params.insert(name, String::from_utf8_lossy(value).into_owned());
+                let value = String::from_utf8_lossy(value);
+                let value = value.trim();
+                if !value.is_empty() {
+                    params.insert(name, value.to_string());
+                }
             }
             let selector = params.get("model").cloned();
             if let Some(selector) = selector.as_deref() {
@@ -891,6 +895,20 @@ groups:
             call(&reg, "/v1/audio/embeddings", ct, b"--B\r\nno headers").unwrap_err().status,
             StatusCode::BAD_REQUEST
         );
+
+        // Empty multipart fields must not clobber query parameters.
+        let qbody = multipart_form(
+            "B",
+            &[
+                ("file", "RIFF"),
+                ("model", ""),
+                ("candidates", &speaker_candidates(&reg, "speaker-id")),
+                ("accept_threshold", ""),
+                ("ambiguity_margin", "  "),
+            ],
+        );
+        let target = "/v1/audio/voiceprints/identify?model=speaker-id&accept_threshold=0.5&ambiguity_margin=0.1";
+        assert_eq!(call(&reg, target, ct, &qbody).unwrap().id, "speaker-id");
 
         // Both Voice ID endpoints use the 32 MiB body cap.
         assert_eq!(limit("/v1/audio/embeddings"), Some(32 * 1024 * 1024));

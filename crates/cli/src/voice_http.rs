@@ -266,8 +266,13 @@ fn handle_conn(mut stream: TcpStream, state: &VoiceState) -> Result<()> {
             let mut params = parse_query(query_str);
             if let Some(fields) = &fields {
                 for (k, v) in fields {
-                    if !matches!(k.as_str(), "file" | "audio_file") {
-                        params.insert(k.clone(), String::from_utf8_lossy(v).into_owned());
+                    if matches!(k.as_str(), "file" | "audio_file") {
+                        continue;
+                    }
+                    let value = String::from_utf8_lossy(v);
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        params.insert(k.clone(), value.to_string());
                     }
                 }
             }
@@ -681,6 +686,29 @@ mod tests {
         assert!(resp.get("embedding").is_none(), "{resp}");
         assert!(resp.get("candidates").is_none(), "{resp}");
         assert!(resp.get("scores").is_none(), "{resp}");
+
+        // Empty multipart fields must not clobber query parameters.
+        let (qct, qbody) = multipart(
+            "bnd",
+            &[
+                ("candidates", None, candidates.as_bytes()),
+                ("file", Some("clip.wav"), &wav),
+                ("model", None, b""),
+                ("accept_threshold", None, b""),
+                ("ambiguity_margin", None, b"  "),
+                ("min_speech_ms", None, b""),
+            ],
+        );
+        let (status, resp) = request(
+            addr,
+            "POST",
+            "/v1/audio/voiceprints/identify?accept_threshold=0.5&ambiguity_margin=0.1&min_speech_ms=500",
+            Some(&qct),
+            &qbody,
+        );
+        assert_eq!(status, 200, "{resp}");
+        assert_eq!(resp["status"], "matched");
+        assert_eq!(resp["voiceprint_id"], "p1");
 
         // Candidate model_key mismatch fails closed with 400 model_incompatible.
         let bad = json!([{

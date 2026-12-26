@@ -171,7 +171,13 @@ pub fn measure_speech_ms(pcm_16k: &[f32], vad: Option<&SileroVad>) -> u32 {
     }
     let duration_ms = ms_from_16k_samples(pcm_16k.len());
     if let Some(vad) = vad {
-        let filtered = vad.filter_speech(pcm_16k, &VadOptions::default());
+        let filtered = vad.filter_speech(
+            pcm_16k,
+            &VadOptions {
+                speech_pad_ms: 0,
+                ..Default::default()
+            },
+        );
         let speech_samples: usize = filtered
             .segments
             .iter()
@@ -310,21 +316,29 @@ mod tests {
             let ne: usize = shape.iter().product();
             owned.push((name.to_string(), shape.to_vec(), vec![val; ne]));
         }
-        push(&mut owned, "stft.conv.weight", &[258, 1, 256], 0.01);
-        push(&mut owned, "encoder.0.conv.weight", &[128, 129, 3], 0.005);
+        // STFT basis tuned to a 1 kHz tone (bin 16 of a 256-sample frame at 16 kHz) so the
+        // synthetic model scores a 1 kHz tone high and silence low.
+        let mut stft = vec![0.0f32; 258 * 256];
+        for n in 0..256 {
+            let phase = 2.0 * PI * 16.0 * n as f32 / 256.0;
+            stft[16 * 256 + n] = 0.05 * phase.cos();
+            stft[(129 + 16) * 256 + n] = 0.05 * phase.sin();
+        }
+        owned.push(("stft.conv.weight".to_string(), vec![258, 1, 256], stft));
+        push(&mut owned, "encoder.0.conv.weight", &[128, 129, 3], 0.01);
         push(&mut owned, "encoder.0.conv.bias", &[128], 0.0);
-        push(&mut owned, "encoder.1.conv.weight", &[64, 128, 3], 0.005);
+        push(&mut owned, "encoder.1.conv.weight", &[64, 128, 3], 0.01);
         push(&mut owned, "encoder.1.conv.bias", &[64], 0.0);
-        push(&mut owned, "encoder.2.conv.weight", &[64, 64, 3], 0.005);
+        push(&mut owned, "encoder.2.conv.weight", &[64, 64, 3], 0.01);
         push(&mut owned, "encoder.2.conv.bias", &[64], 0.0);
-        push(&mut owned, "encoder.3.conv.weight", &[128, 64, 3], 0.005);
+        push(&mut owned, "encoder.3.conv.weight", &[128, 64, 3], 0.01);
         push(&mut owned, "encoder.3.conv.bias", &[128], 0.0);
-        push(&mut owned, "decoder.lstm.weight_ih_l0", &[512, 128], 0.01);
+        push(&mut owned, "decoder.lstm.weight_ih_l0", &[512, 128], 1.0);
         push(&mut owned, "decoder.lstm.weight_hh_l0", &[512, 128], 0.0);
         push(&mut owned, "decoder.lstm.bias_ih_l0", &[512], 0.0);
         push(&mut owned, "decoder.lstm.bias_hh_l0", &[512], 0.0);
         push(&mut owned, "decoder.output.weight", &[1, 128, 1], 0.1);
-        push(&mut owned, "decoder.output.bias", &[1], -2.0);
+        push(&mut owned, "decoder.output.bias", &[1], -5.0);
         let bytes: Vec<Vec<u8>> = owned
             .iter()
             .map(|(_, _, v)| v.iter().flat_map(|x| x.to_le_bytes()).collect())
@@ -336,6 +350,39 @@ mod tests {
             .collect();
         model::safetensors::write_safetensors(&path, &refs).unwrap();
         SileroVad::load(&path).unwrap()
+    }
+
+    #[test]
+    fn measure_speech_ms_uses_unpadded_vad_segments() {
+        let vad = synthetic_silero_vad();
+        let mut pcm = vec![0.0f32; 2 * 16_000];
+        pcm.extend(tone(16_000, 16_000, 1_000.0, 0.8));
+        pcm.extend(vec![0.0f32; 3 * 16_000]);
+        let no_pad = VadOptions {
+            speech_pad_ms: 0,
+            ..Default::default()
+        };
+        let unpadded = vad.filter_speech(&pcm, &no_pad);
+        assert!(!unpadded.segments.is_empty(), "synthetic VAD must detect the tone");
+        let unpadded_samples: usize = unpadded
+            .segments
+            .iter()
+            .map(|seg| seg.end - seg.start)
+            .sum();
+        let padded = vad.filter_speech(&pcm, &VadOptions::default());
+        let padded_samples: usize = padded
+            .segments
+            .iter()
+            .map(|seg| seg.end - seg.start)
+            .sum();
+        assert!(
+            padded_samples > unpadded_samples,
+            "default padding must expand the span (padded={padded_samples}, unpadded={unpadded_samples})"
+        );
+        assert_eq!(
+            measure_speech_ms(&pcm, Some(&vad)),
+            ms_from_16k_samples(unpadded_samples).min(ms_from_16k_samples(pcm.len()))
+        );
     }
 
     #[test]
