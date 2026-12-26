@@ -719,6 +719,13 @@ impl Gpu {
         self.record_batch(items, false)
     }
 
+    /// Like [`record_items`], but with a leading barrier so the command buffer can be submitted
+    /// right behind another one (as in [`submit_recorded_pair`](Self::submit_recorded_pair)) and
+    /// still observe that buffer's shader writes.
+    pub fn record_items_continuation(&self, items: &[Item]) -> Result<RecordedCmd> {
+        self.record_batch(items, true)
+    }
+
     /// Preserve separate watchdog-sized submissions while letting the GPU
     /// execute the next batch without a host round trip. The first barrier of
     /// each continuation orders both shader writes and transfer copies.

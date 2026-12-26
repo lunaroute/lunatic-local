@@ -58,6 +58,17 @@ Sampled-mode parity note: the host draws in f64 and the kernel in f32, so over 3
 uniform can land on a neighbouring weight; greedy is exact, sampled draws stay inside the host's
 top-k set (the unit test asserts this).
 
+## Follow-up: one submission per frame (measured on the B390, `q8_0`, `--chunk-frames 8`, 127 frames)
+
+The Talker decode (ending in OP 31 and the new OP 32, which advances its `FrameState`) is now
+submitted directly behind the Code Predictor chain in one `submit_recorded_pair`, with a leading
+cross-command-buffer barrier (`record_items_continuation`) so it sees OP 24's Talker input. The
+host reads the 16 frame codes once per submission; slot 0 already holds the next frame's C0. Fair
+A/B, fresh builds, 3 runs each: total 4.25 s -> 4.07 s (**RTF 0.418 -> 0.401**), TTFA ~0.42 s ->
+~0.36 s. The second submission per frame cost ~1.4 ms, less than the ~5 ms the replay probe
+suggested. Output is frame-for-frame identical to the CPU oracle on the synthetic checkpoint
+(cosine 0.999999) and real-checkpoint greedy parity stays `1e-6`.
+
 ## Non-goals
 
 Changing the Code Predictor sampler, changing sampling semantics or seeds, removing the host

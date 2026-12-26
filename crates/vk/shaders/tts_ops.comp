@@ -560,6 +560,18 @@ void main() {
     }
 
     // =========================================================================
+    // OP 32: Advance the FrameState (binding 7) in place: pos += 1, hist_len = pos. One thread.
+    // Used at the end of a recorded per-frame chain so consecutive Talker steps need no host write.
+    // =========================================================================
+    if (OP == 32u) {
+        if (TID == 0u) {
+            u7[0] += 1u;
+            u7[2] = u7[0];
+        }
+        return;
+    }
+
+    // =========================================================================
     // OP 18: Clamp [-1.0, 1.0] (in-place)
     // bufs: [x(f32)], n0=count
     // =========================================================================

@@ -27,7 +27,7 @@ use crate::tts_cache::TtsCache;
 use anyhow::{ensure, Result};
 use half::f16;
 use kernels::tts::{
-    pipe_tts_op, tts_supported, TTS_OP_ATTN, TTS_OP_CAUSAL_CONV, TTS_OP_CLAMP, TTS_OP_CONV_TILED, TTS_OP_TALKER_SAMPLER,
+    pipe_tts_op, tts_supported, TTS_OP_ATTN, TTS_OP_CAUSAL_CONV, TTS_OP_CLAMP, TTS_OP_CONV_TILED, TTS_OP_TALKER_SAMPLER, TTS_OP_FRAME_ADVANCE,
     TTS_OP_CONVT, TTS_OP_CONVT_OA, TTS_OP_CONVT_OA_TILED, TTS_OP_CONVT_TILED, TTS_OP_COPY_LAST_ROW,
     TTS_OP_DW_CONV, TTS_OP_EMBED_GATHER, TTS_OP_F16_LINEAR, TTS_OP_GELU, TTS_OP_HIST_TAIL,
     TTS_OP_LAYERNORM, TTS_OP_NEXT_EMBED, TTS_OP_Q8_LINEAR, TTS_OP_QK_NORM_ROPE_KV, TTS_OP_RES_ADD,
@@ -2412,11 +2412,21 @@ impl Qwen3TtsVulkan {
                 ..Default::default()
             };
             self.gpu.write_buf(&self.t_sample_cfg, bytes_of(&scfg))?;
+            // Prime the Talker decode state once; OP 32 at the end of each decode advances `pos`.
+            // The first merged frame's Talker step is the decode the old per-step loop ran at the
+            // top of its next iteration: at `pos`, the first slot after the prefill.
+            write_state(
+                &self.gpu,
+                &self.t_state,
+                &FrameState { pos: pos as u32, seq_len: 1, hist_len: pos as u32, ..Default::default() },
+            )?;
         }
         let mut last_logits = if t_on_gpu { Vec::new() } else { vec![0.0f32; tc.vocab_size] };
         let mut last_hidden = if can_fast_chain { Vec::new() } else { vec![0.0f32; h] };
         let mut rng_us = vec![0.0f32; n_res];
         let mut raw_codes = vec![0u32; n_q];
+        // C0 for the next frame when the previous frame's Talker step sampled it on the GPU.
+        let mut sampled_next_c0: Option<u32> = None;
         // First C0 after prefill: the prefill record has no sampler tail, so sample it on the host
         // from the prefill logits either way (one 12 KB read per request, not per token).
         let mut prefill_logits = vec![0.0f32; tc.vocab_size];
@@ -2435,8 +2445,9 @@ impl Qwen3TtsVulkan {
                 stop_reason = reason;
                 break;
             }
-            let c0 = if t_on_gpu && step > 0 {
-                raw_codes[0]
+            let c0 = if let Some(next) = sampled_next_c0 {
+                // The previous frame's Talker step already sampled this frame's C0 on the GPU.
+                next
             } else if t_on_gpu {
                 // step 0: host-sample the prefill logits (see above).
                 apply_talker_masks(&mut prefill_logits, eos_id, &history_c0, req.sampling.repetition_penalty, req.sampling.repetition_window);
@@ -2469,9 +2480,34 @@ impl Qwen3TtsVulkan {
                     }
                     write_f32(&self.gpu, &self.cp_rng_u, &rng_us)?;
                 }
-                self.gpu.submit_recorded(self.cp_chain_to_talker_rec.as_ref().unwrap())?;
-                read_u32(&self.gpu, &self.cp_codes_out, &mut raw_codes)?;
-                raw_codes[0] = c0;
+                // One submission per frame: the Code Predictor chain (which writes the Talker's
+                // next input) followed immediately by the Talker decode that samples the next C0
+                // and advances its own position. One wait, one 64-byte read of the frame codes.
+                let cp_rec: &RecordedCmd = self.cp_chain_to_talker_rec.as_ref().unwrap();
+                if t_on_gpu && step + 1 < req.max_tokens {
+                    // One submission per frame: the Code Predictor chain (which writes the Talker's
+                    // next input) followed immediately by the Talker decode that samples the next
+                    // C0 and advances its own position. One wait, one 64-byte read of the codes.
+                    if !t_greedy {
+                        write_f32(&self.gpu, &self.t_rng_u, &[rng.next_f64() as f32])?;
+                    }
+                    // The Talker step samples the *next* C0, so the repetition list must already
+                    // contain this frame's `c0` (the host path pushes it before sampling).
+                    history_c0.push(c0);
+                    self.write_talker_rep_list(&history_c0, &req.sampling)?;
+                    history_c0.pop();
+                    self.gpu.submit_recorded_pair(cp_rec, &self.t_decode_rec)?;
+                    let mut one = [0u32; 1];
+                    read_u32_at(&self.gpu, &self.cp_codes_out, 0, &mut one)?;
+                    read_u32(&self.gpu, &self.cp_codes_out, &mut raw_codes)?;
+                    // Slot 0 holds the *next* frame's C0; this frame's codes keep their own.
+                    sampled_next_c0 = Some(one[0]);
+                    raw_codes[0] = c0;
+                } else {
+                    self.gpu.submit_recorded(cp_rec)?;
+                    read_u32(&self.gpu, &self.cp_codes_out, &mut raw_codes)?;
+                    raw_codes[0] = c0;
+                }
                 raw_codes.clone()
             } else {
                 let c0_emb = self.talker_codec_embed_row(c0).to_vec();
@@ -2507,24 +2543,21 @@ impl Qwen3TtsVulkan {
             if step + 1 < req.max_tokens {
                 if can_fast_chain {
                     let tt = Instant::now();
-                    write_state(
-                        &self.gpu,
-                        &self.t_state,
-                        &FrameState {
-                            pos: pos as u32,
-                            seq_len: 1,
-                            hist_len: pos as u32,
-                            ..Default::default()
-                        },
-                    )?;
-                    if t_on_gpu {
-                        if !t_greedy {
-                            write_f32(&self.gpu, &self.t_rng_u, &[rng.next_f64() as f32])?;
-                        }
-                        self.write_talker_rep_list(&history_c0, &req.sampling)?;
-                        self.gpu.submit_recorded(&self.t_decode_rec)?;
-                        read_u32_at(&self.gpu, &self.cp_codes_out, 0, &mut raw_codes[..1])?;
-                    } else {
+                    // On the merged path the record's OP 32 owns `pos` (it advances once per frame);
+                    // the host writes the state only on the per-step host-sampled path.
+                    if !t_on_gpu {
+                        write_state(
+                            &self.gpu,
+                            &self.t_state,
+                            &FrameState {
+                                pos: pos as u32,
+                                seq_len: 1,
+                                hist_len: pos as u32,
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    if !t_on_gpu {
                         self.gpu.submit_recorded(&self.t_decode_rec)?;
                         read_f32(&self.gpu, &self.t_logits, &mut last_logits)?;
                     }
@@ -3099,6 +3132,12 @@ fn record_transformer_inner(
         )),
         None => None,
     };
+    let has_sampler = sampler_meta.is_some();
+    let (adv_pi, adv_ci) = if has_sampler {
+        add_op!(TTS_OP_FRAME_ADVANCE, [hidden_chunk], Some(state), 32, Pc::default())
+    } else {
+        (usize::MAX, usize::MAX)
+    };
 
     let mut items: Vec<Item<'_>> = Vec::new();
     if let Some((idx, pi, gx, gy)) = proj_meta {
@@ -3129,9 +3168,15 @@ fn record_transformer_inner(
     items.push(Item::Dispatch2(&pipes[h_pi], &pushes[hi], hgx, hgy, true));
     if let Some((pi, ci)) = sampler_meta {
         items.push(Item::Dispatch(&pipes[pi], &pushes[ci], 1));
+        // Also advances the Talker FrameState, so replaying this record once per frame (behind the
+        // Code Predictor chain, in one submission) steps `pos` without the host.
+        items.push(Item::Dispatch(&pipes[adv_pi], &pushes[adv_ci], 1));
     }
 
-    let rec = gpu.record_items(&items)?;
+    // A sampler-tailed decode is submitted directly behind the Code Predictor chain in one
+    // `submit_recorded_pair`, so it needs the leading cross-command-buffer barrier to see OP 24's
+    // Talker input.
+    let rec = if has_sampler { gpu.record_items_continuation(&items)? } else { gpu.record_items(&items)? };
     Ok((rec, pipes))
 }
 
@@ -3665,6 +3710,25 @@ fn upload_decoder_block(gpu: &Gpu, b: &DecoderBlock) -> Result<GpuDecoderBlock> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OP 32 advances the Talker decode `FrameState` in place (`pos += 1`, `hist_len = pos`) so a
+    /// recorded Talker step can be replayed once per frame without a host write in between. The
+    /// other fields must be untouched. Skipped cleanly on hosts without a 32-lane Vulkan GPU.
+    #[test]
+    fn frame_state_advance_bumps_pos_and_hist() -> Result<()> {
+        let Ok(gpu) = Gpu::new() else { return Ok(()) };
+        if !tts_supported(&gpu) { return Ok(()); }
+        let dummy = gpu.alloc(16)?;
+        let state = alloc_zero_f32(&gpu, 8)?;
+        write_state(&gpu, &state, &FrameState { pos: 7, seq_len: 1, hist_len: 7, tok_id: 5, dst_off: 3, flags: 9, f_scale: 1.5, pad: 0 })?;
+        let pipe = compile_op(&gpu, &dummy, TTS_OP_FRAME_ADVANCE, &[&dummy, &dummy, &dummy, &dummy, &dummy, &dummy], Some(&state), 32)?;
+        gpu.run_items(&[Item::Dispatch(&pipe, &Pc::default().bytes(), 1)], 1)?;
+        let mut back = [0u32; 8];
+        gpu.read_buf(&state, bytemuck::cast_slice_mut(&mut back))?;
+        assert_eq!((back[0], back[1], back[2]), (8, 1, 8), "pos/seq_len/hist_len: {back:?}");
+        assert_eq!(&back[3..], &[5, 3, 9, 0x3FC00000, 0], "other fields must be untouched: {back:?}");
+        Ok(())
+    }
 
     /// OP 31 must reproduce `apply_talker_masks` + `sample_logits` on the Talker vocabulary:
     /// greedy argmax exactly (lowest-index tie-break), the `[vocab-1024, vocab)` suppression window

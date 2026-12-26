@@ -58,6 +58,8 @@ pub const TTS_OP_ROPE_ATTN_FUSED: u32 = 30;
 /// Talker C0 sampler: OP 21's algorithm over the full 3072-word Talker vocabulary with the
 /// `[vocab-1024, vocab)` suppression window (EOS kept) and the signed repetition penalty.
 pub const TTS_OP_TALKER_SAMPLER: u32 = 31;
+/// Advance a `FrameState` in place (`pos += 1`, `hist_len = pos`), binding 7, one thread.
+pub const TTS_OP_FRAME_ADVANCE: u32 = 32;
 
 pub const TTS_N_BINDINGS: usize = 8;
 
