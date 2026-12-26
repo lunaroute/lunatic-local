@@ -2116,12 +2116,25 @@ mod tests {
             assert_ne!(bf16.status, FitStatus::StreamingMoe);
             assert_eq!(bf16.tp, 1);
         }
-        // The catalog rows and this probe stay in lockstep: only `apple-silicon` and
-        // `nvidia-dgx-spark` list Dory 2.0.
-        let n1x = mock_sm121_host("NVIDIA N1X", 128.0, 115.2, "nvidia-n1x");
+        // The catalog rows and this probe stay in lockstep. `nvidia-ampere` (RTX 3090, `sm_86`)
+        // runs the same CUDA engine as the GB10: both checkpoints fit a 24 GiB card, NVFP4 is
+        // the recommended one, and it stays a single slot.
         let ampere = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 1);
+        for ctx in [32_768, 262_144] {
+            let entries = evaluate_fit(&ampere, &ProbeOptions { ctx, ..Default::default() });
+            let nv = entries.iter().find(|e| e.model.id == "dory2-4b" && e.quant.name == "NVFP4 (mixed)")
+                .unwrap_or_else(|| panic!("missing dory2-4b/NVFP4 on RTX 3090 at ctx={ctx}"));
+            assert_eq!(nv.status, FitStatus::Recommended, "NVFP4 (mixed) at ctx={ctx}: {:?}", nv.status);
+            assert_eq!(nv.tp, 1);
+            let bf16 = entries.iter().find(|e| e.model.id == "dory2-4b" && e.quant.name == "BF16")
+                .unwrap_or_else(|| panic!("missing dory2-4b/BF16 on RTX 3090 at ctx={ctx}"));
+            assert!(bf16.status.runnable(), "BF16 at ctx={ctx}: {:?}", bf16.status);
+            assert_eq!(bf16.tp, 1);
+        }
+        // Only the CUDA targets verified with the real checkpoints list Dory 2.0.
+        let n1x = mock_sm121_host("NVIDIA N1X", 128.0, 115.2, "nvidia-n1x");
         let blackwell = mock_cuda_pair("RTX PRO 6000 Blackwell", 96.0, (12, 0), "nvidia-blackwell", 1);
-        for host in [&n1x, &ampere, &blackwell] {
+        for host in [&n1x, &blackwell] {
             let entries = evaluate_fit(host, &ProbeOptions { ctx: 32_768, show_all: true, ..Default::default() });
             assert!(
                 entries.iter().all(|e| e.model.id != "dory2-4b"),
