@@ -110,8 +110,9 @@ fn prefill_ragged_two_slots_matches_c1_first_token() -> Result<()> {
     for p in [&prompt_a, &prompt_b] {
         let _one = EnvGuard::unset("LUNATIC_SLOTS");
         let mut e = Qwen35Cuda::open_on_device_with_path(Device::get(0)?, &g, &sc, 512, 32, false, Some(&path))?;
-        let (toks, _) = e.generate_stream(p, 1, None, &mut |_| true)?;
-        refs.push(toks[0]);
+        let mut out = Vec::new();
+        e.generate_stream(p, 1, None, &mut |t| { out.push(t); true })?;
+        refs.push(out[0]);
     }
 
     let _two = EnvGuard::set("LUNATIC_SLOTS", "2");
@@ -156,7 +157,7 @@ fn prefill_ragged_two_slots_matches_c1_first_token() -> Result<()> {
 - `step_batched_slots`: write `d_row_slot` (from `slot_ids`), `d_row_pos` (from `positions`), `d_tokens` (from `toks`), `write_frame_slot(0, 0, 0)` (so `frame[2] = n_state_slots` and the tail words are zero); `head = if samples.iter().all(Option::is_none) { Head::AllArgmax } else { Head::AllLogits }`; `launch_trunk_body_ex(b, head, false, false, false, false, Q35Arena::Batch)`; greedy → `d_argmax[..b]`, else `sample_logits_rows_per_row(d_logits.ptr(), samples)`. Validate `b <= n_batch_slots`, `b <= MAX_BATCH_ROWS`, `positions[i] < ctx_cap`, `slot_ids[i] < n_batch_slots`, and duplicate-free `slot_ids`.
 
 - [ ] **Step 1: Add the failing tests** to `crates/cuda/tests/qwen35_multislot.rs`:
-  - `batched_decode_matches_c1_greedy`: toy `build_dense_qwen35_toy(&path, 512, 0)`; three prompt lengths `[7, 33, 120]` (crossing `chunk = 32`); open `--slots 4`; `prefill_ragged_slots` for slots 0/1/2, then for 16 steps `step_batched_slots(&[0,1,2], &toks, &pos, &[None;3])`; assert the emitted sequence per slot equals the c=1 `generate_stream(prompt, 17, None, …)` token-for-token (the toy logits have wide margins; if a near-tie flip appears in practice, compare step-0 greedy tokens and document the step where they diverge in the test comment — do not loosen to "same length").
+  - `batched_decode_matches_c1_greedy`: toy `build_dense_qwen35_toy(&path, 512, 0)`; three prompt lengths `[7, 33, 120]` (crossing `chunk = 32`); open `--slots 4`; `prefill_ragged_slots` for slots 0/1/2, then for 16 steps `step_batched_slots(&[0,1,2], &toks, &pos, &[None;3])`; assert the emitted sequence per slot equals the c=1 reference collected with `let mut out = Vec::new(); eng.generate_stream(prompt, 17, None, &mut |t| { out.push(t); true })?;` token-for-token (the toy logits have wide margins; if a near-tie flip appears in practice, compare step-0 greedy tokens and document the step where they diverge in the test comment — do not loosen to "same length").
   - `batched_decode_permutation_invariance`: the same three slots, but prefill in order `[2,0,1]` and step in order `[1,2,0]`; assert the per-slot token sequences are identical to the first test (`0` differences).
   - `slot_reset_and_reuse`: after one wave, `reset_seq_slot(1)`, prefill slot 1 with a new prompt, run 4 steps; assert it equals a fresh c=1 run of that prompt.
   - `mixed_greedy_and_sampled_rows`: `samples = [None, Some((CudaSampleCfg { temp: 0.8, top_k: 20, top_p: 0.95, min_p: 0.0 }, 42)), None]`; run 8 steps twice from the same seeds — identical outputs (deterministic); the greedy rows equal the same wave run with the sampled row given `temp: 0.0` (both take the `Head::AllLogits` path, so this compares like with like).
@@ -191,7 +192,7 @@ fn prefill_ragged_two_slots_matches_c1_first_token() -> Result<()> {
 
 - [ ] **Step 1: Write the failing tests**
   - `crates/cuda/tests/qwen35_multislot.rs::slots_that_do_not_fit_fail_at_load`: with `LUNATIC_SLOTS=64` and `--ctx` such that `need > avail` on the toy? (toy weights are tiny and GB10 has 128 GiB, so force it by `LUNATIC_SLOTS=64` and `ctx = 512`: that fits). Instead unit-test the arithmetic: extract `fn batch_arena_bytes(n_slots, kv_bytes, conv_slot_bytes, gdn_slot_bytes) -> usize` and assert the `ensure!` message contains both numbers when called with a fake `avail` (`fn fit_check` helper taking `avail`)? Simpler: make the check a free function `fn ensure_batch_fits(n_batch_slots: usize, ctx_aligned: usize, need: usize, avail: usize) -> Result<()>` and test it directly in `qwen35.rs` `#[cfg(test)] mod tests` with `need = 10 << 30, avail = 1 << 30` asserting the error text names both.
-  - `crates/cuda/src/qwen35.rs` `#[cfg(test)] mod tests`: `parse_batch_slots(1, "8") == 0` (TP=2 ignores `LUNATIC_SLOTS`), `parse_batch_slots(0, "16") == 16`, `parse_batch_slots(0, "1") == 0`, `parse_batch_slots(0, "999") == 64`.
+  - `crates/cuda/src/qwen35.rs` (append to the existing `#[cfg(test)] mod tests` at line ~4484): `parse_batch_slots(1, "8") == 0` (TP=2 ignores `LUNATIC_SLOTS`), `parse_batch_slots(0, "16") == 16`, `parse_batch_slots(0, "1") == 0`, `parse_batch_slots(0, "999") == 64`.
   - `crates/serve/tests/pure.rs`: `cuda_batched_sampling_with_draft_is_allowed_for_slots_gt_1` — assert `ServeEngine`-level helper: a `CudaGraph`-free check is not possible without a GPU, so test the `sampled_cuda` predicate through a small `fn cuda_sampled_needs_batch(has_draft: bool, batched_sampling_with_draft: bool) -> bool` extracted in `serve/src/lib.rs` (returns `!has_draft || batched_sampling_with_draft`) with `(true, true) → true`, `(true, false) → false`, `(false, false) → true`.
 - [ ] **Step 2: Run them** — Expected: FAIL (`ensure_batch_fits` / `cuda_sampled_needs_batch` not defined).
 - [ ] **Step 3: Implement** the helpers, the fit check, the capability plumbing, and the `info` fixes. Document `LUNATIC_SLOTS` is ignored for `TP = 2` with `eprintln!` once when it is set and `tp_ep.is_some()`.
