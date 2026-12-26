@@ -542,6 +542,16 @@ Measured on the same **`sparky1`** (`1× NVIDIA GB10`, `sm_121a`, `48 SMs`, `121
 - **NIAH (`--niah --prompt-len 32768`, 31.3K tok):** passes on `4B Q8_0`, `27B UD-IQ4_XS` / HF `NVFP4` (`31,281` tokens, `641.3 tok/s` pf / `10.22` dec) / ggml `NVFP4`, `35B-A3B UD-IQ4_XS`. `perf_qwen35` encodes ChatML prompts with `Tokenizer::tokenize_protocol_segment` because the HF tokenizers mark `<think>` / `</think>` `"special": false` (raw `encode` split them into 6 BPE subtokens and left the assistant in an unclosed thought state).
 - **Live HTTP (`serve --ctx 32768 --slots 1`):** `Qwen3.6-35B-A3B-UD-IQ4_XS` + `dflash-Qwen3.6-35B-A3B-Q8_0` reaches **`133.8 tok/s` E2E `T = 0.6` SSE** (`139.8` decode, `81.5 ms` TTFT), **`121.4 tok/s` `BurstEdit` E2E** (`2.11 s`), `2,195 ms -> 462 ms` 2-turn prefix cache (`cached = 4,096 / 4,520`), and native `get_weather` `<tool_call>`. `122B-A10B` HTTP 2-turn prefix cache: `10,807 ms -> 2,812 ms` (`cached = 4,096 / 4,522`), `26.7 tok/s` `T = 0.6` SSE, `24.9 tok/s` `BurstEdit`.
 - **`NVFP4` `M=1` is dequant-bound:** HF/GGUF `NVFP4` and `UD-IQ2_M` reach `173–208 GB/s` effective payload bandwidth per step (`74–89%` of the `233.5 GB/s` reference), vs `203–226 GB/s` (`87–97%`) for dense `Q8_0` / `IQ4_XS` / `UD-IQ4_XS`; `122B-A10B` HF `NVFP4` measures `237.3 GB/s` (`101.6%`), i.e. slightly above the 48-SM `uint4 __ldcs` microbenchmark.
+- **Multi-slot batching (`serve --slots 1..16` on CUDA `TP = 1`; single slot on Metal/Vulkan/`TP = 2`):** `Qwen35Cuda` decodes `B` rows in one `M = B` wave; prefill stays serial per slot, so TTFT grows with the burst. `--no-draft --ctx 32768`, `temperature: 0`, `128` output tokens, distinct `~150`-token prompts over `/v1/completions` SSE (`35B-A3B UD-IQ4_XS` at `--slots 16`, `122B-A10B` HF `NVFP4` at `--slots 8`):
+
+  | Checkpoint / `--slots` | C=1 | C=2 | C=4 | C=8 | C=16 | C=32 |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `35B-A3B UD-IQ4_XS` (`16` slots) aggregate tok/s | `82.4` | `123.9` | `189.8` | `258.8` | **`269.1`** | `327.1` *(32 slots)* |
+  | `35B-A3B` mean TTFT | `105 ms` | `194 ms` | `376 ms` | `741 ms` | `1,265 ms` | `3,114 ms` |
+  | `122B-A10B` HF `NVFP4` (`8` slots) aggregate tok/s | `19.4` | `30.4` | `49.6` | **`67.7`** | `70.1` *(2 waves)* | — |
+  | `122B-A10B` mean TTFT | `384 ms` | `736 ms` | `1,457 ms` | `2,916 ms` | `10,494 ms` | — |
+
+  The single-slot path is untouched: a lone `35B-A3B` + MTP chat request decodes `114.2 tok/s` at `--slots 16` vs `114.5 tok/s` at `--slots 1` (`89.0 tok/s` with `--no-draft`), keeps its `4,096`-token interior prefix anchor across a 2-request batched wave (which clobbers the c=1 arena at `--slots 1`), and batched rows report `x-lunatic-prefix-reason: disabled` / `cached_tokens = 0`. Batched GEMM/MoE reduction order flips near ties: greedy completions matched serial `7/32` on a thinking prompt (`13/16` on a deterministic number-list prompt) with `32/32` rows answering their own prompt. Detail and commands: [`recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md`](../recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) section 7.
 
 ---
 

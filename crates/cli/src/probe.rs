@@ -5,7 +5,7 @@
 
 use crate::catalog::{
     estimate_mem_gib, find_hardware, BackendKind, MemoryModel, ModelKind, ModelSpec, QuantEntry,
-    MODELS,
+    MODELS, QWEN35_MAX_SLOTS,
 };
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -280,6 +280,15 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if model.arch == "nemochonk" && opts.slots != 1 {
                     continue;
                 }
+                // Qwen35/Qwen36 batch `--slots 1..16` on CUDA `TP = 1`; every other target is single-slot.
+                if opts.slots > 1
+                    && matches!(model.arch, "qwen35" | "qwen35moe")
+                    && !(opts.slots as usize <= QWEN35_MAX_SLOTS
+                        && tp_degrees.contains(&1)
+                        && model.batches_slots_on(target_id, 1))
+                {
+                    continue;
+                }
                 // One slot, and at most the trained context (`serve` refuses more at load).
                 if model.arch == "dory2" && (opts.slots != 1 || !(1..=262_144).contains(&opts.ctx)) {
                     continue;
@@ -311,6 +320,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                             matches!(tp, 1 | 2 | 4)
                         } else if model.arch == "nemochonk" {
                             matches!(tp, 1 | 2 | 4)
+                        } else if matches!(model.arch, "qwen35" | "qwen35moe") {
+                            // Batched slots are TP=1 only.
+                            tp == 1 || (opts.slots == 1 && model.supports_tp && tp != 4)
                         } else {
                             tp == 1 || (model.supports_tp && tp != 4)
                         };
@@ -484,6 +496,15 @@ fn build_hint(
         }
         if !matches!(quant.name, "NVFP4" | "Q4_K" | "IQ2_XS" | "Q3_K_M") {
             parts.push("estimated fit; full checkpoint unverified".into());
+        }
+    }
+    if matches!(model.arch, "qwen35" | "qwen35moe") {
+        if model.batches_slots_on(target_id, tp) {
+            parts.push(format!(
+                "CUDA TP=1 --slots 1..{QWEN35_MAX_SLOTS} (batched decode, serial prefill)"
+            ));
+        } else {
+            parts.push("single slot only".into());
         }
     }
     if tp > 1 {
@@ -1996,6 +2017,57 @@ mod tests {
             );
             assert!(nv.hint.contains("1..64 slots"));
         }
+    }
+
+    #[test]
+    fn qwen35_dgx_spark_multislot_1_to_16_probe_and_catalog_parity() {
+        let spark = mock_sm121_host("NVIDIA GB10", 128.0, 115.2, "nvidia-dgx-spark");
+        for slots in [1u32, 2, 8, QWEN35_MAX_SLOTS as u32] {
+            let opts = ProbeOptions {
+                ctx: 32_768,
+                slots,
+                show_all: false,
+                ..Default::default()
+            };
+            let entries = evaluate_fit(&spark, &opts);
+            let e = entries
+                .iter()
+                .find(|e| e.model.id == "qwen36-35b-a3b" && e.quant.name == "IQ4_XS")
+                .unwrap_or_else(|| {
+                    panic!("missing qwen36-35b-a3b/IQ4_XS on DGX Spark at slots={slots}")
+                });
+            assert_eq!(e.tp, 1);
+            assert!(
+                e.status.runnable(),
+                "expected qwen36-35b-a3b/IQ4_XS runnable on DGX Spark at slots={slots}, got {:?}",
+                e.status
+            );
+            assert!(e.hint.contains("--slots 1..16"), "slots={slots}: {}", e.hint);
+        }
+        // Batched slots are CUDA TP=1 only: more than 16 slots, Apple Silicon and TP>1 are single-slot.
+        let over = ProbeOptions {
+            ctx: 32_768,
+            slots: (QWEN35_MAX_SLOTS + 1) as u32,
+            ..Default::default()
+        };
+        assert!(!evaluate_fit(&spark, &over)
+            .iter()
+            .any(|e| matches!(e.model.arch, "qwen35" | "qwen35moe")));
+        let two = ProbeOptions {
+            ctx: 32_768,
+            slots: 2,
+            show_all: true,
+            ..Default::default()
+        };
+        let mac = mock_mac(128.0, 107.5);
+        assert!(!evaluate_fit(&mac, &two)
+            .iter()
+            .any(|e| matches!(e.model.arch, "qwen35" | "qwen35moe")));
+        let pair = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 2);
+        assert!(evaluate_fit(&pair, &two)
+            .iter()
+            .filter(|e| matches!(e.model.arch, "qwen35" | "qwen35moe"))
+            .all(|e| e.tp == 1));
     }
 
     #[test]

@@ -291,6 +291,9 @@ const CUDA_HW: &[&str] = &[
     "nvidia-ampere",
 ];
 
+/// Highest `--slots` supported for `qwen35` / `qwen35moe` on CUDA `TP = 1` (`serve --slots 1..16`).
+pub const QWEN35_MAX_SLOTS: usize = 16;
+
 const BLACKWELL_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
@@ -415,6 +418,12 @@ impl ModelSpec {
     /// True when multimodal vision input is supported for `self` on hardware target `hw_id`.
     pub fn supports_vision_on(&self, hw_id: &str) -> bool {
         self.supports_vision || (self.arch == "muse-glimmer" && CUDA_HW.contains(&hw_id))
+    }
+
+    /// True when `serve --slots 2..` batches `self` on hardware target `hw_id` at TP degree `tp`:
+    /// `Qwen35Cuda` at CUDA `TP = 1` only (Metal, Vulkan and `TP = 2` stay single-slot).
+    pub fn batches_slots_on(&self, hw_id: &str, tp: u32) -> bool {
+        matches!(self.arch, "qwen35" | "qwen35moe") && tp == 1 && CUDA_HW.contains(&hw_id)
     }
 
     /// False for the speaker diariser, which labels who spoke when and produces no text.
@@ -600,7 +609,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit",
+        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..16 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -664,7 +673,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit",
+        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..16 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -736,7 +745,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP",
+        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP, CUDA TP=1 --slots 1..16 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -808,7 +817,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.10,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16)",
+        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16), CUDA TP=1 --slots 1..16 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -864,7 +873,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.12,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP",
+        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP, CUDA TP=1 --slots 1..16 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
