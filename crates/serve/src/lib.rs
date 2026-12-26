@@ -3599,6 +3599,8 @@ impl Engine {
                 ModelGraph::Hunyuan(hy) => hy.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
                 ModelGraph::NemotronH(nh, _) => nh.prime_prefix(gpu, prefix, true),
                 ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix, dspark.as_mut()),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(gl, _) => gl.prime_prefix(g.as_ref().expect("gguf"), gpu, prefix),
                 _ => Ok(0),
             },
             #[cfg(feature = "cuda")]
@@ -3630,6 +3632,8 @@ impl Engine {
                 ModelGraph::Hunyuan(hy) => hy.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
                 ModelGraph::NemotronH(nh, _) => nh.prime_prefix(gpu, prefix, true),
                 ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix, dspark.as_mut()),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(gl, _) => gl.prime_prefix(g.as_ref().expect("gguf"), gpu, prefix),
                 _ => Ok(0),
             },
             #[cfg(feature = "cuda")]
@@ -3662,7 +3666,10 @@ impl Engine {
                 ModelGraph::Dory2(d) => d.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g.as_ref().expect("gguf"), gpu, ids)?, 0)),
+                ModelGraph::GlimmerVk(gl, _) => {
+                    let logits = gl.eval_logits(g.as_ref().expect("gguf"), gpu, ids)?;
+                    Ok((logits, gl.last_prefix_report().restored_tokens))
+                }
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => hy.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
                 ModelGraph::NemotronH(nh, _) => nh.eval_logits(gpu, ids),
@@ -3697,7 +3704,9 @@ impl Engine {
                 ModelGraph::NemotronH(nh, _) => return nh.eval_logits_batch(gpu, prefix, suffixes),
                 ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) => {}
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(..) => {} // sequential fallback below
+                ModelGraph::GlimmerVk(gl, _) => {
+                    return gl.eval_logits_batch(g.as_ref().expect("gguf"), gpu, prefix, suffixes)
+                }
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => return hy.eval_logits_batch(gpu, g.as_ref().expect("gguf"), prefix, suffixes),
                 #[cfg(target_os = "macos")]
@@ -3921,7 +3930,7 @@ impl Engine {
                 }
                 ModelGraph::NemotronDecision { .. } => 0,
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(gl, _) => gl.reusable_prefix_len(ids),
+                ModelGraph::GlimmerVk(gl, df2) => gl.reusable_prefix_len_with_draft(ids, df2.is_some()),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => ids.len().saturating_sub(hy.uncached_tokens(ids)),
                 #[cfg(target_os = "macos")]
@@ -4224,10 +4233,38 @@ impl Engine {
                         #[cfg(not(target_os = "macos"))]
                         ModelGraph::GlimmerVk(gl, df2) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            cached = gl.reusable_prefix_len_with_draft(ids, greedy && df2.is_some());
+                            cached = gl.reusable_prefix_len_with_draft(ids, df2.is_some());
                             publish_cached_out(cached_out, cached);
                             let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
-                            let _ = gl.generate_stream(g.as_ref().expect("gguf"), sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
+                            let mut auto_views: Vec<Vec<u32>> = Vec::new();
+                            let eff_views: &[Vec<u32>] = if greedy
+                                && shadow_views.is_empty()
+                                && model::suffix::suffix_enabled()
+                                && ids.len() >= 32
+                            {
+                                if let Ok(txt) = self.tok.decode(ids) {
+                                    auto_views = model::suffix::build_shadow_texts(&txt)
+                                        .into_iter()
+                                        .filter_map(|s| self.tok.encode(&s).ok())
+                                        .collect();
+                                }
+                                &auto_views
+                            } else {
+                                shadow_views
+                            };
+                            let _ = gl.generate_stream(
+                                g.as_ref().expect("gguf"),
+                                sc_ref,
+                                gpu,
+                                df2.as_mut(),
+                                ids,
+                                max_new,
+                                sample,
+                                prediction_tokens,
+                                eff_views,
+                                &mut s,
+                            )?;
+                            cached = gl.last_prefix_report().restored_tokens;
                         }
                         ModelGraph::NemotronH(nh, use_mtp) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
