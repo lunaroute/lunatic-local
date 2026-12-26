@@ -173,7 +173,7 @@ pub(super) fn diar_device(
             AsrDeviceArg::Cpu => unreachable!(),
         };
         return match cc {
-            Some((8, 9)) | Some((12, 0)) | Some((12, 1)) => DiarDevice::Eligible,
+            Some((8, 6)) | Some((8, 9)) | Some((12, 0)) | Some((12, 1)) => DiarDevice::Eligible,
             _ => DiarDevice::Unvalidated,
         };
     }
@@ -1074,8 +1074,8 @@ groups:
     #[test]
     fn selected_device() {
         let caps = [Some((12, 0)), Some((8, 6))];
-        assert_eq!(diar_device(AsrDeviceArg::Gpu(1), Some("0"), &caps, false, false, true), DiarDevice::Unvalidated);
-        assert_eq!(diar_device(AsrDeviceArg::Auto, Some("1"), &caps, false, false, true), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(1), Some("0"), &caps, false, false, true), DiarDevice::Eligible);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, Some("1"), &caps, false, false, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Gpu(0), Some("1"), &caps, false, false, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &caps, false, false, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Auto, Some("0"), &caps, false, false, true), DiarDevice::Eligible);
@@ -1091,13 +1091,15 @@ groups:
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[], false, true, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[], false, true, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Auto, Some("0"), &[], false, true, true), DiarDevice::Unsupported);
-        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[Some((8, 6))], false, true, true), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[Some((8, 6))], false, true, true), DiarDevice::Eligible);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[Some((7, 5))], false, false, true), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[Some((7, 5))], false, false, true), DiarDevice::Unsupported);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[None], false, true, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[None], false, true, true), DiarDevice::Unvalidated);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[Some((12, 1))], false, false, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[Some((8, 9))], false, false, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[Some((8, 9))], false, false, true), DiarDevice::Eligible);
-        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[Some((8, 6))], false, false, true), DiarDevice::Unvalidated);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[Some((8, 6))], false, false, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[None, Some((12, 0))], false, false, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[None], false, false, true), DiarDevice::Unsupported);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[], false, false, true), DiarDevice::Unsupported);
@@ -1458,7 +1460,8 @@ groups:
         let reg = inspect_yaml(base, yaml, metal()).unwrap();
         assert_eq!(reg.entries["cohere"].cold["capabilities"]["audio_diarization"]["supported"], true);
 
-        // CUDA: Blackwell 0 and DGX Spark GB10 (sm_121a) qualify; env-selected Ampere and Ampere-only are unvalidated.
+        // CUDA: Ampere/Ada (sm_86/sm_89), Blackwell 0 and DGX Spark GB10 (sm_121a) qualify; the selected
+        // ordinal's compute capability decides. An unsupported architecture is unvalidated and skips attachment.
         let yaml = r#"
 models:
   cohere: {path: ./models/cohere-transcribe-2.0-nano}
@@ -1470,11 +1473,22 @@ groups:
         let reg = inspect_yaml(base, yaml, host(false, &[Some((12, 0)), Some((8, 6))], Some("0"))).unwrap();
         assert_eq!(reg.entries["cohere"].cold["capabilities"]["audio_diarization"]["supported"], true);
         let reg = inspect_yaml(base, yaml, host(false, &[Some((12, 0)), Some((8, 6))], Some("1"))).unwrap();
-        assert_eq!(reg.entries["cohere"].cold["capabilities"]["audio_diarization"]["reason"], "unvalidated_device");
+        assert_eq!(reg.entries["cohere"].cold["capabilities"]["audio_diarization"]["supported"], true);
         let reg = inspect_yaml(base, yaml, host(false, &[Some((8, 6))], None)).unwrap();
-        assert_eq!(reg.entries["cohere"].cold["capabilities"]["audio_diarization"]["reason"], "unvalidated_device");
+        assert_eq!(reg.entries["cohere"].cold["capabilities"]["audio_diarization"]["supported"], true);
         let reg = inspect_yaml(base, yaml, host(false, &[Some((12, 1))], None)).unwrap();
         assert_eq!(reg.entries["cohere"].cold["capabilities"]["audio_diarization"]["supported"], true);
+        let yaml_d0 = r#"
+models:
+  cohere: {path: ./models/cohere-transcribe-2.0-nano, args: ["--device", "0"]}
+groups:
+  audio:
+    models: [cohere]
+    diarizer: {path: ./models/Nemotron-3-Diarization}
+"#;
+        let reg = inspect_yaml(base, yaml_d0, host(false, &[Some((7, 5))], None)).unwrap();
+        assert_eq!(reg.entries["cohere"].cold["capabilities"]["audio_diarization"]["reason"], "unvalidated_device");
+        assert!(!reg.entries["cohere"].argv.iter().any(|a| a == "--diarizer"));
 
         // Invalid attach_to filters are configuration errors, not silent skips.
         let mut cfg = cfg.clone();
