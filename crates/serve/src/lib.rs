@@ -2399,7 +2399,17 @@ impl Engine {
                     gpu.device_local_heap_bytes(),
                 )?
             } else {
-                sidecar::Sidecar::open(&model.with_extension("qsc"))?
+                // Glimmer on Vulkan reads the sidecar too, but the `.qsc` CLI tools refuse
+                // Glimmer, so `serve` has to build a missing or stale sidecar itself.
+                let sc_path = model.with_extension("qsc");
+                let align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+                match sidecar::Sidecar::open(&sc_path) {
+                    Ok(s) if !s.needs_rebuild(&g) && s.header().align >= align => s,
+                    _ => {
+                        sidecar::build(&g, &sc_path, align)?;
+                        sidecar::Sidecar::open(&sc_path)?
+                    }
+                }
             };
             let tok = Arc::new(Tokenizer::from_gguf(&g)?);
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
