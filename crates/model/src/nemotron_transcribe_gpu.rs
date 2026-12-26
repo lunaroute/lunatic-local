@@ -1343,4 +1343,332 @@ mod tests {
         };
         assert!(err.to_ascii_lowercase().contains("f16"), "expected f16 error, got: {err}");
     }
+
+    #[test]
+    fn nemotron_h_d128_splice_and_mtp_parity() -> Result<()> {
+        use crate::nemotron_h::NemotronHCpu;
+        use quant::Canonical;
+
+        let Some(gpu) = try_gpu() else { return Ok(()) };
+        let e = 320u64;
+        let vocab = 256u64;
+        let n_ff_exp = 192u64;
+        let n_ff_sh = 320u64;
+        let n_exp = 8u64;
+        let k_exp = 2u64;
+        let n_head = 4u64;
+        let n_kv = 2u64;
+        let hd = 64u64;
+        let d_inner = 256u64;
+        let n_head_ssm = 4u64;
+        let hd_ssm = 64u64;
+        let d_state = 128u64; // Exercises NH_OP_MAMBA2_SSM_SCAN N == 128 fast path!
+        let n_grp = 1u64;
+        let d_xbc = d_inner + 2 * n_grp * d_state;
+        let d_in = d_inner + d_xbc + n_head_ssm;
+        let q = Canonical::Q8;
+        let q_id = (0..=50u32)
+            .find(|&id| GgufType::from_u32(id) == Some(q.ggml()))
+            .expect("Q8 ggml id");
+
+        let mut rng = Rng(4242);
+        let f32_bytes = |v: &[f32]| bytemuck::cast_slice(v).to_vec();
+        let synth_q8 = |n_elems: usize, rng: &mut Rng| -> Vec<u8> {
+            let be = q.block_elems() as usize;
+            let bb = q.block_bytes() as usize;
+            let n_blks = n_elems / be;
+            let mut out = vec![0u8; n_blks * bb];
+            for bi in 0..n_blks {
+                let blk = &mut out[bi * bb..(bi + 1) * bb];
+                let sc = 0.0008f32 * (0.7 + ((bi % 5) as f32) * 0.15);
+                blk[0..2].copy_from_slice(&f16::from_f32(sc).to_bits().to_le_bytes());
+                for b in &mut blk[2..] {
+                    *b = (rng.next_u64() >> 56) as u8;
+                }
+            }
+            out
+        };
+
+        let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let push_f32 = |ts: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>, name: String, dims: Vec<u64>, lo: f32, hi: f32, rng: &mut Rng| {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            ts.push((name, dims, 0u32, f32_bytes(&rng.vec(n, lo, hi))));
+        };
+        let push_q = |ts: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>, name: String, dims: Vec<u64>, rng: &mut Rng| {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            ts.push((name, dims, q_id, synth_q8(n, rng)));
+        };
+
+        push_f32(&mut tensors, "token_embd.weight".into(), vec![e, vocab], -0.5, 0.5, &mut rng);
+        // Layer 0: Mamba-2 (N = 128, P = 64)
+        push_f32(&mut tensors, "blk.0.attn_norm.weight".into(), vec![e], 0.85, 1.15, &mut rng);
+        push_q(&mut tensors, "blk.0.ssm_in.weight".into(), vec![e, d_in], &mut rng);
+        push_f32(&mut tensors, "blk.0.ssm_conv1d.weight".into(), vec![4, d_xbc], -0.25, 0.25, &mut rng);
+        push_f32(&mut tensors, "blk.0.ssm_conv1d.bias".into(), vec![d_xbc], -0.1, 0.1, &mut rng);
+        push_f32(&mut tensors, "blk.0.ssm_dt.bias".into(), vec![n_head_ssm], -1.0, 0.0, &mut rng);
+        push_f32(&mut tensors, "blk.0.ssm_a".into(), vec![n_head_ssm], -2.3, -0.7, &mut rng);
+        push_f32(&mut tensors, "blk.0.ssm_d".into(), vec![n_head_ssm], 0.2, 0.8, &mut rng);
+        push_f32(&mut tensors, "blk.0.ssm_norm.weight".into(), vec![d_inner], 0.8, 1.2, &mut rng);
+        push_q(&mut tensors, "blk.0.ssm_out.weight".into(), vec![d_inner, e], &mut rng);
+
+        // Layer 1 & 3: MoE, Layer 2: Attention, Layer 4: inline NextN MTP
+        let add_moe = |il: u32, norm_name: &str, ts: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>, rng: &mut Rng| {
+            push_f32(ts, format!("blk.{il}.{norm_name}"), vec![e], 0.85, 1.15, rng);
+            push_f32(ts, format!("blk.{il}.ffn_gate_inp.weight"), vec![e, n_exp], -0.25, 0.25, rng);
+            push_f32(ts, format!("blk.{il}.exp_probs_b.bias"), vec![n_exp], -0.2, 0.2, rng);
+            push_q(ts, format!("blk.{il}.ffn_up_exps.weight"), vec![e, n_ff_exp, n_exp], rng);
+            push_q(ts, format!("blk.{il}.ffn_down_exps.weight"), vec![n_ff_exp, e, n_exp], rng);
+            push_q(ts, format!("blk.{il}.ffn_up_shexp.weight"), vec![e, n_ff_sh], rng);
+            push_q(ts, format!("blk.{il}.ffn_down_shexp.weight"), vec![n_ff_sh, e], rng);
+        };
+        let add_attn = |il: u32, ts: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>, rng: &mut Rng| {
+            push_f32(ts, format!("blk.{il}.attn_norm.weight"), vec![e], 0.85, 1.15, rng);
+            push_q(ts, format!("blk.{il}.attn_q.weight"), vec![e, n_head * hd], rng);
+            push_q(ts, format!("blk.{il}.attn_k.weight"), vec![e, n_kv * hd], rng);
+            push_q(ts, format!("blk.{il}.attn_v.weight"), vec![e, n_kv * hd], rng);
+            push_q(ts, format!("blk.{il}.attn_output.weight"), vec![n_head * hd, e], rng);
+        };
+        add_moe(1, "attn_norm.weight", &mut tensors, &mut rng);
+        add_attn(2, &mut tensors, &mut rng);
+        add_moe(3, "attn_norm.weight", &mut tensors, &mut rng);
+        // Inline MTP block 4
+        push_f32(&mut tensors, "blk.4.nextn.enorm.weight".into(), vec![e], 0.85, 1.15, &mut rng);
+        push_f32(&mut tensors, "blk.4.nextn.hnorm.weight".into(), vec![e], 0.85, 1.15, &mut rng);
+        push_q(&mut tensors, "blk.4.nextn.eh_proj.weight".into(), vec![2 * e, e], &mut rng);
+        add_attn(4, &mut tensors, &mut rng);
+        add_moe(4, "post_attention_norm.weight", &mut tensors, &mut rng);
+        push_f32(&mut tensors, "blk.4.nextn.shared_head_norm.weight".into(), vec![e], 0.85, 1.15, &mut rng);
+        push_f32(&mut tensors, "output_norm.weight".into(), vec![e], 0.85, 1.15, &mut rng);
+        push_q(&mut tensors, "output.weight".into(), vec![e, vocab], &mut rng);
+
+        // Write GGUF header with nemotron_h_moe metadata
+        let mut hdr = Vec::new();
+        let put_str = |v: &mut Vec<u8>, s: &str| {
+            v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            v.extend_from_slice(s.as_bytes());
+        };
+        let kv_str = |v: &mut Vec<u8>, k: &str, val: &str| {
+            put_str(v, k); v.extend_from_slice(&8u32.to_le_bytes()); put_str(v, val);
+        };
+        let kv_u32 = |v: &mut Vec<u8>, k: &str, val: u32| {
+            put_str(v, k); v.extend_from_slice(&4u32.to_le_bytes()); v.extend_from_slice(&val.to_le_bytes());
+        };
+        let kv_f32 = |v: &mut Vec<u8>, k: &str, val: f32| {
+            put_str(v, k); v.extend_from_slice(&6u32.to_le_bytes()); v.extend_from_slice(&val.to_le_bytes());
+        };
+        let kv_bool = |v: &mut Vec<u8>, k: &str, val: bool| {
+            put_str(v, k); v.extend_from_slice(&7u32.to_le_bytes()); v.push(u8::from(val));
+        };
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&23u64.to_le_bytes());
+        kv_str(&mut hdr, "general.architecture", "nemotron_h_moe");
+        kv_u32(&mut hdr, "nemotron_h_moe.block_count", 5);
+        kv_u32(&mut hdr, "nemotron_h_moe.embedding_length", e as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.vocab_size", vocab as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.context_length", 1024);
+        kv_u32(&mut hdr, "nemotron_h_moe.attention.head_count", n_head as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.attention.head_count_kv", n_kv as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.attention.key_length", hd as u32);
+        kv_f32(&mut hdr, "nemotron_h_moe.attention.layer_norm_rms_epsilon", 1e-5);
+        kv_f32(&mut hdr, "nemotron_h_moe.attention.layer_norm_epsilon", 1e-5);
+        kv_u32(&mut hdr, "nemotron_h_moe.ssm.inner_size", d_inner as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.ssm.state_size", d_state as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.ssm.group_count", n_grp as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.ssm.time_step_rank", n_head_ssm as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.ssm.head_dim", hd_ssm as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.ssm.conv_kernel", 4);
+        kv_u32(&mut hdr, "nemotron_h_moe.expert_count", n_exp as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.expert_used_count", k_exp as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.expert_feed_forward_length", n_ff_exp as u32);
+        kv_u32(&mut hdr, "nemotron_h_moe.expert_shared_feed_forward_length", n_ff_sh as u32);
+        kv_bool(&mut hdr, "nemotron_h_moe.expert_weights_norm", true);
+        kv_f32(&mut hdr, "nemotron_h_moe.expert_weights_scale", 2.5);
+        put_str(&mut hdr, "nemotron_h_moe.hybrid.layer_type");
+        hdr.extend_from_slice(&9u32.to_le_bytes());
+        hdr.extend_from_slice(&8u32.to_le_bytes());
+        hdr.extend_from_slice(&5u64.to_le_bytes());
+        for s in ["mamba", "moe", "attention", "moe", "nextn"] {
+            put_str(&mut hdr, s);
+        }
+
+        let mut off = 0u64;
+        for (name, dims, ty, data) in &tensors {
+            put_str(&mut hdr, name);
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims { hdr.extend_from_slice(&d.to_le_bytes()); }
+            hdr.extend_from_slice(&ty.to_le_bytes());
+            hdr.extend_from_slice(&off.to_le_bytes());
+            off = (off + data.len() as u64).next_multiple_of(32);
+        }
+        let pad = hdr.len().next_multiple_of(32) - hdr.len();
+        hdr.resize(hdr.len() + pad, 0);
+
+        let path = std::env::temp_dir().join(format!("lunatic-synth-nh-d128-{}.gguf", std::process::id()));
+        let sc_path = path.with_extension("qsc");
+        {
+            let mut f = std::fs::File::create(&path)?;
+            f.write_all(&hdr)?;
+            for (_, _, _, data) in &tensors {
+                f.write_all(data)?;
+                let p = data.len().next_multiple_of(32) - data.len();
+                if p > 0 { f.write_all(&vec![0u8; p])?; }
+            }
+        }
+        let g = Gguf::open(&path)?;
+        let align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+        sidecar::build(&g, &sc_path, align)?;
+        let sc = sidecar::Sidecar::open(&sc_path)?;
+        let cfg = NemotronHConfig::from_gguf(&g)?;
+        let mut llm = NemotronHGpu::new_with_mtp_vocab(&g, &cfg, &sc, &gpu, 256, None, Some(vocab as usize))?;
+        assert!(llm.has_mtp(), "inline MTP block must load");
+
+        // 1) Verify N=128 Mamba-2 prefill + M=1 single-token decode against NemotronHCpu
+        let prompt = [3u32, 17, 42, 7, 91, 12];
+        let cpu = NemotronHCpu::new(cfg.clone());
+        let (cpu_pf_logits, _, _) = cpu.eval_sequence(&g, None, &prompt, None)?;
+        let gpu_pf_logits = llm.prefill_range(&gpu, &prompt, 0, true)?.context("prefill logits")?;
+        let cos_pf = cosine(&gpu_pf_logits, &cpu_pf_logits);
+        let err_pf = gpu_pf_logits.iter().zip(&cpu_pf_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("nh d128 prefill cos={cos_pf:.6} err={err_pf:.3e}");
+        assert!(cos_pf > 0.999 && err_pf < 5e-2, "d128 prefill mismatch: cos={cos_pf} err={err_pf}");
+
+        // Single-token decode steps (t_end == 1 in NH_OP_MAMBA2_SSM_SCAN N == 128!)
+        let mut seq = prompt.to_vec();
+        for step in 0..8usize {
+            let tok = ((step * 29 + 5) % vocab as usize) as u32;
+            let (_, gl) = llm.step(&gpu, tok, seq.len() as u32)?;
+            seq.push(tok);
+            let (cl, _, _) = cpu.eval_sequence(&g, None, &seq, None)?;
+            let c = cosine(&gl, &cl);
+            let er = gl.iter().zip(&cl).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            println!("nh d128 M=1 decode step {step}: cos={c:.6} err={er:.3e}");
+            assert!(c > 0.999 && er < 0.15, "d128 M=1 decode step {step} mismatch: cos={c} err={er}");
+        }
+
+        // 2) Verify `prefill_embeddings` matches `prefill_range` on pure token embeddings
+        let esz = e as usize;
+        let mut tok_emb = vec![0.0f32; prompt.len() * esz];
+        for (i, &t) in prompt.iter().enumerate() {
+            llm.embed_token(t, &mut tok_emb[i * esz..(i + 1) * esz]);
+        }
+        llm.reset_state(&gpu)?;
+        let emb_logits = llm
+            .prefill_embeddings(&gpu, &tok_emb, Some(&tok_emb[esz..]), 0, true)?
+            .context("prefill_embeddings logits")?;
+        let err_eq = emb_logits.iter().zip(&gpu_pf_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("nh d128 prefill_embeddings vs prefill_range err={err_eq:.3e}");
+        assert!(err_eq < 1e-4, "prefill_embeddings diverged from prefill_range: err={err_eq}");
+
+        // 3) Splice synthetic audio embeddings between prefix and suffix, and check
+        //    greedy_decode_from_prefill(use_mtp = true) == greedy_decode_from_prefill(use_mtp = false)
+        let prefix = [1u32, 5, 9];
+        let suffix = [14u32, 22];
+        let n_audio = 5usize;
+        let prompt_len = prefix.len() + n_audio + suffix.len();
+        let mut spliced = vec![0.0f32; prompt_len * esz];
+        for (i, &t) in prefix.iter().enumerate() {
+            llm.embed_token(t, &mut spliced[i * esz..(i + 1) * esz]);
+        }
+        let audio = rng.vec(n_audio * esz, -0.4, 0.4);
+        spliced[prefix.len() * esz..(prefix.len() + n_audio) * esz].copy_from_slice(&audio);
+        for (i, &t) in suffix.iter().enumerate() {
+            let row = prefix.len() + n_audio + i;
+            llm.embed_token(t, &mut spliced[row * esz..(row + 1) * esz]);
+        }
+
+        llm.reset_state(&gpu)?;
+        let lg_plain = llm.prefill_embeddings(&gpu, &spliced, None, 0, true)?.context("plain logits")?;
+        let (ids_plain, _, _) = llm.greedy_decode_from_prefill(&gpu, &lg_plain, prompt_len, 999_999, 12, false)?;
+
+        llm.reset_state(&gpu)?;
+        let lg_mtp = llm.prefill_embeddings(&gpu, &spliced, Some(&spliced[esz..]), 0, true)?.context("mtp logits")?;
+        let (ids_mtp, acc, draft) = llm.greedy_decode_from_prefill(&gpu, &lg_mtp, prompt_len, 999_999, 12, true)?;
+        println!("nh d128 spliced decode: plain={ids_plain:?} mtp={ids_mtp:?} (acc={acc}/{draft})");
+        assert_eq!(ids_mtp, ids_plain, "MTP spliced decode must be identical to plain greedy decode");
+        assert!(draft > 0, "MTP must draft tokens when use_mtp=true");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&sc_path);
+        Ok(())
+    }
+
+    #[test]
+    fn mamba2_ssm_scan_d128_matches_cpu() -> Result<()> {
+        use kernels::nemotron_h::{nh_op_push, pipe_nh_op, NH_OP_MAMBA2_SSM_SCAN};
+
+        let Some(gpu) = try_gpu() else { return Ok(()) };
+        let (h_heads, p_dim, n_state, n_grp) = (64usize, 64usize, 128usize, 8usize);
+        let d_inner = h_heads * p_dim;
+        let d_xbc = d_inner + 2 * n_grp * n_state;
+        let d_in = d_inner + d_xbc + h_heads;
+
+        let mut rng = Rng(8080);
+        let dt_b = rng.vec(h_heads, -1.0, 0.0);
+        let a_vec = rng.vec(h_heads, -2.0, -0.5);
+        let d_vec = rng.vec(h_heads, 0.2, 0.8);
+        let mut ssm_params = Vec::with_capacity(3 * h_heads);
+        ssm_params.extend_from_slice(&dt_b);
+        ssm_params.extend_from_slice(&a_vec);
+        ssm_params.extend_from_slice(&d_vec);
+        let state_init = rng.vec(d_inner * n_state, -0.2, 0.2);
+
+        for m in [1usize, 4usize] {
+            let zxbc = rng.vec(m * d_in, -1.5, 1.5);
+            let xbc_conv = rng.vec(m * d_xbc, -1.5, 1.5);
+            let mut want_y = vec![0.0f32; m * d_inner];
+            let mut want_st = state_init.clone();
+            for tok in 0..m {
+                for h in 0..h_heads {
+                    let g_idx = h / (h_heads / n_grp);
+                    let raw_dt = zxbc[tok * d_in + d_inner + d_xbc + h] + dt_b[h];
+                    let dt = if raw_dt > 20.0 { raw_dt } else { (1.0 + raw_dt.exp()).ln() };
+                    let da = (dt * a_vec[h]).exp();
+                    let xb = tok * d_xbc;
+                    let b_slice = &xbc_conv[xb + d_inner + g_idx * n_state..xb + d_inner + (g_idx + 1) * n_state];
+                    let c_slice = &xbc_conv[xb + d_inner + n_grp * n_state + g_idx * n_state..xb + d_inner + n_grp * n_state + (g_idx + 1) * n_state];
+                    for p in 0..p_dim {
+                        let hp = h * p_dim + p;
+                        let xp = xbc_conv[xb + hp];
+                        let zv = zxbc[tok * d_in + hp];
+                        let mut acc = 0.0f32;
+                        for n in 0..n_state {
+                            let s = da * want_st[hp * n_state + n] + b_slice[n] * (dt * xp);
+                            want_st[hp * n_state + n] = s;
+                            acc += s * c_slice[n];
+                        }
+                        let y_ssm = acc + d_vec[h] * xp;
+                        want_y[tok * d_inner + hp] = (zv / (1.0 + (-zv).exp())) * y_ssm;
+                    }
+                }
+            }
+
+            let b_zxbc = gpu.alloc((zxbc.len() * 4) as u64)?;
+            let b_xbc = gpu.alloc((xbc_conv.len() * 4) as u64)?;
+            let b_prm = gpu.alloc((ssm_params.len() * 4) as u64)?;
+            let b_st = gpu.alloc((state_init.len() * 4) as u64)?;
+            let b_y = gpu.alloc((m * d_inner * 4) as u64)?;
+            let dm = gpu.alloc(16)?;
+            gpu.write_buf(&b_zxbc, bytemuck::cast_slice(&zxbc))?;
+            gpu.write_buf(&b_xbc, bytemuck::cast_slice(&xbc_conv))?;
+            gpu.write_buf(&b_prm, bytemuck::cast_slice(&ssm_params))?;
+            let pipe = pipe_nh_op(&gpu, NH_OP_MAMBA2_SSM_SCAN, [&b_zxbc, &b_xbc, &b_prm, &b_st, &b_y, &dm, &dm, &dm])?;
+            let a1 = (h_heads as u32) | ((p_dim as u32) << 16);
+            let a2 = (n_state as u32) | ((n_grp as u32) << 16);
+            let meta: u32 = 1u32 << 15;
+            let pc = nh_op_push(NH_OP_MAMBA2_SSM_SCAN, d_inner as u32, a1, a2, m as u32, meta, 0.0, 0.0);
+            let cmd = gpu.record_items(&[Item::Dispatch3(&pipe, bytemuck::bytes_of(&pc), h_heads as u32, (p_dim as u32).div_ceil(8), 1, false)])?;
+
+            let mut got_y = vec![0.0f32; m * d_inner];
+            for iter in 0..16 {
+                gpu.write_buf(&b_st, bytemuck::cast_slice(&state_init))?;
+                gpu.submit_recorded(&cmd)?;
+                gpu.read_buf(&b_y, bytemuck::cast_slice_mut(&mut got_y))?;
+                let err = got_y.iter().zip(&want_y).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(err < 1e-3, "N=128 M={m} SSM scan iter {iter}: max abs err {err:.3e}");
+            }
+        }
+        Ok(())
+    }
 }

@@ -336,9 +336,7 @@ kernel void main0(
                     sh_B[t] = b1f[xbc_base + d_inner + g_idx * 128u + t];
                     sh_C[t] = b1f[xbc_base + d_inner + G * 128u + g_idx * 128u + t];
                 }
-                if (tok + 1u < t_end) {
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 if (p_ok) {
                     uint z_base = tok * d_in;
@@ -419,9 +417,7 @@ kernel void main0(
                 }
             }
             if (tok + 1u < t_end) {
-                if (tok + 1u < t_end) {
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
 
