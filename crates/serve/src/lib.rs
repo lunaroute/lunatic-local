@@ -3773,7 +3773,8 @@ impl Engine {
                 ModelGraph::Qwen4(q4, _) => q4.last_prefix_report().clone(),
                 ModelGraph::Flint(fl) => fl.last_prefix_report().clone(),
                 ModelGraph::Inkling(ig, _) => ig.last_prefix_report(),
-                ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => {
+                ModelGraph::NemotronH(nh, _) => nh.last_prefix_report(),
+                ModelGraph::NemotronDecision { .. } => {
                     prefix_cache::PrefixReport::disabled(prompt_tokens)
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -3806,7 +3807,10 @@ impl Engine {
                 }
                 ModelGraph::Flint(fl) => fl.reusable_prefix_len(ids),
                 ModelGraph::Inkling(ig, dspark) => ig.reusable_prefix_len(ids, dspark.is_some()),
-                ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
+                ModelGraph::NemotronH(nh, use_mtp) => {
+                    nh.reusable_prefix_len(ids, *use_mtp && nh.has_mtp())
+                }
+                ModelGraph::NemotronDecision { .. } => 0,
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => 0,
                 #[cfg(not(target_os = "macos"))]
@@ -3959,8 +3963,11 @@ impl Engine {
                                     q35.set_shadow_views(views);
                                 }
                             }
-                            let sample_draft = cfg!(target_os = "macos")
-                                || std::env::var("LUNATIC_SPEC_SAMPLE").as_deref() == Ok("1");
+                            let sample_draft = match std::env::var("LUNATIC_SPEC_SAMPLE").as_deref() {
+                                Ok("0") | Ok("false") => false,
+                                Ok("1") | Ok("true") => true,
+                                _ => cfg!(target_os = "macos") || gpu.coopmat.f16_m == 16,
+                            };
                             if *nd > 0 && (q35.has_dflash() || (greedy && q35.has_mtp))
                                 && (greedy || sample_draft) && !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16
                                 && std::env::var("LUNATIC_SPEC_AUTO").as_deref() == Ok("1") {
