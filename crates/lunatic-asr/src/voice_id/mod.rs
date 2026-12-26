@@ -1,6 +1,12 @@
 //! Stateless Voice ID: SpeechBrain ECAPA-TDNN speaker embeddings and speech gating.
 
+pub mod diar_attr;
 pub mod recognizer;
+pub use diar_attr::{
+    DiarAttribution, EmbeddingStatus, SpeakerEmbeddingResult, SpeakerIdentity,
+    attribute_diarized_speakers,
+};
+pub use model::speaker_embedding::OperatingPoint;
 pub use recognizer::{
     CandidateProfile, CandidateSource, MatchOverrides, RecognitionOutcome, RecognitionResult,
     SpeakerRecognizer, MAX_CANDIDATES, MAX_EMBEDDINGS_PER_CANDIDATE, MAX_LABEL_BYTES,
@@ -10,7 +16,7 @@ pub use recognizer::{
 
 use anyhow::{Context, Result};
 use model::silero_vad::{SileroVad, VadOptions};
-use model::speaker_embedding::{EcapaTdnn, OperatingPoint, SpeakerEmbeddingConfig};
+use model::speaker_embedding::{EcapaTdnn, SpeakerEmbeddingConfig};
 use std::path::Path;
 
 /// 16 kHz mono PCM sample rate expected by the ECAPA-TDNN frontend.
