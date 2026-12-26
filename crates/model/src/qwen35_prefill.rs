@@ -276,7 +276,14 @@ impl Qwen35Prefill {
                     (bm_sm, bn_sm, bm_lg, bn_lg)
                 };
                 let om = if out_f16 { 1 } else { 0 };
-                let aux_in = if w.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
+                let aux_in = if w.canon == Canonical::Nvfp4 {
+                    match w.ws {
+                        Some(ws) => &keep[ws],
+                        None => &bufs[i_ones_ws],
+                    }
+                } else {
+                    tab
+                };
                 let p_sm = push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, bm_sm, bn_sm, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?);
                 let p_lg = if bm_lg != bm_sm || bn_lg != bn_sm {
                     push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, bm_lg, bn_lg, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?)

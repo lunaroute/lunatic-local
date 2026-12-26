@@ -246,6 +246,17 @@ fn find_tensor<'a>(g: &'a Gguf, name: &str) -> Result<&'a gguf::TensorInfo> {
     g.tensors.iter().find(|t| t.name == name).with_context(|| format!("missing tensor {name}"))
 }
 
+/// Scalar companion `<stem>.scale` for an `NVFP4` GGUF weight (`None` for other types / no companion).
+pub fn nvfp4_weight_scale(g: &Gguf, weight_name: &str) -> Result<Option<f32>> {
+    let Some(t) = g.tensors.iter().find(|t| t.name == weight_name) else {
+        return Ok(None);
+    };
+    if t.ty != Some(GgufType::Nvfp4) {
+        return Ok(None);
+    }
+    Ok(companion_scales(g, weight_name, GgufType::Nvfp4)?.and_then(|v| v.first().copied()))
+}
+
 /// F32 companion `<stem>.scale` values for `NVFP4` / `F8_E4M3` GGUF tensors (`None` for other types).
 fn companion_scales(g: &Gguf, weight_name: &str, ty: GgufType) -> Result<Option<Vec<f32>>> {
     if ty != GgufType::Nvfp4 && ty != GgufType::F8E4m3 {

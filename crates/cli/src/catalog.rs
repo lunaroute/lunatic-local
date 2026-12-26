@@ -295,6 +295,17 @@ const CUDA_HW: &[&str] = &[
 /// mirrors `cuda::qwen35::MAX_BATCH_ROWS`.
 pub const QWEN35_MAX_SLOTS: usize = 64;
 
+// Dense Qwen3.5 NVFP4 GGUF: CUDA plus Linux Vulkan AMD RDNA 3/3.5 (verified Qwen3.5-4B/9B
+// native NVFP4 and Qwen3.8-27B ModelOpt F8_E4M3/NVFP4 with `.scale` companions on Radeon 890M).
+const QWEN35_DENSE_NVFP4_HW: &[&str] = &[
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+];
+
 const BLACKWELL_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
@@ -753,8 +764,8 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 19.0,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: CUDA_HW,
-                notes: "nvidia/Qwen3.8-27B-NVFP4 & ggml-org Qwen3.8-27B-NVFP4.gguf; DFlash-2 + mtp-Qwen3.8-27B; native FP4 on Blackwell/GB10, HMMA on Ampere",
+                hardware_ids: QWEN35_DENSE_NVFP4_HW,
+                notes: "nvidia/Qwen3.8-27B-NVFP4 & ggml-org Qwen3.8-27B-NVFP4.gguf; DFlash-2 + mtp-Qwen3.8-27B; native FP4 on Blackwell/GB10, HMMA on Ampere; GGUF incl. F8_E4M3/.scale verified on AMD RDNA 3.5 Vulkan (Radeon 890M), HF dir CUDA-only",
             },
             QuantEntry {
                 name: "UD-IQ2_XS",
@@ -825,8 +836,8 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 5.4,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: CUDA_HW,
-                notes: "native FP4 on Blackwell/GB10/N1X; HMMA on Ampere; DFlash (B=16) + external MTP",
+                hardware_ids: QWEN35_DENSE_NVFP4_HW,
+                notes: "native FP4 on Blackwell/GB10/N1X; HMMA on Ampere; DFlash (B=16) + external MTP; GGUF verified on AMD RDNA 3.5 Vulkan (Radeon 890M, MTP accepted)",
             },
             QuantEntry {
                 name: "IQ4_XS",
@@ -881,8 +892,8 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 2.6,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: CUDA_HW,
-                notes: "native FP4 on Blackwell/GB10/N1X; DFlash (B=16) + external MTP",
+                hardware_ids: QWEN35_DENSE_NVFP4_HW,
+                notes: "native FP4 on Blackwell/GB10/N1X; DFlash (B=16) + external MTP; GGUF verified on AMD RDNA 3.5 Vulkan (Radeon 890M)",
             },
             QuantEntry {
                 name: "IQ4_XS",
@@ -2107,6 +2118,22 @@ mod tests {
         let tp1_32k = estimate_mem_gib(qwen4, iq4, 32768, 1, 1, false);
         assert!(tp2_8k < tp1_8k, "TP=2 ({tp2_8k}) should use less per-GPU memory than TP=1 ({tp1_8k})");
         assert!(tp1_32k > tp1_8k, "32k ctx ({tp1_32k}) should use more memory than 8k ({tp1_8k})");
+    }
+
+    #[test]
+    fn qwen35_dense_nvfp4_lists_amd_vulkan() {
+        for id in ["qwen35-4b", "qwen35-9b", "qwen35-27b"] {
+            let m = MODELS.iter().find(|m| m.id == id).unwrap();
+            let q = m.quants.iter().find(|q| q.name == "NVFP4").unwrap();
+            for hw in ["amd-rdna-apu", "amd-rdna-dgpu"] {
+                assert!(q.hardware_ids.contains(&hw), "{id}/NVFP4 must list {hw}");
+            }
+        }
+        for id in ["qwen36-35b-a3b", "qwen35-122b-a10b"] {
+            let m = MODELS.iter().find(|m| m.id == id).unwrap();
+            let q = m.quants.iter().find(|q| q.name == "NVFP4").unwrap();
+            assert!(!q.hardware_ids.contains(&"amd-rdna-apu"), "{id}/NVFP4 MoE is not verified on AMD");
+        }
     }
 
     #[test]
