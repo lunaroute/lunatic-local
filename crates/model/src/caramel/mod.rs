@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod fixtures;
+pub mod tables;
 pub mod tokenize;
 pub mod weights;
 
