@@ -618,9 +618,11 @@ def extract_diarized(args, recording, overlap_threshold, work_dir, cache):
     cached = cache.get(cache_key)
     if cached and cached.get("size") == st.st_size and cached.get("mtime_ns") == st.st_mtime_ns:
         return cached["result"]
-    # `min_speech_ms: 0` returns every clean-span embedding with its speech_ms so the sweep can
-    # apply min_speech_ms thresholds without re-running the diariser.
-    op = {"accept_threshold": 0.0, "ambiguity_margin": 0.0, "min_speech_ms": 0,
+    # `min_speech_ms: 1` returns every clean-span embedding (including a 0 ms speaker) with its
+    # speech_ms so the sweep can apply min_speech_ms thresholds without re-running the diariser.
+    # Must be >= 1: a 0 ms clean span would pass a `speech_ms < min_speech_ms` gate and reach
+    # `embed_16k_raw(&[])`, aborting `diarize` and dropping the whole recording.
+    op = {"accept_threshold": 0.0, "ambiguity_margin": 0.0, "min_speech_ms": 1,
           "overlap_threshold": overlap_threshold}
     spk_dir = prepare_checkpoint_for_op(args.speaker_model, work_dir, op)
     cmd = [
@@ -847,11 +849,11 @@ def self_test():
         work.mkdir()
         tmp_dir = prepare_checkpoint_for_op(
             src, work, {"accept_threshold": 0.0, "ambiguity_margin": 0.0,
-                        "min_speech_ms": 0, "overlap_threshold": 0.4})
+                        "min_speech_ms": 1, "overlap_threshold": 0.4})
         cfg = json.loads((tmp_dir / "config.json").read_text())
         assert cfg["model_type"] == "ecapa_tdnn_speaker" and cfg["x"] == 1, cfg
         assert cfg["operating_point"]["overlap_threshold"] == 0.4, cfg
-        assert cfg["operating_point"]["min_speech_ms"] == 0, cfg
+        assert cfg["operating_point"]["min_speech_ms"] == 1, cfg
         assert (tmp_dir / "model.safetensors").is_symlink()
         shutil.rmtree(tmp_dir)
     print("eval_voice_id self-test: PASS")
