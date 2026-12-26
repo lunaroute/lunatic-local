@@ -1,0 +1,434 @@
+#version 460
+// SpeechBrain ECAPA-TDNN Voice ID Vulkan kernels (FP32, no tensor cores, no subgroup ops), a
+// direct port of `crates/cuda/cu/voice_id_ops.cu` / `crates/model/src/speaker_embedding/ecapa.rs`.
+// Channel-major `[C, T]` activations, reflect-padded Conv1d as im2col + tiled FP32 GEMM on the
+// PyTorch `[c_out, c_in * k]` weights, folded BatchNorm1d, ReLU / Tanh, the SE block, the
+// global-context attentive statistics pooling, `mean_var_norm_emb` + L2, and the SpeechBrain
+// fbank frontend. Every operand is a float-element offset into one arena (binding 0); the push
+// constants carry the dims/flags (`a`), the eight offsets (`o`) and two floats (`f`).
+// Specialization constants: 0 = OP, 2 = local_size_x (256 for the elementwise / reduction / fbank
+// ops, 128 for the GEMM), 1 and 3 = the GEMM tile.
+layout(local_size_x_id = 2) in;
+layout(constant_id = 0) const uint OP = 0u;
+// OP 2 tile: BN output rows x BT tokens per workgroup (multiples of 64, BN * BT / WG <= 64).
+layout(constant_id = 1) const uint BN = 128u;
+layout(constant_id = 3) const uint BT = 128u;
+// Workgroup size (same id as local_size_x).
+layout(constant_id = 2) const uint WG = 256u;
+// OP 2 k-step depth (weights are repacked in 16-wide k blocks).
+const uint BK = 16u;
+layout(binding = 0) buffer Arena { float a[]; } A;
+
+layout(push_constant) uniform PC {
+    uint a0; uint a1; uint a2; uint a3; uint a4; uint a5; uint a6; uint a7;
+    uint o0; uint o1; uint o2; uint o3; uint o4; uint o5; uint o6; uint o7;
+    float f0; float f1;
+} pc;
+
+const float NEG_INF = -3.4028235e38;
+
+#define TID gl_LocalInvocationIndex
+#define GIDX gl_GlobalInvocationID.x
+
+// GEMM tiles [rows][16 k] as vec4 with an 80-byte row stride: a 64-byte stride would map the
+// 16 lanes of a row of the thread block onto the same 4 LDS banks (4-way conflict).
+shared float sh_wf[BN][BK + 1u];
+shared float sh_xf[BT][BK + 1u];
+shared float sh_r[256u];        // workgroup reduction scratch
+shared float sh_c[2u];          // carried scalar (reduction result read by every invocation)
+shared float sh_frame[512u];    // fbank windowed frame
+shared float sh_power[256u];    // fbank power spectrum
+
+float wg_sum(float v) {
+    sh_r[TID] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (TID < s) sh_r[TID] += sh_r[TID + s];
+        barrier();
+    }
+    float total = sh_r[0];
+    barrier();
+    return total;
+}
+
+float wg_max(float v) {
+    sh_r[TID] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (TID < s) sh_r[TID] = max(sh_r[TID], sh_r[TID + s]);
+        barrier();
+    }
+    float total = sh_r[0];
+    barrier();
+    return total;
+}
+
+// OP 0: `C[M, N] = A[M, K] * B[K, N]` with a fused epilogue, all row-major FP32 with
+// channel-major activations: A = weights `[M, K]` (PyTorch `[c_out, c_in * k]`), B = `x [K, N]`
+// (N = T frames), C = `out [M, N]`. Epilogue: `+ bias[M]`, ReLU (a3 bit 0), `* scale[M] + shift[M]`
+// (bit 2, folded BatchNorm1d), tanh (bit 1). One BN x BT tile per workgroup of WG threads laid
+// out 16 across tokens x (WG / 16) down rows, so a thread computes (BN * 16 / WG) rows x (BT / 16)
+// tokens; weights stay in registers across the token loop. `a6 = S > 1` splits K over S slices
+// along grid x (`WGID.x = tile * S + slice`), each writing raw partial sums to `[S][M][N]` at
+// `o6` for `VI_OP_GEMM_REDUCE`: short clips have few tiles, and S slices put S times more
+// workgroups in flight behind the dependent k-steps. Weights are k-block repacked
+// (`EcapaVk::repack_k_blocks`: `[k / 16][row][k % 16]`) so every k-step reads contiguous memory. Wider
+// tiles cut weight re-reads (x T / BT) and activation re-reads (x M / BN). Weights load as
+// aligned vec4 (K a multiple of 4, arena offsets 4-aligned); activations load scalar, lanes over
+// adjacent frames (coalesced columns of B). grid = (ceil(N / BT), ceil(M / BN), 1).
+// GEMM activation sources (`a5`), gathered when the X tile is fetched so no separate
+// im2col / add / broadcast pass ever touches memory:
+//  0: rows of `x [K, N]` at o1.
+//  1: rows `< a4` from the `[K, N]` buffer at o6, the rest from o1 (Res2Net split pass-through).
+//  2: `o1[k, t] + o6[k, t]` (Res2Net chaining add; both bases pre-offset).
+//  3: ASP global context: rows `< a4` from o1, then the scalars `o6[k - a4]` (per-channel mean
+//     and std vectors, back to back).
+//  4: reflect-padded im2col straight from the frame-major fbank `[N, a7]` at o1 (block 0), or
+//     5: from a channel-major `[c_in, N]` buffer at o1 (Res2Net), with kernel width a4 and
+//     dilation / pad in the low / high byte of `f1`'s bits.
+float vi_x(uint k, uint t) {
+    if (pc.a5 >= 4u) {
+        uint bits = floatBitsToUint(pc.f1), d = bits & 255u, pad = (bits >> 8u) & 255u;
+        int src = int(t) + int(k % pc.a4) * int(d) - int(pad);
+        int hi = int(pc.a1) - 1;  // PyTorch reflect padding never repeats the edge sample
+        while (src < 0 || src > hi) src = (src < 0) ? -src : 2 * hi - src;
+        uint ci = k / pc.a4;
+        if (pc.a5 == 4u) return A.a[pc.o1 + uint(src) * pc.a7 + ci];
+        float a = A.a[pc.o1 + ci * pc.a1 + uint(src)];
+        return pc.a5 == 5u ? a : a + A.a[pc.o6 + ci * pc.a1 + uint(src)];
+    }
+    uint mode = pc.a5;
+    uint base = pc.o1 + k * pc.a1 + t;
+    if (mode == 0u) return A.a[base];
+    if (mode == 1u) return A.a[(k < pc.a4 ? pc.o6 : pc.o1) + k * pc.a1 + t];
+    if (mode == 2u) return A.a[base] + A.a[pc.o6 + k * pc.a1 + t];
+    return k < pc.a4 ? A.a[base] : A.a[pc.o6 + (k - pc.a4)];
+}
+
+// Four consecutive frames of row `k` (vec4 loads where the rows are contiguous in memory).
+vec4 vi_x4(uint k, uint gn) {
+    uint mode = pc.a5, N = pc.a1, a = pc.o1 + k * N + gn;
+    if (mode == 0u) return vec4(A.a[a], A.a[a + 1u], A.a[a + 2u], A.a[a + 3u]);
+    if (mode == 1u) { a = (k < pc.a4 ? pc.o6 : pc.o1) + k * N + gn; return vec4(A.a[a], A.a[a + 1u], A.a[a + 2u], A.a[a + 3u]); }
+    if (mode == 2u) { uint b = pc.o6 + k * N + gn; return vec4(A.a[a], A.a[a + 1u], A.a[a + 2u], A.a[a + 3u]) + vec4(A.a[b], A.a[b + 1u], A.a[b + 2u], A.a[b + 3u]); }
+    return vec4(vi_x(k, gn), vi_x(k, gn + 1u), vi_x(k, gn + 2u), vi_x(k, gn + 3u));
+}
+
+void op_gemm() {
+    uint M = pc.a0, N = pc.a1, K = pc.a2, flags = pc.a3;
+    uint W0 = pc.o0, C0 = pc.o2, BIAS = pc.o3, SCALE = pc.o4, SHIFT = pc.o5, PART = pc.o7;
+    uint S = pc.a6, sl = gl_WorkGroupID.x % S, slice_len = ((K / S + BK) & ~(BK - 1u));
+    uint KA = min(sl * slice_len, K), KE = min(KA + slice_len, K);
+    const uint TY = WG / 16u, NR = BN / TY, NT = BT / 16u;
+    uint tx = TID & 15u, ty = TID >> 4u;
+    uint r0 = gl_WorkGroupID.y * BN, n0 = (gl_WorkGroupID.x / S) * BT;
+    uint kq = K >> 2u;
+    float acc[64];
+    for (uint i = 0u; i < NR * NT; ++i) acc[i] = 0.0;
+    // Software-pipelined k loop: the next step's tile is fetched from global memory into
+    // registers while the current tile in shared memory is being multiplied.
+    const uint NW = BN * BK / WG / 4u, NX = BT * BK / WG / 4u;  // vec4 slots per thread (BN, BT multiples of 64)
+    vec4 pw[NW], px[NX];
+    for (uint i = 0u; i < NW; ++i) {
+        uint idx = TID + i * WG;
+        uint gk = KA + 4u * (idx % (BK / 4u)), wb = W0 + (gk / 16u * M + r0 + idx / (BK / 4u)) * 16u + gk % 16u;
+        pw[i] = (r0 + idx / (BK / 4u) < M) ? vec4(A.a[wb], A.a[wb + 1u], A.a[wb + 2u], A.a[wb + 3u]) : vec4(0.0);
+    }
+    for (uint i = 0u; i < NX; ++i) {
+        uint idx = TID + i * WG;
+        uint k = idx / (BT / 4u), gn = n0 + (idx % (BT / 4u)) * 4u;
+        px[i] = (gn + 3u < N && KA + k < KE) ? vi_x4(KA + k, gn) : (gn < N && KA + k < KE ? vec4(vi_x(KA + k, gn), 0.0, 0.0, 0.0) : vec4(0.0));
+    }
+    for (uint k0 = KA; k0 < KE; k0 += BK) {
+        for (uint i = 0u; i < NW; ++i) {
+            uint idx = TID + i * WG, r = idx / (BK / 4u), q = idx % (BK / 4u);
+            sh_wf[r][q * 4u] = pw[i].x; sh_wf[r][q * 4u + 1u] = pw[i].y; sh_wf[r][q * 4u + 2u] = pw[i].z; sh_wf[r][q * 4u + 3u] = pw[i].w;
+        }
+        for (uint i = 0u; i < NX; ++i) {
+            uint idx = TID + i * WG;
+            uint k = idx / (BT / 4u), gn = (idx % (BT / 4u)) * 4u;
+            sh_xf[gn][k] = px[i].x; sh_xf[gn + 1u][k] = px[i].y; sh_xf[gn + 2u][k] = px[i].z; sh_xf[gn + 3u][k] = px[i].w;
+        }
+        barrier();
+        uint k1 = k0 + BK;
+        if (k1 < KE) {
+            for (uint i = 0u; i < NW; ++i) {
+                uint idx = TID + i * WG;
+                uint gk = k1 + 4u * (idx % (BK / 4u)), wb = W0 + (gk / 16u * M + r0 + idx / (BK / 4u)) * 16u + gk % 16u;
+                pw[i] = (r0 + idx / (BK / 4u) < M) ? vec4(A.a[wb], A.a[wb + 1u], A.a[wb + 2u], A.a[wb + 3u]) : vec4(0.0);
+            }
+            for (uint i = 0u; i < NX; ++i) {
+                uint idx = TID + i * WG;
+                uint k = idx / (BT / 4u), gn = n0 + (idx % (BT / 4u)) * 4u;
+                px[i] = (gn + 3u < N && k1 + k < KE) ? vi_x4(k1 + k, gn) : (gn < N && k1 + k < KE ? vec4(vi_x(k1 + k, gn), 0.0, 0.0, 0.0) : vec4(0.0));
+            }
+        }
+        for (uint kk = 0u; kk < BK; ++kk) {
+            float wv[NR];
+            float xv[NT];
+            for (uint r = 0u; r < NR; ++r) wv[r] = sh_wf[ty * NR + r][kk];
+            for (uint m = 0u; m < NT; ++m) xv[m] = sh_xf[tx * NT + m][kk];
+            for (uint r = 0u; r < NR; ++r)
+                for (uint m = 0u; m < NT; ++m) acc[r * NT + m] = fma(wv[r], xv[m], acc[r * NT + m]);
+        }
+        barrier();
+    }
+    bool relu = (flags & 1u) != 0u, tanh_f = (flags & 2u) != 0u, bn = (flags & 4u) != 0u;
+    if (S > 1u) {
+        // Raw partials `[S][M][N]`; the epilogue runs once, in `op_gemm_reduce`.
+        for (uint r = 0u; r < NR; ++r) {
+            uint g = r0 + ty * NR + r;
+            if (g >= M) continue;
+            for (uint m = 0u; m < NT; ++m) {
+                uint gn = n0 + tx * NT + m;
+                if (gn < N) A.a[PART + (sl * M + g) * N + gn] = acc[r * NT + m];
+            }
+        }
+        return;
+    }
+    for (uint r = 0u; r < NR; ++r) {
+        uint g = r0 + ty * NR + r;
+        if (g >= M) continue;
+        float v0 = A.a[BIAS + g];
+        float sc = bn ? A.a[SCALE + g] : 1.0;
+        float sh = bn ? A.a[SHIFT + g] : 0.0;
+        for (uint m = 0u; m < NT; ++m) {
+            uint gn = n0 + tx * NT + m;
+            if (gn >= N) continue;
+            float v = acc[r * NT + m] + v0;
+            if (relu) v = max(v, 0.0);
+            if (bn) v = fma(v, sc, sh);
+            if (tanh_f) v = tanh(v);
+            A.a[C0 + g * N + gn] = v;
+        }
+    }
+}
+
+// OP 2: in place on `[C, T]`: optional ReLU, optional BN (`x * scale[c] + shift[c]`), optional
+// tanh. a0 = C, a1 = T, a2 = flags (1 = relu, 2 = tanh, 4 = BN present).
+void op_post() {
+    uint i = GIDX;
+    if (i >= pc.a0 * pc.a1) return;
+    uint c = i / pc.a1;
+    uint flags = pc.a2;
+    float v = A.a[pc.o0 + i];
+    if ((flags & 1u) != 0u) v = max(v, 0.0);
+    if ((flags & 4u) != 0u) v = fma(v, A.a[pc.o1 + c], A.a[pc.o2 + c]);
+    if ((flags & 2u) != 0u) v = tanh(v);
+    A.a[pc.o0 + i] = v;
+}
+
+
+// OP 3: channel mean over time `[C, T] -> mean[C]`. a0 = C, a1 = T; grid = (C, 1, 1).
+void op_time_mean() {
+    uint c = gl_WorkGroupID.x, T = pc.a1;
+    float acc = 0.0;
+    for (uint t = TID; t < T; t += WG) acc += A.a[pc.o0 + c * T + t];
+    acc = wg_sum(acc);
+    if (TID == 0u) A.a[pc.o1 + c] = acc / float(T);
+}
+
+// OP 4: `out[c, t] = h2[c, t] * sigmoid(se[c]) + x[c, t]`. a0 = C, a1 = T.
+void op_se_scale() {
+    uint i = GIDX;
+    if (i >= pc.a0 * pc.a1) return;
+    uint c = i / pc.a1;
+    float g = 1.0 / (1.0 + exp(-A.a[pc.o1 + c]));
+    A.a[pc.o3 + i] = fma(A.a[pc.o0 + i], g, A.a[pc.o2 + i]);
+}
+
+// OP 5: per-channel (weighted) mean and `sqrt(max(var, 1e-12))` std over time.
+// a0 = C, a1 = T, a2 = weights present; grid = (C, 1, 1).
+void op_stats() {
+    uint c = gl_WorkGroupID.x, T = pc.a1;
+    bool has_w = pc.a2 != 0u;
+    float inv_t = 1.0 / float(T);
+    float m = 0.0;
+    for (uint t = TID; t < T; t += WG) {
+        uint i = c * T + t;
+        float w = has_w ? A.a[pc.o1 + i] : inv_t;
+        m += w * A.a[pc.o0 + i];
+    }
+    m = wg_sum(m);
+    if (TID == 0u) {
+        A.a[pc.o2 + c] = m;
+        sh_c[0] = m;
+    }
+    barrier();
+    float mean = sh_c[0];
+    float var = 0.0;
+    for (uint t = TID; t < T; t += WG) {
+        uint i = c * T + t;
+        float w = has_w ? A.a[pc.o1 + i] : inv_t;
+        float d = A.a[pc.o0 + i] - mean;
+        var = fma(w * d, d, var);
+    }
+    var = wg_sum(var);
+    if (TID == 0u) A.a[pc.o3 + c] = sqrt(max(var, 1e-12));
+}
+
+
+// OP 6: in-place per-channel softmax over time on `scores [C, T]`. a0 = C, a1 = T; grid = (C, 1, 1).
+void op_softmax_time() {
+    uint T = pc.a1;
+    uint row = pc.o0 + gl_WorkGroupID.x * T;
+    float mx = NEG_INF;
+    for (uint t = TID; t < T; t += WG) mx = max(mx, A.a[row + t]);
+    mx = wg_max(mx);
+    float sum = 0.0;
+    for (uint t = TID; t < T; t += WG) {
+        float e = exp(A.a[row + t] - mx);
+        A.a[row + t] = e;
+        sum += e;
+    }
+    sum = wg_sum(sum);
+    float inv = (sum > 0.0) ? 1.0 / sum : 0.0;
+    for (uint t = TID; t < T; t += WG) A.a[row + t] *= inv;
+}
+
+// OP 7: `v = (raw - glob_mean) [/ glob_std[d]]`, L2-normalized. a0 = D, a1 = std_norm,
+// a2 = glob_std has length D (else 1).
+void op_finalize() {
+    uint D = pc.a0;
+    bool std_norm = pc.a1 != 0u;
+    bool per_d = pc.a2 != 0u;
+    float ss = 0.0;
+    for (uint d = TID; d < D; d += WG) {
+        float x = A.a[pc.o0 + d] - A.a[pc.o1 + d];
+        if (std_norm) x /= A.a[pc.o2 + (per_d ? d : 0u)];
+        ss = fma(x, x, ss);
+    }
+    ss = wg_sum(ss);
+    float inv = (ss > 0.0) ? inversesqrt(ss) : 0.0;
+    for (uint d = TID; d < D; d += WG) {
+        float x = A.a[pc.o0 + d] - A.a[pc.o1 + d];
+        if (std_norm) x /= A.a[pc.o2 + (per_d ? d : 0u)];
+        A.a[pc.o3 + d] = x * inv;
+    }
+}
+
+// OP 8: SpeechBrain fbank for NF frames per workgroup: center-padded Hann-windowed direct DFT
+// (`power[k] = re^2 + im^2`), mel filterbank energies, `10 * log10(max(e, f0))`, per-frame dB
+// maximum. One thread per DFT bin walks all NF frames inside the `s` loop, so the cos/sin
+// tables (`n_bins * n_fft` floats each) are read once per NF frames instead of once per frame.
+// a0 = pcm_len, a1 = hop, a2 = n_fft, a3 = n_bins, a4 = n_mels, a5 = T (frames), f0 = amin;
+// o0..o7 = pcm, window, cos, sin, mel_fb, db, frame_max, ranges (u32 lo/hi pairs bitcast).
+// grid = (ceil(T / NF), 1, 1).
+const uint VI_NF = 8u;
+shared float sh_frm[VI_NF][512u];
+shared float sh_pwr[VI_NF][256u];
+shared float sh_dbf[VI_NF][256u];
+
+void op_fbank_db() {
+    uint pcm_len = pc.a0, hop = pc.a1, n_fft = pc.a2, n_bins = pc.a3, n_mels = pc.a4, T = pc.a5;
+    int pad = int(n_fft >> 1u);
+    uint t0 = gl_WorkGroupID.x * VI_NF;
+    for (uint idx = TID; idx < VI_NF * n_fft; idx += WG) {
+        uint f = idx / n_fft, s = idx % n_fft;
+        int src = int(t0 + f) * int(hop) + int(s) - pad;
+        float v = 0.0;
+        if (t0 + f < T && src >= 0 && src < int(pcm_len)) v = A.a[pc.o0 + uint(src)];
+        sh_frm[f][s] = v * A.a[pc.o1 + s];
+    }
+    barrier();
+    if (TID < n_bins) {
+        uint cob = pc.o2 + TID * n_fft, sob = pc.o3 + TID * n_fft;
+        float re[VI_NF], im[VI_NF];
+        for (uint f = 0u; f < VI_NF; ++f) { re[f] = 0.0; im[f] = 0.0; }
+        for (uint s = 0u; s < n_fft; ++s) {
+            float c = A.a[cob + s], sn = A.a[sob + s];
+            for (uint f = 0u; f < VI_NF; ++f) {
+                float x = sh_frm[f][s];
+                re[f] = fma(x, c, re[f]);
+                im[f] = fma(-x, sn, im[f]);
+            }
+        }
+        for (uint f = 0u; f < VI_NF; ++f) sh_pwr[f][TID] = fma(re[f], re[f], im[f] * im[f]);
+    }
+    barrier();
+    if (TID < n_mels) {
+        uint lo = floatBitsToUint(A.a[pc.o7 + TID * 2u]), hi = floatBitsToUint(A.a[pc.o7 + TID * 2u + 1u]);
+        uint fb = pc.o4 + TID * n_bins;
+        for (uint f = 0u; f < VI_NF; ++f) {
+            uint t = t0 + f;
+            float db = NEG_INF;
+            if (t < T) {
+                float e = 0.0;
+                for (uint j = lo; j < hi; ++j) e = fma(A.a[fb + j], sh_pwr[f][j], e);
+                db = 10.0 * log(max(e, pc.f0)) * 0.4342944819032518;
+                A.a[pc.o5 + t * n_mels + TID] = db;
+            }
+            sh_dbf[f][TID] = db;
+        }
+    }
+    barrier();
+    if (TID < VI_NF && t0 + TID < T) {
+        float mx = NEG_INF;
+        for (uint m = 0u; m < n_mels; ++m) mx = max(mx, sh_dbf[TID][m]);
+        A.a[pc.o6 + t0 + TID] = mx;
+    }
+}
+
+// OP 9: top_db floor then per-mel sentence normalization `(max(v, floor) - mean) / std`
+// (`std = 1` unless a2 = std_norm, clamped at 1e-10). a0 = T, a1 = n_mels, a2 = std_norm,
+// f0 = top_db; o0 = db, o1 = frame_max. grid = (n_mels, 1, 1).
+void op_fbank_norm() {
+    uint T = pc.a0, n_mels = pc.a1;
+    uint m = gl_WorkGroupID.x;
+    float gm = NEG_INF;
+    for (uint t = TID; t < T; t += WG) gm = max(gm, A.a[pc.o1 + t]);
+    gm = wg_max(gm);
+    if (TID == 0u) sh_c[0] = gm - pc.f0;
+    barrier();
+    float floor_v = sh_c[0];
+    float sum = 0.0;
+    for (uint t = TID; t < T; t += WG) sum += max(A.a[pc.o0 + t * n_mels + m], floor_v);
+    sum = wg_sum(sum);
+    if (TID == 0u) sh_c[0] = sum / float(T);
+    barrier();
+    float mean = sh_c[0];
+    float istd = 1.0;
+    if (pc.a2 != 0u) {
+        float var = 0.0;
+        for (uint t = TID; t < T; t += WG) {
+            float d = max(A.a[pc.o0 + t * n_mels + m], floor_v) - mean;
+            var = fma(d, d, var);
+        }
+        var = wg_sum(var);
+        if (TID == 0u) sh_c[0] = 1.0 / max(sqrt(var / float(T)), 1e-10);
+        barrier();
+        istd = sh_c[0];
+    }
+    for (uint t = TID; t < T; t += WG) {
+        uint i = pc.o0 + t * n_mels + m;
+        A.a[i] = (max(A.a[i], floor_v) - mean) * istd;
+    }
+}
+
+// OP 1: split-K reduction: `out[i] = act(sum_s part[s * M * N + i] + bias[i / N])` over `[M, N]`
+// with the GEMM epilogue flags (a3: 1 relu, 2 tanh, 4 BN at o3/o4). `a` = (M, N, S, flags),
+// `o` = (part, out, bias, scale, shift). grid = (ceil(M * N / WG), 1, 1).
+void op_gemm_reduce() {
+    uint M = pc.a0, N = pc.a1, S = pc.a2, flags = pc.a3;
+    uint i = GIDX;
+    if (i >= M * N) return;
+    float v = A.a[pc.o2 + i / N];
+    for (uint s = 0u; s < S; ++s) v += A.a[pc.o0 + s * M * N + i];
+    if ((flags & 1u) != 0u) v = max(v, 0.0);
+    if ((flags & 4u) != 0u) v = fma(v, A.a[pc.o3 + i / N], A.a[pc.o4 + i / N]);
+    if ((flags & 2u) != 0u) v = tanh(v);
+    A.a[pc.o1 + i] = v;
+}
+
+void main() {
+    if (OP == 1u) op_gemm_reduce();
+    else if (OP == 0u) op_gemm();
+    else if (OP == 2u) op_post();
+    else if (OP == 3u) op_time_mean();
+    else if (OP == 4u) op_se_scale();
+    else if (OP == 5u) op_stats();
+    else if (OP == 6u) op_softmax_time();
+    else if (OP == 7u) op_finalize();
+    else if (OP == 8u) op_fbank_db();
+    else if (OP == 9u) op_fbank_norm();
+}

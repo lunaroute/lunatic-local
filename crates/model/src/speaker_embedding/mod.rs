@@ -72,8 +72,12 @@
 
 pub mod ecapa;
 pub mod fbank;
+#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+pub mod vk;
 
 pub use ecapa::EcapaTdnn;
+#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+pub use vk::EcapaVk;
 #[doc(hidden)]
 pub use ecapa::write_tiny_ecapa_dir;
 pub use fbank::{FbankConfig, FbankFrontend};

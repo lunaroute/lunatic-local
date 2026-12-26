@@ -138,9 +138,9 @@ COMMANDS:
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
                                   --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
   diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
-  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, CUDA or CPU)
+  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, Vulkan / CUDA / CPU)
   identify-voice <spk_dir> <audio> --candidates <file.json>
-                                  Stateless open-set voiceprint identification (pure CPU)
+                                  Stateless open-set voiceprint identification (Vulkan / CUDA / CPU)
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA & Intel Arc Vulkan / NVIDIA CUDA + CPU oracle)
   quickstart                      Print the general agent guide (probe, info, serve, discovery & proxy YAML)
   proxy <config.yaml>             Serve several configured model IDs at one address (--example-config, --check)
@@ -286,7 +286,7 @@ DESCRIPTION:
   --diarizer <diar_dir> (Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan or NVIDIA CUDA; Cohere or Nemotron ASR) also loads
   Nemotron-3-Diarization: response_format=diarized_json, or verbose_json with diarize=true, labels words
   and turns with speakers.
-  --speaker-model <spk_dir> (needs --diarizer) attaches a pure-CPU `ecapa_tdnn_speaker` checkpoint:
+  --speaker-model <spk_dir> (needs --diarizer) attaches an `ecapa_tdnn_speaker` checkpoint:
   requests with identify_speakers=true + candidates, or return_speaker_embeddings=true, add
   speaker_identities / speaker_embeddings; GET /v1/models reports capabilities.voice_id.
   For an `ecapa_tdnn_speaker` checkpoint directory, serves the standalone Voice ID API instead
@@ -455,7 +455,7 @@ OPTIONS:
   --margin <F>           ambiguity_margin override (with --identify-speakers)
   --min-speech-ms <MS>   min_speech_ms override (with --identify-speakers)
   Speaker embeddings and voiceprints for a `ecapa_tdnn_speaker` directory use `embed-voice`,
-  `identify-voice` or `serve <spk_dir>` (pure CPU, independent of ASR).
+  `identify-voice` or `serve <spk_dir>` (Vulkan/CUDA when available, else CPU, independent of ASR).
 "
         ),
         HelpTopic::Diarize => format!(
@@ -501,12 +501,14 @@ DESCRIPTION:
   Prints the speaker embedding vector of one clip with the SpeechBrain ECAPA-TDNN engine
   (`config.json` `model_type: \"ecapa_tdnn_speaker\"`): the native CUDA engine on an NVIDIA GPU
   when one is available (RTX 3090: ~9 ms per clip, 700x faster than the CPU engine), else the
-  CPU engine. VAD is measurement-only: the embedding is computed from the passed PCM with or
-  without `--vad-model`. Text-only models and non-speaker directories are rejected.
+  native Vulkan engine on Linux (AMD RDNA / Intel Xe), else the CPU engine. VAD is
+  measurement-only: the embedding is computed from the passed PCM with or without
+  `--vad-model`. Text-only models and non-speaker directories are rejected.
 
 OPTIONS:
-  --device <N|cpu|auto> CUDA device ordinal, \"cpu\" for the CPU engine, or \"auto\" (default: CUDA
-                        when available; LUNATIC_CUDA_DEVICE sets the default ordinal)
+  --device <N|cpu|auto> CUDA device ordinal (or 0 for the single Vulkan device), \"cpu\" for the
+                        CPU engine, or \"auto\" (default: CUDA, then Vulkan, when available;
+                        LUNATIC_CUDA_DEVICE sets the default CUDA ordinal)
   --vad-model <path>   Silero VAD model (ggml-silero-v5/v6*.bin or silero-vad*.safetensors) for speech_ms
   --json               Print one JSON object: object, model_key, dimension, embedding, duration_ms, speech_ms
 "
@@ -528,7 +530,7 @@ OPTIONS:
   --threshold <F>            accept_threshold override, in [-1, 1]
   --margin <F>               ambiguity_margin override, in [0, 2]
   --min-speech-ms <MS>       min_speech_ms override
-  --device <N|cpu|auto>      Speaker engine device (CUDA ordinal, \"cpu\" or \"auto\", default auto)
+  --device <N|cpu|auto>      Speaker engine device (CUDA ordinal, Vulkan 0, \"cpu\" or \"auto\", default auto)
   --vad-model <path>         Silero VAD model for speech_ms
   --json                     Print one JSON object: status, voiceprint_id, name, speech_ms
 "

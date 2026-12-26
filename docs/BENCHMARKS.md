@@ -352,7 +352,7 @@ Weights are 189.7 MiB resident on the GPU (207.6 MiB with step scratch), plus 2 
 
 ### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on Apple Silicon CPU
 
-`lunatic-local` Voice ID (`ecapa_tdnn_speaker`) is a pure-CPU engine: 80-bin SpeechBrain fbank + FP32 ECAPA-TDNN + `mean_var_norm_emb`, 192-dimensional unit embeddings, stateless open-set cosine matching. All figures below are **measured** on an Apple M4 (10 cores, 16 GiB unified memory, macOS 26.6.2 `25G83`), `perf_voice_id` from commit `7893c68` (engine unchanged from `a1e41cf`), built `cargo build --release --locked --no-default-features --features cpu`. Checkpoint: `speechbrain/spkrec-ecapa-voxceleb` revision `0f99f2d0ebe89ac095bcc5903c4dd8f72b367286` exported by `tools/voice_id_reference/export_ecapa.py` (`model.safetensors` 83,246,892 bytes, SHA-256 `1e730b868567dc6b6cddb5c842112797ee27cc005d1609f4a6889523b62aa826`, compatibility key `ecapa_tdnn_speaker:v1:192:1e730b868567dc6b`; uncalibrated — no `operating_point`).
+`lunatic-local` Voice ID (`ecapa_tdnn_speaker`) runs 80-bin SpeechBrain fbank + FP32 ECAPA-TDNN + `mean_var_norm_emb` with 192-dimensional unit embeddings and stateless open-set cosine matching; the CPU engine is the portable backend; the GPU engines are NVIDIA CUDA ([x86 CPU and RTX 3090](#voice-id-speechbrain-ecapa-tdnn-speaker-embeddings-on-x86-cpu-and-nvidia-rtx-3090-cuda-sm_86)) and Linux Vulkan ([AMD RDNA 3.5](#voice-id-speechbrain-ecapa-tdnn-speaker-embeddings-on-amd-rdna-35-vulkan-radeon-890m)), both reproducing the CPU embedding to cosine `1.0`. All figures below are **measured** on an Apple M4 (10 cores, 16 GiB unified memory, macOS 26.6.2 `25G83`), `perf_voice_id` from commit `7893c68` (engine unchanged from `a1e41cf`), built `cargo build --release --locked --no-default-features --features cpu`. Checkpoint: `speechbrain/spkrec-ecapa-voxceleb` revision `0f99f2d0ebe89ac095bcc5903c4dd8f72b367286` exported by `tools/voice_id_reference/export_ecapa.py` (`model.safetensors` 83,246,892 bytes, SHA-256 `1e730b868567dc6b6cddb5c842112797ee27cc005d1609f4a6889523b62aa826`, compatibility key `ecapa_tdnn_speaker:v1:192:1e730b868567dc6b`; uncalibrated — no `operating_point`).
 
 **Embedding latency and memory** (`perf_voice_id --model <spk_dir> --wav <wav> --runs 3 --warmup 1`, median of 3 runs after 1 warmup; the 1.5 s fixture row used `--runs 5` on the SpeechBrain golden `audio.wav`; the other clips are generated harmonic/syllable 16 kHz mono WAVs, so this measures engine cost, not dataset accuracy):
 
@@ -407,6 +407,26 @@ The CPU column includes the CPU SpeechBrain fbank (36.7 ms at 5 s, 220 ms at 30 
 cargo build --release --locked --no-default-features --features cuda --bin lunatic-local --bin perf_voice_id
 ./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 3 --warmup 1 [--device cpu]   # backend= line
 ./target/release/lunatic-local embed-voice models/ecapa-tdnn-voxceleb clip16k.wav --device 0 --json
+```
+
+### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on AMD RDNA 3.5 Vulkan (Radeon 890M)
+
+The Linux Vulkan engine (`model::speaker_embedding::EcapaVk`: GPU SpeechBrain fbank + FP32 ECAPA-TDNN in one shader module over a single arena buffer, no tensor cores, no cooperative matrix) reproduces the CPU engine to `cosine 1.00000000` (network max `|diff|` `4.4e-7`, fbank max `|diff|` `5.4e-4`, every intermediate tap within `2.5e-5`) on the model crate's synthetic checkpoint; candidate profiles enrolled on the CPU or CUDA engine carry over unchanged. Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1)** with the default `vulkan` build (`cargo test --release --locked -p model --test voice_id_vk -- --nocapture`), using a **synthetic checkpoint with the real model's shapes** (`channels [1024, 1024, 1024, 1024, 3072]`, `res2net_scale 8`, `attention_channels 128`, `embedding_dim 192`) and random weights — the real `speechbrain/spkrec-ecapa-voxceleb` export was not available on this host, so these are shape-equivalent timings, not real-checkpoint numbers:
+
+| clip | engine time | RT (real time) | notes |
+|---:|---:|---:|---|
+| 1 s | **5.8 ms** | 172x | split-K on the GEMMs (few tiles at this length) |
+| 5 s | **15.3 ms** | 327x | |
+| 15 s | **36 ms** | 417x | |
+| 30 s | **67 ms** | 447x | one pass |
+| 45 s | **108 ms** | 417x | two 15 s windows, averaged and re-normalized |
+
+Arena 269 MiB (weights repacked into 16-wide k blocks at load, fbank tables, scratch and a 32 MiB split-K partials region); cold load ~0.15 s after the Vulkan device exists. The network is GEMM-bound: the FP32 tiled GEMM (`128 x 64` rows x frames per 128-thread workgroup, 16-deep k-step, fused bias / ReLU / folded-BatchNorm / tanh epilogue, activations gathered in the loader) sustains ~2 TFLOPS on this part (`gemm_f32.comp` lands at the same ceiling; a pure-register FMA kernel reaches 9-10 TFLOPS, so the gap is shared-memory operand reads), and the `3072 x 3072` MFA projection alone is ~35% of the FLOPs. Against the CPU engine on the same host the Vulkan engine is ~150-400x faster per clip.
+
+```bash
+cargo test --release --locked -p model --test voice_id_vk -- --nocapture                     # parity on the synthetic tiny checkpoint
+VOICE_ID_DIR=/path/to/ecapa-tdnn-voxceleb cargo test --release --locked -p model --test voice_id_vk -- --ignored --nocapture   # real-checkpoint parity + latency
+./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 3 --warmup 1      # backend=vulkan
 ```
 
 ### Nemotron-3-Diarization (speaker diarisation) on NVIDIA Blackwell CUDA (`sm_120a`)
