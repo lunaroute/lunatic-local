@@ -2023,6 +2023,35 @@ Long-context sweep & mid-context NIAH on the NVFP4 cache (`K = 2` default, greed
   - **Prefill** runs Blackwell `W4A4` `OMMA.16864` (~`180 TFLOPS`), fused bit-exact `d2_relu2_nvfp4_sm120` (>100% DRAM roof via L2), time-tiled `d2_gdp_conv` (`T = 32`, `92.5%` of DRAM roof), 256-thread `d2_gdp_recur_fast`, single-pass register-cached `DORY2_OP_RESID_NORM`, and 2-stage `cp.async.cg` direct-F16 `HMMA.16816` `gl_attn_prefill_tc` (identity gate).
   - See the [Dory 2.0 4B DGX Spark recipe](../recipes/dory2-4b/dory2-4b-dgx-spark.md).
 
+#### NVIDIA GeForce RTX 3090 (`sm_86`, 82 SMs, 24 GiB GDDR6X, `936 GB/s`)
+
+The same `crates/cuda/tests/dory2_real.rs` harness and checkpoints on one RTX 3090 (driver `620.70.10`, CUDA 13.5). Every projection is a canonical `QscLinear` on Ampere (`BF16` HMMA, `NVFP4` W4A8 `IMMA.16832`, `Q8_0`): the Blackwell-only NVFP4 repacking and `W4A4` prefill take no part.
+
+| Weights (VRAM @ 32K) | `K` | Prefill 512 / 4096 (tok/s) | `M = 1` decode full-logits / greedy HTTP (tok/s) | Cold / warm TTFT (ms) |
+|---|---:|---:|---:|---:|
+| BF16 GGUF (`11.6 GiB`) | `1` | `7,053` / **`7,556`** | **`124.8`** / **`127.3`** | `73` / `8` |
+| BF16 GGUF (`11.6 GiB`) | `2` | `4,823` / **`5,109`** | **`88.8`** / **`89.4`** | `106` / `12` |
+| BF16 GGUF (`11.6 GiB`) | `3` | `3,665` / **`3,871`** | **`68.8`** / **`69.2`** | `140` / `16` |
+| BF16 GGUF (`11.6 GiB`) | `4` | `3,023` / **`3,116`** | **`56.1`** / **`56.5`** | `169` / `19` |
+| NVFP4 cache (`6.8 GiB`) | `1` | `6,667` / **`6,973`** | **`209.7`** / **`231.7`** | `77` / `5` |
+| NVFP4 cache (`6.8 GiB`) | `2` | `4,585` / **`4,789`** | **`147.7`** / **`157.9`** | `112` / `8` |
+| NVFP4 cache (`6.8 GiB`) | `3` | `3,494` / **`3,641`** | **`113.7`** / **`119.3`** | `147` / `10` |
+| NVFP4 cache (`6.8 GiB`) | `4` | `2,823` / **`2,937`** | **`92.1`** / **`96.1`** | `181` / `13` |
+
+Greedy HTTP is `serve --ctx 8192`, `temperature: 0`, 256 thinking tokens, two runs per cell (spread under `2%`). NVFP4 decode is `1.7–1.8×` BF16 at every `K`; BF16 prefill is `1.1–1.4×` NVFP4 because Ampere runs NVFP4 through W4A8 `IMMA` (the GB10's `W4A4` path is Blackwell-only, which is why the GB10 prefills NVFP4 faster than the 3090 while decoding `2.3–2.4×` slower).
+
+Long-context sweep & mid-context NIAH on the NVFP4 cache over HTTP (`serve --ctx 131072`, greedy, needle at the middle of the prompt, 8-token answer):
+
+| `--ctx` | Prompt tokens | `K` | Prefill tok/s | TTFT | Decode @ ctx (tok/s) | NIAH |
+|---:|---:|---:|---:|---:|---:|---|
+| `131,072` | `7,291` | `2` | `4,493` | `1.6 s` | `129` | PASS |
+| `131,072` | `15,283` | `2` | `4,462` | `3.4 s` | `129` | PASS |
+| `131,072` | `31,285` | `2` / `4` | `4,092` / `2,521` | `7.6` / `12.4 s` | `124` / `92` | PASS |
+| `131,072` | `63,289` | `2` | `3,526` | `18.0 s` | `93` | PASS |
+| `131,072` | `127,297` | `2` | `2,720` | `46.8 s` | `69` | PASS |
+
+VRAM at `--ctx 131072` with the NVFP4 cache: `12.3 GiB`. The synthetic `crates/cuda/tests/dory2_cuda.rs` (11 tests) and `crates/serve/tests/dory2_cuda_serve.rs` pass unchanged on `sm_86`, and `dory2_cuda_real_greedy_vs_llama_fixture` matches **`288/288`** steps (`0` near ties, worst `|logprob err|` `0.0079`). See the [Dory 2.0 4B RTX 3090 recipe](../recipes/dory2-4b/dory2-4b-rtx3090.md).
+
 ### Dory 2.0 4B (`dory2`) on AMD Radeon 890M (RDNA 3.5 Vulkan)
 
 The GLSL port of the Dory engine kernels (`crates/vk/shaders/dory2.comp`) on a Ryzen AI 9 HX 370 (60 GiB, Vulkan 1.3, `--ctx 4096`), temperature 0, HTTP `/v1/chat/completions`, fresh server per cell. Prefill uses `GL_KHR_cooperative_matrix` 16x16x16 f16 WMMA tiles over `f16vec2` shared memory (`BM=64, BN=128, WG=256` at 4 WGs/CU, zero-transpose `ColumnMajor` WMMA for `ffn_down`, `SINGLE_MAT=1` fast path, packed `f16vec2` unpack and `packHalf2x16` stores); `M = 2..8` (`BurstEdit` verify and short tails) uses a streaming K-major batched GEMV (avoiding 64-row cache-line thrash on quantized `M <= 8` batches); decode uses vectorized `uvec4`/`uvec2` branch-free GEMVs and `HOST_CACHED` `alloc_readback` logits (streaming at 95–97% of the APU's ~83 GB/s DRAM ceiling).

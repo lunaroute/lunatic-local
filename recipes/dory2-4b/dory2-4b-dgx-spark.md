@@ -20,7 +20,7 @@ Dory-2.0-4B  BF16           10.0 GiB  Fits         NVIDIA GGUF as published (8.2
 Dory-2.0-4B  NVFP4 (mixed)   5.8 GiB  Recommended  nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4 HF dir ...
 ```
 
-The engine is listed on `nvidia-dgx-spark` only; other NVIDIA targets (`sm_86`, `sm_120a`, `n1x`) have no catalog row yet.
+The engine is listed on `nvidia-dgx-spark` and `nvidia-ampere` ([RTX 3090 recipe](dory2-4b-rtx3090.md)); the other NVIDIA targets (`sm_120a`, `n1x`) have no catalog row yet.
 
 ## 2. Download
 
@@ -128,7 +128,7 @@ Thinking is on by default; `"enable_thinking": false` or `"reasoning_effort": "n
 
 ## 5. Limits
 
-- NVIDIA DGX Spark `GB10` (`sm_121a`) only; no catalog row for other NVIDIA targets.
+- NVIDIA DGX Spark `GB10` (`sm_121a`) and RTX 3090 (`sm_86`, see the [RTX 3090 recipe](dory2-4b-rtx3090.md)); no catalog row for the other NVIDIA targets. The NVFP4 `W4A4` prefill and NVFP4 repacking described below are `sm_120a`/`sm_121a` only.
 - One slot (`info` refuses `--slots` > 1; `serve` keeps one slot), `TP = 1`, `per_loop` cache mode only (`last_loop` fails at load).
 - Context at most 262,144 tokens (the model's trained length).
 - No `BurstEdit` / prompt-lookup speculation, no drafter.
