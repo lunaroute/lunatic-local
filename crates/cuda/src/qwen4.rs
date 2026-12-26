@@ -6200,6 +6200,7 @@ impl Qwen4Cuda {
                     d_state: ds | fp16_flag,
                     flags: 0,
                     eps,
+                    ..Default::default()
                 };
                 let use_gdn_fast = std::env::var("LUNATIC_GDN_FAST").ok().as_deref() != Some("0");
                 if m == 1 && ds == 128 {
@@ -6435,6 +6436,7 @@ impl Qwen4Cuda {
                     eps,
                     rope_base: self.full_cfg.rope_base,
                     kq_scale: (hd as f32).sqrt().recip(),
+                    ..Default::default()
                 };
                 // Note: `q4_qsa_idx_*` indexes `d_idx_raw` / `d_idx_pool` by global `*qsa_idx`,
                 // whereas `d_kv_cache` vs `d_mtp_kv_cache` uses `kv_layer_idx` (`*qsa_idx` for trunk, `0` for MTP)!
@@ -10335,6 +10337,7 @@ impl Qwen4Cuda {
                     d_state: ds | fp16_flag,
                     flags: 1,
                     eps,
+                    ..Default::default()
                 };
                 unsafe {
                     self.kernels.launch("q4_gdn_prep_m4", &LaunchConfig::new([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut ga)?;

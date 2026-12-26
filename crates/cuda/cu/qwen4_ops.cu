@@ -80,6 +80,9 @@ struct Q4GdnArgs {
     int32_t d_state;
     int32_t flags;
     float eps;
+    const int32_t* row_slot;
+    const int32_t* row_pos;
+    int64_t kv_slot_stride;
 };
 
 struct Q4QsaArgs {
@@ -117,6 +120,9 @@ struct Q4QsaArgs {
     float eps;
     float rope_base;
     float kq_scale;
+    const int32_t* row_slot;
+    const int32_t* row_pos;
+    int64_t kv_slot_stride;
 };
 
 struct Q4MoeArgs {
@@ -159,8 +165,8 @@ struct Q4ArgmaxArgs {
 
 static_assert(sizeof(Q4HcArgs) == 112, "Q4HcArgs ABI mismatch");
 static_assert(sizeof(Q4QscPleArgs) == 160, "Q4QscPleArgs ABI mismatch");
-static_assert(sizeof(Q4GdnArgs) == 152, "Q4GdnArgs ABI mismatch");
-static_assert(sizeof(Q4QsaArgs) == 216, "Q4QsaArgs ABI mismatch");
+static_assert(sizeof(Q4GdnArgs) == 176, "Q4GdnArgs ABI mismatch");
+static_assert(sizeof(Q4QsaArgs) == 240, "Q4QsaArgs ABI mismatch");
 static_assert(sizeof(Q4MoeArgs) == 160, "Q4MoeArgs ABI mismatch");
 static_assert(sizeof(Q4ArgmaxArgs) == 48, "Q4ArgmaxArgs ABI mismatch");
 
@@ -3516,7 +3522,8 @@ LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
-    uint32_t pos = a.frame[0] + (uint32_t)m;
+    uint32_t sl = a.row_slot ? (uint32_t)__ldg(a.row_slot + m) : a.frame[1];
+    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : a.frame[0] + (uint32_t)m;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
     bool kv_only = (a.split_k_and_flags & 0x20000) != 0;
 
@@ -3559,13 +3566,13 @@ LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
             float vv_hi = __shfl_xor_sync(0xffffffffu, vv, 1);
             if ((tid & 1) == 0) {
                 int64_t slot_stride = 2LL * a.n_kv * 128;
-                int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride;
+                int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride + (int64_t)sl * a.kv_slot_stride;
                 a.kv_cache[base + (int64_t)h * 128 + (tid >> 1)] = q4_pack_half2(kv, kv_hi);
                 a.kv_cache[base + (int64_t)(a.n_kv + h) * 128 + (tid >> 1)] = q4_pack_half2(vv, vv_hi);
             }
         } else {
             int64_t slot_stride = 2LL * a.n_kv * 68;
-            int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride;
+            int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride + (int64_t)sl * a.kv_slot_stride;
             q4_store_kv_q8(a.kv_cache + base + (int64_t)h * 68, kv, tid, wid, lane, sm_kv);
             q4_store_kv_q8(a.kv_cache + base + (int64_t)(a.n_kv + h) * 68, vv, tid, wid, lane, sm_kv);
         }
@@ -4139,15 +4146,17 @@ LF_KERNEL(q4_qsa_attn_splitk_part, Q4QsaArgs) {
     int wid = tid >> 5;
     int lane = tid & 31;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
-    uint32_t pos = a.frame[0] + (uint32_t)m;
+    uint32_t sl = a.row_slot ? (uint32_t)__ldg(a.row_slot + m) : a.frame[1];
+    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : a.frame[0] + (uint32_t)m;
     int gqa_rep = a.n_head / a.n_kv;
     int kvh = h / gqa_rep;
     float qv = a.q_out[((int64_t)m * a.n_head + h) * 256 + tid] * a.kq_scale;
 
     int head_u32 = kv_q8 ? 68 : 128;
     int64_t slot_stride = 2LL * a.n_kv * head_u32;
-    const uint32_t* k_base = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
-    const uint32_t* v_base = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
+    const uint32_t* kv_slot = a.kv_cache + (int64_t)sl * a.kv_slot_stride;
+    const uint32_t* k_base = kv_slot + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
+    const uint32_t* v_base = kv_slot + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
 
     float m_max = -INFINITY;
     float l_sum = 0.f;
@@ -5434,7 +5443,8 @@ LF_DEV void q4_qsa_decode_gqa_part_v3_impl(const Q4QsaArgs& a) {
     int gqa_rep = a.n_head / a.n_kv;
     int h = kvh * gqa_rep + wid;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
-    uint32_t pos = a.frame[0] + (uint32_t)m;
+    uint32_t sl = a.row_slot ? (uint32_t)__ldg(a.row_slot + m) : a.frame[1];
+    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : a.frame[0] + (uint32_t)m;
 
     float q[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     if (wid < gqa_rep) {
@@ -5447,8 +5457,9 @@ LF_DEV void q4_qsa_decode_gqa_part_v3_impl(const Q4QsaArgs& a) {
 
     int head_u32 = kv_q8 ? 68 : 128;
     int64_t slot_stride = 2LL * a.n_kv * head_u32;
-    const uint32_t* k_base = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
-    const uint32_t* v_base = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
+    const uint32_t* kv_slot = a.kv_cache + (int64_t)sl * a.kv_slot_stride;
+    const uint32_t* k_base = kv_slot + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
+    const uint32_t* v_base = kv_slot + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
 
     float m_max = -INFINITY;
     float l_sum = 0.f;
@@ -5649,8 +5660,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void q4_qsa_prefill_tc(const __g
     int kvh = h / gqa_rep;
     int head_u32 = kv_q8 ? 68 : 128;
     int64_t slot_stride = 2LL * a.n_kv * head_u32;
-    const uint32_t* k_layer = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
-    const uint32_t* v_layer = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
+    const uint32_t* prefill_kv = a.kv_cache + (int64_t)a.frame[1] * a.kv_slot_stride;
+    const uint32_t* k_layer = prefill_kv + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
+    const uint32_t* v_layer = prefill_kv + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
 
     int k_hi = base_pos + n_toks - 1;
     float M[2] = {-FLT_MAX, -FLT_MAX};

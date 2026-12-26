@@ -2161,6 +2161,7 @@ impl Qwen35Cuda {
                         d_state: 128 | if split_qkvz { 0x10000 } else { 0 },
                         eps,
                         flags: 0,
+                        ..Default::default()
                     };
                     if m == 1 {
                         unsafe {
@@ -3673,6 +3674,7 @@ impl Qwen35Cuda {
                     d_state: 128 | if split_qkvz { 0x10000 } else { 0 },
                     eps,
                     flags: 0,
+                    ..Default::default()
                 };
                 unsafe {
                     self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
