@@ -49,11 +49,17 @@ struct Layer {
     q: Pipe,
     k: Pipe,
     v: Pipe,
+    qkv_f16: Pipe,
     o: Pipe,
+    o_f16: Pipe,
+    o_f16_bm: u32,
     ln2: Pipe,
     gate: Pipe,
     up: Pipe,
+    gate_up_f16: Pipe,
     down: Pipe,
+    down_f16: Pipe,
+    down_f16_bm: u32,
 }
 
 /// Arena layout (float offsets).
@@ -332,6 +338,8 @@ impl CaramelGpu {
         };
         let wb = |_i: usize| -> std::cell::Ref<'_, Vec<Buf>> { bufs.borrow() };
         let linear_defs = if disable_mpp { "#define DISABLE_CARAMEL_MPP 1\n" } else { "" };
+        let f16_bm64_defs = format!("{linear_defs}#define LINEAR_F16_ONLY 1\n#define LINEAR_BM 64u\n");
+        let f16_bm32_defs = format!("{linear_defs}#define LINEAR_F16_ONLY 1\n#define LINEAR_BM 32u\n");
         let linear = |name: &str| -> Result<Pipe> {
             let i = w(name)?;
             let b = wb(i);
@@ -342,20 +350,39 @@ impl CaramelGpu {
             let b = wb(i);
             compile_op(&gpu, COps::Rmsnorm, &[&act, &b[i]], "")
         };
-        let layer = |prefix: &str| -> Result<Layer> {
+        let layer = |prefix: &str, small_hidden: bool| -> Result<Layer> {
+            let ln1 = normp(&format!("{prefix}.input_layernorm.weight"))?;
+            let ln2 = normp(&format!("{prefix}.post_attention_layernorm.weight"))?;
+            let iq = w(&format!("{prefix}.self_attn.q_proj.weight"))?;
+            let ik = w(&format!("{prefix}.self_attn.k_proj.weight"))?;
+            let iv = w(&format!("{prefix}.self_attn.v_proj.weight"))?;
+            let io = w(&format!("{prefix}.self_attn.o_proj.weight"))?;
+            let ig = w(&format!("{prefix}.mlp.gate_proj.weight"))?;
+            let iu = w(&format!("{prefix}.mlp.up_proj.weight"))?;
+            let id = w(&format!("{prefix}.mlp.down_proj.weight"))?;
+            let b = wb(iq);
+            let (out_defs, out_bm) = if small_hidden { (f16_bm32_defs.as_str(), 32u32) } else { (f16_bm64_defs.as_str(), 64u32) };
             Ok(Layer {
-                ln1: normp(&format!("{prefix}.input_layernorm.weight"))?,
-                q: linear(&format!("{prefix}.self_attn.q_proj.weight"))?,
-                k: linear(&format!("{prefix}.self_attn.k_proj.weight"))?,
-                v: linear(&format!("{prefix}.self_attn.v_proj.weight"))?,
-                o: linear(&format!("{prefix}.self_attn.o_proj.weight"))?,
-                ln2: normp(&format!("{prefix}.post_attention_layernorm.weight"))?,
-                gate: linear(&format!("{prefix}.mlp.gate_proj.weight"))?,
-                up: linear(&format!("{prefix}.mlp.up_proj.weight"))?,
-                down: linear(&format!("{prefix}.mlp.down_proj.weight"))?,
+                ln1,
+                q: compile_op(&gpu, COps::Linear, &[&act, &b[iq], &act], linear_defs)?,
+                k: compile_op(&gpu, COps::Linear, &[&act, &b[ik], &act], linear_defs)?,
+                v: compile_op(&gpu, COps::Linear, &[&act, &b[iv], &act], linear_defs)?,
+                qkv_f16: compile_op(&gpu, COps::QkvProj, &[&act, &b[iq], &b[ik], &b[iv]], linear_defs)?,
+                o: compile_op(&gpu, COps::Linear, &[&act, &b[io], &act], linear_defs)?,
+                o_f16: compile_op(&gpu, COps::Linear, &[&act, &b[io], &act], out_defs)?,
+                o_f16_bm: out_bm,
+                ln2,
+                gate: compile_op(&gpu, COps::Linear, &[&act, &b[ig], &act], linear_defs)?,
+                up: compile_op(&gpu, COps::Linear, &[&act, &b[iu], &act], linear_defs)?,
+                gate_up_f16: compile_op(&gpu, COps::GateUpSwiglu, &[&act, &b[ig], &b[iu]], linear_defs)?,
+                down: compile_op(&gpu, COps::Linear, &[&act, &b[id], &act], linear_defs)?,
+                down_f16: compile_op(&gpu, COps::Linear, &[&act, &b[id], &act], out_defs)?,
+                down_f16_bm: out_bm,
             })
         };
-        let stack = |prefix: &str, n: usize| -> Result<Vec<Layer>> { (0..n).map(|l| layer(&format!("{prefix}.layers.{l}"))).collect() };
+        let stack = |prefix: &str, n: usize, small_hidden: bool| -> Result<Vec<Layer>> {
+            (0..n).map(|l| layer(&format!("{prefix}.layers.{l}"), small_hidden)).collect()
+        };
         // Bias vectors and the encoder's special token into the arena; zero the fusion padding.
         let mut all = vec![0.0f32; 16384];
         for i in 0..BIAS_NAMES.len() {
@@ -377,10 +404,10 @@ impl CaramelGpu {
             ref_vecs.push(crate::caramel::score::reference_vector(&weights.voice_tensor(v, "vec")?.as_f32()?));
         }
         Ok(Self {
-            base: stack("base_lm", cfg.backbone.num_layers)?,
-            res: stack("residual_lm", cfg.backbone.residual_layers)?,
-            enc: stack("feat_encoder.encoder", cfg.encoder.num_layers)?,
-            flow: stack("estimator.decoder", cfg.flow.num_layers)?,
+            base: stack("base_lm", cfg.backbone.num_layers, false)?,
+            res: stack("residual_lm", cfg.backbone.residual_layers, false)?,
+            enc: stack("feat_encoder.encoder", cfg.encoder.num_layers, true)?,
+            flow: stack("estimator.decoder", cfg.flow.num_layers, true)?,
             norm_base: normp("base_lm.norm.weight")?,
             norm_res: normp("residual_lm.norm.weight")?,
             norm_enc: normp("feat_encoder.encoder.norm.weight")?,
@@ -456,13 +483,18 @@ fn block<'a>(
     let _ = copy_pipe;
     let (p, g) = norm_out(hidden, m, eps, x, h, f16_act);
     cmd(items, &t.ln1, p, g);
-    // q, k, v read `h` independently -> barrier only before q, overlap k and v.
-    let (p, g) = lin_ex(hidden, Q_DIM, m, h, hidden, q_off, Q_DIM, None, false, f16_act);
-    cmd2(items, &t.q, p, g, true);
-    let (p, g) = lin_ex(hidden, 256, m, h, hidden, k_off, 256, None, false, f16_act);
-    cmd2(items, &t.k, p, g, false);
-    let (p, g) = lin_ex(hidden, 256, m, h, hidden, v_off, 256, None, false, f16_act);
-    cmd2(items, &t.v, p, g, false);
+    if f16_act {
+        // Single fused Q+K+V dispatch (40 BM=64 threadgroups sharing `h` in L2).
+        let p = CaramelParams::new(hidden, 0, m, 0).offsets(h, q_off, k_off, v_off, 0);
+        cmd2(items, &t.qkv_f16, p, (40, (m as u32).div_ceil(32)), true);
+    } else {
+        let (p, g) = lin_ex(hidden, Q_DIM, m, h, hidden, q_off, Q_DIM, None, false, false);
+        cmd2(items, &t.q, p, g, true);
+        let (p, g) = lin_ex(hidden, 256, m, h, hidden, k_off, 256, None, false, false);
+        cmd2(items, &t.k, p, g, false);
+        let (p, g) = lin_ex(hidden, 256, m, h, hidden, v_off, 256, None, false, false);
+        cmd2(items, &t.v, p, g, false);
+    }
     if let Some((pipe, pos_aux)) = rope {
         let p = CaramelParams::new(m, 0, 0, 0).offsets(q_off, k_off, pos_aux, 0, 0);
         cmd(items, pipe, p, (m * 18) as u32);
@@ -475,20 +507,31 @@ fn block<'a>(
     let (pipe, cache_off, v_cache_off, stride, rows_per_seq, max_aux) = attn;
     let p = CaramelParams::new(m, stride, rows_per_seq, f16_act as usize).offsets(q_off, cache_off, attn_out, v_cache_off, max_aux);
     cmd(items, pipe, p, (m * 16) as u32);
-    let (p, g) = lin_ex(Q_DIM, hidden, m, attn_out, Q_DIM, x, hidden, None, true, f16_act);
-    cmd2(items, &t.o, p, g, true);
+    if f16_act {
+        let (p, _) = lin_ex(Q_DIM, hidden, m, attn_out, Q_DIM, x, hidden, None, true, true);
+        cmd2(items, &t.o_f16, p, linear_grid_bm(m, hidden, t.o_f16_bm), true);
+    } else {
+        let (p, g) = lin_ex(Q_DIM, hidden, m, attn_out, Q_DIM, x, hidden, None, true, false);
+        cmd2(items, &t.o, p, g, true);
+    }
     let (p, g) = norm_out(hidden, m, eps, x, h, f16_act);
     cmd(items, &t.ln2, p, g);
-    // gate and up read `h` independently -> overlap up with gate.
-    let (p, g) = lin_ex(hidden, inter, m, h, hidden, gate_up, inter, None, false, f16_act);
-    cmd2(items, &t.gate, p, g, true);
-    let (p, g) = lin_ex(hidden, inter, m, h, hidden, gate_up + m * inter, inter, None, false, f16_act);
-    cmd2(items, &t.up, p, g, false);
-    let swiglu_dst = if f16_act { gate_up + 2 * m * inter } else { gate_up };
-    let (p, g) = swiglu_ex(m, inter, gate_up, swiglu_dst, f16_act);
-    cmd(items, swiglu, p, g);
-    let (p, g) = lin_ex(inter, hidden, m, swiglu_dst, inter, x, hidden, None, true, f16_act);
-    cmd2(items, &t.down, p, g, true);
+    if f16_act {
+        // Single fused Gate + Up + SwiGLU -> packed half directly (zero float gate/up traffic!).
+        let p = CaramelParams::new(hidden, inter, m, 0).offsets(h, gate_up, 0, 0, 0);
+        cmd2(items, &t.gate_up_f16, p, ((inter as u32).div_ceil(32), (m as u32).div_ceil(32)), true);
+        let (p, _) = lin_ex(inter, hidden, m, gate_up, inter, x, hidden, None, true, true);
+        cmd2(items, &t.down_f16, p, linear_grid_bm(m, hidden, t.down_f16_bm), true);
+    } else {
+        let (p, g) = lin_ex(hidden, inter, m, h, hidden, gate_up, inter, None, false, false);
+        cmd2(items, &t.gate, p, g, true);
+        let (p, g) = lin_ex(hidden, inter, m, h, hidden, gate_up + m * inter, inter, None, false, false);
+        cmd2(items, &t.up, p, g, false);
+        let (p, g) = swiglu_ex(m, inter, gate_up, gate_up, false);
+        cmd(items, swiglu, p, g);
+        let (p, g) = lin_ex(inter, hidden, m, gate_up, inter, x, hidden, None, true, false);
+        cmd2(items, &t.down, p, g, true);
+    }
 }
 
 impl CaramelGpu {

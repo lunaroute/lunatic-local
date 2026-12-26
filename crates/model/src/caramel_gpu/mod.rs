@@ -73,13 +73,15 @@ pub enum COps {
     VocPwConv = 18,
     VocConvT = 19,
     VocOutConv = 20,
+    GateUpSwiglu = 21,
+    QkvProj = 22,
 }
 
 impl COps {
     /// Threadgroup size each op is compiled and dispatched with.
     pub fn local(self) -> u32 {
         match self {
-            COps::Linear | COps::Rope => 128,
+            COps::Linear | COps::GateUpSwiglu | COps::QkvProj | COps::Rope => 128,
             COps::Attn => 32,
             _ => 256,
         }
@@ -149,17 +151,18 @@ pub fn upload_rope(gpu: &Gpu, cache_len: usize, cfg: &CaramelConfig) -> Result<(
     Ok((upload_f32(gpu, &cos)?, upload_f32(gpu, &sin)?))
 }
 
-/// 2D grid `(gx, gy)` for a `Linear` dispatch:
-/// `m == 1`:                    `(ceil(n/8), 1)` (2 output rows per simdgroup, 8 rows per 128-thread tg);
-/// `m > 1 && n <= 1024 && k >= 2048`: `(ceil(n/32), ceil(m/32))` (BM=32 doubles occupancy on o_proj/down_proj);
-/// otherwise `m > 1`:           `(ceil(n/64), ceil(m/32))` (BM=64, BN=32).
-pub fn linear_grid(m: usize, k: usize, n: usize) -> (u32, u32) {
+/// 2D grid `(gx, gy)` for a `Linear` dispatch (default `BM = 64`):
+/// `m == 1`: `(ceil(n/8), 1)` (2 output rows per simdgroup, 8 rows per 128-thread tg);
+/// `m > 1`:  `(ceil(n/64), ceil(m/32))`.
+pub fn linear_grid(m: usize, _k: usize, n: usize) -> (u32, u32) {
+    linear_grid_bm(m, n, 64)
+}
+
+pub fn linear_grid_bm(m: usize, n: usize, bm: u32) -> (u32, u32) {
     if m == 1 {
         ((n as u32).div_ceil(8), 1)
-    } else if n <= 1024 && k >= 2048 {
-        ((n as u32).div_ceil(32), (m as u32).div_ceil(32))
     } else {
-        ((n as u32).div_ceil(64), (m as u32).div_ceil(32))
+        ((n as u32).div_ceil(bm), (m as u32).div_ceil(32))
     }
 }
 
