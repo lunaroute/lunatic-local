@@ -254,13 +254,13 @@ def main() -> int:
 
     # 6. Streaming vocoder path over take 0: two chunks (2 patches, then the rest).
     arr = mx.array(takes[0][0])[None]
-    split = min(2, takes[0][0].shape[0])
+    split_frames = min(2, takes[0][0].shape[0] // engine.patch_size) * engine.patch_size
     state = {}
-    c1 = engine.vocoder.decode(arr[:, :split], state)
-    c2 = engine.vocoder.decode(arr[:, split:], state) if split < takes[0][0].shape[0] else np.zeros(0, np.float32)
+    c1 = engine.vocoder.decode(arr[:, :split_frames], state)
+    c2 = engine.vocoder.decode(arr[:, split_frames:], state) if split_frames < takes[0][0].shape[0] else np.zeros(0, np.float32)
     save("voc_stream1", c1)
     save("voc_stream2", c2)
-    save_json("vocoder", {"split_patches": int(split), "total_patches": int(takes[0][0].shape[0] // engine.patch_size),
+    save_json("vocoder", {"split_patches": int(split_frames // engine.patch_size), "total_patches": int(takes[0][0].shape[0] // engine.patch_size),
                           "rate": caramel.SAMPLE_RATE})
 
     # 7. Reference scorer components on the two takes.

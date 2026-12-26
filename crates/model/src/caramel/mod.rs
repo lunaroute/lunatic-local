@@ -7,6 +7,7 @@ pub mod cpu;
 pub mod fixtures;
 pub mod model;
 pub mod tables;
+pub mod vocoder;
 pub mod tokenize;
 pub mod weights;
 

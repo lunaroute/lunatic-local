@@ -1234,13 +1234,13 @@
   },
   "voc_stream1.npy": {
    "shape": [
-    3840
+    15360
    ],
    "dtype": "float32"
   },
   "voc_stream2.npy": {
    "shape": [
-    126720
+    115200
    ],
    "dtype": "float32"
   },
