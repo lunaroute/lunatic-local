@@ -5966,15 +5966,7 @@ impl GlimmerCuda {
             .filter(|&w| (2..=16).contains(&w));
         let default_w = if self.kernels.sm == Sm::Sm121a {
             let avg_x10 = self.mslot.as_ref().map_or(40, |ms| ms.last_avg_emit_x10);
-            // Keep `B * W` near GB10's 48-SM Tensor-Core arithmetic ridge (`M = 32..256`),
-            // expanding `17 <= B <= 32` to `W = 8` (`M <= 256`) on high-acceptance code waves.
-            if b <= 2 {
-                16
-            } else if b <= 16 || (b <= 32 && avg_x10 >= 26) {
-                8
-            } else {
-                4
-            }
+            sm121a_batch_draft_w(b, avg_x10)
         } else if b <= 16 {
             16
         } else {
@@ -6327,9 +6319,38 @@ impl GlimmerCuda {
     }
 }
 
+/// GB10 (`Sm121a`) batched DFlash-2 draft width for `b` live slots. Keeps `B * W` on the
+/// 48-SM Tensor-Core arithmetic ridge (`M = 32..256`): `B <= 16` drafts `W = 16` (`M <= 256`,
+/// the top of the ridge, twice the tokens per verify); `17 <= B <= 32` drops to `W = 8` while
+/// per-slot emission stays high (`avg_x10 >= 26`); wider batches and low acceptance use `W = 4`.
+fn sm121a_batch_draft_w(b: usize, avg_x10: u32) -> usize {
+    if b <= 16 {
+        16
+    } else if b <= 32 && avg_x10 >= 26 {
+        8
+    } else {
+        4
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sm121a_draft_width_rides_the_tensor_core_ridge() {
+        // Every `B <= 16` keeps `[B * W]` in `16..=256`: one `M = 256` verify at `B = 16` instead
+        // of two `M = 128` rounds.
+        for b in [1usize, 2, 8, 16] {
+            assert_eq!(sm121a_batch_draft_w(b, 40), 16);
+            assert_eq!(sm121a_batch_draft_w(b, 0), 16, "cold start must not shrink W");
+        }
+        assert_eq!(sm121a_batch_draft_w(17, 26), 8);
+        assert_eq!(sm121a_batch_draft_w(32, 40), 8);
+        assert_eq!(sm121a_batch_draft_w(17, 25), 4, "low acceptance narrows the draft");
+        assert_eq!(sm121a_batch_draft_w(64, 40), 4, "B > 32 never widens past W = 4");
+        assert_eq!(sm121a_batch_draft_w(64, 0), 4);
+    }
 
     #[test]
     fn glimmer_tp2_local_dims_partition_nvfp4() {
