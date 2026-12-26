@@ -2036,6 +2036,18 @@ cargo build --release --bin perf_inkling
 ./target/release/perf_inkling --ppl README.md --draft models/dspark-Inkling-2-Mini-Q8_0.gguf
 ```
 
+### Fermion Research Neutrino-2 (`neutrino2`, Looped 128-Expert MoE on Apple Silicon Metal)
+
+Native Rust/Metal reader for the `FV51MAC1` checkpoint (`FermionResearch/Neutrino-2`, `neutrino-2-mac.weights`, 24 physical layers visited 48 times, 128 routed experts with cyclic 4–8 bit payloads) plus optional v4 EAGLE3 greedy speculative decoding (`FermionResearch/Neutrino-2-Draft`).
+
+| Machine | Mode | Context | Metal buffers | Cold prefill | Decode (plain / EAGLE3) |
+|---|---|---:|---:|---:|---:|
+| Apple M4 Max (40-core, 128 GB, macOS 27.2) | Expanded (`LUNATIC_ICB=1`) | 32K | 14,466 MiB | **790.0 tok/s** (LongBench pooled, 47.3K tok) | **159.3** HumanEval / **121.7** GSM8K (EAGLE3) |
+| Apple M4 (10-core, 16 GB, macOS 26.6) | Auto-fused (`LUNATIC_NEUTRINO_FUSED=1`) | 8K / 32K | 5,642 / 5,936 MiB (6,410 @ 32K) | **176–209 tok/s** (460–3.3K prompt; 7.4K–42K warm) | **26.2–28.1** plain / **28.3** prose · **44.7** Python code (EAGLE3) |
+
+- **Fused 16 GB path (`crates/model/src/neutrino/fv51.metal`):** Automatically selected when the expanded 16-bit LUT estimate exceeds Metal's recommended working set (`LUNATIC_NEUTRINO_FUSED=0|1` overrides). Uses 192-thread (6 SIMD groups × 16-symbol block) coalesced `uint2`/`uint4` shift-register decoding with inline LUT `fma` accumulation (`fused_block_apply` for `M=1` and EAGLE3 `small_routes`, `fused_half_block` for prefill `ExpertTile::unpack`), cutting the 96 `Expert` dispatches from 47.8 ms to **16.8 ms** on M4.
+- **M5+ (`Apple10+`) NAX:** `OP_Expert` and `OP_Projection` dispatch Metal 4 `mpp::tensor_ops::matmul2d` on `Apple9` and `Apple10+ && LUNATIC_HAS_NAX` (restricting tiles to `{8, 16, 32}`, honoring `LUNATIC_ENABLE_NAX=0`, with automatic `simdgroup_float8x8` fallback). See [`recipes/neutrino-2/README.md`](../recipes/neutrino-2/README.md).
+
 ### Upstream `llama.cpp` baseline
 
 `llama.cpp/` is kept as an unmodified upstream checkout solely for benchmarking and parity
