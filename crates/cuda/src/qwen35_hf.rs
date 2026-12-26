@@ -457,7 +457,7 @@ pub fn estimate_hf_budget(
     let n_state_slots = if has_mtp || tp_size <= 1 { 5usize } else { 1 };
     let conv_per = n_gdn * cfg.conv_dim() * (cfg.conv_kernel - 1) * 4;
     let gdn_per = n_gdn * cfg.n_head_v * cfg.d_state * cfg.d_state * 4;
-    let state_bytes = (n_state_slots * (conv_per + gdn_per)) as u64;
+    let state_bytes = (slots * (conv_per + gdn_per)) as u64;
     let prefix_slots = if n_state_slots >= 5 { 4usize } else { 1 };
     let fixed_bytes =
         (64u64 << 20) + (prefix_slots * (conv_per + gdn_per)) as u64 + (ctx * cfg.hidden * 2 * 8) as u64;

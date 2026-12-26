@@ -109,6 +109,13 @@ mod dory2_quant_tests {
     }
 }
 
+/// Whether a sampled request may enter the CUDA multi-slot batcher when a draft head is loaded.
+/// Batched waves never use the draft, so only an engine whose batched arena exists
+/// (`Qwen35Tp1` with `LUNATIC_SLOTS >= 2`) can serve sampled rows beside a draft.
+pub fn cuda_sampled_needs_batch(has_draft: bool, batched_sampling_with_draft: bool) -> bool {
+    !has_draft || batched_sampling_with_draft
+}
+
 #[cfg(feature = "cuda")]
 pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
@@ -163,6 +170,12 @@ impl CudaGraph {
             Self::NemotronH { runner, use_spec } => runner.has_mtp && *use_spec,
             Self::NemotronDecision(_) => false,
             Self::Hunyuan(_) | Self::Dory2(_) => false,
+        }
+    }
+    pub fn batched_sampling_with_draft(&self) -> bool {
+        match self {
+            Self::Engine(r) => r.batched_sampling_with_draft(),
+            _ => false,
         }
     }
     pub fn kv_fp8(&self) -> bool {
@@ -3009,6 +3022,18 @@ impl Engine {
         }
     }
 
+    /// Sampled rows may be batched beside a loaded draft only when the CUDA batched arena exists.
+    pub fn batched_sampling_with_draft(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { .. } => false,
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { graph: r, .. } => r.batched_sampling_with_draft(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
     pub fn kv_fp8(&self) -> bool {
         match &self.backend {
             #[cfg(feature = "vulkan")]
@@ -5324,7 +5349,7 @@ pub fn drain_generation_queue(
                 {
                     matches!(&eng.backend, Backend::Cuda { .. })
                         && max_slots > 1
-                        && !eng.has_draft()
+                        && cuda_sampled_needs_batch(eng.has_draft(), eng.batched_sampling_with_draft())
                         && q.front().is_some_and(|r| {
                             r.sample.is_some() && eng.reusable_prefix_len(&r.ids) == 0
                         })

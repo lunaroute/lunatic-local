@@ -1085,8 +1085,12 @@ impl Qwen35Scratch {
         local_cfg: &Qwen35CudaConfig,
         max_rows: usize,
         local_vocab: usize,
+        batch_rows: usize,
     ) -> Result<Self> {
         let alloc = |bytes: usize| DeviceBuffer::alloc(ctx, align256(bytes.max(16)));
+        // `batch_rows` (`MAX_BATCH_ROWS` with a batched arena, else the c=1 `M <= 4` verify path) sizes
+        // the head/sample buffers; c=1 DFlash verification still samples up to 16 rows.
+        let sample_rows = batch_rows.max(16);
         let e = full_cfg.n_embd as usize;
         let nh = local_cfg.head_count as usize;
         let nkv = local_cfg.head_count_kv as usize;
@@ -1136,19 +1140,19 @@ impl Qwen35Scratch {
             d_ffn_bf16: alloc(max_rows * lff * 2)?,
             d_ffn_q8: alloc(max_rows * lff)?,
             d_ffn_ds: alloc(max_rows * (lff / 16).max(1) * 8)?,
-            // `MAX_BATCH_ROWS` rows: batched decode waves run up to 64 independent rows through the head,
-            // screened argmax (chunked in 16-row screen chunks) and `ink2_sample_rows_f32`.
-            d_logits: alloc(MAX_BATCH_ROWS * local_vocab * 4)?,
-            d_am_vals: alloc(MAX_BATCH_ROWS * 64 * 4)?,
-            d_am_idxs: alloc(MAX_BATCH_ROWS * 64 * 4)?,
-            d_argmax: alloc(MAX_BATCH_ROWS * 4)?,
+            // `batch_rows` rows: batched decode waves run up to `MAX_BATCH_ROWS` independent rows through
+            // the head, screened argmax (chunked in 16-row screen chunks) and `ink2_sample_rows_f32`.
+            d_logits: alloc(batch_rows * local_vocab * 4)?,
+            d_am_vals: alloc(batch_rows * 64 * 4)?,
+            d_am_idxs: alloc(batch_rows * 64 * 4)?,
+            d_argmax: alloc(batch_rows * 4)?,
             d_q6kp_xabs: alloc(16 * (e / 16).max(1) * 4)?,
             d_q6kp_meta: alloc(16 * 32)?,
-            d_row_sample_temps: alloc(MAX_BATCH_ROWS * 16)?,
-            d_row_sample_seeds: alloc(MAX_BATCH_ROWS * 8)?,
-            d_row_sample_out: alloc(MAX_BATCH_ROWS * 4)?,
-            d_row_slot: alloc(MAX_BATCH_ROWS * 4)?,
-            d_row_pos: alloc(MAX_BATCH_ROWS * 4)?,
+            d_row_sample_temps: alloc(sample_rows * 16)?,
+            d_row_sample_seeds: alloc(sample_rows * 8)?,
+            d_row_sample_out: alloc(sample_rows * 4)?,
+            d_row_slot: alloc(batch_rows * 4)?,
+            d_row_pos: alloc(batch_rows * 4)?,
             d_mtp_tok: alloc(16)?,
             d_mtp_frame: alloc(16)?,
             // Batched MTP KV priming (`prime_mtp_kv_batch`) runs the whole `nextn` block over a prefill chunk,
@@ -1279,6 +1283,17 @@ fn parse_batch_slots(tp: bool, raw: Option<&str>) -> usize {
         Some(v) if v >= 2 => v.min(MAX_BATCH_ROWS),
         _ => 0,
     }
+}
+
+/// Load-time fit check for the multi-slot batched arena: its KV, conv and GDN state (`need`) must leave
+/// `2 GiB` of headroom for the c=1 arena's remaining allocations, prefix anchors and scratch, so an
+/// oversized `LUNATIC_SLOTS` fails here with both numbers instead of a mid-allocation OOM.
+fn ensure_batch_fits(n_batch_slots: usize, ctx_aligned: usize, need: usize, avail: usize) -> Result<()> {
+    ensure!(
+        avail > need + 2 * (1usize << 30),
+        "LUNATIC_SLOTS={n_batch_slots} at ctx {ctx_aligned} needs {need} B of batched KV/state, only {avail} B free"
+    );
+    Ok(())
 }
 
 fn q35_effective_free(ctx: &Context, sm: Sm, dev: Device) -> usize {
@@ -1547,6 +1562,9 @@ impl Qwen35Cuda {
 
         // Multi-slot batched arena: its own KV, conv and GDN state, sized `n_batch_slots` slots.
         let (d_conv_batch, d_gdn_batch, d_kv_batch, kv_slot_stride_batch) = if n_batch_slots > 0 {
+            let need = n_batch_slots * (kv_bytes + conv_slot_bytes + gdn_slot_bytes);
+            let avail = q35_effective_free(&ctx, sm, dev);
+            ensure_batch_fits(n_batch_slots, ctx_aligned, need, avail)?;
             let conv = DeviceBuffer::alloc(&ctx, conv_slot_bytes * n_batch_slots)
                 .with_context(|| format!("multi-slot arena conv state {n_batch_slots} x {conv_slot_bytes} B"))?;
             let gdn = DeviceBuffer::alloc(&ctx, gdn_slot_bytes * n_batch_slots)
@@ -1610,7 +1628,15 @@ impl Qwen35Cuda {
             });
         }
 
-        let scratch = Qwen35Scratch::allocate(&ctx, &full_cfg, &local_cfg, eff_chunk, weights.local_vocab)?;
+        let batch_rows = if n_batch_slots > 0 { MAX_BATCH_ROWS } else { 4 };
+        let scratch = Qwen35Scratch::allocate(
+            &ctx,
+            &full_cfg,
+            &local_cfg,
+            eff_chunk,
+            weights.local_vocab,
+            batch_rows,
+        )?;
         let stream_comm = Stream::new(&ctx, 0)?;
         let ev_comm_go = Event::new_disable_timing(&ctx)?;
         let ev_comm_go2 = Event::new_disable_timing(&ctx)?;
@@ -1827,9 +1853,16 @@ impl Qwen35Cuda {
         Ok(())
     }
 
-    /// Batched-arena slot count (`1` when `LUNATIC_SLOTS` is unset).
+    /// Batched-arena slot count (`1` when `LUNATIC_SLOTS` is unset). A wave is also capped at `chunk`
+    /// rows (the non-head scratch is `chunk`-rowed), so never advertise more slots than one wave serves.
     pub fn num_slots(&self) -> usize {
-        self.n_batch_slots.max(1)
+        self.n_batch_slots.min(self.chunk).max(1)
+    }
+
+    /// Whether batched decode waves can serve sampled rows while a draft head is loaded (the batched
+    /// arena never uses the draft; the draft stays on the c=1 path).
+    pub fn batched_sampling_with_draft(&self) -> bool {
+        self.n_batch_slots > 0
     }
 
     pub fn slot_ctx_cap(&self) -> usize {
@@ -2725,8 +2758,9 @@ impl Qwen35Cuda {
                     &self.weights.w_output
                 };
                 if matches!(head, Head::LastLogits | Head::AllLogits) {
-                    // A repacked `Q6KP` head only decodes `m <= 4` rows, so chunk a wider logits wave.
-                    if self.weights.w_output.is_q6kp() && head_m > 4 {
+                    // A repacked `Q6KP` head only decodes `m <= 4` rows, so chunk a wider logits wave on the
+                    // matrix actually launched (an unpacked `dflash_w_out` has no `m <= 4` limit).
+                    if head_w.is_q6kp() && head_m > 4 {
                         let mut done = 0usize;
                         while done < head_m {
                             let cm = (head_m - done).min(4);
@@ -4914,5 +4948,27 @@ mod tests {
         // `reset()` clears `gpu_mtp_kv`, invalidating all MTP claims.
         gpu_mtp_kv.clear();
         assert!(!q35_slot_mtp_kv_valid(&hist, true, &gpu_mtp_kv));
+    }
+
+    #[test]
+    fn qwen35_parse_batch_slots_ignores_tp2_and_clamps() {
+        assert_eq!(parse_batch_slots(true, Some("8")), 0);
+        assert_eq!(parse_batch_slots(false, Some("16")), 16);
+        assert_eq!(parse_batch_slots(false, Some("1")), 0);
+        assert_eq!(parse_batch_slots(false, Some("999")), MAX_BATCH_ROWS);
+    }
+
+    #[test]
+    fn qwen35_ensure_batch_fits_names_both_numbers() {
+        let need = 10usize << 30;
+        let avail = 1usize << 30;
+        let err = ensure_batch_fits(64, 32768, need, avail).unwrap_err().to_string();
+        assert!(err.contains("LUNATIC_SLOTS=64"), "{err}");
+        assert!(err.contains("32768"), "{err}");
+        assert!(err.contains(&need.to_string()), "{err}");
+        assert!(err.contains(&avail.to_string()), "{err}");
+        // Strict headroom: exactly `need + 2 GiB` free is still rejected.
+        assert!(ensure_batch_fits(2, 4096, avail, avail + (2usize << 30)).is_err());
+        assert!(ensure_batch_fits(2, 4096, avail, avail + (2usize << 30) + 1).is_ok());
     }
 }

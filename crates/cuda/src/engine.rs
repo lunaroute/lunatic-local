@@ -2919,6 +2919,15 @@ impl CudaEngine {
         }
     }
 
+    /// Whether batched decode waves can serve sampled rows while a draft head is loaded
+    /// (only `Qwen35Tp1` with a batched arena; the draft stays on the c=1 path).
+    pub fn batched_sampling_with_draft(&self) -> bool {
+        match self {
+            Self::Qwen35Tp1 { runner, .. } => runner.batched_sampling_with_draft(),
+            _ => false,
+        }
+    }
+
     pub fn kv_fp8(&self) -> bool {
         match self {
             Self::InklingTp1(r) => r.kv_fp8(),

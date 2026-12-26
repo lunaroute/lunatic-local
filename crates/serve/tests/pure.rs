@@ -3064,3 +3064,11 @@ fn glimmer_effort_rendering_and_multi_recipient_stream_parser() {
     assert_eq!(r2, "plan step");
     assert_eq!(c2, "checking\n\ndone");
 }
+
+#[test]
+fn cuda_batched_sampling_with_draft_is_allowed_for_slots_gt_1() {
+    assert!(serve::cuda_sampled_needs_batch(true, true));
+    assert!(!serve::cuda_sampled_needs_batch(true, false));
+    assert!(serve::cuda_sampled_needs_batch(false, false));
+    assert!(serve::cuda_sampled_needs_batch(false, true));
+}

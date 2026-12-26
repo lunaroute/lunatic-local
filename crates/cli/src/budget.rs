@@ -584,6 +584,14 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
     if arch != "inkling2_loop" {
         let hp = Hparams::from_model(g)?;
         let mut b = report_with_limit(&hp, ctx, slots, limit_gib);
+        if arch == "qwen35" || arch == "qwen35moe" {
+            // Qwen35 keeps a fixed 5-bank GDN ring on the c=1 arena, beside the `slots` batched-arena banks.
+            const GIB: f64 = 1_073_741_824.0;
+            let state_per_slot = hp.ssm_layers as f64 * hp.ssm_inner as f64 * hp.ssm_state as f64 * 4.0;
+            b.state_gib = slots.max(5) as f64 * state_per_slot / GIB;
+            b.total_gib = b.weights_gib + b.ple_vram_gib + b.kv_gib + b.state_gib + b.fixed_gib;
+            b.warn = b.total_gib > limit_gib * MARGIN;
+        }
         if tp > 1 {
             b.weights_gib /= tp_f;
             b.kv_gib /= tp_f;
@@ -964,5 +972,63 @@ fn nemotron_h_and_decision_budgets_use_architecture_specific_paths() {
         ms64.kv_gib > 0.0 && ms64.kv_gib < 60.0,
         "multi-slot Glimmer GGUF KV pool must cap paged Global KV at 52 GiB (got {} GiB)",
         ms64.kv_gib
+    );
+}
+
+#[test]
+fn qwen35_budget_counts_the_fixed_c1_gdn_ring_and_batched_slots() {
+    fn put_u32(v: &mut Vec<u8>, x: u32) {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn put_u64(v: &mut Vec<u8>, x: u64) {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn put_str(v: &mut Vec<u8>, s: &str) {
+        put_u64(v, s.len() as u64);
+        v.extend_from_slice(s.as_bytes());
+    }
+    fn put_kv_u32(v: &mut Vec<u8>, k: &str, val: u32) {
+        put_str(v, k);
+        put_u32(v, 4);
+        put_u32(v, val);
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("synth-qwen35.gguf");
+    let mut kv = Vec::new();
+    put_str(&mut kv, "general.architecture");
+    put_u32(&mut kv, 8);
+    put_str(&mut kv, "qwen35");
+    put_kv_u32(&mut kv, "qwen35.attention.head_count_kv", 2);
+    put_kv_u32(&mut kv, "qwen35.attention.key_length", 16);
+    put_kv_u32(&mut kv, "qwen35.attention.value_length", 16);
+    put_kv_u32(&mut kv, "qwen35.ssm.inner_size", 128);
+    put_kv_u32(&mut kv, "qwen35.ssm.state_size", 16);
+    write_synth_budget_gguf(
+        &path,
+        &kv,
+        6,
+        &[
+            ("token_embd.weight", &[64, 32]),
+            ("blk.0.ssm_a", &[4]),
+            ("blk.1.ssm_a", &[4]),
+            ("blk.2.attn_q.weight", &[64, 64]),
+        ],
+    );
+    let g = Gguf::open(&path).unwrap();
+    const GIB: f64 = 1_073_741_824.0;
+    // 2 GDN layers x dt_rank (128 / 16) x state 16 x 16 x f32.
+    let state_per_slot = 2.0 * 8.0 * 16.0 * 16.0 * 4.0;
+    let b1 = report_gguf(&g, 1024, 1, 100.0).unwrap();
+    assert!(
+        (b1.state_gib - 5.0 * state_per_slot / GIB).abs() < 1e-9,
+        "slots=1 must count the fixed 5-bank c=1 GDN ring, got {}",
+        b1.state_gib
+    );
+    let b8 = report_gguf(&g, 1024, 8, 100.0).unwrap();
+    assert!(
+        (b8.state_gib - 8.0 * state_per_slot / GIB).abs() < 1e-9,
+        "slots=8 must count 8 batched-arena banks, got {}",
+        b8.state_gib
     );
 }
