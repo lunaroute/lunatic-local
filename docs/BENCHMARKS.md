@@ -1817,7 +1817,7 @@ Use an unmodified `c30cd85` release for `$stock`. The script uses a fresh `syste
 
 #### Qwen4 drafting with streamed experts
 
-**What works in `90e7cd0`:** Qwen4 can use DFlash-2 and BurstEdit while streaming experts. Linux Vulkan disables native MTP during expert streaming. The MTP and modified verification-cost rows below come from a local prototype, **not** a release option. Streaming the Engram/PLE table alone does not imply expert streaming.
+**What works in `90e7cd0`:** Qwen4 can use DFlash-2 and BurstEdit while streaming experts. Linux Vulkan now keeps native MTP in the streaming plan when memory allows (`--n-draft 1` requires it; automatic MTP is omitted under pressure). The MTP and modified verification-cost rows below come from a local prototype, **not** a release option. Streaming the Engram/PLE table alone does not imply expert streaming.
 
 On the B390 above, the [greedy HTTP recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md#drafting-with-nvme-expert-streaming) used Qwen4-35B-A3B Mix-33G, the same bundled `.moe.qsc`, four `O_DIRECT` readers and an **8 GiB expert budget** across three buffer groups. Each server ran in a 15 GiB no-swap scope with one slot and a 1,024-token context. It handled four distinct requests in order: prose, Python merge sort, repetitive JSON and an exact copy with `prediction`. Each generated 64 tokens with no prompt-cache hit. The expert cache persisted between requests. These are short examples, not sustained rates.
 
@@ -1840,7 +1840,7 @@ On the B390 above, the [greedy HTTP recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a
 | JSON | 689 → 740 | 4,592 → 4,975 | 158 → 137 |
 | Copy + prediction | 792 → 997 | 4,025 → 3,400 | 107 → 96 |
 
-The prototype kept block 40 resident, including 528 MiB of Q5_K expert projections, while streaming the 40 trunk layers. Sampled DRM GTT residency rose from about 3.29 to 4.02 GiB. This counter does not measure total RAM. Simply enabling MTP left the draft input zero after batched prefill. The prototype ran the missing MTP KV update and checked that all 32,768 bytes of the staged hidden state matched the trunk's final row. This does not establish full KV or rollback correctness.
+The prototype kept block 40 resident, including 528 MiB of Q5_K expert projections, while streaming the 40 trunk layers. Sampled DRM GTT residency rose from about 3.29 to 4.02 GiB. This counter does not measure total RAM. Simply enabling MTP left the draft input zero after batched prefill. The prototype ran the missing MTP KV update and checked that all 32,768 bytes of the staged hidden state matched the trunk's final row. The shipping path now includes the MTP prefill steps in the streaming chunk graph and keeps the MTP layer's expert weights resident in the sidecar (verified on Radeon 890M: `spec drafted=12 accepted=12`, matching `--no-draft` output). This does not establish full KV or rollback correctness. See [Linux Vulkan streamed MTP design](./superpowers/specs/2026-12-25-linux-vulkan-streamed-mtp-design.md).
 
 **DFlash-2 vs plain.** Python ranged from 17.39 to 23.32 tok/s with DFlash-2 versus 16.58–16.65 plain. Median total time fell from 4,466 to 3,589 ms on Python and 4,592 to 3,458 ms on JSON, but rose from 4,177 to 4,259 ms on prose. The SSD-cost prototype kept the existing adaptive policy but assigned fixed relative costs of 1, 1.68 and 2.85 to 2-, 4- and 8-row verification. It did not measure SSD speed online.
 

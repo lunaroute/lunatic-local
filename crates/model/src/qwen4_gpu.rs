@@ -1707,7 +1707,7 @@ impl Qwen4Gpu {
             None
         };
 
-        let load_mtp_eff = load_mtp && dflash2.is_none() && !is_moe_streaming;
+        let load_mtp_eff = load_mtp && dflash2.is_none();
         #[cfg(target_os = "linux")]
         let load_mtp_eff = load_mtp_eff && plan.is_none_or(|p| p.draft && p.draft_path.is_none());
         let inline_mtp = load_mtp_eff && cfg.nextn_layers > 0 && sc.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_some();
@@ -1938,7 +1938,9 @@ impl Qwen4Gpu {
             let w_hc_ffn_up = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_ffn_up.weight"))?;
 
             let w_router = upload_f32_as_f16(gpu, bg, keep, i_dummy, &pfx("ffn_gate_inp.weight"))?;
-            let (w_gate_exps, w_up_exps, w_down_exps) = if !bsc.bundles().is_empty() {
+            let (w_gate_exps, w_up_exps, w_down_exps) = if !bsc.bundles().is_empty()
+                && bsc.tensor(&pfx("ffn_down_exps.weight")).is_none()
+            {
                 (ExpsW::stub(i_dummy), ExpsW::stub(i_dummy), ExpsW::stub(i_dummy))
             } else {
                 (

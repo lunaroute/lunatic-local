@@ -1658,7 +1658,6 @@ impl Qwen35Gpu {
 
         let is_moe_streaming = is_moe && !sc.bundles().is_empty();
         let has_mtp = load_mtp
-            && !is_moe_streaming
             && cfg.has_mtp_block()
             && sc.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_some();
         let replay_ssm = cfg!(target_os = "macos");
@@ -1710,7 +1709,12 @@ impl Qwen35Gpu {
                 })
             } else {
                 let w_router = DenseW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_gate_inp.weight"))?;
-                let (w_gate_exps, w_up_exps, w_gate_up_exps, w_down_exps) = if is_moe_streaming {
+                let experts_resident = if fused_gu {
+                    sc.tensor(&pfx("ffn_gate_up_exps.weight")).is_some()
+                } else {
+                    sc.tensor(&pfx("ffn_gate_exps.weight")).is_some()
+                };
+                let (w_gate_exps, w_up_exps, w_gate_up_exps, w_down_exps) = if is_moe_streaming && !experts_resident {
                     if fused_gu {
                         (None, None, Some(ExpsW::stub(i_dummy)), ExpsW::stub(i_dummy))
                     } else {
