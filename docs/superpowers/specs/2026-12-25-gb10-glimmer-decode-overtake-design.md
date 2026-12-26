@@ -1,6 +1,6 @@
 # GB10 Glimmer 1.5 — Beat TensorFold on Every Decode Metric
 
-**Status (2026-12-25): Part 1 (acceptance) measured to a no-go for chat ×1 with the DFlash-2 block-16 drafter; Part 2 (batched-round sync) remains valid for `C >= 2`.** The measurement section below supersedes the Part 1 design. Pre-fill was never the problem.
+**Status (2026-12-25): both parts measured to no-go.** Part 1 (acceptance) is drafter-bound: chat ×1 ceiling `~42 tok/s` with DFlash-2 block-16 vs TensorFold `59.3`. Part 2 (batched-round sync) does not exist: host time per batched round is `54 µs` of `~140 ms`. The two measurement sections below supersede the designs. The one shipped change is `W = 16 @ B <= 16` (`sm121a_batch_draft_w`), which put every batch at the measured `M ≈ 256` knee. Pre-fill was never the problem.
 
 **Date:** 2026-12-25 · **Hardware:** `sparky1` (1× NVIDIA DGX Spark `GB10`, `sm_121a`, 48 SMs, 121.7 GiB LPDDR5x, `233.5 GB/s` measured streaming read) · **Model:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4` + `-NVFP4-assistant` (`DFlash-2` drafter)
 
@@ -16,6 +16,27 @@ TensorFold's latest release beats `lunatic-local` on all four decode points on t
 | 16× chat (agg) | `694` | `240 / 547` (`T=0`) | `−21%` | Parts 1 + 2 |
 | Prefill 4K / 32K | `3,324 / 3,279` | `4,436–4,570 / 3,844–3,967` | **`+34% / +18%`** | hold; re-verify |
 | Prefill 106K / 450K | `2,512 / 1,542` | not measured (`64K 3,350–3,464`, `128K 2,674–2,759`, `256K 1,930–1,949`) | unknown | measure |
+
+## Measurement: the batched path is GPU-bound and already at its `M` knee (supersedes Part 2)
+
+Probe (`LUNATIC_BATCH_PROBE`, `C = 16`, `W = 16`, HF NVFP4): host time after the verify sync returns (`read preds + cands`, acceptance walk, `commit_taps_paged_rows` enqueue, `observe_tokens`) is **`54 µs`** per round; scheduler gap from `step_batched_spec` return to the next call's propose enqueue is **`0 µs`**. A round is `~140 ms` of GPU time. The host-serialisation tax hypothesised in the original Part 2 does not exist; a device-side acceptance kernel would recover `0.04%`.
+
+Marginal verify cost, `C = 1` tree path (`GLIMMER_PROFILE`, prose): `M = 16 / 32 / 64 → 70.2 / 74.8 / 90.2 ms`, i.e. `~68 ms` fixed weight stream + **`~0.35 ms` per row**. Extrapolates to `~150 ms` at `M = 256`, matching the measured batched round.
+
+Shipped knobs on the `C = 16` wave (`bench_glimmer_concurrency.py`, code, `T = 0`):
+
+| Setting | E2E / decode / steady `tok/s` |
+|---|---|
+| default | `709.8 / 860.6 / 1001.3` |
+| `LUNATIC_NO_W4A4_ATTN_PREFILL=1` | `643.7 / 775.7 / 860.6` (`−14%`: the `M >= 128` `W4A4` path is a `+16%` win, correctly on) |
+| `LUNATIC_NO_BF16_PREFILL_H=1` | `705.0 / 846.8 / 980.0` (`−2%`) |
+| `LUNATIC_NO_MXFP8_FA3=1` | `710.0 / 860.9 / 1001.5` (nil: prefill-only) |
+| `LUNATIC_NO_L2_SWIZZLE=1` | `712.9 / 863.8 / 1005.1` (nil) |
+| `LUNATIC_GLIMMER_KV_Q8=1` | `703.3 / 828.8 / 966.3` (`−3%`) |
+
+Draft width sweep at `C = 16` (`M = B × W`): `W = 6 / 8 / 12 / 16 → M = 96 / 128 / 192 / 256` gives steady `669 / 837 / 954 / 987 tok/s`: monotonic, the knee is **at or above** `M = 256`. At `C = 32`: `W = 4 / 8 / 16 → M = 128 / 256 / 512` gives `1007 / 1395 / 1362`: the knee is **`M ≈ 256`**, and `M = 512` is worse. The shipped `sm121a_batch_draft_w` puts every batch at that knee (`W = 16 @ B <= 16`, `W = 8 @ B = 32`).
+
+**Part 2 decision:** no engine change. Throughput on this box saturates at `~1,000` steady (`C = 16`) to `~1,400` (`C = 32`) with `M ≈ 256` rounds; each round is `~68 ms` of weight stream plus `~0.35 ms` per row of attention/epilogue, and every dispatch knob is at its optimum. Raising `C = 16` steady to TensorFold's `1,192` needs either a cheaper `M = 256` round (the marginal row cost is attention over Global KV + SWA and the `M > 128` epilogues; no existing kernel avoids it) or higher per-row acceptance at `M = 256`, which the drafter bound above caps.
 
 ## Measurement: why the drafter is the chat ×1 ceiling (supersedes Part 1)
 
