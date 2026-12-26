@@ -167,7 +167,7 @@ Depending on the model and backend, MTP, DFlash, or DSpark propose several token
 | Intel Arc | Vulkan | Xe2 and Xe3, including Panther Lake |
 | CPU | Native speech kernels | Cohere Transcribe 2.0 and Whisper Large v3 / Turbo on x86-64; SpeechBrain ECAPA-TDNN Voice ID on Apple Silicon and Linux; Qwen3-TTS has a CPU reference mode |
 
-Support varies by model. For example, Qwen3-TTS GPU acceleration requires Apple Silicon Metal, a Vulkan device with 32-lane subgroups (AMD RDNA Wave32, or Intel Arc Xe2/Xe3 via ANV `subgroupSizeControl`) or NVIDIA CUDA; other Vulkan GPUs fall back to the CPU reference, and Nemotron 3.5 Transcribe 30B requires CUDA or AMD RDNA 3/3.5 Vulkan.
+Support varies by model. For example, Qwen3-TTS GPU acceleration requires Apple Silicon Metal, a Vulkan device with 32-lane subgroups (AMD RDNA Wave32, or Intel Arc Xe2/Xe3 via ANV `subgroupSizeControl`) or NVIDIA CUDA; other Vulkan GPUs fall back to the CPU reference, and Nemotron 3.5 Transcribe 30B requires Apple Silicon Metal (`32+ GiB` UMA), CUDA, or AMD RDNA 3/3.5 Vulkan.
 
 ## Quick start
 

@@ -1752,6 +1752,29 @@ mod tests {
     }
 
     #[test]
+    fn transcribe_30b_probe_on_apple_silicon() {
+        let mac64 = mock_mac(64.0, 48.0);
+        let opts_all = ProbeOptions { kind: Some(ModelKind::Asr), show_all: true, ..Default::default() };
+        let rows64 = evaluate_fit(&mac64, &opts_all);
+        let row64 = rows64
+            .iter()
+            .find(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b")
+            .expect("Nemotron 3.5 Transcribe 30B must be listed on Apple Silicon");
+        assert_eq!(row64.quant.name, "IQ4_NL");
+        assert!(row64.status.runnable(), "64 GiB Mac status {:?} est {:.2} GiB", row64.status, row64.est_mem_per_gpu_gib);
+
+        let mac16 = mock_mac(16.0, 10.67);
+        let rows16_all = evaluate_fit(&mac16, &opts_all);
+        let row16 = rows16_all
+            .iter()
+            .find(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b")
+            .expect("Nemotron 3.5 Transcribe 30B must appear under --all on 16 GiB Mac");
+        assert!(!row16.status.runnable(), "16 GiB Mac must not mark 30B runnable: {:?}", row16.status);
+        let opts_def = ProbeOptions { kind: Some(ModelKind::Asr), show_all: false, ..Default::default() };
+        assert!(!evaluate_fit(&mac16, &opts_def).iter().any(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b"));
+    }
+
+    #[test]
     fn ada_rtx_4090_matches_ampere_audio_rows() {
         let host = mock_cuda_pair("NVIDIA GeForce RTX 4090", 23.54, (8, 9), "nvidia-ampere", 1);
         let rows = evaluate_fit(&host, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() });
@@ -2415,11 +2438,11 @@ mod tests {
         assert_eq!(v["matched_target"]["id"], "apple-silicon");
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
         let asr_rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(asr_rows.len(), 22); // 5 transcribers x 4 presets + diariser f16 + Voice ID embedder f16
+        assert_eq!(asr_rows.len(), 23); // 5 transcribers x 4 presets + Nemotron 3.5 Transcribe 30B IQ4_NL + diariser f16 + Voice ID embedder f16
         let mut asr_models: Vec<&str> = asr_rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
         asr_models.sort_unstable();
         asr_models.dedup();
-        assert_eq!(asr_models.len(), 7);
+        assert_eq!(asr_models.len(), 8);
         let diar: Vec<_> = asr_rows.iter().filter(|r| r["model_id"] == "nemotron-3-diarization").collect();
         assert_eq!(diar.len(), 1);
         assert_eq!(diar[0]["transcribes"], false);

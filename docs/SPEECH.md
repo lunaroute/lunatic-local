@@ -41,7 +41,7 @@ For always-on microphones or Whisper Large v3 Turbo (whose distilled 4-layer dec
 
 ### Nemotron 3.5 Transcribe 30B-A4B
 
-`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` is a 63-layer Parallel Expert Encoder plus a 52-layer hybrid `nemotron_h_moe` LLM. It uses NVIDIA's official GGUF pair (`...-Encoder-F16.gguf` and `...-IQ4_NL.gguf`, about 20 GB) instead of a Hugging Face safetensors directory. It runs on Linux AMD RDNA 3/3.5 Vulkan (~20.9 GiB GPU-resident with MTP) and NVIDIA CUDA, transcribes 40 languages, and translates speech to English through `/v1/audio/translations`. Inline MTP speculative decoding is enabled by default on Vulkan (`NEMOTRON_MTP=0` disables it; see the recipe for tuning). See the [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) and [NVIDIA RTX 3090 CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md):
+`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` is a 63-layer Parallel Expert Encoder plus a 52-layer hybrid `nemotron_h_moe` LLM. It uses NVIDIA's official GGUF pair (`...-Encoder-F16.gguf` and `...-IQ4_NL.gguf`, about 20 GB) instead of a Hugging Face safetensors directory. It runs on Apple Silicon Metal (`32+ GiB` unified memory), Linux AMD RDNA 3/3.5 Vulkan (~20.9 GiB GPU-resident with MTP), and NVIDIA CUDA, transcribes 40 languages, and translates speech to English through `/v1/audio/translations`. Inline MTP speculative decoding is enabled by default on Metal and Vulkan (`NEMOTRON_MTP=0` disables it; see the recipe for tuning). See the [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) and [NVIDIA RTX 3090 CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md):
 
 ```bash
 ./lunatic-local transcribe /path/to/nemotron-3.5-transcribe-30b-a4b audio.wav --lang en
@@ -49,7 +49,7 @@ For always-on microphones or Whisper Large v3 Turbo (whose distilled 4-layer dec
 ./lunatic-local serve /path/to/nemotron-3.5-transcribe-30b-a4b --port 18080
 ```
 
-On Radeon 890M this transcribes a 10 s English FLEURS clip in 1.1 s (9.0× real time) and 25.7 s in 2.0 s (12.8×); the 28-clip FLEURS sweep runs at 9.6× pooled. GPU transcription currently supports AMD RDNA 3/3.5 Wave32 WMMA (Linux Vulkan) and CUDA; Intel Arc and Apple Metal refuse this model.
+On Radeon 890M this transcribes a 10 s English FLEURS clip in 1.1 s (9.0× real time) and 25.7 s in 2.0 s (12.8×); the 28-clip FLEURS sweep runs at 9.6× pooled. GPU transcription currently supports Apple Silicon Metal (`32+ GiB` UMA; op and full-PEE parity verified on M4, real-checkpoint Mac throughput unmeasured), AMD RDNA 3/3.5 Wave32 WMMA (Linux Vulkan), and CUDA; Intel Arc refuses this model.
 
 ### Speaker diarisation
 

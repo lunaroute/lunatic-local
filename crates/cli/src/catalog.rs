@@ -274,9 +274,10 @@ const TTS_HW: &[&str] = &[
     "nvidia-ampere",
 ];
 
-// Nemotron 3.5 Transcribe 30B-A4B: zero-cuBLAS CUDA (IQ4_NL / NVFP4 GGUF) plus the Linux Vulkan
-// AMD RDNA 3/3.5 Wave32 WMMA engine (F16 PEE encoder + IQ4_NL LLM GGUF).
+// Nemotron 3.5 Transcribe 30B-A4B: zero-cuBLAS CUDA (IQ4_NL / NVFP4 GGUF), Apple Silicon Metal
+// (32+ GiB UMA), and Linux Vulkan AMD RDNA 3/3.5 Wave32 WMMA (F16 PEE encoder + IQ4_NL LLM GGUF).
 const TRANSCRIBE_30B_HW: &[&str] = &[
+    "apple-silicon",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
     "nvidia-n1x",
@@ -1509,7 +1510,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "40-language ASR + speech translation, 1-hour audio; zero-cuBLAS CUDA and AMD RDNA 3/3.5 Vulkan WMMA (F16 PEE encoder + LLM GGUF)",
+        features: "40-language ASR + speech translation, 1-hour audio; zero-cuBLAS CUDA, Apple Silicon Metal (32+ GiB UMA), and AMD RDNA 3/3.5 Vulkan WMMA (F16 PEE encoder + LLM GGUF)",
         quants: &[
             QuantEntry {
                 name: "IQ4_NL",
@@ -1517,7 +1518,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: TRANSCRIBE_30B_HW,
-                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE) and AMD RDNA iGPUs/dGPUs with Vulkan",
+                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE), 32+ GiB Apple Silicon Macs, and AMD RDNA iGPUs/dGPUs with Vulkan",
             },
             QuantEntry {
                 name: "NVFP4",
@@ -2090,7 +2091,7 @@ mod tests {
         assert_eq!(hw.len(), 1);
         assert_eq!(hw[0]["id"], "apple-silicon");
         assert!(hw[0]["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 7);
+        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 8);
     }
 
     #[test]
@@ -2121,7 +2122,8 @@ mod tests {
                 }
                 continue;
             }
-            let has_30b = CUDA_HW.contains(&hw.id) || matches!(hw.id, "amd-rdna-apu" | "amd-rdna-dgpu");
+            let has_30b = CUDA_HW.contains(&hw.id)
+                || matches!(hw.id, "apple-silicon" | "amd-rdna-apu" | "amd-rdna-dgpu");
             let expected = if has_30b { 6 } else { 5 }
                 + usize::from(DIAR_HW.contains(&hw.id))
                 + 1;
