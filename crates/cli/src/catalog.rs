@@ -147,7 +147,8 @@ pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 // The general TP=1 engine remains available for mixed quantizations.
 const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x", "nvidia-ampere"];
 // Linux Vulkan `GlimmerGpu` prefills through `pipe_gemm_kq`, which accepts only the K-quants
-// (Q2_K..Q6_K, including mixed K_M files). IQ*/Q8 remain CUDA/Apple-only.
+// (Q2_K..Q6_K, including mixed K_M files). IQ*/Q8 remain CUDA/Apple-only. Intel Xe3 verified on
+// Q4_K and mixed Q3_K_M.
 const GLIMMER_K_QUANT_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-blackwell",
@@ -156,6 +157,7 @@ const GLIMMER_K_QUANT_HW: &[&str] = &[
     "nvidia-ampere",
     "amd-rdna-apu",
     "amd-rdna-dgpu",
+    "intel-arc",
 ];
 
 // Hy-MT3-1.8B: native Metal on Apple Silicon, native Vulkan WMMA on AMD RDNA / Intel Arc, plus the
@@ -1892,9 +1894,9 @@ mod tests {
         }
         let gl = MODELS.iter().find(|m| m.id == "muse-glimmer-1.5-30b").unwrap();
         for q in gl.quants {
-            let on_amd = q.hardware_ids.contains(&"amd-rdna-apu");
             let is_k = matches!(q.name, "Q2_K" | "Q3_K_M" | "Q4_K" | "Q4_K_M" | "Q5_K_M" | "Q6_K");
-            assert_eq!(on_amd, is_k, "muse-glimmer-1.5-30b/{} AMD listing", q.name);
+            assert_eq!(q.hardware_ids.contains(&"amd-rdna-apu"), is_k, "muse-glimmer-1.5-30b/{} AMD listing", q.name);
+            assert_eq!(q.hardware_ids.contains(&"intel-arc"), is_k, "muse-glimmer-1.5-30b/{} Intel listing", q.name);
         }
         let amd = render_catalog(&CatalogFilter {
             hardware: Some("amd-rdna-apu".into()),

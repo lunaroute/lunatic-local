@@ -109,6 +109,7 @@ impl GlDenseW {
         gpu: &Gpu,
         keep: &[Buf],
         pipes: &mut Vec<Pipe>,
+        asum_ok: bool,
         x_f32: usize,
         q8: usize,
         sa: usize,
@@ -119,13 +120,14 @@ impl GlDenseW {
             .with_context(|| format!("unsupported canon {:?} in GlimmerGpu", self.canon))?;
         match self.canon {
             Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
+                let (fmt, cb, pb) = kernels::inkling::kq_layout(self.canon)?;
                 let nb = self.k / 256;
                 let bufs = [
                     &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
                     &keep[out], &keep[out], &keep[out], &keep[out],
                     &keep[out], &keep[out], &keep[out], &keep[out],
                 ];
-                let has_asum = u32::from(self.canon == Canonical::Q4K);
+                let has_asum = u32::from(asum_ok && self.canon == Canonical::Q4K);
                 let nr = if has_asum == 1 && self.rows >= 1024 { 2u32 } else { 1u32 };
                 let p = gpu.new_pipe_sg(
                     kernels::KQ_SPV,
@@ -184,20 +186,20 @@ impl GlDenseW {
         gpu: &Gpu,
         keep: &[Buf],
         pipes: &mut Vec<Pipe>,
+        asum_ok: bool,
         q8: usize,
         sa: usize,
         out: usize,
         batch: u32,
     ) -> Result<(usize, Vec<u8>, u32)> {
-        let (fmt, cb, pb, _) = kernels::layout(self.canon)
-            .with_context(|| format!("unsupported canon {:?}", self.canon))?;
+        let (fmt, cb, pb) = kernels::inkling::kq_layout(self.canon)?;
         let nb = self.k / 256;
         let bufs = [
             &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
             &keep[out], &keep[out], &keep[out], &keep[out],
             &keep[out], &keep[out], &keep[out], &keep[out],
         ];
-        let has_asum = u32::from(self.canon == Canonical::Q4K);
+        let has_asum = u32::from(asum_ok && self.canon == Canonical::Q4K);
         let req_nr: u32 = std::env::var("LUNATIC_GLIMMER_NR")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -412,6 +414,14 @@ impl GlimmerGpu {
         let i_lm_codes = w_lm.ci;
         let i_lm_params = w_lm.pi;
         let lm_canon = w_lm.canon;
+        // Mixed-quant files (e.g. AtomicChat Q3_K_M) mix Q4_K with other K-quants. The `sa`
+        // layout is vec2(scale, scale*sum_q) only for all-Q4_K; a non-Q4_K consumer reads scalar
+        // scales, so the asum layout is only safe when every matrix is Q4_K.
+        let all_q4k = layers.iter().all(|l| {
+            [l.wq.canon, l.wk.canon, l.wv.canon, l.wgate.canon, l.wo.canon,
+             l.wff_gate.canon, l.wff_up.canon, l.wff_down.canon]
+                .iter().all(|&c| c == Canonical::Q4K)
+        }) && w_lm.canon == Canonical::Q4K;
 
         // Decode activation buffers (M = 1)
         let max_q_dim = h.max(n_ff).max(q_dim);
@@ -487,7 +497,7 @@ impl GlimmerGpu {
                 &keep[i_dummy], &keep[i_q8], &keep[i_sa], &keep[i_dummy], &keep[i_dummy],
             )?,
         );
-        let asum_f: u32 = u32::from(layers[0].wq.canon == Canonical::Q4K);
+        let asum_f: u32 = u32::from(all_q4k);
         dec_steps.push(GlStep(p_emb, q4_op_push(GL_OP_EMBD_NORM_PRE_NORM_Q, h as u32, 0, 0, 0, asum_f, cfg.rms_eps, 0.0), 1, 1, true));
 
         for l in 0..n_layer {
@@ -497,10 +507,10 @@ impl GlimmerGpu {
             let kv_pool = if is_swa { i_kv_swa } else { i_kv_glob };
             let kv_len = if is_swa { swa_ring_len } else { ctx };
 
-            let (pq, qpush, qgx) = lw.wq.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_q_raw, i_tab)?;
-            let (pk, kpush, kgx) = lw.wk.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_k_raw, i_tab)?;
-            let (pv, vpush, vgx) = lw.wv.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_v_raw, i_tab)?;
-            let (pg, gpush, ggx) = lw.wgate.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_gate, i_tab)?;
+            let (pq, qpush, qgx) = lw.wq.pipe_decode(gpu, &keep, &mut pipes, all_q4k, i_h, i_q8, i_sa, i_q_raw, i_tab)?;
+            let (pk, kpush, kgx) = lw.wk.pipe_decode(gpu, &keep, &mut pipes, all_q4k, i_h, i_q8, i_sa, i_k_raw, i_tab)?;
+            let (pv, vpush, vgx) = lw.wv.pipe_decode(gpu, &keep, &mut pipes, all_q4k, i_h, i_q8, i_sa, i_v_raw, i_tab)?;
+            let (pg, gpush, ggx) = lw.wgate.pipe_decode(gpu, &keep, &mut pipes, all_q4k, i_h, i_q8, i_sa, i_gate, i_tab)?;
             dec_steps.push(GlStep(pq, qpush, qgx, 1, true));
             dec_steps.push(GlStep(pk, kpush, kgx, 1, false));
             dec_steps.push(GlStep(pv, vpush, vgx, 1, false));
@@ -547,7 +557,7 @@ impl GlimmerGpu {
             );
             dec_steps.push(GlStep(p_ag, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, asum_f, 0.0, 0.0), (q_dim / 256) as u32, 1, true));
 
-            let (po, opush, ogx) = lw.wo.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_y, i_tab)?;
+            let (po, opush, ogx) = lw.wo.pipe_decode(gpu, &keep, &mut pipes, all_q4k, i_h, i_q8, i_sa, i_y, i_tab)?;
             dec_steps.push(GlStep(po, opush, ogx, 1, true));
 
             let p_pa = push_pipe(
@@ -560,8 +570,8 @@ impl GlimmerGpu {
             );
             dec_steps.push(GlStep(p_pa, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), 1, 1, true));
 
-            let (pfg, fgpush, fggx) = lw.wff_gate.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_ff_gate, i_tab)?;
-            let (pfu, fupush, fugx) = lw.wff_up.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_ff_up, i_tab)?;
+            let (pfg, fgpush, fggx) = lw.wff_gate.pipe_decode(gpu, &keep, &mut pipes, all_q4k, i_h, i_q8, i_sa, i_ff_gate, i_tab)?;
+            let (pfu, fupush, fugx) = lw.wff_up.pipe_decode(gpu, &keep, &mut pipes, all_q4k, i_h, i_q8, i_sa, i_ff_up, i_tab)?;
             dec_steps.push(GlStep(pfg, fgpush, fggx, 1, true));
             dec_steps.push(GlStep(pfu, fupush, fugx, 1, false));
 
@@ -575,7 +585,7 @@ impl GlimmerGpu {
             );
             dec_steps.push(GlStep(p_sw, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, asum_f, 0.0, 0.0), (n_ff / 256) as u32, 1, true));
 
-            let (pfd, fdpush, fdgx) = lw.wff_down.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_y, i_tab)?;
+            let (pfd, fdpush, fdgx) = lw.wff_down.pipe_decode(gpu, &keep, &mut pipes, all_q4k, i_h, i_q8, i_sa, i_y, i_tab)?;
             dec_steps.push(GlStep(pfd, fdpush, fdgx, 1, true));
 
             let next_norm = if l + 1 < n_layer { layers[l + 1].i_attn_norm } else { i_out_norm };
@@ -591,7 +601,7 @@ impl GlimmerGpu {
             dec_steps.push(GlStep(p_pf, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, tap_idx, n_taps as u32, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), 1, 1, true));
         }
 
-        let (plm, lmpush, lmgx) = w_lm.pipe_decode(gpu, &keep, &mut pipes, i_h, i_q8, i_sa, i_logits, i_tab)?;
+        let (plm, lmpush, lmgx) = w_lm.pipe_decode(gpu, &keep, &mut pipes, all_q4k, i_h, i_q8, i_sa, i_logits, i_tab)?;
         dec_steps.push(GlStep(plm, lmpush.clone(), lmgx, 1, true));
 
         let p_sc = push_pipe(
@@ -641,14 +651,14 @@ impl GlimmerGpu {
             let kv_pool = if is_swa { i_kv_swa } else { i_kv_glob };
             let next_norm = if l + 1 < n_layer { layers[l + 1].i_attn_norm } else { i_out_norm };
 
-            let (v_q, _, _) = lw.wq.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_q_raw, VERIFY_B as u32)?;
-            let (v_k, _, _) = lw.wk.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_k_raw, VERIFY_B as u32)?;
-            let (v_v, _, _) = lw.wv.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_v_raw, VERIFY_B as u32)?;
-            let (v_gate, _, _) = lw.wgate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_gate, VERIFY_B as u32)?;
-            let (v_o, _, _) = lw.wo.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y, VERIFY_B as u32)?;
-            let (v_ff_gate, _, _) = lw.wff_gate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_gate, VERIFY_B as u32)?;
-            let (v_ff_up, _, _) = lw.wff_up.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_up, VERIFY_B as u32)?;
-            let (v_ff_down, _, _) = lw.wff_down.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y, VERIFY_B as u32)?;
+            let (v_q, _, _) = lw.wq.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_q_raw, VERIFY_B as u32)?;
+            let (v_k, _, _) = lw.wk.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_k_raw, VERIFY_B as u32)?;
+            let (v_v, _, _) = lw.wv.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_v_raw, VERIFY_B as u32)?;
+            let (v_gate, _, _) = lw.wgate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_gate, VERIFY_B as u32)?;
+            let (v_o, _, _) = lw.wo.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_y, VERIFY_B as u32)?;
+            let (v_ff_gate, _, _) = lw.wff_gate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_ff_gate, VERIFY_B as u32)?;
+            let (v_ff_up, _, _) = lw.wff_up.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_ff_up, VERIFY_B as u32)?;
+            let (v_ff_down, _, _) = lw.wff_down.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_y, VERIFY_B as u32)?;
 
             let mm_q = lw.wq.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_q_raw)?;
             let mm_k = lw.wk.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_k_raw)?;
@@ -719,7 +729,7 @@ impl GlimmerGpu {
         }
 
         // Pre-record M = 16 coalesced dp4a verify command buffer!
-        let (v_lm, v_lm_push, v_lm_gx) = w_lm.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_logits, VERIFY_B as u32)?;
+        let (v_lm, v_lm_push, v_lm_gx) = w_lm.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_logits, VERIFY_B as u32)?;
         let v_am = push_pipe(
             &mut pipes,
             pipe_glimmer_op(
@@ -787,14 +797,14 @@ impl GlimmerGpu {
         for (l, pl) in pf_layers.iter().enumerate() {
             let lw = &layers[l];
             let kv_len = if pl.is_swa { swa_ring_len } else { ctx };
-            let (q8p, q8push, q8gx) = lw.wq.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_q_raw, v8b)?;
-            let (k8p, k8push, k8gx) = lw.wk.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_k_raw, v8b)?;
-            let (v8p, v8push, v8gx) = lw.wv.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_v_raw, v8b)?;
-            let (g8p, g8push, g8gx) = lw.wgate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_gate, v8b)?;
-            let (o8p, o8push, o8gx) = lw.wo.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y, v8b)?;
-            let (fg8p, fg8push, fg8gx) = lw.wff_gate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_gate, v8b)?;
-            let (fu8p, fu8push, fu8gx) = lw.wff_up.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_up, v8b)?;
-            let (fd8p, fd8push, fd8gx) = lw.wff_down.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y, v8b)?;
+            let (q8p, q8push, q8gx) = lw.wq.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_q_raw, v8b)?;
+            let (k8p, k8push, k8gx) = lw.wk.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_k_raw, v8b)?;
+            let (v8p, v8push, v8gx) = lw.wv.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_v_raw, v8b)?;
+            let (g8p, g8push, g8gx) = lw.wgate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_gate, v8b)?;
+            let (o8p, o8push, o8gx) = lw.wo.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_y, v8b)?;
+            let (fg8p, fg8push, fg8gx) = lw.wff_gate.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_ff_gate, v8b)?;
+            let (fu8p, fu8push, fu8gx) = lw.wff_up.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_ff_up, v8b)?;
+            let (fd8p, fd8push, fd8gx) = lw.wff_down.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_y, v8b)?;
 
             v8_steps.push(GlStep(q8p, q8push, q8gx, 1, true));
             v8_steps.push(GlStep(k8p, k8push, k8gx, 1, false));
@@ -821,7 +831,7 @@ impl GlimmerGpu {
             v8_steps.push(GlStep(fd8p, fd8push, fd8gx, 1, true));
             v8_steps.push(GlStep(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), v8b, 1, true));
         }
-        let (v8_lm, v8_lm_push, v8_lm_gx) = w_lm.pipe_gemv_kq_m(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_logits, v8b)?;
+        let (v8_lm, v8_lm_push, v8_lm_gx) = w_lm.pipe_gemv_kq_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_logits, v8b)?;
         v8_steps.push(GlStep(v8_lm, v8_lm_push, v8_lm_gx, 1, true));
         v8_steps.push(GlStep(v_am, q4_op_push(GL_OP_ARGMAX_ROWS, vocab as u32, 0, 0, 0, 0, 0.0, 0.0), v8b, 1, true));
         let v8_items: Vec<Item> = v8_steps.iter().map(|s| Item::Dispatch2(&pipes[s.0], &s.1, s.2, s.3, s.4)).collect();

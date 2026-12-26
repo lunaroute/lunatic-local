@@ -4,7 +4,7 @@
 // and F16 / Q8_0 KV cache!
 //
 // Spec consts:
-//   0: SPEC_OP (0 = Split-K GQA-8 XMX decode partials, 1 = Reduce + learned sink + int8 quant, 2 = Causal FA2 prefill -> F16)
+//   0: SPEC_OP (0 = Split-K GQA-8/16 XMX decode partials, 1 = Reduce + learned sink + int8 quant, 2 = Causal FA2 prefill -> F16, 3 = Reduce -> packed F16)
 //   1: KV_Q8   (0 = packed F16 KV [64 u32/head], 1 = Q8_0 KV [2 u32 scales + 32 u32 codes = 34 u32/head])
 //   2: WG_SIZE (128 for op 0 & op 1, 256 for op 2)
 //
@@ -110,8 +110,8 @@ void main() {
     uint sg = tid >> 4u;
     uint lane = tid & 15u;
 
-    // ---- OP 1: Reduce SK decode partials + learned attn_sinks[h] + int8 quant (128 threads = 1 WG per head!) ----
-    if (SPEC_OP == 1u) {
+    // ---- OP 1 (Q8 out) & OP 3 (packed F16 out): Reduce SK decode partials + learned attn_sinks[h] (128 threads = 1 WG per head!) ----
+    if (SPEC_OP == 1u || SPEC_OP == 3u) {
         uint h = gl_WorkGroupID.x;
         uint sk = pc.split_k;
         uint split_base = gl_WorkGroupID.y * sk;
@@ -136,6 +136,14 @@ void main() {
             }
         }
         float out_v = o_tot / l_tot;
+
+        if (SPEC_OP == 3u) {
+            float v1 = subgroupShuffleXor(out_v, 1u);
+            if ((tid & 1u) == 0u) {
+                b3u.u[(gl_WorkGroupID.y * pc.n_head + h) * HD2 + (tid >> 1u)] = packHalf2x16(vec2(out_v, v1));
+            }
+            return;
+        }
 
         // Quantize 4 groups of 32 (8 SIMD16 subgroups -> pair adjacent subgroups via sh_s!)
         uint grp32 = tid >> 5u;
@@ -167,12 +175,13 @@ void main() {
     uint slot_stride = 2u * pc.n_kv * head_u32;
     uint kv_layer_base = pc.layer * pc.kv_len * slot_stride;
 
-    // ---- OP 0: Split-K GQA-8 XMX Decode Attention (128 threads = 8 sgs, 1 WG = 8 GQA heads x 1/SK keys!) ----
+    // ---- OP 0: Split-K GQA-8/16 XMX Decode Attention (128 threads = 8 sgs, 1 WG = 8 Q heads x 1/SK keys!) ----
     if (SPEC_OP == 0u) {
         uint sk_id = gl_WorkGroupID.x;
-        uint tok = gl_WorkGroupID.y / pc.n_kv;
-        uint kvh = gl_WorkGroupID.y % pc.n_kv;
-        uint q_pos = pos0 + tok;
+        uint groups_per_kv = (pc.n_head / pc.n_kv) / 8u;
+        uint kvh = gl_WorkGroupID.y / groups_per_kv;
+        uint h0 = gl_WorkGroupID.y * 8u;
+        uint q_pos = pos0;
         uint k_min = (pc.n_swa > 0u && q_pos + 1u > pc.n_swa) ? (q_pos + 1u - pc.n_swa) : 0u;
         uint total_k = q_pos + 1u - k_min;
         uint total_tiles = (total_k + 31u) >> 5u;
@@ -180,9 +189,6 @@ void main() {
         uint t_start = sk_id * per_sk;
         uint t_end = min((sk_id + 1u) * per_sk, total_tiles);
 
-        // Keep the split boundaries identical to scalar attention; offset only the output.
-        sk_id += tok * pc.split_k;
-        uint h0 = kvh * 8u;
         if (t_start >= t_end) {
             if (tid < 8u) {
                 uint ml_off = (sk_id * pc.n_head + h0 + tid) * 2u;
@@ -194,7 +200,7 @@ void main() {
 
         // Load all 8 GQA Q-heads (sg 0..7 owns head h0+sg!) pre-scaled by 1/sqrt(128)
         {
-            uint qb_base = (tok * pc.n_head + h0 + sg) * HD;
+            uint qb_base = (h0 + sg) * HD;
             uint dst = sg * SD;
             [[unroll]] for (uint p = 0u; p < 4u; ++p) {
                 uint k2 = p * 16u + lane;
