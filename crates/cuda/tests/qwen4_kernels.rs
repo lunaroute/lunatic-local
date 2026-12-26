@@ -584,6 +584,7 @@ fn qwen4_hc_ple_gdn_qsa_router_kernels_match_cpu_reference() -> Result<()> {
                         d_state: ds as i32,
                         flags: 0,
                         eps: 1e-6,
+                        ..Default::default()
                     };
                     unsafe {
                         kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([(conv_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream), &mut ga)?;
@@ -617,6 +618,7 @@ fn qwen4_hc_ple_gdn_qsa_router_kernels_match_cpu_reference() -> Result<()> {
                     d_state: ds as i32,
                     flags: 0,
                     eps: 1e-6,
+                    ..Default::default()
                 };
                 unsafe {
                     kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([(conv_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream), &mut ga)?;
@@ -726,6 +728,7 @@ fn qwen4_hc_ple_gdn_qsa_router_kernels_match_cpu_reference() -> Result<()> {
                 eps: 1e-6,
                 rope_base: 10_000_000.0,
                 kq_scale: (hd as f32).sqrt().recip(),
+                ..Default::default()
             };
             unsafe {
                 kernels.launch("q4_qsa_prep", &LaunchConfig::new([(n_head + n_kv) as u32, 1, 1], [256, 1, 1], &stream), &mut qa)?;
@@ -975,6 +978,7 @@ fn qwen4_hc_ple_gdn_qsa_router_kernels_match_cpu_reference() -> Result<()> {
             m: m as i32, gdn_idx: 0, n_gdn: 1,
             n_k_heads: nk as i32, n_v_heads: nv as i32, d_state: ds as i32,
             flags: 0, eps: 1e-6,
+            ..Default::default()
         };
         unsafe {
             kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &stream), &mut ga)?;

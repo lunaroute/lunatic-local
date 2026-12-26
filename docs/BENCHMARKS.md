@@ -581,6 +581,16 @@ Measured on the same **`sparky1`** (`1× NVIDIA GB10`, `sm_121a`, `48 SMs`, `121
 - **NIAH (`--niah --prompt-len 32768`, 31.3K tok):** passes on `4B Q8_0`, `27B UD-IQ4_XS` / HF `NVFP4` (`31,281` tokens, `641.3 tok/s` pf / `10.22` dec) / ggml `NVFP4`, `35B-A3B UD-IQ4_XS`. `perf_qwen35` encodes ChatML prompts with `Tokenizer::tokenize_protocol_segment` because the HF tokenizers mark `<think>` / `</think>` `"special": false` (raw `encode` split them into 6 BPE subtokens and left the assistant in an unclosed thought state).
 - **Live HTTP (`serve --ctx 32768 --slots 1`):** `Qwen3.6-35B-A3B-UD-IQ4_XS` + `dflash-Qwen3.6-35B-A3B-Q8_0` reaches **`133.8 tok/s` E2E `T = 0.6` SSE** (`139.8` decode, `81.5 ms` TTFT), **`121.4 tok/s` `BurstEdit` E2E** (`2.11 s`), `2,195 ms -> 462 ms` 2-turn prefix cache (`cached = 4,096 / 4,520`), and native `get_weather` `<tool_call>`. `122B-A10B` HTTP 2-turn prefix cache: `10,807 ms -> 2,812 ms` (`cached = 4,096 / 4,522`), `26.7 tok/s` `T = 0.6` SSE, `24.9 tok/s` `BurstEdit`.
 - **`NVFP4` `M=1` is dequant-bound:** HF/GGUF `NVFP4` and `UD-IQ2_M` reach `173–208 GB/s` effective payload bandwidth per step (`74–89%` of the `233.5 GB/s` reference), vs `203–226 GB/s` (`87–97%`) for dense `Q8_0` / `IQ4_XS` / `UD-IQ4_XS`; `122B-A10B` HF `NVFP4` measures `237.3 GB/s` (`101.6%`), i.e. slightly above the 48-SM `uint4 __ldcs` microbenchmark.
+- **Multi-slot batching (`serve --slots 1..64` on CUDA `TP = 1`; single slot on Metal/Vulkan/`TP = 2`):** `Qwen35Cuda` decodes `B` rows in one `M = B` wave with a per-bucket CUDA graph (`B ∈ {2, 4, 8, 16, 32, 64}`; other widths run graphless, `Q35_NO_GRAPH=1` opts out and also disables the c=1 `M=1` decode graph), FP16 batched GDN state (`LUNATIC_GDN_FP16_STATE=0` forces FP32; `=1` flips the c=1 arena too), and a per-slot prompt snapshot that restores on an exact prompt extension (`LUNATIC_NO_BATCH_PREFIX=1` opts out). Prefill stays serial per slot, so TTFT grows with the burst. `--no-draft --ctx 32768`, `temperature: 0`, `128` output tokens, distinct `~170`-token prompts over `/v1/completions` SSE (`35B-A3B UD-IQ4_XS` at `--slots 16`, `122B-A10B` HF `NVFP4` at `--slots 8`):
+
+  | Checkpoint / `--slots` | C=1 | C=2 | C=4 | C=8 | C=16 | C=32 | C=64 |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | `35B-A3B UD-IQ4_XS` aggregate tok/s (`--slots 16`, else noted) | `81.9` | `131.2` | `204.4` | `293.3` | **`301.6`** | `365.0` *(32 slots)* | `469.9` *(64 slots, `ctx 16384`)* |
+  | `35B-A3B` mean TTFT | `105 ms` | `194 ms` | `379 ms` | `749 ms` | `1,490 ms` | `2,290 ms` | `5,397 ms` |
+  | `122B-A10B` HF `NVFP4` (`8` slots) aggregate tok/s | `19.5` | `22.2`* | `43.7`* | **`67.2`** | `70.7` *(2 waves)* | — | — |
+  | `122B-A10B` mean TTFT | `379 ms` | `731 ms` | `1,453 ms` | `2,918 ms` | `9,550 ms` | — | — |
+
+  `*` one greedy row hit EOS before `128` tokens, which reads low. `Q35_NO_GRAPH=1` (`C = 16`: `294.6 tok/s`) and `LUNATIC_GDN_FP16_STATE=0` (`276.4`) on the same server attribute the `269.1 → 301.6` gain mostly to the FP16 batched state. The single-slot path is untouched: a lone `35B-A3B` + MTP chat request (greedy, or sampled with a draft loaded; with a draft a sampled request only joins a wave once another is queued) decodes `114.2 tok/s` at `--slots 16` vs `114.5 tok/s` at `--slots 1` (`89.0 tok/s` with `--no-draft`), keeps its `4,096`-token interior prefix anchor across a 2-request batched wave (which clobbers the c=1 arena at `--slots 1`), and batched rows report `x-lunatic-prefix-reason: disabled` / `cached_tokens = 0` even on a per-slot snapshot hit (two interleaved `3.8K`-token conversations: turn-2/3 TTFT `1,863 ms` → `~100 ms`). Batched GEMM/MoE reduction order flips near ties: greedy completions matched serial `7/32` on a thinking prompt (`13/16` on a deterministic number-list prompt) with `32/32` rows answering their own prompt. Detail and commands: [`recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md`](../recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) section 7.
 
 ---
 
@@ -878,6 +888,35 @@ done
 ```
 
 For context, LocalMaxxing reports **162.2 / 126.5 tok/s** decode and **2,172.7 / 2,059.6 tok/s** prefill for single-3090 **muse-inference 0.1.0rc5** (`cuda-int4-text`, bundled DFlash-2, reasoning-v1 / code-v1). Those workloads differ from the code prompt and synthetic prefill here, so these numbers do not establish a head-to-head speedup.
+
+### 3a.1 Muse Glimmer 1.5 30B `Q8_0` on `2×` / `4×` RTX 3090 (`TP=2|4`, canonical-weight Split-K)
+
+`unsloth/Muse-Glimmer-1.5-30B-GGUF:Muse-Glimmer-1.5-30B-Q8_0.gguf` (`27.6 GiB` of weights) needs `--tp 2` or `--tp 4` on 24 GiB cards. It is a canonical `Q8_0` checkpoint, so it never enters the tiled `Q4_K` kernels: `M = 1` uses `qsc_gemv_q8_m1_cs`, verify uses `qsc_gemm_imma32_q8_m{8,16}_tc`, prefill uses `qsc_gemm_imma32_q8_{64x128,128x128}`. Two changes make that path fast on `sm_86`:
+
+1. **Q8 `BK=256` tensor-core tiles.** `qsc_gemm_imma32_coal_m_impl` now uses the full 256-weight superblock for `QSC_FMT_Q8` at `MAX_M <= 16` (`USE_BK256`); other formats and the `m=32` kernel are unchanged. This lifts the split-free `M=16` large-projection kernels: `6656x6656` `0.086 → 0.079 ms`, `9984x6656` `0.113 → 0.098 ms`.
+2. **Deterministic Split-K only on narrow projections.** `GlimmerRank::canonical_verify_split` splits the attention Q/K/V matrices (rows `<= 4096`) with `QscLinear::launch_verify_splitk` (`mode >> 16` FP32 partial planes + `qsc_splitk_reduce_f32`) while the split-free grid is small; the wide `attn_output` / FFN projections stay on the split-free kernel, which avoids near-tie argmax flips (`16/16` `verify_block16` on both TP sizes). `canonical_prefill_split` mirrors the tiled prefill Split-K plan for `m > 16`. A/B switches: `LUNATIC_GLIMMER_VERIFY_SPLIT=0`, `LUNATIC_GLIMMER_PREFILL_SPLIT=0`, `LUNATIC_GLIMMER_M1_SPLIT=0`.
+
+| `Q8_0` shape (TP=2 unless noted) | before | after | note |
+|---|---:|---:|---|
+| verify `attn_q`/`attn_gate` `2048×6656` (M=16) | `0.061 ms` | **`0.026 ms`** | split4 |
+| verify `attn_q`/`attn_gate` `1024×6656` (TP=4) | `0.057 ms` | **`0.017 ms`** | split8 |
+| verify `attn_k`/`attn_v` `128×6656` | `0.031 ms` | **`0.008 ms`** | split32 |
+| verify wide `6656×6656` / `9984×6656` (M=16) | `0.086 / 0.113 ms` | **`0.079 / 0.098 ms`** | split-free, `BK=256` |
+
+End-to-end on the same host (`ctx 8192`, `chunk 512`, `FP16` KV, 512-token BST prompt that generates exactly 511 tokens with the `Q8_0` drafter, `perf_glimmer`):
+
+| Config | Metric | Q8 first bring-up | Current | Change |
+|---|---|---:|---:|---:|
+| `TP=2` | `verify_block16` (M=16) | `34.75 ms` | **`28.33 ms`** | **1.23×** |
+| `TP=2` | `PP512` | `2,480 tok/s` | `2,487 tok/s` | ~1.0× |
+| `TP=2` | Decode `M=1` | `51.2 tok/s` | `51.5 tok/s` | ~1.0× |
+| `TP=2` | DFlash-2 `n-gen=512` | `217.7 tok/s` (`2.35 s`) | **`255.9 tok/s`** (`2.00 s`) | **1.18×** |
+| `TP=4` | `verify_block16` (M=16) | `27.31 ms` | **`24.15 ms`** | **1.13×** |
+| `TP=4` | `PP512` | `1,736 tok/s` | `1,734 tok/s` | ~1.0× |
+| `TP=4` | Decode `M=1` | `81.6 tok/s` | `82.1 tok/s` | ~1.0× |
+| `TP=4` | DFlash-2 `n-gen=512` | `236.9 tok/s` (`2.16 s`) | **`308.8 tok/s`** (`1.65 s`) | **1.30×** |
+
+`verify_block16` is per target-verify round; end-to-end DFlash includes draft/accept-length differences from FP reordering, so its speedups need not equal the per-round ratio. VRAM is `13.74 GiB/rank` at `TP=2` (`+4.81 GiB` draft/shortlist on rank 0) and `7.81 / 7.20 / 7.20 / 7.20 GiB` at `TP=4`. **Drafter caveat on `sm_86`:** `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf` loads but proposes almost nothing acceptable (`accepted 4 / 2310`, `1.03 tok/step`, `22.3 tok/s`); the canonical `Q8_0` drafter works and must be passed with `--draft` (`discover_glimmer_dflash` only auto-discovers a drafter containing a `Q4_K` tensor). Tests: `qsc_parity::qsc_coal_m_splitk_parity_and_determinism` (7 formats × `m = 4/5/7/8/9/16` × `split = 2/4/7`, deterministic and within `1e-4` of the split-free launch), `GLIMMER_TOY_Q8=1 glimmer_toy_parity` (covers `m = 1/4/15/16/17/32/63/64/65/129`), `glimmer_smoke::glimmer_q8_verify_splitk_bench` and `glimmer_q8_m1_splitk_bench` (`--ignored`), and `tp_tree_gather` at `TP=2/4` on the real `Q8_0` checkpoint. Recipe: [recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx3090.md](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx3090.md#q8_0-on-2--4-rtx-3090-tp--2--tp--4).
 
 ### 3b. Hybrid Multi-GPU `PP × TP` (`4×`–`8×` RTX 3090) & Qwen3.8-Flash-Next (`Q8_0`, 180B / 6B Active, `256K` Context)
 
@@ -1357,6 +1396,8 @@ Native Wave32 `16×16×16` FP16 WMMA kernels (`flint_attn_wmma`, `qwen4_mm_wmma`
 | **Inkling 2 Mini** (`UD-IQ4_XS`) | **`656.9 t/s`** (`pp2048`) | **`31.7–35.2 t/s`** DSpark (**`30.0 t/s`** `T=0.7` sampled, `+10.9%`) · **`203.9 t/s`** `c=48` | **`1.81 s`** / **`1.40 s`** | Wave32 `pipe_q8_m_rows`, coherent `HOST_CACHED` UMA logit readback, `LOG2E`/`exp2` + conditional `O`-rescale skip in `ink_attn_prefill_wmma` & `ink_attn` |
 | **Hy-MT3-1.8B** (`Hy-MT3-1.8B-Q4_K_M.gguf`) | **`1,815 t/s`** (`pp512`, INT8 WMMA) · **`1,707 t/s`** (`pp2048`) | **`54.4 t/s`** `c=1` (`46.6 t/s` @ 3.5K) · **`286.1–300.5 t/s`** `c=16` (`LUNATIC_HY_BATCH=16`) | **`0.20 s`** cold / **`0.11 s`** warm | **92.1–93.2% of raw DRAM ceiling** (`72.9–73.7 / 79.10 GB/s`); `Q6KP` screened LM head, GQA-4 split-K, segmented `eval_logits_batch` & shared-prefix batching — [`recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md`](../recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) |
 | **Muse Glimmer 1.5 30B** (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) | **`137.9 t/s`** (`pp512`, INT8 WMMA) | **`5.34 t/s`** plain (`M=1`, `96.7%` DRAM) · **`18.57 t/s`** DFlash-2 (`M=8`, `avg_accept=4.27`, **3.50×** over M=1) · **`16.27 t/s`** live HTTP | supported | **93.17% of raw DRAM ceiling** (`73.70 / 79.10 GB/s`) across full 57-layer speculative step (`14.69 GiB` @ `ctx=32768`, `Q8_0` KV); scales to `~50+ t/s` on 40-CU Strix Halo (`gfx1151`, `230 GB/s`); Vulkan prefill supports K-quants (Q2_K..Q6_K) only, IQ*/Q8 stay CUDA/Apple-only |
+
+**Muse Glimmer Vulkan parity checks (Radeon 890M, `Q4_K`, `--ctx 4096`):** live-KV prefix reuse restored `cached_tokens=67` on a second turn without DFlash and `cached_tokens=68` with DFlash; `systemone` shared-prefix batch works (`noul=0.981`, `team=billing`). A `"prediction"` `BurstEdit` request generated 24 tokens in `1.13 s` (48 cached) vs `4.53 s` plain (65 cached), identical output; DFlash greedy 24 tokens took `1.76 s`; sampled DFlash (`T=0.6, top_p=0.95, seed=42`) completed (`Hello`). Prefix reuse with DFlash requires the draft state to match the reused prefix. Not yet implemented on Vulkan: single-pass segmented `eval_logits_batch`, vision, and paged multi-slot KV.
 
 #### Muse Glimmer 1.5 30B + DFlash-2 Bandwidth Breakdown (AMD Radeon 890M `gfx1150`, `79.10 GB/s` raw read)
 
@@ -1881,6 +1922,25 @@ On the B390 above, the [greedy HTTP recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a
 
 The prototype kept block 40 resident, including 528 MiB of Q5_K expert projections, while streaming the 40 trunk layers. Sampled DRM GTT residency rose from about 3.29 to 4.02 GiB. This counter does not measure total RAM. Simply enabling MTP left the draft input zero after batched prefill. The prototype ran the missing MTP KV update and checked that all 32,768 bytes of the staged hidden state matched the trunk's final row. The shipping path now includes the MTP prefill steps in the streaming chunk graph and keeps the MTP layer's expert weights resident in the sidecar (verified on Radeon 890M: `spec drafted=12 accepted=12`, matching `--no-draft` output). This does not establish full KV or rollback correctness. See [Linux Vulkan streamed MTP design](./superpowers/specs/2026-12-25-linux-vulkan-streamed-mtp-design.md).
 
+**Qwen3.6-35B-A3B-MTP validation (Radeon 890M, 10 GiB scope, compact sidecar):** `Qwen3.6-35B-A3B-MTP-UD-IQ2_M.gguf` with `--ctx 1024 --moe-stream on --moe-cache-mb 2048` reached 16/16 accepted MTP rounds (`spec mtp proposed=1 accepted=1`) and matched `--no-draft` output with both `--n-draft 1` (`1,551 ms` vs `1,653 ms`, `non-pool` `3,095` vs `2,773 MiB`) and automatic MTP (`1,300 ms`). Multi-turn prefix cache with streamed MTP restored `cached_tokens=20` on Qwen3.6 and `cached_tokens=36` (plus `34` with `--slots 2` A→B→A) on Qwen4 bundled `O_DIRECT`, with MTP accepted and output parity vs `--no-draft`. Further streamed-MTP smoke checks on the same host: Qwen4 bundled `O_DIRECT` `--n-draft 2` ran greedy, `T=0.6` sampled and `"prediction"` requests with MTP (`drafted/accepted` 20/14, 20/14, 21/20); Qwen3.6 bundled `O_DIRECT` ran 16/16 accepted rounds with the same output; `LUNATIC_SPEC_AUTO=1` selected `Plain` then `Mtp` without errors.
+
+#### Streamed MTP three-trial check (AMD Radeon 890M, 10 GiB scope)
+
+Fresh `systemd-run --user --scope -p MemoryMax=10G -p MemorySwapMax=0` process per trial (3 trials), `--ctx 1024 --moe-stream on --moe-cache-mb 2048 --no-mmproj --no-moe-profile`, greedy (`temperature=0`, `reasoning_effort=none`), 48 output tokens from the prompt “List the numbers 1 through 40 separated by spaces.” `--n-draft 1` vs `--no-draft`. TTFT is server `first_ms`; decode is `(48 − 1) / (total − first)`.
+
+| Model / sidecar | Draft | Median TTFT | Median total | Decode tok/s | MTP accepted | `non-pool` |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B `UD-IQ4_XS` / compact | `--no-draft` | 516 ms | 2,766 ms | 20.9 | — | 4,536 MiB |
+| Qwen4-35B-A3B `UD-IQ4_XS` / compact | `--n-draft 1` | 505 ms | **2,040 ms** | **30.6** | 24/24 rounds | 4,680 MiB |
+| Qwen4-35B-A3B `UD-IQ4_XS` / bundled TTM + `O_DIRECT` | `--no-draft` | 1,283 ms | 4,866 ms | 13.1 | — | 4,536 MiB |
+| Qwen4-35B-A3B `UD-IQ4_XS` / bundled TTM + `O_DIRECT` | `--n-draft 1` | 1,262 ms | **3,984 ms** | **17.3** | 24/24 rounds | 4,680 MiB |
+| Qwen3.6-35B-A3B-MTP `UD-IQ2_M` / compact | `--no-draft` | 506 ms | 2,148 ms | 28.6 | — | 2,773 MiB |
+| Qwen3.6-35B-A3B-MTP `UD-IQ2_M` / compact | `--n-draft 1` | 504 ms | **1,635 ms** | **41.6** | 24/24 rounds | 3,095 MiB |
+| Qwen3.6-35B-A3B-MTP `UD-IQ2_M` / bundled TTM + `O_DIRECT` | `--no-draft` | 976 ms | 3,113 ms | 22.0 | — | 3,064 MiB |
+| Qwen3.6-35B-A3B-MTP `UD-IQ2_M` / bundled TTM + `O_DIRECT` | `--n-draft 1` | 983 ms | **2,575 ms** | **29.5** | 24/24 rounds | 3,386 MiB |
+
+The result is a controlled single-prompt smoke benchmark, not a general prose/code comparison; MTP wastes work on low-acceptance prompts. `non-pool` rises by the resident MTP layer and verify state (Qwen4 +144 MiB, Qwen3.6 +322 MiB).
+
 **DFlash-2 vs plain.** Python ranged from 17.39 to 23.32 tok/s with DFlash-2 versus 16.58–16.65 plain. Median total time fell from 4,466 to 3,589 ms on Python and 4,592 to 3,458 ms on JSON, but rose from 4,177 to 4,259 ms on prose. The SSD-cost prototype kept the existing adaptive policy but assigned fixed relative costs of 1, 1.68 and 2.85 to 2-, 4- and 8-row verification. It did not measure SSD speed online.
 
 **Smaller cache, exploratory only.** One instrumented process per mode, **512 MiB** of expert slots in a 10 GiB no-swap scope. Forcing all rows also bypassed the neural governor. Larger blocks can fetch more distinct experts even when the first proposal is rejected.
@@ -2032,6 +2092,35 @@ Long-context sweep & mid-context NIAH on the NVFP4 cache (`K = 2` default, greed
   - **M=1 decode** hits **85%** of GB10's zero-overhead weight-only LPDDR5x ceiling (`10.24 ms` vs `8.68 ms` floor at `K = 1`; `15.07 ms` vs `12.60 ms` at `K = 2`): `Q8` @ `98–102%`, `NVFP4` @ `90–94%` (merged same-format projection groups with deferred `part_scales`), `Q8P` screened `lm_head` @ `104%`, `d2_bf16_gemv_f32x` @ `90%`, `d2_ffn_down_sparse_q8` (`Q8_0` transposed `ReLU²`-sparse MLP), `d2_gdp_recur_m1` (`512` threads, `4.9 µs` L2-bound), `d2_adapter_up_add_q8` (fuses `EMIT` + `Q8` GEMV + `RESID`, eliminating 98 graph nodes/tok at `K = 2`), and `d2_attn_decode_hd128_g3` (`100%` of `233.5 GB/s` on f16 KV at `32K–256K`).
   - **Prefill** runs Blackwell `W4A4` `OMMA.16864` (~`180 TFLOPS`), fused bit-exact `d2_relu2_nvfp4_sm120` (>100% DRAM roof via L2), time-tiled `d2_gdp_conv` (`T = 32`, `92.5%` of DRAM roof), 256-thread `d2_gdp_recur_fast`, single-pass register-cached `DORY2_OP_RESID_NORM`, and 2-stage `cp.async.cg` direct-F16 `HMMA.16816` `gl_attn_prefill_tc` (identity gate).
   - See the [Dory 2.0 4B DGX Spark recipe](../recipes/dory2-4b/dory2-4b-dgx-spark.md).
+
+#### NVIDIA GeForce RTX 3090 (`sm_86`, 82 SMs, 24 GiB GDDR6X, `936 GB/s`)
+
+The same `crates/cuda/tests/dory2_real.rs` harness and checkpoints on one RTX 3090 (driver `620.70.10`, CUDA 13.5). Every projection is a canonical `QscLinear` on Ampere (`BF16` HMMA, `NVFP4` W4A8 `IMMA.16832`, `Q8_0`): the Blackwell-only NVFP4 repacking and `W4A4` prefill take no part.
+
+| Weights (VRAM @ 32K) | `K` | Prefill 512 / 4096 (tok/s) | `M = 1` decode full-logits / greedy HTTP (tok/s) | Cold / warm TTFT (ms) |
+|---|---:|---:|---:|---:|
+| BF16 GGUF (`11.6 GiB`) | `1` | `7,053` / **`7,556`** | **`124.8`** / **`127.3`** | `73` / `8` |
+| BF16 GGUF (`11.6 GiB`) | `2` | `4,823` / **`5,109`** | **`88.8`** / **`89.4`** | `106` / `12` |
+| BF16 GGUF (`11.6 GiB`) | `3` | `3,665` / **`3,871`** | **`68.8`** / **`69.2`** | `140` / `16` |
+| BF16 GGUF (`11.6 GiB`) | `4` | `3,023` / **`3,116`** | **`56.1`** / **`56.5`** | `169` / `19` |
+| NVFP4 cache (`6.8 GiB`) | `1` | `6,667` / **`6,973`** | **`209.7`** / **`231.7`** | `77` / `5` |
+| NVFP4 cache (`6.8 GiB`) | `2` | `4,585` / **`4,789`** | **`147.7`** / **`157.9`** | `112` / `8` |
+| NVFP4 cache (`6.8 GiB`) | `3` | `3,494` / **`3,641`** | **`113.7`** / **`119.3`** | `147` / `10` |
+| NVFP4 cache (`6.8 GiB`) | `4` | `2,823` / **`2,937`** | **`92.1`** / **`96.1`** | `181` / `13` |
+
+Greedy HTTP is `serve --ctx 8192`, `temperature: 0`, 256 thinking tokens, two runs per cell (spread under `2%`). NVFP4 decode is `1.7–1.8×` BF16 at every `K`; BF16 prefill is `1.1–1.4×` NVFP4 because Ampere runs NVFP4 through W4A8 `IMMA` (the GB10's `W4A4` path is Blackwell-only, which is why the GB10 prefills NVFP4 faster than the 3090 while decoding `2.3–2.4×` slower).
+
+Long-context sweep & mid-context NIAH on the NVFP4 cache over HTTP (`serve --ctx 131072`, greedy, needle at the middle of the prompt, 8-token answer):
+
+| `--ctx` | Prompt tokens | `K` | Prefill tok/s | TTFT | Decode @ ctx (tok/s) | NIAH |
+|---:|---:|---:|---:|---:|---:|---|
+| `131,072` | `7,291` | `2` | `4,493` | `1.6 s` | `129` | PASS |
+| `131,072` | `15,283` | `2` | `4,462` | `3.4 s` | `129` | PASS |
+| `131,072` | `31,285` | `2` / `4` | `4,092` / `2,521` | `7.6` / `12.4 s` | `124` / `92` | PASS |
+| `131,072` | `63,289` | `2` | `3,526` | `18.0 s` | `93` | PASS |
+| `131,072` | `127,297` | `2` | `2,720` | `46.8 s` | `69` | PASS |
+
+VRAM at `--ctx 131072` with the NVFP4 cache: `12.3 GiB`. The synthetic `crates/cuda/tests/dory2_cuda.rs` (11 tests) and `crates/serve/tests/dory2_cuda_serve.rs` pass unchanged on `sm_86`, and `dory2_cuda_real_greedy_vs_llama_fixture` matches **`288/288`** steps (`0` near ties, worst `|logprob err|` `0.0079`). See the [Dory 2.0 4B RTX 3090 recipe](../recipes/dory2-4b/dory2-4b-rtx3090.md).
 
 ### Dory 2.0 4B (`dory2`) on AMD Radeon 890M (RDNA 3.5 Vulkan)
 

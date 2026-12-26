@@ -109,6 +109,26 @@ mod dory2_quant_tests {
     }
 }
 
+/// Whether a sampled request may enter the CUDA multi-slot batcher when a draft head is loaded.
+/// Batched waves never use the draft, so only an engine whose batched arena exists
+/// (`Qwen35Tp1` with `LUNATIC_SLOTS >= 2`) can serve sampled rows beside a draft; a lone sampled
+/// request keeps the c=1 path (and its draft) until another request is queued.
+pub fn cuda_sampled_needs_batch(has_draft: bool, batched_sampling_with_draft: bool, queued_more: bool) -> bool {
+    !has_draft || (batched_sampling_with_draft && queued_more)
+}
+
+/// Take the admission slot for the next batched request from `free_slots`: the hinted slot when the
+/// engine has a per-slot prefix hit there, else the last free slot (the pre-existing order). A stale
+/// hint (not in `free_slots`) falls back to the last free slot instead of panicking.
+pub fn pick_batched_slot(free_slots: &mut Vec<usize>, hint: Option<usize>) -> usize {
+    if let Some(s) = hint {
+        if let Some(i) = free_slots.iter().position(|&x| x == s) {
+            return free_slots.remove(i);
+        }
+    }
+    free_slots.pop().expect("free batched slot")
+}
+
 #[cfg(feature = "cuda")]
 pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
@@ -163,6 +183,18 @@ impl CudaGraph {
             Self::NemotronH { runner, use_spec } => runner.has_mtp && *use_spec,
             Self::NemotronDecision(_) => false,
             Self::Hunyuan(_) | Self::Dory2(_) => false,
+        }
+    }
+    pub fn batched_sampling_with_draft(&self) -> bool {
+        match self {
+            Self::Engine(r) => r.batched_sampling_with_draft(),
+            _ => false,
+        }
+    }
+    pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
+        match self {
+            Self::Engine(r) => r.batched_slot_hint(ids, candidates),
+            _ => None,
         }
     }
     pub fn kv_fp8(&self) -> bool {
@@ -2399,7 +2431,17 @@ impl Engine {
                     gpu.device_local_heap_bytes(),
                 )?
             } else {
-                sidecar::Sidecar::open(&model.with_extension("qsc"))?
+                // Glimmer on Vulkan reads the sidecar too, but the `.qsc` CLI tools refuse
+                // Glimmer, so `serve` has to build a missing or stale sidecar itself.
+                let sc_path = model.with_extension("qsc");
+                let align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+                match sidecar::Sidecar::open(&sc_path) {
+                    Ok(s) if !s.needs_rebuild(&g) && s.header().align >= align => s,
+                    _ => {
+                        sidecar::build(&g, &sc_path, align)?;
+                        sidecar::Sidecar::open(&sc_path)?
+                    }
+                }
             };
             let tok = Arc::new(Tokenizer::from_gguf(&g)?);
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
@@ -2898,9 +2940,10 @@ impl Engine {
                         let stream_tag = if q4.moe_stream_stats().is_some() { "+moe-stream" } else { "" };
                         return format!("{rt} ({spec}+f16gdn{stream_tag})");
                     }
-                    if let ModelGraph::Qwen35(q35, _) = graph {
+                    if let ModelGraph::Qwen35(q35, nd) = graph {
                         if q35.moe_stream_stats().is_some() {
-                            return format!("{rt} (qwen35moe+moe-stream)");
+                            let mtp = if q35.has_mtp && *nd > 0 { "+mtp" } else { "" };
+                            return format!("{rt} (qwen35moe+moe-stream{mtp})");
                         }
                     }
                     if let ModelGraph::Inkling(_, ds) = graph {
@@ -2944,12 +2987,14 @@ impl Engine {
                             return format!("vulkan (dflash2+burst{stream_tag})");
                         }
                         if !stream_tag.is_empty() {
-                            return "vulkan (moe-stream)".into();
+                            let mtp = if q4.has_mtp && *nd > 0 { "+mtp" } else { "" };
+                            return format!("vulkan (moe-stream{mtp})");
                         }
                     }
-                    if let ModelGraph::Qwen35(q35, _) = graph {
+                    if let ModelGraph::Qwen35(q35, nd) = graph {
                         if q35.moe_stream_stats().is_some() {
-                            return "vulkan (qwen35moe+moe-stream)".into();
+                            let mtp = if q35.has_mtp && *nd > 0 { "+mtp" } else { "" };
+                            return format!("vulkan (qwen35moe+moe-stream{mtp})");
                         }
                     }
                     if let ModelGraph::NemotronH(nh, use_mtp) = graph {
@@ -2994,6 +3039,18 @@ impl Engine {
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph: r, .. } => r.has_draft(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    /// Sampled rows may be batched beside a loaded draft only when the CUDA batched arena exists.
+    pub fn batched_sampling_with_draft(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { .. } => false,
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { graph: r, .. } => r.batched_sampling_with_draft(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -3542,6 +3599,8 @@ impl Engine {
                 ModelGraph::Hunyuan(hy) => hy.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
                 ModelGraph::NemotronH(nh, _) => nh.prime_prefix(gpu, prefix, true),
                 ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix, dspark.as_mut()),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(gl, _) => gl.prime_prefix(g.as_ref().expect("gguf"), gpu, prefix),
                 _ => Ok(0),
             },
             #[cfg(feature = "cuda")]
@@ -3573,6 +3632,8 @@ impl Engine {
                 ModelGraph::Hunyuan(hy) => hy.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
                 ModelGraph::NemotronH(nh, _) => nh.prime_prefix(gpu, prefix, true),
                 ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix, dspark.as_mut()),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(gl, _) => gl.prime_prefix(g.as_ref().expect("gguf"), gpu, prefix),
                 _ => Ok(0),
             },
             #[cfg(feature = "cuda")]
@@ -3605,7 +3666,10 @@ impl Engine {
                 ModelGraph::Dory2(d) => d.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g.as_ref().expect("gguf"), gpu, ids)?, 0)),
+                ModelGraph::GlimmerVk(gl, _) => {
+                    let logits = gl.eval_logits(g.as_ref().expect("gguf"), gpu, ids)?;
+                    Ok((logits, gl.last_prefix_report().restored_tokens))
+                }
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => hy.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
                 ModelGraph::NemotronH(nh, _) => nh.eval_logits(gpu, ids),
@@ -3640,7 +3704,9 @@ impl Engine {
                 ModelGraph::NemotronH(nh, _) => return nh.eval_logits_batch(gpu, prefix, suffixes),
                 ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) => {}
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(..) => {} // sequential fallback below
+                ModelGraph::GlimmerVk(gl, _) => {
+                    return gl.eval_logits_batch(g.as_ref().expect("gguf"), gpu, prefix, suffixes)
+                }
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => return hy.eval_logits_batch(gpu, g.as_ref().expect("gguf"), prefix, suffixes),
                 #[cfg(target_os = "macos")]
@@ -3826,7 +3892,9 @@ impl Engine {
                     prefix_cache::PrefixReport::disabled(prompt_tokens)
                 }
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(..) | ModelGraph::Hunyuan(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
+                ModelGraph::GlimmerVk(gl, _) => gl.last_prefix_report(),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::Hunyuan(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Neutrino(n) => n.last_prefix.clone(),
                 #[cfg(target_os = "macos")]
@@ -3862,7 +3930,7 @@ impl Engine {
                 }
                 ModelGraph::NemotronDecision { .. } => 0,
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(..) => 0,
+                ModelGraph::GlimmerVk(gl, df2) => gl.reusable_prefix_len_with_draft(ids, df2.is_some()),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => ids.len().saturating_sub(hy.uncached_tokens(ids)),
                 #[cfg(target_os = "macos")]
@@ -4164,9 +4232,39 @@ impl Engine {
                         }
                         #[cfg(not(target_os = "macos"))]
                         ModelGraph::GlimmerVk(gl, df2) => {
-                            publish_cached_out(cached_out, 0);
+                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            cached = gl.reusable_prefix_len_with_draft(ids, df2.is_some());
+                            publish_cached_out(cached_out, cached);
                             let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
-                            let _ = gl.generate_stream(g.as_ref().expect("gguf"), sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
+                            let mut auto_views: Vec<Vec<u32>> = Vec::new();
+                            let eff_views: &[Vec<u32>] = if greedy
+                                && shadow_views.is_empty()
+                                && model::suffix::suffix_enabled()
+                                && ids.len() >= 32
+                            {
+                                if let Ok(txt) = self.tok.decode(ids) {
+                                    auto_views = model::suffix::build_shadow_texts(&txt)
+                                        .into_iter()
+                                        .filter_map(|s| self.tok.encode(&s).ok())
+                                        .collect();
+                                }
+                                &auto_views
+                            } else {
+                                shadow_views
+                            };
+                            let _ = gl.generate_stream(
+                                g.as_ref().expect("gguf"),
+                                sc_ref,
+                                gpu,
+                                df2.as_mut(),
+                                ids,
+                                max_new,
+                                sample,
+                                prediction_tokens,
+                                eff_views,
+                                &mut s,
+                            )?;
+                            cached = gl.last_prefix_report().restored_tokens;
                         }
                         ModelGraph::NemotronH(nh, use_mtp) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
@@ -5298,7 +5396,9 @@ pub fn drain_generation_queue(
 
         // Single-request fast path: preserves full DSpark/MTP spec + prefix caching on `c = 1`.
         // On CUDA `--slots > 1` with `temp > 0`, only enter continuous batching early when `q_len == 1`
-        // if there is no draft head AND no reusable cached prefix (never discard a prefix hit!).
+        // if there is no draft head AND no reusable cached prefix (never discard a prefix hit!), and
+        // with a draft the sampled arm only fires once another request is queued (a lone request
+        // stays on c=1 with its draft and prefix anchors).
         let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_inkling) = {
             let mut q = queue.lock().unwrap();
             // Drop dead (disconnected/cancelled) entries before counting so a lone live request
@@ -5314,7 +5414,7 @@ pub fn drain_generation_queue(
                 {
                     matches!(&eng.backend, Backend::Cuda { .. })
                         && max_slots > 1
-                        && !eng.has_draft()
+                        && cuda_sampled_needs_batch(eng.has_draft(), eng.batched_sampling_with_draft(), q.len() > 1)
                         && q.front().is_some_and(|r| {
                             r.sample.is_some() && eng.reusable_prefix_len(&r.ids) == 0
                         })
@@ -5829,7 +5929,8 @@ pub fn drain_generation_queue(
                             continue;
                         }
                         publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
-                        let sl = free_slots.pop().unwrap();
+                        let hint = runner.batched_slot_hint(req.ids.as_slice(), &free_slots);
+                        let sl = pick_batched_slot(&mut free_slots, hint);
                         to_admit.push((sl, req));
                     }
                 }

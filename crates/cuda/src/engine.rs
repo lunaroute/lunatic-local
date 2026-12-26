@@ -2763,13 +2763,15 @@ impl CudaEngine {
             ),
             Self::Glimmer(r) => r.backend_summary(),
             Self::GlimmerTp1(r) => format!(
-                "cuda {}, muse-glimmer q4_k {}",
+                "cuda {}, muse-glimmer {} {}",
                 self.device_summary(),
+                r.quant_label(),
                 if r.has_dflash() { r.dflash_summary().unwrap_or_default() } else { "plain m=1".into() }
             ),
             Self::GlimmerTpN(g) => format!(
-                "cuda {}, muse-glimmer q4_k {}",
+                "cuda {}, muse-glimmer {} {}",
                 self.device_summary(),
+                g.quant_label(),
                 if g.has_dflash() { g.dflash_summary().unwrap_or_default() } else { "plain m=1".into() }
             ),
         }
@@ -2917,6 +2919,23 @@ impl CudaEngine {
         }
     }
 
+    /// Whether batched decode waves can serve sampled rows while a draft head is loaded
+    /// (only `Qwen35Tp1` with a batched arena; the draft stays on the c=1 path).
+    pub fn batched_sampling_with_draft(&self) -> bool {
+        match self {
+            Self::Qwen35Tp1 { runner, .. } => runner.batched_sampling_with_draft(),
+            _ => false,
+        }
+    }
+
+    /// Free batched slot whose cached prompt is the longest usable prefix of `ids` (`Qwen35Tp1` only).
+    pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
+        match self {
+            Self::Qwen35Tp1 { runner, .. } => runner.batched_slot_hint(ids, candidates),
+            _ => None,
+        }
+    }
+
     pub fn kv_fp8(&self) -> bool {
         match self {
             Self::InklingTp1(r) => r.kv_fp8(),
@@ -2937,6 +2956,7 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.num_slots(),
             Self::InklingTpN(tp) => tp.rank0.num_slots(),
+            Self::Qwen35Tp1 { runner, .. } => runner.num_slots(),
             _ => 1,
         }
     }
@@ -4333,6 +4353,7 @@ impl CudaEngine {
                 let r1 = tp.wait_ok();
                 r0.and(r1)
             }
+            Self::Qwen35Tp1 { runner, .. } => runner.reset_seq_slot(slot),
             _ => self.reset(),
         }
     }
@@ -4354,7 +4375,8 @@ impl CudaEngine {
                 r1?;
                 r0
             }
-            _ => bail!("multi-slot ragged prefill is only supported on InklingCuda"),
+            Self::Qwen35Tp1 { runner, .. } => runner.prefill_ragged_slots(reqs),
+            _ => bail!("multi-slot ragged prefill is only supported on InklingCuda and Qwen35Cuda"),
         }
     }
 
@@ -4379,7 +4401,8 @@ impl CudaEngine {
                 r1?;
                 r0
             }
-            _ => bail!("multi-slot batched decode is only supported on InklingCuda"),
+            Self::Qwen35Tp1 { runner, .. } => runner.step_batched_slots(slots, toks, pos, samp),
+            _ => bail!("multi-slot batched decode is only supported on InklingCuda and Qwen35Cuda"),
         }
     }
 }

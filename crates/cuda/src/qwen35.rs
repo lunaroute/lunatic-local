@@ -11,7 +11,8 @@ use crate::params::{FlintElemArgs, FlintMoeArgs, Ink2VocabRedArgs, Q4ArgmaxArgs,
 use crate::qsc_cuda::{pdl_cfg, QscLinear, QscMoeExperts, QscMoeScratch};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
+    copy_dtod_async, memset_zero_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig,
+    MemBuffer, Sm, Stream,
 };
 use crate::tp::{Tp2Comm, TpBulkMode, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::upload_f32s;
@@ -29,6 +30,14 @@ const Q35_SPLIT_K: usize = 16;
 /// Upper bound for the dense decode attention Split-K (long-context TP=2 needs ~128 CTAs to fill the GPU).
 const Q35_MAX_SPLIT_K: usize = 64;
 const Q35_STATE_SLOTS: usize = 5;
+/// Upper bound on the batched-arena slot count (`LUNATIC_SLOTS` clamp, `row_slot`/`row_pos` buffer cap).
+pub const MAX_BATCH_ROWS: usize = 64;
+/// Batched decode wave sizes that get a captured CUDA graph (per `(B, greedy)` bucket); any other `B`
+/// runs the trunk body directly on every step.
+const BATCH_GRAPH_BUCKETS: [usize; 6] = [2, 4, 8, 16, 32, 64];
+/// Shortest cached batched-slot prompt that is worth a prefix restore (a snapshot copy of the GDN state
+/// costs more than prefilling a handful of tokens).
+const Q35_BATCH_PREFIX_MIN: usize = 16;
 
 /// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB),
 /// keep FP16 KV up to `128K` on `>= 80 GiB` cards (e.g. 96 GiB RTX PRO 6000),
@@ -1062,6 +1071,9 @@ struct Qwen35Scratch {
     d_row_sample_temps: DeviceBuffer,
     d_row_sample_seeds: DeviceBuffer,
     d_row_sample_out: DeviceBuffer,
+    // Batched-wave per-row slot / logical position (`MAX_BATCH_ROWS` rows)
+    d_row_slot: DeviceBuffer,
+    d_row_pos: DeviceBuffer,
     // MTP scratch
     d_mtp_tok: DeviceBuffer,
     d_mtp_frame: DeviceBuffer,
@@ -1079,8 +1091,12 @@ impl Qwen35Scratch {
         local_cfg: &Qwen35CudaConfig,
         max_rows: usize,
         local_vocab: usize,
+        batch_rows: usize,
     ) -> Result<Self> {
         let alloc = |bytes: usize| DeviceBuffer::alloc(ctx, align256(bytes.max(16)));
+        // `batch_rows` (`MAX_BATCH_ROWS` with a batched arena, else the c=1 `M <= 4` verify path) sizes
+        // the head/sample buffers; c=1 DFlash verification still samples up to 16 rows.
+        let sample_rows = batch_rows.max(16);
         let e = full_cfg.n_embd as usize;
         let nh = local_cfg.head_count as usize;
         let nkv = local_cfg.head_count_kv as usize;
@@ -1111,10 +1127,11 @@ impl Qwen35Scratch {
             d_gate: alloc(max_rows * nh * hd * 4)?,
             d_k: alloc(max_rows * nkv * hd * 4)?,
             d_v: alloc(max_rows * nkv * hd * 4)?,
-            // Split-K attention partials are only consumed by the `m <= 4` decode/verify paths (prefill
-            // uses `q4_qsa_prefill_tc`, which writes `out_bf16`/`out_q8` directly).
-            d_part_o: alloc(max_rows.min(4) * Q35_MAX_SPLIT_K * nh * hd * 4)?,
-            d_part_ml: alloc(max_rows.min(4) * Q35_MAX_SPLIT_K * nh * 8)?,
+            // Split-K attention partials are consumed by the `m <= 4` decode/verify paths (prefill uses
+            // `q4_qsa_prefill_tc`, which writes `out_bf16`/`out_q8` directly) and by batched waves up to
+            // `batch_rows * Q35_SPLIT_K` (batched attention clamps `split_k` to `Q35_SPLIT_K`).
+            d_part_o: alloc((max_rows.min(4) * Q35_MAX_SPLIT_K).max(batch_rows * Q35_SPLIT_K) * nh * hd * 4)?,
+            d_part_ml: alloc((max_rows.min(4) * Q35_MAX_SPLIT_K).max(batch_rows * Q35_SPLIT_K) * nh * 8)?,
             d_attn_bf16: alloc(max_rows * nh * hd * 2)?,
             d_attn_q8: alloc(max_rows * nh * hd)?,
             d_attn_ds: alloc(max_rows * (nh * hd / 16) * 8)?,
@@ -1129,15 +1146,19 @@ impl Qwen35Scratch {
             d_ffn_bf16: alloc(max_rows * lff * 2)?,
             d_ffn_q8: alloc(max_rows * lff)?,
             d_ffn_ds: alloc(max_rows * (lff / 16).max(1) * 8)?,
-            d_logits: alloc(4 * local_vocab * 4)?,
-            d_am_vals: alloc(4 * 64 * 4)?,
-            d_am_idxs: alloc(4 * 64 * 4)?,
-            d_argmax: alloc(64)?,
+            // `batch_rows` rows: batched decode waves run up to `MAX_BATCH_ROWS` independent rows through
+            // the head, screened argmax (chunked in 16-row screen chunks) and `ink2_sample_rows_f32`.
+            d_logits: alloc(batch_rows * local_vocab * 4)?,
+            d_am_vals: alloc(batch_rows * 64 * 4)?,
+            d_am_idxs: alloc(batch_rows * 64 * 4)?,
+            d_argmax: alloc(batch_rows * 4)?,
             d_q6kp_xabs: alloc(16 * (e / 16).max(1) * 4)?,
             d_q6kp_meta: alloc(16 * 32)?,
-            d_row_sample_temps: alloc(16 * 16)?,
-            d_row_sample_seeds: alloc(16 * 8)?,
-            d_row_sample_out: alloc(16 * 4)?,
+            d_row_sample_temps: alloc(sample_rows * 16)?,
+            d_row_sample_seeds: alloc(sample_rows * 8)?,
+            d_row_sample_out: alloc(sample_rows * 4)?,
+            d_row_slot: alloc(batch_rows * 4)?,
+            d_row_pos: alloc(batch_rows * 4)?,
             d_mtp_tok: alloc(16)?,
             d_mtp_frame: alloc(16)?,
             // Batched MTP KV priming (`prime_mtp_kv_batch`) runs the whole `nextn` block over a prefill chunk,
@@ -1158,6 +1179,15 @@ struct Q35PrefixSlot {
     d_gdn_copy: DeviceBuffer,
     d_mtp_h_last: Option<DeviceBuffer>,
     df_kv_copy: Option<crate::dflash::DFlashKvSnapshot>,
+}
+
+/// Per batched-slot snapshot of the arena GDN conv + recurrent state taken after that slot's last
+/// prefill, so a follow-up turn whose prompt extends `tokens` restores it and prefills only the suffix.
+/// The slot's KV `[0..tokens.len())` stays in the batched arena KV and is reused without a copy.
+struct Q35BatchSlotCache {
+    tokens: Vec<u32>,
+    conv_copy: DeviceBuffer,
+    gdn_copy: DeviceBuffer,
 }
 
 struct Q35DFlashState {
@@ -1218,6 +1248,18 @@ pub struct Qwen35Cuda {
     next_prefix_evict: usize,
     prompt_hints: prefix_cache::PromptHints,
     last_prefix_report: prefix_cache::PrefixReport,
+    // Optional multi-slot batched arena (`LUNATIC_SLOTS >= 2`, TP = 1): own KV, GDN conv and GDN state
+    // so a batched wave never touches the c=1 buffers above. `n_batch_slots == 0` allocates nothing.
+    n_batch_slots: usize,
+    gdn_fp16_batch: bool,
+    gdn_slot_bytes_batch: usize,
+    kv_slot_stride_batch: i64,
+    d_conv_batch: Option<DeviceBuffer>,
+    d_gdn_batch: Option<DeviceBuffer>,
+    d_kv_batch: Option<DeviceBuffer>,
+    // One prefix snapshot per batched slot (empty when `LUNATIC_NO_BATCH_PREFIX=1` or `--slots 1`).
+    batch_cache: Vec<Q35BatchSlotCache>,
+    last_batch_prefix_hit: usize,
     // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
     dflash: Option<Q35DFlashState>,
     // Captured CUDA Graphs
@@ -1227,6 +1269,12 @@ pub struct Qwen35Cuda {
     m1_warmed: [bool; 2],
     verify_warmed: [bool; 3],
     verify_logits_warmed: [bool; 3],
+    // Batched decode waves (`(B, greedy)` bucket -> captured trunk). The per-step row writes
+    // (`d_row_slot` / `d_row_pos` / `d_tokens` / `d_frame`) stay outside the graph, so a replay reads
+    // the fresh rows from the same device pointers.
+    graph_batch: std::collections::HashMap<(usize, bool), GraphExec>,
+    graph_batch_seen: std::collections::HashSet<(usize, bool)>,
+    graph_batch_failed: std::collections::HashSet<(usize, bool)>,
     last_head_row0: usize,
     vram_baseline_free: usize,
 }
@@ -1238,6 +1286,40 @@ enum Head {
     VerifyAll,
     LastLogits,
     AllLogits,
+    /// Per-row greedy argmax over all `m` rows (batched decode wave, full logits then argmax).
+    AllArgmax,
+}
+
+/// Which KV / GDN-state arena `launch_trunk_body_ex` runs against: the c=1 buffers, the batched arena
+/// for one serial sequence in a batched slot (prefill), or the batched arena for `m` independent rows
+/// (a decode wave, addressed per row through `d_row_slot` / `d_row_pos`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Q35Arena {
+    C1,
+    Batch,
+    BatchRows,
+}
+
+/// `LUNATIC_SLOTS` -> batched slot count: `0` on `TP = 2`, `0` for unset / `1` / unparsable, else `2..=MAX_BATCH_ROWS`.
+fn parse_batch_slots(tp: bool, raw: Option<&str>) -> usize {
+    if tp {
+        return 0;
+    }
+    match raw.and_then(|v| v.parse::<usize>().ok()) {
+        Some(v) if v >= 2 => v.min(MAX_BATCH_ROWS),
+        _ => 0,
+    }
+}
+
+/// Load-time fit check for the multi-slot batched arena: its KV, conv and GDN state (`need`) must leave
+/// `2 GiB` of headroom for the c=1 arena's remaining allocations, prefix anchors and scratch, so an
+/// oversized `LUNATIC_SLOTS` fails here with both numbers instead of a mid-allocation OOM.
+fn ensure_batch_fits(n_batch_slots: usize, ctx_aligned: usize, need: usize, avail: usize) -> Result<()> {
+    ensure!(
+        avail > need + 2 * (1usize << 30),
+        "LUNATIC_SLOTS={n_batch_slots} at ctx {ctx_aligned} needs {need} B of batched KV/state, only {avail} B free"
+    );
+    Ok(())
 }
 
 fn q35_effective_free(ctx: &Context, sm: Sm, dev: Device) -> usize {
@@ -1470,6 +1552,14 @@ impl Qwen35Cuda {
             }
         };
         let has_mtp = weights.mtp.is_some();
+        let n_batch_slots = {
+            let raw = std::env::var("LUNATIC_SLOTS").ok();
+            let n = parse_batch_slots(tp_ep.is_some(), raw.as_deref());
+            if tp_ep.is_some() && raw.is_some() {
+                eprintln!("Qwen35 CUDA: LUNATIC_SLOTS is ignored at TP=2");
+            }
+            n
+        };
         let n_slots = if has_mtp || tp_ep.is_none() { Q35_STATE_SLOTS } else { 1 };
         let n_gdn = full_cfg.n_gdn_layers();
         let n_attn = full_cfg.n_attn_layers();
@@ -1479,13 +1569,18 @@ impl Qwen35Cuda {
         let nkv = local_cfg.head_count_kv as usize;
         let hd = local_cfg.head_dim as usize;
 
-        let gdn_fp16 = match std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() {
-            Some("1") | Some("true") => true,
-            Some("0") | Some("false") => false,
-            _ => default_qwen35_gdn_fp16(total_vram, free_after_weights, tp_size),
+        let gdn_fp16_env = match std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() {
+            Some("1") | Some("true") => Some(true),
+            Some("0") | Some("false") => Some(false),
+            _ => None,
         };
+        let gdn_fp16 = gdn_fp16_env.unwrap_or_else(|| default_qwen35_gdn_fp16(total_vram, free_after_weights, tp_size));
+        // The batched arena defaults to FP16 GDN state whenever it exists; `LUNATIC_GDN_FP16_STATE`
+        // overrides both arenas.
+        let gdn_fp16_batch = gdn_fp16_env.unwrap_or(n_batch_slots > 0);
         let conv_slot_bytes = (n_gdn * cd * 3 * 4).max(16);
         let gdn_slot_bytes = (n_gdn * nv * ds * ds * if gdn_fp16 { 2 } else { 4 }).max(16);
+        let gdn_slot_bytes_batch = (n_gdn * nv * ds * ds * if gdn_fp16_batch { 2 } else { 4 }).max(16);
         let d_conv_state = DeviceBuffer::alloc(&ctx, conv_slot_bytes * n_slots)?;
         let d_gdn_state = DeviceBuffer::alloc(&ctx, gdn_slot_bytes * n_slots)?;
         d_conv_state.zero()?;
@@ -1495,6 +1590,51 @@ impl Qwen35Cuda {
         let kv_bytes = (n_attn * ctx_aligned * 2 * nkv * kv_head_u32 * 4).max(16);
         let d_kv_cache = DeviceBuffer::alloc(&ctx, kv_bytes)?;
         d_kv_cache.zero()?;
+
+        // Multi-slot batched arena: its own KV, conv and GDN state, sized `n_batch_slots` slots, plus one
+        // per-slot prefix snapshot (a second copy of that slot's conv + GDN state).
+        let batch_prefix_cache = n_batch_slots > 0 && !env_flag("LUNATIC_NO_BATCH_PREFIX");
+        let (d_conv_batch, d_gdn_batch, d_kv_batch, kv_slot_stride_batch) = if n_batch_slots > 0 {
+            let per_slot = kv_bytes
+                + conv_slot_bytes
+                + gdn_slot_bytes_batch
+                + if batch_prefix_cache { conv_slot_bytes + gdn_slot_bytes_batch } else { 0 };
+            let need = n_batch_slots * per_slot;
+            let avail = q35_effective_free(&ctx, sm, dev);
+            if avail == 0 {
+                eprintln!("Qwen35 CUDA: free memory unknown; skipping LUNATIC_SLOTS={n_batch_slots} fit check");
+            } else {
+                ensure_batch_fits(n_batch_slots, ctx_aligned, need, avail)?;
+            }
+            let conv = DeviceBuffer::alloc(&ctx, conv_slot_bytes * n_batch_slots)
+                .with_context(|| format!("multi-slot arena conv state {n_batch_slots} x {conv_slot_bytes} B"))?;
+            let gdn = DeviceBuffer::alloc(&ctx, gdn_slot_bytes_batch * n_batch_slots)
+                .with_context(|| format!("multi-slot arena GDN state {n_batch_slots} x {gdn_slot_bytes_batch} B"))?;
+            let kv = DeviceBuffer::alloc(&ctx, kv_bytes * n_batch_slots)
+                .with_context(|| format!("multi-slot arena KV {n_batch_slots} x {kv_bytes} B (ctx {ctx_aligned})"))?;
+            conv.zero()?;
+            gdn.zero()?;
+            kv.zero()?;
+            let stride = (kv_bytes / 4) as i64;
+            eprintln!(
+                "Qwen35 CUDA: multi-slot arena {n_batch_slots} slot(s), KV stride {stride} u32, prefix cache {}",
+                if batch_prefix_cache { "on" } else { "off" }
+            );
+            (Some(conv), Some(gdn), Some(kv), stride)
+        } else {
+            (None, None, None, 0)
+        };
+        let n_cache_slots = if batch_prefix_cache { n_batch_slots } else { 0 };
+        let mut batch_cache = Vec::with_capacity(n_cache_slots);
+        for _ in 0..n_cache_slots {
+            batch_cache.push(Q35BatchSlotCache {
+                tokens: Vec::new(),
+                conv_copy: DeviceBuffer::alloc(&ctx, conv_slot_bytes)
+                    .context("multi-slot prefix cache conv snapshot")?,
+                gdn_copy: DeviceBuffer::alloc(&ctx, gdn_slot_bytes_batch)
+                    .context("multi-slot prefix cache GDN snapshot")?,
+            });
+        }
 
         let d_mtp_kv_cache = if has_mtp {
             let b = (ctx_aligned * 2 * nkv * kv_head_u32 * 4).max(16);
@@ -1543,7 +1683,15 @@ impl Qwen35Cuda {
             });
         }
 
-        let scratch = Qwen35Scratch::allocate(&ctx, &full_cfg, &local_cfg, eff_chunk, weights.local_vocab)?;
+        let batch_rows = if n_batch_slots > 0 { MAX_BATCH_ROWS } else { 4 };
+        let scratch = Qwen35Scratch::allocate(
+            &ctx,
+            &full_cfg,
+            &local_cfg,
+            eff_chunk,
+            weights.local_vocab,
+            batch_rows,
+        )?;
         let stream_comm = Stream::new(&ctx, 0)?;
         let ev_comm_go = Event::new_disable_timing(&ctx)?;
         let ev_comm_go2 = Event::new_disable_timing(&ctx)?;
@@ -1588,6 +1736,15 @@ impl Qwen35Cuda {
             next_prefix_evict: 0,
             prompt_hints: prefix_cache::PromptHints::default(),
             last_prefix_report: prefix_cache::PrefixReport::default(),
+            n_batch_slots,
+            gdn_fp16_batch,
+            gdn_slot_bytes_batch,
+            kv_slot_stride_batch,
+            d_conv_batch,
+            d_gdn_batch,
+            d_kv_batch,
+            batch_cache,
+            last_batch_prefix_hit: 0,
             dflash: None,
             graph_m1: [None, None],
             graph_verify: [None, None, None],
@@ -1595,6 +1752,9 @@ impl Qwen35Cuda {
             m1_warmed: [false; 2],
             verify_warmed: [false; 3],
             verify_logits_warmed: [false; 3],
+            graph_batch: std::collections::HashMap::new(),
+            graph_batch_seen: std::collections::HashSet::new(),
+            graph_batch_failed: std::collections::HashSet::new(),
             last_head_row0: 0,
             vram_baseline_free: free_before,
         })
@@ -1683,6 +1843,9 @@ impl Qwen35Cuda {
                 self.m1_warmed = [false; 2];
                 self.verify_warmed = [false; 3];
                 self.verify_logits_warmed = [false; 3];
+                self.graph_batch.clear();
+                self.graph_batch_seen.clear();
+                self.graph_batch_failed.clear();
                 None
             }
         } else {
@@ -1753,6 +1916,63 @@ impl Qwen35Cuda {
             ps.df_kv_copy = None;
         }
         Ok(())
+    }
+
+    /// Batched-arena slot count (`1` when `LUNATIC_SLOTS` is unset). A wave is also capped at `chunk`
+    /// rows (the non-head scratch is `chunk`-rowed), so never advertise more slots than one wave serves.
+    pub fn num_slots(&self) -> usize {
+        self.n_batch_slots.min(self.chunk).max(1)
+    }
+
+    /// Whether batched decode waves can serve sampled rows while a draft head is loaded (the batched
+    /// arena never uses the draft; the draft stays on the c=1 path).
+    pub fn batched_sampling_with_draft(&self) -> bool {
+        self.n_batch_slots > 0
+    }
+
+    /// Length of the longest prefix of the most recent batched prefill that was restored from
+    /// `batch_cache` (`0` = the prompt was prefilled in full).
+    pub fn last_batch_prefix_hit(&self) -> usize {
+        self.last_batch_prefix_hit
+    }
+
+    /// The free slot in `candidates` whose cached prompt is the longest non-empty proper prefix of `ids`
+    /// (`>= Q35_BATCH_PREFIX_MIN` tokens), so its batched prefill can restore the snapshot and process
+    /// only the suffix. `None` when no candidate has a usable prefix.
+    pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
+        candidates
+            .iter()
+            .filter_map(|&slot| {
+                let cached = &self.batch_cache.get(slot)?.tokens;
+                (cached.len() >= Q35_BATCH_PREFIX_MIN && ids.len() > cached.len() && ids.starts_with(cached))
+                    .then_some((slot, cached.len()))
+            })
+            .max_by_key(|&(_, len)| len)
+            .map(|(slot, _)| slot)
+    }
+
+    pub fn slot_ctx_cap(&self) -> usize {
+        self.ctx_cap
+    }
+
+    /// Zero batched-arena `slot`'s GDN conv + recurrent state. On a single-slot engine (`--slots 1`) this
+    /// is the old `reset()` (`n_batch_slots == 0` allocates no arena).
+    pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
+        if self.n_batch_slots == 0 {
+            ensure!(slot == 0, "slot {slot} >= num_slots 1");
+            return self.reset();
+        }
+        ensure!(slot < self.n_batch_slots, "slot {slot} >= num_slots {}", self.n_batch_slots);
+        self.ctx.bind()?;
+        let conv = self.d_conv_batch.as_ref().expect("batched arena conv");
+        let gdn = self.d_gdn_batch.as_ref().expect("batched arena GDN");
+        memset_zero_async(conv.ptr() + (slot * self.conv_slot_bytes) as u64, self.conv_slot_bytes, &self.stream)?;
+        memset_zero_async(
+            gdn.ptr() + (slot * self.gdn_slot_bytes_batch) as u64,
+            self.gdn_slot_bytes_batch,
+            &self.stream,
+        )?;
+        self.stream.synchronize()
     }
 
     /// Empty the live working state for a cold start while keeping every `prefix_slots` anchor tag
@@ -1997,12 +2217,29 @@ impl Qwen35Cuda {
         Ok(())
     }
 
+    /// Batched-arena frame for a serial prefill into `slot`: `[pos0, slot, n_slots, commit_ring, 0, 0, 0, 0]`.
+    /// 1D RoPE only; the zeroed tail keeps stale M-RoPE state from an earlier multimodal request out of
+    /// batched rows, and the slot count is the arena's own (not the c=1 ring).
+    fn write_frame_slot(&self, pos0: usize, slot: usize, commit_ring: u32) -> Result<()> {
+        let fr = [
+            pos0 as u32,
+            slot as u32,
+            self.n_batch_slots.max(1) as u32,
+            commit_ring,
+            0,
+            0,
+            0,
+            0,
+        ];
+        self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)
+    }
+
     fn launch_trunk_body(&self, m: usize, head: Head, save_last_h: bool) -> Result<()> {
-        self.launch_trunk_body_ex(m, head, save_last_h, false, false, false)
+        self.launch_trunk_body_ex(m, head, save_last_h, false, false, false, Q35Arena::C1)
     }
 
     fn launch_trunk_body_inner(&self, m: usize, head: Head, save_last_h: bool, skip_embed: bool) -> Result<()> {
-        self.launch_trunk_body_ex(m, head, save_last_h, skip_embed, false, false)
+        self.launch_trunk_body_ex(m, head, save_last_h, skip_embed, false, false, Q35Arena::C1)
     }
 
     fn launch_trunk_body_ex(
@@ -2013,7 +2250,26 @@ impl Qwen35Cuda {
         skip_embed: bool,
         capture_taps: bool,
         save_gdn_replay: bool,
+        arena: Q35Arena,
     ) -> Result<()> {
+        let (conv_state, gdn_state, kv_cache) = match arena {
+            Q35Arena::C1 => (self.d_conv_state.ptr(), self.d_gdn_state.ptr(), self.d_kv_cache.ptr()),
+            Q35Arena::Batch | Q35Arena::BatchRows => (
+                self.d_conv_batch.as_ref().expect("LUNATIC_SLOTS batched arena").ptr(),
+                self.d_gdn_batch.as_ref().expect("LUNATIC_SLOTS batched arena").ptr(),
+                self.d_kv_batch.as_ref().expect("LUNATIC_SLOTS batched arena").ptr(),
+            ),
+        };
+        let batched = arena != Q35Arena::C1;
+        let row_wise = arena == Q35Arena::BatchRows;
+        let kv_slot_stride = if batched { self.kv_slot_stride_batch } else { 0 };
+        // A row-wise wave addresses each row's slot and logical position per row; every other call passes
+        // null pointers so kernels keep their `frame[1]` / `frame[0] + m` path.
+        let (row_slot_ptr, row_pos_ptr) = if row_wise {
+            (self.scratch.d_row_slot.ptr(), self.scratch.d_row_pos.ptr())
+        } else {
+            (0u64, 0u64)
+        };
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -2136,17 +2392,18 @@ impl Qwen35Cuda {
                         }
                     }
 
-                    let fp16_flag = if self.gdn_fp16 { 0x20000 } else { 0 };
+                    let gdn_fp16 = if batched { self.gdn_fp16_batch } else { self.gdn_fp16 };
+                    let fp16_flag = if gdn_fp16 { 0x20000 } else { 0 };
                     let mut ga = Q4GdnArgs {
                         qkvz: self.scratch.d_qkv.ptr(),
                         ba: self.scratch.d_ba.ptr(),
                         conv_w: conv_w.ptr(),
-                        conv_state: self.d_conv_state.ptr(),
+                        conv_state,
                         qkv_silu: self.scratch.d_qkv_silu.ptr(),
                         ssm_dt: ssm_dt.ptr(),
                         ssm_a: ssm_a.ptr(),
                         gb: self.scratch.d_gb.ptr(),
-                        gdn_state: self.d_gdn_state.ptr(),
+                        gdn_state,
                         delta_out: self.scratch.d_delta_out.ptr(),
                         ssm_norm: ssm_norm.ptr(),
                         out_bf16: self.scratch.d_gdn_bf16.ptr(),
@@ -2161,14 +2418,20 @@ impl Qwen35Cuda {
                         d_state: 128 | if split_qkvz { 0x10000 } else { 0 },
                         eps,
                         flags: 0,
+                        row_slot: row_slot_ptr,
+                        row_pos: row_pos_ptr,
+                        ..Default::default()
                     };
-                    if m == 1 {
+                    // Row-wise waves always run the fused m1 pair (`grid.y = m` rows); `0x40000` tells it
+                    // the prequant `ba` rows are `[m, nv]` beta + `[m, nv]` alpha rather than `[m, 2 * nv]`.
+                    if m == 1 || row_wise {
                         unsafe {
-                            self.kernels.launch("q4_gdn_prep_m1", &pdl_cfg([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream, true), &mut ga)?;
+                            ga.d_state |= if split_ba { 0x40000 } else { 0 };
+                            self.kernels.launch("q4_gdn_prep_m1", &pdl_cfg([(2 * nk + nv + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl), &mut ga)?;
                             ga.qkvz = if split_qkvz { self.scratch.d_z.ptr() } else { self.scratch.d_qkv.ptr() };
                             ga.d_state = 128 | if split_qkvz { 0x10000 } else { 0 } | fp16_flag;
                             ga.eps = -eps;
-                            self.kernels.launch("q4_gdn_state_norm_gate_m1", &pdl_cfg([nv as u32, 1, 1], [512, 1, 1], &self.stream, true), &mut ga)?;
+                            self.kernels.launch("q4_gdn_state_norm_gate_m1", &pdl_cfg([nv as u32, m as u32, 1], [512, 1, 1], &self.stream, use_pdl), &mut ga)?;
                         }
                     } else {
                         let use_chunk_tc = m > 16;
@@ -2255,7 +2518,7 @@ impl Qwen35Cuda {
                         qk_norms: qk_norms.ptr(),
                         q_out: self.scratch.d_q.ptr(),
                         gate_out: self.scratch.d_gate.ptr(),
-                        kv_cache: self.d_kv_cache.ptr(),
+                        kv_cache,
                         part_o: self.scratch.d_part_o.ptr(),
                         part_ml: self.scratch.d_part_ml.ptr(),
                         out_bf16: self.scratch.d_attn_bf16.ptr(),
@@ -2274,25 +2537,34 @@ impl Qwen35Cuda {
                         eps,
                         rope_base: self.full_cfg.rope_base,
                         kq_scale: (hd as f32).sqrt().recip(),
+                        kv_slot_stride,
+                        row_slot: row_slot_ptr,
+                        row_pos: row_pos_ptr,
                         ..Default::default()
                     };
                     let gqa_rep = nh / nkv;
                     unsafe {
                         self.kernels.launch("q4_qsa_prep", &pdl_cfg([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &self.stream, use_pdl), &mut qa)?;
-                        if m > 4 {
+                        // Row-wise rows are independent sequences: never the consecutive-token `prefill_tc`.
+                        if !row_wise && m > 4 {
                             self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa)?;
                         } else if gqa_rep <= 8 {
-                            let sk = self.attn_split_k;
+                            // Split-K shrinks with `m` so a row-wise wave keeps the CTA count flat.
+                            let sk = if row_wise && m > 4 {
+                                (128 / (nkv * m)).clamp(1, Q35_SPLIT_K)
+                            } else {
+                                self.attn_split_k
+                            };
                             qa.split_k_and_flags = (sk as i32) | if self.kv_q8 { 0x10000 } else { 0 };
-                            if env_flag("LUNATIC_Q35_QSA_OLD") {
+                            if arena == Q35Arena::C1 && env_flag("LUNATIC_Q35_QSA_OLD") {
                                 self.kernels.launch("q4_qsa_decode_gqa_part", &pdl_cfg([nkv as u32, sk as u32, m as u32], [256, 1, 1], &self.stream, true), &mut qa)?;
                             } else {
                                 self.kernels.launch("q4_qsa_decode_gqa_part_v3", &LaunchConfig::new([nkv as u32, sk as u32, m as u32], [256, 1, 1], &self.stream), &mut qa)?;
                             }
-                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &pdl_cfg([nh as u32, m as u32, 1], [256, 1, 1], &self.stream, true), &mut qa)?;
+                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &pdl_cfg([nh as u32, m as u32, 1], [256, 1, 1], &self.stream, use_pdl), &mut qa)?;
                         } else {
-                            self.kernels.launch("q4_qsa_attn_splitk_part", &pdl_cfg([nh as u32, Q35_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream, true), &mut qa)?;
-                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &pdl_cfg([nh as u32, m as u32, 1], [256, 1, 1], &self.stream, true), &mut qa)?;
+                            self.kernels.launch("q4_qsa_attn_splitk_part", &pdl_cfg([nh as u32, Q35_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream, use_pdl), &mut qa)?;
+                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &pdl_cfg([nh as u32, m as u32, 1], [256, 1, 1], &self.stream, use_pdl), &mut qa)?;
                         }
                     }
                     if overlap_dma {
@@ -2444,15 +2716,20 @@ impl Qwen35Cuda {
 
         // 3. Final output head
         if head != Head::Skip {
-            let head_m = if matches!(head, Head::VerifyAll | Head::AllLogits) { m } else { 1 };
+            let head_m = match head {
+                Head::VerifyAll | Head::AllLogits | Head::AllArgmax => m,
+                _ => 1,
+            };
             let row0 = m - head_m;
             let bf_ptr = self.scratch.d_xn_bf16.ptr() + (row0 * e * 2) as u64;
             let q8_ptr = self.scratch.d_xn_q8.ptr() + (row0 * e) as u64;
             let ds_ptr = self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64;
-            let use_df_buf = self.dflash.is_some() && (head_m > 4 || matches!(head, Head::AllLogits));
+            // The DFlash buffers hold only `max_b = block_size.max(16)` rows, so a batched wave always
+            // writes through `scratch` (and never through the draft state).
+            let use_df_buf = !batched && self.dflash.is_some() && (head_m > 4 || matches!(head, Head::AllLogits));
             let screened = !matches!(head, Head::LastLogits | Head::AllLogits)
                 && (self.weights.w_output.is_q6kp() || self.weights.w_output.is_q8p())
-                && head_m <= 16;
+                && (head_m <= 16 || row_wise);
             if screened {
                 let (logits_ptr, am_vals_ptr, am_idxs_ptr, argmax_ptr) = if use_df_buf {
                     let df = self.dflash.as_ref().unwrap();
@@ -2509,34 +2786,50 @@ impl Qwen35Cuda {
                         0.0,
                         2,
                     )?;
-                } else if self.weights.w_output.is_q6kp() {
-                    self.weights.w_output.launch_q6kp_screened_argmax(
-                        &self.kernels,
-                        &self.stream,
-                        q8_ptr,
-                        ds_ptr,
-                        self.scratch.d_q6kp_xabs.ptr(),
-                        logits_ptr,
-                        self.scratch.d_q6kp_meta.ptr(),
-                        0,
-                        argmax_ptr,
-                        head_m,
-                        0,
-                    )?;
                 } else {
-                    self.weights.w_output.launch_q8p_screened_argmax(
-                        &self.kernels,
-                        &self.stream,
-                        q8_ptr,
-                        ds_ptr,
-                        self.scratch.d_q6kp_xabs.ptr(),
-                        logits_ptr,
-                        self.scratch.d_q6kp_meta.ptr(),
-                        0,
-                        argmax_ptr,
-                        head_m,
-                        0,
-                    )?;
+                    // The screen kernels take `1 <= m <= 16` rows: chunk wider waves. `d_q6kp_xabs` /
+                    // `d_q6kp_meta` are per-chunk scratch (row-indexed from 0 each launch); the logits
+                    // upper bounds and the argmax output keep the wave's row offset.
+                    let mut done = 0usize;
+                    while done < head_m {
+                        let cm = (head_m - done).min(16);
+                        let q8 = q8_ptr + (done * e) as u64;
+                        let ds = ds_ptr + (done * (e / 16) * 8) as u64;
+                        let upper = logits_ptr + (done * self.weights.local_vocab * 4) as u64;
+                        let argmax = argmax_ptr + (done * 4) as u64;
+                        let xabs = self.scratch.d_q6kp_xabs.ptr();
+                        let meta = self.scratch.d_q6kp_meta.ptr();
+                        if self.weights.w_output.is_q6kp() {
+                            self.weights.w_output.launch_q6kp_screened_argmax(
+                                &self.kernels,
+                                &self.stream,
+                                q8,
+                                ds,
+                                xabs,
+                                upper,
+                                meta,
+                                0,
+                                argmax,
+                                cm,
+                                0,
+                            )?;
+                        } else {
+                            self.weights.w_output.launch_q8p_screened_argmax(
+                                &self.kernels,
+                                &self.stream,
+                                q8,
+                                ds,
+                                xabs,
+                                upper,
+                                meta,
+                                0,
+                                argmax,
+                                cm,
+                                0,
+                            )?;
+                        }
+                        done += cm;
+                    }
                 }
             } else {
                 let (logits_ptr, am_vals_ptr, am_idxs_ptr, argmax_ptr) = if use_df_buf {
@@ -2555,6 +2848,43 @@ impl Qwen35Cuda {
                 } else {
                     &self.weights.w_output
                 };
+                if matches!(head, Head::LastLogits | Head::AllLogits) {
+                    // A repacked `Q6KP` head only decodes `m <= 4` rows, so chunk a wider logits wave on the
+                    // matrix actually launched (an unpacked `dflash_w_out` has no `m <= 4` limit).
+                    if head_w.is_q6kp() && head_m > 4 {
+                        let mut done = 0usize;
+                        while done < head_m {
+                            let cm = (head_m - done).min(4);
+                            head_w.launch_prequant(
+                                &self.kernels,
+                                &self.stream,
+                                bf_ptr + (done * e * 2) as u64,
+                                q8_ptr + (done * e) as u64,
+                                ds_ptr + (done * (e / 16) * 8) as u64,
+                                logits_ptr + (done * self.weights.local_vocab * 4) as u64,
+                                cm,
+                                1,
+                                0.0,
+                                0,
+                            )?;
+                            done += cm;
+                        }
+                    } else {
+                        head_w.launch_prequant(
+                            &self.kernels,
+                            &self.stream,
+                            bf_ptr,
+                            q8_ptr,
+                            ds_ptr,
+                            logits_ptr,
+                            head_m,
+                            1,
+                            0.0,
+                            0,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 head_w.launch_prequant(
                     &self.kernels,
                     &self.stream,
@@ -2567,9 +2897,6 @@ impl Qwen35Cuda {
                     0.0,
                     0,
                 )?;
-                if matches!(head, Head::LastLogits | Head::AllLogits) {
-                    return Ok(());
-                }
                 if let Some(ep) = &self.tp_ep {
                     let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
                     let mut aa = Q4ArgmaxArgs {
@@ -3287,7 +3614,7 @@ impl Qwen35Cuda {
             let head = if is_last { last_head } else { Head::Skip };
             // `save_last_h` would copy rows `[m-n_save..m]` into `d_mtp_last_h` rows `[0..n_save]`, putting
             // `h[pos0+m-n_save]` in row 0 where the first MTP draft reads `h[N-1]`; copy that row alone below.
-            self.launch_trunk_body_ex(m, head, false, false, has_df, false)?;
+            self.launch_trunk_body_ex(m, head, false, false, has_df, false, Q35Arena::C1)?;
             if is_last {
                 self.last_head_row0 = m - 1;
             }
@@ -3365,6 +3692,269 @@ impl Qwen35Cuda {
             self.scratch.d_argmax.read(0, bytemuck::bytes_of_mut(&mut next_tok))?;
         }
         Ok(next_tok)
+    }
+
+    /// Serial slot-aware prefill of one prompt into the batched arena's `slot`; returns the last row's
+    /// greedy argmax (`Head::LastLogits` leaves the logits in `scratch.d_logits` row 0 instead).
+    fn prefill_batched_slot_head(&mut self, slot: usize, ids: &[u32], last_head: Head) -> Result<u32> {
+        ensure!(self.n_batch_slots > 0, "batched prefill requires LUNATIC_SLOTS >= 2");
+        ensure!(slot < self.n_batch_slots, "slot {slot} >= num_slots {}", self.n_batch_slots);
+        ensure!(!ids.is_empty(), "empty prefill prompt");
+        ensure!(ids.len() <= self.ctx_cap, "prompt {} exceeds slot ctx_cap {}", ids.len(), self.ctx_cap);
+        self.ctx.bind()?;
+        let conv_base = self.d_conv_batch.as_ref().expect("batched arena conv").ptr();
+        let gdn_base = self.d_gdn_batch.as_ref().expect("batched arena GDN").ptr();
+        let conv_off = (slot * self.conv_slot_bytes) as u64;
+        let gdn_off = (slot * self.gdn_slot_bytes_batch) as u64;
+        // The snapshot is the slot's arena state after its last prefill, so it is only valid when the
+        // cached tokens are a proper prefix of `ids`; otherwise the slot's stale state is zeroed first.
+        let reuse = self
+            .batch_cache
+            .get(slot)
+            .filter(|c| {
+                c.tokens.len() >= Q35_BATCH_PREFIX_MIN && ids.len() > c.tokens.len() && ids.starts_with(&c.tokens)
+            })
+            .map(|c| c.tokens.len());
+        // Drop the tag before touching the arena: a failing restore or a chunk error part-way through the
+        // loop leaves a mix of old and new KV that still looks like the old prompt. The success path
+        // below re-assigns `tokens` once the snapshot copy has synced.
+        if let Some(c) = self.batch_cache.get_mut(slot) {
+            c.tokens.clear();
+        }
+        let mut off = match reuse {
+            Some(pos0) => {
+                let c = &self.batch_cache[slot];
+                copy_dtod_async(conv_base + conv_off, c.conv_copy.ptr(), self.conv_slot_bytes, &self.stream)?;
+                copy_dtod_async(gdn_base + gdn_off, c.gdn_copy.ptr(), self.gdn_slot_bytes_batch, &self.stream)?;
+                pos0
+            }
+            None => {
+                memset_zero_async(conv_base + conv_off, self.conv_slot_bytes, &self.stream)?;
+                memset_zero_async(gdn_base + gdn_off, self.gdn_slot_bytes_batch, &self.stream)?;
+                0
+            }
+        };
+        self.last_batch_prefix_hit = off;
+        while off < ids.len() {
+            cancel::check_single_rank(false)?;
+            let m = (ids.len() - off).min(self.chunk);
+            let is_last = off + m == ids.len();
+            let slice = &ids[off..off + m];
+            self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(slice), &self.stream)?;
+            self.write_frame_slot(off, slot, 0)?;
+            let head = if is_last { last_head } else { Head::Skip };
+            // No `tok_hist`, `gpu_kv_tokens`, prefix anchor, MTP or DFlash bookkeeping: the batched arena is
+            // invisible to the c=1 prefix cache and draft state.
+            self.launch_trunk_body_ex(m, head, false, false, false, false, Q35Arena::Batch)?;
+            self.stream.synchronize()?;
+            off += m;
+        }
+        if let Some(c) = self.batch_cache.get_mut(slot) {
+            // Save the post-prefill state so a later turn whose prompt extends `ids` reuses it. A prompt
+            // shorter than `Q35_BATCH_PREFIX_MIN` can never be reused, so skip its snapshot copy.
+            if ids.len() >= Q35_BATCH_PREFIX_MIN {
+                copy_dtod_async(c.conv_copy.ptr(), conv_base + conv_off, self.conv_slot_bytes, &self.stream)?;
+                copy_dtod_async(c.gdn_copy.ptr(), gdn_base + gdn_off, self.gdn_slot_bytes_batch, &self.stream)?;
+                self.stream.synchronize()?;
+                c.tokens = ids.to_vec();
+            }
+        }
+        let mut next_tok = 0u32;
+        if last_head != Head::LastLogits {
+            self.scratch.d_argmax.read(0, bytemuck::bytes_of_mut(&mut next_tok))?;
+        }
+        Ok(next_tok)
+    }
+
+    fn prefill_batched_slot(&mut self, slot: usize, ids: &[u32]) -> Result<u32> {
+        self.prefill_batched_slot_head(slot, ids, Head::LastArgmax)
+    }
+
+    fn prefill_batched_slot_logits(&mut self, slot: usize, ids: &[u32]) -> Result<()> {
+        self.prefill_batched_slot_head(slot, ids, Head::LastLogits)?;
+        Ok(())
+    }
+
+    /// Serial per-slot prefill of the batched requests: greedy rows read `d_argmax`, sampled rows draw from
+    /// `scratch.d_logits` row 0 with `ink2_sample_rows_f32` (1 row).
+    pub fn prefill_ragged_slots(
+        &mut self,
+        reqs: &[(usize, &[u32], Option<(CudaSampleCfg, u64)>)],
+    ) -> Result<Vec<u32>> {
+        let mut first = Vec::with_capacity(reqs.len());
+        for &(slot, ids, sample) in reqs {
+            let tok = match sample {
+                None => self.prefill_batched_slot(slot, ids)?,
+                Some((cfg, seed)) => {
+                    self.prefill_batched_slot_logits(slot, ids)?;
+                    self.sample_logits_rows_gpu(self.scratch.d_logits.ptr(), 1, &cfg, seed, 0)?[0]
+                }
+            };
+            first.push(tok);
+        }
+        Ok(first)
+    }
+
+    /// Upload the per-row `(slot, logical position)` rows of a batched wave into `scratch.d_row_slot` /
+    /// `scratch.d_row_pos` (every row-wise kernel reads them per row).
+    fn write_row_slots(&self, slot_ids: &[usize], positions: &[usize]) -> Result<()> {
+        let slots: Vec<i32> = slot_ids.iter().map(|&s| s as i32).collect();
+        let pos: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+        self.scratch.d_row_slot.write_async(0, bytemuck::cast_slice(&slots), &self.stream)?;
+        self.scratch.d_row_pos.write_async(0, bytemuck::cast_slice(&pos), &self.stream)
+    }
+
+    /// Launch one b=2..64 batched-wave trunk through its captured `(B, greedy)` CUDA graph. Returns
+    /// `false` when the caller must still launch the trunk itself (`Q35_NO_GRAPH`, a non-bucket `B`, the
+    /// first graphless warm-up call of the bucket, or a bucket whose capture already failed); `true` when
+    /// the trunk already ran (graph replay, or `try_capture_graph`'s capture-time launch).
+    fn try_launch_batched_graph(&mut self, b: usize, greedy: bool) -> Result<bool> {
+        if env_flag("Q35_NO_GRAPH") || env_flag("INK_NO_GRAPH") || !BATCH_GRAPH_BUCKETS.contains(&b) {
+            return Ok(false);
+        }
+        let key = (b, greedy);
+        if let Some(g) = self.graph_batch.get(&key) {
+            g.launch(&self.stream)?;
+            return Ok(true);
+        }
+        if self.graph_batch_failed.contains(&key) {
+            return Ok(false);
+        }
+        if self.graph_batch_seen.insert(key) {
+            return Ok(false);
+        }
+        let captured = try_capture_graph(&self.stream, || {
+            let head = if greedy { Head::AllArgmax } else { Head::AllLogits };
+            self.launch_trunk_body_ex(b, head, false, false, false, false, Q35Arena::BatchRows)
+        })?;
+        match captured {
+            Some(exec) => {
+                self.graph_batch.insert(key, exec);
+                Ok(true)
+            }
+            None => {
+                eprintln!(
+                    "Qwen35 CUDA: batched graph capture failed for b={b} greedy={greedy}; using the direct launch"
+                );
+                self.graph_batch_failed.insert(key);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Number of captured batched-wave bucket graphs (test accessor).
+    pub fn batch_graph_count(&self) -> usize {
+        self.graph_batch.len()
+    }
+
+    /// Batched decode wave across `B` independent slots: `B` single-token rows through one trunk pass on
+    /// the batched arena (`Head::AllArgmax` when every row is greedy, `Head::AllLogits` + per-row
+    /// sampling otherwise). Returns the next token of each row, in `slot_ids` order.
+    pub fn step_batched_slots(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+        samples: &[Option<(CudaSampleCfg, u64)>],
+    ) -> Result<Vec<u32>> {
+        let b = slot_ids.len();
+        ensure!(self.n_batch_slots > 0, "batched decode requires LUNATIC_SLOTS >= 2");
+        ensure!(b > 0, "empty batched wave");
+        ensure!(
+            toks.len() == b && positions.len() == b && samples.len() == b,
+            "batched wave length mismatch: {b} slots, {} toks, {} positions, {} samples",
+            toks.len(),
+            positions.len(),
+            samples.len()
+        );
+        ensure!(b <= MAX_BATCH_ROWS, "batched wave {b} rows exceeds MAX_BATCH_ROWS {MAX_BATCH_ROWS}");
+        ensure!(b <= self.n_batch_slots, "batched wave {b} rows exceeds num_slots {}", self.n_batch_slots);
+        // Every non-head scratch buffer carries `chunk` rows.
+        ensure!(b <= self.chunk, "batched wave {b} rows exceeds scratch rows {}", self.chunk);
+        for i in 0..b {
+            ensure!(slot_ids[i] < self.n_batch_slots, "slot {} >= num_slots {}", slot_ids[i], self.n_batch_slots);
+            ensure!(positions[i] < self.ctx_cap, "pos {} >= ctx_cap {}", positions[i], self.ctx_cap);
+            for j in i + 1..b {
+                ensure!(slot_ids[i] != slot_ids[j], "duplicate slot {} in batched wave", slot_ids[i]);
+            }
+        }
+        self.ctx.bind()?;
+        self.write_row_slots(slot_ids, positions)?;
+        self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(toks), &self.stream)?;
+        // `frame[2] = n_batch_slots` and zeroed tail words: rows take their slot/position from
+        // `d_row_slot` / `d_row_pos`, never from `frame[0]` / `frame[1]`.
+        self.write_frame_slot(0, 0, 0)?;
+        let greedy = samples.iter().all(Option::is_none);
+        let head = if greedy { Head::AllArgmax } else { Head::AllLogits };
+        if !self.try_launch_batched_graph(b, greedy)? {
+            self.launch_trunk_body_ex(b, head, false, false, false, false, Q35Arena::BatchRows)?;
+        }
+        self.stream.synchronize()?;
+        if greedy {
+            let mut out = vec![0u32; b];
+            self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out))?;
+            Ok(out)
+        } else {
+            self.sample_logits_rows_per_row(self.scratch.d_logits.ptr(), samples)
+        }
+    }
+
+    /// Per-row sampling of a batched logits wave: `None` rows draw the argmax (`ink2_sample_rows_f32`
+    /// with `temp = 0`), `Some((cfg, seed))` rows sample with their own params and seed.
+    fn sample_logits_rows_per_row(
+        &self,
+        logits_ptr: u64,
+        samples: &[Option<(CudaSampleCfg, u64)>],
+    ) -> Result<Vec<u32>> {
+        let m = samples.len();
+        ensure!(m <= MAX_BATCH_ROWS, "sample_logits_rows_per_row m={m} exceeds {MAX_BATCH_ROWS}");
+        ensure!(self.tp_ep.is_none(), "Qwen35 GPU row sampling requires TP=1");
+        let mut params = [[0.0f32; 4]; MAX_BATCH_ROWS];
+        let mut seeds = [0u64; MAX_BATCH_ROWS];
+        for (j, s) in samples.iter().enumerate() {
+            match s {
+                None => {
+                    params[j] = [0.0, 1.0, 0.0, 1.0];
+                    seeds[j] = 0;
+                }
+                Some((cfg, seed)) => {
+                    params[j] = [
+                        cfg.temp,
+                        cfg.top_p,
+                        cfg.min_p,
+                        crate::host::clamp_gpu_sample_top_k_f32(cfg.top_k),
+                    ];
+                    seeds[j] = *seed;
+                }
+            }
+        }
+        self.scratch.d_row_sample_temps.write_async(0, bytemuck::cast_slice(&params[..m]), &self.stream)?;
+        self.scratch.d_row_sample_seeds.write_async(0, bytemuck::cast_slice(&seeds[..m]), &self.stream)?;
+        let mut sa = Ink2VocabRedArgs {
+            logits: logits_ptr,
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: self.scratch.d_row_sample_out.ptr(),
+            temp_ptr: self.scratch.d_row_sample_temps.ptr(),
+            rng_ptr: self.scratch.d_row_sample_seeds.ptr(),
+            rows: m as i32,
+            vocab_size: self.weights.local_vocab as i32,
+            unpadded_vocab: self.full_cfg.vocab_size as i32,
+            num_parts: 0,
+        };
+        unsafe {
+            self.kernels.launch(
+                "ink2_sample_rows_f32",
+                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
+                &mut sa,
+            )?;
+        }
+        self.stream.synchronize()?;
+        let mut out_i32 = vec![0i32; m];
+        self.scratch.d_row_sample_out.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        Ok(out_i32.into_iter().map(|v| v as u32).collect())
     }
 
     fn sample_logits_rows_gpu(
@@ -3517,10 +4107,10 @@ impl Qwen35Cuda {
             g.launch(&self.stream)?;
         } else if use_graph && self.verify_logits_warmed[slot] {
             self.graph_verify_logits[slot] = try_capture_graph(&self.stream, || {
-                self.launch_trunk_body_ex(m, Head::AllLogits, save_mtp, false, false, false)
+                self.launch_trunk_body_ex(m, Head::AllLogits, save_mtp, false, false, false, Q35Arena::C1)
             })?;
         } else {
-            self.launch_trunk_body_ex(m, Head::AllLogits, save_mtp, false, false, false)?;
+            self.launch_trunk_body_ex(m, Head::AllLogits, save_mtp, false, false, false, Q35Arena::C1)?;
             self.verify_logits_warmed[slot] = true;
         }
         let logits_ptr = self.dflash.as_ref().map_or(self.scratch.d_logits.ptr(), |df| df.d_logits.ptr());
@@ -3572,7 +4162,7 @@ impl Qwen35Cuda {
             };
             if !cached {
                 let cap = crate::runtime::Graph::begin_capture_relaxed(&self.stream)?;
-                self.launch_trunk_body_ex(m, head, false, false, true, true)?;
+                self.launch_trunk_body_ex(m, head, false, false, true, true, Q35Arena::C1)?;
                 let ge = cap.end()?.instantiate(0)?;
                 ge.upload(&self.stream)?;
                 let df = self.dflash.as_mut().unwrap();
@@ -3590,7 +4180,7 @@ impl Qwen35Cuda {
             };
             ge.launch(&self.stream)?;
         } else {
-            self.launch_trunk_body_ex(m, head, false, false, true, true)?;
+            self.launch_trunk_body_ex(m, head, false, false, true, true, Q35Arena::C1)?;
         }
         self.last_head_row0 = 0;
         if let Some((cfg, seed, start_out_idx)) = row_sample {
@@ -3673,6 +4263,7 @@ impl Qwen35Cuda {
                     d_state: 128 | if split_qkvz { 0x10000 } else { 0 },
                     eps,
                     flags: 0,
+                    ..Default::default()
                 };
                 unsafe {
                     self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
@@ -4535,5 +5126,27 @@ mod tests {
         // `reset()` clears `gpu_mtp_kv`, invalidating all MTP claims.
         gpu_mtp_kv.clear();
         assert!(!q35_slot_mtp_kv_valid(&hist, true, &gpu_mtp_kv));
+    }
+
+    #[test]
+    fn qwen35_parse_batch_slots_ignores_tp2_and_clamps() {
+        assert_eq!(parse_batch_slots(true, Some("8")), 0);
+        assert_eq!(parse_batch_slots(false, Some("16")), 16);
+        assert_eq!(parse_batch_slots(false, Some("1")), 0);
+        assert_eq!(parse_batch_slots(false, Some("999")), MAX_BATCH_ROWS);
+    }
+
+    #[test]
+    fn qwen35_ensure_batch_fits_names_both_numbers() {
+        let need = 10usize << 30;
+        let avail = 1usize << 30;
+        let err = ensure_batch_fits(64, 32768, need, avail).unwrap_err().to_string();
+        assert!(err.contains("LUNATIC_SLOTS=64"), "{err}");
+        assert!(err.contains("32768"), "{err}");
+        assert!(err.contains(&need.to_string()), "{err}");
+        assert!(err.contains(&avail.to_string()), "{err}");
+        // Strict headroom: exactly `need + 2 GiB` free is still rejected.
+        assert!(ensure_batch_fits(2, 4096, avail, avail + (2usize << 30)).is_err());
+        assert!(ensure_batch_fits(2, 4096, avail, avail + (2usize << 30) + 1).is_ok());
     }
 }

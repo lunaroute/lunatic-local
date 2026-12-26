@@ -196,7 +196,7 @@ pub fn pipe_kq_single(gpu: &Gpu, canon: quant::Canonical, k: u32, bufs: [&Buf; 5
     gpu.new_pipe(crate::KQ_SPV, &bufs, 8, 256, &spec[..if specialize { 4 } else { 3 }])
 }
 
-fn kq_layout(canon: quant::Canonical) -> Result<(u32, u32, u32)> {
+pub fn kq_layout(canon: quant::Canonical) -> Result<(u32, u32, u32)> {
     Ok(match canon {
         quant::Canonical::Q2K => (2, 64, 20),
         quant::Canonical::Q3K => (3, 96, 14),

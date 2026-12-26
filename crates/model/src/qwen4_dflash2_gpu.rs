@@ -79,13 +79,12 @@ impl Qwen4DFlash2Config {
             .map(|x| x as usize)
             .collect();
         ensure!(!target_layers.is_empty(), "invalid DFlash2 target_layers");
-        // `DF2_ATTN_PREP` writes the V-noise plane at a hard-coded block-8 offset
-        // (`(8 * kv_dim) >> 1` in `qwen4_ops.{comp,metal}`) while `DF2_ATTN_RING` reads at
-        // `bs * kv_dim2`: any other block_size writes past the `i_blk_kv_noise` buffer
-        // (bs < 8, an OOB GPU store) or mis-addresses the plane (bs > 8).
+        // Neither `qwen4_ops.{comp,metal}` DF2 attention op hard-codes 8 any more: `DF2_ATTN_PREP`
+        // places the V-noise plane at `(bs * kv_dim) >> 1` from `pc.a4`, and `DF2_ATTN_RING` reads
+        // it at `bs * kv_dim2`. Glimmer 1.5's official assistant is block 16; other drafts are 8.
         ensure!(
-            block_size == 8,
-            "unsupported DFlash2 dflash.block_size={block_size}: the DFlash2 attention kernels are fixed to block_size=8"
+            (2..=16).contains(&block_size),
+            "unsupported DFlash2 dflash.block_size={block_size}: expected 2..=16"
         );
         ensure!(
             conv_kernel > 0 && conv_group_size > 0 && h % conv_group_size == 0,
@@ -450,7 +449,8 @@ impl Qwen4DFlash2Gpu {
         gpu: &Gpu,
         max_commit: usize,
     ) -> Result<Self> {
-        Self::open_impl(draft_path, g_tgt, sc_tgt, gpu, max_commit, false)
+        let xe_glimmer = g_tgt.meta.get_str("general.architecture") == Some("muse-glimmer");
+        Self::open_impl(draft_path, g_tgt, sc_tgt, gpu, max_commit, xe_glimmer)
     }
 
     pub(crate) fn open_impl(
@@ -479,6 +479,13 @@ impl Qwen4DFlash2Gpu {
         let full_vocab = lm_ent.rows as usize;
         let mut cfg = Qwen4DFlash2Config::from_gguf(&dg, full_vocab)?;
         let flint = g_tgt.meta.get_u32("flint.block_count").is_some();
+        if !xe_glimmer && cfg.block_size != 8 {
+            anyhow::ensure!(
+                false,
+                "unsupported DFlash2 dflash.block_size={}: the DFlash2 attention kernels are fixed to block_size=8",
+                cfg.block_size
+            );
+        }
         // The official assistant uses split-half RoPE, unlike its target (see glimmer/dflash.metal).
         let normal_rope = !xe_glimmer && g_tgt.meta.get_str("general.architecture") == Some("muse-glimmer");
         if xe_glimmer {

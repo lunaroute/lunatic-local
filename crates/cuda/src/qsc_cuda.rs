@@ -939,6 +939,261 @@ impl QscLinear {
         Ok(out)
     }
 
+    /// `IMMA.16832` prefill kernel (`64x128` / `128x128`) for canonical 32-element-subblock
+    /// formats. Returns `(kernel, bn, bm)` (tile N, tile M).
+    fn imma32_prefill_kernel(&self, use_bm64: bool, m: usize) -> Option<(&'static str, u32, u32)> {
+        match (self.canonical, use_bm64) {
+            (Canonical::Iq4Xs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq4xs_64x128", 128u32, 64u32)),
+            (Canonical::Iq4Xs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq4xs_128x128", 128u32, 128u32)),
+            (Canonical::Q4K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q4k_64x128", 128u32, 64u32)),
+            (Canonical::Q4K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q4k_128x128", 128u32, 128u32)),
+            (Canonical::Q5K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q5k_64x128", 128u32, 64u32)),
+            (Canonical::Q5K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q5k_128x128", 128u32, 128u32)),
+            (Canonical::Q6K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q6k_64x128", 128u32, 64u32)),
+            (Canonical::Q6K, false) if m >= 32 && (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q6k_128x128", 128u32, 128u32)),
+            (Canonical::Q8, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q8_64x128", 128u32, 64u32)),
+            (Canonical::Q8, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q8_128x128", 128u32, 128u32)),
+            (Canonical::Iq3S, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3s_64x128", 128u32, 64u32)),
+            (Canonical::Iq3S, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3s_128x128", 128u32, 128u32)),
+            (Canonical::Iq3Xxs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3xxs_64x128", 128u32, 64u32)),
+            (Canonical::Iq3Xxs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3xxs_128x128", 128u32, 128u32)),
+            (Canonical::Iq4Nl, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_iq4nl_64x128", 128u32, 64u32)),
+            (Canonical::Iq4Nl, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_iq4nl_128x128", 128u32, 128u32)),
+            (Canonical::Q5_0, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_0_64x128", 128u32, 64u32)),
+            (Canonical::Q5_0, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_0_128x128", 128u32, 128u32)),
+            (Canonical::Q4_0, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_0_64x128", 128u32, 64u32)),
+            (Canonical::Q4_0, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_0_128x128", 128u32, 128u32)),
+            (Canonical::Q5_1, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_1_64x128", 128u32, 64u32)),
+            (Canonical::Q5_1, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_1_128x128", 128u32, 128u32)),
+            (Canonical::Iq2Xxs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xxs_64x128", 128u32, 64u32)),
+            (Canonical::Iq2Xxs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xxs_128x128", 128u32, 128u32)),
+            (Canonical::Iq1S, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1s_64x128", 128u32, 64u32)),
+            (Canonical::Iq1S, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1s_128x128", 128u32, 128u32)),
+            (Canonical::Iq2S, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2s_64x128", 128u32, 64u32)),
+            (Canonical::Iq2S, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2s_128x128", 128u32, 128u32)),
+            (Canonical::Iq2Xs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xs_64x128", 128u32, 64u32)),
+            (Canonical::Iq2Xs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xs_128x128", 128u32, 128u32)),
+            (Canonical::Iq1M, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1m_64x128", 128u32, 64u32)),
+            (Canonical::Iq1M, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1m_128x128", 128u32, 128u32)),
+            (Canonical::Q3K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q3k_64x128", 128u32, 64u32)),
+            (Canonical::Q3K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q3k_128x128", 128u32, 128u32)),
+            (Canonical::Q2K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q2k_64x128", 128u32, 64u32)),
+            (Canonical::Q2K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q2k_128x128", 128u32, 128u32)),
+            (Canonical::Nvfp4, true) if (self.cols & 63) == 0 && !crate::runner::env_flag("LUNATIC_NVFP4_HMMA") => {
+                Some(("qsc_gemm_imma32_nvfp4_64x128", 128u32, 64u32))
+            }
+            (Canonical::Nvfp4, false) if (self.cols & 63) == 0 && !crate::runner::env_flag("LUNATIC_NVFP4_HMMA") => {
+                Some(("qsc_gemm_imma32_nvfp4_128x128", 128u32, 128u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// Small-M (`1..=16`) verify GEMM kernel with deterministic Split-K support for canonical
+    /// formats, returned as `(kernel, split_mode_shift)`. The coalesced `_m{8,16}_tc` kernels
+    /// (`qsc_gemm_imma32_coal_m_impl`) encode Split-K in `mode >> 16`, while the swap-AB
+    /// `_m{8,16}` kernels (`qsc_gemm_imma32_smallm_impl`, used by `NVFP4`) use `mode >> 8`.
+    /// Both write one FP32 partial plane per `blockIdx.y` at `out + plane * m * n`.
+    pub fn verify_splitk_kernel(&self, m: usize) -> Option<(&'static str, u32)> {
+        if m == 0 || m > 16 {
+            return None;
+        }
+        let m8 = m <= 8;
+        // Coalesced `BK=128` kernels (`cols % 128 == 0` keeps `n_bk = k / 128` exact).
+        let coal = |name: &'static str| Some((name, 16u32));
+        match self.canonical {
+            Canonical::Q8 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q8_m8_tc" } else { "qsc_gemm_imma32_q8_m16_tc" }),
+            Canonical::Q4K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q4k_m8_tc" } else { "qsc_gemm_imma32_q4k_m16_tc" }),
+            Canonical::Q5K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q5k_m8_tc" } else { "qsc_gemm_imma32_q5k_m16_tc" }),
+            Canonical::Q6K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q6k_m8_tc" } else { "qsc_gemm_imma32_q6k_m16_tc" }),
+            Canonical::Q4_0 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q4_0_m8_tc" } else { "qsc_gemm_imma32_q4_0_m16_tc" }),
+            Canonical::Q5_0 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q5_0_m8_tc" } else { "qsc_gemm_imma32_q5_0_m16_tc" }),
+            Canonical::Q5_1 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q5_1_m8_tc" } else { "qsc_gemm_imma32_q5_1_m16_tc" }),
+            Canonical::Iq4Nl if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq4nl_m8_tc" } else { "qsc_gemm_imma32_iq4nl_m16_tc" }),
+            Canonical::Iq4Xs if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq4xs_m8_tc" } else { "qsc_gemm_imma32_iq4xs_m16_tc" }),
+            Canonical::Iq3S if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq3s_m8_tc" } else { "qsc_gemm_imma32_iq3s_m16_tc" }),
+            Canonical::Iq3Xxs if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq3xxs_m8_tc" } else { "qsc_gemm_imma32_iq3xxs_m16_tc" }),
+            Canonical::Iq2S if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq2s_m8_tc" } else { "qsc_gemm_imma32_iq2s_m16_tc" }),
+            Canonical::Iq2Xs if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq2xs_m8_tc" } else { "qsc_gemm_imma32_iq2xs_m16_tc" }),
+            Canonical::Iq2Xxs if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq2xxs_m8_tc" } else { "qsc_gemm_imma32_iq2xxs_m16_tc" }),
+            Canonical::Iq1S if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq1s_m8_tc" } else { "qsc_gemm_imma32_iq1s_m16_tc" }),
+            Canonical::Iq1M if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq1m_m8_tc" } else { "qsc_gemm_imma32_iq1m_m16_tc" }),
+            Canonical::Q2K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q2k_m8_tc" } else { "qsc_gemm_imma32_q2k_m16_tc" }),
+            Canonical::Q3K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q3k_m8_tc" } else { "qsc_gemm_imma32_q3k_m16_tc" }),
+            // Swap-AB (`BK=64`) kernel: `NVFP4` has no coalesced `_tc` variant.
+            Canonical::Nvfp4 if (self.cols & 63) == 0 => Some((
+                if m8 { "qsc_gemm_imma32_nvfp4_m8" } else { "qsc_gemm_imma32_nvfp4_m16" },
+                8u32,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Deterministic Split-K launch of [`Self::verify_splitk_kernel`]: `split_k` FP32 partial
+    /// planes are written to `partials_ptr` and reduced (fixed plane order) into `out_ptr` with
+    /// `out_mode` (`0` = BF16, `1` = F32). Returns `Ok(false)` when no split kernel applies, in
+    /// which case the caller falls back to `launch_prequant`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_verify_splitk(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_q8: u64,
+        x_ds: u64,
+        out_ptr: u64,
+        out_mode: i32,
+        partials_ptr: u64,
+        m: usize,
+        split_k: usize,
+    ) -> Result<bool> {
+        let Some((kname, shift)) = self.verify_splitk_kernel(m) else {
+            return Ok(false);
+        };
+        if self.rows == 0 || self.q6kp_lo2_off > 0 || self.q4kp_lo2_off > 0 || x_q8 == 0 {
+            return Ok(false);
+        }
+        let step = if shift == 8 { 64 } else { 128 };
+        let n_ksteps = self.cols / step;
+        if n_ksteps < 2 {
+            return Ok(false);
+        }
+        let split_k = split_k.min(n_ksteps).min(255);
+        if split_k < 2 {
+            return Ok(false);
+        }
+        let mut la = QscLinearArgs {
+            codes: self.codes.ptr(),
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x: x_q8,
+            x_q8_ds: x_ds,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            out: partials_ptr,
+            m: m as i32,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            fmt: self.fmt,
+            mode: 1 | ((split_k as i32) << shift),
+            softcap: 0.0,
+            unpadded_n: 0,
+            x_is_q8: 1,
+        };
+        let grid = [(self.rows as u32).div_ceil(64), split_k as u32, 1];
+        unsafe {
+            kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)?;
+        }
+        let total = m * self.rows;
+        let mut ra = QscSplitKReduceArgs {
+            partials: partials_ptr,
+            out: out_ptr,
+            total_elems: total as i32,
+            split_k: split_k as i32,
+            mode: out_mode,
+            unpadded_n: 0,
+            n: self.rows as i32,
+            softcap: 0.0,
+        };
+        unsafe {
+            kernels.launch(
+                "qsc_splitk_reduce_f32",
+                &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], stream),
+                &mut ra,
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Deterministic Split-K prefill GEMM for canonical quantized weights (`m >= 17`).
+    /// Mirrors the `IMMA.16832` prefill dispatch, but takes an explicit `split_k` instead of the
+    /// `mode == 1`-gated [`compute_prefill_split_k`] heuristic, so BF16-output TP callers can
+    /// fill the GPU on short prefill grids (e.g. narrow `attn_k` / `attn_v` shards).
+    /// Returns `Ok(false)` when no split-capable kernel matches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_launch_prefill_splitk(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_q8: u64,
+        x_ds: u64,
+        out_ptr: u64,
+        m: usize,
+        mode: i32,
+        partials_ptr: u64,
+        partials_bytes: usize,
+        split_k: usize,
+    ) -> Result<bool> {
+        if m < 17
+            || split_k < 2
+            || self.rows == 0
+            || x_q8 == 0
+            || !kernels.sm.has_imma_s8()
+            || self.q6kp_lo2_off > 0
+            || self.q4kp_lo2_off > 0
+        {
+            return Ok(false);
+        }
+        let gn128 = (self.rows as u32).div_ceil(128);
+        let gm128 = (m as u32).div_ceil(128);
+        let use_bm64 = m >= 17
+            && (m <= 64 || (m <= 256 && kernels.sm_count <= 48 && gn128.saturating_mul(gm128) < kernels.sm_count))
+            && !crate::runner::env_flag("LUNATIC_NO_PF_64X128");
+        let Some((kname, bn, bm)) = self.imma32_prefill_kernel(use_bm64, m) else {
+            return Ok(false);
+        };
+        let plane_bytes = m.saturating_mul(self.rows).saturating_mul(4);
+        if plane_bytes == 0 || partials_ptr == 0 {
+            return Ok(false);
+        }
+        let fit = (partials_bytes / plane_bytes).min(255);
+        let split_k = split_k.min(fit).min(((self.cols / 128).max(1) / 2).clamp(1, 8));
+        if split_k < 2 {
+            return Ok(false);
+        }
+        let gn = (self.rows as u32).div_ceil(bn);
+        let gm = (m as u32).div_ceil(bm);
+        let mut la = QscLinearArgs {
+            codes: self.codes.ptr(),
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x: x_q8,
+            x_q8_ds: x_ds,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            out: partials_ptr,
+            m: m as i32,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            fmt: self.fmt,
+            mode: 1 | ((split_k as i32) << 8),
+            softcap: 0.0,
+            unpadded_n: 0,
+            x_is_q8: 1,
+        };
+        unsafe {
+            kernels.launch(
+                kname,
+                &LaunchConfig::new([gm, gn, split_k as u32], [256, 1, 1], stream),
+                &mut la,
+            )?;
+        }
+        let total = m * self.rows;
+        let mut ra = QscSplitKReduceArgs {
+            partials: partials_ptr,
+            out: out_ptr,
+            total_elems: total as i32,
+            split_k: split_k as i32,
+            mode,
+            unpadded_n: 0,
+            n: self.rows as i32,
+            softcap: 0.0,
+        };
+        unsafe {
+            kernels.launch(
+                "qsc_splitk_reduce_f32",
+                &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], stream),
+                &mut ra,
+            )?;
+        }
+        Ok(true)
+    }
+
     /// Shared prefill Tensor-Core helper:
     /// 1. Full-rate `284 TOPS` `IMMA.16832.S32.S8` (`128x128x128`, L2-swizzled `[gm, gn, split_k]`)
     ///    for 32-elem-subblock quantized formats (`IQ4_XS`, `Q4_K`, `Q5_K`, `Q8_0`).
@@ -1034,51 +1289,7 @@ impl QscLinear {
             let use_bm64 = m >= 17
                 && (m <= 64 || (m <= 256 && kernels.sm_count <= 48 && gn128.saturating_mul(gm128) < kernels.sm_count))
                 && !crate::runner::env_flag("LUNATIC_NO_PF_64X128");
-            let kimma32 = match (self.canonical, use_bm64) {
-                (Canonical::Iq4Xs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq4xs_64x128", 128u32, 64u32)),
-                (Canonical::Iq4Xs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq4xs_128x128", 128u32, 128u32)),
-                (Canonical::Q4K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q4k_64x128", 128u32, 64u32)),
-                (Canonical::Q4K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q4k_128x128", 128u32, 128u32)),
-                (Canonical::Q5K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q5k_64x128", 128u32, 64u32)),
-                (Canonical::Q5K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q5k_128x128", 128u32, 128u32)),
-                (Canonical::Q6K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q6k_64x128", 128u32, 64u32)),
-                (Canonical::Q6K, false) if m >= 32 && (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q6k_128x128", 128u32, 128u32)),
-                (Canonical::Q8, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q8_64x128", 128u32, 64u32)),
-                (Canonical::Q8, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q8_128x128", 128u32, 128u32)),
-                (Canonical::Iq3S, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3s_64x128", 128u32, 64u32)),
-                (Canonical::Iq3S, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3s_128x128", 128u32, 128u32)),
-                (Canonical::Iq3Xxs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3xxs_64x128", 128u32, 64u32)),
-                (Canonical::Iq3Xxs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3xxs_128x128", 128u32, 128u32)),
-                (Canonical::Iq4Nl, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_iq4nl_64x128", 128u32, 64u32)),
-                (Canonical::Iq4Nl, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_iq4nl_128x128", 128u32, 128u32)),
-                (Canonical::Q5_0, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_0_64x128", 128u32, 64u32)),
-                (Canonical::Q5_0, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_0_128x128", 128u32, 128u32)),
-                (Canonical::Q4_0, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_0_64x128", 128u32, 64u32)),
-                (Canonical::Q4_0, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_0_128x128", 128u32, 128u32)),
-                (Canonical::Q5_1, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_1_64x128", 128u32, 64u32)),
-                (Canonical::Q5_1, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_1_128x128", 128u32, 128u32)),
-                (Canonical::Iq2Xxs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xxs_64x128", 128u32, 64u32)),
-                (Canonical::Iq2Xxs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xxs_128x128", 128u32, 128u32)),
-                (Canonical::Iq1S, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1s_64x128", 128u32, 64u32)),
-                (Canonical::Iq1S, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1s_128x128", 128u32, 128u32)),
-                (Canonical::Iq2S, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2s_64x128", 128u32, 64u32)),
-                (Canonical::Iq2S, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2s_128x128", 128u32, 128u32)),
-                (Canonical::Iq2Xs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xs_64x128", 128u32, 64u32)),
-                (Canonical::Iq2Xs, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xs_128x128", 128u32, 128u32)),
-                (Canonical::Iq1M, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1m_64x128", 128u32, 64u32)),
-                (Canonical::Iq1M, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq1m_128x128", 128u32, 128u32)),
-                (Canonical::Q3K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q3k_64x128", 128u32, 64u32)),
-                (Canonical::Q3K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q3k_128x128", 128u32, 128u32)),
-                (Canonical::Q2K, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q2k_64x128", 128u32, 64u32)),
-                (Canonical::Q2K, false) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q2k_128x128", 128u32, 128u32)),
-                (Canonical::Nvfp4, true) if (self.cols & 63) == 0 && !crate::runner::env_flag("LUNATIC_NVFP4_HMMA") => {
-                    Some(("qsc_gemm_imma32_nvfp4_64x128", 128u32, 64u32))
-                }
-                (Canonical::Nvfp4, false) if (self.cols & 63) == 0 && !crate::runner::env_flag("LUNATIC_NVFP4_HMMA") => {
-                    Some(("qsc_gemm_imma32_nvfp4_128x128", 128u32, 128u32))
-                }
-                _ => None,
-            };
+            let kimma32 = self.imma32_prefill_kernel(use_bm64, m);
             if let Some((kname, bn, bm)) = kimma32 {
                 let gn = (self.rows as u32).div_ceil(bn);
                 let gm = (m as u32).div_ceil(bm);
