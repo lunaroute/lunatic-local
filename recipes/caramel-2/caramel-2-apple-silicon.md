@@ -51,11 +51,11 @@ return HTTP 400 listing the valid names; `ref_audio`, `temperature`, `top_k`, `t
 
 | command | audio | time | notes |
 |---|---:|---:|---|
-| `speak … --best-of 1 --steps 7` ("Hey, um... I'm Caramel. This is actually my voice.") | 4.00 s | 1.83 s | **RTF 0.46 (2.19× RT)**; Metal 4 MPP + Metal vocoder |
-| `speak … --best-of 1 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.72 s | 2.50 s | **RTF 0.92 (1.09× RT)** (MLX `caramel.py`: 3.12 s; `LUNATIC_ENABLE_NAX=0`: 3.23 s) |
-| `speak … --best-of 1 --steps 16` ("Hey, um... I'm Caramel. This is actually my voice.") | 3.52 s | 3.22 s | **RTF 0.92 (1.09× RT)** (MLX `caramel.py`: 4.81 s) |
-| `speak … --best-of 4 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.40 s | 6.58 s | four takes batched on Metal + Metal vocoder (RTF 2.74) |
-| Metal vocoder alone (`take0_patches.npy`) | 2.72 s | 71.5 ms | **38× RT**, 125.2 dB SNR vs MLX, bit-exact streaming |
+| `speak … --best-of 1 --steps 7` ("Hey, um... I'm Caramel. This is actually my voice.") | 4.00 s | 1.60 s | **RTF 0.40 (2.49× RT)**; Metal 4 MPP + Metal vocoder |
+| `speak … --best-of 1 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.72 s | 2.17 s | **RTF 0.80 (1.25× RT)** (MLX `caramel.py`: 3.12 s) |
+| `speak … --best-of 1 --steps 16` ("Hey, um... I'm Caramel. This is actually my voice.") | 3.52 s | 2.92 s | **RTF 0.83 (1.21× RT)** (MLX `caramel.py`: 4.81 s) |
+| `speak … --best-of 4 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.24 s | 4.52 s | four takes batched on Metal + Metal vocoder (RTF 2.02) |
+| Metal vocoder alone (`take0_patches.npy`) | 2.72 s | 56.0 ms | **48× RT**, 125.2 dB SNR vs MLX, bit-exact streaming |
 | `/v1/audio/speech` streamed PCM, `steps 4`, "Streaming test." | 1.12 s | — | first chunk after the take finishes (vocoder is chunked, generation is not) |
 
 Parity against the MLX reference (injected noise, fixtures under `crates/model/tests/fixtures/caramel2/`):

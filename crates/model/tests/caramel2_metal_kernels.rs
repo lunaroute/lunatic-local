@@ -109,7 +109,8 @@ fn linear_matches_cpu_for_m_1_4_11_22_88() -> Result<()> {
             p.o2 = bo as u32;
             p.n4 = k as u32;
             p.n5 = n as u32;
-            gpu.run_items(&[dispatch(&pipe, &p, linear_groups(m, n))], 1)?;
+            let (gx, gy) = linear_grid(m, k, n);
+    gpu.run_items(&[dispatch2(&pipe, &p, gx, gy, true)], 1)?;
             let got = ar.get(&gpu, oo, m * n)?;
             let want = cpu_linear(&x, &w, with_bias.then_some(&bias), m, k, n);
             let (e, mx) = (rel_rms(&got, &want), max_abs(&got, &want));
@@ -388,26 +389,33 @@ fn flow_update_seq_build_and_embed_match_cpu() -> Result<()> {
 fn linear_bench() -> Result<()> {
     let Some(gpu) = gpu_or_skip() else { return Ok(()) };
     let mut rng = Rng(7);
-    for (m, k, n) in [(88usize, 1024usize, 4096usize), (88, 1024, 2048), (88, 1024, 256), (88, 4096, 1024), (1, 2048, 2048), (1, 2048, 256), (15, 2048, 2048), (15, 2048, 8192)] {
+    for (m, k, n) in [(22usize, 1024usize, 4096usize), (22, 4096, 1024), (88, 1024, 4096), (88, 1024, 2048), (88, 1024, 256), (88, 4096, 1024), (1, 2048, 2048), (1, 2048, 256), (15, 2048, 2048), (15, 2048, 8192)] {
         let x: Vec<f32> = (0..m * k).map(|_| rng.normal()).collect();
         let w = rng.bf16_bytes(n * k);
-        let xb = upload_f32(&gpu, &x)?;
-        let wb = upload_bytes(&gpu, &w)?;
-        // One arena holds x (m*k floats) then the output (m*n floats); the pipe binds the arena
-        // as both activation and output buffer with o0 = 0 and o1 = m*k.
         let ar = Arena::new(&gpu)?;
         ar.put(&gpu, 0, &x)?;
         let wb = upload_bytes(&gpu, &w)?;
         let pipe = compile_op(&gpu, COps::Linear, &[&ar.a, &wb, &ar.a], "")?;
+        let (gx, gy) = linear_grid(m, k, n);
         let mut p = CaramelParams::new(k, n, m, 0).offsets(0, m * k, 0, 0, 0);
         p.n4 = k as u32;
         p.n5 = n as u32;
-        let ms = gpu.run_items(&[dispatch(&pipe, &p, linear_groups(m, n))], 20)? * 1e3;
+        let ms_f32 = gpu.run_items(&[dispatch2(&pipe, &p, gx, gy, true)], 20)? * 1e3;
         let got = ar.get(&gpu, m * k, m * n)?;
         let want = cpu_linear(&x, &w, None, m, k, n);
-        assert!(rel_rms(&got, &want) < 1e-3, "linear m={m} k={k} n={n}");
+        assert!(rel_rms(&got, &want) < 1e-3, "linear f32 m={m} k={k} n={n}");
+        // Also benchmark & verify packed half (f16) activation path (n3 = 4).
+        let x_h: Vec<u16> = x.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
+        let x_h_f32: Vec<f32> = x_h.chunks_exact(2).map(|c| f32::from_bits((c[0] as u32) | ((c[1] as u32) << 16))).collect();
+        ar.put(&gpu, 0, &x_h_f32)?;
+        let mut p_h = CaramelParams::new(k, n, m, 4).offsets(0, m * k, 0, 0, 0);
+        p_h.n4 = k as u32;
+        p_h.n5 = n as u32;
+        let ms_h = gpu.run_items(&[dispatch2(&pipe, &p_h, gx, gy, true)], 20)? * 1e3;
+        let got_h = ar.get(&gpu, m * k, m * n)?;
+        assert!(rel_rms(&got_h, &want) < 2e-3, "linear f16 m={m} k={k} n={n} err={}", rel_rms(&got_h, &want));
         let gflops = 2.0 * m as f64 * k as f64 * n as f64 / 1e9;
-        eprintln!("linear m={m} k={k} n={n}: {ms:.3} ms  ({:.1} GFLOP/s)", gflops / (ms / 1e3));
+        eprintln!("linear m={m:2} k={k:4} n={n:4}: f32 {ms_f32:.3} ms ({:.0} GF/s) | f16 {ms_h:.3} ms ({:.0} GF/s)", gflops / (ms_f32 / 1e3), gflops / (ms_h / 1e3));
     }
     Ok(())
 }
