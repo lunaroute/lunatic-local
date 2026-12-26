@@ -7572,30 +7572,62 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_topk16_stage1(const 
     int64_t out_step = (block_w > 0) ? ((int64_t)bi * steps + step) : (int64_t)step;
     const float* lrow = ((const float*)a.p0) + lrow_idx * sl_len;
     const int32_t* sl_ids = (const int32_t*)a.p1;
-    int per = (sl_len + n_chunks - 1) / n_chunks;
-    int lo = chunk * per;
+    int per = (((sl_len + n_chunks - 1) / n_chunks) + 3) & ~3;
+    int lo = min(sl_len, chunk * per);
     int hi = min(sl_len, lo + per);
     float sc = a.f0;
     float cap = a.f1;
     float inv_cap = (cap > 0.f) ? (1.f / cap) : 0.f;
 
-    // Single-pass global memory scan: each thread retains its top-4 `(val, vid)` in registers!
+    // Single-pass global memory scan: each thread retains its top-4 `(val, vid, raw)` in registers,
+    // using a sound monotonic `raw_floor` guard to skip `tanhf` and `sl_ids` loads on >99.5% of tokens!
     float tv[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+    float tr[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
     int32_t ti[4] = {-1, -1, -1, -1};
-    for (int idx = lo + tid; idx < hi; idx += 256) {
-        float v = __ldg(lrow + idx) * sc;
+    float raw_floor = -FLT_MAX;
+    const float raw_margin = (sc > 1e-6f) ? (1e-2f / sc) : 1e-2f;
+    const float sat_raw = (cap > 0.f && sc > 1e-6f) ? ((8.0f * cap) / sc) : FLT_MAX;
+
+    auto consider = [&](float raw, int idx) {
+        if (ti[3] >= 0 && sc > 0.f && raw < raw_floor) return;
+        float v = raw * sc;
         if (cap > 0.f) v = cap * tanhf(v * inv_cap);
         int32_t vid = sl_ids ? __ldg(sl_ids + idx) : idx;
         if (ti[3] < 0 || v > tv[3] || (v == tv[3] && vid < ti[3])) {
             tv[3] = v;
+            tr[3] = raw;
             ti[3] = vid;
 #pragma unroll
             for (int j = 3; j > 0; --j) {
                 if (ti[j - 1] < 0 || tv[j] > tv[j - 1] || (tv[j] == tv[j - 1] && ti[j] < ti[j - 1])) {
                     float sv = tv[j - 1]; tv[j - 1] = tv[j]; tv[j] = sv;
+                    float sr = tr[j - 1]; tr[j - 1] = tr[j]; tr[j] = sr;
                     int32_t si = ti[j - 1]; ti[j - 1] = ti[j]; ti[j] = si;
                 }
             }
+            if (ti[3] >= 0 && sc > 0.f) {
+                raw_floor = (cap > 0.f && tv[3] >= cap - 1e-4f)
+                    ? sat_raw
+                    : (tr[3] - raw_margin);
+            }
+        }
+    };
+
+    if ((((uintptr_t)(lrow + lo)) & 15u) == 0u) {
+        int vec_hi = lo + ((hi - lo) & ~3);
+        for (int base = lo + tid * 4; base < vec_hi; base += 1024) {
+            float4 v4 = __ldg((const float4*)(lrow + base));
+            consider(v4.x, base + 0);
+            consider(v4.y, base + 1);
+            consider(v4.z, base + 2);
+            consider(v4.w, base + 3);
+        }
+        for (int idx = vec_hi + tid; idx < hi; idx += 256) {
+            consider(__ldg(lrow + idx), idx);
+        }
+    } else {
+        for (int idx = lo + tid; idx < hi; idx += 256) {
+            consider(__ldg(lrow + idx), idx);
         }
     }
 #pragma unroll

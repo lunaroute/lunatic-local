@@ -1763,7 +1763,7 @@ impl GlimmerDFlash2Cuda {
         let n_layer = self.layers.len();
         for (il, lw) in self.layers.iter().enumerate() {
             // 2a. Attention dynamic conv projection + side-0 2-tap conv -> conv_bf16/q8/ds
-            lw.w_attn_conv_proj.launch_prequant_ex(
+            lw.w_attn_conv_proj.launch_df2_q8_splitk(
                 kernels,
                 stream,
                 self.d_blk_xn_bf16.ptr(),
@@ -1771,9 +1771,6 @@ impl GlimmerDFlash2Cuda {
                 xn_ds,
                 self.d_blk_dyn.ptr(),
                 block_m,
-                1,
-                0.0,
-                0,
                 sk_scratch,
             )?;
             let mut c0 = GlimmerDf2Args {
@@ -1960,7 +1957,7 @@ impl GlimmerDFlash2Cuda {
             }
 
             // 3a. FFN dynamic conv projection + side-0 2-tap conv -> prequant NVFP4 (or conv_bf16/q8/ds)
-            lw.w_ffn_conv_proj.launch_prequant_ex(
+            lw.w_ffn_conv_proj.launch_df2_q8_splitk(
                 kernels,
                 stream,
                 self.d_blk_xn_bf16.ptr(),
@@ -1968,9 +1965,6 @@ impl GlimmerDFlash2Cuda {
                 xn_ds,
                 self.d_blk_dyn.ptr(),
                 block_m,
-                1,
-                0.0,
-                0,
                 sk_scratch,
             )?;
             let prequant_gu = if !need_q8 {
@@ -2185,7 +2179,7 @@ impl GlimmerDFlash2Cuda {
             allow_w4a4_head,
             sk_scratch,
         )?;
-        self.w_sel_hidden.launch_prequant_ex(
+        self.w_sel_hidden.launch_df2_q8_splitk(
             kernels,
             stream,
             bf_row1,
@@ -2193,9 +2187,6 @@ impl GlimmerDFlash2Cuda {
             sel_ds_row1,
             self.d_sel_h.ptr(),
             steps,
-            1,
-            0.0,
-            0,
             sk_scratch,
         )?;
 
@@ -3013,8 +3004,12 @@ impl GlimmerDFlash2Cuda {
         let conv1_threads: u32 = if h >= 2048 && (h % 512 == 0) { 512 } else { 256 };
         let n_layer = self.layers.len();
 
+        let allow_w4a4_df2_attn = kernels.sm == Sm::Sm121a
+            && total_m >= 128
+            && !env_flag("LUNATIC_NO_W4A4_DF2_ATTN");
+
         for (il, lw) in self.layers.iter().enumerate() {
-            lw.w_attn_conv_proj.launch_prequant_ex(
+            lw.w_attn_conv_proj.launch_df2_q8_splitk(
                 kernels,
                 stream,
                 self.d_blk_xn_bf16.ptr(),
@@ -3022,39 +3017,86 @@ impl GlimmerDFlash2Cuda {
                 xn_ds,
                 self.d_blk_dyn.ptr(),
                 total_m,
-                1,
-                0.0,
-                0,
                 sk_scratch,
             )?;
-            let mut c0 = GlimmerDf2Args {
-                p0: self.d_blk_xn_bf16.ptr(),
-                p1: self.d_blk_dyn.ptr(),
-                p2: lw.attn_conv_base.ptr(),
-                p5: self.d_blk_conv_bf16.ptr(),
-                p6: conv_q8,
-                p7: conv_ds,
-                i0: total_m as i32,
-                i1: h as i32,
-                i2: 0,
-                i3: gsz,
-                i4: block_w as i32,
-                ..Default::default()
+            let prequant_qkv = if allow_w4a4_df2_attn && !need_q8 {
+                match &lw.w_qkv {
+                    Df2Qkv::Fused { w_qkv, .. } => w_qkv.nvfp4_w4a4_prequant_layout(kernels, total_m, sk_scratch),
+                    Df2Qkv::Split { w_q, w_k, w_v } => w_q
+                        .nvfp4_w4a4_prequant_layout(kernels, total_m, sk_scratch)
+                        .filter(|&l| {
+                            w_k.nvfp4_w4a4_prequant_layout(kernels, total_m, sk_scratch) == Some(l)
+                                && w_v.nvfp4_w4a4_prequant_layout(kernels, total_m, sk_scratch) == Some(l)
+                        }),
+                }
+            } else {
+                None
             };
-            unsafe {
-                kernels.launch(
-                    "gl_df2_dyn_conv2_q8",
-                    &pdl_cfg(conv0_grid, [256, 1, 1], stream, use_pdl),
-                    &mut c0,
-                )?;
+            if let Some((x_fp4_ptr, x_sf_ptr)) = prequant_qkv {
+                let m_pad8 = (total_m + 7) & !7;
+                let n_b64_h = h / 64;
+                let q_threads = if n_b64_h <= 128 {
+                    128u32
+                } else if n_b64_h <= 256 {
+                    256u32
+                } else {
+                    320u32
+                };
+                let mut c0_fp4 = GlimmerDf2Args {
+                    p0: self.d_blk_xn_bf16.ptr(),
+                    p1: self.d_blk_dyn.ptr(),
+                    p2: lw.attn_conv_base.ptr(),
+                    p6: x_fp4_ptr,
+                    p7: x_sf_ptr,
+                    i0: total_m as i32,
+                    i1: h as i32,
+                    i2: 0,
+                    i3: gsz,
+                    i4: block_w as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    kernels.launch(
+                        "gl_df2_dyn_conv2_nvfp4_sm120",
+                        &pdl_cfg([m_pad8 as u32, 1, 1], [q_threads, 1, 1], stream, use_pdl),
+                        &mut c0_fp4,
+                    )?;
+                }
+            } else {
+                let mut c0 = GlimmerDf2Args {
+                    p0: self.d_blk_xn_bf16.ptr(),
+                    p1: self.d_blk_dyn.ptr(),
+                    p2: lw.attn_conv_base.ptr(),
+                    p5: self.d_blk_conv_bf16.ptr(),
+                    p6: conv_q8,
+                    p7: conv_ds,
+                    i0: total_m as i32,
+                    i1: h as i32,
+                    i2: 0,
+                    i3: gsz,
+                    i4: block_w as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    kernels.launch(
+                        "gl_df2_dyn_conv2_q8",
+                        &pdl_cfg(conv0_grid, [256, 1, 1], stream, use_pdl),
+                        &mut c0,
+                    )?;
+                }
             }
 
+            let qkv_x_bf16 = if prequant_qkv.is_some() {
+                u64::MAX
+            } else {
+                self.d_blk_conv_bf16.ptr()
+            };
             let fused_qkv = match &lw.w_qkv {
                 Df2Qkv::Fused { w_qkv, .. } => {
                     w_qkv.launch_prequant_w4a4(
                         kernels,
                         stream,
-                        self.d_blk_conv_bf16.ptr(),
+                        qkv_x_bf16,
                         conv_q8,
                         conv_ds,
                         self.d_blk_qkv.ptr(),
@@ -3062,7 +3104,7 @@ impl GlimmerDFlash2Cuda {
                         1,
                         0.0,
                         0,
-                        false,
+                        allow_w4a4_df2_attn,
                         sk_scratch,
                     )?;
                     true
@@ -3071,7 +3113,7 @@ impl GlimmerDFlash2Cuda {
                     w_q.launch_prequant_w4a4(
                         kernels,
                         stream,
-                        self.d_blk_conv_bf16.ptr(),
+                        qkv_x_bf16,
                         conv_q8,
                         conv_ds,
                         self.d_blk_qkv.ptr(),
@@ -3079,13 +3121,13 @@ impl GlimmerDFlash2Cuda {
                         1,
                         0.0,
                         0,
-                        false,
+                        allow_w4a4_df2_attn,
                         sk_scratch,
                     )?;
                     w_k.launch_prequant_w4a4(
                         kernels,
                         stream,
-                        self.d_blk_conv_bf16.ptr(),
+                        qkv_x_bf16,
                         conv_q8,
                         conv_ds,
                         self.d_blk_k.ptr(),
@@ -3093,13 +3135,13 @@ impl GlimmerDFlash2Cuda {
                         1,
                         0.0,
                         0,
-                        false,
+                        allow_w4a4_df2_attn,
                         sk_scratch,
                     )?;
                     w_v.launch_prequant_w4a4(
                         kernels,
                         stream,
-                        self.d_blk_conv_bf16.ptr(),
+                        qkv_x_bf16,
                         conv_q8,
                         conv_ds,
                         self.d_blk_v.ptr(),
@@ -3107,7 +3149,7 @@ impl GlimmerDFlash2Cuda {
                         1,
                         0.0,
                         0,
-                        false,
+                        allow_w4a4_df2_attn,
                         sk_scratch,
                     )?;
                     false
@@ -3247,7 +3289,7 @@ impl GlimmerDFlash2Cuda {
                 1,
                 0.0,
                 0,
-                false,
+                allow_w4a4_df2_attn,
                 sk_scratch,
             )?;
             let mut c1 = GlimmerDf2Args {
@@ -3275,7 +3317,7 @@ impl GlimmerDFlash2Cuda {
                 )?;
             }
 
-            lw.w_ffn_conv_proj.launch_prequant_ex(
+            lw.w_ffn_conv_proj.launch_df2_q8_splitk(
                 kernels,
                 stream,
                 self.d_blk_xn_bf16.ptr(),
@@ -3283,9 +3325,6 @@ impl GlimmerDFlash2Cuda {
                 xn_ds,
                 self.d_blk_dyn.ptr(),
                 total_m,
-                1,
-                0.0,
-                0,
                 sk_scratch,
             )?;
             let prequant_gu = if !need_q8 {
@@ -3535,7 +3574,7 @@ impl GlimmerDFlash2Cuda {
             allow_w4a4_head,
             sk_scratch,
         )?;
-        self.w_sel_hidden.launch_prequant_ex(
+        self.w_sel_hidden.launch_df2_q8_splitk(
             kernels,
             stream,
             self.d_blk_xn_bf16.ptr(),
@@ -3543,9 +3582,6 @@ impl GlimmerDFlash2Cuda {
             xn_ds,
             self.d_sel_h.ptr(),
             total_m,
-            1,
-            0.0,
-            0,
             sk_scratch,
         )?;
 

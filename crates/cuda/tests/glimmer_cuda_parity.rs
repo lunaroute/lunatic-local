@@ -6211,6 +6211,246 @@ fn nvfp4_w4a16_greedy_argmax_single_launch_m256_matches_m1_row_by_row() -> Resul
     Ok(())
 }
 
+#[test]
+fn df2_q8_splitk_matches_unsplit_at_m16_and_m256() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping df2_q8_splitk_matches_unsplit_at_m16_and_m256: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let cols = 6656usize;
+    let max_m = 256usize;
+    for &rows in &[1664usize, 256usize] {
+        let tmp = tempfile::tempdir()?;
+        let gguf_p = tmp.path().join(format!("df2_q8_{rows}.gguf"));
+        let qsc_p = tmp.path().join(format!("df2_q8_{rows}.qsc"));
+        write_glimmer_gguf(&gguf_p, 1, cols as u32, 1024, 32, 2, 128, 64, rows as u32, Canonical::Q8, false)?;
+        let g = Gguf::open(&gguf_p)?;
+        sidecar::build(&g, &qsc_p, 4096)?;
+        let sc = Sidecar::open(&qsc_p)?;
+        let w = QscLinear::upload_full(&ctx, &sc, "output.weight", None, false)?;
+
+        let mut rng = 0xCAFE_BABE_1234_5678u64 ^ (rows as u64);
+        let x_host: Vec<u16> = (0..max_m * cols)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let f = (((rng >> 32) as i32) as f32 / (i32::MAX as f32)) * 1.2;
+                half::bf16::from_f32(f).to_bits()
+            })
+            .collect();
+        let d_x_bf16 = cuda::runtime::DeviceBuffer::alloc(&ctx, x_host.len() * 2)?;
+        d_x_bf16.write(0, bytemuck::cast_slice(&x_host))?;
+        let d_x_q8 = cuda::runtime::DeviceBuffer::alloc(&ctx, max_m * cols)?;
+        let d_x_ds = cuda::runtime::DeviceBuffer::alloc(&ctx, max_m * (cols / 16) * 8)?;
+        let mut qa = cuda::params::QscQuantXArgs {
+            x_bf16: d_x_bf16.ptr(),
+            x_q8: d_x_q8.ptr(),
+            x_ds: d_x_ds.ptr(),
+            rows: max_m as i32,
+            cols: cols as i32,
+        };
+        unsafe {
+            kernels.launch(
+                "qsc_quant_x_q8_1_16",
+                &cuda::runtime::LaunchConfig::new([max_m as u32, 1, 1], [128, 1, 1], &stream),
+                &mut qa,
+            )?;
+        }
+
+        let d_ref = cuda::runtime::DeviceBuffer::alloc(&ctx, max_m * rows * 4)?;
+        let d_got = cuda::runtime::DeviceBuffer::alloc(&ctx, max_m * rows * 4)?;
+        let d_sk = cuda::runtime::DeviceBuffer::alloc(&ctx, 64 * 1024 * 1024)?;
+
+        for &m in &[15usize, 16, 128, 256] {
+            d_ref.zero()?;
+            d_got.zero()?;
+            w.launch_prequant_ex(
+                &kernels,
+                &stream,
+                d_x_bf16.ptr(),
+                d_x_q8.ptr(),
+                d_x_ds.ptr(),
+                d_ref.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                None,
+            )?;
+            w.launch_df2_q8_splitk(
+                &kernels,
+                &stream,
+                d_x_bf16.ptr(),
+                d_x_q8.ptr(),
+                d_x_ds.ptr(),
+                d_got.ptr(),
+                m,
+                Some((d_sk.ptr(), d_sk.len())),
+            )?;
+            stream.synchronize()?;
+            let mut v_ref = vec![0.0f32; m * rows];
+            let mut v_got = vec![0.0f32; m * rows];
+            d_ref.read(0, bytemuck::cast_slice_mut(&mut v_ref))?;
+            d_got.read(0, bytemuck::cast_slice_mut(&mut v_got))?;
+            let diff = v_ref
+                .iter()
+                .zip(&v_got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff < 1e-3,
+                "df2_q8_splitk mismatch at rows={rows}, m={m}: max_abs_diff={diff}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn df2_topk16_stage1_vectorized_matches_cpu_reference() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping df2_topk16_stage1_vectorized_matches_cpu_reference: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let b = 16usize;
+    let block_w = 16usize;
+    let steps = block_w - 1;
+    let top_k = 16usize;
+    let logit_scale = 0.19611613f32;
+    let softcap = 20.0f32;
+
+    for &(sl_len, n_chunks) in &[(102_400usize, 16usize), (1_013usize, 8usize)] {
+        let total_rows = b * block_w;
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (sl_len as u64);
+        let mut logits = vec![0.0f32; total_rows * sl_len];
+        for v in logits.iter_mut() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = (((rng >> 32) as i32) as f32 / (i32::MAX as f32)) * 45.0;
+        }
+        for bi in 0..b {
+            for s in 0..steps {
+                let row_off = (bi * block_w + 1 + s) * sl_len;
+                let ia = (bi * 17 + s * 31 + 3) % (sl_len - 9);
+                let ib = ia + 5; // different float4 lane; sl_ids[ib] < sl_ids[ia] since sl_ids is descending
+                logits[row_off + ia] = 49.0;
+                logits[row_off + ib] = 49.0;
+            }
+        }
+        let sl_ids: Vec<i32> = (0..sl_len).map(|i| ((sl_len - 1 - i) * 2 + 7) as i32).collect();
+
+        let d_logits = cuda::runtime::DeviceBuffer::alloc(&ctx, logits.len() * 4)?;
+        d_logits.write(0, bytemuck::cast_slice(&logits))?;
+        let d_sl_ids = cuda::runtime::DeviceBuffer::alloc(&ctx, sl_ids.len() * 4)?;
+        d_sl_ids.write(0, bytemuck::cast_slice(&sl_ids))?;
+        let total_steps = b * steps;
+        let d_part_v = cuda::runtime::DeviceBuffer::alloc(&ctx, total_steps * n_chunks * top_k * 4)?;
+        let d_part_i = cuda::runtime::DeviceBuffer::alloc(&ctx, total_steps * n_chunks * top_k * 4)?;
+        let d_top_v = cuda::runtime::DeviceBuffer::alloc(&ctx, total_steps * top_k * 4)?;
+        let d_top_i = cuda::runtime::DeviceBuffer::alloc(&ctx, total_steps * top_k * 4)?;
+
+        let mut t1 = cuda::params::GlimmerDf2Args {
+            p0: d_logits.ptr(),
+            p1: d_sl_ids.ptr(),
+            p2: d_part_v.ptr(),
+            p3: d_part_i.ptr(),
+            i0: steps as i32,
+            i1: sl_len as i32,
+            i2: n_chunks as i32,
+            i3: top_k as i32,
+            i4: block_w as i32,
+            f0: logit_scale,
+            f1: softcap,
+            ..Default::default()
+        };
+        let mut t2 = cuda::params::GlimmerDf2Args {
+            p0: d_part_v.ptr(),
+            p1: d_part_i.ptr(),
+            p2: d_top_v.ptr(),
+            p3: d_top_i.ptr(),
+            i0: total_steps as i32,
+            i2: n_chunks as i32,
+            i3: top_k as i32,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch(
+                "gl_df2_topk16_stage1",
+                &cuda::runtime::LaunchConfig::new([n_chunks as u32, steps as u32, b as u32], [256, 1, 1], &stream),
+                &mut t1,
+            )?;
+            kernels.launch(
+                "gl_df2_topk16_stage2",
+                &cuda::runtime::LaunchConfig::new([total_steps as u32, 1, 1], [256, 1, 1], &stream),
+                &mut t2,
+            )?;
+        }
+        stream.synchronize()?;
+        let mut got_v = vec![0.0f32; total_steps * top_k];
+        let mut got_i = vec![0i32; total_steps * top_k];
+        d_top_v.read(0, bytemuck::cast_slice_mut(&mut got_v))?;
+        d_top_i.read(0, bytemuck::cast_slice_mut(&mut got_i))?;
+
+        for bi in 0..b {
+            for s in 0..steps {
+                let lrow = &logits[(bi * block_w + 1 + s) * sl_len..(bi * block_w + 2 + s) * sl_len];
+                let mut cands: Vec<(f32, i32)> = lrow
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &raw)| {
+                        let v = softcap * ((raw * logit_scale) / softcap).tanh();
+                        (v, sl_ids[idx])
+                    })
+                    .collect();
+                cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let base = (bi * steps + s) * top_k;
+                // Explicit `raw = 49.0` cross-lane tie at `(ia, ib)` must pick lowest vocab ID (`sl_ids[ib] < sl_ids[ia]`) first!
+                let ia = (bi * 17 + s * 31 + 3) % (sl_len - 9);
+                let ib = ia + 5;
+                assert_eq!(got_i[base], sl_ids[ib], "winning exact tie must pick lower vocab ID");
+                assert_eq!(got_i[base + 1], sl_ids[ia], "second slot must be the tied partner");
+                for k in 0..top_k {
+                    assert!(
+                        (got_v[base + k] - cands[k].0).abs() < 1e-4,
+                        "topk16 val mismatch at sl_len={sl_len} bi={bi} s={s} k={k}: got={} exp={}",
+                        got_v[base + k],
+                        cands[k].0
+                    );
+                    let near_prev = k > 0 && (cands[k - 1].0 - cands[k].0).abs() <= 2e-5;
+                    let near_next = k + 1 < cands.len() && (cands[k].0 - cands[k + 1].0).abs() <= 2e-5;
+                    if !near_prev && !near_next {
+                        assert_eq!(
+                            got_i[base + k],
+                            cands[k].1,
+                            "topk16 id mismatch at sl_len={sl_len} bi={bi} s={s} k={k}"
+                        );
+                    } else {
+                        let lo_k = k.saturating_sub(2);
+                        let hi_k = (k + 2).min(cands.len() - 1);
+                        assert!(
+                            cands[lo_k..=hi_k].iter().any(|c| c.1 == got_i[base + k]),
+                            "topk16 near-tie id {} not in 2e-5 neighborhood {:?}",
+                            got_i[base + k],
+                            &cands[lo_k..=hi_k]
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 
 
 

@@ -1102,6 +1102,71 @@ impl QscLinear {
         Ok(true)
     }
 
+    /// Drafter-scoped `Q8_0` Split-K GEMM helper (`GlimmerDFlash2Cuda` conv/selector projections only).
+    /// Leaves global `QscLinear::launch_prequant_ex` untouched so `/v1/decisions` `0.00000000` batch
+    /// invariance across `Q8_0` target models cannot change across `m`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_df2_q8_splitk(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        splitk_scratch: Option<(u64, usize)>,
+    ) -> Result<()> {
+        if m >= 5
+            && self.rows >= 256
+            && self.canonical == Canonical::Q8
+            && self.cols >= 1024
+            && (self.cols & 255) == 0
+            && x_q8_ptr != 0
+            && x_ds_ptr != 0
+            && kernels.sm.has_imma_s8()
+            && !crate::runner::env_flag("LUNATIC_NO_DF2_Q8_SPLITK")
+        {
+            if let Some((sp_ptr, sp_bytes)) = splitk_scratch.filter(|&(p, _)| p != 0) {
+                let target_ctas = (kernels.sm_count as usize).saturating_mul(2);
+                if m <= 16 {
+                    let gn = self.rows.div_ceil(64);
+                    if gn < target_ctas {
+                        let max_sk = (self.cols / 256).min(8);
+                        let want_sk = target_ctas.div_ceil(gn.max(1)).clamp(2, max_sk);
+                        if sp_bytes >= want_sk * m * self.rows * 4
+                            && self.launch_verify_splitk(
+                                kernels, stream, x_q8_ptr, x_ds_ptr, out_ptr, 1, sp_ptr, m, want_sk,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    let gn128 = self.rows.div_ceil(128);
+                    let gm128 = m.div_ceil(128);
+                    let use_bm64 = m <= 64
+                        || (m <= 256
+                            && kernels.sm_count <= 48
+                            && gn128.saturating_mul(gm128) < kernels.sm_count as usize);
+                    let bm = if use_bm64 { 64 } else { 128 };
+                    let ctas = gn128 * m.div_ceil(bm);
+                    if ctas < target_ctas {
+                        let want_sk = target_ctas.div_ceil(ctas.max(1)).clamp(2, 8);
+                        if self.try_launch_prefill_splitk(
+                            kernels, stream, x_q8_ptr, x_ds_ptr, out_ptr, m, 1, sp_ptr, sp_bytes, want_sk,
+                        )? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        self.launch_prequant_ex(
+            kernels, stream, x_bf16_ptr, x_q8_ptr, x_ds_ptr, out_ptr, m, 1, 0.0, 0, splitk_scratch,
+        )
+    }
+
     /// Deterministic Split-K prefill GEMM for canonical quantized weights (`m >= 17`).
     /// Mirrors the `IMMA.16832` prefill dispatch, but takes an explicit `split_k` instead of the
     /// `mode == 1`-gated [`compute_prefill_split_k`] heuristic, so BF16-output TP callers can
