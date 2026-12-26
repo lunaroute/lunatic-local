@@ -303,7 +303,7 @@ impl NhDenseW {
                     self.k / other.block_elems() as u32
                 };
                 let misc_two_rows = cfg!(target_os = "macos")
-                    && matches!(other, Canonical::Q5_0 | Canonical::Q4_0 | Canonical::Q4_1)
+                    && matches!(other, Canonical::Q5_0 | Canonical::Q4_0 | Canonical::Q4_1 | Canonical::Iq4Nl)
                     && self.rows >= 512
                     && m <= 4;
                 let gx = if misc_two_rows {
@@ -512,7 +512,7 @@ impl NhExpsW {
                     self.k / other.block_elems() as u32
                 };
                 let misc_two_rows = cfg!(target_os = "macos")
-                    && matches!(other, Canonical::Q5_0 | Canonical::Q8 | Canonical::Q4_0 | Canonical::Q4_1)
+                    && matches!(other, Canonical::Q5_0 | Canonical::Q8 | Canonical::Q4_0 | Canonical::Q4_1 | Canonical::Iq4Nl)
                     && self.rows >= 512
                     && m <= 4;
                 let gx = if misc_two_rows {

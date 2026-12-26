@@ -54,6 +54,11 @@ constant half IQ4NL_H[16] = {
        1.0h,   13.0h,  25.0h,  38.0h,  53.0h,  69.0h,  89.0h, 113.0h
 };
 
+constant short IQ4NL_S[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
 inline uint p8(device const uint* params, uint off) {
     return (params[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
 }
@@ -241,6 +246,18 @@ inline int dot_q4_2l_s4(uint2 qw, short4 al0, short4 al1, short4 ah0, short4 ah1
     return (int(p.x) + int(p.y)) + (int(p.z) + int(p.w));
 }
 
+inline int dot_iq4nl_2l_s4(uint2 qw, short4 al0, short4 al1, short4 ah0, short4 ah1) {
+    uint x = qw.x, y = qw.y;
+    short4 p0 = short4(IQ4NL_S[x & 15u], IQ4NL_S[(x >> 8u) & 15u], IQ4NL_S[(x >> 16u) & 15u], IQ4NL_S[(x >> 24u) & 15u]) * al0;
+    short4 p1 = short4(IQ4NL_S[y & 15u], IQ4NL_S[(y >> 8u) & 15u], IQ4NL_S[(y >> 16u) & 15u], IQ4NL_S[(y >> 24u) & 15u]) * al1;
+    x >>= 4u; y >>= 4u;
+    short4 p2 = short4(IQ4NL_S[x & 15u], IQ4NL_S[(x >> 8u) & 15u], IQ4NL_S[(x >> 16u) & 15u], IQ4NL_S[(x >> 24u) & 15u]) * ah0;
+    short4 p3 = short4(IQ4NL_S[y & 15u], IQ4NL_S[(y >> 8u) & 15u], IQ4NL_S[(y >> 16u) & 15u], IQ4NL_S[(y >> 24u) & 15u]) * ah1;
+    // Sum two short4 products at a time in int (max |127*127| = 16129, 2 terms <= 32258 < 32767).
+    int4 sum4 = int4(p0 + p1) + int4(p2 + p3);
+    return (sum4.x + sum4.y) + (sum4.z + sum4.w);
+}
+
 inline int dot_q5_4l_s4(uint vui, uint qh, uint sub, short4 al, short4 ah) {
     uint qh_lo = (qh >> (sub * 4u)) & 0xFu;
     uint qh_hi = (qh >> (16u + sub * 4u)) & 0xFu;
@@ -256,7 +273,7 @@ inline float dot_q8_4l_f4(uint2 qw, float4 a0, float4 a1) {
     return (p.x + p.y) + (p.z + p.w);
 }
 
-#if SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u || SPEC_0 == 11u
+#if SPEC_0 == 0u || SPEC_0 == 1u || SPEC_0 == 5u || SPEC_0 == 10u || SPEC_0 == 11u
 template <uint ROWS_PER_SG>
 inline void accum_m1_fast_tile(
     uint t_len,
@@ -270,8 +287,8 @@ inline void accum_m1_fast_tile(
     uint pbase0, uint pbase1, uint pbase2, uint pbase3,
     thread float& acc0, thread float& acc1, thread float& acc2, thread float& acc3
 ) {
-#if SPEC_0 == 10u || SPEC_0 == 11u
-#if SPEC_0 == 10u
+#if SPEC_0 == 1u || SPEC_0 == 10u || SPEC_0 == 11u
+#if SPEC_0 == 1u || SPEC_0 == 10u
     device const half* params_h = reinterpret_cast<device const half*>(params);
 #endif
     uint lb = lane >> 1u, sub2 = lane & 1u;
@@ -284,12 +301,29 @@ inline void accum_m1_fast_tile(
             float sa = sh_sa[l_blk];
             short4 al0 = short4(as_type<char4>(al_v.x)), al1 = short4(as_type<char4>(al_v.y));
             short4 ah0 = short4(as_type<char4>(ah_v.x)), ah1 = short4(as_type<char4>(ah_v.y));
+    #if SPEC_0 != 1u
             short4 s4 = (al0 + al1) + (ah0 + ah1);
             int iasum = (int(s4.x) + int(s4.y)) + (int(s4.z) + int(s4.w));
+    #endif
 
             uint2 qw0 = *reinterpret_cast<device const uint2*>(codes + cbase0 + blk * 4u + sub2 * 2u);
             uint2 qw1 = (ROWS_PER_SG >= 2u) ? *reinterpret_cast<device const uint2*>(codes + cbase1 + blk * 4u + sub2 * 2u) : uint2(0u);
-    #if SPEC_0 == 10u
+    #if SPEC_0 == 1u
+            float d0 = float(params_h[pbase0 + blk]);
+            float d1 = (ROWS_PER_SG >= 2u) ? float(params_h[pbase1 + blk]) : 0.0f;
+            acc0 = fma(sa * d0, float(dot_iq4nl_2l_s4(qw0, al0, al1, ah0, ah1)), acc0);
+            if (ROWS_PER_SG >= 2u) {
+                acc1 = fma(sa * d1, float(dot_iq4nl_2l_s4(qw1, al0, al1, ah0, ah1)), acc1);
+            }
+            if (ROWS_PER_SG >= 4u) {
+                uint2 qw2 = *reinterpret_cast<device const uint2*>(codes + cbase2 + blk * 4u + sub2 * 2u);
+                uint2 qw3 = *reinterpret_cast<device const uint2*>(codes + cbase3 + blk * 4u + sub2 * 2u);
+                float d2 = float(params_h[pbase2 + blk]);
+                float d3 = float(params_h[pbase3 + blk]);
+                acc2 = fma(sa * d2, float(dot_iq4nl_2l_s4(qw2, al0, al1, ah0, ah1)), acc2);
+                acc3 = fma(sa * d3, float(dot_iq4nl_2l_s4(qw3, al0, al1, ah0, ah1)), acc3);
+            }
+    #elif SPEC_0 == 10u
             float d0 = float(params_h[pbase0 + blk]);
             float d1 = (ROWS_PER_SG >= 2u) ? float(params_h[pbase1 + blk]) : 0.0f;
             int id0 = dot_q4_2l_s4(qw0, al0, al1, ah0, ah1);
@@ -435,8 +469,8 @@ inline void accum_multi_fast_tile(
     uint pbase0, uint pbase1, uint pbase2, uint pbase3,
     thread float* acc0_m, thread float* acc1_m, thread float* acc2_m, thread float* acc3_m
 ) {
-#if SPEC_0 == 10u || SPEC_0 == 11u
-#if SPEC_0 == 10u
+#if SPEC_0 == 1u || SPEC_0 == 10u || SPEC_0 == 11u
+#if SPEC_0 == 1u || SPEC_0 == 10u
     device const half* params_h = reinterpret_cast<device const half*>(params);
 #endif
     uint lb = lane >> 1u, sub2 = lane & 1u;
@@ -448,7 +482,7 @@ inline void accum_multi_fast_tile(
             uint2 qw1 = (ROWS_PER_SG >= 2u) ? *reinterpret_cast<device const uint2*>(codes + cbase1 + blk * 4u + sub2 * 2u) : uint2(0u);
             uint2 qw2 = (ROWS_PER_SG >= 4u) ? *reinterpret_cast<device const uint2*>(codes + cbase2 + blk * 4u + sub2 * 2u) : uint2(0u);
             uint2 qw3 = (ROWS_PER_SG >= 4u) ? *reinterpret_cast<device const uint2*>(codes + cbase3 + blk * 4u + sub2 * 2u) : uint2(0u);
-    #if SPEC_0 == 10u
+    #if SPEC_0 == 1u || SPEC_0 == 10u
             float d0 = float(params_h[pbase0 + blk]);
             float d1 = (ROWS_PER_SG >= 2u) ? float(params_h[pbase1 + blk]) : 0.0f;
             float d2 = (ROWS_PER_SG >= 4u) ? float(params_h[pbase2 + blk]) : 0.0f;
@@ -459,6 +493,17 @@ inline void accum_multi_fast_tile(
             half2 dm2 = (ROWS_PER_SG >= 4u) ? as_type<half2>(params[pbase2 + blk]) : half2(0.0h);
             half2 dm3 = (ROWS_PER_SG >= 4u) ? as_type<half2>(params[pbase3 + blk]) : half2(0.0h);
     #endif
+    #if SPEC_0 == 1u
+            // Unpack row 0 (& row 1) IQ4_NL LUT weights once across all `cnt` tokens (saves cnt x 16 LUT ops!).
+            short4 w0_l0 = short4(IQ4NL_S[qw0.x & 15u], IQ4NL_S[(qw0.x >> 8u) & 15u], IQ4NL_S[(qw0.x >> 16u) & 15u], IQ4NL_S[(qw0.x >> 24u) & 15u]);
+            short4 w0_l1 = short4(IQ4NL_S[qw0.y & 15u], IQ4NL_S[(qw0.y >> 8u) & 15u], IQ4NL_S[(qw0.y >> 16u) & 15u], IQ4NL_S[(qw0.y >> 24u) & 15u]);
+            short4 w0_h0 = short4(IQ4NL_S[(qw0.x >> 4u) & 15u], IQ4NL_S[(qw0.x >> 12u) & 15u], IQ4NL_S[(qw0.x >> 20u) & 15u], IQ4NL_S[(qw0.x >> 28u) & 15u]);
+            short4 w0_h1 = short4(IQ4NL_S[(qw0.y >> 4u) & 15u], IQ4NL_S[(qw0.y >> 12u) & 15u], IQ4NL_S[(qw0.y >> 20u) & 15u], IQ4NL_S[(qw0.y >> 28u) & 15u]);
+            short4 w1_l0 = (ROWS_PER_SG >= 2u) ? short4(IQ4NL_S[qw1.x & 15u], IQ4NL_S[(qw1.x >> 8u) & 15u], IQ4NL_S[(qw1.x >> 16u) & 15u], IQ4NL_S[(qw1.x >> 24u) & 15u]) : short4(0);
+            short4 w1_l1 = (ROWS_PER_SG >= 2u) ? short4(IQ4NL_S[qw1.y & 15u], IQ4NL_S[(qw1.y >> 8u) & 15u], IQ4NL_S[(qw1.y >> 16u) & 15u], IQ4NL_S[(qw1.y >> 24u) & 15u]) : short4(0);
+            short4 w1_h0 = (ROWS_PER_SG >= 2u) ? short4(IQ4NL_S[(qw1.x >> 4u) & 15u], IQ4NL_S[(qw1.x >> 12u) & 15u], IQ4NL_S[(qw1.x >> 20u) & 15u], IQ4NL_S[(qw1.x >> 28u) & 15u]) : short4(0);
+            short4 w1_h1 = (ROWS_PER_SG >= 2u) ? short4(IQ4NL_S[(qw1.y >> 4u) & 15u], IQ4NL_S[(qw1.y >> 12u) & 15u], IQ4NL_S[(qw1.y >> 20u) & 15u], IQ4NL_S[(qw1.y >> 28u) & 15u]) : short4(0);
+    #endif
             for (uint k = 0u; k < cnt; ++k) {
                 uint sb_l = k * t_len + l_blk;
                 int2 al_v = *reinterpret_cast<threadgroup const int2*>(sh_ai8 + sb_l * 8u + sub2 * 2u);
@@ -466,34 +511,47 @@ inline void accum_multi_fast_tile(
                 float sa = sh_sa[sb_l];
                 short4 al0 = short4(as_type<char4>(al_v.x)), al1 = short4(as_type<char4>(al_v.y));
                 short4 ah0 = short4(as_type<char4>(ah_v.x)), ah1 = short4(as_type<char4>(ah_v.y));
+    #if SPEC_0 == 1u
+                int4 s0 = int4(w0_l0 * al0 + w0_l1 * al1) + int4(w0_h0 * ah0 + w0_h1 * ah1);
+                acc0_m[k] = fma(sa * d0, float((s0.x + s0.y) + (s0.z + s0.w)), acc0_m[k]);
+                if (ROWS_PER_SG >= 2u) {
+                    int4 s1 = int4(w1_l0 * al0 + w1_l1 * al1) + int4(w1_h0 * ah0 + w1_h1 * ah1);
+                    acc1_m[k] = fma(sa * d1, float((s1.x + s1.y) + (s1.z + s1.w)), acc1_m[k]);
+                }
+                if (ROWS_PER_SG >= 4u) {
+                    acc2_m[k] = fma(sa * d2, float(dot_iq4nl_2l_s4(qw2, al0, al1, ah0, ah1)), acc2_m[k]);
+                    acc3_m[k] = fma(sa * d3, float(dot_iq4nl_2l_s4(qw3, al0, al1, ah0, ah1)), acc3_m[k]);
+                }
+    #else
                 short4 s4 = (al0 + al1) + (ah0 + ah1);
                 int iasum = (int(s4.x) + int(s4.y)) + (int(s4.z) + int(s4.w));
 
                 int id0 = dot_q4_2l_s4(qw0, al0, al1, ah0, ah1);
-    #if SPEC_0 == 10u
+        #if SPEC_0 == 10u
                 acc0_m[k] = fma(sa * d0, float(id0 - (iasum << 3)), acc0_m[k]);
-    #else
+        #else
                 acc0_m[k] = fma(sa, fma(float(dm0.x), float(id0), float(dm0.y) * float(iasum)), acc0_m[k]);
-    #endif
+        #endif
                 if (ROWS_PER_SG >= 2u) {
                     int id1 = dot_q4_2l_s4(qw1, al0, al1, ah0, ah1);
-    #if SPEC_0 == 10u
+        #if SPEC_0 == 10u
                     acc1_m[k] = fma(sa * d1, float(id1 - (iasum << 3)), acc1_m[k]);
-    #else
+        #else
                     acc1_m[k] = fma(sa, fma(float(dm1.x), float(id1), float(dm1.y) * float(iasum)), acc1_m[k]);
-    #endif
+        #endif
                 }
                 if (ROWS_PER_SG >= 4u) {
                     int id2 = dot_q4_2l_s4(qw2, al0, al1, ah0, ah1);
                     int id3 = dot_q4_2l_s4(qw3, al0, al1, ah0, ah1);
-    #if SPEC_0 == 10u
+        #if SPEC_0 == 10u
                     acc2_m[k] = fma(sa * d2, float(id2 - (iasum << 3)), acc2_m[k]);
                     acc3_m[k] = fma(sa * d3, float(id3 - (iasum << 3)), acc3_m[k]);
-    #else
+        #else
                     acc2_m[k] = fma(sa, fma(float(dm2.x), float(id2), float(dm2.y) * float(iasum)), acc2_m[k]);
                     acc3_m[k] = fma(sa, fma(float(dm3.x), float(id3), float(dm3.y) * float(iasum)), acc3_m[k]);
-    #endif
+        #endif
                 }
+    #endif
             }
         }
     }
@@ -653,7 +711,7 @@ kernel void main0(
 
     // Fit all SLM strictly within ~10 KiB for Q4_K (FMT 3) so M4 executes 3 WGs/core at M=8;
     // keep 2048 words for IQ4_XS (FMT 2) at M>=4 so K=2048 uses 2 passes instead of 4.
-#if SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u || SPEC_0 == 11u
+#if SPEC_0 == 0u || SPEC_0 == 1u || SPEC_0 == 5u || SPEC_0 == 10u || SPEC_0 == 11u
     // Compact 9.0 KiB pure-int8 SLM (3 WGs/core on Apple M4) with un-tiled fast path + SPEC_4 in {0,1,2} (1/2/4 rows/sg)
     threadgroup int   sh_ai8[2048];
     threadgroup float sh_sa[256];

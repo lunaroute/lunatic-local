@@ -443,6 +443,7 @@ fn gemv_id_misc_four_rows_and_ktiled_sram_match_cpu_ref() {
     let rows = 515usize; // Odd non-multiple of 4, 8, 16, 32
     let n_exp = 2usize;
     for (fmt_id, canon) in [
+        (MISC_IQ4_NL, Canonical::Iq4Nl),
         (MISC_Q4_0, Canonical::Q4_0),
         (MISC_Q4_1, Canonical::Q4_1),
         (MISC_Q5_0, Canonical::Q5_0),
