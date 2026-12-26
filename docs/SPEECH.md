@@ -94,7 +94,7 @@ Attach it to diarised speech with `--speaker-model <spk_dir>` alongside `--diari
 
 Responses gain `speaker_identities` (`matched` / `unknown` / `ambiguous` / `insufficient_audio`, with `voiceprint_id` / `name` only on `matched`) and, with `--return-speaker-embeddings` or `return_speaker_embeddings=true`, `speaker_embeddings`. On `diarize`, `--threshold` stays the diariser's speaker threshold and `--accept-threshold` is Voice ID's; on `transcribe`, `--threshold` and `--margin` are Voice ID's overrides. HTTP transcription requests use the multipart/query fields `identify_speakers`, `return_speaker_embeddings`, `candidates`, `accept_threshold`, `ambiguity_margin` and `min_speech_ms`, and need a diarised response format. Without `--speaker-model`, every request keeps its existing schema and pays zero Voice ID compute.
 
-**Fail closed while uncalibrated:** embedding extraction works unconditionally, while `identify-voice`, `identify_speakers=true` and `POST /v1/audio/voiceprints/identify` return `400 model_uncalibrated` until `config.json` carries a calibrated `operating_point` or the caller passes both `accept_threshold` and `ambiguity_margin`. The pinned export currently has no `operating_point`: Milestone D calibration with `tools/voice_id_reference/eval_voice_id.py` on LibriSpeech and VoxConverse/AMI is still pending (see [the calibration steps](../recipes/voice-id/README.md#5-calibration-milestone-d--pending-external-datasets)). Single-clip VAD is measurement-only: `speech_ms` changes with `--vad-model`, the embedding does not.
+**Fail closed while uncalibrated:** embedding extraction works unconditionally, while `identify-voice`, `identify_speakers=true` and `POST /v1/audio/voiceprints/identify` return `400 model_uncalibrated` until `config.json` carries a calibrated `operating_point` or the caller passes both `accept_threshold` and `ambiguity_margin`. The pinned export currently has no `operating_point`: Milestone D calibration with `tools/voice_id_reference/eval_voice_id.py` on LibriSpeech and VoxConverse/AMI is still pending (see [the calibration steps](../recipes/voice-id/README.md#6-calibration-milestone-d--pending-external-datasets)). Single-clip VAD is measurement-only: `speech_ms` changes with `--vad-model`, the embedding does not.
 
 ### CPU-only transcription
 
@@ -222,7 +222,7 @@ fn transcribe(model_dir: &Path, pcm: &[f32]) -> Result<String, Box<dyn Error>> {
 
 ### Extract and match speaker embeddings
 
-`lunatic-asr` exposes the pure-CPU SpeechBrain ECAPA-TDNN engine and open-set matcher without pulling in any GPU features, database, or HTTP server:
+`lunatic-asr` exposes the SpeechBrain ECAPA-TDNN engine and open-set matcher without pulling in any database or HTTP server (`SpeakerEmbeddingEngine::load` runs the native CUDA engine when the `cuda` feature and a GPU are available — RTX 3090: 23 ms per 30 s clip, 700x the CPU engine, same embeddings to `cosine 1.0`; `load_cpu` keeps the pure-CPU path):
 
 ```rust
 use lunatic_asr::voice_id::{

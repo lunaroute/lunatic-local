@@ -371,7 +371,27 @@ cargo build --release --locked --no-default-features --features cpu --bin perf_v
 # add --json for a machine-readable report
 ```
 
-**Pending validation (not measured yet):** x86-64 CPU figures, and Milestone D dataset calibration (LibriSpeech `test-clean`/`test-other` 1:1 EER/FAR/FRR, open-set 1:N false-ID/recall curves at `N = 5, 20, 50, 100, 1000`, VoxConverse/AMI diarized attribution). `tools/voice_id_reference/export_ecapa.py` keeps `OPERATING_POINT = None` and runtime matching fails closed with `model_uncalibrated` until `tools/voice_id_reference/eval_voice_id.py` is run on those datasets (see [recipes/voice-id/README.md](../recipes/voice-id/README.md#5-calibration-milestone-d--pending-external-datasets)). No dataset accuracy numbers are claimed here.
+**x86-64 CPU figures and the RTX 3090 CUDA engine** are in the next section. **Pending validation (not measured yet):** Milestone D dataset calibration (LibriSpeech `test-clean`/`test-other` 1:1 EER/FAR/FRR, open-set 1:N false-ID/recall curves at `N = 5, 20, 50, 100, 1000`, VoxConverse/AMI diarized attribution). `tools/voice_id_reference/export_ecapa.py` keeps `OPERATING_POINT = None` and runtime matching fails closed with `model_uncalibrated` until `tools/voice_id_reference/eval_voice_id.py` is run on those datasets (see [recipes/voice-id/README.md](../recipes/voice-id/README.md#6-calibration-milestone-d--pending-external-datasets)). No dataset accuracy numbers are claimed here.
+
+### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on x86 CPU and NVIDIA RTX 3090 CUDA (`sm_86`)
+
+Same engine family and checkpoint as the Apple Silicon section above, measured on an AMD EPYC 7262 host (8 cores / 16 threads) and one RTX 3090 (driver `620.70.10`, CUDA 13.5). `perf_voice_id` (synthetic syllable-modulated 16 kHz clips, median of 3–5 runs after 1 warm-up). The CUDA engine (`cuda::EcapaCuda`: GPU SpeechBrain fbank + FP32 ECAPA-TDNN, zero cuBLAS) reproduces the CPU engine to `cosine 1.00000000` / max `|diff|` `<= 7.6e-6` on the real checkpoint (`VOICE_ID_DIR=<spk_dir> cargo test --release --no-default-features --features cuda -p cuda --test voice_id_cuda -- --ignored --nocapture`).
+
+| clip duration | speech_ms | CPU (8-core x86) | RTF | **RTX 3090 CUDA** | **RTF** | speed-up | Apple M4 CPU (reference) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1.50 s | 720 | 603 ms | 2.5 | **9.0 ms** | **167** | 67x | 340.8 ms |
+| 5.00 s | 3320 | 1,881 ms | 2.7 | **10.5 ms** | **476** | 179x | 1,056 ms |
+| 15.00 s | 12,900 | 7,204 ms | 2.1 | **15.3 ms** | **980** | 471x | 3,166 ms |
+| 30.00 s | 21,320 | 16,098 ms | 1.9 | **23 ms** | **1,300** | 700x | 6,390 ms |
+| 45.00 s (two 15 s windows) | — | 20,911 ms | 2.2 | **41 ms** | **1,100** | 507x | — |
+
+The CPU column includes the CPU SpeechBrain fbank (36.7 ms at 5 s, 220 ms at 30 s), which the CUDA path also moves on-chip (`vi_fbank_db` + `vi_fbank_norm`); the network forward alone is ~20 ms for a 30 s clip (~150 kernel launches; `vi_gemm` ~4.3 TFLOPS FP32 on the tiled 128x128x8 kernel). Device memory ~340 MiB; cold load 0.35 s after the CUDA context exists (1.38 s including context creation). Candidate matching is unchanged (CPU, `10` / `50` / `100` / `1,000` candidates: `0.010` / `0.051` / `0.103` / `1.03` ms on this host).
+
+```bash
+cargo build --release --locked --no-default-features --features cuda --bin lunatic-local --bin perf_voice_id
+./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 3 --warmup 1 [--device cpu]   # backend= line
+./target/release/lunatic-local embed-voice models/ecapa-tdnn-voxceleb clip16k.wav --device 0 --json
+```
 
 ### Nemotron-3-Diarization (speaker diarisation) on NVIDIA Blackwell CUDA (`sm_120a`)
 

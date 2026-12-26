@@ -1,8 +1,8 @@
-# Stateless Voice ID (`speechbrain-ecapa-voxceleb`, pure CPU)
+# Stateless Voice ID (`speechbrain-ecapa-voxceleb`, CUDA or CPU)
 
-`lunatic-local` extracts 192-dimensional SpeechBrain ECAPA-TDNN speaker embeddings and matches callers' inline candidate profiles entirely on CPU, with no database, auth layer, Python runtime or extra crates. Every request is stateless: callers either read the returned embedding or pass candidate embeddings inline for server-side open-set matching.
+`lunatic-local` extracts 192-dimensional SpeechBrain ECAPA-TDNN speaker embeddings and matches callers' inline candidate profiles, with no database, auth layer, Python runtime or extra crates. On an NVIDIA GPU (build with `--features cuda`) the fbank frontend and the ECAPA-TDNN network run as native FP32 CUDA kernels (zero cuBLAS, RTX 3090: ~9 ms per 1.5 s clip, 23 ms per 30 s clip — 700x the CPU engine); on every other host the same math runs on the CPU. Both backends return the same embedding for one `model_key` (`cosine 1.0`), so candidate profiles enrolled on one backend match on the other. Every request is stateless: callers either read the returned embedding or pass candidate embeddings inline for server-side open-set matching.
 
-- **Standalone Voice ID** (`serve <spk_dir>` or pure CPU build): `POST /v1/audio/embeddings` returns an embedding; `POST /v1/audio/voiceprints/identify` matches a clip against inline `candidates`.
+- **Standalone Voice ID** (`serve <spk_dir>`, CUDA or CPU build): `POST /v1/audio/embeddings` returns an embedding; `POST /v1/audio/voiceprints/identify` matches a clip against inline `candidates`.
 - **Diarized speaker attribution**: `serve <asr_dir> --diarizer <diar_dir> --speaker-model <spk_dir>`, `transcribe --diarizer ... --speaker-model ...`, and `diarize <diar_dir> <audio> --format json --speaker-model <spk_dir>` identify or return embeddings for each diarised speaker (`A`, `B`, ...).
 - **Zero drift:** without `--speaker-model`, existing speech and `proxy` requests are byte-identical and pay zero Voice ID compute.
 
@@ -44,14 +44,15 @@ VOICE_ID_REF_DIR=/tmp/voice-id-ref cargo test --release --locked --no-default-fe
   --candidates candidates.json --threshold 0.5 --margin 0.1 --json
 # {"status":"matched","voiceprint_id":"alex","name":"Alex","speech_ms":2600}
 
-# Standalone HTTP server (pure CPU; optional --vad-model only measures speech_ms).
-./lunatic-local serve models/ecapa-tdnn-voxceleb --host 127.0.0.1 --port 18082
+# Standalone HTTP server (CUDA when a GPU is present, else CPU; --device cpu forces the CPU
+# engine; optional --vad-model only measures speech_ms).
+./lunatic-local serve models/ecapa-tdnn-voxceleb --host 127.0.0.1 --port 18082 --device 0
 ```
 
 - `embed-voice` prints `<model_key> dim=<N> duration_ms=<MS> speech_ms=<MS>` and the vector JSON array on two lines, or one JSON object with `--json`. Pure silence/too-short audio fails with `insufficient_speech`.
 - `identify-voice` prints `matched|unknown|ambiguous|insufficient_audio|unavailable`, `speech_ms` and the matched `voiceprint_id`/`name`, or one JSON object with `--json`. `--vad-model` changes only `speech_ms`; embeddings are identical with or without it.
 - `serve` accepts `--host`, `--port`, `--served-model-name`, `--vad-model`. It advertises `/v1/models`, `/models`, `/v1/models/{id}`, `/models/{id}` (including `default`), `/health`, `/v1/audio/embeddings` and `/v1/audio/voiceprints/identify`.
-- `serve`, `embed-voice` and `identify-voice` run on CPU in every feature profile; Python/Vulkan/CUDA GPUs are not used.
+- `--device <N|cpu|auto>` (default `auto`): `embed-voice`, `identify-voice`, `serve <spk_dir>` and `perf_voice_id` use the native CUDA engine on device `N` when built with `--features cuda`, else the CPU engine; `LUNATIC_CUDA_DEVICE` sets the default ordinal. `transcribe --speaker-model` follows the ASR `--device`. Vulkan GPUs are not used.
 
 Candidate profiles JSON is the same for CLI, HTTP and proxy:
 
@@ -138,7 +139,29 @@ curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions \
 
 `transcribe` uses `--threshold` (not `--accept-threshold`) for Voice ID's `accept_threshold`, and requires `--response-format diarized_json` or `verbose_json`; `--stdin-jsonl` is refused with Voice ID flags.
 
-## 4. Proxy
+## 4. NVIDIA GPUs (RTX 3090 and other CUDA devices)
+
+Build with the CUDA feature; nothing else changes on the request side.
+
+```bash
+cargo build --release --locked --no-default-features --features cuda --bin lunatic-local --bin perf_voice_id
+./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 5 --warmup 1   # backend=cuda
+./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 3 --warmup 1 --device cpu
+```
+
+Measured on one RTX 3090 (`sm_86`, CUDA 13.5) against the CPU engine on the same host (AMD EPYC 7262, 8 cores):
+
+| clip | CPU engine | CUDA engine | speed-up |
+|---:|---:|---:|---:|
+| 1.5 s | 603 ms | **9.0 ms** | 67x |
+| 5 s | 1.9 s | **10.5 ms** | 179x |
+| 15 s | 7.2 s | **15.3 ms** | 471x |
+| 30 s | 16.1 s | **23 ms** | 700x |
+| 45 s | 20.9 s | **41 ms** | 507x |
+
+The GPU embedding matches the CPU embedding to `cosine 1.00000000` (max `|diff|` `<= 7.6e-6` on this checkpoint over 1–45 s clips; the GPU fbank differs from the CPU fbank by `<= 6.6e-4`), so identification thresholds and enrolled candidate profiles carry over unchanged. Device memory is ~340 MiB; the diarised attribution path (`--speaker-model`) embeds each diarised speaker with the same engine.
+
+## 5. Proxy
 
 Put a standalone speaker checkpoint in `models:` (no `ctx`) to serve `/v1/audio/embeddings` and `/v1/audio/voiceprints/identify`, and attach `speaker_model:` to a group whose ASR model already has a `diarizer:`:
 
@@ -165,7 +188,7 @@ groups:
 - The standalone `voice-id` model is advertised with `surfaces: ["audio/embeddings"]` and `capabilities.voice_id`, mismatched routes return `400` (an ASR model with a speaker_model attached is not a speaker server), and diarised transcript requests use the ASR model ID on `/v1/audio/transcriptions`.
 - `/v1/audio/embeddings` (multipart or raw audio) and `/v1/audio/voiceprints/identify` (multipart, `file` + `candidates` + optional thresholds) have the **32 MiB** cap; all candidates, calibration and overrides are validated **before** any group switch or eviction, and coded errors (`model_uncalibrated`, `invalid_candidates`, `model_incompatible`, ...) pass through unchanged. `GET /v1/models` keeps `capabilities.voice_id` across cold, live and unloaded transitions, and credential/connection header stripping matches every other proxy route.
 
-## 5. Calibration (Milestone D) — pending external datasets
+## 6. Calibration (Milestone D) — pending external datasets
 
 **`operating_point` is intentionally absent from `tools/voice_id_reference/export_ecapa.py`'s `OPERATING_POINT`.** Until it is calibrated on licensed/consented datasets, `identify` / `identify_speakers` fail closed with `400 model_uncalibrated` unless the request supplies **both** `accept_threshold` and `ambiguity_margin` (or the CLI supplies `--threshold`/`--margin` or `--accept-threshold`/`--margin`). No dataset numbers have been measured yet; do not publish target values as measured.
 
@@ -216,7 +239,7 @@ python3 tools/voice_id_reference/eval_voice_id.py \
 
 `--serve http://127.0.0.1:18082` reads embeddings from a running `serve <spk_dir>` instead of spawning `embed-voice` per clip. The report's `recommended_operating_point` is the candidate (`accept_threshold`, `ambiguity_margin`, `min_speech_ms`, plus `overlap_threshold` from the diarized sweep) that meets the target; paste it into `OPERATING_POINT` in `tools/voice_id_reference/export_ecapa.py` and re-run the exporter so `config.json` carries the calibrated values. The harness compares centroid vs max-sample scoring and untrimmed `embed-voice` enrollment vs diarized clean-span queries in the same report. `--cache` files contain raw embedding vectors, like the API response; keep them local and delete them when done.
 
-## 6. CPU benchmarks and parity
+## 7. CPU benchmarks and parity
 
 Measured on an Apple M4 (10 cores, 16 GiB unified memory, macOS 26.6.2 `25G83`), `perf_voice_id` from commit `7893c68` (engine unchanged from `a1e41cf`), built with `cargo build --release --locked --no-default-features --features cpu`. Checkpoint: the pinned export above (`83.2 MB`, `ecapa_tdnn_speaker:v1:192:1e730b868567dc6b`), uncalibrated.
 
@@ -250,7 +273,7 @@ Golden parity (`--parity /tmp/voice-id-ref`, the SpeechBrain fixture above): fba
 
 **Not measured here:** x86-64 CPU numbers. Do not copy Apple Silicon figures into an x86-64 row; run `perf_voice_id` on that host.
 
-## 7. Limitations
+## 8. Limitations
 
 - **Not authentication.** ECMAScript/ECAPA cosine thresholds are a local recognition aid; they do not resist determined spoofing, replay, voice cloning, or adversarial audio. Do not use Voice ID as an authentication factor.
 - **Calibration pending.** Without a grounded `operating_point`, matching fails closed unless callers supply both thresholds. The target is `< 1%` open-set 1:N false-ID at `N <= 50`; publish measured FAR/recall curves up to `N = 1,000` from `eval_voice_id.py` and pass tighter `accept_threshold` overrides for larger galleries.

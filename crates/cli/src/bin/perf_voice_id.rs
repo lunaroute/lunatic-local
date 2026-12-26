@@ -1,4 +1,5 @@
-//! CPU latency/RTF, gallery scaling and memory benchmark for the SpeechBrain ECAPA-TDNN Voice ID engine.
+//! Latency/RTF, gallery scaling and memory benchmark for the SpeechBrain ECAPA-TDNN Voice ID
+//! engine (native CUDA when a GPU is available, else the CPU engine; `--device` selects).
 //!
 //! Measures cold checkpoint load (SHA-256 verified), warm embedding latency and RTFx after
 //! `--warmup` passes, peak RSS (`getrusage`), candidate-matching latency for
@@ -136,6 +137,7 @@ struct Options {
     warmup: usize,
     gallery_sizes: Vec<usize>,
     parity_dir: Option<PathBuf>,
+    device: Option<String>,
 }
 
 struct Report {
@@ -144,6 +146,7 @@ struct Report {
     dimension: usize,
     model_bytes: u64,
     load_ms: f64,
+    backend: &'static str,
     operating_point: Option<OperatingPoint>,
     audio_path: String,
     audio_s: f64,
@@ -189,6 +192,7 @@ impl Report {
                 "dimension": self.dimension,
                 "model_bytes": self.model_bytes,
                 "load_ms": self.load_ms,
+                "backend": self.backend,
                 "calibrated": self.operating_point.is_some(),
                 "operating_point": operating_point,
             },
@@ -227,8 +231,8 @@ impl Report {
             None => "uncalibrated (no operating_point in config.json)".to_string(),
         };
         out.push_str(&format!(
-            "model {} key={} dimension={} bytes={} load={:.1} ms\n",
-            self.model_name, self.model_key, self.dimension, self.model_bytes, self.load_ms
+            "model {} key={} dimension={} bytes={} load={:.1} ms backend={}\n",
+            self.model_name, self.model_key, self.dimension, self.model_bytes, self.load_ms, self.backend
         ));
         out.push_str(&format!("{op}\n"));
         out.push_str(&format!(
@@ -375,7 +379,7 @@ fn measure(opts: &Options) -> Result<Report> {
     anyhow::ensure!(opts.runs >= 1, "--runs must be >= 1");
     let model_bytes = std::fs::metadata(opts.model_dir.join("model.safetensors"))?.len();
     let started = Instant::now();
-    let engine = SpeakerEmbeddingEngine::load(&opts.model_dir)?;
+    let engine = lunatic_asr::voice_id::load_speaker_engine(&opts.model_dir, opts.device.as_deref())?;
     let load_ms = started.elapsed().as_secs_f64() * 1000.0;
     let info = engine.info().clone();
 
@@ -451,6 +455,7 @@ fn measure(opts: &Options) -> Result<Report> {
         dimension: info.dimension,
         model_bytes,
         load_ms,
+        backend: engine.backend().as_str(),
         operating_point: info.operating_point,
         audio_path: opts.wav.display().to_string(),
         audio_s,
@@ -470,7 +475,7 @@ fn measure(opts: &Options) -> Result<Report> {
 
 fn usage() {
     println!(
-        "Usage: perf_voice_id --model <SPK_DIR> --wav <FILE> [--runs 3] [--warmup 1] [--gallery-sizes 10,50,100,1000] [--parity <REF_DIR>] [--json]"
+        "Usage: perf_voice_id --model <SPK_DIR> --wav <FILE> [--runs 3] [--warmup 1] [--gallery-sizes 10,50,100,1000] [--parity <REF_DIR>] [--device <N|cpu|auto>] [--json]"
     );
 }
 
@@ -506,6 +511,7 @@ fn run() -> Result<i32> {
         warmup,
         gallery_sizes,
         parity_dir,
+        device: flag_s("--device"),
     };
     let report = measure(&opts)?;
     if has("--json") {
@@ -558,6 +564,7 @@ mod tests {
             warmup: 1,
             gallery_sizes: sizes,
             parity_dir: None,
+            device: None,
         })
         .unwrap();
         let json = report.to_json();

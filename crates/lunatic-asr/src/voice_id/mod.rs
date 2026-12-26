@@ -14,7 +14,7 @@ pub use recognizer::{
     validate_candidates_json,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use model::silero_vad::{SileroVad, VadOptions};
 use model::speaker_embedding::{EcapaTdnn, SpeakerEmbeddingConfig};
 use std::path::Path;
@@ -204,19 +204,121 @@ pub fn measure_speech_ms(pcm_16k: &[f32], vad: Option<&SileroVad>) -> u32 {
     ((active * 20) as u32).min(duration_ms)
 }
 
+/// The CUDA device the Voice ID engine should use: `LUNATIC_CUDA_DEVICE` (ordinal) when a GPU
+/// is present, else `None`.
+#[cfg(feature = "cuda")]
+fn cuda_device() -> Result<Option<usize>> {
+    let count = cuda::runtime::Device::count()?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let ord: usize = std::env::var("LUNATIC_CUDA_DEVICE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if ord >= count {
+        anyhow::bail!("LUNATIC_CUDA_DEVICE {ord} is out of range ({count} CUDA device(s))");
+    }
+    Ok(Some(ord))
+}
+
 fn ms_from_16k_samples(samples: usize) -> u32 {
     ((samples as f64) * 1000.0 / TARGET_SAMPLE_RATE as f64).round() as u32
 }
 
-/// Loaded SpeechBrain ECAPA-TDNN speaker embedding engine (`Send + Sync`, pure CPU).
+/// Speaker-embedding backend of a loaded [`SpeakerEmbeddingEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerEmbeddingBackend {
+    /// `model::speaker_embedding::EcapaTdnn` on the CPU.
+    Cpu,
+    /// `cuda::EcapaCuda`: the same math on a CUDA GPU (`cuda` feature).
+    #[cfg(feature = "cuda")]
+    Cuda { device: usize },
+}
+
+impl SpeakerEmbeddingBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            #[cfg(feature = "cuda")]
+            Self::Cuda { .. } => "cuda",
+        }
+    }
+}
+
+/// Device selection for a speaker embedding engine: `None` / `"auto"` picks CUDA when
+/// available, `"cpu"` the CPU engine, a number the CUDA device ordinal.
+pub fn parse_speaker_device(s: Option<&str>) -> Result<Option<SpeakerEmbeddingBackend>> {
+    match s {
+        None => Ok(None),
+        Some(v) => {
+            let t = v.trim();
+            if t.eq_ignore_ascii_case("auto") {
+                Ok(None)
+            } else if t.eq_ignore_ascii_case("cpu") {
+                Ok(Some(SpeakerEmbeddingBackend::Cpu))
+            } else {
+                let n: usize = t
+                    .parse()
+                    .with_context(|| format!("invalid --device value '{v}' (expected numeric GPU ordinal, 'cpu', or 'auto')"))?;
+                #[cfg(feature = "cuda")]
+                {
+                    Ok(Some(SpeakerEmbeddingBackend::Cuda { device: n }))
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let _ = n;
+                    bail!("--device {n}: this build has no CUDA support (use 'cpu' or 'auto')")
+                }
+            }
+        }
+    }
+}
+
+/// Load a speaker embedding engine on the selected backend (`parse_speaker_device`).
+pub fn load_speaker_engine(dir: &Path, device: Option<&str>) -> Result<SpeakerEmbeddingEngine> {
+    match parse_speaker_device(device)? {
+        None => SpeakerEmbeddingEngine::load(dir),
+        Some(SpeakerEmbeddingBackend::Cpu) => SpeakerEmbeddingEngine::load_cpu(dir),
+        #[cfg(feature = "cuda")]
+        Some(SpeakerEmbeddingBackend::Cuda { device }) => SpeakerEmbeddingEngine::load_cuda(dir, device),
+    }
+}
+
+enum Embedder {
+    Cpu(EcapaTdnn),
+    #[cfg(feature = "cuda")]
+    Cuda(Box<cuda::EcapaCuda>),
+}
+
+/// Loaded SpeechBrain ECAPA-TDNN speaker embedding engine (`Send + Sync`).
+///
+/// `load` picks the backend: a CUDA GPU (ordinal from `LUNATIC_CUDA_DEVICE`, else `0`) when
+/// built with the `cuda` feature and one is present, otherwise the CPU engine; `load_cpu` and
+/// `load_cuda` choose explicitly. Both produce the same 192-dimensional unit embedding for one
+/// `model_key` (GPU vs CPU agreement `cosine 1.0`, max `|diff|` `< 1e-5`), so candidate
+/// profiles are interchangeable across backends.
 pub struct SpeakerEmbeddingEngine {
     info: SpeakerModelInfo,
-    ecapa: EcapaTdnn,
+    embedder: Embedder,
 }
 
 impl SpeakerEmbeddingEngine {
-    /// Load and SHA-256-verify a `ecapa_tdnn_speaker` checkpoint directory.
+    /// Load and SHA-256-verify a `ecapa_tdnn_speaker` checkpoint directory on the best backend.
     pub fn load(dir: &Path) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        {
+            match cuda_device() {
+                Ok(Some(ord)) => return Self::load_cuda(dir, ord),
+                Err(e) => eprintln!("lunatic-local: Voice ID CUDA unavailable ({e:#}); using the CPU engine"),
+                Ok(None) => {}
+            }
+        }
+        Self::load_cpu(dir)
+    }
+
+    /// Load on the CPU engine regardless of available GPUs.
+    pub fn load_cpu(dir: &Path) -> Result<Self> {
         let (ecapa, cfg) = EcapaTdnn::load(dir)
             .with_context(|| format!("load speaker embedding model {}", dir.display()))?;
         let info = SpeakerModelInfo {
@@ -226,7 +328,35 @@ impl SpeakerEmbeddingEngine {
             sample_rate: cfg.fbank.sample_rate,
             operating_point: cfg.operating_point,
         };
-        Ok(Self { info, ecapa })
+        Ok(Self { info, embedder: Embedder::Cpu(ecapa) })
+    }
+
+    /// Load on the CUDA engine of device `ord` (`cuda` feature).
+    #[cfg(feature = "cuda")]
+    pub fn load_cuda(dir: &Path, ord: usize) -> Result<Self> {
+        let cfg = model::speaker_embedding::SpeakerEmbeddingConfig::from_dir(dir)?
+            .with_context(|| format!("load speaker embedding model {}", dir.display()))?;
+        let dev = cuda::runtime::Device::get(ord)
+            .with_context(|| format!("CUDA device {ord} for the speaker embedding model"))?;
+        let ecapa = cuda::EcapaCuda::load(dir, dev)
+            .with_context(|| format!("load speaker embedding model {} on CUDA device {ord}", dir.display()))?;
+        let info = SpeakerModelInfo {
+            name: speaker_name(dir),
+            model_key: cfg.model_key(),
+            dimension: cfg.embedding_dim,
+            sample_rate: cfg.fbank.sample_rate,
+            operating_point: cfg.operating_point,
+        };
+        Ok(Self { info, embedder: Embedder::Cuda(Box::new(ecapa)) })
+    }
+
+    /// The backend this engine runs on.
+    pub fn backend(&self) -> SpeakerEmbeddingBackend {
+        match &self.embedder {
+            Embedder::Cpu(_) => SpeakerEmbeddingBackend::Cpu,
+            #[cfg(feature = "cuda")]
+            Embedder::Cuda(e) => SpeakerEmbeddingBackend::Cuda { device: e.device().ordinal() },
+        }
     }
 
     pub fn info(&self) -> &SpeakerModelInfo {
@@ -285,9 +415,12 @@ impl SpeakerEmbeddingEngine {
 
     /// Embed 16 kHz mono PCM directly (used for clean diarized speaker spans).
     pub fn embed_16k_raw(&self, pcm_16k: &[f32]) -> std::result::Result<Vec<f32>, VoiceIdError> {
-        self.ecapa
-            .embed_16k(pcm_16k)
-            .map_err(|e| VoiceIdError::new(VoiceIdErrorCode::InvalidAudio, format!("{e:#}")))
+        let r = match &self.embedder {
+            Embedder::Cpu(e) => e.embed_16k(pcm_16k),
+            #[cfg(feature = "cuda")]
+            Embedder::Cuda(e) => e.embed_16k(pcm_16k),
+        };
+        r.map_err(|e| VoiceIdError::new(VoiceIdErrorCode::InvalidAudio, format!("{e:#}")))
     }
 }
 
