@@ -85,9 +85,10 @@ mod tests {
     #[test]
     fn encode_text_wraps_with_bos_and_audio_start() {
         let tok = tokenize::CaramelTokenizer::empty_for_tests();
-        // Empty vocabulary: every character is `<unk>` (0); only the wrapper ids matter here.
+            // Empty vocabulary: every character (including the `▁` the normalizer prepends) is
+        // `<unk>` (0); only the wrapper ids matter here.
         assert_eq!(encode_text(&tok, "hi <p:500> there", "normal").unwrap(),
-                   vec![1, 0, 0, 73443, 0, 0, 0, 0, 0, 101]);
+                   vec![1, 0, 0, 0, 73443, 0, 0, 0, 0, 0, 0, 101]);
         assert_eq!(encode_text(&tok, "a <p:200><p:900>", "normal").unwrap(), vec![1, 0, 73442, 73444, 101]);
         let plain = encode_text(&tok, "a", "normal").unwrap().len();
         let happy = encode_text(&tok, "a", "happy").unwrap().len();
