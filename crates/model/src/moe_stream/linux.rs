@@ -266,6 +266,7 @@ pub struct LoadPlan {
     override_budget: Option<PoolBudget>,
     pub history: bool,
     pub draft: bool,
+    pub mtp: bool,
     pub vision: bool,
     pub omissions: Vec<&'static str>,
     pub available: u64,
@@ -354,10 +355,11 @@ impl LoadPlan {
     }
 
     pub fn summary(&self) -> String {
+        let mtp = if self.mtp { "+mtp" } else { "" };
         let layout = match &self.pool {
-            None => "resident".to_owned(),
+            None => format!("resident{mtp}"),
             Some(pool) => format!(
-                "moe-stream {}: {} bytes in {} groups, 2 x {} stage bytes",
+                "moe-stream {}{mtp}: {} bytes in {} groups, 2 x {} stage bytes",
                 if self.compact {
                     "compact GGUF"
                 } else {
@@ -607,6 +609,7 @@ fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> 
             override_budget: r.pool,
             history: c.history,
             draft: c.draft,
+            mtp: r.mtp && c.draft,
             vision: c.vision,
             omissions,
             available,

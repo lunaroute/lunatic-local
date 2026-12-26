@@ -2898,9 +2898,10 @@ impl Engine {
                         let stream_tag = if q4.moe_stream_stats().is_some() { "+moe-stream" } else { "" };
                         return format!("{rt} ({spec}+f16gdn{stream_tag})");
                     }
-                    if let ModelGraph::Qwen35(q35, _) = graph {
+                    if let ModelGraph::Qwen35(q35, nd) = graph {
                         if q35.moe_stream_stats().is_some() {
-                            return format!("{rt} (qwen35moe+moe-stream)");
+                            let mtp = if q35.has_mtp && *nd > 0 { "+mtp" } else { "" };
+                            return format!("{rt} (qwen35moe+moe-stream{mtp})");
                         }
                     }
                     if let ModelGraph::Inkling(_, ds) = graph {
@@ -2944,12 +2945,14 @@ impl Engine {
                             return format!("vulkan (dflash2+burst{stream_tag})");
                         }
                         if !stream_tag.is_empty() {
-                            return "vulkan (moe-stream)".into();
+                            let mtp = if q4.has_mtp && *nd > 0 { "+mtp" } else { "" };
+                            return format!("vulkan (moe-stream{mtp})");
                         }
                     }
-                    if let ModelGraph::Qwen35(q35, _) = graph {
+                    if let ModelGraph::Qwen35(q35, nd) = graph {
                         if q35.moe_stream_stats().is_some() {
-                            return "vulkan (qwen35moe+moe-stream)".into();
+                            let mtp = if q35.has_mtp && *nd > 0 { "+mtp" } else { "" };
+                            return format!("vulkan (qwen35moe+moe-stream{mtp})");
                         }
                     }
                     if let ModelGraph::NemotronH(nh, use_mtp) = graph {

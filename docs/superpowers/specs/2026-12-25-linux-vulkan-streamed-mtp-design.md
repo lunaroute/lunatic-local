@@ -39,7 +39,28 @@ Live validation (`Qwen4-35B-A3B-UD-IQ4_XS`, 36-token prompt, `temperature=0`, `r
 - Automatic MTP (no explicit `--n-draft`) on the bundled sidecar also ran MTP (`drafted=12 accepted=12`).
 - Stale pre-change bundled sidecar (41 bundles including the MTP layer) was rebuilt automatically to the new layout (40 streamed groups, MTP experts resident in header).
 
-Not covered live: a real MTP-enabled Qwen3.x MoE checkpoint (`Qwen3.5-35B-A3B-MTP` / `Qwen3.6-35B-A3B` with inline MTP) was not available locally; that path is covered by the toy `qwen35_moe_streaming_mtp_parity` test and the shared planner/sidecar tests. Real-checkpoint Qwen35 MoE MTP memory sizing and acceptance remain to be measured on a Strix host.
+Real `qwen35moe` MTP checkpoint (`unsloth/Qwen3.6-35B-A3B-MTP-GGUF` `Qwen3.6-35B-A3B-UD-IQ2_M.gguf`, 25-token prompt, `--ctx 1024 --moe-cache-mb 2048 --moe-stream on`, 10 GiB scope, compact sidecar):
+
+- `--n-draft 1`: `non-pool 3,095 MiB` vs `2,773 MiB` with `--no-draft` (322 MiB resident MTP addition); 16/16 rounds `spec mtp proposed=1 accepted=1`; 32-token output matched `--no-draft` exactly; `1,551 ms` vs `1,653 ms` total.
+- Automatic MTP (no `--n-draft`): planned and active; 16/16 accepted rounds; matched `--no-draft`; `1,300 ms` total.
+
+**Remaining speculative combinations (Radeon 890M, 10 GiB scope):**
+
+- Qwen4 bundled `O_DIRECT` with `--n-draft 2`: greedy, `T = 0.6` sampled (`seed=42`), and `"prediction"` requests all completed with MTP active (`spec drafted/accepted` 20/14, 20/14, 21/20 respectively) and prefix-cache hits on the follow-ups.
+- Qwen3.6-35B-A3B-MTP bundled `O_DIRECT` (sidecar rebuilt without `LUNATIC_MOE_DIRECT_GGUF`): 16/16 `spec mtp proposed=1 accepted=1` rounds and the same 32-token output as compact/`--no-draft`.
+- Qwen3.6 `LUNATIC_SPEC_AUTO=1` with streaming: first request `spec auto mode=Plain`, second/third requests selected `Mtp` (accepted drafts; prefix cache hit on request 3). No errors.
+
+**Three-trial medians (Radeon 890M, 10 GiB scope, 48 output tokens, greedy):** Qwen4 `UD-IQ4_XS` 2,766 → 2,040 ms total (20.9 → 30.6 decode tok/s) compact and 4,866 → 3,984 ms (13.1 → 17.3) bundled `O_DIRECT`; Qwen3.6 `UD-IQ2_M` 2,148 → 1,635 ms (28.6 → 41.6) compact and 3,113 → 2,575 ms (22.0 → 29.5) bundled; all MTP cells accepted 24/24 rounds per trial. Full table: `docs/BENCHMARKS.md`.
+
+Still not measured: Qwen3.5-35B-A3B-MTP / 122B-A10B variants and external `mtp-*.gguf` under a trunk without an inline MTP block (the local Qwen4 checkpoint has inline MTP, so external-MTP selection is covered only by the planner/external-file code path).
+
+**Summary diagnostics:** `LoadPlan::summary` marks an active planned MTP with `+mtp` (e.g. `moe-stream bundled+mtp`), and `Engine::backend_summary` prints `vulkan (moe-stream+mtp)` / `vulkan (qwen35moe+moe-stream+mtp)` when MTP is active; omission under pressure is reported in the plan omissions.
+
+**Multi-turn prefix cache + MTP + streaming (Radeon 890M):**
+
+- Qwen3.6-35B-A3B-MTP `UD-IQ2_M` (compact sidecar, 10 GiB scope): turn 2 reported `cached_tokens=20`, ran MTP (`spec mtp proposed=1 accepted=1`) and returned the same answer as `--no-draft`.
+- Qwen4-35B-A3B `UD-IQ4_XS` bundled `O_DIRECT` (10 GiB scope): single-slot turn 2 reported `cached_tokens=36`, `spec drafted=1 accepted=1`, parity with `--no-draft`; with `--slots 2`, A → B → A follow-up restored `cached_tokens=34` and accepted the MTP draft.
+
 
 ## 4. Files changed
 

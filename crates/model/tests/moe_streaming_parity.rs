@@ -669,12 +669,14 @@ fn resident_mtp_geometry() -> Result<()> {
         r.draft = Feature { bytes: 64 << 20, required: true };
         let streamed = plan_load(&g, &gpu, &r)?;
         assert!(streamed.pool.is_some() && streamed.draft, "streaming MTP must be planned (q4={q4})");
+        assert!(streamed.summary().contains("+mtp"), "{}", streamed.summary());
         r.draft.required = false;
         let huge = plan_load(&g, &gpu, &LoadRequest {
             draft: Feature { bytes: 1 << 60, required: false },
             ..r
         })?;
         assert!(huge.pool.is_some() && !huge.draft);
+        assert!(!huge.summary().contains("+mtp"), "{}", huge.summary());
         assert!(huge.omissions.iter().any(|s| s.contains("MTP")), "omissions: {:?}", huge.omissions);
     }
     Ok(())
