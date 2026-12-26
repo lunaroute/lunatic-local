@@ -137,6 +137,8 @@ curl -fsS http://127.0.0.1:18081/v1/audio/speech \
 
 For streaming, request `"stream": true` with `"response_format": "pcm"` instead of WAV. See the [speech API examples](../AGENTS.md#36-openai-text-to-speech-post-v1audiospeech) for streaming and reference audio. For a persistent CLI worker, use `--stdin-jsonl`.
 
+**Caramel-2 (Apple Silicon Metal, 48 kHz):** `lunatic-local speak` and `serve` also run Cloudy's 1.1B flow-matching TTS (`naklecha/caramel-2`) natively on Apple Silicon Metal (zero-copy BF16 safetensors, two voices `caramel-2-female`/`caramel-2-male`, six tones via `--tone`, best-of-N candidate scoring via `--best-of`, −16 LUFS mastering, and native Metal vocoder). See the [Caramel-2 Apple Silicon recipe](../recipes/caramel-2/caramel-2-apple-silicon.md).
+
 ## Serve ASR and TTS from one address
 
 Use [`lunatic-local proxy`](../AGENTS.md#6-proxy-mode-lunatic-local-proxy) to put transcription, translation, speech and text models behind one base URL. Create `models.yaml` in the directory above `./models/`; relative paths resolve from the YAML file's directory:

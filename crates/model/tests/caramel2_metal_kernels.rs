@@ -1,4 +1,5 @@
 //! Metal kernel parity against plain CPU loops on synthetic data (Apple Silicon only).
+#![cfg(all(feature = "vulkan", target_os = "macos"))]
 
 use anyhow::Result;
 use model::caramel_gpu::*;

@@ -1,12 +1,12 @@
 # lunatic-local — Hardware Benchmarks, Model Notes & Tuning Reference
 
-Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz, Nemotron-3-Diarization), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
+Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz, Caramel-2, Nemotron-3-Diarization), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
 
 > Back to [README.md](../README.md) · Per-model serving guides: [recipes/](../recipes/) · Agent guide: [AGENTS.md](../AGENTS.md)
 
 ---
 
-## Apple Silicon Model Notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz & Nemotron-3-Diarization)
+## Apple Silicon Model Notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz, Caramel-2 & Nemotron-3-Diarization)
 
 ### Hy-MT3-1.8B translation on Apple Silicon
 
@@ -231,6 +231,20 @@ Measured on **Apple M4 Max (Metal 4 & Metal 3)**, `Q8_0` Talker/CP + `F16` Vocod
 | **`lunatic-local` `0.6B-Base` (Metal 4)** | **`71.1 ms`** | **`1.2 ms`** | `17.2 ms` | **`0.209`** | **`59.9 fps` (`4.80× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `70.6 ms` TTFA, `0.207` RTF (`60.3 fps`) |
 | **`lunatic-local` `0.6B-CustomVoice` (`ryan`, Metal 4)** | **`66.6 ms`** | **`0.9 ms`** | `16.1 ms` | **`0.199`** | **`62.7 fps` (`5.02× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `76.0 ms` TTFA, `0.228` RTF (`54.8 fps`) |
 | **`lunatic-local` `1.7B-Base` (Metal 4)** | **`101.9 ms`** | **`1.1 ms`** | `38.7 ms` | **`0.249`** | **`50.2 fps` (`4.02× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `107.7 ms` TTFA, `0.264` RTF (`47.4 fps`) |
+
+### Caramel-2 Text-to-Speech (`1.1B`, 48 kHz) on Apple Silicon
+
+Native Apple Silicon Metal flow-matching TTS engine for `naklecha/caramel-2` (`crates/model/src/caramel/`, `crates/model/src/caramel_gpu/`, `crates/model/src/caramel.metal`, exposed through `lunatic-local speak`, `lunatic-local serve <caramel_dir>`, and `lunatic-tts`). Loads BF16 safetensors zero-copy via `mmap` (no sidecar), keeps an FP32 residual stream with packed FP16 activations for `M > 4` into zero-staging Metal 4 `mpp::tensor_ops::matmul2d` (`device bfloat × device half -> float`, fused `QkvProj`, fused `GateUpSwiglu` `BM=32`, single-template `o_f16`/`down_f16` `BM=32`, active on Apple9 M4 and Apple10+ M5 NAX; `LUNATIC_ENABLE_NAX=0` selects the Metal 3 `simdgroup_matrix` fallback), single-submit-per-patch flow recording, GPU-batched `best_of` candidate scoring + −16 LUFS mastering (with optional `ffmpeg` Opus round-trip), and a native Metal streaming vocoder (125.2 dB SNR vs MLX, bit-exact stream vs buffered). Recipe: [`recipes/caramel-2/caramel-2-apple-silicon.md`](../recipes/caramel-2/caramel-2-apple-silicon.md).
+
+Measured on **Apple M4 (10-core, 16 GiB, macOS 26.6.2)** (`lunatic-local speak models/caramel-2 --stdin-jsonl`):
+
+| Mode / Prompt | Audio | `lunatic-local` (Metal 4 MPP) | RTF / Speed | MLX `caramel.py` |
+|---|---:|---:|---:|---:|
+| `--best-of 1 --steps 7` ("Hey, um... I'm Caramel. This is actually my voice.") | 4.00 s | **1.57 s** | **0.39 (2.54× RT)** | — |
+| `--best-of 1 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.72 s | **2.12 s** | **0.78 (1.28× RT)** | 3.12 s (RTF 1.08) |
+| `--best-of 1 --steps 16` ("Hey, um... I'm Caramel. This is actually my voice.") | 3.52 s | **2.69 s** | **0.77 (1.31× RT)** | 4.81 s (RTF 1.07) |
+| `--best-of 4 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.24 s | **4.50 s** | **2.01** | — |
+| Metal vocoder alone (`take0_patches.npy`) | 2.72 s | **55.6 ms** | **0.020 (49× RT)** | 125.2 dB SNR |
 
 #### Measure single-stream Glimmer on M5 Max
 
@@ -1760,7 +1774,7 @@ crates/
   model/      Model configs, CPU reference oracles, XMX/Metal vision encoder (`qwen3vl`, `inkling2v`), GPU decode/prefill graphs (`inkling2_loop`, `qwen4exp`, `qwen35moe`, `qwen35`, `flint`, `dflash_gpu`, `dspark_gpu`)
   tokenizer/    Byte-level BPE, Tekken v15, tiktoken & Qwen2 NFC tokenizers
   lunatic-asr/  Embeddable Rust Speech-to-Text library (Cohere Transcribe 2.0, Nemotron 3.5 ASR, Whisper Large v3)
-  lunatic-tts/  Embeddable Rust Text-to-Speech library (Qwen3-TTS-12Hz 0.6B/1.7B on Apple Silicon Metal, AMD RDNA Vulkan, NVIDIA CUDA + CPU FP32 oracle)
+  lunatic-tts/  Embeddable Rust Text-to-Speech library (Qwen3-TTS-12Hz 0.6B/1.7B on Apple Silicon Metal, AMD RDNA Vulkan, NVIDIA CUDA; Caramel-2 1.1B 48 kHz on Apple Silicon Metal + CPU FP32 oracles)
   serve/        Hyper HTTP server (/v1/chat/completions, /v1/responses, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
   cli/          `lunatic-local` CLI/HTTP binary (`serve`, `probe`, `catalog`, `info`, `transcribe`, `speak`) + `perf_*` harnesses
 ```

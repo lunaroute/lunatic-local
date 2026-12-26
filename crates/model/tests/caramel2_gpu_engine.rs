@@ -1,4 +1,5 @@
 //! Metal engine parity against the MLX fixtures and the CPU engine (Apple Silicon, real checkpoint).
+#![cfg(all(feature = "vulkan", target_os = "macos"))]
 
 use anyhow::Result;
 use model::caramel::cpu::{self, CaramelRequest};
