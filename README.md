@@ -107,7 +107,7 @@ An agent can give a test log to **Qwen3.5-4B** or **Nemotron-3-Nano-4B** and ask
 
 Both modes **share the same model weights** on one server. On supported model and backend combinations, they also **share a GPU prefix cache**. Only matching opening tokens can be reused, so different prompt templates can limit reuse even for the same document.
 
-For models that support batched decisions, asking multiple questions together lets the engine process their common input once. Other backends evaluate questions sequentially. For example, Glimmer on Vulkan starts each evaluation with an empty cache.
+For models that support batched decisions, asking multiple questions together lets the engine process their common input once. Other backends evaluate questions sequentially. Glimmer on Vulkan now reuses its live KV prefix across decision questions (still evaluating suffixes sequentially, not in one segmented pass).
 
 The dedicated Decision-8B encoder is optional and supports decisions only. Check `GET /v1/models` for the active model's `surfaces` and `vision` flag.
 
