@@ -4,6 +4,9 @@
 
 pub mod config;
 pub mod cpu;
+pub mod dsp;
+pub mod master;
+pub mod score;
 pub mod fixtures;
 pub mod model;
 pub mod tables;
