@@ -145,6 +145,20 @@ def main() -> int:
         ref_len = int(engine.voices[voice]["bk"].shape[3])
         prefill_info[voice] = {"ref_len": ref_len, "prefix_len": int(prefix_len), "cap": int(cap),
                                "cache_len": int(cache_len), "text_ids": ids}
+        if vi == 0:
+            # Taps for localising residual-LM differences: prefill internals.
+            m_ = engine.model
+            v = engine.voices[voice]
+            tok_mx = mx.array(np.array(ids + [caramel.AUDIO_START_ID], dtype=np.int32)[None, :], dtype=mx.int32)
+            text_emb = m_.base_lm.embed_tokens(tok_mx)
+            enc_out, _ = m_.base_lm(text_emb, causal=True, past_kvs=(v["bk"], v["bv"]), pos_offset=ref_len)
+            res_in = m_.fusion_concat_proj(mx.concatenate([enc_out, mx.zeros_like(enc_out)], axis=-1))
+            res_blocks, _ = m_.residual_lm.layers[0](res_in, None, True, (v["rk"][0], v["rv"][0]))
+            res_raw, _ = m_.residual_lm(res_in, causal=True, past_kvs=(v["rk"], v["rv"]), pos_offset=ref_len, )
+            save("tap_enc_out", f32(enc_out[0]))
+            save("tap_res_in", f32(res_in[0]))
+            save("tap_res_layer0", f32(res_blocks[0]))
+            save("tap_res_raw_last", f32(res_raw[0][-1]))
         if vi != 0:
             continue
         # First iteration of `_patches` with the injected noise, keeping intermediates.
@@ -172,14 +186,25 @@ def main() -> int:
         mx.eval(pred)
         save("step_pred", f32(pred[0]))
         emb = m.enc_to_lm_proj(m.feat_encoder(pred[:, None, :, :]))
+        # Taps: the LM step output and its FSQ codes, for parity diagnostics.
+        import mlx.nn as nn
+        pos0 = mx.array(prefix_len, dtype=mx.int32)
+        nb = len(m.base_lm.layers)
+        idx = mx.arange(cache_len, dtype=mx.int32)
+        mask_tap = mx.where(idx <= pos0, mx.array(0.0, dtype=mx.bfloat16), mx.array(-1e9, dtype=mx.bfloat16))[None, None, None, :]
+        nlm_tap, _, _ = m.base_lm.step(emb, list(caches[:nb]), list(caches[nb:2 * nb]), pos0, mask_tap)
+        codes_tap = mx.round(mx.tanh(m.fsq_layer.in_proj(nlm_tap)) * 9.0) / 9.0
+        save("step_nlm", f32(nlm_tap[0]))
+        save("step_codes", f32(codes_tap[0]))
+        stop_logits = m.stop_head(nn.silu(m.stop_proj(lm_h)))[0].astype(mx.float32)
         ar_step = engine._get_ar_step(cache_len, 1)
         ar_out = ar_step(lm_h, pred, mx.array(prefix_len, dtype=mx.int32), *caches)
         stop, nlm_q, nres = ar_out[0], ar_out[1], ar_out[2]
-        mx.eval(emb, stop, nlm_q, nres)
+        mx.eval(emb, stop, nlm_q, nres, stop_logits)
         save("step_emb", f32(emb[0]))
         save("step_nlmq", f32(nlm_q[0]))
         save("step_resh", f32(nres[0]))
-        save("step_stoplogits", f32(mx.array(stop, dtype=mx.float32)))
+        save("step_stoplogits", f32(stop_logits))
         step_info["stop_argmax"] = int(stop[0].item())
     save_json("prefill", {"text": MAIN_TEXT, "tone": MAIN_TONE, "voices": prefill_info, "step": step_info})
 

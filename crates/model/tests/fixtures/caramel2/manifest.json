@@ -980,6 +980,33 @@
    ],
    "dtype": "float32"
   },
+  "tap_enc_out.npy": {
+   "shape": [
+    15,
+    2048
+   ],
+   "dtype": "float32"
+  },
+  "tap_res_in.npy": {
+   "shape": [
+    15,
+    2048
+   ],
+   "dtype": "float32"
+  },
+  "tap_res_layer0.npy": {
+   "shape": [
+    15,
+    2048
+   ],
+   "dtype": "float32"
+  },
+  "tap_res_raw_last.npy": {
+   "shape": [
+    2048
+   ],
+   "dtype": "float32"
+  },
   "step_noise.npy": {
    "shape": [
     4,
@@ -1022,6 +1049,20 @@
    ],
    "dtype": "float32"
   },
+  "step_nlm.npy": {
+   "shape": [
+    1,
+    2048
+   ],
+   "dtype": "float32"
+  },
+  "step_codes.npy": {
+   "shape": [
+    1,
+    512
+   ],
+   "dtype": "float32"
+  },
   "step_emb.npy": {
    "shape": [
     1,
@@ -1043,7 +1084,7 @@
   },
   "step_stoplogits.npy": {
    "shape": [
-    1
+    2
    ],
    "dtype": "float32"
   },
