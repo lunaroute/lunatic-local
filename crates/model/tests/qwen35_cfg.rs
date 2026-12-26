@@ -361,3 +361,24 @@ fn qwen35_gpu_prefill_ctx_bounds_and_short_mtp_slot0() {
     assert_eq!(short_mtp, short_plain, "short-prompt MTP diverged from plain M=1");
     let _ = std::fs::remove_file(&sc_path);
 }
+
+
+#[test]
+fn qwen35_nvfp4_companion_scale_is_scalar_and_nvfp4_only() {
+    let nv = [0u8; 36];
+    let f8 = [0u8; 64];
+    let s = 0.5f32.to_le_bytes();
+    let f = write_gguf(
+        &[],
+        &[
+            ("blk.0.ffn_gate.weight", vec![64, 1], 40, &nv),
+            ("blk.0.ffn_gate.scale", vec![1], 0, &s),
+            ("blk.0.attn_qkv.weight", vec![64, 1], 43, &f8),
+            ("blk.0.attn_qkv.scale", vec![1], 0, &s),
+        ],
+    );
+    let g = Gguf::open(f.path()).unwrap();
+    assert_eq!(model::qwen35::nvfp4_weight_scale(&g, "blk.0.ffn_gate.weight").unwrap(), Some(0.5));
+    assert_eq!(model::qwen35::nvfp4_weight_scale(&g, "blk.0.attn_qkv.weight").unwrap(), None);
+    assert_eq!(model::qwen35::nvfp4_weight_scale(&g, "missing.weight").unwrap(), None);
+}
