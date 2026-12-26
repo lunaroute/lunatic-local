@@ -153,12 +153,29 @@ Update the `const _: () = assert!(size_of::<…>() == N)` lines.
 
 ## 6. Phasing
 
-- **P0 (measure):** the `C` sweep above on existing multi-slot Qwen4 HF NVFP4; confirms the knee,
-  the prefix-loss cost, and the bucket set. No new code.
+- **P0 (measure, done 2026-12-25 on `sparky1`):** `--no-draft --slots 64 --ctx 4096` and
+  `--slots 16 --ctx 32768` on `~/models/Qwen4-35B-A3B-NVFP4` (35B-A3B MoE, the class of
+  Qwen3.6-35B-A3B), 128/100 output tokens, `temperature: 0`, distinct prompts per request:
+
+  | ctx | C=1 | C=2 | C=4 | C=8 | C=16 | C=32 | C=64 |
+  |---|---|---|---|---|---|---|---|
+  | `4K` (short prompt) | 62 | 100 | 159 | 238 | 318 | 370 | 482 tok/s aggregate |
+  | `15.6K` prompt | 62 | 100 | 178 | 272 | 381 | — | — |
+
+  Findings: (a) batched decode scales to **C=16 (6.1× on 15.6K, 5.1× on 4K)** and still climbs to
+  C=64 at short context (+51% over 16); there is no knee below 16, so the bucket set
+  `{2,4,8,16}` with 32/64 added in P2 is justified; (b) **prefill is serial per slot** — TTFT for a
+  16-request burst of 15.6K prompts was `72.4 s` (≈ 16 × 4.5 s), so a 16-slot server makes long-prompt
+  bursts *slower to first token* than a 1-slot one. This does not block the design (prefill batching
+  is out of scope) but must be documented in the recipe, and the fit/build work must not assume
+  TTFT improves with slots.
+
+  Also measured: `--slots 16` caps concurrency (`serve` queues beyond slot count) — a C=32 burst ran
+  in two `~16`-request waves (TTFT `72.8 s` then `149.6 s`).
 - **P1 (correctness):** two arenas, per-row ABI (attention + fused GDN m1 pair), new slot-aware
   prefill, per-row sampler, Q6KP-safe chunked heads, `MAX_BATCH_ROWS` buffers, `B <= 16`, no graphs,
   dense + MoE on `Qwen35Cuda`, load-time fit check. Tests in §5.2. 35B + 122B.
-- **P2 (speed + wiring):** per-bucket CUDA graphs, 32/64 buckets only if P0 supports them, `serve`
-  sampled-with-draft capability, `info`/`catalog`/`probe` accounting, recipe/benchmarks.
+- **P2 (speed + wiring):** per-bucket CUDA graphs, 32/64 buckets (P0 says they pay at short context),
+  `serve` sampled-with-draft capability, `info`/`catalog`/`probe` accounting, recipe/benchmarks.
 - **P3 (separate designs):** qwen4exp (`Qwen4Cuda`) multi-slot, batched MTP/DFlash, batched prefix
   anchors, `eval_logits_batch`, paged KV only if a workload needs it.
