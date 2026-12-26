@@ -261,12 +261,17 @@ fn main() -> Result<()> {
                     } else {
                         false
                     };
-                    let bytes = model::neutrino::metal::working_set(ctx, draft)?;
+                    let bytes = model::neutrino::metal::working_set(ctx, draft, false)?;
+                    let fused = model::neutrino::metal::working_set(ctx, draft, true)?;
                     let mode = if draft { "EAGLE3" } else { "plain" };
                     let directory = model::neutrino::open(&model.join("neutrino-2-mac.weights"))?;
                     println!("Neutrino-2 Metal (Powered by Neutrino, Fermion Research)");
                     println!("FV51MAC1, {} tensors, {mode}, FP16 KV, {ctx} context", directory.len());
-                    println!("Estimated GPU working set with scratch: {} MiB", bytes >> 20);
+                    println!(
+                        "Estimated GPU working set with scratch: {} MiB ({} MiB fused)",
+                        bytes >> 20,
+                        fused >> 20
+                    );
                     return Ok(());
                 }
                 if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {

@@ -284,6 +284,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if model.arch == "dory2" && (opts.slots != 1 || !(1..=262_144).contains(&opts.ctx)) {
                     continue;
                 }
+                if model.arch == "neutrino2" && (opts.slots != 1 || !(1..=131_072).contains(&opts.ctx)) {
+                    continue;
+                }
                 for quant in model.quants {
                     if !quant.hardware_ids.contains(&target_id) {
                         continue;
@@ -2003,6 +2006,29 @@ mod tests {
             .expect("missing NemoChonk on 128 GiB Apple Silicon");
         assert!(nc.status.runnable());
         assert!(nc.quant.recommended);
+    }
+
+    #[test]
+    fn neutrino_runs_on_a_16gb_mac_and_not_on_an_8gb_one() {
+        let big = evaluate_fit(&mock_mac(16.0, 11.84), &ProbeOptions { ctx: 2048, show_all: true, ..Default::default() });
+        let n = big
+            .iter()
+            .find(|e| e.model.id == "neutrino-2" && e.quant.name == "FV51")
+            .expect("Neutrino-2 FV51 on a 16 GiB Mac");
+        assert!(n.status.runnable(), "{:?}", n.status);
+        assert_eq!(n.model.arch, "neutrino2");
+        let small = evaluate_fit(&mock_mac(8.0, 5.0), &ProbeOptions { ctx: 2048, show_all: true, ..Default::default() });
+        let n = small
+            .iter()
+            .find(|e| e.model.id == "neutrino-2" && e.quant.name == "FV51")
+            .expect("Neutrino-2 listed with show_all on an 8 GiB Mac");
+        assert!(!n.status.runnable(), "{:?}", n.status);
+        // One slot and at most the 131,072 token limit `serve` enforces.
+        let two = evaluate_fit(&mock_mac(64.0, 48.0), &ProbeOptions { ctx: 2048, slots: 2, show_all: true, ..Default::default() });
+        assert!(two.iter().all(|e| e.model.id != "neutrino-2"));
+        let at = |ctx| evaluate_fit(&mock_mac(128.0, 96.0), &ProbeOptions { ctx, show_all: true, ..Default::default() });
+        assert!(at(131_072).iter().any(|e| e.model.id == "neutrino-2"));
+        assert!(at(131_073).iter().all(|e| e.model.id != "neutrino-2"));
     }
 
     #[test]

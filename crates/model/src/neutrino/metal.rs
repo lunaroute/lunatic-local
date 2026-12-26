@@ -346,6 +346,9 @@ struct Builder<'a> {
     loader: Loader,
     bufs: HashMap<String, Buf>,
     ops: Vec<Dispatch>,
+    // dest weight name -> meta buffer, for experts decoded from the packed bitstream
+    fused: HashMap<String, String>,
+    fused_on: bool,
 }
 impl Builder<'_> {
     fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
@@ -391,6 +394,12 @@ impl Builder<'_> {
                     .with_context(|| format!("missing binding {k}"))
             })
             .collect::<Result<Vec<_>>>()?;
+        let fused = if op == Expert { self.fused.get(keys[0]).cloned() } else { None };
+        let mut b = b;
+        if let Some(meta) = &fused {
+            b.push(self.bufs.get(meta).context("missing fused meta")?);
+        }
+        let fused_define = if fused.is_some() { "#define NEUTRINO_FUSED 1\n" } else { "" };
         let shader = match op {
             Tap | Fuse | DraftNorm | DraftInput | DraftKv | DraftAttention | DraftAdd
             | DraftSilu | DraftPick | Restore => include_str!("eagle.metal"),
@@ -420,7 +429,7 @@ impl Builder<'_> {
             (decode_pipe, Some(pf_pipe), None)
         } else {
             let src = format!(
-                "#define OP_{op:?} 1\n#define PROMPT_BATCH {BATCH}\n#define CONV_ROWS {CONV_ROWS}u\n{shader}"
+                "{fused_define}#define OP_{op:?} 1\n#define PROMPT_BATCH {BATCH}\n#define CONV_ROWS {CONV_ROWS}u\n{shader}"
             );
             let pipe = if op == Expert {
                 compile_mpp(src, "Expert", threads)
@@ -447,12 +456,17 @@ impl Builder<'_> {
             };
             let single = if op == Expert {
                 let rot = self.bufs.get("rot").context("missing binding rot")?;
-                let sb = [b[0], b[1], b[2], rot, b[4], b[5]];
+                // b is [pay, sc, ids, x, out, lut, links, meta?]
+                let mut sb = vec![b[0], b[1], b[2], rot, b[4], b[5]];
+                if fused.is_some() {
+                    sb.push(b[7]);
+                }
+                let wg = if fused.is_some() { 192 } else { 256 };
                 Some(self.gpu.native_pipe(
-                    &format!("#define OP_ExpertSmall 1\n#define SINGLE_TOKEN 1\n{shader}"),
+                    &format!("{fused_define}#define OP_ExpertSmall 1\n#define SINGLE_TOKEN 1\n{shader}"),
                     &sb,
                     16,
-                    256,
+                    wg,
                 )?)
             } else {
                 None
@@ -483,12 +497,16 @@ impl Builder<'_> {
             } else if op == Expert {
                 let rot = self.bufs.get("rot").context("missing binding rot")?;
                 let ls = self.bufs.get("links_small").context("missing binding links_small")?;
-                let wb = [b[0], b[1], b[2], rot, b[4], b[5], ls];
+                let mut wb = vec![b[0], b[1], b[2], rot, b[4], b[5], ls];
+                if fused.is_some() {
+                    wb.push(b[7]);
+                }
+                let wg = if fused.is_some() { 192 } else { 256 };
                 let wp = self.gpu.native_pipe(
-                    &format!("#define OP_ExpertSmall 1\n{shader}"),
+                    &format!("{fused_define}#define OP_ExpertSmall 1\n{shader}"),
                     &wb,
                     16,
-                    256,
+                    wg,
                 )?;
                 wide.push(wp);
             } else if op == LinkRoutes {
@@ -556,15 +574,23 @@ impl Builder<'_> {
         )
     }
     fn expand(&mut self, pay: &str, meta: &str, dest: &str, kind: u32, head: bool) -> Result<()> {
-        let tiles = 4 >> kind;
-        let rows = if head { 101696 } else { 128 * 2304 };
-        let n = rows * tiles * 144;
         let size = self
             .loader
             .index
             .get(pay)
             .context("missing payload")?
             .nbytes;
+        if self.fused_on && !head {
+            // Keep the packed payload and decode codes inside the expert kernels.
+            let v = self.loader.bytes(pay, size as usize)?;
+            self.put(dest, &v)?;
+            ensure!(!self.fused.contains_key(dest), "duplicate fused expert {dest}");
+            self.fused.insert(dest.to_owned(), meta.to_owned());
+            return Ok(());
+        }
+        let tiles = 4 >> kind;
+        let rows = if head { 101696 } else { 128 * 2304 };
+        let n = rows * tiles * 144;
         ensure!(size <= n as u64, "oversized payload");
         self.weight(pay, size as usize)?;
         self.alloc(dest, (n / 2) as usize)?;
@@ -1119,14 +1145,17 @@ fn validate_perm(inv: &[u8]) -> Result<()> {
 }
 
 /// Conservative GPU working set including load-time scratch.
-pub fn working_set(ctx: usize, draft: bool) -> Result<usize> {
+/// `fused` decodes expert codes from the packed payload instead of expanding them.
+pub fn working_set(ctx: usize, draft: bool, fused: bool) -> Result<usize> {
     ensure!(
         (1..=131072).contains(&ctx),
         "invalid Neutrino-2 context {ctx}"
     );
-    // Each physical layer has 128 experts with 2D x D/2 and D x D/2 matrices.
+    // Expert matrices hold 24 * 128 * 2D * (D + D/2) weights: one u16 code per
+    // four when expanded, at most two bits each in the packed bitstream.
+    let weights = 24 * 128 * D * (D + D / 2);
+    let experts = if fused { weights / 4 } else { weights / 2 };
     // Include 2 GiB for dense weights, scratch and the output head.
-    let experts = 24 * 128 * D * (D + D / 2) / 2;
     let kv = (8 * ctx + 40 * ctx.min(1024 + BATCH)) * 4096;
     Ok(experts + kv + (2 << 30) + if draft { 512 << 20 } else { 0 })
 }
@@ -1137,17 +1166,26 @@ impl Engine {
     }
     pub fn open(gpu: &Gpu, path: &Path, ctx: usize, draft: Option<&Path>) -> Result<Self> {
         let width = if draft.is_some() { WIDTH } else { 1 };
-        let required = working_set(ctx, draft.is_some())?;
+        let budget = gpu.device_local_heap_bytes();
+        let fits = |n: usize| budget == 0 || n as u64 <= budget;
+        let expanded = working_set(ctx, draft.is_some(), false)?;
+        let fused_ws = working_set(ctx, draft.is_some(), true)?;
+        let fused_on = match std::env::var("LUNATIC_NEUTRINO_FUSED").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => !fits(expanded),
+        };
+        let required = if fused_on { fused_ws } else { expanded };
 
         let mut loader = Loader {
             file: File::open(path)?,
             index: open(path)?,
         };
-        let budget = gpu.device_local_heap_bytes();
         ensure!(
-            budget == 0 || required as u64 <= budget,
-            "Neutrino-2 needs about {} MiB, Metal recommends at most {} MiB",
+            fits(required),
+            "Neutrino-2 needs about {} MiB ({} MiB fused), Metal recommends at most {} MiB",
             required >> 20,
+            fused_ws >> 20,
             budget >> 20
         );
         let embed = Embeddings::load(&mut loader)?;
@@ -1156,6 +1194,8 @@ impl Engine {
             loader,
             bufs: HashMap::new(),
             ops: Vec::new(),
+            fused: HashMap::new(),
+            fused_on,
         };
         for name in [
             "cur", "blocks", "mixed", "gated", "msg", "pair", "low", "bank_out", "bank", "prelude",
@@ -1956,6 +1996,295 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    // Fused expert decode must reproduce the products of the codes OP_Expand
+    // would have produced for the same bitstream. One row group, four column tiles.
+    fn fused_expert_products(gpu: &Gpu, payload: &[u8], meta: &[u8]) -> Result<[f64; 32]> {
+        let upload = |data: &[u8]| -> Result<Buf> {
+            let b = gpu.alloc(data.len() as u64)?;
+            gpu.write_buf(&b, data)?;
+            Ok(b)
+        };
+        let half = |n: i32| f16::from_f32(n as f32).to_bits();
+        let lut = (0..4096 * 4)
+            .map(|k| half((k * 17 + k / 13) % 31 - 15))
+            .collect::<Vec<_>>();
+        let x = (0..576 * 4)
+            .map(|k| half(((k * 7 + k / 5) % 13) as i32 - 6))
+            .collect::<Vec<_>>();
+        let pay = upload(payload)?;
+        let meta_buf = upload(meta)?;
+        let codes = gpu.alloc((576 * 32 * 2) as u64)?;
+        let expand = gpu.native_pipe(
+            &format!("#define OP_Expand 1\n{SRC}"),
+            &[&pay, &meta_buf, &codes],
+            16,
+            256,
+        )?;
+        gpu.run_items(
+            &[Item::Dispatch2(
+                &expand,
+                bytemuck::bytes_of(&[4u32, 0, 0, 0]),
+                72,
+                1,
+                true,
+            )],
+            1,
+        )?;
+        let mut expanded = vec![0u16; 576 * 32];
+        gpu.read_buf(&codes, bytemuck::cast_slice_mut(&mut expanded))?;
+        let ids = upload(bytemuck::cast_slice(&[0u32; 8]))?;
+        let input = upload(bytemuck::cast_slice(&x))?;
+        let output = gpu.alloc((D * 4) as u64)?;
+        let book = upload(bytemuck::cast_slice(&lut))?;
+        let scales = upload(bytemuck::cast_slice(&[half(1); D]))?;
+        let fused = gpu.native_pipe(
+            &format!(
+                "#define NEUTRINO_FUSED 1\n#define OP_ExpertSmall 1\n#define SINGLE_TOKEN 1\n{SRC}"
+            ),
+            &[&pay, &scales, &ids, &input, &output, &book, &meta_buf],
+            16,
+            192,
+        )?;
+        gpu.run_items(
+            &[Item::Dispatch2(
+                &fused,
+                bytemuck::bytes_of(&[576u32, 0, 0, 0]),
+                1,
+                1,
+                true,
+            )],
+            1,
+        )?;
+        let mut actual = vec![0f32; D];
+        gpu.read_buf(&output, bytemuck::cast_slice_mut(&mut actual))?;
+        let mut out = [0f64; 32];
+        for lane in 0..32 {
+            let mut sum = 0f64;
+            for a in 0..576 {
+                let c = expanded[(a / 4 * 32 + lane) * 4 + a % 4];
+                for m in 0..4 {
+                    let v = f16::from_bits(lut[(c & 4095) as usize * 4 + m]).to_f32() as f64;
+                    let w = if c & (4096 << m) == 0 { v } else { -v };
+                    sum += w * f16::from_bits(x[a * 4 + m]).to_f32() as f64;
+                }
+            }
+            let expected = sum / 36.0;
+            assert!(
+                (actual[lane] as f64 - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                "single row {lane}: fused {} expanded {expected}",
+                actual[lane]
+            );
+            out[lane] = expected;
+        }
+        // Verify fused EAGLE3 small_routes (2 routes) and fused prefill OP_Expert
+        // (including Apple10+NAX) against the same expanded reference.
+        let small = upload(bytemuck::bytes_of(&[0u32, 1, u32::MAX, u32::MAX]))?;
+        let out2 = gpu.alloc((2 * D * 4) as u64)?;
+        let verify_pipe = gpu.native_pipe(
+            &format!("#define NEUTRINO_FUSED 1\n#define OP_ExpertSmall 1\n{SRC}"),
+            &[&pay, &scales, &ids, &input, &out2, &book, &small, &meta_buf],
+            16,
+            192,
+        )?;
+        gpu.run_items(
+            &[Item::Dispatch2(
+                &verify_pipe,
+                bytemuck::bytes_of(&[576u32, 0, 0, 0]),
+                1,
+                1,
+                true,
+            )],
+            1,
+        )?;
+        let mut got2 = vec![0f32; 2 * D];
+        gpu.read_buf(&out2, bytemuck::cast_slice_mut(&mut got2))?;
+        for lane in 0..32 {
+            let expected = out[lane];
+            assert!(
+                (got2[lane] as f64 - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                "verify row {lane}: fused {} expanded {expected}",
+                got2[lane]
+            );
+        }
+        // Prefill OP_Expert needs 2 row-groups (64 cols) because each threadgroup has 2 SIMD groups.
+        let mut links_arr = [u16::MAX; 32];
+        for (j, slot) in links_arr[..24].iter_mut().enumerate() {
+            *slot = j as u16;
+        }
+        let links_buf = upload(bytemuck::cast_slice(&links_arr))?;
+        let mut x32 = vec![0u16; 32 * 576 * 4];
+        x32[..576 * 4].copy_from_slice(&x);
+        let x32_buf = upload(bytemuck::cast_slice(&x32))?;
+        let out32 = gpu.alloc((32 * D * 4) as u64)?;
+        // Pad pay to 2 row-groups if the caller passed only 1 row-group.
+        let pay2 = if payload.len() < 2 * 4 * 576 * 8 {
+            let mut padded = payload.to_vec();
+            padded.resize(2 * 4 * 576 * 8, 0);
+            upload(&padded)?
+        } else {
+            upload(payload)?
+        };
+        for mode in [
+            "",
+            "#define NEUTRINO_NO_MPP 1\n",
+            "#undef LUNATIC_APPLE_FAMILY\n#define LUNATIC_APPLE_FAMILY 10\n#undef LUNATIC_HAS_NAX\n#define LUNATIC_HAS_NAX 0\n",
+            "#undef LUNATIC_APPLE_FAMILY\n#define LUNATIC_APPLE_FAMILY 10\n#undef LUNATIC_HAS_NAX\n#define LUNATIC_HAS_NAX 1\n",
+        ] {
+            let pf_pipe = gpu.native_pipe(
+                &format!(
+                    "{mode}#define NEUTRINO_FUSED 1\n#define OP_Expert 1\n#define PROMPT_BATCH 512\n#define CONV_ROWS 16u\n{SRC}"
+                ),
+                &[&pay2, &scales, &ids, &x32_buf, &out32, &book, &links_buf, &meta_buf],
+                16,
+                64,
+            )?;
+            gpu.run_items(
+                &[Item::Dispatch2(
+                    &pf_pipe,
+                    bytemuck::bytes_of(&[576u32, 0, 0, 0]),
+                    1,
+                    1,
+                    true,
+                )],
+                1,
+            )?;
+            let mut got32 = vec![0f32; 32 * D];
+            gpu.read_buf(&out32, bytemuck::cast_slice_mut(&mut got32))?;
+            for lane in 0..32 {
+                let expected = out[lane];
+                assert!(
+                    (got32[lane] as f64 - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                    "prefill mode {mode:?} row {lane}: fused {} expanded {expected}",
+                    got32[lane]
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    #[ignore = "requires an Apple GPU"]
+    fn dispatch_overhead_per_op() -> Result<()> {
+        let gpu = Gpu::new()?;
+        let a = gpu.alloc(16384)?;
+        let b = gpu.alloc(16384)?;
+        let pipe = gpu.native_pipe(
+            &format!("#define OP_Copy 1\n{SRC}"),
+            &[&a, &b],
+            16,
+            256,
+        )?;
+        for n in [1u32, 48, 216, 496, 1391, 1487] {
+            // Each item is one threadgroup doing a 256-float copy.
+            let items: Vec<Item> = (0..n)
+                .map(|_| Item::Dispatch2(&pipe, bytemuck::bytes_of(&[0u32, 0, 0, 0]), 1, 1, true))
+                .collect();
+            let cmd = gpu.record_items(&items)?;
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                gpu.submit_recorded(&cmd)?;
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            eprintln!("{n:5} dispatches {:7.3} ms  {:6.2} us each", best * 1e3, best * 1e6 / n as f64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires NEUTRINO_MODEL_DIR and an Apple GPU"]
+    fn profile_decode_split() -> Result<()> {
+        let dir = std::path::PathBuf::from(std::env::var("NEUTRINO_MODEL_DIR")?);
+        let gpu = Gpu::new()?;
+        let engine = Engine::open(&gpu, &dir.join("neutrino-2-mac.weights"), 4096, None)?;
+        let mut by_op: std::collections::BTreeMap<String, usize> = Default::default();
+        for d in &engine.body {
+            *by_op.entry(format!("{:?}", d.op)).or_default() += 1;
+        }
+        eprintln!(
+            "dispatches per token: {} {by_op:?}",
+            engine.body.len()
+        );
+        let time = |pred: &dyn Fn(Kernel) -> bool, label: &str| -> Result<()> {
+            let items: Vec<Item> = engine
+                .body
+                .iter()
+                .filter(|d| pred(d.op))
+                .filter_map(|d| d.decode_item())
+                .collect();
+            let n = items.len();
+            let cmd = gpu.record_items(&items)?;
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let l = std::time::Instant::now();
+                let s = gpu.submit_recorded(&cmd)?;
+                best = best.min(l.elapsed().as_secs_f64()).min(s.max(1e-9));
+            }
+            eprintln!(
+                "{label:28} {n:5} items  {:6.2} ms",
+                best * 1000.0
+            );
+            Ok(())
+        };
+        time(&|_| true, "all")?;
+        time(&|op| op == Expert, "Expert only")?;
+        time(&|op| op != Expert, "everything but Expert")?;
+        time(&|op| matches!(op, Expert | Gather), "Expert + Gather")?;
+        time(&|op| matches!(op, Dense | DenseFloat | Projection | Nf4 | Nf3), "matrix ops")?;
+        time(&|op| op == Attention, "Attention only")?;
+        time(&|op| matches!(op, Depth | Rotate | RotateOutput), "Depth/Rotate")?;
+        time(&|op| matches!(op, Correction | MessageGate | NormalizePair | Residual), "elementwise")?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an Apple GPU"]
+    fn fused_expert_matches_expanded_codes() -> Result<()> {
+        let gpu = Gpu::new()?;
+        for rate in 4..=8usize {
+            let word = |tile: usize, block: usize, lane: usize, part: usize| {
+                ((tile * 57 + block * 389 + lane * 173 + part * 23 + 1) as u16).wrapping_mul(12713)
+            };
+            let mut packed = Vec::new();
+            for tile in 0..4 {
+                for block in 0..9 {
+                    let mut start = 0;
+                    for width in [8, 4, 2, 1] {
+                        if rate - start < width {
+                            continue;
+                        }
+                        for lane in 0..32 {
+                            for i in 0..width {
+                                let part = if width == 1 { start } else { start + (i ^ 1) };
+                                packed.push(word(tile, block, lane, part));
+                            }
+                        }
+                        start += width;
+                    }
+                }
+            }
+            fused_expert_products(&gpu, bytemuck::cast_slice(&packed), bytemuck::bytes_of(&[rate as u32, 0, 0, 0]))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires NEUTRINO_MODEL_DIR and an Apple GPU"]
+    fn fused_expert_matches_expanded_codes_on_checkpoint() -> Result<()> {
+        let dir = std::path::PathBuf::from(std::env::var("NEUTRINO_MODEL_DIR")?);
+        let path = dir.join("neutrino-2-mac.weights");
+        let gpu = Gpu::new()?;
+        let mut loader = Loader {
+            file: File::open(&path)?,
+            index: open(&path)?,
+        };
+        let meta = loader.bytes("L00.moe.meta", 128 * 16)?;
+        let size = loader.index["L00.moe.gu_pay"].nbytes as usize;
+        let payload = loader.bytes("L00.moe.gu_pay", size)?;
+        fused_expert_products(&gpu, &payload, &meta)?;
         Ok(())
     }
 

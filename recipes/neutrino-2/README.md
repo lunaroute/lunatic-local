@@ -16,6 +16,11 @@ Supply a directory with `neutrino-2-mac.weights`, `config.json` and `tokenizer.j
 Use the Neutrino-2 tokenizer and config (`model_type` of `neutrino2`, EOS 200006).
 Symlinks work. The repository does not include these files.
 
+The published checkpoint is the [FermionResearch/Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)
+`neutrino-2-mac.weights` (4.8 GB) and, for speculation, the
+[FermionResearch/Neutrino-2-Draft](https://huggingface.co/FermionResearch/Neutrino-2-Draft)
+`neutrino-2-draft-mac-v4.weights` (138 MB) in the same directory.
+
 To enable speculation, put `neutrino-2-draft-mac-v4.weights` in the same
 directory or pass `--draft /path/to/neutrino-2-draft-mac-v4.weights` to
 `serve`. The test used the separate v4 checkpoint from the local Fermion
@@ -27,6 +32,39 @@ checkpoint. The weights and tokenizer remain local to the user.
 Allow additional memory for loading, CPU embeddings and macOS. Run `info` to
 check the directory and estimate the working set before loading the payloads.
 The loader checks this estimate against Metal's recommended working set.
+
+**Low-memory (fused) mode.** Expanding the 4.8 GB cyclic bitstream once into
+16-bit lookup codes costs 11.4 GiB of Metal buffers, which does not fit a
+16 GB Mac. When the expanded estimate is larger than Metal's recommended
+working set, the loader instead keeps the packed payload and decodes the
+cyclic codes inside the expert kernels (`LUNATIC_NEUTRINO_FUSED=1` forces it,
+`LUNATIC_NEUTRINO_FUSED=0` forces expansion). Fused decode is bit-identical to
+the expanded path for every bit rate (see
+`neutrino::metal::tests::fused_expert_matches_expanded_codes`, which checks the
+rate 4-8 sweep and a real checkpoint payload against `OP_Expand`), and the
+Apple10/NAX and portable prefill kernels are compile-checked in the same test.
+
+Measured on an Apple M4 (10 GPU cores, 16 GiB, macOS 26.6) with fused decode:
+5,642 MiB of Metal buffers plain / 5,936 MiB with EAGLE3 at 8K context (6,410 MiB
+plain at 32K), `176-209 tok/s` cold prompt processing on 460-3.3K prompts,
+`7.4K / 42K tok/s` warm prompt reuse from the convolution prefix checkpoints,
+`26.2 / 23.7 tok/s` plain prose generation (`28.1 tok/s` on Python code), and
+**`28.3 / 25.5 tok/s` prose / `44.7 tok/s` Python code with EAGLE3**. Sixteen
+gigabytes is the floor: `probe` lists the model as Recommended at 8.0 GiB
+estimated, and an 8 GB Mac is rejected.
+
+**Where the time goes on an M4** (`neutrino::metal::tests::profile_decode_split`):
+62 ms per token initially (47.8 ms in the 96 `Expert` dispatches). Switching the
+fused expert kernels to 192 threads (6 SIMD groups, exact divisor of 36 and 18
+blocks) processing one whole 16-symbol block per iteration with coalesced
+`uint2`/`uint4` loads, shift-register decoding specialized on the threadgroup-uniform
+rate (4..=8), inline LUT consumption, and `fma` accumulation took the 96 `Expert`
+dispatches to **16.8 ms** and the decode body to **31.5 ms** (with 7.7 ms in the
+496 NF4/FP16 attention projections, 1.8 ms Depth/Rotate, 1.8 ms elementwise,
+0.3 ms Attention, and ~2.7 ms dispatch overhead at `1.9-2.4 us` per dispatch).
+Prefill `ExpertTile::unpack` uses a half-block decoder (`fused_half_block`) so
+each 16-symbol block is decoded once per 32-column tile instead of twice.
+
 
 ```sh
 export NEUTRINO_MODEL_DIR=/path/to/neutrino-2

@@ -19,6 +19,16 @@ using namespace metal;
 #define i coord.x
 #define g tg.x
 #define batch tg.y
+// Fused expert decode reads the packed cyclic bitstream instead of expanded codes.
+#if defined(NEUTRINO_FUSED)
+#define NEU_TAIL_5 IN(uint4, meta, 5), PC(6)
+#define NEU_TAIL_6 IN(uint4, meta, 6), PC(7)
+#define NEU_TAIL_7 IN(uint4, meta, 7), PC(8)
+#else
+#define NEU_TAIL_5 PC(5)
+#define NEU_TAIL_6 PC(6)
+#define NEU_TAIL_7 PC(7)
+#endif
 constant uint stride = 4 * 2304;
 constant uint D = 2304;
 constant uint history_size = 48 * 6656 * 3;
@@ -132,13 +142,232 @@ inline half4 decode(device const half4 *lut, ushort index) {
     half4 v = lut[index & 4095];
     return as_type<half4>(as_type<ushort4>(v) ^ ((ushort4(index) << ushort4(3, 2, 1, 0)) & ushort4(32768)));
 }
+#if defined(NEUTRINO_FUSED)
+inline ushort fused_hash(ushort v) {
+    v = ushort((v ^ (v >> 8)) * 34997u);
+    v = ushort((v ^ (v >> 7)) * 56109u);
+    ushort code = v ^ (v >> 9);
+    return (code & 1023) | ((code >> 14) << 10) | ((code & 15360) << 2);
+}
+// Stream all 16 codes of one block `(tile, blk)` to `fn(j, code)` using coalesced
+// vector loads specialized on the threadgroup-uniform `rate` (4..=8).
+// Consuming each code inline avoids a 16-element register array and overlaps LUT
+// load latency with the shift/hash arithmetic.
+template <typename Fn>
+inline void fused_block_apply(device const uchar *group_base, uint rate, uint lane, uint tile, uint blk,
+                              Fn fn) {
+    uint prev_blk = blk == 0 ? 8u : blk - 1u;
+    device const uchar *tbase = group_base + tile * (576u * rate);
+    device const uchar *s = tbase + blk * (64u * rate);
+    device const uchar *sp = tbase + prev_blk * (64u * rate);
+    if (rate == 4u) {
+        uint2 p03 = *(device const uint2 *)(s + lane * 8u);
+        uint st = *(device const ushort *)(sp + lane * 8u + 4u);
+        uint w = p03.x;
+        #pragma unroll
+        for (uint j = 0; j < 8; j++) {
+            st = (st << 4) | (w >> 28);
+            w <<= 4;
+            fn(j, fused_hash(ushort(st)));
+        }
+        w = p03.y;
+        #pragma unroll
+        for (uint j = 8; j < 16; j++) {
+            st = (st << 4) | (w >> 28);
+            w <<= 4;
+            fn(j, fused_hash(ushort(st)));
+        }
+    } else if (rate == 8u) {
+        uint4 p07 = *(device const uint4 *)(s + lane * 16u);
+        uint st = *(device const ushort *)(sp + lane * 16u + 12u);
+        uint ws[4] = {p07.x, p07.y, p07.z, p07.w};
+        #pragma unroll
+        for (uint q = 0; q < 4; q++) {
+            uint w = ws[q];
+            #pragma unroll
+            for (uint j = 0; j < 4; j++) {
+                st = (st << 8) | (w >> 24);
+                w <<= 8;
+                fn(q * 4 + j, fused_hash(ushort(st)));
+            }
+        }
+    } else {
+        uint2 p03 = *(device const uint2 *)(s + lane * 8u);
+        ulong b0 = (ulong(p03.x) << 32) | ulong(p03.y);
+        ulong b1;
+        uint st;
+        if (rate == 5u) {
+            uint p4 = *(device const ushort *)(s + 256u + lane * 2u);
+            st = *(device const ushort *)(sp + 256u + lane * 2u);
+            b1 = (b0 << 40) | (ulong(p4) << 24);
+        } else if (rate == 6u) {
+            uint p45 = *(device const uint *)(s + 256u + lane * 4u);
+            st = *(device const ushort *)(sp + 256u + lane * 4u);
+            b1 = (b0 << 48) | (ulong(p45) << 16);
+        } else {
+            uint p45 = *(device const uint *)(s + 256u + lane * 4u);
+            uint p6 = *(device const ushort *)(s + 384u + lane * 2u);
+            st = *(device const ushort *)(sp + 384u + lane * 2u);
+            b1 = (b0 << 56) | (ulong(p45) << 24) | (ulong(p6) << 8);
+        }
+        uint rsh = 64u - rate;
+        #pragma unroll
+        for (uint j = 0; j < 8; j++) {
+            st = (st << rate) | uint(b0 >> rsh);
+            b0 <<= rate;
+            fn(j, fused_hash(ushort(st)));
+        }
+        #pragma unroll
+        for (uint j = 8; j < 16; j++) {
+            st = (st << rate) | uint(b1 >> rsh);
+            b1 <<= rate;
+            fn(j, fused_hash(ushort(st)));
+        }
+    }
+}
+// Decode either the first 8 (`hi == false`) or second 8 (`hi == true`) codes of a block,
+// avoiding redundant hashing and loads in prefill `ExpertTile::unpack`.
+inline void fused_half_block(device const uchar *group_base, uint rate, uint lane, uint tile, uint blk,
+                             bool hi, device const half4 *lut, threadgroup half4 *dest) {
+    device const uchar *tbase = group_base + tile * (576u * rate);
+    device const uchar *s = tbase + blk * (64u * rate);
+    if (rate == 4u) {
+        if (!hi) {
+            uint prev_blk = blk == 0 ? 8u : blk - 1u;
+            uint w = *(device const uint *)(s + lane * 8u);
+            uint st = *(device const ushort *)(tbase + prev_blk * (64u * rate) + lane * 8u + 4u);
+            #pragma unroll
+            for (uint j = 0; j < 8; j++) {
+                st = (st << 4) | (w >> 28);
+                w <<= 4;
+                dest[j] = decode(lut, fused_hash(ushort(st)));
+            }
+        } else {
+            uint2 p03 = *(device const uint2 *)(s + lane * 8u);
+            uint st = p03.x & 0xFFFFu;
+            uint w = p03.y;
+            #pragma unroll
+            for (uint j = 0; j < 8; j++) {
+                st = (st << 4) | (w >> 28);
+                w <<= 4;
+                dest[j] = decode(lut, fused_hash(ushort(st)));
+            }
+        }
+    } else if (rate == 8u) {
+        if (!hi) {
+            uint prev_blk = blk == 0 ? 8u : blk - 1u;
+            uint2 p03 = *(device const uint2 *)(s + lane * 16u);
+            uint st = *(device const ushort *)(tbase + prev_blk * (64u * rate) + lane * 16u + 12u);
+            uint w = p03.x;
+            #pragma unroll
+            for (uint j = 0; j < 4; j++) {
+                st = (st << 8) | (w >> 24);
+                w <<= 8;
+                dest[j] = decode(lut, fused_hash(ushort(st)));
+            }
+            w = p03.y;
+            #pragma unroll
+            for (uint j = 4; j < 8; j++) {
+                st = (st << 8) | (w >> 24);
+                w <<= 8;
+                dest[j] = decode(lut, fused_hash(ushort(st)));
+            }
+        } else {
+            uint4 p07 = *(device const uint4 *)(s + lane * 16u);
+            uint st = p07.y & 0xFFFFu;
+            uint w = p07.z;
+            #pragma unroll
+            for (uint j = 0; j < 4; j++) {
+                st = (st << 8) | (w >> 24);
+                w <<= 8;
+                dest[j] = decode(lut, fused_hash(ushort(st)));
+            }
+            w = p07.w;
+            #pragma unroll
+            for (uint j = 4; j < 8; j++) {
+                st = (st << 8) | (w >> 24);
+                w <<= 8;
+                dest[j] = decode(lut, fused_hash(ushort(st)));
+            }
+        }
+    } else {
+        uint2 p03 = *(device const uint2 *)(s + lane * 8u);
+        ulong b0 = (ulong(p03.x) << 32) | ulong(p03.y);
+        uint rsh = 64u - rate;
+        if (!hi) {
+            uint prev_blk = blk == 0 ? 8u : blk - 1u;
+            device const uchar *sp = tbase + prev_blk * (64u * rate);
+            uint st = rate == 5u   ? *(device const ushort *)(sp + 256u + lane * 2u)
+                      : rate == 6u ? *(device const ushort *)(sp + 256u + lane * 4u)
+                                   : *(device const ushort *)(sp + 384u + lane * 2u);
+            #pragma unroll
+            for (uint j = 0; j < 8; j++) {
+                st = (st << rate) | uint(b0 >> rsh);
+                b0 <<= rate;
+                dest[j] = decode(lut, fused_hash(ushort(st)));
+            }
+        } else {
+            // Last 16 bits of the first 8 symbols are bits [8*rate - 16 .. 8*rate) of b0.
+            uint st = uint(b0 >> (64u - 8u * rate));
+            ulong b1;
+            if (rate == 5u) {
+                uint p4 = *(device const ushort *)(s + 256u + lane * 2u);
+                b1 = (b0 << 40) | (ulong(p4) << 24);
+            } else if (rate == 6u) {
+                uint p45 = *(device const uint *)(s + 256u + lane * 4u);
+                b1 = (b0 << 48) | (ulong(p45) << 16);
+            } else {
+                uint p45 = *(device const uint *)(s + 256u + lane * 4u);
+                uint p6 = *(device const ushort *)(s + 384u + lane * 2u);
+                b1 = (b0 << 56) | (ulong(p45) << 24) | (ulong(p6) << 8);
+            }
+            #pragma unroll
+            for (uint j = 0; j < 8; j++) {
+                st = (st << rate) | uint(b1 >> rsh);
+                b1 <<= rate;
+                dest[j] = decode(lut, fused_hash(ushort(st)));
+            }
+        }
+    }
+}
+#endif
 #if defined(OP_ExpertSmall)
 // Register-direct expert projection for decode (SINGLE_TOKEN) and EAGLE3
 // verification batches (route_limit = 4 via scalar uint links).
-// Uses float4 dot products with FP32 accumulation across 8 SIMD K-splits.
+// Uses float4 dot products with FP32 accumulation across 8 SIMD K-splits (6 when fused).
 #ifdef SINGLE_TOKEN
 kernel void main0(IN(ushort4, w, 0), IN(half, sc, 1), IN(uint, ids, 2), IN(half4, x, 3), ARG(float, out, 4),
-                  IN(half4, lut, 5), PC(6), GRID) {
+                  IN(half4, lut, 5), NEU_TAIL_6, GRID) {
+#ifdef NEUTRINO_FUSED
+    threadgroup float partial[192];
+    uint slot = g / 72, group = g % 72, lane = t & 31, row = group * 32 + lane;
+    uint expert = ids[slot], r = expert * D + row;
+    uint n = p.x, kind = n == 288 ? 1u : 0u;
+    uint xstep = kind ? 288u : 0u;
+    device const half4 *v = x + slot * xstep;
+    uint4 m = meta[expert];
+    uint rate = m[kind];
+    device const uchar *group_base =
+        (device const uchar *)w + m[2 + kind] + group * (4u >> kind) * 576u * rate;
+    uint n_blocks = n >> 4;
+    float4 sum = 0.f;
+    for (uint b = t >> 5; b < n_blocks; b += 6) {
+        uint tile = (b * 7282u) >> 16;
+        uint blk = b - tile * 9u;
+        device const half4 *vb = v + (b << 4);
+        fused_block_apply(group_base, rate, lane, tile, blk, [&](uint j, ushort code) {
+            sum = fma(float4(decode(lut, code)), float4(vb[j]), sum);
+        });
+    }
+    partial[t] = sum.x + sum.y + sum.z + sum.w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 32) {
+        float total = 0.f;
+        for (uint j = 0; j < 6; j++)
+            total += partial[j * 32 + lane];
+        out[slot * D + row] = (total * (1.f / 36.f)) * float(sc[r]);
+    }
+#else
     threadgroup float partial[256];
     uint slot = g / 72, row = (g % 72) * 32 + (t & 31);
     uint r = ids[slot] * D + row;
@@ -163,14 +392,37 @@ kernel void main0(IN(ushort4, w, 0), IN(half, sc, 1), IN(uint, ids, 2), IN(half4
             total += partial[j * 32 + lane];
         out[slot * D + row] = (total * (1.f / 36.f)) * float(sc[r]);
     }
+#endif
 }
 #else
 template <uint N>
 inline void small_routes(device const ushort4 *w, device const half4 *x, device const half4 *lut, uint4 slots,
-                         uint start, uint t, uint4 p, threadgroup float (*partial)[256]) {
+                         uint start, uint t, uint4 p, threadgroup float (*partial)[256], uint expert, uint group,
+                         device const uint4 *meta) {
     float4 sums[N] = {};
     uint n = p.x;
     uint xstep = n == 288 ? 288u : 0u;
+#ifdef NEUTRINO_FUSED
+    uint kind = n == 288 ? 1u : 0u, lane = t & 31;
+    uint4 m = meta[expert];
+    uint rate = m[kind];
+    device const uchar *group_base =
+        (device const uchar *)w + m[2 + kind] + group * (4u >> kind) * 576u * rate;
+    uint n_blocks = n >> 4;
+    for (uint b = t >> 5; b < n_blocks; b += 6) {
+        uint tile = (b * 7282u) >> 16;
+        uint blk = b - tile * 9u;
+        uint k = b << 4;
+        fused_block_apply(group_base, rate, lane, tile, blk, [&](uint j, ushort code) {
+            float4 wj = float4(decode(lut, code));
+            for (uint a = 0; a < N; a++) {
+                uint s = slots[a];
+                device const half4 *v = x + (s / 8) * (stride / 4) + (s % 8) * xstep + k + j;
+                sums[a] = fma(wj, float4(*v), sums[a]);
+            }
+        });
+    }
+#else
 #pragma unroll 3
     for (uint k = (t >> 5) * 4; k < n; k += 32) {
         ushort4 code = w[start + k * 8];
@@ -183,32 +435,40 @@ inline void small_routes(device const ushort4 *w, device const half4 *x, device 
                               dot(w3, float4(v[3])));
         }
     }
+#endif
     for (uint a = 0; a < N; a++)
         partial[a][t] = dot(sums[a], float4(1.f));
 }
 
 kernel void main0(IN(ushort4, w, 0), IN(half, sc, 1), IN(uint, ids, 2), IN(half4, x, 3), ARG(float, out, 4),
-                  IN(half4, lut, 5), IN(uint4, links, 6), PC(7), GRID) {
+                  IN(half4, lut, 5), IN(uint4, links, 6), NEU_TAIL_7, GRID) {
     uint4 slots = links[batch];
     if (slots.x == 0xffffffffu)
         return;
     uint lane = t & 31;
-    uint row = g * 32 + lane, r = ids[slots.x] * D + row;
+    uint expert = ids[slots.x], row = g * 32 + lane, r = expert * D + row;
     uint start = (r / 32) * p.x * 8 + lane;
     threadgroup float partial[4][256];
+#ifdef NEUTRINO_FUSED
+    device const uint4 *m = meta;
+    constexpr uint splits = 6;
+#else
+    device const uint4 *m = nullptr;
+    constexpr uint splits = 8;
+#endif
     if (slots.y == 0xffffffffu)
-        small_routes<1>(w, x, lut, slots, start, t, p, partial);
+        small_routes<1>(w, x, lut, slots, start, t, p, partial, expert, g, m);
     else if (slots.z == 0xffffffffu)
-        small_routes<2>(w, x, lut, slots, start, t, p, partial);
+        small_routes<2>(w, x, lut, slots, start, t, p, partial, expert, g, m);
     else if (slots.w == 0xffffffffu)
-        small_routes<3>(w, x, lut, slots, start, t, p, partial);
+        small_routes<3>(w, x, lut, slots, start, t, p, partial, expert, g, m);
     else
-        small_routes<4>(w, x, lut, slots, start, t, p, partial);
+        small_routes<4>(w, x, lut, slots, start, t, p, partial, expert, g, m);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint a = t >> 5;
     if (a < 4 && slots[a] != 0xffffffffu) {
         float total = 0.f;
-        for (uint j = 0; j < 8; j++)
+        for (uint j = 0; j < splits; j++)
             total += partial[a][j * 32 + lane];
         out[slots[a] * D + row] = (total * (1.f / 36.f)) * float(sc[r]);
     }
@@ -335,12 +595,23 @@ struct ExpertTile {
     device const half4 *lut;
     device float *out;
     RouteGroup slots;
+#if defined(NEUTRINO_FUSED)
+    device const uchar *group_base;
+    uint rate;
+#endif
     void unpack(threadgroup half4 *dest, uint k, uint lane) const {
+#if defined(NEUTRINO_FUSED)
+        uint b = k >> 6;
+        uint tile = (b * 7282u) >> 16;
+        uint blk = b - tile * 9u;
+        fused_half_block(group_base, rate, lane, tile, blk, (k & 32u) != 0u, lut, dest);
+#else
         for (uint q = 0; q < 2; q++) {
             ushort4 code = w[k * 2 + 32 * q + lane];
             for (uint j = 0; j < 4; j++)
                 dest[q * 4 + j] = decode(lut, code[j]);
         }
+#endif
     }
     void store(uint row, uint col, float value) const {
         uint slot = slots[row];
@@ -349,12 +620,21 @@ struct ExpertTile {
     }
 };
 kernel void main0(IN(ushort4, w, 0), IN(half, sc, 1), IN(uint, ids, 2), ARG(half, x, 3), ARG(float, out, 4),
-                  IN(half4, lut, 5), IN(RouteGroup, links, 6), PC(7), GRID) {
+                  IN(half4, lut, 5), IN(RouteGroup, links, 6), NEU_TAIL_7, GRID) {
     RouteGroup slots = links[batch];
     if (slots[0] == missing)
         return;
-    uint col = g * 64 + t / 32 * 32, r = ids[slots[0]] * D + col;
+    uint col = g * 64 + t / 32 * 32, expert = ids[slots[0]], r = expert * D + col;
+#ifdef NEUTRINO_FUSED
+    uint kind = p.x == 288 ? 1u : 0u;
+    uint4 m = meta[expert];
+    uint rate = m[kind];
+    device const uchar *group_base =
+        (device const uchar *)w + m[2 + kind] + (col >> 5) * (4u >> kind) * 576u * rate;
+    ExpertTile tile = {w, sc + r, lut, out + col, slots, group_base, rate};
+#else
     ExpertTile tile = {w + (r / 32) * p.x * 8, sc + r, lut, out + col, slots};
+#endif
     uint width = p.x * 4;
     device half *input = x + batch * route_limit * width;
     threadgroup half stage[4096];
