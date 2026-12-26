@@ -92,7 +92,7 @@ fn linear_matches_cpu_for_m_1_4_11_22_88() -> Result<()> {
     let mut rng = Rng(7);
     let ar = Arena::new(&gpu)?;
     let mut failures = 0;
-    let cases = [(1usize, 2048usize, 2048usize), (4, 64, 1024), (4, 1024, 1024), (8, 64, 1024), (11, 1024, 4096), (22, 1024, 2560), (88, 1024, 2048)];
+    let cases = [(1usize, 2048usize, 2048usize), (4, 64, 1024), (4, 1024, 1024), (8, 64, 1024), (11, 1024, 4096), (22, 1024, 2560), (44, 1024, 2048), (44, 1024, 2560), (88, 1024, 2048), (22, 1024, 64), (44, 1024, 64), (44, 1024, 256), (8, 64, 1024)];
     for (m, k, n) in cases {
         let x: Vec<f32> = (0..m * k).map(|_| rng.normal()).collect();
         let w = rng.bf16_bytes(n * k);
@@ -419,5 +419,47 @@ fn nax_linear_compiles_with_forced_apple10_defines() -> Result<()> {
     );
     let pipe = gpu.native_pipe(&src, &[&ar.a, &wb, &ar.a], std::mem::size_of::<CaramelParams>() as u32, 256)?;
     eprintln!("nax linear pipeline compiled (local size {})", pipe.local_size);
+    Ok(())
+}
+
+#[test]
+fn attention_groups_rows_into_sequences() -> Result<()> {
+    let Some(gpu) = gpu_or_skip() else { return Ok(()) };
+    let mut rng = Rng(31);
+    let ar = Arena::new(&gpu)?;
+    let (rows, per_seq) = (44usize, 11usize);
+    let qo = 0usize;
+    let (kvo, vo, oo) = (1 << 18, 1 << 19, 1 << 20);
+    let q: Vec<f32> = (0..rows * 2048).map(|_| rng.normal()).collect();
+    let keys: Vec<f32> = (0..rows * 256).map(|_| rng.normal()).collect();
+    ar.put(&gpu, qo, &q)?;
+    ar.put(&gpu, kvo, &keys)?;
+    ar.put(&gpu, vo, &keys)?;
+    let max_aux = 64usize;
+    write_u32_at(&gpu, &ar.u, max_aux, &vec![10u32; rows])?;
+    let attn = compile_op(&gpu, COps::Attn, &[&ar.a, &ar.a, &ar.a, &ar.u], "")?;
+    let p = CaramelParams::new(rows, per_seq * 256, per_seq, 0).offsets(qo, kvo, oo, vo, max_aux);
+    gpu.run_items(&[dispatch(&attn, &p, (rows * 16) as u32)], 1)?;
+    let got = ar.get(&gpu, oo, rows * 2048)?;
+    let mut want = vec![0.0; rows * 2048];
+    for m in 0..rows {
+        let s = m / per_seq;
+        for h in 0..16 {
+            let kh = h / 8;
+            let qr = &q[m * 2048 + h * 128..m * 2048 + h * 128 + 128];
+            let sc: Vec<f32> = (0..per_seq).map(|j| {
+                let kr = &keys[(s * per_seq + j) * 256 + kh * 128..(s * per_seq + j) * 256 + kh * 128 + 128];
+                qr.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() / 128f32.sqrt()
+            }).collect();
+            let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let tot: f32 = sc.iter().map(|v| (v - mx).exp()).sum();
+            for t in 0..128 {
+                want[m * 2048 + h * 128 + t] = (0..per_seq).map(|j| ((sc[j] - mx).exp() / tot) * keys[(s * per_seq + j) * 256 + kh * 128 + t]).sum();
+            }
+        }
+    }
+    let e = rel_rms(&got, &want);
+    eprintln!("grouped attention (44 rows, 4 x 11 keys): rel-rms {e:.2e}");
+    assert!(e < 1e-5, "{e}");
     Ok(())
 }

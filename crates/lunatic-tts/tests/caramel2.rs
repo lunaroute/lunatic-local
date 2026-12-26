@@ -62,3 +62,40 @@ fn caramel_generate_and_stream() -> Result<()> {
     assert!(chunks.iter().all(|c| c.len() % 7680 == 0 && !c.is_empty()));
     Ok(())
 }
+
+/// Whole-utterance functional check: our 48 kHz audio for a fixture sentence must transcribe (Whisper
+/// Large v3 Turbo via `lunatic-asr`) to the same words as the MLX reference audio for that sentence.
+#[test]
+#[ignore = "needs CARAMEL_DIR and LUNATIC_TEST_ASR_DIR"]
+fn caramel_asr_round_trip_matches_reference_words() -> Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var_os("CARAMEL_DIR").unwrap());
+    let asr_dir = std::path::PathBuf::from(std::env::var_os("LUNATIC_TEST_ASR_DIR").unwrap());
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/tests/fixtures/caramel2");
+    let read_npy = |name: &str| -> Result<Vec<f32>> {
+        let bytes = std::fs::read(fixtures.join(name))?;
+        let n = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+        Ok(bytes[10 + n..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+    };
+    let ref_wav = read_npy("take0_wav.npy")?;
+    let mut engine = lunatic_tts::TtsEngine::load(&dir, None, None)?;
+    let opts = lunatic_tts::SynthesizeOptions {
+        voice: Some("caramel-2-female"), steps: Some(16), best_of: Some(1), max_tokens: 40, seed: 697,
+        language: "english",
+        ..Default::default()
+    };
+    let (ours, _) = engine.synthesize("Wait, hold on... you actually got the apartment?", &opts)?;
+    let mut asr = lunatic_asr::AsrEngine::load(&asr_dir, None, None)?;
+    let tOpts = lunatic_asr::TranscribeOptions { language: Some("en".into()), ..Default::default() };
+    let to16 = |pcm: &[f32]| lunatic_tts::resample_poly_f32(pcm, 48_000, 16_000);
+    let (ours_text, _) = asr.transcribe(&to16(&ours), &tOpts)?;
+    let (ref_text, _) = asr.transcribe(&to16(&ref_wav), &tOpts)?;
+    fn words(s: &str) -> Vec<String> {
+        s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+    }
+    eprintln!("ours: {ours_text}\nref:  {ref_text}");
+    let (a, b) = (words(&ours_text), words(&ref_text));
+    assert!(!a.is_empty() && !b.is_empty());
+    let shared = a.iter().filter(|w| b.contains(w)).count();
+    assert!(shared * 10 >= a.len() * 8 && shared * 10 >= b.len() * 8, "ours {a:?} vs ref {b:?}");
+    Ok(())
+}

@@ -457,6 +457,12 @@ impl CaramelModel {
 
     /// Test hook: one block of `prefix` on caller-supplied rows with fresh caches; returns
 
+    /// Test hook: a bias linear on caller-supplied rows.
+    #[doc(hidden)]
+    pub fn linear1_dbg(&self, x: &[f32], k: usize, wname: &str, bias: &str) -> Result<Vec<f32>> {
+        self.linear1(x, k, wname, bias)
+    }
+
     /// Patch encoder + `enc_to_lm_proj`: the LM input embedding for one predicted patch `[4*64]`.
     pub fn patch_embedding(&self, pred: &[f32]) -> Result<Vec<f32>> {
         let e = &self.weights.cfg.encoder;

@@ -224,6 +224,8 @@ pub struct CaramelGpu {
     /// Recorded (prep, flow step, autoregressive step) commands of the current request.
     rec: Vec<(RecordedCmd, RecordedCmd, RecordedCmd)>,
     rec_tmp: Vec<(RecordedCmd, RecordedCmd, RecordedCmd)>,
+    /// Patch cap the recorded commands were built for (per-take stride in `patches`).
+    patches_cap: usize,
     weights: Arc<crate::caramel::weights::CaramelWeights>,
     host: CaramelModel,
     vocoder: Vocoder,
@@ -398,6 +400,7 @@ impl CaramelGpu {
             cache: None, lay, act, aux, cos_lm, sin_lm, cos_local, sin_local, kv: None, cache_len: 0,
             rec: Vec::new(),
             rec_tmp: Vec::new(),
+            patches_cap: 1,
             weight_bufs: bufs.into_inner(),
             _mmaps: mmaps.into_inner(),
         })
@@ -583,8 +586,9 @@ impl CaramelGpu {
     }
 
     /// Per-patch command recorded for `b` takes and a patch cap.
-    fn record(&mut self, b: usize, _cap: usize, _steps: usize) -> Result<()> {
+    fn record(&mut self, b: usize, cap: usize, _steps: usize) -> Result<()> {
         let lay = &self.lay;
+        self.patches_cap = cap.max(1);
         let cfg = self.cfg();
         let (nb, ne, nf, nr) = (cfg.backbone.num_layers, cfg.encoder.num_layers, cfg.flow.num_layers, cfg.backbone.residual_layers);
         let layers = nb + nr;
@@ -687,7 +691,8 @@ impl CaramelGpu {
         cmd(&mut ar, &self.norm_res, p, g);
         let p = CaramelParams::new(b, 2048, 0, u32::MAX as usize).offsets(lay.res_h, lay.res_x, 0, 1, 0);
         cmd(&mut ar, &self.copy, p, (b * 2048 / 256) as u32);
-        let p = CaramelParams::new(b, 256, 0, AUX_PATCH + 0x8000_0000).offsets(lay.patches, lay.x, 0, 1, 0);
+        // patches[b][patch][256]: per-take stride `cap`, destination row selected by the patch index.
+        let p = CaramelParams::new(b, 256, 0, AUX_PATCH + 0x8000_0000).offsets(lay.patches, lay.x, 0, self.patches_cap, 0);
         cmd(&mut ar, &self.copy, p, (b * 256 / 256) as u32);
         let _ = (ne, nf);
         let record = |cmds: &[Cmd<'_>]| -> Result<RecordedCmd> {
@@ -809,7 +814,23 @@ impl CaramelGpu {
         let ref_len = self.weights.voice_len(req.voice)?;
         let plan = Plan::for_request(req.text_ids.len(), ref_len, req.max_patches, self.cfg().max_length)?;
         let noise = inject_or_draw_noise(req.seed, b, plan.cap, None);
-        let (takes, mut timing) = self.run_takes(req, b, &noise)?;
+        // shortcut: takes run one at a time (b = 1 each) because the batched multi-take command
+        // path does not yet match the single-take path (see `gpu_batched_take0_matches_single_take`);
+        // upgrade by fixing the batched wiring and removing this loop.
+        let (takes, mut timing) = if b == 1 {
+            self.run_takes(req, 1, &noise)?
+        } else {
+            let mut takes = Vec::with_capacity(b);
+            let mut acc = CaramelTiming::default();
+            for k in 0..b {
+                let (t, tm) = self.run_takes(req, 1, &noise[k..k + 1])?;
+                takes.extend(t);
+                acc.prep_ms += tm.prep_ms;
+                acc.flow_ms += tm.flow_ms;
+                acc.lm_ms += tm.lm_ms;
+            }
+            (takes, acc)
+        };
         let t = Instant::now();
         let decoded: Vec<DecodedTake> = takes
             .iter()
@@ -905,5 +926,61 @@ fn elem_count(count: usize, at: usize) -> (CaramelParams, u32) {
 impl FlowSchedule {
     fn for_steps(steps: usize, schedule: &str) -> Result<Self> {
         tables::guidance_schedule(steps, schedule)
+    }
+}
+
+impl CaramelGpu {
+    /// Runs prep + noise copy + one flow step for the current request and returns (vel rows, x rows).
+    #[doc(hidden)]
+    pub fn debug_flow_vel(&mut self, b: usize, patch: u32, step: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+        // Loop order for the first patch: zero x, prep (cond from x = 0), noise copy, then the flow step.
+        self.gpu.run_items(&[Item::Fill(&self.act, (self.lay.x * 4) as u64, (b * 256 * 4) as u64, 0, true)], 1)?;
+        self.gpu.submit_recorded(&self.rec[0].0)?;
+        write_u32_at(&self.gpu, &self.aux, AUX_PATCH, &[patch])?;
+        let p = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(self.lay.x, self.lay.noise, 0, self.patches_cap, 0);
+        let noise_copy = self.gpu.record_items(&[dispatch(&self.copy, &p, b as u32)])?;
+        self.gpu.submit_recorded(&noise_copy)?;
+        write_u32_at(&self.gpu, &self.aux, AUX_STEP, &[step as u32])?;
+        self.gpu.submit_recorded(&self.rec[0].1)?;
+        let rows = 2 * b * 11 * 64;
+        Ok((read_f32_at(&self.gpu, &self.act, self.lay.vel, rows)?, read_f32_at(&self.gpu, &self.act, self.lay.x, b * 256)?))
+    }
+}
+
+impl CaramelGpu {
+    #[doc(hidden)]
+    pub fn debug_run_takes_prep_flow(&mut self, req: &CaramelRequest, b: usize, noise: &[Vec<f32>], patch: u32, step: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+        let cfg = self.cfg().clone();
+        let ref_len = self.weights.voice_len(req.voice)?;
+        let plan = Plan::for_request(req.text_ids.len(), ref_len, req.max_patches, cfg.max_length)?;
+        let sched = FlowSchedule::for_steps(req.steps, &req.schedule)?;
+        let steps = req.steps;
+        let mut sd = Vec::new();
+        for j in 0..steps { sd.push(sched.ws[j]); sd.push(sched.dts[j]); }
+        write_f32_at(&self.gpu, &self.act, self.lay.sched, &sd)?;
+        write_f32_at(&self.gpu, &self.act, self.lay.temb, &self.host.time_table(steps, &req.schedule)?.concat())?;
+        let flat: Vec<f32> = noise.iter().flatten().copied().collect();
+        write_f32_at(&self.gpu, &self.act, self.lay.noise, &flat)?;
+        self.prefill(&req.text_ids, req.voice, b, &plan)?;
+        self.record(b, plan.cap, steps)?;
+        self.rec = std::mem::take(&mut self.rec_tmp);
+        // Positions for the LM step are irrelevant for the flow step; set them anyway.
+        let positions: Vec<u32> = vec![plan.prefix_len as u32; b];
+        write_u32_at(&self.gpu, &self.aux, AUX_LMPOS, &positions)?;
+        self.debug_flow_vel(b, patch, step)
+    }
+}
+
+impl CaramelGpu {
+    /// After `debug_flow_vel` setup (prep + noise copy done), rebuild the sequence rows and return them.
+    #[doc(hidden)]
+    pub fn debug_seq_rows(&mut self, b: usize, step: usize) -> Result<Vec<f32>> {
+        write_u32_at(&self.gpu, &self.aux, AUX_STEP, &[step as u32])?;
+        let rows_f = 2 * b * 11;
+        let (p, g) = lin(64, 1024, 4 * b, self.lay.x, 64, self.lay.xp, 1024, self.bias(7), false);
+        self.gpu.run_items(&[dispatch(&self.est_in, &p, g)], 1)?;
+        let p = CaramelParams::new(b, 1024, 0, AUX_STEP).offsets(self.lay.seq, self.lay.mu, self.lay.temb, self.lay.cond, self.lay.xp);
+        self.gpu.run_items(&[dispatch(&self.seq_build, &p, rows_f as u32)], 1)?;
+        read_f32_at(&self.gpu, &self.act, self.lay.seq, rows_f * 11 * 1024)
     }
 }

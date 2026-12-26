@@ -25,5 +25,6 @@ vk = { path = "../vk", optional = true }
 cuda = { path = "../cuda", optional = true }
 
 [dev-dependencies]
+lunatic-asr = { path = "../lunatic-asr", default-features = false }
 serde_json.workspace = true
 tempfile.workspace = true

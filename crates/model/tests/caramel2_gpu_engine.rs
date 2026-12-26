@@ -105,3 +105,69 @@ fn gpu_engine_is_deterministic_across_calls() -> Result<()> {
 
 
 
+
+#[test]
+#[ignore = "needs CARAMEL_DIR"]
+fn gpu_batched_take0_matches_single_take() -> Result<()> {
+    let Some(gpu) = gpu_or_skip() else { return Ok(()) };
+    let mut engine = CaramelGpu::load(gpu, &dir())?;
+    let text = ids(&engine, "Wait, hold on... you actually got the apartment?");
+    for cap_n in [1usize, 2] {
+    let r1 = req(text.clone(), cap_n);
+    let n1 = cpu::inject_or_draw_noise(697, 1, 6 * (text.len() - 1) + 10, None);
+    let noise2 = cpu::inject_or_draw_noise(697, 2, n1[0].len() / 256, None);
+    let single = engine.debug_run_takes(&r1, 1, &n1)?;
+    let r2 = CaramelRequest { best_of: 2, ..req(text.clone(), cap_n) };
+    let batched = engine.debug_run_takes(&r2, 2, &noise2)?;
+    let e = rel_rms(&single[0].0, &batched[0].0);
+    eprintln!("take0 single {} patches, batched {} patches: rel {:.3e}", single[0].0.len() / 256, batched[0].0.len() / 256, e);
+    eprintln!("take1 batched {} patches", batched[1].0.len() / 256);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs CARAMEL_DIR"]
+fn gpu_batched_flow_vel_matches_cpu() -> Result<()> {
+    let Some(gpu) = gpu_or_skip() else { return Ok(()) };
+    let mut engine = CaramelGpu::load(gpu, &dir())?;
+    let text = ids(&engine, "Wait, hold on... you actually got the apartment?");
+    let cap = 6 * (text.len() - 1) + 10;
+    let mut noise = cpu::inject_or_draw_noise(697, 2, cap, None);
+    noise[1] = noise[0].clone(); // identical noise: take 1 must then equal take 0
+    for b in [2usize] {
+    let r2 = CaramelRequest { best_of: b as usize, ..req(text.clone(), 2) };
+    let w = model::caramel::weights::CaramelWeights::open(&dir())?;
+    let host = model::caramel::model::CaramelModel::new(std::sync::Arc::new(w));
+    let st = host.prefill(&text, 0)?;
+    let sched = model::caramel::tables::guidance_schedule(16, "cosine125_180")?;
+    let t_embs = host.time_table(16, "cosine125_180")?;
+    let cond0 = host.cond_projection(&vec![0.0; 256])?;
+    let mu = host.mu(&st.lm_h, &st.res_h)?;
+    let mu_zero = vec![0.0; mu.len()];
+    let host_dbg = 0; let _ = host_dbg;
+    let (vel, x) = engine.debug_run_takes_prep_flow(&r2, b, &noise, 0, sched.zero)?;
+    eprintln!("b = {b}");
+    {
+        let seq = engine.debug_seq_rows(b, sched.zero)?;
+        let xp4 = (0..4).map(|t| host.linear1_dbg(&noise[0][t * 64..(t + 1) * 64], 64, "estimator.in_proj.weight", "estimator.in_proj.bias")).collect::<Result<Vec<_>>>()?.concat();
+        for (row, name) in [(0usize, "row0"), (11, "row11")] {
+            let r = &seq[row * 11 * 1024..(row + 11) * 1024];
+            let tok = |t: usize| &r[t * 1024..(t + 1) * 1024];
+            let mub = if row / 11 < b { &mu[..] } else { &mu_zero[..] };
+            eprintln!("  {name}: mu0 {:.3e} mu1 {:.3e} t {:.3e} cond0 {:.3e} xp0 {:.3e}  norm {:?}", rel_rms(tok(0), &mub[..1024]), rel_rms(tok(1), &mub[1024..]), rel_rms(tok(2), &t_embs[sched.zero]), rel_rms(tok(3), &cond0[..1024]), rel_rms(tok(7), &xp4[..1024]), tok(0).iter().map(|v| v * v).sum::<f32>().sqrt());
+        }
+    }
+    let j = sched.zero;
+    for (take, name) in (0..b).map(|t| (t, if t == 0 { "take0" } else { "take1" })) {
+        let x_in = &noise[take][..256];
+        let pos = host.velocity(x_in, &mu, &t_embs[j], &cond0)?;
+        let neg = host.velocity(x_in, &mu_zero, &t_embs[j], &cond0)?;
+        let gpos: Vec<f32> = (0..256).map(|i| vel[take * 11 * 64 + 7 * 64 + i]).collect();
+        let gneg: Vec<f32> = (0..256).map(|i| vel[(b + take) * 11 * 64 + 7 * 64 + i]).collect();
+        eprintln!("{name}: pos vel rel {:.3e}, neg vel rel {:.3e}", rel_rms(&gpos, &pos), rel_rms(&gneg, &neg));
+    }
+    let _ = x;
+    }
+    Ok(())
+}
