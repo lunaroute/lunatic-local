@@ -1,0 +1,34 @@
+# lunatic-local proxy configuration — 4-model voice-to-voice dubbing on Apple Silicon (16 GiB).
+#
+# Verified simultaneously in one eager group on macOS 26.6.2 / Apple M4 (10-core, 16 GiB UMA):
+#   1. `cohere` (+ attached `nemotron-3-diarization`): foreign-language ASR + speaker diarization
+#   2. `hy-mt3`: per-speaker-turn translation to English (`/v1/chat/completions`)
+#   3. `caramel`: 48 kHz English synthesis assigning `caramel-2-female` / `caramel-2-male` per speaker
+#
+# Paths resolve from this file's directory (`../../models/...` -> repo-root `models/`).
+# Validate with: ./lunatic-local proxy recipes/proxy/apple-silicon-m4-16gb-dubbing.yaml --check
+host: 127.0.0.1
+port: 8080
+default_model: hy-mt3
+wait_timeout_s: 300
+
+models:
+  cohere:
+    name: Cohere Transcribe 2.0 Nano
+    path: ../../models/cohere-transcribe-2.0-nano
+    args: ["--quant", "q4_1"]
+  hy-mt3:
+    name: Hy-MT3 1.8B Translation
+    path: ../../models/hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf
+    ctx: 4096
+  caramel:
+    name: Caramel-2 1.1B TTS
+    path: ../../models/caramel-2
+
+groups:
+  dub:
+    models: [cohere, hy-mt3, caramel]
+    startup: eager
+    diarizer:
+      path: ../../models/nemotron-3-diarization
+      attach_to: [cohere]

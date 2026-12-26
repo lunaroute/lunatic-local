@@ -65,10 +65,21 @@ and then diverge at the FSQ `round()` discontinuity, so whole-utterance equality
 round trip, not samples.
 
 The Metal linear op, vocoder pointwise convolutions, and vocoder transposed convolutions use Metal 4
-`mpp::tensor_ops::matmul2d` (`device bfloat × device float -> float` for transformer weights,
+`mpp::tensor_ops::matmul2d` (`device bfloat × device half -> float` for `M > 4` transformer weights,
 `device float × device float -> float` for the F32 vocoder), which dispatches to M4 MPP and M5
 (`Apple10+`) NAX hardware; set `LUNATIC_ENABLE_NAX=0` to use the Metal 3 `simdgroup_matrix` / `float4`
 fallback. M5 hardware numbers are not yet measured here.
+
+## Proxy & End-to-End Dubbing Pipeline
+
+All four models — Cohere Transcribe 2.0 Nano (`q4_1`), Nemotron-3-Diarization, Hy-MT3-1.8B (`Q4_K_M`),
+and Caramel-2 — run simultaneously in one eager `lunatic-local proxy` group on a 16 GiB M4 using
+[`recipes/proxy/apple-silicon-m4-16gb-dubbing.yaml`](../proxy/apple-silicon-m4-16gb-dubbing.yaml). On a
+30.13 s 2-speaker 4-turn French dialogue (macOS `say` `Amélie` + `Thomas`), the full pipeline dubbed
+into 29.60 s of 2-speaker 48 kHz English speech (`caramel-2-female` / `caramel-2-male`, `steps=16, best_of=1`)
+in **23.46 s total** (590 ms ASR+diarization, 1,926 ms Hy-MT3 translation, 20,945 ms Caramel-2 for
+27.20 s speech at RTF 0.77), and round-trip English ASR+diarization (404 ms) recovered both speakers
+and all four turns verbatim.
 
 ## Tests
 

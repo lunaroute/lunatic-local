@@ -246,6 +246,8 @@ Measured on **Apple M4 (10-core, 16 GiB, macOS 26.6.2)** (`lunatic-local speak m
 | `--best-of 4 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.24 s | **4.50 s** | **2.01** | — |
 | Metal vocoder alone (`take0_patches.npy`) | 2.72 s | **55.6 ms** | **0.020 (49× RT)** | 125.2 dB SNR |
 
+In a simultaneous 4-model `lunatic-local proxy` dubbing group ([`recipes/proxy/apple-silicon-m4-16gb-dubbing.yaml`](../recipes/proxy/apple-silicon-m4-16gb-dubbing.yaml): `Cohere Transcribe 2.0 Nano` `q4_1` + `Nemotron-3-Diarization` + `Hy-MT3-1.8B` `Q4_K_M` + `Caramel-2`) on the same 16 GiB M4, a 30.13 s 2-speaker 4-turn French dialogue dubbed into 29.60 s of 2-speaker 48 kHz English speech (`steps=16, best_of=1`) in **23.46 s total** (`590 ms` ASR+diarization, `1,926 ms` Hy-MT3, `20,945 ms` Caramel-2 for 27.20 s speech at RTF 0.77; `404 ms` English round-trip ASR+diarization recovered both speakers and all 4 turns verbatim).
+
 #### Measure single-stream Glimmer on M5 Max
 
 Use the same target and assistant for all trials. Run on an idle, plugged-in Mac with no other model servers. The script starts and stops each loopback server, warms it up, then measures **prose and counting separately**. It compares plain greedy, adaptive DFlash-2, and an experimental configuration with both matrix acceleration and timed drafting. Pass `--baseline /path/to/v0.5.10/lunatic-local` to use an older binary for the plain run.

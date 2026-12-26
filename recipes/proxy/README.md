@@ -85,6 +85,25 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: applicatio
 
 Observed on the 16 GiB M4: `audio` loaded in 15.5 s after caches existed; Qwen4 answered in 0.4 s warm (13.5 s reload) and Glimmer in 2.6 s; TTS 8.2 s WAV in 4.2 s; ASR ~0.4 s; diarization found both synthetic speakers with `speakers: 2`, and Hy-MT3 returned a French translation in 0.55 s.
 
+## `apple-silicon-m4-16gb-dubbing.yaml` (ASR + Diarization → Hy-MT3 → Caramel-2)
+
+Runs all four models simultaneously in one eager `dub` group (`cohere` `q4_1` with attached `nemotron-3-diarization`, `hy-mt3` `Q4_K_M`, and `caramel` `naklecha/caramel-2` 48 kHz TTS) behind one base URL for speaker-preserving foreign-language-to-English voice dubbing:
+
+```bash
+./lunatic-local proxy recipes/proxy/apple-silicon-m4-16gb-dubbing.yaml --check
+./lunatic-local proxy recipes/proxy/apple-silicon-m4-16gb-dubbing.yaml
+```
+
+Measured end-to-end on Apple M4 (10-core, 16 GiB, macOS 26.6.2) on a 30.13 s 2-speaker 4-turn French dialogue (synthesized with macOS `say` `Amélie` + `Thomas`):
+
+| Stage | Endpoint & Model | Wall time | Output / Notes |
+|---|---|---:|---|
+| 1. ASR + Diarization (`fr`) | `POST /v1/audio/transcriptions` (`cohere` + `nemotron-3-diarization`, `diarized_json`) | **590 ms** | 51× RT; 2 speakers (`A`, `B`), 4 turns verbatim |
+| 2. Translation (`fr → en`) | `POST /v1/chat/completions` (`hy-mt3`, `temperature: 0`) | **1,926 ms** | 4 turns (~440–578 ms/turn) |
+| 3. 48 kHz Dubbing (`en`) | `POST /v1/audio/speech` (`caramel`, `steps: 16`, `best_of: 1`, `A → female`, `B → male`) | **20,945 ms** | 27.20 s speech (RTF **0.77 / 1.30× RT**) |
+| **Total dubbing (1+2+3)** | Single `lunatic-local proxy` group | **23,461 ms** | Faster than real time end-to-end (29.60 s dubbed WAV) |
+| 4. Round-trip verify (`en`) | `POST /v1/audio/transcriptions` (`cohere` + `nemotron-3-diarization`, `diarized_json`) | **404 ms** | 2 speakers (`A`, `B`), all 4 English turns verbatim |
+
 ## Adding Voice ID (`speaker_model:` and standalone `voice-id`)
 
 To add pure-CPU SpeechBrain ECAPA-TDNN speaker embeddings and diarised attribution (exported via `tools/voice_id_reference/export_ecapa.py` — see [`recipes/voice-id/README.md`](../voice-id/README.md)):
