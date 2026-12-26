@@ -52,7 +52,7 @@ return HTTP 400 listing the valid names; `ref_audio`, `temperature`, `top_k`, `t
 | command | audio | time | notes |
 |---|---:|---:|---|
 | `speak … --best-of 1 --steps 7` ("Hey, um... I'm Caramel. This is actually my voice.") | 4.00 s | 6.0 s | RTF 1.50; flow ≈ 55 %, LM ≈ 10 %, CPU vocoder ≈ 10 % |
-| `speak … --best-of 4 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.40 s | 24.3 s | four takes run one at a time on Metal (RTF 10; the batched multi-take path is a deferred fix) |
+| `speak … --best-of 4 --steps 16` ("Wait, hold on... you actually got the apartment?") | 3.36 s | 24.8 s | four takes batched on Metal (RTF 7.37) |
 | `/v1/audio/speech` streamed PCM, `steps 4`, "Streaming test." | 1.12 s | — | first chunk after the take finishes (vocoder is chunked, generation is not) |
 
 Parity against the MLX reference (injected noise, fixtures under `crates/model/tests/fixtures/caramel2/`):

@@ -22,6 +22,10 @@ pub struct StackConfig {
     #[serde(default)]
     pub rope_theta: f32,
     #[serde(default)]
+    pub max_pos: usize,
+    #[serde(default)]
+    pub rope_orig_max_pos: usize,
+    #[serde(default)]
     pub rope_short_factor: Vec<f32>,
     #[serde(default)]
     pub rope_long_factor: Vec<f32>,
@@ -58,6 +62,11 @@ impl CaramelConfig {
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(self.backbone.residual_no_rope, "backbone.residual_no_rope must be true for this engine");
         anyhow::ensure!(self.backbone.hidden_size == 2048 && self.backbone.intermediate_size == 3072 && self.backbone.residual_layers == 4, "unsupported backbone sizes");
+        anyhow::ensure!(self.backbone.num_layers == 14 && self.encoder.num_layers == 12 && self.flow.num_layers == 12, "unsupported layer counts ({}/{}/{})", self.backbone.num_layers, self.encoder.num_layers, self.flow.num_layers);
+        anyhow::ensure!(self.vocoder_rates == [8, 6, 5, 2, 2, 2], "unsupported vocoder_rates {:?}", self.vocoder_rates);
+        if self.backbone.max_pos > 0 && self.backbone.rope_orig_max_pos > 0 {
+            anyhow::ensure!(self.backbone.max_pos == self.backbone.rope_orig_max_pos, "unsupported RoPE scaling: max_pos {} != rope_orig_max_pos {}", self.backbone.max_pos, self.backbone.rope_orig_max_pos);
+        }
         anyhow::ensure!(self.fsq_dim == 512 && self.fsq_scale == 9.0, "unsupported FSQ ({} / {})", self.fsq_dim, self.fsq_scale);
         if self.sample_rate != 48_000 {
             bail!("unsupported sample_rate {} (expected 48000)", self.sample_rate);

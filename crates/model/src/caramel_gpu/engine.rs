@@ -721,7 +721,11 @@ impl CaramelGpu {
         }
         write_f32_at(&self.gpu, &self.act, self.lay.sched, &sd)?;
         write_f32_at(&self.gpu, &self.act, self.lay.temb, &self.host.time_table(steps, &req.schedule)?.concat())?;
-        let flat: Vec<f32> = noise.iter().flatten().copied().collect();
+        let mut flat = Vec::with_capacity(b * plan.cap * 256);
+        for nk in noise.iter().take(b) {
+            anyhow::ensure!(nk.len() >= plan.cap * 256, "noise take too short ({} < {})", nk.len(), plan.cap * 256);
+            flat.extend_from_slice(&nk[..plan.cap * 256]);
+        }
         write_f32_at(&self.gpu, &self.act, self.lay.noise, &flat)?;
         self.prefill(&req.text_ids, req.voice, b, &plan)?;
         let _ = self.record(b, plan.cap, steps)?;
@@ -738,7 +742,7 @@ impl CaramelGpu {
         let deadline = req.deadline.map(|d| Instant::now() + d);
         self.gpu.run_items(&[Item::Fill(&self.act, (self.lay.x * 4) as u64, (b * 256 * 4) as u64, 0, true)], 1)?;
         let noise_copy = {
-            let p = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(self.lay.x, self.lay.noise, 0, plan.cap, 0);
+            let p = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(self.lay.x, self.lay.noise, 1, plan.cap, 0);
             self.gpu.record_items(&[dispatch(&self.copy, &p, (b * 256 / 256) as u32)])?
         };
         while i < plan.cap {
@@ -819,40 +823,7 @@ impl CaramelGpu {
         let ref_len = self.weights.voice_len(req.voice)?;
         let plan = Plan::for_request(req.text_ids.len(), ref_len, req.max_patches, self.cfg().max_length)?;
         let noise = inject_or_draw_noise(req.seed, b, plan.cap, None);
-        // shortcut: takes run one at a time (b = 1 each); the batched multi-take command path does
-        // not yet match the single-take path (`gpu_batched_take0_matches_single_take` reproduces it).
-        // Upgrade by fixing the batched wiring and removing this loop.
-        let (takes, mut timing) = if b == 1 {
-            self.run_takes(req, 1, &noise)?
-        } else {
-            let mut takes = Vec::with_capacity(b);
-            let mut acc = CaramelTiming::default();
-            let mut prefill_ms: f64 = 0.0;
-            let mut finished_lens: Vec<usize> = Vec::new();
-            let start = Instant::now();
-            for k in 0..b {
-                let mut one = req.clone();
-                if let Some(d) = req.deadline {
-                    let elapsed = start.elapsed();
-                    anyhow::ensure!(elapsed < d, "deadline exceeded");
-                    one.deadline = Some(d - elapsed);
-                }
-                if finished_lens.len() >= (b + 1) / 2 {
-                    let mut sorted = finished_lens.clone();
-                    sorted.sort_unstable();
-                    let med = if sorted.len() % 2 == 1 { sorted[sorted.len() / 2] as f64 } else { (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) as f64 / 2.0 };
-                    one.max_patches = plan.cap.min(((med * 1.35 + 4.0) as usize).max(1));
-                }
-                let (t, tm) = self.run_takes(&one, 1, &noise[k..k + 1])?;
-                if let Some(t0) = t.first() { if t0.1 { finished_lens.push(t0.0.len() / 256); } }
-                takes.extend(t);
-                prefill_ms = prefill_ms.max(tm.prefill_ms);
-                acc.flow_ms += tm.flow_ms;
-                acc.lm_ms += tm.lm_ms;
-            }
-            acc.prefill_ms = prefill_ms;
-            (takes, acc)
-        };
+        let (takes, mut timing) = self.run_takes(req, b, &noise)?;
         let t = Instant::now();
         let decoded: Vec<DecodedTake> = takes
             .iter()
@@ -977,14 +948,18 @@ impl CaramelGpu {
         let plan = Plan::for_request(req.text_ids.len(), ref_len, req.max_patches, cfg.max_length)?;
         let sched = FlowSchedule::for_steps(req.steps, &req.schedule)?;
         let steps = req.steps;
+        anyhow::ensure!((2..=64).contains(&steps), "steps must be in 2..=64, got {steps}");
+        anyhow::ensure!(plan.cap <= 4096, "patch cap {} exceeds 4096", plan.cap);
         let mut sd = Vec::new();
         for j in 0..steps { sd.push(sched.ws[j]); sd.push(sched.dts[j]); }
         write_f32_at(&self.gpu, &self.act, self.lay.sched, &sd)?;
         write_f32_at(&self.gpu, &self.act, self.lay.temb, &self.host.time_table(steps, &req.schedule)?.concat())?;
-        let flat: Vec<f32> = noise.iter().flatten().copied().collect();
+        let mut flat = Vec::with_capacity(b * plan.cap * 256);
+        for nk in noise.iter().take(b) {
+            anyhow::ensure!(nk.len() >= plan.cap * 256, "noise take too short");
+            flat.extend_from_slice(&nk[..plan.cap * 256]);
+        }
         write_f32_at(&self.gpu, &self.act, self.lay.noise, &flat)?;
-        anyhow::ensure!((2..=64).contains(&steps), "steps must be in 2..=64, got {steps}");
-        anyhow::ensure!(plan.cap <= 4096, "patch cap {} exceeds 4096", plan.cap);
         self.prefill(&req.text_ids, req.voice, b, &plan)?;
         self.record(b, plan.cap, steps)?;
         self.rec = std::mem::take(&mut self.rec_tmp);

@@ -274,7 +274,10 @@ kernel void main0(device float *A0 [[buffer(0)]], device const float *B1 [[buffe
     }
     const float inv = 1.0f / simd_sum(total);
     device float *o = A0 + p.o2 + (size_t)m * 2048 + h * HD;
-    for (uint i = 0; i < HD; i++) o[i] = simd_sum(acc[i]) * inv;
+    for (uint i = 0; i < HD; i++) {
+        float v = simd_sum(acc[i]) * inv;
+        if (lane == 0) o[i] = v;
+    }
 }
 
 // =========================================================================

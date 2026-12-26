@@ -158,7 +158,8 @@ pub fn run_takes_timed(
         let mut cond = m.cond_projection(&vec![0.0; 256])?;
         let mut mu = m.mu(&st.lm_h, &st.res_h)?;
         let mu_zero = vec![0.0; mu.len()];
-        for i in 0..plan.cap {
+        let take_cap = batch_patch_budget(&finished, plan.cap, best_of);
+        for i in 0..take_cap {
             check_cancelled(cancel, deadline)?;
             if nk.len() < (i + 1) * 256 {
                 bail!("noise for take {k} holds only {} patches, need {}", nk.len() / 256, i + 1);

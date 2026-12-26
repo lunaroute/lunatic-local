@@ -48,7 +48,8 @@ pub struct SpeechRequest {
     pub top_k: usize,
     pub top_p: f32,
     pub repetition_penalty: f32,
-    pub max_tokens: usize,
+    /// `None` = omitted (Qwen3-TTS uses `DEFAULT_MAX_TOKENS`, Caramel-2 uses automatic patch cap).
+    pub max_tokens: Option<usize>,
     pub seed: u64,
     pub chunk_frames: usize,
     pub ref_wav: Option<Vec<u8>>,
@@ -112,7 +113,7 @@ pub struct JsonlDefaults<'a> {
     pub steps: Option<usize>,
     pub best_of: Option<usize>,
     pub schedule: Option<&'a str>,
-    pub max_tokens: usize,
+    pub max_tokens: Option<usize>,
     pub chunk_frames: usize,
     pub seed: u64,
     pub temperature: f32,
@@ -126,8 +127,11 @@ pub struct JsonlDefaults<'a> {
 fn caramel_deadline(req: &SpeechRequest, is_cpu: bool) -> Duration {
     let steps = req.steps.unwrap_or(16).max(2) as u64;
     let best_of = req.best_of.unwrap_or(4).max(1) as u64;
-    let cap = if req.max_tokens == DEFAULT_MAX_TOKENS { (6 * (req.input.len() as u64 / 4 + 1) + 10).min(4096) } else { req.max_tokens as u64 };
-    let per_patch_ms = 20 * steps; // ~20 ms per flow step per patch, single take
+    let cap = match req.max_tokens {
+        Some(n) if n > 0 => n as u64,
+        _ => (6 * (req.input.len() as u64 / 4 + 1) + 10).min(4096),
+    };
+    let per_patch_ms = 20 * steps; // ~20 ms per flow step per patch
     // The CPU oracle is roughly 30x slower than the Metal engine per patch.
     let cpu_factor: u64 = if is_cpu { 30 } else { 1 };
     Duration::from_millis((120_000 + cap * per_patch_ms * best_of * cpu_factor).min(3_600_000 * cpu_factor))
@@ -193,15 +197,20 @@ fn parse_jsonl_request(
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => bail!("field 'tone' must be a string"),
     };
-    let steps = json_opt_usize(obj, "steps", defaults.steps.unwrap_or(0)).map_err(|e| anyhow::anyhow!(e.msg))?.checked_sub(0).filter(|v| *v > 0);
-    let best_of = json_opt_usize(obj, "best_of", defaults.best_of.unwrap_or(0)).map_err(|e| anyhow::anyhow!(e.msg))?.checked_sub(0).filter(|v| *v > 0);
+    let steps = json_opt_usize_present(obj, "steps")
+        .map_err(|e| anyhow::anyhow!(e.msg))?
+        .or(defaults.steps);
+    let best_of = json_opt_usize_present(obj, "best_of")
+        .map_err(|e| anyhow::anyhow!(e.msg))?
+        .or(defaults.best_of);
     let schedule = match obj.get("schedule") {
         None | Some(Value::Null) => defaults.schedule.map(str::to_string),
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => bail!("field 'schedule' must be a string"),
     };
-    let max_tokens = json_opt_usize(obj, "max_tokens", defaults.max_tokens)
-        .map_err(|e| anyhow::anyhow!(e.msg))?;
+    let max_tokens = json_opt_usize_present(obj, "max_tokens")
+        .map_err(|e| anyhow::anyhow!(e.msg))?
+        .or(defaults.max_tokens);
     let chunk_frames = json_opt_usize(obj, "chunk_frames", defaults.chunk_frames)
         .map_err(|e| anyhow::anyhow!(e.msg))?;
     let seed = json_opt_u64(obj, "seed", defaults.seed)
@@ -265,7 +274,11 @@ fn handle_jsonl_line(
         }
         None => None,
     };
-    let deadline = if engine.info().family == lunatic_tts::ModelFamily::Caramel2 { Some(caramel_deadline(&req, engine.is_cpu())) } else { wall_deadline(req.max_tokens, engine.is_cpu()) };
+    let deadline = if engine.info().family == lunatic_tts::ModelFamily::Caramel2 {
+        Some(caramel_deadline(&req, engine.is_cpu()))
+    } else {
+        wall_deadline(req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS), engine.is_cpu())
+    };
     let mut opts = synth_options(&req, engine.info(), deadline, None);
     opts.speaker = spk.as_ref();
     let (pcm, tm) = engine.synthesize(&req.input, &opts)?;
@@ -325,8 +338,10 @@ fn validate_caramel_request(req: &SpeechRequest, info: &lunatic_tts::ModelInfo) 
     if req.chunk_frames == 0 || req.chunk_frames % 4 != 0 || req.chunk_frames > 64 {
         return Err(HttpErr::bad_request("'chunk_frames' must be a multiple of 4 in 4..=64"));
     }
-    if req.max_tokens > 4096 {
-        return Err(HttpErr::bad_request("'max_tokens' must be at most 4096 patches"));
+    if let Some(m) = req.max_tokens {
+        if m == 0 || m > 4096 {
+            return Err(HttpErr::bad_request("'max_tokens' must be in 1..=4096 patches"));
+        }
     }
     if req.ref_wav.is_some() {
         return Err(HttpErr::bad_request("Caramel-2 has two fixed voices; omit ref_audio"));
@@ -338,8 +353,6 @@ fn validate_caramel_request(req: &SpeechRequest, info: &lunatic_tts::ModelInfo) 
 /// tone/steps/best_of/schedule, with streamed PCM defaulting to 7 steps and a single unmastered take.
 fn synth_options<'a>(req: &'a SpeechRequest, info: &lunatic_tts::ModelInfo, deadline: Option<Duration>, cancel: Option<Arc<AtomicBool>>) -> SynthesizeOptions<'a> {
     let caramel = info.family == lunatic_tts::ModelFamily::Caramel2;
-    // Caramel-2 counts patches, not codec frames: an omitted `max_tokens` means the model's automatic cap.
-    let caramel_max_tokens = if req.max_tokens == DEFAULT_MAX_TOKENS { 0 } else { req.max_tokens };
     SynthesizeOptions {
         language: &req.language,
         voice: req.voice.as_deref(),
@@ -350,7 +363,7 @@ fn synth_options<'a>(req: &'a SpeechRequest, info: &lunatic_tts::ModelInfo, dead
         best_of: if caramel { Some(if req.stream { 1 } else { req.best_of.unwrap_or(4) }) } else { None },
         schedule: if caramel { req.schedule.as_deref().or(Some("cosine125_180")) } else { None },
         unmastered_stream: caramel && req.stream,
-        max_tokens: if caramel { caramel_max_tokens } else { req.max_tokens },
+        max_tokens: if caramel { req.max_tokens.unwrap_or(0) } else { req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS) },
         temperature: req.temperature,
         top_k: req.top_k,
         top_p: req.top_p,
@@ -401,7 +414,8 @@ fn validate_speech_request(req: &SpeechRequest, info: &lunatic_tts::ModelInfo) -
     if !req.repetition_penalty.is_finite() || req.repetition_penalty <= 0.0 {
         return Err(HttpErr::bad_request("'repetition_penalty' must be finite and > 0.0"));
     }
-    if req.max_tokens == 0 || req.max_tokens > 1024 {
+    let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    if max_tokens == 0 || max_tokens > 1024 {
         return Err(HttpErr::bad_request("'max_tokens' must be in 1..=1024"));
     }
     if req.chunk_frames == 0 || req.chunk_frames > 16 {
@@ -477,7 +491,8 @@ fn url_decode(raw: &str) -> String {
 }
 
 pub fn format_tts_model_entry(model_name: &str, info: &lunatic_tts::ModelInfo) -> Value {
-    json!({
+    let is_caramel = info.family == lunatic_tts::ModelFamily::Caramel2;
+    let mut entry = json!({
         "id": model_name,
         "object": "model",
         "type": "model",
@@ -504,7 +519,13 @@ pub fn format_tts_model_entry(model_name: &str, info: &lunatic_tts::ModelInfo) -
             "chat": { "supported": false },
             "decisions": { "supported": false }
         }
-    })
+    });
+    if is_caramel {
+        entry["tones"] = json!(lunatic_tts::caramel_tones());
+        entry["supports_best_of"] = json!(true);
+        entry["capabilities"]["best_of"] = json!({ "supported": true });
+    }
+    entry
 }
 
 fn handle_conn(
@@ -621,7 +642,11 @@ fn handle_conn(
             return send_response(&mut stream, 500, "Internal Server Error", "application/json", msg.as_bytes());
         }
     };
-    let deadline = if info.family == lunatic_tts::ModelFamily::Caramel2 { Some(caramel_deadline(&req, guard.is_cpu())) } else { wall_deadline(req.max_tokens, guard.is_cpu()) };
+    let deadline = if info.family == lunatic_tts::ModelFamily::Caramel2 {
+        Some(caramel_deadline(&req, guard.is_cpu()))
+    } else {
+        wall_deadline(req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS), guard.is_cpu())
+    };
     let precheck_opts = synth_options(&req, info, deadline, None);
     if let Err(e) = guard.validate_request_budget(&req.input, &precheck_opts) {
         drop(guard);
@@ -765,6 +790,33 @@ fn json_opt_usize(obj: &serde_json::Map<String, Value>, key: &str, default: usiz
     usize::try_from(v).map_err(|_| HttpErr::bad_request(format!("field '{key}' out of range")))
 }
 
+fn json_opt_usize_present(obj: &serde_json::Map<String, Value>, key: &str) -> std::result::Result<Option<usize>, HttpErr> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_u64()
+                .ok_or_else(|| HttpErr::bad_request(format!("field '{key}' must be a non-negative integer")))?;
+            usize::try_from(v)
+                .map(Some)
+                .map_err(|_| HttpErr::bad_request(format!("field '{key}' out of range")))
+        }
+        Some(_) => Err(HttpErr::bad_request(format!("field '{key}' must be a non-negative integer"))),
+    }
+}
+
+fn mp_opt_usize_present(fields: &HashMap<String, String>, key: &str) -> std::result::Result<Option<usize>, HttpErr> {
+    match fields.get(key) {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) => s
+            .trim()
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| HttpErr::bad_request(format!("invalid value '{s}' for field '{key}'"))),
+    }
+}
+
 fn mp_opt_bool(fields: &HashMap<String, String>, key: &str, default: bool) -> std::result::Result<bool, HttpErr> {
     match fields.get(key) {
         None => Ok(default),
@@ -813,8 +865,8 @@ fn parse_speech_request(content_type: &str, body: &[u8]) -> std::result::Result<
         language: json_opt_str(obj, "language")?.unwrap_or_else(|| "auto".to_string()),
         instruct: json_opt_str(obj, "instruct")?,
         tone: json_opt_str(obj, "tone")?.filter(|s| !s.is_empty()),
-        steps: Some(json_opt_usize(obj, "steps", 0)?).filter(|v| *v > 0),
-        best_of: Some(json_opt_usize(obj, "best_of", 0)?).filter(|v| *v > 0),
+        steps: json_opt_usize_present(obj, "steps")?,
+        best_of: json_opt_usize_present(obj, "best_of")?,
         schedule: json_opt_str(obj, "schedule")?.filter(|s| !s.is_empty()),
         response_format: json_opt_str(obj, "response_format")?.unwrap_or_else(|| "wav".to_string()).to_ascii_lowercase(),
         stream: json_opt_bool(obj, "stream", false)?,
@@ -822,7 +874,7 @@ fn parse_speech_request(content_type: &str, body: &[u8]) -> std::result::Result<
         top_k: json_opt_usize(obj, "top_k", 25)?,
         top_p: json_opt_f32(obj, "top_p", 0.9)?,
         repetition_penalty: json_opt_f32(obj, "repetition_penalty", 1.5)?,
-        max_tokens: json_opt_usize(obj, "max_tokens", DEFAULT_MAX_TOKENS)?,
+        max_tokens: json_opt_usize_present(obj, "max_tokens")?,
         seed: json_opt_u64(obj, "seed", 42)?,
         chunk_frames: json_opt_usize(obj, "chunk_frames", DEFAULT_CHUNK_FRAMES)?,
         ref_wav,
@@ -869,9 +921,11 @@ fn parse_multipart(body: &[u8], boundary: &str) -> std::result::Result<SpeechReq
     let top_k = mp_opt_parse(&fields, "top_k", 25usize)?;
     let top_p = mp_opt_parse(&fields, "top_p", 0.9f32)?;
     let repetition_penalty = mp_opt_parse(&fields, "repetition_penalty", 1.5f32)?;
-    let max_tokens = mp_opt_parse(&fields, "max_tokens", DEFAULT_MAX_TOKENS)?;
+    let max_tokens = mp_opt_usize_present(&fields, "max_tokens")?;
     let seed = mp_opt_parse(&fields, "seed", 42u64)?;
     let chunk_frames = mp_opt_parse(&fields, "chunk_frames", DEFAULT_CHUNK_FRAMES)?;
+    let steps = mp_opt_usize_present(&fields, "steps")?;
+    let best_of = mp_opt_usize_present(&fields, "best_of")?;
 
     Ok(SpeechRequest {
         input: fields.remove("input").unwrap_or_default(),
@@ -879,8 +933,8 @@ fn parse_multipart(body: &[u8], boundary: &str) -> std::result::Result<SpeechReq
         language: fields.remove("language").unwrap_or_else(|| "auto".to_string()),
         instruct: fields.remove("instruct"),
         tone: fields.remove("tone").filter(|s| !s.is_empty()),
-        steps: Some(mp_opt_parse(&fields, "steps", 0usize)?).filter(|v| *v > 0),
-        best_of: Some(mp_opt_parse(&fields, "best_of", 0usize)?).filter(|v| *v > 0),
+        steps,
+        best_of,
         schedule: fields.remove("schedule").filter(|s| !s.is_empty()),
         response_format: fields.remove("response_format").unwrap_or_else(|| "wav".to_string()).to_ascii_lowercase(),
         stream,
@@ -1081,7 +1135,7 @@ mod tests {
             best_of: None,
             schedule: None,
             ref_wav: None,
-            max_tokens: 180,
+            max_tokens: Some(180),
             chunk_frames: 2,
             seed: 99,
             temperature: 0.0,
@@ -1093,7 +1147,7 @@ mod tests {
         assert_eq!(r1.language, "spanish");
         assert_eq!(r1.voice.as_deref(), Some("ryan"));
         assert_eq!(r1.instruct.as_deref(), Some("cheerful"));
-        assert_eq!(r1.max_tokens, 180);
+        assert_eq!(r1.max_tokens, Some(180));
         assert_eq!(r1.chunk_frames, 2);
         assert_eq!(r1.seed, 99);
         assert_eq!(r1.temperature, 0.0);
@@ -1108,7 +1162,7 @@ mod tests {
         .unwrap();
         assert_eq!(r2.language, "english");
         assert_eq!(r2.temperature, 0.7);
-        assert_eq!(r2.max_tokens, 120);
+        assert_eq!(r2.max_tokens, Some(120));
         assert_eq!(r2.seed, 7);
         assert_eq!(r2.chunk_frames, 4);
         assert!(parse_jsonl_request(r#"{"input":"Hi","temperature":"hot"}"#, &defaults).is_err());
@@ -1151,7 +1205,7 @@ mod tests {
         let base = SpeechRequest {
             input: "Hi".into(), voice: Some("caramel-2-female".into()), language: "auto".into(), instruct: None,
             response_format: "wav".into(), stream: false, temperature: 0.6, top_k: 25, top_p: 0.9, repetition_penalty: 1.5,
-            max_tokens: 320, seed: 42, chunk_frames: 8, ref_wav: None, tone: None, steps: None, best_of: None, schedule: None,
+            max_tokens: None, seed: 42, chunk_frames: 8, ref_wav: None, tone: None, steps: None, best_of: None, schedule: None,
         };
         for (field, bad, expect) in [
             ("voice", "ryan", "caramel-2-female"),
@@ -1169,11 +1223,25 @@ mod tests {
             assert!(err.msg.contains(expect), "{field}: {}", err.msg);
         }
         let mut r = base.clone();
+        r.steps = Some(0);
+        assert_eq!(validate_speech_request(&r, &info).unwrap_err().code, 400);
+        let mut r = base.clone();
         r.steps = Some(1);
+        assert_eq!(validate_speech_request(&r, &info).unwrap_err().code, 400);
+        let mut r = base.clone();
+        r.best_of = Some(0);
         assert_eq!(validate_speech_request(&r, &info).unwrap_err().code, 400);
         let mut r = base.clone();
         r.best_of = Some(5);
         assert_eq!(validate_speech_request(&r, &info).unwrap_err().code, 400);
+        let mut r = base.clone();
+        r.max_tokens = Some(0);
+        assert_eq!(validate_speech_request(&r, &info).unwrap_err().code, 400);
+        // Zero values in JSON must parse as Some(0) and be rejected (not silently treated as default).
+        let r0 = parse_speech_request("application/json", br#"{"input":"Hi","voice":"caramel-2-female","steps":0}"#).unwrap();
+        assert_eq!(r0.steps, Some(0));
+        assert_eq!(validate_speech_request(&r0, &info).unwrap_err().code, 400);
+        assert_eq!(validate_speech_request(&r0, &cv_info()).unwrap_err().code, 400);
         let mut r = base.clone();
         r.voice = None;
         assert_eq!(validate_speech_request(&r, &info).unwrap_err().code, 400);
@@ -1186,7 +1254,7 @@ mod tests {
         let mut req = SpeechRequest {
             input: "Hi".into(), voice: Some("ryan".into()), language: "auto".into(), instruct: None,
             response_format: "wav".into(), stream: false, temperature: 0.6, top_k: 25, top_p: 0.9, repetition_penalty: 1.5,
-            max_tokens: 320, seed: 42, chunk_frames: 4, ref_wav: None, tone: None, steps: None, best_of: None, schedule: None,
+            max_tokens: None, seed: 42, chunk_frames: 4, ref_wav: None, tone: None, steps: None, best_of: None, schedule: None,
         };
         assert!(validate_speech_request(&req, &info).is_ok());
         req.tone = Some("happy".into());
@@ -1200,7 +1268,7 @@ mod tests {
         let req = SpeechRequest {
             input: "Hi".into(), voice: Some("caramel-2-female".into()), language: "auto".into(), instruct: None,
             response_format: "pcm".into(), stream: true, temperature: 0.6, top_k: 25, top_p: 0.9, repetition_penalty: 1.5,
-            max_tokens: 320, seed: 42, chunk_frames: 8, ref_wav: None, tone: None, steps: None, best_of: Some(4), schedule: None,
+            max_tokens: None, seed: 42, chunk_frames: 8, ref_wav: None, tone: None, steps: None, best_of: Some(4), schedule: None,
         };
         let o = synth_options(&req, &info, None, None);
         assert_eq!((o.steps, o.best_of, o.unmastered_stream), (Some(7), Some(1), true));
@@ -1208,15 +1276,21 @@ mod tests {
         buffered.stream = false;
         let o = synth_options(&buffered, &info, None, None);
         assert_eq!((o.steps, o.best_of, o.unmastered_stream), (Some(16), Some(4), false));
-        // An omitted max_tokens (HTTP default) maps to the model's automatic cap; explicit values pass through.
-        let mut auto = buffered.clone();
-        auto.max_tokens = DEFAULT_MAX_TOKENS;
-        assert_eq!(synth_options(&auto, &info, None, None).max_tokens, 0);
+        // Omitted max_tokens maps to auto-cap (0); explicit 320 and 40 pass through verbatim.
+        assert_eq!(synth_options(&buffered, &info, None, None).max_tokens, 0);
+        let mut explicit_320 = buffered.clone();
+        explicit_320.max_tokens = Some(DEFAULT_MAX_TOKENS);
+        assert_eq!(synth_options(&explicit_320, &info, None, None).max_tokens, DEFAULT_MAX_TOKENS);
         let mut explicit = buffered.clone();
-        explicit.max_tokens = 40;
+        explicit.max_tokens = Some(40);
         assert_eq!(synth_options(&explicit, &info, None, None).max_tokens, 40);
         assert!(caramel_deadline(&explicit, false) >= Duration::from_secs(120));
         assert!(caramel_deadline(&explicit, true) > caramel_deadline(&explicit, false));
+        // /v1/models advertises Caramel-2 tones and best_of.
+        let entry = format_tts_model_entry("caramel-2", &info);
+        assert_eq!(entry["supports_best_of"], true);
+        assert_eq!(entry["capabilities"]["best_of"]["supported"], true);
+        assert!(entry["tones"].as_array().unwrap().len() == 6);
     }
 
     #[test]
