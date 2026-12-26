@@ -209,7 +209,8 @@ pub fn format_diarized_json(text: &str, tm: &CohereTiming, l: &Labelled) -> Stri
     format_diarized_json_with_voice_id(text, tm, l, None)
 }
 
-fn voice_id_fields(v: &mut Value, attr: Option<&DiarAttribution>) {
+/// Append `speaker_identities` / `speaker_embeddings` to a JSON object when Voice ID ran.
+pub(crate) fn voice_id_fields(v: &mut Value, attr: Option<&DiarAttribution>) {
     let Some(attr) = attr else { return };
     let obj = v.as_object_mut().expect("json object");
     if let Some(identities) = &attr.identities {

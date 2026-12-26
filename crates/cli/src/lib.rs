@@ -286,6 +286,9 @@ DESCRIPTION:
   --diarizer <diar_dir> (Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan or NVIDIA CUDA; Cohere or Nemotron ASR) also loads
   Nemotron-3-Diarization: response_format=diarized_json, or verbose_json with diarize=true, labels words
   and turns with speakers.
+  --speaker-model <spk_dir> (needs --diarizer) attaches a pure-CPU `ecapa_tdnn_speaker` checkpoint:
+  requests with identify_speakers=true + candidates, or return_speaker_embeddings=true, add
+  speaker_identities / speaker_embeddings; GET /v1/models reports capabilities.voice_id.
   For an `ecapa_tdnn_speaker` checkpoint directory, serves the standalone Voice ID API instead
   (POST /v1/audio/embeddings, POST /v1/audio/voiceprints/identify); see `lunatic-local help embed-voice`.
 
@@ -443,6 +446,14 @@ OPTIONS:
                       (Cohere and Nemotron ASR only; Whisper word times are estimated)
   --response-format <f>  With --diarizer: text (`Speaker A:` turns, default),
                       verbose_json or diarized_json
+  --speaker-model <dir>  With --diarizer: attach a `ecapa_tdnn_speaker` checkpoint for Voice ID
+  --identify-speakers    Identify diarised speakers against --candidates (needs --response-format
+                         diarized_json or verbose_json)
+  --return-speaker-embeddings  Add per-speaker embeddings to the response
+  --candidates <file.json>     Candidate profiles JSON array (with --identify-speakers)
+  --threshold <F>        accept_threshold override (with --identify-speakers)
+  --margin <F>           ambiguity_margin override (with --identify-speakers)
+  --min-speech-ms <MS>   min_speech_ms override (with --identify-speakers)
   Speaker embeddings and voiceprints for a `ecapa_tdnn_speaker` directory use `embed-voice`,
   `identify-voice` or `serve <spk_dir>` (pure CPU, independent of ASR).
 "
@@ -467,6 +478,14 @@ OPTIONS:
   --min-speaker-s <S>             Drop speakers with less than S seconds of speech in total; a clip where
                                   nobody reaches S keeps its main speaker [default: 5]
   --probs-out <FILE>              Also write per-frame speaker probabilities as NPY (`<f4`, shape (n, 8))
+  --speaker-model <spk_dir>       Attach an `ecapa_tdnn_speaker` checkpoint for Voice ID (needs --format json)
+  --identify-speakers             Identify diarised speakers against --candidates (fails closed unless the
+                                  checkpoint has an operating_point or --accept-threshold and --margin are set)
+  --return-speaker-embeddings     Add per-speaker embeddings to the JSON output
+  --candidates <file.json>        Candidate profiles JSON array (with --identify-speakers)
+  --accept-threshold <F>          Voice ID accept_threshold override (--threshold stays the diariser's)
+  --margin <F>                    Voice ID ambiguity_margin override
+  --min-speech-ms <MS>            Voice ID min_speech_ms override
   --threshold and --min-speaker-s apply to `diarize` only; `transcribe` and `serve` use the defaults.
   Speaker embeddings and voiceprints (`ecapa_tdnn_speaker` directory) use `embed-voice` and
   `identify-voice` instead; `serve <spk_dir>` mounts the standalone Voice ID HTTP API.
@@ -715,7 +734,10 @@ mod tests {
         assert_eq!(detect_help_topic(&v(&["diarize", "--help"])), Some(HelpTopic::Diarize));
         assert_eq!(detect_help_topic(&v(&["help", "diarize"])), Some(HelpTopic::Diarize));
         let d = render_help(HelpTopic::Diarize);
-        for opt in ["--format <rttm|json>", "--threshold <F>", "--min-speaker-s <S>", "--probs-out <FILE>", "--device <N>"] {
+        for opt in [
+            "--format <rttm|json>", "--threshold <F>", "--min-speaker-s <S>", "--probs-out <FILE>",
+            "--device <N>", "--speaker-model <spk_dir>", "--accept-threshold <F>", "--identify-speakers",
+        ] {
             assert!(d.contains(opt), "diarize help lacks {opt}");
         }
         let overview = render_help(HelpTopic::Overview);
@@ -723,7 +745,11 @@ mod tests {
         assert!(overview.contains("--diarizer"), "overview lacks --diarizer");
         let t = render_help(HelpTopic::Transcribe);
         assert!(t.contains("--diarizer <dir>") && t.contains("--response-format"));
+        for opt in ["--speaker-model <dir>", "--identify-speakers", "--return-speaker-embeddings"] {
+            assert!(t.contains(opt), "transcribe help lacks {opt}");
+        }
         assert!(render_help(HelpTopic::Serve).contains("--diarizer <diar_dir>"));
+        assert!(render_help(HelpTopic::Serve).contains("--speaker-model <spk_dir>"));
     }
 
     #[test]

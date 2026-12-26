@@ -394,11 +394,11 @@ fn write_body_error(stream: &mut TcpStream, err: BodyReadError) -> Result<()> {
     }
 }
 
-fn write_voice_error(stream: &mut TcpStream, err: &VoiceIdError) -> Result<()> {
+pub(crate) fn write_voice_error(stream: &mut TcpStream, err: &VoiceIdError) -> Result<()> {
     write_structured_error(stream, err.code.http_status(), err.code.as_str(), &err.message)
 }
 
-fn write_structured_error(
+pub(crate) fn write_structured_error(
     stream: &mut TcpStream,
     status: u16,
     code: &str,

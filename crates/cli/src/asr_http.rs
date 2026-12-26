@@ -12,7 +12,14 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use crate::diar_format::{format_diarized_json, format_verbose_json_diarized, label_words, Labelled};
+use crate::diar_format::{
+    format_diarized_json_with_voice_id, format_verbose_json_diarized_with_voice_id, label_words, Labelled,
+};
+use crate::voice_http::{format_voice_id_capability, parse_match_overrides, write_voice_error};
+use lunatic_asr::voice_id::{
+    attribute_diarized_speakers, resolve_operating_point, validate_candidates_json, CandidateProfile,
+    OperatingPoint, SpeakerEmbeddingEngine, SpeakerModelInfo, VoiceIdError, VoiceIdErrorCode,
+};
 use lunatic_asr::{
     diarization_support, AsrEngine as Engine, DiarResult, ModelInfo, SileroVad, Task,
     TranscribeOptions, VadOptions, WhisperFilterOptions,
@@ -74,6 +81,116 @@ pub fn diar_refusal(req: DiarRequest, info: &ModelInfo, have_diarizer: bool) -> 
         return Some(why);
     }
     (!have_diarizer).then(|| NO_DIARIZER.to_string())
+}
+
+pub const NO_SPEAKER_MODEL: &str = "this server was started without --speaker-model";
+
+const OVERRIDES_NEED_IDENTIFY: &str =
+    "accept_threshold, ambiguity_margin and min_speech_ms require identify_speakers=true";
+
+const VOICE_ID_NEEDS_DIARISED_OUTPUT: &str =
+    "Voice ID needs a diarised response: response_format=diarized_json, or verbose_json with diarize=true";
+
+/// Voice ID fields of a transcription request, from the query string or multipart form.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VoiceIdRequest {
+    pub identify_speakers: bool,
+    pub return_speaker_embeddings: bool,
+    pub candidates: Option<String>,
+    pub accept_threshold: Option<String>,
+    pub ambiguity_margin: Option<String>,
+    pub min_speech_ms: Option<String>,
+}
+
+/// Voice ID settings that passed [`validate_transcription_voice_id`] for one request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidatedVoiceId {
+    pub candidates: Option<Vec<CandidateProfile>>,
+    pub operating_point: Option<OperatingPoint>,
+    pub return_speaker_embeddings: bool,
+}
+
+fn has_overrides(req: &VoiceIdRequest) -> bool {
+    req.accept_threshold.is_some() || req.ambiguity_margin.is_some() || req.min_speech_ms.is_some()
+}
+
+/// Reject unsupported Voice ID combinations before any ASR, diarisation or GPU work, and resolve
+/// the candidates and operating point. `Ok(None)` when the request asked for no Voice ID output,
+/// so opt-out requests pay zero Voice ID compute.
+pub(crate) fn validate_transcription_voice_id(
+    req: &VoiceIdRequest,
+    diar_req: DiarRequest,
+    asr_info: &ModelInfo,
+    have_diarizer: bool,
+    speaker_info: Option<&SpeakerModelInfo>,
+) -> std::result::Result<Option<ValidatedVoiceId>, VoiceIdError> {
+    let overrides = has_overrides(req);
+    if !req.identify_speakers && !req.return_speaker_embeddings && req.candidates.is_none() {
+        return if overrides {
+            Err(VoiceIdError::new(VoiceIdErrorCode::InvalidRequest, OVERRIDES_NEED_IDENTIFY))
+        } else {
+            Ok(None)
+        };
+    }
+    if req.candidates.is_some() && !req.identify_speakers {
+        return Err(VoiceIdError::new(
+            VoiceIdErrorCode::InvalidRequest,
+            "candidates requires identify_speakers=true",
+        ));
+    }
+    if overrides && !req.identify_speakers {
+        return Err(VoiceIdError::new(VoiceIdErrorCode::InvalidRequest, OVERRIDES_NEED_IDENTIFY));
+    }
+    let Some(speaker_info) = speaker_info else {
+        return Err(VoiceIdError::new(VoiceIdErrorCode::VoiceIdDisabled, NO_SPEAKER_MODEL));
+    };
+    if diar_req == DiarRequest::Off {
+        return Err(VoiceIdError::new(
+            VoiceIdErrorCode::UnsupportedOutputMode,
+            VOICE_ID_NEEDS_DIARISED_OUTPUT,
+        ));
+    }
+    if let Some(reason) = diar_refusal(diar_req, asr_info, have_diarizer) {
+        return Err(VoiceIdError::new(VoiceIdErrorCode::UnsupportedOutputMode, reason));
+    }
+    let overrides = parse_match_overrides(
+        req.accept_threshold.as_deref(),
+        req.ambiguity_margin.as_deref(),
+        req.min_speech_ms.as_deref(),
+    )?;
+    if !req.identify_speakers {
+        return Ok(Some(ValidatedVoiceId {
+            candidates: None,
+            operating_point: speaker_info.operating_point,
+            return_speaker_embeddings: req.return_speaker_embeddings,
+        }));
+    }
+    let Some(raw_candidates) = req.candidates.as_deref() else {
+        return Err(VoiceIdError::new(
+            VoiceIdErrorCode::InvalidCandidates,
+            "identify_speakers=true requires a 'candidates' JSON array",
+        ));
+    };
+    let operating_point = resolve_operating_point(speaker_info.operating_point.as_ref(), &overrides)?;
+    let candidates =
+        validate_candidates_json(raw_candidates, &speaker_info.model_key, speaker_info.dimension)?;
+    Ok(Some(ValidatedVoiceId {
+        candidates: Some(candidates),
+        operating_point: Some(operating_point),
+        return_speaker_embeddings: req.return_speaker_embeddings,
+    }))
+}
+
+/// A diarisation result with no speakers, for silent audio that never reached the diariser.
+fn empty_diar_result() -> DiarResult {
+    DiarResult {
+        frame_s: 0.01,
+        probs: Vec::new(),
+        slot_speaker: [None; 8],
+        segments: Vec::new(),
+        n_speakers: 0,
+        timing: Default::default(),
+    }
 }
 
 /// The loaded diariser, if any. Diarisation runs on Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA.
@@ -150,6 +267,12 @@ pub(crate) struct RequestFields {
     pub(crate) task: Option<String>,
     pub(crate) diarize: Option<String>,
     pub(crate) request_model: Option<String>,
+    identify_speakers: Option<String>,
+    return_speaker_embeddings: Option<String>,
+    candidates: Option<String>,
+    accept_threshold: Option<String>,
+    ambiguity_margin: Option<String>,
+    min_speech_ms: Option<String>,
 }
 
 fn is_yes(v: &str) -> bool {
@@ -206,6 +329,12 @@ impl RequestFields {
             compression_ratio_threshold: q.get("compression_ratio_threshold").cloned(),
             diarize: q.get("diarize").cloned(),
             request_model: q.get("model").cloned(),
+            identify_speakers: q.get("identify_speakers").cloned(),
+            return_speaker_embeddings: q.get("return_speaker_embeddings").cloned(),
+            candidates: q.get("candidates").cloned(),
+            accept_threshold: q.get("accept_threshold").cloned(),
+            ambiguity_margin: q.get("ambiguity_margin").cloned(),
+            min_speech_ms: q.get("min_speech_ms").cloned(),
         }
     }
 
@@ -264,6 +393,41 @@ impl RequestFields {
         if let Some(s) = nonempty("model") {
             self.request_model = Some(s);
         }
+        if let Some(s) = nonempty("identify_speakers") {
+            self.identify_speakers = Some(s);
+        }
+        if let Some(s) = nonempty("return_speaker_embeddings") {
+            self.return_speaker_embeddings = Some(s);
+        }
+        if let Some(s) = nonempty("candidates") {
+            self.candidates = Some(s);
+        }
+        if let Some(s) = nonempty("accept_threshold") {
+            self.accept_threshold = Some(s);
+        }
+        if let Some(s) = nonempty("ambiguity_margin") {
+            self.ambiguity_margin = Some(s);
+        }
+        if let Some(s) = nonempty("min_speech_ms") {
+            self.min_speech_ms = Some(s);
+        }
+    }
+
+    /// The Voice ID fields as a request; a malformed boolean is `invalid_request`, as for `vad_filter`.
+    pub(crate) fn voice_id_request(&self) -> std::result::Result<VoiceIdRequest, VoiceIdError> {
+        let flag = |name: &str, raw: &Option<String>| match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(false),
+            Some(s) => parse_bool_field(name, s)
+                .map_err(|e| VoiceIdError::new(VoiceIdErrorCode::InvalidRequest, e.to_string())),
+        };
+        Ok(VoiceIdRequest {
+            identify_speakers: flag("identify_speakers", &self.identify_speakers)?,
+            return_speaker_embeddings: flag("return_speaker_embeddings", &self.return_speaker_embeddings)?,
+            candidates: self.candidates.clone(),
+            accept_threshold: self.accept_threshold.clone(),
+            ambiguity_margin: self.ambiguity_margin.clone(),
+            min_speech_ms: self.min_speech_ms.clone(),
+        })
     }
 
     pub(crate) fn resolve_vad(&self, cfg: &VadConfig) -> Result<(bool, VadOptions)> {
@@ -588,11 +752,14 @@ fn handle_jsonl_line(
 
 /// Start a persistent HTTP/1.1 ASR server exposing `/v1/audio/transcriptions`, `/v1/models`, and `/health`.
 /// With a diariser in `diarizer`, `diarized_json` and `verbose_json` + `diarize=true` requests get speakers.
+/// With a speaker model in `speaker`, opted-in requests also get Voice ID attribution; ECAPA-TDNN runs
+/// on CPU after the GPU engine lock is released.
 pub fn serve_asr_http(
     bind_addr: SocketAddr,
     model_name: String,
     engine: Engine,
     diarizer: DiarSlot,
+    speaker: Option<Arc<SpeakerEmbeddingEngine>>,
     vad: VadConfig,
     default_mode: String,
     default_max_tokens: usize,
@@ -617,10 +784,11 @@ pub fn serve_asr_http(
         let eng = Arc::clone(&engines);
         let info = Arc::clone(&info);
         let vad = Arc::clone(&vad);
+        let speaker = speaker.clone();
         let mname = model_name.clone();
         let dmode = default_mode.clone();
         std::thread::spawn(move || {
-            let _ = handle_conn(stream, &mname, &info, &eng, &vad, have_diarizer, &dmode, default_max_tokens);
+            let _ = handle_conn(stream, &mname, &info, &eng, &speaker, &vad, have_diarizer, &dmode, default_max_tokens);
         });
     }
     Ok(())
@@ -631,12 +799,14 @@ fn handle_conn(
     model_name: &str,
     info: &ModelInfo,
     engines: &Arc<Mutex<Engines>>,
+    speaker: &Option<Arc<SpeakerEmbeddingEngine>>,
     vad: &VadConfig,
     have_diarizer: bool,
     default_mode: &str,
     default_max_tokens: usize,
 ) -> Result<()> {
     let supports_translate = info.supports_translate;
+    let speaker_info = speaker.as_ref().map(|s| s.info());
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
@@ -678,7 +848,12 @@ fn handle_conn(
             write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
         }
         ("GET", "/v1/models") | ("GET", "/models") => {
-            let entry = format_asr_model_entry(model_name, supports_translate);
+            let entry = format_asr_model_entry_with_caps(
+                model_name,
+                supports_translate,
+                None,
+                Some(format_voice_id_capability(speaker_info, None)),
+            );
             let body = json!({
                 "object": "list",
                 "data": [entry],
@@ -697,7 +872,13 @@ fn handle_conn(
                 .trim_end_matches('/');
             let decoded = url_decode(raw_id);
             if !decoded.is_empty() && (decoded == model_name || decoded == "default") {
-                let body = format_asr_model_entry(model_name, supports_translate).to_string();
+                let body = format_asr_model_entry_with_caps(
+                    model_name,
+                    supports_translate,
+                    None,
+                    Some(format_voice_id_capability(speaker_info, None)),
+                )
+                .to_string();
                 write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
             } else {
                 let err = json!({ "error": { "message": format!("model '{decoded}' not found (loaded model: '{model_name}')") } }).to_string();
@@ -728,6 +909,23 @@ fn handle_conn(
                 }
             };
             let diar = diar_request(&rf.response_format, rf.diarize.as_deref());
+            let voice_req = match rf.voice_id_request() {
+                Ok(v) => v,
+                Err(e) => return write_voice_error(&mut stream, &e),
+            };
+            let voice_id = match validate_transcription_voice_id(&voice_req, diar, info, have_diarizer, speaker_info) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "asr: refused Voice ID request: request_model={} model={} code={} reason={}",
+                        log_value(rf.request_model.as_deref()),
+                        model_name,
+                        e.code.as_str(),
+                        e.message
+                    );
+                    return write_voice_error(&mut stream, &e);
+                }
+            };
             if let Some(reason) = diar_refusal(diar, info, have_diarizer) {
                 eprintln!(
                     "asr: refused diarised request: request_model={} model={} family={} reason={}",
@@ -803,56 +1001,91 @@ fn handle_conn(
                 None
             };
 
-            let res: Result<(String, CohereTiming, Option<Labelled>)> = if let Some(ref f) = vad_filtered
-                && !f.speech_detected()
-            {
-                let labelled = match diar {
-                    DiarRequest::Off => None,
-                    _ => Some(Labelled {
-                        words: Vec::new(),
-                        speakers: Vec::new(),
-                        turns: Vec::new(),
-                        n_speakers: 0,
-                        diar_ms: 0.0,
-                    }),
+            let res: Result<(String, CohereTiming, Option<(Labelled, DiarResult)>)> =
+                if let Some(ref f) = vad_filtered
+                    && !f.speech_detected()
+                {
+                    let diarised = match diar {
+                        DiarRequest::Off => None,
+                        _ => Some((
+                            Labelled {
+                                words: Vec::new(),
+                                speakers: Vec::new(),
+                                turns: Vec::new(),
+                                n_speakers: 0,
+                                diar_ms: 0.0,
+                            },
+                            empty_diar_result(),
+                        )),
+                    };
+                    Ok((String::new(), f.silent_timing(), diarised))
+                } else {
+                    let asr_pcm: &[f32] = match &vad_filtered {
+                        Some(f) => &f.speech_pcm,
+                        None => &pcm,
+                    };
+                    let mut guard = engines
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("ASR engine lock poisoned"))?;
+                    let g = &mut *guard;
+                    g.asr
+                        .transcribe(asr_pcm, &TranscribeOptions {
+                            language: lang.clone(),
+                            mode,
+                            task,
+                            max_tokens,
+                            whisper_filter,
+                            ..Default::default()
+                        })
+                        .and_then(|(text, mut tm)| {
+                            if let Some(ref f) = vad_filtered {
+                                f.remap_timing(&text, &mut tm);
+                            }
+                            // Diarise the original PCM (word timestamps were already remapped back onto it).
+                            let diarised = match diar {
+                                DiarRequest::Off => None,
+                                _ => {
+                                    let r = run_diar(&mut g.diar, &pcm)?;
+                                    Some((label_words(&text, &tm, &r), r))
+                                }
+                            };
+                            Ok((text, tm, diarised))
+                        })
                 };
-                Ok((String::new(), f.silent_timing(), labelled))
-            } else {
-                let asr_pcm: &[f32] = match &vad_filtered {
-                    Some(f) => &f.speech_pcm,
-                    None => &pcm,
-                };
-                let mut guard = engines
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("ASR engine lock poisoned"))?;
-                let g = &mut *guard;
-                g.asr
-                    .transcribe(asr_pcm, &TranscribeOptions {
-                        language: lang.clone(),
-                        mode,
-                        task,
-                        max_tokens,
-                        whisper_filter,
-                        ..Default::default()
-                    })
-                    .and_then(|(text, mut tm)| {
-                        if let Some(ref f) = vad_filtered {
-                            f.remap_timing(&text, &mut tm);
-                        }
-                        // Diarise the original PCM (word timestamps were already remapped back onto it).
-                        let labelled = match diar {
-                            DiarRequest::Off => None,
-                            _ => Some(label_words(&text, &tm, &run_diar(&mut g.diar, &pcm)?)),
-                        };
-                        Ok((text, tm, labelled))
-                    })
-            };
             match res {
-                Ok((text, tm, labelled)) => {
-                    let (resp_body, resp_ct) = match (diar, &labelled) {
-                        (DiarRequest::DiarizedJson, Some(l)) => (format_diarized_json(&text, &tm, l), "application/json"),
-                        (DiarRequest::Verbose, Some(l)) => (
-                            format_verbose_json_diarized(&text, &tm, lang.as_deref(), task, leading_space_words, l),
+                Ok((text, tm, diarised)) => {
+                    // ECAPA-TDNN is CPU-only and runs after the GPU engine lock is released.
+                    let attribution = match (&voice_id, &diarised, speaker.as_deref()) {
+                        (Some(v), Some((_, r)), Some(speaker_engine)) => {
+                            match attribute_diarized_speakers(
+                                &pcm,
+                                r,
+                                speaker_engine,
+                                v.candidates.as_deref(),
+                                v.operating_point.as_ref(),
+                                v.return_speaker_embeddings,
+                            ) {
+                                Ok(a) => Some(a),
+                                Err(e) => return write_voice_error(&mut stream, &e),
+                            }
+                        }
+                        _ => None,
+                    };
+                    let (resp_body, resp_ct) = match (diar, &diarised) {
+                        (DiarRequest::DiarizedJson, Some((l, _))) => (
+                            format_diarized_json_with_voice_id(&text, &tm, l, attribution.as_ref()),
+                            "application/json",
+                        ),
+                        (DiarRequest::Verbose, Some((l, _))) => (
+                            format_verbose_json_diarized_with_voice_id(
+                                &text,
+                                &tm,
+                                lang.as_deref(),
+                                task,
+                                leading_space_words,
+                                l,
+                                attribution.as_ref(),
+                            ),
                             "application/json",
                         ),
                         _ => format_response(&text, &tm, lang.as_deref(), &response_format, leading_space_words, task),
@@ -967,7 +1200,14 @@ fn url_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn format_asr_model_entry(model_name: &str, supports_translate: bool) -> Value {
+/// `GET /v1/models` entry for an ASR server, plus optional `capabilities.audio_diarization`
+/// (`diar_cap`) and `capabilities.voice_id` (`voice_cap`) discovery entries.
+pub fn format_asr_model_entry_with_caps(
+    model_name: &str,
+    supports_translate: bool,
+    diar_cap: Option<Value>,
+    voice_cap: Option<Value>,
+) -> Value {
     let surfaces = if supports_translate {
         vec!["audio/transcriptions", "audio/translations"]
     } else {
@@ -978,6 +1218,20 @@ pub fn format_asr_model_entry(model_name: &str, supports_translate: bool) -> Val
     } else {
         vec!["/v1/audio/transcriptions"]
     };
+    let mut capabilities = json!({
+        "audio_transcription": { "supported": true },
+        "audio_translation": { "supported": supports_translate },
+        "chat": { "supported": false },
+        "decisions": { "supported": false }
+    });
+    if let Some(obj) = capabilities.as_object_mut() {
+        if let Some(diar) = diar_cap {
+            obj.insert("audio_diarization".to_string(), diar);
+        }
+        if let Some(voice) = voice_cap {
+            obj.insert("voice_id".to_string(), voice);
+        }
+    }
     json!({
         "id": model_name,
         "object": "model",
@@ -993,13 +1247,12 @@ pub fn format_asr_model_entry(model_name: &str, supports_translate: bool) -> Val
             "input_modalities": ["audio"],
             "output_modalities": ["text"]
         },
-        "capabilities": {
-            "audio_transcription": { "supported": true },
-            "audio_translation": { "supported": supports_translate },
-            "chat": { "supported": false },
-            "decisions": { "supported": false }
-        }
+        "capabilities": capabilities
     })
+}
+
+pub fn format_asr_model_entry(model_name: &str, supports_translate: bool) -> Value {
+    format_asr_model_entry_with_caps(model_name, supports_translate, None, None)
 }
 
 pub(crate) fn parse_query(q: &str) -> HashMap<String, String> {
@@ -1240,6 +1493,37 @@ mod tests {
     }
 
     #[test]
+    fn request_fields_parse_voice_id_query_and_multipart() {
+        let mut rf = RequestFields::from_query(
+            &parse_query("identify_speakers=true&candidates=[]&accept_threshold=0.5&min_speech_ms=900"),
+            "verbatim",
+            448,
+        );
+        let v = rf.voice_id_request().unwrap();
+        assert!(v.identify_speakers);
+        assert!(!v.return_speaker_embeddings);
+        assert_eq!(v.candidates.as_deref(), Some("[]"));
+        assert_eq!(
+            (v.accept_threshold.as_deref(), v.min_speech_ms.as_deref()),
+            (Some("0.5"), Some("900"))
+        );
+        assert_eq!(v.ambiguity_margin, None);
+
+        // Multipart overrides the query; an unset flag stays false.
+        let mut mp = HashMap::new();
+        mp.insert("return_speaker_embeddings".to_string(), &b"true"[..]);
+        mp.insert("ambiguity_margin".to_string(), &b"0.15"[..]);
+        rf.apply_multipart(&mp);
+        let v = rf.voice_id_request().unwrap();
+        assert!(v.identify_speakers && v.return_speaker_embeddings);
+        assert_eq!(v.ambiguity_margin.as_deref(), Some("0.15"));
+
+        assert_eq!(RequestFields::from_query(&parse_query(""), "verbatim", 448).voice_id_request().unwrap(), VoiceIdRequest::default());
+        let bad = RequestFields::from_query(&parse_query("identify_speakers=maybe"), "verbatim", 448);
+        assert_eq!(bad.voice_id_request().unwrap_err().code, lunatic_asr::voice_id::VoiceIdErrorCode::InvalidRequest);
+    }
+
+    #[test]
     fn diar_request_fields_and_ignored_openai_fields() {
         let ct = "multipart/form-data; boundary=XyZ";
         let part = |name: &str, val: &str| {
@@ -1266,6 +1550,173 @@ mod tests {
         let q = RequestFields::from_query(&parse_query("response_format=diarized_json"), "verbatim", 448);
         assert_eq!(q.request_model, None);
         assert_eq!(diar_request(&q.response_format, q.diarize.as_deref()), DiarRequest::DiarizedJson);
+    }
+
+    fn speaker_info(operating_point: Option<model::speaker_embedding::OperatingPoint>) -> SpeakerModelInfo {
+        let dir = tempfile::tempdir().unwrap();
+        model::speaker_embedding::write_tiny_ecapa_dir(dir.path(), operating_point).unwrap();
+        SpeakerEmbeddingEngine::load(dir.path()).unwrap().info().clone()
+    }
+
+    fn calibrated_operating_point() -> model::speaker_embedding::OperatingPoint {
+        model::speaker_embedding::OperatingPoint {
+            accept_threshold: 0.5,
+            ambiguity_margin: 0.1,
+            min_speech_ms: 500,
+            overlap_threshold: 0.3,
+        }
+    }
+
+    fn candidates_json(model_key: &str, dimension: usize) -> String {
+        let mut unit = vec![0.0f32; dimension];
+        unit[0] = 1.0;
+        json!([{ "id": "p1", "name": "Alex", "model_key": model_key, "embeddings": [unit] }])
+            .to_string()
+    }
+
+    fn voice_req(identify: bool, embeddings: bool, candidates: Option<&str>) -> VoiceIdRequest {
+        VoiceIdRequest {
+            identify_speakers: identify,
+            return_speaker_embeddings: embeddings,
+            candidates: candidates.map(str::to_string),
+            accept_threshold: None,
+            ambiguity_margin: None,
+            min_speech_ms: None,
+        }
+    }
+
+    #[test]
+    fn validate_transcription_voice_id_refuses_invalid_combinations() {
+        use lunatic_asr::voice_id::VoiceIdErrorCode;
+        let asr_info = info(lunatic_asr::ModelFamily::CohereTranscribe);
+        let speaker = speaker_info(Some(calibrated_operating_point()));
+        let uncalibrated = speaker_info(None);
+        let good = candidates_json(&speaker.model_key, speaker.dimension);
+        let good_uncalibrated = candidates_json(&uncalibrated.model_key, uncalibrated.dimension);
+        let wrong_key = candidates_json("ecapa_tdnn_speaker:v1:16:ffffffffffffffff", speaker.dimension);
+        let check = |r: &VoiceIdRequest, diar: DiarRequest, have_diarizer: bool, spk: Option<&SpeakerModelInfo>| {
+            validate_transcription_voice_id(r, diar, &asr_info, have_diarizer, spk)
+        };
+
+        // Nothing requested: Ok(None) so non-opted-in requests pay zero Voice ID work.
+        assert_eq!(check(&voice_req(false, false, None), DiarRequest::Off, false, None).unwrap(), None);
+        assert_eq!(
+            check(&voice_req(false, false, None), DiarRequest::DiarizedJson, true, Some(&speaker)).unwrap(),
+            None
+        );
+
+        // Both outputs need a diarised response format.
+        let err = check(&voice_req(true, false, Some(&good)), DiarRequest::Off, true, Some(&speaker)).unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::UnsupportedOutputMode, "{err}");
+        let err = check(&voice_req(false, true, None), DiarRequest::Off, true, Some(&speaker)).unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::UnsupportedOutputMode, "{err}");
+
+        // No speaker model loaded.
+        let err = check(&voice_req(false, true, None), DiarRequest::DiarizedJson, true, None).unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::VoiceIdDisabled, "{err}");
+        let err = check(&voice_req(true, false, Some(&good)), DiarRequest::DiarizedJson, true, None).unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::VoiceIdDisabled, "{err}");
+
+        // An ASR model without model-aligned word times cannot be diarised.
+        let whisper = info(lunatic_asr::ModelFamily::Whisper);
+        let err = validate_transcription_voice_id(
+            &voice_req(false, true, None),
+            DiarRequest::DiarizedJson,
+            &whisper,
+            false,
+            Some(&speaker),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::UnsupportedOutputMode, "{err}");
+
+        // identify_speakers needs candidates; candidates and overrides need identify_speakers.
+        let err = check(&voice_req(true, false, None), DiarRequest::DiarizedJson, true, Some(&speaker)).unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::InvalidCandidates, "{err}");
+        let err = check(&voice_req(false, false, Some(&good)), DiarRequest::DiarizedJson, true, Some(&speaker)).unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::InvalidRequest, "{err}");
+        let mut with_threshold = voice_req(false, true, None);
+        with_threshold.accept_threshold = Some("0.5".into());
+        let err = check(&with_threshold, DiarRequest::DiarizedJson, true, Some(&speaker)).unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::InvalidRequest, "{err}");
+        let mut bad_threshold = voice_req(true, false, Some(&good));
+        bad_threshold.accept_threshold = Some("abc".into());
+        let err = check(&bad_threshold, DiarRequest::DiarizedJson, true, Some(&speaker)).unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::InvalidRequest, "{err}");
+
+        // Uncalibrated speaker model with only accept_threshold fails closed.
+        let mut partial = voice_req(true, false, Some(&good_uncalibrated));
+        partial.accept_threshold = Some("0.5".into());
+        let err = check(&partial, DiarRequest::DiarizedJson, true, Some(&uncalibrated)).unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::ModelUncalibrated, "{err}");
+
+        // Candidate model_key must match the loaded speaker model.
+        let err = check(&voice_req(true, false, Some(&wrong_key)), DiarRequest::DiarizedJson, true, Some(&speaker)).unwrap_err();
+        assert_eq!(err.code, VoiceIdErrorCode::ModelIncompatible, "{err}");
+
+        // Accepted combinations resolve candidates and the operating point.
+        let ok = check(&voice_req(true, false, Some(&good)), DiarRequest::DiarizedJson, true, Some(&speaker))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.candidates.as_ref().map(Vec::len), Some(1));
+        assert_eq!(ok.operating_point, speaker.operating_point);
+        assert!(!ok.return_speaker_embeddings);
+
+        let ok = check(&voice_req(false, true, None), DiarRequest::DiarizedJson, true, Some(&speaker))
+            .unwrap()
+            .unwrap();
+        assert!(ok.candidates.is_none());
+        assert_eq!(ok.operating_point, speaker.operating_point);
+        assert!(ok.return_speaker_embeddings);
+
+        let mut overridden = voice_req(true, true, Some(&good));
+        overridden.accept_threshold = Some("0.9".into());
+        let ok = check(&overridden, DiarRequest::Verbose, true, Some(&speaker)).unwrap().unwrap();
+        let op = ok.operating_point.expect("calibrated operating point");
+        assert!((op.accept_threshold - 0.9).abs() < 1e-6);
+        assert!((op.ambiguity_margin - 0.1).abs() < 1e-6);
+        assert!(ok.return_speaker_embeddings);
+        assert!(ok.candidates.is_some());
+    }
+
+    #[test]
+    fn asr_model_entry_keeps_surfaces_and_endpoints_unchanged_with_voice_id() {
+        let speaker = speaker_info(Some(calibrated_operating_point()));
+        let entry = format_asr_model_entry_with_caps(
+            "cohere-transcribe-2.0-nano",
+            false,
+            None,
+            Some(crate::voice_http::format_voice_id_capability(Some(&speaker), None)),
+        );
+        assert_eq!(entry["surfaces"], json!(["audio/transcriptions"]));
+        assert_eq!(entry["endpoints"], json!(["/v1/audio/transcriptions"]));
+        assert_eq!(entry["capabilities"]["audio_transcription"]["supported"], true);
+        assert_eq!(entry["capabilities"]["audio_translation"]["supported"], false);
+        let voice = &entry["capabilities"]["voice_id"];
+        assert_eq!(voice["supported"], true);
+        assert_eq!(voice["model_key"], speaker.model_key);
+        assert_eq!(voice["dimension"], speaker.dimension);
+        assert_eq!(voice["calibrated"], true);
+
+        // Without optional capabilities the entry stays byte-identical to today's.
+        assert_eq!(
+            format_asr_model_entry_with_caps("whisper-large-v3", true, None, None).to_string(),
+            format_asr_model_entry("whisper-large-v3", true).to_string()
+        );
+
+        // An unconfigured speaker model reports an unsupported capability, not an error.
+        let unconfigured = format_asr_model_entry_with_caps(
+            "m",
+            false,
+            None,
+            Some(crate::voice_http::format_voice_id_capability(None, None)),
+        );
+        assert_eq!(
+            unconfigured["capabilities"]["voice_id"],
+            json!({ "supported": false, "reason": "not_configured" })
+        );
+        // A diarisation capability lands under capabilities.audio_diarization.
+        let diar = format_asr_model_entry_with_caps("m", false, Some(json!({ "supported": true })), None);
+        assert_eq!(diar["capabilities"]["audio_diarization"], json!({ "supported": true }));
     }
 
     #[test]
@@ -1523,7 +1974,8 @@ mod tests {
             let info_c = Arc::clone(&info);
             let t = std::thread::spawn(move || {
                 let (s, _) = listener.accept().unwrap();
-                handle_conn(s, "whisper", &info_c, &engines_c, &vad_cfg, false, "verbatim", 16).unwrap();
+                let no_speaker: Option<Arc<SpeakerEmbeddingEngine>> = None;
+                handle_conn(s, "whisper", &info_c, &engines_c, &no_speaker, &vad_cfg, false, "verbatim", 16).unwrap();
             });
             let mut client = TcpStream::connect(addr).unwrap();
             let body = vec![0u8; 16_000 * 2]; // 1 s s16le silence
