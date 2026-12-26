@@ -333,6 +333,13 @@ pub struct GlimmerGpu {
     host_emb: Vec<f32>,
     host_pf_emb: Vec<f32>,
     host_logits: Vec<f32>,
+
+    /// Tokens whose KV entries are live in `[0..pos)` (prefix-cache history).
+    hist: Vec<u32>,
+    /// Length of the DFlash-2 draft state; a prefix is only reusable with the drafter
+    /// when it ends exactly here.
+    df_prefix_len: usize,
+    last_report: prefix_cache::PrefixReport,
 }
 
 impl GlimmerGpu {
@@ -919,15 +926,40 @@ impl GlimmerGpu {
             host_emb: vec![0.0f32; h],
             host_pf_emb: vec![0.0f32; PF_CHUNK * h],
             host_logits: vec![0.0f32; vocab],
+            hist: Vec::new(),
+            df_prefix_len: 0,
+            last_report: prefix_cache::PrefixReport::default(),
         })
     }
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.hist.clear();
     }
 
     pub fn set_pos(&mut self, pos: u32) {
         self.pos = pos;
+        let p = (pos as usize).min(self.hist.len());
+        self.hist.truncate(p);
+    }
+
+    pub fn last_prefix_report(&self) -> prefix_cache::PrefixReport {
+        self.last_report.clone()
+    }
+
+    /// Longest prefix of `ids` whose KV entries are still valid in the global cache and
+    /// the SWA ring, leaving at least one token to prefill for logits. The SWA ring only
+    /// keeps `PF_CHUNK` slots beyond the 2,048-token window, so a reused prefix is only
+    /// trustworthy while the previous history end is at most `PF_CHUNK` tokens ahead.
+    pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
+        reusable_len(&self.hist, ids, PF_CHUNK as usize)
+    }
+
+    /// Same, but with a DFlash-2 drafter attached: the draft state can only continue from
+    /// the exact position where its taps/KV were committed.
+    pub fn reusable_prefix_len_with_draft(&self, ids: &[u32], draft_active: bool) -> usize {
+        let p = self.reusable_prefix_len(ids);
+        if draft_active && p != self.df_prefix_len { 0 } else { p }
     }
 
     pub fn lm_head_bufs(&self) -> (&Buf, &Buf, Canonical) {
@@ -968,6 +1000,8 @@ impl GlimmerGpu {
         gpu.write_buf(&self.keep[self.i_raw_emb], bytemuck::cast_slice(&self.host_emb))?;
         self.write_dec_frame(gpu, self.pos)?;
         gpu.submit_recorded(&self.dec_cmd)?;
+        self.hist.truncate(self.pos as usize);
+        self.hist.push(tok);
         self.pos += 1;
         gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut self.host_logits))?;
         Ok(&self.host_logits)
@@ -981,6 +1015,8 @@ impl GlimmerGpu {
         gpu.write_buf(&self.keep[self.i_raw_emb], bytemuck::cast_slice(&self.host_emb))?;
         self.write_dec_frame(gpu, self.pos)?;
         gpu.submit_recorded(&self.dec_greedy_cmd)?;
+        self.hist.truncate(self.pos as usize);
+        self.hist.push(tok);
         self.pos += 1;
         let mut out = [0u32; 1];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut out))?;
@@ -998,6 +1034,8 @@ impl GlimmerGpu {
         gpu.write_buf(&self.keep[self.i_pf_raw_emb], bytemuck::cast_slice(&self.host_pf_emb[..8 * h]))?;
         self.write_pf_frame(gpu, self.pos, 8)?;
         gpu.submit_recorded(&self.verify8_cmd)?;
+        self.hist.truncate(self.pos as usize);
+        self.hist.extend_from_slice(tokens);
         self.pos += 8;
         let mut out = [0u32; 8];
         gpu.read_buf(&self.keep[self.i_pf_argmax], bytemuck::cast_slice_mut(&mut out))?;
@@ -1015,6 +1053,8 @@ impl GlimmerGpu {
         gpu.write_buf(&self.keep[self.i_pf_raw_emb], bytemuck::cast_slice(&self.host_pf_emb[..VERIFY_B * h]))?;
         self.write_pf_frame(gpu, self.pos, VERIFY_B as u32)?;
         gpu.submit_recorded(&self.verify16_cmd)?;
+        self.hist.truncate(self.pos as usize);
+        self.hist.extend_from_slice(tokens);
         self.pos += VERIFY_B as u32;
         let mut out = [0u32; VERIFY_B];
         gpu.read_buf(&self.keep[self.i_pf_argmax], bytemuck::cast_slice_mut(&mut out))?;
@@ -1032,6 +1072,8 @@ impl GlimmerGpu {
         if tokens.is_empty() {
             bail!("GlimmerGpu::prefill: empty tokens");
         }
+        let base_pos = self.pos;
+        self.hist.truncate(base_pos as usize);
         if tokens.len() == 1 {
             let start_pos = self.pos;
             let _ = self.step(g, gpu, tokens[0])?;
@@ -1136,6 +1178,7 @@ impl GlimmerGpu {
             on_chunk(&self.keep[self.i_tap_f16], chunk, start_pos)?;
             self.pos += m;
             off += chunk;
+            self.hist.extend_from_slice(&tokens[off - chunk..off]);
         }
 
         gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut self.host_logits))?;
@@ -1170,20 +1213,31 @@ impl GlimmerGpu {
     {
         let mut rng_state = sample.map(|(s, seed)| (s, Rng::new(seed)));
         let greedy = rng_state.as_ref().map(|(s, _)| s.temp <= 0.0).unwrap_or(true);
-        self.reset();
         let mut out = Vec::new();
         if max_new == 0 || prompt.is_empty() {
+            self.reset();
+            self.df_prefix_len = 0;
             return Ok(out);
         }
+        let reuse = self.reusable_prefix_len(prompt);
 
         if let (true, Some(df)) = (greedy, df2.as_deref_mut()) {
-            df.reset_state(gpu)?;
-            df.observe_tokens(gpu, sc, prompt)?;
+            let df_reuse = if reuse > 0 && reuse == self.df_prefix_len { reuse } else { 0 };
+            self.last_report = prefix_cache::build_simple_report(
+                prompt, df_reuse, std::iter::once(self.hist.as_slice()), false, false, false,
+            );
+            if df_reuse == 0 {
+                self.reset();
+                df.reset_state(gpu)?;
+            } else {
+                self.set_pos(df_reuse as u32);
+            }
+            df.observe_tokens(gpu, sc, &prompt[df_reuse..])?;
             let n_taps = df.cfg.target_layers.len();
             let h = self.cfg.n_embd as usize;
             let tap_row_bytes = (n_taps * h * 2) as u64;
 
-            let logits = self.prefill_with_hook(g, gpu, prompt, |tap_buf, chunk, start_pos| {
+            let logits = self.prefill_with_hook(g, gpu, &prompt[df_reuse..], |tap_buf, chunk, start_pos| {
                 let bytes = chunk as u64 * tap_row_bytes;
                 gpu.run_items(&[Item::Copy(tap_buf, 0, df.taps_buf(), 0, bytes)], 1)?;
                 df.commit_staged_taps(gpu, chunk, start_pos)?;
@@ -1192,6 +1246,7 @@ impl GlimmerGpu {
             let first = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
             out.push(first);
             if !on_tok(first) || out.len() >= max_new {
+                self.df_prefix_len = self.pos as usize;
                 return Ok(out);
             }
             df.observe_tokens(gpu, sc, &[first])?;
@@ -1259,11 +1314,21 @@ impl GlimmerGpu {
                 df.observe_tokens(gpu, sc, &emitted)?;
                 anchor = bonus;
             }
+            self.df_prefix_len = self.pos as usize;
             return Ok(out);
         }
 
         // Standard (sampled or non-draft) decode
-        let logits = self.prefill(g, gpu, prompt)?;
+        self.last_report = prefix_cache::build_simple_report(
+            prompt, reuse, std::iter::once(self.hist.as_slice()), false, false, false,
+        );
+        self.df_prefix_len = 0;
+        if reuse == 0 {
+            self.reset();
+        } else {
+            self.set_pos(reuse as u32);
+        }
+        let logits = self.prefill(g, gpu, &prompt[reuse..])?;
         let mut next = match rng_state.as_mut() {
             Some((sc_cfg, rng)) if sc_cfg.temp > 0.0 => sample_logits(logits, sc_cfg, rng),
             _ => logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32,
@@ -1286,5 +1351,62 @@ impl GlimmerGpu {
             }
         }
         Ok(out)
+    }
+}
+
+/// Longest prefix of `ids` whose KV entries are live in `hist` (positions `[0..hist.len())`).
+/// Leaves at least one token to prefill for logits, and requires the previous history end to be
+/// at most `ring_slack` tokens ahead so the SWA ring has not wrapped over the reused window.
+fn reusable_len(hist: &[u32], ids: &[u32], ring_slack: usize) -> usize {
+    let max_len = ids.len().saturating_sub(1);
+    if max_len == 0 || hist.is_empty() {
+        return 0;
+    }
+    let n = max_len.min(hist.len());
+    let mut p = 0;
+    while p < n && ids[p] == hist[p] {
+        p += 1;
+    }
+    if p == 0 || hist.len() - p > ring_slack {
+        0
+    } else {
+        p
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::reusable_len;
+
+    #[test]
+    fn reuses_extended_conversation_prefix() {
+        let hist = [1u32, 2, 3, 4];
+        let ids = [1u32, 2, 3, 4, 5, 6];
+        assert_eq!(reusable_len(&hist, &ids, 256), 4);
+    }
+
+    #[test]
+    fn caps_at_last_prompt_token() {
+        let hist = [1u32, 2, 3];
+        assert_eq!(reusable_len(&hist, &hist, 256), 2);
+        assert_eq!(reusable_len(&hist, &[1, 2, 3, 9], 256), 3);
+    }
+
+    #[test]
+    fn misses_on_divergence_or_empty() {
+        assert_eq!(reusable_len(&[1, 2, 3], &[1, 9, 3, 4], 256), 1);
+        assert_eq!(reusable_len(&[1, 2, 3], &[9, 2, 3, 4], 256), 0);
+        assert_eq!(reusable_len(&[], &[1, 2], 256), 0);
+        assert_eq!(reusable_len(&[1, 2], &[1], 256), 0);
+    }
+
+    #[test]
+    fn rejects_prefix_whose_swa_ring_wrapped() {
+        let hist: Vec<u32> = (0..600).collect();
+        assert_eq!(reusable_len(&hist, &hist, 256), 599);
+        assert_eq!(reusable_len(&hist[..400], &hist, 256), 400);
+        let mut ids: Vec<u32> = (0..300).collect();
+        ids.extend([99, 98]);
+        assert_eq!(reusable_len(&hist, &ids, 256), 0);
     }
 }
