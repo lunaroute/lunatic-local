@@ -405,3 +405,19 @@ fn linear_bench() -> Result<()> {
     Ok(())
 }
 
+
+#[test]
+fn nax_linear_compiles_with_forced_apple10_defines() -> Result<()> {
+    let Some(gpu) = gpu_or_skip() else { return Ok(()) };
+    let ar = Arena::new(&gpu)?;
+    let w = vec![0u8; 4096 * 1024 * 2];
+    let wb = upload_bytes(&gpu, &w)?;
+    // Compile-only: M4 cannot execute NAX; the forced defines exercise the MPP macro path.
+    let src = format!(
+        "#undef LUNATIC_APPLE_FAMILY\n#define LUNATIC_APPLE_FAMILY 10\n#undef LUNATIC_HAS_NAX\n#define LUNATIC_HAS_NAX 1\n{}",
+        COps::Linear.source("")
+    );
+    let pipe = gpu.native_pipe(&src, &[&ar.a, &wb, &ar.a], std::mem::size_of::<CaramelParams>() as u32, 256)?;
+    eprintln!("nax linear pipeline compiled (local size {})", pipe.local_size);
+    Ok(())
+}
