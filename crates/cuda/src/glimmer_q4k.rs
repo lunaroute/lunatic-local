@@ -1016,6 +1016,16 @@ impl GlimmerRank {
     ) -> Result<Self> {
         let ctx = Context::primary(&dev)?;
         ctx.bind()?;
+        // NVFP4 / MXFP4 GGUFs carry a per-tensor global scale in sibling F32 tensors (`<stem>.scale`).
+        // This engine builds every projection as a canonical `QscLinear` without one, and its tiled
+        // kernels are Q4_K-only, so such a target would load ~1e4 too large and decode garbage.
+        // `prefer_q4k` already routes NVFP4 to the general `GlimmerCuda` engine at every TP size;
+        // refuse here so a direct `GlimmerQ4kCuda`/`TpNGlimmer` open fails loudly instead.
+        ensure!(
+            !g.tensors.iter().any(|t| t.name.ends_with(".scale")),
+            "{}: NVFP4/MXFP4 targets (per-tensor `.scale` tensors) run on the general Glimmer CUDA engine, not the tiled Q4_K engine",
+            g.path.display()
+        );
         let sm = dev.sm()?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
         let stream = Stream::new(&ctx, 0)?;

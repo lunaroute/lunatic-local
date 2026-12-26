@@ -486,10 +486,23 @@ fn upload_f32(ctx: &Context, data: &[f32]) -> Result<DeviceBuffer> {
     Ok(buf)
 }
 
+/// Per-tensor global scale (`weight_scale_2`) of an NVFP4 GGUF weight. The quantized tensors carry
+/// it as a sibling F32 tensor named after the *stem*: `blk.0.attn_q.weight` -> `blk.0.attn_q.scale`
+/// and `fc.weight` -> `fc.scale` (the convention `glimmer_dflash2::read_opt_scale` reads). Looking
+/// up `{name}.scale` literally never matched, so every NVFP4 drafter weight loaded through this
+/// engine was unscaled (~1e4 too large, overflowing to NaN proposals on the RTX 3090).
 fn read_scalar_scale(g: &Gguf, name: &str) -> Option<f32> {
-    let sn = format!("{name}.scale");
-    let b = g.tensor_bytes(&sn).ok()?;
-    (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    let stem = name.strip_suffix(".weight").unwrap_or(name);
+    for sn in [format!("{stem}.scale"), format!("{name}.scale")] {
+        if !g.tensors.iter().any(|t| t.name == sn) {
+            continue;
+        }
+        let b = g.tensor_bytes(&sn).ok()?;
+        if b.len() >= 4 {
+            return Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        }
+    }
+    None
 }
 
 /// Upload the standard row-major matrix and, when requested and memory allows, a tiled Q4_K copy
@@ -2027,5 +2040,66 @@ impl DFlashCuda {
             count * row_bytes,
             stream,
         )
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::read_scalar_scale;
+    use gguf::Gguf;
+    use anyhow::Result;
+    use std::path::Path;
+
+    fn put_u32(v: &mut Vec<u8>, x: u32) { v.extend_from_slice(&x.to_le_bytes()); }
+    fn put_u64(v: &mut Vec<u8>, x: u64) { v.extend_from_slice(&x.to_le_bytes()); }
+    fn put_str(v: &mut Vec<u8>, s: &str) { put_u64(v, s.len() as u64); v.extend_from_slice(s.as_bytes()); }
+
+    /// Minimal GGUF v3 (no KV) holding the named F32 `[1]` tensors.
+    fn write_f32_gguf(path: &Path, names: &[&str], value: f32) -> Result<()> {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        put_u32(&mut hdr, 3);
+        put_u64(&mut hdr, names.len() as u64);
+        put_u64(&mut hdr, 0);
+        // GGUF aligns every tensor's data offset to 32 bytes.
+        let mut data = Vec::new();
+        for n in names {
+            put_str(&mut hdr, n);
+            put_u32(&mut hdr, 1);
+            put_u64(&mut hdr, 1);
+            put_u32(&mut hdr, 0); // F32
+            put_u64(&mut hdr, data.len() as u64);
+            data.extend_from_slice(&value.to_le_bytes());
+            data.resize(data.len().next_multiple_of(32), 0);
+        }
+        hdr.resize(hdr.len().next_multiple_of(32), 0); // the data section starts 32-byte aligned
+        let mut all = hdr;
+        all.extend_from_slice(&data);
+        std::fs::write(path, all)?;
+        Ok(())
+    }
+
+    #[test]
+    fn nvfp4_tensor_scale_is_read_from_the_stem_named_sibling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // The NVFP4 GGUF convention (`unsloth` / `meta-models` DFlash-2 exports): `blk.0.attn_q.weight`
+        // and `fc.weight` carry `blk.0.attn_q.scale` and `fc.scale`.
+        let stem = dir.path().join("stem.gguf");
+        write_f32_gguf(&stem, &["blk.0.attn_q.weight", "blk.0.attn_q.scale", "fc.weight", "fc.scale", "output.weight"], 2.3106e-4)?;
+        let g = Gguf::open(&stem)?;
+        assert_eq!(read_scalar_scale(&g, "blk.0.attn_q.weight"), Some(2.3106e-4));
+        assert_eq!(read_scalar_scale(&g, "fc.weight"), Some(2.3106e-4));
+        assert_eq!(read_scalar_scale(&g, "output.weight"), None, "a weight without a sibling scale has none");
+        // A `{name}.scale` tensor (the name this function used to build) is still honoured when present.
+        let legacy = dir.path().join("legacy.gguf");
+        write_f32_gguf(&legacy, &["blk.0.attn_q.weight", "blk.0.attn_q.weight.scale"], 7.5e-5)?;
+        let g = Gguf::open(&legacy)?;
+        assert_eq!(read_scalar_scale(&g, "blk.0.attn_q.weight"), Some(7.5e-5));
+        // Neither sibling: no scale (weights load unscaled, as K-quants expect).
+        let bare = dir.path().join("bare.gguf");
+        write_f32_gguf(&bare, &["blk.0.attn_k.weight"], 1.0)?;
+        let g = Gguf::open(&bare)?;
+        assert_eq!(read_scalar_scale(&g, "blk.0.attn_k.weight"), None);
+        Ok(())
     }
 }
