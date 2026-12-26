@@ -189,6 +189,7 @@ pub struct CudaOpts {
     pub kv_fp8: bool,
     pub fp8_prefill_attn_auto: bool,
     pub adaptive_spec: bool,
+    pub host_kv_mode: crate::runtime::HostKvMode,
 }
 
 impl CudaOpts {
@@ -208,6 +209,7 @@ impl CudaOpts {
             kv_fp8: !kv_bf16,
             fp8_prefill_attn_auto: !bf16 && !kv_bf16,
             adaptive_spec: !bf16 && !env_flag("INK_NO_ADAPTIVE_SPEC") && adaptive_env,
+            host_kv_mode: crate::runtime::HostKvMode::from_env(),
         }
     }
 
@@ -222,6 +224,7 @@ impl CudaOpts {
             kv_fp8: false,
             fp8_prefill_attn_auto: false,
             adaptive_spec: false,
+            host_kv_mode: crate::runtime::HostKvMode::from_env(),
         }
     }
 
@@ -1266,6 +1269,7 @@ impl InklingCuda {
                 kv_fp8,
                 fp8_prefill_attn_auto: false,
                 adaptive_spec: false,
+                host_kv_mode: crate::runtime::HostKvMode::from_env(),
             },
         )
     }

@@ -117,7 +117,7 @@ Expected: compile error (`HostKvMode` and `compute_host_kv_budget_from_envelope`
 - In `crates/cuda/src/runtime.rs`:
   - Define `HostKvMode` (`Default` = `Auto`), `parse(&str) -> Option<Self>`, `from_env() -> Self` reading `LUNATIC_HOST_KV`.
   - Define `compute_host_kv_budget_from_envelope(envelope, explicit_mb, world_size, already_pinned_bytes)`:
-    - If `explicit_mb` is `Some(mb)`, return `(mb << 20) / world_size.max(1)` (matching `compute_host_prefix_cache_budget_from_envelope`: explicit MiB override sizes the pool directly).
+    - If `explicit_mb` is `Some(mb)`, return `(mb << 20).saturating_sub(already_pinned_bytes) / world_size.max(1)`.
     - Otherwise, when `envelope` is `Some(e)` with `e > 0`, compute `reserve = (e / 4).max(4usize << 30)`, `proc_budget = e.saturating_sub(reserve).min(e / 2)`, return `proc_budget.saturating_sub(already_pinned_bytes) / world_size.max(1)`; if `envelope` is `None` or `0`, return `0`.
   - Define `host_kv_budget_bytes_net(world_size, already_pinned_bytes)` reading `LUNATIC_HOST_KV_MB` and the min positive envelope of `MemTotal`, `MemAvailable`, and cgroup headroom.
   - Define `KvBuf` wrapping `DeviceBuffer` or `HostMappedBuffer::alloc_zeroed` (NOT write-combined), implementing `alloc`, `ptr`, `len`, `is_host`, and `zero` (using `d.zero()` for `Device`, `h.host_slice_mut().fill(0)` for `Host`).
