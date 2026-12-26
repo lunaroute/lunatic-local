@@ -363,7 +363,7 @@ enum BackendEngine {
     Nemotron(model::nemotron_asr_gpu::NemotronAsrGpu, vk::Gpu),
     #[cfg(feature = "gpu")]
     Whisper(model::whisper_gpu::WhisperGpu, vk::Gpu),
-    #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+    #[cfg(feature = "gpu")]
     NemotronTranscribe30BGpu(model::nemotron_transcribe_gpu::NemotronTranscribeGpu, vk::Gpu),
 }
 
@@ -495,17 +495,9 @@ fn load_vulkan_engine(info: &ModelInfo, dir: &Path, quant_s: &str) -> Result<Bac
             BackendEngine::Nemotron(model::nemotron_asr_gpu::NemotronAsrGpu::load(&gpu, dir, q)?, gpu)
         }
         ModelFamily::NemotronTranscribe30B => {
-            #[cfg(not(target_os = "macos"))]
-            {
-                let q = WeightFmt::from_str(quant_s)?;
-                let eng = model::nemotron_transcribe_gpu::NemotronTranscribeGpu::load(&gpu, dir, q)?;
-                BackendEngine::NemotronTranscribe30BGpu(eng, gpu)
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = (&gpu, quant_s);
-                bail!("Nemotron 3.5 Transcribe 30B-A4B requires Linux Vulkan (AMD RDNA) or an NVIDIA CUDA GPU (--features cuda)")
-            }
+            let q = WeightFmt::from_str(quant_s)?;
+            let eng = model::nemotron_transcribe_gpu::NemotronTranscribeGpu::load(&gpu, dir, q)?;
+            BackendEngine::NemotronTranscribe30BGpu(eng, gpu)
         }
         ModelFamily::Whisper => {
             let q = CohereQuant::from_str(quant_s)?;
@@ -696,7 +688,7 @@ impl AsrEngine {
             BackendEngine::Whisper(e, gpu) => {
                 e.transcribe_with_filter(gpu, pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens, &opts.whisper_filter)
             }
-            #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+            #[cfg(feature = "gpu")]
             BackendEngine::NemotronTranscribe30BGpu(e, gpu) => {
                 e.transcribe(gpu, pcm_16k_mono, lang, opts.task.as_str(), None, opts.max_tokens)
             }

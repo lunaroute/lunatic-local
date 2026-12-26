@@ -1,8 +1,8 @@
 //! Benchmark & transcription runner for **NVIDIA Nemotron 3.5 Transcribe 30B-A4B**
 //! (`nemotron_h_moe` + Parallel Expert Encoder `pee`) on zero-`cuBLAS` CUDA (`sm_86` RTX 3090 +
-//! `sm_120a`) and Linux Vulkan AMD RDNA 3/3.5 Wave32 WMMA.
+//! `sm_120a`), Apple Silicon Metal, and Linux Vulkan AMD RDNA 3/3.5 Wave32 WMMA.
 
-#[cfg(all(not(feature = "cuda"), feature = "vulkan", not(target_os = "macos")))]
+#[cfg(all(not(feature = "cuda"), feature = "vulkan"))]
 fn main() -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use model::cohere_asr::WeightFmt;
@@ -19,7 +19,10 @@ fn main() -> anyhow::Result<()> {
         println!(
             "Usage: perf_nemotron_transcribe --model <DIR_OR_GGUF> (--wav <FILE> | --wav-list <TSV>) [--lang en|de|fr|...] [--task transcribe|translate] [--prompt <TEXT>] [--quant f16] [--runs N] [--warmup N] [--max-tokens N] [--device N]"
         );
-        println!("Linux Vulkan (AMD RDNA 3/3.5 Wave32 WMMA) backend; --dflash/--parity are CUDA-only.");
+        println!(
+            "{} backend; --dflash/--parity are CUDA-only.",
+            if cfg!(target_os = "macos") { "Apple Silicon Metal" } else { "Linux Vulkan (AMD RDNA 3/3.5 Wave32 WMMA)" }
+        );
         return Ok(());
     }
     if has("--dflash") || has("--parity") {
@@ -42,7 +45,10 @@ fn main() -> anyhow::Result<()> {
     let device_ord = flag_s("--device").and_then(|s| s.parse::<usize>().ok());
     if let Some(d) = device_ord {
         if d != 0 {
-            bail!("device {d} not found: Vulkan backend supports device 0");
+            bail!(
+                "device {d} not found: {} backend supports device 0",
+                if cfg!(target_os = "macos") { "Metal" } else { "Vulkan" }
+            );
         }
     }
 
@@ -100,9 +106,9 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(feature = "cuda", all(feature = "vulkan", not(target_os = "macos")))))]
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 fn main() {
-    eprintln!("perf_nemotron_transcribe requires --features cuda (NVIDIA GPU), or --features vulkan on Linux (AMD RDNA)");
+    eprintln!("perf_nemotron_transcribe requires --features cuda (NVIDIA GPU), --features metal (Apple Silicon), or --features vulkan (Linux AMD RDNA)");
     std::process::exit(1);
 }
 

@@ -1,4 +1,5 @@
-//! Linux Vulkan (AMD RDNA 3/3.5 Wave32 WMMA) engine for **`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`**:
+//! Apple Silicon Metal and Linux Vulkan (AMD RDNA 3/3.5 Wave32 WMMA) engine for
+//! **`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`**:
 //! - **Parallel Expert Encoder (`pee`):** 32L RoPE+QK-Norm ASR Transformer (`d=1280, H=10, Dh=128`)
 //!   + 31L RoPE Diarizer Transformer (`d=512, H=8, Dh=64`) + sub-pixel upsample speaker head
 //!   + thresholded speaker-ASR fusion + modality projector (`1280 -> 2688`), all F16 GPU weights.
@@ -22,12 +23,12 @@ use anyhow::{bail, ensure, Context as _, Result};
 use gguf::{Gguf, GgufType};
 use half::f16;
 use kernels::nemotron3_diar::{
-    diar_push, pipe_diar_attn, pipe_diar_op, DiarMmL, DIAR_OP_BIAS_ACT_F16, DIAR_OP_BIAS_GELU_ERF_F16,
-    DIAR_OP_QKV_ROPE_SPLIT, DIAR_WG_ELEMENTWISE, DIAR_WG_QKV_ROPE_SPLIT,
+    diar_attn_rows, diar_push, pipe_diar_attn, pipe_diar_op, DIAR_OP_BIAS_ACT_F16,
+    DIAR_OP_BIAS_GELU_ERF_F16, DIAR_OP_QKV_ROPE_SPLIT, DIAR_WG_ELEMENTWISE, DIAR_WG_QKV_ROPE_SPLIT,
 };
 use kernels::nemotron_pee::{
-    pee_push, pipe_pee_attn, pipe_pee_mm, pipe_pee_op, PEE_ATTN_ROWS, PEE_OP_F16_BIAS_TO_F32,
-    PEE_OP_FUSE_INPLACE_F16, PEE_OP_QKV_NORM_ROPE,
+    pee_mm_grid, pee_mm_layout, pee_push, pipe_pee_attn, pipe_pee_mm, pipe_pee_op, PEE_ATTN_ROWS,
+    PEE_OP_F16_BIAS_TO_F32, PEE_OP_FUSE_INPLACE_F16, PEE_OP_QKV_NORM_ROPE,
 };
 use kernels::qwen4::PcQ4Mm;
 use kernels::whisper::{
@@ -45,8 +46,6 @@ const PEE_IM2COL_WG: u32 = 256;
 const PEE_LN_EPS: f32 = 1e-5;
 const DEFAULT_MAX_CTX: usize = 16_384;
 const MAX_CACHED_CMDS: usize = 8;
-/// F16 GEMM layout for the PEE encoder (RDNA Wave32 WMMA, 64x128 tiles, N tiles dispatched fastest).
-const PEE_MM: DiarMmL = DiarMmL { bm: 64, bn: 128, wg: 256, sg_m: 4, swap: true };
 
 struct W16 {
     buf: usize,
@@ -225,23 +224,19 @@ pub fn reorder_conv1d_k3_f16(raw: &[u8], c_out: usize, c_in: usize) -> Result<Ve
     Ok(bytemuck::cast_slice(&dst).to_vec())
 }
 
-fn mm_grid(l: DiarMmL, m: u32, n: u32) -> (u32, u32, u32) {
-    let (mx, ny) = (m.div_ceil(l.bm), n.div_ceil(l.bn));
-    if l.swap { (ny, mx, 1) } else { (mx, ny, 1) }
-}
-
 fn elem_gx(cols: u32) -> u32 {
     (cols / 4).div_ceil(DIAR_WG_ELEMENTWISE)
 }
 
 fn push_mm<'a>(pipe: &'a Pipe, m: u32, n: u32, k: u32, ops: &mut Vec<PendingOp<'a>>) {
     let pc = PcQ4Mm { m, n, k, split_k: 1, hc: 1 };
-    let grid = mm_grid(PEE_MM, m, n);
+    let grid = pee_mm_grid(pee_mm_layout(), m, n);
     ops.push(PendingOp { pipe, push: bytemuck::bytes_of(&pc).to_vec(), grid });
 }
 
 struct PeeGpu {
     pee_cfg: PeeConfig,
+    diar_attn_rows: u32,
     // Pipelines first so they drop before the buffers they bind.
     asr_pipes: BranchPipes,
     diar_pipes: BranchPipes,
@@ -275,8 +270,9 @@ fn build_branch_pipes(
     w: &BranchW,
     is_asr: bool,
 ) -> Result<BranchPipes> {
+    let mm_lay = pee_mm_layout();
     let mm = |w: &W16, x: usize, y: usize| -> Result<Pipe> {
-        pipe_pee_mm(gpu, PEE_MM, &keep[w.buf], &keep[x], &keep[y], &keep[dm])
+        pipe_pee_mm(gpu, mm_lay, &keep[w.buf], &keep[x], &keep[y], &keep[dm])
     };
     let ln = |w: usize, b: usize, out: usize, res: Option<usize>, bias: Option<usize>| -> Result<Pipe> {
         pipe_whisp_op(
@@ -430,8 +426,9 @@ impl PeeGpu {
             gpu, &keep, dm, i_h, i_norm, i_big1, i_big2, i_q, i_k, i_v, i_attn_o, i_rope, i_zero_bias,
             i_in_diar, i_diar_save, &diar_w, false,
         )?;
+        let mm_lay = pee_mm_layout();
         let mm = |w: &W16, x: usize, y: usize| -> Result<Pipe> {
-            pipe_pee_mm(gpu, PEE_MM, &keep[w.buf], &keep[x], &keep[y], &keep[dm])
+            pipe_pee_mm(gpu, mm_lay, &keep[w.buf], &keep[x], &keep[y], &keep[dm])
         };
         let bias_act = |x: usize, bias: usize| -> Result<Pipe> {
             pipe_diar_op(gpu, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE, &keep[x], &keep[bias], &keep[dm], &keep[dm], &keep[dm], &keep[dm], &keep[dm])
@@ -473,6 +470,7 @@ impl PeeGpu {
         };
         Ok(Self {
             pee_cfg,
+            diar_attn_rows: diar_attn_rows(gpu),
             asr_pipes,
             diar_pipes,
             head,
@@ -552,10 +550,11 @@ impl PeeGpu {
                 });
             }
             let attn_pipe = if is_asr { &self.attn_asr } else { &self.attn_diar };
+            let attn_rows = if is_asr { PEE_ATTN_ROWS } else { self.diar_attn_rows };
             ops.push(PendingOp {
                 pipe: attn_pipe,
                 push: whisp_push(t_enc, h, 0, 0, 0, 0, 1.0 / (dh as f32).sqrt(), 0.0),
-                grid: (t_enc.div_ceil(PEE_ATTN_ROWS), h, 1),
+                grid: (t_enc.div_ceil(attn_rows), h, 1),
             });
             push_mm(&lp.out_proj, d, t_enc, d, ops);
             ops.push(PendingOp {
@@ -705,11 +704,9 @@ impl NemotronTranscribeGpu {
             gpu.supports_asr() && gpu.coopmat.f16_m == 16,
             "Nemotron 3.5 Transcribe on Vulkan requires AMD RDNA 3/3.5 Wave32 WMMA (16x16x16 F16 coopmat + subgroup size control)"
         );
-        #[cfg(target_os = "macos")]
-        bail!("Nemotron 3.5 Transcribe Metal engine not enabled yet");
         ensure!(
             matches!(enc_fmt, WeightFmt::F16),
-            "Nemotron 3.5 Transcribe on Vulkan currently supports the F16 PEE encoder (--quant f16)"
+            "Nemotron 3.5 Transcribe on Metal/Vulkan currently supports the F16 PEE encoder (--quant f16)"
         );
         let t0 = Instant::now();
         let (llm_path, enc_path) = resolve_nemotron35_transcribe_paths(path)?
@@ -752,7 +749,7 @@ impl NemotronTranscribeGpu {
             .unwrap_or(DEFAULT_MAX_CTX);
         ensure!(max_ctx >= 256, "NEMOTRON35_MAX_CTX must be >= 256");
         let sc_path = llm_path.with_extension("qsc");
-        let align: u64 = 4096;
+        let align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
         let sc = match sidecar::Sidecar::open(&sc_path) {
             Ok(s) if !s.needs_rebuild(&g_llm) && s.header().align >= align => s,
             _ => {
@@ -878,5 +875,472 @@ impl NemotronTranscribeGpu {
 
     pub fn last_mtp_stats(&self) -> (usize, usize) {
         self.llm.last_mtp_stats()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn f32(&mut self, lo: f32, hi: f32) -> f32 {
+            let u = (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+            lo + (hi - lo) * u
+        }
+        fn vec(&mut self, n: usize, lo: f32, hi: f32) -> Vec<f32> {
+            (0..n).map(|_| self.f32(lo, hi)).collect()
+        }
+    }
+
+    fn try_gpu() -> Option<Gpu> {
+        match Gpu::new() {
+            Ok(g) => {
+                #[cfg(not(target_os = "macos"))]
+                if !(g.supports_asr() && g.coopmat.f16_m == 16) {
+                    return None;
+                }
+                Some(g)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn write_test_gguf(path: &Path, tensors: &[(String, Vec<u64>, u32, Vec<u8>)]) -> Result<()> {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&1u64.to_le_bytes()); // 1 KV: general.architecture = "pee"
+        let k = b"general.architecture";
+        hdr.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(k);
+        hdr.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+        let v = b"pee";
+        hdr.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(v);
+        let mut off = 0u64;
+        for (name, dims, ty, data) in tensors {
+            hdr.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            hdr.extend_from_slice(name.as_bytes());
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&ty.to_le_bytes());
+            hdr.extend_from_slice(&off.to_le_bytes());
+            off = (off + data.len() as u64).next_multiple_of(32);
+        }
+        let pad = hdr.len().next_multiple_of(32) - hdr.len();
+        hdr.resize(hdr.len() + pad, 0);
+        let mut f = std::fs::File::create(path)?;
+        f.write_all(&hdr)?;
+        for (_, _, _, data) in tensors {
+            f.write_all(data)?;
+            let p = data.len().next_multiple_of(32) - data.len();
+            if p > 0 {
+                f.write_all(&vec![0u8; p])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn build_synth_pee(cfg: &PeeConfig, seed: u64) -> (Vec<(String, Vec<u64>, u32, Vec<u8>)>, HashMap<String, Vec<f32>>) {
+        let mut rng = Rng(seed);
+        let mut tensors = Vec::new();
+        let mut map = HashMap::new();
+        let mut add = |name: String, dims: Vec<u64>, is_f16: bool, vals: Vec<f32>| {
+            if is_f16 {
+                let bits: Vec<u16> = vals.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
+                let rounded: Vec<f32> = bits.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+                map.insert(name.clone(), rounded);
+                tensors.push((name, dims, 1u32, bytemuck::cast_slice(&bits).to_vec()));
+            } else {
+                let bytes = bytemuck::cast_slice(&vals).to_vec();
+                map.insert(name.clone(), vals);
+                tensors.push((name, dims, 0u32, bytes));
+            }
+        };
+        for (prefix, b) in [("asr", &cfg.asr), ("diar", &cfg.diar)] {
+            let d = b.d_model;
+            let k_in = b.feat_in * b.subsampling_factor;
+            let sc = 1.0 / (k_in as f32).sqrt();
+            add(format!("{prefix}.pre_encode.proj.weight"), vec![k_in as u64, d as u64], true, rng.vec(d * k_in, -sc, sc));
+            add(format!("{prefix}.embed_norm.weight"), vec![d as u64], false, rng.vec(d, 0.8, 1.2));
+            add(format!("{prefix}.embed_norm.bias"), vec![d as u64], false, rng.vec(d, -0.1, 0.1));
+            let sd = 1.0 / (d as f32).sqrt();
+            let sff = 1.0 / (b.ff_hidden as f32).sqrt();
+            for l in 0..b.n_layers {
+                let p = format!("{prefix}.layers.{l}");
+                add(format!("{p}.norm1.weight"), vec![d as u64], false, rng.vec(d, 0.8, 1.2));
+                add(format!("{p}.norm1.bias"), vec![d as u64], false, rng.vec(d, -0.1, 0.1));
+                add(format!("{p}.attn.w_qkv.weight"), vec![d as u64, (3 * d) as u64], true, rng.vec(3 * d * d, -sd, sd));
+                if b.qk_norm {
+                    add(format!("{p}.attn.q_norm.weight"), vec![b.head_dim as u64], false, rng.vec(b.head_dim, 0.8, 1.2));
+                    add(format!("{p}.attn.q_norm.bias"), vec![b.head_dim as u64], false, rng.vec(b.head_dim, -0.1, 0.1));
+                    add(format!("{p}.attn.k_norm.weight"), vec![b.head_dim as u64], false, rng.vec(b.head_dim, 0.8, 1.2));
+                    add(format!("{p}.attn.k_norm.bias"), vec![b.head_dim as u64], false, rng.vec(b.head_dim, -0.1, 0.1));
+                }
+                add(format!("{p}.attn.out_proj.weight"), vec![d as u64, d as u64], true, rng.vec(d * d, -sd, sd));
+                add(format!("{p}.attn.out_proj.bias"), vec![d as u64], false, rng.vec(d, -0.1, 0.1));
+                add(format!("{p}.norm2.weight"), vec![d as u64], false, rng.vec(d, 0.8, 1.2));
+                add(format!("{p}.norm2.bias"), vec![d as u64], false, rng.vec(d, -0.1, 0.1));
+                add(format!("{p}.ffn.net.0.weight"), vec![d as u64, b.ff_hidden as u64], true, rng.vec(b.ff_hidden * d, -sd, sd));
+                add(format!("{p}.ffn.net.0.bias"), vec![b.ff_hidden as u64], false, rng.vec(b.ff_hidden, -0.1, 0.1));
+                add(format!("{p}.ffn.net.3.weight"), vec![b.ff_hidden as u64, d as u64], true, rng.vec(d * b.ff_hidden, -sff, sff));
+                add(format!("{p}.ffn.net.3.bias"), vec![d as u64], false, rng.vec(d, -0.1, 0.1));
+            }
+            add(format!("{prefix}.final_norm.weight"), vec![d as u64], false, rng.vec(d, 0.8, 1.2));
+            add(format!("{prefix}.final_norm.bias"), vec![d as u64], false, rng.vec(d, -0.1, 0.1));
+        }
+        let hh = cfg.tf_d_model;
+        let diar_d = cfg.diar.d_model;
+        let c_out = cfg.upsample_factor * hh;
+        let n_spk = cfg.num_speakers;
+        let d = cfg.asr.d_model;
+        add("diar.head.encoder_proj.weight".into(), vec![diar_d as u64, hh as u64], true, rng.vec(hh * diar_d, -0.15, 0.15));
+        add("diar.head.encoder_proj.bias".into(), vec![hh as u64], false, rng.vec(hh, -0.1, 0.1));
+        add("diar.head.subpixel_upsample.weight".into(), vec![3, hh as u64, c_out as u64], true, rng.vec(c_out * hh * 3, -0.1, 0.1));
+        add("diar.head.subpixel_upsample.bias".into(), vec![c_out as u64], false, rng.vec(c_out, -0.1, 0.1));
+        add("diar.head.first_hidden_to_hidden.weight".into(), vec![hh as u64, hh as u64], true, rng.vec(hh * hh, -0.15, 0.15));
+        add("diar.head.first_hidden_to_hidden.bias".into(), vec![hh as u64], false, rng.vec(hh, -0.1, 0.1));
+        add("diar.head.single_hidden_to_spks.weight".into(), vec![hh as u64, n_spk as u64], true, rng.vec(n_spk * hh, -0.05, 0.05));
+        // Alternating +/-1.0 biases keep speaker probabilities away from the 0.5 step boundary.
+        let spk_b: Vec<f32> = (0..n_spk).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        add("diar.head.single_hidden_to_spks.bias".into(), vec![n_spk as u64], false, spk_b);
+        add("fusion.diar_norm.weight".into(), vec![n_spk as u64], false, rng.vec(n_spk, 0.8, 1.2));
+        add("fusion.diar_norm.bias".into(), vec![n_spk as u64], false, rng.vec(n_spk, -0.1, 0.1));
+        add("fusion.diar_kernel".into(), vec![d as u64, n_spk as u64], false, rng.vec(n_spk * d, -0.1, 0.1));
+        add("fusion.asr_norm.weight".into(), vec![d as u64], false, rng.vec(d, 0.8, 1.2));
+        add("fusion.asr_norm.bias".into(), vec![d as u64], false, rng.vec(d, -0.1, 0.1));
+        add("fusion.proj.weight".into(), vec![d as u64, cfg.proj_dim as u64], true, rng.vec(cfg.proj_dim * d, -0.1, 0.1));
+        add("fusion.proj.bias".into(), vec![cfg.proj_dim as u64], false, rng.vec(cfg.proj_dim, -0.1, 0.1));
+        (tensors, map)
+    }
+
+    fn cpu_ln(x: &[f32], w: &[f32], b: &[f32]) -> Vec<f32> {
+        let n = x.len() as f64;
+        let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let var = x.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
+        let inv = 1.0 / (var + PEE_LN_EPS as f64).sqrt();
+        (0..x.len()).map(|i| (((x[i] as f64 - mean) * inv) as f32) * w[i] + b[i]).collect()
+    }
+
+    fn cpu_gemm(x: &[f32], t: usize, k: usize, w: &[f32], m: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; t * m];
+        for r in 0..t {
+            for o in 0..m {
+                let mut acc = 0.0f64;
+                for kk in 0..k {
+                    acc += x[r * k + kk] as f64 * w[o * k + kk] as f64;
+                }
+                out[r * m + o] = acc as f32;
+            }
+        }
+        out
+    }
+
+    fn cpu_gelu_erf(x: f32) -> f32 {
+        let a = x * 0.7071067811865475f32;
+        let s = if a < 0.0 { -1.0 } else { 1.0 };
+        let ax = a.abs();
+        let t = 1.0 / (1.0 + 0.3275911 * ax);
+        let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+        0.5 * x * (1.0 + s * (1.0 - poly * (-ax * ax).exp()))
+    }
+
+    fn cpu_branch(
+        prefix: &str,
+        cfg: &PeeBranchConfig,
+        mel: &[f32],
+        t_mel: usize,
+        w: &HashMap<String, Vec<f32>>,
+        rope: &[f32],
+    ) -> Vec<f32> {
+        let sub = cfg.subsampling_factor;
+        let t_enc = t_mel.div_ceil(sub);
+        let k_in = cfg.feat_in * sub;
+        let d = cfg.d_model;
+        let mut inp = vec![0.0f32; t_enc * k_in];
+        let n = (t_mel * cfg.feat_in).min(inp.len());
+        inp[..n].copy_from_slice(&mel[..n]);
+        let pre = cpu_gemm(&inp, t_enc, k_in, &w[&format!("{prefix}.pre_encode.proj.weight")], d);
+        let mut h = vec![0.0f32; t_enc * d];
+        for t in 0..t_enc {
+            let ln = cpu_ln(&pre[t * d..(t + 1) * d], &w[&format!("{prefix}.embed_norm.weight")], &w[&format!("{prefix}.embed_norm.bias")]);
+            h[t * d..(t + 1) * d].copy_from_slice(&ln);
+        }
+        let nh = cfg.n_heads;
+        let dh = cfg.head_dim;
+        let rot = cfg.rotary_dims;
+        let half_r = rot / 2;
+        let scale = 1.0 / (dh as f32).sqrt();
+        for l in 0..cfg.n_layers {
+            let p = format!("{prefix}.layers.{l}");
+            let mut xnorm = vec![0.0f32; t_enc * d];
+            for t in 0..t_enc {
+                let ln = cpu_ln(&h[t * d..(t + 1) * d], &w[&format!("{p}.norm1.weight")], &w[&format!("{p}.norm1.bias")]);
+                xnorm[t * d..(t + 1) * d].copy_from_slice(&ln);
+            }
+            let qkv = cpu_gemm(&xnorm, t_enc, d, &w[&format!("{p}.attn.w_qkv.weight")], 3 * d);
+            let mut q = vec![0.0f32; nh * t_enc * dh];
+            let mut k = vec![0.0f32; nh * t_enc * dh];
+            let mut v = vec![0.0f32; nh * t_enc * dh];
+            for t in 0..t_enc {
+                for hd in 0..nh {
+                    let base = t * 3 * d + hd * dh;
+                    let mut qv = qkv[base..base + dh].to_vec();
+                    let mut kv = qkv[base + d..base + d + dh].to_vec();
+                    if cfg.qk_norm {
+                        qv = cpu_ln(&qv, &w[&format!("{p}.attn.q_norm.weight")], &w[&format!("{p}.attn.q_norm.bias")]);
+                        kv = cpu_ln(&kv, &w[&format!("{p}.attn.k_norm.weight")], &w[&format!("{p}.attn.k_norm.bias")]);
+                    }
+                    let (mut qr, mut kr) = (qv.clone(), kv.clone());
+                    for i in 0..rot {
+                        let j = if i < half_r { i } else { i - half_r };
+                        let cs = rope[(t * half_r + j) * 2];
+                        let sn = rope[(t * half_r + j) * 2 + 1];
+                        if i < half_r {
+                            qr[i] = qv[i] * cs - qv[i + half_r] * sn;
+                            kr[i] = kv[i] * cs - kv[i + half_r] * sn;
+                        } else {
+                            qr[i] = qv[j] * sn + qv[i] * cs;
+                            kr[i] = kv[j] * sn + kv[i] * cs;
+                        }
+                    }
+                    let dst = (hd * t_enc + t) * dh;
+                    q[dst..dst + dh].copy_from_slice(&qr);
+                    k[dst..dst + dh].copy_from_slice(&kr);
+                    v[dst..dst + dh].copy_from_slice(&qkv[base + 2 * d..base + 2 * d + dh]);
+                }
+            }
+            let mut attn_o = vec![0.0f32; t_enc * d];
+            for hd in 0..nh {
+                for qt in 0..t_enc {
+                    let mut sc = vec![0.0f32; t_enc];
+                    let mut mx = f32::NEG_INFINITY;
+                    for kt in 0..t_enc {
+                        let mut s = 0.0f32;
+                        for dd in 0..dh {
+                            s += q[(hd * t_enc + qt) * dh + dd] * k[(hd * t_enc + kt) * dh + dd];
+                        }
+                        s *= scale;
+                        sc[kt] = s;
+                        mx = mx.max(s);
+                    }
+                    let mut sum = 0.0f32;
+                    for s in &mut sc { *s = (*s - mx).exp(); sum += *s; }
+                    for dd in 0..dh {
+                        let mut acc = 0.0f32;
+                        for kt in 0..t_enc {
+                            acc += (sc[kt] / sum) * v[(hd * t_enc + kt) * dh + dd];
+                        }
+                        attn_o[qt * d + hd * dh + dd] = acc;
+                    }
+                }
+            }
+            let o_proj = cpu_gemm(&attn_o, t_enc, d, &w[&format!("{p}.attn.out_proj.weight")], d);
+            let ob = &w[&format!("{p}.attn.out_proj.bias")];
+            for t in 0..t_enc {
+                for i in 0..d {
+                    h[t * d + i] += o_proj[t * d + i] + ob[i];
+                }
+                let ln = cpu_ln(&h[t * d..(t + 1) * d], &w[&format!("{p}.norm2.weight")], &w[&format!("{p}.norm2.bias")]);
+                xnorm[t * d..(t + 1) * d].copy_from_slice(&ln);
+            }
+            let mut ff = cpu_gemm(&xnorm, t_enc, d, &w[&format!("{p}.ffn.net.0.weight")], cfg.ff_hidden);
+            let ffb = &w[&format!("{p}.ffn.net.0.bias")];
+            for t in 0..t_enc {
+                for i in 0..cfg.ff_hidden {
+                    ff[t * cfg.ff_hidden + i] = cpu_gelu_erf(ff[t * cfg.ff_hidden + i] + ffb[i]);
+                }
+            }
+            let ff_out = cpu_gemm(&ff, t_enc, cfg.ff_hidden, &w[&format!("{p}.ffn.net.3.weight")], d);
+            let ffob = &w[&format!("{p}.ffn.net.3.bias")];
+            for t in 0..t_enc {
+                for i in 0..d {
+                    h[t * d + i] += ff_out[t * d + i] + ffob[i];
+                }
+            }
+        }
+        let mut out = vec![0.0f32; t_enc * d];
+        for t in 0..t_enc {
+            let ln = cpu_ln(&h[t * d..(t + 1) * d], &w[&format!("{prefix}.final_norm.weight")], &w[&format!("{prefix}.final_norm.bias")]);
+            out[t * d..(t + 1) * d].copy_from_slice(&ln);
+        }
+        out
+    }
+
+    fn cpu_pee_window(cfg: &PeeConfig, raw_mel: &[f32], norm_mel: &[f32], t_mel: usize, w: &HashMap<String, Vec<f32>>) -> Vec<f32> {
+        let t_enc = t_mel.div_ceil(8);
+        let rope = kernels::nemotron3_diar::rope_table(PEE_MAX_WIN_FRAMES, 64, 10_000.0);
+        let mut asr = cpu_branch("asr", &cfg.asr, norm_mel, t_mel, w, &rope);
+        let diar = cpu_branch("diar", &cfg.diar, raw_mel, t_mel, w, &rope);
+        let hh = cfg.tf_d_model;
+        let mut head = cpu_gemm(&diar, t_enc, cfg.diar.d_model, &w["diar.head.encoder_proj.weight"], hh);
+        for t in 0..t_enc {
+            for i in 0..hh { head[t * hh + i] += w["diar.head.encoder_proj.bias"][i]; }
+        }
+        let c_out = cfg.upsample_factor * hh;
+        let conv_w = &w["diar.head.subpixel_upsample.weight"];
+        let mut conv = vec![0.0f32; t_enc * c_out];
+        for t in 0..t_enc {
+            for o in 0..c_out {
+                let mut acc = w["diar.head.subpixel_upsample.bias"][o];
+                for c in 0..hh {
+                    for k in 0..3 {
+                        let tt = t as isize + k as isize - 1;
+                        if tt >= 0 && (tt as usize) < t_enc {
+                            acc += conv_w[(o * hh + c) * 3 + k] * head[tt as usize * hh + c];
+                        }
+                    }
+                }
+                conv[t * c_out + o] = acc.max(0.0);
+            }
+        }
+        let t8 = t_enc * cfg.upsample_factor;
+        let mut h1 = cpu_gemm(&conv, t8, hh, &w["diar.head.first_hidden_to_hidden.weight"], hh);
+        for r in 0..t8 {
+            for i in 0..hh { h1[r * hh + i] = (h1[r * hh + i] + w["diar.head.first_hidden_to_hidden.bias"][i]).max(0.0); }
+        }
+        let n_spk = cfg.num_speakers;
+        let spks = cpu_gemm(&h1, t8, hh, &w["diar.head.single_hidden_to_spks.weight"], n_spk);
+        let d = cfg.asr.d_model;
+        for t in 0..t_enc {
+            let mut spk_v = vec![0.0f32; n_spk];
+            for sp in 0..n_spk {
+                let (mut num, mut den) = (0.0f32, 0.0f32);
+                for k in 0..8 {
+                    let mf = t * 8 + k;
+                    if mf < t_mel {
+                        let lg = spks[mf * n_spk + sp] + w["diar.head.single_hidden_to_spks.bias"][sp];
+                        num += 1.0 / (1.0 + (-lg).exp());
+                        den += 1.0;
+                    }
+                }
+                spk_v[sp] = if den > 0.0 && num / den > cfg.speaker_activity_threshold { 1.0 } else { 0.0 };
+            }
+            let spk_ln = cpu_ln(&spk_v, &w["fusion.diar_norm.weight"], &w["fusion.diar_norm.bias"]);
+            let asr_ln = cpu_ln(&asr[t * d..(t + 1) * d], &w["fusion.asr_norm.weight"], &w["fusion.asr_norm.bias"]);
+            let dk = &w["fusion.diar_kernel"];
+            for i in 0..d {
+                let mut inf = 0.0f32;
+                for sp in 0..n_spk { inf += spk_ln[sp] * dk[sp * d + i]; }
+                asr[t * d + i] = asr_ln[i] + inf;
+            }
+        }
+        let mut proj = cpu_gemm(&asr, t_enc, d, &w["fusion.proj.weight"], cfg.proj_dim);
+        let pb = &w["fusion.proj.bias"];
+        for t in 0..t_enc {
+            for i in 0..cfg.proj_dim { proj[t * cfg.proj_dim + i] += pb[i]; }
+        }
+        proj
+    }
+
+    fn cpu_pee_audio(cfg: &PeeConfig, raw_mel: &[f32], norm_mel: &[f32], t_mel: usize, w: &HashMap<String, Vec<f32>>) -> Vec<f32> {
+        let sub = cfg.asr.subsampling_factor;
+        let t_enc_total = t_mel.div_ceil(sub);
+        let core_len = cfg.online_inference_length;
+        if t_enc_total <= core_len {
+            return cpu_pee_window(cfg, raw_mel, norm_mel, t_mel, w);
+        }
+        let mut all = Vec::with_capacity(t_enc_total * cfg.proj_dim);
+        let mut cs = 0usize;
+        while cs < t_enc_total {
+            let ce = (cs + core_len).min(t_enc_total);
+            let ws = cs.saturating_sub(cfg.chunk_left_context);
+            let we = (ce + cfg.chunk_right_context).min(t_enc_total);
+            let ms = ws * sub;
+            let me = (we * sub).min(t_mel);
+            let win = cpu_pee_window(cfg, &raw_mel[ms * cfg.n_mels..me * cfg.n_mels], &norm_mel[ms * cfg.n_mels..me * cfg.n_mels], me - ms, w);
+            all.extend_from_slice(&win[(cs - ws) * cfg.proj_dim..(ce - ws) * cfg.proj_dim]);
+            cs = ce;
+        }
+        all
+    }
+
+    fn synth_pee_config(online_len: usize) -> PeeConfig {
+        PeeConfig {
+            asr: PeeBranchConfig {
+                feat_in: 128, d_model: 128, n_heads: 1, head_dim: 128, n_layers: 2,
+                ff_hidden: 256, subsampling_factor: 8, rotary_dims: 64, qk_norm: true, pre_block_norm: true,
+            },
+            diar: PeeBranchConfig {
+                feat_in: 128, d_model: 64, n_heads: 1, head_dim: 64, n_layers: 2,
+                ff_hidden: 128, subsampling_factor: 8, rotary_dims: 64, qk_norm: false, pre_block_norm: true,
+            },
+            num_speakers: 8, tf_d_model: 32, upsample_factor: 8, speaker_activity_threshold: 0.5,
+            proj_dim: 128, sample_rate: 16000, n_fft: 512, n_mels: 128, win_length: 400, hop_length: 160,
+            online_inference_length: online_len, chunk_left_context: 2, chunk_right_context: 2,
+        }
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+        let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum::<f64>().sqrt();
+        dot / (na * nb).max(1e-12)
+    }
+
+    #[test]
+    fn pee_gpu_full_pipeline_matches_cpu_reference() -> Result<()> {
+        let Some(gpu) = try_gpu() else { return Ok(()) };
+        let cfg_slide = synth_pee_config(16);
+        let (tensors, wmap) = build_synth_pee(&cfg_slide, 701);
+        let path = std::env::temp_dir().join(format!("lunatic-synth-pee-{}.gguf", std::process::id()));
+        write_test_gguf(&path, &tensors)?;
+        let g = Gguf::open(&path)?;
+
+        let mut rng = Rng(909);
+        // 1) Short single window (t_mel=69, t_enc=9) and 2) Sliding multi-window (t_mel=293, t_enc=37)
+        let mut pee = PeeGpu::load(&gpu, &g, cfg_slide.clone())?;
+        for t_mel in [69usize, 293usize] {
+            let raw = rng.vec(t_mel * cfg_slide.n_mels, -1.0, 1.0);
+            let norm = rng.vec(t_mel * cfg_slide.n_mels, -1.0, 1.0);
+            let (got, t_enc) = pee.encode_audio(&gpu, &raw, &norm, t_mel)?;
+            let want = cpu_pee_audio(&cfg_slide, &raw, &norm, t_mel, &wmap);
+            assert_eq!(t_enc, t_mel.div_ceil(8));
+            assert_eq!(got.len(), want.len());
+            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let cos = cosine(&got, &want);
+            println!("pee_gpu full (t_mel={t_mel}, t_enc={t_enc}) err={err:.3e} cos={cos:.6}");
+            assert!(cos > 0.9995 && err < 0.05, "t_mel={t_mel}: err={err} cos={cos}");
+        }
+
+        // 3) Wide single window crossing Metal's 64-row diarizer attention boundary (t_enc=70 > 64)
+        let cfg_wide = synth_pee_config(80);
+        let mut pee_wide = PeeGpu::load(&gpu, &g, cfg_wide.clone())?;
+        let t_mel = 557usize;
+        let raw = rng.vec(t_mel * cfg_wide.n_mels, -1.0, 1.0);
+        let norm = rng.vec(t_mel * cfg_wide.n_mels, -1.0, 1.0);
+        let (got, t_enc) = pee_wide.encode_audio(&gpu, &raw, &norm, t_mel)?;
+        let want = cpu_pee_audio(&cfg_wide, &raw, &norm, t_mel, &wmap);
+        assert_eq!(t_enc, 70);
+        let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let cos = cosine(&got, &want);
+        println!("pee_gpu wide (t_mel={t_mel}, t_enc={t_enc}) err={err:.3e} cos={cos:.6}");
+        assert!(cos > 0.9995 && err < 0.05, "wide t_mel={t_mel}: err={err} cos={cos}");
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn load_rejects_non_f16_encoder_quant() {
+        let Some(gpu) = try_gpu() else { return };
+        let err = match NemotronTranscribeGpu::load(&gpu, Path::new("/nonexistent"), WeightFmt::Q4_1) {
+            Ok(_) => panic!("expected non-F16 encoder quant to fail"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.to_ascii_lowercase().contains("f16"), "expected f16 error, got: {err}");
     }
 }

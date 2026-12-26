@@ -1,10 +1,10 @@
-//! Live Nemotron 3.5 Transcribe 30B-A4B tests on Linux Vulkan (AMD RDNA 3/3.5 Wave32 WMMA).
+//! Live Nemotron 3.5 Transcribe 30B-A4B tests on Apple Silicon Metal and Linux Vulkan (AMD RDNA 3/3.5 Wave32 WMMA).
 //! Paths come from environment variables; a test prints why and returns when one is unset or
 //! missing.
 //!   NEMOTRON_TRANSCRIBE_DIR       GGUF pair directory
 //!   NEMOTRON_TRANSCRIBE_AUDIO_EN  10 s FLEURS English clip
 //!   NEMOTRON_TRANSCRIBE_AUDIO_DE  10 s FLEURS German clip
-#![cfg(all(feature = "gpu", not(target_os = "macos")))]
+#![cfg(feature = "gpu")]
 use lunatic_asr::*;
 use std::path::PathBuf;
 
