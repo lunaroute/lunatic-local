@@ -267,7 +267,9 @@ def write_fixtures(out_dir, revision, fixture_wav, fixture_out):
     mvn_emb.eval()
     mvn_emb.glob_mean = norm_sd["glob_mean"].float().cpu()
     mvn_emb.glob_std = norm_sd["glob_std"].float().cpu()
-    mvn_emb.count = int(torch.as_tensor(norm_sd["count"]).item())
+    # `count` is absent in some upstream/state_dict exports and unused in eval mode.
+    if "count" in norm_sd:
+        mvn_emb.count = int(torch.as_tensor(norm_sd["count"]).item())
 
     wav = torch.from_numpy(np.ascontiguousarray(pcm)).float().unsqueeze(0)
     lengths = torch.ones(1)
