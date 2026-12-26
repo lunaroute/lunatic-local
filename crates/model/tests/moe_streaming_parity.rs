@@ -400,10 +400,19 @@ fn build_toy_qwen35_moe(dir: &Path) -> Result<PathBuf> {
     build_toy_qwen35_moe_ex(dir, 16, 256)
 }
 
+fn build_toy_qwen35_moe_mtp(dir: &Path) -> Result<PathBuf> {
+    build_toy_qwen35_moe_impl(dir, 16, 256, true)
+}
+
 fn build_toy_qwen35_moe_ex(dir: &Path, n_exp: usize, n_ff_exp: usize) -> Result<PathBuf> {
+    build_toy_qwen35_moe_impl(dir, n_exp, n_ff_exp, false)
+}
+
+fn build_toy_qwen35_moe_impl(dir: &Path, n_exp: usize, n_ff_exp: usize, with_mtp: bool) -> Result<PathBuf> {
     let n_embd = 256usize;
     let vocab = 256usize;
     let n_layer = 2usize;
+    let block_count = n_layer + usize::from(with_mtp);
     let nh = 4usize;
     let nkv = 2usize;
     let hd = 256usize;
@@ -425,7 +434,10 @@ fn build_toy_qwen35_moe_ex(dir: &Path, n_exp: usize, n_ff_exp: usize) -> Result<
     }
     kv!(put_kv_str(&mut kv, "general.architecture", "qwen35moe"));
     kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen35-MoE-Stream"));
-    kv!(put_kv_u32(&mut kv, "qwen35moe.block_count", n_layer as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35moe.block_count", block_count as u32));
+    if with_mtp {
+        kv!(put_kv_u32(&mut kv, "qwen35moe.nextn_predict_layers", 1));
+    }
     kv!(put_kv_u32(&mut kv, "qwen35moe.embedding_length", n_embd as u32));
     kv!(put_kv_u32(&mut kv, "qwen35moe.feed_forward_length", n_ff_sh as u32));
     kv!(put_kv_u32(&mut kv, "qwen35moe.expert_feed_forward_length", n_ff_exp as u32));
@@ -473,8 +485,14 @@ fn build_toy_qwen35_moe_ex(dir: &Path, n_exp: usize, n_ff_exp: usize) -> Result<
     add_f32!("output_norm.weight".into(), vec![n_embd as u64], 0.1, 1.0);
     add_q4k!("output.weight".into(), vec![n_embd as u64, vocab as u64], 0.15);
 
-    for il in 0..n_layer {
+    for il in 0..block_count {
         let p = |s: &str| format!("blk.{il}.{s}");
+        if il == n_layer && with_mtp {
+            add_f32!(p("nextn.enorm.weight"), vec![n_embd as u64], 0.1, 1.0);
+            add_f32!(p("nextn.hnorm.weight"), vec![n_embd as u64], 0.1, 1.0);
+            add_q4k!(p("nextn.eh_proj.weight"), vec![(2 * n_embd) as u64, n_embd as u64], 0.06);
+            add_f32!(p("nextn.shared_head_norm.weight"), vec![n_embd as u64], 0.1, 1.0);
+        }
         add_f32!(p("attn_norm.weight"), vec![n_embd as u64], 0.1, 1.0);
         if il == 0 {
             add_q4k!(p("attn_qkv.weight"), vec![n_embd as u64, conv_dim as u64], 0.06);
@@ -536,6 +554,69 @@ fn compact_q6kp_build_peak() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn qwen35_moe_streaming_mtp_parity() -> Result<()> {
+    use model::moe_stream::{MoeStreamMode, linux::{Feature, LoadRequest, open_planned_sidecar, plan_load}, plan::PoolBudget};
+    let Ok(gpu) = Gpu::new() else { return Ok(()); };
+    if !gpu.is_integrated() { return Ok(()); }
+    let tmp = tempfile::tempdir()?;
+    let path = build_toy_qwen35_moe_mtp(tmp.path())?;
+    let g = Gguf::open(&path)?;
+    let cfg = Qwen35Config::from_gguf(&g)?;
+    assert!(cfg.has_mtp_block());
+    let mut req = LoadRequest::from_env(128, 1, 2)?;
+    req.mode = MoeStreamMode::On;
+    req.pool = Some(PoolBudget::SlotsPerClass(16));
+    req.mtp = true;
+    req.draft = Feature { bytes: 1 << 20, required: true };
+    let plan = plan_load(&g, &gpu, &req)?;
+    assert!(plan.pool.is_some() && plan.draft, "streaming plan must keep MTP");
+    let sc = open_planned_sidecar(&g, &plan)?;
+    let mut model = Qwen35Gpu::new_planned(&g, &cfg, &sc, &gpu, 128, 2, true, None, Some(&plan))?;
+    assert!(model.has_mtp, "streaming Qwen35 MoE must load MTP");
+    let prompt = [3u32, 17, 42, 99, 7, 128, 4, 55];
+    let mut mtp = Vec::new();
+    model.generate_stream_mtp(&gpu, &prompt, 6, 1, &mut |t| { mtp.push(t); mtp.len() < 6 })?;
+    model.reset_state(&gpu)?;
+    let mut plain = Vec::new();
+    model.generate_stream(&gpu, &prompt, 6, None, &mut |t| { plain.push(t); plain.len() < 6 })?;
+    assert_eq!(mtp.len(), 6);
+    assert_eq!(mtp, plain, "streaming MTP diverged from plain M=1");
+    Ok(())
+}
+
+#[test]
+fn moe_plan_keeps_mtp_layer_experts_resident() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("mtp.gguf");
+    let mut kv = vec![];
+    put_kv_str(&mut kv, "general.architecture", "qwen35moe");
+    put_kv_u32(&mut kv, "qwen35moe.block_count", 3);
+    put_kv_u32(&mut kv, "qwen35moe.nextn_predict_layers", 1);
+    let exps = |il: u32| {
+        ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].map(|n| TensorDef {
+            name: format!("blk.{il}.{n}"),
+            dims: vec![256, 256, 2],
+            ty: 12,
+            bytes: vec![0; 144 * 512],
+        })
+    };
+    let mut tensors = Vec::new();
+    for il in 0..3 {
+        tensors.extend(exps(il));
+    }
+    write_gguf(&path, &kv, 3, &tensors)?;
+    let g = Gguf::open(&path)?;
+    let plan = sidecar::plan_moe_streaming(&g, 16384, &MoeBundleOpts { direct_gguf: true, ..Default::default() })?;
+    let layers: Vec<u32> = plan.header.bundles.iter().map(|b| b.layer_idx).collect();
+    assert_eq!(layers, [0, 1], "MTP layer 2 experts must not be streamed");
+    assert!(plan.header.tensors.iter().any(|t| t.name == "blk.2.ffn_down_exps.weight"));
+    let (trunk, routed) = model::moe_stream::split_gguf_moe_bytes(&g);
+    assert!(trunk >= 144 * 512 * 3 && routed == 144 * 512 * 6);
+    Ok(())
+}
+
 #[test]
 fn compact_retains_secondary_gguf_after_replacement() -> Result<()> {
     use model::moe_stream::HostEmbTable;
@@ -582,6 +663,19 @@ fn resident_mtp_geometry() -> Result<()> {
         gpu.props.limits.max_storage_buffer_range += per_layer;
         let active = plan_load(&g, &gpu, &r)?;
         assert!(active.draft && active.non_pool > base + per_layer as u64 + 1);
+        // Streaming mode allows MTP now; an oversized automatic MTP request still falls back to no draft.
+        r.mode = MoeStreamMode::On;
+        r.pool = Some(model::moe_stream::plan::PoolBudget::SlotsPerClass(64));
+        r.draft = Feature { bytes: 64 << 20, required: true };
+        let streamed = plan_load(&g, &gpu, &r)?;
+        assert!(streamed.pool.is_some() && streamed.draft, "streaming MTP must be planned (q4={q4})");
+        r.draft.required = false;
+        let huge = plan_load(&g, &gpu, &LoadRequest {
+            draft: Feature { bytes: 1 << 60, required: false },
+            ..r
+        })?;
+        assert!(huge.pool.is_some() && !huge.draft);
+        assert!(huge.omissions.iter().any(|s| s.contains("MTP")), "omissions: {:?}", huge.omissions);
     }
     Ok(())
 }

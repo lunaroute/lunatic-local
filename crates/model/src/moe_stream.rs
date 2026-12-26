@@ -47,6 +47,9 @@ impl MoeStreamMode {
 pub fn split_gguf_moe_bytes(g: &Gguf) -> (u64, u64) {
     let arch = g.meta.get_str("general.architecture").unwrap_or("");
     let has_separate_output = g.tensors.iter().any(|t| t.name == "output.weight");
+    let block_count = g.meta.get_u32(&format!("{arch}.block_count")).unwrap_or(0);
+    let nextn = g.meta.get_u32(&format!("{arch}.nextn_predict_layers")).unwrap_or(0);
+    let trunk_layers = block_count.saturating_sub(nextn);
     let mut trunk = 0u64;
     let mut routed = 0u64;
     for t in &g.tensors {
@@ -56,7 +59,12 @@ pub fn split_gguf_moe_bytes(g: &Gguf) -> (u64, u64) {
         if has_separate_output && t.name == "token_embd.weight" {
             continue;
         }
-        let is_routed = (t.dims.len() == 3 || (t.dims.len() == 4 && t.dims[3] == 1))
+        let is_mtp_layer = nextn > 0 && block_count > 0 && t.name.strip_prefix("blk.")
+            .and_then(|r| r.split_once('.'))
+            .and_then(|(n, _)| n.parse::<u32>().ok())
+            .is_some_and(|il| il >= trunk_layers);
+        let is_routed = !is_mtp_layer
+            && (t.dims.len() == 3 || (t.dims.len() == 4 && t.dims[3] == 1))
             && t.name.starts_with("blk.")
             && (t.name.ends_with(".ffn_gate_exps.weight")
                 || t.name.ends_with(".ffn_up_exps.weight")

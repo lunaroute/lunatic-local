@@ -438,6 +438,9 @@ pub fn plan_moe_streaming(g: &Gguf, align: u64, opts: &MoeBundleOpts) -> Result<
     let arch = g.meta.get_str("general.architecture").unwrap_or("");
     let is_qwen4 = arch == "qwen4exp";
     let has_separate_output = g.tensors.iter().any(|t| t.name == "output.weight");
+    let block_count = g.meta.get_u32(&format!("{arch}.block_count")).unwrap_or(0);
+    let nextn = g.meta.get_u32(&format!("{arch}.nextn_predict_layers")).unwrap_or(0);
+    let trunk_layers = block_count.saturating_sub(nextn);
     let prepack_q6kp_out = (arch == "qwen35moe"
         || (is_qwen4 && std::env::var("LUNATIC_Q6KP").ok().as_deref() == Some("1")))
         && std::env::var("LUNATIC_NO_Q6KP").ok().as_deref() != Some("1");
@@ -472,17 +475,21 @@ pub fn plan_moe_streaming(g: &Gguf, align: u64, opts: &MoeBundleOpts) -> Result<
         })?;
         if t.dims.len() == 3 || (t.dims.len() == 4 && t.dims[3] == 1) {
             if let Some((il, role)) = parse_moe_exp_tensor(&t.name) {
-                ensure!(t.dims.iter().all(|&n| n > 0 && n <= u32::MAX as u64), "invalid expert dimensions: {}", t.name);
-                let ent = Entry::new(t.name.clone(), canonical, t.dims[..3].to_vec());
-                let slot = layer_exps.entry(il).or_default();
-                match role {
-                    "gate" => slot.gate = Some(ent),
-                    "up" => slot.up = Some(ent),
-                    "gate_up" => slot.gate_up = Some(ent),
-                    "down" => slot.down = Some(ent),
-                    _ => unreachable!(),
+                // Keep the resident MTP/NEXTN layer's experts in the header: MTP drafting runs on
+                // its own dense/expert graph outside the streamed trunk layer loop.
+                if !(nextn > 0 && block_count > 0 && il >= trunk_layers) {
+                    ensure!(t.dims.iter().all(|&n| n > 0 && n <= u32::MAX as u64), "invalid expert dimensions: {}", t.name);
+                    let ent = Entry::new(t.name.clone(), canonical, t.dims[..3].to_vec());
+                    let slot = layer_exps.entry(il).or_default();
+                    match role {
+                        "gate" => slot.gate = Some(ent),
+                        "up" => slot.up = Some(ent),
+                        "gate_up" => slot.gate_up = Some(ent),
+                        "down" => slot.down = Some(ent),
+                        _ => unreachable!(),
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         let want_q6kp = prepack_q6kp_out

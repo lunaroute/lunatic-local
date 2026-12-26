@@ -301,7 +301,15 @@ pub fn open_planned_sidecar(g: &Gguf, plan: &LoadPlan) -> Result<Sidecar> {
     }
     let path = sidecar::moe_sidecar_path(&g.path);
     if let Some(opts) = &plan.new_layout {
-        if !Sidecar::inspect(&path).is_ok_and(|s| !s.needs_rebuild(g) && !s.bundles().is_empty()) {
+        let planned = plan.planned_header.as_ref().context("missing planned MoE layout")?;
+        let valid = Sidecar::inspect(&path).is_ok_and(|s| {
+            !s.needs_rebuild(g)
+                && !s.bundles().is_empty()
+                && s.header().align == planned.align
+                && s.tensors() == planned.tensors
+                && s.bundles() == planned.bundles
+        });
+        if !valid {
             sidecar::build_moe_streaming(g, &path, sidecar::BUNDLE_ALIGN, opts.clone())?;
         }
     }
@@ -539,7 +547,7 @@ pub fn plan_load(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> {
         plain.width = 1;
     }
     let mut plan = plan_configuration(g, gpu, &plain)?;
-    plan.omissions.push("automatic MTP (memory, device limits or streaming)");
+    plan.omissions.push("automatic MTP (memory or device limits)");
     Ok(plan)
 }
 
@@ -614,7 +622,6 @@ fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> 
     if !c.streaming {
         return Ok(make(c, None, None, false, c.required));
     }
-    ensure!(!r.mtp, "MTP is unavailable with MoE streaming; use --no-draft or a supported DFlash model");
     let path = sidecar::moe_sidecar_path(&g.path);
     let cost = |hdr: &sidecar::SidecarHeader, opts: Option<MoeBundleOpts>| -> Result<LoadPlan> {
         let groups = hdr
@@ -668,7 +675,8 @@ fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> 
     let mut cost = cost;
     if path.exists() {
         let sc = Sidecar::inspect(&path).context("cannot validate existing MoE sidecar")?;
-        if !sc.needs_rebuild(g) && !sc.bundles().is_empty() {
+        // Pre-MTP-resident layouts bundled the NEXTN/MTP layer too; rebuild instead of using stubs.
+        if !sc.needs_rebuild(g) && !sc.bundles().is_empty() && sc.bundles().len() == layers {
             return cost(sc.header(), None).context("existing MoE layout cannot be used unchanged");
         }
     }

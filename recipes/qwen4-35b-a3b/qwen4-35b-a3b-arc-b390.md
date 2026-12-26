@@ -31,7 +31,7 @@ Measured on Intel Core Ultra X7 358H / Arc B390 (`30 GiB` RAM, `ttm.pages_limit=
 
 ## Drafting with NVMe expert streaming
 
-Streaming the PLE table above is different from streaming routed experts. With **expert streaming** on Linux Vulkan, use Qwen4 DFlash-2 for code or repetitive JSON, or try lookup alone for an exact copy. Compare against `--no-draft` on your workload: DFlash-2 did not improve prose here. **Native MTP requires resident experts** in the shipped server. The [B390 results and MTP prototype](../../docs/BENCHMARKS.md#qwen4-drafting-with-streamed-experts) are separate from the resident `--n-draft 1` benchmarks below.
+Streaming the PLE table above is different from streaming routed experts. With **expert streaming** on Linux Vulkan, use Qwen4 DFlash-2 for code or repetitive JSON, or try lookup alone for an exact copy. Compare against `--no-draft` on your workload: DFlash-2 did not improve prose here. Native MTP (`blk.40`) is now kept in the streaming plan when memory allows (`--n-draft 1` requires it; automatic MTP is omitted under pressure). The [B390 results and MTP prototype](../../docs/BENCHMARKS.md#qwen4-drafting-with-streamed-experts) are separate from the resident `--n-draft 1` benchmarks below.
 
 ### Run the supported configurations
 

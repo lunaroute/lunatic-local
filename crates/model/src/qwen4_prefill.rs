@@ -1116,6 +1116,12 @@ impl Qwen4Prefill {
                 2 | 3 => &self.trunk_steps[..self.trunk_steps.len() - 1],
                 _ => &self.trunk_steps[..],
             };
+            let mut stream_steps: Vec<&PfStep> = trunk_slice.iter().collect();
+            if do_mtp && eff_mode == 0 {
+                if let Some(ms) = &self.mtp_steps {
+                    stream_steps.extend(ms.iter());
+                }
+            }
 
             let mut total_secs = 0.0f64;
             let mut cur_pushes: Vec<Vec<u8>> = Vec::with_capacity(64);
@@ -1138,20 +1144,20 @@ impl Qwen4Prefill {
             };
 
             let mut idx = 0usize;
-            while idx < trunk_slice.len() {
-                match &trunk_slice[idx] {
+            while idx < stream_steps.len() {
+                match stream_steps[idx] {
                     PfStep::Moe { layer_idx, .. } => {
                         let cur_il = *layer_idx;
                         let mut end = idx + 1;
-                        while end < trunk_slice.len() {
-                            if matches!(&trunk_slice[end], PfStep::Moe { layer_idx: l2, .. } if *l2 == cur_il) {
+                        while end < stream_steps.len() {
+                            if matches!(stream_steps[end], PfStep::Moe { layer_idx: l2, .. } if *l2 == cur_il) {
                                 end += 1;
                             } else {
                                 break;
                             }
                         }
                         total_secs += flush_segment(&mut cur_pushes, &mut cur_meta)?;
-                        let moe_slice = &trunk_slice[idx..end];
+                        let moe_slice = &stream_steps[idx..end];
                         total_secs += streamer.run_prefill_layer_pipelined(
                             gpu,
                             keep,
@@ -1167,7 +1173,7 @@ impl Qwen4Prefill {
                                 let mut moe_pushes: Vec<Vec<u8>> = Vec::with_capacity(moe_slice.len());
                                 let mut moe_meta: Vec<(usize, u32, u32, bool)> = Vec::with_capacity(moe_slice.len());
                                 for mst in moe_slice {
-                                    if let PfStep::Moe { pipes_by_src, m, k, k_exp, bm, bar, .. } = mst {
+                                    if let PfStep::Moe { pipes_by_src, m, k, k_exp, bm, bar, .. } = *mst {
                                         let (pi16, pi32, pi64) = pipes_by_src[src_idx];
                                         let pi = if use_bn64 { pi64 } else if use_bn16 { pi16 } else { pi32 };
                                         let pc = PcQ4MoeMm { m: *m, k: *k, k_exp: *k_exp };
