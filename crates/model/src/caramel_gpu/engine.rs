@@ -772,7 +772,7 @@ impl CaramelGpu {
         }
         let budget = batch_patch_budget(&finished, plan.cap, b).min(i);
         let mut takes = Vec::with_capacity(b);
-        for f in finished.iter() {
+        for (k, f) in finished.iter().enumerate() {
             let t = f.unwrap_or(budget).min(budget);
             let patches = read_f32_at(&self.gpu, &self.act, self.lay.patches + k * plan.cap * 256, t * 256)?;
             takes.push((patches, f.is_some()));
