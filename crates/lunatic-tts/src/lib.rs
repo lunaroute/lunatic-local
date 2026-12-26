@@ -1,5 +1,5 @@
 //! Lean, embeddable Rust TTS library for **Qwen3-TTS-12Hz** (`0.6B` / `1.7B`, `Base` X-vector
-//! voice cloning + `CustomVoice` preset speakers) with Apple Silicon Metal, AMD RDNA Vulkan
+//! voice cloning + `CustomVoice` preset speakers) with Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan
 //! and NVIDIA CUDA acceleration plus a pure-Rust CPU FP32 reference oracle — without pulling in
 //! `tokio`, `hyper`, or the HTTP server.
 //!
@@ -400,7 +400,7 @@ impl TtsEngine {
         }
     }
 
-    /// Load the native GPU TTS engine (Apple Silicon Metal on macOS, AMD RDNA Vulkan or NVIDIA CUDA on Linux).
+    /// Load the native GPU TTS engine (Apple Silicon Metal on macOS, AMD RDNA / Intel Arc Vulkan or NVIDIA CUDA on Linux).
     pub fn load(dir: &Path, quant: Option<&str>, _device: Option<usize>) -> Result<Self> {
         let info = inspect_model(dir)?
             .with_context(|| format!("unsupported TTS model in {} (expected qwen3_tts or caramel-2)", dir.display()))?;
@@ -449,7 +449,7 @@ impl TtsEngine {
         {
             let _ = q;
             bail!(
-                "native GPU TTS acceleration requires Apple Silicon Metal (macOS), AMD RDNA Vulkan (Linux) \
+                "native GPU TTS acceleration requires Apple Silicon Metal (macOS), AMD RDNA / Intel Arc Vulkan (Linux) \
                  or NVIDIA CUDA (Linux); use TtsEngine::load_cpu for the CPU FP32 oracle"
             )
         }

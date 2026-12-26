@@ -141,7 +141,7 @@ COMMANDS:
   embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, CUDA or CPU)
   identify-voice <spk_dir> <audio> --candidates <file.json>
                                   Stateless open-set voiceprint identification (pure CPU)
-  speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA Vulkan / NVIDIA CUDA + CPU oracle)
+  speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA & Intel Arc Vulkan / NVIDIA CUDA + CPU oracle)
   quickstart                      Print the general agent guide (probe, info, serve, discovery & proxy YAML)
   proxy <config.yaml>             Serve several configured model IDs at one address (--example-config, --check)
   help [command]                  Show general help or detailed help for a specific command

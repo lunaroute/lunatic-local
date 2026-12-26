@@ -261,12 +261,13 @@ const NEMO_CONSOLIDATED_HW: &[&str] = &[
 
 const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell", "nvidia-ampere", "nvidia-dgx-spark", "nvidia-n1x"];
 
-// Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, AMD RDNA Wave32 Vulkan on Linux, native CUDA on
-// NVIDIA GPUs (`sm_86`/`sm_120a`/`sm_121a`).
+// Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, 32-lane Vulkan (AMD RDNA Wave32 and Intel Arc
+// Xe2/Xe3 via ANV `subgroupSizeControl`) on Linux, native CUDA on NVIDIA GPUs (`sm_86`/`sm_120a`/`sm_121a`).
 const TTS_HW: &[&str] = &[
     "apple-silicon",
     "amd-rdna-apu",
     "amd-rdna-dgpu",
+    "intel-arc",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
     "nvidia-n1x",
@@ -407,7 +408,7 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         backend: BackendKind::Vulkan,
         memory_model: MemoryModel::Unified,
         tp_modes: &[1],
-        summary: "Vulkan ANV, 8x16x16 XMX CoopMat, explicit SIMD32, Q6KP screened LM head, XMX ViT and ASR (SIMD16 + SIMD32), Qwen MoE NVMe streaming on UMA",
+        summary: "Vulkan ANV, 8x16x16 XMX CoopMat, explicit SIMD32, Q6KP screened LM head, XMX ViT and ASR (SIMD16 + SIMD32), 32-lane Qwen3-TTS, Qwen MoE NVMe streaming on UMA",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -2277,7 +2278,7 @@ mod tests {
         assert_eq!(ModelKind::parse("speech").unwrap(), ModelKind::Asr);
         assert_eq!(ModelKind::parse("audio").unwrap(), ModelKind::Asr);
 
-        for hw_id in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"] {
+        for hw_id in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"] {
             let json: Value = serde_json::from_str(&render_catalog(&CatalogFilter {
                 hardware: Some(hw_id.into()),
                 kind: Some(ModelKind::Tts),
