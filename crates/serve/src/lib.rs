@@ -3883,7 +3883,9 @@ impl Engine {
                     prefix_cache::PrefixReport::disabled(prompt_tokens)
                 }
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(..) | ModelGraph::Hunyuan(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
+                ModelGraph::GlimmerVk(gl, _) => gl.last_prefix_report(),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::Hunyuan(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Neutrino(n) => n.last_prefix.clone(),
                 #[cfg(target_os = "macos")]
@@ -3919,7 +3921,7 @@ impl Engine {
                 }
                 ModelGraph::NemotronDecision { .. } => 0,
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(..) => 0,
+                ModelGraph::GlimmerVk(gl, _) => gl.reusable_prefix_len(ids),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => ids.len().saturating_sub(hy.uncached_tokens(ids)),
                 #[cfg(target_os = "macos")]
@@ -4221,7 +4223,9 @@ impl Engine {
                         }
                         #[cfg(not(target_os = "macos"))]
                         ModelGraph::GlimmerVk(gl, df2) => {
-                            publish_cached_out(cached_out, 0);
+                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            cached = gl.reusable_prefix_len_with_draft(ids, greedy && df2.is_some());
+                            publish_cached_out(cached_out, cached);
                             let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
                             let _ = gl.generate_stream(g.as_ref().expect("gguf"), sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
                         }
