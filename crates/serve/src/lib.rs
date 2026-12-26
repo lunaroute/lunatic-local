@@ -111,9 +111,10 @@ mod dory2_quant_tests {
 
 /// Whether a sampled request may enter the CUDA multi-slot batcher when a draft head is loaded.
 /// Batched waves never use the draft, so only an engine whose batched arena exists
-/// (`Qwen35Tp1` with `LUNATIC_SLOTS >= 2`) can serve sampled rows beside a draft.
-pub fn cuda_sampled_needs_batch(has_draft: bool, batched_sampling_with_draft: bool) -> bool {
-    !has_draft || batched_sampling_with_draft
+/// (`Qwen35Tp1` with `LUNATIC_SLOTS >= 2`) can serve sampled rows beside a draft; a lone sampled
+/// request keeps the c=1 path (and its draft) until another request is queued.
+pub fn cuda_sampled_needs_batch(has_draft: bool, batched_sampling_with_draft: bool, queued_more: bool) -> bool {
+    !has_draft || (batched_sampling_with_draft && queued_more)
 }
 
 #[cfg(feature = "cuda")]
@@ -5333,7 +5334,9 @@ pub fn drain_generation_queue(
 
         // Single-request fast path: preserves full DSpark/MTP spec + prefix caching on `c = 1`.
         // On CUDA `--slots > 1` with `temp > 0`, only enter continuous batching early when `q_len == 1`
-        // if there is no draft head AND no reusable cached prefix (never discard a prefix hit!).
+        // if there is no draft head AND no reusable cached prefix (never discard a prefix hit!), and
+        // with a draft the sampled arm only fires once another request is queued (a lone request
+        // stays on c=1 with its draft and prefix anchors).
         let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_inkling) = {
             let mut q = queue.lock().unwrap();
             // Drop dead (disconnected/cancelled) entries before counting so a lone live request
@@ -5349,7 +5352,7 @@ pub fn drain_generation_queue(
                 {
                     matches!(&eng.backend, Backend::Cuda { .. })
                         && max_slots > 1
-                        && cuda_sampled_needs_batch(eng.has_draft(), eng.batched_sampling_with_draft())
+                        && cuda_sampled_needs_batch(eng.has_draft(), eng.batched_sampling_with_draft(), q.len() > 1)
                         && q.front().is_some_and(|r| {
                             r.sample.is_some() && eng.reusable_prefix_len(&r.ids) == 0
                         })

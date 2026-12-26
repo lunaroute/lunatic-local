@@ -4368,7 +4368,7 @@ impl CudaEngine {
                 r0
             }
             Self::Qwen35Tp1 { runner, .. } => runner.prefill_ragged_slots(reqs),
-            _ => bail!("multi-slot ragged prefill is only supported on InklingCuda"),
+            _ => bail!("multi-slot ragged prefill is only supported on InklingCuda and Qwen35Cuda"),
         }
     }
 
@@ -4394,7 +4394,7 @@ impl CudaEngine {
                 r0
             }
             Self::Qwen35Tp1 { runner, .. } => runner.step_batched_slots(slots, toks, pos, samp),
-            _ => bail!("multi-slot batched decode is only supported on InklingCuda"),
+            _ => bail!("multi-slot batched decode is only supported on InklingCuda and Qwen35Cuda"),
         }
     }
 }

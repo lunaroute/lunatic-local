@@ -3067,8 +3067,14 @@ fn glimmer_effort_rendering_and_multi_recipient_stream_parser() {
 
 #[test]
 fn cuda_batched_sampling_with_draft_is_allowed_for_slots_gt_1() {
-    assert!(serve::cuda_sampled_needs_batch(true, true));
-    assert!(!serve::cuda_sampled_needs_batch(true, false));
-    assert!(serve::cuda_sampled_needs_batch(false, false));
-    assert!(serve::cuda_sampled_needs_batch(false, true));
+    assert!(serve::cuda_sampled_needs_batch(true, true, true));
+    assert!(!serve::cuda_sampled_needs_batch(true, false, true));
+    assert!(serve::cuda_sampled_needs_batch(false, false, true));
+    assert!(serve::cuda_sampled_needs_batch(false, true, true));
+    // A lone sampled request with a draft stays on the c=1 path and keeps its draft.
+    assert!(!serve::cuda_sampled_needs_batch(true, true, false));
+    assert!(!serve::cuda_sampled_needs_batch(true, false, false));
+    // Pre-existing behaviour: a lone sampled request without a draft still batches.
+    assert!(serve::cuda_sampled_needs_batch(false, false, false));
+    assert!(serve::cuda_sampled_needs_batch(false, true, false));
 }

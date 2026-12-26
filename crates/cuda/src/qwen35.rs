@@ -1123,9 +1123,9 @@ impl Qwen35Scratch {
             d_v: alloc(max_rows * nkv * hd * 4)?,
             // Split-K attention partials are consumed by the `m <= 4` decode/verify paths (prefill uses
             // `q4_qsa_prefill_tc`, which writes `out_bf16`/`out_q8` directly) and by batched waves up to
-            // `MAX_BATCH_ROWS * Q35_SPLIT_K` (batched attention clamps `split_k` to `Q35_SPLIT_K`).
-            d_part_o: alloc((max_rows.min(4) * Q35_MAX_SPLIT_K).max(MAX_BATCH_ROWS * Q35_SPLIT_K) * nh * hd * 4)?,
-            d_part_ml: alloc((max_rows.min(4) * Q35_MAX_SPLIT_K).max(MAX_BATCH_ROWS * Q35_SPLIT_K) * nh * 8)?,
+            // `batch_rows * Q35_SPLIT_K` (batched attention clamps `split_k` to `Q35_SPLIT_K`).
+            d_part_o: alloc((max_rows.min(4) * Q35_MAX_SPLIT_K).max(batch_rows * Q35_SPLIT_K) * nh * hd * 4)?,
+            d_part_ml: alloc((max_rows.min(4) * Q35_MAX_SPLIT_K).max(batch_rows * Q35_SPLIT_K) * nh * 8)?,
             d_attn_bf16: alloc(max_rows * nh * hd * 2)?,
             d_attn_q8: alloc(max_rows * nh * hd)?,
             d_attn_ds: alloc(max_rows * (nh * hd / 16) * 8)?,
@@ -1564,7 +1564,11 @@ impl Qwen35Cuda {
         let (d_conv_batch, d_gdn_batch, d_kv_batch, kv_slot_stride_batch) = if n_batch_slots > 0 {
             let need = n_batch_slots * (kv_bytes + conv_slot_bytes + gdn_slot_bytes);
             let avail = q35_effective_free(&ctx, sm, dev);
-            ensure_batch_fits(n_batch_slots, ctx_aligned, need, avail)?;
+            if avail == 0 {
+                eprintln!("Qwen35 CUDA: free memory unknown; skipping LUNATIC_SLOTS={n_batch_slots} fit check");
+            } else {
+                ensure_batch_fits(n_batch_slots, ctx_aligned, need, avail)?;
+            }
             let conv = DeviceBuffer::alloc(&ctx, conv_slot_bytes * n_batch_slots)
                 .with_context(|| format!("multi-slot arena conv state {n_batch_slots} x {conv_slot_bytes} B"))?;
             let gdn = DeviceBuffer::alloc(&ctx, gdn_slot_bytes * n_batch_slots)
