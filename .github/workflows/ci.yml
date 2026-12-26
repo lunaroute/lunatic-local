@@ -121,6 +121,33 @@ jobs:
           cargo test --workspace --locked --features metal
           rm -rf target/debug
 
+      - name: Compile-check Metal 4.0 NAX shader specializations (offline MSL)
+        run: |
+          set -euo pipefail
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            echo "::notice::MetalToolchain offline compiler not installed on runner; skipping offline MSL 4.0 NAX check"
+            exit 0
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          # Cover USE_DIRECT_MPP, OUT_MODE=2/3, verify (32x8 WG=64, 64x8 WG=128), Q4_MOE_USE_SG1 & BN=8 NAX, gemv_q8 NAX
+          for spec in \
+            "-DSPEC_0=8u -DSPEC_1=1u -DSPEC_2=0u -DSPEC_3=64u -DSPEC_4=64u -DSPEC_5=128u -DSPEC_6=0u -DSPEC_7=2u" \
+            "-DSPEC_0=3u -DSPEC_1=1u -DSPEC_2=2u -DSPEC_3=64u -DSPEC_4=64u -DSPEC_5=128u -DSPEC_6=0u -DSPEC_7=2u" \
+            "-DSPEC_0=3u -DSPEC_1=2u -DSPEC_2=3u -DSPEC_3=64u -DSPEC_4=8u -DSPEC_5=128u -DSPEC_6=0u -DSPEC_7=4u" \
+            "-DSPEC_0=3u -DSPEC_1=2u -DSPEC_2=0u -DSPEC_3=32u -DSPEC_4=8u -DSPEC_5=64u -DSPEC_6=0u -DSPEC_7=2u"
+          do
+            xcrun -sdk macosx metal -std=metal4.0 -DLUNATIC_HAS_NAX=1 $spec -c crates/vk/metal_shaders/qwen4_mm.metal -o "$tmp/mm.air"
+          done
+          for spec in \
+            "-DSPEC_0=0u -DSPEC_1=0u -DSPEC_2=8u -DSPEC_3=1u -DSPEC_4=0u" \
+            "-DSPEC_0=2u -DSPEC_1=0u -DSPEC_2=32u -DSPEC_3=1u -DSPEC_4=0u" \
+            "-DSPEC_0=4u -DSPEC_1=0u -DSPEC_2=64u -DSPEC_3=1u -DSPEC_4=0u"
+          do
+            xcrun -sdk macosx metal -std=metal4.0 -DLUNATIC_HAS_NAX=1 $spec -c crates/vk/metal_shaders/qwen4_moe_mm.metal -o "$tmp/moe.air"
+          done
+          xcrun -sdk macosx metal -std=metal4.0 -DLUNATIC_HAS_NAX=1 -DSPEC_0=8u -DSPEC_1=0u -DSPEC_2=0u -DSPEC_3=1u -c crates/vk/metal_shaders/gemv_q8.metal -o "$tmp/q8.air"
+
       - name: Typecheck all CLI binaries & build release binaries (Native Metal 4)
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"

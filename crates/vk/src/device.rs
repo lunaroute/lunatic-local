@@ -433,6 +433,11 @@ impl Gpu {
         false
     }
 
+    /// Non-Metal backends do not have Apple Metal 4.0 MPP `matmul2d` + `bfloat` support.
+    pub fn has_mpp_matmul(&self) -> bool {
+        false
+    }
+
     /// Metal-only: Apple GPU family (7=M1, 8=M2, 9=M3/M4, 10=M5, 11=M6+). 0 on non-Metal backends.
     pub fn apple_family(&self) -> u32 {
         0

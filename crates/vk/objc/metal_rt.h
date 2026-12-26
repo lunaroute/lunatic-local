@@ -22,6 +22,7 @@ typedef struct {
     char name[128];
     uint32_t apple_family;       // 7=M1, 8=M2, 9=M3/M4, 10=M5 (NAX), 11=M6+
     uint32_t has_metal4;         // 1 when macOS 26+ MTL4CommandQueue is active
+    uint32_t has_mpp_matmul;     // 1 when Metal 4.0 MPP matmul2d + bfloat are available (Apple8+ on macOS 26+)
     uint32_t has_nax;            // 1 on Apple10+ (M5 GPU Neural Accelerators)
     uint32_t has_bfloat;         // 1 on Apple8+ (M2+)
     uint32_t max_threads_per_tg; // 1024 on Apple Silicon

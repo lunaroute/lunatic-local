@@ -649,7 +649,7 @@ pub fn pipe_q4_moe_mm_ws_acc(
 ) -> Result<Pipe> {
     let use_w32 = gpu.coopmat.f16_m == 16;
     let wg = if cfg!(target_os = "macos") {
-        if (bn == 32 || bn == 64) && !gpu.has_nax() && mode == 2 && !f16_acc && fmt != Q4_MOE_NVFP4 {
+        if (bn == 32 || bn == 64) && gpu.has_mpp_matmul() && mode == 2 && !f16_acc && fmt != Q4_MOE_NVFP4 {
             64u32
         } else if bn == 64 {
             512u32
@@ -698,7 +698,7 @@ pub fn pipe_q4_moe_mm_strided(
 ) -> Result<Pipe> {
     let use_w32 = gpu.coopmat.f16_m == 16;
     let wg = if cfg!(target_os = "macos") {
-        if (bn == 32 || bn == 64) && !gpu.has_nax() && mode == 2 && !f16_acc && fmt != Q4_MOE_NVFP4 {
+        if (bn == 32 || bn == 64) && gpu.has_mpp_matmul() && mode == 2 && !f16_acc && fmt != Q4_MOE_NVFP4 {
             64u32
         } else if bn == 64 {
             512u32
@@ -759,7 +759,7 @@ pub fn pipe_q4_moe_gate_up_strided(
     out_bf16: &Buf,
     exp_scales: &Buf,
 ) -> Result<Pipe> {
-    let wg = if (bn == 32 || bn == 64) && !gpu.has_nax() && fmt != Q4_MOE_NVFP4 {
+    let wg = if (bn == 32 || bn == 64) && gpu.has_mpp_matmul() && fmt != Q4_MOE_NVFP4 {
         64u32
     } else if bn == 64 {
         512u32

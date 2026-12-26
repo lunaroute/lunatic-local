@@ -62,7 +62,7 @@ struct Pc {
     uint hc;
 };
 
-#define USE_DIRECT_MPP (HAS_MPP_MATMUL && !USE_M5_NAX && SPEC_1 == 1u && (SPEC_2 == 0u || SPEC_2 == 1u) && (SPEC_3 == 64u && SPEC_4 == 64u && SPEC_5 == 128u))
+#define USE_DIRECT_MPP (HAS_MPP_MATMUL && SPEC_1 == 1u && (SPEC_2 == 0u || SPEC_2 == 1u) && (SPEC_3 == 64u && SPEC_4 == 64u && SPEC_5 == 128u))
 
 constexpr constant uint BK       = ((BM == 16u && BN == 16u && WG_SIZE == 128u) || ((BM == 32u || BM == 64u) && BN <= 16u && (WG_SIZE == 128u || WG_SIZE == 64u))) ? 64u : 32u;
 // Pad `BK = 32` tiles with `BM + BN <= 192` or `USE_DIRECT_MPP` from 32 -> 36 halfs
@@ -1023,74 +1023,6 @@ kernel void main0(
     for (uint i = 0u; i < RM8 * CN8 * 2u; ++i) { cur_acc[i] = 0.0f; }
 
     for (uint s = 0u; s < hc; ++s) {
-#if USE_M5_NAX && (QMM_SUB_M % 16u == 0u || QMM_SUB_N % 16u == 0u)
-        constexpr auto desc_hc = mpp::tensor_ops::matmul2d_descriptor(
-            int(SUB_M), int(SUB_N), int(BK), false, true, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
-        );
-        mpp::tensor_ops::matmul2d<desc_hc, execution_simdgroup> op_hc;
-        auto tA_hc_proto = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
-            sh_ah, dextents<int32_t, 2>(int(BK), int(SUB_M)), array<int32_t, 2>{1, int(STRIDE_H)}
-        );
-        auto tB_hc_proto = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
-            sh_bh, dextents<int32_t, 2>(int(BK), int(SUB_N)), array<int32_t, 2>{1, int(STRIDE_H)}
-        );
-        auto cT_hc = op_hc.get_destination_cooperative_tensor<decltype(tA_hc_proto), decltype(tB_hc_proto), float>();
-        #pragma unroll
-        for (uint16_t i = 0; i < cT_hc.get_capacity(); ++i) {
-            if (cT_hc.is_valid_element(i)) { cT_hc[i] = 0.0f; }
-        }
-        uint s_r_base = s * n_embd + r_base;
-        uint total_rows = (s + 1u) * n_embd;
-        for (uint k0 = k_start; k0 < k_end; k0 += BK) {
-            load_w_tile(tid, lane, s_r_base, k0, total_rows, pc.K, codes, params, aux_in_f, sh_a);
-            load_x_tile(tid, n_base, k0, pc.N, pc.K, x_raw, x_sa_f, sh_b);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            auto tA_hc = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
-                sh_ah + m_off * STRIDE_H, dextents<int32_t, 2>(int(BK), int(SUB_M)), array<int32_t, 2>{1, int(STRIDE_H)}
-            );
-            auto tB_hc = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
-                sh_bh + n_off * STRIDE_H, dextents<int32_t, 2>(int(BK), int(SUB_N)), array<int32_t, 2>{1, int(STRIDE_H)}
-            );
-            op_hc.run(tA_hc, tB_hc, cT_hc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        // Stage each 8x8 sub-block into sg_stg in the same layout as `simdgroup_store(..., 8u, ..., true)`
-        threadgroup float* sg_stg = reinterpret_cast<threadgroup float*>(sh_a) + sg * 64u;
-        uint sub_col = lane >> 2u;
-        uint sub_p2  = lane & 3u;
-        #pragma unroll
-        for (uint c = 0u; c < CN8; ++c) {
-            uint tok = n_base + n_off + c * 8u + sub_col;
-            #pragma unroll
-            for (uint r = 0u; r < RM8; ++r) {
-                #pragma unroll
-                for (uint16_t i = 0; i < cT_hc.get_capacity(); ++i) {
-                    if (cT_hc.is_valid_element(i)) {
-                        auto coords = cT_hc.get_multidimensional_index(i);
-                        uint mc = uint(coords[1]);
-                        uint nc = uint(coords[0]);
-                        if ((mc >> 3u) == r && (nc >> 3u) == c) {
-                            sg_stg[(nc & 7u) * 8u + (mc & 7u)] = cT_hc[i];
-                        }
-                    }
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                if (tok < pc.N) {
-                    uint row0 = r_base + m_off + r * 8u;
-                    uint xn_pair = ((tok * hc + s) * n_embd + row0) >> 1u;
-                    half2 xv = as_type<half2>(aux_in_u[xn_pair + sub_p2]);
-                    float g0 = sg_stg[sub_col * 8u + sub_p2 * 2u + 0u];
-                    float g1 = sg_stg[sub_col * 8u + sub_p2 * 2u + 1u];
-                    uint idx = (c * RM8 + r) * 2u;
-                    cur_acc[idx + 0u] += float(xv.x) / (1.0f + exp(-g0));
-                    cur_acc[idx + 1u] += float(xv.y) / (1.0f + exp(-g1));
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-#else
         simdgroup_float8x8 acc[RM8][CN8];
         #pragma unroll
         for (uint r = 0u; r < RM8; ++r) {
@@ -1151,7 +1083,6 @@ kernel void main0(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-#endif
     }
 
     uint sub_col = lane >> 2u;
@@ -1180,7 +1111,7 @@ kernel void main0(
 #else
 // matmul2d needs M or N to be a multiple of 16 (MPPTensorOpsMatMul2dImpl.h static_assert); smaller
 // sub-tiles (8x8 for 32x8 at WG=128) take the simdgroup path below.
-#if USE_M5_NAX && (SPEC_2 == 0u || SPEC_2 == 1u || SPEC_2 == 3u) && SPEC_6 == 0u && (QMM_SUB_M % 16u == 0u || QMM_SUB_N % 16u == 0u)
+#if USE_M5_NAX && !USE_DIRECT_MPP && (SPEC_2 == 0u || SPEC_2 == 1u || SPEC_2 == 3u) && SPEC_6 == 0u && (QMM_SUB_M % 16u == 0u || QMM_SUB_N % 16u == 0u)
 #define QMM_NAX_RETURNS 1
     // Metal 4 M5 GPU Neural Accelerator (NAX) `matmul2d` cooperative_tensor path (F32, F16 & Fused Argmax outputs)!
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -1262,7 +1193,7 @@ kernel void main0(
             if (row < pc.M && tok < pc.N) {
                 float val = cT[i] * ws_nax;
 #if SPEC_2 == 1u
-                reinterpret_cast<device half*>(y_raw)[sk_off_nax + tok * pc.M + row] = half(val);
+                reinterpret_cast<device half*>(y_raw)[sk_off_nax + tok * pc.M + row] = half(clamp(val, -65504.0f, 65504.0f));
 #else
                 yf[sk_off_nax + tok * pc.M + row] = val;
 #endif
@@ -1272,6 +1203,7 @@ kernel void main0(
     return;
 #endif
 #elif USE_DIRECT_MPP
+#define QMM_NAX_RETURNS 1
     if (n_base < pc.N && k_start < k_end) {
         bool sg_tok_active = (n_base + n_off < pc.N);
         device half* x_h_base = reinterpret_cast<device half*>(const_cast<device void*>(x_raw)) + ulong(sg_tok_active ? (n_base + n_off) : n_base) * ulong(pc.K);
@@ -1427,7 +1359,7 @@ kernel void main0(
                     if (row < pc.M && tok < pc.N) {
                         float val = cT[i] * ws_mpp;
                         #if SPEC_2 == 1u
-                        reinterpret_cast<device half*>(y_raw)[sk_off_mpp + tok * pc.M + row] = half(val);
+                        reinterpret_cast<device half*>(y_raw)[sk_off_mpp + tok * pc.M + row] = half(clamp(val, -65504.0f, 65504.0f));
                         #else
                         yf[sk_off_mpp + tok * pc.M + row] = val;
                         #endif
@@ -1435,8 +1367,8 @@ kernel void main0(
                 }
             }
         }
-        return;
     }
+    return;
 #endif
 #if defined(QMM_NAX_RETURNS)
     // The NAX block above already returned; compiling the simdgroup path too would redeclare its locals.
