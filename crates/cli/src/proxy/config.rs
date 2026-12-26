@@ -51,6 +51,8 @@ const SWITCH_FLAGS: &[&str] = &[
     "--kv-bf16",
     "--kv-fp8",
     "--kv-q8",
+    "--host-kv",
+    "--no-host-kv",
     "--nvfp4-moe",
     "--no-mmproj",
     "--ple-gpu",
@@ -384,6 +386,10 @@ pub fn normalize_args(args: &mut [String], base: &Path) -> Result<()> {
         }
         bail!("args: unsupported argument '{flag}'");
     }
+    ensure!(
+        !(seen.contains("--host-kv") && seen.contains("--no-host-kv")),
+        "args: '--host-kv' and '--no-host-kv' cannot both be set"
+    );
     Ok(())
 }
 
@@ -613,6 +619,22 @@ mod tests {
                 "--cpu",
             ]
         );
+    }
+
+    #[test]
+    fn host_kv_flags_accepted_individually_and_rejected_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        for flag in ["--host-kv", "--no-host-kv"] {
+            let yaml = format!(
+                "models:\n  a:\n    path: a.gguf\n    args: [\"{flag}\"]\ngroups:\n  g:\n    models: [a]\n"
+            );
+            let cfg = Config::parse(&yaml, base).unwrap();
+            assert_eq!(cfg.models["a"].args, [flag]);
+        }
+        let both = "models:\n  a:\n    path: a.gguf\n    args: [\"--host-kv\", \"--no-host-kv\"]\ngroups:\n  g:\n    models: [a]\n";
+        let err = Config::parse(both, base).unwrap_err();
+        assert!(format!("{err:#}").contains("--host-kv"));
     }
 
     #[test]

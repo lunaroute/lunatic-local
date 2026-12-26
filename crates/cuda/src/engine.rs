@@ -2718,39 +2718,60 @@ impl CudaEngine {
                 },
                 if self.kv_fp8() { "fp8" } else { "bf16" }
             ),
-            Self::Qwen4Tp1 { runner, n_draft } => format!(
-                "cuda {}, qwen4exp {}, ple={}, kv={}",
-                self.device_summary(),
-                if let Some(ds) = runner.dflash_summary() {
-                    ds
-                } else if runner.has_mtp && *n_draft > 0 {
-                    format!("mtp n_draft={n_draft}")
+            Self::Qwen4Tp1 { runner, n_draft } => {
+                let hkv = if runner.host_kv_enabled() {
+                    format!(", host_kv={:.2}GiB", runner.host_kv_bytes() as f64 / (1u64 << 30) as f64)
                 } else {
-                    "plain m=1".into()
-                },
-                runner.ple_mode_label(),
-                if runner.kv_q8 { "q8_0" } else { "f16" }
-            ),
-            Self::Qwen4Tp2(tp) => format!(
-                "cuda {}, qwen4exp {}, ple={}, kv={}",
-                self.device_summary(),
-                if let Some(ds) = tp.rank0.dflash_summary() {
-                    ds
-                } else if tp.rank0.has_mtp && tp.n_draft > 0 {
-                    format!("mtp n_draft={}", tp.n_draft)
+                    String::new()
+                };
+                format!(
+                    "cuda {}, qwen4exp {}, ple={}, kv={}{hkv}",
+                    self.device_summary(),
+                    if let Some(ds) = runner.dflash_summary() {
+                        ds
+                    } else if runner.has_mtp && *n_draft > 0 {
+                        format!("mtp n_draft={n_draft}")
+                    } else {
+                        "plain m=1".into()
+                    },
+                    runner.ple_mode_label(),
+                    if runner.kv_q8 { "q8_0" } else { "f16" }
+                )
+            }
+            Self::Qwen4Tp2(tp) => {
+                let hkv = if tp.host_kv_enabled() {
+                    format!(", host_kv={:.2}GiB", tp.host_kv_bytes() as f64 / (1u64 << 30) as f64)
                 } else {
-                    "plain m=1".into()
-                },
-                tp.rank0.ple_mode_label(),
-                if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
-            ),
-            Self::Qwen4Pp(pp) => format!(
-                "cuda {}, qwen4exp {}, ple={}, kv={}",
-                self.device_summary(),
-                if pp.lead.has_mtp && pp.n_draft > 0 { format!("mtp n_draft={}", pp.n_draft) } else { "plain m=1".into() },
-                pp.ple_label,
-                if pp.lead.kv_q8 { "q8_0" } else { "f16" }
-            ),
+                    String::new()
+                };
+                format!(
+                    "cuda {}, qwen4exp {}, ple={}, kv={}{hkv}",
+                    self.device_summary(),
+                    if let Some(ds) = tp.rank0.dflash_summary() {
+                        ds
+                    } else if tp.rank0.has_mtp && tp.n_draft > 0 {
+                        format!("mtp n_draft={}", tp.n_draft)
+                    } else {
+                        "plain m=1".into()
+                    },
+                    tp.rank0.ple_mode_label(),
+                    if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
+                )
+            }
+            Self::Qwen4Pp(pp) => {
+                let hkv = if pp.lead.host_kv_enabled() {
+                    format!(", host_kv={:.2}GiB", pp.host_kv_bytes as f64 / (1u64 << 30) as f64)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "cuda {}, qwen4exp {}, ple={}, kv={}{hkv}",
+                    self.device_summary(),
+                    if pp.lead.has_mtp && pp.n_draft > 0 { format!("mtp n_draft={}", pp.n_draft) } else { "plain m=1".into() },
+                    pp.ple_label,
+                    if pp.lead.kv_q8 { "q8_0" } else { "f16" }
+                )
+            }
             Self::FlintTp1(r) => format!(
                 "cuda {}, flint nvfp4 {}, kv={}",
                 self.device_summary(),

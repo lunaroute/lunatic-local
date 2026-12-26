@@ -464,6 +464,17 @@ fn main() -> Result<()> {
     let do_profile_pp = has("--profile-pp");
     let do_parity = has("--parity");
     let do_sampled = has("--sampled");
+    let host_kv = has("--host-kv");
+    let no_host_kv = has("--no-host-kv");
+    anyhow::ensure!(
+        !(host_kv && no_host_kv),
+        "--host-kv and --no-host-kv cannot both be set"
+    );
+    if host_kv {
+        unsafe { std::env::set_var("LUNATIC_HOST_KV", "1") };
+    } else if no_host_kv {
+        unsafe { std::env::set_var("LUNATIC_HOST_KV", "0") };
+    }
     let ppl_file = flag_str("--ppl");
     let tp_size = flag_u64("--tp", 1).max(1) as usize;
     let pp_size = flag_u64(

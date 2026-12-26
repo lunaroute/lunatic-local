@@ -203,6 +203,17 @@ fn main() -> Result<()> {
     let bf16 = args.iter().any(|a| a == "--bf16");
     let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
     let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
+    let host_kv = args.iter().any(|a| a == "--host-kv");
+    let no_host_kv = args.iter().any(|a| a == "--no-host-kv");
+    anyhow::ensure!(
+        !(host_kv && no_host_kv),
+        "--host-kv and --no-host-kv cannot both be set"
+    );
+    if host_kv {
+        unsafe { std::env::set_var("LUNATIC_HOST_KV", "1") };
+    } else if no_host_kv {
+        unsafe { std::env::set_var("LUNATIC_HOST_KV", "0") };
+    }
     if args.iter().any(|a| a == "--nvfp4-moe") {
         // Set before creating any worker threads, like the other CUDA overrides.
         unsafe { std::env::set_var("LUNATIC_QWEN4_NVFP4_MOE", "1") };

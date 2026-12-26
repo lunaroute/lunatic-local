@@ -209,19 +209,33 @@ impl CudaGraph {
     pub fn backend_summary(&self) -> String {
         match self {
             Self::Engine(r) => r.backend_summary(),
-            Self::Qwen4Hf(r) => format!(
-                "cuda qwen4-hf {}, kv={}, experts={}",
-                if r.has_draft() { "dflash2" } else { "plain" },
-                if r.kv_fp8() { "fp8" } else { "bf16" },
-                r.experts_precision().label()
-            ),
-            Self::Qwen4HfTp2(r) => format!(
-                "cuda tp=2 ({:?}) qwen4-hf {}, kv={}, experts={}",
-                r.transport_mode(),
-                if r.has_draft() { "dflash2" } else { "plain" },
-                if r.kv_fp8() { "fp8" } else { "bf16" },
-                r.experts_precision().label()
-            ),
+            Self::Qwen4Hf(r) => {
+                let hkv = if r.host_kv_enabled() {
+                    format!(", host_kv={:.2}GiB", r.host_kv_bytes() as f64 / (1u64 << 30) as f64)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "cuda qwen4-hf {}, kv={}, experts={}{hkv}",
+                    if r.has_draft() { "dflash2" } else { "plain" },
+                    if r.kv_fp8() { "fp8" } else { "bf16" },
+                    r.experts_precision().label()
+                )
+            }
+            Self::Qwen4HfTp2(r) => {
+                let hkv = if r.host_kv_enabled() {
+                    format!(", host_kv={:.2}GiB", r.host_kv_bytes() as f64 / (1u64 << 30) as f64)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "cuda tp=2 ({:?}) qwen4-hf {}, kv={}, experts={}{hkv}",
+                    r.transport_mode(),
+                    if r.has_draft() { "dflash2" } else { "plain" },
+                    if r.kv_fp8() { "fp8" } else { "bf16" },
+                    r.experts_precision().label()
+                )
+            }
             Self::NemoChonk(r) => r.backend_summary(),
             Self::Glimmer(r) => r.backend_summary(),
             Self::NemotronH { runner, .. } => runner.backend_summary(),

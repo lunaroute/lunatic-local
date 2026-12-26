@@ -42,6 +42,18 @@ fn main() -> Result<()> {
         let no_draft = has("--no-draft");
         let bf16 = has("--bf16");
         let kv_bf16 = has("--kv-bf16");
+        let host_kv = has("--host-kv");
+        let no_host_kv = has("--no-host-kv");
+        anyhow::ensure!(
+            !(host_kv && no_host_kv),
+            "--host-kv and --no-host-kv cannot both be set"
+        );
+        let slots = flag_usize("--slots", 1).max(1);
+        let prompt_len = flag_usize("--prompt-len", 0);
+        let shared_prefix = has("--shared-prefix");
+        if slots > 1 {
+            unsafe { std::env::set_var("LUNATIC_SLOTS", slots.to_string()) };
+        }
         let verify_sampled = has("--verify-sampled");
         let verify_parity = has("--verify-parity") || verify_sampled;
 
@@ -51,6 +63,11 @@ fn main() -> Result<()> {
 
         let mut opts = cuda::CudaOpts::fast(!no_draft);
         opts.qwen4_nvfp4_moe |= has("--nvfp4-moe");
+        if host_kv {
+            opts.host_kv_mode = cuda::runtime::HostKvMode::ForceOn;
+        } else if no_host_kv {
+            opts.host_kv_mode = cuda::runtime::HostKvMode::ForceOff;
+        }
         if bf16 {
             opts.disable_fp8_weights();
         }
@@ -73,11 +90,23 @@ fn main() -> Result<()> {
             }
             fn summary(&self) -> String {
                 match self {
-                    Self::Tp1(r) => format!("TP=1 ({}, {:?}) | chunk={} dflash2={} dev_ple={} kv_fp8={} experts={} | VRAM={:.2} GiB",
-                        r.device_name(), r.sm(), r.chunk, r.has_draft(), r.has_device_ple(), r.kv_fp8(), r.experts_precision().label(), r.vram_used_bytes() as f64 / (1u64 << 30) as f64),
+                    Self::Tp1(r) => {
+                        let hkv = if r.host_kv_enabled() {
+                            format!(" host_kv={:.2}GiB", r.host_kv_bytes() as f64 / (1u64 << 30) as f64)
+                        } else {
+                            String::new()
+                        };
+                        format!("TP=1 ({}, {:?}) | slots={} chunk={} dflash2={} dev_ple={} kv_fp8={} experts={}{hkv} | VRAM={:.2} GiB",
+                            r.device_name(), r.sm(), r.num_slots(), r.chunk, r.has_draft(), r.has_device_ple(), r.kv_fp8(), r.experts_precision().label(), r.vram_used_bytes() as f64 / (1u64 << 30) as f64)
+                    }
                     Self::Tp2(r) => {
                         let [v0, v1] = r.vram_used_bytes_per_rank().unwrap_or([0, 0]);
-                        format!("TP=2 ({} + {}, {:?}) | dflash2={} kv_fp8={} experts={} | max_rank_VRAM={:.2} GiB",
+                        let hkv = if r.host_kv_enabled() {
+                            format!(" host_kv={:.2}GiB", r.host_kv_bytes() as f64 / (1u64 << 30) as f64)
+                        } else {
+                            String::new()
+                        };
+                        format!("TP=2 ({} + {}, {:?}) | dflash2={} kv_fp8={} experts={}{hkv} | max_rank_VRAM={:.2} GiB",
                             r.device_names()[0], r.device_names()[1], r.transport_mode(), r.has_draft(), r.kv_fp8(), r.experts_precision().label(), v0.max(v1) as f64 / (1u64 << 30) as f64)
                     }
                 }
@@ -239,6 +268,99 @@ fn main() -> Result<()> {
                 txt.trim()
             );
             anyhow::ensure!(pass, "NIAH failed");
+            return Ok(());
+        }
+
+        // Multi-slot batched benchmark (`--slots N [--prompt-len L] [--shared-prefix]`)
+        if slots > 1 {
+            let Runner::Tp1(ref mut r) = runner else {
+                anyhow::bail!("--slots > 1 benchmark is supported on --tp 1 only");
+            };
+            let target_plen = if prompt_len > 0 { prompt_len } else { 256 };
+            anyhow::ensure!(
+                target_plen + iters + 32 < r.slot_ctx_cap(),
+                "prompt_len ({target_plen}) + iters ({iters}) exceeds slot_ctx_cap ({})",
+                r.slot_ctx_cap()
+            );
+            let hay = tok.encode("Telemetry log entry: Subsystem thermal nominal at 41.2C, coolant pressure 2.4 bar, bus voltage 12.08V, CRC parity verified.\n")?;
+            let mut prompts: Vec<Vec<u32>> = Vec::with_capacity(slots);
+            for s in 0..slots {
+                let mut ids = if shared_prefix {
+                    tok.tokenize_segment("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n", true)?
+                } else {
+                    tok.tokenize_segment(
+                        &format!("<|im_start|>system\nReasoning effort is set to off. Session #{s}.<|im_end|>\n<|im_start|>user\n"),
+                        true,
+                    )?
+                };
+                let tail = tok.tokenize_segment(
+                    "\nWrite a concise structured summary of this telemetry log.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+                    true,
+                )?;
+                while ids.len() + tail.len() < target_plen {
+                    let take = (target_plen - tail.len() - ids.len()).min(hay.len());
+                    ids.extend_from_slice(&hay[..take]);
+                }
+                ids.extend_from_slice(&tail);
+                prompts.push(ids);
+            }
+            for s in 0..slots {
+                r.reset_seq_slot(s)?;
+            }
+            let sample_opt = has("--sampled").then_some((cfg, 7632647173703958409u64));
+            let reqs: Vec<(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)> = (0..slots)
+                .map(|s| (s, prompts[s].as_slice(), sample_opt.map(|(c, seed)| (c, seed.wrapping_add(s as u64)))))
+                .collect();
+            let t_pf = std::time::Instant::now();
+            let mut cur_toks = r.prefill_ragged_slots(&reqs)?;
+            let pf_s = t_pf.elapsed().as_secs_f64().max(1e-6);
+            let total_pf_toks: usize = prompts.iter().map(|p| p.len()).sum();
+            let slot_ids: Vec<usize> = (0..slots).collect();
+            let mut positions: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+            let mut emitted = vec![1usize; slots];
+            let use_spec = r.has_draft() && sample_opt.is_none();
+            let t_dec = std::time::Instant::now();
+            let mut rounds = 0usize;
+            while emitted.iter().any(|&e| e < iters) {
+                rounds += 1;
+                if use_spec {
+                    let batch_out = r.step_batched_spec_slots(&slot_ids, &cur_toks, &positions)?;
+                    for i in 0..slots {
+                        let toks = &batch_out[i];
+                        positions[i] += toks.len();
+                        emitted[i] += toks.len();
+                        if let Some(&last) = toks.last() {
+                            cur_toks[i] = last;
+                        }
+                    }
+                } else {
+                    let samples: Vec<Option<(cuda::CudaSampleCfg, u64)>> = (0..slots)
+                        .map(|s| sample_opt.map(|(c, seed)| (c, seed.wrapping_add((s as u64) ^ ((rounds as u64) << 16)))))
+                        .collect();
+                    let next = r.step_batched_slots(&slot_ids, &cur_toks, &positions, &samples)?;
+                    for i in 0..slots {
+                        positions[i] += 1;
+                        emitted[i] += 1;
+                        cur_toks[i] = next[i];
+                    }
+                }
+            }
+            let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+            let total_gen: usize = emitted.iter().map(|&e| e.saturating_sub(1)).sum();
+            println!(
+                "BATCH slots={slots} prompt_len={} shared={} spec={} | prefill={:.1} tok/s ({:.2}s, {} tok) | decode={:.1} tok/s agg ({:.1} tok/s/slot, {} tok in {:.2}s, {} rounds)",
+                prompts[0].len(),
+                shared_prefix,
+                use_spec,
+                total_pf_toks as f64 / pf_s,
+                pf_s,
+                total_pf_toks,
+                total_gen as f64 / dec_s,
+                (total_gen as f64 / dec_s) / slots as f64,
+                total_gen,
+                dec_s,
+                rounds,
+            );
             return Ok(());
         }
 
