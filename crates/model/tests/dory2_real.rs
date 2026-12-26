@@ -371,6 +371,20 @@ impl Forward for GpuRun<'_> {
 #[cfg(feature = "vulkan")]
 const METAL_CHUNK: usize = model::dory2::DORY2_DEFAULT_CHUNK;
 
+/// The one case and step of `dory2_gpu_matches_llama` held to
+/// `ROUNDED_STEP_TOL` against the CPU reference instead of `LOGPROB_TOL`.
+#[cfg(feature = "vulkan")]
+const ROUNDED_STEP: (&str, usize) = ("chat_thinking_loops1", 0);
+/// Limit for `ROUNDED_STEP`. The step follows a 27-token batch whose multiplies
+/// round operands to f16, so harmless changes move it. Measured on an M4 Max
+/// with two other implementations of the recurrence, its output scaled by 1 to
+/// 64 float steps (64 draws each): sd up to 0.00197, mean 0.0027 from the CPU
+/// value, largest miss 0.0081. 0.0027 + 3.7 sd = 0.010. The engine at 44172ec
+/// measures 0.0046. `dory2_metal_steps_match_cpu` holds the same prompt at
+/// 0.001 without the rounding.
+#[cfg(feature = "vulkan")]
+const ROUNDED_STEP_TOL: f32 = 0.010;
+
 /// Task 9: the Metal engine on every fixture case, 1-4 loops.
 ///
 /// Every case: the Metal argmax equals the fixture's token at every step
@@ -380,7 +394,8 @@ const METAL_CHUNK: usize = model::dory2::DORY2_DEFAULT_CHUNK;
 /// with `half_operands_in_batches` and the same batch partition, because
 /// llama.cpp's batched multiply rounds activations to bfloat16 and its
 /// logprobs there sit 0.006-0.019 from exact arithmetic (see
-/// `dory2_cpu_half_prefill_within_tolerance`).
+/// `dory2_cpu_half_prefill_within_tolerance`). One step, `ROUNDED_STEP`, is
+/// held to `ROUNDED_STEP_TOL` instead.
 ///
 /// The Metal runs come first and the engine is dropped before the CPU
 /// reference opens, so the two never hold the model at the same time.
@@ -443,17 +458,27 @@ fn dory2_gpu_matches_llama() {
         "case", "steps", "exact", "ties", "|d fix|", "|d cpu|", "held to", "result"
     );
     let mut failed = Vec::new();
+    let mut exceptions = 0;
     for ((c, m), r) in all.iter().zip(&metal).zip(&reference) {
         assert_eq!(m.steps, c.generated.len(), "{}: Metal steps", c.name);
         assert_eq!(r.steps, m.steps, "{}: CPU reference steps", c.name);
         let mut bad = m.failures.clone();
         let mut worst_cpu = 0f32;
+        let mut exception = None;
         for i in 0..m.steps {
             let d = (m.top5_lp[i][0] - r.top5_lp[i][0]).abs();
+            let mut tol = LOGPROB_TOL;
+            if (c.name.as_str(), i) == ROUNDED_STEP {
+                assert!(!is_raw(c), "{}: raw cases are held to the fixture", c.name);
+                assert_eq!((c.prompt.len(), &c.batch_boundaries[..]), (27, &[0][..]), "{}: prompt batch", c.name);
+                tol = ROUNDED_STEP_TOL;
+                exceptions += 1;
+                exception = Some(d);
+            }
             if !(d <= worst_cpu) {
                 worst_cpu = d;
             }
-            if !is_raw(c) && !(d <= LOGPROB_TOL) {
+            if !is_raw(c) && !(d <= tol) {
                 bad.push(format!(
                     "step {i}: Metal logprob {:.5} vs half-mode CPU {:.5} (diff {d:.5})",
                     m.top5_lp[i][0], r.top5_lp[i][0]
@@ -471,6 +496,9 @@ fn dory2_gpu_matches_llama() {
             if is_raw(c) { "fixture" } else { "CPU" },
             if bad.is_empty() { "pass" } else { "FAIL" }
         );
+        if let Some(d) = exception {
+            println!("  exception: step {} |d cpu| {d:.5} held to {ROUNDED_STEP_TOL}, other steps to {LOGPROB_TOL}", ROUNDED_STEP.1);
+        }
         for b in &bad {
             println!("  FAIL {}: {b}", c.name);
         }
@@ -478,6 +506,73 @@ fn dory2_gpu_matches_llama() {
             failed.push(c.name.clone());
         }
     }
+    assert_eq!(exceptions, 1, "{ROUNDED_STEP:?} must match exactly one step");
     assert!(failed.is_empty(), "Metal cases outside tolerance: {failed:?}");
 }
 
+/// Largest allowed |Metal - CPU| logprob of the fixture's token after a prompt
+/// fed one token at a time.
+#[cfg(feature = "vulkan")]
+const STEP_LOGPROB_TOL: f32 = 0.001;
+
+/// The `chat_thinking` prompts fed one token at a time. One-token batches use
+/// f32 matrix-vector multiplies in both engines, so unlike batched prefill no
+/// f16 operand rounding separates them and the limit can be tighter.
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "needs the real model and a GPU: set DORY2_GGUF"]
+fn dory2_metal_steps_match_cpu() {
+    use model::dory2::Dory2KvMode;
+    use model::dory2_gpu::{Dory2Gpu, Dory2Opts};
+    use sidecar::Sidecar;
+
+    let all = cases();
+    let chosen: Vec<&Case> = all.iter().filter(|c| c.name.starts_with("chat_thinking_")).collect();
+    assert_eq!(chosen.iter().map(|c| c.loops).collect::<Vec<_>>(), [1, 2, 3, 4], "chat_thinking cases");
+    let last_logprob = |eng: &mut dyn Forward, c: &Case| -> f32 {
+        eng.start(c.loops);
+        let mut logits = Vec::new();
+        for &id in &c.prompt {
+            logits = eng.batch(&[id]);
+        }
+        logits[c.generated[0] as usize] - score(&logits).1
+    };
+
+    // The engine is dropped before the CPU reference opens the model.
+    let metal: Vec<f32> = {
+        let gpu = match vk::Gpu::new() {
+            Ok(g) if g.coopmat.supported => g,
+            Ok(_) => {
+                eprintln!("skip: no simdgroup-matrix support (LUNATIC_WMMA=0 or pre-Apple7 GPU)");
+                return;
+            }
+            Err(e) => {
+                eprintln!("skip: no GPU ({e})");
+                return;
+            }
+        };
+        let path = PathBuf::from(std::env::var("DORY2_GGUF").expect("DORY2_GGUF"));
+        let g = Gguf::open(&path).unwrap();
+        let qsc = path.with_extension("qsc");
+        if Sidecar::open(&qsc).map_or(true, |s| s.needs_rebuild(&g)) {
+            println!("building sidecar {}", qsc.display());
+            sidecar::build(&g, &qsc, 16384).unwrap();
+        }
+        let sc = Sidecar::open(&qsc).unwrap();
+        let opts = Dory2Opts { ctx: 1024, loops: 1, max_loops: 4, kv_mode: Dory2KvMode::PerLoop, chunk: METAL_CHUNK };
+        let mut e = Dory2Gpu::new(&gpu, &g, &sc, opts).unwrap();
+        chosen.iter().map(|c| last_logprob(&mut GpuRun { gpu: &gpu, e: &mut e }, c)).collect()
+    };
+
+    let cpu = real_cpu(true);
+    let mut failed = Vec::new();
+    for (c, &m) in chosen.iter().zip(&metal) {
+        let r = last_logprob(&mut CpuRun::new(&cpu), c);
+        let d = (m - r).abs();
+        println!("{} ({} steps): Metal logprob {m:.6}, CPU {r:.6}, diff {d:.6}", c.name, c.prompt.len());
+        if !(d <= STEP_LOGPROB_TOL) {
+            failed.push(c.name.clone());
+        }
+    }
+    assert!(failed.is_empty(), "one-token steps outside {STEP_LOGPROB_TOL}: {failed:?}");
+}
