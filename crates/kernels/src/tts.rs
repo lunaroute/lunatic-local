@@ -18,7 +18,7 @@ pub const TTS_SAMPLER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tts
 /// linear/norm pipelines, where occupancy matters).
 fn tts_spv(op: u32) -> &'static [u8] {
     match op {
-        TTS_OP_SAMPLER => TTS_SAMPLER_SPV,
+        TTS_OP_SAMPLER | TTS_OP_TALKER_SAMPLER => TTS_SAMPLER_SPV,
         TTS_OP_CAUSAL_CONV | TTS_OP_HIST_TAIL | TTS_OP_DW_CONV | TTS_OP_CONVT | TTS_OP_CONVT_OA
         | TTS_OP_CONV_TILED | TTS_OP_CONVT_OA_TILED | TTS_OP_CONVT_TILED => TTS_CONV_SPV,
         _ => TTS_OPS_SPV,
@@ -55,6 +55,9 @@ pub const TTS_OP_CONVT_OA_TILED: u32 = 26;
 pub const TTS_OP_CONVT_TILED: u32 = 27;
 pub const TTS_OP_COPY_LAST_ROW: u32 = 28;
 pub const TTS_OP_ROPE_ATTN_FUSED: u32 = 30;
+/// Talker C0 sampler: OP 21's algorithm over the full 3072-word Talker vocabulary with the
+/// `[vocab-1024, vocab)` suppression window (EOS kept) and the signed repetition penalty.
+pub const TTS_OP_TALKER_SAMPLER: u32 = 31;
 
 pub const TTS_N_BINDINGS: usize = 8;
 

@@ -1530,6 +1530,13 @@ fn main() -> Result<()> {
                     tm.frames,
                     pcm.len(),
                 );
+                if std::env::var_os("LUNATIC_TTS_TIMING").is_some() {
+                    // Stage breakdown for tuning; the one-line summary above stays the default.
+                    eprintln!(
+                        "timing: prep {:.1} prefill {:.1} talker {:.1} predictor {:.1} vocoder {:.1} ms (cached prefix {} tok)",
+                        tm.prep_ms, tm.prefill_ms, tm.talker_ms, tm.predictor_ms, tm.vocoder_ms, tm.prefix_cache_hit_tokens,
+                    );
+                }
                 let wav = lunatic_tts::encode_wav_pcm16(&pcm, engine.info().sample_rate);
                 std::fs::write(&out_path, &wav).with_context(|| format!("write {out_path}"))?;
                 eprintln!(

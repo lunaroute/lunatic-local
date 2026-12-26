@@ -1,5 +1,5 @@
 //! Native Linux Vulkan inference engine for Qwen3-TTS-12Hz (`0.6B`/`1.7B`, `Base` X-vector
-//! + `CustomVoice`), targeting AMD RDNA 3/3.5 Wave32 GPUs (Radeon 890M / Strix Halo / RDNA dGPUs).
+//! + `CustomVoice`), targeting 32-lane Vulkan subgroups (AMD RDNA 3/3.5 Wave32, Intel Arc Xe2/Xe3 forced SIMD32 via ANV).
 //!
 //! This is a direct port of the Apple Silicon Metal engine (`qwen3_tts_gpu.rs` / `qwen3_tts.metal`):
 //!   - CPU FP32 ECAPA-TDNN speaker encoder runs once per voice enrollment.
@@ -27,7 +27,7 @@ use crate::tts_cache::TtsCache;
 use anyhow::{ensure, Result};
 use half::f16;
 use kernels::tts::{
-    pipe_tts_op, tts_supported, TTS_OP_ATTN, TTS_OP_CAUSAL_CONV, TTS_OP_CLAMP, TTS_OP_CONV_TILED,
+    pipe_tts_op, tts_supported, TTS_OP_ATTN, TTS_OP_CAUSAL_CONV, TTS_OP_CLAMP, TTS_OP_CONV_TILED, TTS_OP_TALKER_SAMPLER,
     TTS_OP_CONVT, TTS_OP_CONVT_OA, TTS_OP_CONVT_OA_TILED, TTS_OP_CONVT_TILED, TTS_OP_COPY_LAST_ROW,
     TTS_OP_DW_CONV, TTS_OP_EMBED_GATHER, TTS_OP_F16_LINEAR, TTS_OP_GELU, TTS_OP_HIST_TAIL,
     TTS_OP_LAYERNORM, TTS_OP_NEXT_EMBED, TTS_OP_Q8_LINEAR, TTS_OP_QK_NORM_ROPE_KV, TTS_OP_RES_ADD,
@@ -154,6 +154,10 @@ fn read_f32_at(gpu: &Gpu, buf: &Buf, elem_off: usize, dst: &mut [f32]) -> Result
 
 fn read_u32(gpu: &Gpu, buf: &Buf, out: &mut [u32]) -> Result<()> {
     gpu.read_buf(buf, bytemuck::cast_slice_mut(out))
+}
+
+fn read_u32_at(gpu: &Gpu, buf: &Buf, elem_off: usize, dst: &mut [u32]) -> Result<()> {
+    gpu.read_buf_at(buf, (elem_off * 4) as u64, bytemuck::cast_slice_mut(dst))
 }
 
 fn write_f32(gpu: &Gpu, buf: &Buf, data: &[f32]) -> Result<()> {
@@ -653,7 +657,14 @@ pub struct Qwen3TtsVulkan {
     t_hidden_chunk: Buf,
     t_hidden: Buf,
     t_logits: Buf,
+    /// Single-token Talker decode ending in the on-GPU C0 sampler (OP 31), which writes the
+    /// sampled id to `cp_codes_out[0]`. Greedy / 1..=64 top-k requests never read logits back; the
+    /// host path replays the same record and ignores that slot.
     t_decode_rec: RecordedCmd,
+    /// Talker repetition-penalty id list: `[count, c0 ids...]` (<= 64).
+    t_rep_list: Buf,
+    t_sample_cfg: Buf,
+    t_rng_u: Buf,
     t_prefill_rec: RecordedCmd,
     t_prefix_cache: std::cell::RefCell<Option<(TalkerPrefixKey, usize)>>,
     _t_scratch: Vec<Buf>,
@@ -713,7 +724,7 @@ pub struct Qwen3TtsVulkan {
 }
 
 impl Qwen3TtsVulkan {
-    /// Load Qwen3-TTS-12Hz onto a Vulkan device (RDNA Wave32), backed by the `.ttsc` cache.
+    /// Load Qwen3-TTS-12Hz onto a 32-lane Vulkan device, backed by the `.ttsc` cache.
     pub fn load(gpu: Gpu, dir: &Path, quant: TtsQuant) -> Result<Self> {
         ensure!(
             tts_supported(&gpu),
@@ -1100,13 +1111,30 @@ impl Qwen3TtsVulkan {
         t_pipes_keepalive.extend(tpp16);
         let tp_weights = vec![fc1_w, fc1_b, fc2_w, fc2_b];
 
-        let (t_decode_rec, ps1) = record_transformer_step(
+        // Sampled Talker step buffers (OP 31 tail on the single-token decode record): the C0 id lands
+        // in `cp_codes_out[0]`, which the Code Predictor chain then consumes (OP 24 builds the next
+        // Talker input). Allocated here so the decode record can bind them.
+        let cp_codes_out = gpu.alloc_readback(((tc.num_code_groups) * 4) as u64)?;
+        zero_buf(&gpu, &cp_codes_out)?;
+        let t_rep_list = alloc_zero_f32(&gpu, 65)?;
+        let t_sample_cfg = gpu.alloc(std::mem::size_of::<SampleCfg>() as u64)?;
+        zero_buf(&gpu, &t_sample_cfg)?;
+        let t_rng_u = alloc_zero_f32(&gpu, 1)?;
+        let sampler_tail = TalkerSamplerTail {
+            cfg: &t_sample_cfg,
+            rng_u: &t_rng_u,
+            out: &cp_codes_out,
+            rep_list: &t_rep_list,
+            eos: tc.codec_eos_token_id,
+            vocab: tc.vocab_size as u32,
+        };
+        let (t_decode_rec, ps1b) = record_transformer_step_with_tail(
             &gpu, &dummy, &t_layers, &t_norm, &t_codec_head, &t_state, &t_x, &t_nx, &t_qkv,
             &t_q, &t_ao, &t_o, &t_gu, &t_swi, &t_down, &t_hidden_chunk, &t_hidden, &t_logits,
             1, h, tc.num_attention_heads, tc.num_key_value_heads, hd, inter, tc.rms_norm_eps,
-            tc.rope_theta, 0, true,
+            tc.rope_theta, 0, true, Some(sampler_tail),
         )?;
-        t_pipes_keepalive.extend(ps1);
+        t_pipes_keepalive.extend(ps1b);
         let (t_prefill_rec, ps16) = record_transformer_step(
             &gpu, &dummy, &t_layers, &t_norm, &t_codec_head, &t_state, &t_x, &t_nx, &t_qkv,
             &t_q, &t_ao, &t_o, &t_gu, &t_swi, &t_down, &t_hidden_chunk, &t_hidden, &t_logits,
@@ -1149,8 +1177,6 @@ impl Qwen3TtsVulkan {
             write_state(&gpu, &sb, &fs)?;
             cp_states.push(sb);
         }
-        let cp_codes_out = gpu.alloc_readback(((n_res + 1) * 4) as u64)?;
-        zero_buf(&gpu, &cp_codes_out)?;
         let cp_rng_u = alloc_zero_f32(&gpu, n_res)?;
         let cp_sample_cfg = gpu.alloc(std::mem::size_of::<SampleCfg>() as u64)?;
         zero_buf(&gpu, &cp_sample_cfg)?;
@@ -1248,6 +1274,9 @@ impl Qwen3TtsVulkan {
             t_hidden,
             t_logits,
             t_decode_rec,
+            t_rep_list,
+            t_sample_cfg,
+            t_rng_u,
             t_prefill_rec,
             t_prefix_cache: std::cell::RefCell::new(None),
             _t_scratch: t_scratch,
@@ -2369,11 +2398,32 @@ impl Qwen3TtsVulkan {
                 }
             }
         }
-        let mut last_logits = vec![0.0f32; tc.vocab_size];
+        // Talker C0 sampled on the GPU (OP 31 tail on the decode record): greedy or 1..=64 top-k
+        // only. Anything else keeps the host path, which reads the logits back every step.
+        let t_greedy = cp_greedy;
+        let t_on_gpu = can_fast_chain && (t_greedy || (1..=64).contains(&req.sampling.top_k));
+        if t_on_gpu {
+            let scfg = SampleCfg {
+                inv_temp: if t_greedy { 0.0 } else { 1.0 / req.sampling.temperature },
+                top_k: req.sampling.top_k.min(64) as u32,
+                top_p: req.sampling.top_p,
+                vocab: tc.vocab_size as u32,
+                greedy: u32::from(t_greedy),
+                ..Default::default()
+            };
+            self.gpu.write_buf(&self.t_sample_cfg, bytes_of(&scfg))?;
+        }
+        let mut last_logits = if t_on_gpu { Vec::new() } else { vec![0.0f32; tc.vocab_size] };
         let mut last_hidden = if can_fast_chain { Vec::new() } else { vec![0.0f32; h] };
         let mut rng_us = vec![0.0f32; n_res];
         let mut raw_codes = vec![0u32; n_q];
-        read_f32(&self.gpu, &self.t_logits, &mut last_logits)?;
+        // First C0 after prefill: the prefill record has no sampler tail, so sample it on the host
+        // from the prefill logits either way (one 12 KB read per request, not per token).
+        let mut prefill_logits = vec![0.0f32; tc.vocab_size];
+        read_f32(&self.gpu, &self.t_logits, &mut prefill_logits)?;
+        if !t_on_gpu {
+            last_logits = prefill_logits.clone();
+        }
         if !can_fast_chain {
             read_f32(&self.gpu, &self.t_hidden, &mut last_hidden)?;
         }
@@ -2385,14 +2435,22 @@ impl Qwen3TtsVulkan {
                 stop_reason = reason;
                 break;
             }
-            apply_talker_masks(
-                &mut last_logits,
-                eos_id,
-                &history_c0,
-                req.sampling.repetition_penalty,
-                req.sampling.repetition_window,
-            );
-            let c0 = sample_logits(&last_logits, &req.sampling, &mut rng);
+            let c0 = if t_on_gpu && step > 0 {
+                raw_codes[0]
+            } else if t_on_gpu {
+                // step 0: host-sample the prefill logits (see above).
+                apply_talker_masks(&mut prefill_logits, eos_id, &history_c0, req.sampling.repetition_penalty, req.sampling.repetition_window);
+                sample_logits(&prefill_logits, &req.sampling, &mut rng)
+            } else {
+                apply_talker_masks(
+                    &mut last_logits,
+                    eos_id,
+                    &history_c0,
+                    req.sampling.repetition_penalty,
+                    req.sampling.repetition_window,
+                );
+                sample_logits(&last_logits, &req.sampling, &mut rng)
+            };
             if c0 == eos_id {
                 stop_reason = StopReason::Eos;
                 break;
@@ -2459,8 +2517,17 @@ impl Qwen3TtsVulkan {
                             ..Default::default()
                         },
                     )?;
-                    self.gpu.submit_recorded(&self.t_decode_rec)?;
-                    read_f32(&self.gpu, &self.t_logits, &mut last_logits)?;
+                    if t_on_gpu {
+                        if !t_greedy {
+                            write_f32(&self.gpu, &self.t_rng_u, &[rng.next_f64() as f32])?;
+                        }
+                        self.write_talker_rep_list(&history_c0, &req.sampling)?;
+                        self.gpu.submit_recorded(&self.t_decode_rec)?;
+                        read_u32_at(&self.gpu, &self.cp_codes_out, 0, &mut raw_codes[..1])?;
+                    } else {
+                        self.gpu.submit_recorded(&self.t_decode_rec)?;
+                        read_f32(&self.gpu, &self.t_logits, &mut last_logits)?;
+                    }
                     talker_ms += tt.elapsed().as_secs_f64() * 1e3;
                 } else {
                     let c0_emb = self.talker_codec_embed_row(c0);
@@ -2705,6 +2772,47 @@ fn record_transformer_step(
         rope_theta,
         window,
         apply_qk_norm,
+        None,
+    )
+}
+
+/// Like [`record_transformer_step`], optionally appending the on-GPU Talker C0 sampler.
+#[allow(clippy::too_many_arguments)]
+fn record_transformer_step_with_tail(
+    gpu: &Gpu,
+    dummy: &Buf,
+    layers: &[GpuTransformerLayer],
+    final_norm: &Buf,
+    head: &GpuWeight,
+    state: &Buf,
+    x: &Buf,
+    nx: &Buf,
+    qkv: &Buf,
+    q: &Buf,
+    ao: &Buf,
+    o: &Buf,
+    gu: &Buf,
+    swi: &Buf,
+    down: &Buf,
+    hidden_chunk: &Buf,
+    hidden_out: &Buf,
+    logits_out: &Buf,
+    max_seq: usize,
+    hidden: usize,
+    n_q: usize,
+    n_kv: usize,
+    head_dim: usize,
+    inter: usize,
+    eps: f32,
+    rope_theta: f32,
+    window: u32,
+    apply_qk_norm: bool,
+    sampler: Option<TalkerSamplerTail<'_>>,
+) -> Result<(RecordedCmd, Vec<Pipe>)> {
+    record_transformer_inner(
+        gpu, dummy, layers, final_norm, head, None, state, x, x, nx, qkv, q, ao, o, gu, swi,
+        down, hidden_chunk, hidden_out, logits_out, max_seq, hidden, n_q, n_kv, head_dim, inter,
+        eps, rope_theta, window, apply_qk_norm, sampler,
     )
 }
 
@@ -2770,6 +2878,7 @@ fn record_cp_step(
         rope_theta,
         0,
         true,
+        None,
     )
 }
 
@@ -2807,6 +2916,7 @@ fn record_transformer_inner(
     rope_theta: f32,
     window: u32,
     apply_qk_norm: bool,
+    sampler: Option<TalkerSamplerTail<'_>>,
 ) -> Result<(RecordedCmd, Vec<Pipe>)> {
     ensure!(
         head_dim <= 128,
@@ -2977,6 +3087,19 @@ fn record_transformer_inner(
         None
     };
 
+    // On-GPU Talker C0 sampler straight after the LM head (single-token decode only). Compiled
+    // here, before `items` borrows `pipes` / `pushes`.
+    let sampler_meta = match sampler {
+        Some(t) => Some(add_op!(
+            TTS_OP_TALKER_SAMPLER,
+            [logits_out, t.cfg, t.rng_u, t.out, t.rep_list],
+            None,
+            256,
+            Pc { n0: t.eos, n1: 0, n2: t.vocab, f1: 1.0, ..Default::default() }
+        )),
+        None => None,
+    };
+
     let mut items: Vec<Item<'_>> = Vec::new();
     if let Some((idx, pi, gx, gy)) = proj_meta {
         items.push(Item::Dispatch2(&pipes[idx], &pushes[pi], gx, gy, true));
@@ -3004,9 +3127,45 @@ fn record_transformer_inner(
         items.push(Item::Dispatch(&pipes[pi], &pushes[ci], (hidden as u32).div_ceil(256)));
     }
     items.push(Item::Dispatch2(&pipes[h_pi], &pushes[hi], hgx, hgy, true));
+    if let Some((pi, ci)) = sampler_meta {
+        items.push(Item::Dispatch(&pipes[pi], &pushes[ci], 1));
+    }
 
     let rec = gpu.record_items(&items)?;
     Ok((rec, pipes))
+}
+
+impl Qwen3TtsVulkan {
+    /// Upload the Talker repetition-penalty list for OP 31: `[count, unique recent c0 ids...]` with
+    /// the penalty factor (f32 bits) in word 64. Mirrors `apply_talker_masks`: unique ids over the
+    /// request's repetition window; a penalty of 1.0 leaves every logit unchanged.
+    fn write_talker_rep_list(&self, history: &[u32], params: &TtsSampleParams) -> Result<()> {
+        let start = history.len().saturating_sub(params.repetition_window);
+        let mut seen: Vec<u32> = Vec::new();
+        for &t in &history[start..] {
+            if !seen.contains(&t) {
+                seen.push(t);
+            }
+        }
+        seen.truncate(64);
+        let mut list = [0u32; 65];
+        list[0] = seen.len() as u32;
+        for (i, t) in seen.iter().enumerate() {
+            list[1 + i] = *t;
+        }
+        list[64] = params.repetition_penalty.to_bits();
+        self.gpu.write_buf(&self.t_rep_list, bytes_of(&list))
+    }
+}
+
+/// Buffers for the on-GPU Talker C0 sampler appended to a single-token decode record.
+struct TalkerSamplerTail<'a> {
+    cfg: &'a Buf,
+    rng_u: &'a Buf,
+    out: &'a Buf,
+    rep_list: &'a Buf,
+    eos: u32,
+    vocab: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3506,6 +3665,88 @@ fn upload_decoder_block(gpu: &Gpu, b: &DecoderBlock) -> Result<GpuDecoderBlock> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OP 31 must reproduce `apply_talker_masks` + `sample_logits` on the Talker vocabulary:
+    /// greedy argmax exactly (lowest-index tie-break), the `[vocab-1024, vocab)` suppression window
+    /// with EOS preserved, the signed repetition penalty applied once per unique id, and seeded
+    /// `top_k`/`top_p` draws. Skipped cleanly on hosts without a 32-lane Vulkan GPU.
+    #[test]
+    fn talker_sampler_matches_host_sampling() -> Result<()> {
+        let Ok(gpu) = Gpu::new() else { return Ok(()) };
+        if !tts_supported(&gpu) { return Ok(()); }
+        use crate::qwen3_tts::sampling::{apply_talker_masks, sample_logits, TtsRng, TtsSampleParams};
+        let dummy = gpu.alloc(16)?;
+        let v = 3072usize;
+        let eos = 2150u32;
+        let rnd = |seed: u32| -> Vec<f32> {
+            (0..v).map(|i| ((((i as u32).wrapping_mul(2654435761)).wrapping_add(seed)) % 2000) as f32 / 250.0 - 4.0).collect()
+        };
+        let logits_buf = gpu.alloc((v * 4) as u64)?;
+        let cfg_buf = gpu.alloc(32)?;
+        let rng_buf = alloc_zero_f32(&gpu, 1)?;
+        let out_buf = alloc_zero_f32(&gpu, 1)?;
+        let rep_buf = alloc_zero_f32(&gpu, 65)?;
+        let pipe = compile_op(&gpu, &dummy, TTS_OP_TALKER_SAMPLER, &[&logits_buf, &cfg_buf, &rng_buf, &out_buf, &rep_buf], None, 256)?;
+        let cases: &[(&str, TtsSampleParams, Vec<u32>, u32)] = &[
+            ("greedy", TtsSampleParams::greedy(), vec![], 0),
+            ("greedy+rep", TtsSampleParams::greedy(), vec![3, 3, 7, 2048], 0),
+            ("xvec s1", TtsSampleParams::xvec_default(), vec![], 1),
+            ("xvec s2+rep", TtsSampleParams::xvec_default(), vec![5, 9, 5, 2150, 2500], 2),
+            ("topk64 s3", TtsSampleParams { temperature: 0.9, top_k: 64, top_p: 1.0, repetition_penalty: 1.0, repetition_window: 64 }, vec![], 3),
+        ];
+        for seed in [11u32, 12, 13] {
+            let logits = rnd(seed);
+            gpu.write_buf(&logits_buf, bytemuck::cast_slice(&logits))?;
+            for (name, params, hist, u) in cases {
+                let mut masked = logits.clone();
+                apply_talker_masks(&mut masked, eos, hist, params.repetition_penalty, params.repetition_window);
+                // Same uniform on both sides: the GPU gets the first draw of this seed.
+                let mut rng = TtsRng::new(7 + *u as u64);
+                let u_draw = rng.next_f64() as f32;
+                let want = sample_logits(&masked, params, &mut rng);
+                // The host draws in f64 and the kernel in f32, so with 3072 candidates the uniform can
+                // land on a neighbouring weight. Greedy must be exact; sampled mode must pick the same
+                // top-1 when the draw lands there and otherwise stay inside the host's top-k set.
+                let want_top: Vec<u32> = {
+                    let mut c: Vec<(f32, u32)> = masked.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, &v)| (v, i as u32)).collect();
+                    c.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    let k = if params.top_k > 0 { params.top_k.min(c.len()) } else { c.len() };
+                    c.into_iter().take(k).map(|(_, i)| i).collect()
+                };
+                let scfg = SampleCfg {
+                    inv_temp: if params.temperature <= 0.0 { 0.0 } else { 1.0 / params.temperature },
+                    top_k: params.top_k.min(64) as u32,
+                    top_p: params.top_p,
+                    vocab: v as u32,
+                    greedy: u32::from(params.temperature <= 0.0),
+                    ..Default::default()
+                };
+                gpu.write_buf(&cfg_buf, bytes_of(&scfg))?;
+                write_f32(&gpu, &rng_buf, &[u_draw])?;
+                // Dedup like the engine does, penalty factor in word 64.
+                let start = hist.len().saturating_sub(params.repetition_window);
+                let mut seen: Vec<u32> = Vec::new();
+                for &t in &hist[start..] {
+                    if !seen.contains(&t) { seen.push(t); }
+                }
+                let mut list = [0u32; 65];
+                list[0] = seen.len() as u32;
+                for (i, t) in seen.iter().enumerate() { list[1 + i] = *t; }
+                list[64] = params.repetition_penalty.to_bits();
+                gpu.write_buf(&rep_buf, bytemuck::cast_slice(&list))?;
+                let pc = Pc { n0: eos, n1: 0, n2: v as u32, ..Default::default() }.bytes();
+                gpu.run_items(&[Item::Dispatch(&pipe, &pc, 1)], 1)?;
+                let mut got = vec![0u32; 1];
+                gpu.read_buf(&out_buf, bytemuck::cast_slice_mut(&mut got))?;
+                if params.temperature <= 0.0 {
+                    assert_eq!(got[0], want, "{name} seed {seed}: gpu {} vs host {}", got[0], want);
+                } else {
+                    assert!(want_top.contains(&got[0]), "{name} seed {seed}: gpu {} outside host top-k (host drew {})", got[0], want);
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// The fused QK-RMSNorm + RoPE + KV write + attention kernel (OP 30) used by the Talker and
     /// Code Predictor decode paths must match the split OP 3 + OP 4 pair bit-for-bit on the real
