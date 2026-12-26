@@ -1569,18 +1569,15 @@ impl Qwen35Cuda {
         let nkv = local_cfg.head_count_kv as usize;
         let hd = local_cfg.head_dim as usize;
 
-        let gdn_fp16 = match std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() {
-            Some("1") | Some("true") => true,
-            Some("0") | Some("false") => false,
-            _ => default_qwen35_gdn_fp16(total_vram, free_after_weights, tp_size),
+        let gdn_fp16_env = match std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() {
+            Some("1") | Some("true") => Some(true),
+            Some("0") | Some("false") => Some(false),
+            _ => None,
         };
+        let gdn_fp16 = gdn_fp16_env.unwrap_or_else(|| default_qwen35_gdn_fp16(total_vram, free_after_weights, tp_size));
         // The batched arena defaults to FP16 GDN state whenever it exists; `LUNATIC_GDN_FP16_STATE`
         // overrides both arenas.
-        let gdn_fp16_batch = match std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() {
-            Some("1") | Some("true") => true,
-            Some("0") | Some("false") => false,
-            _ => n_batch_slots > 0,
-        };
+        let gdn_fp16_batch = gdn_fp16_env.unwrap_or(n_batch_slots > 0);
         let conv_slot_bytes = (n_gdn * cd * 3 * 4).max(16);
         let gdn_slot_bytes = (n_gdn * nv * ds * ds * if gdn_fp16 { 2 } else { 4 }).max(16);
         let gdn_slot_bytes_batch = (n_gdn * nv * ds * ds * if gdn_fp16_batch { 2 } else { 4 }).max(16);
@@ -3753,11 +3750,14 @@ impl Qwen35Cuda {
             off += m;
         }
         if let Some(c) = self.batch_cache.get_mut(slot) {
-            // Save the post-prefill state so a later turn whose prompt extends `ids` reuses it.
-            copy_dtod_async(c.conv_copy.ptr(), conv_base + conv_off, self.conv_slot_bytes, &self.stream)?;
-            copy_dtod_async(c.gdn_copy.ptr(), gdn_base + gdn_off, self.gdn_slot_bytes_batch, &self.stream)?;
-            self.stream.synchronize()?;
-            c.tokens = ids.to_vec();
+            // Save the post-prefill state so a later turn whose prompt extends `ids` reuses it. A prompt
+            // shorter than `Q35_BATCH_PREFIX_MIN` can never be reused, so skip its snapshot copy.
+            if ids.len() >= Q35_BATCH_PREFIX_MIN {
+                copy_dtod_async(c.conv_copy.ptr(), conv_base + conv_off, self.conv_slot_bytes, &self.stream)?;
+                copy_dtod_async(c.gdn_copy.ptr(), gdn_base + gdn_off, self.gdn_slot_bytes_batch, &self.stream)?;
+                self.stream.synchronize()?;
+                c.tokens = ids.to_vec();
+            }
         }
         let mut next_tok = 0u32;
         if last_head != Head::LastLogits {
@@ -3809,7 +3809,7 @@ impl Qwen35Cuda {
     /// first graphless warm-up call of the bucket, or a bucket whose capture already failed); `true` when
     /// the trunk already ran (graph replay, or `try_capture_graph`'s capture-time launch).
     fn try_launch_batched_graph(&mut self, b: usize, greedy: bool) -> Result<bool> {
-        if env_flag("Q35_NO_GRAPH") || !BATCH_GRAPH_BUCKETS.contains(&b) {
+        if env_flag("Q35_NO_GRAPH") || env_flag("INK_NO_GRAPH") || !BATCH_GRAPH_BUCKETS.contains(&b) {
             return Ok(false);
         }
         let key = (b, greedy);

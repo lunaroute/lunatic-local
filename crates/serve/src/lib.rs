@@ -118,15 +118,15 @@ pub fn cuda_sampled_needs_batch(has_draft: bool, batched_sampling_with_draft: bo
 }
 
 /// Take the admission slot for the next batched request from `free_slots`: the hinted slot when the
-/// engine has a per-slot prefix hit there, else the last free slot (the pre-existing order).
+/// engine has a per-slot prefix hit there, else the last free slot (the pre-existing order). A stale
+/// hint (not in `free_slots`) falls back to the last free slot instead of panicking.
 pub fn pick_batched_slot(free_slots: &mut Vec<usize>, hint: Option<usize>) -> usize {
-    match hint {
-        Some(s) => {
-            let i = free_slots.iter().position(|&x| x == s).expect("batched slot hint must be free");
-            free_slots.remove(i)
+    if let Some(s) = hint {
+        if let Some(i) = free_slots.iter().position(|&x| x == s) {
+            return free_slots.remove(i);
         }
-        None => free_slots.pop().expect("free batched slot"),
     }
+    free_slots.pop().expect("free batched slot")
 }
 
 #[cfg(feature = "cuda")]

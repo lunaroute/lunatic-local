@@ -3089,4 +3089,8 @@ fn pick_batched_slot_honours_prefix_hint() {
     assert_eq!(free, vec![1, 0]);
     assert_eq!(serve::pick_batched_slot(&mut free, None), 0);
     assert_eq!(free, vec![1]);
+    // A stale hint (slot not in `free_slots`) falls back to the last free slot.
+    let mut free = vec![1, 2];
+    assert_eq!(serve::pick_batched_slot(&mut free, Some(99)), 2);
+    assert_eq!(free, vec![1]);
 }

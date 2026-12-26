@@ -588,8 +588,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
             // Two-arena CUDA `TP = 1` accounting: the c=1 arena always holds 1 KV slot and a 5-bank GDN
             // state ring (`Q35_STATE_SLOTS`), and `LUNATIC_SLOTS >= 2` adds that many more beside it.
             const GIB: f64 = 1_073_741_824.0;
-            const Q35_MAX_BATCH_SLOTS: u32 = 64; // `cuda::qwen35::MAX_BATCH_ROWS`
-            let arena_slots = if slots > 1 { slots.min(Q35_MAX_BATCH_SLOTS) } else { 0 };
+            let arena_slots = if slots > 1 { slots.min(crate::catalog::QWEN35_MAX_SLOTS as u32) } else { 0 };
             let kv_per_token = hp.kv_heads as f64 * (hp.key_len + hp.value_len) as f64 * 2.0 * hp.full_attn as f64;
             let state_per_slot = hp.ssm_layers as f64 * hp.ssm_inner as f64 * hp.ssm_state as f64 * 4.0;
             b.kv_gib = kv_per_token * ctx as f64 * (1 + arena_slots) as f64 / GIB;

@@ -451,6 +451,7 @@ fn batched_three_slot_sequences(
             pos[s] += 1;
         }
     }
+    assert_eq!(eng.batch_graph_count(), 0, "b=3 is not a graph bucket, so no batched graph is captured");
     Ok(seqs)
 }
 
@@ -1088,6 +1089,44 @@ fn batch_prefix_miss_on_different_prompt() -> Result<()> {
     let first_c = eng.prefill_ragged_slots(&[(0, c.as_slice(), None)])?;
     assert_eq!(eng.last_batch_prefix_hit(), 0, "C differs from A at token 3: no prefix reuse");
     assert_eq!(first_c, want, "a cache-miss prefill on a reused slot must equal a fresh c=1 run");
+    Ok(())
+}
+
+/// With `LUNATIC_NO_BATCH_PREFIX=1` the batched slot keeps no snapshot: a second turn whose prompt
+/// extends the first must prefill from `0`, offer no hint and still match the c=1 first token.
+#[test]
+fn batch_prefix_disabled_never_reuses() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparison exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
+    let _off = EnvGuard::set("LUNATIC_NO_BATCH_PREFIX", "1");
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let (a, b, _c) = prefix_prompts();
+
+    let mut want = Vec::new();
+    {
+        let mut eng = open_c1(&path, false)?;
+        eng.reset()?;
+        eng.generate_stream(&b, 1, None, &mut |t| {
+            want.push(t);
+            true
+        })?;
+    }
+
+    let mut eng = open_batch(&path, "2")?;
+    eng.prefill_ragged_slots(&[(0, a.as_slice(), None)])?;
+    eng.reset_seq_slot(0)?;
+    let first_b = eng.prefill_ragged_slots(&[(0, b.as_slice(), None)])?;
+    assert_eq!(eng.last_batch_prefix_hit(), 0, "LUNATIC_NO_BATCH_PREFIX=1 must prefill from 0");
+    assert_eq!(eng.batched_slot_hint(&b, &[0, 1]), None, "no snapshot means no hint");
+    assert_eq!(first_b, want, "prefix-disabled prefill of B must match the c=1 first token");
     Ok(())
 }
 
