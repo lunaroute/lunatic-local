@@ -1075,9 +1075,14 @@ kernel void main0(
             run_sg1_down_pass<8u>(lane, sg, eid, start_idx, cnt, pass_r, pc, codes, params_h, xu, af, out_raw, sh_a_sg1, pair_tab, sh_tok_or_slot);
         } else if (cnt <= 16u) {
             run_sg1_down_pass<16u>(lane, sg, eid, start_idx, cnt, pass_r, pc, codes, params_h, xu, af, out_raw, sh_a_sg1, pair_tab, sh_tok_or_slot);
-        } else if (cnt <= 24u) {
+        }
+        // M5 NAX restricts native matmul2d tiles to {8, 16, 32}; skip 24 under LUNATIC_HAS_NAX.
+        #if !(defined(LUNATIC_HAS_NAX) && LUNATIC_HAS_NAX)
+        else if (cnt <= 24u) {
             run_sg1_down_pass<24u>(lane, sg, eid, start_idx, cnt, pass_r, pc, codes, params_h, xu, af, out_raw, sh_a_sg1, pair_tab, sh_tok_or_slot);
-        } else {
+        }
+        #endif
+        else {
             run_sg1_down_pass<32u>(lane, sg, eid, start_idx, cnt, pass_r, pc, codes, params_h, xu, af, out_raw, sh_a_sg1, pair_tab, sh_tok_or_slot);
         }
     }
@@ -1086,9 +1091,13 @@ kernel void main0(
         run_sg1_up_pass<8u>(tid, lane, sg, eid, start_idx, cnt, r_base, pc, codes, params_h, xu, out_raw, sh_a_sg1, sh_b0_sg1, sh_b1_sg1, pair_tab, sh_row_idx);
     } else if (cnt <= 16u) {
         run_sg1_up_pass<16u>(tid, lane, sg, eid, start_idx, cnt, r_base, pc, codes, params_h, xu, out_raw, sh_a_sg1, sh_b0_sg1, sh_b1_sg1, pair_tab, sh_row_idx);
-    } else if (cnt <= 24u) {
+    }
+    #if !(defined(LUNATIC_HAS_NAX) && LUNATIC_HAS_NAX)
+    else if (cnt <= 24u) {
         run_sg1_up_pass<24u>(tid, lane, sg, eid, start_idx, cnt, r_base, pc, codes, params_h, xu, out_raw, sh_a_sg1, sh_b0_sg1, sh_b1_sg1, pair_tab, sh_row_idx);
-    } else {
+    }
+    #endif
+    else {
         run_sg1_up_pass<32u>(tid, lane, sg, eid, start_idx, cnt, r_base, pc, codes, params_h, xu, out_raw, sh_a_sg1, sh_b0_sg1, sh_b1_sg1, pair_tab, sh_row_idx);
     }
     #endif

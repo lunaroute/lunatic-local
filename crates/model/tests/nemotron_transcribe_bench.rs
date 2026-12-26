@@ -9,12 +9,12 @@
 
 use kernels::inkling::{pipe_id_misc_m_tab_rows, PcIdMisc, MISC_IQ4_NL, MISC_Q4_0};
 use kernels::nemotron3_diar::{diar_push, pipe_diar_op, DIAR_OP_BIAS_GELU_ERF_F16, DIAR_WG_ELEMENTWISE};
-use kernels::nemotron_h::{pipe_nh_moe_mm, PcNhMoeMm, NH_MOE_BM};
+use kernels::nemotron_h::{nh_op_push, pipe_nh_moe_mm, pipe_nh_ssd_chunk, PcNhMoeMm, NH_MOE_BM, NH_OP_MAMBA2_SSM_SCAN};
 use kernels::nemotron_pee::{
     pee_push, pipe_pee_attn, pipe_pee_op, PEE_ATTN_ROWS, PEE_OP_FUSE_INPLACE_F16, PEE_OP_QKV_NORM_ROPE,
 };
 use kernels::qwen4::{
-    pipe_q4_mm_acc, pipe_q4_op, q4_op_push, PcQ4Mm, Q4_MM_F16, Q4_MM_IQ4NL, Q4_MOE_IQ4NL, Q4_OP_GEMV_BF16,
+    pipe_q4_mm_acc, pipe_q4_mm_q8, pipe_q4_op, q4_op_push, PcQ4Mm, Q4_MM_F16, Q4_MM_IQ4NL, Q4_MOE_IQ4NL, Q4_OP_GEMV_BF16,
 };
 use kernels::whisper::whisp_push;
 use std::time::Instant;
@@ -89,10 +89,22 @@ fn bench_nemotron_transcribe_30b_metal() {
             let ms1 = time_op(&gpu, &p1, bytemuck::bytes_of(&pc), rows.div_ceil(8), 1, 16, 15);
             let ms2 = time_op(&gpu, &p2, bytemuck::bytes_of(&pc), rows.div_ceil(16), 1, 16, 15);
             let msq = time_op(&gpu, &pq4, bytemuck::bytes_of(&pc), rows.div_ceil(16), 1, 16, 15);
-            println!(
-                "  dense {label} M={m}: iq4_1r={ms1:.3}ms({:.1}GB/s) | iq4_2r={ms2:.3}ms({:.1}GB/s) | q4_0_2r={msq:.3}ms({:.1}GB/s)",
-                bytes_w / (ms1 * 1e6), bytes_w / (ms2 * 1e6), bytes_w / (msq * 1e6)
-            );
+            if m == 4 {
+                let pm32 = pipe_q4_mm_q8(&gpu, Q4_MM_IQ4NL, 0, 32, 8, &w_codes, &w_params, &q8_act, &out_buf, &dm, &sa_act).unwrap();
+                let pm64 = pipe_q4_mm_q8(&gpu, Q4_MM_IQ4NL, 0, 64, 8, &w_codes, &w_params, &q8_act, &out_buf, &dm, &sa_act).unwrap();
+                let pc_mm = PcQ4Mm { m: rows, n: 4, k, split_k: 1, hc: 1 };
+                let mm32 = time_op(&gpu, &pm32, bytemuck::bytes_of(&pc_mm), rows.div_ceil(32), 1, 16, 15);
+                let mm64 = time_op(&gpu, &pm64, bytemuck::bytes_of(&pc_mm), rows.div_ceil(64), 1, 16, 15);
+                println!(
+                    "  dense {label} M=4: iq4_2r={ms2:.3}ms({:.1}GB/s) | mm_q8_32x8={mm32:.3}ms({:.1}GB/s) | mm_q8_64x8={mm64:.3}ms({:.1}GB/s)",
+                    bytes_w / (ms2 * 1e6), bytes_w / (mm32 * 1e6), bytes_w / (mm64 * 1e6)
+                );
+            } else {
+                println!(
+                    "  dense {label} M={m}: iq4_1r={ms1:.3}ms({:.1}GB/s) | iq4_2r={ms2:.3}ms({:.1}GB/s) | q4_0_2r={msq:.3}ms({:.1}GB/s)",
+                    bytes_w / (ms1 * 1e6), bytes_w / (ms2 * 1e6), bytes_w / (msq * 1e6)
+                );
+            }
         }
     }
 
@@ -203,6 +215,26 @@ fn bench_nemotron_transcribe_30b_metal() {
             let bw = (128.0 * m as f64 * k as f64 * (18.0 / 32.0)) / (ms * 1e6);
             println!("  grouped {label} N={n_tok} (128E x cnt={avg_cnt}): {ms:.3} ms ({bw:.1} GB/s, 23L={:.1} ms)", ms * 23.0);
         }
+    }
+
+    // Mamba-2 SSD chunk prefill (H=64, P=64, N=128, G=8, 23 layers)
+    let (h_ssm, p_ssm, n_ssm, g_ssm) = (64usize, 64usize, 128usize, 8usize);
+    let d_inner = h_ssm * p_ssm;
+    let d_xbc = d_inner + 2 * g_ssm * n_ssm;
+    let d_in = d_inner + d_xbc + h_ssm;
+    let b_zxbc = alloc_zero(&gpu, 512 * d_in * 4);
+    let b_xbc = alloc_zero(&gpu, 512 * d_xbc * 4);
+    let b_prm = alloc_zero(&gpu, 3 * h_ssm * 4);
+    let b_st = alloc_zero(&gpu, d_inner * n_ssm * 4);
+    let b_sy = alloc_zero(&gpu, 512 * d_inner * 4);
+    let p_ssd = pipe_nh_ssd_chunk(&gpu, [&b_zxbc, &b_xbc, &b_prm, &b_st, &b_sy, &dm]).unwrap();
+    for n_tok in [196u32, 392u32] {
+        let a1 = (h_ssm as u32) | ((p_ssm as u32) << 16);
+        let a2 = (n_ssm as u32) | ((g_ssm as u32) << 16);
+        let meta = 1u32 << 12;
+        let pc = nh_op_push(NH_OP_MAMBA2_SSM_SCAN, d_inner as u32, a1, a2, n_tok, meta, 0.0, 0.0);
+        let ms = time_op(&gpu, &p_ssd, bytemuck::bytes_of(&pc), h_ssm as u32, 1, 8, 15);
+        println!("  mamba2_ssd_chunk N={n_tok} (H=64,P=64,N=128): {ms:.3} ms (23L={:.1} ms)", ms * 23.0);
     }
 
     println!("\n=== BUCKET 3: PEE 63L Encoder Amortized GPU Times (126f = 10s, 322f = 25.7s) ===");

@@ -736,6 +736,32 @@ inline void load_w_tile(
                 sh_a[dst1 + 3u] = half2(IQ4NL_MM[(qw1.y >> 16u) & 0xFu], IQ4NL_MM[(qw1.y >> 24u) & 0xFu]) * hd1;
                 continue;
             }
+#elif SPEC_0 == 22u
+            {
+                uint n_blk32 = K >> 5u;
+                uint b0 = row * n_blk32 + (k0 >> 5u);
+                device const half* params_h = reinterpret_cast<device const half*>(params);
+                uint dr = r_loc * STRIDE2;
+                half2 hd0 = half2(params_h[b0]);
+                uint v0 = codes[b0 * 4u + sub], v0h = v0 >> 4u;
+                sh_a[dr + sub * 2u + 0u]      = half2(IQ4NL_MM[v0  & 15u],         IQ4NL_MM[(v0  >>  8u) & 15u]) * hd0;
+                sh_a[dr + sub * 2u + 1u]      = half2(IQ4NL_MM[(v0  >> 16u) & 15u], IQ4NL_MM[(v0  >> 24u) & 15u]) * hd0;
+                sh_a[dr + 8u + sub * 2u + 0u] = half2(IQ4NL_MM[v0h & 15u],         IQ4NL_MM[(v0h >>  8u) & 15u]) * hd0;
+                sh_a[dr + 8u + sub * 2u + 1u] = half2(IQ4NL_MM[(v0h >> 16u) & 15u], IQ4NL_MM[(v0h >> 24u) & 15u]) * hd0;
+                if (k0 + 32u < K) {
+                    uint b1 = b0 + 1u;
+                    half2 hd1 = half2(params_h[b1]);
+                    uint v1 = codes[b1 * 4u + sub], v1h = v1 >> 4u;
+                    sh_a[dr + 16u + sub * 2u + 0u] = half2(IQ4NL_MM[v1  & 15u],         IQ4NL_MM[(v1  >>  8u) & 15u]) * hd1;
+                    sh_a[dr + 16u + sub * 2u + 1u] = half2(IQ4NL_MM[(v1  >> 16u) & 15u], IQ4NL_MM[(v1  >> 24u) & 15u]) * hd1;
+                    sh_a[dr + 24u + sub * 2u + 0u] = half2(IQ4NL_MM[v1h & 15u],         IQ4NL_MM[(v1h >>  8u) & 15u]) * hd1;
+                    sh_a[dr + 24u + sub * 2u + 1u] = half2(IQ4NL_MM[(v1h >> 16u) & 15u], IQ4NL_MM[(v1h >> 24u) & 15u]) * hd1;
+                } else {
+                    sh_a[dst1 + 0u] = half2(0.0h); sh_a[dst1 + 1u] = half2(0.0h);
+                    sh_a[dst1 + 2u] = half2(0.0h); sh_a[dst1 + 3u] = half2(0.0h);
+                }
+                continue;
+            }
 #endif
 #if SPEC_0 == 7u
             decode_nvfp4_32(sub, row, k0, K, codes, params, sh_a + r_loc * STRIDE2);

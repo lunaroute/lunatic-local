@@ -26,6 +26,8 @@ use kernels::nemotron_h::{
     NH_OP_RELU2_ACT, NH_OP_RES_ADD_RMSNORM_F16, NH_OP_RES_ADD_RMSNORM_Q8, NH_OP_RMSNORM_F16,
     NH_OP_RMSNORM_Q8, NH_OP_ROUTER_SIGMOID_TOPK,
 };
+#[cfg(target_os = "macos")]
+use kernels::qwen4::pipe_q4_mm_q8;
 use kernels::qwen4::{
     canonical_misc_fmt, canonical_mm_fmt, canonical_moe_fmt, canonical_needs_iq_tab, pipe_q4_mm_acc,
     pipe_q4_op, pipe_q8_m_opt_rows, q4_op_push, PcQ4Mm, Q4_OP_GEMV_BF16,
@@ -296,6 +298,28 @@ impl NhDenseW {
                 Ok((push_pipe(pipes, p), push, gx, 1))
             }
             other if canonical_misc_fmt(other).is_some() || other == Canonical::F32 => {
+                // On macOS Metal, `M >= 3` dense IQ4_NL MTP/burst verify is ~1.3-1.6x faster via
+                // hardware matrix `pipe_q4_mm_q8` (`64x8` simdgroup_matrix on M1-M4; `32x8`/`64x8`
+                // `matmul2d(16, 8, 64)` NAX on M5+) than scalar-ALU `gemv_id_misc`.
+                #[cfg(target_os = "macos")]
+                if other == Canonical::Iq4Nl && (3..=8).contains(&m) && self.rows >= 512 && self.k % 32 == 0 {
+                    let bm = if gpu.has_nax() && self.rows < 2048 { 32u32 } else { 64u32 };
+                    let p = pipe_q4_mm_q8(
+                        gpu,
+                        canonical_mm_fmt(other),
+                        0,
+                        bm,
+                        8,
+                        &keep[self.ci],
+                        &keep[self.pi],
+                        &keep[q8],
+                        &keep[out],
+                        &keep[qctx.i_tab],
+                        &keep[sa],
+                    )?;
+                    let pc = PcQ4Mm { m: self.rows, n: m, k: self.k, split_k: 1, hc: 1 };
+                    return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(bm), 1));
+                }
                 let fmt = canonical_misc_fmt(other).unwrap_or(MISC_F32);
                 let nb = if matches!(other, Canonical::Bf16 | Canonical::F16 | Canonical::F32) {
                     self.k / 32
