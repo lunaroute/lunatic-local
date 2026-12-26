@@ -64,6 +64,38 @@ curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions \
   -F file=@meeting.wav -F response_format=diarized_json   # or response_format=verbose_json -F diarize=true
 ```
 
+### Speaker voice ID (SpeechBrain ECAPA-TDNN)
+
+Voice ID extracts 192-dimensional SpeechBrain ECAPA-TDNN speaker embeddings and matches caller-supplied candidate profiles entirely on **CPU**, with no database, auth layer, Python runtime or extra crates. Use a `ecapa_tdnn_speaker` checkpoint directory exported from the pinned `speechbrain/spkrec-ecapa-voxceleb` revision by [`tools/voice_id_reference/export_ecapa.py`](../tools/voice_id_reference/export_ecapa.py). Candidate schema, limits, proxy configuration, calibration and measured CPU numbers: [recipes/voice-id/README.md](../recipes/voice-id/README.md).
+
+```bash
+./lunatic-local embed-voice models/ecapa-tdnn-voxceleb clip16k.wav --json
+./lunatic-local identify-voice models/ecapa-tdnn-voxceleb clip16k.wav \
+  --candidates candidates.json --threshold 0.5 --margin 0.1 --json
+./lunatic-local serve models/ecapa-tdnn-voxceleb --port 18082
+curl -fsS http://127.0.0.1:18082/v1/audio/embeddings -F file=@clip16k.wav
+curl -fsS http://127.0.0.1:18082/v1/audio/voiceprints/identify \
+  -F file=@clip16k.wav -F "candidates=$(cat candidates.json)" \
+  -F accept_threshold=0.5 -F ambiguity_margin=0.1
+```
+
+`embed-voice` accepts 16 kHz mono clips with at least 500 ms of measured speech and returns `model_key`, `dimension`, `embedding`, `duration_ms` and `speech_ms`. `serve <spk_dir>` exposes `POST /v1/audio/embeddings` and `POST /v1/audio/voiceprints/identify` (32 MiB body cap), plus `GET /v1/models` reporting `surfaces: ["audio/embeddings"]` and `capabilities.voice_id`.
+
+Attach it to diarised speech with `--speaker-model <spk_dir>` alongside `--diarizer <diar_dir>` on `serve`, `transcribe` (with `--response-format diarized_json` or `verbose_json`) and `diarize --format json`:
+
+```bash
+./lunatic-local transcribe models/cohere-transcribe-2.0-nano --diarizer models/Nemotron-3-Diarization \
+  --speaker-model models/ecapa-tdnn-voxceleb --response-format diarized_json \
+  --identify-speakers --candidates candidates.json --threshold 0.5 --margin 0.1 meeting.wav
+./lunatic-local diarize models/Nemotron-3-Diarization meeting.wav --format json \
+  --speaker-model models/ecapa-tdnn-voxceleb --identify-speakers --candidates candidates.json \
+  --accept-threshold 0.5 --margin 0.1 --return-speaker-embeddings
+```
+
+Responses gain `speaker_identities` (`matched` / `unknown` / `ambiguous` / `insufficient_audio`, with `voiceprint_id` / `name` only on `matched`) and, with `--return-speaker-embeddings` or `return_speaker_embeddings=true`, `speaker_embeddings`. On `diarize`, `--threshold` stays the diariser's speaker threshold and `--accept-threshold` is Voice ID's; on `transcribe`, `--threshold` and `--margin` are Voice ID's overrides. HTTP transcription requests use the multipart/query fields `identify_speakers`, `return_speaker_embeddings`, `candidates`, `accept_threshold`, `ambiguity_margin` and `min_speech_ms`, and need a diarised response format. Without `--speaker-model`, every request keeps its existing schema and pays zero Voice ID compute.
+
+**Fail closed while uncalibrated:** embedding extraction works unconditionally, while `identify-voice`, `identify_speakers=true` and `POST /v1/audio/voiceprints/identify` return `400 model_uncalibrated` until `config.json` carries a calibrated `operating_point` or the caller passes both `accept_threshold` and `ambiguity_margin`. The pinned export currently has no `operating_point`: Milestone D calibration with `tools/voice_id_reference/eval_voice_id.py` on LibriSpeech and VoxConverse/AMI is still pending (see [the calibration steps](../recipes/voice-id/README.md#5-calibration-milestone-d--pending-external-datasets)). Single-clip VAD is measurement-only: `speech_ms` changes with `--vad-model`, the embedding does not.
+
 ### CPU-only transcription
 
 Cohere Transcribe 2.0 (Nano and Full) and OpenAI Whisper Large v3 / Large v3 Turbo run on x86-64 without a GPU. Add `--device cpu` to `transcribe` or `serve` to select the CPU explicitly (or omit `--device` on a host with no ASR-capable GPU for automatic CPU fallback). For a CPU-only build, run these commands from the repository root:
@@ -118,12 +150,20 @@ models:
   tts:
     path: ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice
     args: ["--cpu"]   # omit on Apple Silicon Metal
+  voice-id:
+    path: ./models/ecapa-tdnn-voxceleb   # standalone Voice ID HTTP server
+
 groups:
   audio:
     models: [cohere, tts]
     diarizer:         # optional; omit without a Nemotron-3-Diarization checkpoint
       path: ./models/Nemotron-3-Diarization
       attach_to: [cohere]
+    speaker_model:    # optional Voice ID attribution; needs `diarizer:` on the same group
+      path: ./models/ecapa-tdnn-voxceleb
+      attach_to: [cohere]
+  voice:
+    models: [voice-id]
 ```
 
 ```bash
@@ -145,7 +185,7 @@ curl -fsS http://127.0.0.1:8080/v1/audio/speech \
   --output welcome-http.wav
 ```
 
-For speaker labels, first check `GET /v1/models`: only when `capabilities.audio_diarization.supported` is `true` for `cohere`, change its transcription request to `-F response_format=diarized_json` (or `verbose_json` with `-F diarize=true`). Otherwise that request returns `400` before loading a group.
+For speaker labels, first check `GET /v1/models`: only when `capabilities.audio_diarization.supported` is `true` for `cohere`, change its transcription request to `-F response_format=diarized_json` (or `verbose_json` with `-F diarize=true`). Otherwise that request returns `400` before loading a group. With a group `speaker_model:` attached, the same check applies to `capabilities.voice_id` (`{"supported":true,"model_key":...,"dimension":192,"calibrated":false}`), and diarised transcriptions can add `-F identify_speakers=true -F "candidates=$(cat candidates.json)"`; the standalone `voice-id` model serves `POST /v1/audio/embeddings` and `POST /v1/audio/voiceprints/identify` (`32 MiB` cap, validated before any group switch). `--check` reports `speaker_model` attachments and copy counts too.
 
 `--check` reports diarizer attachments and copy counts without loading weights or binding the port. Proxy auto-attachment is validated on Apple Silicon Metal, AMD RDNA 3/3.5 and Intel Arc Vulkan (device 0), and NVIDIA Blackwell `sm_120a` and DGX Spark `sm_121a` (following `--device` and `LUNATIC_CUDA_DEVICE`). On a CPU-only host (or `--device cpu`) the diarizer is skipped (`"reason":"unsupported_backend"`) and ordinary ASR still works. Set inherited variables such as `LUNATIC_CUDA_DEVICE` in the parent shell before both `--check` and startup; there is no YAML environment field.
 

@@ -69,8 +69,11 @@ FBANK = {
     "std_norm": False,
 }
 
-# Milestone D fills the calibrated operating point (see docs/superpowers/specs/2026-12-25-voice-id-design.md):
+# Milestone D fills the calibrated operating point (see recipes/voice-id/README.md#5-calibration-milestone-d--pending-external-datasets):
 # {"accept_threshold": float, "ambiguity_margin": float, "min_speech_ms": int, "overlap_threshold": float}
+# It stays None until tools/voice_id_reference/eval_voice_id.py runs on LibriSpeech + VoxConverse/AMI;
+# without it, identify / identify_speakers fail closed with `model_uncalibrated` unless the caller
+# supplies BOTH accept_threshold and ambiguity_margin.
 OPERATING_POINT = None
 
 REQUIRED_TENSORS = [
