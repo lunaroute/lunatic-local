@@ -174,8 +174,13 @@ struct Q4QsaPrepArgs {
     int32_t batched;
     float rope_theta;
     float eps;
+    void* hot_k;
+    void* hot_v;
+    __half* hot_scales;
+    int32_t hot_cap;
+    int32_t _hot_pad;
 };
-static_assert(sizeof(Q4QsaPrepArgs) == 184, "Q4QsaPrepArgs size");
+static_assert(sizeof(Q4QsaPrepArgs) == 216, "Q4QsaPrepArgs size");
 
 struct Q4QsaAttendArgs {
     const bf16_t* q_in;
@@ -208,8 +213,13 @@ struct Q4QsaAttendArgs {
     int32_t num_splits;
     int32_t kv_fp8;
     int32_t batched;
+    const void* hot_k;
+    const void* hot_v;
+    const __half* hot_scales;
+    int32_t hot_cap;
+    int32_t _hot_pad;
 };
-static_assert(sizeof(Q4QsaAttendArgs) == 184, "Q4QsaAttendArgs size");
+static_assert(sizeof(Q4QsaAttendArgs) == 216, "Q4QsaAttendArgs size");
 
 struct Q4ShexpArgs {
     const void* w13_out;

@@ -83,12 +83,18 @@ LF_KERNEL(q4_qsa_prep_append, Q4QsaPrepArgs) {
     void* v_cache = a.v_cache;
     __half* kv_scales = a.kv_scales;
     float* idx_k_tail = a.idx_k_tail;
+    void* hot_k = a.hot_k;
+    void* hot_v = a.hot_v;
+    __half* hot_scales = a.hot_scales;
     if (a.batched) {
-        const uint64_t* sb = a.slot_kv_base + (int64_t)m * 5;
+        const uint64_t* sb = a.slot_kv_base + (int64_t)m * 8;
         k_cache = (void*)sb[0];
         v_cache = (void*)sb[1];
         kv_scales = (__half*)sb[2];
         idx_k_tail = (float*)sb[3];
+        hot_k = (void*)sb[5];
+        hot_v = (void*)sb[6];
+        hot_scales = (__half*)sb[7];
     }
 
     // B) K & V heads -> QK norm + RoPE(K) + append to KV cache (FP8 or BF16)
@@ -138,21 +144,42 @@ LF_KERNEL(q4_qsa_prep_append, Q4QsaPrepArgs) {
 
             float k_sc = fmaxf(k_amax / 448.f, 1e-6f);
             float v_sc = fmaxf(v_amax / 448.f, 1e-6f);
+            bool has_hot = (hot_k != nullptr && a.hot_cap > 0);
+            int hpos = has_hot ? (pos & (a.hot_cap - 1)) : 0;
             if (tid < hd) {
+                uint8_t kq = q4_e4m3_from_f32_sat(k_fin / k_sc);
+                uint8_t vq = q4_e4m3_from_f32_sat(v_fin / v_sc);
                 uint8_t* kd_p = ((uint8_t*)k_cache) + ((int64_t)pos * nkv + kh) * hd;
                 uint8_t* vd_p = ((uint8_t*)v_cache) + ((int64_t)pos * nkv + kh) * hd;
-                kd_p[tid] = q4_e4m3_from_f32_sat(k_fin / k_sc);
-                vd_p[tid] = q4_e4m3_from_f32_sat(v_fin / v_sc);
+                kd_p[tid] = kq;
+                vd_p[tid] = vq;
+                if (has_hot) {
+                    (((uint8_t*)hot_k) + ((int64_t)hpos * nkv + kh) * hd)[tid] = kq;
+                    (((uint8_t*)hot_v) + ((int64_t)hpos * nkv + kh) * hd)[tid] = vq;
+                }
             }
             if (tid == 0) {
-                kv_scales[(int64_t)pos * (2 * nkv) + kh] = __float2half_rn(k_sc);
-                kv_scales[(int64_t)pos * (2 * nkv) + nkv + kh] = __float2half_rn(v_sc);
+                __half ksh = __float2half_rn(k_sc);
+                __half vsh = __float2half_rn(v_sc);
+                kv_scales[(int64_t)pos * (2 * nkv) + kh] = ksh;
+                kv_scales[(int64_t)pos * (2 * nkv) + nkv + kh] = vsh;
+                if (has_hot && hot_scales != nullptr) {
+                    hot_scales[(int64_t)hpos * (2 * nkv) + kh] = ksh;
+                    hot_scales[(int64_t)hpos * (2 * nkv) + nkv + kh] = vsh;
+                }
             }
         } else if (tid < hd) {
+            bf16_t kb = lf_tobf(k_fin);
+            bf16_t vb = lf_tobf(v_fin);
             bf16_t* kd_p = ((bf16_t*)k_cache) + ((int64_t)pos * nkv + kh) * hd;
             bf16_t* vd_p = ((bf16_t*)v_cache) + ((int64_t)pos * nkv + kh) * hd;
-            kd_p[tid] = lf_tobf(k_fin);
-            vd_p[tid] = lf_tobf(v_fin);
+            kd_p[tid] = kb;
+            vd_p[tid] = vb;
+            if (hot_k != nullptr && a.hot_cap > 0) {
+                int hpos = pos & (a.hot_cap - 1);
+                (((bf16_t*)hot_k) + ((int64_t)hpos * nkv + kh) * hd)[tid] = kb;
+                (((bf16_t*)hot_v) + ((int64_t)hpos * nkv + kh) * hd)[tid] = vb;
+            }
         }
         lf_pdl_launch();
         return;
@@ -238,7 +265,7 @@ LF_KERNEL(q4_qsa_pool_update, Q4QsaPrepArgs) {
     uint8_t* idx_k_pool = a.idx_k_pool;
     __half* idx_k_pscale = a.idx_k_pscale;
     if (a.batched) {
-        const uint64_t* sb = a.slot_kv_base + (int64_t)m * 5;
+        const uint64_t* sb = a.slot_kv_base + (int64_t)m * 8;
         idx_k_tail = (const float*)sb[3];
         idx_k_pool = (uint8_t*)sb[4];
         auto scale_offset = (uint8_t*)a.idx_k_pscale - a.idx_k_pool;
@@ -339,7 +366,7 @@ LF_KERNEL(q4_qsa_indexer_score, Q4QsaAttendArgs) {
     const uint8_t* pool_ptr = a.idx_k_pool;
     const __half* psc_ptr = a.idx_k_pscale;
     if (a.batched) {
-        const uint64_t* sb = a.slot_kv_base + (int64_t)m * 5;
+        const uint64_t* sb = a.slot_kv_base + (int64_t)m * 8;
         pool_ptr = (const uint8_t*)sb[4];
         psc_ptr = (const __half*)(pool_ptr + (int64_t)a.scores_stride * a.idx_hd);
     }
@@ -680,12 +707,21 @@ LF_KERNEL(q4_qsa_attend_splitk, Q4QsaAttendArgs) {
     const void* k_cache = a.k_cache;
     const void* v_cache = a.v_cache;
     const __half* kv_scales = a.kv_scales;
+    const void* hot_k = a.hot_k;
+    const void* hot_v = a.hot_v;
+    const __half* hot_scales = a.hot_scales;
     if (a.batched) {
-        const uint64_t* sb = a.slot_kv_base + (int64_t)m * 5;
+        const uint64_t* sb = a.slot_kv_base + (int64_t)m * 8;
         k_cache = (const void*)sb[0];
         v_cache = (const void*)sb[1];
         kv_scales = (const __half*)sb[2];
+        hot_k = (const void*)sb[5];
+        hot_v = (const void*)sb[6];
+        hot_scales = (const __half*)sb[7];
     }
+    const int hot_mask = a.hot_cap - 1;
+    // 32-token guard band prevents any rejected adaptive DFlash2 verify block (`W <= 32`) from aliasing hot slots.
+    const int hot_floor = (hot_k != nullptr && a.hot_cap > 32) ? max(0, (pos + 32) - a.hot_cap) : 0x7fffffff;
 
     // Load Q[m, qh, lane*8 .. lane*8+7] * (1/sqrt(256)) into registers
     const float q_scale = rsqrtf((float)hd);
@@ -723,12 +759,17 @@ LF_KERNEL(q4_qsa_attend_splitk, Q4QsaAttendArgs) {
             int c16 = (tid & 15) * 16;
             if (r < cnt) {
                 int kv_pos = is_sparse ? sel_m[idx0 + r] : (idx0 + r);
-                int64_t off = ((int64_t)kv_pos * nkv + kh) * hd + c16;
-                *(uint4*)&s_k8[r][c16] = __ldg((const uint4*)(k_u8 + off));
-                *(uint4*)&s_v8[r][c16] = __ldg((const uint4*)(v_u8 + off));
+                bool in_hot = kv_pos >= hot_floor;
+                int p_eff = in_hot ? (kv_pos & hot_mask) : kv_pos;
+                int64_t off = ((int64_t)p_eff * nkv + kh) * hd + c16;
+                const uint8_t* kp_base = in_hot ? (const uint8_t*)hot_k : k_u8;
+                const uint8_t* vp_base = in_hot ? (const uint8_t*)hot_v : v_u8;
+                *(uint4*)&s_k8[r][c16] = __ldg((const uint4*)(kp_base + off));
+                *(uint4*)&s_v8[r][c16] = __ldg((const uint4*)(vp_base + off));
                 if ((tid & 15) == 0) {
-                    s_ksc[r] = __half2float(__ldg(kv_scales + (int64_t)kv_pos * (2 * nkv) + kh));
-                    s_vsc[r] = __half2float(__ldg(kv_scales + (int64_t)kv_pos * (2 * nkv) + nkv + kh));
+                    const __half* sp_base = in_hot ? hot_scales : kv_scales;
+                    s_ksc[r] = __half2float(__ldg(sp_base + (int64_t)p_eff * (2 * nkv) + kh));
+                    s_vsc[r] = __half2float(__ldg(sp_base + (int64_t)p_eff * (2 * nkv) + nkv + kh));
                 }
             }
             __syncthreads();
@@ -769,9 +810,13 @@ LF_KERNEL(q4_qsa_attend_splitk, Q4QsaAttendArgs) {
     } else {
         for (int idx = k_beg; idx < k_end; ++idx) {
             int kv_pos = is_sparse ? sel_m[idx] : idx;
-            int64_t off = ((int64_t)kv_pos * nkv + kh) * hd + lane * 8;
-            uint4 ku = __ldg((const uint4*)(k_bf + off));
-            uint4 vu = __ldg((const uint4*)(v_bf + off));
+            bool in_hot = kv_pos >= hot_floor;
+            int p_eff = in_hot ? (kv_pos & hot_mask) : kv_pos;
+            int64_t off = ((int64_t)p_eff * nkv + kh) * hd + lane * 8;
+            const bf16_t* kp_base = in_hot ? (const bf16_t*)hot_k : k_bf;
+            const bf16_t* vp_base = in_hot ? (const bf16_t*)hot_v : v_bf;
+            uint4 ku = __ldg((const uint4*)(kp_base + off));
+            uint4 vu = __ldg((const uint4*)(vp_base + off));
             const bf16_t* kb = (const bf16_t*)&ku;
             const bf16_t* vb = (const bf16_t*)&vu;
             float dot = 0.f;
@@ -1184,12 +1229,20 @@ LF_KERNEL(q4_qsa_attend_tc_splitk, Q4QsaAttendArgs) {
     const void* k_cache = a.k_cache;
     const void* v_cache = a.v_cache;
     const __half* kv_scales = a.kv_scales;
+    const void* hot_k = a.hot_k;
+    const void* hot_v = a.hot_v;
+    const __half* hot_scales = a.hot_scales;
     if (a.batched) {
-        const uint64_t* sb = a.slot_kv_base + (int64_t)m * 5;
+        const uint64_t* sb = a.slot_kv_base + (int64_t)m * 8;
         k_cache = (const void*)sb[0];
         v_cache = (const void*)sb[1];
         kv_scales = (const __half*)sb[2];
+        hot_k = (const void*)sb[5];
+        hot_v = (const void*)sb[6];
+        hot_scales = (const __half*)sb[7];
     }
+    const int hot_mask = a.hot_cap - 1;
+    const int hot_floor = (hot_k != nullptr && a.hot_cap > 32) ? max(0, (pos + 32) - a.hot_cap) : 0x7fffffff;
 
     // Load all 8 Q heads `[8, 256]` (scaled by `1/16`) into `s_q` (F16)
     const bf16_t* q_base = a.q_in + ((int64_t)m * nh + qh0) * hd;
@@ -1227,8 +1280,11 @@ LF_KERNEL(q4_qsa_attend_tc_splitk, Q4QsaAttendArgs) {
         if (tid < 32) {
             if (tid < cnt) {
                 int kv_pos = is_sparse ? sel_m[idx0 + tid] : (idx0 + tid);
-                s_ksc[tid] = __half2float(__ldg(kv_scales + (int64_t)kv_pos * (2 * nkv) + kh));
-                s_vsc[tid] = __half2float(__ldg(kv_scales + (int64_t)kv_pos * (2 * nkv) + nkv + kh));
+                bool in_hot = kv_pos >= hot_floor;
+                int p_eff = in_hot ? (kv_pos & hot_mask) : kv_pos;
+                const __half* sp_base = in_hot ? hot_scales : kv_scales;
+                s_ksc[tid] = __half2float(__ldg(sp_base + (int64_t)p_eff * (2 * nkv) + kh));
+                s_vsc[tid] = __half2float(__ldg(sp_base + (int64_t)p_eff * (2 * nkv) + nkv + kh));
             } else {
                 s_ksc[tid] = 0.f;
                 s_vsc[tid] = 0.f;
@@ -1240,9 +1296,13 @@ LF_KERNEL(q4_qsa_attend_tc_splitk, Q4QsaAttendArgs) {
             int c16 = (idx & 15) * 16;
             if (r < cnt) {
                 int kv_pos = is_sparse ? sel_m[idx0 + r] : (idx0 + r);
-                int64_t off = ((int64_t)kv_pos * nkv + kh) * hd + c16;
-                uint4 ku = __ldg((const uint4*)(k_u8 + off));
-                uint4 vu = __ldg((const uint4*)(v_u8 + off));
+                bool in_hot = kv_pos >= hot_floor;
+                int p_eff = in_hot ? (kv_pos & hot_mask) : kv_pos;
+                int64_t off = ((int64_t)p_eff * nkv + kh) * hd + c16;
+                const uint8_t* kp_base = in_hot ? (const uint8_t*)hot_k : k_u8;
+                const uint8_t* vp_base = in_hot ? (const uint8_t*)hot_v : v_u8;
+                uint4 ku = __ldg((const uint4*)(kp_base + off));
+                uint4 vu = __ldg((const uint4*)(vp_base + off));
                 const uint16_t* kp = (const uint16_t*)&ku;
                 const uint16_t* vp = (const uint16_t*)&vu;
                 uint4 kh0 = make_uint4(

@@ -613,6 +613,23 @@ pub(crate) fn effective_prefix_host_budget_after_host_kv(
     }
 }
 
+pub(crate) fn choose_gguf_prefill_stage_tok_cap(
+    use_host_kv: bool,
+    ctx_aligned: usize,
+    kv_tok_bytes: usize,
+    free_vram_after_all: usize,
+) -> usize {
+    if !use_host_kv || kv_tok_bytes == 0 {
+        return 0;
+    }
+    const RESERVE: usize = 256usize << 20;
+    const MAX_STAGE_BYTES: usize = 600usize << 20;
+    let avail = free_vram_after_all.saturating_sub(RESERVE).min(MAX_STAGE_BYTES);
+    let fit = (avail / kv_tok_bytes) & !31;
+    let cap = ctx_aligned.min(fit);
+    if cap >= 256 { cap } else { 0 }
+}
+
 /// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB),
 /// keep FP16 KV up to `128K` on `>= 80 GiB` cards (e.g. 96 GiB RTX PRO 6000),
 /// and keep `ctx > 8192` on 20–80 GiB cards.
@@ -3177,6 +3194,8 @@ pub struct Qwen4Cuda {
     ple_conv_bytes: usize,
     d_kv_cache: KvBuf,
     d_mtp_kv_cache: Option<KvBuf>,
+    d_kv_stage: Option<DeviceBuffer>,
+    kv_stage_tok_cap: usize,
     host_kv_enabled: bool,
     host_kv_bytes: usize,
     d_idx_raw: DeviceBuffer,
@@ -4694,6 +4713,25 @@ impl Qwen4Cuda {
             );
         }
 
+        let free_post_prefix = ctx.mem_info().unwrap_or((0, 0)).0;
+        let kv_stage_tok_cap = if env_flag("LUNATIC_NO_KV_PREFILL_STAGE") {
+            0
+        } else {
+            choose_gguf_prefill_stage_tok_cap(use_host_kv, ctx_aligned, kv_tok_bytes, free_post_prefix)
+        };
+        let d_kv_stage = if kv_stage_tok_cap > 0 {
+            DeviceBuffer::alloc(&ctx, kv_stage_tok_cap * kv_tok_bytes).ok()
+        } else {
+            None
+        };
+        let kv_stage_tok_cap = if d_kv_stage.is_some() { kv_stage_tok_cap } else { 0 };
+        if use_host_kv && kv_stage_tok_cap > 0 && tp_ep.as_ref().map_or(true, |e| e.rank == 0) && pp.is_first() {
+            eprintln!(
+                "Qwen4Cuda(GGUF): host_kv prefill_stage={kv_stage_tok_cap} tok/layer ({:.0} MiB VRAM)",
+                (kv_stage_tok_cap * kv_tok_bytes) as f64 / (1u64 << 20) as f64,
+            );
+        }
+
         let stream_aux = Stream::new(&ctx, 0)?;
         let ple_stream = Stream::new(&ctx, 0)?;
         let ev_fork = Event::new_disable_timing(&ctx)?;
@@ -4743,6 +4781,8 @@ impl Qwen4Cuda {
             ple_conv_bytes,
             d_kv_cache,
             d_mtp_kv_cache,
+            d_kv_stage,
+            kv_stage_tok_cap,
             host_kv_enabled: use_host_kv,
             host_kv_bytes,
             d_idx_raw,
@@ -6719,6 +6759,21 @@ impl Qwen4Cuda {
                     && gqa_rep <= 16
                     && self.kernels.sm.has_imma_s8()
                     && std::env::var("LUNATIC_QSA_SPARSE_TC").ok().as_deref() != Some("0");
+                let mut qa_attn = qa_prep;
+                // During non-graphed prefill (`m > 16`), stage this single layer's `[0..staged_len)` into VRAM
+                // to eliminate 6x PCIe read amplification across query rows (zero kernel edits: `layer = 0`).
+                if self.host_kv_enabled && !kv_only && m > 16 && (dense_tc || sparse_tc) {
+                    let staged_len = self.tok_hist.len() + m;
+                    let tok_bytes = 2 * (nkv as usize) * if self.kv_q8 { 68 } else { (hd as usize) / 2 } * 4;
+                    if let Some(ref stage) = self.d_kv_stage {
+                        if staged_len <= self.kv_stage_tok_cap && staged_len * tok_bytes <= stage.len() {
+                            let src_ptr = kv_cache_ptr + (kv_layer_idx * self.ctx_cap * tok_bytes) as u64;
+                            copy_uva_async(stage.ptr(), src_ptr, staged_len * tok_bytes, &self.stream)?;
+                            qa_attn.kv_cache = stage.ptr();
+                            qa_attn.layer = 0;
+                        }
+                    }
+                }
                 let t_qa = mark(&mut prof)?;
                 unsafe {
                     let red_k = if use_qsa_red_fast && eff_split_k <= 64 {
@@ -6727,7 +6782,7 @@ impl Qwen4Cuda {
                         "q4_qsa_attn_reduce_gate_q8"
                     };
                     if dense_tc {
-                        self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
+                        self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa_attn)?;
                     } else if sparse_tc {
                         let sparse_k = if gqa_rep > 8 {
                             "q4_qsa_prefill_sparse_tc_gqa12"
@@ -6736,7 +6791,7 @@ impl Qwen4Cuda {
                         } else {
                             "q4_qsa_sparse_prefill_tc"
                         };
-                        self.kernels.launch(sparse_k, &LaunchConfig::new([nkv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
+                        self.kernels.launch(sparse_k, &LaunchConfig::new([nkv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut qa_attn)?;
                     } else if gqa_rep <= 8 {
                         let qsa_k = if std::env::var("LUNATIC_QSA_ATTN_V3").ok().as_deref() != Some("0") {
                             "q4_qsa_decode_gqa_part_v3"
@@ -11579,5 +11634,19 @@ mod tests {
             effective_prefix_host_budget_after_host_kv(4 * GIB, 12 * GIB, false, 11 * GIB),
             4 * GIB
         );
+    }
+
+    #[test]
+    fn gguf_prefill_stage_cap_fits_256k_on_16gb_card_and_disables_when_vram_kv() {
+        const MIB: usize = 1usize << 20;
+        let kv_tok_bytes = 2 * 2 * 68 * 4; // 1,088 B/tok Q8_0
+        assert_eq!(choose_gguf_prefill_stage_tok_cap(false, 262_144, kv_tok_bytes, 2048 * MIB), 0);
+        // 1x 5060 Ti @ 256K has ~1,100 MiB free -> 272 MiB 1-layer staging covers full 262,144 tokens!
+        assert_eq!(
+            choose_gguf_prefill_stage_tok_cap(true, 262_144, kv_tok_bytes, 1100 * MIB),
+            262_144
+        );
+        // Very tight card (200 MiB free) -> 0 (falls back cleanly to direct UVA)
+        assert_eq!(choose_gguf_prefill_stage_tok_cap(true, 262_144, kv_tok_bytes, 200 * MIB), 0);
     }
 }

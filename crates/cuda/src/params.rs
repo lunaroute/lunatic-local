@@ -1805,8 +1805,13 @@ pub struct Q4QsaPrepArgs {
     pub batched: i32,
     pub rope_theta: f32,
     pub eps: f32,
+    pub hot_k: DPtr,
+    pub hot_v: DPtr,
+    pub hot_scales: DPtr,
+    pub hot_cap: i32,
+    pub _hot_pad: i32,
 }
-const _: () = assert!(std::mem::size_of::<Q4QsaPrepArgs>() == 184);
+const _: () = assert!(std::mem::size_of::<Q4QsaPrepArgs>() == 216);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1825,7 +1830,7 @@ pub struct Q4QsaAttendArgs {
     pub split_lse: DPtr,    // f32* [M, nh, num_splits, 2] (max, sum)
     pub split_acc: DPtr,    // f32* [M, nh, num_splits, hd]
     pub d_pos: DPtr,        // const i32* (0 = use start_pos; or slot_pos [M] when batched!=0)
-    pub slot_kv_base: DPtr, // const u64* [M * 5] when batched!=0
+    pub slot_kv_base: DPtr, // const u64* [M * 8] when batched!=0
     pub out_bf16: DPtr,     // bf16* [M, nh * hd]
     pub m: i32,
     pub start_pos: i32,
@@ -1841,8 +1846,13 @@ pub struct Q4QsaAttendArgs {
     pub num_splits: i32,
     pub kv_fp8: i32,
     pub batched: i32,
+    pub hot_k: DPtr,
+    pub hot_v: DPtr,
+    pub hot_scales: DPtr,
+    pub hot_cap: i32,
+    pub _hot_pad: i32,
 }
-const _: () = assert!(std::mem::size_of::<Q4QsaAttendArgs>() == 184);
+const _: () = assert!(std::mem::size_of::<Q4QsaAttendArgs>() == 216);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

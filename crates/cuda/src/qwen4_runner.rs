@@ -122,6 +122,63 @@ fn hf_num_slots() -> usize {
         .clamp(1, MAX_BATCH_SLOTS)
 }
 
+/// Choose per-slot write-through VRAM hot-ring token capacity (power of 2, or 0 to disable)
+/// when UVA host-RAM KV is active. Keeps recent tokens L2-cached in VRAM without breaking CUDA Graphs.
+pub(crate) fn choose_hf_hot_cap(
+    use_host_kv: bool,
+    slot_ctx_cap: usize,
+    n_slots: usize,
+    kv_only_bytes_per_tok: usize,
+    free_vram_after_ple: usize,
+    override_cap: Option<usize>,
+) -> usize {
+    if !use_host_kv || kv_only_bytes_per_tok == 0 || n_slots == 0 {
+        return 0;
+    }
+    if let Some(ov) = override_cap {
+        if ov < 64 {
+            return 0;
+        }
+        let p = ov.next_power_of_two().min(16_384);
+        let need = n_slots.saturating_mul(p).saturating_mul(kv_only_bytes_per_tok);
+        return if need <= free_vram_after_ple.saturating_sub(512usize << 20) { p } else { 0 };
+    }
+    // Keep at least 1.5 GiB VRAM for scratch, 1-layer prefill staging, and CUDA graphs,
+    // and spend at most half of the remaining free VRAM on the write-through hot ring.
+    const RESERVE: usize = 1536usize << 20;
+    let budget = free_vram_after_ple.saturating_sub(RESERVE) / 2;
+    let max_useful = slot_ctx_cap.next_power_of_two().min(4096);
+    for cand in [4096usize, 2048, 1024] {
+        if cand > max_useful {
+            continue;
+        }
+        let need = n_slots.saturating_mul(cand).saturating_mul(kv_only_bytes_per_tok);
+        if need <= budget {
+            return cand;
+        }
+    }
+    0
+}
+
+/// Choose single-layer shared VRAM prefill staging capacity (tokens) when UVA host-RAM KV is active.
+/// Staging one QSA layer (1/10th of KV) into VRAM before prefill attention eliminates 6x PCIe read amplification.
+pub(crate) fn choose_prefill_stage_tok_cap(
+    use_host_kv: bool,
+    slot_ctx_cap: usize,
+    one_layer_bytes_per_tok: usize,
+    free_vram_after_hot: usize,
+) -> usize {
+    if !use_host_kv || one_layer_bytes_per_tok == 0 {
+        return 0;
+    }
+    const RESERVE: usize = 1024usize << 20;
+    const MAX_STAGE_BYTES: usize = 1200usize << 20;
+    let avail = free_vram_after_hot.saturating_sub(RESERVE).min(MAX_STAGE_BYTES);
+    let fit = (avail / one_layer_bytes_per_tok) & !63;
+    let cap = slot_ctx_cap.min(fit);
+    if cap >= 256 { cap } else { 0 }
+}
+
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum VerifyHead {
     Greedy,
@@ -357,6 +414,9 @@ struct QsaSlotBufs {
     k_cache: KvBuf,
     v_cache: KvBuf,
     kv_scales: KvBuf,
+    hot_k: Option<DeviceBuffer>,
+    hot_v: Option<DeviceBuffer>,
+    hot_scales: Option<DeviceBuffer>,
     idx_k_tail: DeviceBuffer,
     idx_k_pool_and_sc: DeviceBuffer, // [max_pools * idx_hd (u8) | max_pools * 2 (f16)]
 }
@@ -489,11 +549,11 @@ struct Qwen4Scratch {
     b_table_ple: DeviceBuffer,     // u64 [max_slots]
     b_table_gdn_s: DeviceBuffer,   // u64 [n_gdn * max_slots]
     b_table_gdn_c: DeviceBuffer,   // u64 [n_gdn * max_slots]
-    b_table_qsa: DeviceBuffer,     // u64 [n_qsa * max_slots * 5]
+    b_table_qsa: DeviceBuffer,     // u64 [n_qsa * max_slots * 8]
     b_out_ple: DeviceBuffer,       // u64 [MAX_BATCH_SLOTS]
     b_out_gdn_s: DeviceBuffer,     // u64 [n_gdn * MAX_BATCH_SLOTS]
     b_out_gdn_c: DeviceBuffer,     // u64 [n_gdn * MAX_BATCH_SLOTS]
-    b_out_qsa: DeviceBuffer,       // u64 [n_qsa * MAX_BATCH_SLOTS * 5]
+    b_out_qsa: DeviceBuffer,       // u64 [n_qsa * MAX_BATCH_SLOTS * 8]
     max_pools: usize,
     qsa_scores_rows: usize,
     logits_cap: usize,
@@ -542,6 +602,11 @@ pub struct Qwen4Cuda {
     vram_used: usize,
     host_kv_enabled: bool,
     host_kv_bytes: usize,
+    hot_cap: usize,
+    prefill_stage_tok_cap: usize,
+    prefill_stage_k: Option<DeviceBuffer>,
+    prefill_stage_v: Option<DeviceBuffer>,
+    prefill_stage_sc: Option<DeviceBuffer>,
 }
 
 impl Qwen4Cuda {
@@ -949,6 +1014,9 @@ impl Qwen4Cuda {
                     k_cache,
                     v_cache,
                     kv_scales,
+                    hot_k: None,
+                    hot_v: None,
+                    hot_scales: None,
                     idx_k_tail,
                     idx_k_pool_and_sc,
                 });
@@ -990,11 +1058,67 @@ impl Qwen4Cuda {
             }
         }
 
+        // Allocate optional write-through VRAM hot ring & 1-layer prefill staging buffer when UVA host KV is active.
+        let hot_override = std::env::var("LUNATIC_HOST_KV_HOT_CAP")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let free_after_ple = ctx.memory_for_slots().unwrap_or(0);
+        let hot_cap = choose_hf_hot_cap(
+            use_host_kv,
+            slot_ctx_cap,
+            n_slots,
+            kv_only_bytes_per_tok,
+            free_after_ple,
+            hot_override,
+        );
+        if hot_cap > 0 {
+            let hk_len = hot_cap * cfg.qsa_kv_dim() * kv_elem;
+            let hsc_len = if kv_fp8 { hot_cap * 2 * cfg.num_key_value_heads * 2 } else { 16 };
+            for s in &mut slots {
+                for q in &mut s.qsa {
+                    q.hot_k = Some(DeviceBuffer::alloc(&ctx, hk_len)?);
+                    q.hot_v = Some(DeviceBuffer::alloc(&ctx, hk_len)?);
+                    q.hot_scales = if kv_fp8 {
+                        Some(DeviceBuffer::alloc(&ctx, hsc_len)?)
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
+        let one_layer_bytes_per_tok = 2 * cfg.qsa_kv_dim() * kv_elem
+            + if kv_fp8 { 2 * cfg.num_key_value_heads * 2 } else { 0 };
+        let free_after_hot = ctx.memory_for_slots().unwrap_or(0);
+        let prefill_stage_tok_cap = if env_flag("LUNATIC_NO_KV_PREFILL_STAGE") {
+            0
+        } else {
+            choose_prefill_stage_tok_cap(use_host_kv, slot_ctx_cap, one_layer_bytes_per_tok, free_after_hot)
+        };
+        let (prefill_stage_k, prefill_stage_v, prefill_stage_sc) = if prefill_stage_tok_cap > 0 {
+            let sk = DeviceBuffer::alloc(&ctx, prefill_stage_tok_cap * cfg.qsa_kv_dim() * kv_elem)?;
+            let sv = DeviceBuffer::alloc(&ctx, prefill_stage_tok_cap * cfg.qsa_kv_dim() * kv_elem)?;
+            let ssc = if kv_fp8 {
+                Some(DeviceBuffer::alloc(&ctx, prefill_stage_tok_cap * 2 * cfg.num_key_value_heads * 2)?)
+            } else {
+                None
+            };
+            (Some(sk), Some(sv), ssc)
+        } else {
+            (None, None, None)
+        };
+        if use_host_kv && tp_ep.as_ref().map_or(true, |e| e.rank == 0) && (hot_cap > 0 || prefill_stage_tok_cap > 0) {
+            eprintln!(
+                "Qwen4Cuda(HF): host_kv tiering hot_ring={hot_cap} tok/slot ({:.2} GiB VRAM), prefill_stage={prefill_stage_tok_cap} tok/layer ({:.0} MiB VRAM)",
+                (n_slots * hot_cap * kv_only_bytes_per_tok) as f64 / (1u64 << 30) as f64,
+                (prefill_stage_tok_cap * one_layer_bytes_per_tok) as f64 / (1u64 << 20) as f64,
+            );
+        }
+
         // Build slot pointer tables on device
         let mut h_ple = Vec::with_capacity(n_slots);
         let mut h_gdn_s = Vec::with_capacity(n_gdn * n_slots);
         let mut h_gdn_c = Vec::with_capacity(n_gdn * n_slots);
-        let mut h_qsa = Vec::with_capacity(n_qsa * n_slots * 5);
+        let mut h_qsa = Vec::with_capacity(n_qsa * n_slots * 8);
         for s in &slots {
             h_ple.push(s.ple_hist.ptr());
         }
@@ -1011,6 +1135,9 @@ impl Qwen4Cuda {
                 h_qsa.push(s.qsa[l].kv_scales.ptr());
                 h_qsa.push(s.qsa[l].idx_k_tail.ptr());
                 h_qsa.push(s.qsa[l].idx_k_pool_and_sc.ptr());
+                h_qsa.push(s.qsa[l].hot_k.as_ref().map_or(0, |b| b.ptr()));
+                h_qsa.push(s.qsa[l].hot_v.as_ref().map_or(0, |b| b.ptr()));
+                h_qsa.push(s.qsa[l].hot_scales.as_ref().map_or(0, |b| b.ptr()));
             }
         }
         let s0_gdn_s: Vec<u64> = (0..n_gdn).map(|l| slots[0].gdn[l].ssm_state.ptr()).collect();
@@ -1141,7 +1268,7 @@ impl Qwen4Cuda {
             b_out_ple: DeviceBuffer::alloc(&ctx, MAX_BATCH_SLOTS * 8)?,
             b_out_gdn_s: DeviceBuffer::alloc(&ctx, n_gdn * MAX_BATCH_SLOTS * 8)?,
             b_out_gdn_c: DeviceBuffer::alloc(&ctx, n_gdn * MAX_BATCH_SLOTS * 8)?,
-            b_out_qsa: DeviceBuffer::alloc(&ctx, n_qsa * max_spec_m * 5 * 8)?,
+            b_out_qsa: DeviceBuffer::alloc(&ctx, n_qsa * max_spec_m * 8 * 8)?,
             max_pools,
             qsa_scores_rows,
             logits_cap,
@@ -1201,6 +1328,11 @@ impl Qwen4Cuda {
             vram_used,
             host_kv_enabled: use_host_kv,
             host_kv_bytes,
+            hot_cap,
+            prefill_stage_tok_cap,
+            prefill_stage_k,
+            prefill_stage_v,
+            prefill_stage_sc,
         })
     }
 
@@ -2150,6 +2282,9 @@ impl Qwen4Cuda {
                     let pscale_ptr = pool_ptr + (self.scratch.max_pools * ihd) as u64;
                     let tail_cap = qs.idx_k_tail.len() / (ihd * std::mem::size_of::<f32>());
 
+                    let hot_k_ptr = qs.hot_k.as_ref().map_or(0, |b| b.ptr());
+                    let hot_v_ptr = qs.hot_v.as_ref().map_or(0, |b| b.ptr());
+                    let hot_sc_ptr = qs.hot_scales.as_ref().map_or(0, |b| b.ptr());
                     let mut qp = Q4QsaPrepArgs {
                         qkv_idx: self.scratch.qsa_pack.ptr(),
                         q_norm: qw.q_norm.ptr(),
@@ -2167,7 +2302,7 @@ impl Qwen4Cuda {
                         idx_q_out: self.scratch.qsa_idx_q.ptr(),
                         d_pos: if batched { self.scratch.b_slot_pos.ptr() } else { d_pos },
                         slot_kv_base: if batched {
-                            self.scratch.b_out_qsa.ptr() + (qsa_idx * m * 5 * 8) as u64
+                            self.scratch.b_out_qsa.ptr() + (qsa_idx * m * 8 * 8) as u64
                         } else {
                             0
                         },
@@ -2185,6 +2320,11 @@ impl Qwen4Cuda {
                         batched: i32::from(batched),
                         rope_theta: self.cfg.rope_theta,
                         eps: self.cfg.rms_norm_eps,
+                        hot_k: hot_k_ptr,
+                        hot_v: hot_v_ptr,
+                        hot_scales: hot_sc_ptr,
+                        hot_cap: self.hot_cap as i32,
+                        _hot_pad: 0,
                     };
                     let mut lcfg_qp = LaunchConfig::new([(nh + nkv + inh + 1) as u32, m as u32, 1], [256, 1, 1], &self.stream);
                     lcfg_qp.pdl = use_pdl;
@@ -2193,6 +2333,38 @@ impl Qwen4Cuda {
                     let mut lcfg_pu = LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &self.stream);
                     lcfg_pu.pdl = use_pdl;
                     unsafe { self.kernels.launch("q4_qsa_pool_update", &lcfg_pu, &mut qp)? };
+
+                    // During non-graphed prefill (`m > 16`), eliminate uncached PCIe read amplification by
+                    // reading directly from `hot_k/v/sc` when `[0..end_pos)` fits inside the hot ring (zero copy!),
+                    // or staging `[0..end_pos)` of this single layer into the shared VRAM staging buffer via `copy_uva_async`.
+                    let (attn_k_ptr, attn_v_ptr, attn_sc_ptr, attn_hot_k, attn_hot_v, attn_hot_sc, attn_hot_cap) =
+                        if self.host_kv_enabled && !batched && d_pos == 0 && m > 16 {
+                            let end_pos = start_pos + m;
+                            if self.hot_cap > 0 && end_pos <= self.hot_cap && hot_k_ptr != 0 {
+                                (hot_k_ptr, hot_v_ptr, hot_sc_ptr, 0, 0, 0, 0i32)
+                            } else if end_pos <= self.prefill_stage_tok_cap {
+                                if let (Some(sk), Some(sv)) = (self.prefill_stage_k.as_ref(), self.prefill_stage_v.as_ref()) {
+                                    let kv_elem = if self.opts.kv_fp8 { 1usize } else { 2usize };
+                                    let kv_bytes = end_pos * nkv * hd * kv_elem;
+                                    crate::runtime::copy_uva_async(sk.ptr(), qs.k_cache.ptr(), kv_bytes, &self.stream)?;
+                                    crate::runtime::copy_uva_async(sv.ptr(), qs.v_cache.ptr(), kv_bytes, &self.stream)?;
+                                    let sc_ptr = if let Some(ssc) = self.prefill_stage_sc.as_ref() {
+                                        let sc_bytes = end_pos * 2 * nkv * 2;
+                                        crate::runtime::copy_uva_async(ssc.ptr(), qs.kv_scales.ptr(), sc_bytes, &self.stream)?;
+                                        ssc.ptr()
+                                    } else {
+                                        qs.kv_scales.ptr()
+                                    };
+                                    (sk.ptr(), sv.ptr(), sc_ptr, 0, 0, 0, 0i32)
+                                } else {
+                                    (qs.k_cache.ptr(), qs.v_cache.ptr(), qs.kv_scales.ptr(), hot_k_ptr, hot_v_ptr, hot_sc_ptr, self.hot_cap as i32)
+                                }
+                            } else {
+                                (qs.k_cache.ptr(), qs.v_cache.ptr(), qs.kv_scales.ptr(), hot_k_ptr, hot_v_ptr, hot_sc_ptr, self.hot_cap as i32)
+                            }
+                        } else {
+                            (qs.k_cache.ptr(), qs.v_cache.ptr(), qs.kv_scales.ptr(), hot_k_ptr, hot_v_ptr, hot_sc_ptr, self.hot_cap as i32)
+                        };
 
                     // Fast Tensor-Core FlashAttention-2 prefill for dense causal prefix (`pos < indexer_budget`)!
                     let dense_m = if !batched && d_pos == 0 && hd == 256 && start_pos < self.cfg.indexer_budget {
@@ -2206,9 +2378,9 @@ impl Qwen4Cuda {
                             q_in: self.scratch.qsa_q.ptr(),
                             gate_in: self.scratch.qsa_gate.ptr(),
                             idx_q_in: 0,
-                            k_cache: qs.k_cache.ptr(),
-                            v_cache: qs.v_cache.ptr(),
-                            kv_scales: qs.kv_scales.ptr(),
+                            k_cache: attn_k_ptr,
+                            v_cache: attn_v_ptr,
+                            kv_scales: attn_sc_ptr,
                             idx_k_pool: 0,
                             idx_k_pscale: 0,
                             pool_scores: 0,
@@ -2233,6 +2405,11 @@ impl Qwen4Cuda {
                             num_splits: 1,
                             kv_fp8: i32::from(self.opts.kv_fp8),
                             batched: 0,
+                            hot_k: 0,
+                            hot_v: 0,
+                            hot_scales: 0,
+                            hot_cap: 0,
+                            _hot_pad: 0,
                         };
                         let mut lcfg_fa = LaunchConfig::new([nh as u32, (dense_m as u32).div_ceil(64), 1], [128, 1, 1], &self.stream);
                         lcfg_fa.pdl = use_pdl;
@@ -2265,9 +2442,9 @@ impl Qwen4Cuda {
                             q_in: self.scratch.qsa_q.ptr() + (sub0 * nh * hd * 2) as u64,
                             gate_in: self.scratch.qsa_gate.ptr() + (sub0 * nh * hd * 2) as u64,
                             idx_q_in: self.scratch.qsa_idx_q.ptr() + (sub0 * inh * ihd * 2) as u64,
-                            k_cache: qs.k_cache.ptr(),
-                            v_cache: qs.v_cache.ptr(),
-                            kv_scales: qs.kv_scales.ptr(),
+                            k_cache: attn_k_ptr,
+                            v_cache: attn_v_ptr,
+                            kv_scales: attn_sc_ptr,
                             idx_k_pool: pool_ptr,
                             idx_k_pscale: pscale_ptr,
                             pool_scores: self.scratch.qsa_pool_scores.ptr(),
@@ -2281,7 +2458,7 @@ impl Qwen4Cuda {
                                 d_pos
                             },
                             slot_kv_base: if batched {
-                                self.scratch.b_out_qsa.ptr() + ((qsa_idx * m + sub0) * 5 * 8) as u64
+                                self.scratch.b_out_qsa.ptr() + ((qsa_idx * m + sub0) * 8 * 8) as u64
                             } else {
                                 0
                             },
@@ -2300,6 +2477,11 @@ impl Qwen4Cuda {
                             num_splits: num_splits as i32,
                             kv_fp8: i32::from(self.opts.kv_fp8),
                             batched: i32::from(batched),
+                            hot_k: attn_hot_k,
+                            hot_v: attn_hot_v,
+                            hot_scales: attn_hot_sc,
+                            hot_cap: attn_hot_cap,
+                            _hot_pad: 0,
                         };
 
                         if !force_dense_qsa && (max_pools_vis > top_pools || d_pos != 0 || batched) {
@@ -2756,6 +2938,45 @@ impl Qwen4Cuda {
             slot.pos = hit;
             slot.suffix.clear();
             self.suffix.clear();
+            // Refresh write-through VRAM hot ring from cold UVA host KV on prefix rollback so
+            // positions overwritten after `hit` during an earlier turn cannot leak stale hot entries.
+            if self.host_kv_enabled && self.hot_cap > 0 && hit > 0 {
+                let lo = hit.saturating_sub(self.hot_cap);
+                let mask = self.hot_cap - 1;
+                let kv_elem = if self.opts.kv_fp8 { 1usize } else { 2usize };
+                let kv_row = self.cfg.qsa_kv_dim() * kv_elem;
+                let sc_row = 2 * self.cfg.num_key_value_heads * 2;
+                let mut cur = lo;
+                while cur < hit {
+                    let ring_off = cur & mask;
+                    let take = (hit - cur).min(self.hot_cap - ring_off);
+                    for q in &self.slots[0].qsa {
+                        if let (Some(hk), Some(hv)) = (q.hot_k.as_ref(), q.hot_v.as_ref()) {
+                            crate::runtime::copy_uva_async(
+                                hk.ptr() + (ring_off * kv_row) as u64,
+                                q.k_cache.ptr() + (cur * kv_row) as u64,
+                                take * kv_row,
+                                &self.stream,
+                            )?;
+                            crate::runtime::copy_uva_async(
+                                hv.ptr() + (ring_off * kv_row) as u64,
+                                q.v_cache.ptr() + (cur * kv_row) as u64,
+                                take * kv_row,
+                                &self.stream,
+                            )?;
+                            if let Some(hsc) = q.hot_scales.as_ref() {
+                                crate::runtime::copy_uva_async(
+                                    hsc.ptr() + (ring_off * sc_row) as u64,
+                                    q.kv_scales.ptr() + (cur * sc_row) as u64,
+                                    take * sc_row,
+                                    &self.stream,
+                                )?;
+                            }
+                        }
+                    }
+                    cur += take;
+                }
+            }
         } else {
             self.reset()?;
         }
@@ -3366,6 +3587,24 @@ impl Qwen4Cuda {
                     sc_bytes,
                     &self.stream,
                 )?;
+            }
+            if let (Some(dk), Some(sk)) = (
+                self.slots[dst].qsa[l].hot_k.as_ref(),
+                self.slots[src].qsa[l].hot_k.as_ref(),
+            ) {
+                crate::runtime::copy_dtod_async(dk.ptr(), sk.ptr(), sk.len(), &self.stream)?;
+            }
+            if let (Some(dv), Some(sv)) = (
+                self.slots[dst].qsa[l].hot_v.as_ref(),
+                self.slots[src].qsa[l].hot_v.as_ref(),
+            ) {
+                crate::runtime::copy_dtod_async(dv.ptr(), sv.ptr(), sv.len(), &self.stream)?;
+            }
+            if let (Some(ds), Some(ss)) = (
+                self.slots[dst].qsa[l].hot_scales.as_ref(),
+                self.slots[src].qsa[l].hot_scales.as_ref(),
+            ) {
+                crate::runtime::copy_dtod_async(ds.ptr(), ss.ptr(), ss.len(), &self.stream)?;
             }
             crate::runtime::copy_dtod_async(
                 self.slots[dst].qsa[l].idx_k_tail.ptr(),
@@ -4104,5 +4343,30 @@ mod tests {
         assert_eq!(p0, p1);
         assert!(p0.use_host_kv);
         assert_eq!(p0.slot_ctx_cap, 524_288);
+    }
+
+    #[test]
+    fn hf_hot_ring_and_prefill_stage_sizing_respects_vram_and_overrides() {
+        const GIB: usize = 1usize << 30;
+        let kv_per_tok = 10 * (2 * 512 + 8); // 10,320 B/tok
+        let one_layer_per_tok = 2 * 512 + 8; // 1,032 B/tok
+        // Disabled when not using host KV
+        assert_eq!(choose_hf_hot_cap(false, 65_536, 64, kv_per_tok, 40 * GIB, None), 0);
+        // PRO 6000 64-slot 128K with 40 GiB free VRAM after PLE -> picks full 4096 hot ring (2.52 GiB)
+        assert_eq!(choose_hf_hot_cap(true, 131_072, 64, kv_per_tok, 40 * GIB, None), 4096);
+        // RTX 5090 64-slot 64K with 6 GiB free VRAM -> picks 2048 hot ring (1.26 GiB <= (6-1.5)/2 = 2.25 GiB)
+        assert_eq!(choose_hf_hot_cap(true, 65_536, 64, kv_per_tok, 6 * GIB, None), 2048);
+        // Very tight VRAM (1.2 GiB free) -> 0 (no hot ring, avoids OOM)
+        assert_eq!(choose_hf_hot_cap(true, 65_536, 64, kv_per_tok, 1200 << 20, None), 0);
+        // Explicit override = 0 disables hot ring
+        assert_eq!(choose_hf_hot_cap(true, 65_536, 1, kv_per_tok, 40 * GIB, Some(0)), 0);
+        // Prefill 1-layer staging on PRO 6000 @ 1M -> covers full 1M (1.01 GiB <= 1200 MiB cap)
+        assert_eq!(
+            choose_prefill_stage_tok_cap(true, 1_048_576, one_layer_per_tok, 30 * GIB),
+            1_048_576
+        );
+        // Prefill 1-layer staging on tight card (1.5 GiB free -> 512 MiB avail -> ~500K tok)
+        let st = choose_prefill_stage_tok_cap(true, 1_048_576, one_layer_per_tok, 1536 << 20);
+        assert!(st >= 450_000 && st <= 524_288 && st % 64 == 0);
     }
 }

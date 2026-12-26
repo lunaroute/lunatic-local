@@ -78,6 +78,56 @@ fn qwen4_hf_uva_host_kv_matches_vram_exact() -> Result<()> {
         );
     }
 
+    // 1b. Exercise hot-ring wrap-around (`hot_cap=128` on a ~300-token prompt) + prefill staging + prefix rollback!
+    {
+        let hay = tok.encode("Telemetry log entry: Subsystem thermal nominal at 41.2C, coolant pressure 2.4 bar, bus voltage 12.08V, CRC parity verified.\n")?;
+        let mut long_p = tok.tokenize_segment("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n", true)?;
+        let tail = tok.tokenize_segment("\nSummarize the bus voltage and coolant pressure in one sentence.<|im_end|>\n<|im_start|>assistant\n<think></think>", true)?;
+        while long_p.len() + tail.len() < 320 {
+            long_p.extend_from_slice(&hay[..hay.len().min(320 - tail.len() - long_p.len())]);
+        }
+        long_p.extend_from_slice(&tail);
+
+        let run_wrap = |mode: HostKvMode| -> Result<(Vec<u32>, Vec<u32>)> {
+            unsafe {
+                std::env::set_var("LUNATIC_SLOTS", "1");
+                std::env::set_var("LUNATIC_HOST_KV_HOT_CAP", "128");
+            }
+            let mut opts = cuda::CudaOpts::fast(draft.is_some());
+            opts.host_kv_mode = mode;
+            let mut r = cuda::Qwen4Cuda::open(&dir, draft.as_deref(), 4096, 128, opts)?;
+            r.reset()?;
+            let mut o1 = Vec::new();
+            let _ = r.generate_stream(&long_p, 48, None, &mut |t| {
+                if t == tok.eos() || tok.extra_stops().contains(&t) { return false; }
+                o1.push(t);
+                true
+            })?;
+            // Turn 2 shares the chunk-aligned prefix (exercises `begin_prompt` hot-ring refresh on rollback!)
+            let mut p2 = long_p[..256].to_vec();
+            p2.extend_from_slice(&tok.tokenize_segment("\nWhat was the temperature in Celsius?<|im_end|>\n<|im_start|>assistant\n<think></think>", true)?);
+            let mut o2 = Vec::new();
+            let _ = r.generate_stream(&p2, 32, None, &mut |t| {
+                if t == tok.eos() || tok.extra_stops().contains(&t) { return false; }
+                o2.push(t);
+                true
+            })?;
+            unsafe { std::env::remove_var("LUNATIC_HOST_KV_HOT_CAP") };
+            Ok((o1, o2))
+        };
+
+        let (v1, v2) = run_wrap(HostKvMode::ForceOff)?;
+        let (h1, h2) = run_wrap(HostKvMode::ForceOn)?;
+        assert_eq!(v1, h1, "HF hot-ring wrap-around Turn-1 mismatch");
+        assert_eq!(v2, h2, "HF hot-ring rollback Turn-2 mismatch");
+        eprintln!(
+            "HF hot-ring wrap-around (hot_cap=128, prompt={}) + rollback: 100% bit-exact (t1={}, t2={})",
+            long_p.len(),
+            h1.len(),
+            h2.len()
+        );
+    }
+
     // 2. Multi-slot (`slots=4`) including `clone_slot` (2 identical prompts + 2 distinct)
     let p_alt1 = tok.tokenize_segment(
         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWhat is 17 * 19? Reply with just the number.<|im_end|>\n<|im_start|>assistant\n<think></think>",

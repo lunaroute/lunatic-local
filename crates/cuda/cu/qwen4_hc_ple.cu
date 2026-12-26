@@ -1140,10 +1140,10 @@ LF_KERNEL(q4_mslot_bind, Q4MslotBindArgs) {
         int l = idx / B;
         int b = idx % B;
         int sl = a.slot_ids[b];
-        const uint64_t* src = a.table_qsa + ((int64_t)l * S + sl) * 5;
-        uint64_t* dst = a.out_qsa + (int64_t)idx * 5;
+        const uint64_t* src = a.table_qsa + ((int64_t)l * S + sl) * 8;
+        uint64_t* dst = a.out_qsa + (int64_t)idx * 8;
 #pragma unroll
-        for (int k = 0; k < 5; ++k) dst[k] = src[k];
+        for (int k = 0; k < 8; ++k) dst[k] = src[k];
     }
     lf_pdl_launch();
 }
@@ -1177,10 +1177,10 @@ LF_KERNEL(q4_mslot_bind_spec, Q4MslotBindArgs) {
         int l = idx / B;
         int b = idx % B;
         int sl = a.slot_ids[b];
-        const uint64_t* src = a.table_qsa + ((int64_t)l * S + sl) * 5;
-        uint64_t* dst = a.out_qsa + ((int64_t)l * M + b * W + t) * 5;
+        const uint64_t* src = a.table_qsa + ((int64_t)l * S + sl) * 8;
+        uint64_t* dst = a.out_qsa + ((int64_t)l * M + b * W + t) * 8;
 #pragma unroll
-        for (int k = 0; k < 5; ++k) dst[k] = src[k];
+        for (int k = 0; k < 8; ++k) dst[k] = src[k];
     }
     lf_pdl_launch();
 }
