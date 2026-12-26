@@ -179,3 +179,34 @@ Update the `const _: () = assert!(size_of::<…>() == N)` lines.
   `serve` sampled-with-draft capability, `info`/`catalog`/`probe` accounting, recipe/benchmarks.
 - **P3 (separate designs):** qwen4exp (`Qwen4Cuda`) multi-slot, batched MTP/DFlash, batched prefix
   anchors, `eval_logits_batch`, paged KV only if a workload needs it.
+
+## 7. Implementation Status (2026-12-25)
+
+- **P1 landed** in `docs/superpowers/plans/2026-12-25-gb10-qwen35-multislot-cuda.md` (branch
+  `2026-12-25-gb10-qwen35-multislot-cuda`, commits up to `04b9df3`): two arenas, per-row
+  `row_slot`/`row_pos`/`kv_slot_stride` ABI, slot-aware serial prefill, per-row sampler, chunked
+  `Q6KP`/`Q8P` heads, `MAX_BATCH_ROWS = 64`, `serve` sampled-with-draft capability, fit check and
+  `info` accounting. Measured 35B-A3B `UD-IQ4_XS` at `--slots 16`: `82.4 → 123.9 → 189.8 → 258.8 →
+  269.1 tok/s` (C=1..16); 122B-A10B `--slots 8`: `19.4 → 67.7 tok/s`. The advertised range in P1 was
+  `1..16`.
+- **P2 landed** in `docs/superpowers/plans/2026-12-25-gb10-qwen35-multislot-p2.md` (commits
+  `016735c..1081d42`):
+  - per-bucket CUDA graphs for `step_batched_slots` (`B ∈ {2,4,8,16,32,64}`, one graphless warm-up,
+    `Q35_NO_GRAPH=1`/`INK_NO_GRAPH=1` opt-out);
+  - FP16 GDN state for the batched arena (`LUNATIC_GDN_FP16_STATE` overrides both arenas);
+  - advertised `--slots 1..64` (`QWEN35_MAX_SLOTS = 64` mirrors `MAX_BATCH_ROWS`) with the
+    two-arena `info`/`probe` accounting (5 c=1 banks + arena slots at FP16 + per-slot snapshots);
+  - **per-slot prompt reuse** (lifted from P3): `Q35BatchSlotCache` snapshots of conv+GDN per slot,
+    reused only when a new prompt exactly extends the slot's cached tokens (`ids.starts_with(cached)`,
+    cached ≥ 16 tokens, strictly longer; `LUNATIC_NO_BATCH_PREFIX=1` opts out), placed by
+    `batched_slot_hint` + `serve::pick_batched_slot`.
+  - Measured 35B at `--slots 16`: `81.9 → 131.2 → 204.4 → 293.3 → 301.6 tok/s` (`Q35_NO_GRAPH=1`
+    294.6, `LUNATIC_GDN_FP16_STATE=0` 276.4 at C=16); `--slots 32` C=32 `365.0`; `--slots 64
+    --ctx 16384` C=64 `469.9`. Batched prefix reuse drops turn-2/3 TTFT of two interleaved 3.8K-token
+    conversations from `1,863 ms` to `~100 ms` (lone sampled `939 → 55 ms`).
+- **Still deferred (out of scope):** qwen4exp (`Qwen4Cuda`) multi-slot, batched MTP/DFlash
+  speculation and burst editing, batched prefill (prompt packing), `eval_logits_batch` on
+  `Qwen35Cuda`, paged KV, and reporting batched `cached_tokens` / prefix status in the HTTP usage
+  block (batched rows keep reporting `disabled` / `0`). `info` still approximates
+  `ctx_aligned`/`Q35_KV_Q8` and the catalog's static `kv_bytes_per_tok` constants stay conservative
+  (~1.8× above `info` at `--slots 64`).
