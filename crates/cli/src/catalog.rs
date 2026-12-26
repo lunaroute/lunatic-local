@@ -1994,7 +1994,7 @@ mod tests {
         for ctx in [2048usize, 32768, 131_072] {
             let want = model::neutrino::metal::working_set(ctx, false, true).unwrap() as f64
                 / 1_073_741_824.0;
-            let got = estimate_mem_gib(m, &m.quants[0], ctx as u32, 1, 1);
+            let got = estimate_mem_gib(m, &m.quants[0], ctx as u32, 1, 1, false);
             assert!((got - want).abs() < 0.02, "ctx {ctx}: catalog {got} engine {want}");
         }
     }
