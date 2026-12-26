@@ -138,7 +138,7 @@ COMMANDS:
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
                                   --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
   diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
-  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, pure CPU)
+  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, CUDA or CPU)
   identify-voice <spk_dir> <audio> --candidates <file.json>
                                   Stateless open-set voiceprint identification (pure CPU)
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA Vulkan / NVIDIA CUDA + CPU oracle)
@@ -498,12 +498,15 @@ USAGE:
   lunatic-local embed-voice <spk_dir> <audio> [OPTIONS]
 
 DESCRIPTION:
-  Prints the speaker embedding vector of one clip with the pure-CPU SpeechBrain ECAPA-TDNN
-  engine (`config.json` `model_type: \"ecapa_tdnn_speaker\"`). VAD is measurement-only: the
-  embedding is computed from the passed PCM with or without `--vad-model`. Text-only models
-  and non-speaker directories are rejected.
+  Prints the speaker embedding vector of one clip with the SpeechBrain ECAPA-TDNN engine
+  (`config.json` `model_type: \"ecapa_tdnn_speaker\"`): the native CUDA engine on an NVIDIA GPU
+  when one is available (RTX 3090: ~9 ms per clip, 700x faster than the CPU engine), else the
+  CPU engine. VAD is measurement-only: the embedding is computed from the passed PCM with or
+  without `--vad-model`. Text-only models and non-speaker directories are rejected.
 
 OPTIONS:
+  --device <N|cpu|auto> CUDA device ordinal, \"cpu\" for the CPU engine, or \"auto\" (default: CUDA
+                        when available; LUNATIC_CUDA_DEVICE sets the default ordinal)
   --vad-model <path>   Silero VAD model (ggml-silero-v5/v6*.bin or silero-vad*.safetensors) for speech_ms
   --json               Print one JSON object: object, model_key, dimension, embedding, duration_ms, speech_ms
 "
@@ -525,6 +528,7 @@ OPTIONS:
   --threshold <F>            accept_threshold override, in [-1, 1]
   --margin <F>               ambiguity_margin override, in [0, 2]
   --min-speech-ms <MS>       min_speech_ms override
+  --device <N|cpu|auto>      Speaker engine device (CUDA ordinal, \"cpu\" or \"auto\", default auto)
   --vad-model <path>         Silero VAD model for speech_ms
   --json                     Print one JSON object: status, voiceprint_id, name, speech_ms
 "

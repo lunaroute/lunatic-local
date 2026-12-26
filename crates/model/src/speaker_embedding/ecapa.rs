@@ -536,6 +536,12 @@ impl EcapaTdnn {
         ))
     }
 
+    /// The SpeechBrain fbank frontend (`[pcm] -> [t, n_mels]` post-`mean_var_norm` features),
+    /// shared with GPU engines that run `forward_fbank` on the same features.
+    pub fn fbank(&self) -> &FbankFrontend {
+        &self.fbank
+    }
+
     /// Forward post-`mean_var_norm` fbank features `[t, n_mels]` to the L2-normalized embedding.
     pub fn forward_fbank(&self, fbank_nlc: &[f32], t: usize) -> Result<Vec<f32>> {
         ensure!(t >= 1, "fbank needs at least 1 frame");
@@ -568,6 +574,128 @@ impl EcapaTdnn {
         self.asp_bn.apply(&mut pooled, 1);
         let raw = conv1d_reflect(&self.fc, &pooled, 1, 0);
         self.finalize(&raw)
+    }
+
+    /// Debug taps for engine parity tests: the intermediate activations of [`Self::forward_fbank`]
+    /// (`block0`, `se_blocks.{b}`, `mfa`, `asp.attn`, `asp.scores`, `asp.pooled`, `fc`), all
+    /// channel-major `[C, T]` (or `[C]` for the vectors).
+    #[doc(hidden)]
+    pub fn forward_fbank_taps(&self, fbank_nlc: &[f32], t: usize) -> Result<Vec<(String, Vec<f32>)>> {
+        ensure!(t >= 1, "fbank needs at least 1 frame");
+        let mut x = vec![0.0f32; self.n_mels * t];
+        for ti in 0..t {
+            let row = &fbank_nlc[ti * self.n_mels..(ti + 1) * self.n_mels];
+            for m in 0..self.n_mels {
+                x[m * t + ti] = row[m];
+            }
+        }
+        let mut taps = Vec::new();
+        let mut cur = self.block0.forward(&x, t);
+        taps.push(("block0".to_string(), cur.clone()));
+        let mut cat = Vec::new();
+        for (b, blk) in self.se_blocks.iter().enumerate() {
+            if b == 0 {
+                // First block with internal taps (engine parity bisection).
+                let c = blk.channels;
+                let part = c / blk.scale;
+                let part_len = part * t;
+                let h1 = blk.tdnn1.forward(&cur, t);
+                taps.push(("se0.tdnn1".to_string(), h1.clone()));
+                let mut r2 = vec![0.0f32; c * t];
+                let mut prev: Vec<f32> = Vec::new();
+                for s in 0..blk.scale {
+                    let off = s * part_len;
+                    let chunk = &h1[off..off + part_len];
+                    let y: Vec<f32> = if s == 0 {
+                        chunk.to_vec()
+                    } else if s == 1 {
+                        blk.res2net[0].forward(chunk, t)
+                    } else {
+                        let mut sum = vec![0.0f32; part_len];
+                        for i in 0..part_len {
+                            sum[i] = chunk[i] + prev[i];
+                        }
+                        blk.res2net[s - 1].forward(&sum, t)
+                    };
+                    taps.push((format!("se0.res2net.{s}"), y.clone()));
+                    r2[off..off + part_len].copy_from_slice(&y);
+                    prev = y;
+                }
+                taps.push(("se0.r2".to_string(), r2.clone()));
+                let h2 = blk.tdnn2.forward(&r2, t);
+                taps.push(("se0.tdnn2".to_string(), h2.clone()));
+                let inv_t = 1.0 / t as f32;
+                let mut mean = vec![0.0f32; c];
+                for (ci, slot) in mean.iter_mut().enumerate() {
+                    let row = &h2[ci * t..(ci + 1) * t];
+                    *slot = row.iter().sum::<f32>() * inv_t;
+                }
+                taps.push(("se0.mean".to_string(), mean.clone()));
+                let mut se = conv1d_reflect(&blk.se_conv1, &mean, 1, 0);
+                for v in &mut se {
+                    if *v < 0.0 {
+                        *v = 0.0;
+                    }
+                }
+                taps.push(("se0.se_h".to_string(), se.clone()));
+                let se = conv1d_reflect(&blk.se_conv2, &se, 1, 0);
+                taps.push(("se0.se".to_string(), se.clone()));
+                let mut out = vec![0.0f32; c * t];
+                for ci in 0..c {
+                    let gain = 1.0 / (1.0 + (-se[ci]).exp());
+                    let h_row = &h2[ci * t..(ci + 1) * t];
+                    let x_row = &cur[ci * t..(ci + 1) * t];
+                    let o_row = &mut out[ci * t..(ci + 1) * t];
+                    for ti in 0..t {
+                        o_row[ti] = h_row[ti] * gain + x_row[ti];
+                    }
+                }
+                cur = out;
+            } else {
+                cur = blk.forward(&cur, t);
+            }
+            taps.push((format!("se_blocks.{b}"), cur.clone()));
+            cat.extend_from_slice(&cur);
+        }
+        let mfa = self.mfa.forward(&cat, t);
+        taps.push(("mfa".to_string(), mfa.clone()));
+        let attn_in = {
+            let (g_mean, g_std) = channel_stats(&mfa, t, self.asp.channels, None);
+            let mut v = vec![0.0f32; 3 * self.asp.channels * t];
+            v[..self.asp.channels * t].copy_from_slice(&mfa);
+            for ci in 0..self.asp.channels {
+                v[(self.asp.channels + ci) * t..(self.asp.channels + ci + 1) * t].fill(g_mean[ci]);
+                v[(2 * self.asp.channels + ci) * t..(2 * self.asp.channels + ci + 1) * t].fill(g_std[ci]);
+            }
+            v
+        };
+        let attn = self.asp.tdnn.forward(&attn_in, t);
+        let attn: Vec<f32> = attn.into_iter().map(|v| v.tanh()).collect();
+        taps.push(("asp.attn".to_string(), attn.clone()));
+        let mut scores = conv1d_reflect(&self.asp.conv, &attn, t, 0);
+        for ci in 0..self.asp.channels {
+            let row = &mut scores[ci * t..(ci + 1) * t];
+            let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for v in row.iter_mut() {
+                *v = (*v - mx).exp();
+                sum += *v;
+            }
+            let inv = 1.0 / sum;
+            for v in row.iter_mut() {
+                *v *= inv;
+            }
+        }
+        taps.push(("asp.scores".to_string(), scores.clone()));
+        let (mean, std) = channel_stats(&mfa, t, self.asp.channels, Some(&scores));
+        let mut pooled = vec![0.0f32; 2 * self.asp.channels];
+        pooled[..self.asp.channels].copy_from_slice(&mean);
+        pooled[self.asp.channels..].copy_from_slice(&std);
+        taps.push(("asp.pooled".to_string(), pooled.clone()));
+        self.asp_bn.apply(&mut pooled, 1);
+        let raw = conv1d_reflect(&self.fc, &pooled, 1, 0);
+        taps.push(("fc".to_string(), raw.clone()));
+        Ok(taps)
     }
 
     /// Embed 16 kHz mono PCM (`[-1, 1]`), L2-normalized.

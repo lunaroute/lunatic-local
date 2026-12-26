@@ -851,7 +851,7 @@ fn main() -> Result<()> {
                     };
                     let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
                     let speaker = match &speaker_model_dir {
-                        Some(d) => Some(std::sync::Arc::new(lunatic_asr::SpeakerEmbeddingEngine::load(Path::new(d))?)),
+                        Some(d) => Some(std::sync::Arc::new(lunatic_asr::voice_id::load_speaker_engine(Path::new(d), device.as_deref())?)),
                         None => None,
                     };
                     let name = served_model_name.unwrap_or(info.name);
@@ -892,7 +892,7 @@ fn main() -> Result<()> {
             {
                 if let Some(info) = lunatic_asr::inspect_speaker_model(model_path)? {
                     serve::http::watch_proxy_parent()?;
-                    let engine = lunatic_asr::SpeakerEmbeddingEngine::load(model_path)?;
+                    let engine = lunatic_asr::voice_id::load_speaker_engine(model_path, flag_str("--device").as_deref())?;
                     let vad = match flag_str("--vad-model") {
                         Some(p) => Some(lunatic_asr::SileroVad::load(Path::new(&p))?),
                         None => None,
@@ -1324,7 +1324,7 @@ fn main() -> Result<()> {
         Some("embed-voice") => {
             let model_dir = Path::new(positional.get(1).context("speaker model directory required")?);
             let audio = Path::new(positional.get(2).context("audio path required")?);
-            let engine = lunatic_asr::SpeakerEmbeddingEngine::load(model_dir)?;
+            let engine = lunatic_asr::voice_id::load_speaker_engine(model_dir, flag_str("--device").as_deref())?;
             let vad = match flag_str("--vad-model") {
                 Some(p) => Some(lunatic_asr::SileroVad::load(Path::new(&p))?),
                 None => None,
@@ -1365,7 +1365,7 @@ fn main() -> Result<()> {
             let model_dir = Path::new(positional.get(1).context("speaker model directory required")?);
             let audio = Path::new(positional.get(2).context("audio path required")?);
             let candidates_path = flag_str("--candidates").context("--candidates <file.json> is required")?;
-            let engine = lunatic_asr::SpeakerEmbeddingEngine::load(model_dir)?;
+            let engine = lunatic_asr::voice_id::load_speaker_engine(model_dir, flag_str("--device").as_deref())?;
             let info = engine.info().clone();
             let overrides = lunatic_local::voice_http::parse_match_overrides(
                 flag_str("--threshold").as_deref(),

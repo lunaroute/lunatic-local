@@ -180,6 +180,34 @@ impl FbankFrontend {
 
     /// Extract post-`mean_var_norm` SpeechBrain log-mel features `[n_frames, n_mels]` row-major
     /// from mono PCM at `cfg.sample_rate` (`f32`, `[-1, 1]`).
+    /// The frontend's tables for GPU engines that reproduce `extract` on the device:
+    /// `(window [n_fft], cos_tab [n_bins * n_fft], sin_tab [n_bins * n_fft], mel_fb [n_mels * n_bins],
+    /// mel_ranges [n_mels], n_bins)`.
+    #[doc(hidden)]
+    pub fn tables(
+        &self,
+    ) -> (
+        &[f32],
+        &[f64],
+        &[f64],
+        &[f32],
+        &[(usize, usize)],
+        usize,
+    ) {
+        (
+            &self.window,
+            &self.cos_tab,
+            &self.sin_tab,
+            &self.mel_fb,
+            &self.mel_ranges,
+            self.n_bins,
+        )
+    }
+
+    pub fn config(&self) -> &FbankConfig {
+        &self.cfg
+    }
+
     pub fn extract(&self, pcm_16k: &[f32]) -> Result<(Vec<f32>, usize)> {
         ensure!(!pcm_16k.is_empty(), "empty PCM input");
         ensure!(
