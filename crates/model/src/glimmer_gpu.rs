@@ -295,6 +295,9 @@ pub struct GlimmerGpu {
     pub kv_q8: bool,
     pub pos: u32,
     pub target_layers: Vec<usize>,
+    /// Queries per `flint_attn` FA2 prefill workgroup: 32 on the XMX `flint_attn.comp`
+    /// (SIMD16 `f16_m == 8`), 64 on the RDNA `flint_attn_wmma.comp`.
+    attn_bq: u32,
 
     keep: Vec<Buf>,
     pipes: Vec<Pipe>,
@@ -377,6 +380,8 @@ impl GlimmerGpu {
         };
 
         let i_no_sinks = upload_f32(&mut keep, gpu, &vec![-1e10f32; nh])?;
+
+        let attn_bq: u32 = if gpu.coopmat.f16_m == 16 || (gpu.coopmat.f16_m != 8 && gpu.subgroup.0 >= 32) { 64 } else { 32 };
 
         let n_swa_layers = cfg.n_swa_layers() as u64;
         let n_glob_layers = cfg.n_global_layers() as u64;
@@ -884,6 +889,7 @@ impl GlimmerGpu {
             kv_q8,
             pos: 0,
             target_layers,
+            attn_bq,
             keep,
             pipes,
             i_raw_emb,
@@ -1090,7 +1096,7 @@ impl GlimmerGpu {
                     layer: pl.pool_idx, kv_len, n_head: nh as u32, n_kv: nkv as u32,
                     n_swa: if pl.is_swa { self.cfg.n_swa } else { 0 }, split_k: m, scale: attn_scale,
                 };
-                steps.push(GlStep(pl.op_attn_pf, bytemuck::bytes_of(&pc_a).to_vec(), m.div_ceil(64), nh as u32, true));
+                steps.push(GlStep(pl.op_attn_pf, bytemuck::bytes_of(&pc_a).to_vec(), m.div_ceil(self.attn_bq), nh as u32, true));
                 steps.push(GlStep(pl.op_attn_gate_q, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, 0, 0.0, 0.0), (q_dim / 256) as u32, m, true));
 
                 steps.push(GlStep(pl.mm_o, pc_g(h, q_dim), (h as u32).div_ceil(64), gy_m, true));
