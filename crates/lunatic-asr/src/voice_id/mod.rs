@@ -23,8 +23,9 @@ use std::path::Path;
 const TARGET_SAMPLE_RATE: u32 = 16_000;
 /// 20 ms frame length for the built-in energy speech gate.
 const ENERGY_FRAME_SAMPLES: usize = 320;
-/// Absolute RMS floor of the built-in energy speech gate.
-const MIN_FRAME_RMS: f32 = 0.005;
+/// Absolute RMS floor (~-70 dBFS) of the built-in energy speech gate so quiet real microphones
+/// (~-50 dBFS) are not rejected as silence while digital silence / 16-bit hiss stays at 0 ms.
+const MIN_FRAME_RMS: f32 = 0.0003;
 
 /// Machine-readable Voice ID error codes (`error.code` on HTTP responses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,8 +164,8 @@ pub fn inspect_speaker_model(dir: &Path) -> Result<Option<SpeakerModelInfo>> {
 /// Measure active speech duration in milliseconds without modifying `pcm_16k`.
 ///
 /// Uses `SileroVad` segments when loaded; otherwise a 20 ms frame RMS gate with an adaptive
-/// noise floor (`max(0.005, 3 * p10_rms)` capped at half the peak frame RMS so a steady tone
-/// still counts as speech).
+/// noise floor (`max(0.0003, min(max(3 * p10_rms, 0.1 * max_rms), 0.5 * max_rms))`) so both
+/// quiet real microphones and steady tones count as speech while digital silence stays at 0 ms.
 pub fn measure_speech_ms(pcm_16k: &[f32], vad: Option<&SileroVad>) -> u32 {
     if pcm_16k.is_empty() {
         return 0;
@@ -199,7 +200,10 @@ pub fn measure_speech_ms(pcm_16k: &[f32], vad: Option<&SileroVad>) -> u32 {
     let mut sorted = frame_rms.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let p10_rms = sorted[(sorted.len() - 1) / 10];
-    let floor = (3.0 * p10_rms).min(0.5 * max_rms).max(MIN_FRAME_RMS);
+    let floor = (3.0 * p10_rms)
+        .max(0.1 * max_rms)
+        .min(0.5 * max_rms)
+        .max(MIN_FRAME_RMS);
     let active = frame_rms.iter().filter(|&&rms| rms > floor).count();
     ((active * 20) as u32).min(duration_ms)
 }
@@ -516,6 +520,21 @@ mod tests {
             measure_speech_ms(&pcm, Some(&vad)),
             ms_from_16k_samples(unpadded_samples).min(ms_from_16k_samples(pcm.len()))
         );
+    }
+
+    #[test]
+    fn energy_gate_accepts_quiet_speech_and_rejects_digital_hiss() {
+        // Quiet ~-52 dBFS speech burst (0.0025 amplitude) over 0.0001 background should register
+        // speech (not 0 ms as with an overly loud -46 dBFS floor), while -76 dBFS hiss stays 0 ms.
+        let mut quiet_speech = tone(16_000 / 2, 16_000, 120.0, 0.0001);
+        quiet_speech.extend(tone(2 * 16_000, 16_000, 300.0, 0.0025));
+        quiet_speech.extend(tone(16_000 / 2, 16_000, 120.0, 0.0001));
+        let speech_ms = measure_speech_ms(&quiet_speech, None);
+        assert!(speech_ms >= 1_500, "quiet -52 dBFS speech must be detected, got {speech_ms} ms");
+
+        let hiss = tone(16_000, 16_000, 440.0, 0.0002);
+        assert_eq!(measure_speech_ms(&hiss, None), 0);
+        assert_eq!(measure_speech_ms(&vec![0.0f32; 16_000], None), 0);
     }
 
     #[test]
