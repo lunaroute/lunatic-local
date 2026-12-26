@@ -3718,6 +3718,12 @@ impl Qwen35Cuda {
                 c.tokens.len() >= Q35_BATCH_PREFIX_MIN && ids.len() > c.tokens.len() && ids.starts_with(&c.tokens)
             })
             .map(|c| c.tokens.len());
+        // Drop the tag before touching the arena: a failing restore or a chunk error part-way through the
+        // loop leaves a mix of old and new KV that still looks like the old prompt. The success path
+        // below re-assigns `tokens` once the snapshot copy has synced.
+        if let Some(c) = self.batch_cache.get_mut(slot) {
+            c.tokens.clear();
+        }
         let mut off = match reuse {
             Some(pos0) => {
                 let c = &self.batch_cache[slot];

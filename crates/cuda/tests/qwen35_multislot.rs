@@ -1002,6 +1002,58 @@ fn batch_prefix_reuse_matches_full_prefill() -> Result<()> {
     Ok(())
 }
 
+/// A prefix-hit suffix that spans more than one `chunk` (24-token prefix + 40-token suffix at
+/// `chunk = 32`) must prefill from `pos0` across two chunk launches and match the full c=1 prefill.
+#[test]
+fn batch_prefix_reuse_multi_chunk_suffix() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
+    let _no_off = EnvGuard::unset("LUNATIC_NO_BATCH_PREFIX");
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let (a, _b, _c) = prefix_prompts();
+    let mut long = a.clone();
+    long.extend((0..40).map(|i| ((43 + i * 9) % 512) as u32));
+    assert_eq!(a.len(), 24);
+    assert_eq!(long.len(), 64);
+
+    // c=1 reference: 5 tokens (prefill token + 4 decode steps) from the full prompt.
+    let mut want = Vec::new();
+    {
+        let mut eng = open_c1(&path, false)?;
+        eng.reset()?;
+        eng.generate_stream(&long, 5, None, &mut |t| {
+            want.push(t);
+            true
+        })?;
+    }
+
+    let mut eng = open_batch(&path, "2")?;
+    eng.prefill_ragged_slots(&[(0, a.as_slice(), None)])?;
+    eng.reset_seq_slot(0)?;
+    let first = eng.prefill_ragged_slots(&[(0, long.as_slice(), None)])?;
+    assert_eq!(
+        eng.last_batch_prefix_hit(),
+        a.len(),
+        "the 40-token suffix after the 24-token prefix must reuse A and span two chunks"
+    );
+    let mut got = vec![first[0]];
+    let mut t = first[0];
+    for i in 0..4 {
+        t = eng.step_batched_slots(&[0], &[t], &[long.len() + i], &[None])?[0];
+        got.push(t);
+    }
+    assert_eq!(got, want, "a multi-chunk suffix prefill after a prefix hit must match c=1");
+    Ok(())
+}
+
 /// A different prompt on a slot (differing at token 3) must miss the cache, zero the slot's arena
 /// state and match a fresh c=1 run.
 #[test]
