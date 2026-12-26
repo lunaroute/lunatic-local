@@ -1328,8 +1328,11 @@ pub struct Q4GdnArgs {
     pub d_state: i32,
     pub flags: i32,
     pub eps: f32,
+    pub row_slot: DPtr,
+    pub row_pos: DPtr,
+    pub kv_slot_stride: i64,
 }
-const _: () = assert!(std::mem::size_of::<Q4GdnArgs>() == 152);
+const _: () = assert!(std::mem::size_of::<Q4GdnArgs>() == 176);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1368,8 +1371,11 @@ pub struct Q4QsaArgs {
     pub eps: f32,
     pub rope_base: f32,
     pub kq_scale: f32,
+    pub row_slot: DPtr,
+    pub row_pos: DPtr,
+    pub kv_slot_stride: i64,
 }
-const _: () = assert!(std::mem::size_of::<Q4QsaArgs>() == 216);
+const _: () = assert!(std::mem::size_of::<Q4QsaArgs>() == 240);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

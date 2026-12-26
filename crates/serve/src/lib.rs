@@ -109,6 +109,26 @@ mod dory2_quant_tests {
     }
 }
 
+/// Whether a sampled request may enter the CUDA multi-slot batcher when a draft head is loaded.
+/// Batched waves never use the draft, so only an engine whose batched arena exists
+/// (`Qwen35Tp1` with `LUNATIC_SLOTS >= 2`) can serve sampled rows beside a draft; a lone sampled
+/// request keeps the c=1 path (and its draft) until another request is queued.
+pub fn cuda_sampled_needs_batch(has_draft: bool, batched_sampling_with_draft: bool, queued_more: bool) -> bool {
+    !has_draft || (batched_sampling_with_draft && queued_more)
+}
+
+/// Take the admission slot for the next batched request from `free_slots`: the hinted slot when the
+/// engine has a per-slot prefix hit there, else the last free slot (the pre-existing order). A stale
+/// hint (not in `free_slots`) falls back to the last free slot instead of panicking.
+pub fn pick_batched_slot(free_slots: &mut Vec<usize>, hint: Option<usize>) -> usize {
+    if let Some(s) = hint {
+        if let Some(i) = free_slots.iter().position(|&x| x == s) {
+            return free_slots.remove(i);
+        }
+    }
+    free_slots.pop().expect("free batched slot")
+}
+
 #[cfg(feature = "cuda")]
 pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
@@ -163,6 +183,18 @@ impl CudaGraph {
             Self::NemotronH { runner, use_spec } => runner.has_mtp && *use_spec,
             Self::NemotronDecision(_) => false,
             Self::Hunyuan(_) | Self::Dory2(_) => false,
+        }
+    }
+    pub fn batched_sampling_with_draft(&self) -> bool {
+        match self {
+            Self::Engine(r) => r.batched_sampling_with_draft(),
+            _ => false,
+        }
+    }
+    pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
+        match self {
+            Self::Engine(r) => r.batched_slot_hint(ids, candidates),
+            _ => None,
         }
     }
     pub fn kv_fp8(&self) -> bool {
@@ -3012,6 +3044,18 @@ impl Engine {
         }
     }
 
+    /// Sampled rows may be batched beside a loaded draft only when the CUDA batched arena exists.
+    pub fn batched_sampling_with_draft(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { .. } => false,
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { graph: r, .. } => r.batched_sampling_with_draft(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
     pub fn kv_fp8(&self) -> bool {
         match &self.backend {
             #[cfg(feature = "vulkan")]
@@ -5311,7 +5355,9 @@ pub fn drain_generation_queue(
 
         // Single-request fast path: preserves full DSpark/MTP spec + prefix caching on `c = 1`.
         // On CUDA `--slots > 1` with `temp > 0`, only enter continuous batching early when `q_len == 1`
-        // if there is no draft head AND no reusable cached prefix (never discard a prefix hit!).
+        // if there is no draft head AND no reusable cached prefix (never discard a prefix hit!), and
+        // with a draft the sampled arm only fires once another request is queued (a lone request
+        // stays on c=1 with its draft and prefix anchors).
         let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_inkling) = {
             let mut q = queue.lock().unwrap();
             // Drop dead (disconnected/cancelled) entries before counting so a lone live request
@@ -5327,7 +5373,7 @@ pub fn drain_generation_queue(
                 {
                     matches!(&eng.backend, Backend::Cuda { .. })
                         && max_slots > 1
-                        && !eng.has_draft()
+                        && cuda_sampled_needs_batch(eng.has_draft(), eng.batched_sampling_with_draft(), q.len() > 1)
                         && q.front().is_some_and(|r| {
                             r.sample.is_some() && eng.reusable_prefix_len(&r.ids) == 0
                         })
@@ -5842,7 +5888,8 @@ pub fn drain_generation_queue(
                             continue;
                         }
                         publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
-                        let sl = free_slots.pop().unwrap();
+                        let hint = runner.batched_slot_hint(req.ids.as_slice(), &free_slots);
+                        let sl = pick_batched_slot(&mut free_slots, hint);
                         to_admit.push((sl, req));
                     }
                 }

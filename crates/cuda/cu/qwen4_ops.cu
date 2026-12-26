@@ -80,6 +80,9 @@ struct Q4GdnArgs {
     int32_t d_state;
     int32_t flags;
     float eps;
+    const int32_t* row_slot;
+    const int32_t* row_pos;
+    int64_t kv_slot_stride;
 };
 
 struct Q4QsaArgs {
@@ -117,6 +120,9 @@ struct Q4QsaArgs {
     float eps;
     float rope_base;
     float kq_scale;
+    const int32_t* row_slot;
+    const int32_t* row_pos;
+    int64_t kv_slot_stride;
 };
 
 struct Q4MoeArgs {
@@ -159,8 +165,8 @@ struct Q4ArgmaxArgs {
 
 static_assert(sizeof(Q4HcArgs) == 112, "Q4HcArgs ABI mismatch");
 static_assert(sizeof(Q4QscPleArgs) == 160, "Q4QscPleArgs ABI mismatch");
-static_assert(sizeof(Q4GdnArgs) == 152, "Q4GdnArgs ABI mismatch");
-static_assert(sizeof(Q4QsaArgs) == 216, "Q4QsaArgs ABI mismatch");
+static_assert(sizeof(Q4GdnArgs) == 176, "Q4GdnArgs ABI mismatch");
+static_assert(sizeof(Q4QsaArgs) == 240, "Q4QsaArgs ABI mismatch");
 static_assert(sizeof(Q4MoeArgs) == 160, "Q4MoeArgs ABI mismatch");
 static_assert(sizeof(Q4ArgmaxArgs) == 48, "Q4ArgmaxArgs ABI mismatch");
 
@@ -2537,41 +2543,52 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_gdn_state_step_256(const
 
 // Fused `M == 1` GDN prep: `conv1d + SiLU + conv_state update` + in-register `Q/K L2-norm` + `(dec, beta)` in 1 launch!
 // Replaces `q4_gdn_conv_silu` + `q4_gdn_qk_norm_gb` (-48 launches/tok on Qwen3.5, -30 on Qwen4, zero Q/K HBM RMW!).
-// `grid = [2 * n_k_heads + n_v_heads + 1, 1, 1], block = [128, 1, 1]` (`d_state == 128`).
+// `grid = [2 * n_k_heads + n_v_heads + 1, m, 1], block = [128, 1, 1]` (`d_state == 128`). With `row_slot` set
+// each `blockIdx.y` row is an independent sequence (multi-slot decode); `d_state & 0x40000` = split `ba` layout.
 LF_KERNEL(q4_gdn_prep_m1, Q4GdnArgs) {
     __shared__ float sm[4];
     lf_pdl_wait();
     int wg = (int)blockIdx.x;
+    int row = (int)blockIdx.y;
     int nk = a.n_k_heads;
     int nv = a.n_v_heads;
     int n_heads_tot = 2 * nk + nv;
-    if (wg > n_heads_tot || a.m != 1 || (a.d_state & 0xFFFF) != 128) { lf_pdl_launch(); return; }
+    bool batched_row = a.row_slot != nullptr;
+    if (wg > n_heads_tot || !(a.m == 1 || batched_row) || (a.d_state & 0xFFFF) != 128) { lf_pdl_launch(); return; }
+    if (row >= a.m) { lf_pdl_launch(); return; }
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
+    bool split_qkvz = (a.d_state & 0x10000) != 0;
+    bool split_ba = (a.d_state & 0x40000) != 0;
+    uint32_t sl = batched_row ? (uint32_t)__ldg(a.row_slot + row) : a.frame[1];
 
     if (wg == n_heads_tot) {
         if (tid < nv) {
-            float b_raw = a.ba[tid];
-            float a_raw = a.ba[nv + tid] + a.ssm_dt[tid];
+            // `split_ba` stores `[m, nv]` beta then `[m, nv]` alpha; fused stores `[m, 2 * nv]`.
+            int64_t b_off = split_ba ? (int64_t)row * nv : (int64_t)row * 2 * nv;
+            int64_t a_off = split_ba ? (int64_t)(a.m + row) * nv : (int64_t)row * 2 * nv + nv;
+            float b_raw = a.ba[b_off + tid];
+            float a_raw = a.ba[a_off + tid] + a.ssm_dt[tid];
             float sp = (a_raw > 20.f) ? a_raw : log1pf(expf(a_raw));
-            a.gb[tid] = __expf(a.ssm_a[tid] * sp); // pre-exponentiated decay `dec`!
-            a.gb[nv + tid] = lf_sigmoid(b_raw);    // beta
+            int64_t gb_off = (int64_t)row * 2 * nv;
+            a.gb[gb_off + tid] = __expf(a.ssm_a[tid] * sp); // pre-exponentiated decay `dec`!
+            a.gb[gb_off + nv + tid] = lf_sigmoid(b_raw);    // beta
         }
         lf_pdl_launch();
         return;
     }
 
     int conv_dim = n_heads_tot * 128;
+    int qkvz_dim = split_qkvz ? conv_dim : (conv_dim + nv * 128);
     int c = wg * 128 + tid;
-    uint32_t src_slot = a.frame[1];
     int64_t snap_stride = (int64_t)a.n_gdn * conv_dim * 3;
-    int64_t sso = (int64_t)src_slot * snap_stride + (int64_t)a.gdn_idx * conv_dim * 3 + (int64_t)c * 3;
+    int64_t sso = (int64_t)sl * snap_stride + (int64_t)a.gdn_idx * conv_dim * 3 + (int64_t)c * 3;
 
     float h0 = a.conv_state[sso + 0], h1 = a.conv_state[sso + 1], h2 = a.conv_state[sso + 2];
     const float* cw = a.conv_w + (int64_t)c * 4;
-    float x = a.qkvz[c];
+    float x = a.qkvz[(int64_t)row * qkvz_dim + c];
     float y = lf_silu(h0 * cw[0] + h1 * cw[1] + h2 * cw[2] + x * cw[3]);
     a.conv_state[sso + 0] = h1;
     a.conv_state[sso + 1] = h2;
@@ -2584,19 +2601,23 @@ LF_KERNEL(q4_gdn_prep_m1, Q4GdnArgs) {
         float inv = rsqrtf(sm[0] + sm[1] + sm[2] + sm[3] + fabsf(a.eps));
         y *= inv;
     }
-    a.qkv_silu[c] = y;
+    a.qkv_silu[(int64_t)row * conv_dim + c] = y;
     lf_pdl_launch();
 }
 
 // Mega-fused `M == 1` GDN state update (`FP16` or `FP32` state) + per-head `RMSNorm * gate(z)` + `out_bf16 / Q8_1_16`!
 // Replaces `q4_gdn_state_step` + `q4_gdn_norm_gate_q8` (-48 launches/tok on Qwen3.5, -30 on Qwen4, ZERO `delta_out` HBM traffic!).
-// `grid = [n_v_heads, 1, 1], block = [512, 1, 1]` (16 warps x 8 rows/warp = all 128 rows of V-head `h` in 1 CTA!).
+// `grid = [n_v_heads, m, 1], block = [512, 1, 1]` (16 warps x 8 rows/warp = all 128 rows of V-head `h` in 1 CTA!);
+// with `row_slot` set each `blockIdx.y` row is an independent sequence (multi-slot decode).
 extern "C" __global__ __launch_bounds__(512, 2) void q4_gdn_state_norm_gate_m1(const __grid_constant__ Q4GdnArgs a) {
     __shared__ float s_o[128];
     __shared__ float sm[4];
     lf_pdl_wait();
     int h = (int)blockIdx.x;
-    if (h >= a.n_v_heads || a.m != 1 || (a.d_state & 0xFFFF) != 128) { lf_pdl_launch(); return; }
+    int row = (int)blockIdx.y;
+    bool batched_row = a.row_slot != nullptr;
+    if (h >= a.n_v_heads || !(a.m == 1 || batched_row) || (a.d_state & 0xFFFF) != 128) { lf_pdl_launch(); return; }
+    if (row >= a.m) { lf_pdl_launch(); return; }
 
     int tid = (int)threadIdx.x;
     int warp = tid >> 5; // 0..15
@@ -2609,18 +2630,19 @@ extern "C" __global__ __launch_bounds__(512, 2) void q4_gdn_state_norm_gate_m1(c
     int conv_dim = 2 * key_dim + val_dim;
     float scale = rsqrtf(128.f);
 
-    uint32_t src_slot = a.frame[1];
+    uint32_t sl = batched_row ? (uint32_t)__ldg(a.row_slot + row) : a.frame[1];
     int64_t snap_stride4 = (int64_t)a.n_gdn * a.n_v_heads * 128 * 32;
-    int64_t base4 = (int64_t)src_slot * snap_stride4 + ((int64_t)a.gdn_idx * a.n_v_heads + h) * 128 * 32;
+    int64_t base4 = (int64_t)sl * snap_stride4 + ((int64_t)a.gdn_idx * a.n_v_heads + h) * 128 * 32;
 
-    const float4* qkv4 = (const float4*)a.qkv_silu;
+    const float* qkv_silu_row = a.qkv_silu + (int64_t)row * conv_dim;
+    const float4* qkv4 = (const float4*)qkv_silu_row;
     float4 qv = qkv4[(khead * 128 >> 2) + lane];
     float4 kv = qkv4[((key_dim + khead * 128) >> 2) + lane];
-    float dec = a.gb[h];              // already expf(g) from `q4_gdn_prep_m1`!
-    float beta = a.gb[a.n_v_heads + h];
+    float dec = a.gb[(int64_t)row * 2 * a.n_v_heads + h];              // already expf(g) from `q4_gdn_prep_m1`!
+    float beta = a.gb[(int64_t)row * 2 * a.n_v_heads + a.n_v_heads + h];
 
     int j_start = warp * 8;
-    const float* v_head = a.qkv_silu + 2 * key_dim + h * 128;
+    const float* v_head = qkv_silu_row + 2 * key_dim + h * 128;
     float4 v0 = __ldg((const float4*)(v_head + j_start));
     float4 v1 = __ldg((const float4*)(v_head + j_start + 4));
     float v_arr[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
@@ -2671,12 +2693,12 @@ extern "C" __global__ __launch_bounds__(512, 2) void q4_gdn_state_norm_gate_m1(c
         float pos_eps = fabsf(a.eps);
         float sc = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.f / 128.f) + pos_eps);
         float zv = split_qkvz
-            ? a.qkvz[(int64_t)h * 128 + tid]
-            : a.qkvz[(int64_t)conv_dim + (int64_t)h * 128 + tid];
+            ? a.qkvz[(int64_t)row * val_dim + (int64_t)h * 128 + tid]
+            : a.qkvz[(int64_t)row * (conv_dim + val_dim) + (int64_t)conv_dim + (int64_t)h * 128 + tid];
         float gate_val = use_silu_gate ? lf_silu(zv) : lf_sigmoid(zv);
         float y = (s_o[tid] * sc * a.ssm_norm[tid]) * gate_val;
-        int64_t d_off = (int64_t)h * 128;
-        int64_t ds_off = (int64_t)h * 8 + warp * 2;
+        int64_t d_off = ((int64_t)row * a.n_v_heads + h) * 128;
+        int64_t ds_off = ((int64_t)row * a.n_v_heads + h) * 8 + warp * 2;
         q4_warp_store_bf16_q8(y, d_off + warp * 32, ds_off, a.out_bf16, a.out_q8, a.out_ds);
     }
     lf_pdl_launch();
@@ -3516,7 +3538,8 @@ LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
-    uint32_t pos = a.frame[0] + (uint32_t)m;
+    uint32_t sl = a.row_slot ? (uint32_t)__ldg(a.row_slot + m) : a.frame[1];
+    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : a.frame[0] + (uint32_t)m;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
     bool kv_only = (a.split_k_and_flags & 0x20000) != 0;
 
@@ -3559,13 +3582,13 @@ LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
             float vv_hi = __shfl_xor_sync(0xffffffffu, vv, 1);
             if ((tid & 1) == 0) {
                 int64_t slot_stride = 2LL * a.n_kv * 128;
-                int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride;
+                int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride + (int64_t)sl * a.kv_slot_stride;
                 a.kv_cache[base + (int64_t)h * 128 + (tid >> 1)] = q4_pack_half2(kv, kv_hi);
                 a.kv_cache[base + (int64_t)(a.n_kv + h) * 128 + (tid >> 1)] = q4_pack_half2(vv, vv_hi);
             }
         } else {
             int64_t slot_stride = 2LL * a.n_kv * 68;
-            int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride;
+            int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride + (int64_t)sl * a.kv_slot_stride;
             q4_store_kv_q8(a.kv_cache + base + (int64_t)h * 68, kv, tid, wid, lane, sm_kv);
             q4_store_kv_q8(a.kv_cache + base + (int64_t)(a.n_kv + h) * 68, vv, tid, wid, lane, sm_kv);
         }
@@ -4139,15 +4162,17 @@ LF_KERNEL(q4_qsa_attn_splitk_part, Q4QsaArgs) {
     int wid = tid >> 5;
     int lane = tid & 31;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
-    uint32_t pos = a.frame[0] + (uint32_t)m;
+    uint32_t sl = a.row_slot ? (uint32_t)__ldg(a.row_slot + m) : a.frame[1];
+    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : a.frame[0] + (uint32_t)m;
     int gqa_rep = a.n_head / a.n_kv;
     int kvh = h / gqa_rep;
     float qv = a.q_out[((int64_t)m * a.n_head + h) * 256 + tid] * a.kq_scale;
 
     int head_u32 = kv_q8 ? 68 : 128;
     int64_t slot_stride = 2LL * a.n_kv * head_u32;
-    const uint32_t* k_base = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
-    const uint32_t* v_base = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
+    const uint32_t* kv_slot = a.kv_cache + (int64_t)sl * a.kv_slot_stride;
+    const uint32_t* k_base = kv_slot + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
+    const uint32_t* v_base = kv_slot + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
 
     float m_max = -INFINITY;
     float l_sum = 0.f;
@@ -5434,7 +5459,8 @@ LF_DEV void q4_qsa_decode_gqa_part_v3_impl(const Q4QsaArgs& a) {
     int gqa_rep = a.n_head / a.n_kv;
     int h = kvh * gqa_rep + wid;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
-    uint32_t pos = a.frame[0] + (uint32_t)m;
+    uint32_t sl = a.row_slot ? (uint32_t)__ldg(a.row_slot + m) : a.frame[1];
+    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : a.frame[0] + (uint32_t)m;
 
     float q[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     if (wid < gqa_rep) {
@@ -5447,8 +5473,9 @@ LF_DEV void q4_qsa_decode_gqa_part_v3_impl(const Q4QsaArgs& a) {
 
     int head_u32 = kv_q8 ? 68 : 128;
     int64_t slot_stride = 2LL * a.n_kv * head_u32;
-    const uint32_t* k_base = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
-    const uint32_t* v_base = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
+    const uint32_t* kv_slot = a.kv_cache + (int64_t)sl * a.kv_slot_stride;
+    const uint32_t* k_base = kv_slot + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
+    const uint32_t* v_base = kv_slot + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
 
     float m_max = -INFINITY;
     float l_sum = 0.f;
@@ -5649,8 +5676,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void q4_qsa_prefill_tc(const __g
     int kvh = h / gqa_rep;
     int head_u32 = kv_q8 ? 68 : 128;
     int64_t slot_stride = 2LL * a.n_kv * head_u32;
-    const uint32_t* k_layer = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
-    const uint32_t* v_layer = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
+    const uint32_t* prefill_kv = a.kv_cache + (int64_t)a.frame[1] * a.kv_slot_stride;
+    const uint32_t* k_layer = prefill_kv + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
+    const uint32_t* v_layer = prefill_kv + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
 
     int k_hi = base_pos + n_toks - 1;
     float M[2] = {-FLT_MAX, -FLT_MAX};

@@ -3064,3 +3064,33 @@ fn glimmer_effort_rendering_and_multi_recipient_stream_parser() {
     assert_eq!(r2, "plan step");
     assert_eq!(c2, "checking\n\ndone");
 }
+
+#[test]
+fn cuda_batched_sampling_with_draft_is_allowed_for_slots_gt_1() {
+    assert!(serve::cuda_sampled_needs_batch(true, true, true));
+    assert!(!serve::cuda_sampled_needs_batch(true, false, true));
+    assert!(serve::cuda_sampled_needs_batch(false, false, true));
+    assert!(serve::cuda_sampled_needs_batch(false, true, true));
+    // A lone sampled request with a draft stays on the c=1 path and keeps its draft.
+    assert!(!serve::cuda_sampled_needs_batch(true, true, false));
+    assert!(!serve::cuda_sampled_needs_batch(true, false, false));
+    // Pre-existing behaviour: a lone sampled request without a draft still batches.
+    assert!(serve::cuda_sampled_needs_batch(false, false, false));
+    assert!(serve::cuda_sampled_needs_batch(false, true, false));
+}
+
+#[test]
+fn pick_batched_slot_honours_prefix_hint() {
+    // `free_slots` is `(0..max_slots).rev()`, so a hint-less admission pops the last (slot 0 first).
+    let mut free = vec![3, 2, 1, 0];
+    assert_eq!(serve::pick_batched_slot(&mut free, Some(2)), 2);
+    assert_eq!(free, vec![3, 1, 0]);
+    assert_eq!(serve::pick_batched_slot(&mut free, Some(3)), 3);
+    assert_eq!(free, vec![1, 0]);
+    assert_eq!(serve::pick_batched_slot(&mut free, None), 0);
+    assert_eq!(free, vec![1]);
+    // A stale hint (slot not in `free_slots`) falls back to the last free slot.
+    let mut free = vec![1, 2];
+    assert_eq!(serve::pick_batched_slot(&mut free, Some(99)), 2);
+    assert_eq!(free, vec![1]);
+}

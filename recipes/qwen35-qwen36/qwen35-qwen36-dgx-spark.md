@@ -169,3 +169,48 @@ Exact per-step `M=1` DRAM payload (analysed from the GGUF/HF tensor headers: tru
 - Dense `Q8_0` and `IQ4_XS` / `UD-IQ4_XS` trunks sit at **`87–97%`** of the physical LPDDR5x ceiling (`203–226 GB/s`). Low-bit `NVFP4` and `UD-IQ2_M` trunks reach `173–208 GB/s` (`74–89%`) per `M=1` token because 4-bit block dequantization (`e4m3` per-16 scales, 32-byte NVFP4 blocks) is instruction-bound rather than purely load-bound on 48 SMs.
 - The `122B-A10B` HF `NVFP4` run measures `237.3 GB/s` effective, i.e. **slightly above** the `233.5 GB/s` 48-SM `uint4 __ldcs` microbenchmark — wide streaming reads in the GEMV kernels reach ~`240 GB/s` on this part, so treat `233.5 GB/s` as a conservative reference rather than an absolute cap.
 - At `MTP-2` (`M = 2` verify) each MoE step re-reads `body + 2 × active_experts` (`~2.0–2.7 GB` for `35B-A3B`), giving the observed `1.45–1.65×` over plain `M=1`; `DFlash-2` `B = 16` verify moves `~4–8×` the `M = 1` expert payload per round, which is why acceptance above ~`60%` is required to beat plain `M=1` on GB10.
+
+---
+
+## 7. Multi-Slot Batching on CUDA `TP = 1` (`--slots 1..64`)
+
+`Qwen35Cuda` keeps the single-slot (`--slots 1`, the default) arena untouched and allocates a **separate batched arena** for `--slots 2..64` (`LUNATIC_SLOTS`, set by `serve --slots N`): its own KV, GDN conv and GDN state per slot, `num_slots() = min(LUNATIC_SLOTS, chunk)`. One batched wave decodes `B` rows in a single `M = B` trunk pass through the existing split-K decode attention and the fused GDN `m1` kernels, with per-row sampling/argmax. Metal, Vulkan and `TP = 2` stay single-slot (`LUNATIC_SLOTS` is ignored at `TP = 2`).
+
+A batched wave whose `B` is a graph bucket (`B ∈ {2, 4, 8, 16, 32, 64}`) replays the captured trunk graph; any other width runs graphless, and so does the first wave of a bucket (the next wave of that bucket captures). `Q35_NO_GRAPH=1` disables capture and replay, including the c=1 `M=1` decode graph. The batched arena holds its GDN recurrent state in FP16 by default (`LUNATIC_GDN_FP16_STATE=0` forces FP32); the c=1 arena keeps FP32 on GB10 and `--slots 1` is unchanged, but `LUNATIC_GDN_FP16_STATE=1` flips the c=1 GDN state to FP16 as well (the automatic default only does that on tight `< 20 GiB` cards).
+
+```bash
+M=~/models/Qwen3.6-35B-A3B-MTP
+./target/release/lunatic-local info $M/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --ctx 32768 --slots 16   # 30.35 GiB
+./target/release/lunatic-local serve $M/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf \
+  --slots 16 --ctx 32768 --no-draft --host 127.0.0.1 --port 8080
+```
+
+Measured on `sparky1` (`GB10`, `sm_121a`, `TP = 1`, `ctx = 32,768`, `temperature: 0`, `128` output tokens, distinct ~170-token prompts per request over `/v1/completions` SSE, `--no-draft` because batched rows never use the draft):
+
+| `--slots` | C | aggregate tok/s | per-stream decode tok/s | mean TTFT |
+|---:|---:|---:|---:|---:|
+| `16` — `35B-A3B UD-IQ4_XS` | `1` | `81.9` | `88.0` | `105 ms` |
+| `16` | `2` | `131.2` | `72.9` | `194 ms` |
+| `16` | `4` | `204.4` | `60.3` | `379 ms` |
+| `16` | `8` | `293.3` | `46.7` | `749 ms` |
+| `16` | `16` | **`301.6`** | `24.2` | `1,490 ms` |
+| `32` | `16` | `302.1` | `24.3` | `1,501 ms` |
+| `32` | `32` | `365.0` | `14.5` | `2,290 ms` |
+| `64` (`--ctx 16384`) | `16` | `302.2` | `24.3` | `1,496 ms` |
+| `64` (`--ctx 16384`) | `32` | `365.7` | `14.5` | `2,283 ms` |
+| `64` (`--ctx 16384`) | `64` | **`469.9`** | `10.7` | `5,397 ms` |
+| `8` — `122B-A10B` HF `NVFP4` | `1` | `19.5` | `20.7` | `379 ms` |
+| `8` | `2` | `22.2` † | `16.3` | `731 ms` |
+| `8` | `4` | `43.7` † | `14.9` | `1,453 ms` |
+| `8` | `8` | **`67.2`** | `11.5` | `2,918 ms` |
+| `8` | `16` | `70.7` | `11.3` | `9,550 ms` (`≥ slots` → two waves) |
+
+> `†` one greedy row hit EOS before `128` tokens (`183` / `439` tokens emitted instead of `256` / `512`), so those two rates read low. `--slots 1..64` is the supported range (what `catalog` / `probe` advertise) and matches the engine cap (`MAX_BATCH_ROWS = 64`); `--slots 32` and `--slots 64` also spot-check the 35B's `Q6KP` `16`-row head chunks and the 122B's `gqa_rep > 8` attention batching.
+
+- **Graphs + FP16 batched GDN state (`C = 16` on the 35B: `269.1 → 301.6 tok/s`, `+12%`):** ablating each switch on the same server gives `294.6` with `Q35_NO_GRAPH=1` (a `B = 16` graph replay saves `~1.2 ms` per wave) and `276.4` with `LUNATIC_GDN_FP16_STATE=0`, so the FP16 batched state carries most of the gain and graphs add `2–4%` at `C = 8..16`.
+- **`35B-A3B` scales `3.7×` to `C = 16`** (`82 → 302 tok/s`), `365 tok/s` at `C = 32` and `470 tok/s` at `C = 64` (`--slots 64 --ctx 16384`); **`122B-A10B` scales `3.4×` to `C = 8`** (`19.5 → 67 tok/s`). The 35B `Q6_K` `Q6KP`-screened `lm_head` runs batched (the screen takes at most `16` rows per launch, so `B > 16` loops over chunks); the 122B `gqa_rep > 8` split-K decode attention (`q4_qsa_attn_splitk_part`) and its HF `NVFP4` head batch too.
+- **Slot memory is two arenas (`info`):** the c=1 arena always holds 1 KV slot and a 5-bank FP32 GDN ring; each batched slot adds 1 KV slot, an FP16 GDN bank and an equal-sized prefix snapshot copy. `--ctx 32768 --slots 16` on the 35B reads `30.35 GiB` (`16.95` weights + `11.69` KV for `17` KV slots + `1.23` state + `0.48` fixed) vs `18.41 GiB` at `--slots 1`, `--slots 64 --ctx 16384` reads `43.81 GiB`, and `--slots 8` on the 122B reads `85.66 GiB`. The FP16 batched state (`-½` bank) and the snapshot copy (`+½` bank) net out to the same `state` total as the earlier FP32 accounting, so the `info` totals are unchanged; `LUNATIC_NO_BATCH_PREFIX=1` drops the copies at run time but `info` still counts them, and `LUNATIC_GDN_FP16_STATE=0` doubles each batched slot's GDN state versus the `info` figure (`info` assumes FP16 batched state). `probe`/`catalog` use their own conservative constants (`kv_bytes_per_tok` `40,960` vs the real `~22.5 KB/token`), so `probe --slots 64 --ctx 32768` estimates higher than `info`.
+- **Prefill is serial per slot**, so **TTFT grows with the burst, not down**: a `16`-request burst of `~170`-token prompts at `C = 16` waits `1.49–1.51 s` for first token versus `105 ms` at `C = 1` (one `LUNATIC_NO_BATCH_PREFIX=1` run read `1,160 ms`; a `16`-request burst of `15.6K`-token prompts was `72.4 s` ≈ `16 × 4.5 s` in the design-time sweep, and neither graphs nor the FP16 state change prefill). `--slots 16` therefore raises throughput but makes long-prompt bursts *slower to first token* than `--slots 1`; do not use it to lower TTFT. `serve` also queues beyond the slot count (the 122B `C = 16` row above ran as two `8`-request waves).
+- **Per-slot prompt reuse:** each batched slot keeps a snapshot of its conv + GDN state after its last prefill. A batched admit restores that snapshot and prefills only the suffix when the new prompt is an **exact extension** of the slot's cached prompt tokens (`ids.starts_with(cached)`, `cached` at least `16` tokens, `ids.len() > cached.len()`); otherwise the slot state is zeroed and the prompt is prefilled from `0`. `serve`'s batcher asks `batched_slot_hint(ids, &free_slots)` so a follow-up turn lands on the slot holding its prefix; only the previous *prompt* is restored, so the previous turn's generated tokens are re-prefilled. `LUNATIC_NO_BATCH_PREFIX=1` disables the snapshots and the reuse. A reuse hit starts the suffix prefill at `pos0`, so the suffix's `chunk` boundaries differ from a cold prefill — as with the c=1 anchors, exact token equality with a cold prefill is not guaranteed on real weights. Measured (3.8K-token prompts, `max_tokens 16`): two interleaved conversations (`T = 0`, batched path) drop turn-2/3 TTFT from `1,863 ms` (reuse off, `LUNATIC_NO_BATCH_PREFIX=1`) to `~100 ms`, and a lone sampled request (`T = 0.6`, `--no-draft`, which runs batched) from `939 ms` to `55 ms`. Batched rows still report `x-lunatic-prefix-reason: disabled` / `cached_tokens = 0` on a reuse hit — the snapshot is engine-internal and not surfaced as HTTP usage.
+- **The single-slot path is not perturbed:** lone requests (greedy, or sampled with a draft loaded; with a draft, a sampled request only joins a wave once another request is queued) keep the MTP draft and the GPU prefix anchors (`35B-A3B` + MTP at `--slots 16`: lone `96`-token chat decode `114.2 tok/s` vs `114.5 tok/s` at `--slots 1` and `89.0 tok/s` with `--no-draft`; a `5,065`-token turn-2 still restored `cached = 4,096` after a 2-request batched wave, while at `--slots 1` those two requests clobbered the c=1 arena and the same turn re-prefilled cold). Batched rows never consult the draft or the c=1 prefix cache.
+- **Batched waves are not bit-identical to `M = 1`:** the wider GEMM/MoE reduction order flips near ties. Greedy `128`-token completions of the same prompt matched serial `7/32` (identical for the first `92–515` characters, then diverging in the thinking block); a low-entropy "list the numbers" prompt matched `13/16`, and `32/32` rows answered their own prompt (no slot mix-up). Pass `--no-draft` for the plain `M = 1` measurement; with a draft loaded, greedy batched rows still decode without it.
