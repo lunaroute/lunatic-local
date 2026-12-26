@@ -51,17 +51,24 @@ return HTTP 400 listing the valid names; `ref_audio`, `temperature`, `top_k`, `t
 
 | command | audio | time | notes |
 |---|---:|---:|---|
-| `speak … --best-of 1 --steps 7` ("Hey, um... I'm Caramel. This is actually my voice.") | 4.00 s | 6.0 s | RTF 1.50; flow ≈ 55 %, LM ≈ 10 %, CPU vocoder ≈ 10 % |
-| `speak … --best-of 4 --steps 16` ("Wait, hold on... you actually got the apartment?") | 3.36 s | 24.8 s | four takes batched on Metal (RTF 7.37) |
+| `speak … --best-of 1 --steps 7` ("Hey, um... I'm Caramel. This is actually my voice.") | 4.00 s | 1.83 s | **RTF 0.46 (2.19× RT)**; Metal 4 MPP + Metal vocoder |
+| `speak … --best-of 1 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.72 s | 2.50 s | **RTF 0.92 (1.09× RT)** (MLX `caramel.py`: 3.12 s; `LUNATIC_ENABLE_NAX=0`: 3.23 s) |
+| `speak … --best-of 1 --steps 16` ("Hey, um... I'm Caramel. This is actually my voice.") | 3.52 s | 3.22 s | **RTF 0.92 (1.09× RT)** (MLX `caramel.py`: 4.81 s) |
+| `speak … --best-of 4 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.40 s | 6.58 s | four takes batched on Metal + Metal vocoder (RTF 2.74) |
+| Metal vocoder alone (`take0_patches.npy`) | 2.72 s | 71.5 ms | **38× RT**, 125.2 dB SNR vs MLX, bit-exact streaming |
 | `/v1/audio/speech` streamed PCM, `steps 4`, "Streaming test." | 1.12 s | — | first chunk after the take finishes (vocoder is chunked, generation is not) |
 
 Parity against the MLX reference (injected noise, fixtures under `crates/model/tests/fixtures/caramel2/`):
-prefill `lm_h`/`res_h` 6.7e-3 / 5.6e-3 rel-RMS; one flow velocity 5.7e-3; stop logits exact;
-vocoder 120.7 dB SNR; whole takes match for the first patches and then diverge at the FSQ `round()`
-discontinuity, so whole-utterance equality is checked by ASR round trip, not samples.
+prefill `lm_h`/`res_h` 6.7e-3 / 5.5e-3 rel-RMS; one flow velocity 5.7e-3; stop logits exact;
+Metal vocoder 125.2 dB SNR (bit-exact stream vs buffered); whole takes match for the first patches
+and then diverge at the FSQ `round()` discontinuity, so whole-utterance equality is checked by ASR
+round trip, not samples.
 
-The Metal linear op uses `simdgroup_matrix` on every Apple family, M5 included; the M5 NAX
-(`mpp::tensor_ops::matmul2d`) variant is deferred (the design's NAX section was not built).
+The Metal linear op, vocoder pointwise convolutions, and vocoder transposed convolutions use Metal 4
+`mpp::tensor_ops::matmul2d` (`device bfloat × device float -> float` for transformer weights,
+`device float × device float -> float` for the F32 vocoder), which dispatches to M4 MPP and M5
+(`Apple10+`) NAX hardware; set `LUNATIC_ENABLE_NAX=0` to use the Metal 3 `simdgroup_matrix` / `float4`
+fallback. M5 hardware numbers are not yet measured here.
 
 ## Tests
 

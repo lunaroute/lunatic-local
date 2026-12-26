@@ -4,7 +4,6 @@ use super::*;
 use crate::caramel::cpu::{batch_patch_budget, inject_or_draw_noise, CaramelRequest, CaramelResult, CaramelStop, CaramelTiming, DecodedTake};
 use crate::caramel::model::CaramelModel;
 use crate::caramel::tables::FlowSchedule;
-use crate::caramel::vocoder::Vocoder;
 use vk::RecordedCmd;
 use std::sync::Arc;
 use std::time::Instant;
@@ -224,11 +223,13 @@ pub struct CaramelGpu {
     /// Recorded (prep, flow step, autoregressive step) commands of the current request.
     rec: Vec<(RecordedCmd, RecordedCmd, RecordedCmd)>,
     rec_tmp: Vec<(RecordedCmd, RecordedCmd, RecordedCmd)>,
+    /// Combined per-patch command: prep + noise copy + all (steps - zero) flow steps in one submit.
+    rec_flow_all: Option<RecordedCmd>,
     /// Patch cap the recorded commands were built for (per-take stride in `patches`).
     patches_cap: usize,
     weights: Arc<crate::caramel::weights::CaramelWeights>,
     host: CaramelModel,
-    vocoder: Vocoder,
+    vocoder: CaramelVocoderGpu,
     tokenizer: crate::caramel::tokenize::CaramelTokenizer,
     ffmpeg: Option<std::path::PathBuf>,
     ref_vecs: Vec<Vec<f64>>,
@@ -286,7 +287,9 @@ impl CaramelGpu {
         let weights = Arc::new(crate::caramel::weights::CaramelWeights::open(dir)?);
         let cfg = &weights.cfg;
         let host = CaramelModel::new(Arc::clone(&weights));
-        let vocoder = Vocoder::load(&weights)?;
+        let disable_mpp = !gpu.has_mpp_matmul()
+            || std::env::var("LUNATIC_ENABLE_NAX").ok().as_deref() == Some("0");
+        let vocoder = CaramelVocoderGpu::load(&gpu, &weights, disable_mpp)?;
         let tokenizer = crate::caramel::tokenize::CaramelTokenizer::from_dir(dir)?;
         let lay = Layout::new();
         let act = alloc_f32(&gpu, lay.total)?;
@@ -314,10 +317,11 @@ impl CaramelGpu {
             Ok(v.len() - 1)
         };
         let wb = |_i: usize| -> std::cell::Ref<'_, Vec<Buf>> { bufs.borrow() };
+        let linear_defs = if disable_mpp { "#define DISABLE_CARAMEL_MPP 1\n" } else { "" };
         let linear = |name: &str| -> Result<Pipe> {
             let i = w(name)?;
             let b = wb(i);
-            compile_op(&gpu, COps::Linear, &[&act, &b[i], &act], "")
+            compile_op(&gpu, COps::Linear, &[&act, &b[i], &act], linear_defs)
         };
         let normp = |name: &str| -> Result<Pipe> {
             let i = w(name)?;
@@ -400,6 +404,7 @@ impl CaramelGpu {
             cache: None, lay, act, aux, cos_lm, sin_lm, cos_local, sin_local, kv: None, cache_len: 0,
             rec: Vec::new(),
             rec_tmp: Vec::new(),
+            rec_flow_all: None,
             patches_cap: 1,
             weight_bufs: bufs.into_inner(),
             _mmaps: mmaps.into_inner(),
@@ -587,8 +592,8 @@ impl CaramelGpu {
         Ok(())
     }
 
-    /// Per-patch command recorded for `b` takes and a patch cap.
-    fn record(&mut self, b: usize, cap: usize, _steps: usize) -> Result<()> {
+    /// Per-patch command recorded for `b` takes, a patch cap, and flow schedule `(zero..steps)`.
+    fn record(&mut self, b: usize, cap: usize, steps: usize, zero: usize) -> Result<()> {
         let lay = &self.lay;
         self.patches_cap = cap.max(1);
         let cfg = self.cfg();
@@ -701,6 +706,26 @@ impl CaramelGpu {
             let ps: Vec<CaramelParams> = cmds.iter().map(|c| c.p).collect();
             self.gpu.record_items(&items_of(cmds, &ps))
         };
+        // Combine prep + noise copy + all (steps - zero) flow steps into one RecordedCmd so each
+        // patch takes 1 flow submit + 1 AR submit instead of 18 per-step CPU/GPU syncs.
+        let mut all_flow: Vec<Cmd<'_>> = Vec::with_capacity(prep.len() + 1 + (steps.saturating_sub(zero)) * flow.len());
+        for c in &prep {
+            all_flow.push(Cmd { pipe: c.pipe, p: c.p, g: c.g });
+        }
+        let p_nc = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(lay.x, lay.noise, 1, self.patches_cap, 0);
+        cmd(&mut all_flow, &self.copy, p_nc, (b * 256 / 256) as u32);
+        let seq_idx = 1usize; // index of SeqBuild inside `flow`
+        let upd_idx = flow.len() - 1; // index of FlowUpdate inside `flow`
+        for j in zero..steps {
+            for (ci, c) in flow.iter().enumerate() {
+                let mut cp = c.p;
+                if ci == seq_idx || ci == upd_idx {
+                    cp.n3 = 0x8000_0000u32 + j as u32;
+                }
+                all_flow.push(Cmd { pipe: c.pipe, p: cp, g: c.g });
+            }
+        }
+        self.rec_flow_all = Some(record(&all_flow)?);
         self.rec_tmp = vec![(record(&prep)?, record(&flow)?, record(&ar)?)];
         Ok(())
     }
@@ -728,23 +753,15 @@ impl CaramelGpu {
         }
         write_f32_at(&self.gpu, &self.act, self.lay.noise, &flat)?;
         self.prefill(&req.text_ids, req.voice, b, &plan)?;
-        let _ = self.record(b, plan.cap, steps)?;
+        let _ = self.record(b, plan.cap, steps, sched.zero)?;
         self.rec = std::mem::take(&mut self.rec_tmp);
         let t_prep_end = Instant::now();
         let mut flow_ms = 0.0;
         let mut lm_ms = 0.0;
-        let (nb, nr) = (cfg.backbone.num_layers, cfg.backbone.residual_layers);
-        let layers = nb + nr;
-        let _ = layers;
-        let c = plan.cache_len;
         let mut finished: Vec<Option<usize>> = vec![None; b];
         let mut i = 0usize;
         let deadline = req.deadline.map(|d| Instant::now() + d);
         self.gpu.run_items(&[Item::Fill(&self.act, (self.lay.x * 4) as u64, (b * 256 * 4) as u64, 0, true)], 1)?;
-        let noise_copy = {
-            let p = CaramelParams::new(b, 256, 0, AUX_PATCH).offsets(self.lay.x, self.lay.noise, 1, plan.cap, 0);
-            self.gpu.record_items(&[dispatch(&self.copy, &p, (b * 256 / 256) as u32)])?
-        };
         while i < plan.cap {
             if req.cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
                 anyhow::bail!("cancelled");
@@ -759,19 +776,11 @@ impl CaramelGpu {
             write_u32_at(&self.gpu, &self.aux, AUX_LMPOS, &positions)?;
             write_u32_at(&self.gpu, &self.aux, AUX_LMSLOT, &slots)?;
             write_u32_at(&self.gpu, &self.aux, AUX_PATCH, &[i as u32])?;
-            // Conditioning uses the previous patch (x after the last autoregressive step; zeros
-            // for the first patch), so `prep` runs before the noise copy replaces x.
-            self.gpu.submit_recorded(&self.rec[0].0)?;
-            self.gpu.submit_recorded(&noise_copy)?;
             let tf = Instant::now();
-            let (flow, ar) = (&self.rec[0].1, &self.rec[0].2);
-            for j in sched.zero..steps {
-                write_u32_at(&self.gpu, &self.aux, AUX_STEP, &[j as u32])?;
-                self.gpu.submit_recorded(flow)?;
-            }
+            self.gpu.submit_recorded(self.rec_flow_all.as_ref().expect("flow_all recorded"))?;
             flow_ms += tf.elapsed().as_secs_f64() * 1e3;
             let tl = Instant::now();
-            self.gpu.submit_recorded(&ar)?;
+            self.gpu.submit_recorded(&self.rec[0].2)?;
             lm_ms += tl.elapsed().as_secs_f64() * 1e3;
             let logits = read_f32_at(&self.gpu, &self.act, self.lay.stop_logits, b * 2)?;
             for k in 0..b {
@@ -827,7 +836,7 @@ impl CaramelGpu {
         let t = Instant::now();
         let decoded: Vec<DecodedTake> = takes
             .iter()
-            .map(|(p, s)| Ok(DecodedTake { patches: p.clone(), stopped: *s, wav: self.vocoder.decode(p, None)? }))
+            .map(|(p, s)| Ok(DecodedTake { patches: p.clone(), stopped: *s, wav: self.vocoder.decode(&self.gpu, p, false)? }))
             .collect::<Result<_>>()?;
         timing.vocoder_ms = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
@@ -853,7 +862,7 @@ impl CaramelGpu {
         let take = &takes[0];
         let patches = take.0.len() / 256;
         let per_chunk = (one.chunk_frames.max(4) / 4).min(patches.max(1));
-        let mut state = crate::caramel::vocoder::VocoderState::new(&self.vocoder.weights);
+        self.vocoder.reset_state(&self.gpu)?;
         let mut vocoder_ms = 0.0;
         let mut ttfa_ms = 0.0;
         let mut sent = 0;
@@ -861,7 +870,7 @@ impl CaramelGpu {
         while sent < patches {
             let n = per_chunk.min(patches - sent);
             let t = Instant::now();
-            let wav = self.vocoder.decode(&take.0[sent * 256..(sent + n) * 256], Some(&mut state))?;
+            let wav = self.vocoder.decode(&self.gpu, &take.0[sent * 256..(sent + n) * 256], true)?;
             vocoder_ms += t.elapsed().as_secs_f64() * 1e3;
             if ttfa_ms == 0.0 {
                 ttfa_ms = start.elapsed().as_secs_f64() * 1e3;
@@ -961,7 +970,7 @@ impl CaramelGpu {
         }
         write_f32_at(&self.gpu, &self.act, self.lay.noise, &flat)?;
         self.prefill(&req.text_ids, req.voice, b, &plan)?;
-        self.record(b, plan.cap, steps)?;
+        self.record(b, plan.cap, steps, sched.zero)?;
         self.rec = std::mem::take(&mut self.rec_tmp);
         // Positions for the LM step are irrelevant for the flow step; set them anyway.
         let positions: Vec<u32> = vec![plan.prefix_len as u32; b];

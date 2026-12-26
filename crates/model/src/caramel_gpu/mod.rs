@@ -6,7 +6,9 @@ use crate::caramel::{config::CaramelConfig, tables, weights::CaramelWeights};
 use anyhow::{Context, Result};
 
 mod engine;
+mod vocoder;
 pub use engine::CaramelGpu;
+pub use vocoder::CaramelVocoderGpu;
 use std::path::Path;
 use vk::{Buf, Gpu, Item, Pipe};
 
@@ -66,6 +68,11 @@ pub enum COps {
     BuildRows = 13,
     Concat2Rows = 14,
     CopyStrided = 15,
+    VocSnake = 16,
+    VocDwConv = 17,
+    VocPwConv = 18,
+    VocConvT = 19,
+    VocOutConv = 20,
 }
 
 impl COps {

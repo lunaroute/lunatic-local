@@ -185,3 +185,32 @@ fn gpu_batched_flow_vel_matches_cpu() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "needs CARAMEL_DIR"]
+fn gpu_vocoder_matches_reference_and_streams_identically() -> Result<()> {
+    let Some(gpu) = gpu_or_skip() else { return Ok(()) };
+    let w = model::caramel::weights::CaramelWeights::open(&dir())?;
+    let voc = model::caramel_gpu::CaramelVocoderGpu::load(&gpu, &w, false)?;
+    let (_, patches) = model::caramel::fixtures::read_npy(&fx("take0_patches.npy"))?;
+    let (_, want) = model::caramel::fixtures::read_npy(&fx("take0_wav.npy"))?;
+    let t0 = std::time::Instant::now();
+    let got = voc.decode(&gpu, &patches, false)?;
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(got.len(), want.len());
+    let sig: f64 = want.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    let err: f64 = got.iter().zip(&want).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum();
+    let snr = 10.0 * (sig / err.max(1e-30)).log10();
+    eprintln!("gpu vocoder buffered ({:.2} s audio): {ms:.1} ms, SNR {snr:.1} dB", got.len() as f64 / 48_000.0);
+    assert!(snr >= 40.0, "gpu vocoder SNR {snr:.1} dB < 40 dB");
+    // Streamed in 2-patch + remaining chunks must match buffered within 1e-4.
+    let split = 2 * 4 * 64;
+    voc.reset_state(&gpu)?;
+    let c1 = voc.decode(&gpu, &patches[..split], true)?;
+    let c2 = voc.decode(&gpu, &patches[split..], true)?;
+    let joined: Vec<f32> = c1.into_iter().chain(c2).collect();
+    let max_d = joined.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!("gpu vocoder stream vs buffered max |diff| {max_d:.2e}");
+    assert!(max_d < 1e-4, "max diff {max_d}");
+    Ok(())
+}
+
