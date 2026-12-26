@@ -9,9 +9,10 @@
 //! - Split-K Wave32 GQA-16 decode attention & WMMA FA2 prefill (`flint_attn_wmma`) with compact SWA-2048 ring
 //!   + global NoPE `Q8_0` (or `F16`) KV cache (`7.07 KiB/tok` global -> fits 128K+ context on 32-64 GB UMA).
 
+use crate::burst_draft::{ShadowBurstDrafter, SpecGovernor};
 use crate::flint::dequant_gguf_row;
 use crate::glimmer_vk::GlimmerConfig;
-use crate::sample::{sample as sample_logits, Rng, SampleCfg};
+use crate::sample::{argmax, sample as sample_logits, Rng, SampleCfg};
 use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::flint::{pipe_flint_attn, PcFlintAttn};
@@ -309,8 +310,16 @@ pub struct GlimmerGpu {
     i_pf_raw_emb: usize,
     i_pf_argmax: usize,
     i_pf_frame: usize,
+    i_pf_logits: usize,
     i_tap_f16: usize,
     i_dec_tap_f16: usize,
+    i_kv_swa: usize,
+    i_kv_glob: usize,
+    prefix_tokens: Vec<u32>,
+    prefix_kv_swa: Option<Buf>,
+    prefix_kv_glob: Option<Buf>,
+    last_prefix_report: prefix_cache::PrefixReport,
+    host_pf_logits: Vec<f32>,
 
     pub i_lm_codes: usize,
     pub i_lm_params: usize,
@@ -899,8 +908,16 @@ impl GlimmerGpu {
             i_pf_raw_emb,
             i_pf_argmax,
             i_pf_frame,
+            i_pf_logits,
             i_tap_f16,
             i_dec_tap_f16,
+            i_kv_swa,
+            i_kv_glob,
+            prefix_tokens: Vec::new(),
+            prefix_kv_swa: None,
+            prefix_kv_glob: None,
+            last_prefix_report: prefix_cache::PrefixReport::default(),
+            host_pf_logits: vec![0.0f32; VERIFY_B * vocab],
             i_lm_codes,
             i_lm_params,
             lm_canon,
@@ -928,6 +945,167 @@ impl GlimmerGpu {
 
     pub fn set_pos(&mut self, pos: u32) {
         self.pos = pos;
+    }
+
+    pub fn last_prefix_report(&self) -> prefix_cache::PrefixReport {
+        self.last_prefix_report.clone()
+    }
+
+    /// Strict prefix tokens of `ids` that the next prefill/generation would reuse (last token is never reused).
+    pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
+        if self.prefix_tokens.is_empty() || ids.is_empty() {
+            return 0;
+        }
+        let max = ids.len().saturating_sub(1).min(self.ctx as usize);
+        self.prefix_tokens
+            .iter()
+            .zip(ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(max)
+    }
+
+    fn make_prefix_report(&self, prompt: &[u32], restored: usize) -> prefix_cache::PrefixReport {
+        let entries = if self.prefix_tokens.is_empty() { None } else { Some(self.prefix_tokens.as_slice()) };
+        prefix_cache::build_simple_report(prompt, restored, entries.into_iter(), false, false, false)
+    }
+
+    fn save_prefix(&mut self, gpu: &Gpu, tokens: &[u32], min_len: usize) -> Result<()> {
+        if tokens.len() < min_len || tokens.is_empty() || tokens.len() > self.ctx as usize {
+            return Ok(());
+        }
+        if self.prefix_kv_swa.is_none() || self.prefix_kv_glob.is_none() {
+            self.prefix_kv_swa = Some(gpu.alloc(self.keep[self.i_kv_swa].size)?);
+            self.prefix_kv_glob = Some(gpu.alloc(self.keep[self.i_kv_glob].size)?);
+        }
+        let swa = self.prefix_kv_swa.as_ref().unwrap();
+        let glob = self.prefix_kv_glob.as_ref().unwrap();
+        gpu.run_items(
+            &[
+                Item::Copy(&self.keep[self.i_kv_swa], 0, swa, 0, self.keep[self.i_kv_swa].size),
+                Item::Copy(&self.keep[self.i_kv_glob], 0, glob, 0, self.keep[self.i_kv_glob].size),
+            ],
+            1,
+        )?;
+        self.prefix_tokens.clear();
+        self.prefix_tokens.extend_from_slice(tokens);
+        Ok(())
+    }
+
+    fn restore_prefix(&mut self, gpu: &Gpu, ids: &[u32], allow_exact: bool) -> Result<usize> {
+        let max = if allow_exact { ids.len() } else { ids.len().saturating_sub(1) };
+        let max = max.min(self.ctx as usize);
+        let common = if ids.is_empty() || self.prefix_tokens.is_empty() {
+            0
+        } else {
+            self.prefix_tokens
+                .iter()
+                .zip(ids.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(max)
+        };
+        if common == 0 {
+            self.pos = 0;
+            return Ok(0);
+        }
+        let (Some(swa), Some(glob)) = (self.prefix_kv_swa.as_ref(), self.prefix_kv_glob.as_ref()) else {
+            self.pos = 0;
+            return Ok(0);
+        };
+        gpu.run_items(
+            &[
+                Item::Copy(swa, 0, &self.keep[self.i_kv_swa], 0, self.keep[self.i_kv_swa].size),
+                Item::Copy(glob, 0, &self.keep[self.i_kv_glob], 0, self.keep[self.i_kv_glob].size),
+            ],
+            1,
+        )?;
+        self.pos = common as u32;
+        Ok(common)
+    }
+
+    /// Prime the single-slot prefix snapshot for `/v1/decisions` & `/v1/systemone` batches.
+    pub fn prime_prefix(&mut self, g: &Gguf, gpu: &Gpu, prefix: &[u32]) -> Result<usize> {
+        if prefix.is_empty() {
+            self.reset();
+            self.last_prefix_report = self.make_prefix_report(prefix, 0);
+            return Ok(0);
+        }
+        self.reset();
+        let hit = self.restore_prefix(gpu, prefix, true)?;
+        if hit < prefix.len() {
+            let _ = self.prefill_with_hook(g, gpu, &prefix[hit..], |_, _, _| Ok(()))?;
+        }
+        self.last_prefix_report = self.make_prefix_report(prefix, hit);
+        self.save_prefix(gpu, prefix, 0)?;
+        Ok(hit)
+    }
+
+    /// Evaluate a shared `prefix` plus independent `suffixes`, restoring the prefix KV snapshot per suffix.
+    pub fn eval_logits_batch(
+        &mut self,
+        g: &Gguf,
+        gpu: &Gpu,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if suffixes.iter().any(|s| s.is_empty()) {
+            bail!("empty suffix in eval_logits_batch");
+        }
+        for suf in suffixes {
+            if prefix.len() + suf.len() > self.ctx as usize {
+                bail!("Glimmer prefix+suffix exceeds ctx {}", self.ctx);
+            }
+        }
+        self.reset();
+        if !prefix.is_empty() {
+            let hit = self.restore_prefix(gpu, prefix, true)?;
+            if hit < prefix.len() {
+                let _ = self.prefill_with_hook(g, gpu, &prefix[hit..], |_, _, _| Ok(()))?;
+            }
+            self.save_prefix(gpu, prefix, 0)?;
+        }
+        let mut out = Vec::with_capacity(suffixes.len());
+        let mut total_cached = 0usize;
+        for suf in suffixes {
+            let restored = if prefix.is_empty() {
+                self.pos = 0;
+                0
+            } else {
+                self.restore_prefix(gpu, prefix, true)?
+            };
+            total_cached += restored;
+            let _ = self.prefill_with_hook(g, gpu, suf, |_, _, _| Ok(()))?;
+            out.push(self.host_logits.clone());
+        }
+        Ok((out, total_cached))
+    }
+
+    fn verify_block_logits(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32], w: usize) -> Result<()> {
+        if w != 8 && w != VERIFY_B {
+            bail!("GlimmerGpu: unsupported verify width {w}");
+        }
+        if tokens.len() != w {
+            bail!("GlimmerGpu: verify width {w} needs {w} tokens, got {}", tokens.len());
+        }
+        if self.pos as usize + w > self.ctx as usize {
+            bail!("GlimmerGpu: context full in verify_block (pos={} + {w} > ctx={})", self.pos, self.ctx);
+        }
+        let h = self.cfg.n_embd as usize;
+        for (i, &tok) in tokens.iter().enumerate() {
+            dequant_gguf_row(g, "token_embd.weight", tok as usize, &mut self.host_pf_emb[i * h..(i + 1) * h])?;
+        }
+        gpu.write_buf(&self.keep[self.i_pf_raw_emb], bytemuck::cast_slice(&self.host_pf_emb[..w * h]))?;
+        self.write_pf_frame(gpu, self.pos, w as u32)?;
+        gpu.submit_recorded(if w == 8 { &self.verify8_cmd } else { &self.verify16_cmd })?;
+        self.pos += w as u32;
+        let vocab = self.cfg.vocab_size as usize;
+        self.host_pf_logits.resize(w * vocab, 0.0);
+        gpu.read_buf(&self.keep[self.i_pf_logits], bytemuck::cast_slice_mut(&mut self.host_pf_logits[..w * vocab]))?;
+        Ok(())
     }
 
     pub fn lm_head_bufs(&self) -> (&Buf, &Buf, Canonical) {
@@ -1148,11 +1326,24 @@ impl GlimmerGpu {
 
     /// Evaluate logits for the final token of `ids` (for `/v1/decisions` & `/v1/systemone`).
     pub fn eval_logits(&mut self, g: &Gguf, gpu: &Gpu, ids: &[u32]) -> Result<Vec<f32>> {
-        self.reset();
-        Ok(self.prefill(g, gpu, ids)?.to_vec())
+        if ids.is_empty() {
+            bail!("empty prompt");
+        }
+        if ids.len() > self.ctx as usize {
+            bail!("GlimmerGpu: prompt len {} exceeds ctx {}", ids.len(), self.ctx);
+        }
+        let hit = self.restore_prefix(gpu, ids, false)?;
+        if hit < ids.len() {
+            let _ = self.prefill_with_hook(g, gpu, &ids[hit..], |_, _, _| Ok(()))?;
+        }
+        let logits = self.host_logits.clone();
+        self.last_prefix_report = self.make_prefix_report(ids, hit);
+        self.save_prefix(gpu, ids, 16)?;
+        Ok(logits)
     }
 
-    /// Streaming text generation (uses DFlash-2 block-8/16 speculative decoding when `df2` is attached & greedy).
+    /// Streaming text generation with prefix-cache reuse, DFlash-2 (greedy or sampled) and
+    /// draft-free `ShadowBurstDrafter` (`BurstEdit` / OpenAI `"prediction"`).
     #[allow(clippy::too_many_arguments)]
     pub fn generate_stream<F>(
         &mut self,
@@ -1163,6 +1354,8 @@ impl GlimmerGpu {
         prompt: &[u32],
         max_new: usize,
         sample: Option<(&SampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
         mut on_tok: F,
     ) -> Result<Vec<u32>>
     where
@@ -1170,26 +1363,41 @@ impl GlimmerGpu {
     {
         let mut rng_state = sample.map(|(s, seed)| (s, Rng::new(seed)));
         let greedy = rng_state.as_ref().map(|(s, _)| s.temp <= 0.0).unwrap_or(true);
+        let vocab = self.cfg.vocab_size as usize;
         self.reset();
         let mut out = Vec::new();
         if max_new == 0 || prompt.is_empty() {
             return Ok(out);
         }
+        if prompt.iter().any(|&t| t as usize >= vocab) {
+            bail!("invalid Glimmer token");
+        }
+        if prompt.len() > self.ctx as usize {
+            bail!("GlimmerGpu: prompt len {} exceeds ctx {}", prompt.len(), self.ctx);
+        }
 
-        if let (true, Some(df)) = (greedy, df2.as_deref_mut()) {
+        if let Some(df) = df2.as_deref_mut() {
+            // DFlash needs target taps for the whole prompt; keep the original cold path.
             df.reset_state(gpu)?;
             df.observe_tokens(gpu, sc, prompt)?;
             let n_taps = df.cfg.target_layers.len();
             let h = self.cfg.n_embd as usize;
             let tap_row_bytes = (n_taps * h * 2) as u64;
 
-            let logits = self.prefill_with_hook(g, gpu, prompt, |tap_buf, chunk, start_pos| {
-                let bytes = chunk as u64 * tap_row_bytes;
-                gpu.run_items(&[Item::Copy(tap_buf, 0, df.taps_buf(), 0, bytes)], 1)?;
-                df.commit_staged_taps(gpu, chunk, start_pos)?;
-                Ok(())
-            })?;
-            let first = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            let logits = {
+                let l = self.prefill_with_hook(g, gpu, prompt, |tap_buf, chunk, start_pos| {
+                    let bytes = chunk as u64 * tap_row_bytes;
+                    gpu.run_items(&[Item::Copy(tap_buf, 0, df.taps_buf(), 0, bytes)], 1)?;
+                    df.commit_staged_taps(gpu, chunk, start_pos)?;
+                    Ok(())
+                })?;
+                l.to_vec()
+            };
+            let first = if let Some((sc_cfg, rng)) = rng_state.as_mut() {
+                if sc_cfg.temp > 0.0 { sample_logits(&logits, sc_cfg, rng) } else { argmax(&logits) }
+            } else {
+                argmax(&logits)
+            };
             out.push(first);
             if !on_tok(first) || out.len() >= max_new {
                 return Ok(out);
@@ -1205,24 +1413,62 @@ impl GlimmerGpu {
                 dequant_gguf_row(g, "token_embd.weight", anchor as usize, &mut anchor_emb)?;
                 df.propose_block(gpu, anchor, &anchor_emb, self.pos, &mut block)?;
                 let old_pos = self.pos;
-                let (n_acc, bonus) = if use_16 && self.pos + 16 <= self.ctx && block.len() >= 16 {
-                    let mut blk16 = [0u32; 16];
-                    blk16.copy_from_slice(&block[..16]);
-                    let pred = self.verify_block16_greedy(g, gpu, &blk16)?;
+                let w = if use_16 && self.pos + 16 <= self.ctx && block.len() >= 16 { 16usize } else { 8usize };
+                let mut padded = vec![*block.last().unwrap_or(&anchor); w];
+                padded[0] = anchor;
+                for i in 0..w.min(block.len()) { padded[i] = block[i]; }
+
+                let (n_acc, bonus, emitted) = if greedy {
+                    let pred = if w == 8 {
+                        let mut b = [0u32; 8];
+                        b.copy_from_slice(&padded);
+                        self.verify_block8_greedy(g, gpu, &b)?.to_vec()
+                    } else {
+                        let mut b = [0u32; VERIFY_B];
+                        b.copy_from_slice(&padded);
+                        self.verify_block16_greedy(g, gpu, &b)?.to_vec()
+                    };
+                    let d = block.len().saturating_sub(1).min(w - 1);
                     let mut a = 0usize;
-                    while a < 15 && pred[a] == blk16[a + 1] {
+                    while a < d && pred[a] == padded[a + 1] {
                         a += 1;
                     }
-                    (a, pred[a])
+                    let bonus = pred[a];
+                    let mut emitted = Vec::with_capacity(a + 1);
+                    emitted.extend_from_slice(&padded[1..1 + a]);
+                    emitted.push(bonus);
+                    (a, bonus, emitted)
                 } else {
-                    let mut blk8 = [0u32; 8];
-                    blk8.copy_from_slice(&block[..8]);
-                    let pred = self.verify_block8_greedy(g, gpu, &blk8)?;
+                    self.verify_block_logits(g, gpu, &padded, w)?;
+                    let d = block.len().saturating_sub(1).min(w - 1);
                     let mut a = 0usize;
-                    while a < 7 && pred[a] == blk8[a + 1] {
-                        a += 1;
+                    let mut bonus = 0u32;
+                    let mut emitted = Vec::with_capacity(w);
+                    let (sc_cfg, rng) = rng_state.as_mut().unwrap();
+                    let scale = self.cfg.logit_scale;
+                    let cap = self.cfg.final_logit_softcapping;
+                    for i in 0..w {
+                        let row = &mut self.host_pf_logits[i * vocab..(i + 1) * vocab];
+                        if scale != 1.0 || cap > 0.0 {
+                            for v in row.iter_mut() {
+                                let mut x = *v * scale;
+                                if cap > 0.0 {
+                                    x = cap * (x / cap).clamp(-10.0, 10.0).tanh();
+                                }
+                                *v = x;
+                            }
+                        }
+                        let token = sample_logits(row, sc_cfg, rng);
+                        if i < d && padded[i + 1] == token {
+                            a += 1;
+                            emitted.push(token);
+                        } else {
+                            bonus = token;
+                            emitted.push(token);
+                            break;
+                        }
                     }
-                    (a, pred[a])
+                    (a, bonus, emitted)
                 };
                 let n_commit = 1 + n_acc;
                 ema_acc = ema_acc * 0.65 + (n_commit as f32) * 0.35;
@@ -1232,59 +1478,152 @@ impl GlimmerGpu {
                     use_16 = false;
                 }
                 self.set_pos(old_pos + n_commit as u32);
-
-                let bytes = n_commit as u64 * tap_row_bytes;
+                let bytes = (n_commit as u64) * tap_row_bytes;
                 gpu.run_items(&[Item::Copy(self.verify_tap_f16_buf(), 0, df.taps_buf(), 0, bytes)], 1)?;
                 df.commit_staged_taps(gpu, n_commit, old_pos)?;
-
-                let mut emitted = Vec::with_capacity(n_commit);
                 let mut stop = false;
-                for k in 0..n_acc {
-                    let tk = block[1 + k];
+                for &tk in &emitted {
                     out.push(tk);
-                    emitted.push(tk);
                     if !on_tok(tk) || out.len() >= max_new {
                         stop = true;
                         break;
                     }
                 }
+                df.observe_tokens(gpu, sc, &emitted)?;
+                anchor = bonus;
                 if stop {
                     break;
                 }
-                out.push(bonus);
-                emitted.push(bonus);
-                if !on_tok(bonus) || out.len() >= max_new {
-                    break;
-                }
-                df.observe_tokens(gpu, sc, &emitted)?;
-                anchor = bonus;
             }
             return Ok(out);
         }
 
-        // Standard (sampled or non-draft) decode
-        let logits = self.prefill(g, gpu, prompt)?;
-        let mut next = match rng_state.as_mut() {
-            Some((sc_cfg, rng)) if sc_cfg.temp > 0.0 => sample_logits(logits, sc_cfg, rng),
-            _ => logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32,
+        // No DFlash: strict prefix-cache reuse + BurstEdit/lookup for greedy, standard loop for sampled.
+        let hit = self.restore_prefix(gpu, prompt, false)?;
+        let logits = {
+            let l = self.prefill_with_hook(g, gpu, &prompt[hit..], |_, _, _| Ok(()))?;
+            l.to_vec()
+        };
+        let mut next = if let Some((sc_cfg, rng)) = rng_state.as_mut() {
+            if sc_cfg.temp > 0.0 { sample_logits(&logits, sc_cfg, rng) } else { argmax(&logits) }
+        } else {
+            argmax(&logits)
         };
         out.push(next);
-        if !on_tok(next) {
-            return Ok(out);
-        }
-        while out.len() < max_new && self.pos < self.ctx {
-            next = match rng_state.as_mut() {
-                Some((sc_cfg, rng)) if sc_cfg.temp > 0.0 => {
-                    let lg = self.step(g, gpu, next)?;
-                    sample_logits(lg, sc_cfg, rng)
+        let mut stopped = !on_tok(next) || out.len() >= max_new;
+        if !stopped && greedy {
+            let mut drafter = ShadowBurstDrafter::new(prompt, prediction_tokens, shadow_views);
+            let mut governor = SpecGovernor::new();
+            governor.reset_for_request();
+            let mut anchor = next;
+            while out.len() < max_new && self.pos < self.ctx {
+                let rem = (max_new - out.len()).min((self.ctx - self.pos) as usize);
+                let max_d = rem.saturating_sub(1).min(15);
+                let prop = if max_d >= 2 {
+                    drafter.propose(anchor, max_d).filter(|bp| {
+                        governor.allow_spec(bp)
+                            && (bp.from_prediction
+                                || bp.locked_cursor
+                                || (bp.from_prompt && bp.match_len >= 5 && bp.tokens.len() >= 3)
+                                || (bp.match_len >= 10 && bp.consistency >= 0.8))
+                    })
+                } else {
+                    None
+                };
+                if let Some(bp) = prop {
+                    let d = bp.tokens.len().min(max_d);
+                    let w = if d + 1 <= 8 { 8usize } else { VERIFY_B };
+                    if self.pos as usize + w > self.ctx as usize {
+                        let t0 = std::time::Instant::now();
+                        let nx = self.step_greedy(g, gpu, anchor)?;
+                        governor.record_plain_step(t0.elapsed().as_secs_f64() * 1e3);
+                        drafter.push_committed(&[anchor]);
+                        out.push(nx);
+                        anchor = nx;
+                        if !on_tok(anchor) || out.len() >= max_new {
+                            break;
+                        }
+                        continue;
+                    }
+                    let mut block = vec![anchor; w];
+                    if d > 0 {
+                        block[1..1 + d].copy_from_slice(&bp.tokens[..d]);
+                    }
+                    let old_pos = self.pos;
+                    let t0 = std::time::Instant::now();
+                    let pred = if w == 8 {
+                        let mut b = [0u32; 8];
+                        b.copy_from_slice(&block);
+                        self.verify_block8_greedy(g, gpu, &b)?.to_vec()
+                    } else {
+                        let mut b = [0u32; VERIFY_B];
+                        b.copy_from_slice(&block);
+                        self.verify_block16_greedy(g, gpu, &b)?.to_vec()
+                    };
+                    let mut a = 0usize;
+                    while a < d && pred[a] == block[a + 1] {
+                        a += 1;
+                    }
+                    let bonus = pred[a];
+                    self.set_pos(old_pos + 1 + a as u32);
+                    let dt = t0.elapsed().as_secs_f64() * 1e3;
+                    if a > 0 {
+                        governor.record_spec_step(dt, a + 1);
+                    } else {
+                        governor.record_plain_step(dt);
+                    }
+                    let mut emitted = Vec::with_capacity(a + 1);
+                    emitted.extend_from_slice(&block[1..1 + a]);
+                    emitted.push(bonus);
+                    drafter.record_outcome(&bp, a, bonus);
+                    let mut committed = Vec::with_capacity(1 + a);
+                    committed.push(anchor);
+                    committed.extend_from_slice(&block[1..1 + a]);
+                    drafter.push_committed(&committed);
+                    anchor = bonus;
+                    for &tk in &emitted {
+                        out.push(tk);
+                        if !on_tok(tk) || out.len() >= max_new {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                } else {
+                    let t0 = std::time::Instant::now();
+                    let nx = self.step_greedy(g, gpu, anchor)?;
+                    governor.record_plain_step(t0.elapsed().as_secs_f64() * 1e3);
+                    drafter.push_committed(&[anchor]);
+                    out.push(nx);
+                    anchor = nx;
+                    if !on_tok(anchor) || out.len() >= max_new {
+                        break;
+                    }
                 }
-                _ => self.step_greedy(g, gpu, next)?,
-            };
-            out.push(next);
-            if !on_tok(next) {
-                break;
+            }
+        } else if !stopped {
+            while out.len() < max_new && self.pos < self.ctx {
+                let (sc_cfg, rng) = rng_state.as_mut().unwrap();
+                let lg = self.step(g, gpu, next)?;
+                next = sample_logits(lg, sc_cfg, rng);
+                out.push(next);
+                if !on_tok(next) {
+                    break;
+                }
             }
         }
+        let processed = self.pos as usize;
+        let mut full = Vec::with_capacity(processed);
+        full.extend_from_slice(prompt);
+        let need = processed.saturating_sub(full.len());
+        if need > 0 {
+            full.extend_from_slice(&out[..need.min(out.len())]);
+        }
+        full.truncate(processed);
+        self.last_prefix_report = self.make_prefix_report(prompt, hit);
+        self.save_prefix(gpu, &full, 16)?;
         Ok(out)
     }
 }
