@@ -265,7 +265,14 @@ fn main() {
         }
     }
     // Native Metal ASR shaders built separately from OWNED.
-    for mshader in ["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops"] {
+    for mshader in [
+        "cohere_asr_ops",
+        "nemotron_asr_ops",
+        "whisper_ops",
+        "nemotron3_diar_ops",
+        "nemotron_pee_ops",
+        "pee_attn_d128",
+    ] {
         let msl_path = metal_dir.join(format!("{mshader}.metal"));
         println!("cargo:rerun-if-changed={}", msl_path.display());
         let msl = std::fs::read_to_string(&msl_path)

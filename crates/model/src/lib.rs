@@ -62,7 +62,7 @@ pub mod nemotron_h;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_h_gpu;
 pub mod nemotron_transcribe;
-#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+#[cfg(feature = "vulkan")]
 pub mod nemotron_transcribe_gpu;
 pub mod qwen35;
 #[cfg(feature = "vulkan")]

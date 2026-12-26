@@ -1,11 +1,11 @@
 //! GPU tests for the Nemotron 3.5 Transcribe PEE Vulkan ops (`kernels::nemotron_pee`) and the
 //! sub-pixel upsampler pipeline (`WHISP_OP_IM2COL_F16` + F16 GEMM + bias/ReLU), against plain-Rust
 //! reference implementations of the CUDA formulas.
-#![cfg(all(feature = "vulkan", not(target_os = "macos")))]
+#![cfg(feature = "vulkan")]
 
 use half::f16;
 use kernels::nemotron3_diar::{
-    diar_push, DiarMmL, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE,
+    diar_push, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE,
 };
 use kernels::nemotron_pee::*;
 use kernels::qwen4::PcQ4Mm;
@@ -15,9 +15,9 @@ use vk::{Buf, Gpu, Item};
 
 fn try_gpu() -> Option<Gpu> {
     match Gpu::new() {
-        Ok(g) if g.coopmat.f16_m == 16 => Some(g),
+        Ok(g) if cfg!(target_os = "macos") || g.coopmat.f16_m == 16 => Some(g),
         Ok(_) => {
-            eprintln!("skipping PEE op test: requires AMD RDNA 3/3.5 Wave32 WMMA");
+            eprintln!("skipping PEE op test: requires Apple Silicon Metal or AMD RDNA 3/3.5 Wave32 WMMA");
             None
         }
         Err(e) => {
@@ -201,6 +201,65 @@ fn pee_attn_d128_matches_cpu() {
     assert!(cos > 0.9999 && err < 4e-3, "pee_attn_d128 err={err} cos={cos}");
 }
 
+/// Edge cases for `pee_attn_d128`: short sequences (`L = 1`, `L = 7`), explicit key count `a3 < L`,
+/// and custom output stride `a2 < 128`.
+#[test]
+fn pee_attn_d128_edge_cases_match_cpu() {
+    let Some(gpu) = try_gpu() else { return };
+    const DH: usize = 128;
+    let scale = 1.0f32 / (DH as f32).sqrt();
+    let mut rng = Rng(23);
+    for (h_heads, t_len, keys_arg, d_arg) in [(2usize, 1usize, 0usize, 0usize), (2, 7, 5, 0), (2, 35, 29, 96)] {
+        let keys = if keys_arg == 0 { t_len } else { keys_arg };
+        let d_out = if d_arg == 0 { DH } else { d_arg };
+        let (bq, q) = buf_f16(&gpu, &rng.vec(h_heads * t_len * DH, -0.5, 0.5));
+        let (bk, k) = buf_f16(&gpu, &rng.vec(h_heads * t_len * DH, -0.5, 0.5));
+        let (bv, v) = buf_f16(&gpu, &rng.vec(h_heads * t_len * DH, -0.5, 0.5));
+        let bout = buf_zero(&gpu, t_len * h_heads * d_out * 2);
+        let pipe = pipe_pee_attn(&gpu, &bq, &bk, &bv, &bout).unwrap();
+        run(
+            &gpu,
+            &pipe,
+            &whisp_push(t_len as u32, h_heads as u32, d_arg as u32, keys_arg as u32, 0, 0, scale, 0.0),
+            (t_len.div_ceil(PEE_ATTN_ROWS as usize) as u32, h_heads as u32, 1),
+        );
+        let got = read_f16(&gpu, &bout, t_len * h_heads * d_out);
+        assert!(got.iter().all(|x| x.is_finite()), "NaN/inf for L={t_len} keys={keys} d={d_out}");
+        let mut want = vec![0f32; t_len * h_heads * d_out];
+        for h in 0..h_heads {
+            for qt in 0..t_len {
+                let mut scores = vec![0f32; keys];
+                let mut mx = f32::NEG_INFINITY;
+                for kt in 0..keys {
+                    let mut s = 0f32;
+                    for d in 0..DH {
+                        s += q[(h * t_len + qt) * DH + d] * k[(h * t_len + kt) * DH + d];
+                    }
+                    s *= scale;
+                    scores[kt] = s;
+                    mx = mx.max(s);
+                }
+                let mut sum = 0f32;
+                for s in &mut scores {
+                    *s = (*s - mx).exp();
+                    sum += *s;
+                }
+                for d in 0..d_out {
+                    let mut acc = 0f32;
+                    for kt in 0..keys {
+                        acc += (scores[kt] / sum) * v[(h * t_len + kt) * DH + d];
+                    }
+                    want[(qt * h_heads + h) * d_out + d] = acc;
+                }
+            }
+        }
+        let err = max_abs(&got, &want);
+        let cos = cosine(&got, &want);
+        println!("pee_attn_d128 edge (L={t_len}, keys={keys}, d={d_out}) err {err:.3e} cos {cos:.6}");
+        assert!(cos > 0.9999 && err < 4e-3, "L={t_len} keys={keys} d={d_out}: err={err} cos={cos}");
+    }
+}
+
 /// Speaker fusion: 8-frame sigmoid pool + threshold + LN(8) + LN(D) + diar kernel injection.
 #[test]
 fn pee_fuse_inplace_matches_cpu() {
@@ -317,11 +376,10 @@ fn diar_upsample_matches_cpu() {
     run(&gpu, &xbias_pipe, &diar_push(C_IN as u32, T as u32, 0, 0, 0, 0, 0.0, 0.0), (1, T as u32, 1));
     let im2col = pipe_whisp_op(&gpu, WHISP_OP_IM2COL_F16, 256, &b_x, &b_im2col, &dm, &dm, &dm, &dm, &dm).unwrap();
     run(&gpu, &im2col, &whisp_push(T as u32, C_IN as u32, 1, 1, 0, 0, 0.0, 0.0), (1, T as u32, 1));
-    let lay = DiarMmL { bm: 64, bn: 128, wg: 256, sg_m: 4, swap: true };
+    let lay = pee_mm_layout();
     let gemm = pipe_pee_mm(&gpu, lay, &w, &b_im2col, &b_out, &dm).unwrap();
     let pc = PcQ4Mm { m: C_OUT as u32, n: T as u32, k: (3 * C_IN) as u32, split_k: 1, hc: 1 };
-    let (mx, ny) = (((C_OUT as u32).div_ceil(lay.bm)), (T as u32).div_ceil(lay.bn));
-    run(&gpu, &gemm, bytemuck::bytes_of(&pc), (ny, mx, 1));
+    run(&gpu, &gemm, bytemuck::bytes_of(&pc), pee_mm_grid(lay, C_OUT as u32, T as u32));
     let act = kernels::nemotron3_diar::pipe_diar_op(
         &gpu, DIAR_OP_BIAS_ACT_F16, DIAR_WG_ELEMENTWISE, &b_out, &b_bias, &dm, &dm, &dm, &dm, &dm,
     )
@@ -357,36 +415,35 @@ fn diar_upsample_matches_cpu() {
     let _ = raw_buf;
 }
 
-/// F16x16 WMMA GEMM with RNE F16 output (`pipe_pee_mm`) matches an F32 CPU matmul rounded to F16.
+/// F16 GEMM with RNE F16 output (`pipe_pee_mm`) matches an F32 CPU matmul rounded to F16,
+/// including small-M (`M = 8`, matching `diar.head.single_hidden_to_spks`).
 #[test]
 fn pee_mm_rne_matches_cpu() {
     let Some(gpu) = try_gpu() else { return };
-    const M: usize = 64;
-    const N: usize = 20;
-    const K: usize = 96;
     let mut rng = Rng(61);
-    let (bw, w) = buf_f16(&gpu, &rng.vec(M * K, -0.5, 0.5));
-    let (bx, x) = buf_f16(&gpu, &rng.vec(N * K, -1.5, 1.5));
-    let by = buf_zero(&gpu, N * M * 2);
+    let lay = pee_mm_layout();
     let dm = buf_zero(&gpu, 16);
-    let lay = DiarMmL { bm: 64, bn: 128, wg: 256, sg_m: 4, swap: true };
-    let pipe = pipe_pee_mm(&gpu, lay, &bw, &bx, &by, &dm).unwrap();
-    let pc = PcQ4Mm { m: M as u32, n: N as u32, k: K as u32, split_k: 1, hc: 1 };
-    let grid = (N.div_ceil(lay.bn as usize) as u32, M.div_ceil(lay.bm as usize) as u32, 1);
-    run(&gpu, &pipe, bytemuck::bytes_of(&pc), grid);
-    let got = read_f16(&gpu, &by, N * M);
-    let mut want = vec![0f32; N * M];
-    for t in 0..N {
-        for m in 0..M {
-            let mut acc = 0f32;
-            for k in 0..K {
-                acc += x[t * K + k] * w[m * K + k];
+    for (m, n, k) in [(64usize, 20usize, 96usize), (8, 25, 192)] {
+        let (bw, w) = buf_f16(&gpu, &rng.vec(m * k, -0.5, 0.5));
+        let (bx, x) = buf_f16(&gpu, &rng.vec(n * k, -1.5, 1.5));
+        let by = buf_zero(&gpu, n * m * 2);
+        let pipe = pipe_pee_mm(&gpu, lay, &bw, &bx, &by, &dm).unwrap();
+        let pc = PcQ4Mm { m: m as u32, n: n as u32, k: k as u32, split_k: 1, hc: 1 };
+        run(&gpu, &pipe, bytemuck::bytes_of(&pc), pee_mm_grid(lay, m as u32, n as u32));
+        let got = read_f16(&gpu, &by, n * m);
+        let mut want = vec![0f32; n * m];
+        for t in 0..n {
+            for r in 0..m {
+                let mut acc = 0f32;
+                for kk in 0..k {
+                    acc += x[t * k + kk] * w[r * k + kk];
+                }
+                want[t * m + r] = f16::from_f32(acc).to_f32();
             }
-            want[t * M + m] = f16::from_f32(acc).to_f32();
         }
+        let err = max_abs(&got, &want);
+        let cos = cosine(&got, &want);
+        println!("pee_mm_rne ({m}x{n}x{k}) max abs err {err:.3e} cos {cos:.6}");
+        assert!(cos > 0.99999 && err <= 1e-2, "pee_mm_rne ({m}x{n}x{k}) err={err} cos={cos}");
     }
-    let err = max_abs(&got, &want);
-    let cos = cosine(&got, &want);
-    println!("pee_mm_rne max abs err {err:.3e} cos {cos:.6}");
-    assert!(cos > 0.99999 && err <= 1e-2, "pee_mm_rne err={err} cos={cos}");
 }

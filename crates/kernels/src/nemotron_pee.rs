@@ -1,15 +1,15 @@
-//! Vulkan kernel descriptors for Nemotron 3.5 Transcribe (PEE audio encoder + speaker fusion).
+//! Vulkan (RDNA Wave32 WMMA) and Apple Silicon Metal kernel descriptors for
+//! Nemotron 3.5 Transcribe (PEE audio encoder + speaker fusion).
 //!
-//! Shaders are RDNA Wave32 WMMA (`pee_attn_d128`, `nemotron_pee_ops`); the PEE matrix products
-//! reuse `qwen4_mm` (F16 weights, F16 activations) and LayerNorm/im2col reuse `whisper_ops`.
-//! Bindings and push constants are documented in the shader sources.
+//! PEE matrix products reuse `qwen4_mm` (F16 weights, F16 activations, IEEE RNE F16 outputs)
+//! and LayerNorm/im2col reuse `whisper_ops`. Bindings and push constants are documented in the
+//! shader sources (`nemotron_pee_ops.{comp,metal}`, `pee_attn_d128.{comp,metal}`).
 
+use crate::nemotron3_diar::DiarMmL;
 use anyhow::Result;
 use vk::{Buf, Gpu, Pipe};
 
-#[cfg(not(target_os = "macos"))]
 pub const NEMOTRON_PEE_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_pee_ops.spv"));
-#[cfg(not(target_os = "macos"))]
 pub const PEE_ATTN_D128_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pee_attn_d128.spv"));
 #[cfg(not(target_os = "macos"))]
 pub const PEE_MM_RNE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_f16_rne_wmma.spv"));
@@ -21,8 +21,24 @@ pub const PEE_OP_FUSE_INPLACE_F16: u32 = 1;
 /// F16 + F32 bias -> F32 conversion.
 pub const PEE_OP_F16_BIAS_TO_F32: u32 = 2;
 
-/// Queries per workgroup of the PEE Dh=128 attention kernel.
+/// Queries per workgroup of the PEE Dh=128 attention kernel (32 on both Metal and RDNA Vulkan).
 pub const PEE_ATTN_ROWS: u32 = 32;
+
+/// F16 GEMM tile layout for the PEE encoder: 64x64 non-swapped on Metal (`qwen4_mm.metal`),
+/// 64x128 swapped on Linux RDNA Wave32 WMMA (`qwen4_mm_f16_rne_wmma`).
+pub fn pee_mm_layout() -> DiarMmL {
+    if cfg!(target_os = "macos") {
+        DiarMmL { bm: 64, bn: 64, wg: 128, sg_m: 2, swap: false }
+    } else {
+        DiarMmL { bm: 64, bn: 128, wg: 256, sg_m: 4, swap: true }
+    }
+}
+
+/// Dispatch grid `(gx, gy, 1)` for a PEE GEMM with output rows `m` and tokens `n`.
+pub fn pee_mm_grid(l: DiarMmL, m: u32, n: u32) -> (u32, u32, u32) {
+    let (mx, ny) = (m.div_ceil(l.bm), n.div_ceil(l.bn));
+    if l.swap { (ny, mx, 1) } else { (mx, ny, 1) }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -55,58 +71,68 @@ pub fn pipe_pee_op(
     b5: &Buf,
     b6: &Buf,
 ) -> Result<Pipe> {
-    #[cfg(not(target_os = "macos"))]
-    return gpu.new_pipe_sg(
+    gpu.new_pipe_sg(
         NEMOTRON_PEE_OPS_SPV,
         &[b0, b1, b2, b3, b4, b5, b6],
         std::mem::size_of::<PcPee>() as u32,
         wg,
+        #[cfg(target_os = "macos")]
+        &[(0, op)],
+        #[cfg(not(target_os = "macos"))]
         &[(0, op), (2, wg)],
         32,
-    );
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (gpu, op, wg, b0, b1, b2, b3, b4, b5, b6);
-        anyhow::bail!("Nemotron 3.5 Transcribe PEE kernels are Vulkan (RDNA WMMA) only")
-    }
+    )
 }
 
-/// F16x16 WMMA GEMM with F16 output rounded to nearest even (matching CUDA/torch), used by the
-/// PEE encoder so every F16 conversion in the audio path matches the reference.
-pub fn pipe_pee_mm(gpu: &Gpu, l: crate::nemotron3_diar::DiarMmL, w: &Buf, x: &Buf, y: &Buf, dummy: &Buf) -> Result<Pipe> {
-    use crate::qwen4::{PcQ4Mm, Q4_MM_F16};
+/// F16 GEMM with RNE F16 output (matching CUDA/torch), used by the PEE encoder.
+pub fn pipe_pee_mm(gpu: &Gpu, l: DiarMmL, w: &Buf, x: &Buf, y: &Buf, dummy: &Buf) -> Result<Pipe> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::qwen4::{pipe_q4_mm_acc, Q4_MM_F16};
+        let _ = (l.wg, l.sg_m, l.swap);
+        pipe_q4_mm_acc(gpu, Q4_MM_F16, true, 1, l.bm, l.bn, false, w, dummy, x, y, dummy, dummy)
+    }
     #[cfg(not(target_os = "macos"))]
-    return gpu.new_pipe_sg(
-        PEE_MM_RNE_SPV,
-        &[w, dummy, x, y, dummy, dummy],
-        std::mem::size_of::<PcQ4Mm>() as u32,
-        l.wg,
-        &[
-            (0, Q4_MM_F16),
-            (1, 1),
-            (2, 1),
-            (3, l.bm),
-            (4, l.bn),
-            (5, l.wg),
-            (6, 0),
-            (7, l.sg_m),
-            (8, u32::from(l.swap)),
-        ],
-        32,
-    );
-    #[cfg(target_os = "macos")]
     {
-        let _ = (gpu, l, w, x, y, dummy);
-        anyhow::bail!("PEE GEMM is Vulkan (RDNA WMMA) only")
+        use crate::qwen4::{PcQ4Mm, Q4_MM_F16};
+        gpu.new_pipe_sg(
+            PEE_MM_RNE_SPV,
+            &[w, dummy, x, y, dummy, dummy],
+            std::mem::size_of::<PcQ4Mm>() as u32,
+            l.wg,
+            &[
+                (0, Q4_MM_F16),
+                (1, 1),
+                (2, 1),
+                (3, l.bm),
+                (4, l.bn),
+                (5, l.wg),
+                (6, 0),
+                (7, l.sg_m),
+                (8, u32::from(l.swap)),
+            ],
+            32,
+        )
     }
 }
 
-/// Bidirectional Wave32 FlashAttention for the PEE ASR branch (Dh = 128), same push constants
+/// Bidirectional FlashAttention for the PEE ASR branch (Dh = 128), same push constants
 /// as Whisper: a0 = L, a1 = H, a2 = d (0 -> 128), a3 = keys (0 -> L), f0 = softmax scale.
 pub fn pipe_pee_attn(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, y: &Buf) -> Result<Pipe> {
+    use crate::whisper::PcWhisper;
+    #[cfg(target_os = "macos")]
+    {
+        gpu.new_pipe_sg(
+            PEE_ATTN_D128_SPV,
+            &[q, k, v, y],
+            std::mem::size_of::<PcWhisper>() as u32,
+            128,
+            &[],
+            32,
+        )
+    }
     #[cfg(not(target_os = "macos"))]
     {
-        use crate::whisper::PcWhisper;
         gpu.new_pipe_sg(
             PEE_ATTN_D128_SPV,
             &[q, k, v, y],
@@ -115,10 +141,5 @@ pub fn pipe_pee_attn(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, y: &Buf) -> Result<Pi
             &[(2, 64)],
             32,
         )
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (gpu, q, k, v, y);
-        anyhow::bail!("PEE Dh=128 attention is Vulkan (RDNA WMMA) only")
     }
 }

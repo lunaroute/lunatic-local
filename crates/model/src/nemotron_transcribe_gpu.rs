@@ -700,10 +700,13 @@ pub struct NemotronTranscribeGpu {
 
 impl NemotronTranscribeGpu {
     pub fn load(gpu: &Gpu, path: &Path, enc_fmt: WeightFmt) -> Result<Self> {
+        #[cfg(not(target_os = "macos"))]
         ensure!(
             gpu.supports_asr() && gpu.coopmat.f16_m == 16,
             "Nemotron 3.5 Transcribe on Vulkan requires AMD RDNA 3/3.5 Wave32 WMMA (16x16x16 F16 coopmat + subgroup size control)"
         );
+        #[cfg(target_os = "macos")]
+        bail!("Nemotron 3.5 Transcribe Metal engine not enabled yet");
         ensure!(
             matches!(enc_fmt, WeightFmt::F16),
             "Nemotron 3.5 Transcribe on Vulkan currently supports the F16 PEE encoder (--quant f16)"
