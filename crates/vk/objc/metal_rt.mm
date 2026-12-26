@@ -459,11 +459,18 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
         }
         dev->info.apple_family = fam;
         dev->info.has_bfloat = (fam >= 8) ? 1u : 0u;
+#if LUNATIC_HAS_MTL4_SDK
+        dev->info.has_mpp_matmul = (macos_at_least(26) && fam >= 8) ? 1u : 0u;
+#else
+        dev->info.has_mpp_matmul = 0u;
+#endif
         // On Apple10+ (M5+) with Metal 4 (macOS 26+), enable GPU Neural Accelerators (`mpp::tensor_ops::matmul2d`)
-        // by default (`LUNATIC_ENABLE_NAX=0` opts out to `simdgroup_matrix`).
+        // by default (`LUNATIC_ENABLE_NAX=0` opts out; `LUNATIC_ENABLE_NAX=force` enables the NAX shader path on
+        // Apple8/9 + macOS 26+ for compile/parity testing without M5 hardware).
         const char* en_nax = std::getenv("LUNATIC_ENABLE_NAX");
         const bool nax_disabled = (en_nax && (std::strcmp(en_nax, "0") == 0 || std::strcmp(en_nax, "false") == 0));
-        dev->info.has_nax = (fam >= 10 && macos_at_least(26) && !nax_disabled) ? 1u : 0u;
+        const bool nax_forced = (en_nax && std::strcmp(en_nax, "force") == 0);
+        dev->info.has_nax = (dev->info.has_mpp_matmul && !nax_disabled && (fam >= 10 || nax_forced)) ? 1u : 0u;
         dev->info.max_threads_per_tg = (uint32_t)mtl.maxThreadsPerThreadgroup.width;
         dev->info.max_tg_mem_bytes = (uint32_t)mtl.maxThreadgroupMemoryLength;
         dev->info.recommended_ws = (uint64_t)mtl.recommendedMaxWorkingSetSize;

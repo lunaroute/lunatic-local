@@ -40,6 +40,7 @@ struct LmtlDeviceInfo {
     name: [c_char; 128],
     apple_family: u32,
     has_metal4: u32,
+    has_mpp_matmul: u32,
     has_nax: u32,
     has_bfloat: u32,
     max_threads_per_tg: u32,
@@ -557,6 +558,10 @@ impl Gpu {
 
     pub fn has_metal4(&self) -> bool {
         self.info.has_metal4 != 0
+    }
+
+    pub fn has_mpp_matmul(&self) -> bool {
+        self.info.has_mpp_matmul != 0
     }
 
     pub fn has_nax(&self) -> bool {

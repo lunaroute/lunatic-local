@@ -778,48 +778,6 @@ impl DenseW {
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Bf16 | Canonical::F16 if x_f32 != qctx.i_dummy => {
-                if cfg!(target_os = "macos")
-                    && !qctx.exact
-                    && gpu.has_nax()
-                    && (m == 4 || m == 8)
-                    && self.rows >= 256
-                    && self.k >= 256
-                    && self.k % 64 == 0
-                {
-                    let bm_mm = if gpu.has_nax() && self.rows >= 2048 { 64u32 } else { 32u32 };
-                    let p = if q8 != qctx.i_dummy && sa != qctx.i_dummy {
-                        kernels::qwen4::pipe_q4_mm_q8(
-                            gpu,
-                            canonical_mm_fmt(self.canon),
-                            0,
-                            bm_mm,
-                            8,
-                            &keep[self.ci],
-                            &keep[self.pi],
-                            &keep[q8],
-                            &keep[out],
-                            &keep[qctx.i_tab],
-                            &keep[sa],
-                        )?
-                    } else {
-                        pipe_q4_mm(
-                            gpu,
-                            canonical_mm_fmt(self.canon),
-                            false,
-                            0,
-                            bm_mm,
-                            8,
-                            &keep[self.ci],
-                            &keep[self.pi],
-                            &keep[x_f32],
-                            &keep[out],
-                            &keep[qctx.i_tab],
-                            &keep[qctx.i_dummy],
-                        )?
-                    };
-                    let pc = PcQ4Mm { m: self.rows, n: m, k: self.k, split_k: 1, hc: 1 };
-                    return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(bm_mm), 1));
-                }
                 let d = &keep[qctx.i_dummy];
                 // For M >= 4 on Apple Silicon, `one_row = false` on `rows >= 128` (`w_router` 256x2048,
                 // `output_hc_down` 256x8192, `indexer.k_proj` 128x2048) caches activations in 8 KiB `sh_x`
@@ -851,54 +809,6 @@ impl DenseW {
             | Canonical::Mxfp4
             | Canonical::Bf16
             | Canonical::F16 => {
-                let k_align = if matches!(self.canon, Canonical::Bf16 | Canonical::F16) {
-                    64u32
-                } else {
-                    (self.canon.block_elems() as u32).max(64)
-                };
-                if cfg!(target_os = "macos")
-                    && !qctx.exact
-                    && gpu.has_nax()
-                    && (m == 4 || m == 8)
-                    && self.rows >= 256
-                    && self.k >= 256
-                    && self.k % k_align == 0
-                    && (q8 != qctx.i_dummy || x_f32 != qctx.i_dummy)
-                {
-                    let bm_mm = if gpu.has_nax() && self.rows >= 2048 { 64u32 } else { 32u32 };
-                    let p = if q8 != qctx.i_dummy && sa != qctx.i_dummy {
-                        kernels::qwen4::pipe_q4_mm_q8(
-                            gpu,
-                            canonical_mm_fmt(self.canon),
-                            0,
-                            bm_mm,
-                            8,
-                            &keep[self.ci],
-                            &keep[self.pi],
-                            &keep[q8],
-                            &keep[out],
-                            &keep[qctx.i_tab],
-                            &keep[sa],
-                        )?
-                    } else {
-                        pipe_q4_mm(
-                            gpu,
-                            canonical_mm_fmt(self.canon),
-                            false,
-                            0,
-                            bm_mm,
-                            8,
-                            &keep[self.ci],
-                            &keep[self.pi],
-                            &keep[x_f32],
-                            &keep[out],
-                            &keep[qctx.i_tab],
-                            &keep[qctx.i_dummy],
-                        )?
-                    };
-                    let pc = PcQ4Mm { m: self.rows, n: m, k: self.k, split_k: 1, hc: 1 };
-                    return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(bm_mm), 1));
-                }
                 let fmt = misc_fmt(self.canon)?;
                 let nb = if matches!(self.canon, Canonical::Bf16 | Canonical::F16) {
                     self.k / 32
@@ -2592,8 +2502,9 @@ impl Qwen4Gpu {
                         ));
                         next_bar = true;
                     }
-                    let (pk, pushk, gk, gky) = ple.w_key.pipe_m(gpu, &keep, pipes, m, i_ple_emb, i_ple_q8, i_ple_sa, i_ple_key, qctx)?;
-                    let (pv, pushv, gv, gvy) = ple.w_val.pipe_m(gpu, &keep, pipes, m, i_ple_emb, i_ple_q8, i_ple_sa, i_ple_val, qctx)?;
+                    let (ple_q8, ple_sa) = if ple_needs_q8 { (i_ple_q8, i_ple_sa) } else { (i_dummy, i_dummy) };
+                    let (pk, pushk, gk, gky) = ple.w_key.pipe_m(gpu, &keep, pipes, m, i_ple_emb, ple_q8, ple_sa, i_ple_key, qctx)?;
+                    let (pv, pushv, gv, gvy) = ple.w_val.pipe_m(gpu, &keep, pipes, m, i_ple_emb, ple_q8, ple_sa, i_ple_val, qctx)?;
                     steps.push(q4_step(pk, pushk, gk, gky, next_bar));
                     steps.push(q4_step(pv, pushv, gv, gvy, false)); // parallel with ple_key
 
@@ -3005,6 +2916,7 @@ impl Qwen4Gpu {
                 let bn: u32 = std::env::var("LUNATIC_QWEN4_MM_BN").ok().and_then(|v| v.parse().ok()).filter(|b| matches!(b, 8 | 16 | 32 | 64)).unwrap_or(8);
                 let bm: u32 = if bn == 8 { 64 } else { 128 };
                 let can_fuse_gu = !gpu.has_nax()
+                    && bn <= 16
                     && blk.w_gate_exps.canon == blk.w_up_exps.canon
                     && blk.w_gate_exps.canon != Canonical::Nvfp4
                     && !matches!(std::env::var("LUNATIC_NO_FUSED_MOE_GU").ok().as_deref(), Some("1" | "true"));

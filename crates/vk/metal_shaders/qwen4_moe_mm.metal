@@ -63,7 +63,13 @@ struct Pc {
 // In MODE == 4 (fused gate + up + SwiGLU), rows [0..BM_OUT) hold gate and [BM_OUT..BM) hold up.
 // Small verify tiles (BN=8) use BM=64 so total SLM fits <= 10,788 B (unlocking 3 WGs/core across all IQ1/IQ2/K formats on Apple M4!).
 // In MODE == 4 (fused gate + up + SwiGLU), rows [0..BM_OUT) hold gate and [BM_OUT..BM) hold up.
-constexpr constant bool USE_SG1_MPP = (HAS_MPP_MATMUL != 0) && (USE_M5_NAX == 0) && (BN == 32u || BN == 64u) && (MODE == 2u || MODE == 4u) && (F16_ACC == 0u) && (FMT != 3u);
+#if defined(__HAVE_BFLOAT__)
+#define Q4_MOE_HAS_BF16 1
+#else
+#define Q4_MOE_HAS_BF16 0
+#endif
+#define Q4_MOE_USE_SG1 (HAS_MPP_MATMUL && Q4_MOE_HAS_BF16 && (SPEC_2 == 32u || SPEC_2 == 64u) && (SPEC_0 == 2u || SPEC_0 == 4u) && SPEC_4 == 0u && SPEC_1 != 3u)
+constexpr constant bool USE_SG1_MPP = (Q4_MOE_USE_SG1 != 0);
 constexpr constant uint BM       = (BN == 8u) ? 64u : 128u;
 constexpr constant uint BM_OUT   = (MODE == 4u) ? (BM >> 1u) : BM;
 constexpr constant uint BK       = 32u;
@@ -79,18 +85,22 @@ constexpr constant uint MOE_ROW_W = MOE_PRELOAD ? (MOE_PU + 1u) : 1u;
 constexpr constant uint SH_P_WORDS = (FMT <= 5u) ? (USE_SG1_MPP ? 4u : ((BM * 4u > 512u) ? (BM * 4u) : 512u))
                                    : ((FMT == 6u) ? 512u : ((FMT == 9u) ? 256u : ((FMT == 11u || FMT == 12u) ? 512u : 4u)));
 
-#if USE_M5_NAX
+#if Q4_MOE_USE_SG1
+// Q4_MOE_USE_SG1 (BN=32|64 MODE 2/4): 64 threads (2 autonomous simdgroups, 10.5 KiB SLM -> 3 WGs/core!).
+constexpr constant uint WG_MOE = 64u;
+#elif USE_M5_NAX
 constexpr constant uint WG_MOE = (BN == 64u) ? 512u : ((BN == 32u) ? 256u : ((BN == 16u) ? 128u : 64u));
 #else
-// USE_SG1_MPP (BN=32|64 MODE 2/4): 64 threads (2 autonomous simdgroups, 10.5 KiB SLM -> 3 WGs/core!).
 // BN=8 verify: 128 threads (4 simdgroups, <= 10.7 KiB SLM -> 3 WGs/core).
-constexpr constant uint WG_MOE = USE_SG1_MPP ? 64u : ((BN == 64u) ? 512u : ((BN == 32u) ? 256u : 128u));
+constexpr constant uint WG_MOE = (BN == 64u) ? 512u : ((BN == 32u) ? 256u : 128u);
 #endif
 constexpr constant uint N_SG   = WG_MOE >> 5u;
-#if USE_M5_NAX
+#if Q4_MOE_USE_SG1
+constexpr constant uint SG_M   = 2u;
+#elif USE_M5_NAX
 constexpr constant uint SG_M   = (BN == 8u) ? 2u : 4u;
 #else
-constexpr constant uint SG_M   = USE_SG1_MPP ? 2u : 4u;
+constexpr constant uint SG_M   = 4u;
 #endif
 constexpr constant uint SG_N   = N_SG / SG_M;
 constexpr constant uint SUB_M  = BM / SG_M;
@@ -1033,7 +1043,7 @@ inline ushort pack_bf16_rne(float v) {
     return ushort((u0 + 0x7FFFu + ((u0 >> 16u) & 1u)) >> 16u);
 }
 
-#if HAS_MPP_MATMUL && !USE_M5_NAX && (SPEC_2 == 32u || SPEC_2 == 64u) && (SPEC_0 == 2u || SPEC_0 == 4u) && SPEC_4 == 0u && SPEC_1 != 3u
+#if Q4_MOE_USE_SG1
 inline void stage_sg1_w32(
     uint lane,
     uint eid,
@@ -1983,7 +1993,7 @@ kernel void main0(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#if HAS_MPP_MATMUL && !USE_M5_NAX && (SPEC_2 == 32u || SPEC_2 == 64u) && (SPEC_0 == 2u || SPEC_0 == 4u) && SPEC_4 == 0u && SPEC_1 != 3u
+#if Q4_MOE_USE_SG1
     if (cnt == 0u) { return; }
     uint r_base_sg1   = tgid.x * BM_OUT;
     constexpr uint PASS_STEP = (MODE == 4u) ? 32u : 64u;

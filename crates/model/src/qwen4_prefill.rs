@@ -739,7 +739,7 @@ impl Qwen4Prefill {
                 }
             };
             let can_fuse_gu = cfg!(target_os = "macos")
-                && !gpu.has_nax()
+                && gpu.has_mpp_matmul()
                 && blk.w_gate_exps.canon == blk.w_up_exps.canon
                 && blk.w_gate_exps.canon != Canonical::Nvfp4
                 && blk.w_gate_exps.exp_c_bytes == blk.w_up_exps.exp_c_bytes

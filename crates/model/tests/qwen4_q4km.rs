@@ -488,6 +488,44 @@ fn interleaved_metal_slots_restore_logits() -> Result<()> {
     Ok(())
 }
 
+/// `--kv-snapshot` round trip on the toy model: the restored bank covers the saved prompt and reproduces the
+/// next token's logits; a corrupt snapshot is refused and leaves the cache cold.
+#[test]
+fn kv_snapshot_round_trip_restores_prefix_and_logits() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_kv_snapshot")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let snap = tmp.join("toy.kv");
+    let _env = EnvRestore::set(&[("LUNATIC_KV_SNAPSHOT", Some(snap.to_str().unwrap()))]);
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 1)?;
+    eng.enable_auto_history_banks(&gpu, 2)?;
+    let prompt: Vec<u32> = (0..200u32).map(|i| (i * 7 % 120) + 1).collect();
+    let _ = eng.prefill_fast(&gpu, &prompt, true)?;
+    eng.save_prefix_ckpt(&gpu, true)?;
+    let (_, reference, _) = eng.step_logits(&gpu, 11, prompt.len() as u32)?;
+    assert!(eng.save_kv_snapshot(&gpu)?);
+
+    // A fresh process starts empty and reloads the bank from the snapshot file.
+    eng.reset_state(&gpu)?;
+    assert!(eng.restore_kv_snapshot(&gpu)?);
+    let mut turn = prompt.clone();
+    turn.push(11);
+    let (logits, hit) = eng.eval_logits(&gpu, &turn)?;
+    assert_eq!(hit, prompt.len(), "restored bank did not cover the saved prompt");
+    assert!(cosine(&reference, &logits) > 0.99999, "restored prefix changed the next-token logits");
+
+    // Another model's or a corrupt snapshot is ignored and the cache stays cold.
+    let mut bytes = std::fs::read(&snap)?;
+    bytes[8] ^= 0xff;
+    std::fs::write(&snap, &bytes)?;
+    eng.reset_state(&gpu)?;
+    assert!(!eng.restore_kv_snapshot(&gpu)?);
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &turn, true)?, 0);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
 #[test]
 fn qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity() -> Result<()> {
     use model::sample::SampleCfg;
