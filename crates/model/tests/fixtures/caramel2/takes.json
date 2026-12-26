@@ -1,0 +1,17 @@
+{
+ "steps": 16,
+ "schedule": "cosine125_180",
+ "seeds": [
+  697,
+  698
+ ],
+ "frames_per_patch": 4,
+ "patches": [
+  17,
+  15
+ ],
+ "stopped": [
+  true,
+  true
+ ]
+}

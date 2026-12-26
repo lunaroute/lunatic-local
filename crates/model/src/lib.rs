@@ -3,6 +3,7 @@
 pub mod asr_cache;
 pub mod blocks;
 pub mod burst_draft;
+pub mod caramel;
 pub mod cohere_asr;
 pub mod cohere_asr_cpu;
 #[cfg(feature = "vulkan")]

@@ -1,0 +1,54 @@
+{
+ "text": "Wait, hold on... you actually got the apartment?",
+ "tone": "normal",
+ "voices": {
+  "caramel-2-female": {
+   "ref_len": 61,
+   "prefix_len": 76,
+   "cap": 94,
+   "cache_len": 512,
+   "text_ids": [
+    1,
+    27159,
+    59342,
+    4515,
+    1432,
+    72,
+    72,
+    72,
+    1449,
+    4780,
+    3596,
+    1358,
+    17272,
+    74
+   ]
+  },
+  "caramel-2-male": {
+   "ref_len": 36,
+   "prefix_len": 51,
+   "cap": 94,
+   "cache_len": 512,
+   "text_ids": [
+    1,
+    27159,
+    59342,
+    4515,
+    1432,
+    72,
+    72,
+    72,
+    1449,
+    4780,
+    3596,
+    1358,
+    17272,
+    74
+   ]
+  }
+ },
+ "step": {
+  "cap": 94,
+  "stop_argmax": 0
+ }
+}
