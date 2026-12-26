@@ -37,6 +37,8 @@ fn usage() -> ! {
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--task transcribe|translate] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
   lunatic-local transcribe <asr_model_dir> --diarizer <diar_dir> <audio> [--response-format text|verbose_json|diarized_json]
   lunatic-local diarize <diar_dir> <audio> [--format rttm|json] [--threshold 0.5] [--min-speaker-s 5] [--probs-out file.npy]
+  lunatic-local embed-voice <spk_dir> <audio> [--vad-model <path>] [--json]
+  lunatic-local identify-voice <spk_dir> <audio> --candidates <file.json> [--threshold <F>] [--margin <F>] [--min-speech-ms <MS>] [--vad-model <path>] [--json]
   lunatic-local speak <tts_model_dir> [<text>] [--out out.wav] [--voice <name>] [--ref-audio <wav>] [--lang auto|english|...] [--quant q8_0|f16] [--seed N] [--stdin-jsonl]
   lunatic-local info <model.gguf | nemochonk_dir | neutrino_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
@@ -856,6 +858,19 @@ fn main() -> Result<()> {
                     return lunatic_local::tts_http::serve_tts_http(bind_addr, name, engine);
                 }
             }
+            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+            {
+                if let Some(info) = lunatic_asr::inspect_speaker_model(model_path)? {
+                    serve::http::watch_proxy_parent()?;
+                    let engine = lunatic_asr::SpeakerEmbeddingEngine::load(model_path)?;
+                    let vad = match flag_str("--vad-model") {
+                        Some(p) => Some(lunatic_asr::SileroVad::load(Path::new(&p))?),
+                        None => None,
+                    };
+                    let name = served_model_name.unwrap_or(info.name);
+                    return lunatic_local::voice_http::serve_voice_http(bind_addr, name, engine, vad);
+                }
+            }
             let default_effort = flag_str("--reasoning-effort");
             // Temperature for requests that omit `temperature` (OpenAI / Anthropic default to 1).
             // `--default-temperature 0` keeps the old greedy-when-omitted behaviour.
@@ -1174,6 +1189,91 @@ fn main() -> Result<()> {
         Some("diarize") => {
             eprintln!("diarize needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA");
             std::process::exit(2);
+        }
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+        Some("embed-voice") => {
+            let model_dir = Path::new(positional.get(1).context("speaker model directory required")?);
+            let audio = Path::new(positional.get(2).context("audio path required")?);
+            let engine = lunatic_asr::SpeakerEmbeddingEngine::load(model_dir)?;
+            let vad = match flag_str("--vad-model") {
+                Some(p) => Some(lunatic_asr::SileroVad::load(Path::new(&p))?),
+                None => None,
+            };
+            let (pcm, _) = model::cohere_audio::load_wav_16k_mono(audio)?;
+            let emb = engine
+                .embed_pcm(&pcm, lunatic_asr::SAMPLE_RATE, vad.as_ref())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let min_speech_ms = lunatic_asr::voice_id::MIN_EMBED_SPEECH_MS;
+            if emb.speech_ms < min_speech_ms {
+                anyhow::bail!(
+                    "insufficient_speech: audio contains {} ms of speech; at least {min_speech_ms} ms is required to embed",
+                    emb.speech_ms
+                );
+            }
+            if args.iter().any(|a| a == "--json") {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "object": "audio.embedding",
+                        "model_key": emb.model_key,
+                        "dimension": emb.dimension,
+                        "embedding": emb.vector,
+                        "duration_ms": emb.duration_ms,
+                        "speech_ms": emb.speech_ms,
+                    })
+                );
+            } else {
+                println!(
+                    "{} dim={} duration_ms={} speech_ms={}",
+                    emb.model_key, emb.dimension, emb.duration_ms, emb.speech_ms
+                );
+                println!("{}", serde_json::to_string(&emb.vector)?);
+            }
+        }
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+        Some("identify-voice") => {
+            let model_dir = Path::new(positional.get(1).context("speaker model directory required")?);
+            let audio = Path::new(positional.get(2).context("audio path required")?);
+            let candidates_path = flag_str("--candidates").context("--candidates <file.json> is required")?;
+            let engine = lunatic_asr::SpeakerEmbeddingEngine::load(model_dir)?;
+            let info = engine.info().clone();
+            let overrides = lunatic_local::voice_http::parse_match_overrides(
+                flag_str("--threshold").as_deref(),
+                flag_str("--margin").as_deref(),
+                flag_str("--min-speech-ms").as_deref(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let op = lunatic_asr::voice_id::resolve_operating_point(info.operating_point.as_ref(), &overrides)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let raw = std::fs::read_to_string(&candidates_path)
+                .with_context(|| format!("read {candidates_path}"))?;
+            let candidates = lunatic_asr::voice_id::validate_candidates_json(&raw, &info.model_key, info.dimension)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let vad = match flag_str("--vad-model") {
+                Some(p) => Some(lunatic_asr::SileroVad::load(Path::new(&p))?),
+                None => None,
+            };
+            let (pcm, _) = model::cohere_audio::load_wav_16k_mono(audio)?;
+            let emb = engine
+                .embed_pcm(&pcm, lunatic_asr::SAMPLE_RATE, vad.as_ref())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let result = lunatic_asr::SpeakerRecognizer::match_embedding(&emb, &candidates, &op)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if args.iter().any(|a| a == "--json") {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": result.outcome.as_str(),
+                        "voiceprint_id": result.voiceprint_id,
+                        "name": result.name,
+                        "speech_ms": result.speech_ms,
+                    })
+                );
+            } else {
+                let id = result.voiceprint_id.as_deref().map(|v| format!(" voiceprint_id={v}")).unwrap_or_default();
+                let name = result.name.as_deref().map(|v| format!(" name={v}")).unwrap_or_default();
+                println!("{} speech_ms={}{id}{name}", result.outcome.as_str(), result.speech_ms);
+            }
         }
         #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
         Some("speak") => {

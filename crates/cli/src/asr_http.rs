@@ -884,7 +884,29 @@ fn write_http(stream: &mut TcpStream, status: u16, reason: &str, ct: &str, body:
     Ok(())
 }
 
+/// Request body framing failure for [`read_http_body_limited`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyReadError {
+    /// `Content-Length` or a chunked frame exceeds `max_bytes`.
+    TooLarge(usize),
+    /// Unparsable chunk size or truncated body.
+    Malformed(String),
+}
+
 fn read_http_body<R: BufRead>(reader: &mut R, headers: &HashMap<String, String>) -> Result<Vec<u8>> {
+    read_http_body_limited(reader, headers, MAX_ASR_BODY_BYTES).map_err(|e| match e {
+        BodyReadError::TooLarge(limit) => anyhow::anyhow!("request body exceeds {limit} bytes"),
+        BodyReadError::Malformed(msg) => anyhow::anyhow!("{msg}"),
+    })
+}
+
+/// Read a `Content-Length` or chunked HTTP/1.1 request body, rejecting anything above `max_bytes`.
+pub(crate) fn read_http_body_limited<R: BufRead>(
+    reader: &mut R,
+    headers: &HashMap<String, String>,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, BodyReadError> {
+    let malformed = |e: std::io::Error| BodyReadError::Malformed(e.to_string());
     if headers
         .get("transfer-encoding")
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
@@ -893,22 +915,23 @@ fn read_http_body<R: BufRead>(reader: &mut R, headers: &HashMap<String, String>)
         let mut out = Vec::new();
         loop {
             let mut sz_line = String::new();
-            reader.read_line(&mut sz_line)?;
+            reader.read_line(&mut sz_line).map_err(malformed)?;
             let sz_hex = sz_line.trim().split(';').next().unwrap_or("");
-            let sz = usize::from_str_radix(sz_hex, 16).context("invalid chunk size")?;
+            let sz = usize::from_str_radix(sz_hex, 16)
+                .map_err(|_| BodyReadError::Malformed("invalid chunk size".to_string()))?;
             if sz == 0 {
                 let mut trailer = String::new();
                 let _ = reader.read_line(&mut trailer);
                 break;
             }
-            if out.len().saturating_add(sz) > MAX_ASR_BODY_BYTES {
-                bail!("request body exceeds 256 MiB limit");
+            if out.len().saturating_add(sz) > max_bytes {
+                return Err(BodyReadError::TooLarge(max_bytes));
             }
             let start = out.len();
             out.resize(start + sz, 0);
-            reader.read_exact(&mut out[start..])?;
+            reader.read_exact(&mut out[start..]).map_err(malformed)?;
             let mut crlf = [0u8; 2];
-            reader.read_exact(&mut crlf)?;
+            reader.read_exact(&mut crlf).map_err(malformed)?;
         }
         return Ok(out);
     }
@@ -916,11 +939,11 @@ fn read_http_body<R: BufRead>(reader: &mut R, headers: &HashMap<String, String>)
         .get("content-length")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    if len > MAX_ASR_BODY_BYTES {
-        bail!("content-length {len} exceeds 256 MiB limit");
+    if len > max_bytes {
+        return Err(BodyReadError::TooLarge(max_bytes));
     }
     let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    reader.read_exact(&mut buf).map_err(malformed)?;
     Ok(buf)
 }
 
@@ -1078,14 +1101,14 @@ fn extract_form_name(headers: &str) -> Option<String> {
     None
 }
 
-fn decode_pcm_s16le(bytes: &[u8]) -> Vec<f32> {
+pub(crate) fn decode_pcm_s16le(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 * (1.0 / 32768.0))
         .collect()
 }
 
-fn decode_pcm_f32le(bytes: &[u8]) -> Vec<f32> {
+pub(crate) fn decode_pcm_f32le(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))

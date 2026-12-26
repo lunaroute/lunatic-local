@@ -11,6 +11,8 @@ pub mod diar_format;
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 pub mod tts_http;
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+pub mod voice_http;
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 pub mod proxy;
 pub mod budget;
 pub mod catalog;
@@ -61,6 +63,8 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--vad",
     "--no-vad",
     "--no-whisper-filter",
+    "--return-speaker-embeddings",
+    "--identify-speakers",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +77,8 @@ pub enum HelpTopic {
     Bench,
     Transcribe,
     Diarize,
+    EmbedVoice,
+    IdentifyVoice,
     Speak,
     Sidecar,
     Quickstart,
@@ -88,6 +94,8 @@ fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
         "bench" => Some(HelpTopic::Bench),
         "transcribe" => Some(HelpTopic::Transcribe),
         "diarize" => Some(HelpTopic::Diarize),
+        "embed-voice" => Some(HelpTopic::EmbedVoice),
+        "identify-voice" => Some(HelpTopic::IdentifyVoice),
         "speak" => Some(HelpTopic::Speak),
         "sidecar" => Some(HelpTopic::Sidecar),
         "quickstart" => Some(HelpTopic::Quickstart),
@@ -130,6 +138,9 @@ COMMANDS:
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
                                   --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
   diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
+  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, pure CPU)
+  identify-voice <spk_dir> <audio> --candidates <file.json>
+                                  Stateless open-set voiceprint identification (pure CPU)
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA Vulkan / NVIDIA CUDA + CPU oracle)
   quickstart                      Print the general agent guide (probe, info, serve, discovery & proxy YAML)
   proxy <config.yaml>             Serve several configured model IDs at one address (--example-config, --check)
@@ -275,6 +286,8 @@ DESCRIPTION:
   --diarizer <diar_dir> (Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan or NVIDIA CUDA; Cohere or Nemotron ASR) also loads
   Nemotron-3-Diarization: response_format=diarized_json, or verbose_json with diarize=true, labels words
   and turns with speakers.
+  For an `ecapa_tdnn_speaker` checkpoint directory, serves the standalone Voice ID API instead
+  (POST /v1/audio/embeddings, POST /v1/audio/voiceprints/identify); see `lunatic-local help embed-voice`.
 
 OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
@@ -430,6 +443,8 @@ OPTIONS:
                       (Cohere and Nemotron ASR only; Whisper word times are estimated)
   --response-format <f>  With --diarizer: text (`Speaker A:` turns, default),
                       verbose_json or diarized_json
+  Speaker embeddings and voiceprints for a `ecapa_tdnn_speaker` directory use `embed-voice`,
+  `identify-voice` or `serve <spk_dir>` (pure CPU, independent of ASR).
 "
         ),
         HelpTopic::Diarize => format!(
@@ -453,6 +468,46 @@ OPTIONS:
                                   nobody reaches S keeps its main speaker [default: 5]
   --probs-out <FILE>              Also write per-frame speaker probabilities as NPY (`<f4`, shape (n, 8))
   --threshold and --min-speaker-s apply to `diarize` only; `transcribe` and `serve` use the defaults.
+  Speaker embeddings and voiceprints (`ecapa_tdnn_speaker` directory) use `embed-voice` and
+  `identify-voice` instead; `serve <spk_dir>` mounts the standalone Voice ID HTTP API.
+"
+        ),
+        HelpTopic::EmbedVoice => format!(
+            "{ver} — `embed-voice` command
+
+USAGE:
+  lunatic-local embed-voice <spk_dir> <audio> [OPTIONS]
+
+DESCRIPTION:
+  Prints the speaker embedding vector of one clip with the pure-CPU SpeechBrain ECAPA-TDNN
+  engine (`config.json` `model_type: \"ecapa_tdnn_speaker\"`). VAD is measurement-only: the
+  embedding is computed from the passed PCM with or without `--vad-model`. Text-only models
+  and non-speaker directories are rejected.
+
+OPTIONS:
+  --vad-model <path>   Silero VAD model (ggml-silero-v5/v6*.bin or silero-vad*.safetensors) for speech_ms
+  --json               Print one JSON object: object, model_key, dimension, embedding, duration_ms, speech_ms
+"
+        ),
+        HelpTopic::IdentifyVoice => format!(
+            "{ver} — `identify-voice` command
+
+USAGE:
+  lunatic-local identify-voice <spk_dir> <audio> --candidates <file.json> [OPTIONS]
+
+DESCRIPTION:
+  Stateless open-set speaker identification of one clip against an inline JSON array of
+  candidate profiles (`id`, optional `name`, `model_key`, `embeddings`). Prints one of
+  matched, unknown, ambiguous, insufficient_audio or unavailable. Fails closed unless
+  `config.json` has an `operating_point` or both `--threshold` and `--margin` are passed.
+
+OPTIONS:
+  --candidates <file.json>   Candidate profiles JSON array (same schema as the HTTP API)
+  --threshold <F>            accept_threshold override, in [-1, 1]
+  --margin <F>               ambiguity_margin override, in [0, 2]
+  --min-speech-ms <MS>       min_speech_ms override
+  --vad-model <path>         Silero VAD model for speech_ms
+  --json                     Print one JSON object: status, voiceprint_id, name, speech_ms
 "
         ),
         HelpTopic::Quickstart => format!(
@@ -669,6 +724,27 @@ mod tests {
         let t = render_help(HelpTopic::Transcribe);
         assert!(t.contains("--diarizer <dir>") && t.contains("--response-format"));
         assert!(render_help(HelpTopic::Serve).contains("--diarizer <diar_dir>"));
+    }
+
+    #[test]
+    fn voice_id_commands_are_in_help() {
+        use super::{detect_help_topic, render_help, HelpTopic};
+        let v = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
+        assert_eq!(detect_help_topic(&v(&["embed-voice", "--help"])), Some(HelpTopic::EmbedVoice));
+        assert_eq!(detect_help_topic(&v(&["identify-voice", "--help"])), Some(HelpTopic::IdentifyVoice));
+        assert_eq!(detect_help_topic(&v(&["help", "identify-voice"])), Some(HelpTopic::IdentifyVoice));
+        let embed = render_help(HelpTopic::EmbedVoice);
+        for opt in ["embed-voice <spk_dir> <audio>", "--vad-model <path>", "--json"] {
+            assert!(embed.contains(opt), "embed-voice help lacks {opt}");
+        }
+        let identify = render_help(HelpTopic::IdentifyVoice);
+        for opt in ["--candidates <file.json>", "--threshold <F>", "--margin <F>", "--min-speech-ms <MS>", "--json"] {
+            assert!(identify.contains(opt), "identify-voice help lacks {opt}");
+        }
+        let overview = render_help(HelpTopic::Overview);
+        assert!(overview.contains("  embed-voice <spk_dir> <audio>"));
+        assert!(overview.contains("  identify-voice <spk_dir> <audio>"));
+        assert!(render_help(HelpTopic::Serve).contains("/v1/audio/voiceprints/identify"));
     }
 
     #[test]

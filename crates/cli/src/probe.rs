@@ -2334,15 +2334,22 @@ mod tests {
         assert_eq!(v["matched_target"]["id"], "apple-silicon");
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
         let asr_rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(asr_rows.len(), 21); // 5 transcribers x 4 presets + the diariser's one f16 row
+        assert_eq!(asr_rows.len(), 22); // 5 transcribers x 4 presets + diariser f16 + Voice ID embedder f16
         let mut asr_models: Vec<&str> = asr_rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
         asr_models.sort_unstable();
         asr_models.dedup();
-        assert_eq!(asr_models.len(), 6);
+        assert_eq!(asr_models.len(), 7);
         let diar: Vec<_> = asr_rows.iter().filter(|r| r["model_id"] == "nemotron-3-diarization").collect();
         assert_eq!(diar.len(), 1);
         assert_eq!(diar[0]["transcribes"], false);
         assert_eq!(diar[0]["runnable"], true);
+        let speaker: Vec<_> = asr_rows
+            .iter()
+            .filter(|r| r["model_id"] == "speechbrain-ecapa-voxceleb")
+            .collect();
+        assert_eq!(speaker.len(), 1);
+        assert_eq!(speaker[0]["transcribes"], false);
+        assert_eq!(speaker[0]["runnable"], true);
         for (id, minimum) in [("cohere-transcribe-2.0", 4.02), ("whisper-large-v3", 2.65)] {
             let row = asr_rows.iter().find(|r| r["model_id"] == id && r["quant"] == "hybrid").unwrap();
             assert!(row["est_mem_per_gpu_gib"].as_f64().unwrap() >= minimum);
@@ -2381,8 +2388,8 @@ mod tests {
         let entries = evaluate_fit(&host, &opts);
         assert_eq!(
             entries.len(),
-            23,
-            "expected 7 Nano + 4 Full + 7 Whisper Turbo + 5 fitting Whisper Large v3 CPU rows, got {}",
+            24,
+            "expected 7 Nano + 4 Full + 7 Whisper Turbo + 5 fitting Whisper Large v3 CPU rows + the Voice ID embedder, got {}",
             entries.len()
         );
         let count = |id: &str| entries.iter().filter(|e| e.model.id == id).count();
@@ -2390,6 +2397,7 @@ mod tests {
         assert_eq!(count("cohere-transcribe-2.0"), 4);
         assert_eq!(count("whisper-large-v3-turbo"), 7);
         assert_eq!(count("whisper-large-v3"), 5);
+        assert_eq!(count("speechbrain-ecapa-voxceleb"), 1);
         for e in &entries {
             assert!(
                 matches!(
@@ -2398,6 +2406,7 @@ mod tests {
                         | "cohere-transcribe-2.0"
                         | "whisper-large-v3-turbo"
                         | "whisper-large-v3"
+                        | "speechbrain-ecapa-voxceleb"
                 ),
                 "unexpected CPU ASR model {}",
                 e.model.id
@@ -2431,7 +2440,7 @@ mod tests {
         assert_eq!(text.contains("AVX-VNNI available"), unsigned);
         assert_eq!(text.contains("AVX-VNNI-INT8 available"), signed);
         let rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(rows.len(), 23);
+        assert_eq!(rows.len(), 24);
         for row in rows {
             assert_eq!(row["target_id"], "x86-cpu");
             assert_eq!(row["memory_model"], "system_ram");
@@ -2453,12 +2462,13 @@ mod tests {
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Llm));
         let asr: Vec<_> = entries.iter().filter(|e| e.model.kind == ModelKind::Asr).collect();
-        assert_eq!(asr.len(), 28);
+        assert_eq!(asr.len(), 29);
         assert!(asr.iter().all(|e| matches!(e.model.id,
             "cohere-transcribe-2.0-nano"
                 | "cohere-transcribe-2.0"
                 | "whisper-large-v3-turbo"
                 | "whisper-large-v3"
+                | "speechbrain-ecapa-voxceleb"
         ) && e.target_id == "x86-cpu"));
         let text = render_probe(&host, &ProbeOptions::default()).unwrap();
         assert!(!text.contains("ASR unavailable"));
@@ -2469,7 +2479,7 @@ mod tests {
         let json_str = render_probe(&host, &ProbeOptions { json: true, ..Default::default() }).unwrap();
         let v: Value = serde_json::from_str(&json_str).unwrap();
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(v["models"]["asr"].as_array().unwrap().len(), 28);
+        assert_eq!(v["models"]["asr"].as_array().unwrap().len(), 29);
 
         host.cpu_asr = false;
         host.cpu_simd = None;
