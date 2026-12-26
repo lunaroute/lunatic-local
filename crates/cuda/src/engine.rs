@@ -4569,6 +4569,15 @@ impl Tp2Qwen4Hf {
         self.rank0.kv_fp8()
     }
 
+    pub fn host_kv_enabled(&self) -> bool {
+        self.rank0.host_kv_enabled()
+    }
+
+    /// Total process pinned host-RAM KV bytes across both TP ranks.
+    pub fn host_kv_bytes(&self) -> usize {
+        self.rank0.host_kv_bytes().saturating_mul(2)
+    }
+
     pub fn experts_precision(&self) -> crate::qwen4_weights::Qwen4ExpertsPrecision {
         self.rank0.experts_precision()
     }
