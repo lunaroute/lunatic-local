@@ -423,6 +423,23 @@ pub fn open_or_build_hf_cache(dir: &Path, bf16_mtp: bool) -> Result<(gguf::Gguf,
     Ok((g, sc))
 }
 
+/// Two-arena KV and GDN-state bytes for a `qwen35` CUDA HF checkpoint: the c=1 arena always holds one
+/// KV slot and `c1_state_slots` GDN banks, and `LUNATIC_SLOTS >= 2` (`TP = 1` only, clamped like
+/// `crate::qwen35::parse_batch_slots`) adds one KV slot and one state bank per batched slot.
+fn hf_arena_bytes(
+    kv_per_slot: usize,
+    state_per_bank: usize,
+    c1_state_slots: usize,
+    tp_size: usize,
+    slots: usize,
+) -> (usize, usize) {
+    let arena_slots = if tp_size <= 1 && slots > 1 { slots.min(crate::qwen35::MAX_BATCH_ROWS) } else { 0 };
+    (
+        kv_per_slot * (1 + arena_slots),
+        state_per_bank * (c1_state_slots + arena_slots),
+    )
+}
+
 /// Header-only footprint estimate (`< 5 ms`, zero weight reads).
 pub fn estimate_hf_budget(
     dir: &Path,
@@ -453,11 +470,12 @@ pub fn estimate_hf_budget(
     }
     let n_attn = cfg.is_recr.iter().filter(|&&r| !r).count();
     let n_gdn = cfg.n_layers - n_attn;
-    let kv_bytes = (n_attn * ctx * slots * 2 * cfg.head_count_kv * cfg.head_dim * 2) as u64;
+    let kv_per_slot = n_attn * ctx * 2 * cfg.head_count_kv * cfg.head_dim * 2;
     let n_state_slots = if has_mtp || tp_size <= 1 { 5usize } else { 1 };
     let conv_per = n_gdn * cfg.conv_dim() * (cfg.conv_kernel - 1) * 4;
     let gdn_per = n_gdn * cfg.n_head_v * cfg.d_state * cfg.d_state * 4;
-    let state_bytes = (slots * (conv_per + gdn_per)) as u64;
+    let (kv_bytes, state_bytes) = hf_arena_bytes(kv_per_slot, conv_per + gdn_per, n_state_slots, tp_size, slots);
+    let (kv_bytes, state_bytes) = (kv_bytes as u64, state_bytes as u64);
     let prefix_slots = if n_state_slots >= 5 { 4usize } else { 1 };
     let fixed_bytes =
         (64u64 << 20) + (prefix_slots * (conv_per + gdn_per)) as u64 + (ctx * cfg.hidden * 2 * 8) as u64;
@@ -1697,8 +1715,24 @@ fn build_hf_cache(
 
 #[cfg(test)]
 mod tests {
-    use super::dir_writable;
+    use super::{dir_writable, hf_arena_bytes};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn hf_arena_bytes_counts_the_c1_arena_and_batched_slots() {
+        const KV: usize = 4096;
+        const STATE: usize = 1024;
+        // `--slots 1` (or 0): only the c=1 arena — 1 KV slot, 5 GDN state banks.
+        assert_eq!(hf_arena_bytes(KV, STATE, 5, 1, 1), (KV, 5 * STATE));
+        assert_eq!(hf_arena_bytes(KV, STATE, 5, 1, 0), (KV, 5 * STATE));
+        // `--slots 8` at `TP = 1`: c=1 arena + 8 batched slots (9 KV slots, 13 state banks).
+        assert_eq!(hf_arena_bytes(KV, STATE, 5, 1, 8), (9 * KV, 13 * STATE));
+        // `LUNATIC_SLOTS` clamps at `MAX_BATCH_ROWS` (64).
+        assert_eq!(hf_arena_bytes(KV, STATE, 5, 1, 999), (65 * KV, 69 * STATE));
+        // `TP = 2` ignores `LUNATIC_SLOTS`: c=1 arena only.
+        assert_eq!(hf_arena_bytes(KV, STATE, 5, 2, 8), (KV, 5 * STATE));
+        assert_eq!(hf_arena_bytes(KV, STATE, 1, 2, 8), (KV, STATE));
+    }
 
     #[test]
     fn dir_writable_rejects_mode_0555_even_for_root() {

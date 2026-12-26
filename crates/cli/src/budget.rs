@@ -584,11 +584,16 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
     if arch != "inkling2_loop" {
         let hp = Hparams::from_model(g)?;
         let mut b = report_with_limit(&hp, ctx, slots, limit_gib);
-        if arch == "qwen35" || arch == "qwen35moe" {
-            // Qwen35 keeps a fixed 5-bank GDN ring on the c=1 arena, beside the `slots` batched-arena banks.
+        if (arch == "qwen35" || arch == "qwen35moe") && is_cuda && tp == 1 {
+            // Two-arena CUDA `TP = 1` accounting: the c=1 arena always holds 1 KV slot and a 5-bank GDN
+            // state ring (`Q35_STATE_SLOTS`), and `LUNATIC_SLOTS >= 2` adds that many more beside it.
             const GIB: f64 = 1_073_741_824.0;
+            const Q35_MAX_BATCH_SLOTS: u32 = 64; // `cuda::qwen35::MAX_BATCH_ROWS`
+            let arena_slots = if slots > 1 { slots.min(Q35_MAX_BATCH_SLOTS) } else { 0 };
+            let kv_per_token = hp.kv_heads as f64 * (hp.key_len + hp.value_len) as f64 * 2.0 * hp.full_attn as f64;
             let state_per_slot = hp.ssm_layers as f64 * hp.ssm_inner as f64 * hp.ssm_state as f64 * 4.0;
-            b.state_gib = slots.max(5) as f64 * state_per_slot / GIB;
+            b.kv_gib = kv_per_token * ctx as f64 * (1 + arena_slots) as f64 / GIB;
+            b.state_gib = (5 + arena_slots) as f64 * state_per_slot / GIB;
             b.total_gib = b.weights_gib + b.ple_vram_gib + b.kv_gib + b.state_gib + b.fixed_gib;
             b.warn = b.total_gib > limit_gib * MARGIN;
         }
@@ -976,7 +981,7 @@ fn nemotron_h_and_decision_budgets_use_architecture_specific_paths() {
 }
 
 #[test]
-fn qwen35_budget_counts_the_fixed_c1_gdn_ring_and_batched_slots() {
+fn qwen35_budget_counts_the_c1_arena_and_batched_slots_on_cuda_tp1() {
     fn put_u32(v: &mut Vec<u8>, x: u32) {
         v.extend_from_slice(&x.to_le_bytes());
     }
@@ -1017,18 +1022,45 @@ fn qwen35_budget_counts_the_fixed_c1_gdn_ring_and_batched_slots() {
     );
     let g = Gguf::open(&path).unwrap();
     const GIB: f64 = 1_073_741_824.0;
+    // 1 full-attention layer x 2 KV heads x (16 + 16) x fp16 per token.
+    let kv_slot = 1.0 * 2.0 * (16.0 + 16.0) * 2.0 * 1024.0;
     // 2 GDN layers x dt_rank (128 / 16) x state 16 x 16 x f32.
-    let state_per_slot = 2.0 * 8.0 * 16.0 * 16.0 * 4.0;
-    let b1 = report_gguf(&g, 1024, 1, 100.0).unwrap();
+    let state_bank = 2.0 * 8.0 * 16.0 * 16.0 * 4.0;
+
+    // `--slots 1`: c=1 arena only — 1 KV slot and 5 GDN state banks.
+    let b1 = report_gguf_tp_backend(&g, 1024, 1, 1, 100.0, true).unwrap();
     assert!(
-        (b1.state_gib - 5.0 * state_per_slot / GIB).abs() < 1e-9,
-        "slots=1 must count the fixed 5-bank c=1 GDN ring, got {}",
-        b1.state_gib
+        (b1.kv_gib - kv_slot / GIB).abs() < 1e-9,
+        "slots=1 counts 1 KV slot, got {} vs {}",
+        b1.kv_gib,
+        kv_slot / GIB
     );
-    let b8 = report_gguf(&g, 1024, 8, 100.0).unwrap();
     assert!(
-        (b8.state_gib - 8.0 * state_per_slot / GIB).abs() < 1e-9,
-        "slots=8 must count 8 batched-arena banks, got {}",
-        b8.state_gib
+        (b1.state_gib - 5.0 * state_bank / GIB).abs() < 1e-9,
+        "slots=1 counts the 5-bank c=1 GDN ring, got {} vs {}",
+        b1.state_gib,
+        5.0 * state_bank / GIB
     );
+    // `--slots 8`: c=1 arena + 8 batched slots — 9 KV slots and 13 state banks.
+    let b8 = report_gguf_tp_backend(&g, 1024, 8, 1, 100.0, true).unwrap();
+    assert!(
+        (b8.kv_gib - 9.0 * kv_slot / GIB).abs() < 1e-9,
+        "slots=8 counts 9 KV slots, got {} vs {}",
+        b8.kv_gib,
+        9.0 * kv_slot / GIB
+    );
+    assert!(
+        (b8.state_gib - 13.0 * state_bank / GIB).abs() < 1e-9,
+        "slots=8 counts 13 state banks, got {} vs {}",
+        b8.state_gib,
+        13.0 * state_bank / GIB
+    );
+    // Metal/Vulkan have no batched arena: the generic `slots` accounting is unchanged.
+    let mp8 = report_gguf_tp_backend(&g, 1024, 8, 1, 100.0, false).unwrap();
+    assert!((mp8.kv_gib - 8.0 * kv_slot / GIB).abs() < 1e-9);
+    assert!((mp8.state_gib - 8.0 * state_bank / GIB).abs() < 1e-9);
+    // `TP = 2` ignores `LUNATIC_SLOTS`: generic per-card `slots / tp` accounting.
+    let tp2 = report_gguf_tp_backend(&g, 1024, 8, 2, 100.0, true).unwrap();
+    assert!((tp2.kv_gib - 4.0 * kv_slot / GIB).abs() < 1e-9);
+    assert!((tp2.state_gib - 4.0 * state_bank / GIB).abs() < 1e-9);
 }
