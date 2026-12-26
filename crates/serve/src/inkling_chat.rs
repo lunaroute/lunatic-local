@@ -551,7 +551,7 @@ pub fn encode_inkling_segments(
     reasoning_effort: Option<&str>,
     add_generation_prompt: bool,
 ) -> Vec<EncodeSegment> {
-    encode_inkling_segments_marked(messages, tools, reasoning_effort, add_generation_prompt).0
+    encode_inkling_segments_marked(messages, tools, reasoning_effort, add_generation_prompt, false).0
 }
 
 fn encode_inkling_segments_marked(
@@ -559,9 +559,15 @@ fn encode_inkling_segments_marked(
     tools: Option<&Value>,
     reasoning_effort: Option<&str>,
     add_generation_prompt: bool,
+    neutrino: bool,
 ) -> (Vec<EncodeSegment>, InkSegMarks) {
     let specs = canonical_tool_specs(tools);
-    let effort_str = inkling_effort_str(reasoning_effort);
+    let effort_str = match (neutrino, reasoning_effort.map(str::trim)) {
+        (true, None | Some("medium")) => "0.45".to_owned(),
+        (true, Some("high")) => "0.8".to_owned(),
+        (true, Some("xhigh" | "max")) => "0.95".to_owned(),
+        _ => inkling_effort_str(reasoning_effort),
+    };
     let mut segs = Vec::with_capacity(messages.len() * 6 + 16);
     let mut marks = InkSegMarks::default();
 
@@ -573,6 +579,15 @@ fn encode_inkling_segments_marked(
         sp(&mut segs, END_MESSAGE);
     }
 
+    const IDENTITY: &str = "You are Neutrino-2, a model by Fermion Research.";
+    let mut add_identity = neutrino;
+    if neutrino && !messages.iter().any(|m| m.role == "system") {
+        add_identity = false;
+        sp(&mut segs, MSG_SYSTEM);
+        sp(&mut segs, CONTENT_TEXT);
+        dt(&mut segs, IDENTITY);
+        sp(&mut segs, END_MESSAGE);
+    }
     let mut tool_names: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
 
     let last_asst_idx = messages.iter().rposition(|m| m.role == "assistant");
@@ -636,7 +651,18 @@ fn encode_inkling_segments_marked(
             if !skip_empty_assistant {
                 emit_tool_header(&mut segs, role_tok, header_name.as_deref());
                 sp(&mut segs, CONTENT_TEXT);
-                dt_with_images(&mut segs, content);
+                if add_identity && m.role == "system" {
+                    add_identity = false;
+                    if content.trim().is_empty() {
+                        dt(&mut segs, IDENTITY);
+                    } else if content.to_ascii_lowercase().contains("neutrino") {
+                        dt_with_images(&mut segs, content);
+                    } else {
+                        dt_with_images(&mut segs, &format!("{IDENTITY}\n\n{content}"));
+                    }
+                } else {
+                    dt_with_images(&mut segs, content);
+                }
                 sp(&mut segs, END_MESSAGE);
             }
         }
@@ -683,7 +709,12 @@ fn encode_inkling_segments_marked(
         // effort=0 injects `"Respond directly."` and tool-call turns skip thinking, so the post-generation-prompt
         // tail is not always echoed into Turn N+1's history, whereas `pre_gen_seg` is always an exact prefix.
         marks.pre_gen_seg = Some(segs.len());
-        if effort_str == "0" {
+        if neutrino {
+            if effort_str == "0" && !messages.last().is_some_and(|m| m.role == "assistant") {
+                sp(&mut segs, MSG_MODEL);
+                sp(&mut segs, CONTENT_TEXT);
+            }
+        } else if effort_str == "0" {
             sp(&mut segs, MSG_MODEL);
             sp(&mut segs, CONTENT_THINKING);
             dt(&mut segs, "Respond directly.");
@@ -713,7 +744,7 @@ pub fn render_inkling_tokens_with_hints(
     tools: Option<&Value>,
     reasoning_effort: Option<&str>,
 ) -> Result<(Vec<u32>, prefix_cache::PromptHints)> {
-    let (segs, marks) = encode_inkling_segments_marked(messages, tools, reasoning_effort, true);
+    let (segs, marks) = encode_inkling_segments_marked(messages, tools, reasoning_effort, true, tok.is_neutrino());
     let mut ids = Vec::new();
     let mut base_end = None;
     let mut pre_gen_end = None;
@@ -742,7 +773,9 @@ pub fn render_inkling_tokens_with_hints(
     let hints = prefix_cache::PromptHints {
         // Only pin a constant base when there is a real system/tools block (>= 64 tokens),
         // not a bare 15-token `"Thinking effort level: X"` header.
-        base_end: base_end.filter(|&b| b >= 64),
+        // Neutrino always has a model identity. Its convolution checkpoint
+        // can reuse this shorter base without copying the KV cache.
+        base_end: base_end.filter(|&b| tok.is_neutrino() || b >= 64),
         pre_gen_end,
         breakpoints,
         // Session identity spans the tokens after the constant base up to the first turn's end:
@@ -774,6 +807,15 @@ pub fn render_inkling_simple(
     messages: &[(String, String)],
     reasoning_effort: Option<&str>,
 ) -> String {
+    render_simple(system, messages, reasoning_effort, false)
+}
+
+pub(crate) fn render_simple(
+    system: Option<&str>,
+    messages: &[(String, String)],
+    reasoning_effort: Option<&str>,
+    neutrino: bool,
+) -> String {
     let mut msgs = Vec::with_capacity(messages.len() + 1);
     if let Some(sys) = system {
         msgs.push(InklingMessage {
@@ -793,7 +835,7 @@ pub fn render_inkling_simple(
             ..Default::default()
         });
     }
-    encode_inkling_segments(&msgs, None, reasoning_effort, true)
+    encode_inkling_segments_marked(&msgs, None, reasoning_effort, true, neutrino).0
         .into_iter()
         .map(|s| s.text)
         .collect()
@@ -1058,5 +1100,26 @@ mod tests {
         let parsed2 = parse_inkling_generated_ids(&tok, &ids2, false);
         assert_eq!(parsed2.content.as_deref(), Some("helloworld"));
         assert!(parsed2.tool_calls.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod neutrino_tests {
+    use super::*;
+
+    #[test]
+    fn neutrino_identity_and_generation_header() {
+        let messages = [("user".to_string(), "Hi".to_string())];
+        for system in [None, Some(" "), Some("Be brief."), Some("You are NEUTRINO.")] {
+            let text = render_simple(system, &messages, Some("none"), true);
+            assert_eq!(text.to_lowercase().matches("neutrino").count(), 1);
+            assert!(text.ends_with(&format!("{MSG_MODEL}{CONTENT_TEXT}")));
+            assert!(!text.contains("Respond directly."));
+        }
+        let text = render_simple(Some("Be brief."), &messages, None, true);
+        assert!(text.contains("Fermion Research.\n\nBe brief."));
+        assert!(text.contains("Thinking effort level: 0.45"));
+        assert!(text.ends_with(END_MESSAGE));
+        assert!(!render_inkling_simple(None, &messages, None).contains("Neutrino"));
     }
 }

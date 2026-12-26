@@ -1207,6 +1207,32 @@ pub const MODELS: &[ModelSpec] = &[
         ],
     },
     ModelSpec {
+        id: "neutrino-2",
+        name: "Neutrino-2",
+        kind: ModelKind::Llm,
+        arch: "neutrino2",
+        params: "24B looped 128-expert MoE (FV51 cyclic 4-8 bit)",
+        // Matches `model::neutrino::metal::working_set` with fused expert decode: KV is 32,768
+        // bytes per token plus a 0.23 GiB capped local-attention term inside `fixed_gib`.
+        // `weights_gib` is the engine's upper bound (two bits per weight); the published
+        // checkpoint's packed payload is 3.81 GiB.
+        kv_bytes_per_tok: 32_768.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 2.23,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "text only, one slot, FP16 KV, optional EAGLE3 draft, one Metal GPU",
+        quants: &[QuantEntry {
+            name: "FV51",
+            weights_gib: 5.695,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: APPLE_ONLY_HW,
+            notes: "Fermion-2 Mac checkpoint directory (4.8 GB); expanded codes need 24 GB+, fused decode 16 GB.",
+        }],
+    },
+    ModelSpec {
         id: "nemotron-35-super-120b-a12b",
         name: "Nemotron-3.5-Super-120B-A12B",
         kind: ModelKind::Llm,
@@ -1926,6 +1952,18 @@ mod tests {
             cond_dim: 256, cond_max_loops: 4, adapter_rank: 256, input_mixing: true, gdp_householder: 3,
             gdp_key_heads: 8, gdp_key_dim: 64, gdp_val_heads: 96, gdp_val_dim: 32, gdp_conv_kernel: 4,
             eos_ids: vec![2, 11],
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "vulkan"))]
+    #[test]
+    fn neutrino_catalog_estimate_matches_the_engine_memory_figure() {
+        let m = MODELS.iter().find(|m| m.id == "neutrino-2").expect("Neutrino-2 in the catalog");
+        for ctx in [2048usize, 32768, 131_072] {
+            let want = model::neutrino::metal::working_set(ctx, false, true).unwrap() as f64
+                / 1_073_741_824.0;
+            let got = estimate_mem_gib(m, &m.quants[0], ctx as u32, 1, 1);
+            assert!((got - want).abs() < 0.02, "ctx {ctx}: catalog {got} engine {want}");
         }
     }
 

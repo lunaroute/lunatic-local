@@ -130,6 +130,7 @@ pub struct Tokenizer {
     is_dory2: bool,
     is_tekken: bool,
     is_gpt4o_pre: bool,
+    is_neutrino: bool,
     res: Vec<fancy_regex::Regex>,
     ignore_merges: bool,
     normalize_nfc: bool,
@@ -318,6 +319,7 @@ impl Tokenizer {
             is_qwen35,
             is_dory2,
             is_tekken,
+            is_neutrino: false,
             is_gpt4o_pre: std::ptr::eq(pre, PRE_GPT4O),
             res,
             ignore_merges,
@@ -438,6 +440,7 @@ impl Tokenizer {
             is_qwen35: false,
             is_dory2: false,
             is_tekken: true,
+            is_neutrino: false,
             is_gpt4o_pre: false,
             res,
             ignore_merges: true,
@@ -745,6 +748,7 @@ impl Tokenizer {
             is_qwen35,
             is_dory2: false,
             is_tekken: false,
+            is_neutrino: model_type == "neutrino2",
             is_gpt4o_pre: is_inkling || is_glimmer,
             res,
             ignore_merges,
@@ -903,6 +907,7 @@ impl Tokenizer {
             is_qwen35,
             is_dory2: false,
             is_tekken: false,
+            is_neutrino: false,
             is_gpt4o_pre: false,
             res,
             ignore_merges: false,
@@ -917,6 +922,7 @@ impl Tokenizer {
     pub fn is_qwen4(&self) -> bool { self.is_qwen4 }
     pub fn is_qwen35(&self) -> bool { self.is_qwen35 }
     pub fn is_dory2(&self) -> bool { self.is_dory2 }
+    pub fn is_neutrino(&self) -> bool { self.is_neutrino }
     /// Mark a tokenizer read from a HuggingFace directory as Dory 2.0's: `tokenizer.json` and
     /// `tekken.json` do not carry the architecture, so `from_hf_dir` cannot derive the flag.
     pub fn set_dory2(&mut self, on: bool) { self.is_dory2 = on; }

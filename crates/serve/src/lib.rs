@@ -771,6 +771,8 @@ pub enum ModelGraph {
     #[cfg(target_os = "macos")]
     Glimmer(Box<model::glimmer::Glimmer>),
     #[cfg(target_os = "macos")]
+    Neutrino(Box<model::neutrino::metal::Engine>),
+    #[cfg(target_os = "macos")]
     NemoChonk(Box<model::nemochonk::NemoChonkMetal>),
     Dory2(Box<model::dory2_gpu::Dory2Gpu>),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
@@ -1314,6 +1316,30 @@ impl Engine {
     ) -> Result<Self> {
         let n_draft = requested_draft.unwrap_or(3); // preserve the library default on other backends
         let _ = (mmproj_path, no_mmproj);
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        if model.join("neutrino-2-mac.weights").is_file() {
+            anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(),
+                "Neutrino-2 Metal supports one GPU and text only");
+            let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
+            anyhow::ensure!(tok.is_neutrino() && tok.vocab_size() == 200058 && tok.eos() == 200006, "expected the Neutrino-2 tokenizer and config");
+            let gpu = vk::Gpu::new()?;
+            let auto = model.join(model::neutrino::DRAFT_FILE);
+            let draft = if n_draft == 0 { None } else {
+                draft_path.or_else(|| auto.is_file().then_some(auto.as_path()))
+            };
+            let engine = model::neutrino::metal::Engine::open(
+                &gpu, &model.join("neutrino-2-mac.weights"), ctx as usize, draft,
+            )?;
+            return Ok(Self {
+                backend: Backend::Vulkan {
+                    graph: ModelGraph::Neutrino(Box::new(engine)), vision: None, gpu, sc: None, g: None,
+                },
+                tok,
+                model_name: "neutrino-2".into(),
+                max_model_len: ctx,
+                extra_stops: Vec::new(),
+            });
+        }
         if model.is_dir() {
             #[cfg(all(feature = "vulkan", target_os = "macos"))]
             if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
@@ -2737,7 +2763,7 @@ impl Engine {
 #[cfg(not(target_os = "macos"))]
                     ModelGraph::Dory2(_) => 0,
                     #[cfg(target_os = "macos")]
-                    ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) | ModelGraph::Dory2(_) => 0,
+                    ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) | ModelGraph::Dory2(_) | ModelGraph::Neutrino(_) => 0,
                 };
                 if cfg!(target_os = "macos") {
                     // Lazy UMA vision residency: validate the projector header, its full tensor
@@ -2887,6 +2913,10 @@ impl Engine {
                     if matches!(graph, ModelGraph::NemotronDecision { .. }) {
                         return format!("{rt} (nemotron-decision)");
                     }
+                    if let ModelGraph::Neutrino(n) = graph {
+                        let mode = if n.has_draft() { "EAGLE3" } else { "plain" };
+                        return format!("{rt} ({mode}, Powered by Neutrino, Fermion Research)");
+                    }
                     if let ModelGraph::Glimmer(gl) = graph {
                         let spec = if gl.has_draft() { "dflash2" } else { "plain" };
                         let kv = if gl.is_kv_q8() { "+kv_q8" } else { "" };
@@ -2954,6 +2984,8 @@ impl Engine {
                 ModelGraph::Hunyuan(_) => false,
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
                 #[cfg(target_os = "macos")]
+                ModelGraph::Neutrino(n) => n.has_draft(),
+                #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.has_draft(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.has_draft(),
@@ -2985,7 +3017,7 @@ impl Engine {
     pub fn is_inkling(&self) -> bool {
         match &self.backend {
             #[cfg(feature = "vulkan")]
-            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Inkling(_, _)),
+            Backend::Vulkan { graph, .. } => self.tok.is_neutrino() || matches!(graph, ModelGraph::Inkling(_, _)),
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph: r, .. } => r.is_inkling(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
@@ -3184,6 +3216,8 @@ impl Engine {
                         ModelGraph::Hunyuan(hy) => hy.cfg.ctx_len as usize,
                         ModelGraph::NemotronH(nh, _) => nh.cfg.ctx_len as usize,
                         #[cfg(target_os = "macos")]
+                        ModelGraph::Neutrino(_) => 131_072,
+                        #[cfg(target_os = "macos")]
                         ModelGraph::Glimmer(_) => 1_048_576,
                         #[cfg(target_os = "macos")]
                         ModelGraph::NemoChonk(nc) => nc.trained_ctx_len(),
@@ -3372,6 +3406,8 @@ impl Engine {
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                 #[cfg(target_os = "macos")]
+                ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),
+                #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
@@ -3443,6 +3479,8 @@ impl Engine {
                     ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     #[cfg(target_os = "macos")]
+                    ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),
+                    #[cfg(target_os = "macos")]
                     ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
                     #[cfg(target_os = "macos")]
                     ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
@@ -3493,6 +3531,8 @@ impl Engine {
                 ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
+                ModelGraph::Neutrino(_) => Ok(0),
+                #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.prime_prefix(prefix),
@@ -3521,6 +3561,8 @@ impl Engine {
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix_ephemeral(gpu, prefix),
                 ModelGraph::Qwen35Metal(qm) => qm.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
                 ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Neutrino(_) => Ok(0),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
@@ -3551,6 +3593,8 @@ impl Engine {
                 ModelGraph::Qwen35Metal(qm) => qm.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits(gpu, ids),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Neutrino(n) => n.eval_logits(gpu, ids),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.eval_logits(gpu, ids),
                 #[cfg(target_os = "macos")]
@@ -3599,6 +3643,8 @@ impl Engine {
                 ModelGraph::GlimmerVk(..) => {} // sequential fallback below
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => return hy.eval_logits_batch(gpu, g.as_ref().expect("gguf"), prefix, suffixes),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Neutrino(_) => {}
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => return gl.eval_logits_batch(gpu, prefix, suffixes),
                 #[cfg(target_os = "macos")]
@@ -3668,7 +3714,7 @@ impl Engine {
         } else if self.tok.is_tekken() {
             mistral_chat::render_mistral_v15_simple(system, messages, reasoning_effort)
         } else if self.is_inkling() {
-            Self::render_chat_inkling_effort(system, messages, reasoning_effort)
+            inkling_chat::render_simple(system, messages, reasoning_effort, self.tok.is_neutrino())
         } else if self.is_qwen4() {
             qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
         } else if self.is_flint() {
@@ -3750,6 +3796,8 @@ impl Engine {
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) | ModelGraph::Hunyuan(_) => {}
                 #[cfg(target_os = "macos")]
+                ModelGraph::Neutrino(n) => n.next_base = hints.base_end,
+                #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => {}
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => {}
@@ -3779,6 +3827,8 @@ impl Engine {
                 }
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) | ModelGraph::Hunyuan(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Neutrino(n) => n.last_prefix.clone(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
                 #[cfg(target_os = "macos")]
@@ -3815,6 +3865,8 @@ impl Engine {
                 ModelGraph::GlimmerVk(..) => 0,
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => ids.len().saturating_sub(hy.uncached_tokens(ids)),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Neutrino(n) => n.reusable_prefix(ids),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.reusable_prefix_len(ids),
                 #[cfg(target_os = "macos")]
@@ -4028,6 +4080,12 @@ impl Engine {
                                     st.drafted, st.accepted, st.rounds, st.prefill_secs, st.draft_secs, st.verify_secs, st.inject_secs, cached
                                 );
                             }
+                        }
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::Neutrino(n) => {
+                            cached = n.reusable_prefix(ids);
+                            publish_cached_out(cached_out, cached);
+                            n.generate(gpu, ids, max_new, sample, &mut s)?;
                         }
                         #[cfg(target_os = "macos")]
                         ModelGraph::Glimmer(gl) => {

@@ -38,7 +38,7 @@ fn usage() -> ! {
   lunatic-local transcribe <asr_model_dir> --diarizer <diar_dir> <audio> [--response-format text|verbose_json|diarized_json]
   lunatic-local diarize <diar_dir> <audio> [--format rttm|json] [--threshold 0.5] [--min-speaker-s 5] [--probs-out file.npy]
   lunatic-local speak <tts_model_dir> [<text>] [--out out.wav] [--voice <name>] [--ref-audio <wav>] [--lang auto|english|...] [--quant q8_0|f16] [--seed N] [--stdin-jsonl]
-  lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
+  lunatic-local info <model.gguf | nemochonk_dir | neutrino_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
   lunatic-local quickstart
@@ -264,6 +264,37 @@ fn main() -> Result<()> {
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?);
             if model.is_dir() {
+                #[cfg(all(target_os = "macos", feature = "vulkan"))]
+                if model.join("neutrino-2-mac.weights").is_file() {
+                    let ctx = flag("--ctx", 32_768) as usize;
+                    anyhow::ensure!(flag("--slots", 1) == 1 && flag("--tp", 1) == 1,
+                        "Neutrino-2 requires one Metal GPU and one slot");
+                    let draft = if !no_draft && flag_opt("--n-draft") != Some(0) {
+                        if let Some(path) = flag_str("--draft") {
+                            anyhow::ensure!(
+                                Path::new(&path).is_file(),
+                                "Neutrino-2 draft file not found: {path}"
+                            );
+                            true
+                        } else {
+                            model.join(model::neutrino::DRAFT_FILE).is_file()
+                        }
+                    } else {
+                        false
+                    };
+                    let bytes = model::neutrino::metal::working_set(ctx, draft, false)?;
+                    let fused = model::neutrino::metal::working_set(ctx, draft, true)?;
+                    let mode = if draft { "EAGLE3" } else { "plain" };
+                    let directory = model::neutrino::open(&model.join("neutrino-2-mac.weights"))?;
+                    println!("Neutrino-2 Metal (Powered by Neutrino, Fermion Research)");
+                    println!("FV51MAC1, {} tensors, {mode}, FP16 KV, {ctx} context", directory.len());
+                    println!(
+                        "Estimated GPU working set with scratch: {} MiB ({} MiB fused)",
+                        bytes >> 20,
+                        fused >> 20
+                    );
+                    return Ok(());
+                }
                 if model::dory2_hf::is_dory2_hf_dir(model) {
                     let ctx = flag("--ctx", 8192) as usize;
                     let slots = flag("--slots", 1) as usize;
@@ -869,6 +900,18 @@ fn main() -> Result<()> {
             let slots_cli = flag_opt("--slots")
                 .or_else(|| std::env::var("LUNATIC_SLOTS").ok().and_then(|s| s.parse::<u64>().ok()))
                 .unwrap_or(1);
+            if model_path.join("neutrino-2-mac.weights").is_file() {
+                anyhow::ensure!(cfg!(all(target_os = "macos", feature = "vulkan")),
+                    "Neutrino-2 Mac weights require the Metal backend");
+                anyhow::ensure!(slots_cli == 1 && !kv_fp8 && !kv_q8 && !kv_bf16 && !bf16,
+                    "Neutrino-2 supports one slot and FP16 KV");
+                anyhow::ensure!(
+                    (1..=131_072).contains(&ctx),
+                    "invalid Neutrino-2 context {ctx}"
+                );
+                anyhow::ensure!(n_draft_opt.unwrap_or(0) == 0 || no_draft,
+                    "Neutrino-2 chooses draft length automatically. Use --draft FILE or --no-draft");
+            }
             serve::http::watch_proxy_parent()?;
             let mut engine = {
                 #[cfg(feature = "cuda")]

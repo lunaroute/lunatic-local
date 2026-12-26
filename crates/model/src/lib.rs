@@ -38,6 +38,7 @@ pub mod gpu;
 #[cfg(feature = "vulkan")]
 pub mod gpu_prefill;
 pub mod inkling;
+pub mod neutrino;
 #[cfg(feature = "vulkan")]
 pub mod inkling_gpu;
 #[cfg(feature = "vulkan")]

@@ -1921,7 +1921,7 @@ pub fn prepare_prompt(
             // `<|end_message|>` only closes a thinking/content/tool block and must not stop generation.
             stops: vec![tok.eos()],
             qwen4_thinking_open: false,
-            inkling_thinking_open: effort_str != "0",
+            inkling_thinking_open: !tok.is_neutrino() && effort_str != "0",
             prediction_tokens,
             shadow_views,
             prompt_hints,
