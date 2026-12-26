@@ -593,7 +593,8 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
             let kv_per_token = hp.kv_heads as f64 * (hp.key_len + hp.value_len) as f64 * 2.0 * hp.full_attn as f64;
             let state_per_slot = hp.ssm_layers as f64 * hp.ssm_inner as f64 * hp.ssm_state as f64 * 4.0;
             b.kv_gib = kv_per_token * ctx as f64 * (1 + arena_slots) as f64 / GIB;
-            b.state_gib = (5 + arena_slots) as f64 * state_per_slot / GIB;
+            // The c=1 ring stays FP32; the batched arena stores its GDN state in FP16 (`/ 2`).
+            b.state_gib = (5.0 * state_per_slot + arena_slots as f64 * state_per_slot / 2.0) / GIB;
             b.total_gib = b.weights_gib + b.ple_vram_gib + b.kv_gib + b.state_gib + b.fixed_gib;
             b.warn = b.total_gib > limit_gib * MARGIN;
         }
@@ -1041,7 +1042,7 @@ fn qwen35_budget_counts_the_c1_arena_and_batched_slots_on_cuda_tp1() {
         b1.state_gib,
         5.0 * state_bank / GIB
     );
-    // `--slots 8`: c=1 arena + 8 batched slots — 9 KV slots and 13 state banks.
+    // `--slots 8`: c=1 arena + 8 batched slots — 9 KV slots, 5 FP32 c=1 state banks + 8 FP16 banks.
     let b8 = report_gguf_tp_backend(&g, 1024, 8, 1, 100.0, true).unwrap();
     assert!(
         (b8.kv_gib - 9.0 * kv_slot / GIB).abs() < 1e-9,
@@ -1050,10 +1051,10 @@ fn qwen35_budget_counts_the_c1_arena_and_batched_slots_on_cuda_tp1() {
         9.0 * kv_slot / GIB
     );
     assert!(
-        (b8.state_gib - 13.0 * state_bank / GIB).abs() < 1e-9,
-        "slots=8 counts 13 state banks, got {} vs {}",
+        (b8.state_gib - (5.0 * state_bank + 8.0 * state_bank / 2.0) / GIB).abs() < 1e-9,
+        "slots=8 counts 5 FP32 c=1 banks + 8 FP16 batched banks, got {} vs {}",
         b8.state_gib,
-        13.0 * state_bank / GIB
+        (5.0 * state_bank + 8.0 * state_bank / 2.0) / GIB
     );
     // Metal/Vulkan have no batched arena: the generic `slots` accounting is unchanged.
     let mp8 = report_gguf_tp_backend(&g, 1024, 8, 1, 100.0, false).unwrap();

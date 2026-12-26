@@ -291,6 +291,8 @@ fn prefill_ragged_two_slots_matches_c1_first_token() -> Result<()> {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("toy.gguf");
     build_dense_qwen35_toy(&path, 512, 0)?;
@@ -461,6 +463,8 @@ fn batched_decode_matches_c1_greedy() -> Result<()> {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("toy.gguf");
     build_dense_qwen35_toy(&path, 512, 0)?;
@@ -500,6 +504,8 @@ fn batched_decode_permutation_invariance() -> Result<()> {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("toy.gguf");
     build_dense_qwen35_toy(&path, 512, 0)?;
@@ -518,6 +524,8 @@ fn slot_reset_and_reuse() -> Result<()> {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("toy.gguf");
     build_dense_qwen35_toy(&path, 512, 0)?;
@@ -601,6 +609,8 @@ fn mixed_greedy_and_sampled_rows() -> Result<()> {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("toy.gguf");
     build_dense_qwen35_toy(&path, 512, 0)?;
@@ -625,6 +635,8 @@ fn c1_prefix_and_draft_survive_batched_wave() -> Result<()> {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("toy.gguf");
     let draft_path = tmp.path().join("dflash.gguf");
@@ -693,6 +705,8 @@ fn screened_q8p_and_q6kp_batched_head_matches_m1() -> Result<()> {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
     let _no_q6kp = EnvGuard::unset("LUNATIC_NO_Q6KP");
     let _no_q8p = EnvGuard::unset("LUNATIC_NO_Q8P");
     let tmp = tempfile::tempdir()?;
@@ -816,6 +830,8 @@ fn batched_wave_uses_graph_bucket() -> Result<()> {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Both arenas FP16 keeps the batched-vs-c=1 token comparisons exact.
+    let _fp16 = EnvGuard::set("LUNATIC_GDN_FP16_STATE", "1");
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("toy.gguf");
     build_dense_qwen35_toy(&path, 512, 0)?;
@@ -883,5 +899,39 @@ fn batched_wave_uses_graph_bucket() -> Result<()> {
         mixed_graph, mixed_ref,
         "mixed b=2 wave must reproduce the graphless wave of the same seeds"
     );
+    Ok(())
+}
+
+/// Default settings (`LUNATIC_GDN_FP16_STATE` unset): c=1 FP32, batched arena FP16. A two-slot wave
+/// must prefill and decode without error and return one valid token per row.
+#[test]
+fn batched_fp16_state_default_runs() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _no_fp16_env = EnvGuard::unset("LUNATIC_GDN_FP16_STATE");
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let prompts = t3_prompts();
+    let mut eng = open_batch(&path, "2")?;
+    assert_eq!(eng.num_slots(), 2);
+    let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> =
+        vec![(0, prompts[0].as_slice(), None), (1, prompts[1].as_slice(), None)];
+    let mut toks = eng.prefill_ragged_slots(&reqs)?;
+    assert_eq!(toks.len(), 2);
+    assert!(toks.iter().all(|&t| (t as usize) < 512), "prefill must emit valid tokens: {toks:?}");
+    let mut pos = vec![prompts[0].len(), prompts[1].len()];
+    for _ in 0..4 {
+        toks = eng.step_batched_slots(&[0, 1], &toks, &pos, &[None, None])?;
+        assert_eq!(toks.len(), 2, "a batched step must return one token per row");
+        assert!(toks.iter().all(|&t| (t as usize) < 512), "batched step emitted invalid tokens: {toks:?}");
+        for p in pos.iter_mut() {
+            *p += 1;
+        }
+    }
     Ok(())
 }

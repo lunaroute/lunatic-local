@@ -1239,6 +1239,8 @@ pub struct Qwen35Cuda {
     // Optional multi-slot batched arena (`LUNATIC_SLOTS >= 2`, TP = 1): own KV, GDN conv and GDN state
     // so a batched wave never touches the c=1 buffers above. `n_batch_slots == 0` allocates nothing.
     n_batch_slots: usize,
+    gdn_fp16_batch: bool,
+    gdn_slot_bytes_batch: usize,
     kv_slot_stride_batch: i64,
     d_conv_batch: Option<DeviceBuffer>,
     d_gdn_batch: Option<DeviceBuffer>,
@@ -1557,8 +1559,16 @@ impl Qwen35Cuda {
             Some("0") | Some("false") => false,
             _ => default_qwen35_gdn_fp16(total_vram, free_after_weights, tp_size),
         };
+        // The batched arena defaults to FP16 GDN state whenever it exists; `LUNATIC_GDN_FP16_STATE`
+        // overrides both arenas.
+        let gdn_fp16_batch = match std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() {
+            Some("1") | Some("true") => true,
+            Some("0") | Some("false") => false,
+            _ => n_batch_slots > 0,
+        };
         let conv_slot_bytes = (n_gdn * cd * 3 * 4).max(16);
         let gdn_slot_bytes = (n_gdn * nv * ds * ds * if gdn_fp16 { 2 } else { 4 }).max(16);
+        let gdn_slot_bytes_batch = (n_gdn * nv * ds * ds * if gdn_fp16_batch { 2 } else { 4 }).max(16);
         let d_conv_state = DeviceBuffer::alloc(&ctx, conv_slot_bytes * n_slots)?;
         let d_gdn_state = DeviceBuffer::alloc(&ctx, gdn_slot_bytes * n_slots)?;
         d_conv_state.zero()?;
@@ -1571,7 +1581,7 @@ impl Qwen35Cuda {
 
         // Multi-slot batched arena: its own KV, conv and GDN state, sized `n_batch_slots` slots.
         let (d_conv_batch, d_gdn_batch, d_kv_batch, kv_slot_stride_batch) = if n_batch_slots > 0 {
-            let need = n_batch_slots * (kv_bytes + conv_slot_bytes + gdn_slot_bytes);
+            let need = n_batch_slots * (kv_bytes + conv_slot_bytes + gdn_slot_bytes_batch);
             let avail = q35_effective_free(&ctx, sm, dev);
             if avail == 0 {
                 eprintln!("Qwen35 CUDA: free memory unknown; skipping LUNATIC_SLOTS={n_batch_slots} fit check");
@@ -1580,8 +1590,8 @@ impl Qwen35Cuda {
             }
             let conv = DeviceBuffer::alloc(&ctx, conv_slot_bytes * n_batch_slots)
                 .with_context(|| format!("multi-slot arena conv state {n_batch_slots} x {conv_slot_bytes} B"))?;
-            let gdn = DeviceBuffer::alloc(&ctx, gdn_slot_bytes * n_batch_slots)
-                .with_context(|| format!("multi-slot arena GDN state {n_batch_slots} x {gdn_slot_bytes} B"))?;
+            let gdn = DeviceBuffer::alloc(&ctx, gdn_slot_bytes_batch * n_batch_slots)
+                .with_context(|| format!("multi-slot arena GDN state {n_batch_slots} x {gdn_slot_bytes_batch} B"))?;
             let kv = DeviceBuffer::alloc(&ctx, kv_bytes * n_batch_slots)
                 .with_context(|| format!("multi-slot arena KV {n_batch_slots} x {kv_bytes} B (ctx {ctx_aligned})"))?;
             conv.zero()?;
@@ -1695,6 +1705,8 @@ impl Qwen35Cuda {
             prompt_hints: prefix_cache::PromptHints::default(),
             last_prefix_report: prefix_cache::PrefixReport::default(),
             n_batch_slots,
+            gdn_fp16_batch,
+            gdn_slot_bytes_batch,
             kv_slot_stride_batch,
             d_conv_batch,
             d_gdn_batch,
@@ -1900,7 +1912,11 @@ impl Qwen35Cuda {
         let conv = self.d_conv_batch.as_ref().expect("batched arena conv");
         let gdn = self.d_gdn_batch.as_ref().expect("batched arena GDN");
         memset_zero_async(conv.ptr() + (slot * self.conv_slot_bytes) as u64, self.conv_slot_bytes, &self.stream)?;
-        memset_zero_async(gdn.ptr() + (slot * self.gdn_slot_bytes) as u64, self.gdn_slot_bytes, &self.stream)?;
+        memset_zero_async(
+            gdn.ptr() + (slot * self.gdn_slot_bytes_batch) as u64,
+            self.gdn_slot_bytes_batch,
+            &self.stream,
+        )?;
         self.stream.synchronize()
     }
 
@@ -2321,7 +2337,8 @@ impl Qwen35Cuda {
                         }
                     }
 
-                    let fp16_flag = if self.gdn_fp16 { 0x20000 } else { 0 };
+                    let gdn_fp16 = if batched { self.gdn_fp16_batch } else { self.gdn_fp16 };
+                    let fp16_flag = if gdn_fp16 { 0x20000 } else { 0 };
                     let mut ga = Q4GdnArgs {
                         qkvz: self.scratch.d_qkv.ptr(),
                         ba: self.scratch.d_ba.ptr(),

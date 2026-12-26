@@ -424,8 +424,9 @@ pub fn open_or_build_hf_cache(dir: &Path, bf16_mtp: bool) -> Result<(gguf::Gguf,
 }
 
 /// Two-arena KV and GDN-state bytes for a `qwen35` CUDA HF checkpoint: the c=1 arena always holds one
-/// KV slot and `c1_state_slots` GDN banks, and `LUNATIC_SLOTS >= 2` (`TP = 1` only, clamped like
-/// `crate::qwen35::parse_batch_slots`) adds one KV slot and one state bank per batched slot.
+/// KV slot and `c1_state_slots` FP32 GDN banks, and `LUNATIC_SLOTS >= 2` (`TP = 1` only, clamped like
+/// `crate::qwen35::parse_batch_slots`) adds one KV slot and one FP16 (`state_per_bank / 2`) state bank
+/// per batched slot.
 fn hf_arena_bytes(
     kv_per_slot: usize,
     state_per_bank: usize,
@@ -436,7 +437,7 @@ fn hf_arena_bytes(
     let arena_slots = if tp_size <= 1 && slots > 1 { slots.min(crate::qwen35::MAX_BATCH_ROWS) } else { 0 };
     (
         kv_per_slot * (1 + arena_slots),
-        state_per_bank * (c1_state_slots + arena_slots),
+        state_per_bank * c1_state_slots + (state_per_bank / 2) * arena_slots,
     )
 }
 
@@ -1725,10 +1726,11 @@ mod tests {
         // `--slots 1` (or 0): only the c=1 arena — 1 KV slot, 5 GDN state banks.
         assert_eq!(hf_arena_bytes(KV, STATE, 5, 1, 1), (KV, 5 * STATE));
         assert_eq!(hf_arena_bytes(KV, STATE, 5, 1, 0), (KV, 5 * STATE));
-        // `--slots 8` at `TP = 1`: c=1 arena + 8 batched slots (9 KV slots, 13 state banks).
-        assert_eq!(hf_arena_bytes(KV, STATE, 5, 1, 8), (9 * KV, 13 * STATE));
+        // `--slots 8` at `TP = 1`: c=1 arena + 8 batched slots (9 KV slots, 5 FP32 c=1 state banks
+        // + 8 FP16 batched banks).
+        assert_eq!(hf_arena_bytes(KV, STATE, 5, 1, 8), (9 * KV, 5 * STATE + 8 * (STATE / 2)));
         // `LUNATIC_SLOTS` clamps at `MAX_BATCH_ROWS` (64).
-        assert_eq!(hf_arena_bytes(KV, STATE, 5, 1, 999), (65 * KV, 69 * STATE));
+        assert_eq!(hf_arena_bytes(KV, STATE, 5, 1, 999), (65 * KV, 5 * STATE + 64 * (STATE / 2)));
         // `TP = 2` ignores `LUNATIC_SLOTS`: c=1 arena only.
         assert_eq!(hf_arena_bytes(KV, STATE, 5, 2, 8), (KV, 5 * STATE));
         assert_eq!(hf_arena_bytes(KV, STATE, 1, 2, 8), (KV, STATE));
