@@ -199,7 +199,7 @@ pub fn run_takes_timed(
         raw.into_iter()
             .enumerate()
             .map(|(k, (mut p, stop_trace))| {
-                p.truncate(finished[k].unwrap_or(budget).min(budget));
+                p.truncate(finished[k].unwrap_or(budget));
                 Take { patches: p.into_iter().flatten().collect(), stopped: finished[k].is_some(), stop_logits: stop_trace }
             })
             .collect(),

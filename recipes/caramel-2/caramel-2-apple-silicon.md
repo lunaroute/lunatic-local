@@ -60,8 +60,8 @@ prefill `lm_h`/`res_h` 6.7e-3 / 5.6e-3 rel-RMS; one flow velocity 5.7e-3; stop l
 vocoder 120.7 dB SNR; whole takes match for the first patches and then diverge at the FSQ `round()`
 discontinuity, so whole-utterance equality is checked by ASR round trip, not samples.
 
-The Metal linear op has an M5 (`Apple10+`) NAX variant (`LUNATIC_ENABLE_NAX=0` opts out); it is
-compile-verified here and unmeasured on this M4.
+The Metal linear op uses `simdgroup_matrix` on every Apple family, M5 included; the M5 NAX
+(`mpp::tensor_ops::matmul2d`) variant is deferred (the design's NAX section was not built).
 
 ## Tests
 

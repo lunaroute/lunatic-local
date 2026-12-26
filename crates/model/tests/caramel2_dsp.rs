@@ -121,3 +121,20 @@ fn find_ffmpeg_respects_opt_out() {
     unsafe { std::env::remove_var("LUNATIC_CARAMEL_NO_FFMPEG") };
 }
 
+
+#[test]
+fn master_ffmpeg_round_trip_does_not_deadlock_on_long_audio() -> Result<()> {
+    // A fake ffmpeg that writes 200 KiB of output *before* draining stdin: the old write-all-then-read
+    // implementation deadlocks once the 64 KiB pipe fills. Decoded length != input => falls back to the
+    // unroundtripped audio, which must still be returned.
+    let dir = tempfile::tempdir()?;
+    let fake = dir.path().join("fake_ffmpeg.sh");
+    std::fs::write(&fake, "#!/bin/sh\nhead -c 200000 /dev/zero\nexec cat >/dev/null\n")?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
+    let x: Vec<f32> = (0..48_000 * 15).map(|i| (i as f32 * 0.01).sin() * 0.3).collect();
+    let out = master::master_audio(&x, 48_000, -16.0, Some(&fake));
+    assert_eq!(out.len(), x.len());
+    assert!(out.iter().all(|v| v.is_finite()) && out.iter().fold(0.0f32, |m, v| m.max(v.abs())) <= 0.87);
+    Ok(())
+}

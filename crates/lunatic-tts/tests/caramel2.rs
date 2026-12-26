@@ -99,3 +99,17 @@ fn caramel_asr_round_trip_matches_reference_words() -> Result<()> {
     assert!(shared * 10 >= a.len() * 8 && shared * 10 >= b.len() * 8, "ours {a:?} vs ref {b:?}");
     Ok(())
 }
+
+#[test]
+#[ignore = "needs CARAMEL_DIR"]
+fn oversized_text_is_rejected_before_tokenizing() -> Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var_os("CARAMEL_DIR").unwrap());
+    let mut engine = lunatic_tts::TtsEngine::load(&dir, None, None)?;
+    let text = "um ".repeat(1200); // ~4800 characters, no real punctuation
+    let err = match engine.synthesize(&text, &lunatic_tts::SynthesizeOptions { voice: Some("caramel-2-female"), ..Default::default() }) {
+        Ok(_) => panic!("oversized text must be rejected"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("4000 characters"), "{err}");
+    Ok(())
+}

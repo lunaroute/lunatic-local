@@ -100,17 +100,24 @@ fn pad_block(y: &[f64], rate: f64) -> Vec<f64> {
 }
 
 fn run_ffmpeg_roundtrip(ff: &Path, enc: &[&str], dec: &[&str], pcm: &[u8]) -> Option<Vec<u8>> {
-    let ogg = Command::new(ff).args(enc).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     use std::io::Write;
-    let mut ogg = ogg;
-    ogg.stdin.take()?.write_all(pcm).ok()?;
+    // Feed stdin from a thread while the main thread drains stdout: ffmpeg emits Ogg pages
+    // progressively and blocks once its 64 KiB stdout pipe fills, which deadlocks a
+    // write-everything-first caller on audio longer than about 11 s.
+    let mut ogg = Command::new(ff).args(enc).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut ogg_stdin = ogg.stdin.take()?;
+    let pcm = pcm.to_vec();
+    let writer = std::thread::spawn(move || ogg_stdin.write_all(&pcm));
     let encoded = ogg.wait_with_output().ok()?;
+    writer.join().ok()?.ok()?;
     if !encoded.status.success() || encoded.stdout.is_empty() {
         return None;
     }
-    let out = Command::new(ff).args(dec).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let mut out = out;
-    out.stdin.take()?.write_all(&encoded.stdout).ok()?;
-    let decoded = out.wait_with_output().ok()?;
+    let mut dec = Command::new(ff).args(dec).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut dec_stdin = dec.stdin.take()?;
+    let ogg_bytes = encoded.stdout.clone();
+    let writer = std::thread::spawn(move || dec_stdin.write_all(&ogg_bytes));
+    let decoded = dec.wait_with_output().ok()?;
+    writer.join().ok()?.ok()?;
     decoded.status.success().then_some(decoded.stdout)
 }

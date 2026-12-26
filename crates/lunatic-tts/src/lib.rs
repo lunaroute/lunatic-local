@@ -712,6 +712,9 @@ impl TtsEngine {
             (None, Some(i)) if !i.trim().is_empty() => Some(i),
             _ => None,
         };
+        // The SentencePiece BPE merge loop is quadratic in a word's length; cap the text up front
+        // (the Metal prefill pass is limited to 256 tokens anyway).
+        ensure!(text.chars().count() <= 4000, "Caramel-2 accepts at most 4000 characters per request");
         let tone = tone.unwrap_or("normal");
         let voice = opts.voice.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(model::caramel::CARAMEL_VOICES[0]);
         let voice = model::caramel::CARAMEL_VOICES.iter().position(|v| *v == voice).with_context(|| {

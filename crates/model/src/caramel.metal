@@ -142,7 +142,8 @@ kernel void main0(device float *A [[buffer(0)]], device const uchar *w [[buffer(
         float acc = 0.0f;
         for (uint c = 0; c < K; c += KCH) {
             const uint kc = min(KCH, K - c);
-            for (uint i = t; i < 8 * KCH; i += 256) wrow[i / KCH][i % KCH] = half(bf(*reinterpret_cast<device const ushort *>(w + (((size_t)(r0 + i / KCH)) * K + c + i % KCH) * 2)));
+            for (uint i = t; i < 8 * KCH; i += 256)
+                wrow[i / KCH][i % KCH] = (r0 + i / KCH < N) ? half(bf(*reinterpret_cast<device const ushort *>(w + (((size_t)(r0 + i / KCH)) * K + c + i % KCH) * 2))) : 0.0h;
             for (uint i = t; i < KCH; i += 256) xrow[i] = half(x[c + i]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint rn = t >> 5;

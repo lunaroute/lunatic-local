@@ -728,6 +728,7 @@ impl CaramelGpu {
         let mut lm_ms = 0.0;
         let (nb, nr) = (cfg.backbone.num_layers, cfg.backbone.residual_layers);
         let layers = nb + nr;
+        let _ = layers;
         let c = plan.cache_len;
         let mut finished: Vec<Option<usize>> = vec![None; b];
         let mut i = 0usize;
@@ -746,7 +747,8 @@ impl CaramelGpu {
             }
             let pos = plan.prefix_len + i;
             let positions: Vec<u32> = vec![pos as u32; b];
-            let slots: Vec<u32> = (0..b).map(|k| (k * layers * c + pos) as u32).collect();
+            // Cache slot = position within the take's block; the kernels add the per-take stride.
+            let slots: Vec<u32> = vec![pos as u32; b];
             write_u32_at(&self.gpu, &self.aux, AUX_LMPOS, &positions)?;
             write_u32_at(&self.gpu, &self.aux, AUX_LMSLOT, &slots)?;
             write_u32_at(&self.gpu, &self.aux, AUX_PATCH, &[i as u32])?;
@@ -778,7 +780,7 @@ impl CaramelGpu {
         let budget = batch_patch_budget(&finished, plan.cap, b).min(i);
         let mut takes = Vec::with_capacity(b);
         for (k, f) in finished.iter().enumerate() {
-            let t = f.unwrap_or(budget).min(budget);
+            let t = f.unwrap_or(budget);
             let patches = read_f32_at(&self.gpu, &self.act, self.lay.patches + k * plan.cap * 256, t * 256)?;
             takes.push((patches, f.is_some()));
         }
@@ -814,9 +816,9 @@ impl CaramelGpu {
         let ref_len = self.weights.voice_len(req.voice)?;
         let plan = Plan::for_request(req.text_ids.len(), ref_len, req.max_patches, self.cfg().max_length)?;
         let noise = inject_or_draw_noise(req.seed, b, plan.cap, None);
-        // shortcut: takes run one at a time (b = 1 each) because the batched multi-take command
-        // path does not yet match the single-take path (see `gpu_batched_take0_matches_single_take`);
-        // upgrade by fixing the batched wiring and removing this loop.
+        // shortcut: takes run one at a time (b = 1 each); the batched multi-take command path does
+        // not yet match the single-take path (`gpu_batched_take0_matches_single_take` reproduces it).
+        // Upgrade by fixing the batched wiring and removing this loop.
         let (takes, mut timing) = if b == 1 {
             self.run_takes(req, 1, &noise)?
         } else {
