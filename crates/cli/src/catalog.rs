@@ -1618,8 +1618,16 @@ pub fn find_hardware(id: &str) -> Option<&'static HardwareTarget> {
     HARDWARE_TARGETS.iter().find(|h| h.id == id)
 }
 
-/// Estimate per-GPU memory footprint in GiB for `(model, quant)` at `(ctx, slots, tp)`.
-pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: u32, tp: u32) -> f64 {
+/// Estimate per-GPU memory footprint in GiB for `(model, quant)` at `(ctx, slots, tp)` on a
+/// CUDA (`cuda = true`) or Metal/Vulkan/CPU (`cuda = false`) target.
+pub fn estimate_mem_gib(
+    model: &ModelSpec,
+    quant: &QuantEntry,
+    ctx: u32,
+    slots: u32,
+    tp: u32,
+    cuda: bool,
+) -> f64 {
     const GIB: f64 = 1_073_741_824.0;
     let tp = tp.max(1) as f64;
     let weights_per_gpu = if tp <= 1.0 || !model.supports_tp {
@@ -1643,10 +1651,12 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
     if model.kind == ModelKind::Tts {
         return quant.weights_gib + model.fixed_gib;
     }
-    if matches!(model.arch, "qwen35" | "qwen35moe") && tp <= 1.0 {
+    if matches!(model.arch, "qwen35" | "qwen35moe") && cuda && tp <= 1.0 {
         // Two-arena CUDA `TP = 1` accounting (`serve --slots 2..64`): the c=1 arena always holds 1 KV
         // slot and the 5-bank FP32 GDN ring, and each batched slot adds 1 KV slot and an FP16 bank.
-        let arena = if slots > 1 { slots.min(QWEN35_MAX_SLOTS as u32) } else { 0 } as f64;
+        // Metal/Vulkan keep the generic `slots` accounting (mirrors `budget.rs`).
+        let arena = if slots > 1 { slots.min(QWEN35_MAX_SLOTS as u32) } else { 0 };
+        let arena = f64::from(arena);
         let kv_gib = model.kv_bytes_per_tok * ctx as f64 * (1.0 + arena) / GIB;
         let state_gib = (5.0 * model.state_bytes_per_slot + arena * model.state_bytes_per_slot / 2.0) / GIB;
         return weights_per_gpu + kv_gib + state_gib + model.fixed_gib;
@@ -1994,7 +2004,7 @@ mod tests {
         let m = MODELS.iter().find(|m| m.id == "dory2-4b").unwrap();
         for ctx in [2048u32, 8192, 262_144] {
             let want = model::dory2::dory2_memory_bytes(&cfg, ctx as usize, 4) as f64 / 1_073_741_824.0;
-            let got = estimate_mem_gib(m, &m.quants[0], ctx, 1, 1);
+            let got = estimate_mem_gib(m, &m.quants[0], ctx, 1, 1, true);
             assert!((got - want).abs() / want < 0.005, "ctx {ctx}: catalog {got:.3} GiB vs engine {want:.3} GiB");
         }
     }
@@ -2091,9 +2101,9 @@ mod tests {
     fn estimate_mem_scales_with_tp_and_ctx() {
         let qwen4 = MODELS.iter().find(|m| m.id == "qwen4-35b-a3b").unwrap();
         let iq4 = qwen4.quants.iter().find(|q| q.name == "IQ4_XS").unwrap();
-        let tp1_8k = estimate_mem_gib(qwen4, iq4, 8192, 1, 1);
-        let tp2_8k = estimate_mem_gib(qwen4, iq4, 8192, 1, 2);
-        let tp1_32k = estimate_mem_gib(qwen4, iq4, 32768, 1, 1);
+        let tp1_8k = estimate_mem_gib(qwen4, iq4, 8192, 1, 1, false);
+        let tp2_8k = estimate_mem_gib(qwen4, iq4, 8192, 1, 2, false);
+        let tp1_32k = estimate_mem_gib(qwen4, iq4, 32768, 1, 1, false);
         assert!(tp2_8k < tp1_8k, "TP=2 ({tp2_8k}) should use less per-GPU memory than TP=1 ({tp1_8k})");
         assert!(tp1_32k > tp1_8k, "32k ctx ({tp1_32k}) should use more memory than 8k ({tp1_8k})");
     }
@@ -2107,11 +2117,11 @@ mod tests {
             let kv_slot = m.kv_bytes_per_tok * ctx as f64 / GIB;
             let state = m.state_bytes_per_slot / GIB;
             // `--slots 1`: c=1 arena only — 1 KV slot and the 5-bank FP32 GDN ring.
-            let one = estimate_mem_gib(m, q, ctx, 1, 1);
+            let one = estimate_mem_gib(m, q, ctx, 1, 1, true);
             let want1 = q.weights_gib + kv_slot + 5.0 * state + m.fixed_gib;
             assert!((one - want1).abs() < 1e-9, "{}: {one} vs {want1}", m.id);
             // `--slots 8`: c=1 arena + 8 batched slots — 9 KV slots, 5 FP32 c=1 banks + 8 FP16 banks.
-            let eight = estimate_mem_gib(m, q, ctx, 8, 1);
+            let eight = estimate_mem_gib(m, q, ctx, 8, 1, true);
             let want8 = q.weights_gib + 9.0 * kv_slot + (5.0 * state + 8.0 * state / 2.0) + m.fixed_gib;
             assert!((eight - want8).abs() < 1e-9, "{}: {eight} vs {want8}", m.id);
             assert!(
@@ -2122,8 +2132,8 @@ mod tests {
                 8.0 * kv_slot + 4.0 * state
             );
             // Clamped at the engine cap (`MAX_BATCH_ROWS = 64`).
-            let sixtyfour = estimate_mem_gib(m, q, ctx, 64, 1);
-            assert!((estimate_mem_gib(m, q, ctx, 65, 1) - sixtyfour).abs() < 1e-9, "{}", m.id);
+            let sixtyfour = estimate_mem_gib(m, q, ctx, 64, 1, true);
+            assert!((estimate_mem_gib(m, q, ctx, 65, 1, true) - sixtyfour).abs() < 1e-9, "{}", m.id);
             // `TP > 1` has no batched arena: generic `slots / tp.min(2)` accounting.
             let w2 = if m.supports_tp {
                 q.weights_gib * m.replicated_weight_frac
@@ -2132,8 +2142,16 @@ mod tests {
                 q.weights_gib
             };
             let want_tp2 = w2 + (8.0 * kv_slot + 8.0 * state) / 2.0 + m.fixed_gib;
-            let tp2 = estimate_mem_gib(m, q, ctx, 8, 2);
+            let tp2 = estimate_mem_gib(m, q, ctx, 8, 2, true);
             assert!((tp2 - want_tp2).abs() < 1e-9, "{} TP=2: {tp2} vs {want_tp2}", m.id);
+            // Non-CUDA targets (Metal/Vulkan) keep the generic per-slot accounting (no `Q35_STATE_SLOTS` ring).
+            for (slots, want_mp) in [
+                (1u32, q.weights_gib + kv_slot + state + m.fixed_gib),
+                (8u32, q.weights_gib + 8.0 * kv_slot + 8.0 * state + m.fixed_gib),
+            ] {
+                let mp = estimate_mem_gib(m, q, ctx, slots, 1, false);
+                assert!((mp - want_mp).abs() < 1e-9, "{} non-CUDA slots={slots}: {mp} vs {want_mp}", m.id);
+            }
         }
     }
 

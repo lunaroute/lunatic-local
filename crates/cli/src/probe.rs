@@ -248,9 +248,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
     if let Some(target_id) = host.matched_target_id {
         let tp_degrees = host.supported_tp_degrees();
         if !tp_degrees.is_empty() {
-            let memory_model = find_hardware(target_id)
-                .map(|t| t.memory_model)
-                .unwrap_or(MemoryModel::Unified);
+            let target = find_hardware(target_id);
+            let memory_model = target.map(|t| t.memory_model).unwrap_or(MemoryModel::Unified);
+            let is_cuda = target.is_some_and(|t| t.backend == BackendKind::Cuda);
             let uma = matches!(target_id, "intel-arc" | "amd-rdna-apu")
                 && host.primary_gpus().first().is_some_and(|g| g.is_integrated);
             let n_gpus = host.primary_gpus().len();
@@ -337,7 +337,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                             budget = budget.min(host.ram_available_gib.unwrap_or(budget));
                             budget = (budget - (budget * 0.05).max(0.5)).max(0.0);
                         }
-                        let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, tp);
+                        let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, tp, is_cuda);
                         let ratio = if budget > 0.0 { est / budget } else { f64::INFINITY };
                         let status = if ratio <= 0.80 && quant.recommended {
                             FitStatus::Recommended
@@ -420,7 +420,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if !quant.hardware_ids.contains(&"x86-cpu") {
                     continue;
                 }
-                let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, 1);
+                let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, 1, false);
                 let ratio = if budget > 0.0 { est / budget } else { f64::INFINITY };
                 let status = if ratio <= 0.80 && quant.recommended {
                     FitStatus::Recommended
@@ -1899,7 +1899,7 @@ mod tests {
         assert!(all.iter().any(|e| e.quant.name == "Q8_0" && e.status.runnable()));
         let large = evaluate_fit(&mock_mac(32.0, 24.0), &opts);
         let g = large.iter().find(|e| e.model.arch == "muse-glimmer").unwrap();
-        let longer = estimate_mem_gib(g.model, g.quant, opts.ctx + 8192, 1, 1);
+        let longer = estimate_mem_gib(g.model, g.quant, opts.ctx + 8192, 1, 1, false);
         assert!((longer - g.est_mem_per_gpu_gib - 13.0 / 128.0).abs() < 1e-9);
     }
 
