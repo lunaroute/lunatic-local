@@ -172,9 +172,9 @@ Exact per-step `M=1` DRAM payload (analysed from the GGUF/HF tensor headers: tru
 
 ---
 
-## 7. Multi-Slot Batching on CUDA `TP = 1` (`--slots 1..16`)
+## 7. Multi-Slot Batching on CUDA `TP = 1` (`--slots 1..64`)
 
-`Qwen35Cuda` keeps the single-slot (`--slots 1`, the default) arena untouched and allocates a **separate batched arena** for `--slots 2..16` (`LUNATIC_SLOTS`, set by `serve --slots N`): its own KV, GDN conv and GDN state per slot, `num_slots() = min(LUNATIC_SLOTS, chunk)`. One batched wave decodes `B` rows in a single `M = B` trunk pass through the existing split-K decode attention and the fused GDN `m1` kernels, with per-row sampling/argmax. Metal, Vulkan and `TP = 2` stay single-slot (`LUNATIC_SLOTS` is ignored at `TP = 2`).
+`Qwen35Cuda` keeps the single-slot (`--slots 1`, the default) arena untouched and allocates a **separate batched arena** for `--slots 2..64` (`LUNATIC_SLOTS`, set by `serve --slots N`): its own KV, GDN conv and GDN state per slot, `num_slots() = min(LUNATIC_SLOTS, chunk)`. One batched wave decodes `B` rows in a single `M = B` trunk pass through the existing split-K decode attention and the fused GDN `m1` kernels, with per-row sampling/argmax. Metal, Vulkan and `TP = 2` stay single-slot (`LUNATIC_SLOTS` is ignored at `TP = 2`).
 
 ```bash
 M=~/models/Qwen3.6-35B-A3B-MTP
@@ -200,7 +200,7 @@ Measured on `sparky1` (`GB10`, `sm_121a`, `TP = 1`, `ctx = 32,768`, `temperature
 | `8` | `8` | **`67.7`** | `10.5` | `2,916 ms` |
 | `8` | `16` | `70.1` | `11.0` | `10,494 ms` (`≥ slots` → two waves) |
 
-> `--slots 1..16` is the supported range (what `catalog` / `probe` advertise); larger values up to the engine cap (`MAX_BATCH_ROWS = 64`) also run — the `32`-slot rows above are a spot check that the 35B `Q6KP` head's `16`-row screen chunks and that the 122B `gqa_rep > 8` attention batches.
+> `--slots 1..64` is the supported range (what `catalog` / `probe` advertise) and matches the engine cap (`MAX_BATCH_ROWS = 64`); `--slots 32` measured `327 tok/s` on the 35B and also spot-checks that its `Q6KP` head's `16`-row screen chunks and that the 122B `gqa_rep > 8` attention batches.
 
 - **`35B-A3B` scales `3.3×` to `C = 16`** (`82 → 269 tok/s`) and still climbs at `C = 32` (`327 tok/s`, `--slots 32`); **`122B-A10B` scales `3.5×` to `C = 8`** (`19 → 68 tok/s`). The 35B `Q6_K` `Q6KP`-screened `lm_head` runs batched (the screen takes at most `16` rows per launch, so `B > 16` loops over chunks); the 122B `gqa_rep > 8` split-K decode attention (`q4_qsa_attn_splitk_part`) and its HF `NVFP4` head batch too. Per-slot KV + GDN state scales linearly (`info --ctx 32768 --slots 16` on the 35B: `30.35 GiB` vs `18.41 GiB` at `--slots 1`; `--slots 8` on the 122B: `85.66 GiB`).
 - **Prefill is serial per slot**, so **TTFT grows with the burst, not down**: a `16`-request burst of `~150`-token prompts at `C = 16` waits `1.27 s` for first token versus `105 ms` at `C = 1` (a `16`-request burst of `15.6K`-token prompts was `72.4 s` ≈ `16 × 4.5 s` in the design-time sweep). `--slots 16` therefore raises throughput but makes long-prompt bursts *slower to first token* than `--slots 1`; do not use it to lower TTFT. `serve` also queues beyond the slot count (the 122B `C = 16` row above ran as two `8`-request waves).

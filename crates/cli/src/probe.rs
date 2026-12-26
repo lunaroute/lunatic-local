@@ -280,7 +280,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if model.arch == "nemochonk" && opts.slots != 1 {
                     continue;
                 }
-                // Qwen35/Qwen36 batch `--slots 1..16` on CUDA `TP = 1`; every other target is single-slot.
+                // Qwen35/Qwen36 batch `--slots 1..64` on CUDA `TP = 1`; every other target is single-slot.
                 if opts.slots > 1
                     && matches!(model.arch, "qwen35" | "qwen35moe")
                     && !(opts.slots as usize <= QWEN35_MAX_SLOTS
@@ -2020,9 +2020,9 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_dgx_spark_multislot_1_to_16_probe_and_catalog_parity() {
+    fn qwen35_dgx_spark_multislot_1_to_64_probe_and_catalog_parity() {
         let spark = mock_sm121_host("NVIDIA GB10", 128.0, 115.2, "nvidia-dgx-spark");
-        for slots in [1u32, 2, 8, QWEN35_MAX_SLOTS as u32] {
+        for slots in [1u32, 2, 8, 16, 32, QWEN35_MAX_SLOTS as u32] {
             let opts = ProbeOptions {
                 ctx: 32_768,
                 slots,
@@ -2042,9 +2042,13 @@ mod tests {
                 "expected qwen36-35b-a3b/IQ4_XS runnable on DGX Spark at slots={slots}, got {:?}",
                 e.status
             );
-            assert!(e.hint.contains("--slots 1..16"), "slots={slots}: {}", e.hint);
+            assert!(e.hint.contains("--slots 1..64"), "slots={slots}: {}", e.hint);
         }
-        // Batched slots are CUDA TP=1 only: more than 16 slots, Apple Silicon and TP>1 are single-slot.
+        // Every qwen35 catalog entry advertises the same advertised range.
+        for m in MODELS.iter().filter(|m| matches!(m.arch, "qwen35" | "qwen35moe")) {
+            assert!(m.features.contains("--slots 1..64"), "{}: {}", m.id, m.features);
+        }
+        // Batched slots are CUDA TP=1 only: more than 64 slots, Apple Silicon and TP>1 are single-slot.
         let over = ProbeOptions {
             ctx: 32_768,
             slots: (QWEN35_MAX_SLOTS + 1) as u32,

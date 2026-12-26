@@ -291,8 +291,9 @@ const CUDA_HW: &[&str] = &[
     "nvidia-ampere",
 ];
 
-/// Highest `--slots` supported for `qwen35` / `qwen35moe` on CUDA `TP = 1` (`serve --slots 1..16`).
-pub const QWEN35_MAX_SLOTS: usize = 16;
+/// Highest `--slots` supported for `qwen35` / `qwen35moe` on CUDA `TP = 1` (`serve --slots 1..64`);
+/// mirrors `cuda::qwen35::MAX_BATCH_ROWS`.
+pub const QWEN35_MAX_SLOTS: usize = 64;
 
 const BLACKWELL_HW: &[&str] = &[
     "nvidia-blackwell",
@@ -609,7 +610,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..16 (single slot on Metal/Vulkan/TP=2)",
+        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -673,7 +674,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..16 (single slot on Metal/Vulkan/TP=2)",
+        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -745,7 +746,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP, CUDA TP=1 --slots 1..16 (single slot on Metal/Vulkan/TP=2)",
+        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -817,7 +818,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.10,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16), CUDA TP=1 --slots 1..16 (single slot on Metal/Vulkan/TP=2)",
+        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16), CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -873,7 +874,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.12,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP, CUDA TP=1 --slots 1..16 (single slot on Metal/Vulkan/TP=2)",
+        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -1642,6 +1643,14 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
     if model.kind == ModelKind::Tts {
         return quant.weights_gib + model.fixed_gib;
     }
+    if matches!(model.arch, "qwen35" | "qwen35moe") && tp <= 1.0 {
+        // Two-arena CUDA `TP = 1` accounting (`serve --slots 2..64`): the c=1 arena always holds 1 KV
+        // slot and the 5-bank FP32 GDN ring, and each batched slot adds 1 KV slot and an FP16 bank.
+        let arena = if slots > 1 { slots.min(QWEN35_MAX_SLOTS as u32) } else { 0 } as f64;
+        let kv_gib = model.kv_bytes_per_tok * ctx as f64 * (1.0 + arena) / GIB;
+        let state_gib = (5.0 * model.state_bytes_per_slot + arena * model.state_bytes_per_slot / 2.0) / GIB;
+        return weights_per_gpu + kv_gib + state_gib + model.fixed_gib;
+    }
     let kv_gib = (model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB) / tp.min(2.0);
     let state_gib = (model.state_bytes_per_slot * slots as f64 / GIB) / tp.min(2.0);
     weights_per_gpu + kv_gib + state_gib + model.fixed_gib
@@ -2087,6 +2096,45 @@ mod tests {
         let tp1_32k = estimate_mem_gib(qwen4, iq4, 32768, 1, 1);
         assert!(tp2_8k < tp1_8k, "TP=2 ({tp2_8k}) should use less per-GPU memory than TP=1 ({tp1_8k})");
         assert!(tp1_32k > tp1_8k, "32k ctx ({tp1_32k}) should use more memory than 8k ({tp1_8k})");
+    }
+
+    #[test]
+    fn qwen35_estimate_counts_the_c1_arena_and_batched_slots_on_cuda_tp1() {
+        const GIB: f64 = 1_073_741_824.0;
+        for m in MODELS.iter().filter(|m| matches!(m.arch, "qwen35" | "qwen35moe")) {
+            let q = m.quants.iter().find(|q| q.name == "IQ4_XS").unwrap_or(&m.quants[0]);
+            let ctx = 32_768u32;
+            let kv_slot = m.kv_bytes_per_tok * ctx as f64 / GIB;
+            let state = m.state_bytes_per_slot / GIB;
+            // `--slots 1`: c=1 arena only — 1 KV slot and the 5-bank FP32 GDN ring.
+            let one = estimate_mem_gib(m, q, ctx, 1, 1);
+            let want1 = q.weights_gib + kv_slot + 5.0 * state + m.fixed_gib;
+            assert!((one - want1).abs() < 1e-9, "{}: {one} vs {want1}", m.id);
+            // `--slots 8`: c=1 arena + 8 batched slots — 9 KV slots, 5 FP32 c=1 banks + 8 FP16 banks.
+            let eight = estimate_mem_gib(m, q, ctx, 8, 1);
+            let want8 = q.weights_gib + 9.0 * kv_slot + (5.0 * state + 8.0 * state / 2.0) + m.fixed_gib;
+            assert!((eight - want8).abs() < 1e-9, "{}: {eight} vs {want8}", m.id);
+            assert!(
+                (eight - one - (8.0 * kv_slot + 8.0 * state / 2.0)).abs() < 1e-9,
+                "{}: delta {} vs {}",
+                m.id,
+                eight - one,
+                8.0 * kv_slot + 4.0 * state
+            );
+            // Clamped at the engine cap (`MAX_BATCH_ROWS = 64`).
+            let sixtyfour = estimate_mem_gib(m, q, ctx, 64, 1);
+            assert!((estimate_mem_gib(m, q, ctx, 65, 1) - sixtyfour).abs() < 1e-9, "{}", m.id);
+            // `TP > 1` has no batched arena: generic `slots / tp.min(2)` accounting.
+            let w2 = if m.supports_tp {
+                q.weights_gib * m.replicated_weight_frac
+                    + q.weights_gib * (1.0 - m.replicated_weight_frac) / 2.0
+            } else {
+                q.weights_gib
+            };
+            let want_tp2 = w2 + (8.0 * kv_slot + 8.0 * state) / 2.0 + m.fixed_gib;
+            let tp2 = estimate_mem_gib(m, q, ctx, 8, 2);
+            assert!((tp2 - want_tp2).abs() < 1e-9, "{} TP=2: {tp2} vs {want_tp2}", m.id);
+        }
     }
 
     #[test]
