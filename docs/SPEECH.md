@@ -220,6 +220,32 @@ fn transcribe(model_dir: &Path, pcm: &[f32]) -> Result<String, Box<dyn Error>> {
 }
 ```
 
+### Extract and match speaker embeddings
+
+`lunatic-asr` exposes the pure-CPU SpeechBrain ECAPA-TDNN engine and open-set matcher without pulling in any GPU features, database, or HTTP server:
+
+```rust
+use lunatic_asr::voice_id::{
+    resolve_operating_point, validate_candidates_json, MatchOverrides, SpeakerEmbeddingEngine,
+    SpeakerRecognizer,
+};
+use std::{error::Error, path::Path};
+
+fn identify(spk_dir: &Path, pcm_16k: &[f32], candidates_json: &str) -> Result<(), Box<dyn Error>> {
+    let engine = SpeakerEmbeddingEngine::load(spk_dir)?;
+    let info = engine.info();
+    let op = resolve_operating_point(
+        info.operating_point.as_ref(),
+        &MatchOverrides { accept_threshold: Some(0.5), ambiguity_margin: Some(0.1), min_speech_ms: None },
+    )?;
+    let candidates = validate_candidates_json(candidates_json, &info.model_key, info.dimension)?;
+    let emb = engine.embed_pcm(pcm_16k, 16_000, None)?;
+    let res = SpeakerRecognizer::match_embedding(&emb, &candidates, &op)?;
+    println!("status={} id={:?}", res.outcome.as_str(), res.voiceprint_id);
+    Ok(())
+}
+```
+
 ### Synthesize with a reference voice
 
 Load a Base checkpoint. The speaker embedding can be reused for more sentences without reprocessing the recording.

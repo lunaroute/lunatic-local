@@ -218,7 +218,7 @@ python3 tools/voice_id_reference/eval_voice_id.py \
 
 ## 6. CPU benchmarks and parity
 
-Measured on an Apple M4 (10 cores, 16 GiB unified memory, macOS 26.6.2 `25G83`), commit `a1e41cf`, built with `cargo build --release --locked --no-default-features --features cpu`. Checkpoint: the pinned export above (`83.2 MB`, `ecapa_tdnn_speaker:v1:192:1e730b868567dc6b`), uncalibrated.
+Measured on an Apple M4 (10 cores, 16 GiB unified memory, macOS 26.6.2 `25G83`), `perf_voice_id` from commit `7893c68` (engine unchanged from `a1e41cf`), built with `cargo build --release --locked --no-default-features --features cpu`. Checkpoint: the pinned export above (`83.2 MB`, `ecapa_tdnn_speaker:v1:192:1e730b868567dc6b`), uncalibrated.
 
 ```bash
 ./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav \
