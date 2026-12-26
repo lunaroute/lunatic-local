@@ -65,11 +65,12 @@ fn entry_value(entry: &Entry, views: &Views) -> Value {
         value["id"] = json!(entry.id);
         value["display_name"] = entry.cold["display_name"].clone();
         value["status"] = json!({ "value": view.map(|v| v.phase.as_str()).unwrap_or("loaded") });
-        if let Some(diar) = entry.cold.pointer("/capabilities/audio_diarization") {
+        for cap in ["audio_diarization", "voice_id"] {
+            let Some(section) = entry.cold.pointer(&format!("/capabilities/{cap}")) else { continue };
             if !value.get("capabilities").is_some_and(Value::is_object) {
                 value["capabilities"] = json!({});
             }
-            value["capabilities"]["audio_diarization"] = diar.clone();
+            value["capabilities"][cap] = section.clone();
         }
         value
     } else {
@@ -371,6 +372,67 @@ mod tests {
         let data = list["data"].as_array().unwrap();
         let qwen = data.iter().find(|e| e["id"] == "qwen4").unwrap();
         assert_eq!(qwen["status"]["value"], "loading");
+    }
+
+    #[test]
+    fn voice_id_capability_across_cold_live_and_unloaded() {
+        let yaml = r#"
+models:
+  cohere: {path: ./models/cohere-transcribe-2.0-nano}
+  speaker-id: {path: ./models/ecapa-tdnn-voxceleb}
+groups:
+  audio:
+    models: [cohere]
+    diarizer: {path: ./models/Nemotron-3-Diarization}
+    speaker_model: {path: ./models/ecapa-tdnn-voxceleb}
+  voice: {models: [speaker-id]}
+"#;
+        let (dir, reg) = registry(Some(yaml));
+        let base = dir.path().to_string_lossy().into_owned();
+        let views = Views::default();
+
+        let cold = get(&reg, &views, "/v1/models").unwrap();
+        let cohere = cold["data"].as_array().unwrap().iter().find(|e| e["id"] == "cohere").unwrap();
+        let voice = cohere["capabilities"]["voice_id"].clone();
+        assert_eq!(voice["supported"], true);
+        assert_eq!(voice["dimension"], 16);
+        let speaker = cold["data"].as_array().unwrap().iter().find(|e| e["id"] == "speaker-id").unwrap();
+        assert_eq!(speaker["surfaces"], json!(["audio/embeddings"]));
+        assert_eq!(speaker["capabilities"]["voice_id"]["supported"], true);
+        assert!(!cold.to_string().contains(&base));
+
+        // Live children that omit or report a stale voice_id keep the proxy's cold capability.
+        let mut cohere_live = reg.entries["cohere"].cold.clone();
+        cohere_live["status"] = json!({"value": "loaded"});
+        cohere_live["capabilities"]["voice_id"] = json!({"supported": false, "reason": "stale"});
+        let mut speaker_live = reg.entries["speaker-id"].cold.clone();
+        speaker_live["status"] = json!({"value": "loaded"});
+        speaker_live["capabilities"].as_object_mut().unwrap().remove("voice_id");
+        let mut views = Views::default();
+        let mut audio = BTreeMap::new();
+        audio.insert("cohere".to_string(), live("127.0.0.1:9101", cohere_live, None));
+        views.groups.insert("audio".to_string(), View { phase: Phase::Loaded, live: audio });
+        let mut voice_live = BTreeMap::new();
+        voice_live.insert("speaker-id".to_string(), live("127.0.0.1:9102", speaker_live, None));
+        views.groups.insert("voice".to_string(), View { phase: Phase::Loaded, live: voice_live });
+
+        let list = get(&reg, &views, "/v1/models").unwrap();
+        let data = list["data"].as_array().unwrap();
+        let cohere = data.iter().find(|e| e["id"] == "cohere").unwrap();
+        assert_eq!(cohere["status"]["value"], "loaded");
+        assert_eq!(cohere["capabilities"]["voice_id"], voice);
+        let speaker = data.iter().find(|e| e["id"] == "speaker-id").unwrap();
+        assert_eq!(speaker["status"]["value"], "loaded");
+        assert_eq!(speaker["capabilities"]["voice_id"]["supported"], true);
+        assert_eq!(speaker["surfaces"], json!(["audio/embeddings"]));
+        assert!(!list.to_string().contains(&base));
+
+        // Unloaded returns to the cold entry unchanged.
+        let list = get(&reg, &Views::default(), "/v1/models").unwrap();
+        let data = list["data"].as_array().unwrap();
+        let cohere = data.iter().find(|e| e["id"] == "cohere").unwrap();
+        assert_eq!(cohere["status"]["value"], "unloaded");
+        assert_eq!(cohere["capabilities"]["voice_id"], voice);
     }
 
     #[test]

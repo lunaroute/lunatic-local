@@ -48,6 +48,10 @@ groups:
       # Auto-attached on Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan (device 0) and NVIDIA Blackwell sm_120a.
       path: ./models/Nemotron-3-Diarization
       attach_to: [cohere]
+    # Optional Voice ID checkpoint (`ecapa_tdnn_speaker`), requires `diarizer:` on the same group.
+    # speaker_model:
+    #   path: ./models/ecapa-tdnn-voxceleb
+    #   attach_to: [cohere]   # optional subset of diarizer-eligible ASR models in this group
   coding:
     models: [qwen4]
     startup: lazy

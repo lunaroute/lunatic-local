@@ -5,7 +5,9 @@ use crate::asr_http::format_asr_model_entry;
 use crate::kv_snapshot_disabled;
 use crate::proxy::config::{Config, Model, PATH_FLAGS, moe_profile_disabled};
 use crate::tts_http::format_tts_model_entry;
+use crate::voice_http::{format_speaker_model_entry, format_voice_id_capability};
 use anyhow::{Context, Result, bail, ensure};
+use lunatic_asr::voice_id::SpeakerModelInfo;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +32,11 @@ pub struct Entry {
     pub kind: Kind,
     pub argv: Vec<String>,
     pub cold: Value,
+    /// Cold `config.json` speaker metadata: the standalone speaker model itself, or an ASR entry's
+    /// attached `--speaker-model` checkpoint.
+    pub speaker_info: Option<SpeakerModelInfo>,
+    /// Cold ASR metadata for pre-eviction request validation.
+    pub asr_info: Option<lunatic_asr::ModelInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +45,7 @@ pub enum Kind {
     Decision,
     Asr { translate: bool },
     Tts,
+    SpeakerEmbedding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +69,7 @@ enum Facts {
     Decision { trained_ctx: u32 },
     Asr(lunatic_asr::ModelInfo),
     Tts(lunatic_tts::ModelInfo),
+    SpeakerEmbedding(SpeakerModelInfo),
 }
 
 struct TextFacts {
@@ -82,6 +91,7 @@ impl Facts {
             Facts::Decision { .. } => Kind::Decision,
             Facts::Asr(info) => Kind::Asr { translate: info.supports_translate },
             Facts::Tts(_) => Kind::Tts,
+            Facts::SpeakerEmbedding(_) => Kind::SpeakerEmbedding,
         }
     }
 }
@@ -256,6 +266,44 @@ impl Registry {
             diar_groups.insert(gid.clone(), (diar.path.clone(), selected));
         }
 
+        let mut speaker_groups: BTreeMap<String, (PathBuf, SpeakerModelInfo, BTreeSet<String>)> = BTreeMap::new();
+        for (gid, group) in &config.groups {
+            let Some(spk) = &group.speaker_model else { continue };
+            let field = format!("groups.{gid}.speaker_model");
+            let Some((_diar_path, diar_selected)) = diar_groups.get(gid) else {
+                bail!("{field}: requires groups.{gid}.diarizer (Voice ID attributes diarised speakers)");
+            };
+            let info = lunatic_asr::voice_id::inspect_speaker_model(&spk.path)
+                .with_context(|| format!("{field}.path: inspect speaker model {}", spk.path.display()))?
+                .with_context(|| {
+                    format!("{field}.path: {} is not an ecapa_tdnn_speaker checkpoint", spk.path.display())
+                })?;
+            let selected: BTreeSet<String> = match &spk.attach_to {
+                None => diar_selected.clone(),
+                Some(ids) => {
+                    ensure!(!ids.is_empty(), "{field}.attach_to: must not be empty");
+                    let mut seen = BTreeSet::new();
+                    for id in ids {
+                        ensure!(seen.insert(id.as_str()), "{field}.attach_to: duplicate model ID '{id}'");
+                        ensure!(
+                            group.models.contains(id),
+                            "{field}.attach_to: model ID '{id}' is not in this group"
+                        );
+                        ensure!(
+                            matches!(facts.get(id).map(Facts::kind), Some(Kind::Asr { .. })),
+                            "{field}.attach_to: model ID '{id}' is not an ASR model"
+                        );
+                        ensure!(
+                            diar_selected.contains(id),
+                            "{field}.attach_to: model ID '{id}' is not eligible for this group's diarizer"
+                        );
+                    }
+                    ids.iter().cloned().collect()
+                }
+            };
+            speaker_groups.insert(gid.clone(), (spk.path.clone(), info, selected));
+        }
+
         let created = unix_now();
         let mut entries = BTreeMap::new();
         let mut kv_warnings = Vec::new();
@@ -265,13 +313,13 @@ impl Registry {
             let kind = fact.kind();
             let ctx = match fact {
                 Facts::Text(_) | Facts::Decision { .. } => Some(text_ctx(model).0),
-                Facts::Asr(_) | Facts::Tts(_) => None,
+                Facts::Asr(_) | Facts::Tts(_) | Facts::SpeakerEmbedding(_) => None,
             };
             let mut argv = build_argv(id, model, ctx)?;
             // Only text engines snapshot; with a `kv_cache_dir` configured the YAML is authoritative, so a model
             // without `kv_cache` (or an explicit `args: --kv-snapshot`) is switched off even if the parent shell
             // exports `LUNATIC_KV_SNAPSHOT_DIR`.
-            let text = !matches!(kind, Kind::Asr { .. } | Kind::Tts);
+            let text = matches!(kind, Kind::Text | Kind::Decision);
             if let Some(path) = model.kv_snapshot.as_ref().filter(|_| text) {
                 argv.push("--kv-snapshot".to_string());
                 argv.push(lexical_absolute(path, &format!("models.{id}.kv_cache"))?.to_string_lossy().into_owned());
@@ -281,6 +329,8 @@ impl Registry {
                 argv.extend(["--kv-snapshot".to_string(), "off".to_string()]);
             }
             let mut diar_cap = None;
+            let mut voice_cap = None;
+            let mut speaker_info = None;
             if let Facts::Asr(info) = fact {
                 let (attached, reason) = diar_state(id, &group_id, info, model, &diar_groups, &host)?;
                 if attached {
@@ -293,11 +343,35 @@ impl Registry {
                 } else {
                     json!({ "supported": false, "reason": reason.unwrap_or("not_configured") })
                 });
+                voice_cap = Some(match speaker_groups.get(&group_id) {
+                    None => format_voice_id_capability(None, Some("not_configured")),
+                    Some((_path, _, selected)) if !selected.contains(id) => {
+                        format_voice_id_capability(None, Some("not_selected"))
+                    }
+                    // Voice ID needs the diarizer, so it soft-skips with the diarizer's reason.
+                    Some(_) if !attached => {
+                        format_voice_id_capability(None, Some(reason.unwrap_or("unsupported_backend")))
+                    }
+                    Some((path, spk_info, _)) => {
+                        let path = lexical_absolute(path, &format!("groups.{group_id}.speaker_model.path"))?;
+                        argv.push("--speaker-model".to_string());
+                        argv.push(path.to_string_lossy().into_owned());
+                        speaker_info = Some(spk_info.clone());
+                        format_voice_id_capability(Some(spk_info), None)
+                    }
+                });
             }
-            let cold = build_cold(id, model, fact, diar_cap, created);
+            if let Facts::SpeakerEmbedding(info) = fact {
+                speaker_info = Some(info.clone());
+            }
+            let asr_info = match fact {
+                Facts::Asr(info) => Some(info.clone()),
+                _ => None,
+            };
+            let cold = build_cold(id, model, fact, diar_cap, voice_cap, created);
             entries.insert(
                 id.clone(),
-                Entry { id: id.clone(), group: group_id, kind, argv, cold },
+                Entry { id: id.clone(), group: group_id, kind, argv, cold, speaker_info, asr_info },
             );
         }
 
@@ -324,6 +398,23 @@ impl Registry {
             if attached == 0 {
                 warnings.push(format!(
                     "groups.{gid}.diarizer: no eligible ASR models; ordinary ASR remains available"
+                ));
+            }
+        }
+        for (gid, (_path, _info, selected)) in &speaker_groups {
+            let mut attached = 0usize;
+            for id in selected {
+                let cap = &entries[id].cold["capabilities"]["voice_id"];
+                if cap["supported"] == Value::Bool(true) {
+                    attached += 1;
+                } else {
+                    let reason = cap["reason"].as_str().unwrap_or("ineligible");
+                    warnings.push(format!("groups.{gid}.speaker_model: model '{id}' skipped ({reason})"));
+                }
+            }
+            if attached == 0 {
+                warnings.push(format!(
+                    "groups.{gid}.speaker_model: no eligible ASR models; ordinary ASR remains available"
                 ));
             }
         }
@@ -363,6 +454,21 @@ impl Registry {
                     out.push_str(&format!("      attached: {} ({} {plural})\n", attached.join(", "), attached.len()));
                 }
             }
+            if let Some(s) = &group.speaker_model {
+                out.push_str(&format!("    speaker_model: {}\n", s.path.display()));
+                let attached: Vec<&str> = self
+                    .entries
+                    .values()
+                    .filter(|e| e.group == *gid && matches!(e.kind, Kind::Asr { .. }) && is_voice_supported(&e.cold))
+                    .map(|e| e.id.as_str())
+                    .collect();
+                if attached.is_empty() {
+                    out.push_str("      attached: none (0 copies)\n");
+                } else {
+                    let plural = if attached.len() == 1 { "copy" } else { "copies" };
+                    out.push_str(&format!("      attached: {} ({} {plural})\n", attached.join(", "), attached.len()));
+                }
+            }
         }
 
         let copies = self
@@ -371,6 +477,12 @@ impl Registry {
             .filter(|e| matches!(e.kind, Kind::Asr { .. }) && is_diar_supported(&e.cold))
             .count();
         out.push_str(&format!("\ndiarizer copies: {copies}\n"));
+        let voice_copies = self
+            .entries
+            .values()
+            .filter(|e| matches!(e.kind, Kind::Asr { .. }) && is_voice_supported(&e.cold))
+            .count();
+        out.push_str(&format!("speaker_model copies: {voice_copies}\n"));
 
         out.push_str("\nmodels:\n");
         for (id, entry) in &self.entries {
@@ -386,6 +498,15 @@ impl Registry {
                     line.push_str(&format!(
                         ": diarization {}",
                         cap["reason"].as_str().unwrap_or("unsupported")
+                    ));
+                }
+                let voice = &entry.cold["capabilities"]["voice_id"];
+                if is_voice_supported(&entry.cold) {
+                    line.push_str(", voice id supported");
+                } else {
+                    line.push_str(&format!(
+                        ", voice id {}",
+                        voice["reason"].as_str().unwrap_or("unsupported")
                     ));
                 }
             }
@@ -445,6 +566,15 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
         {
             ensure!(model.ctx.is_none(), "models.{id}.ctx: TTS models do not accept a context length");
             return Ok(Facts::Tts(info));
+        }
+        if let Some(info) = lunatic_asr::voice_id::inspect_speaker_model(path)
+            .with_context(|| format!("{field}: inspect speaker model {}", path.display()))?
+        {
+            ensure!(
+                model.ctx.is_none(),
+                "models.{id}.ctx: speaker models do not accept a context length"
+            );
+            return Ok(Facts::SpeakerEmbedding(info));
         }
         if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(path) {
             let raw = std::fs::read_to_string(path.join("params.json"))
@@ -647,6 +777,7 @@ fn build_cold(
     model: &Model,
     fact: &Facts,
     diar_cap: Option<Value>,
+    voice_cap: Option<Value>,
     created: u64,
 ) -> Value {
     match fact {
@@ -692,10 +823,18 @@ fn build_cold(
             entry["status"] = json!({ "value": "unloaded" });
             entry["capabilities"]["audio_diarization"] =
                 diar_cap.unwrap_or_else(|| json!({ "supported": false, "reason": "not_configured" }));
+            entry["capabilities"]["voice_id"] =
+                voice_cap.unwrap_or_else(|| json!({ "supported": false, "reason": "not_configured" }));
             entry
         }
         Facts::Tts(info) => {
             let mut entry = format_tts_model_entry(id, info);
+            entry["display_name"] = json!(model.name);
+            entry["status"] = json!({ "value": "unloaded" });
+            entry
+        }
+        Facts::SpeakerEmbedding(info) => {
+            let mut entry = format_speaker_model_entry(id, info);
             entry["display_name"] = json!(model.name);
             entry["status"] = json!({ "value": "unloaded" });
             entry
@@ -731,12 +870,17 @@ fn is_diar_supported(cold: &Value) -> bool {
     cold["capabilities"]["audio_diarization"]["supported"] == Value::Bool(true)
 }
 
+fn is_voice_supported(cold: &Value) -> bool {
+    cold["capabilities"]["voice_id"]["supported"] == Value::Bool(true)
+}
+
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Text => "text",
         Kind::Decision => "decision",
         Kind::Asr { .. } => "asr",
         Kind::Tts => "tts",
+        Kind::SpeakerEmbedding => "speaker",
     }
 }
 
@@ -960,6 +1104,189 @@ groups:
         assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[], false, false, true), DiarDevice::Unvalidated);
         assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[], false, false, false), DiarDevice::Unsupported);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[], false, false, false), DiarDevice::Unsupported);
+    }
+
+    #[test]
+    fn speaker_model_attachment() {
+        let (dir, _) = fixtures::demo();
+        let base = dir.path();
+        let metal = || host(true, &[], None);
+
+        // A standalone speaker checkpoint inspects as Kind::SpeakerEmbedding and rejects `ctx`.
+        let yaml = r#"
+models:
+  speaker-id: {path: ./models/ecapa-tdnn-voxceleb}
+groups:
+  voice: {models: [speaker-id]}
+"#;
+        let reg = inspect_yaml(base, yaml, host(false, &[], None)).unwrap();
+        let entry = &reg.entries["speaker-id"];
+        assert_eq!(entry.kind, Kind::SpeakerEmbedding);
+        let info = entry.speaker_info.as_ref().unwrap();
+        assert_eq!(info.dimension, 16);
+        assert_eq!(entry.cold["surfaces"], json!(["audio/embeddings"]));
+        assert_eq!(entry.cold["status"]["value"], "unloaded");
+        assert_eq!(entry.cold["capabilities"]["voice_id"]["supported"], true);
+        assert_eq!(entry.cold["capabilities"]["voice_id"]["model_key"], json!(info.model_key));
+        assert_eq!(entry.cold["capabilities"]["voice_id"]["dimension"], 16);
+        assert_eq!(entry.cold["capabilities"]["voice_id"]["calibrated"], false);
+        assert!(!entry.argv.iter().any(|a| a == "--kv-snapshot"));
+        assert!(!entry.cold.to_string().contains(base.to_str().unwrap()));
+        assert!(reg.report().contains("speaker-id (group voice, speaker)"), "{}", reg.report());
+
+        let yaml = r#"
+models:
+  speaker-id: {path: ./models/ecapa-tdnn-voxceleb, ctx: 1024}
+groups:
+  voice: {models: [speaker-id]}
+"#;
+        let err = inspect_yaml(base, yaml, host(false, &[], None)).unwrap_err().to_string();
+        assert!(err.contains("models.speaker-id.ctx"), "{err}");
+
+        // speaker_model requires diarizer on the same group.
+        let yaml = r#"
+models:
+  cohere: {path: ./models/cohere-transcribe-2.0-nano}
+groups:
+  audio:
+    models: [cohere]
+    speaker_model: {path: ./models/ecapa-tdnn-voxceleb}
+"#;
+        let err = inspect_yaml(base, yaml, metal()).unwrap_err().to_string();
+        assert!(err.contains("groups.audio.speaker_model") && err.contains("diarizer"), "{err}");
+
+        // attach_to must be a subset of the group's diarizer-eligible ASR models.
+        let yaml = r#"
+models:
+  cohere: {path: ./models/cohere-transcribe-2.0-nano}
+  whisper: {path: ./models/whisper-large-v3}
+  cohere2: {path: ./models/cohere-transcribe-2.0-nano}
+groups:
+  audio:
+    models: [cohere, whisper, cohere2]
+    diarizer:
+      path: ./models/Nemotron-3-Diarization
+      attach_to: [cohere, whisper]
+    speaker_model:
+      path: ./models/ecapa-tdnn-voxceleb
+      attach_to: [cohere2]
+"#;
+        let err = inspect_yaml(base, yaml, metal()).unwrap_err().to_string();
+        assert!(err.contains("groups.audio.speaker_model.attach_to") && err.contains("cohere2"), "{err}");
+        assert!(err.contains("diarizer"), "{err}");
+
+        // A missing or non-speaker checkpoint path is an error.
+        let yaml = r#"
+models:
+  cohere: {path: ./models/cohere-transcribe-2.0-nano}
+groups:
+  audio:
+    models: [cohere]
+    diarizer: {path: ./models/Nemotron-3-Diarization}
+    speaker_model: {path: ./models/missing-speaker}
+"#;
+        let err = inspect_yaml(base, yaml, metal()).unwrap_err().to_string();
+        assert!(err.contains("groups.audio.speaker_model.path") && err.contains("missing-speaker"), "{err}");
+
+        let yaml = r#"
+models:
+  cohere: {path: ./models/cohere-transcribe-2.0-nano}
+groups:
+  audio:
+    models: [cohere]
+    diarizer: {path: ./models/Nemotron-3-Diarization}
+    speaker_model: {path: ./models/cohere-transcribe-2.0-nano}
+"#;
+        let err = inspect_yaml(base, yaml, metal()).unwrap_err().to_string();
+        assert!(err.contains("groups.audio.speaker_model.path"), "{err}");
+
+        // Attached on an eligible host: argv, speaker_info, capability, report and no path leak.
+        let yaml = r#"
+models:
+  cohere: {path: ./models/cohere-transcribe-2.0-nano}
+  whisper: {path: ./models/whisper-large-v3}
+groups:
+  audio:
+    models: [cohere, whisper]
+    diarizer: {path: ./models/Nemotron-3-Diarization}
+    speaker_model:
+      path: ./models/ecapa-tdnn-voxceleb
+      attach_to: [cohere]
+"#;
+        let reg = inspect_yaml(base, yaml, metal()).unwrap();
+        let cohere = &reg.entries["cohere"];
+        assert_eq!(cohere.speaker_info.as_ref().unwrap().dimension, 16);
+        assert_eq!(cohere.asr_info.as_ref().unwrap().name, "cohere-transcribe-2.0-nano");
+        assert_eq!(cohere.cold["capabilities"]["voice_id"]["supported"], true);
+        assert_eq!(cohere.cold["capabilities"]["voice_id"]["dimension"], 16);
+        let spk_path = base.join(fixtures::SPEAKER_DIR).to_string_lossy().into_owned();
+        let i = cohere.argv.iter().position(|a| a == "--speaker-model").unwrap();
+        assert_eq!(cohere.argv[i + 1], spk_path);
+        assert_eq!(cohere.argv.iter().filter(|a| a.as_str() == "--speaker-model").count(), 1);
+        assert_eq!(cohere.argv.iter().filter(|a| a.as_str() == "--diarizer").count(), 1);
+        let whisper = &reg.entries["whisper"];
+        assert_eq!(whisper.cold["capabilities"]["voice_id"]["supported"], false);
+        assert_eq!(whisper.cold["capabilities"]["voice_id"]["reason"], "not_selected");
+        assert!(whisper.speaker_info.is_none());
+        assert!(!whisper.argv.iter().any(|a| a == "--speaker-model"));
+        let report = reg.report();
+        assert!(report.contains("speaker_model: "), "{report}");
+        assert!(report.contains("attached: cohere (1 copy)"), "{report}");
+        assert!(report.contains("speaker_model copies: 1"), "{report}");
+        for id in ["cohere", "whisper"] {
+            assert!(
+                !reg.entries[id].cold.to_string().contains(base.to_str().unwrap()),
+                "{id} cold entry leaked a path"
+            );
+        }
+
+        // A host that soft-skips the diarizer soft-skips the speaker model alongside it.
+        let yaml = r#"
+models:
+  cohere: {path: ./models/cohere-transcribe-2.0-nano}
+  whisper: {path: ./models/whisper-large-v3}
+groups:
+  audio:
+    models: [cohere, whisper]
+    diarizer: {path: ./models/Nemotron-3-Diarization}
+    speaker_model: {path: ./models/ecapa-tdnn-voxceleb}
+"#;
+        let non_cuda = DiarHost { metal: false, vulkan: false, cuda: false, caps: Vec::new(), env: None };
+        let reg = inspect_yaml(base, yaml, non_cuda).unwrap();
+        assert_eq!(
+            reg.entries["cohere"].cold["capabilities"]["audio_diarization"]["reason"],
+            "unsupported_backend"
+        );
+        assert_eq!(reg.entries["cohere"].cold["capabilities"]["voice_id"]["supported"], false);
+        assert_eq!(
+            reg.entries["cohere"].cold["capabilities"]["voice_id"]["reason"],
+            "unsupported_backend"
+        );
+        assert!(reg.entries["cohere"].speaker_info.is_none());
+        assert!(!reg.entries["cohere"].argv.iter().any(|a| a == "--speaker-model"));
+        assert!(
+            reg.warnings
+                .iter()
+                .any(|w| w.contains("groups.audio.speaker_model") && w.contains("cohere")),
+            "{:?}",
+            reg.warnings
+        );
+        assert_eq!(
+            reg.entries["whisper"].cold["capabilities"]["voice_id"]["reason"],
+            "estimated_word_timestamps"
+        );
+        assert!(reg.report().contains("speaker_model copies: 0"), "{}", reg.report());
+
+        // No group speaker_model: ASR entries report voice_id not_configured.
+        let yaml = r#"
+models:
+  cohere: {path: ./models/cohere-transcribe-2.0-nano}
+groups:
+  audio: {models: [cohere]}
+"#;
+        let reg = inspect_yaml(base, yaml, metal()).unwrap();
+        assert_eq!(reg.entries["cohere"].cold["capabilities"]["voice_id"]["supported"], false);
+        assert_eq!(reg.entries["cohere"].cold["capabilities"]["voice_id"]["reason"], "not_configured");
     }
 
     #[test]

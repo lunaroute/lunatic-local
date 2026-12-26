@@ -73,7 +73,7 @@ pub(crate) fn moe_profile_disabled(value: &str) -> bool {
 }
 
 /// Options the proxy owns; a model cannot override them.
-const PROXY_OWNED_FLAGS: &[&str] = &["--host", "--port", "--served-model-name", "--ctx", "--diarizer"];
+const PROXY_OWNED_FLAGS: &[&str] = &["--host", "--port", "--served-model-name", "--ctx", "--diarizer", "--speaker-model"];
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -103,10 +103,18 @@ pub struct Group {
     pub eager: bool,
     pub pool: Option<String>,
     pub diarizer: Option<Diarizer>,
+    /// `speaker_model`: Voice ID checkpoint attached to the group's diarizer-eligible ASR models.
+    pub speaker_model: Option<SpeakerModel>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Diarizer {
+    pub path: PathBuf,
+    pub attach_to: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpeakerModel {
     pub path: PathBuf,
     pub attach_to: Option<Vec<String>>,
 }
@@ -293,12 +301,27 @@ fn parse_group(
         None => None,
         Some(node) => Some(parse_diarizer(&format!("{parent}.diarizer"), node, base, &group_models)?),
     };
+    let speaker_model = match map.get("speaker_model") {
+        None => None,
+        Some(node) => Some(parse_speaker_model(&format!("{parent}.speaker_model"), node, base, &group_models)?),
+    };
 
-    check_unknown(&map, &["models", "startup", "exclusive_pool", "diarizer"], &parent)?;
-    Ok(Group { models: group_models, eager, pool, diarizer })
+    check_unknown(&map, &["models", "startup", "exclusive_pool", "diarizer", "speaker_model"], &parent)?;
+    Ok(Group { models: group_models, eager, pool, diarizer, speaker_model })
 }
 
 fn parse_diarizer(field: &str, node: &Yaml, base: &Path, group_models: &[String]) -> Result<Diarizer> {
+    let (path, attach_to) = parse_attached(field, node, base, group_models)?;
+    Ok(Diarizer { path, attach_to })
+}
+
+fn parse_speaker_model(field: &str, node: &Yaml, base: &Path, group_models: &[String]) -> Result<SpeakerModel> {
+    let (path, attach_to) = parse_attached(field, node, base, group_models)?;
+    Ok(SpeakerModel { path, attach_to })
+}
+
+/// Parse a `{ path, attach_to? }` group attachment (shared by `diarizer:` and `speaker_model:`).
+fn parse_attached(field: &str, node: &Yaml, base: &Path, group_models: &[String]) -> Result<(PathBuf, Option<Vec<String>>)> {
     let map = entries(node, field)?;
 
     let path_raw = required_string(&map, "path", field)?;
@@ -324,7 +347,7 @@ fn parse_diarizer(field: &str, node: &Yaml, base: &Path, group_models: &[String]
     };
 
     check_unknown(&map, &["path", "attach_to"], field)?;
-    Ok(Diarizer { path, attach_to })
+    Ok((path, attach_to))
 }
 
 /// Validate child `serve` arguments and resolve relative paths from `base`.
@@ -510,6 +533,21 @@ mod tests {
     }
 
     #[test]
+    fn speaker_model_group_field() {
+        let yaml = "models:\n  a: {path: a.gguf}\n  b: {path: b.gguf}\ngroups:\n  g:\n    models: [a, b]\n    speaker_model:\n      path: spk/ecapa\n      attach_to: [a]\n";
+        let cfg = Config::parse(yaml, Path::new(BASE)).unwrap();
+        let spk = cfg.groups["g"].speaker_model.as_ref().unwrap();
+        assert_eq!(spk.path, Path::new(BASE).join("spk/ecapa"));
+        assert_eq!(spk.attach_to, Some(vec!["a".to_string()]));
+
+        let yaml = "models:\n  a: {path: a.gguf}\ngroups:\n  g: {models: [a], speaker_model: {path: spk/ecapa}}\n";
+        let cfg = Config::parse(yaml, Path::new(BASE)).unwrap();
+        let spk = cfg.groups["g"].speaker_model.as_ref().unwrap();
+        assert_eq!(spk.path, Path::new(BASE).join("spk/ecapa"));
+        assert_eq!(spk.attach_to, None);
+    }
+
+    #[test]
     fn relative_argv() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
@@ -655,6 +693,15 @@ mod tests {
                 ),
                 "duplicated key",
             ),
+            (
+                "duplicate speaker_model field",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    speaker_model:\n      path: d\n      path: e\n",
+                ),
+                "duplicated key",
+            ),
             // Documents.
             (
                 "two documents",
@@ -680,6 +727,15 @@ mod tests {
                     "",
                     OK_MODELS,
                     "  g:\n    models: [a]\n    diarizer:\n      path: d\n      bogus: 1\n",
+                ),
+                "bogus",
+            ),
+            (
+                "unknown speaker_model field",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    speaker_model:\n      path: d\n      bogus: 1\n",
                 ),
                 "bogus",
             ),
@@ -922,6 +978,51 @@ mod tests {
                 "duplicate",
             ),
             (
+                "speaker_model path missing",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    speaker_model:\n      attach_to: [a]\n",
+                ),
+                "path",
+            ),
+            (
+                "speaker_model attach_to not a list",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    speaker_model:\n      path: s\n      attach_to: a\n",
+                ),
+                "attach_to",
+            ),
+            (
+                "speaker_model attach_to empty",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    speaker_model:\n      path: s\n      attach_to: []\n",
+                ),
+                "attach_to",
+            ),
+            (
+                "speaker_model attach_to out of group",
+                doc(
+                    "",
+                    "  a: {path: a.gguf}\n  b: {path: b.gguf}\n",
+                    "  g: {models: [a]}\n  h:\n    models: [b]\n    speaker_model:\n      path: s\n      attach_to: [a]\n",
+                ),
+                "not in this group",
+            ),
+            (
+                "speaker_model attach_to duplicate",
+                doc(
+                    "",
+                    OK_MODELS,
+                    "  g:\n    models: [a]\n    speaker_model:\n      path: s\n      attach_to: [a, a]\n",
+                ),
+                "duplicate",
+            ),
+            (
                 "two eager peers",
                 doc(
                     "",
@@ -1022,6 +1123,11 @@ mod tests {
             (
                 "args --diarizer",
                 doc("", "  a: {path: a.gguf, args: [\"--diarizer\", \"d\"]}\n", OK_GROUPS),
+                "args",
+            ),
+            (
+                "args --speaker-model",
+                doc("", "  a: {path: a.gguf, args: [\"--speaker-model\", \"s\"]}\n", OK_GROUPS),
                 "args",
             ),
             (
