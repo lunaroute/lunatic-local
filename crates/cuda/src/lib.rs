@@ -81,7 +81,9 @@ pub mod vision;
 #[cfg(feature = "cuda")]
 pub mod weights;
 #[cfg(feature = "cuda")]
+#[cfg(feature = "cuda")]
 pub mod voice_id;
+#[cfg(feature = "cuda")]
 pub mod whisper;
 
 #[cfg(feature = "cuda")]
@@ -127,5 +129,7 @@ pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 #[cfg(feature = "cuda")]
 pub use vision::{glimmer_hf_vision_proj_dim, VisionEncoderCuda};
 #[cfg(feature = "cuda")]
+#[cfg(feature = "cuda")]
 pub use voice_id::EcapaCuda;
+#[cfg(feature = "cuda")]
 pub use whisper::WhisperCuda;

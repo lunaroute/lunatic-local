@@ -564,6 +564,7 @@ mod tests {
             warmup: 1,
             gallery_sizes: sizes,
             parity_dir: None,
+            device: None,
         })
         .unwrap();
         let json = report.to_json();
