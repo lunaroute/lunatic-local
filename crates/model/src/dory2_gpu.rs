@@ -49,6 +49,19 @@ fn dory2_pipe(gpu: &Gpu, header: &str, bufs: &[&Buf], push_size: u32, _local: u3
     kernels::dory2::pipe(gpu, header, bufs, push_size)
 }
 
+/// Only RDNA's 16x16x16 F16 tile runs the `DORY2_WMMA` GEMM; Intel's 8x16x16 XMX tile would
+/// compute garbage with it, so Xe2/Xe3 keeps the scalar tiled GEMM (see `use_dory2_wmma`).
+#[cfg(not(target_os = "macos"))]
+fn coopmat_gemm_selected(gpu: &Gpu) -> bool {
+    kernels::dory2::use_dory2_wmma(gpu)
+}
+
+/// Metal never selects the Vulkan `DORY2_WMMA` prefill GEMM.
+#[cfg(target_os = "macos")]
+fn coopmat_gemm_selected(_gpu: &Gpu) -> bool {
+    false
+}
+
 /// The M5 NAX W8A8 kernels (OP 16 / 17) only exist as MSL; the engine never asks for them off Metal.
 #[cfg(target_os = "macos")]
 fn dory2_native_pipe(gpu: &Gpu, src: &str, bufs: &[&Buf], push_size: u32, local: u32) -> Result<Pipe> {
@@ -748,8 +761,9 @@ impl Proj {
             }
         };
 
-        let use_mm128 = cfg!(not(target_os = "macos"))
-            && gpu.coopmat.supported
+        // Only RDNA's 16x16x16 F16 tile runs the `DORY2_WMMA` GEMM; Intel's 8x16x16 XMX tile would
+        // compute garbage with it, so Xe2/Xe3 keeps the scalar tiled GEMM (see `use_dory2_wmma`).
+        let use_mm128 = coopmat_gemm_selected(gpu)
             && std::env::var("DORY2_NO_WMMA").ok().as_deref() != Some("1")
             && mm_scope == MmScope::All;
         let (mm8, mm16, mm32, mm64, mm128) = match mm_scope {

@@ -3,7 +3,7 @@
 //! `#define`; on Vulkan each `#define` combination is a prebuilt SPIR-V blob.
 
 use anyhow::{anyhow, bail, Result};
-use vk::{Buf, Gpu, Pipe};
+use vk::{Buf, CoopMatCaps, Gpu, Pipe};
 
 macro_rules! spv {
     ($name:literal) => {
@@ -50,8 +50,8 @@ fn variant(header: &str, wmma: bool) -> Result<(&'static [u8], u32)> {
             let wf = get("WFMT").unwrap_or(0);
             let wt = get("W_TRANS").unwrap_or(0);
             let s1 = get("SINGLE_MAT").unwrap_or(0) != 0;
-            // The WMMA tiles (16-wide fragments) replace the scalar kernel wherever the GPU has
-            // `GL_KHR_cooperative_matrix`; `DORY2_NO_WMMA=1` forces the scalar kernel for A/B.
+            // The WMMA tiles (16-wide fragments) replace the scalar kernel wherever the GPU has a
+            // 16x16x16 F16 cooperative-matrix tile (RDNA); `DORY2_NO_WMMA=1` forces the scalar kernel for A/B.
             if wmma && std::env::var("DORY2_NO_WMMA").ok().as_deref() != Some("1") {
                 if bn == 128 {
                     let blob = match (wf, wt, s1) {
@@ -151,6 +151,18 @@ fn variant(header: &str, wmma: bool) -> Result<(&'static [u8], u32)> {
     })
 }
 
+/// The `DORY2_WMMA` OP 13 GEMM is written for RDNA's 16x16x16 F16 fragments (`coopmat<.., 16, 16, ..>`).
+/// Intel Xe2/Xe3 reports `coopmat.supported` with an 8x16x16 tile instead, where that shader computes
+/// garbage rather than failing, so select it only on a 16-row F16 tile.
+pub fn use_dory2_wmma(gpu: &Gpu) -> bool {
+    wmma_tile_is_rdna16(&gpu.coopmat)
+}
+
+/// The selection rule on its own, so it can be unit-tested without a device.
+pub fn wmma_tile_is_rdna16(cm: &CoopMatCaps) -> bool {
+    cm.supported && cm.f16_m == 16
+}
+
 /// The pipeline for `header` (the engine's `#define` lines) over `bufs` with `push_size` push bytes.
 /// OP 16 / 17 (M5 NAX W8A8) are Metal-only and rejected here; the engine never requests them off Metal.
 ///
@@ -158,13 +170,29 @@ fn variant(header: &str, wmma: bool) -> Result<(&'static [u8], u32)> {
 /// with stride 32, 32-lane reductions): the pipeline requires a 32-lane subgroup instead of RDNA's
 /// default Wave64.
 pub fn pipe(gpu: &Gpu, header: &str, bufs: &[&Buf], push_size: u32) -> Result<Pipe> {
-    let (blob, local) = variant(header, gpu.coopmat.supported)?;
+    let (blob, local) = variant(header, use_dory2_wmma(gpu))?;
     gpu.new_pipe_sg(blob, bufs, push_size, local, &[], 32)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::variant;
+    use super::{variant, wmma_tile_is_rdna16};
+
+    #[test]
+    fn wmma_gemm_is_selected_only_for_rdna_16x16x16_tiles() {
+        let caps = |supported: bool, f16_m: u32| vk::CoopMatCaps {
+            supported,
+            f16_m,
+            f16_n: if supported { 16 } else { 0 },
+            f16_k: if supported { 16 } else { 0 },
+            i8_m: 0,
+            i8_n: 0,
+            i8_k: 0,
+        };
+        assert!(wmma_tile_is_rdna16(&caps(true, 16)), "RDNA 3/3.5 16x16x16 runs the WMMA GEMM");
+        assert!(!wmma_tile_is_rdna16(&caps(true, 8)), "Intel Xe2/Xe3 8x16x16 must not (garbage, not an error)");
+        assert!(!wmma_tile_is_rdna16(&caps(false, 0)), "no cooperative matrix: scalar GEMM");
+    }
 
     #[test]
     fn every_engine_header_maps_to_a_built_variant() {
