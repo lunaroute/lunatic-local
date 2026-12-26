@@ -105,6 +105,7 @@ struct GlimmerPagedAttnArgs {
     const int32_t* page_table;
     float* part_o;
     float2* part_ml;
+    const uint32_t* row_tree_masks;
     int32_t m;
     int32_t layer_slot;
     int32_t n_pool_layers;
@@ -118,7 +119,17 @@ struct GlimmerPagedAttnArgs {
     float rope_base;
     float kq_scale;
 };
-static_assert(sizeof(GlimmerPagedAttnArgs) == 136, "GlimmerPagedAttnArgs ABI mismatch");
+static_assert(sizeof(GlimmerPagedAttnArgs) == 144, "GlimmerPagedAttnArgs ABI mismatch");
+
+struct GlimmerPagedTreeCompactRec {
+    int32_t slot_id;
+    int32_t p0;
+    int32_t count;
+    int32_t _pad;
+    uint64_t packed_lo;
+    uint64_t packed_hi;
+};
+static_assert(sizeof(GlimmerPagedTreeCompactRec) == 32, "GlimmerPagedTreeCompactRec ABI mismatch");
 
 struct GlimmerDf2Args {
     uint64_t p0;
@@ -1846,7 +1857,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_attn_reduce_gate_q8(cons
     int active_sk;
     if ((a.split_k_and_flags & GL_ATTN_FLAG_PAGED_BATCHED) != 0) {
         int q_pos = max(0, ((const int32_t*)a.frame)[m]);
-        int k_lo_all = (a.n_swa > 0 && q_pos + 1 > a.n_swa) ? (q_pos + 1 - a.n_swa) : 0;
+        int k_lo_all = (a.n_swa > 0 && q_pos + 1 > a.n_swa + 31) ? (q_pos + 1 - a.n_swa - 31) : 0;
         int n_tiles = (q_pos - k_lo_all + 32) >> 5;
         active_sk = min(split_k, max(1, n_tiles));
     } else {
@@ -1928,13 +1939,21 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv_paged_ba
         int pos_i = a.row_positions[tok];
         if (slot_id < 0 || pos_i < 0) { lf_pdl_launch(); return; }
         uint32_t pos = (uint32_t)pos_i;
+        uint32_t rope_pos = pos;
+        if (a.row_tree_masks) {
+            uint32_t mask = a.row_tree_masks[tok];
+            if (mask != 0u) {
+                uint32_t wi = 31u - (uint32_t)__clz(mask);
+                rope_pos = (pos - wi) + (uint32_t)__popc(mask) - 1u;
+            }
+        }
 
         float sn0 = 0.f, cs0 = 1.f, sn1 = 0.f, cs1 = 1.f;
         if (use_rope && (multi_tok || wid == 0)) {
             int p0 = 2 * lane;
             int p1 = 2 * lane + 1;
-            __sincosf((float)pos * powf(a.rope_base, -(float)(p0 * 2) * (1.f / 128.f)), &sn0, &cs0);
-            __sincosf((float)pos * powf(a.rope_base, -(float)(p1 * 2) * (1.f / 128.f)), &sn1, &cs1);
+            __sincosf((float)rope_pos * powf(a.rope_base, -(float)(p0 * 2) * (1.f / 128.f)), &sn0, &cs0);
+            __sincosf((float)rope_pos * powf(a.rope_base, -(float)(p1 * 2) * (1.f / 128.f)), &sn1, &cs1);
         }
 
         if (wg < a.n_head) {
@@ -2018,6 +2037,14 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv_paged_ba
     int pos_i = a.row_positions[tok];
     if (slot_id < 0 || pos_i < 0) { lf_pdl_launch(); return; }
     uint32_t pos = (uint32_t)pos_i;
+    uint32_t rope_pos = pos;
+    if (a.row_tree_masks) {
+        uint32_t mask = a.row_tree_masks[tok];
+        if (mask != 0u) {
+            uint32_t wi = 31u - (uint32_t)__clz(mask);
+            rope_pos = (pos - wi) + (uint32_t)__popc(mask) - 1u;
+        }
+    }
 
     if (wg < a.n_head) {
         int h = wg;
@@ -2040,7 +2067,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv_paged_ba
             float x0 = sm_vec[pair * 2];
             float x1 = sm_vec[pair * 2 + 1];
             float freq = powf(a.rope_base, -(float)(pair * 2) * (1.f / 128.f));
-            float ang = (float)pos * freq;
+            float ang = (float)rope_pos * freq;
             float sn, cs;
             __sincosf(ang, &sn, &cs);
             out_q = ((tid & 1) == 0) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
@@ -2078,7 +2105,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv_paged_ba
             float x0 = sm_vec[pair * 2];
             float x1 = sm_vec[pair * 2 + 1];
             float freq = powf(a.rope_base, -(float)(pair * 2) * (1.f / 128.f));
-            float ang = (float)pos * freq;
+            float ang = (float)rope_pos * freq;
             float sn, cs;
             __sincosf(ang, &sn, &cs);
             k_rot = ((tid & 1) == 0) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
@@ -2142,6 +2169,9 @@ extern "C" __global__ GL_PAGED_PART_BOUNDS void gl_attn_paged_batched_gqa16_tc_p
         int k_hi;
         int q_pos;
         int group;
+        uint32_t tree_mask;
+        int rt;
+        int logical;
     };
     __shared__ __align__(128) SharedPagedSwz sm_kv;
     __shared__ __align__(16) uint32_t s_q_hi[32][(8 - GL_PAGED_QF_CUT) * 8];
@@ -2157,6 +2187,10 @@ extern "C" __global__ GL_PAGED_PART_BOUNDS void gl_attn_paged_batched_gqa16_tc_p
     int q_pos = a.row_positions[row_r];
     if (slot_id < 0 || q_pos < 0) { lf_pdl_launch(); return; }
 
+    uint32_t init_mask = a.row_tree_masks ? a.row_tree_masks[row_r] : 0u;
+    int init_rt = init_mask ? (q_pos - (31 - __clz(init_mask))) : q_pos;
+    int init_logical = init_mask ? (init_rt + __popc(init_mask) - 1) : q_pos;
+
     int group = min(32, a.n_head / a.n_kv);
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;   // 0..7
@@ -2165,23 +2199,20 @@ extern "C" __global__ GL_PAGED_PART_BOUNDS void gl_attn_paged_batched_gqa16_tc_p
     int t = lane & 3;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
 
-    int k_lo_all = (a.n_swa > 0 && q_pos + 1 > a.n_swa) ? (q_pos + 1 - a.n_swa) : 0;
+    int k_lo_all = (a.n_swa > 0 && init_rt + 1 > a.n_swa) ? (init_rt + 1 - a.n_swa) : 0;
     int k_hi_all = q_pos;
     int total_keys = k_hi_all - k_lo_all + 1;
     int n_tiles = (total_keys + 31) >> 5;
     int active_sk = min(split_k, max(1, n_tiles));
-    if (sk >= active_sk) {
-        lf_pdl_launch();
-        return;
-    }
-    int t_per = (n_tiles + active_sk - 1) / active_sk;
-    int t_lo = sk * t_per;
-    int t_hi = min(n_tiles, t_lo + t_per);
 
     int q_idx_a = wid * 16 + g;
     int q_idx_b = q_idx_a + 8;
 
-    if (t_lo >= t_hi) {
+    int t_per = (n_tiles + active_sk - 1) / active_sk;
+    int t_lo = sk * t_per;
+    int t_hi = min(n_tiles, t_lo + t_per);
+
+    if (sk >= active_sk || t_lo >= t_hi) {
         if (t == 0 && wid * 16 < group) {
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
@@ -2260,6 +2291,9 @@ extern "C" __global__ GL_PAGED_PART_BOUNDS void gl_attn_paged_batched_gqa16_tc_p
             s_inv.k_hi = k_hi;
             s_inv.q_pos = q_pos;
             s_inv.group = group;
+            s_inv.tree_mask = init_mask;
+            s_inv.rt = init_rt;
+            s_inv.logical = init_logical;
         }
         __syncthreads();
     }
@@ -2390,8 +2424,12 @@ extern "C" __global__ GL_PAGED_PART_BOUNDS void gl_attn_paged_batched_gqa16_tc_p
 
             float m_tile[2] = {-FLT_MAX, -FLT_MAX};
             int qp = s_inv.q_pos;
-            bool full_interior = (q_idx_b < s_inv.group) && (k0 + 31 <= s_inv.k_hi)
-                && (a.n_swa <= 0 || (qp - k0 < a.n_swa));
+            uint32_t tmask = s_inv.tree_mask;
+            int rt = s_inv.rt;
+            int logical = s_inv.logical;
+            bool full_interior = (q_idx_b < s_inv.group)
+                && (tmask ? (k0 + 31 < rt) : (k0 + 31 <= s_inv.k_hi))
+                && (a.n_swa <= 0 || (logical - k0 < a.n_swa));
             if (full_interior) {
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
@@ -2409,7 +2447,11 @@ extern "C" __global__ GL_PAGED_PART_BOUNDS void gl_attn_paged_batched_gqa16_tc_p
                         int kp = k0 + 8 * nt + 2 * t + (c & 1);
                         int r = c >> 1;
                         bool qok = (r == 0) ? qv_a : qv_b;
-                        bool valid = qok && (kp <= s_inv.k_hi) && (kp <= qp) && (a.n_swa <= 0 || (qp - kp < a.n_swa));
+                        int rel = kp - rt;
+                        bool visible = tmask
+                            ? (kp < rt || ((uint32_t)rel < 32u && (((tmask >> (uint32_t)rel) & 1u) != 0u)))
+                            : (kp <= qp);
+                        bool valid = qok && (kp <= s_inv.k_hi) && visible && (a.n_swa <= 0 || (logical - kp < a.n_swa));
                         if (!valid) {
                             s[nt][c] = -FLT_MAX;
                         } else {
@@ -8225,6 +8267,221 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const 
         __syncthreads();
     }
     lf_pdl_launch();
+}
+
+// D7d. Batched Multi-Slot Best-First Tree Selector (`grid = [B, 1, 1], block = [256, 1, 1]`, `tree_w <= 32`):
+// CTA `bi` builds slot `bi`'s `tree_w`-node best-first DFlash-2 tree (`steps = a.i0 <= 15`, `K = a.i2 <= 16`)
+// from `top_vals[bi * steps * K ..]` (`p4`), `top_ids[bi * steps * K ..]` (`p5`), and `trans_out[bi * trans_stride ..]` (`p9`),
+// writing `out_toks[bi * tree_w + wi]` (`p6`), `out_parent[bi * tree_w + wi]` (`p7`), and `out_masks32[bi * tree_w + wi]` (`p8`).
+extern "C" __global__ __launch_bounds__(256, 2) void gl_df2_selector_tree_batched(const __grid_constant__ GlimmerDf2Args a) {
+    lf_pdl_wait();
+    __shared__ float s_scores[16];
+    __shared__ uint32_t depth[32];
+    __shared__ uint8_t pred_col[32];
+    __shared__ uint32_t anc_mask[32];
+    __shared__ float path_score[32];
+    __shared__ float s_cutoff;
+    __shared__ float s_best_score;
+    __shared__ float warp_val[8];
+    __shared__ int warp_idx[8];
+
+    float frontier0 = -FLT_MAX;
+    float frontier1 = -FLT_MAX;
+
+    int bi = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    uint32_t steps = (uint32_t)a.i0;
+    uint32_t K = (uint32_t)a.i2;
+    uint32_t tree_nodes = (uint32_t)max(2, min(32, a.i3));
+    float inv_temp = a.f0;
+
+    int64_t trans_stride = 16 + (int64_t)max(0, (int)steps - 1) * 256;
+    uint32_t anc = ((const uint32_t*)a.p0)[bi];
+    const float* top_v = ((const float*)a.p4) + (int64_t)bi * steps * K;
+    const int32_t* top_i = ((const int32_t*)a.p5) + (int64_t)bi * steps * K;
+    uint32_t* out_toks = ((uint32_t*)a.p6) + (int64_t)bi * tree_nodes;
+    uint32_t* out_parent = ((uint32_t*)a.p7) + (int64_t)bi * tree_nodes;
+    uint32_t* out_masks32 = ((uint32_t*)a.p8) + (int64_t)bi * tree_nodes;
+    const float* trans_out = ((const float*)a.p9) + (int64_t)bi * trans_stride;
+
+    if (tid == 0) {
+        out_toks[0] = anc;
+        if (out_parent) out_parent[0] = 0u;
+        if (out_masks32) out_masks32[0] = 1u;
+        depth[0] = 0u;
+        pred_col[0] = 0u;
+        anc_mask[0] = 1u;
+        path_score[0] = 0.f;
+    }
+    __syncthreads();
+
+    for (uint32_t node = 0; node + 1u < tree_nodes; ++node) {
+        uint32_t s = depth[node];
+        if (s < steps && K > 0u) {
+            uint32_t trans_base = (node == 0u)
+                ? 0u
+                : (16u + ((s - 1u) * 16u + (uint32_t)pred_col[node]) * 16u);
+            if ((uint32_t)tid < K) {
+                s_scores[tid] = top_v[(int64_t)s * (int64_t)K + tid] + trans_out[trans_base + (uint32_t)tid];
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                float bs = -FLT_MAX;
+                for (uint32_t k = 0; k < K; ++k) {
+                    if (s_scores[k] > bs) bs = s_scores[k];
+                }
+                s_best_score = bs;
+                float mass = 0.f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    mass += __expf((s_scores[k] - bs) * inv_temp);
+                }
+                s_cutoff = path_score[node] - __logf(mass);
+            }
+            __syncthreads();
+
+            uint32_t k = (uint32_t)tid & 15u;
+            uint32_t p_grp = (uint32_t)(tid >> 4);
+            if (k < K && (node & 15u) == p_grp) {
+                float f = s_cutoff + (s_scores[k] - s_best_score) * inv_temp;
+                if (!isfinite(f)) f = -FLT_MAX;
+                if ((node >> 4) == 0u) frontier0 = f;
+                else frontier1 = f;
+            }
+        }
+
+        float value = frontier0;
+        int win = tid;
+        if (frontier1 > value) {
+            value = frontier1;
+            win = 256 + tid;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float v = __shfl_down_sync(0xffffffffu, value, off);
+            int i = __shfl_down_sync(0xffffffffu, win, off);
+            if (v > value || (v == value && i < win)) {
+                value = v;
+                win = i;
+            }
+        }
+        if (lane == 0) {
+            warp_val[wid] = value;
+            warp_idx[wid] = win;
+        }
+        __syncthreads();
+
+        float best_wv = warp_val[0];
+        int edge = warp_idx[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            float wv = warp_val[i];
+            int wi = warp_idx[i];
+            if (wv > best_wv || (wv == best_wv && wi < edge)) {
+                best_wv = wv;
+                edge = wi;
+            }
+        }
+
+        if (tid == (edge & 255)) {
+            uint32_t child = 1u + node;
+            if (best_wv > -FLT_MAX * 0.5f) {
+                uint32_t parent = (uint32_t)(edge >> 4);
+                uint32_t col = (uint32_t)(edge & 15);
+                uint32_t d = depth[parent];
+                uint32_t tok = (uint32_t)top_i[(int64_t)d * (int64_t)K + col];
+                uint32_t mask = anc_mask[parent] | (1u << child);
+                out_toks[child] = tok;
+                if (out_parent) out_parent[child] = parent;
+                if (out_masks32) out_masks32[child] = mask;
+                depth[child] = d + 1u;
+                pred_col[child] = (uint8_t)col;
+                anc_mask[child] = mask;
+                int ebank = edge >> 8;
+                path_score[child] = (ebank == 0) ? frontier0 : frontier1;
+                if (ebank == 0) frontier0 = -FLT_MAX;
+                else frontier1 = -FLT_MAX;
+            } else {
+                uint32_t mask = 1u | (1u << child);
+                out_toks[child] = anc;
+                if (out_parent) out_parent[child] = 0u;
+                if (out_masks32) out_masks32[child] = mask;
+                depth[child] = steps;
+                pred_col[child] = 0u;
+                anc_mask[child] = mask;
+                path_score[child] = -FLT_MAX;
+            }
+        }
+        __syncthreads();
+    }
+    lf_pdl_launch();
+}
+
+// D8f. Race-Free Multi-Slot Paged FP16 Tree KV Path Compaction (`grid = [n_layer * n_kv, n_compact_slots, 1], block = [512, 1, 1]`):
+// Compacts accepted root-to-leaf tree path `src = path[r]` -> `r` (`r in 0..count`, `count <= 16`) across both
+// per-slot `FP16` SWA-2048 rings (`p0`) and `256`-token paged `FP16` Global KV (`p1`, via `page_table` `p2`,
+// resolving `in_page` and `out_page` independently per warp so paths straddling a 256-token page boundary are exact!).
+// `p3 = const GlimmerPagedTreeCompactRec* [n_compact_slots]`, `i0 = n_compact_slots`, `i1 = n_swa_layers`,
+// `i2 = n_glob_layers`, `i3 = n_kv`, `i4 = swa_ring_len`, `i5 = max_pages_per_slot`.
+extern "C" __global__ __launch_bounds__(512, 1) void gl_commit_path_paged_batched(const __grid_constant__ GlimmerDf2Args a) {
+    int ci = (int)blockIdx.y;
+    if (ci >= a.i0) return;
+    int n_swa_layers = a.i1;
+    int n_glob_layers = a.i2;
+    int n_kv = a.i3;
+    int total_layers = n_swa_layers + n_glob_layers;
+    int lk = (int)blockIdx.x;
+    if (lk >= total_layers * n_kv || n_kv <= 0) return;
+
+    int layer = lk / n_kv;
+    int kh = lk - layer * n_kv;
+    uint32_t r = threadIdx.x >> 5;   // 0..15
+    uint32_t lane = threadIdx.x & 31;// 0..31 (`0..15` = K uint4s, `16..31` = V uint4s)
+    int is_v = (int)(lane >> 4);
+    int u4_c = (int)(lane & 15u);
+    int64_t slot_stride = 2LL * n_kv * 64;
+    int64_t plane_u32_off = ((int64_t)is_v * n_kv + kh) * 64 + u4_c * 4;
+
+    const GlimmerPagedTreeCompactRec rec = ((const GlimmerPagedTreeCompactRec*)a.p3)[ci];
+    uint32_t count = (uint32_t)max(0, min(16, rec.count));
+    uint32_t src = (uint32_t)(((rec.packed_lo >> (4u * r)) & 15ULL) | (((rec.packed_hi >> (4u * r)) & 15ULL) << 4));
+
+    uint32_t* in_u32 = nullptr;
+    uint32_t* out_u32 = nullptr;
+    if (r < count) {
+        uint32_t in_pos = (uint32_t)rec.p0 + src;
+        uint32_t out_pos = (uint32_t)rec.p0 + r;
+        if (layer < n_swa_layers) {
+            uint32_t* swa_pool = (uint32_t*)a.p0;
+            uint32_t ring_len = (uint32_t)a.i4;
+            uint32_t in_ring = in_pos % ring_len;
+            uint32_t out_ring = out_pos % ring_len;
+            int64_t layer_base = ((int64_t)rec.slot_id * n_swa_layers + layer) * ring_len;
+            in_u32 = swa_pool + (layer_base + in_ring) * slot_stride + plane_u32_off;
+            out_u32 = swa_pool + (layer_base + out_ring) * slot_stride + plane_u32_off;
+        } else {
+            int glob_slot = layer - n_swa_layers;
+            uint32_t* glob_pool = (uint32_t*)a.p1;
+            const int32_t* pt = (const int32_t*)a.p2 + (int64_t)rec.slot_id * a.i5;
+            int in_page = pt[in_pos >> 8];
+            int out_page = pt[out_pos >> 8];
+            if (in_page >= 0 && out_page >= 0) {
+                in_u32 = glob_pool
+                    + (((int64_t)in_page * n_glob_layers + glob_slot) * 256 + (in_pos & 255u)) * slot_stride
+                    + plane_u32_off;
+                out_u32 = glob_pool
+                    + (((int64_t)out_page * n_glob_layers + glob_slot) * 256 + (out_pos & 255u)) * slot_stride
+                    + plane_u32_off;
+            }
+        }
+    }
+
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (in_u32) v = *(const uint4*)in_u32;
+    __syncthreads();
+    if (out_u32 && src != r) *(uint4*)out_u32 = v;
 }
 
 // ============================================================================

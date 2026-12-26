@@ -2651,6 +2651,7 @@ pub struct GlimmerPagedAttnArgs {
     pub page_table: DPtr,        // const i32* [n_slots * max_pages_per_slot]
     pub part_o: DPtr,            // f32* [M * split_k * n_head * 128]
     pub part_ml: DPtr,           // float2* [M * split_k * n_head]
+    pub row_tree_masks: DPtr,    // const u32* [M] (0 = linear/prefill; else bitmask of tree ancestors in 0..W)
     pub m: i32,
     pub layer_slot: i32,
     pub n_pool_layers: i32,
@@ -2664,7 +2665,19 @@ pub struct GlimmerPagedAttnArgs {
     pub rope_base: f32,
     pub kq_scale: f32,
 }
-const _: () = assert!(std::mem::size_of::<GlimmerPagedAttnArgs>() == 136);
+const _: () = assert!(std::mem::size_of::<GlimmerPagedAttnArgs>() == 144);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GlimmerPagedTreeCompactRec {
+    pub slot_id: i32,
+    pub p0: i32,
+    pub count: i32,
+    pub _pad: i32,
+    pub packed_lo: u64,
+    pub packed_hi: u64,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerPagedTreeCompactRec>() == 32);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

@@ -10,7 +10,8 @@
 use crate::glimmer_dflash2::{GlimmerDFlash2Config, GlimmerDFlash2Cuda};
 use crate::glimmer_q4k::{GlimmerTpComm, GlimmerTpEndpoints};
 use crate::params::{
-    GlimmerAttnArgs, GlimmerDf2Args, GlimmerElemArgs, GlimmerHeadArgs, GlimmerPagedAttnArgs, Ink2VocabRedArgs,
+    GlimmerAttnArgs, GlimmerDf2Args, GlimmerElemArgs, GlimmerHeadArgs, GlimmerPagedAttnArgs,
+    GlimmerPagedTreeCompactRec, Ink2VocabRedArgs,
 };
 use crate::qsc_cuda::{pdl_cfg, QscLinear};
 use crate::runner::{
@@ -901,6 +902,8 @@ struct GlimmerMultiSlotPool {
     d_page_table: DeviceBuffer,
     d_row_slots: DeviceBuffer,
     d_row_positions: DeviceBuffer,
+    d_row_tree_masks: DeviceBuffer,
+    d_tree_compact_recs: DeviceBuffer,
     d_swa_slots: DeviceBuffer,
     d_glob_pages: DeviceBuffer,
 }
@@ -983,6 +986,11 @@ impl GlimmerMultiSlotPool {
         d_page_table.write_async(0, bytemuck::cast_slice(&host_page_table), stream)?;
         let d_row_slots = DeviceBuffer::alloc(ctx, (max_rows * 4).max(64))?;
         let d_row_positions = DeviceBuffer::alloc(ctx, (max_rows * 4).max(64))?;
+        let d_row_tree_masks = DeviceBuffer::alloc(ctx, (max_rows * 4).max(64))?;
+        let d_tree_compact_recs = DeviceBuffer::alloc(
+            ctx,
+            (n_slots * std::mem::size_of::<GlimmerPagedTreeCompactRec>()).max(64),
+        )?;
         stream.synchronize()?;
 
         let free_pages: Vec<i32> = (0..total_pages as i32).rev().collect();
@@ -1002,6 +1010,8 @@ impl GlimmerMultiSlotPool {
             d_page_table,
             d_row_slots,
             d_row_positions,
+            d_row_tree_masks,
+            d_tree_compact_recs,
             d_swa_slots,
             d_glob_pages,
         })
@@ -1011,6 +1021,8 @@ impl GlimmerMultiSlotPool {
         self.d_page_table.len()
             + self.d_row_slots.len()
             + self.d_row_positions.len()
+            + self.d_row_tree_masks.len()
+            + self.d_tree_compact_recs.len()
             + self.d_swa_slots.len()
             + self.d_glob_pages.len()
     }
@@ -1087,6 +1099,8 @@ pub struct GlimmerCuda {
     lm_head_argmax_fused: AtomicBool,
     vram_baseline_free: usize,
     uma_allocated_bytes: usize,
+    last_batch_tree: bool,
+    last_batch_compacted: usize,
     mslot: Option<GlimmerMultiSlotPool>,
     tp: Option<GlTpState>,
     rank1: Option<GlRank1Handle>,
@@ -1654,6 +1668,8 @@ impl GlimmerCuda {
             lm_head_argmax_fused: AtomicBool::new(false),
             vram_baseline_free: free_before,
             uma_allocated_bytes,
+            last_batch_tree: false,
+            last_batch_compacted: 0,
             mslot,
             tp,
             rank1: None,
@@ -2423,7 +2439,7 @@ impl GlimmerCuda {
         frame_byte_off: u64,
         known_pos0: usize,
         mm_overrides: &[(usize, &[f32])],
-        paged_batch: Option<(&GlimmerMultiSlotPool, usize)>,
+        paged_batch: Option<(&GlimmerMultiSlotPool, usize, u64)>,
     ) -> Result<()> {
         let local = self.local();
         let h = self.cfg.n_embd as usize;
@@ -2720,7 +2736,7 @@ impl GlimmerCuda {
                 }
             };
 
-            if let Some((ms, max_pos)) = paged_batch {
+            if let Some((ms, max_pos, row_tree_masks_ptr)) = paged_batch {
                 const GL_ATTN_FLAG_PAGED_BATCHED: i32 = 0x20_0000;
                 let (kv_pool_ptr, n_pool_layers, kv_len, layer_kv_q8, n_swa_arg) = if lw.is_swa {
                     (
@@ -2768,6 +2784,7 @@ impl GlimmerCuda {
                     page_table: if lw.is_swa { 0 } else { ms.d_page_table.ptr() },
                     part_o: self.scratch.d_part_o.ptr(),
                     part_ml: self.scratch.d_part_ml.ptr(),
+                    row_tree_masks: row_tree_masks_ptr,
                     m: m as i32,
                     layer_slot: lw.kv_slot as i32,
                     n_pool_layers,
@@ -5387,7 +5404,7 @@ impl GlimmerCuda {
                 .write_async(0, bytemuck::cast_slice(&pos_i32), &self.stream)?;
         }
         let ms = self.mslot.as_ref().expect("mslot");
-        self.launch_trunk_body_core(m, head, record_taps, 0, 0, 0, &[], Some((ms, max_pos)))
+        self.launch_trunk_body_core(m, head, record_taps, 0, 0, 0, &[], Some((ms, max_pos, 0)))
     }
 
     pub(crate) fn read_batched_argmax_ids(&self, m: usize) -> Result<Vec<u32>> {
@@ -6055,6 +6072,14 @@ impl GlimmerCuda {
     /// - Verifies `T = 0` greedy slots via fused `NVFP4` argmax (`0` `d_logits` DRAM write when all slots are greedy!)
     ///   and `T > 0` sampled slots via exact on-GPU point-mass Leviathan/Chen speculative verification (`ink2_sample_rows_f32`),
     /// - Commits each slot's `1..=W` accepted taps into `GlimmerDFlash2Cuda` in 1 batched `w_fc` + `w_kv_commit` wave!
+    pub fn last_batch_spec_used_tree(&self) -> bool {
+        self.last_batch_tree
+    }
+
+    pub fn last_batch_spec_compacted_slots(&self) -> usize {
+        self.last_batch_compacted
+    }
+
     pub fn step_batched_spec_slots_with_samples(
         &mut self,
         slot_ids: &[usize],
@@ -6123,21 +6148,53 @@ impl GlimmerCuda {
         let max_pos = self.ensure_mslot_pages_for_rows(&row_slots, &row_positions)?;
         self.ctx.bind()?;
 
-        // 1. Batched `[B * W]` DFlash-2 proposal + `B` parallel `16x16` Viterbi DP chains (no CPU sync):
-        let d_cand_ptr = self
-            .dflash2
-            .as_mut()
-            .context("DFlash-2 drafter missing")?
-            .enqueue_propose_viterbi_batch(
-                &self.kernels,
-                &self.stream,
-                &self.weights.embed_w,
-                self.weights.df2_target_w_out(),
-                slot_ids,
-                toks,
-                positions,
-                w,
-            )?;
+        let all_greedy = samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
+        let use_batch_tree = all_greedy
+            && !self.glob_kv_q8
+            && self.kernels.sm.has_nvfp4_hw()
+            && matches!(w, 8 | 16)
+            && self.n_draft >= w - 1
+            && self.tree_decode_nodes() > 0
+            && !env_flag("LUNATIC_NO_BATCH_TREE");
+        self.last_batch_tree = use_batch_tree;
+        self.last_batch_compacted = 0;
+        let row_tree_masks_ptr = if use_batch_tree {
+            self.mslot.as_ref().expect("mslot").d_row_tree_masks.ptr()
+        } else {
+            0
+        };
+
+        // 1. Batched `[B * W]` DFlash-2 proposal (either `B` best-first trees or `B` Viterbi chains, no CPU sync):
+        let d_cand_ptr = if use_batch_tree {
+            self.dflash2
+                .as_mut()
+                .context("DFlash-2 drafter missing")?
+                .enqueue_propose_tree_batch(
+                    &self.kernels,
+                    &self.stream,
+                    &self.weights.embed_w,
+                    self.weights.df2_target_w_out(),
+                    slot_ids,
+                    toks,
+                    positions,
+                    w,
+                    row_tree_masks_ptr,
+                )?
+        } else {
+            self.dflash2
+                .as_mut()
+                .context("DFlash-2 drafter missing")?
+                .enqueue_propose_viterbi_batch(
+                    &self.kernels,
+                    &self.stream,
+                    &self.weights.embed_w,
+                    &self.weights.df2_target_w_out(),
+                    slot_ids,
+                    toks,
+                    positions,
+                    w,
+                )?
+        };
 
         // 2. Zero-sync pipeline `d_cand_ptr -> d_tokens` + 52-layer `[B * W]` target verification:
         copy_dtod_async(self.scratch.d_tokens.ptr(), d_cand_ptr, total_m * 4, &self.stream)?;
@@ -6150,7 +6207,6 @@ impl GlimmerCuda {
             ms.d_row_positions
                 .write_async(0, bytemuck::cast_slice(&pos_i32), &self.stream)?;
         }
-        let all_greedy = samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
         let head = if all_greedy {
             GlimmerHeadMode::VerifyArgmaxAll
         } else {
@@ -6158,10 +6214,10 @@ impl GlimmerCuda {
         };
         {
             let ms = self.mslot.as_ref().expect("mslot");
-            self.launch_trunk_body_core(total_m, head, true, 0, 0, 0, &[], Some((ms, max_pos)))?;
+            self.launch_trunk_body_core(total_m, head, true, 0, 0, 0, &[], Some((ms, max_pos, row_tree_masks_ptr)))?;
         }
 
-        // 3. Read `[B * W]` verified tokens (single GPU-CPU sync!) + proposed chains:
+        // 3. Read `[B * W]` verified tokens (single GPU-CPU sync!) + proposed trees/chains:
         let preds = if all_greedy {
             self.read_batched_argmax_ids(total_m)?
         } else {
@@ -6176,42 +6232,139 @@ impl GlimmerCuda {
             self.sample_batched_rows_gpu(total_m, &row_samples)?
         };
         let mut cand_flat = Vec::new();
-        self.dflash2
-            .as_ref()
-            .expect("dflash2")
-            .read_proposed_batch_flat(total_m, &mut cand_flat)?;
+        let mut parents_flat = Vec::new();
+        if use_batch_tree {
+            self.dflash2
+                .as_ref()
+                .expect("dflash2")
+                .read_proposed_tree_batch(total_m, &mut cand_flat, &mut parents_flat)?;
+        } else {
+            self.dflash2
+                .as_ref()
+                .expect("dflash2")
+                .read_proposed_batch_flat(total_m, &mut cand_flat)?;
+        }
 
-        // 4. Per-slot acceptance & single batched DFlash-2 tap commit:
+        // 4. Per-slot acceptance, paged tree KV compaction, & single batched DFlash-2 tap commit:
         let prop_n = w - 1;
         let mut out_vecs = Vec::with_capacity(b);
         let mut commit_slots = Vec::with_capacity(total_m);
         let mut commit_pos = Vec::with_capacity(total_m);
         let mut commit_src_rows = Vec::with_capacity(total_m);
         let mut obs_toks = Vec::with_capacity(total_m + b);
+        let mut compact_recs: Vec<GlimmerPagedTreeCompactRec> = Vec::new();
 
-        for bi in 0..b {
-            let base = bi * w;
-            let sl = slot_ids[bi];
-            let p0 = positions[bi];
-            let mut acc = 0usize;
-            while acc < prop_n && preds[base + acc] == cand_flat[base + acc + 1] {
-                acc += 1;
+        if use_batch_tree {
+            let max_depth = prop_n.min(15);
+            for bi in 0..b {
+                let base = bi * w;
+                let sl = slot_ids[bi];
+                let p0 = positions[bi];
+                let mut path = [0usize; 16];
+                let mut n = 0usize;
+                for wi in 1..w {
+                    let prev = path[n];
+                    if parents_flat[base + wi] as usize != prev {
+                        continue;
+                    }
+                    if preds[base + prev] == cand_flat[base + wi] && n < max_depth {
+                        n += 1;
+                        path[n] = wi;
+                    }
+                }
+                let bonus = preds[base + path[n]];
+                let kv_consumed = 1 + n;
+
+                let mut emitted = Vec::with_capacity(kv_consumed);
+                for &wi in &path[1..kv_consumed] {
+                    emitted.push(cand_flat[base + wi]);
+                }
+                emitted.push(bonus);
+                out_vecs.push(emitted);
+
+                for (k, &wi) in path[..kv_consumed].iter().enumerate() {
+                    let tk = cand_flat[base + wi];
+                    commit_slots.push(sl);
+                    commit_pos.push(p0 + k);
+                    commit_src_rows.push((base + wi) as i32);
+                    obs_toks.push(tk);
+                }
+                obs_toks.push(bonus);
+
+                if (0..kv_consumed).any(|r| path[r] != r) {
+                    let mut packed_lo = 0u64;
+                    let mut packed_hi = 0u64;
+                    for (r, &wi) in path[..kv_consumed].iter().enumerate() {
+                        packed_lo |= ((wi as u64) & 15u64) << (4 * r);
+                        packed_hi |= (((wi as u64) >> 4) & 15u64) << (4 * r);
+                    }
+                    compact_recs.push(GlimmerPagedTreeCompactRec {
+                        slot_id: sl as i32,
+                        p0: p0 as i32,
+                        count: kv_consumed as i32,
+                        _pad: 0,
+                        packed_lo,
+                        packed_hi,
+                    });
+                }
             }
-            let bonus = preds[base + acc];
-            let kv_consumed = 1 + acc;
-
-            let mut emitted = Vec::with_capacity(kv_consumed);
-            emitted.extend_from_slice(&cand_flat[base + 1..base + 1 + acc]);
-            emitted.push(bonus);
-            out_vecs.push(emitted);
-
-            for k in 0..kv_consumed {
-                commit_slots.push(sl);
-                commit_pos.push(p0 + k);
-                commit_src_rows.push((base + k) as i32);
+            if !compact_recs.is_empty() {
+                self.last_batch_compacted = compact_recs.len();
+                let ms = self.mslot.as_ref().expect("mslot");
+                ms.d_tree_compact_recs
+                    .write_async(0, bytemuck::cast_slice(&compact_recs), &self.stream)?;
+                let nkv = self.local().nkv(&self.cfg);
+                let n_swa_l = self.cfg.n_swa_layers();
+                let n_glob_l = self.cfg.n_global_layers();
+                let mut ca = GlimmerDf2Args {
+                    p0: ms.d_swa_slots.ptr(),
+                    p1: ms.d_glob_pages.ptr(),
+                    p2: ms.d_page_table.ptr(),
+                    p3: ms.d_tree_compact_recs.ptr(),
+                    i0: compact_recs.len() as i32,
+                    i1: n_swa_l as i32,
+                    i2: n_glob_l as i32,
+                    i3: nkv as i32,
+                    i4: ms.swa_ring_len as i32,
+                    i5: ms.max_pages_per_slot as i32,
+                    ..Default::default()
+                };
+                let grid_x = ((n_swa_l + n_glob_l) * nkv) as u32;
+                if grid_x > 0 {
+                    unsafe {
+                        self.kernels.launch(
+                            "gl_commit_path_paged_batched",
+                            &LaunchConfig::new([grid_x, compact_recs.len() as u32, 1], [512, 1, 1], &self.stream),
+                            &mut ca,
+                        )?;
+                    }
+                }
             }
-            obs_toks.extend_from_slice(&cand_flat[base..base + kv_consumed]);
-            obs_toks.push(bonus);
+        } else {
+            for bi in 0..b {
+                let base = bi * w;
+                let sl = slot_ids[bi];
+                let p0 = positions[bi];
+                let mut acc = 0usize;
+                while acc < prop_n && preds[base + acc] == cand_flat[base + acc + 1] {
+                    acc += 1;
+                }
+                let bonus = preds[base + acc];
+                let kv_consumed = 1 + acc;
+
+                let mut emitted = Vec::with_capacity(kv_consumed);
+                emitted.extend_from_slice(&cand_flat[base + 1..base + 1 + acc]);
+                emitted.push(bonus);
+                out_vecs.push(emitted);
+
+                for k in 0..kv_consumed {
+                    commit_slots.push(sl);
+                    commit_pos.push(p0 + k);
+                    commit_src_rows.push((base + k) as i32);
+                }
+                obs_toks.extend_from_slice(&cand_flat[base..base + kv_consumed]);
+                obs_toks.push(bonus);
+            }
         }
 
         if let Some(ref mut df2) = self.dflash2 {

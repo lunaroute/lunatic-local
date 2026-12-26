@@ -1107,7 +1107,7 @@ impl GlimmerDFlash2Cuda {
         let d_trans = DeviceBuffer::alloc(ctx, (n_slots.max(1) * 16 * 1024).max(16 * 1024))?;
         let d_tree_frame = DeviceBuffer::alloc(ctx, 1024)?;
         let d_out_block = DeviceBuffer::alloc(ctx, (bs * 4).max(DF2_MAX_TREE_NODES * 4))?;
-        let d_tree_parents = DeviceBuffer::alloc(ctx, DF2_MAX_TREE_NODES * 4)?;
+        let d_tree_parents = DeviceBuffer::alloc(ctx, (bs * 4).max(DF2_MAX_TREE_NODES * 4))?;
         let d_splitk = DeviceBuffer::alloc(ctx, splitk_bytes)?;
 
         let mslot = if n_slots >= 2 {
@@ -2881,6 +2881,7 @@ impl GlimmerDFlash2Cuda {
     /// Enqueue a single-wave `[B * W]` multi-slot paged `DFlash-2` proposal + parallel `16x16` Viterbi DP
     /// onto `stream` without host synchronization, returning `d_out_block.ptr()` (`[B * W]` `u32` candidate tokens).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_propose_viterbi_batch(
         &mut self,
         kernels: &Kernels,
@@ -2891,6 +2892,62 @@ impl GlimmerDFlash2Cuda {
         anchors: &[u32],
         positions: &[usize],
         block_w: usize,
+    ) -> Result<u64> {
+        self.enqueue_propose_batch_inner(
+            kernels,
+            stream,
+            target_embed,
+            target_w_out,
+            slot_ids,
+            anchors,
+            positions,
+            block_w,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_propose_tree_batch(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_embed: &MemBuffer,
+        target_w_out: &QscLinear,
+        slot_ids: &[usize],
+        anchors: &[u32],
+        positions: &[usize],
+        tree_w: usize,
+        dst_tree_masks_ptr: u64,
+    ) -> Result<u64> {
+        ensure!(
+            dst_tree_masks_ptr != 0 && (2..=32).contains(&tree_w),
+            "enqueue_propose_tree_batch invalid tree_w={tree_w} or null dst_tree_masks_ptr"
+        );
+        self.enqueue_propose_batch_inner(
+            kernels,
+            stream,
+            target_embed,
+            target_w_out,
+            slot_ids,
+            anchors,
+            positions,
+            tree_w,
+            Some(dst_tree_masks_ptr),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_propose_batch_inner(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        target_embed: &MemBuffer,
+        target_w_out: &QscLinear,
+        slot_ids: &[usize],
+        anchors: &[u32],
+        positions: &[usize],
+        block_w: usize,
+        dst_tree_masks_ptr: Option<u64>,
     ) -> Result<u64> {
         let b = slot_ids.len();
         ensure!(
@@ -3632,7 +3689,56 @@ impl GlimmerDFlash2Cuda {
                 &pdl_cfg([total_steps as u32, 1, 1], [256, 1, 1], stream, use_pdl),
                 &mut t2,
             )?;
-            if use_viterbi {
+            if let Some(masks_ptr) = dst_tree_masks_ptr {
+                let default_tree_temp = if self.cfg.logit_scale < 0.5 {
+                    2.0
+                } else if matches!(kernels.sm, Sm::Sm121a) {
+                    0.65
+                } else {
+                    0.5
+                };
+                let tree_temp: f32 = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(default_tree_temp);
+                let mut trans_args = GlimmerDf2Args {
+                    p0: batch_anc_ptr,
+                    p1: self.d_sel_h.ptr(),
+                    p2: self.pred_book.ptr(),
+                    p3: self.succ_book.ptr(),
+                    p5: self.d_top_ids.ptr(),
+                    p8: self.d_trans.ptr(),
+                    i0: steps as i32,
+                    i1: self.cfg.selector_rank as i32,
+                    i2: top_k,
+                    i3: block_w as i32,
+                    ..Default::default()
+                };
+                kernels.launch(
+                    "gl_df2_transitions",
+                    &pdl_cfg([16, steps as u32, b as u32], [256, 1, 1], stream, use_pdl),
+                    &mut trans_args,
+                )?;
+                let mut stree = GlimmerDf2Args {
+                    p0: batch_anc_ptr,
+                    p4: self.d_top_vals.ptr(),
+                    p5: self.d_top_ids.ptr(),
+                    p6: self.d_out_block.ptr(),
+                    p7: self.d_tree_parents.ptr(),
+                    p8: masks_ptr,
+                    p9: self.d_trans.ptr(),
+                    i0: steps as i32,
+                    i2: top_k,
+                    i3: block_w as i32,
+                    f0: tree_temp,
+                    ..Default::default()
+                };
+                kernels.launch(
+                    "gl_df2_selector_tree_batched",
+                    &pdl_cfg([b as u32, 1, 1], [256, 1, 1], stream, use_pdl),
+                    &mut stree,
+                )?;
+            } else if use_viterbi {
                 let mut trans_args = GlimmerDf2Args {
                     p0: batch_anc_ptr,
                     p1: self.d_sel_h.ptr(),
@@ -3703,6 +3809,26 @@ impl GlimmerDFlash2Cuda {
         out_flat.resize(total_m, 0);
         self.d_out_block
             .read(0, bytemuck::cast_slice_mut(&mut out_flat[..total_m]))?;
+        Ok(())
+    }
+
+    pub fn read_proposed_tree_batch(
+        &self,
+        total_m: usize,
+        out_cand: &mut Vec<u32>,
+        out_parents: &mut Vec<u32>,
+    ) -> Result<()> {
+        ensure!(
+            (1..=self.max_batch_rows).contains(&total_m),
+            "read_proposed_tree_batch total_m={total_m} out of 1..={}",
+            self.max_batch_rows
+        );
+        out_cand.resize(total_m, 0);
+        out_parents.resize(total_m, 0);
+        self.d_out_block
+            .read(0, bytemuck::cast_slice_mut(&mut out_cand[..total_m]))?;
+        self.d_tree_parents
+            .read(0, bytemuck::cast_slice_mut(&mut out_parents[..total_m]))?;
         Ok(())
     }
 }

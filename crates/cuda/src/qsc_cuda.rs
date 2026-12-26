@@ -1117,7 +1117,7 @@ impl QscLinear {
         m: usize,
         splitk_scratch: Option<(u64, usize)>,
     ) -> Result<()> {
-        if m >= 5
+        if m > 32
             && self.rows >= 256
             && self.canonical == Canonical::Q8
             && self.cols >= 1024
@@ -1129,35 +1129,20 @@ impl QscLinear {
         {
             if let Some((sp_ptr, sp_bytes)) = splitk_scratch.filter(|&(p, _)| p != 0) {
                 let target_ctas = (kernels.sm_count as usize).saturating_mul(2);
-                if m <= 16 {
-                    let gn = self.rows.div_ceil(64);
-                    if gn < target_ctas {
-                        let max_sk = (self.cols / 256).min(8);
-                        let want_sk = target_ctas.div_ceil(gn.max(1)).clamp(2, max_sk);
-                        if sp_bytes >= want_sk * m * self.rows * 4
-                            && self.launch_verify_splitk(
-                                kernels, stream, x_q8_ptr, x_ds_ptr, out_ptr, 1, sp_ptr, m, want_sk,
-                            )?
-                        {
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    let gn128 = self.rows.div_ceil(128);
-                    let gm128 = m.div_ceil(128);
-                    let use_bm64 = m <= 64
-                        || (m <= 256
-                            && kernels.sm_count <= 48
-                            && gn128.saturating_mul(gm128) < kernels.sm_count as usize);
-                    let bm = if use_bm64 { 64 } else { 128 };
-                    let ctas = gn128 * m.div_ceil(bm);
-                    if ctas < target_ctas {
-                        let want_sk = target_ctas.div_ceil(ctas.max(1)).clamp(2, 8);
-                        if self.try_launch_prefill_splitk(
-                            kernels, stream, x_q8_ptr, x_ds_ptr, out_ptr, m, 1, sp_ptr, sp_bytes, want_sk,
-                        )? {
-                            return Ok(());
-                        }
+                let gn128 = self.rows.div_ceil(128);
+                let gm128 = m.div_ceil(128);
+                let use_bm64 = m <= 64
+                    || (m <= 256
+                        && kernels.sm_count <= 48
+                        && gn128.saturating_mul(gm128) < kernels.sm_count as usize);
+                let bm = if use_bm64 { 64 } else { 128 };
+                let ctas = gn128 * m.div_ceil(bm);
+                if ctas < target_ctas {
+                    let want_sk = target_ctas.div_ceil(ctas.max(1)).clamp(2, 8);
+                    if self.try_launch_prefill_splitk(
+                        kernels, stream, x_q8_ptr, x_ds_ptr, out_ptr, m, 1, sp_ptr, sp_bytes, want_sk,
+                    )? {
+                        return Ok(());
                     }
                 }
             }

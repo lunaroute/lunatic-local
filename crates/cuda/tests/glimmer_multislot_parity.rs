@@ -6,7 +6,7 @@ use anyhow::Result;
 use common::finite_quant_blocks;
 use cuda::glimmer::GlimmerCuda;
 use cuda::runner::CudaSampleCfg;
-use cuda::runtime::{cubin_kernel_names, has_cuda_gpu, Device};
+use cuda::runtime::{cubin_kernel_names, has_cuda_gpu, Device, Sm};
 use gguf::Gguf;
 use quant::Canonical;
 use sidecar::Sidecar;
@@ -435,6 +435,8 @@ fn glimmer_paged_batched_cubins_embedded_for_each_build_target() -> Result<()> {
             "gl_df2_attn_paged_tc_part",
             "gl_df2_attn_paged_reduce",
             "gl_df2_attn_paged_noncausal",
+            "gl_df2_selector_tree_batched",
+            "gl_commit_path_paged_batched",
         ] {
             assert!(names.contains(req), "{arch} missing {req}");
         }
@@ -1636,5 +1638,253 @@ fn glimmer_multislot_c1_interleaving_parity() -> Result<()> {
     let (post_mm_chat, _) = multi.chat_stream_mm(&mm_segs, 16, None, &mut |_| true)?;
     assert_eq!(post_mm_chat, ref_mm_chat, "post-batch chat_stream_mm corrupted by multi-slot wave");
 
+    Ok(())
+}
+
+#[test]
+fn glimmer_multislot_batched_tree_matches_single_slot_across_page_and_swa_boundaries() -> Result<()> {
+    let _guard = ENV_LOCK.lock().unwrap();
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_multislot_batched_tree_matches_single_slot_across_page_and_swa_boundaries: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping batched tree test on {sm:?} (requires NVFP4 hw)");
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("glimmer_tree_ms.gguf");
+    let qsc_p = tmp.path().join("glimmer_tree_ms.qsc");
+    let df_p = tmp.path().join("dflash_tree_ms.gguf");
+    let df_qsc_p = tmp.path().join("dflash_tree_ms.qsc");
+
+    let n_embd = 256u32;
+    let vocab = 16u32;
+    let n_swa = 64u32;
+    write_glimmer_gguf(&gguf_p, 8, n_embd, 512, 32, 2, 128, n_swa, vocab, Canonical::Nvfp4, false)?;
+    write_glimmer_dflash2_gguf(
+        &df_p,
+        5,
+        n_embd,
+        512,
+        32,
+        8,
+        128,
+        n_swa,
+        vocab,
+        &[1, 3, 5, 7, 8],
+        Canonical::Nvfp4,
+    )?;
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    let mut single = GlimmerCuda::open_with_tp_and_slots(
+        &g, &sc, 1024, 64, true, None, 0, 1, Some("0"), 1,
+    )?;
+    let mut multi = GlimmerCuda::open_with_tp_and_slots(
+        &g, &sc, 1024, 64, true, Some((&dg, &dsc)), 15, 1, Some("0"), 16,
+    )?;
+
+    // Lengths `[248, 251, 259, 262]` simultaneously straddle the `256`-token Global KV page boundary
+    // (`251..266`) and the `SWA = 64` Split-K boundary (`pos = 262, split_k >= 3`).
+    let prompts = vec![
+        make_prompt(248, 11, vocab),
+        make_prompt(251, 22, vocab),
+        make_prompt(259, 33, vocab),
+        make_prompt(262, 44, vocab),
+    ];
+    let fwd_slots = [0usize, 3, 7, 11];
+    let rev_slots = [11usize, 7, 3, 0];
+    let n_gen = 32usize;
+
+    let run_tree_wave = |eng: &mut GlimmerCuda, slots: &[usize], ps: &[Vec<u32>]| -> Result<(Vec<Vec<u32>>, usize)> {
+        for &sl in slots {
+            eng.reset_seq_slot(sl)?;
+        }
+        let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = slots
+            .iter()
+            .zip(ps.iter())
+            .map(|(&sl, p)| (sl, p.as_slice(), None))
+            .collect();
+        let first = eng.prefill_ragged_slots(&reqs)?;
+        let mut outs: Vec<Vec<u32>> = first.iter().map(|&t| vec![t]).collect();
+        let mut cur_toks = first;
+        let mut cur_pos: Vec<usize> = ps.iter().map(|p| p.len()).collect();
+        let mut active: Vec<usize> = (0..slots.len()).collect();
+        let mut compacted_total = 0usize;
+        while !active.is_empty() {
+            let b_sl: Vec<usize> = active.iter().map(|&i| slots[i]).collect();
+            let b_tk: Vec<u32> = active.iter().map(|&i| cur_toks[i]).collect();
+            let b_ps: Vec<usize> = active.iter().map(|&i| cur_pos[i]).collect();
+            let b_sm = vec![None; active.len()];
+            let multi_toks = eng.step_batched_spec_slots_with_samples(&b_sl, &b_tk, &b_ps, &b_sm)?;
+            assert!(
+                eng.last_batch_spec_used_tree(),
+                "expected batched tree path on greedy FP16-KV wave"
+            );
+            compacted_total += eng.last_batch_spec_compacted_slots();
+            let mut next_active = Vec::new();
+            for (&idx, toks) in active.iter().zip(multi_toks) {
+                for tok in toks {
+                    if outs[idx].len() >= n_gen {
+                        break;
+                    }
+                    outs[idx].push(tok);
+                    cur_toks[idx] = tok;
+                    cur_pos[idx] += 1;
+                }
+                if outs[idx].len() < n_gen {
+                    next_active.push(idx);
+                } else {
+                    eng.reset_seq_slot(slots[idx])?;
+                }
+            }
+            active = next_active;
+        }
+        Ok((outs, compacted_total))
+    };
+
+    let (fwd_out, compacted_fwd) = run_tree_wave(&mut multi, &fwd_slots, &prompts)?;
+    let (rev_out, _) = run_tree_wave(&mut multi, &rev_slots, &prompts)?;
+    assert_eq!(fwd_out, rev_out, "batched tree verify reversed-slot invariance failed");
+    assert!(
+        compacted_fwd > 0,
+        "expected non-trivial sibling tree branches (`path[r] != r`) to exercise gl_commit_path_paged_batched"
+    );
+    for (i, p) in prompts.iter().enumerate() {
+        let exp = run_single_slot_greedy(&mut single, p, n_gen)?;
+        assert_eq!(fwd_out[i], exp, "batched tree slot {i} (len={}) != single-slot M=1 greedy", p.len());
+    }
+    Ok(())
+}
+
+#[test]
+fn glimmer_multislot_batched_tree_c16_wave_matches_single_slot() -> Result<()> {
+    let _guard = ENV_LOCK.lock().unwrap();
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_multislot_batched_tree_c16_wave_matches_single_slot: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping C=16 batched tree test on {sm:?}");
+        return Ok(());
+    }
+
+    let _no_w4a4 = ScopedEnvVar::set("LUNATIC_NO_W4A4_ATTN_PREFILL", "1");
+    let _no_bf16h = ScopedEnvVar::set("LUNATIC_NO_BF16_PREFILL_H", "1");
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("glimmer_tree_c16.gguf");
+    let qsc_p = tmp.path().join("glimmer_tree_c16.qsc");
+    let df_p = tmp.path().join("dflash_tree_c16.gguf");
+    let df_qsc_p = tmp.path().join("dflash_tree_c16.qsc");
+
+    let n_embd = 256u32;
+    let vocab = 16u32;
+    let n_swa = 64u32;
+    write_glimmer_gguf(&gguf_p, 6, n_embd, 512, 32, 2, 128, n_swa, vocab, Canonical::Nvfp4, false)?;
+    write_glimmer_dflash2_gguf(
+        &df_p, 5, n_embd, 512, 32, 8, 128, n_swa, vocab, &[1, 2, 3, 5, 6], Canonical::Nvfp4,
+    )?;
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    let mut single = GlimmerCuda::open_with_tp_and_slots(
+        &g, &sc, 512, 64, true, None, 0, 1, Some("0"), 1,
+    )?;
+    let mut multi = GlimmerCuda::open_with_tp_and_slots(
+        &g, &sc, 512, 64, true, Some((&dg, &dsc)), 15, 1, Some("0"), 16,
+    )?;
+
+    let slots16: Vec<usize> = (0..16).collect();
+    let prompts16: Vec<Vec<u32>> = (0..16)
+        .map(|i| make_prompt(30 + i * 15, 200 + i as u32, vocab))
+        .collect();
+    let samps16 = vec![None; 16];
+    let (outs16, _, _) = run_multislot_spec_batch(&mut multi, &slots16, &prompts16, &samps16, 24)?;
+    assert!(multi.last_batch_spec_used_tree(), "C=16 greedy wave must use batched tree");
+    for (i, p) in prompts16.iter().enumerate() {
+        let exp = run_single_slot_greedy(&mut single, p, 24)?;
+        assert_eq!(outs16[i], exp, "C=16 batched tree slot {i} != single-slot M=1 greedy");
+    }
+    Ok(())
+}
+
+#[test]
+fn glimmer_multislot_batched_tree_mixed_greedy_and_sampled_falls_back_cleanly() -> Result<()> {
+    let _guard = ENV_LOCK.lock().unwrap();
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_multislot_batched_tree_mixed_greedy_and_sampled_falls_back_cleanly: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let gguf_p = tmp.path().join("glimmer_tree_mix.gguf");
+    let qsc_p = tmp.path().join("glimmer_tree_mix.qsc");
+    let df_p = tmp.path().join("dflash_tree_mix.gguf");
+    let df_qsc_p = tmp.path().join("dflash_tree_mix.qsc");
+
+    let n_embd = 256u32;
+    let vocab = 16u32;
+    let n_swa = 64u32;
+    write_glimmer_gguf(&gguf_p, 4, n_embd, 512, 32, 2, 128, n_swa, vocab, Canonical::Nvfp4, false)?;
+    write_glimmer_dflash2_gguf(
+        &df_p, 3, n_embd, 512, 32, 8, 128, n_swa, vocab, &[1, 2, 3, 4], Canonical::Nvfp4,
+    )?;
+
+    let g = Gguf::open(&gguf_p)?;
+    sidecar::build(&g, &qsc_p, 4096)?;
+    let sc = Sidecar::open(&qsc_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    let mut single = GlimmerCuda::open_with_tp_and_slots(
+        &g, &sc, 512, 64, true, None, 0, 1, Some("0"), 1,
+    )?;
+    let mut multi = GlimmerCuda::open_with_tp_and_slots(
+        &g, &sc, 512, 64, true, Some((&dg, &dsc)), 15, 1, Some("0"), 4,
+    )?;
+
+    let p0 = make_prompt(45, 301, vocab);
+    let p1 = make_prompt(55, 302, vocab);
+    let samps = vec![
+        None,
+        Some((
+            CudaSampleCfg {
+                temp: 0.7,
+                top_k: 8,
+                top_p: 0.95,
+                min_p: 0.0,
+            },
+            42u64,
+        )),
+    ];
+    multi.reset_seq_slot(0)?;
+    multi.reset_seq_slot(2)?;
+    let first = multi.prefill_ragged_slots(&[(0, p0.as_slice(), samps[0]), (2, p1.as_slice(), samps[1])])?;
+    let step_out = multi.step_batched_spec_slots_with_samples(&[0, 2], &first, &[p0.len(), p1.len()], &samps)?;
+    assert!(
+        !multi.last_batch_spec_used_tree(),
+        "mixed greedy+sampled batch must fall back to linear Viterbi, not tree"
+    );
+    let mut got0 = vec![first[0]];
+    got0.extend_from_slice(&step_out[0]);
+    let exp0 = run_single_slot_greedy(&mut single, &p0, got0.len())?;
+    assert_eq!(got0, exp0, "greedy slot 0 in mixed batch != single-slot greedy");
     Ok(())
 }
