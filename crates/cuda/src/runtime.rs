@@ -502,6 +502,51 @@ impl Drop for DeviceBuffer {
 
 /// Page-locked host buffer mapped into the CUDA device address space (`CU_MEMHOSTALLOC_DEVICEMAP`).
 /// Saves `0.86 GiB` VRAM on `embed.weight` while keeping a stable `CUdeviceptr` across CUDA Graphs.
+/// Cached page-locked host staging buffer (`CU_MEMHOSTALLOC_PORTABLE`, no device mapping and no
+/// write-combining). CPU writes stay in cache, so it is the right staging side of
+/// `cuMemcpyHtoDAsync_v2` for one-shot weight uploads (a `DEVICEMAP` buffer is device-mapped and
+/// slower to fill from the host).
+pub struct PinnedStaging {
+    host_ptr: *mut u8,
+    len: usize,
+    ctx: Context,
+}
+unsafe impl Send for PinnedStaging {}
+unsafe impl Sync for PinnedStaging {}
+
+impl PinnedStaging {
+    pub fn alloc(ctx: &Context, len: usize) -> Result<Self> {
+        let alloc_len = len.max(256);
+        let _g = CtxGuard::push(ctx.raw())?;
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        check(
+            unsafe { sys::cuMemHostAlloc(&mut host_ptr, alloc_len, sys::CU_MEMHOSTALLOC_PORTABLE) },
+            "cuMemHostAlloc",
+        )?;
+        Ok(Self { host_ptr: host_ptr as *mut u8, len, ctx: ctx.clone() })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.host_ptr as *const u8
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedStaging {
+    fn drop(&mut self) {
+        if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
+            let _ = unsafe { sys::cuMemFreeHost(self.host_ptr as *mut c_void) };
+        }
+    }
+}
+
 pub struct HostMappedBuffer {
     host_ptr: *mut c_void,
     dev_ptr: u64,

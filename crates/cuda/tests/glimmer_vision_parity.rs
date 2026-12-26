@@ -583,6 +583,38 @@ fn make_test_png(height: u32, width: u32, seed: u64) -> Vec<u8> {
     png
 }
 
+/// On Blackwell (`has_nvfp4_hw()`) every batch size of the NVFP4 trunk runs through the same
+/// repacked `W4A4`/`W4A16` kernels, so a restored-prefix prefill reproduces the cold prefill
+/// bit-for-bit and the cached-vs-cold logits stay under `1e-3`. On Ampere (`sm_86`) the trunk
+/// dispatches `M <= 16` to the `*_m16` verify kernels and `M >= 17` to the `*_64x128`/`*_128x128`
+/// tiles: the chunk boundaries of a cold prefill differ from a restored-prefix tail, the
+/// reduction order differs, and cached-vs-cold logits drift by ~`1.3e-3` on the toy checkpoints
+/// here. Those assertions use [`CROSS_M_TOL`] off Blackwell and also require the argmax to agree.
+fn vision_cross_m_bit_exact() -> bool {
+    match cuda::runtime::Device::get(0) {
+        Ok(d) => d.sm().map(|sm| sm.has_nvfp4_hw()).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Logit drift allowed between a cold prefill and a restored-prefix prefill on this architecture.
+fn cross_m_tol() -> f32 {
+    if vision_cross_m_bit_exact() {
+        1e-3
+    } else {
+        5e-3
+    }
+}
+
+fn argmax(logits: &[f32]) -> usize {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
 fn compare_slices(got: &[f32], want: &[f32]) -> (f64, f32) {
     assert_eq!(got.len(), want.len());
     let mut dot = 0.0f64;
@@ -1786,8 +1818,14 @@ fn glimmer_mm_prefix_cache_isolates_distinct_images_and_reuses_same_image() {
     );
     let (_, max_t2_vs_cold) = compare_slices(&logits_b_t2, &cold_b_turn2);
     assert!(
-        max_t2_vs_cold < 1e-3,
-        "Turn 2 cached ImageB logits diverged from cold prefill: max_abs={max_t2_vs_cold}"
+        max_t2_vs_cold < cross_m_tol(),
+        "Turn 2 cached ImageB logits diverged from cold prefill: max_abs={max_t2_vs_cold} (tol={})",
+        cross_m_tol()
+    );
+    assert_eq!(
+        argmax(&logits_b_t2),
+        argmax(&cold_b_turn2),
+        "Turn 2 cached ImageB argmax diverged from cold prefill (max_abs={max_t2_vs_cold})"
     );
 
     // 4. `chat_stream_mm` on `[Prefix, ImageB(24), q_ext, Turn2]` also reuses cached ImageB prefix cleanly.

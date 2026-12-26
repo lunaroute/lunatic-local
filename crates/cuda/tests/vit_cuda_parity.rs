@@ -164,6 +164,219 @@ unsafe extern "C" {
     fn libm_erff(x: f32) -> f32;
 }
 
+/// Split-K (`grid.z = split` partial planes + `vit_splitk_reduce`) must agree with the unsplit
+/// `128x128` GEMM and be deterministic (fixed reduction order).
+#[test]
+fn vit_gemm_splitk_matches_unsplit_and_is_deterministic() {
+    let Some(dev) = test_device() else {
+        eprintln!("skipping GPU test: no CUDA device");
+        return;
+    };
+    let sm = dev.sm().unwrap();
+    let ctx = Context::primary(&dev).unwrap();
+    let stream = Stream::new(&ctx, 0).unwrap();
+    let kernels = Kernels::load_auto(&ctx, sm).unwrap();
+
+    for &(m_rows, n_tok, k, act, out_f16, split) in &[
+        (384usize, 130usize, 1536usize, 0u32, false, 4usize), // `wo`-like, odd N tail
+        (200usize, 71usize, 8960usize, 0u32, false, 8usize),  // `down`-like long K
+        (512usize, 200usize, 1536usize, 2u32, true, 2usize),  // gelu_erf, F16 out
+        (136usize, 64usize, 608usize, 1u32, true, 3usize),    // gelu_tanh, non-power-of-2 split
+    ] {
+        let w_f16 = to_f16_bits(&det_f32(101 + m_rows as u64, m_rows * k, 0.3));
+        let x_f16 = to_f16_bits(&det_f32(202 + n_tok as u64, n_tok * k, 0.5));
+        let b_f32 = det_f32(303 + k as u64, m_rows, 0.2);
+        let nm = n_tok * m_rows;
+        let obytes = nm * if out_f16 { 2 } else { 4 };
+
+        let mut keep = Vec::new();
+        let iw = upload_bytes_buf(&mut keep, &ctx, bytemuck::cast_slice(&w_f16));
+        let ix = upload_bytes_buf(&mut keep, &ctx, bytemuck::cast_slice(&x_f16));
+        let ib = upload_f32_buf(&mut keep, &ctx, &b_f32);
+        let io_ref = alloc_buf(&mut keep, &ctx, obytes);
+        let io_a = alloc_buf(&mut keep, &ctx, obytes);
+        let io_b = alloc_buf(&mut keep, &ctx, obytes);
+        let ipart = alloc_buf(&mut keep, &ctx, split * nm * 4);
+
+        let gk = if out_f16 { "vit_gemm_hmma_128x128_f16" } else { "vit_gemm_hmma_128x128_f32" };
+        let mk_args = |b2: u64, a4: u32| AsrOpArgs {
+            b0: keep[iw].ptr(),
+            b1: keep[ix].ptr(),
+            b2,
+            b3: keep[ib].ptr(),
+            a0: m_rows as u32,
+            a1: n_tok as u32,
+            a2: k as u32,
+            a3: act,
+            a4,
+            ..Default::default()
+        };
+        let base_grid = [(m_rows as u32).div_ceil(128), (n_tok as u32).div_ceil(128)];
+        let run_split = |out_idx: usize| {
+            let mut a2 = mk_args(keep[ipart].ptr(), split as u32);
+            unsafe {
+                kernels
+                    .launch(
+                        gk,
+                        &LaunchConfig::new([base_grid[0], base_grid[1], split as u32], [256, 1, 1], &stream),
+                        &mut a2,
+                    )
+                    .unwrap();
+            }
+            let mut rargs = AsrOpArgs {
+                b0: keep[ipart].ptr(),
+                b1: keep[ib].ptr(),
+                b2: keep[out_idx].ptr(),
+                a0: split as u32,
+                a1: nm as u32,
+                a2: u32::from(out_f16),
+                a3: act,
+                a4: m_rows as u32,
+                ..Default::default()
+            };
+            unsafe {
+                kernels
+                    .launch(
+                        "vit_splitk_reduce",
+                        &LaunchConfig::new([(nm / 4).div_ceil(256) as u32, 1, 1], [256, 1, 1], &stream),
+                        &mut rargs,
+                    )
+                    .unwrap();
+            }
+        };
+        let mut args = mk_args(keep[io_ref].ptr(), 1);
+        unsafe {
+            kernels
+                .launch(
+                    gk,
+                    &LaunchConfig::new([base_grid[0], base_grid[1], 1], [256, 1, 1], &stream),
+                    &mut args,
+                )
+                .unwrap();
+        }
+        run_split(io_a);
+        run_split(io_b);
+        stream.synchronize().unwrap();
+
+        let read = |idx: usize| -> Vec<u8> {
+            let mut raw = vec![0u8; obytes];
+            keep[idx].read(0, &mut raw).unwrap();
+            raw
+        };
+        let r_ref = read(io_ref);
+        let r_a = read(io_a);
+        let r_b = read(io_b);
+        assert!(r_a == r_b, "splitk reduce is not deterministic ({m_rows}x{n_tok}x{k}, split={split})");
+        let to_f32 = |raw: &[u8]| -> Vec<f32> {
+            if out_f16 {
+                let bits: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                from_f16_bits(&bits)
+            } else {
+                raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+            }
+        };
+        let want = to_f32(&r_ref);
+        let got = to_f32(&r_a);
+        let cos = cosine(&want, &got);
+        let max_err = want.iter().zip(got.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        // F16 outputs quantize to `~4e-3` steps around magnitude 8, so allow one F16 ulp there.
+        let tol = if out_f16 { 0.02 } else { 1e-3 };
+        assert!(
+            cos > 0.99999 && max_err < tol,
+            "splitk ({m_rows}x{n_tok}x{k}, act={act}, f16={out_f16}, split={split}): cos={cos:.7} max_err={max_err:.3e}"
+        );
+    }
+}
+
+/// The small-N `64x64` tile must be bit-identical to `128x128` (same `BK = 32` k-order and swizzle).
+#[test]
+fn vit_gemm_hmma_64x64_matches_128x128_and_cpu() {
+    let Some(dev) = test_device() else {
+        eprintln!("skipping GPU test: no CUDA device");
+        return;
+    };
+    let sm = dev.sm().unwrap();
+    let ctx = Context::primary(&dev).unwrap();
+    let stream = Stream::new(&ctx, 0).unwrap();
+    let kernels = Kernels::load_auto(&ctx, sm).unwrap();
+
+    for &(m_rows, n_tok, k, act, out_f16) in &[
+        (192usize, 130usize, 8960usize, 0u32, false),
+        (136usize, 71usize, 512usize, 2u32, false),
+        (160usize, 137usize, 96usize, 1u32, true),
+        (288usize, 200usize, 1536usize, 0u32, true),
+    ] {
+        let w_f16 = to_f16_bits(&det_f32(101 + m_rows as u64, m_rows * k, 0.3));
+        let x_f16 = to_f16_bits(&det_f32(202 + n_tok as u64, n_tok * k, 0.5));
+        let b_f32 = det_f32(303 + k as u64, m_rows, 0.2);
+        let mut keep = Vec::new();
+        let iw = upload_bytes_buf(&mut keep, &ctx, bytemuck::cast_slice(&w_f16));
+        let ix = upload_bytes_buf(&mut keep, &ctx, bytemuck::cast_slice(&x_f16));
+        let ib = upload_f32_buf(&mut keep, &ctx, &b_f32);
+        let obytes = n_tok * m_rows * if out_f16 { 2 } else { 4 };
+        let io128 = alloc_buf(&mut keep, &ctx, obytes);
+        let io64 = alloc_buf(&mut keep, &ctx, obytes);
+
+        let mut args = AsrOpArgs {
+            b0: keep[iw].ptr(),
+            b1: keep[ix].ptr(),
+            b2: 0,
+            b3: keep[ib].ptr(),
+            a0: m_rows as u32,
+            a1: n_tok as u32,
+            a2: k as u32,
+            a3: act,
+            ..Default::default()
+        };
+        let (k128, k64) = if out_f16 {
+            ("vit_gemm_hmma_128x128_f16", "vit_gemm_hmma_64x64_f16")
+        } else if k >= 4096 {
+            ("vit_gemm_hmma_128x128_f32", "vit_gemm_hmma_64x64_f32_gm2")
+        } else {
+            ("vit_gemm_hmma_128x128_f32", "vit_gemm_hmma_64x64_f32")
+        };
+        unsafe {
+            args.b2 = keep[io128].ptr();
+            kernels
+                .launch(
+                    k128,
+                    &LaunchConfig::new(
+                        [(m_rows as u32).div_ceil(128), (n_tok as u32).div_ceil(128), 1],
+                        [256, 1, 1],
+                        &stream,
+                    ),
+                    &mut args,
+                )
+                .unwrap();
+            args.b2 = keep[io64].ptr();
+            kernels
+                .launch(
+                    k64,
+                    &LaunchConfig::new(
+                        [(m_rows as u32).div_ceil(64), (n_tok as u32).div_ceil(64), 1],
+                        [128, 1, 1],
+                        &stream,
+                    ),
+                    &mut args,
+                )
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        let read = |idx: usize| -> Vec<u8> {
+            let mut raw = vec![0u8; obytes];
+            keep[idx].read(0, &mut raw).unwrap();
+            raw
+        };
+        let a = read(io128);
+        let b = read(io64);
+        assert!(
+            a == b,
+            "{k64} != {k128} bit-for-bit ({m_rows}x{n_tok}x{k}, act={act}, f16={out_f16})"
+        );
+    }
+}
+
 #[test]
 fn vit_fa_hmma_d64_and_d72_match_cpu() {
     let Some(dev) = test_device() else {

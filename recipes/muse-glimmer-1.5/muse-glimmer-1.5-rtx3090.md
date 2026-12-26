@@ -59,3 +59,33 @@ Measured on `2×` / `4×` RTX 3090 (AMD EPYC 7262 host, driver `620.70.10`, CUDA
 - **Q8 `BK=256` tiles + narrow Split-K (`glimmer_q4k` planner, `QscLinear::verify_splitk_kernel`):** the split-free launch under-occupies an 82-SM card (`attn_q` 32 CTAs at `TP=2`, 16 at `TP=4`, 2 for sharded `attn_k`/`attn_v`). The `Q8`-only `BK=256` coalesced `IMMA32` tile handles the full superblock, and the planner adds deterministic `mode >> 16` FP32 Split-K planes for attention Q/K/V (rows `≤ 4096`) when the grid is small; the wide `attn_output` / FFN projections stay split-free so `verify_block16` matches sequential decode (`16/16` on both TP sizes). Kernel-level `M = 16`: `attn_q` TP=2 `0.061 -> 0.026 ms`, TP=4 `0.057 -> 0.017 ms`, `attn_k` `0.031 -> 0.008 ms`; `6656` / `9984`-row matrices go `0.086 -> 0.079` and `0.113 -> 0.098 ms` split-free. End-to-end over the first Q8 bring-up on the same 511-token prompt: `verify_block16` `34.75 -> 28.33 ms` (TP=2) and `27.31 -> 24.15 ms` (TP=4), DFlash-2 `217.7 -> 255.9 tok/s` (TP=2) and `236.9 -> 308.8 tok/s` (TP=4). A/B switches: `LUNATIC_GLIMMER_VERIFY_SPLIT=0`, `LUNATIC_GLIMMER_PREFILL_SPLIT=0`, `LUNATIC_GLIMMER_M1_SPLIT=0`.
 - **DFlash-2 drafters on `sm_86`.** The tiled engines load the drafter through `DFlashCuda`, which applies each weight's per-tensor NVFP4 `.scale` (named after the stem: `blk.0.attn_q.scale`, `fc.scale`). Before that lookup was fixed the NVFP4 drafter loaded unscaled and proposed token 0 for every slot (`1.03 tok/step`); it now accepts like the others. On the `Q4_K` target at `TP=2` (511-token BST prompt): `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` **`9.66 tok/step` / `491 tok/s`**, `dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` **`9.12 tok/step` / `400 tok/s`**, `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf` **`8.96 tok/step` / `331 tok/s`**. `discover_glimmer_dflash` only auto-discovers a sibling drafter containing a `Q4_K` tensor, so the `Q8_0` and `NVFP4` drafters must be passed with `--draft`.
 - At `TP=2` the `Q8_0` trunk is 13.74 GiB/rank (`info` estimates 14.88 GiB with KV and scratch), so `--ctx` up to `128K` (FP16 global KV grows 13 KiB/token) fits; more context needs `--tp 4` or another target.
+
+## Multimodal vision on one RTX 3090 (`muse_glimmer_vision`, 50L ViT)
+
+The 50-layer ViT (`E = 1536, 16H × 96D`, `32×32` sparse window + full attention, `8960` MLP, 2-layer `gelu_erf` adapter, `6656`-dim projection) runs on `sm_86` from a sibling GGUF projector — download `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`2.06 GB`, `Q8_0`) or `mmproj-...-Q4_K_M.gguf` next to the target. `serve` auto-discovers it (`mmproj*.gguf`, or pass `--mmproj <path>`; `--no-mmproj` disables vision) and registers it **lazily**: no VRAM until the first image request.
+
+```bash
+hf download unsloth/Muse-Glimmer-1.5-30B-GGUF mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf --local-dir models/glimmer
+LUNATIC_CUDA_DEVICE=0 LUNATIC_PROFILE_VISION=1 target/release/lunatic-local serve \
+  models/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --ctx 4096 --no-draft \
+  --host 127.0.0.1 --port 8080
+```
+
+**Vision requires `--tp 1`** and, on `sm_86`, registering a projector switches the Q4_K target from the tiled `native CUDA Q4_K` engine to the general `GlimmerCuda` engine (which carries the multimodal path and uses `swa_f16 + glob_q8_0` KV). Decode measured `47.6 tok/s` (general, with vision) vs `49.7 tok/s` (tiled, `--no-mmproj`) on the same prompt; text-only serving should pass `--no-mmproj` or omit the projector.
+
+Measured with `1×` RTX 3090 (`--ctx 4096`, Q4_K trunk + `Q8_0` `mmproj`, driver `620.70.10`, CUDA `13.5`):
+
+| ViT stage | Value |
+|---|---:|
+| Cold materialization (dequant + upload `3,783.3 MiB`) | **`2.1 s`** warm page cache (`4.6 s` cold) |
+| VRAM before / after the first image | `15.85 GiB` / **`19.94 GiB`** |
+| Encode `224×224` (`256` patches → `64` tokens) | **`17.9 ms`** GPU (`18.3 ms` incl. resize) |
+| Encode `448×448` (`1024` → `256`) | **`60.4 ms`** GPU |
+| Encode `784×560` (`2240` → `560`) | **`126.0 ms`** GPU |
+| Encode `1120×840` (`4800` → `1200`) | **`268.8 ms`** GPU |
+| First multimodal `/v1/chat/completions` (materialize + encode + a short reply) | **`2.6–5.0 s`** |
+
+`LUNATIC_VIT_SPLITK=0` disables the deterministic Split-K fast path for the `wo`/`down` GEMMs (`448×448`-class images); it is enabled on `sm_86` only, and all other kernels are unchanged by it.
+
+`LUNATIC_PROFILE_VISION=1` prints `[vision load] layer N at … ms` and the per-image `[vision cuda prof]` line (`dec+resize`, `h2d`, `gpu`, `total`). The full per-kernel breakdown and the `sm_86` optimizations (deterministic Split-K for `wo`/`down`, small-N `64x64x32` GEMM tile, parallel per-row dequant, pinned async weight upload) are in [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md#8-native-multimodal-vision-mmproj-on-rtx-3090-sm_86-zero-cublas). `vit_ops.cu` GEMMs run at ~`80 TFLOPS` and attention at ~`70–76 TFLOPS` (Ampere FP16→FP32 peak); `1120×840` is ~96% and `784×560` ~98% of that roofline, so the next step is precision (IMMA `int8`, ~2×) rather than tiling.
+

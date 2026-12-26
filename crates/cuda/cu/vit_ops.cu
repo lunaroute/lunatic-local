@@ -167,8 +167,15 @@ LF_DEV void vit_gemm_hmma_128x128_impl(const VitOpArgs& a) {
 
     int m_cta, n_cta;
     vit_swizzle_cta(m_cta, n_cta, BM, BN);
-    int M = (int)a.a0, N = (int)a.a1, K = (int)a.a2;
-    if (m_cta >= M || n_cta >= N || K <= 0) return;
+    int M = (int)a.a0, N = (int)a.a1;
+    int K_full = (int)a.a2;
+    // Split-K (`a.a4 = split`, `grid.z = split`): each z-slice accumulates an aligned K slice into its
+    // own F32 partial plane `a.b2 + z * N * M`; `vit_splitk_reduce` sums the planes in fixed order.
+    uint32_t split = (a.a4 == 0u) ? 1u : a.a4;
+    uint32_t k_per = (((uint32_t)K_full + split - 1u) / split + (uint32_t)BK - 1u) / (uint32_t)BK * (uint32_t)BK;
+    uint32_t k_lo = blockIdx.z * k_per;
+    if (m_cta >= M || n_cta >= N || K_full <= 0 || k_lo >= (uint32_t)K_full) return;
+    int K = (int)min(k_per, (uint32_t)K_full - k_lo);
 
     __shared__ __align__(128) uint16_t s_x[STAGES][BN][BK]; // 24 KiB
     __shared__ __align__(128) uint16_t s_w[STAGES][BM][BK]; // 24 KiB -> 48 KiB total!
@@ -187,12 +194,12 @@ LF_DEV void vit_gemm_hmma_128x128_impl(const VitOpArgs& a) {
     int pc8_0 = (c ^ (r0 & 3)) << 3;
     int pc8_1 = (c ^ ((r0 + 64) & 3)) << 3;
 
-    const uint16_t* x_base = (const uint16_t*)a.b1;
-    const uint16_t* w_base = (const uint16_t*)a.b0;
-    const uint16_t* gx0 = x_base + (int64_t)(n_cta + r0) * K + c8;
-    const uint16_t* gx1 = x_base + (int64_t)(n_cta + r0 + 64) * K + c8;
-    const uint16_t* gw0 = w_base + (int64_t)(m_cta + r0) * K + c8;
-    const uint16_t* gw1 = w_base + (int64_t)(m_cta + r0 + 64) * K + c8;
+    const uint16_t* x_base = (const uint16_t*)a.b1 + k_lo;
+    const uint16_t* w_base = (const uint16_t*)a.b0 + k_lo;
+    const uint16_t* gx0 = x_base + (int64_t)(n_cta + r0) * K_full + c8;
+    const uint16_t* gx1 = x_base + (int64_t)(n_cta + r0 + 64) * K_full + c8;
+    const uint16_t* gw0 = w_base + (int64_t)(m_cta + r0) * K_full + c8;
+    const uint16_t* gw1 = w_base + (int64_t)(m_cta + r0 + 64) * K_full + c8;
     bool vx0 = (n_cta + r0) < N;
     bool vx1 = (n_cta + r0 + 64) < N;
     bool vw0 = (m_cta + r0) < M;
@@ -303,6 +310,38 @@ LF_DEV void vit_gemm_hmma_128x128_impl(const VitOpArgs& a) {
         return v;
     };
 
+    bool even_m = ((M & 1) == 0);
+    if (split > 1u) {
+        // Raw F32 partial plane for this K slice (bias + activation are applied by the reducer).
+        float* pout = (float*)a.b2 + (int64_t)blockIdx.z * N * M;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            int row0 = n_cta + wn * 64 + ni * 16 + g;
+            int row1 = row0 + 8;
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                int c0 = m_cta + wm * 32 + mi * 8 + 2 * t0;
+                if (row0 < N) {
+                    if (c0 + 1 < M && even_m) {
+                        *(float2*)(pout + (int64_t)row0 * M + c0) = make_float2(acc[ni][mi][0], acc[ni][mi][1]);
+                    } else {
+                        if (c0 < M) pout[(int64_t)row0 * M + c0] = acc[ni][mi][0];
+                        if (c0 + 1 < M) pout[(int64_t)row0 * M + c0 + 1] = acc[ni][mi][1];
+                    }
+                }
+                if (row1 < N) {
+                    if (c0 + 1 < M && even_m) {
+                        *(float2*)(pout + (int64_t)row1 * M + c0) = make_float2(acc[ni][mi][2], acc[ni][mi][3]);
+                    } else {
+                        if (c0 < M) pout[(int64_t)row1 * M + c0] = acc[ni][mi][2];
+                        if (c0 + 1 < M) pout[(int64_t)row1 * M + c0 + 1] = acc[ni][mi][3];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     float b0[4], b1[4];
 #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
@@ -313,7 +352,6 @@ LF_DEV void vit_gemm_hmma_128x128_impl(const VitOpArgs& a) {
 
     if constexpr (OUT_F16) {
         uint16_t* out = (uint16_t*)a.b2;
-        bool even_m = ((M & 1) == 0);
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             int row0 = n_cta + wn * 64 + ni * 16 + g;
@@ -345,7 +383,6 @@ LF_DEV void vit_gemm_hmma_128x128_impl(const VitOpArgs& a) {
         }
     } else {
         float* out = (float*)a.b2;
-        bool even_m = ((M & 1) == 0);
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             int row0 = n_cta + wn * 64 + ni * 16 + g;
@@ -383,6 +420,299 @@ LF_DEV void vit_gemm_hmma_128x128_impl(const VitOpArgs& a) {
 
 extern "C" __global__ __launch_bounds__(256, 2) void vit_gemm_hmma_128x128_f16(const __grid_constant__ VitOpArgs a) { vit_gemm_hmma_128x128_impl<true>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void vit_gemm_hmma_128x128_f32(const __grid_constant__ VitOpArgs a) { vit_gemm_hmma_128x128_impl<false>(a); }
+
+// ============================================================================
+// 1b. 64x64x32 Tensor-Core ViT GEMM for small token counts (RTX 3090 `wo`/`down` at small images).
+//     The 128x128 tile only produces `ceil(M/128) * ceil(N/128)` CTAs, so `M = E = 1536` (`wo`, `down`)
+//     at `N = 256` tokens is 24 CTAs on 164 slots (85% of the GPU idle, one 294 MFLOP `down` CTA on the
+//     critical path). 64x64 with 4 warps (128 threads, 24 KiB SMEM -> 4 CTAs/SM) gives 4x the CTAs.
+//     Same `BK = 32`, same `k`-step order and same swizzle as the 128x128 kernel -> per-element
+//     accumulation order is unchanged (results are bit-identical to the 128x128 tile).
+//     `grid = [ceil(M / 64), ceil(N / 64), 1], block = [128, 1, 1]`.
+// ============================================================================
+template <bool OUT_F16, int GROUP_M>
+LF_DEV void vit_gemm_hmma_64x64_impl(const VitOpArgs& a) {
+#if LF_ARCH >= 800
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr int BK = 32;
+    constexpr int STAGES = 3;
+
+    int m_cta, n_cta;
+    {
+        int gm = (int)gridDim.x;
+        int gn = (int)gridDim.y;
+        int lin = (int)blockIdx.y * gm + (int)blockIdx.x;
+        int group_size = GROUP_M * gn;
+        int gid = lin / group_size;
+        int first_m = gid * GROUP_M;
+        int cur_gm = min(gm - first_m, GROUP_M);
+        int in_g = lin - gid * group_size;
+        int tm = first_m + (in_g % cur_gm);
+        int tn = in_g / cur_gm;
+        m_cta = tm * BM;
+        n_cta = tn * BN;
+    }
+    int M = (int)a.a0, N = (int)a.a1;
+    int K_full = (int)a.a2;
+    uint32_t split = (a.a4 == 0u) ? 1u : a.a4;
+    uint32_t k_per = (((uint32_t)K_full + split - 1u) / split + (uint32_t)BK - 1u) / (uint32_t)BK * (uint32_t)BK;
+    uint32_t k_lo = blockIdx.z * k_per;
+    if (m_cta >= M || n_cta >= N || K_full <= 0 || k_lo >= (uint32_t)K_full) return;
+    int K = (int)min(k_per, (uint32_t)K_full - k_lo);
+
+    __shared__ __align__(128) uint16_t s_x[STAGES][BN][BK]; // 12 KiB
+    __shared__ __align__(128) uint16_t s_w[STAGES][BM][BK]; // 12 KiB -> 24 KiB total
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t0 = lane & 3;
+    int wn = wid >> 1; // 0..1: 32 N-rows (tokens) per warp
+    int wm = wid & 1;  // 0..1: 32 M-cols per warp
+
+    int r0 = tid >> 2;
+    int c  = tid & 3;
+    int c8 = c << 3;
+    int pc8 = (c ^ (r0 & 3)) << 3; // r0 + 32 has the same `row & 3`, so one swizzle chunk for both rows
+
+    const uint16_t* x_base = (const uint16_t*)a.b1 + k_lo;
+    const uint16_t* w_base = (const uint16_t*)a.b0 + k_lo;
+    const uint16_t* gx0 = x_base + (int64_t)(n_cta + r0) * K_full + c8;
+    const uint16_t* gx1 = x_base + (int64_t)(n_cta + r0 + 32) * K_full + c8;
+    const uint16_t* gw0 = w_base + (int64_t)(m_cta + r0) * K_full + c8;
+    const uint16_t* gw1 = w_base + (int64_t)(m_cta + r0 + 32) * K_full + c8;
+    bool vx0 = (n_cta + r0) < N;
+    bool vx1 = (n_cta + r0 + 32) < N;
+    bool vw0 = (m_cta + r0) < M;
+    bool vw1 = (m_cta + r0 + 32) < M;
+
+    auto stage = [&](int buf, int k0) {
+        bool vk = (k0 + c8) < K;
+        if (vx0 && vk) lf_cp_async16(&s_x[buf][r0][pc8], gx0 + k0);
+        else *(uint4*)&s_x[buf][r0][pc8] = make_uint4(0u, 0u, 0u, 0u);
+        if (vx1 && vk) lf_cp_async16(&s_x[buf][r0 + 32][pc8], gx1 + k0);
+        else *(uint4*)&s_x[buf][r0 + 32][pc8] = make_uint4(0u, 0u, 0u, 0u);
+        if (vw0 && vk) lf_cp_async16(&s_w[buf][r0][pc8], gw0 + k0);
+        else *(uint4*)&s_w[buf][r0][pc8] = make_uint4(0u, 0u, 0u, 0u);
+        if (vw1 && vk) lf_cp_async16(&s_w[buf][r0 + 32][pc8], gw1 + k0);
+        else *(uint4*)&s_w[buf][r0 + 32][pc8] = make_uint4(0u, 0u, 0u, 0u);
+        lf_cp_async_commit();
+    };
+
+    float acc[2][4][4]; // [ni 0..1 (16 N-rows each)][mi 0..3 (8 M-cols each)][4]
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni)
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+            acc[ni][mi][0] = acc[ni][mi][1] = acc[ni][mi][2] = acc[ni][mi][3] = 0.f;
+
+    int n_tiles_k = (K + BK - 1) / BK;
+    stage(0, 0);
+    if (n_tiles_k > 1) stage(1, BK);
+
+    for (int kt = 0; kt < n_tiles_k; ++kt) {
+        int cur = kt % STAGES;
+        if (kt + 1 < n_tiles_k) lf_cp_async_wait<1>();
+        else lf_cp_async_wait<0>();
+        __syncthreads();
+
+        int next_k = kt + 2;
+        if (next_k < n_tiles_k) stage(next_k % STAGES, next_k * BK);
+
+        const uint16_t* xb = &s_x[cur][0][0];
+        const uint16_t* wb = &s_w[cur][0][0];
+        uint32_t af[2][4], bf0[4], bf1[4];
+
+        // ks = 0 (K columns 0..15)
+        vit_ldsm4_swz_a(af[0], xb, wn * 32 + 0, 0);
+        vit_ldsm4_swz_a(af[1], xb, wn * 32 + 16, 0);
+        vit_ldsm4_swz_b(bf0, wb, wm * 32 + 0, 0);
+        vit_ldsm4_swz_b(bf1, wb, wm * 32 + 16, 0);
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            vit_mma_f16_m16n8k16(acc[ni][0], af[ni], bf0[0], bf0[1]);
+            vit_mma_f16_m16n8k16(acc[ni][1], af[ni], bf0[2], bf0[3]);
+            vit_mma_f16_m16n8k16(acc[ni][2], af[ni], bf1[0], bf1[1]);
+            vit_mma_f16_m16n8k16(acc[ni][3], af[ni], bf1[2], bf1[3]);
+        }
+
+        // ks = 1 (K columns 16..31)
+        vit_ldsm4_swz_a(af[0], xb, wn * 32 + 0, 2);
+        vit_ldsm4_swz_a(af[1], xb, wn * 32 + 16, 2);
+        vit_ldsm4_swz_b(bf0, wb, wm * 32 + 0, 2);
+        vit_ldsm4_swz_b(bf1, wb, wm * 32 + 16, 2);
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            vit_mma_f16_m16n8k16(acc[ni][0], af[ni], bf0[0], bf0[1]);
+            vit_mma_f16_m16n8k16(acc[ni][1], af[ni], bf0[2], bf0[3]);
+            vit_mma_f16_m16n8k16(acc[ni][2], af[ni], bf1[0], bf1[1]);
+            vit_mma_f16_m16n8k16(acc[ni][3], af[ni], bf1[2], bf1[3]);
+        }
+    }
+
+    const float* bias = (const float*)a.b3;
+    uint32_t act = a.a3;
+    auto apply_act = [&](float v) -> float {
+        if (act == 1u) return vit_gelu_tanh(v);
+        if (act == 2u) return vit_gelu_erf(v);
+        return v;
+    };
+
+    float b0[4], b1[4];
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        int c0 = m_cta + wm * 32 + mi * 8 + 2 * t0;
+        b0[mi] = (bias && c0 < M) ? __ldg(bias + c0) : 0.f;
+        b1[mi] = (bias && c0 + 1 < M) ? __ldg(bias + c0 + 1) : 0.f;
+    }
+
+    bool even_m = ((M & 1) == 0);
+    if (split > 1u) {
+        float* pout = (float*)a.b2 + (int64_t)blockIdx.z * N * M;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int row0 = n_cta + wn * 32 + ni * 16 + g;
+            int row1 = row0 + 8;
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                int c0 = m_cta + wm * 32 + mi * 8 + 2 * t0;
+                if (row0 < N) {
+                    if (c0 + 1 < M && even_m) {
+                        *(float2*)(pout + (int64_t)row0 * M + c0) = make_float2(acc[ni][mi][0], acc[ni][mi][1]);
+                    } else {
+                        if (c0 < M) pout[(int64_t)row0 * M + c0] = acc[ni][mi][0];
+                        if (c0 + 1 < M) pout[(int64_t)row0 * M + c0 + 1] = acc[ni][mi][1];
+                    }
+                }
+                if (row1 < N) {
+                    if (c0 + 1 < M && even_m) {
+                        *(float2*)(pout + (int64_t)row1 * M + c0) = make_float2(acc[ni][mi][2], acc[ni][mi][3]);
+                    } else {
+                        if (c0 < M) pout[(int64_t)row1 * M + c0] = acc[ni][mi][2];
+                        if (c0 + 1 < M) pout[(int64_t)row1 * M + c0 + 1] = acc[ni][mi][3];
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if constexpr (OUT_F16) {
+        uint16_t* out = (uint16_t*)a.b2;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int row0 = n_cta + wn * 32 + ni * 16 + g;
+            int row1 = row0 + 8;
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                int c0 = m_cta + wm * 32 + mi * 8 + 2 * t0;
+                if (row0 < N) {
+                    float v0 = apply_act(acc[ni][mi][0] + b0[mi]);
+                    float v1 = apply_act(acc[ni][mi][1] + b1[mi]);
+                    if (c0 + 1 < M && even_m) {
+                        *(uint32_t*)(out + (int64_t)row0 * M + c0) = vit_pack_half2(v0, v1);
+                    } else {
+                        if (c0 < M)     out[(int64_t)row0 * M + c0]     = __half_as_ushort(__float2half(v0));
+                        if (c0 + 1 < M) out[(int64_t)row0 * M + c0 + 1] = __half_as_ushort(__float2half(v1));
+                    }
+                }
+                if (row1 < N) {
+                    float v2 = apply_act(acc[ni][mi][2] + b0[mi]);
+                    float v3 = apply_act(acc[ni][mi][3] + b1[mi]);
+                    if (c0 + 1 < M && even_m) {
+                        *(uint32_t*)(out + (int64_t)row1 * M + c0) = vit_pack_half2(v2, v3);
+                    } else {
+                        if (c0 < M)     out[(int64_t)row1 * M + c0]     = __half_as_ushort(__float2half(v2));
+                        if (c0 + 1 < M) out[(int64_t)row1 * M + c0 + 1] = __half_as_ushort(__float2half(v3));
+                    }
+                }
+            }
+        }
+    } else {
+        float* out = (float*)a.b2;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int row0 = n_cta + wn * 32 + ni * 16 + g;
+            int row1 = row0 + 8;
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                int c0 = m_cta + wm * 32 + mi * 8 + 2 * t0;
+                if (row0 < N) {
+                    float v0 = apply_act(acc[ni][mi][0] + b0[mi]);
+                    float v1 = apply_act(acc[ni][mi][1] + b1[mi]);
+                    if (c0 + 1 < M && even_m) {
+                        *(float2*)(out + (int64_t)row0 * M + c0) = make_float2(v0, v1);
+                    } else {
+                        if (c0 < M)     out[(int64_t)row0 * M + c0]     = v0;
+                        if (c0 + 1 < M) out[(int64_t)row0 * M + c0 + 1] = v1;
+                    }
+                }
+                if (row1 < N) {
+                    float v2 = apply_act(acc[ni][mi][2] + b0[mi]);
+                    float v3 = apply_act(acc[ni][mi][3] + b1[mi]);
+                    if (c0 + 1 < M && even_m) {
+                        *(float2*)(out + (int64_t)row1 * M + c0) = make_float2(v2, v3);
+                    } else {
+                        if (c0 < M)     out[(int64_t)row1 * M + c0]     = v2;
+                        if (c0 + 1 < M) out[(int64_t)row1 * M + c0 + 1] = v3;
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)a;
+#endif
+}
+
+// `GROUP_M = 2` for large-K matrices (`down`, K = 8960): the W slice of one 64-row tile is
+// 64 * K * 2 = 1.1 MiB, so 8 tiles (9 MiB) miss the 3090's 6 MiB L2 between N-tiles.
+extern "C" __global__ __launch_bounds__(128, 4) void vit_gemm_hmma_64x64_f16(const __grid_constant__ VitOpArgs a) { vit_gemm_hmma_64x64_impl<true, 8>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void vit_gemm_hmma_64x64_f32(const __grid_constant__ VitOpArgs a) { vit_gemm_hmma_64x64_impl<false, 8>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void vit_gemm_hmma_64x64_f32_gm2(const __grid_constant__ VitOpArgs a) { vit_gemm_hmma_64x64_impl<false, 2>(a); }
+
+// Deterministic Split-K reducer: `out[n, m] = act(bias[m] + sum_{z < split} partial[z][n, m])`.
+// Partials are summed in fixed `z` order, so repeated runs are bit-identical. `NM` is a multiple of 4
+// (`M` is a multiple of 32 for every vision matrix) and rows are 4-aligned, so the bias column is
+// looked up once per `float4`.
+// `grid = [ceil(NM / 1024), 1, 1], block = [256, 1, 1]`.
+// b0 = partials [split, N * M] F32, b1 = bias [M] F32 (or 0), b2 = out [N, M] F16 or F32.
+// a0 = split, a1 = NM, a2 = out_f16 (0/1), a3 = act (0 none, 1 gelu_tanh, 2 gelu_erf), a4 = M.
+extern "C" __global__ __launch_bounds__(256, 4) void vit_splitk_reduce(const __grid_constant__ VitOpArgs a) {
+    uint32_t NM = a.a1;
+    uint32_t n4 = NM >> 2;
+    uint32_t i4 = blockIdx.x * 256u + threadIdx.x;
+    if (i4 >= n4) return;
+    uint32_t split = a.a0;
+    const float4* p = (const float4*)a.b0;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (uint32_t z = 0u; z < split; ++z) {
+        float4 v = p[(int64_t)z * n4 + i4];
+        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+    }
+    const float* bias = (const float*)a.b1;
+    if (bias) {
+        uint32_t M = a.a4;
+        uint32_t col = (i4 * 4u) % M;
+        float4 b = *(const float4*)(bias + col);
+        acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w;
+    }
+    uint32_t act = a.a3;
+    if (act == 1u) {
+        acc.x = vit_gelu_tanh(acc.x); acc.y = vit_gelu_tanh(acc.y);
+        acc.z = vit_gelu_tanh(acc.z); acc.w = vit_gelu_tanh(acc.w);
+    } else if (act == 2u) {
+        acc.x = vit_gelu_erf(acc.x); acc.y = vit_gelu_erf(acc.y);
+        acc.z = vit_gelu_erf(acc.z); acc.w = vit_gelu_erf(acc.w);
+    }
+    if (a.a2 != 0u) {
+        uint2* out = (uint2*)a.b2;
+        out[i4] = make_uint2(vit_pack_half2(acc.x, acc.y), vit_pack_half2(acc.z, acc.w));
+    } else {
+        ((float4*)a.b2)[i4] = acc;
+    }
+}
 
 // ============================================================================
 // 2. Bidirectional Tensor-Core FlashAttention-2 for ViT (`Dh = 64` Inkling2v, `Dh = 72 -> pad 80` Qwen3VL)
