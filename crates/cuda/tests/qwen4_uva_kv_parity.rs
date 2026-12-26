@@ -154,16 +154,17 @@ fn qwen4_gguf_uva_host_kv_matches_vram_exact() -> Result<()> {
 
     let run_once = |env_val: &str| -> Result<(Vec<u32>, Vec<u32>, usize, bool, usize)> {
         unsafe { std::env::set_var("LUNATIC_HOST_KV", env_val) };
-        let mut eng = cuda::CudaEngine::open_qwen4_with_ple(
+        let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded(
             &g,
             &sc,
             8192,
             1024,
-            1,
-            None,
+            2,
             None,
             cuda::PleModePref::Auto,
-            2,
+            1,
+            1,
+            None,
         )?;
         let enabled = eng.host_kv_enabled();
         let hbytes = eng.host_kv_bytes();
