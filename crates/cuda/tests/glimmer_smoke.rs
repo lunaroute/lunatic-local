@@ -97,7 +97,24 @@ fn q4k_block_bytes(seed: u64) -> Vec<u8> {
     b
 }
 
-fn build_toy_glimmer(path: &Path, q4k: bool, h: usize, n_layer: usize) -> Result<Dims> {
+/// `Q8_0` block: 2-byte f16 scale + 32 signed codes (34 bytes / 32 weights).
+fn q8_0_block_bytes(seed: u64) -> Vec<u8> {
+    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut b = vec![0u8; 34];
+    let d = half::f16::from_f32(0.0078125).to_bits().to_le_bytes();
+    b[0..2].copy_from_slice(&d);
+    for v in b[2..].iter_mut() {
+        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+        *v = ((s >> 40) as i8 / 16) as u8;
+    }
+    b
+}
+
+const TOY_F32: u8 = 0;
+const TOY_Q4K: u8 = 1;
+const TOY_Q8: u8 = 2;
+
+fn build_toy_glimmer(path: &Path, quant: u8, h: usize, n_layer: usize) -> Result<Dims> {
     let d = Dims {
         n_layer,
         n_embd: h,
@@ -134,15 +151,22 @@ fn build_toy_glimmer(path: &Path, q4k: bool, h: usize, n_layer: usize) -> Result
     kv!(put_kv_u32(&mut kv, "tokenizer.ggml.eos_token_id", 2));
 
     let mut tensors: Vec<TensorDef> = Vec::new();
-    fn push_tensor(tensors: &mut Vec<TensorDef>, q4k: bool, name: &str, dims: Vec<u64>, seed: u64, scale: f32) {
+    fn push_tensor(tensors: &mut Vec<TensorDef>, quant: u8, name: &str, dims: Vec<u64>, seed: u64, scale: f32) {
         let ne: usize = dims.iter().product::<u64>() as usize;
-        if q4k && dims.len() == 2 && (dims[0] as usize) % 256 == 0 {
+        if quant == TOY_Q4K && dims.len() == 2 && (dims[0] as usize) % 256 == 0 {
             let n_blocks = ne / 256;
             let mut bytes = Vec::with_capacity(n_blocks * 144);
             for blk in 0..n_blocks {
                 bytes.extend_from_slice(&q4k_block_bytes(seed.wrapping_mul(131).wrapping_add(blk as u64)));
             }
             tensors.push(TensorDef { name: name.to_string(), dims, ty: 12, bytes });
+        } else if quant == TOY_Q8 && dims.len() == 2 && (dims[0] as usize) % 32 == 0 {
+            let n_blocks = ne / 32;
+            let mut bytes = Vec::with_capacity(n_blocks * 34);
+            for blk in 0..n_blocks {
+                bytes.extend_from_slice(&q8_0_block_bytes(seed.wrapping_mul(131).wrapping_add(blk as u64)));
+            }
+            tensors.push(TensorDef { name: name.to_string(), dims, ty: 8, bytes });
         } else {
             tensors.push(TensorDef { name: name.to_string(), dims, ty: 0, bytes: f32_bytes(&gen_f32(ne, seed, scale)) });
         }
@@ -151,25 +175,25 @@ fn build_toy_glimmer(path: &Path, q4k: bool, h: usize, n_layer: usize) -> Result
     let qd = (d.n_head * d.hd) as u64;
     let kvd = (d.n_kv * d.hd) as u64;
     let ff = d.n_ff as u64;
-    push_tensor(&mut tensors, q4k, "token_embd.weight", vec![h, d.vocab as u64], 11, 0.5);
-    push_tensor(&mut tensors, q4k, "output.weight", vec![h, d.vocab as u64], 12, 0.1);
-    push_tensor(&mut tensors, q4k, "output_norm.weight", vec![h], 13, 1.0);
+    push_tensor(&mut tensors, quant, "token_embd.weight", vec![h, d.vocab as u64], 11, 0.5);
+    push_tensor(&mut tensors, quant, "output.weight", vec![h, d.vocab as u64], 12, 0.1);
+    push_tensor(&mut tensors, quant, "output_norm.weight", vec![h], 13, 1.0);
     for l in 0..d.n_layer {
         let s = 100 + l as u64 * 40;
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_q.weight"), vec![h, qd], s + 1, 0.05);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_k.weight"), vec![h, kvd], s + 2, 0.05);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_v.weight"), vec![h, kvd], s + 3, 0.05);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_gate.weight"), vec![h, qd], s + 4, 0.05);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_output.weight"), vec![qd, h], s + 5, 0.05);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.ffn_gate.weight"), vec![h, ff], s + 6, 0.05);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.ffn_up.weight"), vec![h, ff], s + 7, 0.05);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.ffn_down.weight"), vec![ff, h], s + 8, 0.05);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_norm.weight"), vec![h], s + 9, 1.0);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.post_attention_norm.weight"), vec![h], s + 10, 1.0);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.ffn_norm.weight"), vec![h], s + 11, 1.0);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.post_ffw_norm.weight"), vec![h], s + 12, 1.0);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_q_norm.weight"), vec![d.hd as u64], s + 13, 1.0);
-        push_tensor(&mut tensors, q4k, &format!("blk.{l}.attn_k_norm.weight"), vec![d.hd as u64], s + 14, 1.0);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.attn_q.weight"), vec![h, qd], s + 1, 0.05);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.attn_k.weight"), vec![h, kvd], s + 2, 0.05);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.attn_v.weight"), vec![h, kvd], s + 3, 0.05);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.attn_gate.weight"), vec![h, qd], s + 4, 0.05);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.attn_output.weight"), vec![qd, h], s + 5, 0.05);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.ffn_gate.weight"), vec![h, ff], s + 6, 0.05);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.ffn_up.weight"), vec![h, ff], s + 7, 0.05);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.ffn_down.weight"), vec![ff, h], s + 8, 0.05);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.attn_norm.weight"), vec![h], s + 9, 1.0);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.post_attention_norm.weight"), vec![h], s + 10, 1.0);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.ffn_norm.weight"), vec![h], s + 11, 1.0);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.post_ffw_norm.weight"), vec![h], s + 12, 1.0);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.attn_q_norm.weight"), vec![d.hd as u64], s + 13, 1.0);
+        push_tensor(&mut tensors, quant, &format!("blk.{l}.attn_k_norm.weight"), vec![d.hd as u64], s + 14, 1.0);
     }
     write_gguf(path, &kv, n_kv_cnt, &tensors)?;
     Ok(d)
@@ -432,10 +456,16 @@ fn glimmer_toy_parity() -> Result<()> {
     init()?;
     let dir = tempfile::tempdir()?;
     let model_path = dir.path().join("toy-glimmer.gguf");
-    let q4k = std::env::var("GLIMMER_TOY_Q4K").map(|v| v == "1").unwrap_or(false);
+    let quant = if std::env::var("GLIMMER_TOY_Q8").map(|v| v == "1").unwrap_or(false) {
+        TOY_Q8
+    } else if std::env::var("GLIMMER_TOY_Q4K").map(|v| v == "1").unwrap_or(false) {
+        TOY_Q4K
+    } else {
+        TOY_F32
+    };
     let h: usize = std::env::var("GLIMMER_TOY_H").ok().and_then(|s| s.parse().ok()).unwrap_or(512);
     let nl: usize = std::env::var("GLIMMER_TOY_L").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
-    build_toy_glimmer(&model_path, q4k, h, nl)?;
+    build_toy_glimmer(&model_path, quant, h, nl)?;
     let g = Arc::new(Gguf::open(&model_path)?);
     let sc_path = model_path.with_extension("qsc");
     sidecar::build(&g, &sc_path, 4096)?;
@@ -491,6 +521,8 @@ fn glimmer_toy_parity() -> Result<()> {
         eng.reset()?;
         let logits = eng.prefill_logits(&prefix, false)?;
         assert_eq!(logits.len(), cpu_logits.len());
+        let worst = cpu_logits.iter().zip(&logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("m={len} prefill max_abs={worst:.6}");
         for (i, (&expected, &actual)) in cpu_logits.iter().zip(&logits).enumerate() {
             assert!((expected - actual).abs() < 5e-2,
                 "m={len}, logit {i}: CPU {expected}, GPU {actual}");
@@ -512,7 +544,7 @@ fn glimmer_tp_prefill_pipeline_parity() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let model = dir.path().join("tp-glimmer.gguf");
     let (h, chunk, layers) = (1024, 512, 2);
-    build_toy_glimmer(&model, true, h, layers)?;
+    build_toy_glimmer(&model, TOY_Q4K, h, layers)?;
     let g = Arc::new(Gguf::open(&model)?);
     let cfg = GlimmerCudaConfig::from_gguf(&g)?;
     let sc_path = model.with_extension("qsc");
@@ -725,6 +757,237 @@ fn glimmer_prefill_tiles_match_imma32() -> Result<()> {
         let (reference, actual) = (run(false)?, run(true)?);
         let diff = reference.iter().zip(&actual).position(|(a, b)| a != b);
         assert_eq!(diff, None, "compact split planes at m={m}");
+    }
+    Ok(())
+}
+
+/// Build a synthetic canonical `Q8_0` matrix (`rows x cols`, `cols % 64 == 0`) on device.
+fn q8_weight(
+    ctx: &cuda::runtime::Context,
+    rows: usize,
+    cols: usize,
+    seed: u64,
+) -> Result<cuda::qsc_cuda::QscLinear> {
+    let mut codes = Vec::with_capacity(rows * cols);
+    let mut params = Vec::with_capacity(rows * cols / 32 * 2);
+    let n_blocks = rows * cols / 32;
+    for i in 0..n_blocks {
+        let b = q8_0_block_bytes(seed.wrapping_mul(977).wrapping_add(i as u64));
+        params.extend_from_slice(&b[..2]);
+        codes.extend_from_slice(&b[2..]);
+    }
+    Ok(cuda::qsc_cuda::QscLinear::from_host_streams(
+        ctx,
+        Canonical::Q8,
+        &codes,
+        &params,
+        rows,
+        cols,
+        None,
+    )?)
+}
+
+/// Kernel-level `M <= 16` verify GEMM check + micro-benchmark for the canonical `Q8_0`
+/// Split-K path against the current split-free dispatch, at the real 52-layer Glimmer
+/// shapes (`H = 6656`, `FF = 19968`) sharded at `TP = 2` and `TP = 4`.
+#[test]
+#[ignore = "GPU kernel micro-benchmark"]
+fn glimmer_q8_verify_splitk_bench() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() { return Ok(()); }
+    use cuda::runtime::{Context, DeviceBuffer, Kernels, Sm, Stream};
+    init()?;
+    let ord: usize = std::env::var("GLIMMER_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let dev = Device::get(ord)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_imma_s8() { return Ok(()); }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    let smc = kernels.sm_count as usize;
+    eprintln!("sm_86={} SMs={smc}", sm.cc_num() == 86);
+
+    let upload = |bytes: &[u8]| -> Result<DeviceBuffer> {
+        let d = DeviceBuffer::alloc(&ctx, bytes.len())?;
+        d.write(0, bytes)?;
+        Ok(d)
+    };
+    let shapes: [(usize, usize, &str); 10] = [
+        (512, 1024, "toy H=1024 q/gate"),
+        (1024, 512, "toy H=1024 out/down"),
+        (128, 1024, "toy H=1024 k/v"),
+        (512, 512, "toy H=512 q/gate"),
+        (2048, 6656, "attn_q/gate TP=2"),
+        (1024, 6656, "attn_q/gate TP=4"),
+        (128, 6656, "attn_k/v TP=2/4"),
+        (6656, 6656, "attn_output / ffn_down TP=2"),
+        (9984, 6656, "ffn_gate/up TP=2"),
+        (4992, 6656, "ffn_gate/up TP=4"),
+    ];
+    let ms_list: Vec<usize> = std::env::var("GLIMMER_BENCH_M")
+        .ok()
+        .map(|s| s.split(',').filter_map(|v| v.parse().ok()).collect())
+        .unwrap_or_else(|| vec![16]);
+    let iters: usize = std::env::var("GLIMMER_BENCH_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(50);
+    let partials = DeviceBuffer::alloc(&ctx, 64 << 20)?;
+
+    for m in ms_list {
+    for (n, k, label) in shapes {
+        let w = q8_weight(&ctx, n, k, 7)?;
+        let x: Vec<i8> = (0..m * k).map(|i| ((i * 31 + 7) % 255) as i8).collect();
+        let mut ds = Vec::new();
+        for (i, chunk) in x.chunks_exact(16).enumerate() {
+            let d = (1 + (i / 2) % 31) as f32 * 0.001;
+            ds.extend([d, d * chunk.iter().map(|&q| q as f32).sum::<f32>()]);
+        }
+        let x = upload(bytemuck::cast_slice(&x))?;
+        let ds = upload(bytemuck::cast_slice(&ds))?;
+        let out = upload(&vec![0u8; m * n * 2])?;
+
+        let run = |f: &dyn Fn() -> Result<()>| -> Result<f64> {
+            for _ in 0..5 { f()?; }
+            stream.synchronize()?;
+            let t = std::time::Instant::now();
+            for _ in 0..iters { f()?; }
+            stream.synchronize()?;
+            Ok(t.elapsed().as_secs_f64() * 1000.0 / iters as f64)
+        };
+
+        // Reference: the current split-free dispatch (`_m16_tc` when rows >= 1024,
+        // `m16_coal` when rows >= 256, sub-warp GEMV otherwise).
+        let base_ms = run(&|| {
+            w.launch_prequant(&kernels, &stream, 0, x.ptr(), ds.ptr(), out.ptr(), m, 0, 0.0, 0)
+        })?;
+        let mut base_out = vec![0u8; m * n * 2];
+        out.read(0, &mut base_out)?;
+
+        let mut line = format!("{n:>5}x{k} {label:<28} m={m} base={base_ms:7.3} ms");
+        let splits: &[usize] = if m <= 16 { &[2, 4, 8, 16, 24, 32] } else { &[2, 4, 8] };
+        for &split in splits {
+            if split > k / 128 { continue; }
+            let ms = run(&|| {
+                let _ = w.launch_verify_splitk(
+                    &kernels, &stream, x.ptr(), ds.ptr(), out.ptr(), 0, partials.ptr(), m, split,
+                )?;
+                Ok(())
+            })?;
+            let mut got = vec![0u8; m * n * 2];
+            out.read(0, &mut got)?;
+            // BF16 outputs must agree closely between the two kernels/split trees.
+            let mut max_rel = 0.0f32;
+            for (a, b) in base_out.chunks_exact(2).zip(got.chunks_exact(2)) {
+                let fa = half::bf16::from_bits(u16::from_le_bytes([a[0], a[1]])).to_f32();
+                let fb = half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
+                let denom = fa.abs().max(fb.abs()).max(1e-3);
+                max_rel = max_rel.max((fa - fb).abs() / denom);
+            }
+            line.push_str(&format!(" | sk{split}={ms:7.3} ({:.2}x)", base_ms / ms));
+            assert!(max_rel < 5e-2, "{label} n={n} split={split}: max_rel={max_rel}");
+            if split == 4 { line.push_str(&format!(" rel={max_rel:.4}")); }
+        }
+        eprintln!("{line}");
+        // Prefill (`m > 16`): the split-free `launch_prequant` vs `try_launch_prefill_splitk`.
+        if m > 16 {
+            let base_ms = run(&|| {
+                w.launch_prequant(&kernels, &stream, 0, x.ptr(), ds.ptr(), out.ptr(), m, 0, 0.0, 0)
+            })?;
+            let mut line = format!("  prefill {n:>5}x{k} {label:<28} m={m} base={base_ms:7.3} ms");
+            for split in [2usize, 4, 8] {
+                let ms = run(&|| {
+                    let _ = w.try_launch_prefill_splitk(
+                        &kernels, &stream, x.ptr(), ds.ptr(), out.ptr(), m, 0,
+                        partials.ptr(), 64 << 20, split,
+                    )?;
+                    Ok(())
+                })?;
+                line.push_str(&format!(" | sk{split}={ms:7.3} ({:.2}x)", base_ms / ms));
+            }
+            eprintln!("{line}");
+        }
+    }
+    }
+    Ok(())
+}
+
+/// `M = 1` decode: the narrow `attn_k` / `attn_v` shards (128 rows) fall out of the
+/// 2-row/warp GEMV into the sub-warp kernel; `try_launch_m1_splitk` should beat it.
+#[test]
+#[ignore = "GPU kernel micro-benchmark"]
+fn glimmer_q8_m1_splitk_bench() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() { return Ok(()); }
+    use cuda::runtime::{Context, DeviceBuffer, Kernels, Sm, Stream};
+    init()?;
+    let ord: usize = std::env::var("GLIMMER_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let dev = Device::get(ord)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_imma_s8() { return Ok(()); }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    eprintln!("sm_86={} SMs={}", sm.cc_num() == 86, kernels.sm_count);
+
+    let upload = |bytes: &[u8]| -> Result<DeviceBuffer> {
+        let d = DeviceBuffer::alloc(&ctx, bytes.len())?;
+        d.write(0, bytes)?;
+        Ok(d)
+    };
+    let iters: usize = std::env::var("GLIMMER_BENCH_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
+    let partials = DeviceBuffer::alloc(&ctx, 64 << 20)?;
+    for (n, k, label) in [
+        (128usize, 6656usize, "attn_k/v TP=2/4"),
+        (256, 6656, "256-row TP=2"),
+        (512, 6656, "512-row"),
+        (2048, 6656, "attn_q/gate TP=2 (control)"),
+    ] {
+        let w = q8_weight(&ctx, n, k, 11)?;
+        let x: Vec<i8> = (0..k).map(|i| ((i * 19 + 3) % 255) as i8).collect();
+        let mut ds = Vec::new();
+        for (i, chunk) in x.chunks_exact(16).enumerate() {
+            let d = (1 + (i / 2) % 31) as f32 * 0.001;
+            ds.extend([d, d * chunk.iter().map(|&q| q as f32).sum::<f32>()]);
+        }
+        let x = upload(bytemuck::cast_slice(&x))?;
+        let ds = upload(bytemuck::cast_slice(&ds))?;
+        let out = upload(&vec![0u8; n * 4])?;
+        let run = |f: &dyn Fn() -> Result<()>| -> Result<f64> {
+            for _ in 0..10 { f()?; }
+            stream.synchronize()?;
+            let t = std::time::Instant::now();
+            for _ in 0..iters { f()?; }
+            stream.synchronize()?;
+            Ok(t.elapsed().as_secs_f64() * 1e6 / iters as f64)
+        };
+        let base_us = run(&|| {
+            w.launch_prequant(&kernels, &stream, 0, x.ptr(), ds.ptr(), out.ptr(), 1, 0, 0.0, 0)
+        })?;
+        let mut line = format!("{n:>5}x{k} {label:<28} m=1 base={base_us:7.2} us");
+        for split in [2usize, 3, 4, 6, 8, 12, 16, 24, 32] {
+            let us = run(&|| {
+                let ok = w.try_launch_m1_splitk(
+                    &kernels, &stream, 0, x.ptr(), ds.ptr(), partials.ptr(), split,
+                )?;
+                if !ok { return Ok(()); }
+                let mut ra = cuda::params::QscSplitKReduceArgs {
+                    partials: partials.ptr(),
+                    out: out.ptr(),
+                    total_elems: n as i32,
+                    split_k: split as i32,
+                    mode: 0,
+                    unpadded_n: 0,
+                    n: n as i32,
+                    softcap: 0.0,
+                };
+                unsafe {
+                    kernels.launch(
+                        "qsc_splitk_reduce_f32",
+                        &cuda::runtime::LaunchConfig::new([(n as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream),
+                        &mut ra,
+                    )?;
+                }
+                Ok(())
+            })?;
+            line.push_str(&format!(" | sk{split}={us:6.2} ({:.2}x)", base_us / us));
+        }
+        eprintln!("{line}");
     }
     Ok(())
 }

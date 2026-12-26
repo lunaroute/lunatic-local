@@ -5043,3 +5043,122 @@ fn qsc_w4a4_128x128_l2_swizzle_and_3stage_bit_exact() -> Result<()> {
 }
 
 
+
+/// The coalesced `_m{8,16,32}_tc` kernels (`qsc_gemm_imma32_coal_m_impl`) accept deterministic
+/// Split-K through `mode >> 16` and write one FP32 partial plane per `blockIdx.y`. Check that
+/// `launch_verify_splitk` matches the split-free launch, is deterministic across runs, and works
+/// for every split-capable canonical format (the RTX 3090 Glimmer `Q8_0` TP path uses this).
+#[test]
+fn qsc_coal_m_splitk_parity_and_determinism() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev_idx: usize = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let dev = Device::get(dev_idx)?;
+    if !dev.sm()?.has_imma_s8() {
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let kernels = Kernels::load_auto(&ctx, dev.sm()?)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let tmp = tempfile::tempdir()?;
+    let partials = DeviceBuffer::alloc(&ctx, 16 << 20)?;
+
+    let fmts = [
+        Canonical::Q8,
+        Canonical::Q4K,
+        Canonical::Q6K,
+        Canonical::Iq4Xs,
+        Canonical::Iq3S,
+        Canonical::Q4_0,
+        Canonical::Iq2Xxs,
+    ];
+    let cases = [(4usize, 256usize, 1024usize), (5, 256, 1024), (7, 256, 1024), (8, 256, 1024), (9, 256, 1024), (16, 256, 1024)];
+    for (fi, &fmt) in fmts.iter().enumerate() {
+        for &(m, n, k) in &cases {
+            let gguf_path = tmp.path().join(format!("coal_{fi}_{m}.gguf"));
+            let qsc_path = tmp.path().join(format!("coal_{fi}_{m}.qsc"));
+            let nb = (n * k) / fmt.ggml().block_elems() as usize;
+            let raw = finite_quant_blocks(fmt, nb, (fi as u64 + 5) * 173 + (m * 13) as u64);
+            make_gguf(&gguf_path, &[("w.weight", &[k as u64, n as u64], ggml_type_id(fmt), raw)]);
+            let g = gguf::Gguf::open(&gguf_path)?;
+            sidecar::build(&g, &qsc_path, 4096)?;
+            let sc = sidecar::Sidecar::open(&qsc_path)?;
+            let lin = QscLinear::upload_full(&ctx, &sc, "w.weight", None, false)?;
+            assert!(
+                lin.verify_splitk_kernel(m).is_some(),
+                "fmt={fmt:?} m={m} has no split-capable verify kernel"
+            );
+
+            let x_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i.wrapping_mul(1103515245).wrapping_add(7777 + fi)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0)
+                .collect();
+            let mut x_q8 = vec![0i8; m * k];
+            let mut x_ds = vec![[0.0f32; 2]; m * (k / 16)];
+            for t in 0..m {
+                for b32 in 0..(k / 32) {
+                    let base = t * k + b32 * 32;
+                    let amax = x_f32[base..base + 32].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    let d = amax * (1.0 / 127.0);
+                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    let (mut s0, mut s1) = (0i32, 0i32);
+                    for j in 0..16 {
+                        let q = (x_f32[base + j] * inv).round().clamp(-127.0, 127.0) as i8;
+                        x_q8[base + j] = q;
+                        s0 += q as i32;
+                    }
+                    for j in 16..32 {
+                        let q = (x_f32[base + j] * inv).round().clamp(-127.0, 127.0) as i8;
+                        x_q8[base + j] = q;
+                        s1 += q as i32;
+                    }
+                    x_ds[t * (k / 16) + b32 * 2] = [d, d * s0 as f32];
+                    x_ds[t * (k / 16) + b32 * 2 + 1] = [d, d * s1 as f32];
+                }
+            }
+            let d_x_q8 = DeviceBuffer::alloc(&ctx, x_q8.len())?;
+            let d_x_ds = DeviceBuffer::alloc(&ctx, x_ds.len() * 8)?;
+            let d_ref = DeviceBuffer::alloc(&ctx, m * n * 4)?;
+            let d_out = DeviceBuffer::alloc(&ctx, m * n * 4)?;
+            d_x_q8.write(0, bytemuck::cast_slice(&x_q8))?;
+            d_x_ds.write(0, bytemuck::cast_slice(&x_ds))?;
+            lin.launch_prequant(&kernels, &stream, 0, d_x_q8.ptr(), d_x_ds.ptr(), d_ref.ptr(), m, 1, 0.0, 0)?;
+            stream.synchronize()?;
+            let mut reference = vec![0.0f32; m * n];
+            d_ref.read(0, bytemuck::cast_slice_mut(&mut reference))?;
+
+            for split in [2usize, 4, 7] {
+                let mut first = vec![0.0f32; m * n];
+                for attempt in 0..2 {
+                    d_out.write(0, bytemuck::cast_slice(&vec![0.0f32; m * n]))?;
+                    let launched = lin.launch_verify_splitk(
+                        &kernels, &stream, d_x_q8.ptr(), d_x_ds.ptr(), d_out.ptr(), 1,
+                        partials.ptr(), m, split,
+                    )?;
+                    assert!(launched, "fmt={fmt:?} m={m} split={split} did not launch");
+                    stream.synchronize()?;
+                    let mut got = vec![0.0f32; m * n];
+                    d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+                    if attempt == 0 {
+                        first = got;
+                    } else {
+                        assert_eq!(first, got, "fmt={fmt:?} m={m} split={split} is not deterministic");
+                    }
+                }
+                let mut max_err = 0.0f32;
+                let mut rms = 0.0f64;
+                for (a, b) in reference.iter().zip(&first) {
+                    max_err = max_err.max((a - b).abs());
+                    rms += (*a as f64).powi(2);
+                }
+                let rms = (rms / (m * n) as f64).sqrt() as f32;
+                let rel = max_err / rms.max(1e-3);
+                assert!(
+                    rel < 1.0e-4,
+                    "coal_m splitk parity FAIL fmt={fmt:?} m={m} n={n} k={k} split={split}: max_err={max_err:.6} rms={rms:.4} rel={rel:.6}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

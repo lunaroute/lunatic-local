@@ -3137,7 +3137,7 @@ LF_DEV void qsc_gemm_imma32_coal_m_impl(const QscLinearArgs& a) {
                            || FMT == QSC_FMT_Q4_0 || FMT == QSC_FMT_Q5_1);
     constexpr bool SUB16 = (FMT == QSC_FMT_IQ2S || FMT == QSC_FMT_IQ2XS || FMT == QSC_FMT_IQ1M
                          || FMT == QSC_FMT_Q2K || FMT == QSC_FMT_Q3K || FMT == QSC_FMT_Q6K);
-    constexpr bool USE_BK256 = false;
+    constexpr bool USE_BK256 = (FMT == QSC_FMT_Q8 && MAX_M <= 16);
     constexpr int BK = USE_BK256 ? 256 : 128;
     constexpr int N_KSUB = BK / 32;            // 8 for BK=256 (full superblock!), 4 for BK=128
     constexpr int W_STRIDE_B = BK + 16;        // 272 B (136 bf16) or 144 B (72 bf16) -> bank-conflict-free ldmatrix.x4!
@@ -3164,6 +3164,14 @@ LF_DEV void qsc_gemm_imma32_coal_m_impl(const QscLinearArgs& a) {
     int n_bk = a.k / BK;
     int n_sub16 = a.k >> 4;
     int base_mode = a.mode & 0xFF;
+    // Deterministic Split-K (`mode >> 16 & 0xFF`): each `blockIdx.y` owns a contiguous
+    // range of `BK`-wide K blocks and writes one FP32 partial plane at
+    // `a.out + plane * m * n` (reduced by `qsc_splitk_reduce_f32`).
+    int split_k = max(1, (a.mode >> 16) & 0xFF);
+    int plane = (split_k > 1) ? (int)blockIdx.y : 0;
+    int bk_lo = split_k > 1 ? (n_bk * plane) / split_k : 0;
+    int bk_hi = split_k > 1 ? (n_bk * (plane + 1)) / split_k : n_bk;
+    void* out_base = (split_k > 1) ? (void*)((float*)a.out + (int64_t)plane * (int64_t)a.m * a.n) : a.out;
 
     __shared__ uint32_t s_grid[GRID_SZ];
     __shared__ uint64_t s_grid64[GRID64_SZ];
@@ -3390,7 +3398,7 @@ LF_DEV void qsc_gemm_imma32_coal_m_impl(const QscLinearArgs& a) {
         }
     };
 
-    for (int bk_idx = 0; bk_idx < n_bk; ++bk_idx) {
+    for (int bk_idx = bk_lo; bk_idx < bk_hi; ++bk_idx) {
         // 1. 128B-coalesced `cp.async.cg` load of `s_x[MAX_M][BK]`
         for (int xidx = tid; xidx < MAX_M * (BK / 16); xidx += 128) {
             int mr = USE_BK256 ? (xidx >> 4) : (xidx >> 3);
@@ -3538,7 +3546,7 @@ LF_DEV void qsc_gemm_imma32_coal_m_impl(const QscLinearArgs& a) {
                 }
             }
             __syncthreads();
-            float* out_f = (float*)a.out;
+            float* out_f = (float*)out_base;
             for (int idx = tid; idx < a.m * 16; idx += 128) {
                 int mr = idx >> 4;
                 int c4 = (idx & 15) * 4;
@@ -3555,12 +3563,12 @@ LF_DEV void qsc_gemm_imma32_coal_m_impl(const QscLinearArgs& a) {
     for (int mt = 0; mt < N_MT; ++mt) {
         int m0 = mt * 8 + 2 * t0, m1 = m0 + 1;
         if (m0 < a.m) {
-            if (n0 < a.n) qsc_write_out_elem(a.out, (int64_t)m0 * a.n + n0, n0, acc[mt][0], base_mode, a.softcap, a.unpadded_n);
-            if (n1 < a.n) qsc_write_out_elem(a.out, (int64_t)m0 * a.n + n1, n1, acc[mt][2], base_mode, a.softcap, a.unpadded_n);
+            if (n0 < a.n) qsc_write_out_elem(out_base, (int64_t)m0 * a.n + n0, n0, acc[mt][0], base_mode, a.softcap, a.unpadded_n);
+            if (n1 < a.n) qsc_write_out_elem(out_base, (int64_t)m0 * a.n + n1, n1, acc[mt][2], base_mode, a.softcap, a.unpadded_n);
         }
         if (m1 < a.m) {
-            if (n0 < a.n) qsc_write_out_elem(a.out, (int64_t)m1 * a.n + n0, n0, acc[mt][1], base_mode, a.softcap, a.unpadded_n);
-            if (n1 < a.n) qsc_write_out_elem(a.out, (int64_t)m1 * a.n + n1, n1, acc[mt][3], base_mode, a.softcap, a.unpadded_n);
+            if (n0 < a.n) qsc_write_out_elem(out_base, (int64_t)m1 * a.n + n0, n0, acc[mt][1], base_mode, a.softcap, a.unpadded_n);
+            if (n1 < a.n) qsc_write_out_elem(out_base, (int64_t)m1 * a.n + n1, n1, acc[mt][3], base_mode, a.softcap, a.unpadded_n);
         }
     }
 #else

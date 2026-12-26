@@ -2763,13 +2763,15 @@ impl CudaEngine {
             ),
             Self::Glimmer(r) => r.backend_summary(),
             Self::GlimmerTp1(r) => format!(
-                "cuda {}, muse-glimmer q4_k {}",
+                "cuda {}, muse-glimmer {} {}",
                 self.device_summary(),
+                r.quant_label(),
                 if r.has_dflash() { r.dflash_summary().unwrap_or_default() } else { "plain m=1".into() }
             ),
             Self::GlimmerTpN(g) => format!(
-                "cuda {}, muse-glimmer q4_k {}",
+                "cuda {}, muse-glimmer {} {}",
                 self.device_summary(),
+                g.quant_label(),
                 if g.has_dflash() { g.dflash_summary().unwrap_or_default() } else { "plain m=1".into() }
             ),
         }
