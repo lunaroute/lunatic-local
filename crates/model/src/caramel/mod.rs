@@ -3,6 +3,7 @@
 //! See `docs/superpowers/specs/2026-12-26-caramel2-metal-design.md`.
 
 pub mod config;
+pub mod cpu;
 pub mod fixtures;
 pub mod model;
 pub mod tables;

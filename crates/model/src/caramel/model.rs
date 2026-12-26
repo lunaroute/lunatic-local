@@ -19,6 +19,7 @@ pub struct PrefillTaps {
 }
 
 /// Per-request state after the text prefill (one take).
+#[derive(Clone)]
 pub struct PrefillState {
     pub lm_h: Vec<f32>,
     pub res_h: Vec<f32>,
@@ -387,6 +388,19 @@ impl<'w> CaramelModel<'w> {
         mu.extend(self.linear1(lm_h, self.cfg.backbone.hidden_size, "lm_to_dit_proj.weight", "lm_to_dit_proj.bias")?);
         mu.extend(self.linear1(res_h, self.cfg.backbone.hidden_size, "res_to_dit_proj.weight", "res_to_dit_proj.bias")?);
         Ok(mu)
+    }
+
+    /// Voice prefix length in tokens (number of cached reference tokens).
+    pub fn voice_len(&self, voice: usize) -> Result<usize> {
+        self.w.voice_len(voice)
+    }
+
+    /// `estimator.cond_proj` on one patch: `[4*1024]`.
+    pub fn cond_projection(&self, cond: &[f32]) -> Result<Vec<f32>> {
+        let h = self.cfg.flow.hidden_size;
+        let mut out = vec![0.0; 4 * h];
+        self.linear(&mut out, 4, cond, 64, "estimator.cond_proj.weight", Some("estimator.cond_proj.bias"))?;
+        Ok(out)
     }
 
     /// Flow-time embeddings for every step of the schedule (`t_embs[j]`, each `[hidden]`).

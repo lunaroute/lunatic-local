@@ -1213,6 +1213,25 @@
     true
    ]
   },
+  "take0_stoplogits.npy": {
+   "shape": [
+    17,
+    2
+   ],
+   "dtype": "float32"
+  },
+  "take0_lmh_norms.npy": {
+   "shape": [
+    17
+   ],
+   "dtype": "float32"
+  },
+  "take0_lmh.npy": {
+   "shape": [
+    2048
+   ],
+   "dtype": "float32"
+  },
   "voc_stream1.npy": {
    "shape": [
     3840

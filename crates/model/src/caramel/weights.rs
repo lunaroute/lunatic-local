@@ -11,19 +11,19 @@ pub struct TensorRef<'a> {
     pub bytes: &'a [u8],
 }
 
-impl TensorRef<'_> {
+impl<'a> TensorRef<'a> {
     pub fn len(&self) -> usize {
         self.shape.iter().product()
     }
 
-    pub fn as_f32(&self) -> Result<&[f32]> {
+    pub fn as_f32(&self) -> Result<&'a [f32]> {
         if self.dtype != Dtype::F32 {
             anyhow::bail!("expected F32 tensor, got {:?}", self.dtype);
         }
         bytemuck::try_cast_slice(self.bytes).map_err(|_| anyhow::anyhow!("F32 tensor is not 4-byte aligned"))
     }
 
-    pub fn as_bf16(&self) -> Result<&[u8]> {
+    pub fn as_bf16(&self) -> Result<&'a [u8]> {
         if self.dtype != Dtype::Bf16 {
             anyhow::bail!("expected BF16 tensor, got {:?}", self.dtype);
         }

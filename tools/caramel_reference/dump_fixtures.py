@@ -57,6 +57,7 @@ def main() -> int:
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     import mlx.core as mx
+    import mlx.nn as nn
 
     caramel = load_caramel(args.caramel_dir)
     manifest: dict = {"revision": "c9d3330b16626cbbf49339387c67386326aed792", "files": {}}
@@ -225,6 +226,31 @@ def main() -> int:
                         "frames_per_patch": int(engine.patch_size),
                         "patches": [int(t[0].shape[0] // engine.patch_size) for t in takes],
                         "stopped": [t[1] for t in takes]})
+
+    # 5b. Per-step stop logits and lm_h norms for take 0 (eager loop, injected noise), to trace
+    #     the autoregressive feedback against the Rust engine.
+    lm_h, res_h, prefix_cond, caches, prefix_len, cap, cache_len = engine._prepare_prefix(MAIN_TEXT, caramel.VOICES[0], MAIN_TONE, SCHEDULE)
+    dts, ws, t_embs, zero = engine._get_schedule(STEPS, SCHEDULE)
+    fs = engine._get_flow_step(1); ar = engine._get_ar_step(cache_len, 1)
+    noise = mx.array(noise_log[SEED]).astype(mx.bfloat16)
+    mx.eval(lm_h, res_h, prefix_cond, noise, dts, ws, t_embs, *caches)
+    logits_trace, norms = [], []
+    for i in range(cap):
+        logits_trace.append(f32(m.stop_head(nn.silu(m.stop_proj(lm_h)))[0]).tolist())
+        mu = mx.concatenate([m.lm_to_dit_proj(lm_h), m.res_to_dit_proj(res_h)], axis=-1).reshape(1, 2, -1)
+        both_mu = mx.concatenate([mu, mx.zeros_like(mu)], axis=0)
+        cp = m.estimator.cond_proj(prefix_cond); both_cond = mx.concatenate([cp, cp], axis=0)
+        x = noise[i]
+        for j in range(zero, STEPS): x = fs(x, both_mu, t_embs[j], both_cond, ws[j], dts[j])
+        ar_out = ar(lm_h, x, mx.array(prefix_len + i, dtype=mx.int32), *caches)
+        stop, lm_h, res_h, caches = ar_out[0], ar_out[1], ar_out[2], ar_out[3:]
+        prefix_cond = x
+        mx.eval(stop, lm_h, res_h, *caches)
+        norms.append(float(mx.sqrt(mx.sum(lm_h.astype(mx.float32) ** 2))))
+        if i > 2 and int(stop[0].item()) == 1: break
+    save("take0_stoplogits", np.array(logits_trace, dtype=np.float32))
+    save("take0_lmh_norms", np.array(norms, dtype=np.float32))
+    save(f"take0_lmh", f32(lm_h[0]))
 
     # 6. Streaming vocoder path over take 0: two chunks (2 patches, then the rest).
     arr = mx.array(takes[0][0])[None]
