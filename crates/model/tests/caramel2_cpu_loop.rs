@@ -54,7 +54,7 @@ fn run_takes_matches_reference_first_patches() -> Result<()> {
     let (_, want) = read_npy(&fx("take0_patches.npy"))?; // [frames][64]
     let cap = noise.len() / 256;
     let injected = vec![noise];
-    let model = model::caramel::model::CaramelModel::new(&w.cfg, &w);
+    let model = model::caramel::model::CaramelModel::new(std::sync::Arc::new(w));
     let takes = cpu::run_takes(
         &model, &ids, 0, &injected, 16, "cosine125_180", cap, None, None,
     )?;

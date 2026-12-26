@@ -99,11 +99,19 @@ pub fn batch_patch_budget(finished: &[Option<usize>], cap: usize, b: usize) -> u
     cap
 }
 
+/// Stage timings of one [`run_takes_timed`] call (milliseconds).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TakeTiming {
+    pub prefill_ms: f64,
+    pub flow_ms: f64,
+    pub lm_ms: f64,
+}
+
 /// Generate `best_of` takes for a request. Takes run one after another (the reference batches
 /// them; each row is independent) and the batch stop rule is applied afterwards.
 #[allow(clippy::too_many_arguments)]
 pub fn run_takes(
-    m: &CaramelModel<'_>,
+    m: &CaramelModel,
     text_ids: &[u32],
     voice: usize,
     noise: &[Vec<f32>],
@@ -113,12 +121,31 @@ pub fn run_takes(
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Take>> {
-    let cfg = m.cfg;
+    Ok(run_takes_timed(m, text_ids, voice, noise, steps, schedule, max_patches, deadline, cancel)?.0)
+}
+
+/// [`run_takes`] with stage timings.
+#[allow(clippy::too_many_arguments)]
+pub fn run_takes_timed(
+    m: &CaramelModel,
+    text_ids: &[u32],
+    voice: usize,
+    noise: &[Vec<f32>],
+    steps: usize,
+    schedule: &str,
+    max_patches: usize,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<Take>, TakeTiming)> {
+    let cfg = m.cfg();
+    let mut timing = TakeTiming::default();
+    let t = Instant::now();
     let ref_len = m.voice_len(voice)?;
     let plan = Plan::for_request(text_ids.len(), ref_len, max_patches, cfg.max_length)?;
     let sched: FlowSchedule = tables::guidance_schedule(steps, schedule)?;
     let t_embs = m.time_table(steps, schedule)?;
     let prefix = m.prefill(text_ids, voice)?;
+    timing.prefill_ms = t.elapsed().as_secs_f64() * 1e3;
     let best_of = noise.len().max(1);
     let mut finished: Vec<Option<usize>> = vec![None; best_of];
     let mut raw: Vec<(Vec<Vec<f32>>, Vec<[f32; 2]>)> = Vec::with_capacity(best_of);
@@ -135,6 +162,7 @@ pub fn run_takes(
                 bail!("noise for take {k} holds only {} patches, need {}", nk.len() / 256, i + 1);
             }
             let mut x = nk[i * 256..(i + 1) * 256].to_vec();
+            let tf = Instant::now();
             for j in sched.zero..steps {
                 let pos = m.velocity(&x, &mu, &t_embs[j], &cond)?;
                 let neg = m.velocity(&x, &mu_zero, &t_embs[j], &cond)?;
@@ -148,7 +176,10 @@ pub fn run_takes(
                     x[t] -= dt * guided;
                 }
             }
+            timing.flow_ms += tf.elapsed().as_secs_f64() * 1e3;
+            let tl = Instant::now();
             let out = m.ar_step(&mut st, &x, plan.prefix_len + i)?;
+            timing.lm_ms += tl.elapsed().as_secs_f64() * 1e3;
             stop_trace.push([out.stop_logits[0], out.stop_logits[1]]);
             st.lm_h = out.lm_h.clone();
             st.res_h = out.res_h.clone();
@@ -164,14 +195,16 @@ pub fn run_takes(
         raw.push((patches, stop_trace));
     }
     let budget = batch_patch_budget(&finished, plan.cap, best_of);
-    Ok(raw
-        .into_iter()
-        .enumerate()
-        .map(|(k, (mut p, stop_trace))| {
-            p.truncate(finished[k].unwrap_or(budget).min(budget));
-            Take { patches: p.into_iter().flatten().collect(), stopped: finished[k].is_some(), stop_logits: stop_trace }
-        })
-        .collect())
+    Ok((
+        raw.into_iter()
+            .enumerate()
+            .map(|(k, (mut p, stop_trace))| {
+                p.truncate(finished[k].unwrap_or(budget).min(budget));
+                Take { patches: p.into_iter().flatten().collect(), stopped: finished[k].is_some(), stop_logits: stop_trace }
+            })
+            .collect(),
+        timing,
+    ))
 }
 
 fn check_cancelled(cancel: Option<&AtomicBool>, deadline: Option<Instant>) -> Result<()> {
@@ -202,4 +235,184 @@ mod tests {
         let var = n.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n.len() as f32;
         assert!(mean.abs() < 0.01 && (var - 1.0).abs() < 0.02, "mean {mean} var {var}");
     }
+}
+
+/// Where a synthesis ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaramelStop {
+    /// The model's stop head fired.
+    Eos,
+    /// The patch cap was reached first.
+    MaxPatches,
+    /// The cancel flag was set.
+    Cancelled,
+    /// The wall-clock deadline passed.
+    Deadline,
+    /// A streaming consumer returned `Ok(false)`.
+    ConsumerClosed,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CaramelTiming {
+    pub prep_ms: f64,
+    pub prefill_ms: f64,
+    pub flow_ms: f64,
+    pub lm_ms: f64,
+    pub vocoder_ms: f64,
+    pub score_ms: f64,
+    pub master_ms: f64,
+    pub ttfa_ms: f64,
+}
+
+/// One synthesis result. `pcm` is 48 kHz mono; streamed results deliver audio through the
+/// callback instead and leave `pcm` empty.
+#[derive(Debug, Clone)]
+pub struct CaramelResult {
+    pub pcm: Vec<f32>,
+    pub sample_rate: u32,
+    pub timing: CaramelTiming,
+    /// Winning take of a buffered request (`None` for a single take).
+    pub best: Option<usize>,
+    pub patches: usize,
+    pub stop: CaramelStop,
+}
+
+/// A finished take with its decoded, unmastered waveform.
+#[derive(Debug, Clone)]
+pub struct DecodedTake {
+    pub patches: Vec<f32>,
+    pub stopped: bool,
+    pub wav: Vec<f32>,
+}
+
+/// The CPU engine: the parity oracle and the `--cpu` fallback.
+pub struct CaramelCpu {
+    weights: std::sync::Arc<crate::caramel::weights::CaramelWeights>,
+    model: CaramelModel,
+    vocoder: crate::caramel::vocoder::Vocoder,
+    tokenizer: crate::caramel::tokenize::CaramelTokenizer,
+    ffmpeg: Option<std::path::PathBuf>,
+    ref_vecs: Vec<Vec<f64>>,
+}
+
+impl CaramelCpu {
+    pub fn load(dir: &std::path::Path) -> Result<Self> {
+        let weights = std::sync::Arc::new(crate::caramel::weights::CaramelWeights::open(dir)?);
+        let model = CaramelModel::new(std::sync::Arc::clone(&weights));
+        let vocoder = crate::caramel::vocoder::Vocoder::load(&weights)?;
+        let tokenizer = crate::caramel::tokenize::CaramelTokenizer::from_dir(dir)?;
+        let mut ref_vecs = Vec::new();
+        for v in 0..crate::caramel::CARAMEL_VOICES.len() {
+            ref_vecs.push(crate::caramel::score::reference_vector(&weights.voice_tensor(v, "vec")?.as_f32()?));
+        }
+        Ok(Self { weights, model, vocoder, tokenizer, ffmpeg: crate::caramel::master::find_ffmpeg(), ref_vecs })
+    }
+
+    /// Text to token ids for a tone (BOS, chunks, pause tags, `AUDIO_START`).
+    pub fn encode(&self, text: &str, tone: &str) -> Result<Vec<u32>> {
+        crate::caramel::encode_text(&self.tokenizer, text, tone)
+    }
+
+    /// Buffered synthesis: `best_of` takes, scored, the winner vocoded and mastered to −16 LUFS.
+    pub fn generate(&mut self, req: &CaramelRequest) -> Result<CaramelResult> {
+        let (takes, decoded, mut timing, best) = self.generate_inner(req)?;
+        let t = Instant::now();
+        let pcm = crate::caramel::master::master_audio(&decoded[best].wav, 48_000, crate::caramel::master::TARGET_LUFS, self.ffmpeg.as_deref());
+        timing.master_ms = t.elapsed().as_secs_f64() * 1e3;
+        let patches = decoded[best].patches.len() / 256;
+        Ok(CaramelResult { pcm, sample_rate: 48_000, timing, best: (takes.len() > 1).then_some(best), patches, stop: stop_of(&takes[best], patches, req) })
+    }
+
+    /// Like [`Self::generate`] but the winner's unmastered vocoder output is returned as `pcm`.
+    pub fn generate_unmastered(&mut self, req: &CaramelRequest) -> Result<CaramelResult> {
+        let (takes, decoded, timing, best) = self.generate_inner(req)?;
+        let patches = decoded[best].patches.len() / 256;
+        Ok(CaramelResult { pcm: decoded[best].wav.clone(), sample_rate: 48_000, timing, best: (takes.len() > 1).then_some(best), patches, stop: stop_of(&takes[best], patches, req) })
+    }
+
+    fn generate_inner(&mut self, req: &CaramelRequest) -> Result<(Vec<Take>, Vec<DecodedTake>, CaramelTiming, usize)> {
+        let (_, noise) = self.noise_for(req, req.best_of.clamp(1, 4))?;
+        let deadline = req.deadline.map(|d| Instant::now() + d);
+        let (takes, tt) = run_takes_timed(&self.model, &req.text_ids, req.voice, &noise, req.steps, &req.schedule, req.max_patches, deadline, req.cancel.as_deref())?;
+        let t = Instant::now();
+        let decoded: Vec<DecodedTake> = takes
+            .iter()
+            .map(|tk| Ok(DecodedTake { patches: tk.patches.clone(), stopped: tk.stopped, wav: self.vocoder.decode(&tk.patches, None)? }))
+            .collect::<Result<_>>()?;
+        let vocoder_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let cands: Vec<crate::caramel::score::ScoreCandidate> = decoded.iter().map(|d| crate::caramel::score::ScoreCandidate { patches: &d.patches, wav: &d.wav, stopped: d.stopped }).collect();
+        let best = crate::caramel::score::score_candidates(&cands, &self.ref_vecs[req.voice], 48_000);
+        let score_ms = t.elapsed().as_secs_f64() * 1e3;
+        let timing = CaramelTiming {
+            prep_ms: tt.prefill_ms,
+            prefill_ms: tt.prefill_ms,
+            flow_ms: tt.flow_ms,
+            lm_ms: tt.lm_ms,
+            vocoder_ms,
+            score_ms,
+            master_ms: 0.0,
+            ttfa_ms: 0.0,
+        };
+        Ok((takes, decoded, timing, best))
+    }
+
+    /// Streaming synthesis: one take, unmastered vocoder output in whole-patch chunks of
+    /// `chunk_frames` (at least one patch) through `on_chunk`; `Ok(false)` stops early.
+    pub fn stream<F: FnMut(&[f32]) -> Result<bool>>(&mut self, req: &CaramelRequest, mut on_chunk: F) -> Result<CaramelResult> {
+        let start = Instant::now();
+        let one = CaramelRequest { best_of: 1, steps: if req.steps == 0 { 7 } else { req.steps }, ..req.clone() };
+        let (_, noise) = self.noise_for(&one, 1)?;
+        let deadline = one.deadline.map(|d| Instant::now() + d);
+        let (takes, tt) = match run_takes_timed(&self.model, &one.text_ids, one.voice, &noise, one.steps, &one.schedule, one.max_patches, deadline, one.cancel.as_deref()) {
+            Ok(v) => v,
+            Err(e) if e.to_string() == "cancelled" => return Ok(self.early_stop(CaramelStop::Cancelled, start)),
+            Err(e) if e.to_string() == "deadline exceeded" => return Ok(self.early_stop(CaramelStop::Deadline, start)),
+            Err(e) => return Err(e),
+        };
+        let take = &takes[0];
+        let patches = take.patches.len() / 256;
+        let per_chunk = (one.chunk_frames.max(4) / 4).min(patches.max(1)); // patches per chunk
+        let mut state = crate::caramel::vocoder::VocoderState::new(&self.vocoder.weights);
+        let mut vocoder_ms = 0.0;
+        let mut ttfa_ms = 0.0;
+        let mut sent = 0;
+        let mut stop = stop_of(take, patches, &one);
+        while sent < patches {
+            let n = per_chunk.min(patches - sent);
+            let t = Instant::now();
+            let wav = self.vocoder.decode(&take.patches[sent * 256..(sent + n) * 256], Some(&mut state))?;
+            vocoder_ms += t.elapsed().as_secs_f64() * 1e3;
+            if ttfa_ms == 0.0 {
+                ttfa_ms = start.elapsed().as_secs_f64() * 1e3;
+            }
+            sent += n;
+            if !on_chunk(&wav)? {
+                stop = CaramelStop::ConsumerClosed;
+                break;
+            }
+        }
+        Ok(CaramelResult {
+            pcm: Vec::new(),
+            sample_rate: 48_000,
+            timing: CaramelTiming { prefill_ms: tt.prefill_ms, prep_ms: tt.prefill_ms, flow_ms: tt.flow_ms, lm_ms: tt.lm_ms, vocoder_ms, ttfa_ms, ..Default::default() },
+            best: None,
+            patches: sent,
+            stop,
+        })
+    }
+
+    fn early_stop(&self, stop: CaramelStop, start: Instant) -> CaramelResult {
+        CaramelResult { pcm: Vec::new(), sample_rate: 48_000, timing: CaramelTiming { ttfa_ms: start.elapsed().as_secs_f64() * 1e3, ..Default::default() }, best: None, patches: 0, stop }
+    }
+
+    fn noise_for(&self, req: &CaramelRequest, best_of: usize) -> Result<(usize, Vec<Vec<f32>>)> {
+        let ref_len = self.weights.voice_len(req.voice)?;
+        let plan = crate::caramel::config::plan(req.text_ids.len(), ref_len, req.max_patches, self.weights.cfg.max_length)?;
+        Ok((plan.cap, inject_or_draw_noise(req.seed, best_of, plan.cap, None)))
+    }
+}
+
+fn stop_of(take: &Take, patches: usize, req: &CaramelRequest) -> CaramelStop {
+    if take.stopped { CaramelStop::Eos } else if req.max_patches > 0 && patches >= req.max_patches { CaramelStop::MaxPatches } else { CaramelStop::MaxPatches }
 }

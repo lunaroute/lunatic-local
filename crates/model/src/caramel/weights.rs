@@ -16,11 +16,15 @@ impl<'a> TensorRef<'a> {
         self.shape.iter().product()
     }
 
-    pub fn as_f32(&self) -> Result<&'a [f32]> {
+    /// F32 values: borrowed when the tensor is 4-byte aligned, else copied.
+    pub fn as_f32(&self) -> Result<std::borrow::Cow<'a, [f32]>> {
         if self.dtype != Dtype::F32 {
             anyhow::bail!("expected F32 tensor, got {:?}", self.dtype);
         }
-        bytemuck::try_cast_slice(self.bytes).map_err(|_| anyhow::anyhow!("F32 tensor is not 4-byte aligned"))
+        Ok(match bytemuck::try_cast_slice(self.bytes) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => std::borrow::Cow::Owned(self.bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()),
+        })
     }
 
     pub fn as_bf16(&self) -> Result<&'a [u8]> {

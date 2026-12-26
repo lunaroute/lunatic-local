@@ -22,7 +22,7 @@ fn dir() -> std::path::PathBuf {
 #[ignore = "needs CARAMEL_DIR"]
 fn prefill_matches_reference() -> Result<()> {
     let w = CaramelWeights::open(&dir())?;
-    let m = CaramelModel::new(&w.cfg, &w);
+    let m = CaramelModel::new(std::sync::Arc::new(w));
     let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fx("prefill.json"))?)?;
     for (vi, voice) in ["caramel-2-female", "caramel-2-male"].iter().enumerate() {
         let info = &meta["voices"][voice];
@@ -45,7 +45,7 @@ fn prefill_matches_reference() -> Result<()> {
 #[ignore = "needs CARAMEL_DIR"]
 fn velocity_matches_reference() -> Result<()> {
     let w = CaramelWeights::open(&dir())?;
-    let m = CaramelModel::new(&w.cfg, &w);
+    let m = CaramelModel::new(std::sync::Arc::new(w));
     let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fx("prefill.json"))?)?;
     let voice = &meta["voices"]["caramel-2-female"];
     let mut ids: Vec<u32> = voice["text_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
@@ -71,7 +71,7 @@ fn velocity_matches_reference() -> Result<()> {
 #[ignore = "needs CARAMEL_DIR"]
 fn ar_step_matches_reference() -> Result<()> {
     let w = CaramelWeights::open(&dir())?;
-    let m = CaramelModel::new(&w.cfg, &w);
+    let m = CaramelModel::new(std::sync::Arc::new(w));
     let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fx("prefill.json"))?)?;
     let voice = &meta["voices"]["caramel-2-female"];
     let mut ids: Vec<u32> = voice["text_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();

@@ -4,9 +4,8 @@
 use crate::caramel::{config::CaramelConfig, tables, weights::CaramelWeights};
 use anyhow::{ensure, Context, Result};
 
-pub struct CaramelModel<'w> {
-    pub cfg: &'w CaramelConfig,
-    w: &'w CaramelWeights,
+pub struct CaramelModel {
+    weights: std::sync::Arc<CaramelWeights>,
     taps: std::cell::RefCell<Option<PrefillTaps>>,
 }
 
@@ -75,9 +74,13 @@ fn par_rows<T: Send>(v: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + 
     });
 }
 
-impl<'w> CaramelModel<'w> {
-    pub fn new(cfg: &'w CaramelConfig, w: &'w CaramelWeights) -> Self {
-        Self { cfg, w, taps: std::cell::RefCell::new(None) }
+impl CaramelModel {
+    pub fn new(weights: std::sync::Arc<CaramelWeights>) -> Self {
+        Self { weights, taps: std::cell::RefCell::new(None) }
+    }
+
+    pub fn cfg(&self) -> &CaramelConfig {
+        &self.weights.cfg
     }
 
     /// Intermediates of the last prefill (parity tests).
@@ -87,11 +90,11 @@ impl<'w> CaramelModel<'w> {
 
     /// BF16 bytes of a model tensor (zero-copy view into the safetensors mmap).
     fn bf16(&self, name: &str) -> Result<&[u8]> {
-        Ok(self.w.tensor(name)?.as_bf16()?)
+        Ok(self.weights.tensor(name)?.as_bf16()?)
     }
 
     fn rows(&self, name: &str) -> Result<usize> {
-        Ok(self.w.tensor(name)?.shape[0])
+        Ok(self.weights.tensor(name)?.shape[0])
     }
 
     /// BF16 bias vector as F32.
@@ -303,9 +306,9 @@ impl<'w> CaramelModel<'w> {
     /// last call are kept in [`Self::taps`] for parity tests.
     pub fn prefill(&self, text_ids: &[u32], voice: usize) -> Result<PrefillState> {
         let mut taps: Vec<Vec<f32>> = Vec::new();
-        let cfg = self.cfg;
+        let cfg = &self.weights.cfg;
         let b = &cfg.backbone;
-        let ref_len = self.w.voice_len(voice)?;
+        let ref_len = self.weights.voice_len(voice)?;
         let plan = crate::caramel::config::plan(text_ids.len(), ref_len, 0, cfg.max_length)?;
         let (l, prefix_len, cache_len) = (text_ids.len(), plan.prefix_len, plan.cache_len);
         let cap = plan.cap;
@@ -321,7 +324,7 @@ impl<'w> CaramelModel<'w> {
         }
         // Voice prefix K/V go to the front of the cache; text follows at `ref_len..prefix_len`.
         let voice_kv = |part: &str| -> Result<Vec<f32>> {
-            let t = self.w.voice_tensor(voice, part)?;
+            let t = self.weights.voice_tensor(voice, part)?;
             let bytes = t.as_bf16()?;
             Ok((0..t.len()).map(|i| bf16_at(bytes, i)).collect())
         };
@@ -384,20 +387,20 @@ impl<'w> CaramelModel<'w> {
 
     /// `mu = concat(lm_to_dit_proj(lm_h), res_to_dit_proj(res_h))`, shape `[2 * 1024]`.
     pub fn mu(&self, lm_h: &[f32], res_h: &[f32]) -> Result<Vec<f32>> {
-        let mut mu = Vec::with_capacity(2 * self.cfg.flow.hidden_size);
-        mu.extend(self.linear1(lm_h, self.cfg.backbone.hidden_size, "lm_to_dit_proj.weight", "lm_to_dit_proj.bias")?);
-        mu.extend(self.linear1(res_h, self.cfg.backbone.hidden_size, "res_to_dit_proj.weight", "res_to_dit_proj.bias")?);
+        let mut mu = Vec::with_capacity(2 * self.weights.cfg.flow.hidden_size);
+        mu.extend(self.linear1(lm_h, self.weights.cfg.backbone.hidden_size, "lm_to_dit_proj.weight", "lm_to_dit_proj.bias")?);
+        mu.extend(self.linear1(res_h, self.weights.cfg.backbone.hidden_size, "res_to_dit_proj.weight", "res_to_dit_proj.bias")?);
         Ok(mu)
     }
 
     /// Voice prefix length in tokens (number of cached reference tokens).
     pub fn voice_len(&self, voice: usize) -> Result<usize> {
-        self.w.voice_len(voice)
+        self.weights.voice_len(voice)
     }
 
     /// `estimator.cond_proj` on one patch: `[4*1024]`.
     pub fn cond_projection(&self, cond: &[f32]) -> Result<Vec<f32>> {
-        let h = self.cfg.flow.hidden_size;
+        let h = self.weights.cfg.flow.hidden_size;
         let mut out = vec![0.0; 4 * h];
         self.linear(&mut out, 4, cond, 64, "estimator.cond_proj.weight", Some("estimator.cond_proj.bias"))?;
         Ok(out)
@@ -405,7 +408,7 @@ impl<'w> CaramelModel<'w> {
 
     /// Flow-time embeddings for every step of the schedule (`t_embs[j]`, each `[hidden]`).
     pub fn time_table(&self, steps: usize, schedule: &str) -> Result<Vec<Vec<f32>>> {
-        let h = self.cfg.flow.hidden_size;
+        let h = self.weights.cfg.flow.hidden_size;
         let mlp = |x: &[f32], p: &str| -> Result<Vec<f32>> {
             let mut a = vec![0.0; h];
             self.linear(&mut a, 1, x, h, &format!("{p}.linear_1.weight"), Some(&format!("{p}.linear_1.bias")))?;
@@ -428,7 +431,7 @@ impl<'w> CaramelModel<'w> {
 
     /// Positive-branch flow velocity for one noisy patch (the negative branch shares `x`).
     pub fn velocity(&self, x: &[f32], mu: &[f32], t_emb: &[f32], cond: &[f32]) -> Result<Vec<f32>> {
-        let f = &self.cfg.flow;
+        let f = &self.weights.cfg.flow;
         let h = f.hidden_size;
         let p = 4 * 64;
         let mut xp = vec![0.0; 4 * h];
@@ -440,13 +443,13 @@ impl<'w> CaramelModel<'w> {
         seq[7 * h..11 * h].copy_from_slice(&xp);
         let mut kc = vec![0.0; 11 * KV_DIM];
         let mut vc = vec![0.0; 11 * KV_DIM];
-        let (cos, sin) = tables::rope_table(64, HD, self.cfg.backbone.rope_theta, &self.cfg.backbone.rope_short_factor)?;
+        let (cos, sin) = tables::rope_table(64, HD, self.weights.cfg.backbone.rope_theta, &self.weights.cfg.backbone.rope_short_factor)?;
         let slots: Vec<usize> = (0..11).collect();
         for layer in 0..f.num_layers {
-            self.block(&format!("estimator.decoder.layers.{layer}"), &mut seq, 11, h, f.intermediate_size, self.cfg.eps(f),
+            self.block(&format!("estimator.decoder.layers.{layer}"), &mut seq, 11, h, f.intermediate_size, self.weights.cfg.eps(f),
                        Some((&cos, &sin)), &slots, false, &mut kc, &mut vc)?;
         }
-        self.final_norm(&mut seq, 11, h, "estimator.decoder.norm.weight", self.cfg.eps(f))?;
+        self.final_norm(&mut seq, 11, h, "estimator.decoder.norm.weight", self.weights.cfg.eps(f))?;
         let mut vel = vec![0.0; p];
         self.linear(&mut vel, 4, &seq[7 * h..11 * h], h, "estimator.out_proj.weight", Some("estimator.out_proj.bias"))?;
         Ok(vel)
@@ -454,7 +457,7 @@ impl<'w> CaramelModel<'w> {
 
     /// Patch encoder + `enc_to_lm_proj`: the LM input embedding for one predicted patch `[4*64]`.
     pub fn patch_embedding(&self, pred: &[f32]) -> Result<Vec<f32>> {
-        let e = &self.cfg.encoder;
+        let e = &self.weights.cfg.encoder;
         let h = e.hidden_size;
         let mut feat = vec![0.0; 4 * h];
         self.linear(&mut feat, 4, pred, 64, "feat_encoder.in_proj.weight", Some("feat_encoder.in_proj.bias"))?;
@@ -466,43 +469,43 @@ impl<'w> CaramelModel<'w> {
         seq[h..].copy_from_slice(&feat);
         let mut kc = vec![0.0; 5 * KV_DIM];
         let mut vc = vec![0.0; 5 * KV_DIM];
-        let (cos, sin) = tables::rope_table(64, HD, self.cfg.backbone.rope_theta, &self.cfg.backbone.rope_short_factor)?;
+        let (cos, sin) = tables::rope_table(64, HD, self.weights.cfg.backbone.rope_theta, &self.weights.cfg.backbone.rope_short_factor)?;
         let slots: Vec<usize> = (0..5).collect();
         for layer in 0..e.num_layers {
-            self.block(&format!("feat_encoder.encoder.layers.{layer}"), &mut seq, 5, h, e.intermediate_size, self.cfg.eps(e),
+            self.block(&format!("feat_encoder.encoder.layers.{layer}"), &mut seq, 5, h, e.intermediate_size, self.weights.cfg.eps(e),
                        Some((&cos, &sin)), &slots, false, &mut kc, &mut vc)?;
         }
-        self.final_norm(&mut seq, 5, h, "feat_encoder.encoder.norm.weight", self.cfg.eps(e))?;
+        self.final_norm(&mut seq, 5, h, "feat_encoder.encoder.norm.weight", self.weights.cfg.eps(e))?;
         self.linear1(&seq[..h], h, "enc_to_lm_proj.weight", "enc_to_lm_proj.bias")
     }
 
     fn fsq(&self, x: &[f32]) -> Result<Vec<f32>> {
-        let mut h = vec![0.0; self.cfg.fsq_dim];
-        self.linear(&mut h, 1, x, self.cfg.backbone.hidden_size, "fsq_layer.in_proj.weight", Some("fsq_layer.in_proj.bias"))?;
+        let mut h = vec![0.0; self.weights.cfg.fsq_dim];
+        self.linear(&mut h, 1, x, self.weights.cfg.backbone.hidden_size, "fsq_layer.in_proj.weight", Some("fsq_layer.in_proj.bias"))?;
         // Codes are BF16 in the reference (`round(tanh(h)*9)/9` computed in BF16).
-        let s = self.cfg.fsq_scale;
+        let s = self.weights.cfg.fsq_scale;
         for v in h.iter_mut() {
             *v = tables::rounds_to_bf16((((*v).tanh() * s).round() / s).clamp(-1.0, 1.0));
         }
-        let mut out = vec![0.0; self.cfg.backbone.hidden_size];
-        self.linear(&mut out, 1, &h, self.cfg.fsq_dim, "fsq_layer.out_proj.weight", Some("fsq_layer.out_proj.bias"))?;
+        let mut out = vec![0.0; self.weights.cfg.backbone.hidden_size];
+        self.linear(&mut out, 1, &h, self.weights.cfg.fsq_dim, "fsq_layer.out_proj.weight", Some("fsq_layer.out_proj.bias"))?;
         Ok(out)
     }
 
     fn stop_logits(&self, lm_h: &[f32]) -> Result<Vec<f32>> {
-        let mut h = vec![0.0; self.cfg.backbone.hidden_size];
-        self.linear(&mut h, 1, lm_h, self.cfg.backbone.hidden_size, "stop_proj.weight", Some("stop_proj.bias"))?;
+        let mut h = vec![0.0; self.weights.cfg.backbone.hidden_size];
+        self.linear(&mut h, 1, lm_h, self.weights.cfg.backbone.hidden_size, "stop_proj.weight", Some("stop_proj.bias"))?;
         for v in h.iter_mut() {
             *v = *v / (1.0 + (-*v).exp());
         }
         let mut out = vec![0.0; 2];
-        self.linear(&mut out, 1, &h, self.cfg.backbone.hidden_size, "stop_head.weight", None)?;
+        self.linear(&mut out, 1, &h, self.weights.cfg.backbone.hidden_size, "stop_head.weight", None)?;
         Ok(out)
     }
 
     /// One autoregressive step at `pos = prefix_len + i` for one take.
     pub fn ar_step(&self, st: &mut PrefillState, pred: &[f32], pos: usize) -> Result<ArStep> {
-        let cfg = self.cfg;
+        let cfg = &self.weights.cfg;
         let b = &cfg.backbone;
         let hidden = b.hidden_size;
         let stop_logits = self.stop_logits(&st.lm_h)?;
