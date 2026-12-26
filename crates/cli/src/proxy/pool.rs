@@ -176,7 +176,7 @@ impl Pools {
     pub(crate) async fn acquire(&self, entry: &Entry, deadline: Instant) -> LeaseResult {
         let key = owner_key(&self.reg, &entry.group);
         let Some(owner) = self.owners.get(&key).cloned() else {
-            return Err(Problem(
+            return Err(Problem::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "proxy model group is unavailable".to_string(),
             ));
@@ -194,11 +194,11 @@ impl Pools {
             })
             .is_err()
         {
-            return Err(Problem(StatusCode::SERVICE_UNAVAILABLE, "proxy pool is stopped".to_string()));
+            return Err(Problem::new(StatusCode::SERVICE_UNAVAILABLE, "proxy pool is stopped".to_string()));
         }
         let result = reply_rx.await;
         cancel.armed = false;
-        result.map_err(|_| Problem(StatusCode::SERVICE_UNAVAILABLE, "proxy pool is stopped".to_string()))?
+        result.map_err(|_| Problem::new(StatusCode::SERVICE_UNAVAILABLE, "proxy pool is stopped".to_string()))?
     }
 
     /// Stop admission, cancel launches, allow live leases their grace then join every owner.
@@ -619,7 +619,7 @@ impl Owner {
         match command {
             Command::Acquire { seq, group, model, deadline, reply } => {
                 if self.shutting_down || matches!(self.state, State::Blocked) {
-                    let _ = reply.send(Err(Problem(
+                    let _ = reply.send(Err(Problem::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "proxy pool is not accepting requests".to_string(),
                     )));
@@ -833,7 +833,7 @@ impl Owner {
                 continue;
             }
             if waiter.deadline <= now {
-                let _ = waiter.reply.send(Err(Problem(
+                let _ = waiter.reply.send(Err(Problem::new(
                     StatusCode::GATEWAY_TIMEOUT,
                     "timed out waiting for proxy model".to_string(),
                 )));
@@ -848,7 +848,7 @@ impl Owner {
         let mut kept = VecDeque::new();
         while let Some(waiter) = self.waiters.pop_front() {
             if waiter.group == group {
-                let _ = waiter.reply.send(Err(Problem(status, message.to_string())));
+                let _ = waiter.reply.send(Err(Problem::new(status, message.to_string())));
             } else {
                 kept.push_back(waiter);
             }
@@ -858,13 +858,13 @@ impl Owner {
 
     fn reject_all(&mut self, status: StatusCode, message: &str) {
         while let Some(waiter) = self.waiters.pop_front() {
-            let _ = waiter.reply.send(Err(Problem(status, message.to_string())));
+            let _ = waiter.reply.send(Err(Problem::new(status, message.to_string())));
         }
     }
 
     fn grant(&mut self, resident: &mut Resident, waiter: Waiter) {
         let Some(live) = resident.live.get(&waiter.model) else {
-            let _ = waiter.reply.send(Err(Problem(
+            let _ = waiter.reply.send(Err(Problem::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("model '{}' is not a member of group '{}'", waiter.model, resident.group),
             )));
@@ -1290,7 +1290,7 @@ groups:
         wait_phase(&pools, "coding", Phase::Draining).await;
         let later_a = enqueue(&pools, &fx.entry("qwen4"), deadline(8000)).await;
         let expired = expect_problem(tokio::time::timeout(Duration::from_secs(5), b).await.unwrap().unwrap());
-        assert_eq!(expired.0, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(expired.status, StatusCode::GATEWAY_TIMEOUT);
         let later_a_lease =
             expect_lease(tokio::time::timeout(Duration::from_secs(15), later_a).await.unwrap().unwrap());
         assert_eq!(later_a_lease.addr, l1.addr, "later A admitted while original A lease is open");
@@ -1318,8 +1318,8 @@ groups:
             expect_problem(tokio::time::timeout(Duration::from_secs(15), w).await.unwrap().unwrap());
         let failed_c =
             expect_problem(tokio::time::timeout(Duration::from_secs(15), c).await.unwrap().unwrap());
-        assert_eq!(failed_w.0, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(failed_c.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failed_w.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failed_c.status, StatusCode::SERVICE_UNAVAILABLE);
         let flint =
             expect_lease(tokio::time::timeout(Duration::from_secs(15), f).await.unwrap().unwrap());
         wait_phase(&pools, "reasoning", Phase::Loaded).await;
@@ -1362,7 +1362,7 @@ groups:
         for waiter in [w1, w2, c1] {
             let problem =
                 expect_problem(tokio::time::timeout(Duration::from_secs(15), waiter).await.unwrap().unwrap());
-            assert_eq!(problem.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(problem.status, StatusCode::SERVICE_UNAVAILABLE);
         }
         wait_phase(&pools, "audio", Phase::Failed).await;
         for id in ["whisper", "cohere"] {
@@ -1402,7 +1402,7 @@ groups:
         l1.suspect();
         let problem =
             expect_problem(tokio::time::timeout(Duration::from_secs(10), queued).await.unwrap().unwrap());
-        assert_eq!(problem.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.status, StatusCode::SERVICE_UNAVAILABLE);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(fixtures::event_count(fx.control.path(), "qwen4", "exit"), 0);
         drop(l1);
@@ -1506,7 +1506,7 @@ groups:
         fixtures::wait_event(fx.control.path(), "hy-mt3", "exit").await;
         let problem =
             expect_problem(tokio::time::timeout(Duration::from_secs(10), tts_waiter).await.unwrap().unwrap());
-        assert_eq!(problem.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.status, StatusCode::SERVICE_UNAVAILABLE);
         tokio::time::sleep(Duration::from_millis(100)).await;
         for id in ["whisper", "cohere", "tts"] {
             assert_eq!(fixtures::event_count(fx.control.path(), id, "exit"), 0);
@@ -1560,7 +1560,7 @@ groups:
         tokio::time::timeout(Duration::from_secs(15), pools.shutdown()).await.unwrap();
         for waiter in [w, c, f] {
             let problem = expect_problem(waiter.await.unwrap());
-            assert_eq!(problem.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(problem.status, StatusCode::SERVICE_UNAVAILABLE);
         }
         assert_eq!(
             fixtures::remaining_children(fx.control.path()),
@@ -1610,7 +1610,7 @@ groups:
         let problem = expect_problem(
             tokio::time::timeout(Duration::from_secs(15), waiting).await.unwrap().unwrap(),
         );
-        assert_eq!(problem.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(fixtures::start_pids(fx.control.path(), "qwen4").len(), 1);
         assert_eq!(fixtures::start_pids(fx.control.path(), "flint").len(), 0);
         assert_eq!(fixtures::remaining_children(fx.control.path()), 0);
@@ -1619,7 +1619,7 @@ groups:
         let blocked = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match pools.acquire(&fx.entry("qwen4"), deadline(2000)).await {
-                    Err(problem) if problem.0 == StatusCode::SERVICE_UNAVAILABLE => {
+                    Err(problem) if problem.status == StatusCode::SERVICE_UNAVAILABLE => {
                         later = Some(problem);
                         break;
                     }

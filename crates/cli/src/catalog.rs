@@ -427,9 +427,9 @@ impl ModelSpec {
         matches!(self.arch, "qwen35" | "qwen35moe") && tp == 1 && CUDA_HW.contains(&hw_id)
     }
 
-    /// False for the speaker diariser, which labels who spoke when and produces no text.
+    /// False for the speaker diariser and the speaker embedder, which produce no text.
     pub fn transcribes(&self) -> bool {
-        self.arch != "nemotron3_diarization"
+        !matches!(self.arch, "nemotron3_diarization" | "ecapa_tdnn_speaker")
     }
 }
 
@@ -1541,6 +1541,28 @@ pub const MODELS: &[ModelSpec] = &[
         }],
     },
     ModelSpec {
+        id: "speechbrain-ecapa-voxceleb",
+        name: "SpeechBrain ECAPA-TDNN (Voice ID)",
+        kind: ModelKind::Asr,
+        arch: "ecapa_tdnn_speaker",
+        params: "80-bin fbank + ECAPA-TDNN (192-d speaker embedding)",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.08,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "speaker embeddings and stateless voiceprint identification only, does not transcribe: pure-CPU 80-bin fbank + ECAPA-TDNN (embed-voice, identify-voice, serve <spk_dir>, --speaker-model)",
+        quants: &[QuantEntry {
+            name: "f16",
+            weights_gib: 0.085,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: ALL_HW_PLUS_CPU,
+            notes: "speaker embedder only, use with embed-voice / identify-voice / serve <spk_dir> or --speaker-model; pure CPU on any target",
+        }],
+    },
+    ModelSpec {
         id: "qwen3-tts-12hz-0.6b-base",
         name: "Qwen3-TTS-12Hz 0.6B Base",
         kind: ModelKind::Tts,
@@ -1886,14 +1908,15 @@ mod tests {
         let rows = hw["models"]["asr"].as_array().unwrap();
         assert_eq!(
             rows.len(),
-            4,
-            "Cohere Nano/Full and Whisper Large v3 / Turbo should be advertised on x86-cpu"
+            5,
+            "Cohere Nano/Full, Whisper Large v3 / Turbo and the Voice ID embedder should be advertised on x86-cpu"
         );
         assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
         assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
         assert_eq!(rows[2]["id"], "whisper-large-v3-turbo");
         assert_eq!(rows[3]["id"], "whisper-large-v3");
-        for row in rows {
+        assert_eq!(rows[4]["id"], "speechbrain-ecapa-voxceleb");
+        for row in rows.iter().filter(|r| r["id"] != "speechbrain-ecapa-voxceleb") {
             let qs = row["quantizations"].as_array().unwrap();
             assert_eq!(qs.len(), 7);
             let names: Vec<&str> = qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
@@ -2025,7 +2048,7 @@ mod tests {
         assert_eq!(hw.len(), 1);
         assert_eq!(hw[0]["id"], "apple-silicon");
         assert!(hw[0]["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 6);
+        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 7);
     }
 
     #[test]
@@ -2036,12 +2059,18 @@ mod tests {
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
             if hw.id == "x86-cpu" {
-                assert_eq!(rows.len(), 4, "x86-cpu");
+                assert_eq!(rows.len(), 5, "x86-cpu");
                 assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
                 assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
                 assert_eq!(rows[2]["id"], "whisper-large-v3-turbo");
                 assert_eq!(rows[3]["id"], "whisper-large-v3");
+                assert_eq!(rows[4]["id"], "speechbrain-ecapa-voxceleb");
                 for row in rows {
+                    if row["id"] == "speechbrain-ecapa-voxceleb" {
+                        assert_eq!(row["quantizations"].as_array().unwrap().len(), 1);
+                        assert_eq!(row["transcribes"], false);
+                        continue;
+                    }
                     assert_eq!(row["quantizations"].as_array().unwrap().len(), 7);
                     assert_eq!(
                         row["supports_translate"],
@@ -2051,11 +2080,13 @@ mod tests {
                 continue;
             }
             let has_30b = CUDA_HW.contains(&hw.id) || matches!(hw.id, "amd-rdna-apu" | "amd-rdna-dgpu");
-            let expected = if has_30b { 6 } else { 5 } + usize::from(DIAR_HW.contains(&hw.id));
+            let expected = if has_30b { 6 } else { 5 }
+                + usize::from(DIAR_HW.contains(&hw.id))
+                + 1;
             assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
-                if id == "nemotron-3-diarization" {
+                if matches!(id, "nemotron-3-diarization" | "speechbrain-ecapa-voxceleb") {
                     continue;
                 }
                 let is_30b = id == "nemotron-3.5-transcribe-30b-a4b";
@@ -2092,9 +2123,32 @@ mod tests {
             } else {
                 assert!(row.is_none(), "{} must not list the diariser", hw.id);
             }
-            for r in rows.iter().filter(|r| r["id"] != "nemotron-3-diarization") {
+            for r in rows.iter().filter(|r| {
+                !matches!(r["id"].as_str(), Some("nemotron-3-diarization" | "speechbrain-ecapa-voxceleb"))
+            }) {
                 assert_eq!(r["transcribes"], true, "{}", r["id"]);
             }
+        }
+    }
+
+    #[test]
+    fn speaker_embedder_is_listed_as_non_transcribing_cpu_row() {
+        for hw in HARDWARE_TARGETS {
+            let filter = CatalogFilter { hardware: Some(hw.id.into()), kind: Some(ModelKind::Asr), json: true, ..Default::default() };
+            let v: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
+            let rows = v["hardware"][0]["models"]["asr"].as_array().unwrap();
+            let row = rows
+                .iter()
+                .find(|r| r["id"] == "speechbrain-ecapa-voxceleb")
+                .unwrap_or_else(|| panic!("{} must list the speaker embedder", hw.id));
+            assert_eq!(row["transcribes"], false);
+            assert_eq!(row["supports_translate"], false);
+            assert_eq!(row["arch"], "ecapa_tdnn_speaker");
+            let qs = row["quantizations"].as_array().unwrap();
+            assert_eq!(qs.len(), 1);
+            assert_eq!(qs[0]["name"], "f16");
+            assert!((qs[0]["weights_gib"].as_f64().unwrap() - 0.085).abs() < 1e-9);
+            assert_eq!(qs[0]["recommended"], true);
         }
     }
 

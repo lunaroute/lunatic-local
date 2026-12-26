@@ -209,7 +209,7 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Response<Body> {
     match *req.method() {
         Method::GET => get(req, &state),
         Method::POST => post(req, state).await,
-        _ => problem_response(Problem(StatusCode::METHOD_NOT_ALLOWED, "method not allowed".to_string())),
+        _ => problem_response(Problem::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed".to_string())),
     }
 }
 
@@ -225,12 +225,12 @@ async fn post(req: Request<Incoming>, state: Arc<State>) -> Response<Body> {
     let (parts, incoming) = req.into_parts();
     let path = parts.uri.path().to_string();
     let Some(limit) = route::limit(&path) else {
-        return problem_response(Problem(StatusCode::NOT_FOUND, "not found".to_string()));
+        return problem_response(Problem::new(StatusCode::NOT_FOUND, "not found".to_string()));
     };
     let request_permit = match state.requests.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            return problem_response(Problem(
+            return problem_response(Problem::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "proxy request capacity is exhausted".to_string(),
             ));
@@ -247,7 +247,7 @@ async fn post(req: Request<Incoming>, state: Arc<State>) -> Response<Body> {
             .and_then(|value| value.parse::<usize>().ok())
     };
     if content_len.is_some_and(|len| len > limit) {
-        return problem_response(Problem(
+        return problem_response(Problem::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!("request body exceeds {limit} bytes"),
         ));
@@ -262,7 +262,7 @@ async fn post(req: Request<Incoming>, state: Arc<State>) -> Response<Body> {
         {
             Some(permit) => Some(permit),
             None => {
-                return problem_response(Problem(
+                return problem_response(Problem::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "proxy upload capacity is exhausted".to_string(),
                 ));
@@ -279,13 +279,13 @@ async fn post(req: Request<Incoming>, state: Arc<State>) -> Response<Body> {
     let body = match Limited::new(incoming, limit).collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(err) if err.downcast_ref::<LengthLimitError>().is_some() => {
-            return problem_response(Problem(
+            return problem_response(Problem::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!("request body exceeds {limit} bytes"),
             ));
         }
         Err(_) => {
-            return problem_response(Problem(
+            return problem_response(Problem::new(
                 StatusCode::BAD_REQUEST,
                 "request body could not be read".to_string(),
             ));
@@ -317,7 +317,7 @@ async fn post(req: Request<Incoming>, state: Arc<State>) -> Response<Body> {
     let upstream_request = match builder.body(Full::new(body)) {
         Ok(request) => request,
         Err(_) => {
-            return problem_response(Problem(
+            return problem_response(Problem::new(
                 StatusCode::BAD_GATEWAY,
                 "proxy child request could not be built".to_string(),
             ));
@@ -327,7 +327,7 @@ async fn post(req: Request<Incoming>, state: Arc<State>) -> Response<Body> {
         Ok(pair) => pair,
         Err(_) => {
             lease.suspect();
-            return problem_response(Problem(
+            return problem_response(Problem::new(
                 StatusCode::BAD_GATEWAY,
                 "proxy child request failed".to_string(),
             ));
@@ -425,5 +425,9 @@ fn json_response(status: StatusCode, value: &Value) -> Response<Body> {
 }
 
 fn problem_response(problem: Problem) -> Response<Body> {
-    json_response(problem.0, &json!({ "error": { "message": problem.1 } }))
+    let error = match problem.code {
+        Some(code) => json!({ "message": problem.message, "code": code }),
+        None => json!({ "message": problem.message }),
+    };
+    json_response(problem.status, &json!({ "error": error }))
 }

@@ -17,6 +17,13 @@ use std::path::Path;
 
 pub mod diar;
 pub mod stream;
+pub mod voice_id;
+pub use voice_id::{
+    inspect_speaker_model, measure_speech_ms, resolve_operating_point, validate_candidates_json,
+    CandidateProfile, CandidateSource, MatchOverrides, RecognitionOutcome, RecognitionResult,
+    SpeakerEmbedding, SpeakerEmbeddingEngine, SpeakerModelInfo, SpeakerRecognizer, VoiceIdError,
+    VoiceIdErrorCode,
+};
 pub use diar::{
     assign_speakers, diarization_support, is_diarizer_dir, speaker_letter, speaker_turns, DiarOptions, DiarResult, DiarTiming,
     Segment, Turn,

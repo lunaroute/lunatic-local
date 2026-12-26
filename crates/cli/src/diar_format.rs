@@ -2,6 +2,7 @@
 //! `Speaker A: ...` text. Pure functions over a `DiarResult`, so they compile on every platform.
 
 use lunatic_asr::stream::join_words;
+use lunatic_asr::voice_id::{DiarAttribution, SpeakerEmbeddingResult, SpeakerIdentity};
 use lunatic_asr::{assign_speakers, speaker_letter, speaker_turns, DiarResult, Task, Turn};
 use model::cohere_asr::{estimate_word_timestamps, is_cjk_char, CohereTiming, WordTimestamp};
 use serde_json::{json, Value};
@@ -205,6 +206,50 @@ fn words_json(l: &Labelled, leading_space_words: bool) -> Vec<Value> {
 
 /// OpenAI's `diarized_json` (`task`, `duration`, `text`, `segments`, `usage`) plus `words` and `speakers`.
 pub fn format_diarized_json(text: &str, tm: &CohereTiming, l: &Labelled) -> String {
+    format_diarized_json_with_voice_id(text, tm, l, None)
+}
+
+/// Append `speaker_identities` / `speaker_embeddings` to a JSON object when Voice ID ran.
+pub(crate) fn voice_id_fields(v: &mut Value, attr: Option<&DiarAttribution>) {
+    let Some(attr) = attr else { return };
+    let obj = v.as_object_mut().expect("json object");
+    if let Some(identities) = &attr.identities {
+        let items: Vec<Value> = identities.iter().map(identity_json).collect();
+        obj.insert("speaker_identities".to_string(), Value::Array(items));
+    }
+    if let Some(embeddings) = &attr.embeddings {
+        let items: Vec<Value> = embeddings.iter().map(embedding_json).collect();
+        obj.insert("speaker_embeddings".to_string(), Value::Array(items));
+    }
+}
+
+fn identity_json(i: &SpeakerIdentity) -> Value {
+    json!({
+        "speaker": i.speaker,
+        "status": i.status.as_str(),
+        "voiceprint_id": i.voiceprint_id,
+        "name": i.name,
+    })
+}
+
+fn embedding_json(e: &SpeakerEmbeddingResult) -> Value {
+    json!({
+        "speaker": e.speaker,
+        "status": e.status.as_str(),
+        "model_key": e.model_key,
+        "dimension": e.dimension,
+        "embedding": e.embedding,
+        "speech_ms": e.speech_ms,
+    })
+}
+
+/// [`format_diarized_json`] with optional top-level `speaker_identities` / `speaker_embeddings`.
+pub fn format_diarized_json_with_voice_id(
+    text: &str,
+    tm: &CohereTiming,
+    l: &Labelled,
+    attr: Option<&DiarAttribution>,
+) -> String {
     let dur = round3(tm.audio_s);
     let segments: Vec<Value> = l
         .turns
@@ -221,7 +266,7 @@ pub fn format_diarized_json(text: &str, tm: &CohereTiming, l: &Labelled) -> Stri
             })
         })
         .collect();
-    json!({
+    let mut v = json!({
         "task": "transcribe",
         "duration": dur,
         "text": text,
@@ -229,8 +274,9 @@ pub fn format_diarized_json(text: &str, tm: &CohereTiming, l: &Labelled) -> Stri
         "usage": { "type": "duration", "seconds": dur },
         "words": words_json(l, false),
         "speakers": l.n_speakers,
-    })
-    .to_string()
+    });
+    voice_id_fields(&mut v, attr);
+    v.to_string()
 }
 
 /// Today's `verbose_json` with a `speaker` on each word, one segment per speaker turn, a top-level `speakers`
@@ -242,6 +288,20 @@ pub fn format_verbose_json_diarized(
     task: Task,
     leading_space_words: bool,
     l: &Labelled,
+) -> String {
+    format_verbose_json_diarized_with_voice_id(text, tm, lang, task, leading_space_words, l, None)
+}
+
+/// [`format_verbose_json_diarized`] with optional top-level `speaker_identities` /
+/// `speaker_embeddings` and `usage.voice_id_ms` when Voice ID ran.
+pub fn format_verbose_json_diarized_with_voice_id(
+    text: &str,
+    tm: &CohereTiming,
+    lang: Option<&str>,
+    task: Task,
+    leading_space_words: bool,
+    l: &Labelled,
+    attr: Option<&DiarAttribution>,
 ) -> String {
     let dur = round3(tm.audio_s);
     let segments: Vec<Value> = l
@@ -258,7 +318,7 @@ pub fn format_verbose_json_diarized(
             })
         })
         .collect();
-    json!({
+    let mut v = json!({
         "task": task.as_str(),
         "language": lang.unwrap_or("auto"),
         "duration": dur,
@@ -277,8 +337,17 @@ pub fn format_verbose_json_diarized(
             "tokens": tm.n_tokens,
             "diar_ms": (l.diar_ms * 100.0).round() / 100.0,
         }
-    })
-    .to_string()
+    });
+    if let Some(attr) = attr {
+        if let Some(usage) = v.get_mut("usage").and_then(Value::as_object_mut) {
+            usage.insert(
+                "voice_id_ms".to_string(),
+                json!((attr.voice_id_ms * 100.0).round() / 100.0),
+            );
+        }
+    }
+    voice_id_fields(&mut v, attr);
+    v.to_string()
 }
 
 /// `Speaker A: <turn text>` paragraphs separated by a blank line.
@@ -294,6 +363,7 @@ pub fn format_speaker_text(l: &Labelled) -> String {
 mod tests {
     use super::*;
     use crate::asr_http::format_transcription_response_with_opts;
+    use lunatic_asr::voice_id::{EmbeddingStatus, RecognitionOutcome};
     use lunatic_asr::{DiarTiming, Segment};
     use lunatic_asr::assign_speakers;
     use std::collections::BTreeSet;
@@ -645,6 +715,202 @@ mod tests {
         let (tm, d) = two_speaker_case();
         let l = label_words("hello there hi back", &tm, &d);
         assert_eq!(format_speaker_text(&l), "Speaker A: hello there\n\nSpeaker B: hi back");
+    }
+
+    fn attribution(identities: bool, embeddings: bool, voice_id_ms: f64) -> DiarAttribution {
+        DiarAttribution {
+            identities: identities.then(|| {
+                vec![
+                    SpeakerIdentity {
+                        speaker: "A".into(),
+                        status: RecognitionOutcome::Matched,
+                        voiceprint_id: Some("p1".into()),
+                        name: Some("Alex".into()),
+                    },
+                    SpeakerIdentity {
+                        speaker: "B".into(),
+                        status: RecognitionOutcome::Ambiguous,
+                        voiceprint_id: None,
+                        name: None,
+                    },
+                ]
+            }),
+            embeddings: embeddings.then(|| {
+                vec![
+                    SpeakerEmbeddingResult {
+                        speaker: "A".into(),
+                        status: EmbeddingStatus::Ok,
+                        model_key: "k".into(),
+                        dimension: 2,
+                        embedding: Some(vec![0.6, 0.8]),
+                        speech_ms: 4_200,
+                    },
+                    SpeakerEmbeddingResult {
+                        speaker: "B".into(),
+                        status: EmbeddingStatus::InsufficientAudio,
+                        model_key: "k".into(),
+                        dimension: 2,
+                        embedding: None,
+                        speech_ms: 120,
+                    },
+                ]
+            }),
+            voice_id_ms,
+        }
+    }
+
+    #[test]
+    fn formatters_with_none_are_byte_identical_to_existing_formatters() {
+        let (tm, d) = two_speaker_case();
+        let text = "hello there hi back";
+        let l = label_words(text, &tm, &d);
+        assert_eq!(
+            format_diarized_json_with_voice_id(text, &tm, &l, None),
+            format_diarized_json(text, &tm, &l)
+        );
+        for leading_space_words in [false, true] {
+            assert_eq!(
+                format_verbose_json_diarized_with_voice_id(
+                    text,
+                    &tm,
+                    Some("en"),
+                    Task::Transcribe,
+                    leading_space_words,
+                    &l,
+                    None,
+                ),
+                format_verbose_json_diarized(
+                    text,
+                    &tm,
+                    Some("en"),
+                    Task::Transcribe,
+                    leading_space_words,
+                    &l,
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn formatters_with_voice_id_append_only_top_level_fields_and_preserve_letters() {
+        let (tm, d) = two_speaker_case();
+        let text = "hello there hi back";
+        let l = label_words(text, &tm, &d);
+        let base: Value = serde_json::from_str(&format_diarized_json(text, &tm, &l)).unwrap();
+        let base_verbose: Value = serde_json::from_str(&format_verbose_json_diarized(
+            text,
+            &tm,
+            Some("en"),
+            Task::Transcribe,
+            true,
+            &l,
+        ))
+        .unwrap();
+
+        // Identities only.
+        let attr = attribution(true, false, 12.345);
+        let v: Value =
+            serde_json::from_str(&format_diarized_json_with_voice_id(text, &tm, &l, Some(&attr)))
+                .unwrap();
+        let extra: BTreeSet<String> = keys(&v).difference(&keys(&base)).cloned().collect();
+        assert_eq!(extra, BTreeSet::from(["speaker_identities".to_string()]));
+        assert!(keys(&base).is_subset(&keys(&v)));
+        assert_eq!(
+            keys(&v["speaker_identities"][0]),
+            ["speaker", "status", "voiceprint_id", "name"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        );
+        assert_eq!(
+            v["speaker_identities"][0],
+            json!({"speaker": "A", "status": "matched", "voiceprint_id": "p1", "name": "Alex"})
+        );
+        assert_eq!(
+            v["speaker_identities"][1],
+            json!({"speaker": "B", "status": "ambiguous", "voiceprint_id": null, "name": null})
+        );
+        assert_eq!(v["speakers"], 2);
+        assert_eq!(v["segments"], base["segments"]);
+        assert_eq!(v["words"][0]["speaker"], "A");
+        assert_eq!(v["words"][3]["speaker"], "B");
+        for k in ["task", "duration", "text", "usage", "words"] {
+            assert_eq!(v[k], base[k], "{k}");
+        }
+
+        // Embeddings only.
+        let attr = attribution(false, true, 12.345);
+        let v: Value =
+            serde_json::from_str(&format_diarized_json_with_voice_id(text, &tm, &l, Some(&attr)))
+                .unwrap();
+        let extra: BTreeSet<String> = keys(&v).difference(&keys(&base)).cloned().collect();
+        assert_eq!(extra, BTreeSet::from(["speaker_embeddings".to_string()]));
+        let e0 = &v["speaker_embeddings"][0];
+        assert_eq!(
+            keys(e0),
+            ["speaker", "status", "model_key", "dimension", "embedding", "speech_ms"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        );
+        assert_eq!(e0["speaker"], "A");
+        assert_eq!(e0["status"], "ok");
+        assert_eq!(e0["model_key"], "k");
+        assert_eq!(e0["dimension"], 2);
+        assert_eq!(e0["speech_ms"], 4200);
+        let vector: Vec<f32> = serde_json::from_value(e0["embedding"].clone()).unwrap();
+        assert_eq!(vector, vec![0.6, 0.8]);
+        let e1 = &v["speaker_embeddings"][1];
+        assert_eq!(e1["speaker"], "B");
+        assert_eq!(e1["status"], "insufficient_audio");
+        assert_eq!(e1["speech_ms"], 120);
+        assert!(e1["embedding"].is_null());
+        assert_eq!(v["speakers"], 2);
+        assert_eq!(v["segments"], base["segments"]);
+
+        // Both together.
+        let attr = attribution(true, true, 12.345);
+        let v: Value =
+            serde_json::from_str(&format_diarized_json_with_voice_id(text, &tm, &l, Some(&attr)))
+                .unwrap();
+        let extra: BTreeSet<String> = keys(&v).difference(&keys(&base)).cloned().collect();
+        assert_eq!(
+            extra,
+            BTreeSet::from(["speaker_embeddings".to_string(), "speaker_identities".to_string()])
+        );
+        assert_eq!(v["speakers"], 2);
+        assert_eq!(v["segments"], base["segments"]);
+
+        // verbose_json: same top-level additions plus usage.voice_id_ms.
+        let v: Value = serde_json::from_str(&format_verbose_json_diarized_with_voice_id(
+            text,
+            &tm,
+            Some("en"),
+            Task::Transcribe,
+            true,
+            &l,
+            Some(&attr),
+        ))
+        .unwrap();
+        let extra: BTreeSet<String> = keys(&v).difference(&keys(&base_verbose)).cloned().collect();
+        assert_eq!(
+            extra,
+            BTreeSet::from(["speaker_embeddings".to_string(), "speaker_identities".to_string()])
+        );
+        let usage_extra: BTreeSet<String> = keys(&v["usage"])
+            .difference(&keys(&base_verbose["usage"]))
+            .cloned()
+            .collect();
+        assert_eq!(usage_extra, BTreeSet::from(["voice_id_ms".to_string()]));
+        assert_eq!(v["usage"]["voice_id_ms"], 12.35);
+        assert_eq!(v["usage"]["diar_ms"], base_verbose["usage"]["diar_ms"]);
+        assert_eq!(v["speakers"], 2);
+        assert_eq!(v["words"][0]["speaker"], "A");
+        assert_eq!(v["words"][3]["speaker"], "B");
+        assert_eq!(v["segments"][1]["speaker"], "B");
+        for k in ["task", "language", "duration", "text", "timestamps_exact", "words", "segments"] {
+            assert_eq!(v[k], base_verbose[k], "{k}");
+        }
     }
 
     #[test]

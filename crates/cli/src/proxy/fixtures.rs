@@ -15,6 +15,7 @@ use tempfile::TempDir;
 pub(crate) const DECISION_GGUF: &str = "models/nemotron-decision.gguf";
 pub(crate) const QWEN4_HF_DIR: &str = "models/qwen4-hf";
 pub(crate) const INKLING_HF_DIR: &str = "models/inkling-hf";
+pub(crate) const SPEAKER_DIR: &str = "models/ecapa-tdnn-voxceleb";
 const FIXTURE_ID: &str = "LUNATIC_PROXY_FIXTURE_ID";
 const FIXTURE_DIR: &str = "LUNATIC_PROXY_FIXTURE_DIR";
 static CONTROLS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
@@ -162,9 +163,18 @@ pub(crate) fn demo() -> (TempDir, Config) {
         format!(r#"{{"model_type":"{}"}}"#, model::nemotron3_diar::MODEL_TYPE),
     )
     .unwrap();
+    write_speaker_fixture(base);
 
     let cfg = Config::parse(crate::proxy::EXAMPLE, base).unwrap();
     (dir, cfg)
+}
+
+/// Writes a tiny `ecapa_tdnn_speaker` checkpoint directory under `base`.
+pub(crate) fn write_speaker_fixture(base: &Path) -> PathBuf {
+    let dir = base.join(SPEAKER_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    model::speaker_embedding::write_tiny_ecapa_dir(&dir, None).unwrap();
+    dir
 }
 
 pub(crate) fn gate_path(dir: &Path, id: &str, name: &str) -> PathBuf {

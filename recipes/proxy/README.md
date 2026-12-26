@@ -84,3 +84,10 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: applicatio
 ```
 
 Observed on the 16 GiB M4: `audio` loaded in 15.5 s after caches existed; Qwen4 answered in 0.4 s warm (13.5 s reload) and Glimmer in 2.6 s; TTS 8.2 s WAV in 4.2 s; ASR ~0.4 s; diarization found both synthetic speakers with `speakers: 2`, and Hy-MT3 returned a French translation in 0.55 s.
+
+## Adding Voice ID (`speaker_model:` and standalone `voice-id`)
+
+To add pure-CPU SpeechBrain ECAPA-TDNN speaker embeddings and diarised attribution (exported via `tools/voice_id_reference/export_ecapa.py` — see [`recipes/voice-id/README.md`](../voice-id/README.md)):
+
+- Add a standalone `ecapa_tdnn_speaker` entry in `models:` inside its own unpooled `voice` group (`~171 MB` RSS, pure CPU) to serve `POST /v1/audio/embeddings` and `POST /v1/audio/voiceprints/identify` without contending with GPU `exclusive_pool`s.
+- Optionally add `speaker_model: { path: ../../models/ecapa-tdnn-voxceleb, attach_to: [cohere] }` to any group that already configures a `diarizer:` so diarised `/v1/audio/transcriptions` requests can opt into `identify_speakers=true` or `return_speaker_embeddings=true` (validating candidates, `model_key` and calibration before any pool switch).

@@ -77,6 +77,11 @@ name = "perf_diar"
 path = "src/bin/perf_diar.rs"
 
 [[bin]]
+name = "perf_voice_id"
+path = "src/bin/perf_voice_id.rs"
+required-features = ["lunatic-asr"]
+
+[[bin]]
 name = "cpu_gemv"
 path = "src/bin/cpu_gemv.rs"
 required-features = ["vulkan"]

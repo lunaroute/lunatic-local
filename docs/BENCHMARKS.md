@@ -334,6 +334,45 @@ Weights are 189.7 MiB resident on the GPU (207.6 MiB with step scratch), plus 2 
 - Single speaker: a 31 s memo and a 62.5 min talk each give exactly one speaker.
 - Long audio at `513e615`: 598,342 probability rows for 95,734,784 samples (samples / 160), 2 speakers, 1841 segments.
 
+### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on Apple Silicon CPU
+
+`lunatic-local` Voice ID (`ecapa_tdnn_speaker`) is a pure-CPU engine: 80-bin SpeechBrain fbank + FP32 ECAPA-TDNN + `mean_var_norm_emb`, 192-dimensional unit embeddings, stateless open-set cosine matching. All figures below are **measured** on an Apple M4 (10 cores, 16 GiB unified memory, macOS 26.6.2 `25G83`), `perf_voice_id` from commit `7893c68` (engine unchanged from `a1e41cf`), built `cargo build --release --locked --no-default-features --features cpu`. Checkpoint: `speechbrain/spkrec-ecapa-voxceleb` revision `0f99f2d0ebe89ac095bcc5903c4dd8f72b367286` exported by `tools/voice_id_reference/export_ecapa.py` (`model.safetensors` 83,246,892 bytes, SHA-256 `1e730b868567dc6b6cddb5c842112797ee27cc005d1609f4a6889523b62aa826`, compatibility key `ecapa_tdnn_speaker:v1:192:1e730b868567dc6b`; uncalibrated — no `operating_point`).
+
+**Embedding latency and memory** (`perf_voice_id --model <spk_dir> --wav <wav> --runs 3 --warmup 1`, median of 3 runs after 1 warmup; the 1.5 s fixture row used `--runs 5` on the SpeechBrain golden `audio.wav`; the other clips are generated harmonic/syllable 16 kHz mono WAVs, so this measures engine cost, not dataset accuracy):
+
+| clip duration | measured `speech_ms` | embedding median | RTFx | peak RSS |
+|---:|---:|---:|---:|---:|
+| 1.50 s (SpeechBrain golden fixture) | 1000 | **340.8 ms** (min 340.1, max 345.5) | **4.4×** | 170.7 MB |
+| 1.50 s (synthetic) | 1220 | 344.7 ms | 4.4× | 170.7 MB |
+| 5.00 s | 4300 | 1056.0 ms | 4.7× | 170.6 MB |
+| 15.00 s | 12900 | 3166.3 ms | 4.7× | 240.5 MB |
+| 30.00 s (the engine's single-pass window) | 25800 | 6389.7 ms | 4.7× | 405.5 MB |
+
+Cold load (file read + SHA-256 verification + safetensors parse) was **141.7–184.2 ms** across these runs. RSS grows with clip length (30 s clip: 405.5 MB).
+
+**Candidate matching** (`SpeakerRecognizer::match_embedding`, single 192-d query against synthetic 192-d unit candidates, median of 3, `--gallery-sizes 10,50,100,1000`):
+
+| gallery candidates | median latency | matches/s |
+|---:|---:|---:|
+| 10 | 0.0049 ms | ~205,000 |
+| 50 | 0.0223 ms | ~44,900 |
+| 100 | 0.0443 ms | ~22,600 |
+| 1,000 | 0.4410 ms | ~2,270 |
+
+(Per-clip medians across the five clips were 0.0045–0.0049 ms, 0.0222–0.0297 ms, 0.0442–0.0541 ms and 0.4406–0.4695 ms at 10 / 50 / 100 / 1,000 candidates.)
+
+**Parity against upstream SpeechBrain** on the golden fixture (`perf_voice_id --parity <ref_dir>`, and `VOICE_ID_REF_DIR=<ref_dir> cargo test --release --locked --no-default-features -p model --lib speechbrain_reference_parity -- --ignored --nocapture`): fbank max |diff| **3.43e-5**, embedding max |diff| **6.71e-7**, cosine **1.000000** (`PASS`; bounds 1e-4 / 0.99999).
+
+```bash
+# Build and measure.
+cargo build --release --locked --no-default-features --features cpu --bin perf_voice_id --bin lunatic-local
+./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav \
+  --runs 3 --warmup 1 --parity /tmp/voice-id-ref
+# add --json for a machine-readable report
+```
+
+**Pending validation (not measured yet):** x86-64 CPU figures, and Milestone D dataset calibration (LibriSpeech `test-clean`/`test-other` 1:1 EER/FAR/FRR, open-set 1:N false-ID/recall curves at `N = 5, 20, 50, 100, 1000`, VoxConverse/AMI diarized attribution). `tools/voice_id_reference/export_ecapa.py` keeps `OPERATING_POINT = None` and runtime matching fails closed with `model_uncalibrated` until `tools/voice_id_reference/eval_voice_id.py` is run on those datasets (see [recipes/voice-id/README.md](../recipes/voice-id/README.md#5-calibration-milestone-d--pending-external-datasets)). No dataset accuracy numbers are claimed here.
+
 ### Nemotron-3-Diarization (speaker diarisation) on NVIDIA Blackwell CUDA (`sm_120a`)
 
 Measured on Ubuntu 24.04 (`--release --no-default-features --features cuda`, `CUDA_SM=sm_120a`, commit `d5fe6de`) across **RTX PRO 6000 Workstation Edition** (96 GB, 188 SMs, 600 W), **RTX 5090** (32 GB, 170 SMs, 500 W), and **RTX 5060 Ti** (16 GB, 36 SMs, 150 W). Uses zero-`cuBLAS` Tensor-Core HMMA GEMMs (`asr_gemm_hmma_f16`), FlashAttention-2 with optional last-frame key masking, `im2col` + HMMA sub-pixel upsampling, per-shape CUDA Graph capture, and overlapped per-chunk host log-mel extraction. Full recipe and per-meeting breakdown: [recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md).

@@ -1,0 +1,260 @@
+# Stateless Voice ID (`speechbrain-ecapa-voxceleb`, pure CPU)
+
+`lunatic-local` extracts 192-dimensional SpeechBrain ECAPA-TDNN speaker embeddings and matches callers' inline candidate profiles entirely on CPU, with no database, auth layer, Python runtime or extra crates. Every request is stateless: callers either read the returned embedding or pass candidate embeddings inline for server-side open-set matching.
+
+- **Standalone Voice ID** (`serve <spk_dir>` or pure CPU build): `POST /v1/audio/embeddings` returns an embedding; `POST /v1/audio/voiceprints/identify` matches a clip against inline `candidates`.
+- **Diarized speaker attribution**: `serve <asr_dir> --diarizer <diar_dir> --speaker-model <spk_dir>`, `transcribe --diarizer ... --speaker-model ...`, and `diarize <diar_dir> <audio> --format json --speaker-model <spk_dir>` identify or return embeddings for each diarised speaker (`A`, `B`, ...).
+- **Zero drift:** without `--speaker-model`, existing speech and `proxy` requests are byte-identical and pay zero Voice ID compute.
+
+Checkpoint, similarity math and calibration target: [design spec](../../docs/superpowers/specs/2026-12-25-voice-id-design.md). Benchmark numbers: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#voice-id-speechbrain-ecapa-tdnn-speaker-embeddings-on-apple-silicon-cpu).
+
+## 1. Export the checkpoint
+
+`tools/voice_id_reference/export_ecapa.py` is an offline exporter (never a runtime dependency; needs Python `torch`, `huggingface_hub`, `safetensors`). It downloads the pinned upstream revision, copies every `embedding_model.ckpt` tensor verbatim plus `mean_var_norm_emb.glob_mean/glob_std` into `model.safetensors`, computes its SHA-256, and writes `config.json`:
+
+```bash
+python3 tools/voice_id_reference/export_ecapa.py --out-dir models/ecapa-tdnn-voxceleb
+```
+
+Pinned upstream: `speechbrain/spkrec-ecapa-voxceleb` revision `0f99f2d0ebe89ac095bcc5903c4dd8f72b367286`. That export is `model.safetensors` **83,246,892 bytes**, SHA-256 `1e730b868567dc6b6cddb5c842112797ee27cc005d1609f4a6889523b62aa826`, compatibility key `ecapa_tdnn_speaker:v1:192:1e730b868567dc6b` (`<model_type>:v<frontend_version>:<embedding_dim>:<weights_sha256[..16]>`). Every load re-hashes `model.safetensors` against `config.json`'s `weights_sha256` and fails closed on mismatch.
+
+Golden parity fixtures (needs `torch`, `soundfile`, `speechbrain`):
+
+```bash
+python3 tools/voice_id_reference/export_ecapa.py \
+  --out-dir models/ecapa-tdnn-voxceleb \
+  --fixture-wav clip16k.wav --fixture-out /tmp/voice-id-ref
+VOICE_ID_REF_DIR=/tmp/voice-id-ref cargo test --release --locked --no-default-features \
+  -p model --lib speechbrain_reference_parity -- --ignored --nocapture
+```
+
+`clip16k.wav` must already be 16 kHz mono (upstream SpeechBrain does no resampling). The fixtures are `audio.wav`, `fbank.npy` (post sentence norm, `[T, 80]` F32) and `norm_emb.npy` (`[192]` F32).
+
+## 2. CLI
+
+```bash
+# Embed one 16 kHz mono clip (needs >= 500 ms measured speech).
+./lunatic-local embed-voice models/ecapa-tdnn-voxceleb clip.wav --json
+# {"object":"audio.embedding","model_key":"ecapa_tdnn_speaker:v1:192:...","dimension":192,
+#  "embedding":[192 floats],"duration_ms":3000,"speech_ms":2600}
+
+# Identify against inline candidates (fails closed while the checkpoint is uncalibrated
+# unless BOTH --threshold and --margin are passed).
+./lunatic-local identify-voice models/ecapa-tdnn-voxceleb clip.wav \
+  --candidates candidates.json --threshold 0.5 --margin 0.1 --json
+# {"status":"matched","voiceprint_id":"alex","name":"Alex","speech_ms":2600}
+
+# Standalone HTTP server (pure CPU; optional --vad-model only measures speech_ms).
+./lunatic-local serve models/ecapa-tdnn-voxceleb --host 127.0.0.1 --port 18082
+```
+
+- `embed-voice` prints `<model_key> dim=<N> duration_ms=<MS> speech_ms=<MS>` and the vector JSON array on two lines, or one JSON object with `--json`. Pure silence/too-short audio fails with `insufficient_speech`.
+- `identify-voice` prints `matched|unknown|ambiguous|insufficient_audio|unavailable`, `speech_ms` and the matched `voiceprint_id`/`name`, or one JSON object with `--json`. `--vad-model` changes only `speech_ms`; embeddings are identical with or without it.
+- `serve` accepts `--host`, `--port`, `--served-model-name`, `--vad-model`. It advertises `/v1/models`, `/models`, `/v1/models/{id}`, `/models/{id}` (including `default`), `/health`, `/v1/audio/embeddings` and `/v1/audio/voiceprints/identify`.
+- `serve`, `embed-voice` and `identify-voice` run on CPU in every feature profile; Python/Vulkan/CUDA GPUs are not used.
+
+Candidate profiles JSON is the same for CLI, HTTP and proxy:
+
+```json
+[
+  {"id": "alex", "name": "Alex", "model_key": "ecapa_tdnn_speaker:v1:192:1e730b868567dc6b",
+   "embeddings": [[192 floats]]}
+]
+```
+
+Limits (violations return `400 invalid_candidates` or `model_incompatible`): at most **1,000** candidates, **16** embeddings per candidate, **4,096** total embeddings per request, `id`/`name` at most **128 UTF-8 bytes**, unique `id`s, `embeddings` non-empty, matching `model_key` and dimension, every value finite and non-zero-norm. A candidate's score is the cosine against the L2-normalised centroid of its unit embeddings (`-1.0` if they cancel); the highest score wins, `ambiguous` when `top1 - top2 < ambiguity_margin`, `unknown` when `top1 < accept_threshold`.
+
+## 3. HTTP
+
+`POST /v1/audio/embeddings` accepts `multipart/form-data` field `file` (or `audio_file`), a raw body in any format `lunatic-local` decodes (WAV, etc.) with `Content-Type: audio/wav`, or 16 kHz mono PCM (`audio/pcm`, signed 16-bit LE; add `f32` to the Content-Type for f32le). Body cap: **32 MiB** (`413 payload_too_large`).
+
+```bash
+curl -fsS http://127.0.0.1:18082/v1/audio/embeddings -F file=@clip.wav
+# {"object":"audio.embedding","model_key":"...","dimension":192,"embedding":[...],"duration_ms":3000,"speech_ms":2600}
+```
+
+`POST /v1/audio/voiceprints/identify` accepts `multipart/form-data` with `file` and `candidates`; optional form fields (or query parameters) `accept_threshold`, `ambiguity_margin`, `min_speech_ms`:
+
+```bash
+curl -fsS http://127.0.0.1:18082/v1/audio/voiceprints/identify \
+  -F file=@clip.wav -F "candidates=$(cat candidates.json)" \
+  -F accept_threshold=0.5 -F ambiguity_margin=0.1
+# {"status":"matched","voiceprint_id":"alex","name":"Alex","speech_ms":2600}
+```
+
+`status` is one of `matched`, `unknown`, `ambiguous`, `insufficient_audio`, `unavailable`; only `matched` carries `voiceprint_id`/`name`, and all five are `200 OK` results. Errors use `{"error":{"message":"...","code":"..."}}`: `400` (`invalid_request`, `invalid_audio`, `invalid_candidates`, `model_incompatible`, `model_uncalibrated`), `404 model_not_found`, `413 payload_too_large`, `422 insufficient_speech` (clip below 500 ms speech on `/v1/audio/embeddings`), `503` (`model_unavailable`, `capacity_exceeded`).
+
+`GET /v1/models` reports `surfaces: ["audio/embeddings"]`, `endpoints: ["/v1/audio/embeddings", "/v1/audio/voiceprints/identify"]`, `architecture.modality: "audio->embedding"`, `capabilities.audio_embeddings: {supported, model_key, dimension}`, and `capabilities.voice_id: {supported, model_key, dimension, calibrated}`:
+
+```json
+{
+  "object": "list",
+  "data": [{
+    "id": "ecapa-tdnn-voxceleb", "object": "model", "type": "model",
+    "display_name": "ecapa-tdnn-voxceleb", "owned_by": "lunatic-local", "lifecycle": "active",
+    "surfaces": ["audio/embeddings"],
+    "endpoints": ["/v1/audio/embeddings", "/v1/audio/voiceprints/identify"],
+    "status": {"value": "loaded"},
+    "architecture": {"modality": "audio->embedding", "input_modalities": ["audio"], "output_modalities": ["embedding"]},
+    "capabilities": {
+      "audio_embeddings": {"supported": true, "model_key": "ecapa_tdnn_speaker:v1:192:1e730b868567dc6b", "dimension": 192},
+      "voice_id": {"supported": true, "model_key": "ecapa_tdnn_speaker:v1:192:1e730b868567dc6b", "dimension": 192, "calibrated": false},
+      "chat": {"supported": false}, "decisions": {"supported": false}
+    }
+  }],
+  "first_id": "ecapa-tdnn-voxceleb", "last_id": "ecapa-tdnn-voxceleb", "has_more": false
+}
+```
+
+### Diarised attribution
+
+Attach the checkpoint to any diarised output (`serve` or `transcribe`):
+
+```bash
+./lunatic-local serve models/cohere-transcribe-2.0-nano \
+  --diarizer models/Nemotron-3-Diarization \
+  --speaker-model models/ecapa-tdnn-voxceleb --port 18080
+
+curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions \
+  -F file=@meeting.wav -F response_format=diarized_json \
+  -F 'candidates=[...]' -F identify_speakers=true \
+  -F accept_threshold=0.5 -F ambiguity_margin=0.1
+```
+
+- Transcription request fields (multipart or query): `identify_speakers=true`, `return_speaker_embeddings=true`, `candidates`, `accept_threshold`, `ambiguity_margin`, `min_speech_ms`. Voice ID output requires a diarised response (`response_format=diarized_json`, or `verbose_json` with `diarize=true`); otherwise `400 unsupported_output_mode`. Without `--speaker-model` on the server, Voice ID requests return `400 voice_id_disabled`; `candidates` or overrides without `identify_speakers=true` return `400 invalid_request`.
+- Responses add top-level `speaker_identities` (`[{"speaker":"A","status":"matched","voiceprint_id":"alex","name":"Alex"}]`) and, with `return_speaker_embeddings=true`, `speaker_embeddings` (`[{"speaker":"A","status":"ok","model_key":"...","dimension":192,"embedding":[...],"speech_ms":4200}]`). `verbose_json` adds `usage.voice_id_ms`; CLI `diarize --format json` adds `timing.voice_id_ms` (`diarized_json` carries only `speaker_identities`/`speaker_embeddings`).
+- Defaults when uncalibrated and both thresholds are passed: `min_speech_ms = 1500`, `overlap_threshold = 0.3`. Each final diarised speaker is embedded from its clean non-overlapped frames (`probs[slot] > 0.5` and every other slot `<= overlap_threshold`), capped at the top-confidence 25 s, and a speaker whose clean frames are too few gets `insufficient_audio`. Two diarised speakers that claim the same candidate keep the best only when it beats the runner-up by `ambiguity_margin`; otherwise both become `ambiguous`.
+- `GET /v1/models` on the ASR server keeps existing `surfaces`/`endpoints` and adds `capabilities.voice_id` (`supported: true, model_key, dimension, calibrated`, or `supported: false, reason` in `not_configured` / `not_selected` / `estimated_word_timestamps` / `unsupported_backend` / `unvalidated_device`).
+
+`diarize` CLI: `--speaker-model` requires `--format json`, `--identify-speakers` requires `--candidates`, overrides require `--identify-speakers`, and `--speaker-model` needs `--identify-speakers` or `--return-speaker-embeddings`. **`--threshold` stays the diariser's speaker threshold; Voice ID's threshold is `--accept-threshold`** (`--margin` = `ambiguity_margin`, `--min-speech-ms` = `min_speech_ms`):
+
+```bash
+./lunatic-local diarize models/Nemotron-3-Diarization meeting.wav --format json \
+  --speaker-model models/ecapa-tdnn-voxceleb \
+  --identify-speakers --candidates candidates.json \
+  --accept-threshold 0.5 --margin 0.1 --min-speech-ms 1500 \
+  --return-speaker-embeddings > meeting.json
+```
+
+`transcribe` uses `--threshold` (not `--accept-threshold`) for Voice ID's `accept_threshold`, and requires `--response-format diarized_json` or `verbose_json`; `--stdin-jsonl` is refused with Voice ID flags.
+
+## 4. Proxy
+
+Put a standalone speaker checkpoint in `models:` (no `ctx`) to serve `/v1/audio/embeddings` and `/v1/audio/voiceprints/identify`, and attach `speaker_model:` to a group whose ASR model already has a `diarizer:`:
+
+```yaml
+models:
+  cohere:
+    path: ./models/cohere-transcribe-2.0-nano
+  voice-id:
+    path: ./models/ecapa-tdnn-voxceleb
+groups:
+  audio:
+    models: [cohere]
+    diarizer:
+      path: ./models/Nemotron-3-Diarization
+      attach_to: [cohere]
+    speaker_model:
+      path: ./models/ecapa-tdnn-voxceleb
+      attach_to: [cohere]      # optional; defaults to the group's diarizer-eligible ASR models
+  voice:
+    models: [voice-id]
+```
+
+- `speaker_model:` requires `diarizer:` on the same group; `attach_to` may only narrow that group's diarizer-eligible ASR models. `--check` prints the resolved `speaker_model` attachments and `speaker_model copies: N` without loading weights.
+- The standalone `voice-id` model is advertised with `surfaces: ["audio/embeddings"]` and `capabilities.voice_id`, mismatched routes return `400` (an ASR model with a speaker_model attached is not a speaker server), and diarised transcript requests use the ASR model ID on `/v1/audio/transcriptions`.
+- `/v1/audio/embeddings` (multipart or raw audio) and `/v1/audio/voiceprints/identify` (multipart, `file` + `candidates` + optional thresholds) have the **32 MiB** cap; all candidates, calibration and overrides are validated **before** any group switch or eviction, and coded errors (`model_uncalibrated`, `invalid_candidates`, `model_incompatible`, ...) pass through unchanged. `GET /v1/models` keeps `capabilities.voice_id` across cold, live and unloaded transitions, and credential/connection header stripping matches every other proxy route.
+
+## 5. Calibration (Milestone D) — pending external datasets
+
+**`operating_point` is intentionally absent from `tools/voice_id_reference/export_ecapa.py`'s `OPERATING_POINT`.** Until it is calibrated on licensed/consented datasets, `identify` / `identify_speakers` fail closed with `400 model_uncalibrated` unless the request supplies **both** `accept_threshold` and `ambiguity_margin` (or the CLI supplies `--threshold`/`--margin` or `--accept-threshold`/`--margin`). No dataset numbers have been measured yet; do not publish target values as measured.
+
+`tools/voice_id_reference/eval_voice_id.py` is the calibration harness (needs only `python3` + `numpy`, plus a built `lunatic-local`; `--self-test` checks the math without a model or dataset). It computes 1:1 verification EER/FAR/FRR on LibriSpeech (`test-clean`, `test-other`), open-set 1:N false-ID and recall at `N = 5, 20, 50, 100, 1000` (centroid vs max-sample scoring), diarized attribution accuracy/coverage on VoxConverse/AMI, and a recommended `operating_point` targeting `< 1%` open-set 1:N false-ID at `N <= 50`.
+
+Speaker manifest (`speakers.json`) and diarization manifest (`recordings.json`):
+
+```json
+{"speakers": [
+  {"id": "1089", "subset": "test-clean", "enroll": ["/data/ls/1089-a.wav"], "test": ["/data/ls/1089-b.wav"]},
+  {"id": "unknown-1", "enroll": [], "test": ["/data/ls/unknown-c.wav"]}
+]}
+```
+
+```json
+{"recordings": [
+  {"audio": "/data/ami/ES2004b.wav", "rttm": "/data/ami/ES2004b.rttm"}
+]}
+```
+
+(`recordings[]` may carry inline `"segments": [{"start": 0.0, "end": 2.5, "speaker": "1089"}]` instead of `rttm`.) Clips must be 16 kHz mono WAVs (or another format `ffmpeg` decodes; LibriSpeech FLAC therefore needs `ffmpeg` installed). `unknown-*` speakers with `enroll: []` contribute unknown test probes; gallery sizes are capped to the enrolled speaker count (minimum 2).
+
+```bash
+# Build the release binary once.
+cargo build --release --locked --no-default-features --features cpu \
+  --bin lunatic-local --bin perf_voice_id
+
+# 1:1 + 1:N calibration (uses embed-voice once per clip; --cache stores vectors for re-scoring).
+python3 tools/voice_id_reference/eval_voice_id.py \
+  --speaker-model models/ecapa-tdnn-voxceleb \
+  --manifest /data/librispeech/speakers.json \
+  --lunatic-local ./target/release/lunatic-local \
+  --cache /tmp/voice-id-librispeech-cache.json \
+  --gallery-sizes 5,20,50,100,1000 \
+  --out /tmp/voice-id-librispeech-report.json
+
+# Diarized attribution on VoxConverse/AMI (needs a GPU Metal/Vulkan/CUDA build for `diarize`).
+python3 tools/voice_id_reference/eval_voice_id.py \
+  --speaker-model models/ecapa-tdnn-voxceleb \
+  --manifest /data/librispeech/speakers.json \
+  --diar-manifest /data/ami/recordings.json \
+  --diarizer models/Nemotron-3-Diarization \
+  --lunatic-local ./target/release/lunatic-local \
+  --cache /tmp/voice-id-cache.json \
+  --overlap-thresholds 0.1,0.2,0.3,0.4,0.5 \
+  --out /tmp/voice-id-report.json
+```
+
+`--serve http://127.0.0.1:18082` reads embeddings from a running `serve <spk_dir>` instead of spawning `embed-voice` per clip. The report's `recommended_operating_point` is the candidate (`accept_threshold`, `ambiguity_margin`, `min_speech_ms`, plus `overlap_threshold` from the diarized sweep) that meets the target; paste it into `OPERATING_POINT` in `tools/voice_id_reference/export_ecapa.py` and re-run the exporter so `config.json` carries the calibrated values. The harness compares centroid vs max-sample scoring and untrimmed `embed-voice` enrollment vs diarized clean-span queries in the same report. `--cache` files contain raw embedding vectors, like the API response; keep them local and delete them when done.
+
+## 6. CPU benchmarks and parity
+
+Measured on an Apple M4 (10 cores, 16 GiB unified memory, macOS 26.6.2 `25G83`), `perf_voice_id` from commit `7893c68` (engine unchanged from `a1e41cf`), built with `cargo build --release --locked --no-default-features --features cpu`. Checkpoint: the pinned export above (`83.2 MB`, `ecapa_tdnn_speaker:v1:192:1e730b868567dc6b`), uncalibrated.
+
+```bash
+./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav \
+  --runs 3 --warmup 1 [--gallery-sizes 10,50,100,1000] [--parity /tmp/voice-id-ref] [--json]
+```
+
+Embedding latency (median of 3 runs after 1 warmup; synthetic harmonic/syllable clips, plus the SpeechBrain golden fixture):
+
+| clip | duration | measured `speech_ms` | embedding median | RTFx | peak RSS |
+|---|---:|---:|---:|---:|---:|
+| SpeechBrain golden `audio.wav` | 1.50 s | 1000 | 340.8 ms (5 runs: 340.1–345.5) | 4.4× | 170.7 MB |
+| harmonic/syllable clip | 1.50 s | 1220 | 344.7 ms | 4.4× | 170.7 MB |
+| harmonic/syllable clip | 5.00 s | 4300 | 1056.0 ms | 4.7× | 170.6 MB |
+| harmonic/syllable clip | 15.00 s | 12900 | 3166.3 ms | 4.7× | 240.5 MB |
+| harmonic/syllable clip | 30.00 s | 25800 | 6389.7 ms | 4.7× | 405.5 MB |
+
+Cold load (SHA-256 verification + safetensors parse) was 141.7–184.2 ms across these runs. Peak RSS grows with the clip (30 s clip: 405.5 MB; weights are ~83 MB). Synthetic gallery matching (`SpeakerRecognizer::match_embedding`, single query, 192-d embeddings, `--gallery-sizes 10,50,100,1000`, median of 3):
+
+| gallery candidates | median latency | matches/s |
+|---:|---:|---:|
+| 10 | 0.0049 ms | ~205,000 |
+| 50 | 0.0223 ms | ~44,900 |
+| 100 | 0.0443 ms | ~22,600 |
+| 1,000 | 0.4410 ms | ~2,270 |
+
+Across all five clips the medians were 0.0045–0.0049 ms, 0.0222–0.0297 ms, 0.0442–0.0541 ms and 0.4406–0.4695 ms at 10 / 50 / 100 / 1,000 candidates.
+
+Golden parity (`--parity /tmp/voice-id-ref`, the SpeechBrain fixture above): fbank max |diff| **3.43e-5**, embedding max |diff| **6.71e-7**, cosine **1.000000** (`PASS`; bounds `1e-4` / `0.99999`). The model crate's `speechbrain_reference_parity` test measures the same: `fbank_diff=0.000034332275`, `emb_diff=0.00000067055225`, `cosine=1`.
+
+**Not measured here:** x86-64 CPU numbers. Do not copy Apple Silicon figures into an x86-64 row; run `perf_voice_id` on that host.
+
+## 7. Limitations
+
+- **Not authentication.** ECMAScript/ECAPA cosine thresholds are a local recognition aid; they do not resist determined spoofing, replay, voice cloning, or adversarial audio. Do not use Voice ID as an authentication factor.
+- **Calibration pending.** Without a grounded `operating_point`, matching fails closed unless callers supply both thresholds. The target is `< 1%` open-set 1:N false-ID at `N <= 50`; publish measured FAR/recall curves up to `N = 1,000` from `eval_voice_id.py` and pass tighter `accept_threshold` overrides for larger galleries.
+- **Short speech / overlap.** Speakers under `min_speech_ms` of clean speech return `insufficient_audio`; diarised speakers whose frames are mostly overlapped are dropped rather than attributed. Short or noisy clips reduce accuracy.
+- **Single-clip VAD is measurement-only.** `embed_pcm` never trims silence, so embeddings under one `model_key` are identical with or without `--vad-model`; only `speech_ms` changes.
+- **Biometric data.** Embeddings are derived from voice and identify (to some degree) a person. Redacted `Debug` output and logs never print vectors or candidate names, but `candidates` JSON, returned `embedding`s and `eval_voice_id.py --cache` files are sensitive; protect them accordingly.
+- **One model key at a time.** Embeddings from different checkpoints (different `model_key`) cannot be mixed; candidates with a mismatched `model_key` are rejected (`400 model_incompatible`).
