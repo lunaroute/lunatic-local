@@ -229,13 +229,21 @@ pub fn attribute_diarized_speakers(
     op: Option<&OperatingPoint>,
     return_embeddings: bool,
 ) -> Result<DiarAttribution, VoiceIdError> {
-    let started = std::time::Instant::now();
     if candidates.is_some() && op.is_none() {
         return Err(VoiceIdError::new(
             VoiceIdErrorCode::ModelUncalibrated,
             "speaker matching requires a calibrated operating point",
         ));
     }
+    // Non-opted-in requests pay zero Voice ID compute.
+    if candidates.is_none() && !return_embeddings {
+        return Ok(DiarAttribution {
+            identities: None,
+            embeddings: None,
+            voice_id_ms: 0.0,
+        });
+    }
+    let started = std::time::Instant::now();
     let overlap_threshold = op.map_or(DEFAULT_OVERLAP_THRESHOLD, |o| o.overlap_threshold);
     let min_speech_ms = op.map_or(MIN_EMBED_SPEECH_MS, |o| o.min_speech_ms);
     let info = engine.info();
@@ -533,11 +541,16 @@ mod tests {
         };
         assert!(c < op.accept_threshold, "setup: B must miss p1, cos = {c}");
 
-        // Neither flag requested.
+        // Neither flag requested: zero Voice ID compute, even with embeddable audio.
         let none = attribute_diarized_speakers(&pcm, &d, &engine, None, None, false).unwrap();
         assert!(none.identities.is_none());
         assert!(none.embeddings.is_none());
-        assert!(none.voice_id_ms >= 0.0);
+        assert_eq!(none.voice_id_ms, 0.0);
+        // Empty PCM proves no embedding is attempted when neither flag is requested.
+        let none = attribute_diarized_speakers(&[], &d, &engine, None, None, false).unwrap();
+        assert!(none.identities.is_none());
+        assert!(none.embeddings.is_none());
+        assert_eq!(none.voice_id_ms, 0.0);
 
         // Embeddings only.
         let embs = attribute_diarized_speakers(&pcm, &d, &engine, None, None, true)
