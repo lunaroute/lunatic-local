@@ -239,7 +239,21 @@ pub fn decode_wav_16k_mono(bytes: &[u8]) -> Result<(Vec<f32>, f64)> {
     if sample_rate == SAMPLE_RATE {
         return Ok((mono, duration_s));
     }
-    // Simple linear resample to 16 kHz when source rate differs.
+    let mut g = sample_rate as u64;
+    let mut b_gcd = SAMPLE_RATE as u64;
+    while b_gcd != 0 {
+        let t = g % b_gcd;
+        g = b_gcd;
+        b_gcd = t;
+    }
+    let max_rate = (sample_rate as u64 / g).max(SAMPLE_RATE as u64 / g);
+    // Use Kaiser-windowed polyphase sinc resampling for standard sample rates (48/44.1/96 kHz, etc.)
+    // so ultrasonic mic noise does not alias into the speech band.
+    if max_rate <= 1024 {
+        let resampled = crate::qwen3_tts_audio::resample_poly_f32(&mono, sample_rate, SAMPLE_RATE);
+        return Ok((resampled, duration_s));
+    }
+    // Fallback linear resample only for pathological non-standard prime rates.
     let out_len = ((mono.len() as u64 * SAMPLE_RATE as u64) / sample_rate as u64).max(1) as usize;
     let ratio = sample_rate as f64 / SAMPLE_RATE as f64;
     let mut resampled = Vec::with_capacity(out_len);
@@ -916,5 +930,33 @@ mod tests {
                 assert!(dur2 > 0.18 && dur2 < 0.45, "unexpected M4A duration: {dur2}");
             }
         }
+    }
+
+    #[test]
+    fn wav_resample_48k_to_16k_rejects_aliased_ultrasonic_tone() {
+        let sr = 48_000u32;
+        let n = sr as usize / 2; // 0.5 s
+        // 14 kHz is above 16 kHz Nyquist (8 kHz) and would alias to 2 kHz under linear decimation.
+        let high: Vec<i16> = (0..n)
+            .map(|i| ((2.0 * PI * 14_000.0 * i as f32 / sr as f32).sin() * 20_000.0) as i16)
+            .collect();
+        let (pcm_high, dur) = decode_wav_16k_mono(&make_pcm16_wav(&high, sr, 1)).unwrap();
+        assert!((dur - 0.5).abs() < 1e-6);
+        assert_eq!(pcm_high.len(), 8_000);
+        // Interior samples (away from filter edge transient) must be strongly attenuated (>40 dB).
+        let mid_rms = crate::qwen3_tts_audio::rms_f32(&pcm_high[200..7_800]);
+        assert!(mid_rms < 0.005, "expected ultrasonic tone to be filtered out, got rms={mid_rms}");
+
+        // In-band 1 kHz speech-band tone must pass through intact.
+        let low: Vec<i16> = (0..n)
+            .map(|i| ((2.0 * PI * 1_000.0 * i as f32 / sr as f32).sin() * 20_000.0) as i16)
+            .collect();
+        let (pcm_low, _) = decode_wav_16k_mono(&make_pcm16_wav(&low, sr, 1)).unwrap();
+        let low_rms = crate::qwen3_tts_audio::rms_f32(&pcm_low[200..7_800]);
+        let expected_rms = (20_000.0 / 32_768.0) / 2.0f32.sqrt();
+        assert!(
+            (low_rms - expected_rms).abs() < 0.01,
+            "in-band 1 kHz tone degraded: got rms={low_rms}, expected ~{expected_rms}"
+        );
     }
 }

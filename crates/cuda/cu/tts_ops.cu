@@ -859,6 +859,47 @@ LF_KERNEL(tts_gemv_f16_warp, TtsOpArgs) {
 }
 
 // =========================================================================
+// tts_gemv_f16_warp_sk: split-K=2 F16 GEMV (2 warps per row, 4 rows per 256-thread block).
+// Halves the work per warp and doubles blocks on wide GPUs (128 SMs: 2 blocks/SM for
+// out_dim=1024 instead of 1); same sum with a shared-memory combine.
+// b0=x(f32 [K]), b1=w(f16 [out_dim, K]), b2=bias(f32 or 0), b3=out(f32 [out_dim])
+// a0=K, a1=out_dim; grid=[ceil(out_dim/4)], block=256
+// =========================================================================
+LF_KERNEL(tts_gemv_f16_warp_sk, TtsOpArgs) {
+    __shared__ float s_acc[8];
+    int wid = (int)threadIdx.x >> 5;
+    int lane = (int)threadIdx.x & 31;
+    int sub = wid & 1;
+    int row = (int)blockIdx.x * 4 + (wid >> 1);
+    int K = (int)a.a0, out_dim = (int)a.a1;
+    bool valid = row < out_dim;
+    float acc = 0.0f;
+    if (valid) {
+        const float* x = (const float*)a.b0;
+        const __half* w = (const __half*)a.b1 + (size_t)row * K;
+        int K8 = ((K & 7) == 0) ? K : 0;
+        for (int k = sub * 256 + lane * 8; k < K8; k += 512) {
+            const uint4 v = *reinterpret_cast<const uint4*>(w + k);
+            const __half2* h = reinterpret_cast<const __half2*>(&v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 wf = __half22float2(h[j]);
+                acc += wf.x * x[k + 2 * j] + wf.y * x[k + 2 * j + 1];
+            }
+        }
+        for (int k = K8 + sub * 32 + lane; k < K; k += 64) acc += __half2float(w[k]) * x[k];
+    }
+    acc = tts_warp_sum(acc);
+    if (lane == 0) s_acc[wid] = acc;
+    __syncthreads();
+    if (valid && lane == 0 && sub == 0) {
+        float v = s_acc[wid] + s_acc[wid + 1];
+        if (a.b2 != 0ull) v += ((const float*)a.b2)[row];
+        ((float*)a.b3)[row] = v;
+    }
+}
+
+// =========================================================================
 // tts_gemv_q8_0_warp2: 2-token Q8_0 GEMV (warp-per-row, weights read once)
 // b0=x(f32 [2, K]), b1=codes(i8 [out_dim, K]), b2=scales(f16 [out_dim, K/32]),
 // b3=bias(f32 or 0), b4=out(f32 [2, out_dim]); a0=K, a1=out_dim
@@ -1033,6 +1074,51 @@ LF_KERNEL(tts_gemv_q8_0_warp, TtsOpArgs) {
     if (lane == 0) {
         float v = acc;
         if (bias) v += bias[row];
+        ((float*)a.b4)[row] = v;
+    }
+}
+
+// =========================================================================
+// tts_gemv_q8_0_warp_sk: split-K=2 Q8_0 GEMV (2 warps per row, 4 rows per 256-thread block)
+// b0=x(f32 [K]), b1=codes(i8 [out_dim, K]), b2=scales(f16 [out_dim, K/32]),
+// b3=bias(f32 or 0), b4=out(f32 [out_dim]); a0=K, a1=out_dim
+// grid=[ceil(out_dim/4)], block=256
+// =========================================================================
+LF_KERNEL(tts_gemv_q8_0_warp_sk, TtsOpArgs) {
+    __shared__ float s_acc[8];
+    int wid = (int)threadIdx.x >> 5;
+    int lane = (int)threadIdx.x & 31;
+    int sub = wid & 1;
+    int row = (int)blockIdx.x * 4 + (wid >> 1);
+    int K = (int)a.a0, out_dim = (int)a.a1;
+    bool valid = row < out_dim;
+    float acc = 0.0f;
+    if (valid) {
+        int nb = K >> 5;
+        const float* x = (const float*)a.b0;
+        const int8_t* codes = (const int8_t*)a.b1 + (size_t)row * K;
+        const __half* scales = (const __half*)a.b2 + (size_t)row * nb;
+        int K4 = K & ~3;
+        for (int idx = sub * 128 + lane * 4; idx < K4; idx += 256) {
+            int blk = idx >> 5;
+            uint32_t cw = *reinterpret_cast<const uint32_t*>(codes + idx);
+            float4 xv = *reinterpret_cast<const float4*>(x + idx);
+            float d = (float)(int8_t)(cw & 0xffu) * xv.x
+                    + (float)(int8_t)((cw >> 8) & 0xffu) * xv.y
+                    + (float)(int8_t)((cw >> 16) & 0xffu) * xv.z
+                    + (float)(int8_t)((cw >> 24) & 0xffu) * xv.w;
+            acc += d * __half2float(scales[blk]);
+        }
+        for (int i = K4 + sub * 32 + lane; i < K; i += 64) {
+            acc += (float)codes[i] * x[i] * __half2float(scales[i >> 5]);
+        }
+    }
+    acc = tts_warp_sum(acc);
+    if (lane == 0) s_acc[wid] = acc;
+    __syncthreads();
+    if (valid && lane == 0 && sub == 0) {
+        float v = s_acc[wid] + s_acc[wid + 1];
+        if (a.b3 != 0ull) v += ((const float*)a.b3)[row];
         ((float*)a.b4)[row] = v;
     }
 }

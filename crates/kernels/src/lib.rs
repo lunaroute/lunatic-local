@@ -13,6 +13,8 @@ pub mod nemotron3_diar;
 pub mod nemotron_pee;
 pub mod nemotron_decision;
 pub mod nemotron_h;
+#[cfg(not(target_os = "macos"))] // the Dory SPIR-V variants are built by the Linux build script only
+pub mod dory2;
 pub mod elementwise;
 #[cfg(not(target_os = "macos"))]
 pub mod hunyuan;

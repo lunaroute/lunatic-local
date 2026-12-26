@@ -214,6 +214,10 @@ const ALL_HW_PLUS_CPU: &[&str] = &[
 const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
 const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
+// Dory 2.0 4B BF16: Apple Silicon Metal, 32-lane AMD RDNA 3/3.5 Vulkan (`dory2.comp`), and the
+// zero-`cuBLAS` CUDA engine on `nvidia-dgx-spark` (`sm_121a`). The NVFP4 HF directory loads only
+// on the CUDA engine (`nvidia-dgx-spark`).
+const DORY2_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "nvidia-dgx-spark"];
 
 // NemoChonk GGUF (+ resident `.qsc` sidecar): Apple Silicon Metal and zero-cuBLAS CUDA
 // (`sm_86` RTX 3090 TP=2/4 for the small quants, `sm_120a`/`sm_121a` Blackwell TP=1 or TP=4).
@@ -331,12 +335,12 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
     },
     HardwareTarget {
         id: "nvidia-ampere",
-        name: "NVIDIA Ampere (RTX 3090 / RTX A6000 · sm_86)",
+        name: "NVIDIA Ampere / Ada (RTX 3090 / RTX A6000 / RTX 4090 · sm_86 / sm_89)",
         os: "Linux x86_64",
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Discrete,
         tp_modes: &[1, 2, 4, 8],
-        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|8, native Muse Glimmer Q4_K TP=1|2|4 + DFlash-2",
+        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|8, native Muse Glimmer Q4_K TP=1|2|4 + DFlash-2; sm_89 (RTX 4090) runs the sm_86 cubins",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -1163,15 +1167,25 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.15,
         supports_vision: false,
         supports_tp: false,
-        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot",
-        quants: &[QuantEntry {
-            name: "BF16",
-            weights_gib: 7.49,
-            recommended: true,
-            min_tp: 1,
-            hardware_ids: APPLE_ONLY_HW,
-            notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26.",
-        }],
+        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot; Apple Silicon Metal, AMD RDNA 3/3.5 Vulkan & CUDA (sm_121a) NVFP4/Q8/BF16 QscLinear, no BurstEdit on CUDA, no last_loop",
+        quants: &[
+            QuantEntry {
+                name: "BF16",
+                weights_gib: 7.49,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: DORY2_HW,
+                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; AMD Radeon 890M (RDNA 3.5 Vulkan, 576/576 llama.cpp parity); CUDA engine (sm_121a) verified on NVIDIA GB10 (288/288 llama.cpp parity).",
+            },
+            QuantEntry {
+                name: "NVFP4 (mixed)",
+                weights_gib: 3.29,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: &["nvidia-dgx-spark"],
+                notes: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4 HF dir (NVFP4 + MXFP8 + BF16)",
+            },
+        ],
     },
     ModelSpec {
         id: "neutrino-2",
@@ -1491,7 +1505,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: true,
             min_tp: 1,
             hardware_ids: DIAR_HW,
-            notes: "diariser only, use with --diarizer; f16 matrix weights; Apple Silicon Metal, AMD RDNA 3.5 / Intel Arc Vulkan & NVIDIA CUDA (RTX 3090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti / DGX Spark GB10)",
+            notes: "diariser only, use with --diarizer; f16 matrix weights; Apple Silicon Metal, AMD RDNA 3.5 / Intel Arc Vulkan & NVIDIA CUDA (RTX 3090 / RTX 4090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti / DGX Spark GB10)",
         }],
     },
     ModelSpec {
@@ -1852,18 +1866,37 @@ mod tests {
     }
 
     #[test]
-    fn catalog_lists_dory2_bf16_on_apple_silicon_only() {
+    fn catalog_lists_dory2_on_apple_silicon_rdna_and_dgx_spark() {
         let m = MODELS.iter().find(|m| m.id == "dory2-4b").expect("Dory 2.0 4B in the catalog");
         assert_eq!(m.arch, "dory2");
         assert_eq!(m.kind, ModelKind::Llm);
-        assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26."));
-        assert_eq!(m.quants.len(), 1);
+        assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26"));
+        assert!(m.quants[0].notes.contains("AMD Radeon 890M (RDNA 3.5 Vulkan"));
+        assert!(m.quants[0].notes.contains("CUDA engine (sm_121a) verified on NVIDIA GB10 (288/288 llama.cpp parity)."));
+        assert_eq!(m.quants.len(), 2);
         assert_eq!(m.quants[0].name, "BF16");
-        assert_eq!(m.quants[0].hardware_ids, ["apple-silicon"]);
-        let text = render_catalog(&CatalogFilter { hardware: Some("apple-silicon".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
-        assert!(text.contains("Dory-2.0-4B"), "{text}");
-        let other = render_catalog(&CatalogFilter { hardware: Some("nvidia-ampere".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
-        assert!(!other.contains("Dory-2.0-4B"));
+        assert!(!m.quants[0].recommended);
+        assert_eq!(m.quants[0].hardware_ids, ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "nvidia-dgx-spark"]);
+        let nvfp4 = m.quants.iter().find(|q| q.name == "NVFP4 (mixed)").expect("NVFP4 (mixed) quant");
+        assert_eq!(nvfp4.weights_gib, 3.29);
+        assert_eq!(nvfp4.hardware_ids, ["nvidia-dgx-spark"]);
+        assert!(nvfp4.notes.contains("NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4"));
+        assert_eq!(m.quants.iter().filter(|q| q.recommended).map(|q| q.name).collect::<Vec<_>>(), ["NVFP4 (mixed)"]);
+        for needle in ["sm_121a", "QscLinear", "num_loops", "per_loop", "no BurstEdit", "no last_loop", "single slot"] {
+            assert!(m.features.contains(needle), "features missing {needle:?}: {}", m.features);
+        }
+        for hw in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu"] {
+            let text = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
+            assert!(text.contains("Dory-2.0-4B"), "{hw}: {text}");
+            assert!(!text.contains("NVFP4 (mixed)"), "{hw}: {text}");
+        }
+        let gb10 = render_catalog(&CatalogFilter { hardware: Some("nvidia-dgx-spark".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
+        assert!(gb10.contains("Dory-2.0-4B"), "{gb10}");
+        assert!(gb10.contains("NVFP4 (mixed)*"), "{gb10}");
+        for hw in ["nvidia-ampere", "intel-arc"] {
+            let other = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
+            assert!(!other.contains("Dory-2.0-4B"), "{hw}");
+        }
     }
 
     /// Dory 2.0 4B's real dimensions (from the GGUF header; layer pattern as in the file).

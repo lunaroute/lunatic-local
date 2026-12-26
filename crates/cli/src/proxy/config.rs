@@ -34,6 +34,14 @@ const VALUE_FLAGS: &[&str] = &[
     "--device",
     "--mode",
     "--max-tokens",
+    "--vad-model",
+    "--vad-threshold",
+    "--vad-min-speech-ms",
+    "--vad-min-silence-ms",
+    "--vad-pad-ms",
+    "--no-speech-threshold",
+    "--logprob-threshold",
+    "--compression-ratio-threshold",
 ];
 
 /// `serve` options that take no value.
@@ -50,11 +58,14 @@ const SWITCH_FLAGS: &[&str] = &[
     "--no-moe-profile",
     "--leading-space-words",
     "--cpu",
+    "--vad",
+    "--no-vad",
+    "--no-whisper-filter",
 ];
 
 /// Options with relative paths resolved from the YAML directory. `--moe-profile` and `--kv-snapshot` are
 /// outputs the child creates at shutdown, so they need not exist beforehand.
-pub(crate) const PATH_FLAGS: &[&str] = &["--draft", "--ple", "--mmproj", "--moe-profile", "--kv-snapshot"];
+pub(crate) const PATH_FLAGS: &[&str] = &["--draft", "--ple", "--mmproj", "--moe-profile", "--kv-snapshot", "--vad-model"];
 
 /// `serve` treats these `--moe-profile` values as disabled instead of a path.
 pub(crate) fn moe_profile_disabled(value: &str) -> bool {
@@ -336,8 +347,10 @@ pub fn normalize_args(args: &mut [String], base: &Path) -> Result<()> {
                 bail!("args: '{flag}' requires a value");
             };
             ensure!(!value.is_empty(), "args: '{flag}' requires a non-empty value");
+            let signed_num = flag == "--logprob-threshold"
+                && value.parse::<f32>().is_ok_and(|v| v.is_finite() && v <= 0.0);
             ensure!(
-                !value.starts_with('-'),
+                !value.starts_with('-') || signed_num,
                 "args: '{flag}' requires a value, got flag-like '{value}'"
             );
             if PATH_FLAGS.contains(&flag.as_str()) && !(flag == "--moe-profile" && moe_profile_disabled(value)) {
@@ -514,7 +527,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         let cfg = Config::parse(
-            "models:\n  a:\n    path: a.gguf\n    args: [\"--draft\", \"my drafts/d.gguf\", \"--ple\", \"tables/p.gguf\", \"--mmproj\", \"/abs/mmproj.gguf\", \"--no-draft\", \"--kv-q8\", \"--tp\", \"2\", \"--devices\", \"0,1\", \"--quant\", \"q4_1\", \"--device\", \"0\", \"--mode\", \"clean\", \"--default-temperature\", \"0.7\", \"--cpu\"]\ngroups:\n  g:\n    models: [a]\n",
+            "models:\n  a:\n    path: a.gguf\n    args: [\"--draft\", \"my drafts/d.gguf\", \"--ple\", \"tables/p.gguf\", \"--mmproj\", \"/abs/mmproj.gguf\", \"--vad-model\", \"vad/silero.bin\", \"--vad-threshold\", \"0.45\", \"--vad-min-speech-ms\", \"80\", \"--vad-min-silence-ms\", \"300\", \"--vad-pad-ms\", \"250\", \"--vad\", \"--no-speech-threshold\", \"0.75\", \"--logprob-threshold\", \"-1.5\", \"--compression-ratio-threshold\", \"2.8\", \"--no-whisper-filter\", \"--no-draft\", \"--kv-q8\", \"--tp\", \"2\", \"--devices\", \"0,1\", \"--quant\", \"q4_1\", \"--device\", \"0\", \"--mode\", \"clean\", \"--default-temperature\", \"0.7\", \"--cpu\"]\ngroups:\n  g:\n    models: [a]\n",
             base,
         )
         .unwrap();
@@ -527,6 +540,24 @@ mod tests {
                 base.join("tables/p.gguf").to_str().unwrap(),
                 "--mmproj",
                 "/abs/mmproj.gguf",
+                "--vad-model",
+                base.join("vad/silero.bin").to_str().unwrap(),
+                "--vad-threshold",
+                "0.45",
+                "--vad-min-speech-ms",
+                "80",
+                "--vad-min-silence-ms",
+                "300",
+                "--vad-pad-ms",
+                "250",
+                "--vad",
+                "--no-speech-threshold",
+                "0.75",
+                "--logprob-threshold",
+                "-1.5",
+                "--compression-ratio-threshold",
+                "2.8",
+                "--no-whisper-filter",
                 "--no-draft",
                 "--kv-q8",
                 "--tp",

@@ -22,7 +22,7 @@ pub enum Dory2KvMode {
     LastLoop,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Dory2Config {
     pub n_embd: usize,
     pub n_vocab: usize,
@@ -363,6 +363,60 @@ impl Dory2LoopSettings {
     }
 }
 
+/// Engine options. `chunk` is the most tokens per prefill batch; lane
+/// buffers are sized for `max_loops` loops at `ctx` tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dory2Opts {
+    pub ctx: usize,
+    pub loops: usize,
+    pub max_loops: usize,
+    pub kv_mode: Dory2KvMode,
+    pub chunk: usize,
+}
+
+impl Dory2Opts {
+    /// The loop and cache-mode settings from [`Dory2LoopSettings::from_lookup`]
+    /// (the `LUNATIC_DORY_*` variables, read through `lookup`) at `ctx`
+    /// tokens, with the default prefill chunk.
+    pub fn from_lookup(ctx: usize, file_max_loops: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        ensure!(ctx >= 1, "context length must be at least 1");
+        let Dory2LoopSettings { loops, max_loops, kv_mode } = Dory2LoopSettings::from_lookup(file_max_loops, lookup)?;
+        Ok(Self { ctx, loops, max_loops, kv_mode, chunk: DORY2_DEFAULT_CHUNK.min(ctx) })
+    }
+}
+
+/// The weight bytes [`dory2_memory_bytes`] counts for `cfg`: matrices as BF16
+/// (2 bytes), vectors as f32 (4 bytes), plus the token embedding. A checkpoint
+/// that keeps its own formats (`dory2_hf::estimate_dory2_hf_budget`) swaps this
+/// term for its header-derived figure.
+pub fn dory2_weight_bytes(cfg: &Dory2Config) -> u64 {
+    let c = cfg;
+    let (d, v, ff, r) = (c.n_embd, c.n_vocab, c.n_ff, c.adapter_rank);
+    let (qd, kvd) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+    let m = c.gdp_householder;
+    let (kd, hv) = (c.gdp_key_heads * c.gdp_key_dim, c.gdp_val_heads);
+    let vd = hv * c.gdp_val_dim;
+    let gdp_rows = kd + m * kd + m * vd + vd + hv + m * hv;
+
+    let mut mat = v * d /* output */ + v * d /* embedding */ + d * d /* state_update */;
+    let mut vecs = 4 * d; // output_norm, loop_entry_norm, state_update bias, state_alpha
+    for (p, kind) in c.layers.iter().enumerate() {
+        vecs += d;
+        if p >= c.n_input {
+            mat += 2 * d * r;
+        }
+        match kind {
+            Dory2LayerKind::Mlp => mat += 2 * d * ff,
+            Dory2LayerKind::Attn => mat += 2 * d * qd + 2 * d * kvd,
+            Dory2LayerKind::Gdp => {
+                mat += d * gdp_rows + vd * d;
+                vecs += 2 * hv + c.conv_dim() * c.gdp_conv_kernel + vd;
+            }
+        }
+    }
+    (mat * 2 + vecs * 4) as u64
+}
+
 /// Memory the Metal engine holds for `cfg` at `ctx` tokens with lanes sized
 /// for `max_loops`, with the default prefill chunk. It counts:
 ///
@@ -387,24 +441,7 @@ pub fn dory2_memory_bytes(cfg: &Dory2Config, ctx: usize, max_loops: usize) -> u6
     let vd = hv * c.gdp_val_dim;
     let gdp_rows = kd + m * kd + m * vd + vd + hv + m * hv;
 
-    // Weights: matrices as BF16 (2 bytes), vectors as f32 (4 bytes).
-    let mut mat = v * d /* output */ + v * d /* embedding */ + d * d /* state_update */;
-    let mut vecs = 4 * d; // output_norm, loop_entry_norm, state_update bias, state_alpha
-    for (p, kind) in c.layers.iter().enumerate() {
-        vecs += d;
-        if p >= c.n_input {
-            mat += 2 * d * r;
-        }
-        match kind {
-            Dory2LayerKind::Mlp => mat += 2 * d * ff,
-            Dory2LayerKind::Attn => mat += 2 * d * qd + 2 * d * kvd,
-            Dory2LayerKind::Gdp => {
-                mat += d * gdp_rows + vd * d;
-                vecs += 2 * hv + c.conv_dim() * c.gdp_conv_kernel + vd;
-            }
-        }
-    }
-    let weights = (mat * 2 + vecs * 4) as u64;
+    let weights = dory2_weight_bytes(c);
 
     let layer_cond = 3 * d + r;
     let loop_cond = 3 * d + if c.input_mixing { d } else { 0 };
@@ -429,12 +466,15 @@ pub fn dory2_memory_bytes(cfg: &Dory2Config, ctx: usize, max_loops: usize) -> u6
 /// - `Q8_0`: 8-bit block-32 symmetric (`34 B / 32` weights).
 /// - `Q4_1`: 4-bit block-32 asymmetric (`20 B / 32` weights) on trunk mixers/MLPs,
 ///   with `output.weight`, `state_update` and loop adapters kept in `Q8_0`.
+/// - `Native`: take each tensor's sidecar format (`Nvfp4` / `Q8` / `Bf16`), as
+///   a Hugging Face cache keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dory2Quant {
     #[default]
     Bf16,
     Q8_0,
     Q4_1,
+    Native,
 }
 
 impl Dory2Quant {
@@ -443,6 +483,7 @@ impl Dory2Quant {
             Self::Bf16 => "bf16",
             Self::Q8_0 => "q8_0",
             Self::Q4_1 => "q4_1",
+            Self::Native => "native",
         }
     }
 
@@ -451,7 +492,8 @@ impl Dory2Quant {
             "" | "bf16" => Ok(Self::Bf16),
             "q8_0" | "q8" => Ok(Self::Q8_0),
             "q4_1" | "q4" => Ok(Self::Q4_1),
-            other => bail!("unsupported Dory 2 --quant / LUNATIC_DORY_QUANT {other:?} (expected bf16, q8_0 or q4_1)"),
+            "native" => Ok(Self::Native),
+            other => bail!("unsupported Dory 2 --quant / LUNATIC_DORY_QUANT {other:?} (expected bf16, q8_0, q4_1 or native)"),
         }
     }
 
@@ -464,10 +506,12 @@ impl Dory2Quant {
 }
 
 /// Memory estimate matching [`dory2_memory_bytes`] for `Bf16`, or the reduced
-/// GPU weight footprint when quantized on load to `Q8_0` or `Q4_1`.
+/// GPU weight footprint when quantized on load to `Q8_0` or `Q4_1`. `Native`
+/// takes the sidecar formats, whose sizes `cfg` does not show, so it gives the
+/// BF16 figure; callers with a cache pass the sidecar figure.
 pub fn dory2_memory_bytes_quant(cfg: &Dory2Config, ctx: usize, max_loops: usize, quant: Dory2Quant) -> u64 {
     let base = dory2_memory_bytes(cfg, ctx, max_loops);
-    if quant == Dory2Quant::Bf16 {
+    if matches!(quant, Dory2Quant::Bf16 | Dory2Quant::Native) {
         return base;
     }
     let c = cfg;
@@ -496,7 +540,7 @@ pub fn dory2_memory_bytes_quant(cfg: &Dory2Config, ctx: usize, max_loops: usize,
     // `token_embd` is demand-paged on the host (only active vocabulary rows fault in).
     let emb_working = ((v * d * 2) as u64).min(64 << 20);
     let new_mat_bytes = match quant {
-        Dory2Quant::Bf16 => old_mat_bytes,
+        Dory2Quant::Bf16 | Dory2Quant::Native => old_mat_bytes,
         Dory2Quant::Q8_0 => q8_bytes(q8_elems + trunk_elems) + emb_working,
         Dory2Quant::Q4_1 => q8_bytes(q8_elems) + q41_bytes(trunk_elems) + emb_working,
     };
@@ -900,6 +944,65 @@ impl Dory2CondTables {
     pub fn max_loops(&self) -> usize {
         self.per_k.len()
     }
+}
+
+/// Offsets (in floats) of one layer visit's conditioning in the table.
+#[derive(Debug, Clone, Copy)]
+pub struct LayerOff {
+    pub gamma: u32,
+    pub beta: u32,
+    pub gate: u32,
+    pub adapter_gate: u32,
+}
+
+pub struct LoopOff {
+    pub entry_gamma: u32,
+    pub entry_beta: u32,
+    pub input_mix: u32,
+    pub exit_gate: u32,
+    /// One per recurrent-block layer.
+    pub layers: Vec<LayerOff>,
+}
+
+pub struct CondOffK {
+    pub loops: Vec<LoopOff>,
+    /// One per output-block layer.
+    pub output: Vec<LayerOff>,
+}
+
+/// The conditioning table: every vector for every loop count up to
+/// `max_loops`, and where each one starts.
+pub fn build_cond_table(cfg: &Dory2Config, tables: &Dory2CondTables, max_loops: usize) -> (Vec<f32>, Vec<CondOffK>) {
+    let mut tab: Vec<f32> = Vec::new();
+    let mut put = |v: &[f32]| -> u32 {
+        let o = tab.len() as u32;
+        tab.extend_from_slice(v);
+        o
+    };
+    let mut out = Vec::with_capacity(max_loops);
+    for k in 1..=max_loops {
+        let ck = tables.for_loops(k);
+        let mut layer = |l: &crate::dory2::Dory2LayerCond| LayerOff {
+            gamma: put(&l.gamma),
+            beta: put(&l.beta),
+            gate: put(&l.gate),
+            adapter_gate: put(&l.adapter_gate),
+        };
+        let mut loops = Vec::with_capacity(k);
+        for lc in &ck.loops {
+            let layers: Vec<LayerOff> = lc.layers.iter().map(&mut layer).collect();
+            loops.push(LoopOff { entry_gamma: 0, entry_beta: 0, input_mix: 0, exit_gate: 0, layers });
+        }
+        let output: Vec<LayerOff> = ck.output.iter().map(&mut layer).collect();
+        for (lo, lc) in loops.iter_mut().zip(&ck.loops) {
+            lo.entry_gamma = put(&lc.entry_gamma);
+            lo.entry_beta = put(&lc.entry_beta);
+            lo.input_mix = if cfg.input_mixing { put(&lc.input_mix) } else { 0 };
+            lo.exit_gate = put(&lc.exit_gate);
+        }
+        out.push(CondOffK { loops, output });
+    }
+    (tab, out)
 }
 
 /// One DeltaProduct layer's weights widened to f32, row-major `out × in`.
@@ -1767,6 +1870,148 @@ fn write_gguf_file(path: &Path, kvs: &[(&str, ToyKv)], tensors: &[ToyTensor]) ->
     std::fs::write(path, h).with_context(|| format!("writing {}", path.display()))
 }
 
+// Toy dimensions shared by both toy checkpoints; `ToyDims` widens `d`, `ff`
+// and `rank` for the HF toy so NVFP4's 64-wide blocks fit.
+const TOY_VOCAB: usize = 288;
+const TOY_NH: usize = 6;
+const TOY_NKV: usize = 2;
+const TOY_HD: usize = 16;
+const TOY_GDP_STEPS: usize = 3;
+const TOY_KEY_HEADS: usize = 2;
+const TOY_KEY_DIM: usize = 8;
+const TOY_VAL_HEADS: usize = 24;
+const TOY_VAL_DIM: usize = 4;
+const TOY_CONV_KERNEL: usize = 4;
+const TOY_COND: usize = 16;
+const TOY_N_IN: usize = 14;
+const TOY_N_REC: usize = 24;
+const TOY_N_OUT: usize = 14;
+const TOY_LOOPS: usize = 4;
+const TOY_CTX: usize = 4096;
+const TOY_EOS: usize = 11;
+
+/// The three toy dimensions the two writers differ in.
+#[derive(Debug, Clone, Copy)]
+struct ToyDims {
+    d: usize,
+    ff: usize,
+    rank: usize,
+}
+
+const TOY_CONTROL: [&str; 12] = [
+    "<unk>",
+    "<s>",
+    "</s>",
+    "[INST]",
+    "[/INST]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "<|im_start|>",
+    "<|im_end|>",
+];
+const TOY_MARKERS: [&str; 6] = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"];
+const TOY_PIECES: [&str; 14] = ["He", "ll", "llo", "Hello", "Ġt", "in", "th", "the", "er", "on", "an", "at", "en", "es"];
+
+/// The toy tokenizer: 12 control ids (2 = `</s>`, 11 = `<|im_end|>`), the 6
+/// think and tool markers, then the 256 byte tokens and 14 merged pieces.
+fn toy_tokens() -> Vec<String> {
+    let mut tokens: Vec<String> = TOY_CONTROL.iter().chain(TOY_MARKERS.iter()).map(|s| s.to_string()).collect();
+    tokens.extend((0..=255u8).map(|b| gpt2_byte_char(b).to_string()));
+    tokens.extend(TOY_PIECES.iter().map(|s| s.to_string()));
+    tokens
+}
+
+/// Toy weights as GGUF-named tensors: matrices BF16, vectors and the
+/// `conv1d` kernel F32.
+fn toy_tensors(opts: &Dory2ToyOpts, dims: ToyDims) -> Result<ToyWriter> {
+    let ToyDims { d, ff, rank } = dims;
+    let (kd, vd) = (TOY_KEY_HEADS * TOY_KEY_DIM, TOY_VAL_HEADS * TOY_VAL_DIM);
+    let cd = TOY_GDP_STEPS * vd + (TOY_GDP_STEPS + 1) * kd;
+    let bias = opts.logit_bias;
+    if let Some((id, _)) = bias
+        && id as usize >= TOY_VOCAB
+    {
+        bail!("logit_bias token {id} is outside the toy vocabulary of {TOY_VOCAB}");
+    }
+    let keep = bias.is_some();
+    const CH0: f32 = 4.0;
+
+    let mut w = ToyWriter { seed: opts.seed, tensors: Vec::new() };
+    let mut embd = w.uniform("token_embd.weight", d * TOY_VOCAB, -1.0, 1.0);
+    if keep {
+        for row in embd.chunks_exact_mut(d) {
+            row[0] = CH0;
+        }
+    }
+    w.push_bf16("token_embd.weight", d, TOY_VOCAB, &embd);
+    let mut onorm = w.uniform("output_norm.weight", d, 0.9, 1.1);
+    let mut out = w.mat_vals("output.weight", d, TOY_VOCAB, 1.0);
+    if let Some((id, b)) = bias {
+        onorm[0] = 1.0;
+        let row = &mut out[id as usize * d..(id as usize + 1) * d];
+        row.fill(0.0);
+        // Channel 0 of the final state is at least CH0 and the rms of a
+        // `d`-wide state is a few units, so this adds about `b` or more.
+        row[0] = b / 2.0;
+    }
+    w.push_f32("output_norm.weight", &[d], &onorm);
+    w.push_bf16("output.weight", d, TOY_VOCAB, &out);
+    w.linear("loop_cond_up", 2 * TOY_COND, TOY_COND, 1.0, (-0.1, 0.1));
+    w.linear("loop_cond_down", TOY_COND, TOY_COND, 1.0, (-0.1, 0.1));
+    w.vec("loop_entry_norm.weight", d, 0.9, 1.1);
+    w.linear("loop_entry_gamma", TOY_COND, d, 0.3, (-0.1, 0.1));
+    w.linear("loop_entry_beta", TOY_COND, d, 0.3, (-0.1, 0.1));
+    w.linear("loop_exit_gate", TOY_COND, d, 0.3, (0.2, 0.6));
+    w.linear("loop_input_mix", TOY_COND, d, 0.3, (-0.2, 0.2));
+    w.linear("state_update", d, d, 1.0, (-0.2, 0.2));
+    w.vec("state_alpha.weight", d, -0.5, 1.0);
+
+    let kinds: Vec<char> = DORY2_LAYER_PATTERN.chars().collect();
+    for (p, &kind) in kinds.iter().enumerate() {
+        w.vec(&format!("blk.{p}.attn_norm.weight"), d, 0.9, 1.1);
+        if p >= TOY_N_IN {
+            w.linear(&format!("blk.{p}.loop_gamma"), TOY_COND, d, 0.3, (-0.05, 0.05));
+            w.linear(&format!("blk.{p}.loop_beta"), TOY_COND, d, 0.3, (-0.05, 0.05));
+            w.linear(&format!("blk.{p}.loop_gate"), TOY_COND, d, 0.3, (-0.05, 0.05));
+            w.linear(&format!("blk.{p}.loop_adapter_gate"), TOY_COND, rank, 1.0, (-0.1, 0.1));
+            w.mat(&format!("blk.{p}.loop_adapter_down.weight"), d, rank, 0.5);
+            w.mat(&format!("blk.{p}.loop_adapter_up.weight"), rank, d, 0.5);
+        }
+        match kind {
+            '-' => {
+                w.mat(&format!("blk.{p}.ffn_up.weight"), d, ff, 1.0);
+                w.writer(&format!("blk.{p}.ffn_down.weight"), ff, d, 0.3, keep);
+            }
+            '*' => {
+                w.mat(&format!("blk.{p}.attn_q.weight"), d, TOY_NH * TOY_HD, 1.0);
+                w.mat(&format!("blk.{p}.attn_k.weight"), d, TOY_NKV * TOY_HD, 1.0);
+                w.mat(&format!("blk.{p}.attn_v.weight"), d, TOY_NKV * TOY_HD, 1.0);
+                w.writer(&format!("blk.{p}.attn_output.weight"), TOY_NH * TOY_HD, d, 0.3, keep);
+            }
+            _ => {
+                w.mat(&format!("blk.{p}.attn_q.weight"), d, kd, 1.0);
+                w.mat(&format!("blk.{p}.attn_k.weight"), d, TOY_GDP_STEPS * kd, 1.0);
+                w.mat(&format!("blk.{p}.attn_v.weight"), d, TOY_GDP_STEPS * vd, 1.0);
+                w.mat(&format!("blk.{p}.attn_gate.weight"), d, vd, 1.0);
+                w.mat(&format!("blk.{p}.ssm_alpha.weight"), d, TOY_VAL_HEADS, 1.0);
+                w.mat(&format!("blk.{p}.ssm_beta.weight"), d, TOY_GDP_STEPS * TOY_VAL_HEADS, 1.0);
+                let a: Vec<f32> =
+                    w.uniform(&format!("blk.{p}.ssm_a"), TOY_VAL_HEADS, -1.0, 0.5).iter().map(|x| -x.exp()).collect();
+                w.push_f32(&format!("blk.{p}.ssm_a"), &[TOY_VAL_HEADS], &a);
+                w.vec(&format!("blk.{p}.ssm_dt.bias"), TOY_VAL_HEADS, -1.0, 0.5);
+                let conv = w.uniform(&format!("blk.{p}.ssm_conv1d.weight"), TOY_CONV_KERNEL * cd, -0.5, 0.5);
+                w.push_f32(&format!("blk.{p}.ssm_conv1d.weight"), &[TOY_CONV_KERNEL, cd], &conv);
+                w.vec(&format!("blk.{p}.ssm_norm.weight"), vd, 0.9, 1.1);
+                w.writer(&format!("blk.{p}.ssm_out.weight"), vd, d, 0.3, keep);
+            }
+        }
+    }
+    Ok(w)
+}
+
 /// Synthetic checkpoint with the toy dimensions (`n_embd 96`, `n_ff 192`,
 /// vocab 288, attention 6 / 2 heads × 16, DeltaProduct 3 steps, 2 key heads
 /// × 8, 24 value heads × 4, conv kernel 4, cond dim 16, adapter rank 32,
@@ -1776,168 +2021,561 @@ fn write_gguf_file(path: &Path, kvs: &[(&str, ToyKv)], tensors: &[ToyTensor]) ->
 /// the think and tool markers as user-defined tokens, then 256 byte tokens,
 /// padded to 288 with merged pieces.
 pub fn write_toy_dory2_gguf(path: &Path, opts: &Dory2ToyOpts) -> Result<Dory2Config> {
-    const D: usize = 96;
-    const FF: usize = 192;
-    const VOCAB: usize = 288;
-    const NH: usize = 6;
-    const NKV: usize = 2;
-    const HD: usize = 16;
-    const M: usize = 3;
-    const HK: usize = 2;
-    const DK: usize = 8;
-    const HV: usize = 24;
-    const DV: usize = 4;
-    const KER: usize = 4;
-    const C: usize = 16;
-    const RANK: usize = 32;
-    const N_IN: usize = 14;
-    const N_REC: usize = 24;
-    const N_OUT: usize = 14;
-    let (kd, vd) = (HK * DK, HV * DV);
-    let cd = M * vd + (M + 1) * kd;
-    let bias = opts.logit_bias;
-    if let Some((id, _)) = bias
-        && id as usize >= VOCAB
-    {
-        bail!("logit_bias token {id} is outside the toy vocabulary of {VOCAB}");
-    }
-    let keep = bias.is_some();
-    const CH0: f32 = 4.0;
-
-    let mut w = ToyWriter { seed: opts.seed, tensors: Vec::new() };
-    let mut embd = w.uniform("token_embd.weight", D * VOCAB, -1.0, 1.0);
-    if keep {
-        for row in embd.as_chunks_mut::<D>().0 {
-            row[0] = CH0;
-        }
-    }
-    w.push_bf16("token_embd.weight", D, VOCAB, &embd);
-    let mut onorm = w.uniform("output_norm.weight", D, 0.9, 1.1);
-    let mut out = w.mat_vals("output.weight", D, VOCAB, 1.0);
-    if let Some((id, b)) = bias {
-        onorm[0] = 1.0;
-        let row = &mut out[id as usize * D..(id as usize + 1) * D];
-        row.fill(0.0);
-        // Channel 0 of the final state is at least CH0 and the rms of a
-        // 96-wide state is a few units, so this adds about `b` or more.
-        row[0] = b / 2.0;
-    }
-    w.push_f32("output_norm.weight", &[D], &onorm);
-    w.push_bf16("output.weight", D, VOCAB, &out);
-    w.linear("loop_cond_up", 2 * C, C, 1.0, (-0.1, 0.1));
-    w.linear("loop_cond_down", C, C, 1.0, (-0.1, 0.1));
-    w.vec("loop_entry_norm.weight", D, 0.9, 1.1);
-    w.linear("loop_entry_gamma", C, D, 0.3, (-0.1, 0.1));
-    w.linear("loop_entry_beta", C, D, 0.3, (-0.1, 0.1));
-    w.linear("loop_exit_gate", C, D, 0.3, (0.2, 0.6));
-    w.linear("loop_input_mix", C, D, 0.3, (-0.2, 0.2));
-    w.linear("state_update", D, D, 1.0, (-0.2, 0.2));
-    w.vec("state_alpha.weight", D, -0.5, 1.0);
-
-    let kinds: Vec<char> = DORY2_LAYER_PATTERN.chars().collect();
-    for (p, &kind) in kinds.iter().enumerate() {
-        w.vec(&format!("blk.{p}.attn_norm.weight"), D, 0.9, 1.1);
-        if p >= N_IN {
-            w.linear(&format!("blk.{p}.loop_gamma"), C, D, 0.3, (-0.05, 0.05));
-            w.linear(&format!("blk.{p}.loop_beta"), C, D, 0.3, (-0.05, 0.05));
-            w.linear(&format!("blk.{p}.loop_gate"), C, D, 0.3, (-0.05, 0.05));
-            w.linear(&format!("blk.{p}.loop_adapter_gate"), C, RANK, 1.0, (-0.1, 0.1));
-            w.mat(&format!("blk.{p}.loop_adapter_down.weight"), D, RANK, 0.5);
-            w.mat(&format!("blk.{p}.loop_adapter_up.weight"), RANK, D, 0.5);
-        }
-        match kind {
-            '-' => {
-                w.mat(&format!("blk.{p}.ffn_up.weight"), D, FF, 1.0);
-                w.writer(&format!("blk.{p}.ffn_down.weight"), FF, D, 0.3, keep);
-            }
-            '*' => {
-                w.mat(&format!("blk.{p}.attn_q.weight"), D, NH * HD, 1.0);
-                w.mat(&format!("blk.{p}.attn_k.weight"), D, NKV * HD, 1.0);
-                w.mat(&format!("blk.{p}.attn_v.weight"), D, NKV * HD, 1.0);
-                w.writer(&format!("blk.{p}.attn_output.weight"), NH * HD, D, 0.3, keep);
-            }
-            _ => {
-                w.mat(&format!("blk.{p}.attn_q.weight"), D, kd, 1.0);
-                w.mat(&format!("blk.{p}.attn_k.weight"), D, M * kd, 1.0);
-                w.mat(&format!("blk.{p}.attn_v.weight"), D, M * vd, 1.0);
-                w.mat(&format!("blk.{p}.attn_gate.weight"), D, vd, 1.0);
-                w.mat(&format!("blk.{p}.ssm_alpha.weight"), D, HV, 1.0);
-                w.mat(&format!("blk.{p}.ssm_beta.weight"), D, M * HV, 1.0);
-                let a: Vec<f32> = w.uniform(&format!("blk.{p}.ssm_a"), HV, -1.0, 0.5).iter().map(|x| -x.exp()).collect();
-                w.push_f32(&format!("blk.{p}.ssm_a"), &[HV], &a);
-                w.vec(&format!("blk.{p}.ssm_dt.bias"), HV, -1.0, 0.5);
-                let conv = w.uniform(&format!("blk.{p}.ssm_conv1d.weight"), KER * cd, -0.5, 0.5);
-                w.push_f32(&format!("blk.{p}.ssm_conv1d.weight"), &[KER, cd], &conv);
-                w.vec(&format!("blk.{p}.ssm_norm.weight"), vd, 0.9, 1.1);
-                w.writer(&format!("blk.{p}.ssm_out.weight"), vd, D, 0.3, keep);
-            }
-        }
-    }
-
-    const CONTROL: [&str; 12] = [
-        "<unk>",
-        "<s>",
-        "</s>",
-        "[INST]",
-        "[/INST]",
-        "[AVAILABLE_TOOLS]",
-        "[/AVAILABLE_TOOLS]",
-        "[TOOL_RESULTS]",
-        "[/TOOL_RESULTS]",
-        "[TOOL_CALLS]",
-        "<|im_start|>",
-        "<|im_end|>",
-    ];
-    const MARKERS: [&str; 6] = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"];
-    const PIECES: [&str; 14] = ["He", "ll", "llo", "Hello", "Ġt", "in", "th", "the", "er", "on", "an", "at", "en", "es"];
-    let mut tokens: Vec<String> = CONTROL.iter().chain(MARKERS.iter()).map(|s| s.to_string()).collect();
-    tokens.extend((0..=255u8).map(|b| gpt2_byte_char(b).to_string()));
-    tokens.extend(PIECES.iter().map(|s| s.to_string()));
-    debug_assert_eq!(tokens.len(), VOCAB);
-    let mut types = vec![3i32; CONTROL.len()];
-    types.extend(std::iter::repeat_n(4, MARKERS.len()));
-    types.extend(std::iter::repeat_n(1, 256 + PIECES.len()));
+    let dims = ToyDims { d: 96, ff: 192, rank: 32 };
+    let ToyDims { d, ff, rank } = dims;
+    let vd = TOY_VAL_HEADS * TOY_VAL_DIM;
+    let w = toy_tensors(opts, dims)?;
+    let tokens = toy_tokens();
+    debug_assert_eq!(tokens.len(), TOY_VOCAB);
+    let mut types = vec![3i32; TOY_CONTROL.len()];
+    types.extend(std::iter::repeat_n(4, TOY_MARKERS.len()));
+    types.extend(std::iter::repeat_n(1, 256 + TOY_PIECES.len()));
 
     let s = |x: &str| ToyKv::Str(x.to_string());
     let kvs: Vec<(&str, ToyKv)> = vec![
         ("general.architecture", s("dory2")),
         ("general.name", s("dory2-toy")),
-        ("dory2.block_count", ToyKv::U32(kinds.len() as u32)),
-        ("dory2.context_length", ToyKv::U32(4096)),
-        ("dory2.embedding_length", ToyKv::U32(D as u32)),
-        ("dory2.feed_forward_length", ToyKv::U32(FF as u32)),
-        ("dory2.attention.head_count", ToyKv::U32(NH as u32)),
-        ("dory2.attention.head_count_kv", ToyKv::U32(NKV as u32)),
-        ("dory2.attention.key_length", ToyKv::U32(HD as u32)),
-        ("dory2.attention.value_length", ToyKv::U32(HD as u32)),
+        ("dory2.block_count", ToyKv::U32(DORY2_LAYER_PATTERN.len() as u32)),
+        ("dory2.context_length", ToyKv::U32(TOY_CTX as u32)),
+        ("dory2.embedding_length", ToyKv::U32(d as u32)),
+        ("dory2.feed_forward_length", ToyKv::U32(ff as u32)),
+        ("dory2.attention.head_count", ToyKv::U32(TOY_NH as u32)),
+        ("dory2.attention.head_count_kv", ToyKv::U32(TOY_NKV as u32)),
+        ("dory2.attention.key_length", ToyKv::U32(TOY_HD as u32)),
+        ("dory2.attention.value_length", ToyKv::U32(TOY_HD as u32)),
         ("dory2.attention.layer_norm_rms_epsilon", ToyKv::F32(1e-5)),
-        ("dory2.input_layer_count", ToyKv::U32(N_IN as u32)),
-        ("dory2.recurrent_layer_count", ToyKv::U32(N_REC as u32)),
-        ("dory2.output_layer_count", ToyKv::U32(N_OUT as u32)),
-        ("dory2.num_loops", ToyKv::U32(4)),
+        ("dory2.input_layer_count", ToyKv::U32(TOY_N_IN as u32)),
+        ("dory2.recurrent_layer_count", ToyKv::U32(TOY_N_REC as u32)),
+        ("dory2.output_layer_count", ToyKv::U32(TOY_N_OUT as u32)),
+        ("dory2.num_loops", ToyKv::U32(TOY_LOOPS as u32)),
         ("dory2.layer_pattern", s(DORY2_LAYER_PATTERN)),
         ("dory2.recurrent_kv_cache_mode", s("per_loop")),
-        ("dory2.loop_conditioning.hidden_size", ToyKv::U32(C as u32)),
-        ("dory2.loop_conditioning.max_loops", ToyKv::U32(4)),
-        ("dory2.loop_adapter_rank", ToyKv::U32(RANK as u32)),
+        ("dory2.loop_conditioning.hidden_size", ToyKv::U32(TOY_COND as u32)),
+        ("dory2.loop_conditioning.max_loops", ToyKv::U32(TOY_LOOPS as u32)),
+        ("dory2.loop_adapter_rank", ToyKv::U32(rank as u32)),
         ("dory2.loop_input_mixing", ToyKv::Bool(true)),
-        ("dory2.ssm.conv_kernel", ToyKv::U32(KER as u32)),
+        ("dory2.ssm.conv_kernel", ToyKv::U32(TOY_CONV_KERNEL as u32)),
         ("dory2.ssm.inner_size", ToyKv::U32(vd as u32)),
-        ("dory2.ssm.state_size", ToyKv::U32(DK as u32)),
-        ("dory2.ssm.time_step_rank", ToyKv::U32(HV as u32)),
-        ("dory2.ssm.group_count", ToyKv::U32(HK as u32)),
-        ("dory2.ssm.householder_count", ToyKv::U32(M as u32)),
+        ("dory2.ssm.state_size", ToyKv::U32(TOY_KEY_DIM as u32)),
+        ("dory2.ssm.time_step_rank", ToyKv::U32(TOY_VAL_HEADS as u32)),
+        ("dory2.ssm.group_count", ToyKv::U32(TOY_KEY_HEADS as u32)),
+        ("dory2.ssm.householder_count", ToyKv::U32(TOY_GDP_STEPS as u32)),
         ("tokenizer.ggml.model", s("gpt2")),
         ("tokenizer.ggml.pre", s("pixtral")),
         ("tokenizer.ggml.tokens", ToyKv::StrArr(tokens)),
         ("tokenizer.ggml.token_type", ToyKv::I32Arr(types)),
         ("tokenizer.ggml.bos_token_id", ToyKv::U32(1)),
-        ("tokenizer.ggml.eos_token_id", ToyKv::U32(11)),
+        ("tokenizer.ggml.eos_token_id", ToyKv::U32(TOY_EOS as u32)),
         ("tokenizer.ggml.add_bos_token", ToyKv::Bool(false)),
     ];
     write_gguf_file(path, &kvs, &w.tensors)?;
     let g = Gguf::open(path)?;
     Dory2Config::from_gguf(&g)
+}
+
+// ---------------------------------------------------------------------------
+// Toy HF checkpoint directory
+// ---------------------------------------------------------------------------
+
+use crate::nemochonk_config::{e4m3_to_f32, f32_to_e4m3_rtne, mxfp4_e2m1_to_f32, upward_pow2_scale_f32};
+use crate::safetensors::{write_safetensors, Dtype, Safetensors};
+
+/// Stored format of one toy HF matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToyHfKind {
+    /// ModelOpt NVFP4: U8 `weight` `[rows, cols/2]`, F8_E4M3 `weight_scale`
+    /// `[rows, cols/16]` and F32 `weight_scale_2` `[1]`.
+    Nvfp4,
+    /// MXFP8: F8_E4M3 `weight` `[rows, cols]` and U8 UE8M0 `weight_scale`
+    /// `[rows, cols/32]`.
+    Mxfp8,
+    /// BF16 `weight` `[rows, cols]`.
+    Bf16,
+}
+
+/// Appendix A's HF name for a toy GGUF tensor name.
+fn hf_tensor_name(gguf: &str) -> Option<String> {
+    const GLOBAL: &[(&str, &str)] = &[
+        ("token_embd.weight", "model.embed_tokens.weight"),
+        ("output.weight", "lm_head.weight"),
+        ("output_norm.weight", "model.norm_f.weight"),
+        ("loop_cond_up.weight", "model.loop_conditioner.mlp.0.weight"),
+        ("loop_cond_up.bias", "model.loop_conditioner.mlp.0.bias"),
+        ("loop_cond_down.weight", "model.loop_conditioner.mlp.2.weight"),
+        ("loop_cond_down.bias", "model.loop_conditioner.mlp.2.bias"),
+        ("loop_entry_norm.weight", "model.loop_seam.entry_norm.weight"),
+        ("loop_entry_gamma.weight", "model.loop_seam.entry_gamma.weight"),
+        ("loop_entry_gamma.bias", "model.loop_seam.entry_gamma.bias"),
+        ("loop_entry_beta.weight", "model.loop_seam.entry_beta.weight"),
+        ("loop_entry_beta.bias", "model.loop_seam.entry_beta.bias"),
+        ("loop_exit_gate.weight", "model.loop_seam.exit_gate.weight"),
+        ("loop_exit_gate.bias", "model.loop_seam.exit_gate.bias"),
+        ("loop_input_mix.weight", "model.loop_seam.input_mix.weight"),
+        ("loop_input_mix.bias", "model.loop_seam.input_mix.bias"),
+        ("state_update.weight", "model.state_update.proj.weight"),
+        ("state_update.bias", "model.state_update.proj.bias"),
+        ("state_alpha.weight", "model.state_update.base_alpha_raw"),
+    ];
+    if let Some(&(_, hf)) = GLOBAL.iter().find(|(g, _)| *g == gguf) {
+        return Some(hf.to_string());
+    }
+    let (p, tail) = gguf.strip_prefix("blk.")?.split_once('.')?;
+    let hf = match tail {
+        "attn_norm.weight" => "norm.weight",
+        "attn_q.weight" => "mixer.q_proj.weight",
+        "attn_k.weight" => "mixer.k_proj.weight",
+        "attn_v.weight" => "mixer.v_proj.weight",
+        "attn_output.weight" => "mixer.o_proj.weight",
+        "attn_gate.weight" => "mixer.z_proj.weight",
+        "ffn_up.weight" => "mixer.up_proj.weight",
+        "ffn_down.weight" => "mixer.down_proj.weight",
+        "ssm_out.weight" => "mixer.out_proj.weight",
+        "ssm_alpha.weight" => "mixer.a_proj.weight",
+        "ssm_beta.weight" => "mixer.b_proj.weight",
+        "ssm_a" => "mixer.A_log",
+        "ssm_dt.bias" => "mixer.dt_bias",
+        "ssm_conv1d.weight" => "mixer.conv1d.weight",
+        "ssm_norm.weight" => "mixer.norm.weight",
+        "loop_gamma.weight" => "loop_conditioning.gamma_head.weight",
+        "loop_gamma.bias" => "loop_conditioning.gamma_head.bias",
+        "loop_beta.weight" => "loop_conditioning.beta_head.weight",
+        "loop_beta.bias" => "loop_conditioning.beta_head.bias",
+        "loop_gate.weight" => "loop_conditioning.gate_head.weight",
+        "loop_gate.bias" => "loop_conditioning.gate_head.bias",
+        "loop_adapter_gate.weight" => "loop_conditioning.adapter_gate.weight",
+        "loop_adapter_gate.bias" => "loop_conditioning.adapter_gate.bias",
+        "loop_adapter_down.weight" => "loop_conditioning.down_proj.weight",
+        "loop_adapter_up.weight" => "loop_conditioning.up_proj.weight",
+        _ => return None,
+    };
+    Some(format!("model.layers.{p}.{hf}"))
+}
+
+/// A toy GGUF-named tensor's values widened to f32.
+fn toy_tensor_f32(t: &ToyTensor) -> Vec<f32> {
+    match t.ggml_type {
+        0 => t.data.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+        _ => t.data.as_chunks::<2>().0.iter().map(|c| bf16::from_bits(u16::from_le_bytes(*c)).to_f32()).collect(),
+    }
+}
+
+fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter().flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes()).collect()
+}
+
+/// Nearest E2M1 code of `x`, sign bit included.
+fn e2m1_nibble(x: f32) -> u8 {
+    let sign = if x.is_sign_negative() { 8 } else { 0 };
+    let a = x.abs();
+    let mut best = 0u8;
+    let mut err = f32::INFINITY;
+    for c in 0..8u8 {
+        let e = (a - mxfp4_e2m1_to_f32(c)).abs();
+        if e < err {
+            err = e;
+            best = c;
+        }
+    }
+    sign | best
+}
+
+/// ModelOpt NVFP4: one F8_E4M3 scale per 16-weight group, one F32 scale for
+/// the tensor, and 8 code bytes per group where byte `k < 4` packs weights
+/// `2k` (low nibble) and `2k + 1` (high) and byte `4 + k` packs `8 + 2k` and
+/// `9 + 2k`, the order `glimmer_hf::pack_modelopt_nvfp4_row_streams` reads.
+/// Returns `(codes, scales, scale_2)`.
+fn nvfp4_pack(name: &str, vals: &[f32], rows: usize, cols: usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    ensure!(cols % 64 == 0, "{name}: NVFP4 stored width {cols} is not a multiple of 64");
+    ensure!(
+        vals.len() == rows * cols,
+        "{name}: {rows}x{cols} needs {} weights, got {}",
+        rows * cols,
+        vals.len()
+    );
+    let amax_all = vals.iter().fold(0f32, |m, &v| m.max(v.abs()));
+    let s2 = if amax_all > 0.0 { amax_all / 6.0 } else { 1.0 };
+    let mut codes = vec![0u8; rows * cols / 2];
+    let mut scales = vec![0u8; rows * cols / 16];
+    for (r, row) in vals.chunks_exact(cols).enumerate() {
+        for (g, blk) in row.chunks_exact(16).enumerate() {
+            let amax_g = blk.iter().fold(0f32, |m, &v| m.max(v.abs()));
+            let sb = f32_to_e4m3_rtne((amax_g / 6.0 / s2).min(448.0)) & 0x7F;
+            scales[r * (cols / 16) + g] = sb;
+            let sv = e4m3_to_f32(sb) * s2;
+            let inv = if sv > 0.0 { 1.0 / sv } else { 0.0 };
+            let mut nib = [0u8; 16];
+            for (i, &w) in blk.iter().enumerate() {
+                nib[i] = e2m1_nibble(w * inv);
+            }
+            let pg = &mut codes[r * (cols / 2) + g * 8..][..8];
+            for k in 0..4 {
+                pg[k] = nib[2 * k] | (nib[2 * k + 1] << 4);
+                pg[4 + k] = nib[8 + 2 * k] | (nib[9 + 2 * k] << 4);
+            }
+        }
+    }
+    Ok((codes, scales, s2.to_le_bytes().to_vec()))
+}
+
+/// MXFP8: one UE8M0 scale per 32-weight group and E4M3 codes of
+/// `w / 2^ceil(log2(amax / 448))`. Returns `(codes, scales)`.
+fn mxfp8_pack(name: &str, vals: &[f32], rows: usize, cols: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    ensure!(cols % 32 == 0, "{name}: MXFP8 stored width {cols} is not a multiple of 32");
+    ensure!(
+        vals.len() == rows * cols,
+        "{name}: {rows}x{cols} needs {} weights, got {}",
+        rows * cols,
+        vals.len()
+    );
+    let mut codes = vec![0u8; rows * cols];
+    let mut scales = vec![0u8; rows * cols / 32];
+    for r in 0..rows {
+        for g in 0..cols / 32 {
+            let base = r * cols + g * 32;
+            let blk = &vals[base..base + 32];
+            let amax = blk.iter().fold(0f32, |m, &v| m.max(v.abs()));
+            let (_scale, inv, exp) = upward_pow2_scale_f32(amax, 2f32.powi(-120), 448.0);
+            scales[r * (cols / 32) + g] = exp;
+            for (i, &w) in blk.iter().enumerate() {
+                codes[base + i] = f32_to_e4m3_rtne((w * inv).clamp(-448.0, 448.0));
+            }
+        }
+    }
+    Ok((codes, scales))
+}
+
+/// The `Dory2Config` the toy dimensions and `config.json` imply.
+fn toy_config(dims: ToyDims) -> Dory2Config {
+    let layers = DORY2_LAYER_PATTERN
+        .chars()
+        .map(|c| match c {
+            'M' => Dory2LayerKind::Gdp,
+            '*' => Dory2LayerKind::Attn,
+            '-' => Dory2LayerKind::Mlp,
+            other => panic!("dory2.layer_pattern has unknown layer character {other:?}"),
+        })
+        .collect();
+    // `Dory2Config::from_gguf`'s stop-token rule over the toy tokenizer.
+    let mut eos_ids: Vec<u32> = toy_tokens()
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| *t == "</s>" || *t == "<|im_end|>")
+        .map(|(i, _)| i as u32)
+        .collect();
+    eos_ids.push(TOY_EOS as u32);
+    eos_ids.sort_unstable();
+    eos_ids.dedup();
+    Dory2Config {
+        n_embd: dims.d,
+        n_vocab: TOY_VOCAB,
+        n_ctx_train: TOY_CTX,
+        n_ff: dims.ff,
+        n_head: TOY_NH,
+        n_head_kv: TOY_NKV,
+        head_dim: TOY_HD,
+        rms_eps: 1e-5,
+        layers,
+        n_input: TOY_N_IN,
+        n_recurrent: TOY_N_REC,
+        n_output: TOY_N_OUT,
+        max_loops: TOY_LOOPS,
+        cond_dim: TOY_COND,
+        cond_max_loops: TOY_LOOPS,
+        adapter_rank: dims.rank,
+        input_mixing: true,
+        gdp_householder: TOY_GDP_STEPS,
+        gdp_key_heads: TOY_KEY_HEADS,
+        gdp_key_dim: TOY_KEY_DIM,
+        gdp_val_heads: TOY_VAL_HEADS,
+        gdp_val_dim: TOY_VAL_DIM,
+        gdp_conv_kernel: TOY_CONV_KERNEL,
+        eos_ids,
+    }
+}
+
+/// Synthetic HF checkpoint directory with the toy layer pattern, tokenizer and
+/// dims widened to `n_embd 128`, `n_ff 256` and adapter rank 64 so NVFP4's
+/// 64-wide blocks fit: `config.json` (`model_type: "dory2"`), `tokenizer.json`
+/// and `model.safetensors`. `kind` receives each matrix's GGUF tensor name and
+/// picks its stored format; vectors and `ssm_conv1d` are BF16.
+pub fn write_toy_dory2_hf_dir(
+    dir: &Path,
+    opts: &Dory2ToyOpts,
+    kind: &dyn Fn(&str) -> ToyHfKind,
+) -> Result<Dory2Config> {
+    let dims = ToyDims { d: 128, ff: 256, rank: 64 };
+    let w = toy_tensors(opts, dims)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    let mut tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for t in &w.tensors {
+        let hf = hf_tensor_name(&t.name).with_context(|| format!("no HF tensor name for {}", t.name))?;
+        let shape: Vec<usize> = t.dims.iter().map(|&d| d as usize).collect();
+        let vals = toy_tensor_f32(t);
+        let conv = t.name.ends_with("ssm_conv1d.weight");
+        // The HF checkpoint stores `A_log`, the GGUF `ssm_a = -exp(A_log)`.
+        let vals: Vec<f32> = if t.name.ends_with(".ssm_a") { vals.iter().map(|&v| (-v).ln()).collect() } else { vals };
+        if shape.len() == 2 && !conv {
+            // GGUF `[cols, rows]` → HF `[rows, cols]`, same row-major values.
+            let (rows, cols) = (shape[1], shape[0]);
+            let base = hf.strip_suffix(".weight").with_context(|| format!("{hf}: matrix name has no .weight"))?;
+            match kind(&t.name) {
+                ToyHfKind::Nvfp4 => {
+                    let (codes, scales, s2) = nvfp4_pack(&t.name, &vals, rows, cols)?;
+                    tensors.push((hf.clone(), "U8", vec![rows, cols / 2], codes));
+                    tensors.push((format!("{base}.weight_scale"), "F8_E4M3", vec![rows, cols / 16], scales));
+                    tensors.push((format!("{base}.weight_scale_2"), "F32", vec![1], s2));
+                }
+                ToyHfKind::Mxfp8 => {
+                    let (codes, scales) = mxfp8_pack(&t.name, &vals, rows, cols)?;
+                    tensors.push((hf.clone(), "F8_E4M3", vec![rows, cols], codes));
+                    tensors.push((format!("{base}.weight_scale"), "U8", vec![rows, cols / 32], scales));
+                }
+                ToyHfKind::Bf16 => tensors.push((hf, "BF16", vec![rows, cols], bf16_bytes(&vals))),
+            }
+        } else {
+            let hf_shape = if conv { vec![shape[1], 1, shape[0]] } else { shape };
+            tensors.push((hf, "BF16", hf_shape, bf16_bytes(&vals)));
+        }
+    }
+    let refs: Vec<(&str, &str, &[usize], &[u8])> = tensors
+        .iter()
+        .map(|(n, ty, shape, data)| (n.as_str(), *ty, shape.as_slice(), data.as_slice()))
+        .collect();
+    let st_path = dir.join("model.safetensors");
+    write_safetensors(&st_path, &refs).with_context(|| format!("writing {}", st_path.display()))?;
+
+    let layers = DORY2_LAYER_PATTERN.len();
+    let cfg = serde_json::json!({
+        "architectures": ["Dory2ForCausalLM"],
+        "model_type": "dory2",
+        "max_position_embeddings": TOY_CTX,
+        "hidden_size": dims.d,
+        "intermediate_size": dims.ff,
+        "num_hidden_layers": layers,
+        "num_attention_heads": TOY_NH,
+        "num_key_value_heads": TOY_NKV,
+        "head_dim": TOY_HD,
+        "rms_norm_eps": 1e-5,
+        "n_input_layers": TOY_N_IN,
+        "n_recurrent_layers": TOY_N_REC,
+        "n_output_layers": TOY_N_OUT,
+        "n_recurrent_loops": TOY_LOOPS,
+        "recurrent_kv_cache_mode": "per_loop",
+        "loop_conditioning_hidden_size": TOY_COND,
+        "loop_conditioning_max_loops": TOY_LOOPS,
+        "loop_adapter_rank": dims.rank,
+        "loop_input_mixing": true,
+        "linear_conv_kernel_dim": TOY_CONV_KERNEL,
+        "linear_num_value_heads": TOY_VAL_HEADS,
+        "linear_value_head_dim": TOY_VAL_DIM,
+        "linear_key_head_dim": TOY_KEY_DIM,
+        "linear_num_key_heads": TOY_KEY_HEADS,
+        "linear_num_householder": TOY_GDP_STEPS,
+        "eos_token_id": TOY_EOS,
+        "vocab_size": TOY_VOCAB,
+    });
+    let cfg_path = dir.join("config.json");
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)
+        .with_context(|| format!("writing {}", cfg_path.display()))?;
+
+    let mut vocab = serde_json::Map::new();
+    for (id, tok) in toy_tokens().iter().enumerate() {
+        ensure!(vocab.insert(tok.clone(), id.into()).is_none(), "duplicate toy token {tok:?}");
+    }
+    let tok_path = dir.join("tokenizer.json");
+    std::fs::write(&tok_path, serde_json::to_string(&serde_json::json!({ "model": { "vocab": vocab } }))?)
+        .with_context(|| format!("writing {}", tok_path.display()))?;
+    Ok(toy_config(dims))
+}
+
+/// The `<stem>.scale` F32 value the native cache stores beside an NVFP4 matrix.
+fn oracle_nvfp4_scale(g: &Gguf, weight: &str) -> Result<f32> {
+    let name = format!("{}.scale", weight.strip_suffix(".weight").unwrap_or(weight));
+    let b = g.tensor_bytes(&name).with_context(|| format!("NVFP4 weight {weight} has no {name}"))?;
+    ensure!(b.len() >= 4, "{name}: truncated F32 scale");
+    Ok(f32::from_le_bytes(b[..4].try_into().unwrap()))
+}
+
+/// An F32 oracle GGUF at `to_path` built from the toy HF directory's native
+/// cache pair: the cache's metadata (minus `lunatic.hf_fingerprint`) and every
+/// tensor as an F32 payload, the sidecar matrices dequantized block by block
+/// (NVFP4 multiplied by its `<stem>.scale`). Only tests use it: the CPU
+/// reference reads plain F32/F16/BF16 payloads.
+pub fn write_toy_dory2_oracle_gguf(from_dir: &Path, to_path: &Path) -> Result<Dory2Config> {
+    let (g, sc) = crate::dory2_hf::open_or_build_dory2_hf_cache(from_dir, false)?;
+    let mut entries: Vec<(&String, &gguf::Value)> = g.meta.entries().collect();
+    entries.sort_by_key(|(k, _)| k.as_str());
+    let mut kvs: Vec<(&str, ToyKv)> = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        if k == "lunatic.hf_fingerprint" {
+            continue;
+        }
+        let kv = match v {
+            gguf::Value::Str(s) => ToyKv::Str(s.clone()),
+            gguf::Value::U32(x) => ToyKv::U32(*x),
+            gguf::Value::F32(x) => ToyKv::F32(*x),
+            gguf::Value::Bool(x) => ToyKv::Bool(*x),
+            gguf::Value::Arr(items) => ToyKv::StrArr(
+                items
+                    .iter()
+                    .map(|it| match it {
+                        gguf::Value::Str(s) => Ok(s.clone()),
+                        other => bail!("meta {k}: array element {other:?} is not a string"),
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+            other => bail!("meta {k}: unsupported value {other:?}"),
+        };
+        kvs.push((k.as_str(), kv));
+    }
+
+    let mut tensors: Vec<ToyTensor> = Vec::with_capacity(g.tensors.len());
+    for t in &g.tensors {
+        let dims = t.dims.clone();
+        let elems = dims.iter().product::<u64>() as usize;
+        let mut vals = vec![0f32; elems];
+        if let Some(e) = sc.tensor(&t.name) {
+            let c = e.canonical;
+            let segs = quant::segments(c);
+            let stream_len = |want: u8| -> usize { segs.iter().filter(|s| s.0 == want).map(|s| s.2 as usize).sum() };
+            let (cpb, ppb) = (stream_len(quant::STREAM_CODES), stream_len(quant::STREAM_PARAMS));
+            let (codes, params) = (sc.codes(e), sc.params(e));
+            let (bb, be) = (c.block_bytes() as usize, c.block_elems() as usize);
+            let n_blocks = elems / be;
+            ensure!(
+                codes.len() == n_blocks * cpb && params.len() == n_blocks * ppb,
+                "{}: sidecar streams are {:?} bytes for {n_blocks} blocks of {} ({cpb}, {ppb} bytes/block)",
+                t.name,
+                (codes.len(), params.len()),
+                c.name()
+            );
+            let mut inter = vec![0u8; n_blocks * bb];
+            for (b, blk) in inter.chunks_exact_mut(bb).enumerate() {
+                let (mut co, mut po) = (0usize, 0usize);
+                for &(stream, start, len) in segs {
+                    let (start, len) = (start as usize, len as usize);
+                    let (src, off) = if stream == quant::STREAM_CODES {
+                        let off = b * cpb + co;
+                        co += len;
+                        (codes, off)
+                    } else {
+                        let off = b * ppb + po;
+                        po += len;
+                        (params, off)
+                    };
+                    blk[start..start + len].copy_from_slice(&src[off..off + len]);
+                }
+            }
+            quant::dequant_row(c, &inter, &mut vals);
+            if c == quant::Canonical::Nvfp4 {
+                let scale = oracle_nvfp4_scale(&g, &t.name)?;
+                for v in &mut vals {
+                    *v *= scale;
+                }
+            }
+        } else {
+            let ty = WType::of(t)?;
+            widen_into(g.tensor_bytes(&t.name)?, ty, &mut vals);
+        }
+        tensors.push(ToyTensor {
+            name: t.name.clone(),
+            dims,
+            ggml_type: 0,
+            data: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        });
+    }
+    write_gguf_file(to_path, &kvs, &tensors)?;
+    let g = Gguf::open(to_path)?;
+    Dory2Config::from_gguf(&g)
+}
+
+/// E2M1 nibble → value: the low 3 bits index the table, bit 3 is the sign.
+fn ref_e2m1(nib: u8) -> f32 {
+    const V: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let v = V[(nib & 7) as usize];
+    if nib & 8 != 0 { -v } else { v }
+}
+
+/// F8_E4M3 byte → value.
+fn ref_e4m3(b: u8) -> f32 {
+    let e = ((b >> 3) & 0x0F) as i32;
+    let m = (b & 7) as f32;
+    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    if e == 15 && b & 7 == 7 {
+        f32::NAN
+    } else if e == 0 {
+        sign * m / 512.0
+    } else {
+        sign * (1.0 + m / 8.0) * 2f32.powi(e - 7)
+    }
+}
+
+/// UE8M0 byte → value.
+fn ref_ue8m0(b: u8) -> f32 {
+    if b == 255 { f32::NAN } else if b == 0 { 2f32.powi(-127) } else { 2f32.powi(b as i32 - 127) }
+}
+
+/// Independent reference decoder for the toy HF directory: ModelOpt NVFP4
+/// (`e2m1[code] * e4m3(scale_byte) * weight_scale_2`), MXFP8
+/// (`e4m3[code] * 2^(ue8m0 - 127)`) or BF16. `hf_name` is the HF tensor name
+/// without its `.weight` suffix; returns the logical shape (`[rows, cols]`, or
+/// the stored shape for BF16) and its row-major f32 values.
+pub fn toy_hf_dequant(dir: &Path, hf_name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
+    let st = Safetensors::open_dir(dir)?;
+    let weight = format!("{hf_name}.weight");
+    let (v, raw) = st.raw(&weight)?;
+    let shape = v.shape.clone();
+    match v.dtype {
+        Dtype::Bf16 => {
+            let vals = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16::from_bits(u16::from_le_bytes(*c)).to_f32())
+                .collect();
+            Ok((shape, vals))
+        }
+        Dtype::U8 => {
+            ensure!(shape.len() == 2, "{weight}: NVFP4 tensor is not a matrix");
+            let (rows, cols) = (shape[0], shape[1] * 2);
+            let (sv, scales) = st.raw(&format!("{hf_name}.weight_scale"))?;
+            let (s2v, s2_raw) = st.raw(&format!("{hf_name}.weight_scale_2"))?;
+            ensure!(sv.dtype == Dtype::F8E4M3, "{hf_name}.weight_scale is {:?}, not F8_E4M3", sv.dtype);
+            ensure!(s2v.dtype == Dtype::F32, "{hf_name}.weight_scale_2 is {:?}, not F32", s2v.dtype);
+            ensure!(scales.len() == rows * (cols / 16), "{hf_name}.weight_scale has {} bytes", scales.len());
+            ensure!(s2_raw.len() >= 4, "{hf_name}.weight_scale_2 is truncated");
+            let s2 = f32::from_le_bytes(s2_raw[..4].try_into().unwrap());
+            let mut out = vec![0f32; rows * cols];
+            for r in 0..rows {
+                for g in 0..cols / 16 {
+                    let sc = ref_e4m3(scales[r * (cols / 16) + g]) * s2;
+                    let pg = &raw[r * (cols / 2) + g * 8..][..8];
+                    for k in 0..4 {
+                        out[r * cols + g * 16 + 2 * k] = ref_e2m1(pg[k] & 0xF) * sc;
+                        out[r * cols + g * 16 + 2 * k + 1] = ref_e2m1(pg[k] >> 4) * sc;
+                        out[r * cols + g * 16 + 8 + 2 * k] = ref_e2m1(pg[4 + k] & 0xF) * sc;
+                        out[r * cols + g * 16 + 9 + 2 * k] = ref_e2m1(pg[4 + k] >> 4) * sc;
+                    }
+                }
+            }
+            Ok((vec![rows, cols], out))
+        }
+        Dtype::F8E4M3 => {
+            ensure!(shape.len() == 2, "{weight}: MXFP8 tensor is not a matrix");
+            let (rows, cols) = (shape[0], shape[1]);
+            let (sv, scales) = st.raw(&format!("{hf_name}.weight_scale"))?;
+            ensure!(sv.dtype == Dtype::U8, "{hf_name}.weight_scale is {:?}, not U8", sv.dtype);
+            ensure!(scales.len() == rows * (cols / 32), "{hf_name}.weight_scale has {} bytes", scales.len());
+            let out = raw
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| ref_e4m3(b) * ref_ue8m0(scales[i / 32]))
+                .collect();
+            Ok((vec![rows, cols], out))
+        }
+        other => bail!("{weight}: toy_hf_dequant cannot decode dtype {other:?}"),
+    }
 }
 
 #[cfg(test)]
@@ -1976,5 +2614,59 @@ mod loop_settings_tests {
         let one = Dory2LoopSettings::from_lookup(1, &|_| None).unwrap();
         assert_eq!((one.loops, one.max_loops), (1, 1));
         assert!(Dory2LoopSettings::from_lookup(0, &|_| None).is_err(), "a file with no loops accepted");
+    }
+}
+
+#[cfg(test)]
+mod cond_table_tests {
+    use super::*;
+
+    /// `build_cond_table` covers every vector of every loop count once, in
+    /// loop-count order, with contiguous offsets.
+    #[test]
+    fn cond_table_offsets_are_contiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("toy.gguf");
+        let cfg = write_toy_dory2_gguf(&path, &Dory2ToyOpts::default()).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let tables = Dory2CondTables::build(&g, &cfg).unwrap();
+        let (tab, offs) = build_cond_table(&cfg, &tables, 2);
+        assert_eq!(offs.len(), 2);
+        let d = cfg.n_embd as u32;
+        let r = cfg.adapter_rank as u32;
+        for (ki, off) in offs.iter().enumerate() {
+            assert_eq!(off.loops.len(), ki + 1);
+            assert_eq!(off.output.len(), cfg.n_output);
+            for lo in &off.loops {
+                assert_eq!(lo.layers.len(), cfg.n_recurrent);
+                for lc in &lo.layers {
+                    assert_eq!((lc.beta, lc.gate, lc.adapter_gate), (lc.gamma + d, lc.gamma + 2 * d, lc.gamma + 3 * d));
+                    assert!(lc.adapter_gate + r <= tab.len() as u32);
+                }
+                assert!(lo.exit_gate + d <= tab.len() as u32);
+                if cfg.input_mixing {
+                    assert_eq!(lo.input_mix, lo.entry_beta + d);
+                } else {
+                    assert_eq!(lo.input_mix, 0);
+                }
+            }
+            for lc in &off.output {
+                assert!(lc.adapter_gate + r <= tab.len() as u32);
+            }
+            let last = off.loops.last().unwrap();
+            if ki + 1 == offs.len() {
+                assert_eq!(last.exit_gate + d, tab.len() as u32);
+            }
+        }
+        let loop_cond = 3 * d + if cfg.input_mixing { d } else { 0 };
+        let per_k = |k: u32| (k * cfg.n_recurrent as u32 + cfg.n_output as u32) * (3 * d + r) + k * loop_cond;
+        assert_eq!(per_k(1) + per_k(2), tab.len() as u32);
+        // The offsets index the f32 vectors they were built from.
+        let first = &tables.for_loops(1).loops[0].layers[0];
+        let off = offs[0].loops[0].layers[0];
+        assert_eq!(&tab[off.gamma as usize..][..d as usize], first.gamma.as_slice());
+        assert_eq!(&tab[off.beta as usize..][..d as usize], first.beta.as_slice());
+        assert_eq!(&tab[off.gate as usize..][..d as usize], first.gate.as_slice());
+        assert_eq!(&tab[off.adapter_gate as usize..][..r as usize], first.adapter_gate.as_slice());
     }
 }

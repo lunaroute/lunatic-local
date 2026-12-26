@@ -12,8 +12,9 @@ pub mod config;
 pub mod cpu;
 pub mod cpu_lane;
 pub mod dory2;
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 pub mod dory2_gpu;
+pub mod dory2_hf;
 pub mod dspark;
 #[cfg(feature = "vulkan")]
 pub mod dflash_gpu;
@@ -79,6 +80,7 @@ pub mod qwen4_dflash2_gpu;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_gpu;
 pub mod safetensors;
+pub mod silero_vad;
 pub mod suffix;
 #[cfg(feature = "vulkan")]
 mod qwen4_prefill;

@@ -476,7 +476,7 @@ impl Runner<'_> {
                     ..Default::default()
                 };
                 if m == 1 {
-                    self.launch("tts_gemv_f16_warp", [(out_dim as u32).div_ceil(8), 1, 1], [256, 1, 1], &mut a)
+                    self.launch("tts_gemv_f16_warp_sk", [(out_dim as u32).div_ceil(4), 1, 1], [256, 1, 1], &mut a)
                 } else if m == 2 {
                     self.launch("tts_gemv_f16_warp2", [(out_dim as u32).div_ceil(8), 1, 1], [256, 1, 1], &mut a)
                 } else {
@@ -505,7 +505,7 @@ impl Runner<'_> {
                     ..Default::default()
                 };
                 if m == 1 {
-                    self.launch("tts_gemv_q8_0_warp", [(out_dim as u32).div_ceil(8), 1, 1], [256, 1, 1], &mut a)
+                    self.launch("tts_gemv_q8_0_warp_sk", [(out_dim as u32).div_ceil(4), 1, 1], [256, 1, 1], &mut a)
                 } else if m == 2 {
                     self.launch("tts_gemv_q8_0_warp2", [(out_dim as u32).div_ceil(8), 1, 1], [256, 1, 1], &mut a)
                 } else {

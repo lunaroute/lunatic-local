@@ -137,9 +137,27 @@ void main() {
     else if (OP == 13 && idx < d) quantize(b0[idx],idx);
     else if (OP == 19) {
         uint winner = argmax(0,d);
+        float gv = b0[winner];
+        float total_se = 1.0;
+        if (pc.a3 != 0 || pc.a4 != 0) {
+            barrier();
+            float se = 0.0;
+            for (uint i = tid; i < d; i += 256) se += exp(b0[i] - gv);
+            total_se = groupSum(vec2(se, 0.0)).x;
+        }
         if (tid == 0) {
-            u2[pc.a2] = winner;
-            if (pc.a1 != 0) { u1[0] = winner; u1[1]++; }
+            if (pc.a4 != 0) {
+                uint pid = pc.a4 - 1;
+                float prob = (pid < d && total_se > 0.0) ? (exp(b0[pid] - gv) / total_se) : 0.0;
+                u2[pc.a3] = floatBitsToUint(prob);
+            } else {
+                u2[pc.a2] = winner;
+                if (pc.a3 != 0) {
+                    float lp = total_se > 0.0 ? -log(total_se) : 0.0;
+                    u2[pc.a3] = floatBitsToUint(lp);
+                }
+                if (pc.a1 != 0) { u1[0] = winner; u1[1]++; }
+            }
         }
     }
 }

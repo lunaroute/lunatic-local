@@ -163,7 +163,7 @@ pub(super) fn diar_device(
             AsrDeviceArg::Cpu => unreachable!(),
         };
         return match cc {
-            Some((12, 0)) | Some((12, 1)) => DiarDevice::Eligible,
+            Some((8, 9)) | Some((12, 0)) | Some((12, 1)) => DiarDevice::Eligible,
             _ => DiarDevice::Unvalidated,
         };
     }
@@ -185,7 +185,7 @@ pub(super) fn diar_device(
 }
 
 fn select_cuda_ordinal(caps: &[Option<(i32, i32)>], env: Option<&str>) -> Option<usize> {
-    let supported = |cc: Option<(i32, i32)>| matches!(cc, Some((8, 6)) | Some((12, 0)) | Some((12, 1)));
+    let supported = |cc: Option<(i32, i32)>| matches!(cc, Some((8, 6)) | Some((8, 9)) | Some((12, 0)) | Some((12, 1)));
     if let Some(raw) = env {
         let ord: usize = raw.trim().parse().ok()?;
         return (ord < caps.len() && supported(caps[ord])).then_some(ord);
@@ -951,6 +951,8 @@ groups:
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[None], false, true, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[None], false, true, true), DiarDevice::Unvalidated);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[Some((12, 1))], false, false, true), DiarDevice::Eligible);
+        assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[Some((8, 9))], false, false, true), DiarDevice::Eligible);
+        assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[Some((8, 9))], false, false, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Gpu(0), None, &[Some((8, 6))], false, false, true), DiarDevice::Unvalidated);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[None, Some((12, 0))], false, false, true), DiarDevice::Eligible);
         assert_eq!(diar_device(AsrDeviceArg::Auto, None, &[None], false, false, true), DiarDevice::Unsupported);

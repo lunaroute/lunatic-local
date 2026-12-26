@@ -30,8 +30,9 @@ use crate::cohere_asr_cpu::{
 };
 use crate::safetensors::Safetensors;
 use crate::whisper::{
-    WHISPER_CHUNK_FRAMES, WHISPER_CHUNK_SAMPLES, WHISPER_SAMPLE_RATE, WhisperConfig,
-    WhisperMelFrontend, WhisperTokenizer,
+    WHISPER_CHUNK_FRAMES, WHISPER_CHUNK_SAMPLES, WHISPER_SAMPLE_RATE, WhisperChunkStats,
+    WhisperConfig, WhisperFilterOptions, WhisperMelFrontend, WhisperTokenizer,
+    finalize_whisper_chunk, has_token_repeat_loop,
 };
 
 const PROMPT_LEN_FIXED: usize = 4;
@@ -2300,8 +2301,19 @@ impl WhisperCpu {
         task: &str,
         max_tokens: usize,
     ) -> Result<(String, CohereTiming)> {
+        self.transcribe_with_filter(pcm, lang, task, max_tokens, &WhisperFilterOptions::default())
+    }
+
+    pub fn transcribe_with_filter(
+        &mut self,
+        pcm: &[f32],
+        lang: Option<&str>,
+        task: &str,
+        max_tokens: usize,
+        filter: &WhisperFilterOptions,
+    ) -> Result<(String, CohereTiming)> {
         if pcm.len() <= WHISPER_CHUNK_SAMPLES {
-            let (txt, _, tm) = self.transcribe_chunk(pcm, lang, task, max_tokens)?;
+            let (txt, _, tm) = self.transcribe_chunk(pcm, lang, task, max_tokens, filter)?;
             return Ok((txt, tm));
         }
         let mut texts = Vec::new();
@@ -2309,11 +2321,14 @@ impl WhisperCpu {
             audio_s: pcm.len() as f64 / WHISPER_SAMPLE_RATE as f64,
             ..Default::default()
         };
+        let mut stats = WhisperChunkStats::new();
         for ch in pcm.chunks(WHISPER_CHUNK_SAMPLES) {
-            let (txt, _, tm) = self.transcribe_chunk(ch, lang, task, max_tokens)?;
-            if !txt.is_empty() {
+            let (txt, _, tm) = self.transcribe_chunk(ch, lang, task, max_tokens, filter)?;
+            let kept = !txt.is_empty();
+            if kept {
                 texts.push(txt);
             }
+            stats.push(&tm, kept);
             total.mel_ms += tm.mel_ms;
             total.enc_ms += tm.enc_ms;
             total.dec_ms += tm.dec_ms;
@@ -2321,7 +2336,9 @@ impl WhisperCpu {
             total.enc_frames += tm.enc_frames;
             total.n_tokens += tm.n_tokens;
         }
-        Ok((texts.join(" "), total))
+        let joined = texts.join(" ");
+        stats.finish(&joined, &mut total);
+        Ok((joined, total))
     }
 
     fn transcribe_chunk(
@@ -2330,6 +2347,7 @@ impl WhisperCpu {
         lang: Option<&str>,
         task: &str,
         max_tokens: usize,
+        filter: &WhisperFilterOptions,
     ) -> Result<(String, Vec<u32>, CohereTiming)> {
         let t_all = Instant::now();
         let audio_s = pcm.len() as f64 / WHISPER_SAMPLE_RATE as f64;
@@ -2368,22 +2386,42 @@ impl WhisperCpu {
         let max_pos = self.cfg.max_target_positions;
         let max_gen = max_tokens.min(max_pos.saturating_sub(prompt.len()));
         let mut out_ids: Vec<u32> = Vec::with_capacity(max_gen.min(128));
-        let mut tok = self.prefill_prompt(&prompt, t_enc)?;
+        let (mut tok, mut lp, no_speech_prob) = self.prefill_prompt(&prompt, t_enc)?;
         let mut pos = prompt.len();
-        loop {
-            if tok == self.cfg.eos_token_id || out_ids.len() >= max_gen {
-                break;
+        let mut sum_logprob = 0.0f64;
+        let mut lp_count = 0usize;
+        let mut loop_detected = false;
+        if max_gen > 0 {
+            loop {
+                sum_logprob += lp as f64;
+                lp_count += 1;
+                if tok == self.cfg.eos_token_id || out_ids.len() >= max_gen {
+                    break;
+                }
+                out_ids.push(tok);
+                if filter.is_active() && has_token_repeat_loop(&out_ids) {
+                    loop_detected = true;
+                    break;
+                }
+                if out_ids.len() >= max_gen || pos >= max_pos {
+                    break;
+                }
+                (tok, lp) = self.decoder_step(tok, pos, t_enc)?;
+                pos += 1;
             }
-            out_ids.push(tok);
-            if out_ids.len() >= max_gen || pos >= max_pos {
-                break;
-            }
-            tok = self.decoder_step(tok, pos, t_enc)?;
-            pos += 1;
         }
         let dec_ms = t_dec_start.elapsed().as_secs_f64() * 1e3;
         let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
-        let text = self.tok.decode(&out_ids);
+        let raw_text = self.tok.decode(&out_ids);
+        let (text, no_speech_prob, avg_logprob, compression_ratio) = finalize_whisper_chunk(
+            raw_text,
+            &mut out_ids,
+            no_speech_prob,
+            sum_logprob,
+            lp_count,
+            loop_detected,
+            filter,
+        );
         Ok((
             text,
             out_ids.clone(),
@@ -2395,6 +2433,9 @@ impl WhisperCpu {
                 total_ms,
                 enc_frames: t_enc,
                 n_tokens: out_ids.len(),
+                no_speech_prob,
+                avg_logprob,
+                compression_ratio,
                 ..Default::default()
             },
         ))
@@ -2621,7 +2662,7 @@ impl WhisperCpu {
     /// Batched prompt prefill over `prompt[0..m]`: reads every decoder layer weight matrix once
     /// across all `m` prompt tokens via `gemv_batch` (bit-identical to `m` sequential `gemv_call`
     /// invocations) and evaluates `dec_ln` + `lm_head` only on the final prompt token `m - 1`.
-    fn prefill_prompt(&mut self, prompt: &[u32], t_enc: usize) -> Result<u32> {
+    fn prefill_prompt(&mut self, prompt: &[u32], t_enc: usize) -> Result<(u32, f32, Option<f32>)> {
         let m = prompt.len();
         anyhow::ensure!(m > 0, "empty decoder prompt");
         let d = self.cfg.d_model;
@@ -2826,8 +2867,37 @@ impl WhisperCpu {
             }
         }
 
-        // Only evaluate `dec_ln` + `lm_head` on the final prompt token (`m - 1`).
+        // Evaluate `no_speech_prob` at position 0 (`<|startoftranscript|>`) if the tokenizer has a
+        // silence token (`<|nospeech|>` / `<|nocaptions|>`), matching OpenAI Whisper.
         let ds = &mut self.dec_scratch;
+        let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+        let no_speech_prob = if let Some(ns_id) = self
+            .tok
+            .no_speech_token_id()
+            .filter(|&id| (id as usize) < vocab)
+        {
+            layer_norm_row_simd(
+                ds.h_b.as_ptr(),
+                ds.n.as_mut_ptr(),
+                d,
+                self.dec_ln_w.as_ptr(),
+                self.dec_ln_b.as_ptr(),
+                simd,
+            );
+            gemv_call(
+                head,
+                &ds.n[..d],
+                &mut ds.logits[..vocab],
+                act_q8,
+                simd,
+                pool,
+            );
+            Some(softmax_prob(&ds.logits[..vocab], ns_id as usize))
+        } else {
+            None
+        };
+
+        // Evaluate `dec_ln` + `lm_head` on the final prompt token (`m - 1`).
         let last = (m - 1) * d;
         layer_norm_row_simd(
             unsafe { ds.h_b.as_ptr().add(last) },
@@ -2837,7 +2907,6 @@ impl WhisperCpu {
             self.dec_ln_b.as_ptr(),
             simd,
         );
-        let head = self.lm_head.as_ref().unwrap_or(&self.embed);
         gemv_call(
             head,
             &ds.n[..d],
@@ -2846,11 +2915,12 @@ impl WhisperCpu {
             simd,
             pool,
         );
-        Ok(argmax_slice(&ds.logits[..vocab]))
+        let (tok, lp) = argmax_with_logprob(&ds.logits[..vocab]);
+        Ok((tok, lp, no_speech_prob))
     }
 
-    /// Run one decoder step consuming `tok` at `pos` and return the greedy next token.
-    fn decoder_step(&mut self, tok: u32, pos: usize, t_enc: usize) -> Result<u32> {
+    /// Run one decoder step consuming `tok` at `pos` and return `(greedy_token, logprob)`.
+    fn decoder_step(&mut self, tok: u32, pos: usize, t_enc: usize) -> Result<(u32, f32)> {
         let d = self.cfg.d_model;
         let heads = self.cfg.dec_heads;
         let dh = self.cfg.head_dim;
@@ -3027,12 +3097,12 @@ impl WhisperCpu {
                 pool,
             );
         }
-        Ok(argmax_slice(&ds.logits[..vocab]))
+        Ok(argmax_with_logprob(&ds.logits[..vocab]))
     }
 }
 
 #[inline]
-fn argmax_slice(logits: &[f32]) -> u32 {
+fn argmax_with_logprob(logits: &[f32]) -> (u32, f32) {
     let mut best_v = f32::NEG_INFINITY;
     let mut best = 0usize;
     for (i, &v) in logits.iter().enumerate() {
@@ -3041,7 +3111,31 @@ fn argmax_slice(logits: &[f32]) -> u32 {
             best = i;
         }
     }
-    best as u32
+    let mut sum_exp = 0.0f64;
+    for &v in logits {
+        sum_exp += ((v - best_v) as f64).exp();
+    }
+    let lp = if sum_exp > 0.0 { -(sum_exp.ln()) as f32 } else { 0.0 };
+    (best as u32, lp)
+}
+
+#[inline]
+fn softmax_prob(logits: &[f32], target: usize) -> f32 {
+    let mut best_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if v > best_v {
+            best_v = v;
+        }
+    }
+    let mut sum_exp = 0.0f64;
+    for &v in logits {
+        sum_exp += ((v - best_v) as f64).exp();
+    }
+    if sum_exp > 0.0 {
+        (((logits[target] - best_v) as f64).exp() / sum_exp) as f32
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -3719,5 +3813,78 @@ mod tests {
         let simd = run(best)?;
         assert_eq!(scalar, simd, "scalar and SIMD transcripts diverge");
         Ok(())
+    }
+
+    #[test]
+    fn no_speech_prob_and_logprob_match_between_cpu_and_metal_gpu() -> Result<()> {
+        let _g = env_lock();
+        let dir = tempfile::tempdir()?;
+        let mut cfg = tiny_whisper_config(1, 1, 64);
+        cfg.d_model = 64;
+        cfg.enc_heads = 1;
+        cfg.dec_heads = 1;
+        cfg.head_dim = 64;
+        cfg.enc_ffn_dim = 128;
+        cfg.dec_ffn_dim = 128;
+        cfg.num_mel_bins = 128;
+        cfg.eos_token_id = 5;
+        write_tiny_whisper(dir.path(), &cfg)?;
+        // Add `<|nospeech|>` at id 6 so the SOT silence probe runs on both CPU and GPU.
+        let mut map = serde_json::Map::new();
+        let mut added = Vec::new();
+        for (i, piece) in [
+            "<|startoftranscript|>",
+            "<|en|>",
+            "<|transcribe|>",
+            "<|translate|>",
+            "<|notimestamps|>",
+            "<|endoftext|>",
+            "<|nospeech|>",
+        ]
+        .iter()
+        .enumerate()
+        {
+            map.insert((*piece).to_string(), json!(i));
+            added.push(json!({"id": i, "content": piece, "special": true}));
+        }
+        for i in 7..cfg.vocab_size {
+            map.insert(format!("Ġw{i}"), json!(i));
+        }
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            serde_json::to_vec(&json!({"model": {"vocab": map}, "added_tokens": added}))?,
+        )?;
+
+        unsafe { std::env::set_var("LUNATIC_WHISPER_NO_FILTER", "1") };
+        let res = (|| -> Result<()> {
+            let pcm_data = pcm(0.5);
+            let mut cpu = loaded_tiny(dir.path(), "f16")?;
+            let (t_cpu, tm_cpu) = cpu.transcribe(&pcm_data, Some("en"), "transcribe", 4)?;
+            let ns_cpu = tm_cpu.no_speech_prob.expect("CPU must compute no_speech_prob");
+            let lp_cpu = tm_cpu.avg_logprob.expect("CPU must compute avg_logprob");
+            assert!(ns_cpu > 0.0 && ns_cpu < 1.0, "bad CPU no_speech_prob {ns_cpu}");
+            assert!(lp_cpu <= 0.0 && lp_cpu.is_finite(), "bad CPU avg_logprob {lp_cpu}");
+
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            if let Ok(gpu) = vk::Gpu::new() {
+                let mut g_eng =
+                    crate::whisper_gpu::WhisperGpu::load(&gpu, dir.path(), CohereQuant::from_str("f16")?)?;
+                let (t_gpu, tm_gpu) = g_eng.transcribe(&gpu, &pcm_data, Some("en"), "transcribe", 4)?;
+                let ns_gpu = tm_gpu.no_speech_prob.expect("GPU must compute no_speech_prob");
+                let lp_gpu = tm_gpu.avg_logprob.expect("GPU must compute avg_logprob");
+                assert_eq!(t_cpu, t_gpu, "CPU vs Metal GPU transcript mismatch");
+                assert!(
+                    (ns_cpu - ns_gpu).abs() < 2e-3,
+                    "no_speech_prob CPU {ns_cpu} vs Metal GPU {ns_gpu}"
+                );
+                assert!(
+                    (lp_cpu - lp_gpu).abs() < 2e-2,
+                    "avg_logprob CPU {lp_cpu} vs Metal GPU {lp_gpu}"
+                );
+            }
+            Ok(())
+        })();
+        unsafe { std::env::remove_var("LUNATIC_WHISPER_NO_FILTER") };
+        res
     }
 }

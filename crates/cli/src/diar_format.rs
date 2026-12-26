@@ -316,6 +316,7 @@ mod tests {
                 .map(|(w, s, e)| WordTimestamp { word: w.to_string(), start: *s, end: *e })
                 .collect(),
             timestamps_exact: exact,
+            ..Default::default()
         }
     }
 

@@ -129,3 +129,38 @@ These are measured figures, not estimates.
 On M5 (`has_nax == true`), two additional hardware paths activate automatically:
 1. **`bf16` direct NAX DMA (`OP 13`):** `mpp::tensor_ops::matmul2d` streams `device bfloat` weights × `device half` activations directly into the per-core Neural Accelerators with zero shared-memory staging or K-loop barriers (compare default vs `LUNATIC_ENABLE_NAX=0`).
 2. **`--quant q8_0` `W8A8` INT8 NAX prefill (`OP 16 + OP 17`, startup banner `q8_0+w8a8`):** quantizes prefill activations per 32-element block and runs `int8_t × int8_t -> int32_t` `matmul2d` (~2× FP16/BF16 throughput on M5 NAX; compare default vs `LUNATIC_DORY_W8A8=0`).
+
+### Linux: AMD Radeon 890M (RDNA 3.5 Vulkan, `amd-rdna-apu` / `amd-rdna-dgpu`)
+
+The same BF16 GGUF and server flags run on Linux Vulkan with 32-lane subgroups: the engine's private
+Metal kernels have a GLSL mirror (`crates/vk/shaders/dory2.comp`) prebuilt per op, weight format
+(`bf16`, `--quant q8_0`, `--quant q4_1`) and tile shape by `crates/kernels/build.rs`. Prefill uses
+`GL_KHR_cooperative_matrix` 16x16x16 f16 WMMA tiles over `f16vec2` shared memory (`BM=64, BN=128,
+WG=256`, zero-transpose `ColumnMajor` WMMA for `ffn_down`, packed `f16vec2` unpack and `packHalf2x16`
+epilogue); `M = 2..8` (`BurstEdit` verify and short tails) uses a streaming K-major batched GEMV
+instead of `64×16` tiles to avoid cache-line thrashing on quantized weights; decode uses vectorized
+`uvec4`/`uvec2` branch-free GEMVs with `HOST_CACHED` `alloc_readback` logits (streaming at 95–97% of
+the APU's ~83 GB/s DRAM ceiling). Measured on a Ryzen AI 9 HX 370 (60 GiB, `--ctx 4096`, temperature 0,
+HTTP `/v1/chat/completions`):
+
+| Precision | Loops | Decode | Prefill (3,655-token prompt) | `BurstEdit` (`"prediction"`, K=2) |
+| :--- | ---: | ---: | ---: | ---: |
+| `bf16` (startup `2.1 s`) | 1 / 2 / 4 | `13.6` / `9.3` / `6.5 tok/s` | `673` / `476` / `290 tok/s` (`5.4` / `7.7` / `12.6 s`) | `47.1 tok/s` |
+| `--quant q8_0` (startup `4.2 s`) | 1 / 2 / 4 | `22.8` / `16.3` / `11.0 tok/s` | `801` / `543` / `331 tok/s` (`4.6` / `6.7` / `11.1 s`) | `68.9 tok/s` |
+| `--quant q4_1` | 1 / 2 / 4 | `35.1` / `25.6` / `16.5 tok/s` | `861` / `571` / `353 tok/s` (`4.3` / `6.4` / `10.4 s`) | `78.4 tok/s` |
+
+Against NVIDIA's llama.cpp fork on Vulkan (same machine, 900-token fixture prompt, 128 streamed tokens,
+`tools/dory2_reference/bench.py`, three runs per cell, spread under 1%): lunatic-local prefills
+**`3.2–3.3×` faster** (`785` / `535` / `328` vs `238` / `164` / `102 tok/s` at 1 / 2 / 4 loops — also
+`~1.5×` faster than the 16 GB Apple M4 recipe above) and decodes **`1.37–1.38×` faster** (`13.3` / `9.4`
+/ `5.9` vs `9.7` / `6.8` / `4.3 tok/s`); a 128-token request at 2 loops takes `15.2 s` against `24.1 s`.
+
+`num_loops` is set per request (top-level or `vllm_xargs.num_loops`, 1-4; out of range is HTTP 400).
+A second turn on the same conversation reuses the prefix (`cached_tokens=3658`, `1.3 s`).
+
+Correctness: the Vulkan engine reproduces NVIDIA's llama.cpp fixtures (`tests/fixtures/dory2_llama_parity.json`)
+`576/576` teacher-forced tokens at 1-4 loops with a worst |logprob| error of `0.019`, the same order as
+the f32 CPU reference's; run `DORY2_GGUF=<gguf> cargo test --release --locked -p model --test dory2_real dory2_gpu_matches_llama -- --ignored --nocapture`.
+`DORY2_NO_WMMA=1` selects the scalar f32 prefill GEMM (`1.1 TFLOPS`) for A/B. Multi-token batches submit
+in pieces of 128 GPU commands (`DORY2_SUBMIT_ITEMS=<n|0>` overrides) to stay well below the amdgpu
+`lockup_timeout` default of 2000 ms.

@@ -327,16 +327,16 @@ fn dory2_cpu_half_prefill_within_tolerance() {
 // Metal engine against NVIDIA's llama.cpp and the CPU reference.
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 struct GpuRun<'a> {
     gpu: &'a vk::Gpu,
     e: &'a mut model::dory2_gpu::Dory2Gpu,
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 impl Forward for GpuRun<'_> {
     fn label(&self) -> &'static str {
-        "Metal"
+        if cfg!(target_os = "macos") { "Metal" } else { "Vulkan" }
     }
     fn start(&mut self, loops: usize) {
         self.e.set_loops(self.gpu, loops).unwrap();
@@ -368,7 +368,7 @@ impl Forward for GpuRun<'_> {
 
 /// Most tokens per Metal prefill batch: the server's default, and at least
 /// the fixture's longest batch (512).
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 const METAL_CHUNK: usize = model::dory2::DORY2_DEFAULT_CHUNK;
 
 /// Task 9: the Metal engine on every fixture case, 1-4 loops.
@@ -384,10 +384,10 @@ const METAL_CHUNK: usize = model::dory2::DORY2_DEFAULT_CHUNK;
 ///
 /// The Metal runs come first and the engine is dropped before the CPU
 /// reference opens, so the two never hold the model at the same time.
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 #[test]
 #[ignore = "needs the real model and a GPU: set DORY2_GGUF"]
-fn dory2_metal_matches_llama() {
+fn dory2_gpu_matches_llama() {
     use model::dory2::Dory2KvMode;
     use model::dory2_gpu::{Dory2Gpu, Dory2Opts};
     use sidecar::Sidecar;
@@ -480,3 +480,4 @@ fn dory2_metal_matches_llama() {
     }
     assert!(failed.is_empty(), "Metal cases outside tolerance: {failed:?}");
 }
+
