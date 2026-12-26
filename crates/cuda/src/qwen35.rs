@@ -32,6 +32,9 @@ const Q35_MAX_SPLIT_K: usize = 64;
 const Q35_STATE_SLOTS: usize = 5;
 /// Upper bound on the batched-arena slot count (`LUNATIC_SLOTS` clamp, `row_slot`/`row_pos` buffer cap).
 pub const MAX_BATCH_ROWS: usize = 64;
+/// Batched decode wave sizes that get a captured CUDA graph (per `(B, greedy)` bucket); any other `B`
+/// runs the trunk body directly on every step.
+const BATCH_GRAPH_BUCKETS: [usize; 6] = [2, 4, 8, 16, 32, 64];
 
 /// Enable Q8_0 KV cache earlier (`ctx > 2048`) on `< 20 GiB` cards (e.g. RTX 5060 Ti 16GB),
 /// keep FP16 KV up to `128K` on `>= 80 GiB` cards (e.g. 96 GiB RTX PRO 6000),
@@ -1249,6 +1252,12 @@ pub struct Qwen35Cuda {
     m1_warmed: [bool; 2],
     verify_warmed: [bool; 3],
     verify_logits_warmed: [bool; 3],
+    // Batched decode waves (`(B, greedy)` bucket -> captured trunk). The per-step row writes
+    // (`d_row_slot` / `d_row_pos` / `d_tokens` / `d_frame`) stay outside the graph, so a replay reads
+    // the fresh rows from the same device pointers.
+    graph_batch: std::collections::HashMap<(usize, bool), GraphExec>,
+    graph_batch_seen: std::collections::HashSet<(usize, bool)>,
+    graph_batch_failed: std::collections::HashSet<(usize, bool)>,
     last_head_row0: usize,
     vram_baseline_free: usize,
 }
@@ -1697,6 +1706,9 @@ impl Qwen35Cuda {
             m1_warmed: [false; 2],
             verify_warmed: [false; 3],
             verify_logits_warmed: [false; 3],
+            graph_batch: std::collections::HashMap::new(),
+            graph_batch_seen: std::collections::HashSet::new(),
+            graph_batch_failed: std::collections::HashSet::new(),
             last_head_row0: 0,
             vram_baseline_free: free_before,
         })
@@ -1785,6 +1797,9 @@ impl Qwen35Cuda {
                 self.m1_warmed = [false; 2];
                 self.verify_warmed = [false; 3];
                 self.verify_logits_warmed = [false; 3];
+                self.graph_batch.clear();
+                self.graph_batch_seen.clear();
+                self.graph_batch_failed.clear();
                 None
             }
         } else {
@@ -3675,6 +3690,49 @@ impl Qwen35Cuda {
         self.scratch.d_row_pos.write_async(0, bytemuck::cast_slice(&pos), &self.stream)
     }
 
+    /// Launch one b=2..64 batched-wave trunk through its captured `(B, greedy)` CUDA graph. Returns
+    /// `false` when the caller must still launch the trunk itself (`Q35_NO_GRAPH`, a non-bucket `B`, the
+    /// first graphless warm-up call of the bucket, or a bucket whose capture already failed); `true` when
+    /// the trunk already ran (graph replay, or `try_capture_graph`'s capture-time launch).
+    fn try_launch_batched_graph(&mut self, b: usize, greedy: bool) -> Result<bool> {
+        if env_flag("Q35_NO_GRAPH") || !BATCH_GRAPH_BUCKETS.contains(&b) {
+            return Ok(false);
+        }
+        let key = (b, greedy);
+        if let Some(g) = self.graph_batch.get(&key) {
+            g.launch(&self.stream)?;
+            return Ok(true);
+        }
+        if self.graph_batch_failed.contains(&key) {
+            return Ok(false);
+        }
+        if self.graph_batch_seen.insert(key) {
+            return Ok(false);
+        }
+        let captured = try_capture_graph(&self.stream, || {
+            let head = if greedy { Head::AllArgmax } else { Head::AllLogits };
+            self.launch_trunk_body_ex(b, head, false, false, false, false, Q35Arena::BatchRows)
+        })?;
+        match captured {
+            Some(exec) => {
+                self.graph_batch.insert(key, exec);
+                Ok(true)
+            }
+            None => {
+                eprintln!(
+                    "Qwen35 CUDA: batched graph capture failed for b={b} greedy={greedy}; using the direct launch"
+                );
+                self.graph_batch_failed.insert(key);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Number of captured batched-wave bucket graphs (test accessor).
+    pub fn batch_graph_count(&self) -> usize {
+        self.graph_batch.len()
+    }
+
     /// Batched decode wave across `B` independent slots: `B` single-token rows through one trunk pass on
     /// the batched arena (`Head::AllArgmax` when every row is greedy, `Head::AllLogits` + per-row
     /// sampling otherwise). Returns the next token of each row, in `slot_ids` order.
@@ -3714,7 +3772,9 @@ impl Qwen35Cuda {
         self.write_frame_slot(0, 0, 0)?;
         let greedy = samples.iter().all(Option::is_none);
         let head = if greedy { Head::AllArgmax } else { Head::AllLogits };
-        self.launch_trunk_body_ex(b, head, false, false, false, false, Q35Arena::BatchRows)?;
+        if !self.try_launch_batched_graph(b, greedy)? {
+            self.launch_trunk_body_ex(b, head, false, false, false, false, Q35Arena::BatchRows)?;
+        }
         self.stream.synchronize()?;
         if greedy {
             let mut out = vec![0u32; b];

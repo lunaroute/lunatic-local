@@ -768,3 +768,120 @@ fn screened_q8p_and_q6kp_batched_head_matches_m1() -> Result<()> {
     }
     Ok(())
 }
+
+/// Run one mixed `[None, Some((sample, seed))]` b=2 wave (head `Head::AllLogits`) on slots 2/3, with
+/// `Q35_NO_GRAPH` set to `graphless`, and return the two token sequences plus `batch_graph_count()`
+/// after each decode step.
+fn mixed_pair_wave(
+    path: &Path,
+    pair: [&[u32]; 2],
+    sample: Option<(CudaSampleCfg, u64)>,
+    graphless: bool,
+) -> Result<(Vec<Vec<u32>>, Vec<usize>)> {
+    let _g = if graphless {
+        EnvGuard::set("Q35_NO_GRAPH", "1")
+    } else {
+        EnvGuard::unset("Q35_NO_GRAPH")
+    };
+    let samples = vec![None, sample];
+    let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> =
+        vec![(2, pair[0], None), (3, pair[1], sample)];
+    let mut eng = open_batch(path, "4")?;
+    let first = eng.prefill_ragged_slots(&reqs)?;
+    let mut seqs: Vec<Vec<u32>> = first.iter().map(|&t| vec![t]).collect();
+    let mut toks = first;
+    let mut pos: Vec<usize> = pair.iter().map(|p| p.len()).collect();
+    let mut counts = Vec::new();
+    for _ in 0..6 {
+        let next = eng.step_batched_slots(&[2, 3], &toks, &pos, &samples)?;
+        for s in 0..2 {
+            seqs[s].push(next[s]);
+        }
+        toks = next;
+        for p in pos.iter_mut() {
+            *p += 1;
+        }
+        counts.push(eng.batch_graph_count());
+    }
+    Ok((seqs, counts))
+}
+
+/// Batched decode waves capture a per-bucket CUDA graph: the first step of a `(B, greedy)` bucket runs
+/// graphless, the second captures it, and the replayed steps 3..6 read the fresh `d_row_slot` /
+/// `d_row_pos` / `d_tokens` host writes so the tokens stay exact.
+#[test]
+fn batched_wave_uses_graph_bucket() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if !gpu_ready(req) {
+        return Ok(());
+    }
+    let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("toy.gguf");
+    build_dense_qwen35_toy(&path, 512, 0)?;
+    build_sidecar(&path)?;
+    let prompts = t3_prompts();
+    let pair = [prompts[0].as_slice(), prompts[1].as_slice()];
+    let sample = CudaSampleCfg { temp: 0.8, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let seed = 12_345u64;
+
+    // c=1 greedy reference: 7 tokens (prefill token + 6 decode steps) per prompt.
+    let mut refs: Vec<Vec<u32>> = Vec::new();
+    {
+        let mut eng = open_c1(&path, false)?;
+        for p in pair {
+            eng.reset()?;
+            let mut out = Vec::new();
+            eng.generate_stream(p, 7, None, &mut |t| {
+                out.push(t);
+                true
+            })?;
+            refs.push(out);
+        }
+    }
+
+    let mut eng = open_batch(&path, "4")?;
+    let reqs: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> =
+        vec![(0, pair[0], None), (1, pair[1], None)];
+    let first = eng.prefill_ragged_slots(&reqs)?;
+    let mut seqs: Vec<Vec<u32>> = first.iter().map(|&t| vec![t]).collect();
+    let mut toks = first;
+    let mut pos: Vec<usize> = pair.iter().map(|p| p.len()).collect();
+    for step in 0..6 {
+        let next = eng.step_batched_slots(&[0, 1], &toks, &pos, &[None, None])?;
+        for s in 0..2 {
+            seqs[s].push(next[s]);
+        }
+        toks = next;
+        for p in pos.iter_mut() {
+            *p += 1;
+        }
+        assert_eq!(
+            eng.batch_graph_count(),
+            usize::from(step > 0),
+            "greedy b=2 wave: step 1 warms up graphless, step 2 captures the `(2, true)` bucket"
+        );
+    }
+    for s in 0..2 {
+        assert_eq!(
+            seqs[s], refs[s],
+            "slot {s} graph-replayed greedy wave must match the c=1 sequence"
+        );
+    }
+
+    // Mixed wave (`[None, Some(temp 0.8)]` -> `Head::AllLogits`) on slots 2/3: graphless reference
+    // first, then the captured `(2, false)` bucket replaying steps 3..6.
+    let (mixed_ref, ref_counts) = mixed_pair_wave(&path, pair, Some((sample, seed)), true)?;
+    assert_eq!(ref_counts, vec![0; 6], "Q35_NO_GRAPH=1 must never capture a batched graph");
+    let (mixed_graph, counts) = mixed_pair_wave(&path, pair, Some((sample, seed)), false)?;
+    assert_eq!(
+        counts,
+        vec![0, 1, 1, 1, 1, 1],
+        "mixed b=2 wave: step 1 warms up graphless, step 2 captures the `(2, false)` bucket"
+    );
+    assert_eq!(
+        mixed_graph, mixed_ref,
+        "mixed b=2 wave must reproduce the graphless wave of the same seeds"
+    );
+    Ok(())
+}
