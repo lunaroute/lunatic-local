@@ -566,6 +566,7 @@ dependencies = [
  "anyhow",
  "cuda",
  "model",
+ "serde_json",
  "tempfile",
  "vk",
 ]

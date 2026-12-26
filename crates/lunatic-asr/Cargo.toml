@@ -20,6 +20,7 @@ cuda = ["dep:cuda", "cuda/cuda"]
 [dependencies]
 anyhow.workspace = true
 model = { path = "../model", default-features = false }
+serde_json.workspace = true
 vk = { path = "../vk", optional = true }
 cuda = { path = "../cuda", optional = true }
 

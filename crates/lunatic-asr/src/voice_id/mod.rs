@@ -1,5 +1,13 @@
 //! Stateless Voice ID: SpeechBrain ECAPA-TDNN speaker embeddings and speech gating.
 
+pub mod recognizer;
+pub use recognizer::{
+    CandidateProfile, CandidateSource, MatchOverrides, RecognitionOutcome, RecognitionResult,
+    SpeakerRecognizer, MAX_CANDIDATES, MAX_EMBEDDINGS_PER_CANDIDATE, MAX_LABEL_BYTES,
+    MAX_TOTAL_EMBEDDINGS, MIN_EMBED_SPEECH_MS, resolve_operating_point,
+    validate_candidates_json,
+};
+
 use anyhow::{Context, Result};
 use model::silero_vad::{SileroVad, VadOptions};
 use model::speaker_embedding::{EcapaTdnn, OperatingPoint, SpeakerEmbeddingConfig};
