@@ -19,13 +19,27 @@ pub struct CaramelParams {
     pub n3: u32,
     pub n4: u32,
     pub n5: u32,
+    /// Offsets into the FP32 activation arena (`o0..o4`) or into the u32 aux buffer (`o4`/`o2` per op).
+    pub o0: u32,
+    pub o1: u32,
+    pub o2: u32,
+    pub o3: u32,
+    pub o4: u32,
     pub f0: f32,
     pub f1: f32,
 }
 
 impl CaramelParams {
     pub fn new(n0: usize, n1: usize, n2: usize, n3: usize) -> Self {
-        Self { n0: n0 as u32, n1: n1 as u32, n2: n2 as u32, n3: n3 as u32, n4: 0, n5: 0, f0: 0.0, f1: 0.0 }
+        Self { n0: n0 as u32, n1: n1 as u32, n2: n2 as u32, n3: n3 as u32, n4: 0, n5: 0, o0: 0, o1: 0, o2: 0, o3: 0, o4: 0, f0: 0.0, f1: 0.0 }
+    }
+    pub fn offsets(mut self, o0: usize, o1: usize, o2: usize, o3: usize, o4: usize) -> Self {
+        self.o0 = o0 as u32;
+        self.o1 = o1 as u32;
+        self.o2 = o2 as u32;
+        self.o3 = o3 as u32;
+        self.o4 = o4 as u32;
+        self
     }
 }
 
@@ -80,6 +94,19 @@ pub fn upload_f32(gpu: &Gpu, v: &[f32]) -> Result<Buf> {
     Ok(b)
 }
 
+/// Write into an existing buffer at a float offset.
+pub fn write_f32_at(gpu: &Gpu, buf: &Buf, elem_off: usize, v: &[f32]) -> Result<()> {
+    gpu.write_buf_at(buf, (elem_off * 4) as u64, bytemuck::cast_slice(v))
+}
+
+pub fn write_u32_at(gpu: &Gpu, buf: &Buf, elem_off: usize, v: &[u32]) -> Result<()> {
+    gpu.write_buf_at(buf, (elem_off * 4) as u64, bytemuck::cast_slice(v))
+}
+
+pub fn alloc_u32(gpu: &Gpu, len: usize) -> Result<Buf> {
+    gpu.alloc((len * 4) as u64)
+}
+
 pub fn upload_u32(gpu: &Gpu, v: &[u32]) -> Result<Buf> {
     let b = gpu.alloc((v.len() * 4) as u64)?;
     gpu.write_buf(&b, bytemuck::cast_slice(v))?;
@@ -93,14 +120,13 @@ pub fn upload_bytes(gpu: &Gpu, v: &[u8]) -> Result<Buf> {
 }
 
 pub fn read_f32(gpu: &Gpu, b: &Buf, len: usize) -> Result<Vec<f32>> {
-    let mut out = vec![0f32; len];
-    gpu.read_buf(b, bytemuck::cast_slice_mut(&mut out))?;
-    Ok(out)
+    read_f32_at(gpu, b, 0, len)
 }
 
-/// A 1-byte buffer for unused binding slots.
-pub fn dummy(gpu: &Gpu) -> Result<Buf> {
-    upload_bytes(gpu, &[0u8; 4])
+pub fn read_f32_at(gpu: &Gpu, b: &Buf, elem_off: usize, len: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0f32; len];
+    gpu.read_buf_at(b, (elem_off * 4) as u64, bytemuck::cast_slice_mut(&mut out))?;
+    Ok(out)
 }
 
 /// Import a tensor's bytes from its safetensors file without a copy.
