@@ -109,3 +109,24 @@ LUNATIC_SLOTS=64 ./target/release/lunatic-local serve ./Qwen4-35B-A3B-NVFP4 \
 - **Gated DeltaNet (`qwen4_gdn.cu`):** Packed `[QKVZ|b|a]` projections, parallel `grid.y = B` `q4_gdn_prep`, 8-token staged `q4_gdn_deltarule_fast`, 2-stage 8-way V-Split parallel WY Tensor-Core `q4_gdn_wy_prep_chunk32` + `q4_gdn_prefill_chunk32` (`256` CTAs), and single-launch 30-layer `q4_gdn_commit_all`.
 - **Qwen Sparse Attention + Lightning k-Pool Indexer (`qwen4_qsa.cu`):** Dense-prefix FA2 (`q4_qsa_prefill_fa2`) for `pos < 2048`, 4-byte radix `q4_qsa_indexer_topk`, and 4-warp `uint4` scalar-scale-hoisted GQA-8 Tensor-Core `q4_qsa_attend_tc_splitk`.
 - **Dual-Graphed DFlash 2 Drafter (`qwen4_dflash2.cu`, `qwen4_dflash2.rs`):** Per-slot KV rings (up to 64 slots), VRAM selector codebooks (with automatic host-mapped fallback), 40,960-row ASCII/code-weighted FP8 shortlist, `ink2_fp8_tc_gemm_64x64` (`4×` CTAs for `M = 32..512`), and per-slot `SuffixHashTable` (`w ∈ {4, 8, 12, 16, 32}`).
+
+## UVA Pinned Host-RAM KV (`--host-kv` / Auto-Spill)
+
+When requested `slots × ctx` exceeds free 32 GB VRAM on RTX 5090 (or explicitly via `--host-kv` / `LUNATIC_HOST_KV=1`), both `Qwen4` HF (`qwen4_runner.rs`, with write-through VRAM hot ring + 1-layer VRAM prefill staging) and `Qwen4` GGUF (`qwen4.rs`, with 1-layer VRAM prefill staging) automatically spill QSA K/V/scales to GPU-mapped pinned host RAM while keeping `idx_k_pool`, GDN states, and CUDA Graphs intact (`100%` bit-exact parity verified on both HF `M=1` / `DFlash-2` / hot-ring wrap-around + rollback / 4-slot `clone_slot` and GGUF `M=1` / `MTP` / prefix-cache Turn-2).
+
+Measured on **1× RTX 5090 32 GB (123 GB host RAM, PCIe Gen5 x16; note: test container used overlayfs-backed `dev_ple=false` mmap PLE, bounding absolute speed on both VRAM and UVA arms equally)**:
+
+| Mode / Workload | VRAM (`--no-host-kv`) | UVA Host KV (`--host-kv` / Auto) | VRAM / Pinned Host KV | Notes |
+|---|---:|---:|---:|---|
+| **HF `60K` NIAH (`ctx=65536`)** | `1,673.0` pf / `56.7` dec (`PASS`) | **`1,688.0` pf / `52.9` dec (`PASS`)** | `21.59` / `0.63 GiB` | Zero prefill regression (`1L` stage) |
+| **HF `500K` NIAH (`ctx=524288`)** | *(tight VRAM)* | **`661.0` pf / `34.1` dec (`PASS`)** | **`22.29`** / `5.04 GiB` | **Unlocked** (`1M` loads in `23.09 GiB` + `10.08 GiB` host) |
+| **HF `64`-slot `ctx=29760` (`p=2048`)** | *(clamped to `4K`)* | **`303.6 tok/s` agg** (`4K` hot ring) | **`29.46`** / `18.31 GiB` | **7.3× larger per-slot ctx** (`4K → 29.8K`), auto-clamped to `123 GB` host budget |
+| **HF `64`-slot `ctx=29760` (`p=8192`, shared)** | *(OOM)* | **`79,513` pf (`6.59s`) / `230.1` dec** | **`29.46`** / `18.31 GiB` | `524,288` active tokens across 64 slots |
+| **GGUF `UD-IQ4_XS` `32K` (`M=1` / `MTP`)** | `61.4 / 81.5 tok/s` (`24/24`) | `58.5 / 75.8 tok/s` (`24/24`) | `20.29` / `0.37 GiB` | `-4.6% / -7.1%` vs VRAM |
+| **GGUF `UD-IQ4_XS` `250K` NIAH** | *(OOM on 1× 32 GB)* | **`1,248.4` pf / `68.7` T2 dec (`PASS`)** | **`20.36`** / `2.92 GiB` | **Unlocked**, `100.0%` T2 prefix hit (`216.1 ms` TTFT) |
+
+```bash
+# 64 concurrent ~30K-context slots on 1x RTX 5090 (auto UVA host KV: 29.46 GiB VRAM + 18.31 GiB pinned RAM)
+./target/release/lunatic-local serve ./Qwen4-35B-A3B-NVFP4 \
+  --draft ./Qwen4-35B-A3B-Dflash2 --slots 64 --ctx 32768 --port 8080
+```

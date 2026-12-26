@@ -95,3 +95,23 @@ Verified all 5 surfaces live against `lunatic-local serve` on both `1×` (`UD-IQ
 - `POST /v1/messages` (`Capital of Japan?`) -> `"Tokyo"`, `stop_reason: "end_turn"`
 - `POST /v1/decisions` -> `is_duplicate = 0.9999` (`1×`) / `0.9991` (`2×`), `team = "billing"`
 - `POST /v1/systemone` -> `outage = 0.9194` (`1×`) / `0.8903` (`2×`), `owner = "engineering"`
+
+## 5. UVA Pinned Host-RAM KV (`--host-kv` / Auto-Spill for 256K–512K on 16 GB Cards)
+
+When requested `--ctx` exceeds free 16 GB VRAM (or via `--host-kv` / `LUNATIC_HOST_KV=1`), Qwen4 automatically spills QSA K/V to GPU-mapped pinned host RAM with 1-layer shared VRAM prefill staging (and a write-through `4,096`-tok VRAM hot ring on HF `TP=2`), keeping single-launch CUDA Graphs and `100%` bit-exact parity (`qwen4_gguf_uva_host_kv_matches_vram_exact` PASS on `1× 5060 Ti`).
+
+Measured on **RTX 5060 Ti 16 GB (PCIe Gen4 x8, 126 GB cgroup RAM)**:
+
+| Config / Workload | VRAM (`--no-host-kv`) | UVA Host KV (`--host-kv` / Auto) | VRAM / Card + Host KV | Notes |
+|---|---|---|---|---|
+| **1× 5060 Ti GGUF `UD-IQ2_M` `32K` (`M=1` / `MTP`)** | `128.9 / 202.1 tok/s` | **`127.1 / 193.8 tok/s`** | `14.64` + `0.37 GiB` | `-1.4% / -4.1%` vs VRAM |
+| **1× 5060 Ti GGUF `UD-IQ2_M` `250K` NIAH** | *(OOM on 16 GB)* | **`2,061.9` pf (`5.0×` vs pure UVA) / `96.1` T2 dec (`PASS`)** | **`15.09`** + `2.92 GiB` | **Unlocked (`4×` ctx vs 64K)**, `100%` T2 hit (`303.7 ms` TTFT); `512K` loads in `15.13 GiB` + `5.84 GiB` host |
+| **2× 5060 Ti HF `NVFP4` TP=2 `32K` (code / JSON / prose)** | `303.3 / 421.9 / 214.8` | **`302.9 / 477.8 / 215.0 tok/s`** | `11.20` + `0.31 GiB` | `0%` overhead (`4K` hot ring) |
+| **2× 5060 Ti HF `NVFP4` TP=2 `60K` NIAH** | `3,715.0` pf / `144.9` dec (`PASS`) | **`3,529.9` pf / `110.6` dec (`PASS`)** | `11.25` + `0.63 GiB` | `-5.0%` pf (`3.6×` vs pure UVA) |
+| **2× 5060 Ti HF `NVFP4` TP=2 `124K` NIAH** | `2,975.3` pf / `97.4` dec (`PASS`) | **`2,774.8` pf / `76.4` dec (`PASS`)** | `11.32` + `1.26 GiB` | `-6.7%` pf, exact match |
+
+```bash
+# 1x RTX 5060 Ti 16GB: 256K Sparse-QSA context (auto UVA host KV: 15.09 GiB VRAM + 2.92 GiB pinned RAM)
+./target/release/lunatic-local serve ./models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf \
+  --tp 1 --devices 0 --ctx 262144 --n-draft 2 --port 8080
+```
