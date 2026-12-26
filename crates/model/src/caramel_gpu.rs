@@ -1,0 +1,129 @@
+//! Native Apple Silicon Metal engine for Caramel-2. Weights are imported zero-copy from the
+//! safetensors mmaps (BF16, widened in-kernel); activations are FP32. See `caramel.metal` for
+//! the ops and `docs/superpowers/specs/2026-12-26-caramel2-metal-design.md` for the design.
+
+use crate::caramel::{config::CaramelConfig, tables, weights::CaramelWeights};
+use anyhow::{Context, Result};
+use std::path::Path;
+use vk::{Buf, Gpu, Item, Pipe};
+
+pub const MSL: &str = include_str!("caramel.metal");
+
+/// Push constants shared by every op (see `Params` in `caramel.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CaramelParams {
+    pub n0: u32,
+    pub n1: u32,
+    pub n2: u32,
+    pub n3: u32,
+    pub n4: u32,
+    pub n5: u32,
+    pub f0: f32,
+    pub f1: f32,
+}
+
+impl CaramelParams {
+    pub fn new(n0: usize, n1: usize, n2: usize, n3: usize) -> Self {
+        Self { n0: n0 as u32, n1: n1 as u32, n2: n2 as u32, n3: n3 as u32, n4: 0, n5: 0, f0: 0.0, f1: 0.0 }
+    }
+}
+
+/// Op ids of `caramel.metal` (`#define OP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum COps {
+    Linear = 0,
+    Rmsnorm = 1,
+    Rope = 2,
+    KvWrite = 3,
+    Attn = 4,
+    Swiglu = 5,
+    Add = 6,
+    Silu = 7,
+    Fsq = 8,
+    FlowUpdate = 9,
+    SeqBuild = 10,
+    Concat2 = 11,
+    Embed = 12,
+}
+
+impl COps {
+    /// Threadgroup size each op is compiled and dispatched with.
+    pub fn local(self) -> u32 {
+        match self {
+            COps::Rope => 128,
+            COps::Attn => 32,
+            _ => 256,
+        }
+    }
+
+    /// Shader source with this op selected, optionally after extra `#define` lines (NAX tests).
+    pub fn source(self, defines: &str) -> String {
+        format!("{defines}#define OP {}\n{MSL}", self as u32)
+    }
+}
+
+/// Compile one op bound to `bufs` (buffers are fixed per pipeline, as `vk::Gpu::native_pipe` requires).
+pub fn compile_op(gpu: &Gpu, op: COps, bufs: &[&Buf], defines: &str) -> Result<Pipe> {
+    gpu.native_pipe(&op.source(defines), bufs, std::mem::size_of::<CaramelParams>() as u32, op.local())
+        .with_context(|| format!("compile caramel op {op:?}"))
+}
+
+pub fn alloc_f32(gpu: &Gpu, len: usize) -> Result<Buf> {
+    gpu.alloc((len * 4) as u64)
+}
+
+pub fn upload_f32(gpu: &Gpu, v: &[f32]) -> Result<Buf> {
+    let b = gpu.alloc((v.len() * 4) as u64)?;
+    gpu.write_buf(&b, bytemuck::cast_slice(v))?;
+    Ok(b)
+}
+
+pub fn upload_u32(gpu: &Gpu, v: &[u32]) -> Result<Buf> {
+    let b = gpu.alloc((v.len() * 4) as u64)?;
+    gpu.write_buf(&b, bytemuck::cast_slice(v))?;
+    Ok(b)
+}
+
+pub fn upload_bytes(gpu: &Gpu, v: &[u8]) -> Result<Buf> {
+    let b = gpu.alloc(v.len() as u64)?;
+    gpu.write_buf(&b, v)?;
+    Ok(b)
+}
+
+pub fn read_f32(gpu: &Gpu, b: &Buf, len: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0f32; len];
+    gpu.read_buf(b, bytemuck::cast_slice_mut(&mut out))?;
+    Ok(out)
+}
+
+/// A 1-byte buffer for unused binding slots.
+pub fn dummy(gpu: &Gpu) -> Result<Buf> {
+    upload_bytes(gpu, &[0u8; 4])
+}
+
+/// Import a tensor's bytes from its safetensors file without a copy.
+pub fn import_tensor(gpu: &Gpu, w: &CaramelWeights, name: &str) -> Result<Buf> {
+    let (path, off, len) = w.file_range(name)?;
+    let file = std::fs::File::open(&path)?;
+    let mmap = unsafe { memmap2::Mmap::map(&file)? };
+    gpu.import_from_mmap(&mmap, off, len)
+        .with_context(|| format!("import {name}"))
+}
+
+/// RoPE tables `(cos, sin)` as device buffers for `cache_len` rows.
+pub fn upload_rope(gpu: &Gpu, cache_len: usize, cfg: &CaramelConfig) -> Result<(Buf, Buf)> {
+    let (cos, sin) = tables::rope_table(cache_len, 128, cfg.backbone.rope_theta, &cfg.backbone.rope_short_factor)?;
+    Ok((upload_f32(gpu, &cos)?, upload_f32(gpu, &sin)?))
+}
+
+/// Threadgroups for a `Linear` dispatch: 8 output rows per group when `m == 1`, else 64.
+pub fn linear_groups(m: usize, n: usize) -> u32 {
+    (n as u32).div_ceil(if m == 1 { 8 } else { 64 })
+}
+
+/// Dispatch an op with its push constants.
+pub fn dispatch<'a>(pipe: &'a Pipe, p: &'a CaramelParams, groups: u32) -> Item<'a> {
+    Item::Dispatch(pipe, bytemuck::bytes_of(p), groups)
+}
