@@ -1019,7 +1019,7 @@ impl ExpsW {
                 | Canonical::Iq1M
         );
         let supports_8rows = supports_4rows
-            && !matches!(self.canon, Canonical::Q8 | Canonical::Q4_0 | Canonical::Q4_1 | Canonical::Q5_0);
+            && !matches!(self.canon, Canonical::Q8 | Canonical::Q4_0 | Canonical::Q4_1 | Canonical::Q5_0 | Canonical::Iq4Nl);
         let rows_per_sg: u32 = if cfg!(target_os = "macos") && m >= 1 && !qctx.exact && self.rows >= 128 && supports_4rows {
             if m == 1 {
                 2

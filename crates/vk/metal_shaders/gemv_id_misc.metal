@@ -253,7 +253,7 @@ inline int dot_iq4nl_2l_s4(uint2 qw, short4 al0, short4 al1, short4 ah0, short4 
     x >>= 4u; y >>= 4u;
     short4 p2 = short4(IQ4NL_S[x & 15u], IQ4NL_S[(x >> 8u) & 15u], IQ4NL_S[(x >> 16u) & 15u], IQ4NL_S[(x >> 24u) & 15u]) * ah0;
     short4 p3 = short4(IQ4NL_S[y & 15u], IQ4NL_S[(y >> 8u) & 15u], IQ4NL_S[(y >> 16u) & 15u], IQ4NL_S[(y >> 24u) & 15u]) * ah1;
-    // Sum two short4 products at a time in int (max |127*127| = 16129, 2 terms <= 32258 < 32767).
+    // Sum two short4 products at a time in int (max |-127*-128| = 16256, 2 terms <= 32512 <= 32767).
     int4 sum4 = int4(p0 + p1) + int4(p2 + p3);
     return (sum4.x + sum4.y) + (sum4.z + sum4.w);
 }

@@ -722,7 +722,8 @@ fn nemotron_h_moe_and_mtp_parity() -> Result<()> {
             assert!(dr1 > 0, "expected MTP to propose drafts");
         }
         if q == Canonical::Iq4Nl {
-            // Exercise all SG1 TROWS buckets (<=8, 9..16, 17..24, 25..32) across 8 experts (top-2).
+            // Exercise all SG1 TROWS buckets (<=8, 9..16, 17..24, 25..32) across 8 experts (top-2),
+            // plus segmented `eval_logits_batch` sequential parity & reverse-order invariance (`BAT`).
             for n_tok in [19usize, 53usize, 105usize] {
                 let long_p: Vec<u32> = (0..n_tok).map(|i| ((i * 37 + 13) % 256) as u32).collect();
                 let (cpu_lg, _, _) = cpu.eval_sequence(&g, None, &long_p, None)?;
@@ -731,6 +732,16 @@ fn nemotron_h_moe_and_mtp_parity() -> Result<()> {
                 let (c, m) = cos_and_mad(&cpu_lg, &gpu_lg);
                 println!("moe Iq4Nl long prefill N={n_tok}: cos={c:.6} mad={m:.6}");
                 assert!(c >= 0.999 && m < 0.05, "moe Iq4Nl N={n_tok} cos={c} mad={m}");
+            }
+            let pref = [5u32, 11, 64, 210];
+            let s0 = [3u32, 9, 17, 25, 41];
+            let s1 = [88u32, 102, 14];
+            let s2 = [7u32, 77, 155, 200, 12, 99];
+            let (fwd, _) = rt.eval_logits_batch(&gpu, &pref, &[&s0, &s1, &s2])?;
+            let (rev, _) = rt.eval_logits_batch(&gpu, &pref, &[&s2, &s1, &s0])?;
+            for i in 0..3 {
+                let (_, diff) = cos_and_mad(&fwd[i], &rev[2 - i]);
+                assert!(diff < 1e-5, "Iq4Nl eval_logits_batch order delta {diff} on seg {i}");
             }
         }
     }

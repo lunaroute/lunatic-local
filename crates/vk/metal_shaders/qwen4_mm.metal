@@ -1211,9 +1211,25 @@ kernel void main0(
 #define QMM_NAX_RETURNS 1
 #if SPEC_0 == 6u
     // Zero-SLM direct `device half x device half` Metal 4 `matmul2d` over the full K slice (no barriers!).
-    if (r_base < pc.M && n_base < pc.N && k_start < k_end) {
-        int valid_m = int(min(uint(BM), pc.M - r_base));
-        int valid_n = int(min(uint(BN), pc.N - n_base));
+    if (r_base < pc.M && n_base < pc.N) {
+        uint valid_m_u = min(uint(BM), pc.M - r_base);
+        uint valid_n_u = min(uint(BN), pc.N - n_base);
+        uint sk_off_mpp = sk_id * pc.N * pc.M;
+        if (k_start >= k_end) {
+            uint total_el = valid_m_u * valid_n_u;
+            for (uint i = tid; i < total_el; i += WG_SIZE) {
+                uint tok = n_base + (i / valid_m_u);
+                uint row = r_base + (i % valid_m_u);
+                #if SPEC_2 == 1u
+                reinterpret_cast<device half*>(y_raw)[sk_off_mpp + tok * pc.M + row] = 0.0h;
+                #else
+                yf[sk_off_mpp + tok * pc.M + row] = 0.0f;
+                #endif
+            }
+            return;
+        }
+        int valid_m = int(valid_m_u);
+        int valid_n = int(valid_n_u);
         int k_len   = int(k_end - k_start);
         device half* w_h = reinterpret_cast<device half*>(const_cast<device uint*>(codes))
             + ulong(r_base) * ulong(pc.K) + ulong(k_start);
@@ -1233,7 +1249,6 @@ kernel void main0(
         );
         auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
         op.run(tA, tB, cT);
-        uint sk_off_mpp = sk_id * pc.N * pc.M;
         #pragma unroll
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
             if (cT.is_valid_element(i)) {

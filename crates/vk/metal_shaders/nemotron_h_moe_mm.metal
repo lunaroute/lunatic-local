@@ -11,7 +11,7 @@
 // - MODE == 1: `down_exps` weighted by `exp_rw` -> F32 (`OUT_F16 == 0`) or F16 (`OUT_F16 == 1`)
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-#if (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+#if (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__) && (!defined(LUNATIC_APPLE_FAMILY) || LUNATIC_APPLE_FAMILY >= 8)
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #define HAS_MPP_MATMUL 1
@@ -712,6 +712,7 @@ inline void run_sg1_down_pass(
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
     device float* of = static_cast<device float*>(out_raw);
     device half*  oh = reinterpret_cast<device half*>(out_raw);
@@ -907,9 +908,7 @@ inline void run_nh_moe_mpp(
     device const float* ws,
     device const uint* tab,
     threadgroup half2* sh_a0,
-    threadgroup half2* sh_a1,
     threadgroup half2* sh_b0,
-    threadgroup half2* sh_b1,
     threadgroup uint* sh_p,
     threadgroup uchar* sh_ksigns,
     threadgroup const float* iq4_lut,
@@ -926,9 +925,7 @@ inline void run_nh_moe_mpp(
     bool sg_active = (n_off < cnt);
     uint n_blk32 = pc.K >> 5u;
     threadgroup half* sh_ah0 = reinterpret_cast<threadgroup half*>(sh_a0);
-    threadgroup half* sh_ah1 = reinterpret_cast<threadgroup half*>(sh_a1);
     threadgroup half* sh_bh0 = reinterpret_cast<threadgroup half*>(sh_b0);
-    threadgroup half* sh_bh1 = reinterpret_cast<threadgroup half*>(sh_b1);
 
     constexpr bool DIRECT_B = (MODE == 1u && FMT != 3u);
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -956,91 +953,7 @@ inline void run_nh_moe_mpp(
         if (cT.is_valid_element(i)) { cT[i] = 0.0f; }
     }
 
-    #if SPEC_1 == 19u
-    // Double-buffered 1-barrier-per-step software-pipelined IQ4_NL loop (BM=64, W_ITERS=1)!
-    if (n_blk32 > 0u) {
-        load_w32(tid, eid, r_base, 0u, pc.M, n_blk32, codes, params, tab, sh_p, sh_ksigns, iq4_lut, pair_tab, sh_a0);
-        if (!DIRECT_B) {
-            load_x32(tid, cnt, cnt_pad8, 0u, pc.K, xu, sh_row_idx, sh_inv_xsc, sh_b0);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint r_grp = tid >> 2u; // 0..63 == BM!
-        uint j4    = tid & 3u;
-        uint row0  = r_base + r_grp;
-        uint trow0 = eid * pc.M + row0;
-        bool ok0   = (row0 < pc.M);
-        uint dst0  = r_grp * STRIDE2;
-        uint xn    = tid >> 3u;
-        uint xp    = tid & 7u;
-        bool x_ok  = (!DIRECT_B) && (xn < cnt);
-        uint x_row = x_ok ? sh_row_idx[xn] : 0u;
-        device const half* params_h = reinterpret_cast<device const half*>(params);
-        int valid_n = sg_active ? int(min(uint(TSUB_N), cnt - n_off)) : 0;
-
-        for (uint b32 = 0u; b32 < n_blk32; ++b32) {
-            uint nb = b32 + 1u;
-            bool has_next = (nb < n_blk32);
-            threadgroup half*  cur_ah = ((b32 & 1u) == 0u) ? sh_ah0 : sh_ah1;
-            threadgroup half2* nxt_a2 = ((b32 & 1u) == 0u) ? sh_a1  : sh_a0;
-            threadgroup half*  cur_bh = ((b32 & 1u) == 0u) ? sh_bh0 : sh_bh1;
-            threadgroup half2* nxt_b2 = ((b32 & 1u) == 0u) ? sh_b1  : sh_b0;
-
-            uint vui0 = 0u;
-            half hd0 = 0.0h;
-            uint2 x_pf = uint2(0u);
-            if (has_next) {
-                if (ok0) {
-                    uint blk0 = trow0 * n_blk32 + nb;
-                    hd0 = params_h[blk0];
-                    vui0 = codes[blk0 * 4u + j4];
-                }
-                if (x_ok) {
-                    x_pf = *reinterpret_cast<device const uint2*>(xu + ((x_row * pc.K + nb * 32u) >> 1u) + xp * 2u);
-                }
-            }
-
-            if (sg_active) {
-                auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
-                    cur_ah + m_off * STRIDE_H, dextents<int32_t, 2>(int(BK), int(TSUB_M)), array<int32_t, 2>{1, int(STRIDE_H)}
-                );
-                #if SPEC_0 == 1u && SPEC_1 != 3u
-                auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-                    x_dev_base + b32 * 32u, dextents<int32_t, 2>(int(BK), valid_n), array<int32_t, 2>{1, int(pc.K)}
-                );
-                #else
-                (void)cur_bh;
-                auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
-                    cur_bh + n_off * STRIDE_H, dextents<int32_t, 2>(int(BK), valid_n), array<int32_t, 2>{1, int(STRIDE_H)}
-                );
-                #endif
-                op.run(tA, tB, cT);
-            }
-
-            if (has_next) {
-                if (ok0) {
-                    half2 hd2 = half2(hd0);
-                    uint vhi = vui0 >> 4u;
-                    nxt_a2[dst0 + j4 * 2u + 0u]      = pair_tab[(vui0 & 15u) | (((vui0 >> 8u) & 15u) << 4u)] * hd2;
-                    nxt_a2[dst0 + j4 * 2u + 1u]      = pair_tab[((vui0 >> 16u) & 15u) | (((vui0 >> 24u) & 15u) << 4u)] * hd2;
-                    nxt_a2[dst0 + 8u + j4 * 2u + 0u] = pair_tab[(vhi & 15u) | (((vhi >> 8u) & 15u) << 4u)] * hd2;
-                    nxt_a2[dst0 + 8u + j4 * 2u + 1u] = pair_tab[((vhi >> 16u) & 15u) | (((vhi >> 24u) & 15u) << 4u)] * hd2;
-                }
-                if (x_ok) {
-                    uint xdst = xn * STRIDE2 + xp * 2u;
-                    nxt_b2[xdst + 0u] = as_type<half2>(x_pf.x);
-                    nxt_b2[xdst + 1u] = as_type<half2>(x_pf.y);
-                } else if (!DIRECT_B && xn < cnt_pad8) {
-                    uint xdst = xn * STRIDE2 + xp * 2u;
-                    nxt_b2[xdst + 0u] = half2(0.0h);
-                    nxt_b2[xdst + 1u] = half2(0.0h);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        }
-    }
-    #else
-    (void)sh_a1; (void)sh_b1; (void)sh_ah1; (void)sh_bh1; (void)DIRECT_B;
+    (void)DIRECT_B;
     int valid_n = sg_active ? int(min(uint(TSUB_N), cnt - n_off)) : 0;
     for (uint b32 = 0u; b32 < n_blk32; ++b32) {
         if (FMT <= 2u && (b32 & 7u) == 0u) {
@@ -1071,7 +984,6 @@ inline void run_nh_moe_mpp(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    #endif
 
     if (!sg_active) { return; }
     float e_ws = (FMT == 3u) ? ws[eid] : 1.0f;
@@ -1193,13 +1105,10 @@ kernel void main0(
     threadgroup half2 pair_tab[1];
 #endif
     threadgroup half2 sh_a[BM * STRIDE2];
-    threadgroup half2 sh_a1[1];
 #if HAS_MPP_MATMUL && SPEC_0 == 1u && SPEC_1 != 3u
     threadgroup half2 sh_b[1];
-    threadgroup half2 sh_b1[1];
 #else
     threadgroup half2 sh_b[BN * STRIDE2];
-    threadgroup half2 sh_b1[1];
 #endif
 #if SPEC_1 <= 2u || SPEC_1 == 6u || SPEC_1 == 9u || SPEC_1 == 11u || SPEC_1 == 12u
     threadgroup uint  sh_p[(BM * 4u > 512u) ? (BM * 4u) : 512u];
@@ -1286,14 +1195,14 @@ kernel void main0(
         run_nh_moe_mpp<16u, 16u, 8u>(
             tid, sg, eid, start_idx, cnt, cnt_pad8, r_base, pc,
             codes, params, xu, af, out_raw, ws, tab,
-            sh_a, sh_a1, sh_b, sh_b1, sh_p, sh_ksigns, iq4_lut, pair_tab,
+            sh_a, sh_b, sh_p, sh_ksigns, iq4_lut, pair_tab,
             sh_tok_or_slot, sh_row_idx, sh_xsc, sh_inv_xsc
         );
     } else {
         run_nh_moe_mpp<32u, 16u, 4u>(
             tid, sg, eid, start_idx, cnt, cnt_pad8, r_base, pc,
             codes, params, xu, af, out_raw, ws, tab,
-            sh_a, sh_a1, sh_b, sh_b1, sh_p, sh_ksigns, iq4_lut, pair_tab,
+            sh_a, sh_b, sh_p, sh_ksigns, iq4_lut, pair_tab,
             sh_tok_or_slot, sh_row_idx, sh_xsc, sh_inv_xsc
         );
     }

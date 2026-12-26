@@ -446,4 +446,21 @@ fn pee_mm_rne_matches_cpu() {
         println!("pee_mm_rne ({m}x{n}x{k}) max abs err {err:.3e} cos {cos:.6}");
         assert!(cos > 0.99999 && err <= 1e-2, "pee_mm_rne ({m}x{n}x{k}) err={err} cos={cos}");
     }
+    // Verify `Q4_MM_F16` zero-writes empty `split_k` slices (`k_start >= k_end`, e.g. K=32, split_k=2).
+    #[cfg(target_os = "macos")]
+    {
+        use kernels::qwen4::{pipe_q4_mm_acc, Q4_MM_F16};
+        let (m, n, k, sk) = (64usize, 12usize, 32usize, 2u32);
+        let (bw, _) = buf_f16(&gpu, &rng.vec(m * k, -0.5, 0.5));
+        let (bx, _) = buf_f16(&gpu, &rng.vec(n * k, -0.5, 0.5));
+        // Pre-fill output with non-zero sentinel; empty slice sk_id=1 must be overwritten with 0.
+        let sentinel = vec![f16::from_f32(7.0).to_bits(); (sk as usize) * n * m];
+        let by = buf_bytes(&gpu, bytemuck::cast_slice(&sentinel));
+        let pipe = pipe_q4_mm_acc(&gpu, Q4_MM_F16, true, 1, 64, 64, false, &bw, &dm, &bx, &by, &dm, &dm).unwrap();
+        let pc = PcQ4Mm { m: m as u32, n: n as u32, k: k as u32, split_k: sk, hc: 1 };
+        let cmd = gpu.record_items(&[Item::Dispatch3(&pipe, bytemuck::bytes_of(&pc), 1, 1, sk, false)]).unwrap();
+        gpu.submit_recorded(&cmd).unwrap();
+        let got = read_f16(&gpu, &by, (sk as usize) * n * m);
+        assert!(got[n * m..].iter().all(|&v| v == 0.0), "empty split_k slice must be zeroed");
+    }
 }
