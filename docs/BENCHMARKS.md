@@ -840,6 +840,35 @@ done
 
 For context, LocalMaxxing reports **162.2 / 126.5 tok/s** decode and **2,172.7 / 2,059.6 tok/s** prefill for single-3090 **muse-inference 0.1.0rc5** (`cuda-int4-text`, bundled DFlash-2, reasoning-v1 / code-v1). Those workloads differ from the code prompt and synthetic prefill here, so these numbers do not establish a head-to-head speedup.
 
+### 3a.1 Muse Glimmer 1.5 30B `Q8_0` on `2×` / `4×` RTX 3090 (`TP=2|4`, canonical-weight Split-K)
+
+`unsloth/Muse-Glimmer-1.5-30B-GGUF:Muse-Glimmer-1.5-30B-Q8_0.gguf` (`27.6 GiB` of weights) needs `--tp 2` or `--tp 4` on 24 GiB cards. It is a canonical `Q8_0` checkpoint, so it never enters the tiled `Q4_K` kernels: `M = 1` uses `qsc_gemv_q8_m1_cs`, verify uses `qsc_gemm_imma32_q8_m{8,16}_tc`, prefill uses `qsc_gemm_imma32_q8_{64x128,128x128}`. Two changes make that path fast on `sm_86`:
+
+1. **Q8 `BK=256` tensor-core tiles.** `qsc_gemm_imma32_coal_m_impl` now uses the full 256-weight superblock for `QSC_FMT_Q8` at `MAX_M <= 16` (`USE_BK256`); other formats and the `m=32` kernel are unchanged. This lifts the split-free `M=16` large-projection kernels: `6656x6656` `0.086 → 0.079 ms`, `9984x6656` `0.113 → 0.098 ms`.
+2. **Deterministic Split-K only on narrow projections.** `GlimmerRank::canonical_verify_split` splits the attention Q/K/V matrices (rows `<= 4096`) with `QscLinear::launch_verify_splitk` (`mode >> 16` FP32 partial planes + `qsc_splitk_reduce_f32`) while the split-free grid is small; the wide `attn_output` / FFN projections stay on the split-free kernel, which avoids near-tie argmax flips (`16/16` `verify_block16` on both TP sizes). `canonical_prefill_split` mirrors the tiled prefill Split-K plan for `m > 16`. A/B switches: `LUNATIC_GLIMMER_VERIFY_SPLIT=0`, `LUNATIC_GLIMMER_PREFILL_SPLIT=0`, `LUNATIC_GLIMMER_M1_SPLIT=0`.
+
+| `Q8_0` shape (TP=2 unless noted) | before | after | note |
+|---|---:|---:|---|
+| verify `attn_q`/`attn_gate` `2048×6656` (M=16) | `0.061 ms` | **`0.026 ms`** | split4 |
+| verify `attn_q`/`attn_gate` `1024×6656` (TP=4) | `0.057 ms` | **`0.017 ms`** | split8 |
+| verify `attn_k`/`attn_v` `128×6656` | `0.031 ms` | **`0.008 ms`** | split32 |
+| verify wide `6656×6656` / `9984×6656` (M=16) | `0.086 / 0.113 ms` | **`0.079 / 0.098 ms`** | split-free, `BK=256` |
+
+End-to-end on the same host (`ctx 8192`, `chunk 512`, `FP16` KV, 512-token BST prompt that generates exactly 511 tokens with the `Q8_0` drafter, `perf_glimmer`):
+
+| Config | Metric | Q8 first bring-up | Current | Change |
+|---|---|---:|---:|---:|
+| `TP=2` | `verify_block16` (M=16) | `34.75 ms` | **`28.33 ms`** | **1.23×** |
+| `TP=2` | `PP512` | `2,480 tok/s` | `2,487 tok/s` | ~1.0× |
+| `TP=2` | Decode `M=1` | `51.2 tok/s` | `51.5 tok/s` | ~1.0× |
+| `TP=2` | DFlash-2 `n-gen=512` | `217.7 tok/s` (`2.35 s`) | **`255.9 tok/s`** (`2.00 s`) | **1.18×** |
+| `TP=4` | `verify_block16` (M=16) | `27.31 ms` | **`24.15 ms`** | **1.13×** |
+| `TP=4` | `PP512` | `1,736 tok/s` | `1,734 tok/s` | ~1.0× |
+| `TP=4` | Decode `M=1` | `81.6 tok/s` | `82.1 tok/s` | ~1.0× |
+| `TP=4` | DFlash-2 `n-gen=512` | `236.9 tok/s` (`2.16 s`) | **`308.8 tok/s`** (`1.65 s`) | **1.30×** |
+
+`verify_block16` is per target-verify round; end-to-end DFlash includes draft/accept-length differences from FP reordering, so its speedups need not equal the per-round ratio. VRAM is `13.74 GiB/rank` at `TP=2` (`+4.81 GiB` draft/shortlist on rank 0) and `7.81 / 7.20 / 7.20 / 7.20 GiB` at `TP=4`. **Drafter caveat on `sm_86`:** `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf` loads but proposes almost nothing acceptable (`accepted 4 / 2310`, `1.03 tok/step`, `22.3 tok/s`); the canonical `Q8_0` drafter works and must be passed with `--draft` (`discover_glimmer_dflash` only auto-discovers a drafter containing a `Q4_K` tensor). Tests: `qsc_parity::qsc_coal_m_splitk_parity_and_determinism` (7 formats × `m = 4/5/7/8/9/16` × `split = 2/4/7`, deterministic and within `1e-4` of the split-free launch), `GLIMMER_TOY_Q8=1 glimmer_toy_parity` (covers `m = 1/4/15/16/17/32/63/64/65/129`), `glimmer_smoke::glimmer_q8_verify_splitk_bench` and `glimmer_q8_m1_splitk_bench` (`--ignored`), and `tp_tree_gather` at `TP=2/4` on the real `Q8_0` checkpoint. Recipe: [recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx3090.md](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx3090.md#q8_0-on-2--4-rtx-3090-tp--2--tp--4).
+
 ### 3b. Hybrid Multi-GPU `PP × TP` (`4×`–`8×` RTX 3090) & Qwen3.8-Flash-Next (`Q8_0`, 180B / 6B Active, `256K` Context)
 
 Native zero-`NCCL` hybrid Pipeline-Parallel × Tensor-Parallel (`--pp 2..8 --tp 1..2`) scales `Qwen4` and `Qwen3.8-Flash-Next` linearly across PCIe-only clusters using lock-free dual-ring coherent Copy-Engine DMA `PpLink` + graphed decode handoffs, weighted MTP stage partitioning (`16/17/15+MTP` on `6× 3090`, `12/13/12/11+MTP` on `8× 3090`), lifetime-aliased `Q4Scratch` pools (auto `chunk=1024` @ `256K` on `6× 3090`, `chunk=2048` on `7× 3090`), direct `cp.async.cg` `Q8_0` + L2-co-resident MoE `IMMA32` grids (`-33.8%` MoE prefill), full-rate `142 TFLOPS` `HMMA.16816.F16.F16` QSA indexers (`4.04×` faster `250K` decode `qsa_idx_sc`, `-38.7%` prefill `qsa_idx_sc`), 2-pass SMEM-cached `q4_qsa_idx_topk_fp16` (`-40%`), 4×-MLP burst KV sparse attention (`-36.2%` `qsa_attn`), 512-thread 4-stream-parallel `q4_hc_up_mix_q8_lr320` + BF16 `d_xn` `q4_hc_gate_mix_q8_v4`, zero-sync register-resident `inter=320` `Q8_0` MoE `w2`, per-rank parallel weight loading (`~64 s` for 125 GiB), adaptive `k ∈ {1,2,3}` MTP + suffix-automaton `k=3` verification, and async `ple_stream` distributed `VramSharded` PLE (`PpPleComm`). On live **`unsloth/Qwen3.8-Flash-Next-Q8_0`** (`180B / 6B` active + external `Q8_0` MTP, **`ctx = 262,144`**): **`6×` RTX 3090 (`PP=3 × TP=2`)** reaches **`118.5 t/s` plain / `226.5–228.6 t/s` 1024-tok code / `193.2 t/s` prose / `180.0 t/s` sampled (`temp=0.7`) / `196.5 t/s` @ `88K` / `196.1 t/s` @ `220K` / `9,535–9,617 tok/s` full `250K` prefill (`25.99–26.22 s`, +53.0%!) / `207.1 t/s` depth decode @ `250K` context** (`250K` NIAH PASS, `63.6–66.9 ms` Turn-2 cached TTFT, `23.22 GiB/card`), while **`7×` RTX 3090 (`PP=7 × TP=1`, `chunk=2048`)** hits **`15,526 tok/s` full `250K` prefill (`16.10 s`, +26.0%!, `250K` NIAH PASS, `84.9–86.1 ms` Turn-2 TTFT, `133–140 t/s` depth decode, `20.62 GiB/card`)**. On `Qwen4-35B-A3B` `125K` NIAH, `4×` RTX 3090 hits **`17,292–17,457 tok/s` (`7.16 s`, `91.1%` linear scaling over `1×`)** at `PP=4 × TP=1` and **`11,479 tok/s` / `286.1 t/s` depth MTP decode** at `PP=2 × TP=2` (`+89.1%` via async `ple_stream`); `6×` (`PP=3 × TP=2`) hits **`15,349 tok/s` (`8.14 s`) / `297.6 t/s` depth MTP decode**. See [`recipes/qwen38-flash-next/qwen38-flash-next-8x-rtx3090.md`](../recipes/qwen38-flash-next/qwen38-flash-next-8x-rtx3090.md) and [`docs/superpowers/specs/2026-12-15-rtx3090-qwen38-flash-next-optimization-loop.md`](./superpowers/specs/2026-12-15-rtx3090-qwen38-flash-next-optimization-loop.md).

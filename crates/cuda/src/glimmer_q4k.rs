@@ -1248,6 +1248,11 @@ impl GlimmerRank {
         self.verify_warmed.clear();
     }
 
+    /// Canonical weight format of the trunk projections (e.g. `q4_k`, `q8_0`).
+    pub fn quant_label(&self) -> &'static str {
+        self.layers.first().map_or("unknown", |l| l.wq.canonical.name())
+    }
+
     pub fn device_name(&self) -> String {
         self.dev.name().unwrap_or_else(|_| "CUDA".to_string())
     }
@@ -1717,6 +1722,79 @@ impl GlimmerRank {
         if (2..=GLIMMER_MAX_SMALL_M).contains(&m) && can_fast {
             return self.launch_gemm_m16_into_buf(w, None, m, out_ptr, x_q8, x_ds, out_bf16);
         }
+        // Canonical weights (Q8_0, Q6_K, ...) never take the tiled Q4_K kernels. Their generic
+        // verify GEMMs launch `rows / 64` CTAs with `split_k = 1`, which is only 32 CTAs for
+        // `attn_q` at TP=2 (16 at TP=4) on an 82-SM RTX 3090. Split K instead.
+        if let Some(split) = self.canonical_verify_split(w, m) {
+            if w.launch_verify_splitk(
+                &self.kernels,
+                &self.stream,
+                x_q8,
+                x_ds,
+                out_ptr,
+                mode,
+                self.scratch.gemm_partials.ptr(),
+                m,
+                split,
+            )? {
+                return Ok(());
+            }
+        }
+        // `M == 1` on narrow sharded rows (`attn_k` / `attn_v` are 128 rows at TP=2) falls out
+        // of the 2-row/warp GEMV into a sub-warp kernel with ~32 CTAs. Split K to fill a wave.
+        if m == 1 && !can_fast {
+            if let Some(split) = self.canonical_m1_split(w) {
+                if w.try_launch_m1_splitk(
+                    &self.kernels,
+                    &self.stream,
+                    x_bf16,
+                    x_q8,
+                    x_ds,
+                    self.scratch.gemm_partials.ptr(),
+                    split,
+                )? {
+                    let total = w.rows;
+                    let mut ra = QscSplitKReduceArgs {
+                        partials: self.scratch.gemm_partials.ptr(),
+                        out: out_ptr,
+                        total_elems: total as i32,
+                        split_k: split as i32,
+                        mode,
+                        unpadded_n: 0,
+                        n: w.rows as i32,
+                        softcap: 0.0,
+                    };
+                    unsafe {
+                        self.kernels.launch(
+                            "qsc_splitk_reduce_f32",
+                            &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
+                            &mut ra,
+                        )?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        // Canonical prefill (`m > 16`): mirror the tiled path's Split-K plan so a short prompt
+        // does not launch 1-CTA `attn_k`/`attn_v` or 16-CTA `attn_q` grids.
+        if m > GLIMMER_MAX_SMALL_M && !can_fast {
+            if let Some(split) = self.canonical_prefill_split(w, m) {
+                if w.try_launch_prefill_splitk(
+                    &self.kernels,
+                    &self.stream,
+                    x_q8,
+                    x_ds,
+                    out_ptr,
+                    m,
+                    mode,
+                    self.scratch.gemm_partials.ptr(),
+                    self.scratch.gemm_partials.len(),
+                    split,
+                )? {
+                    return Ok(());
+                }
+            }
+        }
         w.launch_prequant(
             &self.kernels,
             &self.stream,
@@ -1729,6 +1807,106 @@ impl GlimmerRank {
             0.0,
             0,
         )
+    }
+
+    fn env_off(name: &str) -> bool {
+        std::env::var(name).is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    }
+
+    /// Split-K plan for the canonical (non-tiled) `2 <= m <= 16` verify GEMM.
+    fn canonical_verify_split(&self, w: &QscLinear, m: usize) -> Option<usize> {
+        if !(2..=GLIMMER_MAX_SMALL_M).contains(&m) || Self::env_off("LUNATIC_GLIMMER_VERIFY_SPLIT") {
+            return None;
+        }
+        if w.rows == 0 || w.cols < 128 || w.q6kp_lo2_off != 0 || w.q4kp_lo2_off != 0 {
+            return None;
+        }
+        if !self.kernels.sm.has_imma_s8() {
+            return None;
+        }
+        // Keep the wide projections on the split-free kernel. Besides being the better
+        // choice at these shapes, the split-free `BK=256` accumulation tree is what the
+        // `M=1` decode and the tree verifier both reproduce on `Q8_0` (16/16 exact argmax
+        // on the RTX 3090 check); splitting the 4,992 / 6,656 / 9,984-row matrices flips
+        // near-tie argmaxes for a negligible gain.
+        if m >= 5 && w.rows > 4096 {
+            return None;
+        }
+        w.verify_splitk_kernel(m)?;
+        let base = w.rows.div_ceil(64).max(1);
+        let smc = self.kernels.sm_count.max(1) as usize;
+        // Measured on RTX 3090 (`82` SMs). Splitting wins only when the split-free grid is small:
+        // `m >= 9` below one CTA/SM (`attn_q` 32 CTAs 2.1×, TP=4 16 CTAs 3.4×, `attn_k` 2 CTAs
+        // 3.5×); `m = 5..8` only below a quarter wave (`attn_q` 2048 rows is neutral at 0.94×);
+        // `m <= 4` (2-row/warp GEMV base) only on the narrow `attn_k` / `attn_v` shards.
+        // At or above a full wave the extra planes and the reduce cost more than the parallelism
+        // (`6656` / `9984` row matrices lose 20–35%).
+        let max_base = match m {
+            // `qsc_gemv_*_m4`: fast sub-warp GEMV; only the tiny K/V shards benefit.
+            0..=4 => 4,
+            // `qsc_gemv_q8_m8_coal` base: at `m = 5` only the Q/K/V shards improve, while
+            // at `m = 6..8` the coalesced-GEMV grid is wide enough that the tensor-core
+            // split kernel also wins on the 4,992 / 6,656-row projections.
+            5 => (smc / 4).max(4),
+            6..=8 => smc * 3 / 2,
+            // `qsc_gemm_imma32_q8_m16_tc` base (BK=256): splitting only pays while the
+            // split-free grid is under ~1.5 waves; the 9,984-row FFN gate/up matrices stay out.
+            _ => smc * 3 / 2,
+        };
+        if base > max_base {
+            return None;
+        }
+        let target = smc * 3 / 2;
+        let n_ksteps = w.cols / 128;
+        let cap = (self.scratch.gemm_partials.len() / 4) / (m * w.rows).max(1);
+        let split = target.div_ceil(base).clamp(2, n_ksteps.min(cap).min(32));
+        (split > 1).then_some(split)
+    }
+
+    /// Split-K plan for narrow `M == 1` canonical rows (the sub-warp GEMV fallback).
+    fn canonical_m1_split(&self, w: &QscLinear) -> Option<usize> {
+        if Self::env_off("LUNATIC_GLIMMER_M1_SPLIT") {
+            return None;
+        }
+        if w.rows == 0 || w.rows > 256 || w.cols < 1024 || w.q6kp_lo2_off != 0 || w.q4kp_lo2_off != 0 {
+            return None;
+        }
+        if !self.kernels.sm.has_imma_s8() {
+            return None;
+        }
+        let cap = (self.scratch.gemm_partials.len() / 4) / w.rows.max(1);
+        // Measured on RTX 3090: the 128-row K/V shards want 4 planes (128 CTAs);
+        // 256 rows want 8 (512 CTAs) over the 2-row/warp GEMV. The generic
+        // `sm_count / rows` formula lands on 2-3 planes and is slower than the base.
+        let split = if w.rows <= 128 { 4 } else { 8 };
+        let n_b32 = w.cols / 32;
+        let split = split.clamp(2, n_b32.min(cap).min(32));
+        (split > 1).then_some(split)
+    }
+
+    /// Split-K plan for canonical prefill (`m > 16`), mirroring `launch_tiled_prefill`.
+    fn canonical_prefill_split(&self, w: &QscLinear, m: usize) -> Option<usize> {
+        if m <= GLIMMER_MAX_SMALL_M || Self::env_off("LUNATIC_GLIMMER_PREFILL_SPLIT") {
+            return None;
+        }
+        if w.rows == 0 || w.cols < 128 || w.q6kp_lo2_off != 0 || w.q4kp_lo2_off != 0 {
+            return None;
+        }
+        if !self.kernels.sm.has_imma_s8() {
+            return None;
+        }
+        let gn = w.rows.div_ceil(128).max(1);
+        let gm = m.div_ceil(128).max(1);
+        let smc = self.kernels.sm_count.max(1) as usize;
+        let tiles = gn * gm;
+        let target = if gm == 1 { smc * 2 } else { smc };
+        if tiles >= target {
+            return None;
+        }
+        let max_sk = ((w.cols / 128).max(1) / 2).clamp(1, 8);
+        let cap = (self.scratch.gemm_partials.len() / 4) / (m * w.rows).max(1);
+        let split = target.div_ceil(tiles).clamp(2, max_sk.min(cap).max(1));
+        (split > 1).then_some(split)
     }
 
     fn launch_gemv(
@@ -2607,6 +2785,11 @@ impl GlimmerQ4kCuda {
         self.dflash.is_some()
     }
 
+    /// Canonical weight format of the trunk projections (e.g. `q4_k`, `q8_0`).
+    pub fn quant_label(&self) -> &'static str {
+        self.rank.quant_label()
+    }
+
     pub fn dflash_summary(&self) -> Option<String> {
         self.dflash.as_ref().map(|d| {
             format!("dflash2 bs={}", d.cfg.block_size)
@@ -3193,6 +3376,11 @@ impl TpNGlimmer {
             self.tp,
             self.dev_names.join(" + ")
         )
+    }
+
+    /// Canonical weight format of the trunk projections (e.g. `q4_k`, `q8_0`).
+    pub fn quant_label(&self) -> &'static str {
+        self.rank0.quant_label()
     }
 
     pub fn vram_used_per_rank(&self) -> Result<Vec<usize>> {

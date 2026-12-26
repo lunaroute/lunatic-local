@@ -29,3 +29,33 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 Temperature zero uses DFlash-2 tree verification with up to 15 proposals plus the anchor. Use `--no-draft` for ordinary decode or `LUNATIC_GLIMMER_TREE=0` for linear verification. Positive temperatures sample directly from the target. See the [benchmark commands, prompt sensitivity and output comparisons](../../docs/BENCHMARKS.md#glimmer-cuda) before comparing throughput.
+
+## `Q8_0` on 2× / 4× RTX 3090 (`TP = 2` / `TP = 4`)
+
+`Muse-Glimmer-1.5-30B-Q8_0.gguf` (`28,241 MB`, `27.6 GiB` of weights) does not fit a single 24 GiB card, so it runs at **`--tp 2` or `--tp 4`** only (`--tp 1` is an out-of-memory load). Canonical `Q8_0` weights are not `Q4_K`, so they never enter the Glimmer-specific tiled `Q4_K` kernels: every projection goes through the generic canonical path (`qsc_gemv_q8_m1_cs` at `M = 1`, `qsc_gemm_imma32_q8_64x128` / `_128x128` prefill, `qsc_gemm_imma32_q8_m{8,16}_tc` verify). FP16 KV is mandatory at `TP > 1` (unset `LUNATIC_GLIMMER_KV_Q8`), `--slots` is `1`, and multimodal vision requires `--tp 1`.
+
+```bash
+CUDA_SM=sm_86 cargo build --release --locked --no-default-features --features cuda \
+  --bin lunatic-local --bin perf_glimmer
+b=target/release
+dir=models/glimmer
+model=$dir/Muse-Glimmer-1.5-30B-Q8_0.gguf
+draft=$dir/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf    # pair the Q8_0 drafter on sm_86
+tp=2                        # or 4
+"$b/lunatic-local" info "$model" --ctx 8192 --tp "$tp"
+"$b/perf_glimmer" --model "$model" --ctx 8192 --chunk 512 --tp "$tp" --devices 0,1 \
+  --no-draft --gpu-parity --bench-verify --pp 512 --iters 5 --n-gen 0
+"$b/perf_glimmer" --model "$model" --ctx 8192 --chunk 512 --tp "$tp" --devices 0,1 \
+  --draft "$draft" --n-gen 512
+```
+
+Measured on `2×` / `4×` RTX 3090 (AMD EPYC 7262 host, driver `620.70.10`, CUDA `13.5`, `FP16` KV, `ctx 8192`, `chunk 512`):
+
+| Config | `verify_block16` (M=16, `16/16` argmax) | Decode `M=1` | `PP512` | DFlash-2 `n-gen=512` (511-token BST prompt) | VRAM / rank |
+|---|---:|---:|---:|---:|---:|
+| `TP=2` | **28.33 ms** (`564.7 tok/s @16`) | 19.44 ms (`51.45 tok/s`) | **205.9 ms** (`2,487 tok/s`) | **255.9 tok/s** (`9.14 tok/step`) | `13.74 GiB` (+`4.81` draft/shortlist on rank 0) |
+| `TP=4` | **24.15 ms** (`662.5 tok/s @16`) | 12.18 ms (`82.11 tok/s`) | **295.2 ms** (`1,734 tok/s`) | **308.8 tok/s** (`9.85 tok/step`) | `7.81 / 7.20 / 7.20 / 7.20 GiB` |
+
+- **Q8 `BK=256` tiles + narrow Split-K (`glimmer_q4k` planner, `QscLinear::verify_splitk_kernel`):** the split-free launch under-occupies an 82-SM card (`attn_q` 32 CTAs at `TP=2`, 16 at `TP=4`, 2 for sharded `attn_k`/`attn_v`). The `Q8`-only `BK=256` coalesced `IMMA32` tile handles the full superblock, and the planner adds deterministic `mode >> 16` FP32 Split-K planes for attention Q/K/V (rows `≤ 4096`) when the grid is small; the wide `attn_output` / FFN projections stay split-free so `verify_block16` matches sequential decode (`16/16` on both TP sizes). Kernel-level `M = 16`: `attn_q` TP=2 `0.061 -> 0.026 ms`, TP=4 `0.057 -> 0.017 ms`, `attn_k` `0.031 -> 0.008 ms`; `6656` / `9984`-row matrices go `0.086 -> 0.079` and `0.113 -> 0.098 ms` split-free. End-to-end over the first Q8 bring-up on the same 511-token prompt: `verify_block16` `34.75 -> 28.33 ms` (TP=2) and `27.31 -> 24.15 ms` (TP=4), DFlash-2 `217.7 -> 255.9 tok/s` (TP=2) and `236.9 -> 308.8 tok/s` (TP=4). A/B switches: `LUNATIC_GLIMMER_VERIFY_SPLIT=0`, `LUNATIC_GLIMMER_PREFILL_SPLIT=0`, `LUNATIC_GLIMMER_M1_SPLIT=0`.
+- **Use the `Q8_0` (or `Q4_K_M`) DFlash-2 drafter on `sm_86`.** The `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf` drafter loads (`dflash=true`) but proposes almost nothing acceptable (`accepted = 4 / 2310`, `1.03 tok/step`, `22.3 tok/s` — slower than plain `M=1`); the canonical `Q8_0` drafter accepts `9–10 tok/step` on code. `discover_glimmer_dflash` only auto-discovers a sibling drafter containing a `Q4_K` tensor, so an all-`Q8_0` drafter must be passed with `--draft`.
+- At `TP=2` the `Q8_0` trunk is 13.74 GiB/rank (`info` estimates 14.88 GiB with KV and scratch), so `--ctx` up to `128K` (FP16 global KV grows 13 KiB/token) fits; more context needs `--tp 4` or another target.
