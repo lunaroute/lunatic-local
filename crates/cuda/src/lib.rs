@@ -129,7 +129,6 @@ pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 #[cfg(feature = "cuda")]
 pub use vision::{glimmer_hf_vision_proj_dim, VisionEncoderCuda};
 #[cfg(feature = "cuda")]
-#[cfg(feature = "cuda")]
-pub use voice_id::EcapaCuda;
+pub use voice_id::{EcapaCuda, EcapaProfile};
 #[cfg(feature = "cuda")]
 pub use whisper::WhisperCuda;

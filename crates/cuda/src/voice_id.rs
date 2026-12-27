@@ -15,11 +15,29 @@
 //! runs the same clip in ~10 ms on an RTX 3090.
 
 use crate::params::TtsOpArgs;
-use crate::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
+use crate::runtime::{Context, Device, DeviceBuffer, Event, Kernels, LaunchConfig, Stream};
 use anyhow::{Context as _, Result, ensure};
 use model::safetensors::Safetensors;
 use model::speaker_embedding::{FbankFrontend, SpeakerEmbeddingConfig};
 use std::path::Path;
+
+/// Per-stage GPU timing breakdown for one single-pass (`<= 30 s`) ECAPA-TDNN embedding.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EcapaProfile {
+    pub frames: usize,
+    pub h2d_ms: f64,
+    pub fbank_ms: f64,
+    pub block0_ms: f64,
+    pub se_tdnn1_ms: f64,
+    pub res2net_ms: f64,
+    pub se_tdnn2_ms: f64,
+    pub se_gate_ms: f64,
+    pub mfa_ms: f64,
+    pub asp_ms: f64,
+    pub fc_fin_ms: f64,
+    pub d2h_ms: f64,
+    pub total_ms: f64,
+}
 
 /// Clips up to this length run as one fbank + ECAPA pass; longer clips use non-overlapping
 /// [`WINDOW_SECS`] windows, averaged and re-normalized (as the CPU engine does).
@@ -657,5 +675,172 @@ impl EcapaCuda {
 
     pub fn memory_gib(&self) -> f64 {
         self.device_bytes() as f64 / GIB
+    }
+
+    /// Profile one single-pass clip (`<= 30 s`, clipped to 30 s if longer) with CUDA events per stage.
+    pub fn profile_16k(&self, pcm_16k: &[f32]) -> Result<EcapaProfile> {
+        ensure!(!pcm_16k.is_empty(), "empty PCM input");
+        let pcm = &pcm_16k[..pcm_16k.len().min(SINGLE_PASS_SECS * SAMPLE_RATE)];
+        self.ctx.bind()?;
+        let ev = || Event::new_timed(&self.ctx);
+        let t_wall = std::time::Instant::now();
+        let e_h2d_0 = ev()?;
+        e_h2d_0.record(&self.stream)?;
+        self.pcm.write(0, bytemuck::cast_slice(pcm))?;
+        let e_h2d_1 = ev()?;
+        e_h2d_1.record(&self.stream)?;
+
+        let n_frames = 1 + pcm.len() / self.fb.hop;
+        ensure!(n_frames <= self.max_t, "fbank frames {n_frames} exceed max_t {}", self.max_t);
+        let mut a = TtsOpArgs {
+            b0: self.pcm.ptr(),
+            b1: self.fb.window.ptr(),
+            b2: self.fb.cos.ptr(),
+            b3: self.fb.sin.ptr(),
+            b4: self.fb.mel_fb.ptr(),
+            b5: self.sc.nlc.ptr(),
+            b6: self.fb.frame_max.ptr(),
+            b7: self.fb.ranges.ptr(),
+            a0: pcm.len() as u32,
+            a1: self.fb.hop as u32,
+            a2: self.fb.n_fft as u32,
+            a3: self.fb.n_bins as u32,
+            a4: self.fb.n_mels as u32,
+            f0: model::speaker_embedding::fbank::LOG_AMIN,
+            ..Default::default()
+        };
+        let smem = (self.fb.n_fft + self.fb.n_bins + 8) * 4;
+        let cfg = LaunchConfig { grid: [n_frames as u32, 1, 1], block: [256, 1, 1], smem: smem as u32, ..LaunchConfig::new([0; 3], [0; 3], &self.stream) };
+        unsafe { self.kernels.launch("vi_fbank_db", &cfg, &mut a)?; }
+        let mut n = TtsOpArgs {
+            b0: self.sc.nlc.ptr(),
+            b1: self.fb.frame_max.ptr(),
+            a0: n_frames as u32,
+            a1: self.fb.n_mels as u32,
+            a2: u32::from(self.fb.std_norm),
+            f0: model::speaker_embedding::fbank::TOP_DB,
+            ..Default::default()
+        };
+        self.launch("vi_fbank_norm", [self.fb.n_mels as u32, 1, 1], 256, &mut n)?;
+        let sc = &self.sc;
+        let tf = n_frames as u32;
+        let mut tr = TtsOpArgs { b0: sc.nlc.ptr(), b1: sc.x.ptr(), a0: self.n_mels as u32, a1: tf, ..Default::default() };
+        self.launch("vi_transpose_cl", [((n_frames * self.n_mels) as u32).div_ceil(256), 1, 1], 256, &mut tr)?;
+        let e_fb = ev()?;
+        e_fb.record(&self.stream)?;
+
+        self.tdnn_bn(&self.block0, sc.x.ptr(), sc.h1.ptr(), n_frames)?;
+        let e_b0 = ev()?;
+        e_b0.record(&self.stream)?;
+
+        let c1 = self.se_blocks[0].channels;
+        let mut cur = sc.h1.ptr();
+        let mut se_evs: Vec<(Event, Event, Event, Event, Event)> = Vec::with_capacity(self.se_blocks.len());
+        for (b, blk) in self.se_blocks.iter().enumerate() {
+            let e0 = ev()?;
+            e0.record(&self.stream)?;
+            self.tdnn_bn(&blk.tdnn1, cur, sc.h2.ptr(), n_frames)?;
+            let e1 = ev()?;
+            e1.record(&self.stream)?;
+            let part = blk.channels / blk.scale;
+            for s in 0..blk.scale {
+                let dst = sc.r2.ptr() + (s * part * n_frames * 4) as u64;
+                if s == 0 {
+                    let total = (part * n_frames) as u32;
+                    let mut cp = TtsOpArgs { b0: sc.h2.ptr(), b2: dst, a0: total, a1: 0, ..Default::default() };
+                    self.launch("vi_add", [total.div_ceil(256), 1, 1], 256, &mut cp)?;
+                } else {
+                    let src = sc.h2.ptr() + (s * part * n_frames * 4) as u64;
+                    let x_ptr = if s == 1 {
+                        src
+                    } else {
+                        let total = (part * n_frames) as u32;
+                        let mut ad = TtsOpArgs { b0: src, b1: dst - (part * n_frames * 4) as u64, b2: sc.res_sum.ptr(), a0: total, a1: 1, ..Default::default() };
+                        self.launch("vi_add", [total.div_ceil(256), 1, 1], 256, &mut ad)?;
+                        sc.res_sum.ptr()
+                    };
+                    let cv = &blk.res2net[s - 1];
+                    self.conv_into(cv, x_ptr, sc.res_out.ptr(), n_frames)?;
+                    self.post(sc.res_out.ptr(), part, n_frames, cv.bn.as_ref(), 1)?;
+                    crate::runtime::copy_dtod_async(dst, sc.res_out.ptr(), part * n_frames * 4, &self.stream)?;
+                }
+            }
+            let e2 = ev()?;
+            e2.record(&self.stream)?;
+            self.tdnn_bn(&blk.tdnn2, sc.r2.ptr(), sc.h2.ptr(), n_frames)?;
+            let e3 = ev()?;
+            e3.record(&self.stream)?;
+            let mut m = TtsOpArgs { b0: sc.h2.ptr(), b1: sc.vec_e.ptr(), a0: blk.channels as u32, a1: tf, ..Default::default() };
+            self.launch("vi_time_mean", [blk.channels as u32, 1, 1], 256, &mut m)?;
+            self.conv_into(&blk.se_conv1, sc.vec_e.ptr(), sc.se_h.ptr(), 1)?;
+            self.post(sc.se_h.ptr(), blk.se_conv1.c_out, 1, None, 1)?;
+            self.conv_into(&blk.se_conv2, sc.se_h.ptr(), sc.vec_e.ptr(), 1)?;
+            let cat_row = sc.cat.ptr() + (b * c1 * n_frames * 4) as u64;
+            let mut se = TtsOpArgs { b0: sc.h2.ptr(), b1: sc.vec_e.ptr(), b2: cur, b3: cat_row, a0: blk.channels as u32, a1: tf, ..Default::default() };
+            self.launch("vi_se_scale", [((blk.channels * n_frames) as u32).div_ceil(256), 1, 1], 256, &mut se)?;
+            cur = cat_row;
+            let e4 = ev()?;
+            e4.record(&self.stream)?;
+            se_evs.push((e0, e1, e2, e3, e4));
+        }
+
+        self.tdnn_bn(&self.mfa, sc.cat.ptr(), sc.mfa_out.ptr(), n_frames)?;
+        let e_mfa = ev()?;
+        e_mfa.record(&self.stream)?;
+
+        let c4 = self.asp_channels;
+        self.stats(sc.mfa_out.ptr(), 0, sc.vec_c4.ptr(), sc.vec_c4b.ptr(), c4, n_frames)?;
+        let mut gc = TtsOpArgs { b0: sc.mfa_out.ptr(), b1: sc.vec_c4.ptr(), b2: sc.vec_c4b.ptr(), b3: sc.attn_in.ptr(), a0: c4 as u32, a1: tf, ..Default::default() };
+        self.launch("vi_global_context", [((3 * c4 * n_frames) as u32).div_ceil(256), 1, 1], 256, &mut gc)?;
+        self.conv_into(&self.asp_tdnn, sc.attn_in.ptr(), sc.attn.ptr(), n_frames)?;
+        self.post(sc.attn.ptr(), self.asp_tdnn.c_out, n_frames, self.asp_tdnn.bn.as_ref(), 3)?;
+        self.conv_into(&self.asp_conv, sc.attn.ptr(), sc.scores.ptr(), n_frames)?;
+        let mut sm = TtsOpArgs { b0: sc.scores.ptr(), a0: c4 as u32, a1: tf, ..Default::default() };
+        self.launch("vi_softmax_time", [c4 as u32, 1, 1], 256, &mut sm)?;
+        self.stats(sc.mfa_out.ptr(), sc.scores.ptr(), sc.pooled.ptr(), sc.pooled.ptr() + (c4 * 4) as u64, c4, n_frames)?;
+        self.post(sc.pooled.ptr(), 2 * c4, 1, Some(&self.asp_bn), 0)?;
+        let e_asp = ev()?;
+        e_asp.record(&self.stream)?;
+
+        self.conv_into(&self.fc, sc.pooled.ptr(), sc.raw.ptr(), 1)?;
+        let mut fin = TtsOpArgs {
+            b0: sc.raw.ptr(),
+            b1: self.glob_mean.ptr(),
+            b2: self.glob_std.ptr(),
+            b3: sc.emb.ptr(),
+            a0: self.embedding_dim as u32,
+            a1: u32::from(self.std_norm),
+            a2: u32::from(self.glob_std_len == self.embedding_dim),
+            ..Default::default()
+        };
+        self.launch("vi_finalize", [1, 1, 1], 256, &mut fin)?;
+        let e_fc = ev()?;
+        e_fc.record(&self.stream)?;
+        self.stream.synchronize()?;
+        let t_d2h = std::time::Instant::now();
+        let mut out = vec![0f32; self.embedding_dim];
+        sc.emb.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        let d2h_ms = t_d2h.elapsed().as_secs_f64() * 1e3;
+        let total_ms = t_wall.elapsed().as_secs_f64() * 1e3;
+
+        let mut p = EcapaProfile {
+            frames: n_frames,
+            h2d_ms: e_h2d_1.elapsed_ms(&e_h2d_0)? as f64,
+            fbank_ms: e_fb.elapsed_ms(&e_h2d_1)? as f64,
+            block0_ms: e_b0.elapsed_ms(&e_fb)? as f64,
+            mfa_ms: e_mfa.elapsed_ms(&se_evs.last().unwrap().4)? as f64,
+            asp_ms: e_asp.elapsed_ms(&e_mfa)? as f64,
+            fc_fin_ms: e_fc.elapsed_ms(&e_asp)? as f64,
+            d2h_ms,
+            total_ms,
+            ..Default::default()
+        };
+        for (e0, e1, e2, e3, e4) in &se_evs {
+            p.se_tdnn1_ms += e1.elapsed_ms(e0)? as f64;
+            p.res2net_ms += e2.elapsed_ms(e1)? as f64;
+            p.se_tdnn2_ms += e3.elapsed_ms(e2)? as f64;
+            p.se_gate_ms += e4.elapsed_ms(e3)? as f64;
+        }
+        Ok(p)
     }
 }

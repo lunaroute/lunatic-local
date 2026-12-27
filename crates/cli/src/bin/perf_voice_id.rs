@@ -138,6 +138,7 @@ struct Options {
     gallery_sizes: Vec<usize>,
     parity_dir: Option<PathBuf>,
     device: Option<String>,
+    profile: bool,
 }
 
 struct Report {
@@ -161,6 +162,7 @@ struct Report {
     peak_rss_bytes: u64,
     gallery: Vec<GalleryPoint>,
     parity: Option<ParityReport>,
+    profile: Option<lunatic_asr::voice_id::VoiceIdStageProfile>,
 }
 
 impl Report {
@@ -218,6 +220,21 @@ impl Report {
                 "top1_outcome": g.top1_outcome,
             })).collect::<Vec<_>>(),
             "parity": parity,
+            "profile": self.profile.map(|p| serde_json::json!({
+                "frames": p.frames,
+                "h2d_ms": p.h2d_ms,
+                "fbank_ms": p.fbank_ms,
+                "block0_ms": p.block0_ms,
+                "se_tdnn1_ms": p.se_tdnn1_ms,
+                "res2net_ms": p.res2net_ms,
+                "se_tdnn2_ms": p.se_tdnn2_ms,
+                "se_gate_ms": p.se_gate_ms,
+                "mfa_ms": p.mfa_ms,
+                "asp_ms": p.asp_ms,
+                "fc_fin_ms": p.fc_fin_ms,
+                "d2h_ms": p.d2h_ms,
+                "total_ms": p.total_ms,
+            })),
         })
     }
 
@@ -257,6 +274,15 @@ impl Report {
             out.push_str(&format!(
                 "gallery {:>5} candidates: median {:.4} ms  {:.0} matches/s  top1={}\n",
                 g.candidates, g.median_ms, g.matches_per_s, g.top1_outcome
+            ));
+        }
+        if let Some(p) = &self.profile {
+            let gpu_sum = p.fbank_ms + p.block0_ms + p.se_tdnn1_ms + p.res2net_ms + p.se_tdnn2_ms
+                + p.se_gate_ms + p.mfa_ms + p.asp_ms + p.fc_fin_ms;
+            out.push_str(&format!(
+                "profile (T={}): total={:.3} ms (gpu_sum={:.3} ms) | h2d={:.3} fbank={:.3} b0={:.3} tdnn1={:.3} res2={:.3} tdnn2={:.3} se={:.3} mfa={:.3} asp={:.3} fc={:.3} d2h={:.3}\n",
+                p.frames, p.total_ms, gpu_sum, p.h2d_ms, p.fbank_ms, p.block0_ms, p.se_tdnn1_ms,
+                p.res2net_ms, p.se_tdnn2_ms, p.se_gate_ms, p.mfa_ms, p.asp_ms, p.fc_fin_ms, p.d2h_ms
             ));
         }
         if let Some(p) = &self.parity {
@@ -448,6 +474,11 @@ fn measure(opts: &Options) -> Result<Report> {
         Some(ref_dir) => Some(parity_check(&opts.model_dir, &engine, ref_dir)?),
         None => None,
     };
+    let profile = if opts.profile {
+        engine.profile_16k(&pcm)?
+    } else {
+        None
+    };
 
     Ok(Report {
         model_name: info.name,
@@ -470,12 +501,13 @@ fn measure(opts: &Options) -> Result<Report> {
         peak_rss_bytes: rss,
         gallery,
         parity,
+        profile,
     })
 }
 
 fn usage() {
     println!(
-        "Usage: perf_voice_id --model <SPK_DIR> --wav <FILE> [--runs 3] [--warmup 1] [--gallery-sizes 10,50,100,1000] [--parity <REF_DIR>] [--device <N|cpu|auto>] [--json]"
+        "Usage: perf_voice_id --model <SPK_DIR> --wav <FILE> [--runs 3] [--warmup 1] [--gallery-sizes 10,50,100,1000] [--parity <REF_DIR>] [--device <N|cpu|auto>] [--profile] [--json]"
     );
 }
 
@@ -512,6 +544,7 @@ fn run() -> Result<i32> {
         gallery_sizes,
         parity_dir,
         device: flag_s("--device"),
+        profile: has("--profile"),
     };
     let report = measure(&opts)?;
     if has("--json") {
@@ -565,6 +598,7 @@ mod tests {
             gallery_sizes: sizes,
             parity_dir: None,
             device: None,
+            profile: false,
         })
         .unwrap();
         let json = report.to_json();
