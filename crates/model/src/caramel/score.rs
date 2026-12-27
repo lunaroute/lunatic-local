@@ -145,10 +145,16 @@ pub fn score_candidates<'a>(cs: &[ScoreCandidate<'a>], ref_vec: &[f64], sr: u32)
     let mut sorted = pool.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let med_dur = if sorted.len() % 2 == 1 { sorted[sorted.len() / 2] } else { (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2.0 };
+    let scores: Vec<f64> = std::thread::scope(|s| {
+        let handles: Vec<_> = cs
+            .iter()
+            .map(|c| s.spawn(move || score_components(c, ref_vec, med_dur, sr).score))
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("score thread panicked")).collect()
+    });
     let mut best = 0usize;
     let mut best_score = f64::NEG_INFINITY;
-    for (i, c) in cs.iter().enumerate() {
-        let s = score_components(c, ref_vec, med_dur, sr).score;
+    for (i, s) in scores.into_iter().enumerate() {
         if s > best_score {
             best_score = s;
             best = i;

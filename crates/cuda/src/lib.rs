@@ -89,6 +89,8 @@ pub mod voice_id;
 pub mod whisper;
 
 #[cfg(feature = "cuda")]
+pub use caramel::CaramelCuda;
+#[cfg(feature = "cuda")]
 pub use cohere_asr::CohereAsrCuda;
 #[cfg(feature = "cuda")]
 pub use dflash::{discover_dflash_gguf, DFlashCuda, DFlashGgufConfig, DFlashProposal};

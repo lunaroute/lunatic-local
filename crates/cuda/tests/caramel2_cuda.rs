@@ -111,12 +111,15 @@ fn c2_bf16_gemv_hmma_and_splitk_match_cpu() -> Result<()> {
         assert!(max_err < 1e-4, "gemv {m}x{n}x{k}: {max_err:e}");
     }
 
-    // 2. BF16 HMMA (32x64, 64x64, and Split-K=4)
-    for (kname, bm, m, n, k, flags, sk) in [
-        ("c2_bf16_gemm_32x64", 32usize, 22usize, 131usize, 77usize, 5u32, 1u32),
-        ("c2_bf16_gemm_32x64", 32, 22, 128, 1024, 7, 4),
-        ("c2_bf16_gemm_64x64", 64, 88, 256, 512, 5, 1),
-        ("c2_bf16_gemm_64x64", 64, 67, 130, 69, 3, 2),
+    // 2. BF16 HMMA (32x32, 32x64, 64x32, 64x64, 96x32, 96x64, and Split-K=2/4)
+    for (kname, bm, bn, block, m, n, k, flags, sk) in [
+        ("c2_bf16_gemm_32x32", 32usize, 32usize, 128u32, 22usize, 131usize, 77usize, 5u32, 1u32),
+        ("c2_bf16_gemm_32x32", 32, 32, 128, 22, 128, 1024, 7, 4),
+        ("c2_bf16_gemm_32x64", 32, 64, 128, 22, 256, 512, 5, 1),
+        ("c2_bf16_gemm_64x32", 64, 32, 128, 44, 130, 69, 3, 2),
+        ("c2_bf16_gemm_64x64", 64, 64, 128, 64, 256, 512, 5, 1),
+        ("c2_bf16_gemm_96x32", 96, 32, 192, 88, 128, 1024, 7, 4),
+        ("c2_bf16_gemm_96x64", 96, 64, 192, 88, 256, 512, 5, 1),
     ] {
         let x_bf16 = (flags & 4) != 0;
         let x_f: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 0.4).collect();
@@ -139,9 +142,9 @@ fn c2_bf16_gemv_hmma_and_splitk_match_cpu() -> Result<()> {
             a4: k as u32, a5: n as u32, a6: sk,
             ..Default::default()
         };
-        let grid = [(n as u32).div_ceil(64), (m as u32).div_ceil(bm as u32), sk];
+        let grid = [(n as u32).div_ceil(bn as u32), (m as u32).div_ceil(bm as u32), sk];
         unsafe {
-            kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], &stream), &mut args)?;
+            kernels.launch(kname, &LaunchConfig::new(grid, [block, 1, 1], &stream), &mut args)?;
             if sk > 1 {
                 let mut rargs = TtsOpArgs {
                     b0: dpart.ptr(), b1: dout.ptr(), b2: db.ptr(),
@@ -362,5 +365,168 @@ fn cuda_vocoder_matches_mlx_reference_and_streams_bit_identically() -> Result<()
     let max_diff = streamed.iter().zip(&buf_wav).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
     eprintln!("CUDA vocoder stream vs buffered max_diff = {max_diff:.3e}");
     assert_eq!(max_diff, 0.0, "streaming vocoder must match buffered bit-identically");
+    Ok(())
+}
+
+fn rel_rms(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "length {} vs {}", a.len(), b.len());
+    let d: f32 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+    let n: f32 = b.iter().map(|y| y * y).sum();
+    (d / n.max(1e-20)).sqrt()
+}
+
+/// Real-checkpoint prefill parity against MLX golden fixtures (`prefill_0_lm_h.npy`, `prefill_0_res_h.npy`).
+#[test]
+#[ignore = "needs CARAMEL_DIR"]
+fn cuda_prefill_matches_mlx_reference() -> Result<()> {
+    let dir: std::path::PathBuf = std::env::var_os("CARAMEL_DIR").expect("CARAMEL_DIR").into();
+    let fx = fixture_dir();
+    let mut engine = cuda::CaramelCuda::load(&dir, Some(0))?;
+    let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fx.join("prefill.json"))?)?;
+    let mut ids: Vec<u32> = meta["voices"]["caramel-2-female"]["text_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    ids.push(101);
+    let (lm_h, res_h) = engine.debug_prefill(&ids, 0)?;
+    let (_, lm_ref) = model::caramel::fixtures::read_npy(&fx.join("prefill_0_lm_h.npy"))?;
+    let (_, res_ref) = model::caramel::fixtures::read_npy(&fx.join("prefill_0_res_h.npy"))?;
+    let (e1, e2) = (rel_rms(&lm_h, &lm_ref), rel_rms(&res_h, &res_ref));
+    eprintln!(
+        "CUDA prefill: lm_h rel-rms {e1:.2e}, res_h rel-rms {e2:.2e} (vram {:.2} GiB)",
+        engine.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+    assert!(e1 < 1e-2 && e2 < 1e-2, "lm_h {e1}, res_h {e2}");
+    Ok(())
+}
+
+/// Real-checkpoint full take parity vs CPU FP32 oracle (`CaramelModel`), batched `best_of=1` vs `4`,
+/// incremental streaming TTFA + early cancellation, determinism, and RTX 4090 throughput!
+#[test]
+#[ignore = "needs CARAMEL_DIR"]
+fn cuda_engine_parity_streaming_and_perf() -> Result<()> {
+    use model::caramel::cpu::{self, CaramelRequest};
+    let dir: std::path::PathBuf = std::env::var_os("CARAMEL_DIR").expect("CARAMEL_DIR").into();
+    let mut engine = cuda::CaramelCuda::load(&dir, Some(0))?;
+
+    // 1. Injected-noise parity vs CPU FP32 oracle (2 patches)
+    let text = engine.encode("Hey, um... I'm Caramel.", "normal")?;
+    let r2p = CaramelRequest {
+        text_ids: text.clone(), voice: 0, seed: 697, steps: 16, best_of: 1,
+        schedule: "cosine125_180".to_string(), max_patches: 2, chunk_frames: 8,
+        deadline: None, cancel: None,
+    };
+    let plan = model::caramel::config::plan(text.len(), 61, 2, 8192)?;
+    let noise = cpu::inject_or_draw_noise(697, 1, plan.cap, None);
+    let host = model::caramel::model::CaramelModel::new(std::sync::Arc::new(
+        model::caramel::weights::CaramelWeights::open(&dir)?,
+    ));
+    let takes_cpu = cpu::run_takes(&host, &text, 0, &noise, 16, "cosine125_180", 2, None, None)?;
+    // Diagnostic: compare patch-0 AR intermediates (emb, nlm, nlm_q, res_h, stop_logits) against CPU!
+    {
+        let r1p = CaramelRequest { max_patches: 1, ..r2p.clone() };
+        let g1 = engine.debug_run_takes(&r1p, 1, &noise)?;
+        let (g_emb, g_nlm, g_nlmq, g_resh, g_stop) = engine.debug_ar_state()?;
+        let mut st = host.prefill_with_cap(&text, 0, 1)?;
+        let pos0 = st.prefix_len;
+        let c_ar = host.ar_step(&mut st, &g1[0].0[..256], pos0)?;
+        eprintln!(
+            "AR step0 vs CPU: emb={:.3e} nlm_q={:.3e} res_h={:.3e} stop_gpu={:?} stop_cpu={:?} (nlm_norm={:.3})",
+            rel_rms(&g_emb, &c_ar.emb), rel_rms(&g_nlmq, &c_ar.nlm_q), rel_rms(&g_resh, &c_ar.res_h),
+            g_stop, c_ar.stop_logits, g_nlm.iter().map(|v| v * v).sum::<f32>().sqrt()
+        );
+    }
+    let takes_gpu = engine.debug_run_takes(&r2p, 1, &noise)?;
+    for p in 0..2 {
+        let e = rel_rms(&takes_gpu[0].0[p * 256..(p + 1) * 256], &takes_cpu[0].patches[p * 256..(p + 1) * 256]);
+        eprintln!("CUDA vs CPU patch {p}: rel-rms {e:.3e}");
+        assert!(e < 2e-2, "patch {p} diverged: {e}");
+    }
+
+    // 2. Determinism across calls
+    let a = engine.generate_unmastered(&r2p)?;
+    let b = engine.generate_unmastered(&r2p)?;
+    assert_eq!(a.pcm, b.pcm, "two identical requests must produce bit-identical audio");
+
+    // 3. Batched best_of=4 take0 matches single take0 on patches 0..2
+    let apt = engine.encode("Wait, hold on... you actually got the apartment?", "normal")?;
+    let plan_apt = model::caramel::config::plan(apt.len(), 61, 0, 8192)?;
+    let noise4 = cpu::inject_or_draw_noise(697, 4, plan_apt.cap, None);
+    let r1 = CaramelRequest {
+        text_ids: apt.clone(), voice: 0, seed: 697, steps: 16, best_of: 1,
+        schedule: "cosine125_180".to_string(), max_patches: 0, chunk_frames: 8,
+        deadline: None, cancel: None,
+    };
+    let single = engine.debug_run_takes(&r1, 1, &noise4)?;
+    let r4 = CaramelRequest { best_of: 4, ..r1.clone() };
+    let batched = engine.debug_run_takes(&r4, 4, &noise4)?;
+    for p in 0..2 {
+        let ep = rel_rms(&single[0].0[p * 256..(p + 1) * 256], &batched[0].0[p * 256..(p + 1) * 256]);
+        eprintln!("batched(B=4) vs single(B=1) take0 patch {p}: rel-rms {ep:.3e}");
+        assert!(ep < 1e-2, "batched patch {p} diverged: {ep}");
+    }
+
+    // 4. Incremental streaming TTFA & early consumer cancel
+    let hey = engine.encode("Hey, um... I'm Caramel. This is actually my voice.", "normal")?;
+    let r_stream = CaramelRequest {
+        text_ids: hey.clone(), voice: 0, seed: 697, steps: 7, best_of: 1,
+        schedule: "cosine125_180".to_string(), max_patches: 0, chunk_frames: 8,
+        deadline: None, cancel: None,
+    };
+    // Warmup graph capture for (B=1, steps=7)
+    let _ = engine.stream(&r_stream, |_| Ok(true))?;
+    let mut chunks = 0usize;
+    let mut samples = 0usize;
+    let t_s = std::time::Instant::now();
+    let res_s = engine.stream(&r_stream, |c| {
+        chunks += 1;
+        samples += c.len();
+        Ok(true)
+    })?;
+    let total_s_ms = t_s.elapsed().as_secs_f64() * 1e3;
+    let audio_s = samples as f64 / 48_000.0;
+    eprintln!(
+        "CUDA stream (B=1, steps=7): {:.2}s audio, {} chunks, TTFA={:.1} ms, total={:.1} ms ({:.2}x RT, flow={:.1} lm={:.1} voc={:.1})",
+        audio_s, chunks, res_s.timing.ttfa_ms, total_s_ms, audio_s * 1e3 / total_s_ms,
+        res_s.timing.flow_ms, res_s.timing.lm_ms, res_s.timing.vocoder_ms
+    );
+    assert!(chunks >= 2, "expected multiple incremental chunks, got {chunks}");
+    assert!(res_s.timing.ttfa_ms < total_s_ms * 0.6, "TTFA ({:.1}ms) should arrive well before utterance finishes ({:.1}ms)", res_s.timing.ttfa_ms, total_s_ms);
+
+    // Early cancel after chunk 1 must stop immediately (2 patches)
+    let mut c_cancel = 0usize;
+    let res_c = engine.stream(&r_stream, |_| {
+        c_cancel += 1;
+        Ok(false)
+    })?;
+    assert_eq!(c_cancel, 1);
+    assert_eq!(res_c.patches, 2);
+    assert_eq!(res_c.stop, model::caramel::cpu::CaramelStop::ConsumerClosed);
+
+    // 5. Timed RTX 4090 benchmarks matching the Metal recipe prompts
+    for (label, ids, steps, best_of) in [
+        ("Hey (B=1, steps=7)", hey.clone(), 7usize, 1usize),
+        ("Hey (B=1, steps=16)", hey.clone(), 16, 1),
+        ("Apt (B=1, steps=16)", apt.clone(), 16, 1),
+        ("Apt (B=4, steps=16)", apt.clone(), 16, 4),
+    ] {
+        let rq = CaramelRequest {
+            text_ids: ids, voice: 0, seed: 697, steps, best_of,
+            schedule: "cosine125_180".to_string(), max_patches: 0, chunk_frames: 8,
+            deadline: None, cancel: None,
+        };
+        let _ = engine.generate_unmastered(&rq)?; // warmup graph
+        let t0 = std::time::Instant::now();
+        let res = engine.generate_unmastered(&rq)?;
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let aud = res.pcm.len() as f64 / 48_000.0;
+        eprintln!(
+            "BENCH {label}: {:.2}s audio ({} patches) in {:.1} ms (RTF {:.3}, {:.2}x RT) | prep={:.1} flow={:.1} lm={:.1} voc={:.1} score={:.1}",
+            aud, res.patches, ms, (ms / 1e3) / aud, aud * 1e3 / ms,
+            res.timing.prep_ms, res.timing.flow_ms, res.timing.lm_ms, res.timing.vocoder_ms, res.timing.score_ms
+        );
+    }
     Ok(())
 }

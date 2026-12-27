@@ -74,42 +74,58 @@ c2_bf16_gemv_m1_4(TtsOpArgs p) {
 
     if (w_vec && x_vec) {
         const uint32_t k_vec = K & ~7u;
-        for (uint32_t k = lane * 8u; k < k_vec; k += 256u) {
-            uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
-            uint32_t wp[4] = {wv.x, wv.y, wv.z, wv.w};
-            float wf[8];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                wf[2 * i]     = c2_bf16_to_f32(uint16_t(wp[i] & 0xFFFFu));
-                wf[2 * i + 1] = c2_bf16_to_f32(uint16_t(wp[i] >> 16));
+        if (M == 1u && !x_bf16) {
+            for (uint32_t k = lane * 8u; k < k_vec; k += 256u) {
+                uint4 wv = __ldcs(reinterpret_cast<const uint4*>(w_row + k));
+                float4 x0 = *reinterpret_cast<const float4*>(x_f + k);
+                float4 x1 = *reinterpret_cast<const float4*>(x_f + k + 4u);
+                acc[0] = fmaf(x0.x, c2_bf16_to_f32(uint16_t(wv.x & 0xFFFFu)), acc[0]);
+                acc[0] = fmaf(x0.y, c2_bf16_to_f32(uint16_t(wv.x >> 16)),      acc[0]);
+                acc[0] = fmaf(x0.z, c2_bf16_to_f32(uint16_t(wv.y & 0xFFFFu)), acc[0]);
+                acc[0] = fmaf(x0.w, c2_bf16_to_f32(uint16_t(wv.y >> 16)),      acc[0]);
+                acc[0] = fmaf(x1.x, c2_bf16_to_f32(uint16_t(wv.z & 0xFFFFu)), acc[0]);
+                acc[0] = fmaf(x1.y, c2_bf16_to_f32(uint16_t(wv.z >> 16)),      acc[0]);
+                acc[0] = fmaf(x1.z, c2_bf16_to_f32(uint16_t(wv.w & 0xFFFFu)), acc[0]);
+                acc[0] = fmaf(x1.w, c2_bf16_to_f32(uint16_t(wv.w >> 16)),      acc[0]);
             }
-            if (x_bf16) {
+        } else {
+            for (uint32_t k = lane * 8u; k < k_vec; k += 256u) {
+                uint4 wv = __ldcs(reinterpret_cast<const uint4*>(w_row + k));
+                uint32_t wp[4] = {wv.x, wv.y, wv.z, wv.w};
+                float wf[8];
                 #pragma unroll
-                for (uint32_t m = 0; m < 4u; ++m) {
-                    if (m < M) {
-                        uint4 xv = *reinterpret_cast<const uint4*>(x_bf + size_t(m) * xs + k);
-                        uint32_t xp[4] = {xv.x, xv.y, xv.z, xv.w};
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            acc[m] = fmaf(c2_bf16_to_f32(uint16_t(xp[i] & 0xFFFFu)), wf[2 * i], acc[m]);
-                            acc[m] = fmaf(c2_bf16_to_f32(uint16_t(xp[i] >> 16)),      wf[2 * i + 1], acc[m]);
+                for (int i = 0; i < 4; ++i) {
+                    wf[2 * i]     = c2_bf16_to_f32(uint16_t(wp[i] & 0xFFFFu));
+                    wf[2 * i + 1] = c2_bf16_to_f32(uint16_t(wp[i] >> 16));
+                }
+                if (x_bf16) {
+                    #pragma unroll
+                    for (uint32_t m = 0; m < 4u; ++m) {
+                        if (m < M) {
+                            uint4 xv = *reinterpret_cast<const uint4*>(x_bf + size_t(m) * xs + k);
+                            uint32_t xp[4] = {xv.x, xv.y, xv.z, xv.w};
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                acc[m] = fmaf(c2_bf16_to_f32(uint16_t(xp[i] & 0xFFFFu)), wf[2 * i], acc[m]);
+                                acc[m] = fmaf(c2_bf16_to_f32(uint16_t(xp[i] >> 16)),      wf[2 * i + 1], acc[m]);
+                            }
                         }
                     }
-                }
-            } else {
-                #pragma unroll
-                for (uint32_t m = 0; m < 4u; ++m) {
-                    if (m < M) {
-                        float4 x0 = *reinterpret_cast<const float4*>(x_f + size_t(m) * xs + k);
-                        float4 x1 = *reinterpret_cast<const float4*>(x_f + size_t(m) * xs + k + 4u);
-                        acc[m] = fmaf(x0.x, wf[0], acc[m]);
-                        acc[m] = fmaf(x0.y, wf[1], acc[m]);
-                        acc[m] = fmaf(x0.z, wf[2], acc[m]);
-                        acc[m] = fmaf(x0.w, wf[3], acc[m]);
-                        acc[m] = fmaf(x1.x, wf[4], acc[m]);
-                        acc[m] = fmaf(x1.y, wf[5], acc[m]);
-                        acc[m] = fmaf(x1.z, wf[6], acc[m]);
-                        acc[m] = fmaf(x1.w, wf[7], acc[m]);
+                } else {
+                    #pragma unroll
+                    for (uint32_t m = 0; m < 4u; ++m) {
+                        if (m < M) {
+                            float4 x0 = *reinterpret_cast<const float4*>(x_f + size_t(m) * xs + k);
+                            float4 x1 = *reinterpret_cast<const float4*>(x_f + size_t(m) * xs + k + 4u);
+                            acc[m] = fmaf(x0.x, wf[0], acc[m]);
+                            acc[m] = fmaf(x0.y, wf[1], acc[m]);
+                            acc[m] = fmaf(x0.z, wf[2], acc[m]);
+                            acc[m] = fmaf(x0.w, wf[3], acc[m]);
+                            acc[m] = fmaf(x1.x, wf[4], acc[m]);
+                            acc[m] = fmaf(x1.y, wf[5], acc[m]);
+                            acc[m] = fmaf(x1.z, wf[6], acc[m]);
+                            acc[m] = fmaf(x1.w, wf[7], acc[m]);
+                        }
                     }
                 }
             }
@@ -160,14 +176,20 @@ c2_bf16_gemv_m1_4(TtsOpArgs p) {
 //    a0=K, a1=N, a2=M, a3=flags (bit0:bias, bit1:accum, bit2:x_bf16), a4=xs, a5=os, a6=split_k (>=1)
 //    grid: (ceil(N/BN), ceil(M/BM), split_k), block: 128 (4 warps arranged 2x2)
 // =========================================================================
-template <int BM, int BN>
+__device__ __forceinline__ void c2_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_ptr));
+}
+
+template <int BM, int BN, int WARPS_M, int WARPS_N>
 __device__ __forceinline__ void c2_bf16_gemm_hmma_impl(const TtsOpArgs& p) {
     constexpr int BK = 32;
-    constexpr int STRIDE = BK + 8; // 40 uint16_t = 80 B (16-byte aligned for uint4 & bank-conflict-free)
-    constexpr int WM = BM / 2;     // 16 (for BM=32) or 32 (for BM=64)
-    constexpr int WN = BN / 2;     // 32 (for BN=64)
-    constexpr int RM = WM / 16;    // 1 or 2
-    constexpr int CN = WN / 8;     // 4
+    constexpr int STRIDE = BK + 8; // 40 uint16_t = 80 B (16-byte aligned for cp.async & bank-conflict-free)
+    constexpr int NTHREADS = WARPS_M * WARPS_N * 32;
+    constexpr int WM = BM / WARPS_M;
+    constexpr int WN = BN / WARPS_N;
+    constexpr int RM = WM / 16;
+    constexpr int CN = WN / 8;
 
     const uint32_t K = p.a0, N = p.a1, M = p.a2, flags = p.a3;
     const uint32_t xs = p.a4, os = p.a5;
@@ -193,8 +215,8 @@ __device__ __forceinline__ void c2_bf16_gemm_hmma_impl(const TtsOpArgs& p) {
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t wy = warp >> 1; // 0..1 (M half)
-    const uint32_t wx = warp & 1u; // 0..1 (N half)
+    const uint32_t wy = warp / WARPS_N;
+    const uint32_t wx = warp % WARPS_N;
     const uint32_t g = lane >> 2;  // 0..7
     const uint32_t tg = lane & 3u; // 0..3
 
@@ -213,17 +235,15 @@ __device__ __forceinline__ void c2_bf16_gemm_hmma_impl(const TtsOpArgs& p) {
     auto load_stage = [&](uint32_t kt, int stage) {
         const uint32_t kb = kt * BK;
         const bool full_k = (kb + BK <= K);
-        // Load As[stage][BM][BK] (BM * 4 groups of 8 bf16)
-        constexpr int A_CHUNKS = (BM * BK) / 8; // 128 (BM=32) or 256 (BM=64)
+        constexpr int A_CHUNKS = (BM * BK) / 8;
         #pragma unroll
-        for (int idx = int(tid); idx < A_CHUNKS; idx += 128) {
+        for (int idx = int(tid); idx < A_CHUNKS; idx += NTHREADS) {
             const uint32_t r = uint32_t(idx) >> 2;
             const uint32_t c = (uint32_t(idx) & 3u) << 3;
             const uint32_t gm = m0 + r;
             const uint32_t gk = kb + c;
             if (gm < M && full_k && x_vec_ok) {
-                uint4 v = *reinterpret_cast<const uint4*>(x_bf + size_t(gm) * xs + gk);
-                *reinterpret_cast<uint4*>(&As[stage][r][c]) = v;
+                c2_cp_async_16(&As[stage][r][c], x_bf + size_t(gm) * xs + gk);
             } else if (gm < M) {
                 #pragma unroll
                 for (uint32_t j = 0; j < 8u; ++j) {
@@ -238,17 +258,15 @@ __device__ __forceinline__ void c2_bf16_gemm_hmma_impl(const TtsOpArgs& p) {
                 *reinterpret_cast<uint4*>(&As[stage][r][c]) = make_uint4(0, 0, 0, 0);
             }
         }
-        // Load Bs[stage][BN][BK] (BN * 4 groups of 8 bf16 = 256 chunks for BN=64)
         constexpr int B_CHUNKS = (BN * BK) / 8;
         #pragma unroll
-        for (int idx = int(tid); idx < B_CHUNKS; idx += 128) {
+        for (int idx = int(tid); idx < B_CHUNKS; idx += NTHREADS) {
             const uint32_t r = uint32_t(idx) >> 2;
             const uint32_t c = (uint32_t(idx) & 3u) << 3;
             const uint32_t gn = n0 + r;
             const uint32_t gk = kb + c;
             if (gn < N && full_k && w_vec_ok) {
-                uint4 v = *reinterpret_cast<const uint4*>(w_bf + size_t(gn) * K + gk);
-                *reinterpret_cast<uint4*>(&Bs[stage][r][c]) = v;
+                c2_cp_async_16(&Bs[stage][r][c], w_bf + size_t(gn) * K + gk);
             } else if (gn < N) {
                 #pragma unroll
                 for (uint32_t j = 0; j < 8u; ++j) {
@@ -258,15 +276,21 @@ __device__ __forceinline__ void c2_bf16_gemm_hmma_impl(const TtsOpArgs& p) {
                 *reinterpret_cast<uint4*>(&Bs[stage][r][c]) = make_uint4(0, 0, 0, 0);
             }
         }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
 
     if (kt0 < kt1) {
         load_stage(kt0, 0);
-        __syncthreads();
         for (uint32_t kt = kt0; kt < kt1; ++kt) {
             const int cur = int((kt - kt0) & 1u);
             const int nxt = cur ^ 1;
-            if (kt + 1u < kt1) load_stage(kt + 1u, nxt);
+            if (kt + 1u < kt1) {
+                load_stage(kt + 1u, nxt);
+                asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            }
+            __syncthreads();
 
             #pragma unroll
             for (int kk = 0; kk < BK; kk += 16) {
@@ -357,14 +381,34 @@ __device__ __forceinline__ void c2_bf16_gemm_hmma_impl(const TtsOpArgs& p) {
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128, 2)
+extern "C" __global__ void __launch_bounds__(128, 4)
+c2_bf16_gemm_32x32(TtsOpArgs p) {
+    c2_bf16_gemm_hmma_impl<32, 32, 2, 2>(p);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3)
 c2_bf16_gemm_32x64(TtsOpArgs p) {
-    c2_bf16_gemm_hmma_impl<32, 64>(p);
+    c2_bf16_gemm_hmma_impl<32, 64, 2, 2>(p);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2)
+c2_bf16_gemm_64x32(TtsOpArgs p) {
+    c2_bf16_gemm_hmma_impl<64, 32, 2, 2>(p);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 2)
 c2_bf16_gemm_64x64(TtsOpArgs p) {
-    c2_bf16_gemm_hmma_impl<64, 64>(p);
+    c2_bf16_gemm_hmma_impl<64, 64, 2, 2>(p);
+}
+
+extern "C" __global__ void __launch_bounds__(192, 2)
+c2_bf16_gemm_96x64(TtsOpArgs p) {
+    c2_bf16_gemm_hmma_impl<96, 64, 3, 2>(p);
+}
+
+extern "C" __global__ void __launch_bounds__(192, 2)
+c2_bf16_gemm_96x32(TtsOpArgs p) {
+    c2_bf16_gemm_hmma_impl<96, 32, 3, 2>(p);
 }
 
 // Deterministic Split-K reduction: part[split_k, M, N] -> out[M, os] (+ bias) (+ out_prev)
