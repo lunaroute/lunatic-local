@@ -15,11 +15,12 @@
 //! runs the same clip in ~10 ms on an RTX 3090.
 
 use crate::params::TtsOpArgs;
-use crate::runtime::{Context, Device, DeviceBuffer, Event, Kernels, LaunchConfig, Stream};
+use crate::runtime::{copy_uva_async, Context, Device, DeviceBuffer, Event, HostMappedBuffer, Kernels, LaunchConfig, Stream};
 use anyhow::{Context as _, Result, ensure};
 use model::safetensors::Safetensors;
 use model::speaker_embedding::{FbankFrontend, SpeakerEmbeddingConfig};
 use std::path::Path;
+use std::sync::Mutex;
 
 /// Per-stage GPU timing breakdown for one single-pass (`<= 30 s`) ECAPA-TDNN embedding.
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,36 +78,39 @@ struct DevSeBlock {
 /// Device scratch, sized once for the largest single-pass clip.
 #[allow(dead_code)]
 struct Scratch {
-    nlc: DeviceBuffer,    // [T, M] fbank upload
-    x: DeviceBuffer,      // [M, T]
-    col: DeviceBuffer,    // [max(c_in * k), T]
-    h1: DeviceBuffer,     // [1024, T]
-    r2: DeviceBuffer,     // [1024, T]
-    res_sum: DeviceBuffer, // [128, T]
-    res_out: DeviceBuffer, // [128, T]
-    h2: DeviceBuffer,     // [1024, T]
-    cat: DeviceBuffer,    // [3072, T]
-    mfa_out: DeviceBuffer, // [3072, T]
-    attn_in: DeviceBuffer, // [9216, T]
-    attn: DeviceBuffer,   // [128, T]
-    scores: DeviceBuffer, // [3072, T]
-    vec_c4: DeviceBuffer, // [3072] mean / std scratch
-    vec_c4b: DeviceBuffer, // [3072]
-    vec_e: DeviceBuffer,  // [1024] SE mean / gain
-    se_h: DeviceBuffer,   // [128]
-    pooled: DeviceBuffer, // [6144]
-    raw: DeviceBuffer,    // [192]
-    emb: DeviceBuffer,    // [192]
+    nlc: DeviceBuffer,      // [T, M] fbank db / frame-major upload
+    x: DeviceBuffer,        // [M, T] channel-major fbank
+    col: DeviceBuffer,      // [max(c_in * k), T]
+    h1: DeviceBuffer,       // [1024, T]
+    r2: DeviceBuffer,       // [1024, T]
+    h2: DeviceBuffer,       // [1024, T]
+    cat: DeviceBuffer,      // [3072, T]
+    mfa_out: DeviceBuffer,  // [3072, T]
+    attn_bias: DeviceBuffer, // [128] effective ASP bias = bias + W_ctx @ [mean; std]
+    attn: DeviceBuffer,     // [128, T]
+    scores: DeviceBuffer,   // [3072, T]
+    vec_e: DeviceBuffer,    // [1024] SE mean / gain
+    se_h: DeviceBuffer,     // [128]
+    pooled: DeviceBuffer,   // [6144] ([mean; std] for both ASP global context and weighted stats)
+    raw: DeviceBuffer,      // [192]
+    emb: DeviceBuffer,      // [192]
+}
+
+/// Pinned host staging + interior synchronization guarding shared device scratch across HTTP threads.
+struct RunState {
+    pcm_host: HostMappedBuffer,
+    emb_host: HostMappedBuffer,
 }
 
 /// Device-side SpeechBrain fbank tables (the CPU frontend's tables as FP32).
 struct FbankGpu {
     window: DeviceBuffer,
-    cos: DeviceBuffer,
-    sin: DeviceBuffer,
+    cos: DeviceBuffer, // [n_fft, n_bins_stride] coalesced layout
+    sin: DeviceBuffer, // [n_fft, n_bins_stride] coalesced layout
     mel_fb: DeviceBuffer,
     ranges: DeviceBuffer, // [n_mels] (lo, hi) u32 pairs
     n_bins: usize,
+    n_bins_stride: usize,
     n_fft: usize,
     hop: usize,
     n_mels: usize,
@@ -129,7 +133,8 @@ pub struct EcapaCuda {
     block0: DevConv,
     se_blocks: Vec<DevSeBlock>,
     mfa: DevConv,
-    asp_tdnn: DevConv,
+    asp_tdnn_x: DevConv,   // [attention_channels, c4] (time-varying part)
+    asp_tdnn_ctx: DevConv, // [attention_channels, 2 * c4] (constant [mean; std] part + original bias)
     asp_conv: DevConv,
     asp_channels: usize,
     asp_bn: DevBn,
@@ -137,6 +142,7 @@ pub struct EcapaCuda {
     glob_mean: DeviceBuffer,
     glob_std: DeviceBuffer,
     sc: Scratch,
+    run: Mutex<RunState>,
 }
 
 /// `(pad = (k - 1) * d / 2)`: Conv1d `padding = same`, reflect.
@@ -238,8 +244,38 @@ impl EcapaCuda {
         let mfa = load_conv(&st, "mfa.conv.conv", mfa_in, c[last], k[last], d[last], false, &ctx)?;
         let mfa = DevConv { bn: Some(load_bn(&st, "mfa.norm.norm", c[last], &ctx)?), ..mfa };
         let c4 = c[last];
-        let asp_tdnn = load_conv(&st, "asp.tdnn.conv.conv", 3 * c4, cfg.attention_channels, 1, 1, false, &ctx)?;
-        let asp_tdnn = DevConv { bn: Some(load_bn(&st, "asp.tdnn.norm.norm", cfg.attention_channels, &ctx)?), ..asp_tdnn };
+        // Algebraically split `asp.tdnn` `[attn_c, 3 * c4]` into time-varying `[attn_c, c4]` and
+        // constant global-context `[attn_c, 2 * c4]`: cuts 3x FLOPs and eliminates the 110 MiB `attn_in` buffer.
+        let asp_w = read_exact_f32(&st, "asp.tdnn.conv.conv.weight", cfg.attention_channels * 3 * c4)?;
+        let asp_b = read_exact_f32(&st, "asp.tdnn.conv.conv.bias", cfg.attention_channels)?;
+        let mut asp_wx = Vec::with_capacity(cfg.attention_channels * c4);
+        let mut asp_wctx = Vec::with_capacity(cfg.attention_channels * 2 * c4);
+        for r in 0..cfg.attention_channels {
+            let row = &asp_w[r * 3 * c4..(r + 1) * 3 * c4];
+            asp_wx.extend_from_slice(&row[..c4]);
+            asp_wctx.extend_from_slice(&row[c4..]);
+        }
+        let asp_tdnn_bn = load_bn(&st, "asp.tdnn.norm.norm", cfg.attention_channels, &ctx)?;
+        let asp_tdnn_x = DevConv {
+            w: upload_f32(&ctx, &asp_wx, "asp.tdnn.x.weight")?,
+            bias: upload_f32(&ctx, &vec![0f32; cfg.attention_channels], "asp.tdnn.x.zero_bias")?,
+            c_in: c4,
+            c_out: cfg.attention_channels,
+            k: 1,
+            d: 1,
+            pad: 0,
+            bn: Some(asp_tdnn_bn),
+        };
+        let asp_tdnn_ctx = DevConv {
+            w: upload_f32(&ctx, &asp_wctx, "asp.tdnn.ctx.weight")?,
+            bias: upload_f32(&ctx, &asp_b, "asp.tdnn.ctx.bias")?,
+            c_in: 2 * c4,
+            c_out: cfg.attention_channels,
+            k: 1,
+            d: 1,
+            pad: 0,
+            bn: None,
+        };
         let asp_conv = load_conv(&st, "asp.conv.conv", cfg.attention_channels, c4, 1, 1, false, &ctx)?;
         let asp_bn = load_bn(&st, "asp_bn.norm", 2 * c4, &ctx)?;
         let fc = load_conv(&st, "fc.conv", 2 * c4, cfg.embedding_dim, 1, 1, false, &ctx)?;
@@ -257,14 +293,23 @@ impl EcapaCuda {
         };
         let fbank = FbankFrontend::new(&cfg.fbank).context("build ECAPA fbank frontend")?;
         let (window, cos_tab, sin_tab, mel_fb, mel_ranges, n_bins) = fbank.tables();
-        let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
+        let n_bins_stride = n_bins.next_multiple_of(16);
+        let transpose_dft = |src: &[f64]| -> Vec<f32> {
+            let mut dst = vec![0f32; cfg.fbank.n_fft * n_bins_stride];
+            for b in 0..n_bins {
+                for s in 0..cfg.fbank.n_fft {
+                    dst[s * n_bins_stride + b] = src[b * cfg.fbank.n_fft + s] as f32;
+                }
+            }
+            dst
+        };
         let ranges: Vec<u32> = mel_ranges.iter().flat_map(|&(lo, hi)| [lo as u32, hi as u32]).collect();
         ensure!(fbank.config().norm_type == "sentence", "ECAPA CUDA engine requires norm_type = sentence");
         let max_t = SINGLE_PASS_SECS * SAMPLE_RATE / 160 + 1;
         let fb = FbankGpu {
             window: upload_f32(&ctx, window, "fbank.window")?,
-            cos: upload_f32(&ctx, &to_f32(cos_tab), "fbank.cos")?,
-            sin: upload_f32(&ctx, &to_f32(sin_tab), "fbank.sin")?,
+            cos: upload_f32(&ctx, &transpose_dft(cos_tab), "fbank.cos")?,
+            sin: upload_f32(&ctx, &transpose_dft(sin_tab), "fbank.sin")?,
             mel_fb: upload_f32(&ctx, mel_fb, "fbank.mel_fb")?,
             ranges: {
                 let b = DeviceBuffer::alloc(&ctx, ranges.len() * 4)?;
@@ -272,13 +317,17 @@ impl EcapaCuda {
                 b
             },
             n_bins,
+            n_bins_stride,
             n_fft: cfg.fbank.n_fft,
             hop: cfg.fbank.hop_length,
             n_mels: cfg.fbank.n_mels,
             std_norm: cfg.fbank.std_norm,
             frame_max: DeviceBuffer::alloc(&ctx, max_t * 4)?,
         };
-        let pcm = DeviceBuffer::alloc(&ctx, SINGLE_PASS_SECS * SAMPLE_RATE * 4)?;
+        let pcm_bytes = SINGLE_PASS_SECS * SAMPLE_RATE * 4;
+        let pcm = DeviceBuffer::alloc(&ctx, pcm_bytes)?;
+        let pcm_host = HostMappedBuffer::alloc_zeroed(&ctx, pcm_bytes)?;
+        let emb_host = HostMappedBuffer::alloc_zeroed(&ctx, cfg.embedding_dim * 4)?;
         let glob_mean = upload_f32(&ctx, &glob_mean, "glob_mean")?;
 
         let c1 = c[1];
@@ -294,16 +343,12 @@ impl EcapaCuda {
             col: alloc("col", max_k * t)?,
             h1: alloc("h1", c1 * t)?,
             r2: alloc("r2", c1 * t)?,
-            res_sum: alloc("res_sum", part * t)?,
-            res_out: alloc("res_out", part * t)?,
             h2: alloc("h2", c1 * t)?,
             cat: alloc("cat", c1 * (c.len() - 2) * t)?,
             mfa_out: alloc("mfa_out", c4 * t)?,
-            attn_in: alloc("attn_in", 3 * c4 * t)?,
+            attn_bias: alloc("attn_bias", cfg.attention_channels)?,
             attn: alloc("attn", cfg.attention_channels * t)?,
             scores: alloc("scores", c4 * t)?,
-            vec_c4: alloc("vec_c4", c4)?,
-            vec_c4b: alloc("vec_c4b", c4)?,
             vec_e: alloc("vec_e", c1)?,
             se_h: alloc("se_h", cfg.se_channels)?,
             pooled: alloc("pooled", 2 * c4)?,
@@ -325,7 +370,8 @@ impl EcapaCuda {
             block0,
             se_blocks,
             mfa,
-            asp_tdnn,
+            asp_tdnn_x,
+            asp_tdnn_ctx,
             asp_conv,
             asp_channels: c4,
             asp_bn,
@@ -333,6 +379,7 @@ impl EcapaCuda {
             glob_mean,
             glob_std,
             sc,
+            run: Mutex::new(RunState { pcm_host, emb_host }),
         })
     }
 
@@ -345,7 +392,7 @@ impl EcapaCuda {
         let mut b = 0usize;
         for c in std::iter::once(&self.block0)
             .chain(self.se_blocks.iter().flat_map(|s| std::iter::once(&s.tdnn1).chain(s.res2net.iter()).chain([&s.tdnn2, &s.se_conv1, &s.se_conv2])))
-            .chain([&self.mfa, &self.asp_tdnn, &self.asp_conv, &self.fc])
+            .chain([&self.mfa, &self.asp_tdnn_x, &self.asp_tdnn_ctx, &self.asp_conv, &self.fc])
         {
             b += c.w.len() + c.bias.len();
             if let Some(bn) = &c.bn {
@@ -354,24 +401,32 @@ impl EcapaCuda {
         }
         b += self.asp_bn.scale.len() + self.asp_bn.shift.len() + self.glob_mean.len() + self.glob_std.len();
         b += self.sc.nlc.len() + self.sc.x.len() + self.sc.col.len() + self.sc.h1.len() + self.sc.r2.len()
-            + self.sc.res_sum.len() + self.sc.res_out.len() + self.sc.h2.len() + self.sc.cat.len()
-            + self.sc.mfa_out.len() + self.sc.attn_in.len() + self.sc.attn.len() + self.sc.scores.len()
-            + self.sc.vec_c4.len() + self.sc.vec_c4b.len() + self.sc.vec_e.len() + self.sc.se_h.len()
+            + self.sc.h2.len() + self.sc.cat.len()
+            + self.sc.mfa_out.len() + self.sc.attn_bias.len() + self.sc.attn.len() + self.sc.scores.len()
+            + self.sc.vec_e.len() + self.sc.se_h.len()
             + self.sc.pooled.len() + self.sc.raw.len() + self.sc.emb.len();
         b += self.fb.window.len() + self.fb.cos.len() + self.fb.sin.len() + self.fb.mel_fb.len()
             + self.fb.ranges.len() + self.fb.frame_max.len() + self.pcm.len();
         b
     }
 
-    /// SpeechBrain fbank on the GPU: `pcm_16k` -> post-`mean_var_norm` features `[t, n_mels]`
-    /// written into `self.sc.nlc`; returns `t`.
-    fn fbank_gpu(&self, pcm_16k: &[f32]) -> Result<usize> {
+    /// SpeechBrain fbank on the GPU using pinned H2D staging (`run.pcm_host`).
+    /// When `channel_major_out` is true, writes post-norm `[n_mels, t]` straight into `self.sc.x`
+    /// (skipping `vi_transpose_cl`); otherwise writes frame-major `[t, n_mels]` into `self.sc.nlc`.
+    fn fbank_gpu_locked(&self, run: &mut RunState, pcm_16k: &[f32], channel_major_out: bool) -> Result<usize> {
         ensure!(!pcm_16k.is_empty(), "empty PCM input");
         ensure!(pcm_16k.len() <= self.pcm.len() / 4, "fbank clip {} samples exceeds the {} single-pass window", pcm_16k.len(), self.pcm.len() / 4);
         ensure!(self.fb.n_mels == self.n_mels, "fbank n_mels != n_mels");
-        self.pcm.write(0, bytemuck::cast_slice(pcm_16k))?;
+        let bytes = pcm_16k.len() * 4;
+        run.pcm_host.host_slice_mut()[..bytes].copy_from_slice(bytemuck::cast_slice(pcm_16k));
+        copy_uva_async(self.pcm.ptr(), run.pcm_host.ptr(), bytes, &self.stream)?;
         let n_frames = 1 + pcm_16k.len() / self.fb.hop;
         ensure!(n_frames <= self.max_t, "fbank frames {n_frames} exceed max_t {}", self.max_t);
+        self.enqueue_fbank_kernels(pcm_16k.len(), n_frames, channel_major_out)?;
+        Ok(n_frames)
+    }
+
+    fn enqueue_fbank_kernels(&self, pcm_len: usize, n_frames: usize, channel_major_out: bool) -> Result<()> {
         let mut a = TtsOpArgs {
             b0: self.pcm.ptr(),
             b1: self.fb.window.ptr(),
@@ -381,11 +436,12 @@ impl EcapaCuda {
             b5: self.sc.nlc.ptr(),
             b6: self.fb.frame_max.ptr(),
             b7: self.fb.ranges.ptr(),
-            a0: pcm_16k.len() as u32,
+            a0: pcm_len as u32,
             a1: self.fb.hop as u32,
             a2: self.fb.n_fft as u32,
             a3: self.fb.n_bins as u32,
             a4: self.fb.n_mels as u32,
+            a5: self.fb.n_bins_stride as u32,
             f0: model::speaker_embedding::fbank::LOG_AMIN,
             ..Default::default()
         };
@@ -395,21 +451,22 @@ impl EcapaCuda {
         let mut n = TtsOpArgs {
             b0: self.sc.nlc.ptr(),
             b1: self.fb.frame_max.ptr(),
+            b2: if channel_major_out { self.sc.x.ptr() } else { 0 },
             a0: n_frames as u32,
             a1: self.fb.n_mels as u32,
             a2: u32::from(self.fb.std_norm),
             f0: model::speaker_embedding::fbank::TOP_DB,
             ..Default::default()
         };
-        self.launch("vi_fbank_norm", [self.fb.n_mels as u32, 1, 1], 256, &mut n)?;
-        Ok(n_frames)
+        self.launch("vi_fbank_norm", [self.fb.n_mels as u32, 1, 1], 256, &mut n)
     }
 
     /// GPU fbank features (`[t, n_mels]`), for parity tests against the CPU frontend.
     #[doc(hidden)]
     pub fn extract_fbank(&self, pcm_16k: &[f32]) -> Result<(Vec<f32>, usize)> {
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         self.ctx.bind()?;
-        let t = self.fbank_gpu(pcm_16k)?;
+        let t = self.fbank_gpu_locked(&mut run, pcm_16k, false)?;
         let mut out = vec![0f32; t * self.n_mels];
         self.stream.synchronize()?;
         self.sc.nlc.read(0, bytemuck::cast_slice_mut(&mut out))?;
@@ -430,21 +487,63 @@ impl EcapaCuda {
         Ok(())
     }
 
-    /// `out[c_out, n] = conv(x[c_in, n]) + bias` (im2col first when `k > 1`).
-    fn conv_into(&self, cv: &DevConv, x: u64, out: u64, n: usize) -> Result<()> {
+    /// `out[c_out, n] = post(conv(x [+ add_y]) + bias)` with fused `im2col+add`, warp GEMV for `n == 1`,
+    /// and fused `bias + ReLU + BN + Tanh` epilogue (`flags`: bit 0 = relu, bit 1 = tanh).
+    #[allow(clippy::too_many_arguments)]
+    fn conv_fused_into(
+        &self,
+        cv: &DevConv,
+        x: u64,
+        add_y: u64,
+        out: u64,
+        n: usize,
+        bias_ptr: u64,
+        bn: Option<&DevBn>,
+        flags: u32,
+    ) -> Result<()> {
         ensure!(n <= self.max_t, "conv_into n={n} exceeds max_t {}", self.max_t);
+        let (bn_s, bn_sh) = match bn {
+            Some(b) => (b.scale.ptr(), b.shift.ptr()),
+            None => (0, 0),
+        };
         let a_ptr = if cv.k == 1 {
+            debug_assert_eq!(add_y, 0);
             x
         } else {
-            let mut a = TtsOpArgs { b0: x, b1: self.sc.col.ptr(), a0: cv.c_in as u32, a1: n as u32, a2: cv.k as u32, a3: cv.pad as u32, a4: cv.d as u32, ..Default::default() };
+            let mut a = TtsOpArgs {
+                b0: x,
+                b1: self.sc.col.ptr(),
+                b2: add_y,
+                a0: cv.c_in as u32,
+                a1: n as u32,
+                a2: cv.k as u32,
+                a3: cv.pad as u32,
+                a4: cv.d as u32,
+                ..Default::default()
+            };
             let total = (cv.c_in * cv.k * n) as u32;
             self.launch("vi_im2col_reflect", [total.div_ceil(256), 1, 1], 256, &mut a)?;
             self.sc.col.ptr()
         };
         let kk = cv.c_in * cv.k;
-        let mut g = TtsOpArgs { b0: cv.w.ptr(), b1: a_ptr, b2: out, b3: cv.bias.ptr(), a0: cv.c_out as u32, a1: n as u32, a2: kk as u32, ..Default::default() };
-        self.launch("vi_gemm", [(cv.c_out as u32).div_ceil(128), (n as u32).div_ceil(128), 1], 256, &mut g)?;
-        Ok(())
+        let mut g = TtsOpArgs {
+            b0: cv.w.ptr(),
+            b1: a_ptr,
+            b2: out,
+            b3: bias_ptr,
+            b4: bn_s,
+            b5: bn_sh,
+            a0: cv.c_out as u32,
+            a1: n as u32,
+            a2: kk as u32,
+            a3: flags,
+            ..Default::default()
+        };
+        if n == 1 {
+            self.launch("vi_gemv", [(cv.c_out as u32).div_ceil(4), 1, 1], 128, &mut g)
+        } else {
+            self.launch("vi_gemm", [(cv.c_out as u32).div_ceil(128), (n as u32).div_ceil(128), 1], 256, &mut g)
+        }
     }
 
     /// In-place ReLU / BN / Tanh on `[c, n]` (`flags`: 1 = relu, 2 = tanh after BN).
@@ -458,10 +557,9 @@ impl EcapaCuda {
         Ok(())
     }
 
-    /// TDNN block: conv -> ReLU -> BN.
+    /// TDNN block: conv -> ReLU -> BN (single fused pass).
     fn tdnn_bn(&self, cv: &DevConv, x: u64, out: u64, n: usize) -> Result<()> {
-        self.conv_into(cv, x, out, n)?;
-        self.post(out, cv.c_out, n, cv.bn.as_ref(), 1)
+        self.conv_fused_into(cv, x, 0, out, n, cv.bias.ptr(), cv.bn.as_ref(), 1)
     }
 
     /// Per-channel (weighted) stats over time; writes `mean[c]` and `std[c]`.
@@ -476,15 +574,10 @@ impl EcapaCuda {
         self.forward_fbank_tapped(fbank_nlc, t, None)
     }
 
-    fn forward_fbank_device(&self, t: usize) -> Result<Vec<f32>> {
-        self.forward_fbank_tapped_device(t, None)
-    }
-
     fn tap(&self, name: &str, ptr: u64, floats: usize, taps: Option<&mut Vec<(String, Vec<f32>)>>) -> Result<()> {
         let Some(taps) = taps else { return Ok(()) };
         self.stream.synchronize()?;
         let mut v = vec![0f32; floats];
-        // Device-side readback of an arbitrary scratch pointer.
         let tmp = DeviceBuffer::alloc(&self.ctx, floats * 4)?;
         crate::runtime::copy_dtod_async(tmp.ptr(), ptr, floats * 4, &self.stream)?;
         self.stream.synchronize()?;
@@ -509,22 +602,34 @@ impl EcapaCuda {
     ) -> Result<Vec<f32>> {
         ensure!(fbank_nlc.len() == t * self.n_mels, "fbank shape mismatch: {} != {t} x {}", fbank_nlc.len(), self.n_mels);
         ensure!(fbank_nlc.iter().all(|v| v.is_finite()), "fbank features contain non-finite values");
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         self.ctx.bind()?;
         self.sc.nlc.write(0, bytemuck::cast_slice(fbank_nlc))?;
-        self.forward_fbank_tapped_device(t, taps)
+        let tf = t as u32;
+        let mut a = TtsOpArgs { b0: self.sc.nlc.ptr(), b1: self.sc.x.ptr(), a0: self.n_mels as u32, a1: tf, ..Default::default() };
+        self.launch("vi_transpose_cl", [((t * self.n_mels) as u32).div_ceil(256), 1, 1], 256, &mut a)?;
+        self.enqueue_network_x(t, taps)?;
+        self.read_emb_locked(&mut run)
     }
 
-    /// Network forward on features already resident in `self.sc.nlc` (`[t, n_mels]`).
-    fn forward_fbank_tapped_device(
+    fn read_emb_locked(&self, run: &mut RunState) -> Result<Vec<f32>> {
+        let bytes = self.embedding_dim * 4;
+        copy_uva_async(run.emb_host.ptr(), self.sc.emb.ptr(), bytes, &self.stream)?;
+        self.stream.synchronize()?;
+        let out: Vec<f32> = bytemuck::cast_slice(&run.emb_host.host_slice()[..bytes]).to_vec();
+        ensure!(out.iter().all(|v| v.is_finite()), "GPU embedding contains non-finite values");
+        Ok(out)
+    }
+
+    /// Enqueue the full ECAPA-TDNN network on channel-major features already resident in `self.sc.x` (`[n_mels, t]`).
+    fn enqueue_network_x(
         &self,
         t: usize,
         mut taps: Option<&mut Vec<(String, Vec<f32>)>>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
         ensure!(t >= 1 && t <= self.max_t, "fbank t={t} must be in 1..={}", self.max_t);
         let sc = &self.sc;
         let tf = t as u32;
-        let mut a = TtsOpArgs { b0: sc.nlc.ptr(), b1: sc.x.ptr(), a0: self.n_mels as u32, a1: tf, ..Default::default() };
-        self.launch("vi_transpose_cl", [((t * self.n_mels) as u32).div_ceil(256), 1, 1], 256, &mut a)?;
 
         // Block 0: TDNN(k=5) -> ReLU -> BN; output lives in h1 and becomes `cur`.
         self.tdnn_bn(&self.block0, sc.x.ptr(), sc.h1.ptr(), t)?;
@@ -536,12 +641,11 @@ impl EcapaCuda {
             if b == 0 {
                 self.tap("se0.tdnn1", sc.h2.ptr(), blk.channels * t, taps.as_deref_mut())?;
             }
-            // Res2Net: the splits are written straight into r2 rows; s=0 passes through.
+            // Res2Net: write directly into `r2` rows (zero `copy_dtod_async`, fused `src + prev` in `im2col`).
             let part = blk.channels / blk.scale;
             for s in 0..blk.scale {
                 let dst = sc.r2.ptr() + (s * part * t * 4) as u64;
                 if s == 0 {
-                    // The first split passes through unchanged.
                     let total = (part * t) as u32;
                     let mut cp = TtsOpArgs { b0: sc.h2.ptr(), b2: dst, a0: total, a1: 0, ..Default::default() };
                     self.launch("vi_add", [total.div_ceil(256), 1, 1], 256, &mut cp)?;
@@ -550,21 +654,12 @@ impl EcapaCuda {
                     }
                 } else {
                     let src = sc.h2.ptr() + (s * part * t * 4) as u64;
-                    let x_ptr = if s == 1 {
-                        src
-                    } else {
-                        let total = (part * t) as u32;
-                        let mut ad = TtsOpArgs { b0: src, b1: dst - (part * t * 4) as u64, b2: sc.res_sum.ptr(), a0: total, a1: 1, ..Default::default() };
-                        self.launch("vi_add", [total.div_ceil(256), 1, 1], 256, &mut ad)?;
-                        sc.res_sum.ptr()
-                    };
+                    let add_y = if s == 1 { 0 } else { dst - (part * t * 4) as u64 };
                     let cv = &blk.res2net[s - 1];
-                    self.conv_into(cv, x_ptr, sc.res_out.ptr(), t)?;
-                    self.post(sc.res_out.ptr(), part, t, cv.bn.as_ref(), 1)?;
+                    self.conv_fused_into(cv, src, add_y, dst, t, cv.bias.ptr(), cv.bn.as_ref(), 1)?;
                     if b == 0 {
-                        self.tap(&format!("se0.res2net.{s}"), sc.res_out.ptr(), part * t, taps.as_deref_mut())?;
+                        self.tap(&format!("se0.res2net.{s}"), dst, part * t, taps.as_deref_mut())?;
                     }
-                    crate::runtime::copy_dtod_async(dst, sc.res_out.ptr(), part * t * 4, &self.stream)?;
                 }
             }
             if b == 0 {
@@ -575,18 +670,17 @@ impl EcapaCuda {
             if b == 0 {
                 self.tap("se0.tdnn2", sc.h2.ptr(), blk.channels * t, taps.as_deref_mut())?;
             }
-            // SE: time mean -> conv1 + ReLU -> conv2 -> sigmoid gain; out = h2 * gain + cur (residual).
+            // SE: time mean -> conv1 (GEMV + ReLU) -> conv2 (GEMV) -> sigmoid gain; out = h2 * gain + cur.
             let mut m = TtsOpArgs { b0: sc.h2.ptr(), b1: sc.vec_e.ptr(), a0: blk.channels as u32, a1: tf, ..Default::default() };
             self.launch("vi_time_mean", [blk.channels as u32, 1, 1], 256, &mut m)?;
             if b == 0 {
                 self.tap("se0.mean", sc.vec_e.ptr(), blk.channels, taps.as_deref_mut())?;
             }
-            self.conv_into(&blk.se_conv1, sc.vec_e.ptr(), sc.se_h.ptr(), 1)?;
-            self.post(sc.se_h.ptr(), blk.se_conv1.c_out, 1, None, 1)?;
+            self.conv_fused_into(&blk.se_conv1, sc.vec_e.ptr(), 0, sc.se_h.ptr(), 1, blk.se_conv1.bias.ptr(), None, 1)?;
             if b == 0 {
                 self.tap("se0.se_h", sc.se_h.ptr(), blk.se_conv1.c_out, taps.as_deref_mut())?;
             }
-            self.conv_into(&blk.se_conv2, sc.se_h.ptr(), sc.vec_e.ptr(), 1)?;
+            self.conv_fused_into(&blk.se_conv2, sc.se_h.ptr(), 0, sc.vec_e.ptr(), 1, blk.se_conv2.bias.ptr(), None, 0)?;
             if b == 0 {
                 self.tap("se0.se", sc.vec_e.ptr(), blk.channels, taps.as_deref_mut())?;
             }
@@ -600,14 +694,15 @@ impl EcapaCuda {
         self.tdnn_bn(&self.mfa, sc.cat.ptr(), sc.mfa_out.ptr(), t)?;
         self.tap("mfa", sc.mfa_out.ptr(), self.mfa.c_out * t, taps.as_deref_mut())?;
         let c4 = self.asp_channels;
-        // ASP: global context [x, mean, std] -> tdnn -> ReLU -> BN -> Tanh -> conv -> softmax_t.
-        self.stats(sc.mfa_out.ptr(), 0, sc.vec_c4.ptr(), sc.vec_c4b.ptr(), c4, t)?;
-        let mut gc = TtsOpArgs { b0: sc.mfa_out.ptr(), b1: sc.vec_c4.ptr(), b2: sc.vec_c4b.ptr(), b3: sc.attn_in.ptr(), a0: c4 as u32, a1: tf, ..Default::default() };
-        self.launch("vi_global_context", [((3 * c4 * t) as u32).div_ceil(256), 1, 1], 256, &mut gc)?;
-        self.conv_into(&self.asp_tdnn, sc.attn_in.ptr(), sc.attn.ptr(), t)?;
-        self.post(sc.attn.ptr(), self.asp_tdnn.c_out, t, self.asp_tdnn.bn.as_ref(), 3)?;
-        self.tap("asp.attn", sc.attn.ptr(), self.asp_tdnn.c_out * t, taps.as_deref_mut())?;
-        self.conv_into(&self.asp_conv, sc.attn.ptr(), sc.scores.ptr(), t)?;
+        // ASP (factorized):
+        //   1) `pooled = [mean(mfa_out); std(mfa_out)]`
+        //   2) `attn_bias = bias + W_ctx @ pooled` (one `128 x 2*c4` GEMV)
+        //   3) `attn = Tanh(BN(ReLU(W_x @ mfa_out + attn_bias)))` (3x fewer FLOPs, zero `attn_in`!)
+        self.stats(sc.mfa_out.ptr(), 0, sc.pooled.ptr(), sc.pooled.ptr() + (c4 * 4) as u64, c4, t)?;
+        self.conv_fused_into(&self.asp_tdnn_ctx, sc.pooled.ptr(), 0, sc.attn_bias.ptr(), 1, self.asp_tdnn_ctx.bias.ptr(), None, 0)?;
+        self.conv_fused_into(&self.asp_tdnn_x, sc.mfa_out.ptr(), 0, sc.attn.ptr(), t, sc.attn_bias.ptr(), self.asp_tdnn_x.bn.as_ref(), 3)?;
+        self.tap("asp.attn", sc.attn.ptr(), self.asp_tdnn_x.c_out * t, taps.as_deref_mut())?;
+        self.conv_fused_into(&self.asp_conv, sc.attn.ptr(), 0, sc.scores.ptr(), t, self.asp_conv.bias.ptr(), None, 0)?;
         let mut sm = TtsOpArgs { b0: sc.scores.ptr(), a0: c4 as u32, a1: tf, ..Default::default() };
         self.launch("vi_softmax_time", [c4 as u32, 1, 1], 256, &mut sm)?;
         self.tap("asp.scores", sc.scores.ptr(), c4 * t, taps.as_deref_mut())?;
@@ -615,7 +710,7 @@ impl EcapaCuda {
         self.stats(sc.mfa_out.ptr(), sc.scores.ptr(), sc.pooled.ptr(), sc.pooled.ptr() + (c4 * 4) as u64, c4, t)?;
         self.tap("asp.pooled", sc.pooled.ptr(), 2 * c4, taps.as_deref_mut())?;
         self.post(sc.pooled.ptr(), 2 * c4, 1, Some(&self.asp_bn), 0)?;
-        self.conv_into(&self.fc, sc.pooled.ptr(), sc.raw.ptr(), 1)?;
+        self.conv_fused_into(&self.fc, sc.pooled.ptr(), 0, sc.raw.ptr(), 1, self.fc.bias.ptr(), None, 0)?;
         self.tap("fc", sc.raw.ptr(), self.embedding_dim, taps.as_deref_mut())?;
         let mut fin = TtsOpArgs {
             b0: sc.raw.ptr(),
@@ -627,12 +722,7 @@ impl EcapaCuda {
             a2: u32::from(self.glob_std_len == self.embedding_dim),
             ..Default::default()
         };
-        self.launch("vi_finalize", [1, 1, 1], 256, &mut fin)?;
-        let mut out = vec![0f32; self.embedding_dim];
-        self.stream.synchronize()?;
-        sc.emb.read(0, bytemuck::cast_slice_mut(&mut out))?;
-        ensure!(out.iter().all(|v| v.is_finite()), "GPU embedding contains non-finite values");
-        Ok(out)
+        self.launch("vi_finalize", [1, 1, 1], 256, &mut fin)
     }
 
     /// Embed 16 kHz mono PCM (`[-1, 1]`), L2-normalized; clips over 30 s use 15 s windows
@@ -640,10 +730,12 @@ impl EcapaCuda {
     pub fn embed_16k(&self, pcm_16k: &[f32]) -> Result<Vec<f32>> {
         ensure!(!pcm_16k.is_empty(), "empty PCM input");
         ensure!(pcm_16k.iter().all(|v| v.is_finite()), "PCM contains non-finite samples");
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        self.ctx.bind()?;
         if pcm_16k.len() <= SINGLE_PASS_SECS * SAMPLE_RATE {
-            self.ctx.bind()?;
-            let t = self.fbank_gpu(pcm_16k)?;
-            return self.forward_fbank_device(t);
+            let t = self.fbank_gpu_locked(&mut run, pcm_16k, true)?;
+            self.enqueue_network_x(t, None)?;
+            return self.read_emb_locked(&mut run);
         }
         let window = WINDOW_SECS * SAMPLE_RATE;
         let mut acc = vec![0f32; self.embedding_dim];
@@ -652,8 +744,9 @@ impl EcapaCuda {
             if n > 0 && chunk.len() < SAMPLE_RATE {
                 break;
             }
-            let t = self.fbank_gpu(chunk)?;
-            let emb = self.forward_fbank_device(t)?;
+            let t = self.fbank_gpu_locked(&mut run, chunk, true)?;
+            self.enqueue_network_x(t, None)?;
+            let emb = self.read_emb_locked(&mut run)?;
             for (a, e) in acc.iter_mut().zip(&emb) {
                 *a += *e;
             }
@@ -681,54 +774,26 @@ impl EcapaCuda {
     pub fn profile_16k(&self, pcm_16k: &[f32]) -> Result<EcapaProfile> {
         ensure!(!pcm_16k.is_empty(), "empty PCM input");
         let pcm = &pcm_16k[..pcm_16k.len().min(SINGLE_PASS_SECS * SAMPLE_RATE)];
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         self.ctx.bind()?;
         let ev = || Event::new_timed(&self.ctx);
         let t_wall = std::time::Instant::now();
         let e_h2d_0 = ev()?;
         e_h2d_0.record(&self.stream)?;
-        self.pcm.write(0, bytemuck::cast_slice(pcm))?;
+        let bytes = pcm.len() * 4;
+        run.pcm_host.host_slice_mut()[..bytes].copy_from_slice(bytemuck::cast_slice(pcm));
+        copy_uva_async(self.pcm.ptr(), run.pcm_host.ptr(), bytes, &self.stream)?;
         let e_h2d_1 = ev()?;
         e_h2d_1.record(&self.stream)?;
 
         let n_frames = 1 + pcm.len() / self.fb.hop;
         ensure!(n_frames <= self.max_t, "fbank frames {n_frames} exceed max_t {}", self.max_t);
-        let mut a = TtsOpArgs {
-            b0: self.pcm.ptr(),
-            b1: self.fb.window.ptr(),
-            b2: self.fb.cos.ptr(),
-            b3: self.fb.sin.ptr(),
-            b4: self.fb.mel_fb.ptr(),
-            b5: self.sc.nlc.ptr(),
-            b6: self.fb.frame_max.ptr(),
-            b7: self.fb.ranges.ptr(),
-            a0: pcm.len() as u32,
-            a1: self.fb.hop as u32,
-            a2: self.fb.n_fft as u32,
-            a3: self.fb.n_bins as u32,
-            a4: self.fb.n_mels as u32,
-            f0: model::speaker_embedding::fbank::LOG_AMIN,
-            ..Default::default()
-        };
-        let smem = (self.fb.n_fft + self.fb.n_bins + 8) * 4;
-        let cfg = LaunchConfig { grid: [n_frames as u32, 1, 1], block: [256, 1, 1], smem: smem as u32, ..LaunchConfig::new([0; 3], [0; 3], &self.stream) };
-        unsafe { self.kernels.launch("vi_fbank_db", &cfg, &mut a)?; }
-        let mut n = TtsOpArgs {
-            b0: self.sc.nlc.ptr(),
-            b1: self.fb.frame_max.ptr(),
-            a0: n_frames as u32,
-            a1: self.fb.n_mels as u32,
-            a2: u32::from(self.fb.std_norm),
-            f0: model::speaker_embedding::fbank::TOP_DB,
-            ..Default::default()
-        };
-        self.launch("vi_fbank_norm", [self.fb.n_mels as u32, 1, 1], 256, &mut n)?;
-        let sc = &self.sc;
-        let tf = n_frames as u32;
-        let mut tr = TtsOpArgs { b0: sc.nlc.ptr(), b1: sc.x.ptr(), a0: self.n_mels as u32, a1: tf, ..Default::default() };
-        self.launch("vi_transpose_cl", [((n_frames * self.n_mels) as u32).div_ceil(256), 1, 1], 256, &mut tr)?;
+        self.enqueue_fbank_kernels(pcm.len(), n_frames, true)?;
         let e_fb = ev()?;
         e_fb.record(&self.stream)?;
 
+        let sc = &self.sc;
+        let tf = n_frames as u32;
         self.tdnn_bn(&self.block0, sc.x.ptr(), sc.h1.ptr(), n_frames)?;
         let e_b0 = ev()?;
         e_b0.record(&self.stream)?;
@@ -751,18 +816,9 @@ impl EcapaCuda {
                     self.launch("vi_add", [total.div_ceil(256), 1, 1], 256, &mut cp)?;
                 } else {
                     let src = sc.h2.ptr() + (s * part * n_frames * 4) as u64;
-                    let x_ptr = if s == 1 {
-                        src
-                    } else {
-                        let total = (part * n_frames) as u32;
-                        let mut ad = TtsOpArgs { b0: src, b1: dst - (part * n_frames * 4) as u64, b2: sc.res_sum.ptr(), a0: total, a1: 1, ..Default::default() };
-                        self.launch("vi_add", [total.div_ceil(256), 1, 1], 256, &mut ad)?;
-                        sc.res_sum.ptr()
-                    };
+                    let add_y = if s == 1 { 0 } else { dst - (part * n_frames * 4) as u64 };
                     let cv = &blk.res2net[s - 1];
-                    self.conv_into(cv, x_ptr, sc.res_out.ptr(), n_frames)?;
-                    self.post(sc.res_out.ptr(), part, n_frames, cv.bn.as_ref(), 1)?;
-                    crate::runtime::copy_dtod_async(dst, sc.res_out.ptr(), part * n_frames * 4, &self.stream)?;
+                    self.conv_fused_into(cv, src, add_y, dst, n_frames, cv.bias.ptr(), cv.bn.as_ref(), 1)?;
                 }
             }
             let e2 = ev()?;
@@ -772,9 +828,8 @@ impl EcapaCuda {
             e3.record(&self.stream)?;
             let mut m = TtsOpArgs { b0: sc.h2.ptr(), b1: sc.vec_e.ptr(), a0: blk.channels as u32, a1: tf, ..Default::default() };
             self.launch("vi_time_mean", [blk.channels as u32, 1, 1], 256, &mut m)?;
-            self.conv_into(&blk.se_conv1, sc.vec_e.ptr(), sc.se_h.ptr(), 1)?;
-            self.post(sc.se_h.ptr(), blk.se_conv1.c_out, 1, None, 1)?;
-            self.conv_into(&blk.se_conv2, sc.se_h.ptr(), sc.vec_e.ptr(), 1)?;
+            self.conv_fused_into(&blk.se_conv1, sc.vec_e.ptr(), 0, sc.se_h.ptr(), 1, blk.se_conv1.bias.ptr(), None, 1)?;
+            self.conv_fused_into(&blk.se_conv2, sc.se_h.ptr(), 0, sc.vec_e.ptr(), 1, blk.se_conv2.bias.ptr(), None, 0)?;
             let cat_row = sc.cat.ptr() + (b * c1 * n_frames * 4) as u64;
             let mut se = TtsOpArgs { b0: sc.h2.ptr(), b1: sc.vec_e.ptr(), b2: cur, b3: cat_row, a0: blk.channels as u32, a1: tf, ..Default::default() };
             self.launch("vi_se_scale", [((blk.channels * n_frames) as u32).div_ceil(256), 1, 1], 256, &mut se)?;
@@ -789,12 +844,10 @@ impl EcapaCuda {
         e_mfa.record(&self.stream)?;
 
         let c4 = self.asp_channels;
-        self.stats(sc.mfa_out.ptr(), 0, sc.vec_c4.ptr(), sc.vec_c4b.ptr(), c4, n_frames)?;
-        let mut gc = TtsOpArgs { b0: sc.mfa_out.ptr(), b1: sc.vec_c4.ptr(), b2: sc.vec_c4b.ptr(), b3: sc.attn_in.ptr(), a0: c4 as u32, a1: tf, ..Default::default() };
-        self.launch("vi_global_context", [((3 * c4 * n_frames) as u32).div_ceil(256), 1, 1], 256, &mut gc)?;
-        self.conv_into(&self.asp_tdnn, sc.attn_in.ptr(), sc.attn.ptr(), n_frames)?;
-        self.post(sc.attn.ptr(), self.asp_tdnn.c_out, n_frames, self.asp_tdnn.bn.as_ref(), 3)?;
-        self.conv_into(&self.asp_conv, sc.attn.ptr(), sc.scores.ptr(), n_frames)?;
+        self.stats(sc.mfa_out.ptr(), 0, sc.pooled.ptr(), sc.pooled.ptr() + (c4 * 4) as u64, c4, n_frames)?;
+        self.conv_fused_into(&self.asp_tdnn_ctx, sc.pooled.ptr(), 0, sc.attn_bias.ptr(), 1, self.asp_tdnn_ctx.bias.ptr(), None, 0)?;
+        self.conv_fused_into(&self.asp_tdnn_x, sc.mfa_out.ptr(), 0, sc.attn.ptr(), n_frames, sc.attn_bias.ptr(), self.asp_tdnn_x.bn.as_ref(), 3)?;
+        self.conv_fused_into(&self.asp_conv, sc.attn.ptr(), 0, sc.scores.ptr(), n_frames, self.asp_conv.bias.ptr(), None, 0)?;
         let mut sm = TtsOpArgs { b0: sc.scores.ptr(), a0: c4 as u32, a1: tf, ..Default::default() };
         self.launch("vi_softmax_time", [c4 as u32, 1, 1], 256, &mut sm)?;
         self.stats(sc.mfa_out.ptr(), sc.scores.ptr(), sc.pooled.ptr(), sc.pooled.ptr() + (c4 * 4) as u64, c4, n_frames)?;
@@ -802,7 +855,7 @@ impl EcapaCuda {
         let e_asp = ev()?;
         e_asp.record(&self.stream)?;
 
-        self.conv_into(&self.fc, sc.pooled.ptr(), sc.raw.ptr(), 1)?;
+        self.conv_fused_into(&self.fc, sc.pooled.ptr(), 0, sc.raw.ptr(), 1, self.fc.bias.ptr(), None, 0)?;
         let mut fin = TtsOpArgs {
             b0: sc.raw.ptr(),
             b1: self.glob_mean.ptr(),
@@ -816,11 +869,10 @@ impl EcapaCuda {
         self.launch("vi_finalize", [1, 1, 1], 256, &mut fin)?;
         let e_fc = ev()?;
         e_fc.record(&self.stream)?;
+        copy_uva_async(run.emb_host.ptr(), sc.emb.ptr(), self.embedding_dim * 4, &self.stream)?;
+        let e_d2h = ev()?;
+        e_d2h.record(&self.stream)?;
         self.stream.synchronize()?;
-        let t_d2h = std::time::Instant::now();
-        let mut out = vec![0f32; self.embedding_dim];
-        sc.emb.read(0, bytemuck::cast_slice_mut(&mut out))?;
-        let d2h_ms = t_d2h.elapsed().as_secs_f64() * 1e3;
         let total_ms = t_wall.elapsed().as_secs_f64() * 1e3;
 
         let mut p = EcapaProfile {
@@ -831,7 +883,7 @@ impl EcapaCuda {
             mfa_ms: e_mfa.elapsed_ms(&se_evs.last().unwrap().4)? as f64,
             asp_ms: e_asp.elapsed_ms(&e_mfa)? as f64,
             fc_fin_ms: e_fc.elapsed_ms(&e_asp)? as f64,
-            d2h_ms,
+            d2h_ms: e_d2h.elapsed_ms(&e_fc)? as f64,
             total_ms,
             ..Default::default()
         };

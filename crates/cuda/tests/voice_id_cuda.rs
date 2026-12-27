@@ -248,3 +248,41 @@ fn ecapa_cuda_fbank_matches_cpu_frontend() -> Result<()> {
     }
     Ok(())
 }
+
+/// Concurrent multi-thread safety on one shared `Arc<EcapaCuda>` (mirrors `voice_http.rs`).
+#[test]
+fn ecapa_cuda_concurrent_threads_match_serial() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    write_tiny_ecapa_dir(dir.path(), None)?;
+    let gpu = std::sync::Arc::new(EcapaCuda::load(dir.path(), Device::get(0)?)?);
+    let clips: Vec<Vec<f32>> = [(1usize, 101u64), (2, 202), (3, 303), (4, 404)]
+        .into_iter()
+        .map(|(s, seed)| speech_like(s * SAMPLE_RATE, seed))
+        .collect();
+    let serial: Vec<Vec<f32>> = clips
+        .iter()
+        .map(|p| gpu.embed_16k(p))
+        .collect::<Result<_>>()?;
+    let handles: Vec<_> = clips
+        .into_iter()
+        .zip(serial.into_iter())
+        .map(|(pcm, want)| {
+            let g = std::sync::Arc::clone(&gpu);
+            std::thread::spawn(move || -> Result<()> {
+                for _ in 0..4 {
+                    let got = g.embed_16k(&pcm)?;
+                    let max_abs = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(max_abs < 1e-6, "concurrent embed diverged: max_abs={max_abs:e}");
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("worker thread panicked")?;
+    }
+    Ok(())
+}

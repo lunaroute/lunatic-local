@@ -47,8 +47,8 @@ LF_KERNEL(vi_transpose_cl, VoiceIdArgs) {
 
 // ---------------------------------------------------------------------------
 // vi_im2col_reflect: channel-major `x [C_in, T]` -> `col [C_in * K, T]` with
-// `col[(c * K + ki) * T + t] = x[c, reflect(t + ki * D - pad)]`.
-// b0 = x, b1 = col, a0 = C_in, a1 = T, a2 = K, a3 = pad, a4 = D.
+// `col[(c * K + ki) * T + t] = x[c, reflect(t + ki * D - pad)] (+ y[c, src] when b2 != 0)`.
+// b0 = x, b1 = col, b2 = optional y (0 = none), a0 = C_in, a1 = T, a2 = K, a3 = pad, a4 = D.
 // grid = ceil(C_in * K * T / 256), block = 256.
 // ---------------------------------------------------------------------------
 LF_KERNEL(vi_im2col_reflect, VoiceIdArgs) {
@@ -60,13 +60,61 @@ LF_KERNEL(vi_im2col_reflect, VoiceIdArgs) {
     uint32_t ck = (uint32_t)(i / (uint64_t)t_len);
     uint32_t ci = ck / kk, ki = ck % kk;
     int src = vi_reflect((int)t + (int)ki * d - pad, t_len);
-    ((float*)a.b1)[i] = ((const float*)a.b0)[(size_t)ci * t_len + src];
+    size_t idx = (size_t)ci * t_len + src;
+    float v = ((const float*)a.b0)[idx];
+    if (a.b2) v += ((const float*)a.b2)[idx];
+    ((float*)a.b1)[i] = v;
 }
 
 // ---------------------------------------------------------------------------
-// vi_gemm: `C[M, N] = A[M, K] * B[K, N] (+ bias[M] when b3 != 0)`, all row-major FP32.
+// vi_gemv: `out[M] = post(A[M, K] * x[K] + bias[M])`, warp-per-row FP32 GEMV for N = 1
+// (`se_conv1`, `se_conv2`, `asp_tdnn_ctx`, `fc`).
+// b0 = A, b1 = x, b2 = out, b3 = bias (0 = none), b4 = bn_scale (0 = none), b5 = bn_shift (0 = none),
+// a0 = M, a2 = K, a3 = flags (bit 0 relu, bit 1 tanh).
+// grid = [ceil(M / 4)], block = 128 (4 warps/block).
+// ---------------------------------------------------------------------------
+LF_KERNEL(vi_gemv, VoiceIdArgs) {
+    const int M = (int)a.a0, K = (int)a.a2;
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 4 + wid;
+    if (row >= M) return;
+    const float* A = (const float*)a.b0 + (size_t)row * K;
+    const float* x = (const float*)a.b1;
+    float acc = 0.f;
+    if (((K & 3) == 0) && (((size_t)A & 15u) == 0u) && (((size_t)x & 15u) == 0u)) {
+        int k4 = K >> 2;
+        const float4* A4 = (const float4*)A;
+        const float4* x4 = (const float4*)x;
+        for (int k = lane; k < k4; k += 32) {
+            float4 av = __ldg(A4 + k);
+            float4 xv = __ldg(x4 + k);
+            acc = fmaf(av.x, xv.x, acc);
+            acc = fmaf(av.y, xv.y, acc);
+            acc = fmaf(av.z, xv.z, acc);
+            acc = fmaf(av.w, xv.w, acc);
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            acc = fmaf(__ldg(A + k), __ldg(x + k), acc);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) {
+        if (a.b3) acc += ((const float*)a.b3)[row];
+        if (a.a3 & 1u) acc = fmaxf(acc, 0.f);
+        if (a.b4) acc = fmaf(acc, ((const float*)a.b4)[row], a.b5 ? ((const float*)a.b5)[row] : 0.f);
+        if (a.a3 & 2u) acc = tanhf(acc);
+        ((float*)a.b2)[row] = acc;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// vi_gemm: `C[M, N] = post(A[M, K] * B[K, N] + bias[M])`, all row-major FP32.
 // 128x128 block tiles, K step 8, 16x16 threads with 8x8 register tiles, `float4` global loads,
-// zero cuBLAS. b0 = A, b1 = B, b2 = C, b3 = bias (0 = none), a0 = M, a1 = N, a2 = K.
+// zero cuBLAS. b0 = A, b1 = B, b2 = C, b3 = bias (0 = none), b4 = bn_scale (0 = none),
+// b5 = bn_shift (0 = none), a0 = M, a1 = N, a2 = K, a3 = flags (bit 0 relu, bit 1 tanh).
 // grid = [ceil(M / 128), ceil(N / 128)], block = 256. `M`, `N` and `K` may be arbitrary
 // (scalar tails for the last partial tiles).
 // ---------------------------------------------------------------------------
@@ -160,16 +208,27 @@ LF_KERNEL(vi_gemm, VoiceIdArgs) {
         __syncthreads();
     }
 
+    const float* bn_s = (const float*)a.b4;
+    const float* bn_sh = (const float*)a.b5;
+    const uint32_t flags = a.a3;
     int gr0 = m0 + ty * 8, gc0 = n0 + tx * 8;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
         int gr = gr0 + r;
         if (gr >= M) continue;
         float bv = bias ? bias[gr] : 0.f;
+        float sv = bn_s ? bn_s[gr] : 1.f;
+        float shv = bn_sh ? bn_sh[gr] : 0.f;
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
             int gc = gc0 + c;
-            if (gc < N) C[(size_t)gr * N + gc] = acc[r][c] + bv;
+            if (gc < N) {
+                float v = acc[r][c] + bv;
+                if (flags & 1u) v = fmaxf(v, 0.f);
+                if (bn_s) v = fmaf(v, sv, shv);
+                if (flags & 2u) v = tanhf(v);
+                C[(size_t)gr * N + gc] = v;
+            }
         }
     }
 }
@@ -418,13 +477,15 @@ LF_KERNEL(vi_fbank_db, VoiceIdArgs) {
     }
     __syncthreads();
     if (tid < n_bins) {
-        const float* ct = (const float*)a.b2 + (size_t)tid * n_fft;
-        const float* st = (const float*)a.b3 + (size_t)tid * n_fft;
+        // Coalesced [n_fft, stride] DFT table layout: 32 warp lanes read 32 contiguous floats per `s`.
+        const int stride = (int)a.a5;
+        const float* ct = (const float*)a.b2 + tid;
+        const float* st = (const float*)a.b3 + tid;
         float re = 0.f, im = 0.f;
         for (int s = 0; s < n_fft; ++s) {
             float x = frame[s];
-            re = fmaf(x, ct[s], re);
-            im = fmaf(-x, st[s], im);
+            re = fmaf(x, __ldg(ct + (size_t)s * stride), re);
+            im = fmaf(-x, __ldg(st + (size_t)s * stride), im);
         }
         power[tid] = fmaf(re, re, im * im);
     }
@@ -505,8 +566,14 @@ LF_KERNEL(vi_fbank_norm, VoiceIdArgs) {
         __syncthreads();
         istd = 1.f / fmaxf(sqrtf(sh[5]), 1e-10f);
     }
+    float* dst_cm = (float*)a.b2;
     for (int t = (int)threadIdx.x; t < T; t += 256) {
         float* p = &out[(size_t)t * n_mels + m];
-        *p = (fmaxf(*p, floor_v) - mean) * istd;
+        float v = (fmaxf(*p, floor_v) - mean) * istd;
+        if (dst_cm) {
+            dst_cm[(size_t)m * T + t] = v;
+        } else {
+            *p = v;
+        }
     }
 }
