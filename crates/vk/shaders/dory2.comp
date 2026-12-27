@@ -26,7 +26,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-#ifdef DORY2_WMMA
+#if defined(DORY2_WMMA) || defined(DORY2_XMX)
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_cooperative_matrix : require
@@ -1020,11 +1020,13 @@ void main() {
     }
 }
 
-#elif defined(DORY2_WMMA)
-// RDNA 3 / 3.5 WMMA: 16x16x16 f16 fragments, f32 accumulators, 32-bit `f16vec2` shared tiles
-// (no half-rate ds_write_b16, no bank conflicts). For `W_TRANS=1` (`ffn_down`), `w0` is already
-// `[K, M]` column-major for A, so we stage `[BK][BM/2]` directly and let `coopMatLoad` read
-// `ColumnMajor` in hardware with zero LDS transpose.
+#elif defined(DORY2_WMMA) || defined(DORY2_XMX)
+// Cooperative-matrix prefill GEMM: RDNA 3 / 3.5 WMMA (`DORY2_WMMA`, 16x16x16 f16 fragments over
+// 32-lane subgroups) and Intel Xe2 / Xe3 XMX (`DORY2_XMX`, 8x16x16 f16 fragments over 16-lane
+// subgroups), both with f32 accumulators and 32-bit `f16vec2` shared tiles (no half-rate 16-bit
+// stores, no bank conflicts). For `W_TRANS=1` (`ffn_down`), `w0` is already `[K, M]` column-major
+// for A, so we stage `[BK][BM/2]` directly and let `coopMatLoad` read `ColumnMajor` in hardware
+// with zero LDS transpose and zero extra VRAM.
 const uint BN_SH = (BN < 16u) ? 16u : BN;
 const uint STRIDE2 = 18u;                  // 36 float16_t per row (BK=32 + 4 pad)
 const uint T_STRIDE2 = (BM >> 1u) + 2u;    // BM + 4 float16_t per K-row for transposed weights
@@ -1144,28 +1146,34 @@ void main() {
     uint r_base = gl_WorkGroupID.y * BM;
     if (r_base >= pc.total_rows || n_base >= pc.n) { return; }
 
-    const uint N_SG = WG_SIZE >> 5u;
+#ifdef DORY2_XMX
+    const uint FRAG_M = 8u;
+    const uint N_SG = WG_SIZE >> 4u; // SIMD16 subgroups
+    // 64x16/8 WG=128 -> (SG_M=8,SG_N=1,RM=1,CN=1); 64x32 -> (4,2,2,1); 64x64 -> (4,2,2,2); 64x128 WG=256 -> (4,4,2,2).
+    const uint SG_N = (BN_SH == 16u) ? 1u : ((N_SG >= 16u && BN_SH >= 128u) ? 4u : 2u);
+#else
+    const uint FRAG_M = 16u;
+    const uint N_SG = WG_SIZE >> 5u; // Wave32 subgroups
     // Keep RM*CN <= 4 (<=32 VGPRs for accumulators -> high RDNA 3.5 occupancy):
     // 64x16/8 -> (SG_M=4,SG_N=1,RM=1,CN=1); 64x32 -> (2,2,2,1); 64x64 -> (2,2,2,2); 64x128 WG=256 -> (2,4,2,2).
     const uint SG_N = (BN_SH == 16u) ? 1u : ((N_SG == 8u && BN_SH >= 128u) ? 4u : 2u);
+#endif
     const uint SG_M = N_SG / SG_N;
-    const uint RM = (BM / SG_M) >> 4u;
+    const uint RM = (BM / SG_M) / FRAG_M;
     const uint CN = (BN_SH / SG_N) >> 4u;
 
     uint sg = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
-    uint col = lane & 15u;
-    uint row_half = lane >> 4u;
     uint sg_m = sg % SG_M;
     uint sg_n = sg / SG_M;
-    uint m_off = sg_m * (RM * 16u);
+    uint m_off = sg_m * (RM * FRAG_M);
     uint n_off = sg_n * (CN * 16u);
 
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sums[RM * CN];
+    coopmat<float, gl_ScopeSubgroup, FRAG_M, 16, gl_MatrixUseAccumulator> sums[RM * CN];
     [[unroll]] for (uint i = 0u; i < RM * CN; ++i) {
-        sums[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        sums[i] = coopmat<float, gl_ScopeSubgroup, FRAG_M, 16, gl_MatrixUseAccumulator>(0.0);
     }
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cache_a[RM];
+    coopmat<float16_t, gl_ScopeSubgroup, FRAG_M, 16, gl_MatrixUseA> cache_a[RM];
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cache_b;
 
 #if W_TRANS == 0
@@ -1226,13 +1234,13 @@ void main() {
         }
         barrier();
 
-        // 3. Hardware 16x16x16 WMMA across both 16-K slices of `BK = 32`.
+        // 3. Hardware cooperative-matrix MMA across both 16-K slices of `BK = 32`.
         [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
             [[unroll]] for (uint r = 0u; r < RM; ++r) {
 #if W_TRANS == 0
-                coopMatLoad(cache_a[r], sh_a, (m_off + r * 16u) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(cache_a[r], sh_a, (m_off + r * FRAG_M) * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
 #else
-                coopMatLoad(cache_a[r], sh_a, (ks * 16u) * T_STRIDE2 + ((m_off + r * 16u) >> 1u), T_STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(cache_a[r], sh_a, (ks * 16u) * T_STRIDE2 + ((m_off + r * FRAG_M) >> 1u), T_STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
             }
             [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
@@ -1246,7 +1254,62 @@ void main() {
         barrier();
     }
 
-    // 4. Fused epilogue directly from WMMA accumulator registers (zero extra LDS -> keeps 4 WGs/CU).
+    // 4. Fused epilogue directly from accumulator registers (zero extra LDS).
+#ifdef DORY2_XMX
+    // Intel SIMD16 `8x16` accumulator: lane `0..15` owns token column `tok` and all 8 contiguous
+    // rows `row0 + 0..7` (`total_rows % 8 == 0`), so adjacent rows pack into 32-bit `packHalf2x16`
+    // stores with zero cross-lane shuffles.
+    if (pc.mode == MM_RELU2_OUT || pc.mode == MM_SCALE_OUT || pc.mode == MM_ADD_TO_Y) {
+        [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+            uint n_loc = n_off + c2 * 16u + lane;
+            uint tok = n_base + n_loc;
+            if (n_loc < BN && tok < pc.n) {
+                [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                    uint row0 = r_base + m_off + r * 8u;
+                    if (row0 < pc.total_rows) {
+                        uint idx = c2 * RM + r;
+                        uint p_base = (tok * pc.total_rows + row0) >> 1u;
+                        [[unroll]] for (uint p2 = 0u; p2 < 4u; ++p2) {
+                            uint r0 = row0 + p2 * 2u;
+                            float x0 = sums[idx][p2 * 2u], x1 = sums[idx][p2 * 2u + 1u];
+                            float v0, v1;
+                            if (pc.mode == MM_RELU2_OUT) {
+                                float a0 = max(x0, 0.0), a1 = max(x1, 0.0);
+                                v0 = d2_clamp_h(a0 * a0);
+                                v1 = d2_clamp_h(a1 * a1);
+                            } else if (pc.mode == MM_SCALE_OUT) {
+                                v0 = d2_clamp_h(x0 * tab.v[pc.tab_off + r0]);
+                                v1 = d2_clamp_h(x1 * tab.v[pc.tab_off + r0 + 1u]);
+                            } else {
+                                uint f_idx = tok * pc.total_rows + r0;
+                                v0 = d2_clamp_h(o0f.v[f_idx] + x0);
+                                v1 = d2_clamp_h(o0f.v[f_idx + 1u] + x1);
+                            }
+                            uint pk = packHalf2x16(vec2(float(float16_t(v0)), float(float16_t(v1))));
+                            if (pc.mode == MM_ADD_TO_Y) { o1u.v[p_base + p2] = pk; } else { o0u.v[p_base + p2] = pk; }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        [[unroll]] for (uint c2 = 0u; c2 < CN; ++c2) {
+            uint n_loc = n_off + c2 * 16u + lane;
+            uint tok = n_base + n_loc;
+            if (n_loc < BN && tok < pc.n) {
+                [[unroll]] for (uint r = 0u; r < RM; ++r) {
+                    uint row0 = r_base + m_off + r * 8u;
+                    uint idx = c2 * RM + r;
+                    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                        if (row0 + e < pc.total_rows) { D2_EPILOGUE(tok, row0 + e, sums[idx][e], true); }
+                    }
+                }
+            }
+        }
+    }
+#else
+    uint col = lane & 15u;
+    uint row_half = lane >> 4u;
     // For f16 output modes (`RELU2_OUT`, `SCALE_OUT`, `ADD_TO_Y`), pair row `2e` (row_half=0) with
     // `2e+1` (row_half=1) via `subgroupShuffleXor(..., 16u)` into one 32-bit store (total_rows % 8 == 0).
     if (pc.mode == MM_RELU2_OUT || pc.mode == MM_SCALE_OUT || pc.mode == MM_ADD_TO_Y) {
@@ -1296,6 +1359,7 @@ void main() {
             }
         }
     }
+#endif
 }
 
 #else

@@ -49,11 +49,11 @@ fn dory2_pipe(gpu: &Gpu, header: &str, bufs: &[&Buf], push_size: u32, _local: u3
     kernels::dory2::pipe(gpu, header, bufs, push_size)
 }
 
-/// Only RDNA's 16x16x16 F16 tile runs the `DORY2_WMMA` GEMM; Intel's 8x16x16 XMX tile would
-/// compute garbage with it, so Xe2/Xe3 keeps the scalar tiled GEMM (see `use_dory2_wmma`).
+/// RDNA's 16x16x16 F16 tile runs `DORY2_WMMA`; Intel's 8x16x16 XMX tile runs `DORY2_XMX`.
+/// Both honor `DORY2_NO_WMMA=1` (and `DORY2_NO_XMX=1` on Intel) via `active_op13_engine`.
 #[cfg(not(target_os = "macos"))]
 fn coopmat_gemm_selected(gpu: &Gpu) -> bool {
-    kernels::dory2::use_dory2_wmma(gpu)
+    kernels::dory2::use_dory2_wmma(gpu) || kernels::dory2::use_dory2_xmx(gpu)
 }
 
 /// Metal never selects the Vulkan `DORY2_WMMA` prefill GEMM.
@@ -2700,5 +2700,137 @@ mod kernel_tests {
         let d = max_abs_diff("state", &second.0, &state).max(max_abs_diff("conv_tail", &second.1, &tail));
         println!("snapshot_restores: max abs diff vs CPU after 5 tokens {d:e}");
         assert!(d <= TOL, "snapshot_restores: diff vs CPU {d}");
+    }
+
+    /// On Intel Xe2/Xe3 XMX (`f16_m == 8`), verify OP 13 across all three weight formats (`BF16`,
+    /// `Q8_0`, `Q4_1`), both layouts (`W_TRANS` 0 and 1, single- and multi-matrix), all tile widths
+    /// (`SPEC_BN` 8/16/32/64/128), non-aligned token/row boundaries, and all F32/packed-F16 epilogues
+    /// against the scalar `DORY2_NO_XMX=1` kernel.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn xmx_op13_all_formats_layouts_and_epilogues_match_scalar() {
+        let Some(gpu) = maybe_gpu() else { return };
+        if gpu.coopmat.f16_m != 8 {
+            eprintln!("skip: not an 8x16x16 F16 cooperative-matrix device (f16_m={})", gpu.coopmat.f16_m);
+            return;
+        }
+        assert!(kernels::dory2::use_dory2_xmx(&gpu), "XMX OP 13 must be selected by default on f16_m=8");
+
+        let mut rng = Rng(42);
+        let dummy = gpu.alloc(16).unwrap();
+        let (k, rows) = (96usize, 96usize); // multiples of 32; 96 rows exercises 2 BM=64 tiles with a 32-row boundary!
+        let n_max = 133usize; // exercises BN=128 + boundary tokens
+        let raw_f32 = rng.vec(rows * k, 0.5);
+        let raw_bf16_u16: Vec<u16> = raw_f32.iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
+        let raw_bf16: &[u8] = bytemuck::cast_slice(&raw_bf16_u16);
+        let tr_bf16 = transpose_bf16_bytes(raw_bf16, rows, k);
+
+        let upload_bytes = |bytes: &[u8]| -> Buf {
+            let b = gpu.alloc(bytes.len().max(16).next_multiple_of(4) as u64).unwrap();
+            if !bytes.is_empty() {
+                gpu.write_buf(&b, bytes).unwrap();
+            }
+            b
+        };
+        let x_f16: Vec<u16> = rng.vec(n_max * k, 0.75).iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
+        let x_buf = upload_bytes(bytemuck::cast_slice(&x_f16));
+        let tab_v = rng.vec(rows + 16, 1.25);
+        let tab_buf = upload(&gpu, &tab_v);
+        let init_o0 = rng.vec(n_max * rows, 0.4);
+
+        for wfmt in [Wfmt::Bf16, Wfmt::Q8_0, Wfmt::Q4_1] {
+            let wf = wfmt as u32;
+            for (wt, s1) in [(0u32, 1u32), (0, 0), (1, 1)] {
+                let (w0_b, p0_b, w1_b, p1_b, r_arr) = if wt == 1 {
+                    let (cb, pb) = match wfmt {
+                        Wfmt::Bf16 => (tr_bf16.clone(), Vec::new()),
+                        _ => quantize_bf16_bytes(&tr_bf16, k, rows, wfmt),
+                    };
+                    (upload_bytes(&cb), upload_bytes(&pb), upload_bytes(&[]), upload_bytes(&[]), [rows as u32; 5])
+                } else if s1 == 1 {
+                    let (cb, pb) = match wfmt {
+                        Wfmt::Bf16 => (raw_bf16.to_vec(), Vec::new()),
+                        _ => quantize_bf16_bytes(raw_bf16, rows, k, wfmt),
+                    };
+                    (upload_bytes(&cb), upload_bytes(&pb), upload_bytes(&[]), upload_bytes(&[]), [rows as u32; 5])
+                } else {
+                    // Two split matrices: 32 rows + 64 rows = 96 rows
+                    let split_b = 32 * k * 2;
+                    let (c0, p0) = match wfmt {
+                        Wfmt::Bf16 => (raw_bf16[..split_b].to_vec(), Vec::new()),
+                        _ => quantize_bf16_bytes(&raw_bf16[..split_b], 32, k, wfmt),
+                    };
+                    let (c1, p1) = match wfmt {
+                        Wfmt::Bf16 => (raw_bf16[split_b..].to_vec(), Vec::new()),
+                        _ => quantize_bf16_bytes(&raw_bf16[split_b..], 64, k, wfmt),
+                    };
+                    (upload_bytes(&c0), upload_bytes(&p0), upload_bytes(&c1), upload_bytes(&p1), [32, 96, 96, 96, 96])
+                };
+
+                for &(mode, flags, n, bn) in &[
+                    (MM_PLAIN_F32, 0u32, 20usize, 16u32),
+                    (MM_PLAIN_F32, 0, 20, 32),
+                    (MM_PLAIN_F32, 0, 77, 64),
+                    (MM_PLAIN_F32, 0, 133, 128),
+                    (MM_PLAIN_F32, 0, 6, 8),
+                    (MM_RELU2_OUT, 0, 37, 32),
+                    (MM_SCALE_OUT, 0, 37, 64),
+                    (MM_ADD_TO_Y, 0, 37, 128),
+                    (MM_RESID_ADD, MM_FLAG_GATED, 37, 64),
+                    (MM_SPLIT3_F32, 0, 20, 32),
+                ] {
+                    if mode == MM_SPLIT3_F32 && !(wt == 0 && s1 == 0) {
+                        continue;
+                    }
+                    let o0_x = upload(&gpu, &init_o0[..n * rows]);
+                    let o1_x = nan_buf(&gpu, n * rows);
+                    let o2_x = nan_buf(&gpu, n * rows);
+                    let hdr = format!("#define OP 13\n#define WFMT {wf}u\n#define W_TRANS {wt}u\n#define SPEC_BN {bn}u\n#define SINGLE_MAT {s1}u\n");
+                    let bufs_x = [&w0_b, &w1_b, &dummy, &dummy, &dummy, &dummy, &p0_b, &p1_b, &dummy, &dummy, &dummy, &dummy, &x_buf, &tab_buf, &o0_x, &o1_x, &o2_x];
+                    let pipe_x = kernels::dory2::pipe(&gpu, &hdr, &bufs_x, std::mem::size_of::<MmPush>() as u32).unwrap();
+                    let r_pc = if mode == MM_SPLIT3_F32 { [32, 64, 96, 96, 96] } else { r_arr };
+                    let pc = MmPush { n: n as u32, k: k as u32, total_rows: rows as u32, mode, tab_off: 4, flags, r: r_pc, tok0: 0 };
+                    gpu.run_items(&[Item::Dispatch3(&pipe_x, bytemuck::bytes_of(&pc), (n as u32).div_ceil(bn), (rows as u32).div_ceil(MM_BM), 1, true)], 1).unwrap();
+
+                    // Scalar reference (`Op13Engine::Scalar`; for bn=128 scalar uses bn=64).
+                    let o0_s = upload(&gpu, &init_o0[..n * rows]);
+                    let o1_s = nan_buf(&gpu, n * rows);
+                    let o2_s = nan_buf(&gpu, n * rows);
+                    let bn_s = bn.min(64);
+                    let hdr_s = format!("#define OP 13\n#define WFMT {wf}u\n#define W_TRANS {wt}u\n#define SPEC_BN {bn_s}u\n#define SINGLE_MAT {s1}u\n");
+                    let bufs_s = [&w0_b, &w1_b, &dummy, &dummy, &dummy, &dummy, &p0_b, &p1_b, &dummy, &dummy, &dummy, &dummy, &x_buf, &tab_buf, &o0_s, &o1_s, &o2_s];
+                    let pipe_s = kernels::dory2::pipe_for_engine(
+                        &gpu,
+                        &hdr_s,
+                        &bufs_s,
+                        std::mem::size_of::<MmPush>() as u32,
+                        kernels::dory2::Op13Engine::Scalar,
+                    )
+                    .unwrap();
+                    gpu.run_items(&[Item::Dispatch3(&pipe_s, bytemuck::bytes_of(&pc), (n as u32).div_ceil(bn_s), (rows as u32).div_ceil(MM_BM), 1, true)], 1).unwrap();
+
+                    let tag = format!("wf={wf} wt={wt} s1={s1} mode={mode} bn={bn} n={n}");
+                    if matches!(mode, MM_RELU2_OUT | MM_SCALE_OUT | MM_ADD_TO_Y) {
+                        let (bx, bs) = if mode == MM_ADD_TO_Y { (&o1_x, &o1_s) } else { (&o0_x, &o0_s) };
+                        let mut ux = vec![0u16; n * rows];
+                        let mut us = vec![0u16; n * rows];
+                        gpu.read_buf_at(bx, 0, bytemuck::cast_slice_mut(&mut ux)).unwrap();
+                        gpu.read_buf_at(bs, 0, bytemuck::cast_slice_mut(&mut us)).unwrap();
+                        let fx: Vec<f32> = ux.iter().map(|&b| half::f16::from_bits(b).to_f32()).collect();
+                        let fs: Vec<f32> = us.iter().map(|&b| half::f16::from_bits(b).to_f32()).collect();
+                        let d = max_abs_diff(&tag, &fx, &fs);
+                        assert!(d <= 2e-2, "{tag}: f16 max diff {d:e}");
+                    } else if mode == MM_SPLIT3_F32 {
+                        for (part, bx, bs, len) in [("p0", &o0_x, &o0_s, n * 32), ("p1", &o1_x, &o1_s, n * 32), ("p2", &o2_x, &o2_s, n * 32)] {
+                            let d = max_abs_diff(&format!("{tag}/{part}"), &read(&gpu, bx, len), &read(&gpu, bs, len));
+                            assert!(d <= 1e-2, "{tag}/{part}: max diff {d:e}");
+                        }
+                    } else {
+                        let d = max_abs_diff(&tag, &read(&gpu, &o0_x, n * rows), &read(&gpu, &o0_s, n * rows));
+                        assert!(d <= 1e-2, "{tag}: max diff {d:e}");
+                    }
+                }
+            }
+        }
     }
 }

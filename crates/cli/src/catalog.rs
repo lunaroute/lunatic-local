@@ -1212,7 +1212,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.15,
         supports_vision: false,
         supports_tp: false,
-        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot; Apple Silicon Metal, 32-lane Vulkan (AMD RDNA 3/3.5 WMMA, Intel Arc Xe2/Xe3 with the scalar prefill GEMM) & CUDA (sm_86 RTX 3090, sm_121a) NVFP4/Q8/BF16 QscLinear, no BurstEdit on CUDA, no last_loop",
+        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot; Apple Silicon Metal, Vulkan (AMD RDNA 3/3.5 16x16x16 WMMA, Intel Arc Xe2/Xe3 8x16x16 XMX) & CUDA (sm_86 RTX 3090, sm_121a) NVFP4/Q8/BF16 QscLinear, no BurstEdit on CUDA, no last_loop",
         quants: &[
             QuantEntry {
                 name: "BF16",
@@ -1220,7 +1220,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: DORY2_HW,
-                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; AMD Radeon 890M (RDNA 3.5 Vulkan, 576/576 llama.cpp parity); Intel Arc B390 (Vulkan, 48/48 steps at every loop count, 12.7-13.2 tok/s decode at K=2); CUDA engine verified on NVIDIA GB10 (sm_121a) and RTX 3090 (sm_86), 288/288 llama.cpp parity on both.",
+                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; AMD Radeon 890M (RDNA 3.5 Vulkan, 576/576 llama.cpp parity); Intel Arc B390 (Xe3 XMX Vulkan, 576/576 llama.cpp parity, 837 tok/s prefill & 13.3 tok/s decode at K=2); CUDA engine verified on NVIDIA GB10 (sm_121a) and RTX 3090 (sm_86), 288/288 llama.cpp parity on both.",
             },
             QuantEntry {
                 name: "NVFP4 (mixed)",
@@ -2024,7 +2024,7 @@ mod tests {
         assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26"));
         assert!(m.quants[0].notes.contains("AMD Radeon 890M (RDNA 3.5 Vulkan"));
         assert!(m.quants[0].notes.contains("RTX 3090 (sm_86), 288/288 llama.cpp parity on both."));
-        assert!(m.quants[0].notes.contains("Intel Arc B390 (Vulkan, 48/48 steps at every loop count"), "notes: {}", m.quants[0].notes);
+        assert!(m.quants[0].notes.contains("Intel Arc B390 (Xe3 XMX Vulkan, 576/576 llama.cpp parity"), "notes: {}", m.quants[0].notes);
         assert_eq!(m.quants.len(), 2);
         assert_eq!(m.quants[0].name, "BF16");
         assert!(!m.quants[0].recommended);

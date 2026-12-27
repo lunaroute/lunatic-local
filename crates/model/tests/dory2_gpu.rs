@@ -226,6 +226,40 @@ fn gpu_matches_cpu_chunked() {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn xmx_prefill_matches_scalar_across_quants() {
+    let Some(gpu) = maybe_gpu() else { return };
+    if gpu.coopmat.f16_m != 8 {
+        eprintln!("skip: not an 8x16x16 F16 cooperative-matrix device (f16_m={})", gpu.coopmat.f16_m);
+        return;
+    }
+    assert!(kernels::dory2::use_dory2_xmx(&gpu), "engine must select XMX prefill GEMM on f16_m=8");
+    let t = toy();
+    // 140 tokens (within `t.cfg.n_ctx_train`) exercises multi-tile prefill (`BN=64` x 2 + `BN=16` tail
+    // on the toy, and `BN=128` + `BN=16` on real shapes) alongside a 20-token single-tile prefill,
+    // compared against `chunk = 1` exact `M = 1` GEMV stepping (`OP 12` + `OP 14/15`, zero process-env mutation).
+    let long_ids = toks(140, 3);
+    for quant in [model::dory2::Dory2Quant::Bf16, model::dory2::Dory2Quant::Q8_0, model::dory2::Dory2Quant::Q4_1] {
+        for ids in [&prompt()[..], &long_ids[..]] {
+            let pf_opts = Dory2Opts { ctx: t.cfg.n_ctx_train, ..opts(2, 4, 256) };
+            let step_opts = Dory2Opts { ctx: t.cfg.n_ctx_train, ..opts(2, 4, 1) };
+            let xmx = Dory2Gpu::new_with_quant(&gpu, &t.g, &t.sc, pf_opts, quant)
+                .unwrap()
+                .prefill(&gpu, ids)
+                .unwrap();
+            let exact_step = Dory2Gpu::new_with_quant(&gpu, &t.g, &t.sc, step_opts, quant)
+                .unwrap()
+                .prefill(&gpu, ids)
+                .unwrap();
+            let d = max_abs_diff(&xmx, &exact_step);
+            println!("xmx prefill vs exact step quant={quant:?} n={}: max abs diff {d:.3e}", ids.len());
+            assert!(d <= 2e-2, "quant={quant:?} n={} XMX prefill vs step diff {d:e}", ids.len());
+            assert_eq!(argmax(&xmx), argmax(&exact_step), "quant={quant:?} n={} argmax differs", ids.len());
+        }
+    }
+}
+
 #[test]
 fn chunk_one_is_stepping() {
     let Some(gpu) = maybe_gpu() else { return };

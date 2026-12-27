@@ -2301,32 +2301,33 @@ Correctness is pinned against NVIDIA's llama.cpp fixtures (`576/576` teacher-for
 
 ### Dory 2.0 4B (`dory2`) on Intel Arc Xe3 Vulkan (Arc B390 / Panther Lake)
 
-The same GLSL Dory engine (`crates/vk/shaders/dory2.comp`) on an Intel Core Ultra X7 358H / Arc B390 iGPU
+The GLSL Dory engine (`crates/vk/shaders/dory2.comp`) on an Intel Core Ultra X7 358H / Arc B390 iGPU
 (Framework Laptop 13 Pro, 30.9 GiB LPDDR5x, ANV Vulkan 1.4, `--ctx 4096`, temperature 0, HTTP
-`/v1/chat/completions`). The kernels need only 32-lane subgroups, which ANV provides through
-`subgroupSizeControl`, so Intel runs the RDNA engine's scalar decode path unchanged. The cooperative-matrix
-prefill GEMM is **not** used: its `DORY2_WMMA` shader is written for RDNA's 16×16×16 F16 fragments, while
-Intel's XMX tile is 8×16×16, and selecting it on Intel computed garbage (`max abs diff 3.4`) without an
-error. The engine now selects it only on a 16×16×16 tile (`kernels::dory2::use_dory2_wmma`, pinned by a
-CPU-only unit test); Intel keeps the scalar f32 tiled GEMM. Measured with `tools/dory2_reference/bench.py`,
-900-token fixture prompt, 128 streamed tokens, three runs per cell:
+`/v1/chat/completions`). Non-matrix ops and `M = 1` decode use 32-lane subgroups (`subgroupSizeControl`),
+while batched prefill (`OP 13`, `DORY2_XMX`, selected when `coopmat.f16_m == 8`) dispatches native
+**8×16×16 F16 Intel XMX** cooperative-matrix pipelines over 16-lane (`SIMD16`) subgroups (`BM=64,
+BN=128, WG=256` with `RM=2, CN=2`, zero-transpose `ColumnMajor` loads on `[K, M]` `ffn_down` with zero
+extra VRAM, and shuffle-free 32-bit `packHalf2x16` stores; `W_TRANS=0 && BN=8` reuses the 32-lane
+streaming K-major batched GEMV for `BurstEdit` verify, and `DORY2_NO_XMX=1` forces the scalar f32
+fallback). Measured with `tools/dory2_reference/bench.py`, 900-token fixture prompt, 128 streamed
+tokens, three runs per cell:
 
-| Loops | Decode | Prefill | 900-tok TTFT |
-| ---: | ---: | ---: | ---: |
-| 1 | `18.5 tok/s` (`15.8–18.7`) | `115 tok/s` | `7.8 s` |
-| 2 | `13.1 tok/s` | `87.5 tok/s` | `10.3 s` |
-| 4 | `7.9 tok/s` | `50 tok/s` | `17.9 s` |
+| Precision (`--ctx 4096` memory) | Loops | Prefill (`900`-tok) | Decode | 900-tok TTFT | `BurstEdit` (`"prediction"`, K=2) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `bf16` (`8.31 GiB`) | 1 / 2 / 4 | **`1,181` / `837` / `519 tok/s`** | **`19.0` / `13.3` / `8.3 tok/s`** | `0.76` / `1.08` / `1.73 s` | **`55.2 tok/s`** |
+| `--quant q8_0` (`4.47 GiB`) | 1 / 2 / 4 | **`1,222` / `842` / `518 tok/s`** | **`30.4` / `21.2` / `13.3 tok/s`** | `0.74` / `1.07` / `1.74 s` | **`72.3 tok/s`** |
+| `--quant q4_1` (`3.19 GiB`) | 1 / 2 / 4 | **`1,269` / `876` / `539 tok/s`** | **`43.0` / `30.8` / `19.6 tok/s`** | `0.71` / `1.03` / `1.67 s` | **`91.1 tok/s`** |
 
-Decode is ahead of the Radeon 890M (`13.3` / `9.4` / `5.9 tok/s`) and the Apple M4 (`13.7 tok/s`, `bf16`,
-2 loops): single-token decode is bandwidth-bound and the scalar GEMV is at the memory floor. Prefill is
-~5–6× behind the 890M (`785` / `535` / `328 tok/s`), whose 16×16×16 WMMA GEMM this GPU's XMX units do not
-yet replace. The llama.cpp Vulkan comparison of the AMD section was not run here (NVIDIA's fork is not on
-this machine; stock `llama.cpp` does not load `dory2`).
+XMX prefill is **`9.6–10.3×` faster** than the scalar f32 fallback (`115` / `87.5` / `50.4 tok/s` on
+`bf16`), outperforming both the Radeon 890M (`785` / `535` / `328 tok/s` `bf16`) and the 16 GB Apple
+M4 (`525` / `360` / `221 tok/s` `bf16`) across every precision and loop count, while also leading on
+plain decode and `BurstEdit`. The llama.cpp Vulkan comparison of the AMD section was not run here
+(NVIDIA's fork is not on this machine; stock `llama.cpp` does not load `dory2`).
 
 Correctness is pinned against NVIDIA's llama.cpp fixtures on the real checkpoint
-(`NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf`, 8.31 GiB at 4K context): `48/48` steps at every loop count,
-worst `|logprob|` error `0.0009`–`0.021` (RDNA 890M `0.019`, GB10 `0.0099`), and `cargo test -p model
---test dory2_gpu` passes `29/29` (7 failed before the gate).
+(`NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf`, 8.31 GiB at 4K context): **`576/576` teacher-forced
+tokens exact at 1–4 loops** (`12 × 48`, worst `|logprob|` error vs CPU `0.00441`, vs fixture `0.02259`),
+plus `cargo test -p model --test dory2_gpu` (`30/30`) and `xmx_op13_all_formats_layouts_and_epilogues_match_scalar`.
 
 
 ## Development & Testing
