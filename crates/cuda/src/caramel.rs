@@ -262,6 +262,14 @@ impl CaramelVocoderCuda {
     }
 
     fn decode_chunk(&self, chunk: &[f32], frames: usize, out: &mut Vec<f32>) -> Result<()> {
+        let res = self.decode_chunk_inner(chunk, frames, out);
+        if res.is_err() {
+            let _ = self.stream.synchronize();
+        }
+        res
+    }
+
+    fn decode_chunk_inner(&self, chunk: &[f32], frames: usize, out: &mut Vec<f32>) -> Result<()> {
         self.arena.write(self.buf_a * 4, bytemuck::cast_slice(chunk))?;
 
         // in0: depthwise k=7 on 64 ch (buf_a -> buf_b), update hist_in
@@ -624,7 +632,7 @@ fn load_voice(ctx: &Context, w: &CaramelWeights, voice: usize, n_base: usize, n_
     let bv = transpose_kv("bv", n_base)?;
     let rk = transpose_kv("rk", n_res)?;
     let rv = transpose_kv("rv", n_res)?;
-    let ref_vec: Vec<f64> = w.voice_tensor(voice, "vec")?.as_f32()?.iter().map(|&v| v as f64).collect();
+    let ref_vec = model::caramel::score::reference_vector(&w.voice_tensor(voice, "vec")?.as_f32()?);
     Ok(VoicePrefix { ref_len, bk, bv, rk, rv, ref_vec })
 }
 
@@ -915,12 +923,18 @@ impl CaramelCuda {
         Ok(())
     }
 
+    fn voice(&self, idx: usize) -> Result<&VoicePrefix> {
+        self.voices
+            .get(idx)
+            .ok_or_else(|| anyhow::anyhow!("voice index {idx} out of range (have {})", self.voices.len()))
+    }
+
     /// Run prefill for `text_ids` on voice `voice`, replicating `lm_h`, `res_h`, and KV caches to `b` takes.
     fn prefill(&mut self, text_ids: &[u32], voice: usize, b: usize, plan: &Plan) -> Result<()> {
         let cfg = self.weights.cfg.clone();
         let l = text_ids.len();
         ensure!(l >= 1 && l <= MAX_ROWS, "text length {l} out of 1..={MAX_ROWS}");
-        let ref_len = self.voices[voice].ref_len;
+        let ref_len = self.voice(voice)?.ref_len;
         let cache_len = plan.cache_len;
         let hidden = cfg.backbone.hidden_size;
         let inter = cfg.backbone.intermediate_size;
@@ -1302,9 +1316,16 @@ impl CaramelCuda {
     }
 
     fn prepare_request(&mut self, req: &CaramelRequest, b: usize, noise: &[Vec<f32>]) -> Result<(Plan, FlowSchedule)> {
+        let res = self.prepare_request_inner(req, b, noise);
+        if res.is_err() {
+            let _ = self.stream.synchronize();
+        }
+        res
+    }
+
+    fn prepare_request_inner(&mut self, req: &CaramelRequest, b: usize, noise: &[Vec<f32>]) -> Result<(Plan, FlowSchedule)> {
         ensure!((2..=64).contains(&req.steps), "steps must be in 2..=64, got {}", req.steps);
-        ensure!(req.voice < self.voices.len(), "voice index {} out of range", req.voice);
-        let ref_len = self.voices[req.voice].ref_len;
+        let ref_len = self.voice(req.voice)?.ref_len;
         let plan = plan_request(req.text_ids.len(), ref_len, req.max_patches, self.weights.cfg.max_length)?;
         let sched = tables::guidance_schedule(req.steps, &req.schedule)?;
 
@@ -1342,34 +1363,41 @@ impl CaramelCuda {
         Ok((plan, sched))
     }
 
-    fn run_one_patch(&mut self, b: usize, cap: usize, steps: usize, zero: usize, cache_len: usize, pos: usize, patch: usize) -> Result<([f32; 8], f64, f64)> {
+    fn run_one_patch(&mut self, b: usize, cap: usize, steps: usize, zero: usize, cache_len: usize, pos: usize, patch: usize, copy_patch: bool) -> Result<([f32; 8], f64, f64)> {
         let aux_u32: &mut [u32] = bytemuck::cast_slice_mut(self.sc.h_aux.host_slice_mut());
         aux_u32[AUX_POS as usize] = pos as u32;
         aux_u32[AUX_PATCH as usize] = patch as u32;
-        copy_uva_async(self.sc.d_aux.ptr(), self.sc.h_aux.ptr(), 8, &self.stream)?;
-
-        self.ev0.record(&self.stream)?;
-        if let Some(g) = &self.graphs {
-            g.flow_all.launch(&self.stream)?;
-        } else {
-            self.enqueue_flow_all(b, cap, steps, zero)?;
+        let res = (|| -> Result<([f32; 8], f64, f64)> {
+            copy_uva_async(self.sc.d_aux.ptr(), self.sc.h_aux.ptr(), 8, &self.stream)?;
+            self.ev0.record(&self.stream)?;
+            if let Some(g) = &self.graphs {
+                g.flow_all.launch(&self.stream)?;
+            } else {
+                self.enqueue_flow_all(b, cap, steps, zero)?;
+            }
+            self.ev1.record(&self.stream)?;
+            if let Some(g) = &self.graphs {
+                g.ar.launch(&self.stream)?;
+            } else {
+                self.enqueue_ar(b, cap, cache_len)?;
+            }
+            self.ev2.record(&self.stream)?;
+            copy_uva_async(self.sc.h_stop.ptr(), self.sc.stop_logits.ptr(), b * 2 * 4, &self.stream)?;
+            if copy_patch {
+                copy_uva_async(self.sc.h_patch.ptr(), self.sc.x.ptr(), b * 256 * 4, &self.stream)?;
+            }
+            self.stream.synchronize()?;
+            let flow_ms = self.ev1.elapsed_ms(&self.ev0)? as f64;
+            let lm_ms = self.ev2.elapsed_ms(&self.ev1)? as f64;
+            let mut logits = [0f32; 8];
+            let src: &[f32] = bytemuck::cast_slice(self.sc.h_stop.host_slice());
+            logits[..b * 2].copy_from_slice(&src[..b * 2]);
+            Ok((logits, flow_ms, lm_ms))
+        })();
+        if res.is_err() {
+            let _ = self.stream.synchronize();
         }
-        self.ev1.record(&self.stream)?;
-        if let Some(g) = &self.graphs {
-            g.ar.launch(&self.stream)?;
-        } else {
-            self.enqueue_ar(b, cap, cache_len)?;
-        }
-        self.ev2.record(&self.stream)?;
-        copy_uva_async(self.sc.h_stop.ptr(), self.sc.stop_logits.ptr(), b * 2 * 4, &self.stream)?;
-        self.stream.synchronize()?;
-        let flow_ms = self.ev1.elapsed_ms(&self.ev0)? as f64;
-        let lm_ms = self.ev2.elapsed_ms(&self.ev1)? as f64;
-
-        let mut logits = [0f32; 8];
-        let src: &[f32] = bytemuck::cast_slice(self.sc.h_stop.host_slice());
-        logits[..b * 2].copy_from_slice(&src[..b * 2]);
-        Ok((logits, flow_ms, lm_ms))
+        res
     }
 
     fn run_takes(&mut self, req: &CaramelRequest, b: usize, noise: &[Vec<f32>]) -> Result<(Vec<(Vec<f32>, bool)>, CaramelTiming)> {
@@ -1391,7 +1419,7 @@ impl CaramelCuda {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 bail!("deadline exceeded");
             }
-            let (logits, fm, lm) = self.run_one_patch(b, plan.cap, req.steps, sched.zero, plan.cache_len, plan.prefix_len + i, i)?;
+            let (logits, fm, lm) = self.run_one_patch(b, plan.cap, req.steps, sched.zero, plan.cache_len, plan.prefix_len + i, i, false)?;
             flow_ms += fm;
             lm_ms += lm;
             for k in 0..b {
@@ -1426,7 +1454,7 @@ impl CaramelCuda {
 
     fn generate_inner(&mut self, req: &CaramelRequest) -> Result<(Vec<(Vec<f32>, bool)>, Vec<DecodedTake>, CaramelTiming, usize)> {
         let b = req.best_of.clamp(1, MAX_TAKES);
-        let ref_len = self.voices[req.voice].ref_len;
+        let ref_len = self.voice(req.voice)?.ref_len;
         let plan = plan_request(req.text_ids.len(), ref_len, req.max_patches, self.weights.cfg.max_length)?;
         let noise = inject_or_draw_noise(req.seed, b, plan.cap, None);
         let (takes, mut timing) = self.run_takes(req, b, &noise)?;
@@ -1487,7 +1515,7 @@ impl CaramelCuda {
             steps: if req.steps == 0 { 7 } else { req.steps },
             ..req.clone()
         };
-        let ref_len = self.voices[one.voice].ref_len;
+        let ref_len = self.voice(one.voice)?.ref_len;
         let plan = plan_request(one.text_ids.len(), ref_len, one.max_patches, self.weights.cfg.max_length)?;
         let noise = inject_or_draw_noise(one.seed, 1, plan.cap, None);
         let (plan, sched) = self.prepare_request(&one, 1, &noise)?;
@@ -1514,11 +1542,9 @@ impl CaramelCuda {
                 stop = CaramelStop::Deadline;
                 break;
             }
-            let (logits, fm, lm) = self.run_one_patch(1, plan.cap, one.steps, sched.zero, plan.cache_len, plan.prefix_len + i, i)?;
+            let (logits, fm, lm) = self.run_one_patch(1, plan.cap, one.steps, sched.zero, plan.cache_len, plan.prefix_len + i, i, true)?;
             flow_ms += fm;
             lm_ms += lm;
-            copy_uva_async(self.sc.h_patch.ptr(), self.sc.x.ptr(), 256 * 4, &self.stream)?;
-            self.stream.synchronize()?;
             let patch_slice: &[f32] = bytemuck::cast_slice(&self.sc.h_patch.host_slice()[..256 * 4]);
             pending.extend_from_slice(patch_slice);
 
@@ -1564,7 +1590,7 @@ impl CaramelCuda {
     #[doc(hidden)]
     pub fn debug_prefill(&mut self, ids: &[u32], voice: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         self.ctx.bind()?;
-        let ref_len = self.voices[voice].ref_len;
+        let ref_len = self.voice(voice)?.ref_len;
         let plan = plan_request(ids.len(), ref_len, 0, self.weights.cfg.max_length)?;
         self.prefill(ids, voice, 1, &plan)?;
         self.stream.synchronize()?;

@@ -177,8 +177,8 @@ fn c2_bf16_gemv_hmma_and_splitk_match_cpu() -> Result<()> {
     Ok(())
 }
 
-/// Non-ignored parity for fused `c2_local_rope_attn`, `c2_lm_prefill_*`, `c2_lm_rope_kv_attn_decode`,
-/// `c2_flow_update`, `c2_fsq_inplace`, and the 4 pure-FP32 vocoder kernels (`c2_voc_*`).
+/// Non-ignored parity for fused `c2_local_rope_attn`, `c2_lm_rope_kv_attn_decode` (`B=2`, `use_rope=0|1`),
+/// `c2_flow_update`, `c2_fsq_inplace`, and vocoder `c2_voc_gemm_32x64` (`ConvTranspose1d`).
 #[test]
 fn c2_attn_flow_and_vocoder_kernels_match_cpu() -> Result<()> {
     if !has_cuda_gpu() {
@@ -305,6 +305,125 @@ fn c2_attn_flow_and_vocoder_kernels_match_cpu() -> Result<()> {
         eprintln!("c2_voc_gemm_32x64 conv_t: max_err={max_err:.3e}");
         assert!(max_err < 1e-5, "c2_voc_gemm_32x64 conv_t: {max_err:e}");
     }
+
+    // 3. Fused LM decode RoPE + KV write + causal GQA-8 attention (B=2, pos=7, use_rope=1 & 0)
+    for use_rope in [0u32, 1u32] {
+        let (b, cache_len, pos) = (2usize, 16usize, 7usize);
+        let qkv: Vec<f32> = (0..b * 2560).map(|_| rng.next_f32() * 0.3).collect();
+        let mut kc: Vec<f32> = (0..b * cache_len * 256).map(|_| rng.next_f32() * 0.3).collect();
+        let mut vc: Vec<f32> = (0..b * cache_len * 256).map(|_| rng.next_f32() * 0.3).collect();
+        let (cos, sin) = model::caramel::tables::rope_table(32, 128, 10000.0, &[1.0; 64])?;
+        let dqkv = up_f32(&ctx, &qkv)?;
+        let dkc = up_f32(&ctx, &kc)?;
+        let dvc = up_f32(&ctx, &vc)?;
+        let dcos = up_f32(&ctx, &cos)?;
+        let dsin = up_f32(&ctx, &sin)?;
+        let dout = DeviceBuffer::alloc(&ctx, b * 2048 * 4)?;
+        let aux = [pos as u32, 0, 0, 0];
+        let daux = DeviceBuffer::alloc(&ctx, 16)?;
+        daux.write(0, bytemuck::cast_slice(&aux))?;
+        let mut args = TtsOpArgs {
+            b0: dqkv.ptr(), b1: dkc.ptr(), b2: dvc.ptr(),
+            b3: dcos.ptr(), b4: dsin.ptr(), b5: dout.ptr(), b6: daux.ptr(),
+            a0: b as u32, a1: cache_len as u32, a2: use_rope, a3: 0,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch("c2_lm_rope_kv_attn_decode", &LaunchConfig::new([2, b as u32, 1], [256, 1, 1], &stream), &mut args)?;
+        }
+        stream.synchronize()?;
+        let got = read_f32(&dout, b * 2048)?;
+        let scale = 1.0f32 / 128.0f32.sqrt();
+        let rope = |v: &[f32]| -> [f32; 128] {
+            let mut o = [0f32; 128];
+            for d in 0..64 {
+                if use_rope != 0 {
+                    let (c, s) = (cos[pos * 128 + d], sin[pos * 128 + d]);
+                    o[d] = v[d] * c - v[d + 64] * s;
+                    o[d + 64] = v[d + 64] * c + v[d] * s;
+                } else {
+                    o[d] = v[d];
+                    o[d + 64] = v[d + 64];
+                }
+            }
+            o
+        };
+        let mut max_err = 0f32;
+        for take in 0..b {
+            for kh in 0..2 {
+                let kbase = take * 2560 + 2048 + kh * 128;
+                let vbase = take * 2560 + 2304 + kh * 128;
+                let rk = rope(&qkv[kbase..kbase + 128]);
+                let dst = (take * cache_len + pos) * 256 + kh * 128;
+                kc[dst..dst + 128].copy_from_slice(&rk);
+                vc[dst..dst + 128].copy_from_slice(&qkv[vbase..vbase + 128]);
+            }
+            for qh in 0..16 {
+                let kh = qh / 8;
+                let q = rope(&qkv[take * 2560 + qh * 128..take * 2560 + (qh + 1) * 128]);
+                let mut sc = vec![0f32; pos + 1];
+                let mut mx = f32::NEG_INFINITY;
+                for j in 0..=pos {
+                    let ko = (take * cache_len + j) * 256 + kh * 128;
+                    let d: f32 = (0..128).map(|i| q[i] * kc[ko + i]).sum::<f32>() * scale;
+                    sc[j] = d;
+                    mx = mx.max(d);
+                }
+                let mut sum = 0f32;
+                for s in &mut sc { *s = (*s - mx).exp(); sum += *s; }
+                for d in 0..128 {
+                    let mut want = 0f32;
+                    for j in 0..=pos {
+                        let vo = (take * cache_len + j) * 256 + kh * 128;
+                        want += (sc[j] / sum) * vc[vo + d];
+                    }
+                    max_err = max_err.max((want - got[take * 2048 + qh * 128 + d]).abs());
+                }
+            }
+        }
+        eprintln!("c2_lm_rope_kv_attn_decode use_rope={use_rope}: max_err={max_err:.3e}");
+        assert!(max_err < 1e-5, "c2_lm_rope_kv_attn_decode use_rope={use_rope}: {max_err:e}");
+    }
+
+    // 4. c2_flow_update & c2_fsq_inplace
+    {
+        let b = 2usize;
+        let x: Vec<f32> = (0..b * 256).map(|_| rng.next_f32()).collect();
+        let vel: Vec<f32> = (0..2 * b * 256).map(|_| rng.next_f32()).collect();
+        let sched = [1.5f32, 0.1f32];
+        let dx = up_f32(&ctx, &x)?;
+        let dvel = up_f32(&ctx, &vel)?;
+        let dsched = up_f32(&ctx, &sched)?;
+        let mut fa = TtsOpArgs { b0: dx.ptr(), b1: dvel.ptr(), b2: dsched.ptr(), a0: b as u32, a1: 0, ..Default::default() };
+        unsafe { kernels.launch("c2_flow_update", &LaunchConfig::new([b as u32, 1, 1], [256, 1, 1], &stream), &mut fa)?; }
+        stream.synchronize()?;
+        let got = read_f32(&dx, b * 256)?;
+        let mut max_err = 0f32;
+        for take in 0..b {
+            let pos = &vel[take * 256..(take + 1) * 256];
+            let neg = &vel[(b + take) * 256..(b + take + 1) * 256];
+            let pn: f32 = pos.iter().zip(neg).map(|(a, c)| a * c).sum();
+            let nn: f32 = neg.iter().map(|c| c * c).sum();
+            let st = pn / (nn + 1e-8);
+            for i in 0..256 {
+                let base = neg[i] * st;
+                let want = x[take * 256 + i] - sched[1] * (base + sched[0] * (pos[i] - base));
+                max_err = max_err.max((want - got[take * 256 + i]).abs());
+            }
+        }
+        assert!(max_err < 1e-5, "c2_flow_update: {max_err:e}");
+
+        let fx_in: Vec<f32> = (0..512).map(|_| rng.next_f32() * 3.0).collect();
+        let dfx = up_f32(&ctx, &fx_in)?;
+        let mut qa = TtsOpArgs { b0: dfx.ptr(), a0: 512, f0: 9.0, ..Default::default() };
+        unsafe { kernels.launch("c2_fsq_inplace", &LaunchConfig::new([2, 1, 1], [256, 1, 1], &stream), &mut qa)?; }
+        stream.synchronize()?;
+        let got_q = read_f32(&dfx, 512)?;
+        for (&inp, &g) in fx_in.iter().zip(&got_q) {
+            let want = model::caramel::tables::rounds_to_bf16(((inp.tanh() * 9.0).round() / 9.0).clamp(-1.0, 1.0));
+            assert_eq!(g, want, "c2_fsq_inplace mismatch on {inp}");
+        }
+    }
     Ok(())
 }
 
@@ -354,17 +473,20 @@ fn cuda_vocoder_matches_mlx_reference_and_streams_bit_identically() -> Result<()
     );
     assert!(snr > 110.0, "CUDA vocoder SNR {snr:.2} dB < 110 dB");
 
-    // Streaming chunk = 8 frames (2 patches = 320 ms) must match buffered decode bit-identically.
-    voc.reset_state()?;
-    let mut streamed = Vec::with_capacity(buf_wav.len());
-    for chunk in patches.chunks(8 * 64) {
-        let part = voc.decode(chunk, true)?;
-        streamed.extend_from_slice(&part);
+    // Streaming chunk = 8 frames (l >= pad) AND chunk = 4 frames (exercises l < pad history shift!)
+    // must both match buffered decode bit-identically.
+    for chunk_frames in [8usize, 4usize] {
+        voc.reset_state()?;
+        let mut streamed = Vec::with_capacity(buf_wav.len());
+        for chunk in patches.chunks(chunk_frames * 64) {
+            let part = voc.decode(chunk, true)?;
+            streamed.extend_from_slice(&part);
+        }
+        assert_eq!(streamed.len(), buf_wav.len());
+        let max_diff = streamed.iter().zip(&buf_wav).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        eprintln!("CUDA vocoder stream (chunk={chunk_frames}) vs buffered max_diff = {max_diff:.3e}");
+        assert_eq!(max_diff, 0.0, "streaming vocoder chunk={chunk_frames} must match buffered bit-identically");
     }
-    assert_eq!(streamed.len(), buf_wav.len());
-    let max_diff = streamed.iter().zip(&buf_wav).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    eprintln!("CUDA vocoder stream vs buffered max_diff = {max_diff:.3e}");
-    assert_eq!(max_diff, 0.0, "streaming vocoder must match buffered bit-identically");
     Ok(())
 }
 

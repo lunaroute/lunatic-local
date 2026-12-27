@@ -209,8 +209,8 @@ __device__ __forceinline__ void c2_bf16_gemm_hmma_impl(const TtsOpArgs& p) {
     const float* x_f = reinterpret_cast<const float*>(p.b0);
     const uint16_t* w_bf = reinterpret_cast<const uint16_t*>(p.b1);
 
-    __shared__ uint16_t As[2][BM][STRIDE];
-    __shared__ uint16_t Bs[2][BN][STRIDE];
+    __shared__ alignas(16) uint16_t As[2][BM][STRIDE];
+    __shared__ alignas(16) uint16_t Bs[2][BN][STRIDE];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
