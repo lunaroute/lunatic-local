@@ -794,7 +794,7 @@ impl GlimmerScratch {
         let max_in_dim = h.max(q_dim).max(n_ff);
         let max_out_dim = qkvg_dim.max(2 * n_ff).max(h);
         let (_, vocab) = local.vocab_range(cfg);
-        let head_parts_cap = vocab.div_ceil(64).max(GLIMMER_HEAD_PARTS);
+        let head_parts_cap = (vocab.div_ceil(128) * 2).max(GLIMMER_HEAD_PARTS);
         let verify_cap = GLIMMER_MAX_VERIFY_M.max(1);
         let head_rows_cap = GLIMMER_MAX_BURST_M.max(verify_cap).max(extra_head_rows);
         let max_rows = max_rows.max(head_rows_cap);
@@ -900,8 +900,6 @@ struct GlimmerMultiSlotPool {
     slot_pages: Vec<Vec<i32>>,
     slot_pos: Vec<usize>,
     last_avg_emit_x10: u32,
-    batch_spec_round: u32,
-    batch_probe_sum_x10: u32,
     batch_locked_tree_v: u8,
     host_page_table: Vec<i32>,
     d_page_table: DeviceBuffer,
@@ -1011,8 +1009,6 @@ impl GlimmerMultiSlotPool {
             slot_pages: vec![Vec::new(); n_slots],
             slot_pos: vec![0usize; n_slots],
             last_avg_emit_x10: 75,
-            batch_spec_round: 0,
-            batch_probe_sum_x10: 0,
             batch_locked_tree_v: 0,
             host_page_table,
             d_page_table,
@@ -5954,8 +5950,6 @@ impl GlimmerCuda {
                 });
             let ms = self.mslot.as_mut().expect("mslot");
             ms.last_avg_emit_x10 = if thinking_open_batch { 55 } else { 75 };
-            ms.batch_spec_round = 0;
-            ms.batch_probe_sum_x10 = 0;
             ms.batch_locked_tree_v = if thinking_open_batch { 12 } else { 16 };
             let mp = ms.max_pages_per_slot;
             for &(sl, _, _) in reqs {

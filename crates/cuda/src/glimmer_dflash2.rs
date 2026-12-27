@@ -412,14 +412,10 @@ impl Df2QscShortlist {
         succ_bf16: &[u8],
         rank: usize,
     ) -> Result<Option<Self>> {
-        // On 128 GB integrated GB10 (`Sm121a`), widen the default shortlist to `102,400` rows (`98,304` static
-        // + `4,096` dynamic ring); on `>= 30 GiB` discrete GPUs use `81,920`, else `49,152`.
+        // On `>= 30 GiB` GPUs / UMA (including 128 GB integrated GB10 `Sm121a`), use `81,920` rows
+        // (`77,824` static + `4,096` dynamic ring), else `49,152`.
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        let is_uma_sm121a =
-            matches!(ctx.device().sm(), Ok(Sm::Sm121a)) && matches!(ctx.device().is_integrated(), Ok(true));
-        let default_sl = if is_uma_sm121a && total_vram >= 48 * (1usize << 30) {
-            81_920
-        } else if total_vram >= 30 * (1usize << 30) {
+        let default_sl = if total_vram >= 30 * (1usize << 30) {
             81_920
         } else {
             DF2_DEFAULT_SHORTLIST
@@ -2500,7 +2496,6 @@ impl GlimmerDFlash2Cuda {
     /// Enqueue a zero-sync `16`-, `32`-, `48`-, or `64`-node best-first DFlash-2 tree proposal directly into
     /// target `dst_tokens_ptr` (`[tree_nodes] u32`) and `dst_frame_ptr` (`frame[2] == 1` or `2`).
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_propose_tree_block(
         &mut self,
         kernels: &Kernels,
@@ -3766,15 +3761,7 @@ impl GlimmerDFlash2Cuda {
             None => (target_w_out, 0u64, target_w_out.rows),
         };
         let allow_w4a4_head = Self::allow_w4a4_head(kernels.sm);
-        let fp16_head = total_m >= 128
-            && allow_w4a4_head
-            && lm_is_rep
-            && !need_q8
-            && (sl_len & 127) == 0
-            && self.cfg.logit_scale > 0.0
-            && env_flag("LUNATIC_DF2_FP16_HEAD");
-        let bf16_head = !fp16_head
-            && total_m >= 128
+        let bf16_head = total_m >= 128
             && allow_w4a4_head
             && lm_is_rep
             && !need_q8
@@ -3788,8 +3775,8 @@ impl GlimmerDFlash2Cuda {
             if need_q8 { self.d_blk_xn_ds.ptr() } else { 0 },
             self.d_logits.ptr(),
             total_m,
-            if fp16_head { 8 } else if bf16_head { 0 } else { 1 },
-            if fp16_head { self.cfg.logit_scale } else { 0.0 },
+            if bf16_head { 0 } else { 1 },
+            0.0,
             0,
             allow_w4a4_head,
             sk_scratch,
@@ -3824,9 +3811,8 @@ impl GlimmerDFlash2Cuda {
             i1: sl_len as i32,
             i2: n_chunks as i32,
             i3: top_k,
-            i4: (block_w as i32)
-                | if fp16_head { 0x20000 } else if bf16_head { 0x10000 } else { 0 },
-            f0: if fp16_head { 1.0 } else { self.cfg.logit_scale },
+            i4: (block_w as i32) | if bf16_head { 0x10000 } else { 0 },
+            f0: self.cfg.logit_scale,
             f1: self.cfg.final_logit_softcapping,
             ..Default::default()
         };

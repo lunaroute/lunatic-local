@@ -5405,7 +5405,10 @@ pub fn drain_generation_queue(
             // when `q == 1`, up to `2.5 ms` if peers are actively arriving) so a 16-stream wave
             // enters `prefill_ragged_slots` together instead of staggering Slot 0 on `c = 1`.
             let init_len = {
-                let q = queue.lock().unwrap();
+                let mut q = queue.lock().unwrap();
+                for line in prune_gone_lines(&mut q, unix_ms()) {
+                    eprintln!("{line}");
+                }
                 if q.is_empty() || q.len() >= max_slots || q.iter().any(|r| r.mm.is_some()) {
                     0
                 } else {
@@ -5416,15 +5419,16 @@ pub fn drain_generation_queue(
                 let mut prev_len = init_len;
                 let mut quiet_polls = 0usize;
                 for poll in 0..50 {
-                    std::thread::sleep(std::time::Duration::from_micros(if prev_len < 2 { 350 } else { 500 }));
+                    std::thread::sleep(std::time::Duration::from_micros(if prev_len < 2 { 400 } else { 500 }));
                     let cur_len = queue.lock().unwrap().len();
                     if cur_len >= max_slots {
                         break;
                     }
                     if cur_len < 2 {
-                        // Solo request: wait at most ~1.05 ms (3 x 350 us) for a concurrent peer
-                        // (e.g. Python ThreadPoolExecutor + 170-tok chat tokenize) before running c=1.
-                        if poll >= 2 {
+                        // Solo request on a multi-slot server: wait up to ~2.8 ms (7 x 400 us)
+                        // for a concurrent peer (e.g. Python ThreadPoolExecutor GIL + tokenize)
+                        // so a 16-stream burst never splits 1 (c=1) + 15 (waiting 3.8s).
+                        if poll >= 6 {
                             break;
                         }
                         continue;
@@ -6171,7 +6175,10 @@ pub fn drain_generation_queue(
                         }
                     }
                     if !deferred_finals.is_empty() {
-                        if next_active.is_empty() && deferred_finals.iter().any(|(_, lt, _)| lt.is_some()) {
+                        if next_active.is_empty()
+                            && deferred_finals.iter().any(|(_, lt, _)| lt.is_some())
+                            && queue.lock().unwrap().is_empty()
+                        {
                             std::thread::sleep(std::time::Duration::from_millis(4));
                         }
                         let mut to_reset = Vec::with_capacity(deferred_finals.len());

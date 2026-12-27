@@ -526,14 +526,23 @@ pub fn read_glimmer_hf_ffn_down_input_scales(dir: &Path, n_layer: usize) -> Opti
     let st = Safetensors::open_dir(dir).ok()?;
     let mut out = Vec::with_capacity(n_layer);
     for il in 0..n_layer {
-        let name = format!("model.layers.{il}.mlp.down_proj.input_scale");
-        let hdr = headers.get(&name)?;
+        let global_name = format!("model.layers.{il}.mlp.down_proj.input_global_scale");
+        let scale_name = format!("model.layers.{il}.mlp.down_proj.input_scale");
+        let (hdr, invert) = if compressed_tensors {
+            if let Some(h) = headers.get(&global_name) {
+                (h, true)
+            } else {
+                (headers.get(&scale_name)?, false)
+            }
+        } else {
+            (headers.get(&scale_name)?, false)
+        };
         let raw = st.read_f32(&hdr.raw).ok()?;
         let &v = raw.first()?;
         if !v.is_finite() || v <= 0.0 {
             return None;
         }
-        out.push(if compressed_tensors { 1.0 / v } else { v });
+        out.push(if invert { 1.0 / v } else { v });
     }
     Some(out)
 }

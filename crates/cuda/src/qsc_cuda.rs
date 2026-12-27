@@ -2561,6 +2561,7 @@ impl QscLinear {
                                 ("qsc_gemm_nvfp4_w4a4_rep_smallm48_sm120", gn48, 96u32)
                             } else if m <= 32
                                 && allow_smallm64
+                                && (mode & 0xFF) != 3
                                 && crate::runner::env_flag("LUNATIC_W4A4_SMALLM32X32")
                             {
                                 ("qsc_gemm_nvfp4_w4a4_rep_smallm32x32_sm120", gn32, 128u32)
@@ -2602,8 +2603,7 @@ impl QscLinear {
                         } else {
                             let is_swiglu_bf16 = (mode & 0xFF) == 3;
                             let is_swiglu_nvfp4 = (mode & 0xFF) == 7;
-                            let is_fp16_scaled = (mode & 0xFF) == 8;
-                            let is_swiglu_any = is_swiglu_bf16 || is_swiglu_nvfp4 || is_fp16_scaled;
+                            let is_swiglu_any = is_swiglu_bf16 || is_swiglu_nvfp4;
                             let use_256x32_gu = is_swiglu_bf16
                                 && is_sm121a
                                 && m == 256
@@ -2646,7 +2646,6 @@ impl QscLinear {
                                 && crate::runner::env_flag("LUNATIC_W4A4_192X32");
                             let use_96x128 = !use_256x32
                                 && !is_swiglu_nvfp4
-                                && !is_fp16_scaled
                                 && !use_128x48
                                 && !use_96x48
                                 && !use_128x64_swiglu

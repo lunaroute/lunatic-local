@@ -2428,31 +2428,36 @@ async fn drive_text_stream_inner(
             rx.recv().await
         };
         let Some(t0) = maybe_t else { break };
-        let mut batch_delta = String::new();
+        let mut batch_emit = String::new();
         let mut cur_t = Some(t0);
         while let Some(t) = cur_t {
             count += 1;
             if let Some(d) = dec.push_token(tok, t) {
-                batch_delta.push_str(&d);
+                let (_, hit) = apply_stop_step(&mut matcher, &d, &mut |s: String| {
+                    batch_emit.push_str(&s);
+                    true
+                });
+                if hit.is_some() {
+                    matched = hit;
+                    break;
+                }
             }
             cur_t = rx.try_recv().ok();
         }
-        if !batch_delta.is_empty() {
-            let (keep_going, hit) = apply_stop_step(&mut matcher, &batch_delta, emit);
+        if !batch_emit.is_empty() {
+            if !emit(batch_emit) {
+                closed = true;
+                break;
+            }
             if let Some(sx) = sx_opt {
                 if !sx.flush().await {
                     closed = true;
                     break;
                 }
             }
-            if hit.is_some() {
-                matched = hit;
-                break;
-            }
-            if !keep_going {
-                closed = true;
-                break;
-            }
+        }
+        if closed || matched.is_some() {
+            break;
         }
     }
     if !closed && matched.is_none() {
