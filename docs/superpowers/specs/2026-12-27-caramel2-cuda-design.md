@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-27  
 **Branch:** `feat/caramel2-cuda`  
-**Status:** Approved (part 2 of RTX 4090 Voice ID + Caramel-2 plan)
+**Status:** Implemented & Verified on RTX 4090 (`sm_89` running `sm_86` cubin)
 
 ---
 
@@ -49,3 +49,10 @@ All kernels use the existing 112-byte `TtsOpArgs` struct (`0` `ptxas` spills on 
 - Non-ignored synthetic CUDA tests in `crates/cuda/tests/caramel2_cuda.rs`: BF16 GEMV/HMMA (incl. Split-K & non-aligned shapes), fused local RoPE+attention, LM RoPE+KV+attention, flow update/FSQ, and all 4 vocoder kernels against CPU FP32.
 - Ignored real-checkpoint tests (`CARAMEL_DIR=...`) run on RTX 4090: prefill parity (`< 1e-2` rel-RMS vs MLX), vocoder parity (`> 110 dB` SNR vs MLX + bit-exact stream vs buffered), CPU take parity (`< 2e-2` rel-RMS patches 0–1), batched `best_of = 1` vs `2`/`4` parity, incremental streaming TTFA & early cancel, determinism, and Cohere ASR round-trip intelligibility.
 - Benchmark `best_of=1 steps=7`, `best_of=1 steps=16`, `best_of=4 steps=16`, vocoder-only, and streaming HTTP `/v1/audio/speech` on RTX 4090; update `recipes/caramel-2/caramel-2-cuda.md`, `docs/BENCHMARKS.md`, and `AGENTS.md`.
+
+## 4. Measured RTX 4090 Outcomes
+
+Measured on `1× NVIDIA GeForce RTX 4090` (`sm_89` running `sm_86` cubin, `2.28 GiB` VRAM, `0` `ptxas` stack frame / spill stores / spill loads across `sm_86`/`sm_120a`/`sm_121a`):
+- **Pure GPU (`caramel2_cuda`):** `steps=7, B=1` (`4.00 s`) **`235.6 ms`** (`16.98× RT`); `steps=16, B=1` (`3.68 s` / `3.04 s`) **`422.4 / 348.8 ms`** (`8.71× RT`); `steps=16, B=4` (`3.20 s`, 4 parallel takes + parallel scoring) **`567.8 ms`** (`5.64× RT`); 48 kHz vocoder alone (`2.72 s`) **`6.59 ms`** (`413.0× RT`, `119.26 dB` SNR, `0.0` stream diff).
+- **Live HTTP `/v1/audio/speech`:** incremental streamed 48 kHz PCM (`steps=7`): **TTFA `27.4 ms`**, total `277.2 ms` (`14.43× RT`); buffered WAV (`LUNATIC_CARAMEL_NO_FFMPEG=1`): **`264.8 ms`** (`15.10× RT`, `steps=7 B=1`), **`449.3 / 377.6 ms`** (`8.19× / 8.05× RT`, `steps=16 B=1`), **`575.5 ms`** (`5.56× RT`, `steps=16 B=4`).
+- **Parity & ASR round-trip:** MLX prefill `7.41e-3` / `5.70e-3` rel-RMS; CPU AR `nlm_q = 1.27e-7`, patches 0–1 `1.24e-3` / `6.34e-3`; Whisper Large v3 Turbo transcribed all 5 synthesized WAVs verbatim.
