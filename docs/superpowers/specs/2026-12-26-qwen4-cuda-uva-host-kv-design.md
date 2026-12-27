@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-26
 **Branch / Worktree:** `feat/qwen4-uva-kv` (`.worktrees/feat-qwen4-uva-kv`)
-**Status:** Approved
+**Status:** Implemented & Verified (Phase 1 + Phase 2 on RTX 5060 Ti, RTX 5090, and RTX PRO 6000)
 
 ## 1. Intent & Why
 
@@ -75,3 +75,13 @@ Because neither `crates/cuda/cu/qwen4_qsa.cu` nor `crates/cuda/cu/qwen4_ops.cu` 
   - **RTX 5090 32 GB (1× HF NVFP4 + GGUF):** 32K/64K A/B, 256K–1M single-slot NIAH, `--slots 16/32/64` at `--ctx 32768..65536`.
   - **RTX PRO 6000 96 GB (1× HF NVFP4):** 32K/128K A/B, `--slots 64` at `--ctx 65536..131072` (with GPU-resident 20.5B PLE!), 1M single-slot.
 - **Phase 2 decision gate:** Evaluate measured A/B deltas; add write-through VRAM hot ring only if PCIe decode overhead exceeds the >15% single-slot / >25% multi-slot threshold.
+
+## 6. Measured Blackwell Outcomes & Phase 2 Implementation
+
+Phase 1 (Pure UVA `HostMappedBuffer`) passed 100% bit-exact parity immediately on rented Blackwell hardware, and profiling immediately triggered the Phase 2 gate:
+- **Prefill read amplification (6×–6.5× drop):** Uncached PCIe reads to pinned sysmem do not reuse GPU L2 across chunk query rows (`4,096` queries × `2,048` keys = `8.2 GB/layer` per chunk even when one entire 128K layer is only `126 MiB`). PRO 6000 `125K` prefill fell from `10,080` → `1,544 tok/s`, 2× 5060 Ti `60K` fell `3,717` → `981 tok/s`, and 1× 5060 Ti `250K` GGUF ran at `414 tok/s`.
+- **Multi-slot / DFlash-2 decode amplification (5.6× drop on 64-slot):** Across `64 slots × W=8` verify rows (`512` queries), reading uncached sysmem dropped PRO 6000 64-slot DFlash-2 decode from `3,124` → `560 tok/s` and single-slot 32K decode by `-14%..-18%`.
+
+**Phase 2 solution (implemented & verified with `0` `ptxas` spills on `sm_120a`/`sm_121a`):**
+1. **Shared 1-layer VRAM prefill staging (`qwen4_runner.rs` & `qwen4.rs`):** During non-graphed prefill (`m > 16`), one shared 1-layer VRAM buffer (`1/10`th of KV, allocated post-scratch with graceful OOM fallback) stages `[0..end_pos)` via a single `copy_uva_async`, running attention at full VRAM+L2 bandwidth (`layer = 0` in `qwen4.rs` with zero `.cu` edits in `qwen4_ops.cu`). Restored PRO 6000 `125K` prefill to **`9,711.4 tok/s`** (`-3.4%`, `6.3×` vs P1), 2× 5060 Ti `60K`/`124K` to **`3,529.9` / `2,774.8 tok/s`** (`-5.0%` / `-6.7%`), and 1× 5060 Ti `250K` GGUF to **`2,061.9 tok/s`** (`5.0×` vs P1).
+2. **Write-through VRAM hot ring (`qwen4_runner.rs`, `qwen4_qsa.cu`, `qwen4_hc_ple.cu`):** Auto-sized post-scratch (`1,024..4,096` tok/slot, `LUNATIC_HOST_KV_HOT_CAP` override) with a `32`-token guard band (`hot_floor = max(0, (pos + 32) - hot_cap)`) so rejected adaptive DFlash-2 drafts (`W <= 32`) never alias live slots, `ColdNoHot` routing on unstaged `m > 16` prefill chunks, `copy_dtod_async` in `clone_seq_slot`, and cold-to-hot ring refresh in `begin_prompt` on prefix rollback. Restored PRO 6000 `32K` single-slot to **`703.1 / 952.4 / 313.8 tok/s`** (`0.0%` overhead) and `64`-slot `4K` to **`3,103.7 tok/s`** (`-0.05%`, `5.5×` vs P1), while unlocking **`64 × 128K` slots (`53.60 GiB` VRAM + `80.62 GiB` RAM, `dev_ple=true`, `15,792` pf / `1,607` dec)** and **`1M` NIAH (`3,212` pf / `180.6` dec in `44.10 GiB` VRAM)**. GGUF decode overhead was already `-1.4%` plain / `-4.1%` MTP on 1× 5060 Ti, so `qwen4_ops.cu` remained untouched.
