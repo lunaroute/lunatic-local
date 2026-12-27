@@ -304,3 +304,63 @@ fn c2_attn_flow_and_vocoder_kernels_match_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+fn fixture_dir() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("CARAMEL_FIXTURES") {
+        return p.into();
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/tests/fixtures/caramel2")
+}
+
+fn snr_db(got: &[f32], reference: &[f32]) -> f64 {
+    assert_eq!(got.len(), reference.len());
+    let sig: f64 = reference.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    let err: f64 = got.iter().zip(reference).map(|(&a, &b)| {
+        let d = a as f64 - b as f64;
+        d * d
+    }).sum();
+    10.0 * (sig / err.max(1e-30)).log10()
+}
+
+/// Real-checkpoint 48 kHz CUDA vocoder parity vs MLX golden fixtures (`take0_patches.npy` -> `take0_wav.npy`)
+/// plus bit-exact streaming (`chunk = 8` frames) vs buffered check and RTX 4090 timing.
+#[test]
+#[ignore = "needs CARAMEL_DIR"]
+fn cuda_vocoder_matches_mlx_reference_and_streams_bit_identically() -> Result<()> {
+    let dir: std::path::PathBuf = std::env::var_os("CARAMEL_DIR").expect("CARAMEL_DIR").into();
+    let fx = fixture_dir();
+    let w = model::caramel::weights::CaramelWeights::open(&dir)?;
+    let dev = Device::get(0)?;
+    let ctx = std::sync::Arc::new(Context::primary(&dev)?);
+    let kernels = std::sync::Arc::new(Kernels::load_auto(&ctx, dev.sm()?)?);
+    let voc = cuda::caramel::CaramelVocoderCuda::load(ctx, kernels, &w)?;
+
+    let (_, patches) = model::caramel::fixtures::read_npy(&fx.join("take0_patches.npy"))?;
+    let (_, want_wav) = model::caramel::fixtures::read_npy(&fx.join("take0_wav.npy"))?;
+
+    // Warmup + timed buffered decode
+    let _ = voc.decode(&patches, false)?;
+    let t0 = std::time::Instant::now();
+    let buf_wav = voc.decode(&patches, false)?;
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    let audio_s = buf_wav.len() as f64 / 48_000.0;
+    let snr = snr_db(&buf_wav, &want_wav);
+    eprintln!(
+        "CUDA vocoder buffered: {:.2}s audio in {:.2} ms ({:.1}x RT), SNR vs MLX = {:.2} dB (vram {:.1} MiB)",
+        audio_s, ms, audio_s * 1e3 / ms, snr, voc.vram_bytes() as f64 / (1024.0 * 1024.0)
+    );
+    assert!(snr > 110.0, "CUDA vocoder SNR {snr:.2} dB < 110 dB");
+
+    // Streaming chunk = 8 frames (2 patches = 320 ms) must match buffered decode bit-identically.
+    voc.reset_state()?;
+    let mut streamed = Vec::with_capacity(buf_wav.len());
+    for chunk in patches.chunks(8 * 64) {
+        let part = voc.decode(chunk, true)?;
+        streamed.extend_from_slice(&part);
+    }
+    assert_eq!(streamed.len(), buf_wav.len());
+    let max_diff = streamed.iter().zip(&buf_wav).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    eprintln!("CUDA vocoder stream vs buffered max_diff = {max_diff:.3e}");
+    assert_eq!(max_diff, 0.0, "streaming vocoder must match buffered bit-identically");
+    Ok(())
+}
