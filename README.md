@@ -162,7 +162,7 @@ Depending on the model and backend, MTP, DFlash, or DSpark propose several token
 | Platform | Backend | Examples and limits |
 | :--- | :--- | :--- |
 | Apple Silicon | Metal 3 / 4 | M-series Macs, unified memory, GPU speech synthesis |
-| NVIDIA | CUDA | Ampere and Blackwell (RTX 30 series, RTX 50 series, DGX Spark GB10 & N1X/N1 UMA); multi-GPU on selected models |
+| NVIDIA | CUDA | Ampere and Blackwell (RTX 30 series, RTX 50 series, DGX Spark GB10 & N1X/N1 UMA); multi-GPU on selected models; RTX 3090 (`sm_86`) support matrix and known gaps: [`docs/RTX3090.md`](docs/RTX3090.md) |
 | AMD Radeon | Vulkan | RDNA 3, 3.5, and 4, including Strix Point and Strix Halo |
 | Intel Arc | Vulkan | Xe2 and Xe3, including Panther Lake |
 | CPU | Native speech kernels | Cohere Transcribe 2.0 and Whisper Large v3 / Turbo on x86-64; SpeechBrain ECAPA-TDNN Voice ID on Apple Silicon and Linux; Qwen3-TTS has a CPU reference mode |

@@ -111,3 +111,4 @@ Accuracy on the real `Q4_K` trunk (15-request F16-vs-Q8 A/B over 8 images: dot c
 
 `LUNATIC_PROFILE_VISION=1` prints `[vision load] layer N at … ms` and the per-image `[vision cuda prof]` line (`dec+resize`, `h2d`, `gpu`, `total`). The full per-kernel breakdown and the `sm_86` optimizations (deterministic Split-K for `wo`/`down`, small-N `64x64x32` GEMM tile, parallel per-row dequant, pinned async weight upload) are in [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md#8-native-multimodal-vision-mmproj-on-rtx-3090-sm_86-zero-cublas). `vit_ops.cu` GEMMs run at ~`80 TFLOPS` and attention at ~`70–76 TFLOPS` (Ampere FP16→FP32 peak); `1120×840` is ~96% and `784×560` ~98% of that roofline, so the next step is precision (IMMA `int8`, ~2×) rather than tiling.
 
+The RTX 3090 support matrix (what is missing/partial), the measured remaining headroom and the ordered backlog are in [`docs/RTX3090.md`](../../docs/RTX3090.md).
