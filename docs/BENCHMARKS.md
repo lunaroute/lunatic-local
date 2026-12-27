@@ -1111,6 +1111,25 @@ Auto-discovers sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` lazily (`0 
 - **Parallel + pinned weight upload (`VitUploader`, `PinnedStaging`):** `read_gguf_rows_f16` / `dequant_hf_rows_f16` (Q8_0/Q4_K GGUF rows, HF `BF16`/`F16`/`F32`/`MXFP8`/`W4A16_NVFP4`) now dequantize per row chunk on up to 16 scoped threads (gated on whole quantization blocks per row), and uploads go through one reusable cached-pinned `cuMemHostAlloc(PORTABLE)` staging buffer with `cuMemcpyHtoDAsync_v2` instead of a pageable synchronous `cuMemcpyHtoD_v2` (`~0.9 GB/s`). Load drops `10.4 s → 2.1 s`.
 - **`sm_86` parity note:** on Ampere the trunk dispatches `M <= 16` to the `*_m16` verify kernels and `M >= 17` to the `*_64x128`/`*_128x128` tiles, so a restored-prefix tail (e.g. `M = 10`) does not reproduce a cold chunked prefill (`M = 32 + 20`) bit-for-bit; cached-vs-cold multimodal logits drift `~1.3e-3` on the toy checkpoints versus `< 1e-3` on Blackwell (`glimmer_vision_parity` uses `cross_m_tol()` and also pins the argmax).
 
+### 8b. Muse Glimmer 50L ViT W8A8 (`IMMA.16832`) on RTX 3090 (`LUNATIC_VISION_Q8=1`, opt-in)
+
+`LUNATIC_VISION_Q8=1` runs the 50-layer ViT GEMMs (`qkv`, `wo`, `up`, `down`, `patch`, adapter) as **int8 x int8 → int32 `IMMA.16832`** on `sm_86` (`vit_gemm_imma32_q8_128x128_{f16,f32}[_gm2]` in `crates/cuda/cu/vit_ops.cu`, activated by `f16_mat_to_q8row` weights in `crates/cuda/src/vision.rs` and per-row `vit_quant_rows_q8` activations). On Ampere `IMMA.16832` is `2x` the FP16 (FP16-acc) and `4x` the FP16→FP32 rate (`284 TOPS` vs `71 TFLOPS`). Off by default because int8 activations change the vision embedding numerics — the F16 path is untouched.
+
+Schemes measured on the 3090 (`1120x840`, per encode): **per-32-block Q8 scales** (Q8_0 `mmproj` scales) need two FMAs per output per k32 block (`magic` fold + weight scale), which capped the kernel at `45%` of int8 peak = the same speed as the F16 kernel (`310 ms`); **per-row scales** (per-channel weights, per-token activations — the standard W8A8 scheme) keep the whole K reduction in the int32 MMA accumulator and rescale once per output in the epilogue. A 2-stage `cp.async` pipeline (`BK = 64`, `s[2][128][80]` = 40 KiB SMEM, 2 CTAs/SM, `128` registers, **0 ptxas spills** on `sm_86`/`sm_120a`/`sm_121a`) overlaps the next K-tile with the current 2×k32 IMMA steps; the inner loop alone sustains `283 TOPS` in isolation (`imma_bench`).
+
+| ViT encode (`1×` RTX 3090, `--ctx 4096`, Q4_K trunk + Q8_0 `mmproj`) | F16 (default) | `LUNATIC_VISION_Q8=1` | Speedup |
+|---|---:|---:|---:|
+| `224x224` (`256` patches → `64` tokens) | `17.9 ms` | **`12.1 ms`** | **1.48x** |
+| `448x448` (`1024` → `256`) | `60.3 ms` | **`45.5 ms`** | **1.32x** |
+| `784x560` (`2240` → `560`) | `125.8 ms` | **`88.7 ms`** | **1.42x** |
+| `1120x840` (`4800` → `1200`) | `270.3 ms` | **`191.5 ms`** | **1.41x** |
+| ViT VRAM (weights + scratch) | `3,783 MiB` | **`1,966 MiB`** | −1.8 GiB |
+| ViT cold materialization (warm page cache) | `3.5 s` | `6.1 s` *(host f16→int8 pass)* | |
+
+- **Per-kernel breakdown (`nsys`, `1120x840`, per encode, Q8 mode):** `vit_gemm_imma32_q8_128x128_f16` `65.0 ms` (qkv + up), `vit_gemm_imma32_q8_128x128_f32_gm2` `41.0 ms` (down), `vit_gemm_imma32_q8_128x128_f32` `8.2 ms` (wo), `vit_quant_rows_q8` `20.5 ms` (activation quantizer, ~DRAM-bound), `vit_fa2_dh96` `35.2 ms`, `vit_bias_ls_res_ln_f16` `12.4 ms`, `vit_glimmer_rope_qkv_f16` `6.7 ms`. GEMMs go `220 → 115 ms` (`~154 TOPS` = `54%` of int8 peak; the remaining gap is the 2 barriers per 64-K tile and the per-2-byte scattered F16 epilogue stores).
+- **Accuracy:** the Q8_0 `mmproj` weights are already int8, so only the *activations* are quantized on that path (per row). Toy-model parity (`glimmer_vision_hf_and_gguf_oracle_parity`, random 4L ViT): Q8 vs F16 embeddings `cos = 0.9998` (`84x140` / `168x140`) and `cos = 0.9952` on the `1224`-patch image. On the real `Q4_K` trunk: `224x224` and an OCR-style `640x240` image give **identical** answers F16 vs Q8; shape/color/count questions give the same facts with different wording. `vit_q8_quant_and_imma_gemm_match_cpu` checks the quantizer bit-for-bit and the GEMM (tails, acts, F16/F32, Split-K) against a CPU int8 reference.
+- **Opt-in switches:** `LUNATIC_VISION_Q8=1` (off unless set; requires `sm.has_imma_s8()`, i.e. `sm_80+`), `LUNATIC_VIT_SPLITK=0` disables Split-K as in the F16 path.
+
 ### 9. Native `DFlash` & `DFlash 2` Speculative Decoding on `1×` RTX 3090 (`sm_86`, Zero `cuBLAS`)
 
 Unified zero-`cuBLAS` CUDA block-diffusion drafter (`dflash_ops.cu` — 14 kernels, all `STACK:0 LOCAL:0`, `0` `racecheck` hazards; dynamic 57K GPU shortlist LM head; zero-VRAM pinned host 256-rank bilinear Markov selector codebooks; coalesced `M=5..=16` verify GEMV + Swap-AB `IMMA32` `M=9..=16` GEMM + `qsc_gemv_bf16_m16_coal`; read-only recurrent replay `ro_scratch`; per-`M` CUDA Graph `verify_dflash`) wired across `Qwen4Cuda`, `Qwen35Cuda`, `Nemotron35TranscribeCuda`, and `lunatic-local serve` (`--draft` + sibling auto-discovery). See [`recipes/dflash-rtx3090.md`](../recipes/dflash-rtx3090.md).

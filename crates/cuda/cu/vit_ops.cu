@@ -130,11 +130,11 @@ LF_DEV void vit_ldsm4_swz_b(uint32_t (&r)[4], const uint16_t* base, int row_base
 
 // L2-resident 2D CTA swizzling: groups `GROUP_M = 8` tiles along M so adjacent CTAs reuse
 // the same X and W slices inside RTX 3090's 6 MiB L2 cache!
-LF_DEV void vit_swizzle_cta(int& m_cta, int& n_cta, int BM, int BN) {
+template <int GROUP_M>
+LF_DEV void vit_swizzle_cta_gm(int& m_cta, int& n_cta, int BM, int BN) {
     int gm = (int)gridDim.x;
     int gn = (int)gridDim.y;
     int lin = (int)blockIdx.y * gm + (int)blockIdx.x;
-    constexpr int GROUP_M = 8;
     int group_size = GROUP_M * gn;
     int gid = lin / group_size;
     int first_m = gid * GROUP_M;
@@ -144,6 +144,10 @@ LF_DEV void vit_swizzle_cta(int& m_cta, int& n_cta, int BM, int BN) {
     int tn = in_g / cur_gm;
     m_cta = tm * BM;
     n_cta = tn * BN;
+}
+
+LF_DEV void vit_swizzle_cta(int& m_cta, int& n_cta, int BM, int BN) {
+    vit_swizzle_cta_gm<8>(m_cta, n_cta, BM, BN);
 }
 
 // ============================================================================
@@ -713,6 +717,305 @@ extern "C" __global__ __launch_bounds__(256, 4) void vit_splitk_reduce(const __g
         ((float4*)a.b2)[i4] = acc;
     }
 }
+
+// ============================================================================
+// 1c. W8A8 `IMMA.16832.S32.S8` ViT GEMM (opt-in via `LUNATIC_VISION_Q8=1`).
+//
+// `mma.m16n8k32.s32.s8.s8.s32` runs at 2x the FP16 (FP16-acc) rate and 4x the FP16->FP32 rate on
+// Ampere (`284 TOPS` vs `71 TFLOPS` on an RTX 3090) with half the weight bytes (Q8_0 `mmproj`
+// codes are already int8). Scales are per output row (weight) / per token row (activation) —
+// the standard W8A8 per-channel/per-token scheme — so the whole K reduction stays in the int32
+// MMA accumulator and each output is rescaled ONCE in the epilogue. (Per-32-block scales need two
+// FMAs per output per block, which caps the kernel at FP16->FP32 speed.)
+//
+// `grid = [ceil(M / 128), ceil(N / 128), split], block = [256, 1, 1]`.
+// b0 = W codes int8 [M, K] row-major, b1 = W scales f32 [M],
+// b2 = X codes int8 [N, K] row-major, b3 = X scales f32 [N],
+// b4 = out [N, M] (F16 when OUT_F16, else F32), b5 = bias [M] F32 (or 0),
+// b6 = F32 Split-K partial planes [split, N, M] (when a4 = split > 1).
+// a0 = M (features), a1 = N (tokens), a2 = K (multiple of 32), a3 = act (0/1/2), a4 = split.
+// ============================================================================
+LF_DEV void vit_ldsm4_imma_a(uint32_t (&r)[4], const uint16_t* sm_base, int stride, int row_base, int col_base) {
+#if LF_ARCH >= 800
+    int lane = threadIdx.x & 31;
+    int lm = lane >> 3;
+    int lr = lane & 7;
+    const void* p = sm_base + (row_base + (lm & 1) * 8 + lr) * stride + col_base + (lm >> 1) * 8;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(lf_smem_u32(p)));
+#else
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    r[0] = *(const uint32_t*)(sm_base + (row_base + g) * stride + col_base + 2 * t);
+    r[1] = *(const uint32_t*)(sm_base + (row_base + 8 + g) * stride + col_base + 2 * t);
+    r[2] = *(const uint32_t*)(sm_base + (row_base + g) * stride + col_base + 8 + 2 * t);
+    r[3] = *(const uint32_t*)(sm_base + (row_base + 8 + g) * stride + col_base + 8 + 2 * t);
+#endif
+}
+
+LF_DEV void vit_ldsm4_imma_b(uint32_t (&r)[4], const uint16_t* sm_base, int stride, int row_base, int col_base) {
+#if LF_ARCH >= 800
+    int lane = threadIdx.x & 31;
+    int lm = lane >> 3;
+    int lr = lane & 7;
+    const void* p = sm_base + (row_base + (lm >> 1) * 8 + lr) * stride + col_base + (lm & 1) * 8;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(lf_smem_u32(p)));
+#else
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    r[0] = *(const uint32_t*)(sm_base + (row_base + g) * stride + col_base + 2 * t);
+    r[1] = *(const uint32_t*)(sm_base + (row_base + g) * stride + col_base + 8 + 2 * t);
+    r[2] = *(const uint32_t*)(sm_base + (row_base + 8 + g) * stride + col_base + 2 * t);
+    r[3] = *(const uint32_t*)(sm_base + (row_base + 8 + g) * stride + col_base + 8 + 2 * t);
+#endif
+}
+
+// `d = c + A * B` (`m16n8k32`, s8 x s8 -> s32, in-place accumulation).
+LF_DEV void vit_imma_s8_m16n8k32_acc(int32_t (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if LF_ARCH >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
+    );
+#else
+    (void)a; (void)b0; (void)b1; (void)d;
+#endif
+}
+
+// Per-row activation quantization for the W8A8 GEMM: F16 [rows, cols] -> int8 codes [rows, cols] +
+// f32 scale per row (`d = amax / 127`, `q = rn(v / d)`, clamped to +-127). `grid = [rows, 1, 1]`.
+// b0 = src F16, b1 = codes int8, b2 = scales f32; a0 = cols (multiple of 32), a1 = rows.
+extern "C" __global__ __launch_bounds__(256, 4) void vit_quant_rows_q8(const __grid_constant__ VitOpArgs a) {
+    int row = (int)blockIdx.x;
+    int cols = (int)a.a0;
+    if (row >= (int)a.a1 || cols <= 0) return;
+    const uint16_t* src = (const uint16_t*)a.b0 + (int64_t)row * cols;
+    int8_t* dst = (int8_t*)a.b1 + (int64_t)row * cols;
+    float* sc = (float*)a.b2 + row;
+    int tid = (int)threadIdx.x;
+    int nthreads = (int)blockDim.x;
+    float amax = 0.f;
+    for (int i = tid; i < cols; i += nthreads) {
+        amax = fmaxf(amax, fabsf(__half2float(__ushort_as_half(src[i]))));
+    }
+    amax = lf_warp_max(amax);
+    __shared__ float sm[8];
+    if ((tid & 31) == 0) sm[tid >> 5] = amax;
+    __syncthreads();
+    int nwarps = nthreads >> 5;
+    amax = sm[0];
+    for (int w = 1; w < nwarps; ++w) amax = fmaxf(amax, sm[w]);
+    float d = amax / 127.f;
+    float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
+    for (int i = tid; i < cols; i += nthreads) {
+        float v = __half2float(__ushort_as_half(src[i]));
+        int q = max(-127, min(127, __float2int_rn(v * inv)));
+        dst[i] = (int8_t)q;
+    }
+    if (tid == 0) *sc = d;
+}
+
+// Tile: 128 features x 128 tokens, K-tile 64 (2 x k32 IMMA steps), 256 threads, 2-stage cp.async
+// pipeline (`~40 KiB` SMEM -> 2 CTAs/SM), `s[2][128][80]` (80 B rows = 20 banks, conflict-free
+// `ldmatrix.x4`). The pipeline overlaps the next K-tile's global DMA with the current IMMA steps.
+template <bool OUT_F16, int GROUP_M>
+LF_DEV void vit_gemm_imma32_q8_impl(const VitOpArgs& a) {
+#if LF_ARCH >= 800
+    constexpr int BM = 128;   // features (M)
+    constexpr int BN = 128;   // tokens (N)
+    constexpr int BK = 64;    // K tile (2 x k32)
+    constexpr int WM_ROWS = 64;
+    constexpr int N_MI = 8;
+
+    int M = (int)a.a0, N = (int)a.a1;
+    int K_full = (int)a.a2;
+    uint32_t split = (a.a4 == 0u) ? 1u : a.a4;
+    uint32_t k_per = (((uint32_t)K_full + split - 1u) / split + (uint32_t)BK - 1u) / (uint32_t)BK * (uint32_t)BK;
+    uint32_t k_lo = blockIdx.z * k_per;
+    int m_cta, n_cta;
+    vit_swizzle_cta_gm<GROUP_M>(m_cta, n_cta, BM, BN);
+    if (m_cta >= M || n_cta >= N || K_full <= 0 || k_lo >= (uint32_t)K_full) return;
+    int K = (int)min(k_per, (uint32_t)K_full - k_lo);
+    int k_end = (int)k_lo + K;
+    int n_tiles = (K + BK - 1) / BK;
+
+    __shared__ __align__(128) int8_t s_w[2][128][80]; // 2 x 10 KiB
+    __shared__ __align__(128) int8_t s_x[2][128][80]; // 2 x 10 KiB -> 40 KiB total
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t0 = lane & 3;
+    int wn = wid & 3;   // 32 features / warp (2 x 16)
+    int wm = wid >> 2;  // 64 tokens / warp (8 x 8)
+
+    int32_t acc[2][N_MI][4];
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni)
+#pragma unroll
+        for (int mi = 0; mi < N_MI; ++mi) acc[ni][mi][0] = acc[ni][mi][1] = acc[ni][mi][2] = acc[ni][mi][3] = 0;
+
+    // Stage one 64-wide K tile: 128 rows x 64 B for X and W (4 threads per row, 16 B each, 2 passes).
+    auto stage = [&](int buf, int kg) {
+        int kc = (tid & 3) * 16;
+        int r0 = tid >> 2; // 0..63
+        bool k_ok = kg + kc + 16 <= k_end;
+#pragma unroll
+        for (int st = 0; st < 2; ++st) {
+            int mr = st * 64 + r0;
+            int tg = n_cta + mr;
+            int8_t* dx = &s_x[buf][mr][kc];
+            if (tg < N && k_ok) lf_cp_async16(dx, (const int8_t*)a.b2 + (int64_t)tg * K_full + kg + kc);
+            else *(uint4*)dx = make_uint4(0u, 0u, 0u, 0u);
+            int rf = m_cta + mr;
+            int8_t* dw = &s_w[buf][mr][kc];
+            if (rf < M && k_ok) {
+                lf_cp_async16(dw, (const int8_t*)a.b0 + (int64_t)rf * K_full + kg + kc);
+            } else {
+                *(uint4*)dw = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        lf_cp_async_commit();
+    };
+
+    stage(0, (int)k_lo);
+    for (int t = 0; t < n_tiles; ++t) {
+        int cur = t & 1;
+        if (t + 1 < n_tiles) {
+            stage(cur ^ 1, (int)k_lo + (t + 1) * BK);
+            lf_cp_async_wait<1>();
+        } else {
+            lf_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        // 2 x k32 IMMA steps (features x tokens), pure int32 accumulation.
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            int col_bf = ks * 16;
+            uint32_t af0[4], af1[4];
+            vit_ldsm4_imma_a(af0, (const uint16_t*)&s_w[cur][0][0], 40, wn * 32 + 0, col_bf);
+            vit_ldsm4_imma_a(af1, (const uint16_t*)&s_w[cur][0][0], 40, wn * 32 + 16, col_bf);
+#pragma unroll
+            for (int mp = 0; mp < N_MI / 2; ++mp) {
+                int mb = wm * WM_ROWS + mp * 16;
+                uint32_t bf[4];
+                vit_ldsm4_imma_b(bf, (const uint16_t*)&s_x[cur][0][0], 40, mb, col_bf);
+                vit_imma_s8_m16n8k32_acc(acc[0][2 * mp + 0], af0, bf[0], bf[1]);
+                vit_imma_s8_m16n8k32_acc(acc[0][2 * mp + 1], af0, bf[2], bf[3]);
+                vit_imma_s8_m16n8k32_acc(acc[1][2 * mp + 0], af1, bf[0], bf[1]);
+                vit_imma_s8_m16n8k32_acc(acc[1][2 * mp + 1], af1, bf[2], bf[3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: `(float)acc * w_scale[f] * x_scale[t]` (+ bias, + act) once per output.
+    // Accumulator layout: `acc[ni][mi]` = { (feat g, tok 2t), (feat g, tok 2t+1),
+    //                                       (feat g+8, tok 2t), (feat g+8, tok 2t+1) }.
+    const float* w_scales = (const float*)a.b1;
+    const float* x_scales = (const float*)a.b3;
+    if (split > 1u) {
+        float* pout = (float*)a.b6 + (int64_t)blockIdx.z * N * M;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int f0 = m_cta + wn * 32 + ni * 16 + g, f1 = f0 + 8;
+            bool f0_ok = f0 < M, f1_ok = f1 < M;
+            float sw0 = f0_ok ? __ldg(w_scales + f0) : 0.f;
+            float sw1 = f1_ok ? __ldg(w_scales + f1) : 0.f;
+#pragma unroll
+            for (int mi = 0; mi < N_MI; ++mi) {
+                int t0i = n_cta + wm * WM_ROWS + mi * 8 + 2 * t0, t1i = t0i + 1;
+                float sx0 = (t0i < N) ? __ldg(x_scales + t0i) : 0.f;
+                float sx1 = (t1i < N) ? __ldg(x_scales + t1i) : 0.f;
+                if (f0_ok) {
+                    if (t0i < N) pout[(int64_t)t0i * M + f0] = (float)acc[ni][mi][0] * sw0 * sx0;
+                    if (t1i < N) pout[(int64_t)t1i * M + f0] = (float)acc[ni][mi][1] * sw0 * sx1;
+                }
+                if (f1_ok) {
+                    if (t0i < N) pout[(int64_t)t0i * M + f1] = (float)acc[ni][mi][2] * sw1 * sx0;
+                    if (t1i < N) pout[(int64_t)t1i * M + f1] = (float)acc[ni][mi][3] * sw1 * sx1;
+                }
+            }
+        }
+        return;
+    }
+
+    const float* bias = (const float*)a.b5;
+    uint32_t act = a.a3;
+    auto apply_act = [&](float v) -> float {
+        if (act == 1u) return vit_gelu_tanh(v);
+        if (act == 2u) return vit_gelu_erf(v);
+        return v;
+    };
+    if constexpr (OUT_F16) {
+        uint16_t* out = (uint16_t*)a.b4;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int f0 = m_cta + wn * 32 + ni * 16 + g, f1 = f0 + 8;
+            bool f0_ok = f0 < M, f1_ok = f1 < M;
+            float sw0 = f0_ok ? __ldg(w_scales + f0) : 0.f;
+            float sw1 = f1_ok ? __ldg(w_scales + f1) : 0.f;
+            float b0 = (bias && f0_ok) ? __ldg(bias + f0) : 0.f;
+            float b1 = (bias && f1_ok) ? __ldg(bias + f1) : 0.f;
+#pragma unroll
+            for (int mi = 0; mi < N_MI; ++mi) {
+                int t0i = n_cta + wm * WM_ROWS + mi * 8 + 2 * t0, t1i = t0i + 1;
+                float sx0 = (t0i < N) ? __ldg(x_scales + t0i) : 0.f;
+                float sx1 = (t1i < N) ? __ldg(x_scales + t1i) : 0.f;
+                if (f0_ok) {
+                    if (t0i < N) out[(int64_t)t0i * M + f0] = __half_as_ushort(__float2half(apply_act((float)acc[ni][mi][0] * sw0 * sx0 + b0)));
+                    if (t1i < N) out[(int64_t)t1i * M + f0] = __half_as_ushort(__float2half(apply_act((float)acc[ni][mi][1] * sw0 * sx1 + b0)));
+                }
+                if (f1_ok) {
+                    if (t0i < N) out[(int64_t)t0i * M + f1] = __half_as_ushort(__float2half(apply_act((float)acc[ni][mi][2] * sw1 * sx0 + b1)));
+                    if (t1i < N) out[(int64_t)t1i * M + f1] = __half_as_ushort(__float2half(apply_act((float)acc[ni][mi][3] * sw1 * sx1 + b1)));
+                }
+            }
+        }
+    } else {
+        float* out = (float*)a.b4;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int f0 = m_cta + wn * 32 + ni * 16 + g, f1 = f0 + 8;
+            bool f0_ok = f0 < M, f1_ok = f1 < M;
+            float sw0 = f0_ok ? __ldg(w_scales + f0) : 0.f;
+            float sw1 = f1_ok ? __ldg(w_scales + f1) : 0.f;
+            float b0 = (bias && f0_ok) ? __ldg(bias + f0) : 0.f;
+            float b1 = (bias && f1_ok) ? __ldg(bias + f1) : 0.f;
+#pragma unroll
+            for (int mi = 0; mi < N_MI; ++mi) {
+                int t0i = n_cta + wm * WM_ROWS + mi * 8 + 2 * t0, t1i = t0i + 1;
+                float sx0 = (t0i < N) ? __ldg(x_scales + t0i) : 0.f;
+                float sx1 = (t1i < N) ? __ldg(x_scales + t1i) : 0.f;
+                if (f0_ok) {
+                    if (t0i < N) out[(int64_t)t0i * M + f0] = apply_act((float)acc[ni][mi][0] * sw0 * sx0 + b0);
+                    if (t1i < N) out[(int64_t)t1i * M + f0] = apply_act((float)acc[ni][mi][1] * sw0 * sx1 + b0);
+                }
+                if (f1_ok) {
+                    if (t0i < N) out[(int64_t)t0i * M + f1] = apply_act((float)acc[ni][mi][2] * sw1 * sx0 + b1);
+                    if (t1i < N) out[(int64_t)t1i * M + f1] = apply_act((float)acc[ni][mi][3] * sw1 * sx1 + b1);
+                }
+            }
+        }
+    }
+#else
+    (void)a;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void vit_gemm_imma32_q8_128x128_f16(const __grid_constant__ VitOpArgs a) { vit_gemm_imma32_q8_impl<true, 8>(a); }
+extern "C" __global__ __launch_bounds__(256, 2) void vit_gemm_imma32_q8_128x128_f32(const __grid_constant__ VitOpArgs a) { vit_gemm_imma32_q8_impl<false, 8>(a); }
+extern "C" __global__ __launch_bounds__(256, 2) void vit_gemm_imma32_q8_128x128_f16_gm2(const __grid_constant__ VitOpArgs a) { vit_gemm_imma32_q8_impl<true, 2>(a); }
+extern "C" __global__ __launch_bounds__(256, 2) void vit_gemm_imma32_q8_128x128_f32_gm2(const __grid_constant__ VitOpArgs a) { vit_gemm_imma32_q8_impl<false, 2>(a); }
 
 // ============================================================================
 // 2. Bidirectional Tensor-Core FlashAttention-2 for ViT (`Dh = 64` Inkling2v, `Dh = 72 -> pad 80` Qwen3VL)

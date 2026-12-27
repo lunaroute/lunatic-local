@@ -288,6 +288,180 @@ fn vit_gemm_splitk_matches_unsplit_and_is_deterministic() {
     }
 }
 
+/// Per-row int8 activation quantization (`vit_quant_rows_q8`) and the W8A8 `IMMA.16832` GEMM
+/// (`vit_gemm_imma32_q8_128x128_*`) against a CPU int8 reference, including non-multiple-of-128
+/// shapes, all three activations, F16/F32 output and Split-K determinism.
+#[test]
+fn vit_q8_quant_and_imma_gemm_match_cpu() {
+    let Some(dev) = test_device() else {
+        eprintln!("skipping GPU test: no CUDA device");
+        return;
+    };
+    let sm = dev.sm().unwrap();
+    let ctx = Context::primary(&dev).unwrap();
+    let stream = Stream::new(&ctx, 0).unwrap();
+    let kernels = Kernels::load_auto(&ctx, sm).unwrap();
+
+    // CPU per-row int8 quantization (must match `vit_quant_rows_q8` exactly).
+    let quant_rows = |x: &[f32], rows: usize, cols: usize| -> (Vec<i8>, Vec<f32>) {
+        let mut q = vec![0i8; rows * cols];
+        let mut sc = vec![0f32; rows];
+        for r in 0..rows {
+            let row = &x[r * cols..(r + 1) * cols];
+            let amax = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            sc[r] = d;
+            for (j, &v) in row.iter().enumerate() {
+                q[r * cols + j] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        (q, sc)
+    };
+
+    // 1. Quantizer: GPU codes/scales must equal the CPU reference bit-for-bit.
+    for &(rows, cols) in &[(3usize, 64usize), (5usize, 160usize), (2usize, 1536usize)] {
+        let x_f32: Vec<f32> = det_f32(71 + cols as u64, rows * cols, 0.8);
+        let x_bits = to_f16_bits(&x_f32);
+        let x_q = from_f16_bits(&x_bits);
+        let (want_q, want_s) = quant_rows(&x_q, rows, cols);
+        let mut keep = Vec::new();
+        let ix = upload_bytes_buf(&mut keep, &ctx, bytemuck::cast_slice(&x_bits));
+        let iq = alloc_buf(&mut keep, &ctx, rows * cols);
+        let is = alloc_buf(&mut keep, &ctx, rows * 4);
+        let mut args = AsrOpArgs {
+            b0: keep[ix].ptr(),
+            b1: keep[iq].ptr(),
+            b2: keep[is].ptr(),
+            a0: cols as u32,
+            a1: rows as u32,
+            ..Default::default()
+        };
+        unsafe {
+            kernels
+                .launch(
+                    "vit_quant_rows_q8",
+                    &LaunchConfig::new([rows as u32, 1, 1], [256, 1, 1], &stream),
+                    &mut args,
+                )
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mut gq = vec![0i8; rows * cols];
+        let mut gs = vec![0f32; rows];
+        keep[iq].read(0, bytemuck::cast_slice_mut(&mut gq)).unwrap();
+        keep[is].read(0, bytemuck::cast_slice_mut(&mut gs)).unwrap();
+        assert!(gq == want_q, "quant codes mismatch ({rows}x{cols})");
+        assert!(gs == want_s, "quant scales mismatch ({rows}x{cols}): {gs:?} vs {want_s:?}");
+    }
+
+    // 2. W8A8 GEMM vs CPU (int8 codes x scales), incl. tails, acts, F16/F32 and Split-K.
+    for &(m_rows, n_tok, k, act, out_f16, split) in &[
+        (136usize, 130usize, 96usize, 0u32, false, 1usize),  // odd M/N/K tails
+        (272usize, 193usize, 128usize, 1u32, true, 1usize),  // gelu_tanh, F16
+        (144usize, 73usize, 64usize, 2u32, true, 1usize),    // gelu_erf
+        (200usize, 126usize, 160usize, 0u32, false, 3usize), // Split-K (K tail 160 = 128 + 32)
+        (384usize, 256usize, 608usize, 2u32, true, 2usize),  // patch-like K, gelu_erf, split
+    ] {
+        let w_bits = to_f16_bits(&det_f32(111 + m_rows as u64, m_rows * k, 0.3));
+        let x_bits = to_f16_bits(&det_f32(211 + n_tok as u64, n_tok * k, 0.5));
+        let b_f32 = det_f32(311 + k as u64, m_rows, 0.2);
+        let (wq, ws) = quant_rows(&from_f16_bits(&w_bits), m_rows, k);
+        let (xq, xs) = quant_rows(&from_f16_bits(&x_bits), n_tok, k);
+
+        // CPU reference from the quantized codes + scales.
+        let mut want = vec![0f32; n_tok * m_rows];
+        for t in 0..n_tok {
+            for f in 0..m_rows {
+                let mut dot = 0i64;
+                for j in 0..k {
+                    dot += wq[f * k + j] as i64 * xq[t * k + j] as i64;
+                }
+                let mut v = dot as f32 * ws[f] * xs[t] + b_f32[f];
+                v = match act {
+                    1 => {
+                        let z = (0.7978845608028654f32 * (v + 0.044715f32 * v * v * v)).clamp(-10.0, 10.0);
+                        0.5 * v * (1.0 + z.tanh())
+                    }
+                    2 => 0.5 * v * (1.0 + unsafe { libm_erff(v * 0.7071067811865475f32) }),
+                    _ => v,
+                };
+                want[t * m_rows + f] = if out_f16 { half::f16::from_f32(v).to_f32() } else { v };
+            }
+        }
+
+        let nm = n_tok * m_rows;
+        let obytes = nm * if out_f16 { 2 } else { 4 };
+        let mut keep = Vec::new();
+        let iwc = upload_bytes_buf(&mut keep, &ctx, bytemuck::cast_slice(&wq));
+        let iws = upload_f32_buf(&mut keep, &ctx, &ws);
+        let ixc = upload_bytes_buf(&mut keep, &ctx, bytemuck::cast_slice(&xq));
+        let ixs = upload_f32_buf(&mut keep, &ctx, &xs);
+        let ib = upload_f32_buf(&mut keep, &ctx, &b_f32);
+        let io = alloc_buf(&mut keep, &ctx, obytes);
+        let ipart = alloc_buf(&mut keep, &ctx, split * nm * 4);
+        let kname = if out_f16 { "vit_gemm_imma32_q8_128x128_f16" } else { "vit_gemm_imma32_q8_128x128_f32" };
+        let mut args = AsrOpArgs {
+            b0: keep[iwc].ptr(),
+            b1: keep[iws].ptr(),
+            b2: keep[ixc].ptr(),
+            b3: keep[ixs].ptr(),
+            b4: keep[io].ptr(),
+            b5: keep[ib].ptr(),
+            b6: keep[ipart].ptr(),
+            a0: m_rows as u32,
+            a1: n_tok as u32,
+            a2: k as u32,
+            a3: act,
+            a4: split as u32,
+            ..Default::default()
+        };
+        let grid = [(m_rows as u32).div_ceil(128), (n_tok as u32).div_ceil(128), split as u32];
+        unsafe {
+            kernels
+                .launch(kname, &LaunchConfig::new(grid, [256, 1, 1], &stream), &mut args)
+                .unwrap();
+        }
+        if split > 1 {
+            let mut rargs = AsrOpArgs {
+                b0: keep[ipart].ptr(),
+                b1: keep[ib].ptr(),
+                b2: keep[io].ptr(),
+                a0: split as u32,
+                a1: nm as u32,
+                a2: u32::from(out_f16),
+                a3: act,
+                a4: m_rows as u32,
+                ..Default::default()
+            };
+            unsafe {
+                kernels
+                    .launch(
+                        "vit_splitk_reduce",
+                        &LaunchConfig::new([((nm.div_ceil(4) as u32).div_ceil(256)), 1, 1], [256, 1, 1], &stream),
+                        &mut rargs,
+                    )
+                    .unwrap();
+            }
+        }
+        stream.synchronize().unwrap();
+        let mut raw = vec![0u8; obytes];
+        keep[io].read(0, &mut raw).unwrap();
+        let got: Vec<f32> = if out_f16 {
+            let bits: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            from_f16_bits(&bits)
+        } else {
+            raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        let cos = cosine(&want, &got);
+        let max_err = want.iter().zip(got.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            cos > 0.99999 && max_err < if out_f16 { 0.02 } else { 2e-3 },
+            "q8 gemm ({m_rows}x{n_tok}x{k}, act={act}, f16={out_f16}, split={split}): cos={cos:.7} max_err={max_err:.4e}"
+        );
+    }
+}
+
 /// The small-N `64x64` tile must be bit-identical to `128x128` (same `BK = 32` k-order and swizzle).
 #[test]
 fn vit_gemm_hmma_64x64_matches_128x128_and_cpu() {

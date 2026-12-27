@@ -346,6 +346,85 @@ impl VitUploader {
     }
 }
 
+/// `LUNATIC_VISION_Q8=1` enables the W8A8 `IMMA.16832` ViT GEMMs (per-channel int8 weights,
+/// per-token int8 activations). Off by default: quantized activations shift the vision embedding
+/// numerics slightly (`~0.9998` cosine on the toy checkpoint, identical OCR-style answers on the
+/// real model).
+fn vision_q8_requested() -> bool {
+    matches!(
+        std::env::var("LUNATIC_VISION_Q8").ok().as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// Host F16 matrix `[rows, cols]` -> per-row int8 codes + f32 scale (`d = amax / 127`,
+/// `q = rn(v / d)` clamped to +-127), the weight layout of the `vit_gemm_imma32_q8_*` kernels.
+fn f16_mat_to_q8row(bits: &[u16], rows: usize, cols: usize) -> (Vec<i8>, Vec<f32>) {
+    // f16 -> f32 lookup table (256 KiB) + bitwise |amax| (f16 magnitudes order as `bits & 0x7FFF`), so
+    // each element is converted once: ~1.85B elements on a Q8_0 `mmproj` load stay sub-second.
+    let mut lut = vec![0f32; 65536];
+    for (i, v) in lut.iter_mut().enumerate() {
+        *v = f16::from_bits(i as u16).to_f32();
+    }
+    let mut codes = vec![0i8; rows * cols];
+    let mut scales = vec![0f32; rows];
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 16);
+    let chunk = rows.div_ceil(threads).max(1);
+    let lut = &lut;
+    std::thread::scope(|s| {
+        for (ri, (cchunk, schunk)) in
+            codes.chunks_mut(chunk * cols).zip(scales.chunks_mut(chunk)).enumerate()
+        {
+            let r0 = ri * chunk;
+            let nrows = cchunk.len() / cols;
+            let src = &bits[r0 * cols..(r0 + nrows) * cols];
+            s.spawn(move || {
+                for r in 0..nrows {
+                    let row = &src[r * cols..(r + 1) * cols];
+                    let mut bits_max = 0u16;
+                    for &b in row {
+                        bits_max = bits_max.max(b & 0x7FFF);
+                    }
+                    let amax = if bits_max < 0x7C00 { lut[bits_max as usize] } else { 0.0 };
+                    let d = amax / 127.0;
+                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    let out = &mut cchunk[r * cols..(r + 1) * cols];
+                    for (o, &b) in out.iter_mut().zip(row.iter()) {
+                        *o = (lut[b as usize] * inv).round().clamp(-127.0, 127.0) as i8;
+                    }
+                    schunk[r] = d;
+                }
+            });
+        }
+    });
+    (codes, scales)
+}
+
+/// Upload one vision weight matrix: F16 padded (`q8 = false`), or per-row Q8 codes + f32 scales
+/// (`q8 = true`, recording the codes -> scales buffer pair for `launch_gemm`).
+#[allow(clippy::too_many_arguments)]
+fn emit_weight(
+    keep: &mut Vec<DeviceBuffer>,
+    ctx: &Context,
+    up: &mut VitUploader,
+    stream: &Stream,
+    f16_host: &[u16],
+    rows_pad: usize,
+    k_pad: usize,
+    q8: bool,
+    pairs: &mut Vec<(usize, usize)>,
+) -> Result<usize> {
+    if q8 {
+        let (codes, scales) = f16_mat_to_q8row(f16_host, rows_pad, k_pad);
+        let ci = up.upload(keep, ctx, stream, bytemuck::cast_slice(&codes))?;
+        let si = up.upload(keep, ctx, stream, bytemuck::cast_slice(&scales))?;
+        pairs.push((ci, si));
+        Ok(ci)
+    } else {
+        up.upload(keep, ctx, stream, bytemuck::cast_slice(f16_host))
+    }
+}
+
 fn upload_hf_mat_f16(
     keep: &mut Vec<DeviceBuffer>,
     ctx: &Context,
@@ -358,10 +437,13 @@ fn upload_hf_mat_f16(
     cols: usize,
     k_pad: usize,
     rows_pad: usize,
+    q8: bool,
+    pairs: &mut Vec<(usize, usize)>,
 ) -> Result<usize> {
-    let mut f16_dst = vec![0u16; rows_pad.max(rows) * k_pad];
+    let rows_pad = rows_pad.max(rows);
+    let mut f16_dst = vec![0u16; rows_pad * k_pad];
     dequant_hf_rows_f16(st, lut, stem, rows, cols, &mut f16_dst, k_pad)?;
-    up.upload(keep, ctx, stream, bytemuck::cast_slice(&f16_dst))
+    emit_weight(keep, ctx, up, stream, &f16_dst, rows_pad, k_pad, q8, pairs)
 }
 
 
@@ -511,6 +593,8 @@ fn upload_vit_mat_f16(
     name: &str,
     k_pad: usize,
     rows_pad: usize,
+    q8: bool,
+    pairs: &mut Vec<(usize, usize)>,
 ) -> Result<usize> {
     let t = g
         .tensors
@@ -521,7 +605,7 @@ fn upload_vit_mat_f16(
     let rows = t.dims.get(1).copied().unwrap_or(1) as usize;
     let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
     let raw = g.tensor_bytes(name)?;
-    if canon == Canonical::F16 {
+    if canon == Canonical::F16 && !q8 {
         if k == k_pad && rows == rows_pad {
             return up.upload(keep, ctx, stream, raw);
         }
@@ -538,9 +622,10 @@ fn upload_vit_mat_f16(
         }
         return up.upload(keep, ctx, stream, &dst);
     }
-    let mut f16_dst = vec![0u16; rows_pad.max(rows) * k_pad];
+    let rows_pad = rows_pad.max(rows);
+    let mut f16_dst = vec![0u16; rows_pad * k_pad];
     read_gguf_rows_f16(g, name, rows, k, &mut f16_dst, k_pad)?;
-    up.upload(keep, ctx, stream, bytemuck::cast_slice(&f16_dst))
+    emit_weight(keep, ctx, up, stream, &f16_dst, rows_pad, k_pad, q8, pairs)
 }
 
 fn upload_f32_pad_buf(
@@ -631,6 +716,10 @@ pub struct VisionEncoderCuda {
     i_seg_bounds: Option<usize>,
     i_mm_out: usize,        // [alloc_merged, proj_dim] F32
     i_partial_f32: usize,   // [VIT_SPLITK_BUDGET / 4] F32 Split-K partial planes
+    i_x_q8: Option<usize>,  // [alloc_pos, q8_k_max] int8 activation codes (W8A8 mode)
+    i_x_s: Option<usize>,   // [alloc_pos] f32 activation scales (one per token row)
+    q8_k_max: usize,        // widest GEMM K (activation scratch stride)
+    q8_w_scales: HashMap<usize, usize>, // weight codes buffer -> scales buffer (W8A8 mode)
 
     // Per-(rw, rh, nx_p, ny_p) CUDA Graph cache
     graphs: HashMap<(usize, usize, usize, usize), GraphExec>,
@@ -685,6 +774,8 @@ impl VisionEncoderCuda {
         let stream = Stream::new(&ctx, 0)?;
         let mut up = VitUploader::new();
         let kernels = Kernels::load_auto(&ctx, sm)?;
+        let q8 = vision_q8_requested() && sm.has_imma_s8();
+        let mut q8_pairs: Vec<(usize, usize)> = Vec::new();
 
         let g = Gguf::open(mmproj_path)
             .with_context(|| format!("open mmproj {}", mmproj_path.display()))?;
@@ -803,7 +894,7 @@ impl VisionEncoderCuda {
             .map(|c| upload_f32_buf(&mut keep, &ctx, c))
             .transpose()?;
         let i_norm_params = upload_f32_buf(&mut keep, &ctx, &norm_params)?;
-        let i_patch_w = up.upload(&mut keep, &ctx, &stream, bytemuck::cast_slice(&pw_f16))?;
+        let i_patch_w = emit_weight(&mut keep, &ctx, &mut up, &stream, &pw_f16, e, k_patch_pad, q8, &mut q8_pairs)?;
         let i_patch_b = patch_b
             .as_ref()
             .map(|pb| upload_f32_pad_buf(&mut keep, &ctx, pb, e))
@@ -864,25 +955,25 @@ impl VisionEncoderCuda {
                     qkv_b[2 * e..3 * e].copy_from_slice(&bv);
                 }
                 VitQkvCuda::Fused {
-                    w: up.upload(&mut keep, &ctx, &stream, bytemuck::cast_slice(&qkv_w))?,
+                    w: emit_weight(&mut keep, &ctx, &mut up, &stream, &qkv_w, 3 * e, e, q8, &mut q8_pairs)?,
                     b: upload_f32_pad_buf(&mut keep, &ctx, &qkv_b, 3 * e)?,
                 }
             } else if has_tensor(&g, &pfx("attn_qkv.weight")) {
                 VitQkvCuda::Fused {
-                    w: upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("attn_qkv.weight"), e, 3 * e)?,
+                    w: upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("attn_qkv.weight"), e, 3 * e, q8, &mut q8_pairs)?,
                     b: upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("attn_qkv.bias"))?, 3 * e)?,
                 }
             } else {
                 VitQkvCuda::Split {
-                    wq: upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("attn_q.weight"), e, e)?,
+                    wq: upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("attn_q.weight"), e, e, q8, &mut q8_pairs)?,
                     bq: upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("attn_q.bias"))?, e)?,
-                    wk: upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("attn_k.weight"), e, e)?,
+                    wk: upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("attn_k.weight"), e, e, q8, &mut q8_pairs)?,
                     bk: upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("attn_k.bias"))?, e)?,
-                    wv: upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("attn_v.weight"), e, e)?,
+                    wv: upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("attn_v.weight"), e, e, q8, &mut q8_pairs)?,
                     bv: upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("attn_v.bias"))?, e)?,
                 }
             };
-            let wo = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("attn_out.weight"), e, e)?;
+            let wo = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("attn_out.weight"), e, e, q8, &mut q8_pairs)?;
             let wo_b = upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("attn_out.bias"))?, e)?;
             let ls1 = if has_tensor(&g, &pfx("ls1.weight")) {
                 Some(upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("ls1.weight"))?, e)?)
@@ -891,9 +982,9 @@ impl VisionEncoderCuda {
             };
             let ln2_w = upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("ln2.weight"))?, e)?;
             let ln2_b = upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("ln2.bias"))?, e)?;
-            let up_w = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("ffn_up.weight"), e, ff_pad)?;
+            let up_w = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("ffn_up.weight"), e, ff_pad, q8, &mut q8_pairs)?;
             let up_b = upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("ffn_up.bias"))?, ff_pad)?;
-            let dn_w = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("ffn_down.weight"), ff_pad, e)?;
+            let dn_w = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, &pfx("ffn_down.weight"), ff_pad, e, q8, &mut q8_pairs)?;
             let dn_b = upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("ffn_down.bias"))?, e)?;
             let ls2 = if has_tensor(&g, &pfx("ls2.weight")) {
                 Some(upload_f32_pad_buf(&mut keep, &ctx, &read_f32_tensor(&g, &pfx("ls2.weight"))?, e)?)
@@ -916,13 +1007,13 @@ impl VisionEncoderCuda {
 
         let (i_mm0_w, i_mm0_b, i_mm1_w, i_mm1_b, i_mm2_w, i_mm2_b) = match cfg.arch {
             VisionArch::Qwen3Vl => {
-                let w0 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, "mm.0.weight", m_dim, m_dim)?;
+                let w0 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, "mm.0.weight", m_dim, m_dim, q8, &mut q8_pairs)?;
                 let b0 = has_tensor(&g, "mm.0.bias")
                     .then(|| read_f32_tensor(&g, "mm.0.bias"))
                     .transpose()?
                     .map(|v| upload_f32_pad_buf(&mut keep, &ctx, &v, m_dim))
                     .transpose()?;
-                let w1 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, "mm.2.weight", m_dim, cfg.proj_dim)?;
+                let w1 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, "mm.2.weight", m_dim, cfg.proj_dim, q8, &mut q8_pairs)?;
                 let b1 = has_tensor(&g, "mm.2.bias")
                     .then(|| read_f32_tensor(&g, "mm.2.bias"))
                     .transpose()?
@@ -931,8 +1022,8 @@ impl VisionEncoderCuda {
                 (w0, b0, w1, b1, None, None)
             }
             VisionArch::Inkling2v => {
-                let w0 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, "mm.1.weight", m_dim, m_dim)?;
-                let w1 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, "mm.2.weight", m_dim, cfg.proj_dim)?;
+                let w0 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, "mm.1.weight", m_dim, m_dim, q8, &mut q8_pairs)?;
+                let w1 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, "mm.2.weight", m_dim, cfg.proj_dim, q8, &mut q8_pairs)?;
                 (w0, None, w1, None, None, None)
             }
             VisionArch::MuseGlimmer => {
@@ -943,19 +1034,19 @@ impl VisionEncoderCuda {
                 } else {
                     ("mm.2.weight", "mm.2.bias", "mm.4.weight", "mm.4.bias")
                 };
-                let w0 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, "mm.0.weight", m_dim, adapter_dim_pad)?;
+                let w0 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, "mm.0.weight", m_dim, adapter_dim_pad, q8, &mut q8_pairs)?;
                 let b0 = has_tensor(&g, "mm.0.bias")
                     .then(|| read_f32_tensor(&g, "mm.0.bias"))
                     .transpose()?
                     .map(|v| upload_f32_pad_buf(&mut keep, &ctx, &v, adapter_dim_pad))
                     .transpose()?;
-                let w1 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, fc2_w_name, adapter_dim_pad, adapter_dim_pad)?;
+                let w1 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, fc2_w_name, adapter_dim_pad, adapter_dim_pad, q8, &mut q8_pairs)?;
                 let b1 = has_tensor(&g, fc2_b_name)
                     .then(|| read_f32_tensor(&g, fc2_b_name))
                     .transpose()?
                     .map(|v| upload_f32_pad_buf(&mut keep, &ctx, &v, adapter_dim_pad))
                     .transpose()?;
-                let w2 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, proj_w_name, adapter_dim_pad, cfg.proj_dim)?;
+                let w2 = upload_vit_mat_f16(&mut keep, &ctx, &mut up, &stream, &g, proj_w_name, adapter_dim_pad, cfg.proj_dim, q8, &mut q8_pairs)?;
                 let b2 = has_tensor(&g, proj_b_name)
                     .then(|| read_f32_tensor(&g, proj_b_name))
                     .transpose()?
@@ -999,6 +1090,7 @@ impl VisionEncoderCuda {
             i_mm1_b,
             i_mm2_w,
             i_mm2_b,
+            q8_pairs,
         )
     }
 
@@ -1174,6 +1266,8 @@ impl VisionEncoderCuda {
         let stream = Stream::new(&ctx, 0)?;
         let mut up = VitUploader::new();
         let kernels = Kernels::load_auto(&ctx, sm)?;
+        let q8 = vision_q8_requested() && sm.has_imma_s8();
+        let mut q8_pairs: Vec<(usize, usize)> = Vec::new();
 
         let st = open_glimmer_vision_safetensors(dir)?;
         let lut = fp8_lut();
@@ -1226,7 +1320,7 @@ impl VisionEncoderCuda {
         let mut keep = Vec::new();
         let i_pos_embd = upload_f32_buf(&mut keep, &ctx, &pos_embd)?;
         let i_norm_params = upload_f32_buf(&mut keep, &ctx, &norm_params)?;
-        let i_patch_w = up.upload(&mut keep, &ctx, &stream, bytemuck::cast_slice(&pw_f16))?;
+        let i_patch_w = emit_weight(&mut keep, &ctx, &mut up, &stream, &pw_f16, e, k_patch_pad, q8, &mut q8_pairs)?;
         let i_patch_b = patch_b
             .as_ref()
             .map(|pb| upload_f32_pad_buf(&mut keep, &ctx, pb, e))
@@ -1259,17 +1353,17 @@ impl VisionEncoderCuda {
             qkv_b.extend_from_slice(&st.read_f32(&p("attn.v_proj.bias"))?);
             ensure!(qkv_b.len() == 3 * e, "layer {il}: unexpected qkv bias len {}", qkv_b.len());
             let qkv = VitQkvCuda::Fused {
-                w: up.upload(&mut keep, &ctx, &stream, bytemuck::cast_slice(&qkv_w))?,
+                w: emit_weight(&mut keep, &ctx, &mut up, &stream, &qkv_w, 3 * e, e, q8, &mut q8_pairs)?,
                 b: upload_f32_pad_buf(&mut keep, &ctx, &qkv_b, 3 * e)?,
             };
 
-            let wo = upload_hf_mat_f16(&mut keep, &ctx, &mut up, &stream, &st, &lut, &p("attn.proj"), e, e, e, e)?;
+            let wo = upload_hf_mat_f16(&mut keep, &ctx, &mut up, &stream, &st, &lut, &p("attn.proj"), e, e, e, e, q8, &mut q8_pairs)?;
             let wo_b = upload_f32_pad_buf(&mut keep, &ctx, &st.read_f32(&p("attn.proj.bias"))?, e)?;
             let ln2_w = upload_f32_pad_buf(&mut keep, &ctx, &st.read_f32(&p("norm2.weight"))?, e)?;
             let ln2_b = upload_f32_pad_buf(&mut keep, &ctx, &st.read_f32(&p("norm2.bias"))?, e)?;
-            let up_w = upload_hf_mat_f16(&mut keep, &ctx, &mut up, &stream, &st, &lut, &p("mlp.fc1"), n_ff, e, e, ff_pad)?;
+            let up_w = upload_hf_mat_f16(&mut keep, &ctx, &mut up, &stream, &st, &lut, &p("mlp.fc1"), n_ff, e, e, ff_pad, q8, &mut q8_pairs)?;
             let up_b = upload_f32_pad_buf(&mut keep, &ctx, &st.read_f32(&p("mlp.fc1.bias"))?, ff_pad)?;
-            let dn_w = upload_hf_mat_f16(&mut keep, &ctx, &mut up, &stream, &st, &lut, &p("mlp.fc2"), e, n_ff, ff_pad, e)?;
+            let dn_w = upload_hf_mat_f16(&mut keep, &ctx, &mut up, &stream, &st, &lut, &p("mlp.fc2"), e, n_ff, ff_pad, e, q8, &mut q8_pairs)?;
             let dn_b = upload_f32_pad_buf(&mut keep, &ctx, &st.read_f32(&p("mlp.fc2.bias"))?, e)?;
 
             layers.push(VitLayerCuda {
@@ -1301,6 +1395,8 @@ impl VisionEncoderCuda {
             m_dim,
             m_dim,
             adapter_dim_pad,
+            q8,
+            &mut q8_pairs,
         )?;
         let i_mm0_b = st
             .has("model.vision_adapter.fc1.bias")
@@ -1320,6 +1416,8 @@ impl VisionEncoderCuda {
             adapter_dim,
             adapter_dim_pad,
             adapter_dim_pad,
+            q8,
+            &mut q8_pairs,
         )?;
         let i_mm1_b = st
             .has("model.vision_adapter.fc2.bias")
@@ -1339,6 +1437,8 @@ impl VisionEncoderCuda {
             adapter_dim,
             adapter_dim_pad,
             proj_dim,
+            q8,
+            &mut q8_pairs,
         )?);
         let i_mm2_b = st
             .has("model.vision_projection.bias")
@@ -1387,6 +1487,7 @@ impl VisionEncoderCuda {
             i_mm1_b,
             i_mm2_w,
             i_mm2_b,
+            q8_pairs,
         )
     }
 
@@ -1424,6 +1525,7 @@ impl VisionEncoderCuda {
         i_mm1_b: Option<usize>,
         i_mm2_w: Option<usize>,
         i_mm2_b: Option<usize>,
+        q8_pairs: Vec<(usize, usize)>,
     ) -> Result<Self> {
         let e = cfg.n_embd;
         let nh = cfg.n_head;
@@ -1457,6 +1559,22 @@ impl VisionEncoderCuda {
         };
         let i_mm_out = alloc_buf(&mut keep, &ctx, sc.mm_out_bytes)?;
         let i_partial_f32 = alloc_buf(&mut keep, &ctx, VIT_SPLITK_BUDGET)?;
+        // W8A8 (`LUNATIC_VISION_Q8=1`) activation scratch: [alloc_pos, widest GEMM K] int8 codes +
+        // f32 scales per 32 values.
+        let q8_k_max = [e, cfg.n_ff_pad, e * cfg.n_merge * cfg.n_merge, adapter_dim_pad, k_patch_pad]
+            .into_iter()
+            .max()
+            .unwrap_or(e)
+            .max(32)
+            .next_multiple_of(32);
+        let (i_x_q8, i_x_s) = if q8_pairs.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(alloc_buf(&mut keep, &ctx, alloc_pos * q8_k_max)?),
+                Some(alloc_buf(&mut keep, &ctx, alloc_pos * 4)?),
+            )
+        };
         let h_rgb = PinnedStage::alloc(&ctx, alloc_rgb_bytes);
         let h_mm_out = PinnedStage::alloc(&ctx, sc.mm_out_bytes);
 
@@ -1524,6 +1642,10 @@ impl VisionEncoderCuda {
             i_seg_bounds,
             i_mm_out,
             i_partial_f32,
+            i_x_q8,
+            i_x_s,
+            q8_k_max,
+            q8_w_scales: q8_pairs.into_iter().collect(),
             graphs: HashMap::new(),
         })
     }
@@ -1573,6 +1695,12 @@ impl VisionEncoderCuda {
         self.h_rgb = PinnedStage::alloc(&self._ctx, new_rgb.max(16));
         self.h_mm_out = PinnedStage::alloc(&self._ctx, sc.mm_out_bytes.max(16));
 
+        if let Some(idx) = self.i_x_q8 {
+            self.keep[idx] = DeviceBuffer::alloc(&self._ctx, (new_pos * self.q8_k_max).max(16))?;
+        }
+        if let Some(idx) = self.i_x_s {
+            self.keep[idx] = DeviceBuffer::alloc(&self._ctx, (new_pos * 4).max(16))?;
+        }
         self.alloc_pos = new_pos;
         self.alloc_merged = new_merged;
         self.alloc_rgb_bytes = new_rgb;
@@ -1593,6 +1721,20 @@ impl VisionEncoderCuda {
         k: usize,
         act: u32,
     ) -> Result<()> {
+        if let Some(&w_scales_idx) = self.q8_w_scales.get(&w_idx) {
+            return self.launch_gemm_q8(
+                out_f16,
+                w_idx,
+                w_scales_idx,
+                x_idx,
+                out_idx,
+                bias_idx,
+                m_rows,
+                n_tok,
+                k,
+                act,
+            );
+        }
         let mut args = AsrOpArgs {
             b0: self.keep[w_idx].ptr(),
             b1: self.keep[x_idx].ptr(),
@@ -1672,6 +1814,128 @@ impl VisionEncoderCuda {
             let mut rargs = AsrOpArgs {
                 b0: self.keep[self.i_partial_f32].ptr(),
                 b1: args.b3,
+                b2: self.keep[out_idx].ptr(),
+                a0: split as u32,
+                a1: nm as u32,
+                a2: u32::from(out_f16),
+                a3: act,
+                a4: m_rows as u32,
+                ..Default::default()
+            };
+            let rgrid = [(nm.div_ceil(4) as u32).div_ceil(256), 1, 1];
+            unsafe {
+                self.kernels.launch(
+                    "vit_splitk_reduce",
+                    &LaunchConfig::new(rgrid, [256, 1, 1], &self.stream),
+                    &mut rargs,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// W8A8 `IMMA.16832` path (`LUNATIC_VISION_Q8=1`): quantize the F16 activation rows to
+    /// per-32-block int8 codes + f32 scales, run the 128x64 feature x token tile, and (on `sm_86`,
+    /// for under-filled `f32`-output `wo`/`down` grids) a deterministic Split-K pass.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gemm_q8(
+        &self,
+        out_f16: bool,
+        w_idx: usize,
+        w_scales_idx: usize,
+        x_idx: usize,
+        out_idx: usize,
+        bias_idx: Option<usize>,
+        m_rows: usize,
+        n_tok: usize,
+        k: usize,
+        act: u32,
+    ) -> Result<()> {
+        let (Some(xq), Some(xs)) = (self.i_x_q8, self.i_x_s) else {
+            bail!("vision Q8 activation scratch not allocated");
+        };
+        ensure!(k % 32 == 0, "vision Q8 GEMM K={k} must be a multiple of 32");
+        ensure!(
+            n_tok * k <= self.keep[xq].len() && n_tok * 4 <= self.keep[xs].len(),
+            "vision Q8 activation scratch too small for {n_tok}x{k} (alloc_pos {} x {})",
+            self.alloc_pos,
+            self.q8_k_max
+        );
+        let mut qargs = AsrOpArgs {
+            b0: self.keep[x_idx].ptr(),
+            b1: self.keep[xq].ptr(),
+            b2: self.keep[xs].ptr(),
+            a0: k as u32,
+            a1: n_tok as u32,
+            ..Default::default()
+        };
+        unsafe {
+            self.kernels.launch(
+                "vit_quant_rows_q8",
+                &LaunchConfig::new([n_tok as u32, 1, 1], [256, 1, 1], &self.stream),
+                &mut qargs,
+            )?;
+        }
+
+        // Split-K: same rule as the F16 path (`sm_86`, `!out_f16` only).
+        let ctas = m_rows.div_ceil(128) * n_tok.div_ceil(128);
+        let splitk_on = std::env::var("LUNATIC_VIT_SPLITK").ok().as_deref() != Some("0");
+        let slots = 4 * self.kernels.sm_count as usize;
+        let mut split = 1usize;
+        if splitk_on
+            && self.kernels.sm.cc_num() == 86
+            && !out_f16
+            && (16..=160).contains(&ctas)
+            && m_rows % 4 == 0
+            && (m_rows * n_tok) % 4 == 0
+        {
+            let max_k = (k / 64).max(1);
+            let max_mem = (VIT_SPLITK_BUDGET / (n_tok * m_rows * 4).max(1)).max(1);
+            let want = slots.div_ceil(ctas).clamp(2, 4);
+            let s = want.min(max_k).min(max_mem);
+            if s >= 2 {
+                split = s;
+            }
+        }
+        // `down` (and the 6144/4096-wide adapters) have K >= 4096: a 2-tile M group keeps the
+        // weight slice inside the 6 MiB L2 between N-tiles.
+        let kname = if out_f16 {
+            if k >= 4096 {
+                "vit_gemm_imma32_q8_128x128_f16_gm2"
+            } else {
+                "vit_gemm_imma32_q8_128x128_f16"
+            }
+        } else if k >= 4096 {
+            "vit_gemm_imma32_q8_128x128_f32_gm2"
+        } else {
+            "vit_gemm_imma32_q8_128x128_f32"
+        };
+        let mut args = AsrOpArgs {
+            b0: self.keep[w_idx].ptr(),
+            b1: self.keep[w_scales_idx].ptr(),
+            b2: self.keep[xq].ptr(),
+            b3: self.keep[xs].ptr(),
+            b4: self.keep[out_idx].ptr(),
+            b5: bias_idx.map_or(0, |i| self.keep[i].ptr()),
+            b6: if split > 1 { self.keep[self.i_partial_f32].ptr() } else { 0 },
+            a0: m_rows as u32,
+            a1: n_tok as u32,
+            a2: k as u32,
+            a3: act,
+            a4: split as u32,
+            ..Default::default()
+        };
+        let grid = [
+            (m_rows as u32).div_ceil(128),
+            (n_tok as u32).div_ceil(128),
+            split as u32,
+        ];
+        unsafe { self.kernels.launch(kname, &LaunchConfig::new(grid, [256, 1, 1], &self.stream), &mut args)? };
+        if split > 1 {
+            let nm = m_rows * n_tok;
+            let mut rargs = AsrOpArgs {
+                b0: self.keep[self.i_partial_f32].ptr(),
+                b1: args.b5,
                 b2: self.keep[out_idx].ptr(),
                 a0: split as u32,
                 a1: nm as u32,

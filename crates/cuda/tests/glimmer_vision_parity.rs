@@ -1024,6 +1024,30 @@ fn glimmer_vision_hf_and_gguf_oracle_parity() {
         assert!(cos_gg > 0.9999 && max_gg < 5e-3, "{label} GGUF parity failed: cos={cos_gg} max_abs={max_gg}");
         assert!(cos_hg > 0.999999 && max_hg < 1e-5, "{label} HF-vs-GGUF mismatch: cos={cos_hg} max_abs={max_hg}");
     }
+
+    // 3. W8A8 IMMA GEMMs (`LUNATIC_VISION_Q8=1`): per-row int8 weights + activations are lossy, so
+    //    check the quantized encoder stays close to the F16 one (not bit-equal) on the same images.
+    let mut enc_q8 = {
+        let _g = EnvGuard("LUNATIC_VISION_Q8");
+        // SAFETY: GPU test binary runs single-threaded (`--test-threads=1`).
+        unsafe { std::env::set_var("LUNATIC_VISION_Q8", "1") };
+        VisionEncoderCuda::open(&gguf_path, Some(0)).expect("open Q8 GGUF MuseGlimmer mmproj")
+    };
+    for (label, png, _, _) in [
+        ("gh6_gw10", &png_small, 6usize, 10usize),
+        ("gh12_gw10", &png_multi_win, 12usize, 10usize),
+        ("gh36_gw34_scratch_grow", &png_grow, 36usize, 34usize),
+    ] {
+        let out_f16 = enc_gguf.encode_image_bytes(png).expect("encode F16 GGUF");
+        let out_q8 = enc_q8.encode_image_bytes(png).expect("encode Q8 GGUF");
+        assert_eq!(out_q8.n_tokens, out_f16.n_tokens, "{label}: Q8 token count");
+        let (cos_q8, max_q8) = compare_slices(&out_q8.embds, &out_f16.embds);
+        eprintln!("  [Q8 {label}] vs F16: cos={cos_q8:.6} max_abs={max_q8:.5}");
+        assert!(
+            cos_q8 > 0.99 && out_q8.embds.iter().all(|v| v.is_finite()),
+            "{label}: Q8 embeddings diverged from F16: cos={cos_q8} max_abs={max_q8}"
+        );
+    }
 }
 
 struct EnvGuard(&'static str);
