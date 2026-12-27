@@ -66,18 +66,21 @@ fn ecapa_cuda_matches_cpu_on_tiny_checkpoint() -> Result<()> {
     let dev = Device::get(0)?;
     let gpu = EcapaCuda::load(dir.path(), dev)?;
     assert_eq!(gpu.embedding_dim(), cfg.embedding_dim);
-    for (secs, seed) in [(1usize, 1u64), (2, 2), (7, 3)] {
-        let pcm = speech_like(secs * SAMPLE_RATE, seed);
+    for (samples, seed) in [(80usize, 0u64), (SAMPLE_RATE, 1), (2 * SAMPLE_RATE, 2), (7 * SAMPLE_RATE, 3)] {
+        let pcm = speech_like(samples, seed);
         let (feats, t) = cpu_fbank(&cpu, &pcm)?;
         let c = cpu.forward_fbank(&feats, t)?;
         let g = gpu.forward_fbank(&feats, t)?;
         assert_eq!(c.len(), g.len());
         let max_abs = c.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         let cos = cosine(&c, &g);
-        eprintln!("tiny {secs}s (t={t}): max_abs={max_abs:.3e} cosine={cos:.8}");
-        assert!(cos > 0.99999, "tiny {secs}s: cosine {cos}");
-        assert!(max_abs < 1e-3, "tiny {secs}s: max_abs {max_abs:e}");
+        eprintln!("tiny samples={samples} (t={t}): max_abs={max_abs:.3e} cosine={cos:.8}");
+        assert!(cos > 0.99999, "tiny samples={samples}: cosine {cos}");
+        assert!(max_abs < 1e-3, "tiny samples={samples}: max_abs {max_abs:e}");
     }
+    // `t = 0` must fail cleanly with a range error before launching any kernel.
+    let err = gpu.forward_fbank(&[], 0).unwrap_err();
+    assert!(format!("{err:#}").contains("fbank t=0"), "unexpected t=0 err: {err:#}");
     Ok(())
 }
 
@@ -171,6 +174,81 @@ fn vi_gemm_matches_cpu_reference() -> Result<()> {
         }
         eprintln!("vi_gemm m={m} n={n} k={k}: max_abs_err={max_err:.3e}");
         assert!(max_err < 2e-3 * (k as f32).sqrt(), "vi_gemm {m}x{n}x{k}: {max_err:e}");
+    }
+    Ok(())
+}
+
+/// Non-ignored kernel parity covering `vi_gemm_tf32_{32x32,64x64,128x128}` and `vi_gemv`
+/// on unaligned `(M, N, K)` shapes (`K % 4 != 0`, `N % 4 != 0`) with fused `bias + ReLU + BN + Tanh`.
+#[test]
+fn vi_gemm_tf32_and_gemv_match_cpu_reference() -> Result<()> {
+    use cuda::params::TtsOpArgs;
+    use cuda::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let kernels = Kernels::load_auto(&ctx, dev.sm()?)?;
+    if !kernels.has("vi_gemm_tf32_64x64") {
+        eprintln!("skipping TF32 test: kernel not in cubin");
+        return Ok(());
+    }
+    let stream = Stream::new(&ctx, 0)?;
+    let mut s = 0xD1B5_4A32_D192_ED03u64;
+    let mut rnd = || {
+        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+        ((s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+    };
+    let cases: [(&str, usize, usize, usize, u32, u32, u32); 6] = [
+        ("vi_gemm_tf32_32x32", 67, 65, 19, 32, 128, 1),
+        ("vi_gemm_tf32_64x64", 131, 130, 35, 64, 128, 3),
+        ("vi_gemm_tf32_128x128", 259, 257, 37, 128, 256, 1),
+        ("vi_gemm_tf32_128x128", 513, 513, 17, 128, 256, 0),
+        ("vi_gemv", 19, 1, 13, 4, 128, 1),
+        ("vi_gemv", 192, 1, 64, 4, 128, 3),
+    ];
+    for (kname, m, n, k, tile, block, flags) in cases {
+        let a: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
+        let b: Vec<f32> = (0..k * n).map(|_| rnd()).collect();
+        let bias: Vec<f32> = (0..m).map(|_| rnd() * 0.5).collect();
+        let bn_s: Vec<f32> = (0..m).map(|_| 0.5 + 0.5 * rnd().abs()).collect();
+        let bn_sh: Vec<f32> = (0..m).map(|_| rnd() * 0.25).collect();
+        let up = |v: &[f32]| -> Result<DeviceBuffer> {
+            let d = DeviceBuffer::alloc(&ctx, v.len() * 4)?;
+            d.write(0, bytemuck::cast_slice(v))?;
+            Ok(d)
+        };
+        let da = up(&a)?; let db = up(&b)?; let dbias = up(&bias)?;
+        let ds = up(&bn_s)?; let dsh = up(&bn_sh)?;
+        let dc = DeviceBuffer::alloc(&ctx, m * n * 4)?;
+        let mut args = TtsOpArgs {
+            b0: da.ptr(), b1: db.ptr(), b2: dc.ptr(), b3: dbias.ptr(),
+            b4: ds.ptr(), b5: dsh.ptr(),
+            a0: m as u32, a1: n as u32, a2: k as u32, a3: flags,
+            ..Default::default()
+        };
+        let grid = if kname == "vi_gemv" {
+            [(m as u32).div_ceil(tile), 1, 1]
+        } else {
+            [(m as u32).div_ceil(tile), (n as u32).div_ceil(tile), 1]
+        };
+        unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [block, 1, 1], &stream), &mut args)?; }
+        stream.synchronize()?;
+        let mut got = vec![0f32; m * n];
+        dc.read(0, bytemuck::cast_slice_mut(&mut got))?;
+        let mut max_err = 0f32;
+        for (i, &g) in got.iter().enumerate() {
+            let (r, c) = (i / n, i % n);
+            let mut want: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum::<f32>() + bias[r];
+            if flags & 1 != 0 { want = want.max(0.0); }
+            want = want * bn_s[r] + bn_sh[r];
+            if flags & 2 != 0 { want = want.tanh(); }
+            max_err = max_err.max((want - g).abs());
+        }
+        let tol = if kname == "vi_gemv" { 1e-4 } else { 5e-3 * (k as f32).sqrt() };
+        eprintln!("{kname} m={m} n={n} k={k} flags={flags}: max_abs_err={max_err:.3e}");
+        assert!(max_err < tol, "{kname} {m}x{n}x{k}: max_err={max_err:e} >= {tol:e}");
     }
     Ok(())
 }

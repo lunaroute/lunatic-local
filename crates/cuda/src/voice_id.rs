@@ -468,11 +468,11 @@ impl EcapaCuda {
         ensure!(!pcm_16k.is_empty(), "empty PCM input");
         ensure!(pcm_16k.len() <= self.pcm.len() / 4, "fbank clip {} samples exceeds the {} single-pass window", pcm_16k.len(), self.pcm.len() / 4);
         ensure!(self.fb.n_mels == self.n_mels, "fbank n_mels != n_mels");
+        let n_frames = 1 + pcm_16k.len() / self.fb.hop;
+        ensure!(n_frames <= self.max_t, "fbank frames {n_frames} exceed max_t {}", self.max_t);
         let bytes = pcm_16k.len() * 4;
         run.pcm_host.host_slice_mut()[..bytes].copy_from_slice(bytemuck::cast_slice(pcm_16k));
         copy_uva_async(self.pcm.ptr(), run.pcm_host.ptr(), bytes, &self.stream)?;
-        let n_frames = 1 + pcm_16k.len() / self.fb.hop;
-        ensure!(n_frames <= self.max_t, "fbank frames {n_frames} exceed max_t {}", self.max_t);
         self.enqueue_fbank_kernels(pcm_16k.len(), n_frames, channel_major_out)?;
         Ok(n_frames)
     }
@@ -517,11 +517,17 @@ impl EcapaCuda {
     pub fn extract_fbank(&self, pcm_16k: &[f32]) -> Result<(Vec<f32>, usize)> {
         let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         self.ctx.bind()?;
-        let t = self.fbank_gpu_locked(&mut run, pcm_16k, false)?;
-        let mut out = vec![0f32; t * self.n_mels];
-        self.stream.synchronize()?;
-        self.sc.nlc.read(0, bytemuck::cast_slice_mut(&mut out))?;
-        Ok((out, t))
+        let res = (|| -> Result<(Vec<f32>, usize)> {
+            let t = self.fbank_gpu_locked(&mut run, pcm_16k, false)?;
+            let mut out = vec![0f32; t * self.n_mels];
+            self.stream.synchronize()?;
+            self.sc.nlc.read(0, bytemuck::cast_slice_mut(&mut out))?;
+            Ok((out, t))
+        })();
+        if res.is_err() {
+            let _ = self.stream.synchronize();
+        }
+        res
     }
 
     pub fn embedding_dim(&self) -> usize {
@@ -676,20 +682,27 @@ impl EcapaCuda {
         t: usize,
         taps: Option<&mut Vec<(String, Vec<f32>)>>,
     ) -> Result<Vec<f32>> {
+        ensure!(t >= 1 && t <= self.max_t, "fbank t={t} must be in 1..={}", self.max_t);
         ensure!(fbank_nlc.len() == t * self.n_mels, "fbank shape mismatch: {} != {t} x {}", fbank_nlc.len(), self.n_mels);
         ensure!(fbank_nlc.iter().all(|v| v.is_finite()), "fbank features contain non-finite values");
         let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         self.ctx.bind()?;
-        self.sc.nlc.write(0, bytemuck::cast_slice(fbank_nlc))?;
-        let tf = t as u32;
-        let mut a = TtsOpArgs { b0: self.sc.nlc.ptr(), b1: self.sc.x.ptr(), a0: self.n_mels as u32, a1: tf, ..Default::default() };
-        self.launch("vi_transpose_cl", [((t * self.n_mels) as u32).div_ceil(256), 1, 1], 256, &mut a)?;
-        if taps.is_some() {
-            self.enqueue_network_x(t, taps)?;
-        } else {
-            self.run_network_x_locked(&mut run, t)?;
+        let res = (|| -> Result<Vec<f32>> {
+            self.sc.nlc.write(0, bytemuck::cast_slice(fbank_nlc))?;
+            let tf = t as u32;
+            let mut a = TtsOpArgs { b0: self.sc.nlc.ptr(), b1: self.sc.x.ptr(), a0: self.n_mels as u32, a1: tf, ..Default::default() };
+            self.launch("vi_transpose_cl", [((t * self.n_mels) as u32).div_ceil(256), 1, 1], 256, &mut a)?;
+            if taps.is_some() {
+                self.enqueue_network_x(t, taps)?;
+            } else {
+                self.run_network_x_locked(&mut run, t)?;
+            }
+            self.read_emb_locked(&mut run)
+        })();
+        if res.is_err() {
+            let _ = self.stream.synchronize();
         }
-        self.read_emb_locked(&mut run)
+        res
     }
 
     fn read_emb_locked(&self, run: &mut RunState) -> Result<Vec<f32>> {
@@ -812,38 +825,44 @@ impl EcapaCuda {
         ensure!(pcm_16k.iter().all(|v| v.is_finite()), "PCM contains non-finite samples");
         let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         self.ctx.bind()?;
-        if pcm_16k.len() <= SINGLE_PASS_SECS * SAMPLE_RATE {
-            let t = self.fbank_gpu_locked(&mut run, pcm_16k, true)?;
-            self.run_network_x_locked(&mut run, t)?;
-            return self.read_emb_locked(&mut run);
-        }
-        let window = WINDOW_SECS * SAMPLE_RATE;
-        let mut acc = vec![0f32; self.embedding_dim];
-        let mut n = 0usize;
-        for chunk in pcm_16k.chunks(window) {
-            if n > 0 && chunk.len() < SAMPLE_RATE {
-                break;
+        let res = (|| -> Result<Vec<f32>> {
+            if pcm_16k.len() <= SINGLE_PASS_SECS * SAMPLE_RATE {
+                let t = self.fbank_gpu_locked(&mut run, pcm_16k, true)?;
+                self.run_network_x_locked(&mut run, t)?;
+                return self.read_emb_locked(&mut run);
             }
-            let t = self.fbank_gpu_locked(&mut run, chunk, true)?;
-            self.run_network_x_locked(&mut run, t)?;
-            let emb = self.read_emb_locked(&mut run)?;
-            for (a, e) in acc.iter_mut().zip(&emb) {
-                *a += *e;
+            let window = WINDOW_SECS * SAMPLE_RATE;
+            let mut acc = vec![0f32; self.embedding_dim];
+            let mut n = 0usize;
+            for chunk in pcm_16k.chunks(window) {
+                if n > 0 && chunk.len() < SAMPLE_RATE {
+                    break;
+                }
+                let t = self.fbank_gpu_locked(&mut run, chunk, true)?;
+                self.run_network_x_locked(&mut run, t)?;
+                let emb = self.read_emb_locked(&mut run)?;
+                for (a, e) in acc.iter_mut().zip(&emb) {
+                    *a += *e;
+                }
+                n += 1;
             }
-            n += 1;
+            ensure!(n > 0, "no ECAPA windows extracted");
+            let inv = 1.0 / n as f32;
+            let mut norm = 0f64;
+            for a in &mut acc {
+                *a *= inv;
+                norm += (*a as f64) * (*a as f64);
+            }
+            let inv_n = (norm.max(0.0)).sqrt().recip() as f32;
+            for a in &mut acc {
+                *a *= inv_n;
+            }
+            Ok(acc)
+        })();
+        if res.is_err() {
+            let _ = self.stream.synchronize();
         }
-        ensure!(n > 0, "no ECAPA windows extracted");
-        let inv = 1.0 / n as f32;
-        let mut norm = 0f64;
-        for a in &mut acc {
-            *a *= inv;
-            norm += (*a as f64) * (*a as f64);
-        }
-        let inv_n = (norm.max(0.0)).sqrt().recip() as f32;
-        for a in &mut acc {
-            *a *= inv_n;
-        }
-        Ok(acc)
+        res
     }
 
     pub fn memory_gib(&self) -> f64 {
