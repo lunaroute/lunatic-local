@@ -72,7 +72,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/
 
 ## 6. Limits
 
-- Apple Silicon Metal only.
+- Apple Silicon Metal, 32-lane Vulkan (AMD RDNA 3/3.5 and Intel Arc Xe2/Xe3 on Linux) or NVIDIA CUDA.
 - One slot.
 - Context at most 262,144 tokens (the model's trained length).
 - `per_loop` cache mode only.
@@ -165,3 +165,40 @@ the f32 CPU reference's; run `DORY2_GGUF=<gguf> cargo test --release --locked -p
 `DORY2_NO_WMMA=1` selects the scalar f32 prefill GEMM (`1.1 TFLOPS`) for A/B. Multi-token batches submit
 in pieces of 128 GPU commands (`DORY2_SUBMIT_ITEMS=<n|0>` overrides) to stay well below the amdgpu
 `lockup_timeout` default of 2000 ms.
+
+### Linux: Intel Arc Xe2 / Xe3 (Vulkan, `intel-arc`)
+
+The same BF16 GGUF and server flags run on Intel Arc integrated GPUs through the ANV (Mesa) Vulkan
+driver. The kernels need only 32-lane subgroups, which ANV grants via `subgroupSizeControl`. The
+engine does **not** use its cooperative-matrix prefill GEMM here: that shader (`DORY2_WMMA`) is
+written for RDNA's 16×16×16 F16 fragments, while Intel's XMX tile is 8×16×16, so the engine selects
+it only when a 16×16×16 tile is present (`kernels::dory2::use_dory2_wmma`) and otherwise runs the
+scalar f32 tiled GEMM. Before that gate the engine picked the RDNA kernel on Intel and computed
+garbage (`max abs diff 3.4`) without failing. Measured on a Framework Laptop 13 Pro (Intel Core
+Ultra X7 358H, Arc B390, 30.9 GiB LPDDR5x, ANV Vulkan 1.4, `--ctx 4096`, temperature 0, HTTP
+`/v1/chat/completions`, 900-token fixture prompt, 128 streamed tokens, `tools/dory2_reference/bench.py`,
+three runs per cell):
+
+| Loops (`num_loops`) | Decode | Prefill | TTFT |
+| ---: | ---: | ---: | ---: |
+| 1 | `18.5 tok/s` (`15.8–18.7`) | `115 tok/s` | `7.8 s` |
+| 2 | `13.1 tok/s` (`13.08–13.12`) | `87.5 tok/s` | `10.3 s` |
+| 4 | `7.9 tok/s` (`7.9–8.0`) | `50 tok/s` | `17.9 s` |
+
+Decode is ahead of both the Radeon 890M (`13.3` / `9.4` / `5.9 tok/s`) and the Apple M4 (`13.7`
+`bf16` at 2 loops): single-token decode is bandwidth-bound and the scalar GEMV path is at the memory
+floor. Prefill is ~5–6× behind the 890M (`785` / `535` / `328 tok/s`), which uses the 16×16×16 WMMA
+GEMM; Intel's XMX units are not used for prefill yet. The llama.cpp comparison in the AMD section
+was not run here: NVIDIA's `llama.cpp` fork is not available on this machine and stock `llama.cpp`
+does not load the `dory2` architecture.
+
+Correctness on the real checkpoint (`NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf`, 8.31 GiB at 4K
+context): the Vulkan engine matches NVIDIA's llama.cpp fixtures (`tests/fixtures/dory2_llama_parity.json`)
+`48/48` steps at every loop count with a worst `|logprob|` error of `0.0009`–`0.021` (RDNA 890M
+`0.019`, GB10 `0.0099`). Run
+`DORY2_GGUF=<gguf> cargo test --release --locked -p model --test dory2_real dory2_gpu_matches_llama -- --ignored --nocapture`
+and `cargo test --release --locked -p model --test dory2_gpu` (`29/29`).
+
+An Intel XMX 8×16×16 prefill GEMM (to close the prefill gap) is the obvious follow-up; a first attempt
+and a standalone fragment-layout probe are recorded in
+`docs/superpowers/specs/2026-12-26-dory2-intel-arc-design.md`.

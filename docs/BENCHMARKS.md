@@ -2236,6 +2236,36 @@ The GLSL port of the Dory engine kernels (`crates/vk/shaders/dory2.comp`) on a R
 
 Correctness is pinned against NVIDIA's llama.cpp fixtures (`576/576` teacher-forced tokens exact at 1–4 loops, worst |logprob| error `0.019`, same order as the CPU reference) and the toy-checkpoint engine tests against the CPU reference (`cargo test -p model --test dory2_gpu`; decode within `3e-3` on RDNA versus `1e-3` on Apple, argmax equal on every step). Multi-token batches submit in pieces of 128 GPU commands (`DORY2_SUBMIT_ITEMS=<n|0>`) to stay under amdgpu's `2000 ms` `lockup_timeout`.
 
+### Dory 2.0 4B (`dory2`) on Intel Arc Xe3 Vulkan (Arc B390 / Panther Lake)
+
+The same GLSL Dory engine (`crates/vk/shaders/dory2.comp`) on an Intel Core Ultra X7 358H / Arc B390 iGPU
+(Framework Laptop 13 Pro, 30.9 GiB LPDDR5x, ANV Vulkan 1.4, `--ctx 4096`, temperature 0, HTTP
+`/v1/chat/completions`). The kernels need only 32-lane subgroups, which ANV provides through
+`subgroupSizeControl`, so Intel runs the RDNA engine's scalar decode path unchanged. The cooperative-matrix
+prefill GEMM is **not** used: its `DORY2_WMMA` shader is written for RDNA's 16×16×16 F16 fragments, while
+Intel's XMX tile is 8×16×16, and selecting it on Intel computed garbage (`max abs diff 3.4`) without an
+error. The engine now selects it only on a 16×16×16 tile (`kernels::dory2::use_dory2_wmma`, pinned by a
+CPU-only unit test); Intel keeps the scalar f32 tiled GEMM. Measured with `tools/dory2_reference/bench.py`,
+900-token fixture prompt, 128 streamed tokens, three runs per cell:
+
+| Loops | Decode | Prefill | 900-tok TTFT |
+| ---: | ---: | ---: | ---: |
+| 1 | `18.5 tok/s` (`15.8–18.7`) | `115 tok/s` | `7.8 s` |
+| 2 | `13.1 tok/s` | `87.5 tok/s` | `10.3 s` |
+| 4 | `7.9 tok/s` | `50 tok/s` | `17.9 s` |
+
+Decode is ahead of the Radeon 890M (`13.3` / `9.4` / `5.9 tok/s`) and the Apple M4 (`13.7 tok/s`, `bf16`,
+2 loops): single-token decode is bandwidth-bound and the scalar GEMV is at the memory floor. Prefill is
+~5–6× behind the 890M (`785` / `535` / `328 tok/s`), whose 16×16×16 WMMA GEMM this GPU's XMX units do not
+yet replace. The llama.cpp Vulkan comparison of the AMD section was not run here (NVIDIA's fork is not on
+this machine; stock `llama.cpp` does not load `dory2`).
+
+Correctness is pinned against NVIDIA's llama.cpp fixtures on the real checkpoint
+(`NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf`, 8.31 GiB at 4K context): `48/48` steps at every loop count,
+worst `|logprob|` error `0.0009`–`0.021` (RDNA 890M `0.019`, GB10 `0.0099`), and `cargo test -p model
+--test dory2_gpu` passes `29/29` (7 failed before the gate).
+
+
 ## Development & Testing
 
 ```bash

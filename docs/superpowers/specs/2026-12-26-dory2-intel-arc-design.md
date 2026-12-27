@@ -47,10 +47,19 @@ The Metal and CUDA engines, `dory2.metal`-only ops (16/17), model semantics, KV 
 - Real checkpoint (`NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf`, 8.31 GiB at 4K ctx),
   `dory2_real::dory2_gpu_matches_llama`: **48/48 exact steps at every loop count**, worst
   `|logprob err|` `0.0009`–`0.021` (RDNA 890M: `0.019`; GB10: `0.0099`).
-- `tools/dory2_reference/bench.py --k 2 --runs 3` (900-token prompt, HTTP streaming): decode
-  **12.7–13.2 tok/s**, prefill **87 tok/s**. Published comparison: Radeon 890M `9.4` / `535`,
-  Apple M4 `9.3` / `476`. Decode is ahead of both (bandwidth-bound, scalar path at the memory
-  floor); prefill is ~6× behind, which is the cooperative-matrix GEMM this GPU is not using.
+- `tools/dory2_reference/bench.py` (900-token prompt, HTTP streaming, 3 runs per cell), `bf16`:
+
+  | Loops | Decode | Prefill | TTFT |
+  | ---: | ---: | ---: | ---: |
+  | 1 | `18.5 tok/s` (`15.8–18.7`) | `115 tok/s` | `7.8 s` |
+  | 2 | `13.1 tok/s` | `87.5 tok/s` | `10.3 s` |
+  | 4 | `7.9 tok/s` | `50 tok/s` | `17.9 s` |
+
+  Published comparison at 2 loops: Radeon 890M `9.4` / `535`, Apple M4 `9.3` / `476`. Decode is
+  ahead of both (bandwidth-bound, scalar path at the memory floor); prefill is ~5–6× behind, which
+  is the cooperative-matrix GEMM this GPU is not using. The llama.cpp Vulkan comparison the RDNA
+  recipe reports was not run here: NVIDIA's `llama.cpp` fork is not on this machine and stock
+  `llama.cpp` does not load `dory2`.
 
 ## Follow-up
 

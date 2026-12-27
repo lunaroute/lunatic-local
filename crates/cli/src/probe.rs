@@ -1670,6 +1670,24 @@ mod tests {
     }
 
     #[test]
+    fn dory2_runs_on_intel_arc_vulkan_with_one_slot() {
+        let mut host = mock_mac(30.9, 23.2);
+        host.os = "Linux".into();
+        host.arch = "x86_64".into();
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].name = "Intel(R) Arc(tm) B390 (PTL)".into();
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        let d = evaluate_fit(&host, &ProbeOptions { ctx: 8192, ..Default::default() })
+            .into_iter()
+            .find(|e| e.model.id == "dory2-4b")
+            .expect("Dory 2.0 4B on Intel Arc Vulkan");
+        assert!(d.status.runnable(), "{:?}", d.status);
+        let two = evaluate_fit(&host, &ProbeOptions { ctx: 8192, slots: 2, ..Default::default() });
+        assert!(two.iter().all(|e| e.model.id != "dory2-4b"), "Dory 2 is single-slot");
+    }
+
+    #[test]
     fn amd_strix_uma_streaming_estimate() {
         let mut host = mock_mac(60.4, 52.4);
         host.os = "Linux".into();
