@@ -403,9 +403,20 @@ Same engine family and checkpoint as the Apple Silicon section above, measured o
 
 The CPU column includes the CPU SpeechBrain fbank (36.7 ms at 5 s, 220 ms at 30 s), which the CUDA path also moves on-chip (`vi_fbank_db` + `vi_fbank_norm`); the network forward alone is ~20 ms for a 30 s clip (~150 kernel launches; `vi_gemm` ~4.3 TFLOPS FP32 on the tiled 128x128x8 kernel). Device memory ~340 MiB; cold load 0.35 s after the CUDA context exists (1.38 s including context creation). Candidate matching is unchanged (CPU, `10` / `50` / `100` / `1,000` candidates: `0.010` / `0.051` / `0.103` / `1.03` ms on this host).
 
+**Optimized CUDA Engine on NVIDIA RTX 4090 (`sm_89` running `sm_86` cubin, 128 SMs, AMD EPYC 7742 host):** Double-buffered TF32 Tensor-Core GEMMs (`vi_gemm_tf32_{32x32,64x64,128x128}` via `mma.m16n8k8`, `0` `ptxas` spills across `sm_86`/`sm_120a`/`sm_121a`, `LUNATIC_VOICE_ID_FP32=1` opt-out), fused `bias + ReLU + BN + Tanh` epilogues (eliminating 28 `vi_post` passes), algebraic ASP global-context factorization (`-3×` `asp_tdnn` FLOPs, `-108.5 MiB` VRAM: `338.8 → 230.3 MiB`), warp-per-row `N=1` `vi_gemv` (`fc` `0.909 → 0.013 ms`, `se` `0.536 → 0.036 ms`), coalesced `[n_fft, 208]` fbank + direct channel-major output (`fbank` @ 30 s `2.40 → 0.30 ms`), fused `im2col + add` + direct Res2Net writes, pinned `HostMappedBuffer` I/O, zero-copy 16 kHz `embed_pcm`, `Mutex` thread safety (32 concurrent HTTP `/v1/audio/embeddings` across 8 clients: `max_diff = 0.0`, **`301.2 req/s`**), and bounded LRU CUDA Graph capture (`LUNATIC_VOICE_ID_NO_GRAPH=1` opt-out):
+
+| clip | RTX 4090 Baseline | **RTX 4090 Optimized (TF32 + Graph)** | **RTFx** | Speedup vs Base | Speedup vs CPU | Cosine / `max\|diff\|` vs CPU |
+|---|---:|---:|---:|---:|---:|---|
+| 1.50 s (`T=151`) | `6.3 ms` (`238×`) | **`1.2 ms`** (`1.17 ms` GPU) | **`1,286×`** | **`5.25×`** | `380×` | `0.99999875` / `3.29e-4` |
+| 5.00 s (`T=501`) | `6.8 ms` (`730×`) | **`1.8 ms`** (`1.67 ms` GPU) | **`2,776×`** | **`3.78×`** | `1,142×` | `0.99999982` / `1.25e-4` |
+| 15.00 s (`T=1501`) | `9.4 ms` (`1,593×`) | **`3.3 ms`** (`2.81 ms` GPU) | **`4,545×`** | **`2.85×`** | `2,639×` | `0.99999976` / `1.97e-4` |
+| 30.00 s (`T=3001`) | `13.5 ms` (`2,226×`) | **`4.9 ms`** (`3.84 ms` GPU) | **`6,070×`** | **`2.76×`** | `3,770×` | `0.99999982` / `1.32e-4` |
+| 45.00 s (3× 15 s) | `26.2 ms` (`1,720×`) | **`9.9 ms`** | **`4,533×`** | **`2.65×`** | `2,598×` | `0.99999988` / `9.09e-5` |
+| Diarized 7-spk (`97.6 s` demo) | `53.0 ms` `voice_id_ms` | **`16.8–18.0 ms`** `voice_id_ms` | — | **`3.0×`** | — | `7/7` speakers `cos ≥ 0.99999978` |
+
 ```bash
 cargo build --release --locked --no-default-features --features cuda --bin lunatic-local --bin perf_voice_id
-./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 3 --warmup 1 [--device cpu]   # backend= line
+./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 7 --warmup 2 --profile [--device cpu]
 ./target/release/lunatic-local embed-voice models/ecapa-tdnn-voxceleb clip16k.wav --device 0 --json
 ```
 
@@ -1093,6 +1104,8 @@ Measured on Ubuntu 22.04, `--release --locked --no-default-features --features c
 **Nemotron 3.5 Transcribe 30B-A4B** (`IQ4_NL` + `F16` PEE, `19.84 GiB` VRAM; `NT_DEBUG=1` splits LLM prefill `4,390 tok/s` and decode **214 tok/s** on the 4090 vs `2,653 tok/s` / `188 tok/s` on the 3090 — the `dec=` column below is prefill+decode): plain `10.02 s` EN **178.12 ms** (**56.3×**), `25.68 s` EN **317.57 ms** (`80.9×`), `10.02 s` DE **210.06 ms** (`47.7×`), DE→EN **150.28 ms** (`66.7×`); with the `DFlash-2` `BF16` drafter (`20.97 GiB`): **102.55 ms** (`97.7×`, `26/45` accepted, `9.67 tok/rnd`), **196.89 ms** (`130.4×`), **145.51 ms** (`68.9×`), **139.66 ms** (`71.7×`). All 28 FLEURS clips (`488.4 s`): `8.56 s` plain (`57.0×` pooled) and `5.72 s` with `DFlash-2` (`85.4×` pooled). RTX 3090 baseline: `234.6 ms` plain, `164.3 ms` with `DFlash-2`, `11.23 s` pooled.
 
 **Diarisation** (`nvidia/Nemotron-3-Diarization`): `97.6 s` 7-speaker demo clip `10.26 ms` (**9,513×** RTFx, 4 steps, 7 speakers), `99.67 min` tiled stress clip (`5,980 s`, 220 steps, 8 speakers) **660.4 ms** (**9,055×** RTFx; steps `567.0 ms`, mel `52.9 ms`); RTX 3090 was `20.4 ms` / `1.19 s`. `0.20–0.28 GiB` VRAM.
+
+**Voice ID & Diarized Attribution** (`speechbrain/spkrec-ecapa-voxceleb`, `EcapaCuda` TF32 Tensor Cores + fused epilogues + factorized ASP + coalesced fbank + LRU CUDA Graphs, `230.3 MiB` VRAM, `0` `ptxas` spills): `1.5 s` **1.2 ms** (`1,286×` RT, `5.25×` vs baseline `6.3 ms`), `5 s` **1.8 ms** (`2,776×`), `15 s` **3.3 ms** (`4,545×`), `30 s` **4.9 ms** E2E / **4.09 ms** GPU (`6,070×` RT, `3,770×` CPU), `45 s` **9.9 ms** (`4,533×`). End-to-end 7-speaker diarized attribution on the `97.6 s` demo: `voice_id_ms` **`16.8–18.0 ms`** (`3.0×` vs `53.0 ms` baseline; all 7 speakers `cosine ≥ 0.99999978` vs FP32); concurrent HTTP `/v1/audio/embeddings` (8 threads × 4 clips): **`301.2 req/s`** with `max_diff = 0.0`.
 
 **Translation** (`tencent/Hy-MT3-1.8B-GGUF`, `perf_hy`): `Q4_K_M` **529.0 tok/s** plain M=1 (`1.89 ms/tok`), **1,483.6 tok/s** BurstEdit, `pp512` **35.2k tok/s**, NIAH 4K pass, prefix `99.4 %` hit and `5.4×` TTFT, `--parity` cos `0.999723`, `2.39 GiB` VRAM @ 8K; `Q8_0` **418.7 tok/s** plain, **1,210.1 tok/s** BurstEdit, `pp512` **36.9k tok/s**, cos `0.999763`, `3.00 GiB` VRAM. RTX 3090: `453 / 360 tok/s` plain, `1,019 / 932` BurstEdit, `16.3k / 19.1k` pp512.
 

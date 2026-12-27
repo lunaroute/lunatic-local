@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-26
 **Branch / Worktree:** `feat/voice-id-cuda-opt` (`.worktrees/feat-voice-id-cuda-opt`)
-**Status:** Approved
+**Status:** Implemented & Verified on RTX 4090 (`sm_89` via `sm_86` cubin)
 
 ## 1. Intent & Why
 
@@ -45,3 +45,10 @@ Additionally, code inspection revealed a concurrency bug: `voice_http.rs` shares
   - Real SpeechBrain golden parity (`--parity`).
   - End-to-end diarized speaker attribution (`lunatic-local diarize --format json --speaker-model ...`) on multi-speaker audio (Nemotron-3-Diarization + `EcapaCuda` `voice_id_ms`).
 - Update `docs/BENCHMARKS.md` (§7b RTX 4090 + Voice ID section) and `recipes/voice-id/README.md`.
+
+## 5. Measured RTX 4090 Outcomes
+
+Measured on `1× NVIDIA GeForce RTX 4090` (`sm_89` running `sm_86` cubin, `0` `ptxas` stack spills across `sm_86`/`sm_120a`/`sm_121a`):
+- **Stage breakthroughs (1.5 s / 30 s):** `fc` `0.909 → 0.013 ms` (70×), `se` `0.536 → 0.036 ms` (15×), `fbank` @ 30 s `2.403 → 0.303 ms` (7.9×), `asp` `1.488/2.084 → 0.167/0.407 ms` (5–9×, `-108.5 MiB` VRAM via ASP global-context factorization), `res2net` `1.587/1.712 → 0.442/0.616 ms` (3–3.6×), `tdnn1+tdnn2` `1.015/2.092 → 0.286/0.996 ms` (2.1–3.5×), `mfa` `0.508/2.385 → 0.161/1.328 ms` (1.8–3.2×).
+- **End-to-end (`perf_voice_id`, median of 7 after 2 warmups):** `1.5 s` `6.3 → 1.2 ms` (`1,286× RT`), `5 s` `6.8 → 1.8 ms` (`2,776× RT`), `15 s` `9.4 → 3.3 ms` (`4,545× RT`), `30 s` `13.5 → 4.9 ms` (`4.09 ms` GPU, `6,070× RT`, `3,770×` CPU), `45 s` `26.2 → 9.9 ms` (`4,533× RT`).
+- **Diarized 7-speaker attribution (`97.6 s` demo):** `voice_id_ms` `53.0 → 16.8–18.0 ms` (`3.0×`, all 7 speakers `cosine >= 0.99999978` vs FP32); concurrent 8-thread HTTP `/v1/audio/embeddings`: `301.2 req/s`, `max_diff = 0.0`.

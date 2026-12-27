@@ -159,7 +159,20 @@ Measured on one RTX 3090 (`sm_86`, CUDA 13.5) against the CPU engine on the same
 | 30 s | 16.1 s | **23 ms** | 700x |
 | 45 s | 20.9 s | **41 ms** | 507x |
 
-The GPU embedding matches the CPU embedding to `cosine 1.00000000` (max `|diff|` `<= 7.6e-6` on this checkpoint over 1–45 s clips; the GPU fbank differs from the CPU fbank by `<= 6.6e-4`), so identification thresholds and enrolled candidate profiles carry over unchanged. Device memory is ~340 MiB; the diarised attribution path (`--speaker-model`) embeds each diarised speaker with the same engine.
+The GPU embedding matches the CPU embedding to `cosine 1.00000000` in FP32 (`LUNATIC_VOICE_ID_FP32=1`, max `|diff|` `<= 7.6e-6`) and `cosine >= 0.9999987` (`max |diff| <= 3.3e-4`) with default TF32 Tensor Cores (`vi_gemm_tf32_{32x32,64x64,128x128}`), so identification thresholds and enrolled candidate profiles carry over unchanged. Device memory dropped to **230.3 MiB** via algebraic ASP global-context factorization; concurrent HTTP requests serialize safely via an interior lock (`301.2 req/s` across 8 clients, `0.0` diff); the diarised attribution path (`--speaker-model`) embeds each diarised speaker with the same engine.
+
+Measured on **1× RTX 4090 (`sm_89` running `sm_86` cubin, EPYC 7742 host)** (`perf_voice_id --runs 7 --warmup 2 --profile`):
+
+| clip | RTX 4090 baseline (FP32 SIMT) | **RTX 4090 optimized (TF32 + Graphs)** | **RTFx** | speedup |
+|---|---:|---:|---:|---:|
+| 1.5 s | 6.3 ms | **1.2 ms** | **1,286×** | **5.25×** |
+| 5 s | 6.8 ms | **1.8 ms** | **2,776×** | **3.78×** |
+| 15 s | 9.4 ms | **3.3 ms** (`2.81 ms` GPU) | **4,545×** | **2.85×** |
+| 30 s | 13.5 ms | **4.9 ms** (`3.84 ms` GPU) | **6,070×** | **2.76×** |
+| 45 s | 26.2 ms | **9.9 ms** | **4,533×** | **2.65×** |
+| Diarised 7 speakers (`97.6 s`) | 53.0 ms `voice_id_ms` | **16.8–18.0 ms** `voice_id_ms` | — | **3.0×** |
+
+Optional overrides: `--profile` on `perf_voice_id` prints per-stage CUDA timings; `LUNATIC_VOICE_ID_FP32=1` forces FP32 SIMT GEMM (`cosine 1.00000000`, `7.3 ms` @ 30 s on 4090); `LUNATIC_VOICE_ID_NO_GRAPH=1` disables per-`T` LRU CUDA Graph capture.
 
 ## 5. Proxy
 
