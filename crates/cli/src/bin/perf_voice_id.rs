@@ -16,8 +16,10 @@ use model::speaker_embedding::{FbankFrontend, SpeakerEmbeddingConfig};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Golden-fixture parity bounds (same as `model`'s `speechbrain_reference_parity` test).
+/// Golden-fixture parity bounds (CPU / FP32 matches SpeechBrain to `< 1e-4`; CUDA TF32 matches
+/// to `cosine > 0.99999` and `< 1e-3` max_abs, same bound as `voice_id_cuda.rs`).
 const MAX_ABS_BOUND: f32 = 1e-4;
+const CUDA_TF32_MAX_ABS_BOUND: f32 = 1e-3;
 const MIN_COSINE: f32 = 0.99999;
 
 /// Peak resident set size of this process in bytes (`ru_maxrss` is bytes on macOS, KiB on Linux).
@@ -126,6 +128,7 @@ struct ParityReport {
     audio_s: f64,
     fbank_max_abs_diff: f32,
     embedding_max_abs_diff: f32,
+    embedding_max_abs_bound: f32,
     cosine: f32,
     pass: bool,
 }
@@ -182,7 +185,7 @@ impl Report {
                 "fbank_max_abs_diff": p.fbank_max_abs_diff,
                 "embedding_max_abs_diff": p.embedding_max_abs_diff,
                 "cosine": p.cosine,
-                "max_abs_bound": MAX_ABS_BOUND,
+                "max_abs_bound": p.embedding_max_abs_bound,
                 "min_cosine": MIN_COSINE,
                 "pass": p.pass,
             })
@@ -293,7 +296,7 @@ impl Report {
                 p.fbank_max_abs_diff,
                 p.embedding_max_abs_diff,
                 p.cosine,
-                MAX_ABS_BOUND,
+                p.embedding_max_abs_bound,
                 MIN_COSINE,
                 if p.pass { "PASS" } else { "FAIL" }
             ));
@@ -386,14 +389,22 @@ fn parity_check(
     let n1: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
     let n2: f32 = ref_emb.iter().map(|v| v * v).sum::<f32>().sqrt();
     let cosine = dot / (n1 * n2);
+    let use_tf32_bound = engine.backend().as_str() == "cuda"
+        && std::env::var("LUNATIC_VOICE_ID_FP32").ok().as_deref() != Some("1");
+    let embedding_max_abs_bound = if use_tf32_bound {
+        CUDA_TF32_MAX_ABS_BOUND
+    } else {
+        MAX_ABS_BOUND
+    };
     let pass = fbank_max_abs_diff < MAX_ABS_BOUND
-        && embedding_max_abs_diff < MAX_ABS_BOUND
+        && embedding_max_abs_diff < embedding_max_abs_bound
         && cosine > MIN_COSINE;
     Ok(ParityReport {
         reference_dir: ref_dir.display().to_string(),
         audio_s,
         fbank_max_abs_diff,
         embedding_max_abs_diff,
+        embedding_max_abs_bound,
         cosine,
         pass,
     })

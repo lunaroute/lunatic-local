@@ -234,6 +234,193 @@ LF_KERNEL(vi_gemm, VoiceIdArgs) {
 }
 
 // ---------------------------------------------------------------------------
+// Tensor-Core TF32 GEMM (`mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32`):
+//   `C[M, N] = post(A[M, K] * B[K, N] + bias[M])` with full FP32 8-bit exponent and
+//   10-bit TF32 mantissa (`cvt.rna.tf32.f32`).
+//   Template parameters:
+//     BM, BN: block tile dimensions (multiples of 16)
+//     WM, WN: warp grid (WM * WN = warps/block; each warp owns (BM/WM) x (BN/WN))
+//   BK = 16 (2 k-steps of 8 per SMEM tile), padded strides avoid SMEM bank conflicts.
+//   Handles arbitrary M, N, K with zero-padded scalar tails.
+// ---------------------------------------------------------------------------
+LF_DEV uint32_t vi_f32_to_tf32(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+template <int BM, int BN, int WM, int WN>
+LF_DEV void vi_gemm_tf32_impl(const VoiceIdArgs& a) {
+    constexpr int BK = 16;
+    constexpr int NTHREADS = WM * WN * 32;
+    constexpr int TM = (BM / WM) / 16; // 16-row MMA tiles per warp
+    constexpr int TN = (BN / WN) / 8;  // 8-col MMA tiles per warp
+
+    const int M = (int)a.a0, N = (int)a.a1, K = (int)a.a2;
+    const float* A = (const float*)a.b0;
+    const float* B = (const float*)a.b1;
+    float* C = (float*)a.b2;
+    const float* bias = (const float*)a.b3;
+    const float* bn_s = (const float*)a.b4;
+    const float* bn_sh = (const float*)a.b5;
+    const uint32_t flags = a.a3;
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = wid / WN;
+    const int wn = wid % WN;
+    const int g = lane >> 2;  // 0..7
+    const int tg = lane & 3;  // 0..3
+    const int m0 = (int)blockIdx.x * BM;
+    const int n0 = (int)blockIdx.y * BN;
+
+    __shared__ __align__(16) uint32_t As[2][BM][BK + 4];
+    __shared__ __align__(16) uint32_t Bs[2][BK][BN + 4];
+
+    float acc[TM][TN][4];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+            acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
+
+    const bool a_vec_ok = ((K & 3) == 0) && (((size_t)A & 15u) == 0u);
+    const bool b_vec_ok = ((N & 3) == 0) && (((size_t)B & 15u) == 0u);
+
+    auto load_tile = [&](int st, int k0) {
+        for (int idx = tid; idx < BM * (BK / 4); idx += NTHREADS) {
+            int r = idx >> 2;
+            int kc = (idx & 3) << 2;
+            int gr = m0 + r;
+            int gk = k0 + kc;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (gr < M) {
+                const float* src = A + (size_t)gr * K + gk;
+                if (a_vec_ok && (gk + 3 < K)) {
+                    v = __ldg((const float4*)src);
+                } else {
+                    v.x = (gk + 0 < K) ? src[0] : 0.f;
+                    v.y = (gk + 1 < K) ? src[1] : 0.f;
+                    v.z = (gk + 2 < K) ? src[2] : 0.f;
+                    v.w = (gk + 3 < K) ? src[3] : 0.f;
+                }
+            }
+            As[st][r][kc + 0] = vi_f32_to_tf32(v.x);
+            As[st][r][kc + 1] = vi_f32_to_tf32(v.y);
+            As[st][r][kc + 2] = vi_f32_to_tf32(v.z);
+            As[st][r][kc + 3] = vi_f32_to_tf32(v.w);
+        }
+        for (int idx = tid; idx < BK * (BN / 4); idx += NTHREADS) {
+            int k = idx / (BN / 4);
+            int nc = (idx % (BN / 4)) << 2;
+            int gk = k0 + k;
+            int gc = n0 + nc;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (gk < K) {
+                const float* src = B + (size_t)gk * N + gc;
+                if (b_vec_ok && (gc + 3 < N)) {
+                    v = __ldg((const float4*)src);
+                } else {
+                    v.x = (gc + 0 < N) ? src[0] : 0.f;
+                    v.y = (gc + 1 < N) ? src[1] : 0.f;
+                    v.z = (gc + 2 < N) ? src[2] : 0.f;
+                    v.w = (gc + 3 < N) ? src[3] : 0.f;
+                }
+            }
+            Bs[st][k][nc + 0] = vi_f32_to_tf32(v.x);
+            Bs[st][k][nc + 1] = vi_f32_to_tf32(v.y);
+            Bs[st][k][nc + 2] = vi_f32_to_tf32(v.z);
+            Bs[st][k][nc + 3] = vi_f32_to_tf32(v.w);
+        }
+    };
+
+    auto mma_tile = [&](int st) {
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 8) {
+            uint32_t ar[TM][4];
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                int r0 = wm * (TM * 16) + i * 16 + g;
+                ar[i][0] = As[st][r0][kk + tg];
+                ar[i][1] = As[st][r0 + 8][kk + tg];
+                ar[i][2] = As[st][r0][kk + tg + 4];
+                ar[i][3] = As[st][r0 + 8][kk + tg + 4];
+            }
+#pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                int c0 = wn * (TN * 8) + j * 8 + g;
+                uint32_t b0 = Bs[st][kk + tg][c0];
+                uint32_t b1 = Bs[st][kk + tg + 4][c0];
+#pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]),
+                          "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
+                        : "r"(ar[i][0]), "r"(ar[i][1]), "r"(ar[i][2]), "r"(ar[i][3]),
+                          "r"(b0), "r"(b1));
+                }
+            }
+        }
+    };
+
+    if (K > 0) {
+        int st = 0;
+        load_tile(st, 0);
+        __syncthreads();
+        for (int k0 = BK; k0 < K; k0 += BK) {
+            int nxt = st ^ 1;
+            load_tile(nxt, k0);
+            mma_tile(st);
+            __syncthreads();
+            st = nxt;
+        }
+        mma_tile(st);
+    }
+
+    auto epilogue = [&](int gr, int gc, float v) {
+        if (gr < M && gc < N) {
+            if (bias) v += bias[gr];
+            if (flags & 1u) v = fmaxf(v, 0.f);
+            if (bn_s) v = fmaf(v, bn_s[gr], bn_sh ? bn_sh[gr] : 0.f);
+            if (flags & 2u) v = tanhf(v);
+            C[(size_t)gr * N + gc] = v;
+        }
+    };
+
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        int r0 = m0 + wm * (TM * 16) + i * 16 + g;
+        int r1 = r0 + 8;
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            int c0 = n0 + wn * (TN * 8) + j * 8 + tg * 2;
+            epilogue(r0, c0, acc[i][j][0]);
+            epilogue(r0, c0 + 1, acc[i][j][1]);
+            epilogue(r1, c0, acc[i][j][2]);
+            epilogue(r1, c0 + 1, acc[i][j][3]);
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void vi_gemm_tf32_32x32(const __grid_constant__ VoiceIdArgs a) {
+    vi_gemm_tf32_impl<32, 32, 2, 2>(a);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void vi_gemm_tf32_64x64(const __grid_constant__ VoiceIdArgs a) {
+    vi_gemm_tf32_impl<64, 64, 2, 2>(a);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void vi_gemm_tf32_128x128(const __grid_constant__ VoiceIdArgs a) {
+    vi_gemm_tf32_impl<128, 128, 4, 2>(a);
+}
+
+// ---------------------------------------------------------------------------
 // vi_post: in place on `[C, T]`: `x = relu(x) * bn_scale[c] + bn_shift[c]`, then optional
 // `tanh`. b0 = x, b1 = scale (0 = 1), b2 = shift (0 = 0), a0 = C, a1 = T, a2 = flags
 // (bit 0 relu, bit 1 tanh, bit 2 "bn_shift/scale swapped-off" unused).

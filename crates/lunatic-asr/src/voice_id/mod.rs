@@ -413,10 +413,14 @@ impl SpeakerEmbeddingEngine {
                 "audio contains non-finite samples",
             ));
         }
-        let pcm_16k = if sample_rate == TARGET_SAMPLE_RATE {
-            pcm.to_vec()
+        let pcm_16k: std::borrow::Cow<'_, [f32]> = if sample_rate == TARGET_SAMPLE_RATE {
+            std::borrow::Cow::Borrowed(pcm)
         } else {
-            model::qwen3_tts_audio::resample_poly_f32(pcm, sample_rate, TARGET_SAMPLE_RATE)
+            std::borrow::Cow::Owned(model::qwen3_tts_audio::resample_poly_f32(
+                pcm,
+                sample_rate,
+                TARGET_SAMPLE_RATE,
+            ))
         };
         if pcm_16k.is_empty() {
             return Err(VoiceIdError::new(

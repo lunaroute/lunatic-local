@@ -15,12 +15,51 @@
 //! runs the same clip in ~10 ms on an RTX 3090.
 
 use crate::params::TtsOpArgs;
-use crate::runtime::{copy_uva_async, Context, Device, DeviceBuffer, Event, HostMappedBuffer, Kernels, LaunchConfig, Stream};
+use crate::runtime::{copy_uva_async, Context, Device, DeviceBuffer, Event, Graph, GraphExec, HostMappedBuffer, Kernels, LaunchConfig, Stream};
 use anyhow::{Context as _, Result, ensure};
 use model::safetensors::Safetensors;
 use model::speaker_embedding::{FbankFrontend, SpeakerEmbeddingConfig};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+
+const GRAPH_LRU_CAP: usize = 16;
+
+/// Bounded LRU cache for per-frame-count captured CUDA Graphs (prevents unbounded graph growth
+/// under variable-length HTTP traffic while keeping hot clip lengths and 15 s/25 s windows cached).
+pub(crate) struct GraphLru<V> {
+    cap: usize,
+    tick: u64,
+    map: HashMap<usize, (u64, V)>,
+}
+
+impl<V> GraphLru<V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self { cap: cap.max(1), tick: 0, map: HashMap::new() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(crate) fn get(&mut self, key: usize) -> Option<&V> {
+        let entry = self.map.get_mut(&key)?;
+        self.tick += 1;
+        entry.0 = self.tick;
+        Some(&entry.1)
+    }
+
+    pub(crate) fn insert(&mut self, key: usize, val: V) {
+        if !self.map.contains_key(&key) && self.map.len() >= self.cap {
+            if let Some((&evict_k, _)) = self.map.iter().min_by_key(|(_, (t, _))| *t) {
+                self.map.remove(&evict_k);
+            }
+        }
+        self.tick += 1;
+        self.map.insert(key, (self.tick, val));
+    }
+}
 
 /// Per-stage GPU timing breakdown for one single-pass (`<= 30 s`) ECAPA-TDNN embedding.
 #[derive(Clone, Copy, Debug, Default)]
@@ -96,10 +135,11 @@ struct Scratch {
     emb: DeviceBuffer,      // [192]
 }
 
-/// Pinned host staging + interior synchronization guarding shared device scratch across HTTP threads.
+/// Pinned host staging + LRU CUDA Graph cache + interior synchronization guarding shared device scratch.
 struct RunState {
     pcm_host: HostMappedBuffer,
     emb_host: HostMappedBuffer,
+    net_graphs: GraphLru<GraphExec>,
 }
 
 /// Device-side SpeechBrain fbank tables (the CPU frontend's tables as FP32).
@@ -142,6 +182,8 @@ pub struct EcapaCuda {
     glob_mean: DeviceBuffer,
     glob_std: DeviceBuffer,
     sc: Scratch,
+    use_tf32: bool,
+    use_graph: bool,
     run: Mutex<RunState>,
 }
 
@@ -355,6 +397,9 @@ impl EcapaCuda {
             raw: alloc("raw", cfg.embedding_dim)?,
             emb: alloc("emb", cfg.embedding_dim)?,
         };
+        let use_tf32 = std::env::var("LUNATIC_VOICE_ID_FP32").ok().as_deref() != Some("1")
+            && kernels.has("vi_gemm_tf32_64x64");
+        let use_graph = std::env::var("LUNATIC_VOICE_ID_NO_GRAPH").ok().as_deref() != Some("1");
         Ok(Self {
             dev,
             ctx,
@@ -379,7 +424,13 @@ impl EcapaCuda {
             glob_mean,
             glob_std,
             sc,
-            run: Mutex::new(RunState { pcm_host, emb_host }),
+            use_tf32,
+            use_graph,
+            run: Mutex::new(RunState {
+                pcm_host,
+                emb_host,
+                net_graphs: GraphLru::new(GRAPH_LRU_CAP),
+            }),
         })
     }
 
@@ -541,6 +592,14 @@ impl EcapaCuda {
         };
         if n == 1 {
             self.launch("vi_gemv", [(cv.c_out as u32).div_ceil(4), 1, 1], 128, &mut g)
+        } else if self.use_tf32 {
+            if cv.c_out >= 512 && n >= 512 {
+                self.launch("vi_gemm_tf32_128x128", [(cv.c_out as u32).div_ceil(128), (n as u32).div_ceil(128), 1], 256, &mut g)
+            } else if cv.c_out >= 256 && n >= 256 {
+                self.launch("vi_gemm_tf32_64x64", [(cv.c_out as u32).div_ceil(64), (n as u32).div_ceil(64), 1], 128, &mut g)
+            } else {
+                self.launch("vi_gemm_tf32_32x32", [(cv.c_out as u32).div_ceil(32), (n as u32).div_ceil(32), 1], 128, &mut g)
+            }
         } else {
             self.launch("vi_gemm", [(cv.c_out as u32).div_ceil(128), (n as u32).div_ceil(128), 1], 256, &mut g)
         }
@@ -594,6 +653,23 @@ impl EcapaCuda {
         Ok(taps)
     }
 
+    fn run_network_x_locked(&self, run: &mut RunState, t: usize) -> Result<()> {
+        if !self.use_graph {
+            return self.enqueue_network_x(t, None);
+        }
+        if let Some(g) = run.net_graphs.get(t) {
+            return g.launch(&self.stream);
+        }
+        let cap = Graph::begin_capture_relaxed(&self.stream)?;
+        let res = self.enqueue_network_x(t, None);
+        let graph = cap.end()?;
+        res?;
+        let exec = graph.instantiate(0)?;
+        exec.launch(&self.stream)?;
+        run.net_graphs.insert(t, exec);
+        Ok(())
+    }
+
     fn forward_fbank_tapped(
         &self,
         fbank_nlc: &[f32],
@@ -608,7 +684,11 @@ impl EcapaCuda {
         let tf = t as u32;
         let mut a = TtsOpArgs { b0: self.sc.nlc.ptr(), b1: self.sc.x.ptr(), a0: self.n_mels as u32, a1: tf, ..Default::default() };
         self.launch("vi_transpose_cl", [((t * self.n_mels) as u32).div_ceil(256), 1, 1], 256, &mut a)?;
-        self.enqueue_network_x(t, taps)?;
+        if taps.is_some() {
+            self.enqueue_network_x(t, taps)?;
+        } else {
+            self.run_network_x_locked(&mut run, t)?;
+        }
         self.read_emb_locked(&mut run)
     }
 
@@ -734,7 +814,7 @@ impl EcapaCuda {
         self.ctx.bind()?;
         if pcm_16k.len() <= SINGLE_PASS_SECS * SAMPLE_RATE {
             let t = self.fbank_gpu_locked(&mut run, pcm_16k, true)?;
-            self.enqueue_network_x(t, None)?;
+            self.run_network_x_locked(&mut run, t)?;
             return self.read_emb_locked(&mut run);
         }
         let window = WINDOW_SECS * SAMPLE_RATE;
@@ -745,7 +825,7 @@ impl EcapaCuda {
                 break;
             }
             let t = self.fbank_gpu_locked(&mut run, chunk, true)?;
-            self.enqueue_network_x(t, None)?;
+            self.run_network_x_locked(&mut run, t)?;
             let emb = self.read_emb_locked(&mut run)?;
             for (a, e) in acc.iter_mut().zip(&emb) {
                 *a += *e;
@@ -894,5 +974,26 @@ impl EcapaCuda {
             p.se_gate_ms += e4.elapsed_ms(e3)? as f64;
         }
         Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_lru_evicts_oldest_when_at_cap() {
+        let mut lru: GraphLru<usize> = GraphLru::new(16);
+        for t in 1..=16usize {
+            lru.insert(t, t * 10);
+        }
+        // Touch key 1 so key 2 becomes the least-recently-used entry.
+        assert_eq!(lru.get(1), Some(&10));
+        // Inserting key 17 must evict key 2, keeping key 1 resident and len == 16.
+        lru.insert(17, 170);
+        assert_eq!(lru.len(), 16);
+        assert_eq!(lru.get(2), None);
+        assert_eq!(lru.get(1), Some(&10));
+        assert_eq!(lru.get(17), Some(&170));
     }
 }
