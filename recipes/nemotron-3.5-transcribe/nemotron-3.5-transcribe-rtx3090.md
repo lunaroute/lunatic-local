@@ -1,6 +1,6 @@
 # NVIDIA Nemotron 3.5 Transcribe 30B-A4B on NVIDIA RTX 3090 (`sm_86`, Zero `cuBLAS`)
 
-> Also available on AMD RDNA 3/3.5 via Vulkan Wave32 WMMA: [Radeon 890M recipe](nemotron-3.5-transcribe-rdna35.md).
+> Also available on [Apple Silicon Metal (32+ GiB UMA)](nemotron-3.5-transcribe-apple-silicon.md) and [AMD RDNA 3/3.5 Vulkan](nemotron-3.5-transcribe-rdna35.md).
 
 Native zero-`cuBLAS` CUDA (`sm_86` RTX 3090 + `sm_120a`) single-GPU (`TP=1`) Speech-LLM inference for **`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`** (`nemotron_h_moe` 52-layer Hybrid Mamba-2 + Un-gated `ReLU^2` MoE + NoPE GQA Attention LLM paired with the 63-layer Parallel Expert Encoder `pee`).
 

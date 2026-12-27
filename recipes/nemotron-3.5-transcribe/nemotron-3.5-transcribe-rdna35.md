@@ -1,5 +1,7 @@
 # NVIDIA Nemotron 3.5 Transcribe 30B-A4B on AMD RDNA 3.5 (`Radeon 890M`, Vulkan Wave32 WMMA)
 
+> Also available on [Apple Silicon Metal (32+ GiB UMA)](nemotron-3.5-transcribe-apple-silicon.md) and [NVIDIA RTX 3090 CUDA](nemotron-3.5-transcribe-rtx3090.md).
+
 Native Linux Vulkan single-device (`device 0`) Speech-LLM inference for **`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`** on AMD RDNA 3/3.5 (`16×16×16` FP16 cooperative matrix, Wave32): a 63-layer Parallel Expert Encoder (`32L` ASR Transformer + `31L` Diarizer + sub-pixel speaker head + fusion + projector) feeding a 52-layer `nemotron_h_moe` hybrid LLM (`23` Mamba-2 + `23` 128-expert top-6 `ReLU²` MoE + `6` NoPE GQA attention).
 
 Loads NVIDIA's official GGUF pair directly:

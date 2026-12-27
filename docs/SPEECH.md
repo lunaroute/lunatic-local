@@ -6,7 +6,7 @@ Use the CLI for one recording, `serve` for an HTTP API, or the [embedded librari
 
 ## Speech to text
 
-For Cohere Transcribe 2.0, Nemotron 3.5 ASR Streaming, and Whisper Large v3 or Turbo, download the full checkpoint directory with its config, tokenizer, and safetensors. Keep Nemotron's `processor_config.json`. The separate Nemotron 3.5 Transcribe 30B recipes ([AMD RDNA 3.5 Vulkan](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) · [NVIDIA RTX 3090 CUDA](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md)) use a pair of GGUF files instead.
+For Cohere Transcribe 2.0, Nemotron 3.5 ASR Streaming, and Whisper Large v3 or Turbo, download the full checkpoint directory with its config, tokenizer, and safetensors. Keep Nemotron's `processor_config.json`. The separate Nemotron 3.5 Transcribe 30B recipes ([Apple Silicon Metal](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-apple-silicon.md) · [AMD RDNA 3.5 Vulkan](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) · [NVIDIA RTX 3090 CUDA](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md)) use a pair of GGUF files instead.
 
 ```bash
 ./lunatic-local probe --type asr
@@ -41,7 +41,7 @@ For always-on microphones or Whisper Large v3 Turbo (whose distilled 4-layer dec
 
 ### Nemotron 3.5 Transcribe 30B-A4B
 
-`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` is a 63-layer Parallel Expert Encoder plus a 52-layer hybrid `nemotron_h_moe` LLM. It uses NVIDIA's official GGUF pair (`...-Encoder-F16.gguf` and `...-IQ4_NL.gguf`, about 20 GB) instead of a Hugging Face safetensors directory. It runs on Apple Silicon Metal (`32+ GiB` unified memory), Linux AMD RDNA 3/3.5 Vulkan (~20.9 GiB GPU-resident with MTP), and NVIDIA CUDA, transcribes 40 languages, and translates speech to English through `/v1/audio/translations`. Inline MTP speculative decoding is enabled by default on Metal and Vulkan (`NEMOTRON_MTP=0` disables it; see the recipe for tuning). See the [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) and [NVIDIA RTX 3090 CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md):
+`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` is a 63-layer Parallel Expert Encoder plus a 52-layer hybrid `nemotron_h_moe` LLM. It uses NVIDIA's official GGUF pair (`...-Encoder-F16.gguf` and `...-IQ4_NL.gguf`, about 20 GB) instead of a Hugging Face safetensors directory. It runs on Apple Silicon Metal (`32+ GiB` unified memory), Linux AMD RDNA 3/3.5 Vulkan (~20.9 GiB GPU-resident with MTP), and NVIDIA CUDA, transcribes 40 languages, and translates speech to English through `/v1/audio/translations`. Inline MTP speculative decoding is enabled by default on Metal and Vulkan (`NEMOTRON_MTP=0` disables it; see the recipes for tuning). See the [Apple Silicon Metal recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-apple-silicon.md), [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md), and [NVIDIA RTX 3090 CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md):
 
 ```bash
 ./lunatic-local transcribe /path/to/nemotron-3.5-transcribe-30b-a4b audio.wav --lang en
