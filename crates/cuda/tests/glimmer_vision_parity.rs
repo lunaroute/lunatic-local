@@ -977,6 +977,11 @@ fn glimmer_vision_hf_and_gguf_oracle_parity() {
         return;
     }
 
+    // The W8A8 int8 ViT GEMMs are on by default; the FP32-oracle parity below needs the exact F16
+    // path (`LUNATIC_VISION_Q8=0`). The quantized encoder is opened separately at the end.
+    let _g_f16 = EnvGuard("LUNATIC_VISION_Q8");
+    // SAFETY: GPU test binary runs single-threaded (`--test-threads=1`).
+    unsafe { std::env::set_var("LUNATIC_VISION_Q8", "0") };
     let mut enc_hf = VisionEncoderCuda::open(&hf_dir, Some(0)).expect("open HF MuseGlimmer vision");
     let mut enc_gguf = VisionEncoderCuda::open(&gguf_path, Some(0)).expect("open GGUF MuseGlimmer mmproj");
 
@@ -1025,8 +1030,8 @@ fn glimmer_vision_hf_and_gguf_oracle_parity() {
         assert!(cos_hg > 0.999999 && max_hg < 1e-5, "{label} HF-vs-GGUF mismatch: cos={cos_hg} max_abs={max_hg}");
     }
 
-    // 3. W8A8 IMMA GEMMs (`LUNATIC_VISION_Q8=1`): per-row int8 weights + activations are lossy, so
-    //    check the quantized encoder stays close to the F16 one (not bit-equal) on the same images.
+    // 3. W8A8 IMMA GEMMs (the default path): per-row int8 weights + activations are lossy, so check
+    //    the quantized encoder stays close to the F16 one (not bit-equal) on the same images.
     let mut enc_q8 = {
         let _g = EnvGuard("LUNATIC_VISION_Q8");
         // SAFETY: GPU test binary runs single-threaded (`--test-threads=1`).

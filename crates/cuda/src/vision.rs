@@ -346,15 +346,17 @@ impl VitUploader {
     }
 }
 
-/// `LUNATIC_VISION_Q8=1` enables the W8A8 `IMMA.16832` ViT GEMMs (per-channel int8 weights,
-/// per-token int8 activations). Off by default: quantized activations shift the vision embedding
-/// numerics slightly (`~0.9998` cosine on the toy checkpoint, identical OCR-style answers on the
-/// real model).
-fn vision_q8_requested() -> bool {
-    matches!(
-        std::env::var("LUNATIC_VISION_Q8").ok().as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    )
+/// W8A8 `IMMA.16832` ViT GEMMs (per-channel int8 weights, per-token int8 activations) are **on by
+/// default** on every CUDA target with int8 tensor cores (`sm.has_imma_s8()`): 1.3-1.5x faster
+/// encode and ~1.8 GiB less ViT VRAM for a slightly lossy activation quantization (`~0.9998` cosine
+/// on the toy checkpoint; identical or re-worded same-fact answers on the real model). Set
+/// `LUNATIC_VISION_Q8=0` for the exact FP16 path.
+fn vision_q8_enabled(sm: crate::runtime::Sm) -> bool {
+    let off = matches!(
+        std::env::var("LUNATIC_VISION_Q8").ok().as_deref().map(str::trim),
+        Some("0" | "false" | "no" | "off")
+    );
+    !off && sm.has_imma_s8()
 }
 
 /// Host F16 matrix `[rows, cols]` -> per-row int8 codes + f32 scale (`d = amax / 127`,
@@ -774,7 +776,7 @@ impl VisionEncoderCuda {
         let stream = Stream::new(&ctx, 0)?;
         let mut up = VitUploader::new();
         let kernels = Kernels::load_auto(&ctx, sm)?;
-        let q8 = vision_q8_requested() && sm.has_imma_s8();
+        let q8 = vision_q8_enabled(sm);
         let mut q8_pairs: Vec<(usize, usize)> = Vec::new();
 
         let g = Gguf::open(mmproj_path)
@@ -1266,7 +1268,7 @@ impl VisionEncoderCuda {
         let stream = Stream::new(&ctx, 0)?;
         let mut up = VitUploader::new();
         let kernels = Kernels::load_auto(&ctx, sm)?;
-        let q8 = vision_q8_requested() && sm.has_imma_s8();
+        let q8 = vision_q8_enabled(sm);
         let mut q8_pairs: Vec<(usize, usize)> = Vec::new();
 
         let st = open_glimmer_vision_safetensors(dir)?;

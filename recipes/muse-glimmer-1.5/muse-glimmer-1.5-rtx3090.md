@@ -87,17 +87,19 @@ Measured with `1×` RTX 3090 (`--ctx 4096`, Q4_K trunk + `Q8_0` `mmproj`, driver
 
 `LUNATIC_VIT_SPLITK=0` disables the deterministic Split-K fast path for the `wo`/`down` GEMMs (`448×448`-class images); it is enabled on `sm_86` only, and all other kernels are unchanged by it.
 
-### Faster vision: W8A8 int8 GEMMs (`LUNATIC_VISION_Q8=1`)
+### W8A8 int8 vision GEMMs (default; `LUNATIC_VISION_Q8=0` disables)
 
-`LUNATIC_VISION_Q8=1` replaces the ViT's FP16 GEMMs with int8×int8→int32 `IMMA.16832` (`2×` FP16-acc / `4×` FP16→FP32 on Ampere), using per-channel int8 weights and per-token int8 activations. It is **opt-in** (default off — int8 activations change the embedding numerics slightly) and shrinks the ViT from `3.78 GiB` to `1.97 GiB`:
+The ViT GEMMs run as int8×int8→int32 `IMMA.16832` (`2×` FP16-acc / `4×` FP16→FP32 on Ampere) with per-channel int8 weights and per-token int8 activations **by default** on CUDA GPUs with int8 tensor cores (`sm_86`/`sm_89`/`sm_120a`/`sm_121a`). It shrinks the ViT from `3.78 GiB` to `1.97 GiB` and is 1.3–1.5× faster; set `LUNATIC_VISION_Q8=0` for the exact FP16 path. No flag is needed to serve:
 
 ```bash
-LUNATIC_CUDA_DEVICE=0 LUNATIC_VISION_Q8=1 LUNATIC_PROFILE_VISION=1 \
+LUNATIC_CUDA_DEVICE=0 LUNATIC_PROFILE_VISION=1 \
   target/release/lunatic-local serve models/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --ctx 4096 --no-draft --host 127.0.0.1 --port 8080
+# exact FP16 vision instead:
+LUNATIC_VISION_Q8=0 target/release/lunatic-local serve models/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --ctx 4096 --no-draft --port 8080
 ```
 
-| ViT encode | F16 (default) | `LUNATIC_VISION_Q8=1` | Speedup |
+| ViT encode | F16 (`LUNATIC_VISION_Q8=0`) | **Q8 (default)** | Speedup |
 |---|---:|---:|---:|
 | `224×224` (`64` tokens) | `17.9 ms` | **`12.1 ms`** | 1.48× |
 | `448×448` (`256`) | `60.3 ms` | **`45.5 ms`** | 1.32× |
@@ -105,7 +107,7 @@ LUNATIC_CUDA_DEVICE=0 LUNATIC_VISION_Q8=1 LUNATIC_PROFILE_VISION=1 \
 | `1120×840` (`1200`) | `270.3 ms` | **`191.5 ms`** | 1.41× |
 | ViT VRAM | `3,783 MiB` | **`1,966 MiB`** | −1.8 GiB |
 
-Accuracy on the real `Q4_K` trunk: OCR-style text images and the red-circle/green-square/blue-triangle probe give identical answers F16 vs Q8; open-ended shape questions give the same facts in slightly different wording (toy-model embedding cosine `0.9998` small / `0.9952` on a 1224-patch image). Cold materialization is `~2.5 s` slower in Q8 mode (host f16→int8 pass). See [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md#8b-muse-glimmer-50l-vit-w8a8-imma16832-on-rtx-3090-lunatic_vision_q81-opt-in).
+Accuracy on the real `Q4_K` trunk (15-request F16-vs-Q8 A/B over 8 images: dot counting, 3×3 grid read-out, OCR plate/text, house scene, left/right, cross diagram, color bars, shapes): 9 answers bit-identical, 15/15 the same facts, the rest differing only in wording/formatting (toy-model embedding cosine `0.9998` small / `0.9952` on a 1224-patch image). Cold materialization is `~2.5 s` slower than the F16 path (host f16→int8 pass). See [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md#8b-muse-glimmer-50l-vit-w8a8-imma16832-on-rtx-3090-default-lunatic_vision_q80-disables).
 
 `LUNATIC_PROFILE_VISION=1` prints `[vision load] layer N at … ms` and the per-image `[vision cuda prof]` line (`dec+resize`, `h2d`, `gpu`, `total`). The full per-kernel breakdown and the `sm_86` optimizations (deterministic Split-K for `wo`/`down`, small-N `64x64x32` GEMM tile, parallel per-row dequant, pinned async weight upload) are in [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md#8-native-multimodal-vision-mmproj-on-rtx-3090-sm_86-zero-cublas). `vit_ops.cu` GEMMs run at ~`80 TFLOPS` and attention at ~`70–76 TFLOPS` (Ampere FP16→FP32 peak); `1120×840` is ~96% and `784×560` ~98% of that roofline, so the next step is precision (IMMA `int8`, ~2×) rather than tiling.
 
