@@ -1659,8 +1659,15 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "2 voices, 6 tones, pause tags, best-of-N, 48 kHz streaming PCM/WAV, zero-copy BF16 safetensors (Apple Silicon Metal only)",
-        quants: &[QuantEntry { name: "bf16", weights_gib: 2.05, recommended: true, min_tp: 1, hardware_ids: &["apple-silicon"], notes: "BF16 safetensors imported zero-copy; no sidecar" }],
+        features: "2 voices, 6 tones, pause tags, best-of-N, 48 kHz streaming PCM/WAV, BF16 safetensors (Apple Silicon Metal & NVIDIA CUDA)",
+        quants: &[QuantEntry {
+            name: "bf16",
+            weights_gib: 2.30,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: &["apple-silicon", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"],
+            notes: "BF16 safetensors (zero-copy mmap on Metal, fused QKV/GateUp + CUDA Graphs on CUDA); no sidecar",
+        }],
     },
 ];
 
@@ -1901,15 +1908,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn caramel2_catalog_row_lists_apple_silicon_only() {
+    fn caramel2_catalog_row_lists_apple_silicon_and_cuda() {
         let spec = MODELS.iter().find(|m| m.id == "caramel-2").expect("caramel-2 row");
         assert_eq!(spec.arch, "caramel2");
         assert_eq!(spec.quants.len(), 1);
         assert_eq!(spec.quants[0].name, "bf16");
-        assert_eq!(spec.quants[0].hardware_ids, &["apple-silicon"]);
-        let text = render_catalog(&CatalogFilter { hardware: Some("apple-silicon".into()), kind: Some(ModelKind::Tts), model: None, all_quants: false, json: false }).unwrap();
-        assert!(text.contains("Caramel-2"), "{text}");
-        for hw in ["amd-rdna-apu", "nvidia-blackwell", "x86-cpu"] {
+        assert_eq!(
+            spec.quants[0].hardware_ids,
+            &["apple-silicon", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"]
+        );
+        for hw in ["apple-silicon", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark"] {
+            let text = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Tts), model: None, all_quants: false, json: false }).unwrap();
+            assert!(text.contains("Caramel-2"), "{hw}: {text}");
+        }
+        for hw in ["amd-rdna-apu", "intel-arc", "x86-cpu"] {
             let json = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Tts), model: None, all_quants: false, json: true }).unwrap();
             assert!(!json.contains("caramel-2"), "{hw}: {json}");
         }
@@ -2289,7 +2301,10 @@ mod tests {
             }).unwrap()).unwrap();
             assert!(json["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".ttsc"));
             let rows = json["hardware"][0]["models"]["tts"].as_array().unwrap();
-            let caramel = usize::from(hw_id == "apple-silicon");
+            let caramel = usize::from(matches!(
+                hw_id,
+                "apple-silicon" | "nvidia-ampere" | "nvidia-blackwell" | "nvidia-dgx-spark" | "nvidia-n1x"
+            ));
             assert_eq!(rows.len(), 4 + caramel, "{hw_id}");
             let total_quants: usize = rows.iter().map(|r| r["quantizations"].as_array().unwrap().len()).sum();
             assert_eq!(total_quants, 8 + caramel, "{hw_id}");

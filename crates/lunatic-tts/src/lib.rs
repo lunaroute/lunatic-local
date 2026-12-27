@@ -320,12 +320,14 @@ enum BackendEngine {
     Cuda(Box<cuda::Qwen3TtsCuda>),
 }
 
-/// The Caramel-2 engine: Metal on Apple Silicon (`gpu` feature), the CPU engine elsewhere,
-/// or the CPU engine when `load_cpu` was requested.
+/// The Caramel-2 engine: Metal on Apple Silicon (`gpu` feature), NVIDIA CUDA (`cuda` feature),
+/// or the CPU engine elsewhere / when `load_cpu` was requested.
 pub enum CaramelBackend {
     Cpu(Box<model::caramel::cpu::CaramelCpu>),
     #[cfg(all(feature = "gpu", target_os = "macos"))]
     Metal(Box<model::caramel_gpu::CaramelGpu>),
+    #[cfg(feature = "cuda")]
+    Cuda(Box<cuda::CaramelCuda>),
 }
 
 impl CaramelBackend {
@@ -337,6 +339,8 @@ impl CaramelBackend {
             Self::Cpu(e) => model::caramel::cpu::CaramelCpu::encode(e, text, tone),
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             Self::Metal(e) => model::caramel_gpu::CaramelGpu::encode(e, text, tone),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(e) => e.encode(text, tone),
         }
     }
     pub fn generate(&mut self, req: &model::caramel::cpu::CaramelRequest) -> Result<model::caramel::cpu::CaramelResult> {
@@ -344,6 +348,8 @@ impl CaramelBackend {
             Self::Cpu(e) => model::caramel::cpu::CaramelCpu::generate(e, req),
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             Self::Metal(e) => model::caramel_gpu::CaramelGpu::generate(e, req),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(e) => e.generate(req),
         }
     }
     pub fn stream<F: FnMut(&[f32]) -> Result<bool>>(&mut self, req: &model::caramel::cpu::CaramelRequest, on_chunk: F) -> Result<model::caramel::cpu::CaramelResult> {
@@ -351,6 +357,8 @@ impl CaramelBackend {
             Self::Cpu(e) => model::caramel::cpu::CaramelCpu::stream(e, req, on_chunk),
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             Self::Metal(e) => model::caramel_gpu::CaramelGpu::stream(e, req, on_chunk),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(e) => e.stream(req, on_chunk),
         }
     }
 }
@@ -380,21 +388,28 @@ impl TtsEngine {
         })
     }
 
-    /// Load a Caramel-2 checkpoint (Metal on Apple Silicon, else the CPU engine); `quant` must be
-    /// `bf16`/`f16` or None (weights are used as stored).
-    fn load_caramel(dir: &Path, info: ModelInfo, quant: Option<&str>) -> Result<Self> {
+    /// Load a Caramel-2 checkpoint (Metal on Apple Silicon, CUDA on NVIDIA GPUs, else the CPU engine);
+    /// `quant` must be `bf16`/`f16` or None (weights are used as stored).
+    fn load_caramel(dir: &Path, info: ModelInfo, quant: Option<&str>, device: Option<usize>) -> Result<Self> {
         if let Some(q) = quant.filter(|q| *q != "bf16" && *q != "f16") {
             bail!("Caramel-2 loads its BF16 safetensors as stored; quantisation '{q}' is not supported");
         }
         let tok = tokenizer::Tokenizer::from_hf_dir(dir)?;
         #[cfg(all(feature = "gpu", target_os = "macos"))]
         {
+            let _ = device;
             let gpu = vk::Gpu::new()?;
             let engine = model::caramel_gpu::CaramelGpu::load(gpu, dir)?;
             return Ok(Self { info, tokenizer: tok, inner: BackendEngine::Caramel(CaramelBackend::Metal(Box::new(engine))) });
         }
-        #[cfg(not(all(feature = "gpu", target_os = "macos")))]
+        #[cfg(all(feature = "cuda", not(all(feature = "gpu", target_os = "macos"))))]
         {
+            let engine = cuda::CaramelCuda::load(dir, device)?;
+            return Ok(Self { info, tokenizer: tok, inner: BackendEngine::Caramel(CaramelBackend::Cuda(Box::new(engine))) });
+        }
+        #[cfg(not(any(all(feature = "gpu", target_os = "macos"), feature = "cuda")))]
+        {
+            let _ = device;
             let engine = model::caramel::cpu::CaramelCpu::load(dir)?;
             Ok(Self { info, tokenizer: tok, inner: BackendEngine::Caramel(CaramelBackend::Cpu(Box::new(engine))) })
         }
@@ -405,7 +420,7 @@ impl TtsEngine {
         let info = inspect_model(dir)?
             .with_context(|| format!("unsupported TTS model in {} (expected qwen3_tts or caramel-2)", dir.display()))?;
         if info.family == ModelFamily::Caramel2 {
-            return Self::load_caramel(dir, info, quant);
+            return Self::load_caramel(dir, info, quant, _device);
         }
         let q = TtsQuant::from_str(quant.unwrap_or(info.default_quant))?;
         #[cfg(all(feature = "gpu", target_os = "macos"))]

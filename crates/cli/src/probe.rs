@@ -1792,9 +1792,10 @@ mod tests {
         let tts = evaluate_fit(&host, &ProbeOptions { kind: Some(ModelKind::Tts), show_all: true, ..Default::default() });
         assert_eq!(
             tts.iter().filter(|e| e.model.kind == ModelKind::Tts).count(),
-            8,
-            "RTX 4090 must list the four Qwen3-TTS presets x 2 quants"
+            9,
+            "RTX 4090 must list the four Qwen3-TTS presets x 2 quants plus Caramel-2 1.1B"
         );
+        assert!(tts.iter().any(|e| e.model.id == "caramel-2" && e.status.runnable()));
         assert!(evaluate_fit(&host, &ProbeOptions::default()).iter().any(|e| e.model.arch == "hunyuan-dense" && e.status.runnable()));
     }
 
