@@ -452,10 +452,6 @@ impl SpeakerEmbeddingEngine {
     /// Profile one 16 kHz mono clip per stage on CUDA (returns `Ok(None)` on CPU).
     pub fn profile_16k(&self, pcm_16k: &[f32]) -> Result<Option<VoiceIdStageProfile>> {
         match &self.embedder {
-            Embedder::Cpu(_) => {
-                let _ = pcm_16k;
-                Ok(None)
-            }
             #[cfg(feature = "cuda")]
             Embedder::Cuda(e) => {
                 let p = e.profile_16k(pcm_16k)?;
@@ -474,6 +470,10 @@ impl SpeakerEmbeddingEngine {
                     d2h_ms: p.d2h_ms,
                     total_ms: p.total_ms,
                 }))
+            }
+            _ => {
+                let _ = pcm_16k;
+                Ok(None)
             }
         }
     }
