@@ -1402,7 +1402,7 @@ impl Engine {
                     .and_then(|s| s.to_str())
                     .unwrap_or("NemoChonk-Nano-95B-A7B-Preview")
                     .to_string();
-                let eff_chunk = chunk.unwrap_or(512);
+                let eff_chunk = chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(false));
                 let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
                 if bf16 {
                     opts.fp8_weights = false;
@@ -2417,7 +2417,7 @@ impl Engine {
                     model::nemochonk::estimate_gguf_non_weight_reserve(
                         &cfg_nc,
                         ctx as usize,
-                        chunk.unwrap_or(512),
+                        chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(true)),
                         !kv_bf16,
                         true,
                     )
@@ -2613,7 +2613,7 @@ impl Engine {
                             anyhow::ensure!(n <= 1, "NemoChonk Metal supports only 1 slot (got LUNATIC_SLOTS={n})");
                         }
                     }
-                    let eff_chunk = chunk.unwrap_or(512);
+                    let eff_chunk = chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(!sc.bundles().is_empty()));
                     let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
                     if bf16 {
                         opts.fp8_weights = false;

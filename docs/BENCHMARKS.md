@@ -210,7 +210,7 @@ Community report (issue #239, `@gutelius`) on **Apple M2 Ultra (`Apple8`, 60-cor
 | **`--chunk 1024`** (MTP d3 / `--n-draft 2`) | `35.7` / **`37.2 tok/s`** | `26.6` / **`27.0 tok/s`** | **`1,639`** / `1,631 ms` | **`53.0 s`** |
 | `--chunk 1024`, `--no-draft` | `26.9 tok/s` | `17.3 tok/s` | `1,564 ms` | `50.1 s` |
 
-- **`--chunk 1024`** (Metal ceiling) cuts prefill time **~15–17%** (**~18–21% faster**) vs default `512`; MTP d2/d3 delivers **+33–58%** decode over `--no-draft`; `3/3` NIAH pass at `8,251` (`24.3 s`), `32,713` (`97.8 s`), and `65,361` (`198.1 s`) tokens (`~330 tok/s`); `12/12` greedy MTP d3 vs `--no-draft` parity. See the [Apple Silicon recipe](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-apple-silicon.md#6-full-resident-gguf-benchmarks-on-192-gib-apple-m2-ultra-community-report-issue-239) for the full ablation table.
+- **`--chunk 1024`** (Metal ceiling, now default for full-resident Metal while NVMe streaming keeps `512`) cuts prefill time **~15–17%** (**~18–21% faster**) vs `v0.7.1`'s default `512`; MTP d2/d3 delivers **+33–58%** decode over `--no-draft`; `3/3` NIAH pass at `8,251` (`24.3 s`), `32,713` (`97.8 s`), and `65,361` (`198.1 s`) tokens (`~330 tok/s`); `12/12` greedy MTP d3 vs `--no-draft` parity. See the [Apple Silicon recipe](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-apple-silicon.md#6-full-resident-gguf-benchmarks-on-192-gib-apple-m2-ultra-community-report-issue-239) for the full ablation table.
 
 Measured directly on **Apple M4 Max (128 GiB UMA, macOS 27.2)** on native consolidated safetensors, `--chunk 512`, `recorded=true`, `kv=fp8_ds_mla`, `w=mxfp4+mxfp8`:
 

@@ -1908,7 +1908,12 @@ impl NemoChonkMetal {
             );
             let cfg_peek = NemoChonkConfig::from_gguf(&g)?;
             let eff_ctx = max_ctx.max(1).min(cfg_peek.max_position_embeddings);
-            let eff_chunk = chunk_size.max(1).min(eff_ctx).min(1024);
+            let probe_chunk = if chunk_size == 0 {
+                crate::nemochonk_config::default_metal_chunk(true)
+            } else {
+                chunk_size
+            };
+            let eff_chunk = probe_chunk.max(1).min(eff_ctx).min(1024);
             let kv_reserve = estimate_gguf_non_weight_reserve(&cfg_peek, eff_ctx, eff_chunk, opts.kv_fp8, true);
             let want_stream = crate::moe_stream::should_stream_moe_gguf(
                 &g,
@@ -1943,7 +1948,14 @@ impl NemoChonkMetal {
         let cfg = NemoChonkConfig::from_dir(path)?;
         validate_metal_config(&cfg)?;
         let max_ctx = max_ctx.max(1).min(cfg.max_position_embeddings);
-        let chunk_size = chunk_size.max(1).min(max_ctx).min(1024);
+        let chunk_size = if chunk_size == 0 {
+            crate::nemochonk_config::default_metal_chunk(false)
+        } else {
+            chunk_size
+        }
+        .max(1)
+        .min(max_ctx)
+        .min(1024);
 
         // Pre-load full budget check (weights + trunk/MTP KV + checkpoints + ring + strip + scratch)
         let heap_budget = gpu.device_local_heap_bytes();
@@ -1975,8 +1987,15 @@ impl NemoChonkMetal {
         let mut cfg = NemoChonkConfig::from_gguf(g)?;
         validate_metal_config(&cfg)?;
         let max_ctx = max_ctx.max(1).min(cfg.max_position_embeddings);
-        let chunk_size = chunk_size.max(1).min(max_ctx).min(1024);
         let is_streaming = !sc.bundles().is_empty();
+        let chunk_size = if chunk_size == 0 {
+            crate::nemochonk_config::default_metal_chunk(is_streaming)
+        } else {
+            chunk_size
+        }
+        .max(1)
+        .min(max_ctx)
+        .min(1024);
         let kv_reserve = estimate_gguf_non_weight_reserve(&cfg, max_ctx, chunk_size, opts.kv_fp8, is_streaming);
 
         let mut owned_sidecars = Vec::new();

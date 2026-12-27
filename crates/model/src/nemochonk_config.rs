@@ -2968,3 +2968,22 @@ fn write_toy_nemochonk_gguf_sized(path: &Path, ffn_hidden: usize, exp_hidden: us
     let g = gguf::Gguf::open(path)?;
     NemoChonkConfig::from_gguf(&g)
 }
+
+/// Default Apple Silicon Metal prefill chunk size for NemoChonk: `1024` when full-resident
+/// (~18–21% faster prefill on 512-expert MoE by halving routed-expert weight passes per chunk;
+/// issue #239) and `512` when NVMe-streaming experts so `ExpertSlotPool` keeps ~196 MiB more
+/// wired expert cache on `16–36 GiB` Macs.
+pub const fn default_metal_chunk(streaming: bool) -> usize {
+    if streaming { 512 } else { 1024 }
+}
+
+#[cfg(test)]
+mod default_chunk_tests {
+    use super::default_metal_chunk;
+
+    #[test]
+    fn metal_default_chunk_splits_resident_and_streaming() {
+        assert_eq!(default_metal_chunk(false), 1024);
+        assert_eq!(default_metal_chunk(true), 512);
+    }
+}

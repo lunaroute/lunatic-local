@@ -362,7 +362,13 @@ fn main() -> Result<()> {
                     #[cfg(all(target_os = "macos", feature = "vulkan"))]
                     anyhow::ensure!(tp == 1, "native NemoChonk Metal is single-GPU only (TP=1)");
                     #[allow(unused_variables)]
-                    let chunk = flag_opt("--chunk").map(|c| c as usize).unwrap_or(512);
+                    let chunk = flag_opt("--chunk").map(|c| c as usize).unwrap_or(
+                        if cfg!(all(target_os = "macos", feature = "vulkan")) {
+                            model::nemochonk_config::default_metal_chunk(false)
+                        } else {
+                            512
+                        },
+                    );
                     let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
                     #[cfg(feature = "cuda")]
                     {
@@ -1033,7 +1039,7 @@ fn main() -> Result<()> {
                                             model::nemochonk::estimate_gguf_non_weight_reserve(
                                                 &c,
                                                 ctx as usize,
-                                                chunk.unwrap_or(512),
+                                                chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(true)),
                                                 !kv_bf16,
                                                 true,
                                             )

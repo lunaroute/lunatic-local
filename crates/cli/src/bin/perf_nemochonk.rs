@@ -607,7 +607,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if has_flag(&args, "--help") || has_flag(&args, "-h") {
         println!(
-            "perf_nemochonk --model <nemochonk_dir> [--ctx 32768] [--chunk 512] [--pp N] [--n-gen 128]\n  \
+            "perf_nemochonk --model <nemochonk_dir> [--ctx 32768] [--chunk 1024|512] [--pp N] [--n-gen 128]\n  \
              [--no-draft] [--n-draft 1..3] [--verify-parity] [--niah CTX] [--agentic-bench L1,L2,...]\n  \
              [--maxctx-bench L1,L2,...] [--bf16] [--kv-bf16] [--temp F] [--seed U64] [--runs 3] [--warmup 1]\n  \
              [--prompt \"...\"] [--write-toy <dir>]"
@@ -627,9 +627,11 @@ fn main() -> Result<()> {
 
     let model_dir: PathBuf = parse_arg(&args, "--model").context("--model <nemochonk_dir> required")?;
     let ctx: usize = parse_arg(&args, "--ctx").unwrap_or(32_768);
-    let chunk_req: usize = parse_arg(&args, "--chunk").unwrap_or(512);
-    ensure!(chunk_req >= 1 && chunk_req <= 1024, "--chunk must be in 1..=1024 (got {chunk_req})");
-    let chunk = chunk_req;
+    let chunk_req: Option<usize> = parse_arg(&args, "--chunk");
+    if let Some(c) = chunk_req {
+        ensure!(c >= 1 && c <= 1024, "--chunk must be in 1..=1024 (got {c})");
+    }
+    let chunk = chunk_req.unwrap_or(0);
     let pp: Option<usize> = parse_arg(&args, "--pp");
     let n_gen: usize = parse_arg(&args, "--n-gen").unwrap_or(128);
     let n_draft: Option<usize> = parse_arg(&args, "--n-draft");
@@ -941,12 +943,13 @@ fn main() -> Result<()> {
             runner.has_draft() && last_rounds > 0 && !last_toks.is_empty(),
             "verify-parity requires an active drafter, >= 1 verify round, and non-empty output"
         );
+        let plain_chunk = runner.chunk_size();
         drop(runner);
         let mut p_opts = NemoChonkMetalOpts::default();
         p_opts.fp8_weights = !bf16;
         p_opts.kv_fp8 = !kv_bf16;
         p_opts.load_mtp = false;
-        let mut plain = NemoChonkMetal::open(&model_dir, eff_ctx, chunk, p_opts)?;
+        let mut plain = NemoChonkMetal::open(&model_dir, eff_ctx, plain_chunk, p_opts)?;
         let mut plain_toks = Vec::with_capacity(n_gen);
         let t0 = Instant::now();
         let st_p = plain.generate_stream(&prompt_ids, n_gen, None, &mut |t| {
