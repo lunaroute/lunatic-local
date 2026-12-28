@@ -362,7 +362,7 @@ Weights are 189.7 MiB resident on the GPU (207.6 MiB with step scratch), plus 2 
 
 ### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on Apple Silicon CPU
 
-`lunatic-local` Voice ID (`ecapa_tdnn_speaker`) runs 80-bin SpeechBrain fbank + FP32 ECAPA-TDNN + `mean_var_norm_emb` with 192-dimensional unit embeddings and stateless open-set cosine matching; the CPU engine is the portable backend; the GPU engines are NVIDIA CUDA ([x86 CPU and RTX 3090](#voice-id-speechbrain-ecapa-tdnn-speaker-embeddings-on-x86-cpu-and-nvidia-rtx-3090-cuda-sm_86)) and Linux Vulkan ([AMD RDNA 3.5](#voice-id-speechbrain-ecapa-tdnn-speaker-embeddings-on-amd-rdna-35-vulkan-radeon-890m)), both reproducing the CPU embedding to cosine `1.0`. All figures below are **measured** on an Apple M4 (10 cores, 16 GiB unified memory, macOS 26.6.2 `25G83`), `perf_voice_id` from commit `7893c68` (engine unchanged from `a1e41cf`), built `cargo build --release --locked --no-default-features --features cpu`. Checkpoint: `speechbrain/spkrec-ecapa-voxceleb` revision `0f99f2d0ebe89ac095bcc5903c4dd8f72b367286` exported by `tools/voice_id_reference/export_ecapa.py` (`model.safetensors` 83,246,892 bytes, SHA-256 `1e730b868567dc6b6cddb5c842112797ee27cc005d1609f4a6889523b62aa826`, compatibility key `ecapa_tdnn_speaker:v1:192:1e730b868567dc6b`; uncalibrated — no `operating_point`).
+`lunatic-local` Voice ID (`ecapa_tdnn_speaker`) runs 80-bin SpeechBrain fbank + FP32 ECAPA-TDNN + `mean_var_norm_emb` with 192-dimensional unit embeddings and stateless open-set cosine matching; the CPU engine is the portable backend; the GPU engines are NVIDIA CUDA ([x86 CPU and RTX 3090](#voice-id-speechbrain-ecapa-tdnn-speaker-embeddings-on-x86-cpu-and-nvidia-rtx-3090-cuda-sm_86)), Linux Vulkan ([AMD RDNA 3.5](#voice-id-speechbrain-ecapa-tdnn-speaker-embeddings-on-amd-rdna-35-vulkan-radeon-890m)) and Apple Silicon Metal ([Metal](#voice-id-speechbrain-ecapa-tdnn-speaker-embeddings-on-apple-silicon-metal)), all reproducing the CPU embedding to cosine `1.0`. All figures below are **measured** on an Apple M4 (10 cores, 16 GiB unified memory, macOS 26.6.2 `25G83`), `perf_voice_id` from commit `7893c68` (engine unchanged from `a1e41cf`), built `cargo build --release --locked --no-default-features --features cpu`. Checkpoint: `speechbrain/spkrec-ecapa-voxceleb` revision `0f99f2d0ebe89ac095bcc5903c4dd8f72b367286` exported by `tools/voice_id_reference/export_ecapa.py` (`model.safetensors` 83,246,892 bytes, SHA-256 `1e730b868567dc6b6cddb5c842112797ee27cc005d1609f4a6889523b62aa826`, compatibility key `ecapa_tdnn_speaker:v1:192:1e730b868567dc6b`; uncalibrated — no `operating_point`).
 
 **Embedding latency and memory** (`perf_voice_id --model <spk_dir> --wav <wav> --runs 3 --warmup 1`, median of 3 runs after 1 warmup; the 1.5 s fixture row used `--runs 5` on the SpeechBrain golden `audio.wav`; the other clips are generated harmonic/syllable 16 kHz mono WAVs, so this measures engine cost, not dataset accuracy):
 
@@ -432,7 +432,7 @@ cargo build --release --locked --no-default-features --features cuda --bin lunat
 
 ### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on AMD RDNA 3.5 Vulkan (Radeon 890M)
 
-The Linux Vulkan engine (`model::speaker_embedding::EcapaVk`: GPU SpeechBrain fbank + FP32 ECAPA-TDNN in one shader module over a single arena buffer, no tensor cores, no cooperative matrix) reproduces the CPU engine to `cosine 1.00000000` (network max `|diff|` `4.4e-7`, fbank max `|diff|` `5.4e-4`, every intermediate tap within `2.5e-5`) on the model crate's synthetic checkpoint; candidate profiles enrolled on the CPU or CUDA engine carry over unchanged. Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1)** with the default `vulkan` build (`cargo test --release --locked -p model --test voice_id_vk -- --nocapture`), using a **synthetic checkpoint with the real model's shapes** (`channels [1024, 1024, 1024, 1024, 3072]`, `res2net_scale 8`, `attention_channels 128`, `embedding_dim 192`) and random weights — the real `speechbrain/spkrec-ecapa-voxceleb` export was not available on this host, so these are shape-equivalent timings, not real-checkpoint numbers:
+The Linux Vulkan engine (`model::speaker_embedding::EcapaVk`: GPU SpeechBrain fbank + FP32 ECAPA-TDNN in two shader modules over a single arena buffer, no tensor cores, no cooperative matrix) reproduces the CPU engine to `cosine 1.00000000` (network max `|diff|` `4.4e-7`, fbank max `|diff|` `5.4e-4`, every intermediate tap within `2.5e-5`) on the model crate's synthetic checkpoint; candidate profiles enrolled on the CPU or CUDA engine carry over unchanged. Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1)** with the default `vulkan` build (`cargo test --release --locked -p model --test voice_id_vk -- --nocapture`), using a **synthetic checkpoint with the real model's shapes** (`channels [1024, 1024, 1024, 1024, 3072]`, `res2net_scale 8`, `attention_channels 128`, `embedding_dim 192`) and random weights — the real `speechbrain/spkrec-ecapa-voxceleb` export was not available on this host, so these are shape-equivalent timings, not real-checkpoint numbers:
 
 | clip | engine time | RT (real time) | notes |
 |---:|---:|---:|---|
@@ -448,6 +448,29 @@ Arena 269 MiB (weights repacked into 16-wide k blocks at load, fbank tables, scr
 cargo test --release --locked -p model --test voice_id_vk -- --nocapture                     # parity on the synthetic tiny checkpoint
 VOICE_ID_DIR=/path/to/ecapa-tdnn-voxceleb cargo test --release --locked -p model --test voice_id_vk -- --ignored --nocapture   # real-checkpoint parity + latency
 ./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 3 --warmup 1      # backend=vulkan
+```
+
+### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on Apple Silicon Metal
+
+The same `model::speaker_embedding::EcapaVk` engine runs on Apple Silicon through the Metal shim (`metal` feature, the default macOS build). The fbank ops (`8, 9`, `voice_id_fbank.comp`) are transpiled to MSL (17 KiB of static threadgroup memory, inside Metal's 32 KiB limit); the network ops (`0..=7`) are a **native Metal port** (`crates/vk/metal_shaders/voice_id_ops.metal`, same arena layout, `PcVi` push-constant ABI and op numbering as `voice_id_ops.comp`), because an Apple GPU gives a thread ~64 FP32 registers before spilling: the Vulkan GEMM tile (16 rows x 4 frames = 64 accumulators per thread) ran at **0.23 TFLOPS** on an M4 (455 ms for the 30 s network pass), the native 8 x 4 = 32-accumulator tile (`VI_GEMM_BN = 64` on macOS) at **1.7 TFLOPS** (57% of the 2.96 TFLOPS raw FP32 FMA ceiling; `simdgroup_float8x8` FP32 was slower at 0.73 TFLOPS). Math ops in the native shader use `precise::` — Metal's fast-math `tanh(x)` returns `0` for `x >= 44` and `NaN` for `x > ~44.4` (it evaluates `exp(2x)`) and produced `NaN` on real-shape activations. `perf_voice_id --json` reports `backend: "metal"`; `SpeakerEmbeddingEngine::load` picks it automatically, and `--device cpu` still forces the CPU engine.
+
+Measured on **Apple M4 (10-core GPU, 16 GiB unified memory, macOS 26.6.2)** with `cargo test --release --locked --features metal -p model --test voice_id_vk -- --nocapture`: reproduces the CPU engine to `cosine 1.00000000` on the model crate's synthetic tiny checkpoint (1 s / 2 s / 7 s clips: network max `|diff|` `2.6e-7`–`4.9e-7`, fbank max `|diff|` `2.0e-4`–`4.7e-4`, every intermediate tap within `2.1e-5`, 32 s windowed cosine `1.00000000`; on the published shapes every tap within `2.1e-4`). Shape-equivalent latency (`ecapa_vk_real_shape_latency`, `#[ignore]`: a synthetic checkpoint with the published shapes — `channels [1024, 1024, 1024, 1024, 3072]`, `res2net_scale 8`, `attention_channels 128`, `embedding_dim 192` — and random weights; the real export was not present on this host, so these are shape-equivalent timings, not real-checkpoint numbers):
+
+| clip | engine time | RT (real time) | host CPU engine | notes |
+|---:|---:|---:|---:|---|
+| 1 s | **6.5 ms** | 154x | 241 ms | split-K on the GEMMs (few tiles at this length) |
+| 5 s | **15.2 ms** | 328x | 1.09 s | |
+| 15 s | **41 ms** | 369x | 3.23 s | |
+| 30 s | **78 ms** | 386x | 6.49 s | one pass (was 455 ms with the transpiled shader) |
+| 45 s | **122 ms** | 368x | 9.79 s | two 15 s windows, averaged and re-normalized |
+
+Real-checkpoint latency was **not measured** on this host (the pinned `speechbrain/spkrec-ecapa-voxceleb` export was not present); run the ignored real-checkpoint test and `perf_voice_id` above with `--device 0` to record it.
+
+```bash
+cargo test --locked --features metal -p model --test voice_id_vk -- --nocapture                           # parity on the synthetic tiny checkpoint
+cargo test --release --locked --features metal -p model --test voice_id_vk ecapa_vk_real_shape_latency -- --ignored --nocapture  # shape-equivalent latency
+VOICE_ID_DIR=/path/to/ecapa-tdnn-voxceleb cargo test --release --locked --features metal -p model --test voice_id_vk -- --ignored --nocapture
+./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 3 --warmup 1    # backend=metal (device 0)
 ```
 
 ### Nemotron-3-Diarization (speaker diarisation) on NVIDIA Blackwell CUDA (`sm_120a`)

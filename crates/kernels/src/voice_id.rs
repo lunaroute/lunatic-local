@@ -1,14 +1,29 @@
-//! Vulkan compute kernel descriptors for the SpeechBrain ECAPA-TDNN Voice ID engine
-//! (`crates/model/src/speaker_embedding/vk.rs`, shader `crates/vk/shaders/voice_id_ops.comp`).
+//! Vulkan / Metal compute kernel descriptors for the SpeechBrain ECAPA-TDNN Voice ID engine
+//! (`crates/model/src/speaker_embedding/vk.rs`, shaders `crates/vk/shaders/voice_id_ops.comp`
+//! and `voice_id_fbank.comp`).
 //!
-//! One shader module, one pipeline per op, one storage binding: binding 0 is a single FP32 arena
-//! holding every weight, fbank table and scratch buffer, and each op's operands are float-element
-//! offsets in the 72-byte push constant block. No subgroup intrinsics and no cooperative-matrix,
-//! so the kernels run on any Vulkan 1.3 compute device (AMD RDNA Wave32/Wave64, Intel Xe, NVIDIA).
+//! One shader module per op group, one pipeline per op, one storage binding: binding 0 is a
+//! single FP32 arena holding every weight, fbank table and scratch buffer, and each op's
+//! operands are float-element offsets in the 72-byte push constant block. No subgroup intrinsics
+//! and no cooperative-matrix, so the kernels run on any Vulkan 1.3 compute device (AMD RDNA
+//! Wave32/Wave64, Intel Xe, NVIDIA). On Apple Silicon `voice_id_ops` is the native Metal port
+//! `crates/vk/metal_shaders/voice_id_ops.metal` (an 8 x 4 = 32-accumulator GEMM tile; the
+//! Vulkan 16 x 4 tile spills on an Apple GPU) and `voice_id_fbank` is transpiled to MSL by
+//! `crates/kernels/build.rs`.
 use anyhow::Result;
 use vk::{Buf, Gpu, Pipe};
 
 pub const VOICE_ID_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/voice_id_ops.spv"));
+pub const VOICE_ID_FBANK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/voice_id_fbank.spv"));
+
+/// Shader module that owns `op`: the fbank frontend (ops 8, 9) is separate so each module's
+/// static threadgroup memory fits Apple Metal's 32 KiB limit.
+fn voice_id_spv(op: u32) -> &'static [u8] {
+    match op {
+        VI_OP_FBANK_DB | VI_OP_FBANK_NORM => VOICE_ID_FBANK_SPV,
+        _ => VOICE_ID_OPS_SPV,
+    }
+}
 
 /// `C[M, N] = A[M, K] * B[K, N]` with the fused epilogue `+ bias[M]`, ReLU (a3 bit 0), folded
 /// BatchNorm `* scale[M] + shift[M]` (bit 2), tanh (bit 1). `a` = (M, N, K, flags, a4, xmode, S, a7),
@@ -20,8 +35,10 @@ pub const VOICE_ID_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vo
 /// Grid `(ceil(N/VI_GEMM_BT) * S, ceil(M/VI_GEMM_BN), 1)`.
 pub const VI_OP_GEMM: u32 = 0;
 /// GEMM workgroup tile: [`VI_GEMM_BN`] output rows x [`VI_GEMM_BT`] frames (specialization
-/// constants 1 and 3; multiples of 16 with `BN * BT <= 1024` accumulator slots).
-pub const VI_GEMM_BN: u32 = 128;
+/// constants 1 and 3; multiples of 16 with `BN * BT <= 1024` accumulator slots). Apple Metal uses
+/// 64 rows so a thread holds 8 x 4 = 32 FP32 accumulators instead of 16 x 4 = 64, which spills
+/// (0.23 -> 1.7 TFLOPS on an M4); `voice_id_ops.metal` is the native Metal port.
+pub const VI_GEMM_BN: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
 pub const VI_GEMM_BT: u32 = 64;
 /// GEMM workgroup size (specialization constant 2; a multiple of 16).
 pub const VI_GEMM_WG: u32 = 128;
@@ -40,8 +57,8 @@ pub const VI_OP_STATS: u32 = 5;
 pub const VI_OP_SOFTMAX_TIME: u32 = 6;
 /// `mean_var_norm_emb` + L2. `a` = (D, std_norm, glob_std_len == D); `o` = (raw, mean, std, out).
 pub const VI_OP_FINALIZE: u32 = 7;
-/// SpeechBrain fbank per frame. `a` = (pcm_len, hop, n_fft, n_bins, n_mels), `f0` = amin;
-/// `o` = (pcm, window, cos, sin, mel_fb, db, frame_max, ranges). Grid `(T, 1, 1)`.
+/// SpeechBrain fbank per frame. `a` = (pcm_len, hop, n_fft, n_bins, n_mels, T frames), `f0` = amin;
+/// `o` = (pcm, window, cos, sin, mel_fb, db, frame_max, ranges). Grid `(ceil(T / VI_FBANK_NF), 1, 1)`.
 pub const VI_OP_FBANK_DB: u32 = 8;
 /// fbank top_db floor + per-mel sentence normalization. `a` = (T, n_mels, std_norm), `f0` =
 /// top_db; `o` = (db, frame_max); grid `(n_mels, 1, 1)`.
@@ -57,6 +74,9 @@ pub const VI_OP_GEMM_REDUCE: u32 = 1;
 
 /// Threadgroup size of every voice id op (>= 256 so reductions and the fbank DFT fit one group).
 pub const VI_WG: u32 = 256;
+/// Frames per workgroup of `VI_OP_FBANK_DB` (`VI_NF` in `voice_id_fbank.comp`); the op's grid
+/// x is `ceil(T / VI_FBANK_NF)`.
+pub const VI_FBANK_NF: u32 = 4;
 
 /// Push constants of the voice id shader: dims/flags (`a`), arena float offsets (`o`), two floats.
 #[repr(C)]
@@ -73,7 +93,7 @@ const _: () = assert!(std::mem::size_of::<PcVi>() == 72);
 pub fn pipe_vi_op(gpu: &Gpu, op: u32, arena: &Buf) -> Result<Pipe> {
     let is_gemm = op == VI_OP_GEMM;
     gpu.new_pipe_sg(
-        VOICE_ID_OPS_SPV,
+        voice_id_spv(op),
         &[arena],
         std::mem::size_of::<PcVi>() as u32,
         if is_gemm { VI_GEMM_WG } else { VI_WG },

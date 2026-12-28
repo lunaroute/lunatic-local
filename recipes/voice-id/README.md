@@ -1,8 +1,8 @@
-# Stateless Voice ID (`speechbrain-ecapa-voxceleb`, CUDA, Vulkan or CPU)
+# Stateless Voice ID (`speechbrain-ecapa-voxceleb`, CUDA, Metal, Vulkan or CPU)
 
-`lunatic-local` extracts 192-dimensional SpeechBrain ECAPA-TDNN speaker embeddings and matches callers' inline candidate profiles, with no database, auth layer, Python runtime or extra crates. On an NVIDIA GPU (build with `--features cuda`) the fbank frontend and the ECAPA-TDNN network run as native FP32 CUDA kernels (zero cuBLAS, RTX 3090: ~9 ms per 1.5 s clip, 23 ms per 30 s clip — 700x the CPU engine); on Linux the same kernels run through Vulkan on an AMD RDNA or Intel Xe GPU (`gpu`/`vulkan` feature, the default build); on every other host the same math runs on the CPU. All backends return the same embedding for one `model_key` (`cosine 1.0`), so candidate profiles enrolled on one backend match on the other. Every request is stateless: callers either read the returned embedding or pass candidate embeddings inline for server-side open-set matching.
+`lunatic-local` extracts 192-dimensional SpeechBrain ECAPA-TDNN speaker embeddings and matches callers' inline candidate profiles, with no database, auth layer, Python runtime or extra crates. On an NVIDIA GPU (build with `--features cuda`) the fbank frontend and the ECAPA-TDNN network run as native FP32 CUDA kernels (zero cuBLAS, RTX 3090: ~9 ms per 1.5 s clip, 23 ms per 30 s clip — 700x the CPU engine); on Apple Silicon the same kernels run through Metal (`metal` feature); on Linux through Vulkan on an AMD RDNA or Intel Xe GPU (`gpu`/`vulkan` feature, the default build); on every other host the same math runs on the CPU. All backends return the same embedding for one `model_key` (`cosine 1.0`), so candidate profiles enrolled on one backend match on the other. Every request is stateless: callers either read the returned embedding or pass candidate embeddings inline for server-side open-set matching.
 
-- **Standalone Voice ID** (`serve <spk_dir>`, CUDA / Vulkan / CPU build): `POST /v1/audio/embeddings` returns an embedding; `POST /v1/audio/voiceprints/identify` matches a clip against inline `candidates`.
+- **Standalone Voice ID** (`serve <spk_dir>`, CUDA / Metal / Vulkan / CPU build): `POST /v1/audio/embeddings` returns an embedding; `POST /v1/audio/voiceprints/identify` matches a clip against inline `candidates`.
 - **Diarized speaker attribution**: `serve <asr_dir> --diarizer <diar_dir> --speaker-model <spk_dir>`, `transcribe --diarizer ... --speaker-model ...`, and `diarize <diar_dir> <audio> --format json --speaker-model <spk_dir>` identify or return embeddings for each diarised speaker (`A`, `B`, ...).
 - **Zero drift:** without `--speaker-model`, existing speech and `proxy` requests are byte-identical and pay zero Voice ID compute.
 
@@ -44,7 +44,7 @@ VOICE_ID_REF_DIR=/tmp/voice-id-ref cargo test --release --locked --no-default-fe
   --candidates candidates.json --threshold 0.5 --margin 0.1 --json
 # {"status":"matched","voiceprint_id":"alex","name":"Alex","speech_ms":2600}
 
-# Standalone HTTP server (CUDA, then Vulkan, when a GPU is present, else CPU; --device cpu
+# Standalone HTTP server (CUDA, then Vulkan/Metal, when a GPU is present, else CPU; --device cpu
 # forces the CPU engine; optional --vad-model only measures speech_ms).
 ./lunatic-local serve models/ecapa-tdnn-voxceleb --host 127.0.0.1 --port 18082 --device 0
 ```
@@ -52,7 +52,7 @@ VOICE_ID_REF_DIR=/tmp/voice-id-ref cargo test --release --locked --no-default-fe
 - `embed-voice` prints `<model_key> dim=<N> duration_ms=<MS> speech_ms=<MS>` and the vector JSON array on two lines, or one JSON object with `--json`. Pure silence/too-short audio fails with `insufficient_speech`.
 - `identify-voice` prints `matched|unknown|ambiguous|insufficient_audio|unavailable`, `speech_ms` and the matched `voiceprint_id`/`name`, or one JSON object with `--json`. `--vad-model` changes only `speech_ms`; embeddings are identical with or without it.
 - `serve` accepts `--host`, `--port`, `--served-model-name`, `--vad-model`. It advertises `/v1/models`, `/models`, `/v1/models/{id}`, `/models/{id}` (including `default`), `/health`, `/v1/audio/embeddings` and `/v1/audio/voiceprints/identify`.
-- `--device <N|cpu|auto>` (default `auto`): `embed-voice`, `identify-voice`, `serve <spk_dir>` and `perf_voice_id` use the native CUDA engine on device `N` when built with `--features cuda`, else the native Vulkan engine on a Linux `gpu`/`vulkan` build (device `0`, the only Vulkan device), else the CPU engine; `LUNATIC_CUDA_DEVICE` sets the default CUDA ordinal. `transcribe --speaker-model` follows the ASR `--device`. macOS Voice ID is CPU only.
+- `--device <N|cpu|auto>` (default `auto`): `embed-voice`, `identify-voice`, `serve <spk_dir>` and `perf_voice_id` use the native CUDA engine on device `N` when built with `--features cuda`, else the native Vulkan (Linux) / Metal (Apple Silicon) engine on a `gpu`/`vulkan`/`metal` build (device `0`, the only GPU device), else the CPU engine; `LUNATIC_CUDA_DEVICE` sets the default CUDA ordinal. `transcribe --speaker-model` follows the ASR `--device`.
 
 Candidate profiles JSON is the same for CLI, HTTP and proxy:
 

@@ -108,5 +108,5 @@ Measured end-to-end on Apple M4 (10-core, 16 GiB, macOS 26.6.2) on a 30.13 s 2-s
 
 To add pure-CPU SpeechBrain ECAPA-TDNN speaker embeddings and diarised attribution (exported via `tools/voice_id_reference/export_ecapa.py` — see [`recipes/voice-id/README.md`](../voice-id/README.md)):
 
-- Add a standalone `ecapa_tdnn_speaker` entry in `models:` inside its own unpooled `voice` group (`~171 MB` RSS, pure CPU) to serve `POST /v1/audio/embeddings` and `POST /v1/audio/voiceprints/identify` without contending with GPU `exclusive_pool`s.
+- Add a standalone `ecapa_tdnn_speaker` entry in `models:` inside its own unpooled `voice` group (`~171 MB` RSS on the CPU engine; native CUDA, Metal or Vulkan GPU when the build has one) to serve `POST /v1/audio/embeddings` and `POST /v1/audio/voiceprints/identify` without contending with GPU `exclusive_pool`s.
 - Optionally add `speaker_model: { path: ../../models/ecapa-tdnn-voxceleb, attach_to: [cohere] }` to any group that already configures a `diarizer:` so diarised `/v1/audio/transcriptions` requests can opt into `identify_speakers=true` or `return_speaker_embeddings=true` (validating candidates, `model_key` and calibration before any pool switch).

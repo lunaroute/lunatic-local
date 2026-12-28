@@ -3,11 +3,13 @@
 // direct port of `crates/cuda/cu/voice_id_ops.cu` / `crates/model/src/speaker_embedding/ecapa.rs`.
 // Channel-major `[C, T]` activations, reflect-padded Conv1d as im2col + tiled FP32 GEMM on the
 // PyTorch `[c_out, c_in * k]` weights, folded BatchNorm1d, ReLU / Tanh, the SE block, the
-// global-context attentive statistics pooling, `mean_var_norm_emb` + L2, and the SpeechBrain
-// fbank frontend. Every operand is a float-element offset into one arena (binding 0); the push
-// constants carry the dims/flags (`a`), the eight offsets (`o`) and two floats (`f`).
-// Specialization constants: 0 = OP, 2 = local_size_x (256 for the elementwise / reduction / fbank
-// ops, 128 for the GEMM), 1 and 3 = the GEMM tile.
+// global-context attentive statistics pooling and `mean_var_norm_emb` + L2. The SpeechBrain
+// fbank frontend (ops 8, 9) lives in `voice_id_fbank.comp`, so this module's static threadgroup
+// memory stays inside Apple Metal's 32 KiB limit. Every operand is a float-element offset into
+// one arena (binding 0); the push constants carry the dims/flags (`a`), the eight offsets (`o`)
+// and two floats (`f`).
+// Specialization constants: 0 = OP, 2 = local_size_x (256 for the elementwise / reduction ops,
+// 128 for the GEMM), 1 and 3 = the GEMM tile.
 layout(local_size_x_id = 2) in;
 layout(constant_id = 0) const uint OP = 0u;
 // OP 2 tile: BN output rows x BT tokens per workgroup (multiples of 64, BN * BT / WG <= 64).
@@ -36,8 +38,6 @@ shared float sh_wf[BN][BK + 1u];
 shared float sh_xf[BT][BK + 1u];
 shared float sh_r[256u];        // workgroup reduction scratch
 shared float sh_c[2u];          // carried scalar (reduction result read by every invocation)
-shared float sh_frame[512u];    // fbank windowed frame
-shared float sh_power[256u];    // fbank power spectrum
 
 float wg_sum(float v) {
     sh_r[TID] = v;
@@ -307,104 +307,6 @@ void op_finalize() {
     }
 }
 
-// OP 8: SpeechBrain fbank for NF frames per workgroup: center-padded Hann-windowed direct DFT
-// (`power[k] = re^2 + im^2`), mel filterbank energies, `10 * log10(max(e, f0))`, per-frame dB
-// maximum. One thread per DFT bin walks all NF frames inside the `s` loop, so the cos/sin
-// tables (`n_bins * n_fft` floats each) are read once per NF frames instead of once per frame.
-// a0 = pcm_len, a1 = hop, a2 = n_fft, a3 = n_bins, a4 = n_mels, a5 = T (frames), f0 = amin;
-// o0..o7 = pcm, window, cos, sin, mel_fb, db, frame_max, ranges (u32 lo/hi pairs bitcast).
-// grid = (ceil(T / NF), 1, 1).
-const uint VI_NF = 8u;
-shared float sh_frm[VI_NF][512u];
-shared float sh_pwr[VI_NF][256u];
-shared float sh_dbf[VI_NF][256u];
-
-void op_fbank_db() {
-    uint pcm_len = pc.a0, hop = pc.a1, n_fft = pc.a2, n_bins = pc.a3, n_mels = pc.a4, T = pc.a5;
-    int pad = int(n_fft >> 1u);
-    uint t0 = gl_WorkGroupID.x * VI_NF;
-    for (uint idx = TID; idx < VI_NF * n_fft; idx += WG) {
-        uint f = idx / n_fft, s = idx % n_fft;
-        int src = int(t0 + f) * int(hop) + int(s) - pad;
-        float v = 0.0;
-        if (t0 + f < T && src >= 0 && src < int(pcm_len)) v = A.a[pc.o0 + uint(src)];
-        sh_frm[f][s] = v * A.a[pc.o1 + s];
-    }
-    barrier();
-    if (TID < n_bins) {
-        uint cob = pc.o2 + TID * n_fft, sob = pc.o3 + TID * n_fft;
-        float re[VI_NF], im[VI_NF];
-        for (uint f = 0u; f < VI_NF; ++f) { re[f] = 0.0; im[f] = 0.0; }
-        for (uint s = 0u; s < n_fft; ++s) {
-            float c = A.a[cob + s], sn = A.a[sob + s];
-            for (uint f = 0u; f < VI_NF; ++f) {
-                float x = sh_frm[f][s];
-                re[f] = fma(x, c, re[f]);
-                im[f] = fma(-x, sn, im[f]);
-            }
-        }
-        for (uint f = 0u; f < VI_NF; ++f) sh_pwr[f][TID] = fma(re[f], re[f], im[f] * im[f]);
-    }
-    barrier();
-    if (TID < n_mels) {
-        uint lo = floatBitsToUint(A.a[pc.o7 + TID * 2u]), hi = floatBitsToUint(A.a[pc.o7 + TID * 2u + 1u]);
-        uint fb = pc.o4 + TID * n_bins;
-        for (uint f = 0u; f < VI_NF; ++f) {
-            uint t = t0 + f;
-            float db = NEG_INF;
-            if (t < T) {
-                float e = 0.0;
-                for (uint j = lo; j < hi; ++j) e = fma(A.a[fb + j], sh_pwr[f][j], e);
-                db = 10.0 * log(max(e, pc.f0)) * 0.4342944819032518;
-                A.a[pc.o5 + t * n_mels + TID] = db;
-            }
-            sh_dbf[f][TID] = db;
-        }
-    }
-    barrier();
-    if (TID < VI_NF && t0 + TID < T) {
-        float mx = NEG_INF;
-        for (uint m = 0u; m < n_mels; ++m) mx = max(mx, sh_dbf[TID][m]);
-        A.a[pc.o6 + t0 + TID] = mx;
-    }
-}
-
-// OP 9: top_db floor then per-mel sentence normalization `(max(v, floor) - mean) / std`
-// (`std = 1` unless a2 = std_norm, clamped at 1e-10). a0 = T, a1 = n_mels, a2 = std_norm,
-// f0 = top_db; o0 = db, o1 = frame_max. grid = (n_mels, 1, 1).
-void op_fbank_norm() {
-    uint T = pc.a0, n_mels = pc.a1;
-    uint m = gl_WorkGroupID.x;
-    float gm = NEG_INF;
-    for (uint t = TID; t < T; t += WG) gm = max(gm, A.a[pc.o1 + t]);
-    gm = wg_max(gm);
-    if (TID == 0u) sh_c[0] = gm - pc.f0;
-    barrier();
-    float floor_v = sh_c[0];
-    float sum = 0.0;
-    for (uint t = TID; t < T; t += WG) sum += max(A.a[pc.o0 + t * n_mels + m], floor_v);
-    sum = wg_sum(sum);
-    if (TID == 0u) sh_c[0] = sum / float(T);
-    barrier();
-    float mean = sh_c[0];
-    float istd = 1.0;
-    if (pc.a2 != 0u) {
-        float var = 0.0;
-        for (uint t = TID; t < T; t += WG) {
-            float d = max(A.a[pc.o0 + t * n_mels + m], floor_v) - mean;
-            var = fma(d, d, var);
-        }
-        var = wg_sum(var);
-        if (TID == 0u) sh_c[0] = 1.0 / max(sqrt(var / float(T)), 1e-10);
-        barrier();
-        istd = sh_c[0];
-    }
-    for (uint t = TID; t < T; t += WG) {
-        uint i = pc.o0 + t * n_mels + m;
-        A.a[i] = (max(A.a[i], floor_v) - mean) * istd;
-    }
-}
-
 // OP 1: split-K reduction: `out[i] = act(sum_s part[s * M * N + i] + bias[i / N])` over `[M, N]`
 // with the GEMM epilogue flags (a3: 1 relu, 2 tanh, 4 BN at o3/o4). `a` = (M, N, S, flags),
 // `o` = (part, out, bias, scale, shift). grid = (ceil(M * N / WG), 1, 1).
@@ -429,6 +331,4 @@ void main() {
     else if (OP == 5u) op_stats();
     else if (OP == 6u) op_softmax_time();
     else if (OP == 7u) op_finalize();
-    else if (OP == 8u) op_fbank_db();
-    else if (OP == 9u) op_fbank_norm();
 }

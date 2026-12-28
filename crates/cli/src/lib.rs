@@ -140,9 +140,9 @@ COMMANDS:
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
                                   --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
   diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
-  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, Vulkan / CUDA / CPU)
+  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, Metal / Vulkan / CUDA / CPU)
   identify-voice <spk_dir> <audio> --candidates <file.json>
-                                  Stateless open-set voiceprint identification (Vulkan / CUDA / CPU)
+                                  Stateless open-set voiceprint identification (Metal / Vulkan / CUDA / CPU)
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA & Intel Arc Vulkan / NVIDIA CUDA + CPU oracle)
   quickstart                      Print the general agent guide (probe, info, serve, discovery & proxy YAML)
   proxy <config.yaml>             Serve several configured model IDs at one address (--example-config, --check)
@@ -505,13 +505,14 @@ DESCRIPTION:
   Prints the speaker embedding vector of one clip with the SpeechBrain ECAPA-TDNN engine
   (`config.json` `model_type: \"ecapa_tdnn_speaker\"`): the native CUDA engine on an NVIDIA GPU
   when one is available (RTX 3090: ~9 ms per clip, 700x faster than the CPU engine), else the
-  native Vulkan engine on Linux (AMD RDNA / Intel Xe), else the CPU engine. VAD is
+  native Metal engine on Apple Silicon (or Vulkan on Linux AMD RDNA / Intel Xe), else the CPU
+  engine. VAD is
   measurement-only: the embedding is computed from the passed PCM with or without
   `--vad-model`. Text-only models and non-speaker directories are rejected.
 
 OPTIONS:
-  --device <N|cpu|auto> CUDA device ordinal (or 0 for the single Vulkan device), \"cpu\" for the
-                        CPU engine, or \"auto\" (default: CUDA, then Vulkan, when available;
+  --device <N|cpu|auto> CUDA device ordinal (or 0 for the single Metal / Vulkan device), \"cpu\" for the
+                        CPU engine, or \"auto\" (default: CUDA, then Metal / Vulkan, when available;
                         LUNATIC_CUDA_DEVICE sets the default CUDA ordinal)
   --vad-model <path>   Silero VAD model (ggml-silero-v5/v6*.bin or silero-vad*.safetensors) for speech_ms
   --json               Print one JSON object: object, model_key, dimension, embedding, duration_ms, speech_ms

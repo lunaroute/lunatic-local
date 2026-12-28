@@ -797,6 +797,43 @@ fn push_norm(owned: &mut Vec<(String, Vec<usize>, Vec<f32>)>, prefix: &str, chan
     push_const(owned, &format!("{prefix}.running_var"), &[channels], 1.0);
 }
 
+/// Shape of the synthetic ECAPA-TDNN checkpoints written by [`write_ecapa_dir`].
+struct EcapaShape {
+    channels: [usize; 5],
+    kernels: [usize; 5],
+    dilations: [usize; 5],
+    scale: usize,
+    se: usize,
+    attn: usize,
+    dim: usize,
+    n_mels: usize,
+}
+
+/// Tiny (16-wide) shapes: forward passes finish in milliseconds.
+const TINY_ECAPA_SHAPE: EcapaShape = EcapaShape {
+    channels: [16, 16, 16, 16, 48],
+    kernels: [5, 3, 3, 3, 1],
+    dilations: [1, 2, 3, 4, 1],
+    scale: 4,
+    se: 8,
+    attn: 8,
+    dim: 16,
+    n_mels: 80,
+};
+
+/// The published `speechbrain/spkrec-ecapa-voxceleb` shapes (`~87 MiB` of F32 weights): for
+/// latency harnesses that run without the real export.
+const REAL_ECAPA_SHAPE: EcapaShape = EcapaShape {
+    channels: [1024, 1024, 1024, 1024, 3072],
+    kernels: [5, 3, 3, 3, 1],
+    dilations: [1, 2, 3, 4, 1],
+    scale: 8,
+    se: 128,
+    attn: 128,
+    dim: 192,
+    n_mels: 80,
+};
+
 /// Write a tiny synthetic ECAPA-TDNN checkpoint directory for tests.
 ///
 /// Uses `n_mels = 80, channels = [16, 16, 16, 16, 48], res2net_scale = 4, se_channels = 8,
@@ -806,15 +843,25 @@ pub fn write_tiny_ecapa_dir(
     dir: &Path,
     operating_point: Option<OperatingPoint>,
 ) -> Result<SpeakerEmbeddingConfig> {
-    const CHANNELS: [usize; 5] = [16, 16, 16, 16, 48];
-    const KERNELS: [usize; 5] = [5, 3, 3, 3, 1];
-    const DILATIONS: [usize; 5] = [1, 2, 3, 4, 1];
-    const SCALE: usize = 4;
-    const SE: usize = 8;
-    const ATTN: usize = 8;
-    const DIM: usize = 16;
-    const N_MELS: usize = 80;
+    write_ecapa_dir(dir, operating_point, &TINY_ECAPA_SHAPE)
+}
 
+/// Write a synthetic ECAPA-TDNN checkpoint with the published model's shapes and random weights
+/// (`~87 MiB`), for latency harnesses that run without the real export.
+#[doc(hidden)]
+pub fn write_real_shape_ecapa_dir(
+    dir: &Path,
+    operating_point: Option<OperatingPoint>,
+) -> Result<SpeakerEmbeddingConfig> {
+    write_ecapa_dir(dir, operating_point, &REAL_ECAPA_SHAPE)
+}
+
+fn write_ecapa_dir(
+    dir: &Path,
+    operating_point: Option<OperatingPoint>,
+    shape: &EcapaShape,
+) -> Result<SpeakerEmbeddingConfig> {
+    let EcapaShape { channels, kernels, dilations, scale, se, attn, dim, n_mels } = *shape;
     let mut owned: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
     let mut seed = 0x5eed_1234_5678u64;
 
@@ -822,25 +869,25 @@ pub fn write_tiny_ecapa_dir(
         &mut owned,
         &mut seed,
         "blocks.0.conv.conv.weight",
-        &[CHANNELS[0], N_MELS, KERNELS[0]],
+        &[channels[0], n_mels, kernels[0]],
     );
     push_rand(
         &mut owned,
         &mut seed,
         "blocks.0.conv.conv.bias",
-        &[CHANNELS[0]],
+        &[channels[0]],
     );
-    push_norm(&mut owned, "blocks.0.norm.norm", CHANNELS[0]);
+    push_norm(&mut owned, "blocks.0.norm.norm", channels[0]);
 
     for b in 1..4 {
-        let c = CHANNELS[b];
-        let part = c / SCALE;
+        let c = channels[b];
+        let part = c / scale;
         let prefix = format!("blocks.{b}");
         push_rand(
             &mut owned,
             &mut seed,
             &format!("{prefix}.tdnn1.conv.conv.weight"),
-            &[c, CHANNELS[b - 1], 1],
+            &[c, channels[b - 1], 1],
         );
         push_rand(
             &mut owned,
@@ -849,13 +896,13 @@ pub fn write_tiny_ecapa_dir(
             &[c],
         );
         push_norm(&mut owned, &format!("{prefix}.tdnn1.norm.norm"), c);
-        for j in 0..SCALE - 1 {
+        for j in 0..scale - 1 {
             let r = format!("{prefix}.res2net_block.blocks.{j}");
             push_rand(
                 &mut owned,
                 &mut seed,
                 &format!("{r}.conv.conv.weight"),
-                &[part, part, KERNELS[b]],
+                &[part, part, kernels[b]],
             );
             push_rand(
                 &mut owned,
@@ -882,19 +929,19 @@ pub fn write_tiny_ecapa_dir(
             &mut owned,
             &mut seed,
             &format!("{prefix}.se_block.conv1.conv.weight"),
-            &[SE, c, 1],
+            &[se, c, 1],
         );
         push_rand(
             &mut owned,
             &mut seed,
             &format!("{prefix}.se_block.conv1.conv.bias"),
-            &[SE],
+            &[se],
         );
         push_rand(
             &mut owned,
             &mut seed,
             &format!("{prefix}.se_block.conv2.conv.weight"),
-            &[c, SE, 1],
+            &[c, se, 1],
         );
         push_rand(
             &mut owned,
@@ -904,12 +951,12 @@ pub fn write_tiny_ecapa_dir(
         );
     }
 
-    let c4 = CHANNELS[4];
+    let c4 = channels[4];
     push_rand(
         &mut owned,
         &mut seed,
         "mfa.conv.conv.weight",
-        &[c4, CHANNELS[3] * 3, KERNELS[4]],
+        &[c4, channels[3] * 3, kernels[4]],
     );
     push_rand(&mut owned, &mut seed, "mfa.conv.conv.bias", &[c4]);
     push_norm(&mut owned, "mfa.norm.norm", c4);
@@ -918,22 +965,22 @@ pub fn write_tiny_ecapa_dir(
         &mut owned,
         &mut seed,
         "asp.tdnn.conv.conv.weight",
-        &[ATTN, c4 * 3, 1],
+        &[attn, c4 * 3, 1],
     );
-    push_rand(&mut owned, &mut seed, "asp.tdnn.conv.conv.bias", &[ATTN]);
-    push_norm(&mut owned, "asp.tdnn.norm.norm", ATTN);
+    push_rand(&mut owned, &mut seed, "asp.tdnn.conv.conv.bias", &[attn]);
+    push_norm(&mut owned, "asp.tdnn.norm.norm", attn);
     push_rand(
         &mut owned,
         &mut seed,
         "asp.conv.conv.weight",
-        &[c4, ATTN, 1],
+        &[c4, attn, 1],
     );
     push_rand(&mut owned, &mut seed, "asp.conv.conv.bias", &[c4]);
     push_norm(&mut owned, "asp_bn.norm", c4 * 2);
 
-    push_rand(&mut owned, &mut seed, "fc.conv.weight", &[DIM, c4 * 2, 1]);
-    push_rand(&mut owned, &mut seed, "fc.conv.bias", &[DIM]);
-    push_rand(&mut owned, &mut seed, "mean_var_norm_emb.glob_mean", &[DIM]);
+    push_rand(&mut owned, &mut seed, "fc.conv.weight", &[dim, c4 * 2, 1]);
+    push_rand(&mut owned, &mut seed, "fc.conv.bias", &[dim]);
+    push_rand(&mut owned, &mut seed, "mean_var_norm_emb.glob_mean", &[dim]);
     push_const(&mut owned, "mean_var_norm_emb.glob_std", &[1], 1.0);
 
     let refs: Vec<(&str, &str, &[usize], &[u8])> = owned
@@ -947,18 +994,18 @@ pub fn write_tiny_ecapa_dir(
     let mut cfg = serde_json::json!({
         "model_type": super::MODEL_TYPE,
         "frontend_version": 1,
-        "embedding_dim": DIM,
-        "n_mels": N_MELS,
-        "channels": CHANNELS,
-        "kernel_sizes": KERNELS,
-        "dilations": DILATIONS,
-        "res2net_scale": SCALE,
-        "se_channels": SE,
-        "attention_channels": ATTN,
+        "embedding_dim": dim,
+        "n_mels": n_mels,
+        "channels": channels,
+        "kernel_sizes": kernels,
+        "dilations": dilations,
+        "res2net_scale": scale,
+        "se_channels": se,
+        "attention_channels": attn,
         "global_context": true,
         "weights_sha256": sha,
         "fbank": {
-            "sample_rate": 16000, "n_mels": N_MELS, "n_fft": 400, "win_length": 400,
+            "sample_rate": 16000, "n_mels": n_mels, "n_fft": 400, "win_length": 400,
             "hop_length": 160, "f_min": 0.0, "f_max": 8000.0,
             "norm_type": "sentence", "std_norm": false
         }
@@ -974,7 +1021,7 @@ pub fn write_tiny_ecapa_dir(
     let cfg_path = dir.join("config.json");
     std::fs::write(&cfg_path, cfg.to_string())
         .with_context(|| format!("write {}", cfg_path.display()))?;
-    SpeakerEmbeddingConfig::from_dir(dir)?.context("tiny ECAPA config was not written")
+    SpeakerEmbeddingConfig::from_dir(dir)?.context("synthetic ECAPA config was not written")
 }
 
 #[cfg(test)]

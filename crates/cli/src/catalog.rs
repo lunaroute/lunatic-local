@@ -1565,14 +1565,14 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "speaker embeddings and stateless voiceprint identification only, does not transcribe: 80-bin fbank + ECAPA-TDNN (embed-voice, identify-voice, serve <spk_dir>, --speaker-model) on Linux Vulkan (AMD RDNA / Intel Xe) and NVIDIA CUDA, pure CPU elsewhere",
+        features: "speaker embeddings and stateless voiceprint identification only, does not transcribe: 80-bin fbank + ECAPA-TDNN (embed-voice, identify-voice, serve <spk_dir>, --speaker-model) on Apple Silicon Metal, Linux Vulkan (AMD RDNA / Intel Xe) and NVIDIA CUDA, pure CPU elsewhere",
         quants: &[QuantEntry {
             name: "f16",
             weights_gib: 0.085,
             recommended: true,
             min_tp: 1,
             hardware_ids: ALL_HW_PLUS_CPU,
-            notes: "speaker embedder only, use with embed-voice / identify-voice / serve <spk_dir> or --speaker-model; Vulkan (AMD RDNA / Intel Xe) on Linux, CUDA on NVIDIA, pure CPU everywhere else",
+            notes: "speaker embedder only, use with embed-voice / identify-voice / serve <spk_dir> or --speaker-model; Metal on Apple Silicon, Vulkan (AMD RDNA / Intel Xe) on Linux, CUDA on NVIDIA, pure CPU everywhere else",
         }],
     },
     ModelSpec {

@@ -238,9 +238,9 @@ pub enum SpeakerEmbeddingBackend {
     /// `cuda::EcapaCuda`: the same math on a CUDA GPU (`cuda` feature).
     #[cfg(feature = "cuda")]
     Cuda { device: usize },
-    /// `model::speaker_embedding::EcapaVk`: the same math on the Vulkan GPU (AMD RDNA / Intel Xe,
-    /// Linux `gpu` feature; macOS voice id stays CPU).
-    #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+    /// `model::speaker_embedding::EcapaVk`: the same math on the GPU (Vulkan on Linux AMD RDNA /
+    /// Intel Xe, Metal on Apple Silicon; `gpu` feature).
+    #[cfg(feature = "gpu")]
     Vk { device: usize },
 }
 
@@ -250,15 +250,17 @@ impl SpeakerEmbeddingBackend {
             Self::Cpu => "cpu",
             #[cfg(feature = "cuda")]
             Self::Cuda { .. } => "cuda",
-            #[cfg(all(feature = "gpu", not(target_os = "macos")))]
-            Self::Vk { .. } => "vulkan",
+            #[cfg(feature = "gpu")]
+            Self::Vk { .. } => {
+                if cfg!(target_os = "macos") { "metal" } else { "vulkan" }
+            }
         }
     }
 }
 
-/// Device selection for a speaker embedding engine: `None` / `"auto"` picks CUDA, then Vulkan,
-/// when available and falls back to the CPU engine; `"cpu"` the CPU engine; a number a CUDA device
-/// ordinal (or `0` for the single Vulkan device).
+/// Device selection for a speaker embedding engine: `None` / `"auto"` picks CUDA, then the
+/// Vulkan/Metal GPU, when available and falls back to the CPU engine; `"cpu"` the CPU engine; a
+/// number a CUDA device ordinal (or `0` for the single Vulkan/Metal GPU device).
 pub fn parse_speaker_device(s: Option<&str>) -> Result<Option<SpeakerEmbeddingBackend>> {
     match s {
         None => Ok(None),
@@ -276,14 +278,14 @@ pub fn parse_speaker_device(s: Option<&str>) -> Result<Option<SpeakerEmbeddingBa
                 {
                     Ok(Some(SpeakerEmbeddingBackend::Cuda { device: n }))
                 }
-                #[cfg(all(not(feature = "cuda"), feature = "gpu", not(target_os = "macos")))]
+                #[cfg(all(not(feature = "cuda"), feature = "gpu"))]
                 {
                     if n != 0 {
-                        bail!("--device {n} not found: Vulkan supports only device 0");
+                        bail!("--device {n} not found: only GPU device 0 exists");
                     }
                     Ok(Some(SpeakerEmbeddingBackend::Vk { device: 0 }))
                 }
-                #[cfg(all(not(feature = "cuda"), not(all(feature = "gpu", not(target_os = "macos")))))]
+                #[cfg(all(not(feature = "cuda"), not(feature = "gpu")))]
                 {
                     let _ = n;
                     bail!("--device {n}: this build has no GPU voice-id backend (use 'cpu' or 'auto')")
@@ -300,7 +302,7 @@ pub fn load_speaker_engine(dir: &Path, device: Option<&str>) -> Result<SpeakerEm
         Some(SpeakerEmbeddingBackend::Cpu) => SpeakerEmbeddingEngine::load_cpu(dir),
         #[cfg(feature = "cuda")]
         Some(SpeakerEmbeddingBackend::Cuda { device }) => SpeakerEmbeddingEngine::load_cuda(dir, device),
-        #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+        #[cfg(feature = "gpu")]
         Some(SpeakerEmbeddingBackend::Vk { device }) => SpeakerEmbeddingEngine::load_vk(dir, device),
     }
 }
@@ -327,18 +329,19 @@ enum Embedder {
     Cpu(EcapaTdnn),
     #[cfg(feature = "cuda")]
     Cuda(Box<cuda::EcapaCuda>),
-    /// Vulkan engine and its device: the engine's buffers drop before the device.
-    #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+    /// Vulkan/Metal engine and its device: the engine's buffers drop before the device.
+    #[cfg(feature = "gpu")]
     Vk(Box<(model::speaker_embedding::EcapaVk, vk::Gpu)>),
 }
 
 /// Loaded SpeechBrain ECAPA-TDNN speaker embedding engine (`Send + Sync`).
 ///
 /// `load` picks the backend: a CUDA GPU (ordinal from `LUNATIC_CUDA_DEVICE`, else `0`) when
-/// built with the `cuda` feature and one is present, otherwise the CPU engine; `load_cpu` and
-/// `load_cuda` choose explicitly. Both produce the same 192-dimensional unit embedding for one
-/// `model_key` (GPU vs CPU agreement `cosine 1.0`, max `|diff|` `< 1e-5`), so candidate
-/// profiles are interchangeable across backends.
+/// built with the `cuda` feature and one is present, else the Vulkan (Linux) / Metal (Apple
+/// Silicon) GPU when built with the `gpu` feature, otherwise the CPU engine; `load_cpu`,
+/// `load_cuda` and `load_vk` choose explicitly. All produce the same 192-dimensional unit
+/// embedding for one `model_key` (GPU vs CPU agreement `cosine 1.0`, max `|diff|` `< 1e-5`), so
+/// candidate profiles are interchangeable across backends.
 pub struct SpeakerEmbeddingEngine {
     info: SpeakerModelInfo,
     embedder: Embedder,
@@ -355,10 +358,10 @@ impl SpeakerEmbeddingEngine {
                 Ok(None) => {}
             }
         }
-        #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+        #[cfg(feature = "gpu")]
         match Self::load_vk(dir, 0) {
             Ok(e) => return Ok(e),
-            Err(e) => eprintln!("lunatic-local: Voice ID Vulkan unavailable ({e:#}); using the CPU engine"),
+            Err(e) => eprintln!("lunatic-local: Voice ID GPU unavailable ({e:#}); using the CPU engine"),
         }
         Self::load_cpu(dir)
     }
@@ -396,15 +399,16 @@ impl SpeakerEmbeddingEngine {
         Ok(Self { info, embedder: Embedder::Cuda(Box::new(ecapa)) })
     }
 
-    /// Load on the Vulkan engine of device `0` (Linux `gpu` feature: AMD RDNA / Intel Xe).
-    #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+    /// Load on the GPU engine of device `0` (Vulkan on Linux AMD RDNA / Intel Xe, Metal on Apple
+    /// Silicon; `gpu` feature).
+    #[cfg(feature = "gpu")]
     pub fn load_vk(dir: &Path, device: usize) -> Result<Self> {
-        anyhow::ensure!(device == 0, "--device {device}: Vulkan supports only device 0");
+        anyhow::ensure!(device == 0, "--device {device}: only GPU device 0 exists");
         let cfg = SpeakerEmbeddingConfig::from_dir(dir)?
             .with_context(|| format!("load speaker embedding model {}", dir.display()))?;
-        let gpu = vk::Gpu::new().context("create a Vulkan device for the speaker embedding model")?;
+        let gpu = vk::Gpu::new().context("create a GPU device for the speaker embedding model")?;
         let ecapa = model::speaker_embedding::EcapaVk::load(&gpu, dir)
-            .with_context(|| format!("load speaker embedding model {} on Vulkan", dir.display()))?;
+            .with_context(|| format!("load speaker embedding model {} on GPU", dir.display()))?;
         let info = SpeakerModelInfo {
             name: speaker_name(dir),
             model_key: cfg.model_key(),
@@ -421,7 +425,7 @@ impl SpeakerEmbeddingEngine {
             Embedder::Cpu(_) => SpeakerEmbeddingBackend::Cpu,
             #[cfg(feature = "cuda")]
             Embedder::Cuda(e) => SpeakerEmbeddingBackend::Cuda { device: e.device().ordinal() },
-            #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+            #[cfg(feature = "gpu")]
             Embedder::Vk(_) => SpeakerEmbeddingBackend::Vk { device: 0 },
         }
     }
@@ -490,7 +494,7 @@ impl SpeakerEmbeddingEngine {
             Embedder::Cpu(e) => e.embed_16k(pcm_16k),
             #[cfg(feature = "cuda")]
             Embedder::Cuda(e) => e.embed_16k(pcm_16k),
-            #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+            #[cfg(feature = "gpu")]
             Embedder::Vk(b) => b.0.embed_16k(&b.1, pcm_16k),
         };
         r.map_err(|e| VoiceIdError::new(VoiceIdErrorCode::InvalidAudio, format!("{e:#}")))
@@ -660,8 +664,8 @@ mod tests {
         assert!(err.contains("sha256 mismatch"), "{err}");
     }
 
-    /// Auto device selection and parity on a Linux Vulkan build (skips without a Vulkan device).
-    #[cfg(all(feature = "gpu", not(feature = "cuda"), not(target_os = "macos")))]
+    /// Auto device selection and parity on a Vulkan/Metal GPU build (skips without a GPU).
+    #[cfg(all(feature = "gpu", not(feature = "cuda")))]
     #[test]
     fn loads_on_vulkan_and_matches_cpu() {
         let dir = tempfile::tempdir().unwrap();
@@ -670,12 +674,12 @@ mod tests {
         let cpu = SpeakerEmbeddingEngine::load_cpu(dir.path()).unwrap();
         let c = cpu.embed_pcm(&pcm, 16_000, None).unwrap();
         if vk::Gpu::new().is_err() {
-            eprintln!("skipping: no Vulkan device");
+            eprintln!("skipping: no GPU device");
             return;
         }
         let engine = SpeakerEmbeddingEngine::load(dir.path()).unwrap();
         assert_eq!(engine.backend(), SpeakerEmbeddingBackend::Vk { device: 0 });
-        assert_eq!(engine.backend().as_str(), "vulkan");
+        assert_eq!(engine.backend().as_str(), if cfg!(target_os = "macos") { "metal" } else { "vulkan" });
         let g = engine.embed_pcm(&pcm, 16_000, None).unwrap();
         assert_eq!(g.dimension, c.dimension);
         assert_eq!(g.model_key, c.model_key);
@@ -686,9 +690,9 @@ mod tests {
             nb += (*y as f64) * (*y as f64);
         }
         let cos = (dot / (na.sqrt() * nb.sqrt())) as f32;
-        assert!(cos > 0.9999, "vulkan vs cpu cosine {cos}");
+        assert!(cos > 0.9999, "gpu vs cpu cosine {cos}");
 
-        // `--device` parsing: 0 is the only Vulkan ordinal, `cpu` forces the CPU engine.
+        // `--device` parsing: 0 is the only GPU ordinal, `cpu` forces the CPU engine.
         assert_eq!(parse_speaker_device(Some("0")).unwrap(), Some(SpeakerEmbeddingBackend::Vk { device: 0 }));
         assert!(parse_speaker_device(Some("1")).is_err());
         assert_eq!(parse_speaker_device(Some("cpu")).unwrap(), Some(SpeakerEmbeddingBackend::Cpu));

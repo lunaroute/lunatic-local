@@ -1,11 +1,13 @@
 //! Native Vulkan ECAPA-TDNN speaker-embedding engine (`model::speaker_embedding::EcapaVk`)
 //! against the CPU engine (`EcapaTdnn`): identical math on the model crate's synthetic tiny
 //! checkpoint (no download needed) and, when `VOICE_ID_DIR` names a real
-//! `speechbrain/spkrec-ecapa-voxceleb` export, on the real weights plus a latency table.
-#![cfg(all(feature = "vulkan", not(target_os = "macos")))]
+//! `speechbrain/spkrec-ecapa-voxceleb` export, on the real weights plus a latency table. The
+//! ignored `ecapa_vk_real_shape_latency` times the engine on a published-shape synthetic
+//! checkpoint (`write_real_shape_ecapa_dir`) so a host without the export can still measure it.
+#![cfg(feature = "vulkan")]
 
 use anyhow::Result;
-use model::speaker_embedding::{fbank::FbankFrontend, write_tiny_ecapa_dir, EcapaTdnn, EcapaVk};
+use model::speaker_embedding::{fbank::FbankFrontend, write_real_shape_ecapa_dir, write_tiny_ecapa_dir, EcapaTdnn, EcapaVk};
 use std::path::PathBuf;
 use std::time::Instant;
 use vk::Gpu;
@@ -59,7 +61,7 @@ fn gpu_or_skip() -> Option<Gpu> {
     match Gpu::new() {
         Ok(g) => Some(g),
         Err(e) => {
-            eprintln!("skipping: no Vulkan device ({e:#})");
+            eprintln!("skipping: no GPU device ({e:#})");
             None
         }
     }
@@ -179,6 +181,47 @@ fn ecapa_vk_matches_cpu_and_latency_on_real_checkpoint() -> Result<()> {
     let gt = eng.forward_fbank_taps(&gpu, &feats, t)?;
     for ((cn, cv), (_, gv)) in ct.iter().zip(&gt) {
         eprintln!("tap {cn}: max_abs={:.3e}", max_abs(cv, gv));
+    }
+    Ok(())
+}
+
+/// GPU vs CPU latency on a synthetic checkpoint with the published model's shapes (`~87 MiB`,
+/// random weights), so a host without the real export can still time the engine.
+#[test]
+#[ignore = "writes an ~87 MiB synthetic checkpoint and runs the CPU engine"]
+fn ecapa_vk_real_shape_latency() -> Result<()> {
+    let Some(gpu) = gpu_or_skip() else { return Ok(()) };
+    let dir = tempfile::tempdir()?;
+    write_real_shape_ecapa_dir(dir.path(), None)?;
+    let (cpu, _cfg) = EcapaTdnn::load(dir.path())?;
+    let t0 = Instant::now();
+    let eng = EcapaVk::load(&gpu, dir.path())?;
+    eprintln!(
+        "EcapaVk ({}) loaded in {:.1} ms, {:.1} MiB",
+        gpu.device_name(),
+        t0.elapsed().as_secs_f64() * 1e3,
+        eng.memory_gib() * 1024.0
+    );
+    for secs in [1usize, 5, 15, 30, 45] {
+        let pcm = speech_like(secs * SAMPLE_RATE, 11 + secs as u64);
+        let c = cpu.embed_16k(&pcm)?;
+        let _ = eng.embed_16k(&gpu, &pcm)?;
+        let mut gpu_ms = f64::INFINITY;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let g = eng.embed_16k(&gpu, &pcm)?;
+            gpu_ms = gpu_ms.min(t.elapsed().as_secs_f64() * 1e3);
+            let cos = cosine(&c, &g);
+            assert!(cos > 0.9999, "{secs}s cosine {cos}");
+        }
+        let t = Instant::now();
+        let _ = cpu.embed_16k(&pcm)?;
+        let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "{secs:>2}s: cpu={cpu_ms:8.1} ms gpu={gpu_ms:7.2} ms ({:.0}x RT, {:.0}x cpu)",
+            secs as f64 * 1000.0 / gpu_ms,
+            cpu_ms / gpu_ms
+        );
     }
     Ok(())
 }

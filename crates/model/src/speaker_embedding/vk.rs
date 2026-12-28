@@ -1,6 +1,6 @@
-//! Native FP32 Vulkan engine for SpeechBrain **ECAPA-TDNN** speaker embeddings (Voice ID), the
-//! Linux counterpart of `crates/cuda/src/voice_id.rs` for AMD RDNA (Strix Point / Radeon 890M,
-//! RDNA dGPUs) and Intel Xe Vulkan devices.
+//! Native FP32 GPU engine for SpeechBrain **ECAPA-TDNN** speaker embeddings (Voice ID): Vulkan
+//! on Linux (AMD RDNA Strix Point / Radeon 890M, RDNA dGPUs, Intel Xe) and Metal on Apple
+//! Silicon, both through the `vk` GPU shim; the counterpart of `crates/cuda/src/voice_id.rs`.
 //!
 //! Mirrors `model::speaker_embedding::ecapa::EcapaTdnn` op for op: every Conv1d is a tiled FP32
 //! GEMM whose X-tile loader gathers its activations where they live ([`XSrc`]: reflect-padded
@@ -8,7 +8,8 @@
 //! context's broadcast mean / std vectors) and whose epilogue applies bias and the folded
 //! BatchNorm1d / ReLU / Tanh, so no im2col, add or broadcast pass ever touches memory. The SE
 //! block, the statistics pooling, `mean_var_norm_emb` + L2 and the SpeechBrain fbank frontend are
-//! dedicated kernels (`crates/vk/shaders/voice_id_ops.comp`). Weights are k-block repacked at
+//! dedicated kernels (`crates/vk/shaders/voice_id_ops.comp` and `voice_id_fbank.comp`). Weights
+//! are k-block repacked at
 //! load ([`EcapaVk::load`], see `repack_k_blocks`) and short clips split K across workgroups,
 //! both so the weight stream keeps DRAM busy. Everything lives in one FP32 arena buffer: one
 //! pipeline per op (11), each dispatch only varies push constants.
@@ -16,7 +17,7 @@
 //! No tensor cores: the GPU embedding agrees with the CPU engine to ~1e-6 (cosine `1.0`), far
 //! inside the identification thresholds.
 
-#![cfg(all(feature = "vulkan", not(target_os = "macos")))]
+#![cfg(feature = "vulkan")]
 
 use crate::safetensors::Safetensors;
 use crate::speaker_embedding::fbank::{LOG_AMIN, TOP_DB};
@@ -283,8 +284,8 @@ impl EcapaVk {
         let cfg = SpeakerEmbeddingConfig::from_dir(dir)?
             .with_context(|| format!("not an ecapa_tdnn_speaker checkpoint: {}", dir.display()))?;
         cfg.verify_weights_sha256(dir)?;
-        ensure!(cfg.global_context, "ECAPA Vulkan engine requires global_context ASP (the default checkpoint)");
-        ensure!(cfg.channels.len() == 5, "ECAPA Vulkan engine expects 4 ECAPA blocks + MFA (channels.len() == 5)");
+        ensure!(cfg.global_context, "ECAPA GPU engine requires global_context ASP (the default checkpoint)");
+        ensure!(cfg.channels.len() == 5, "ECAPA GPU engine expects 4 ECAPA blocks + MFA (channels.len() == 5)");
         ensure!(cfg.res2net_scale >= 2 && cfg.channels[1] % cfg.res2net_scale == 0, "res2net_scale must divide the block channels");
         let c = &cfg.channels;
         let k = &cfg.kernel_sizes;
@@ -295,11 +296,11 @@ impl EcapaVk {
             c
         );
         let fbank = FbankFrontend::new(&cfg.fbank).context("build ECAPA fbank frontend")?;
-        ensure!(fbank.config().norm_type == "sentence", "ECAPA Vulkan engine requires norm_type = sentence");
+        ensure!(fbank.config().norm_type == "sentence", "ECAPA GPU engine requires norm_type = sentence");
         let n_fft = cfg.fbank.n_fft;
         let n_bins = n_fft / 2 + 1;
-        ensure!(n_fft <= 512, "ECAPA Vulkan fbank requires n_fft <= 512, got {n_fft}");
-        ensure!(n_bins <= 256 && cfg.n_mels <= 256, "ECAPA Vulkan fbank requires n_bins and n_mels <= 256");
+        ensure!(n_fft <= 512, "ECAPA GPU fbank requires n_fft <= 512, got {n_fft}");
+        ensure!(n_bins <= 256 && cfg.n_mels <= 256, "ECAPA GPU fbank requires n_bins and n_mels <= 256");
         let st = Safetensors::open_dir(dir)?;
 
         let mut arena = Arena { data: Vec::new() };
@@ -489,7 +490,7 @@ impl EcapaVk {
                 f0: LOG_AMIN,
                 f1: 0.0,
             },
-            n_frames.div_ceil(8) as u32,
+            n_frames.div_ceil(VI_FBANK_NF as usize) as u32,
             1,
         );
         rec.push(

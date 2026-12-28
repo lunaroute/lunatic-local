@@ -20,7 +20,6 @@ pub mod elementwise;
 pub mod hunyuan;
 #[cfg(not(target_os = "macos"))]
 pub mod tts;
-#[cfg(not(target_os = "macos"))]
 pub mod voice_id;
 #[cfg(not(target_os = "macos"))]
 pub const DFLASH35_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dflash35.spv"));

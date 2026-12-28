@@ -1,5 +1,6 @@
 //! Latency/RTF, gallery scaling and memory benchmark for the SpeechBrain ECAPA-TDNN Voice ID
-//! engine (native CUDA when a GPU is available, else the CPU engine; `--device` selects).
+//! engine (native CUDA when a GPU is available, else the Vulkan/Metal `gpu` engine, else the CPU
+//! engine; `--device` selects).
 //!
 //! Measures cold checkpoint load (SHA-256 verified), warm embedding latency and RTFx after
 //! `--warmup` passes, peak RSS (`getrusage`), candidate-matching latency for
