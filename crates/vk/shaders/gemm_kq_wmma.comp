@@ -1,6 +1,7 @@
 #version 450
 // Hardware INT8 WMMA (VK_KHR_cooperative_matrix 16x16x16 s8xs8->s32, AMD RDNA 3 / 3.5 Wave32)
-// tiled GEMM for all 5 K-quant dense formats (Q2_K=2, Q3_K=3, Q4_K=5, Q5_K=6, Q6_K=7).
+// tiled GEMM for all 5 K-quant dense formats (Q2_K=2, Q3_K=3, Q4_K=5, Q5_K=6, Q6_K=7) plus
+// Q8_0 (0: int8 codes `[row][k/32][32]` + F16 scale per 32-block, the VisionEncoder projector weights).
 // Accelerates both prefill KQ attention layers AND the 201,024-row Q6_K lm_head in PLD / ragged prefill!
 // Tile: BN=64 rows x BM=64 tokens, BK=32 (1 sub-block = 2 WMMA K-steps).
 // 128 threads (4 Wave32 subgroups in 2x2 grid) + GRP=4 L2 swizzle + sh_c[32][65] coalesced epilogue.
@@ -14,7 +15,7 @@
 
 layout(local_size_x = 128) in;
 
-layout(constant_id = 0) const uint FORMAT = 5u; // 2=Q2_K, 3=Q3_K, 5=Q4_K, 6=Q5_K, 7=Q6_K
+layout(constant_id = 0) const uint FORMAT = 5u; // 0=Q8_0, 2=Q2_K, 3=Q3_K, 5=Q4_K, 6=Q5_K, 7=Q6_K
 layout(constant_id = 1) const uint CB = 128u;
 layout(constant_id = 2) const uint PB = 16u;
 
@@ -65,7 +66,11 @@ void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
 ivec4 decode_kq_half(uint row, uint b, uint ib, uint lh) {
     uint cb = (row * pc.n_blocks + b) * CB;
     uint wj0 = lh * 4u;
-    if (FORMAT == 5u) {
+    if (FORMAT == 0u) {
+        // Q8_0: 32 signed int8 per block, 8 u32 words; `lh` picks the 16-byte half.
+        uint off = ((row * pc.n_blocks + b) * 8u + ib) * 8u + lh * 4u;
+        return ivec4(int(c.codes[off]), int(c.codes[off + 1u]), int(c.codes[off + 2u]), int(c.codes[off + 3u]));
+    } else if (FORMAT == 5u) {
         uint q4 = ((cb + (ib >> 1u) * 32u) >> 4u) + lh;
         uint sh = (ib & 1u) * 4u;
         uvec4 v = c4.codes4[q4];
@@ -133,7 +138,11 @@ ivec4 decode_kq_half(uint row, uint b, uint ib, uint lh) {
 
 void decode_kq_scales(uint row, uint b, uint ib, out float s0, out float s1) {
     uint pb = (row * pc.n_blocks + b) * PB;
-    if (FORMAT == 5u || FORMAT == 6u) {
+    if (FORMAT == 0u) {
+        // Q8_0: signed codes, no min term (`s1`), and the non-split epilogue still forms `m * asum`.
+        s0 = h16_at(2u * ((row * pc.n_blocks + b) * 8u + ib));
+        s1 = 0.0;
+    } else if (FORMAT == 5u || FORMAT == 6u) {
         float d = h16_at(pb);
         float dmin = h16_at(pb + 2u);
         uint sc, mn;
@@ -208,6 +217,7 @@ void main() {
     uint row_half = lane >> 4u;
 
     bool has_asum = (FORMAT == 2u || FORMAT == 5u || FORMAT == 6u);
+    if (FORMAT == 0u && t < 64u) { sh_asum[t] = 0.0; } // signed codes: the `m * asum` term is identically 0
     bool split_halves = (FORMAT == 2u || FORMAT == 3u || FORMAT == 7u);
 
     float s00[8], s01[8], s10[8], s11[8];

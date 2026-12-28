@@ -9,6 +9,9 @@
 //   3 = VIT_OP_BIAS_LS_RES_LN_F16 : out += bias; if ls { out *= ls }; h += out; optional next LayerNorm -> xn_f16
 //   4 = VIT_OP_BIAS_GELU_F16      : x += bias (opt); GELU (tanh or erf) -> packed F16 [N, M/2 u32]
 //   5 = VIT_OP_MERGE_F16          : 2x2 spatial patch merge (drop CLS if skip_cls=1) -> packed F16 [N_out, 4*E/2 u32]
+//   6 = VIT_OP_PIXSHUFFLE_F16     : channel-major 2x2 pixel shuffle through a row permutation (muse-glimmer)
+//   7 = VIT_OP_RMSNORM_F32        : weightless RMSNorm, F32 row in -> F32 row out (muse-glimmer `perception_emb_norm`)
+//   8 = VIT_OP_QUANT_Q8           : packed F16 rows -> per-32-block int8 codes + F32 scales (muse-glimmer W8A8 GEMM inputs)
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
@@ -49,6 +52,9 @@ const uint VIT_OP_ATTN_BIDIR_F16     = 2u;
 const uint VIT_OP_BIAS_LS_RES_LN_F16 = 3u;
 const uint VIT_OP_BIAS_GELU_F16      = 4u;
 const uint VIT_OP_MERGE_F16          = 5u;
+const uint VIT_OP_PIXSHUFFLE_F16     = 6u;
+const uint VIT_OP_RMSNORM_F32        = 7u;
+const uint VIT_OP_QUANT_Q8           = 8u;
 
 shared float sm0[8];
 shared float sm1[8];
@@ -222,8 +228,8 @@ void main() {
     // 1 WG = 8 warps = 8 Q-tokens x 1 head, tiling K/V in SLM (BK=16 -> 8x fewer K/V reads!).
     // Works for ANY d_head <= 80 (d_head=64 for Inkling, d_head=72 for Qwen3VL!).
     // Dispatch: (ceil(N / 8), n_head, 1).
-    // b0f=Q [H, N, D], b1f=K [H, N, D], b2f=V [H, N, D], b3u=out_f16 [N, H*D/2 u32].
-    // Push: a0=N, a1=n_head, a2=d_head, f0=scale (1/sqrt(D)).
+    // b0f=Q [H, N, D], b1f=K [H, N, D], b2f=V [H, N, D], b3u=out_f16 [N, H*D/2 u32], b4u=opt seg_bounds [N*2 u32: (start, end)].
+    // Push: a0=N, a1=n_head, a2=d_head, a3=windowed (seg_bounds in b4u per query row), f0=scale (1/sqrt(D)).
     if (op == VIT_OP_ATTN_BIDIR_F16) {
         uint q0_blk = gl_WorkGroupID.x * 8u;
         uint h = gl_WorkGroupID.y;
@@ -244,8 +250,15 @@ void main() {
         float l_cur = 0.0;
         float sc[ATTN_BK];
 
-        for (uint k_start = 0u; k_start < N; k_start += ATTN_BK) {
-            uint k_len = min(ATTN_BK, N - k_start);
+        uint k_begin = 0u;
+        uint k_end = N;
+        if (pc.a3 != 0u && q_valid) {
+            k_begin = b4u.u[q_tok * 2u];
+            k_end = b4u.u[q_tok * 2u + 1u];
+        }
+
+        for (uint k_start = k_begin; k_start < k_end; k_start += ATTN_BK) {
+            uint k_len = min(ATTN_BK, k_end - k_start);
             // Cooperatively load BK x D of K and V into SLM across all 256 threads!
             uint total_kv = k_len * D;
             for (uint idx = t; idx < total_kv; idx += 256u) {
@@ -394,6 +407,83 @@ void main() {
         uint src_tok = skip + y * nx + x;
         uint i0 = p_in * 2u;
         b1u.u[out_tok * out_E2 + p] = packHalf2x16(vec2(b0f.f[src_tok * E + i0], b0f.f[src_tok * E + i0 + 1u]));
+        return;
+    }
+
+    // 6: Channel-major 2x2 pixel shuffle for `muse-glimmer`: rows of `src` sit in window-tile order, so
+    // `b2u` holds the inverse permutation (`raster row -> src row`). `dst[y, c * 4 + s] = src[inv_perm[p_s], c]`.
+    // Dispatch: (ceil(E / 256), n_out, 1). b0u=src_f16 [N, E/2 u32], b1u=dst_f16 [n_out, 2*E u32], b2u=inv_perm [N] u32.
+    // Push: a0=E, a1=gw (patch columns), a2=out_w (gw / 2).
+    if (op == VIT_OP_PIXSHUFFLE_F16) {
+        uint y = gl_WorkGroupID.y;
+        uint E = pc.a0, gw = pc.a1, out_w = pc.a2;
+        uint c = gl_WorkGroupID.x * 256u + t;
+        if (c >= E) { return; }
+        uint ty = y / out_w;
+        uint tx = y - ty * out_w;
+        uint p00 = (2u * ty) * gw + 2u * tx;
+        uint p_src[4] = { p00, p00 + 1u, p00 + gw, p00 + gw + 1u };
+        uint E2 = E >> 1u;
+        float v[4];
+        for (uint s = 0u; s < 4u; ++s) {
+            uint row = b2u.u[p_src[s]];
+            vec2 hp = unpackHalf2x16(b0u.u[row * E2 + (c >> 1u)]);
+            v[s] = ((c & 1u) == 0u) ? hp.x : hp.y;
+        }
+        uint obase = y * 2u * E + 2u * c;
+        b1u.u[obase] = packHalf2x16(vec2(v[0], v[1]));
+        b1u.u[obase + 1u] = packHalf2x16(vec2(v[2], v[3]));
+        return;
+    }
+
+    // 8: Per-32-block Q8 quantization of packed F16 rows for the `gemm_kq_wmma` int8 GEMM:
+    //    codes `b1u[(m * (K/32) + blk) * 8 + w]` (4 int8 per u32, same layout as `GL_OP_*_Q`), scale `b2f[m * (K/32) + blk] = amax / 127`.
+    // Dispatch: (1, N, 1). b0u=src_f16 [N, K/2 u32], b1u=codes [N, K/4 u32], b2f=scales [N, K/32 f32]. Push: a0=K.
+    if (op == VIT_OP_QUANT_Q8) {
+        uint m = gl_WorkGroupID.y;
+        uint K = pc.a0;
+        uint nb = K >> 5u;
+        for (uint blk = t; blk < nb; blk += 256u) {
+            uint base = m * (K >> 1u) + blk * 16u;
+            float amax = 0.0;
+            for (uint j = 0u; j < 16u; ++j) {
+                vec2 h = unpackHalf2x16(b0u.u[base + j]);
+                amax = max(amax, max(abs(h.x), abs(h.y)));
+            }
+            float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+            uint cbase = (m * nb + blk) * 8u;
+            for (uint w = 0u; w < 8u; ++w) {
+                uint packed = 0u;
+                for (uint j = 0u; j < 2u; ++j) {
+                    vec2 h = unpackHalf2x16(b0u.u[base + w * 2u + j]);
+                    packed |= (uint(clamp(int(round(h.x * inv)), -127, 127)) & 0xFFu) << (8u * (2u * j));
+                    packed |= (uint(clamp(int(round(h.y * inv)), -127, 127)) & 0xFFu) << (8u * (2u * j + 1u));
+                }
+                b1u.u[cbase + w] = packed;
+            }
+            b2f.f[m * nb + blk] = amax / 127.0;
+        }
+        return;
+    }
+
+    // 7: Weightless RMSNorm: y = x * inversesqrt(mean(x^2) + eps), F32 in -> F32 out.
+    // Dispatch: (1, N, 1). b0f=x [N, D], b1f=y [N, D]. Push: a0=D, f0=eps.
+    if (op == VIT_OP_RMSNORM_F32) {
+        uint tok = gl_WorkGroupID.y;
+        uint D = pc.a0;
+        uint base = tok * D;
+        float sq = 0.0;
+        for (uint i = t; i < D; i += 256u) {
+            float v = b0f.f[base + i];
+            sq += v * v;
+        }
+        sq = warp_sum(sq);
+        if (lane == 0u) { sm0[warp] = sq; }
+        barrier();
+        float inv = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(D) + pc.f0);
+        for (uint i = t; i < D; i += 256u) {
+            b1f.f[base + i] = b0f.f[base + i] * inv;
+        }
         return;
     }
 }

@@ -285,7 +285,16 @@ impl VisionConfig {
         }
         let pos_tokens = pos_n / e;
         let pos_side = (pos_tokens as f64).sqrt().round() as usize;
-        if pos_tokens == 0 || pos_side == 0 || pos_side * pos_side != pos_tokens {
+        if self.arch == VisionArch::MuseGlimmer {
+            // MuseGlimmer interpolates a `pos_emb_h x pos_emb_w` table with zero-masked borders.
+            if pos_tokens != self.pos_emb_h * self.pos_emb_w {
+                bail!(
+                    "MuseGlimmer v.position_embd.weight tokens {pos_tokens} != {}x{}",
+                    self.pos_emb_h,
+                    self.pos_emb_w
+                );
+            }
+        } else if pos_tokens == 0 || pos_side == 0 || pos_side * pos_side != pos_tokens {
             bail!("non-square v.position_embd.weight: {pos_tokens} tokens");
         }
         require_optional_numel(g, "v.class_embd", e)?;
@@ -867,41 +876,180 @@ pub fn pack_patches_and_pos(
     }
 }
 
-/// Upload a 2D weight matrix `[K, M]` (GGUF dims `[k, rows]`) as packed F16 (`Q4_MM_F16`),
-/// padding `k -> k_pad` and `rows -> rows_pad` with zeros when needed (e.g. Qwen3VL `n_ff = 4304 -> 4320`).
+/// A ViT weight matrix on the GPU: `ci` indexes `keep` (codes / F16 data) and, for Q8_0, `ci + 1`
+/// holds the per-block F16 scales. `fmt` is the `qwen4_mm` shader format id.
+#[derive(Clone, Copy)]
+struct VitW {
+    ci: usize,
+    fmt: u32,
+}
+
+/// ViT GEMM precision, selected by `LUNATIC_VISION_Q8`:
+/// - `0`: F16 weights and activations (exact reference path).
+/// - `16`: Q8_0 weights (per-32-block F16 scale, int8 codes), F16 activations — half the weight bytes,
+///   which is the limiter at small patch counts; the official Muse Glimmer mmproj is Q8_0 already (default).
+/// - `8`: W8A8 — Q8_0 weights and per-32-block int8 activations on the `gemm_kq_wmma` int8 WMMA kernel
+///   for images of at least `LUNATIC_VISION_INT8_MIN_TOKENS` patches (default 2048), where it measures
+///   ~1.3x on the per-layer GEMMs (below that the per-block rescale makes it slower than the F16 kernel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisionW8 {
+    F16,
+    W8a16,
+    W8a8,
+}
+
+fn vit_weights_mode() -> VisionW8 {
+    static MODE: std::sync::OnceLock<VisionW8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LUNATIC_VISION_Q8").as_deref() {
+        Ok("0") | Ok("false") | Ok("off") => VisionW8::F16,
+        Ok("16") | Ok("w8a16") => VisionW8::W8a16,
+        _ => VisionW8::W8a8,
+    })
+}
+
+fn vit_weights_q8() -> bool {
+    vit_weights_mode() != VisionW8::F16
+}
+
+/// Patch count from which the int8 (W8A8) GEMMs replace the F16-activation kernel.
+fn vit_int8_min_tokens() -> u32 {
+    let forced = INT8_MIN_TOKENS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if forced > 0 {
+        return forced;
+    }
+    std::env::var("LUNATIC_VISION_INT8_MIN_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(2048)
+}
+
+static INT8_MIN_TOKENS_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Test hook: force the int8 GEMMs from this many patches on (`0` restores the env default).
+#[doc(hidden)]
+pub fn set_int8_min_tokens_override(patches: u32) {
+    INT8_MIN_TOKENS_OVERRIDE.store(patches, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(feature = "vulkan")]
-fn upload_mat_f16(
-    gpu: &Gpu,
-    g: &Gguf,
-    keep: &mut Vec<Buf>,
-    name: &str,
-    k_pad: usize,
-    rows_pad: usize,
-) -> Result<(usize, u32, u32)> {
+fn then_pipe<T>(on: bool, f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    if on { f().map(Some) } else { Ok(None) }
+}
+
+/// Zero-pad a `[rows, k]` F32 matrix (GGUF `[k, rows]`) to `[rows_pad, k_pad]` row-major.
+fn pad_mat_f32(f32_src: &[f32], k: usize, rows: usize, k_pad: usize, rows_pad: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows_pad * k_pad];
+    for r in 0..rows {
+        out[r * k_pad..r * k_pad + k].copy_from_slice(&f32_src[r * k..(r + 1) * k]);
+    }
+    out
+}
+
+/// Read a 2D weight matrix `[K, M]` (GGUF dims `[k, rows]`) and upload it padded (`k -> k_pad`,
+/// `rows -> rows_pad`) as Q8_0 or packed F16 for the `qwen4_mm` WMMA kernel (e.g. Qwen3VL `n_ff = 4304 -> 4320`).
+#[cfg(feature = "vulkan")]
+fn upload_mat_f16(gpu: &Gpu, g: &Gguf, keep: &mut Vec<Buf>, name: &str, k_pad: usize, rows_pad: usize) -> Result<(VitW, u32, u32)> {
     let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("mmproj missing {name}"))?;
     let k = t.dims[0] as usize;
     let rows = t.dims.get(1).copied().unwrap_or(1) as usize;
     let canon = Canonical::from_ggml(t.ty.context("unknown type")?).context("unmapped type")?;
-    let raw = g.tensor_bytes(name)?;
+    let mut f32_src = vec![0.0f32; k * rows];
+    dequant_row(canon, g.tensor_bytes(name)?, &mut f32_src);
+    let w = upload_f16_mat(gpu, keep, k, rows, k_pad, rows_pad, &f32_src)?;
+    Ok((w, rows_pad as u32, k_pad as u32))
+}
 
-    let f16_bytes: Vec<u8> = if canon == Canonical::F16 && k == k_pad && rows == rows_pad {
-        raw.to_vec()
-    } else {
-        let mut f32_src = vec![0.0f32; k * rows];
-        dequant_row(canon, raw, &mut f32_src);
-        let mut f16_dst = vec![0u16; k_pad * rows_pad];
-        for r in 0..rows {
-            for j in 0..k {
-                f16_dst[r * k_pad + j] = half::f16::from_f32(f32_src[r * k + j]).to_bits();
+/// Upload a row-major F32 `[k, rows]` matrix (`f32_src[r * k + j]`), zero-padded to `(k_pad, rows_pad)`,
+/// as Q8_0 (`Q4_MM_Q8`: int8 codes + per-block F16 scales) or packed F16 (`Q4_MM_F16`).
+#[cfg(feature = "vulkan")]
+fn upload_f16_mat(gpu: &Gpu, keep: &mut Vec<Buf>, k: usize, rows: usize, k_pad: usize, rows_pad: usize, f32_src: &[f32]) -> Result<VitW> {
+    if vit_weights_q8() {
+        let padded = pad_mat_f32(f32_src, k, rows, k_pad, rows_pad);
+        let (codes, params) = crate::cohere_asr_gpu::quantize_q8_0_rows(&padded, rows_pad, k_pad);
+        let ci = keep.len();
+        for bytes in [bytemuck::cast_slice(&codes), bytemuck::cast_slice(&params)] {
+            let b = gpu.alloc((bytes.len() as u64).max(4))?;
+            gpu.write_buf(&b, bytes)?;
+            keep.push(b);
+        }
+        return Ok(VitW { ci, fmt: Q4_MM_Q8 });
+    }
+    let mut f16_dst = vec![0u16; k_pad * rows_pad];
+    for r in 0..rows {
+        for j in 0..k {
+            f16_dst[r * k_pad + j] = half::f16::from_f32(f32_src[r * k + j]).to_bits();
+        }
+    }
+    let b = gpu.alloc((f16_dst.len() as u64 * 2).max(4))?;
+    gpu.write_buf(&b, bytemuck::cast_slice(&f16_dst))?;
+    keep.push(b);
+    Ok(VitW { ci: keep.len() - 1, fmt: Q4_MM_F16 })
+}
+
+/// GGUF stores MuseGlimmer Q/K rows (and biases) in interleaved RoPE order `(2k, 2k+1)`; the
+/// NeoX half-split kernels need `(k, k + d_head/2)`. `row_stride` is 1 for biases, `k` for weights.
+#[cfg(feature = "vulkan")]
+fn unpermute_interleaved_to_neox(src: &[f32], dst: &mut [f32], n_head: usize, d_head: usize, row_stride: usize) {
+    let half = d_head / 2;
+    for h in 0..n_head {
+        for k in 0..half {
+            let (g0, g1) = ((h * d_head + 2 * k) * row_stride, (h * d_head + 2 * k + 1) * row_stride);
+            let (n0, n1) = ((h * d_head + k) * row_stride, (h * d_head + k + half) * row_stride);
+            dst[n0..n0 + row_stride].copy_from_slice(&src[g0..g0 + row_stride]);
+            dst[n1..n1 + row_stride].copy_from_slice(&src[g1..g1 + row_stride]);
+        }
+    }
+}
+
+/// Zero-masked border bilinear position table lookup for MuseGlimmer (`_get_pos_emb_layout`):
+/// neighbours that fall outside the `pos_h x pos_w` table contribute weight 0 instead of being clamped.
+fn glimmer_pos_row(cfg: &VisionConfig, table: &[f32], pos_h: usize, pos_w: usize, row: usize, col: usize, gh: usize, gw: usize, out: &mut [f32]) {
+    let e = cfg.n_embd;
+    let (ri, ci) = if cfg.use_ij_pos_encoding { (row, col) } else { (col, row) };
+    let hy = (ri as f32 + 0.5) * (pos_h as f32 / gh as f32) - 0.5;
+    let wx = (ci as f32 + 0.5) * (pos_w as f32 / gw as f32) - 0.5;
+    let (yf, xf) = (hy.floor() as isize, wx.floor() as isize);
+    let (dy, dx) = (hy - yf as f32, wx - xf as f32);
+    let ok = |v: isize, n: usize| v >= 0 && (v as usize) < n;
+    let clamp = |v: isize, n: usize| v.clamp(0, n as isize - 1) as usize;
+    let (yu, xu) = (clamp(yf, pos_h), clamp(xf, pos_w));
+    let (ycu, xcu) = (clamp(yf + 1, pos_h), clamp(xf + 1, pos_w));
+    let w = [
+        if ok(yf, pos_h) && ok(xf, pos_w) { (1.0 - dy) * (1.0 - dx) } else { 0.0 },
+        if ok(yf, pos_h) && ok(xf + 1, pos_w) { (1.0 - dy) * dx } else { 0.0 },
+        if ok(yf + 1, pos_h) && ok(xf, pos_w) { dy * (1.0 - dx) } else { 0.0 },
+        if ok(yf + 1, pos_h) && ok(xf + 1, pos_w) { dy * dx } else { 0.0 },
+    ];
+    let rows = [yu * pos_w + xu, yu * pos_w + xcu, ycu * pos_w + xu, ycu * pos_w + xcu];
+    for (i, out_v) in out.iter_mut().enumerate().take(e) {
+        *out_v = (0..4).map(|s| w[s] * table[rows[s] * e + i]).sum();
+    }
+}
+
+/// MuseGlimmer window-tile permutation: raster `(r, c)` rows are grouped into `pos_h x pos_w`
+/// (partial at the borders) windows, each window a contiguous `[seg_start, seg_end)` range.
+/// Returns `(perm, inv_perm, seg_bounds)` where `perm[p] = raster row of window row p`.
+fn glimmer_window_perm(pos_h: usize, pos_w: usize, gh: usize, gw: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let n = gh * gw;
+    let mut perm = Vec::with_capacity(n);
+    let mut seg_bounds = vec![0u32; n * 2];
+    for wr in (0..gh).step_by(pos_h.max(1)) {
+        for wc in (0..gw).step_by(pos_w.max(1)) {
+            let seg_start = perm.len();
+            for r in wr..(wr + pos_h).min(gh) {
+                for c in wc..(wc + pos_w).min(gw) {
+                    perm.push((r * gw + c) as u32);
+                }
+            }
+            let seg_end = perm.len();
+            for p in seg_start..seg_end {
+                seg_bounds[p * 2] = seg_start as u32;
+                seg_bounds[p * 2 + 1] = seg_end as u32;
             }
         }
-        bytemuck::cast_slice(&f16_dst).to_vec()
-    };
-    let len = (f16_bytes.len() as u64).next_multiple_of(4).max(4);
-    let b = gpu.alloc(len)?;
-    gpu.write_buf(&b, &f16_bytes)?;
-    keep.push(b);
-    Ok((keep.len() - 1, rows_pad as u32, k_pad as u32))
+    }
+    let mut inv_perm = vec![0u32; n];
+    for (p, &orig) in perm.iter().enumerate() {
+        inv_perm[orig as usize] = p as u32;
+    }
+    (perm, inv_perm, seg_bounds)
 }
 
 #[cfg(feature = "vulkan")]
@@ -934,6 +1082,39 @@ struct VitLayer {
     p_post_attn: usize,
     p_gelu: usize,
     p_post_ffn: usize,
+    /// `p_post_ffn` with the *next* layer's `ln1` fused (`do_ln`), so layers `>= 1` skip their `ln1` dispatch.
+    p_post_ffn_ln: Option<usize>,
+    i_dn_b: usize,
+    i_ls2: Option<usize>,
+    /// W8A8 int8 GEMM pipelines (`gemm_kq_wmma`, Q8_0 weights × per-32-block int8 activations) for
+    /// `qkv` (1 fused or 3 split pipes), `o` and `up`; the wide-K `dn` keeps the F16 kernel.
+    i8: Option<VitLayerI8>,
+}
+
+#[derive(Clone, Copy)]
+struct VitLayerI8 {
+    qkv: [usize; 3],
+    qkv_n: u32,
+    o: usize,
+    up: usize,
+}
+
+/// MuseGlimmer-only pipelines and scratch (windowed attention, pixel shuffle, 3-layer adapter, RMS norm).
+#[cfg(feature = "vulkan")]
+struct GlimmerViT {
+    p_attn_win: usize,
+    p_pixshuffle: usize,
+    pi_mm0: usize,
+    p_mm0_gelu: usize,
+    has_mm0_b: bool,
+    pi_mm1: usize,
+    p_mm1_gelu: usize,
+    has_mm1_b: bool,
+    pi_mm2: usize,
+    p_mm2_bias: Option<usize>,
+    p_rms: usize,
+    i_inv_perm: usize,
+    i_seg: usize,
 }
 
 #[cfg(feature = "vulkan")]
@@ -965,6 +1146,12 @@ pub struct VisionEncoder {
     i_xn_f16: usize,
     i_pos_2d: usize,
     i_mm_out: usize,
+    /// Default `(bm, bn)` for the `pipe_q4_mm` ViT GEMMs; N-tile-major grids when `swap_grid`.
+    mm_tiles: (u32, u32),
+    swap_grid: bool,
+    /// W8A8: activation quantization pipes for the `xn_f16` / `mid_f16` inputs (None when only F16 activations run).
+    p_quant: Option<(usize, usize, u32)>,
+    glimmer: Option<GlimmerViT>,
 }
 
 #[cfg(feature = "vulkan")]
@@ -975,8 +1162,10 @@ impl VisionEncoder {
         }
         let g = Gguf::open(mmproj_path).with_context(|| format!("open mmproj {}", mmproj_path.display()))?;
         let cfg = VisionConfig::from_gguf(&g)?;
-        if cfg.arch == VisionArch::MuseGlimmer {
-            bail!("MuseGlimmer vision is supported on CUDA");
+        let is_glimmer = cfg.arch == VisionArch::MuseGlimmer;
+        if is_glimmer {
+            // Windowed attention only exists in the Wave32 WMMA kernel (`encoderAttention` pc.a4).
+            anyhow::ensure!(use_vit_wmma(gpu), "MuseGlimmer vision on Vulkan requires AMD RDNA Wave32 WMMA");
         }
         let e = cfg.n_embd;
         let nh = cfg.n_head;
@@ -989,12 +1178,18 @@ impl VisionEncoder {
         }
         let ff_pad = cfg.n_ff_pad;
         let m_dim = e * cfg.n_merge * cfg.n_merge;
+        let ad_pad = cfg.adapter_dim.max(1).next_multiple_of(32);
+        // Widest merged-token scratch column count (adapter / projection outputs).
+        let merged_cols = m_dim.max(ad_pad).max(cfg.proj_dim);
         let max_pos = match cfg.arch {
             VisionArch::Qwen3Vl => (768 / cfg.patch_size) * (768 / cfg.patch_size), // 2304
             VisionArch::Inkling2v => (920 / cfg.patch_size) * (920 / cfg.patch_size) + 1, // 2117
-            VisionArch::MuseGlimmer => bail!("MuseGlimmer vision is supported on CUDA"),
+            VisionArch::MuseGlimmer => cfg.max_image_tokens * cfg.n_merge * cfg.n_merge, // 16384 by default
         };
-        let max_merged = max_pos / (cfg.n_merge * cfg.n_merge) + 1;
+        let max_merged = match cfg.arch {
+            VisionArch::MuseGlimmer => cfg.max_image_tokens,
+            _ => max_pos / (cfg.n_merge * cfg.n_merge) + 1,
+        };
 
         // CPU patch conv weights (sum w0 + w1 for Qwen3VL temporal patch conv on still images!)
         let mut patch_w = read_f32_tensor(&g, "v.patch_embd.weight")?;
@@ -1018,10 +1213,17 @@ impl VisionEncoder {
         }
         let pos_tokens = pos_embd.len() / e;
         let pos_side = (pos_tokens as f64).sqrt().round() as usize;
-        if pos_tokens == 0 || pos_side == 0 {
+        if is_glimmer {
+            // MuseGlimmer interpolates a `pos_emb_h x pos_emb_w` table with zero-masked borders on the CPU.
+            anyhow::ensure!(
+                pos_tokens == cfg.pos_emb_h * cfg.pos_emb_w,
+                "MuseGlimmer v.position_embd.weight tokens {pos_tokens} != {}x{}",
+                cfg.pos_emb_h,
+                cfg.pos_emb_w
+            );
+        } else if pos_tokens == 0 || pos_side == 0 {
             bail!("v.position_embd.weight has no position tokens: len {} < n_embd {e}", pos_embd.len());
-        }
-        if pos_side * pos_side != pos_tokens {
+        } else if pos_side * pos_side != pos_tokens {
             bail!("non-square v.position_embd.weight: {pos_tokens} tokens");
         }
         let cls_embd = if has_tensor(&g, "v.class_embd") {
@@ -1043,15 +1245,9 @@ impl VisionEncoder {
             None
         };
 
-        // Upload patch_conv weights `[e, k_patch_pad]` as F16 for XMX CoopMat GPU patch embedding!
+        // Patch conv weights `[e, k_patch_pad]` (Q8_0 or F16) for the CoopMat GPU patch embedding.
         let k_patch = 3 * cfg.patch_size * cfg.patch_size;
         let k_patch_pad = k_patch.next_multiple_of(32);
-        let mut pw_f16 = vec![0u16; e * k_patch_pad];
-        for o in 0..e {
-            for j in 0..k_patch {
-                pw_f16[o * k_patch_pad + j] = half::f16::from_f32(patch_w[o * k_patch + j]).to_bits();
-            }
-        }
         let has_patch_bias = patch_b.is_some();
 
         // Allocate reusable GPU scratch buffers (~100 MB total, unioned where disjoint!)
@@ -1063,43 +1259,53 @@ impl VisionEncoder {
             Ok(keep.len() - 1)
         };
         let i_dummy = alloc(&mut keep, 16)?;
-        let c_patch = {
-            let bytes = bytemuck::cast_slice(&pw_f16);
-            let b = gpu.alloc((bytes.len() as u64).next_multiple_of(4))?;
-            gpu.write_buf(&b, bytes)?;
-            keep.push(b);
-            keep.len() - 1
-        };
+        let c_patch = upload_f16_mat(gpu, &mut keep, k_patch, e, k_patch_pad, e, &patch_w)?;
         let i_patch_b = if let Some(ref pb) = patch_b {
             upload_f32_pad(gpu, &mut keep, pb, e)?
         } else {
             i_dummy
         };
         let i_h = alloc(&mut keep, max_pos * e * 4)?;
-        let i_xn_f16 = alloc(&mut keep, (max_pos * e.max(k_patch_pad)).max(max_merged * m_dim) * 2)?;
-        // Unioned big f32 scratch: fused QKV [max_pos, 3*E] OR ffn_up [max_pos, ff_pad] OR mm_hid [max_merged, m_dim]
-        let i_big = alloc(&mut keep, (max_pos * (3 * e).max(ff_pad)).max(max_merged * m_dim) * 4)?;
+        let i_xn_f16 = alloc(&mut keep, (max_pos * e.max(k_patch_pad)).max(max_merged * m_dim.max(merged_cols)) * 2)?;
+        // Unioned big f32 scratch: fused QKV [max_pos, 3*E] OR ffn_up [max_pos, ff_pad] OR adapter out [max_merged, merged_cols]
+        let i_big = alloc(&mut keep, (max_pos * (3 * e).max(ff_pad)).max(max_merged * merged_cols) * 4)?;
         let head_bytes = if use_vit_wmma(gpu) { dh.next_multiple_of(32)*2 } else { dh*4 };
         let i_q = alloc(&mut keep, nh * max_pos * head_bytes)?;
         let i_k = alloc(&mut keep, nh * max_pos * head_bytes)?;
         let i_v = alloc(&mut keep, nh * max_pos * head_bytes)?;
-        // Unioned mid f16 scratch: attn_f16 [max_pos, E] OR ffn_mid_f16 [max_pos, ff_pad] OR mm_mid_f16 [max_merged, m_dim]
-        let i_mid_f16 = alloc(&mut keep, (max_pos * ff_pad).max(max_merged * m_dim) * 2)?;
+        // Unioned mid f16 scratch: attn_f16 [max_pos, E] OR ffn_mid_f16 [max_pos, ff_pad] OR mm_mid_f16 [max_merged, merged_cols]
+        let i_mid_f16 = alloc(&mut keep, (max_pos * ff_pad).max(max_merged * m_dim.max(merged_cols)) * 2)?;
         // Unioned sub f32 scratch: attn_out/ffn_down [max_pos, E] OR separate Q slice in inkling2v
         let i_sub = alloc(&mut keep, max_pos * e * 4)?;
         let i_v_in = if cfg.arch == VisionArch::Inkling2v { alloc(&mut keep, max_pos * e * 4)? } else { i_dummy };
         let i_pos_2d = alloc(&mut keep, max_pos * 2 * 4)?;
         let i_mm_out = alloc(&mut keep, max_merged * cfg.proj_dim * 4)?;
+        let i_inv_perm = alloc(&mut keep, max_pos * 4)?;
+        let i_seg = alloc(&mut keep, max_pos * 2 * 4)?;
+        // W8A8 activations: int8 codes + per-32-block scales for one GEMM input at a time (`K = e` only).
+        let use_i8 = vit_weights_mode() == VisionW8::W8a8 && gpu.coop_mat_i8_rdna3 && e % 256 == 0;
+        let i_act = alloc(&mut keep, max_pos * e)?;
+        let i_asc = alloc(&mut keep, max_pos * (e / 32) * 4)?;
 
         let push_p = |pipes: &mut Vec<Pipe>, p: Pipe| -> usize {
             pipes.push(p);
             pipes.len() - 1
         };
         const VIT_MM_TILE: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
-        let mk_mm = |pipes: &mut Vec<Pipe>, keep: &[Buf], ci: usize, x_f16: usize, y_f32: usize| -> Result<usize> {
-            let p = pipe_q4_mm(gpu, Q4_MM_F16, true, 0, VIT_MM_TILE, VIT_MM_TILE, &keep[ci], &keep[i_dummy], &keep[x_f16], &keep[y_f32], &keep[i_dummy], &keep[i_dummy])?;
+        // Wave32: 128x64 tiles with the N-tile-major grid (`SWAP_GRID`) keep one weight block in L2
+        // across its N tiles; measured 2-3x over 128x128 on the Glimmer ViT GEMMs (up/qkv/dn).
+        let (mm_bm, mm_bn, swap_grid) = if use_vit_wmma(gpu) { (128u32, 64u32, true) } else { (VIT_MM_TILE, VIT_MM_TILE, false) };
+        let mk_mm = |pipes: &mut Vec<Pipe>, keep: &[Buf], w: VitW, x_f16: usize, y_f32: usize| -> Result<usize> {
+            let params = if w.fmt == Q4_MM_Q8 { &keep[w.ci + 1] } else { &keep[i_dummy] };
+            let p = pipe_q4_mm_acc_grid(gpu, w.fmt, true, 0, mm_bm, mm_bn, false, swap_grid, &keep[w.ci], params, &keep[x_f16], &keep[y_f32], &keep[i_dummy], &keep[i_dummy])?;
+            Ok(push_p(pipes, p))
+        };        let mk_mm_i8 = |pipes: &mut Vec<Pipe>, keep: &[Buf], w: VitW, y_f32: usize| -> Result<usize> {
+            let p = kernels::inkling::pipe_gemm_kq(gpu, quant::Canonical::Q8, &keep[w.ci], &keep[w.ci + 1], &keep[i_act], &keep[i_asc], &keep[y_f32])?;
             Ok(push_p(pipes, p))
         };
+        let p_quant_xn = then_pipe(use_i8, || Ok(push_p(&mut pipes, pipe_vit_op(gpu, VIT_OP_QUANT_Q8, &keep[i_xn_f16], &keep[i_act], &keep[i_asc], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?)))?;
+        let p_quant_mid = then_pipe(use_i8, || Ok(push_p(&mut pipes, pipe_vit_op(gpu, VIT_OP_QUANT_Q8, &keep[i_mid_f16], &keep[i_act], &keep[i_asc], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?)))?;
+
         let pi_patch = mk_mm(&mut pipes, &keep, c_patch, i_xn_f16, i_sub)?;
         let p_patch_add = push_p(
             &mut pipes,
@@ -1126,12 +1332,25 @@ impl VisionEncoder {
             } else if gpu.coopmat.supported {
                 pipe_vit_fa_xmx(gpu, &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16])?
             } else {
-                pipe_vit_op(gpu, VIT_OP_ATTN_BIDIR_F16, &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?
+                // b4 carries optional window bounds (`pc.a3`); `i_seg` is a harmless empty stand-in for other architectures.
+                pipe_vit_op(gpu, VIT_OP_ATTN_BIDIR_F16, &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16], &keep[i_seg], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?
             },
         );
+        // MuseGlimmer: same WMMA attention with per-row `[seg_start, seg_end)` window bounds in b4.
+        let p_attn_win = if is_glimmer {
+            use kernels::cohere_asr::{pipe_cohere_op_spec, COHERE_OP_ENC_ATTN};
+            let dummy = &keep[i_dummy];
+            Some(push_p(
+                &mut pipes,
+                pipe_cohere_op_spec(gpu, COHERE_OP_ENC_ATTN, dh.next_multiple_of(32) as u32, 64,
+                    &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16], &keep[i_seg], dummy, dummy)?,
+            ))
+        } else {
+            None
+        };
 
         // Upload all ViT layers
-        let mut layers = Vec::with_capacity(cfg.n_layer);
+        let mut layers: Vec<VitLayer> = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let pfx = |s: &str| format!("v.blk.{il}.{s}");
             let i_ln1_w = upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, &pfx("ln1.weight"))?, e)?;
@@ -1139,11 +1358,64 @@ impl VisionEncoder {
             let i_ln2_w = upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, &pfx("ln2.weight"))?, e)?;
             let i_ln2_b = upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, &pfx("ln2.bias"))?, e)?;
 
-            let qkv = if has_tensor(&g, &pfx("attn_qkv.weight")) {
+            let qkv = if is_glimmer {
+                // GGUF keeps Q/K rows (and biases) in interleaved RoPE order; fuse Q, K, V into
+                // one `[e, 3e]` F16 matrix with NeoX half-split Q/K rows for the WMMA RoPE kernel.
+                let read_f16_mat = |name: &str, out: &mut Vec<f32>| -> Result<(usize, usize)> {
+                    let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("mmproj missing {name}"))?;
+                    let (k, rows) = (t.dims[0] as usize, t.dims.get(1).copied().unwrap_or(1) as usize);
+                    let canon = Canonical::from_ggml(t.ty.context("unknown type")?).context("unmapped type")?;
+                    out.resize(k * rows, 0.0);
+                    dequant_row(canon, g.tensor_bytes(name)?, out);
+                    Ok((k, rows))
+                };
+                let mut tmp = Vec::new();
+                let (w, b_cat) = if has_tensor(&g, &pfx("attn_qkv.weight")) {
+                    let (k, rows) = read_f16_mat(&pfx("attn_qkv.weight"), &mut tmp)?;
+                    anyhow::ensure!(k == e && rows == 3 * e, "{} has unexpected shape [{k}, {rows}]", pfx("attn_qkv.weight"));
+                    let mut b_cat = read_f32_tensor(&g, &pfx("attn_qkv.bias"))?;
+                    anyhow::ensure!(b_cat.len() == 3 * e, "attn_qkv.bias has {} entries, expected {}", b_cat.len(), 3 * e);
+                    for part in 0..2 {
+                        let (ws, bs) = (tmp[part * e * e..(part + 1) * e * e].to_vec(), b_cat[part * e..(part + 1) * e].to_vec());
+                        unpermute_interleaved_to_neox(&ws, &mut tmp[part * e * e..(part + 1) * e * e], nh, dh, e);
+                        unpermute_interleaved_to_neox(&bs, &mut b_cat[part * e..(part + 1) * e], nh, dh, 1);
+                    }
+                    (tmp, b_cat)
+                } else {
+                    let mut w = vec![0.0f32; e * 3 * e];
+                    let mut b_cat = vec![0.0f32; 3 * e];
+                    for (part, wname, bname, neox) in [
+                        (0, "attn_q.weight", "attn_q.bias", true),
+                        (1, "attn_k.weight", "attn_k.bias", true),
+                        (2, "attn_v.weight", "attn_v.bias", false),
+                    ] {
+                        let (k, rows) = read_f16_mat(&pfx(wname), &mut tmp)?;
+                        anyhow::ensure!(k == e && rows == e, "{} has unexpected shape [{k}, {rows}]", pfx(wname));
+                        let dst = &mut w[part * e * e..(part + 1) * e * e];
+                        if neox {
+                            unpermute_interleaved_to_neox(&tmp, dst, nh, dh, e);
+                        } else {
+                            dst.copy_from_slice(&tmp);
+                        }
+                        let b = read_f32_tensor(&g, &pfx(bname))?;
+                        let bdst = &mut b_cat[part * e..(part + 1) * e];
+                        if neox {
+                            unpermute_interleaved_to_neox(&b, bdst, nh, dh, 1);
+                        } else {
+                            bdst.copy_from_slice(&b);
+                        }
+                    }
+                    (w, b_cat)
+                };
+                let ci = upload_f16_mat(gpu, &mut keep, e, 3 * e, e, 3 * e, &w)?;
+                let i_b_cat = upload_f32_pad(gpu, &mut keep, &b_cat, 3 * e)?;
+                let pi = mk_mm(&mut pipes, &keep, ci, i_xn_f16, i_big)?;
+                (VitQkv::Fused { pi }, i_b_cat, vec![ci])
+            } else if has_tensor(&g, &pfx("attn_qkv.weight")) {
                 let (ci, _, _) = upload_mat_f16(gpu, &g, &mut keep, &pfx("attn_qkv.weight"), e, 3 * e)?;
                 let i_b = upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, &pfx("attn_qkv.bias"))?, 3 * e)?;
                 let pi = mk_mm(&mut pipes, &keep, ci, i_xn_f16, i_big)?;
-                (VitQkv::Fused { pi }, i_b)
+                (VitQkv::Fused { pi }, i_b, vec![ci])
             } else {
                 let (cq, _, _) = upload_mat_f16(gpu, &g, &mut keep, &pfx("attn_q.weight"), e, e)?;
                 let (ck, _, _) = upload_mat_f16(gpu, &g, &mut keep, &pfx("attn_k.weight"), e, e)?;
@@ -1155,9 +1427,9 @@ impl VisionEncoder {
                 let pi_q = mk_mm(&mut pipes, &keep, cq, i_xn_f16, i_sub)?;
                 let pi_k = mk_mm(&mut pipes, &keep, ck, i_xn_f16, i_big)?;
                 let pi_v = mk_mm(&mut pipes, &keep, cv, i_xn_f16, i_v_in)?;
-                (VitQkv::Split { pi_q, pi_k, pi_v }, i_b_cat)
+                (VitQkv::Split { pi_q, pi_k, pi_v }, i_b_cat, vec![cq, ck, cv])
             };
-            let (qkv, i_qkv_b) = qkv;
+            let (qkv, i_qkv_b, qkv_w) = qkv;
 
             let (co, _, _) = upload_mat_f16(gpu, &g, &mut keep, &pfx("attn_out.weight"), e, e)?;
             let pi_o = mk_mm(&mut pipes, &keep, co, i_mid_f16, i_sub)?;
@@ -1174,12 +1446,38 @@ impl VisionEncoder {
 
             let (cdn, _, _) = upload_mat_f16(gpu, &g, &mut keep, &pfx("ffn_down.weight"), ff_pad, e)?;
             let pi_dn = mk_mm(&mut pipes, &keep, cdn, i_mid_f16, i_sub)?;
+            let i8 = then_pipe(use_i8, || -> Result<VitLayerI8> {
+                // Split Q/K/V share one quantized input (`i_xn_f16`); the fused form runs one GEMM.
+                let (qkv_pipes, y): (Vec<usize>, Vec<usize>) = match (&qkv, &qkv_w) {
+                    (VitQkv::Fused { .. }, _) => (vec![mk_mm_i8(&mut pipes, &keep, qkv_w[0], i_big)?], vec![i_big]),
+                    _ => (vec![
+                        mk_mm_i8(&mut pipes, &keep, qkv_w[0], i_sub)?,
+                        mk_mm_i8(&mut pipes, &keep, qkv_w[1], i_big)?,
+                        mk_mm_i8(&mut pipes, &keep, qkv_w[2], i_v_in)?,
+                    ], vec![i_sub, i_big, i_v_in]),
+                };
+                let _ = y;
+                Ok(VitLayerI8 {
+                    qkv: [qkv_pipes[0], *qkv_pipes.get(1).unwrap_or(&0), *qkv_pipes.get(2).unwrap_or(&0)],
+                    qkv_n: qkv_pipes.len() as u32,
+                    o: mk_mm_i8(&mut pipes, &keep, co, i_sub)?,
+                    up: mk_mm_i8(&mut pipes, &keep, cup, i_big)?,
+                })
+            })?;
             let i_dn_b = upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, &pfx("ffn_down.bias"))?, e)?;
             let i_ls2 = if has_tensor(&g, &pfx("ls2.weight")) {
                 Some(upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, &pfx("ls2.weight"))?, e)?)
             } else {
                 None
             };
+            // This layer's `ln1` doubles as the fused pre-norm of the previous layer's FFN residual add.
+            if let Some(prev) = layers.last_mut() {
+                let ls2 = prev.i_ls2.unwrap_or(i_dummy);
+                prev.p_post_ffn_ln = Some(push_p(
+                    &mut pipes,
+                    pipe_vit_op(gpu, VIT_OP_BIAS_LS_RES_LN_F16, &keep[i_h], &keep[i_sub], &keep[prev.i_dn_b], &keep[ls2], &keep[i_ln1_w], &keep[i_ln1_b], &keep[i_xn_f16], &keep[i_dummy])?,
+                ));
+            }
 
             let p_ln1 = push_p(
                 &mut pipes,
@@ -1212,7 +1510,7 @@ impl VisionEncoder {
 
             layers.push(VitLayer {
                 qkv, pi_o, has_ls1: i_ls1.is_some(), pi_up, pi_dn, has_ls2: i_ls2.is_some(),
-                p_ln1, p_rope, p_post_attn, p_gelu, p_post_ffn,
+                p_ln1, p_rope, p_post_attn, p_gelu, p_post_ffn, p_post_ffn_ln: None, i_dn_b, i_ls2, i8,
             });
         }
 
@@ -1237,27 +1535,87 @@ impl VisionEncoder {
         let (mm0_name, mm0_b_name, mm1_name, mm1_b_name) = match cfg.arch {
             VisionArch::Qwen3Vl => ("mm.0.weight", Some("mm.0.bias"), "mm.2.weight", Some("mm.2.bias")),
             VisionArch::Inkling2v => ("mm.1.weight", None, "mm.2.weight", None),
-            VisionArch::MuseGlimmer => bail!("MuseGlimmer vision is supported on CUDA"),
+            // Built as `GlimmerViT` below; the generic two-layer projector fields alias its pipelines.
+            VisionArch::MuseGlimmer => ("", None, "", None),
         };
-        let (c_mm0, _, _) = upload_mat_f16(gpu, &g, &mut keep, mm0_name, m_dim, m_dim)?;
-        let pi_mm0 = mk_mm(&mut pipes, &keep, c_mm0, i_xn_f16, i_big)?;
-        let i_mm0_b = if let Some(bn) = mm0_b_name {
-            if has_tensor(&g, bn) { upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, bn)?, m_dim)? } else { i_dummy }
-        } else {
-            i_dummy
+        let opt_bias = |gpu: &Gpu, keep: &mut Vec<Buf>, bn: &str, len: usize| -> Result<usize> {
+            if has_tensor(&g, bn) { upload_f32_pad(gpu, keep, &read_f32_tensor(&g, bn)?, len) } else { Ok(i_dummy) }
         };
-        let p_mm0_gelu = push_p(
-            &mut pipes,
-            pipe_vit_op(gpu, VIT_OP_BIAS_GELU_F16, &keep[i_big], &keep[i_mm0_b], &keep[i_mid_f16], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
-        );
-        let (c_mm1, _, _) = upload_mat_f16(gpu, &g, &mut keep, mm1_name, m_dim, cfg.proj_dim)?;
-        let pi_mm1 = mk_mm(&mut pipes, &keep, c_mm1, i_mid_f16, i_mm_out)?;
-        let p_mm1_bias = if let Some(bn) = mm1_b_name.filter(|bn| has_tensor(&g, bn)) {
-            let ib = upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, bn)?, cfg.proj_dim)?;
-            let p = pipe_vit_op(gpu, VIT_OP_BIAS_GELU_F16, &keep[i_mm_out], &keep[ib], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?;
-            Some(push_p(&mut pipes, p))
+        let glimmer = if is_glimmer {
+            let (fc2_name, proj_name) = if has_tensor(&g, "mm.1.weight") {
+                ("mm.1.weight", if has_tensor(&g, "mm.model.projection.weight") { "mm.model.projection.weight" } else { "mm.2.weight" })
+            } else {
+                ("mm.2.weight", if has_tensor(&g, "mm.model.projection.weight") { "mm.model.projection.weight" } else { "mm.4.weight" })
+            };
+            let proj_bias = |keep: &mut Vec<Buf>, name: &str| -> Result<usize> {
+                if has_tensor(&g, name) { upload_f32_pad(gpu, keep, &read_f32_tensor(&g, name)?, cfg.proj_dim) } else { Ok(i_dummy) }
+            };
+            // F16 flows: shuffle -> i_mid_f16 -> mm0 -> i_xn_f16 -> mm1 -> i_mid_f16 -> mm2 -> i_big -> i_mm_out.
+            let p_pixshuffle = push_p(
+                &mut pipes,
+                pipe_vit_op(gpu, VIT_OP_PIXSHUFFLE_F16, &keep[i_xn_f16], &keep[i_mid_f16], &keep[i_inv_perm], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
+            );
+            let c_mm0 = upload_mat_f16(gpu, &g, &mut keep, "mm.0.weight", m_dim, ad_pad)?.0;
+            let pi_mm0 = mk_mm(&mut pipes, &keep, c_mm0, i_mid_f16, i_big)?;
+            let i_mm0_b = opt_bias(gpu, &mut keep, "mm.0.bias", ad_pad)?;
+            let p_mm0_gelu = push_p(
+                &mut pipes,
+                pipe_vit_op(gpu, VIT_OP_BIAS_GELU_F16, &keep[i_big], &keep[i_mm0_b], &keep[i_xn_f16], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
+            );
+            let c_mm1 = upload_mat_f16(gpu, &g, &mut keep, fc2_name, ad_pad, ad_pad)?.0;
+            let pi_mm1 = mk_mm(&mut pipes, &keep, c_mm1, i_xn_f16, i_big)?;
+            let i_mm1_b = opt_bias(gpu, &mut keep, &fc2_name.replace(".weight", ".bias"), ad_pad)?;
+            let p_mm1_gelu = push_p(
+                &mut pipes,
+                pipe_vit_op(gpu, VIT_OP_BIAS_GELU_F16, &keep[i_big], &keep[i_mm1_b], &keep[i_mid_f16], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
+            );
+            let c_mm2 = upload_mat_f16(gpu, &g, &mut keep, proj_name, ad_pad, cfg.proj_dim)?.0;
+            let pi_mm2 = mk_mm(&mut pipes, &keep, c_mm2, i_mid_f16, i_big)?;
+            let i_mm2_b = proj_bias(&mut keep, &proj_name.replace(".weight", ".bias"))?;
+            let p_mm2_bias = if i_mm2_b != i_dummy {
+                Some(push_p(
+                    &mut pipes,
+                    pipe_vit_op(gpu, VIT_OP_BIAS_GELU_F16, &keep[i_big], &keep[i_mm2_b], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
+                ))
+            } else {
+                None
+            };
+            let p_rms = push_p(
+                &mut pipes,
+                pipe_vit_op(gpu, VIT_OP_RMSNORM_F32, &keep[i_big], &keep[i_mm_out], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
+            );
+            Some(GlimmerViT {
+                p_attn_win: p_attn_win.expect("WMMA windowed attention"),
+                p_pixshuffle, pi_mm0, p_mm0_gelu, has_mm0_b: i_mm0_b != i_dummy, pi_mm1, p_mm1_gelu,
+                has_mm1_b: i_mm1_b != i_dummy, pi_mm2, p_mm2_bias, p_rms, i_inv_perm, i_seg,
+            })
         } else {
             None
+        };
+        let (pi_mm0, p_mm0_gelu, pi_mm1, p_mm1_bias) = if let Some(gl) = glimmer.as_ref() {
+            // MuseGlimmer owns a 3-layer adapter (`GlimmerViT`); alias its pipelines into the generic fields.
+            (gl.pi_mm0, gl.p_mm0_gelu, gl.pi_mm2, None)
+        } else {
+            let c_mm0 = upload_mat_f16(gpu, &g, &mut keep, mm0_name, m_dim, m_dim)?.0;
+            let pi_mm0 = mk_mm(&mut pipes, &keep, c_mm0, i_xn_f16, i_big)?;
+            let i_mm0_b = match mm0_b_name {
+                Some(bn) if has_tensor(&g, bn) => upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, bn)?, m_dim)?,
+                _ => i_dummy,
+            };
+            let p_mm0_gelu = push_p(
+                &mut pipes,
+                pipe_vit_op(gpu, VIT_OP_BIAS_GELU_F16, &keep[i_big], &keep[i_mm0_b], &keep[i_mid_f16], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
+            );
+            let c_mm1 = upload_mat_f16(gpu, &g, &mut keep, mm1_name, m_dim, cfg.proj_dim)?.0;
+            let pi_mm1 = mk_mm(&mut pipes, &keep, c_mm1, i_mid_f16, i_mm_out)?;
+            let p_mm1_bias = if let Some(bn) = mm1_b_name.filter(|bn| has_tensor(&g, bn)) {
+                let ib = upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, bn)?, cfg.proj_dim)?;
+                let p = pipe_vit_op(gpu, VIT_OP_BIAS_GELU_F16, &keep[i_mm_out], &keep[ib], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?;
+                Some(push_p(&mut pipes, p))
+            } else {
+                None
+            };
+            (pi_mm0, p_mm0_gelu, pi_mm1, p_mm1_bias)
         };
 
         g.advise_dontneed();
@@ -1266,6 +1624,9 @@ impl VisionEncoder {
             keep, pipes, pi_patch, p_patch_add, layers, p_pre_ln, p_attn, p_post_ln, p_merge,
             pi_mm0, p_mm0_gelu, pi_mm1, p_mm1_bias,
             i_h, i_xn_f16, i_pos_2d, i_mm_out,
+            mm_tiles: (mm_bm, mm_bn), swap_grid,
+            p_quant: p_quant_xn.zip(p_quant_mid).map(|(xn, mid)| (xn, mid, vit_int8_min_tokens())),
+            glimmer,
         })
     }
 
@@ -1294,6 +1655,11 @@ impl VisionEncoder {
         gpu.write_buf(&self.keep[self.i_xn_f16], bytemuck::cast_slice(&patches_f16))?;
         gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&pos_init))?;
         gpu.write_buf(&self.keep[self.i_pos_2d], bytemuck::cast_slice(&pos_2d))?;
+        if let Some(gl) = self.glimmer.as_ref() {
+            let (_, inv_perm, seg) = glimmer_window_perm(self.cfg.pos_emb_h, self.cfg.pos_emb_w, ny_p, nx_p);
+            gpu.write_buf(&self.keep[gl.i_inv_perm], bytemuck::cast_slice(&inv_perm[..n_pos]))?;
+            gpu.write_buf(&self.keep[gl.i_seg], bytemuck::cast_slice(&seg[..n_pos * 2]))?;
+        }
         let pk_ms = t_pk.elapsed().as_secs_f64() * 1e3;
 
         let e = self.cfg.n_embd as u32;
@@ -1312,11 +1678,26 @@ impl VisionEncoder {
             pushes.push(push);
             meta.push((pi, gx, gy, 1, bar));
         };
+        let (mm_bm, mm_bn) = self.mm_tiles;
+        let swap_grid = self.swap_grid;
+        // W8A8 int8 GEMMs for large images: quantize the F16 input per 32-block, then `gemm_kq_wmma` (64x64 tiles).
+        let (p_quant, i8_min) = self.p_quant.map_or((None, u32::MAX), |(xn, mid, min)| (Some((xn, mid)), min));
+        let use_i8 = n32 >= i8_min;
+        let add_quant = |pushes: &mut Vec<Vec<u8>>, meta: &mut Vec<(usize, u32, u32, u32, bool)>, p: Option<usize>, k: u32| {
+            if let Some(p) = p {
+                add2(pushes, meta, p, q4_op_push(VIT_OP_QUANT_Q8, k, 0, 0, 0, 0, 0.0, 0.0), 1, n32, true);
+            }
+        };
+        let add_mm_i8 = |pushes: &mut Vec<Vec<u8>>, meta: &mut Vec<(usize, u32, u32, u32, bool)>, pi: usize, m: u32, k: u32| {
+            let pc = kernels::inkling::PcGemm { n_rows: m, n_blocks: k / 256, n_tok: n32, pad: 0 };
+            pushes.push(bytemuck::bytes_of(&pc).to_vec());
+            meta.push((pi, m.div_ceil(64), n32.div_ceil(64), 1, true));
+        };
         let add_mm = |pushes: &mut Vec<Vec<u8>>, meta: &mut Vec<(usize, u32, u32, u32, bool)>, pi: usize, m: u32, n: u32, k: u32, bar: bool| {
-            const VIT_MM_TILE: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
             let pc = PcQ4Mm { m, n, k, split_k: 1, hc: 1 };
             pushes.push(bytemuck::bytes_of(&pc).to_vec());
-            meta.push((pi, m.div_ceil(VIT_MM_TILE), n.div_ceil(VIT_MM_TILE), 1, bar));
+            let (gx, gy) = if swap_grid { (n.div_ceil(mm_bn), m.div_ceil(mm_bm)) } else { (m.div_ceil(mm_bm), n.div_ceil(mm_bn)) };
+            meta.push((pi, gx, gy, 1, bar));
         };
 
         // 0. GPU XMX patch conv + fuse (patch_conv + patch_bias + pos_embd)!
@@ -1333,30 +1714,64 @@ impl VisionEncoder {
 
         let is_inkling = self.cfg.arch == VisionArch::Inkling2v;
         let attn_scale = 1.0 / (self.cfg.d_head as f32).sqrt();
-        for lyr in &self.layers {
-            add2(&mut pushes, &mut meta, lyr.p_ln1, q4_op_push(VIT_OP_LAYERNORM_F16, e, 0, 0, 0, 0, eps, 0.0), 1, n32, true);
-            match &lyr.qkv {
-                VitQkv::Fused { pi } => add_mm(&mut pushes, &mut meta, *pi, 3 * e, n32, e, true),
-                VitQkv::Split { pi_q, pi_k, pi_v } => {
+        for (il, lyr) in self.layers.iter().enumerate() {
+            // Layers >= 1 take their `ln1` from the previous FFN's fused `post_ffn_ln`.
+            if il == 0 {
+                add2(&mut pushes, &mut meta, lyr.p_ln1, q4_op_push(VIT_OP_LAYERNORM_F16, e, 0, 0, 0, 0, eps, 0.0), 1, n32, true);
+            }
+            match (use_i8, &lyr.i8, &lyr.qkv) {
+                (true, Some(i8), _) => {
+                    add_quant(&mut pushes, &mut meta, p_quant.map(|(xn, _)| xn), e);
+                    if i8.qkv_n == 1 {
+                        add_mm_i8(&mut pushes, &mut meta, i8.qkv[0], 3 * e, e);
+                    } else {
+                        for &pi in &i8.qkv[..i8.qkv_n as usize] {
+                            add_mm_i8(&mut pushes, &mut meta, pi, e, e);
+                        }
+                    }
+                }
+                (_, _, VitQkv::Fused { pi }) => add_mm(&mut pushes, &mut meta, *pi, 3 * e, n32, e, true),
+                (_, _, VitQkv::Split { pi_q, pi_k, pi_v }) => {
                     add_mm(&mut pushes, &mut meta, *pi_q, e, n32, e, true);
                     add_mm(&mut pushes, &mut meta, *pi_k, e, n32, e, false);
                     add_mm(&mut pushes, &mut meta, *pi_v, e, n32, e, false);
                 }
             }
             add2(&mut pushes, &mut meta, lyr.p_rope, q4_op_push(VIT_OP_BIAS_ROPE_QKV, n32, nh, dh, e, u32::from(is_inkling), self.cfg.rope_base, 0.0), nh, n32, true);
-            let (attn_pc, rows) = if use_vit_wmma(gpu) {
-                (kernels::cohere_asr::cohere_push(n32, nh, dh, 0, 0, 0, attn_scale, 0.0), 32)
+            // MuseGlimmer: windowed layers attend to their `[seg_start, seg_end)` range only.
+            let windowed = self.glimmer.as_ref().filter(|_| {
+                !self.cfg.is_full_layer.get(il).copied().unwrap_or((il + 1) % 4 == 0 || il + 1 == self.layers.len())
+            });
+            let (attn_pipe, attn_pc, rows) = if use_vit_wmma(gpu) {
+                let win = u32::from(windowed.is_some());
+                (windowed.map_or(self.p_attn, |gl| gl.p_attn_win),
+                    kernels::cohere_asr::cohere_push(n32, nh, dh, 0, win, 0, attn_scale, 0.0), 32)
             } else {
-                (q4_op_push(VIT_OP_ATTN_BIDIR_F16, n32, nh, dh, 0, 0, attn_scale, 0.0),
+                (self.p_attn, q4_op_push(VIT_OP_ATTN_BIDIR_F16, n32, nh, dh, u32::from(windowed.is_some()), 0, attn_scale, 0.0),
                     if gpu.coopmat.supported { 64 } else { 8 })
             };
-            add2(&mut pushes, &mut meta, self.p_attn, attn_pc, n32.div_ceil(rows), nh, true);
-            add_mm(&mut pushes, &mut meta, lyr.pi_o, e, n32, e, true);
+            add2(&mut pushes, &mut meta, attn_pipe, attn_pc, n32.div_ceil(rows), nh, true);
+            match (use_i8, &lyr.i8) {
+                (true, Some(i8)) => {
+                    add_quant(&mut pushes, &mut meta, p_quant.map(|(_, mid)| mid), e);
+                    add_mm_i8(&mut pushes, &mut meta, i8.o, e, e);
+                }
+                _ => add_mm(&mut pushes, &mut meta, lyr.pi_o, e, n32, e, true),
+            }
             add2(&mut pushes, &mut meta, lyr.p_post_attn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls1), 1, 0, eps, 0.0), 1, n32, true);
-            add_mm(&mut pushes, &mut meta, lyr.pi_up, ff_pad, n32, e, true);
+            match (use_i8, &lyr.i8) {
+                (true, Some(i8)) => {
+                    add_quant(&mut pushes, &mut meta, p_quant.map(|(xn, _)| xn), e);
+                    add_mm_i8(&mut pushes, &mut meta, i8.up, ff_pad, e);
+                }
+                _ => add_mm(&mut pushes, &mut meta, lyr.pi_up, ff_pad, n32, e, true),
+            }
             add2(&mut pushes, &mut meta, lyr.p_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ff_pad, 1, use_erf, 0, 0, 0.0, 0.0), (ff_pad / 2).div_ceil(256), n32, true);
+            // The wide-K FFN `down` GEMM stays on the F16 kernel: int8 gains ~1.1x there and its
+            // quantization pass would re-read the full FFN-wide activation row.
             add_mm(&mut pushes, &mut meta, lyr.pi_dn, e, n32, ff_pad, true);
-            add2(&mut pushes, &mut meta, lyr.p_post_ffn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls2), 0, 0, eps, 0.0), 1, n32, true);
+            let (p_ffn, do_ln) = lyr.p_post_ffn_ln.map_or((lyr.p_post_ffn, 0), |p| (p, 1));
+            add2(&mut pushes, &mut meta, p_ffn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls2), do_ln, 0, eps, 0.0), 1, n32, true);
         }
 
         if let Some(p_pln) = self.p_post_ln {
@@ -1366,13 +1781,29 @@ impl VisionEncoder {
             add2(&mut pushes, &mut meta, p_mrg, q4_op_push(VIT_OP_MERGE_F16, e, nx_p as u32, nx as u32, 1, 0, 0.0, 0.0), (m_dim / 2).div_ceil(256), n_merged, true);
         }
 
-        // 2-layer multimodal projector MLP (`mm0 -> GELU -> mm1`)
-        let mm0_has_bias = u32::from(self.cfg.arch == VisionArch::Qwen3Vl);
-        add_mm(&mut pushes, &mut meta, self.pi_mm0, m_dim, n_merged, m_dim, true);
-        add2(&mut pushes, &mut meta, self.p_mm0_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, m_dim, mm0_has_bias, use_erf, 0, 0, 0.0, 0.0), (m_dim / 2).div_ceil(256), n_merged, true);
-        add_mm(&mut pushes, &mut meta, self.pi_mm1, self.cfg.proj_dim as u32, n_merged, m_dim, true);
-        if let Some(p_mb) = self.p_mm1_bias {
-            add2(&mut pushes, &mut meta, p_mb, q4_op_push(VIT_OP_BIAS_GELU_F16, self.cfg.proj_dim as u32, 1, 0, 1, 0, 0.0, 0.0), (self.cfg.proj_dim as u32 / 2).div_ceil(256), n_merged, true);
+        if let Some(gl) = self.glimmer.as_ref() {
+            // MuseGlimmer: pixel shuffle -> 3-layer erf-GELU adapter -> weightless RMS norm.
+            let ad_pad = self.cfg.adapter_dim.max(1).next_multiple_of(32) as u32;
+            add2(&mut pushes, &mut meta, gl.p_pixshuffle, q4_op_push(VIT_OP_PIXSHUFFLE_F16, e, nx_p as u32, nx as u32, 0, 0, 0.0, 0.0), e.div_ceil(256), n_merged, true);
+            add_mm(&mut pushes, &mut meta, gl.pi_mm0, ad_pad, n_merged, m_dim, true);
+            add2(&mut pushes, &mut meta, gl.p_mm0_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ad_pad, u32::from(gl.has_mm0_b), 1, 0, 0, 0.0, 0.0), ad_pad.div_ceil(512), n_merged, true);
+            add_mm(&mut pushes, &mut meta, gl.pi_mm1, ad_pad, n_merged, ad_pad, true);
+            add2(&mut pushes, &mut meta, gl.p_mm1_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ad_pad, u32::from(gl.has_mm1_b), 1, 0, 0, 0.0, 0.0), ad_pad.div_ceil(512), n_merged, true);
+            add_mm(&mut pushes, &mut meta, gl.pi_mm2, self.cfg.proj_dim as u32, n_merged, ad_pad, true);
+            if let Some(p_mb) = gl.p_mm2_bias {
+                let pd = self.cfg.proj_dim as u32;
+                add2(&mut pushes, &mut meta, p_mb, q4_op_push(VIT_OP_BIAS_GELU_F16, pd, 1, 0, 1, 0, 0.0, 0.0), pd.div_ceil(512), n_merged, true);
+            }
+            add2(&mut pushes, &mut meta, gl.p_rms, q4_op_push(VIT_OP_RMSNORM_F32, self.cfg.proj_dim as u32, 0, 0, 0, 0, self.cfg.text_rms_eps, 0.0), 1, n_merged, true);
+        } else {
+            // 2-layer multimodal projector MLP (`mm0 -> GELU -> mm1`)
+            let mm0_has_bias = u32::from(self.cfg.arch == VisionArch::Qwen3Vl);
+            add_mm(&mut pushes, &mut meta, self.pi_mm0, m_dim, n_merged, m_dim, true);
+            add2(&mut pushes, &mut meta, self.p_mm0_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, m_dim, mm0_has_bias, use_erf, 0, 0, 0.0, 0.0), (m_dim / 2).div_ceil(256), n_merged, true);
+            add_mm(&mut pushes, &mut meta, self.pi_mm1, self.cfg.proj_dim as u32, n_merged, m_dim, true);
+            if let Some(p_mb) = self.p_mm1_bias {
+                add2(&mut pushes, &mut meta, p_mb, q4_op_push(VIT_OP_BIAS_GELU_F16, self.cfg.proj_dim as u32, 1, 0, 1, 0, 0.0, 0.0), (self.cfg.proj_dim as u32 / 2).div_ceil(256), n_merged, true);
+            }
         }
 
         let items: Vec<Item> = meta
@@ -1618,7 +2049,24 @@ impl VisionEncoder {
                 }
                 (patches_f16, pos_init, pos_wh)
             }
-            VisionArch::MuseGlimmer => (Vec::new(), Vec::new(), Vec::new()),
+            VisionArch::MuseGlimmer => {
+                // Window-tile order keeps every `pos_h x pos_w` window contiguous (`[seg_start, seg_end)` K/V),
+                // with the zero-masked border position row added on the CPU before `pre_ln`.
+                let (perm, _, _) = glimmer_window_perm(self.cfg.pos_emb_h, self.cfg.pos_emb_w, ny_p, nx_p);
+                let n_pos = nx_p * ny_p;
+                let mut patches_f16 = vec![0u16; n_pos * kp];
+                let mut pos_init = vec![0.0f32; n_pos * e];
+                let mut pos_wh = Vec::with_capacity(n_pos * 2);
+                for (p, &orig) in perm.iter().enumerate() {
+                    let (y, x) = ((orig / nx_p as u32) as usize, (orig % nx_p as u32) as usize);
+                    pack_one(y, x, &mut patches_f16[p * kp..(p + 1) * kp]);
+                    glimmer_pos_row(&self.cfg, &self.pos_embd, self.cfg.pos_emb_h, self.cfg.pos_emb_w, y, x, ny_p, nx_p, &mut pos_init[p * e..(p + 1) * e]);
+                    // NeoX half-split RoPE reads the pair as (first-quarter, second-quarter) = (width, height), 1-indexed.
+                    pos_wh.push(x as u32 + 1);
+                    pos_wh.push(y as u32 + 1);
+                }
+                (patches_f16, pos_init, pos_wh)
+            }
         }
     }
 }

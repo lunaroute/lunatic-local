@@ -108,6 +108,9 @@ void shortAttention() {
 // Two independent waves per workgroup. Form K @ Q^T so each RDNA WMMA
 // accumulator column is one query, split between lanes c and c+16. This
 // keeps the online softmax and output rescaling in registers.
+// pc.a4 != 0: windowed attention (Muse Glimmer ViT); u4 holds uint2
+// [start, end) key ranges per query row and each wave only visits the union
+// of its 16 queries' windows.
 const uint TILES = HEAD / 16;
 shared float16_t probabilities[2*256];
 void encoderAttention() {
@@ -119,11 +122,19 @@ void encoderAttention() {
     // Slide incomplete tiles back into the valid range; suppress duplicate
     // query stores and mask already-consumed keys. No padded KV reads.
     uint query = min(first, n-16), base = gy*n*HEAD;
+    bool windowed = pc.a4 != 0;
+    uvec2 sb = uvec2(0u, n);
+    uint k_lo = 0u, k_hi = n;
+    if (windowed) {
+        sb = uvec2(u4[2u*(query+col)], u4[2u*(query+col)+1u]);
+        k_lo = subgroupMin(sb.x) & ~15u;
+        k_hi = subgroupMax(sb.y);
+    }
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[TILES];
     [[unroll]] for (uint j = 0; j < TILES; ++j)
         acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     float peak = -3.402823e38, norm = 0.0;
-    for (uint p = 0; p < n; p += 16) {
+    for (uint p = k_lo; p < k_hi; p += 16) {
         uint key = min(p, n-16);
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> score =
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -136,7 +147,9 @@ void encoderAttention() {
         }
         float next = peak;
         [[unroll]] for (uint i = 0; i < 8; ++i) {
-            score[i] = key + 2*i + parity < p ? -3.402823e38 : score[i]*pc.f0;
+            uint kr = key + 2*i + parity;
+            bool ok = (!windowed || (kr >= sb.x && kr < sb.y)) && kr >= p;
+            score[i] = ok ? score[i]*pc.f0 : -3.402823e38;
             next = max(next, score[i]);
         }
         next = max(next, subgroupShuffleXor(next, 16));

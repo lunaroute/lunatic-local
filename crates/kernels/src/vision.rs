@@ -13,6 +13,9 @@ pub const VIT_OP_ATTN_BIDIR_F16: u32 = 2;
 pub const VIT_OP_BIAS_LS_RES_LN_F16: u32 = 3;
 pub const VIT_OP_BIAS_GELU_F16: u32 = 4;
 pub const VIT_OP_MERGE_F16: u32 = 5;
+pub const VIT_OP_PIXSHUFFLE_F16: u32 = 6;
+pub const VIT_OP_RMSNORM_F32: u32 = 7;
+pub const VIT_OP_QUANT_Q8: u32 = 8;
 
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_vit_op(

@@ -29,6 +29,11 @@ const DEC_SK: u32 = 8;
 
 struct GlStep(usize, Vec<u8>, u32, u32, bool);
 
+/// Per-row embeddings for `prompt[from..]` out of a full `[n_rows, h]` embedding matrix.
+fn emb_rows_from<'a>(embs: Option<&'a [f32]>, from: usize, h: usize) -> Option<&'a [f32]> {
+    embs.map(|e| &e[from * h..])
+}
+
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
     pipes.push(p);
     pipes.len() - 1
@@ -1070,7 +1075,16 @@ impl GlimmerGpu {
         self.prefill_with_hook(g, gpu, tokens, |_, _, _| Ok(()))
     }
 
-    pub fn prefill_with_hook<F>(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32], mut on_chunk: F) -> Result<&[f32]>
+    pub fn prefill_with_hook<F>(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32], on_chunk: F) -> Result<&[f32]>
+    where
+        F: FnMut(&Buf, usize, u32) -> Result<()>,
+    {
+        self.prefill_embs_with_hook(g, gpu, tokens, None, on_chunk)
+    }
+
+    /// Prefill `tokens` (for the prefix history) with optional pre-computed embedding rows
+    /// (`embs[row * n_embd..]`, one row per token) in place of `token_embd` lookups — image rows.
+    pub fn prefill_embs_with_hook<F>(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32], embs: Option<&[f32]>, mut on_chunk: F) -> Result<&[f32]>
     where
         F: FnMut(&Buf, usize, u32) -> Result<()>,
     {
@@ -1079,7 +1093,7 @@ impl GlimmerGpu {
         }
         let base_pos = self.pos;
         self.hist.truncate(base_pos as usize);
-        if tokens.len() == 1 {
+        if tokens.len() == 1 && embs.is_none() {
             let start_pos = self.pos;
             let _ = self.step(g, gpu, tokens[0])?;
             on_chunk(&self.keep[self.i_dec_tap_f16], 1, start_pos)?;
@@ -1103,11 +1117,16 @@ impl GlimmerGpu {
             if self.pos + chunk as u32 > self.ctx {
                 bail!("GlimmerGpu::prefill: exceeds ctx={}", self.ctx);
             }
-            for i in 0..chunk {
-                dequant_gguf_row(
-                    g, "token_embd.weight", tokens[off + i] as usize,
-                    &mut self.host_pf_emb[i * h..(i + 1) * h],
-                )?;
+            match embs {
+                Some(rows) => self.host_pf_emb[..chunk * h].copy_from_slice(&rows[off * h..(off + chunk) * h]),
+                None => {
+                    for i in 0..chunk {
+                        dequant_gguf_row(
+                            g, "token_embd.weight", tokens[off + i] as usize,
+                            &mut self.host_pf_emb[i * h..(i + 1) * h],
+                        )?;
+                    }
+                }
             }
             gpu.write_buf(&self.keep[self.i_pf_raw_emb], bytemuck::cast_slice(&self.host_pf_emb[..chunk * h]))?;
             self.write_pf_frame(gpu, self.pos, chunk as u32)?;
@@ -1270,6 +1289,93 @@ impl GlimmerGpu {
         Ok(reuse)
     }
 
+    fn prefill_embs(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32], embs: Option<&[f32]>) -> Result<&[f32]> {
+        self.prefill_embs_with_hook(g, gpu, tokens, embs, |_, _, _| Ok(()))
+    }
+
+    /// Expand multimodal segments into prefix-history ids and embedding rows. Text rows embed via
+    /// `token_embd`; image rows carry the projector output and enter `hist` as an FNV-1a digest of
+    /// their embeddings (mod vocab), so prefix reuse never matches a different image at that position.
+    fn mm_rows(&self, g: &Gguf, segs: &[crate::vision::InputSegment<'_>]) -> Result<(Vec<u32>, Vec<f32>)> {
+        let h = self.cfg.n_embd as usize;
+        let mut ids = Vec::new();
+        let mut embs = Vec::new();
+        let mut row = vec![0.0f32; h];
+        for seg in segs {
+            match seg {
+                crate::vision::InputSegment::Text(toks) => {
+                    for &tok in *toks {
+                        if tok as usize >= self.cfg.vocab_size as usize {
+                            bail!("invalid Glimmer token {tok}");
+                        }
+                        dequant_gguf_row(g, "token_embd.weight", tok as usize, &mut row)?;
+                        embs.extend_from_slice(&row);
+                        ids.push(tok);
+                    }
+                }
+                crate::vision::InputSegment::Image(img) => {
+                    if img.embds.len() != img.n_tokens * h {
+                        bail!("Glimmer image embedding dim mismatch: {} vs {}*{h}", img.embds.len(), img.n_tokens);
+                    }
+                    let mut digest = 0xcbf29ce484222325u64;
+                    for b in bytemuck::cast_slice::<f32, u8>(&img.embds) {
+                        digest = (digest ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+                    }
+                    let digest = (digest % u64::from(self.cfg.vocab_size)) as u32;
+                    ids.extend(std::iter::repeat_n(digest, img.n_tokens));
+                    embs.extend_from_slice(&img.embds);
+                }
+            }
+        }
+        if ids.is_empty() {
+            bail!("empty multimodal prompt");
+        }
+        if ids.len() > self.ctx as usize {
+            bail!("GlimmerGpu: multimodal prompt len {} exceeds ctx {}", ids.len(), self.ctx);
+        }
+        Ok((ids, embs))
+    }
+
+    /// Evaluate logits for the final row of a multimodal prompt (for `/v1/decisions` & `/v1/systemone`).
+    pub fn eval_logits_mm(&mut self, g: &Gguf, gpu: &Gpu, segs: &[crate::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
+        let (ids, embs) = self.mm_rows(g, segs)?;
+        let reuse = self.reusable_prefix_len(&ids);
+        self.last_report = prefix_cache::build_simple_report(
+            &ids, reuse, std::iter::once(self.hist.as_slice()), false, false, false,
+        );
+        self.df_prefix_len = 0;
+        if reuse == 0 {
+            self.reset();
+        } else {
+            self.set_pos(reuse as u32);
+        }
+        let h = self.cfg.n_embd as usize;
+        let logits = self.prefill_embs(g, gpu, &ids[reuse..], Some(&embs[reuse * h..]))?.to_vec();
+        Ok((logits, reuse))
+    }
+
+    /// Streaming multimodal generation. DFlash-2 is skipped for image prompts (the drafter embeds by
+    /// token id); draft-free BurstEdit / prompt-lookup drafting still runs on the text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream_mm<F>(
+        &mut self,
+        g: &Gguf,
+        sc: &Sidecar,
+        gpu: &Gpu,
+        segs: &[crate::vision::InputSegment<'_>],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        on_tok: F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let (ids, embs) = self.mm_rows(g, segs)?;
+        self.generate_stream_embs(g, sc, gpu, None, &ids, max_new, sample, prediction_tokens, shadow_views, Some(&embs), on_tok)
+    }
+
     fn verify_block_logits(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32], w: usize) -> Result<()> {
         if w != 8 && w != VERIFY_B {
             bail!("GlimmerGpu: unsupported verify width {w}");
@@ -1304,18 +1410,42 @@ impl GlimmerGpu {
         g: &Gguf,
         sc: &Sidecar,
         gpu: &Gpu,
+        df2: Option<&mut crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        on_tok: F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.generate_stream_embs(g, sc, gpu, df2, prompt, max_new, sample, prediction_tokens, shadow_views, None, on_tok)
+    }
+
+    /// `generate_stream` with optional pre-computed embedding rows (`embs[row * n_embd..]`) for image positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream_embs<F>(
+        &mut self,
+        g: &Gguf,
+        sc: &Sidecar,
+        gpu: &Gpu,
         mut df2: Option<&mut crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>,
         prompt: &[u32],
         max_new: usize,
         sample: Option<(&SampleCfg, u64)>,
         prediction_tokens: Option<&[u32]>,
         shadow_views: &[Vec<u32>],
+        embs: Option<&[f32]>,
         mut on_tok: F,
     ) -> Result<Vec<u32>>
     where
         F: FnMut(u32) -> bool,
     {
         let mut rng_state = sample.map(|(s, seed)| (s, Rng::new(seed)));
+        let h_embd = self.cfg.n_embd as usize;
+        let emb_tail = |from: usize| emb_rows_from(embs, from, h_embd);
         let greedy = rng_state.as_ref().map(|(s, _)| s.temp <= 0.0).unwrap_or(true);
         let vocab = self.cfg.vocab_size as usize;
         let mut out = Vec::new();
@@ -1349,7 +1479,7 @@ impl GlimmerGpu {
             let tap_row_bytes = (n_taps * h * 2) as u64;
 
             let logits = {
-                let l = self.prefill_with_hook(g, gpu, &prompt[df_reuse..], |tap_buf, chunk, start_pos| {
+                let l = self.prefill_embs_with_hook(g, gpu, &prompt[df_reuse..], emb_tail(df_reuse), |tap_buf, chunk, start_pos| {
                     let bytes = chunk as u64 * tap_row_bytes;
                     gpu.run_items(&[Item::Copy(tap_buf, 0, df.taps_buf(), 0, bytes)], 1)?;
                     df.commit_staged_taps(gpu, chunk, start_pos)?;
@@ -1475,7 +1605,7 @@ impl GlimmerGpu {
         } else {
             self.set_pos(reuse as u32);
         }
-        let logits = self.prefill(g, gpu, &prompt[reuse..])?.to_vec();
+        let logits = self.prefill_embs(g, gpu, &prompt[reuse..], emb_tail(reuse))?.to_vec();
         let mut next = if greedy {
             argmax(&logits)
         } else {

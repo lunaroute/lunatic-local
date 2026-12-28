@@ -2800,7 +2800,7 @@ impl Engine {
             #[cfg(not(target_os = "linux"))]
             let selected: Option<Option<std::path::PathBuf>> = None;
             let resolved_mmproj = if let Some(path) = selected { path }
-            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer" | "dory2") || is_nd || is_nh {
+            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "dory2") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -2816,7 +2816,9 @@ impl Engine {
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
                     ModelGraph::Flint(_) | ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
                     #[cfg(not(target_os = "macos"))]
-                    ModelGraph::GlimmerVk(..) | ModelGraph::Hunyuan(_) => 0,
+                    ModelGraph::GlimmerVk(gl, _) => gl.cfg.n_embd,
+                    #[cfg(not(target_os = "macos"))]
+                    ModelGraph::Hunyuan(_) => 0,
 #[cfg(not(target_os = "macos"))]
                     ModelGraph::Dory2(_) => 0,
                     #[cfg(target_os = "macos")]
@@ -3477,6 +3479,8 @@ impl Engine {
                 ModelGraph::Qwen35Metal(qm) => qm.eval_logits_mm(gpu, g.as_ref().expect("gguf"), &segs),
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(gl, _) => gl.eval_logits_mm(g.as_ref().expect("gguf"), gpu, &segs).map(|(l, _)| (l, 0)),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),
                 #[cfg(target_os = "macos")]
@@ -3484,8 +3488,6 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                 ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
-                #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(_) => bail!("Hy-MT3 is text only"),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
@@ -3543,13 +3545,18 @@ impl Engine {
         }
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
-            Backend::Vulkan { g, gpu, graph, .. } => {
+            Backend::Vulkan { g, gpu, graph, sc, .. } => {
                 publish_cached_out(cached_out, 0);
                 let n = match graph {
                     ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Qwen35Metal(qm) => qm.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink),
                     ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
+                    #[cfg(not(target_os = "macos"))]
+                    ModelGraph::GlimmerVk(gl, _) => {
+                        let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
+                        gl.generate_stream_mm(g.as_ref().expect("gguf"), sc_ref, gpu, &segs, max_new, sample, None, &[], sink).map(|v| v.len())
+                    }
                     #[cfg(target_os = "macos")]
                     ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),
                     #[cfg(target_os = "macos")]
@@ -3557,8 +3564,6 @@ impl Engine {
                     #[cfg(target_os = "macos")]
                     ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                     ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
-                    #[cfg(not(target_os = "macos"))]
-                    ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                     #[cfg(not(target_os = "macos"))]
                     ModelGraph::Hunyuan(_) => bail!("Hy-MT3 is text only"),
                     ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),

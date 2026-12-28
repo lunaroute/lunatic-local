@@ -279,3 +279,51 @@ fn vit_gelu_tanh_is_finite_for_large_activations() {
     eprintln!("vit_ops GELU tanh large-activation worst_rel={worst:.6}");
     assert!(worst < 2e-3, "worst_rel={worst}");
 }
+
+/// Muse Glimmer channel-major 2x2 pixel shuffle through the window-tile inverse permutation.
+#[test]
+fn vit_ops_glimmer_pixel_shuffle() {
+    let Ok(gpu) = Gpu::new() else { return };
+    let dummy = gpu.alloc(16).unwrap();
+    let (e, gh, gw, wh, ww) = (192usize, 6usize, 10usize, 3usize, 4usize);
+    let (n, out_w) = (gh * gw, gw / 2);
+    let mut perm = Vec::new();
+    for wr in (0..gh).step_by(wh) {
+        for wc in (0..gw).step_by(ww) {
+            for r in wr..(wr + wh).min(gh) {
+                for c in wc..(wc + ww).min(gw) {
+                    perm.push((r * gw + c) as u32);
+                }
+            }
+        }
+    }
+    let mut inv_perm = vec![0u32; n];
+    for (p, &orig) in perm.iter().enumerate() {
+        inv_perm[orig as usize] = p as u32;
+    }
+    let src: Vec<u16> = (0..n * e).map(|i| half::f16::from_f32(((i % 97) as f32 - 48.0) * 0.25).to_bits()).collect();
+    let b_src = gpu.alloc((src.len() * 2) as u64).unwrap();
+    gpu.write_buf(&b_src, bytemuck::cast_slice(&src)).unwrap();
+    let b_inv = gpu.alloc((n * 4) as u64).unwrap();
+    gpu.write_buf(&b_inv, bytemuck::cast_slice(&inv_perm)).unwrap();
+    let b_out = gpu.alloc(((n / 4) * 4 * e * 2) as u64).unwrap();
+    let pipe = pipe_vit_op(&gpu, VIT_OP_PIXSHUFFLE_F16, &b_src, &b_out, &b_inv, &dummy, &dummy, &dummy, &dummy, &dummy).unwrap();
+    let push = q4_op_push(VIT_OP_PIXSHUFFLE_F16, e as u32, gw as u32, out_w as u32, 0, 0, 0.0, 0.0);
+    gpu.run_items(&[Item::Dispatch2(&pipe, &push, (e as u32).div_ceil(256), (n / 4) as u32, true)], 1).unwrap();
+    let mut got = vec![0u16; (n / 4) * 4 * e];
+    gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut got)).unwrap();
+    let mut max_err = 0.0f32;
+    for y in 0..n / 4 {
+        let (ty, tx) = (y / out_w, y % out_w);
+        for c in 0..e {
+            for (s, (dy, dx)) in [(0, 0), (0, 1), (1, 0), (1, 1)].iter().enumerate() {
+                let raster_row = (2 * ty + dy) * gw + 2 * tx + dx;
+                let want = half::f16::from_bits(src[inv_perm[raster_row] as usize * e + c]).to_f32();
+                let have = half::f16::from_bits(got[y * 4 * e + c * 4 + s]).to_f32();
+                max_err = max_err.max((want - have).abs());
+            }
+        }
+    }
+    eprintln!("vit_ops Glimmer pixel shuffle max_abs={max_err}");
+    assert_eq!(max_err, 0.0);
+}

@@ -259,6 +259,9 @@ const NEMO_CONSOLIDATED_HW: &[&str] = &[
     "nvidia-ampere",
 ];
 
+// Muse Glimmer `mmproj` vision on Vulkan needs the Wave32 WMMA windowed-attention kernel.
+const GLIMMER_VISION_VK_HW: &[&str] = &["amd-rdna-apu", "amd-rdna-dgpu"];
+
 const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell", "nvidia-ampere", "nvidia-dgx-spark", "nvidia-n1x"];
 
 // Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, 32-lane Vulkan (AMD RDNA Wave32 and Intel Arc
@@ -430,8 +433,10 @@ impl ModelSpec {
     }
 
     /// True when multimodal vision input is supported for `self` on hardware target `hw_id`.
+    /// Muse Glimmer: CUDA `TP=1` (lazy) or the Vulkan `mmproj` ViT on AMD RDNA Wave32 WMMA.
     pub fn supports_vision_on(&self, hw_id: &str) -> bool {
-        self.supports_vision || (self.arch == "muse-glimmer" && CUDA_HW.contains(&hw_id))
+        self.supports_vision
+            || (self.arch == "muse-glimmer" && (CUDA_HW.contains(&hw_id) || GLIMMER_VISION_VK_HW.contains(&hw_id)))
     }
 
     /// True when `serve --slots 2..` batches `self` on hardware target `hw_id` at TP degree `tp`:
