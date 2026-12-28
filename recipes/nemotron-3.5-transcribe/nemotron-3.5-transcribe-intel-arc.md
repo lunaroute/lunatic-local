@@ -68,9 +68,10 @@ about `10.5 s` (35.7 s first run while the `.qsc` sidecar is built).
 | `10.02 s` DE transcribe (`de_de-1756`) | `2.9 ms` | `64.9 ms` (`126f`) | `28.5 tok/s` | `26/33` (`78.8%`) | **`1.294 s`** (**`7.7×`**) |
 | `10.02 s` DE → EN translate (`--task translate`) | `2.4 ms` | `52.8 ms` (`126f`) | `25.6 tok/s` | `17/21` (`81.0%`) | **`0.956 s`** (**`10.5×`**) |
 | `102.7 s` long-form (4× `en_us-1852`, `1285f`, `1355` prompt tokens) | `27.6 ms` | `650 ms` | `57.5 tok/s` | `114/117` (`97.4%`) | **`5.954 s`** (**`17.3×`**) |
+| All 28 FLEURS clips (`488.4 s`, 14 languages, one process, `--wav-list`) | — | — | — | — | **`50.01 s`** sum (**`9.8×`** pooled) |
 
 Baseline without MTP (`NEMOTRON_MTP=0`): `10.02 s` EN `1.588 s` (`6.3×`, `28.2 tok/s`), `102.7 s`
-`8.894 s` (`11.5×`, `28.2 tok/s`); prefill on the long clip `482 tok/s` vs `515 tok/s` with MTP.
+`8.894 s` (`11.5×`, `28.2 tok/s`), 28-clip sweep `75.25 s` (`6.5×` pooled); prefill on the long clip `482 tok/s` vs `515 tok/s` with MTP.
 
 `LUNATIC_PEE_MM` A/B on `fr_fr-1765` (125 frames, warm): **XMX `auto` `enc = 55.5 ms` vs `generic`
 `165.6 ms`** (3.0× slower threadwise); both oracle-clean (cosine `0.9999996`), so the default stays
@@ -90,8 +91,8 @@ Anchor transcripts (greedy, default SALM prompt) are **byte-identical to the RDN
   `0.999993`, max abs `4.64e-3`, mean abs `1.73e-4`** (RDNA 890M: `0.9999994` / `0.999995` /
   `0.0044` / `2.8e-4`). The `LUNATIC_PEE_MM=generic` dump scores `0.9999996` / `0.999998` /
   `2.08e-3` / `1.57e-4`.
-- **MTP losslessness:** identical transcripts with MTP on and off on `en_us-1671`, `en_us-1852` and
-  the 102.7 s long clip.
+- **MTP losslessness:** identical transcripts with MTP on and off on `en_us-1671`, `en_us-1852`, the
+  102.7 s long clip and all **28/28** FLEURS clips.
 - **Long-form:** 102.7 s (three PEE context windows of 550/600/335 frames, 1355-token prompt) completes with no device
   reset; 1 s silence returns a finite 2-token transcript.
 - **Kernel unit tests** (`cargo test --release --locked -p model --test nemotron_pee_ops`): 9/9 on

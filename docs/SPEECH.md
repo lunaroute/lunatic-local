@@ -49,7 +49,7 @@ For always-on microphones or Whisper Large v3 Turbo (whose distilled 4-layer dec
 ./lunatic-local serve /path/to/nemotron-3.5-transcribe-30b-a4b --port 18080
 ```
 
-On Radeon 890M this transcribes a 10 s English FLEURS clip in 1.1 s (9.0× real time) and 25.7 s in 2.0 s (12.8×); the 28-clip FLEURS sweep runs at 9.6× pooled. On Intel Arc B390 (`Xe3` XMX Vulkan) the same 10 s clip takes `1.10 s` (`9.1×`) and 25.7 s `2.14 s` (`12.0×`). GPU transcription currently supports Apple Silicon Metal (`32+ GiB` UMA; op and full-PEE parity verified on M4, real-checkpoint Mac throughput unmeasured), Intel Arc XMX and AMD RDNA 3/3.5 Wave32 WMMA (Linux Vulkan), and CUDA.
+On Radeon 890M this transcribes a 10 s English FLEURS clip in 1.1 s (9.0× real time) and 25.7 s in 2.0 s (12.8×); the 28-clip FLEURS sweep runs at 9.6× pooled. On Intel Arc B390 (`Xe3` XMX Vulkan) the same 10 s clip takes `1.10 s` (`9.1×`), 25.7 s `2.14 s` (`12.0×`), and the 28-clip FLEURS sweep runs at `9.8×` pooled (`50.01 s`). GPU transcription currently supports Apple Silicon Metal (`32+ GiB` UMA; op and full-PEE parity verified on M4, real-checkpoint Mac throughput unmeasured), Intel Arc XMX and AMD RDNA 3/3.5 Wave32 WMMA (Linux Vulkan), and CUDA.
 
 ### Speaker diarisation
 
