@@ -125,6 +125,21 @@ or multimodal fronts take the c=1 path (greedy-only batcher). `batch_m = 8` is r
 3. **Serve integration** (this change): shared `drive_batched_slots` driver + Qwen4 arm, HTTP check
    of three concurrent `/v1/chat/completions` streams against single-request baselines.
 
+## Qwen35 coverage (same shaders, `Qwen35Gpu`)
+
+`Qwen35Gpu` reuses the phase-1 multislot shader support (attention prep/dec/attn, GDN conv + deltarule
+recurrence) with the same engine scheme: `n_conc_slots = min(slots, 8)` on Linux (`slots > 1`), KV
+`[region][layer][ctx]` with `slots + 1` regions, `n_slots_state >= regions`, `prefill_ragged_slots`
+(region-0 prefill with `live_slot = region`, then KV region copy), `step_decode_slots` over
+`cmd_m1 / cmd_m2 / cmd_m4 / cmd_m8` (`m_cap = batch_m.max(8)` in conc mode, `cmd_m2/m4/m8` recorded
+when `n_conc_slots > 0`), `reset_seq_slot`, and the shared `drive_batched_slots` serve arm (also
+covers `ModelGraph::Qwen35`). `save_prefix_ckpt_ex` is skipped and Q6KP is disabled in conc mode.
+
+Fix found while testing Qwen3.6-35B-A3B: the shared-expert SwiGLU wrote its f32 mirror into the
+merged `i_sh_gate` (`[M, 2*n_ff_sh]`) at stride `n_ff_sh`, clobbering the neighbouring row's up-half
+(a cross-slot race for `M > 1`, which made batched MoE output non-deterministic). The mirror now
+writes a separate `i_sh_norm` buffer, also used as `sh.w_down`'s f32 activation.
+
 ## Verification
 
 - Sequential parity: batched slot rows vs the same prompt+continuation run alone, per slot, with a

@@ -1537,6 +1537,32 @@ Set these environment variables before loading the model. None is needed for the
 
 Qwen3.x Wave32 reuses recorded graphs for prefill, verification and recurrent replay. Bounded groups of up to four submissions share a host wait; this is single-request execution, not continuous batching. DFlash appends accepted KV injection to the next draft submission.
 
+### Qwen3.5 / 3.6 / 3.8 concurrent decode slots (`--slots N`, Linux Vulkan)
+
+`Qwen35Gpu` serves `N` concurrent greedy sequences with the same scheme as Qwen4: `--slots N`
+(N > 1, capped at 8 rows per pass) gives each slot its own KV region and state slot (`N + 1`
+regions, slot 0 stays the single-sequence scratch), `prefill_ragged_slots` prefills one prompt at a
+time into region 0 and copies the KV region to the slot (state lands in the slot directly), and
+`step_decode_slots` runs one `M = B` trunk pass with the multislot frame (`Q4_RMODE_MULTISLOT`,
+smallest recorded graph: `cmd_m1` / `cmd_m2` / `cmd_m4` / `cmd_m8`). `--slots 1` keeps the history
+banks; sampled/multimodal requests stay on the `c = 1` path (MTP, DFlash, `BurstEdit`). Q6KP is
+disabled while `--slots > 1` (its 5-step screening head is not used for `M > 2`), and no prefix
+anchors are saved in this mode.
+
+Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M** (RADV), `Qwen3.6-35B-A3B-UD-IQ4_XS`,
+`serve --no-draft --ctx 1024`, 32-token greedy `/v1/chat/completions`, outputs compared to serial
+`--slots 1`: **`34.4 tok/s` aggregate with 3 concurrent requests vs `22.0 tok/s` serial (1.56×)**,
+outputs identical. Engine parity (`crates/model/tests/qwen35_multislot.rs`,
+`LUNATIC_TEST_MODEL=<gguf> cargo test --release --locked --features vulkan -p model --test
+qwen35_multislot -- --ignored`): 8/8 greedy tokens per slot vs single-sequence runs on
+`Qwen3.6-35B-A3B` at `--slots 2/3/4/8` (MoE), and `Qwen3.5-4B` / `Qwen3.8-27B` (dense) at
+`--slots 3/4`, plus `reset_seq_slot` + re-prefill and a lone post-reset step.
+
+**Fixed alongside:** the shared-expert SwiGLU wrote its f32 mirror into the merged gate+up buffer at
+stride `n_ff_sh` (a `[M, 2*n_ff_sh]` buffer), overwriting the neighbouring row's up-half — a
+cross-slot race for `M > 1` that made batched MoE output non-deterministic. The mirror now goes to a
+separate `i_sh_norm` buffer.
+
 ```bash
 python scripts/rdna_bench.py models/Qwen3.5-4B/Q*.gguf \
   --draft models/dflash35/*.gguf --ctx 4096 --depths 128 --tokens 32 \

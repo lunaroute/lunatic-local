@@ -649,3 +649,71 @@ fn qwen4_pf_moe_sort_tiles_512_experts() {
         }
     }
 }
+
+/// Fused router top-k + static-grid dedup (`Q4_OP_ROUTER_TOP8` with `a2 = fuse_dedup`, grid (1,1,1)),
+/// m = 2..8, matching the per-token top-k and a CPU dedup of the m * k slots.
+#[test]
+fn router_fused_dedup_matches_per_token_topk_and_cpu_dedup() {
+    let Ok(gpu) = Gpu::new() else { return };
+    let dummy = gpu.alloc(16).unwrap();
+    let (n_exp, k) = (256usize, 8usize);
+    for m in [2usize, 4, 8] {
+        let logits: Vec<f32> = (0..m * n_exp).map(|i| ((i as f32) * 0.173).sin() * 3.0).collect();
+        let b_log = upload_f32(&gpu, &logits);
+        let b_ids = gpu.alloc((m * k * 4) as u64).unwrap();
+        let b_rw = gpu.alloc((m * k * 4) as u64).unwrap();
+        let b_ded = gpu.alloc(((1 + m * k * (2 + m)) * 4) as u64).unwrap();
+        let pr = pipe_q4_op(&gpu, Q4_OP_ROUTER_TOP8, m as u32, &b_log, &dummy, &dummy, &b_ids, &b_rw, &b_ded).unwrap();
+        gpu.run_items(&[vk::Item::Dispatch2(
+            &pr,
+            &q4_op_push(Q4_OP_ROUTER_TOP8, n_exp as u32, k as u32, 1, 0, 4, 1.0, 0.0),
+            1,
+            1,
+            true,
+        )], 1).unwrap();
+        let got_ids = read_u32(&gpu, &b_ids, m * k);
+        let got_rw = read_f32(&gpu, &b_rw, m * k);
+        let got_ded = read_u32(&gpu, &b_ded, 1 + m * k * (2 + m));
+        // CPU reference top-k
+        let mut exp_ids = Vec::new();
+        let mut exp_rw = Vec::new();
+        for tm in 0..m {
+            let sl = &logits[tm * n_exp..(tm + 1) * n_exp];
+            let mx = sl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut exps: Vec<f32> = sl.iter().map(|&v| (v - mx).exp()).collect();
+            let s: f32 = exps.iter().sum();
+            for p in &mut exps { *p /= s; }
+            let mut idx: Vec<usize> = (0..n_exp).collect();
+            idx.sort_by(|&a, &b| exps[b].total_cmp(&exps[a]).then(a.cmp(&b)));
+            idx.truncate(k);
+            let wsum: f32 = idx.iter().map(|&i| exps[i]).sum::<f32>().max(6.103515625e-5);
+            for &i in &idx {
+                exp_ids.push(i as u32);
+                exp_rw.push(exps[i] / wsum);
+            }
+        }
+        assert_eq!(got_ids, exp_ids, "fused router ids m={m}");
+        let rw_err = exp_rw.iter().zip(&got_rw).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(rw_err < 1e-5, "fused router rw m={m}: err {rw_err}");
+        // CPU dedup over the m*k slots
+        let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
+        for (s, &e) in exp_ids.iter().enumerate() {
+            match groups.iter_mut().find(|(ge, _)| *ge == e) {
+                Some((_, v)) => v.push(s as u32),
+                None => groups.push((e, vec![s as u32])),
+            }
+        }
+        let stride = 2 + m;
+        assert_eq!(got_ded[0] as usize, groups.len(), "uniq count m={m}");
+        for (u, (e, slots)) in groups.iter().enumerate() {
+            let ub = 1 + u * stride;
+            assert_eq!(got_ded[ub], *e, "dedup eid m={m} u={u}");
+            assert_eq!(got_ded[ub + 1] as usize, slots.len(), "dedup cnt m={m} u={u}");
+            let mut gs: Vec<u32> = got_ded[ub + 2..ub + 2 + slots.len()].to_vec();
+            let mut es = slots.clone();
+            gs.sort_unstable();
+            es.sort_unstable();
+            assert_eq!(gs, es, "dedup slots m={m} u={u}");
+        }
+    }
+}

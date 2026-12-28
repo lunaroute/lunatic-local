@@ -601,6 +601,17 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
             b.total_gib = b.weights_gib + b.ple_vram_gib + b.kv_gib + b.state_gib + b.fixed_gib;
             b.warn = b.total_gib > limit_gib * MARGIN;
         }
+        if (arch == "qwen35" || arch == "qwen35moe") && !is_cuda && !cfg!(target_os = "macos") && slots > 1 {
+            // Linux Vulkan `--slots N` (N > 1) decodes `min(N, 8)` concurrent rows and keeps the
+            // single-sequence scratch at region/state slot 0, so it allocates `min(N, 8) + 1` of each.
+            const GIB: f64 = 1_073_741_824.0;
+            let regions = (slots.min(8) + 1) as f64;
+            b.kv_gib = b.kv_gib / slots as f64 * regions;
+            b.state_gib = b.state_gib / slots as f64 * regions;
+            b.total_gib = b.weights_gib + b.ple_vram_gib + b.kv_gib + b.state_gib + b.fixed_gib;
+            let _ = GIB;
+            b.warn = b.total_gib > limit_gib * MARGIN;
+        }
         if tp > 1 {
             b.weights_gib /= tp_f;
             b.kv_gib /= tp_f;
@@ -1060,10 +1071,12 @@ fn qwen35_budget_counts_the_c1_arena_and_batched_slots_on_cuda_tp1() {
         b8.state_gib,
         (5.0 * state_bank + 8.0 * state_bank) / GIB
     );
-    // Metal/Vulkan have no batched arena: the generic `slots` accounting is unchanged.
+    // Linux Vulkan `Qwen35Gpu` decodes `min(N, 8)` concurrent rows plus the single-sequence scratch
+    // region, so `--slots 8` budgets 9 regions (macOS Metal keeps the generic `slots` accounting).
     let mp8 = report_gguf_tp_backend(&g, 1024, 8, 1, 100.0, false).unwrap();
-    assert!((mp8.kv_gib - 8.0 * kv_slot / GIB).abs() < 1e-9);
-    assert!((mp8.state_gib - 8.0 * state_bank / GIB).abs() < 1e-9);
+    let mp8_regions = if cfg!(target_os = "macos") { 8.0 } else { 9.0 };
+    assert!((mp8.kv_gib - mp8_regions * kv_slot / GIB).abs() < 1e-9, "{}", mp8.kv_gib);
+    assert!((mp8.state_gib - mp8_regions * state_bank / GIB).abs() < 1e-9, "{}", mp8.state_gib);
     // `TP = 2` ignores `LUNATIC_SLOTS`: generic per-card `slots / tp` accounting.
     let tp2 = report_gguf_tp_backend(&g, 1024, 8, 2, 100.0, true).unwrap();
     assert!((tp2.kv_gib - 4.0 * kv_slot / GIB).abs() < 1e-9);

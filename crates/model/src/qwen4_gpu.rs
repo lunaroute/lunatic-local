@@ -2232,7 +2232,8 @@ impl Qwen4Gpu {
         // single-sequence scratch at region/state slot 0 (per-slot prefill runs into region 0 and
         // copies across; the c=1 path keeps region 0). History banks are off in this mode.
         // Linux Vulkan only: the macOS `.metal` shader copies do not implement the multislot frame.
-        let n_conc_slots = if slots > 1 && !cfg!(target_os = "macos") { slots } else { 0 };
+        // One batched pass decodes at most `M = 8` rows, so `--slots N` serves `min(N, 8)` concurrent slots.
+        let n_conc_slots = if slots > 1 && !cfg!(target_os = "macos") { slots.min(8) } else { 0 };
         let conc_regions = if n_conc_slots > 0 { n_conc_slots + 1 } else { 1 };
         let base_state_slots = if replay_ssm || m_cap <= 1 { 1 } else { m_cap + 1 };
         let n_slots_state = base_state_slots.max(conc_regions);

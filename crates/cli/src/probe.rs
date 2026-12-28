@@ -479,6 +479,9 @@ fn build_hint(
     if model.arch == "qwen4exp" && tp == 1 && matches!(target_id, "amd-rdna-apu" | "amd-rdna-dgpu") {
         parts.push("Linux Vulkan --slots N > 1 runs N concurrent greedy decode slots (M=B rows; sampled/multimodal use c=1)".into());
     }
+    if matches!(model.arch, "qwen35" | "qwen35moe") && tp == 1 && matches!(target_id, "amd-rdna-apu" | "amd-rdna-dgpu") {
+        parts.push("Linux Vulkan --slots N > 1 runs N concurrent greedy decode slots (up to 8 rows; sampled/multimodal use c=1)".into());
+    }
     // Native TP=4 + hybrid PP x TP scaling hints for Qwen4 / Qwen3.8 when 4+ cards are present.
     if model.arch == "qwen4exp" && tp == 2 && n_gpus >= 4 {
         if model.id == "qwen4-35b-a3b" {

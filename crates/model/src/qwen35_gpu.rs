@@ -1384,6 +1384,14 @@ pub struct Qwen35Gpu {
     kv_row_bytes: usize,
     live_slot: usize,
     n_state_slots: usize,
+    /// Concurrent decode slots (`--slots N`, N > 1, Linux Vulkan): 0 = single-sequence engine.
+    /// User slot `s` (0..n_conc_slots) owns KV region and state slot `s + 1`; region/state slot 0 is
+    /// the single-sequence scratch (per-slot prefill and the c=1 path).
+    n_conc_slots: usize,
+    /// Per-slot KV row stride for the multislot frame (`frame[13]`); 0 when `n_conc_slots == 0`.
+    ms_kv_stride: u32,
+    /// Per-slot prompt history (conc mode only).
+    slot_hist: Vec<Vec<u32>>,
     i_logits: usize,
     i_argmax: usize,
     // MTP decode buffers
@@ -1690,7 +1698,16 @@ impl Qwen35Gpu {
             && cfg.has_mtp_block()
             && sc.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_some();
         let replay_ssm = cfg!(target_os = "macos");
-        let m_cap = if replay_ssm {
+        // Concurrent decode slots (`--slots N`, N > 1, Linux Vulkan; the macOS `.metal` shaders have
+        // no multislot frame): `N` user slots (capped at 8, one `M = B` pass) plus the single-sequence
+        // scratch at region/state slot 0.
+        let slots_env = std::env::var("LUNATIC_SLOTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1);
+        let n_conc_slots = if slots_env > 1 && !cfg!(target_os = "macos") { slots_env.min(8) } else { 0 };
+        let conc_regions = if n_conc_slots > 0 { n_conc_slots + 1 } else { 1 };
+        let m_cap = if replay_ssm || n_conc_slots > 0 {
             batch_m.max(8)
         } else if has_mtp {
             batch_m.clamp(2, 4)
@@ -1833,6 +1850,7 @@ impl Qwen35Gpu {
             let name = cfg.output_weight_name();
             let q6kp_name = format!("{name}.q6kp");
             if std::env::var("LUNATIC_NO_Q6KP").ok().as_deref() != Some("1")
+                && n_conc_slots == 0
                 && sc.tensor(&q6kp_name).is_some()
                 && vocab >= 16_384
                 && e % 256 == 0
@@ -1848,6 +1866,7 @@ impl Qwen35Gpu {
                 let tight_macos_uma = cfg!(target_os = "macos")
                     && (dflash || gpu.device_local_heap_bytes() < (24u64 << 30));
                 let use_q6kp = !tight_macos_uma
+                    && n_conc_slots == 0
                     && ent.canonical == Canonical::Q6K
                     && vocab >= 16_384
                     && e % 256 == 0
@@ -2022,7 +2041,7 @@ impl Qwen35Gpu {
             Ok("0" | "false") => true,
             _ => !(use_qsa_wave32(gpu) && !is_moe && n_gdn >= 48),
         };
-        let n_state_slots = if replay_ssm || !has_mtp { 1 } else { m_cap + 1 };
+        let n_state_slots = (if replay_ssm || !has_mtp { 1 } else { m_cap + 1 }).max(conc_regions);
         let gdn_state_elems = n_gdn * nv * ds * ds;
         let gdn_state_bytes = gdn_state_elems * if gdn_f16 { 2 } else { 4 };
         let gdn_snap_stride = (gdn_state_elems as u32) | if gdn_f16 { 0x8000_0000 } else { 0 };
@@ -2035,12 +2054,13 @@ impl Qwen35Gpu {
         let head_u32 = if kv_q8 { 68usize } else { hd / 2 };
         let kv_row_bytes = 2 * nkv * head_u32 * 4;
         let kv_elems_u32 = total_kv_layers * ctx as usize * 2 * nkv * head_u32;
-        let i_kv_cache = alloc_f32(&mut keep, gpu, kv_elems_u32)?;
+        let i_kv_cache = alloc_f32(&mut keep, gpu, kv_elems_u32 * conc_regions)?;
 
-        let single_bank = matches!(
-            std::env::var("LUNATIC_SINGLE_BANK").ok().as_deref(),
-            Some("1" | "true")
-        );
+        let single_bank = n_conc_slots > 0
+            || matches!(
+                std::env::var("LUNATIC_SINGLE_BANK").ok().as_deref(),
+                Some("1" | "true")
+            );
         #[cfg(target_os = "linux")]
         let single_bank = single_bank || plan.is_some_and(|p| !p.history);
         let max_banks = if single_bank {
@@ -2071,7 +2091,9 @@ impl Qwen35Gpu {
         let history_cache = Q35HistoryCache::new(max_banks, max_anchors, max_budget);
 
         // Decode scratch buffers
-        let i_frame = alloc_f32(&mut keep, gpu, 8)?;
+        // 32 words: single-slot frames use [0..8]; multislot decode (frame[6] bit 0x04000000, Linux
+        // Vulkan) adds frame[13] KV slot stride and per-row frames [16 + m] pos, [24 + m] slot.
+        let i_frame = alloc_f32(&mut keep, gpu, 32)?;
         let i_h = alloc_f32(&mut keep, gpu, m_cap * e)?;
         let i_h_norm = alloc_f32(&mut keep, gpu, m_cap * e)?;
         let i_cur = alloc_f32(&mut keep, gpu, m_cap * e)?;
@@ -2134,6 +2156,10 @@ impl Qwen35Gpu {
         let i_sh_up = alloc_f32(&mut keep, gpu, m_cap * n_ff_sh.max(1))?;
         let i_sh_q8 = alloc_bytes(&mut keep, gpu, (m_cap * n_ff_sh.max(32)) as u64)?;
         let i_sh_sa = alloc_f32(&mut keep, gpu, m_cap * n_ff_sh.max(32) / 32)?;
+        // SwiGLU f32 mirror `[M, n_ff_sh]` for `sh.w_down` when it reads f32 activations. Separate from
+        // `i_sh_gate`: with a merged gate+up buffer that one is `[M, 2*n_ff_sh]`, so an in-place mirror
+        // at stride `n_ff_sh` would overwrite the neighbouring row's up-half (a cross-slot race at M > 1).
+        let i_sh_norm = alloc_f32(&mut keep, gpu, m_cap * n_ff_sh.max(1))?;
         let i_sh_down = alloc_f32(&mut keep, gpu, m_cap * e)?;
 
         // Optional M=4 burst-verification scratch & backup state (for lossless ShadowBurstDrafter & DFlash W<=64!)
@@ -2246,7 +2272,7 @@ impl Qwen35Gpu {
                         if let Some(sh) = shexp {
                             let fused_sh = sh.w_gate_up.is_some();
                             let up_b = if fused_sh { d } else { &keep[i_sh_up] };
-                            let p_shsw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_sh_gate], up_b, &keep[i_sh_gate], &keep[i_sh_q8], &keep[i_sh_sa], d)?);
+                            let p_shsw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_sh_gate], up_b, &keep[i_sh_norm], &keep[i_sh_q8], &keep[i_sh_sa], d)?);
                             steps.push(Q35Step(p_shsw, q4_op_push(Q4_OP_SWIGLU_Q, n_ff_sh as u32, (n_ff_sh / 32) as u32, u32::from(fused_sh), 1, 0, 0.0, 0.0), (n_ff_sh as u32).div_ceil(256), m, false));
                         }
                     }
@@ -2265,9 +2291,9 @@ impl Qwen35Gpu {
                             }
                             let fused_sh = sh.w_gate_up.is_some();
                             let up_b = if fused_sh { d } else { &keep[i_sh_up] };
-                            let p_shsw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_sh_gate], up_b, &keep[i_sh_gate], &keep[i_sh_q8], &keep[i_sh_sa], d)?);
+                            let p_shsw = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_SWIGLU_Q, m, &keep[i_sh_gate], up_b, &keep[i_sh_norm], &keep[i_sh_q8], &keep[i_sh_sa], d)?);
                             steps.push(Q35Step(p_shsw, q4_op_push(Q4_OP_SWIGLU_Q, n_ff_sh as u32, (n_ff_sh / 32) as u32, u32::from(fused_sh), 1, 0, 0.0, 0.0), (n_ff_sh as u32).div_ceil(256), m, true));
-                            let (psd, pusd, gxsd, gysd) = sh.w_down.pipe_m(gpu, &keep, pipes, m, i_sh_gate, i_sh_q8, i_sh_sa, i_sh_down, dec_aux)?;
+                            let (psd, pusd, gxsd, gysd) = sh.w_down.pipe_m(gpu, &keep, pipes, m, i_sh_norm, i_sh_q8, i_sh_sa, i_sh_down, dec_aux)?;
                             steps.push(Q35Step(psd, pusd, gxsd, gysd, true));
                         }
                     }
@@ -2293,7 +2319,7 @@ impl Qwen35Gpu {
 
                     if !stream_split {
                         if let Some(sh) = shexp {
-                            let (psd, pusd, gxsd, gysd) = sh.w_down.pipe_m(gpu, &keep, pipes, m, i_sh_gate, i_sh_q8, i_sh_sa, i_sh_down, dec_aux)?;
+                            let (psd, pusd, gxsd, gysd) = sh.w_down.pipe_m(gpu, &keep, pipes, m, i_sh_norm, i_sh_q8, i_sh_sa, i_sh_down, dec_aux)?;
                             steps.push(Q35Step(psd, pusd, gxsd, gysd, false));
                         }
                     }
@@ -2587,7 +2613,7 @@ impl Qwen35Gpu {
             record(&steps_m1, &pipes)?
         };
 
-        let cmd_m2 = if has_mtp || replay_ssm {
+        let cmd_m2 = if has_mtp || replay_ssm || n_conc_slots > 0 {
             let (steps_m2, _, splits_m2) = build_trunk_steps(&mut pipes, 2)?;
             if is_moe_streaming {
                 insert_split_cmds(2, &steps_m2, &splits_m2, &pipes)?;
@@ -2597,7 +2623,7 @@ impl Qwen35Gpu {
         } else {
             None
         };
-        let cmd_m4 = if replay_ssm && m_cap >= 4 {
+        let cmd_m4 = if (replay_ssm || n_conc_slots > 0) && m_cap >= 4 {
             let (steps_m4, _, splits_m4) = build_trunk_steps(&mut pipes, 4)?;
             if is_moe_streaming {
                 insert_split_cmds(4, &steps_m4, &splits_m4, &pipes)?;
@@ -2606,7 +2632,7 @@ impl Qwen35Gpu {
         } else {
             None
         };
-        let cmd_m8 = if replay_ssm && m_cap >= 8 {
+        let cmd_m8 = if (replay_ssm || n_conc_slots > 0) && m_cap >= 8 {
             let (steps_m8, _, splits_m8) = build_trunk_steps(&mut pipes, 8)?;
             if is_moe_streaming {
                 insert_split_cmds(8, &steps_m8, &splits_m8, &pipes)?;
@@ -2961,6 +2987,9 @@ impl Qwen35Gpu {
             kv_row_bytes,
             live_slot: 0,
             n_state_slots,
+            n_conc_slots,
+            ms_kv_stride: if n_conc_slots > 0 { (total_kv_layers * ctx as usize) as u32 } else { 0 },
+            slot_hist: vec![Vec::new(); n_conc_slots],
             i_logits,
             i_argmax,
             i_mtp_tok_emb,
@@ -3596,6 +3625,174 @@ impl Qwen35Gpu {
         Ok(())
     }
 
+    /// Concurrent decode slots (`--slots N`, N > 1, Linux Vulkan); 0 for the single-sequence engine.
+    pub fn n_conc_slots(&self) -> usize {
+        self.n_conc_slots
+    }
+
+    /// Per-slot context window (`--ctx`).
+    pub fn ctx_cap(&self) -> u32 {
+        self.ctx
+    }
+
+    /// Zero the recurrent state (GDN state, GDN conv) of one slot region.
+    fn reset_region_state(&self, gpu: &Gpu, region: usize) -> Result<()> {
+        let r = region as u64;
+        gpu.run_items(
+            &[
+                Item::Fill(&self.keep[self.i_gdn_state], r * self.gdn_state_bytes as u64, self.gdn_state_bytes as u64, 0, false),
+                Item::Fill(&self.keep[self.i_gdn_conv], r * self.gdn_conv_bytes as u64, self.gdn_conv_bytes as u64, 0, false),
+            ],
+            1,
+        )?;
+        Ok(())
+    }
+
+    /// Copy the KV slot region `from` onto region `to` (disjoint ranges).
+    fn copy_kv_region(&self, gpu: &Gpu, from: usize, to: usize) -> Result<()> {
+        let kv = self.ms_kv_stride as u64 * self.kv_row_bytes as u64;
+        let (f, t) = (from as u64, to as u64);
+        gpu.run_items(
+            &[Item::Copy(&self.keep[self.i_kv_cache], f * kv, &self.keep[self.i_kv_cache], t * kv, kv)],
+            1,
+        )?;
+        Ok(())
+    }
+
+    /// Drop the single-sequence bookkeeping so the c=1 path never restores stale prefix state
+    /// from region 0 after a batched pass.
+    fn clear_sequence_bookkeeping(&mut self) {
+        self.tok_hist.clear();
+        self.gpu_kv_tokens.clear();
+        self.gpu_mtp_kv_tokens.clear();
+        self.mrope_delta.set(0);
+        self.live_slot = 0;
+        if let Some(df) = &mut self.dflash {
+            df.injected.clear();
+        }
+    }
+
+    /// Zero sequence `slot` (`0..n_conc_slots`) state and forget its prompt history.
+    pub fn reset_seq_slot(&mut self, gpu: &Gpu, slot: usize) -> Result<()> {
+        if self.n_conc_slots == 0 {
+            return Ok(());
+        }
+        if slot >= self.n_conc_slots {
+            bail!("reset_seq_slot slot={slot} >= n_conc_slots={}", self.n_conc_slots);
+        }
+        self.reset_region_state(gpu, slot + 1)?;
+        self.slot_hist[slot].clear();
+        self.clear_sequence_bookkeeping();
+        Ok(())
+    }
+
+    /// Prefill each `(slot, prompt)` into its own KV region and return each slot's first greedy
+    /// token. Prompts run one at a time through region 0 and the KV region is copied to `slot + 1`.
+    pub fn prefill_ragged_slots(&mut self, gpu: &Gpu, reqs: &[(usize, &[u32])]) -> Result<Vec<u32>> {
+        if self.n_conc_slots == 0 {
+            bail!("prefill_ragged_slots requires --slots > 1");
+        }
+        anyhow::ensure!(self.prefill.is_some(), "prefill_ragged_slots requires the Qwen35 prefill plan");
+        let mut out = Vec::with_capacity(reqs.len());
+        for &(slot, ids) in reqs {
+            if slot >= self.n_conc_slots {
+                bail!("prefill_ragged_slots slot={slot} >= n_conc_slots={}", self.n_conc_slots);
+            }
+            let region = slot + 1;
+            let saved_live = self.live_slot;
+            self.reset_region_state(gpu, region)?;
+            self.clear_sequence_bookkeeping();
+            self.live_slot = region;
+            let res = self.prefill_fast_ex(gpu, ids, false, true, false);
+            self.live_slot = saved_live;
+            let (pred, _secs) = res?;
+            self.copy_kv_region(gpu, 0, region)?;
+            self.slot_hist[slot] = ids.to_vec();
+            self.clear_sequence_bookkeeping();
+            out.push(pred);
+        }
+        Ok(out)
+    }
+
+    /// Batched greedy decode: feed `toks[m]` at `positions[m]` in `slot_ids[m]` as one `M = B` trunk
+    /// pass with a multislot frame (per-row position and sequence slot). Returns the next token per row.
+    pub fn step_decode_slots(
+        &mut self,
+        gpu: &Gpu,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+    ) -> Result<Vec<u32>> {
+        const RMODE_MULTISLOT: u32 = 0x0400_0000;
+        if self.n_conc_slots == 0 {
+            bail!("step_decode_slots requires --slots > 1");
+        }
+        let b = slot_ids.len();
+        if toks.len() != b || positions.len() != b {
+            bail!("step_decode_slots: slot/tok/pos length mismatch ({b}/{}/{})", toks.len(), positions.len());
+        }
+        if b == 0 || b > 8 {
+            bail!("step_decode_slots expected 1..=8 rows, got {b}");
+        }
+        for m in 0..b {
+            if slot_ids[m] >= self.n_conc_slots {
+                bail!("step_decode_slots row {m}: slot {} >= n_conc_slots {}", slot_ids[m], self.n_conc_slots);
+            }
+            if positions[m] >= self.ctx as usize {
+                bail!("step_decode_slots row {m}: pos {} exceeds ctx {}", positions[m], self.ctx);
+            }
+        }
+        // Smallest recorded trunk graph that fits the active rows (state is written in place per row).
+        let m_graph = if b <= 1 {
+            1
+        } else if b <= 2 && self.cmd_m2.is_some() {
+            2
+        } else if b <= 4 && self.cmd_m4.is_some() {
+            4
+        } else if self.cmd_m8.is_some() {
+            8
+        } else {
+            bail!("step_decode_slots: no M=8 graph recorded (cmd_m8 missing)");
+        };
+        let mut padded: Vec<u32> = Vec::with_capacity(m_graph);
+        padded.extend_from_slice(toks);
+        while padded.len() < m_graph {
+            padded.push(toks[b - 1]);
+        }
+        self.embed_tokens_into_buf(gpu, &self.keep[self.i_h], &padded)?;
+        let mut frame = [0u32; 32];
+        frame[2] = self.n_state_slots as u32;
+        frame[6] = RMODE_MULTISLOT | b as u32;
+        frame[13] = self.ms_kv_stride;
+        for m in 0..b {
+            frame[16 + m] = positions[m] as u32;
+            frame[24 + m] = (slot_ids[m] + 1) as u32;
+        }
+        for m in b..m_graph {
+            frame[16 + m] = 0;
+            frame[24 + m] = (slot_ids[0] + 1) as u32;
+        }
+        gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&frame))?;
+        if self.moe_streamer.is_some() {
+            self.submit_streamed_trunk(gpu, m_graph)?;
+        } else {
+            let cmd: &RecordedCmd = match m_graph {
+                1 => &self.cmd_m1,
+                2 if self.cmd_m2.is_some() => self.cmd_m2.as_ref().unwrap(),
+                4 if self.cmd_m4.is_some() => self.cmd_m4.as_ref().unwrap(),
+                _ => self.cmd_m8.as_ref().unwrap(),
+            };
+            gpu.submit_recorded(cmd)?;
+        }
+        let mut out = vec![0u32; m_graph];
+        gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut out))?;
+        for m in 0..b {
+            self.slot_hist[slot_ids[m]].push(toks[m]);
+        }
+        out.truncate(b);
+        Ok(out)
+    }
+
     fn clear_live_state(&mut self, gpu: &Gpu) -> Result<()> {
         gpu.write_buf(&self.keep[self.i_gdn_state], &vec![0u8; self.gdn_state_bytes])?;
         gpu.write_buf(&self.keep[self.i_gdn_conv], &vec![0u8; self.gdn_conv_bytes])?;
@@ -3671,6 +3868,9 @@ impl Qwen35Gpu {
     }
 
     fn save_prefix_ckpt_ex(&mut self, gpu: &Gpu, with_mtp: bool, save_h_end: bool) -> Result<()> {
+        if self.n_conc_slots > 0 {
+            return Ok(());
+        }
         let len = self.tok_hist.len();
         if len < 8 || len > self.ctx as usize || self.gpu_kv_tokens.len() < len {
             return Ok(());
@@ -4190,7 +4390,7 @@ impl Qwen35Gpu {
         Ok((pred[0], secs))
     }
 
-    fn prefill_fast(&mut self, gpu: &Gpu, tokens: &[u32], with_mtp: bool, logits: bool) -> Result<(u32, f64)> {
+    pub fn prefill_fast(&mut self, gpu: &Gpu, tokens: &[u32], with_mtp: bool, logits: bool) -> Result<(u32, f64)> {
         self.prefill_fast_ex(gpu, tokens, with_mtp, true, logits)
     }
 

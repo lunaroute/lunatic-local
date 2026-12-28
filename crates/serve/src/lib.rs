@@ -3377,6 +3377,8 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } => q4.n_conc_slots().max(1),
             #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Qwen35(q35, _), .. } => q35.n_conc_slots().max(1),
+            #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan => {
                 std::env::var("LUNATIC_HY_BATCH")
                     .ok()
@@ -5799,7 +5801,10 @@ pub fn drain_generation_queue(
                 {
                     matches!(
                         &eng.backend,
-                        Backend::Vulkan { graph: ModelGraph::Inkling(..) | ModelGraph::Qwen4(..), .. }
+                        Backend::Vulkan {
+                            graph: ModelGraph::Inkling(..) | ModelGraph::Qwen4(..) | ModelGraph::Qwen35(..),
+                            ..
+                        }
                     ) && q.front().is_some_and(|r| r.sample.is_some())
                 }
                 #[cfg(not(feature = "vulkan"))]
@@ -6124,6 +6129,18 @@ pub fn drain_generation_queue(
                     BatchedSlotCall::Reset(s) => q4.reset_seq_slot(gpu, s).map(|_| Vec::new()),
                     BatchedSlotCall::Prefill(pairs) => q4.prefill_ragged_slots(gpu, pairs),
                     BatchedSlotCall::Step(slots, toks, pos) => q4.step_decode_slots(gpu, slots, toks, pos),
+                });
+                continue;
+            }
+        }
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { gpu, graph: ModelGraph::Qwen35(q35, _), .. } = &mut eng.backend {
+            if q35.n_conc_slots() > 1 {
+                let ctx_cap = q35.ctx_cap();
+                drive_batched_slots(ctx_cap, max_slots, queue, &eng_tok, &mut |c| match c {
+                    BatchedSlotCall::Reset(s) => q35.reset_seq_slot(gpu, s).map(|_| Vec::new()),
+                    BatchedSlotCall::Prefill(pairs) => q35.prefill_ragged_slots(gpu, pairs),
+                    BatchedSlotCall::Step(slots, toks, pos) => q35.step_decode_slots(gpu, slots, toks, pos),
                 });
                 continue;
             }
