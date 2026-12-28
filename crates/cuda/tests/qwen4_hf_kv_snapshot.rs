@@ -20,9 +20,21 @@ fn hf_dir() -> Result<PathBuf> {
         .context("set QWEN4_HF_DIR=/path/to/Qwen4-35B-A3B-NVFP4")
 }
 
+/// `QWEN4_DF2_DIR` (optional) adds the DFlash-2 drafter `serve` auto-loads next to this checkpoint.
+fn draft_dir() -> Option<PathBuf> {
+    std::env::var("QWEN4_DF2_DIR").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+}
+
+/// `QWEN4_HF_HOST_KV=1` keeps the KV cache in UVA-mapped host RAM (`--host-kv`), the other
+/// `KvBuf` backing a snapshot must copy through.
 fn open(dir: &Path) -> Result<Qwen4Cuda> {
+    let draft = draft_dir();
     unsafe { std::env::set_var("LUNATIC_SLOTS", "1") };
-    Qwen4Cuda::open_with_device(dir, None, CTX, 1024, cuda::CudaOpts::fast(false), Some("0"))
+    let mut opts = cuda::CudaOpts::fast(draft.is_some());
+    if std::env::var("QWEN4_HF_HOST_KV").ok().as_deref() == Some("1") {
+        opts.host_kv_mode = cuda::runtime::HostKvMode::ForceOn;
+    }
+    Qwen4Cuda::open_with_device(dir, draft.as_deref(), CTX, 1024, opts, Some("0"))
 }
 
 struct SnapshotCase {
@@ -166,6 +178,12 @@ fn hf_kv_snapshot_rejects_truncation_and_cold_when_disabled() -> Result<()> {
     unsafe { std::env::set_var("LUNATIC_KV_SNAPSHOT", &snap) };
     let mut eng = open(&dir)?;
     assert!(!eng.restore_kv_snapshot()?, "a non-snapshot file must be rejected, cold");
+    // A tiny prompt is not a conversation: nothing is written and the old file stays.
+    let tiny = tok.tokenize_segment("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n", true)?;
+    assert!(tiny.len() < 16, "tiny prompt {} tokens", tiny.len());
+    generate(&mut eng, &tok, &tiny, 4)?;
+    assert!(!eng.save_kv_snapshot()?, "a sub-16-token prompt must not overwrite the snapshot");
+    assert_eq!(std::fs::read(&snap)?, b"old snapshot", "a tiny prompt must leave the old file alone");
     generate(&mut eng, &tok, &t1, 8)?;
     assert!(eng.save_kv_snapshot()?);
     let full = std::fs::read(&snap)?;

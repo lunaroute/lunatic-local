@@ -164,6 +164,8 @@ impl CudaGraph {
     }
     /// `--kv-snapshot`: only the Qwen4 engines (`TP = 1` GGUF and HF) persist a conversation;
     /// every other engine reports it once when a snapshot path is configured.
+    /// Only the Qwen4 engines (`TP = 1` GGUF and HF) persist a conversation; every other engine
+    /// reports the ignored snapshot once (`CudaEngine` does the same for its own variants).
     pub fn save_kv_snapshot(&mut self) -> Result<bool> {
         match self {
             Self::Engine(r) => r.save_kv_snapshot(),

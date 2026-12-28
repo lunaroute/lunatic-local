@@ -11,8 +11,8 @@ use crate::qwen4_weights::{Qwen4LayerWeights, Qwen4MixerWeights, Qwen4Weights};
 use crate::runner::{align256, env_flag, CudaOpts, CudaSampleCfg, CudaSpecStats};
 use crate::kv_snapshot::{self, Reader, Writer};
 use crate::runtime::{
-    copy_dtoh_raw_async, copy_htod_raw_async, host_kv_budget_bytes_net, Context, Device, DeviceBuffer, Event, Graph,
-    GraphExec, HostKvMode, HostMappedBuffer, Kernels, KvBuf, LaunchConfig, Sm, Stream,
+    copy_uva_async, host_kv_budget_bytes_net, Context, Device, DeviceBuffer, Event, Graph, GraphExec, HostKvMode,
+    HostMappedBuffer, Kernels, KvBuf, LaunchConfig, Sm, Stream,
 };
 use crate::tp::{Tp2Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::DevExperts;
@@ -1444,18 +1444,27 @@ impl Qwen4Cuda {
         }
     }
 
-    /// Device bytes -> host (synchronizes; callers batch whole layers).
-    fn read_device(&self, src: u64, bytes: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; bytes.max(1)];
-        unsafe { copy_dtoh_raw_async(buf.as_mut_ptr(), src, buf.len(), &self.stream)? };
-        self.stream.synchronize()?;
-        Ok(buf)
+    /// Pinned staging for snapshot copies, sized to the largest region of one save or restore.
+    fn kv_snapshot_stage(&self, bytes: usize) -> Result<HostMappedBuffer> {
+        HostMappedBuffer::alloc_zeroed(&self.ctx, bytes.max(16))
     }
 
-    fn write_device(&self, dst: u64, src: &[u8]) -> Result<()> {
-        ensure!(!src.is_empty(), "empty kv snapshot region");
-        unsafe { copy_htod_raw_async(dst, src.as_ptr(), src.len(), &self.stream)? };
-        Ok(())
+    /// Copy `bytes` from any device or UVA-mapped host address into the pinned stage.
+    /// `cuMemcpyAsync` accepts every pointer kind (`KvBuf` may be VRAM or host RAM under `--host-kv`).
+    fn read_device<'a>(&self, stage: &'a HostMappedBuffer, src: u64, bytes: usize) -> Result<&'a [u8]> {
+        ensure!(bytes <= stage.len(), "stage {} < {bytes}", stage.len());
+        copy_uva_async(stage.ptr(), src, bytes.max(1), &self.stream)?;
+        self.stream.synchronize()?;
+        Ok(&stage.host_slice()[..bytes])
+    }
+
+    /// Copy `src` from the pinned stage into any device or UVA-mapped host address.
+    fn write_device(&self, stage: &mut HostMappedBuffer, dst: u64, src: &[u8]) -> Result<()> {
+        ensure!(src.len() <= stage.len(), "stage {} < {}", stage.len(), src.len());
+        stage.host_slice_mut()[..src.len()].copy_from_slice(src);
+        // The stage is reused by the next region, so the DMA must finish before it is overwritten.
+        copy_uva_async(dst, stage.ptr(), src.len(), &self.stream)?;
+        self.stream.synchronize()
     }
 
     /// Bytes one prompt checkpoint occupies for this engine (same sizing as `save_prompt`).
@@ -1489,6 +1498,10 @@ impl Qwen4Cuda {
             return Ok(false);
         };
         let len = ids.len();
+        if len < 16 {
+            eprintln!("Qwen4(HF): kv snapshot skipped: no conversation is populated");
+            return Ok(false);
+        }
         self.ctx.bind()?;
         let header = self.kv_snapshot_header(ident);
         let cfg = &self.cfg;
@@ -1496,6 +1509,9 @@ impl Qwen4Cuda {
         let sc_row = if self.opts.kv_fp8 { 2 * cfg.num_key_value_heads * 2 } else { 0 };
         let idx_hd = cfg.indexer_head_dim;
         let blocks = len.div_ceil(cfg.indexer_compress_ratio as usize);
+        let stage = self.kv_snapshot_stage(
+            self.checkpoint_capacity().max(len * kv_row).max(len * sc_row).max(blocks * idx_hd),
+        )?;
         let mut w = Writer::new(&header);
         w.usize(len);
         // `lookup` drops keys saved under other flags, so the flags travel with them.
@@ -1504,16 +1520,16 @@ impl Qwen4Cuda {
         w.tokens(ids);
         let slot = &self.slots[0];
         for q in &slot.qsa {
-            w.bytes(&self.read_device(q.k_cache.ptr(), len * kv_row)?);
-            w.bytes(&self.read_device(q.v_cache.ptr(), len * kv_row)?);
+            w.bytes(self.read_device(&stage, q.k_cache.ptr(), len * kv_row)?);
+            w.bytes(self.read_device(&stage, q.v_cache.ptr(), len * kv_row)?);
             if sc_row > 0 {
-                w.bytes(&self.read_device(q.kv_scales.ptr(), len * sc_row)?);
+                w.bytes(self.read_device(&stage, q.kv_scales.ptr(), len * sc_row)?);
             }
             let max_pools = (q.idx_k_pool_and_sc.len() - 64) / (idx_hd + 2);
             ensure!(blocks <= max_pools, "index pool needs {blocks} blocks, slot holds {max_pools}");
-            w.bytes(&self.read_device(q.idx_k_pool_and_sc.ptr(), blocks * idx_hd)?);
+            w.bytes(self.read_device(&stage, q.idx_k_pool_and_sc.ptr(), blocks * idx_hd)?);
             let sc_off = max_pools * idx_hd;
-            w.bytes(&self.read_device(q.idx_k_pool_and_sc.ptr() + sc_off as u64, blocks * 2)?);
+            w.bytes(self.read_device(&stage, q.idx_k_pool_and_sc.ptr() + sc_off as u64, blocks * 2)?);
         }
         for which in [true, false] {
             let (ids, ck) = if which { (&self.prefix.keys.boundary[..], &self.prefix.boundary) } else { (&self.prefix.keys.end[..], &self.prefix.end) };
@@ -1526,7 +1542,7 @@ impl Qwen4Cuda {
                 w.u64(p.map_or(u64::MAX, |p| p as u64));
             }
             w.usize(state.len());
-            w.bytes(&self.read_device(state.ptr(), state.len())?);
+            w.bytes(self.read_device(&stage, state.ptr(), state.len())?);
         }
         let bytes = w.finish();
         kv_snapshot::write_atomic(&path, &bytes)?;
@@ -1584,17 +1600,18 @@ impl Qwen4Cuda {
         let sc_row = if self.opts.kv_fp8 { 2 * cfg.num_key_value_heads * 2 } else { 0 };
         let idx_hd = cfg.indexer_head_dim;
         let blocks = len.div_ceil(cfg.indexer_compress_ratio as usize);
+        let mut stage = self.kv_snapshot_stage(self.checkpoint_capacity().max(len * kv_row))?;
         self.reset()?;
         for q in &self.slots[0].qsa {
-            self.write_device(q.k_cache.ptr(), r.bytes(len * kv_row)?)?;
-            self.write_device(q.v_cache.ptr(), r.bytes(len * kv_row)?)?;
+            self.write_device(&mut stage, q.k_cache.ptr(), r.bytes(len * kv_row)?)?;
+            self.write_device(&mut stage, q.v_cache.ptr(), r.bytes(len * kv_row)?)?;
             if sc_row > 0 {
-                self.write_device(q.kv_scales.ptr(), r.bytes(len * sc_row)?)?;
+                self.write_device(&mut stage, q.kv_scales.ptr(), r.bytes(len * sc_row)?)?;
             }
             let max_pools = (q.idx_k_pool_and_sc.len() - 64) / (idx_hd + 2);
             ensure!(blocks <= max_pools, "index pool needs {blocks} blocks, slot holds {max_pools}");
-            self.write_device(q.idx_k_pool_and_sc.ptr(), r.bytes(blocks * idx_hd)?)?;
-            self.write_device(q.idx_k_pool_and_sc.ptr() + (max_pools * idx_hd) as u64, r.bytes(blocks * 2)?)?;
+            self.write_device(&mut stage, q.idx_k_pool_and_sc.ptr(), r.bytes(blocks * idx_hd)?)?;
+            self.write_device(&mut stage, q.idx_k_pool_and_sc.ptr() + (max_pools * idx_hd) as u64, r.bytes(blocks * 2)?)?;
         }
         self.stream.synchronize()?;
         for which in [true, false] {
@@ -1609,8 +1626,9 @@ impl Qwen4Cuda {
             let n_state = r.usize()?;
             ensure!(n_state == self.checkpoint_capacity(), "checkpoint state is {n_state} bytes, this engine needs {}", self.checkpoint_capacity());
             let state = r.bytes(n_state)?.to_vec();
+            ensure!(state.len() <= stage.len(), "checkpoint state {} > stage {}", state.len(), stage.len());
             let buf = DeviceBuffer::alloc(&self.ctx, state.len())?;
-            self.write_device(buf.ptr(), &state)?;
+            self.write_device(&mut stage, buf.ptr(), &state)?;
             let (key_ids, ck) = if which { (&mut self.prefix.keys.boundary, &mut self.prefix.boundary) } else { (&mut self.prefix.keys.end, &mut self.prefix.end) };
             key_ids.clear();
             key_ids.extend_from_slice(&cids);

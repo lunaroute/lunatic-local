@@ -3162,12 +3162,32 @@ impl CudaEngine {
         }
     }
 
+    pub fn engine_name(&self) -> &'static str {
+        match self {
+            Self::InklingTp1(_) | Self::InklingTpN(_) => "Inkling 2",
+            Self::Qwen4Tp1 { .. } => "Qwen4",
+            Self::Qwen4Tp2(_) => "Qwen4 TP=2",
+            Self::Qwen4Pp(_) => "Qwen4 PP",
+            Self::FlintTp1(_) | Self::FlintTp2(_) => "Flint",
+            Self::Glimmer(_) | Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => "Glimmer",
+            Self::Qwen35Tp1 { .. } | Self::Qwen35Tp2(_) => "Qwen3.5",
+        }
+    }
+
     /// `serve --kv-snapshot`: dump the live conversation. Only the GGUF Qwen4 `TP = 1` engine
     /// persists state; every other engine returns `false`.
     pub fn save_kv_snapshot(&mut self) -> Result<bool> {
         match self {
             Self::Qwen4Tp1 { runner, .. } => runner.save_kv_snapshot(),
-            _ => Ok(false),
+            other => {
+                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if crate::kv_snapshot::env_path(Path::new("")).is_some()
+                    && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!("lunatic-local serve: kv snapshot ignored: {} does not support snapshots", other.engine_name());
+                }
+                Ok(false)
+            }
         }
     }
 

@@ -18,7 +18,7 @@ use crate::qsc_cuda::{qsc_pdl_enabled, stream_bytes_per_block, QscLinear, QscMoe
 use crate::qwen35::{read_nvfp4_expert_scales, read_nvfp4_scalar_scale, scales_match};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, copy_dtoh_raw_async, copy_htod_raw_async, copy_uva_async, host_kv_budget_bytes_net, Context, Device, DeviceBuffer, Event,
+    copy_dtod_async, copy_uva_async, host_kv_budget_bytes_net, Context, Device, DeviceBuffer, Event,
     GraphExec, HostKvMode, HostMappedBuffer, Kernels, KvBuf, LaunchConfig, MemBuffer, Sm, Stream,
 };
 use crate::tp::{PpLink, PpLinkEnd, PpPleComm, PpPleEndpoint, Tp2Comm, Tp4Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
@@ -5311,9 +5311,10 @@ impl Qwen4Cuda {
         }
     }
 
-    /// (index-pool row bytes, hidden bytes, MTP-current) for the live `[0..len)` rows.
-    fn kv_snapshot_geometry(&self, len: usize) -> (usize, usize, bool, usize) {
-        let mtp_ok = self.has_mtp && self.mtp_kv_len == len && !self.skip_r1_mtp();
+    /// (index-pool row bytes, hidden bytes, MTP-current, tail base) for rows `[0..len)`. The MTP
+    /// length is a parameter so a restore sizes the file from the file, not the engine's pre-restore state.
+    fn kv_snapshot_geometry(&self, len: usize, mtp_kv_len: usize) -> (usize, usize, bool, usize) {
+        let mtp_ok = self.has_mtp && mtp_kv_len == len && !self.skip_r1_mtp();
         (
             self.full_cfg.idx_head_dim as usize * 2,
             self.full_cfg.hc_dim() as usize * 4,
@@ -5322,19 +5323,31 @@ impl Qwen4Cuda {
         )
     }
 
-    /// Device bytes -> host. Synchronizes, so callers batch large regions (one per layer).
-    fn read_device(&self, src: u64, bytes: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; bytes.max(1)];
-        unsafe { copy_dtoh_raw_async(buf.as_mut_ptr(), src, buf.len(), &self.stream)? };
-        self.stream.synchronize()?;
-        Ok(buf)
+    /// Pinned staging for snapshot copies, sized to the largest region of one save or restore.
+    fn kv_snapshot_stage(&self, len: usize) -> Result<HostMappedBuffer> {
+        let bytes = (len * self.kv_tok_bytes)
+            .max(len * self.mtp_kv_tok_bytes)
+            .max(self.gdn_state_bytes)
+            .max(16);
+        HostMappedBuffer::alloc_zeroed(&self.ctx, bytes)
     }
 
-    /// Copy a host range into a device range.
-    fn write_device(&self, dst: u64, src: &[u8]) -> Result<()> {
-        ensure!(dst > 0 && !src.is_empty(), "kv snapshot write of {} bytes to {dst:#x}", src.len());
-        unsafe { copy_htod_raw_async(dst, src.as_ptr(), src.len(), &self.stream)? };
-        Ok(())
+    /// Copy `bytes` from any device or UVA-mapped host address into the pinned stage.
+    /// `cuMemcpyAsync` accepts every pointer kind (`KvBuf` may be VRAM or host RAM under `--host-kv`).
+    fn read_device<'a>(&self, stage: &'a HostMappedBuffer, src: u64, bytes: usize) -> Result<&'a [u8]> {
+        ensure!(bytes <= stage.len(), "stage {} < {bytes}", stage.len());
+        copy_uva_async(stage.ptr(), src, bytes.max(1), &self.stream)?;
+        self.stream.synchronize()?;
+        Ok(&stage.host_slice()[..bytes])
+    }
+
+    /// Copy `src` from the pinned stage into any device or UVA-mapped host address.
+    fn write_device(&self, stage: &mut HostMappedBuffer, dst: u64, src: &[u8]) -> Result<()> {
+        ensure!(src.len() <= stage.len(), "stage {} < {}", stage.len(), src.len());
+        stage.host_slice_mut()[..src.len()].copy_from_slice(src);
+        // The stage is reused by the next region, so the DMA must finish before it is overwritten.
+        copy_uva_async(dst, stage.ptr(), src.len(), &self.stream)?;
+        self.stream.synchronize()
     }
 
     /// One anchor per kind in eviction-priority order, newest first. Every anchor's KV is the
@@ -5376,18 +5389,18 @@ impl Qwen4Cuda {
     }
 
     /// Append anchor slot `si`'s state in host-slot layout `[gdn | gconv | pconv | mtp_h | idx_tail]`.
-    fn kv_snapshot_write_anchor(&mut self, w: &mut Writer, si: usize, has_aux: bool) -> Result<()> {
+    fn kv_snapshot_write_anchor(&mut self, stage: &HostMappedBuffer, w: &mut Writer, si: usize, has_aux: bool) -> Result<()> {
         let hc_bytes = self.full_cfg.hc_dim() as usize * 4;
         let idx_tail_bytes = self.n_qsa_total.max(1) * 4 * self.full_cfg.idx_head_dim as usize * 2;
         match &self.prefix_slots[si].storage {
             Q4AnchorStorage::Vram { d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail } => {
-                w.bytes(&self.read_device(d_gdn.ptr(), self.gdn_state_bytes)?);
-                w.bytes(&self.read_device(d_gconv.ptr(), self.gdn_conv_bytes)?);
-                w.bytes(&self.read_device(d_pconv.ptr(), self.ple_conv_bytes)?);
+                w.bytes(self.read_device(&stage, d_gdn.ptr(), self.gdn_state_bytes)?);
+                w.bytes(self.read_device(&stage, d_gconv.ptr(), self.gdn_conv_bytes)?);
+                w.bytes(self.read_device(&stage, d_pconv.ptr(), self.ple_conv_bytes)?);
                 if has_aux {
-                    w.bytes(&self.read_device(d_mtp_h.ptr(), hc_bytes)?);
+                    w.bytes(self.read_device(&stage, d_mtp_h.ptr(), hc_bytes)?);
                 }
-                w.bytes(&self.read_device(d_idx_tail.ptr(), idx_tail_bytes)?);
+                w.bytes(self.read_device(&stage, d_idx_tail.ptr(), idx_tail_bytes)?);
             }
             Q4AnchorStorage::Host { buf } => {
                 let s = buf.as_ref().context("host anchor slot missing buffer")?.host_slice();
@@ -5408,6 +5421,7 @@ impl Qwen4Cuda {
     /// `has_aux`) into prefix slot `si`, VRAM or host storage alike.
     fn kv_snapshot_write_anchor_slot(
         &mut self,
+        stage: &mut HostMappedBuffer,
         si: usize,
         has_aux: bool,
         tail_base: usize,
@@ -5415,7 +5429,6 @@ impl Qwen4Cuda {
     ) -> Result<()> {
         let hc_bytes = self.full_cfg.hc_dim() as usize * 4;
         let idx_tail_bytes = self.n_qsa_total.max(1) * 4 * self.full_cfg.idx_head_dim as usize * 2;
-        let total = self.q4_anchor_host_offsets().5;
         let mut cur = 0usize;
         let mut next = |n: usize| -> &[u8] {
             let s = &state[cur..cur + n];
@@ -5428,30 +5441,35 @@ impl Qwen4Cuda {
         let mtp_h = next(if has_aux { hc_bytes } else { 0 });
         let tail = next(idx_tail_bytes);
         ensure!(cur == state.len(), "anchor state is {} bytes, layout needs {cur}", state.len());
-        let (d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail) = match &mut self.prefix_slots[si].storage {
-            Q4AnchorStorage::Vram { d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail } => (
-                d_gdn.ptr(),
-                d_gconv.ptr(),
-                d_pconv.ptr(),
-                d_mtp_h.ptr(),
-                d_idx_tail.ptr(),
-            ),
-            Q4AnchorStorage::Host { buf } => {
-                if buf.is_none() {
-                    *buf = Some(HostMappedBuffer::alloc_zeroed(&self.ctx, total)?);
-                }
-                let base = buf.as_ref().unwrap().ptr();
-                let (gdn, gconv, pconv, mtp_h, tail, _) = self.q4_anchor_host_offsets();
-                (base + gdn as u64, base + gconv as u64, base + pconv as u64, base + mtp_h as u64, base + tail as u64)
+        let host_offsets = self.q4_anchor_host_offsets();
+        let ptrs = match &self.prefix_slots[si].storage {
+            Q4AnchorStorage::Vram { d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail } => {
+                Some((d_gdn.ptr(), d_gconv.ptr(), d_pconv.ptr(), d_mtp_h.ptr(), d_idx_tail.ptr()))
             }
+            Q4AnchorStorage::Host { .. } => None,
         };
-        self.write_device(d_gdn, gdn)?;
-        self.write_device(d_gconv, gconv)?;
-        self.write_device(d_pconv, pconv)?;
-        if has_aux {
-            self.write_device(d_mtp_h, mtp_h)?;
+        if let Some((d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail)) = ptrs {
+            self.write_device(stage, d_gdn, gdn)?;
+            self.write_device(stage, d_gconv, gconv)?;
+            self.write_device(stage, d_pconv, pconv)?;
+            if has_aux {
+                self.write_device(stage, d_mtp_h, mtp_h)?;
+            }
+            self.write_device(stage, d_idx_tail, tail)?;
+        } else if let Q4AnchorStorage::Host { buf } = &mut self.prefix_slots[si].storage {
+            let (gdn_off, gconv_off, pconv_off, mtp_off, tail_off, total) = host_offsets;
+            if buf.is_none() {
+                *buf = Some(HostMappedBuffer::alloc_zeroed(&self.ctx, total)?);
+            }
+            let h = buf.as_mut().unwrap().host_slice_mut();
+            h[gdn_off..gdn_off + gdn.len()].copy_from_slice(gdn);
+            h[gconv_off..gconv_off + gconv.len()].copy_from_slice(gconv);
+            h[pconv_off..pconv_off + pconv.len()].copy_from_slice(pconv);
+            if has_aux {
+                h[mtp_off..mtp_off + mtp_h.len()].copy_from_slice(mtp_h);
+            }
+            h[tail_off..tail_off + tail.len()].copy_from_slice(tail);
         }
-        self.write_device(d_idx_tail, tail)?;
         self.prefix_slots[si].tail_base_slot = tail_base as u32;
         Ok(())
     }
@@ -5469,8 +5487,10 @@ impl Qwen4Cuda {
         }
         let header = self.kv_snapshot_header(ident);
         let anchors = self.kv_snapshot_anchor_slots();
-        let (idx_hd_bytes, hc_bytes, mtp_ok, tail_base) = self.kv_snapshot_geometry(len);
+        let (idx_hd_bytes, hc_bytes, mtp_ok, tail_base) = self.kv_snapshot_geometry(len, self.mtp_kv_len);
+        ensure!(!mtp_ok || self.d_mtp_kv_cache.is_some(), "MTP KV cache missing for an MTP snapshot");
         let (trunk_layers, aux_layers) = q4_qsa_layer_ranges(self.n_qsa_trunk, self.n_qsa_total, true, mtp_ok);
+        let stage = self.kv_snapshot_stage(len)?;
         self.ctx.bind()?;
         let mut w = Writer::new(&header);
         w.usize(len);
@@ -5480,26 +5500,26 @@ impl Qwen4Cuda {
         let kv_layer = self.ctx_cap * self.kv_tok_bytes;
         for l in 0..self.n_qsa_trunk {
             let src = self.d_kv_cache.ptr() + (l * kv_layer) as u64;
-            w.bytes(&self.read_device(src, len * self.kv_tok_bytes)?);
+            w.bytes(self.read_device(&stage, src, len * self.kv_tok_bytes)?);
         }
         if mtp_ok {
             if let Some(mtp_kv) = &self.d_mtp_kv_cache {
-                w.bytes(&self.read_device(mtp_kv.ptr(), len * self.mtp_kv_tok_bytes)?);
+                w.bytes(self.read_device(&stage, mtp_kv.ptr(), len * self.mtp_kv_tok_bytes)?);
             }
         }
         let pool_layer = self.ctx_cap / 4 * idx_hd_bytes;
         let ring_layer = IDX_RAW_RING * idx_hd_bytes;
         for l in trunk_layers.clone().chain(aux_layers.clone()) {
-            w.bytes(&self.read_device(self.d_idx_pool.ptr() + (l * pool_layer) as u64, (len / 4) * idx_hd_bytes)?);
+            w.bytes(self.read_device(&stage, self.d_idx_pool.ptr() + (l * pool_layer) as u64, (len / 4) * idx_hd_bytes)?);
             let tail = self.d_idx_raw.ptr() + (l * ring_layer + tail_base * idx_hd_bytes) as u64;
-            w.bytes(&self.read_device(tail, 4 * idx_hd_bytes)?);
+            w.bytes(self.read_device(&stage, tail, 4 * idx_hd_bytes)?);
         }
         let live = self.live_slot;
-        w.bytes(&self.read_device(self.d_gdn_state.ptr() + (live * self.gdn_state_bytes) as u64, self.gdn_state_bytes)?);
-        w.bytes(&self.read_device(self.d_gdn_conv.ptr() + (live * self.gdn_conv_bytes) as u64, self.gdn_conv_bytes)?);
-        w.bytes(&self.read_device(self.d_ple_conv.ptr() + (live * self.ple_conv_bytes) as u64, self.ple_conv_bytes)?);
+        w.bytes(self.read_device(&stage, self.d_gdn_state.ptr() + (live * self.gdn_state_bytes) as u64, self.gdn_state_bytes)?);
+        w.bytes(self.read_device(&stage, self.d_gdn_conv.ptr() + (live * self.gdn_conv_bytes) as u64, self.gdn_conv_bytes)?);
+        w.bytes(self.read_device(&stage, self.d_ple_conv.ptr() + (live * self.ple_conv_bytes) as u64, self.ple_conv_bytes)?);
         if mtp_ok {
-            w.bytes(&self.read_device(self.scratch.d_mtp_h_in.ptr(), hc_bytes)?);
+            w.bytes(self.read_device(&stage, self.scratch.d_mtp_h_in.ptr(), hc_bytes)?);
         }
         w.usize(anchors.len());
         for &si in &anchors {
@@ -5511,7 +5531,7 @@ impl Qwen4Cuda {
             w.u64(self.prefix_slots[si].tail_base_slot as u64);
             w.usize(a.tokens.len());
             w.tokens(&a.tokens);
-            self.kv_snapshot_write_anchor(&mut w, si, a.has_aux)?;
+            self.kv_snapshot_write_anchor(&stage, &mut w, si, a.has_aux)?;
             eprintln!("Qwen4: kv snapshot anchor {:?} @{} tokens", a.kind, a.tokens.len());
         }
         let bytes = w.finish();
@@ -5572,33 +5592,34 @@ impl Qwen4Cuda {
             "bank holds {len} tokens with {mtp_kv_len} MTP rows (ctx {})",
             self.ctx_cap
         );
+        ensure!(!self.has_mtp || mtp_kv_len == 0 || mtp_kv_len == len, "MTP rows {mtp_kv_len} of {len}");
         let tokens = r.tokens(len)?;
-        let (idx_hd_bytes, hc_bytes, mtp_ok, tail_base) = self.kv_snapshot_geometry(len);
-        let mtp_ok = mtp_ok && mtp_kv_len == len;
+        let (idx_hd_bytes, hc_bytes, mtp_ok, tail_base) = self.kv_snapshot_geometry(len, mtp_kv_len);
         let (trunk_layers, aux_layers) = q4_qsa_layer_ranges(self.n_qsa_trunk, self.n_qsa_total, true, mtp_ok);
         let pool_blocks = len / 4;
+        let mut stage = self.kv_snapshot_stage(len)?;
         self.reset_live()?;
         let kv_layer = self.ctx_cap * self.kv_tok_bytes;
         for l in 0..self.n_qsa_trunk {
             let dst = self.d_kv_cache.ptr() + (l * kv_layer) as u64;
-            self.write_device(dst, r.bytes(len * self.kv_tok_bytes)?)?;
+            self.write_device(&mut stage, dst, r.bytes(len * self.kv_tok_bytes)?)?;
         }
         if mtp_ok {
             let dst = self.d_mtp_kv_cache.as_ref().context("MTP KV missing")?.ptr();
-            self.write_device(dst, r.bytes(len * self.mtp_kv_tok_bytes)?)?;
+            self.write_device(&mut stage, dst, r.bytes(len * self.mtp_kv_tok_bytes)?)?;
         }
         let pool_layer = self.ctx_cap / 4 * idx_hd_bytes;
         let ring_layer = IDX_RAW_RING * idx_hd_bytes;
         for l in trunk_layers.clone().chain(aux_layers.clone()) {
-            self.write_device(self.d_idx_pool.ptr() + (l * pool_layer) as u64, r.bytes(pool_blocks * idx_hd_bytes)?)?;
+            self.write_device(&mut stage, self.d_idx_pool.ptr() + (l * pool_layer) as u64, r.bytes(pool_blocks * idx_hd_bytes)?)?;
             let tail = self.d_idx_raw.ptr() + (l * ring_layer + tail_base * idx_hd_bytes) as u64;
-            self.write_device(tail, r.bytes(4 * idx_hd_bytes)?)?;
+            self.write_device(&mut stage, tail, r.bytes(4 * idx_hd_bytes)?)?;
         }
-        self.write_device(self.d_gdn_state.ptr(), r.bytes(self.gdn_state_bytes)?)?;
-        self.write_device(self.d_gdn_conv.ptr(), r.bytes(self.gdn_conv_bytes)?)?;
-        self.write_device(self.d_ple_conv.ptr(), r.bytes(self.ple_conv_bytes)?)?;
+        self.write_device(&mut stage, self.d_gdn_state.ptr(), r.bytes(self.gdn_state_bytes)?)?;
+        self.write_device(&mut stage, self.d_gdn_conv.ptr(), r.bytes(self.gdn_conv_bytes)?)?;
+        self.write_device(&mut stage, self.d_ple_conv.ptr(), r.bytes(self.ple_conv_bytes)?)?;
         if mtp_ok {
-            self.write_device(self.scratch.d_mtp_h_in.ptr(), r.bytes(hc_bytes)?)?;
+            self.write_device(&mut stage, self.scratch.d_mtp_h_in.ptr(), r.bytes(hc_bytes)?)?;
         }
         self.stream.synchronize()?;
         self.tok_hist = tokens;
@@ -5618,7 +5639,9 @@ impl Qwen4Cuda {
                 4 => AnchorKind::PinnedBase,
                 k => bail!("anchor kind {k}"),
             };
-            let has_aux = r.bool()? && mtp_ok;
+            // Size the anchor state from the file's own flag; aux is only usable when the MTP rows were restored.
+            let has_aux_file = r.bool()?;
+            let has_aux = has_aux_file && mtp_ok;
             let session = r.u64()?;
             let session_key = (session != 0).then_some(session);
             // Anchor tick only ordered the save; `commit_save` stamps the restored anchor afresh.
@@ -5629,7 +5652,7 @@ impl Qwen4Cuda {
             let atokens = r.tokens(tok_len)?;
             let anchor_state = r.bytes(
                 self.gdn_state_bytes + self.gdn_conv_bytes + self.ple_conv_bytes
-                    + if has_aux { hc_bytes } else { 0 }
+                    + if has_aux_file { hc_bytes } else { 0 }
                     + self.n_qsa_total.max(1) * 4 * idx_hd_bytes,
             )?.to_vec();
             if !self.tok_hist.starts_with(&atokens) {
@@ -5656,7 +5679,7 @@ impl Qwen4Cuda {
                     }
                 }
             }
-            self.kv_snapshot_write_anchor_slot(plan.anchor_slot, has_aux, tail_base, &anchor_state)?;
+            self.kv_snapshot_write_anchor_slot(&mut stage, plan.anchor_slot, has_aux, tail_base, &anchor_state)?;
             self.prefix_index.commit_save(
                 &plan,
                 &self.tok_hist[..tok_len],

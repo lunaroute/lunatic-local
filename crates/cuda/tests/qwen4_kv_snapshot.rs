@@ -20,6 +20,18 @@ fn open(gguf: &Path, ctx: usize) -> Result<CudaEngine> {
     CudaEngine::open_auto(gguf, None, ctx, 512, cuda::CudaOpts::fast(false), 1, 1, Some("0"))
 }
 
+/// Same checkpoint with the inline MTP head loaded (`blk.N.nextn` or a sibling `MTP/mtp-*.gguf`),
+/// which keeps auxiliary MTP KV rows beside the trunk KV.
+fn open_with_mtp(gguf: &Path) -> Result<CudaEngine> {
+    // The engine prefers an auto-discovered DFlash drafter over the MTP head; ask for the head.
+    unsafe { std::env::set_var("LUNATIC_NO_DFLASH", "1") };
+    let eng = CudaEngine::open_auto(gguf, None, CTX, 512, cuda::CudaOpts::fast(true), 1, 1, Some("0"));
+    unsafe { std::env::remove_var("LUNATIC_NO_DFLASH") };
+    let eng = eng?;
+    assert!(eng.has_mtp(), "set QWEN4_GGUF_PATH to a checkpoint with an MTP head");
+    Ok(eng)
+}
+
 /// A ~600-token prompt of numbered lines: long enough for anchors, not degenerate for greedy decode.
 fn prompt(gguf: &Path) -> Result<Vec<u32>> {
     let g = gguf::Gguf::open(gguf)?;
@@ -144,6 +156,31 @@ fn gguf_kv_snapshot_round_trip_restores_conversation() -> Result<()> {
             &out_b4[..out_b4.len().min(8)]
         );
     }
+    Ok(())
+}
+
+/// Inline-MTP engines keep MTP KV rows beside the trunk rows; a snapshot written from one must
+/// restore into one (the layout comes from the file, not the engine's pre-restore state).
+#[test]
+#[ignore = "requires CUDA GPU and QWEN4_GGUF_PATH checkpoint with an MTP head"]
+fn gguf_kv_snapshot_round_trip_with_inline_mtp() -> Result<()> {
+    let c = case()?;
+    let t1 = prompt(&c.gguf)?;
+    let (ids4, out_a4) = {
+        let mut eng = open_with_mtp(&c.gguf)?;
+        let ids4 = run_three_turns(&mut eng, &c.gguf, &t1)?;
+        let out = generate(&mut eng, &ids4, 16)?;
+        (ids4, out)
+    };
+    let mut eng = open_with_mtp(&c.gguf)?;
+    let ids4_b = run_three_turns(&mut eng, &c.gguf, &t1)?;
+    assert_eq!(ids4_b, ids4);
+    assert!(eng.save_kv_snapshot()?, "a populated MTP conversation must save");
+    eng.reset()?;
+    assert!(eng.restore_kv_snapshot()?, "an MTP snapshot must restore into an MTP engine");
+    assert!(eng.reusable_prefix_len(&ids4) > 0, "the next turn must reuse the saved conversation");
+    let out_b4 = generate(&mut eng, &ids4, 16)?;
+    assert_eq!(out_a4, out_b4, "restored continuation differs at {:?}", first_diff(&out_a4, &out_b4));
     Ok(())
 }
 
