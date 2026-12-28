@@ -1,7 +1,8 @@
 #version 450
 // Hardware INT8 WMMA (VK_KHR_cooperative_matrix 16x16x16 s8xs8->s32, AMD RDNA 3 / 3.5 Wave32)
-// tiled GEMM for all 5 K-quant dense formats (Q2_K=2, Q3_K=3, Q4_K=5, Q5_K=6, Q6_K=7) plus
-// Q8_0 (0: int8 codes `[row][k/32][32]` + F16 scale per 32-block, the VisionEncoder projector weights).
+// tiled GEMM for all 5 K-quant dense formats (Q2_K=2, Q3_K=3, Q4_K=5, Q5_K=6, Q6_K=7), Q8_0
+// (0: int8 codes `[row][k/32][32]` + F16 scale per 32-block) and IQ4_XS (8: 4-bit LUT codes, per
+// 256-block 8 B params = f16 d | u16 scales_h | u32 scales_l, per-32-block scale `d*(sc-32)`).
 // Accelerates both prefill KQ attention layers AND the 201,024-row Q6_K lm_head in PLD / ragged prefill!
 // Tile: BN=64 rows x BM=64 tokens, BK=32 (1 sub-block = 2 WMMA K-steps).
 // 128 threads (4 Wave32 subgroups in 2x2 grid) + GRP=4 L2 swizzle + sh_c[32][65] coalesced epilogue.
@@ -63,6 +64,18 @@ void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
     }
 }
 
+const int IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+);
+// Map the 4 low nibbles of `nibs` (one per byte) through the IQ4_NL table into 4 packed int8.
+int iq4_pack4_nibbles(uint nibs) {
+    uint b0 = uint(IQ4NL[nibs & 0xFu]) & 0xFFu;
+    uint b1 = uint(IQ4NL[(nibs >> 8u) & 0xFu]) & 0xFFu;
+    uint b2 = uint(IQ4NL[(nibs >> 16u) & 0xFu]) & 0xFFu;
+    uint b3 = uint(IQ4NL[(nibs >> 24u) & 0xFu]) & 0xFFu;
+    return int(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+}
+
 ivec4 decode_kq_half(uint row, uint b, uint ib, uint lh) {
     uint cb = (row * pc.n_blocks + b) * CB;
     uint wj0 = lh * 4u;
@@ -70,6 +83,17 @@ ivec4 decode_kq_half(uint row, uint b, uint ib, uint lh) {
         // Q8_0: 32 signed int8 per block, 8 u32 words; `lh` picks the 16-byte half.
         uint off = ((row * pc.n_blocks + b) * 8u + ib) * 8u + lh * 4u;
         return ivec4(int(c.codes[off]), int(c.codes[off + 1u]), int(c.codes[off + 2u]), int(c.codes[off + 3u]));
+    } else if (FORMAT == 8u) {
+        // IQ4_XS: sub-block `ib` = 16 bytes (u32[4]) at `((row*n_blocks + b)*32 + ib*4)`; `lh` picks the
+        // low nibbles (weights 0..15) or high nibbles (weights 16..31), each mapped through IQ4_NL.
+        uint woff = (row * pc.n_blocks + b) * 32u + ib * 4u;
+        uint sh = lh * 4u;
+        return ivec4(
+            iq4_pack4_nibbles((c.codes[woff] >> sh) & 0x0F0F0F0Fu),
+            iq4_pack4_nibbles((c.codes[woff + 1u] >> sh) & 0x0F0F0F0Fu),
+            iq4_pack4_nibbles((c.codes[woff + 2u] >> sh) & 0x0F0F0F0Fu),
+            iq4_pack4_nibbles((c.codes[woff + 3u] >> sh) & 0x0F0F0F0Fu)
+        );
     } else if (FORMAT == 5u) {
         uint q4 = ((cb + (ib >> 1u) * 32u) >> 4u) + lh;
         uint sh = (ib & 1u) * 4u;
@@ -141,6 +165,16 @@ void decode_kq_scales(uint row, uint b, uint ib, out float s0, out float s1) {
     if (FORMAT == 0u) {
         // Q8_0: signed codes, no min term (`s1`), and the non-split epilogue still forms `m * asum`.
         s0 = h16_at(2u * ((row * pc.n_blocks + b) * 8u + ib));
+        s1 = 0.0;
+    } else if (FORMAT == 8u) {
+        // IQ4_XS: params per 256-block = f16 d | u16 scales_h | u32 scales_l; 6-bit per-32-block scale.
+        uint off = (row * pc.n_blocks + b) * 8u;
+        float d = h16_at(off);
+        uint scales_h = p.params[(off + 2u) >> 2u] >> (((off + 2u) & 2u) * 8u);
+        uint scales_l = p.params[(off + 4u) >> 2u];
+        uint ls_low = (scales_l >> (8u * (ib / 2u) + 4u * (ib % 2u))) & 0xFu;
+        uint ls = ls_low | (((scales_h >> (2u * ib)) & 3u) << 4u);
+        s0 = d * (float(ls) - 32.0);
         s1 = 0.0;
     } else if (FORMAT == 5u || FORMAT == 6u) {
         float d = h16_at(pb);
@@ -217,7 +251,7 @@ void main() {
     uint row_half = lane >> 4u;
 
     bool has_asum = (FORMAT == 2u || FORMAT == 5u || FORMAT == 6u);
-    if (FORMAT == 0u && t < 64u) { sh_asum[t] = 0.0; } // signed codes: the `m * asum` term is identically 0
+    if ((FORMAT == 0u || FORMAT == 8u) && t < 64u) { sh_asum[t] = 0.0; } // signed codes (Q8_0 / IQ4_XS): no `m * asum` term
     bool split_halves = (FORMAT == 2u || FORMAT == 3u || FORMAT == 7u);
 
     float s00[8], s01[8], s10[8], s11[8];

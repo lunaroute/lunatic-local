@@ -325,10 +325,14 @@ pub fn pipe_gemm_kq(
         quant::Canonical::Q5K => (6, 160, 16),
         quant::Canonical::Q6K => (7, 192, 18),
         quant::Canonical::Q8 => (0, 32, 2),
+        quant::Canonical::Iq4Xs => (8, 128, 8),
         other => anyhow::bail!("pipe_gemm_kq: unsupported format {other:?}"),
     };
-    // Q8_0 (FORMAT 0) only exists in the Wave32 WMMA kernel.
-    anyhow::ensure!(canon != quant::Canonical::Q8 || gpu.coop_mat_i8_rdna3, "pipe_gemm_kq: Q8_0 weights require RDNA int8 WMMA");
+    // Q8_0 (FORMAT 0) and IQ4_XS (FORMAT 8) only exist in the Wave32 int8 WMMA kernel.
+    anyhow::ensure!(
+        !matches!(canon, quant::Canonical::Q8 | quant::Canonical::Iq4Xs) || gpu.coop_mat_i8_rdna3,
+        "pipe_gemm_kq: {canon:?} weights require RDNA int8 WMMA"
+    );
     if gpu.coop_mat_i8_rdna3 {
         gpu.new_pipe_sg(GEMM_KQ_WMMA_SPV, &[codes, params, q8, sa, out], 16, 128, &[(0, fmt), (1, cb), (2, pb)], Some(32))
     } else {

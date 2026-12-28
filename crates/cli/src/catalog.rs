@@ -146,9 +146,10 @@ pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 
 // The general TP=1 engine remains available for mixed quantizations.
 const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x", "nvidia-ampere"];
-// Linux Vulkan `GlimmerGpu` prefills through `pipe_gemm_kq`, which accepts only the K-quants
-// (Q2_K..Q6_K, including mixed K_M files). IQ*/Q8 remain CUDA/Apple-only. Intel Xe3 verified on
-// Q4_K and mixed Q3_K_M.
+// Linux Vulkan `GlimmerGpu` prefills through `pipe_gemm_kq` (`gemm_kq_wmma.comp`). The K-quants
+// (Q2_K..Q6_K, including mixed K_M files) also run on Intel Xe3 through the dp4a fallback; Q8_0
+// and IQ4_XS need RDNA3/3.5 int8 WMMA (`coop_mat_i8_rdna3`), so they are listed for AMD only.
+// Other IQ*/low-bit formats remain CUDA/Apple-only.
 const GLIMMER_K_QUANT_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-blackwell",
@@ -158,6 +159,15 @@ const GLIMMER_K_QUANT_HW: &[&str] = &[
     "amd-rdna-apu",
     "amd-rdna-dgpu",
     "intel-arc",
+];
+const GLIMMER_VK_INT8_HW: &[&str] = &[
+    "apple-silicon",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
 ];
 
 // Hy-MT3-1.8B: native Metal on Apple Silicon, native Vulkan WMMA on AMD RDNA / Intel Arc, plus the
@@ -186,6 +196,9 @@ const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
 }
 const fn glimmer_k_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
     glimmer_profile_hw(name, weights_gib, GLIMMER_K_QUANT_HW)
+}
+const fn glimmer_int8_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
+    glimmer_profile_hw(name, weights_gib, GLIMMER_VK_INT8_HW)
 }
 
 // FP16 K + V, two 128-wide KV heads. For `slots > 1` on CUDA TP=1, `GlimmerCuda` retains the C=1
@@ -1007,7 +1020,7 @@ pub const MODELS: &[ModelSpec] = &[
             hardware_ids: GLIMMER_K_QUANT_HW,
             notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
         },
-        glimmer_profile("IQ4_XS", 14.18),
+        glimmer_int8_profile("IQ4_XS", 14.18),
         QuantEntry {
             name: "Q4_K",
             weights_gib: 14.61,
@@ -1027,7 +1040,7 @@ pub const MODELS: &[ModelSpec] = &[
         glimmer_k_profile("Q4_K_M", 15.78),
         glimmer_k_profile("Q5_K_M", 18.46),
         glimmer_k_profile("Q6_K", 21.30),
-        glimmer_profile("Q8_0", 27.58)],
+        glimmer_int8_profile("Q8_0", 27.58)],
     },
     ModelSpec {
         id: "flint-v1.1",
@@ -2021,7 +2034,8 @@ mod tests {
         let gl = MODELS.iter().find(|m| m.id == "muse-glimmer-1.5-30b").unwrap();
         for q in gl.quants {
             let is_k = matches!(q.name, "Q2_K" | "Q3_K_M" | "Q4_K" | "Q4_K_M" | "Q5_K_M" | "Q6_K");
-            assert_eq!(q.hardware_ids.contains(&"amd-rdna-apu"), is_k, "muse-glimmer-1.5-30b/{} AMD listing", q.name);
+            let is_vk_int8 = matches!(q.name, "Q8_0" | "IQ4_XS");
+            assert_eq!(q.hardware_ids.contains(&"amd-rdna-apu"), is_k || is_vk_int8, "muse-glimmer-1.5-30b/{} AMD listing", q.name);
             assert_eq!(q.hardware_ids.contains(&"intel-arc"), is_k, "muse-glimmer-1.5-30b/{} Intel listing", q.name);
         }
         let amd = render_catalog(&CatalogFilter {
