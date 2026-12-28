@@ -106,6 +106,10 @@ hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
 
 ---
 
+### Option C — Keep the Conversation Across Restarts (`--kv-snapshot`)
+
+Both Qwen4 engines on `GB10` save the active conversation's KV cache at `SIGTERM` and reload it at startup, so a restarted server (or a proxy `exclusive_pool` switch back) skips the cold re-prefill of the agent's history: `serve <gguf or hf dir> --ctx 16384 --kv-snapshot /dev/shm/q4.kv` (proxy: `kv_cache_dir` + `kv_cache: true`). Measured with `python3 scripts/bench_kv_snapshot.py --port 8081 --tokens 8000 --restart --snapshot /dev/shm/q4.kv`: GGUF `UD-IQ2_M` 7,841-token conversation `410.5 MiB` dumped in `353 ms`, restored in `236 ms`, next turn `cached_tokens=7759` in `0.49 s` (cold `2.9 s`); HF `NVFP4` 7,809 tokens `262.5 MiB` dumped in `266 ms`, restored in `192 ms`, identical retry `cached_tokens=7809` in `0.31 s`; greedy text matched the un-interrupted run on both. Details and limits (DFlash-2 drafter KV is not persisted; other CUDA engines log that the snapshot is ignored): [KV snapshot on GB10](../../docs/BENCHMARKS.md#kv-cache-snapshot-across-restarts-on-nvidia-dgx-spark---kv-snapshot-qwen4-35b-a3b-gguf-and-hf-nvfp4-on-gb10-cuda) and `AGENTS.md`.
+
 ## 4. Physical LPDDR5x Roofline & Per-Step Byte Accounting on DGX Spark (`GB10`)
 
 On `sparky1`, a dedicated 48-SM `uint4 __ldcs` streaming-read microbenchmark sustains **`233.5 GB/s` (`217.4 GiB/s`)** from unified LPDDR5x (`220.6 GB/s` `cuMemcpyDtoD` read+write). Counting exact per-step DRAM payload across the 40-layer trunk (`blk.0..blk.39`, excluding inline MTP `blk.40`), `8 / 256` active routed experts, screened 248,320-row `output.weight` (`54.5%` `Q8P` / `70.5%` `Q6KP`), `125.8 MB` 30-layer Gated-DeltaNet `[32, 128, 128]` FP32 recurrent state R+W, and `~30 MB` KV/activation R+W:
