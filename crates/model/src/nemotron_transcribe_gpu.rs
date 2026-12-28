@@ -23,7 +23,7 @@ use anyhow::{bail, ensure, Context as _, Result};
 use gguf::{Gguf, GgufType};
 use half::f16;
 use kernels::nemotron3_diar::{
-    diar_attn_rows, diar_push, pipe_diar_attn, pipe_diar_op, DIAR_OP_BIAS_ACT_F16,
+    diar_attn_rows, diar_push, pipe_diar_attn, pipe_diar_op, DiarMmL, DIAR_OP_BIAS_ACT_F16,
     DIAR_OP_BIAS_GELU_ERF_F16, DIAR_OP_QKV_ROPE_SPLIT, DIAR_WG_ELEMENTWISE, DIAR_WG_QKV_ROPE_SPLIT,
 };
 use kernels::nemotron_pee::{
@@ -228,14 +228,15 @@ fn elem_gx(cols: u32) -> u32 {
     (cols / 4).div_ceil(DIAR_WG_ELEMENTWISE)
 }
 
-fn push_mm<'a>(pipe: &'a Pipe, m: u32, n: u32, k: u32, ops: &mut Vec<PendingOp<'a>>) {
+fn push_mm<'a>(lay: DiarMmL, pipe: &'a Pipe, m: u32, n: u32, k: u32, ops: &mut Vec<PendingOp<'a>>) {
     let pc = PcQ4Mm { m, n, k, split_k: 1, hc: 1 };
-    let grid = pee_mm_grid(pee_mm_layout(), m, n);
+    let grid = pee_mm_grid(lay, m, n);
     ops.push(PendingOp { pipe, push: bytemuck::bytes_of(&pc).to_vec(), grid });
 }
 
 struct PeeGpu {
     pee_cfg: PeeConfig,
+    mm_lay: DiarMmL,
     diar_attn_rows: u32,
     // Pipelines first so they drop before the buffers they bind.
     asr_pipes: BranchPipes,
@@ -270,7 +271,7 @@ fn build_branch_pipes(
     w: &BranchW,
     is_asr: bool,
 ) -> Result<BranchPipes> {
-    let mm_lay = pee_mm_layout();
+    let mm_lay = pee_mm_layout(gpu);
     let mm = |w: &W16, x: usize, y: usize| -> Result<Pipe> {
         pipe_pee_mm(gpu, mm_lay, &keep[w.buf], &keep[x], &keep[y], &keep[dm])
     };
@@ -426,7 +427,7 @@ impl PeeGpu {
             gpu, &keep, dm, i_h, i_norm, i_big1, i_big2, i_q, i_k, i_v, i_attn_o, i_rope, i_zero_bias,
             i_in_diar, i_diar_save, &diar_w, false,
         )?;
-        let mm_lay = pee_mm_layout();
+        let mm_lay = pee_mm_layout(gpu);
         let mm = |w: &W16, x: usize, y: usize| -> Result<Pipe> {
             pipe_pee_mm(gpu, mm_lay, &keep[w.buf], &keep[x], &keep[y], &keep[dm])
         };
@@ -470,6 +471,7 @@ impl PeeGpu {
         };
         Ok(Self {
             pee_cfg,
+            mm_lay: pee_mm_layout(gpu),
             diar_attn_rows: diar_attn_rows(gpu),
             asr_pipes,
             diar_pipes,
@@ -513,7 +515,7 @@ impl PeeGpu {
         let h = cfg.n_heads as u32;
         let dh = cfg.head_dim as u32;
         let rot = cfg.rotary_dims as u32;
-        push_mm(&pipes.pre_proj, d, t_enc, (cfg.feat_in * cfg.subsampling_factor) as u32, ops);
+        push_mm(self.mm_lay, &pipes.pre_proj, d, t_enc, (cfg.feat_in * cfg.subsampling_factor) as u32, ops);
         ops.push(PendingOp {
             pipe: &pipes.embed_f32,
             push: pee_push(d, 0, 0, 0, 0, 0, 0.0, 0.0),
@@ -535,7 +537,7 @@ impl PeeGpu {
                 push: whisp_push(d, u32::from(l > 0), 0, 0, 0, 0, PEE_LN_EPS, 0.0),
                 grid: (t_enc, 1, 1),
             });
-            push_mm(&lp.qkv, 3 * d, t_enc, d, ops);
+            push_mm(self.mm_lay, &lp.qkv, 3 * d, t_enc, d, ops);
             if is_asr {
                 ops.push(PendingOp {
                     pipe: &lp.qkv_rope,
@@ -556,19 +558,19 @@ impl PeeGpu {
                 push: whisp_push(t_enc, h, 0, 0, 0, 0, 1.0 / (dh as f32).sqrt(), 0.0),
                 grid: (t_enc.div_ceil(attn_rows), h, 1),
             });
-            push_mm(&lp.out_proj, d, t_enc, d, ops);
+            push_mm(self.mm_lay, &lp.out_proj, d, t_enc, d, ops);
             ops.push(PendingOp {
                 pipe: &lp.ln2,
                 push: whisp_push(d, 1, 0, 0, 0, 0, PEE_LN_EPS, 0.0),
                 grid: (t_enc, 1, 1),
             });
-            push_mm(&lp.ff_in, ff, t_enc, d, ops);
+            push_mm(self.mm_lay, &lp.ff_in, ff, t_enc, d, ops);
             ops.push(PendingOp {
                 pipe: &lp.gelu,
                 push: diar_push(ff, t_enc, 0, 0, 0, 0, 0.0, 0.0),
                 grid: (elem_gx(ff), t_enc, 1),
             });
-            push_mm(&lp.ff_out, d, t_enc, ff, ops);
+            push_mm(self.mm_lay, &lp.ff_out, d, t_enc, ff, ops);
         }
         ops.push(PendingOp {
             pipe: &pipes.final_ln,
@@ -588,7 +590,7 @@ impl PeeGpu {
         let diar_d = self.pee_cfg.diar.d_model as u32;
         let n_spk = self.pee_cfg.num_speakers as u32;
         let d = self.pee_cfg.asr.d_model as u32;
-        push_mm(&self.head.enc_proj, hh, t_enc, diar_d, &mut ops);
+        push_mm(self.mm_lay, &self.head.enc_proj, hh, t_enc, diar_d, &mut ops);
         ops.push(PendingOp {
             pipe: &self.head.enc_bias,
             push: diar_push(hh, t_enc, 0, 0, 0, 0, 0.0, 0.0),
@@ -599,26 +601,26 @@ impl PeeGpu {
             push: whisp_push(t_enc, hh, 1, 1, 0, 0, 0.0, 0.0),
             grid: (hh.div_ceil(PEE_IM2COL_WG), t_enc, 1),
         });
-        push_mm(&self.head.conv, self.pee_cfg.upsample_factor as u32 * hh, t_enc, 3 * hh, &mut ops);
+        push_mm(self.mm_lay, &self.head.conv, self.pee_cfg.upsample_factor as u32 * hh, t_enc, 3 * hh, &mut ops);
         ops.push(PendingOp {
             pipe: &self.head.conv_bias,
             push: diar_push(self.pee_cfg.upsample_factor as u32 * hh, t_enc, 1, 0, 0, 0, 0.0, 0.0),
             grid: (elem_gx(self.pee_cfg.upsample_factor as u32 * hh), t_enc, 1),
         });
-        push_mm(&self.head.h2h, hh, t8, hh, &mut ops);
+        push_mm(self.mm_lay, &self.head.h2h, hh, t8, hh, &mut ops);
         ops.push(PendingOp {
             pipe: &self.head.h2h_bias,
             push: diar_push(hh, t8, 1, 0, 0, 0, 0.0, 0.0),
             grid: (elem_gx(hh), t8, 1),
         });
-        push_mm(&self.head.spks, n_spk, t8, hh, &mut ops);
+        push_mm(self.mm_lay, &self.head.spks, n_spk, t8, hh, &mut ops);
         ops.push(PendingOp {
             pipe: &self.head.fuse,
             push: pee_push(t_mel as u32, d, n_spk, 0, 0, 0, self.pee_cfg.speaker_activity_threshold, PEE_LN_EPS),
             grid: (t_enc, 1, 1),
         });
         let proj_d = self.pee_cfg.proj_dim as u32;
-        push_mm(&self.head.proj, proj_d, t_enc, d, &mut ops);
+        push_mm(self.mm_lay, &self.head.proj, proj_d, t_enc, d, &mut ops);
         ops.push(PendingOp {
             pipe: &self.head.proj_f32,
             push: pee_push(proj_d, 0, 0, 0, 0, 0, 0.0, 0.0),

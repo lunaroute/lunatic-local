@@ -28,12 +28,15 @@ pub const PEE_OP_F16_BIAS_TO_F32: u32 = 2;
 pub const PEE_ATTN_ROWS: u32 = 32;
 
 /// F16 GEMM tile layout for the PEE encoder: 64x64 non-swapped on Metal (`qwen4_mm.metal`),
-/// 64x128 swapped on Linux RDNA Wave32 WMMA (`qwen4_mm_f16_rne_wmma`).
-pub fn pee_mm_layout() -> DiarMmL {
+/// 64x128 swapped on Linux RDNA Wave32 WMMA (`qwen4_mm_f16_rne_wmma`), 64x64 non-swapped on
+/// Intel Xe2/Xe3 XMX (`qwen4_mm` `8x16x16` branch, wg 128).
+pub fn pee_mm_layout(gpu: &Gpu) -> DiarMmL {
     if cfg!(target_os = "macos") {
         DiarMmL { bm: 64, bn: 64, wg: 128, sg_m: 2, swap: false }
-    } else {
+    } else if gpu.coopmat.f16_m == 16 {
         DiarMmL { bm: 64, bn: 128, wg: 256, sg_m: 4, swap: true }
+    } else {
+        DiarMmL { bm: 64, bn: 64, wg: 128, sg_m: 4, swap: false }
     }
 }
 
@@ -97,25 +100,31 @@ pub fn pipe_pee_mm(gpu: &Gpu, l: DiarMmL, w: &Buf, x: &Buf, y: &Buf, dummy: &Buf
     }
     #[cfg(not(target_os = "macos"))]
     {
-        use crate::qwen4::{PcQ4Mm, Q4_MM_F16};
-        gpu.new_pipe_sg(
-            PEE_MM_RNE_SPV,
-            &[w, dummy, x, y, dummy, dummy],
-            std::mem::size_of::<PcQ4Mm>() as u32,
-            l.wg,
-            &[
-                (0, Q4_MM_F16),
-                (1, 1),
-                (2, 1),
-                (3, l.bm),
-                (4, l.bn),
-                (5, l.wg),
-                (6, 0),
-                (7, l.sg_m),
-                (8, u32::from(l.swap)),
-            ],
-            32,
-        )
+        use crate::qwen4::Q4_MM_F16;
+        if gpu.coopmat.f16_m == 16 {
+            use crate::qwen4::PcQ4Mm;
+            gpu.new_pipe_sg(
+                PEE_MM_RNE_SPV,
+                &[w, dummy, x, y, dummy, dummy],
+                std::mem::size_of::<PcQ4Mm>() as u32,
+                l.wg,
+                &[
+                    (0, Q4_MM_F16),
+                    (1, 1),
+                    (2, 1),
+                    (3, l.bm),
+                    (4, l.bn),
+                    (5, l.wg),
+                    (6, 0),
+                    (7, l.sg_m),
+                    (8, u32::from(l.swap)),
+                ],
+                32,
+            )
+        } else {
+            // Intel Xe2/Xe3 XMX `8x16x16` branch of `qwen4_mm`; it derives wg/sg_m itself.
+            crate::qwen4::pipe_q4_mm_acc(gpu, Q4_MM_F16, true, 1, l.bm, l.bn, false, w, dummy, x, y, dummy, dummy)
+        }
     }
 }
 

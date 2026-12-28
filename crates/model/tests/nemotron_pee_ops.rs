@@ -427,7 +427,7 @@ fn diar_upsample_matches_cpu() {
     run(&gpu, &xbias_pipe, &diar_push(C_IN as u32, T as u32, 0, 0, 0, 0, 0.0, 0.0), (1, T as u32, 1));
     let im2col = pipe_whisp_op(&gpu, WHISP_OP_IM2COL_F16, 256, &b_x, &b_im2col, &dm, &dm, &dm, &dm, &dm).unwrap();
     run(&gpu, &im2col, &whisp_push(T as u32, C_IN as u32, 1, 1, 0, 0, 0.0, 0.0), (1, T as u32, 1));
-    let lay = pee_mm_layout();
+    let lay = pee_mm_layout(&gpu);
     let gemm = pipe_pee_mm(&gpu, lay, &w, &b_im2col, &b_out, &dm).unwrap();
     let pc = PcQ4Mm { m: C_OUT as u32, n: T as u32, k: (3 * C_IN) as u32, split_k: 1, hc: 1 };
     run(&gpu, &gemm, bytemuck::bytes_of(&pc), pee_mm_grid(lay, C_OUT as u32, T as u32));
@@ -472,9 +472,9 @@ fn diar_upsample_matches_cpu() {
 fn pee_mm_rne_matches_cpu() {
     let Some(gpu) = try_gpu() else { return };
     let mut rng = Rng(61);
-    let lay = pee_mm_layout();
+    let lay = pee_mm_layout(&gpu);
     let dm = buf_zero(&gpu, 16);
-    for (m, n, k) in [(64usize, 20usize, 96usize), (8, 25, 192)] {
+    for (m, n, k) in [(64usize, 20usize, 96usize), (8, 25, 192), (192, 17, 1280), (64, 1, 512)] {
         let (bw, w) = buf_f16(&gpu, &rng.vec(m * k, -0.5, 0.5));
         let (bx, x) = buf_f16(&gpu, &rng.vec(n * k, -1.5, 1.5));
         let by = buf_zero(&gpu, n * m * 2);
