@@ -697,12 +697,18 @@ pub struct NemotronTranscribeGpu {
     pee: PeeGpu,
 }
 
+/// PEE encoder devices on Vulkan: Intel Arc XMX (`8x16x16`) and AMD RDNA Wave32 WMMA
+/// (`16x16x16`), both with the subgroup-size control the 32-lane kernels rely on.
+pub fn pee_device_ok(asr: bool, f16_m: u32) -> bool {
+    asr && matches!(f16_m, 8 | 16)
+}
+
 impl NemotronTranscribeGpu {
     pub fn load(gpu: &Gpu, path: &Path, enc_fmt: WeightFmt) -> Result<Self> {
         #[cfg(not(target_os = "macos"))]
         ensure!(
-            gpu.supports_asr() && gpu.coopmat.f16_m == 16,
-            "Nemotron 3.5 Transcribe on Vulkan requires AMD RDNA 3/3.5 Wave32 WMMA (16x16x16 F16 coopmat + subgroup size control)"
+            pee_device_ok(gpu.supports_asr(), gpu.coopmat.f16_m),
+            "Nemotron 3.5 Transcribe on Vulkan requires Intel Arc XMX (8x16x16) or AMD RDNA 3/3.5 Wave32 WMMA (16x16x16) F16 coopmat + subgroup size control"
         );
         ensure!(
             matches!(enc_fmt, WeightFmt::F16),
@@ -884,6 +890,15 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Write;
 
+    #[test]
+    fn pee_device_ok_accepts_rdna_and_intel_xmx_only() {
+        assert!(pee_device_ok(true, 16)); // AMD RDNA Wave32 16x16x16
+        assert!(pee_device_ok(true, 8)); // Intel Xe2/Xe3 XMX 8x16x16
+        assert!(!pee_device_ok(true, 0)); // no cooperative matrix
+        assert!(!pee_device_ok(false, 8)); // no subgroup-size control / ASR support
+        assert!(!pee_device_ok(false, 16));
+    }
+
     struct Rng(u64);
     impl Rng {
         fn next_u64(&mut self) -> u64 {
@@ -906,7 +921,7 @@ mod tests {
         match Gpu::new() {
             Ok(g) => {
                 #[cfg(not(target_os = "macos"))]
-                if !(g.supports_asr() && g.coopmat.f16_m == 16) {
+                if !pee_device_ok(g.supports_asr(), g.coopmat.f16_m) {
                     return None;
                 }
                 Some(g)

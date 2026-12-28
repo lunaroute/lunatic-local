@@ -15,9 +15,9 @@ use vk::{Buf, Gpu, Item};
 
 fn try_gpu() -> Option<Gpu> {
     match Gpu::new() {
-        Ok(g) if cfg!(target_os = "macos") || g.coopmat.f16_m == 16 => Some(g),
+        Ok(g) if cfg!(target_os = "macos") || model::nemotron_transcribe_gpu::pee_device_ok(g.supports_asr(), g.coopmat.f16_m) => Some(g),
         Ok(_) => {
-            eprintln!("skipping PEE op test: requires Apple Silicon Metal or AMD RDNA 3/3.5 Wave32 WMMA");
+            eprintln!("skipping PEE op test: requires Apple Silicon Metal, Intel Arc XMX or AMD RDNA 3/3.5 Wave32 WMMA");
             None
         }
         Err(e) => {
