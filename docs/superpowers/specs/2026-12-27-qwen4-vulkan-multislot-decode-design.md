@@ -104,8 +104,9 @@ On `Qwen4Gpu` (as implemented):
 - `prefill_ragged_slots(gpu, &[(slot, ids)]) -> Result<Vec<u32>>`: sequential per slot, returns each
   slot's first greedy token; clears the single-sequence bookkeeping afterwards so a later c=1 request
   never restores a stale prefix.
-- `step_decode_slots(gpu, slot_ids, toks, positions) -> Result<Vec<u32>>`: one `M = batch_m` graph
-  (`cmd_batch`, `m_lim = B`, padding rows repeat the last row and use a valid region) with the
+- `step_decode_slots(gpu, slot_ids, toks, positions) -> Result<Vec<u32>>`: the smallest recorded trunk
+  graph that fits the active rows (`cmd_m1` for B=1, `cmd_m2` for B<=2, `cmd_m4` for B<=4, else
+  `cmd_batch` M=8; `m_lim = B`, padding rows repeat the last row and use a valid region) with the
   multislot frame, per-row PLE rows from each slot's own history, greedy argmax per row.
 
 In `serve`: the Inkling batched loop was extracted into `drive_batched_slots` (`BatchedSlotCall`
