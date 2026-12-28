@@ -492,7 +492,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, DFlash2, mmap PLE",
+        features: "vision, DFlash2, mmap PLE, Linux Vulkan --slots N concurrent greedy decode (M=B rows; sampled/multimodal use c=1)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",

@@ -156,8 +156,9 @@ KEY `serve` OPTIONS:
   --host <IP>                     Bind IP address [default: 127.0.0.1]
   --port <PORT>                   Listen TCP port [default: 8080]
   --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
-  --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
-                                  history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
+  --slots <N>                     KV slots [default: 1]; on Linux Vulkan Qwen4, N > 1 decodes N concurrent
+                                  greedy sequences (M=B batched rows; sampled/multimodal requests use c=1);
+                                  otherwise Metal/Vulkan Qwen4 retains N prompt history banks + anchors
   --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),
                                   or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable automatic speculative decoding / MTP
@@ -299,8 +300,9 @@ OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
   --port <PORT>                   TCP port [default: 8080]
   --ctx <TOKENS>                  Context window per slot [default: 2048 for GGUF, 32768 for HF dir]
-  --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
-                                  history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
+  --slots <N>                     KV slots [default: 1]; on Linux Vulkan Qwen4, N > 1 decodes N concurrent
+                                  greedy sequences (M=B batched rows; sampled/multimodal requests use c=1);
+                                  otherwise Metal/Vulkan Qwen4 retains N prompt history banks + anchors
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --default-temperature <T>       Temperature when a request omits `temperature` (default `1.0`, as in
                                   the OpenAI / Anthropic APIs); `0` keeps greedy decoding
@@ -354,8 +356,9 @@ DESCRIPTION:
 
 OPTIONS:
   --ctx <TOKENS>                  Context length to budget for [default: 8192]
-  --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
-                                  history banks + branch/turn anchors
+  --slots <N>                     KV slots [default: 1]; on Linux Vulkan Qwen4, N > 1 budgets N concurrent
+                                  decode slots (+1 scratch region); otherwise Metal/Vulkan Qwen4 retains
+                                  N prompt history banks + branch/turn anchors
   --tp <1|2|4>                    Tensor-parallel shard count (model-dependent) [default: 1]
   --kv-q8                         Estimate Q8_0 KV for Muse Glimmer Metal or general CUDA TP=1
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file for budget estimation

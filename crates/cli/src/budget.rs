@@ -427,7 +427,10 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
             * 4.0
             * 3.0; // ring slots
         let weights_gib = (sharded_weights as f64 / tp_f + replicated_weights as f64 + ple_vram_bytes as f64) / GIB;
-        let kv_gib = (trunk_kv + mtp_kv) * slots as f64 / GIB;
+        // Linux Vulkan Qwen4 `--slots N` (N > 1) runs N concurrent decode slots and keeps the
+        // single-sequence scratch at region/state slot 0, so it allocates `slots + 1` of each.
+        let kv_mul = if !is_cuda && !cfg!(target_os = "macos") && slots > 1 { slots + 1 } else { slots } as f64;
+        let kv_gib = (trunk_kv + mtp_kv) * kv_mul / GIB;
         #[cfg(target_os = "macos")]
         let kv_gib = if !is_cuda && slots > 1 {
             let q8 = match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
@@ -443,7 +446,7 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         } else {
             kv_gib
         };
-        let state_gib = gdn_state * slots as f64 / GIB;
+        let state_gib = gdn_state * kv_mul / GIB;
         let fixed_gib = DRIVER_GIB;
         let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
         return Ok(Budget {

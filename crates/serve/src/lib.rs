@@ -2587,11 +2587,12 @@ impl Engine {
                 let eff_nd = if n_draft == usize::MAX { 7 } else { n_draft };
                 let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
                 let load_mtp = eff_nd > 0 || draft_path.is_some();
-                let batch_m = if load_mtp { (eff_nd + 1).max(8) } else { 1 };
                 let slots = std::env::var("LUNATIC_SLOTS")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(1);
+                // `--slots > 1` (Linux Vulkan concurrent decode) needs the M=8 batched graph even without a drafter.
+                let batch_m = if load_mtp || slots > 1 { (eff_nd + 1).max(8) } else { 1 };
                 let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_planned(
                     &g,
                     &cfg,
@@ -3313,6 +3314,8 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } => q4.n_conc_slots().max(1),
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan => {
                 std::env::var("LUNATIC_HY_BATCH")
@@ -5391,6 +5394,175 @@ fn pop_next(
     q.remove(i)
 }
 
+/// Engine call for one step of the multi-slot continuous batcher.
+enum BatchedSlotCall<'a> {
+    Reset(usize),
+    Prefill(&'a [(usize, &'a [u32])]),
+    Step(&'a [usize], &'a [u32], &'a [usize]),
+}
+
+/// Multi-slot continuous batching for greedy, text-only Vulkan requests (Inkling, Qwen4): admits
+/// queued requests into free slots, prefills them, and decodes every active slot in lockstep.
+/// Sampled and multimodal requests stay queued for the `c = 1` path.
+fn drive_batched_slots(
+    ctx_cap: u32,
+    max_slots: usize,
+    queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
+    eng_tok: &Arc<Tokenizer>,
+    call: &mut dyn FnMut(BatchedSlotCall<'_>) -> Result<Vec<u32>>,
+) {
+    struct SlotState {
+        slot: usize,
+        cur_tok: u32,
+        pos: u32,
+        emitted: usize,
+        max_new: usize,
+        stops: Vec<u32>,
+        error_out: Option<Arc<Mutex<Option<String>>>>,
+        tx: tokio::sync::mpsc::UnboundedSender<u32>,
+    }
+    let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
+    let mut active: Vec<SlotState> = Vec::with_capacity(max_slots);
+
+    loop {
+        // Admit any waiting greedy requests into free slots & ragged-prefill them together!
+        let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
+        {
+            let mut q = queue.lock().unwrap();
+            while !free_slots.is_empty() && !q.is_empty() {
+                // This arm decodes greedily (kernels are argmax-only): leave sampled
+                // requests queued for the c=1 fast path instead of dropping them.
+                if q.front().is_some_and(|r| r.sample.is_some()) {
+                    break;
+                }
+                // Ragged prefill carries text ids only; a multimodal request needs the
+                // c=1 image path, so leave it (and everything behind it) queued.
+                if q.front().is_some_and(|r| r.mm.is_some()) {
+                    break;
+                }
+                let req = q.pop_front().unwrap();
+                if req.tx.is_closed() || req.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                if req.ids.is_empty() || req.max_new == 0 || req.ids.len() as u32 >= ctx_cap {
+                    set_gen_error(
+                        &req.error_out,
+                        &format!(
+                            "prompt length {} / max_new {} cannot be admitted to a batched slot (ctx {})",
+                            req.ids.len(),
+                            req.max_new,
+                            ctx_cap
+                        ),
+                    );
+                    continue;
+                }
+                publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
+                let sl = free_slots.pop().unwrap();
+                to_admit.push((sl, req));
+            }
+        }
+
+        if !to_admit.is_empty() {
+            let mut ok = true;
+            for &(sl, _) in &to_admit {
+                if let Err(e) = call(BatchedSlotCall::Reset(sl)) {
+                    let msg = format!("{e:#}");
+                    eprintln!("reset_seq_slot failed: {msg}");
+                    for (_, req) in &to_admit {
+                        set_gen_error(&req.error_out, &msg);
+                    }
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let pairs: Vec<(usize, &[u32])> = to_admit.iter().map(|(sl, r)| (*sl, r.ids.as_slice())).collect();
+                match call(BatchedSlotCall::Prefill(&pairs)) {
+                    Ok(first_toks) => {
+                        if first_toks.len() != to_admit.len() {
+                            let msg = format!(
+                                "prefill_ragged_slots returned {} token(s) for {} request(s)",
+                                first_toks.len(),
+                                to_admit.len()
+                            );
+                            for (sl, req) in &to_admit {
+                                set_gen_error(&req.error_out, &msg);
+                                free_slots.push(*sl);
+                            }
+                        } else {
+                            for ((sl, req), tok0) in to_admit.into_iter().zip(first_toks) {
+                                if req.stops.contains(&tok0) || !req.tx.send(tok0).is_ok() || req.max_new <= 1 {
+                                    free_slots.push(sl);
+                                } else {
+                                    active.push(SlotState {
+                                        slot: sl,
+                                        cur_tok: tok0,
+                                        pos: req.ids.len() as u32,
+                                        emitted: 1,
+                                        max_new: req.max_new,
+                                        stops: req.stops,
+                                        error_out: req.error_out,
+                                        tx: req.tx,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Fail only the requests being admitted; already-active slots run on
+                        // step_decode_slots (which surfaces its own errors if the device is
+                        // genuinely broken).
+                        let msg = format!("{e:#}");
+                        eprintln!("prefill_ragged_slots failed: {msg}");
+                        for (_, req) in &to_admit {
+                            set_gen_error(&req.error_out, &msg);
+                        }
+                        for (sl, _) in &to_admit {
+                            free_slots.push(*sl);
+                        }
+                    }
+                }
+            }
+        }
+
+        if active.is_empty() {
+            break;
+        }
+
+        let step_slots: Vec<usize> = active.iter().map(|s| s.slot).collect();
+        let step_toks: Vec<u32> = active.iter().map(|s| s.cur_tok).collect();
+        let step_pos: Vec<usize> = active.iter().map(|s| s.pos as usize).collect();
+        let preds = match call(BatchedSlotCall::Step(&step_slots, &step_toks, &step_pos)) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                eprintln!("step_decode_slots failed: {msg}");
+                for st in &active {
+                    set_gen_error(&st.error_out, &msg);
+                }
+                break;
+            }
+        };
+
+        let mut next_active = Vec::with_capacity(active.len());
+        for (mut st, tok) in active.into_iter().zip(preds) {
+            st.pos += 1;
+            if st.stops.contains(&tok) || !st.tx.send(tok).is_ok() {
+                free_slots.push(st.slot);
+                continue;
+            }
+            st.emitted += 1;
+            if st.emitted >= st.max_new || st.pos + 1 >= ctx_cap {
+                free_slots.push(st.slot);
+                continue;
+            }
+            st.cur_tok = tok;
+            next_active.push(st);
+        }
+        active = next_active;
+    }
+}
+
 /// Drain `queue` continuously:
 /// - Single request alone -> runs full single-stream `chat_tokens` (adaptive DSpark + PLD!).
 /// - 2..=N concurrent requests -> packs them into `InklingGpu`'s multi-slot continuous batcher
@@ -5535,7 +5707,7 @@ pub fn drain_generation_queue(
                 }
             }
         }
-        let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_inkling) = {
+        let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_vulkan) = {
             let mut q = queue.lock().unwrap();
             // Drop dead (disconnected/cancelled) entries before counting so a lone live request
             // is not pushed into the multi-slot batcher by a stale entry, logging each dropped client.
@@ -5560,25 +5732,27 @@ pub fn drain_generation_queue(
                     false
                 }
             };
-            // The Vulkan Inkling multi-slot arm is argmax-only; sampled requests must take the
-            // c=1 fast path that honors temperature/top_p/top_k/min_p/seed.
-            let sampled_inkling = {
+            // The Vulkan multi-slot arms (Inkling, Qwen4) are argmax-only; sampled requests must
+            // take the c=1 fast path that honors temperature/top_p/top_k/min_p/seed.
+            let sampled_vulkan = {
                 #[cfg(feature = "vulkan")]
                 {
-                    matches!(&eng.backend, Backend::Vulkan { graph: ModelGraph::Inkling(..), .. })
-                        && q.front().is_some_and(|r| r.sample.is_some())
+                    matches!(
+                        &eng.backend,
+                        Backend::Vulkan { graph: ModelGraph::Inkling(..) | ModelGraph::Qwen4(..), .. }
+                    ) && q.front().is_some_and(|r| r.sample.is_some())
                 }
                 #[cfg(not(feature = "vulkan"))]
                 {
                     false
                 }
             };
-            (q.len(), is_mm, sampled_cuda, sampled_inkling)
+            (q.len(), is_mm, sampled_cuda, sampled_vulkan)
         };
         if q_len == 0 {
             break;
         }
-        if has_queued_mm || max_slots <= 1 || front_is_sampled_inkling || (q_len == 1 && !front_is_sampled_cuda) {
+        if has_queued_mm || max_slots <= 1 || front_is_sampled_vulkan || (q_len == 1 && !front_is_sampled_cuda) {
             let Some(mut item) = pop_next(&eng, queue, queue_policy_sjf() && !has_queued_mm, &slice_cold) else { continue };
             // A parked request runs (or is dropped) now: its pin may go. Only a Qwen4 engine with room to park one
             // more answer lets this request step aside (`LUNATIC_DECODE_SLICE`).
@@ -5862,159 +6036,37 @@ pub fn drain_generation_queue(
             continue;
         }
 
-        // Multi-slot continuous batching path for InklingGpu!
+        // Multi-slot continuous batching for Vulkan engines (`--slots > 1`, greedy text-only).
         let eng_tok = eng.tok.clone();
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan { gpu, graph: ModelGraph::Inkling(ig, _), .. } = &mut eng.backend {
-            struct SlotState {
-                slot: usize,
-                cur_tok: u32,
-                pos: u32,
-                emitted: usize,
-                max_new: usize,
-                stops: Vec<u32>,
-                error_out: Option<Arc<Mutex<Option<String>>>>,
-                tx: tokio::sync::mpsc::UnboundedSender<u32>,
-            }
-            let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
-            let mut active: Vec<SlotState> = Vec::with_capacity(max_slots);
-
-            loop {
-                // Admit any waiting greedy requests into free slots & ragged-prefill them together!
-                let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
-                {
-                    let mut q = queue.lock().unwrap();
-                    while !free_slots.is_empty() && !q.is_empty() {
-                        // This arm decodes greedily (kernels are argmax-only): leave sampled
-                        // requests queued for the c=1 fast path instead of dropping them.
-                        if q.front().is_some_and(|r| r.sample.is_some()) {
-                            break;
-                        }
-                        // Ragged prefill carries text ids only; a multimodal request needs the
-                        // c=1 image path, so leave it (and everything behind it) queued.
-                        if q.front().is_some_and(|r| r.mm.is_some()) {
-                            break;
-                        }
-                        let req = q.pop_front().unwrap();
-                        if req.tx.is_closed() || req.cancel.load(std::sync::atomic::Ordering::Acquire) {
-                            continue;
-                        }
-                        if req.ids.is_empty() || req.max_new == 0 || req.ids.len() as u32 >= ig.ctx {
-                            set_gen_error(
-                                &req.error_out,
-                                &format!(
-                                    "prompt length {} / max_new {} cannot be admitted to a batched slot (ctx {})",
-                                    req.ids.len(),
-                                    req.max_new,
-                                    ig.ctx
-                                ),
-                            );
-                            continue;
-                        }
-                        publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
-                        let sl = free_slots.pop().unwrap();
-                        to_admit.push((sl, req));
-                    }
+            let ctx_cap = ig.ctx;
+            drive_batched_slots(ctx_cap, max_slots, queue, &eng_tok, &mut |c| match c {
+                BatchedSlotCall::Reset(s) => ig.reset_seq_slot(gpu, s).map(|_| Vec::new()),
+                BatchedSlotCall::Prefill(pairs) => ig.prefill_ragged_slots(gpu, pairs).map(|(v, _)| v),
+                BatchedSlotCall::Step(slots, toks, pos) => {
+                    let active: Vec<(usize, u32, u32)> = slots
+                        .iter()
+                        .zip(toks)
+                        .zip(pos)
+                        .map(|((&s, &t), &p)| (s, t, p as u32))
+                        .collect();
+                    ig.step_decode_slots(gpu, &active).map(|(v, _)| v)
                 }
-
-                if !to_admit.is_empty() {
-                    let mut ok = true;
-                    for &(sl, _) in &to_admit {
-                        if let Err(e) = ig.reset_seq_slot(gpu, sl) {
-                            let msg = format!("{e:#}");
-                            eprintln!("reset_seq_slot failed: {msg}");
-                            for (_, req) in &to_admit {
-                                set_gen_error(&req.error_out, &msg);
-                            }
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        let pairs: Vec<(usize, &[u32])> = to_admit.iter().map(|(sl, r)| (*sl, r.ids.as_slice())).collect();
-                        match ig.prefill_ragged_slots(gpu, &pairs) {
-                            Ok((first_toks, _)) => {
-                                if first_toks.len() != to_admit.len() {
-                                    let msg = format!(
-                                        "prefill_ragged_slots returned {} token(s) for {} request(s)",
-                                        first_toks.len(),
-                                        to_admit.len()
-                                    );
-                                    for (sl, req) in &to_admit {
-                                        set_gen_error(&req.error_out, &msg);
-                                        free_slots.push(*sl);
-                                    }
-                                } else {
-                                    for ((sl, req), tok0) in to_admit.into_iter().zip(first_toks) {
-                                        if req.stops.contains(&tok0) || !req.tx.send(tok0).is_ok() || req.max_new <= 1 {
-                                            free_slots.push(sl);
-                                        } else {
-                                            active.push(SlotState {
-                                                slot: sl,
-                                                cur_tok: tok0,
-                                                pos: req.ids.len() as u32,
-                                                emitted: 1,
-                                                max_new: req.max_new,
-                                                stops: req.stops,
-                                                error_out: req.error_out,
-                                                tx: req.tx,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                // Fail only the requests being admitted; already-active slots run on
-                                // step_decode_slots (which surfaces its own errors if the device is
-                                // genuinely broken).
-                                let msg = format!("{e:#}");
-                                eprintln!("prefill_ragged_slots failed: {msg}");
-                                for (_, req) in &to_admit {
-                                    set_gen_error(&req.error_out, &msg);
-                                }
-                                for (sl, _) in &to_admit {
-                                    free_slots.push(*sl);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if active.is_empty() {
-                    break;
-                }
-
-                let step_in: Vec<(usize, u32, u32)> = active.iter().map(|s| (s.slot, s.cur_tok, s.pos)).collect();
-                let preds = match ig.step_decode_slots(gpu, &step_in) {
-                    Ok((p, _)) => p,
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        eprintln!("step_decode_slots failed: {msg}");
-                        for st in &active {
-                            set_gen_error(&st.error_out, &msg);
-                        }
-                        break;
-                    }
-                };
-
-                let mut next_active = Vec::with_capacity(active.len());
-                for (mut st, tok) in active.into_iter().zip(preds) {
-                    st.pos += 1;
-                    if st.stops.contains(&tok) || !st.tx.send(tok).is_ok() {
-                        free_slots.push(st.slot);
-                        continue;
-                    }
-                    st.emitted += 1;
-                    if st.emitted >= st.max_new || st.pos + 1 >= ig.ctx {
-                        free_slots.push(st.slot);
-                        continue;
-                    }
-                    st.cur_tok = tok;
-                    next_active.push(st);
-                }
-                active = next_active;
-            }
+            });
             continue;
+        }
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { gpu, graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+            if q4.n_conc_slots() > 1 {
+                let ctx_cap = q4.ctx_cap();
+                drive_batched_slots(ctx_cap, max_slots, queue, &eng_tok, &mut |c| match c {
+                    BatchedSlotCall::Reset(s) => q4.reset_seq_slot(gpu, s).map(|_| Vec::new()),
+                    BatchedSlotCall::Prefill(pairs) => q4.prefill_ragged_slots(gpu, pairs),
+                    BatchedSlotCall::Step(slots, toks, pos) => q4.step_decode_slots(gpu, slots, toks, pos),
+                });
+                continue;
+            }
         }
 
         // Multi-slot continuous batching path for `InklingCuda` (`--slots 2..64`, greedy & stochastic sampling)!

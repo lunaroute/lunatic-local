@@ -1349,6 +1349,15 @@ pub struct Qwen4Gpu {
     keep: Vec<Buf>,
     n_state_slots: usize,
     live_slot: usize,
+    /// Concurrent decode slots (`--slots N`, N > 1): 0 = single-sequence engine with history banks.
+    /// When > 0, user slot `s` (0..n_conc_slots) owns KV/index region and state slot `s + 1`;
+    /// region/state slot 0 is the single-sequence scratch (per-slot prefill and the c=1 path).
+    n_conc_slots: usize,
+    /// Per-slot row strides (KV, index pool, raw ring) for the multislot frame (`frame[13..16]`).
+    /// Zero when `n_conc_slots == 0`.
+    ms_strides: [u32; 3],
+    /// Per-slot prompt history (conc mode only) for PLE n-gram lookups.
+    slot_hist: Vec<Vec<u32>>,
     n_qsa_total: usize,
     // key buffer indices in `keep`
     i_res_hc: usize,
@@ -2219,7 +2228,14 @@ impl Qwen4Gpu {
         let gdn_f16 = !matches!(std::env::var("QWEN4_GDN_F32").ok().as_deref(), Some("1" | "true"));
         let replay_ssm = m_cap > 1
             && !matches!(std::env::var("QWEN4_NO_REPLAY_SSM").ok().as_deref(), Some("1" | "true"));
-        let n_slots_state = if replay_ssm || m_cap <= 1 { 1 } else { m_cap + 1 };
+        // Concurrent decode slots (`--slots N`, N > 1, Linux Vulkan): `N` user slots plus the
+        // single-sequence scratch at region/state slot 0 (per-slot prefill runs into region 0 and
+        // copies across; the c=1 path keeps region 0). History banks are off in this mode.
+        // Linux Vulkan only: the macOS `.metal` shader copies do not implement the multislot frame.
+        let n_conc_slots = if slots > 1 && !cfg!(target_os = "macos") { slots } else { 0 };
+        let conc_regions = if n_conc_slots > 0 { n_conc_slots + 1 } else { 1 };
+        let base_state_slots = if replay_ssm || m_cap <= 1 { 1 } else { m_cap + 1 };
+        let n_slots_state = base_state_slots.max(conc_regions);
         let gdn_state_elems = n_gdn * nv * d_state * d_state;
         let gdn_state_bytes = gdn_state_elems * if gdn_f16 { 2 } else { 4 };
         let gdn_snap_stride = (gdn_state_elems as u32) | if gdn_f16 { 0x8000_0000 } else { 0 };
@@ -2242,10 +2258,14 @@ impl Qwen4Gpu {
             _ => ctx_aligned > 8192,
         };
         let kv_head_u32 = if kv_q8 { 68usize } else { hd / 2 };
-        let i_kv_cache = alloc_bytes(&mut keep, gpu, (n_qsa_total * ctx_aligned as usize * 2 * nkv * kv_head_u32 * 4) as u64)?;
+        let i_kv_cache = alloc_bytes(
+            &mut keep,
+            gpu,
+            conc_regions as u64 * (n_qsa_total * ctx_aligned as usize * 2 * nkv * kv_head_u32 * 4) as u64,
+        )?;
         // Fixed 4096-slot ring buffer for raw indexer keys (~11 MiB fixed even at 131K–1M ctx!)
-        let i_idx_raw = alloc_bytes(&mut keep, gpu, (n_qsa_total * 4096 * idx_hd * 2) as u64)?;
-        let i_idx_pool = alloc_bytes(&mut keep, gpu, (n_qsa_total * max_pool * idx_hd * 2) as u64)?;
+        let i_idx_raw = alloc_bytes(&mut keep, gpu, conc_regions as u64 * (n_qsa_total * 4096 * idx_hd * 2) as u64)?;
+        let i_idx_pool = alloc_bytes(&mut keep, gpu, conc_regions as u64 * (n_qsa_total * max_pool * idx_hd * 2) as u64)?;
         let i_idx_scores = alloc_f32(&mut keep, gpu, m_cap * max_pool)?;
         let i_idx_sel = alloc_f32(&mut keep, gpu, m_cap * top_blk)?;
         let qsa_dec_sk = if use_qsa_wave32(gpu) { 32usize } else { 8 };
@@ -3812,7 +3832,7 @@ impl Qwen4Gpu {
             + df2_snap_bytes.unwrap_or(0);
         let bank_bytes = keep[i_kv_cache].size + keep[i_idx_pool].size;
         let mut attn_banks = Vec::new();
-        let n_prefix_slots = if slots > 1 {
+        let n_prefix_slots = if slots > 1 && n_conc_slots == 0 {
             let per_slot = bank_bytes + anchor_bytes;
             let used = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
             let heap = gpu.device_local_heap_bytes();
@@ -3958,6 +3978,17 @@ impl Qwen4Gpu {
             prefill,
             n_state_slots: n_slots_state,
             live_slot: 0,
+            n_conc_slots,
+            ms_strides: if n_conc_slots > 0 {
+                [
+                    (n_qsa_total * ctx_aligned as usize) as u32,
+                    (n_qsa_total * (ctx_aligned as usize / 4)) as u32,
+                    (n_qsa_total * 4096) as u32,
+                ]
+            } else {
+                [0; 3]
+            },
+            slot_hist: vec![Vec::new(); n_conc_slots],
             n_qsa_total,
             i_res_hc,
             dbg_layers,
@@ -4233,6 +4264,9 @@ impl Qwen4Gpu {
     /// footprint at 1,024 rows) when `slots == 1` in HTTP serving so rotating across multiple distinct
     /// prompts (`A -> B -> C -> A`) preserves every prompt's KV + recurrent + DFlash2 cache in VRAM.
     pub fn enable_auto_history_banks(&mut self, gpu: &Gpu, target_banks: usize) -> Result<()> {
+        if self.n_conc_slots > 0 {
+            return Ok(());
+        }
         if !self.attn_banks.is_empty()
             || target_banks <= 1
             || matches!(
@@ -4324,6 +4358,202 @@ impl Qwen4Gpu {
         }
         self.cache_tick = 0;
         Ok(())
+    }
+
+    /// Concurrent decode slots (`--slots N`, N > 1); 0 when the single-sequence engine
+    /// (history banks) is in use.
+    pub fn n_conc_slots(&self) -> usize {
+        self.n_conc_slots
+    }
+
+    /// Per-slot context window (`--ctx`).
+    pub fn ctx_cap(&self) -> u32 {
+        self.ctx
+    }
+
+    /// Byte size of one KV / index-pool / raw-ring slot region.
+    fn region_bytes(&self) -> (u64, u64, u64) {
+        let nq = self.n_qsa_total as u64;
+        let ctx = self.ctx as u64;
+        let idx_hd = self.cfg.idx_head_dim as u64;
+        (nq * ctx * self.kv_token_bytes, nq * (ctx / 4) * idx_hd * 2, nq * 4096 * idx_hd * 2)
+    }
+
+    /// Zero the recurrent state (GDN state, GDN conv, PLE conv) of one slot region.
+    fn reset_region_state(&self, gpu: &Gpu, region: usize) -> Result<()> {
+        let r = region as u64;
+        gpu.run_items(
+            &[
+                Item::Fill(&self.keep[self.i_gdn_state], r * self.gdn_state_bytes as u64, self.gdn_state_bytes as u64, 0, false),
+                Item::Fill(&self.keep[self.i_gdn_conv], r * self.gdn_conv_bytes as u64, self.gdn_conv_bytes as u64, 0, false),
+                Item::Fill(&self.keep[self.i_ple_conv], r * self.ple_conv_bytes as u64, self.ple_conv_bytes as u64, 0, false),
+            ],
+            1,
+        )?;
+        Ok(())
+    }
+
+    /// Copy KV, index-pool and raw-ring region `from` onto region `to` (disjoint ranges).
+    fn copy_region(&self, gpu: &Gpu, from: usize, to: usize) -> Result<()> {
+        let (kv, pool, raw) = self.region_bytes();
+        let (f, t) = (from as u64, to as u64);
+        gpu.run_items(
+            &[
+                Item::Copy(&self.keep[self.i_kv_cache], f * kv, &self.keep[self.i_kv_cache], t * kv, kv),
+                Item::Copy(&self.keep[self.i_idx_pool], f * pool, &self.keep[self.i_idx_pool], t * pool, pool),
+                Item::Copy(&self.keep[self.i_idx_raw], f * raw, &self.keep[self.i_idx_raw], t * raw, raw),
+            ],
+            1,
+        )?;
+        Ok(())
+    }
+
+    /// Drop the single-sequence bookkeeping: a concurrent-slot pass overwrites region 0 and the
+    /// state slots, so the c=1 path must not restore a cached prefix from them.
+    fn clear_sequence_bookkeeping(&mut self) {
+        self.tok_hist.clear();
+        self.gpu_kv_tokens.clear();
+        self.gpu_mtp_kv_tokens.clear();
+        self.gpu_df2_kv_tokens.clear();
+        self.mtp_kv_len = 0;
+        self.mrope_delta = 0;
+        self.live_bank_idx = None;
+        self.live_restored_len = 0;
+        self.clear_restored_exact();
+        self.clear_pending_live_anchors();
+    }
+
+    /// Zero sequence `slot` (`0..n_conc_slots`) state and forget its prompt history.
+    pub fn reset_seq_slot(&mut self, gpu: &Gpu, slot: usize) -> Result<()> {
+        if self.n_conc_slots == 0 {
+            return Ok(());
+        }
+        if slot >= self.n_conc_slots {
+            bail!("reset_seq_slot slot={slot} >= n_conc_slots={}", self.n_conc_slots);
+        }
+        self.reset_region_state(gpu, slot + 1)?;
+        self.slot_hist[slot].clear();
+        self.clear_sequence_bookkeeping();
+        Ok(())
+    }
+
+    /// Prefill each `(slot, prompt)` into its own KV/index region and return each slot's first
+    /// greedy token. Prompts run one at a time through region 0 and are copied to `slot + 1`.
+    pub fn prefill_ragged_slots(&mut self, gpu: &Gpu, reqs: &[(usize, &[u32])]) -> Result<Vec<u32>> {
+        if self.n_conc_slots == 0 {
+            bail!("prefill_ragged_slots requires --slots > 1");
+        }
+        let mut out = Vec::with_capacity(reqs.len());
+        for &(slot, ids) in reqs {
+            if slot >= self.n_conc_slots {
+                bail!("prefill_ragged_slots slot={slot} >= n_conc_slots={}", self.n_conc_slots);
+            }
+            let region = slot + 1;
+            let saved_live = self.live_slot;
+            self.reset_region_state(gpu, region)?;
+            self.clear_sequence_bookkeeping();
+            self.live_slot = region;
+            let res = self.prefill_fast_ex(gpu, ids, false, true, false);
+            self.live_slot = saved_live;
+            let (pred, _secs) = res?;
+            self.copy_region(gpu, 0, region)?;
+            self.slot_hist[slot] = ids.to_vec();
+            self.clear_sequence_bookkeeping();
+            out.push(pred);
+        }
+        Ok(out)
+    }
+
+    /// Batched greedy decode: feed `toks[m]` at `positions[m]` in `slot_ids[m]` as one `M = B` trunk
+    /// pass with a multislot frame (per-row position and sequence slot). Returns the next token per row.
+    pub fn step_decode_slots(
+        &mut self,
+        gpu: &Gpu,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+    ) -> Result<Vec<u32>> {
+        const RMODE_MULTISLOT: u32 = 0x0400_0000;
+        if self.n_conc_slots == 0 {
+            bail!("step_decode_slots requires --slots > 1");
+        }
+        let b = slot_ids.len();
+        if toks.len() != b || positions.len() != b {
+            bail!("step_decode_slots: slot/tok/pos length mismatch ({b}/{}/{} )", toks.len(), positions.len());
+        }
+        if b == 0 || b > self.batch_m.min(8) {
+            bail!("step_decode_slots expected 1..={} rows, got {b}", self.batch_m.min(8));
+        }
+        for m in 0..b {
+            if slot_ids[m] >= self.n_conc_slots {
+                bail!("step_decode_slots row {m}: slot {} >= n_conc_slots {}", slot_ids[m], self.n_conc_slots);
+            }
+            if positions[m] >= self.ctx as usize {
+                bail!("step_decode_slots row {m}: pos {} exceeds ctx {}", positions[m], self.ctx);
+            }
+        }
+        let m_graph = self.batch_m;
+        anyhow::ensure!(self.cmd_batch.is_some(), "step_decode_slots requires a batched graph (batch_m > 1)");
+        let e = self.cfg.n_embd as usize;
+        let hc = self.cfg.hc_mult as usize;
+        let hc_dim = self.cfg.hc_dim() as usize;
+        // Stage token embeddings for the active rows (padding rows repeat the last row).
+        self.scratch_res_in.resize(m_graph * hc_dim, 0.0);
+        let mut emb = [0.0f32; 4096];
+        let mut emb_heap = Vec::new();
+        let emb_sl: &mut [f32] = if e <= emb.len() { &mut emb[..e] } else { emb_heap.resize(e, 0.0); &mut emb_heap[..] };
+        for m in 0..m_graph {
+            let tok = toks[m.min(b - 1)];
+            let row = &self.emb_bytes.as_bytes()[tok as usize * self.emb_row_bytes..(tok as usize + 1) * self.emb_row_bytes];
+            dequant_row(self.emb_canon, row, emb_sl);
+            for s in 0..hc {
+                let dst = (m * hc + s) * e;
+                self.scratch_res_in[dst..dst + e].copy_from_slice(emb_sl);
+            }
+        }
+        gpu.write_buf(&self.keep[self.i_res_hc], bytemuck::cast_slice(&self.scratch_res_in))?;
+        // PLE rows: each row looks up its own slot's preceding tokens.
+        if self.ple_table.is_some() {
+            let n_heads = self.cfg.ple_n_heads as usize;
+            let mut all_rows = Vec::with_capacity(b * n_heads);
+            for m in 0..b {
+                let hist = &self.slot_hist[slot_ids[m]];
+                let pre = &hist[hist.len().saturating_sub(2)..];
+                all_rows.extend_from_slice(&self.cfg.ple_row_indices(toks[m], pre));
+            }
+            // Pads the graph rows beyond `b` with the last active row.
+            self.gather_and_upload_ple(gpu, &all_rows, m_graph, b)?;
+        }
+        // Multislot frame: `frame[6]` = RMODE_MULTISLOT | active rows; per-row position and region id.
+        let mut frame = [0u32; 32];
+        frame[2] = self.n_state_slots as u32;
+        frame[6] = RMODE_MULTISLOT | b as u32;
+        frame[13] = self.ms_strides[0];
+        frame[14] = self.ms_strides[1];
+        frame[15] = self.ms_strides[2];
+        for m in 0..b {
+            frame[16 + m] = positions[m] as u32;
+            frame[24 + m] = (slot_ids[m] + 1) as u32;
+        }
+        for m in b..8 {
+            frame[16 + m] = 0;
+            frame[24 + m] = (slot_ids[0] + 1) as u32;
+        }
+        gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&frame))?;
+        if self.moe_streamer.is_some() {
+            let dummy_ptr = self.cmd_batch.as_ref().unwrap() as *const RecordedCmd;
+            // SAFETY: `submit_trunk_m` does not read `resident_cmd` when `moe_streamer.is_some()`.
+            self.submit_trunk_m(gpu, m_graph, m_graph, unsafe { &*dummy_ptr })?;
+        } else {
+            gpu.submit_recorded(self.cmd_batch.as_ref().unwrap())?;
+        }
+        let mut out = vec![0u32; m_graph];
+        gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut out))?;
+        for m in 0..b {
+            self.slot_hist[slot_ids[m]].push(toks[m]);
+        }
+        out.truncate(b);
+        Ok(out)
     }
 
     fn banked(&self) -> bool {
