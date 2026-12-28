@@ -2872,3 +2872,638 @@ pub struct Dory2AdapterArgs {
 const _: () = assert!(std::mem::size_of::<Dory2AdapterArgs>() == 88);
 unsafe impl KernelArgs for Dory2AdapterArgs {}
 
+
+// ─────────────────────────────── Neutrino-2 (`neu_*`, crates/cuda/cu/neutrino_ops.cu) ────────────────
+// Every pointer is 64-bit first, then 32-bit scalars, so `static_assert`s mirror Rust exactly.
+
+/// `neu_expand`: packed cyclic bitstream → u16 LUT codes (test reference).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuExpandArgs {
+    pub src: DPtr,  // const u8*  packed payload
+    pub meta: DPtr, // const u32* meta rows (4 u32 per expert)
+    pub dst: DPtr,  // u16*       expanded codes
+    pub tiles: i32,
+    pub kind: i32,
+    pub head: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuExpandArgs>() == 40);
+
+/// `neu_depth`: Depth block mixer (one or more queries per row).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuDepthArgs {
+    pub cur: DPtr,    // const f32* stride STRIDE
+    pub blocks: DPtr, // const f32* stride STRIDE (5 blocks max)
+    pub q: DPtr,      // const f32* query table (groups * D per `q_group`)
+    pub out: DPtr,    // f32* stride STRIDE
+    pub n_blocks: i32, // p.x: blocks mixed besides cur (0..=4)
+    pub q_group: i32,  // p.y: query row offset (in D vectors)
+    pub store: i32,    // p.z: 0 = mix, k>0 = write normalized cur to out[k-1 .. k-1+D]
+    pub rows: i32,
+    pub groups: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuDepthArgs>() == 56);
+
+/// `neu_rotate`: 9×9 / 3×3 rotation + Hadamard (up: normalized residual; down: gated expert).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuRotateArgs {
+    pub x: DPtr,      // const f32* (up: stride STRIDE, down: stride 8*D)
+    pub norm: DPtr,   // const f32* (up: D or 3*D when `multi`)
+    pub signs: DPtr,  // const f32* (up: D; down: 1152)
+    pub q: DPtr,      // const f32* 81 (Q[k*9+h])
+    pub rot: DPtr,    // half* (up: token stride 9216 halfs; down: [8 routes][1152])
+    pub normed: DPtr, // f32* (up: token stride STRIDE)
+    pub rw: DPtr,     // down only (optional, 0 = none): const f32* router weights; skip slots with rw == 0
+    pub size: i32,      // 256 (up) / 128 (down)
+    pub multi: i32,     // up only: 0 = 1 row, 1 = 3 rows (q/k/v)
+    pub down: i32,      // 1 = gated down rotation over 8 routes
+    pub rows: i32,
+    pub norm_rows: i32, // up only: 1 = per-row norm offset (3-row `nw`)
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuRotateArgs>() == 80);
+
+/// `neu_rotate_out`: att (3×1024) → 3×1024 half rotation mix.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuRotOutArgs {
+    pub x: DPtr,   // const f32* att (stride STRIDE, 3072 valid)
+    pub sg: DPtr,  // const f32* 3072
+    pub q: DPtr,   // const f32* 9
+    pub y: DPtr,   // half* rot (stride 9216 halfs) or f32* when `out_f32`
+    pub rows: i32,
+    pub out_f32: i32, // 1 = write f32 partial (TP=2), 0 = write half
+}
+const _: () = assert!(std::mem::size_of::<NeuRotOutArgs>() == 40);
+
+/// `neu_nf4`: NF4 linear (`n` rows × `k` cols, packed uint4 layout) over `rows` half inputs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuNf4Args {
+    pub pay: DPtr, // const uint4* payload
+    pub sc: DPtr,  // const half*  scales [row_group][col_group][32]
+    pub x: DPtr,   // const half*  inputs (half4 stride x_row_stride_h4)
+    pub y: DPtr,   // f32*         outputs
+    pub k_groups: i32,        // k / 128
+    pub x_off_h4: i32,        // input offset in half4
+    pub x_row_stride_h4: i32, // half4 per token row
+    pub out_row_stride: i32,  // f32 elements per token row
+    pub out_off: i32,         // f32 offset of this output inside its row
+    pub n_rows: i32,          // output features (multiple of 32)
+    pub rows: i32,            // token rows
+}
+const _: () = assert!(std::mem::size_of::<NeuNf4Args>() == 64);
+
+/// `neu_nf3`: NF3 linear (head tier 2).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuNf3Args {
+    pub pay: DPtr,
+    pub sc: DPtr,
+    pub x: DPtr,
+    pub y: DPtr,
+    pub k_groups: i32,
+    pub x_off_h4: i32,
+    pub x_row_stride_h4: i32,
+    pub out_row_stride: i32,
+    pub out_off: i32,
+    pub n_rows: i32,
+    pub rows: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuNf3Args>() == 64);
+
+/// `neu_nf5`: NF5 (5-bit) linear for `k`/`v` of looping layers 6..17 (kept packed).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuNf5Args {
+    pub pay: DPtr, // const uint4* payload (80 uint4 per (row_group, col_block64))
+    pub sc: DPtr,  // const half*  scales [(rg * col_blocks64 + cg) * 32 + lane]
+    pub x: DPtr,   // const half*  rot input
+    pub y: DPtr,   // f32*         output (stride STRIDE)
+    pub x_off_h4: i32,
+    pub x_row_stride_h4: i32,
+    pub out_row_stride: i32,
+    pub out_off: i32,
+    pub n_rows: i32,
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuNf5Args>() == 64);
+
+/// `neu_dense_h`: half weight matrix × f32 input rows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuDenseArgs {
+    pub w: DPtr, // const half* [n_rows, k]
+    pub x: DPtr, // const f32*
+    pub y: DPtr, // f32*
+    pub k: i32,
+    pub x_off: i32,
+    pub x_row_stride: i32,
+    pub y_row_stride: i32,
+    pub y_off: i32,
+    pub n_rows: i32,
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuDenseArgs>() == 64);
+
+/// `neu_correction`: low-rank row correction `y[row, i] += dot(w[i, 0..r], x[row, 0..r])`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuCorrectionArgs {
+    pub w: DPtr, // const half* [n_rows, rank]
+    pub x: DPtr, // const f32* low (stride x_row_stride)
+    pub y: DPtr, // f32*
+    pub rank: i32,
+    pub x_row_stride: i32,
+    pub y_row_stride: i32,
+    pub y_off: i32,
+    pub n_rows: i32,
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+    pub _pad3: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuCorrectionArgs>() == 64);
+
+/// `neu_normalize_pair`: RMS-normalize two D-vectors into `pair` channels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuNormPairArgs {
+    pub a: DPtr, // const f32* (stride STRIDE)
+    pub b: DPtr, // const f32* (stride STRIDE)
+    pub z: DPtr, // f32* pair (stride STRIDE: channel 0/1 × D)
+    pub a_off: i32,
+    pub b_off: i32,
+    pub reuse: i32,
+    pub rows: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuNormPairArgs>() == 48);
+
+/// `neu_message_gate`: low-rank message gating into one output channel.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuMsgGateArgs {
+    pub gain: DPtr,   // const half* [D, 64]
+    pub forget: DPtr, // const half* [D, 64]
+    pub low: DPtr,    // const f32*  (stride STRIDE, 64 valid)
+    pub mixed: DPtr,  // const f32*  (stride STRIDE)
+    pub msg: DPtr,    // const f32*  (stride STRIDE)
+    pub out: DPtr,    // f32*        (stride STRIDE)
+    pub x_ch: i32,
+    pub y_ch: i32,
+    pub z_ch: i32,
+    pub rows: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuMsgGateArgs>() == 64);
+
+/// `neu_residual`: 3-tap causal conv + snapshot + residual add (channels parallel).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuResidualArgs {
+    pub x: DPtr,       // const f32* input (post / dn routes)
+    pub rw: DPtr,      // const f32* router weights (stride 8)
+    pub w: DPtr,       // const f32* [D, 4] float4 per channel
+    pub history: DPtr, // f32* history
+    pub res: DPtr,     // const f32* residual add (optional)
+    pub out: DPtr,     // f32* output
+    pub hist_off: i32, // element offset into history for this visit
+    pub mixed: i32,    // 1 = weighted sum of 8 routes, 0 = plain row
+    pub has_res: i32,  // 1 = add `res`
+    pub rows: i32,
+    pub interval: i32, // snapshot interval (0 = none)
+}
+const _: () = assert!(std::mem::size_of::<NeuResidualArgs>() == 72);
+
+/// `neu_update_kv`: K/V short convolution + norm + FP16 KV write (2048 channels).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuUpdateKvArgs {
+    pub k: DPtr,       // const f32* (stride STRIDE)
+    pub v: DPtr,       // const f32* (stride STRIDE)
+    pub kw: DPtr,      // const f32* K conv weights
+    pub vw: DPtr,      // const f32* V conv weights
+    pub dynp: DPtr,    // const f32* extra (dyn conv params, global layers)
+    pub history: DPtr, // f32*
+    pub kv: DPtr,      // half* cache
+    pub pos: DPtr,     // const u32*
+    pub hist_off: i32,
+    pub global: i32,
+    pub ring: i32,
+    pub rows: i32,
+    pub interval: i32,
+    pub head_base: i32, // TP=2: rank's channel base in k/v (`rank * 512`); 0 for TP=1
+    pub shard: i32,     // 1 = compact 4-KV-head layout (1024 channels, 1024 halfs/token)
+}
+const _: () = assert!(std::mem::size_of::<NeuUpdateKvArgs>() == 96);
+
+/// `neu_attn_dec_part` / `neu_attn_dec_sum`: GQA decode attention (3 q heads per kv head).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuAttnDecArgs {
+    pub q: DPtr,      // const f32* (stride STRIDE)
+    pub rel: DPtr,    // const f32* (stride STRIDE)
+    pub gate: DPtr,   // const f32* og (stride STRIDE)
+    pub extra: DPtr,  // const f32* sink bias (24)
+    pub qscale: DPtr, // const f32* 3072
+    pub rscale: DPtr, // const f32* 384
+    pub rproj: DPtr,  // const f32* 16*1024
+    pub cache: DPtr,  // const half* [ring][2048]
+    pub pos: DPtr,    // const u32*
+    pub y: DPtr,      // f32* att output (stride STRIDE)
+    pub part: DPtr,   // f32* split partials
+    pub ring: i32,
+    pub global: i32,
+    pub n_splits: i32,
+    pub row: i32,    // query row index (for decode M=1 → 0; general → row)
+    pub q_pos: i32,  // query position
+    pub single: i32, // 1 = write `y` directly (no reduce kernel)
+    pub head_base: i32, // TP=2: rank's first global q head (`rank * 12`)
+    pub kv_heads: i32,  // 8 (TP=1) or 4 (TP=2 local KV heads)
+}
+const _: () = assert!(std::mem::size_of::<NeuAttnDecArgs>() == 120);
+
+/// `neu_attn_prefill`: tiled causal attention for a prefill chunk.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuAttnPreArgs {
+    pub q: DPtr,
+    pub rel: DPtr,
+    pub gate: DPtr,
+    pub extra: DPtr,
+    pub qscale: DPtr,
+    pub rscale: DPtr,
+    pub rproj: DPtr,
+    pub cache: DPtr,
+    pub pos: DPtr,
+    pub y: DPtr,
+    pub ring: i32,
+    pub global: i32,
+    pub rows: i32,
+    pub head_base: i32, // TP=2: rank's first global q head (`rank * 12`)
+    pub kv_heads: i32,  // 8 (TP=1) or 4 (TP=2 local KV heads)
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuAttnPreArgs>() == 104);
+
+/// `neu_expert_gemv`: fused packed expert decode (one CTA per (row_group=32, slot)).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuExpertGemvArgs {
+    pub pay: DPtr,  // const u8* payload base (whole kind)
+    pub meta: DPtr, // const u32* [128*4]
+    pub al: DPtr,   // const half* [128*D]
+    pub ids: DPtr,  // const u32* [n_slots]
+    pub x: DPtr,    // const half* input base
+    pub out: DPtr,  // f32* [n_slots * D]
+    pub book: DPtr, // const half* LUT (4096 × 4 halfs)
+    pub n_slots: i32,
+    pub x_token_stride: i32, // halfs per token
+    pub x_route_stride: i32, // halfs per route
+    pub x_off: i32,          // halfs
+    pub kind: i32,           // 0 = gu (2304 halfs in), 1 = dn (1152 halfs in)
+    pub n_experts: i32,      // 128 (TP=1) or 64 (TP=2 local experts); ids >= n_experts write zeros
+}
+const _: () = assert!(std::mem::size_of::<NeuExpertGemvArgs>() == 80);
+
+/// `neu_expert_dn_combine`: router-weighted sum of `dn` routes + optional residual conv.
+/// (For decode, fused `dn` output writes `dn[slot*D]`; the residual is a separate kernel.)
+/// `neu_expert_gemm`: grouped prefill expert projection.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuExpertGemmArgs {
+    pub pay: DPtr,
+    pub meta: DPtr,
+    pub al: DPtr,
+    pub slots: DPtr,      // const u16* [n_groups * 32]
+    pub group_expert: DPtr, // const u32* [n_groups]
+    pub group_len: DPtr,  // const u32* [n_groups]
+    pub x: DPtr,
+    pub out: DPtr,
+    pub book: DPtr,
+    pub n_groups: i32,
+    pub x_token_stride: i32,
+    pub x_route_stride: i32,
+    pub x_off: i32,
+    pub kind: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuExpertGemmArgs>() == 104);
+
+/// `neu_route`: sigmoid + bias + top-8 + normalized weights.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuRouteArgs {
+    pub scores: DPtr, // const f32* (stride STRIDE, 128 valid)
+    pub bias: DPtr,   // const f32* [24*128]
+    pub ids: DPtr,    // u32* [rows*8]
+    pub rw: DPtr,     // f32* [rows*8]
+    pub layer: i32,
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuRouteArgs>() == 48);
+
+/// `neu_link_routes`: deterministic per-expert route grouping (single CTA).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuLinkArgs {
+    pub ids: DPtr,          // const u32* [rows*8]
+    pub slots: DPtr,        // u16* [max_groups * 32]
+    pub group_expert: DPtr, // u32* [max_groups]
+    pub group_len: DPtr,    // u32* [max_groups]
+    pub n_groups_out: DPtr, // u32* [1]
+    pub rows: i32,
+    pub max_groups: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuLinkArgs>() == 48);
+
+/// `neu_tail`: fused tier-3 head rows (rate 8 packed payload).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuTailArgs {
+    pub pay: DPtr,  // const u8* payload (rate 8)
+    pub al: DPtr,   // const half* [101696]
+    pub x: DPtr,    // const half* rot input
+    pub book: DPtr, // const half* LUT
+    pub y: DPtr,    // f32* logits
+    pub x_off_h4: i32,
+    pub x_row_stride_h4: i32,
+    pub out_row_stride: i32,
+    pub out_off: i32,
+    pub n_rows: i32,
+    pub rows: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuTailArgs>() == 64);
+
+/// `neu_unpermute`: softcap + per-warp winners + optional full scores.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuUnpermuteArgs {
+    pub logits: DPtr,     // const f32* [rows * logits_stride]
+    pub perm: DPtr,       // const u32* [VOCAB]
+    pub result: DPtr,     // f32* [VOCAB] (row 0 only)
+    pub candidates: DPtr, // u32* [rows * WINNERS * 2] (bits, id)
+    pub logits_stride: i32,
+    pub rows: i32,
+    pub write_scores: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuUnpermuteArgs>() == 48);
+
+/// `neu_copy`: row copy (copy `n` floats per row, `src_off`→dst).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuCopyArgs {
+    pub src: DPtr,
+    pub dst: DPtr,
+    pub n: i32,
+    pub src_off: i32,
+    pub dst_off: i32,
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuCopyArgs>() == 40);
+
+// ── Draft (EAGLE3) ──
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuTapArgs {
+    pub x: DPtr,  // const f32* (stride STRIDE)
+    pub taps: DPtr, // f32* [rows * STRIDE] 4 taps of D
+    pub tap: i32,
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuTapArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuFuseArgs {
+    pub taps: DPtr,        // const f32* [rows * STRIDE]
+    pub tap_norms: DPtr,   // const f32* [4 * D]
+    pub mix: DPtr,         // const f32* [4 * D] (fuse_ch_weight)
+    pub y: DPtr,           // f32* fused (stride STRIDE)
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+    pub _pad3: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuFuseArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuDraftNormArgs {
+    pub x: DPtr,   // const f32* (stride STRIDE)
+    pub w: DPtr,   // const f32* [D]
+    pub y: DPtr,   // half* (stride STRIDE halfs) when ch != 3?
+    pub base: DPtr, // f32* [(1024+BATCH) * D] when ch == 3
+    pub pos: DPtr, // const u32*
+    pub ch: i32,
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuDraftNormArgs>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuDraftInputArgs {
+    pub emb: DPtr,  // const f32* [D]
+    pub base: DPtr, // const f32*
+    pub bias: DPtr, // const f32* [D] (step_bias)
+    pub gt: DPtr,   // const f32* gate_tgt
+    pub gr: DPtr,   // const f32* gate_rec
+    pub rn: DPtr,   // const f32* rec_norm
+    pub h: DPtr,    // f32* hidden (stride STRIDE)
+    pub step: DPtr, // const u32* [2] (pos, step)
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+    pub _pad3: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuDraftInputArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuDraftKvArgs {
+    pub k: DPtr,     // const f32* [rows * STRIDE]
+    pub v: DPtr,     // const f32* [rows * STRIDE]
+    pub nw: DPtr,    // const f32* [128] norm weight
+    pub kv: DPtr,    // half* cache
+    pub step: DPtr,  // const u32* [2]
+    pub q: DPtr,     // const f32* query (stride?)
+    pub qw: DPtr,    // const f32* [128]
+    pub query: DPtr, // f32* [8 heads * 128]
+    pub ctx_win: i32, // p.x: context window (or chain width for chain mode)
+    pub chain: i32,   // p.y: 0 = context network, 1 = chain (step) network
+    pub rows: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuDraftKvArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuDraftAttnArgs {
+    pub q: DPtr,     // const f32* [24*128] query
+    pub ctx: DPtr,   // const half* context kv
+    pub chain: DPtr, // const half* chain kv
+    pub step: DPtr,  // const u32* [2]
+    pub y: DPtr,     // f32* (stride STRIDE) 24 heads ×128
+    pub win: i32,    // p.x: context ring window
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuDraftAttnArgs>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuDraftAddArgs {
+    pub v: DPtr,
+    pub h: DPtr,
+    pub n: i32,
+    pub rows: i32,
+    pub v_row_stride: i32,
+    pub h_row_stride: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuDraftAddArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuDraftSiluArgs {
+    pub x: DPtr, // const f32*
+    pub u: DPtr, // const f32*
+    pub y: DPtr, // half*
+    pub n: i32,
+    pub rows: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuDraftSiluArgs>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuDraftPickArgs {
+    pub x: DPtr,   // const f32* draft_out (32826)
+    pub ids: DPtr, // const u32* sub vocab ids (32826)
+    pub y: DPtr,   // u32* picks [129 * 8] pairs (bits, tok)
+    pub n: i32,
+    pub _pad: i32,
+    pub _pad2: i32,
+    pub _pad3: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuDraftPickArgs>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuRestoreArgs {
+    pub h: DPtr,    // f32* history
+    pub step: DPtr, // const u32* [2] (used rows)
+    pub snapshot_stride: i32, // floats per snapshot (HIST)
+    pub rows: i32,  // float4 rows to copy
+    pub _pad: i32,
+    pub _pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuRestoreArgs>() == 32);
+
+
+/// `neu_attn_proj`: all five attention projections (`q`,`og`,`rel`,`k`,`v`) in one launch.
+/// Grid (max_row_groups, 5), block 512. `kind`: 0 = NF4, 1 = NF5.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuAttnProjArgs {
+    pub x: DPtr,
+    pub pay: [DPtr; 5],
+    pub sc: [DPtr; 5],
+    pub out: [DPtr; 5],
+    pub x_row_stride_h4: i32,
+    pub out_row_stride: i32,
+    pub rows: i32,
+    pub k_groups: i32,
+    pub x_off: [i32; 5],
+    pub out_off: [i32; 5],
+    pub n_rows: [i32; 5],
+    pub kind: [i32; 5],
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuAttnProjArgs>() == 232);
+
+/// `neu_gate_route`: `mlp.gate` 128x2304 logits + top-8 router in one launch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuGateRouteArgs {
+    pub w: DPtr,
+    pub x: DPtr,
+    pub bias: DPtr,
+    pub ids: DPtr,
+    pub rw: DPtr,
+    pub scores: DPtr,
+    pub counters: DPtr,
+    pub layer: i32,
+    pub rows: i32,
+    pub tp_rank: i32, // TP=2: >=0 filters the router output to this rank's 64 experts (in place)
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuGateRouteArgs>() == 72);
+
+/// `neu_xchg_*`: TP=2 host-mapped vector exchange (push + flag + spin + sum), f32 exact.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuXchgArgs {
+    pub state: DPtr,      // per-rank `NeuXchgState` (step_gen + cta_done_seq)
+    pub src: DPtr,        // local partial (strided rows of `row_stride` floats)
+    pub dst: DPtr,        // sum output (may equal `src`)
+    pub peer_inbox: DPtr, // peer's inbox mapped in my context (fast kernel push target)
+    pub local_inbox: DPtr,// my inbox mapped in my context (fast/sum read source)
+    pub remote_flag: DPtr,// peer's flag array mapped in my context (release store)
+    pub local_flag: DPtr, // my flag array mapped in my context (acquire spin)
+    pub pack: DPtr,       // contiguous pack scratch (DMA path, rows > 1)
+    pub peer_inbox_host: DPtr, // host pointer of peer's inbox (DMA DtoH destination)
+    pub elems: i32,       // floats per exchange (rows * d; set at launch)
+    pub d: i32,           // floats per row (2304 or 1536)
+    pub src_off: i32,     // float offset inside each row of `src`
+    pub dst_off: i32,     // float offset inside each row of `dst`
+    pub add_local: i32,   // 1 = dst = local + peer; 0 = dst = peer only (asymmetric half exchange)
+    pub row_stride: i32,  // floats per row in `src`/`dst`
+    pub slot_stride: i32, // floats per ring slot in inboxes
+    pub sync_idx: i32,    // fixed exchange index within one pass (0..syncs_per_step-1)
+    pub syncs_per_step: i32,
+    pub rows: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuXchgArgs>() == 112);
+
+/// `neu_add_rows`: strided row-wise `dst = a + b`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeuAddRowsArgs {
+    pub a: DPtr,
+    pub b: DPtr,
+    pub dst: DPtr,
+    pub n: i32,
+    pub stride: i32,
+    pub rows: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NeuAddRowsArgs>() == 40);
+
+impl_kargs!(
+    NeuAttnProjArgs, NeuGateRouteArgs, NeuExpandArgs, NeuDepthArgs, NeuRotateArgs, NeuRotOutArgs, NeuNf4Args, NeuNf3Args, NeuNf5Args,
+    NeuDenseArgs, NeuCorrectionArgs, NeuNormPairArgs, NeuMsgGateArgs, NeuResidualArgs,
+    NeuUpdateKvArgs, NeuAttnDecArgs, NeuAttnPreArgs, NeuExpertGemvArgs, NeuExpertGemmArgs,
+    NeuRouteArgs, NeuLinkArgs, NeuTailArgs, NeuUnpermuteArgs, NeuCopyArgs, NeuTapArgs,
+    NeuFuseArgs, NeuDraftNormArgs, NeuDraftInputArgs, NeuDraftKvArgs, NeuDraftAttnArgs,
+    NeuDraftAddArgs, NeuDraftSiluArgs, NeuDraftPickArgs, NeuRestoreArgs,
+    NeuXchgArgs, NeuAddRowsArgs,
+);

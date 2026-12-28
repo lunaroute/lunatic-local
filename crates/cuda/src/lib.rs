@@ -55,6 +55,8 @@ pub use nemotron_h_runner::NemotronHRunner;
 #[cfg(feature = "cuda")]
 pub mod nemotron_transcribe;
 #[cfg(feature = "cuda")]
+pub mod neutrino;
+#[cfg(feature = "cuda")]
 pub mod params;
 #[cfg(feature = "cuda")]
 pub mod qsc_cuda;

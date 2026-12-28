@@ -28,6 +28,21 @@ pub fn open(path: &Path) -> Result<Directory> {
     parse(file, size, false)
 }
 
+/// Open the optional v4 EAGLE3 draft checkpoint (`FEAG3M01` magic).
+pub fn open_draft(path: &Path) -> Result<Directory> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    parse(file, size, true)
+}
+
+/// Parse a complete image in memory (used by tests).
+#[cfg(test)]
+pub(crate) fn parse_bytes(data: &[u8], draft: bool) -> Result<Directory> {
+    parse(data, data.len() as u64, draft)
+}
+
+pub mod host;
+
 fn parse(mut file: impl Read, size: u64, draft: bool) -> Result<Directory> {
     let mut magic = [0; 8];
     let mut length = [0; 8];

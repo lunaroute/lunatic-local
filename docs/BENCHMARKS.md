@@ -2363,6 +2363,42 @@ Native Rust/Metal reader for the `FV51MAC1` checkpoint (`FermionResearch/Neutrin
 - **Fused 16 GB path (`crates/model/src/neutrino/fv51.metal`):** Automatically selected when the expanded 16-bit LUT estimate exceeds Metal's recommended working set (`LUNATIC_NEUTRINO_FUSED=0|1` overrides). Uses 192-thread (6 SIMD groups × 16-symbol block) coalesced `uint2`/`uint4` shift-register decoding with inline LUT `fma` accumulation (`fused_block_apply` for `M=1` and EAGLE3 `small_routes`, `fused_half_block` for prefill `ExpertTile::unpack`), cutting the 96 `Expert` dispatches from 47.8 ms to **16.8 ms** on M4.
 - **M5+ (`Apple10+`) NAX:** `OP_Expert` and `OP_Projection` dispatch Metal 4 `mpp::tensor_ops::matmul2d` on `Apple9` and `Apple10+ && LUNATIC_HAS_NAX` (restricting tiles to `{8, 16, 32}`, honoring `LUNATIC_ENABLE_NAX=0`, with automatic `simdgroup_float8x8` fallback). See [`recipes/neutrino-2/README.md`](../recipes/neutrino-2/README.md).
 
+#### Neutrino-2 CUDA (`sm_86`, RTX 3090 `TP=1` / `TP=2`)
+
+Zero-`cuBLAS` CUDA engine (`crates/cuda/src/neutrino.rs`, `crates/cuda/cu/neutrino_ops.cu`) reading the
+same `FV51MAC1` checkpoint directory: fused cyclic 4–8 bit expert decode inline (no expanded LUT),
+NF4/NF5 attention projections, FP16 KV, optional v4 EAGLE3 draft, text only, one slot, context
+`1..=131_072`. `--tp 1` or `--tp 2` (expert-parallel experts `0..63`/`64..127`, head-sharded
+attention by KV group, zero-NCCL host-mapped 4-slot exchange ring, 2 exchanges per visit = 96/token,
+one CUDA graph per rank, TP=2 rank 1 skips head/draft ops).
+
+| Machine | Mode | Decode (`ctx 4096`, greedy, 96-step best-of-3) | Notes |
+|---|---|---:|---|
+| 1× RTX 3090 (24 GB) | `TP=1`, no draft | **113 tok/s** (`8.8 ms/tok`) | ~1250 kernels/token; kernel sum ~8.4 ms |
+| 2× RTX 3090 (24 GB) | `TP=2 --devices 0,1`, no draft | **121 tok/s** (`8.3 ms/tok`) | + 96 exchanges at ~6.5 µs each |
+| 1× / 2× RTX 3090 | EAGLE3 draft | same greedy text as no-draft | draft proposed/accepted `15/9` in the 16-token fixture |
+
+- **TP=1 vs TP=2 parity:** greedy tokens match on the short fixture (`The capital of France is` →
+  `" Paris.\n\nThe capital of France is Paris.\n\nThe capital of France is"`), max logit diff
+  `~0.007`; longer runs can flip near-tie tokens (expert-parallel partial-sum float association).
+- **Per-token kernel breakdown (TP=1):** `neu_expert_gemv` ~3.0 ms (fused packed payloads, 2.1 GB/token
+  at ~670 GB/s ≈ 80% of the 3090's 843 GB/s), `neu_attn_proj` ~0.85 ms, `neu_depth` ~0.70 ms,
+  `neu_rotate` ~0.6 ms, `neu_attn_dec_part`+`sum` ~0.5 ms, `neu_dense_h` ~0.52 ms, `neu_nf4` ~0.40 ms,
+  `neu_gate_route` ~0.30 ms, `neu_message_gate`/`neu_normalize_pair`/`neu_residual` ~0.2 ms each,
+  head (`neu_tail` + `neu_nf3` + `neu_nf4` tier 1) ~0.32 ms, plus ~2 µs elementwise floors.
+- **TP=2 per-rank:** expert GEMV ~2.0–2.2 ms, `attn_proj` ~0.5 ms, exchange ring ~0.6 ms of the
+  critical path; the remaining ~4 ms of dense ops (`rotate`, `depth`, `dense_h`, `nf4`, head) are
+  replicated because they mix all hidden dimensions every visit.
+- **Tuning highlights:** 8-warp `neu_expert_gemv`; `ld.global.cs` streaming loads for one-shot payloads;
+  packed 1D `(task, row-group)` `attn_proj` grid with dynamic splits (block 384); dynamic-split
+  `neu_nf4` (block 1024 for `o_proj`); `neu_gate_route` at 128 single-logit CTAs (block 512) with the
+  TP=2 expert filter in its router epilogue; single-barrier `block_sum8`/`block_sum_n`; 4-warp-group
+  down-rotation; attention decode `n_splits` 4 local / `clamp(ceil(ctx/1024),2,16)` global.
+- **Tests:** `cargo test --release --locked --no-default-features --features cuda -p cuda --test
+  neutrino_kernels` (scalar references + TP=2 exchange round-trip), and with `NEUTRINO_MODEL_DIR`:
+  `--test neutrino_cuda -- --ignored --nocapture` (TP=1 greedy, TP=2 parity, decode benchmark).
+  `0` `ptxas` spills on `sm_86`/`sm_120a`/`sm_121a`.
+
 ### Upstream `llama.cpp` baseline
 
 `llama.cpp/` is kept as an unmodified upstream checkout solely for benchmarking and parity

@@ -295,6 +295,31 @@ fn main() -> Result<()> {
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?);
             if model.is_dir() {
+                #[cfg(feature = "cuda")]
+                if model.join("neutrino-2-mac.weights").is_file() {
+                    let ctx = flag("--ctx", 2048) as usize;
+                    let tp = flag("--tp", 1) as u32;
+                    anyhow::ensure!(flag("--slots", 1) == 1, "Neutrino-2 requires one slot");
+                    anyhow::ensure!(tp == 1 || tp == 2, "Neutrino-2 CUDA supports --tp 1 or --tp 2 (got --tp {tp})");
+                    anyhow::ensure!((1..=131_072).contains(&ctx), "invalid Neutrino-2 context {ctx}");
+                    let draft = if !no_draft && flag_opt("--n-draft") != Some(0) {
+                        if let Some(path) = flag_str("--draft") {
+                            anyhow::ensure!(Path::new(&path).is_file(), "Neutrino-2 draft file not found: {path}");
+                            true
+                        } else {
+                            model.join(model::neutrino::DRAFT_FILE).is_file()
+                        }
+                    } else {
+                        false
+                    };
+                    let est = model::neutrino::host::working_set_cuda(ctx, draft, tp)?;
+                    let mode = if draft { "EAGLE3" } else { "plain" };
+                    let directory = model::neutrino::open(&model.join("neutrino-2-mac.weights"))?;
+                    println!("Neutrino-2 CUDA (Powered by Neutrino, Fermion Research)");
+                    println!("FV51MAC1, {} tensors, {mode}, FP16 KV, TP={tp}, {ctx} context", directory.len());
+                    println!("Estimated VRAM per GPU (upper bound incl. scratch): {} MiB", est >> 20);
+                    return Ok(());
+                }
                 #[cfg(all(target_os = "macos", feature = "vulkan"))]
                 if model.join("neutrino-2-mac.weights").is_file() {
                     let ctx = flag("--ctx", 32_768) as usize;
@@ -968,8 +993,12 @@ fn main() -> Result<()> {
                 .or_else(|| std::env::var("LUNATIC_SLOTS").ok().and_then(|s| s.parse::<u64>().ok()))
                 .unwrap_or(1);
             if model_path.join("neutrino-2-mac.weights").is_file() {
-                anyhow::ensure!(cfg!(all(target_os = "macos", feature = "vulkan")),
-                    "Neutrino-2 Mac weights require the Metal backend");
+                let cuda_ok = cfg!(feature = "cuda");
+                let metal_ok = cfg!(all(target_os = "macos", feature = "vulkan"));
+                anyhow::ensure!(
+                    cuda_ok || metal_ok,
+                    "Neutrino-2 weights require the CUDA or Metal backend"
+                );
                 anyhow::ensure!(slots_cli == 1 && !kv_fp8 && !kv_q8 && !kv_bf16 && !bf16,
                     "Neutrino-2 supports one slot and FP16 KV");
                 anyhow::ensure!(
@@ -978,6 +1007,16 @@ fn main() -> Result<()> {
                 );
                 anyhow::ensure!(n_draft_opt.unwrap_or(0) == 0 || no_draft,
                     "Neutrino-2 chooses draft length automatically. Use --draft FILE or --no-draft");
+                if cuda_ok && !metal_ok {
+                    anyhow::ensure!(
+                        tp == 1 || tp == 2,
+                        "Neutrino-2 CUDA supports --tp 1 or --tp 2 (got --tp {tp})"
+                    );
+                } else if metal_ok && !cuda_ok {
+                    anyhow::ensure!(tp == 1, "Neutrino-2 Metal supports one GPU (got --tp {tp})");
+                } else if cuda_ok {
+                    anyhow::ensure!(tp == 1 || tp == 2, "Neutrino-2 supports --tp 1 or --tp 2 (got --tp {tp})");
+                }
             }
             serve::http::watch_proxy_parent()?;
             let mut engine = {

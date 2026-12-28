@@ -1,6 +1,13 @@
-# Neutrino-2 on Apple silicon
+# Neutrino-2 on Apple silicon (and NVIDIA CUDA)
 
 Powered by Neutrino, Fermion Research
+
+> **NVIDIA CUDA (RTX 3090 `TP=1` / `TP=2`, Blackwell, DGX Spark)** is documented in
+> [`neutrino-2-rtx3090.md`](neutrino-2-rtx3090.md): the same `FV51MAC1` checkpoint directory
+> runs through a zero-`cuBLAS` CUDA engine (`crates/cuda/src/neutrino.rs`,
+> `crates/cuda/cu/neutrino_ops.cu`) with fused expert decode, NF4/NF5 projections, FP16 KV,
+> optional EAGLE3 draft and `--tp 1|2`. `probe`/`catalog`/`info` list `neutrino-2` on both
+> Apple Silicon and the CUDA targets. The notes below cover the Apple Silicon Metal backend.
 
 Lunatic reads the FV51 Mac checkpoint directly with Rust and Metal.
 The runtime is independent of the Fermion library and Python. This experimental

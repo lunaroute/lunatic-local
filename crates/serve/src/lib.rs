@@ -143,6 +143,7 @@ pub enum CudaGraph {
     NemotronDecision(Box<cuda::NemotronDecisionCuda>),
     Hunyuan(Box<cuda::HunyuanCuda>),
     Dory2(Box<cuda::dory2::Dory2Cuda>),
+    Neutrino(Box<cuda::neutrino::NeutrinoCuda>),
 }
 
 #[cfg(feature = "cuda")]
@@ -158,6 +159,7 @@ impl CudaGraph {
             Self::NemotronDecision(_) => Ok(()),
             Self::Hunyuan(r) => r.reset(),
             Self::Dory2(r) => r.reset_state(),
+            Self::Neutrino(r) => r.reset(),
         }
     }
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
@@ -171,6 +173,7 @@ impl CudaGraph {
             Self::NemotronDecision(_) => Ok(()),
             Self::Hunyuan(r) => r.reset(),
             Self::Dory2(r) => r.reset_state(),
+            Self::Neutrino(r) => r.reset(),
         }
     }
     pub fn has_draft(&self) -> bool {
@@ -183,6 +186,7 @@ impl CudaGraph {
             Self::NemotronH { runner, use_spec } => runner.has_mtp && *use_spec,
             Self::NemotronDecision(_) => false,
             Self::Hunyuan(_) | Self::Dory2(_) => false,
+            Self::Neutrino(r) => r.has_draft(),
         }
     }
     pub fn batched_sampling_with_draft(&self) -> bool {
@@ -203,7 +207,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.kv_fp8(),
             Self::Qwen4HfTp2(r) => r.kv_fp8(),
             Self::NemoChonk(r) => r.kv_fp8(),
-            Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => false,
+            Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn backend_summary(&self) -> String {
@@ -242,6 +246,7 @@ impl CudaGraph {
             Self::NemotronDecision(r) => r.backend_summary(),
             Self::Hunyuan(r) => r.backend_summary(),
             Self::Dory2(r) => r.backend_summary(),
+            Self::Neutrino(r) => r.backend_summary(),
         }
     }
     pub fn is_inkling(&self) -> bool {
@@ -254,14 +259,15 @@ impl CudaGraph {
             | Self::NemotronH { .. }
             | Self::NemotronDecision(_)
             | Self::Hunyuan(_)
-            | Self::Dory2(_) => false,
+            | Self::Dory2(_)
+            | Self::Neutrino(_) => false,
         }
     }
     pub fn is_qwen4(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_qwen4(),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => true,
-            Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => false,
+            Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn is_flint(&self) -> bool {
@@ -274,7 +280,8 @@ impl CudaGraph {
             | Self::NemotronH { .. }
             | Self::NemotronDecision(_)
             | Self::Hunyuan(_)
-            | Self::Dory2(_) => false,
+            | Self::Dory2(_)
+            | Self::Neutrino(_) => false,
         }
     }
     pub fn is_glimmer(&self) -> bool {
@@ -299,7 +306,7 @@ impl CudaGraph {
             Self::NemoChonk(r) => r.num_slots(),
             Self::Glimmer(r) => r.num_slots(),
             Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
-            Self::Hunyuan(_) | Self::Dory2(_) => 1,
+            Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => 1,
         }
     }
     pub fn slot_ctx_cap(&self) -> usize {
@@ -313,6 +320,7 @@ impl CudaGraph {
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
             Self::Hunyuan(r) => r.slot_ctx_cap(),
             Self::Dory2(r) => r.slot_ctx_cap(),
+            Self::Neutrino(r) => r.slot_ctx_cap(),
         }
     }
     pub fn trained_ctx_len(&self) -> usize {
@@ -326,6 +334,7 @@ impl CudaGraph {
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
             Self::Hunyuan(r) => r.cfg.max_ctx as usize,
             Self::Dory2(r) => r.trained_ctx_len(),
+            Self::Neutrino(r) => r.trained_ctx_len(),
         }
     }
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
@@ -339,6 +348,7 @@ impl CudaGraph {
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
             Self::Dory2(r) => r.prime_prefix(prefix, true),
+            Self::Neutrino(r) => r.prime_prefix(prefix),
         }
     }
     /// Ephemeral variant for one-off decision primes (`/v1/decisions`, `/v1/systemone`):
@@ -353,12 +363,14 @@ impl CudaGraph {
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
             Self::Dory2(r) => r.prime_prefix(prefix, true),
+            Self::Neutrino(r) => r.prime_prefix(prefix),
         }
     }
     pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
         match self {
             Self::Engine(r) => r.set_prompt_hints(hints),
             Self::Dory2(r) => r.set_prompt_hints(hints),
+            Self::Neutrino(r) => r.set_prompt_hints(hints),
             _ => {}
         }
     }
@@ -366,6 +378,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.reusable_prefix_len(prompt),
             Self::Dory2(r) => r.reusable_prefix_len(prompt),
+            Self::Neutrino(r) => r.reusable_prefix_len(prompt),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => 0,
             Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => 0,
         }
@@ -381,12 +394,14 @@ impl CudaGraph {
             Self::NemotronH { runner, .. } => runner.last_prefix_hit,
             Self::Hunyuan(r) => r.last_prefix_hit,
             Self::Dory2(r) => r.last_prefix_hit(),
+            Self::Neutrino(r) => r.last_prefix_hit(),
         }
     }
     pub fn last_prefix_report(&self, prompt_tokens: usize) -> prefix_cache::PrefixReport {
         match self {
             Self::Engine(r) => r.last_prefix_report(),
             Self::Dory2(r) => r.last_prefix_report(),
+            Self::Neutrino(r) => r.last_prefix_report(prompt_tokens),
             Self::Qwen4Hf(_)
             | Self::Qwen4HfTp2(_)
             | Self::NemoChonk(_)
@@ -435,6 +450,9 @@ impl CudaGraph {
                 .generate_stream_with_burst(ids, max_new, sample, prediction_tokens, shadow_views, sink)
                 .map(|(_, st)| st),
             Self::Dory2(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
+            Self::Neutrino(r) => {
+                r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
+            }
         }
     }
     pub fn generate_stream(
@@ -459,6 +477,7 @@ impl CudaGraph {
             }
             Self::Hunyuan(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
             Self::Dory2(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
+            Self::Neutrino(r) => r.generate_stream(ids, max_new, sample, sink),
         }
     }
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
@@ -474,6 +493,7 @@ impl CudaGraph {
             }
             Self::Hunyuan(r) => r.eval_logits(ids),
             Self::Dory2(r) => r.eval_logits(ids),
+            Self::Neutrino(r) => r.eval_logits(ids),
         }
     }
     pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
@@ -487,6 +507,7 @@ impl CudaGraph {
             Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
             Self::Hunyuan(_) => bail!("Hy-MT3 is text-only and does not support vision"),
             Self::Dory2(_) => bail!("Dory 2 is text only"),
+            Self::Neutrino(_) => bail!("Neutrino-2 is text only"),
         }
     }
     pub fn chat_stream_mm(
@@ -507,6 +528,7 @@ impl CudaGraph {
             Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
             Self::Hunyuan(_) => bail!("Hy-MT3 is text-only and does not support vision"),
             Self::Dory2(_) => bail!("Dory 2 is text only"),
+            Self::Neutrino(_) => bail!("Neutrino-2 is text only"),
         }
     }
     pub fn prefill_ragged_slots(
@@ -517,7 +539,7 @@ impl CudaGraph {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
             Self::Glimmer(r) => r.prefill_ragged_slots(reqs),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => {
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 bail!("multi-slot prefill_ragged_slots not supported for this CUDA engine")
             }
         }
@@ -533,7 +555,7 @@ impl CudaGraph {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Glimmer(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => {
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 bail!("multi-slot step_batched_slots not supported for this CUDA engine")
             }
         }
@@ -542,7 +564,7 @@ impl CudaGraph {
         match self {
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
             Self::Glimmer(r) => r.can_batched_spec(slot_ids, positions),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn can_batched_spec_with_samples(
@@ -557,7 +579,7 @@ impl CudaGraph {
                     && r.can_batched_spec(slot_ids, positions)
             }
             Self::Glimmer(r) => r.can_batched_spec_with_samples(slot_ids, positions, samples),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn step_batched_spec_slots(
@@ -569,7 +591,7 @@ impl CudaGraph {
         match self {
             Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
             Self::Glimmer(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => {
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
         }
@@ -590,7 +612,7 @@ impl CudaGraph {
                 r.step_batched_spec_slots(slot_ids, toks, positions)
             }
             Self::Glimmer(r) => r.step_batched_spec_slots_with_samples(slot_ids, toks, positions, samples),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => {
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
         }
@@ -1442,6 +1464,55 @@ impl Engine {
             }
             #[cfg(feature = "cuda")]
             {
+                let neutrino_w = model.join("neutrino-2-mac.weights");
+                if neutrino_w.is_file() {
+                    anyhow::ensure!(
+                        tp_size == 1 || tp_size == 2,
+                        "Neutrino-2 CUDA supports --tp 1 or --tp 2 (got --tp {tp_size})"
+                    );
+                    anyhow::ensure!(mmproj_path.is_none(), "Neutrino-2 is text only");
+                    if let Ok(raw) = std::env::var("LUNATIC_SLOTS") {
+                        if let Ok(n) = raw.parse::<usize>() {
+                            anyhow::ensure!(
+                                n <= 1,
+                                "Neutrino-2 CUDA supports only 1 slot (got LUNATIC_SLOTS={n})"
+                            );
+                        }
+                    }
+                    let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
+                    anyhow::ensure!(
+                        tok.is_neutrino() && tok.vocab_size() == 200058 && tok.eos() == 200006,
+                        "expected the Neutrino-2 tokenizer and config"
+                    );
+                    let auto = model.join(model::neutrino::DRAFT_FILE);
+                    let draft = if n_draft == 0 {
+                        None
+                    } else {
+                        draft_path.or_else(|| auto.is_file().then_some(auto.as_path()))
+                    };
+                    if let Some(dp) = draft_path {
+                        anyhow::ensure!(dp.is_file(), "Neutrino-2 draft checkpoint not found: {}", dp.display());
+                    }
+                    let devs = cuda::tp::resolve_tp_devices(tp_size, devices_spec)?;
+                    let eng = cuda::neutrino::NeutrinoCuda::open_tp(
+                        &devs,
+                        &neutrino_w,
+                        ctx as usize,
+                        draft,
+                    )?;
+                    let max_model_len = eng.slot_ctx_cap() as u32;
+                    let extra_stops = tok.extra_stops().to_vec();
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::Neutrino(Box::new(eng)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name: "neutrino-2".into(),
+                        max_model_len,
+                        extra_stops,
+                    });
+                }
                 let is_dory2 = model::dory2_hf::is_dory2_hf_dir(model);
                 let mut tok = Tokenizer::from_hf_dir(model)?;
                 // `tokenizer.json` and `tekken.json` carry no architecture: mark Dory 2.0's here so
@@ -3093,7 +3164,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => self.tok.is_neutrino() || matches!(graph, ModelGraph::Inkling(_, _)),
             #[cfg(feature = "cuda")]
-            Backend::Cuda { graph: r, .. } => r.is_inkling(),
+            Backend::Cuda { graph: r, .. } => self.tok.is_neutrino() || r.is_inkling(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
