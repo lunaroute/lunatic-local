@@ -28,17 +28,32 @@ pub const PEE_OP_F16_BIAS_TO_F32: u32 = 2;
 /// Queries per workgroup of the PEE Dh=128 attention kernel (32 on both Metal and RDNA Vulkan).
 pub const PEE_ATTN_ROWS: u32 = 32;
 
-/// F16 GEMM tile layout for the PEE encoder: 64x64 non-swapped on Metal (`qwen4_mm.metal`),
-/// 64x128 swapped on Linux RDNA Wave32 WMMA (`qwen4_mm_f16_rne_wmma`), 64x64 non-swapped on
-/// Intel Xe2/Xe3 XMX (`qwen4_mm` `8x16x16` branch, wg 128).
-pub fn pee_mm_layout(gpu: &Gpu) -> DiarMmL {
+/// Fixed 64x64 non-swapped tile of `pee_mm_generic.comp` — the dispatch grid and the shader must agree.
+pub const PEE_MM_GENERIC_LAY: DiarMmL = DiarMmL { bm: 64, bn: 64, wg: 128, sg_m: 4, swap: false };
+
+/// PEE GEMM layout for a device `f16_m` and `LUNATIC_PEE_MM` value: 64x64 non-swapped on Metal
+/// (`qwen4_mm.metal`), 64x128 swapped on Linux RDNA Wave32 WMMA (`qwen4_mm_f16_rne_wmma`), 64x64
+/// non-swapped on Intel Xe2/Xe3 XMX (`qwen4_mm` `8x16x16` branch, wg 128), and always the generic
+/// layout when `LUNATIC_PEE_MM=generic` picks `pee_mm_generic.comp`.
+pub fn pee_mm_layout_for(f16_m: u32, env: Option<&str>) -> Result<DiarMmL> {
     if cfg!(target_os = "macos") {
-        DiarMmL { bm: 64, bn: 64, wg: 128, sg_m: 2, swap: false }
-    } else if gpu.coopmat.f16_m == 16 {
+        return Ok(DiarMmL { bm: 64, bn: 64, wg: 128, sg_m: 2, swap: false });
+    }
+    if pee_mm_use_generic(env)? {
+        return Ok(PEE_MM_GENERIC_LAY);
+    }
+    Ok(if f16_m == 16 {
         DiarMmL { bm: 64, bn: 128, wg: 256, sg_m: 4, swap: true }
     } else {
-        DiarMmL { bm: 64, bn: 64, wg: 128, sg_m: 4, swap: false }
-    }
+        PEE_MM_GENERIC_LAY
+    })
+}
+
+/// [`pee_mm_layout_for`] for the loaded device and the process environment. A bogus
+/// `LUNATIC_PEE_MM` is reported by `pipe_pee_mm`; here it falls back to the generic layout.
+pub fn pee_mm_layout(gpu: &Gpu) -> DiarMmL {
+    pee_mm_layout_for(gpu.coopmat.f16_m, std::env::var("LUNATIC_PEE_MM").ok().as_deref())
+        .unwrap_or(PEE_MM_GENERIC_LAY)
 }
 
 /// Dispatch grid `(gx, gy, 1)` for a PEE GEMM with output rows `m` and tokens `n`.
@@ -104,7 +119,12 @@ pub fn pee_mm_use_generic(v: Option<&str>) -> Result<bool> {
 /// Generic threadwise F16 GEMM (`pee_mm_generic.comp`, wg 128, 64x64 tile); `LUNATIC_PEE_MM=generic`.
 pub fn pipe_pee_mm_generic(gpu: &Gpu, l: DiarMmL, w: &Buf, x: &Buf, y: &Buf, dummy: &Buf) -> Result<Pipe> {
     use crate::qwen4::PcQ4Mm;
-    let _ = (l.wg, l.sg_m, l.swap);
+    anyhow::ensure!(
+        l.bm == PEE_MM_GENERIC_LAY.bm && l.bn == PEE_MM_GENERIC_LAY.bn && !l.swap,
+        "pee_mm_generic requires the 64x64 non-swapped layout (got {}x{} swap={})",
+        l.bm, l.bn, l.swap
+    );
+    let _ = (l.wg, l.sg_m);
     gpu.new_pipe_sg(
         PEE_MM_GENERIC_SPV,
         &[w, dummy, x, y, dummy, dummy],
@@ -196,5 +216,24 @@ mod tests {
         assert!(!pee_mm_use_generic(Some("")).unwrap());
         assert!(pee_mm_use_generic(Some("generic")).unwrap());
         assert!(pee_mm_use_generic(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn pee_mm_layout_pins_the_generic_tile() {
+        use super::{pee_mm_layout_for, PEE_MM_GENERIC_LAY as G};
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let rdna = pee_mm_layout_for(16, None).unwrap();
+        assert!(rdna.swap && rdna.bn == 128, "RDNA default is 64x128 swapped");
+        for f16_m in [16u32, 8] {
+            let g = pee_mm_layout_for(f16_m, Some("generic")).unwrap();
+            assert!(
+                g.bm == G.bm && g.bn == G.bn && !g.swap,
+                "LUNATIC_PEE_MM=generic must use the 64x64 non-swapped grid on f16_m={f16_m}, got {}x{} swap={}",
+                g.bm, g.bn, g.swap
+            );
+        }
+        assert!(pee_mm_layout_for(16, Some("bogus")).is_err());
     }
 }

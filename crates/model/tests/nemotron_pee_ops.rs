@@ -317,7 +317,8 @@ fn pee_attn_d128_f16_weights_match_emulation() {
 fn pee_mm_generic_matches_cpu() {
     let Some(gpu) = try_gpu() else { return };
     let mut rng = Rng(67);
-    let lay = pee_mm_layout(&gpu);
+    // The generic shader hard-codes its 64x64 non-swapped tile; the grid must use the same layout.
+    let lay = PEE_MM_GENERIC_LAY;
     let dm = buf_zero(&gpu, 16);
     for (m, n, k) in [(1280usize, 64usize, 5120usize), (192, 17, 1280), (64, 1, 512)] {
         let (bw, w) = buf_f16(&gpu, &rng.vec(m * k, -0.5, 0.5));
